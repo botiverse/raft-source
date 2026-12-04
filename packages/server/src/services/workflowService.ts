@@ -1,3 +1,4 @@
+import { insertMessageBody } from "./messageBodyWriter";
 import { and, asc, eq, isNull, sql } from "drizzle-orm";
 import { currentDate } from "@botiverse/raft-shared";
 import { getDb, type DatabaseExecutor } from "../db/index";
@@ -85,15 +86,13 @@ async function createWorkflowTask(
   // Under the channel row lock above; never reuses a number (RFC 078).
   const taskNumber = await reserveTaskNumbers(tx, storageChannelId);
 
-  const [hostMessage] = await tx
-    .insert(messages)
-    .values({
-      channelId: storageChannelId,
-      senderType: actorType,
-      senderId: actorId,
-      messageType: "chat",
-      content: step.title,
-    })
+  const [hostMessage] = await insertMessageBody(tx, {
+    channelId: storageChannelId,
+    senderType: actorType,
+    senderId: actorId,
+    messageType: "chat",
+    content: step.title,
+  })
     .returning();
 
   const [task] = await tx

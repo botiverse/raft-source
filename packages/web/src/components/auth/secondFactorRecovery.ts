@@ -23,7 +23,9 @@
  * a click, so a mail scanner that opens the link changes nothing
  * (SecondFactorRecoveryLinkPage).
  */
+import type { IntlShape } from "react-intl";
 import api from "../../api/client";
+import { getApiErrorResponse, refusalSentenceOf } from "../../utils/apiErrorResponse";
 
 const BASE = "/auth/second-factor/recovery";
 
@@ -98,4 +100,13 @@ export async function fetchSecondFactorRecovery(): Promise<SecondFactorRecovery 
 /** Cancels this person's request from a signed-in session: one step, no step-up. */
 export async function cancelSecondFactorRecovery(): Promise<void> {
   await api.delete(BASE);
+}
+
+/**
+ * A refused recovery or password-reset email request, as the screen says it:
+ * the server's sentence, else a line by status (refusal-ok: 429 is "too many
+ * requests", the rest "it didn't go out").
+ */
+export function recoveryRequestFailure(err: unknown, formatMessage: IntlShape["formatMessage"]): string {
+  return refusalSentenceOf(err) ?? formatMessage({ id: getApiErrorResponse(err)?.status === 429 ? "auth.recovery.tooManyRequests" : "auth.recovery.requestFailed" });
 }

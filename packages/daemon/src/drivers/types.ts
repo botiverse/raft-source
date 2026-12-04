@@ -1,3 +1,4 @@
+import type { WorkerLaunchIdentity } from "../worker/workerIdentity";
 import type { TurnEndCompactionDriverOutcome, TurnEndContextFacts } from "../turnEndCompaction";
 import type { ChildProcess } from "node:child_process";
 import type { RuntimeCompactionInterruption } from "@botiverse/raft-shared";
@@ -185,7 +186,7 @@ export type ParsedEvent =
        * `rateLimitType` is the limiting window when the runtime named it
        * (Claude Code's `rate_limit_info.rateLimitType`, e.g. `seven_day`).
        */
-      providerLimit?: { kind: "quota_exhausted" | "transient_rate_limit"; resetsAt?: string; rateLimitType?: ProviderQuotaRateLimitType };
+      providerLimit?: { kind: "quota_exhausted" | "transient_rate_limit"; resetsAt?: string; rateLimitType?: ProviderQuotaRateLimitType; modelWindow?: string };
       /**
        * The runtime's typed API error behind this one (Claude Code's `error` /
        * `api_error_code` and `api_error_status`): its codes and HTTP status,
@@ -252,11 +253,12 @@ export type ParsedEvent =
       taskId?: string;
       /**
        * Claude task lifecycle only: what the task is, from its `task_type`.
-       * A `command` (a shell command Claude Code runs as a task) or `other`
-       * task is background work, not a sub-agent. Absent: a sub-agent (older
-       * Claude Code named no type and sent these only for sub-agents).
+       * A `command` (a shell command Claude Code runs as a task), `mcp_task`
+       * (a remote MCP background task), or `other` task is background work,
+       * not a sub-agent. Absent: a sub-agent (older Claude Code named no type
+       * and sent these only for sub-agents).
        */
-      taskKind?: "agent" | "command" | "other";
+      taskKind?: "agent" | "command" | "mcp_task" | "other";
       /**
        * task #1260 — terminal status of a `task_notification` envelope, the
        * closed vocabulary Claude documents (completed | failed | stopped).
@@ -280,6 +282,7 @@ export type ParsedEvent =
       reasonPresent?: boolean;
     } & (
       | { severity: "warning"; source: "codex_app_server_notification" | "grok_acp_notification" }
+      | { severity: "warning"; source: "oar_service_tier_fallback"; itemType: "service_tier_fallback" }
       | { severity: "info"; source: "pi_empty_response"; itemType: "empty_response" | "whitespace_response" }
       // OpenCode 2.x `background_wait`: the run waits for background jobs
       // (`background_wait`), or the daemon stopped jobs still running after
@@ -360,7 +363,15 @@ export type ProviderQuotaRateLimitType =
 // Everything a driver needs to spawn a CLI process.
 
 export interface SpawnContext {
+  /** The Raft agent this launch speaks as (the Server's identity, `SLOCK_AGENT_ID`); a Worker's is its parent's. */
   agentId: string;
+  /**
+   * Worker v1: this launch is a Worker of `agentId` (worker/workerIdentity.ts).
+   * Its CLI transport, stable entry, proxy registration and CLI ledger are
+   * under its own key, so they never mix with the parent's. Absent: the
+   * agent's own launch.
+   */
+  worker?: WorkerLaunchIdentity;
   config: AgentConfig;
   /** View Context: where a runtime hosted in this daemon records its model requests; null while off. */
   contextViewRequestLogDir?: () => string | null;
@@ -816,9 +827,8 @@ export interface RuntimeDriver {
 
   /**
    * The runtime gives the agent a tool to start sub-agents, so its standing
-   * prompt renders the "Working through sub-agents" section when the Server's
-   * `subagentDelegation` flag is on (SystemPromptOptions.supportsSubagents).
-   * Absent/false: that flag changes nothing for this runtime.
+   * prompt renders the "Working through sub-agents" section
+   * (SystemPromptOptions.supportsSubagents). Absent/false: no such section.
    */
   readonly supportsSubagents?: boolean;
 
@@ -895,6 +905,14 @@ export interface RuntimeDriver {
 
   /** Parse a single stdout line into zero or more ParsedEvents. */
   parseLine(line: string): ParsedEvent[];
+
+  /**
+   * Optional immediate stdin reply to a runtime-initiated control request line
+   * (e.g. Claude Code's `control_request` with `subtype: "elicitation"`, which
+   * blocks unattended stream-json sessions until answered). Returned lines are
+   * written back to the child's stdin with a trailing newline.
+   */
+  encodeControlResponse?(line: string): string | null;
 
   /**
    * Events for the end of stdout, emitted before the session's `close`. For a

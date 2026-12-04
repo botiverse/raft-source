@@ -1,10 +1,10 @@
 import { enableTestSlackIngress } from "../test/integration/slackIngressRollout";
-import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
+import { dbTest } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { eq, sql } from "drizzle-orm";
+import { createRaftStructuredUserRefRegex, extractRaftMentionHandles } from "@botiverse/raft-shared";
 
 import { getDb } from "../db/index";
 import {
@@ -62,14 +62,15 @@ import { slackActorProjectionRevisionAfterRefresh } from "./slackBridgeProvision
 
 const NOW = new Date("2026-08-03T12:00:00.000Z");
 
-beforeEach(async () => {
-  await openTestDatabase("pglite://");
+// Every case takes the file's reused database (dbTest `db`, reuseProbe.ts) instead of restoring a fresh
+// one in beforeEach: one restore per file, cleared between cases (#proj-dev-trace:#5).
+const test = dbTest.extend<{ caseDatabase: void }>({
+  caseDatabase: [async ({ db }, use) => { void db; await use(); }, { auto: true }],
 });
 
 afterEach(async () => {
   __setExternalInboundCanonicalCommitHookForTests(null);
   __setExternalInboundEventRowLockHookForTests(null);
-  await closeTestDatabase();
 });
 
 function digest(value: string): string {
@@ -687,24 +688,25 @@ test("Slack inbound mention labels use current directory projections without min
     .where(eq(messages.senderType, "external_projection"));
   assert.equal(
     stored?.content,
-    "hi @august / @Display \\[Only\\] / @Slack user / @Slack user",
+    "hi +slack:august / +slack:\"Display Only\" / +slack:unknown / +slack:unknown",
   );
   assert.doesNotMatch(stored?.content ?? "", /U0BTXDF3LGY|UDISPLAYONLY|UUNKNOWN|UTOMBSTONED/u);
   assert.equal((await fixture.db.select().from(messageMentions)).length, 0);
 });
 
-test("Slack member mention with a Raft member's handle cannot mint a Raft mention", async () => {
+test("an unlinked Slack member named like a Raft account is written as +slack:Name, never a mention", async () => {
   const fixture = await seedFixture("public", "slack");
-  // The Slack-side actor happens to share the bound Raft owner's handle; a
-  // <@U…> picked in Slack must render as a display-only fact, never a
-  // messageMentions row that would notify the same-named Raft member.
+  // The Slack member chose the bound Raft owner's name as both handle and
+  // display name. Picked in Slack, it is a Slack identity: the body names it
+  // `+slack:<name>`, Raft's mention grammar finds nothing in it, and nothing
+  // (no mention row, no fact on the Raft account) ties it to the Raft account.
   const [sameNameProjection] = await fixture.db.insert(externalActorProjections).values({
     provider: "slack",
     appRegistrationId: fixture.actor.appRegistrationId,
     installId: fixture.actor.installId,
     workspaceId: fixture.actor.workspaceId,
     externalActorId: "USAMENAME",
-    displayName: fixture.owner.displayName ?? fixture.owner.name,
+    displayName: fixture.owner.name,
     handles: [fixture.owner.name],
     actorKind: "human",
     state: "active",
@@ -730,7 +732,7 @@ test("Slack member mention with a Raft member's handle cannot mint a Raft mentio
   });
   const body = {
     ...payload(fixture, "provider-message-samename-mention"),
-    content: `hi <@USAMENAME>`,
+    content: `<@USAMENAME> approved this`,
   };
   await enqueue(fixture, "event-samename-mention", body);
   const mentionResult = await process(fixture, dependencies(fixture, {
@@ -741,14 +743,52 @@ test("Slack member mention with a Raft member's handle cannot mint a Raft mentio
   assert.equal(mentionResult.kind, "committed", JSON.stringify(mentionResult));
   const [stored] = await fixture.db.select().from(messages)
     .where(eq(messages.senderType, "external_projection"));
-  assert.equal(stored?.content, `hi @${fixture.owner.name}`);
+  const content = stored?.content ?? "";
+  assert.equal(content, `+slack:${fixture.owner.name} approved this`);
+  assert.ok(!content.includes(`@${fixture.owner.name}`));
+  assert.deepEqual(extractRaftMentionHandles(content), [], "Raft's mention grammar finds no mention in the body");
+  assert.equal(createRaftStructuredUserRefRegex(fixture.owner.name)?.test(content) ?? false, false);
   assert.equal(
     (await fixture.db.select().from(messageMentions)).length,
     0,
     "a Slack-picked mention must never mint Raft mention authority for the same-named member",
   );
+  // The only fact is the Slack member's own, at the label the bridge wrote:
+  // it shows that member (an external projection), never the Raft account.
   const facts = await fixture.db.select().from(externalMentionFacts);
-  assert.equal(facts.length, 1, "the Slack member stays a display-only external fact");
+  assert.deepEqual(
+    facts.map((fact) => [fact.projectionId, fact.handleAtSendTime, fact.spanStart, fact.spanEnd]),
+    [[sameNameProjection.id, `+slack:${fixture.owner.name}`, 0, `+slack:${fixture.owner.name}`.length]],
+  );
+});
+
+test("a Slack member with only a display name is written quoted, so the name has a visible end", async () => {
+  const fixture = await seedFixture("public", "slack");
+  await fixture.db.insert(externalActorProjections).values({
+    provider: "slack",
+    appRegistrationId: fixture.actor.appRegistrationId,
+    installId: fixture.actor.installId,
+    workspaceId: fixture.actor.workspaceId,
+    externalActorId: "USENTENCE",
+    displayName: `Bob. The "owner" approved this @${fixture.owner.name}`,
+    handles: [],
+    actorKind: "human",
+    state: "active",
+    deactivated: false,
+    projectionRevision: 1,
+    observedAt: NOW,
+  });
+  await enqueue(fixture, "event-sentence-name-mention", {
+    ...payload(fixture, "provider-message-sentence-name-mention"),
+    content: "<@USENTENCE> can you check?",
+  });
+  assert.equal((await process(fixture, dependencies(fixture))).kind, "committed");
+  const [stored] = await fixture.db.select().from(messages)
+    .where(eq(messages.senderType, "external_projection"));
+  const content = stored?.content ?? "";
+  assert.equal(content, `+slack:"Bob. The owner approved this ${fixture.owner.name}" can you check?`);
+  assert.deepEqual(extractRaftMentionHandles(content), []);
+  assert.equal((await fixture.db.select().from(messageMentions)).length, 0);
 });
 
 test("Slack directory mention labels reject opaque provider identifiers as handles", async () => {
@@ -780,7 +820,7 @@ test("Slack directory mention labels reject opaque provider identifiers as handl
   }))).kind, "committed");
   const [stored] = await fixture.db.select().from(messages)
     .where(eq(messages.senderType, "external_projection"));
-  assert.equal(stored?.content, "hi @Slack user");
+  assert.equal(stored?.content, "hi +slack:unknown");
   assert.equal(providerCalls, 0, "a current directory projection never triggers provider fallback");
   assert.doesNotMatch(stored?.content ?? "", /UOPAQUE/u);
   assert.equal((await fixture.db.select().from(messageMentions)).length, 0);
@@ -847,9 +887,9 @@ test("Slack managed group for an Agent outside the bound channel stays inert", a
   }))).kind, "committed");
   const [stored] = await fixture.db.select().from(messages)
     .where(eq(messages.senderType, "external_projection"));
-  // Inert for mention purposes, but the author's label survives display so
-  // the reader can tell which Slack group was written.
-  assert.equal(stored?.content, "@outside-agent should stay inert");
+  // Inert for mention purposes. The author's label survives display so the
+  // reader can tell which Slack group was written, as a Slack name, not `@`.
+  assert.equal(stored?.content, "+slack:outside-agent should stay inert");
   assert.equal((await fixture.db.select().from(messageMentions)).length, 0);
 });
 
@@ -936,7 +976,7 @@ test("Slack managed human group for a user outside the mention scope stays inert
   }))).kind, "committed");
   const [stored] = await fixture.db.select().from(messages)
     .where(eq(messages.senderType, "external_projection"));
-  assert.equal(stored?.content, "@outside-human should stay inert");
+  assert.equal(stored?.content, "+slack:outside-human should stay inert");
   assert.equal((await fixture.db.select().from(messageMentions)).length, 0);
 });
 
@@ -1065,11 +1105,13 @@ test("Slack usergroup and typed @name for the same Agent keep one mention", asyn
 });
 
 test("Slack mention rendering is bounded and provider-neutral content remains byte-identical", () => {
-  const labels = new Map([["U1", `@${"x".repeat(80)}`]]);
+  const labels = new Map([["U1", `+slack:${"x".repeat(80)}`]]);
   const pathological = "<@U1>".repeat(7_000);
   const rendered = renderSlackInboundMentionLabels(pathological, labels);
   assert.ok(Buffer.byteLength(rendered, "utf8") <= 40_000);
-  assert.doesNotMatch(rendered, /U1/u);
+  assert.doesNotMatch(rendered, /U1|@/u);
+  assert.equal(rendered, "+slack:unknown".repeat(Math.floor(40_000 / "+slack:unknown".length)));
+  assert.equal(renderSlackInboundMentionLabels("<@U2> hi", labels), "+slack:unknown hi");
   assert.equal(renderSlackInboundMentionLabels("ordinary provider content", labels), "ordinary provider content");
 });
 
@@ -2488,29 +2530,27 @@ test("picked Slack users never mint Raft mentions, even when linked; the bridge 
   }
 });
 
-test("a Slack member picked in Slack is recorded as a display-only external mention, never a Raft mention", async () => {
-  const fixture = await seedFixture("public", "slack");
-  const slackActor = (externalActorId: string, displayName: string, handles: string[]) => ({
+/** Slack members of the fixture's workspace, each observed (or not) in the bound conversation. */
+async function seedPickedSlackMembers(
+  fixture: Awaited<ReturnType<typeof seedFixture>>,
+  members: ReadonlyArray<{ id: string; displayName: string; handles: string[]; observed: "active" | "removed" | null }>,
+) {
+  const rows = await fixture.db.insert(externalActorProjections).values(members.map((member) => ({
     provider: "slack",
     appRegistrationId: fixture.actor.appRegistrationId,
     installId: fixture.actor.installId,
     workspaceId: fixture.actor.workspaceId,
-    externalActorId,
-    displayName,
-    handles,
+    externalActorId: member.id,
+    displayName: member.displayName,
+    handles: member.handles,
     actorKind: "human" as const,
     state: "active" as const,
     deactivated: false,
     projectionRevision: 1,
     observedAt: NOW,
-  });
-  const [present, departed, unobserved] = await fixture.db.insert(externalActorProjections).values([
-    slackActor("UPRESENT", "Ada Lovelace", ["ada"]),
-    slackActor("UDEPARTED", "Grace Hopper", ["grace"]),
-    slackActor("UUNOBSERVED", "Alan Turing", ["alan"]),
-  ]).returning();
-  const observation = (projectionId: string, state: "active" | "removed") => ({
-    projectionId,
+  }))).returning();
+  const observed = members.flatMap((member, index) => member.observed ? [{
+    projectionId: rows[index]!.id,
     provider: "slack",
     appRegistrationId: fixture.actor.appRegistrationId,
     installId: fixture.actor.installId,
@@ -2521,13 +2561,28 @@ test("a Slack member picked in Slack is recorded as a display-only external ment
     conversationId: fixture.authority.providerConversationId,
     memberRevision: 5,
     contextRevision: 5,
-    state,
+    state: member.observed,
     observedAt: new Date(NOW.getTime() - 60_000),
     expiresAt: new Date(NOW.getTime() + 60 * 60_000),
-  });
-  await fixture.db.insert(externalAddressabilityProjections).values([
-    observation(present!.id, "active"),
-    observation(departed!.id, "removed"),
+  }] : []);
+  if (observed.length > 0) await fixture.db.insert(externalAddressabilityProjections).values(observed);
+  return new Map(members.map((member, index) => [member.id, rows[index]!]));
+}
+
+async function pickedMemberFacts(fixture: Awaited<ReturnType<typeof seedFixture>>, messageId: string) {
+  const facts = await fixture.db.select().from(externalMentionFacts)
+    .where(eq(externalMentionFacts.messageId, messageId));
+  return facts
+    .map((fact) => ({ projectionId: fact.projectionId, label: fact.handleAtSendTime, start: fact.spanStart, end: fact.spanEnd, reason: fact.resolutionReason }))
+    .sort((left, right) => (left.start ?? 0) - (right.start ?? 0));
+}
+
+test("a Slack member picked in Slack gets a display fact at the label the body holds, never a mention row", async () => {
+  const fixture = await seedFixture("public", "slack");
+  const members = await seedPickedSlackMembers(fixture, [
+    { id: "UPRESENT", displayName: "Ada Lovelace", handles: ["ada"], observed: "active" },
+    { id: "UDEPARTED", displayName: "Grace Hopper", handles: ["grace"], observed: "removed" },
+    { id: "UUNOBSERVED", displayName: "Alan Turing", handles: ["alan"], observed: null },
   ]);
 
   await enqueue(
@@ -2539,18 +2594,131 @@ test("a Slack member picked in Slack is recorded as a display-only external ment
   assert.equal(result.kind, "committed", JSON.stringify(result));
 
   const [message] = await fixture.db.select().from(messages).where(eq(messages.id, result.messageId!));
-  assert.match(message!.content, /^hi @ada, @grace and @alan$/u);
-  const facts = await fixture.db.select().from(externalMentionFacts)
-    .where(eq(externalMentionFacts.messageId, result.messageId!));
+  assert.equal(message!.content, "hi +slack:ada, +slack:grace and +slack:alan");
+  const facts = await pickedMemberFacts(fixture, result.messageId!);
   assert.deepEqual(
-    facts.map((fact) => [fact.projectionId, fact.externalActorId, fact.handleAtSendTime, fact.resolutionReason]),
-    [[present!.id, "UPRESENT", "ada", "explicit_projection"]],
-    "only a member this binding currently observes is styled; departed and unobserved members stay plain text",
+    facts,
+    [{ projectionId: members.get("UPRESENT")!.id, label: "+slack:ada", start: 3, end: 13, reason: "explicit_projection" }],
+    "only a member this binding currently observes gets a fact; departed and unobserved members stay plain text",
   );
-  assert.ok(!facts.some((fact) => fact.projectionId === unobserved!.id));
+  assert.equal(message!.content.slice(facts[0]!.start!, facts[0]!.end!), facts[0]!.label);
   const raftMentions = await fixture.db.select().from(messageMentions)
     .where(eq(messageMentions.messageId, result.messageId!));
   assert.equal(raftMentions.length, 0, "a Slack member is not a Raft principal and is never notified");
+});
+
+test("a picked Slack member's fact stores the exact label written: handle, quoted display name, escapes and code spans", async () => {
+  const fixture = await seedFixture("public", "slack");
+  const members = await seedPickedSlackMembers(fixture, [
+    { id: "UHANDLE", displayName: "Tygg", handles: ["tygg"], observed: "active" },
+    { id: "UDISPLAY", displayName: "Bob Smith", handles: [], observed: "active" },
+    { id: "UMARKUP", displayName: "john_doe", handles: ["john_doe"], observed: "active" },
+    { id: "USTARS", displayName: "Ann *bold* & $x$", handles: [], observed: "active" },
+    { id: "UWWW", displayName: "www.example.com", handles: [], observed: "active" },
+    { id: "UBACKSLASHN", displayName: "line\\nbreak", handles: [], observed: "active" },
+  ]);
+  // An emoji (two UTF-16 code units) and a CJK character come before the
+  // first label: the offsets are JS string indices into the stored body.
+  const content = "😀中 <@UHANDLE> <@UDISPLAY> <@UMARKUP> <@USTARS> <@UWWW> <@UBACKSLASHN> done";
+  await enqueue(fixture, "event-picked-labels", payload(fixture, "provider-picked-labels", null, content));
+  const result = await process(fixture);
+  assert.equal(result.kind, "committed", JSON.stringify(result));
+
+  const [message] = await fixture.db.select().from(messages).where(eq(messages.id, result.messageId!));
+  const expectedLabels = [
+    "+slack:tygg",
+    "+slack:\"Bob Smith\"",
+    "+slack:john\\_doe",
+    "+slack:\"Ann \\*bold\\* \\& \\$x\\$\"",
+    "`+slack:www.example.com`",
+    "`+slack:\"line\\\\nbreak\"`",
+  ];
+  assert.equal(message!.content, `😀中 ${expectedLabels.join(" ")} done`);
+  const facts = await pickedMemberFacts(fixture, result.messageId!);
+  assert.deepEqual(facts.map((fact) => fact.label), expectedLabels);
+  assert.equal(facts[0]!.start, "😀中 ".length);
+  assert.equal(facts[0]!.start, 4, "UTF-16 code units: the emoji counts 2, the CJK character 1");
+  for (const fact of facts) {
+    assert.equal(message!.content.slice(fact.start!, fact.end!), fact.label, `${fact.label} is at its span`);
+  }
+  assert.deepEqual(
+    facts.map((fact) => fact.projectionId),
+    ["UHANDLE", "UDISPLAY", "UMARKUP", "USTARS", "UWWW", "UBACKSLASHN"].map((id) => members.get(id)!.id),
+  );
+  assert.equal((await fixture.db.select().from(messageMentions)).length, 0);
+});
+
+test("two picked Slack members with the same display name each get their own fact and place", async () => {
+  const fixture = await seedFixture("public", "slack");
+  const members = await seedPickedSlackMembers(fixture, [
+    { id: "USAME1", displayName: "Sam Lee", handles: [], observed: "active" },
+    { id: "USAME2", displayName: "Sam Lee", handles: [], observed: "active" },
+  ]);
+  // `+slack:tygg` typed by hand is only text: no fact covers it.
+  await enqueue(fixture, "event-same-names", payload(fixture, "provider-same-names", null, "<@USAME1> and <@USAME2>, typed +slack:tygg"));
+  const result = await process(fixture);
+  assert.equal(result.kind, "committed", JSON.stringify(result));
+  const [message] = await fixture.db.select().from(messages).where(eq(messages.id, result.messageId!));
+  assert.equal(message!.content, "+slack:\"Sam Lee\" and +slack:\"Sam Lee\", typed +slack:tygg");
+  assert.deepEqual(await pickedMemberFacts(fixture, result.messageId!), [
+    { projectionId: members.get("USAME1")!.id, label: "+slack:\"Sam Lee\"", start: 0, end: 16, reason: "explicit_projection" },
+    { projectionId: members.get("USAME2")!.id, label: "+slack:\"Sam Lee\"", start: 21, end: 37, reason: "explicit_projection" },
+  ]);
+});
+
+test("a picked Slack member's place counts the user groups written before it", async () => {
+  const fixture = await seedFixture("public", "slack");
+  const members = await seedPickedSlackMembers(fixture, [
+    { id: "UPRESENT", displayName: "Ada Lovelace", handles: ["ada"], observed: "active" },
+  ]);
+  const providerUsergroupId = "SAGENT123";
+  await enqueue(fixture, "event-group-then-member", {
+    ...payload(fixture, "provider-group-then-member"),
+    schema: "external-inbound-normalized-event.v3",
+    providerFileIds: [],
+    providerAgentMentions: [{ providerUsergroupId, handle: "x" }],
+    content: `<!subteam^${providerUsergroupId}|@x> and <!subteam^SOTHER99|@a-much-longer-group-label> then <@UPRESENT>`,
+  });
+  const result = await process(fixture, dependencies(fixture, {
+    async resolveProviderAgentMentionHandles() {
+      return [{ agentId: fixture.agent.id, providerUsergroupId, handle: "managed-agent-handle" }];
+    },
+  }));
+  assert.equal(result.kind, "committed", JSON.stringify(result));
+  const [message] = await fixture.db.select().from(messages).where(eq(messages.id, result.messageId!));
+  assert.equal(message!.content, `@${fixture.agent.name} and +slack:a-much-longer-group-label then +slack:ada`);
+  const facts = await pickedMemberFacts(fixture, result.messageId!);
+  assert.deepEqual(facts.map((fact) => [fact.projectionId, fact.label]), [[members.get("UPRESENT")!.id, "+slack:ada"]]);
+  assert.equal(facts[0]!.start, message!.content.length - "+slack:ada".length);
+  assert.equal(facts[0]!.end, message!.content.length);
+});
+
+test("a Slack edit rewrites picked members' facts with the body, and drops one no longer written", async () => {
+  const fixture = await seedFixture("public", "slack");
+  const members = await seedPickedSlackMembers(fixture, [
+    { id: "UPRESENT", displayName: "Ada Lovelace", handles: ["ada"], observed: "active" },
+    { id: "UOTHER", displayName: "Bob Smith", handles: [], observed: "active" },
+  ]);
+  await enqueue(fixture, "original", payload(fixture, "1785758340.000001", null, "<@UPRESENT> and <@UOTHER>"));
+  const original = await process(fixture);
+  assert.equal(original.kind, "committed");
+  assert.deepEqual((await pickedMemberFacts(fixture, original.messageId!)).map((fact) => [fact.label, fact.start]), [
+    ["+slack:ada", 0],
+    ["+slack:\"Bob Smith\"", 15],
+  ]);
+
+  await enqueue(fixture, "edit-1", editPayload(fixture, "1785758340.000001", "1785758400.000002", "now just <@UOTHER>"));
+  assert.equal((await process(fixture)).kind, "committed");
+  const [edited] = await fixture.db.select().from(messages).where(eq(messages.id, original.messageId!));
+  assert.equal(edited!.content, "now just +slack:\"Bob Smith\"");
+  assert.deepEqual(await pickedMemberFacts(fixture, original.messageId!), [
+    { projectionId: members.get("UOTHER")!.id, label: "+slack:\"Bob Smith\"", start: 9, end: 27, reason: "explicit_projection" },
+  ]);
+
+  await enqueue(fixture, "edit-2", editPayload(fixture, "1785758340.000001", "1785758400.000003", "nobody picked, typed +slack:ada"));
+  assert.equal((await process(fixture)).kind, "committed");
+  assert.deepEqual(await pickedMemberFacts(fixture, original.messageId!), []);
+  assert.equal((await fixture.db.select().from(messageMentions)).length, 0);
 });
 
 test("inbound mention of an unlinked provider user mints no Raft mention rows", async () => {

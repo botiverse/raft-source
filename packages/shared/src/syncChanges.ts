@@ -101,6 +101,10 @@ export const SYNC_CHANNEL_SCOPE_SNAPSHOTS = ["channels", "channel_members", "inb
  * - agent: id = agent id; a GET /api/agents item.
  * - machine: id = machine id; an item of `machines` in
  *   GET /api/servers/:id/machines. Only for viewers holding `viewMachines`.
+ *   Also sent for each online/offline transition `machine:status` pushes; the
+ *   row carries the status the machine has at the pull. A machine whose
+ *   server replica dies with its socket open turns offline without one: only
+ *   a reload of `machines` shows that.
  * - sidebar_order: id = server id; the GET /api/servers/:id/sidebar-order body.
  * - server_order: id = the viewer's user id; the GET /api/servers/order body.
  * - message (RFC 082 §4.4): id = message id; the message as the viewer's

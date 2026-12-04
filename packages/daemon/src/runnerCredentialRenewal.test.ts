@@ -5,6 +5,8 @@
 import assert from "node:assert/strict";
 import {
   __resetRunnerCredentialRenewalForTest,
+  AGENT_CREDENTIAL_REFUSED_RECHECK_MS,
+  isRunnerCredentialRefused,
   currentRunnerCredentialKey,
   expiringRunnerCredentialCount,
   fetchWithRunnerCredential,
@@ -57,6 +59,9 @@ function setup(options: {
   mint?: () => Promise<RunnerCredential>;
   held?: () => boolean;
   random?: number;
+  notice?: (agentId: string, launchId: string | null, text: string) => boolean;
+  /** #154: the tracked key is a dormant launch's; `retired` collects retireDormant calls. */
+  dormant?: { retired: string[] };
 } = {}) {
   const renewCalls: Array<{ url: string; body: unknown; authorization: string | null }> = [];
   const mintCalls: string[] = [];
@@ -79,6 +84,8 @@ function setup(options: {
     isHeld: options.held ?? (() => true),
     recordEvent: (name, attrs, status) => { events.push({ name, attrs, status }); },
     random: () => options.random ?? 0.5,
+    ...(options.notice ? { showRefusedNotice: options.notice } : {}),
+    ...(options.dormant ? { isDormant: () => true, retireDormant: (rootId: string) => { options.dormant!.retired.push(rootId); } } : {}),
   };
   const uninstall = installRunnerCredentialRenewer(deps);
   const track = (expiresInMs = TTL_MS) => trackRunnerCredential({
@@ -640,4 +647,241 @@ test("an expired key whose renewal and mint fail is tried again by itself", asyn
   mintOk = true;
   await vi.advanceTimersByTimeAsync(RUNNER_CREDENTIAL_RENEW_RETRY_MAX_MS);
   assert.equal(currentRunnerCredentialKey(OLD_KEY), MINTED_KEY, "recovered with no call");
+});
+
+// #proj-o11y:#47: a key the server will not take again is not sent in a loop.
+const refusedEvents = (events: Event[]) => events.filter((event) => event.name === "daemon.runner_credential.refused");
+const REVOKED_BODY = { error: "Invalid agent credential", code: "agent_credential_revoked", errorCode: "agent_credential_revoked" };
+/** As core's RunnerCredentialMintError for the server's 404 agent_missing. */
+function mintRefused(): Error {
+  return Object.assign(new Error("HTTP 404 agent_missing"), { status: 404, retryable: false, code: "agent_missing" });
+}
+
+test("a revoked launch key is re-minted once and the request sent once more with the new key", async () => {
+  const t = setup();
+  t.track();
+  const sent: string[] = [];
+  const res = await fetchWithRunnerCredential(OLD_KEY, async (key) => {
+    sent.push(key);
+    return key === OLD_KEY ? json(401, REVOKED_BODY) : json(200, { ok: true });
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(sent, [OLD_KEY, MINTED_KEY]);
+  assert.equal(t.mintCalls.length, 1);
+  assert.equal(currentRunnerCredentialKey(OLD_KEY), MINTED_KEY, "every later use sends the new key");
+  assert.deepEqual(refusedEvents(t.events).map((event) => [event.attrs.outcome, event.attrs.refusal_code]), [["reminted", "agent_credential_revoked"]]);
+  assertNoKeyInAttrs(t.events);
+});
+
+// Teeth: drop the refusedRunnerCredentialResponse check in fetchWithRunnerCredential -> RED (sent grows).
+test("when the re-mint is refused (agent deleted or moved), the key is answered locally, no second mint, one check per 10 minutes", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  const t = setup({ mint: async () => { throw mintRefused(); } });
+  t.track();
+  const sent: string[] = [];
+  const send = async (key: string) => { sent.push(key); return json(401, REVOKED_BODY); };
+
+  const first = await fetchWithRunnerCredential(OLD_KEY, send);
+  assert.equal(first.status, 401);
+  assert.deepEqual(sent, [OLD_KEY]);
+  assert.equal(t.mintCalls.length, 1);
+  assert.equal(isRunnerCredentialRefused(OLD_KEY), true);
+
+  for (let i = 0; i < 20; i += 1) {
+    const local = await fetchWithRunnerCredential(OLD_KEY, send);
+    assert.equal(local.status, 401);
+    assert.deepEqual(await local.json(), REVOKED_BODY, "the server's own refusal, as the CLI reads it");
+  }
+  assert.deepEqual(sent, [OLD_KEY], "nothing more reached the server");
+  assert.equal(t.mintCalls.length, 1, "re-minted once per launch");
+
+  await vi.advanceTimersByTimeAsync(AGENT_CREDENTIAL_REFUSED_RECHECK_MS);
+  await fetchWithRunnerCredential(OLD_KEY, send);
+  await fetchWithRunnerCredential(OLD_KEY, send);
+  assert.deepEqual(sent, [OLD_KEY, OLD_KEY], "one check after the wait, the request beside it stays local");
+  assert.deepEqual(
+    refusedEvents(t.events).map((event) => event.attrs.outcome),
+    ["remint_failed", "refused", "recheck", "still_refused"],
+  );
+  assertNoKeyInAttrs(t.events);
+});
+
+test("a check the server takes again ends the local answers", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  setup({ mint: async () => { throw mintRefused(); } });
+  const KEY = "sk_agent_untracked_secret";
+  let accept = false;
+  const sent: string[] = [];
+  const send = async (key: string) => { sent.push(key); return accept ? json(200, {}) : json(401, { code: "agent_credential_unknown" }); };
+  await fetchWithRunnerCredential(KEY, send);
+  assert.equal(isRunnerCredentialRefused(KEY), true, "an untracked key is answered locally too (no re-mint)");
+  accept = true;
+  await vi.advanceTimersByTimeAsync(AGENT_CREDENTIAL_REFUSED_RECHECK_MS);
+  assert.equal((await fetchWithRunnerCredential(KEY, send)).status, 200);
+  assert.equal((await fetchWithRunnerCredential(KEY, send)).status, 200);
+  assert.equal(sent.length, 3);
+  assert.equal(isRunnerCredentialRefused(KEY), false);
+});
+
+test("a 429 agent_credential_refusals_limited waits at least its Retry-After; another 429 or 401 is relayed as it is", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  setup();
+  const KEY = "sk_agent_limited_secret";
+  const sent: string[] = [];
+  const limited = await fetchWithRunnerCredential(KEY, async (key) => {
+    sent.push(key);
+    return json(429, { code: "agent_credential_refusals_limited", retryAfterSeconds: 1800 }, { "retry-after": "1800" });
+  });
+  assert.equal(limited.status, 429);
+  await vi.advanceTimersByTimeAsync(AGENT_CREDENTIAL_REFUSED_RECHECK_MS);
+  const local = await fetchWithRunnerCredential(KEY, async (key) => { sent.push(key); return json(200, {}); });
+  assert.equal(local.status, 429, "still inside the server's 30 minutes");
+  assert.ok(Number(local.headers.get("retry-after")) > 0);
+  assert.equal(sent.length, 1);
+
+  const OTHER = "sk_agent_other_secret";
+  for (const [status, body] of [[429, { code: "RATE_LIMITED" }], [401, { error: "Agent no longer exists" }]] as const) {
+    await fetchWithRunnerCredential(OTHER, async () => json(status, body));
+    assert.equal(isRunnerCredentialRefused(OTHER), false, `${status} ${JSON.stringify(body)} is not a refused key`);
+  }
+});
+
+test("a re-minted key the server refuses again is not re-minted a second time", async () => {
+  const t = setup();
+  t.track();
+  const sent: string[] = [];
+  const res = await fetchWithRunnerCredential(OLD_KEY, async (key) => { sent.push(key); return json(401, REVOKED_BODY); });
+  assert.equal(res.status, 401);
+  assert.deepEqual(sent, [OLD_KEY, MINTED_KEY]);
+  assert.equal(isRunnerCredentialRefused(MINTED_KEY), true);
+  await fetchWithRunnerCredential(OLD_KEY, async (key) => { sent.push(key); return json(401, REVOKED_BODY); });
+  assert.deepEqual(sent, [OLD_KEY, MINTED_KEY], "answered locally");
+  assert.equal(t.mintCalls.length, 1);
+});
+
+test("a re-mint that failed on the way (network, 5xx) is tried again with the refusal after the next check", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  let fail = true;
+  const t = setup({
+    mint: async () => {
+      if (fail) throw Object.assign(new Error("HTTP 503"), { status: 503, retryable: true });
+      return { apiKey: MINTED_KEY, credentialId: "cred-minted", expiresAt: new Date(Date.now() + TTL_MS).toISOString() };
+    },
+  });
+  t.track();
+  const sent: string[] = [];
+  const send = async (key: string) => { sent.push(key); return key === OLD_KEY ? json(401, REVOKED_BODY) : json(200, {}); };
+  assert.equal((await fetchWithRunnerCredential(OLD_KEY, send)).status, 401);
+  assert.equal(isRunnerCredentialRefused(OLD_KEY), true, "answered locally meanwhile");
+  fail = false;
+  await vi.advanceTimersByTimeAsync(AGENT_CREDENTIAL_REFUSED_RECHECK_MS);
+  assert.equal((await fetchWithRunnerCredential(OLD_KEY, send)).status, 200);
+  assert.deepEqual(sent, [OLD_KEY, OLD_KEY, MINTED_KEY]);
+  assert.equal(t.mintCalls.length, 2);
+});
+
+// Teeth: re-mint on refusals_limited too -> a mint call -> RED.
+test("a 429 agent_credential_refusals_limited is never re-minted (it is a limit, not a verdict on the key)", async () => {
+  const t = setup();
+  t.track();
+  const sent: string[] = [];
+  const res = await fetchWithRunnerCredential(OLD_KEY, async (key) => {
+    sent.push(key);
+    return json(429, { code: "agent_credential_refusals_limited", retryAfterSeconds: 600 }, { "retry-after": "600" });
+  });
+  assert.equal(res.status, 429);
+  assert.deepEqual(sent, [OLD_KEY]);
+  assert.equal(t.mintCalls.length, 0);
+  assert.equal(isRunnerCredentialRefused(OLD_KEY), true);
+});
+
+// Teeth: drop the shared refusalRemint promise -> the second request is answered 401 (or mints twice) -> RED.
+test("concurrent refusals share one re-mint, and each request is sent once more with the new key", async () => {
+  let release: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const t = setup({
+    mint: async () => {
+      await gate;
+      return { apiKey: MINTED_KEY, credentialId: "cred-minted", expiresAt: new Date(Date.now() + TTL_MS).toISOString() };
+    },
+  });
+  t.track();
+  const send = async (key: string) => key === OLD_KEY ? json(401, REVOKED_BODY) : json(200, {});
+  const both = Promise.all([fetchWithRunnerCredential(OLD_KEY, send), fetchWithRunnerCredential(OLD_KEY, send)]);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  release!();
+  assert.deepEqual((await both).map((res) => res.status), [200, 200]);
+  assert.equal(t.mintCalls.length, 1);
+});
+
+// Teeth: show the notice with every local answer -> two notices -> RED.
+test("the owner notice is shown once per refused key, and tried again while the agent was busy", async () => {
+  const notices: Array<{ agentId: string; text: string }> = [];
+  let idle = false;
+  setup({
+    mint: async () => { throw mintRefused(); },
+    notice: (agentId, _launchId, text) => {
+      if (!idle) return false;
+      notices.push({ agentId, text });
+      return true;
+    },
+  }).track();
+  const send = async () => json(401, REVOKED_BODY);
+  await fetchWithRunnerCredential(OLD_KEY, send);
+  assert.equal(notices.length, 0, "busy: not shown yet");
+  idle = true;
+  await fetchWithRunnerCredential(OLD_KEY, send);
+  await fetchWithRunnerCredential(OLD_KEY, send);
+  assert.deepEqual(notices.map((notice) => notice.agentId), [AGENT]);
+  assert.match(notices[0]!.text, /Raft credential was revoked/);
+  assert.ok(!/sk_agent_/.test(notices[0]!.text));
+});
+
+// #154: a dormant launch's key (agentDormantLaunch.ts) is renewed like any
+// held key, but a refusal retires it and nothing is ever minted for it.
+// Teeth: drop the isDormant checks and each of these mints a replacement.
+describe("#154 a dormant launch's key", () => {
+  test("is renewed at half-life as any held key", async () => {
+    vi.useFakeTimers();
+    const dormant = { retired: [] as string[] };
+    const { renewCalls, mintCalls, track } = setup({ dormant });
+    track();
+    await vi.advanceTimersByTimeAsync(HALF_LIFE_MS * 1.2);
+    assert.equal(renewCalls.length, 1);
+    assert.equal(currentRunnerCredentialKey(OLD_KEY), NEW_KEY);
+    assert.deepEqual(mintCalls, []);
+    assert.deepEqual(dormant.retired, []);
+  });
+
+  test("refused for good at renewal (409 revoked, 404 gone): retired, never minted afresh", async () => {
+    for (const status of [409, 404, 403]) {
+      __resetRunnerCredentialRenewalForTest();
+      const dormant = { retired: [] as string[] };
+      const { mintCalls, track, events } = setup({ dormant, renew: () => json(status, { code: "runner_credential_renew_refused" }) });
+      track();
+      assert.equal(await renewExpiredRunnerCredential(OLD_KEY), null);
+      assert.deepEqual(mintCalls, [], `${status}: no fresh mint`);
+      assert.deepEqual(dormant.retired, ["cred-old"], `${status}: retired`);
+      assert.equal(renewEvents(events).at(-1)?.attrs.reason, "dormant_refused");
+    }
+  });
+
+  test("a lost answer or a 5xx near expiry waits and tries again: never a fresh mint", async () => {
+    const dormant = { retired: [] as string[] };
+    const { mintCalls, track, events } = setup({ dormant, renew: () => json(503, {}) });
+    track(60_000);
+    assert.equal(await renewExpiredRunnerCredential(OLD_KEY), null);
+    assert.deepEqual(mintCalls, []);
+    assert.deepEqual(dormant.retired, []);
+    assert.equal(renewEvents(events).at(-1)?.attrs.reason, "dormant_no_mint");
+  });
+
+  test("a proxied call refused 401 revoked is not re-minted: the 401 comes back (the proxy ends the dormancy as `reset`)", async () => {
+    const dormant = { retired: [] as string[] };
+    const { mintCalls, track } = setup({ dormant });
+    track();
+    const response = await fetchWithRunnerCredential(OLD_KEY, async () => json(401, { code: "agent_credential_revoked" }));
+    assert.equal(response.status, 401);
+    assert.deepEqual(mintCalls, []);
+  });
 });

@@ -40,6 +40,26 @@ test("prices stay text", () => {
   assert.deepEqual(formulas("$5,$10"), []);
 });
 
+test("CJK prose between two prices stays text", () => {
+  assert.deepEqual(formulas("页上写的是「US $10」，但升级弹窗里只写「$」。"), []);
+  assert.deepEqual(formulas("一个 $5，另一个$"), []);
+  assert.deepEqual(formulas("$１０円$"), []);
+  assert.deepEqual(formulas("$𠮷$"), []);
+  // A backslash that starts no command doesn't make it math.
+  assert.deepEqual(formulas("$5 存在 C:\\ 盘$"), []);
+  // A rejected pair leaves the next one to pair on its own.
+  assert.deepEqual(formulas("价格 $5，公式 $x^2$ 结束"), ["inline:x^2"]);
+  assert.deepEqual(
+    extractRaftMentionHandles("「US $10」，问 @alice 弹窗里只写「$」"),
+    ["alice"],
+  );
+  // A command makes it math, CJK or not.
+  assert.deepEqual(formulas("$\\text{速度}=v$"), ["inline:\\text{速度}=v"]);
+  assert.deepEqual(formulas("中文里 $x^2$ 照常"), ["inline:x^2"]);
+  // Double dollars are unaffected.
+  assert.deepEqual(formulas("$$速度 = v$$"), ["inline:速度 = v"]);
+});
+
 test("single-dollar math stays on one line; escaped dollars are text", () => {
   assert.deepEqual(formulas("$a\nb$"), []);
   assert.deepEqual(formulas("\\$x\\$"), []);

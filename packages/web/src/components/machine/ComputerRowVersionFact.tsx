@@ -10,9 +10,10 @@ import {
 } from "../../utils/computerUpgradeIndicator";
 import StatusDot from "../ui/StatusDot";
 import Tooltip from "../ui/Tooltip";
+import { useDeferredTooltip } from "../ui/DeferredTooltip";
 import { attentionItemLines } from "../../utils/readinessCopy";
 
-type RowMachine = Pick<Machine, "id" | "isComputer" | "status" | "computerVersion" | "versionGate" | "attention">;
+type RowMachine = Pick<Machine, "id" | "isComputer" | "status" | "computerVersion" | "versionGate" | "versionRefusedAt" | "refusedComputerVersion" | "attention">;
 
 /** The version notice's title for a below-floor tier: the row chip's tooltip,
  *  and the row dot's when there is no newer version to name. */
@@ -89,20 +90,26 @@ export function ComputerRowStatusDot({
     : tier.kind !== "none" && availableVersion === null
       ? formatMessage({ id: versionTierTitleId(tier) })
       : formatMessage({ id: descriptor.id }, descriptor.values);
+  const { engaged, defaultOpen, onOpenChange, idleProps } = useDeferredTooltip();
   // #68: the server says a person must act here: the orange light; its
   // tooltip lists each item (what, and who acts by name).
   const attention = machine.attention?.count ?? 0;
   if (!reconnecting && attention > 0) {
     const lines = attentionItemLines(formatMessage, machine.attention);
+    const dot = (
+      <StatusDot
+        {...(engaged ? undefined : idleProps)}
+        className={className}
+        aria-label={lines.join("; ")}
+        presence="error"
+        data-testid={`computer-status-dot-${machine.id}`}
+        data-needs-attention={String(attention)}
+      />
+    );
+    if (!engaged) return dot;
     return (
-      <Tooltip content={<ul className="stack-y-0.5" data-testid={`computer-attention-items-${machine.id}`}>{lines.map((line, index) => <li key={index}>{line}</li>)}</ul>}>
-        <StatusDot
-          className={className}
-          aria-label={lines.join("; ")}
-          presence="error"
-          data-testid={`computer-status-dot-${machine.id}`}
-          data-needs-attention={String(attention)}
-        />
+      <Tooltip defaultOpen={defaultOpen} onOpenChange={onOpenChange} content={<ul className="stack-y-0.5" data-testid={`computer-attention-items-${machine.id}`}>{lines.map((line, index) => <li key={index}>{line}</li>)}</ul>}>
+        {dot}
       </Tooltip>
     );
   }

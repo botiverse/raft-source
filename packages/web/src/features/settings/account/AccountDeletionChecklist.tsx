@@ -28,14 +28,13 @@
  * the cancel line say when ("Delete Account · Effective November 9"); an
  * older server's GET has none, and they name no date. A long list scrolls with the page.
  */
-import { Button, Card, Separator } from "@botiverse/raft-ui";
+import { Button, Card, Separator, Status } from "@botiverse/raft-ui";
 import { Bot, Building2, ChevronRight, CreditCard, Trash2, Undo2, Unlink } from "lucide-react";
 import { currentDate } from "@botiverse/raft-shared";
 import { useCallback, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
 
-import AttentionDot from "../../../components/ui/AttentionDot";
 import type { AccountDeletionChecklist as Checklist, OthersAgentOnComputer, SoleOwnerServer } from "./accountDeletionApi";
 import { accountDeletionAgentGroups, othersAgentOrder, othersAgentsOnComputers } from "./accountDeletionAgentGroups";
 import { AccountDeletionAgentRow } from "./AccountDeletionAgentRow";
@@ -49,7 +48,7 @@ import { SoleOwnerTransferRow } from "./SoleOwnerTransferRow";
 function GroupLabel({ todo = false, children }: { todo?: boolean; children: ReactNode }) {
   return (
     <h2 className={`m-0 flex items-center gap-2 px-4 pb-0.5 pt-3 text-footnote font-semibold ${todo ? "text-attention-strong" : "text-foreground-hint"}`}>
-      {todo ? <AttentionDot aria-hidden /> : null}
+      {todo ? <Status variant="accent" aria-hidden /> : null}
       {children}
     </h2>
   );
@@ -231,13 +230,13 @@ export function AccountDeletionChecklist({
           <div id="account-deletion-why" className="stack-y-1" data-testid="account-deletion-why">
             {blocking.length > 0 ? (
               <p className="m-0 flex items-center gap-2 text-body text-foreground">
-                <AttentionDot aria-hidden />
+                <Status variant="accent" aria-hidden />
                 {formatMessage({ id: "accountDeletion.whyBlocked" }, { servers: formatList(blocking.map((server) => server.name), { type: "conjunction" }) })}
               </p>
             ) : null}
             {othersAgents.length > 0 ? (
               <p className="m-0 flex items-center gap-2 text-body text-foreground" data-testid="account-deletion-why-others-agents">
-                <AttentionDot aria-hidden />
+                <Status variant="accent" aria-hidden />
                 {formatMessage({ id: "accountDeletion.whyBlockedOthersAgents" }, { count: othersAgents.length })}
               </p>
             ) : null}

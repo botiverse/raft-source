@@ -12,6 +12,7 @@ import {
   DialogTitle,
   ListRow,
   ListRowBody,
+  helperText,
 } from "@botiverse/raft-ui";
 import { currentTimeMs } from "@botiverse/raft-shared";
 import type { ProcJobsSnapshotJob } from "@botiverse/raft-shared";
@@ -79,7 +80,7 @@ export function MachineAgentProcJobs({
             <DialogClose aria-label={formatMessage({ id: "common.confirm.closeDialog" })} />
           </DialogHeader>
           <DialogBody>
-            <DialogDescription>{formatMessage({ id: "machine.procJobs.stopBody" }, { agent: agentName })}</DialogDescription>
+            <DialogDescription>{helperText(formatMessage({ id: "machine.procJobs.stopBody" }, { agent: agentName }), { why: "consequence", about: "job" })}</DialogDescription>
           </DialogBody>
           <DialogFooter>
             <DialogClose render={<Button variant="ghost" size="lg" disabled={busy} />}>{formatMessage({ id: "machine.procJobs.cancel" })}</DialogClose>

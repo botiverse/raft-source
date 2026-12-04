@@ -67,7 +67,7 @@ export function McpConnectionRow({
     if (renaming === null || !renaming.trim()) return;
     if (await onRename(connection, renaming.trim())) setRenaming(null);
   }, [connection, onRename, renaming]);
-  const statusVariant = connection.status === "ready" ? "success" : connection.status === "pending" ? "warning" : "danger";
+  const statusVariant = connection.status === "ready" ? "success" : "warning";
 
   return (
     <SurfaceListItem interactive={false} data-testid="mcp-connection-row" data-connection-id={connection.id} className="flex w-full flex-col gap-2">
@@ -104,7 +104,7 @@ export function McpConnectionRow({
               <span className="font-mono text-mono-meta text-foreground-muted">{connection.headerNames.join(", ")}</span>
             ) : null}
           </div>
-          {connection.lastError ? <div className="mt-1 text-caption text-danger">{connection.lastError}</div> : null}
+          {connection.lastError ? <div className="mt-1 text-caption text-danger-strong">{connection.lastError}</div> : null}
         </div>
         {canManage && renaming === null && !children ? (
           <div className="flex shrink-0 items-center gap-2">

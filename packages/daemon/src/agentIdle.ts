@@ -13,6 +13,20 @@ export interface AgentIdleFacts {
   turnEnded: boolean;
   /** Background tasks or subagents the turn started that have not ended. */
   backgroundTasks: number;
+  /**
+   * Worker v1: the agent's live Workers (worker/workerHost.ts). They run on
+   * its session's credential, so ending the session takes them back: a
+   * recycle or idle stop waits until none is left.
+   */
+  liveWorkers: number;
+  /**
+   * Of `liveWorkers`, those on another runtime (`--runtime`, WorkerBase.cross):
+   * they run on that runtime's sign-in, not the parent's, so the parent's
+   * used-up quota or rejected sign-in does not stop them. A stop-wait lets
+   * the rest go once the parent cannot run (agentStopWaitReason). Unset:
+   * unknown, and a stop-wait keeps waiting for every Worker.
+   */
+  crossRuntimeWorkers?: number;
   /** Deliveries written to stdin that no turn has consumed yet. */
   unconsumedStdin: number;
   /**
@@ -34,7 +48,7 @@ export interface AgentIdleFacts {
  * Why the agent is not idle, or null when it is. The names are the ones pi
  * rotation already reports in `pi.session.rotation_skipped`.
  */
-export type AgentNotIdleReason = "agent_busy" | "background_tasks" | "delivery_in_flight" | "mention_in_flight";
+export type AgentNotIdleReason = "agent_busy" | "background_tasks" | "workers_running" | "delivery_in_flight" | "mention_in_flight";
 
 /** Options for the idle definition. */
 export interface AgentIdleOptions {
@@ -51,15 +65,25 @@ export interface AgentIdleOptions {
   /**
    * #proj-runtime:#80: a config-change spec restart waits only for the current
    * foreground turn, not background tasks (which can run indefinitely and
-   * would leave the agent stuck on its old config).
+   * would leave the agent stuck on its old config). Workers are not
+   * background tasks: they still count (`ignoreWorkers`).
    */
   ignoreBackgroundTasks?: boolean;
+  /**
+   * Worker v1: drop the live-Workers clause. A config-change spec restart
+   * waits for the parent's Workers up to its cap (oarAgentHost.ts
+   * `SPEC_RESTART_WORKERS_CAP_MS`) and then asks again with this set: the
+   * restart takes them back (`parent_restarted`). The interrupt path, which
+   * only asks whether a foreground turn is running, sets it too.
+   */
+  ignoreWorkers?: boolean;
 }
 
 export function agentNotIdleReason(facts: AgentIdleFacts, options: AgentIdleOptions = {}): AgentNotIdleReason | null {
   if (!facts.turnEnded) return "agent_busy";
   // task #1260: the turn ends while its background tasks still run.
   if (facts.backgroundTasks > 0 && !options.ignoreBackgroundTasks) return "background_tasks";
+  if (facts.liveWorkers > 0 && !options.ignoreWorkers) return "workers_running";
   // A delivery written near the turn end can still sit unread in stdin.
   if ((facts.untoldInbox && !options.ignoreUntoldInbox) || facts.unconsumedStdin > 0 || facts.queuedInputPending) return "delivery_in_flight";
   if (facts.trackedMentionOpen) return "mention_in_flight";
@@ -119,7 +143,9 @@ export interface AgentStopWait {
  * took stays unread on the server, for the target (or the next process).
  *
  * A turn in flight still waits (a deadline bounds it), and so do background
- * tasks: they end without a model turn. Without a live process neither can
+ * tasks: they end without a model turn. Live Workers wait too, unless the
+ * parent's credential is what stops it and none of them runs on another
+ * runtime's (workersStuckOnParentCredential). Without a live process neither can
  * run, and nothing is waited for.
  */
 export function agentStopWaitReason(facts: AgentIdleFacts, runnable: AgentRunnableFacts, options: AgentIdleOptions = {}): AgentStopWait {
@@ -127,8 +153,25 @@ export function agentStopWaitReason(facts: AgentIdleFacts, runnable: AgentRunnab
   if (notIdle === null) return { notIdle, notRunnable: null, settled: null };
   const notRunnable = agentNotRunnableReason(runnable);
   if (notRunnable === null) return { notIdle, notRunnable: null, settled: null };
-  if (notRunnable !== "process_not_alive" && (notIdle === "agent_busy" || notIdle === "background_tasks")) {
+  if (notIdle === "workers_running" && workersStuckOnParentCredential(facts, notRunnable)) {
+    // The Workers settle nothing either; any clause after them only a turn settles.
+    return { notIdle: null, notRunnable, settled: notIdle };
+  }
+  if (notRunnable !== "process_not_alive" && (notIdle === "agent_busy" || notIdle === "background_tasks" || notIdle === "workers_running")) {
     return { notIdle, notRunnable: null, settled: null };
   }
   return { notIdle: null, notRunnable, settled: notIdle };
+}
+
+/**
+ * #wg-agent-migration:#23: Workers on the parent's runtime run on its
+ * credential, so its used-up quota or rejected sign-in stops their turns
+ * too; a stop-wait for them waited out its whole deadline (10 min on a
+ * /migrate). Not so for a Worker on another runtime (its own sign-in), nor
+ * when the count of those is unknown. A runtime mismatch is the parent
+ * process's fence, not the credential's: Workers still wait.
+ */
+function workersStuckOnParentCredential(facts: AgentIdleFacts, notRunnable: AgentNotRunnableReason): boolean {
+  if (notRunnable !== "quota_exhausted" && notRunnable !== "credential_invalid") return false;
+  return facts.crossRuntimeWorkers === 0;
 }

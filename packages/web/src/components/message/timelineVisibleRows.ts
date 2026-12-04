@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import type { VirtualListApi } from "@botiverse/raft-ui";
-import { messageTimelineRowKey, VISIBLE_ROW_MIN_PX } from "./messageTimelineShared";
+import { messageTimelineRowKey, VISIBLE_ROW_MIN_PX, VISIBLE_WINDOW_REPORT_INTERVAL_MS } from "./messageTimelineShared";
+import { messageRowElements } from "./timelineTopRow";
 import type { MessageTimelineRow } from "./messageTimelineShared";
 
 // What is in a timeline's view (MessageTimelineHandle getVisibleMessageIds,
@@ -118,4 +119,82 @@ export function useViewportChangeNotifier(
   useEffect(() => { notify(); }, [rows, notify]);
   useEffect(() => notify, [notify]);
   return notify;
+}
+
+/**
+ * The timeline's visible window (MessageTimelineProps onVisibleMessageWindowChange):
+ * the message rows in view, plus as many again below them, roughly one
+ * viewport of lookahead (the rows below the view aren't mounted, so the
+ * lookahead is taken from the messages). `schedule` reports it throttled:
+ * immediate when the last report is older than the interval, otherwise one
+ * trailing report (in a frame) at the end of the interval; an unchanged
+ * window is not reported again. `clear` reports an empty window once.
+ */
+export function useVisibleWindowReport(
+  listEl: () => HTMLElement | null,
+  messagesRef: { readonly current: readonly { id: string }[] },
+  onChange: ((ids: string[]) => void) | undefined,
+): { schedule: () => void; clear: () => void } {
+  const onChangeRef = useRef(onChange);
+  useLayoutEffect(() => {
+    onChangeRef.current = onChange;
+  });
+  const lastKeyRef = useRef("");
+  const report = useCallback(() => {
+    const el = listEl();
+    const callback = onChangeRef.current;
+    if (!el || !callback) return;
+    const rect = el.getBoundingClientRect();
+    const ids: string[] = [];
+    for (const row of messageRowElements(el)) {
+      const r = row.getBoundingClientRect();
+      if (r.bottom >= rect.top && r.top <= rect.bottom && row.dataset.timelineMessageId) {
+        ids.push(row.dataset.timelineMessageId);
+      }
+    }
+    if (ids.length > 0) {
+      const all = messagesRef.current;
+      const last = all.findIndex((m) => m.id === ids[ids.length - 1]);
+      if (last >= 0) {
+        for (const m of all.slice(last + 1, last + 1 + ids.length)) ids.push(m.id);
+      }
+    }
+    const key = ids.join("|");
+    if (key === lastKeyRef.current) return;
+    lastKeyRef.current = key;
+    callback(ids);
+  }, [listEl, messagesRef]);
+  const lastReportAtRef = useRef(Number.NEGATIVE_INFINITY);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const frameRef = useRef<number | null>(null);
+  const schedule = useCallback(() => {
+    if (!onChangeRef.current) return;
+    if (timerRef.current !== null || frameRef.current !== null) return;
+    const run = () => {
+      lastReportAtRef.current = performance.now();
+      report();
+    };
+    const wait = lastReportAtRef.current + VISIBLE_WINDOW_REPORT_INTERVAL_MS - performance.now();
+    if (wait <= 0) {
+      run();
+      return;
+    }
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      frameRef.current = requestAnimationFrame(() => {
+        frameRef.current = null;
+        run();
+      });
+    }, wait);
+  }, [report]);
+  useEffect(() => () => {
+    if (timerRef.current !== null) clearTimeout(timerRef.current);
+    if (frameRef.current !== null) cancelAnimationFrame(frameRef.current);
+  }, []);
+  const clear = useCallback(() => {
+    if (!lastKeyRef.current) return;
+    lastKeyRef.current = "";
+    onChangeRef.current?.([]);
+  }, []);
+  return { schedule, clear };
 }

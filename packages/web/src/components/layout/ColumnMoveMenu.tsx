@@ -1,4 +1,4 @@
-import { useContext, useMemo } from "react";
+import { useCallback, useContext, useMemo } from "react";
 import type { ReactNode } from "react";
 import { DropdownMenuItem } from "@botiverse/raft-ui";
 
@@ -12,20 +12,29 @@ import { RowRegionContext } from "./rowPlanStore";
  * shown only where the section can move (task/columnMoves). `region` defaults to the panel's (RowRegionContext).
  * `lead`: drawn before them only when there is one to draw (a separator, where they may be the only items of the
  * menu's last group: the Artifact's ⋯ for another server's reader, who has no Follow), so no group is left empty.
+ * `onMove`: told which one was chosen, before it moves (the thread's conversation_header_action_selected).
  */
-export function ColumnMoveMenuItems({ region, lead }: { region?: string; lead?: ReactNode }) {
+export function ColumnMoveMenuItems({ region, lead, onMove }: { region?: string; lead?: ReactNode; onMove?: (direction: "left" | "right") => void }) {
   const contextRegion = useContext(RowRegionContext);
   const items = useColumnMoveItems(region ?? contextRegion);
   return (
     <>
       {items.length > 0 ? lead : null}
-      {items.map((item) => (
-        <DropdownMenuItem key={item.id} onClick={item.onSelect} data-testid={item.testId}>
-          {item.icon}
-          {item.label}
-        </DropdownMenuItem>
-      ))}
+      {items.map((item) => <ColumnMoveMenuItem key={item.id} item={item} onMove={onMove} />)}
     </>
+  );
+}
+
+function ColumnMoveMenuItem({ item, onMove }: { item: ColumnMenuItem; onMove?: (direction: "left" | "right") => void }) {
+  const select = useCallback(() => {
+    onMove?.(item.id === "move-left" ? "left" : "right");
+    item.onSelect();
+  }, [item, onMove]);
+  return (
+    <DropdownMenuItem onClick={select} data-testid={item.testId}>
+      {item.icon}
+      {item.label}
+    </DropdownMenuItem>
   );
 }
 

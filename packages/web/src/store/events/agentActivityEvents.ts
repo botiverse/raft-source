@@ -10,13 +10,14 @@ import { getToolActivityLabel, isAgentActivity, normalizeActivityDetailKind } fr
 import type { AgentActivity, AgentActivityDetailKind, CredentialHoldActivityDiagnostic, DeliveryConsumptionActivityDiagnostic, RuntimeErrorCode, SpawnFailureActivityDiagnostic, ToolStuckActivityDiagnostic, TrajectoryEntry, WakeCrashLoopActivityDiagnostic } from "@botiverse/raft-shared";
 
 import { ACTIVITY_DETAIL_BUCKET_BY_KIND } from "./agentActivityDetailBuckets";
-import { attachSocketTypedCarriers } from "./activityTypedCarriers";
+import { attachSocketTypedCarriers, sameDeliveryHoldCarrier } from "./activityTypedCarriers";
+import type { DeliveryHoldCarrier, RunningWorkersCarrier } from "./activityTypedCarriers";
 import type { AgentActivityDetailBucket } from "./agentActivityDetailBuckets";
 
 export const MAX_ACTIVITY_LOG_ENTRIES = 200;
 export const MAX_TRAJECTORY_ENTRIES = 500;
 
-export interface AgentActivityState {
+export interface AgentActivityState extends DeliveryHoldCarrier, RunningWorkersCarrier {
   activity: AgentActivity;
   activityDetail: string;
   detailKind: AgentActivityDetailKind;
@@ -126,7 +127,7 @@ export interface AgentActivityDomainState {
 }
 
 export type AgentActivityEvent =
-  | {
+  | ({
       kind: "patch:socket-activity";
       agentId: string;
       activity: string | undefined;
@@ -145,7 +146,7 @@ export type AgentActivityEvent =
       toolStuck?: ToolStuckActivityDiagnostic;
       credentialHold?: CredentialHoldActivityDiagnostic;
       activityErrorCode?: RuntimeErrorCode;
-    }
+    } & DeliveryHoldCarrier & RunningWorkersCarrier)
   | {
       kind: "patch:trajectory-append";
       agentId: string;
@@ -580,8 +581,8 @@ function activityStateEqual(a: AgentActivityState | undefined, b: AgentActivityS
     // stuck episode (and its queue count) must count as a change of its own.
     && a.toolStuck?.quietSinceMs === b.toolStuck?.quietSinceMs
     && a.toolStuck?.queuedMessages === b.toolStuck?.queuedMessages
-    && a.credentialHold?.reason === b.credentialHold?.reason
-    && a.errorCode === b.errorCode;
+    && a.credentialHold?.reason === b.credentialHold?.reason && sameDeliveryHoldCarrier(a, b)
+    && a.errorCode === b.errorCode && a.runningWorkers === b.runningWorkers; // a Worker starting or ending changes only the count
 }
 
 function producerSeqConflictBasis(

@@ -18,6 +18,7 @@ import { createServer } from "../services/serverService";
 import { registerMachine } from "../services/machineService";
 import { attachComputer } from "../services/computerCredentialService";
 import { verifyScopeAttestation } from "../lib/scopeAttestation";
+import { waitForRequestSpans } from "../test/handlerTraceEvents";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -166,11 +167,12 @@ test("POST /internal/machine/scope-attestation records sanitized breakdown trace
       }),
     });
     assert.equal(res.status, 200);
+    await res.text();
 
-    const span = sink.getAllSpans().find((candidate) =>
+    const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
       candidate.name === "server.http.request"
       && candidate.attrs?.route_pattern === "/internal/machine/scope-attestation"
-    );
+    ));
     assert.ok(span, "expected machine scope-attestation root span");
 
     const eventNames = span.events
@@ -574,19 +576,13 @@ async function postTraceBundleAttestation(
   return { status: res.status, metadata: body.metadata };
 }
 
-// Feedback diagnostics no longer ride in ANY signed attestation: they travel
-// as their own machine_evidence object. An old daemon (<= a8039c677) still
-// sends them in transcript metadata; the server strips them (nothing is lost:
-// the worker never read them), warns, and emits a trace event.
-test("daemon trace bundle attestation strips the three feedback diagnostic fields (valid or malformed) with a warning and a trace event", async () => {
+// Feedback diagnostics never ride in a signed attestation: they travel as
+// their own machine_evidence object. Sent here anyway, they are not signed.
+test("daemon trace bundle attestation never signs the three feedback diagnostic fields (valid or malformed)", async () => {
   const previousSecret = process.env.SCOPE_ATTESTATION_SECRET;
   process.env.SCOPE_ATTESTATION_SECRET = "daemon-scope-test-secret";
   const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
-  const warnings: string[] = [];
-  const warn = vi.spyOn(console, "warn").mockImplementation((...args: unknown[]) => { warnings.push(args.map(String).join(" ")); });
   try {
-    const sink = new MemoryTraceSink();
-    app.app.set("serverTracer", new BasicTracer({ sink }));
     const { apiKey } = await seed();
     const credential = "sk_agent_LIVE_TOKEN_abcdef123456";
     const tainted = observedFailureSummaryFixture();
@@ -606,13 +602,7 @@ test("daemon trace bundle attestation strips the three feedback diagnostic field
       assert.equal(metadata.bundleId, "bundle-observed");
       assert.equal(metadata.bundleSizeBytes, 2048);
     }
-    assert.equal(warnings.filter((w) => /stripping unsigned feedback diagnostics/.test(w)).length, 3);
-    const events = sink.getAllSpans().flatMap((span) => span.events).filter((e) => e.name === "machine.trace_bundle.evidence_unsigned");
-    assert.equal(events.length, 3);
-    assert.equal(events[0]!.attrs?.fields, "feedbackMachineState,feedbackTraceTail,observedFailureSummary");
-    assert.equal(events[2]!.attrs?.fields, "observedFailureSummary");
   } finally {
-    warn.mockRestore();
     if (previousSecret === undefined) delete process.env.SCOPE_ATTESTATION_SECRET;
     else process.env.SCOPE_ATTESTATION_SECRET = previousSecret;
     await app.close();

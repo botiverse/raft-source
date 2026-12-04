@@ -108,6 +108,19 @@ function notices(container: HTMLElement): string[] {
   return [...container.querySelectorAll('[data-slot="message-action-card-notice"]')].map((node) => node.textContent ?? "");
 }
 
+test("AppSumo storage refusal after a downgrade avoids inferring usage from zero remaining bytes", async () => {
+  seed("owner", { plan: "pro" });
+  useServerStore.setState({ billing: { plan: "pro", source: "appsumo",
+    usage: { humans: 1, agents: 0, universalSeats: 1 },
+    fileUploadQuota: { month: "2026-11", limitBytes: 1024 ** 3, remainingBytes: 0, usedBytes: 4 * 1024 ** 3 },
+  } as never });
+  renderCard(cardMetadata(), { withDialog: true });
+  act(() => openUpgradeDialog("upload_monthly_quota"));
+  const dialog = await screen.findByRole("dialog");
+  assert.ok(within(dialog).getByText(en["appsumo.uploadLimitTitle"]));
+  assert.doesNotMatch(dialog.textContent ?? "", /1 GiB of 1 GiB/);
+});
+
 test("an unverified AppSumo replacement shows a pending explanation instead of a Stripe offer", async () => {
   seed("owner", { billingPlan: "free" });
   useServerStore.setState({ billing: { plan: "free", source: "server", appsumo: null,
@@ -298,6 +311,8 @@ test("a peer server's copy (a card from before shared channels refused it) shows
   assert.ok(screen.queryByText("Done") === null && screen.queryByText("Upgraded to Pro") === null);
   fireEvent.click(screen.getByRole("button", { name: "Show or hide details" }));
   assert.ok(screen.queryByRole("button", { name: "Upgrade to Pro" }) === null, "no path to the other server's upgrade dialog");
+  // Why: the card is for its own server's members (#triage:5017e689).
+  assert.ok(screen.getByText("Only members of Peer Co can use this card."));
 });
 
 // Past Free the card is still drawn from its spec: the frame takes the plan

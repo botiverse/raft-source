@@ -1,6 +1,5 @@
 import {
   Button,
-  Checkbox,
   Field,
   FieldDescription,
   FieldLabel,
@@ -11,33 +10,35 @@ import {
   ListRowTitle,
   ScrollArea,
   Textarea,
+  helperText,
+  Text,
+  TextLink,
 } from "@botiverse/raft-ui";
 import { ChoiceList } from "@botiverse/raft-ui/wip";
-import { EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, MAX_JOINT_CHANNEL_SERVERS } from "@botiverse/raft-shared";
 import type { PaywallSurface } from "@botiverse/raft-shared";
 import type { ChoiceListItem } from "@botiverse/raft-ui/wip";
 import { useCallback, useId, useMemo, useRef, useState } from "react";
 import type { ChangeEvent, FormEvent, ReactNode } from "react";
 import { useIntl } from "react-intl";
+import type { IntlShape } from "react-intl";
 import { externalInviteSendFailureCode } from "../../analytics/externalInvites";
 import type { ExternalInviteTracker } from "../../analytics/externalInvites";
 import type { MessageId } from "../../i18n/messages";
 import { openUpgradeDialog } from "../../store/upgradeDialogStore";
-import { useServerFeatureFlag } from "../../store/serverFeatureFlags";
+import { useAuthStore } from "../../store/authStore";
 import { useChannelStore } from "../../store/channelStore";
 import { findStoredChannel } from "../../store/storedChannel";
 import { showToast } from "../toastBridge";
 import Banner from "../ui/Banner";
-import Tooltip from "../ui/Tooltip";
 import FormField from "../ui/FormField";
 import AvatarSlot from "../ui/AvatarSlot";
-import { DialogCardFooter, DialogCommit } from "../ui/NarrowDialog";
-import { inviteeErrorMessage, refusalAsError } from "../externalInvite/externalInviteAccept";
+import { DialogCardFooter, DialogCommit, DialogSheetFooterLink } from "../ui/NarrowDialog";
+import { refusalAsError } from "../externalInvite/externalInviteAccept";
 import type { ConnectableServer } from "../externalInvite/externalInviteAccept";
 import {
   EXTERNAL_INVITE_MAX_EMAILS,
   externalInviteErrorCode,
-  externalInviteErrorMessageId,
+  externalInviteErrorText,
   NO_EMAILS_PREVIEW,
   parseEmailEntries,
   previewExternalInvites,
@@ -63,23 +64,20 @@ const CHANNEL_FULL_ID: MessageId = "channel.externalInvite.error.channelFull";
 /**
  * "This channel is full", with "disconnect a server" among the ways to make
  * room only where the inviter (the host's owner/admin) has that action: a
- * joint channel (servers connected), with external_channels_v1 on for the
- * host (#wg-rbac:#52, #55; channel settings' Connected servers).
+ * joint channel (servers connected; #wg-rbac:#52, #55; channel settings'
+ * Connected servers).
  */
 function useChannelFullMessageId(channelId: string | null): MessageId {
-  // No read of its own: the server's flags come in one batch, already asked
-  // for by the channel around this dialog (external_channels_v1).
-  const flagOn = useServerFeatureFlag(EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, { prefetch: false }).enabled;
   const isJoint = useChannelStore((s) => findStoredChannel(s, channelId)?.type === "joint");
-  return flagOn && isJoint ? "channel.externalInvite.error.channelFullOrDisconnect" : CHANNEL_FULL_ID;
+  return isJoint ? "channel.externalInvite.error.channelFullOrDisconnect" : CHANNEL_FULL_ID;
 }
 
-/** A failed preview or send, as the dialog shows it; `upgrade` offers the upgrade dialog (free_external_limit). */
-export type ExternalInviteFailure = { id: MessageId; upgrade: boolean };
+/** A failed preview or send, as the dialog shows it: the server's sentence; `upgrade` offers the upgrade dialog (free_external_limit, listed). */
+export type ExternalInviteFailure = { text: string; upgrade: boolean };
 
-export function externalInviteFailure(err: unknown): ExternalInviteFailure {
+export function externalInviteFailure(err: unknown, formatMessage: IntlShape["formatMessage"]): ExternalInviteFailure {
   return {
-    id: externalInviteErrorMessageId(err),
+    text: externalInviteErrorText(err, formatMessage),
     upgrade: externalInviteErrorCode(err) === "free_external_limit",
   };
 }
@@ -127,8 +125,12 @@ function SlotsLine({ slotsLeft, taking, channelFullId }: { slotsLeft: number | u
 /**
  * Invite by email: the textarea, its hint and the over-the-limit error.
  * `slotsHint`, when given: the channel's slots as typed so far, under the hint (design E2).
- * `historyHint`: an invitee may connect their server, which then sees the
- * channel's earlier messages (a channel that isn't joint yet and has some).
+ * `channelName` (without its #), when given: the hint is one sentence of who
+ * gets what (an email, with or without a Raft account; only this channel,
+ * its earlier messages too: a Guest reads the one channel, history whole),
+ * #wg-rbac:#125. Without it (Create Channel's own step, the channel not
+ * named yet): the link line, and `historyHint`: an invitee may connect their
+ * server, which then sees the channel's earlier messages.
  */
 export function ExternalInviteEmailsField({
   value,
@@ -137,6 +139,7 @@ export function ExternalInviteEmailsField({
   autoFocus = false,
   slotsHint,
   historyHint = false,
+  channelName,
 }: {
   value: string;
   onChange: (value: string) => void;
@@ -144,6 +147,7 @@ export function ExternalInviteEmailsField({
   autoFocus?: boolean;
   slotsHint?: ReactNode;
   historyHint?: boolean;
+  channelName?: string;
 }) {
   const { formatMessage } = useIntl();
   const textareaId = useId();
@@ -152,8 +156,12 @@ export function ExternalInviteEmailsField({
     <FormField
       label={formatMessage({ id: "channel.externalInvite.dialog.emailsLabel" })}
       htmlFor={textareaId}
-      hint={(
-        <>
+      hint={helperText(
+        channelName ? (
+          <span className="block" data-testid="external-invite-emails-audience">
+            {formatMessage({ id: "channel.externalInvite.dialog.emailsAudience" }, { channel: `#${channelName}` })}
+          </span>
+        ) : <>
           <span className="block" data-testid="external-invite-emails-join-by-link">
             {formatMessage({ id: "channel.externalInvite.dialog.emailsJoinByLink" })}
           </span>
@@ -162,8 +170,8 @@ export function ExternalInviteEmailsField({
               {formatMessage({ id: "channel.externalInvite.dialog.emailsSeeHistory" })}
             </span>
           ) : null}
-          {slotsHint ? <span className="block" data-testid="external-invite-slots-left">{slotsHint}</span> : null}
-        </>
+        </>,
+        { why: "audience", about: "invite email" },
       )}
       error={overBy > 0
         ? formatMessage({ id: "channel.externalInvite.dialog.tooMany" }, { max: EXTERNAL_INVITE_MAX_EMAILS, count: overBy })
@@ -180,6 +188,10 @@ export function ExternalInviteEmailsField({
         autoFocus={autoFocus}
         data-testid="external-invite-emails"
       />
+      {/* How many more fit: a count that changes as they type, read out as a status, not helper text. */}
+      {slotsHint ? (
+        <Text.Sans size="small" role="status" data-testid="external-invite-slots-left">{slotsHint}</Text.Sans>
+      ) : null}
     </FormField>
   );
 }
@@ -211,9 +223,9 @@ export function ExternalInviteServersField({
     value: server.id,
     label: server.name,
     searchText: `${server.name} ${server.slug ?? ""}`,
-    description: server.atLimit ? formatMessage({ id: "externalInvite.connect.atLimit" }) : undefined,
+    meta: server.atLimit ? formatMessage({ id: "externalInvite.connect.atLimit" }) : undefined,
     disabled: server.atLimit === true,
-    media: <AvatarSlot context="list-row" type="server" serverAvatarUrl={server.avatarUrl ?? null} serverInitial={server.name.slice(0, 1)} />,
+    media: <AvatarSlot context="choice-row" type="server" serverAvatarUrl={server.avatarUrl ?? null} serverInitial={server.name.slice(0, 1)} />,
   })), [servers, formatMessage]);
   if (servers.length === 0) return null;
   return (
@@ -233,7 +245,7 @@ export function ExternalInviteServersField({
       />
       {historyHint ? (
         <FieldDescription data-testid="external-invite-servers-history">
-          {formatMessage({ id: "channel.externalInvite.dialog.serversSeeHistory" })}
+          {helperText(formatMessage({ id: "channel.externalInvite.dialog.serversSeeHistory" }), { why: "audience", about: "channel history" })}
         </FieldDescription>
       ) : null}
     </Field>
@@ -250,7 +262,6 @@ function toastServerOutcomes(
   result: SendExternalInvitesResult,
   servers: readonly ConnectableServer[],
   formatMessage: ReturnType<typeof useIntl>["formatMessage"],
-  names: { server: string; channel: string },
 ): void {
   const outcomes = result.servers ?? [];
   if (result.serversFailed) {
@@ -264,89 +275,92 @@ function toastServerOutcomes(
   for (const outcome of outcomes) {
     if (outcome.state !== "refused") continue;
     const name = servers.find((server) => server.id === outcome.serverId)?.name ?? "";
-    // The host's own limit is the plan's sentence of this dialog; the rest are the connecting server's.
-    const hostLimit = outcome.limitSide === "host" || outcome.code === "joint_channel_free_limit_reached" || outcome.code === "joint_channel_plan_limit_reached";
-    // Too many Guests for the joint's party cap (P3): the inviter is the host's
-    // owner or admin, so the next step is theirs (remove some guests).
-    const reason = hostLimit
-      ? formatMessage({ id: "channel.externalInvite.error.freeLimit" })
-      : outcome.code === "joint_party_limit"
-        ? formatMessage({ id: "channel.edit.convertJointPartyLimit" }, { channel: names.channel, max: MAX_JOINT_CHANNEL_SERVERS })
-        : formatMessage({ id: inviteeErrorMessage(refusalAsError(outcome), "connect", { id: outcome.serverId }).id }, { target: name, channel: names.channel, server: names.server, inviter: "" });
+    // The server's sentence (its codes only picked wording, #wg-ax:#13 P3).
+    const reason = externalInviteErrorText(refusalAsError(outcome), formatMessage);
     showToast({ title: formatMessage({ id: "channel.externalInvite.serverRefused" }, { server: name }), description: reason, type: "error" });
   }
 }
 
 /**
- * `hint`: why the row can't be invited, as its status's tooltip.
- * `connectInvite`: a member of the Server, added directly or already in the
- * channel, who may also be sent an invite to connect a server of theirs
- * ("Invite to connect their server").
+ * The viewer's own address among those typed: inviting yourself sends
+ * nothing (AppFather, #wg-rbac:#126). As the server names it (`self`), and,
+ * until every server does, the typed address that is the signed-in account's
+ * (compared only with the viewer's own, so it tells nothing of anyone else;
+ * Warden). The server refuses it too.
  */
-type ReviewRow = { key: string; email: string; status: MessageId; values?: Record<string, string>; hint?: MessageId; invites: boolean; connectInvite?: boolean };
-
-/**
- * One row per address in the order people read the result: who gets an
- * invite, who is added (members of the Server, design A2), then who doesn't
- * and why.
- */
-function reviewRows(preview: ExternalInvitePreview): ReviewRow[] {
-  const rows: ReviewRow[] = [];
-  const seenDuplicates = new Set<string>();
-  for (const email of preview.valid) {
-    rows.push({ key: `valid:${email}`, email, status: "channel.externalInvite.dialog.status.willInvite", invites: true });
-  }
-  for (const email of preview.alreadyMembers) {
-    rows.push({ key: `member:${email}`, email, status: "channel.externalInvite.dialog.status.willAdd", invites: true, connectInvite: true });
-  }
-  for (const email of preview.duplicates) {
-    // Three copies of one address read as one note, not two.
-    if (seenDuplicates.has(email)) continue;
-    seenDuplicates.add(email);
-    rows.push({ key: `duplicate:${email}`, email, status: "channel.externalInvite.dialog.status.duplicate", invites: false });
-  }
-  for (const email of preview.alreadyPending) {
-    rows.push({ key: `pending:${email}`, email, status: "channel.externalInvite.dialog.status.alreadyInvited", invites: false });
-  }
-  // A member of the Server already here may still be invited to connect: the
-  // checkbox, not the status, says whether they are; the channel's own Guest is not.
-  const inChannelMembers = new Set(preview.alreadyInChannelMembers ?? []);
-  for (const email of preview.alreadyInChannel ?? []) {
-    rows.push(inChannelMembers.has(email)
-      ? { key: `in-channel:${email}`, email, status: "channel.externalInvite.dialog.status.memberInChannel", invites: false, connectInvite: true }
-      : { key: `in-channel:${email}`, email, status: "channel.externalInvite.dialog.status.alreadyInChannel", invites: false });
-  }
-  // A Guest belongs to one channel: blocked, naming it only when the server did (the inviter can see it).
-  for (const { email, channelName } of preview.guestsElsewhere ?? []) {
-    rows.push(channelName
-      ? { key: `guest:${email}`, email, status: "channel.externalInvite.dialog.status.guestElsewhere", values: { channel: `#${channelName}` }, hint: "channel.externalInvite.dialog.status.guestElsewhereHint", invites: false }
-      : { key: `guest:${email}`, email, status: "channel.externalInvite.dialog.status.guestElsewhereUnnamed", hint: "channel.externalInvite.dialog.status.guestElsewhereUnnamedHint", invites: false });
-  }
-  preview.invalid.forEach((entry, index) => {
-    rows.push({ key: `invalid:${index}:${entry}`, email: entry, status: "channel.externalInvite.dialog.status.invalid", invites: false });
-  });
-  return rows;
+function selfEmails(preview: ExternalInvitePreview, ownEmail: string | null): string[] {
+  const typed = [...preview.valid, ...(preview.guestsElsewhere ?? []).map((guest) => guest.email), ...preview.alreadyMembers, ...(preview.alreadyInChannelMembers ?? [])];
+  const own = ownEmail ? typed.filter((email) => email.toLowerCase() === ownEmail) : [];
+  return [...new Set([...(preview.self ?? []), ...own])];
 }
 
 /**
- * "Invite to connect their server" on a member's review row (checked by
- * default): the member is added to the channel either way (or already in
- * it); checked, they are also sent an ordinary invite, so they can connect a
- * server of theirs from it.
+ * Who a send emails, as the review lists them: people outside the Server
+ * (Guests of another channel among them), then the Server's members (those it
+ * adds to the channel, then those in it already). Never the viewer's own
+ * address (`self`, selfEmails).
  */
-function ConnectInviteCheckbox({ email, checked, disabled, onChange }: {
-  email: string;
-  checked: boolean;
-  disabled: boolean;
-  onChange: (email: string, checked: boolean) => void;
-}) {
+function inviteeEmails(preview: ExternalInvitePreview, self: readonly string[]): { outsiders: string[]; members: string[] } {
+  const isSelf = (email: string) => self.includes(email);
+  return {
+    outsiders: [...preview.valid, ...(preview.guestsElsewhere ?? []).map((guest) => guest.email)].filter((email) => !isSelf(email)),
+    members: [...preview.alreadyMembers, ...(preview.alreadyInChannelMembers ?? [])].filter((email) => !isSelf(email)),
+  };
+}
+
+/** A review row: the address and, under "Not sent", why not. */
+type ReviewRow = { key: string; email: string; reason?: MessageId };
+type ReviewGroup = { key: "invited" | "notSent"; title: MessageId; rows: ReviewRow[] };
+
+/**
+ * The review in two groups, by what happens to each address (#wg-rbac:#125,
+ * design v5): "Invited by email", everyone the send emails, as plain rows
+ * with nothing to tell them apart (people outside the Server, Guests of
+ * another channel, the Server's members, added to the channel or in it
+ * already: what each can do is decided on the invite page, for them alone,
+ * so the review never says whether an address has a Raft account); then
+ * "Not sent" and why (already in the channel as its Guest, already invited,
+ * not an email, the viewer's own address). An address typed twice is one
+ * row, one invite.
+ */
+function reviewGroups(preview: ExternalInvitePreview, self: readonly string[]): ReviewGroup[] {
+  const { outsiders, members } = inviteeEmails(preview, self);
+  const invited: ReviewRow[] = [...outsiders, ...members].map((email) => ({ key: `invited:${email}`, email }));
+  const inChannelMembers = new Set(preview.alreadyInChannelMembers ?? []);
+  const notSent: ReviewRow[] = [];
+  for (const email of self) notSent.push({ key: `self:${email}`, email, reason: "channel.externalInvite.dialog.status.self" });
+  for (const email of preview.alreadyInChannel ?? []) {
+    if (!inChannelMembers.has(email) && !self.includes(email)) notSent.push({ key: `in-channel:${email}`, email, reason: "channel.externalInvite.dialog.status.alreadyInChannel" });
+  }
+  for (const email of preview.alreadyPending) notSent.push({ key: `pending:${email}`, email, reason: "channel.externalInvite.dialog.status.alreadyInvited" });
+  preview.invalid.forEach((entry, index) => {
+    notSent.push({ key: `invalid:${index}:${entry}`, email: entry, reason: "channel.externalInvite.dialog.status.invalid" });
+  });
+  const groups: ReviewGroup[] = [
+    { key: "invited", title: "channel.externalInvite.dialog.group.invited", rows: invited },
+    { key: "notSent", title: "channel.externalInvite.dialog.group.notSent", rows: notSent },
+  ];
+  return groups.filter((group) => group.rows.length > 0);
+}
+
+/** One group of the review: its heading, then its rows (a display-only list, named by the heading). */
+function ReviewGroupList({ group }: { group: ReviewGroup }) {
   const { formatMessage } = useIntl();
-  const handleChange = useCallback((next: boolean) => onChange(email, next), [email, onChange]);
+  const headingId = useId();
   return (
-    <label className="flex min-h-8 select-none items-center gap-2 has-[[data-disabled]]:text-foreground-disabled">
-      <Checkbox checked={checked} disabled={disabled} onCheckedChange={handleChange} data-testid="external-invite-connect-member" />
-      <span className="text-callout font-semibold">{formatMessage({ id: "channel.externalInvite.dialog.inviteToConnect" })}</span>
-    </label>
+    <section aria-labelledby={headingId} className="grid gap-1.5" data-testid={`external-invite-review-group-${group.key}`}>
+      <Text.Sans size="group" render={<h3 id={headingId}>{formatMessage({ id: group.title })}</h3>} />
+      <ListRowGroup>
+        {group.rows.map((row) => (
+          <ListRow key={row.key} variant="plain" interactive={false} data-testid="external-invite-review-row" data-invites={row.reason ? "false" : "true"}>
+            <ListRowBody>
+              <ListRowTitle className="break-all">{row.email}</ListRowTitle>
+              {row.reason ? <ListRowDescription wrap>{formatMessage({ id: row.reason })}</ListRowDescription> : null}
+            </ListRowBody>
+          </ListRow>
+        ))}
+      </ListRowGroup>
+    </section>
   );
 }
 
@@ -362,13 +376,16 @@ function ConnectInviteCheckbox({ email, checked, disabled, onChange }: {
  * server connected sees the channel's earlier messages (the emails' line
  * conditional: those invited may join as a guest instead). `tracker`: the
  * caller's product events for this opening (analytics/externalInvites).
+ * `onConnectServers`, when given: the emails' footer has one quiet link,
+ * "Connect your servers", that opens that dialog (connecting a server of the
+ * viewer's own is its own flow, no invite; #wg-rbac:#125); in a phone sheet,
+ * where the footer is hidden, it ends the body.
  */
 const NO_SERVERS: readonly ConnectableServer[] = [];
 const NO_SERVER_IDS: string[] = [];
 
 export function ExternalInviteSteps({
   channelId,
-  serverName,
   willBecomePrivate,
   dismissLabel,
   onDismiss,
@@ -386,9 +403,9 @@ export function ExternalInviteSteps({
   serversHistoryHint = false,
   upgradeSurface = "external_invite_dialog",
   tracker,
+  onConnectServers,
 }: {
   channelId: string | null;
-  serverName: string;
   willBecomePrivate: boolean;
   dismissLabel: string;
   onDismiss: () => void;
@@ -399,8 +416,8 @@ export function ExternalInviteSteps({
   notice?: ReactNode;
   /**
    * What the review's button does with the addresses; default: send them to
-   * `channelId`. `connectMemberEmails`: the Server's members among them who
-   * are also sent an invite to connect ("Invite to connect").
+   * `channelId`. `connectMemberEmails`: the Server's members among them, each
+   * sent an invite of their own (to connect a server of theirs): all of them.
    */
   commit?: (addresses: string[], serverIds: string[], connectMemberEmails: string[]) => Promise<SendExternalInvitesResult>;
   commitLabel?: MessageId;
@@ -409,26 +426,17 @@ export function ExternalInviteSteps({
   servers?: readonly ConnectableServer[];
   /** The servers already checked where Create Channel's own step left off. */
   initialServerIds?: string[];
-  /** The channel's name, for a refused server's reason. */
+  /** The channel's name, for the emails' audience line. */
   channelName?: string;
   serversHistoryHint?: boolean;
   /** Where its Upgrade (the Free plan's one external channel) is met: the invite dialog, or Create Channel's own review. */
   upgradeSurface?: Extract<PaywallSurface, "external_invite_dialog" | "create_channel">;
   tracker: ExternalInviteTracker;
+  onConnectServers?: () => void;
 }) {
   const { formatMessage } = useIntl();
   const [text, setText] = useState(initialText);
   const [preview, setPreview] = useState<ExternalInvitePreview | null>(initialPreview);
-  // Members whose "Invite to connect" is unchecked (every one is checked when the review opens).
-  const [noConnectInvite, setNoConnectInvite] = useState<ReadonlySet<string>>(() => new Set());
-  const handleConnectInviteChange = useCallback((email: string, checked: boolean) => {
-    setNoConnectInvite((current) => {
-      const next = new Set(current);
-      if (checked) next.delete(email);
-      else next.add(email);
-      return next;
-    });
-  }, []);
   const [serverIds, setServerIds] = useState<string[]>(initialServerIds);
   // The checked servers still offered, in the list's order: what the confirm connects.
   const chosenServers = useMemo(() => servers.filter((server) => serverIds.includes(server.id)), [servers, serverIds]);
@@ -436,17 +444,18 @@ export function ExternalInviteSteps({
   const sendInFlightRef = useRef(false);
   const [error, setError] = useState<ExternalInviteFailure | null>(initialError);
   const { entries, overBy } = useExternalInviteEntries(text);
-  const rows = useMemo(() => (preview ? reviewRows(preview) : []), [preview]);
-  const inviteCount = preview?.valid.length ?? 0;
-  // The Server's members already in the channel whose "Invite to connect" is checked: only an invite to send.
-  const inChannelInvites = useMemo(
-    () => (preview?.alreadyInChannelMembers ?? []).filter((email) => !noConnectInvite.has(email)),
-    [preview, noConnectInvite],
-  );
-  // Invited, added to the channel as members of the Server, members here
-  // invited to connect, or servers connected: what the button does.
-  const actionCount = inviteCount + (preview?.alreadyMembers.length ?? 0) + inChannelInvites.length + chosenServers.length;
-  const reviewsEmails = rows.length > 0;
+  const ownEmail = useAuthStore((s) => s.user?.email?.toLowerCase() ?? null);
+  const self = useMemo(() => (preview ? selfEmails(preview, ownEmail) : []), [preview, ownEmail]);
+  const groups = useMemo(() => (preview ? reviewGroups(preview, self) : []), [preview, self]);
+  // Invites to people outside the Server: Guests of another channel are invited as they are.
+  const outsiderEmails = useMemo(() => (preview ? inviteeEmails(preview, self).outsiders : []), [preview, self]);
+  const inviteCount = outsiderEmails.length;
+  // The Server's members: those the send adds to the channel, and those in
+  // it already; every one is emailed an invite of their own (cindyz, #wg-rbac:#125).
+  const memberEmails = useMemo(() => (preview ? inviteeEmails(preview, self).members : []), [preview, self]);
+  // Invited (outside the Server or a member of it), or servers connected: what the button does.
+  const actionCount = inviteCount + memberEmails.length + chosenServers.length;
+  const reviewsEmails = groups.length > 0;
   // The channel's 30 slots, open invites counted (an older server sends no
   // slotsLeft); each invite and each server checked takes one, members added
   // none. Before the review, as the channel's invites read them (none for a
@@ -478,12 +487,13 @@ export function ExternalInviteSteps({
     if (busy || (entries.length === 0 && chosenServers.length === 0) || overBy > 0) return;
     const review = (checked: ExternalInvitePreview) => {
       setPreview(checked);
-      setNoConnectInvite(new Set());
+      // Counted as the review lists them: everyone emailed, members in the channel too, never the viewer.
+      const invitees = inviteeEmails(checked, selfEmails(checked, ownEmail));
       tracker.reviewed({
-        emails: checked.valid.length + checked.alreadyMembers.length,
+        emails: invitees.outsiders.length + invitees.members.length,
         servers: chosenServers.length,
         historyWarningShown: serversHistoryHint,
-        becomesPrivate: willBecomePrivate,
+        becomesPrivate: willBecomePrivate && invitees.outsiders.length + chosenServers.length > 0,
       });
     };
     // Only servers: nothing for the server to classify.
@@ -497,11 +507,11 @@ export function ExternalInviteSteps({
     try {
       review(await (channelId === null ? previewExternalInvitesForNewChannel(entries) : previewExternalInvites(channelId, entries)));
     } catch (err) {
-      setError(externalInviteFailure(err));
+      setError(externalInviteFailure(err, formatMessage));
     } finally {
       setBusy(false);
     }
-  }, [busy, channelId, entries, overBy, chosenServers, serversHistoryHint, tracker, willBecomePrivate]);
+  }, [busy, channelId, entries, formatMessage, overBy, chosenServers, ownEmail, serversHistoryHint, tracker, willBecomePrivate]);
 
   const handleSend = useCallback(async (event: FormEvent) => {
     event.preventDefault();
@@ -515,10 +525,11 @@ export function ExternalInviteSteps({
     let answered = false;
     try {
       // The previewed addresses, so what is sent is what was reviewed: the
-      // invites, the Server's members the server adds to the channel, and
-      // those already in it who are invited to connect (not added again).
-      const addresses = [...preview.valid, ...preview.alreadyMembers, ...inChannelInvites];
-      const connectMemberEmails = [...preview.alreadyMembers.filter((email) => !noConnectInvite.has(email)), ...inChannelInvites];
+      // invites (Guests of another channel among them), and the Server's
+      // members, added to the channel (or in it already, not added again),
+      // each sent an invite of their own.
+      const addresses = [...outsiderEmails, ...memberEmails];
+      const connectMemberEmails = memberEmails;
       const chosenIds = chosenServers.map((server) => server.id);
       const result = commit
         ? await commit(addresses, chosenIds, connectMemberEmails)
@@ -535,17 +546,17 @@ export function ExternalInviteSteps({
       if (added > 0) {
         showToast({ title: formatMessage({ id: "channel.externalInvite.added" }, { count: added }), type: "success" });
       }
-      toastServerOutcomes(result, servers, formatMessage, { server: serverName, channel: `#${channelName}` });
+      toastServerOutcomes(result, servers, formatMessage);
       sendInFlightRef.current = false;
       onSent();
     } catch (err) {
       sendInFlightRef.current = false;
-      const failure = externalInviteFailure(err);
+      const failure = externalInviteFailure(err, formatMessage);
       if (!answered) tracker.sendFailed(externalInviteSendFailureCode(err, externalInviteErrorCode(err)), failure.upgrade);
       setError(failure);
       setBusy(false);
     }
-  }, [actionCount, busy, channelId, channelName, chosenServers, commit, formatMessage, inChannelInvites, noConnectInvite, onSent, overSlots, preview, servers, serverName, tracker, willBecomePrivate]);
+  }, [actionCount, busy, channelId, chosenServers, commit, formatMessage, memberEmails, onSent, outsiderEmails, overSlots, preview, servers, tracker, willBecomePrivate]);
 
   const handleBack = useCallback(() => {
     if (onBackFromReview) {
@@ -573,11 +584,14 @@ export function ExternalInviteSteps({
         </Button>
       ) : undefined}
     >
-      {formatMessage({ id: error.id === CHANNEL_FULL_ID ? channelFullId : error.id }, { max: EXTERNAL_INVITE_MAX_EMAILS })}
+      {error.text}
     </Banner>
   );
 
-  const privateWarning = willBecomePrivate && (
+  // Only people outside the Server (or a server connected) make it private: a
+  // member's invite leaves a public channel public (#16635). Before the review
+  // no one is sorted yet, so the emails say it as a rule.
+  const privateWarning = willBecomePrivate && (!preview || inviteCount + chosenServers.length > 0) && (
     <Banner intent="warning" data-testid="external-invite-private-warning">
       {formatMessage({ id: "channel.externalInvite.dialog.becomesPrivate" })}
     </Banner>
@@ -595,45 +609,19 @@ export function ExternalInviteSteps({
           </p>
         ) : null}
         {reviewsEmails ? (
-        <ListRowGroup className="max-h-72">
-          {/* The group is the frame (max height, border); the rows scroll in
-              a raft-ui ScrollArea that fills it. Siblings still, so the
-              hairlines between them stay. The rows don't take focus, so the
-              area is a named region (a tab stop once it overflows), and it
-              sits in the dialog's scroller: a scroll at its end carries on. */}
+          // The groups scroll together in a raft-ui ScrollArea. The rows
+          // don't take focus, so the area is a named region (a tab stop once
+          // it overflows), and it sits in the dialog's scroller: a scroll at
+          // its end carries on.
           <ScrollArea
             role="region"
             aria-label={formatMessage({ id: "channel.externalInvite.dialog.reviewListLabel" })}
             overscroll="auto"
-            className="min-h-0 flex-1"
-            contentClassName="flex flex-col"
+            className="max-h-96"
+            contentClassName="stack-y-3"
           >
-          {rows.map((row) => (
-            <ListRow
-              key={row.key}
-              interactive={false}
-              data-testid="external-invite-review-row"
-              data-invites={row.invites ? "true" : "false"}
-            >
-              <ListRowBody>
-                <ListRowTitle className="break-all">{row.email}</ListRowTitle>
-                <ListRowDescription wrap>
-                  {row.hint ? (
-                    <Tooltip content={formatMessage({ id: row.hint }, { server: serverName, ...row.values })}>
-                      <span data-testid="external-invite-review-row-hint">
-                        {formatMessage({ id: row.status }, { server: serverName, ...row.values })}
-                      </span>
-                    </Tooltip>
-                  ) : formatMessage({ id: row.status }, { server: serverName, ...row.values })}
-                </ListRowDescription>
-                {row.connectInvite ? (
-                  <ConnectInviteCheckbox email={row.email} checked={!noConnectInvite.has(row.email)} disabled={busy} onChange={handleConnectInviteChange} />
-                ) : null}
-              </ListRowBody>
-            </ListRow>
-          ))}
+            {groups.map((group) => <ReviewGroupList key={group.key} group={group} />)}
           </ScrollArea>
-        </ListRowGroup>
         ) : null}
         {chosenServers.length > 0 ? (
           <ListRowGroup aria-label={formatMessage({ id: "channel.externalInvite.dialog.serversLabel" })} data-testid="external-invite-review-servers">
@@ -687,9 +675,30 @@ export function ExternalInviteSteps({
       {notice}
       {privateWarning}
       {errorBanner}
-      <ExternalInviteEmailsField value={text} onChange={handleTextChange} overBy={overBy} autoFocus slotsHint={typedSlotsHint} historyHint={serversHistoryHint} />
+      <ExternalInviteEmailsField
+        value={text}
+        onChange={handleTextChange}
+        overBy={overBy}
+        autoFocus
+        slotsHint={typedSlotsHint}
+        historyHint={serversHistoryHint}
+        channelName={channelName || undefined}
+      />
       <ExternalInviteServersField servers={servers} value={serverIds} onChange={setServerIds} disabled={busy} historyHint={serversHistoryHint} />
+      {/* The footer's one quiet link (dialog.md, "The footer"); a phone sheet hides the footer, so there it ends the body. */}
+      {onConnectServers ? (
+        <DialogSheetFooterLink>
+          <TextLink variant="muted" type="button" onClick={onConnectServers} disabled={busy} data-testid="external-invite-connect-servers-sheet">
+            {formatMessage({ id: "channel.externalInvite.dialog.connectServersLink" })}
+          </TextLink>
+        </DialogSheetFooterLink>
+      ) : null}
       <DialogCardFooter>
+        {onConnectServers ? (
+          <TextLink variant="muted" type="button" onClick={onConnectServers} disabled={busy} className="me-auto" data-testid="external-invite-connect-servers">
+            {formatMessage({ id: "channel.externalInvite.dialog.connectServersLink" })}
+          </TextLink>
+        ) : null}
         <Button size="lg" variant="ghost" type="button" onClick={onDismiss} disabled={busy} data-testid="external-invite-dismiss">
           {dismissLabel}
         </Button>

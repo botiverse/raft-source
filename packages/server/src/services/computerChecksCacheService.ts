@@ -24,10 +24,8 @@ const REFRESH_KEY_PREFIX = "slock:computer-checks:refresh:v1";
 const REFRESH_CLAIM_SECONDS = Math.ceil(COMPUTER_CHECKS_REFRESH_INTERVAL_MS / 1000);
 const SCRUB_MASK = "***REDACTED***";
 
-/** The usage cache's storage operations, and a delete (a refresh claim given back). */
-export interface ComputerChecksCacheBackend extends RuntimeAccountUsageCacheBackend {
-  delete(key: string): Promise<void>;
-}
+/** The usage cache's storage operations this cache uses; delete gives a refresh claim back. */
+export type ComputerChecksCacheBackend = Pick<RuntimeAccountUsageCacheBackend, "get" | "set" | "setIfAbsent" | "delete">;
 
 type LocalEntry = { value: string; expiresAtMs: number };
 const localEntries = new Map<string, LocalEntry>();

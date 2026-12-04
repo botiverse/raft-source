@@ -115,6 +115,8 @@ export function alertBadge(badge: number | undefined): number | undefined {
 
 // The last badge a user's phones were sent, so a `sync` goes out only when it changed.
 const localLastBadge = new Map<string, number>();
+const STALE_REF_KEY_PREFIX = "notif-badge-ref:";
+const localStaleRef = new Map<string, string>();
 
 export async function loadLastSentBadges(userIds: readonly string[]): Promise<Map<string, number>> {
   const unique = [...new Set(userIds)];
@@ -143,16 +145,81 @@ export async function rememberSentBadge(userId: string, badge: number | undefine
   if (badge === undefined) return;
   if (!isRedisAvailable()) {
     localLastBadge.set(userId, badge);
+    localStaleRef.delete(userId);
     return;
   }
   try {
-    await getRedis().set(`${LAST_BADGE_KEY_PREFIX}${userId}`, String(badge), "EX", LAST_BADGE_TTL_SECONDS);
+    // The push reset the phone's badge: the telemetry stale reference restarts from it.
+    await getRedis().multi()
+      .set(`${LAST_BADGE_KEY_PREFIX}${userId}`, String(badge), "EX", LAST_BADGE_TTL_SECONDS)
+      .del(`${STALE_REF_KEY_PREFIX}${userId}`)
+      .exec();
   } catch {
     // Best effort: the next sync is simply sent again.
   }
 }
 
+// Telemetry only (contract §7.2), never read by the send path: the badge the
+// stale check compares a read against, tied to the last sent badge it was
+// derived from. A stale episode is counted once (the reference drops to the
+// counted value), and a retract push that carried a badge moves it to that
+// badge, without touching `notif-badge:` (which decides whether syncs go out).
+// Every push that records a badge (rememberSentBadge) clears it, so a new push
+// with the same number restarts from the last sent badge.
+
+/** The stale check's reference badge: the last sent badge unless a later read or retract lowered it. */
+export async function loadBadgeStaleRef(userId: string, lastSent: number): Promise<number> {
+  let raw: string | null | undefined;
+  if (!isRedisAvailable()) raw = localStaleRef.get(userId);
+  else {
+    try {
+      raw = await getRedis().get(`${STALE_REF_KEY_PREFIX}${userId}`);
+    } catch {
+      raw = null;
+    }
+  }
+  const [forSent, ref] = (raw ?? "").split(":").map(Number);
+  return forSent === lastSent && Number.isFinite(ref) && ref! < lastSent ? ref! : lastSent;
+}
+
+export async function rememberBadgeStaleRef(userId: string, lastSent: number, ref: number): Promise<void> {
+  const value = `${lastSent}:${ref}`;
+  if (!isRedisAvailable()) {
+    localStaleRef.set(userId, value);
+    return;
+  }
+  try {
+    await getRedis().set(`${STALE_REF_KEY_PREFIX}${userId}`, value, "EX", LAST_BADGE_TTL_SECONDS);
+  } catch {
+    // Best effort: the episode may be counted again.
+  }
+}
+
 export function __resetNotificationBadgesForTests(): void {
   localLastBadge.clear();
+  localStaleRef.clear();
   badgeLoader = defaultBadgeLoader;
+}
+
+export type PhonePushKind = "alert" | "sync" | "retract";
+
+/**
+ * Badge telemetry on a phone push's transport trace events (contract §7):
+ * the number sent, whether it was unreadable, whether alertBadge raised a
+ * computed 0 to 1, and the last value the user's phones were sent. Ints and
+ * flags only; an unknown number is absent, not 0.
+ */
+export function badgeTraceAttrs(
+  kind: PhonePushKind,
+  computed: number | undefined,
+  sent: number | undefined,
+  prevSent: number | undefined,
+): Record<string, string | number | boolean> {
+  return {
+    push_kind: kind,
+    ...(sent !== undefined ? { badge: sent } : {}),
+    badge_unavailable: sent === undefined,
+    badge_floor_applied: computed !== undefined && sent !== undefined && sent > computed,
+    ...(prevSent !== undefined ? { badge_prev_sent: prevSent } : {}),
+  };
 }

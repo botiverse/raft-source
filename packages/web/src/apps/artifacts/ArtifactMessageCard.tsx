@@ -1,7 +1,7 @@
 import { useCallback, useMemo } from "react";
 import type { MouseEvent } from "react";
 import { useIntl } from "react-intl";
-import { AppWindow, ArrowUpRight } from "lucide-react";
+import { ArrowUpRight } from "lucide-react";
 import {
   Badge,
   FilePreview,
@@ -17,10 +17,12 @@ import {
   MessageEmbedFooter,
   MessageEmbedHeader,
   PanelAction,
-  Skeleton,
   messageCard,
 } from "@botiverse/raft-ui";
-import { CommentIcon } from "@botiverse/ricons";
+import { ArtifactVersionBadge } from "./ArtifactVersionBadge";
+export { ArtifactVersionBadge } from "./ArtifactVersionBadge";
+export { ArtifactMessageCardLoading } from "./ArtifactMessageCardSkeleton";
+import { CommentIcon, OpenInNewWindowIcon } from "@botiverse/ricons";
 import { parseArtifactRef } from "@botiverse/raft-shared";
 import type { ArtifactCard, ArtifactReference } from "@botiverse/raft-shared";
 
@@ -30,11 +32,13 @@ import { artifactUrl } from "./artifactLinks";
 import { rememberArtifactCard, useArtifactOpenIntent } from "./artifactOpenIntent";
 import { isNewWindowClick, openArtifactInWindow, useArtifactMiniWindows } from "./artifactWindowOpening";
 import { isPlainPrimaryClick, openArtifactCardInPlace } from "./openArtifactInPlace";
-import { artifactOpenLabelId, openArtifactWindow, opensArtifactWindows } from "./artifactWindow";
+import { artifactOpenLabelId, isStandaloneMobileWebApp, openArtifactWindow, opensArtifactWindows } from "./artifactWindow";
 import ArtifactScopeLabel from "./ArtifactScopeLabel";
-import { useArtifactCardPicture } from "./artifactCardPicture";
+import { useArtifactMessageCardPicture } from "./artifactCardPicture";
 import { ArtifactCardExcerpt } from "./ArtifactCardExcerpt";
 import { ArtifactSettledTag } from "./ArtifactSettledParts";
+import { ArtifactCardMenu } from "./ArtifactCardMenu";
+import Tooltip from "../../components/ui/Tooltip";
 
 // The file badge on the glyph: the file type as people know it, not a word
 // for the kind. A card has no file name (AttachmentTypeBadge reads one), so
@@ -55,22 +59,6 @@ export function KindGlyph({ card }: { card: ArtifactCard }) {
     </FilePreview>
   );
 }
-
-/**
- * The version tag: "v3". Given the latest of a card pinned to an older one, it says both, "v3 · latest v5"
- * (#proj-workspace:#250: the tag, not a sentence in the fact line, says the card isn't the latest).
- */
-export function ArtifactVersionBadge({ version, latest }: { version: number; latest?: number }) {
-  const { formatMessage } = useIntl();
-  return (
-    <Badge appearance="outline" variant="muted" className="shrink-0" data-testid="artifact-version-badge">
-      {latest !== undefined && latest > version
-        ? formatMessage({ id: "artifacts.card.versionBehind" }, { version, latest })
-        : formatMessage({ id: "artifacts.card.version" }, { version })}
-    </Badge>
-  );
-}
-
 
 /**
  * What changed since the reader last looked (ArtifactCard `unseen`, from
@@ -151,6 +139,9 @@ export function NewSticker({ mentioned = false, newerVersion, newComments, twoLi
  * Settled (#334): the Settled tag between the version tag and the sticker while the Artifact is settled now, as the
  * version and the comment count follow it now: an older message's card says so once it is, and stops when a new
  * version takes it back to Working. Nothing where the card says nothing of it (`settled` absent: the flag off).
+ *
+ * A right-click on the card (or Shift+F10 on its title) opens the Artifact's own menu, as the Artifacts home page's
+ * tiles have it, not the message's (ArtifactCardMenu); a long press on a touch screen stays the message's.
  */
 export default function ArtifactMessageCard({ reference, preview = false }: { reference: ArtifactReference; preview?: boolean }) {
   if (reference.status === "ok") return preview ? <OkCard card={reference.card} preview /> : <OkCard card={reference.card} />;
@@ -203,8 +194,8 @@ export function ArtifactDeletedCard({ deleted }: { deleted: ArtifactDeletedShown
 function OkCard({ card, preview = false }: { card: ArtifactCard; preview?: boolean }) {
   const intl = useIntl();
   const { formatMessage } = intl;
-  // Raft Desktop with the Artifact mini window (artifactWindowOpening.ts): Open in new page is Open in new window, the
-  // reused Artifact window (another with Cmd/Ctrl), and a Cmd/Ctrl-click on the title opens another window too. A plain
+  // Raft Desktop with the Artifact mini window (artifactWindowOpening.ts): Open in new page is Open in new window
+  // (opening that Artifact's own window or raising it), and a Cmd/Ctrl-click on the title opens its window too. A plain
   // click on the card stays in place.
   const miniWindows = useArtifactMiniWindows();
   const handleOpen = useCallback((event: MouseEvent<HTMLAnchorElement>) => {
@@ -240,22 +231,23 @@ function OkCard({ card, preview = false }: { card: ArtifactCard; preview?: boole
   const target = useMemo(() => ({ id: card.id, version: card.pinned ? card.version : null }), [card.id, card.pinned, card.version]);
   // The title's ::after covers the card: pressing, hovering or focusing it is intent to open.
   const intent = useArtifactOpenIntent(target, card);
-  const [picture, pictureRef] = useArtifactCardPicture(card);
+  const [picture, pictureRef] = useArtifactMessageCardPicture(card);
   const meta = formatArtifactUpdated(card, intl);
   const openInNewPage = formatMessage({ id: miniWindows ? "artifacts.card.openInNewWindow" : artifactOpenLabelId("artifacts.card.openInNewPage") });
   const marks = unseenMarks(card, preview);
   const parts = messageCard();
   const titleClass = parts.title({ className: "min-w-0 flex-[1_1_8rem] break-words" });
-  return (
-    // A preview is inert as a whole: where it lives (a chip that explains itself) takes no focus there either.
-    // Pressable as a whole (the title's ::after), so it shows hover and press as a file card
-    // does (raft-ui MessageEmbed `interactive`); a preview opens nothing, so it doesn't.
-    <MessageEmbed ref={pictureRef} size="item" interactive={!preview} className="relative" data-testid="artifact-card" data-artifact-id={card.id} inert={preview || undefined}>
+  // Open from the card's own menu: in place, as a plain click on its title; outside the app shell its page.
+  const openFromMenu = useCallback((from: HTMLElement) => {
+    if (!openArtifactCardInPlace(card, from)) window.location.assign(url);
+  }, [card, url]);
+  const body = (
+    <>
       {/* A screenshot or a publisher's cover: 16:10, at most 192 px tall (max-h-48, cut from the top: the page's top and first screen), as the DS link card and near the conversation's other media; the home page's tile, a browsing grid, shows it whole. A Markdown version's excerpt follows its words, up to the same 192 px. */}
-      {/* Until a screenshot is read (only once the card nears the screen; off screen too, the card says there is one), its place is kept (an empty box), so the conversation doesn't move when it comes; so does a publisher's cover, and one that can't be read keeps it too (#proj-uiux:#1311). */}
-      {picture?.loading || picture?.unreadable ? (
+      {/* Until a screenshot is read (only once the card nears the screen; off screen too, the card says there is one), its place is kept (an empty box), so the conversation doesn't move when it comes; so does a publisher's cover, and one that can't be read keeps it too (#proj-uiux:#1311), and so does a new version's card without its screenshot yet (held: #triage:#642). */}
+      {picture?.loading || picture?.unreadable || picture?.held ? (
         <MessageEmbedContent>
-          <div className="aspect-[16/10] max-h-48 w-full border-b border-line-hairline bg-fill-muted" data-testid="artifact-card-cover-pending" data-cover-state={picture.loading ? "loading" : "unreadable"} />
+          <div className="aspect-[16/10] max-h-48 w-full border-b border-line-hairline bg-fill-muted" data-testid="artifact-card-cover-pending" data-cover-state={picture.loading ? "loading" : picture.held ? "held" : "unreadable"} />
         </MessageEmbedContent>
       ) : picture?.src ? (
         <MessageEmbedContent>
@@ -288,6 +280,7 @@ function OkCard({ card, preview = false }: { card: ArtifactCard; preview?: boole
                   href={url}
                   onClick={handleOpen}
                   {...intent}
+                  data-artifact-open=""
                   data-testid="artifact-card-title"
                   className="no-underline after:absolute after:inset-0 after:rounded-container focus-visible:after:shadow-focus"
                 >
@@ -306,14 +299,18 @@ function OkCard({ card, preview = false }: { card: ArtifactCard; preview?: boole
             <p className={`${facts ? "line-clamp-1" : "line-clamp-2"} text-callout break-words text-foreground-muted`}>{card.description}</p>
           ) : null}
         </div>
-        {preview ? null : (
-          <PanelAction
-            className="relative z-raised -mt-1 -mr-1"
-            nativeButton={false}
-            render={<a href={url} target="_blank" rel="noopener noreferrer" onClick={handleOpenInNewPage} aria-label={openInNewPage} />}
-          >
-            {miniWindows ? <AppWindow aria-hidden /> : <ArrowUpRight aria-hidden />}
-          </PanelAction>
+        {preview || (!miniWindows && isStandaloneMobileWebApp()) ? null : (
+          // Icon only: its name is its tooltip too (DS Button, accessibility).
+          <Tooltip content={openInNewPage}>
+            <PanelAction
+              className="relative z-raised -mt-1 -mr-1"
+              nativeButton={false}
+              render={<a href={url} target="_blank" rel="noopener noreferrer" onClick={handleOpenInNewPage} aria-label={openInNewPage} />}
+              data-testid="artifact-card-open-in-new-page"
+            >
+              {miniWindows || opensArtifactWindows() ? <OpenInNewWindowIcon aria-hidden /> : <ArrowUpRight aria-hidden />}
+            </PanelAction>
+          </Tooltip>
         )}
       </MessageEmbedHeader>
       <MessageEmbedFooter className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
@@ -338,22 +335,18 @@ function OkCard({ card, preview = false }: { card: ArtifactCard; preview?: boole
           </button>
         ) : null}
       </MessageEmbedFooter>
-    </MessageEmbed>
+    </>
   );
-}
-
-/** While a reference resolves: a Skeleton in the card's shape. */
-export function ArtifactMessageCardLoading() {
-  const { formatMessage } = useIntl();
+  // A preview is inert as a whole: where it lives (a chip that explains itself) takes no focus there either. It opens
+  // nothing, so it shows no hover or press and has no menu.
+  if (preview) {
+    return <MessageEmbed ref={pictureRef} size="item" className="relative" data-testid="artifact-card" data-artifact-id={card.id} inert>{body}</MessageEmbed>;
+  }
+  // Pressable as a whole (the title's ::after), so it shows hover and press as a file card does (raft-ui MessageEmbed
+  // `interactive`); a right-click on it is the Artifact's own menu.
   return (
-    <MessageEmbed size="item" aria-busy="true" aria-label={formatMessage({ id: "artifacts.card.loading" })}>
-      <MessageEmbedHeader className="flex items-start gap-2.5">
-        <Skeleton className="size-8 rounded-control" />
-        <div className="grid flex-1 gap-2 pt-1">
-          <Skeleton variant="line" className="w-3/5" />
-          <Skeleton variant="line" className="w-4/5" />
-        </div>
-      </MessageEmbedHeader>
-    </MessageEmbed>
+    <ArtifactCardMenu card={card} onOpen={openFromMenu} render={<MessageEmbed ref={pictureRef} size="item" interactive className="relative" data-testid="artifact-card" data-artifact-id={card.id} />}>
+      {body}
+    </ArtifactCardMenu>
   );
 }

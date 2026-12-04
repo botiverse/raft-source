@@ -69,7 +69,7 @@ export function linuxClockTicksPerSecond(): number {
   if (cachedClockTicksPerSecond !== undefined) return cachedClockTicksPerSecond;
   let ticks = 100;
   try {
-    const result = spawnSync("getconf", ["CLK_TCK"], { encoding: "utf8", timeout: 2_000, env: ambientProcessEnv() });
+    const result = spawnSync("getconf", ["CLK_TCK"], { encoding: "utf8", timeout: 2_000, env: ambientProcessEnv(), windowsHide: true });
     const parsed = Number(String(result.stdout ?? "").trim());
     if (result.status === 0 && Number.isInteger(parsed) && parsed > 0) ticks = parsed;
   } catch {
@@ -165,7 +165,7 @@ function containerBootOffsetMs(): number {
 
 
 /** `/proc/<pid>/stat`: comm can hold spaces and parens, so fields count from the last ')'. */
-function parseProcStat(text: string): { ppid: number; pgid: number; startTime: string } | null {
+export function parseProcStat(text: string): { ppid: number; pgid: number; startTime: string } | null {
   const close = text.lastIndexOf(")");
   if (close < 0) return null;
   // After ")": state(3) ppid(4) pgrp(5) ... starttime(22).
@@ -202,7 +202,7 @@ async function listLinuxProcesses(): Promise<ProcessRow[]> {
 
 function listPsProcesses(): Promise<ProcessRow[]> {
   return new Promise((resolve) => {
-    execFile("ps", ["-A", "-o", "pid=,ppid=,pgid="], { env: ambientProcessEnv(), timeout: 5_000 }, (err, stdout) => {
+    execFile("ps", ["-A", "-o", "pid=,ppid=,pgid="], { env: ambientProcessEnv(), timeout: 5_000, windowsHide: true }, (err, stdout) => {
       if (err) {
         resolve([]);
         return;

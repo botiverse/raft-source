@@ -21,12 +21,16 @@ export interface ConnectServerItemLabels {
  * limit (`atLimit`, the server's answer) is listed but can't be chosen, its
  * reason in place of the slug; Upgrade sits at its end only where the
  * invitee owns it (`canUpgrade`; an older server also set it for an admin).
+ * On a public channel (`publicChannel`) one that needs approval is listed
+ * but can't be chosen either: the server takes no request there
+ * (ConnectLimitNotes says why under the list).
  */
 export function connectServerItem(
   server: ConnectableServer,
   mine: Server | null,
   labels: ConnectServerItemLabels,
   onUpgrade: (serverId: string) => void,
+  publicChannel = false,
 ): ChoiceListItem {
   const slugText = server.slug ?? mine?.slug ?? null;
   const slug = slugText ? `/${slugText}` : null;
@@ -35,16 +39,17 @@ export function connectServerItem(
     value: server.id,
     label: server.name,
     searchText: `${server.name} ${slugText ?? ""}`,
-    description: server.atLimit
+    // The slug, Needs approval and At external channel limit are data about the row: its meta.
+    meta: server.atLimit
       ? labels.atLimit
       : detail ? <span className="font-mono">{detail}</span> : undefined,
-    disabled: server.atLimit === true,
+    disabled: server.atLimit === true || (publicChannel && server.needsApproval),
     action: server.atLimit && server.canUpgrade ? (
       <UpgradeButton serverId={server.id} label={labels.upgrade} ariaLabel={labels.upgradeServer(server.name)} onUpgrade={onUpgrade} />
     ) : undefined,
     media: (
       <AvatarSlot
-        context="list-row"
+        context="choice-row"
         type="server"
         serverAvatarUrl={server.avatarUrl ?? mine?.avatarUrl ?? null}
         serverInitial={server.name.slice(0, 1)}

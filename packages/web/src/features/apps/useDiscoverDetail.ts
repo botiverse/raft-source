@@ -23,14 +23,14 @@ type ServiceAdd =
  *   Add at the top right for the people who add Apps while this Server
  *   hasn't added it, and its Danger zone once it has. Its publisher's review
  *   of its agent text is there too, so an added App opens it as well;
- * - a connected service this Server has: its editor, for the people who
- *   manage Apps (as its Yours card); otherwise, and for anyone else, what
+ * - a connected service this Server has: its details (McpAppDetail), for the
+ *   people who manage Apps (as its Yours card); otherwise, and for anyone else, what
  *   Raft's listing says (`DiscoverServiceDetail`), with Add while it isn't
  *   added.
  *
  * The card's own Add adds it without the details: a connected service is
- * made from Raft's listing in one step (its editor then opens on its
- * accounts, where its account is picked); a Raft App opens its install
+ * made from Raft's listing in one step (its details then open on its
+ * Overview, whose Accounts come first, where its account is picked); a Raft App opens its install
  * confirmation (`MarketplaceInstallConfirm`: what installing approves, its
  * bot, then Add), the set the details' Add sends (`openListing(…, "confirm")`).
  * Recommended cards are Raft Apps by record (`openRecord`, `addRecord`).
@@ -42,6 +42,8 @@ type ServiceAdd =
  */
 export function useDiscoverDetail({
   canManage,
+  service,
+  showService,
   serviceItems,
   toListing,
   openListing,
@@ -49,17 +51,21 @@ export function useDiscoverDetail({
   addService,
 }: {
   canManage: boolean;
+  /**
+   * The connected service whose listing is open, and its open or close (null): the page's one open detail
+   * (IntegrationsSection `openDetail`), so opening it closes any other App's.
+   */
+  service: MarketplaceMcpListing | null;
+  showService: (listing: MarketplaceMcpListing | null) => void;
   /** This Server's connected services (`GET /mcp/apps`), by the listing's template. */
   serviceItems: readonly McpAppListItem[];
   toListing: (record: MarketplaceOAuthClientRecord) => ConnectedAppListing;
   openListing: (listing: ConnectedAppListing, kind: ListingDialogKind) => void;
-  /** A connected service's editor (App managers only). */
+  /** A connected service's details (App managers only). */
   openService: (app: McpAppListItem) => void;
-  /** Makes the connected service from the listing: null once it is made, else what failed. */
+  /** Makes the connected service from the listing and opens its details: null once it is made, else what failed. */
   addService: (listing: MarketplaceMcpListing) => Promise<string | null>;
 }) {
-  // The connected service whose listing is open.
-  const [service, setService] = useState<MarketplaceMcpListing | null>(null);
   const [serviceAdd, setServiceAdd] = useState<ServiceAdd | null>(null);
   // The add in flight, read at the press: a second press before the render waits too.
   const addingRef = useRef(false);
@@ -78,8 +84,8 @@ export function useDiscoverDetail({
     }
     const added = listing.installed && canManage ? serviceItems.find((app) => app.source.templateKey === listing.templateKey) : undefined;
     if (added) openService(added);
-    else setService(listing);
-  }, [canManage, openRecord, openService, serviceItems]);
+    else showService(listing);
+  }, [canManage, openRecord, openService, serviceItems, showService]);
 
   // Adds the service; true once it is made.
   const runAdd = useCallback(async (listing: MarketplaceMcpListing, from: "card" | "detail") => {
@@ -103,16 +109,17 @@ export function useDiscoverDetail({
     void runAdd(listing, "card");
   }, [addRecord, runAdd]);
 
-  // The open listing's Add: it closes once the service is made (its editor opens); a failure stays, with its error.
+  // The open listing's Add: once the service is made its own details take the listing's place (`addService` opens
+  // them, the one open detail, its address in the listing's entry); a failure stays, with its error.
   const addOpenService = useCallback(async () => {
     if (!service) return;
-    if (await runAdd(service, "detail")) setService(null);
+    await runAdd(service, "detail");
   }, [runAdd, service]);
   const closeService = useCallback(() => {
-    setService(null);
+    showService(null);
     // Its failure goes with it; one running keeps its Adding….
     setServiceAdd((current) => (current?.status === "failed" && current.from === "detail" ? null : current));
-  }, []);
+  }, [showService]);
 
   const addingId = serviceAdd?.status === "adding" ? serviceAdd.listingId : null;
   const cardError = serviceAdd?.status === "failed" && serviceAdd.from === "card" ? { listingId: serviceAdd.listingId, message: serviceAdd.message } : null;

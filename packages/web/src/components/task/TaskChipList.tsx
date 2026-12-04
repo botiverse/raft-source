@@ -1,8 +1,8 @@
-import { memo, useCallback, useEffect, useRef } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { MouseEvent, PointerEvent, ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { ChevronRight } from "lucide-react";
-import { MessageMultiSelectCheckbox } from "@botiverse/raft-ui";
+import { MessageMultiSelectCheckbox, Text } from "@botiverse/raft-ui";
 import { ThreadIcon } from "@botiverse/ricons";
 
 import type { Task } from "../../store/taskStore";
@@ -12,6 +12,7 @@ import { StatusBadge } from "./StatusBadge";
 import { TaskAssignee } from "./TaskAssignee";
 import { TASK_STATUS_UI } from "./taskStatusUi";
 import { formatTaskConversationRef } from "../../utils/taskConversation";
+import { useLoungeRefNameLookup } from "../agent/agentLounge";
 import { hasOwnConversation } from "./taskReplyCount";
 import {
   COMPACT_LIST_BLEED,
@@ -28,6 +29,8 @@ import {
   COMPACT_ROW_TITLE_GROUP,
   COMPACT_ROW_TRAILING,
 } from "./compactRow";
+import { LONG_PRESS_OWNER_PROPS } from "../../lib/longPressOwner";
+import { foldCompletedTasks } from "./taskDoneFold";
 
 /**
  * The tasks created from a message, rendered under it (task v2): one row per
@@ -74,6 +77,10 @@ export interface TaskChipListProps {
    *  (breaking anywhere), so a row never outgrows the list (Raft DS › Table,
    *  stdrc 11-10: no sideways scroll). Elsewhere it stays one line, cut. */
   wrapTitle?: boolean;
+  /** The thread's list (its first message, and the head's pull-down): while
+   *  any task is still open, Done and Closed fold into one "2 completed" row
+   *  after the open ones, opened in place (#triage:#659). */
+  foldDone?: boolean;
   testId?: string;
 }
 
@@ -96,6 +103,132 @@ export interface TaskRowSelection {
 const LONG_PRESS_MS = 500;
 const LONG_PRESS_SLOP_PX = 10;
 
+interface TaskRowContentProps {
+  task: Task;
+  showStatus: boolean;
+  renderAssignee?: (task: Task) => ReactNode;
+  variant: "boxed" | "plain" | "page";
+  showChannel: boolean;
+  showAssignee: boolean;
+  showUnassigned: boolean;
+  renderTime?: (task: Task) => ReactNode;
+  wrapTitle: boolean;
+  loungeAgentName: string | null;
+}
+
+function TaskRowContent({
+  task,
+  showStatus,
+  renderAssignee,
+  variant,
+  showChannel,
+  showAssignee,
+  showUnassigned,
+  renderTime,
+  wrapTitle,
+  loungeAgentName,
+}: TaskRowContentProps) {
+  const { formatMessage } = useIntl();
+  const count = hasOwnConversation(task) ? task.conversationReplyCount ?? 0 : 0;
+  // Unassigned: no assignee slot at all. An empty one is still a flex
+  // item, and its synthesized baseline pulled the chevron off the row's
+  // centre.
+  const assigned = Boolean(task.claimedById && task.claimedByType);
+  const assignee = !showAssignee || !assigned ? null : renderAssignee ? renderAssignee(task) : <TaskAssignee task={task} />;
+  const unassigned = showAssignee && showUnassigned && !assigned;
+  const statusLabel = formatMessage({ id: TASK_STATUS_UI[task.status].labelId });
+  return (
+    <>
+      {showChannel ? (
+        <span className={COMPACT_ROW_MONO} data-testid="message-task-chip-number">
+          <span className="@max-md/tasks:hidden">{formatTaskConversationRef({ ...task, loungeAgentName })}</span>
+          <span className="@min-md/tasks:hidden">{taskNumberLabel(task.taskNumber)}</span>
+        </span>
+      ) : (
+        <span className={COMPACT_ROW_MONO} data-testid="message-task-chip-number">
+          {taskNumberLabel(task.taskNumber)}
+        </span>
+      )}
+      {/* The title on one line, cut with an ellipsis; the reply count
+          follows it directly — after the visible text, or after the
+          ellipsis. The group keeps room for a readable title before the
+          right group has to wrap. A pre-v2 task without its own
+          conversation still talks in its host message's thread (shown
+          under that message), so it gets no count here. */}
+      <span className={wrapTitle ? COMPACT_ROW_TITLE_GROUP_WRAP : COMPACT_ROW_TITLE_GROUP} data-testid="message-task-chip-title-group">
+        <span className={wrapTitle ? COMPACT_ROW_TITLE_WRAP : COMPACT_ROW_TITLE} data-testid="message-task-chip-title">
+          {task.title}
+        </span>
+        <ReplyCount count={count} task={task} />
+      </span>
+      {/* With no assignee and no status the group holds only the
+          chevron, a mark with no text: no baseline of its own, so it
+          is centred like any other mark (`data-row-mark`), not set on
+          a baseline it doesn't have. */}
+      <span
+        className={COMPACT_ROW_TRAILING}
+        data-testid="message-task-chip-meta"
+        data-row-mark={!assignee && !unassigned && !showStatus && !showChannel && !renderTime ? "" : undefined}
+      >
+        {showChannel && task.channelName ? (
+          <span className={`${COMPACT_ROW_MONO} @min-md/tasks:hidden`} data-testid="message-task-chip-channel">
+            {channelLabel(task.channelName)}
+          </span>
+        ) : null}
+        {unassigned ? (
+          <span className="truncate text-caption leading-(--text-callout--line-height) text-foreground-hint" data-testid="message-task-chip-unassigned">
+            {formatMessage({ id: "task.filter.unassigned" })}
+          </span>
+        ) : null}
+        {assignee ? (
+          <span className="flex min-w-0 max-w-48 items-baseline [&_span]:leading-(--text-callout--line-height)" data-testid="message-task-chip-assignee">
+            {assignee}
+          </span>
+        ) : null}
+        {showStatus ? (
+          <StatusBadge status={task.status} data-testid="message-task-chip-status">
+            {showChannel ? <span className="@max-md/tasks:sr-only">{statusLabel}</span> : statusLabel}
+          </StatusBadge>
+        ) : null}
+        {renderTime ? renderTime(task) : null}
+        {variant === "plain" ? <ChevronRight aria-hidden className="size-3.5 shrink-0 text-foreground-hint" /> : null}
+      </span>
+    </>
+  );
+}
+
+const PlainTaskRow = memo(function PlainTaskRow({
+  task,
+  current,
+  onOpenTask,
+  ...contentProps
+}: TaskRowContentProps & {
+  current: boolean;
+  onOpenTask: (task: Task) => void;
+}) {
+  const { formatMessage } = useIntl();
+  const handleClick = useCallback(() => onOpenTask(task), [onOpenTask, task]);
+  return (
+    <button
+      type="button"
+      onClick={handleClick}
+      aria-current={current ? "true" : undefined}
+      data-current={current ? "" : undefined}
+      // One row: the number, then the title and its reply count, then the
+      // assignee and the status as one group at the right. No columns
+      // shared across rows. Where the row is too narrow for both, the
+      // right group wraps, together, onto a second line (still at the
+      // right) instead of squeezing the title.
+      className={current ? `${COMPACT_ROW_BUTTON} bg-fill-cell-selected` : COMPACT_ROW_BUTTON}
+      data-testid="message-task-chip"
+      data-task-id={task.id}
+      aria-label={formatMessage({ id: "task.chip.openAria" }, { taskNumber: task.taskNumber, title: task.title })}
+    >
+      <TaskRowContent task={task} {...contentProps} />
+    </button>
+  );
+});
+
 function TaskChipListInner({
   tasks,
   onOpenTask,
@@ -110,81 +243,16 @@ function TaskChipListInner({
   selection,
   testId = "message-task-chip-list",
   wrapTitle = false,
+  foldDone = false,
 }: TaskChipListProps) {
-  const { formatMessage } = useIntl();
+  const loungeRefName = useLoungeRefNameLookup();
+  const [doneOpen, setDoneOpen] = useState(false);
+  const toggleDone = useCallback(() => setDoneOpen((open) => !open), []);
+  // Not with selection (the Tasks page): its rows select, and the folded rows are plain ones.
+  const folded = useMemo(() => (foldDone && !selection ? foldCompletedTasks(tasks) : null), [foldDone, selection, tasks]);
   if (tasks.length === 0) return null;
 
   const boxed = variant === "boxed";
-  const renderContent = (task: Task) => {
-    const count = hasOwnConversation(task) ? task.conversationReplyCount ?? 0 : 0;
-    // Unassigned: no assignee slot at all. An empty one is still a flex
-    // item, and its synthesized baseline pulled the chevron off the row's
-    // centre.
-    const assigned = Boolean(task.claimedById && task.claimedByType);
-    const assignee = !showAssignee || !assigned ? null : renderAssignee ? renderAssignee(task) : <TaskAssignee task={task} />;
-    const unassigned = showAssignee && showUnassigned && !assigned;
-    const statusLabel = formatMessage({ id: TASK_STATUS_UI[task.status].labelId });
-    return (
-      <>
-        {showChannel ? (
-          <span className={COMPACT_ROW_MONO} data-testid="message-task-chip-number">
-            <span className="@max-md/tasks:hidden">{formatTaskConversationRef(task)}</span>
-            <span className="@min-md/tasks:hidden">{taskNumberLabel(task.taskNumber)}</span>
-          </span>
-        ) : (
-          <span className={COMPACT_ROW_MONO} data-testid="message-task-chip-number">
-            {taskNumberLabel(task.taskNumber)}
-          </span>
-        )}
-        {/* The title on one line, cut with an ellipsis; the reply count
-            follows it directly — after the visible text, or after the
-            ellipsis. The group keeps room for a readable title before the
-            right group has to wrap. A pre-v2 task without its own
-            conversation still talks in its host message's thread (shown
-            under that message), so it gets no count here. */}
-        <span className={wrapTitle ? COMPACT_ROW_TITLE_GROUP_WRAP : COMPACT_ROW_TITLE_GROUP} data-testid="message-task-chip-title-group">
-          <span className={wrapTitle ? COMPACT_ROW_TITLE_WRAP : COMPACT_ROW_TITLE} data-testid="message-task-chip-title">
-            {task.title}
-          </span>
-          <ReplyCount count={count} task={task} />
-        </span>
-        {/* With no assignee and no status the group holds only the
-            chevron, a mark with no text: no baseline of its own, so it
-            is centred like any other mark (`data-row-mark`), not set on
-            a baseline it doesn't have. */}
-        <span
-          className={COMPACT_ROW_TRAILING}
-          data-testid="message-task-chip-meta"
-          data-row-mark={!assignee && !unassigned && !showStatus && !showChannel && !renderTime ? "" : undefined}
-        >
-          {showChannel && task.channelName ? (
-            <span className={`${COMPACT_ROW_MONO} @min-md/tasks:hidden`} data-testid="message-task-chip-channel">
-              {channelLabel(task.channelName)}
-            </span>
-          ) : null}
-          {unassigned ? (
-            <span className="truncate text-caption leading-(--text-callout--line-height) text-foreground-hint" data-testid="message-task-chip-unassigned">
-              {formatMessage({ id: "task.filter.unassigned" })}
-            </span>
-          ) : null}
-          {assignee ? (
-            <span className="flex min-w-0 max-w-48 items-baseline [&_span]:leading-(--text-callout--line-height)" data-testid="message-task-chip-assignee">
-              {assignee}
-            </span>
-          ) : null}
-          {showStatus ? (
-            <StatusBadge status={task.status} data-testid="message-task-chip-status">
-              {showChannel ? <span className="@max-md/tasks:sr-only">{statusLabel}</span> : statusLabel}
-            </StatusBadge>
-          ) : null}
-          {renderTime ? renderTime(task) : null}
-          {variant === "plain" ? <ChevronRight aria-hidden className="size-3.5 shrink-0 text-foreground-hint" /> : null}
-        </span>
-      </>
-    );
-  };
-  const openAria = (task: Task) => formatMessage({ id: "task.chip.openAria" }, { taskNumber: task.taskNumber, title: task.title });
-
   return (
     <div
       // The compact list of patterns/tasks.md, one row anatomy with the Files
@@ -196,44 +264,95 @@ function TaskChipListInner({
       className={boxed ? `mt-1.5 ${COMPACT_LIST_BOXED}` : variant === "page" ? COMPACT_LIST_PAGE : COMPACT_LIST_BLEED}
       data-testid={testId}
     >
-      {tasks.map((task) => {
+      {(folded ? folded.open : tasks).map((task) => {
         const current = currentTaskId === task.id;
+        const loungeAgentName = showChannel ? loungeRefName(task.channelId) : null;
         if (selection) {
           return (
             <SelectableTaskRow
               key={task.id}
               task={task}
               current={current}
-              selection={selection}
+              selected={selection.isSelected(task.id)}
+              selecting={selection.selecting}
+              onSelect={selection.onSelect}
               onOpenTask={onOpenTask}
-              ariaLabel={openAria(task)}
-            >
-              {renderContent(task)}
-            </SelectableTaskRow>
+              showStatus={showStatus}
+              renderAssignee={renderAssignee}
+              variant={variant}
+              showChannel={showChannel}
+              showAssignee={showAssignee}
+              showUnassigned={showUnassigned}
+              renderTime={renderTime}
+              wrapTitle={wrapTitle}
+              loungeAgentName={loungeAgentName}
+            />
           );
         }
         return (
-          <button
+          <PlainTaskRow
             key={task.id}
-            type="button"
-            onClick={() => onOpenTask(task)}
-            aria-current={current ? "true" : undefined}
-            data-current={current ? "" : undefined}
-            // One row: the number, then the title and its reply count, then the
-            // assignee and the status as one group at the right. No columns
-            // shared across rows. Where the row is too narrow for both, the
-            // right group wraps, together, onto a second line (still at the
-            // right) instead of squeezing the title.
-            className={current ? `${COMPACT_ROW_BUTTON} bg-fill-cell-selected` : COMPACT_ROW_BUTTON}
-            data-testid="message-task-chip"
-            data-task-id={task.id}
-            aria-label={openAria(task)}
-          >
-            {renderContent(task)}
-          </button>
+            task={task}
+            current={current}
+            onOpenTask={onOpenTask}
+            showStatus={showStatus}
+            renderAssignee={renderAssignee}
+            variant={variant}
+            showChannel={showChannel}
+            showAssignee={showAssignee}
+            showUnassigned={showUnassigned}
+            renderTime={renderTime}
+            wrapTitle={wrapTitle}
+            loungeAgentName={loungeAgentName}
+          />
         );
       })}
+      {folded ? (
+        <>
+          <TaskDoneFoldRow count={folded.completed.length} open={doneOpen} onToggle={toggleDone} />
+          {doneOpen ? folded.completed.map((task) => (
+            <PlainTaskRow
+              key={task.id}
+              task={task}
+              current={currentTaskId === task.id}
+              onOpenTask={onOpenTask}
+              showStatus={showStatus}
+              renderAssignee={renderAssignee}
+              variant={variant}
+              showChannel={showChannel}
+              showAssignee={showAssignee}
+              showUnassigned={showUnassigned}
+              renderTime={renderTime}
+              wrapTitle={wrapTitle}
+              loungeAgentName={showChannel ? loungeRefName(task.channelId) : null}
+            />
+          )) : null}
+        </>
+      ) : null}
     </div>
+  );
+}
+
+/** The row the completed tasks fold behind: a row of the list (its divider,
+ *  its hover), the count in the list's quiet text, a chevron that turns open. */
+function TaskDoneFoldRow({ count, open, onToggle }: { count: number; open: boolean; onToggle: () => void }) {
+  const { formatMessage } = useIntl();
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      aria-expanded={open}
+      className={`${COMPACT_ROW_BUTTON} items-center`}
+      data-testid="message-task-chip-done-fold"
+    >
+      <ChevronRight
+        aria-hidden
+        className={`size-3.5 shrink-0 text-foreground-hint motion-safe:transition-transform motion-safe:duration-160 ${open ? "rotate-90" : ""}`}
+      />
+      <Text.Sans render={<span />} size="caption" variant="note" className="min-w-0 truncate">
+        {formatMessage({ id: "task.chip.doneFold" }, { count })}
+      </Text.Sans>
+    </button>
   );
 }
 
@@ -243,16 +362,41 @@ function TaskChipListInner({
  * except while selecting, with ⌘/Ctrl or Shift, or at the end of a long
  * press, when it selects.
  */
-function SelectableTaskRow({ task, current, selection, onOpenTask, ariaLabel, children }: {
-  task: Task;
+const SelectableTaskRow = memo(function SelectableTaskRow({
+  task,
+  current,
+  selected,
+  selecting,
+  onSelect,
+  onOpenTask,
+  ...contentProps
+}: TaskRowContentProps & {
   current: boolean;
-  selection: TaskRowSelection;
+  selected: boolean;
+  selecting: boolean;
+  onSelect: TaskRowSelection["onSelect"];
   onOpenTask: (task: Task) => void;
-  ariaLabel: string;
-  children: ReactNode;
 }) {
   const { formatMessage } = useIntl();
-  const selected = selection.isSelected(task.id);
+  // Defer mounting Base UI's Checkbox (whose keepMounted indicator runs
+  // getAnimations() in rAF on every mounted row, causing ~100ms style/layout
+  // churn per 40-row page append) until selection is active or the row is
+  // hovered/focused. While deferred, keep an accessible checkbox button in the
+  // same slot so keyboard navigation and direct clicks behave identically.
+  const [boxEngaged, setBoxEngaged] = useState(false);
+  const slotRef = useRef<HTMLSpanElement>(null);
+  const focusBoxOnMount = useRef(false);
+  const showCheckbox = selecting || selected || boxEngaged;
+  const engageBox = useCallback(() => setBoxEngaged(true), []);
+  const onPlaceholderFocus = useCallback(() => {
+    focusBoxOnMount.current = true;
+    setBoxEngaged(true);
+  }, []);
+  useLayoutEffect(() => {
+    if (!showCheckbox || !focusBoxOnMount.current) return;
+    focusBoxOnMount.current = false;
+    slotRef.current?.querySelector<HTMLElement>("[data-select-box]")?.focus();
+  }, [showCheckbox]);
   const hold = useRef<{ x: number; y: number; timer: number } | null>(null);
   const held = useRef(false);
   const cancelHold = useCallback(() => {
@@ -260,7 +404,6 @@ function SelectableTaskRow({ task, current, selection, onOpenTask, ariaLabel, ch
     hold.current = null;
   }, []);
   useEffect(() => cancelHold, [cancelHold]);
-  const { onSelect, selecting } = selection;
 
   const onPointerDown = useCallback((event: PointerEvent<HTMLDivElement>) => {
     if (event.pointerType !== "touch") return;
@@ -306,13 +449,18 @@ function SelectableTaskRow({ task, current, selection, onOpenTask, ariaLabel, ch
     event.stopPropagation();
     onSelect(task, { range: event.shiftKey });
   }, [onSelect, task]);
+  const onRowButtonClick = useCallback(() => onOpenTask(task), [onOpenTask, task]);
 
+  const selectRowAria = formatMessage({ id: "task.page.select.rowAria" }, { taskNumber: task.taskNumber, title: task.title });
   return (
     <div
       className={COMPACT_ROW_SELECTABLE}
       data-selected={selected ? "" : undefined}
       data-current={current && !selected ? "" : undefined}
       data-testid="tasks-page-row"
+      // A hold selects the row: the tooltips inside leave it alone (DS Tooltip › Touch screens).
+      {...LONG_PRESS_OWNER_PROPS}
+      onPointerEnter={showCheckbox ? undefined : engageBox}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={cancelHold}
@@ -325,32 +473,69 @@ function SelectableTaskRow({ task, current, selection, onOpenTask, ariaLabel, ch
         {/* The box's slot: the box and the hidden checkbox input Base UI puts beside it. A click there is the
             box's alone; the input's own re-dispatched click used to reach the row's capture handler too, which
             toggled the task a second time while selecting, so the box seemed dead (stdrc 11-10). */}
-        <span className="flex size-5 items-center justify-center" data-select-slot="">
-          <MessageMultiSelectCheckbox
-            checked={selected}
-            aria-label={formatMessage({ id: "task.page.select.rowAria" }, { taskNumber: task.taskNumber, title: task.title })}
-            onClick={onBoxClick}
-            data-select-box=""
-            data-testid="tasks-page-row-select"
-            className={selecting || selected
-              ? "mt-0 self-center"
-              : "mt-0 self-center opacity-0 transition-opacity pointer-coarse:hidden group-hover/select:opacity-100 focus-visible:opacity-100"}
-          />
+        <span ref={slotRef} className="flex size-5 items-center justify-center" data-select-slot="">
+          {showCheckbox ? (
+            <MessageMultiSelectCheckbox
+              checked={selected}
+              aria-label={selectRowAria}
+              onClick={onBoxClick}
+              data-select-box=""
+              data-testid="tasks-page-row-select"
+              className={selecting || selected
+                ? "mt-0 self-center"
+                : "mt-0 self-center opacity-0 transition-opacity pointer-coarse:hidden group-hover/select:opacity-100 focus-visible:opacity-100"}
+            />
+          ) : (
+            <button
+              type="button"
+              role="checkbox"
+              aria-checked="false"
+              aria-label={selectRowAria}
+              onClick={onBoxClick}
+              onFocus={onPlaceholderFocus}
+              data-select-box=""
+              data-testid="tasks-page-row-select"
+              className="mt-0 size-5 self-center opacity-0 pointer-coarse:hidden group-hover/select:opacity-100 focus-visible:opacity-100"
+            />
+          )}
         </span>
       </span>
       <button
         type="button"
-        onClick={() => onOpenTask(task)}
+        onClick={onRowButtonClick}
         aria-current={current ? "true" : undefined}
         className={COMPACT_ROW_SELECTABLE_BUTTON}
         data-testid="message-task-chip"
         data-task-id={task.id}
-        aria-label={ariaLabel}
+        aria-label={formatMessage({ id: "task.chip.openAria" }, { taskNumber: task.taskNumber, title: task.title })}
       >
-        {children}
+        <TaskRowContent task={task} {...contentProps} />
       </button>
     </div>
   );
+});
+
+type FollowedThreadsList = ReturnType<typeof useThreadStore.getState>["followedThreads"];
+interface UnreadTaskThreadsIndex {
+  byChannel: ReadonlySet<string>;
+  byTask: ReadonlySet<string>;
+}
+const unreadTaskThreadsCache = new WeakMap<FollowedThreadsList, UnreadTaskThreadsIndex>();
+
+function unreadTaskThreadsOf(followedThreads: FollowedThreadsList): UnreadTaskThreadsIndex {
+  let cached = unreadTaskThreadsCache.get(followedThreads);
+  if (!cached) {
+    const byChannel = new Set<string>();
+    const byTask = new Set<string>();
+    for (const thread of followedThreads) {
+      if (thread.unreadCount <= 0) continue;
+      if (thread.threadChannelId) byChannel.add(thread.threadChannelId);
+      if (thread.conversationKind === "task" && thread.taskId) byTask.add(thread.taskId);
+    }
+    cached = { byChannel, byTask };
+    unreadTaskThreadsCache.set(followedThreads, cached);
+  }
+  return cached;
 }
 
 /** The size of the task's own conversation, in Space Mono, right after the
@@ -364,10 +549,10 @@ function ReplyCount({ count, task }: { count: number; task: Task }) {
   // one) by the task it belongs to.
   const conversationChannelId = task.conversationChannelId ?? null;
   const taskId = task.id;
-  const unread = useThreadStore((s) => s.followedThreads.some((t) => t.unreadCount > 0 && (
-    (conversationChannelId !== null && t.threadChannelId === conversationChannelId)
-    || (t.conversationKind === "task" && t.taskId === taskId)
-  )));
+  const unread = useThreadStore((s) => {
+    const index = unreadTaskThreadsOf(s.followedThreads);
+    return (conversationChannelId !== null && index.byChannel.has(conversationChannelId)) || index.byTask.has(taskId);
+  });
   // No count to show but something unread (the count lags, or only what it
   // leaves out is new): the pixel alone, so the task is still findable.
   if (count <= 0 && !unread) return null;

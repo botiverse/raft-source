@@ -15,6 +15,7 @@ import {
 import { createServer } from "../services/serverService";
 import { createApiTest } from "../test/integration/apiTest";
 import { fixturePasswordHash, tokenForHuman } from "../test/integration/credentials";
+import { waitForRequestSpans } from "../test/handlerTraceEvents";
 
 /**
  * Runtime models, runtime-form option sources and agent skills behind a slow
@@ -117,8 +118,8 @@ async function seedFixture(slug: string, daemonVersion: string | null = "1.2.3")
 function useTracer(app: { app: { set(name: string, value: unknown): void } }) {
   const sink = new MemoryTraceSink();
   app.app.set("serverTracer", new BasicTracer({ sink }));
-  const requestSpan = (route: string) => sink.getAllSpans().find((span) =>
-    span.name === "server.http.request" && span.attrs?.route_pattern === route);
+  const requestSpan = async (route: string) => (await waitForRequestSpans(() => sink.getAllSpans().filter((span) =>
+    span.name === "server.http.request" && span.attrs?.route_pattern === route)))[0];
   return { sink, requestSpan };
 }
 
@@ -167,8 +168,8 @@ test("owner: a Computer slower than the wait answers unavailable, its late list 
   const late = deferred<RuntimeModelSourceOutcome>();
   detect = () => late.promise;
   assert.deepEqual(await models(), { kind: "error", retryable: true, code: "detect_timeout", state: "unavailable" });
-  assert.equal(requestSpan(MODELS_ROUTE)?.attrs?.computer_probe_state, "unavailable");
-  assert.equal(requestSpan(MODELS_ROUTE)?.attrs?.target_daemon_version, "1.2.3");
+  assert.equal((await requestSpan(MODELS_ROUTE))?.attrs?.computer_probe_state, "unavailable");
+  assert.equal((await requestSpan(MODELS_ROUTE))?.attrs?.target_daemon_version, "1.2.3");
   const unavailableSource = await codexSource();
   assert.deepEqual(
     [unavailableSource.status, unavailableSource.reason, unavailableSource.retryable, unavailableSource.state],
@@ -189,7 +190,7 @@ test("owner: a Computer slower than the wait answers unavailable, its late list 
     { kind: stale.kind, value: stale.value, models: stale.models, default: stale.default },
     { kind: "live", value: LIVE.kind === "live" ? LIVE.value : null, models: [{ id: "gpt-5.4", label: "GPT 5.4" }], default: "gpt-5.4" },
   );
-  assert.equal(requestSpan(MODELS_ROUTE)?.attrs?.computer_probe_state, "stale");
+  assert.equal((await requestSpan(MODELS_ROUTE))?.attrs?.computer_probe_state, "stale");
   const staleSource = await codexSource();
   assert.deepEqual(
     [staleSource.status, staleSource.reason, staleSource.retryable, staleSource.state, staleSource.fetchedAt],
@@ -201,13 +202,13 @@ test("owner: a Computer slower than the wait answers unavailable, its late list 
   detect = async () => NEWER;
   const fresh = await models();
   assert.deepEqual([fresh.state, fresh.default, "fetchedAt" in fresh], ["ok", "gpt-5.5", false]);
-  assert.equal(requestSpan(MODELS_ROUTE)?.attrs?.computer_probe_state, "ok", "an answered probe is traced as ok");
+  assert.equal((await requestSpan(MODELS_ROUTE))?.attrs?.computer_probe_state, "ok", "an answered probe is traced as ok");
   const tagged = await fetch(`${base}/runtime-models/codex`, { headers });
   assert.equal(tagged.headers.get("x-raft-computer-probe-state"), "ok", "the owner tags its answer for a relaying front replica");
   await tagged.body?.cancel();
   sink.clear();
   const liveSource = await codexSource();
-  assert.equal(requestSpan(V2_SOURCE_ROUTE)?.attrs?.computer_probe_state, "ok", "the v2 source too");
+  assert.equal((await requestSpan(V2_SOURCE_ROUTE))?.attrs?.computer_probe_state, "ok", "the v2 source too");
   assert.deepEqual([liveSource.status, "state" in liveSource], ["live", false], "an answered probe keeps the body unchanged");
   detect = never;
   assert.equal((await models()).default, "gpt-5.5", "the stale fallback is now the fresh list");
@@ -246,7 +247,7 @@ test("front replica: a failed replay answers these reads from the shared cache, 
     assert.equal(modelsRes.status, 200);
     const models = await modelsRes.json() as Record<string, unknown>;
     assert.deepEqual([models.kind, models.state, models.default], ["live", "stale", "gpt-5.4"]);
-    const span = requestSpan(MODELS_ROUTE);
+    const span = await requestSpan(MODELS_ROUTE);
     assert.equal(span?.attrs?.error_code, "machine_affinity_replay_timeout", "the replay timeout stays visible in traces");
     assert.equal(span?.attrs?.computer_probe_state, "stale");
     assert.equal(span?.attrs?.status_code, 200);
@@ -286,7 +287,7 @@ test("front replica: a failed replay answers these reads from the shared cache, 
     const goneRes = await fetch(`${base}/runtime-models/codex`, { headers });
     assert.equal(goneRes.status, 200);
     assert.equal((await goneRes.json() as { state?: string }).state, "stale");
-    assert.equal(requestSpan(MODELS_ROUTE)?.attrs?.error_code, "machine_affinity_replay_failed");
+    assert.equal((await requestSpan(MODELS_ROUTE))?.attrs?.error_code, "machine_affinity_replay_failed");
   } finally {
     replay.endpoint = null;
   }
@@ -337,7 +338,7 @@ test("skills: the request span names the Computer, an owner timeout is 200, and 
   const late = deferred<AgentSkillsList>();
   list = () => late.promise;
   assert.deepEqual(await skills(), { global: [], workspace: [], state: "unavailable" });
-  const span = requestSpan(route);
+  const span = await requestSpan(route);
   assert.equal(span?.attrs?.target_daemon_version, "0.99.1");
   assert.equal(span?.attrs?.target_runtime, "codex");
   assert.equal(span?.attrs?.computer_probe_state, "unavailable");
@@ -349,7 +350,7 @@ test("skills: the request span names the Computer, an owner timeout is 200, and 
   list = never;
   const stale = await skills();
   assert.deepEqual([stale.global, stale.state], [SKILLS.global, "stale"]);
-  assert.equal(requestSpan(route)?.attrs?.computer_probe_state, "stale");
+  assert.equal((await requestSpan(route))?.attrs?.computer_probe_state, "stale");
 
   list = async () => ({ global: [], workspace: SKILLS.global });
   assert.deepEqual(await skills(), { global: [], workspace: SKILLS.global, state: "ok" });
@@ -380,7 +381,7 @@ test("front replica: a relayed owner answer keeps the owner's probe state on the
     const res = await fetch(`${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}/runtime-models/codex`, { headers });
     assert.equal(res.status, 200);
     assert.equal((await res.json() as { state?: string }).state, "ok");
-    const span = requestSpan(MODELS_ROUTE);
+    const span = await requestSpan(MODELS_ROUTE);
     assert.equal(span?.attrs?.computer_probe_state, "ok");
     assert.equal(span?.attrs?.error_code, undefined, "a relayed answer is not a replay failure");
   } finally {

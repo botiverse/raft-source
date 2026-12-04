@@ -13,7 +13,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import type { ActionCardMetadata } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
-import { actionCards, channels, messages, serverMembers, servers, users } from "../db/schema";
+import { actionCards, channels, messages, serverMembers, servers, tasks, users } from "../db/schema";
 import { createServer } from "../services/serverService";
 import { createAgent } from "../services/agentService";
 import * as channelService from "../services/channelService";
@@ -21,6 +21,8 @@ import * as messageService from "../services/messageService";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { prepareActionCard } from "../services/actionCardsService";
 import { agentFeedbackCardSubmissionId } from "../services/productFeedbackService";
+import { seedJointChannel } from "../test/integration/jointFixture";
+import * as taskService from "../services/taskService";
 import {
   FEEDBACK_PATH,
   HANDS_TICKET_ID,
@@ -76,12 +78,12 @@ async function seedWorld() {
 
 const draftAction = { type: "feedback:submit", feedbackType: "idea", message: DRAFT, draftHint: "You hit this twice today." };
 
-async function postPrepare(baseUrl: string, apiKey: string, target: string) {
+async function postPrepare(baseUrl: string, apiKey: string, target: string, action: Record<string, unknown> = draftAction, idempotencyKey?: string) {
   return fetch(`${baseUrl}/internal/agent-api/prepare-action`, {
     method: "POST",
     headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    body: JSON.stringify({ target, action: draftAction }),
+    body: JSON.stringify({ target, action, ...(idempotencyKey ? { idempotencyKey } : {}) }),
   });
 }
 
@@ -115,10 +117,71 @@ test("where Hands feedback is configured, an agent prepares a feedback card with
 
   const prepared = await prepare(app.baseUrl, apiKey, `#${room.name}`);
   assert.equal(prepared.status, 201, await prepared.clone().text());
-  const { messageId, metadata } = await prepared.json() as { messageId: string; metadata: ActionCardMetadata };
+  const { messageId, metadata, ...rest } = await prepared.json() as { messageId: string; metadata: ActionCardMetadata; notice?: string };
   assert.equal(metadata.action.type, "feedback:submit");
+  // Not a shared channel: no notice about who can use the card.
+  assert.equal("notice" in rest, false);
   const [carrier] = await getDb().select().from(messages).where(eq(messages.id, messageId));
   assert.equal(carrier.content, "Prepared a feedback draft for you");
+});
+
+test("in a shared channel and its threads, prepare refuses a feedback card (403 JOINT_CHANNEL_NOT_ALLOWED) and posts any other card with a notice of who can use it", async ({ app }) => {
+  const { wendy, server, agent, apiKey } = await seedWorld();
+  const peer = await createServer("Feedback Peer", `feedback-peer-${randomUUID().slice(0, 8)}`, wendy.id);
+  const joint = await seedJointChannel({ name: `feedback-joint-${randomUUID().slice(0, 6)}`, serverIds: [server.id, peer.id], createdByUserId: wendy.id });
+  const local = joint.projections[0]!;
+  await channelService.addHuman(local.id, wendy.id);
+  await channelService.addAgent(local.id, agent.id);
+  const root = await messageService.createMessage(joint.canonical.id, "user", wendy.id, "Pinned threads vanish for us too.");
+  const refusal = "Feedback cards can't be posted in a shared channel: people from other servers can't use them. Send it to this server's person in a DM instead.";
+  const notice = "Only members of Feedback Cards can use this card; people from other servers in this channel see it view only. Ask them in plain text instead.";
+  const targets = [`#${local.name}`, `#${local.name}:${root.id.slice(0, 8)}`];
+
+  for (const target of targets) {
+    const refused = await prepare(app.baseUrl, apiKey, target);
+    assert.equal(refused.status, 403, `${target}: ${await refused.clone().text()}`);
+    const body = await refused.json() as { error: string; errorCode: string; suggestedNextAction?: string };
+    assert.equal(body.errorCode, "JOINT_CHANNEL_NOT_ALLOWED", target);
+    assert.equal(body.error, refusal, target);
+    assert.equal(body.suggestedNextAction, refusal, target);
+  }
+  assert.equal((await getDb().select().from(actionCards).where(and(eq(actionCards.serverId, server.id), eq(actionCards.actionType, "feedback:submit")))).length, 0);
+
+  // Any other card is still posted there, and the agent is told who can use it.
+  for (const target of targets) {
+    const posted = await postPrepare(app.baseUrl, apiKey, target, { type: "channel:create", name: `fb-${randomUUID().slice(0, 6)}`, visibility: "public" });
+    assert.equal(posted.status, 201, `${target}: ${await posted.clone().text()}`);
+    const body = await posted.json() as { messageId: string; notice?: string };
+    assert.equal(body.notice, notice, target);
+    const [carrier] = await getDb().select().from(messages).where(eq(messages.id, body.messageId));
+    assert.ok(carrier, target);
+    // The channel's card lands in the canonical conversation every server projects.
+    if (target === targets[0]) assert.equal(carrier.channelId, joint.canonical.id);
+  }
+
+  // A retry with the same idempotency key replays the first answer, notice included, and posts nothing more.
+  const keyed = { type: "channel:create", name: `fb-${randomUUID().slice(0, 6)}`, visibility: "public" };
+  const first = await postPrepare(app.baseUrl, apiKey, targets[0]!, keyed, "joint-card-1");
+  assert.equal(first.status, 201, await first.clone().text());
+  const firstBody = await first.json() as { messageId: string; notice?: string };
+  assert.equal(firstBody.notice, notice);
+  const replay = await postPrepare(app.baseUrl, apiKey, targets[0]!, keyed, "joint-card-1");
+  assert.equal(replay.status, 201, await replay.clone().text());
+  const replayBody = await replay.json() as { messageId: string; notice?: string };
+  assert.equal(replayBody.messageId, firstBody.messageId);
+  assert.equal(replayBody.notice, notice);
+  assert.equal((await getDb().select().from(actionCards).where(eq(actionCards.messageId, firstBody.messageId))).length, 1);
+
+  // A task's conversation under the shared channel is shared too: the notice is there as well.
+  const { tasks: [task] } = await taskService.createTasks(joint.canonical.id, "user", wendy.id, [{ title: "pinned threads" }], { initiatingServerId: server.id });
+  const inTask = await postPrepare(app.baseUrl, apiKey, `#${local.name}:#${task!.taskNumber}`, { type: "channel:create", name: `fb-${randomUUID().slice(0, 6)}`, visibility: "public" });
+  assert.equal(inTask.status, 201, await inTask.clone().text());
+  const inTaskBody = await inTask.json() as { messageId: string; notice?: string };
+  assert.equal(inTaskBody.notice, notice);
+  const [taskRow] = await getDb().select({ conversationChannelId: tasks.conversationChannelId }).from(tasks).where(eq(tasks.id, task!.id));
+  assert.ok(taskRow?.conversationChannelId, "the card went to the task's own conversation");
+  const [taskCarrier] = await getDb().select().from(messages).where(eq(messages.id, inTaskBody.messageId));
+  assert.equal(taskCarrier?.channelId, taskRow.conversationChannelId);
 });
 
 test("where Hands feedback is not configured (self-hosted, local), prepare refuses a feedback card: 403 FEATURE_DISABLED, nothing posted", async ({ app }) => {
@@ -372,7 +435,7 @@ async function readDraft(baseUrl: string, token: string, serverId: string | null
   });
 }
 
-const UNAVAILABLE = { error: "Feedback card unavailable", code: "feedback_card_unavailable" };
+const UNAVAILABLE = { error: "Feedback card unavailable", code: "feedback_card_unavailable", errorCode: "feedback_card_unavailable" };
 
 test("the feedback page reads a card's draft under the send's checks, and every refusal is the same 404", async ({ app }) => {
   const db = getDb();

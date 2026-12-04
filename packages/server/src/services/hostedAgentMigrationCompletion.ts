@@ -14,6 +14,10 @@
  */
 import { lockMachineIfTakesAgents } from "./computerAgents";
 import { agentConfigValues, recordAgentConfigChange } from "./agentConfigChangeEvents";
+import {
+  normalizeLegacyPiRuntimeConfig,
+  normalizeLegacyPiRuntimeId,
+} from "./piRuntimeWriteNormalizer";
 import { openAgentEnvVars, openAgentRuntimeConfig, sealAgentEnvVars, sealAgentRuntimeConfig } from "./agentSecretCrypto";
 import { isAgentSecretWriteEncryptionEnabled } from "./agentSecretFlags";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
@@ -210,8 +214,11 @@ export async function revertHostedAgentMigration(input: { agentId: string; now?:
       runtimeConfig: RuntimeConfig | null;
       envVars: Record<string, string> | null;
     };
-    const openedRuntimeConfig = openAgentRuntimeConfig(row.migration.agentId, secret.runtimeConfig);
+    const openedRuntimeConfig = normalizeLegacyPiRuntimeConfig(
+      openAgentRuntimeConfig(row.migration.agentId, secret.runtimeConfig),
+    );
     const openedEnvVars = openAgentEnvVars(row.migration.agentId, secret.envVars);
+    const restoredRuntime = normalizeLegacyPiRuntimeId(snapshot.runtime);
     const [before] = await tx.select({ serverId: agents.serverId, runtime: agents.runtime, model: agents.model, reasoningEffort: agents.reasoningEffort })
       .from(agents).where(eq(agents.id, row.migration.agentId)).limit(1).for("update");
     // Back onto the source Computer only while it still takes agents: one whose
@@ -221,7 +228,7 @@ export async function revertHostedAgentMigration(input: { agentId: string; now?:
     const encryptOnWrite = await isAgentSecretWriteEncryptionEnabled(before?.serverId ?? null, tx);
     const [restored] = await tx.update(agents)
       .set({
-        runtime: snapshot.runtime,
+        runtime: restoredRuntime,
         model: snapshot.model,
         runtimeConfig: encryptOnWrite ? sealAgentRuntimeConfig(row.migration.agentId, openedRuntimeConfig) : openedRuntimeConfig,
         // The snapshot copied this legacy column, so it holds a legacy value.

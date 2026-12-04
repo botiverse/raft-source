@@ -23,10 +23,9 @@
  * for the host only when the channel is not external yet; for the connecting
  * server always, the channel being new to it.
  *
- * An ordinary joint invite accept into a joint whose host has
- * external_channels_v1 on applies the connecting server's half too
- * (assertJointParticipantCanConnect); the host's side of such a joint stays
- * the joint hosting limit (jointChannelLimitService).
+ * An ordinary joint invite accept applies both halves too
+ * (assertJointHostCanConnect, assertJointParticipantCanConnect), before the
+ * joint hosting limit (jointChannelLimitService).
  *
  * Callers hold the SERVER_MEMBERSHIP_ADMISSION_LOCK_NAMESPACE lock of every
  * server they check, taken first (ADMISSION_LOCK_ORDER in planService), which
@@ -34,17 +33,15 @@
  * invite accepts.
  */
 import { MAX_JOINT_CHANNEL_SERVERS } from "@botiverse/raft-shared";
-import { and, count, eq, gt, inArray, isNull, ne, sql } from "drizzle-orm";
+import { and, count, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import type { DatabaseExecutor } from "../db/index";
 import { channelExternalInvites, channels, jointChannelServers, serverMembers, servers } from "../db/schema";
-import { externalChannelsFlagOnFor, externalChannelsOfServerSql } from "./externalChannelFreezeState";
+import { externalChannelsOfServerSql } from "./externalChannelFreezeState";
 import {
   freeServerIds,
   jointHostServerId,
-  jointHostUsesExternalChannelRules,
   HOST_LIMIT_OUTSIDER_MESSAGE,
   JointChannelLimitError,
-  type JointChannelLimitErrorCode,
 } from "./jointChannelLimitService";
 
 /** One cap for a channel's outside parties, Guests and joint servers alike. */
@@ -57,11 +54,11 @@ type ExternalInviteStatus = typeof channelExternalInvites.$inferSelect.status;
  * Statuses of an external invite that is still open (holding its slot until
  * it is accepted or ends), as the open-address unique index lists them:
  * self_connecting (a self_connect operation's reservation) is open like
- * connecting. Counting (countOpenInvites, hasOtherInvitedChannel) takes
- * every row in them whatever its origin: an unknown origin's row still holds
- * its slot, so it only ever refuses more. The one exception is an invite sent
- * to a member of the host (sent_to_host_member), which holds no slot and no
- * Free allowance while open.
+ * connecting. Counting (countOpenInvites) takes every row in them whatever
+ * its origin: an unknown origin's row still holds its slot, so it only ever
+ * refuses more. The one exception is an invite sent to a member of the host
+ * (sent_to_host_member), which holds no slot while open. Open invites never
+ * count toward the Free plan's one external channel (externalInviteFreeLimitReached).
  */
 export const OPEN_EXTERNAL_INVITE_STATUSES: readonly ExternalInviteStatus[] = ["pending", "awaiting_approval", "connecting", "self_connecting"];
 
@@ -101,23 +98,19 @@ export class ExternalChannelLimitError extends Error implements ExternalLimitAtt
 /** A joint limit's refusal of an external invite's connection, naming whose limit it is (attributeJointLimit). */
 export class AttributedJointChannelLimitError extends JointChannelLimitError implements ExternalLimitAttribution {
   constructor(source: JointChannelLimitError, readonly limitSide: ExternalLimitSide, readonly limitServerId: string | null) {
-    super(source.message, source.code, source.details);
+    super(source.message, source.code);
   }
 }
 
 /**
  * Names whose limit a joint limit's refusal of an external connection is (any
  * other error is returned as is; ExternalChannelLimitError names it where it
- * is thrown). A joint's free-server cap refuses only a free server being
- * added: the connecting one (upgrading it lifts the refusal). Its hosting
- * limits and its total server cap are the host channel's.
+ * is thrown). A joint's hosting limits and its total server cap are the host
+ * channel's.
  */
 export function attributeJointLimit(err: unknown, servers: { hostServerId: string; connectingServerId: string | null }): unknown {
   if (!(err instanceof JointChannelLimitError) || err instanceof AttributedJointChannelLimitError) return err;
-  const code: JointChannelLimitErrorCode = err.code;
-  return code === "joint_free_server_limit"
-    ? new AttributedJointChannelLimitError(err, "connecting", servers.connectingServerId)
-    : new AttributedJointChannelLimitError(err, "host", servers.hostServerId);
+  return new AttributedJointChannelLimitError(err, "host", servers.hostServerId);
 }
 
 async function countBoundGuests(executor: DatabaseExecutor, serverId: string, channelId: string): Promise<number> {
@@ -218,8 +211,7 @@ async function assertConnectingRule(executor: DatabaseExecutor, targetServerId: 
  * The connecting server's half of the rule for an ordinary joint invite
  * accept: `targetServerId` is about to get a new active projection on the
  * top-level joint `parentJointId` (not a re-accept into a projection it
- * already has). Applies only when the joint's host has external_channels_v1
- * on; flag off keeps the joint free-server cap instead. `priorLocalChannelId`
+ * already has). `priorLocalChannelId`
  * is the server's earlier (disconnected) projection of this joint, if any:
  * not another channel. Reads the database only; the caller holds the
  * target's admission lock (taken first) and has refreshed its subscription.
@@ -230,9 +222,30 @@ export async function assertJointParticipantCanConnect(
 ): Promise<void> {
   const free = await freeServerIds(executor, [input.targetServerId], input.now);
   if (!free.has(input.targetServerId)) return;
-  const hostServerId = await jointHostServerId(executor, input.parentJointId);
-  if (!hostServerId || !await jointHostUsesExternalChannelRules(executor, hostServerId, { pin: true })) return;
   await assertConnectingRule(executor, input.targetServerId, input.priorLocalChannelId ?? NO_CHANNEL, free);
+}
+
+/**
+ * The host's half of the rule for an ordinary joint invite accept (an invite
+ * sent before joint invites were retired): `targetServerId` is about to get a
+ * new active projection on the top-level joint `parentJointId`. As
+ * assertCanConnectExternalServer's host half: a free host whose copy of the
+ * joint is not external yet, already in another external channel, is
+ * refused (free_external_limit, host side). Nothing to check when the host
+ * itself reconnects, or has no active copy. Reads the database only; the
+ * caller holds the host's admission lock (taken first) and has refreshed its
+ * subscription.
+ */
+export async function assertJointHostCanConnect(
+  executor: DatabaseExecutor,
+  input: { parentJointId: string; targetServerId: string; now: Date },
+): Promise<void> {
+  const hostServerId = await jointHostServerId(executor, input.parentJointId);
+  if (!hostServerId || hostServerId === input.targetServerId) return;
+  const [hostCopy] = await executor.select({ localChannelId: jointChannelServers.localChannelId }).from(jointChannelServers)
+    .where(and(eq(jointChannelServers.jointChannelId, input.parentJointId), eq(jointChannelServers.serverId, hostServerId), eq(jointChannelServers.status, "active")));
+  if (!hostCopy) return;
+  await assertHostRule(executor, { hostServerId, hostChannelId: hostCopy.localChannelId }, await freeServerIds(executor, [hostServerId], input.now));
 }
 
 /**
@@ -262,8 +275,8 @@ async function assertHostRule(executor: DatabaseExecutor, input: { hostServerId:
  * an admission (an unarchive must not get a free server past one external
  * channel and into the freeze). Refuses with free_external_limit when a free
  * server whose count would grow already has another external channel: the
- * channel's server for a Guest channel (its flag), every free server active
- * in the joint for a joint (the host's flag). Archived channels do not count,
+ * channel's server for a Guest channel, every free server active in the
+ * joint for a joint. Archived channels do not count,
  * so the channel itself is not among the others. Reads the database only;
  * the caller holds the admission locks of those servers (taken first,
  * ADMISSION_LOCK_ORDER) and the joint's lifecycle lock.
@@ -275,7 +288,6 @@ export async function assertCanUnarchiveExternalChannel(
   const { channel } = input;
   if (channel.type !== "joint") {
     if (await countBoundGuests(executor, channel.serverId, channel.id) === 0) return;
-    if (!(await externalChannelsFlagOnFor(executor, [channel.serverId])).has(channel.serverId)) return;
     const free = await freeServerIds(executor, [channel.serverId], input.now);
     if (free.has(channel.serverId) && await hasOtherExternalChannel(executor, channel.serverId, channel.id)) {
       throw new ExternalChannelLimitError("free_external_limit", UNARCHIVE_OWN_LIMIT_MESSAGE, "host", channel.serverId);
@@ -286,7 +298,7 @@ export async function assertCanUnarchiveExternalChannel(
   if (active.size < 2) return;
   const jointChannelId = input.projections[0]?.jointChannelId;
   const hostServerId = jointChannelId ? await jointHostServerId(executor, jointChannelId) : null;
-  if (!hostServerId || !await jointHostUsesExternalChannelRules(executor, hostServerId)) return;
+  if (!hostServerId) return;
   const free = await freeServerIds(executor, [...active], input.now);
   // The unarchiving server first, so its own limit is the one named when both refuse.
   const ordered = [...input.projections].sort((a, b) => Number(b.serverId === channel.serverId) - Number(a.serverId === channel.serverId) || a.serverId.localeCompare(b.serverId));
@@ -315,8 +327,10 @@ async function activeServerIds(executor: DatabaseExecutor, serverIds: readonly s
 }
 
 // ── At send time (plan §5: "pending invites count at send time, final check at accept") ──
-// Sending an external invite is checked against the same two limits, with the
-// channel's open invites counted as if accepted. An invite sent to a member of
+// Sending an external invite is checked against the same two limits: the
+// slots with the channel's open invites counted as if accepted; the free
+// plan's one external channel with channels that are external only (open
+// invites to other channels do not count). An invite sent to a member of
 // the host (sent_to_host_member) is neither counted nor checked at send time:
 // the member is in the channel already, and connecting a server with it is
 // checked as any connection is. These are early answers for
@@ -367,37 +381,16 @@ async function countOpenInvites(executor: DatabaseExecutor, channelId: string, n
 }
 
 /**
- * Whether a live channel of the server other than `exceptChannelId` holds an
- * open, unexpired external invite that counts as the channel it would make
- * external: not one sent to a member of the host (sent_to_host_member, as
- * countOpenInvites).
- */
-async function hasOtherInvitedChannel(executor: DatabaseExecutor, serverId: string, exceptChannelId: string, now: Date): Promise<boolean> {
-  const [row] = await executor
-    .select({ id: channelExternalInvites.id })
-    .from(channelExternalInvites)
-    .innerJoin(channels, eq(channels.id, channelExternalInvites.channelId))
-    .where(and(
-      eq(channelExternalInvites.hostServerId, serverId),
-      eq(channels.serverId, serverId),
-      ne(channelExternalInvites.channelId, exceptChannelId),
-      inArray(channelExternalInvites.status, OPEN_EXTERNAL_INVITE_STATUSES),
-      gt(channelExternalInvites.expiresAt, now),
-      eq(channelExternalInvites.sentToHostMember, false),
-      isNull(channels.deletedAt),
-      isNull(channels.archivedAt),
-    ))
-    .limit(1);
-  return !!row;
-}
-
-/**
  * Whether the free plan's one external channel keeps `serverId` from
  * inviting people outside it to `channelId` (NO_CHANNEL: a channel not
  * created yet). Only a free server, and only for a channel that is not
  * external yet (one that already is keeps inviting, as it keeps admitting),
- * when another of its channels is external or has an open invite: an invite
- * sent counts as the channel it would make external.
+ * when another of its channels is external. Open invites do not count
+ * (cindyz): a channel takes the one external channel once it is external
+ * (an invite accepted, a server connected), as at admission; a pending invite
+ * to another channel does not block this one, and whichever is accepted
+ * first takes the slot (assertCanAdmitExternalGuest,
+ * assertCanConnectExternalServer refuse the other).
  */
 export async function externalInviteFreeLimitReached(
   executor: DatabaseExecutor,
@@ -406,8 +399,7 @@ export async function externalInviteFreeLimitReached(
   const free = await freeServerIds(executor, [input.serverId], input.now);
   if (!free.has(input.serverId)) return false;
   if (input.channelId !== NO_CHANNEL && await isExternalChannel(executor, input.serverId, input.channelId)) return false;
-  return await hasOtherExternalChannel(executor, input.serverId, input.channelId)
-    || await hasOtherInvitedChannel(executor, input.serverId, input.channelId, input.now);
+  return await hasOtherExternalChannel(executor, input.serverId, input.channelId);
 }
 
 /**
@@ -449,4 +441,4 @@ export async function assertCanSendExternalInvites(
   return slotsLeft;
 }
 
-export const FREE_SEND_LIMIT_MESSAGE = "On the Free plan, a server can share one channel with people outside it, and this server already does or has invited people to one. Upgrade to invite people to another channel.";
+export const FREE_SEND_LIMIT_MESSAGE = "On the Free plan, a server can share one channel with people outside it, and this server already does. Upgrade to invite people to another channel.";

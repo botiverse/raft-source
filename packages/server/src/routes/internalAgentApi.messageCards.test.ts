@@ -120,7 +120,7 @@ test("a valid card is stored with the sender's fallback and revision 1, and retu
   assert.deepEqual(read.message_card, { revision: 1, updated_at: metadata.updatedAt, text: cardText });
 });
 
-test("a Button's open (web_preview_v0) is stored as sent and read back; any other value refuses the send with card_invalid at its path", async ({ app }) => {
+test("a Button's open (web preview) is stored as sent and read back; any other value refuses the send with card_invalid at its path", async ({ app }) => {
   const fixture = await seedFixture();
   const beside: MessageCardInput = {
     version: 1,

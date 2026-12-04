@@ -51,6 +51,27 @@ test("integration doc documents the invoke action surface", async () => {
   );
 });
 
+test("integration doc documents raft integration exec and its no-output contract", async () => {
+  const doc = await resolveAgentKnowledgeDoc("integration");
+  assert.ok(doc, "integration must resolve");
+  const start = doc.content.indexOf("## For agents: run a command with an App's short-lived env");
+  const end = doc.content.indexOf("## For agents: register and manage Apps", start);
+  assert.ok(start >= 0 && end > start, "the exec section must sit before the App-management section");
+  const section = doc.content.slice(start, end);
+  assert.match(section, /raft integration exec --service <id> --action <name> \[--param k=v \.\.\.\] -- <command> \[args\.\.\.\]/);
+  for (const flag of ["--service <id>", "--action <name>", "--param <key=value>", "-- <command> [args...]"]) {
+    assert.ok(section.includes(`| \`${flag}\` |`), `the exec flag table must carry a row for ${flag}`);
+  }
+  assert.match(section, /`raft integration invoke` refuses such an action before sending anything/);
+  assert.match(section, /exec keeps the values out of its own output, errors, logs and disk; they are still available to you and to the command/);
+  assert.match(section, /one stderr line with the names and expiry only/);
+  assert.match(section, /don't run one that prints its environment \(`echo \$X`, `env`, `printenv`, `set -x`\)/);
+  assert.match(section, /minus the Raft wrapper's proxy credentials/);
+  assert.doesNotMatch(section, /not for you to read|never see|can't see|cannot see|prints none/);
+  assert.match(section, /`--json` is refused/);
+  assert.match(section, /never a value/);
+});
+
 test("integration doc separates installed inventory from public Marketplace discovery", async () => {
   const doc = await resolveAgentKnowledgeDoc("integration");
   assert.ok(doc, "integration must resolve");
@@ -91,5 +112,23 @@ test("integration doc pins the released app command table", async () => {
     "raft integration app delete",
     "raft integration app list",
     "raft integration app status",
+    "raft integration app release-notes add",
+    "raft integration app release-notes list",
+    "raft integration app release-notes withdraw",
   ]);
+});
+
+test("integration doc explains MCP App shared vs personal accounts, resolution order, and acting-as boundary (RFC 087 §8)", async () => {
+  const doc = await resolveAgentKnowledgeDoc("integration");
+  assert.ok(doc, "integration must resolve");
+  assert.match(doc.content, /## MCP App accounts: shared vs personal/);
+  assert.match(doc.content, /resolution order/i);
+  assert.match(doc.content, /with no fallback/i);
+  assert.match(doc.content, /for everyone who talks to you/i);
+  assert.match(doc.content, /external channels/i);
+  assert.match(doc.content, /personal account of @handle/);
+  assert.match(doc.content, /\[Raft: this call to/);
+  assert.match(doc.content, /not a guest/);
+  assert.match(doc.content, /members can connect/);
+  assert.doesNotMatch(doc.content, /mcp_personal_accounts/, "internal flag name stays in comment header, not served body");
 });

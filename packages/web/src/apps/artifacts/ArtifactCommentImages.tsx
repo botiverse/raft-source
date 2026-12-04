@@ -11,6 +11,7 @@ import {
   ComposerDropOverlay,
   ComposerDropOverlayLabel,
   ComposerIconButton,
+  helperText,
 } from "@botiverse/raft-ui";
 import { ARTIFACT_COMMENT_IMAGE_MAX_BYTES, ARTIFACT_COMMENT_MAX_IMAGES } from "@botiverse/raft-shared";
 
@@ -99,7 +100,7 @@ export function CommentImageRefusedBanner({ refused, onDismiss, size }: {
     <Banner status="warning" size={size} data-testid="artifact-comment-image-refused">
       <TriangleAlert />
       <BannerTitle>{formatMessage({ id: "artifacts.comments.images.notAttached" })}</BannerTitle>
-      <BannerDescription>{lines.join(" ")}</BannerDescription>
+      <BannerDescription>{helperText(lines.join(" "), { why: "recovery", about: "comment image" })}</BannerDescription>
       {/* The × of an Artifact's warning Banner: the page error's word ("Dismiss"). */}
       <BannerClose aria-label={formatMessage({ id: "artifacts.pageError.dismiss" })} onClick={onDismiss} />
     </Banner>

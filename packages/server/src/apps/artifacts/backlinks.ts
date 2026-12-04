@@ -19,17 +19,20 @@
 //   id. Each as the card a message's link shows (webCards.ts artifactCards:
 //   the live title, the reader's view of the home, an outsider's author
 //   without an id).
-// - `discussions`: chat messages that link it, core's rules for who reads a
-//   message (platform/references messageBacklinks, services/messageBacklinks.ts:
-//   the reader's visible conversations as message search reads them, the
-//   history window, live messages, a page re-read so a message that no
-//   longer links it is dropped), each where the reader reads it (a joint by
-//   the reader's projection) with an excerpt of its text now. Only for a
-//   reader inside the Artifact's server (accessOf `inside`, the rule the
-//   original message follows: origin.ts); anyone else gets an empty group,
-//   so another server's reader of a public Artifact learns nothing of this
-//   server's conversations. The author is named as a card's is (profiler); a
-//   sender Raft names no one here (a connected workspace's person) is null.
+// - `discussions`: chat messages that link it, plus the Artifact's readable
+//   original message always pinned first (`isOrigin`, #proj-workspace:#426),
+//   core's rules for who reads a message (platform/references messageBacklinks,
+//   services/messageBacklinks.ts: the reader's visible conversations as message
+//   search reads them, the history window, live messages, a page re-read so a
+//   non-origin message that no longer links it is dropped), each where the
+//   reader reads it (a joint by the reader's projection) with an excerpt of its
+//   text now (or the saved attachment's filename for an empty-text attachment
+//   origin). Only for a reader inside the Artifact's server (accessOf `inside`,
+//   the rule the original message follows: origin.ts); anyone else gets an
+//   empty group, so another server's reader of a public Artifact learns nothing
+//   of this server's conversations. The author is named as a card's is
+//   (profiler); a sender Raft names no one here (a connected workspace's
+//   person) is null.
 // - Counts are after the filters, each group counted up to
 //   ARTIFACT_BACKLINKS_COUNT_CAP rows (`capped` past it), the page the newest
 //   ARTIFACT_BACKLINKS_PAGE_LIMIT. A discussion's count can include a message
@@ -64,7 +67,6 @@ import {
   AGENT_API_ARTIFACT_READ_LINKED_FROM_SHOWN,
   ARTIFACT_BACKLINKS_COUNT_CAP,
   ARTIFACT_BACKLINKS_PAGE_LIMIT,
-  agentTaskThreadTarget,
   asChannelId,
   asMessageId,
   type AgentApiArtifactLinkedFrom,
@@ -74,12 +76,13 @@ import {
   type ArtifactCard,
   type ArtifactWebBacklinks,
 } from "@botiverse/raft-shared";
-import { agentConversationRefs } from "../../platform/conversations";
+import { agentConversationRefs, loungeAgentNames, type ConversationType } from "../../platform/conversations";
 import { getDb } from "../../platform/db";
 import { messageBacklinks, sourcesReferencingSql, type MessageBacklink, type MessageBacklinks } from "../../platform/references";
 import type { ServerViewActor } from "../../platform/visibility";
 import { accessOf, json, namer, viewActor, type ArtifactActorRef, type ArtifactAgent, type ArtifactApiJson } from "./apiCommon";
 import { ARTIFACT_OBJECT_KIND } from "./kinds";
+import { formatAgentMessagePlaceTarget } from "./origin";
 import { artifactItems, artifactVersions, type ArtifactItemRow } from "./schema";
 import { visibleArtifactsSql } from "./visibility";
 import { artifactCards, cardAuthorRef, type ShownArtifact } from "./webCards";
@@ -87,7 +90,7 @@ import { answerWeb, profiler, readableItemFor, readerViewActor, type ArtifactWeb
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const NO_MESSAGES: MessageBacklinks = { items: [], total: 0, capped: false };
+const NO_MESSAGES: MessageBacklinks = { items: [], total: 0, capped: false, discussions: { total: 0, capped: false } };
 
 /** `item` as a target of references. */
 const targetOf = (item: ArtifactItemRow) => ({ kind: ARTIFACT_OBJECT_KIND, id: item.id });
@@ -140,33 +143,69 @@ const senderRef = ({ sender }: MessageBacklink): ArtifactActorRef | null =>
   (sender.type === "user" || sender.type === "agent") && UUID.test(sender.id) ? { type: sender.type, id: sender.id } : null;
 
 /** The chat messages that link `item` as `viewer` reads them, the newest `limit`: none for a viewer outside its server. */
-function messagesLinking(viewer: ServerViewActor, item: ArtifactItemRow, limit: number): Promise<MessageBacklinks> {
+function messagesLinking(
+  viewer: ServerViewActor,
+  item: ArtifactItemRow,
+  limit: number,
+  originMessageId?: string | null,
+): Promise<MessageBacklinks> {
   if (!accessOf(viewer, item).inside) return Promise.resolve(NO_MESSAGES);
-  return messageBacklinks(viewer, targetOf(item), { limit, countCap: ARTIFACT_BACKLINKS_COUNT_CAP });
+  return messageBacklinks(viewer, targetOf(item), { limit, countCap: ARTIFACT_BACKLINKS_COUNT_CAP, originMessageId });
 }
 
-/** The chat messages that link `item`, for a reader inside its server only (the header's `discussions`). */
+/**
+ * The chat messages that link `item`, for a reader inside its server only (the header's `discussions`): the page's
+ * messages (with the Artifact's readable original message always pinned first with `isOrigin`, #proj-workspace:#426),
+ * each thread reply with the message its thread hangs off (`threadRoot`), and how many discussions they are in
+ * (`total`: a thread once, unioned with the original message without double-counting), which is what the web lists
+ * and counts (#proj-workspace:#401). For an empty-text attachment origin that does not link the Artifact in text,
+ * fills `excerpt` with v1's saved attachment file name when available.
+ */
 async function discussionsLinking(reader: ArtifactWebReader, item: ArtifactItemRow): Promise<ArtifactBacklinkGroup<ArtifactBacklinkMessage>> {
-  const found = await messagesLinking(readerViewActor(reader), item, ARTIFACT_BACKLINKS_PAGE_LIMIT);
-  const actorOf = await profiler(found.items.flatMap((message) => {
-    const ref = senderRef(message);
-    return ref ? [ref] : [];
-  }));
+  const originMessageId = item.originVia !== null ? item.originMessageId : null;
+  const found = await messagesLinking(readerViewActor(reader), item, ARTIFACT_BACKLINKS_PAGE_LIMIT, originMessageId);
+  const needsAttachmentName = item.originVia === "attachment"
+    && found.items.some((message) => message.isOrigin && message.excerpt === "" && !message.linksTarget);
+  const [actorOf, attachmentName] = await Promise.all([
+    profiler(found.items.flatMap((message) => {
+      const ref = senderRef(message);
+      return ref ? [ref] : [];
+    })),
+    needsAttachmentName
+      ? getDb().select({ entry: artifactVersions.entry }).from(artifactVersions)
+          .where(and(eq(artifactVersions.itemId, item.id), eq(artifactVersions.number, 1)))
+          .limit(1)
+          .then((rows) => rows[0]?.entry?.trim() || "")
+      : Promise.resolve(""),
+  ]);
   return {
     items: found.items.map((message): ArtifactBacklinkMessage => {
       const ref = senderRef(message);
       const author: ArtifactActor | null = ref ? actorOf(ref) : null;
+      const isNonLinkingAttachmentOrigin = Boolean(message.isOrigin && !message.linksTarget && item.originVia === "attachment");
+      const excerpt = isNonLinkingAttachmentOrigin && message.excerpt === "" ? attachmentName : message.excerpt;
+      const originVia = message.isOrigin && item.originVia !== null ? item.originVia : undefined;
       return {
         messageId: asMessageId(message.messageId),
         conversationId: asChannelId(message.conversationId),
         ...(message.threadRootId ? { threadRootId: asMessageId(message.threadRootId) } : {}),
+        ...(message.task ? {
+          task: {
+            taskId: message.task.taskId,
+            taskNumber: message.task.taskNumber,
+            ...(message.task.conversationChannelId ? { conversationChannelId: asChannelId(message.task.conversationChannelId) } : {}),
+          },
+        } : {}),
+        ...(message.threadRoot ? { threadRoot: { excerpt: message.threadRoot.excerpt } } : {}),
         author,
         createdAt: message.createdAt.toISOString(),
-        excerpt: message.excerpt,
+        excerpt,
+        ...(message.isOrigin ? { isOrigin: true, linksIt: message.linksTarget } : {}),
+        ...(originVia !== undefined ? { originVia } : {}),
       };
     }),
-    total: found.total,
-    capped: found.capped,
+    total: found.discussions.total,
+    capped: found.discussions.capped,
   };
 }
 
@@ -206,12 +245,18 @@ async function linkedFromOf(agent: ArtifactAgent, item: ArtifactItemRow): Promis
   const [documents, discussions] = await Promise.all([artifactsLinking(viewer, item, limit), messagesLinking(viewer, item, limit)]);
   const conversationIds = [...new Set(discussions.items.map((message) => message.conversationId))];
   const [refs, name] = await Promise.all([
-    conversationIds.length > 0 ? agentConversationRefs(agent, conversationIds) : new Map<string, { target: string | null }>(),
+    conversationIds.length > 0 ? agentConversationRefs(agent, conversationIds) : new Map<string, { id: string; type: ConversationType; target: string | null }>(),
     namer(discussions.items.flatMap((message) => {
       const ref = senderRef(message);
       return ref ? [ref] : [];
     })),
   ]);
+  const taskChannelIds = [...new Set(discussions.items.flatMap((message) => {
+    if (!message.task) return [];
+    const ref = refs.get(message.conversationId);
+    return ref?.type === "channel" ? [ref.id] : [];
+  }))];
+  const loungeNames = taskChannelIds.length > 0 ? await loungeAgentNames(taskChannelIds) : null;
   return {
     documents: {
       items: documents.page.map(({ item: source }) => ({ id: source.id, title: source.title })),
@@ -220,11 +265,18 @@ async function linkedFromOf(agent: ArtifactAgent, item: ArtifactItemRow): Promis
     },
     discussions: {
       items: discussions.items.flatMap((message) => {
-        const target = refs.get(message.conversationId)?.target;
-        if (!target) return [];
+        const ref = refs.get(message.conversationId);
+        if (!ref?.target) return [];
         const sender = senderRef(message);
         return [{
-          target: message.threadRootId !== null ? agentTaskThreadTarget(target, message.threadRootId) : target,
+          target: formatAgentMessagePlaceTarget(
+            { type: ref.type, target: ref.target },
+            {
+              threadRootId: message.threadRootId,
+              taskNumber: message.task?.taskNumber ?? null,
+              loungeAgentName: message.task && ref.type === "channel" ? loungeNames?.get(ref.id) : undefined,
+            },
+          ),
           messageId: message.messageId,
           author: sender ? name(sender) : null,
         }];

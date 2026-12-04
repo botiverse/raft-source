@@ -1,7 +1,7 @@
 // Where a command that holds itself once keeps the hold (the agent's ledger),
 // and the count of it: one trace span when a command is held and one when the
 // same command went through afterwards. The agent is shown no code for such a
-// hold (CliErrorOptions.informative), so how often each one fires, and how
+// hold (its error has no code: core/errors.ts), so how often each one fires, and how
 // often it is simply run again, is read from these spans.
 
 import { ARTIFACT_NOT_A_PAGE_HOLD_MS } from "@botiverse/raft-shared/src/agentCliSurface";

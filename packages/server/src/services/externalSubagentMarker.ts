@@ -2,6 +2,7 @@ import { SUBAGENT_OUTCOMES, SUBAGENT_PHASES, type SubagentLineage } from "@botiv
 
 const SUBAGENT_ID_LIMIT = 160;
 const SUBAGENT_TYPE_LIMIT = 80;
+const SUBAGENT_MODEL_LIMIT = 120;
 
 function boundedToken(value: unknown, limit: number): string | undefined {
   if (typeof value !== "string") return undefined;
@@ -21,6 +22,7 @@ export function normalizeExternalSubagentMarker(value: unknown): NonNullable<Sub
   const raw = value as Record<string, unknown>;
   const parentToolUseId = boundedToken(raw.parentToolUseId, SUBAGENT_ID_LIMIT);
   const subagentType = boundedToken(raw.subagentType, SUBAGENT_TYPE_LIMIT);
+  const model = boundedToken(raw.model, SUBAGENT_MODEL_LIMIT);
   const taskId = boundedToken(raw.taskId, SUBAGENT_ID_LIMIT);
   const phase = (SUBAGENT_PHASES as readonly unknown[]).includes(raw.phase) ? raw.phase as (typeof SUBAGENT_PHASES)[number] : undefined;
   const ended = phase === "ended";
@@ -31,6 +33,7 @@ export function normalizeExternalSubagentMarker(value: unknown): NonNullable<Sub
   return {
     ...(parentToolUseId ? { parentToolUseId } : {}),
     ...(subagentType ? { subagentType } : {}),
+    ...(model ? { model } : {}),
     ...(taskId ? { taskId } : {}),
     ...(phase ? { phase } : {}),
     ...(outcome ? { outcome } : {}),

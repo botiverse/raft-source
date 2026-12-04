@@ -48,6 +48,7 @@ import { useAttachmentPreviewBridge } from "./attachmentPreviewBridge";
 import type { DocumentAttachmentPreview } from "./attachmentPreview";
 import type { Message } from "../../store/messageStore";
 import { formatFileSizeBytes } from "../../utils/fileSizePresentation";
+import { mediaControlsCrashGuardProps } from "../../utils/desktopMediaControls";
 import { FileViewerHeader, FileViewerShell } from "../FileViewerShell";
 import { INLINE_AUDIO_PREVIEW_CARD_CLASS } from "./attachmentPreviewLabels";
 
@@ -862,6 +863,7 @@ export function AudioPreviewBody({
         title={formatMessage({ id: "message.messageItem.audioPreviewTitle" }, { filename })}
         src={url}
         controls
+        {...mediaControlsCrashGuardProps("audio")}
         preload="metadata"
         className="block w-full"
         onError={onError}
@@ -1311,6 +1313,7 @@ function VideoPreviewBody({
         title={formatMessage({ id: "message.messageItem.videoPreviewTitle" }, { filename })}
         src={url}
         controls
+        {...mediaControlsCrashGuardProps("video")}
         playsInline
         preload="metadata"
         className="max-h-full max-w-full bg-black"

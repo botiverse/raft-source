@@ -1,16 +1,19 @@
-import { AGENT_LOUNGE_OUTSIDER_ADD_REFUSAL, AgentLoungeImmutableError, filterLoungeOutsiderAgents, getLoungeAgentIds, isLoungeOutsiderAgent } from "../services/agentLoungeService";
+import { AGENT_LOUNGE_HUMAN_JOIN_REFUSAL, AGENT_LOUNGE_OUTSIDER_ADD_REFUSAL, AgentLoungeImmutableError, filterLoungeOutsiderAgents, getLoungeAgentIds, isAgentLoungeChannel, isLoungeOutsiderAgent } from "../services/agentLoungeService";
+
+/** Adding a person to an agent's lounge: nobody but its agent is a member (403 `agent_lounge_not_joinable`). */
+const AGENT_LOUNGE_HUMAN_ADD_REFUSED = { code: "agent_lounge_not_joinable", error: AGENT_LOUNGE_HUMAN_JOIN_REFUSAL };
 import { projectRuntimeErrorActivityDetail } from "../services/agentRuntimeErrorVisibility";
-import { createChannelCapabilityFor, isRuntimeErrorDetailActivity } from "@botiverse/raft-shared";
+import { createChannelCapabilityFor, isRuntimeErrorDetailActivity, runningWorkersPresence } from "@botiverse/raft-shared";
 import { refuse, RefusalError, type RefusalInput } from "../lib/refusal";
 import { isJointHostSideMember } from "../services/jointHumanMembershipAccess";
 import { JointActorUnavailableError } from "../services/jointHumanMembershipMirror";
 import { hideUnfindableAgentsByParam } from "./unfindableAgentGate";
 import { serviceMessageRefusal } from "./agentRouteRefusals";
-import { DEPRECATED_GRAVATAR_HASH, isExternalAgentRuntime, isSubConversationType } from "@botiverse/raft-shared";
+import { DEPRECATED_GRAVATAR_HASH, extractQuoteReplyPreviewText, isExternalAgentRuntime, isSubConversationType, stripQuoteReplyRefsForPreview, stripLeadingBomIfString } from "@botiverse/raft-shared";
 import { getProductEventSink } from "../services/productEventIngest";
 import { recordServerProductEvent } from "../services/serverProductEvents";
 import { getAgentsLastSeenAt } from "../services/agentCredentialService";
-import { INBOX_BACKEND_HEADER, type MarkConversationUnreadResponse } from "@botiverse/raft-shared";
+import { ACTIVITY_CLIENT_REQUEST_ID_HEADER, INBOX_BACKEND_HEADER, parseActivityClientRequestId, type MarkConversationUnreadResponse } from "@botiverse/raft-shared";
 import { emitChannelConversionCardUpdates } from "../services/channelConversionRealtimeService";
 import { emitJointProjectionUpdates, publishChannelUpdate } from "../services/channelRealtimeEvents";
 import { finishChannelArchive } from "../services/channelArchiveEffects";
@@ -23,10 +26,10 @@ import { createHash } from "node:crypto";
 import { hostname } from "node:os";
 import * as channelService from "../services/channelService";
 import { deliverChannelMembershipRoleChange } from "../services/channelMembershipRoleOutbox";
+import { postChannelAdminRoleNotice } from "../services/channelAdminRoleNotice";
 import { archivedNameCollisionBody } from "./archivedNameCollision";
 import { finishHumanChannelListItems, loadHumanChannelList, resolveExternalRelationViewer, withHumanChannelAuthorization } from "../services/channelListItems";
 import { noteInboxWriteBeforeReply, readWithStaleOnOverload, resolveSoftTimeoutMs, STALE_RESPONSE_HEADER } from "./rwStaleRead";
-import { admitJointInvite } from "../services/jointInviteRateLimit";
 import { getActiveJointProjectionLocalChannelId, JointChannelLimitError } from "../services/jointChannelLimitService";
 import { AttributedJointChannelLimitError, ExternalChannelLimitError } from "../services/externalChannelLimitService";
 import { resolveGatingParentJointId } from "../services/jointChannelLimitState";
@@ -39,8 +42,12 @@ import { withVisitorVisible } from "../services/channelVisitorVisibility";
 import { canView } from "../services/visibilityService";
 import { attachChannelAnnouncement, channelAnnouncementChange } from "../services/channelAnnouncements";
 import { postChannelAnnouncementChange } from "../services/channelAnnouncementMessages";
+import { assertDmHumanPeersAreMembers, DmPeerNotMemberError } from "../services/dmSendPolicy";
+import { checkHumanPostAdmission, HUMAN_POST_REFUSALS } from "../services/humanPostAdmission";
 import * as messageService from "../services/messageService";
+import { deliverRemovedAgentNotice } from "../services/removedAgentNotice";
 import * as userService from "../services/userService";
+import { stillInChannelBody } from "../services/jointEntrySideRemovalText";
 import * as savedService from "../services/savedService";
 import * as externalInviteService from "../services/externalInviteService";
 import { inviteEmailRecorder } from "../services/externalInviteProductEvents";
@@ -48,14 +55,19 @@ import * as jointMemberConnectService from "../services/jointMemberConnectServic
 import * as externalInviteConnectService from "../services/externalInviteConnectService";
 import {
   choseSeveral,
+  connectFinishedOutcomeOf,
+  externalConnectRefusal,
   noteServerConnectPaywallHits,
   publishExternalConnections,
   recordConnectFinished,
   recordServerConnectOutcomes,
   serializeServerConnectOutcome,
+  traceExternalConnectRefusal,
 } from "./externalInvites";
+import { createServerAsOwner, ServerCreateInputError } from "../services/serverCreateService";
+import { recordServerCreated } from "../services/onboardingProductEvents";
 import { refusedOutcome, type ConnectFinishedOutcome } from "../services/externalConnectProductEvents";
-import { asServerId, EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, MAX_JOINT_CHANNEL_SERVERS, PUBLIC_SERVER_FEATURE_FLAG_KEY, channelTypeSupportsActivityMute, noopTracer, validateName, type ServerCapability, type ActiveSpan, type ServerId, type TraceAttributes, type Tracer } from "@botiverse/raft-shared";
+import { asServerId, MAX_JOINT_CHANNEL_SERVERS, PUBLIC_SERVER_FEATURE_FLAG_KEY, channelTypeSupportsActivityMute, noopTracer, validateName, type ServerCapability, type ActiveSpan, type ServerId, type TraceAttributes, type Tracer } from "@botiverse/raft-shared";
 import { getServerPlan, getHistoryCutoff, channelBillingReadOnlyBody, channelBillingReadOnlyRefusal, getChannelBillingReadOnly, isChannelReadOnlyByQuota } from "../services/planService";
 import { setRequestTraceErrorCode, setRequestTraceLimitSide } from "../middleware/requestObservability";
 import { noteLimitPaywallHit, notePaywallHit } from "./paywallHit";
@@ -89,6 +101,7 @@ import {
 import {
   actorHasChannelCapability,
   channelActorHasCapability,
+  jointRemovesAnyMember,
   resolveChannelActorContext,
   withLockedChannelActorCapability,
   withLockedChannelActorCapabilities,
@@ -101,6 +114,7 @@ import {
   CHANNEL_FETCH_REASON_HEADER,
   channelGetTargetTraceAttrs,
   INBOX_FETCH_COALESCED_HEADER,
+  INBOX_FETCH_REFUSED_DETAIL_HEADER,
   INBOX_FETCH_REFUSED_HEADER,
   INBOX_FETCH_TRIGGER_HEADER,
   inboxFetchTriggerTraceAttrs,
@@ -115,6 +129,7 @@ import {
   assertChannelConversionWritable,
   ChannelConversionInProgressError,
   resolveChannelConversionLockTarget,
+  withChannelWriterFence,
 } from "../services/channelConversionFenceService";
 import {
   CompatibilityReadMutationPendingError,
@@ -130,7 +145,7 @@ import { getInboxRouteBackpressureAdmission } from "../middleware/inboxRouteBack
 import { firstPartyApp } from "../apps/firstPartyApps";
 import { getActivityInboxItems, getObjectKindInboxItems, type ActivityInboxItem, type ActivityInboxResult } from "../services/objectActivityInbox";
 import { markAllObjectActivityRead } from "../services/objectActivity";
-import { announceActivityChanged } from "../services/activityRealtime";
+import { announceActivityChanged, announceActivityDone } from "../services/activityRealtime";
 import { getDb, getPoolMetrics, type DatabaseExecutor } from "../db/index";
 import { parseOffsetQueryParam } from "../lib/offsetQueryParam";
 import { parseThreadPreviewChars, THREAD_PREVIEW_CHARS_PARAM } from "../services/threadReplyPreview";
@@ -381,6 +396,32 @@ function retractDoneNotifications(req: Request, ack: { scopes: ReadonlyArray<{ s
   })));
 }
 
+/**
+ * `activity_done:updated` (shared ActivityDoneUpdatedEvent, #triage:#632) to
+ * the person's own room once their Done or undo of this row committed: their
+ * other devices drop the row (latestActivitySeq <= position) or re-read it by
+ * id (undone). `type`: the row's conversation type (channel, private, joint
+ * and dm rows are the channel routes'; thread and task the thread routes').
+ */
+function emitActivityDoneUpdated(
+  req: Request,
+  row: { id: string; type: string | null | undefined },
+  done: { position: string | null } | null,
+): void {
+  if (!req.userId || !req.serverId) return;
+  const rowKind = row.type === "dm" ? "dm"
+    : row.type === "thread" ? "thread"
+      : row.type === "task" ? "task"
+        : "channel";
+  announceActivityDone(req.userId, {
+    serverId: req.serverId,
+    rowKind,
+    rowId: row.id,
+    done: done !== null,
+    position: done?.position ?? null,
+  }, req.app.get("io") as SocketServer | undefined ?? null);
+}
+
 function emitReadStateUpdatedBulk(req: Request, scopes: channelService.ReadStateMutationResult[]): void {
   if (scopes.length === 0) return;
   retractReadNotifications(req, scopes);
@@ -585,25 +626,16 @@ async function shouldFilterChannelHumansForRequester(
 }
 
 // Contract v0.3 §18.7: over-limit admissions are rejected with a stable code
-// the web client maps to its own copy (free-server cap vs. 30-server cap).
+// the web client maps to its own copy (AppSumo hosted cap vs. 30-server cap).
 /**
- * A Joint Channel limit refused the request. The two Free limits are paywalls
- * (paywall_hit): too many Free servers in one channel, and a Free server's own
- * hosting limit, except when accepting an invite, where the hosting limit is
- * the host's plan, not this server's. The 30-server cap applies on every plan.
+ * A Joint Channel limit refused the request: AppSumo's hosted-joint plan
+ * limit or the 30-server cap, which applies on every plan. Free hosts are
+ * refused by the external channel rule (free_external_limit), never here.
  */
-function sendJointLimitError(res: Response, error: unknown, req: Request, opts: { acceptingInvite?: boolean } = {}): boolean {
+function sendJointLimitError(res: Response, error: unknown): boolean {
   if (!(error instanceof JointChannelLimitError)) return false;
-  setRequestTraceErrorCode(res, error.code);
   if (error instanceof AttributedJointChannelLimitError) setRequestTraceLimitSide(res, error.limitSide);
-  if (error.code === "joint_free_server_limit") notePaywallHit(req, "joint_channel_free_cap");
-  else if (error.code === "joint_channel_free_limit_reached" && !opts.acceptingInvite) notePaywallHit(req, "joint_channel_host_limit");
-  // refusal-ok: the web names the blocking channel from top-level blockingChannel.name (web/src/utils/jointChannelLimit.ts)
-  res.status(403).json({
-    error: error.message,
-    code: error.code,
-    ...(error.details.blockingChannelName ? { blockingChannel: { name: error.details.blockingChannelName } } : {}),
-  });
+  refuse(res, 403, { code: error.code, error: error.message });
   return true;
 }
 
@@ -623,23 +655,6 @@ function sendExternalLimitError(res: Response, error: unknown, req: Request): bo
   noteLimitPaywallHit(req, error);
   // refusal-ok: the web reads top-level limitSide/limitServerId to say whose limit it is (web/src/components/externalInvite/externalInviteAccept.ts), as routes/externalInvites.ts answers
   res.status(409).json({ error: error.message, code: error.code, limitSide: error.limitSide, limitServerId: error.limitServerId });
-  return true;
-}
-
-function sendJointInviteValidationError(res: Response, error: unknown): boolean {
-  if (!(error instanceof channelService.JointChannelInviteValidationError)) {
-    return false;
-  }
-  // refusal-ok: the web words an unavailable invitee from top-level invitee and targetServerSlug (web/src/features/channel/EditChannelDialog.tsx)
-  res.status(400).json({
-    error: error.message,
-    code: error.code,
-    ...(error.targetServerSlug ? { targetServerSlug: error.targetServerSlug } : {}),
-    // `inviteeIndex` refers to the deduplicated/merged invitee list, so clients
-    // cannot map it back to the list they submitted; send the invitee itself.
-    ...(error.invitee !== undefined ? { invitee: error.invitee } : {}),
-    ...(error.inviteeIndex !== undefined ? { inviteeIndex: error.inviteeIndex } : {}),
-  });
   return true;
 }
 
@@ -732,7 +747,7 @@ async function broadcastMembershipSystemMessage(
   const broadcast = persistedMessage || channel.type === "joint"
     ? messageService.broadcastSystemMessageToLocalSurfaces
     : messageService.broadcastSystemMessage;
-  await broadcast(io, agentOrchestrator, channel.id, content, {
+  return broadcast(io, agentOrchestrator, channel.id, content, {
     inboxFactPolicy: {
       mode: "record",
       producer: target.type === "agent" ? "channel.agent_membership" : "channel.human_membership",
@@ -742,6 +757,9 @@ async function broadcastMembershipSystemMessage(
     // The human who added/removed the member should not see their own action
     // as unread in Activity.
     targetAgentIds,
+    // The added agent still gets a history-only notice, as a mention. A
+    // removed one gets it after its removal (deliverRemovedAgentHistoryOnlyNotice).
+    ...(target.type === "agent" && action === "added" && { historyOnlySubjects: [{ type: "agent" as const, id: target.id, name: target.name }] }),
     persistedMessage,
   });
 }
@@ -852,11 +870,39 @@ function isConversationInboxItem(item: ActivityInboxItem): item is channelServic
   return item.kind !== "object";
 }
 
-/** RFC 077's facts on each conversation row's latest message; object rows as they are, in place. */
-async function withLatestMessageFactsOnConversations(items: readonly ActivityInboxItem[]) {
+function cleanInboxQuotePreviewField(text: string, searchQuery?: string): string {
+  if (!text || !text.includes("msg=") || !text.includes(">")) return text;
+  const replyPreview = extractQuoteReplyPreviewText(text);
+  const needle = searchQuery?.trim();
+  if (needle && !replyPreview.toLowerCase().includes(needle.toLowerCase())) {
+    return stripQuoteReplyRefsForPreview(text);
+  }
+  return replyPreview;
+}
+
+function cleanQuoteReplyPreviewsOnInboxItem<T extends ActivityInboxItem>(item: T, searchQuery?: string): T {
+  const current: ActivityInboxItem = item;
+  if (current.kind === "object") return item;
+  if (current.kind === "thread" || current.kind === "task") {
+    const nextLatest = cleanInboxQuotePreviewField(current.latestActivityPreview, searchQuery);
+    // A task conversation's parentMessagePreview is the task title, not a chat message.
+    const nextParent = current.kind === "thread"
+      ? cleanInboxQuotePreviewField(current.parentMessagePreview, searchQuery)
+      : current.parentMessagePreview;
+    if (nextLatest === current.latestActivityPreview && nextParent === current.parentMessagePreview) return item;
+    return { ...current, latestActivityPreview: nextLatest, parentMessagePreview: nextParent } as T;
+  }
+  const next = cleanInboxQuotePreviewField(current.lastMessagePreview, searchQuery);
+  return next === current.lastMessagePreview ? item : ({ ...current, lastMessagePreview: next } as T);
+}
+
+/** RFC 077's facts on each conversation row's latest message, plus human-safe Quote Reply previews; object rows as they are, in place. */
+async function withLatestMessageFactsOnConversations(items: readonly ActivityInboxItem[], searchQuery?: string) {
   const withFacts = await messageService.withLatestMessageFacts(items.filter(isConversationInboxItem));
   let next = 0;
-  return items.map((item) => (isConversationInboxItem(item) ? withFacts[next++]! : item));
+  return items.map((item) => (isConversationInboxItem(item)
+    ? cleanQuoteReplyPreviewsOnInboxItem(withFacts[next++]!, searchQuery)
+    : item));
 }
 
 /**
@@ -919,11 +965,7 @@ async function guestVisibleChannelIds(channelIds: readonly string[], userId: str
 }
 
 // Access refusals that read the same for every reason (docs/contracts/agent-api-refusals.md, "Uniform refusals").
-const CHANNEL_CONVERSION_DISABLED_REFUSAL: RefusalInput = { code: "channel_to_joint_conversion_disabled", error: "Channel to Joint conversion is not enabled" };
 const CONVERSION_JOB_NOT_FOUND_REFUSAL: RefusalInput = { code: "job_not_found", error: "Conversion job not found" };
-const CHANNEL_FEDERATE_FORBIDDEN_REFUSAL: RefusalInput = { code: "channel_federate_forbidden", error: "You do not have permission to federate channels" };
-/** A route behind external_channels_v1 while the flag is off for the Server: as a route that doesn't exist. */
-const EXTERNAL_CHANNELS_OFF_REFUSAL: RefusalInput = { code: "not_found", error: "Not found" };
 const JOINT_INVITE_NOT_FOUND_REFUSAL: RefusalInput = { code: "joint_invite_not_found", error: "Joint channel invite not found" };
 const CHAT_NOT_FOUND_REFUSAL: RefusalInput = { code: "chat_not_found", error: "Chat not found" };
 /** A thread or task conversation a person can't see, missing or hidden (the agent routes' own is THREAD_NOT_FOUND_REFUSAL in agentRouteRefusals.ts). */
@@ -947,43 +989,23 @@ const SYSTEM_ALL_NOT_FOUND_REFUSAL: RefusalInput = { code: "all_channel_not_foun
 const HUMAN_CHANNEL_NOT_FOUND_REFUSAL: RefusalInput = { code: "channel_not_found", error: "Channel not found" };
 
 /**
- * A conversion job (read, Retry, Cancel) is followed where external_channels_v1
- * is on for the Server: the flag that lets an external invite convert a
- * channel (#wg-rbac:#50; there is no separate conversion flag). Off: 404.
+ * The answer of a retired way of making a joint channel: 404, nothing written.
+ * The old Create Joint Channel does not exist (design v5.0 A1/E1): people
+ * outside are invited to the channel instead. Following a conversion already
+ * under way (its job, Retry, Cancel) stays open. Inviting another Server into
+ * an existing joint channel (and re-sending those invites) is retired the same
+ * way (cindyz, #wg-rbac 45b37df9); accepting an invite already sent and
+ * managing connected Servers stay open. Convert to joint is retired too
+ * (#wg-rbac:#50).
  */
-async function requireChannelConversionEnabled(req: Request, res: Response): Promise<boolean> {
-  if (await externalInviteService.externalChannelsEnabled(req.serverId!, req.userId!)) return true;
-  refuse(res, 404, CHANNEL_CONVERSION_DISABLED_REFUSAL);
-  return false;
-}
-
-/** The answer of a retired way of making a joint channel: 404, nothing written. */
 function refuseRetiredJointEntry(res: Response,
   code: "joint_conversion_retired" | "joint_creation_retired" | "joint_server_invite_retired"): void {
   refuse(res, 404, { code, error: "This way of sharing a channel is retired. Invite people outside the server to the channel instead." });
 }
 
-/**
- * With external_channels_v1 on for the Server, the old Create Joint Channel
- * does not exist (design v5.0 A1/E1; the web hides it since #12672): people
- * outside are invited to the channel instead. Answers itself (404) and
- * returns true. Following a conversion already under way (its job, Retry,
- * Cancel) stays open. Inviting another Server into an existing joint channel
- * (and re-sending those invites) is retired the same way (cindyz, #wg-rbac
- * 45b37df9); accepting an invite already sent and managing connected Servers
- * stay open. Convert to joint is retired on every Server (#wg-rbac:#50).
- */
-async function refuseRetiredJointEntryWithExternalChannels(req: Request, res: Response,
-  code: "joint_creation_retired" | "joint_server_invite_retired"): Promise<boolean> {
-  if (!await externalInviteService.externalChannelsEnabled(req.serverId!, req.userId!)) return false;
-  refuseRetiredJointEntry(res, code);
-  return true;
-}
-
 // Read, Retry and Cancel resolve the same visible receipt. Mutation-specific
 // capability and lifecycle checks remain with their respective handlers.
 async function requireVisibleChannelConversionJob(req: Request, res: Response) {
-  if (!await requireChannelConversionEnabled(req, res)) return null;
   const jobId = typeof req.params.jobId === "string" ? req.params.jobId : req.params.jobId[0];
   const job = jobId ? await channelConversionService.getChannelConversionJob(jobId) : null;
   if (!job || job.serverId !== req.serverId) {
@@ -1024,11 +1046,11 @@ function parseInboxRowIdsParam(raw: unknown): string[] | undefined | { error: st
 type AppInboxScope = { app: string; kinds: readonly string[] };
 
 /**
- * Activity `scope` query param: "dms", "pinned", "saved", or the id of a registered app with object
+ * Activity `scope` query param: "dms", "pinned", "saved", "tasks", or the id of a registered app with object
  * kinds (that app's rows only; derived from the registry, core names no app); anything else is ignored (unscoped).
  */
-function parseInboxScopeParam(raw: unknown): "dms" | "pinned" | "saved" | AppInboxScope | undefined {
-  if (raw === "dms" || raw === "pinned" || raw === "saved") return raw;
+function parseInboxScopeParam(raw: unknown): "dms" | "pinned" | "saved" | "tasks" | AppInboxScope | undefined {
+  if (raw === "dms" || raw === "pinned" || raw === "saved" || raw === "tasks") return raw;
   const app = typeof raw === "string" ? firstPartyApp(raw) : undefined;
   return app && app.objectKinds.length > 0 ? { app: app.id, kinds: app.objectKinds.map((entry) => entry.kind) } : undefined;
 }
@@ -1092,66 +1114,6 @@ function parseChannelVisibility(raw: unknown): "public" | "private" | "joint" | 
   if (raw === undefined || raw === "public") return "public";
   if (raw === "private" || raw === "joint") return raw;
   return null;
-}
-
-function normalizeStringList(raw: unknown, maxItems?: number): string[] {
-  if (!Array.isArray(raw)) return [];
-  if (maxItems !== undefined && raw.length > maxItems) {
-    throw new channelService.JointChannelInviteValidationError(
-      `A joint channel invite can include a maximum of ${maxItems} invited people per target server`,
-      "joint_invite_limit_exceeded",
-    );
-  }
-  return [...new Set(raw.filter((value): value is string => typeof value === "string").map((value) => value.trim()).filter(Boolean))];
-}
-
-function parseJointInviteRequests(raw: {
-  targetServerSlug?: unknown;
-  invitedPeople?: unknown;
-  sameAdmin?: unknown;
-  jointInvites?: unknown;
-}): channelService.JointInviteRequest[] {
-  const rawRequests = Array.isArray(raw.jointInvites) && raw.jointInvites.length > 0
-    ? raw.jointInvites.slice(0, channelService.MAX_JOINT_CHANNEL_INVITE_TARGETS + 1).map((request) => {
-        const input = request && typeof request === "object"
-          ? request as { targetServerSlug?: unknown; invitedPeople?: unknown; sameAdmin?: unknown }
-          : {};
-        return {
-          targetServerSlug: typeof input.targetServerSlug === "string" ? input.targetServerSlug.trim() : "",
-          invitedPeople: normalizeStringList(input.invitedPeople, channelService.MAX_JOINT_CHANNEL_INVITED_PEOPLE_PER_TARGET),
-          sameAdmin: input.sameAdmin === true,
-        };
-      })
-    : [{
-        targetServerSlug: typeof raw.targetServerSlug === "string" ? raw.targetServerSlug.trim() : "",
-        invitedPeople: normalizeStringList(raw.invitedPeople, channelService.MAX_JOINT_CHANNEL_INVITED_PEOPLE_PER_TARGET),
-        sameAdmin: raw.sameAdmin === true,
-      }];
-  if (rawRequests.length > channelService.MAX_JOINT_CHANNEL_INVITE_TARGETS) {
-    throw new channelService.JointChannelInviteValidationError(
-      `Joint channels support a maximum of ${MAX_JOINT_CHANNEL_SERVERS} servers`,
-      "joint_invite_limit_exceeded",
-    );
-  }
-
-  return rawRequests;
-}
-
-/**
- * Joint invites spend the inviter's hourly budget of invited people
- * (jointInviteRateLimit), refused ones included. Answers 429 and returns false
- * once it is spent.
- */
-async function admitJointInviteOrRefuse(req: Request, res: Response, people: number): Promise<boolean> {
-  const admission = await admitJointInvite(req.userId!, people);
-  if (admission.admitted) return true;
-  // refuse() also sets Retry-After from retryAfterSeconds.
-  refuse(res, 429, {
-    code: "joint_invite_rate_limited",
-    error: "Too many joint channel invites. Try again later.",
-    retryAfterSeconds: admission.retryAfterSeconds,
-  });
-  return false;
 }
 
 // List all channels (excludes DMs), includes `joined` status for the requesting user.
@@ -1221,7 +1183,16 @@ channelRouter.get("/dm", async (req, res) => {
       agent_dm_channels_count: countDmPeerType(list, "agent"),
       user_dm_channels_count: countDmPeerType(list, "user"),
     });
-    res.json(await withNotificationLevels(req.userId!, list));
+    const dms = await withNotificationLevels(req.userId!, list);
+    // `?include=lounges` (Agent Lounge): an object instead of the bare array,
+    // adding the lounges listed for you whose agent you have no DM row with
+    // (an agent DM row carries its own `lounge`). Without it, unchanged.
+    if (req.query.include === "lounges") {
+      const dmAgentIds = list.filter((dm) => dm.peerType === "agent").map((dm) => dm.peerId);
+      res.json({ dms, lounges: await channelService.listListedLoungesWithoutDm(req.serverId!, req.userId!, dmAgentIds) });
+      return;
+    }
+    res.json(dms);
   } catch {
     res.status(500).json({ error: "Failed to list DM channels" });
   }
@@ -1283,20 +1254,17 @@ channelRouter.post("/", async (req, res) => {
       refuse(res, 403, { code: "channel_create_forbidden", error: "You do not have permission to create channels" });
       return;
     }
-    const { name, description, visibility, agentIds, userIds, targetServerSlug, invitedPeople, sameAdmin, jointInvites, actionCardMessageId, actionCardConfirmationVersion } = req.body;
+    const { name, description, visibility, agentIds, userIds, actionCardMessageId, actionCardConfirmationVersion } = req.body;
     const parsedVisibility = parseChannelVisibility(visibility);
     if (parsedVisibility === null) {
       refuse(res, 400, { code: "channel_visibility_invalid", error: "visibility must be one of: public, private, joint" });
       return;
     }
     const channelType: channelService.RegularChannelType = parsedVisibility === "private" ? "private" : "channel";
-    if (parsedVisibility === "joint" && await refuseRetiredJointEntryWithExternalChannels(req, res, "joint_creation_retired")) return;
-    const selectedJointInviteRequests = parseJointInviteRequests({ targetServerSlug, invitedPeople, sameAdmin, jointInvites });
-    if (parsedVisibility === "joint" && !await admitJointInviteOrRefuse(
-      req,
-      res,
-      selectedJointInviteRequests.reduce((sum, request) => sum + request.invitedPeople.length, 0),
-    )) return;
+    if (parsedVisibility === "joint") {
+      refuseRetiredJointEntry(res, "joint_creation_retired");
+      return;
+    }
     const nameError = validateName(name, "Channel name");
     if (nameError) {
       refuse(res, 400, { code: "channel_name_invalid", error: nameError });
@@ -1306,30 +1274,12 @@ channelRouter.post("/", async (req, res) => {
       refuse(res, 400, { code: "channel_name_reserved", error: 'Channel name "all" is reserved' });
       return;
     }
-    if (parsedVisibility === "joint" && selectedJointInviteRequests.some((request) => !request.targetServerSlug)) {
-      refuse(res, 400, { code: "joint_invite_server_required", error: "Invite server slug is required" });
-      return;
-    }
-    if (parsedVisibility === "joint" && (
-      selectedJointInviteRequests.length === 0
-      || selectedJointInviteRequests.some((request) => request.invitedPeople.length === 0)
-    )) {
-      refuse(res, 400, { code: "joint_invite_people_required", error: "At least one invited person is required" });
-      return;
-    }
     if (description && (typeof description !== "string" || description.length > 500)) {
       refuse(res, 400, { code: "channel_description_invalid", error: "Description must be a string of at most 500 characters" });
       return;
     }
     const selectedAgentIds = Array.isArray(agentIds) ? [...new Set(agentIds.filter((id): id is string => typeof id === "string"))] : [];
     const selectedUserIds = Array.isArray(userIds) ? [...new Set(userIds.filter((id): id is string => typeof id === "string"))] : [];
-    if (
-      parsedVisibility === "joint"
-      && !(await actorHasServerCapabilityInServer(req.serverId!, "user", req.userId!, "federateChannels"))
-    ) {
-      refuse(res, 403, CHANNEL_FEDERATE_FORBIDDEN_REFUSAL);
-      return;
-    }
     // Creation is the one add-member bootstrap: the creator and all selected
     // initial members are committed together after target validation below.
     // Do not apply the existing-channel add policy before the creator's local
@@ -1356,46 +1306,23 @@ channelRouter.post("/", async (req, res) => {
         return;
       }
     }
-    let channel: Awaited<ReturnType<typeof channelService.createChannel>>;
-    let createdJointInvites: unknown[] = [];
-    let sameAdminProjections: channelService.SameAdminAcceptedProjection[] = [];
-    if (parsedVisibility === "joint") {
-      const result = await channelService.createJointChannel({
-        hostServerId: req.serverId!,
-        createdByUserId: req.userId!,
-        name: name.trim(),
-        description,
-        userIds: selectedUserIds,
-        agentIds: selectedAgentIds,
-        jointInvites: selectedJointInviteRequests,
-        now: resolveNow(req),
-      });
-      channel = result.channel;
-      createdJointInvites = result.invites;
-      sameAdminProjections = result.acceptedProjections;
-    } else {
-      channel = await channelService.createChannel(
-        req.serverId!,
-        name.trim(),
-        description,
-        channelType,
-        {
-          type: "user",
-          id: req.userId!,
-          initialUserIds: selectedUserIds,
-          initialAgentIds: selectedAgentIds,
-          actionCardMessageId: typeof actionCardMessageId === "string" ? actionCardMessageId : undefined,
-          actionCardConfirmationVersion: typeof actionCardConfirmationVersion === "number" ? actionCardConfirmationVersion : undefined,
-        },
-      );
-    }
+    const channel = await channelService.createChannel(
+      req.serverId!,
+      name.trim(),
+      description,
+      channelType,
+      {
+        type: "user",
+        id: req.userId!,
+        initialUserIds: selectedUserIds,
+        initialAgentIds: selectedAgentIds,
+        actionCardMessageId: typeof actionCardMessageId === "string" ? actionCardMessageId : undefined,
+        actionCardConfirmationVersion: typeof actionCardConfirmationVersion === "number" ? actionCardConfirmationVersion : undefined,
+      },
+    );
     const [channelWithMetadata] = await channelService.attachJointChannelMetadata([{ ...channel, joined: true }]);
     const io = req.app.get("io") as SocketServer | undefined;
     await publishChannelUpdate(io, channelWithMetadata);
-    if (sameAdminProjections.length > 0) {
-      await emitJointProjectionUpdates(io, channel.id);
-      await emitSameAdminJointProjections(io, req.userId!, sameAdminProjections);
-    }
     const activityMuteSupported = channelTypeSupportsActivityMute(channel.type);
     const rawActivityMuteState = activityMuteSupported
       ? await channelService.getInboxTargetActivityMuteState("user", req.userId!, channel.id)
@@ -1422,20 +1349,11 @@ channelRouter.post("/", async (req, res) => {
       ...readState,
       ...(peerReadHydrate ?? {}),
       activityMuteSupported,
-      jointInvites: createdJointInvites,
-      jointInvite: createdJointInvites[0] ?? null,
     });
   } catch (err: any) {
     if (err instanceof channelService.ArchivedNameCollisionError) {
       // refusal-ok: the archived-name body: the web reads top-level archivedChannelId/Name/Type and canUnarchiveArchivedChannel (archivedNameCollision.ts)
       res.status(409).json(await humanArchivedNameCollisionBody(req, err));
-      return;
-    }
-    if (sendJointInviteValidationError(res, err)) return;
-    if (sendJointLimitError(res, err, req)) return;
-    // The creator's account retired or being deleted meanwhile (createJointChannel): as one who may not federate.
-    if (err instanceof JointActorUnavailableError) {
-      refuse(res, 403, CHANNEL_FEDERATE_FORBIDDEN_REFUSAL);
       return;
     }
     const msg = err?.message || "";
@@ -1460,26 +1378,6 @@ channelRouter.post("/", async (req, res) => {
   }
 });
 
-/**
- * A same-admin accept (RFC 075 §4.5) creates the target server's projection in
- * the inviting request. Like a link accept, the new projection goes only to the
- * inviter's sockets on that server; the caller refreshes existing projections
- * with emitJointProjectionUpdates.
- */
-async function emitSameAdminJointProjections(
-  io: SocketServer | undefined,
-  userId: string,
-  projections: readonly channelService.SameAdminAcceptedProjection[],
-) {
-  if (!io || projections.length === 0) return;
-  const projectionsWithMetadata = await channelService.attachJointChannelMetadata(
-    projections.map((projection) => ({ ...projection, joined: true })),
-  );
-  for (const channel of projectionsWithMetadata) {
-    io.to(socketUserServerRoom(userId, channel.serverId)).emit("channel:updated", { channel });
-  }
-}
-
 // Owners and admins see every joint copy their server holds, including ones
 // none of them is a member of, so an orphaned copy can still be disconnected.
 // Metadata only (#raft-architecture task #22).
@@ -1497,14 +1395,9 @@ channelRouter.get("/joint-connections", async (req, res) => {
 });
 
 // Whether this Server's owner/admin may start another external channel
-// (Create Channel's External): 404 while external_channels_v1 is off for it.
+// (Create Channel's External).
 channelRouter.get("/external-availability", async (req, res) => {
   try {
-    const flag = await evaluateFeatureFlag({ key: EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, serverId: req.serverId!, userId: req.userId! });
-    if (!flag.enabled) {
-      refuse(res, 404, EXTERNAL_CHANNELS_OFF_REFUSAL);
-      return;
-    }
     res.json(await externalInviteService.getExternalChannelAvailability(req.serverId!, req.userId!));
   } catch (err) {
     sendExternalInviteError(req, res, err, "read external channel availability");
@@ -1513,14 +1406,9 @@ channelRouter.get("/external-availability", async (req, res) => {
 
 // "Your servers" (Create Channel's External, Invite People Outside): the
 // servers this Server's owner/admin owns or administers that could connect
-// to one of its channels. 404 while external_channels_v1 is off for it.
+// to one of its channels.
 channelRouter.get("/external-connect-servers", async (req, res) => {
   try {
-    const flag = await evaluateFeatureFlag({ key: EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, serverId: req.serverId!, userId: req.userId! });
-    if (!flag.enabled) {
-      refuse(res, 404, EXTERNAL_CHANNELS_OFF_REFUSAL);
-      return;
-    }
     res.json({ servers: await externalInviteService.listOwnConnectableServers(req.serverId!, req.userId!) });
   } catch (err) {
     sendExternalInviteError(req, res, err, "list servers to connect");
@@ -1563,7 +1451,7 @@ channelRouter.post("/joint-invites/accept-many",async(req,res)=>{
     }
     res.json({channels:projected});
   } catch(error) {
-    if(sendJointLimitError(res,error,req,{acceptingInvite:true}) || sendExternalLimitError(res,error,req)) return;
+    if(sendJointLimitError(res,error) || sendExternalLimitError(res,error,req)) return;
     if(error instanceof channelService.JointChannelArchivedError){refuse(res,409,{code:error.code,error:error.message});return;}
     if(error instanceof channelService.ArchivedNameCollisionError){
       // The holder sits on whichever selected server the collision came from: its visibility is judged there.
@@ -1597,7 +1485,7 @@ channelRouter.post("/joint-invites/:inviteId/accept", async (req, res) => {
     io?.to(socketUserServerRoom(req.userId!, req.serverId!)).emit("channel:updated", { channel: channelWithMetadata });
     res.json(channelWithMetadata);
   } catch (err: any) {
-    if (sendJointLimitError(res, err, req, { acceptingInvite: true }) || sendExternalLimitError(res, err, req)) return;
+    if (sendJointLimitError(res, err) || sendExternalLimitError(res, err, req)) return;
     if (err instanceof channelService.JointChannelArchivedError) {
       refuse(res, 409, { code: err.code, error: err.message });
       return;
@@ -1691,7 +1579,7 @@ channelRouter.get("/inbox", async (req, res) => {
   addTraceEvent("activity.list.fetch", {
     ...activityListFetchTraceAttrs("inbox", req.headers[CHANNEL_FETCH_REASON_HEADER], req.query.ids),
     // #triage:#229: the realtime event behind a realtime_fallback re-read; #244: why it was not patched in place.
-    ...inboxFetchTriggerTraceAttrs(req.headers[INBOX_FETCH_TRIGGER_HEADER], req.headers[INBOX_FETCH_COALESCED_HEADER], req.headers[INBOX_FETCH_REFUSED_HEADER]),
+    ...inboxFetchTriggerTraceAttrs(req.headers[INBOX_FETCH_TRIGGER_HEADER], req.headers[INBOX_FETCH_COALESCED_HEADER], req.headers[INBOX_FETCH_REFUSED_HEADER], req.headers[INBOX_FETCH_REFUSED_DETAIL_HEADER]),
   });
   const admission = getInboxRouteBackpressureAdmission(res);
   if (!admission) {
@@ -1726,7 +1614,7 @@ channelRouter.get("/inbox", async (req, res) => {
     const limit = rowIds ? rowIds.length : Math.min(Number(req.query.limit) || 30, 100);
     const sort = req.query.sort === "asc" ? "asc" as const : "desc" as const;
     const scopeParam = parseInboxScopeParam(req.query.scope);
-    const scope = scopeParam === "dms" ? "dms" as const : undefined;
+    const scope = scopeParam === "dms" || scopeParam === "tasks" ? scopeParam : undefined;
     const pinnedChannelIds = scopeParam === "pinned"
       ? await resolvePinnedConversationChannelIds(req.serverId!, req.userId!)
       : undefined;
@@ -1792,6 +1680,9 @@ channelRouter.get("/inbox", async (req, res) => {
             rowIds: savedThreadChannelIds && rowIds
               ? rowIds.filter((id) => savedThreadChannelIds.includes(id))
               : rowIds ?? savedThreadChannelIds,
+            // An ids answer is `{ items }` only: read just the rows (no groups or
+            // totals; the unfollowed overlay narrowed to the asked threads).
+            ...(rowIds ? { rowsOnly: true } : {}),
             sort,
             historyCutoff,
             includeUnfollowedThreads: filter === "all",
@@ -1822,7 +1713,7 @@ channelRouter.get("/inbox", async (req, res) => {
       );
       const filtered = await filterGuestInboxResult(loadedResult, req.userId!, req.serverId!);
       // RFC 077: the "sent by an assistant for its owner" label on each row's latest message.
-      return { ...filtered, items: await withLatestMessageFactsOnConversations(filtered.items) };
+      return { ...filtered, items: await withLatestMessageFactsOnConversations(filtered.items, q) };
     };
     // An ids read is never served from the first-page cache: it must be fresh.
     // Uncached, a RisingWave overload still answers the standard 503 (catch below).
@@ -1899,7 +1790,8 @@ channelRouter.get("/inbox/done", async (req, res) => {
       historyCutoff: getHistoryCutoff(plan),
       traceQuery: createTraceDbQueryTracer("done_inbox.loaded"),
     });
-    res.json(await filterGuestHistoryResult(loadedResult, req.userId!, req.serverId!));
+    const history = await filterGuestHistoryResult(loadedResult, req.userId!, req.serverId!);
+    res.json({ ...history, items: history.items.map((item) => cleanQuoteReplyPreviewsOnInboxItem(item, q)) });
   } catch (err) {
     sendJsonServerError(req, res, {
       error: "Failed to get Done history",
@@ -1937,12 +1829,14 @@ channelRouter.get("/inbox/unfollowed", async (req, res) => {
       offset,
       channelId,
       pinnedChannelIds,
+      scope: scopeParam === "dms" || scopeParam === "tasks" ? scopeParam : undefined,
       q,
       sort,
       historyCutoff: getHistoryCutoff(plan),
       traceQuery: createTraceDbQueryTracer("unfollowed_inbox.loaded"),
     });
-    res.json(await filterGuestHistoryResult(loadedResult, req.userId!, req.serverId!));
+    const history = await filterGuestHistoryResult(loadedResult, req.userId!, req.serverId!);
+    res.json({ ...history, items: history.items.map((item) => cleanQuoteReplyPreviewsOnInboxItem(item, q)) });
   } catch (err) {
     sendJsonServerError(req, res, {
       error: "Failed to get unfollowed Activity history",
@@ -2004,6 +1898,7 @@ channelRouter.post("/inbox/done", noteInboxWriteBeforeReply, async (req, res) =>
     }
     const ack = await channelService.markChannelInboxDone(req.userId!, channelId, throughActivitySeq);
     retractDoneNotifications(req, ack);
+    emitActivityDoneUpdated(req, { id: channelId, type: channel.type }, { position: ack.doneThroughActivitySeq });
     res.json({ ok: true });
   } catch (err) {
     if (err instanceof DoneFrontierRequiredError) {
@@ -2045,6 +1940,7 @@ channelRouter.post("/inbox/undone", noteInboxWriteBeforeReply, async (req, res) 
       return;
     }
     await channelService.markChannelInboxActive(req.userId!, channelId);
+    emitActivityDoneUpdated(req, { id: channelId, type: channel.type }, null);
     res.json({ ok: true });
   } catch (err) {
     sendJsonServerError(req, res, {
@@ -2106,7 +2002,7 @@ channelRouter.post("/inbox/read-all", noteInboxWriteBeforeReply, async (req, res
     emitReadStateUpdatedBulk(req, result.scopes);
     // Object rows too (a no-op while no object app is on for the server); their apps move their read positions.
     const objectsMarked = await markAllObjectActivityRead({ userId: req.userId!, serverId: req.serverId!, sessionFamilyId: req.sessionFamilyId ?? null });
-    if (objectsMarked > 0) announceActivityChanged(req.serverId!, [req.userId!]);
+    if (objectsMarked > 0) announceActivityChanged(req.serverId!, [req.userId!], { cause: "read_all", requestId: parseActivityClientRequestId(req.get(ACTIVITY_CLIENT_REQUEST_ID_HEADER)) });
     // No per-scope emitScopeReadUpdated here: this route is human-only and
     // human reads are never broadcast to peers. The fan-out used to run ~6
     // queries per changed scope concurrently, only to drop every one.
@@ -2274,9 +2170,10 @@ async function resolveThreadFollowerManagement(
     ? await resolveChannelActorContext(req.serverId!, authorityChannelId, "user", req.userId!)
     : null;
   const channelManager = authority !== null && channelActorHasCapability(authority, "removeChannelMembers", "agent");
-  // Only the host entry of a joint channel manages another server's Agents.
+  // Only the host's authority (from its copy, or following the person:
+  // #wg-rbac:#133) manages another server's Agents in a joint channel.
   const managesAnyServer = channelManager
-    && (authority.channelType !== "joint" || authority.jointAuthority?.isHostEntry === true);
+    && (authority.channelType !== "joint" || jointRemovesAnyMember(authority));
   const canManageAgentOf = (agentServerId: string) => agentServerId === req.serverId
     ? isAuthor || channelManager
     : managesAnyServer;
@@ -2539,8 +2436,21 @@ channelRouter.post("/threads/follow", noteInboxWriteBeforeReply, async (req, res
       refuse(res, 404, HUMAN_MESSAGE_NOT_FOUND_REFUSAL);
       return;
     }
+    // A message that is itself in a thread or task conversation: threads
+    // never nest (#wg-rbac:#105), so following it follows the conversation it
+    // is in (this server's face of a joint one), as that conversation's own
+    // Follow button does, and creates nothing.
+    const inSubConversation = isSubConversationType(parentChannel.type);
     let localParentChannelId = parentMsg.channelId;
-    if (parentChannel.serverId !== req.serverId || parentChannel.type === "joint") {
+    if (inSubConversation) {
+      const [localConversation] = await channelService.getActiveJointThreadProjectionsByCanonicalThreadsForServer([parentChannel.id], req.serverId!);
+      if (localConversation) {
+        localParentChannelId = localConversation.localThreadChannelId;
+      } else if (parentChannel.serverId !== req.serverId) {
+        refuse(res, 404, HUMAN_MESSAGE_NOT_FOUND_REFUSAL);
+        return;
+      }
+    } else if (parentChannel.serverId !== req.serverId || parentChannel.type === "joint") {
       const localProjection = (await channelService.getActiveJointChannelProjectionsByLocalChannel(parentMsg.channelId))
         .find((projection) => projection.serverId === req.serverId);
       if (!localProjection) {
@@ -2555,17 +2465,24 @@ channelRouter.post("/threads/follow", noteInboxWriteBeforeReply, async (req, res
       return;
     }
 
-    // Find thread channel for this message
-    const thread = await channelService.getOrCreateThreadForChannel(localParentChannelId, parentMessageId, req.userId!, "user");
+    // The conversation to follow: the containing one (above), or the thread
+    // rooted at this message.
+    const followedChannelId = inSubConversation
+      ? localParentChannelId
+      : (await channelService.getOrCreateThreadForChannel(localParentChannelId, parentMessageId, req.userId!, "user")).id;
     // The Follow button: the thread scope moves only the follow state (a thread has no level).
-    const followed = await setNotificationLevel({ userId: req.userId!, scope: "thread", id: thread.id, level: "all", accessChecked: true, button: true });
+    const followed = await setNotificationLevel({ userId: req.userId!, scope: "thread", id: followedChannelId, level: "all", accessChecked: true, button: true });
     await emitLevelChange(req.app.get("io") as SocketServer | undefined, req.userId!, { ...followed, followChanged: false });
     if (followed.pendingRead) throw followed.pendingRead;
-    await emitThreadFollowersUpdated(req.app.get("io") as SocketServer | undefined, thread.id);
-    res.json({ ok: true, threadChannelId: thread.id });
+    await emitThreadFollowersUpdated(req.app.get("io") as SocketServer | undefined, followedChannelId);
+    res.json({ ok: true, threadChannelId: followedChannelId });
   } catch (err: any) {
     if (err instanceof NotificationLevelError) {
       refuse(res, 404, HUMAN_THREAD_NOT_FOUND_REFUSAL);
+      return;
+    }
+    if (err instanceof channelService.NestedThreadUnsupportedError) {
+      refuse(res, 400, channelService.NESTED_THREAD_UNSUPPORTED_REFUSAL);
       return;
     }
     if (sendCompatibilityReadPending(res, err, { primaryOutcomeCommitted: true })) return;
@@ -2702,6 +2619,8 @@ channelRouter.post("/threads/done", noteInboxWriteBeforeReply, async (req, res) 
         threadChannelId,
         throughActivitySeq,
       );
+      // The row goes for good (its thread is deleted): drop it, no position.
+      emitActivityDoneUpdated(req, { id: threadChannelId, type: channel.type }, { position: null });
       // activity-v1 declares this 200 as V1AckResponse `{ ok: true }` with
       // `unevaluatedProperties: { not: {} }`, so the legacy compatibility
       // receipt stays internal. It is the boundary the service retired to,
@@ -2725,6 +2644,8 @@ channelRouter.post("/threads/done", noteInboxWriteBeforeReply, async (req, res) 
         threadChannelId,
         throughActivitySeq,
       );
+      // The row goes for good (its thread is deleted): drop it, no position.
+      emitActivityDoneUpdated(req, { id: threadChannelId, type: channel.type }, { position: null });
       // activity-v1 declares this 200 as V1AckResponse `{ ok: true }` with
       // `unevaluatedProperties: { not: {} }`, so the legacy compatibility
       // receipt stays internal. It is the boundary the service retired to,
@@ -2740,6 +2661,7 @@ channelRouter.post("/threads/done", noteInboxWriteBeforeReply, async (req, res) 
     }
     const ack = await channelService.markThreadDone(req.userId!, threadChannelId, throughActivitySeq);
     retractDoneNotifications(req, ack);
+    emitActivityDoneUpdated(req, { id: threadChannelId, type: channel.type }, { position: ack.doneThroughActivitySeq });
     res.json({ ok: true });
   } catch (err) {
     if (err instanceof DoneFrontierRequiredError) {
@@ -2781,6 +2703,7 @@ channelRouter.post("/threads/undone", noteInboxWriteBeforeReply, async (req, res
       return;
     }
     await channelService.undoneThread(req.userId!, threadChannelId);
+    emitActivityDoneUpdated(req, { id: threadChannelId, type: channel.type }, null);
     res.json({ ok: true });
   } catch {
     res.status(500).json({ error: "Failed to undone thread" });
@@ -3119,9 +3042,76 @@ channelRouter.patch("/:id", async (req, res) => {
       refuse(res, 404, HUMAN_CHANNEL_NOT_FOUND_REFUSAL);
       return;
     }
-    // DMs cannot be renamed/updated
+    // DMs have no name, description, visibility or visitor setting, but either
+    // participant who may send a message in the DM may set or remove its pinned
+    // announcement (#proj-chat:#47). `canSeeChannel` above already enforced DM
+    // read visibility (404 for non-participants, server owners/admins included).
     if (channel.type === "dm") {
-      refuse(res, 403, { code: "channel_update_forbidden", error: "Cannot edit DM channels" });
+      const { name, description, visibility } = req.body;
+      const visitorVisibilityRequested = req.body.visitorVisible !== undefined || req.body.guestVisible !== undefined;
+      if (
+        req.body.announcement === undefined
+        || name !== undefined
+        || description !== undefined
+        || visibility !== undefined
+        || visitorVisibilityRequested
+      ) {
+        refuse(res, 403, { code: "channel_update_forbidden", error: "Cannot edit DM channels" });
+        return;
+      }
+      const admission = await checkHumanPostAdmission(asServerId(req.serverId!), req.userId!, channel.id);
+      if (!admission.ok) {
+        if (admission.refusal === "billing_read_only") {
+          refuse(res, 403, channelBillingReadOnlyRefusal(admission.billing));
+          return;
+        }
+        const refusal = HUMAN_POST_REFUSALS[admission.refusal];
+        refuse(res, refusal.status, { code: refusal.code, error: refusal.error });
+        return;
+      }
+      if (channel.archivedAt) {
+        refuse(res, 409, { code: "channel_archived", error: "This channel is archived" });
+        return;
+      }
+      const viewer = { type: "user" as const, id: req.userId!, serverId: asServerId(req.serverId!) };
+      const change = await channelAnnouncementChange({
+        actor: viewer,
+        channel,
+        raw: req.body.announcement,
+        canEditChannelMetadata: false,
+      });
+      if (!change.ok) {
+        refuse(res, change.status, change.refusal);
+        return;
+      }
+      let announcementBefore: string | null = channel.announcementArtifactId ?? null;
+      const updated = await withChannelWriterFence(channel.id, async (tx) => {
+        if (!await channelService.canUserAccessChannel(channel.id, req.userId!, req.serverId!, { executor: tx })) {
+          throw new RefusalError(404, HUMAN_CHANNEL_NOT_FOUND_REFUSAL);
+        }
+        if (!await channelService.canUserPostToChannel(channel.id, req.userId!)) {
+          throw new RefusalError(403, HUMAN_POST_REFUSALS.membership_required);
+        }
+        const before = await channelService.getChannel(channel.id, { executor: tx });
+        if (!before) throw new RefusalError(404, HUMAN_CHANNEL_NOT_FOUND_REFUSAL);
+        if (before.archivedAt) throw new RefusalError(409, { code: "channel_archived", error: "This channel is archived" });
+        await assertDmHumanPeersAreMembers(tx, channel.id, "user", req.userId!);
+        announcementBefore = before.announcementArtifactId ?? null;
+        return channelService.updateChannel(req.params.id, { announcementArtifactId: change.artifactId }, tx);
+      });
+      const io = req.app.get("io");
+      await publishChannelUpdate(io, updated);
+      await postChannelAnnouncementChange({
+        io,
+        agentOrchestrator: req.app.get("agentOrchestrator") as AgentOrchestrator | undefined,
+        channelId: updated.id,
+        actor: { type: "user", id: req.userId! },
+        before: announcementBefore,
+        after: updated.announcementArtifactId ?? null,
+      });
+      const readableDm = await channelService.getReadableDMChannelForUser(updated.id, req.userId!);
+      const dmForResponse = readableDm ? { ...updated, ...readableDm, serverId: updated.serverId } : updated;
+      res.json(withVisitorVisible(await attachChannelAnnouncement(viewer, dmForResponse, { withUnavailable: true })));
       return;
     }
     if (channel.archivedAt) {
@@ -3316,10 +3306,12 @@ channelRouter.patch("/:id", async (req, res) => {
       });
     }
 
-    res.json(withVisitorVisible(await attachChannelAnnouncement({ type: "user", id: req.userId!, serverId: asServerId(req.serverId!) }, updated)));
+    res.json(withVisitorVisible(await attachChannelAnnouncement({ type: "user", id: req.userId!, serverId: asServerId(req.serverId!) }, updated, { withUnavailable: true })));
   } catch (err: any) {
     const msg = err?.message || "";
-    if (err instanceof RefusalError) {
+    if (err instanceof DmPeerNotMemberError) {
+      res.status(err.status).json({ error: err.message, code: err.code });
+    } else if (err instanceof RefusalError) {
       refuse(res, err.status, err.refusal);
     } else if (err instanceof channelService.ExternalMembersKeepPrivateError) {
       refuse(res, 409, { code: err.code, error: err.message });
@@ -3556,7 +3548,8 @@ channelRouter.patch("/:id/notification-settings", noteInboxWriteBeforeReply, asy
 /**
  * Channel announcements: the channel's announcement as this person sees it
  * (`{ announcement }`: ChannelAnnouncementForPerson, null for none, also
- * while channel_announcement_v0 is off). What the web's strip reads, without
+ * while channel_announcement_v0 is off; with `announcementUnavailable` when
+ * it can't have one now, ChannelAnnouncementUnavailableReason). What the web's strip reads, without
  * the whole channel payload: GET /channels (the list) doesn't carry it, and
  * it changes with a new version, which changes no channel row.
  */
@@ -3570,8 +3563,12 @@ channelRouter.get("/:id/announcement", async (req, res) => {
       refuse(res, 404, { code: "channel_not_found", error: "Not found, or you don't have access to this channel." });
       return;
     }
-    const withAnnouncement = await attachChannelAnnouncement(viewer, channel);
-    res.json({ announcement: withAnnouncement.announcement ?? null });
+    const withAnnouncement = await attachChannelAnnouncement(viewer, channel, { withUnavailable: true });
+    res.json({
+      announcement: withAnnouncement.announcement ?? null,
+      // A joint a sharing server has announcements off on: none, and none can be set (the web offers no pin).
+      ...(withAnnouncement.announcementUnavailable ? { announcementUnavailable: withAnnouncement.announcementUnavailable } : {}),
+    });
   } catch {
     res.status(500).json({ error: "Failed to read the channel announcement" });
   }
@@ -3835,7 +3832,7 @@ channelRouter.get("/:id", async (req, res) => {
     );
     const [withLevel] = await withNotificationLevels(req.userId!, [channelWithExternalRelation!]);
     // Channel announcements: `announcement` (an Artifact homed here, null for none) only while channel_announcement_v0 is on.
-    const withAnnouncement = await attachChannelAnnouncement({ type: "user", id: req.userId!, serverId: asServerId(req.serverId!) }, withLevel!);
+    const withAnnouncement = await attachChannelAnnouncement({ type: "user", id: req.userId!, serverId: asServerId(req.serverId!) }, withLevel!, { withUnavailable: true });
     res.json(withVisitorVisible(await attachHumanChannelAuthorization(withAnnouncement, req.serverId!, req.userId!)));
   } catch {
     res.status(500).json({ error: "Failed to get channel" });
@@ -4126,19 +4123,14 @@ channelRouter.post("/:id/disconnect", async (req, res) => {
 });
 
 /**
- * The host's owner/admin disconnects a participant server from a joint channel
- * (external_channels_v1 on for the host; off, the route answers as an
- * unknown channel). `:id` is the host's copy; `:serverId` the participant.
+ * The host's owner/admin disconnects a participant server from a joint
+ * channel. `:id` is the host's copy; `:serverId` the participant.
  * A server disconnecting itself stays POST /:id/disconnect.
  */
 channelRouter.post("/:id/joint-servers/:serverId/disconnect", async (req, res) => {
   try {
     const channel = await channelService.getChannel(req.params.id);
     if (!channel || channel.serverId !== req.serverId || !await canSeeChannel(channel, req.userId!, req.serverId!)) {
-      refuse(res, 404, HUMAN_CHANNEL_NOT_FOUND_REFUSAL);
-      return;
-    }
-    if (!(await evaluateFeatureFlag({ key: EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, serverId: req.serverId!, userId: req.userId! })).enabled) {
       refuse(res, 404, HUMAN_CHANNEL_NOT_FOUND_REFUSAL);
       return;
     }
@@ -4196,10 +4188,8 @@ channelRouter.post("/:id/joint-servers/:serverId/disconnect", async (req, res) =
 /**
  * A channel member connects servers they own or administer to the channel,
  * no host approval (jointMemberConnectService; design v3). `:id` is the
- * caller's own server's copy; the host's copy is resolved from it. The host's
- * external_channels_v1 decides first: off, and for anyone not a member, the
- * same 404 as an unknown
- * channel. A public channel: channel_not_invitable. Each chosen server is
+ * caller's own server's copy; the host's copy is resolved from it. For
+ * anyone not a member, the same 404 as an unknown channel. A public channel: channel_not_invitable. Each chosen server is
  * answered on its own, as Your servers answers (connected, connecting while a
  * private channel is converted, or refused with why).
  */
@@ -4218,7 +4208,7 @@ channelRouter.get("/:id/connect-my-servers", async (req, res) => {
       return;
     }
     const hostServerId = await jointMemberConnectService.memberConnectHostServerId(channel);
-    if (!hostServerId || !await jointMemberConnectService.memberConnectEnabled(hostServerId, req.userId!)) {
+    if (!hostServerId) {
       refuse(res, 404, HUMAN_CHANNEL_NOT_FOUND_REFUSAL);
       return;
     }
@@ -4227,7 +4217,7 @@ channelRouter.get("/:id/connect-my-servers", async (req, res) => {
       refuse(res, 404, HUMAN_CHANNEL_NOT_FOUND_REFUSAL);
       return;
     }
-    res.json({ servers: await jointMemberConnectService.listMemberConnectableServers(entry, req.userId!) });
+    res.json(await jointMemberConnectService.listMemberConnectOptions(entry, req.userId!));
   } catch (err) {
     if (err instanceof jointMemberConnectService.MemberConnectRefusal) {
       refuse(res, err.status, { code: err.code, error: err.message });
@@ -4253,7 +4243,7 @@ channelRouter.post("/:id/connect-my-servers", async (req, res) => {
       return;
     }
     const hostServerId = await jointMemberConnectService.memberConnectHostServerId(channel);
-    if (!hostServerId || !await jointMemberConnectService.memberConnectEnabled(hostServerId, req.userId!)) {
+    if (!hostServerId) {
       refuse(res, 404, HUMAN_CHANNEL_NOT_FOUND_REFUSAL);
       return;
     }
@@ -4302,145 +4292,117 @@ channelRouter.post("/:id/connect-my-servers", async (req, res) => {
   }
 });
 
-channelRouter.post("/:id/joint-invite/resend", async (req, res) => {
+/**
+ * A channel member with no server of their own to connect creates one (as
+ * POST /api/servers does, the caller its owner; its per-person rate too) and
+ * connects it to the channel, no approval (jointMemberConnectService
+ * connectNewServerToChannel). The gates and their answers are
+ * connect-my-servers': anyone not in the channel gets the unknown channel's
+ * 404, a public channel channel_not_invitable, a Guest with a Computer on the
+ * host guest_has_computer; those, an invalid create body and a refusal the
+ * connection's preflight sees create nothing. Answered as connect-my-servers
+ * (`servers`: the one new server connected, or connecting while a private
+ * channel is converted) plus `serverId`. Once the server exists, every failure
+ * answer names it (serverId), a 500 too: the caller keeps the empty server.
+ */
+channelRouter.post("/:id/connect-new-server", async (req, res) => {
+  // Set once the attempt is made (the 404s before it are not attempts): the host whose switch and plan the rows take.
+  let attemptHost: string | null = null;
+  let serverId: string | null = null;
   try {
-    if (await refuseRetiredJointEntryWithExternalChannels(req, res, "joint_server_invite_retired")) return;
     const channel = await channelService.getChannel(req.params.id);
-    if (!channel || channel.serverId !== req.serverId) {
+    if (!channel || channel.serverId !== req.serverId || !await canSeeChannel(channel, req.userId!, req.serverId!)) {
       refuse(res, 404, HUMAN_CHANNEL_NOT_FOUND_REFUSAL);
       return;
     }
-    if (!await canSeeChannel(channel, req.userId!, req.serverId!)) {
+    const hostServerId = await jointMemberConnectService.memberConnectHostServerId(channel);
+    if (!hostServerId) {
       refuse(res, 404, HUMAN_CHANNEL_NOT_FOUND_REFUSAL);
       return;
     }
-    // After visibility, so a channel the caller can't see reads like a missing id.
-    if (channel.type !== "joint") {
-      refuse(res, 400, { code: "joint_invite_resend_unsupported", error: "Only joint channels can resend joint invites" });
+    const entry = await jointMemberConnectService.resolveMemberConnectEntry(channel, req.userId!);
+    if (!entry) {
+      refuse(res, 404, HUMAN_CHANNEL_NOT_FOUND_REFUSAL);
       return;
     }
-    if (!(await actorHasServerCapabilityInServer(req.serverId!, "user", req.userId!, "federateChannels"))) {
-      refuse(res, 403, { code: "joint_invite_resend_forbidden", error: "Only admins can resend joint channel invites" });
-      return;
-    }
-
-    // A resend re-emails every pending invitee: it spends the same hourly
-    // budget of invited people as the invites themselves (jointInviteRateLimit).
-    const result = await channelService.resendPendingJointChannelInvites({
-      localChannelId: req.params.id,
-      fromServerId: req.serverId!,
-      requestedByUserId: req.userId!,
-      admitResend: async (people) => {
-        const admission = await admitJointInvite(req.userId!, people);
-        if (admission.admitted) return;
-        throw new RefusalError(429, {
-          code: "joint_invite_rate_limited",
-          error: "Too many joint channel invites. Try again later.",
-          retryAfterSeconds: admission.retryAfterSeconds,
-        });
-      },
+    attemptHost = entry.hostChannel.serverId;
+    const created = await jointMemberConnectService.connectNewServerToChannel(entry, req.userId!, async () => {
+      const server = await createServerAsOwner(req.body, req.userId!);
+      recordServerCreated(req, server, req.userId!);
+      return server;
+    }, {
+      revalidateExternalPrivacy: req.app.get("slackBridgePrivacyRevalidator"),
     });
-    res.json(result);
-  } catch (err: any) {
-    const msg = err?.message || "";
-    if (err instanceof RefusalError) {
-      refuse(res, err.status, err.refusal);
-    } else if (msg === "Joint channel not found" || msg === "Channel not found") {
-      refuse(res, 404, HUMAN_CHANNEL_NOT_FOUND_REFUSAL);
-    } else if (msg.includes("No pending")) {
-      refuse(res, 409, serviceMessageRefusal("joint_invite_none_pending", msg, "No pending joint channel invite found"));
-    } else if (msg.includes("Only joint")) {
-      refuse(res, 400, serviceMessageRefusal("joint_invite_resend_unsupported", msg, "Only joint channels can resend joint invites"));
-    } else {
-      res.status(500).json({ error: "Failed to resend joint channel invite" });
+    serverId = created.serverId;
+    await publishExternalConnections(req, created.result.connections);
+    emitExternalRelationChanged(req, entry.hostChannel.id);
+    res.json({ serverId, servers: created.result.servers.map(serializeServerConnectOutcome) });
+    const [outcome] = created.result.servers;
+    recordConnectFinished(req, [{
+      path: "new_server",
+      outcome: { result: outcome && outcome.state !== "refused" ? outcome.state : "error" },
+      multi: false, server: serverId, host: { hostServerId: entry.hostChannel.serverId },
+    }]);
+  } catch (err) {
+    const notConnected = err instanceof externalInviteConnectService.NewServerNotConnectedError;
+    if (notConnected) serverId = err.serverId;
+    const cause = notConnected ? err.cause : err;
+    // Once the server exists it is the caller's own (they own it), refused or not.
+    const extra: Record<string, string> = serverId ? { serverId } : {};
+    if (attemptHost !== null) {
+      const outcome: ConnectFinishedOutcome = cause instanceof jointMemberConnectService.MemberConnectRefusal || cause instanceof externalInviteService.ExternalInviteError
+        ? refusedOutcome(cause.code)
+        : cause instanceof ServerCreateInputError ? refusedOutcome("invalid_input") : connectFinishedOutcomeOf(cause);
+      recordConnectFinished(req, [{ path: "new_server", outcome, multi: false, server: serverId, host: { hostServerId: attemptHost } }]);
     }
-  }
-});
-
-channelRouter.post("/:id/convert-to-joint", (_req, res) => {
-  // Retired on every Server (#wg-rbac:#50; cindyz: the old conversion entry
-  // should not exist): a channel becomes joint only by inviting people outside
-  // the Server, which external_channels_v1 allows. Before any lookup.
-  refuseRetiredJointEntry(res, "joint_conversion_retired");
-});
-
-const JOINT_INVITE_FORBIDDEN_REFUSAL: RefusalInput = { code: "joint_invite_forbidden", error: "Only admins can invite servers to joint channels" };
-
-channelRouter.post("/:id/joint-invites", async (req, res) => {
-  try {
-    if (await refuseRetiredJointEntryWithExternalChannels(req, res, "joint_server_invite_retired")) return;
-    const { targetServerSlug, invitedPeople, sameAdmin } = req.body || {};
-    if (typeof targetServerSlug !== "string" || !targetServerSlug.trim()) {
-      refuse(res, 400, { code: "joint_invite_server_required", error: "Invite server slug is required" });
-      return;
-    }
-    const selectedInvitedPeople = normalizeStringList(invitedPeople, channelService.MAX_JOINT_CHANNEL_INVITED_PEOPLE_PER_TARGET);
-    if (selectedInvitedPeople.length === 0) {
-      refuse(res, 400, { code: "joint_invite_people_required", error: "At least one invited person is required" });
-      return;
-    }
-    if (!await admitJointInviteOrRefuse(req, res, selectedInvitedPeople.length)) return;
-
-    const channel = await channelService.getChannel(req.params.id);
-    if (!channel || channel.serverId !== req.serverId) {
-      refuse(res, 404, HUMAN_CHANNEL_NOT_FOUND_REFUSAL);
-      return;
-    }
-    if (!await canSeeChannel(channel, req.userId!, req.serverId!)) {
-      refuse(res, 404, HUMAN_CHANNEL_NOT_FOUND_REFUSAL);
-      return;
-    }
-    // After visibility, so a channel the caller can't see reads like a missing id.
-    if (channel.type !== "joint") {
-      refuse(res, 400, { code: "joint_invite_unsupported", error: "Only joint channels can invite servers" });
-      return;
-    }
-    if (!(await actorHasServerCapabilityInServer(req.serverId!, "user", req.userId!, "federateChannels"))) {
-      refuse(res, 403, JOINT_INVITE_FORBIDDEN_REFUSAL);
-      return;
-    }
-
-    const result = await channelService.inviteServerToJointChannel({
-      localChannelId: req.params.id,
-      fromServerId: req.serverId!,
-      invitedByUserId: req.userId!,
-      targetServerSlug,
-      invitedPeople: selectedInvitedPeople,
-      sameAdmin: sameAdmin === true,
-    });
-    const [channelWithMetadata] = await channelService.attachJointChannelMetadata([{ ...channel, joined: true }]);
-    const io = req.app.get("io") as SocketServer | undefined;
-    await emitJointProjectionUpdates(io, channel.id);
-    await emitSameAdminJointProjections(io, req.userId!, result.acceptedProjections);
-    res.json({ ...channelWithMetadata, jointInvites: result.invites, jointInvite: result.invites[0] ?? null });
-  } catch (err: any) {
-    if (sendJointInviteValidationError(res, err)) return;
-    if (sendJointLimitError(res, err, req)) return;
-    // The inviter's account retired or being deleted meanwhile (inviteServerToJointChannel): as one who may not federate.
-    if (err instanceof JointActorUnavailableError) {
-      refuse(res, 403, JOINT_INVITE_FORBIDDEN_REFUSAL);
-      return;
-    }
-    const msg = err?.message || "";
-    if (msg === "Joint channel not found" || msg === "Channel not found") {
-      refuse(res, 404, HUMAN_CHANNEL_NOT_FOUND_REFUSAL);
+    const refusal = externalConnectRefusal(cause);
+    if (cause instanceof jointMemberConnectService.MemberConnectRefusal) {
+      refuse(res, cause.status, { code: cause.code, error: cause.message });
+    } else if (cause instanceof ServerCreateInputError) {
+      res.status(cause.status).json({ error: cause.message });
+    } else if (cause instanceof externalInviteService.ExternalInviteError) {
+      // Only the connect, after the server exists, meets these: answered as connect-my-servers does, naming the server.
+      setRequestTraceErrorCode(res, cause.code === "not_found" ? HUMAN_CHANNEL_NOT_FOUND_REFUSAL.code : cause.code);
+      res.status(cause.code === "not_found" ? 404 : 409).json(cause.code === "not_found"
+        ? { error: HUMAN_CHANNEL_NOT_FOUND_REFUSAL.error, code: HUMAN_CHANNEL_NOT_FOUND_REFUSAL.code, errorCode: HUMAN_CHANNEL_NOT_FOUND_REFUSAL.code, ...extra }
+        : { error: cause.message, code: cause.code, ...extra });
+    } else if (refusal) {
+      traceExternalConnectRefusal(res, refusal);
+      noteLimitPaywallHit(req, cause);
+      res.status(refusal.status).json({ ...refusal.body, ...extra });
     } else {
       sendJsonServerError(req, res, {
-        error: "Failed to invite server to joint channel",
+        error: "Failed to create and connect a server",
         code: "internal_server_error",
-        logPrefix: "[Channels] Failed to invite server to joint channel",
-        err,
+        logPrefix: "[Channels] Failed to create and connect a member's server",
+        err: cause,
+        extraBody: extra,
       });
     }
   }
 });
 
+channelRouter.post("/:id/joint-invite/resend", (_req, res) => {
+  // Retired with inviting another Server into a joint channel (cindyz, #wg-rbac
+  // 45b37df9): people outside are invited to the channel instead. Before any lookup.
+  refuseRetiredJointEntry(res, "joint_server_invite_retired");
+});
+
+channelRouter.post("/:id/convert-to-joint", (_req, res) => {
+  // Retired on every Server (#wg-rbac:#50; cindyz: the old conversion entry
+  // should not exist): a channel becomes joint only by inviting people outside
+  // the Server. Before any lookup.
+  refuseRetiredJointEntry(res, "joint_conversion_retired");
+});
+
+channelRouter.post("/:id/joint-invites", (_req, res) => {
+  // Retired as the resend above. Before any lookup.
+  refuseRetiredJointEntry(res, "joint_server_invite_retired");
+});
+
 // ── External channel invites (#wg-rbac:#16, P2a-1) ──
 // A host Server's owner or admin invites people outside the Server to a
-// channel by email. Starting something new (preview, send, resend) is 404
-// while external_channels_v1 is off for the host Server (the channel's, which
-// must be the request's Server); listing and revoking open invites are not
-// gated, so turning the flag off never strands one (plan §2a).
+// channel by email (the channel's Server must be the request's Server).
 
 const EXTERNAL_INVITE_ERROR_STATUS: Record<externalInviteService.ExternalInviteErrorCode, number> = {
   not_found: 404,
@@ -4457,18 +4419,38 @@ const EXTERNAL_INVITE_ERROR_STATUS: Record<externalInviteService.ExternalInviteE
 };
 
 /**
- * The flag (unless `ungated`: list and revoke), then the channel in this
- * Server that the caller can see; answers 404 itself and returns false
- * otherwise. Who may act (host owner/admin) is the service's check either way.
+ * The channel in this Server that the caller can see; answers 404 itself and
+ * returns false otherwise. Who may act (host owner/admin) is the service's
+ * check.
  */
-async function admitExternalInviteRequest(req: Request, res: Response, opts: { ungated?: true } = {}): Promise<boolean> {
-  if (!opts.ungated) {
-    const flag = await evaluateFeatureFlag({ key: EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, serverId: req.serverId!, userId: req.userId! });
-    if (!flag.enabled) {
-      refuse(res, 404, EXTERNAL_CHANNELS_OFF_REFUSAL);
-      return false;
-    }
-  }
+/**
+ * #wg-rbac:#133: a joint channel's member roles and its external invites live
+ * on the host's copy. A person on another server's copy whose host owner/admin
+ * role follows them (ChannelActorContext personHost: their own full session,
+ * in the channel) acts on the host's copy, exactly as they may from there:
+ * the request is answered for the host's server and copy. Null for anyone
+ * else, whose request runs on the copy it names as before.
+ */
+async function hostCopyForPersonHostAuthority(req: Request): Promise<{ serverId: string; channelId: string } | null> {
+  const channel = await channelService.getChannel(String(req.params.id));
+  if (!channel || channel.type !== "joint" || channel.serverId !== req.serverId) return null;
+  const context = await resolveChannelActorContext(req.serverId!, channel.id, "user", req.userId!);
+  if (!context?.canAccessChannel || !context.jointAuthority?.personHost?.inherited) return null;
+  const host = (await channelService.getActiveJointChannelProjectionsByLocalChannel(channel.id)).find((projection) => projection.role === "host");
+  return host ? { serverId: host.serverId, channelId: host.localChannelId } : null;
+}
+
+/** hostCopyForPersonHostAuthority, applied: the rest of the handler reads the host's server and copy. */
+async function actOnHostCopyForPersonHostAuthority(req: Request): Promise<void> {
+  const hostCopy = await hostCopyForPersonHostAuthority(req);
+  if (!hostCopy) return;
+  req.serverId = asServerId(hostCopy.serverId);
+  req.params.id = hostCopy.channelId;
+}
+
+async function admitExternalInviteRequest(req: Request, res: Response): Promise<boolean> {
+  // #wg-rbac:#133: from another server's copy, as from the host's (above).
+  await actOnHostCopyForPersonHostAuthority(req);
   const channel = await channelService.getChannel(String(req.params.id));
   if (!channel || channel.serverId !== req.serverId || !await canSeeChannel(channel, req.userId!, req.serverId!)) {
     refuse(res, 404, HUMAN_CHANNEL_NOT_FOUND_REFUSAL);
@@ -4485,9 +4467,10 @@ function parseExternalInviteEmails(body: unknown): string[] | null {
 }
 
 /**
- * A send's optional `connectInviteMemberEmails`: the host's members among
- * `emails` who also get an invite to connect a server of theirs (the review's
- * "Invite to connect"). Absent: none. Undefined when malformed.
+ * A send's optional `connectInviteMemberEmails` (the old "Invite to connect"
+ * checkbox): still accepted from older clients, and changes nothing: every
+ * host member named is sent an invite (#wg-rbac:#126). Absent: none.
+ * Undefined when malformed.
  */
 function parseConnectInviteMemberEmails(body: unknown): string[] | undefined {
   const emails = (body as { connectInviteMemberEmails?: unknown } | null)?.connectInviteMemberEmails;
@@ -4531,11 +4514,6 @@ const MAKE_PRIVATE_INVALID_REFUSAL: RefusalInput = { code: "invalid_input", erro
 // E1): the same preview, for the request's Server, with no channel yet.
 channelRouter.post("/external-invites/preview", async (req, res) => {
   try {
-    const flag = await evaluateFeatureFlag({ key: EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, serverId: req.serverId!, userId: req.userId! });
-    if (!flag.enabled) {
-      refuse(res, 404, EXTERNAL_CHANNELS_OFF_REFUSAL);
-      return;
-    }
     const emails = parseExternalInviteEmails(req.body);
     if (!emails) {
       refuse(res, 400, INVALID_EXTERNAL_INVITE_EMAILS);
@@ -4552,7 +4530,8 @@ channelRouter.post("/external-invites/preview", async (req, res) => {
  * (design A2 "will be added"), as the inviter adding them with Add Member
  * would: the addChannelMembers capability, the membership notice and the
  * same events. One that can't be added stays in `skipped.alreadyMembers`; the
- * invites are sent either way. Returns the addresses added.
+ * invites (each member's own emailed one among them) are sent either way.
+ * Returns the addresses added.
  */
 async function addInvitedServerMembers(
   req: Request,
@@ -4565,6 +4544,8 @@ async function addInvitedServerMembers(
   if (!await actorHasChannelCapability(req.serverId!, channel.id, "user", req.userId!, "addChannelMembers")) return [];
   const io = req.app.get("io") as SocketServer | undefined;
   const added: string[] = [];
+  // Read before the per-member transactions (never inside one).
+  const historyOnlyEnabled = await messageService.systemNoticeHistoryOnlyEnabled(channel.id);
   // In turn, at most 20 per send (EXTERNAL_INVITE_MAX_ENTRIES), each under its own capability lock as POST /:id/members adds one.
   for (const member of members) {
     try {
@@ -4583,6 +4564,7 @@ async function addInvitedServerMembers(
         userName: targetUser.name,
         causalActor: { type: "user", id: req.userId! },
         executor: tx,
+        historyOnlyEnabled,
       }));
       if (persisted.added) {
         await broadcastMembershipSystemMessage(
@@ -4658,11 +4640,14 @@ channelRouter.post("/:id/external-connect-servers", async (req, res) => {
   const body = req.body as { serverIds?: unknown; makePrivate?: unknown } | null;
   // The caller's own server, the host (its owner or admin decides each server).
   // The host (the request's server): the row's server when the caller is its full member, and the switch and plan.
-  const row = { path: "host_direct", multi: choseSeveral(body?.serverIds), server: req.serverId!, host: { hostServerId: req.serverId! } } as const;
+  const hostRow = () => ({ path: "host_direct", multi: choseSeveral(body?.serverIds), server: req.serverId!, host: { hostServerId: req.serverId! } } as const);
+  let row = hostRow();
   let attempted = false;
   try {
     // A channel they cannot see, or the feature off: not an attempt.
     if (!await admitExternalInviteRequest(req, res)) return;
+    // The host's, also for a person acting from another server's copy (#wg-rbac:#133).
+    row = hostRow();
     attempted = true;
     if (body?.makePrivate !== undefined && typeof body.makePrivate !== "boolean") {
       recordConnectFinished(req, [{ ...row, outcome: refusedOutcome("invalid_input") }]);
@@ -4698,7 +4683,7 @@ channelRouter.post("/:id/external-connect-servers", async (req, res) => {
 channelRouter.get("/:id/external-invites", async (req, res) => {
   try {
     // Not flag-gated: admins see (and can revoke) open invites with the flag off.
-    if (!await admitExternalInviteRequest(req, res, { ungated: true })) return;
+    if (!await admitExternalInviteRequest(req, res)) return;
     res.json(await externalInviteService.listChannelExternalInvites(req.params.id, req.userId!));
   } catch (err) {
     sendExternalInviteError(req, res, err, "list external invites");
@@ -4719,7 +4704,7 @@ channelRouter.post("/:id/external-invites/:inviteId/resend", async (req, res) =>
 channelRouter.delete("/:id/external-invites/:inviteId", async (req, res) => {
   try {
     // Not flag-gated (plan §2a: admins can still revoke pending invites).
-    if (!await admitExternalInviteRequest(req, res, { ungated: true })) return;
+    if (!await admitExternalInviteRequest(req, res)) return;
     await externalInviteService.revokeExternalInvite(req.params.id, req.params.inviteId, req.userId!);
     emitExternalRelationChanged(req, req.params.id);
     res.json({ ok: true });
@@ -5039,7 +5024,7 @@ export async function buildChannelMembersView(
   }
   // Every member's activity in one batch (#all lists the whole server):
   // one agent row read, then getActivities, instead of a read per agent.
-  let activityById = new Map<string, { activity: string; activityDetail: string }>();
+  let activityById = new Map<string, { activity: string; activityDetail: string; runningWorkers?: number }>();
   // External agents' presence, as `GET /agents` serves it: a joint
   // channel's other-server agents are in no viewer's agent list, so their
   // `lastSeenAt` arrives here (and then by `agent:seen` pushes).
@@ -5047,9 +5032,11 @@ export async function buildChannelMembersView(
   try {
     const rows = await agentService.getAgentsByIds(members.agents.map((agent) => agent.id));
     const externalIds = rows.filter((row) => isExternalAgentRuntime(row.runtime)).map((row) => row.id);
-    const [activities, lastSeenByAgent] = await Promise.all([
+    const [activities, lastSeenByAgent, runningWorkersByAgent] = await Promise.all([
       agentOrchestrator.getActivities(rows),
       externalIds.length > 0 ? getAgentsLastSeenAt(externalIds) : Promise.resolve(new Map<string, Date>()),
+      // Every member's running Workers in one batched read (0 on a failed read).
+      agentOrchestrator.getRunningWorkersCounts(rows),
     ]);
     // #wg-rbac:#57: a member list is read by every viewer of the channel, so
     // an error activity reads as it does for a member: code and fixed sentence.
@@ -5060,11 +5047,16 @@ export async function buildChannelMembersView(
       // projection rooms get it (`agent:activity` with `detail: ""`), never its
       // work summary, typed diagnostics (spawn failure and model, stuck tool,
       // credential hold, ...) or error detail.
-      if (otherServerAgentIds.has(row.id)) return [row.id, { activity: resolved.activity, activityDetail: "" }];
+      // Of its Workers, only that some are running (1), never the count.
+      const runningWorkers = runningWorkersByAgent.get(row.id);
+      if (otherServerAgentIds.has(row.id)) {
+        return [row.id, { activity: resolved.activity, activityDetail: "", ...(runningWorkersPresence(runningWorkers) === 1 ? { runningWorkers: 1 } : {}) }];
+      }
+      const withWorkers = runningWorkers ? { ...resolved, runningWorkers } : resolved;
       const shown = { activity: resolved.activity, detailKind: resolved.activityDetailKind ?? null, detail: resolved.activityDetail };
-      if (!isRuntimeErrorDetailActivity(shown)) return [row.id, resolved];
+      if (!isRuntimeErrorDetailActivity(shown)) return [row.id, withWorkers];
       const { detail, errorCode } = projectRuntimeErrorActivityDetail({ ...shown, lastRuntimeError: row.lastRuntimeError ?? null }, "member");
-      return [row.id, { ...resolved, activityDetail: detail, ...(errorCode ? { activityErrorCode: errorCode } : {}) }];
+      return [row.id, { ...withWorkers, activityDetail: detail, ...(errorCode ? { activityErrorCode: errorCode } : {}) }];
     }));
     for (const id of externalIds) {
       presenceById.set(id, { external: true, lastSeenAt: lastSeenByAgent.get(id)?.toISOString() ?? null });
@@ -5077,11 +5069,14 @@ export async function buildChannelMembersView(
     const presence = presenceById.get(agent.id);
     return { ...projectMemberRole({ ...agent, ...resolved, ...presence }),
       ...(viewerContext?.jointAuthority && { canRemoveFromChannel: channelActorHasCapability(viewerContext, "removeChannelMembers", "agent")
-        && (viewerContext.jointAuthority.isHostEntry || agent.serverId === viewer.serverId) }),
+        && (jointRemovesAnyMember(viewerContext) || agent.serverId === viewer.serverId) }),
     };
   });
   const humans = members.humans.map(human => ({ ...projectMemberRole(human),
-    ...(viewerContext?.jointAuthority && { canRemoveFromChannel: channelActorHasCapability(viewerContext, "removeChannelMembers") }),
+    // Host authority removes anyone; another server's own owner/admin, its
+    // own server's people (#wg-rbac:#133 rule 2).
+    ...(viewerContext?.jointAuthority && { canRemoveFromChannel: channelActorHasCapability(viewerContext, "removeChannelMembers")
+        && (jointRemovesAnyMember(viewerContext) || (human.inViewerServer === true && human.role !== "guest")) }),
   }));
   if (await shouldFilterChannelHumansForRequester(channel, viewer.userId)) {
     return {
@@ -5172,6 +5167,11 @@ channelRouter.post("/:id/members/batch", async (req, res) => {
       refuse(res, 403, { code: "agent_lounge_outsider", error: AGENT_LOUNGE_OUTSIDER_ADD_REFUSAL });
       return;
     }
+    // Nor is a person: they post in a lounge without joining it.
+    if (batch.userIds.length > 0 && channel.type === "channel" && await isAgentLoungeChannel(channel.id)) {
+      refuse(res, 403, AGENT_LOUNGE_HUMAN_ADD_REFUSED);
+      return;
+    }
     // Every target in two queries, not one or two per id.
     const [agentRows, memberUsers] = await Promise.all([
       agentService.getAgentsByIds(batch.agentIds),
@@ -5201,6 +5201,8 @@ channelRouter.post("/:id/members/batch", async (req, res) => {
       return;
     }
 
+    // Read before the batch's transaction (never inside it).
+    const historyOnlyEnabled = await messageService.systemNoticeHistoryOnlyEnabled(channel.id);
     const applyBatch = async (tx: DatabaseExecutor) => {
       const addedUserIds: string[] = [];
       const addedAgentIds: string[] = [];
@@ -5217,6 +5219,7 @@ channelRouter.post("/:id/members/batch", async (req, res) => {
           userName: user.name,
           causalActor: { type: "user", id: req.userId! },
           executor: tx,
+          historyOnlyEnabled,
           actionCardMessageId: typeof req.body?.actionCardMessageId === "string" ? req.body.actionCardMessageId : undefined,
           actionCardConfirmationVersion: typeof req.body?.actionCardConfirmationVersion === "number" ? req.body.actionCardConfirmationVersion : undefined,
         });
@@ -5235,6 +5238,7 @@ channelRouter.post("/:id/members/batch", async (req, res) => {
           agentName: agent.name,
           causalActor: { type: "user", id: req.userId! },
           executor: tx,
+          historyOnlyEnabled,
           actionCardMessageId: typeof req.body?.actionCardMessageId === "string" ? req.body.actionCardMessageId : undefined,
           actionCardConfirmationVersion: typeof req.body?.actionCardConfirmationVersion === "number" ? req.body.actionCardConfirmationVersion : undefined,
         });
@@ -5361,6 +5365,11 @@ channelRouter.post("/:id/members", async (req, res) => {
       refuse(res, 403, { code: "agent_lounge_outsider", error: AGENT_LOUNGE_OUTSIDER_ADD_REFUSAL });
       return;
     }
+    // Nor is a person: they post in a lounge without joining it.
+    if (userId && channel.type === "channel" && await isAgentLoungeChannel(channel.id)) {
+      refuse(res, 403, AGENT_LOUNGE_HUMAN_ADD_REFUSED);
+      return;
+    }
     if (agentId) {
       // Validate agent belongs to this server
       const agent = await agentService.getAgent(agentId);
@@ -5397,13 +5406,16 @@ channelRouter.post("/:id/members", async (req, res) => {
         refuse(res, 400, USER_NOT_IN_SERVER_REFUSAL);
         return;
       }
-      const addHumanWithNotice = (executor?: Parameters<typeof messageService.addHumanWithMembershipSystemMessage>[0]["executor"]) =>
+      // Read before the transaction (never inside it).
+      const historyOnlyEnabled = await messageService.systemNoticeHistoryOnlyEnabled(channel.id);
+      const addHumanWithNotice = (executor: DatabaseExecutor) =>
         messageService.addHumanWithMembershipSystemMessage({
           channel,
           userId,
           userName: targetUser.name,
           causalActor: { type: "user", id: req.userId! },
           executor,
+          historyOnlyEnabled,
           actionCardMessageId: typeof req.body?.actionCardMessageId === "string" ? req.body.actionCardMessageId : undefined,
           actionCardConfirmationVersion: typeof req.body?.actionCardConfirmationVersion === "number" ? req.body.actionCardConfirmationVersion : undefined,
         });
@@ -5478,19 +5490,34 @@ channelRouter.patch("/:id/members/:targetType/:memberId/role", async (req, res) 
       refuse(res, 404, HUMAN_CHANNEL_NOT_FOUND_REFUSAL);
       return;
     }
+    // A joint channel's roles live on the host's copy: a person whose host
+    // owner/admin role follows them changes them there, from any copy (#wg-rbac:#133).
+    const hostCopy = await hostCopyForPersonHostAuthority(req);
+    const roleChannel = hostCopy ? await channelService.getChannel(hostCopy.channelId) : channel;
+    if (!roleChannel) {
+      refuse(res, 404, HUMAN_CHANNEL_NOT_FOUND_REFUSAL);
+      return;
+    }
+    const roleServerId = hostCopy?.serverId ?? req.serverId!;
 
     const result = await channelService.changeChannelMembershipRole({
-      serverId: req.serverId!,
-      channelId: channel.id,
+      serverId: roleServerId,
+      channelId: roleChannel.id,
       requester: { type: "user", id: req.userId! },
       targetType,
       targetId: req.params.memberId,
       nextRole,
     });
     if (result.changed) {
-      await deliverChannelMembershipRoleChange(req.app.get("io") as SocketServer | undefined, channel, result);
+      await deliverChannelMembershipRoleChange(req.app.get("io") as SocketServer | undefined, roleChannel, result);
+      await postChannelAdminRoleNotice(
+        req.app.get("io") as SocketServer | undefined,
+        req.app.get("agentOrchestrator") as AgentOrchestrator | undefined,
+        { serverId: roleServerId, channel: roleChannel, requester: { type: "user", id: req.userId! }, change: result },
+      );
     }
-    res.json(result);
+    // The copy the request named, whichever copy holds the role.
+    res.json({ ...result, channelId: channel.id });
   } catch (err) {
     if (err instanceof channelService.ChannelMembershipRoleMutationError) {
       if (err.code === "channel_not_found") {
@@ -5546,15 +5573,16 @@ channelRouter.delete("/:id/members/agent/:memberId", async (req, res) => {
     const agent = await agentService.getAgent(req.params.memberId);
     const targetChannel = await channelService.getJointAgentRemovalChannel(channel.id, req.params.memberId);
     const actorContext = await resolveChannelActorContext(req.serverId!, channel.id, "user", req.userId!);
-    if (actorContext?.jointAuthority && !actorContext.jointAuthority.isHostEntry && agent?.serverId !== req.serverId) {
+    if (actorContext?.jointAuthority && !jointRemovesAnyMember(actorContext) && agent?.serverId !== req.serverId) {
       refuse(res, 403, CHANNEL_MEMBER_REMOVE_CAPABILITY_REQUIRED_REFUSAL);
       return;
     }
     const wasAgentMember = targetChannel ? await channelService.isChannelAgent(targetChannel.id, req.params.memberId) : false;
+    let removalNotice: Awaited<ReturnType<typeof broadcastMembershipSystemMessage>>;
     if (wasAgentMember && agent && targetChannel) {
       // Preserve the established audience ordering: the removed Agent must
       // receive the durable notice while its membership is still active.
-      await broadcastMembershipSystemMessage(req, targetChannel, { type: "agent", ...agent }, "removed", req.userId!);
+      removalNotice = await broadcastMembershipSystemMessage(req, targetChannel, { type: "agent", ...agent }, "removed", req.userId!);
     }
     if (channel.type === "dm") {
       await channelService.removeAgent(req.params.id, req.params.memberId);
@@ -5568,6 +5596,8 @@ channelRouter.delete("/:id/members/agent/:memberId", async (req, res) => {
         memberTargetType: "agent",
       }, (tx, context) => channelService.removeAgent(req.params.id, req.params.memberId, tx, context));
     }
+    // Worker observability: people there no longer wait on this agent (any channel; the purge below is for non-public ones).
+    if (wasAgentMember && agent && targetChannel) (req.app.get("agentOrchestrator") as AgentOrchestrator | undefined)?.endWorkerWaitsBestEffort?.([req.params.memberId], { how: "agent_left", channelIds: [targetChannel.id] });
     if (wasAgentMember && agent && targetChannel && channel.type !== "channel") {
       const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
       await agentOrchestrator.purgeAgentInboxForChannelTree(
@@ -5575,6 +5605,13 @@ channelRouter.delete("/:id/members/agent/:memberId", async (req, res) => {
         targetChannel.id,
         "channel_membership_removed",
       );
+    }
+    if (removalNotice && targetChannel) {
+      await deliverRemovedAgentNotice(req.app.get("agentOrchestrator") as AgentOrchestrator, {
+        agentId: req.params.memberId,
+        channel: targetChannel,
+        notice: removalNotice,
+      });
     }
 
     // Notify clients about membership change
@@ -5627,7 +5664,19 @@ channelRouter.delete("/:id/members/user/:memberId", async (req, res) => {
         refuse(res, 403, { code: "dm_member_remove_forbidden", error: "Cannot remove other participants from a DM" });
         return;
       }
-    } else if (!(await actorHasChannelCapability(req.serverId!, channel.id, "user", req.userId!, "removeChannelMembers"))) {
+    }
+    // A host Guest's removal ends its host seat, which only the host's copy
+    // does: a person with host authority on another copy removes it there,
+    // exactly as from the host's copy (#wg-rbac:#133).
+    let removalChannel = channel;
+    if (channel.type === "joint") {
+      const hostGuestCopy = await channelService.jointHostGuestCopy(channel.id, req.params.memberId);
+      const viewer = hostGuestCopy ? await resolveChannelActorContext(req.serverId!, channel.id, "user", req.userId!) : null;
+      if (hostGuestCopy && viewer && jointRemovesAnyMember(viewer)) {
+        removalChannel = (await channelService.getChannel(hostGuestCopy.channelId)) ?? channel;
+      }
+    }
+    if (channel.type !== "dm" && !(await actorHasChannelCapability(removalChannel.serverId, removalChannel.id, "user", req.userId!, "removeChannelMembers"))) {
       refuse(res, 403, { code: "channel_human_remove_forbidden", error: "Only admins can remove channel members" });
       return;
     }
@@ -5635,26 +5684,37 @@ channelRouter.delete("/:id/members/user/:memberId", async (req, res) => {
       refuse(res, 409, { code: "channel_archived", error: "This channel is archived" });
       return;
     }
+    let stillInChannelThrough: channelService.ChannelMemberRemoval["stillInChannelThrough"];
     if (channel.type === "dm") {
       // A DM participant removes only themselves (checked above).
       await channelService.removeHuman(req.params.id, req.params.memberId, { self: true });
     } else {
       const removal = await withLockedChannelActorCapability({
-        serverId: req.serverId!,
-        channelId: channel.id,
+        serverId: removalChannel.serverId,
+        channelId: removalChannel.id,
         actorType: "user",
         actorId: req.userId!,
         capability: "removeChannelMembers",
         humanSubjectIds: [req.params.memberId],
-      }, (tx, context) => channelService.removeHuman(req.params.id, req.params.memberId, context, tx));
+      }, (tx, context) => channelService.removeHuman(removalChannel.id, req.params.memberId, context, tx));
       await channelService.finishChannelMemberRemoval(removal, req.params.memberId);
+      stillInChannelThrough = removal.stillInChannelThrough;
     }
 
     // Notify clients about membership change
     const io = req.app.get("io") as SocketServer | undefined;
     emitChannelMembersUpdated(io, req.serverId!, channel);
+    if (removalChannel.id !== channel.id) emitChannelMembersUpdated(io, removalChannel.serverId, removalChannel);
+    if (channel.type === "joint" && stillInChannelThrough?.length) {
+      // Their labels changed on every copy (#wg-rbac:#133 rule 2).
+      for (const projection of await channelService.getActiveJointChannelProjectionsByLocalChannel(channel.id)) {
+        if (projection.localChannelId !== channel.id) io?.to(`channel:${projection.localChannelId}`).emit("channel:members-updated", { channelId: projection.localChannelId });
+      }
+    }
 
-    res.json({ ok: true });
+    // Only this server's side ended: the answer says they are still in (#wg-rbac:#133).
+    const removedPerson = stillInChannelThrough?.length ? await userService.getUser(req.params.memberId) : null;
+    res.json({ ok: true, ...stillInChannelBody(removedPerson?.displayName || removedPerson?.name || "They", stillInChannelThrough) });
   } catch (err: any) {
     const msg = err?.message || "";
     const allRefusal = allChannelMembershipRefusal(msg);
@@ -5991,7 +6051,9 @@ channelRouter.post("/:id/threads", async (req, res) => {
     const body = req.body && typeof req.body === "object"
       ? req.body as { parentMessageId?: unknown; content?: unknown }
       : {};
-    const { parentMessageId, content } = body;
+    const { parentMessageId } = body;
+    // A leading U+FEFF is not content: gone before the checks and the send.
+    const content = stripLeadingBomIfString(body.content);
     if (typeof parentMessageId !== "string" || parentMessageId.trim() === "") {
       refuse(res, 400, { code: "parent_message_id_required", error: "parentMessageId is required" });
       return;
@@ -6019,7 +6081,7 @@ channelRouter.post("/:id/threads", async (req, res) => {
     // Prevent nested threads: cannot create a thread inside a thread channel.
     // Only reported to a caller who can already see the channel.
     if (isSubConversationType(channel.type)) {
-      refuse(res, 400, { code: "nested_thread_unsupported", error: "Cannot create a thread inside a thread" });
+      refuse(res, 400, channelService.NESTED_THREAD_UNSUPPORTED_REFUSAL);
       return;
     }
 
@@ -6050,7 +6112,6 @@ channelRouter.post("/:id/threads", async (req, res) => {
       }
       const billingReadOnly = await getChannelBillingReadOnly(channel.id, req.serverId!);
       if (billingReadOnly) {
-        if (billingReadOnly.reason === "joint_over_limit") notePaywallHit(req, "joint_channel_read_only");
         if (billingReadOnly.reason === "external_limit_frozen") {
           // refusal-ok: top-level externalFreezeAt, as POST /messages answers (planService channelBillingReadOnlyBody); refuse() writes no top-level fields
           res.status(403).json(channelBillingReadOnlyBody(billingReadOnly));
@@ -6095,6 +6156,10 @@ channelRouter.post("/:id/threads", async (req, res) => {
     }
     if (err instanceof channelService.ChannelArchivedError) {
       refuse(res, 409, { code: "channel_archived", error: "This channel is archived" });
+      return;
+    }
+    if (err instanceof channelService.NestedThreadUnsupportedError) {
+      refuse(res, 400, channelService.NESTED_THREAD_UNSUPPORTED_REFUSAL);
       return;
     }
     const msg = err?.message || "";

@@ -5,7 +5,7 @@ import type { Command } from "commander";
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
 import type { CliIo } from "../../core/io";
-import { cliError } from "../../core/errors";
+import { cliError, serverRefusalCode } from "../../core/errors";
 import { writeText, writeDiagnostic, NL } from "../../core/renderer";
 import { formatIntegrationTokenReceiverOutput, formatIntegrationTokenReceipt } from "./_format";
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
@@ -34,7 +34,7 @@ export async function deliverAgentTokenToProcess(input: {
   timeoutMs: number; issue: (signal: AbortSignal) => Promise<IssuedToken>;
 }): Promise<{ audience: string; expiresAt: string }> {
   if (process.platform !== "darwin" && process.platform !== "linux") {
-    throw cliError("UNSUPPORTED_PLATFORM", "Private JWT process delivery requires Linux or macOS");
+    throw cliError(undefined, "Private JWT process delivery requires Linux or macOS");
   }
   const childEnv: NodeJS.ProcessEnv = {};
   for (const key of ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR"]) {
@@ -74,28 +74,28 @@ export async function deliverAgentTokenToProcess(input: {
   try {
     await new Promise<void>((resolve, reject) => {
       child.once("spawn", resolve);
-      child.once("error", () => reject(cliError("PROCESS_START_FAILED", "Could not start the JWT receiving program")));
+      child.once("error", () => reject(cliError(undefined, "Could not start the JWT receiving program")));
     });
-    if (abortCode || controller.signal.aborted) throw cliError(abortCode ?? "PROCESS_CANCELLED", "JWT delivery was cancelled before issuance");
+    if (abortCode || controller.signal.aborted) throw cliError(undefined, "JWT delivery was cancelled before issuance");
     let issued: IssuedToken;
     try {
       issued = await input.issue(controller.signal);
     } catch (error) {
-      if (abortCode) throw cliError(abortCode, "JWT issuance was cancelled or timed out; delivery did not complete");
+      if (abortCode) throw cliError(undefined, "JWT issuance was cancelled or timed out; delivery did not complete");
       throw error;
     }
     secret = issued.access_token;
     if (abortCode || child.exitCode !== null || child.signalCode !== null || failed) {
-      throw cliError(abortCode ?? "TOKEN_DELIVERY_FAILED", "JWT was not delivered to a running receiver");
+      throw cliError(undefined, "JWT was not delivered to a running receiver");
     }
     await new Promise<void>((resolve, reject) => {
       pipe.end(`${secret}\n`, (error?: Error | null) => error
-        ? reject(cliError("TOKEN_DELIVERY_FAILED", "Could not deliver JWT to the private process pipe"))
+        ? reject(cliError(undefined, "Could not deliver JWT to the private process pipe"))
         : resolve());
     });
     const code = await closed;
-    if (abortCode) throw cliError(abortCode, "The JWT receiving program was cancelled or timed out");
-    if (code !== 0 || failed) throw cliError("RECEIVER_FAILED", "The JWT receiving program did not complete successfully");
+    if (abortCode) throw cliError(undefined, "The JWT receiving program was cancelled or timed out");
+    if (code !== 0 || failed) throw cliError(undefined, "The JWT receiving program did not complete successfully");
     return { audience: issued.audience, expiresAt: issued.expires_at };
   } finally {
     clearTimeout(timer);
@@ -131,8 +131,8 @@ export const integrationTokenCommand = defineCommand({
     issue: async (signal) => {
       const client = ctx.createApiClient(ctx.loadAgentContext());
       const response = await createAgentApiSurfaceClient(client, { signal }).integrations.token({ service });
-      if (!response.ok || !response.data) throw cliError(response.errorCode ?? "AGENT_JWT_FAILED", response.error ?? "Agent JWT issuance failed");
-      if (response.data.audience !== service) throw cliError("TOKEN_DELIVERY_FAILED", "Issued JWT audience did not match the requested service");
+      if (!response.ok || !response.data) throw cliError(serverRefusalCode(response.errorCode), response.error ?? "Agent JWT issuance failed");
+      if (response.data.audience !== service) throw cliError(undefined, "Issued JWT audience did not match the requested service");
       return response.data;
     },
   });

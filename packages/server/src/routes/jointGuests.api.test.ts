@@ -6,7 +6,7 @@ import { createApiTest } from "../test/integration/apiTest";
 import { createSeed } from "../test/integration/seed";
 import { createHttpClient } from "../test/integration/http";
 import { seedBoundGuest } from "../test/guestFixture";
-import { captureEmails, enableExternalChannelsFlag, tokenOf } from "../test/externalInviteFixture";
+import { captureEmails, tokenOf } from "../test/externalInviteFixture";
 import { prepareJointHumanMembershipMirror } from "../services/jointHumanMembershipMirror";
 import { acceptJointChannelInvite, addAgent, addHuman, createJointChannel } from "../services/channelService";
 import { createAgent } from "../services/agentService";
@@ -18,7 +18,6 @@ import { runChannelConversionJob, startChannelToJointConversion } from "../servi
 import { checkJointAdmission } from "../services/jointChannelLimitService";
 import { assertCanAdmitExternalGuest, EXTERNAL_CHANNEL_MAX_SLOTS } from "../services/externalChannelLimitService";
 import { channelConversionJobs, channelExternalInvites, channels, featureFlagRules } from "../db/schema";
-import { EXTERNAL_CHANNELS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import { acceptExternalInviteAsGuest } from "../services/externalInviteService";
 import { actorHasChannelCapability } from "../lib/channelActorPermissions";
 
@@ -26,14 +25,14 @@ import { actorHasChannelCapability } from "../lib/channelActorPermissions";
  * P3: guests in joint channels (design v2, #wg-rbac:#25). A Guest of the host,
  * bound to the host's projection, stays in the channel once it is joint: it
  * enters only from the host, reads/posts like a guest in a normal channel,
- * manages nothing, and the host's external_channels_v1 gates all of it.
+ * manages nothing.
  */
 const test = createApiTest();
 
 type Http = ReturnType<typeof createHttpClient>;
 
 /** Host H (owner, member) and peer B (admin, member) share a joint channel; a Guest of H is bound to H's projection. */
-async function seedJointWithGuest(options: { externalChannels?: boolean; guestJoins?: boolean } = {}) {
+async function seedJointWithGuest(options: { guestJoins?: boolean } = {}) {
   const db = getDb();
   const seed = createSeed(db);
   const hostOwner = await seed.human();
@@ -58,7 +57,6 @@ async function seedJointWithGuest(options: { externalChannels?: boolean; guestJo
     acceptedByUserId: peerAdmin.id,
   });
   await addHuman(entry.id, peerMember.id);
-  if (options.externalChannels !== false) await enableExternalChannelsFlag(host.id);
   await seedBoundGuest({ serverId: host.id, userId: guest.id, channelId: made.channel.id });
   if (options.guestJoins !== false) await joinGuest(made.channel.id, guest.id, hostOwner.id);
   return { host, peer, hostOwner, hostMember, peerAdmin, peerMember, guest, outsider, hostChannel: made.channel, peerChannel: entry, jointId: made.jointChannel.id, canonicalId: made.jointChannel.canonicalChannelId };
@@ -110,7 +108,6 @@ test("a host Guest enters the joint channel only from the host: reads, posts, re
 test("a Guest never enters from another server: a peer Guest bound to the peer projection is refused, even with a forced joint membership row", async ({ app }) => {
   const http = createHttpClient(app.baseUrl);
   const f = await seedJointWithGuest();
-  await enableExternalChannelsFlag(f.peer.id);
   const peerGuest = await createSeed(getDb()).human();
   await seedBoundGuest({ serverId: f.peer.id, userId: peerGuest.id, channelId: f.peerChannel.id });
   await assert.rejects(() => joinGuest(f.peerChannel.id, peerGuest.id, f.peerAdmin.id), /Channel capability required/);
@@ -126,22 +123,6 @@ test("a Guest never enters from another server: a peer Guest bound to the peer p
   await seedBoundGuest({ serverId: f.host.id, userId: otherGuest.id, channelId: otherRoom.id });
   await getDb().insert(jointChannelMembers).values({ jointChannelId: f.jointId, userId: otherGuest.id });
   assert.equal((await status(http, otherGuest, f.host, `/api/messages/channel/${f.hostChannel.id}`)).status, 404);
-});
-
-test("flag off: with the host's external_channels_v1 off the bound Guest is refused everywhere and cannot be joined", async ({ app }) => {
-  const http = createHttpClient(app.baseUrl);
-  const f = await seedJointWithGuest({ externalChannels: false, guestJoins: false });
-  await assert.rejects(() => joinGuest(f.hostChannel.id, f.guest.id, f.hostOwner.id), /Channel capability required/);
-  // Even a forced membership row admits nothing while the host flag is off.
-  await getDb().insert(jointChannelMembers).values({ jointChannelId: f.jointId, userId: f.guest.id });
-  assert.equal((await status(http, f.guest, f.host, `/api/messages/channel/${f.hostChannel.id}`)).status, 404);
-  const sent = await status(http, f.guest, f.host, "/api/messages", post({ channelId: f.hostChannel.id, content: "must not send" }));
-  assert.notEqual(sent.status, 200);
-  const listed = await status(http, f.guest, f.host, "/api/channels");
-  assert.equal((listed.body as unknown as Array<{ id: string }>).some((row) => row.id === f.hostChannel.id), false);
-  assert.equal((await status(http, f.guest, f.host, `/api/channels/${f.hostChannel.id}/members`)).status, 404);
-  // Nor does the membership predicate itself open other servers' cards.
-  assert.equal((await status(http, f.guest, f.host, `/api/servers/${f.host.id}/members/${f.peerMember.id}/profile`)).status, 404);
 });
 
 test("computed membership revalidation keeps the bound Guest", async ({ app }) => {
@@ -453,15 +434,6 @@ test("archiving the joint channel ends its Guest's host membership at once; unar
     .where(and(eq(serverMembers.serverId, f.host.id), eq(serverMembers.userId, f.guest.id)))).length, 0, "not back");
 });
 
-test("archiving a joint channel ends a bound Guest's host membership even with the host flag off (a preserving write is ungated)", async ({ app }) => {
-  const http = createHttpClient(app.baseUrl);
-  const f = await seedJointWithGuest({ externalChannels: false, guestJoins: false });
-  const archived = await status(http, f.hostOwner, f.host, `/api/channels/${f.hostChannel.id}/archive`, json("POST"));
-  assert.equal(archived.status, 200, JSON.stringify(archived.body));
-  assert.equal((await getDb().select().from(serverMembers)
-    .where(and(eq(serverMembers.serverId, f.host.id), eq(serverMembers.userId, f.guest.id)))).length, 0);
-});
-
 test("another server disconnecting does not affect the Guest", async ({ app }) => {
   const http = createHttpClient(app.baseUrl);
   const f = await seedJointWithGuest();
@@ -478,7 +450,6 @@ test("converting a channel with a bound Guest carries it into the joint channel 
   const owner = await seed.human();
   const guest = await seed.human();
   const host = await seed.server({ owner });
-  await enableExternalChannelsFlag(host.id);
   const room = await seed.channel({ server: host, members: [owner], visibility: "private" });
   await seedBoundGuest({ serverId: host.id, userId: guest.id, channelId: room.id });
   const job = await startChannelToJointConversion({ serverId: host.id, sourceChannelId: room.id, createdByUserId: owner.id });
@@ -492,17 +463,6 @@ test("converting a channel with a bound Guest carries it into the joint channel 
     .where(and(eq(jointChannelAdmissions.jointChannelId, joint.id), eq(jointChannelAdmissions.userId, guest.id)));
   assert.deepEqual(sources.map((row) => row.serverId), [host.id]);
   assert.equal((await status(http, guest, host, `/api/messages/channel/${room.id}`)).status, 200);
-});
-
-test("flag off: converting a channel with a bound Guest is still refused with guests_present", async ({ app }) => {
-  void app;
-  const seed = createSeed(getDb());
-  const owner = await seed.human();
-  const guest = await seed.human();
-  const host = await seed.server({ owner });
-  const room = await seed.channel({ server: host, members: [owner], visibility: "private" });
-  await seedBoundGuest({ serverId: host.id, userId: guest.id, channelId: room.id });
-  await assert.rejects(() => startChannelToJointConversion({ serverId: host.id, sourceChannelId: room.id, createdByUserId: owner.id }), { code: "guests_present" });
 });
 
 test("one party cap: servers and Guests together; a full joint takes neither another Guest nor another server", async ({ app }) => {
@@ -553,10 +513,9 @@ test("accepting an external invite to a joint channel as a guest binds the host 
   assert.equal((await status(http, invitee, f.host, `/api/messages/channel/${f.hostChannel.id}`)).status, 200);
 });
 
-test("another server's projection takes no Guest, and with the host flag off no joint invite does", async ({ app }) => {
+test("another server's projection takes no Guest", async ({ app }) => {
   void app;
   const f = await seedJointWithGuest({ guestJoins: false });
-  await enableExternalChannelsFlag(f.peer.id);
   const { createHash, randomBytes } = await import("node:crypto");
   const invite = async (channelId: string, hostServerId: string, invitedByUserId: string) => {
     const invitee = await createSeed(getDb()).human();
@@ -570,12 +529,6 @@ test("another server's projection takes no Guest, and with the host flag off no 
   const onPeer = await invite(f.peerChannel.id, f.peer.id, f.peerAdmin.id);
   await assert.rejects(() => acceptExternalInviteAsGuest(onPeer.raw, onPeer.invitee.id), { code: "guest_unavailable" });
   assert.equal((await getDb().select().from(serverMembers).where(eq(serverMembers.userId, onPeer.invitee.id))).length, 0);
-
-  // The host's flag goes off: the guest way in closes again, exactly as before P3.
-  const onHost = await invite(f.hostChannel.id, f.host.id, f.hostOwner.id);
-  await getDb().delete(featureFlagRules).where(eq(featureFlagRules.flagKey, EXTERNAL_CHANNELS_FEATURE_FLAG_KEY));
-  await assert.rejects(() => acceptExternalInviteAsGuest(onHost.raw, onHost.invitee.id));
-  assert.equal((await getDb().select().from(serverMembers).where(eq(serverMembers.userId, onHost.invitee.id))).length, 0);
 });
 
 test("the Guest creates tasks in the joint channel, assigns them to people of any server in it and to nobody outside; it reacts and lists its inbox", async ({ app }) => {
@@ -607,38 +560,11 @@ test("search: the Guest finds messages of its joint channel", async ({ app }) =>
   assert.ok((found.body.results as unknown[]).length >= 1, JSON.stringify(found.body));
 });
 
-test("a conversion admitted with the host flag on carries its Guest in even if the flag is off at finalize; access follows the flag, membership stays", async ({ app }) => {
-  const http = createHttpClient(app.baseUrl);
-  const seed = createSeed(getDb());
-  const owner = await seed.human();
-  const guest = await seed.human();
-  const host = await seed.server({ owner });
-  await enableExternalChannelsFlag(host.id);
-  const room = await seed.channel({ server: host, members: [owner], visibility: "private" });
-  await seedBoundGuest({ serverId: host.id, userId: guest.id, channelId: room.id });
-  await startChannelToJointConversion({ serverId: host.id, sourceChannelId: room.id, createdByUserId: owner.id });
-  const [job] = await getDb().select({ id: channelConversionJobs.id }).from(channelConversionJobs).where(eq(channelConversionJobs.sourceChannelId, room.id));
-  // The host's flag goes off before finalize.
-  const rules = await getDb().select().from(featureFlagRules).where(eq(featureFlagRules.flagKey, EXTERNAL_CHANNELS_FEATURE_FLAG_KEY));
-  await getDb().delete(featureFlagRules).where(eq(featureFlagRules.flagKey, EXTERNAL_CHANNELS_FEATURE_FLAG_KEY));
-  assert.equal((await runChannelConversionJob(job!.id)).status, "done");
-  const [member] = await getDb().select({ id: jointChannelMembers.jointChannelId }).from(jointChannelMembers).where(eq(jointChannelMembers.userId, guest.id));
-  assert.ok(member, "the Guest's joint membership is written at finalize, flag off");
-  const sources = await getDb().select({ serverId: jointChannelAdmissions.serverId }).from(jointChannelAdmissions)
-    .where(and(eq(jointChannelAdmissions.jointChannelId, member.id), eq(jointChannelAdmissions.userId, guest.id)));
-  assert.deepEqual(sources.map((row) => row.serverId), [host.id], "with its host source");
-  assert.equal((await status(http, guest, host, `/api/messages/channel/${room.id}`)).status, 404, "no access while the flag is off");
-  // The flag comes back: the Guest is in again, without a new invite.
-  await getDb().insert(featureFlagRules).values(rules);
-  assert.equal((await status(http, guest, host, `/api/messages/channel/${room.id}`)).status, 200);
-});
-
 test("a conversion that would put the channel over the party cap is refused and writes nothing; at the cap it converts", async ({ app }) => {
   void app;
   const seed = createSeed(getDb());
   const owner = await seed.human();
   const host = await seed.server({ owner });
-  await enableExternalChannelsFlag(host.id);
   const seedRoom = async (guests: number) => {
     const room = await seed.channel({ server: host, members: [owner], visibility: "private" });
     for (let i = 0; i < guests; i += 1) await seedBoundGuest({ serverId: host.id, userId: (await seed.human()).id, channelId: room.id });
@@ -656,30 +582,3 @@ test("a conversion that would put the channel over the party cap is refused and 
   assert.ok(started);
 });
 
-test("flag off: a host disconnect with a bound Guest is refused with guests_present and changes nothing; the Guest is back when the flag is", async ({ app }) => {
-  const http = createHttpClient(app.baseUrl);
-  const f = await seedJointWithGuest();
-  const rules = await getDb().select().from(featureFlagRules).where(eq(featureFlagRules.flagKey, EXTERNAL_CHANNELS_FEATURE_FLAG_KEY));
-  await getDb().delete(featureFlagRules).where(eq(featureFlagRules.flagKey, EXTERNAL_CHANNELS_FEATURE_FLAG_KEY));
-  const refused = await status(http, f.hostOwner, f.host, `/api/channels/${f.hostChannel.id}/disconnect`, json("POST"));
-  assert.equal(refused.status, 409, JSON.stringify(refused.body));
-  assert.equal(refused.body.code, "guests_present");
-  const [projection] = await getDb().select({ status: jointChannelServers.status }).from(jointChannelServers)
-    .where(eq(jointChannelServers.localChannelId, f.hostChannel.id));
-  assert.equal(projection?.status, "active", "the host projection stays");
-  assert.equal((await getDb().select().from(jointChannelMembers)
-    .where(and(eq(jointChannelMembers.jointChannelId, f.jointId), eq(jointChannelMembers.userId, f.guest.id)))).length, 1, "the Guest's membership stays");
-  await getDb().insert(featureFlagRules).values(rules);
-  assert.equal((await status(http, f.guest, f.host, `/api/messages/channel/${f.hostChannel.id}`)).status, 200, "the Guest is back with the flag");
-});
-
-test("flag off without Guests: the host disconnect works as before", async ({ app }) => {
-  const http = createHttpClient(app.baseUrl);
-  const f = await seedJointWithGuest({ externalChannels: false, guestJoins: false });
-  await getDb().delete(serverMembers).where(and(eq(serverMembers.serverId, f.host.id), eq(serverMembers.userId, f.guest.id)));
-  const done = await status(http, f.hostOwner, f.host, `/api/channels/${f.hostChannel.id}/disconnect`, json("POST"));
-  assert.equal(done.status, 200, JSON.stringify(done.body));
-  const [projection] = await getDb().select({ status: jointChannelServers.status }).from(jointChannelServers)
-    .where(eq(jointChannelServers.localChannelId, f.hostChannel.id));
-  assert.equal(projection?.status, "disconnected");
-});

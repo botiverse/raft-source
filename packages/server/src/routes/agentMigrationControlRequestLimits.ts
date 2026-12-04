@@ -14,6 +14,7 @@ export const AGENT_MIGRATION_CONTROL_REQUEST_MAX_BYTES = AGENT_MIGRATION_MAX_CON
 /** A JSON 413 (not Express's HTML page) so the daemon can classify it. */
 export const agentMigrationControlBodyErrorHandler: ErrorRequestHandler = (err, _req, res, next) => {
   if ((err as { type?: unknown } | null)?.type === "entity.too.large") {
+    // refusal-ok: top-level `limitBytes`, which refuse() cannot carry
     res.status(413).json({
       error: `Migration control request body exceeds ${AGENT_MIGRATION_CONTROL_REQUEST_MAX_BYTES} bytes`,
       code: "migration_control_body_too_large",

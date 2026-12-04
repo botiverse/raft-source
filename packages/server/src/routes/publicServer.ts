@@ -23,6 +23,7 @@ import {
 } from "../db/schema";
 import { UUID_RE } from "../lib/messageId";
 import { guardUuidPathParams } from "../lib/uuidPathParams";
+import { refuse } from "../lib/refusal";
 import * as channelService from "../services/channelService";
 import * as onboardingService from "../services/onboardingService";
 import * as serverAgreementService from "../services/serverAgreementService";
@@ -56,6 +57,7 @@ import {
 import { getAttachmentsForMessagesWithExecutor } from "../services/attachmentLinkingService";
 import { getStorage, isStorageNotFoundError } from "../services/storageService";
 import { streamStorageResponse } from "../services/storageResponseStream";
+import { requestIngress } from "../lib/requestIngress";
 import { parseThreadPreviewChars, THREAD_PREVIEW_CHARS_PARAM } from "../services/threadReplyPreview";
 import {
   isTranslationProviderConfigured,
@@ -86,6 +88,18 @@ import {
  *     be described as "only people with the link". A semi-private mode needs
  *     tokens plus expiry and is separate work.
  */
+/**
+ * The one answer for anything this surface won't show (no such server,
+ * channel, thread, message or file; not public; flag off): every case reads
+ * the same, so a slug or id can't be probed for existence.
+ */
+const PUBLIC_NOT_FOUND_REFUSAL = { code: "public_not_found", error: "Not found" } as const;
+/** 400 for a public translation batch with a bad language, mode or message list. */
+const PUBLIC_TRANSLATION_REQUEST_INVALID_REFUSAL = {
+  code: "public_translation_request_invalid",
+  error: "Invalid public translation request",
+} as const;
+
 export const publicServerRouter: ExpressRouter = Router();
 // Uniform 404 for non-UUID path params (task #12); `slug` is not a uuid.
 guardUuidPathParams(publicServerRouter, { channelId: "Channel", threadChannelId: "Thread", attachmentId: "Attachment" });
@@ -262,7 +276,9 @@ async function loadPublicMentions(messages: Array<{ id: string; content: string;
     db
       .select({ messageId: externalMentionFacts.messageId, token: externalMentionFacts.handleAtSendTime })
       .from(externalMentionFacts)
-      .where(inArray(externalMentionFacts.messageId, messageIds)),
+      // A Slack member picked in Slack (a fact with a span) is shown at its
+      // place in members' clients only; this read-only projection leaves it text.
+      .where(and(inArray(externalMentionFacts.messageId, messageIds), isNull(externalMentionFacts.spanStart))),
   ]);
   const contentById = new Map(messages.map((message) => [message.id, message.content]));
   const facts = [
@@ -552,12 +568,12 @@ publicServerRouter.post("/servers/:slug/message-translations:batch", async (req,
       ? req.body.messageIds.filter((id: unknown): id is string => typeof id === "string" && UUID_RE.test(id))
       : null;
     if (!targetLanguage || !mode || !messageIds || messageIds.length > MAX_PUBLIC_TRANSLATION_BATCH_SIZE) {
-      res.status(400).json({ error: "Invalid public translation request" });
+      refuse(res, 400, PUBLIC_TRANSLATION_REQUEST_INVALID_REFUSAL);
       return;
     }
     const server = await findPubliclyVisibleServer(req.params.slug);
     if (!server?.translationEnabled || !isTranslationProviderConfigured()) {
-      res.status(404).json({ error: "Not found" });
+      refuse(res, 404, PUBLIC_NOT_FOUND_REFUSAL);
       return;
     }
     const publicGate = await evaluateFeatureFlag({
@@ -566,7 +582,7 @@ publicServerRouter.post("/servers/:slug/message-translations:batch", async (req,
       platform: "web",
     });
     if (!publicGate.enabled) {
-      res.status(404).json({ error: "Not found" });
+      refuse(res, 404, PUBLIC_NOT_FOUND_REFUSAL);
       return;
     }
     const results = await translatePublicMessagesBatch({
@@ -588,12 +604,12 @@ publicServerRouter.get("/servers/:slug", async (req, res) => {
     // 404, not 403: a non-public server must not be distinguishable from one
     // that does not exist, or this endpoint becomes a server-slug oracle.
     if (!server) {
-      res.status(404).json({ error: "Not found" });
+      refuse(res, 404, PUBLIC_NOT_FOUND_REFUSAL);
       return;
     }
     const publicGate = await evaluateFeatureFlag({ key: PUBLIC_SERVER_FEATURE_FLAG_KEY, serverId: server.id, platform: "web" });
     if (!publicGate.enabled) {
-      res.status(404).json({ error: "Not found" });
+      refuse(res, 404, PUBLIC_NOT_FOUND_REFUSAL);
       return;
     }
 
@@ -606,12 +622,14 @@ publicServerRouter.get("/servers/:slug", async (req, res) => {
     // A visitor id only where it would be kept (flags + the server's analytics
     // switch); never fail the page on it. Then the visitor's country decides
     // whether the page asks first or turns it on by default (cindyz,
-    // 2026-10-15). The router's no-store keeps a CDN from serving one
-    // visitor's answer to another.
+    // 2026-10-15): CloudFront's, only for a request through our CloudFront
+    // (lib/requestIngress.ts); anything else asks. The router's no-store keeps
+    // a CDN from serving one visitor's answer to another.
+    const viewer = requestIngress(req);
     const visitorIdMode = await publicVisitorIdOffered(req.params.slug).catch(() => false)
       ? publicVisitorIdMode({
-        country: req.get("cloudfront-viewer-country"),
-        region: req.get("cloudfront-viewer-country-region"),
+        country: viewer.country,
+        region: viewer.countryRegion,
         gpc: req.get("sec-gpc"),
       })
       : undefined;
@@ -634,12 +652,12 @@ publicServerRouter.get("/servers/:slug/threads/:threadChannelId/messages", async
   try {
     const thread = await findPublicThread(req.params.slug, req.params.threadChannelId);
     if (!thread) {
-      res.status(404).json({ error: "Not found" });
+      refuse(res, 404, PUBLIC_NOT_FOUND_REFUSAL);
       return;
     }
     const publicGate = await evaluateFeatureFlag({ key: PUBLIC_SERVER_FEATURE_FLAG_KEY, serverId: thread.serverId, platform: "web" });
     if (!publicGate.enabled) {
-      res.status(404).json({ error: "Not found" });
+      refuse(res, 404, PUBLIC_NOT_FOUND_REFUSAL);
       return;
     }
     const rawLimit = Number.parseInt(String(req.query.limit ?? ""), 10);
@@ -649,12 +667,12 @@ publicServerRouter.get("/servers/:slug/threads/:threadChannelId/messages", async
       : undefined;
     const beforeMessageId = rawBefore && UUID_RE.test(rawBefore) ? rawBefore : undefined;
     if (rawBefore !== undefined && beforeMessageId === undefined) {
-      res.status(404).json({ error: "Not found" });
+      refuse(res, 404, PUBLIC_NOT_FOUND_REFUSAL);
       return;
     }
     const page = await listPublicMessages(thread.id, thread.serverId, limit, beforeMessageId);
     if (!page) {
-      res.status(404).json({ error: "Not found" });
+      refuse(res, 404, PUBLIC_NOT_FOUND_REFUSAL);
       return;
     }
     res.json({ messages: page });
@@ -724,12 +742,12 @@ publicServerRouter.get("/servers/:slug/attachments/:attachmentId", async (req, r
   try {
     const attachment = await findPublicAttachment(req.params.slug, req.params.attachmentId);
     if (!attachment) {
-      res.status(404).json({ error: "Not found" });
+      refuse(res, 404, PUBLIC_NOT_FOUND_REFUSAL);
       return;
     }
     const gate = await evaluateFeatureFlag({ key: PUBLIC_SERVER_FEATURE_FLAG_KEY, serverId: attachment.serverId, platform: "web" });
     if (!gate.enabled) {
-      res.status(404).json({ error: "Not found" });
+      refuse(res, 404, PUBLIC_NOT_FOUND_REFUSAL);
       return;
     }
     const storage = getStorage();
@@ -784,7 +802,7 @@ publicServerRouter.get("/servers/:slug/attachments/:attachmentId", async (req, r
   } catch (err) {
     if (res.destroyed || res.headersSent) return;
     if (isStorageNotFoundError(err)) {
-      res.status(404).json({ error: "Not found" });
+      refuse(res, 404, PUBLIC_NOT_FOUND_REFUSAL);
       return;
     }
     sendJsonServerError(req, res, { error: "Failed to serve public attachment", logPrefix: "Public attachment error:", err });
@@ -798,7 +816,7 @@ publicServerRouter.get("/servers/:slug/channels/:channelId/messages", async (req
     // lookup followed by a channel lookup. See property 1 above.
     const channel = await findAnonymousReadableChannel(req.params.slug, req.params.channelId);
     if (!channel) {
-      res.status(404).json({ error: "Not found" });
+      refuse(res, 404, PUBLIC_NOT_FOUND_REFUSAL);
       return;
     }
     const gate = await evaluateFeatureFlag({
@@ -807,7 +825,7 @@ publicServerRouter.get("/servers/:slug/channels/:channelId/messages", async (req
       platform: "web",
     });
     if (!gate.enabled) {
-      res.status(404).json({ error: "Not found" });
+      refuse(res, 404, PUBLIC_NOT_FOUND_REFUSAL);
       return;
     }
 
@@ -818,7 +836,7 @@ publicServerRouter.get("/servers/:slug/channels/:channelId/messages", async (req
       : undefined;
     const beforeMessageId = rawBefore && UUID_RE.test(rawBefore) ? rawBefore : undefined;
     if (rawBefore !== undefined && beforeMessageId === undefined) {
-      res.status(404).json({ error: "Not found" });
+      refuse(res, 404, PUBLIC_NOT_FOUND_REFUSAL);
       return;
     }
 
@@ -827,7 +845,7 @@ publicServerRouter.get("/servers/:slug/channels/:channelId/messages", async (req
       parseThreadPreviewChars(req.query[THREAD_PREVIEW_CHARS_PARAM]),
     );
     if (!rows) {
-      res.status(404).json({ error: "Not found" });
+      refuse(res, 404, PUBLIC_NOT_FOUND_REFUSAL);
       return;
     }
     res.json({ messages: rows });

@@ -1,4 +1,5 @@
 import { listSlackPairHeads, listSlackPairHeadsForHealth, SLACK_PAIR_HEAD_BATCH_SIZE, slackPairBlockHint, slackPairConfirmationDetail } from "./slackBridgePairQueue";
+import { endAppCardExecutorsOfInstallation } from "./appCardExecutors";
 import { replayHeldSlackIngress } from "./slackVerifiedIngressWorker";
 import { createHash, randomBytes } from "node:crypto";
 
@@ -13,6 +14,7 @@ import {
   type SlackBridgeRawHealth,
 } from "@botiverse/raft-shared";
 import { and, asc, desc, eq, gt, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
+import { currentTextConfirmation } from "./appPromptTextService";
 
 import {
   getDb,
@@ -87,6 +89,7 @@ import { recordExternalDeliveryRetryDecision } from "./externalDeliveryWorkerSer
 import { listSlackCardEditPanelNotices } from "./slackCardEditSync";
 import { effectiveAgentSenderName } from "./effectiveSenderName";
 import { canUserAccessChannel, filterChannelIdsVisibleToHuman } from "./channelService";
+import { notAgentLoungeChannel } from "./agentLoungeService";
 import { lockSlackConversations } from "./slackBridgeRowLocks";
 
 const UUID_PATTERN =
@@ -873,9 +876,6 @@ export async function reconcileSlackBridgeOAuthIdentityAppType(input: {
     }
     const client = clients[0]!;
     assertBootstrapClient(client, input.bootstrap);
-    if (client.clientSecret !== null) {
-      identityMigrationConflict("Slack Bridge OAuth identity client shape has drifted");
-    }
     if (
       !input.dryRun
       && client.appType !== input.expectedAppType
@@ -958,7 +958,6 @@ export async function reconcileSlackBridgeOAuthIdentityAppType(input: {
       client: {
         ...client,
         clientSecretHash: sha256(client.clientSecretHash),
-        clientSecret: client.clientSecret === null ? null : "present",
       },
       installs: [...installs].sort((left, right) => left.id.localeCompare(right.id)),
       grants: [...grants].sort((left, right) => left.id.localeCompare(right.id)),
@@ -1342,6 +1341,14 @@ async function observeInstallGrant(
   }
 }
 
+/**
+ * The Raft conversations a manager may pair with Slack: the setup list and the
+ * only authority the save checks a pair against (slackBridgeChannelPairFailureReason).
+ * Never an Agent Lounge: only its agent is a member there and everyone else
+ * takes part through threads (#proj-chat:#44), so a Slack mirror has no place
+ * in it (cindyz, #wg-rbac:#122), as joint conversion and external invites
+ * already refuse one.
+ */
 export async function listSlackBridgeRaftConversationTargets(db: Database, serverId: string) {
   const ordinary = await db.select({ id: channels.id, name: channels.name, type: channels.type })
     .from(channels)
@@ -1350,6 +1357,7 @@ export async function listSlackBridgeRaftConversationTargets(db: Database, serve
       inArray(channels.type, ["channel", "private"]),
       isNull(channels.archivedAt),
       isNull(channels.deletedAt),
+      notAgentLoungeChannel(channels.id),
     )).orderBy(channels.name).limit(MAX_CHANNELS);
   const jointHosts = await db.select({ id: channels.id, name: channels.name, type: channels.type })
     .from(channels)
@@ -2587,12 +2595,19 @@ export function createSlackBridgeProvisioningControlPlane(
         }
         await assertBootstrapRows(tx, bootstrap, request.now, db);
 
+        // The person connecting confirms the App's current prompt text, as every other install path does
+        // (appPromptTextService.ts). A reconnect fills a missing confirmation only: an existing one stays, so a
+        // reconnect never confirms a pending edit on the admin's behalf (#raft-feature-flag:f5b32a84, three
+        // production installs had none).
+        const text = await currentTextConfirmation(tx, client.id, request.requestingUserId);
+        const unconfirmed = sql`${oauthClientInstalls.confirmedTextRevisionId} IS NULL`;
         await tx.insert(oauthClientInstalls).values({
           serverId: request.serverId,
           clientId: client.id,
           installedByUserId: request.requestingUserId,
           status: "active",
           approvedScopes: effectiveAllowedOAuthScopes(client.allowedScopes),
+          ...text,
           createdAt: request.now,
           updatedAt: request.now,
         }).onConflictDoUpdate({
@@ -2602,6 +2617,9 @@ export function createSlackBridgeProvisioningControlPlane(
             installedByAgentId: null,
             status: "active",
             approvedScopes: effectiveAllowedOAuthScopes(client.allowedScopes),
+            confirmedTextRevisionId: sql`CASE WHEN ${unconfirmed} THEN ${text.confirmedTextRevisionId} ELSE ${oauthClientInstalls.confirmedTextRevisionId} END`,
+            textConfirmedByUserId: sql`CASE WHEN ${unconfirmed} THEN ${text.textConfirmedByUserId} ELSE ${oauthClientInstalls.textConfirmedByUserId} END`,
+            textConfirmedAt: sql`CASE WHEN ${unconfirmed} THEN ${text.textConfirmedAt} ELSE ${oauthClientInstalls.textConfirmedAt} END`,
             updatedAt: request.now,
           },
         });
@@ -3271,6 +3289,8 @@ export function createSlackBridgeProvisioningControlPlane(
             eq(oauthClientInstalls.clientId, client.id),
             eq(oauthClientInstalls.status, "active"),
           ));
+          // A suspension ends what the App knows through card executes (#proj-apps:#130).
+          await endAppCardExecutorsOfInstallation(tx, { clientId: client.id, serverId: input.serverId });
         }
       }));
       return loadWithoutProvider(input);

@@ -110,6 +110,13 @@ test("counts are read field by field; anything missing is 0", () => {
     statuses: { backlog: 22, todo: 31, in_progress: 14, done: 1204, closed: 87 },
     relations: { assigned_to_me: 4, created_by_me: 6, from_my_message: 3 },
   });
+  assert.equal(readServerTaskCounts({ counts: { todo: 2 } }).mine, undefined);
+  assert.deepEqual(readServerTaskCounts({
+    counts: { todo: 2 },
+    relations: { assigned_to_me: 1, created_by_me: 1, from_my_message: 0 },
+    mine: { assigned: 3, created: 4, from_my_message: 5 },
+  }).mine, { assigned: 3, created: 4, from_my_message: 5 });
+  assert.equal(serverTaskFilterParams({ mineDoneSince: "2026-11-09T12:00:00.000Z" }).get("mine_done_since"), "2026-11-09T12:00:00.000Z");
   assert.deepEqual(readServerTaskCounts({ counts: { todo: 2 } }).statuses, { backlog: 0, todo: 2, in_progress: 0, done: 0, closed: 0 });
   assert.deepEqual(readServerTaskCounts(null).relations, { assigned_to_me: 0, created_by_me: 0, from_my_message: 0 });
 });
@@ -266,6 +273,11 @@ test("分配给你: assigned to me, unfinished unless a status filter is set; ev
 test("你发起的: created by me or from my message, unfinished plus done in the last day, unless a status filter is set", () => {
   const since = recentDoneSince(Date.parse("2026-11-10T12:00:00.000Z"));
   assert.equal(since, "2026-11-09T12:00:00.000Z", "24 hours back");
+  assert.equal(
+    recentDoneSince(Date.parse("2026-11-10T12:00:47.891Z")),
+    "2026-11-09T12:00:00.000Z",
+    "floors to UTC minute boundary so boot prefetch and React mount match",
+  );
   assert.deepEqual(startedSectionFilters(filtersOf({ channelIds: ["c1"] }), since), [
     { channelIds: ["c1"], relation: "created_by_me", statuses: ["backlog", "todo", "in_progress", "done"], completedSince: since },
     { channelIds: ["c1"], relation: "from_my_message", statuses: ["backlog", "todo", "in_progress", "done"], completedSince: since },

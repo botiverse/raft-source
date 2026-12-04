@@ -33,6 +33,7 @@ import {
   type TerminalFailureBreakerState,
 } from "../terminalFailureBreaker";
 import { agentWakePauseTransitionsTotal } from "../metrics";
+import { seedRunningConnection } from "../test/machineConnectionFixture";
 import { AgentOrchestrator, TerminalBreakerStorageUnavailableError } from "./agentOrchestrator";
 import * as channelService from "./channelService";
 import { createMessage, deliverMessageToAgent } from "./messageService";
@@ -129,23 +130,10 @@ function bindMachine(
   serverId: string,
   options: { outcomes: boolean; daemonInstanceId?: string | null },
 ): void {
-  (orchestrator as any).machineConnections.set(machineId, {
-    ws: {},
-    machineId,
-    serverId,
-    principalKind: "computer",
-    connectionEpochId: `epoch-${machineId}`,
-    heartbeatTimer: null,
-    runtimeAccountUsageTimer: null,
-    lastPong: Date.now(),
-    lastIngressAt: Date.now(),
-    daemonVersion: "1.0.40",
-    capabilities: new Set<string>(options.outcomes ? [DAEMON_CAPABILITY_RUNTIME_OUTCOME_V1] : []),
+  seedRunningConnection(orchestrator, machineId, serverId, {
+    // Past the floor every daemon reports outcomes; `outcomes: false` is the pre-floor shape.
+    ...(options.outcomes ? {} : { capabilities: [] }),
     runtimes: ["kimi-sdk"],
-    runtimeVersions: {},
-    migrationTransport: null,
-    shutdownIntent: null,
-    computerVersion: "1.0.40",
     daemonInstanceId: options.daemonInstanceId === undefined ? (options.outcomes ? D1 : null) : options.daemonInstanceId,
   });
 }
@@ -348,7 +336,7 @@ test("daemon restart: an earlier instance's protected process blocks wakes until
 
     // The daemon restarts as D2 (its ready omits the agent). The D1 process was never seen to exit.
     await orchestrator.handleMachineMessage(machine.id, {
-      type: "ready", daemonInstanceId: D2, capabilities: [DAEMON_CAPABILITY_RUNTIME_OUTCOME_V1], runtimes: ["kimi-sdk"], runningAgents: [], daemonVersion: "1.0.40",
+      type: "ready", daemonInstanceId: D2, capabilities: [DAEMON_CAPABILITY_RUNTIME_OUTCOME_V1], runtimes: ["kimi-sdk"], runningAgents: [], daemonVersion: "1.0.53", computerVersion: "1.0.53",
     });
     assert.equal((orchestrator as any).machineConnections.get(machine.id).daemonInstanceId, D2);
     assert.equal(terminalState(agent.id).needsManual?.reason, "daemon_restarted_no_exit");
@@ -419,9 +407,6 @@ test("storage unavailable: no start is dispatched, automatic or human; the wake 
       assert.deepEqual(await deliverMessageToAgent(orchestrator, message.id, agent.id), { status: "dropped", reason: "wake_failed" });
 
       await assert.rejects(orchestrator.startAgent(agent.id, { control: "human_start" }), TerminalBreakerStorageUnavailableError);
-      // Same on a daemon without the capability: whether the record protects the agent cannot be read.
-      bindMachine(orchestrator, machine.id, server.id, { outcomes: false });
-      await assert.rejects(orchestrator.startAgent(agent.id, { control: "human_start" }), TerminalBreakerStorageUnavailableError);
     } finally {
       console.error = errors;
     }
@@ -477,31 +462,6 @@ test("dormant switch: no path touches the terminal breaker store, so a store fai
     await (orchestrator as any).projectTerminalBlock(agent.id, { includeNeedsManual: true });
     await orchestrator.stopAgent(agent.id, "manual");
     assert.deepEqual(touched, [], "dormant: the breaker store is never consulted or written");
-  } finally {
-    await orchestrator.shutdown();
-  }
-});
-
-test("backward compatibility: a daemon without agent:runtime-outcome-v1 starts exactly as before (no breaker write, no new start fields)", async ({ db: _db }) => {
-  const { server, machine, agent } = await seed();
-  const orchestrator = new CapturingOrchestrator();
-  try {
-    bindMachine(orchestrator, machine.id, server.id, { outcomes: false });
-    enableAcks(orchestrator);
-    for (let i = 0; i < 3; i += 1) {
-      await orchestrator.handleMachineMessage(machine.id, wakeRequest(agent.id));
-      assert.equal(orchestrator.wakeOutcomes().at(-1)!.outcome, "dispatched", `wake ${i + 1}`);
-      const launchId = orchestrator.starts.at(-1)!.launchId;
-      // What such a daemon reports for a terminal failure: inactive without exit evidence.
-      await orchestrator.handleMachineMessage(machine.id, { type: "agent:status", agentId: agent.id, status: "inactive", launchId });
-    }
-    assert.equal((await orchestrator.startAgent(agent.id, { control: "human_start" })).outcome, "dispatched");
-    for (const start of orchestrator.starts) {
-      assert.equal(start.breakerGeneration, undefined);
-      assert.equal(start.takeoverEpoch, undefined);
-      assert.equal(start.humanStart, undefined);
-    }
-    assert.equal(localTerminalFailureBreakerStore.getRawForTest(agent.id), null, "the breaker record was never written");
   } finally {
     await orchestrator.shutdown();
   }
@@ -1443,3 +1403,27 @@ test("task #365 × #9150: ACK off — the streak keeps #9150's rule (the 5th fai
   }
 });
 
+
+test("unreliable outcome storage: only a human start goes through the terminal claim (it carries humanStart)", async ({ db: _db }) => {
+  const { machine, server, agent } = await seed();
+  const orchestrator = new CapturingOrchestrator();
+  try {
+    bindMachine(orchestrator, machine.id, server.id, { outcomes: true });
+    enableAcks(orchestrator);
+    (orchestrator as any).machineConnections.get(machine.id).runtimeOutcomeUnreliableAgents = new Set([agent.id]);
+
+    await orchestrator.handleMachineMessage(machine.id, wakeRequest(agent.id));
+    const automatic = orchestrator.starts.at(-1)!;
+    assert.equal(automatic.breakerGeneration, undefined, "an automatic start to unreliable storage is not claimed");
+    assert.equal(automatic.humanStart, undefined);
+
+    const human = await orchestrator.startAgent(agent.id, { control: "human_start" });
+    assert.equal(human.outcome, "dispatched");
+    const start = orchestrator.starts.at(-1)!;
+    assert.notEqual(start, automatic);
+    assert.equal(start.humanStart, true, "the never-protected record still claims: the daemon needs humanStart to resolve it");
+    assert.equal(typeof start.breakerGeneration, "number");
+  } finally {
+    await orchestrator.shutdown();
+  }
+});

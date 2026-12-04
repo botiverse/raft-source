@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { and, eq } from "drizzle-orm";
-import { EXTERNAL_CHANNELS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import {
   channelExternalInvites,
@@ -10,17 +9,22 @@ import {
   channels,
   featureFlagRules,
   jointChannelServers,
+  messageMentions,
+  messages,
   serverMembers,
   servers,
+  threadFollows,
 } from "../db/schema";
-import { addHuman, createChannel } from "../services/channelService";
-import { runChannelConversionJob, startChannelToJointConversion } from "../services/channelConversionService";
+import { addHuman, createChannel, getOrCreateThread } from "../services/channelService";
+import { runChannelConversionJob, setConversionScopeLimitsForTest, startChannelToJointConversion } from "../services/channelConversionService";
+import { createMessage } from "../services/messageService";
 import { runChannelConversionWorkerPass } from "../services/channelConversionWorker";
 import { withdrawUnusedDirectConnectInvite } from "../services/externalInviteConnectService";
 import { __setEmailDeliveryObserverForTests } from "../services/emailService";
 import { createServer } from "../services/serverService";
 import { createApiTest } from "../test/integration/apiTest";
-import { captureEmails, enableExternalChannelsFlag, login, seedUser, sha256 } from "../test/externalInviteFixture";
+import { captureEmails, login, seedUser, sha256 } from "../test/externalInviteFixture";
+import { capturePaywallHits } from "../test/integration/paywallHits";
 import { seedBoundGuest } from "../test/guestFixture";
 
 // One external invite connects several servers (#wg-rbac:#16 multi-connect):
@@ -46,7 +50,6 @@ async function seedHost(baseUrl: string) {
   const server = await createServer("Multi Host", `mc-host-${randomBytes(4).toString("hex")}`, owner.id);
   await getDb().update(servers).set({ plan: "pro" }).where(eq(servers.id, server.id));
   await getDb().insert(serverMembers).values({ serverId: server.id, userId: member.id, role: "member" });
-  await enableExternalChannelsFlag(server.id);
   const room = async (type: "private" | "channel" = "private") => {
     const channel = await createChannel(server.id, `mc-room-${randomBytes(4).toString("hex")}`, undefined, type, { type: "user", id: owner.id });
     await addHuman(channel.id, member.id);
@@ -406,23 +409,6 @@ test("Your servers: nothing that can connect leaves no invite behind; a non-owne
   await expectStatus(await connectOwn(app.baseUrl, host.owner, host.server.id, room.id, "nope"), 400, "invalid_input");
 });
 
-test("flag off: the multi-connect and Your servers routes answer as every other external route does (404), nothing is written", async ({ app }) => {
-  const host = await seedHost(app.baseUrl);
-  const invitee = await person(app.baseUrl, "mc-flag");
-  const owned = await seedTarget(invitee, [], { plan: "pro" });
-  const mine = await seedTarget(host.owner, [], { plan: "pro" });
-  const room = await host.room();
-  const invite = await seedInvite(host, room.id, invitee.email);
-  await getDb().delete(featureFlagRules).where(eq(featureFlagRules.flagKey, EXTERNAL_CHANNELS_FEATURE_FLAG_KEY));
-
-  assert.deepEqual(await expectStatus(await connectServers(app.baseUrl, invitee, invite.token, [{ serverId: owned.id }]), 404), NEUTRAL);
-  await expectStatus(await ownServers(app.baseUrl, host.owner, host.server.id), 404);
-  await expectStatus(await connectOwn(app.baseUrl, host.owner, host.server.id, room.id, [mine.id]), 404);
-  assert.equal((await inviteRow(invite.id)).status, "pending");
-  const rows = await getDb().select().from(channelExternalInvites).where(eq(channelExternalInvites.channelId, room.id));
-  assert.equal(rows.length, 1, "no invite of the host's own");
-});
-
 test("the page lists only the servers this invite connected, is connecting or waits on, never the invitee's servers that joined another way", async ({ app }) => {
   const host = await seedHost(app.baseUrl);
   const invitee = await person(app.baseUrl, "mc-scope");
@@ -527,7 +513,7 @@ test("Your servers: an invite of theirs is withdrawn only when nothing connected
   assert.equal((await inviteRow(unused)).status, "revoked");
 });
 
-test("Your servers: the host's own owner at its hosting limit is still told the plan and the channel using the slot; an invitee on the same channel is not (#wg-rbac:#61)", async ({ app }) => {
+test("JOINT_HOST: a Free host that already hosts one joint channel connecting a second (Your servers) is refused free_external_limit, the external channel rule before the hosting limit, with a paywall hit for its owner; an invitee on the same channel gets the same neutral refusal", async ({ app }) => {
   const host = await seedHost(app.baseUrl);
   const usedRoom = await host.room();
   await convertToJoint(host, usedRoom.id);
@@ -540,16 +526,68 @@ test("Your servers: the host's own owner at its hosting limit is still told the 
   type Refused = Outcome & { error?: string; status?: number; limitServerId?: string };
 
   const owned = await seedTarget(host.owner, [], { plan: "pro" });
+  const paywall = capturePaywallHits(app);
   const own = outcomesOf(await expectStatus(await connectOwn(app.baseUrl, host.owner, host.server.id, room.id, [owned.id]), 200))[owned.id] as Refused;
   assert.deepEqual({ state: own.state, status: own.status, code: own.code, side: own.limitSide, server: own.limitServerId },
-    { state: "refused", status: 409, code: "joint_channel_free_limit_reached", side: "host", server: host.server.id });
-  assert.equal(own.error, `This server is on the Free plan and already hosts a Joint Channel another server has joined (#${usedRoom.name}). Upgrade to connect another one.`);
+    { state: "refused", status: 409, code: "free_external_limit", side: "host", server: host.server.id });
+  await paywall.expect(1, "the host's owner stopped by the host's own limit");
+  assert.deepEqual(paywall.hits().map((hit) => ({ gate: hit.properties.gate, limitSide: hit.properties.limit_side, serverId: hit.serverId })), [
+    { gate: "external_channel_free_limit", limitSide: "host", serverId: host.server.id },
+  ]);
+  assert.equal(await getDb().select().from(channels).where(and(eq(channels.id, room.id), eq(channels.type, "private"))).then((rows) => rows.length), 1, "not converted");
 
   // The same channel, the same limit, an invitee: neutral.
   const invitee = await person(app.baseUrl, "mc-detail-invitee");
   const target = await seedTarget(invitee, [], { plan: "pro" });
   const theirs = outcomesOf(await expectStatus(await connectServers(app.baseUrl, invitee, (await seedInvite(host, room.id, invitee.email)).token, [{ serverId: target.id }]), 200))[target.id] as Refused;
-  assert.equal(theirs.code, "joint_channel_free_limit_reached");
+  assert.equal(theirs.code, "free_external_limit");
   assert.equal(theirs.error, "This channel's server can't share another channel with people outside it right now. Ask the person who invited you.");
   assert.equal(JSON.stringify(theirs).includes(usedRoom.name), false);
+});
+
+test("Your servers with makePrivate on a public channel whose conversion start is refused: the channel is left exactly as it was (public, an outsider's thread follow and notified mention kept); once a start succeeds it is made private in that reservation", async ({ app }) => {
+  const host = await seedHost(app.baseUrl);
+  const owned = await seedTarget(host.owner, [], { plan: "pro" });
+  const room = await host.room("channel");
+  await addHuman(room.id, host.owner.id);
+  // Someone of the host server outside the channel: a public channel's thread follower and notified @mention.
+  const outsider = await person(app.baseUrl, "mc-outsider");
+  await getDb().insert(serverMembers).values({ serverId: host.server.id, userId: outsider.id, role: "member" });
+  const parent = await createMessage(room.id, "user", host.owner.id, "a parent");
+  const thread = await getOrCreateThread(parent.id, host.owner.id, "user");
+  await getDb().insert(threadFollows).values({ threadChannelId: thread.id, followerType: "user", followerId: outsider.id, parentMessageId: parent.id, reason: "manual" });
+  const [mentioning] = await getDb().select({ id: messages.id, seq: messages.seq }).from(messages).where(eq(messages.id, parent.id));
+  await getDb().insert(messageMentions).values({
+    messageId: mentioning!.id, messageSeq: Number(mentioning!.seq), serverId: host.server.id, channelId: room.id,
+    targetType: "user", targetId: outsider.id, handleAtSendTime: "outsider",
+    notifiedAt: new Date(), notifiedByType: "user", notifiedById: host.owner.id, notifiedAction: "notify_only",
+  });
+  const state = async () => {
+    const [channel] = await getDb().select({ type: channels.type, guestVisible: channels.guestVisible }).from(channels).where(eq(channels.id, room.id));
+    const follows = await getDb().select({ followerId: threadFollows.followerId }).from(threadFollows)
+      .where(and(eq(threadFollows.threadChannelId, thread.id), eq(threadFollows.followerId, outsider.id)));
+    const [mention] = await getDb().select({ notifiedAt: messageMentions.notifiedAt }).from(messageMentions)
+      .where(and(eq(messageMentions.messageId, parent.id), eq(messageMentions.targetId, outsider.id)));
+    return { type: channel!.type, guestVisible: channel!.guestVisible, outsiderFollows: follows.length, mentionNotified: mention?.notifiedAt != null };
+  };
+  const before = await state();
+  assert.deepEqual(before, { type: "channel", guestVisible: false, outsiderFollows: 1, mentionNotified: true });
+
+  // The start refused (over the size cap: the room has one thread): nothing changed.
+  setConversionScopeLimitsForTest({ subconversations: 0, messages: 1_000 });
+  let refused: Record<string, unknown>;
+  try {
+    refused = await expectStatus(await connectOwn(app.baseUrl, host.owner, host.server.id, room.id, [owned.id], true), 200);
+  } finally {
+    setConversionScopeLimitsForTest(null);
+  }
+  const outcome = outcomesOf(refused)[owned.id]!;
+  assert.deepEqual([outcome.state, outcome.code], ["refused", "channel_conversion_too_large"]);
+  assert.deepEqual(await state(), before, "the refused connect left the channel exactly as it was");
+  assert.deepEqual(await getDb().select().from(jointChannelServers).where(eq(jointChannelServers.localChannelId, room.id)), []);
+
+  // The same connect without the cap: its reservation makes the channel private (and trims the outsider's follow and mention).
+  const connected = await expectStatus(await connectOwn(app.baseUrl, host.owner, host.server.id, room.id, [owned.id], true), 200);
+  assert.equal(outcomesOf(connected)[owned.id]!.state, "connecting");
+  assert.deepEqual(await state(), { type: "private", guestVisible: false, outsiderFollows: 0, mentionNotified: false });
 });

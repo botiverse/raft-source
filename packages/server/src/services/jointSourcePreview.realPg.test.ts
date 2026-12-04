@@ -10,9 +10,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
-import pg from "pg";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { createJointRealPgClient, createJointRealPgPool } from "../test/jointRealPgDatabase";
 import { openTestDatabase, closeTestDatabase } from "../test/integration/database";
 import { createSeed } from "../test/integration/seed";
 import { installRisingWaveReadReferences } from "../test/risingWaveReadReference";
@@ -34,13 +34,13 @@ function databaseUrlFor(adminUrl: string, databaseName: string): string {
 test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)("joint source-preview/verify CLI on PostgreSQL: scan, digests, verify, production replica refusal", async () => {
 assert.ok(REAL_PG_URL, `${REAL_PG_URL_ENV} is required`);
 const databaseName = `slock_joint_source_preview_${process.pid}_${randomBytes(4).toString("hex")}`;
-const admin = new pg.Client({ connectionString: REAL_PG_URL, application_name: "joint-source-preview-admin" });
+const admin = createJointRealPgClient({ connectionString: REAL_PG_URL, application_name: "joint-source-preview-admin" }, "joint-source-preview-admin");
 await admin.connect();
 let opened = false;
 try {
 await admin.query(`CREATE DATABASE "${databaseName}"`);
 const url = databaseUrlFor(REAL_PG_URL, databaseName);
-const pool = new pg.Pool({ connectionString: url, max: 1 });
+const pool = createJointRealPgPool({ connectionString: url, max: 1 }, "joint-source-preview-migrate");
 try { await migrate(drizzle(pool), { migrationsFolder: fileURLToPath(new URL("../../drizzle", import.meta.url)) }); }
 finally { await pool.end(); }
 installRisingWaveReadReferences();

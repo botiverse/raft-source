@@ -13,7 +13,7 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { and, eq } from "drizzle-orm";
-import { ARTIFACT_SETTLED_FEATURE_FLAG_KEY, asServerId, CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
+import { asServerId, CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import { getDb } from "../../db/index";
 import { channels, featureFlagRules, objectEventRecipients, objectEvents, objectInboxStates, serverMembers, thirdPartyAgentEvents } from "../../db/schema";
 import { createAgent } from "../../services/agentService";
@@ -337,7 +337,6 @@ test("a file listed by sha256 whose bytes the server lacks is refused for the ow
 
 test("a Settled Artifact, pushed to as the owner: held once (409 SETTLED) without naming who settled it, as UNSEEN_CHANGES withholds its comments; the same push again goes through", async ({ seed }) => {
   const world = await seedWorld(seed);
-  await getDb().insert(featureFlagRules).values({ flagKey: ARTIFACT_SETTLED_FEATURE_FLAG_KEY, stage: "server", priority: 0, decision: "allow", values: [world.server.id] });
   const made = await published(world.asOwner({ home: world.shared.id, request: { title: "Owner's plan", files: page("# Plan") } }));
   const id = made.body.itemId;
   const settled = await changeSettlement({ outbox: world.outbox, item: await itemRow(id), by: { type: "user", id: world.member.id }, settle: true });

@@ -15,11 +15,12 @@ import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 
 import type { MachineToServerMessage, ServerToMachineMessage } from "@botiverse/raft-shared";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { getDb } from "../db/index";
 import { agentCredentials, agents, integrationAuditEvents, machines, serverMembers, servers, users } from "../db/schema";
 import { AGENT_RESET_REVOKE_REASON } from "./agentCredentialService";
 import { AgentOrchestrator } from "./agentOrchestrator";
+import { seedRunningConnection } from "../test/machineConnectionFixture";
 
 afterEach(async () => {
   await closeTestDatabase();
@@ -147,25 +148,7 @@ async function insertKey(agentId: string, key: { machineId?: string; issuedVia?:
 }
 
 function bindMachine(orchestrator: AgentOrchestrator, machineId: string, serverId: string): void {
-  (orchestrator as any).machineConnections.set(machineId, {
-    ws: {},
-    machineId,
-    serverId,
-    principalKind: "computer",
-    connectionEpochId: `epoch-${machineId}`,
-    heartbeatTimer: null,
-    runtimeAccountUsageTimer: null,
-    lastPong: Date.now(),
-    lastIngressAt: Date.now(),
-    daemonVersion: "1.0.40",
-    capabilities: new Set<string>(),
-    runtimes: ["claude"],
-    runtimeVersions: {},
-    migrationTransport: null,
-    shutdownIntent: null,
-    computerVersion: "1.0.40",
-    daemonInstanceId: null,
-  });
+  seedRunningConnection(orchestrator, machineId, serverId, { runtimes: ["claude"] });
 }
 
 async function revokedReason(credentialId: string): Promise<string | null> {
@@ -235,7 +218,7 @@ test("the start goes out without waiting for the exit; the exit report, after th
     assert.deepEqual(orchestrator.order, ["start", "stop", "start", `exit:${firstLaunch.launchId}`], "the stopped launch's exit came after the new key's mint");
     assert.equal(await revokedReason(old!), AGENT_RESET_REVOKE_REASON);
     assert.equal(await revokedReason(orchestrator.mintedOnStart[1]!), null, "minted before the exit report, after the reset began: stays");
-    assert.deepEqual(orchestrator.resetCredentialEvents(), [{ agent_id: agent.id, outcome: "ok", revoked_count: 1, stopped: "exit_seen" }]);
+    assert.deepEqual(orchestrator.resetCredentialEvents(), [{ agent_id: agent.id, trigger: "exit", outcome: "ok", revoked_count: 1, stopped: "exit_seen" }]);
   } finally {
     await orchestrator.close();
   }
@@ -251,7 +234,7 @@ test("with the agent's Computer offline the stop is not delivered (a process the
     assert.equal(orchestrator.sent.length, 0, "nothing reached the Computer");
     assert.equal(await revokedReason(runner), null);
     assert.deepEqual(await resetAudits(agent.id), []);
-    assert.deepEqual(orchestrator.resetCredentialEvents(), [{ agent_id: agent.id, outcome: "skipped_stop_unconfirmed", reason: "computer_offline" }]);
+    assert.deepEqual(orchestrator.resetCredentialEvents(), [{ agent_id: agent.id, trigger: "exit", outcome: "skipped_stop_unconfirmed", reason: "computer_offline" }]);
   } finally {
     await orchestrator.close();
   }
@@ -270,7 +253,7 @@ test("when the daemon does not report the stopped launch's exit in time, the res
     await orchestrator.settled();
     assert.equal(await revokedReason(old!), null);
     assert.deepEqual(await resetAudits(agent.id), []);
-    assert.deepEqual(orchestrator.resetCredentialEvents(), [{ agent_id: agent.id, outcome: "skipped_stop_unconfirmed", reason: "exit_not_seen", timeout_ms: 50 }]);
+    assert.deepEqual(orchestrator.resetCredentialEvents(), [{ agent_id: agent.id, trigger: "exit", outcome: "skipped_stop_unconfirmed", reason: "exit_not_seen", timeout_ms: 50 }]);
   } finally {
     await orchestrator.close();
   }
@@ -290,7 +273,7 @@ test("with the agent's Computer connected and no process of the agent on it, the
     assert.equal(await revokedReason(runner), AGENT_RESET_REVOKE_REASON, "revoked by the time the reset returned");
     assert.ok(Date.now() - startedAt < 5_000, `no wait for an exit (took ${Date.now() - startedAt} ms)`);
     assert.equal(await revokedReason(orchestrator.mintedOnStart[0]!), null);
-    assert.deepEqual(orchestrator.resetCredentialEvents(), [{ agent_id: agent.id, outcome: "ok", revoked_count: 1, stopped: "no_process" }]);
+    assert.deepEqual(orchestrator.resetCredentialEvents(), [{ agent_id: agent.id, trigger: "exit", outcome: "ok", revoked_count: 1, stopped: "no_process" }]);
   } finally {
     await orchestrator.close();
   }
@@ -321,8 +304,8 @@ test("an exit report of an earlier launch (late, after its reset gave up, or dur
     assert.equal(orchestrator.exitWaiterCount(), 0);
     for (const key of orchestrator.mintedOnStart) assert.equal(await revokedReason(key), null);
     assert.deepEqual(orchestrator.resetCredentialEvents(), [
-      { agent_id: agent.id, outcome: "skipped_stop_unconfirmed", reason: "exit_not_seen", timeout_ms: 50 },
-      { agent_id: agent.id, outcome: "skipped_stop_unconfirmed", reason: "exit_not_seen", timeout_ms: 50 },
+      { agent_id: agent.id, trigger: "exit", outcome: "skipped_stop_unconfirmed", reason: "exit_not_seen", timeout_ms: 50 },
+      { agent_id: agent.id, trigger: "exit", outcome: "skipped_stop_unconfirmed", reason: "exit_not_seen", timeout_ms: 50 },
     ]);
   } finally {
     await orchestrator.close();
@@ -340,6 +323,46 @@ test("an automatic reset (no person: a settings or MCP change) revokes nothing",
     assert.equal(orchestrator.mintedOnStart.length, 1);
     assert.equal(await revokedReason(runner), null);
     assert.deepEqual(orchestrator.resetCredentialEvents(), []);
+  } finally {
+    await orchestrator.close();
+  }
+});
+
+test("#wg-rbac:#79: the reset's id and bound from the route ride on its skips, so a later first-use revoke joins them", async ({ db: _db }) => {
+  const { owner, server, machine, agent } = await seed();
+  const orchestrator = new DaemonStandInOrchestrator(50);
+  orchestrator.reportsExitOnStop = false;
+  try {
+    bindMachine(orchestrator, machine.id, server.id);
+    // No launch known for the running agent (a replica restarted since its start).
+    await orchestrator.resetAgent(agent.id, "restart", { terminalControl: "human_reset", revokeRunnerCredentials: { actorUserId: owner.id, resetId: "reset-1", resetStartedAt: "2026-11-25 12:00:00.123456+00" } });
+    await orchestrator.settled();
+    // Its start's launch is known now; its exit is not reported.
+    await orchestrator.resetAgent(agent.id, "restart", { terminalControl: "human_reset", revokeRunnerCredentials: { actorUserId: owner.id, resetId: "reset-2" } });
+    await orchestrator.settled();
+    assert.deepEqual(orchestrator.resetCredentialEvents(), [
+      { agent_id: agent.id, trigger: "exit", reset_id: "reset-1", outcome: "skipped_stop_unconfirmed", reason: "launch_unknown" },
+      { agent_id: agent.id, trigger: "exit", reset_id: "reset-2", outcome: "skipped_stop_unconfirmed", reason: "exit_not_seen", timeout_ms: 50 },
+    ]);
+  } finally {
+    await orchestrator.close();
+  }
+});
+
+test("the route's bound is the one the exit path compares with: a key created after it stays", async ({ db: _db }) => {
+  const { owner, server, machine, agent } = await seed();
+  const orchestrator = new DaemonStandInOrchestrator();
+  try {
+    bindMachine(orchestrator, machine.id, server.id);
+    await orchestrator.startAgent(agent.id);
+    const [old] = orchestrator.mintedOnStart;
+    const [{ now }] = (await getDb().execute(sql`select now()::text as now`) as unknown as { rows: Array<{ now: string }> }).rows as [{ now: string }];
+    const afterBound = await insertKey(agent.id, { machineId: machine.id });
+    await orchestrator.resetAgent(agent.id, "restart", { terminalControl: "human_reset", revokeRunnerCredentials: { actorUserId: owner.id, resetId: "reset-3", resetStartedAt: now } });
+    await orchestrator.settled();
+    assert.equal(await revokedReason(old!), AGENT_RESET_REVOKE_REASON);
+    assert.equal(await revokedReason(afterBound), null, "created after the route's bound, before the orchestrator would have read its own");
+    assert.deepEqual(orchestrator.resetCredentialEvents(), [{ agent_id: agent.id, trigger: "exit", reset_id: "reset-3", outcome: "ok", revoked_count: 1, stopped: "exit_seen" }]);
   } finally {
     await orchestrator.close();
   }

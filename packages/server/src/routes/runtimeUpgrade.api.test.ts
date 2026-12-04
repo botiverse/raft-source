@@ -97,6 +97,7 @@ function fakeOrchestrator(options: {
     orchestrator: {
       runtimeAuthAvailability: async () => ({ state: "ok", connectionEpochId: null, runtimes: ["claude", "codex"], logoutRuntimes: ["claude", "codex"] }),
       runtimeUpgradeAvailability: async () => options.availability ?? "ok",
+      runtimeInstallAvailability: async () => "computer_upgrade_required",
       upgradeRuntime: async (machineId: string, runtime: RuntimeAuthRuntime) => {
         upgrades.push({ machineId, runtime });
         return options.upgrade ? options.upgrade() : { kind: "upgraded", from: "2.0.1", to: "2.0.5" };

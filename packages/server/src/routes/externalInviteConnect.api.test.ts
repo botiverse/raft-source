@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { and, eq } from "drizzle-orm";
-import { asServerId, EXTERNAL_CHANNELS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
+import { asServerId } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import {
   channelConversionJobs,
@@ -25,7 +25,7 @@ import { requestAccountDeletion } from "../services/accountDeletion/requests";
 import { EXTERNAL_CHANNEL_MAX_SLOTS } from "../services/externalChannelLimitService";
 import { createServer } from "../services/serverService";
 import { createApiTest } from "../test/integration/apiTest";
-import { captureEmails, enableExternalChannelsFlag, login, seedUser, sha256 } from "../test/externalInviteFixture";
+import { captureEmails, login, seedUser, sha256, tokenOf } from "../test/externalInviteFixture";
 import { seedBoundGuest } from "../test/guestFixture";
 import { capturePaywallHits, captureRefusalSpans } from "../test/integration/paywallHits";
 
@@ -52,7 +52,6 @@ async function seedHost(baseUrl: string, options: { plan?: "free" | "pro" } = {}
   const server = await createServer("Connect Host", `cx-host-${tag}`, owner.id);
   await getDb().insert(serverMembers).values({ serverId: server.id, userId: admin.id, role: "admin" });
   if (options.plan) await getDb().update(servers).set({ plan: options.plan }).where(eq(servers.id, server.id));
-  await enableExternalChannelsFlag(server.id);
   const room = async () => {
     const channel = await createChannel(server.id, `cx-room-${randomBytes(4).toString("hex")}`, undefined, "private", { type: "user", id: owner.id });
     await addHuman(channel.id, admin.id);
@@ -223,7 +222,7 @@ test("the page lists the invitee's servers: direct where they administer, approv
   assert.equal((connecting as { connectPhase?: string }).connectPhase, "conversion");
   assert.equal((await (await page(app.baseUrl, invitee, other.token)).json() as { connectPhase?: string }).connectPhase, undefined);
 
-  // Joint: the page still works (it used to 404 for anything not private), with the Guest option (P3: the host's external_channels_v1 is on).
+  // Joint: the page still works (it used to 404 for anything not private), with the Guest option (P3).
   await runChannelConversionJob(await conversionJobOf(other.id));
   await runChannelConversionWorkerPass();
   assert.equal(await channelType(room.id), "joint");
@@ -439,7 +438,7 @@ test("P3: a channel with a Guest connects, carrying the Guest into the joint cha
   const boundGuest = await seedUser(`cx-bound-${randomBytes(4).toString("hex")}`);
   await seedBoundGuest({ serverId: host.server.id, userId: boundGuest.id, channelId: withGuest.id });
   const carried = await seedInvite(host, withGuest.id, invitee.email);
-  // With external_channels_v1 on for the host the Guest no longer blocks it (guests_present before P3).
+  // The Guest no longer blocks it (guests_present before P3).
   await expectStatus(await connect(app.baseUrl, invitee, carried.token, target.id), 202);
   assert.equal((await runChannelConversionJob(await conversionJobOf(carried.id))).status, "done");
   assert.equal(await channelType(withGuest.id), "joint");
@@ -551,6 +550,61 @@ test("the conversion path: 202, the job runs, the worker connects the server and
   assert.equal(participants.length, 2);
 });
 
+test("a Guest of another host channel is sent an ordinary invite: no guest option, accept-as-guest refused guest_elsewhere, connecting a server they belong to works", async ({ app }) => {
+  // Paid: the Guest's own channel already makes the host external.
+  const host = await seedHost(app.baseUrl, { plan: "pro" });
+  const invitee = await person(app.baseUrl, "cx-guest-elsewhere");
+  const guestHome = await host.room();
+  await seedBoundGuest({ serverId: host.server.id, userId: invitee.id, channelId: guestHome.id });
+  const target = await seedTarget(invitee);
+  const room = await host.room();
+
+  const mail = captureEmails();
+  let token: string;
+  try {
+    const sent = await fetch(`${app.baseUrl}/api/channels/${room.id}/external-invites`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${host.owner.token}`, "X-Server-Id": host.server.id, "Content-Type": "application/json" },
+      body: JSON.stringify({ emails: [invitee.email] }),
+    });
+    const body = await expectStatus(sent, 200) as unknown as { sent: Array<{ email: string }>; skipped: Record<string, unknown> };
+    assert.deepEqual(body.sent.map((invite) => invite.email), [invitee.email]);
+    assert.equal("guestsElsewhere" in body.skipped, false, "sent, so not reported as skipped");
+    const delivered = emailsTo(mail.deliveries, invitee.email);
+    assert.equal(delivered.length, 1, "the invite is emailed");
+    token = tokenOf(delivered[0]!);
+  } finally {
+    mail.stop();
+  }
+  const [row] = await getDb().select().from(channelExternalInvites).where(eq(channelExternalInvites.channelId, room.id));
+  assert.deepEqual(
+    { email: row?.email, status: row?.status, origin: row?.origin, sentToHostMember: row?.sentToHostMember },
+    { email: invitee.email, status: "pending", origin: "external_invite", sentToHostMember: false },
+  );
+
+  const shown = await expectStatus(await page(app.baseUrl, invitee, token), 200) as unknown as { options: { guest: boolean; connect: { servers: Array<{ id: string }> } } };
+  assert.equal(shown.options.guest, false, "one Guest seat per server: no second channel as a guest");
+  assert.deepEqual(shown.options.connect.servers.map((server) => server.id), [target.id]);
+  await expectStatus(await acceptAsGuest(app.baseUrl, invitee, token), 409, "guest_elsewhere");
+  assert.equal(await isChannelMember(room.id, invitee.id), false);
+
+  assert.deepEqual(await expectStatus(await connect(app.baseUrl, invitee, token, target.id), 202), { state: "connecting" });
+  for (let pass = 0; pass < 30 && (await inviteRow(row!.id)).status === "connecting"; pass += 1) {
+    await runChannelConversionWorkerPass();
+  }
+  const accepted = await inviteRow(row!.id);
+  assert.deepEqual({ status: accepted.status, outcome: accepted.outcome, acceptedServerId: accepted.acceptedServerId }, { status: "accepted", outcome: "server", acceptedServerId: target.id });
+  const projection = await projectionOn(room.id, target.id);
+  assert.equal(projection?.status, "active");
+  assert.equal(await isChannelMember(projection!.localChannelId, invitee.id), true);
+  assert.deepEqual(
+    (await getDb().select({ role: serverMembers.role, guestChannelId: serverMembers.guestChannelId }).from(serverMembers)
+      .where(and(eq(serverMembers.serverId, host.server.id), eq(serverMembers.userId, invitee.id)))),
+    [{ role: "guest", guestChannelId: guestHome.id }],
+    "still the Guest of their own channel only",
+  );
+});
+
 test("a conversion that rolls back returns the invite to pending and emails the invitee", async ({ app }) => {
   const host = await seedHost(app.baseUrl);
   const invitee = await person(app.baseUrl, "cx-rollback");
@@ -581,7 +635,7 @@ test("a conversion that rolls back returns the invite to pending and emails the 
   assert.equal((await inviteRow(invite.id)).status, "accepted");
 });
 
-test("after the conversion commits, the connection step is durable: a crash before connecting completes on the next pass; flag off waits", async ({ app }) => {
+test("after the conversion commits, the connection step is durable: a crash before connecting completes on the next pass", async ({ app }) => {
   const host = await seedHost(app.baseUrl);
   const invitee = await person(app.baseUrl, "cx-crash");
   const target = await seedTarget(invitee);
@@ -593,14 +647,7 @@ test("after the conversion commits, the connection step is durable: a crash befo
   const afterFinalize = await inviteRow(invite.id);
   assert.deepEqual({ status: afterFinalize.status, phase: afterFinalize.connectPhase }, { status: "connecting", phase: "connection" });
 
-  // The flag goes off: the worker re-reads it and does not connect.
-  await getDb().delete(featureFlagRules).where(and(eq(featureFlagRules.flagKey, EXTERNAL_CHANNELS_FEATURE_FLAG_KEY)));
-  await runChannelConversionWorkerPass();
-  assert.equal(await projectionOn(room.id, target.id), null);
-  assert.equal((await inviteRow(invite.id)).status, "connecting");
-
-  // Back on (and due again): the next pass connects, without converting again.
-  await enableExternalChannelsFlag(host.server.id);
+  // Due again: the next pass connects, without converting again.
   await getDb().update(channelExternalInvites).set({ connectNextAttemptAt: null }).where(eq(channelExternalInvites.id, invite.id));
   await runChannelConversionWorkerPass();
   assert.equal((await inviteRow(invite.id)).status, "accepted");
@@ -825,6 +872,56 @@ test("free plan, one external channel: a Guest first then a connect, or a connec
   assert.deepEqual(await outcome("free", "connect-first"), { status: 409, code: "free_external_limit" });
   assert.deepEqual(await outcome("pro", "guest-first"), { status: 200, code: undefined });
   assert.deepEqual(await outcome("pro", "connect-first"), { status: 200, code: undefined });
+});
+
+// cindyz: open invites do not take a Free host's one external channel, so it
+// may have invites out to two channels; the first connected takes it and the
+// host's limit refuses connecting a server to the other (assertCanConnectExternalServer's host half).
+test("free plan, invites out to two channels: the host sends both; once a server connects to one, connecting a server to the other is refused on the host's side, joint or private", async ({ app }) => {
+  const host = await seedHost(app.baseUrl, { plan: "free" });
+  const first = await host.room();
+  const secondJoint = await host.room();
+  const secondPrivate = await host.room();
+  await convertToJoint(host, first.id);
+  await convertToJoint(host, secondJoint.id);
+  const sendFor = async (channelId: string, email: string) => {
+    const mail = captureEmails();
+    try {
+      const response = await fetch(`${app.baseUrl}/api/channels/${channelId}/external-invites`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${host.owner.token}`, "Content-Type": "application/json", "X-Server-Id": host.server.id },
+        body: JSON.stringify({ emails: [email] }),
+      });
+      assert.equal(response.status, 200, await response.clone().text());
+      const delivery = emailsTo(mail.deliveries, email)[0];
+      assert.ok(delivery);
+      return /\/external-invite\/([0-9a-f]{64})/.exec(delivery.html)![1]!;
+    } finally {
+      mail.stop();
+    }
+  };
+  const paidServer = async (label: string) => {
+    const owner = await person(app.baseUrl, label);
+    const server = await seedTarget(owner);
+    // Paid: only the host's limit is in play.
+    await getDb().update(servers).set({ plan: "pro" }).where(eq(servers.id, server.id));
+    return { owner, server };
+  };
+  const one = await paidServer("cx-two-first");
+  const two = await paidServer("cx-two-joint");
+  const three = await paidServer("cx-two-private");
+  // All three sent while none is external: open invites do not take the slot.
+  const toFirst = await sendFor(first.id, one.owner.email);
+  const toSecondJoint = await sendFor(secondJoint.id, two.owner.email);
+  const toSecondPrivate = await sendFor(secondPrivate.id, three.owner.email);
+
+  await expectStatus(await connect(app.baseUrl, one.owner, toFirst, one.server.id), 200);
+  for (const [who, token, channelId] of [[two, toSecondJoint, secondJoint.id], [three, toSecondPrivate, secondPrivate.id]] as const) {
+    const refused = await expectStatus(await connect(app.baseUrl, who.owner, token, who.server.id), 409, "free_external_limit") as { limitSide?: string; limitServerId?: string };
+    assert.deepEqual({ side: refused.limitSide, server: refused.limitServerId }, { side: "host", server: host.server.id });
+    assert.equal(await projectionOn(channelId, who.server.id), null, "not connected");
+  }
+  assert.equal(await channelType(secondPrivate.id), "private", "no conversion started");
 });
 
 test("free plan: another server joins a channel that is already external", async ({ app }) => {
@@ -1360,8 +1457,9 @@ test("an ordinary joint invite accept, single and batch: a free server already i
     [{ ...audited, connectedServerId: paid.id }, { ...audited, connectedServerId: alsoPaid.id }].sort((a, b) => a.connectedServerId.localeCompare(b.connectedServerId)));
 });
 
-test("a host at its hosting limit refuses an invitee's connect, multi-connect and an approval with a neutral sentence: never its plan, nor the channel using its slot (#wg-rbac:#61)", async ({ app }) => {
-  // A free host whose one hosting slot a joined joint already uses, and another private channel of it.
+test("a free host already in an external channel (its hosting slot used too) refuses an invitee's connect, multi-connect and an approval with a neutral sentence: never its plan, nor the channel using its slot (#wg-rbac:#61)", async ({ app }) => {
+  // A free host whose one hosting slot a joined joint already uses, and another private channel of it:
+  // the external channel rule refuses first (free_external_limit), with the same neutral sentence.
   const host = await seedHost(app.baseUrl, { plan: "free" });
   const usedRoom = await host.room();
   await convertToJoint(host, usedRoom.id);
@@ -1372,7 +1470,7 @@ test("a host at its hosting limit refuses an invitee's connect, multi-connect an
 
   type Refusal = { error?: string; code?: string; limitSide?: string; limitServerId?: string | null };
   const assertNeutral = (refusal: Refusal) => {
-    assert.equal(refusal.code, "joint_channel_free_limit_reached");
+    assert.equal(refusal.code, "free_external_limit");
     assert.equal(refusal.error, "This channel's server can't share another channel with people outside it right now. Ask the person who invited you.");
     assert.equal(/free|plan|upgrade|pro\b/i.test(refusal.error ?? ""), false, refusal.error);
     assert.equal(JSON.stringify(refusal).includes(usedRoom.name), false, JSON.stringify(refusal));

@@ -8,6 +8,7 @@ import { Button } from "@botiverse/raft-ui";
 import type { FocusEvent, KeyboardEvent, MouseEvent, PointerEvent, TouchEvent } from "react";
 import { wheelDeltaToZoomFactor } from "../../ImageZoom";
 import type { LogNode, NodeId, RouteCell } from "./model";
+import { LONG_PRESS_OWNER_PROPS } from "../../../lib/longPressOwner";
 
 /**
  * The server's migrations as a directed chord diagram. Each computer is an arc
@@ -563,6 +564,8 @@ export function MigrationChord({
       tabIndex={0}
       className="migration-chord block select-none"
       data-zoomed={zoomK > 1 ? "" : undefined}
+      // A hold on a chord or an arc opens its actions (DS Tooltip › Touch screens: the hold is the chart's).
+      {...LONG_PRESS_OWNER_PROPS}
       onPointerLeave={onLeave}
       onPointerDownCapture={onSvgPointerDown}
       onPointerMove={onSvgPointerMove}

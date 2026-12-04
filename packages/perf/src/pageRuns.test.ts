@@ -50,4 +50,35 @@ describe("toPageRunRows", () => {
       server_timing_ms: 28.4,
     });
   });
+  it("writes flat unit-suffixed LoAF metrics into extra when present without breaking unit conventions", () => {
+    const [r] = toPageRunRows(
+      {
+        on: [
+          {
+            ...load("on", 400),
+            loaf: {
+              count: 2,
+              totalMs: 210,
+              blockingMs: 110,
+              maxMs: 130,
+              scriptMs: 170,
+              styleAndLayoutMs: 30,
+              forcedStyleAndLayoutMs: 24,
+              topScripts: [],
+            },
+          },
+        ],
+        off: [],
+      },
+      ctx,
+    );
+    expect(Object.keys(r.extra).every((k) => /_(ms|count|bytes)$/.test(k))).toBe(true);
+    expect(r.extra).toMatchObject({
+      loaf_count: 2,
+      loaf_total_ms: 210,
+      loaf_blocking_ms: 110,
+      loaf_max_ms: 130,
+      loaf_forced_layout_ms: 24,
+    });
+  });
 });

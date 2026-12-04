@@ -34,11 +34,12 @@ import {
 import { recordIntegrationAuditEvent } from "../services/integrationAuditService";
 import { addTraceEvent } from "../tracing/semanticTrace";
 import { UUID_RE } from "../lib/messageId";
+import { refuse, type RefusalInput } from "../lib/refusal";
 
 export const runtimeProviderControlRouter: RouterType = Router();
 
-const UNAUTHORIZED = { error: "Runtime provider credential required", code: "runtime_provider_unauthorized" } as const;
-const NOT_FOUND = { error: "No such agent on this provider", code: "runtime_provider_agent_not_found" } as const;
+const UNAUTHORIZED: RefusalInput = { error: "Runtime provider credential required", code: "runtime_provider_unauthorized" };
+const NOT_FOUND: RefusalInput = { error: "No such agent on this provider", code: "runtime_provider_agent_not_found" };
 
 function digest(value: string): Buffer {
   return createHash("sha256").update(value, "utf8").digest();
@@ -51,11 +52,11 @@ async function authorizeProvider(req: Request, res: Response): Promise<{ agentId
   const header = req.headers.authorization;
   const presented = typeof header === "string" && header.startsWith("Bearer ") ? header.slice(7) : "";
   if (!presented || presented.startsWith("sk_")) {
-    res.status(401).json(UNAUTHORIZED);
+    refuse(res, 401, UNAUTHORIZED);
     return null;
   }
   if (!isAgentRuntimeProviderKind(kind) || typeof agentId !== "string" || !UUID_RE.test(agentId)) {
-    res.status(401).json(UNAUTHORIZED);
+    refuse(res, 401, UNAUTHORIZED);
     return null;
   }
   const [provision] = await getDb()
@@ -73,11 +74,11 @@ async function authorizeProvider(req: Request, res: Response): Promise<{ agentId
   const matches = expected.length > 0 && timingSafeEqual(digest(presented), digest(expected));
   if (!matches) {
     addTraceEvent("runtime_provider_control.auth_refused");
-    res.status(401).json(UNAUTHORIZED);
+    refuse(res, 401, UNAUTHORIZED);
     return null;
   }
   if (!provision || provision.provider !== kind || provision.agentDeletedAt) {
-    res.status(404).json(NOT_FOUND);
+    refuse(res, 404, NOT_FOUND);
     return null;
   }
   return { agentId: agentId.toLowerCase(), serverId: provision.serverId, kind };
@@ -134,7 +135,7 @@ runtimeProviderControlRouter.put("/:kind/agents/:agentId/push-webhook", async (r
     // nothing depends on what a runtime declares any more.
     if (!body || typeof body !== "object" || Array.isArray(body)
       || Object.keys(body).some((key) => key !== "url" && key !== "secret" && key !== "capabilities")) {
-      res.status(400).json({ error: "Body must be {url, secret}", code: "INVALID_BODY" });
+      refuse(res, 400, { code: "INVALID_BODY", error: "Body must be {url, secret}" });
       return;
     }
     const { url, secret } = body as { url?: unknown; secret?: unknown };

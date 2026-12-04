@@ -1,4 +1,5 @@
-// A thread target as an agent writes it (`#channel:<msg8>`, `dm:@peer:<msg8>`):
+// A thread target as an agent writes it (`#channel:<msg8>`, `dm:@peer:<msg8>`,
+// `lounge:@agent:<msg8>`):
 // the root message it names, and that message's thread, created when no one
 // has replied yet. `raft message send --target` (routes/agentWritableTarget)
 // and an app notice's `object.conversation` (agentInboxItems) resolve it here,
@@ -7,20 +8,45 @@ import { parseDmPeerRef } from "@botiverse/raft-shared";
 import { and, eq, gte, isNotNull, isNull, lt } from "drizzle-orm";
 import { getDb } from "../db/index";
 import { channels, messages } from "../db/schema";
-import { messageIdShortPrefixConditions, uuidShortIdRange } from "../lib/messageId";
+import { UUID_RE, messageIdShortPrefixConditions, uuidShortIdRange } from "../lib/messageId";
 import * as channelService from "./channelService";
+import { assertDmMainTimelineThreadAllowed } from "./dmMainTimelineLab";
 import { isAppId } from "./rapRegistry";
 import { getBuiltInConversationChannel } from "./rapRegistryStore";
 
+/** `fullId`: the target named the root message (or thread) by its full id, matched exactly. */
 export type ParsedThreadTarget =
-  | { kind: "channel"; channelName: string; shortId: string }
-  | { kind: "dm"; peerName: string; shortId: string };
+  | { kind: "channel"; channelName: string; shortId: string; fullId?: string }
+  | { kind: "dm"; peerName: string; shortId: string; fullId?: string }
+  /** `lounge:@agent:<msg8>`: a thread in an Agent Lounge, named by its agent's current name. */
+  | { kind: "lounge"; agentName: string; shortId: string; fullId?: string };
+
+/** A full id suffix, as agents paste it from a message envelope: resolved by its first 8 characters, then matched exactly. */
+function fullIdSuffix(suffix: string): { shortId: string; fullId: string } | null {
+  return UUID_RE.test(suffix) ? { shortId: suffix.slice(0, 8).toLowerCase(), fullId: suffix.toLowerCase() } : null;
+}
 
 export function parseThreadTarget(target: string): ParsedThreadTarget | null {
   const channelMatch = target.match(/^#(.+):([0-9a-f]{8})$/i);
   if (channelMatch) {
     const [, channelName, shortId] = channelMatch;
     return { kind: "channel", channelName, shortId };
+  }
+  const channelFull = target.match(/^#(.+):([0-9a-f-]{36})$/i);
+  const channelFullId = channelFull ? fullIdSuffix(channelFull[2]) : null;
+  if (channelFull && channelFullId) return { kind: "channel", channelName: channelFull[1], ...channelFullId };
+
+  if (target.slice(0, "lounge:@".length).toLowerCase() === "lounge:@") {
+    const rest = target.slice("lounge:@".length);
+    const lastColon = rest.lastIndexOf(":");
+    if (lastColon > 0) {
+      const agentName = rest.slice(0, lastColon);
+      const suffix = rest.slice(lastColon + 1);
+      if (/^[0-9a-f]{8}$/i.test(suffix)) return { kind: "lounge", agentName, shortId: suffix };
+      const full = fullIdSuffix(suffix);
+      if (full) return { kind: "lounge", agentName, ...full };
+    }
+    return null;
   }
 
   if (target.startsWith("dm:@") || target.startsWith("DM:@")) {
@@ -32,6 +58,8 @@ export function parseThreadTarget(target: string): ParsedThreadTarget | null {
       if (/^[0-9a-f]{8}$/i.test(shortId)) {
         return { kind: "dm", peerName, shortId };
       }
+      const full = fullIdSuffix(shortId);
+      if (full) return { kind: "dm", peerName, ...full };
     }
   }
 
@@ -54,6 +82,7 @@ export async function findThreadTargetParentMessage(
   serverId: string,
   parentLookupChannelId: string,
   shortId: string,
+  fullId?: string,
 ): Promise<{ id: string; channelId: string } | null> {
   const db = getDb();
   let parentMsgs = await db
@@ -61,7 +90,7 @@ export async function findThreadTargetParentMessage(
     .from(messages)
     .where(and(
       eq(messages.channelId, parentLookupChannelId),
-      ...messageIdShortPrefixConditions(shortId),
+      ...(fullId ? [eq(messages.id, fullId)] : messageIdShortPrefixConditions(shortId)),
     ))
     .limit(2);
 
@@ -73,8 +102,7 @@ export async function findThreadTargetParentMessage(
       .where(and(
         eq(channels.serverId, serverId),
         eq(channels.type, "thread"),
-        gte(channels.id, bounds.lower),
-        ...(bounds.upper ? [lt(channels.id, bounds.upper)] : []),
+        ...(fullId ? [eq(channels.id, fullId)] : [gte(channels.id, bounds.lower), ...(bounds.upper ? [lt(channels.id, bounds.upper)] : [])]),
         isNull(channels.deletedAt),
         isNotNull(channels.parentMessageId),
       ))
@@ -98,11 +126,15 @@ export async function findThreadTargetParentMessage(
  * names and the agent must be able to post there (thread post authority =
  * parent membership). "forbidden": it exists but the agent may not post
  * there; null: not a thread target, or no such message there.
+ * `agentSend`: the agent's message send asks, so a DM under the
+ * DMs-without-threads Lab refuses a thread its person has not written in
+ * (throws, dmMainTimelineLab.ts) before one is created.
  */
 export async function resolveOrCreateThreadTarget(
   serverId: string,
   agentId: string,
-  target: string
+  target: string,
+  opts: { agentSend?: boolean } = {},
 ): Promise<string | "forbidden" | null> {
   const parsed = parseThreadTarget(target);
   if (!parsed) return null;
@@ -123,6 +155,11 @@ export async function resolveOrCreateThreadTarget(
         parentLookupChannelId = resolved.canonicalChannelId;
       }
     }
+  } else if (parsed.kind === "lounge") {
+    // A lounge is a public channel (never joint): its own messages are the roots.
+    const lounge = await channelService.resolveChannelByName(serverId, agentId, `lounge:@${parsed.agentName}`);
+    if (!lounge || lounge.type !== "channel") return null;
+    parentLookupChannelId = lounge.channelId;
   } else {
     const dmChannel = await channelService.resolveChannelByName(serverId, agentId, `dm:@${parsed.peerName}`);
     if (!dmChannel || dmChannel.type !== "dm") return null;
@@ -135,12 +172,15 @@ export async function resolveOrCreateThreadTarget(
     }
   }
 
-  const parentMsg = await findThreadTargetParentMessage(serverId, parentLookupChannelId, parsed.shortId);
+  const parentMsg = await findThreadTargetParentMessage(serverId, parentLookupChannelId, parsed.shortId, parsed.fullId);
   if (!parentMsg) return null;
   const parentChannel = await channelService.getChannel(parentMsg.channelId);
   if (!parentChannel) return null;
 
-  if (parsed.kind === "channel") {
+  if (parsed.kind === "lounge") {
+    // The root must be in that lounge (a thread id found elsewhere is not it).
+    if (parentMsg.channelId !== parentLookupChannelId) return null;
+  } else if (parsed.kind === "channel") {
     const visibleParentChannel = localParentChannelId ? await channelService.getChannel(localParentChannelId) : parentChannel;
     if (!visibleParentChannel || !["channel", "private", "joint"].includes(visibleParentChannel.type) || visibleParentChannel.name !== parsed.channelName) {
       return null;
@@ -167,6 +207,9 @@ export async function resolveOrCreateThreadTarget(
   // grants listen access only; it must not grant send rights.
   const canPostToParent = await channelService.canAgentPostToChannel(localParentChannelId ?? parentMsg.channelId, agentId);
   if (!canPostToParent) return "forbidden";
+  if (opts.agentSend && parsed.kind === "dm") {
+    await assertDmMainTimelineThreadAllowed({ serverId, agentId, dmChannelId: parentMsg.channelId, parentMessageId: parentMsg.id });
+  }
 
   const thread = await channelService.getOrCreateThreadForChannel(localParentChannelId ?? parentMsg.channelId, parentMsg.id, agentId, "agent");
   return thread.id;

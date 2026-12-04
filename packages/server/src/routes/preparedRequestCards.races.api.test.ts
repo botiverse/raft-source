@@ -61,7 +61,7 @@ test("a failing audit insert never undoes the record or the decline (it runs in 
     await sweepPreparedRequestCards(null, null);
     const told = await waitFor(() => replies(w, ran.messageId), (lines) => lines.length > 0);
     assert.equal(told.length, 1, told.join("\n"));
-    assert.match(told[0]!, /ended success/);
+    assert.match(told[0]!, /\): done\./);
 
     const declined = await prepareStop(app.baseUrl, w, "owner", "decline me");
     assert.equal((await decide(app.baseUrl, w, "owner", declined.messageId, "decline")).status, 200);
@@ -292,7 +292,7 @@ test("a funnel failure after the record hides nothing: the person gets the card,
     assert.equal(confirmed.status, 200, confirmed.text);
     assert.equal(confirmed.body.metadata.state, "executed");
     const told = await waitFor(() => replies(w, card.messageId), (lines) => lines.length > 0);
-    assert.match(told[0]!, /ended success/);
+    assert.match(told[0]!, /\): done\./);
   } finally {
     resetAll();
   }
@@ -441,7 +441,7 @@ test("the sweep racing a slow run: it ends the claim unknown once; the run, answ
     const told = await waitFor(() => replies(w, card.messageId), (lines) => lines.length > 0);
     await new Promise((resolve) => setTimeout(resolve, 200));
     assert.equal((await replies(w, card.messageId)).length, 1, told.join("\n"));
-    assert.match(told[0]!, /ended unknown/);
+    assert.match(told[0]!, /\): may have run\./);
   } finally {
     open();
     resetAll();

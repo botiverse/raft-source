@@ -2,6 +2,7 @@ import { useCallback, useMemo } from "react";
 import { useIntl } from "react-intl";
 import { create } from "zustand";
 import { PRO_AGENT_SEAT_BLOCK_SIZE, seatTenths, seatsFromTenths } from "@botiverse/raft-shared";
+import { billingPricing } from "../../store/billingInfo";
 import type { SeatJoinBlock, SeatJoinSeatUsage } from "@botiverse/raft-shared";
 import { useServerPermissions } from "../../hooks/useServerPermissions";
 import { useServerStore } from "../../store/serverStore";
@@ -52,10 +53,10 @@ export default function SeatJoinDialogHost() {
   // Billing when this viewer can read it, else the notice list's numbers.
   // A partial billing response (no capacity/usage) falls back to the notice's numbers.
   const usage: SeatUsage = billing?.capacity && billing.usage
-    ? { seats: Math.max(0, billing.capacity.maxUniversalSeats), humans: billing.usage.humans, agents: billing.usage.agents }
-    : { seats: request?.usage?.seats ?? 0, humans: request?.usage?.humans ?? 0, agents: request?.usage?.agents ?? 0 };
+    ? { seats: Math.max(0, billing.capacity.maxUniversalSeats), humans: billing.usage.humans, agents: billing.usage.agents, pricing: billingPricing(billing) }
+    : { seats: request?.usage?.seats ?? 0, humans: request?.usage?.humans ?? 0, agents: request?.usage?.agents ?? 0, pricing: request?.usage?.pricing ?? "seat_v1" };
   const { seats, humans, agents } = usage;
-  const roomTenths = seats * PRO_AGENT_SEAT_BLOCK_SIZE - seatTenths(humans, agents);
+  const roomTenths = seats * PRO_AGENT_SEAT_BLOCK_SIZE - seatTenths(humans, agents, usage.pricing ?? "seat_v1");
   const need: AddSeatsNeed | null = useMemo(() => (block ? {
     tenths: PRO_AGENT_SEAT_BLOCK_SIZE,
     label: formatMessage({ id: "addSeats.join.label" }, { name: block.name }),

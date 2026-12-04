@@ -12,6 +12,8 @@ import Tooltip from "./ui/Tooltip";
 import { AttachmentCommentsPanel } from "./message/AttachmentCommentsPanel";
 import { PROGRAMMATIC_ZOOM_ANIMATION_MS, useImageZoom } from "./ImageZoom";
 import { useShortcutLayer } from "../features/shortcuts/useShortcutLayer";
+import { saveUrl, useDownloadInFlight } from "../utils/desktopDownloads";
+import { attachmentDownloadKey, downloadAttachmentById } from "./message/downloadAttachment";
 
 const URL_CACHE_SAFETY_WINDOW_MS = 60_000;
 const EMPTY_FAILED_SRCS: ReadonlySet<string> = new Set();
@@ -21,15 +23,9 @@ interface AttachmentUrlResponse {
   expiresAt: string | null;
 }
 
+/** A direct image's download (an avatar, a read-only page's image): in-app on desktop, else `<a download>`. */
 function triggerDownload(href: string, filename: string) {
-  const a = document.createElement("a");
-  a.href = href;
-  a.download = filename;
-  a.rel = "noopener";
-  a.style.display = "none";
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
+  void saveUrl(href, filename, () => triggerDownload(href, filename));
 }
 
 export default function ImageLightbox() {
@@ -165,6 +161,7 @@ export default function ImageLightbox() {
     [isLast, next],
   );
 
+  const downloading = useDownloadInFlight(current && !current.directUrl ? attachmentDownloadKey(current.id) : null);
   const handleDownload = useCallback(() => {
     if (!current) return;
     // directUrl images (e.g. avatars) have no attachment record — download the
@@ -173,9 +170,7 @@ export default function ImageLightbox() {
       triggerDownload(current.directDownloadUrl ?? current.directUrl, current.filename);
       return;
     }
-    api.get<AttachmentUrlResponse>(`/attachments/${current.id}/url?disposition=attachment`).then(({ data }) => {
-      triggerDownload(data.url, current.filename);
-    }).catch(() => {});
+    void downloadAttachmentById(current);
   }, [current]);
 
   // Arrows and 0 while open: a layer over FileViewerShell's (a raft-ui Lightbox, which moves focus into the overlay on
@@ -222,7 +217,8 @@ export default function ImageLightbox() {
           commentsOpen={commentsOpen}
           commentsAffordance="attachment-comments-toggle"
           onToggleComments={currentCommentContext ? toggleComments : undefined}
-          onDownload={handleDownload}
+          onDownload={current.noDownload ? undefined : handleDownload}
+          downloading={downloading}
           onClose={close}
         />
       )}
@@ -390,7 +386,7 @@ export default function ImageLightbox() {
                 key={img.id}
                 type="button"
                 onClick={() => goTo(idx)}
-                className={`pointer-events-auto size-12 overflow-hidden rounded-sticker border-[1.5px] transition-[opacity,border-color] duration-100 outline-none focus-visible:shadow-focus ${
+                className={`pointer-events-auto size-12 overflow-hidden rounded-sticker border-[1.5px] outline-none focus-visible:shadow-focus ${
                   isActive
                     // The image you are on: the yellow "you are here" edge
                     // with its ink outline (a sticker edge, never a shadow).

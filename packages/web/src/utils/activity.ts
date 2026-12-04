@@ -1,5 +1,6 @@
-import { currentTimeMs, GENERIC_RUNTIME_ERROR_MESSAGE, getModelLabel, getRuntimeDisplayName } from "@botiverse/raft-shared";
-import type { AgentActivity, AgentActivityDetailKind, AgentRuntimeErrorState, RuntimeErrorCode, CredentialHoldActivityDiagnostic, CredentialHoldReason, SpawnFailureActivityDiagnostic, SpawnFailureReason } from "@botiverse/raft-shared";
+import { currentTimeMs, GENERIC_RUNTIME_ERROR_MESSAGE, getRuntimeDisplayName, NON_RETRYABLE_SPAWN_FAILURE_REASONS } from "@botiverse/raft-shared";
+import { staticModelLabel } from "./agentModelName";
+import type { AgentActivity, AgentActivityDetailKind, AgentRuntimeErrorState, Readiness, RuntimeErrorCode, CredentialHoldActivityDiagnostic, CredentialHoldReason, DeliveryHoldActivityDiagnostic, ProviderLimitWindow, SpawnFailureActivityDiagnostic, SpawnFailureReason } from "@botiverse/raft-shared";
 import { createIntl, createIntlCache } from "react-intl";
 import type { Presence } from "@botiverse/raft-ui";
 import type { IntlShape } from "react-intl";
@@ -10,6 +11,7 @@ import { calendarDayKey, formatClock, formatShortDateTime } from "./timeFormatti
 import type { TimeFormatOptions } from "./timeFormatting";
 import type { AgentBlockedState } from "./agentBlockedState";
 import { classifyRuntimeErrorCode, RUNTIME_ERROR_CODE_MESSAGE_ID } from "./classifyRuntimeError";
+import { formatReadiness, readinessBody } from "./readinessCopy";
 
 export type ActivityMessageValues = Record<string, string | number>;
 
@@ -58,17 +60,20 @@ const enActivityIntl = createIntl(
 /**
  * The Raft Design System presence light an agent activity shows (raft-ui
  * `Presence`, drawn by raft-ui `Status presence`): thinking and working are
- * busy yellow, error orange, online lime, offline stone.
+ * busy yellow, error orange, online lime, offline stone. Online while any of
+ * its Workers is working (`runningWorkers`, from the display state, which
+ * leaves it out while deliveries are held) is busy too: it is not free for
+ * new work. Error and offline always show as themselves.
  *
  * Static: an ambient state never loops (task #136). An infinite pulse kept
  * the compositor producing frames at display refresh rate for as long as any
  * agent worked — measured 144 fps / 80% GPU with a modal open vs 2 fps / 3%
  * with the dots paused. Busy yellow alone distinguishes it.
  */
-export function activityPresence(activity: AgentActivity): Presence {
+export function activityPresence(activity: AgentActivity, runningWorkers?: number): Presence {
   switch (activity) {
     case "online":
-      return "online";
+      return runningWorkers !== undefined && runningWorkers > 0 ? "busy" : "online";
     case "thinking":
     case "working":
       return "busy";
@@ -215,6 +220,30 @@ export function formatActivityText(
   );
 }
 
+/**
+ * "Working through a Worker" / "Working through 3 Workers"; another server's
+ * agent (presence only, never the count): "Working through Workers".
+ */
+export function formatRunningWorkersText(
+  formatMessage: IntlShape["formatMessage"],
+  count: number,
+  presenceOnly = false,
+): string {
+  return formatActivityTextDescriptor(formatMessage, runningWorkersTextDescriptor(count, presenceOnly));
+}
+
+/** `formatRunningWorkersText`'s words as a descriptor (a "Working now" row). */
+export function runningWorkersTextDescriptor(count: number, presenceOnly = false): ActivityTextDescriptor {
+  if (presenceOnly) return { primary: { id: "activity.status.workingThroughWorkersPresence" } };
+  if (count === 1) return { primary: { id: "activity.status.workingThroughWorker" } };
+  return { primary: { id: "activity.status.workingThroughWorkers", values: { count } } };
+}
+
+/** `formatRunningWorkersText` in English, for non-React callers (the store's `activityText`). */
+export function getRunningWorkersText(count: number, presenceOnly = false): string {
+  return formatRunningWorkersText(enActivityIntl.formatMessage, count, presenceOnly);
+}
+
 /** Status text for an agent held from running (`AgentDisplayState.blocked`). */
 export function formatAgentBlockedText(
   formatMessage: IntlShape["formatMessage"],
@@ -227,7 +256,92 @@ export function formatAgentBlockedText(
       return String(formatMessage({ id: "agent.status.computerAccessRevoked" }));
     case "computer_offline":
       return String(formatMessage({ id: "agent.status.computerOffline" }));
+    // The action that gets it out (DS: a state a person must act on reads as
+    // the action). Where there is room the surface names the runtime, and a
+    // Computer too old for the replacement reads as its update
+    // (useAgentRuntimeRetired).
+    case "runtime_retired":
+      return String(formatMessage({ id: "agent.status.runtimeRetired.changeRuntime" }));
   }
+}
+
+/**
+ * #triage:#655: why an agent that is not running needs a person, when neither
+ * its activity nor a `blocked` state says so. Every status surface shows it as
+ * the error light and reads `formatAgentAttentionText`, the same title the
+ * agent's status badge shows:
+ *
+ * - `readiness`: the agent list's readiness is `blocked` (someone must act),
+ *   except a Computer offline, which stays the offline light. A `waiting` or
+ *   `advisory` readiness (it clears by itself, or a live session still works)
+ *   does not.
+ * - `start_failure`: its stored failed start (`lastRuntimeError.spawnFailureReason`)
+ *   is one only a person gets out of (`NON_RETRYABLE_SPAWN_FAILURE_REASONS`,
+ *   such as `model_unsupported`). The server serves such an agent offline +
+ *   `runtime_unavailable`, and an offline light read as "it wakes on its next
+ *   message", which it will not.
+ */
+export type AgentAttention =
+  | { kind: "readiness"; readiness: Readiness; runtimeId: string | null }
+  | { kind: "start_failure"; spawnFailure: SpawnFailureActivityDiagnostic };
+
+const PERSON_FIXES_START_FAILURE: ReadonlySet<SpawnFailureReason> = new Set(NON_RETRYABLE_SPAWN_FAILURE_REASONS);
+
+/** The readiness that turns an agent's light to the error light: `blocked`, except a Computer offline. */
+export function readinessAttentionOf(readiness: Readiness | null | undefined): Readiness | null {
+  if (readiness?.state !== "blocked") return null;
+  return readiness.primary?.code === "computer_offline" ? null : readiness;
+}
+
+/**
+ * A stored failed start only a person gets out of, as a spawn-failure carrier
+ * for its copy: the live carrier of the same reason when the activity has one
+ * (it knows the model and the pause), else the stored reason and the agent's model.
+ */
+export function storedStartFailureAttentionOf(
+  lastRuntimeError: Pick<AgentRuntimeErrorState, "spawnFailureReason"> | null | undefined,
+  liveSpawnFailure: SpawnFailureActivityDiagnostic | null | undefined,
+  model: string | null | undefined,
+): SpawnFailureActivityDiagnostic | null {
+  const reason = lastRuntimeError?.spawnFailureReason;
+  if (!reason || !PERSON_FIXES_START_FAILURE.has(reason)) return null;
+  if (liveSpawnFailure?.reason === reason) return liveSpawnFailure;
+  return { reason, ...(model ? { model } : {}), autoRestartPaused: true };
+}
+
+/** The short status word of a failed start a person must fix; the readiness generic title for the rest. */
+const START_FAILURE_SHORT_IDS: Partial<Record<SpawnFailureReason, MessageId>> = {
+  model_unsupported: "agent.status.attention.modelUnavailable",
+  runtime_login_required: "agent.status.runtimeSignIn.short",
+  session_needs_reset: "agent.status.attention.needsRestart",
+};
+
+/**
+ * The words of `AgentAttention` (Kirby, #proj-runtime:#121): `short` for a
+ * status column or word (the readiness's title, as the status badge shows it;
+ * "Model unavailable" for a failed start), `detail` for the tooltip after it
+ * (the readiness's sentence; the failed start's copy).
+ */
+export function formatAgentAttentionParts(
+  formatMessage: IntlShape["formatMessage"],
+  attention: AgentAttention,
+  activityDetail = "",
+): { short: string; detail: string } {
+  if (attention.kind === "readiness") {
+    const copy = formatReadiness(formatMessage, attention.readiness, attention.runtimeId, true);
+    return { short: copy.title, detail: readinessBody(formatMessage, copy) };
+  }
+  const reason = attention.spawnFailure.reason;
+  return {
+    short: String(formatMessage({ id: START_FAILURE_SHORT_IDS[reason] ?? "readiness.generic.title" })),
+    detail: formatSpawnFailureDetail(formatMessage, attention.spawnFailure, activityDetail) ?? activityDetail,
+  };
+}
+
+/** The short word, then the sentence: a tooltip and an accessible name. */
+export function formatAgentAttentionText(formatMessage: IntlShape["formatMessage"], attention: AgentAttention, activityDetail = ""): string {
+  const { short, detail } = formatAgentAttentionParts(formatMessage, attention, activityDetail);
+  return detail ? String(formatMessage({ id: "agent.status.attention.withDetail" }, { title: short, detail })) : short;
 }
 
 /** The display-state fields `formatAgentDisplayStateText` reads. */
@@ -242,8 +356,13 @@ export interface AgentDisplayTextInput {
   lastSeenAt?: string | null;
   blocked?: AgentBlockedState;
   paused?: true;
+  /** #triage:#655: why it needs a person (the error light); its title is the text. */
+  attention?: AgentAttention;
   /** #wg-rbac:#57: the error's code, while the activity is an error. */
   activityErrorCode?: RuntimeErrorCode;
+  /** Its Workers working (AgentDisplayState): an online agent reads "Working through a Worker". */
+  runningWorkers?: number;
+  runningWorkersPresenceOnly?: true;
 }
 
 /**
@@ -258,11 +377,20 @@ export function formatAgentDisplayStateText(
   options: { withDetail?: boolean } = {},
 ): string {
   if (state.blocked) return formatAgentBlockedText(intl.formatMessage, state.blocked);
+  if (state.attention) {
+    return options.withDetail === false
+      ? formatAgentAttentionParts(intl.formatMessage, state.attention, state.activityDetail).short
+      : formatAgentAttentionText(intl.formatMessage, state.attention, state.activityDetail);
+  }
   if (state.likelyOnline) return String(intl.formatMessage({ id: "activity.status.likelyOnline" }));
   if (state.paused) return intl.formatMessage({ id: "assistant.paused.chip" });
   if (state.isExternal && !state.isOnline && state.lastSeenAt) {
     const time = formatRelativeTime(state.lastSeenAt, intl.locale);
     if (time) return String(intl.formatMessage({ id: "activity.status.lastActive" }, { time }));
+  }
+  // Online, its Workers working: say so. Thinking or working itself reads as its own state.
+  if (state.activity === "online" && state.runningWorkers && state.runningWorkers > 0) {
+    return formatRunningWorkersText(intl.formatMessage, state.runningWorkers, state.runningWorkersPresenceOnly === true);
   }
   return options.withDetail === false
     ? formatActivityText(intl.formatMessage, state.activity, "")
@@ -395,6 +523,78 @@ export function credentialInvalidReasonOf(input: {
 }
 
 /**
+ * Whether the daemon holds the agent's deliveries now, so it can't respond
+ * whatever its activity (online, working, ...): the hold every frame of a
+ * current daemon states (`deliveryHold`). An older daemon states none; its
+ * idle `credentialHold` keeps its own path (`credentialInvalidReasonOf`).
+ * None while the agent is offline (that status already says it can't
+ * respond) and once a provider-limit wait's end has passed (a release the
+ * server has not heard of yet must not keep it shown).
+ */
+export function deliveryHoldOf(input: {
+  activity: AgentActivity;
+  deliveryHold?: DeliveryHoldActivityDiagnostic;
+  nowMs?: number;
+}): DeliveryHoldActivityDiagnostic | null {
+  const hold = input.deliveryHold;
+  if (!hold || input.activity === "offline") return null;
+  const nowMs = input.nowMs ?? currentTimeMs();
+  return hold.reason === "provider_limit" && hold.untilMs !== undefined && hold.untilMs <= nowMs ? null : hold;
+}
+
+/**
+ * The words for a provider limit's window. A model's own window (Claude's
+ * per-model windows) is weekly unless the provider named the 5-hour one.
+ */
+function deliveryHoldWindowLabelId(window: ProviderLimitWindow | undefined, ofModel: boolean): MessageId {
+  if (window === "five_hour") return "agent.status.deliveryHold.window.fiveHour";
+  if (window === "overage") return "agent.status.deliveryHold.window.extraUsage";
+  if (!ofModel && window === "seven_day_opus") return "agent.status.deliveryHold.window.weeklyOpus";
+  if (!ofModel && window === "seven_day_sonnet") return "agent.status.deliveryHold.window.weeklySonnet";
+  return "agent.status.deliveryHold.window.weekly";
+}
+
+/**
+ * "Can't respond: <reason>" for `deliveryHoldOf`'s hold, naming the agent's
+ * runtime (and model, for a plan without it) and, for a provider limit, when
+ * the wait ends; for a limit the daemon scoped (#proj-runtime:#106), the
+ * model whose own window is used up, the window and the reported reset
+ * ("Claude Fable weekly limit, resets 19:00"). No account, error text or credential: every member sees it.
+ */
+export function formatDeliveryHoldText(
+  formatMessage: IntlShape["formatMessage"],
+  hold: DeliveryHoldActivityDiagnostic,
+  agent: { runtime: string; model?: string | null },
+  timeOptions: TimeFormatOptions = {},
+): string {
+  const runtime = getRuntimeDisplayName(agent.runtime);
+  let reason: string;
+  if (hold.reason === "credential_invalid") {
+    reason = hold.detail === "user_model_access" || hold.detail === "billing"
+      ? formatCredentialInvalidText(formatMessage, hold.detail, agent)
+      : hold.detail === "user_reauth"
+        ? String(formatMessage({ id: "agent.status.deliveryHold.signIn" }, { runtime }))
+        : String(formatMessage({ id: "agent.status.deliveryHold.credential" }, { runtime }));
+  } else if (hold.detail !== "transient_rate_limit" && (hold.model || hold.window)) {
+    // #proj-runtime:#106: the model whose own window is used up, the window, and when it resets.
+    const subject = hold.model ? `${runtime} ${hold.model}` : runtime;
+    const window = String(formatMessage({ id: deliveryHoldWindowLabelId(hold.window, Boolean(hold.model)) }));
+    // The reported reset; once it passed (jitter, clock skew) while the wait runs, the wait's end.
+    const resets = formatPauseRetryTime(hold.resetsAtMs, timeOptions) ?? formatPauseRetryTime(hold.untilMs, timeOptions);
+    reason = resets
+      ? String(formatMessage({ id: "agent.status.deliveryHold.windowLimitResets" }, { subject, window, time: resets }))
+      : String(formatMessage({ id: "agent.status.deliveryHold.windowLimit" }, { subject, window }));
+  } else {
+    const until = formatPauseRetryTime(hold.untilMs, timeOptions);
+    const id = hold.detail === "transient_rate_limit"
+      ? (until ? "agent.status.deliveryHold.rateLimitUntil" : "agent.status.deliveryHold.rateLimit")
+      : (until ? "agent.status.deliveryHold.usageLimitUntil" : "agent.status.deliveryHold.usageLimit");
+    reason = String(formatMessage({ id }, { runtime, time: until ?? "" }));
+  }
+  return String(formatMessage({ id: "agent.status.cantRespond" }, { reason }));
+}
+
+/**
  * Whether the agent panel's runtime error banner shows the stored error
  * (`lastRuntimeError`; an `error` activity is shown regardless). A failed
  * start (`spawnFailureReason`) already has its presentation, the status
@@ -467,6 +667,8 @@ export function agentNeedsManualRestart(input: {
   activity: AgentActivity;
   activityDetailKind: AgentActivityDetailKind;
   credentialReason?: CredentialHoldReason | null;
+  /** Active delivery hold reported by the daemon (#proj-runtime:#125). */
+  deliveryHold?: Pick<DeliveryHoldActivityDiagnostic, "reason" | "detail"> | null;
   spawnFailureReason?: SpawnFailureReason;
   /** The server paused automatic restarts after this failed start (`SpawnFailureActivityDiagnostic.autoRestartPaused`). */
   spawnFailurePaused?: boolean;
@@ -478,8 +680,19 @@ export function agentNeedsManualRestart(input: {
 }): boolean {
   if (input.isExternal || input.blocked || input.likelyOnline) return false;
   if (input.credentialReason) return true;
-  if (input.activity === "error") return input.runtimeErrorClass !== "RateLimitError";
-  if (!MANUAL_START_DETAIL_KINDS.has(input.activityDetailKind)) return false;
+  // #proj-runtime:#125: a quota hold can wait hours or days until the original
+  // reset time (e.g. before a person claims a banked reset or upgrades their
+  // plan). Offer Retry (same reset(mode:"restart") -> explicit_stop path) so an
+  // authorized person can release the hold early; keep short automatic
+  // transient_rate_limit backoffs out of Retry.
+  if (input.deliveryHold?.reason === "provider_limit" && input.deliveryHold.detail === "quota_exhausted") {
+    return true;
+  }
+  // A failed start a person must fix shows the error light (#triage:#655)
+  // but keeps its detail kind: its start-failure rules below still decide.
+  if (!MANUAL_START_DETAIL_KINDS.has(input.activityDetailKind)) {
+    return input.activity === "error" && input.runtimeErrorClass !== "RateLimitError";
+  }
   if (!input.spawnFailureReason) return true;
   // The other failure reasons (runtime missing, bad config, ...): a restart is
   // still the last step once the cause is fixed, so Retry stays for them.
@@ -527,10 +740,26 @@ export function formatCredentialInvalidText(
     case "user_model_access": {
       const model = agent.model?.trim();
       return model
-        ? String(formatMessage({ id: "agent.status.credentialInvalid.planModel" }, { model: getModelLabel(agent.runtime, model) }))
+        ? String(formatMessage({ id: "agent.status.credentialInvalid.planModel" }, { model: staticModelLabel(agent.runtime, model) }))
         : String(formatMessage({ id: "agent.status.credentialInvalid.planDefaultModel" }));
     }
     case "billing":
       return String(formatMessage({ id: "agent.status.credentialInvalid.billing" }));
   }
+}
+
+/**
+ * Busy only through its Workers (Kirby): the busy light (`activityPresence`)
+ * while the agent itself is not thinking or working. Pass a display state, so
+ * its exclusions (error, offline, holds, paused, external) apply. Wherever
+ * working agents are named or counted, such an agent counts too, except a
+ * channel's "working here" (a Worker's channel is not known).
+ */
+export function isBusyThroughWorkers(state: { activity: AgentActivity; runningWorkers?: number }): boolean {
+  return state.activity !== "thinking" && state.activity !== "working" && activityPresence(state.activity, state.runningWorkers) === "busy";
+}
+
+/** The activity whose short word the members table's Status column (and the sidebar row) says: an agent working through its Workers says "Working" (Kirby); the full sentence is the title. */
+export function membersStatusWordActivity(state: { activity: AgentActivity; runningWorkers?: number }): AgentActivity {
+  return isBusyThroughWorkers(state) ? "working" : state.activity;
 }

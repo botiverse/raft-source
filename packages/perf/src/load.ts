@@ -23,6 +23,7 @@ import { parseArgs } from "node:util";
 import { redactedApiRouteShape } from "./apiReplay";
 import { cliArgs } from "./args";
 import { BrowserError, openBrowser, planBrowser } from "./browser";
+import { withCdpTimeouts } from "./cdp";
 import {
   type BrowserDeviceProbe,
   buildCohort,
@@ -35,6 +36,7 @@ import {
 } from "./cohort";
 import { hostBenchmarkMedian, hostExtra } from "./hostHealth";
 import { type TimeLedger, timeLedger } from "./ledger";
+import { type LoafSummary, type RawLoafEntry, loafObserverInitScript, mergeLoafSummaries, summarizeLoaf } from "./loaf";
 import type { PageRunRow } from "./pageRuns";
 import {
   type ResolvedProjectAuth,
@@ -44,7 +46,15 @@ import {
   scrubAuthSecrets,
   selectRun,
 } from "./project";
-import { vitalsInitScript } from "./vitals";
+import {
+  type SoftNavVitals,
+  type VitalsAttributionSummary,
+  normalizeSoftNavVitals,
+  normalizeVitalsAttribution,
+  summarizeLcpAttribution,
+  vitalsCollectorHook,
+  vitalsInitScript,
+} from "./vitals";
 
 const HELP = `raft-perf load — time to a page's own content, for any product (public or signed-in)
 
@@ -57,6 +67,8 @@ Options:
                             repeat  the second load in one context: HTTP cache and local data kept
   --net <n>               fast | slow (slow: 150 ms RTT, 200 KB/s down, 4x CPU)
   --runs <n>              loads per page (default 5)
+  --origin <url>          override the environment's origin URL (e.g. a preview deploy)
+  --api <url>             override the API origin used by raft-login auth (default: --origin / env origin)
   --storage-state <file>  Playwright storageState JSON file for signed-in pages (overrides project auth env)
   --unauthenticated       skip project auth even when configured (measures logged-out behavior)
   --out <file>            also write the JSON here
@@ -98,9 +110,17 @@ export interface LoadResult {
   readyMs: number | null;
   shellToReadyMs: number | null;
   ttfbMs: number | null;
+  /** Browser first-paint entry (ms from navigation start); catches zero-rAF paint stalls. */
+  fpMs: number | null;
   fcpMs: number | null;
   lcpMs: number | null;
   cls: number | null;
+  /** First requestAnimationFrame callback timestamp (ms from navigation start). */
+  firstRafMs: number | null;
+  /** Largest gap between navigation start / consecutive rAF callbacks before `ready` (ms). */
+  maxRafGapMs: number | null;
+  /** Number of requestAnimationFrame ticks observed before `ready`. */
+  rafCountBeforeReady: number | null;
   /** Compressed bytes that finished downloading before ready, by kind. */
   jsBytes: number | null;
   cssBytes: number | null;
@@ -110,6 +130,12 @@ export interface LoadResult {
   scriptRequests: number | null;
   /** Main-thread long tasks that started before ready, ms. */
   longtaskMs: number | null;
+  /** Chrome Long Animation Frame (LoAF) script attribution before ready, when supported. */
+  loaf: LoafSummary | null;
+  /** web-vitals v6 attribution breakdown (LCP sub-parts/target, CLS shift target, FCP/TTFB). */
+  vitalsAttribution: VitalsAttributionSummary | null;
+  /** SPA soft navigations reported by web-vitals v6 during the load, if any. */
+  softNavs: SoftNavVitals[];
   /** Where the time to ready went (src/ledger.ts); null when the load never became ready. */
   ledger: TimeLedger | null;
   /** Compressed bytes, total requests, and network script count of the whole load. */
@@ -143,6 +169,8 @@ async function main(): Promise<number> {
       state: { type: "string", default: "cold" },
       net: { type: "string", default: "fast" },
       runs: { type: "string", default: "5" },
+      origin: { type: "string" },
+      api: { type: "string" },
       "storage-state": { type: "string" },
       unauthenticated: { type: "boolean", default: false },
       out: { type: "string" },
@@ -179,7 +207,9 @@ async function main(): Promise<number> {
   } catch (error) {
     return fail((error as Error).message);
   }
-  const { env, pages } = selected;
+  const { env: selectedEnv, pages } = selected;
+  const envOrigin = args.origin ? new URL(args.origin).origin : selectedEnv.origin;
+  const env = { ...selectedEnv, origin: envOrigin };
   const anyPageNeedsAuth = pages.some((p) => p.auth !== false);
   let resolvedAuth: ResolvedProjectAuth;
   try {
@@ -190,17 +220,51 @@ async function main(): Promise<number> {
   } catch (error) {
     return fail((error as Error).message);
   }
-  activeSecretsToScrub = resolvedAuth.secretsToScrub;
+  activeSecretsToScrub = [...resolvedAuth.secretsToScrub];
+  let inlineStorageState: {
+    cookies: [];
+    origins: Array<{ origin: string; localStorage: Array<{ name: string; value: string }> }>;
+  } | null = null;
+  if (resolvedAuth.raftLogin) {
+    const loginApiOrigin = args.api ? new URL(args.api).origin : args.origin ? envOrigin : resolvedAuth.raftLogin.apiOrigin;
+    const loginRes = await fetch(`${loginApiOrigin}/api/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: resolvedAuth.raftLogin.email, password: resolvedAuth.raftLogin.password }),
+    });
+    if (!loginRes.ok) {
+      return fail(`raft-login at ${loginApiOrigin}/api/auth/login failed with HTTP ${loginRes.status}`);
+    }
+    const session = (await loginRes.json()) as { accessToken?: string; refreshToken?: string };
+    if (!session.accessToken || !session.refreshToken) {
+      return fail(`raft-login at ${loginApiOrigin}/api/auth/login returned no accessToken/refreshToken`);
+    }
+    activeSecretsToScrub.push(session.accessToken, session.refreshToken);
+    inlineStorageState = {
+      cookies: [],
+      origins: [
+        {
+          origin: env.origin,
+          localStorage: [
+            { name: "slock_access_token", value: session.accessToken },
+            { name: "slock_refresh_token", value: session.refreshToken },
+          ],
+        },
+      ],
+    };
+  }
   const targetOriginHost = new URL(env.origin).host;
 
-  const hook = `;(() => {
-    const v = (window.__perfVitals = {});
-    const keep = (name) => (m) => { v[name] = m.value; };
-    const all = { reportAllChanges: true };
-    webVitals.onLCP(keep("lcp"), all); webVitals.onCLS(keep("cls"), all); webVitals.onFCP(keep("fcp"), all); webVitals.onTTFB(keep("ttfb"), all);
+  const hook = `${vitalsCollectorHook({ includeInp: false, reportSoftNavs: true })}
+;(() => {
     window.__perfLongTasks = [];
-    new PerformanceObserver((l) => { for (const e of l.getEntries()) window.__perfLongTasks.push({ start: e.startTime, duration: e.duration }); }).observe({ type: "longtask", buffered: true });
-  })();`;
+    try {
+      new PerformanceObserver((l) => { for (const e of l.getEntries()) window.__perfLongTasks.push({ start: e.startTime, duration: e.duration }); }).observe({ type: "longtask", buffered: true });
+    } catch {
+      /* browser without longtask observer */
+    }
+  })();
+${loafObserverInitScript()}`;
   let vitalsScript: string;
   try {
     vitalsScript = vitalsInitScript(hook);
@@ -216,13 +280,27 @@ async function main(): Promise<number> {
     const w = window as unknown as {
       __perfShellAt: number | null;
       __perfReadyAt: number | null;
+      __perfFirstRafAt: number | null;
+      __perfMaxRafGapMs: number | null;
+      __perfRafCount: number;
       __perfSelectorError: { which: "shell" | "ready"; message: string } | null;
     };
     w.__perfShellAt = null;
     w.__perfReadyAt = null;
+    w.__perfFirstRafAt = null;
+    w.__perfMaxRafGapMs = null;
+    w.__perfRafCount = 0;
     w.__perfSelectorError = null;
     let shellPending = false;
     let readyPending = false;
+    let lastRafAt = 0;
+
+    const recordRaf = (ts: number) => {
+      if (w.__perfFirstRafAt == null) w.__perfFirstRafAt = ts;
+      const gap = Math.max(0, ts - lastRafAt);
+      if (w.__perfMaxRafGapMs == null || gap > w.__perfMaxRafGapMs) w.__perfMaxRafGapMs = gap;
+      lastRafAt = ts;
+    };
 
     const isVisible = (selector: string, hasText: boolean, which: "shell" | "ready"): boolean => {
       let el: Element | null;
@@ -242,7 +320,11 @@ async function main(): Promise<number> {
       );
     };
 
-    const tick = () => {
+    const tick = (nowTs: number) => {
+      if (w.__perfReadyAt == null) {
+        recordRaf(nowTs);
+        w.__perfRafCount += 1;
+      }
       if (w.__perfSelectorError) return;
       if (spec.shell && w.__perfShellAt == null && !shellPending) {
         if (isVisible(spec.shell.selector, spec.shell.hasText, "shell")) {
@@ -257,6 +339,7 @@ async function main(): Promise<number> {
         if (isVisible(spec.ready.selector, spec.ready.hasText, "ready")) {
           readyPending = true;
           requestAnimationFrame((t) => {
+            recordRaf(t);
             w.__perfReadyAt = t;
           });
         }
@@ -285,7 +368,11 @@ async function main(): Promise<number> {
         const context = await browser.newContext({
           viewport: { width: 1440, height: 900 },
           serviceWorkers: "block",
-          ...(pageUsesAuth && resolvedAuth.storageStatePath ? { storageState: resolvedAuth.storageStatePath } : {}),
+          ...(pageUsesAuth && inlineStorageState
+            ? { storageState: inlineStorageState }
+            : pageUsesAuth && resolvedAuth.storageStatePath
+              ? { storageState: resolvedAuth.storageStatePath }
+              : {}),
         });
         if (pageUsesAuth && resolvedAuth.cookies.length > 0) {
           await context.addCookies(resolvedAuth.cookies);
@@ -299,7 +386,7 @@ async function main(): Promise<number> {
                 shell: page.shell ? { selector: page.shell.selector, hasText: page.shell.hasText !== false } : null,
                 ready: { selector: page.ready.selector, hasText: page.ready.hasText !== false },
               });
-              const cdp = await context.newCDPSession(tab);
+              const cdp = withCdpTimeouts(await context.newCDPSession(tab));
               await cdp.send("Network.enable");
               if (net === "slow") {
                 await cdp.send("Network.emulateNetworkConditions", {
@@ -449,8 +536,15 @@ async function main(): Promise<number> {
                 const w = window as unknown as {
                   __perfShellAt: number | null;
                   __perfReadyAt: number | null;
+                  __perfFirstRafAt: number | null;
+                  __perfMaxRafGapMs: number | null;
+                  __perfRafCount: number;
                   __perfVitals?: Record<string, number>;
+                  __perfVitalsAttribution?: unknown;
+                  __perfSoftNavs?: unknown;
                   __perfLongTasks?: { start: number; duration: number }[];
+                  __perfLoafEntries?: RawLoafEntry[];
+                  __perfLoafSupported?: boolean;
                 };
                 let commit: string | null = null;
                 try {
@@ -458,14 +552,23 @@ async function main(): Promise<number> {
                 } catch {
                   /* a page without a release identity */
                 }
+                const fp = performance.getEntriesByName("first-paint")[0]?.startTime ?? null;
                 const fcp = (w.__perfVitals ?? {}).fcp;
                 const shell = w.__perfShellAt == null ? null : Math.max(w.__perfShellAt, fcp ?? 0);
                 const ready = w.__perfReadyAt == null ? null : Math.max(w.__perfReadyAt, fcp ?? 0);
                 return {
                   shell,
                   ready,
+                  fp,
+                  firstRafAt: w.__perfFirstRafAt,
+                  maxRafGapMs: w.__perfMaxRafGapMs,
+                  rafCountBeforeReady: w.__perfRafCount,
                   vitals: w.__perfVitals ?? {},
+                  vitalsAttribution: w.__perfVitalsAttribution ?? null,
+                  softNavs: w.__perfSoftNavs ?? null,
                   longTasks: w.__perfLongTasks ?? [],
+                  loafEntries: w.__perfLoafEntries ?? [],
+                  loafSupported: Boolean(w.__perfLoafSupported),
                   longtaskMs: (w.__perfLongTasks ?? [])
                     .filter((t) => ready == null || t.start < ready)
                     .reduce((a, t) => a + t.duration, 0),
@@ -519,9 +622,13 @@ async function main(): Promise<number> {
                   readyMs: null,
                   shellToReadyMs: null,
                   ttfbMs: null,
+                  fpMs: null,
                   fcpMs: null,
                   lcpMs: null,
                   cls: null,
+                  firstRafMs: null,
+                  maxRafGapMs: null,
+                  rafCountBeforeReady: null,
                   commitSha: read.commit,
                   jsBytes: null,
                   cssBytes: null,
@@ -529,17 +636,28 @@ async function main(): Promise<number> {
                   requests: null,
                   scriptRequests: null,
                   longtaskMs: null,
+                  loaf: null,
+                  vitalsAttribution: null,
+                  softNavs: [],
                   ledger: null,
                   ...whole,
                 };
               }
 
+              const vitalsAttribution = normalizeVitalsAttribution(read.vitalsAttribution);
+              const softNavs = normalizeSoftNavVitals(read.softNavs);
               const vitalsOnly = {
                 ttfbMs: net === "slow" ? null : ms(read.vitals.ttfb),
+                fpMs: ms(read.fp),
                 fcpMs: ms(read.vitals.fcp),
                 lcpMs: ms(read.vitals.lcp),
                 cls: read.vitals.cls == null ? null : Math.round(read.vitals.cls * 10000) / 10000,
+                firstRafMs: ms(read.firstRafAt),
+                maxRafGapMs: ms(read.maxRafGapMs),
+                rafCountBeforeReady: read.rafCountBeforeReady,
                 commitSha: read.commit,
+                vitalsAttribution,
+                softNavs,
               };
               const shellMs = ms(read.shell);
               if (read.ready == null) {
@@ -554,12 +672,14 @@ async function main(): Promise<number> {
                   requests: null,
                   scriptRequests: null,
                   longtaskMs: null,
+                  loaf: null,
                   ledger: null,
                   ...whole,
                 };
               }
               const before = finished.filter((f) => navStart == null || (f.at - navStart) * 1000 <= read.ready!);
               const sum = (kind?: string) => before.filter((f) => !kind || f.kind === kind).reduce((a, f) => a + f.bytes, 0);
+              const loaf = read.loafSupported ? summarizeLoaf(read.loafEntries, { startMs: 0, endMs: read.ready }) : null;
               const ledger = timeLedger(
                 read.ready,
                 [...reqs.values()].map((t) => ({
@@ -575,15 +695,22 @@ async function main(): Promise<number> {
                 readyMs: readyRounded,
                 shellToReadyMs: shellMs != null ? Math.max(0, readyRounded - shellMs) : null,
                 ttfbMs: vitalsOnly.ttfbMs,
+                fpMs: vitalsOnly.fpMs,
                 fcpMs: ms(read.vitals.fcp),
                 lcpMs: ms(read.vitals.lcp),
                 cls: vitalsOnly.cls,
+                firstRafMs: vitalsOnly.firstRafMs,
+                maxRafGapMs: vitalsOnly.maxRafGapMs,
+                rafCountBeforeReady: vitalsOnly.rafCountBeforeReady,
                 jsBytes: sum("Script"),
                 cssBytes: sum("Stylesheet"),
                 totalBytes: sum(),
                 requests: before.length,
                 scriptRequests: before.filter((f) => f.kind === "Script" && !f.fromCache).length,
                 longtaskMs: Math.round(read.longtaskMs),
+                loaf,
+                vitalsAttribution,
+                softNavs,
                 commitSha: read.commit,
                 ledger,
                 ...whole,
@@ -647,9 +774,13 @@ async function main(): Promise<number> {
         ready_ms: median(loads.map((r) => r.readyMs)),
         shell_to_ready_ms: median(loads.map((r) => r.shellToReadyMs)),
         ttfb_ms: median(loads.map((r) => r.ttfbMs)),
+        fp_ms: median(loads.map((r) => r.fpMs)),
         fcp_ms: median(loads.map((r) => r.fcpMs)),
         lcp_ms: median(loads.map((r) => r.lcpMs)),
         cls: median(loads.map((r) => r.cls)),
+        first_raf_ms: median(loads.map((r) => r.firstRafMs)),
+        max_raf_gap_ms: median(loads.map((r) => r.maxRafGapMs)),
+        raf_count_before_ready: intOrNull(median(loads.map((r) => r.rafCountBeforeReady))),
         js_bytes: median(loads.map((r) => r.jsBytes)),
         css_bytes: median(loads.map((r) => r.cssBytes)),
         total_bytes: median(loads.map((r) => r.totalBytes)),
@@ -664,6 +795,9 @@ async function main(): Promise<number> {
         load_request_count: intOrNull(median(loads.map((r) => r.loadRequests))),
         load_script_request_count: intOrNull(median(loads.map((r) => r.loadScriptRequests))),
         server_timing_ms: median(loads.map((r) => r.serverTimingMs)),
+        lcp_attribution: summarizeLcpAttribution(loads.map((r) => r.vitalsAttribution)),
+        loaf: mergeLoafSummaries(loads.map((r) => r.loaf)),
+        soft_nav_count: loads.reduce((a, r) => a + r.softNavs.length, 0),
         api_requests: summarizeApiCalls(loads),
       },
     ]),
@@ -739,12 +873,25 @@ async function main(): Promise<number> {
           ...(r.shellMs != null ? { shell_ms: r.shellMs } : {}),
           ready_ms: r.readyMs,
           ...(r.shellToReadyMs != null ? { shell_to_ready_ms: r.shellToReadyMs } : {}),
+          ...(r.fpMs != null ? { fp_ms: r.fpMs } : {}),
+          ...(r.firstRafMs != null ? { first_raf_ms: r.firstRafMs } : {}),
+          ...(r.maxRafGapMs != null ? { max_raf_gap_ms: r.maxRafGapMs } : {}),
+          ...(r.rafCountBeforeReady != null ? { raf_count_before_ready: r.rafCountBeforeReady } : {}),
           js_bytes: r.jsBytes,
           css_bytes: r.cssBytes,
           total_bytes: r.totalBytes,
           request_count: r.requests,
           ...(r.scriptRequests != null ? { script_request_count: r.scriptRequests } : {}),
           longtask_ms: r.longtaskMs,
+          ...(r.loaf
+            ? {
+                loaf_count: r.loaf.count,
+                loaf_total_ms: r.loaf.totalMs,
+                loaf_blocking_ms: r.loaf.blockingMs,
+                loaf_max_ms: r.loaf.maxMs,
+                loaf_forced_layout_ms: r.loaf.forcedStyleAndLayoutMs,
+              }
+            : {}),
           ledger_main_thread_ms: r.ledger?.mainThreadMs ?? null,
           ledger_download_ms: r.ledger?.downloadMs ?? null,
           ledger_network_wait_ms: r.ledger?.networkWaitMs ?? null,
@@ -767,8 +914,13 @@ async function main(): Promise<number> {
   for (const [name, s] of Object.entries(summary)) {
     const shellPart = s.shell_ms != null ? `shell ${s.shell_ms} -> ` : "";
     const scriptsPart = s.load_script_request_count != null ? ` (${s.load_script_request_count} scripts)` : "";
+    const topLoaf = s.loaf?.topScripts[0];
+    const loafPart =
+      s.loaf && s.loaf.count != null && s.loaf.count > 0
+        ? `; loaf ${s.loaf.blockingMs} ms blocking${topLoaf ? ` (top: ${topLoaf.script} ${topLoaf.medianTotalMs} ms)` : ""}`
+        : "";
     process.stderr.write(
-      `raft-perf load ${config.project}/${args.env}/${name} ${state}/${net}: ${shellPart}ready ${s.ready_ms} ms (ttfb ${s.ttfb_ms}, fcp ${s.fcp_ms}, lcp ${s.lcp_ms}), ${s.request_count} requests${scriptsPart}, ${Math.round((s.total_bytes ?? 0) / 1024)} KB before ready; time: main thread ${s.ledger_main_thread_ms}, download ${s.ledger_download_ms}, network wait ${s.ledger_network_wait_ms}, unexplained ${s.ledger_unexplained_ms} ms\n`,
+      `raft-perf load ${config.project}/${args.env}/${name} ${state}/${net}: ${shellPart}ready ${s.ready_ms} ms (ttfb ${s.ttfb_ms}, fp ${s.fp_ms}, fcp ${s.fcp_ms}, lcp ${s.lcp_ms}, firstRaf ${s.first_raf_ms}, maxRafGap ${s.max_raf_gap_ms}), ${s.request_count} requests${scriptsPart}, ${Math.round((s.total_bytes ?? 0) / 1024)} KB before ready; time: main thread ${s.ledger_main_thread_ms}, download ${s.ledger_download_ms}, network wait ${s.ledger_network_wait_ms}, unexplained ${s.ledger_unexplained_ms} ms${loafPart}\n`,
     );
   }
   if (warnings.length) process.stderr.write(warnings.map((w) => `warning: ${scrubAuthSecrets(w, activeSecretsToScrub)}\n`).join(""));

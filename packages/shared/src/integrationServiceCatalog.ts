@@ -5,7 +5,7 @@
 // productEvents.ts (that file imports nothing); this file adds the aliases.
 // Owner of what is on the list: the Apps side (AppFather).
 
-import { REQUESTED_SERVICE_KEYS, type RequestedServiceKey } from "./productEvents";
+import { REQUESTED_SERVICE_KEYS, type RequestedServiceKey } from "./productEventConstants";
 
 /**
  * Other names for each service, in any case and with any punctuation (they

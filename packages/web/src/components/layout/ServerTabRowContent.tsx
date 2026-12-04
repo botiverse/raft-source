@@ -2,7 +2,7 @@ import { memo } from "react";
 import { Check } from "lucide-react";
 import {
   MobileNavServerPopoverRowBody,
-  MobileNavServerPopoverRowDescription,
+  MobileNavServerPopoverRowSubtitle,
   MobileNavServerPopoverRowLabel,
 } from "@botiverse/raft-ui/wip";
 import type { Server } from "../../store/serverStore";
@@ -27,7 +27,7 @@ export const ServerTabRowContent = memo(function ServerTabRowContent({ server, i
       <AvatarSlot context="compact-list" type="server" serverAvatarUrl={server.avatarUrl} serverInitial={(server.name ?? "").trim().charAt(0).toUpperCase() || "S"} />
       <MobileNavServerPopoverRowBody>
         <MobileNavServerPopoverRowLabel>{server.name}</MobileNavServerPopoverRowLabel>
-        <MobileNavServerPopoverRowDescription>/{server.slug}</MobileNavServerPopoverRowDescription>
+        <MobileNavServerPopoverRowSubtitle>/{server.slug}</MobileNavServerPopoverRowSubtitle>
       </MobileNavServerPopoverRowBody>
       {isCurrent ? <Check aria-hidden="true" /> : null}
       <ServerRowUnread summary={unreadSummary} isCurrent={isCurrent} />

@@ -96,3 +96,66 @@ test("without a trace identity key the launch and context hashes are absent, not
   assert.equal("context_id_hash" in events[0]!.attrs, false);
   assert.deepEqual(launchIdHashAttrs("launch-1"), {});
 });
+
+test("a hold's outcome rides on the same event as counts and booleans; other returns carry none", () => {
+  const { tracer, events } = capture();
+  recordAgentContextReturned({
+    source: "hold",
+    agentId: "a",
+    channelId: "c",
+    seqs: [10, 11, 12],
+    heldOutcome: { cutPreviewUnseen: true, rowsCut: 1, readAdvanced: false, readAdvanceSkipped: true, rowsWholeLeftUnread: 2, rowsAdvancedPartial: 1, rowsWholeAfterFirstProblem: 1, attestedRowsHeldBack: 3 },
+  }, tracer);
+  recordAgentContextReturned({ source: "history", agentId: "a", channelId: "c", seqs: [10] }, tracer);
+  const [hold, history] = events.map((event) => event.attrs);
+  assert.equal(hold!.cut_preview_unseen, true);
+  assert.equal(hold!.rows_cut, 1);
+  assert.equal(hold!.read_advanced, false);
+  assert.equal(hold!.read_advance_skipped, true);
+  assert.equal(hold!.rows_whole_left_unread, 2);
+  assert.equal(hold!.rows_advanced_partial, 1);
+  assert.equal(hold!.rows_whole_after_first_problem, 1);
+  assert.equal(hold!.attested_rows_held_back, 3);
+  for (const key of ["cut_preview_unseen", "rows_cut", "read_advanced", "read_advance_skipped", "rows_whole_left_unread", "rows_advanced_partial", "rows_whole_after_first_problem", "attested_rows_held_back"]) {
+    assert.equal(key in history!, false, `${key} only on a hold or attach`);
+  }
+});
+
+test("a hold records the boundary it counted from and the count it told the agent", () => {
+  const { tracer, events } = capture();
+  recordAgentContextReturned({
+    source: "hold",
+    agentId: "a",
+    channelId: "c",
+    seqs: [10, 11, 12],
+    heldOutcome: {
+      cutPreviewUnseen: true,
+      rowsCut: 2,
+      readAdvanced: false,
+      readAdvanceSkipped: true,
+      rowsWholeLeftUnread: 1,
+      rowsAdvancedPartial: 0,
+      rowsWholeAfterFirstProblem: 1,
+      attestedRowsHeldBack: 1,
+      boundarySeq: 7,
+      boundarySource: "client_seen_exact",
+      seenExactCount: 1,
+      holdCount: 140,
+    },
+  }, tracer);
+  recordAgentContextReturned({
+    source: "attach",
+    agentId: "a",
+    channelId: "c",
+    seqs: [10],
+    heldOutcome: { cutPreviewUnseen: false, rowsCut: 0, readAdvanced: true, readAdvanceSkipped: false, rowsWholeLeftUnread: 0, rowsAdvancedPartial: 0, rowsWholeAfterFirstProblem: 0, attestedRowsHeldBack: 0 },
+  }, tracer);
+  const [hold, attach] = events.map((event) => event.attrs);
+  assert.equal(hold!.boundary_seq, 7);
+  assert.equal(hold!.boundary_source, "client_seen_exact");
+  assert.equal(hold!.seen_exact_count, 1);
+  assert.equal(hold!.hold_count, 140);
+  for (const key of ["boundary_seq", "boundary_source", "seen_exact_count", "hold_count"]) {
+    assert.equal(key in attach!, false, `${key} only when the caller supplies it`);
+  }
+});

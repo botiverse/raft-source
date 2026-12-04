@@ -14,12 +14,13 @@ import {
   DialogBody,
   DialogClose,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
   Input,
   Spinner,
+  helperText,
+  DialogDescription,
 } from "@botiverse/raft-ui";
 import FormField from "../components/ui/FormField";
 import { DialogActions, DialogCommit, NarrowDialogContent } from "../components/ui/NarrowDialog";
@@ -152,7 +153,7 @@ export function WeChatConnectDialog({ name, status, onClose }: {
           <>
             <DialogBody className="grid gap-4">
               {blocked
-                ? <Blocked name={name} block={blocked} />
+                ? <Blocked block={blocked} />
                 : <ConnectStepBody name={name} step={step} code={code} onCodeChange={setCode} />}
             </DialogBody>
             <DialogActions as={DialogFooter}>
@@ -174,7 +175,7 @@ export function WeChatConnectDialog({ name, status, onClose }: {
               <DialogTitle>{formatMessage({ id: "agent.detail.editProfile.discardTitle" })}</DialogTitle>
               <DialogClose aria-label={formatMessage({ id: "common.confirm.closeDialog" })} />
             </DialogHeader>
-            <DialogBody>{formatMessage({ id: "agent.detail.editProfile.discardBody" })}</DialogBody>
+            <DialogBody><DialogDescription>{helperText(formatMessage({ id: "agent.detail.editProfile.discardBody" }), { why: "consequence", about: "unsaved changes" })}</DialogDescription></DialogBody>
             <DialogFooter>
               <DialogClose render={<Button variant="ghost" size="lg" />}>
                 {formatMessage({ id: "message.chatPanel.overflow.keepEditing" })}
@@ -278,7 +279,6 @@ function Disclosure({ name }: { name: string }) {
   const { formatMessage } = useIntl();
   return (
     <>
-      <DialogDescription>{formatMessage({ id: "assistant.wechat.intro" }, { name })}</DialogDescription>
       {/* Hand-rolled: raft-ui has no text list. Dialog body text (text-subhead). */}
       <ul className="grid list-disc gap-1 pl-5 text-subhead text-foreground-muted" data-testid="wechat-disclosure">
         <li>{formatMessage({ id: "assistant.wechat.disclosureTencent" })}</li>
@@ -288,7 +288,7 @@ function Disclosure({ name }: { name: string }) {
       <Banner status="warning" size="sm">
         <TriangleAlert />
         <BannerTitle>{formatMessage({ id: "assistant.wechat.privacyTitle" })}</BannerTitle>
-        <BannerDescription>{formatMessage({ id: "assistant.wechat.privacyBody" }, { name })}</BannerDescription>
+        <BannerDescription>{helperText(formatMessage({ id: "assistant.wechat.privacyBody" }, { name }), { why: "audience", about: "WeChat QR code" })}</BannerDescription>
       </Banner>
     </>
   );
@@ -310,7 +310,8 @@ function QrStep({ name, step }: { name: string; step: Extract<WeChatConnectStep,
   }
   return (
     <>
-      <DialogDescription>{formatMessage({ id: "assistant.wechat.scanInstruction" })}</DialogDescription>
+      {/* A step, not an explanation: body text. */}
+      <p className="text-subhead">{formatMessage({ id: "assistant.wechat.scanInstruction" })}</p>
       <WeChatQrCode content={attempt?.qrContent ?? null} label={formatMessage({ id: "assistant.wechat.qrLabel" })} />
       {/* Hand-rolled: a centered live line under the code; raft-ui has no part for it. */}
       <p role="status" className="flex items-center justify-center gap-2 text-center text-footnote text-foreground-muted" data-testid="wechat-qr-status">
@@ -319,7 +320,7 @@ function QrStep({ name, step }: { name: string; step: Extract<WeChatConnectStep,
       </p>
       <Banner status="warning" size="sm">
         <TriangleAlert />
-        <BannerDescription>{formatMessage({ id: "assistant.wechat.privacyReminder" }, { name })}</BannerDescription>
+        <BannerDescription>{helperText(formatMessage({ id: "assistant.wechat.privacyReminder" }, { name }), { why: "audience", about: "WeChat QR code" })}</BannerDescription>
       </Banner>
     </>
   );
@@ -338,7 +339,8 @@ function VerifyCode({ error, code, onCodeChange }: {
     : error === "malformed" ? formatMessage({ id: "assistant.wechat.verifyMalformed" }) : undefined;
   return (
     <>
-      <DialogDescription>{formatMessage({ id: "assistant.wechat.verifyBody" })}</DialogDescription>
+      {/* A step, not an explanation: body text. */}
+      <p className="text-subhead">{formatMessage({ id: "assistant.wechat.verifyBody" })}</p>
       <FormField label={formatMessage({ id: "assistant.wechat.verifyLabel" })} htmlFor={id} error={message}>
         <Input
           id={id}
@@ -364,22 +366,21 @@ function Failed({ reason }: { reason: WeChatConnectFailure }) {
   return (
     <Banner status="warning" size="sm" data-testid="wechat-failed" data-reason={reason}>
       <TriangleAlert />
-      <BannerDescription>{formatMessage({ id: FAILURE_IDS[reason] })}</BannerDescription>
+      <BannerDescription>{helperText(formatMessage({ id: FAILURE_IDS[reason] }), { why: "recovery", about: "WeChat connection" })}</BannerDescription>
     </Banner>
   );
 }
 
 /** No QR code here: where to connect instead, and in the desktop app the address it opens. */
-function Blocked({ name, block }: { name: string; block: Exclude<WeChatConnectBlock, null> }) {
+function Blocked({ block }: { block: Exclude<WeChatConnectBlock, null> }) {
   const { formatMessage } = useIntl();
   const webUrl = useWeChatConnectWebUrl();
   return (
     <>
-      <DialogDescription>{formatMessage({ id: "assistant.wechat.intro" }, { name })}</DialogDescription>
       <Banner status="info" size="sm" data-testid={`wechat-${block}-blocked`}>
         <Info />
         <BannerDescription>
-          {formatMessage({ id: block === "desktop" ? "assistant.wechat.desktopBlocked" : "assistant.wechat.phoneBlocked" })}
+          {helperText(formatMessage({ id: block === "desktop" ? "assistant.wechat.desktopBlocked" : "assistant.wechat.phoneBlocked" }), { why: "recovery", about: "WeChat connection" })}
         </BannerDescription>
       </Banner>
       {block === "desktop" && webUrl ? (

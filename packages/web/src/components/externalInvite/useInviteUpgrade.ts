@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useState } from "react";
 import type { Dispatch, SetStateAction } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
+import { enterOrActivateServer } from "../../host/serverViews";
 import { useServerStore } from "../../store/serverStore";
 import { openUpgradeDialog } from "../../store/upgradeDialogStore";
 import type { ExternalLimitContext } from "../../store/upgradeDialogStore";
@@ -42,10 +43,18 @@ export function useInviteUpgrade({ token, channel, setView }: {
   const upgradeInApp = useCallback((serverId: string | null | undefined, gate: RefusalUpgradeGate = "external_channel_free_limit") => {
     const server = myServers.find((mine) => mine.id === serverId);
     if (!server) return;
-    setCurrent(server);
-    navigate(`/s/${server.slug}`);
-    // The joint free-server cap's dialog for no specific limit names no paywall, so no surface, as before.
-    openUpgradeDialog(gate, gate === "general" ? { serverId: server.id } : { serverId: server.id, surface: "external_invite_page" });
+    const state = useServerStore.getState();
+    enterOrActivateServer({
+      server,
+      servers: state.servers,
+      current: state.current,
+      route: `/s/${server.slug}`,
+      onEnterInPlace: () => {
+        setCurrent(server);
+        openUpgradeDialog(gate, { serverId: server.id, surface: "external_invite_page" });
+      },
+      navigate,
+    });
   }, [myServers, setCurrent, navigate]);
 
   const upgradeRow = useCallback((serverId: string) => {

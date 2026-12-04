@@ -48,7 +48,6 @@ test("the external channel limit's ask names the channel holding the slot, and s
   const named = "Acme's one Free external channel is #launch. Could we upgrade Acme to Pro so we can share more channels outside it?";
   const generic = "Acme's one Free external channel is already in use. Could we upgrade Acme to Pro so we can share more channels outside it?";
   assert.equal(ask({ kind: "slot", channel: "#launch" }), named);
-  assert.equal(ask({ kind: "slot", channel: "#launch", openInvite: true }), named);
   assert.equal(ask(), generic);
   assert.equal(ask({ kind: "slot" }), generic);
   assert.equal(ask({ kind: "connect", channel: "#launch" }), generic, "connecting: no slot of this server's to name");

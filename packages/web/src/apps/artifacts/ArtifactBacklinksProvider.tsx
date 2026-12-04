@@ -2,7 +2,7 @@ import { useCallback, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import type { ArtifactViewerData } from "@botiverse/raft-shared";
 
-import { backlinksCountText, backlinksPlace, backlinksShown, backlinksTotal, namedBacklinkMessages } from "./artifactBacklinksModel";
+import { backlinksCountText, backlinksPlace, backlinksShown, backlinksTotal, countBacklinkDiscussions, namedBacklinkMessages } from "./artifactBacklinksModel";
 import { useShownFile } from "./artifactShownFile";
 import { ArtifactBacklinksContext, useArtifactBacklinks, useBacklinkConversationNames } from "./useArtifactBacklinks";
 import type { ArtifactBacklinksState } from "./useArtifactBacklinks";
@@ -49,8 +49,10 @@ export function ArtifactBacklinksProvider({ data, phone, children }: { data: Art
     block.focus({ preventScroll: true });
   }, [place, id]);
   const value = useMemo<ArtifactBacklinksState | null>(() => {
-    if (!backlinksShown(backlinks, discussions.length)) return null;
-    const { count, capped } = backlinksTotal(backlinks, discussions.length);
+    // Counted by discussion, as listed (a thread once: #proj-workspace:#401).
+    const named = countBacklinkDiscussions(discussions.map(({ message }) => message));
+    if (!backlinksShown(backlinks, named)) return null;
+    const { count, capped } = backlinksTotal(backlinks, named);
     return { backlinks, discussions, countText: backlinksCountText(count, capped), place, phone, open, setOpen, reveal, revealed, setBlock, setStrip, strip };
   }, [backlinks, discussions, place, phone, open, setOpen, reveal, revealed, setBlock, setStrip, strip]);
   return <ArtifactBacklinksContext.Provider value={value}>{children}</ArtifactBacklinksContext.Provider>;

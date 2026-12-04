@@ -22,9 +22,19 @@ import { findStoredChannel } from "../../store/storedChannel";
 export function canWriteTasksInChannel(channel: Channel | undefined): boolean {
   if (!channel) return true;
   if (channel.archivedAt || channel.canPost === false) return false;
-  // Nothing to join first in a DM or a Lounge (the first post joins a Lounge).
+  // Nothing to join in a DM or a Lounge (a person is not a member of a Lounge: `canPost`, above, is its rule).
   if (channel.type === "dm" || channel.loungeAgentId) return true;
   return channel.joined !== false;
+}
+
+/**
+ * Whether a conversation's head offers its Tasks, as the mobile App decides it (channelTaskSurfacesShown): wherever its
+ * tasks can be changed, and in a joined channel that was archived (its tasks stay readable there). Not in a public
+ * channel read without joining it, nor where `canPost` says no. What a phone's head may show beside ⋯
+ * (`mobile_phone_header_action_v0`); the web still lists such a channel's tasks under ⋯.
+ */
+export function headOffersTasks(channel: Channel | undefined): boolean {
+  return canWriteTasksInChannel(channel) || (channel?.joined !== false && Boolean(channel?.archivedAt));
 }
 
 /** `canWriteTasksInChannel` for the stored channel `channelId`, kept current. */

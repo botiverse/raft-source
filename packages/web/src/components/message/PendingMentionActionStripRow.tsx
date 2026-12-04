@@ -4,6 +4,7 @@ import { useIntl } from "react-intl";
 import type { PendingMentionAction } from "../../store/messageStore";
 import { Button } from "@botiverse/raft-ui";
 import type { PendingMentionActionLocalState } from "./PendingMentionActionStrip";
+import { mentionVisibleLabel } from "./mentionLabel";
 import { PendingMentionTargetAvatar } from "./PendingMentionTargetAvatar";
 
 function pendingMentionCanNotify(action: PendingMentionAction): boolean {
@@ -15,18 +16,26 @@ export function pendingMentionCanAdd(action: PendingMentionAction): boolean {
 }
 
 /**
- * Agent Lounge v0: another agent mentioned in a Lounge. It can only read
- * there, so the server offers no Notify and no Add (`availableActions: []`);
- * the row says why instead of "not in this channel".
+ * Agent Lounge v0: someone mentioned in a message posted in a Lounge itself,
+ * a person or an agent alike. Such a message goes only to the Lounge's agent
+ * (a mention in a thread there notifies as anywhere), so the server offers no
+ * Notify and no Add (`availableActions: []`); the row says why instead of
+ * "not in this channel". The reason's name is the wire's, from when only
+ * other agents were left out.
  */
 export const LOUNGE_AGENT_EXCLUDED_REASON = "lounge_agent_excluded";
 
-export function pendingMentionTargetLabel(action: PendingMentionAction): string {
-  const handle = action.targetHandle || action.targetType;
-  if ((action.targetType === "user" || action.targetType === "agent") && handle && !handle.startsWith("@")) {
-    return `@${handle}`;
-  }
-  return handle;
+/**
+ * How a row names its target, in its title and every sentence: as the sent
+ * message shows the mention (mentionVisibleLabel), `@` and the display name.
+ * The server's row carries only the handle written, so the display name is
+ * the one the message's own names give it (`displayName`,
+ * pendingMentionTargetDisplayName); without one, the handle as written.
+ */
+export function pendingMentionTargetLabel(action: PendingMentionAction, displayName?: string | null): string {
+  const written = action.targetHandle || action.targetType;
+  if (action.targetType !== "user" && action.targetType !== "agent") return written;
+  return mentionVisibleLabel(written.replace(/^@/, ""), displayName?.trim());
 }
 
 // A finished step reads as a neutral status chip: sunken fill, no edge, hint ink.
@@ -38,6 +47,8 @@ interface PendingMentionActionStripRowProps {
   isRemoving: boolean;
   executingState: PendingMentionActionLocalState | undefined;
   channelLabel: string;
+  /** The target's display name, where the message's names have one (pendingMentionTargetDisplayName). */
+  targetDisplayName?: string | null;
   onMarkAction: (resolutionId: string, state: PendingMentionActionLocalState) => void;
   onDismissAction: (resolutionId: string) => void;
 }
@@ -48,11 +59,12 @@ export function PendingMentionActionStripRow({
   isRemoving,
   executingState,
   channelLabel,
+  targetDisplayName,
   onMarkAction,
   onDismissAction,
 }: PendingMentionActionStripRowProps) {
   const { formatMessage } = useIntl();
-  const targetLabel = pendingMentionTargetLabel(action);
+  const targetLabel = pendingMentionTargetLabel(action, targetDisplayName);
   const loungeExcluded = action.reason === LOUNGE_AGENT_EXCLUDED_REASON;
   const canNotify = !loungeExcluded && pendingMentionCanNotify(action) && !localState;
   const canAdd = !loungeExcluded && pendingMentionCanAdd(action) && !localState;
@@ -69,7 +81,9 @@ export function PendingMentionActionStripRow({
         { target: targetLabel, channel: channelLabel },
       )
       : formatMessage(
-        { id: "message.pendingMention.notNotified" },
+        // Add with no Notify: a private channel's outsider (private_mention_add_v0),
+        // who cannot read it, so "not notified" would undersell it.
+        { id: pendingMentionCanAdd(action) && !pendingMentionCanNotify(action) ? "message.pendingMention.notInPrivateChannel" : "message.pendingMention.notNotified" },
         { target: targetLabel, channel: channelLabel },
       );
 
@@ -92,10 +106,10 @@ export function PendingMentionActionStripRow({
       <div className="flex w-full min-w-0 items-center gap-2 @xl:w-auto @xl:flex-1">
         <UserX size={14} className="shrink-0 text-foreground-hint" />
         <div className="relative h-5 w-5 shrink-0" aria-hidden="true">
-          <PendingMentionTargetAvatar action={action} />
+          <PendingMentionTargetAvatar action={action} label={targetLabel} />
         </div>
         <div className="min-w-0 flex-1">
-          <div className="truncate text-footnote font-bold text-foreground">{targetLabel}</div>
+          <div className="truncate text-footnote font-bold text-foreground" data-testid="pending-mention-action-target">{targetLabel}</div>
           <div
             className="line-clamp-2 text-caption text-foreground-muted @xl:line-clamp-none @xl:truncate"
             data-testid="pending-mention-action-status"

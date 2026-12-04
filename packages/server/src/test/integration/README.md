@@ -74,15 +74,22 @@ reclaims it for the next case (#triage:#516, step 2): `DISCARD ALL` resets the s
 prepared statements, cursors, LISTEN, advisory locks, SET ROLE), then a check discards the database,
 and the next case restores a fresh one, if the case failed, left a transaction open or aborted, made
 temp tables, moved the catalogs (DDL, roles, comments, its own TRUNCATE) or a sequence no table owns.
-Otherwise the tables the case wrote are truncated with identities restarted, changed seeded tables
-are restored, sequences go back to the template's values, and with `RAFT_TEST_DB_REUSE_CHECK` on (the
-default) a self-check against the template must pass, or the database is discarded (never the case).
+Otherwise, with triggers and FK actions off (`session_replication_role = replica`), the tables the case
+left rows in are emptied with `DELETE` (a `TRUNCATE … CASCADE` would rewrite every table that
+references them, hundreds, mostly empty), seeded tables get their changed rows back, sequences go back
+to the template's values. The database is discarded instead when a table still holds rows
+(`drop.rowsLeft`), a seeded table didn't come back (`drop.seededRestore`), or a table's pages, dead
+rows included (PGlite never vacuums), outgrow what the planner assumes of a fresh one: 10 pages for a
+table never vacuumed or analyzed, else the template's size (`drop.deadPages`; a few hundred rows of
+`users` or `messages` since the file's last restore). A `VACUUM` or `ANALYZE` moves the catalogs. With
+`RAFT_TEST_DB_REUSE_CHECK` on (the default) a self-check against the template's rows, sequences,
+catalogs and table sizes must pass too, or the database is discarded (never the case).
 Kept databases are detached between cases (`isDatabaseInitialized()` is false) and closed with the
 file. Explicit `openTestDatabase` / `openTestApp` calls and a case that closes its own database never
 share one. Counts (`restored` / `reused`, `reusable`, `drop.<reason>`, `discarded.<kind>`,
 `selfCheckFailed`, `probeError`, `probeTimeout`, `closeTimeout`, `writtenTables`, `seededRestored`, `setting.<name>`,
-`sequence.<name>`) reach the `[serverShardTimings]` lines as `reuse`, time as the `reuseBaseline`,
-`reuseCheck`, `reuseDiscard`, `reuseTruncate`, `reuseSeeded`, `reuseSequences` and `reuseSelfCheck`
+`sequence.<name>`, `rowsLeft.<table>`, `seededRestore.<table>`, `deadPages.<table>`) reach the `[serverShardTimings]` lines as `reuse`, time as the `reuseBaseline`,
+`reuseCheck`, `reuseDiscard`, `reuseDelete`, `reuseSeeded`, `reuseSequences` and `reuseSelfCheck`
 phases (inside `databaseClose`, itself inside `cleanup`). `RAFT_TEST_DB_REUSE=0` restores a fresh
 database for every case; a file on `REUSE_OPT_OUT` (reuseProbe.ts, with a one-line reason) does so for
 its own cases (counted as `optedOut`).

@@ -80,7 +80,13 @@ export async function finishHumanChannelListItems(
     await attachViewerExternalRelations(await channelConversionService.attachLatestChannelConversionJobs(list), serverId, userId),
     serverId,
     userId,
-  ))).map(withVisitorVisible);
+  ))).map((row) => {
+    // Strip the raw stored Artifact id from human channel list rows and expose
+    // only a boolean layout hint (`hasAnnouncement`) for pre-reserving the
+    // pinned strip height before GET /channels/:id/announcement returns (#proj-raft-ui:#323).
+    const { announcementArtifactId, ...rest } = withVisitorVisible(row);
+    return { ...rest, hasAnnouncement: announcementArtifactId !== null };
+  });
 }
 
 /** channelService.attachExternalRelations for this human in the Server (GET /api/channels). */

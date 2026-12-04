@@ -39,7 +39,7 @@ export function mobilePushConversationKey(serverId: string, channelId: string): 
 export function fcmAlertMessage(
   built: BuiltNotification,
   badge: number | undefined,
-  extra: { testId?: string; serverBadge?: number; previewKeySet?: number } = {},
+  extra: { testId?: string; serverBadge?: number; previewKeySet?: number; deliveryId?: string } = {},
 ): FcmMessage {
   const { envelope, mobile, push } = built;
   // An app of key set 3 shows `subtitle` itself (its own line); an older
@@ -93,6 +93,7 @@ export function fcmAlertMessage(
     }
   }
   if (extra.testId) data.testId = extra.testId;
+  if (extra.deliveryId) data.deliveryId = extra.deliveryId;
   // FCM refuses data over 4 KB (INVALID_ARGUMENT): cut the body, then the subtitle, then the title.
   for (const key of ["body", "subtitle", "title"] as const) {
     if (data[key] === undefined) continue;
@@ -119,6 +120,20 @@ export function fcmBackgroundMessage(push: MobileBackgroundPush): FcmMessage {
   // show nothing, and that would slow the real alerts. A retract may wait for
   // Doze's next window (slock_notification_retracts_total counts them).
   return { data, priority: "NORMAL" };
+}
+
+export function fcmProbeMessage(probeId: string): FcmMessage {
+  // Silent reachability probe (docs/contracts/notifications.md §4.3): NORMAL
+  // priority (never HIGH for silent messages) and ttl 0s so a probe delayed by
+  // Doze or disconnect is dropped by FCM rather than delivered late.
+  return {
+    data: {
+      type: "probe",
+      probeId,
+    },
+    priority: "NORMAL",
+    ttlSeconds: 0,
+  };
 }
 
 let fcmPushProvider: FcmPushProvider = defaultFcmPushProvider;

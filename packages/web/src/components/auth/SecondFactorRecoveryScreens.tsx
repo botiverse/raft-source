@@ -15,18 +15,17 @@
  *     other sign-in signs out, and only then answers the step with
  *     `{ recovery: true }`.
  */
-import { Button, Input, Separator, TextLink, TextSans } from "@botiverse/raft-ui";
+import { Button, Input, Separator, TextLink, TextSans, helperText } from "@botiverse/raft-ui";
 import { ArrowLeft, Ticket } from "lucide-react";
 import { useCallback, useId, useState } from "react";
 import type { ChangeEvent, FormEvent, ReactNode } from "react";
 import { useIntl } from "react-intl";
 
-import { getApiErrorResponse } from "../../utils/apiErrorResponse";
 import Banner from "../ui/Banner";
 import FormField from "../ui/FormField";
 import AuthPageFrame, { AuthPageIntro } from "./AuthPageFrame";
 import { AUTH_MESSAGE_IDS, isValidEmailFormat } from "./authErrors";
-import { requestSecondFactorRecovery } from "./secondFactorRecovery";
+import { recoveryRequestFailure, requestSecondFactorRecovery } from "./secondFactorRecovery";
 
 export function RecoveryRequestScreen({ initialEmail, onUseBackupCode, onBack, onBackToSignIn }: {
   /** The email typed at the first step, if any. */
@@ -65,7 +64,7 @@ export function RecoveryRequestScreen({ initialEmail, onUseBackupCode, onBack, o
       setSent(true);
     } catch (err) {
       // 429 comes the same for every address too, so saying so tells nothing about the account.
-      setFailure(formatMessage({ id: getApiErrorResponse(err)?.status === 429 ? "auth.recovery.tooManyRequests" : "auth.recovery.requestFailed" }));
+      setFailure(recoveryRequestFailure(err, formatMessage));
     } finally {
       setBusy(false);
     }
@@ -126,7 +125,7 @@ export function RecoveryRequestScreen({ initialEmail, onUseBackupCode, onBack, o
             <Separator className="my-4" />
             <h2 className="text-headline text-foreground">{formatMessage({ id: "auth.recovery.noCodes" })}</h2>
             <TextSans size="small" variant="muted" className="mb-4 mt-1">
-              {formatMessage({ id: "auth.recovery.emailDescription" })}
+              {helperText(formatMessage({ id: "auth.recovery.emailDescription" }), { why: "consequence", about: "two-step verification reset" })}
             </TextSans>
           </>
         ) : null}
@@ -163,7 +162,7 @@ export function FinishRecoveryScreen({ email, busy, failure, onFinish, onBack }:
           {formatMessage({ id: "auth.recovery.finishWarning" })}
         </Banner>
         <TextSans size="small" variant="muted" className="mb-4">
-          {formatMessage({ id: "auth.recovery.finishAfter" })}
+          {helperText(formatMessage({ id: "auth.recovery.finishAfter" }), { why: "recovery", about: "two-step verification" })}
         </TextSans>
         {failure ? <Banner intent="warning" className="mb-4">{failure}</Banner> : null}
         <Button type="button" size="xl" variant="danger" className="w-full" onClick={onFinish} loading={busy} disabled={busy}>

@@ -19,6 +19,7 @@ import { type CDPSession, chromium } from "playwright";
 import { cliArgs } from "./args";
 import { fetchAndVerifyFixture } from "./benchCheck";
 import { loadBenchFixture, resolveFixtureTargets } from "./benchFixture";
+import { withCdpTimeouts } from "./cdp";
 import {
   type BrowserDeviceProbe,
   buildCohort,
@@ -189,7 +190,7 @@ async function main(): Promise<number> {
     });
     const page = await context.newPage();
     try {
-      const cdp = await context.newCDPSession(page);
+      const cdp = withCdpTimeouts(await context.newCDPSession(page));
       await cdp.send("Network.enable");
       await cdp.send("Performance.enable");
       await cdp.send("HeapProfiler.enable");

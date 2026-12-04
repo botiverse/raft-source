@@ -1,25 +1,38 @@
-import { ScrollArea } from "@botiverse/raft-ui";
-import { Archive, ChevronRight, X, Pin, PinOff, Bell, BellOff, Check, FolderInput, FolderPlus } from "lucide-react";
+import { useCallback, useState } from "react";
+import type { ReactNode } from "react";
+import {
+  ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuItemLabel, ContextMenuSeparator, ContextMenuShortcut,
+  ContextMenuSubmenu, ContextMenuSubmenuTrigger,
+} from "@botiverse/raft-ui";
+import { OpenInNewWindowIcon } from "@botiverse/ricons";
+import { Archive, DoorOpen, X, Pin, PinOff, Bell, BellOff, Check, FolderInput, FolderPlus, ListChecks } from "lucide-react";
+import { chatNewWindowShortcutMessageId, useChatObjectWindowEnabled } from "../../objectWindows";
 import { canToggleActivityMute } from "../../../store/channelDomain";
+import { authorityAllows } from "../../../store/channelAuthorityStore";
+import { useChannelAuthority } from "../../../hooks/useChannelAuthority";
 import { useMessageStore } from "../../../store/messageStore";
-import { AnchoredMenuPopover } from "../../../components/ui/AnchoredMenuPopover";
-import { TRIGGER_MENU_COLLISION_AVOIDANCE } from "../../../components/ui/useAnchorHiddenClose";
-import ContextMenuDivider from "../../../components/ui/ContextMenuDivider";
-import MenuItem from "../../../components/ui/MenuItem";
-import { NotificationLevelSubmenu } from "../../../components/notifications/NotificationLevelMenu";
+import {
+  ANCHORED_MENU_CLASS, cancelUnmanagedPopoverDismiss, useAnchorHiddenCloseRef,
+} from "../../../components/ui/useAnchorHiddenClose";
+import { NotificationLevelSubmenu } from "../../../components/notifications/NotificationLevelSubmenu";
 import ChannelPinMenuItem from "../../../components/channel/ChannelPinMenuItem";
-import { LeaveChannelKindIcon } from "../../../components/channel/channelKindIcon";
 import DismissBackdrop from "../../../components/ui/DismissBackdrop";
 import { SidebarReadToggleMenuItem } from "../../../components/layout/SidebarReadToggleMenuItem";
 import { MoveToSectionMenuItem } from "../../../components/layout/MoveToSectionMenuItem";
 import { hasSidebarPinnedRef } from "../../../utils/sidebarPinnedRefs";
 import { stopSidebarContextMenuPropagation } from "../sidebarContextMenu";
 import { pinnedRefForDmChannel } from "../sidebarDisplayItems";
+import type { SidebarLoungeEntry } from "../sidebarDisplayItems";
 import type { SidebarData } from "../hooks/useSidebarData";
 import type { SidebarViewState } from "../hooks/useSidebarViewState";
 import type { SidebarSync } from "../hooks/useSidebarSync";
 import type { SidebarItems } from "../hooks/useSidebarItems";
 import type { SidebarMenuActions } from "../hooks/useSidebarMenuActions";
+
+/** The check after the current place in Move to section ▸ (out of the item's muted-icon rule: it is the value, not an icon). */
+function CurrentCheck() {
+  return <span aria-hidden className="flex shrink-0"><Check className="size-4" /></span>;
+}
 
 function swallowShieldedClick(event: { stopPropagation: () => void; preventDefault: () => void }) {
   event.stopPropagation();
@@ -38,49 +51,142 @@ export function SidebarRowContextMenu({ data, view, sync, items, menuActions }: 
   menuActions: SidebarMenuActions;
 }) {
   const {
-    formatMessage, customSections, ctxMenu, moveToSectionTriggerRef,
-    moveToSectionMenuOpen,
+    formatMessage, customSections, ctxMenu,
   } = data;
-  const { ctxMenuClickShielded, capabilities } = view;
+  const { ctxMenuClickShielded } = view;
   const { clearCtxMenu, closeCtx } = sync;
-  const { pinnedRefs, pinnedAgentIds } = items;
+  const { pinnedRefs, pinnedAgentIds, agentLoungeByAgentId } = items;
   const {
     contextMovableItem, contextItemPinned, ctxChannel, ctxHumanDmChannel, ctxDmChannel,
-    ctxAgent, ctxAgentDmChannelId, closeMoveToSectionMenuFromHover,
-    closeMoveToSectionMenuFromFocus, openMoveToSectionMenu, closeMoveToSectionMenu, ctxMuteTarget, toggleContextActivityMute,
+    ctxAgent, ctxAgentDmChannelId, ctxAgentLoungeChannelId, ctxLoungeAgentDmId, ctxMuteTarget, toggleContextActivityMute,
     contextNotificationLevelTarget, toggleContextChannelPin, archiveContextChannel, leaveContextChannel,
     toggleContextHumanPin, toggleContextDmPin, toggleContextAgentPin, closeContextDm, ctxLounge,
     toggleContextLoungePin, closeContextLounge,
     moveContextItemToPinned, moveContextItemToSection, moveContextItemToHome, createSectionWithContextItem,
-    contextHomeLabelId, contextItemHome, contextCurrentSectionId,
+    contextHomeLabelId, contextItemHome, contextCurrentSectionId, trackReadToggle, trackNotificationChoice,
+    canOpenContextInNewWindow, openContextInNewWindow, canSelectSeveralFromRow, selectSeveralFromRow,
   } = menuActions;
+  const canOpenChatWindow = useChatObjectWindowEnabled();
+  // Archive is offered only once the server has said yes for this channel.
+  const ctxChannelAuthority = useChannelAuthority(ctxMenu?.type === "channel" ? ctxChannel?.id : null);
+  const menuWidthClass = canOpenChatWindow ? "min-w-72 max-w-(--available-width)" : "min-w-60 max-w-(--available-width)";
+  const anchorHiddenRef = useAnchorHiddenCloseRef(ctxMenu?.anchor, closeCtx);
+  // Move to section ▸: hover opens it (raft-ui); a click on its row opens it too, as it always has.
+  // Held for the menu it was opened in, so the next menu opens with it closed.
+  const [moveToSectionOpenIn, setMoveToSectionOpenIn] = useState<typeof ctxMenu>(null);
+  const moveToSectionOpen = ctxMenu !== null && moveToSectionOpenIn === ctxMenu;
+  const setMoveToSectionOpen = useCallback((open: boolean) => setMoveToSectionOpenIn(open ? ctxMenu : null), [ctxMenu]);
+  const openMoveToSection = useCallback(() => setMoveToSectionOpenIn(ctxMenu), [ctxMenu]);
 
-  const renderReadToggleAction = (channelId: string, hasUnread: boolean, includeThreads = false) => (
+  // `alsoLounge`: the Lounge an agent's row also stands for; it counts and is read as the row shows it.
+  const renderReadToggleAction = (channelId: string, hasUnread: boolean, includeThreads = false, alsoLounge?: SidebarLoungeEntry) => (
     <SidebarReadToggleMenuItem
       channelId={channelId}
       hasUnread={hasUnread}
       includeThreads={includeThreads}
+      alsoReadChannelId={alsoLounge?.channelId}
+      alsoLounge={alsoLounge}
       onDone={clearCtxMenu}
+      onChoose={trackReadToggle}
+    />
+  );
+  // Agent Lounge v0: a Lounge's own Mark as read, on its row and on an agent's row that has only the Lounge: unread
+  // as the row shows it, read with the threads followed there, with the row's other conversation (its agent's DM).
+  // There is no Mark as unread, so with nothing unread it draws nothing, nor `trailing`, the divider after it.
+  const renderLoungeReadAction = (lounge: SidebarLoungeEntry, alsoReadChannelId: string | undefined, trailing: ReactNode) => (
+    <SidebarReadToggleMenuItem
+      channelId={lounge.channelId}
+      lounge={lounge}
+      trailing={trailing}
+      alsoReadChannelId={alsoReadChannelId}
+      onDone={clearCtxMenu}
+      onChoose={trackReadToggle}
     />
   );
   // Stryker disable all: unsupported and stale rows are covered by DOM tests; mutating this narrowing enters an invalid undefined-channel click path that the React oracle cannot terminate.
   const contextActivityMuteAction = ctxMuteTarget && !contextNotificationLevelTarget && canToggleActivityMute(ctxMuteTarget) ? (
-    <MenuItem
-      icon={ctxMuteTarget.activityMuted === true ? <Bell size={14} /> : <BellOff size={14} />}
-      onClick={toggleContextActivityMute}
-    >
-      {ctxMuteTarget.activityMuted === true
-        ? formatMessage({ id: "layout.sidebar.unmute" })
-        : formatMessage({ id: "layout.sidebar.mute" })}
-    </MenuItem>
+    <ContextMenuItem onClick={toggleContextActivityMute}>
+      {ctxMuteTarget.activityMuted === true ? <Bell /> : <BellOff />}
+      <ContextMenuItemLabel>
+        {ctxMuteTarget.activityMuted === true
+          ? formatMessage({ id: "layout.sidebar.unmute" })
+          : formatMessage({ id: "layout.sidebar.mute" })}
+      </ContextMenuItemLabel>
+    </ContextMenuItem>
   ) : null;
   const contextNotificationLevelAction = contextNotificationLevelTarget ? (
-    <NotificationLevelSubmenu target={contextNotificationLevelTarget} onDone={closeCtx} />
+    <NotificationLevelSubmenu target={contextNotificationLevelTarget} onDone={closeCtx} onChoose={trackNotificationChoice} />
   ) : null;
+  const openInNewWindowAction = canOpenChatWindow && canOpenContextInNewWindow ? (
+    <ContextMenuItem onClick={openContextInNewWindow} data-testid="sidebar-ctx-open-in-new-window">
+      <OpenInNewWindowIcon />
+      <ContextMenuItemLabel>{formatMessage({ id: "objectWindow.openInNewWindow" })}</ContextMenuItemLabel>
+      <ContextMenuShortcut aria-hidden="true">{formatMessage({ id: chatNewWindowShortcutMessageId() })}</ContextMenuShortcut>
+    </ContextMenuItem>
+  ) : null;
+  // Move to section sits with Pin (where the row lives in the sidebar).
+  const moveToSectionAction = contextMovableItem ? (
+    <ContextMenuSubmenu open={moveToSectionOpen} onOpenChange={setMoveToSectionOpen}>
+      <ContextMenuSubmenuTrigger onClick={openMoveToSection} data-testid="sidebar-ctx-move-to-section">
+        <FolderInput />
+        <ContextMenuItemLabel>{formatMessage({ id: "layout.sidebar.moveToSection" })}</ContextMenuItemLabel>
+      </ContextMenuSubmenuTrigger>
+      <ContextMenuContent
+        aria-label={formatMessage({ id: "layout.sidebar.moveToSection" })}
+        className="select-none"
+        onMouseDown={stopSidebarContextMenuPropagation}
+        onTouchStart={stopSidebarContextMenuPropagation}
+      >
+        {/* As channel settings' Sidebar section select (cindyz, #triage:#518):
+            the home section first, the current section checked and bold (on the
+            label, beside the item's own font-medium). Home always writes: it also
+            clears a stale pin or an orphaned placement. */}
+        {contextHomeLabelId && (
+          <ContextMenuItem onClick={moveContextItemToHome} data-testid="sidebar-move-to-home">
+            <FolderInput />
+            <ContextMenuItemLabel className={contextItemHome ? "font-bold" : undefined}>{formatMessage({ id: contextHomeLabelId })}</ContextMenuItemLabel>
+            {contextItemHome ? <CurrentCheck /> : null}
+          </ContextMenuItem>
+        )}
+        <ContextMenuItem onClick={contextItemPinned ? closeCtx : moveContextItemToPinned}>
+          <Pin />
+          <ContextMenuItemLabel className={contextItemPinned ? "font-bold" : undefined}>{formatMessage({ id: "layout.sidebar.pinned" })}</ContextMenuItemLabel>
+          {contextItemPinned ? <CurrentCheck /> : null}
+        </ContextMenuItem>
+        {customSections.map((section) => (
+          <MoveToSectionMenuItem
+            key={section.id}
+            section={section}
+            current={contextCurrentSectionId === section.id}
+            onMove={contextCurrentSectionId === section.id ? closeCtx : moveContextItemToSection}
+          />
+        ))}
+        <ContextMenuSeparator />
+        <ContextMenuItem onClick={createSectionWithContextItem}>
+          <FolderPlus />
+          <ContextMenuItemLabel>{formatMessage({ id: "layout.sidebar.newSectionMenu" })}</ContextMenuItemLabel>
+        </ContextMenuItem>
+        {/* Multi-select mode's entry from a row, last here so the row's own menu
+            doesn't grow: it starts selecting with this row ticked. */}
+        {canSelectSeveralFromRow && (
+          <>
+            <ContextMenuSeparator />
+            <ContextMenuItem onClick={selectSeveralFromRow} data-testid="sidebar-move-select-several">
+              <ListChecks />
+              <ContextMenuItemLabel>{formatMessage({ id: "layout.sidebar.selection.selectSeveral" })}</ContextMenuItemLabel>
+            </ContextMenuItem>
+          </>
+        )}
+      </ContextMenuContent>
+    </ContextMenuSubmenu>
+  ) : null;
+  // A DM or an agent removed while its menu is open leaves nothing to act on: draw no menu
+  // rather than an empty one. The next right-click opens a fresh one.
+  const ctxTargetGone = (ctxMenu?.type === "dm" && !ctxDmChannel) || (ctxMenu?.type === "agent" && !ctxAgent);
   // Stryker restore all
   return (
     <>
-      {ctxMenu && (
+      {ctxMenu && !ctxTargetGone && (
         <>
           {/* Outside-click overlay. onClick (not onMouseDown) so the synthetic
               mousedown after a long-press touchend doesn't close it instantly.
@@ -92,39 +198,15 @@ export function SidebarRowContextMenu({ data, view, sync, items, menuActions }: 
           {ctxMenuClickShielded && (
             <DismissBackdrop onDismiss={closeCtx} stopPropagation />
           )}
-          <AnchoredMenuPopover
-            open
+          <ContextMenu open onOpenChange={cancelUnmanagedPopoverDismiss}>
+          <ContextMenuContent
+            ref={anchorHiddenRef}
             anchor={ctxMenu.anchor}
-            onAnchorHidden={closeCtx}
-            className={ctxMenuClickShielded ? "w-60 p-0 pointer-events-none" : "w-60 p-0"}
+            className={ctxMenuClickShielded ? `${menuWidthClass} ${ANCHORED_MENU_CLASS} pointer-events-none` : `${menuWidthClass} ${ANCHORED_MENU_CLASS}`}
             onClickCapture={ctxMenuClickShielded ? swallowShieldedClick : undefined}
             onMouseDown={stopSidebarContextMenuPropagation}
             onTouchStart={stopSidebarContextMenuPropagation}
-            onMouseOver={closeMoveToSectionMenuFromHover}
-            onFocus={closeMoveToSectionMenuFromFocus}
           >
-          {/* The popup is the frame (max height, rounded clip); the list
-              scrolls in a raft-ui ScrollArea inside it, with the popup's 4px
-              padding on its content so the scrollbar sits at the edge. Its
-              items take focus themselves, so the area is no tab stop. */}
-          <ScrollArea tabIndex={-1} className="min-h-0 flex-1" contentClassName="flex flex-col p-1">
-          {contextMovableItem && (
-            <>
-              <div ref={moveToSectionTriggerRef}>
-                <MenuItem
-                  icon={<FolderInput size={14} />}
-                  aria-haspopup="menu"
-                  aria-expanded={moveToSectionMenuOpen}
-                  trailing={<ChevronRight size={14} />}
-                  onMouseEnter={openMoveToSectionMenu}
-                  onClick={openMoveToSectionMenu}
-                >
-                  {formatMessage({ id: "layout.sidebar.moveToSection" })}
-                </MenuItem>
-              </div>
-              <ContextMenuDivider />
-            </>
-          )}
           {ctxMenu.type === "channel" && (() => {
             const channel = ctxChannel;
             const isProtected = channel?.name === "all";
@@ -132,7 +214,7 @@ export function SidebarRowContextMenu({ data, view, sync, items, menuActions }: 
             const isPinned = hasSidebarPinnedRef(pinnedRefs, { kind: "channel", id: ctxMenu.id });
             // Stryker disable all: joint-channel archive suppression is pinned by a DOM context-menu test; generated JSX branch mutants time out under the command runner.
             const canArchiveChannel = !!channel
-              && (channel.channelCapabilities?.archiveChannels ?? capabilities.archiveChannels)
+              && authorityAllows(ctxChannelAuthority, "archiveChannels")
               && !isProtected
               && channel.type !== "joint"
               && !channel.archivedAt;
@@ -142,33 +224,41 @@ export function SidebarRowContextMenu({ data, view, sync, items, menuActions }: 
             return (
               <>
                 {renderReadToggleAction(ctxMenu.id, hasUnread, channel?.joined === true)}
+                {contextNotificationLevelAction}
+                {contextActivityMuteAction}
+                {openInNewWindowAction && (
+                  <>
+                    <ContextMenuSeparator />
+                    {openInNewWindowAction}
+                  </>
+                )}
+                <ContextMenuSeparator />
                 <ChannelPinMenuItem
                   isPinned={isPinned}
                   onToggle={toggleContextChannelPin}
                   pinLabel={formatMessage({ id: "layout.sidebar.pin" })}
                   unpinLabel={formatMessage({ id: "layout.sidebar.unpin" })}
                 />
-                {contextActivityMuteAction}
-                {contextNotificationLevelAction}
-                {(canArchiveChannel || canLeaveChannel) && <ContextMenuDivider />}
+                {moveToSectionAction}
                 {canArchiveChannel && (
                   // Stryker disable all: archive action is pre-existing context-menu behavior; this slice only changes pinned row wrapping and drag transform.
-                  <MenuItem
-                    icon={<Archive size={14} />}
-                    onClick={archiveContextChannel}
-                  >
-                    {formatMessage({ id: "layout.sidebar.archive" })}
-                  </MenuItem>
+                  <>
+                    <ContextMenuSeparator />
+                    <ContextMenuItem onClick={archiveContextChannel}>
+                      <Archive />
+                      <ContextMenuItemLabel>{formatMessage({ id: "layout.sidebar.archive" })}</ContextMenuItemLabel>
+                    </ContextMenuItem>
+                  </>
                   // Stryker restore all
                 )}
                 {canLeaveChannel && (
-                  <MenuItem
-                    icon={<LeaveChannelKindIcon type={channel.type} size={14} />}
-                    onClick={leaveContextChannel}
-                    data-testid="sidebar-ctx-leave-channel"
-                  >
-                    {formatMessage({ id: "channel.edit.leaveChannel" })}
-                  </MenuItem>
+                  <>
+                    <ContextMenuSeparator />
+                    <ContextMenuItem onClick={leaveContextChannel} data-testid="sidebar-ctx-leave-channel">
+                      <DoorOpen />
+                      <ContextMenuItemLabel>{formatMessage({ id: "channel.edit.leaveChannel" })}</ContextMenuItemLabel>
+                    </ContextMenuItem>
+                  </>
                 )}
               </>
             );
@@ -192,21 +282,25 @@ export function SidebarRowContextMenu({ data, view, sync, items, menuActions }: 
             return (
               <>
                 {renderReadToggleAction(humanDmChannel.id, hasUnread)}
-                <MenuItem
-                  icon={isPinned ? <PinOff size={14} /> : <Pin size={14} />}
-                  onClick={toggleContextHumanPin}
-                >
-                  {isPinned ? formatMessage({ id: "layout.sidebar.unpin" }) : formatMessage({ id: "layout.sidebar.pin" })}
-                </MenuItem>
                 {contextActivityMuteAction}
                 {contextNotificationLevelAction}
-                <ContextMenuDivider />
-                <MenuItem
-                  icon={<X size={14} />}
-                  onClick={closeContextDm}
-                >
-                  {formatMessage({ id: "layout.sidebar.closeChat" })}
-                </MenuItem>
+                {openInNewWindowAction && (
+                  <>
+                    <ContextMenuSeparator />
+                    {openInNewWindowAction}
+                  </>
+                )}
+                <ContextMenuSeparator />
+                <ContextMenuItem onClick={toggleContextHumanPin}>
+                  {isPinned ? <PinOff /> : <Pin />}
+                  <ContextMenuItemLabel>{isPinned ? formatMessage({ id: "layout.sidebar.unpin" }) : formatMessage({ id: "layout.sidebar.pin" })}</ContextMenuItemLabel>
+                </ContextMenuItem>
+                {moveToSectionAction}
+                <ContextMenuSeparator />
+                <ContextMenuItem onClick={closeContextDm}>
+                  <X />
+                  <ContextMenuItemLabel>{formatMessage({ id: "layout.sidebar.closeChat" })}</ContextMenuItemLabel>
+                </ContextMenuItem>
               </>
             );
             })() : null;
@@ -225,23 +319,31 @@ export function SidebarRowContextMenu({ data, view, sync, items, menuActions }: 
             const dmMenu = (
               <>
                 {renderReadToggleAction(dmChannel.id, hasUnread)}
-                {dmPinnedRef && (
-                  <MenuItem
-                    icon={isPinned ? <PinOff size={14} /> : <Pin size={14} />}
-                    onClick={toggleContextDmPin}
-                  >
-                    {isPinned ? formatMessage({ id: "layout.sidebar.unpin" }) : formatMessage({ id: "layout.sidebar.pin" })}
-                  </MenuItem>
-                )}
                 {contextActivityMuteAction}
                 {contextNotificationLevelAction}
-                <ContextMenuDivider />
-                <MenuItem
-                  icon={<X size={14} />}
-                  onClick={closeContextDm}
-                >
-                  {formatMessage({ id: "layout.sidebar.closeChat" })}
-                </MenuItem>
+                {openInNewWindowAction && (
+                  <>
+                    <ContextMenuSeparator />
+                    {openInNewWindowAction}
+                  </>
+                )}
+                {(dmPinnedRef || moveToSectionAction) && (
+                  <>
+                    <ContextMenuSeparator />
+                    {dmPinnedRef && (
+                      <ContextMenuItem onClick={toggleContextDmPin}>
+                        {isPinned ? <PinOff /> : <Pin />}
+                        <ContextMenuItemLabel>{isPinned ? formatMessage({ id: "layout.sidebar.unpin" }) : formatMessage({ id: "layout.sidebar.pin" })}</ContextMenuItemLabel>
+                      </ContextMenuItem>
+                    )}
+                    {moveToSectionAction}
+                  </>
+                )}
+                <ContextMenuSeparator />
+                <ContextMenuItem onClick={closeContextDm}>
+                  <X />
+                  <ContextMenuItemLabel>{formatMessage({ id: "layout.sidebar.closeChat" })}</ContextMenuItemLabel>
+                </ContextMenuItem>
               </>
             );
             return dmMenu;
@@ -257,26 +359,42 @@ export function SidebarRowContextMenu({ data, view, sync, items, menuActions }: 
             const dmChannelId = ctxAgentDmChannelId;
             const hasUnread = dmChannelId ? (useMessageStore.getState().unreadCounts[dmChannelId] || 0) > 0 : false;
             const isPinned = pinnedAgentIds.includes(ctxMenu.id);
+            // Agent Lounge v0, default entry: the row also stands for the
+            // agent's Lounge (ctxAgentLoungeChannelId): Mark as read clears
+            // both (the Lounge with the threads you follow there, which are
+            // its unread), Mark as unread marks the DM, Close hides both.
+            const loungeChannelId = ctxAgentLoungeChannelId;
+            const lounge = loungeChannelId ? agentLoungeByAgentId.get(agent.id)?.entry : undefined;
+            const canClose = !!dmChannelId || !!loungeChannelId;
+            const hasNotify = Boolean(contextActivityMuteAction) || Boolean(contextNotificationLevelAction);
+            // With only the Lounge, the read entry is there only while something is unread: it brings its own divider.
+            const hasReadOrNotify = !!dmChannelId || hasNotify;
             return (
               <>
-                {dmChannelId && renderReadToggleAction(dmChannelId, hasUnread)}
-                <MenuItem
-                  icon={isPinned ? <PinOff size={14} /> : <Pin size={14} />}
-                  onClick={toggleContextAgentPin}
-                >
-                  {isPinned ? formatMessage({ id: "layout.sidebar.unpin" }) : formatMessage({ id: "layout.sidebar.pin" })}
-                </MenuItem>
+                {dmChannelId
+                  ? renderReadToggleAction(dmChannelId, hasUnread, false, lounge)
+                  : lounge && renderLoungeReadAction(lounge, undefined, hasNotify ? null : <ContextMenuSeparator />)}
                 {contextActivityMuteAction}
                 {contextNotificationLevelAction}
-                {dmChannelId && (
+                {openInNewWindowAction && (
                   <>
-                    <ContextMenuDivider />
-                    <MenuItem
-                      icon={<X size={14} />}
-                      onClick={closeContextDm}
-                    >
-                      {formatMessage({ id: "layout.sidebar.closeChat" })}
-                    </MenuItem>
+                    {hasReadOrNotify && <ContextMenuSeparator />}
+                    {openInNewWindowAction}
+                  </>
+                )}
+                {(hasReadOrNotify || openInNewWindowAction) && <ContextMenuSeparator />}
+                <ContextMenuItem onClick={toggleContextAgentPin}>
+                  {isPinned ? <PinOff /> : <Pin />}
+                  <ContextMenuItemLabel>{isPinned ? formatMessage({ id: "layout.sidebar.unpin" }) : formatMessage({ id: "layout.sidebar.pin" })}</ContextMenuItemLabel>
+                </ContextMenuItem>
+                {moveToSectionAction}
+                {canClose && (
+                  <>
+                    <ContextMenuSeparator />
+                    <ContextMenuItem onClick={closeContextDm}>
+                      <X />
+                      <ContextMenuItemLabel>{formatMessage({ id: "layout.sidebar.closeChat" })}</ContextMenuItemLabel>
+                    </ContextMenuItem>
                   </>
                 )}
               </>
@@ -285,90 +403,40 @@ export function SidebarRowContextMenu({ data, view, sync, items, menuActions }: 
 
           {ctxMenu.type === "lounge" && ctxLounge && (() => {
             // Agent Lounge v0: the DM row's actions on the Lounge's own row.
-            // Pinned as `channel:<lounge id>`; Mute only once joined
-            // (canToggleActivityMute); Close hides it from Direct Messages
-            // until something new is unread there.
-            // The live count once the client has one, else the DM row's summary (as the row).
-            const liveUnread = useMessageStore.getState().unreadCounts[ctxLounge.channelId];
-            const hasUnread = (liveUnread ?? ctxLounge.summaryUnread) > 0;
+            // Pinned as `channel:<lounge id>`; no Mute, only the Unmute of
+            // one muted before (canToggleActivityMute); Close hides it from
+            // Direct Messages until something new is unread there.
+            // Mark all as read only (renderLoungeReadAction): with nothing
+            // unread the menu starts at Unmute, Open in new window or Pin,
+            // so the dividers follow what is drawn.
             const isPinned = hasSidebarPinnedRef(pinnedRefs, { kind: "channel", id: ctxLounge.channelId });
+            const hasUnmute = Boolean(contextActivityMuteAction);
             return (
               <>
-                {renderReadToggleAction(ctxLounge.channelId, hasUnread, ctxLounge.channel?.joined === true)}
-                <MenuItem
-                  icon={isPinned ? <PinOff size={14} /> : <Pin size={14} />}
-                  onClick={toggleContextLoungePin}
-                >
-                  {isPinned ? formatMessage({ id: "layout.sidebar.unpin" }) : formatMessage({ id: "layout.sidebar.pin" })}
-                </MenuItem>
+                {renderLoungeReadAction(ctxLounge, ctxLoungeAgentDmId, hasUnmute ? null : <ContextMenuSeparator />)}
                 {contextActivityMuteAction}
-                <ContextMenuDivider />
-                <MenuItem
-                  icon={<X size={14} />}
-                  onClick={closeContextLounge}
-                >
-                  {formatMessage({ id: "layout.sidebar.closeChat" })}
-                </MenuItem>
+                {openInNewWindowAction && (
+                  <>
+                    {hasUnmute && <ContextMenuSeparator />}
+                    {openInNewWindowAction}
+                  </>
+                )}
+                {(hasUnmute || openInNewWindowAction) && <ContextMenuSeparator />}
+                <ContextMenuItem onClick={toggleContextLoungePin}>
+                  {isPinned ? <PinOff /> : <Pin />}
+                  <ContextMenuItemLabel>{isPinned ? formatMessage({ id: "layout.sidebar.unpin" }) : formatMessage({ id: "layout.sidebar.pin" })}</ContextMenuItemLabel>
+                </ContextMenuItem>
+                {moveToSectionAction}
+                <ContextMenuSeparator />
+                <ContextMenuItem onClick={closeContextLounge}>
+                  <X />
+                  <ContextMenuItemLabel>{formatMessage({ id: "layout.sidebar.closeChat" })}</ContextMenuItemLabel>
+                </ContextMenuItem>
               </>
             );
           })()}
-          </ScrollArea>
-          </AnchoredMenuPopover>
-          {contextMovableItem && moveToSectionMenuOpen && (
-            <AnchoredMenuPopover
-              open
-              anchor={moveToSectionTriggerRef}
-              side="right"
-              align="start"
-              sideOffset={4}
-              collisionAvoidance={TRIGGER_MENU_COLLISION_AVOIDANCE}
-              onAnchorHidden={closeMoveToSectionMenu}
-              role="menu"
-              aria-label={formatMessage({ id: "layout.sidebar.moveToSection" })}
-              className="w-60 p-0"
-              onMouseDown={stopSidebarContextMenuPropagation}
-              onTouchStart={stopSidebarContextMenuPropagation}
-            >
-              <ScrollArea tabIndex={-1} className="min-h-0 flex-1" contentClassName="flex flex-col p-1">
-              {/* As channel settings' Sidebar section select (cindyz, #triage:#518):
-                  the home section first, the current section checked and bold (on the
-                  label: MenuItem's own font-medium would win over font-bold on the row).
-                  Home always writes: it also clears a stale pin or an orphaned placement. */}
-              {contextHomeLabelId && (
-                <MenuItem
-                  icon={<FolderInput size={14} />}
-                  trailing={contextItemHome ? <Check size={16} /> : null}
-                  onClick={moveContextItemToHome}
-                  data-testid="sidebar-move-to-home"
-                >
-                  <span className={contextItemHome ? "font-bold" : undefined}>{formatMessage({ id: contextHomeLabelId })}</span>
-                </MenuItem>
-              )}
-              <MenuItem
-                icon={<Pin size={14} />}
-                trailing={contextItemPinned ? <Check size={16} /> : null}
-                onClick={contextItemPinned ? closeCtx : moveContextItemToPinned}
-              >
-                <span className={contextItemPinned ? "font-bold" : undefined}>{formatMessage({ id: "layout.sidebar.pinned" })}</span>
-              </MenuItem>
-              {customSections.map((section) => (
-                <MoveToSectionMenuItem
-                  key={section.id}
-                  section={section}
-                  current={contextCurrentSectionId === section.id}
-                  onMove={contextCurrentSectionId === section.id ? closeCtx : moveContextItemToSection}
-                />
-              ))}
-              <ContextMenuDivider />
-              <MenuItem
-                icon={<FolderPlus size={14} />}
-                onClick={createSectionWithContextItem}
-              >
-                {formatMessage({ id: "layout.sidebar.newSectionMenu" })}
-              </MenuItem>
-            </ScrollArea>
-          </AnchoredMenuPopover>
-          )}
+          </ContextMenuContent>
+          </ContextMenu>
         </>
       )}
     </>

@@ -11,3 +11,12 @@ export const MACHINE_DUPLICATE_CONNECTION_CLOSE_CODE = 4003;
 export const MACHINE_DUPLICATE_CONNECTION_CLOSE_REASON = "duplicate_machine_connection";
 /** This connection was refused because another live connection holds the machine key. */
 export const MACHINE_DUPLICATE_CONNECTION_HELD_CLOSE_REASON = "duplicate_machine_connection_held";
+
+/**
+ * A `/daemon/connect` handshake refusal's listed code, in this header beside
+ * `Slock-Reason` (whose values older runners read and which stays as it is).
+ * Sent where the reason alone is too generic to list: `server_deleted` beside
+ * `Slock-Reason: server_not_found` (the credential's server is gone).
+ */
+export const HANDSHAKE_REFUSAL_CODE_HEADER = "Slock-Refusal-Code";
+export const SERVER_DELETED_HANDSHAKE_CODE = "server_deleted";

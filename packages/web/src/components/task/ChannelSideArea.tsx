@@ -14,7 +14,7 @@ import type { LiveRowResizeHandler } from "../layout/rowLayout";
 import { useRowFacts } from "../layout/rowFacts";
 import { stackExpanded, useColumnAfter, useRowPlanStore } from "../layout/rowPlanStore";
 import { RowRegionChrome } from "../layout/RowRegionChrome";
-import { sideColumnKey, withShortcutHelpColumn, withTasksPageTaskColumn } from "../layout/rowPlan";
+import { sideColumnKey, withAppsPageAppColumn, withArtifactsPageArtifactColumn, withShortcutHelpColumn, withTasksPageTaskColumn } from "../layout/rowPlan";
 import type { PlanColumn } from "../layout/rowPlan";
 import type { ColumnWidthSource, MainColumnLookup } from "../ui/ColumnResizeHandle";
 import { useChannelSideLayoutStore } from "../../store/channelSideLayoutStore";
@@ -35,6 +35,7 @@ import { stackEndOf, useMarkStackEnd } from "./stackEnd";
 import { useSideHighlight, useStackCorner } from "./stackCornerDrag";
 import { StackCorners } from "./StackCorner";
 import { moveNodeInto } from "../ui/moveNode";
+import { remeasureHostedFrames } from "../layout/frameHost";
 import { focusLost } from "../../utils/focusGuard";
 
 /**
@@ -606,7 +607,7 @@ function StackSeam({ stack, seam, splittable, corner, column, label }: { stack: 
             data-testid="channel-side-split"
             data-dragging={stack.dragging === seam ? "true" : undefined}
             data-highlight={highlight}
-            className="absolute inset-x-0 -top-1.5 z-control h-3 cursor-row-resize touch-none select-none outline-none pointer-coarse:-top-3 pointer-coarse:h-6 before:pointer-events-none before:absolute before:inset-x-0 before:top-1/2 before:h-px before:bg-transparent before:transition-colors before:content-[''] hover:before:bg-foreground-muted data-[dragging=true]:before:bg-foreground-muted data-[highlight]:before:bg-foreground-muted focus-visible:keyboard:before:h-0.5 focus-visible:keyboard:before:bg-foreground"
+            className="absolute inset-x-0 -top-1.5 z-control h-3 cursor-row-resize touch-none select-none outline-none pointer-coarse:-top-3 pointer-coarse:h-6 before:pointer-events-none before:absolute before:inset-x-0 before:top-1/2 before:h-px before:bg-transparent before:content-[''] hover:before:bg-foreground-muted data-[dragging=true]:before:bg-foreground-muted data-[highlight]:before:bg-foreground-muted focus-visible:keyboard:before:h-0.5 focus-visible:keyboard:before:bg-foreground"
             onPointerDown={onPointerDown}
             onPointerMove={(e) => stack.move(e.clientY)}
             onPointerUp={stack.end}
@@ -771,12 +772,18 @@ export default function ChannelSideArea() {
   // the detail column's width, as the thread beside its channel; its Focus Mode is its Expand (rule 5).
   const taskColumn = useRowPlanStore((s) => s.taskColumn !== null);
   const taskExpanded = useRowPlanStore((s) => s.taskColumn?.focused ?? false);
+  const artifactsPageOpen = useRowPlanStore((s) => s.artifactsPageOpen);
+  // The Apps page's open App beside its list (ConnectedAppDetail): a column right of the list, at the detail column's width.
+  const appsPageOpen = useRowPlanStore((s) => s.appsPageOpen);
+  const artifactSavedWidth = layout.columns.find((c) => c.sections.includes("artifact"))?.width ?? channelSideSectionWidth("artifact");
   const columnsForPlan = useMemo<PlanColumn[]>(() => {
     if (!planned) return NO_PLAN_COLUMNS;
     let columns = planColumns(visibleChannelSideColumns(layout, open), threadWidth);
+    if (artifactsPageOpen) columns = withArtifactsPageArtifactColumn(columns, { saved: artifactSavedWidth, contentMin: CHANNEL_SIDE_SECTION_MIN_WIDTH.artifact });
     if (taskColumn) columns = withTasksPageTaskColumn(columns, { saved: helpWidth, contentMin: COLUMN_BOUNDS.detail.contentMin });
+    if (appsPageOpen) columns = withAppsPageAppColumn(columns, { saved: helpWidth, contentMin: COLUMN_BOUNDS.detail.contentMin });
     return helpBeside ? withShortcutHelpColumn(columns, { saved: helpWidth, contentMin: COLUMN_BOUNDS.detail.contentMin }) : columns;
-  }, [helpBeside, helpWidth, layout, open, planned, taskColumn, threadWidth]);
+  }, [appsPageOpen, artifactSavedWidth, artifactsPageOpen, helpBeside, helpWidth, layout, open, planned, taskColumn, threadWidth]);
   const threadForPlan = open.has("thread") && !helpBeside;
   const plan = useRowPlan({ active: planned, available: room.rowWidth, columns: columnsForPlan, thread: threadForPlan, forceFold: room.touchPortrait, threadExpanded: room.threadMaximized && !helpBeside, taskExpanded: taskColumn && taskExpanded }, row);
   const fold = plan?.fold ?? false;
@@ -843,13 +850,18 @@ export default function ChannelSideArea() {
 
   // Each section's content into its place; a move the cover made keeps the focus that was in it (useCoverFocus).
   useLayoutEffect(() => {
+    let moved = false;
     for (const [section, entry] of Object.entries(entries) as Array<[PortalSection, SectionEntry]>) {
-      if (containers[section] && entry.host.parentElement !== containers[section]) moveNodeInto(containers[section], entry.host);
+      if (containers[section] && entry.host.parentElement !== containers[section]) {
+        moveNodeInto(containers[section], entry.host);
+        moved = true;
+      }
     }
     // The hosts now in the document let their content render (SideSectionPortal).
     const attached = useSideSections.getState().attached;
     const nowAttached = (Object.entries(entries) as Array<[PortalSection, SectionEntry]>).filter(([section, entry]) => attached[section] !== entry.host && entry.host.isConnected);
     if (nowAttached.length > 0) useSideSections.setState({ attached: { ...attached, ...Object.fromEntries(nowAttached.map(([section, entry]) => [section, entry.host])) } });
+    if (moved) remeasureHostedFrames();
     keepFocus();
   }, [containers, entries, keepFocus]);
 
@@ -874,8 +886,11 @@ export default function ChannelSideArea() {
     row.dataset.artifactExpanded = "true";
     return () => { delete row.dataset.artifactExpanded; };
   }, [artifactExpanded, row]);
+  // No `z-cover` stacking context here: `data-artifact-expanded="true"` already hides every other column in the row,
+  // so leaving this surface at `z-auto` lets hosted frames in `<FrameHostLayer>` (`z-raised`) paint above the canvas
+  // ground while keeping local float/chrome overlays (review bar, error strip, comments cover) strictly above them.
   const expandedSurface = artifactExpanded ? (
-    <div data-testid="channel-side-column" data-mode="expanded" data-expanded="true" className="absolute inset-0 z-cover flex bg-layer-canvas">
+    <div data-testid="channel-side-column" data-mode="expanded" data-expanded="true" className="absolute inset-0 flex bg-layer-canvas">
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <SectionBox section="artifact" flex="1 1 0px" beside={false} />
       </div>

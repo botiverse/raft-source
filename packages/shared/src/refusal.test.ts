@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 
 import type { AgentApiClientError } from "./agentApiClient";
 import { failureOutcome, opErrorFromClientError, restyleDefaultNextAction } from "./agentOps/outcome";
-import { readRefusal, refusalSentenceProblem } from "./refusal";
+import { readRefusal, refusalSentenceProblem, showableRefusalSentence } from "./refusal";
 
 const MOVE_HINT = { cli: ["artifact", "move", "pt_abc", "--to", "server"], op: { name: "artifacts.move", args: { artifact: "pt_abc", to: "server" } } };
 
@@ -130,4 +130,13 @@ test("retryAfterSeconds makes any refusal retryable after the wait, whatever its
   assert.equal(plain.retryable, false);
   assert.equal(plain.retryAfterSeconds, undefined);
   assert.equal(plain.nextHint, undefined);
+});
+
+test("showableRefusalSentence: a sentence a client may show, never a code, a control, line-break or bidi character, or a withheld value", () => {
+  assert.equal(showableRefusalSentence("  Invalid or expired access token "), "Invalid or expired access token");
+  assert.equal(showableRefusalSentence("server_access_denied"), null);
+  assert.equal(showableRefusalSentence(42), null);
+  for (const bad of ["a\u009bb c", "a b\u2028c", "a \u202eb", "a\tb c"]) assert.equal(showableRefusalSentence(bad), null, JSON.stringify(bad));
+  assert.equal(showableRefusalSentence("The key sk_agent_x was revoked.", ["sk_agent_x"]), null);
+  assert.equal(showableRefusalSentence("The key was revoked.", [""]), "The key was revoked.");
 });

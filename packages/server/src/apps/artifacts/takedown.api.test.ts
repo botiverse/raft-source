@@ -18,7 +18,7 @@ import {
   type ServerId,
 } from "@botiverse/raft-shared";
 import { getDb } from "../../db/index";
-import { objectInboxStates, serverMembers } from "../../db/schema";
+import { agents, objectInboxStates, serverMembers } from "../../db/schema";
 import { createAgent } from "../../services/agentService";
 import { AGENT_API_KEY_HMAC_SECRET_ENV, mintAgentCredential } from "../../services/agentCredentialService";
 import { addAgent, addHuman, createChannel } from "../../services/channelService";
@@ -104,6 +104,8 @@ async function seedWorld(seed: ReturnType<typeof createSeed>) {
   await addMember(peer.id, author.id);
   __answerFlagForTests(WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY, true);
   const agentA = await createAgent(server.id, `td-a-${label()}`, { runtime: "claude", model: "sonnet", creatorType: "user", creatorId: author.id });
+  const assistant = await createAgent(server.id, `td-pa-${label()}`, { runtime: "claude", model: "sonnet", creatorType: "user", creatorId: member.id });
+  await getDb().update(agents).set({ assistantOwnerUserId: author.id }).where(eq(agents.id, assistant.id));
   const room = await createChannel(server.id, `td-room-${label()}`, undefined, "private");
   // The guest's one channel is #room (#wg-rbac:#15); it joins it below like the others.
   await seedBoundGuest({ serverId: server.id, userId: guest.id, channelId: room.id, member: false });
@@ -115,9 +117,10 @@ async function seedWorld(seed: ReturnType<typeof createSeed>) {
     return { get token() { return (token ??= accessTokenForTest(userId)); }, serverId: sid };
   };
   return {
-    server, serverId, peer, owner, admin, author, member, guest, peerUser, agentA, room,
+    server, serverId, peer, owner, admin, author, member, guest, peerUser, agentA, assistant, room,
     byAuthor: { type: "user", id: author.id } as Actor,
-    byAgent: { type: "agent", id: agentA.id } as Actor,
+    byAgent: { type: "agent", id: assistant.id } as Actor,
+    byPlainAgent: { type: "agent", id: agentA.id } as Actor,
     who: { owner: as(owner.id), admin: as(admin.id), author: as(author.id), member: as(member.id), guest: as(guest.id), peerUser: as(peerUser.id, peer.id), authorInPeer: as(author.id, peer.id) },
     make: (input: { author: Actor; homeChannelId?: string; serverHome?: boolean; name?: string; title?: string }) => artifact({ serverId, ...input }),
     view: (userId: string) => ({ type: "user" as const, id: userId, serverId }),
@@ -168,12 +171,14 @@ test("who may moderate: the server's owners and admins only; never its author, a
   assert.equal(await may(world.view(world.author.id), byAgent), false, "its agent author's manager");
   assert.equal(await may(world.view(world.member.id)), false, "a member");
   assert.equal(await may(world.view(world.guest.id)), false, "a guest");
-  assert.equal(await may({ type: "agent", id: world.agentA.id, serverId: world.serverId }, byAgent), false, "an agent, its own Artifact");
+  assert.equal(await may({ type: "agent", id: world.assistant.id, serverId: world.serverId }, byAgent), false, "an agent, its own Artifact");
   assert.equal(await may({ type: "user", id: world.peerUser.id, serverId: asServerId(world.peer.id) }), false, "another server's owner");
   assert.equal(await may({ type: "user", id: world.author.id, serverId: asServerId(world.peer.id) }), false, "its author, through another server");
-  // Witness: the same people's delete is unchanged (the author and the manager may).
+  // Witness: the same people's delete is unchanged for a personal assistant's owner, while a plain agent's creator manages nothing.
   assert.equal(await mayManageArtifact(world.view(world.author.id), item, "delete"), true);
   assert.equal(await mayManageArtifact(world.view(world.author.id), byAgent, "delete"), true);
+  const { item: byPlain } = await world.make({ author: world.byPlainAgent, homeChannelId: world.room.id });
+  assert.equal(await mayManageArtifact(world.view(world.author.id), byPlain, "delete"), false);
 });
 
 test("takedown over HTTP: owner and admin 200; author, member, guest and another server 403 when they see it, the one 404 when not; nothing written", async ({ app, seed }) => {

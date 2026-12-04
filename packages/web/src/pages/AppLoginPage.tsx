@@ -10,6 +10,8 @@ import { StepUpBeforeApproval } from "../components/auth/SecondFactorCodeEntry";
 import { parseMethods } from "../components/auth/secondFactorSignIn";
 import type { SignInSecondFactorMethod } from "../components/auth/secondFactorSignIn";
 import { stepUpBeforeApproval } from "../components/settings/secondFactorApi";
+import { appLoginUnusableMessageId } from "../components/auth/loginLinkRefusal";
+import type { AppLoginUnusableMessageId } from "../components/auth/loginLinkRefusal";
 import { useTimeFormatter } from "../hooks/useTimeFormatter";
 
 // App login handoff (HarmonyOS web login): a native app opened this page with
@@ -21,7 +23,6 @@ import { useTimeFormatter } from "../hooks/useTimeFormatter";
 // else started stands out (Raft Desktop's passkey sign-in, design A5); an
 // older server sends neither and the page is as before.
 
-type UnusableMessageId = "pages.appLogin.expired" | "pages.appLogin.alreadyUsed" | "pages.appLogin.invalid";
 
 /** What the server says about the request: the app's registered name and when it asked; null when not sent. */
 interface RequestDetails {
@@ -39,7 +40,7 @@ type PageState =
   // and the confirmation page follows; otherwise Confirm Sign-In answered 403
   // and the confirmation goes through.
   | { kind: "stepUp"; methods: SignInSecondFactorMethod[]; upFront?: boolean }
-  | { kind: "unusable"; messageId: UnusableMessageId; redirectUrl?: string }
+  | { kind: "unusable"; messageId: AppLoginUnusableMessageId; redirectUrl?: string }
   | { kind: "returned"; redirectUrl: string };
 
 /** Leaving for the app's custom scheme; replaceable in tests. */
@@ -51,15 +52,10 @@ function requestIdFromUrl(): string {
   return new URLSearchParams(window.location.search).get("request") || "";
 }
 
-function unusableMessageId(code: string | undefined): UnusableMessageId {
-  if (code === "request_expired") return "pages.appLogin.expired";
-  if (code === "request_already_resolved") return "pages.appLogin.alreadyUsed";
-  return "pages.appLogin.invalid";
-}
 
 function unusableState(err: unknown): PageState {
-  const data = (err as { response?: { data?: { code?: string; redirectUrl?: string } } })?.response?.data ?? {};
-  return { kind: "unusable", messageId: unusableMessageId(data.code), redirectUrl: data.redirectUrl };
+  const response = (err as { response?: { status?: number; data?: { redirectUrl?: string } } })?.response;
+  return { kind: "unusable", messageId: appLoginUnusableMessageId(response?.status), redirectUrl: response?.data?.redirectUrl };
 }
 
 function requestDetailsOf(data: unknown): RequestDetails {
@@ -226,7 +222,7 @@ export default function AppLoginPage() {
           </Banner>
         ) : null}
         {details.createdAt ? (
-          <TextSans size="small" variant="muted" className="mb-4 text-center" data-testid="app-login-requested-at">
+          <TextSans size="small" variant="note" className="mb-4 text-center" data-testid="app-login-requested-at">
             {formatMessage({ id: "pages.appLogin.requestedAt" }, { time: formatClock(details.createdAt) })}
           </TextSans>
         ) : null}
@@ -239,7 +235,10 @@ export default function AppLoginPage() {
           className="w-full"
           data-testid="app-login-approve"
         >
-          {formatMessage({ id: "pages.appLogin.approve" })}
+          {/* Names the step: the App this sign-in is for, when the server says which. */}
+          {details.appName
+            ? formatMessage({ id: "pages.appLogin.approveApp" }, { app: details.appName })
+            : formatMessage({ id: "pages.appLogin.approve" })}
         </Button>
         <Button
           type="button"

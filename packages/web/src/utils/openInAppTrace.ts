@@ -1,6 +1,6 @@
 /**
  * slock.open_in_app — what happens to the offer to open a Raft link in the
- * app (#proj-mobile:#128). `deep_links_v1` is on for everyone since 11-13
+ * app (#proj-mobile:#128). Deep links are on for everyone since 11-13
  * (xxchan), and until now nothing said whether the hand-over works: how often
  * the offer shows, how often people take it, and whether the app then
  * actually took over.

@@ -4,7 +4,7 @@
 // mentions and files of a page of messages (idx_message_reactions_message,
 // message_mentions by message, idx_attachments_message). Which messages and
 // which files each kind takes, and how a line reads, stay the kind's own.
-import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 
 import { getDb } from "../../db/index";
 import { attachmentObjects, attachments, messageMentions, messageReactions, messages } from "../../db/schema";
@@ -51,7 +51,13 @@ export async function messageExtrasOf(ids: readonly string[]) {
       .from(messageReactions).where(inArray(messageReactions.messageId, [...ids]))
       .orderBy(asc(messageReactions.createdAt), asc(messageReactions.emoji)),
     db.select({ messageId: messageMentions.messageId, targetType: messageMentions.targetType, targetId: messageMentions.targetId, handle: messageMentions.handleAtSendTime })
-      .from(messageMentions).where(inArray(messageMentions.messageId, [...ids])).orderBy(asc(messageMentions.handleAtSendTime), asc(messageMentions.targetId)),
+      .from(messageMentions).where(and(
+        inArray(messageMentions.messageId, [...ids]),
+        // A mention that reached its target (a member, or one notified or
+        // added since), as every viewer's message reads it: a pending
+        // outsider of a private or joint channel is not named (#626).
+        or(eq(messageMentions.notifiableAtSend, true), isNotNull(messageMentions.notifiedAt)),
+      )).orderBy(asc(messageMentions.handleAtSendTime), asc(messageMentions.targetId)),
     db.select({
       id: attachments.id,
       messageId: attachments.messageId,

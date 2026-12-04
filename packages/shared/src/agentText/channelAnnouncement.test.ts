@@ -45,6 +45,15 @@ test("channel update: what the announcement is now, only when the request set or
   assert.equal(formatAgentChannelUpdated({ name: "ops", type: "private", announcement: null }, { channelAnnouncementChanged: true }), "Updated #ops (private). It has no announcement now.");
   // An older Server answers without the field: no claim either way.
   assert.equal(formatAgentChannelUpdated({ name: "ops", type: "channel" }, { channelAnnouncementChanged: true }), "Updated #ops (public).");
+  // DM announcement updates format the target as dm:@peer, never #name.
+  assert.equal(
+    formatAgentChannelUpdated({ name: "dm:internal", type: "dm", target: "dm:@alice", announcement }, { channelAnnouncementChanged: true }),
+    `Updated dm:@alice.\nAnnouncement: "Ops rules" (${ID}, v3, updated 2026-11-10 07:12Z) — read: raft artifact read ${ID}`,
+  );
+  assert.equal(
+    formatAgentChannelUpdated({ name: "dm:internal", type: "dm", target: "dm:@alice", announcement: null }, { channelAnnouncementChanged: true }),
+    "Updated dm:@alice. It has no announcement now.",
+  );
 });
 
 test("the update notice: channel, who pushed which version, its note, how to read it; no stop clause", () => {
@@ -84,6 +93,22 @@ test("a push refused while it is the announcement: the Server's sentence and a c
     nextAction: `Ask one of them to push it, or copy the folder and push the copy as a new artifact: raft artifact push <copy> --target "#ops" --title "<title>"`,
   });
   assert.equal(formatArtifactError("CHANNEL_ANNOUNCEMENT_PUSH_FORBIDDEN", { publishing: true, details: { channel: "#ops" } }, "tool").nextAction, "Ask one of them to push it, or push your change as a new artifact homed in #ops.");
+  assert.deepEqual(formatArtifactError("CHANNEL_ANNOUNCEMENT_PUSH_FORBIDDEN", { publishing: true, details: { channel: "dm:@alice", title: "Notes", reason: "archived" } }), {
+    message: "dm:@alice is archived, so its pinned content can't be changed. Nothing was pushed.",
+    nextAction: "Tell whoever asked that this DM is archived, or copy the folder and push the copy as a new artifact into an active conversation.",
+  });
+  assert.deepEqual(formatArtifactError("CHANNEL_ANNOUNCEMENT_PUSH_FORBIDDEN", { publishing: true, details: { channel: "dm:@alice", title: "Notes", reason: "peer_not_member" } }), {
+    message: "The other person in dm:@alice is no longer a member of this server, so its pinned content can't be changed. Nothing was pushed.",
+    nextAction: "Tell whoever asked that the other person is no longer in this server, or copy the folder and push the copy as a new artifact into an active conversation.",
+  });
+  assert.deepEqual(formatArtifactError("CHANNEL_ANNOUNCEMENT_PUSH_FORBIDDEN", { publishing: true, details: { channel: "dm:@alice", title: "Notes", reason: "read_only" } }), {
+    message: "dm:@alice is read-only on your current plan, so its pinned content can't be changed. Nothing was pushed.",
+    nextAction: "Tell whoever asked that this DM is read-only on your current plan, or copy the folder and push the copy as a new artifact into an active conversation.",
+  });
+  assert.deepEqual(formatArtifactError("CHANNEL_ANNOUNCEMENT_PUSH_FORBIDDEN", { publishing: true, details: { channel: "dm:@alice", title: "Notes", reason: "post_forbidden" } }), {
+    message: "You can't send messages in dm:@alice, so its pinned content can't be changed. Nothing was pushed.",
+    nextAction: "Tell whoever asked that you can't send messages in this DM, or copy the folder and push the copy as a new artifact into a conversation you can post in.",
+  });
 });
 
 test("#460: a push refused as the announcement of a shared channel the pusher's server has no copy of names no channel and no --target", async () => {

@@ -2,12 +2,11 @@ import assert from "node:assert/strict";
 import "./helpers/domSetup";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import { EXTERNAL_CHANNELS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import api from "../src/api/client";
 import CreateChannelDialog from "../src/components/channel/CreateChannelDialog";
 import type { ExternalInvitePreview } from "../src/components/channel/externalInvites";
 import { useChannelStore } from "../src/store/channelStore";
-import { resetServerFeatureFlagsForTests, setServerFeatureFlagForTests } from "../src/store/serverFeatureFlags";
+import { resetServerFeatureFlagsForTests } from "../src/store/serverFeatureFlags";
 import { useServerStore } from "../src/store/serverStore";
 import type { Server } from "../src/store/serverStore";
 import { TestIntlProvider } from "./helpers/intl";
@@ -42,7 +41,6 @@ function setup(options: { createFails?: unknown } = {}) {
     current: { id: SERVER_ID, slug: "acme", name: "Acme", plan: "pro", role: "owner" } as Server,
     members: [],
   });
-  setServerFeatureFlagForTests(SERVER_ID, EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, true);
   const createChannel = vi.fn(async () => {
     if (options.createFails) throw options.createFails;
     return CHANNEL;

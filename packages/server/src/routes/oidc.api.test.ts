@@ -168,6 +168,21 @@ test("standard OIDC discovery, authorization, PKCE, ID token, JWKS, and email cl
     // Scoping now travels in the path -- see the server-scoped issuer test,
     // which asserts the slug does reach the setup page via /oidc/<server>/.
     assert.equal(setupUrl.searchParams.get("server"), null);
+    assert.equal(setupUrl.searchParams.get("prompt"), null, "no prompt asked, none forwarded");
+
+    // #proj-workspace:#357: `prompt` values that ask for the person again reach the setup page, so a host that
+    // would skip an already-given confirm shows it; any other value is dropped.
+    const promptSetup = async (prompt: string) => {
+      const withPrompt = new URL(authorizeUrl);
+      withPrompt.searchParams.set("prompt", prompt);
+      const started = await fetch(withPrompt, { redirect: "manual" });
+      assert.equal(started.status, 302);
+      return new URL(started.headers.get("location")!).searchParams.get("prompt");
+    };
+    assert.equal(await promptSetup("consent"), "consent");
+    assert.equal(await promptSetup("login consent consent"), "login consent");
+    assert.equal(await promptSetup("none"), null);
+    assert.equal(await promptSetup("select_account"), null);
 
     const fragmentRedirectUrl = new URL(authorizeUrl);
     fragmentRedirectUrl.searchParams.set("redirect_uri", `${redirectUri}#fragment`);

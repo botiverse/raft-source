@@ -97,6 +97,17 @@ export type {
 export { createComputerTracer } from "./computerTracer";
 export type { ComputerApi, ListWorkspacesResult, WorkspaceEntry } from "./api";
 export {
+  DIAGNOSTICS_BUNDLE_MAX_ZIP_BYTES,
+  DIAGNOSTICS_SINCE_CHOICES,
+  resolveDiagnosticsWindow,
+} from "../diagnosticsExport";
+export type {
+  DiagnosticsManifest,
+  DiagnosticsSince,
+  DiagnosticsWindow,
+  ExportDiagnosticsResult,
+} from "../diagnosticsExport";
+export {
   ensureUsableUserSession,
   hasUnexpiredUserSessionShape,
   refreshUserSession,

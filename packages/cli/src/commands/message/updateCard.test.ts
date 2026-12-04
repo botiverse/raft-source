@@ -160,7 +160,7 @@ test("a card that breaks a rule is refused with its path and limit before any re
     messageId: MESSAGE_ID,
     card: cardFile({ ...CARD, elements: { ...CARD.elements, title: { type: "Text", props: { text: "" } } } }),
   });
-  assert.equal(err.code, "CARD_INVALID");
+  assert.equal(err.code, undefined);
   assert.match(err.message, /^Card invalid at card\.elements\.title\.props\.text \(text\): Text text is 1-500 characters/);
   assert.deepEqual(err.details, { path: "card.elements.title.props.text", limit: "text" });
   assert.equal(run.requests.length, 0);
@@ -171,7 +171,7 @@ test("409 card_revision_conflict when the card is not what this run sent: the ex
   const file = cardFile();
   const run = harness([CONFLICT, resolved, history(other, "Raft App 1.19.0 (11900001) · Expired")], ["Ready\n"]);
   const err = await failure(run, { messageId: "1a2b3c4d", card: file, expectedRevision: "2" });
-  assert.equal(err.code, "CARD_REVISION_CONFLICT");
+  assert.equal(err.code, "card_revision_conflict");
   assert.match(err.message, /^The card is at revision 3, not 2/);
   assert.deepEqual(err.details, { currentRevision: 3 });
   assert.equal(
@@ -213,14 +213,16 @@ test("the retry rule compares the card alone when no text was sent: the Server d
 test("the retry rule compares the text this run wrote: the same card with another text is still a conflict", async () => {
   const run = harness([CONFLICT, resolved, history(STORED_CARD, "Ready for testing, @bob\n")], ["Ready for testing, @alice\n"]);
   const err = await failure(run, { messageId: "1a2b3c4d", card: cardFile(), expectedRevision: "2" });
-  assert.equal(err.code, "CARD_REVISION_CONFLICT");
+  assert.equal(err.code, "card_revision_conflict");
+  assert.match(err.message, /^The card is at revision 3, not 2/);
+  assert.deepEqual(err.details, { currentRevision: 3 });
 });
 
 test("404: the one answer for every case, and the next step is a new message", async () => {
   const text = "No card message with this id that you can update. Updating works only on a card message you sent in the last 14 days, that is not deleted or retracted, in a conversation you can still post in; an unknown id gets this same answer. To show the new state, send a new message.";
   const file = cardFile();
   const err = await failure(harness([refusal(404, "message_card_not_found", text, { suggestedNextAction: "send a new message" })]), { messageId: MESSAGE_ID, card: file });
-  assert.equal(err.code, "MESSAGE_CARD_NOT_FOUND");
+  assert.equal(err.code, undefined);
   assert.equal(err.message, text);
   assert.equal(err.suggestedNextAction, `To show the new state, send a new message: raft message send --target <target> --card ${file}`);
 });
@@ -233,7 +235,8 @@ test("429: how many seconds to wait; the flag off: send text instead; a reused k
   assert.deepEqual(limited.details, { retryAfterSeconds: 12 });
 
   const off = await failure(harness([refusal(400, "message_cards_disabled", "Card messages are not enabled on this Server (flag message_cards); the card was not updated. Send a new message as text.")]), { messageId: MESSAGE_ID, card: cardFile() });
-  assert.equal(off.code, "MESSAGE_CARDS_DISABLED");
+  assert.equal(off.code, undefined);
+  assert.match(off.message, /^Card messages are not enabled on this Server/);
   assert.equal(off.suggestedNextAction, "Send a new message as text with raft message send.");
 
   const reused = await failure(harness([refusal(409, "idempotency_key_reused", "idempotencyKey was already used for an update of this card with a different card or content; nothing changed now. Use a new idempotencyKey for a different update.")]), { messageId: MESSAGE_ID, card: cardFile(), idempotencyKey: "k1" });

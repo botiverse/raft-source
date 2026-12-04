@@ -1,4 +1,5 @@
 import { createContext, useContext } from "react";
+import { artifactCommentPagePath, artifactFramedPagePath } from "@botiverse/raft-shared";
 import type { ArtifactFile, ArtifactId, ArtifactViewerData } from "@botiverse/raft-shared";
 
 import { cutsAtClipEdge, opensInFrame } from "./artifactDrawnKind";
@@ -37,6 +38,27 @@ export function shownFileOf(files: Files, path: string | null): ArtifactFile | n
   const entry = entryFileOf(files);
   if (path === null) return entry;
   return files.find((file) => file.path === path) ?? entry;
+}
+
+/**
+ * The file of the version a page names (Porthole's `./` address: P155 `place.page`, P156 `page`,
+ * `"./b.html"`): the server's rule (artifactCommentPagePath: without `./`, percent-decoded once; `./`
+ * alone the entry), then the file the content server answers that address with (Porthole's
+ * `lookupFile`: the file itself, `dir/` its `index.html`, `name` its `name.html`), or the file whose
+ * framed page it is (artifactFramedPagePath: `notes.md.html` is `notes.md`'s, `report.pdf.html`
+ * `report.pdf`'s). Null for none: no page, or one that is no file of this version (a not-found page,
+ * a single-page app's route).
+ */
+export function placedFilePath(files: Files, place: { page?: string } | null | undefined): string | null {
+  const page = place?.page;
+  const path = artifactCommentPagePath(typeof page === "string" && page.length > 2 && page.endsWith("/") ? `${page}index.html` : page);
+  if (path === null) return null;
+  if (path === "") return entryFileOf(files)?.path ?? null;
+  const has = (name: string) => files.some((file) => file.path === name);
+  if (has(path)) return path;
+  if (has(`${path}.html`)) return `${path}.html`;
+  const framedOf = path.endsWith(".html") ? path.slice(0, -".html".length) : null;
+  return framedOf !== null && has(framedOf) && artifactFramedPagePath(framedOf) === path ? framedOf : null;
 }
 
 /** The file the viewer shows of `data`'s version, and whether it is the entry. */

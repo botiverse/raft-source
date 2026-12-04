@@ -2,7 +2,7 @@ import { useCallback, useId, useMemo, useState } from "react";
 import type { ChangeEvent } from "react";
 import { useIntl } from "react-intl";
 import { Info, Search, TriangleAlert, X } from "lucide-react";
-import { Banner, BannerDescription, Button, InputGroup, InputGroupAddon, InputGroupInput } from "@botiverse/raft-ui";
+import { Banner, BannerDescription, BannerTitle, Button, InputGroup, InputGroupAddon, InputGroupInput, helperText } from "@botiverse/raft-ui";
 import SectionEyebrow from "../../components/ui/SectionEyebrow";
 import { useTopBarHost } from "../../components/topbar/topBarHostContext";
 import { formatShortcut, isApplePlatform, keyboardPlatform } from "../../utils/keyboardShortcuts";
@@ -102,7 +102,7 @@ export function ShortcutHelpList({ editable = false }: { editable?: boolean }) {
       {editable ? null : (
         <Banner status="info" size="sm" data-testid="keyboard-shortcuts-read-only">
           <Info aria-hidden />
-          <BannerDescription>{formatMessage({ id: "keyboardShortcuts.edit.readOnlyNote" })}</BannerDescription>
+          <BannerDescription>{helperText(formatMessage({ id: "keyboardShortcuts.edit.readOnlyNote" }), { why: "recovery", about: "keyboard shortcuts" })}</BannerDescription>
         </Banner>
       )}
       <div className="flex flex-col gap-2">
@@ -144,7 +144,8 @@ export function ShortcutHelpList({ editable = false }: { editable?: boolean }) {
         {editor.saveFailed ? (
           <Banner status="warning" size="sm" role="alert" data-testid="keyboard-shortcuts-save-failed">
             <TriangleAlert aria-hidden />
-            <BannerDescription>{formatMessage({ id: "keyboardShortcuts.edit.saveFailed" })}</BannerDescription>
+            {/* A failure is a status: the banner's title. */}
+            <BannerTitle>{formatMessage({ id: "keyboardShortcuts.edit.saveFailed" })}</BannerTitle>
           </Banner>
         ) : null}
       </div>

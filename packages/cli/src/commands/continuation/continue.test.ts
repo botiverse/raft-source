@@ -339,7 +339,7 @@ test("cont answers it: the command carries on from its question, finishes, and e
   assert.equal(spansNamed("cli.continuation.answered").length, 1);
 });
 
-// The daemon's answer tool (continuation_tool_v0): the launch sets
+// The daemon's answer tool (continuations_pilot_v0): the launch sets
 // RAFT_CONTINUATION_TOOL=answer_continuation in the runtime's env, and the
 // `raft __continue` the tool runs also gets RAFT_CONTINUATION_VIA=tool.
 const TOOL_ENV = { RAFT_CONTINUATION_TOOL: "answer_continuation" };
@@ -608,7 +608,7 @@ test("on the second question of an exchange, after the first answer wrote: refus
 
   const partRan = "Part of this command already ran and may have taken effect, so check before running anything again:";
   const check = `  raft message read --target "#ops"`;
-  const rerun = commands[0]!.rerun({ target: "#ops", body: PRIVATE.body });
+  const rerun = commands[0]!.rerun({ target: "#ops", body: PRIVATE.body }, []);
   const refusedWithCheck = (run: Run, opening: string) => {
     assertRefused(run, `${opening} ${partRan}\n${check}`);
     assert.ok(`${run.stdout}${run.stderr}`.includes(check), "the check line is there");

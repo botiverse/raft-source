@@ -11,10 +11,11 @@ import { hasInstalledAppLink } from "./useAppBotLink";
  * `?profile=`) doesn't put the page back on the link's scope, and neither do
  * Refresh and Back.
  *
- * Beside `?app_bot=` or `?installed_app=` it stays until `useAppBotLink`
- * handles those (once the list is read) and leaves with them in that hook's
- * one replace: two replaces from the same address would each put back what
- * the other removed. While it waits it is not applied a second time.
+ * Beside `?app_bot=` it stays until `useAppBotLink` handles the link (once
+ * the list is read) and the link leaves the address: two replaces from the
+ * same address would each put back what the other removed. While it waits
+ * it is not applied a second time. Beside an App's own address
+ * (`?installed_app=`, `?marketplace_app=`) it leaves at once; the address stays.
  */
 export function useAppsScopeLink(apply: (scope: ConnectedAppsTab) => void) {
   const location = useLocation();
@@ -36,7 +37,7 @@ export function useAppsScopeLink(apply: (scope: ConnectedAppsTab) => void) {
     if (hasInstalledAppLink(params)) return;
     params.delete(APPS_SCOPE_PARAM);
     const search = params.toString();
-    void navigate({ pathname: location.pathname, search: search ? `?${search}` : "", hash: location.hash }, { replace: true });
+    void navigate({ pathname: location.pathname, search: search ? `?${search}` : "", hash: location.hash }, { replace: true, state: location.state });
   });
   useEffect(() => {
     consume();

@@ -24,7 +24,7 @@ import { createServer } from "../services/serverService";
 import { createAgent } from "../services/agentService";
 import { placeAgentOnMachine } from "../test/agentMachineFixture";
 import { registerMachine } from "../services/machineService";
-import * as taskService from "../services/taskService";
+import { seedPreV2Task } from "../test/integration/preV2Task";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -84,9 +84,9 @@ async function makeShape(shape: ShapeName, channelId: string, ownerId: string) {
   const taskNumber = await nextNumber(channelId);
 
   if (shape === "v14") {
-    const { tasks: [row] } = await taskService.createTasks(
-      channelId, "user", ownerId, [{ title: `${shape} task` }],
-    );
+    // A `tasks` row + its plain host message, as v1.4 created it (task
+    // creation now always makes a v2 task, so the shape is seeded).
+    const { task: row } = await seedPreV2Task(channelId, "user", ownerId, `${shape} task`);
     return { id: row.id, taskNumber: row.taskNumber };
   }
 

@@ -4,14 +4,14 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 // SettingsPanel → ConnectedApps mounts the react-intl-migrated ConfirmDialog
 // (client-secret regen confirm), which needs an <IntlProvider> ancestor.
-import { openOwnAppEditor, yoursCard } from "./helpers/appsYours";
+import { openOwnAppEditor, openOwnAppTab, yoursCard } from "./helpers/appsYours";
 import { TestIntlProvider, renderWithIntl } from "./helpers/intl";
 import { chooseRegisterAppMenuItem } from "./helpers/registerAppMenu";
 import { OAUTH_CLIENT_CATEGORIES } from "@botiverse/raft-shared";
 import api from "../src/api/client";
 import RequestedScopeConsent from "../src/components/oauth/RequestedScopeConsent";
-import { SettingsPanel } from "../src/components/settings/SettingsPanel";
-import { McpAppEditor } from "../src/components/settings/mcpApps/McpAppEditor";
+import { IntegrationsSection } from "../src/features/apps/IntegrationsSection";
+import { McpAppDetail } from "../src/features/apps/McpAppDetail";
 import type { McpAppView } from "../src/components/settings/mcpApps/mcpAppApi";
 import { CONNECTED_APP_CATEGORY_LABEL_ID, matchesConnectedAppFilter } from "../src/features/apps/connected-apps/connectedAppCatalog";
 import {
@@ -44,6 +44,8 @@ import { resetServerFeatureFlagsForTests } from "../src/store/serverFeatureFlags
 import { useServerStore } from "../src/store/serverStore";
 import type { Server } from "../src/store/serverStore";
 import { serveMarketplaceListingsFromAppRecords } from "./helpers/marketplaceListings";
+import { openAppUpdateReview } from "./helpers/appUpdateReview";
+import { answeringLookupBatches } from "./helpers/clientLookupBatches";
 
 // The Marketplace tab reads pages of listings; these tests answer the App records.
 serveMarketplaceListingsFromAppRecords();
@@ -425,8 +427,7 @@ test("Connected Apps loads registered surfaces without depending on the retired 
             allowedScopes: ["openid", "profile", "identity", "agent:event:write"],
             createdAt: "2026-06-25T00:00:00.000Z",
             updatedAt: "2026-06-25T00:00:00.000Z",
-            installationId: "private-install",
-            installStatus: "active",
+            // Not installed here: its card opens the editor dialog (an installed one has its editor on its detail's tabs, D22).
           },
           {
             id: "pending-client",
@@ -586,7 +587,7 @@ test("Connected Apps loads registered surfaces without depending on the retired 
   render(
     <TestIntlProvider>
       <MemoryRouter>
-        <SettingsPanel tab="integrations" />
+        <IntegrationsSection />
       </MemoryRouter>
     </TestIntlProvider>,
   );
@@ -602,7 +603,7 @@ test("Connected Apps loads registered surfaces without depending on the retired 
   // Developer). Two scopes, each with its count.
   assert.deepEqual(
     Array.from(collection.children).map((card) => card.getAttribute("data-testid")),
-    ["market-client", "private-client", "published-client", "pending-client", "offline-client"].map((id) => `connected-app-item-${id}`),
+    ["market-client", "published-client", "private-client", "pending-client", "offline-client"].map((id) => `connected-app-item-${id}`),
   );
   assert.deepEqual(
     within(screen.getByTestId("connected-apps-tabs")).getAllByRole("radio").map((segment) => segment.textContent),
@@ -613,7 +614,7 @@ test("Connected Apps loads registered surfaces without depending on the retired 
   assert.ok(within(yoursTab).getByText("Reviewed shared notes."));
   assert.ok(within(collection).getByText("By Notes Workspace · 100+ servers"));
   assert.ok(within(collection).queryByRole("button", { name: "Edit" }) === null);
-  assert.ok(within(collection).queryByRole("button", { name: "Uninstall" }) === null);
+  assert.ok(within(collection).queryByRole("button", { name: /^Remove /u }) === null);
   assert.ok(within(collection).queryByRole("link") === null);
   assert.ok(!/MCP|Raft App/u.test(collection.textContent ?? ""), collection.textContent ?? "");
   // The card opens what the App's row opened. An App that offered nothing
@@ -627,9 +628,9 @@ test("Connected Apps loads registered surfaces without depending on the retired 
   const installedDetail = (await screen.findByTestId("connected-app-installed-uninstall")).closest('[role="dialog"]') as HTMLElement;
   assert.equal(within(installedDetail).getByRole("link").getAttribute("href"), "https://notes.example.com/app");
   assert.ok(within(installedDetail).queryByTestId("connected-app-installed-edit") === null, "another Server's App has no editor");
-  fireEvent.click(within(installedDetail).getByRole("button", { name: "Uninstall from this server" }));
-  assert.ok(await screen.findByText("Uninstall Marketplace Notes?"));
-  assert.ok(document.body.textContent?.includes(enMessages["settings.connectedApps.uninstallOfficialOptOut"]));
+  fireEvent.click(within(installedDetail).getByRole("button", { name: "Remove Marketplace Notes" }));
+  const remove = await screen.findByRole("dialog", { name: "Remove Marketplace Notes from Launch Server?" });
+  assert.ok(remove.textContent?.includes(enMessages["apps.detail.remove.line.officialOptOut"]));
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   fireEvent.click(screen.getByRole("button", { name: "Close installed app details" }));
   await waitFor(() => assert.ok(screen.queryByTestId("connected-app-installed-uninstall") === null));
@@ -642,14 +643,14 @@ test("Connected Apps loads registered surfaces without depending on the retired 
   // button that shows its value. No Type, no Category, no Sort.
   assert.ok(screen.getByTestId("connected-apps-search"));
   const originFilter = screen.getByRole("combobox", { name: "Source: All" });
-  assert.equal(originFilter.textContent, "All");
+  assert.equal(originFilter.textContent, "Source: All");
   assert.ok(screen.queryByTestId("apps-filter-type") === null);
   assert.ok(screen.queryByTestId("connected-apps-category-filter") === null);
   assert.ok(screen.queryByTestId("apps-filter-sort") === null);
   fireEvent.click(originFilter);
   assert.deepEqual(
     (await screen.findAllByRole("option")).map((option) => option.textContent),
-    ["All", "Internal", "Shared with you", "From marketplace"],
+    ["All", "Built in-house", "Shared", "Marketplace", "Custom MCP"],
   );
   fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
 
@@ -668,8 +669,8 @@ test("Connected Apps loads registered surfaces without depending on the retired 
   }
   fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
 
-  // Edit left the card too: an App built and installed here opens its
-  // installed detail, whose Edit opens the editor.
+  // Edit left the card too: an App built here and not installed here opens
+  // its editor dialog from its card.
   await openOwnAppEditor("Private Reports");
   const editor = await screen.findByTestId("connected-app-editor");
   // An existing App's logo field is its picture and Upload: no hint line (HelperText step 1, as an MCP App's).
@@ -710,6 +711,9 @@ test("Connected Apps loads registered surfaces without depending on the retired 
     ["Profile", "Login with Raft", "Installation setup", "App permissions", "Webhook", "Distribution", "Danger zone"],
   );
   const editorContent = within(editor).getByTestId("connected-app-editor-content");
+  // FormSection starts flush with its container, so the sections' scroller keeps the dialog body's inset on every
+  // side: without the top one the first section's status badge was cut against the head's seam (#triage:#644).
+  assert.ok(editorContent.querySelector(":scope > [data-slot=scroll-area-content]")?.classList.contains("p-(--surface-inset)"));
   assert.deepEqual(
     Array.from(editorContent.querySelectorAll('[data-testid^="connected-app-editor-section-"]')).map((section) => section.getAttribute("data-testid")?.replace("connected-app-editor-section-", "")),
     ["profile", "login", "setup", "permissions", "notifications", "distribution", "danger"],
@@ -731,7 +735,7 @@ test("Connected Apps loads registered surfaces without depending on the retired 
   assert.equal(deleteButton.getAttribute("data-slot"), "button");
   assert.ok(deleteButton.classList.contains("bg-danger"));
   assert.ok(deleteButton.classList.contains("border-sticker-ink"));
-  assert.ok(deleteButton.classList.contains("h-8"));
+  assert.ok(deleteButton.classList.contains("h-control-small"));
   assert.ok(deleteButton.classList.contains("text-control"));
   assert.equal(deleteButton.classList.contains("border-danger"), false);
   // The share controls live inside the actual editor form. Creating a link
@@ -754,7 +758,7 @@ test("Connected Apps loads registered surfaces without depending on the retired 
   assert.ok(within(privateModal as HTMLElement).getByText("Profile"));
   assert.ok(within(privateModal as HTMLElement).getByText("Login with Raft"));
   assert.ok(within(privateModal as HTMLElement).getByText("Distribution"));
-  assert.ok(within(privateModal as HTMLElement).getByText("Danger zone"));
+  assert.ok(within(privateModal as HTMLElement).getByText("Remove from Launch Server"));
   assert.ok(within(privateModal as HTMLElement).getByText("Scopes this app may ask for when a human or agent connects."));
   assert.equal(within(privateModal as HTMLElement).getAllByText("Declared access").length, 1);
   assert.ok(within(privateModal as HTMLElement).queryByText("Read note metadata.") === null);
@@ -769,7 +773,7 @@ test("Connected Apps loads registered surfaces without depending on the retired 
   assert.ok(notificationChip.hasAttribute("data-base-ui-tooltip-trigger"), "scope chip description now rides the RUI tooltip trigger");
   // A scope that needs a resource is the cyan-soft (info) token chip.
   assert.ok(notificationChip.classList.contains("bg-info-soft"));
-  assert.ok(within(privateModal as HTMLElement).getByRole("button", { name: "Uninstall from this server" }));
+  assert.ok(within(privateModal as HTMLElement).getByRole("button", { name: "Remove Marketplace Notes" }));
   fireEvent.click(within(privateModal as HTMLElement).getByRole("button", { name: "Close app detail" }));
 
 
@@ -839,7 +843,7 @@ test("Connected Apps detail modal renders cataloged zh-cn headings and App Notif
   render(
     <TestIntlProvider locale="zh-cn">
       <MemoryRouter>
-        <SettingsPanel tab="integrations" />
+        <IntegrationsSection />
       </MemoryRouter>
     </TestIntlProvider>,
   );
@@ -922,7 +926,7 @@ test("Connected Apps gives members the full read surface without management acti
     if (url === "/integrations/overview") return { data: [] };
     // MCP Apps are Apps too: members read their list (and see them in Installed / My apps).
     if (url === "/mcp/apps") return { data: { apps: [] } };
-    // The person's own link-preview answers (the Link Previews row after the Apps).
+    // The person's own link-preview answers: an installed App's details read them for its switch.
     if (url === "/integrations/link-preview-consents") return { data: { allowed: [], declined: [] } };
     throw new Error(`unexpected GET ${url}`);
   }) as typeof api.get;
@@ -930,7 +934,7 @@ test("Connected Apps gives members the full read surface without management acti
   render(
     <TestIntlProvider>
       <MemoryRouter>
-        <SettingsPanel tab="integrations" />
+        <IntegrationsSection />
       </MemoryRouter>
     </TestIntlProvider>,
   );
@@ -944,9 +948,7 @@ test("Connected Apps gives members the full read surface without management acti
   assert.ok(screen.queryByTestId("connected-apps-marketplace-tab") === null);
   await waitFor(() => assert.deepEqual(new Set(getCalls), new Set([
     "/integrations/clients",
-    "/integrations/link-preview-consents",
     "/integrations/marketplace",
-    "/integrations/overview",
     "/mcp/apps",
   ])));
   assert.ok(screen.queryByTestId("connected-apps-built-in-band") === null);
@@ -962,7 +964,7 @@ test("Connected Apps gives members the full read surface without management acti
   }
   // A member reads an installed App's detail, as before; it offers no Edit and no Uninstall.
   fireEvent.click(yoursCard(yoursTab, "Server Reports"));
-  await screen.findByText("Login with Raft access");
+  await screen.findByTestId("connected-app-privacy-keeps");
   assert.ok(screen.queryByTestId("connected-app-installed-edit") === null);
   assert.ok(screen.queryByTestId("connected-app-installed-uninstall") === null);
   assert.ok(screen.queryByTestId("connected-app-editor") === null);
@@ -1023,7 +1025,7 @@ test("Connected Apps edit drawer regenerates a client secret and reveals it once
   render(
     <TestIntlProvider>
       <MemoryRouter>
-        <SettingsPanel tab="integrations" />
+        <IntegrationsSection />
       </MemoryRouter>
     </TestIntlProvider>,
   );
@@ -1112,6 +1114,8 @@ test("Connected Apps renders reviewed App Notifications state for developers and
     requested_groups: ["agent", "server"],
     requested_events: ["agent.model_changed", "server.plan_changed"],
     requested_scopes: ["openid", "profile"],
+    approved_scopes: ["openid", "profile"],
+    new_scopes: [],
     approved_groups: ["server"],
     subscribed_events: ["server.plan_changed"],
     effective_groups: ["server"],
@@ -1180,7 +1184,7 @@ test("Connected Apps renders reviewed App Notifications state for developers and
   render(
     <TestIntlProvider>
       <MemoryRouter>
-        <SettingsPanel tab="integrations" />
+        <IntegrationsSection />
       </MemoryRouter>
     </TestIntlProvider>,
   );
@@ -1267,39 +1271,50 @@ test("Connected Apps renders reviewed App Notifications state for developers and
   assert.ok(document.activeElement === installedDetailsTrigger);
   fireEvent.click(installedDetailsTrigger);
   let installedPanel = await screen.findByTestId("installed-app-notifications");
-  assert.ok(within(installedPanel).getByText("Approved data"));
+  // Only what waits on an admin is here (Approve update); what the App may read is the Privacy card's.
+  assert.equal(installedPanel.getAttribute("data-presentation"), "review");
+  assert.ok(within(installedPanel).queryByText("Approved data") === null);
   fireEvent.click(screen.getByRole("button", { name: "Close installed app details" }));
   fireEvent.click(installedDetailsTrigger);
   installedPanel = await screen.findByTestId("installed-app-notifications");
-  assert.ok(within(installedPanel).getByText("Approved data"));
-  assert.ok(within(installedPanel).getByText("Developer subscriptions"));
-  assert.ok(within(installedPanel).getByText("Active events"));
-  assert.equal(within(installedPanel).getAllByText("Plan status changed").length, 2);
+  // The installation Approve update read: its approved login scopes, its approved data, and what the update adds, marked.
+  const sees = await screen.findByTestId("connected-app-privacy-sees");
+  assert.deepEqual(
+    within(sees).getAllByTestId("connected-app-privacy-sees-line").map((line) => line.textContent),
+    // openid says only that someone signed in: no line of its own.
+    ["Your name and avatar"],
+  );
+  assert.deepEqual(
+    within(sees).getAllByTestId("connected-app-privacy-reads-line").map((line) => line.textContent),
+    ["The server and members’ roles", "The agent listAwaiting approval"],
+  );
   assert.ok(within(installedPanel).queryByRole("checkbox") === null);
   assert.ok(within(installedPanel).queryByText("Manage server approval") === null);
-  // No summary of the permission model under the heading (HelperText step 1); the approval banner below names the consequence.
+  // No summary of the permission model under the heading (HelperText step 1); the update's banner names the consequence.
   assert.ok(!installedPanel.textContent?.includes("independent of user login"), installedPanel.textContent ?? "");
-  const approvalBanner = within(installedPanel).getByTestId("app-notifications-approval-required");
-  assert.ok(within(approvalBanner).getByText("This app requests new access. Review it before approving the update; until then it keeps the access you approved."));
-  // The banner lists the whole set Approve Update sends back,
-  // the groups and login scopes, with only the additions marked New.
-  const approvalSet = within(approvalBanner).getByTestId("app-permission-set");
-  const groupRow = (group: string) => approvalSet.querySelector(`[data-app-permission-kind="group"][data-app-permission-value="${group}"]`);
-  const agentRow = groupRow("agent");
-  const serverRow = groupRow("server");
-  assert.ok(agentRow !== null && serverRow !== null);
-  assert.ok(within(agentRow as HTMLElement).getByText("Agent · read"));
-  assert.ok(within(agentRow as HTMLElement).getByText("New in this update"));
-  assert.ok(within(serverRow as HTMLElement).getByText("Server · read"));
-  assert.ok(within(serverRow as HTMLElement).queryByText("New in this update") === null);
-  assert.ok(approvalSet.querySelector('[data-app-permission-kind="scope"][data-app-permission-value="openid"]') !== null);
-  assert.ok(approvalSet.querySelector('[data-app-permission-kind="scope"][data-app-permission-value="profile"]') !== null);
-  fireEvent.click(within(installedPanel).getByRole("button", { name: "Approve update" }));
-  await waitFor(() => assert.ok(within(installedPanel).queryByRole("button", { name: "Approve update" }) === null));
+  assert.equal(within(installedPanel).getByTestId("app-update-pending").getAttribute("data-app-update-kinds"), "groups");
+  // Its review leads with what the update adds; the rest of the set Approve Update sends back folds under it.
+  const review = await openAppUpdateReview();
+  assert.ok(within(review).queryByTestId("app-update-review-scopes") === null, "no scope changed");
+  const groups = within(review).getByTestId("app-update-review-groups");
+  const addedAgent = groups.querySelector('[data-app-update-kind="group"][data-app-update-item="agent"]');
+  assert.equal(addedAgent?.getAttribute("data-app-update-change"), "added");
+  // Named as the Privacy card names it, with what it covers under it.
+  assert.ok(within(addedAgent as HTMLElement).getByText("The agent list"));
+  assert.ok(within(addedAgent as HTMLElement).getByText("Directory, profiles, and status"));
+  fireEvent.click(within(groups).getByRole("button", { name: "1 more unchanged" }));
+  assert.equal(groups.querySelector('[data-app-update-item="server"]')?.getAttribute("data-app-update-change"), "unchanged");
+  fireEvent.click(within(review).getByRole("button", { name: "Approve update" }));
+  // Approved: nothing waits, so the review leaves, and the Privacy card reads both groups as approved.
+  await waitFor(() => assert.ok(screen.queryByTestId("installed-app-notifications") === null));
+  await waitFor(() => assert.deepEqual(
+    within(screen.getByTestId("connected-app-privacy-sees")).getAllByTestId("connected-app-privacy-reads-line").map((line) => line.textContent),
+    ["The server and members’ roles", "The agent list"],
+  ));
   // Uninstall is in the same detail (the card has no Uninstall button).
-  assert.ok(within(installedTab).queryByRole("button", { name: "Uninstall", hidden: true }) === null);
+  assert.ok(within(installedTab).queryByRole("button", { name: /^Remove /u, hidden: true }) === null);
   fireEvent.click(screen.getByTestId("connected-app-installed-uninstall"));
-  assert.ok(await screen.findByText("Uninstall Installed Alerts?"));
+  assert.ok(await screen.findByRole("dialog", { name: "Remove Installed Alerts from Launch Server?" }));
 });
 
 test("Connected Apps saves category and declared scopes before requesting marketplace review", async () => {
@@ -1349,7 +1364,7 @@ test("Connected Apps saves category and declared scopes before requesting market
   render(
     <TestIntlProvider>
       <MemoryRouter>
-        <SettingsPanel tab="integrations" />
+        <IntegrationsSection />
       </MemoryRouter>
     </TestIntlProvider>,
   );
@@ -1373,6 +1388,70 @@ test("Connected Apps saves category and declared scopes before requesting market
     enableBot: false,
   }]);
   assert.deepEqual(postCalls, [{ url: "/integrations/clients/publish-client/request-publish", body: undefined }]);
+});
+
+test("Connected Apps keeps the scopes the editor has no control for when a scope is toggled and saved (#proj-apps:#118)", async () => {
+  resetStores();
+  // agent:voice and agent:action_request:write are not public: the editor shows neither, so a save must send them back.
+  const client = {
+    id: "hidden-scopes-client",
+    clientId: "hidden-scopes-client",
+    appType: "server_local",
+    name: "Voice Desk",
+    description: "Asks agents questions.",
+    homepageUrl: "https://voice.example.com",
+    returnUrl: "https://voice.example.com/callback",
+    logoUrl: null,
+    publishStatus: "private",
+    category: "Infrastructure",
+    agentManifestUrl: null,
+    allowedScopes: ["openid", "profile", "identity", "agent:voice", "agent:event:write", "agent:action_request:write"],
+    createdAt: "2026-06-25T00:00:00.000Z",
+    updatedAt: "2026-06-25T00:00:00.000Z",
+  };
+  const patchBodies: Array<{ allowedScopes?: string[] }> = [];
+  api.get = (async (url: string) => {
+    if (url === "/integrations/clients") return { data: [client] };
+    if (url === "/integrations/built-in") return { data: [] };
+    if (url === "/integrations/marketplace") return { data: [] };
+    if (url === "/integrations/overview") return { data: [] };
+    if (url === "/integrations/clients/hidden-scopes-client/share-links") {
+      throw { response: { status: 404, data: { error: "not found" } } };
+    }
+    throw new Error(`unexpected GET ${url}`);
+  }) as typeof api.get;
+  api.patch = (async (url: string, body: { allowedScopes?: string[] }) => {
+    assert.equal(url, "/integrations/clients/hidden-scopes-client");
+    patchBodies.push(body);
+    return { data: client };
+  }) as typeof api.patch;
+  const postCalls: string[] = [];
+  api.post = (async (url: string) => {
+    if (url === "/feature-flags/evaluate") return { data: { evaluations: [] } };
+    postCalls.push(url);
+    return { data: { ...client, publishStatus: "publish_requested" } };
+  }) as typeof api.post;
+
+  render(
+    <TestIntlProvider>
+      <MemoryRouter>
+        <IntegrationsSection />
+      </MemoryRouter>
+    </TestIntlProvider>,
+  );
+
+  await openOwnAppEditor();
+  // A toggle rebuilds the picker's value from the scopes it shows: agent:voice used to go here.
+  fireEvent.click(screen.getByRole("checkbox", { name: "email" }));
+  fireEvent.click(screen.getByRole("button", { name: "Request publish" }));
+  await waitFor(() => assert.equal(postCalls.length, 1));
+  assert.equal(patchBodies.length, 1);
+  const sent = patchBodies[0]!.allowedScopes ?? [];
+  assert.ok(sent.includes("email"), "the toggled scope is sent");
+  assert.ok(sent.includes("agent:event:write"), "a scope the editor shows stays");
+  assert.ok(sent.includes("agent:voice"), "agent:voice is kept");
+  assert.ok(sent.includes("agent:action_request:write"), "agent:action_request:write is kept");
+  assert.equal(new Set(sent).size, sent.length, "no scope is sent twice");
 });
 
 test("Connected Apps withdraws a publish request still waiting for review, keeping the app", async () => {
@@ -1411,7 +1490,7 @@ test("Connected Apps withdraws a publish request still waiting for review, keepi
   render(
     <TestIntlProvider>
       <MemoryRouter>
-        <SettingsPanel tab="integrations" />
+        <IntegrationsSection />
       </MemoryRouter>
     </TestIntlProvider>,
   );
@@ -1469,7 +1548,7 @@ test("Connected Apps editor: an owner switches the server vouch at once; a failu
   render(
     <TestIntlProvider>
       <MemoryRouter>
-        <SettingsPanel tab="integrations" />
+        <IntegrationsSection />
       </MemoryRouter>
     </TestIntlProvider>,
   );
@@ -1492,9 +1571,9 @@ test("Connected Apps editor: an owner switches the server vouch at once; a failu
   assert.deepEqual(putCalls.at(-1), { url: "/integrations/clients/local-client/server-vouch", body: { vouched: false } });
 });
 
-test("MCP App editor: an owner switches the server vouch at once (the Raft App switch, on the MCP endpoint); a failure leaves it as it was", async () => {
+test("MCP App details: an owner turns the server vouch on from Who can use it, after its confirmation, on the MCP endpoint; a failed off leaves it on", async () => {
   resetStores();
-  const view: McpAppView = {
+  let view: McpAppView = {
     id: "mcp-app-1",
     rootAppId: null,
     kind: "mcp",
@@ -1523,14 +1602,20 @@ test("MCP App editor: an owner switches the server vouch at once (the Raft App s
   }) as typeof api.get;
   api.put = (async (url: string, body: { vouched: boolean }) => {
     putCalls.push({ url, body });
-    if (failNext) throw { response: { status: 403, data: { error: "manageExternalAuth capability required" } } };
-    return { data: { ...view, serverVouched: body.vouched, serverVouchedAt: body.vouched ? "2026-11-16T00:00:00.000Z" : null } };
+    if (failNext) throw { response: { status: 403, data: { error: "Only server owners and admins can vouch for an App." } } };
+    view = { ...view, serverVouched: body.vouched, serverVouchedAt: body.vouched ? "2026-11-16T00:00:00.000Z" : null };
+    return { data: view };
   }) as unknown as typeof api.put;
+  // Never checked, so opening the details checks the server in the background (#587 site 9).
+  api.post = (async () => ({ data: view })) as unknown as typeof api.post;
 
   render(
     <TestIntlProvider>
       <MemoryRouter>
-        <McpAppEditor appId="mcp-app-1" onBrowseMarketplace={() => {}} canManage onClose={() => {}} onChanged={() => {}} />
+        <McpAppDetail
+          appId="mcp-app-1" listItem={null} tab="overview" onTabChange={() => {}} canManage serverName="Launch Server"
+          onClose={() => {}} onChanged={() => {}} onDeleted={() => {}}
+        />
       </MemoryRouter>
     </TestIntlProvider>,
   );
@@ -1540,13 +1625,17 @@ test("MCP App editor: an owner switches the server vouch at once (the Raft App s
   const vouchSwitch = () => screen.getByTestId("connected-app-server-vouch-switch");
   assert.equal(vouchSwitch().getAttribute("aria-checked"), "false");
 
+  // On asks first (as All agents does), then is sent to the MCP App's endpoint.
   fireEvent.click(vouchSwitch());
+  assert.ok(await screen.findByTestId("agent-access-change-confirm"));
+  assert.deepEqual(putCalls, []);
+  fireEvent.click(screen.getByTestId("agent-access-change-confirm-button"));
   await waitFor(() => assert.equal(vouchSwitch().getAttribute("aria-checked"), "true"));
   assert.deepEqual(putCalls, [{ url: "/mcp/apps/mcp-app-1/server-vouch", body: { vouched: true } }]);
 
   failNext = true;
   fireEvent.click(vouchSwitch());
-  await waitFor(() => assert.ok(screen.queryByText("manageExternalAuth capability required") !== null, "the failure is shown"));
+  await waitFor(() => assert.ok(screen.queryByText("Only server owners and admins can vouch for an App.") !== null, "the failure is shown"));
   assert.equal(vouchSwitch().getAttribute("aria-checked"), "true", "still on");
   assert.deepEqual(putCalls.at(-1), { url: "/mcp/apps/mcp-app-1/server-vouch", body: { vouched: false } });
 });
@@ -1564,7 +1653,7 @@ test("Connected Apps register form locks identity scopes and toggles agent messa
   render(
     <TestIntlProvider>
       <MemoryRouter>
-        <SettingsPanel tab="integrations" />
+        <IntegrationsSection />
       </MemoryRouter>
     </TestIntlProvider>,
   );
@@ -1679,7 +1768,7 @@ test("Connected Apps creates Agent read without webhook and retries permission f
   render(
     <TestIntlProvider>
       <MemoryRouter>
-        <SettingsPanel tab="integrations" />
+        <IntegrationsSection />
       </MemoryRouter>
     </TestIntlProvider>,
   );
@@ -1715,7 +1804,7 @@ test("Login with Raft setup page renders fetched app identity details", async ()
   resetStores();
   window.history.pushState({}, "", "/login-with-raft/setup?client_id=orbital-notes&return_to=https%3A%2F%2Forbital.example.com%2Freturn&state=setup-state");
 
-  api.get = (async (url: string) => {
+  api.get = answeringLookupBatches((async (url: string) => {
     if (url === "/oauth/clients/lookup") {
       return {
         data: {
@@ -1730,7 +1819,7 @@ test("Login with Raft setup page renders fetched app identity details", async ()
       };
     }
     throw new Error(`unexpected GET ${url}`);
-  }) as typeof api.get;
+  }) as typeof api.get);
 
   render(<TestIntlProvider><HumanLoginSetupPage /></TestIntlProvider>);
 
@@ -1808,7 +1897,7 @@ test("standard OIDC setup preserves redirect, state, nonce, PKCE, and email scop
   window.history.pushState({}, "", `/login-with-raft/setup?${params}`);
 
   const lookupServerIds: string[] = [];
-  api.get = (async (url: string, config?: { params?: { server_id?: string; scope?: string } }) => {
+  api.get = answeringLookupBatches((async (url: string, config?: { params?: { server_id?: string; scope?: string } }) => {
     if (url !== "/oauth/clients/lookup") throw new Error(`unexpected GET ${url}`);
     lookupServerIds.push(config?.params?.server_id ?? "");
     assert.equal(config?.params?.server_id, ownerServer.id);
@@ -1826,7 +1915,7 @@ test("standard OIDC setup preserves redirect, state, nonce, PKCE, and email scop
         scopeValidation: { allowed: true, reason: null, disallowedScopes: [] },
       },
     };
-  }) as typeof api.get;
+  }) as typeof api.get);
 
   let postedBody: Record<string, unknown> | null = null;
   api.post = (async (url: string, body?: unknown) => {
@@ -1869,7 +1958,7 @@ test("standard OIDC setup explains client-disallowed scopes before authorization
   });
   window.history.pushState({}, "", `/login-with-raft/setup?${params}`);
 
-  api.get = (async (url: string, config?: { params?: { scope?: string } }) => {
+  api.get = answeringLookupBatches((async (url: string, config?: { params?: { scope?: string } }) => {
     if (url !== "/oauth/clients/lookup") throw new Error(`unexpected GET ${url}`);
     assert.equal(config?.params?.scope, "openid profile email");
     return {
@@ -1885,7 +1974,7 @@ test("standard OIDC setup explains client-disallowed scopes before authorization
         scopeValidation: { allowed: false, reason: "not_allowed", disallowedScopes: ["email"] },
       },
     };
-  }) as typeof api.get;
+  }) as typeof api.get);
 
   let postCount = 0;
   api.post = (async () => {
@@ -1950,12 +2039,12 @@ test("Login with Raft shows a suspended installation as unavailable with its rea
     returnUrl: "https://orbital.example.com/return",
     logoUrl: null,
   };
-  api.get = (async (url: string, config?: { params?: { server_id?: string } }) => {
+  api.get = answeringLookupBatches((async (url: string, config?: { params?: { server_id?: string } }) => {
     if (url !== "/oauth/clients/lookup") throw new Error(`unexpected GET ${url}`);
     return config?.params?.server_id === suspendedServer.id
       ? { data: { ...baseClient, availability: "suspended" } }
       : { data: { ...baseClient, marketplace: true, availability: "ready" } };
-  }) as typeof api.get;
+  }) as typeof api.get);
   const postUrls: string[] = [];
   api.post = (async (url: string) => {
     if (url === "/feature-flags/evaluate") return { data: { evaluations: [] } };
@@ -1982,7 +2071,7 @@ test("Login with Raft explains a suspension when it is the app's only Server, in
   resetStores();
   useServerStore.setState({ servers: [ownerServer], current: ownerServer, members: [], loading: false } as never);
   window.history.pushState({}, "", "/login-with-raft/setup?client_id=private-notes&return_to=https%3A%2F%2Fnotes.example.com%2Freturn");
-  api.get = (async (url: string) => {
+  api.get = answeringLookupBatches((async (url: string) => {
     if (url !== "/oauth/clients/lookup") throw new Error(`unexpected GET ${url}`);
     return {
       data: {
@@ -1996,7 +2085,7 @@ test("Login with Raft explains a suspension when it is the app's only Server, in
         availability: "suspended",
       },
     };
-  }) as typeof api.get;
+  }) as typeof api.get);
   let postCount = 0;
   api.post = (async () => {
     postCount += 1;
@@ -2049,7 +2138,7 @@ test("public Marketplace setup always lists installed and uninstalled Servers to
   } as never);
   window.history.pushState({}, "", "/login-with-raft/setup?client_id=orbital-notes&return_to=https%3A%2F%2Forbital.example.com%2Freturn");
 
-  api.get = (async (url: string, config?: { params?: { server_id?: string } }) => {
+  api.get = answeringLookupBatches((async (url: string, config?: { params?: { server_id?: string } }) => {
     if (url !== "/oauth/clients/lookup") throw new Error(`unexpected GET ${url}`);
     const serverId = config?.params?.server_id;
     const baseClient = {
@@ -2078,7 +2167,7 @@ test("public Marketplace setup always lists installed and uninstalled Servers to
         installation: { serverId, canInstall: serverId === adminServer.id },
       },
     };
-  }) as typeof api.get;
+  }) as typeof api.get);
   const postUrls: string[] = [];
   const installBodies: unknown[] = [];
   let resolveInstall!: () => void;
@@ -2204,7 +2293,7 @@ test("Login with Raft install shows the app's new set after a 409 and sends that
   const adminServer: Server = { ...ownerServer, id: "server-2", name: "Build Server", slug: "build", role: "admin" };
   useServerStore.setState({ servers: [adminServer], current: adminServer, members: [], loading: false } as never);
   window.history.pushState({}, "", "/login-with-raft/setup?client_id=orbital-notes&return_to=https%3A%2F%2Forbital.example.com%2Freturn");
-  api.get = (async (url: string, config?: { params?: { server_id?: string } }) => {
+  api.get = answeringLookupBatches((async (url: string, config?: { params?: { server_id?: string } }) => {
     if (url !== "/oauth/clients/lookup") throw new Error(`unexpected GET ${url}`);
     return {
       data: {
@@ -2222,7 +2311,7 @@ test("Login with Raft install shows the app's new set after a 409 and sends that
         installation: { serverId: config?.params?.server_id, canInstall: true },
       },
     };
-  }) as typeof api.get;
+  }) as typeof api.get);
   const installBodies: unknown[] = [];
   api.post = (async (url: string, body?: unknown) => {
     if (url !== "/integrations/marketplace/app-1/install") throw new Error(`unexpected POST ${url}`);
@@ -2273,7 +2362,7 @@ test("Login with Raft setup page blocks agent messaging scopes and shows exact r
     "/login-with-raft/setup?client_id=orbital-notes&return_to=https%3A%2F%2Forbital.example.com%2Freturn&scope=openid%20profile%20identity%20agent%3Aevent%3Awrite%20agent%3Anotification%3Awrite%20agent%3Aaction_request%3Awrite%20unknown%20unknown",
   );
 
-  api.get = (async (url: string) => {
+  api.get = answeringLookupBatches((async (url: string) => {
     if (url === "/oauth/clients/lookup") {
       return {
         data: {
@@ -2288,7 +2377,7 @@ test("Login with Raft setup page blocks agent messaging scopes and shows exact r
       };
     }
     throw new Error(`unexpected GET ${url}`);
-  }) as typeof api.get;
+  }) as typeof api.get);
 
   render(<TestIntlProvider><HumanLoginSetupPage /></TestIntlProvider>);
 
@@ -2324,7 +2413,7 @@ test("Login with Raft setup page renders empty requested-scope fallback for unre
     "/login-with-raft/setup?client_id=orbital-notes&return_to=https%3A%2F%2Forbital.example.com%2Freturn&scope=%20unknown%20%20",
   );
 
-  api.get = (async (url: string) => {
+  api.get = answeringLookupBatches((async (url: string) => {
     if (url === "/oauth/clients/lookup") {
       return {
         data: {
@@ -2340,7 +2429,7 @@ test("Login with Raft setup page renders empty requested-scope fallback for unre
       };
     }
     throw new Error(`unexpected GET ${url}`);
-  }) as typeof api.get;
+  }) as typeof api.get);
 
   render(<TestIntlProvider><HumanLoginSetupPage /></TestIntlProvider>);
 
@@ -2417,15 +2506,14 @@ test("private app invite page lists the app's whole permission set and sends it 
 
   renderInvitePage();
 
-  const page = await screen.findByTestId("integration-invite-page");
-  assert.ok(page.className.includes("h-full"));
-  // The page scrolls itself, in a raft-ui ScrollArea.
-  assertScrollAreaRailsOn(page, { ownContainer: false, trigger: "hover" });
-  assert.ok(await screen.findByText("Installing approves for this Server:"));
+  await screen.findByTestId("integration-invite-page");
+  // The page scrolls in the brand frame's raft-ui ScrollArea, as the other signed-in invite pages.
+  assertScrollAreaRailsOn(screen.getByTestId("auth-brand-scroller"), { ownContainer: false, trigger: "hover" });
+  assert.ok(await screen.findByText(`Adding it to ${ownerServer.name} approves:`));
   assert.deepEqual(listedPermissions("scope"), ["openid", "profile", "identity", "agent:event:write", "agent:notification:write"]);
   assert.deepEqual(listedPermissions("group"), ["channel"]);
 
-  fireEvent.click(screen.getByRole("button", { name: "Install app" }));
+  fireEvent.click(screen.getByRole("button", { name: "Add Orbital Notes" }));
   await waitFor(() => assert.equal(posts.length, 1));
   assert.equal(posts[0]!.url, "/integration-invites/share-token/install");
   assert.deepEqual(posts[0]!.body, {
@@ -2449,10 +2537,10 @@ test("private app invite page with no declared scopes shows and sends the defaul
 
   renderInvitePage();
 
-  await screen.findByText("Installing approves for this Server:");
+  await screen.findByText(`Adding it to ${ownerServer.name} approves:`);
   assert.deepEqual(listedPermissions("scope"), ["openid", "profile", "identity"]);
   assert.deepEqual(listedPermissions("group"), []);
-  fireEvent.click(screen.getByRole("button", { name: "Install app" }));
+  fireEvent.click(screen.getByRole("button", { name: "Add Orbital Notes" }));
   await waitFor(() => assert.equal(posts.length, 1));
   assert.deepEqual(posts[0], { serverId: ownerServer.id, expected_scopes: ["openid", "profile", "identity"], expected_groups: [] });
 });
@@ -2479,13 +2567,13 @@ test("private app invite page shows the app's new set after a permissions-change
 
   renderInvitePage();
 
-  await screen.findByText("Installing approves for this Server:");
-  fireEvent.click(screen.getByRole("button", { name: "Install app" }));
-  assert.ok(await screen.findByText("This app's permissions just changed. Review the current permissions below, then install again."));
+  await screen.findByText(`Adding it to ${ownerServer.name} approves:`);
+  fireEvent.click(screen.getByRole("button", { name: "Add Orbital Notes" }));
+  assert.ok(await screen.findByText("This app's permissions just changed. Review the current permissions below, then add it again."));
   assert.deepEqual(listedPermissions("scope"), ["openid", "profile", "email"]);
   assert.deepEqual(listedPermissions("group"), ["channel", "agent"]);
 
-  fireEvent.click(screen.getByRole("button", { name: "Install app" }));
+  fireEvent.click(screen.getByRole("button", { name: "Add Orbital Notes" }));
   await waitFor(() => assert.equal(posts.length, 2));
   assert.deepEqual(posts[1], { serverId: ownerServer.id, expected_scopes: ["openid", "profile", "email"], expected_groups: ["channel", "agent"] });
 });
@@ -2504,15 +2592,41 @@ test("private app invite page names the link's one target server instead of offe
 
   renderInvitePage();
 
-  const target = await screen.findByTestId("integration-invite-target");
-  assert.ok(within(target).getByText(ownerServer.name));
-  assert.ok(within(target).getByText(`/${ownerServer.slug}`));
+  // The head says what is shared and by whom; the step names the link's one target.
+  const sharedBy = await screen.findByTestId("integration-invite-shared-by");
+  assert.equal(sharedBy.textContent, "Orbital on Publisher Server shared Orbital Notes with you.");
+  const target = screen.getByTestId("integration-invite-target");
+  assert.ok(within(target).getByText(`This link adds the app once, and only to ${ownerServer.name}.`));
   assert.ok(screen.queryByRole("combobox") === null, "one target: nothing to choose");
-  assert.ok(screen.getByText(enMessages["pages.integrationInvite.singleUseNote"]));
-  fireEvent.click(screen.getByRole("button", { name: "Install app" }));
+  // The developer's details stay off the admin's page: no client ID, no callback address.
+  const pageText = screen.getByTestId("integration-invite-page").textContent ?? "";
+  assert.equal(pageText.includes("orbital-notes"), false);
+  assert.equal(pageText.includes("/return"), false);
+  fireEvent.click(screen.getByRole("button", { name: "Add Orbital Notes" }));
   await waitFor(() => assert.equal(posts.length, 1));
   assert.equal((posts[0] as { serverId: string }).serverId, ownerServer.id);
-  assert.ok(await screen.findByRole("button", { name: "Open Settings" }));
+  assert.ok(await screen.findByRole("button", { name: "View Orbital Notes" }));
+});
+
+test("private app invite page asks who can use it, preselected as the App suggests, and sends the choice with Add", async () => {
+  resetStores();
+  api.get = (async (url: string) => {
+    if (url === "/integration-invites/share-token") return { data: { ...inviteResponse(), client: { ...inviteResponse().client, agentAccessDefault: "selected" } } };
+    throw new Error(`unexpected GET ${url}`);
+  }) as typeof api.get;
+  const posts: unknown[] = [];
+  api.post = (async (_url: string, body?: unknown) => {
+    posts.push(body);
+    return { data: { ...inviteResponse(), manageableServers: [{ ...inviteResponse().manageableServers[0]!, installedAt: "2026-10-20T00:00:00.000Z" }] } };
+  }) as typeof api.post;
+
+  renderInvitePage();
+
+  const choice = await screen.findByTestId("apps-install-agent-access");
+  assert.ok(within(choice).getByTestId("apps-install-agent-access-suggests"));
+  fireEvent.click(screen.getByRole("button", { name: "Add Orbital Notes" }));
+  await waitFor(() => assert.equal(posts.length, 1));
+  assert.equal((posts[0] as { agentAccess?: string }).agentAccess, "selected");
 });
 
 test("private app invite page answers an invalid link with one explanation, on load and on install", async () => {
@@ -2525,7 +2639,7 @@ test("private app invite page answers an invalid link with one explanation, on l
 
   renderInvitePage();
   assert.ok(await screen.findByText(enMessages["pages.integrationInvite.inviteInvalid"]));
-  assert.ok(screen.queryByRole("button", { name: "Install app" }) === null);
+  assert.ok(screen.queryByRole("button", { name: "Add Orbital Notes" }) === null);
   cleanup();
 
   // Spent (or revoked) between loading the page and clicking Install.
@@ -2535,9 +2649,9 @@ test("private app invite page answers an invalid link with one explanation, on l
   }) as typeof api.get;
   api.post = (async () => { throw invalid; }) as typeof api.post;
   renderInvitePage();
-  fireEvent.click(await screen.findByRole("button", { name: "Install app" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Add Orbital Notes" }));
   assert.ok(await screen.findByText(enMessages["pages.integrationInvite.inviteInvalid"]));
-  assert.ok(screen.queryByRole("button", { name: "Install app" }) === null, "nothing left to install");
+  assert.ok(screen.queryByRole("button", { name: "Add Orbital Notes" }) === null, "nothing left to add");
 });
 
 test("private app invite page tells a member of the target server whom to ask, on load and on install", async () => {
@@ -2552,7 +2666,7 @@ test("private app invite page tells a member of the target server whom to ask, o
       },
     },
   };
-  const expected = "An owner or admin of Launch Server needs to install this app. Send this link to one of them.";
+  const expected = "An owner or admin of Launch Server needs to add this app. Send this link to one of them.";
   api.get = (async (url: string) => {
     if (url === "/integration-invites/share-token") throw adminRequired;
     throw new Error(`unexpected GET ${url}`);
@@ -2560,7 +2674,7 @@ test("private app invite page tells a member of the target server whom to ask, o
 
   renderInvitePage();
   assert.ok(await screen.findByText(expected));
-  assert.ok(screen.queryByRole("button", { name: "Install app" }) === null);
+  assert.ok(screen.queryByRole("button", { name: "Add Orbital Notes" }) === null);
   cleanup();
 
   // Demoted between loading the page and clicking Install.
@@ -2570,16 +2684,16 @@ test("private app invite page tells a member of the target server whom to ask, o
   }) as typeof api.get;
   api.post = (async () => { throw adminRequired; }) as typeof api.post;
   renderInvitePage();
-  fireEvent.click(await screen.findByRole("button", { name: "Install app" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Add Orbital Notes" }));
   assert.ok(await screen.findByText(expected));
-  assert.ok(screen.queryByRole("button", { name: "Install app" }) === null);
+  assert.ok(screen.queryByRole("button", { name: "Add Orbital Notes" }) === null);
 });
 
 test("Login with Raft setup page shows app initials when no logo is available", async () => {
   resetStores();
   window.history.pushState({}, "", "/login-with-raft/setup?client_id=orbital-notes&return_to=https%3A%2F%2Forbital.example.com%2Freturn");
 
-  api.get = (async (url: string) => {
+  api.get = answeringLookupBatches((async (url: string) => {
     if (url === "/oauth/clients/lookup") {
       return {
         data: {
@@ -2594,7 +2708,7 @@ test("Login with Raft setup page shows app initials when no logo is available", 
       };
     }
     throw new Error(`unexpected GET ${url}`);
-  }) as typeof api.get;
+  }) as typeof api.get);
 
   render(<TestIntlProvider><HumanLoginSetupPage /></TestIntlProvider>);
 
@@ -2607,7 +2721,7 @@ test("Login with Raft setup page shows failed authorization status only after su
   resetStores();
   window.history.pushState({}, "", "/login-with-raft/setup?client_id=orbital-notes&return_to=https%3A%2F%2Forbital.example.com%2Freturn");
 
-  api.get = (async (url: string) => {
+  api.get = answeringLookupBatches((async (url: string) => {
     if (url === "/oauth/clients/lookup") {
       return {
         data: {
@@ -2622,7 +2736,7 @@ test("Login with Raft setup page shows failed authorization status only after su
       };
     }
     throw new Error(`unexpected GET ${url}`);
-  }) as typeof api.get;
+  }) as typeof api.get);
   api.post = (async () => {
     throw new Error("network down");
   }) as typeof api.post;
@@ -2652,7 +2766,7 @@ test("registration persists setup URL and instructions through the real form sub
     submitted = body;
     return { data: { client: { id: "setup-client", name: "Setup App", ...body }, clientSecret: "synthetic" } };
   }) as typeof api.post;
-  render(<TestIntlProvider><MemoryRouter><SettingsPanel tab="integrations" /></MemoryRouter></TestIntlProvider>);
+  render(<TestIntlProvider><MemoryRouter><IntegrationsSection /></MemoryRouter></TestIntlProvider>);
   await chooseRegisterAppMenuItem("own-service");
   fireEvent.change(screen.getByRole("textbox", { name: "App name" }), { target: { value: "Setup App" } });
   fireEvent.click(screen.getByRole("checkbox", { name: "Requires configuration after installation" }));
@@ -2726,18 +2840,21 @@ test("editor mutations returning bare rows keep the bot grant state", async () =
   render(
     <TestIntlProvider>
       <MemoryRouter>
-        <SettingsPanel tab="integrations" />
+        <IntegrationsSection />
       </MemoryRouter>
     </TestIntlProvider>,
   );
 
-  await openOwnAppEditor();
+  // Installed here: its editor is on its detail's tabs (D22), the bot hint under Login & permissions.
+  await openOwnAppEditor(undefined, "access");
 
   // The editor's bot hint reads the install-joined `bot`; a bare-row mutation
-  // (withdraw publish) must not erase it.
+  // (withdraw publish, on Sharing) must not erase it.
   await screen.findByTestId("connected-app-bot-editor-hint");
+  await openOwnAppTab("sharing");
   fireEvent.click(await screen.findByTestId("connected-app-withdraw-publish-button"));
   await waitFor(() => assert.ok(screen.queryByTestId("connected-app-withdraw-publish-button") === null, "withdraw applied"));
+  await openOwnAppTab("access");
   assert.ok(screen.getByTestId("connected-app-bot-editor-hint"));
 
   // regenerate-secret returns {client: bare, clientSecret} — same rule.
@@ -2825,7 +2942,7 @@ test("Connected Apps editor toggles enableBot; the bot is added from the install
   render(
     <TestIntlProvider>
       <MemoryRouter>
-        <SettingsPanel tab="integrations" />
+        <IntegrationsSection />
       </MemoryRouter>
     </TestIntlProvider>,
   );
@@ -2847,7 +2964,8 @@ test("Connected Apps editor toggles enableBot; the bot is added from the install
   assert.equal((patchBodies[0] as { enableBot?: boolean }).enableBot, true);
 
   // Save closes the editor; reopened, the saved and checked box shows the hint,
-  // and the editor has no Enable / Disable bot buttons any more.
+  // and the editor has no Enable / Disable bot buttons any more. Not installed
+  // yet: the card opens the editor dialog again.
   await openOwnAppEditor();
   const hint = await screen.findByTestId("connected-app-bot-editor-hint");
   assert.ok(screen.queryByRole("button", { name: /enable bot|disable bot/i }) === null);
@@ -2856,13 +2974,14 @@ test("Connected Apps editor toggles enableBot; the bot is added from the install
   // The hint opens this App's installed detail, where the bot is added.
   fireEvent.click(within(hint).getByRole("button", { name: "Installed apps" }));
   const section = await screen.findByTestId("connected-app-bot-section");
-  fireEvent.click(within(section).getByRole("button", { name: "Add @bot-client to Launch Server" }));
+  fireEvent.click(within(section).getByRole("button", { name: "Add" }));
   await waitFor(() => assert.ok(postCalls.some((c) => c.url === "/integrations/clients/bot-client/install/bot" && (c.body as { action?: string }).action === "grant")));
   await waitFor(() => assert.equal(screen.getByTestId("connected-app-bot-section").getAttribute("data-bot-grant"), "granted"));
   fireEvent.click(screen.getByRole("button", { name: "Close" }));
 
-  // Turning the capability off cascades on the server.
-  await openOwnAppEditor();
+  // Turning the capability off cascades on the server. Installed now (its bot
+  // added): its editor is on its detail's tabs, the box under Login & permissions.
+  await openOwnAppEditor(undefined, "access");
   const botToggleAgain = await screen.findByTestId("connected-app-enable-bot");
   fireEvent.click(botToggleAgain);
   await waitFor(() => assert.ok(screen.queryByTestId("connected-app-bot-editor-hint") === null, "unchecked: no hint"));
@@ -2916,7 +3035,7 @@ for (const locale of ["en", "zh-cn"] as const) {
   test(`installed permission update is visible and reviewable without granting until confirmation (${locale})`, async () => {
     resetStores();
     const probe = mockPendingInstalledPermissionUpdate();
-    render(<TestIntlProvider locale={locale}><MemoryRouter><SettingsPanel tab="integrations" /></MemoryRouter></TestIntlProvider>);
+    render(<TestIntlProvider locale={locale}><MemoryRouter><IntegrationsSection /></MemoryRouter></TestIntlProvider>);
     const notice = await screen.findByTestId("connected-apps-permission-updates");
     // A prior filter must not hide the Apps the notice sends the user to.
     fireEvent.change(screen.getByTestId("connected-apps-search"), { target: { value: "unrelated search" } });
@@ -2930,8 +3049,9 @@ for (const locale of ["en", "zh-cn"] as const) {
     assert.ok(within(item).getByTestId("app-card-status").textContent);
     assert.ok(within(item).getByTestId("app-card-action"));
     assert.equal(probe.writes(), 0, "opening the pending-permission review must not grant anything");
-    const banner = within(permissionPanel).getByTestId("app-notifications-approval-required");
-    fireEvent.click(within(banner).getByRole("button", { name: locale === "en" ? "Approve update" : "批准更新" }));
+    assert.ok(within(permissionPanel).getByTestId("app-update-pending"));
+    const review = await openAppUpdateReview(locale === "en" ? "Review update" : "查看");
+    fireEvent.click(within(review).getByRole("button", { name: locale === "en" ? "Approve update" : "批准更新" }));
     await waitFor(() => assert.ok(screen.queryByTestId("connected-apps-permission-updates") === null));
     assert.equal(probe.writes(), 1);
     assert.ok(within(item).queryByTestId("app-card-status") === null, "successful approval refreshes the list immediately");
@@ -2942,21 +3062,23 @@ for (const locale of ["en", "zh-cn"] as const) {
 test("failed permission approval keeps the installed notice; members get no approval action and no owner-or-admin read", async () => {
   resetStores();
   const probe = mockPendingInstalledPermissionUpdate({ failApproval: true });
-  render(<TestIntlProvider><MemoryRouter><SettingsPanel tab="integrations" /></MemoryRouter></TestIntlProvider>);
+  render(<TestIntlProvider><MemoryRouter><IntegrationsSection /></MemoryRouter></TestIntlProvider>);
   fireEvent.click(within(await screen.findByTestId("connected-apps-permission-updates")).getByRole("button"));
-  const panel = await screen.findByTestId("installed-app-notifications");
-  fireEvent.click(within(panel).getByRole("button", { name: "Approve update" }));
-  await waitFor(() => assert.ok(screen.getAllByText("Approval refused").length > 0));
+  await screen.findByTestId("installed-app-notifications");
+  const review = await openAppUpdateReview();
+  fireEvent.click(within(review).getByRole("button", { name: "Approve update" }));
+  // Refused: the review stays open and says so.
+  assert.ok(await within(review).findByText("Approval refused"));
   assert.ok(screen.getByTestId("connected-apps-permission-updates"));
   assert.equal(probe.writes(), 1);
   cleanup();
   useServerStore.setState({ current: { ...ownerServer, role: "member" } } as never);
-  render(<TestIntlProvider><MemoryRouter><SettingsPanel tab="integrations" /></MemoryRouter></TestIntlProvider>);
+  render(<TestIntlProvider><MemoryRouter><IntegrationsSection /></MemoryRouter></TestIntlProvider>);
   // A member's notice opens the App's detail, but not its App Notifications review: the server
   // lets only owners and admins read it, so the member's detail neither shows nor requests it.
   const readsBefore = probe.reads().length;
   fireEvent.click(within(await screen.findByTestId("connected-apps-permission-updates")).getByRole("button"));
-  await screen.findByText("Login with Raft access");
+  await screen.findByTestId("connected-app-privacy-keeps");
   const item = await screen.findByTestId("connected-app-item-permission-update-app");
   // A member's card has no state button (and no state: it is a manager's to handle).
   assert.equal(within(item).queryByTestId("app-card-action") === null, true);
@@ -3034,7 +3156,7 @@ function mockOwnAppPermissionUpdate() {
 test("this Server's own non-public installed App opens its detail with the Review block; the Marketplace tab hides it", async () => {
   resetStores();
   const probe = mockOwnAppPermissionUpdate();
-  render(<TestIntlProvider><MemoryRouter><SettingsPanel tab="integrations" /></MemoryRouter></TestIntlProvider>);
+  render(<TestIntlProvider><MemoryRouter><IntegrationsSection /></MemoryRouter></TestIntlProvider>);
 
   // The server leaves them off the Marketplace's listings (the test helper does as it does).
   fireEvent.click(await screen.findByTestId("connected-apps-tab-discover"));
@@ -3050,7 +3172,7 @@ test("this Server's own non-public installed App opens its detail with the Revie
   // The review opened the update's detail, a modal dialog: the list under it is hidden from assistive tech meanwhile.
   // The card has no Edit button; the detail of an App built here offers it.
   assert.ok(within(item).queryByRole("button", { name: "Edit", hidden: true }) === null);
-  assert.ok(screen.getByTestId("connected-app-installed-edit"), "still edited, from its detail");
+  assert.ok(screen.getByTestId("connected-app-own-tabs"), "still edited, on its detail's tabs");
   // Built here and not installed here (server-local): under Yours too, after the installed ones.
   assert.ok(screen.getByTestId("connected-app-item-own-local"));
   assert.ok(within(await screen.findByTestId("connected-app-item-own-unlisted")).getByRole("button", { name: "Own Unlisted", hidden: true }));
@@ -3058,8 +3180,9 @@ test("this Server's own non-public installed App opens its detail with the Revie
   fireEvent.click(within(item).getByRole("button", { name: "Own Tool", hidden: true }));
   const panel = await screen.findByTestId("installed-app-notifications");
   assert.equal(probe.puts.length, 0, "opening the detail grants nothing");
-  const banner = within(panel).getByTestId("app-notifications-approval-required");
-  fireEvent.click(within(banner).getByRole("button", { name: "Approve update" }));
+  assert.ok(within(panel).getByTestId("app-update-pending"));
+  const review = await openAppUpdateReview();
+  fireEvent.click(within(review).getByRole("button", { name: "Approve update" }));
   await waitFor(() => assert.ok(screen.queryByTestId("connected-apps-permission-updates") === null));
   assert.deepEqual(probe.puts, [{
     url: "/integrations/marketplace/own-app/install/app-notifications/grant",
@@ -3070,7 +3193,7 @@ test("this Server's own non-public installed App opens its detail with the Revie
 
 test("notification review link opens installed Apps without another tab selection", async () => {
   resetStores(); mockPendingInstalledPermissionUpdate();
-  render(<TestIntlProvider><MemoryRouter initialEntries={["/s/launch/settings/applications?permission_updates=1"]}><SettingsPanel tab="integrations" /></MemoryRouter></TestIntlProvider>);
+  render(<TestIntlProvider><MemoryRouter initialEntries={["/s/launch/settings/applications?permission_updates=1"]}><IntegrationsSection /></MemoryRouter></TestIntlProvider>);
   assert.ok(await screen.findByTestId("connected-app-item-permission-update-app"));
   assert.ok(screen.getByTestId("connected-apps-yours-tab"));
   // Arriving from elsewhere, the review opens once the apps have loaded (#triage:#156).

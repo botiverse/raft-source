@@ -1,3 +1,8 @@
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { softDeleteServerInTransaction } from "./serverService";
+import { summarizePaidLifecycleDiagnostics } from "./paidLifecycleDiagnostics";
+import { projectPaidSourceServerPlan, reconcileNextAppSumoLicense } from "./appSumoLifecycleService";
 import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
 import type Stripe from "stripe";
@@ -12,6 +17,7 @@ import {
   paidLifecycleJourneys as journeys,
   paidLifecyclePayments as payments,
   paidLifecycleReceipts as receipts,
+  paidLifecycleSyncEvents as syncEvents,
   users,
   servers,
   serverMembers,
@@ -36,6 +42,10 @@ import {
   recordVerifiedPaidDispatch,
   syncPaidLifecycleReceipts,
   verifyPaidLifecyclePayment,
+  diagnosePaidLifecycleUser,
+  paidSyncErrorCategory,
+  paidProviderCount,
+  schedulePaidLifecycleForServer,
 } from "./paidLifecycleService";
 import { resendNewsletterWebhookHandler } from "../routes/newsletterWebhooks";
 import { verifyResendWebhookSignature } from "./newsletterService";
@@ -1315,3 +1325,239 @@ test.skipIf(!process.env.RAFT_PAID_EMAIL_PG_TEST_URL)(
     assert.equal(calls.filter((c) => c.url.endsWith("/events/send")).length, 1);
   },
 );
+
+it("records dirty cause, attempt and successful revision without inventing old history", async () => {
+  const { user, server } = await seed();
+  await syncPaidLifecycleUser(user.id);
+  const [synced] = await getDb().select().from(journeys).where(eq(journeys.userId, user.id));
+  assert.equal(synced.needsSync, false);
+  assert.equal(synced.firstPendingAt, null);
+  assert.equal(synced.lastSyncedCount, 1);
+  assert.equal(synced.lastSyncedRevision, synced.revision);
+  assert.ok(synced.lastAttemptAt && synced.lastSuccessAt);
+  await getDb().update(subscriptions).set({ status: "canceled" }).where(eq(subscriptions.serverId, server.id));
+  const [dirty] = await getDb().select().from(journeys).where(eq(journeys.userId, user.id));
+  assert.equal(dirty.lastDirtyReason, "subscriptions:update");
+  assert.ok(dirty.firstPendingAt);
+  assert.equal(dirty.lastSyncedCount, 1);
+  const history = await getDb().select().from(syncEvents).where(eq(syncEvents.journeyId, dirty.id));
+  assert.ok(history.some(e => e.kind === "attempt" && e.expectedCount === null && e.syncedCount === null));
+  assert.ok(history.some(e => e.kind === "success" && e.syncedCount === 1));
+  assert.ok(history.some(e => e.kind === "pending_started" && e.reason === "subscriptions:update"));
+  // NULL on a legacy dirty row means unknown; a newer dirty event must not
+  // present its time as the start of an uninterrupted historical wait.
+  await getDb().update(journeys).set({ firstPendingAt: null }).where(eq(journeys.userId, user.id));
+  await getDb().update(subscriptions).set({ status: "active" }).where(eq(subscriptions.serverId, server.id));
+  const [legacy] = await getDb().select().from(journeys).where(eq(journeys.userId, user.id));
+  assert.equal(legacy.firstPendingAt, null);
+});
+
+it("keeps provider failures pending and persists only the safe classification", async () => {
+  const { user } = await seed();
+  respond = async () => json({ message: "synthetic-sensitive-body@example.invalid" }, 429);
+  await assert.rejects(syncPaidLifecycleUser(user.id));
+  const [job] = await getDb().select().from(journeys).where(eq(journeys.userId, user.id));
+  assert.equal(job.needsSync, true);
+  assert.equal(job.lastErrorCategory, "provider_rate_limited");
+  assert.equal(job.lastSuccessAt, null);
+  assert.equal(job.leaseToken, null);
+  const history = await getDb().select().from(syncEvents).where(eq(syncEvents.journeyId, job.id));
+  assert.ok(history.some(e => e.kind === "stopped" && e.reason === "provider_rate_limited"));
+  assert.equal(JSON.stringify(history).includes("synthetic-sensitive"), false);
+});
+
+it("diagnoses expected versus actual using GET only, with explicit unknowns and read times", async () => {
+  const { user } = await seed();
+  await syncPaidLifecycleUser(user.id);
+  calls = [];
+  const [before] = await getDb().select().from(journeys).where(eq(journeys.userId, user.id));
+  respond = async () => json({ id: contactId, properties: { paid_server_count: { value: "0" } } });
+  const diagnosis = await diagnosePaidLifecycleUser(user.id, true);
+  assert.equal(diagnosis?.expectedCount, 1);
+  assert.equal(diagnosis?.actualCount, 0);
+  assert.equal(diagnosis?.valuesMatch, false);
+  assert.equal(diagnosis?.atomicComparison, false);
+  assert.ok(diagnosis?.providerReadAt);
+  assert.deepEqual(calls.map(c => c.method), ["GET"]);
+  assert.equal(JSON.stringify(diagnosis).includes(user.email), false);
+  const [after] = await getDb().select().from(journeys).where(eq(journeys.userId, user.id));
+  assert.deepEqual(after, before);
+  respond = async () => json({ id: contactId, properties: {} });
+  const missing = await diagnosePaidLifecycleUser(user.id, true);
+  assert.equal(missing?.actualCount, null);
+  assert.equal(missing?.valuesMatch, null);
+  assert.equal(missing?.providerError, "provider_property_unknown");
+});
+
+it("never turns an unknown first trigger into a retry recommendation or leaks arbitrary errors", async () => {
+  const { user } = await seed();
+  await getDb().update(journeys).set({ triggerState: "unknown" }).where(eq(journeys.userId, user.id));
+  const diagnosis = await diagnosePaidLifecycleUser(user.id);
+  assert.equal(diagnosis?.nextAction, "verify_first_trigger_before_any_retry");
+  assert.equal(diagnosis?.valuesMatch, null);
+  assert.equal(calls.length, 0);
+  assert.equal(paidSyncErrorCategory(new Error("password=synthetic-do-not-persist")), "unclassified_failure");
+  for (const value of [null, "", "-1", 1.2, "1e2", Infinity, { value: "wrong" }]) assert.equal(paidProviderCount(value), null);
+  for (const value of [1, "1", { value: 1 }, { value: "1" }]) assert.equal(paidProviderCount(value), 1);
+});
+
+
+it("kicks a removed owner's existing journey after commit, never after rollback", async () => {
+  const { user, server } = await seed();
+  await syncPaidLifecycleUser(user.id);
+  calls = [];
+  await assert.rejects(getDb().transaction(async tx => {
+    await tx.update(subscriptions).set({ status: "canceled" }).where(eq(subscriptions.serverId, server.id));
+    schedulePaidLifecycleForServer(server.id, [user.id]);
+    assert.equal(calls.length, 0);
+    throw new Error("synthetic rollback");
+  }));
+  assert.equal(calls.length, 0);
+  await getDb().transaction(async tx => {
+    await tx.delete(serverMembers).where(eq(serverMembers.serverId, server.id));
+    await tx.update(subscriptions).set({ createdByUserId: null, status: "canceled" }).where(eq(subscriptions.serverId, server.id));
+    schedulePaidLifecycleForServer(server.id, [user.id]);
+    assert.equal(calls.length, 0);
+  });
+  await vi.waitFor(async () => {
+    const [job] = await getDb().select().from(journeys).where(eq(journeys.userId, user.id));
+    assert.equal(job.needsSync, false);
+    assert.equal(job.leaseToken, null);
+    assert.equal(job.lastSyncedCount, 0);
+  });
+  assert.equal(calls.some(call => call.url.endsWith("/events/send")), false);
+});
+
+it("ignores unrelated member preferences instead of creating false paid-state work", async () => {
+  const { user, server } = await seed();
+  await syncPaidLifecycleUser(user.id);
+  const [before] = await getDb().select().from(journeys).where(eq(journeys.userId, user.id));
+  await getDb().update(serverMembers).set({ themeDecor: false }).where(eq(serverMembers.serverId, server.id));
+  const [after] = await getDb().select().from(journeys).where(eq(journeys.userId, user.id));
+  assert.equal(after.needsSync, false);
+  assert.equal(after.revision, before.revision);
+});
+
+
+it("syncs an AppSumo eligibility change even while the server remains Pro", async () => {
+  const { user, server } = await seed();
+  await syncPaidLifecycleUser(user.id);
+  await lifetimeGrant(server.id, user.id);
+  calls = [];
+  await getDb().transaction(async tx => {
+    await projectPaidSourceServerPlan(tx, server.id, new Date());
+    assert.equal(calls.length, 0);
+  });
+  await vi.waitFor(async () => {
+    const [job] = await getDb().select().from(journeys).where(eq(journeys.userId, user.id));
+    assert.equal(job.needsSync, false);
+    assert.equal(job.leaseToken, null);
+    assert.equal(job.lastSyncedCount, 0);
+  });
+  assert.equal(calls.some(call => call.url.endsWith("/events/send")), false);
+});
+
+it("reports incomplete coverage and missing provider values without disclosing identities", async () => {
+  const first = await seed();
+  const second = await seed();
+  const report = await summarizePaidLifecycleDiagnostics({ since: new Date(Date.now() - 60_000), limit: 1 });
+  assert.equal(report.pendingSelectionComplete, false);
+  assert.equal(report.pendingRowsSelected, 1);
+  assert.equal(report.propertyComparison.unknown, 1);
+  assert.equal(report.propertyComparison.matched, 0);
+  assert.equal(report.recordedChanges.newlyPending, 2);
+  assert.equal(report.recordedChanges.categoriesMayOverlap, true);
+  assert.equal(report.writes, 0);
+  assert.equal(report.sends, 0);
+  assert.equal(calls.length, 0);
+  for (const value of [first.user.email, first.user.id, second.user.email, second.journey.id]) {
+    assert.equal(JSON.stringify(report).includes(value), false);
+  }
+});
+
+
+it("the server-deletion service refreshes a former payer after removing the subscription", async () => {
+  const { user, server } = await seed();
+  await syncPaidLifecycleUser(user.id);
+  await getDb().delete(serverMembers).where(eq(serverMembers.serverId, server.id));
+  calls = [];
+  await getDb().transaction(tx => softDeleteServerInTransaction(tx, server.id));
+  await vi.waitFor(async () => {
+    const [job] = await getDb().select().from(journeys).where(eq(journeys.userId, user.id));
+    assert.equal(job.needsSync, false);
+    assert.equal(job.leaseToken, null);
+    assert.equal(job.lastSyncedCount, 0);
+  });
+  assert.equal(calls.some(call => call.url.endsWith("/events/send")), false);
+});
+
+
+test.skipIf(!process.env.RAFT_PAID_EMAIL_PG_TEST_URL)("the actual operator entry point initializes a read-only connection and emits aggregate JSON", async () => {
+  const { user, journey } = await seed();
+  const child = spawnSync(process.execPath, ["--import", "@oxc-node/core/register", "scripts/paid-lifecycle-diagnostics.ts", "--since", new Date(Date.now() - 60_000).toISOString()], {
+    cwd: fileURLToPath(new URL("../../", import.meta.url)),
+    env: { ...process.env, DATABASE_URL: process.env.RAFT_PAID_EMAIL_PG_TEST_URL },
+    encoding: "utf8", timeout: 20_000,
+  });
+  assert.equal(child.status, 0, child.stderr);
+  const report = JSON.parse(child.stdout);
+  assert.equal(report.pendingRowsSelected, 1);
+  assert.equal(report.writes, 0);
+  assert.equal(report.sends, 0);
+  assert.equal(child.stdout.includes(user.email), false);
+  assert.equal(child.stdout.includes(journey.id), false);
+  assert.equal((await getDb().select().from(journeys))[0].needsSync, true);
+});
+
+
+it("ignores non-owner role changes without dirtying the paid owner", async () => {
+  const { user, server } = await seed(), db = getDb();
+  const [member] = await db.insert(users).values({ name: randomUUID(), email: `${randomUUID()}@example.invalid`, passwordHash: "synthetic" }).returning();
+  await db.insert(serverMembers).values({ serverId: server.id, userId: member.id, role: "member" });
+  await syncPaidLifecycleUser(user.id);
+  const [before] = await db.select().from(journeys).where(eq(journeys.userId, user.id));
+  const history = await db.select().from(syncEvents).where(eq(syncEvents.journeyId, before.id));
+  calls = [];
+  await db.update(serverMembers).set({ role: "admin" }).where(eq(serverMembers.userId, member.id));
+  await db.update(serverMembers).set({ role: "member" }).where(eq(serverMembers.userId, member.id));
+  assert.equal(await paidServerCount(user.id), 1);
+  const [after] = await db.select().from(journeys).where(eq(journeys.userId, user.id));
+  assert.deepEqual(after, before);
+  assert.deepEqual(await db.select().from(syncEvents).where(eq(syncEvents.journeyId, before.id)), history);
+  assert.equal(calls.length, 0);
+});
+
+it("AppSumo repeated verification is silent but actual deactivation still syncs", async () => {
+  const { user, server } = await seed(), db = getDb();
+  await syncPaidLifecycleUser(user.id);
+  const licenseKey = await lifetimeGrant(server.id, user.id);
+  let now = new Date();
+  await db.update(appSumoLicenses).set({ nextCheckAt: now }).where(eq(appSumoLicenses.licenseKey, licenseKey));
+  await syncPaidLifecycleUser(user.id);
+  const [before] = await db.select().from(journeys).where(eq(journeys.userId, user.id));
+  const history = await db.select().from(syncEvents).where(eq(syncEvents.journeyId, before.id));
+  assert.equal(before.lastSyncedCount, 0);
+  calls = [];
+  const ran = await reconcileNextAppSumoLicense({ db, productId: "synthetic-paid-email", now: () => now,
+    getLicense: async () => ({ licenseKey, status: "active", tier: 1 }),
+  });
+  assert.equal(ran, true);
+  assert.equal(await paidServerCount(user.id), 0);
+  const [after] = await db.select().from(journeys).where(eq(journeys.userId, user.id));
+  assert.deepEqual(after, before);
+  assert.deepEqual(await db.select().from(syncEvents).where(eq(syncEvents.journeyId, before.id)), history);
+  assert.equal(calls.length, 0);
+
+  now = new Date(now.getTime() + 86400_000 + 1000);
+  assert.equal(await reconcileNextAppSumoLicense({ db, productId: "synthetic-paid-email", now: () => now,
+    getLicense: async () => ({ licenseKey, status: "deactivated", tier: 1 }),
+  }), true);
+  await vi.waitFor(async () => {
+    const [job] = await db.select().from(journeys).where(eq(journeys.userId, user.id));
+    assert.equal(job.needsSync, false);
+    assert.equal(job.leaseToken, null);
+    assert.equal(job.lastSyncedCount, 1);
+  });
+  assert.equal(calls.filter(call => call.method === "PATCH").length, 1);
+  assert.equal(calls.some(call => call.url.endsWith("/events/send")), false);
+});

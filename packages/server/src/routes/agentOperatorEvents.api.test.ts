@@ -47,7 +47,12 @@ test("restart, Reset Session and stop are recorded once with the person who did 
   const member = await seedUser("opev-reset-member@slock.test", "opev-reset-member");
   await getDb().insert(serverMembers).values({ serverId: server.id, userId: member.id, role: "member" });
   const original = app.app.get("agentOrchestrator");
-  app.app.set("agentOrchestrator", { ...original, resetAgent: async () => undefined, stopAgent: async () => ({ delivered: true }) });
+  const resetOptions: Array<{ revokeRunnerCredentials?: { actorUserId: string; resetId?: string; resetStartedAt?: string } }> = [];
+  app.app.set("agentOrchestrator", {
+    ...original,
+    resetAgent: async (_agentId: string, _mode: string, options: (typeof resetOptions)[number]) => { resetOptions.push(options); },
+    stopAgent: async () => ({ delivered: true }),
+  });
   onTestFinished(() => {
     app.app.set("agentOrchestrator", original);
   });
@@ -66,6 +71,19 @@ test("restart, Reset Session and stop are recorded once with the person who did 
   const rows = await rowsFor(agent.id);
   assert.deepEqual(rows.map((row) => row.kind), ["restart", "reset_session", "stop"]);
   assert.ok(rows.every((row) => row.actorKind === "user" && row.actorUserId === owner.id && row.serverId === server.id));
+  // #wg-rbac:#79: a reset's row is the reset's id, and keeps the database
+  // clock read before the reset (the bound its first-use revoke uses).
+  assert.equal(resetOptions.length, 2);
+  for (const [index, options] of resetOptions.entries()) {
+    const row = rows[index]!;
+    const revoke = options.revokeRunnerCredentials!;
+    assert.equal(revoke.actorUserId, owner.id);
+    assert.equal(row.id, revoke.resetId, "the row is the reset's id");
+    assert.ok(revoke.resetStartedAt, "the bound was read");
+    assert.deepEqual(row.details, { resetStartedAt: revoke.resetStartedAt });
+    assert.ok(new Date(revoke.resetStartedAt!).getTime() <= row.occurredAt.getTime(), "read before the row was written");
+  }
+  assert.equal(rows[2]!.details, null, "a stop keeps no bound");
 });
 
 test("Start is recorded only once the start was dispatched; a start refused for a missing Computer records nothing", async ({ app }) => {

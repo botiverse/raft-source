@@ -17,7 +17,7 @@ type PanelTabItem<T extends string> = {
 export const AGENT_PANEL_TABS: PanelTabItem<AgentTab>[] = [
   { id: "profile", icon: Bot, labelId: "agent.detail.tab.profile" },
   { id: "activity", icon: Activity, labelId: "agent.detail.tab.activity" },
-  // Behind agent_usage_v0 (AgentDetailPanel); private, as Activity is.
+  // Usage (#proj-o11y:#36): private, as Activity is.
   { id: "usage", icon: ChartColumn, labelId: "agent.detail.tab.usage" },
   { id: "chat", icon: MessageIcon, labelId: "agent.detail.tab.chat" },
   { id: "reminders", icon: AlarmClock, labelId: "agent.detail.tab.reminders" },

@@ -24,7 +24,7 @@ function subscribeArtifactActivity(serverId: string, id: ArtifactId | null, list
   });
   if (id === null) return unsubscribe;
   const unwatch = watchObject("artifact", id, (signal) => {
-    if (signal !== "version") listener();
+    if (signal === "comments" || signal === "resync") listener();
   });
   return () => {
     unsubscribe();

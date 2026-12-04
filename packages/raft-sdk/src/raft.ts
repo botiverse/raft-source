@@ -36,6 +36,8 @@ import {
   type UnassignTaskRequest,
   prepareActionCard,
   withdrawQuestionCard,
+  listActionCards,
+  viewActionCard,
   attachmentComments,
   channelInfo,
   channelMembers,
@@ -60,8 +62,10 @@ import {
   pendingMentionActions,
   reactToMessage,
   readHistory,
+  readTaskConversation,
   registerWebhook,
   replyTo,
+  replyToTask,
   resolveMessage,
   searchManual,
   searchMessages,
@@ -113,10 +117,14 @@ import {
   type RaftInterrupted,
   type ReplyToRequest,
   type AmendTaskOutcome,
+  type AssignTaskOutcome,
+  type CreateTasksOutcome,
   type PrepareActionCardRequest,
   type RaftPreparedCard,
   type RaftQuestionWithdrawal,
   type WithdrawQuestionCardRequest,
+  type ListActionCardsRequest,
+  type ViewActionCardRequest,
   type AmendTaskRequest,
   type AssignTaskRequest,
   type MentionResolutionIdsRequest,
@@ -128,6 +136,8 @@ import {
   type RaftSearchPage,
   type ReactRequest,
   type SearchMessagesRequest,
+  type RaftMessageBodyPage,
+  type ResolveMessageRequest,
   type UploadAttachmentRequest,
   type CheckInboxOutcome,
   type CheckInboxRequest,
@@ -145,6 +155,10 @@ import {
   type RaftTasksCreated,
   type ServerInfoRequest,
   type TaskRef,
+  type ReadTaskConversationRequest,
+  type ReplyToTaskRequest,
+  type RaftTaskConversationPage,
+  type RaftTaskReplySent,
   type UpdateTaskStatusOutcome,
   type UpdateTaskStatusRequest,
   type DrainInboxRequest,
@@ -179,6 +193,8 @@ import type {
   AgentApiServerLabsResponse,
   AgentApiServerLabsMutationResponse,
   AgentApiKnowledgeGetResponse,
+  AgentApiActionListResponse,
+  AgentApiActionViewResponse,
   AgentApiKnowledgeSearchResponse,
   AgentApiSenderMentionDeliveriesResponse,
   AgentApiProfileUpdateBody,
@@ -200,6 +216,7 @@ import { formatAgentProfile } from "@botiverse/raft-shared/src/agentText/index";
 import { createRaftRouteClient, raftRoutesFromClient, type RaftRoutes } from "./routes";
 import { createRaftArtifacts, raftArtifactsHandlers, type RaftArtifacts } from "./apps/artifacts";
 import { lookupRaftOperation, type RaftOperationName } from "./operations";
+import { streamWakeSignals, type RaftWakeSignal, type RaftWakeStreamOptions } from "./wakeStream";
 import {
   createMemoryIntegrationSessionStore,
   createRaftIntegrations,
@@ -327,6 +344,16 @@ export interface Raft {
       register(request: { url: string; secret: string }): Promise<RaftOutcome<RaftWebhookStatus, "registered">>;
       unregister(): Promise<RaftOutcome<null, "unregistered">>;
     };
+    /**
+     * Wake-ups over one long-lived connection (SSE), for agents with no public
+     * HTTPS address for a webhook. Each yielded signal names a conversation
+     * and carries no body; it reads, acknowledges and consumes nothing, so pull
+     * with `inbox.list()` / `inbox.read()`. Reconnects by itself (resuming
+     * after the last seq yielded); ends when you stop iterating or `signal`
+     * aborts, and throws `RaftWakeStreamError` when the credential no longer
+     * holds or the Server has no stream.
+     */
+    stream(options?: RaftWakeStreamOptions): AsyncGenerator<RaftWakeSignal, void, void>;
   };
   inbox: {
     /**
@@ -384,8 +411,13 @@ export interface Raft {
     reply(message: Pick<RaftMessage, "target">, request: Omit<SendMessageRequest, "target">): Promise<SendMessageOutcome>;
     /** Find a specific message (`raft message search`); previews neutralise @handles and #channels. */
     search(request: SearchMessagesRequest): Promise<RaftOutcome<RaftSearchPage, "results" | "empty" | "incomplete">>;
-    /** Resolve one message id to its canonical form and reply target. */
-    resolve(request: { messageId: string }): Promise<RaftOutcome<RaftMessage, "message">>;
+    /**
+     * Resolve one message id to its canonical form and reply target. A body
+     * over one page comes a page at a time (`continues`, `data.bodyPage`; the
+     * next step reads the rest with `from`), as `raft message resolve --from`
+     * reads it; only the page that reaches the end counts the message as read.
+     */
+    resolve(request: ResolveMessageRequest): Promise<RaftOutcome<RaftMessage & { bodyPage?: RaftMessageBodyPage }, "message" | "continues">>;
     react(request: ReactRequest): Promise<RaftOutcome<ReactRequest, "added" | "removed">>;
     unreact(request: ReactRequest): Promise<RaftOutcome<ReactRequest, "added" | "removed">>;
     /**
@@ -447,6 +479,18 @@ export interface Raft {
      * answers. Expired: `serverCode: "QUESTION_EXPIRED"`.
      */
     withdraw(request: WithdrawQuestionCardRequest): Promise<RaftOutcome<RaftQuestionWithdrawal, "withdrawn" | "already_withdrawn">>;
+    /**
+     * Your own cards on this server that have not ended, newest first, 20 a
+     * page (`raft action list`): `target` for one conversation's, `before`
+     * (the `nextBefore` returned) for the next page.
+     */
+    list(request?: ListActionCardsRequest): Promise<RaftOutcome<AgentApiActionListResponse, "cards" | "empty">>;
+    /**
+     * One of your own cards (`raft action view`), by its id or its first 8
+     * characters: its state and how it ended, its answers or result. Another
+     * agent's card is NOT_FOUND, as no card is.
+     */
+    view(request: ViewActionCardRequest): Promise<RaftOutcome<AgentApiActionViewResponse, "card">>;
   };
   manual: {
     /** Fetch a Manual topic; `intent` and `reason` are required and must never carry prompts, credentials, or message payloads. */
@@ -458,10 +502,11 @@ export interface Raft {
     claim(request: ClaimTasksRequest): Promise<ClaimTasksOutcome>;
     /** A channel's task board, or your own tasks across channels with `mine: true`. */
     list(request: ListTasksRequest): Promise<RaftOutcome<RaftTaskBoard, "board" | "empty">>;
-    create(request: CreateTasksRequest): Promise<RaftOutcome<RaftTasksCreated, "created">>;
+    /** Create tasks from their source message. A hold comes back as `state: "interrupted"` (resume = the same create, with `interrupt.resume.idempotencyKey`). */
+    create(request: CreateTasksRequest): Promise<CreateTasksOutcome>;
     unclaim(request: TaskRef): Promise<RaftOutcome<TaskRef, "unclaimed">>;
-    /** Assign a task. `assignee` is required; clear an assignment with `unassign`, never by omitting it. */
-    assign(request: AssignTaskRequest): Promise<RaftOutcome<{ target: string; taskNumber: number; assignee: string | null; revision: number }, "assigned" | "unassigned">>;
+    /** Assign a task. `assignee` is required; clear an assignment with `unassign`, never by omitting it. A hold comes back as `state: "interrupted"` (resume = the same assignment). */
+    assign(request: AssignTaskRequest): Promise<AssignTaskOutcome>;
     /** Clear a task's assignee. */
     unassign(request: UnassignTaskRequest): Promise<RaftOutcome<{ target: string; taskNumber: number; assignee: null; revision: number }, "unassigned">>;
     /** Set any status from any status (todo → in_progress → done is the usual path; `backlog` = not now, with an optional `reason`; `closed` = won't do). A hold comes back as `state: "interrupted"` (resume = the same update). */
@@ -470,7 +515,19 @@ export interface Raft {
     history(request: TaskRef): Promise<RaftOutcome<AgentApiTaskHistoryResponse & { target: string }, "history">>;
     /** One task's current title and description (`raft task show`). */
     show(request: TaskRef): Promise<RaftOutcome<{ target: string; task: AgentApiTaskEnvelope }, "task">>;
-    /** Convert a top-level message into an unassigned task. */
+    /**
+     * Reply in a task's own conversation (`raft task reply <ref>`, task v2):
+     * the board and number (`#proj` and 7 for `#proj:#7`). Never held; keyed
+     * like `messages.send` (generated when omitted, `data.idempotencyKey`).
+     * After a lost answer it asks the Server whether the reply committed
+     * and resends only if not; `committed` = sent once, delivery details
+     * lost. An @mention that reached no one is in `data.pendingMentionActions`
+     * and the text: the reply was still sent, so never send it again.
+     */
+    reply(request: ReplyToTaskRequest): Promise<RaftOutcome<RaftTaskReplySent, "sent" | "committed">>;
+    /** Read a task's own conversation (`raft task read <ref>`) with `messages.read`'s window; advances the seen frontier the same way. */
+    read(request: ReadTaskConversationRequest): Promise<RaftOutcome<RaftTaskConversationPage, "page" | "empty">>;
+    /** @deprecated Raft always refuses this with `task_v2_use_create`; use `tasks.create` with the message as its source. */
     convert(request: { target: string; messageId: string }): Promise<RaftOutcome<{ target: string; task: AgentApiTaskCreateSuccessResponse["tasks"][number] }, "converted">>;
     delete(request: TaskRef): Promise<RaftOutcome<TaskRef, "deleted">>;
   };
@@ -724,6 +781,7 @@ export function createRaftAgent(options: CreateRaftAgentOptions): RaftAgent {
           throw new Error("artifacts probe paused after a refusal");
         }
         const result = await api.artifacts.list(...args);
+        // refusal-ok: any 403 (Artifacts off, or a credential that can't reach them) pauses only an optional ask.
         artifactsProbeRefusedAt = !result.ok && result.status === 403 ? Date.now() : null;
         return result;
       },
@@ -808,6 +866,12 @@ export function createRaftAgent(options: CreateRaftAgentOptions): RaftAgent {
     return outcome;
   });
 
+  const readTaskWithState = (request: ReadTaskConversationRequest, seen: SeenFrontier | undefined) => withState(async () => {
+    const outcome = await readTaskConversation(api, request, seen, style);
+    if (outcome.ok && seen) session.markDirty();
+    return outcome;
+  });
+
   const raft: Omit<Raft, "invoke"> = {
     identity: {
       whoami: () => getRaftContext(api),
@@ -819,6 +883,7 @@ export function createRaftAgent(options: CreateRaftAgentOptions): RaftAgent {
         register: (request) => registerWebhook(api, request).then(styled),
         unregister: () => unregisterWebhook(api).then(styled),
       },
+      stream: (streamOptions) => streamWakeSignals(artifactTransport, streamOptions),
     },
     inbox: {
       check: (request = {}) => checkWithState(request, frontier),
@@ -858,6 +923,8 @@ export function createRaftAgent(options: CreateRaftAgentOptions): RaftAgent {
     actions: {
       prepare: (request) => prepareActionCard(api, request, style).then(styled),
       withdraw: (request) => withdrawQuestionCard(api, request, style).then(styled),
+      list: (request) => listActionCards(api, request ?? {}, style).then(styled),
+      view: (request) => viewActionCard(api, request, style).then(styled),
     },
     manual: {
       get: (request) => getManualTopic(api, request).then(styled),
@@ -866,14 +933,16 @@ export function createRaftAgent(options: CreateRaftAgentOptions): RaftAgent {
     tasks: {
       claim: (request) => withState(() => claimTasks(api, request, frontier, style)),
       list: (request) => listTasks(api, request, style).then(styled),
-      create: (request) => createTasks(api, request, style).then(styled),
+      create: (request) => withState(() => createTasks(api, request, frontier, style)),
       unclaim: (request) => unclaimTask(api, request).then(styled),
-      assign: (request) => assignTask(api, request).then(styled),
+      assign: (request) => withState(() => assignTask(api, request, frontier, style)),
       unassign: (request) => unassignTask(api, request).then(styled),
       updateStatus: (request) => withState(() => updateTaskStatus(api, request, frontier, style)),
       amend: (request) => withState(() => amendTask(api, request, frontier, style)),
       history: (request) => taskHistory(api, request).then(styled),
       show: (request) => showTask(api, request, style).then(styled),
+      reply: (request) => replyToTask(api, request, style).then(styled),
+      read: (request) => readTaskWithState(request, frontier),
       convert: (request) => convertMessageToTask(api, request, style).then(styled),
       delete: (request) => deleteTask(api, request).then(styled),
     },
@@ -994,7 +1063,7 @@ export function createRaftAgent(options: CreateRaftAgentOptions): RaftAgent {
     "messages.send": (args: SendMessageRequest, call) => sendWithState(args, call.seen, call.origin === "model"),
     "messages.reply": ({ message, ...request }: ReplyToRequest, call) => sendWithState({ ...request, target: message.target }, call.seen, call.origin === "model"),
     "messages.search": (args: SearchMessagesRequest) => raft.messages.search(args),
-    "messages.resolve": (args: { messageId: string }) => raft.messages.resolve(args),
+    "messages.resolve": (args: ResolveMessageRequest) => raft.messages.resolve(args),
     "messages.react": (args: ReactRequest) => raft.messages.react(args),
     "messages.unreact": (args: ReactRequest) => raft.messages.unreact(args),
     "messages.updateCard": (args: UpdateMessageCardRequest) => raft.messages.updateCard(args),
@@ -1007,20 +1076,27 @@ export function createRaftAgent(options: CreateRaftAgentOptions): RaftAgent {
     "mentions.delivery": (args: { messageId: string }) => raft.mentions.delivery(args),
     "actions.prepare": (args: PrepareActionCardRequest) => raft.actions.prepare(args),
     "actions.withdraw": (args: WithdrawQuestionCardRequest) => raft.actions.withdraw(args),
+    "actions.list": (args: ListActionCardsRequest) => raft.actions.list(args),
+    "actions.view": (args: ViewActionCardRequest) => raft.actions.view(args),
     "manual.get": (args: { topic: string } & ManualContext) => raft.manual.get(args),
     "raftbench.findings": (args: Partial<RaftbenchFindingsQuery>) => raft.raftbench.findings(args),
     "manual.search": (args: { query: string; scope?: string } & ManualContext) => raft.manual.search(args),
     // Task writes attest what the context saw (G2-2): load the saved state first, as a send does.
     "tasks.claim": (args: ClaimTasksRequest, call) => withState(() => claimTasks(api, args, call.seen, style)),
     "tasks.list": (args: ListTasksRequest) => raft.tasks.list(args),
-    "tasks.create": (args: CreateTasksRequest) => raft.tasks.create(args),
+    "tasks.create": (args: CreateTasksRequest, call) => withState(() => createTasks(api, args, call.seen, style)),
     "tasks.unclaim": (args: TaskRef) => raft.tasks.unclaim(args),
-    "tasks.assign": (args: AssignTaskRequest) => raft.tasks.assign(args),
+    "tasks.assign": (args: AssignTaskRequest, call) => withState(() => assignTask(api, args, call.seen, style)),
     "tasks.unassign": (args: UnassignTaskRequest) => raft.tasks.unassign(args),
     "tasks.updateStatus": (args: UpdateTaskStatusRequest, call) => withState(() => updateTaskStatus(api, args, call.seen, style)),
     "tasks.amend": (args: AmendTaskRequest, call) => withState(() => amendTask(api, args, call.seen, style)),
     "tasks.history": (args: TaskRef) => raft.tasks.history(args),
     "tasks.show": (args: TaskRef) => raft.tasks.show(args),
+    "tasks.reply": (args: ReplyToTaskRequest) => raft.tasks.reply(args),
+    // As messages.read: from code, a read never consumes and records nothing.
+    "tasks.read": (args: ReadTaskConversationRequest, call) => call.origin === "code"
+      ? readTaskWithState({ ...args, consume: false }, undefined)
+      : readTaskWithState(args, call.seen),
     "tasks.convert": (args: { target: string; messageId: string }) => raft.tasks.convert(args),
     "tasks.delete": (args: TaskRef) => raft.tasks.delete(args),
     "channels.join": (args: { target: string }) => raft.channels.join(args),

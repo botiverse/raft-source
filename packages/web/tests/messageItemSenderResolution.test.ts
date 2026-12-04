@@ -435,10 +435,9 @@ test("MessageItem renders the current user's Guest role when the current-user me
   const html = renderMessage(makeMessage());
 
   // The label renders through the catalog (en locale → "Guest"), never the raw enum.
-  // The hover hint is the RUI tooltip trigger, not a native title=.
-  assert.match(html, /data-base-ui-tooltip-trigger/);
+  // The hover hint is a lazy RUI tooltip (mounted on row hover, never a native title=).
   assert.match(html, />Guest<\/span>/);
-  assert.doesNotMatch(html, /title="guest"/);
+  assert.doesNotMatch(html, /title="guest"/i);
 });
 
 test("MessageItem writes no Owner, Admin or Member after a sender's name", () => {

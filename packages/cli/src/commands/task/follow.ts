@@ -43,6 +43,7 @@ function defineTaskFollowCommand(follow: boolean) {
       const res = follow
         ? await agentApi.tasks.follow(body)
         : await agentApi.tasks.unfollow(opts.reason?.trim() ? { ...body, reason: opts.reason.trim() } : body);
+      // refusal-ok: a 404 is the honest "not found, or not visible"; the message and step are the Server's.
       if (!res.ok) throw apiFailureError(res, res.status === 404 ? "NOT_FOUND" : "FOLLOW_FAILED");
       if (!res.data) {
         throw new CliError({ code: "INVALID_JSON_RESPONSE", message: `Agent API ${follow ? "taskFollow" : "taskUnfollow"} returned an empty response body` });

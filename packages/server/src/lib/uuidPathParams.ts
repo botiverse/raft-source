@@ -26,18 +26,21 @@ import { refuse } from "./refusal";
  */
 export function guardUuidPathParams(
   router: Router,
-  params: Readonly<Record<string, string | UuidPathParamNotFoundBody>>,
+  params: Readonly<Record<string, string | UuidPathParamNotFoundBody | UuidPathParamGuard>>,
 ): void {
-  for (const [name, resource] of Object.entries(params)) {
+  for (const [name, rule] of Object.entries(params)) {
+    const resource = typeof rule === "object" && "resource" in rule ? rule.resource : rule;
+    const allow = typeof rule === "object" && "resource" in rule ? rule.allow : undefined;
     const body = typeof resource === "string" ? { error: `${resource} not found` } : resource;
     router.param(name, (req: Request, res: Response, next: NextFunction, value: unknown) => {
-      if (typeof value !== "string" || !UUID_RE.test(value)) {
+      if (typeof value !== "string" || (!UUID_RE.test(value) && !allow?.(req, value))) {
         // This 404 answers before the handler, so the handler's own reject
         // events never fire (#triage:#503: a thread lookup 404 had no reason).
         // Record which param and the value's shape, never the value itself.
         addTraceEvent("path_param.rejected", { param: name, ...pathParamShape(value) });
         // A coded body goes out as the handler's own refuse() would write it
         // (the envelope's `errorCode` too), or the two answers would differ.
+        // refusal-ok: byte-identical to the handlers' own codeless `<Resource> not found` 404s (GET /channels/:id, GET /agents/:id; the web's channelAccessLoss.ts matches the codeless channel 404), so a malformed id answers as an unknown one; coded bodies go through refuse() below
         if (typeof resource === "string") res.status(404).json(body);
         else refuse(res, 404, resource);
         return;
@@ -51,6 +54,11 @@ export function guardUuidPathParams(
 export interface UuidPathParamNotFoundBody {
   error: string;
   code: string;
+}
+
+export interface UuidPathParamGuard {
+  resource: string | UuidPathParamNotFoundBody;
+  allow?: (req: Request, value: string) => boolean;
 }
 
 /**

@@ -11,6 +11,7 @@ import {
   Button,
   RadioGroup,
   RadioGroupItem,
+  helperText,
 } from "@botiverse/raft-ui";
 import { ARTIFACT_SHARE_NOTE_MAX_CHARS } from "@botiverse/raft-shared";
 import type { ArtifactHome, ArtifactViewerData, ArtifactWebShareAudience, ArtifactWebWidenRefusal, ChannelId, MessageId } from "@botiverse/raft-shared";
@@ -279,7 +280,7 @@ export function useArtifactForward(
       {noteLimit !== null ? (
         <Banner status="warning" size="sm" role="alert" className="mb-3" data-testid="artifact-share-note-error">
           <TriangleAlert />
-          <BannerDescription>{formatMessage({ id: "artifacts.share.noteTooLong" }, { limit: noteLimit })}</BannerDescription>
+          <BannerDescription>{helperText(formatMessage({ id: "artifacts.share.noteTooLong" }, { limit: noteLimit }), { why: "recovery", about: "share note" })}</BannerDescription>
         </Banner>
       ) : null}
       {known.map((target) => (
@@ -344,7 +345,7 @@ function TargetNotices({
         <Banner status="warning" size="sm" role="alert" data-testid="artifact-share-error">
           <TriangleAlert />
           <BannerTitle>{label}</BannerTitle>
-          <BannerDescription>{formatMessage({ id: SEND_ERROR_MESSAGES[error] })}</BannerDescription>
+          <BannerDescription>{helperText(formatMessage({ id: SEND_ERROR_MESSAGES[error] }), { why: "recovery", about: "artifact share" })}</BannerDescription>
         </Banner>
       ) : null}
     </div>
@@ -418,7 +419,7 @@ function AudienceNotice({
     return (
       <Banner status="warning" size="sm" role="alert" data-testid="artifact-share-target-gone">
         <TriangleAlert />
-        <BannerDescription>{formatMessage({ id: "artifacts.share.targetGone" }, { target: label })}</BannerDescription>
+        <BannerDescription>{helperText(formatMessage({ id: "artifacts.share.targetGone" }, { target: label }), { why: "recovery", about: "conversation" })}</BannerDescription>
       </Banner>
     );
   }
@@ -426,7 +427,7 @@ function AudienceNotice({
     return (
       <Banner status="warning" size="sm" role="alert" data-testid="artifact-share-audience-failed">
         <TriangleAlert />
-        <BannerDescription>{formatMessage({ id: "artifacts.share.audienceFailed" })}</BannerDescription>
+        <BannerDescription>{helperText(formatMessage({ id: "artifacts.share.audienceFailed" }), { why: "recovery", about: "artifact audience" })}</BannerDescription>
         <BannerAction>
           <Button type="button" variant="outline" size="md" onClick={onRetry} data-testid="artifact-share-audience-retry">
             {formatMessage({ id: "artifacts.share.tryAgain" })}

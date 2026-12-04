@@ -265,7 +265,7 @@ export default function AnnouncementCardPicture({ src, alt, playing, boxClassNam
   const box = <div key={src} ref={boxRef} className={boxClassName} data-testid={testId} role={unavailable ? "img" : undefined} aria-label={unavailable ? alt : undefined}>
     {content}
     {zoomable && <>
-      <span aria-hidden className="pointer-events-none absolute inset-0 bg-black/0 transition-colors group-hover:bg-black/10" />
+      <span aria-hidden className="pointer-events-none absolute inset-0 bg-black/0 group-hover:bg-black/10" />
       <span aria-hidden className="pointer-events-none absolute end-2 bottom-2 flex size-6 items-center justify-center rounded-full bg-foreground/60 text-foreground-inverse opacity-70 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100" data-testid={`${testId}-zoom-mark`}><Maximize2 className="size-3.5" /></span>
     </>}
   </div>;

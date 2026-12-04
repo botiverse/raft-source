@@ -1,6 +1,6 @@
 {
   "name": "@botiverse/raft-perf",
-  "version": "0.29.0",
+  "version": "0.34.0",
   "license": "LicenseRef-Raft-License",
   "private": true,
   "type": "module",
@@ -13,10 +13,13 @@
     "load": "node --import @oxc-node/core/register src/load.ts",
     "advise": "node --import @oxc-node/core/register src/advise.ts",
     "graph": "node --import @oxc-node/core/register src/graph.ts",
+    "desktop": "node --import @oxc-node/core/register src/desktop.ts",
+    "desktop-update": "node --import @oxc-node/core/register src/desktopUpdate.ts",
     "deploy-record": "node --import @oxc-node/core/register src/deployRecord.ts",
     "snapshot": "node --import @oxc-node/core/register src/snapshot.ts",
     "diff": "node --import @oxc-node/core/register src/diff.ts",
     "interact": "node --import @oxc-node/core/register src/interact.ts",
+    "paginate": "node --import @oxc-node/core/register src/paginate.ts",
     "input": "node --import @oxc-node/core/register src/input.ts",
     "resize": "node --import @oxc-node/core/register src/resize.ts",
     "soak": "node --import @oxc-node/core/register src/soak.ts",
@@ -33,11 +36,11 @@
     "typecheck:tsc": "tsc --noEmit"
   },
   "devDependencies": {
-    "@oxc-node/core": "^0.1.6",
+    "@oxc-node/core": "^1.0.3",
     "@types/node": "^25.5.0",
-    "playwright": "^1.64.0",
+    "playwright": "^1.65.1",
     "typescript": "6.0.3",
-    "vitest": "^5.0.3"
+    "vitest": "^5.1.1"
   },
   "dependencies": {
     "web-vitals": "6.2.3"

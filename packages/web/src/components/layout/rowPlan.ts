@@ -33,6 +33,17 @@ export const SHORTCUT_HELP = "shortcuts";
  * channel (stdrc: the Tasks page's main area is the chat's, the list its conversation, the task its thread).
  */
 export const TASKS_PAGE_TASK = "tasks-page-task";
+/**
+ * The Artifacts home page's open Artifact beside its list (ArtifactsRoute, #proj-workspace:#394): a column of the row
+ * sharing the `"artifact"` region and saved width (`useChannelSideLayoutStore`, 480 by default, contentMin 480, min 160).
+ */
+export const ARTIFACTS_PAGE_ARTIFACT = "artifacts-page-artifact";
+/**
+ * The Apps page's open App beside its list (features/apps ConnectedAppDetail, App detail v6): a column of the row, as
+ * the Tasks page's task is, at the detail column's saved width (lib/panelBounds `detail`, 400 by default, its content
+ * clipped under 320), with the row's Expand (rule 5).
+ */
+export const APPS_PAGE_APP = "apps-page-app";
 
 /** The unit key of the side layout's column `column` (ChannelSideArea `planColumns`). */
 export const sideColumnKey = (column: number) => `col:${column}`;
@@ -247,6 +258,22 @@ export function withShortcutHelpColumn(columns: readonly PlanColumn[], panel: { 
  */
 export function withTasksPageTaskColumn(columns: readonly PlanColumn[], task: { saved: number; contentMin: number }): PlanColumn[] {
   return [{ key: TASKS_PAGE_TASK, regions: [TASKS_PAGE_TASK], mins: [task.contentMin], saved: task.saved }, ...columns];
+}
+
+/**
+ * The row's columns with the Artifacts home page's Artifact open beside its list (the conversation): first right of it,
+ * sharing the `"artifact"` region (so `RowExpandAction` and `useRowInRow("artifact")` apply) and its saved width.
+ */
+export function withArtifactsPageArtifactColumn(columns: readonly PlanColumn[], artifact: { saved: number; contentMin: number }): PlanColumn[] {
+  return [{ key: ARTIFACTS_PAGE_ARTIFACT, regions: ["artifact"], mins: [artifact.contentMin], saved: artifact.saved }, ...columns];
+}
+
+/**
+ * The row's columns with the Apps page's App open beside its list (the conversation): the first right of it, at its
+ * saved width (the detail column's), with its content minimum.
+ */
+export function withAppsPageAppColumn(columns: readonly PlanColumn[], app: { saved: number; contentMin: number }): PlanColumn[] {
+  return [{ key: APPS_PAGE_APP, regions: [APPS_PAGE_APP], mins: [app.contentMin], saved: app.saved }, ...columns];
 }
 
 /** How many columns the row shows side by side: one leaves nothing to expand into (rule 5). */

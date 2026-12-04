@@ -90,6 +90,12 @@ const expectedExports = {
     types: "./src/agentOps/raftHome.ts",
     default: "./src/agentOps/raftHome.ts",
   },
+  // Raft Desktop's main process tells a rail-owned browser (an App in the main area) from a conversation's without
+  // loading the root: main imports only leaves of raft-shared, so its bundle carries none of the root's modules.
+  "./src/railBrowserOwner": {
+    types: "./src/railBrowserOwner.ts",
+    default: "./src/railBrowserOwner.ts",
+  },
   // Raft Desktop's main process validates outside routes without loading the root.
   "./src/desktopRoutes": {
     types: "./src/desktopRoutes.ts",
@@ -99,6 +105,26 @@ const expectedExports = {
   "./src/desktopNotifications": {
     types: "./src/desktopNotifications.ts",
     default: "./src/desktopNotifications.ts",
+  },
+  // Raft Desktop's main process reads ACTIVE_INPUT_WINDOW_MS without loading the root.
+  "./src/notifications": {
+    types: "./src/notifications.ts",
+    default: "./src/notifications.ts",
+  },
+  // Raft Desktop's main process reads Computer CLI capability tables without loading the root.
+  "./src/computerCliContract": {
+    types: "./src/computerCliContract.ts",
+    default: "./src/computerCliContract.ts",
+  },
+  // Raft Desktop's main process validates migration telemetry without loading the root.
+  "./src/productEvents": {
+    types: "./src/productEvents.ts",
+    default: "./src/productEvents.ts",
+  },
+  // Raft Desktop's main process validates server slugs on attach without loading the root.
+  "./src/serverSlugValidation": {
+    types: "./src/serverSlugValidation.ts",
+    default: "./src/serverSlugValidation.ts",
   },
   // Raft Desktop's main process checks external-link schemes without loading the root.
   "./src/externalLinkSchemes": {
@@ -146,6 +172,18 @@ const expectedExports = {
     types: "./src/agentCliSurface.ts",
     default: "./src/agentCliSurface.ts",
   },
+  "./src/manualRecoverySnapshot": {
+    types: "./src/manualRecoverySnapshot.ts",
+    default: "./src/manualRecoverySnapshot.ts",
+  },
+  "./src/refusal": {
+    types: "./src/refusal.ts",
+    default: "./src/refusal.ts",
+  },
+  "./src/refusalCodes": {
+    types: "./src/refusalCodes.ts",
+    default: "./src/refusalCodes.ts",
+  },
   "./src/agentMessageText": {
     types: "./src/agentMessageText.ts",
     default: "./src/agentMessageText.ts",
@@ -177,6 +215,16 @@ const expectedExports = {
   "./src/agentText/continuations": {
     types: "./src/agentText/continuations.ts",
     default: "./src/agentText/continuations.ts",
+  },
+  // Worker v1: the parent's Worker items and stop result, which the CLI prints (commands/inbox, commands/worker).
+  "./src/agentText/workers": {
+    types: "./src/agentText/workers.ts",
+    default: "./src/agentText/workers.ts",
+  },
+  // Worker v1, phase 2c: the `raft worker` results and refusals the CLI prints.
+  "./src/agentText/workerCli": {
+    types: "./src/agentText/workerCli.ts",
+    default: "./src/agentText/workerCli.ts",
   },
   "./src/continuations/index": {
     types: "./src/continuations/index.ts",
@@ -212,10 +260,19 @@ const expectedExports = {
     types: "./src/bareLinkEnd.ts",
     default: "./src/bareLinkEnd.ts",
   },
+  // Shared CJK emphasis corpus read by content-worker tests without loading the root.
+  "./src/markdownCjkEmphasisCases": {
+    types: "./src/markdownCjkEmphasisCases.ts",
+    default: "./src/markdownCjkEmphasisCases.ts",
+  },
   // And what the page's calls run under, for the same three sides.
   "./src/artifactCheckContract": {
     types: "./src/artifactCheckContract.ts",
     default: "./src/artifactCheckContract.ts",
+  },
+  "./src/appAgentEventFields": {
+    types: "./src/appAgentEventFields.ts",
+    default: "./src/appAgentEventFields.ts",
   },
   "./src/appConfigTransport": {
     types: "./src/appConfigTransport.ts",
@@ -232,6 +289,16 @@ const expectedExports = {
   "./src/sealedInputsVectors.testkit": {
     types: "./src/sealedInputsVectors.testkit.ts",
     default: "./src/sealedInputsVectors.testkit.ts",
+  },
+  // Lazy web/desktop ActionCard chunks read the card spec without pulling it into app-shell via root.
+  "./src/actionCardSpec": {
+    types: "./src/actionCardSpec.ts",
+    default: "./src/actionCardSpec.ts",
+  },
+  // Lazy web/desktop agent/profile chunks read Pi built-in models & runtimeConfig engine without pulling piBuiltinModels.generated into app-shell via root.
+  "./src/runtimeConfigEngine": {
+    types: "./src/runtimeConfigEngine.ts",
+    default: "./src/runtimeConfigEngine.ts",
   },
   "./src/appRuntimeTrace": {
     types: "./src/appRuntimeTrace.ts",
@@ -256,6 +323,16 @@ const expectedExports = {
   "./src/tracing/eventRows": {
     types: "./src/tracing/eventRows.ts",
     default: "./src/tracing/eventRows.ts",
+  },
+  // Raft Desktop's updater and renderer share closed desktop.update.* enums and receipts without loading the root.
+  "./src/tracing/desktopUpdateTrace": {
+    types: "./src/tracing/desktopUpdateTrace.ts",
+    default: "./src/tracing/desktopUpdateTrace.ts",
+  },
+  // Raft Desktop's windowRecovery main process imports closed desktop.window.recovery enums and queue helpers without loading the root.
+  "./src/tracing/desktopWindowRecoveryTrace": {
+    types: "./src/tracing/desktopWindowRecoveryTrace.ts",
+    default: "./src/tracing/desktopWindowRecoveryTrace.ts",
   },
   "./src/clock": {
     types: "./src/clock.ts",

@@ -94,7 +94,7 @@ async function harness(options: HarnessOptions = {}) {
     name: "rotation", displayName: null, description: null, runtime: "pi", serverUrl: "https://slock.example", authToken: "t",
     sessionId: SESSION_ID, model: "anthropic/claude-sonnet", reasoningEffort: null, runtimeContext: null,
     envVars: { RAFT_PI_SESSION_ROTATION_MIN_BYTES: "1", ...options.envVars },
-    piSessionRotation: options.flag ?? true,
+    ...(options.flag !== undefined ? { piSessionRotation: options.flag } : {}),
     ...(options.configRevision !== undefined ? { configRevision: options.configRevision } : {}),
   } as AgentConfig;
   const ctx: SpawnContext = {
@@ -297,19 +297,23 @@ test("only a compaction that ended for good and then settled makes a rotation du
   assert.equal(h.opened.length, 2);
 });
 
-for (const [label, options] of [
-  ["the server flag is off", { flag: false }],
-  ["the local off switch is set", { envVars: { RAFT_PI_SESSION_ROTATION: "0" } }],
-] as const) {
-  test(`no rotation and no events when ${label}`, async () => {
-    const h = await harness(options);
+test("no rotation and no events when the local off switch is set", async () => {
+  const h = await harness({ envVars: { RAFT_PI_SESSION_ROTATION: "0" } });
+  h.compact();
+  await h.turnEnd();
+  assert.equal(h.opened.length, 1);
+  assert.equal(existsSync(h.oldFile), true);
+  assert.deepEqual(h.rows(), []);
+});
+
+test("retired piSessionRotation flag field is ignored: absent or false still rotates", async () => {
+  for (const flag of [undefined, false] as const) {
+    const h = await harness(flag === undefined ? {} : { flag });
     h.compact();
     await h.turnEnd();
-    assert.equal(h.opened.length, 1);
-    assert.equal(existsSync(h.oldFile), true);
-    assert.deepEqual(h.rows(), []);
-  });
-}
+    assert.equal(h.opened.length, 2, `flag=${String(flag)}`);
+  }
+});
 
 test("below the size threshold: skipped with the sizes, and not retried before the next compaction", async () => {
   const h = await harness({ envVars: { RAFT_PI_SESSION_ROTATION_MIN_BYTES: String(10 * 1024 * 1024) } });
@@ -519,17 +523,17 @@ test("input that arrives during the resume waits for it and reaches the resumed 
   assert.deepEqual(old.prompts, ["wake"]);
 });
 
-test("rollout knobs: off unless the server flag is on; the agent's env wins over the daemon's", () => {
-  assert.deepEqual(resolvePiSessionRotationConfig(undefined, null, {}), { enabled: false, minBytes: DEFAULT_PI_SESSION_ROTATION_MIN_BYTES });
-  assert.deepEqual(resolvePiSessionRotationConfig(false, { RAFT_PI_SESSION_ROTATION: "1" }, {}), { enabled: false, minBytes: DEFAULT_PI_SESSION_ROTATION_MIN_BYTES });
+test("rollout knobs: on by default, =0/off disables; the agent's env wins over the daemon's", () => {
   assert.equal(DEFAULT_PI_SESSION_ROTATION_MIN_BYTES, 30 * 1024 * 1024);
-  assert.deepEqual(resolvePiSessionRotationConfig(true, null, {}), { enabled: true, minBytes: DEFAULT_PI_SESSION_ROTATION_MIN_BYTES });
-  assert.deepEqual(resolvePiSessionRotationConfig(true, null, { RAFT_PI_SESSION_ROTATION: "off" }).enabled, false);
+  assert.deepEqual(resolvePiSessionRotationConfig(null, {}), { enabled: true, minBytes: DEFAULT_PI_SESSION_ROTATION_MIN_BYTES });
+  assert.deepEqual(resolvePiSessionRotationConfig(null, { RAFT_PI_SESSION_ROTATION: "off" }).enabled, false);
+  assert.deepEqual(resolvePiSessionRotationConfig({ RAFT_PI_SESSION_ROTATION: "0" }, {}).enabled, false);
+  assert.deepEqual(resolvePiSessionRotationConfig({ RAFT_PI_SESSION_ROTATION: "1" }, { RAFT_PI_SESSION_ROTATION: "0" }).enabled, true);
   assert.deepEqual(
-    resolvePiSessionRotationConfig(true, { RAFT_PI_SESSION_ROTATION_MIN_BYTES: "2048" }, { RAFT_PI_SESSION_ROTATION_MIN_BYTES: "4096" }),
+    resolvePiSessionRotationConfig({ RAFT_PI_SESSION_ROTATION_MIN_BYTES: "2048" }, { RAFT_PI_SESSION_ROTATION_MIN_BYTES: "4096" }),
     { enabled: true, minBytes: 2048 },
   );
-  assert.equal(resolvePiSessionRotationConfig(true, { RAFT_PI_SESSION_ROTATION_MIN_BYTES: "lots" }, {}).minBytes, DEFAULT_PI_SESSION_ROTATION_MIN_BYTES);
+  assert.equal(resolvePiSessionRotationConfig({ RAFT_PI_SESSION_ROTATION_MIN_BYTES: "lots" }, {}).minBytes, DEFAULT_PI_SESSION_ROTATION_MIN_BYTES);
 });
 
 // ── Crash safety: the file steps, and what a resume opens after a crash ──
@@ -825,8 +829,9 @@ async function waitUntil(condition: () => boolean, label: string, timeoutMs = 20
 }
 
 /**
- * Four turns, the last one compacted by pi, then one more turn; with the flag
- * on, the turn end after the compaction rotates, as APM offers it.
+ * Four turns, the last one compacted by pi, then one more turn; with rotation
+ * enabled (no `RAFT_PI_SESSION_ROTATION=0`), the turn end after the compaction
+ * rotates, as APM offers it.
  */
 async function builtInRun(root: string, port: number, bodies: string[], rotation: boolean) {
   mkdirSync(root, { recursive: true });
@@ -839,8 +844,10 @@ async function builtInRun(root: string, port: number, bodies: string[], rotation
       name: "rotation", displayName: null, description: null, runtime: "builtin", serverUrl: `http://127.0.0.1:${port}`, authToken: "t",
       agentCredentialKey: "sk_agent_rotation",
       sessionId: null, model: "fake-model", reasoningEffort: null, runtimeContext: null,
-      envVars: { RAFT_PI_SESSION_ROTATION_MIN_BYTES: "1" },
-      piSessionRotation: rotation,
+      envVars: {
+        RAFT_PI_SESSION_ROTATION_MIN_BYTES: "1",
+        ...(rotation ? {} : { RAFT_PI_SESSION_ROTATION: "0" }),
+      },
       runtimeConfig: {
         version: RUNTIME_CONFIG_VERSION, runtime: "builtin",
         provider: { kind: "gateway", providerId: "anthropic-compatible", baseUrl: `http://127.0.0.1:${port}/anthropic`, apiKey: "fake" },

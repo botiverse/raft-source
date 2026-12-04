@@ -20,10 +20,12 @@ import { DeploymentUserLimitError, deploymentUserLimitReached as isDeploymentUse
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { findPendingAccountDeletion } from "../services/accountDeletion/requests";
 import { setProductAnalyticsOptOut } from "../services/productAnalyticsGate";
+import { appLoginRequestIdInReturnTo, appLoginSignupPlatform } from "../services/appLoginService";
 import { requestClientPlatform } from "../services/productEventContext";
 import { getProductEventSink } from "../services/productEventIngest";
 import { recordServerProductEvent } from "../services/serverProductEvents";
 import { parseSignupCampaign, type SignupCampaign } from "../services/signupCampaign";
+import { recordSocialSignupRefused } from "../services/socialSignupProductEvents";
 import {
   recordAccountProfileCompleted,
   recordEmailVerificationSent,
@@ -43,12 +45,13 @@ import type { AgentOrchestrator } from "../services/agentOrchestrator";
 import {
   getBearerAccessSession,
   getBearerAccessUserId,
-  signAccessToken,
+  issueAccessTokenForSessionWithTtl,
   requireAuth,
   requireRetirementAuth,
   requireProfileSetupComplete,
   requireVerified,
   respondInvalidOrExpiredToken,
+  verifyActiveAccessTokenWithAccount,
 } from "../middleware/auth";
 import { attachAuthTraceIdentity, setRequestTraceErrorCode } from "../middleware/requestObservability";
 import { recordEmailLoginRejectedTrace } from "./authLoginTrace";
@@ -59,11 +62,12 @@ import {
   recordAuthSessionIssuedTrace,
 } from "./authRefreshTrace";
 import { sendJsonServerError } from "./errorResponse";
+import { previewSecurityRevoke } from "../services/securityRevokePreview";
 import {
   PROFILE_DESCRIPTION_MAX_LENGTH,
   profileDescriptionTooLong,
   replaceAgentLineBreaks,
-  isReservedAgentName,
+  isReservedHandle,
   isSignupRoleId,
   REFERRAL_SOURCES,
   REFERRAL_SOURCES_LEGACY,
@@ -71,9 +75,11 @@ import {
   normalizeTranslationLanguageCode,
   normalizeRailTabOrder,
   parseAssistantOtterShortcutPreference,
+  refusalSentenceProblem,
+  securityRevokePreviewTotals,
   parseComposerSendKeyPreference,
   parseShortcutOverridesPreference,
-  validateName,
+  validateHandle,
   type RailTabId,
   type StoredComposerSendKey,
   type StoredShortcutOverrides,
@@ -141,7 +147,7 @@ import { refuse } from "../lib/refusal";
 import { serviceMessageRefusal } from "./agentRouteRefusals";
 import { parseCanonicalBrowserTimezone } from "../lib/ianaTimezone";
 import { parseDisplayLanguage, parsePreferredTimezone } from "../lib/accountPreferenceParsers";
-import { proofForMobileSocialLogin, proofForSignup, proofForSocialLogin, type SessionIssueProof } from "../services/sessionIssueGate";
+import { proofForMobileSocialLogin, readSecondFactorEnforced, proofForSignup, proofForSocialLogin, type SessionIssueProof } from "../services/sessionIssueGate";
 import { parseAuthChallengeToken } from "../services/secondFactor/authChallenges";
 import { PasskeySignInError, startPasskeySignIn, verifyPasskeySignIn } from "../services/secondFactor/passkeySignIn";
 import { parsePasskeyAssertionResponse, parsePasskeyRpGroup } from "../services/secondFactor/webauthn";
@@ -198,6 +204,15 @@ const timezoneObservationRequestSchema = z.object({
 type EmailRegisterRequest = z.infer<typeof emailRegisterRequestSchema>;
 type EmailLoginRequest = z.infer<typeof emailLoginRequestSchema>;
 
+/**
+ * A thrown message passed through as the refusal's sentence when it reads as
+ * one (one line, a space, no command; refusalSentenceProblem), else the
+ * route's own sentence (as routes/agents.ts does).
+ */
+function thrownSentenceOr(message: string, fallback: string): string {
+  return message && refusalSentenceProblem(message) === null ? message : fallback;
+}
+
 function formatBodyIssues(error: z.ZodError) {
   return error.issues.map((issue) => ({
     path: issue.path.join("."),
@@ -247,7 +262,7 @@ function parsePendingLinkToken(body: unknown, res: Response): string | undefined
   const value = (body as { pendingLinkToken?: unknown } | undefined)?.pendingLinkToken;
   if (value === undefined || value === null || value === "") return undefined;
   if (typeof value !== "string" || value.length > 256) {
-    refuse(res, 400, { code: "pending_link_token_invalid", error: "pendingLinkToken must be a string" });
+    refuse(res, 400, { code: "pending_link_token_invalid", error: "Raft couldn't read the account-linking step of this sign-in. Start signing in again." });
     return null;
   }
   return value;
@@ -350,9 +365,25 @@ async function sendPasswordSignIn(
   trace: "email_login" | "passkey_login" = "email_login",
 ) {
   const { user, session, linkedProvider } = signedIn;
-  const accessToken = signAccessToken(user.id, session.familyId);
-  attachAuthTraceIdentity(req, { userId: user.id, sessionId: session.sessionId, source: trace });
-  recordAuthSessionIssuedTrace({ flow: trace, userId: user.id, sessionId: session.sessionId });
+  const { accessToken, ttlSeconds } = await issueAccessTokenForSessionWithTtl({
+    userId: user.id,
+    familyId: session.familyId,
+    scope: session.scope,
+    issuedClientPlatform: session.issuedClientPlatform,
+    sessionExpiresAt: session.expiresAt,
+  });
+  attachAuthTraceIdentity(req, {
+    userId: user.id,
+    sessionId: session.sessionId,
+    source: trace,
+    accessTokenTtlSeconds: ttlSeconds,
+  });
+  recordAuthSessionIssuedTrace({
+    flow: trace,
+    userId: user.id,
+    sessionId: session.sessionId,
+    accessTokenTtlSeconds: ttlSeconds,
+  });
   const pendingDeletion = await findPendingAccountDeletion(getDb(), user.id).catch(() => null);
   res.json({
     user, accessToken, refreshToken: session.refreshToken,
@@ -362,16 +393,32 @@ async function sendPasswordSignIn(
   });
 }
 
-function sendWebSocialSignIn(
+async function sendWebSocialSignIn(
   req: Request,
   res: Response,
   signedIn: { userId: string; provider: SocialAuthProvider; returnTo: string | undefined; finished: SocialSignInFinished },
   extra: SecondStepExtra = {},
 ) {
   const { userId, finished: { session, linkedProvider } } = signedIn;
-  const accessToken = signAccessToken(userId, session.familyId);
-  attachAuthTraceIdentity(req, { userId, sessionId: session.sessionId, source: "social_oauth" });
-  recordAuthSessionIssuedTrace({ flow: "social_oauth", userId, sessionId: session.sessionId });
+  const { accessToken, ttlSeconds } = await issueAccessTokenForSessionWithTtl({
+    userId,
+    familyId: session.familyId,
+    scope: session.scope,
+    issuedClientPlatform: session.issuedClientPlatform,
+    sessionExpiresAt: session.expiresAt,
+  });
+  attachAuthTraceIdentity(req, {
+    userId,
+    sessionId: session.sessionId,
+    source: "social_oauth",
+    accessTokenTtlSeconds: ttlSeconds,
+  });
+  recordAuthSessionIssuedTrace({
+    flow: "social_oauth",
+    userId,
+    sessionId: session.sessionId,
+    accessTokenTtlSeconds: ttlSeconds,
+  });
   res.json({
     provider: signedIn.provider,
     mode: "login",
@@ -383,28 +430,46 @@ function sendWebSocialSignIn(
   });
 }
 
-function sendMobileSocialSignIn(
+async function sendMobileSocialSignIn(
   req: Request,
   res: Response,
   signedIn: { user: { id: string }; provider: SocialAuthProvider; returnUri: string; finished: SocialSignInFinished },
   extra: SecondStepExtra = {},
 ) {
   const { user, finished: { session, linkedProvider } } = signedIn;
+  const { accessToken, ttlSeconds } = await issueAccessTokenForSessionWithTtl({
+    userId: user.id,
+    familyId: session.familyId,
+    scope: session.scope,
+    issuedClientPlatform: session.issuedClientPlatform,
+    sessionExpiresAt: session.expiresAt,
+  });
+  traceMobileSocialSignIn(req, user.id, session, ttlSeconds);
   res.json({
     user,
     provider: signedIn.provider,
     mode: "login",
     returnUri: signedIn.returnUri,
-    accessToken: signAccessToken(user.id, session.familyId),
+    accessToken,
     refreshToken: session.refreshToken,
     ...(linkedProvider ? { linkedProvider } : {}),
     ...extra,
   });
 }
 
-function traceMobileSocialSignIn(req: Request, userId: string, session: CreatedSession) {
-  attachAuthTraceIdentity(req, { userId, sessionId: session.sessionId, source: "mobile_oauth" });
-  recordAuthSessionIssuedTrace({ flow: "mobile_oauth", userId, sessionId: session.sessionId });
+function traceMobileSocialSignIn(req: Request, userId: string, session: CreatedSession, accessTokenTtlSeconds: number) {
+  attachAuthTraceIdentity(req, {
+    userId,
+    sessionId: session.sessionId,
+    source: "mobile_oauth",
+    accessTokenTtlSeconds,
+  });
+  recordAuthSessionIssuedTrace({
+    flow: "mobile_oauth",
+    userId,
+    sessionId: session.sessionId,
+    accessTokenTtlSeconds,
+  });
 }
 
 /** An edition without social login (edition.ts): the same 404 the starts give an unconfigured provider. */
@@ -423,12 +488,12 @@ function pendingSocialLinkErrorResponse(res: Response, err: unknown): boolean {
   if (socialLoginUnavailableResponse(res, err)) return true;
   if (socialLinkEmailUnverifiedResponse(res, err)) return true;
   if (err instanceof PendingSocialLinkError) {
-    res.status(err.code === "pending_link_expired" ? 410 : 403).json({ code: err.code, error: err.message });
+    refuse(res, err.code === "pending_link_expired" ? 410 : 403, { code: err.code, error: err.message });
     return true;
   }
   const message = errorMessage(err);
   if (message.includes("already linked to another") || message.includes("belongs to another")) {
-    res.status(409).json({ code: "provider_conflict", error: message });
+    refuse(res, 409, { code: "provider_conflict", error: thrownSentenceOr(message, "This sign-in is already linked to another account.") });
     return true;
   }
   return false;
@@ -556,24 +621,42 @@ function parseLegalAcceptance(raw: any): legalAcceptanceService.LegalAcceptanceI
 // account_created (xxchan, 2026-10-22, task #13): where new accounts come
 // from. The client is what the signup request says (X-Raft-Client-Platform),
 // `unknown` when it does not; best effort, never delays the signup.
+//
+// A native app (mobile 1.15.3+) signs people up on the web: it starts an app
+// login and opens `/login/app?request=<id>`, so the signup request is the
+// browser's (`mobile_web`). `returnTo` is the page the web signed up on (the
+// register body's, or the one the social sign-in started with); when it is an
+// open app login a native app started, the platform is that app's, as saved
+// at start (appLoginSignupPlatform). The lookup runs after the answer is on
+// its way and is never awaited by the route.
 function recordAccountCreated(
   req: Request,
   userId: string,
   method: "email" | SocialAuthProvider,
   creationSource: "signup" | "oauth" | "invite",
   campaign: SignupCampaign = {},
+  returnTo?: unknown,
 ): void {
-  void recordServerProductEvent(getProductEventSink(req.app), {
-    event: "account_created",
-    userId,
-    serverId: null,
-    properties: {
-      platform: requestClientPlatform(req.get("x-raft-client-platform"), req.get("user-agent")),
-      method,
-      invited: creationSource === "invite",
-      ...campaign,
-    },
-  });
+  const record = (platform: ReturnType<typeof requestClientPlatform>): void => {
+    void recordServerProductEvent(getProductEventSink(req.app), {
+      event: "account_created",
+      userId,
+      serverId: null,
+      properties: {
+        platform,
+        method,
+        invited: creationSource === "invite",
+        ...campaign,
+      },
+    });
+  };
+  const requestPlatform = requestClientPlatform(req.get("x-raft-client-platform"), req.get("user-agent"));
+  const appLoginRequestId = appLoginRequestIdInReturnTo(returnTo);
+  if (!appLoginRequestId) {
+    record(requestPlatform);
+    return;
+  }
+  void appLoginSignupPlatform(appLoginRequestId).then((appPlatform) => record(appPlatform ?? requestPlatform));
 }
 
 function parseEmailAccountCreationSource(raw: any): "signup" | "invite" {
@@ -679,15 +762,15 @@ function mobileOAuthErrorResponse(res: Response, err: unknown, operation: "start
     return true;
   }
   if (message === "pkce_mismatch") {
-    refuse(res, 400, { code: "pkce_mismatch", error: "PKCE verifier did not match the OAuth request" });
+    refuse(res, 400, { code: "pkce_mismatch", error: "This sign-in doesn't match the app that started it. Start signing in again from the app." });
     return true;
   }
   if (message.includes("already linked to another") || message.includes("belongs to another")) {
-    res.status(409).json({ code: "provider_conflict", error: message });
+    refuse(res, 409, { code: "provider_conflict", error: thrownSentenceOr(message, "This sign-in is already linked to another account.") });
     return true;
   }
   if (message.includes("invalid") || message.includes("required") || message.includes("must be") || message.includes("too long")) {
-    res.status(400).json({ code: "invalid_request", error: message });
+    refuse(res, 400, { code: "invalid_request", error: thrownSentenceOr(message, "This sign-in request is not valid.") });
     return true;
   }
   return false;
@@ -716,7 +799,7 @@ function nativeAppleOAuthErrorResponse(res: Response, err: unknown): boolean {
     return true;
   }
   if (message.includes("email already exists")) {
-    res.status(409).json({ code: "account_conflict", error: message });
+    refuse(res, 409, { code: "account_conflict", error: thrownSentenceOr(message, "An account with this email already exists.") });
     return true;
   }
   if (message.includes("Registration is currently disabled")) {
@@ -793,17 +876,27 @@ async function completeMobileOAuthResponse(req: Request, res: Response, params: 
     throw new Error("Mobile OAuth completion user was not found");
   }
   if (!user) {
-    legalAcceptanceService.requireCurrentLegalAcceptance(parseLegalAcceptance(req.body));
-    const profile = socialProfileFromCompletion(getSocialAuthProvider(completion.provider)!, completion);
-    const creationSource = parseSocialAccountCreationSource(req.body);
-    user = await userService.createSocialUser(
-      profile,
-      parseLegalAcceptance(req.body),
-      legalAcceptanceService.getRequestLegalMetadata(req),
-      creationSource,
-      { deferProfileSetup: true },
-    );
-    recordAccountCreated(req, user.id, completion.provider, creationSource);
+    try {
+      legalAcceptanceService.requireCurrentLegalAcceptance(parseLegalAcceptance(req.body));
+      const profile = socialProfileFromCompletion(getSocialAuthProvider(completion.provider)!, completion);
+      const creationSource = parseSocialAccountCreationSource(req.body);
+      user = await userService.createSocialUser(
+        profile,
+        parseLegalAcceptance(req.body),
+        legalAcceptanceService.getRequestLegalMetadata(req),
+        creationSource,
+        { deferProfileSetup: true },
+      );
+      recordAccountCreated(req, user.id, completion.provider, creationSource, parseSignupCampaign(req.body));
+    } catch (err) {
+      // social_signup_refused: only here, where a NEW account was about to be
+      // made and the terms were not accepted (Raft Desktop's dead end). Not
+      // for a sign-in, a link, or the web's /:provider/complete. It records
+      // nothing for any other error, and the error goes on to the route
+      // unchanged.
+      recordSocialSignupRefused(req, completion.provider, err);
+      throw err;
+    }
   }
 
   const pendingLinkTokenHash = params.pendingLinkToken ? pendingSocialLinkTokenHash(params.pendingLinkToken) : null;
@@ -823,9 +916,8 @@ async function completeMobileOAuthResponse(req: Request, res: Response, params: 
     }));
     return;
   }
-  traceMobileSocialSignIn(req, user.id, finished.session);
   await markMobileOAuthCompletionConsumed(completion.requestId);
-  sendMobileSocialSignIn(req, res, { user, provider: completion.provider, returnUri: completion.returnUri, finished });
+  await sendMobileSocialSignIn(req, res, { user, provider: completion.provider, returnUri: completion.returnUri, finished });
 }
 
 // Register
@@ -852,12 +944,12 @@ authRouter.post("/register", async (req, res) => {
       return;
     }
     if (name) {
-      const nameError = validateName(name, "Name", 5);
+      const nameError = validateHandle(name, "Name", 5);
       if (nameError) {
         refuse(res, 400, { code: "invalid_input", error: nameError });
         return;
       }
-      if (isReservedAgentName(name)) {
+      if (isReservedHandle(name, "person")) {
         refuse(res, 400, { code: "invalid_input", error: "This username is reserved. Choose another name." });
         return;
       }
@@ -883,7 +975,7 @@ authRouter.post("/register", async (req, res) => {
         onVerificationEmail: (result) => { verificationEmail = result; },
       },
     );
-    recordAccountCreated(req, user.id, "email", creationSource, parseSignupCampaign(req.body));
+    recordAccountCreated(req, user.id, "email", creationSource, parseSignupCampaign(req.body), req.body?.returnTo);
     if (verificationEmail) recordEmailVerificationSent(req, user.id, "signup", verificationEmail);
     // E2E-only opt-in: verify ephemeral test users (e.g. the removed-dm DM-seed
     // peer) so they can post. Double-gated — the SLOCK_E2E_AUTO_VERIFY_EMAIL
@@ -893,10 +985,26 @@ authRouter.post("/register", async (req, res) => {
     if (process.env.SLOCK_E2E_AUTO_VERIFY_EMAIL === "1" && req.body?.__e2eAutoVerify === true) {
       await userService.markEmailVerifiedForTest(user.id);
     }
-    const { sessionId, familyId, refreshToken } = await sessionService.createSession(await proofForSignup(user.id));
-    const accessToken = signAccessToken(user.id, familyId);
-    attachAuthTraceIdentity(req, { userId: user.id, sessionId, source: "email_register" });
-    recordAuthSessionIssuedTrace({ flow: "email_register", userId: user.id, sessionId });
+    const { sessionId, familyId, scope, issuedClientPlatform, refreshToken, expiresAt } = await sessionService.createSession(await proofForSignup(user.id));
+    const { accessToken, ttlSeconds } = await issueAccessTokenForSessionWithTtl({
+      userId: user.id,
+      familyId,
+      scope,
+      issuedClientPlatform,
+      sessionExpiresAt: expiresAt,
+    });
+    attachAuthTraceIdentity(req, {
+      userId: user.id,
+      sessionId,
+      source: "email_register",
+      accessTokenTtlSeconds: ttlSeconds,
+    });
+    recordAuthSessionIssuedTrace({
+      flow: "email_register",
+      userId: user.id,
+      sessionId,
+      accessTokenTtlSeconds: ttlSeconds,
+    });
 
     res.json({ user, accessToken, refreshToken });
   } catch (err: any) {
@@ -908,8 +1016,10 @@ authRouter.post("/register", async (req, res) => {
     const msg = err?.message || "";
     if (msg === "Username is already taken") {
       refuse(res, 409, { code: "AUTH_USERNAME_TAKEN", error: msg });
+    } else if (msg === userService.USERNAME_CONFUSABLE_ERROR) {
+      refuse(res, 409, { code: "AUTH_USERNAME_CONFUSABLE", error: msg });
     } else if (msg.includes("already registered") || msg.includes("already taken")) {
-      res.status(409).json({ error: msg });
+      refuse(res, 409, { code: "AUTH_REGISTRATION_CONFLICT", error: thrownSentenceOr(msg, "This email or username is already registered.") });
     } else {
       sendJsonServerError(req, res, {
         error: "Registration failed",
@@ -1450,7 +1560,7 @@ authRouter.post("/:provider/complete", async (req, res, next) => {
         creationSource,
         { deferProfileSetup: true },
       );
-      recordAccountCreated(req, user.id, provider.id, creationSource, parseSignupCampaign(req.body));
+      recordAccountCreated(req, user.id, provider.id, creationSource, parseSignupCampaign(req.body), completion.returnTo);
       userId = user.id;
     }
 
@@ -1476,7 +1586,7 @@ authRouter.post("/:provider/complete", async (req, res, next) => {
       }));
       return;
     }
-    sendWebSocialSignIn(req, res, { userId, provider: completion.provider, returnTo: completion.returnTo, finished });
+    await sendWebSocialSignIn(req, res, { userId, provider: completion.provider, returnTo: completion.returnTo, finished });
   } catch (err: any) {
     const legalResponse = legalAcceptanceService.legalAcceptanceErrorResponse(err);
     if (legalResponse) {
@@ -1488,7 +1598,7 @@ authRouter.post("/:provider/complete", async (req, res, next) => {
     const message = err?.message || "";
     if (message.includes("Invalid") || message.includes("expired") || message.includes("mismatch")) {
       setRequestTraceErrorCode(res, "completion_invalid");
-      res.status(400).json({ error: message });
+      refuse(res, 400, { code: "completion_invalid", error: thrownSentenceOr(message, "This sign-in completion is invalid or expired: start signing in again.") });
       return;
     }
     sendJsonServerError(req, res, {
@@ -1646,12 +1756,11 @@ export async function secondFactorVerifyHandler(req: Request, res: Response): Pr
         return;
       case "social_login":
         await result.finished.afterCommit?.();
-        sendWebSocialSignIn(req, res, result, extra);
+        await sendWebSocialSignIn(req, res, result, extra);
         return;
       case "mobile_social_login":
         await result.finished.afterCommit?.();
-        traceMobileSocialSignIn(req, result.user.id, result.finished.session);
-        sendMobileSocialSignIn(req, res, result, extra);
+        await sendMobileSocialSignIn(req, res, result, extra);
         return;
       case "sso_login":
         await sendSsoSignIn(req, res, result.signedIn, result.returnTo, extra);
@@ -1733,7 +1842,7 @@ authRouter.post("/pending-link/cancel", async (req, res) => {
   const pendingLinkToken = parsePendingLinkToken(req.body, res);
   if (pendingLinkToken === null) return;
   if (!pendingLinkToken) {
-    refuse(res, 400, { code: "pending_link_token_invalid", error: "pendingLinkToken is required" });
+    refuse(res, 400, { code: "pending_link_token_invalid", error: "Raft couldn't read the account-linking step of this sign-in. Start signing in again." });
     return;
   }
   try {
@@ -1775,6 +1884,10 @@ authRouter.post("/refresh", async (req, res) => {
         ? { attemptId: authRefreshAttemptId, installationId: authRefreshInstallationId }
         : undefined,
     );
+    // Record the rotation outcome immediately after refreshSessionWithTrace commits
+    // so an error during JWT signing never drops the event for an already-rotated
+    // session (#17332 review); `access_token_ttl_seconds` is stamped on the HTTP
+    // request span via attachAuthTraceIdentity once signing succeeds.
     recordAuthRefreshTrace(refreshed, replayTrace, {
       authRefreshAttemptId,
       authRefreshInstallationId,
@@ -1804,11 +1917,18 @@ authRouter.post("/refresh", async (req, res) => {
       return;
     }
     const { refreshToken: newRefreshToken } = refreshed;
-    const accessToken = signAccessToken(refreshed.userId, refreshed.familyId);
+    const { accessToken, ttlSeconds } = await issueAccessTokenForSessionWithTtl({
+      userId: refreshed.userId,
+      familyId: refreshed.familyId,
+      scope: refreshed.scope,
+      issuedClientPlatform: refreshed.issuedClientPlatform,
+      sessionExpiresAt: refreshed.expiresAt,
+    });
     attachAuthTraceIdentity(req, {
       userId: refreshed.userId,
       sessionId: refreshed.sessionId,
       source: "refresh",
+      accessTokenTtlSeconds: ttlSeconds,
     });
 
     res.json({ accessToken, refreshToken: newRefreshToken });
@@ -1855,8 +1975,9 @@ authRouter.post("/me/timezone-observation", requireAuth, async (req, res) => {
   try {
     timezone = parseCanonicalBrowserTimezone(parsed.data.timezone);
   } catch (err) {
-    res.status(400).json({
-      error: err instanceof Error ? err.message : "Invalid timezone observation",
+    refuse(res, 400, {
+      code: "timezone_invalid",
+      error: thrownSentenceOr(err instanceof Error ? err.message : "", "Invalid timezone observation"),
     });
     return;
   }
@@ -1890,14 +2011,14 @@ authRouter.post("/me/complete-profile", requireAuth, async (req, res) => {
   }
 
   const name = parsed.data.name.trim();
-  const nameError = validateName(name, "Name", 5);
+  const nameError = validateHandle(name, "Name", 5);
   if (nameError) {
     refuse(res, 400, { code: "PROFILE_SETUP_NAME_INVALID", error: nameError });
     return;
   }
   if (
     name.toLowerCase().startsWith(userService.PROFILE_SETUP_PLACEHOLDER_PREFIX)
-    || isReservedAgentName(name)
+    || isReservedHandle(name, "person")
   ) {
     refuse(res, 400, {
       code: "PROFILE_SETUP_NAME_RESERVED",
@@ -1939,24 +2060,29 @@ authRouter.post("/me/complete-profile", requireAuth, async (req, res) => {
 // between this check and submit).
 authRouter.get("/me/username-available", requireAuth, async (req, res) => {
   const name = typeof req.query.name === "string" ? req.query.name.trim() : "";
-  const nameError = validateName(name, "Username", 5);
+  const nameError = validateHandle(name, "Username", 5);
   if (nameError) {
     res.json({ available: false, reason: "invalid", message: nameError });
     return;
   }
   if (
     name.toLowerCase().startsWith(userService.PROFILE_SETUP_PLACEHOLDER_PREFIX)
-    || isReservedAgentName(name)
+    || isReservedHandle(name, "person")
   ) {
     res.json({ available: false, reason: "reserved", message: "This username is reserved. Choose another name." });
     return;
   }
   const available = await userService.isUsernameAvailable(name);
-  res.json({
-    available,
-    reason: available ? undefined : "taken",
-    message: available ? undefined : "This username is already taken.",
-  });
+  if (!available) {
+    res.json({ available: false, reason: "taken", message: "This username is already taken." });
+    return;
+  }
+  // Rule 2 (#wg-rbac:#137): names no account, so nothing is learned about whom it resembles.
+  if (await userService.isUsernameConfusable(req.userId!, name)) {
+    res.json({ available: false, reason: "confusable", message: userService.USERNAME_CONFUSABLE_ERROR });
+    return;
+  }
+  res.json({ available: true });
 });
 
 // Update current user profile
@@ -2141,7 +2267,7 @@ authRouter.patch("/me", requireAuth, async (req, res) => {
       const shareUsageData = parseShareUsageData(req.body?.shareUsageData);
       if (shareUsageData !== undefined) profileFields.shareUsageData = shareUsageData;
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : "Invalid account preference" });
+      refuse(res, 400, { code: "account_preference_invalid", error: thrownSentenceOr(err instanceof Error ? err.message : "", "Invalid account preference") });
       return;
     }
     // One timestamp for the whole request: the survey's role and the referral-source
@@ -2244,7 +2370,7 @@ authRouter.patch("/me", requireAuth, async (req, res) => {
   } catch (err: any) {
     const msg = err?.message || "";
     if (msg.includes("Current password is incorrect")) {
-      res.status(401).json({ code: "AUTH_CURRENT_PASSWORD_INCORRECT", error: msg });
+      refuse(res, 401, { code: "AUTH_CURRENT_PASSWORD_INCORRECT", error: thrownSentenceOr(msg, "Current password is incorrect") });
     } else {
       sendJsonServerError(req, res, {
         error: "Failed to update profile",
@@ -2388,10 +2514,10 @@ authRouter.post("/resend-verification", requireAuth, async (req, res) => {
   } catch (err: any) {
     const msg = err?.message || "";
     if (msg.includes("already verified")) {
-      res.status(400).json({ error: msg });
+      refuse(res, 400, { code: "email_already_verified", error: thrownSentenceOr(msg, "Your email is already verified.") });
     } else if (msg.includes("Too many") || msg.includes("Please wait")) {
       recordEmailVerificationSent(req, req.userId!, "resend", "rate_limited");
-      res.status(429).json({ error: msg });
+      refuse(res, 429, { code: "email_verification_rate_limited", error: thrownSentenceOr(msg, "Too many verification emails: wait a few minutes and try again.") });
     } else {
       if (!msg.includes("User not found")) recordEmailVerificationSent(req, req.userId!, "resend", "failed");
       sendJsonServerError(req, res, {
@@ -2418,6 +2544,33 @@ authRouter.post("/forgot-password", async (req, res) => {
   } catch {
     // Still return success to not reveal user existence
     res.json({ ok: true, message: "If an account exists with that email, a reset link has been sent." });
+  }
+});
+
+// What a reset with this link would disconnect (services/securityRevokePreview.ts),
+// for the reset page before it is submitted: the link's own person only, and
+// nothing consumed. The same one code as the reset for any token it can't use,
+// so the answer says no more about the token than the reset does. Behind
+// authLimiter like the reset. Without two-step verification whoever holds the
+// link can reset the password and then see the same Computers in the app, so
+// naming them tells them nothing more. With it on, the link alone doesn't sign
+// in (an unverified address's reset clears the factors, so withholding there is
+// only the safe side), so the answer is totals only (SecurityRevokePreviewTotals: no names, ids
+// or server names; Tenny, #triage:#605 msg d6301b76).
+authRouter.post("/reset-password/disconnect-preview", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  try {
+    const token = typeof req.body?.token === "string" ? req.body.token : "";
+    const userId = token ? await userService.passwordResetTokenUserId(token) : null;
+    if (!userId) {
+      refuse(res, 400, { code: "password_reset_token_invalid", error: "Invalid or expired reset token" });
+      return;
+    }
+    const preview = await previewSecurityRevoke({ action: "password_reset", userId });
+    // Two-step verification on: the link alone can't sign in, so it reads no names (totals only).
+    res.json(await readSecondFactorEnforced(userId) ? securityRevokePreviewTotals(preview) : preview);
+  } catch (err) {
+    sendJsonServerError(req, res, { error: "Failed to read what the reset would disconnect", logPrefix: "[auth] reset-password disconnect preview failed:", err });
   }
 });
 
@@ -2525,7 +2678,7 @@ authRouter.post("/accept-invite", requireAuth, requireVerified, async (req, res)
       || msg.includes("limit reached")
     ) {
       // The code only: the invitee isn't a member yet, so no numbers.
-      res.status(400).json(err instanceof HumanSeatLimitError ? { error: msg, code: err.code } : { error: msg });
+      refuse(res, 400, { code: err instanceof HumanSeatLimitError ? err.code : "invite_accept_invalid", error: thrownSentenceOr(msg, "This invite can no longer be accepted.") });
     } else {
       sendJsonServerError(req, res, {
         error: "Failed to accept invite",
@@ -2583,20 +2736,62 @@ invitesRouter.post("/seat-blocked", requireAuth, requireProfileSetupComplete, as
   }
 });
 
-// Logout
+/**
+ * Logout contract (#proj-desktop:#54):
+ * 1. If `req.body.refreshToken` is a string, try `sessionService.revokeSession`
+ *    first (covers active sessions, predecessor lineage, and durable rotation
+ *    receipts).
+ * 2. If `refreshToken` is omitted, non-string, or not found/expired, fall back
+ *    to `Authorization: Bearer <accessToken>` and revoke that token's entire
+ *    session family (`revokeSessionFamilyByLogout`, including socket eviction
+ *    and device-session key cleanup). Logout only removes access, so the
+ *    Bearer fallback allows device sessions, pending-deletion accounts, SSO-
+ *    blocked sessions, and tokens past a rolled-back TTL window.
+ * 3. Always answers `200 { ok: true }` even when neither credential matches,
+ *    so logout stays idempotent and leaks no session existence.
+ * Note: clients must only call `POST /api/auth/logout` when intentionally
+ * ending the session (explicit sign-out or terminal auth verdict), never for
+ * passive local-state cleanup.
+ */
 authRouter.post("/logout", async (req, res) => {
   try {
-    // No body (or no token) logs nothing out: the client already dropped its tokens.
     const refreshToken = typeof req.body?.refreshToken === "string" ? req.body.refreshToken : null;
+    let revokedByRefresh = false;
     if (refreshToken) {
       const revoked = await sessionService.revokeSession(refreshToken);
       if (revoked) {
+        revokedByRefresh = true;
         attachAuthTraceIdentity(req, {
           userId: revoked.userId,
           sessionId: revoked.sessionId,
           source: "logout",
         });
-      } else {
+      }
+    }
+    if (!revokedByRefresh) {
+      const authHeader = req.headers.authorization;
+      const bearerToken = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : null;
+      const verified = bearerToken
+        ? await verifyActiveAccessTokenWithAccount(bearerToken, {
+            deviceSession: "allow",
+            accountDeletionPending: "allow",
+            allowExpiredRolloutWindow: true,
+          })
+        : null;
+      if (verified?.payload.familyId) {
+        const revoked = await sessionService.revokeSessionFamilyByLogout(
+          verified.payload.sub,
+          verified.payload.familyId,
+        );
+        if (revoked) {
+          attachAuthTraceIdentity(req, {
+            userId: revoked.userId,
+            source: "logout",
+          });
+        } else if (refreshToken) {
+          attachAuthTraceIdentity(req, { source: "logout", reason: "logout_session_not_found" });
+        }
+      } else if (refreshToken) {
         attachAuthTraceIdentity(req, { source: "logout", reason: "logout_session_not_found" });
       }
     }
@@ -2606,7 +2801,13 @@ authRouter.post("/logout", async (req, res) => {
   }
 });
 
-authRouter.post("/staging-self-account/retire", requireRetirementAuth, async (req, res) => {
+// Staging only: on every other deployment the route isn't there, so the request
+// falls through before auth (next("route")), answered exactly as a path no
+// route takes, for an anonymous caller as for a signed-in one. The service
+// checks the same predicate again.
+authRouter.post("/staging-self-account/retire", (_req, _res, next) => {
+  next(userService.isStagingSelfAccountDeployment() ? undefined : "route");
+}, requireRetirementAuth, async (req, res, next) => {
   try {
     const userId = typeof req.body?.userId === "string" ? req.body.userId : "";
     const capability = typeof req.body?.capability === "string" ? req.body.capability : "";
@@ -2619,7 +2820,10 @@ authRouter.post("/staging-self-account/retire", requireRetirementAuth, async (re
     } });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : undefined;
-    if (message === "STAGING_SELF_ACCOUNT_ONLY") return refuse(res, 404, { code: "not_found", error: "Not found" });
+    // Only a backstop: the gate ahead of auth already let every off-staging
+    // request fall through; this catches the env changing between that gate
+    // and the service call, and falls through the same way.
+    if (message === "STAGING_SELF_ACCOUNT_ONLY") return next();
     if (message === "RETIREMENT_OWNER_MISMATCH") return refuse(res, 403, { code: "forbidden", error: "User ownership mismatch" });
     if (message === "RETIREMENT_USER_NOT_FOUND") return refuse(res, 404, { code: "user_not_found", error: "User not found" });
     if (message === "RETIREMENT_ACCOUNT_CLASS_MISMATCH") return refuse(res, 403, { code: "forbidden", error: "Unsupported account" });

@@ -1,6 +1,5 @@
 import type { ReactNode, Ref } from "react";
-import { Button } from "@botiverse/raft-ui";
-import AttentionDot from "../ui/AttentionDot";
+import { Button, Status } from "@botiverse/raft-ui";
 import Tooltip from "../ui/Tooltip";
 
 // Its tooltip opens under the bar, like the Bell's, never up into the title
@@ -49,7 +48,8 @@ export function TopBarUpdateButton({ children, iconOnly = false, label, tooltip,
           {children}
         </Button>
       </Tooltip>
-      <AttentionDot
+      <Status
+        variant="accent"
         aria-hidden
         data-testid={dotTestId}
         className="pointer-events-none absolute -right-1 -top-1 z-raised"

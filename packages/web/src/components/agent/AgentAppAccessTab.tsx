@@ -26,7 +26,7 @@ import { RevokeAppGrantsDialog } from "./RevokeAppGrantsDialog";
 import { AgentMcpAppRow, agentHasMcpApp } from "./AgentMcpAppRow";
 import { AppEventFilterButton } from "./AppEventFilterButton";
 import { GrantableAppOption } from "./GrantableAppOption";
-import { GrantScopeCheckbox } from "./GrantScopeCheckbox";
+import { GrantScopeCheckbox, PlainScope } from "./GrantScopeCheckbox";
 import { IntegrationActionButton } from "./IntegrationActionButton";
 import { McpAgentConnectionDrawer } from "./McpAgentConnectionDrawer";
 import { initialMcpCandidate, mcpGrantConnectionId, McpConnectionCandidates } from "./McpConnectionCandidates";
@@ -89,15 +89,14 @@ function errorText(err: unknown, fallback: string): string {
   return typeof message === "string" && message ? message : fallback;
 }
 
-function ScopeChips({ scopes }: { scopes: string[] }) {
+/** What a request asks for, one plain sentence per permission (App detail v6: no raw scope names). */
+function RequestedScopes({ scopes }: { scopes: string[] }) {
   return (
-    <div className="flex flex-wrap gap-1">
+    <ul className="stack-y-1" data-testid="agent-app-pending-scopes">
       {scopes.map((scope) => (
-        <Badge key={scope} appearance="outline">
-          {scope}
-        </Badge>
+        <li key={scope}><PlainScope scope={scope} /></li>
       ))}
-    </div>
+    </ul>
   );
 }
 
@@ -383,6 +382,10 @@ function AgentAppEventsSection({ agentId }: { agentId: string }) {
   const reload = useCallback(() => { void load(null); }, [load]);
   const loadMore = useCallback(() => { void load(nextCursor); }, [load, nextCursor]);
 
+  // No App has sent this Agent an event (or the first read is still out): no section (App detail v6:
+  // hide empty sections). Once one has, the section stays, with its filters and Refresh.
+  if (events.length === 0 && apps.length === 0 && !error) return null;
+
   return (
     <div className="stack-y-3" data-testid="agent-app-events">
       <div>
@@ -410,6 +413,7 @@ function AgentAppEventsSection({ agentId }: { agentId: string }) {
       )}
       {error && <Banner intent="warning" density="sm">{error}</Banner>}
       {events.length === 0 && !loading && !error ? (
+        // Only under an App filter: with no event at all the section isn't drawn.
         <div className="text-callout text-foreground-hint">{formatMessage({ id: "agent.apps.noEvents" })}</div>
       ) : events.length > 0 ? (
         <ListRowGroup render={<ul />}>
@@ -602,6 +606,7 @@ export default function AgentAppAccessTab({
         await api.post(`/integrations/grants/${grantId}/revoke`, EMPTY_BODY);
         revoked.push(grantId);
       } catch (err) {
+        // refusal-ok: a 404 is the grant already gone: revoked as asked.
         if ((err as { response?: { status?: number } })?.response?.status === 404) revoked.push(grantId);
         else failures[grantId] = revokeGrantFailure(err);
       }
@@ -681,7 +686,7 @@ export default function AgentAppAccessTab({
                       {formatMessage({ id: "agent.apps.pending" })}
                     </Badge>
                   </div>
-                  <ScopeChips scopes={item.scopes} />
+                  <RequestedScopes scopes={item.scopes} />
                   {canManageAgentAccess && (
                     <div className="flex flex-wrap gap-2">
                       <IntegrationActionButton path={`/integrations/requests/${item.id}/approve`} body={APPROVE_REQUEST_BODY} failureMessageId="agent.apps.approveFailed" onAct={act}>

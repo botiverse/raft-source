@@ -42,6 +42,7 @@ import { useServerSwitcher } from "../ui/useServerSwitcher";
 import { useArtifactsRailShown } from "./artifactsRailEntry";
 import { useAppsPageAttention, useComputersPageAttention, useSettingsPageAttention } from "./serverPagesAttention";
 import { useShellPending } from "./shellPending";
+import { longPressOwnerProps } from "../../lib/longPressOwner";
 
 // Raft DS › Navigation › "The server tab on a phone" (stdrc 2026-10-22, D1a)
 // and MobileNav › "The server tab": the tab bar's last slot is the current
@@ -125,6 +126,8 @@ function SortableServerTabRow({
       onClick={handleClick}
       onContextMenu={blockSystemMenu}
       disabled={disabled}
+      // A hold arms the row's drag: the tooltips inside leave it alone (DS Tooltip › Touch screens).
+      {...longPressOwnerProps(!disabled)}
       aria-current={isCurrent ? "true" : undefined}
       data-server-id={server.id}
       data-testid="mobile-server-tab-server"

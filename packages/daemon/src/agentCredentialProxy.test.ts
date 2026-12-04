@@ -2516,11 +2516,13 @@ test("FH-001: boundary-inside exact-target forwards send (no syncing_hold, no --
 test("FH-001: unseen cold first-touch holds send (strip-red boundary flip)", async () => {
   let upstreamSendCount = 0;
   let upstreamHistoryCount = 0;
+  const historyUrls: string[] = [];
   const consumed: Array<{ target?: string; source?: string; boundarySeq?: number; seqs: number[] }> = [];
   const decisions: unknown[] = [];
   await withUpstream(async (req, res) => {
     if (req.url?.startsWith("/internal/agent-api/history")) {
       upstreamHistoryCount += 1;
+      historyUrls.push(req.url);
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({
         messages: [
@@ -2603,6 +2605,11 @@ test("FH-001: unseen cold first-touch holds send (strip-red boundary flip)", asy
       boundarySeq: 51,
       seqs: [51],
     }], "all fetched rows advance the exact-target boundary after the hold context is projected");
+    // The Computer's own look never moves the agent's read position on the Server.
+    assert.equal(historyUrls.length, 1);
+    const historyQuery = new URL(historyUrls[0]!, "http://upstream").searchParams;
+    assert.equal(historyQuery.get("consume"), "false");
+    assert.equal(historyQuery.get("limit"), "3");
   });
 });
 
@@ -2888,8 +2895,8 @@ test("agent credential proxy records successful self send by exact id without ad
       { target: "dm:@tygg", source: "agent_api_send_commit", boundarySeq: undefined, seqs: [0], ids: ["self-42"] },
     ]);
     assert.deepEqual(sendOutcomes, [
-      { state: "sent", messageId: "self-41" },
-      { state: "sent", messageId: "self-42" },
+      { state: "sent", messageId: "self-41", target: "dm:@tygg" },
+      { state: "sent", messageId: "self-42", target: "dm:@tygg" },
       { state: "held" },
     ]);
   });
@@ -2994,7 +3001,8 @@ test("agent credential proxy reports a committed send of a launch with no inbox 
     { messageId: "m-reply", route: "task_reply" },
   ]);
   // The send outcomes the OAR host's turn span counts, as a coordinator hears them: sends only.
-  assert.deepEqual(sendOutcomes, [{ state: "sent", messageId: "m-sent" }, { state: "held" }]);
+  // With where the send went: the target the agent typed (the Server named no conversation here).
+  assert.deepEqual(sendOutcomes, [{ state: "sent", messageId: "m-sent", target: "#general" }, { state: "held" }]);
 });
 
 test("agent credential proxy lets explicit send bypass forward despite pending inbox", async () => {
@@ -3264,6 +3272,59 @@ test("agent credential proxy books the unseen messages attached to an applied ta
       assert.equal(res.status, 200);
     });
     assert.deepEqual(consumed, [{ target: "#board:#7", source: "server_held_context", boundarySeq: boundary, seqs: [12] }], `omitted=${omitted}`);
+  }
+});
+
+// held_cut_preview_unseen_v0: a task write's attached context is drawn in the
+// same window as a hold's, previews cut at 160 code points. With the flag on
+// only rows shown whole are consumed; a cut row is booked as shown (freshness
+// only) and its queued copy stays. Off: every row is consumed, as before.
+test("agent credential proxy consumes only the whole rows of a task write's attached context when the flag is on", async () => {
+  for (const flagOn of [true, false]) {
+    const consumed: number[][] = [];
+    const cut: number[][] = [];
+    await withUpstream((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          ok: true,
+          unseen: {
+            target: "#board:#7",
+            messages: [
+              { seq: 12, id: "unseen-12", content: "one more thing" },
+              { seq: 13, id: "unseen-13", content: "y".repeat(12_000) },
+            ],
+            newMessageCount: 2,
+            omittedMessageCount: 0,
+            seenUpToSeq: 13,
+          },
+        }));
+      });
+    }, async (serverUrl) => {
+      const handle = await registerAgentCredentialProxy({
+        agentId: "agent-1",
+        launchId: `launch-attach-cut-${flagOn}`,
+        serverUrl,
+        apiKey: "sk_agent_server_side",
+        activeCapabilities: "read,tasks",
+        inboxCoordinator: {
+          getBoundary: () => 10,
+          getPendingMessages: () => [],
+          consumeVisibleMessages: (input) => { consumed.push(input.messages.map((message) => Number(message.seq ?? 0))); },
+          recordCutPreviewsShown: (input) => { cut.push(input.messages.map((message) => Number(message.seq ?? 0))); },
+          heldCutPreviewUnseen: () => flagOn,
+        },
+      });
+      const res = await fetch(`${handle.proxyUrl}/internal/agent-api/tasks/update-status`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${handle.proxyToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ channel: "#board", task_number: 7, status: "in_review" }),
+      });
+      assert.equal(res.status, 200);
+    });
+    assert.deepEqual(consumed, flagOn ? [[12]] : [[12, 13]], `flag ${flagOn}`);
+    assert.deepEqual(cut, flagOn ? [[13]] : [], `flag ${flagOn}`);
   }
 });
 
@@ -3572,6 +3633,105 @@ test("reviewer-isolation replaces legacy upstream error detail with a static fai
     });
     assert.doesNotMatch(JSON.stringify(surface), /peer-reviewer|verdict|2042-11-12/);
   });
+});
+
+test("agent credential proxy does not book a read page's body_cut row as seen (history and inbox read)", async () => {
+  const consumed: Array<{ source: string; boundarySeq?: number; seqs: number[] }> = [];
+  const row = (seq: number, extra: Record<string, unknown> = {}) => ({ seq, id: `m-${seq}`, channel_type: "channel", channel_name: "general", content: `m-${seq}`, ...extra });
+  await withUpstream((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    if (req.url?.startsWith("/internal/agent-api/history")) {
+      res.end(JSON.stringify({ target: "#general", messages: [row(30), row(31, { body_cut: true })], has_more: false, has_older: false, has_newer: false }));
+      return;
+    }
+    req.resume();
+    req.on("end", () => res.end(JSON.stringify({
+      target: "#general",
+      kind: "conversation",
+      entries: [row(40, { body_cut: true })],
+      unreadBefore: 1,
+      remaining: 1,
+      remainingCapped: false,
+      consumed: false,
+      nextCursor: null,
+    })));
+  }, async (serverUrl) => {
+    const handle = await registerAgentCredentialProxy({
+      agentId: "agent-1",
+      launchId: "launch-body-cut",
+      serverUrl,
+      apiKey: "sk_agent_server_side",
+      activeCapabilities: "read",
+      inboxCoordinator: {
+        getBoundary: () => undefined,
+        getPendingMessages: () => [],
+        consumeVisibleMessages: (input) => consumed.push({
+          source: input.source,
+          boundarySeq: input.boundarySeq,
+          seqs: input.messages.map((message) => Number(message.seq ?? 0)),
+        }),
+      },
+    });
+    const history = await fetch(`${handle.proxyUrl}/internal/agent-api/history?channel=%23general`, {
+      headers: { Authorization: `Bearer ${handle.proxyToken}` },
+    });
+    assert.equal((await history.json() as { messages: unknown[] }).messages.length, 2, "the page reaches the agent unchanged");
+    const inbox = await fetch(`${handle.proxyUrl}${INBOX_READ_PATH}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${handle.proxyToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ target: "#general" }),
+    });
+    assert.equal((await inbox.json() as { entries: unknown[] }).entries.length, 1);
+  });
+  assert.deepEqual(consumed, [
+    { source: "agent_api_history", boundarySeq: 30, seqs: [30] },
+    { source: "agent_api_inbox_read", boundarySeq: undefined, seqs: [] },
+  ]);
+});
+
+test("agent credential proxy books a whole-body resolve as exact seen (agent_api_resolve, no boundary); a --forwarded resolve or a body page short of the end books nothing", async () => {
+  const consumed: Array<{ target?: string; source: string; boundarySeq?: number; seqs: number[]; ids: string[] }> = [];
+  const message = { message_id: "m-77", seq: 77, channel_type: "channel", channel_name: "general", sender_type: "human", sender_name: "richard", content: "the whole body" };
+  await withUpstream((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(req.url?.includes("forwarded=")
+      ? { message, forwarded: { number: 1, total: 1, content: "one forwarded message" } }
+      : req.url?.includes("from=0")
+        ? { message, body_page: { from: 0, next: 15_000, total_bytes: 20_000 } }
+        : req.url?.includes("from=15000")
+          ? { message, body_page: { from: 15_000, next: null, total_bytes: 20_000 } }
+          : { message }));
+  }, async (serverUrl) => {
+    const handle = await registerAgentCredentialProxy({
+      agentId: "agent-1",
+      launchId: "launch-resolve-book",
+      serverUrl,
+      apiKey: "sk_agent_server_side",
+      activeCapabilities: "read",
+      inboxCoordinator: {
+        getBoundary: () => undefined,
+        getPendingMessages: () => [],
+        consumeVisibleMessages: (input) => consumed.push({
+          target: input.target,
+          source: input.source,
+          boundarySeq: input.boundarySeq,
+          seqs: input.messages.map((m) => Number(m.seq ?? 0)),
+          ids: input.messages.map((m) => String(m.message_id ?? m.id)),
+        }),
+      },
+    });
+    const whole = await fetch(`${handle.proxyUrl}/internal/agent-api/messages/m-77/resolve`, { headers: { Authorization: `Bearer ${handle.proxyToken}` } });
+    assert.equal((await whole.json() as { message: { content: string } }).message.content, "the whole body", "the response reaches the agent unchanged");
+    const forwarded = await fetch(`${handle.proxyUrl}/internal/agent-api/messages/m-77/resolve?forwarded=1`, { headers: { Authorization: `Bearer ${handle.proxyToken}` } });
+    assert.equal(forwarded.status, 200);
+    const firstPage = await fetch(`${handle.proxyUrl}/internal/agent-api/messages/m-77/resolve?from=0`, { headers: { Authorization: `Bearer ${handle.proxyToken}` } });
+    assert.equal(firstPage.status, 200);
+    assert.equal(consumed.length, 1, "a page short of the end books nothing");
+    const lastPage = await fetch(`${handle.proxyUrl}/internal/agent-api/messages/m-77/resolve?from=15000`, { headers: { Authorization: `Bearer ${handle.proxyToken}` } });
+    assert.equal(lastPage.status, 200);
+  });
+  const booked = { target: undefined, source: "agent_api_resolve", boundarySeq: undefined, seqs: [77], ids: ["m-77"] };
+  assert.deepEqual(consumed, [booked, booked], "the whole body, and the page that reaches the end");
 });
 
 test("agent credential proxy consumes returned events and history as visible inbox materialization", async () => {
@@ -5261,7 +5421,6 @@ test("raft reminder ack says the reminder is still not acked: refused, where its
       upstream: json(403, { error: "Permission denied", code: "FORBIDDEN" }),
       text: [
         `Error: The Server refused the ack (Permission denied); ${stillNotAcked}`,
-        "Code: ACK_FAILED",
         "Next action: Nothing was acknowledged. raft inbox check lists this reminder's current ack: lines; ack those.",
       ].join("\n") + "\n",
     },
@@ -5269,7 +5428,6 @@ test("raft reminder ack says the reminder is still not acked: refused, where its
       upstream: json(404, { error: "Source revision was not fired", code: "target_not_fired" }),
       text: [
         `Error: The Server refused the ack (Source revision was not fired); ${stillNotAcked}`,
-        "Code: ACK_FAILED",
         "Next action: Nothing was acknowledged. raft inbox check lists this reminder's current ack: lines; ack those.",
       ].join("\n") + "\n",
     },
@@ -5285,7 +5443,6 @@ test("raft reminder ack says the reminder is still not acked: refused, where its
       upstream: "unreachable",
       text: [
         `Error: The Server could not be reached; ${stillNotAcked}`,
-        "Code: ACK_UNREACHABLE",
         `Next action: Retry in a few seconds; ${sameAck}`,
       ].join("\n") + "\n",
     },
@@ -7478,7 +7635,6 @@ test("raft reminder ack with an empty local store acks the full reminder id on t
     assert.ok(refused.error instanceof CliError, String(refused.error));
     assert.equal(formatErrorEnvelope(refused.error), [
       `Error: The Server refused the ack (Source revision was not fired); reminder ${reminderId} revision 3 is still not acknowledged.`,
-      "Code: ACK_FAILED",
       "Next action: Nothing was acknowledged. raft inbox check lists this reminder's current ack: lines; ack those.",
     ].join("\n") + "\n");
 
@@ -7488,7 +7644,6 @@ test("raft reminder ack with an empty local store acks the full reminder id on t
     assert.ok(short.error instanceof CliError, String(short.error));
     assert.equal(formatErrorEnvelope(short.error), [
       "Error: No reminder Inbox item on this Computer matches bbbbbbbb revision 2, so the short id cannot be resolved",
-      "Code: ACK_FAILED",
       "Next action: Run the ack with the full reminder id from its ack: line in raft inbox check.",
     ].join("\n") + "\n");
     assert.equal(requests.length, before);

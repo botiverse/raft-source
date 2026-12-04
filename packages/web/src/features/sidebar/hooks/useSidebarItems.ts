@@ -2,13 +2,15 @@ import { useEffect, useMemo } from "react";
 import type { MessageId } from "../../../i18n/messages";
 import { useChannelStore } from "../../../store/channelStore";
 import type { Channel } from "../../../store/channelStore";
+import type { DmlessLounge } from "../../../store/agentLoungeRequests";
+import { findAgentLoungeSummary } from "../../../store/storedChannel";
 import { buildAgentDmChannelByAgentId } from "../../../components/layout/agentDmProfileSource";
 import { sortSidebarChannels, sortSidebarPinnedItems, sidebarDmLabel } from "../../../components/layout/sidebarSort";
-import { filterSidebarChannelsByMembership, isSidebarExternalSectionChannel, sidebarExternalSectionLabelId } from "../../../components/layout/sidebarChannelVisibility";
-import { agentLoungeSidebarEntry, loungeAgentDisplayName, useAgentLoungeEnabled } from "../../../components/agent/agentLounge";
+import { filterSidebarChannelsByMembership, isExternalMembersChannel, isSidebarExternalSectionChannel } from "../../../components/layout/sidebarChannelVisibility";
+import { agentOffersLounge, formatLoungeTitle, isAgentLoungeListed, loungeAgentDisplayName, loungeListedByServer, useAgentLoungeEnabled } from "../../../components/agent/agentLounge";
 import { sidebarPinnedRefKey } from "../../../utils/sidebarPinnedRefs";
 import type { SidebarPinnedRef } from "../../../utils/sidebarPinnedRefs";
-import type { PinnedDisplayItem, CustomSectionDisplayItem, SidebarLoungeEntry } from "../sidebarDisplayItems";
+import type { PinnedDisplayItem, CustomSectionDisplayItem, SidebarAgentLounge, SidebarLoungeEntry } from "../sidebarDisplayItems";
 import { orderByIds } from "../sidebarOrderIds";
 import type { SidebarData } from "./useSidebarData";
 import type { SidebarViewState } from "./useSidebarViewState";
@@ -17,6 +19,7 @@ import type { SidebarSync } from "./useSidebarSync";
 const EMPTY_PINNED_REFS: SidebarPinnedRef[] = [];
 /** A stable empty Lounge list for a store state written without the slice. */
 const NO_LOUNGES: Channel[] = [];
+const NO_DMLESS_LOUNGES: DmlessLounge[] = [];
 
 /**
  * What each section lists: pinned refs and items, custom-section items, the
@@ -26,7 +29,7 @@ const NO_LOUNGES: Channel[] = [];
 export function useSidebarItems(data: SidebarData, view: SidebarViewState, sync: SidebarSync) {
   const {
     dmChannels, channels, channelActivity, agents, sidebarOrder, customSections, sectionPlacements,
-    externalChannelsEnabled, formatMessage,
+    formatMessage,
   } = data;
   const {
     members, channelSortMode, jointChannelSortMode, dmSortMode, pinnedSortMode, joinedChannelsOnly,
@@ -88,13 +91,16 @@ export function useSidebarItems(data: SidebarData, view: SidebarViewState, sync:
   );
   const orderedJointChannels = useMemo(
     () => sortSidebarChannels(
-      orderByIds(activeChannels.filter((channel) => isSidebarExternalSectionChannel(channel)), channelOrderIds),
+      orderByIds(activeChannels.filter((channel) => isSidebarExternalSectionChannel(channel)
+        // "Joined channels only" hides an unjoined Slack channel here as it did in Channels;
+        // a channel with outside members keeps showing, as before.
+        && (!joinedChannelsOnly || channel.joined === true || isExternalMembersChannel(channel))), channelOrderIds),
       jointChannelSortMode,
       channelActivity,
     ),
-    [activeChannels, channelOrderIds, jointChannelSortMode, channelActivity],
+    [activeChannels, channelOrderIds, jointChannelSortMode, channelActivity, joinedChannelsOnly],
   );
-  const jointSectionLabelId: MessageId = sidebarExternalSectionLabelId(externalChannelsEnabled, orderedJointChannels);
+  const jointSectionLabelId: MessageId = "layout.sidebar.external";
   const pinnedChannel = useMemo(
     () => visibleRegularChannels.find((channel) => channel.id === allChannelId && !pinnedChannelIdSet.has(channel.id) && !customPlacedChannelIds.has(channel.id)) ?? null,
     [visibleRegularChannels, allChannelId, pinnedChannelIdSet, customPlacedChannelIds],
@@ -146,10 +152,14 @@ export function useSidebarItems(data: SidebarData, view: SidebarViewState, sync:
     () => new Map(agents.map((agent) => [agent.id, agent])),
     [agents],
   );
-  // Agent Lounge v0: every Lounge the sidebar knows (the store's Lounge rows
-  // and the summaries the agent DM rows carried), by its channel id. Each is
-  // its own row: in Direct Messages while `listed`, in Pinned once pinned.
-  // None while the flag is off or for a Guest.
+  // Agent Lounge v0: every Lounge the sidebar knows, by its channel id: the
+  // store's Lounge rows and what the DM list said, the summaries the agent DM
+  // rows carried and its Lounges of agents this person has no DM with
+  // (`dmlessLounges`). One per agent: the DM row's summary comes before such
+  // an entry (findAgentLoungeSummary). Each is its own row: in Direct
+  // Messages while `listed`, in Pinned once pinned. None while the flag is
+  // off or for a Guest.
+  const dmlessLounges = useChannelStore((s) => s.dmlessLounges ?? NO_DMLESS_LOUNGES);
   const loungeEntryById = useMemo(() => {
     const byId = new Map<string, SidebarLoungeEntry>();
     if (!loungeEnabled) return byId;
@@ -157,30 +167,39 @@ export function useSidebarItems(data: SidebarData, view: SidebarViewState, sync:
     for (const dm of dmChannels) {
       if (dm.peerType === "agent" && dm.peerId && dm.lounge) agentIds.add(dm.peerId);
     }
+    for (const dmless of dmlessLounges) agentIds.add(dmless.agentId);
     for (const agentId of agentIds) {
       const dm = agentDmChannelByAgentId[agentId];
+      // The agent as the DM list names it when there is no DM with it: no DM row is made up for it.
+      const dmless = dm ? undefined : dmlessLounges.find((entry) => entry.agentId === agentId);
+      const listSummary = findAgentLoungeSummary({ dmChannels, dmlessLounges }, agentId);
       const slice = loungeByAgentId.get(agentId);
-      const channelId = slice?.id ?? dm?.lounge?.channelId;
+      const channelId = slice?.id ?? listSummary?.channelId;
       if (!channelId || slice?.archivedAt) continue;
-      const summary = dm?.lounge?.channelId === channelId ? dm.lounge : undefined;
-      const name = loungeAgentDisplayName(agentById.get(agentId), slice?.name ?? dm?.peerName ?? "");
+      const summary = listSummary?.channelId === channelId ? listSummary : undefined;
+      // The agent's name and face: the directory's, else the peer the DM list named (never the Lounge's slug).
+      const peer = dm ?? dmless;
+      const name = loungeAgentDisplayName(agentById.get(agentId)) ?? (peer?.peerDisplayName || peer?.peerName || null);
       byId.set(channelId, {
         channelId,
         agentId,
-        title: formatMessage({ id: "agent.lounge.title" }, { name }),
+        title: formatLoungeTitle(formatMessage, name),
+        peerAvatarUrl: peer?.peerAvatarUrl ?? null,
         channel: slice,
         createdAt: slice?.createdAt ?? dm?.createdAt ?? "",
         summaryUnread: summary?.unreadCount ?? 0,
         summaryMentioned: (summary?.mentionCount ?? 0) > 0,
-        listed: agentLoungeSidebarEntry(dm?.lounge, slice) !== null,
+        listedByServer: loungeListedByServer(summary, slice),
+        member: slice?.joined === true || summary?.joined === true,
+        listed: isAgentLoungeListed(summary, slice),
       });
     }
     return byId;
-  }, [agentById, agentDmChannelByAgentId, dmChannels, formatMessage, loungeByAgentId, loungeEnabled]);
+  }, [agentById, agentDmChannelByAgentId, dmChannels, dmlessLounges, formatMessage, loungeByAgentId, loungeEnabled]);
   // A listed Lounge row only has the DM row's summary until the Lounge is
-  // opened; its menu's Mute and the row's muted look need the channel itself,
-  // so load each listed Lounge the store doesn't hold yet (once: ensureChannel
-  // dedupes and keeps it in the Lounge slice).
+  // opened; the look of one muted before (and its menu's Unmute) needs the
+  // channel itself, so load each listed Lounge the store doesn't hold yet
+  // (once: ensureChannel dedupes and keeps it in the Lounge slice).
   const missingLoungeIds = useMemo(
     () => [...loungeEntryById.values()].filter((lounge) => lounge.listed && !lounge.channel).map((lounge) => lounge.channelId).join(","),
     [loungeEntryById],
@@ -190,6 +209,33 @@ export function useSidebarItems(data: SidebarData, view: SidebarViewState, sync:
     const { ensureChannel } = useChannelStore.getState();
     for (const channelId of missingLoungeIds.split(",")) void ensureChannel(channelId);
   }, [missingLoungeIds]);
+  // Agent Lounge v0, default entry: the agents whose one row stands for their
+  // Lounge and their DM (SidebarAgentLounge), by agent. None while the flag is
+  // off or for a Guest; never for an agent without a Lounge (agentOffersLounge).
+  const agentLoungeByAgentId = useMemo(() => {
+    const byAgent = new Map<string, SidebarAgentLounge>();
+    if (!loungeEnabled) return byAgent;
+    const entryByAgent = new Map<string, SidebarLoungeEntry>();
+    for (const entry of loungeEntryById.values()) entryByAgent.set(entry.agentId, entry);
+    for (const agent of agents) {
+      if (agentOffersLounge(agent)) byAgent.set(agent.id, { agentId: agent.id, entry: entryByAgent.get(agent.id) });
+    }
+    return byAgent;
+  }, [agents, loungeEnabled, loungeEntryById]);
+  // A pinned Lounge (`channel:<lounge id>`) of such an agent is that agent's
+  // row in Pinned, unless the agent itself is pinned (then the agent's row
+  // stands for it and the Lounge's pin shows again once the agent is unpinned).
+  // While it stands in Pinned the agent's DM leaves its other sections, as a
+  // pinned DM does: one row per agent.
+  const pinnedLoungeAgentIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const ref of pinnedRefs) {
+      if (ref.kind !== "channel") continue;
+      const lounge = loungeEntryById.get(ref.id);
+      if (lounge && agentLoungeByAgentId.has(lounge.agentId) && !pinnedAgentIdSet.has(lounge.agentId)) ids.add(lounge.agentId);
+    }
+    return ids;
+  }, [agentLoungeByAgentId, loungeEntryById, pinnedAgentIdSet, pinnedRefs]);
   const dmContextPeerIds = useMemo(() => ({
     agentIds: new Set(agents.map((agent) => agent.id)),
     humanIds: new Set(members.map((member) => member.userId)),
@@ -210,6 +256,7 @@ export function useSidebarItems(data: SidebarData, view: SidebarViewState, sync:
         }
         // A Lounge is pinned as `channel:<lounge id>` but never in `channels`.
         const lounge = loungeEntryById.get(ref.id);
+        if (lounge && agentLoungeByAgentId.has(lounge.agentId) && pinnedAgentIdSet.has(lounge.agentId)) continue;
         if (lounge) manualItems.push({ id, ref, type: "lounge", lounge, createdAt: lounge.createdAt, lastMessageAt: channelActivity[lounge.channelId], label: lounge.title });
         continue;
       }
@@ -237,7 +284,7 @@ export function useSidebarItems(data: SidebarData, view: SidebarViewState, sync:
     }
 
     return sortSidebarPinnedItems(manualItems, pinnedSortMode);
-  }, [pinnedRefs, channels, dmChannels, agentById, loungeEntryById, pinnedSortMode, channelActivity]);
+  }, [pinnedRefs, channels, dmChannels, agentById, loungeEntryById, agentLoungeByAgentId, pinnedAgentIdSet, pinnedSortMode, channelActivity]);
   const pinnedDmIdSet = useMemo(
     () => new Set(pinnedItems.filter((item) => item.type === "dm").map((item) => item.dm.id)),
     [pinnedItems],
@@ -258,6 +305,8 @@ export function useSidebarItems(data: SidebarData, view: SidebarViewState, sync:
         || (dm?.peerType === "agent" && !!dm.peerId && pinnedAgentIdSet.has(dm.peerId))
       )) continue;
       if (placement.kind === "agent" && pinnedAgentIdSet.has(placement.id)) continue;
+      // The agent's pinned Lounge is its row (pinnedLoungeAgentIds).
+      if (placement.kind === "agent" ? pinnedLoungeAgentIds.has(placement.id) : dm?.peerType === "agent" && !!dm.peerId && pinnedLoungeAgentIds.has(dm.peerId)) continue;
       let item: CustomSectionDisplayItem | null = null;
       if (dm) {
         item = { id: dm.id, type: "dm", dm, createdAt: dm.createdAt, lastMessageAt: channelActivity[dm.id], label: sidebarDmLabel(dm), placementKind: "channel" };
@@ -287,14 +336,14 @@ export function useSidebarItems(data: SidebarData, view: SidebarViewState, sync:
       result.set(section.id, items);
     }
     return result;
-  }, [agents, agentDmChannelByAgentId, channelActivity, channels, customSections, dmChannels, pinnedAgentIdSet, pinnedChannelIdSet, pinnedHumanIdSet, sectionPlacements]);
+  }, [agents, agentDmChannelByAgentId, channelActivity, channels, customSections, dmChannels, pinnedAgentIdSet, pinnedChannelIdSet, pinnedHumanIdSet, pinnedLoungeAgentIds, sectionPlacements]);
 
   return {
     pinnedRefs, pinnedChannelIdSet, pinnedAgentIdSet, pinnedHumanIdSet, pinnedChannelIds, pinnedAgentIds,
     customPlacedChannelIds, customPlacedAgentIds, activeChannels, visibleRegularChannels,
     orderedJointChannels, jointSectionLabelId, fallbackRegularChannels, sortableJointChannels,
     channelManualSort, jointChannelManualSort, dmManualSort, pinnedManualSort, agentDmChannelId,
-    agentDmChannelByAgentId, loungeEnabled, loungeEntryById, agentById, dmContextPeerIds, pinnedItems,
+    agentDmChannelByAgentId, loungeEnabled, loungeEntryById, agentLoungeByAgentId, pinnedLoungeAgentIds, agentById, dmContextPeerIds, pinnedItems,
     pinnedDmIdSet, customSectionItems,
   };
 }

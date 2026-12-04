@@ -169,6 +169,16 @@ test("[D4] history-row entries (camelCase, channelId only) print as message read
   assert.deepEqual(getConsumedExactSeqs(agentContext.agentId, "#general:3f4b1fd4"), [1301, 1302]);
 });
 
+test("a conversation page typed unlike its target also counts as seen under the typed target, for a send typed the same way", async () => {
+  await run({ target: "dm:@alice" }, page({
+    target: "dm:@alice~human",
+    entries: [message(1401, "hi", { channel_type: "dm", channel_name: "alice~human" })],
+    unreadBefore: 1,
+  }));
+  assert.deepEqual(getConsumedExactSeqs(agentContext.agentId, "dm:@alice~human"), [1401]);
+  assert.deepEqual(getConsumedExactSeqs(agentContext.agentId, "dm:@alice"), [1401]);
+});
+
 test("a capped remaining count is printed as at least", async () => {
   const { output } = await run({ target: "#busy" }, page({
     target: "#busy",
@@ -398,10 +408,11 @@ test("--limit is sent as a number; bad flags fail before any request", async () 
 });
 
 test("inbox items off (404 INBOX_ITEMS_DISABLED): read the conversation the old way", async () => {
-  const off = refusal(404, "INBOX_ITEMS_DISABLED", "Inbox items are off");
+  const off = refusal(404, "INBOX_ITEMS_DISABLED", "Inbox items are not switched on for this server yet: list your inbox and read each conversation's unread messages as before.");
   const conversation = await readError({ target: "#general" }, off);
   assert.equal(conversation.code, "INBOX_ITEMS_DISABLED");
-  assert.equal(conversation.message, "Inbox items are not on for this server.");
+  // The Server's sentence; the code picks only the step for this item.
+  assert.equal(conversation.message, "Inbox items are not switched on for this server yet: list your inbox and read each conversation's unread messages as before.");
   assert.equal(conversation.suggestedNextAction, "Read the conversation with raft message read --target \"#general\" --unread.");
 
   const task = await readError({ target: "#general:#7" }, off);
@@ -460,4 +471,31 @@ test("a 429 says how long to wait; a server error is sent once and never retried
   const ctx = createCommandContext({ io: memoryIo().io, loadAgentContext: () => agentContext, createApiClient: () => routed.client });
   await assert.rejects(async () => { await inboxReadCommand.handler(ctx, { target: "#general" }); }, (err: unknown) => err instanceof CliError && err.code === "SERVER_5XX");
   assert.equal(routed.requests.length, 1, "a destructive read is attempted once");
+});
+
+test("inbox read --target worker:w1 prints each item as the Computer wrote it, the Worker's own words indented under it", () => {
+  const response = {
+    target: "worker:w1",
+    kind: "worker",
+    entries: [],
+    unreadBefore: 2,
+    remaining: 0,
+    remainingCapped: false,
+    consumed: true,
+    nextCursor: null,
+  } as const;
+  const entries = [
+    { message_id: "e1a2b3c4-0000-4000-8000-000000000001", timestamp: "2026-11-21T10:12:00.000Z", sender_type: "system", content: "x", worker_item: { head: "w1 (#eng:#7) ended: its process exited (code 1). #eng:#7 is yours again; 2 messages it had not handled come to you next, as messages." } },
+    { message_id: "f2b3c4d5-0000-4000-8000-000000000002", timestamp: "2026-11-21T10:15:00.000Z", sender_type: "system", content: "x", worker_item: { head: "w1 (#eng:#7) ended: done.", quote: "Plan posted.\nWorth remembering:\n- nothing", tail: "#eng:#7 is yours again." } },
+  ];
+  assert.equal(formatInboxRead({ response: { ...response, entries } as never, entries: entries as never }), [
+    "[target=worker:w1 msg=e1a2b3c4 time=2026-11-21 10:12:00Z type=system] w1 (#eng:#7) ended: its process exited (code 1). #eng:#7 is yours again; 2 messages it had not handled come to you next, as messages.",
+    "",
+    "[target=worker:w1 msg=f2b3c4d5 time=2026-11-21 10:15:00Z type=system] w1 (#eng:#7) ended: done.",
+    "  │ Plan posted.",
+    "  │ Worth remembering:",
+    "  │ - nothing",
+    "#eng:#7 is yours again.",
+  ].join("\n"));
+  assert.equal(formatInboxRead({ response: response as never, entries: [] }), "Nothing unread on worker:w1.");
 });

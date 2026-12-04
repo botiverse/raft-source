@@ -3,10 +3,12 @@ import { getRuntimeDisplayName } from "@botiverse/raft-shared";
 import { useCallback, useState } from "react";
 import type { FormEvent } from "react";
 import { useIntl } from "react-intl";
-import { RuntimeSignInDialog } from "../../features/computer/RuntimeSignInDialog";
+import { deferredDialog } from "../../boot/deferredUi";
 import { runtimeAuthClient } from "../../utils/runtimeAuthClient";
 import type { RuntimeAuthClient } from "../../utils/runtimeAuthClient";
 import { useAgentRuntimeSignInView } from "./useAgentRuntimeSignInView";
+
+const RuntimeSignInDialog = deferredDialog(() => import("../../features/computer/RuntimeSignInDialog").then((mod) => ({ default: mod.RuntimeSignInDialog })));
 
 function stopSubmit(event: FormEvent) {
   event.stopPropagation();

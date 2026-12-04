@@ -1,5 +1,4 @@
-// Task v2 (`task_v2_conversations_v0`) moves a channel's tasks into a card
-// beside the message list. The mounted behavior lives in taskChipList /
+// A channel's tasks and files open as cards beside the message list. The mounted behavior lives in taskChipList /
 // channelTasksPanel / messageInputAsTaskShortcut behavior tests; this file
 // pins the side-card store's persistence.
 

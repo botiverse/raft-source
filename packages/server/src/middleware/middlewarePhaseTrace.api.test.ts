@@ -4,6 +4,7 @@ import { BasicTracer, MemoryTraceSink } from "@botiverse/raft-shared";
 import { createApiTest } from "../test/integration/apiTest";
 import { tokenForHuman } from "../test/integration/credentials";
 import { createServer, headers, seedUser } from "../routes/channels.api.fixtures";
+import { waitForRequestSpans } from "../test/handlerTraceEvents";
 
 /**
  * The time between the root `server.http.request` span's start and the
@@ -24,10 +25,10 @@ test("GET /api/channels/ records each pre-handler middleware phase, in order, an
 
   const res = await fetch(`${app.baseUrl}/api/channels/`, { headers: headers(token, server.id) });
   assert.equal(res.status, 200);
+  await res.text();
 
-  const span = sink.getAllSpans().find((candidate) =>
-    candidate.name === "server.http.request" && candidate.attrs?.route_pattern === "/api/channels",
-  ) ?? sink.getAllSpans().find((candidate) => candidate.name === "server.http.request");
+  const requestSpans = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) => candidate.name === "server.http.request"));
+  const span = requestSpans.find((candidate) => candidate.attrs?.route_pattern === "/api/channels") ?? requestSpans[0];
   assert.ok(span, "expected the GET /api/channels/ root span");
 
   const names = span.events.map((event) => event.name);
@@ -78,8 +79,9 @@ test("a request refused by the membership check records the phases that finished
 
   const res = await fetch(`${app.baseUrl}/api/channels/`, { headers: headers(token, server.id) });
   assert.equal(res.status, 403);
+  await res.text();
 
-  const span = sink.getAllSpans().find((candidate) => candidate.name === "server.http.request");
+  const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) => candidate.name === "server.http.request"));
   assert.ok(span);
   assert.deepEqual(
     span.events.filter((event) => event.name === "middleware.phase.finished").map((event) => event.attrs?.phase),

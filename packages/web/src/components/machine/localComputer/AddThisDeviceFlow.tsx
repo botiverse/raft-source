@@ -105,7 +105,7 @@ export function ThisDeviceSetupFlow({ host, setup, onRun: run, serverName, onFin
       {supportsProgress ? (
         <Steps vertical current={current === -1 ? ENABLE_STEPS.length : current + 1} className="mb-4" data-testid="add-this-device-steps">
           {ENABLE_STEPS.map((key) => (
-            <Step key={key} title={titles[key]} description={describe(key, progress[key])} status={stepStatus(progress[key])} data-step={key} data-state={progress[key].state} />
+            <Step key={key} title={titles[key]} subtitle={describe(key, progress[key])} status={stepStatus(progress[key])} data-step={key} data-state={progress[key].state} />
           ))}
         </Steps>
       ) : phase === "working" || phase === "listing" ? (

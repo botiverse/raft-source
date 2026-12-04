@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import type { ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import type { IntlShape } from "react-intl";
 import { useIntl } from "react-intl";
 import { formatRuntimeLabelWithStatus } from "../../../utils/runtimeAvailabilityLabel";
@@ -7,7 +7,7 @@ import { useRuntimeDeprecatedHere } from "../../../hooks/useServerRuntimeCatalog
 import { SquareTerminal } from "lucide-react";
 import { Skeleton, Status } from "@botiverse/raft-ui";
 import { Meter, MeterIndicator, MeterTrack } from "@botiverse/raft-ui/wip";
-import { currentTimeMs, getRuntimeDisplayName, RUNTIME_ACCOUNT_USAGE_PROVIDERS } from "@botiverse/raft-shared";
+import { clearClockTimeout, currentTimeMs, getRuntimeDisplayName, setClockTimeout } from "@botiverse/raft-shared";
 // OAR's runtime marks (LobeHub lobe-icons, MIT; see the package's
 // assets/brands/NOTICE.md). Only the files imported here are bundled. Every
 // mark is drawn as a mask over currentColor, so all of them are one colour,
@@ -24,19 +24,19 @@ import piMark from "@botiverse/oar/assets/brands/pi.svg";
 import qoderMark from "@botiverse/oar/assets/brands/qoder.svg";
 import qwenMark from "@botiverse/oar/assets/brands/qwen.svg";
 import type { Machine } from "../../../store/machineStore";
-import { runtimeAccountUsageClient } from "../../../utils/runtimeAccountUsageClient";
 import Tooltip from "../../ui/Tooltip";
+import { useDeferredTooltip } from "../../ui/DeferredTooltip";
 import { RuntimeUsageHoverCard } from "../RuntimeAccountUsageChip";
 import { formatRuntimePlanName } from "../../../features/computer/accountText";
-import { usageProviderForRuntime } from "../../../utils/runtimeUsageProvider";
-import type { RuntimeUsageTriggerProps } from "../RuntimeAccountUsageChip";
+import type { RuntimeUsageInitialIntent, RuntimeUsageTriggerProps } from "../RuntimeAccountUsageChip";
 import { runtimeUsageText } from "../runtimeUsageText";
-import { RACK_USAGE_WARN_PERCENT, rackLoginStep, rackRuntimeCell, rackUsageTwoLines } from "./rackRuntimeColumns";
+import { RACK_USAGE_WARN_PERCENT, rackLoginStep, rackRuntimeCell } from "./rackRuntimeColumns";
 import { rackReset, rackResetText } from "./rackResetText";
 import type { RackLoginStep, RackModelLine, RackRuntimeCell, RackUsageColumn, RackUsageResults } from "./rackRuntimeColumns";
 import { readinessDoLabel } from "../../../utils/readinessCopy";
 import { SkeletonTextBar } from "../../ui/Skeleton";
-import { readRackUsageTwoLines, writeRackUsageTwoLines } from "./rackUsageLines";
+import { readRackUsageTwoLines } from "./rackUsageLines";
+export { useRackRuntimeUsages } from "./useRackRuntimeUsages";
 
 const RUNTIME_MARKS: Record<string, string> = {
   claude: claudeMark,
@@ -49,6 +49,7 @@ const RUNTIME_MARKS: Record<string, string> = {
   cursor: cursorMark,
   opencode: opencodeMark,
   pi: piMark,
+  "pi-sdk": piMark,
   qwen: qwenMark,
   qoder: qoderMark,
   dsh: dshMark,
@@ -88,87 +89,6 @@ export function RackRuntimeHeading({ runtimeId, className = "", role }: { runtim
       </span>
     </Tooltip>
   );
-}
-
-/** The usage providers of a Computer's runtimes, in the providers' order. */
-function machineUsageProviders(machine: Machine) {
-  const wanted = new Set(machine.runtimes.map(usageProviderForRuntime));
-  return RUNTIME_ACCOUNT_USAGE_PROVIDERS.filter((provider) => wanted.has(provider));
-}
-
-const EMPTY_RESULTS: RackUsageResults = {};
-/** A read that failed (not allowed, or the request failed): answered, nothing to read ("—"). */
-const FAILED_READ = { state: "missing", snapshot: null } as const;
-
-type UsageReads = Readonly<Record<string, { subject: string; results: RackUsageResults }>>;
-
-/**
- * The cached usage reads of each Computer's runtimes (the usage card's
- * client, so its 60s cache is shared), read again whenever a card fetches
- * newer ones. Read once for the whole list, so the list can also sort by
- * them. A Computer `isEnabled` refuses is not in the map (nothing is
- * read); a provider not answered yet is missing from its results (its cell
- * is pending), a failed read is answered as missing. A Computer's results
- * stay the same object while only another's change.
- */
-export function useRackRuntimeUsages(
-  machines: readonly Machine[],
-  serverId: string | null,
-  isEnabled: (machine: Machine) => boolean,
-): ReadonlyMap<string, RackUsageResults | null> {
-  const client = runtimeAccountUsageClient;
-  // One line per Computer that reads: "<id>\0<providers>", so the effect
-  // restarts only when what is read changes.
-  const targets = machines
-    .filter((machine) => isEnabled(machine))
-    .map((machine) => `${machine.id}\0${machineUsageProviders(machine).join(",")}`);
-  const targetsKey = targets.join("\n");
-  const [reads, setReads] = useState<UsageReads>({});
-  // Synchronizes with the usage client (an external cache): read on show,
-  // and again whenever a usage card refreshes it.
-  useEffect(() => {
-    if (!serverId || !targetsKey) return;
-    let live = true;
-    const load = () => {
-      for (const target of targetsKey.split("\n")) {
-        const [machineId, providersKey] = target.split("\0");
-        if (!machineId || !providersKey) continue;
-        const subject = `${serverId}\0${target}`;
-        for (const provider of RUNTIME_ACCOUNT_USAGE_PROVIDERS.filter((candidate) => providersKey.split(",").includes(candidate))) {
-          const answer = (result: NonNullable<RackUsageResults[typeof provider]>) => {
-            if (!live) return;
-            // How many lines this answer draws, for the cell's placeholder the next time it is read (a failure says nothing of it).
-            if (result !== FAILED_READ) writeRackUsageTwoLines(serverId, machineId, provider, rackUsageTwoLines(result));
-            setReads((current) => {
-              const own = current[machineId];
-              const results = own?.subject === subject ? own.results : {};
-              if (results[provider] === result) return current;
-              // A failed read again keeps what an earlier read answered.
-              if (result === FAILED_READ && results[provider]) return current;
-              return { ...current, [machineId]: { subject, results: { ...results, [provider]: result } } };
-            });
-          };
-          // Not allowed, or the read failed: that runtime shows "—".
-          client.read(serverId, machineId, provider).then(answer, () => answer(FAILED_READ));
-        }
-      }
-    };
-    load();
-    const unsubscribe = client.subscribe(load);
-    return () => {
-      live = false;
-      unsubscribe();
-    };
-  }, [client, serverId, targetsKey]);
-  return useMemo(() => {
-    const byMachine = new Map<string, RackUsageResults | null>();
-    for (const target of targetsKey ? targetsKey.split("\n") : []) {
-      const machineId = target.split("\0")[0]!;
-      const own = reads[machineId];
-      byMachine.set(machineId, own?.subject === `${serverId}\0${target}` ? own.results : EMPTY_RESULTS);
-    }
-    return byMachine;
-  }, [reads, serverId, targetsKey]);
 }
 
 const VALUE_CLASS = "font-mono text-mono-meta whitespace-nowrap";
@@ -291,23 +211,98 @@ interface RackUsageProps {
 
 const NO_MODEL_GROUPS: readonly string[] = [];
 
-/** Opens the runtime's usage card (the usage card's own hover / tap rules). */
-function UsageCardTrigger({ machine, cell, serverId, render }: {
-  machine: Machine;
-  cell: Exclude<RackRuntimeCell, { kind: "absent" }>;
-  serverId: string;
-  render: (trigger: RuntimeUsageTriggerProps) => ReactNode;
-}) {
-  return (
-    <RuntimeUsageHoverCard
-      runtimeId={cell.runtimeId}
-      provider={cell.provider}
-      runtimeVersion={machine.runtimeVersions?.[cell.runtimeId]}
-      serverId={serverId}
-      machineId={machine.id}
-      renderTrigger={render}
-    />
-  );
+const RACK_USAGE_HOVER_OPEN_DELAY_MS = 200;
+const POINTER_FOCUS_GUARD_MS = 600;
+
+/**
+ * Deferred trigger hook for dense rack usage cells: keeps only the lightweight
+ * trigger button mounted until the user lingers (200ms hover), focuses or
+ * clicks the cell, avoiding 60+ idle Popover/Drawer/useRuntimeAuthView trees.
+ */
+function useDeferredUsageCardTrigger(subject: string): {
+  intent: RuntimeUsageInitialIntent | null;
+  idleTriggerProps: RuntimeUsageTriggerProps;
+} {
+  const [engaged, setEngaged] = useState<{ subject: string; intent: RuntimeUsageInitialIntent } | null>(null);
+  const hoverTimerRef = useRef<ReturnType<typeof setClockTimeout> | null>(null);
+  const pointerDownTimerRef = useRef<ReturnType<typeof setClockTimeout> | null>(null);
+  const pointerDownRef = useRef(false);
+
+  const clearHoverTimer = useCallback(() => {
+    if (hoverTimerRef.current !== null) {
+      clearClockTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => {
+    clearHoverTimer();
+    if (pointerDownTimerRef.current !== null) {
+      clearClockTimeout(pointerDownTimerRef.current);
+      pointerDownTimerRef.current = null;
+    }
+  }, [clearHoverTimer]);
+
+  const armPointerGuard = useCallback((durationMs: number) => {
+    pointerDownRef.current = true;
+    if (pointerDownTimerRef.current !== null) clearClockTimeout(pointerDownTimerRef.current);
+    pointerDownTimerRef.current = setClockTimeout(() => {
+      pointerDownTimerRef.current = null;
+      pointerDownRef.current = false;
+    }, durationMs);
+  }, []);
+
+  const handlePointerEnter = useCallback((event: ReactPointerEvent<HTMLElement>) => {
+    if (event.pointerType === "touch") return;
+    clearHoverTimer();
+    hoverTimerRef.current = setClockTimeout(() => {
+      hoverTimerRef.current = null;
+      setEngaged({ subject, intent: "hover_open" });
+    }, RACK_USAGE_HOVER_OPEN_DELAY_MS);
+  }, [clearHoverTimer, subject]);
+
+  const handlePointerDown = useCallback((event: ReactPointerEvent<HTMLElement>) => {
+    clearHoverTimer();
+    if (event.pointerType !== "touch" && event.button !== 0) return;
+    // Hold guard across the full tap/press duration so compatibility `focus` on
+    // finger-up never replaces the idle button before `click` opens pinned/sheet.
+    armPointerGuard(POINTER_FOCUS_GUARD_MS);
+  }, [armPointerGuard, clearHoverTimer]);
+
+  const handlePointerUp = useCallback(() => {
+    armPointerGuard(80);
+  }, [armPointerGuard]);
+
+  const handleFocus = useCallback(() => {
+    if (pointerDownRef.current) return;
+    if (typeof window !== "undefined" && window.matchMedia?.("(max-width: 767px)").matches) return;
+    clearHoverTimer();
+    setEngaged({ subject, intent: "focus" });
+  }, [clearHoverTimer, subject]);
+
+  const handleClick = useCallback(() => {
+    clearHoverTimer();
+    setEngaged({ subject, intent: "pinned" });
+  }, [clearHoverTimer, subject]);
+
+  const idleTriggerProps = useMemo(() => ({
+    "aria-haspopup": "dialog" as const,
+    "aria-expanded": false,
+    "data-slot": "popover-trigger",
+    onPointerEnter: handlePointerEnter,
+    onPointerLeave: clearHoverTimer,
+    onPointerDown: handlePointerDown,
+    onPointerUp: handlePointerUp,
+    onPointerCancel: handlePointerUp,
+    onFocus: handleFocus,
+    onBlur: clearHoverTimer,
+    onClick: handleClick,
+  }) as unknown as RuntimeUsageTriggerProps, [clearHoverTimer, handleClick, handleFocus, handlePointerDown, handlePointerEnter, handlePointerUp]);
+
+  return {
+    intent: engaged?.subject === subject ? engaged.intent : null,
+    idleTriggerProps,
+  };
 }
 
 /**
@@ -449,8 +444,33 @@ function PendingUsageCardLine({ runtimeId, label, twoLines, emphasized, testId }
  * installed. A value, or an account needing attention, opens the usage card;
  * a plain "—" says why on hover and focus; bars while it is read (PendingUsageCell). `className` sets the width.
  */
+function RackUsageCellBody({ cell, label, text, step }: {
+  cell: Exclude<RackRuntimeCell, { kind: "absent" }>;
+  label: string;
+  text: string;
+  step: RackLoginStep | null;
+}) {
+  if (step) return <StepText text={text} />;
+  if (cell.kind === "value") {
+    return (
+      <span className="flex flex-col gap-1.5">
+        <UsageMeter cell={cell} label={label} className="gap-1">
+          <span className="flex min-w-0 items-center gap-1">
+            <span className={`min-w-0 truncate ${VALUE_CLASS} text-(--meter-value)`}>{text}</span>
+            <AttentionPixel cell={cell} />
+          </span>
+        </UsageMeter>
+        {cell.model && <ModelUsageLine model={cell.model} />}
+      </span>
+    );
+  }
+  return <span className="flex items-center gap-1"><span className={`${VALUE_CLASS} text-foreground-hint`}>—</span><AttentionPixel cell={cell} /></span>;
+}
+
 export function RackUsageCell({ machine, column, results, serverId, modelGroups = NO_MODEL_GROUPS, className }: RackUsageProps & { className: string }) {
   const { cell, label, text, step, pending, pendingTwoLines } = useRackCell(machine, column, results, serverId, modelGroups);
+  const { engaged: tooltipEngaged, defaultOpen: tooltipDefaultOpen, onOpenChange: handleTooltipOpenChange, triggerRef: tooltipTriggerRef, idleProps: tooltipIdleProps } = useDeferredTooltip();
+  const { intent: cardIntent, idleTriggerProps } = useDeferredUsageCardTrigger(`${serverId ?? ""}\0${machine.id}\0${column.provider}`);
   const testId = `rack-usage-${machine.id}-${column.provider}`;
   const dash = <span className={`${VALUE_CLASS} text-foreground-hint`}>—</span>;
   const render = useCallback((trigger: RuntimeUsageTriggerProps) => {
@@ -467,36 +487,58 @@ export function RackUsageCell({ machine, column, results, serverId, modelGroups 
         data-usage-stale={cell.kind === "value" && cell.stale ? "true" : undefined}
         data-usage-step={step ?? undefined}
       >
-        {step ? (
-          <StepText text={text} />
-        ) : cell.kind === "value" ? (
-          <span className="flex flex-col gap-1.5">
-            <UsageMeter cell={cell} label={label} className="gap-1">
-              <span className="flex min-w-0 items-center gap-1">
-                <span className={`min-w-0 truncate ${VALUE_CLASS} text-(--meter-value)`}>{text}</span>
-                <AttentionPixel cell={cell} />
-              </span>
-            </UsageMeter>
-            {cell.model && <ModelUsageLine model={cell.model} />}
-          </span>
-        ) : (
-          <span className="flex items-center gap-1"><span className={`${VALUE_CLASS} text-foreground-hint`}>—</span><AttentionPixel cell={cell} /></span>
-        )}
+        <RackUsageCellBody cell={cell} label={label} text={text} step={step} />
       </button>
     );
   }, [cell, className, label, step, testId, text]);
   if (cell.kind === "absent") return <div className={className} aria-hidden="true" data-testid={testId} data-usage="absent" />;
   if (pending) return <PendingUsageCell label={label} twoLines={pendingTwoLines} testId={testId} className={className} />;
   if (!serverId || !opensCard(cell, step)) {
+    const unavailableButton = (
+      <button
+        ref={tooltipTriggerRef}
+        type="button"
+        {...(tooltipEngaged ? undefined : tooltipIdleProps)}
+        aria-label={label}
+        className={`block cursor-help text-left ${FOCUS_CLASS} ${className}`}
+        data-testid={testId}
+        data-usage="unavailable"
+      >
+        {dash}
+      </button>
+    );
+    return tooltipEngaged
+      ? <Tooltip defaultOpen={tooltipDefaultOpen} onOpenChange={handleTooltipOpenChange} content={label}>{unavailableButton}</Tooltip>
+      : unavailableButton;
+  }
+  if (!cardIntent) {
     return (
-      <Tooltip content={label}>
-        <button type="button" aria-label={label} className={`block cursor-help text-left ${FOCUS_CLASS} ${className}`} data-testid={testId} data-usage="unavailable">
-          {dash}
-        </button>
-      </Tooltip>
+      <button
+        type="button"
+        {...idleTriggerProps}
+        aria-label={label}
+        className={`block cursor-help text-left ${FOCUS_CLASS} ${cell.kind === "value" && cell.stale ? "opacity-60" : ""} ${className}`}
+        data-testid={testId}
+        data-usage={cell.kind}
+        data-usage-warn={cell.kind === "value" && cell.warn ? "true" : undefined}
+        data-usage-stale={cell.kind === "value" && cell.stale ? "true" : undefined}
+        data-usage-step={step ?? undefined}
+      >
+        <RackUsageCellBody cell={cell} label={label} text={text} step={step} />
+      </button>
     );
   }
-  return <UsageCardTrigger machine={machine} cell={cell} serverId={serverId} render={render} />;
+  return (
+    <RuntimeUsageHoverCard
+      runtimeId={cell.runtimeId}
+      provider={cell.provider}
+      runtimeVersion={machine.runtimeVersions?.[cell.runtimeId]}
+      serverId={serverId}
+      machineId={machine.id}
+      initialIntent={cardIntent}
+      renderTrigger={render}
+    />
+  );
 }
 
 /**
@@ -506,20 +548,22 @@ export function RackUsageCell({ machine, column, results, serverId, modelGroups 
  */
 export function RackOtherCell({ machineId, runtimeIds, className = "" }: { machineId: string; runtimeIds: string[]; className?: string }) {
   const { formatList } = useIntl();
+  const { engaged, defaultOpen, onOpenChange, triggerRef, idleProps } = useDeferredTooltip();
   if (runtimeIds.length === 0) return <div className={`shrink-0 ${className}`} aria-hidden="true" data-testid={`rack-other-${machineId}`} />;
   const names = formatList(runtimeIds.map(getRuntimeDisplayName), { type: "conjunction" });
-  return (
-    <Tooltip content={names}>
-      <button
-        type="button"
-        aria-label={names}
-        className={`flex min-h-[18px] shrink-0 cursor-help flex-wrap items-center gap-1 py-[3px] text-foreground-hint ${FOCUS_CLASS} ${className}`}
-        data-testid={`rack-other-${machineId}`}
-      >
-        {runtimeIds.map((runtimeId) => <RackRuntimeMark key={runtimeId} runtimeId={runtimeId} />)}
-      </button>
-    </Tooltip>
+  const trigger = (
+    <button
+      ref={triggerRef}
+      type="button"
+      {...(engaged ? undefined : idleProps)}
+      aria-label={names}
+      className={`flex min-h-[18px] shrink-0 cursor-help flex-wrap items-center gap-1 py-[3px] text-foreground-hint ${FOCUS_CLASS} ${className}`}
+      data-testid={`rack-other-${machineId}`}
+    >
+      {runtimeIds.map((runtimeId) => <RackRuntimeMark key={runtimeId} runtimeId={runtimeId} />)}
+    </button>
   );
+  return engaged ? <Tooltip defaultOpen={defaultOpen} onOpenChange={onOpenChange} content={names}>{trigger}</Tooltip> : trigger;
 }
 
 const LINE_CLASS = `col-span-3 grid grid-cols-subgrid items-center text-left ${FOCUS_CLASS}`;
@@ -543,8 +587,34 @@ export function RackCardLine({ label, bar, value, warn = false, emphasized = fal
  * "x% used" (or, used up, when it resets), or "—" when there is no share used to read; the same targets as
  * the list's cell. Nothing for a provider the computer doesn't have.
  */
+function RackUsageCardBody({ cell, label, text, step, emphasized }: {
+  cell: Exclude<RackRuntimeCell, { kind: "absent" }>;
+  label: string;
+  text: string;
+  step: RackLoginStep | null;
+  emphasized: boolean;
+}) {
+  return (
+    <>
+      <CardLineName runtimeId={cell.runtimeId} emphasized={emphasized} />
+      {cell.kind === "value" && !step ? <UsageMeter cell={cell} label={label} className="w-full" /> : <span aria-hidden="true" />}
+      {step ? (
+        <StepText text={text} className="text-right" />
+      ) : cell.kind === "value" ? (
+        <span className={`flex items-center justify-end gap-1 ${VALUE_CLASS} ${cell.warn ? "text-warning-strong" : emphasized ? "text-foreground" : "text-foreground-hint"} ${emphasized ? "font-bold" : ""}`}>
+          <AttentionPixel cell={cell} />
+          {text}
+        </span>
+      ) : <CardLineDash cell={cell} />}
+      {cell.kind === "value" && cell.model && <ModelCardLine model={cell.model} />}
+    </>
+  );
+}
+
 export function RackUsageCardLine({ machine, column, results, serverId, modelGroups = NO_MODEL_GROUPS, emphasized = false }: RackUsageProps & { emphasized?: boolean }) {
   const { cell, label, text, step, pending, pendingTwoLines } = useRackCell(machine, column, results, serverId, modelGroups);
+  const { engaged: tooltipEngaged, defaultOpen: tooltipDefaultOpen, onOpenChange: handleTooltipOpenChange, triggerRef: tooltipTriggerRef, idleProps: tooltipIdleProps } = useDeferredTooltip();
+  const { intent: cardIntent, idleTriggerProps } = useDeferredUsageCardTrigger(`${serverId ?? ""}\0${machine.id}\0${column.provider}`);
   const testId = `rack-usage-${machine.id}-${column.provider}`;
   const render = useCallback((trigger: RuntimeUsageTriggerProps) => {
     if (cell.kind === "absent") return null;
@@ -561,34 +631,61 @@ export function RackUsageCardLine({ machine, column, results, serverId, modelGro
         data-emphasized={emphasized ? "true" : undefined}
         data-usage-step={step ?? undefined}
       >
-        <CardLineName runtimeId={cell.runtimeId} emphasized={emphasized} />
-        {cell.kind === "value" && !step ? <UsageMeter cell={cell} label={label} className="w-full" /> : <span aria-hidden="true" />}
-        {step ? (
-          <StepText text={text} className="text-right" />
-        ) : cell.kind === "value" ? (
-          <span className={`flex items-center justify-end gap-1 ${VALUE_CLASS} ${cell.warn ? "text-warning-strong" : emphasized ? "text-foreground" : "text-foreground-hint"} ${emphasized ? "font-bold" : ""}`}>
-            <AttentionPixel cell={cell} />
-            {text}
-          </span>
-        ) : <CardLineDash cell={cell} />}
-        {cell.kind === "value" && cell.model && <ModelCardLine model={cell.model} />}
+        <RackUsageCardBody cell={cell} label={label} text={text} step={step} emphasized={emphasized} />
       </button>
     );
   }, [cell, emphasized, label, step, testId, text]);
   if (cell.kind === "absent") return null;
   if (pending) return <PendingUsageCardLine runtimeId={cell.runtimeId} label={label} twoLines={pendingTwoLines} emphasized={emphasized} testId={testId} />;
   if (!serverId || !opensCard(cell, step)) {
+    const unavailableButton = (
+      <button
+        ref={tooltipTriggerRef}
+        type="button"
+        {...(tooltipEngaged ? undefined : tooltipIdleProps)}
+        aria-label={label}
+        className={`${LINE_CLASS} cursor-help`}
+        data-testid={testId}
+        data-usage="unavailable"
+      >
+        <CardLineName runtimeId={cell.runtimeId} emphasized={emphasized} />
+        <span aria-hidden="true" />
+        <CardLineDash cell={cell} />
+      </button>
+    );
+    return tooltipEngaged
+      ? <Tooltip defaultOpen={tooltipDefaultOpen} onOpenChange={handleTooltipOpenChange} content={label}>{unavailableButton}</Tooltip>
+      : unavailableButton;
+  }
+  if (!cardIntent) {
     return (
-      <Tooltip content={label}>
-        <button type="button" aria-label={label} className={`${LINE_CLASS} cursor-help`} data-testid={testId} data-usage="unavailable">
-          <CardLineName runtimeId={cell.runtimeId} emphasized={emphasized} />
-          <span aria-hidden="true" />
-          <CardLineDash cell={cell} />
-        </button>
-      </Tooltip>
+      <button
+        type="button"
+        {...idleTriggerProps}
+        aria-label={label}
+        className={`${LINE_CLASS} cursor-help ${cell.kind === "value" && cell.model ? "gap-y-1" : ""} ${cell.kind === "value" && cell.stale ? "opacity-60" : ""}`}
+        data-testid={testId}
+        data-usage={cell.kind}
+        data-usage-warn={cell.kind === "value" && cell.warn ? "true" : undefined}
+        data-usage-stale={cell.kind === "value" && cell.stale ? "true" : undefined}
+        data-emphasized={emphasized ? "true" : undefined}
+        data-usage-step={step ?? undefined}
+      >
+        <RackUsageCardBody cell={cell} label={label} text={text} step={step} emphasized={emphasized} />
+      </button>
     );
   }
-  return <UsageCardTrigger machine={machine} cell={cell} serverId={serverId} render={render} />;
+  return (
+    <RuntimeUsageHoverCard
+      runtimeId={cell.runtimeId}
+      provider={cell.provider}
+      runtimeVersion={machine.runtimeVersions?.[cell.runtimeId]}
+      serverId={serverId}
+      machineId={machine.id}
+      initialIntent={cardIntent}
+      renderTrigger={render}
+    />
+  );
 }
 
 /** A card's Other runtimes line: each runtime's mark and name. */

@@ -5,7 +5,7 @@
 // the file was not uploaded and gives the command to run (agentUpgradeCardHint
 // in agentUpgradeCardService). Only a client that can post the card gets it
 // (it declares so in the request's `X-Raft-Client-Capabilities`, or the
-// agent's Computer runs 1.0.53 or later); any other keeps the refusal's own
+// agent's Computer is at or above the version floor); any other keeps the refusal's own
 // next action (the quota's billing line). An upload names its conversation
 // by id, so the card's target is rebuilt here the way the agent writes it (as
 // history reads build theirs, internalAgentApi serveAgentHistoryRead). The
@@ -24,6 +24,7 @@ import {
   type FileUploadQuotaExceededResponse,
 } from "./fileUploadQuotaService";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
+import { noteAgentUploadQuotaBlock } from "./agentHistoryBlocks";
 
 /**
  * How an agent names conversation `channelId` in a command: `#general`,
@@ -86,6 +87,8 @@ export async function agentFileUploadQuotaExceededResponse(
   err: FileUploadQuotaExceededError,
 ): Promise<FileUploadQuotaExceededResponse> {
   const { serverId, agentId, channelId, capabilities } = input;
+  // The upload dialog's "your agents ran into this" count (task #proj-commercial:#25).
+  noteAgentUploadQuotaBlock({ serverId, agentId, conversationId: channelId });
   const response = await buildFileUploadQuotaExceededResponse(serverId, err, "agent");
   const hint = channelId && err.summary.plan === "free"
     ? await agentUploadUpgradeHint({ serverId, agentId, channelId, capabilities, gate: "upload_monthly_quota" })

@@ -1,5 +1,4 @@
 import { createApiTest } from "../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 /**
  * Agent attention parity (decided 2026-10-21):
  *  - `raft thread follow --target "#ch:<msg>"` (POST /internal/agent-api/
@@ -160,7 +159,6 @@ test("thread follow on a message without replies creates its thread and follows 
 test("thread follow refuses task refs and task conversations, naming raft task follow; unknown threads are 404", async ({ app }) => {
   installRecordingOrchestrator(app.app);
   const { owner, server, channel, key } = await setup("tf-task");
-  await enableTaskV2ConversationsForServer(server.id);
   const { tasks: [task] } = await taskService.createTasks(channel.id, "user", owner.id, [{ title: "a task" }]);
   const ref = `#${channel.name}:#${task!.taskNumber}`;
 
@@ -228,7 +226,6 @@ test("thread unfollow posts just \"@agent stopped following this thread\" unless
 test("task unfollow posts \"@agent stopped following this task: …\" in the task conversation, with no inbox fact", async ({ app }) => {
   installRecordingOrchestrator(app.app);
   const { owner, server, channel, agent, key } = await setup("tu-line");
-  await enableTaskV2ConversationsForServer(server.id);
   const { tasks: [task] } = await taskService.createTasks(channel.id, "user", owner.id, [{ title: "watch then leave" }]);
   const body = { channel: `#${channel.name}`, task_number: task!.taskNumber };
 

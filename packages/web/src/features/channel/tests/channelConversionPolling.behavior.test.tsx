@@ -63,7 +63,7 @@ afterEach(() => {
 });
 
 test("a running job is read every CONVERSION_POLL_MS while the tab is visible", async () => {
-  renderHook(() => useChannelConversionController(CHANNEL_ID, "lobby", true), { wrapper });
+  renderHook(() => useChannelConversionController(CHANNEL_ID, true), { wrapper });
   await act(async () => { await vi.advanceTimersByTimeAsync(CONVERSION_POLL_MS - 100); });
   assert.equal(reads, 0, "no read before the fallback interval");
   await act(async () => { await vi.advanceTimersByTimeAsync(200); });
@@ -72,7 +72,7 @@ test("a running job is read every CONVERSION_POLL_MS while the tab is visible", 
 
 test("hidden: no reads; visible again: one read at once", async () => {
   visibility = "hidden";
-  renderHook(() => useChannelConversionController(CHANNEL_ID, "lobby", true), { wrapper });
+  renderHook(() => useChannelConversionController(CHANNEL_ID, true), { wrapper });
   await act(async () => { await vi.advanceTimersByTimeAsync(CONVERSION_POLL_MS * 6); });
   assert.equal(reads, 0, "paused while hidden");
   await act(async () => {
@@ -83,7 +83,7 @@ test("hidden: no reads; visible again: one read at once", async () => {
 });
 
 test("a realtime patch of the same job moves the strip, and done ends it", async () => {
-  const { result } = renderHook(() => useChannelConversionController(CHANNEL_ID, "lobby", true), { wrapper });
+  const { result } = renderHook(() => useChannelConversionController(CHANNEL_ID, true), { wrapper });
   await act(async () => { await vi.advanceTimersByTimeAsync(CONVERSION_POLL_MS + 10); });
   assert.equal(result.current.job?.phase, "move_parent_messages");
   act(() => {
@@ -97,7 +97,7 @@ test("a realtime patch of the same job moves the strip, and done ends it", async
 });
 
 test("disabled (no permission): nothing is read", async () => {
-  renderHook(() => useChannelConversionController(CHANNEL_ID, "lobby", false), { wrapper });
+  renderHook(() => useChannelConversionController(CHANNEL_ID, false), { wrapper });
   await act(async () => { await vi.advanceTimersByTimeAsync(CONVERSION_POLL_MS * 3); });
   assert.equal(reads, 0);
 });

@@ -4,7 +4,6 @@ import {
   Button,
   Card,
   CardContent,
-  CardFooter,
   CardHeader,
   CardTitle,
   DescriptionDetails,
@@ -138,7 +137,7 @@ export function HostedMigrationReview({
                   <dd className="m-0">
                     <ul className="stack-y-0.5">
                       {shown.map((path) => (
-                        <TextMono key={path} size="meta" variant="muted" className="break-all" render={<li />}>
+                        <TextMono key={path} size="meta" className="break-all" render={<li />}>
                           {path}
                         </TextMono>
                       ))}
@@ -168,7 +167,8 @@ export function HostedMigrationReview({
           </Banner>
         ) : null}
       </CardContent>
-      <CardFooter className="flex justify-end gap-2">
+      {/* The card's buttons, in the footer's place: CardFooter holds only helper text since raft-ui 0.103. */}
+      <div className="flex min-w-0 items-center justify-end gap-2 border-t border-line-hairline px-4 py-3">
         <Button variant="outline" size="md" type="button" onClick={onShowCancel} disabled={submitting || !canCancelMigration(notice)}>
           {formatMessage({ id: "agent.detail.cancel" })}
         </Button>
@@ -177,7 +177,7 @@ export function HostedMigrationReview({
             ? formatMessage({ id: "agent.migration.hosted.confirming" })
             : formatMessage({ id: "agent.migration.hosted.confirm" })}
         </Button>
-      </CardFooter>
+      </div>
     </Card>
   );
 }

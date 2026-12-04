@@ -32,6 +32,7 @@ export function agentContextViewResultHandler(req: Request, res: Response, next:
     const machineId = await callerMachineId(req);
     if (!machineId) {
       // As an unknown id: a Computer with no machine was never sent a request.
+      // refusal-ok: the daemon result POST answers `{ ok, code }` (AGENT_CONTEXT_VIEW_RESULT_ROUTE contract, packages/shared/src/agentContextView.ts), not the envelope
       res.status(404).json({ ok: false, code: "not_found" });
       return;
     }

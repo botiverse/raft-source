@@ -5,13 +5,47 @@
  * Served by `GET /api/mcp/app-templates` (active rows only); clients hold no list of their own.
  * A template's endpoint and auth kind belong to Raft.
  */
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { asc } from "drizzle-orm";
-import { MANAGED_MCP_OAUTH_CLIENT_MODES, OAUTH_CLIENT_CATEGORIES } from "@botiverse/raft-shared";
+import { MANAGED_MCP_OAUTH_CLIENT_MODES, MANAGED_MCP_OAUTH_CLIENT_SCOPE_MAX, MANAGED_MCP_OAUTH_CLIENT_SETUP_NOTE_MAX, OAUTH_CLIENT_CATEGORIES, type ManagedMcpOAuthClientSetup } from "@botiverse/raft-shared";
 import { z } from "zod";
 import { getDb } from "../db/index";
 import { mcpAppTemplates } from "../db/schema";
 import { ManagedMcpGatewayError, validateManagedMcpEndpoint } from "./managedMcpGateway";
+
+const oauthClientSetupSchema = z.object({
+  consoleUrl: z.url({ protocol: /^https$/u }).max(2000),
+  docsUrl: z.url({ protocol: /^https$/u }).max(2000).optional(),
+  // Prefilled as the Connection's space-separated `scope`, so joined they must fit what it accepts.
+  scopes: z.array(z.string().min(1).max(500).regex(/^\S+$/u)).max(50)
+    .refine((scopes) => scopes.join(" ").length <= MANAGED_MCP_OAUTH_CLIENT_SCOPE_MAX, "scopes joined exceed the Connection scope limit")
+    .optional(),
+  tokenEndpointAuthMethod: z.enum(["none", "client_secret_post", "client_secret_basic"]).optional(),
+  note: z.string().trim().min(1).max(MANAGED_MCP_OAUTH_CLIENT_SETUP_NOTE_MAX).optional(),
+}).strict() satisfies z.ZodType<ManagedMcpOAuthClientSetup>;
+
+// Digests of the invalid values already logged, never the values: an obsolete row's contents are not
+// kept for the process's life (@peng). Bounded: past the cap it starts over, at worst logging again.
+const loggedInvalidSetups = new Set<string>();
+const LOGGED_INVALID_SETUPS_MAX = 256;
+
+/**
+ * A template's client setup guidance. Admin-written JSON: a value that does not parse reads as no
+ * guidance, so a typo cannot hide the template or its sign-in. Logged once per distinct value, by
+ * the failing fields' names only, never their values.
+ */
+function lenientOAuthClientSetup() {
+  return oauthClientSetupSchema.nullable().default(null).catch((context) => {
+    const seen = createHash("sha256").update(JSON.stringify(context.input) ?? "undefined").digest("base64url");
+    if (!loggedInvalidSetups.has(seen)) {
+      if (loggedInvalidSetups.size >= LOGGED_INVALID_SETUPS_MAX) loggedInvalidSetups.clear();
+      loggedInvalidSetups.add(seen);
+      console.error("[MCP] ignoring invalid recommended-app template oauthClientSetup", context.error.issues.map((issue) => issue.path.join(".") || "(value)"));
+    }
+    return null;
+  });
+}
 
 const templateSchema = z.object({
   key: z.string().regex(/^[a-z][a-z0-9-]{0,62}$/u),
@@ -26,6 +60,8 @@ const templateSchema = z.object({
   oauthClientMode: z.enum(MANAGED_MCP_OAUTH_CLIENT_MODES).default("either"),
   // Who builds and hosts the MCP server ("By Notion"); null on rows App Admin created before it had the field.
   publisherName: z.string().trim().min(1).max(120).nullable().default(null),
+  // How to register a client by hand with the provider; null when the template has none.
+  oauthClientSetup: lenientOAuthClientSetup(),
 }).strict();
 
 // The bundled JSON can mark a template retired, so the fallback (an unreadable table) hides the same
@@ -40,7 +76,7 @@ const templatesFileSchema = z.object({
 }).strict();
 
 export type McpAppTemplate = z.infer<typeof templateSchema> & { maintainedByRaft: true };
-type McpAppTemplateMetadata = Pick<McpAppTemplate, "key" | "logoUrl" | "oauthClientMode">;
+type McpAppTemplateMetadata = Pick<McpAppTemplate, "key" | "logoUrl" | "oauthClientMode" | "oauthClientSetup">;
 
 type TemplateEntry = { template: McpAppTemplate; active: boolean; selectable: boolean };
 const loggedInvalidEndpoints = new Set<string>();
@@ -68,7 +104,7 @@ function logUnselectableTemplate(key: string): void {
 }
 
 function templateMetadata(template: McpAppTemplate): McpAppTemplateMetadata {
-  return { key: template.key, logoUrl: template.logoUrl, oauthClientMode: template.oauthClientMode };
+  return { key: template.key, logoUrl: template.logoUrl, oauthClientMode: template.oauthClientMode, oauthClientSetup: template.oauthClientSetup };
 }
 
 let cachedJson: TemplateEntry[] | null = null;
@@ -115,21 +151,44 @@ const templateColumns = {
   authKind: mcpAppTemplates.authKind,
   oauthClientMode: mcpAppTemplates.oauthClientMode,
   publisherName: mcpAppTemplates.publisherName,
+  oauthClientSetup: mcpAppTemplates.oauthClientSetup,
   status: mcpAppTemplates.status,
   createdAt: mcpAppTemplates.createdAt,
 } as const;
 
 type TemplateRow = { status: string; createdAt: Date } & Record<Exclude<keyof typeof templateColumns, "status" | "createdAt">, unknown>;
 
+// A column newer than the code that migrates it: this server can start before migration 0765 has
+// run. Its absence means "no guidance", not an unreadable catalog, which would hide the templates
+// and refuse their stored OAuth client mode.
+const { oauthClientSetup: _setupColumn, ...templateColumnsBeforeSetup } = templateColumns;
+
+/** True only for PostgreSQL's undefined_column (42703) naming `column`, through wrapped causes. */
+function isMissingColumn(error: unknown, column: string): boolean {
+  for (let current = error, depth = 0; current && depth < 5; depth++) {
+    const { code, message } = current as { code?: unknown; message?: unknown };
+    if (code === "42703") return typeof message === "string" && message.includes(column);
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
+async function selectTemplateRows(): Promise<TemplateRow[]> {
+  // Catalog order is insertion order (the seed's Notion-then-Linear), matching the bundled
+  // JSON so admin edits don't reshuffle the list clients display.
+  try {
+    return (await getDb().select(templateColumns).from(mcpAppTemplates).orderBy(asc(mcpAppTemplates.createdAt))) as TemplateRow[];
+  } catch (error) {
+    if (!isMissingColumn(error, "oauth_client_setup")) throw error;
+    const rows = await getDb().select(templateColumnsBeforeSetup).from(mcpAppTemplates).orderBy(asc(mcpAppTemplates.createdAt));
+    return rows.map((row) => ({ ...row, oauthClientSetup: null })) as TemplateRow[];
+  }
+}
+
 /** All catalog rows, validated one at a time: one bad row cannot hide a good catalog. */
 async function readAllTemplateRows(): Promise<{ row: McpAppTemplate; active: boolean; selectable: boolean; createdAt: Date }[] | null> {
   try {
-    const rows = (await getDb()
-      .select(templateColumns)
-      .from(mcpAppTemplates)
-      // Catalog order is insertion order (the seed's Notion-then-Linear), matching the bundled
-      // JSON so admin edits don't reshuffle the list clients display.
-      .orderBy(asc(mcpAppTemplates.createdAt))) as TemplateRow[];
+    const rows = await selectTemplateRows();
     const parsed: { row: McpAppTemplate; active: boolean; selectable: boolean; createdAt: Date }[] = [];
     for (const { status, createdAt, ...fields } of rows) {
       // One malformed row must not hide a whole catalog (a bad admin write is recoverable by a
@@ -216,4 +275,5 @@ export async function findActiveMcpAppTemplate(key: string): Promise<McpAppTempl
 export function __resetMcpAppTemplatesForTests(): void {
   cachedJson = null;
   loggedInvalidEndpoints.clear();
+  loggedInvalidSetups.clear();
 }

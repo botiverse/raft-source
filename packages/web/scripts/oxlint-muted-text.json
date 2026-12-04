@@ -1,0 +1,11 @@
+{
+  "plugins": [],
+  "jsPlugins": ["@botiverse/raft-ui/lint"],
+  "categories": {
+    "correctness": "off"
+  },
+  "ignorePatterns": ["src/features/*/tests/**"],
+  "rules": {
+    "raft-ui/no-muted-text": "error"
+  }
+}

@@ -276,7 +276,7 @@ test("a thread has no level: PUT scope thread is refused and the follow state st
   for (const level of ["all", "mentions", "none", "default"]) {
     const response = await put(level);
     assert.equal(response.status, 400, level);
-    assert.deepEqual(await response.json(), { error: "A thread has no notification level; follow or unfollow it" });
+    assert.deepEqual(await response.json(), { error: "A thread has no notification level; follow or unfollow it", code: "invalid_request", errorCode: "invalid_request" });
   }
   assert.equal(await follow(thread.id, member.id), null, "nothing written");
 });

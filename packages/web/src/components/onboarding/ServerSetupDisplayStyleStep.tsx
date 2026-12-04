@@ -39,7 +39,7 @@ export default function ServerSetupDisplayStyleStep({
             disabled={loading}
             size="lg"
             variant="accent"
-            className="w-full sm:w-auto"
+            className="w-full md:w-auto"
             data-testid="server-setup-display-style-continue"
           >
             {formatMessage({ id: "layout.onboarding.continue" })}

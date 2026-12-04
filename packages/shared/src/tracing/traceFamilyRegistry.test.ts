@@ -20,7 +20,7 @@ import {
 test("trace family registry has live consumers for every registered family", () => {
   assert.deepEqual(
     TRACE_FAMILY_REGISTRY.map((entry) => entry.family),
-    ["slock.state.transition", "slock.state.violation", "slock.client_error", "slock.media_preview.error", "slock.web.boot_timing", "slock.web.vitals", "slock.web.shell_keep_failed", "slock.web.message_receive", "slock.web.sync_gap_recovered", "slock.context_view", "slock.open_in_app", "slock.attachment.upload_finished", "mobile.thread_open", "mobile.thread_open.shift", "server.db.query"],
+    ["slock.state.transition", "slock.state.violation", "slock.client_error", "slock.media_preview.error", "slock.web.boot_timing", "slock.web.vitals", "slock.web.jank", "slock.web.memory", "slock.web.shell_keep_failed", "slock.web.message_receive", "slock.web.sync_gap_recovered", "slock.context_view", "slock.open_in_app", "slock.message_not_found", "slock.attachment.upload_finished", "slock.client_trace.dropped", "slock.composer.mention_list", "slock.composer.voice_dictation_session", "slock.activity.item_reappeared", "slock.activity.done_committed", "slock.activity.unread_state_flipped", "mobile.thread_open", "mobile.thread_open.shift", "mobile.realtime.session_health", "mobile.frames.nav_transition", "mobile.frames.resume", "mobile.frames.scroll", "mobile.auth.web_step_up", "mobile.http.client", "mobile.ui_error", "mobile.webview.load", "mobile.push.received", "mobile.push.presented", "mobile.push.opened", "mobile.badge.reconciled", "desktop.update.check", "desktop.update.download", "desktop.update.install", "desktop.update.applied", "desktop.update.swap", "desktop.window.recovery", "desktop.memory", "server.db.query"],
   );
 
   for (const registration of TRACE_FAMILY_REGISTRY) {
@@ -42,8 +42,28 @@ test("entity-filterability is declared per family and invalid dimensions fail cl
   assert.deepEqual(traceFamilyRegistration("slock.media_preview.error").entityFilterableDimensions, []);
   assert.deepEqual(traceFamilyRegistration("slock.web.boot_timing").entityFilterableDimensions, []);
   assert.deepEqual(traceFamilyRegistration("slock.web.vitals").entityFilterableDimensions, []);
+  assert.deepEqual(traceFamilyRegistration("slock.web.jank").entityFilterableDimensions, []);
+  assert.deepEqual(traceFamilyRegistration("slock.web.memory").entityFilterableDimensions, []);
   assert.deepEqual(traceFamilyRegistration("mobile.thread_open").entityFilterableDimensions, []);
   assert.deepEqual(traceFamilyRegistration("mobile.thread_open.shift").entityFilterableDimensions, []);
+  assert.deepEqual(traceFamilyRegistration("mobile.realtime.session_health").entityFilterableDimensions, []);
+  assert.deepEqual(traceFamilyRegistration("mobile.frames.nav_transition").entityFilterableDimensions, []);
+  assert.deepEqual(traceFamilyRegistration("mobile.frames.resume").entityFilterableDimensions, []);
+  assert.deepEqual(traceFamilyRegistration("mobile.frames.scroll").entityFilterableDimensions, []);
+  assert.deepEqual(traceFamilyRegistration("mobile.auth.web_step_up").entityFilterableDimensions, []);
+  assert.deepEqual(traceFamilyRegistration("mobile.http.client").entityFilterableDimensions, []);
+  assert.deepEqual(traceFamilyRegistration("mobile.ui_error").entityFilterableDimensions, []);
+  assert.deepEqual(traceFamilyRegistration("mobile.webview.load").entityFilterableDimensions, []);
+  assert.deepEqual(traceFamilyRegistration("mobile.push.received").entityFilterableDimensions, []);
+  assert.deepEqual(traceFamilyRegistration("mobile.push.presented").entityFilterableDimensions, []);
+  assert.deepEqual(traceFamilyRegistration("mobile.push.opened").entityFilterableDimensions, []);
+  assert.deepEqual(traceFamilyRegistration("mobile.badge.reconciled").entityFilterableDimensions, []);
+  assert.deepEqual(traceFamilyRegistration("desktop.update.check").entityFilterableDimensions, []);
+  assert.deepEqual(traceFamilyRegistration("desktop.update.download").entityFilterableDimensions, []);
+  assert.deepEqual(traceFamilyRegistration("desktop.update.install").entityFilterableDimensions, []);
+  assert.deepEqual(traceFamilyRegistration("desktop.update.applied").entityFilterableDimensions, []);
+  assert.deepEqual(traceFamilyRegistration("desktop.window.recovery").entityFilterableDimensions, []);
+  assert.deepEqual(traceFamilyRegistration("desktop.memory").entityFilterableDimensions, []);
   assert.deepEqual(traceFamilyRegistration("server.db.query").entityFilterableDimensions, []);
 
   assert.doesNotThrow(() => assertTraceFamilyEntityFilterable("slock.state.transition", "entityId"));
@@ -226,6 +246,7 @@ test("state violation schema keeps producer order metadata out of stable keys", 
   ]);
   assert.ok(STATE_VIOLATION_KINDS.includes("version_regression"));
   assert.ok(STATE_VIOLATION_KINDS.includes("producer_version_conflict"));
+  assert.ok(STATE_VIOLATION_KINDS.includes("local_message_patch_miss"));
 });
 
 test("state violation join schema is registry-declared, opaque, and never key/meta", () => {

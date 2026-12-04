@@ -1,42 +1,43 @@
 import { useEffect, useState } from "react";
 import type { DesktopWebPreviewBridge, DesktopWebPreviewState, DesktopWebPreviewTabListBridge, DesktopWebPreviewTabsBridge } from "@botiverse/raft-shared";
-import { DESKTOP_WEB_PREVIEW_VIEW_FLAG_KEY, useServerFeatureFlag, WEB_PREVIEW_FLAG_KEY } from "../../store/serverFeatureFlags";
 import { useAuthStore } from "../../store/authStore";
+import { useServerStore } from "../../store/serverStore";
+import { isSecondaryServerView } from "../../host/serverViews";
 import { getDesktopBridge } from "../../utils/desktopBridge";
+import { mirrorBrowserRecent } from "./browserRecentStore";
 import { mirrorBrowserTabsList } from "./browserTabsStore";
 
-/** Whether web preview is on for the current server (web_preview_v0). */
-export function useWebPreviewEnabled(): boolean {
-  return useServerFeatureFlag(WEB_PREVIEW_FLAG_KEY).enabled;
-}
-
-/** Whether the desktop web preview view is on for the current server (desktop_web_preview_view_v0). */
-export function useDesktopWebPreviewViewEnabled(): boolean {
-  return useServerFeatureFlag(DESKTOP_WEB_PREVIEW_VIEW_FLAG_KEY).enabled;
+/**
+ * Whether a card button's `open: "beside"` opens the web preview's sandboxed
+ * frame on this page. Not on a server's page laid over a Raft Desktop window
+ * (host/serverViews): the shell gives that page no built-in browser, and its
+ * links open in the system browser, not in a frame.
+ */
+export function webPreviewOpensBeside(): boolean {
+  return !isSecondaryServerView();
 }
 
 /**
  * The desktop shell's native browser view for the web preview, or null: only
- * in Raft Desktop with raftDesktop.webPreview (shells before it lack it) and
- * with desktop_web_preview_view_v0 on. Null: the panel keeps its sandboxed frame.
+ * in Raft Desktop with raftDesktop.webPreview (shells before it lack it).
+ * Null: the panel keeps its sandboxed frame.
  */
-export function useDesktopWebPreviewView(): DesktopWebPreviewBridge | null {
-  const enabled = useDesktopWebPreviewViewEnabled();
-  if (!enabled) return null;
+export function desktopWebPreviewView(): DesktopWebPreviewBridge | null {
   return getDesktopBridge()?.webPreview ?? null;
 }
 
 /**
  * The built-in browser's tabs, or null: the native view above on a shell that
  * has `webPreview.tabs`. Null on an older shell (the one page, through the
- * view's own methods), with the flag off and in a browser.
+ * view's own methods) and in a browser.
  */
-export function useDesktopBrowserTabs(): DesktopWebPreviewTabsBridge | null {
-  return useDesktopWebPreviewView()?.tabs ?? null;
+export function desktopBrowserTabs(): DesktopWebPreviewTabsBridge | null {
+  return desktopWebPreviewView()?.tabs ?? null;
 }
 
 let followedList: DesktopWebPreviewTabListBridge | null = null;
 let unfollowAccount: (() => void) | null = null;
+let unfollowServer: (() => void) | null = null;
 
 /**
  * The tab store mirrors the shell's list for whoever is signed in, from now
@@ -45,16 +46,25 @@ let unfollowAccount: (() => void) | null = null;
  * commit runs no effect of that panel, and the shell drops the list on every
  * sign-out: the mirror must end then, so that the same account signing in
  * again asks for its list again (the shell hears a page only once it asks).
+ * Also mirrors the shell's per-(account, server) recent pages (#proj-workspace:#445).
  */
 export function followBrowserTabsAccount(list: DesktopWebPreviewTabListBridge | null): void {
   // An older shell: the store stays the list.
   if (!list) return;
+  const sync = () => {
+    const account = useAuthStore.getState().user?.id ?? null;
+    const serverId = useServerStore.getState().current?.id ?? null;
+    mirrorBrowserTabsList(list, account);
+    mirrorBrowserRecent(list.recent ?? null, account, serverId);
+  };
   if (followedList !== list) {
     unfollowAccount?.();
+    unfollowServer?.();
     followedList = list;
-    unfollowAccount = useAuthStore.subscribe((state) => mirrorBrowserTabsList(list, state.user?.id ?? null));
+    unfollowAccount = useAuthStore.subscribe(sync);
+    unfollowServer = useServerStore.subscribe(sync);
   }
-  mirrorBrowserTabsList(list, useAuthStore.getState().user?.id ?? null);
+  sync();
 }
 
 /**

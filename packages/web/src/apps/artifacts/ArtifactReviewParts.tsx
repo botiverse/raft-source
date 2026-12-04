@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { RefObject } from "react";
 // oxlint-disable-next-line react-doctor/no-flush-sync -- Edit draws and focuses its box within the tap: iOS Safari opens the keyboard only for a focus made during the tap event itself (focus plan rule 5 decision).
 import { flushSync } from "react-dom";
 import { useIntl } from "react-intl";
 import { useShortcut } from "../../features/shortcuts";
-import { ChevronDown, EllipsisVertical, MonitorSmartphone, Pencil, Redo2, SquareDashedMousePointer, Trash2, Undo2 } from "lucide-react";
+import { EllipsisVertical, Pencil, Redo2, SquareDashedMousePointer, Trash2, Undo2 } from "lucide-react";
 import {
   Badge,
   Banner,
@@ -22,12 +22,16 @@ import {
   PopoverTrigger,
   Separator,
   Text,
+  BannerTitle,
+  helperText,
 } from "@botiverse/raft-ui";
 import { CommentIcon } from "@botiverse/ricons";
-import { CommentCard, CommentCardMeta, PopoverBody, PanelSplitAction, PanelSplitActionMenu, PanelSplitActionToggle } from "@botiverse/raft-ui/wip";
+import { CommentCard, CommentCardMeta, PopoverBody } from "@botiverse/raft-ui/wip";
 
 import Tooltip from "../../components/ui/Tooltip";
+import { useMediaQuery } from "../../hooks/effectPrimitives";
 import { useArtifactPhoneLayout } from "./artifactPhoneLayout";
+import { focusLost } from "../../utils/focusGuard";
 import { requestFocus } from "../../utils/focusRequest";
 import { animationFramesOf, isElementNode, useOwnerDocument } from "../../utils/ownerDocument";
 import { DraftPlace } from "./ArtifactActorParts";
@@ -35,20 +39,23 @@ import { ArtifactCardShell } from "./ArtifactCardShell";
 import { ArtifactCommentText } from "./ArtifactCommentText";
 import { ArtifactCommentGallery } from "./ArtifactCommentGallery";
 import { commentCount, useArtifactComments } from "./ArtifactCommentsContext";
-import { useDeleteDraft } from "./artifactDraftDelete";
+import { draftExcerpt, useDeleteDraft } from "./artifactDraftDelete";
 import { trackArtifactViewerAction } from "./artifactAnalytics";
 import ArtifactCommentBox from "./ArtifactCommentBox";
 import { ArtifactDismissableBox } from "./ArtifactDismissableBox";
 import type { ArtifactCommentBoxBatch } from "./ArtifactCommentBox";
 import { useCommentWritesOnArtifact } from "./artifactCommentWrites";
-import { useArtifactReview } from "./ArtifactReviewContext";
+import { TOUCH_QUERY, useArtifactReview } from "./ArtifactReviewContext";
 import type { ArtifactDraftView } from "./ArtifactReviewContext";
 import { ArtifactReviewSheet } from "./ArtifactReviewPanel";
 import { useArmed } from "./useArmed";
 import { useDismissable } from "./useArtifactDismiss";
+import { useCloseOnExternalLeave } from "./useCloseOnExternalLeave";
+import { draftViewSurface } from "./artifactDismissSurfaces";
 import { anchorAt } from "./ArtifactCommentBubble";
-import { draftDaysLeft, draftExpiresSoon } from "./artifactReviewDrafts";
+import { draftDaysLeft, draftExpiresSoon, draftReason } from "./artifactReviewDrafts";
 import { SelectionBox } from "./ArtifactSelectionComposer";
+import { DRAFT_LINE_END_BUTTON } from "./artifactCommentLineButton";
 
 /** A draft's text holds block Markdown (ArtifactCommentText): a div, never Text's p. */
 const DRAFT_BODY_ELEMENT = <div />;
@@ -60,26 +67,23 @@ const FIELD_SELECTOR = "input, textarea, select, [contenteditable]:not([contente
  * The header's comment-mode controls, by what the page shown can do (#proj-workspace:#323; the fixed sets of the
  * one-line head, M3):
  *
- * - A page with blocks to pick (an HTML page): the Comment split button. Its left half enters and leaves comment
- *   mode, pressed there and in C, drawn with the drafts bar's Pick Element icon (it says what it does: point at a
- *   thing on the page); its ▾ carries the comment count and holds Show All Comments (N), which opens the comment list
- *   in any state (co-design S8), then, where `onReportDisplay` (the reader may comment), Doesn't display well here
- *   (#proj-workspace:#243).
- * - A page with none (Markdown, a PDF, a file Raft draws: its text is selected to comment either way): one Comments
- *   button, the comment icon and the count, pressed while the list is open; it opens the list with its box focused,
- *   for a comment on the whole Artifact (useCommentWritesOnArtifact). Its Show All would be the same press, so there
- *   is no ▾; Doesn't display well here is ⋯'s (ArtifactSurfaceActions). While comment mode or C is on (from an HTML
- *   page of the same set) it is the split, so it can be left.
+ * - A page with blocks to pick (an HTML page): the Comment toggle, which enters and leaves comment mode, pressed there
+ *   and in C, drawn with the drafts bar's Pick Element icon (it says what it does: point at a thing on the page), then
+ *   the Comments toggle (CommentsToggle), which shows and hides the comment list in any state (co-design S8).
+ * - A page with none (Markdown, a PDF, a file Raft draws: its text is selected to comment either way): the Comments
+ *   toggle alone; pressed, it opens the list with its box focused, for a comment on the whole Artifact
+ *   (useCommentWritesOnArtifact). While comment mode or C is on (from an HTML page of the same set) the Comment
+ *   toggle is back beside it, so comment mode can be left.
+ *
+ * The list is shown and hidden only here, never from its own head: the toggle stays where it is, open or closed.
+ * Doesn't display well here is ⋯'s (ArtifactSurfaceActions), with the reader's own items.
  *
  * No drafts count and no Submit here (#proj-workspace:#148): the bar at the content's foot says how many drafts wait
  * and sends them (ArtifactReviewBar). Shown at every width: on a phone they are how comment mode is reached.
  * Drafts that didn't load say so here, with Retry (no count is better than a wrong one). A review posted brings focus
- * back to the Comment button (the panel that had it is gone). No how-to hint on touch (#proj-workspace:#250).
+ * back to the Comment toggle (the panel that had it is gone). No how-to hint on touch (#proj-workspace:#250).
  */
-export function ArtifactReviewHeaderActions({ onReportDisplay = null }: {
-  /** Doesn't display well here: opens the comment list's box with what it measured (useArtifactDisplayReport); null: not offered. */
-  onReportDisplay?: (() => void) | null;
-}) {
+export function ArtifactReviewHeaderActions() {
   const { formatMessage } = useIntl();
   const review = useArtifactReview();
   const toggleRef = useRef<HTMLButtonElement | null>(null);
@@ -104,49 +108,55 @@ export function ArtifactReviewHeaderActions({ onReportDisplay = null }: {
   return (
     <>
       {review.draftsFailed ? (
-        <Button variant="outline" size="md" className="shrink-0" onClick={review.reloadDrafts} data-testid="artifact-review-drafts-retry-header">
-          {formatMessage({ id: "artifacts.review.draftsLoadFailedRetry" })}
-        </Button>
+        <Tooltip content={formatMessage({ id: "artifacts.review.draftsNotLoaded" })}>
+          <Button variant="outline" size="md" className="shrink-0" onClick={review.reloadDrafts} data-testid="artifact-review-drafts-retry-header">
+            {formatMessage({ id: "artifacts.review.draftsLoadFailedRetry" })}
+          </Button>
+        </Tooltip>
       ) : null}
-      {write ? <CommentsWriteButton write={write} buttonRef={toggleRef} /> : (
-        <PanelSplitAction aria-label={formatMessage({ id: "artifacts.comments.title" })}>
-          <Tooltip content={label}>
-            <PanelSplitActionToggle
-              ref={toggleRef}
-              aria-label={label}
-              pressed={status !== "browsing"}
-              onPressedChange={toggle}
-              data-testid="artifact-review-toggle"
-            >
-              <SquareDashedMousePointer />
-            </PanelSplitActionToggle>
-          </Tooltip>
-          <CommentMenu onReportDisplay={onReportDisplay} />
-        </PanelSplitAction>
+      {write ? null : (
+        <Tooltip content={label}>
+          <PanelToggleAction
+            ref={toggleRef}
+            aria-label={label}
+            pressed={status !== "browsing"}
+            onPressedChange={toggle}
+            data-testid="artifact-review-toggle"
+          >
+            <SquareDashedMousePointer />
+          </PanelToggleAction>
+        </Tooltip>
       )}
+      <CommentsToggle write={write} buttonRef={write ? toggleRef : undefined} />
     </>
   );
 }
 
 /**
- * The one Comments button of a page with no block to pick (above): the comment icon and the count (none at 0), named
- * as the Comments toggle is ("Comments (3)"), pressed while the list is open. Pressed, it opens the list with its foot
- * box focused (`write`); pressed again, it closes the list.
+ * The header's one Comments toggle where comment mode is offered: the comment icon and the count (none at 0), named
+ * as the Comments toggle is elsewhere ("Comments (3)", "Comments" at 0), pressed while the list is open, in the same
+ * place open or closed. Pressed, it opens the list (`write`: with its foot box focused, on a page with no block to
+ * pick); pressed again, it hides it, the focus staying on it.
  */
-function CommentsWriteButton({ write, buttonRef }: { write: () => void; buttonRef: RefObject<HTMLButtonElement | null> }) {
+function CommentsToggle({ write, buttonRef }: { write: (() => void) | null; buttonRef?: RefObject<HTMLButtonElement | null> }) {
   const { formatMessage } = useIntl();
   const comments = useArtifactComments();
   const setPanelOpen = comments?.setPanelOpen;
   const open = comments?.panelOpen ?? false;
-  const count = comments ? commentCount(comments) : 0;
   const press = useCallback((pressed: boolean) => {
-    if (pressed) write();
-    else setPanelOpen?.(false);
+    if (!pressed) setPanelOpen?.(false);
+    else if (write) write();
+    else {
+      trackArtifactViewerAction("comments_open");
+      setPanelOpen?.(true);
+    }
   }, [write, setPanelOpen]);
+  if (!comments) return null;
+  const count = commentCount(comments);
   const label = count > 0 ? formatMessage({ id: "artifacts.comments.toggle" }, { count }) : formatMessage({ id: "artifacts.comments.title" });
   return (
     <Tooltip content={label}>
-      <PanelToggleAction ref={buttonRef} aria-label={label} pressed={open} onPressedChange={press} data-testid="artifact-review-write">
+      <PanelToggleAction ref={buttonRef} aria-label={label} pressed={open} onPressedChange={press} data-testid="artifact-review-comments">
         <CommentIcon />
         {count > 0 ? <CommentCountNumber count={count} /> : null}
       </PanelToggleAction>
@@ -155,71 +165,7 @@ function CommentsWriteButton({ write, buttonRef }: { write: () => void; buttonRe
 }
 
 /**
- * The Comment button's ▾, the menu part of its split action: Show All Comments (N), the comment list
- * (only posted comments; drafts are in C), then Doesn't display well here where `onReportDisplay`
- * (it posts a comment, so it sits with the comment actions, not in ⋯: xxchan, #proj-workspace:#243).
- * It carries the count itself (stdrc, xxchan, #proj-workspace:#119): the one comment control in the
- * header says how many there are, as the DS's gray number (Badge: a count nobody is called by is
- * plain Space Mono, `foreground-hint`, never the pink sticker), none at 0.
- */
-function CommentMenu({ onReportDisplay }: { onReportDisplay: (() => void) | null }) {
-  const { formatMessage } = useIntl();
-  const comments = useArtifactComments();
-  const setPanelOpen = comments?.setPanelOpen;
-  const showAll = useCallback(() => {
-    trackArtifactViewerAction("comments_open");
-    setPanelOpen?.(true);
-  }, [setPanelOpen]);
-  // Doesn't display well here hands focus to the comment list's box: closing, the menu doesn't take it back to the ▾.
-  const handsFocus = useRef(false);
-  const reportDisplay = useCallback(() => {
-    handsFocus.current = true;
-    onReportDisplay?.();
-  }, [onReportDisplay]);
-  const finalFocus = useCallback(() => {
-    const toTrigger = !handsFocus.current;
-    handsFocus.current = false;
-    return toTrigger;
-  }, []);
-  if (!comments) return null;
-  const count = commentCount(comments);
-  const label = count > 0 ? formatMessage({ id: "artifacts.comments.toggle" }, { count }) : formatMessage({ id: "artifacts.comments.title" });
-  return (
-    <DropdownMenu>
-      <Tooltip content={label}>
-        <DropdownMenuTrigger
-          render={(
-            <PanelSplitActionMenu
-              aria-label={label}
-              // The menu part is a chevron's width; with the number it takes the number's too.
-              className={count > 0 ? "w-auto gap-0.5 px-1 md:pointer-fine:w-auto" : undefined}
-              data-testid="artifact-review-comment-menu"
-            >
-              {count > 0 ? <CommentCountNumber count={count} /> : null}
-              <ChevronDown aria-hidden />
-            </PanelSplitActionMenu>
-          )}
-        />
-      </Tooltip>
-      <DropdownMenuContent side="bottom" align="end" finalFocus={finalFocus} aria-label={formatMessage({ id: "artifacts.comments.title" })}>
-        <DropdownMenuItem onClick={showAll} data-testid="artifact-review-show-all">
-          <CommentIcon />
-          {formatMessage({ id: "artifacts.comments.showAll" }, { count })}
-        </DropdownMenuItem>
-        {onReportDisplay ? (
-          <DropdownMenuItem onClick={reportDisplay} data-testid="artifact-review-display-report">
-            <MonitorSmartphone />
-            {formatMessage({ id: "artifacts.menu.displayReport" })}
-          </DropdownMenuItem>
-        ) : null}
-      </DropdownMenuContent>
-    </DropdownMenu>
-  );
-}
-
-/**
- * A comment count on a header control (the ▾ above, the Comments toggle where comment mode isn't
- * offered): the DS's gray number, Space Mono in `foreground-hint`, 99+ past 99. Hidden from
+ * A comment count on a header control (the Comments toggle, with comment mode or without): the DS's gray number, Space Mono in `foreground-hint`, 99+ past 99. Hidden from
  * assistive tech: the control's label says the count.
  */
 export function CommentCountNumber({ count }: { count: number }) {
@@ -249,7 +195,7 @@ export function CommentCountNumber({ count }: { count: number }) {
  * raft-ui has no floating toolbar: its parts (PanelToggleAction, Separator, Button) on the DS's
  * popover surface.
  */
-export function ArtifactReviewBar({ kind }: { kind: string }) {
+export function ArtifactReviewBar({ kind, hidden = false }: { kind: string; hidden?: boolean }) {
   const { formatMessage } = useIntl();
   const review = useArtifactReview();
   const comments = useArtifactComments();
@@ -268,13 +214,14 @@ export function ArtifactReviewBar({ kind }: { kind: string }) {
   const doRedo = useCallback(() => { void redo?.(); }, [redo]);
   const draftCount = review?.draftCount ?? 0;
   const commenting = review?.status === "commenting";
-  const offered = !!review?.draftsOffered && review.status !== "reviewing";
+  const offered = !hidden && !!review?.draftsOffered && review.status !== "reviewing";
   const shown = offered && (commenting || draftCount > 0);
   // ⌘Z / ⇧⌘Z (Ctrl+Z / Ctrl+Shift+Z, Ctrl+Y): never in a field, whose own undo it is.
   const keys = offered && (canUndo || canRedo) && !stepping;
   // Through the registry (fixed keys: the standard editing ones), heard wherever the focus is on the surface but
   // never in a field (registry textField "never"; a select or contenteditable too), whose own undo it is.
   // An element of any window (an object window's are another realm's).
+  const touch = useMediaQuery(TOUCH_QUERY);
   const notInField = (event: KeyboardEvent) => !(isElementNode(event.target) && event.target.closest(FIELD_SELECTOR));
   useShortcut("undo-draft", (event) => {
     if (!canUndo || !notInField(event)) return false;
@@ -288,7 +235,7 @@ export function ArtifactReviewBar({ kind }: { kind: string }) {
   const { submitting } = review;
   // One pink button at a time: a box being written in has the pink Send.
   const boxOpen = (review.selection?.writing ?? false) || (comments?.boxEngaged ?? false);
-  const html = kind === "html";
+  const html = kind === "html" && !touch;
   const undoLabel = formatMessage({ id: "artifacts.review.undo" });
   const redoLabel = formatMessage({ id: "artifacts.review.redo" });
   const undoable = draftCount > 0 || canUndo || canRedo;
@@ -357,6 +304,8 @@ function DiscardAllInPlace({ count, disabled }: { count: number; disabled: boole
     setFailed(false);
   }, []);
   const close = useCallback(() => change(false), [change]);
+  // No backdrop: a press in the Artifact's page cancels it, as a press anywhere else does.
+  useCloseOnExternalLeave(open, close);
   const discardAll = review?.discardAll;
   const confirm = useCallback(async () => {
     setBusy(true);
@@ -386,11 +335,11 @@ function DiscardAllInPlace({ count, disabled }: { count: number; disabled: boole
         </PopoverHeader>
         <PopoverBody className="flex flex-col gap-3">
           <Banner status="destructive" size="sm" role="note">
-            <BannerDescription>{formatMessage({ id: "artifacts.review.discardBody" })}</BannerDescription>
+            <BannerDescription>{helperText(formatMessage({ id: "artifacts.review.discardBody" }), { why: "consequence", about: "review drafts" })}</BannerDescription>
           </Banner>
           {failed ? (
             <Banner status="warning" size="sm" role="alert" data-testid="artifact-review-discard-failed">
-              <BannerDescription>{formatMessage({ id: "common.confirm.somethingWentWrong" })}</BannerDescription>
+              <BannerTitle>{formatMessage({ id: "common.confirm.somethingWentWrong" })}</BannerTitle>
             </Banner>
           ) : null}
           <div className="flex justify-end gap-2">
@@ -434,16 +383,19 @@ export function ArtifactReviewLayer({ viewer }: { viewer: () => HTMLElement | nu
  * beside a text or csv file's lines or rows (Raft's own marker, ArtifactShellComments): beside the
  * marker on a desktop (Popover), a bottom sheet on a phone. Opened by the page's word it is armed
  * for its first moments and takes no focus, as every view a frame's report opens (THREAT_MODEL §6);
- * by Raft's own marker it is neither, as a thread's card from those markers. It reads the draft
- * and offers Edit (drafts are changed where they are, #proj-workspace:#148); nothing
- * in it submits, and Delete is behind ⋯ and a confirmation (P107, co-design S2/S6), however it was
- * opened; once confirmed it goes as any draft's (useDeleteDraft), its toast's Undo included. Never C itself.
+ * by Raft's own marker it is neither, as a thread's card from those markers. It reads the draft and
+ * offers Edit and Send (#proj-workspace:#148, #421): Send posts only this author-written draft as a
+ * single comment (guarded by `useArmed` when `fromPage` is true, as a thread card's Resolve is),
+ * turning into its thread's card in place while keeping the other drafts; Delete stays behind ⋯ and
+ * a confirmation (P107, co-design S2/S6), however it was opened; once confirmed it goes as any
+ * draft's (useDeleteDraft), its toast's Undo included. Never C itself.
  */
 function DraftView({ view, phone }: { view: ArtifactDraftView; phone: boolean }) {
   const intl = useIntl();
   const { formatMessage } = intl;
   const review = useArtifactReview()!;
   const comments = useArtifactComments();
+  const reasonId = useId();
   const armed = useArmed(view.fromPage ? view.key : null);
   const anchor = useMemo(() => anchorAt(view.rect, view.liveAnchor), [view.rect, view.liveAnchor]);
   const [editing, setEditing] = useState(false);
@@ -457,27 +409,21 @@ function DraftView({ view, phone }: { view: ArtifactDraftView; phone: boolean })
   const initialFocus = askedIn === view.key ? moreButton : view.fromPage ? false : undefined;
   const [deleteDraft, deleteDialog] = useDeleteDraft({ askFirst: true, onAsked });
   const confirming = deleteDialog !== null;
-  const { closeDraftView, updateDraft, submitting } = review;
+  const { closeDraftView, updateDraft, sendDraft, submitting } = review;
   const draft = review.drafts?.find((d) => d.id === view.draftId) ?? null;
-  // On the dismissal layer (artifactDismissLayer): a press outside it in Raft closes it unless its
-  // Edit box holds typed words; Esc closes it (an Esc the edit box took leaves the view open); one
-  // card at a time. Opened by a marker in the page, the focus is handed back from the frame, so Esc
-  // is heard: with the focus still nowhere, Esc gives it back to the frame. A press in the page is
-  // not its to hear (the page could never close it that way). While the delete is being confirmed
-  // the dialog is the view (not open here: a press in it would be one outside this).
+  // On the dismissal layer (artifactDismissLayer): a press outside it in Raft, or on a desktop in
+  // the Artifact's page, closes it unless its Edit box holds typed words; Esc closes it (an Esc the
+  // edit box took leaves the view open); one card at a time; a press on its own marker in the page
+  // leaves it closed (`mark`), as a thread's card. Opened by a marker in the page, it takes no
+  // focus: the focus stays in the frame, and Esc there is the page's to report (artifactPageSignals).
+  // While the delete is being confirmed the dialog is the view (not open here: a press in it would
+  // be one outside this).
   const popup = useRef<HTMLDivElement | null>(null);
-  const leftFrame = useRef<HTMLIFrameElement | null>(null);
   const { change } = useDismissable(!confirming, {
-    card: true,
-    pressKeepsWords: phone,
-    handsFocusBack: !phone,
-    leftFrame,
+    surface: draftViewSurface(phone),
+    mark: view.draftId,
     element: () => popup.current,
-    close: (by) => {
-      closeDraftView();
-      const doc = popup.current?.ownerDocument ?? leftFrame.current?.ownerDocument ?? document;
-      if (by === "escape" && doc.activeElement === doc.body) leftFrame.current?.focus({ preventScroll: true });
-    },
+    close: closeDraftView,
   });
   const close = useCallback((open: boolean, details?: { reason?: string; event?: Event }) => {
     if (!confirming) change(open, details);
@@ -488,11 +434,29 @@ function DraftView({ view, phone }: { view: ArtifactDraftView; phone: boolean })
   // Drawn and focused within the press (flushSync), as Reply: iOS Safari opens the keyboard only for a focus made during
   // the tap itself, and an Edit is the person asking to type, on touch too.
   const startEditing = useCallback(() => flushSync(() => setEditing(true)), []);
-  const stopEditing = useCallback(() => setEditing(false), []);
+  // Saved or left, the box goes and its focus with it: back on Edit, where the person was (only
+  // focus that fell with the box, focusLost), so the view's Esc and Tab still work from the keyboard.
+  const editButton = useRef<HTMLButtonElement>(null);
+  const edited = useRef(false);
+  const stopEditing = useCallback(() => {
+    edited.current = true;
+    setEditing(false);
+  }, []);
+  useLayoutEffect(() => {
+    if (editing || !edited.current) return;
+    edited.current = false;
+    const button = editButton.current;
+    if (button && focusLost(null, button.ownerDocument)) button.focus({ preventScroll: true });
+  }, [editing]);
   const askDelete = useCallback(() => {
+    if (armed) return;
     if (draft) void deleteDraft(draft);
-  }, [draft, deleteDraft]);
+  }, [armed, draft, deleteDraft]);
   const draftId = view.draftId;
+  const sendThisDraft = useCallback(() => {
+    if (armed) return;
+    void sendDraft?.(draftId, { rect: view.rect, liveAnchor: view.liveAnchor ?? null, bubbleKey: null });
+  }, [armed, sendDraft, draftId, view.rect, view.liveAnchor]);
   const body = draft?.body;
   const batch = useMemo<ArtifactCommentBoxBatch>(() => ({
     label: formatMessage({ id: "artifacts.review.save" }),
@@ -505,13 +469,24 @@ function DraftView({ view, phone }: { view: ArtifactDraftView; phone: boolean })
   const target = draft?.target;
   const mode = useMemo(() => (target ? { kind: "new" as const, target, replyTo: null } : null), [target]);
   if (!draft || !mode) return null;
+  const excerpt = draftExcerpt(draft, intl, null);
+  const rejection = review.problem?.kind === "rejected" && review.problem.rejection.draftId === draft.id ? review.problem.rejection : null;
+  const reason = rejection ? draftReason(rejection, draft, intl) : null;
   const label = formatMessage({ id: "artifacts.review.draftViewLabel" });
   const moreLabel = formatMessage({ id: "artifacts.review.draftMore" });
   const place = draft.target.scope === "file" && draft.target.anchor
     ? <DraftPlace anchor={draft.target.anchor} />
     : draft.target.scope === "file" ? draft.target.path : formatMessage({ id: "artifacts.comments.groupArtifact" });
   const card = (
-    <CommentCard active className="border-dashed" data-testid="artifact-draft-view-card" data-draft-id={draft.id}>
+    <CommentCard
+      active
+      aria-invalid={rejection !== null || undefined}
+      aria-describedby={reason ? reasonId : undefined}
+      className={rejection ? "border-danger" : "border-dashed"}
+      data-testid="artifact-draft-view-card"
+      data-draft-id={draft.id}
+      data-rejected={rejection?.code ?? undefined}
+    >
       <CommentCardMeta>
         {/* Said in words, beside the dashed edge: this one isn't posted yet. DS Badge's hairline tag. */}
         <Badge appearance="outline" className="shrink-0" data-testid="artifact-draft-view-tag">
@@ -522,13 +497,13 @@ function DraftView({ view, phone }: { view: ArtifactDraftView; phone: boolean })
           <DropdownMenu>
             <DropdownMenuTrigger
               render={(
-                <Button ref={moreButton} variant="ghost" size="icon-md" className="ms-auto" aria-label={moreLabel} disabled={submitting} data-testid="artifact-draft-view-more">
+                <Button ref={moreButton} variant="ghost" size="icon-sm" className={DRAFT_LINE_END_BUTTON} aria-label={moreLabel} disabled={submitting} data-testid="artifact-draft-view-more">
                   <EllipsisVertical />
                 </Button>
               )}
             />
             <DropdownMenuContent side="bottom" align="end" aria-label={moreLabel}>
-              <DropdownMenuItem onClick={askDelete} data-testid="artifact-draft-view-delete">
+              <DropdownMenuItem onClick={askDelete} aria-label={formatMessage({ id: "artifacts.review.deleteDraftNamed" }, { excerpt })} data-testid="artifact-draft-view-delete">
                 <Trash2 />
                 {formatMessage({ id: "artifacts.review.delete" })}
               </DropdownMenuItem>
@@ -546,6 +521,9 @@ function DraftView({ view, phone }: { view: ArtifactDraftView; phone: boolean })
             <ArtifactCommentText body={draft.body} viewer={comments?.viewer ?? null} />
           </Text.Sans>
           <ArtifactCommentGallery artifactId={comments?.data.card.id ?? null} images={draft.images} />
+          {reason ? (
+            <Text.Sans id={reasonId} role="alert" size="small" variant="danger" data-testid="artifact-draft-view-reason">{reason}</Text.Sans>
+          ) : null}
           {/* From day 25 it says when it goes, as C did: there is no list of drafts to read it in. */}
           {draftExpiresSoon(draft) ? (
             <Text.Sans size="small" variant="warning" data-testid="artifact-draft-view-expires">
@@ -553,9 +531,12 @@ function DraftView({ view, phone }: { view: ArtifactDraftView; phone: boolean })
             </Text.Sans>
           ) : null}
           <div className="flex flex-wrap gap-1">
-            <Button variant="ghost" size="md" onClick={startEditing} disabled={submitting} data-testid="artifact-draft-view-edit">
-              <Pencil />
+            <Button ref={editButton} variant="ghost" size="md" onClick={startEditing} disabled={submitting} aria-label={formatMessage({ id: "artifacts.review.editDraftNamed" }, { excerpt })} data-testid="artifact-draft-view-edit">
+              <Pencil data-icon="inline-start" />
               {formatMessage({ id: "artifacts.review.edit" })}
+            </Button>
+            <Button variant="outline" size="md" onClick={sendThisDraft} disabled={submitting} aria-label={formatMessage({ id: "artifacts.review.sendDraftNamed" }, { excerpt })} data-testid="artifact-draft-view-send">
+              {formatMessage({ id: "artifacts.comments.send" })}
             </Button>
           </div>
         </>

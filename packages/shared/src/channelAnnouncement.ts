@@ -27,6 +27,16 @@ export type ChannelAnnouncement = {
 };
 
 /**
+ * Why a channel can't have an announcement now, beside its `announcement`
+ * (null) as `announcementUnavailable`: `joint_server_off`, a joint a server
+ * sharing which has announcements (or the announcement's app) off, so its one
+ * shared announcement is nobody's and setting one is refused. Absent when it
+ * can have one, and from an older server; a client offers no pin while set.
+ */
+export const CHANNEL_ANNOUNCEMENT_UNAVAILABLE_JOINT_SERVER_OFF = "joint_server_off";
+export type ChannelAnnouncementUnavailableReason = typeof CHANNEL_ANNOUNCEMENT_UNAVAILABLE_JOINT_SERVER_OFF;
+
+/**
  * The announcement as a person's web channel payload carries it: who pushed
  * its current version and that version's note, whether this person has seen
  * that version (the Artifact's own read state: opening its current version
@@ -81,8 +91,9 @@ export function channelAnnouncementChangeKind(before: string | null, after: stri
  * channel's other event lines name an actor (`@handle`), the Artifact's title
  * when it could be read.
  */
-export function channelAnnouncementChangeText(change: ChannelAnnouncementChangeKind, who: string, title: string | null): string {
-  return title === null ? `${who} ${change} the channel announcement.` : `${who} ${change} the channel announcement: ${title}`;
+export function channelAnnouncementChangeText(change: ChannelAnnouncementChangeKind, who: string, title: string | null, conversationType?: string): string {
+  const subject = conversationType === "dm" ? "the announcement" : "the channel announcement";
+  return title === null ? `${who} ${change} ${subject}.` : `${who} ${change} ${subject}: ${title}`;
 }
 
 /** The notice from a system message's `actionMetadata`; null for anything else. */
@@ -111,9 +122,18 @@ export const channelAnnouncementSchema = lazySchema("channelAnnouncementSchema",
   updatedAt: z.string(),
 }).passthrough());
 
-/** Channel types that may have an announcement: public, private and joint channels (never a DM, thread or task). */
+/** Conversation types that may have an announcement: public, private and joint channels, and DMs (never a thread or task). */
 export function channelTypeSupportsAnnouncement(type: string | null | undefined): boolean {
-  return type === "channel" || type === "private" || type === "joint";
+  return type === "channel" || type === "private" || type === "joint" || type === "dm";
+}
+
+/** `dm:@peer` (`~agent` / `~human` included), normalized; null for a thread (`dm:@peer:<id>`), task (`dm:@peer:#n`) or non-DM target. */
+export function parseDmAnnouncementTarget(target: string): string | null {
+  const trimmed = target.trim();
+  if (!/^dm:@/iu.test(trimmed)) return null;
+  const peer = trimmed.slice(4);
+  if (!peer || peer.includes(":") || /\s/u.test(peer)) return null;
+  return `dm:@${peer}`;
 }
 
 /**
@@ -136,7 +156,39 @@ export const CHANNEL_ANNOUNCEMENT_REF_INVALID = "The announcement must be an Art
  * step. A pulled folder pushed again with --target is refused
  * (ARTIFACT_DIR_CONFLICT), so the step names a copy.
  */
-export function channelAnnouncementPushForbiddenText(channel: string, style: "cli" | "tool" = "cli"): { message: string; nextAction: string } {
+export function channelAnnouncementPushForbiddenText(
+  channel: string,
+  style: "cli" | "tool" = "cli",
+  reason?: string,
+): { message: string; nextAction: string } {
+  if (/^dm:/iu.test(channel)) {
+    if (reason === "archived") {
+      return {
+        message: `${channel} is archived, so its pinned content can't be changed. Nothing was pushed.`,
+        nextAction: "Tell whoever asked that this DM is archived, or copy the folder and push the copy as a new artifact into an active conversation.",
+      };
+    }
+    if (reason === "peer_not_member") {
+      return {
+        message: `The other person in ${channel} is no longer a member of this server, so its pinned content can't be changed. Nothing was pushed.`,
+        nextAction: "Tell whoever asked that the other person is no longer in this server, or copy the folder and push the copy as a new artifact into an active conversation.",
+      };
+    }
+    if (reason === "read_only") {
+      return {
+        message: `${channel} is read-only on your current plan, so its pinned content can't be changed. Nothing was pushed.`,
+        nextAction: style === "cli"
+          ? "Tell whoever asked that this DM is read-only on your current plan, or copy the folder and push the copy as a new artifact into an active conversation."
+          : "Tell whoever asked that this DM is read-only on your current plan, or push your change as a new artifact homed in an active conversation.",
+      };
+    }
+    return {
+      message: `You can't send messages in ${channel}, so its pinned content can't be changed. Nothing was pushed.`,
+      nextAction: style === "cli"
+        ? "Tell whoever asked that you can't send messages in this DM, or copy the folder and push the copy as a new artifact into a conversation you can post in."
+        : "Tell whoever asked that you can't send messages in this DM, or push your change as a new artifact homed in a conversation you can post in.",
+    };
+  }
   return {
     message: `This artifact is the announcement of ${channel}, so only its owner (one of its channel admins) or a server owner or admin can push a new version. Nothing was pushed.`,
     nextAction: style === "cli"
@@ -177,7 +229,19 @@ export function channelAnnouncementElsewhereChangeForbiddenText(): { message: st
  * A person's change refused for the same reason (the web's rename of the
  * announcement Artifact; CHANNEL_ANNOUNCEMENT_PUSH_FORBIDDEN).
  */
-export function channelAnnouncementChangeForbiddenText(channel: string): { message: string; nextAction: string } {
+export function channelAnnouncementChangeForbiddenText(channel: string, reason?: string): { message: string; nextAction?: string } {
+  if (/^dm:/iu.test(channel)) {
+    if (reason === "archived") {
+      return { message: "This DM is archived, so its pinned content can't be changed. Nothing was changed." };
+    }
+    if (reason === "peer_not_member") {
+      return { message: "The other person in this DM is no longer a member of this server, so its pinned content can't be changed. Nothing was changed." };
+    }
+    if (reason === "read_only") {
+      return { message: "This DM is read-only on your current plan, so its pinned content can't be changed. Nothing was changed." };
+    }
+    return { message: "You can't send messages in this DM, so its pinned content can't be changed. Nothing was changed." };
+  }
   return {
     message: `This artifact is the announcement of ${channel}, so only its channel admins or a server owner or admin can change it. Nothing was changed.`,
     nextAction: "Ask a channel admin.",

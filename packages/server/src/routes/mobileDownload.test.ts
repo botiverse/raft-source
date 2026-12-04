@@ -199,7 +199,7 @@ test("route: an empty channel is 404, not 502", async () => {
   const result = await callRoute("?platform=android", {}, () =>
     jsonResponse(404, { error: "no active release", code: "no_active_release" }));
   assert.equal(result.status, 404);
-  assert.deepEqual(result.body, { error: "No build available yet", code: "no_active_release" });
+  assert.deepEqual(result.body, { error: "No build available yet", code: "no_active_release", errorCode: "no_active_release" });
 });
 
 test("route: a misconfigured slug is 502, so it cannot hide as an empty channel", async () => {
@@ -330,7 +330,7 @@ test("mount: the entry point is reachable without a session", async ({ app }) =>
     });
     // 404 from OUR handler (a legal empty channel), not 401/403 from a guard.
     assert.equal(response.status, 404);
-    assert.deepEqual(await response.json(), { error: "No build available yet", code: "no_active_release" });
+    assert.deepEqual(await response.json(), { error: "No build available yet", code: "no_active_release", errorCode: "no_active_release" });
   } finally {
     globalThis.fetch = originalFetch;
     await app.close();

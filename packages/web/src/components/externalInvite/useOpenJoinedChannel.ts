@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef } from "react";
 import { useNavigate } from "react-router-dom";
+import { enterOrActivateServer } from "../../host/serverViews";
 import { useServerStore } from "../../store/serverStore";
 
 /**
@@ -21,12 +22,20 @@ export function useOpenJoinedChannel(): (serverId: string, channelId: string) =>
   return useCallback(async (serverId: string, channelId: string) => {
     await loadServers({ fresh: true });
     if (!mountedRef.current) return;
-    const joined = useServerStore.getState().servers.find((server) => server.id === serverId);
+    const state = useServerStore.getState();
+    const joined = state.servers.find((server) => server.id === serverId);
     if (!joined) {
       window.location.assign("/");
       return;
     }
-    setCurrent(joined);
-    navigate(`/s/${joined.slug}/channel/${encodeURIComponent(channelId)}`, { replace: true });
+    enterOrActivateServer({
+      server: joined,
+      servers: state.servers,
+      current: state.current,
+      route: `/s/${joined.slug}/channel/${encodeURIComponent(channelId)}`,
+      replace: true,
+      onEnterInPlace: () => setCurrent(joined),
+      navigate,
+    });
   }, [loadServers, setCurrent, navigate]);
 }

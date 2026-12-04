@@ -1,6 +1,5 @@
 import { fixturePasswordHash } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 /**
  * Task v2 coverage gaps — who may see, write and hear a task conversation
  * (coverage matrix C2, M4, M6, C9 / M5, K3, M7). A task conversation follows
@@ -158,7 +157,6 @@ async function setup(slug: string, type: "channel" | "private") {
   const agentC = await createAgent(server.id, `${slug}-c-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
   const outsider = await createAgent(server.id, `${slug}-x-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
   for (const agent of [agentA, agentB, agentC]) await addAgent(channel.id, agent.id);
-  await enableTaskV2ConversationsForServer(server.id);
   return {
     owner, server, channel, agentA, agentB, agentC, outsider,
     keyA: await agentKey(agentA.id),
@@ -406,7 +404,6 @@ test("K3 search: a private channel's task conversation is not found by a non-mem
   await getDb().insert(serverMembers).values({ serverId: server.id, userId: outsider.id, role: "member" });
   const privateChannel = await createChannel(server.id, `search-priv-${randomUUID().slice(0, 6)}`, undefined, "private");
   await addHuman(privateChannel.id, owner.id);
-  await enableTaskV2ConversationsForServer(server.id);
   const { tasks: [task] } = await taskService.createTasks(privateChannel.id, "user", owner.id, [{ title: "secret plans" }], { initiatingServerId: server.id });
   const ensured = await ensureTaskConversation(task!.id, { initiatingServerId: server.id, createdByUserId: owner.id });
   assert.ok(ensured?.created);
@@ -426,7 +423,6 @@ test("M7 a deleted channel: its open task closes and its task conversation leave
   const server = await createServer("Deleted channel", `deleted-channel-${randomUUID()}`, owner.id);
   const channel = await createChannel(server.id, `deleted-${randomUUID().slice(0, 6)}`);
   await addHuman(channel.id, owner.id);
-  await enableTaskV2ConversationsForServer(server.id);
   installRecordingOrchestrator(app.app);
   const { tasks: [task] } = await taskService.createTasks(channel.id, "user", owner.id, [{ title: "goes with the channel" }]);
   const ownerToken = await login(app.baseUrl, owner.email);

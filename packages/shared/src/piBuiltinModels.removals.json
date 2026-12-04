@@ -42,9 +42,8 @@
     },
     {
       "id": "openrouter/inclusionai/ling-3.0-flash-sante:free",
-      "disposition": "replaced-by",
-      "replacement": "openrouter/inclusionai/ling-3.0-flash-sante",
-      "note": "Dropped from Pi's openrouter catalog in @earendil-works/pi-ai 1.2.0 (bump 1.1.0 -> 1.2.0). No in-repo consumer pins this id (git grep over packages/ and apps/: only the generated catalog). The free-tier VARIANT went away at the same time the paid base id was added, so the model graduated from ':free' to the base id on the same provider (openrouter). Label changes from '...Sante (free)' to '...Sante', hence labelChangeAcknowledged: same model without the free tier, not a different model wearing the same name. Same shape as the deepseek-v4-flash-0731:free removal above.",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's openrouter catalog in @earendil-works/pi-ai 1.2.0 (bump 1.1.0 -> 1.2.0). No in-repo consumer pins this id (git grep over packages/ and apps/: only the generated catalog). The free-tier VARIANT went away at the same time the paid base id was added, so the model graduated from ':free' to the base id on the same provider (openrouter). Label changes from '...Sante (free)' to '...Sante', hence labelChangeAcknowledged: same model without the free tier, not a different model wearing the same name. CORRECTION (pi 1.6.0 bump, 2026-11-21): the base id this entry named as its successor was itself removed by a later Pi bump and is recorded above as `no-replacement`, so the successor resolved to an id no catalog entry offers. Recorded as `no-replacement` here so the table holds no dead fallback; the model left openrouter entirely. `piBuiltinModelSuccessor` is now covered by a test that requires every `replaced-by` target to be a current preset.",
       "labelChangeAcknowledged": true
     },
     {
@@ -234,9 +233,8 @@
     },
     {
       "id": "openrouter/mistralai/mistral-medium-3.1:batch",
-      "disposition": "replaced-by",
-      "replacement": "openrouter/mistralai/mistral-medium-3.1",
-      "note": "Dropped from the Built-in catalog in @earendil-works/pi-ai 1.5.0 (bump 1.4.0 -> 1.5.0, which moved the built-in catalog to models.dev v2). No in-repo consumer pins this id (git grep over packages/ and apps/: only the generated catalog, and the matches inside node_modules are the SDK's own data). This is the batch-tier VARIANT: the base id stays on the same provider, so the model is still offered and only the variant (and its label suffix) is gone.",
+      "disposition": "no-replacement",
+      "note": "Dropped from the Built-in catalog in @earendil-works/pi-ai 1.5.0 (bump 1.4.0 -> 1.5.0, which moved the built-in catalog to models.dev v2). No in-repo consumer pins this id (git grep over packages/ and apps/: only the generated catalog, and the matches inside node_modules are the SDK's own data). This was the batch-tier VARIANT of `mistral-medium-3.1`, so the base id on the same provider stood as its successor. CORRECTION (pi 1.6.1 bump, 2026-11-25): that base id `openrouter/mistralai/mistral-medium-3.1` was itself removed by this bump and is recorded below as `successor-not-substitutable` (openrouter keeps only `mistral-medium-3-5`), so the successor this entry named is a dead id. Recorded as `no-replacement` so the table holds no dead fallback -- the correction shape the `ling-3.0-flash-sante:free` entry already carries.",
       "labelChangeAcknowledged": true
     },
     {
@@ -375,6 +373,510 @@
       "disposition": "replaced-by",
       "replacement": "openrouter/thinkingmachines/inkling-small",
       "note": "Dropped from the Built-in catalog in @earendil-works/pi-ai 1.5.1 (bump 1.5.0 -> 1.5.1). No in-repo consumer pins this id (git grep over packages/ and apps/: only the generated catalog; matches inside node_modules are the SDK's own data). This is the free-tier VARIANT; the base id stays on the same provider, so the model is still offered and only the variant (and its label suffix) is gone.",
+      "labelChangeAcknowledged": true
+    },
+    {
+      "id": "opencode/glm-5.3-flash-free",
+      "disposition": "replaced-by",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). The `-free` tier variant of glm-5.3-flash is gone; the base id `opencode/glm-5.3-flash` is still offered on the same provider, so the model itself is available and only the free tier was withdrawn. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture.",
+      "replacement": "opencode/glm-5.3-flash",
+      "labelChangeAcknowledged": true
+    },
+    {
+      "id": "openrouter/thinkingmachines/inkling-2-small:free",
+      "disposition": "replaced-by",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). The `:free` variant is gone while `openrouter/thinkingmachines/inkling-2-small` remains on the same provider. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture.",
+      "replacement": "openrouter/thinkingmachines/inkling-2-small",
+      "labelChangeAcknowledged": true
+    },
+    {
+      "id": "opencode/glm-5",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). A newer model of the same family sits where it did (opencode/glm-5.3), but it is a different model rather than a renamed copy of this one, so a saved agent is not switched to it automatically. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "opencode/glm-5.1",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). A newer model of the same family sits where it did (opencode/glm-5.3), but it is a different model rather than a renamed copy of this one, so a saved agent is not switched to it automatically. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "opencode/glm-5.2",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). A newer model of the same family sits where it did (opencode/glm-5.3), but it is a different model rather than a renamed copy of this one, so a saved agent is not switched to it automatically. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "opencode-go/glm-5.2",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). A newer model of the same family sits where it did (opencode-go/glm-5.3), but it is a different model rather than a renamed copy of this one, so a saved agent is not switched to it automatically. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "opencode/gemini-3-flash",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). A newer model of the same family sits where it did (opencode/gemini-3.5-flash), but it is a different model rather than a renamed copy of this one, so a saved agent is not switched to it automatically. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "openrouter/stepfun/step-3.5-flash",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). A newer model of the same family sits where it did (openrouter/stepfun/step-3.7-flash), but it is a different model rather than a renamed copy of this one, so a saved agent is not switched to it automatically. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "openrouter/bytedance-seed/seed-1.6",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). A newer model of the same family sits where it did (openrouter/bytedance-seed/seed-2-1-turbo), but it is a different model rather than a renamed copy of this one, so a saved agent is not switched to it automatically. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "openrouter/bytedance-seed/seed-1.6-flash",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). A newer model of the same family sits where it did (openrouter/bytedance-seed/seed-2-1-turbo), but it is a different model rather than a renamed copy of this one, so a saved agent is not switched to it automatically. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "openrouter/bytedance-seed/seed-2.0-code",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). A newer model of the same family sits where it did (openrouter/bytedance-seed/seed-2-1-turbo), but it is a different model rather than a renamed copy of this one, so a saved agent is not switched to it automatically. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "vercel-ai-gateway/bytedance/seed-1.6",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). A newer model of the same family sits where it did (vercel-ai-gateway/bytedance/seed-2.1-turbo), but it is a different model rather than a renamed copy of this one, so a saved agent is not switched to it automatically. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "vercel-ai-gateway/bytedance/seed-1.8",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). A newer model of the same family sits where it did (vercel-ai-gateway/bytedance/seed-2.1-turbo), but it is a different model rather than a renamed copy of this one, so a saved agent is not switched to it automatically. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "vercel-ai-gateway/inception/mercury-2",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). A newer model of the same family sits where it did (vercel-ai-gateway/inception/mercury-3), but it is a different model rather than a renamed copy of this one, so a saved agent is not switched to it automatically. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "vercel-ai-gateway/inception/mercury-2.5",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). A newer model of the same family sits where it did (vercel-ai-gateway/inception/mercury-3), but it is a different model rather than a renamed copy of this one, so a saved agent is not switched to it automatically. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "vercel-ai-gateway/minimax/minimax-m2",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). A newer model of the same family sits where it did (vercel-ai-gateway/minimax/minimax-m2.5), but it is a different model rather than a renamed copy of this one, so a saved agent is not switched to it automatically. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "vercel-ai-gateway/minimax/minimax-m2.1-lightning",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). A newer model of the same family sits where it did (vercel-ai-gateway/minimax/minimax-m2.1), but it is a different model rather than a renamed copy of this one, so a saved agent is not switched to it automatically. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "vercel-ai-gateway/minimax/minimax-m2.5-highspeed",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). A newer model of the same family sits where it did (vercel-ai-gateway/minimax/minimax-m2.5), but it is a different model rather than a renamed copy of this one, so a saved agent is not switched to it automatically. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "vercel-ai-gateway/minimax/minimax-m2.7-highspeed",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). A newer model of the same family sits where it did (vercel-ai-gateway/minimax/minimax-m2.7), but it is a different model rather than a renamed copy of this one, so a saved agent is not switched to it automatically. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "vercel-ai-gateway/nvidia/nemotron-3-nano-30b-a3b",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). A newer model of the same family sits where it did (vercel-ai-gateway/nvidia/nemotron-3.5-lightning), but it is a different model rather than a renamed copy of this one, so a saved agent is not switched to it automatically. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "nvidia/nvidia/llama-3.1-nemotron-ultra-253b-v1",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). A newer model of the same family sits where it did (nvidia/nvidia/nemotron-3-ultra-550b-a55b), but it is a different model rather than a renamed copy of this one, so a saved agent is not switched to it automatically. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "qwen-token-plan/deepseek-v3.2",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). A newer model of the same family sits where it did (qwen-token-plan/deepseek-v4.1-flash), but it is a different model rather than a renamed copy of this one, so a saved agent is not switched to it automatically. The plan dropped this undated DeepSeek id while keeping the dated `deepseek-v4-flash-0731` and adding `deepseek-v4.1-flash` / `deepseek-v4.1-flash-1017`; which one succeeds it is a version-and-behaviour question for the owner, so no agent is moved automatically. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "qwen-token-plan-cn/deepseek-v3.2",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). A newer model of the same family sits where it did (qwen-token-plan-cn/deepseek-v4.1-flash), but it is a different model rather than a renamed copy of this one, so a saved agent is not switched to it automatically. The plan dropped this undated DeepSeek id while keeping the dated `deepseek-v4-flash-0731` and adding `deepseek-v4.1-flash` / `deepseek-v4.1-flash-1017`; which one succeeds it is a version-and-behaviour question for the owner, so no agent is moved automatically. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "qwen-token-plan/deepseek-v4-flash",
+      "disposition": "replaced-by",
+      "note": "Dropped from Pi's qwen-token-plan catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). This is the UNDATED alias of the V4 Flash snapshot the provider still offers: qwen-token-plan/deepseek-v4-flash-0731 is in the 1.6.0 catalog with the same name plus its date, the same 1,000,000-token context window, the same 384,000 max output and the same (zero) listed cost. Agents saved on the alias therefore start on the dated snapshot rather than failing every start, which is what builtInModelSuccessor exists for (packages/daemon/src/drivers/pi.ts:2405). The newer V4.1 generation (deepseek-v4.1-flash) is a different model and is NOT used as the fallback. No in-repo consumer pins the alias: the only other occurrences are the generated catalog and the regenerated runtime-form fixture.",
+      "replacement": "qwen-token-plan/deepseek-v4-flash-0731"
+    },
+    {
+      "id": "qwen-token-plan-cn/deepseek-v4-flash",
+      "disposition": "replaced-by",
+      "note": "Dropped from Pi's qwen-token-plan catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). This is the UNDATED alias of the V4 Flash snapshot the provider still offers: qwen-token-plan-cn/deepseek-v4-flash-0731 is in the 1.6.0 catalog with the same name plus its date, the same 1,000,000-token context window, the same 384,000 max output and the same (zero) listed cost. Agents saved on the alias therefore start on the dated snapshot rather than failing every start, which is what builtInModelSuccessor exists for (packages/daemon/src/drivers/pi.ts:2405). The newer V4.1 generation (deepseek-v4.1-flash) is a different model and is NOT used as the fallback. No in-repo consumer pins the alias: the only other occurrences are the generated catalog and the regenerated runtime-form fixture.",
+      "replacement": "qwen-token-plan-cn/deepseek-v4-flash-0731"
+    },
+    {
+      "id": "nvidia/deepseek-ai/deepseek-v4.1-flash",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). NVIDIA's catalog no longer carries any DeepSeek model. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "nvidia/google/diffusiongemma-26b-a4b-it",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). The diffusiongemma entry is gone from NVIDIA's catalog. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "nvidia/meta/llama-3.2-90b-vision-instruct",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). NVIDIA's catalog no longer carries the Llama 3.2 vision models. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "nvidia/mistralai/mistral-7b-instruct-v0.3",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). NVIDIA's catalog no longer carries Mistral. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "nvidia/moonshotai/kimi-k2.6",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). NVIDIA's catalog no longer carries Kimi. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "nvidia/nvidia/llama-3.1-nemotron-70b-instruct",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). The Llama-3.1-based Nemotron instruct models left NVIDIA's catalog; the Nemotron 3.5 line is a different family. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "nvidia/openai/gpt-oss-20b",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). NVIDIA's catalog no longer carries gpt-oss. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "opencode/gemini-3.1-pro",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). No Gemini `-pro` id remains on opencode; the Gemini 4 tiers there are named differently (argon/neon/hydrogen), so nothing is a drop-in. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "opencode/inkling-2-small-free",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). opencode's catalog carries no Inkling model at all. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "opencode/minimax-m3.1-flash-free",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). opencode carries minimax-m2.5/m2.7/m3; there is no m3.1-flash there. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "openrouter/cohere/north-mini-code:free",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). Cohere's North models left openrouter's catalog (only Command models remain). No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "openrouter/liquid/lfm-2.5-2.6b",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). The 2.6B Liquid model is gone from openrouter; the remaining Liquid ids (lfm-3-1.7b, lfm-2.5-24b-a2b) are different sizes. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "openrouter/liquid/lfm-2.5-2.6b:free",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). Both the model and its free tier are gone from openrouter. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "openrouter/qwen/qwen-2.5-7b-instruct",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). The 7B Qwen 2.5 instruct model is gone; the 72B of the same generation is a far larger model, not a substitute. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "openrouter/qwen/qwen3-vl-30b-a3b-thinking",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). No Qwen3-VL 30B thinking id remains on openrouter. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "openrouter/x-ai/grok-build-0.1",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). grok-build is gone from both openrouter and vercel-ai-gateway; the catalog keeps only the grok-4.x models. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "openrouter/xingchen-agi/xing4.0-29b-a4b:free",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). The xingchen-agi vendor left openrouter's catalog. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "vercel-ai-gateway/alibaba/qwen-3-235b",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). Alibaba's Qwen 3 235B is gone from the gateway; the current ids there are the qwen3.5/3.7/3.8 line, different models. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "vercel-ai-gateway/alibaba/qwen3-coder",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). The gateway carries no qwen3-coder id any more. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "vercel-ai-gateway/alibaba/qwen3-next-80b-a3b-thinking",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). The qwen3-next id is gone from the gateway. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "vercel-ai-gateway/inception/mercury-coder-small",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). The coder-small variant is gone; mercury-3 is a different model, recorded with the other Mercury removals as non-substitutable. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "vercel-ai-gateway/poolside/laguna-s-2.1",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). The `-s` Laguna size is gone from the gateway (only nvidia's laguna-xs-2.1 remains, on another provider). No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "vercel-ai-gateway/spacexai/grok-build-0.1",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.0 (pi 1.5.2 -> 1.6.0, 2026-11-21). grok-build is gone from the gateway's spacexai catalog. No in-repo consumer pins the id: the only other occurrences are the generated catalog and the regenerated runtime-form fixture."
+    },
+    {
+      "id": "fireworks/accounts/fireworks/routers/kimi-k3-spot",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). A newer model of the same family sits where it did (fireworks/accounts/fireworks/models/kimi-k3), but it is a different model rather than a renamed copy of this one, so a consumer pinned to this exact id cannot be swapped automatically."
+    },
+    {
+      "id": "google/gemini-2.5-computer-use-preview-10-2025",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). The family left the catalog rather than being superseded by an in-catalog id on the same provider."
+    },
+    {
+      "id": "google/gemini-3.1-flash-lite-preview",
+      "disposition": "replaced-by",
+      "replacement": "google/gemini-3.1-flash-lite",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). This is the PREVIEW ALIAS of a model the provider still offers: in 1.6.0 both ids were in the catalog with identical values -- display name differing only by the 'Preview' suffix, contextWindow 1,048,576, maxTokens 65,536, cost 0.25/1.5, and the same seven thinking levels -- and 1.6.1 dropped only the -preview id, leaving the GA id unchanged. Same shape as the qwen-token-plan/deepseek-v4-flash -> deepseek-v4-flash-0731 alias removal recorded earlier. The label loses 'Preview', hence labelChangeAcknowledged. Recorded so the stored agent on this id keeps starting: production 2026-11-26 was 1 active `builtin` agent, and builtInModelSuccessor is the one path that rescues a Built-in start.",
+      "labelChangeAcknowledged": true
+    },
+    {
+      "id": "groq/llama-3.1-8b-instant",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). The family left the catalog rather than being superseded by an in-catalog id on the same provider."
+    },
+    {
+      "id": "groq/llama-3.3-70b-versatile",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). The family left the catalog rather than being superseded by an in-catalog id on the same provider."
+    },
+    {
+      "id": "groq/qwen/qwen3.6-27b",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). A newer model of the same family sits where it did (groq/qwen/qwen3.8-27b), but it is a different model rather than a renamed copy of this one, so a consumer pinned to this exact id cannot be swapped automatically."
+    },
+    {
+      "id": "mistral/devstral-2512",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). The family left the catalog rather than being superseded by an in-catalog id on the same provider."
+    },
+    {
+      "id": "mistral/devstral-latest",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). The family left the catalog rather than being superseded by an in-catalog id on the same provider."
+    },
+    {
+      "id": "mistral/devstral-medium-latest",
+      "disposition": "replaced-by",
+      "replacement": "mistral/mistral-medium-latest",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). Upstream itself substituted this id: the pi provider default moved from devstral-medium-latest to mistral-medium-latest because Mistral retired Devstral, so an agent stored on the old default would otherwise fail every Built-in start with ModelConfigError. Label changes accordingly.",
+      "labelChangeAcknowledged": true
+    },
+    {
+      "id": "mistral/labs-devstral-small-2512",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). The family left the catalog rather than being superseded by an in-catalog id on the same provider."
+    },
+    {
+      "id": "mistral/labs-leanstral-1-5-1",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). The family left the catalog rather than being superseded by an in-catalog id on the same provider."
+    },
+    {
+      "id": "mistral/mistral-large-4-0-8",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). A newer model of the same family sits where it did (mistral/mistral-large-4), but it is a different model rather than a renamed copy of this one, so a consumer pinned to this exact id cannot be swapped automatically."
+    },
+    {
+      "id": "mistral/mistral-medium-2505",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). A newer model of the same family sits where it did (mistral/mistral-medium-latest), but it is a different model rather than a renamed copy of this one, so a consumer pinned to this exact id cannot be swapped automatically."
+    },
+    {
+      "id": "mistral/mistral-medium-2508",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). A newer model of the same family sits where it did (mistral/mistral-medium-latest), but it is a different model rather than a renamed copy of this one, so a consumer pinned to this exact id cannot be swapped automatically."
+    },
+    {
+      "id": "mistral/mistral-medium-3.5",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). A newer model of the same family sits where it did (mistral/mistral-medium-latest), but it is a different model rather than a renamed copy of this one, so a consumer pinned to this exact id cannot be swapped automatically."
+    },
+    {
+      "id": "mistral/mistral-small-2506",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). A newer model of the same family sits where it did (mistral/mistral-small-latest), but it is a different model rather than a renamed copy of this one, so a consumer pinned to this exact id cannot be swapped automatically."
+    },
+    {
+      "id": "mistral/open-mistral-nemo",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). The family left the catalog rather than being superseded by an in-catalog id on the same provider."
+    },
+    {
+      "id": "mistral/pixtral-12b",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). The family left the catalog rather than being superseded by an in-catalog id on the same provider."
+    },
+    {
+      "id": "nvidia/meta/muse-glimmer-30b",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). The family left the catalog rather than being superseded by an in-catalog id on the same provider."
+    },
+    {
+      "id": "openai/gpt-4",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). The family left the catalog rather than being superseded by an in-catalog id on the same provider. Production 2026-11-26: 3 stored `pi` agents, all active; the catalog has no same-model successor (gpt-4.1 is a different model at 1/15 the price)."
+    },
+    {
+      "id": "openai/gpt-4-turbo",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). The family left the catalog rather than being superseded by an in-catalog id on the same provider."
+    },
+    {
+      "id": "openai/gpt-4.1-nano",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). The family left the catalog rather than being superseded by an in-catalog id on the same provider."
+    },
+    {
+      "id": "openai/gpt-4o-2024-05-13",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). The family left the catalog rather than being superseded by an in-catalog id on the same provider."
+    },
+    {
+      "id": "openai/gpt-5-chat-latest",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). The family left the catalog rather than being superseded by an in-catalog id on the same provider."
+    },
+    {
+      "id": "openai/gpt-5.3-codex-spark",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). The family left the catalog rather than being superseded by an in-catalog id on the same provider."
+    },
+    {
+      "id": "openai/o1",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). The family left the catalog rather than being superseded by an in-catalog id on the same provider."
+    },
+    {
+      "id": "openai/o1-pro",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). The family left the catalog rather than being superseded by an in-catalog id on the same provider."
+    },
+    {
+      "id": "openai/o3-mini",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). The family left the catalog rather than being superseded by an in-catalog id on the same provider."
+    },
+    {
+      "id": "openai/o4-mini",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). The family left the catalog rather than being superseded by an in-catalog id on the same provider."
+    },
+    {
+      "id": "opencode-go/longcat-2.0",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). A newer model of the same family sits where it did (opencode-go/longcat-2.5), but it is a different model rather than a renamed copy of this one, so a consumer pinned to this exact id cannot be swapped automatically."
+    },
+    {
+      "id": "opencode-go/longcat-2.5-free",
+      "disposition": "replaced-by",
+      "replacement": "opencode-go/longcat-2.5",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). Tier VARIANT dropped; the base id is still offered on the SAME provider, so the model stays available and only the variant (and its label suffix) is gone.",
+      "labelChangeAcknowledged": true
+    },
+    {
+      "id": "opencode-go/mimo-v2.5",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). A newer model of the same family sits where it did (opencode-go/mimo-v2.6-flash: same non-pro tier, identical 0.14/0.28 pricing), but it is a different model rather than a renamed copy of this one, so a consumer pinned to this exact id cannot be swapped automatically. Production: 14 stored agents (13 active) ran on this id on 2026-11-26; all of them use the `pi` runtime, where builtInModelSuccessor does not apply (`const builtIn = runtimeConfig.runtime === \"builtin\"`, pi.ts:2268), so a replaced-by entry could not have rescued them anyway. They fail with RuntimeModelNotFoundError (model_not_found) and their owners re-pick a model."
+    },
+    {
+      "id": "opencode-go/mimo-v2.5-pro",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). A newer model of the same family sits where it did (opencode-go/mimo-v2.6-pro: identical 0.435/0.87 pricing), but it is a different model rather than a renamed copy of this one, so a consumer pinned to this exact id cannot be swapped automatically."
+    },
+    {
+      "id": "opencode/kimi-k2.5",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). A newer model of the same family sits where it did (opencode/kimi-k2.7-code), but it is a different model rather than a renamed copy of this one, so a consumer pinned to this exact id cannot be swapped automatically."
+    },
+    {
+      "id": "opencode/kimi-k2.6",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). A newer model of the same family sits where it did (opencode/kimi-k2.7-code), but it is a different model rather than a renamed copy of this one, so a consumer pinned to this exact id cannot be swapped automatically."
+    },
+    {
+      "id": "opencode/longcat-2.5-free",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). The family left the catalog rather than being superseded by an in-catalog id on the same provider."
+    },
+    {
+      "id": "openrouter/dots-studio/dots-3-note-preview:free",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). The family left the catalog rather than being superseded by an in-catalog id on the same provider."
+    },
+    {
+      "id": "openrouter/meituan/longcat-2.0",
+      "disposition": "no-replacement",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). The family left the catalog rather than being superseded by an in-catalog id on the same provider."
+    },
+    {
+      "id": "openrouter/mistralai/mistral-medium-3",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). A newer model of the same family sits where it did (openrouter/mistralai/mistral-medium-3-5), but it is a different model rather than a renamed copy of this one, so a consumer pinned to this exact id cannot be swapped automatically."
+    },
+    {
+      "id": "openrouter/mistralai/mistral-medium-3.1",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). A newer model of the same family sits where it did (openrouter/mistralai/mistral-medium-3-5), but it is a different model rather than a renamed copy of this one, so a consumer pinned to this exact id cannot be swapped automatically."
+    },
+    {
+      "id": "openrouter/moonshotai/kimi-k2",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). A newer model of the same family sits where it did (openrouter/moonshotai/kimi-k2.7-code), but it is a different model rather than a renamed copy of this one, so a consumer pinned to this exact id cannot be swapped automatically. Production 2026-11-26: 1 stored `builtin` agent, active."
+    },
+    {
+      "id": "openrouter/moonshotai/kimi-k2-0905",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). A newer model of the same family sits where it did (openrouter/moonshotai/kimi-k2.7-code), but it is a different model rather than a renamed copy of this one, so a consumer pinned to this exact id cannot be swapped automatically."
+    },
+    {
+      "id": "openrouter/moonshotai/kimi-k2-thinking",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). A newer model of the same family sits where it did (openrouter/moonshotai/kimi-k2.7-code), but it is a different model rather than a renamed copy of this one, so a consumer pinned to this exact id cannot be swapped automatically."
+    },
+    {
+      "id": "openrouter/tencent/hy3-preview",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). A newer model of the same family sits where it did (openrouter/tencent/hy4), but it is a different model rather than a renamed copy of this one, so a consumer pinned to this exact id cannot be swapped automatically."
+    },
+    {
+      "id": "openrouter/xiaomi/mimo-v2.5",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). A newer model of the same family sits where it did (openrouter/xiaomi/mimo-v2.6-pro), but it is a different model rather than a renamed copy of this one, so a consumer pinned to this exact id cannot be swapped automatically. Production 2026-11-26: 1 stored `builtin` agent, currently stopped."
+    },
+    {
+      "id": "openrouter/xiaomi/mimo-v2.5-pro",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). A newer model of the same family sits where it did (openrouter/xiaomi/mimo-v2.6-pro), but it is a different model rather than a renamed copy of this one, so a consumer pinned to this exact id cannot be swapped automatically."
+    },
+    {
+      "id": "together/MiniMaxAI/MiniMax-M3",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). A newer model of the same family sits where it did (together/MiniMaxAI/MiniMax-M3.1-Flash), but it is a different model rather than a renamed copy of this one, so a consumer pinned to this exact id cannot be swapped automatically."
+    },
+    {
+      "id": "together/thinkingmachines/Inkling",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). A newer model of the same family sits where it did (together/thinkingmachines/Inkling-2-Small), but it is a different model rather than a renamed copy of this one, so a consumer pinned to this exact id cannot be swapped automatically."
+    },
+    {
+      "id": "vercel-ai-gateway/alibaba/qwen3-max-thinking",
+      "disposition": "successor-not-substitutable",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). A newer model of the same family sits where it did (vercel-ai-gateway/alibaba/qwen3.8-max), but it is a different model rather than a renamed copy of this one, so a consumer pinned to this exact id cannot be swapped automatically."
+    },
+    {
+      "id": "vercel-ai-gateway/anthropic/claude-sonnet-4.5-batch",
+      "disposition": "replaced-by",
+      "replacement": "vercel-ai-gateway/anthropic/claude-sonnet-4.5",
+      "note": "Dropped from Pi's catalog in @earendil-works/pi-ai 1.6.1 (pi 1.6.0 -> 1.6.1, 2026-11-25). No in-repo consumer pins this id (exact-token grep over packages/ apps/ scripts/ docs/ manual/: only the generated catalog, the removals file and the generated runtime-form fixture). Tier VARIANT dropped; the base id is still offered on the SAME provider, so the model stays available and only the variant (and its label suffix) is gone.",
       "labelChangeAcknowledged": true
     }
   ]

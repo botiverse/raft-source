@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import type { KeyboardEvent, MouseEvent } from "react";
 import { useIntl } from "react-intl";
-import { ArrowRightToLine, ArrowUpRight, ChevronDown, CopyPlus, CopyX, Globe, Laptop, Link, Pin, PinOff, Plus, RefreshCw, Volume2, VolumeX, X } from "lucide-react";
+import { ArrowRightToLine, ArrowUpRight, ChevronDown, Compass, CopyPlus, CopyX, Link, Pin, PinOff, Plus, RefreshCw, Volume2, VolumeX, X } from "lucide-react";
 import type { DesktopWebPreviewTabsBridge } from "@botiverse/raft-shared";
 import { DndContext, PointerSensor, closestCenter, useSensor, useSensors } from "@dnd-kit/core";
 import type { DragEndEvent } from "@dnd-kit/core";
@@ -13,6 +13,7 @@ import {
   ContextMenuContent,
   ContextMenuItem,
   ContextMenuSeparator,
+  ContextMenuShortcut,
   ContextMenuTrigger,
   DropdownMenu,
   DropdownMenuContent,
@@ -28,12 +29,16 @@ import {
 
 import Tooltip from "../../components/ui/Tooltip";
 import { copyTextToClipboard } from "../../utils/selectMarkdown";
-import { MediaInUseIcon } from "./BrowserSiteSettings";
+import { MediaInUseIcon } from "./mediaInUseIcon";
 import { mediaMessageId, NO_MEDIA } from "./browserSitePermissions";
 import { PINNED_TAB_WIDTH, splitBrowserTabs, TAB_MIN_WIDTH } from "./browserHeadFit";
-import { BROWSER_MAX_TABS, browserTabLabel, canPinBrowserTab, isLocalAddress, useBrowserTabsStore } from "./browserTabsStore";
+import { BrowserTabIcon } from "./BrowserTabIcon";
+import { BROWSER_MAX_TABS, browserTabLabel, canPinBrowserTab, useBrowserTabsStore } from "./browserTabsStore";
 import type { BrowserTab } from "./browserTabsStore";
+import { useInstalledAppFor } from "./installedApps";
+import { useTabSpinner } from "./useTabSpinner";
 import { openWebPreviewInNewTab } from "./webPreviewStore";
+import { trackWebPreviewAction } from "../../analytics/webPreview";
 
 /**
  * The built-in browser's tab strip (the side-window prototype's "Browser +
@@ -41,9 +46,10 @@ import { openWebPreviewInNewTab } from "./webPreviewStore";
  * Tabs, the one in front selected), More tabs where they don't all fit, then
  * New tab.
  *
- * - A tab shows a laptop for a page on this computer or the local network,
- *   else a globe (no favicon: the app does not load an image a page names),
- *   then the page's title, else its host. The tabs behind narrow down to
+ * - A tab shows its icon (BrowserTabIcon: an installed App's registered icon,
+ *   else the page's own favicon as Raft Desktop fetched it, else a laptop for a
+ *   page on this computer or the local network, else a globe), then the page's
+ *   title, else its host. The tabs behind narrow down to
  *   TAB_MIN_WIDTH before any goes under More tabs; the one in front keeps its
  *   title (168px at most). While its page loads, the icon's place holds
  *   raft-ui's Spinner (the tab is `aria-busy`); the title and the × stay.
@@ -142,64 +148,104 @@ interface TabMenu {
 }
 
 /**
- * The tab's menu: Reload, Duplicate, Pin tab / Unpin tab, Open in browser, Copy link address; then Close, Close
- * other tabs, Close tabs to the right. An item that would do nothing is disabled: the page actions on an empty tab,
+ * The tab's menu, four groups: Copy link address, Open in browser (not on a page of a Raft App installed on this
+ * Server, installedAppFor: that App opens in Raft, where it signs the person in); Reload, Duplicate; Pin tab / Unpin tab, Mute tab /
+ * Unmute tab; then Close, Close other tabs, Close tabs to the right. An item that would do nothing is disabled: the page actions on an empty tab,
  * Duplicate at the cap, Pin tab where the cap refuses it, Close other tabs with no other own tab, Close tabs to the
  * right with none after it. The last two never close a pinned tab.
  */
 function TabMenuItems({ tab, menu }: { tab: BrowserTab; menu: TabMenu }) {
   const { formatMessage } = useIntl();
-  const { id, url } = tab;
+  const { id, url, askedUrl } = tab;
+  const pageUrl = url ?? askedUrl ?? null;
   const pinned = tab.pinned === true;
-  const empty = url === null;
+  const hasAddress = pageUrl !== null;
+  const appPage = useInstalledAppFor(pageUrl) !== null;
   const others = menu.own.filter((each) => each !== id).length;
   const after = pinned ? menu.own.length : menu.own.length - 1 - menu.own.indexOf(id);
-  const reload = useCallback(() => menu.onReload(id), [id, menu]);
-  const duplicate = useCallback(() => menu.onDuplicate(id), [id, menu]);
-  const pin = useCallback(() => menu.onPin(id, !pinned), [id, menu, pinned]);
+  // Each item records web_preview_action (surface `tab_menu`) as it runs.
+  const reload = useCallback(() => {
+    trackWebPreviewAction("reload", "tab_menu");
+    menu.onReload(id);
+  }, [id, menu]);
+  const duplicate = useCallback(() => {
+    trackWebPreviewAction("duplicate", "tab_menu");
+    menu.onDuplicate(id);
+  }, [id, menu]);
+  const pin = useCallback(() => {
+    trackWebPreviewAction(pinned ? "unpin" : "pin", "tab_menu");
+    menu.onPin(id, !pinned);
+  }, [id, menu, pinned]);
   const openInBrowser = useCallback(() => {
-    if (url) openWebPreviewInNewTab(url);
-  }, [url]);
+    if (!pageUrl) return;
+    trackWebPreviewAction("open_in_browser", "tab_menu");
+    openWebPreviewInNewTab(pageUrl);
+  }, [pageUrl]);
   const copyLink = useCallback(() => {
-    if (url) void copyTextToClipboard(url).catch(() => {});
-  }, [url]);
-  const close = useCallback(() => menu.onClose(id, false), [id, menu]);
-  const closeOthers = useCallback(() => menu.onCloseOthers(id), [id, menu]);
-  const closeRight = useCallback(() => menu.onCloseRight(id), [id, menu]);
+    if (!pageUrl) return;
+    trackWebPreviewAction("copy_link", "tab_menu");
+    void copyTextToClipboard(pageUrl).catch(() => {});
+  }, [pageUrl]);
+  const close = useCallback(() => {
+    trackWebPreviewAction("close", "tab_menu");
+    menu.onClose(id, false);
+  }, [id, menu]);
+  const closeOthers = useCallback(() => {
+    trackWebPreviewAction("close_others", "tab_menu");
+    menu.onCloseOthers(id);
+  }, [id, menu]);
+  const closeRight = useCallback(() => {
+    trackWebPreviewAction("close_right", "tab_menu");
+    menu.onCloseRight(id);
+  }, [id, menu]);
   const muted = tab.muted === true;
-  const mute = useCallback(() => menu.onMute?.(id, !muted), [id, menu, muted]);
+  const mute = useCallback(() => {
+    if (!menu.onMute) return;
+    trackWebPreviewAction(muted ? "unmute" : "mute", "tab_menu");
+    menu.onMute(id, !muted);
+  }, [id, menu, muted]);
+  const canMute = menu.onMute !== null && hasAddress;
   return (
     <>
-      <ContextMenuItem onClick={reload} disabled={empty} data-testid="web-preview-tab-menu-reload">
+      <ContextMenuItem onClick={copyLink} disabled={!hasAddress} data-testid="web-preview-tab-menu-copy">
+        <Link aria-hidden />
+        <span>{formatMessage({ id: "webPreview.tabMenu.copyLink" })}</span>
+      </ContextMenuItem>
+      {appPage ? null : (
+        <ContextMenuItem onClick={openInBrowser} disabled={!hasAddress} data-testid="web-preview-tab-menu-open">
+          {/* It leaves Raft: the one ↗ (ArrowUpRight, never the box with an arrow) where a shortcut goes, after the
+              label, in the label's color (raft-design navigation.md, "Links that leave Raft"); the leading icon is the browser it goes to. */}
+          <Compass aria-hidden />
+          <span>{formatMessage({ id: "webPreview.openInBrowser" })}</span>
+          <ContextMenuShortcut aria-hidden="true" className="text-inherit" data-testid="web-preview-tab-menu-open-mark">
+            <ArrowUpRight className="size-3.5" />
+          </ContextMenuShortcut>
+        </ContextMenuItem>
+      )}
+      <ContextMenuSeparator />
+      <ContextMenuItem onClick={reload} disabled={!hasAddress} data-testid="web-preview-tab-menu-reload">
         <RefreshCw aria-hidden />
         <span>{formatMessage({ id: "webPreview.tabMenu.reload" })}</span>
       </ContextMenuItem>
       {menu.pins ? (
-        <>
-          <ContextMenuItem onClick={duplicate} disabled={empty || !menu.room} data-testid="web-preview-tab-menu-duplicate">
-            <CopyPlus aria-hidden />
-            <span>{formatMessage({ id: "webPreview.tabMenu.duplicate" })}</span>
-          </ContextMenuItem>
-          <ContextMenuItem onClick={pin} disabled={!pinned && !menu.canPin} data-testid="web-preview-tab-menu-pin">
-            {pinned ? <PinOff aria-hidden /> : <Pin aria-hidden />}
-            <span>{formatMessage({ id: pinned ? "webPreview.tabMenu.unpin" : "webPreview.tabMenu.pin" })}</span>
-          </ContextMenuItem>
-        </>
+        <ContextMenuItem onClick={duplicate} disabled={url === null || !menu.room} data-testid="web-preview-tab-menu-duplicate">
+          <CopyPlus aria-hidden />
+          <span>{formatMessage({ id: "webPreview.tabMenu.duplicate" })}</span>
+        </ContextMenuItem>
       ) : null}
-      {menu.onMute && !empty ? (
+      {menu.pins || canMute ? <ContextMenuSeparator /> : null}
+      {menu.pins ? (
+        <ContextMenuItem onClick={pin} disabled={!pinned && !menu.canPin} data-testid="web-preview-tab-menu-pin">
+          {pinned ? <PinOff aria-hidden /> : <Pin aria-hidden />}
+          <span>{formatMessage({ id: pinned ? "webPreview.tabMenu.unpin" : "webPreview.tabMenu.pin" })}</span>
+        </ContextMenuItem>
+      ) : null}
+      {canMute ? (
         <ContextMenuItem onClick={mute} data-testid="web-preview-tab-menu-mute">
           {muted ? <Volume2 aria-hidden /> : <VolumeX aria-hidden />}
           <span>{formatMessage({ id: muted ? "webPreview.tabMenu.unmute" : "webPreview.tabMenu.mute" })}</span>
         </ContextMenuItem>
       ) : null}
-      <ContextMenuItem onClick={openInBrowser} disabled={empty} data-testid="web-preview-tab-menu-open">
-        <ArrowUpRight aria-hidden />
-        <span>{formatMessage({ id: "webPreview.openInBrowser" })}</span>
-      </ContextMenuItem>
-      <ContextMenuItem onClick={copyLink} disabled={empty} data-testid="web-preview-tab-menu-copy">
-        <Link aria-hidden />
-        <span>{formatMessage({ id: "webPreview.tabMenu.copyLink" })}</span>
-      </ContextMenuItem>
       <ContextMenuSeparator />
       <ContextMenuItem onClick={close} data-testid="web-preview-tab-menu-close">
         <X aria-hidden />
@@ -230,15 +276,19 @@ function StripTab({ tab, active, menu, onMove, measure }: { tab: BrowserTab; act
   const { formatMessage } = useIntl();
   const label = browserTabLabel(tab) ?? formatMessage({ id: "webPreview.newTab" });
   const pinned = tab.pinned === true;
-  const Icon = isLocalAddress(tab.url) ? Laptop : Globe;
   const media = tab.media ?? NO_MEDIA;
   const inUse = media.length > 0;
   const muted = tab.muted === true;
+  const spinner = useTabSpinner(tab.loading, tab.loadStart);
   // The speaker: the page plays sound, or the person muted it (crossed out, as Chrome's, until unmuted).
   const speaker = menu.onMute !== null && tab.url !== null && (tab.audible === true || muted);
   const Speaker = muted ? VolumeX : Volume2;
   const onMute = menu.onMute;
-  const toggleMute = useCallback(() => onMute?.(tab.id, !muted), [muted, onMute, tab.id]);
+  const toggleMute = useCallback(() => {
+    if (!onMute) return;
+    trackWebPreviewAction(muted ? "unmute" : "mute", "tab");
+    onMute(tab.id, !muted);
+  }, [muted, onMute, tab.id]);
   const onClose = menu.onClose;
   const handleKeyDown = useCallback((event: KeyboardEvent) => {
     const move = (event.ctrlKey || event.metaKey) && event.shiftKey
@@ -252,14 +302,19 @@ function StripTab({ tab, active, menu, onMove, measure }: { tab: BrowserTab; act
     }
     if (event.key !== "Delete" && event.key !== "Backspace") return;
     event.preventDefault();
+    trackWebPreviewAction("close", "tab");
     onClose(tab.id, true);
   }, [onClose, onMove, tab.id]);
   const handleAuxClick = useCallback((event: MouseEvent) => {
     if (event.button !== 1) return;
     event.preventDefault();
+    trackWebPreviewAction("close", "tab");
     onClose(tab.id, false);
   }, [onClose, tab.id]);
-  const close = useCallback(() => onClose(tab.id, false), [onClose, tab.id]);
+  const close = useCallback(() => {
+    trackWebPreviewAction("close", "tab");
+    onClose(tab.id, false);
+  }, [onClose, tab.id]);
   const slotStyle = pinned
     ? { width: PINNED_TAB_WIDTH, transform: CSS.Translate.toString(transform), transition }
     : { ...(active ? { flexShrink: 0 } : { minWidth: TAB_MIN_WIDTH }), transform: CSS.Translate.toString(transform), transition };
@@ -279,9 +334,9 @@ function StripTab({ tab, active, menu, onMove, measure }: { tab: BrowserTab; act
       data-testid="web-preview-tab"
       data-pinned={pinned ? "" : undefined}
     >
-      {tab.loading ? <Spinner size="xs" aria-hidden="true" data-testid="web-preview-tab-loading" /> : pinned && (inUse || speaker) ? null : <Icon aria-hidden />}
+      {spinner ? <Spinner size="xs" aria-hidden="true" data-testid="web-preview-tab-loading" /> : pinned && (inUse || speaker) ? null : <BrowserTabIcon url={tab.url} favicon={tab.favicon} />}
       {/* A pinned tab has room for one icon: its speaker takes the page's icon's place (its menu mutes it). */}
-      {pinned && speaker && !inUse && !tab.loading ? (
+      {pinned && speaker && !inUse && !spinner ? (
         <span role="img" aria-label={formatMessage({ id: muted ? "webPreview.tabMuted" : "webPreview.tabAudible" })} className="flex shrink-0" data-testid="web-preview-tab-speaker">
           <Speaker aria-hidden />
         </span>
@@ -323,11 +378,10 @@ function StripTab({ tab, active, menu, onMove, measure }: { tab: BrowserTab; act
 /** A tab the row has no room for, in More tabs: picking it brings it to the front (and into the row). */
 function MoreTab({ tab, onSelect }: { tab: BrowserTab; onSelect: (tabId: string) => void }) {
   const { formatMessage } = useIntl();
-  const Icon = isLocalAddress(tab.url) ? Laptop : Globe;
   const pick = useCallback(() => onSelect(tab.id), [onSelect, tab.id]);
   return (
     <DropdownMenuItem onClick={pick} title={tab.url ?? undefined} data-testid="web-preview-more-tab">
-      <Icon aria-hidden />
+      <BrowserTabIcon url={tab.url} favicon={tab.favicon} />
       <span className="max-w-[240px] min-w-0 truncate">{browserTabLabel(tab) ?? formatMessage({ id: "webPreview.newTab" })}</span>
     </DropdownMenuItem>
   );
@@ -423,7 +477,10 @@ export function BrowserTabStrip({ bridge, conversationId, tabs, activeId, tabsSh
   return (
     <div ref={stripRef} className="flex min-w-0 flex-[0_1_auto] items-center gap-1" data-testid="web-preview-tab-strip">
       <Tabs<string> value={activeId} onValueChange={select} className="w-auto min-w-0 flex-[0_1_auto]" data-testid="web-preview-tabs">
-        <TabsList aria-label={formatMessage({ id: "webPreview.tabs" })} className="w-full overflow-hidden">
+        {/* The row keeps 4px inside it for the focus ring and gives it back
+            with a negative margin (raft-ui 0.105.0): 100% + 8px keeps the
+            tabs where w-full put them. */}
+        <TabsList aria-label={formatMessage({ id: "webPreview.tabs" })} className="w-[calc(100%+8px)] overflow-hidden">
           <DndContext sensors={sensors} collisionDetection={closestCenter} modifiers={DND_MODIFIERS} accessibility={accessibility} onDragEnd={onDragEnd}>
             <SortableContext items={pinnedIds} strategy={horizontalListSortingStrategy}>
               {pinnedRow.map(stripTab)}

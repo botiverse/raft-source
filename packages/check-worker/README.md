@@ -176,6 +176,8 @@ decides alone:
   before, with `keep_alive` `POOL_KEEP_ALIVE_MS` (60 s, the platform's default). A launch that fails
   is `browser_unavailable`, as before. Logged: `browser.acquired` with `reused` or `launched` and the
   time it took; `pool.connect_failed`, `pool.session_busy`, `pool.list_failed`.
+  If Browser Run omits a session's start time, the pool skips it for reuse and still counts it
+  when deciding how many sessions to keep.
 - **Release**, once the check is done with the browser and before its result is posted. The
   session is kept (`browser.disconnect()`: left running for its `keep_alive`) only when the check
   ran (its page opened, or its opening failed: the browser answered throughout), no context of the

@@ -10,7 +10,7 @@ const { chromium } = require("@playwright/test");
 const base = process.argv[2] ?? "http://127.0.0.1:5199";
 const outDir = process.argv[3] ?? "/var/tmp/raft-ubuntu/runtime-usage-card-shots";
 const locale = process.argv[4] ?? "zh-CN";
-const CASES = ["healthy", "nearly-used-up", "used-up", "update-available", "upgraded", "signed-out"];
+const CASES = ["healthy", "nearly-used-up", "used-up", "update-available", "upgraded", "signed-out", "signed-out-last-account", "stale"];
 
 await mkdir(outDir, { recursive: true });
 const browser = await chromium.launch({ args: ["--disable-dev-shm-usage", "--raft-shot-run=runtime-usage-card"] });

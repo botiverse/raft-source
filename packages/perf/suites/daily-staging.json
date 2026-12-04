@@ -202,6 +202,53 @@
         "{{outDir}}/diagnose-reopen.json"
       ],
       "collectDiagnoseJsonl": true
+    },
+    {
+      "id": "pages-cold",
+      "command": "load",
+      "args": [
+        "--project",
+        "raft-web",
+        "--env",
+        "staging",
+        "--origin",
+        "{{origin}}",
+        "--browser",
+        "{{browser}}",
+        "--state",
+        "cold",
+        "--runs",
+        "3",
+        "--out",
+        "{{outDir}}/pages-cold.json"
+      ],
+      "collectJsonl": true
+    },
+    {
+      "id": "tasks-paginate",
+      "command": "paginate",
+      "args": [
+        "--preset",
+        "tasks-all",
+        "--origin",
+        "{{origin}}",
+        "--fixture",
+        "{{fixture}}",
+        "--browser",
+        "{{browser}}",
+        "--runs",
+        "3",
+        "--steps",
+        "3",
+        "--trace",
+        "--project",
+        "raft-web",
+        "--env",
+        "staging",
+        "--out",
+        "{{outDir}}/tasks-paginate.json"
+      ],
+      "collectJsonl": true
     }
   ]
 }

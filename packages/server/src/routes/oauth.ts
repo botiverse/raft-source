@@ -1,4 +1,4 @@
-import { registerAppLinkPreview, readAppLinkPreview, deleteAppLinkPreview, AppLinkPreviewConfigError } from "../services/appLinkPreviewService";
+import { registerAppLinkPreview, readAppLinkPreview, readLinkPreviewSourceInstallation, deleteAppLinkPreview, AppLinkPreviewConfigError } from "../services/appLinkPreviewService";
 import { setAppCardEncryptionKey, removeAppCardEncryptionKey, AppCardEncryptionKeyError } from "../services/appCardEncryptionKeyService";
 import { coalesceWakeIntoUnreadItem, inboxOnlyDeliveryUnavailable } from "../services/appItemWakeCoalescing";
 import { getAppInstallationSetup, updateAppInstallationSetup, AppSetupConflictError } from "../services/appSetupService";
@@ -12,7 +12,7 @@ import {
 } from "../services/appBotIdentityService";
 import { AGENT_SIDE_ASK_QUESTION_MAX_CHARS, asAppSetupInstallationId, asMachineOperationId, asServerId, type MachineOperationStarted, AppSetupValidationError } from "@botiverse/raft-shared";
 import { Buffer } from "node:buffer";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Router, type Request, type Response, type Router as RouterType } from "express";
 import {
   currentDate,
@@ -24,15 +24,20 @@ import {
   type Tracer,
 } from "@botiverse/raft-shared";
 import { requireAuth } from "../middleware/auth";
+import { setRequestTraceBatchCounts, setRequestTraceErrorCode } from "../middleware/requestObservability";
 import { projectCoarseServerPlan } from "../services/serverPlanProjection";
 import * as oauthService from "../services/oauthService";
+import { AGENT_COMPUTER_READ_SCOPE, listOAuthAgentDirectoryComputers, type OAuthDirectoryViewer } from "../services/oauthAgentDirectoryComputers";
 import * as integrationAuditService from "../services/integrationAuditService";
 import { getActorServerRoleInServer } from "../lib/actorPermissions";
 import { encodePixelAvatarKey, humanAvatarSvgPath } from "../services/pixelAvatarService";
 import type { AgentOrchestrator } from "../services/agentOrchestrator";
-import { errorClassOf, getCurrentTraceContext } from "../tracing/semanticTrace";
+import { addTraceEvent, errorClassOf, getCurrentTraceContext } from "../tracing/semanticTrace";
+import { sanitizeRouteErrorMessage } from "../tracing/routeFailure";
+import { mapWithConcurrency } from "../lib/mapWithConcurrency";
 import {
   APP_INSTALLATION_TOKEN_AUDIENCE,
+  AppInstallationGroupNotGrantedError,
   discoverActiveAppInstallation,
   mintAppInstallationCredential,
 } from "../services/appInstallationCredentialService";
@@ -63,24 +68,44 @@ import { acceptLinkCardUpdate, LINK_CARD_UPDATE_INVALID_CLIENT, parseLinkCardUpd
 import { acceptLinkCardChanged, LINK_CARD_CHANGED_INVALID_CLIENT, parseLinkCardChangedBody } from "../services/linkCardChangedHints";
 import {
   checkAccountAppServerAccess,
+  evaluateAccountLoginGate,
   getAccountIdentityByAccessToken,
-  getOAuthClientLoginMode,
+  getOAuthClientAccountLoginState,
+  getOAuthClientAccountLoginStateById,
   isAccountIdentity,
-  isAccountLoginEnabledFor,
   isServerInAccountAudience,
   issueAccountAuthorizationCode,
   listAccountAppServers,
+  readAccountLoginStatus,
   OAuthGrantNotServerBoundError,
   OAuthLoginModeChangedError,
   OAuthRootIssuerRequiredError,
+  type AccountLoginGateSurface,
+  type AccountLoginStatusRead,
   type OAuthAccountAccessTokenIdentity,
 } from "../services/oauthAccountLogin";
 import { requestLinkCardChangedHints, requestLinkCardHints, sendLinkCardResponse } from "./linkCards";
 import { resolveOAuthClientByKey } from "../services/oauthClientKeys";
 import { resolveRelatedConversationForAgent } from "../services/agentInboxItems";
+import {
+  appNotificationWakeRulesEnabled,
+  decideIncomingAppEventWake,
+  raiseAppTopicChoiceExpiry,
+  setAppTopicChoice,
+} from "../services/agentAppNotificationChoices";
+import { appEventWakesWithoutRelation } from "../services/appNotificationWakeRules";
+import { appEventRelationWarningsTotal, appEventTopicRefollowsTotal, appEventWakeCappedTotal, appEventWakeDecisionsTotal } from "../metrics";
+import { APP_AGENT_EVENT_RELATIONS, type AppNotificationCategory } from "@botiverse/raft-shared";
 import { mayStillAskAgent, prepareVoiceAsk } from "../services/agentVoiceService";
 import { readMachineOperation, startMachineOperation } from "../services/machineOperations";
-import { refuse } from "../lib/refusal";
+import { refuse, refusalBody } from "../lib/refusal";
+import {
+  AGENT_DELETED_REASON,
+  INSTALLATION_SUSPENDED_REASON,
+  installationRemovedReason,
+  missingInstallationReason,
+  type AppRefusalReasonFields,
+} from "../services/appInstallationRemovals";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
 
 // mergeParams: the OIDC endpoints are additionally mounted under
@@ -94,7 +119,7 @@ type OAuthSpanOutcome = TraceAttributes & {
   http_status: number;
 };
 
-function parseClientCredentials(req: Request) {
+function parseClientCredentials(req: Pick<Request, "headers" | "body">) {
   const authHeader = req.headers.authorization;
   if (authHeader?.startsWith("Basic ")) {
     try {
@@ -200,6 +225,8 @@ function auditClientKey(value: unknown): string | undefined {
 function tokenExchangeLifecycleResult(message: string): OAuthLifecycleResult {
   // RFC 079 phase 3a (Q3): a code issued before its App switched to account mode.
   if (message === "login_mode_changed") return "invalid_request";
+  // A host skipped its confirm without a covering consent (#proj-workspace:#357).
+  if (message === "consent_required") return "access_denied";
   if (message === "authorization_pending") return "authorization_pending";
   if (message === "access_denied" || message === "installation_suspended") return "access_denied";
   if (message === "request_already_consumed") return "request_already_consumed";
@@ -416,9 +443,10 @@ function queryString(req: Request, name: string): string {
   return typeof value === "string" ? value : "";
 }
 
-function oidcJsonError(res: Response, error: string, description: string, status = 400) {
-  res.status(status).json({ error, error_description: description });
+function oidcJsonError(res: Response, error: string, description: string, status = 400, reason?: AppRefusalReasonFields) {
+  res.status(status).json({ error, error_description: description, ...reason });
 }
+
 
 /**
  * The `:server` segment when the OIDC endpoints are reached through their
@@ -517,6 +545,58 @@ export function oauthIdentityTokenRateLimitKey(req: Pick<Request, "method" | "pa
   const accessToken = bearerAccessToken(req);
   if (!accessToken) return null;
   return createHash("sha256").update(accessToken).digest("hex");
+}
+
+const OAUTH_INSTALLATION_CLIENT_PATHS = new Set([
+  "/installation-token",
+  "/installations/lookup",
+]);
+
+/**
+ * Whether a request on the root `/api/oauth` mount targets the client-authenticated
+ * installation management endpoints covered by the per-client limiter (A3, #proj-stamp:#130).
+ * Server-scoped mounts never serve these routes (404 in oidcScopedMountGuard) and keep the IP limit.
+ * Strips at most one trailing slash and compares case-insensitively to match Express's default router.
+ */
+export function isOAuthInstallationClientRateLimitedRoute(req: Pick<Request, "method" | "path" | "params">): boolean {
+  if (pathServerScope(req) !== undefined) return false;
+  if (req.method !== "POST") return false;
+  const path = (req.path.length > 1 ? req.path.replace(/\/$/, "") : req.path).toLowerCase();
+  return OAUTH_INSTALLATION_CLIENT_PATHS.has(path);
+}
+
+/**
+ * Whether a request on the root `/api/oauth` mount is `GET /account-logins/:sub`,
+ * which app.ts limits per verified client on a budget of its own
+ * (OAUTH_ACCOUNT_LOGIN_STATUS_RATE_LIMIT_PER_MINUTE), matched as Express does.
+ * The Server-scoped mount never serves it (oidcScopedMountGuard's 404).
+ */
+export function isOAuthAccountLoginStatusRateLimitedRoute(req: Pick<Request, "method" | "path" | "params">): boolean {
+  if (pathServerScope(req) !== undefined) return false;
+  if (req.method !== "GET" && req.method !== "HEAD") return false;
+  return /^\/account-logins\/[^/]+\/?$/i.test(req.path);
+}
+
+/** Whether the request supplies client credentials in Basic auth or body, matching `requireOAuthClient`. */
+export function hasOAuthClientCredentials(req: Pick<Request, "headers" | "body">): boolean {
+  return parseClientCredentials(req) !== null;
+}
+
+export type OAuthInstallationClientRateLimitCheck = (clientId: string) => Promise<boolean>;
+
+const OAUTH_INSTALLATION_CLIENT_RATE_LIMIT_CHECK_LOCAL = "oauthInstallationClientRateLimitCheck";
+
+export function setOAuthInstallationClientRateLimitCheck(
+  res: Response,
+  check: OAuthInstallationClientRateLimitCheck,
+): void {
+  res.locals[OAUTH_INSTALLATION_CLIENT_RATE_LIMIT_CHECK_LOCAL] = check;
+}
+
+async function consumeOAuthInstallationClientRateLimit(res: Response, clientId: string): Promise<boolean> {
+  const check = res.locals[OAUTH_INSTALLATION_CLIENT_RATE_LIMIT_CHECK_LOCAL] as OAuthInstallationClientRateLimitCheck | undefined;
+  if (!check) return true;
+  return check(clientId);
 }
 
 /**
@@ -650,22 +730,33 @@ oauthRouter.get("/authorize", (req, res) => {
   if (codeChallenge) setup.searchParams.set("code_challenge", codeChallenge);
   if (codeChallengeMethod) setup.searchParams.set("code_challenge_method", codeChallengeMethod);
   if (serverScope) setup.searchParams.set("server", serverScope);
+  // OIDC `prompt`: the values that ask for the person again (`consent`,
+  // `login`) go on to the setup page, so a host that would skip an
+  // already-given confirm (#proj-workspace:#357) shows it instead. Any other
+  // value is dropped, as before; nothing on the server acts on it.
+  const promptAgain = queryString(req, "prompt").split(/\s+/).filter((value) => value === "consent" || value === "login");
+  if (promptAgain.length > 0) setup.searchParams.set("prompt", [...new Set(promptAgain)].join(" "));
   res.setHeader("Cache-Control", "no-store");
   res.redirect(302, setup.toString());
 });
 
 // App-owned configuration; the Basic credentials select the App, never a body ID.
+// `sourceInstallation` (beside `registration`, additive) says whether the
+// previews can show on the App's own Server and, if not, who must act.
 oauthRouter.get("/link-preview", async (req, res) => {
   res.setHeader("Cache-Control", "private, no-store");
   const client = await requireOAuthClient(req, res);
   if (!client) return;
-  res.json({ registration: await readAppLinkPreview(client.id) });
+  res.json({ registration: await readAppLinkPreview(client.id), sourceInstallation: await readLinkPreviewSourceInstallation(client) });
 });
 oauthRouter.put("/link-preview", async (req, res) => {
   res.setHeader("Cache-Control", "private, no-store");
   const client = await requireOAuthClient(req, res);
   if (!client) return;
-  try { res.json({ registration: await registerAppLinkPreview(client, req.body) }); }
+  try {
+    const registration = await registerAppLinkPreview(client, req.body);
+    res.json({ registration, sourceInstallation: await readLinkPreviewSourceInstallation(client) });
+  }
   catch (error) {
     res.status(error instanceof AppLinkPreviewConfigError ? error.status : 502).json({ error: error instanceof AppLinkPreviewConfigError ? error.message : "Link preview registration unavailable" });
   }
@@ -758,6 +849,7 @@ oauthRouter.post("/installation-token", async (req, res) => {
   try {
     const client = await requireOAuthClient(req, res);
     if (!client) return;
+    if (!(await consumeOAuthInstallationClientRateLimit(res, client.id))) return;
     const installationId = typeof req.body?.installation_id === "string"
       ? req.body.installation_id
       : typeof req.body?.installationId === "string"
@@ -788,6 +880,10 @@ oauthRouter.post("/installation-token", async (req, res) => {
       audience: credential.audience,
     });
   } catch (error) {
+    if (error instanceof AppInstallationGroupNotGrantedError) {
+      refuse(res, 403, { code: error.code, error: error.message });
+      return;
+    }
     if (error instanceof AppOutboundPermissionError) {
       refuse(res, 400, { code: "invalid_input", error: error.message });
       return;
@@ -808,6 +904,7 @@ oauthRouter.post("/installations/lookup", async (req, res) => {
   try {
     const client = await requireOAuthClient(req, res);
     if (!client) return;
+    if (!(await consumeOAuthInstallationClientRateLimit(res, client.id))) return;
     const serverId = typeof req.body?.server_id === "string"
       ? req.body.server_id.trim()
       : typeof req.body?.serverId === "string"
@@ -827,12 +924,19 @@ oauthRouter.post("/installations/lookup", async (req, res) => {
       serverId,
     });
     if (!installation) {
-      refuse(res, 404, ACTIVE_INSTALLATION_NOT_FOUND);
+      // The same 404; about the App's own installation (suspended, or gone)
+      // it adds `reason` (docs/raft-app/README.md "Refusal reasons").
+      const reason = await missingInstallationReason({ clientId: client.id, serverId });
+      refuse(res, 404, ACTIVE_INSTALLATION_NOT_FOUND, reason ?? undefined);
       return;
     }
     res.json({
       installation_id: installation.installationId,
       server_id: installation.serverId,
+      // This App's own Login with Raft mode (`"server"` | `"account"`), read
+      // only with its authenticated client credentials (never unauthenticated,
+      // RFC 079 D4).
+      login_mode: installation.loginMode,
       // The Server's slug and name as they are now: show them, don't store them.
       server: { id: installation.serverId, slug: installation.serverSlug, name: installation.serverName },
       // This App's page on the Server, for a person to open now.
@@ -1037,6 +1141,8 @@ async function resolveHumanLoginAvailability(input: {
   clientKey: string;
   serverId: string;
   userId: string;
+  /** The key read; a lookup batch passes one shared by its Servers (ClientLookupReads). */
+  resolveClientKey?: ClientLookupReads["resolveClientKey"];
 }): Promise<HumanLoginAvailability> {
   // Not a Server id: no one is a member of it.
   if (!UUID_RE.test(input.serverId)) return { kind: "refused" };
@@ -1047,7 +1153,7 @@ async function resolveHumanLoginAvailability(input: {
     serverId: input.serverId,
   });
   if (client) return { kind: "available", role, client };
-  const resolvedKey = await resolveOAuthClientByKey(input.clientKey);
+  const resolvedKey = await (input.resolveClientKey ?? resolveOAuthClientByKey)(input.clientKey);
   const suspended = (await oauthService.listSuspendedThirdPartyOAuthClients(input.serverId))
     .find((candidate) => candidate.id === resolvedKey?.id);
   if (suspended) return { kind: "suspended", role, client: suspended };
@@ -1072,65 +1178,111 @@ async function accountModeOnServer(input: {
   userId: string;
   role: ServerRole;
   inAudience: boolean;
+  surface: Extract<AccountLoginGateSurface, "lookup" | "authorize">;
+  /** The App's login-mode read; a lookup batch passes one shared by its Servers (ClientLookupReads). */
+  accountLoginState?: ClientLookupReads["accountLoginState"];
 }): Promise<"server" | "account" | "refused"> {
-  if ((await getOAuthClientLoginMode(input.clientKey)) !== "account") return "server";
-  if (input.role === "guest" || !(await isAccountLoginEnabledFor(input.userId))) return "refused";
+  const state = await (input.accountLoginState ?? getOAuthClientAccountLoginState)(input.clientKey);
+  if (state?.loginMode !== "account") return "server";
+  if (input.role === "guest") return "refused";
+  const gate = await evaluateAccountLoginGate({
+    userId: input.userId,
+    clientRecordId: state.id,
+    accountLoginSuspendedAt: state.accountLoginSuspendedAt,
+    surface: input.surface,
+  });
+  if (!gate.allowed) return "refused";
   if (input.inAudience && !(await isServerInAccountAudience(input))) return "refused";
   return "account";
 }
 
-oauthRouter.get("/clients/lookup", requireAuth, async (req, res) => {
-  const clientId = typeof req.query.client_id === "string"
-    ? req.query.client_id
-    : typeof req.query.clientId === "string"
-      ? req.query.clientId
-      : "";
-  const serverId = typeof req.query.server_id === "string"
-    ? req.query.server_id
-    : typeof req.query.serverId === "string"
-      ? req.query.serverId
-      : "";
-  const requestedScopes = typeof req.query.scope === "string"
-    ? req.query.scope.split(/\s+/).map((scope) => scope.trim()).filter(Boolean)
-    : [];
+/**
+ * The lookup's reads that do not depend on the Server: the client key, the
+ * public Marketplace list and the App's login mode. The single `server_id=`
+ * form reads them as it always has (DIRECT_CLIENT_LOOKUP_READS); a batch
+ * shares one of each across its Servers (sharedClientLookupReads).
+ */
+type ClientLookupReads = {
+  resolveClientKey: (clientKey: string) => ReturnType<typeof resolveOAuthClientByKey>;
+  listPublicMarketplaceClients: () => ReturnType<typeof oauthService.listPublicMarketplaceOAuthClients>;
+  accountLoginState: (clientKey: string) => ReturnType<typeof getOAuthClientAccountLoginState>;
+};
 
-  if (!clientId.trim()) {
-    refuse(res, 400, { code: "invalid_input", error: "clientId is required" });
-    return;
-  }
-  if (!serverId.trim()) {
-    refuse(res, 400, { code: "invalid_input", error: "serverId is required" });
-    return;
-  }
+const DIRECT_CLIENT_LOOKUP_READS: ClientLookupReads = {
+  resolveClientKey: (clientKey) => resolveOAuthClientByKey(clientKey),
+  listPublicMarketplaceClients: () => oauthService.listPublicMarketplaceOAuthClients(),
+  accountLoginState: (clientKey) => getOAuthClientAccountLoginState(clientKey),
+};
 
-  try {
-    const availability = await resolveHumanLoginAvailability({
-      clientKey: clientId,
-      serverId,
-      userId: req.userId!,
-    });
-    if (availability.kind === "refused") {
-      // refusal-ok: frozen contract: RFC 079 D4 requires these exact bytes for every case (pinned by the oauthServerModeFrozen fixture).
-      res.status(403).json(APP_NOT_AVAILABLE_BODY);
-      return;
-    }
-    if (availability.kind === "suspended") {
-      // Installed here but suspended: say so to a member (the picker shows it
-      // as unavailable), never offer an install, and never issue a code.
-      const suspended = availability.client;
-      const loginMode = await accountModeOnServer({
-        clientKey: suspended.clientId,
-        serverId,
-        userId: req.userId!,
-        role: availability.role,
-        inAudience: false,
-      });
-      if (loginMode === "refused") {
-        // refusal-ok: frozen contract: RFC 079 D4 requires these exact bytes for every case (pinned by the oauthServerModeFrozen fixture).
-        res.status(403).json(APP_NOT_AVAILABLE_BODY);
-        return;
+/**
+ * One read of each per request, the first caller's; the rest await the same
+ * promise. A read that fails is forgotten, so the next Server reads again (as
+ * its own single lookup would) instead of failing with it.
+ */
+function sharedClientLookupReads(): ClientLookupReads {
+  const perKey = <R>(read: (key: string) => Promise<R>) => {
+    const reads = new Map<string, Promise<R>>();
+    return (key: string): Promise<R> => {
+      let pending = reads.get(key);
+      if (!pending) {
+        pending = read(key);
+        reads.set(key, pending);
+        pending.catch(() => reads.delete(key));
       }
-      res.json({
+      return pending;
+    };
+  };
+  const marketplace = perKey(() => DIRECT_CLIENT_LOOKUP_READS.listPublicMarketplaceClients());
+  return {
+    resolveClientKey: perKey(DIRECT_CLIENT_LOOKUP_READS.resolveClientKey),
+    listPublicMarketplaceClients: () => marketplace(""),
+    accountLoginState: perKey(DIRECT_CLIENT_LOOKUP_READS.accountLoginState),
+  };
+}
+
+/** One Server's answer of the lookup: the status and body the single form sends for it. */
+type ClientLookupAnswer = { status: 200 | 403; body: object };
+
+const CLIENT_NOT_AVAILABLE_ANSWER: ClientLookupAnswer = Object.freeze({ status: 403, body: APP_NOT_AVAILABLE_BODY });
+
+/**
+ * The setup page's lookup on one Server, for the single `server_id=` form and
+ * each Server of a `server_ids=` batch alike, so the two cannot answer a
+ * Server differently. Every refusal is CLIENT_NOT_AVAILABLE_ANSWER, the RFC
+ * 079 D4 bytes pinned by the oauthServerModeFrozen fixture.
+ */
+async function lookupClientOnServer(input: {
+  clientId: string;
+  serverId: string;
+  userId: string;
+  requestedScopes: string[];
+  reads: ClientLookupReads;
+}): Promise<ClientLookupAnswer> {
+  const { clientId, serverId, userId, requestedScopes, reads } = input;
+  const availability = await resolveHumanLoginAvailability({
+    clientKey: clientId,
+    serverId,
+    userId,
+    resolveClientKey: reads.resolveClientKey,
+  });
+  if (availability.kind === "refused") return CLIENT_NOT_AVAILABLE_ANSWER;
+  if (availability.kind === "suspended") {
+    // Installed here but suspended: say so to a member (the picker shows it
+    // as unavailable), never offer an install, and never issue a code.
+    const suspended = availability.client;
+    const loginMode = await accountModeOnServer({
+      clientKey: suspended.clientId,
+      serverId,
+      userId,
+      role: availability.role,
+      inAudience: false,
+      surface: "lookup",
+      accountLoginState: reads.accountLoginState,
+    });
+    if (loginMode === "refused") return CLIENT_NOT_AVAILABLE_ANSWER;
+    return {
+      status: 200,
+      body: {
         clientId: suspended.clientId,
         appType: suspended.appType,
         name: suspended.name,
@@ -1141,40 +1293,36 @@ oauthRouter.get("/clients/lookup", requireAuth, async (req, res) => {
         allowedScopes: suspended.allowedScopes,
         availability: "suspended",
         ...(loginMode === "account" ? ACCOUNT_LOGIN_MODE_FIELD : {}),
-      });
-      return;
-    }
-    const publicClients = availability.kind === "outside_audience" || availability.client.appType === "third_party_global"
-      ? await oauthService.listPublicMarketplaceOAuthClients()
-      : [];
-    const resolvedMarketplaceKey = publicClients.length > 0 ? await resolveOAuthClientByKey(clientId) : null;
-    const marketplaceClient = publicClients.find((candidate) => (
-      candidate.id === clientId || candidate.id === resolvedMarketplaceKey?.id
-    ));
-    if (availability.kind === "outside_audience") {
-      // Outside the audience: only a public Marketplace app gets an answer
-      // other than the refusal (install inline, D5).
-      if (!marketplaceClient) {
-        // refusal-ok: frozen contract: RFC 079 D4 requires these exact bytes for every case (pinned by the oauthServerModeFrozen fixture).
-        res.status(403).json(APP_NOT_AVAILABLE_BODY);
-        return;
-      }
-      const loginMode = await accountModeOnServer({
-        clientKey: marketplaceClient.clientId,
-        serverId,
-        userId: req.userId!,
-        role: availability.role,
-        inAudience: false,
-      });
-      if (loginMode === "refused") {
-        // refusal-ok: frozen contract: RFC 079 D4 requires these exact bytes for every case (pinned by the oauthServerModeFrozen fixture).
-        res.status(403).json(APP_NOT_AVAILABLE_BODY);
-        return;
-      }
-      const scopeValidation = requestedScopes.length > 0
-        ? oauthService.validateOAuthScopesForClient(requestedScopes, marketplaceClient)
-        : null;
-      res.json({
+      },
+    };
+  }
+  const publicClients = availability.kind === "outside_audience" || availability.client.appType === "third_party_global"
+    ? await reads.listPublicMarketplaceClients()
+    : [];
+  const resolvedMarketplaceKey = publicClients.length > 0 ? await reads.resolveClientKey(clientId) : null;
+  const marketplaceClient = publicClients.find((candidate) => (
+    candidate.id === clientId || candidate.id === resolvedMarketplaceKey?.id
+  ));
+  if (availability.kind === "outside_audience") {
+    // Outside the audience: only a public Marketplace app gets an answer
+    // other than the refusal (install inline, D5).
+    if (!marketplaceClient) return CLIENT_NOT_AVAILABLE_ANSWER;
+    const loginMode = await accountModeOnServer({
+      clientKey: marketplaceClient.clientId,
+      serverId,
+      userId,
+      role: availability.role,
+      inAudience: false,
+      surface: "lookup",
+      accountLoginState: reads.accountLoginState,
+    });
+    if (loginMode === "refused") return CLIENT_NOT_AVAILABLE_ANSWER;
+    const scopeValidation = requestedScopes.length > 0
+      ? oauthService.validateOAuthScopesForClient(requestedScopes, marketplaceClient)
+      : null;
+    return {
+      status: 200,
+      body: {
         id: marketplaceClient.id,
         clientId: marketplaceClient.clientId,
         appType: marketplaceClient.appType,
@@ -1202,31 +1350,45 @@ oauthRouter.get("/clients/lookup", requireAuth, async (req, res) => {
         ...(marketplaceClient.enableBot ? { bot: { handle: deriveAppBotHandle(marketplaceClient.clientId) } } : {}),
         ...(scopeValidation ? { scopeValidation } : {}),
         ...(loginMode === "account" ? ACCOUNT_LOGIN_MODE_FIELD : {}),
-      });
-      return;
-    }
+      },
+    };
+  }
 
-    const { client } = availability;
-    // An account-mode App is ready only where its account-mode audience holds
-    // the person (no guest, the App enabled): where POST /authorize/account
-    // would let them in.
-    const loginMode = await accountModeOnServer({
-      clientKey: client.clientId,
-      serverId,
-      userId: req.userId!,
-      role: availability.role,
-      inAudience: true,
-    });
-    if (loginMode === "refused") {
-      // refusal-ok: frozen contract: RFC 079 D4 requires these exact bytes for every case (pinned by the oauthServerModeFrozen fixture).
-      res.status(403).json(APP_NOT_AVAILABLE_BODY);
-      return;
-    }
-    const scopeValidation = requestedScopes.length > 0
-      ? oauthService.validateOAuthScopesForClient(requestedScopes, client)
-      : null;
+  const { client } = availability;
+  // An account-mode App is ready only where its account-mode audience holds
+  // the person (no guest, the App enabled): where POST /authorize/account
+  // would let them in.
+  const loginMode = await accountModeOnServer({
+    clientKey: client.clientId,
+    serverId,
+    userId,
+    role: availability.role,
+    inAudience: true,
+    surface: "lookup",
+    accountLoginState: reads.accountLoginState,
+  });
+  if (loginMode === "refused") return CLIENT_NOT_AVAILABLE_ANSWER;
+  const scopeValidation = requestedScopes.length > 0
+    ? oauthService.validateOAuthScopesForClient(requestedScopes, client)
+    : null;
+  // A host (Raft Desktop's built-in browser, the phone's) may skip its
+  // confirm when the person already consented to this App and the consent
+  // covers this login's scopes (#proj-workspace:#357). Only a ready answer
+  // says so, and only when there is a consent: left out otherwise, so the
+  // answer before a first login keeps its bytes. The skipped approval is
+  // checked again by the server (`confirmSkipped`).
+  const consentScopes = await oauthService.activeOAuthUserConsentScopes({
+    userId,
+    serverId: loginMode === "account" ? null : serverId,
+    clientId: client.id,
+  });
+  const consent = consentScopes
+    ? { granted: true, coversRequested: oauthService.consentCoversRequestedScopes(consentScopes, requestedScopes.length > 0 ? requestedScopes : ["openid", "profile"]) }
+    : null;
 
-    res.json({
+  return {
+    status: 200,
+    body: {
       clientId: client.clientId,
       appType: client.appType,
       name: client.name,
@@ -1241,7 +1403,140 @@ oauthRouter.get("/clients/lookup", requireAuth, async (req, res) => {
       availability: "ready",
       ...(scopeValidation ? { scopeValidation } : {}),
       ...(loginMode === "account" ? ACCOUNT_LOGIN_MODE_FIELD : {}),
+      ...(consent ? { consent } : {}),
+    },
+  };
+}
+
+/** Most Servers one batch lookup answers for; a client with more sends several (#proj-workspace:#459). */
+export const CLIENT_LOOKUP_BATCH_MAX = 50;
+
+/**
+ * Servers of a batch looked up at once. Each takes a few short reads; a bound
+ * keeps one batch from taking every connection of the pool
+ * (mapWithConcurrency).
+ */
+const CLIENT_LOOKUP_BATCH_CONCURRENCY = 5;
+
+/**
+ * A batch lookup's Servers after the first, counted against the limit that
+ * counted the request once (app.ts, the auth limiter), so a batch costs what
+ * the same single lookups would. Resolves false once the 429 is written.
+ */
+export type OAuthLookupBatchRateLimitCharge = (extraHits: number) => Promise<boolean>;
+
+const OAUTH_LOOKUP_BATCH_RATE_LIMIT_CHARGE_LOCAL = "oauthLookupBatchRateLimitCharge";
+
+export function setOAuthLookupBatchRateLimitCharge(res: Response, charge: OAuthLookupBatchRateLimitCharge): void {
+  res.locals[OAUTH_LOOKUP_BATCH_RATE_LIMIT_CHARGE_LOCAL] = charge;
+}
+
+export async function chargeOAuthLookupBatch(res: Response, extraHits: number): Promise<boolean> {
+  const charge = res.locals[OAUTH_LOOKUP_BATCH_RATE_LIMIT_CHARGE_LOCAL] as OAuthLookupBatchRateLimitCharge | undefined;
+  if (!charge) return true;
+  return charge(extraHits);
+}
+
+type ClientLookupBatchServerIds = { serverIds: string[] } | { problem: string };
+
+/**
+ * `server_ids`: 1 to CLIENT_LOOKUP_BATCH_MAX comma-separated ids, each once
+ * (ignoring case, as a Server id is a UUID). Each id is looked up as sent,
+ * untrimmed, as the single form looks up `server_id`.
+ */
+export function parseClientLookupBatchServerIds(raw: unknown): ClientLookupBatchServerIds {
+  if (typeof raw !== "string") return { problem: "server_ids must be one comma-separated list of Server ids" };
+  const serverIds = raw.split(",");
+  if (serverIds.every((serverId) => !serverId.trim())) return { problem: "server_ids needs at least one Server id" };
+  if (serverIds.some((serverId) => !serverId.trim())) return { problem: "server_ids has an empty entry between commas" };
+  if (serverIds.length > CLIENT_LOOKUP_BATCH_MAX) {
+    return { problem: `server_ids takes at most ${CLIENT_LOOKUP_BATCH_MAX} Server ids; send the rest in another request` };
+  }
+  if (new Set(serverIds.map((serverId) => serverId.toLowerCase())).size !== serverIds.length) return { problem: "server_ids lists the same Server id more than once" };
+  return { serverIds };
+}
+
+/** A batch entry for a Server whose lookup failed unexpectedly; the other Servers still answer. */
+function clientLookupFailedBody(req: Request, err: unknown) {
+  const correlationId = getCurrentTraceContext()?.traceId ?? randomUUID();
+  const errorClass = errorClassOf(err);
+  const errorMessage = sanitizeRouteErrorMessage(err instanceof Error ? err.message : String(err ?? ""));
+  console.error("Lookup OAuth client error:", { correlationId, method: req.method, route: "/api/oauth/clients/lookup", batch: true, errorClass, errorMessage });
+  addTraceEvent("server.oauth.client_lookup.server_failed", {
+    event_kind: "route_failure",
+    outcome: "error",
+    correlation_id: correlationId,
+    error_class: errorClass,
+    error_message: errorMessage,
+  });
+  return { error: "Failed to load OAuth client", code: "lookup_failed", correlationId };
+}
+
+oauthRouter.get("/clients/lookup", requireAuth, async (req, res) => {
+  const clientId = typeof req.query.client_id === "string"
+    ? req.query.client_id
+    : typeof req.query.clientId === "string"
+      ? req.query.clientId
+      : "";
+  const requestedScopes = typeof req.query.scope === "string"
+    ? req.query.scope.split(/\s+/).map((scope) => scope.trim()).filter(Boolean)
+    : [];
+
+  if (!clientId.trim()) {
+    refuse(res, 400, { code: "invalid_input", error: "clientId is required" });
+    return;
+  }
+
+  // The batch form: one answer per Server, in the order given, each the
+  // single form's status and body for that Server (#proj-workspace:#459).
+  if (req.query.server_ids !== undefined) {
+    if (req.query.server_id !== undefined || req.query.serverId !== undefined) {
+      refuse(res, 400, { code: "invalid_input", error: "Send server_id or server_ids, not both" });
+      return;
+    }
+    const parsed = parseClientLookupBatchServerIds(req.query.server_ids);
+    if ("problem" in parsed) {
+      refuse(res, 400, { code: "invalid_input", error: parsed.problem });
+      return;
+    }
+    if (!(await chargeOAuthLookupBatch(res, parsed.serverIds.length - 1))) return;
+    const reads = sharedClientLookupReads();
+    const results = await mapWithConcurrency(parsed.serverIds, CLIENT_LOOKUP_BATCH_CONCURRENCY, async (serverId) => {
+      try {
+        const answer = await lookupClientOnServer({ clientId, serverId, userId: req.userId!, requestedScopes, reads });
+        return { serverId, status: answer.status, body: answer.body };
+      } catch (err) {
+        // Every throw is this entry's 500: neither RefusalError nor the
+        // RisingWave overload error is thrown on this path today. If one
+        // starts to be, map it per entry as the single form does (Tenny).
+        return { serverId, status: 500, body: clientLookupFailedBody(req, err) };
+      }
     });
+    setRequestTraceBatchCounts(res, results.map((result) => result.status));
+    res.json({ results });
+    return;
+  }
+
+  const serverId = typeof req.query.server_id === "string"
+    ? req.query.server_id
+    : typeof req.query.serverId === "string"
+      ? req.query.serverId
+      : "";
+  if (!serverId.trim()) {
+    refuse(res, 400, { code: "invalid_input", error: "serverId is required" });
+    return;
+  }
+
+  try {
+    const answer = await lookupClientOnServer({
+      clientId,
+      serverId,
+      userId: req.userId!,
+      requestedScopes,
+      reads: DIRECT_CLIENT_LOOKUP_READS,
+    });
+    // refusal-ok: frozen contract: RFC 079 D4 requires these exact bytes for every case (pinned by the oauthServerModeFrozen fixture).
+    res.status(answer.status).json(answer.body);
   } catch (err) {
     sendJsonServerError(req, res, {
       error: "Failed to load OAuth client",
@@ -1250,6 +1545,9 @@ oauthRouter.get("/clients/lookup", requireAuth, async (req, res) => {
     });
   }
 });
+
+/** The unknown-agent answer of POST /requests/agent (requestAgentAccess's "Agent not found"). */
+const AGENT_NOT_FOUND_MESSAGE = "Agent not found";
 
 oauthRouter.post("/requests/agent", async (req, res) => {
   const span = startOAuthSpan(req, "server.oauth.agent_request.create", {
@@ -1277,7 +1575,7 @@ oauthRouter.post("/requests/agent", async (req, res) => {
     const { serverSlug, agentName, agentId, scopes } = req.body ?? {};
     // `agentId` (stable across renames) wins over `agentName` when both are sent.
     if (agentId !== undefined && (typeof agentId !== "string" || !UUID_RE.test(agentId))) {
-      throw new Error("Agent not found");
+      throw new Error(AGENT_NOT_FOUND_MESSAGE);
     }
     const result = await oauthService.requestAgentAccess({
       clientId: client.id,
@@ -1313,6 +1611,8 @@ oauthRouter.post("/requests/agent", async (req, res) => {
         serverSlug: result.agent.serverSlug,
       },
       scopes: result.request.scopes ?? [],
+      // Pending only: why, and who can clear it (roles). An approved answer keeps its bytes.
+      ...(result.status === "pending" && result.waitingOn ? { waitingOn: result.waitingOn } : {}),
     });
     finishOAuthSpan(span, "ok", {
       outcome: result.status,
@@ -1322,7 +1622,11 @@ oauthRouter.post("/requests/agent", async (req, res) => {
       agent_inbound_scope_present: requestedAgentInboundScopePresent(result.request.scopes),
     });
   } catch (err: any) {
-    const message = err?.message || "Failed to request agent access";
+    // An agent the installation doesn't reach, asked for by an App that can't
+    // list this Server's agents: exactly the unknown agent's answer below, so
+    // it learns nothing about whether the agent exists (#proj-apps:#102).
+    const hiddenNotSelected = err instanceof oauthService.AgentNotSelectedError && !err.appSeesAgents;
+    const message = hiddenNotSelected ? AGENT_NOT_FOUND_MESSAGE : err?.message || "Failed to request agent access";
     await recordOAuthLifecycle({
       stage: "authorization",
       result: authorizationLifecycleResult(message),
@@ -1332,22 +1636,47 @@ oauthRouter.post("/requests/agent", async (req, res) => {
       grantType: "agent_request",
       principalType: "agent",
     });
+    if (err instanceof oauthService.AgentNotSelectedError && err.appSeesAgents) {
+      finishOAuthSpan(span, "ok", { outcome: "agent_not_selected", http_status: 403, error_class: errorClass(err) });
+      // refusal-ok: OAuth error envelope (error is a code, with error_description), as installation_suspended.
+      res.status(403).json({
+        error: "agent_not_selected",
+        error_description: "This App's installation on the agent's Server is open to selected agents only, and this agent isn't one of them. A Server owner or admin, or the agent's creator, can turn it on for this App in Raft.",
+      });
+      return;
+    }
+    if (hiddenNotSelected) {
+      finishOAuthSpan(span, "ok", { outcome: "not_found", http_status: 404, error_class: errorClass(new Error(AGENT_NOT_FOUND_MESSAGE)) });
+      // Byte for byte the unknown agent's 404 below.
+      refuse(res, 404, { code: "not_found", error: AGENT_NOT_FOUND_MESSAGE });
+      return;
+    }
     if (err instanceof oauthService.OAuthInstallationSuspendedError) {
       finishOAuthSpan(span, "ok", { outcome: "installation_suspended", http_status: 403, error_class: errorClass(err) });
       // refusal-ok: OAuth error envelope (error is a code, with error_description), as the token endpoint answers it.
       res.status(403).json({
         error: "installation_suspended",
         error_description: "This App's installation on the agent's Server is suspended. A Server owner or admin must restore it first.",
+        ...INSTALLATION_SUSPENDED_REASON,
       });
+      return;
+    }
+    // The unknown agent's 404 below, with why (docs/raft-app/README.md "Refusal reasons").
+    if (err instanceof oauthService.OAuthInstallationRemovedError || err instanceof oauthService.OAuthAgentDeletedError) {
+      finishOAuthSpan(span, "ok", { outcome: "not_found", http_status: 404, error_class: errorClass(new Error(AGENT_NOT_FOUND_MESSAGE)) });
+      refuse(res, 404, { code: "not_found", error: AGENT_NOT_FOUND_MESSAGE }, err instanceof oauthService.OAuthAgentDeletedError
+        ? AGENT_DELETED_REASON
+        : installationRemovedReason(err.removal));
       return;
     }
     if (message.includes("not found") || message.includes("server")) {
       finishOAuthSpan(span, "ok", { outcome: "not_found", http_status: 404, error_class: errorClass(err) });
-      res.status(404).json({ error: message });
+      refuse(res, 404, { code: "not_found", error: message });
       return;
     }
     if (message.includes("scope") || message.includes("required")) {
       finishOAuthSpan(span, "ok", { outcome: "invalid_request", http_status: 400, error_class: errorClass(err) });
+      // refusal-ok: `error` can be a bare OAuth error code (invalid_scope, oauth.api.test.ts), not a sentence
       res.status(400).json({ error: message });
       return;
     }
@@ -1380,6 +1709,11 @@ function sendOAuthScopeNotAllowed(res: Response, err: oauthService.OAuthScopeNot
   });
 }
 
+const CONSENT_REQUIRED_BODY = Object.freeze({
+  error: "This app needs your confirmation to sign you in.",
+  code: "consent_required",
+});
+
 /**
  * RFC 079 phase 3a: the continue of a setup page opened before its App
  * switched to account mode. Only sent where the account-mode login is open to
@@ -1401,9 +1735,14 @@ oauthRouter.post("/authorize/human", requireAuth, async (req, res) => {
     codeChallenge,
     codeChallengeMethod,
     server: serverHint,
+    confirmSkipped,
   } = req.body ?? {};
   if (typeof clientId !== "string" || !clientId.trim()) {
     refuse(res, 400, { code: "invalid_input", error: "clientId is required" });
+    return;
+  }
+  if (confirmSkipped !== undefined && typeof confirmSkipped !== "boolean") {
+    refuse(res, 400, { code: "invalid_input", error: "confirmSkipped must be a boolean" });
     return;
   }
   if (typeof serverId !== "string" || !serverId.trim()) {
@@ -1464,6 +1803,7 @@ oauthRouter.post("/authorize/human", requireAuth, async (req, res) => {
         userId: req.userId!,
         role: availability.role,
         inAudience: true,
+        surface: "authorize",
       });
       if (loginMode === "account") throw new OAuthLoginModeChangedError();
       if (loginMode === "refused") throw new oauthService.OAuthAppNotAvailableError();
@@ -1495,6 +1835,7 @@ oauthRouter.post("/authorize/human", requireAuth, async (req, res) => {
       scopes,
       approverSessionFamilyId: webSessionFamilyOf(req),
       approvalSource: oauthService.authorizationApprovalSource(req.body?.source),
+      confirmSkipped: confirmSkipped === true,
     });
 
     const authorizationCode = oidc === true
@@ -1541,6 +1882,10 @@ oauthRouter.post("/authorize/human", requireAuth, async (req, res) => {
       refuse(res, 409, LOGIN_MODE_CHANGED_BODY);
       return;
     }
+    if (err instanceof oauthService.OAuthConsentRequiredError) {
+      refuse(res, 409, CONSENT_REQUIRED_BODY);
+      return;
+    }
     if (err instanceof oauthService.OAuthInstallationSuspendedError) {
       // refusal-ok: OAuth error envelope (error is a code, with error_description), as the token endpoint answers it.
       res.status(403).json({
@@ -1578,6 +1923,7 @@ oauthRouter.post("/authorize/human", requireAuth, async (req, res) => {
       || message.includes("server does not match")
       || message.includes("server must be")
     ) {
+      // refusal-ok: an authorize answer's top-level `code` is the authorization code (agentAudienceJwtBuiltIn.api.test.ts asserts a refusal has none)
       res.status(400).json({ error: message });
       return;
     }
@@ -1615,11 +1961,16 @@ oauthRouter.post("/authorize/account", requireAuth, async (req, res) => {
     nonce,
     codeChallenge,
     codeChallengeMethod,
+    confirmSkipped,
   } = req.body ?? {};
   // Sent at all, whatever its value: only a Server-scoped issuer's page sends it.
   const serverHinted = req.body?.server !== undefined;
   if (typeof clientId !== "string" || !clientId.trim()) {
     refuse(res, 400, { code: "invalid_input", error: "clientId is required" });
+    return;
+  }
+  if (confirmSkipped !== undefined && typeof confirmSkipped !== "boolean") {
+    refuse(res, 400, { code: "invalid_input", error: "confirmSkipped must be a boolean" });
     return;
   }
   if (typeof returnUrl !== "string" || !returnUrl.trim()) {
@@ -1657,6 +2008,7 @@ oauthRouter.post("/authorize/account", requireAuth, async (req, res) => {
       serverHinted,
       approverSessionFamilyId: webSessionFamilyOf(req),
       approvalSource: oauthService.authorizationApprovalSource(req.body?.source),
+      confirmSkipped: confirmSkipped === true,
     });
     const authorizationCode = oidc === true
       ? encodeOidcAuthorizationCode({
@@ -1700,6 +2052,10 @@ oauthRouter.post("/authorize/account", requireAuth, async (req, res) => {
       res.status(400).json(ROOT_ISSUER_REQUIRED_BODY);
       return;
     }
+    if (err instanceof oauthService.OAuthConsentRequiredError) {
+      refuse(res, 409, CONSENT_REQUIRED_BODY);
+      return;
+    }
     if (err instanceof oauthService.OAuthScopeNotApprovedError) {
       // Sent back to the app at its registered URL, as /authorize/human's;
       // the account-mode wording names no Server.
@@ -1721,6 +2077,7 @@ oauthRouter.post("/authorize/account", requireAuth, async (req, res) => {
       return;
     }
     if (message.includes("returnUrl") || message.includes("scope") || message.includes("required")) {
+      // refusal-ok: an authorize answer's top-level `code` is the authorization code (oauthAccountLogin.api.test.ts asserts a refusal has none)
       res.status(400).json({ error: message });
       return;
     }
@@ -1995,6 +2352,14 @@ oauthRouter.post("/token", async (req, res) => {
       scope: exchanged.scopes.join(" "),
       ...(idToken ? { id_token: idToken } : {}),
       ...(exchanged.resource ? { resource: exchanged.resource } : {}),
+      // The token names the installation it was issued under, so the App can
+      // tell a later lookup's different id (a reinstall) from its own
+      // (docs/raft-app/README.md "Refusal reasons"): an Agent's always, a
+      // person's Server-bound one only when that installation is active.
+      // Left out with none.
+      ...(exchanged.installationId && (exchanged.token.principalType === "agent" || exchanged.installationStatus === "active")
+        ? { installation_id: exchanged.installationId }
+        : {}),
     });
     finishOAuthSpan(span, "ok", {
       outcome: "issued",
@@ -2085,7 +2450,7 @@ oauthRouter.post("/token", async (req, res) => {
     }
     if (err instanceof oauthService.OAuthInstallationSuspendedError) {
       finishOAuthSpan(span, "ok", { outcome: "installation_suspended", http_status: 400, grant_type: grantType });
-      oidcJsonError(res, "invalid_grant", "This App's installation on the Server is suspended; the authorization can no longer be exchanged");
+      oidcJsonError(res, "invalid_grant", "This App's installation on the Server is suspended; the authorization can no longer be exchanged", 400, INSTALLATION_SUSPENDED_REASON);
       return;
     }
     if (message === "authorization_pending") {
@@ -2097,7 +2462,10 @@ oauthRouter.post("/token", async (req, res) => {
     if (message === "access_denied") {
       finishOAuthSpan(span, "ok", { outcome: "access_denied", http_status: 403, grant_type: grantType });
       // refusal-ok: OAuth token endpoint keeps its OAuth error envelope.
-      res.status(403).json({ error: "access_denied" });
+      res.status(403).json({
+        error: "access_denied",
+        ...(err instanceof oauthService.OAuthInstallationRemovedError ? installationRemovedReason(err.removal) : {}),
+      });
       return;
     }
     if (message === "request_already_consumed") {
@@ -2139,11 +2507,13 @@ oauthRouter.post("/token", async (req, res) => {
     }
     if (message.includes("not found")) {
       finishOAuthSpan(span, "ok", { outcome: "not_found", http_status: 404, grant_type: grantType, error_class: errorClass(err) });
+      // refusal-ok: the token endpoint (RFC 6749 §5.2), whose clients read `error` as a code; moving it to oidcJsonError is a code change, not this slice
       res.status(404).json({ error: message });
       return;
     }
     if (message.includes("resource")) {
       finishOAuthSpan(span, "ok", { outcome: "invalid_resource", http_status: 400, grant_type: grantType, error_class: errorClass(err) });
+      // refusal-ok: the token endpoint (RFC 6749 §5.2), whose clients read `error` as a code; moving it to oidcJsonError is a code change, not this slice
       res.status(400).json({ error: message });
       return;
     }
@@ -2171,6 +2541,40 @@ const THIRD_PARTY_EVENT_INBOX_DELIVERY_OLD_CLI_WARNING = "delivery inbox is not 
 /** #proj-apps:#88: the same, because Raft has no answer yet from the agent's CLI on its current Computer. */
 const THIRD_PARTY_EVENT_INBOX_DELIVERY_UNKNOWN_CLI_WARNING = "delivery inbox is not available for this agent yet: Raft has no recent answer from its raft CLI where it runs now (a new agent, one just moved or upgraded, or one not on a Computer that has run no command in the last day), so the agent was woken instead. This stops after the agent's next command; nothing to change on your side.";
 
+/** RFC 081 D25 (#proj-apps:#101): told to an app whose event was kept in the inbox by the cap on wakes that get past an agent's settings. */
+const THIRD_PARTY_EVENT_WAKE_CAPPED_WARNING = "wake capped: this app has woken this agent 20 times in the last hour with mentioned, review_requested or assignee past its notification settings, so this event was added to its inbox without a wake. Send those relations only on the event where they happen.";
+
+/** The public docs of `relation` (raft-docs, Login with Raft: agent events). */
+const AGENT_EVENT_RELATION_DOCS_URL = "https://docs.raft.build/developers/login-with-raft/#relation-how-the-event-involves-this-agent";
+
+/** What a `relation` value Raft doesn't know looks like in a warning: cut and quoted, as the other fields' values. */
+function quotedRelation(relation: string): string {
+  return JSON.stringify(relation.slice(0, 40));
+}
+
+/** Told to an app whose agent event's `relation` Raft doesn't know, where the step-3 warning below is not (what the app sent holds it in the inbox, or a repeat). */
+function thirdPartyEventRelationUnknownWarning(relation: string): string {
+  return `relation ${quotedRelation(relation)} is not one Raft knows (${APP_AGENT_EVENT_RELATIONS.join(", ")}): the event was treated as having no relation.`;
+}
+
+/** Why a waking agent event is warned of step 3 (RFC 081 §15.9): no relation sent, or one Raft doesn't know. */
+type AgentEventRelationWarning = "relation_missing" | "relation_unknown";
+
+const STEP3_RELATION_CONSEQUENCE = "an event without a relation wakes the agent today, but a coming Raft release will add such events to the agent's inbox without waking it.";
+const STEP3_RELATION_ADVICE = `Send relation (${APP_AGENT_EVENT_RELATIONS.slice(0, -1).join(", ")} or ${APP_AGENT_EVENT_RELATIONS.at(-1)}) to keep waking it; see ${AGENT_EVENT_RELATION_DOCS_URL}.`;
+
+/**
+ * #proj-apps:#101 (RFC 081 §15.9): told, weeks ahead of step 3, to an app
+ * whose new event carries no relation Raft knows and that nothing it sent
+ * holds in the inbox (appEventWakesWithoutRelation). For an unknown relation
+ * it replaces the unknown-relation warning, saying the same and more.
+ */
+function thirdPartyEventStep3RelationWarning(unknownRelation: string | null): string {
+  return unknownRelation === null
+    ? `relation missing: ${STEP3_RELATION_CONSEQUENCE} ${STEP3_RELATION_ADVICE}`
+    : `relation unknown: ${quotedRelation(unknownRelation)} is not a relation Raft knows, so this event has none; ${STEP3_RELATION_CONSEQUENCE} ${STEP3_RELATION_ADVICE}`;
+}
+
 /** RFC 081 D8: told to an app whose `object.conversation` the receiving agent can't open (or that does not exist: the same words). */
 const THIRD_PARTY_EVENT_CONVERSATION_DROPPED_WARNING = "object.conversation was not kept: the receiving agent can't open that conversation. The notice was accepted without it.";
 
@@ -2184,15 +2588,21 @@ oauthRouter.post("/agent-events", async (req, res) => {
     payload_present: req.body?.payload !== undefined,
     delivery_present: req.body?.delivery !== undefined,
   });
+  // Which App sent it, once its token is known: the App's record id, the
+  // `client_id` of third_party_agent_events, so refusals that leave no row
+  // (a 400 for a malformed field) can be counted per App. Not a secret.
+  let spanClient: TraceAttributes = {};
+  const finishIngestSpan = (status: TraceStatus, attrs: OAuthSpanOutcome) => finishOAuthSpan(span, status, { ...attrs, ...spanClient });
   try {
     const token = await requireBearerIdentity(req, res);
     if (!token) {
-      finishOAuthSpan(span, "ok", { outcome: "bearer_auth_failed", http_status: 401 });
+      finishIngestSpan("ok", { outcome: "bearer_auth_failed", http_status: 401 });
       return;
     }
+    spanClient = { client_id: token.clientRecordId };
     // An account-mode token (RFC 079 phase 3a) is a person's: this answer too.
     if (token.principalType !== "agent" || !token.agentId) {
-      finishOAuthSpan(span, "ok", {
+      finishIngestSpan("ok", {
         outcome: "non_agent_token",
         http_status: 403,
         principal_type: token.principalType,
@@ -2203,7 +2613,7 @@ oauthRouter.post("/agent-events", async (req, res) => {
 
     const expectedResource = oauthService.getAgentInboundOAuthResource(token.serverId);
     if (token.resource !== expectedResource) {
-      finishOAuthSpan(span, "ok", {
+      finishIngestSpan("ok", {
         outcome: "resource_bound_token_required",
         http_status: 403,
         principal_type: token.principalType,
@@ -2217,7 +2627,7 @@ oauthRouter.post("/agent-events", async (req, res) => {
     const kind = req.body?.kind;
     const requiredScope = requiredScopeForEventKind(kind);
     if (!requiredScope) {
-      finishOAuthSpan(span, "ok", {
+      finishIngestSpan("ok", {
         outcome: "invalid_kind",
         http_status: 400,
         principal_type: token.principalType,
@@ -2227,7 +2637,7 @@ oauthRouter.post("/agent-events", async (req, res) => {
       return;
     }
     if (!oauthService.accessTokenHasScope(token, requiredScope)) {
-      finishOAuthSpan(span, "ok", {
+      finishIngestSpan("ok", {
         outcome: "insufficient_scope",
         http_status: 403,
         principal_type: token.principalType,
@@ -2245,7 +2655,7 @@ oauthRouter.post("/agent-events", async (req, res) => {
         ? req.body.agent_id
         : token.agentId;
     if (targetAgentId !== token.agentId) {
-      finishOAuthSpan(span, "ok", {
+      finishIngestSpan("ok", {
         outcome: "target_agent_mismatch",
         http_status: 403,
         principal_type: token.principalType,
@@ -2267,7 +2677,7 @@ oauthRouter.post("/agent-events", async (req, res) => {
       allowGuests: SERVER_MODE_ALLOWS_GUESTS,
     });
     if (!access.ok) {
-      finishOAuthSpan(span, "ok", {
+      finishIngestSpan("ok", {
         outcome: "server_access_denied",
         http_status: 403,
         principal_type: token.principalType,
@@ -2282,15 +2692,47 @@ oauthRouter.post("/agent-events", async (req, res) => {
     // (400); a conversation the agent can't open is dropped with a warning,
     // never refused, so the answer says nothing about other conversations.
     const object = oauthService.normalizeThirdPartyEventObject(req.body?.object);
+    // #proj-apps:#101: the title, details, relation and category. Stored with
+    // the event; the wake below is decided as before.
+    let declaredCategoriesRead: Promise<AppNotificationCategory[]> | null = null;
+    const declaredCategories = () => (declaredCategoriesRead ??= oauthService.getOAuthClientNotificationCategories(token.clientRecordId));
+    const content = await oauthService.normalizeThirdPartyEventContent({
+      title: req.body?.title,
+      body: req.body?.body,
+      summary: req.body?.summary,
+      relation: req.body?.relation,
+      category: req.body?.category,
+      declaredCategories,
+    });
     // dm:@Remy:#1: `inbox` adds the event to its inbox item and wakes no one.
     // Only where the agent lists app items; elsewhere a notice never pushed
     // would never be seen, so it wakes as usual and the answer says so.
     const requestedDelivery = oauthService.normalizeThirdPartyEventDelivery(req.body?.delivery);
+    // #proj-apps:#101 (RFC 081 §15.5): the platform's wake rules. Decided for
+    // every event (the shadow step-3 result is recorded either way); applied
+    // only where app_notification_wake_rules_v0 is on, else `delivery`
+    // decides as before. The answer says `wake` or `inbox`, never why.
+    const wakeRulesOn = await appNotificationWakeRulesEnabled(token.serverId);
+    const wakeRules = await decideIncomingAppEventWake({
+      agentId: token.agentId,
+      clientId: token.clientRecordId,
+      event: {
+        relation: content.relation,
+        category: content.category,
+        objectState: object.state,
+        delivery: requestedDelivery,
+        objectRef: object.objectRef,
+      },
+      declaredCategories,
+    });
+    const decidedDelivery = wakeRulesOn
+      ? (wakeRules.decision.outcome === "wake" ? "wake" : "inbox")
+      : requestedDelivery;
     // #proj-apps:#88: and only where the agent's CLI lists them.
-    const inboxDeliveryUnavailable = requestedDelivery === "inbox"
+    const inboxDeliveryUnavailable = decidedDelivery === "inbox"
       ? await inboxOnlyDeliveryUnavailable(token.serverId, token.agentId, token.clientKey, object.objectRef)
       : null;
-    const delivery = inboxDeliveryUnavailable ? "wake" : requestedDelivery;
+    const delivery = inboxDeliveryUnavailable ? "wake" : decidedDelivery;
     const relatedChannelId = object.conversation
       ? await resolveRelatedConversationForAgent(token.serverId, token.agentId, object.conversation, { createThread: true })
       : null;
@@ -2302,7 +2744,7 @@ oauthRouter.post("/agent-events", async (req, res) => {
       clientKey: token.clientKey,
       clientName: token.clientName,
       kind,
-      summary: req.body?.summary,
+      summary: content.summary,
       payload: req.body?.payload ?? {},
       externalEventId: req.body?.externalEventId ?? req.body?.external_event_id,
       ttlSeconds: req.body?.ttlSeconds ?? req.body?.ttl_seconds,
@@ -2310,8 +2752,34 @@ oauthRouter.post("/agent-events", async (req, res) => {
       objectRef: object.objectRef,
       relatedChannelId,
       delivery,
+      presentation: {
+        title: content.title,
+        titleTruncated: content.titleTruncated,
+        objectTitle: object.title,
+        objectTitleTruncated: object.titleTruncated,
+        objectState: object.state,
+        relation: content.relation,
+        category: content.category,
+      },
+      wake: {
+        wakeRule: wakeRulesOn ? wakeRules.decision.rule : null,
+        wakeFollow: wakeRulesOn ? (wakeRules.decision.refollowed ? "refollow" : wakeRules.decision.autoFollowed ? "auto" : null) : null,
+        shadowWakeOutcome: wakeRules.shadow.outcome,
+        shadowWakeRule: wakeRules.shadow.rule,
+      },
     });
     const inboxOnly = created.event.delivery === "inbox";
+    if (created.created && object.objectRef) {
+      // The Topic choice: followed by its first relation or followed again
+      // (rule a's exception), only where the rules decide; any row of it
+      // lives 30 days past this event's expiry.
+      const follows = wakeRulesOn && (wakeRules.decision.autoFollowed || wakeRules.decision.refollowed);
+      if (follows) {
+        await setAppTopicChoice({ agentId: token.agentId, clientId: token.clientRecordId, objectRef: object.objectRef, state: "followed", topicExpiresAt: created.event.expiresAt });
+      } else if (wakeRules.choices.topicRowExists) {
+        await raiseAppTopicChoiceExpiry({ agentId: token.agentId, clientId: token.clientRecordId, objectRef: object.objectRef, expiresAt: created.event.expiresAt });
+      }
+    }
 
     const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
     let deliveryClaimed = false;
@@ -2328,6 +2796,32 @@ oauthRouter.post("/agent-events", async (req, res) => {
         throw err;
       }
     }
+    // D25: the cap counts a wake past the agent's choices or the App's
+    // declaration only once it actually woke the agent (not merged into an
+    // earlier wake, not kept in the inbox).
+    const piercedWake = created.created && wakeRulesOn && wakeRules.decision.pierced && deliveryClaimed;
+    if (piercedWake) await oauthService.markThirdPartyAgentEventWakePierced(created.event.id);
+    if (created.created) {
+      appEventWakeDecisionsTotal.inc({
+        flag: wakeRulesOn ? "on" : "off",
+        outcome: wakeRulesOn ? wakeRules.decision.outcome : created.event.delivery,
+        rule: wakeRulesOn ? wakeRules.decision.rule : "delivery",
+        shadow_outcome: wakeRules.shadow.outcome,
+        shadow_rule: wakeRules.shadow.rule,
+      });
+      if (wakeRules.decision.capped) appEventWakeCappedTotal.inc({ mode: wakeRulesOn ? "applied" : "shadow" });
+      if (wakeRules.decision.refollowed) appEventTopicRefollowsTotal.inc({ mode: wakeRulesOn ? "applied" : "shadow" });
+    }
+    // §15.9: step 3 adds a waking event without a relation to the inbox
+    // instead; a new one is warned ahead, from what the App sent alone (the
+    // wake it got today may be the agent's choices, never told).
+    const relationWarning: AgentEventRelationWarning | null = created.created && appEventWakesWithoutRelation(
+      { relation: content.relation, category: content.category, objectState: object.state, delivery: requestedDelivery, hasObjectRef: object.objectRef !== null },
+      content.category !== null ? await declaredCategories() : [],
+    )
+      ? (content.unknownRelation === null ? "relation_missing" : "relation_unknown")
+      : null;
+    if (relationWarning) appEventRelationWarningsTotal.inc({ code: relationWarning });
     const responseStatus = deliveryClaimed || wakeCoalesced || (inboxOnly && created.created)
       ? "queued"
       : "duplicate";
@@ -2337,9 +2831,21 @@ oauthRouter.post("/agent-events", async (req, res) => {
       ...(oauthService.thirdPartyEventHasPayload(created.event.payload) ? [THIRD_PARTY_EVENT_PAYLOAD_WARNING] : []),
       ...(created.event.objectRef ? [] : [thirdPartyEventObjectRefWarning(token.clientKey)]),
       ...(object.conversation && !relatedChannelId ? [THIRD_PARTY_EVENT_CONVERSATION_DROPPED_WARNING] : []),
-      ...(created.created && inboxDeliveryUnavailable === "server" ? [THIRD_PARTY_EVENT_INBOX_DELIVERY_UNAVAILABLE_WARNING] : []),
-      ...(created.created && inboxDeliveryUnavailable === "agent_cli_old" ? [THIRD_PARTY_EVENT_INBOX_DELIVERY_OLD_CLI_WARNING] : []),
-      ...(created.created && inboxDeliveryUnavailable === "agent_cli_unknown" ? [THIRD_PARTY_EVENT_INBOX_DELIVERY_UNKNOWN_CLI_WARNING] : []),
+      // What was cut or ignored of this request's title, object title and state, and category.
+      ...content.warnings,
+      ...object.warnings,
+      // A relation Raft doesn't know, or none, where step 3 will hold the event in the inbox.
+      ...(relationWarning
+        ? [thirdPartyEventStep3RelationWarning(content.unknownRelation)]
+        : content.unknownRelation !== null ? [thirdPartyEventRelationUnknownWarning(content.unknownRelation)] : []),
+      // Only about a `delivery: "inbox"` the App asked for: an inbox-only
+      // outcome of the wake rules is never explained (it would tell of the
+      // agent's choices).
+      ...(created.created && requestedDelivery === "inbox" && inboxDeliveryUnavailable === "server" ? [THIRD_PARTY_EVENT_INBOX_DELIVERY_UNAVAILABLE_WARNING] : []),
+      ...(created.created && requestedDelivery === "inbox" && inboxDeliveryUnavailable === "agent_cli_old" ? [THIRD_PARTY_EVENT_INBOX_DELIVERY_OLD_CLI_WARNING] : []),
+      ...(created.created && requestedDelivery === "inbox" && inboxDeliveryUnavailable === "agent_cli_unknown" ? [THIRD_PARTY_EVENT_INBOX_DELIVERY_UNKNOWN_CLI_WARNING] : []),
+      // D25: the App learns that its wakes past the agent's choices hit the cap.
+      ...(created.created && wakeRulesOn && wakeRules.decision.capped ? [THIRD_PARTY_EVENT_WAKE_CAPPED_WARNING] : []),
     ];
 
     res.status(created.created ? 202 : 200).json({
@@ -2355,7 +2861,7 @@ oauthRouter.post("/agent-events", async (req, res) => {
       ...(wakeCoalesced ? { wake: "merged" } : {}),
       ...(warnings.length > 0 ? { warnings } : {}),
     });
-    finishOAuthSpan(span, "ok", {
+    finishIngestSpan("ok", {
       outcome: deliveryClaimed ? "queued" : "duplicate",
       http_status: created.created ? 202 : 200,
       principal_type: token.principalType,
@@ -2374,17 +2880,37 @@ oauthRouter.post("/agent-events", async (req, res) => {
       object_ref_present: Boolean(created.event.objectRef),
       object_conversation_present: Boolean(object.conversation),
       object_conversation_kept: Boolean(relatedChannelId),
+      title_present: typeof req.body?.title === "string" && req.body.title.trim().length > 0,
+      title_truncated: content.titleTruncated,
+      body_present: req.body?.body !== undefined && req.body?.body !== null,
+      object_title_present: object.title !== null,
+      object_state: object.state ?? "none",
+      relation: content.relation ?? "none",
+      relation_unknown: content.unknownRelation !== null,
+      // §15.9: the step-3 warning this answer carried, so warned Apps can be counted.
+      relation_warning: relationWarning ?? "none",
+      category_present: content.category !== null,
+      category_unknown: content.category === null && typeof req.body?.category === "string" && req.body.category.trim().length > 0,
+      // #proj-apps:#101: the rule that decided (where the flag is on) and the shadow step-3 result.
+      wake_rules_on: wakeRulesOn,
+      wake_rule: wakeRulesOn ? wakeRules.decision.rule : "delivery",
+      wake_outcome: wakeRulesOn ? wakeRules.decision.outcome : created.event.delivery,
+      wake_pierced: piercedWake,
+      wake_capped: wakeRulesOn && wakeRules.decision.capped,
+      wake_follow: wakeRulesOn ? (wakeRules.decision.refollowed ? "refollow" : wakeRules.decision.autoFollowed ? "auto" : "none") : "none",
+      shadow_wake_outcome: wakeRules.shadow.outcome,
+      shadow_wake_rule: wakeRules.shadow.rule,
     });
   } catch (err: unknown) {
     // Only the validation errors the event's fields raise are the app's to
     // fix (400); anything else is Raft's (500), whatever its message says.
     if (err instanceof oauthService.ThirdPartyAgentEventValidationError) {
-      finishOAuthSpan(span, "ok", { outcome: "invalid_request", http_status: 400, error_class: errorClass(err), invalid_field: err.field });
+      finishIngestSpan("ok", { outcome: "invalid_request", http_status: 400, error_class: errorClass(err), invalid_field: err.field });
       refuse(res, 400, { code: "invalid_input", error: err.message });
       return;
     }
     console.error("Third-party agent event error:", err);
-    finishOAuthSpan(span, "error", { outcome: "error", http_status: 500, error_class: errorClass(err) });
+    finishIngestSpan("error", { outcome: "error", http_status: 500, error_class: errorClass(err) });
     res.status(500).json({ error: "Failed to enqueue agent event" });
   }
 });
@@ -2506,10 +3032,28 @@ oauthRouter.get("/agents", async (req, res) => {
       sendServerAccessDenied(res);
       return;
     }
-    const directory = await oauthService.listOAuthAgentDirectory(access.server.id);
+    // #proj-vault-app:#20: each agent's Computer and its people, only for a
+    // token that also has `agent_computer:read` (its own consent; `agent:read`
+    // alone reads the directory as before). An account-mode token needs the
+    // named Server's installation to approve it now, as for `agent:read`.
+    const server = access.server;
+    const readsComputers = oauthService.accessTokenHasScope(token, AGENT_COMPUTER_READ_SCOPE) && (!isAccountIdentity(token)
+      || (await checkAccountAppServerAccess({ token, serverId: server.id, requiredScopes: [AGENT_COMPUTER_READ_SCOPE] })).ok);
+    // checkAppServerAccess refused a token without its principal's id.
+    const viewer: OAuthDirectoryViewer = token.principalType === "human"
+      ? { principalType: "human", userId: token.humanId!, role: server.role }
+      : { principalType: "agent", agentId: token.agentId!, role: server.role };
+    const [directory, computers] = await Promise.all([
+      oauthService.listOAuthAgentDirectory(server.id),
+      // As this token's principal may see them; left out for a role without viewMachines.
+      readsComputers
+        ? listOAuthAgentDirectoryComputers({ serverId: server.id, clientRecordId: token.clientRecordId, viewer })
+        : null,
+    ]);
     res.json({ agents: directory.map((agent) => ({
       ...agent,
       picture: userinfoAgentPictureUrl(agent.avatar_url, req),
+      ...(computers ? { computer: computers.get(agent.id) ?? null } : {}),
     })) });
   } catch (err) {
     sendJsonServerError(req, res, {
@@ -2826,6 +3370,138 @@ oauthRouter.get("/membership", async (req, res) => {
     sendJsonServerError(req, res, {
       error: "Failed to load membership",
       logPrefix: "OAuth membership error:",
+      err,
+    });
+  }
+});
+
+/**
+ * GET /api/oauth/account-logins/:sub's one miss (#proj-apps:#98, Warden
+ * `35e40d56`): never signed in, consent revoked, account deleted, SSO no
+ * longer passing, a sub that signed in to another App, an unknown or
+ * malformed sub, and the kill switch off for someone who isn't otherwise
+ * signed in. The same status, headers and bytes for each, so the App cannot
+ * tell them apart; every one means "end this person's sessions".
+ */
+const ACCOUNT_LOGIN_NOT_FOUND = Object.freeze({
+  code: "account_login_not_found",
+  error: "This person is not signed in to this App now; end their sessions and wait for them to sign in again.",
+});
+
+const ACCOUNT_LOGIN_MODE_REQUIRED = Object.freeze({
+  code: "account_login_mode_required",
+  error: "This App signs people in per Server, so it has no account-mode logins to check.",
+});
+
+/**
+ * Account sign-in switched off (#proj-stamp:#188; Tenny `cdd72d17`, Edgar
+ * `60d63a89`): the App's own suspension, for any sub, or the kill switch off
+ * for a person who is otherwise signed in (readAccountLoginStatus). It says
+ * nothing about the person, so the App ends nothing on it and asks again
+ * later; turning the switch off, which is also the rollback, never ends an
+ * App's sessions. A 503 because the service is off, not the request wrong:
+ * the refusal envelope, written by accountLoginSwitchedOff (refuse() takes
+ * only 4xx). No Retry-After: nobody knows when a switch comes back on.
+ */
+const ACCOUNT_LOGIN_OFF = Object.freeze({
+  code: "account_login_off",
+  error: "Account sign-in is switched off for this App right now; this says nothing about the person, so end nothing and ask again later.",
+});
+
+function accountLoginSwitchedOff(res: Response) {
+  setRequestTraceErrorCode(res, ACCOUNT_LOGIN_OFF.code);
+  res.status(503).json(refusalBody(ACCOUNT_LOGIN_OFF));
+}
+
+/**
+ * The fields of one Server in a 200: exactly the four /servers shows (RFC 079
+ * D1), written out here so a field later added to /servers does not reach this
+ * endpoint unreviewed.
+ */
+function accountLoginStatusServerEntry(server: oauthService.AppServerAccessServer) {
+  return { id: server.id, slug: server.slug, name: server.name, role: server.role };
+}
+
+/**
+ * Outcome counts per App, logged once a minute while it calls (no `sub` in
+ * them). A well-behaved App never asks again about a sub that got a 404, so
+ * a run of misses from one App looks like a sweep of guessed subs.
+ */
+const ACCOUNT_LOGIN_STATUS_LOG_WINDOW_MS = 60_000;
+const ACCOUNT_LOGIN_STATUS_NOT_FOUND_WARN = 20;
+type AccountLoginStatusOutcome = AccountLoginStatusRead["outcome"];
+type AccountLoginStatusTally = { found: number; notFound: number; switchedOff: number; timer: ReturnType<typeof setTimeout> };
+const accountLoginStatusTallies = new Map<string, AccountLoginStatusTally>();
+
+function logAccountLoginStatusTally(clientId: string) {
+  const tally = accountLoginStatusTallies.get(clientId);
+  if (!tally) return;
+  clearTimeout(tally.timer);
+  accountLoginStatusTallies.delete(clientId);
+  const fields = {
+    clientId,
+    windowSeconds: ACCOUNT_LOGIN_STATUS_LOG_WINDOW_MS / 1000,
+    found: tally.found,
+    notFound: tally.notFound,
+    switchedOff: tally.switchedOff,
+  };
+  if (tally.notFound >= ACCOUNT_LOGIN_STATUS_NOT_FOUND_WARN) console.warn("[oauth-account-login-status] many misses", fields);
+  else console.info("[oauth-account-login-status] outcomes", fields);
+}
+
+/** A switched-off answer is counted on its own: it is no miss, so it never adds to the sweep warning. */
+function tallyAccountLoginStatus(clientId: string, outcome: AccountLoginStatusOutcome) {
+  let tally = accountLoginStatusTallies.get(clientId);
+  if (!tally) {
+    const timer = setTimeout(() => logAccountLoginStatusTally(clientId), ACCOUNT_LOGIN_STATUS_LOG_WINDOW_MS);
+    timer.unref();
+    tally = { found: 0, notFound: 0, switchedOff: 0, timer };
+    accountLoginStatusTallies.set(clientId, tally);
+  }
+  if (outcome === "signed_in") tally.found += 1;
+  else if (outcome === "switched_off") tally.switchedOff += 1;
+  else tally.notFound += 1;
+}
+
+/** Tests: log every open window now, as its minute ending would. */
+export function flushAccountLoginStatusLogsForTests() {
+  for (const clientId of [...accountLoginStatusTallies.keys()]) logAccountLoginStatusTally(clientId);
+}
+
+// #proj-apps:#98 (Tenny `738ad4d0`, Warden `35e40d56`): an account-mode App
+// asks, with its own client credentials, whether a person who signed in to it
+// still is, and for which Servers and roles, at most once a minute per active
+// person (RFC 079 §5.13). No one's token is stored or sent, and no refresh
+// token exists (D15 unchanged). Credentials refused: 401; a server-mode App:
+// 403; account sign-in switched off: 503 (ACCOUNT_LOGIN_OFF, #proj-stamp:#188);
+// every other "no" about the person: the one 404 (ACCOUNT_LOGIN_NOT_FOUND).
+// Limited per App in app.ts (oauthAccountLoginStatusClientLimiter).
+oauthRouter.get("/account-logins/:sub", async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  try {
+    const client = await requireOAuthClient(req, res);
+    if (!client) return;
+    if (!(await consumeOAuthInstallationClientRateLimit(res, client.id))) return;
+    const state = await getOAuthClientAccountLoginStateById(client.id);
+    if (state?.loginMode !== "account") {
+      refuse(res, 403, ACCOUNT_LOGIN_MODE_REQUIRED);
+      return;
+    }
+    const read = await readAccountLoginStatus({ client: state, sub: req.params.sub });
+    tallyAccountLoginStatus(client.id, read.outcome);
+    if (read.outcome === "switched_off") {
+      accountLoginSwitchedOff(res);
+      return;
+    }
+    if (read.outcome === "not_found") {
+      refuse(res, 404, ACCOUNT_LOGIN_NOT_FOUND);
+      return;
+    }
+    res.json({ sub: read.status.sub, servers: read.status.servers.map(accountLoginStatusServerEntry) });
+  } catch (err) {
+    sendJsonServerError(req, res, {
+      error: "Failed to read account login",
+      logPrefix: "OAuth account login status error:",
       err,
     });
   }

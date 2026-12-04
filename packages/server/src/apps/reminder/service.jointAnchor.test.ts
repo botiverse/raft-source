@@ -5,17 +5,12 @@
 // never by the storage channel; a server with no projection of it gets no
 // anchor ref at all. Anchors outside a joint render as before.
 import { dbTest as test } from "../../test/integration/dbTest";
-import { closeTestDatabase } from "../../test/integration/database";
 import assert from "node:assert/strict";
 import { and, eq } from "drizzle-orm";
 import type { Database } from "../../db/index";
 import { agents, channelAgents, channelHumans, channels, jointChannels, jointChannelServers, messages, servers, users } from "../../db/schema";
 import { getOrCreateThreadForChannel } from "../../services/channelService";
-import { createReminder, deliverLegacyReminderWake, fireReminder, toReminderSummaries, type TimeProvider } from "./service";
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
+import { createReminder, toReminderSummaries, type TimeProvider } from "./service";
 
 const FIXED_NOW = new Date("2026-04-20T12:00:00.000Z");
 const FIXED_CLOCK: TimeProvider = { now: () => FIXED_NOW };
@@ -119,34 +114,4 @@ test("#460: a server with no projection of the joint gets no anchor ref, never t
   const [summary] = await withAppUrl(() => toReminderSummaries([onJoint], f.outsider!.id));
   assert.equal(summary!.msgRef, null);
   assert.equal(summary!.msgPermalink, null);
-});
-
-test("#460: the legacy wake for a joint message reaches the owner agent in its server's projection", async ({ db }) => {
-  const f = await jointFixture(db);
-  const deliveries: Array<{ agentId: string; payload: Record<string, unknown> }> = [];
-  const orchestrator = {
-    deliverMessage: async (agentId: string, payload: Record<string, unknown>) => {
-      deliveries.push({ agentId, payload });
-      return { status: "queued" as const };
-    },
-  };
-  for (const msgId of [f.jointMessage.id, f.reply.id]) {
-    const reminder = await f.remind(f.reader!.id, f.agent.id, msgId, "wake");
-    const fire = await fireReminder(reminder.id, reminder.version, { clock: FIXED_CLOCK });
-    assert.ok(fire.ok, fire.ok ? "" : fire.reason);
-    assert.equal(await deliverLegacyReminderWake(orchestrator as never, fire.row, { clock: FIXED_CLOCK }), true);
-  }
-  assert.deepEqual(deliveries.map((delivery) => delivery.agentId), [f.agent.id, f.agent.id]);
-  const [top, reply] = deliveries.map((delivery) => delivery.payload);
-  assert.equal(top!.channel_id, f.readerLocal.id);
-  assert.equal(top!.channel_name, "reader-room");
-  assert.equal(top!.channel_type, "joint");
-  assert.ok(String(top!.content).includes(` — #reader-room:${f.jointMessage.id.slice(0, 8)} — "`), String(top!.content));
-
-  assert.equal(reply!.channel_id, f.readerThreadId);
-  assert.equal(reply!.channel_type, "thread");
-  assert.equal(reply!.parent_channel_id, f.readerLocal.id);
-  assert.equal(reply!.parent_channel_name, "reader-room");
-  assert.ok(String(reply!.content).includes(` — #reader-room:${f.parent.id.slice(0, 8)} — "`), String(reply!.content));
-  for (const payload of [top!, reply!]) assert.ok(!JSON.stringify(payload).includes("joint-storage"), JSON.stringify(payload));
 });

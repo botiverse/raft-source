@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { STRIP_SLOT_PX, reorderAfterDrag, stripCapacity, stripFreePx, stripItems } from "../src/components/topbar/workspaceStripLayout";
+import { NAME_MAX_PX, NAME_MIN_PX, STRIP_SLOT_PX, reorderAfterDrag, stripCapacity, stripFreePx, stripItems, stripNamePx } from "../src/components/topbar/workspaceStripLayout";
 import { NAME_GLOBE_PX, switcherFloorPx } from "../src/components/topbar/useStripLayout";
 
 // Task #140: title-bar workspace strip — space decides the count, switcher order
@@ -40,6 +40,23 @@ test("the slot is the avatar as rendered: 34px desktop-density avatars never cou
     assert.equal(stripCapacity(stripFreePx(span(n)), 20, slot), n, `${n} fit in exactly their width`);
     assert.equal(stripCapacity(stripFreePx(span(n) - 1), 20, slot), n - 1 < 2 ? 0 : n - 1);
   }
+});
+
+test("the name gives up what two avatars are short of, down to its minimum, before the strip hides", () => {
+  const slot = 34 + 4;
+  const count = (span: number, widest: number, total = 7) => stripCapacity(stripFreePx(span - stripNamePx(span, widest, total, slot)), total, slot);
+  // Two avatars beside a name need 8 + 34 + 4 + 34 + 5 = 85px.
+  const two = 85;
+  assert.equal(stripNamePx(NAME_MAX_PX + two, 300, 7, slot), NAME_MAX_PX, "room enough: the longest name, capped");
+  // artin, #proj-deskop:#24: a long name in the list, "Raft" current, 13px short.
+  assert.equal(stripNamePx(NAME_MAX_PX + two - 13, 300, 7, slot), NAME_MAX_PX - 13);
+  for (let span = NAME_MIN_PX + two; span < NAME_MAX_PX + two; span += 0.5) assert.equal(count(span, 300), 2, `${span}px`);
+  assert.equal(count(NAME_MIN_PX + two - 1, 300), 0, "below the minimum the strip hides");
+  assert.equal(stripNamePx(NAME_MIN_PX + two - 1, 300, 7, slot), NAME_MAX_PX, "and the name gets its width back");
+  // A name shorter than the minimum gives nothing up.
+  assert.equal(count(50 + two, 50), 2);
+  assert.equal(count(50 + two - 1, 50), 0);
+  assert.equal(stripNamePx(NAME_MAX_PX, 300, 1, slot), NAME_MAX_PX, "no strip for a single workspace");
 });
 
 test("items are the first N in switcher order; a current workspace beyond them takes the last slot", () => {

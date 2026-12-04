@@ -5,7 +5,7 @@ import type { Channel } from "../../store/channelStore";
 import { useMessageStore } from "../../store/messageStore";
 import type { Message } from "../../store/messageStore";
 import { useSelectionStore } from "../../store/selectionStore";
-import { useExitSelectionReturningFocus } from "../../components/message/SelectModeToolbar";
+import { useExitSelectionReturningFocus } from "../../components/message/selectModeHelpers";
 import type { ForwardDelivery } from "../../components/message/ForwardComposerDialog";
 import { gatherSelectedMessagesWithMeta, useSelectionShareHandlers } from "../../components/message/useSelectionShareHandlers";
 import { formatCopyLinksToast, formatForwardSelectionBlockedMessage, getForwardableMessages } from "../../components/message/forwardSelectionUtils";
@@ -15,6 +15,7 @@ import { buildMessagePermalink } from "../../hooks/useAppNavigate";
 import { useCurrentDay } from "../../hooks/useCurrentDay";
 import { useShortcutLayer } from "../../features/shortcuts/useShortcutLayer";
 import { copyTextToClipboard } from "../../utils/selectMarkdown";
+import { isHTMLElementNode, useOwnerWindow } from "../../utils/ownerDocument";
 
 const SELECTION_TOAST_OPTIONS = { icon: false, dismissible: false } as const;
 
@@ -43,6 +44,7 @@ export function useThreadSelectionActions({
   formatMessage,
   closeThread,
   onClose,
+  disableEscapeClose = false,
 }: {
   parentMessageId: string | null;
   parentChannelId: string | null;
@@ -53,6 +55,7 @@ export function useThreadSelectionActions({
   formatMessage: IntlShape["formatMessage"];
   closeThread: () => void;
   onClose: (() => void) | undefined;
+  disableEscapeClose?: boolean;
 }) {
   // Keep locale-bound formatMessage out of effect/handler deps (render + memos use
   // it directly); toasts/handlers read formatMessageRef.current.
@@ -81,6 +84,7 @@ export function useThreadSelectionActions({
     );
   }, []);
   // Stryker restore all
+  const ownerWindow = useOwnerWindow();
   const panelRef = useRef<HTMLDivElement>(null);
   const exitSelectionReturningFocus = useExitSelectionReturningFocus(panelRef);
   // An exported picture's filename carries today's date (UTC), kept current while the thread stays open.
@@ -122,37 +126,27 @@ export function useThreadSelectionActions({
     onEscape: () => (picPreview ? false : void exitSelectionReturningFocus()),
   });
 
-  useEffect(() => {
-    if (!parentMessageId || threadSelectScopedHere || picPreview) return;
-    const handler = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented) return;
+  // Esc with the focus in the panel (not in a field) closes the thread: a docked panel layer on the registry's stack,
+  // so one Esc closes one thing, the innermost open: a menu or picker opened over the panel (they take no focus, so
+  // their Esc is typed in the panel) or the channel's select mode, if opened after the thread, goes first. Capture
+  // phase: Base UI's tooltip takes Escape at the document, and a focused control in the panel with a tooltip open
+  // must still close the thread on its first Esc. Thread select and its share preview own Esc while they are up.
+  useShortcutLayer("panel", !disableEscapeClose && !!parentMessageId, {
+    phase: "capture",
+    onEscape: (event) => {
+      if (threadSelectScopedHere || picPreview) return false;
       const target = event.target;
-      if (!(target instanceof Node) || !panelRef.current?.contains(target)) return;
-      const isEditableTarget =
-        target instanceof HTMLInputElement ||
-        target instanceof HTMLTextAreaElement ||
-        (target instanceof HTMLElement && target.isContentEditable);
-      if (isEditableTarget) return;
-      // Capture is needed to observe Escape before a tooltip can stop
-      // propagation, but the eventual close must still let a focused child
-      // consume the key first.
-      queueMicrotask(() => {
-        if (event.defaultPrevented) return;
-        event.preventDefault();
-        // Dedicated thread-window hosts own the final close operation: attempt
-        // the browser close first, then return a normal tab to the server route.
-        // Keep Escape on the same host-aware path as the visible close button
-        // instead of only clearing threadStore.
-        (onClose ?? closeThread)();
-      });
-    };
-    // Listen before document-capture tooltip dismissal. Base UI's tooltip
-    // consumes Escape there; a focused control inside this panel should still
-    // follow the panel's Escape-close path on its first keypress.
-    // keydown-global-exempt: capture-phase thread Escape close
-    window.addEventListener("keydown", handler, true);
-    return () => window.removeEventListener("keydown", handler, true);
-  }, [closeThread, onClose, parentMessageId, picPreview, threadSelectScopedHere]);
+      const isNodeInOwner = ownerWindow.Node ? target instanceof ownerWindow.Node : false;
+      if (!isNodeInOwner && !(target instanceof Node)) return false;
+      if (!panelRef.current?.contains(target as Node)) return false;
+      const isInput = ownerWindow.HTMLInputElement ? target instanceof ownerWindow.HTMLInputElement : target instanceof HTMLInputElement;
+      const isTextArea = ownerWindow.HTMLTextAreaElement ? target instanceof ownerWindow.HTMLTextAreaElement : target instanceof HTMLTextAreaElement;
+      if (isInput || isTextArea || (isHTMLElementNode(target) && target.isContentEditable)) return false;
+      // Keep Escape on the same host-aware path as the visible close button
+      // instead of only clearing threadStore.
+      (onClose ?? closeThread)();
+    },
+  });
 
   const gatherThreadSourceSelection = useCallback(() => {
     // Stryker disable next-line ConditionalExpression: the select toolbar only renders when scoped to a concrete thread channel; this is a stale-callback guard.

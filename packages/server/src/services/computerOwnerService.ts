@@ -2,9 +2,14 @@
  * Computer owner v1 (#wg-rbac:#32; tygg, Tenny, Warden): who Raft records as
  * a Computer's owner (`daemons.owner_user_id`). No owner = a Public Computer,
  * the default for every Computer, existing and new: connecting one never sets
- * it. The owner carries no rights in v1 (placing agents, disconnecting,
- * deleting, runtime sign-in and the key-exposure notice stay with the
- * connector or the server's roles): display and transfer only.
+ * it. The owner carries one right (Worker v1 step 2, Warden, Tenny): with
+ * the server's owners and admins, it decides which runtimes Workers may use
+ * on the Computer (`computer_settings.workerRuntimes`,
+ * computerSettingsService.ts; on a Public Computer any member who is not a
+ * Guest does), and an owner change clears that list. Otherwise none
+ * (placing agents, disconnecting, deleting, runtime sign-in and the
+ * key-exposure notice stay with the connector or the server's roles):
+ * display and transfer.
  *
  * Who may set it (PUT /api/servers/:id/machines/:machineId/owner,
  * routes/computerOwnerRoutes.ts):
@@ -35,6 +40,10 @@ import { computerControllerUserId, computerRoleAllows } from "./computerControlA
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
 import { recordIntegrationAuditEvent, serverAuditContextMetadata, type ServerAuditContext } from "./integrationAuditService";
 import { enqueueNotificationRows } from "./notifications/enqueue";
+import { afterAmbientCommit } from "../db/ambientTransaction";
+import { notifyServerFeatureFlagsChanged } from "./featureFlagChangeNotifier";
+import { forgetCachedFlags, onCachedFlagForgotten } from "./featureFlagReadCache";
+import { clearWorkerRuntimesOnHolderChange } from "./computerSettingsService";
 import type { NotificationNoticePayload } from "./notifications/envelope";
 
 /** A Computer owner's public, server-scoped identity (the shape of a Computer's `creator`). */
@@ -48,7 +57,7 @@ export interface ComputerOwnerSummary {
 }
 
 /** Why an owner changed: a person set it, or the owner went. */
-export type ComputerOwnerChangeReason = "transfer" | "claim" | "made_public" | "owner_left_server" | "owner_account_deleted";
+export type ComputerOwnerChangeReason = "transfer" | "claim" | "made_public" | "owner_left_server" | "owner_account_deleted" | "handover";
 
 export type SetComputerOwnerResult =
   | { ok: true; changed: boolean; machineId: string; machineName: string; previousOwnerUserId: string | null; ownerUserId: string | null }
@@ -81,6 +90,82 @@ export async function getComputerOwners(serverId: string): Promise<Map<string, C
     });
   }
   return owners;
+}
+
+/**
+ * One machine's owner on this server, by handle, while they are still a
+ * member (else it is Public: null), as `getComputerOwners` resolves it.
+ * Worker v1 step 2: what an agent is told about who can turn a runtime on
+ * for its Workers (`workerRuntimes.owner`).
+ */
+export async function getComputerOwnerName(serverId: string, machineId: string): Promise<string | null> {
+  if (ownerNameTtlMs > 0) {
+    const cached = ownerNames.get(`${serverId}:${machineId}`);
+    if (cached && cached.expiresAt > Date.now()) return cached.name;
+  }
+  const startedAt = ownerNamesGeneration;
+  const name = await readComputerOwnerName(serverId, machineId);
+  if (ownerNameTtlMs > 0 && startedAt === ownerNamesGeneration) {
+    if (ownerNames.size >= 50_000) ownerNames.clear();
+    ownerNames.set(`${serverId}:${machineId}`, { name, expiresAt: Date.now() + ownerNameTtlMs });
+  }
+  return name;
+}
+
+/**
+ * The cache behind getComputerOwnerName, per (Server, machine), as long as a
+ * flag answer (FLAG_READ_CACHE_TTL_MS), so a reconnect with many agents reads
+ * it once. It is forgotten as a flag answer is: on `forgetCachedFlags` of
+ * COMPUTER_OWNER_CACHE_KEY, which this replica runs for its own owner
+ * changes (computerOwnerChanged) and every peer replica runs when the
+ * change notifier relays the change, so all take the same path. (A 1b cache
+ * of `ownerTurnedOn` must be forgotten the same way.) An owner
+ * renaming themselves is not a change here: the old handle is shown until
+ * the entry expires and the Computer's next features answer (a refusal
+ * naming who can turn a runtime on; nothing is decided by it).
+ */
+const ownerNames = new Map<string, { name: string | null; expiresAt: number }>();
+let ownerNamesGeneration = 0;
+
+/** The change key a Computer owner change is announced and forgotten under (`server:features-changed`, the flag read cache). */
+export const COMPUTER_OWNER_CACHE_KEY = "computer_owner";
+
+onCachedFlagForgotten(COMPUTER_OWNER_CACHE_KEY, () => {
+  ownerNamesGeneration++;
+  ownerNames.clear();
+});
+let ownerNameTtlMs = process.env.NODE_ENV === "test" ? 0 : 30_000;
+
+export function __setComputerOwnerNameCacheTtlForTests(ms: number): void {
+  ownerNameTtlMs = ms;
+  ownerNames.clear();
+}
+
+/**
+ * A Computer's owner changed (set, transferred, made Public, handed over,
+ * cleared when they left): after the commit, its cached name goes and its
+ * Server's Computers are told to ask for their features again (the
+ * `workerRuntimes.owner` a Worker refusal names). Over-notifying the Server's
+ * other Computers is allowed (featuresChanged.ts).
+ */
+function computerOwnerChanged(serverId: string, machineId: string): void {
+  // Every caller's transaction is ambient (getDb().transaction): this runs after its commit, never before.
+  afterAmbientCommit(`computer_owner:${serverId}:${machineId}`, () => {
+    // This replica now; the notifier relays the key to its peers, which forget it the same way.
+    forgetCachedFlags([COMPUTER_OWNER_CACHE_KEY]);
+    notifyServerFeatureFlagsChanged(serverId, [COMPUTER_OWNER_CACHE_KEY]);
+  });
+}
+
+async function readComputerOwnerName(serverId: string, machineId: string): Promise<string | null> {
+  const [row] = await getDb()
+    .select({ name: users.name })
+    .from(machines)
+    .innerJoin(serverMembers, and(eq(serverMembers.serverId, machines.serverId), eq(serverMembers.userId, machines.ownerUserId)))
+    .innerJoin(users, eq(users.id, serverMembers.userId))
+    .where(and(eq(machines.serverId, serverId), eq(machines.id, machineId), isNotNull(machines.ownerUserId)))
+    .limit(1);
+  return row?.name ?? null;
 }
 
 /**
@@ -164,13 +249,24 @@ async function recordOwnerChange(tx: DatabaseExecutor, input: {
   reason: ComputerOwnerChangeReason;
   actorUserId: string | null;
   audit: ServerAuditContext;
+  /** Where the change came from; by default the web for a person, else the system. */
+  source?: "web" | "cli" | "system";
 }): Promise<void> {
   const subjectId = input.ownerUserId ?? input.previousOwnerUserId;
+  computerOwnerChanged(input.serverId, input.machine.id);
+  // Who decides which runtimes Workers may use there changed: the list goes, in this transaction (computerSettingsService).
+  await clearWorkerRuntimesOnHolderChange(tx, {
+    serverId: input.serverId,
+    machineId: input.machine.id,
+    reason: "owner_changed",
+    actorUserId: input.actorUserId,
+    audit: input.audit,
+  });
   await recordIntegrationAuditEvent({
     serverId: input.serverId,
     eventType: "computer.owner_changed",
     outcome: "success",
-    source: input.actorUserId ? "web" : "system",
+    source: input.source ?? (input.actorUserId ? "web" : "system"),
     actor: input.actorUserId ? { type: "human", id: input.actorUserId } : { type: "system" },
     subject: subjectId ? { type: "human", id: subjectId } : null,
     target: { type: "machine", id: input.machine.id },
@@ -183,6 +279,42 @@ async function recordOwnerChange(tx: DatabaseExecutor, input: {
       ...serverAuditContextMetadata(input.audit),
     },
   }, tx);
+}
+
+/**
+ * A handover's accept moves the owner with the machine's registrant
+ * (computerRegistrantTransfer.ts, #599 PR B): the owner was the previous
+ * Attached by, so it becomes the designee, audited as computer.owner_changed
+ * (reason `handover`) in the accept's transaction, under its operation id.
+ * The caller holds the machine row and has checked the designee under their
+ * member row's lock. No notice: the new owner is the person accepting (as
+ * notifyNewComputerOwner skips an owner who acted).
+ */
+export async function moveComputerOwnerForHandover(tx: DatabaseExecutor, input: {
+  serverId: string;
+  machine: { id: string; name: string };
+  previousOwnerUserId: string;
+  ownerUserId: string;
+  audit: ServerAuditContext;
+}): Promise<boolean> {
+  const moved = await tx
+    .update(machines)
+    .set({ ownerUserId: input.ownerUserId })
+    .where(and(eq(machines.id, input.machine.id), eq(machines.ownerUserId, input.previousOwnerUserId)))
+    .returning({ id: machines.id });
+  if (moved.length === 0) return false;
+  await recordOwnerChange(tx, {
+    serverId: input.serverId,
+    machine: input.machine,
+    previousOwnerUserId: input.previousOwnerUserId,
+    ownerUserId: input.ownerUserId,
+    reason: "handover",
+    actorUserId: input.ownerUserId,
+    audit: input.audit,
+    // The designee accepts with `raft-computer handover accept`, as computer.attacher_changed records it.
+    source: "cli",
+  });
+  return true;
 }
 
 /**

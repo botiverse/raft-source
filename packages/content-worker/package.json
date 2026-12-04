@@ -8,7 +8,7 @@
   "main": "src/raftContent.ts",
   "scripts": {
     "build": "wrangler deploy --dry-run --outdir dist",
-    "test": "pnpm run build && node --import tsx --test \"test/*.test.ts\"",
+    "test": "pnpm run build && node --import tsx scripts/run-tests.ts",
     "test:browser": "pnpm run build && tsx scripts/raft-content-image-viewer-browser-smoke.ts && tsx scripts/raft-content-comments-browser-smoke.ts && tsx scripts/raft-content-pages-browser-smoke.ts && tsx scripts/raft-content-pdf-text-browser-smoke.ts",
     "test:check-parity": "pnpm run build && tsx scripts/raft-content-check-parity.ts",
     "probe:pdf": "pnpm run build && tsx scripts/raft-content-pdf-probe.ts",
@@ -17,16 +17,17 @@
     "typecheck:tsc": "tsc --noEmit"
   },
   "dependencies": {
-    "@botiverse/porthole": "0.17.2",
+    "@botiverse/porthole": "0.23.0",
     "@botiverse/raft-shared": "workspace:*",
-    "marked": "^16.1.1",
+    "marked": "18.0.11",
+    "marked-cjk-friendly": "0.1.2",
     "pdfjs-dist": "6.4.299"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "5.20260730.1",
     "@types/node": "^25.5.0",
     "miniflare": "4.20260722.0",
-    "playwright": "^1.64.0",
+    "playwright": "^1.65.1",
     "tsx": "^4.21.0",
     "typescript": "^6.0.3",
     "wrangler": "4.114.0"

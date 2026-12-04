@@ -5,8 +5,8 @@
  * an agent credential never reaches these routes (requireAuth answers it, and
  * no assistant owner-action entry names them).
  *
- * While `agent_context_view_v0` is off for the server every route answers the
- * same 404. Listing and granting need an owner or admin; revoking needs the
+ * While `agent_context_view_v0` is off for the server the router is skipped
+ * (next("router")): every route answers as a path no route takes. Listing and granting need an owner or admin; revoking needs the
  * grant's granter (whatever their role now) or an owner or admin. Anyone else
  * revoking gets the unknown-id 404, so a refusal never confirms a grant id.
  */
@@ -32,6 +32,15 @@ import { sendJsonServerError } from "./errorResponse";
 
 export const agentContextViewGrantRouter: RouterType = Router({ mergeParams: true });
 
+agentContextViewGrantRouter.use(async (req, _res, next) => {
+  const serverId = routeParam(req, "id");
+  const flag = serverId
+    ? await evaluateFeatureFlag({ key: AGENT_CONTEXT_VIEW_FEATURE_FLAG_KEY, serverId, userId: req.userId! }).catch(() => ({ enabled: false }))
+    : { enabled: false };
+  if (flag.enabled) next();
+  else next("router");
+});
+
 function routeParam(req: Request, name: string): string {
   const value = (req.params as Record<string, string | string[] | undefined>)[name];
   return typeof value === "string" ? value : "";
@@ -41,13 +50,10 @@ function refuseUnavailable(res: Response): void {
   refuse(res, 404, { code: "context_view_grants_unavailable", error: "View Context grants aren't available on this server." });
 }
 
-/** The caller's server and role, or null after answering: 404 while the flag is off (or for no role at all). */
+/** The caller's server and role, or null after answering: 404 for no role at all (requireServerMatchesParam refuses that first). */
 async function caller(req: Request, res: Response): Promise<{ serverId: string; role: ServerRole } | null> {
   const serverId = routeParam(req, "id");
-  const flag = serverId
-    ? await evaluateFeatureFlag({ key: AGENT_CONTEXT_VIEW_FEATURE_FLAG_KEY, serverId, userId: req.userId! }).catch(() => ({ enabled: false }))
-    : { enabled: false };
-  const role = flag.enabled ? await getActorServerRoleInServer(serverId, "user", req.userId!) : null;
+  const role = serverId ? await getActorServerRoleInServer(serverId, "user", req.userId!) : null;
   if (!role) {
     refuseUnavailable(res);
     return null;

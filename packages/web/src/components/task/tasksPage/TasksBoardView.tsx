@@ -58,7 +58,7 @@ export function TasksBoardView({ tab, filters, sort, columns, countCurrent, scro
   const known = useTaskStore((s) => s.serverTasks);
   const currentUserId = useAuthStore((s) => s.user?.id);
   const { capabilities } = useServerPermissions();
-  const boardDrag = useTaskBoardDrag({ tasks: known, taskV2: true, currentUserId, canManageServer: capabilities.deleteAnyTask });
+  const boardDrag = useTaskBoardDrag({ tasks: known, currentUserId, canManageServer: capabilities.deleteAnyTask });
   const { activeTaskId, activeTask, blockedReasons, handleMove } = boardDrag;
   const { selected, onSelect, selecting } = selection;
 
@@ -166,7 +166,7 @@ function StatusColumn({ tab, filters, status, sort, count, countCurrent, scrollE
   // Cards show the description: full rows (a page is 20). 我的: one lane per relation, merged.
   const lanes = useMemo(() => boardColumnLanes(tab, filters, status, sort), [filters, sort, status, tab]);
   // Read as the column's end comes into view (none while folded or empty).
-  const view = useMergedTasksLanes(lanes, countCurrent ? count : null, collapsed);
+  const view = useMergedTasksLanes(lanes, count, collapsed, countCurrent);
   // Unfolded by hand, a column never read reads its first page at once, as the channel board's folded sections do: a
   // folded column is no lane of the view (⌘A skips it), so nothing has read it, and its count over an empty column
   // read as "nothing here". (Its end coming into view, the sentinel's way, can't be all it waits for.)

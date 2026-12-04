@@ -63,6 +63,7 @@ function errorStatus(error: unknown): number | undefined {
 /** 404 LINK_PREVIEW_APP_NOT_FOUND, 409 LINK_PREVIEW_SCOPES_NOT_ALLOWED: asking again cannot help. */
 function cannotAnswer(error: unknown): boolean {
   const status = errorStatus(error);
+  // refusal-ok: status only: asking again cannot help.
   return status === 404 || status === 409;
 }
 

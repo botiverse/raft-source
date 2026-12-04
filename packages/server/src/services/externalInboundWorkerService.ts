@@ -1,3 +1,4 @@
+import { updateMessageBody } from "./messageBodyWriter";
 import { slackFallbackWaitElapsed } from "./slackFallbackPolicy";
 import { ConfirmedHistoricalReceiptMissing, externalMessageReceiptScope, historicalProviderReceiptIsAbsent } from "./externalMessageReceiptScope";
 import { renderSlackEmojiShortcodes } from "./slackEmojiShortcodes";
@@ -7,10 +8,13 @@ import { createHash } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNull, lt, lte, or, sql } from "drizzle-orm";
 
 import {
+  AGENT_EXTERNAL_SENDER_UNNAMED,
   clearClockInterval,
   currentDate,
   extractRaftMentionHandles,
   isMessageCardMetadata,
+  normalizeAgentExternalSenderDisplayName,
+  normalizeExternalHandle,
   resolveRaftMentionHandle,
   setClockInterval,
 } from "@botiverse/raft-shared";
@@ -49,9 +53,9 @@ import {
   insertSlackProvisionalProfileMessage,
   insertSlackFallbackAuthorMessage,
   SLACK_PROFILE_WAIT_MS,
-  insertExternalMentionFact,
   MAX_EXTERNAL_MESSAGE_BYTES,
   MAX_SLACK_EXTERNAL_MESSAGE_BYTES,
+  insertExternalMentionFact,
   resolveExternalMentionFromDurableAuthority,
   lockSlackMentionAuthority,
 } from "./externalProjectionService";
@@ -74,8 +78,10 @@ import {
 import { linkAttachmentsToMessageWithExecutor } from "./attachmentLinkingService";
 import { applyExternalReactionObservation } from "./externalReactionSyncService";
 import {
+  formatSlackOutsideName,
   normalizeSlackMentionHandle,
   renderSlackUsergroupMentions,
+  SLACK_OUTSIDE_UNKNOWN_NAME,
   type SlackUsergroupMention,
 } from "./slackMentionTokens";
 
@@ -301,51 +307,137 @@ function appendAttachmentUnavailableMarker(content: string, provider: string): s
 
 const SLACK_NATIVE_USER_MENTION = /<@([A-Z0-9]{2,160})(?:\|[^>\r\n]{1,160})?>/gu;
 
-function escapeMarkdownLabel(value: string): string {
-  return value.replace(/[\\`*_{}\[\]()<>#+.!|~-]/gu, "\\$&");
+/**
+ * The Slack handle of a member picked in Slack, when it is one: a single word
+ * of letters, digits, `.`, `_`, `-`, and not the opaque member ID itself.
+ */
+function slackMentionHandle(
+  providerUserId: string,
+  actor: Pick<typeof externalActorProjections.$inferSelect, "handles">,
+): string | null {
+  const opaqueId = providerUserId.trim().toLocaleLowerCase("en-US");
+  return actor.handles.find((candidate) => (
+    /^[\p{L}\p{N}._-]{1,80}$/u.test(candidate)
+    && candidate.trim().toLocaleLowerCase("en-US") !== opaqueId
+  )) ?? null;
 }
 
+/**
+ * How a Slack member picked in Slack (`<@U…>`) is written into a Raft body:
+ * `+slack:<name>` (formatSlackOutsideName), never `@<name>`. A Slack member
+ * chooses their own handle and display name, and a Slack member is not a Raft
+ * account even when the names match, so the body must not read like a Raft
+ * mention. The name is the Slack handle (one word: `+slack:bob`), else the
+ * display name (quoted: `+slack:"Bob Smith"`), else `unknown`.
+ */
 function slackMentionLabel(
   providerUserId: string,
   actor: Pick<typeof externalActorProjections.$inferSelect, "displayName" | "handles">,
 ): string {
   const opaqueId = providerUserId.trim().toLocaleLowerCase("en-US");
-  const handle = actor.handles.find((candidate) => (
-    /^[\p{L}\p{N}._-]{1,80}$/u.test(candidate)
-    && candidate.trim().toLocaleLowerCase("en-US") !== opaqueId
-  ));
-  if (handle) return `@${handle}`;
-  const displayName = actor.displayName.trim().replace(/\s+/gu, " ").slice(0, 80);
-  return displayName && displayName.toLocaleLowerCase("en-US") !== opaqueId
-    ? `@${escapeMarkdownLabel(displayName)}`
-    : "@Slack user";
+  const displayName = actor.displayName.trim();
+  const name = [
+    slackMentionHandle(providerUserId, actor) ?? "",
+    displayName.toLocaleLowerCase("en-US") === opaqueId ? "" : displayName,
+  ].find((candidate) => normalizeAgentExternalSenderDisplayName(candidate) !== AGENT_EXTERNAL_SENDER_UNNAMED);
+  return formatSlackOutsideName(name ?? "");
+}
+
+const SLACK_RENDERED_MENTION_MAX_BYTES = 40_000;
+
+/**
+ * Where the bridge wrote the label of a Slack member picked in Slack into a
+ * body: JS string indices (UTF-16 code units) into that body, end exclusive.
+ * `label` is the exact text written there (slackMentionLabel's output).
+ */
+export type SlackPickedMemberSpan = {
+  providerUserId: string;
+  label: string;
+  start: number;
+  end: number;
+};
+
+/**
+ * Writes each `<@U…>` token as its member's label (`+slack:<name>`), or
+ * `+slack:unknown` when the member has none, and returns where each label
+ * from `labelsByProviderUserId` was written: the same pass writes the text
+ * and the spans, so they cannot differ. `+slack:unknown` gets no span.
+ */
+export function renderSlackInboundMentionLabelsWithSpans(
+  content: string,
+  labelsByProviderUserId: ReadonlyMap<string, string>,
+): { content: string; spans: SlackPickedMemberSpan[] } {
+  let rendered = "";
+  let cursor = 0;
+  const spans: SlackPickedMemberSpan[] = [];
+  for (const match of content.matchAll(SLACK_NATIVE_USER_MENTION)) {
+    rendered += content.slice(cursor, match.index);
+    const providerUserId = match[1]!;
+    const label = labelsByProviderUserId.get(providerUserId);
+    if (label === undefined) {
+      rendered += SLACK_OUTSIDE_UNKNOWN_NAME;
+    } else {
+      spans.push({ providerUserId, label, start: rendered.length, end: rendered.length + label.length });
+      rendered += label;
+    }
+    cursor = match.index + match[0].length;
+  }
+  rendered += content.slice(cursor);
+  if (Buffer.byteLength(rendered, "utf8") <= SLACK_RENDERED_MENTION_MAX_BYTES) return { content: rendered, spans };
+  // A pathological body can contain thousands of short mention tokens. Keep
+  // the accepted content bound without restoring opaque provider identifiers:
+  // `+slack:unknown` is longer than the shortest token, so it is written only
+  // while it fits, and any token after that is dropped. No member is named,
+  // so there are no spans.
+  let budget = SLACK_RENDERED_MENTION_MAX_BYTES
+    - Buffer.byteLength(content.replace(SLACK_NATIVE_USER_MENTION, ""), "utf8");
+  const unknownBytes = Buffer.byteLength(SLACK_OUTSIDE_UNKNOWN_NAME, "utf8");
+  return {
+    content: content.replace(SLACK_NATIVE_USER_MENTION, () => {
+      if (budget < unknownBytes) return "";
+      budget -= unknownBytes;
+      return SLACK_OUTSIDE_UNKNOWN_NAME;
+    }),
+    spans: [],
+  };
 }
 
 export function renderSlackInboundMentionLabels(
   content: string,
   labelsByProviderUserId: ReadonlyMap<string, string>,
 ): string {
-  const rendered = content.replace(SLACK_NATIVE_USER_MENTION, (_token, providerUserId: string) => (
-    labelsByProviderUserId.get(providerUserId) ?? "@Slack user"
-  ));
-  if (Buffer.byteLength(rendered, "utf8") <= 40_000) return rendered;
-  // A pathological body can contain thousands of short mention tokens. Keep
-  // the accepted content bound without restoring opaque provider identifiers.
-  return content.replace(SLACK_NATIVE_USER_MENTION, "@user");
+  return renderSlackInboundMentionLabelsWithSpans(content, labelsByProviderUserId).content;
 }
 
-async function renderProviderInboundMentions(
+/**
+ * The spans whose label is still at its place in `content`. A body that
+ * changed after rendering (the attachment marker cut its end) keeps only the
+ * labels it still has where they were written.
+ */
+function slackPickedMemberSpansIn(content: string, spans: readonly SlackPickedMemberSpan[]): SlackPickedMemberSpan[] {
+  return spans.filter((span) => content.slice(span.start, span.end) === span.label);
+}
+
+/**
+ * A Slack-bridged body: emoji shortcodes, then Slack user groups (`@<Raft
+ * name>` for one Raft recognises, `+slack:<label>` otherwise), then picked
+ * Slack members (`+slack:<name>`). Members are written last, so the spans
+ * their pass returns are already positions in the finished body; only the
+ * attachment marker can still change it (slackPickedMemberSpansIn).
+ */
+async function renderProviderInboundBody(
   executor: DatabaseExecutor,
   event: InboundEvent,
   content: string,
-  providerProfiles: readonly { providerUserId: string; displayName: string; handle: string | null }[] = [],
-): Promise<string> {
-  if (event.provider !== "slack") return content;
-  const emojiContent = renderSlackEmojiShortcodes(content);
+  providerProfiles: readonly { providerUserId: string; displayName: string; handle: string | null }[],
+  usergroupLabels: ReadonlyMap<string, string>,
+): Promise<{ content: string; spans: SlackPickedMemberSpan[] }> {
+  if (event.provider !== "slack") return { content: renderSlackUsergroupMentions(content, usergroupLabels), spans: [] };
+  const groupContent = renderSlackUsergroupMentions(renderSlackEmojiShortcodes(content), usergroupLabels);
   const providerUserIds = [...new Set(
     [...content.matchAll(SLACK_NATIVE_USER_MENTION)].map((match) => match[1]!),
   )];
-  if (providerUserIds.length === 0) return emojiContent;
+  if (providerUserIds.length === 0) return { content: groupContent, spans: [] };
   const actors = await executor.select({
     externalActorId: externalActorProjections.externalActorId,
     displayName: externalActorProjections.displayName,
@@ -369,55 +461,46 @@ async function renderProviderInboundMentions(
   for (const actor of actors) {
     labels.set(actor.externalActorId, slackMentionLabel(actor.externalActorId, actor));
   }
-  return renderSlackInboundMentionLabels(emojiContent, labels);
+  return renderSlackInboundMentionLabelsWithSpans(groupContent, labels);
 }
 
 /**
- * The handle a Slack member's inbound `<@U…>` token was rendered as, when it is
- * one. `slackMentionLabel` falls back to a display name or "Slack user"; those
- * are not handles, so they carry no structured mention.
- */
-function slackMentionHandle(
-  providerUserId: string,
-  actor: Pick<typeof externalActorProjections.$inferSelect, "displayName" | "handles">,
-): string | null {
-  const label = slackMentionLabel(providerUserId, actor);
-  const handle = label.slice(1);
-  return actor.handles.includes(handle) ? handle : null;
-}
-
-/**
- * Display-only structured mentions for Slack members picked in Slack.
+ * Display-only structured mentions for Slack members picked in Slack: an
+ * `external_mention_facts` row per member, with where the bridge wrote that
+ * member's label in the stored body (`span_start`, `span_end`) and the label
+ * itself as `handle_at_send_time`, so Raft shows that place, and only that
+ * place, as the member's chip.
  *
- * The outbound path already records a picked Slack member as an
- * `external_mention_facts` row, which is what makes Raft render the mention
- * styled. Inbound messages rendered `<@U…>` to `@handle` text but recorded
- * nothing, so the same person showed styled when mentioned from Raft and as
- * plain text when mentioned from Slack (yezizp, #wg-slack-bridge:54ae7275).
- *
- * This writes the fact only: never a `message_mentions` row. A Slack member is
- * not a Raft principal and is never notified (msg d6f3bb0d). Resolution goes
- * through the same durable addressability authority as the outbound path, so
- * only members this binding currently observes in the conversation are recorded; anyone else
- * stays plain text. Best effort: a fact that cannot be resolved is skipped,
- * never a reason to refuse the provider message.
+ * Never a `message_mentions` row: a Slack member is not a Raft principal and
+ * is never notified (msg d6f3bb0d). Resolution goes through the same durable
+ * addressability authority as the outbound path, so only members this binding
+ * currently observes in the conversation are recorded; anyone else stays plain
+ * text. Best effort: a fact that cannot be resolved is skipped, never a reason
+ * to refuse the provider message. A member picked more than once gets one
+ * fact, at the first place (one fact per message and member).
  */
 async function recordSlackInboundExternalMentionFacts(input: {
   executor: DatabaseExecutor;
   event: InboundEvent;
   messageId: string;
-  providerUserIds: readonly string[];
+  /** The body as stored. */
+  content: string;
+  spans: readonly SlackPickedMemberSpan[];
   botUserId: string | null;
   now: Date;
 }): Promise<void> {
   const { executor, event } = input;
   if (event.provider !== "slack") return;
-  const memberIds = input.providerUserIds.filter((id) => id !== input.botUserId);
+  const firstSpanByMember = new Map<string, SlackPickedMemberSpan>();
+  for (const span of slackPickedMemberSpansIn(input.content, input.spans)) {
+    if (span.providerUserId === input.botUserId || firstSpanByMember.has(span.providerUserId)) continue;
+    firstSpanByMember.set(span.providerUserId, span);
+  }
+  const memberIds = [...firstSpanByMember.keys()].slice(0, 50);
   if (memberIds.length === 0) return;
   const actors = await executor.select({
     id: externalActorProjections.id,
     externalActorId: externalActorProjections.externalActorId,
-    displayName: externalActorProjections.displayName,
     handles: externalActorProjections.handles,
   }).from(externalActorProjections).where(and(
     eq(externalActorProjections.provider, "slack"),
@@ -427,10 +510,10 @@ async function recordSlackInboundExternalMentionFacts(input: {
     inArray(externalActorProjections.externalActorId, memberIds),
     eq(externalActorProjections.state, "active"),
     eq(externalActorProjections.deactivated, false),
-  ));
+  )).orderBy(asc(externalActorProjections.id));
   for (const actor of actors) {
-    const handle = slackMentionHandle(actor.externalActorId, actor);
-    if (!handle) continue;
+    const span = firstSpanByMember.get(actor.externalActorId);
+    if (!span) continue;
     // This binding's newest observation of the member. The resolver below
     // re-checks it (active, unexpired, same binding/epochs), so a member who
     // left the conversation stays plain text.
@@ -447,9 +530,16 @@ async function recordSlackInboundExternalMentionFacts(input: {
       gt(externalAddressabilityProjections.expiresAt, input.now),
     )).orderBy(desc(externalAddressabilityProjections.memberRevision)).limit(1);
     if (!observed) continue;
+    // The member is selected by projection id (explicit_projection); the
+    // resolver only needs a well-formed handle to go with it: the Slack handle
+    // when it is one, else the member ID (a member named by display name).
+    // What is stored is the label below, never this.
+    const resolverHandle = [slackMentionHandle(actor.externalActorId, actor), actor.externalActorId]
+      .find((candidate) => candidate && normalizeExternalHandle(candidate));
+    if (!resolverHandle) continue;
     const resolution = await resolveExternalMentionFromDurableAuthority({
       executor,
-      rawHandle: handle,
+      rawHandle: resolverHandle,
       explicitProjectionId: actor.id,
       raftPrincipalCollision: false,
       now: input.now,
@@ -467,7 +557,12 @@ async function recordSlackInboundExternalMentionFacts(input: {
       },
     });
     if (resolution.kind !== "resolved") continue;
-    await insertExternalMentionFact({ executor, messageId: input.messageId, fact: resolution.fact });
+    await insertExternalMentionFact({
+      executor,
+      messageId: input.messageId,
+      fact: { ...resolution.fact, handleAtSendTime: span.label },
+      span: { start: span.start, end: span.end },
+    });
   }
 }
 
@@ -1862,14 +1957,15 @@ export async function processExternalInboundEventOnce(input: {
           && !slackEditTimestampIsNewer(payload.providerEditedTs!, existingLink.lastProviderEditTs)) {
           return finish("duplicate");
         }
-        const providerContent = historicalEdit ? payload.content : await renderProviderInboundMentions(executor, event, payload.content, providerMentionProfiles);
         // Edits do not create send-time mention notifications or wake agents.
         // Render group labels from the same scoped resolver used for new messages.
-        const renderedContent = historicalEdit ? payload.content : renderSlackUsergroupMentions(providerContent, new Map(
-          providerAgentMentionHandles.map((mention) => [mention.providerUsergroupId, `@${mention.handle}`]),
-        ));
+        const rendered = historicalEdit
+          ? { content: payload.content, spans: [] }
+          : await renderProviderInboundBody(executor, event, payload.content, providerMentionProfiles, new Map(
+            providerAgentMentionHandles.map((mention) => [mention.providerUsergroupId, `@${mention.handle}`]),
+          ));
         const content = message.content.endsWith(ATTACHMENT_UNAVAILABLE_MARKER)
-          ? appendAttachmentUnavailableMarker(renderedContent, event.provider) : renderedContent;
+          ? appendAttachmentUnavailableMarker(rendered.content, event.provider) : rendered.content;
         await executor.update(externalMessageLinks).set({ lastProviderEditTs: payload.providerEditedTs!, updatedAt: commitAt })
           .where(eq(externalMessageLinks.id, existingLink.id));
         // Slack also sends message_changed for metadata-only changes.
@@ -1877,7 +1973,7 @@ export async function processExternalInboundEventOnce(input: {
         // Reply previews use updatedAt as their content revision. Consecutive
         // accepted edits may share a millisecond, so keep this field monotonic.
         const updatedAt = new Date(Math.max(commitAt.getTime(), message.updatedAt.getTime() + 1));
-        await executor.update(messages).set({ content, searchText: content, updatedAt })
+        await updateMessageBody(executor, { content, searchText: content, updatedAt })
           .where(eq(messages.id, message.id));
         committedContent = { messageId: message.id, content, previousContent: message.content };
         // RFC 082 §4.4: clients that were away replace it through sync (one
@@ -1886,12 +1982,15 @@ export async function processExternalInboundEventOnce(input: {
         await executor.update(externalMessageAuthorFacts).set({ contentDigest: sha256(content) })
           .where(eq(externalMessageAuthorFacts.messageId, message.id));
 
+        // The picked members' facts are rewritten with the body, in this
+        // transaction: an earlier version's facts (and an older release's
+        // `@handle` facts) name places in the old body, so they go, and each
+        // member still written in the new body is recorded at its new place.
         await executor.delete(externalMentionFacts).where(eq(externalMentionFacts.messageId, message.id));
         const [install] = await executor.select({ botUserId: externalAppInstalls.botUserId }).from(externalAppInstalls)
           .where(eq(externalAppInstalls.id, event.installId)).limit(1);
         await recordSlackInboundExternalMentionFacts({
-          executor, event, messageId: message.id,
-          providerUserIds: [...new Set([...payload.content.matchAll(SLACK_NATIVE_USER_MENTION)].map((match) => match[1]!))].slice(0, 50),
+          executor, event, messageId: message.id, content, spans: rendered.spans,
           botUserId: install?.botUserId ?? null, now: commitAt,
         });
         return finish("committed");
@@ -1984,19 +2083,19 @@ export async function processExternalInboundEventOnce(input: {
         providerAgentMentionHandles,
         mentionScopeChannelIds,
       );
-      const providerRenderedContent = payload.fallbackAuthor ? payload.content : await renderProviderInboundMentions(
-        executor,
-        event,
-        payload.content,
-        providerMentionProfiles,
-      );
-      const agentRenderedContent = renderSlackUsergroupMentions(
-        providerRenderedContent,
-        new Map([...resolvedAgentMentions, ...resolvedHumanMentions].map((mention) => [
-          mention.providerUsergroupId,
-          mention.label,
-        ])),
-      );
+      const providerRendered = payload.fallbackAuthor
+        ? { content: payload.content, spans: [] as SlackPickedMemberSpan[] }
+        : await renderProviderInboundBody(
+          executor,
+          event,
+          payload.content,
+          providerMentionProfiles,
+          new Map([...resolvedAgentMentions, ...resolvedHumanMentions].map((mention) => [
+            mention.providerUsergroupId,
+            mention.label,
+          ])),
+        );
+      const agentRenderedContent = providerRendered.content;
       const [sourceInstall] = await executor
         .select({ workspaceName: externalAppInstalls.workspaceName, botUserId: externalAppInstalls.botUserId, providerBotId: externalAppInstalls.providerBotId })
         .from(externalAppInstalls)
@@ -2320,14 +2419,20 @@ export async function processExternalInboundEventOnce(input: {
           notifiableAtSend: true,
         }))).onConflictDoNothing();
       }
-      await recordSlackInboundExternalMentionFacts({
-        executor,
-        event,
-        messageId: result.message.id,
-        providerUserIds: mentionedProviderUserIds,
-        botUserId: sourceInstall?.botUserId ?? null,
-        now: commitAt,
-      });
+      // A provisional, historical or fallback author's body is written without
+      // picked members' labels, so it has no member facts. A duplicate keeps
+      // the facts its first commit recorded.
+      if (!provisionalProfile && result.kind === "created") {
+        await recordSlackInboundExternalMentionFacts({
+          executor,
+          event,
+          messageId: result.message.id,
+          content: result.message.content,
+          spans: providerRendered.spans,
+          botUserId: sourceInstall?.botUserId ?? null,
+          now: commitAt,
+        });
+      }
       const [messageLink] = await executor.insert(externalMessageLinks).values({
         provider: event.provider,
         installId: event.installId,

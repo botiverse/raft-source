@@ -5,7 +5,7 @@ interrupt, app-inbox notice, running/session/launch queries) through one
 `AgentLifecycleHost`. With the OAR host on (the default) that is
 `AgentHostRouter`, with two hosts behind it:
 
-- **Legacy host:** `AgentProcessManager` plus `drivers/`. Unchanged.
+- **Legacy host:** `AgentProcessManager` plus `drivers/`. Unchanged, except #136 delivery custody (ack on take, hold frames; [contract](../../../../docs/contracts/agent-delivery-hold.md)).
 - **OAR host:** `OarAgentHost`, which runs an agent on an OAR `Session`
   (`@botiverse/oar`). OAR owns the process, the record stream, turn
   boundaries and typed control results; this host owns Raft's part around
@@ -46,9 +46,14 @@ session MCP servers only (no HTTP, `env` or `headers`) and declares
 session names, no tool denial from Raft. DeepSeek credentials are dsh's own
 (a key saved in dsh's settings, in a mode-600 `$DSH_HOME/.credentials.yaml`,
 ranks above `DEEPSEEK_API_KEY` in the environment): Raft neither reads nor
-signs them in. Sub-agents: not in `RUNTIMES_WITH_SUBAGENTS` yet (Raft does
-not read OAR's dsh sub-agent projection). Not run with a real DeepSeek key in Raft
-yet: hence experimental.
+signs them in. Session-log upload is off (`sessionLogUpload: "off"`, OAR
+0.128, on every open and resume): dsh's bundled `session-log-deepseek` plugin
+would otherwise attach the session's transcript to its requests to DeepSeek;
+OAR confirms it is off before any request, or the open fails. Sub-agents: in `RUNTIMES_WITH_SUBAGENTS` (OAR projects dsh's
+native child agents as `task_started`/`task_ended` with `childSessionId` and
+`nested` attribution; `canStopSubagentsOf` stays false because dsh's `stopTask`
+stops only background shell jobs). Compaction: reported
+(`installedSessionCapabilities().compactionEvents` is `{ started: true, ended: true }`).
 
 **antigravity** has an OAR launch (`oarAntigravityLaunch.ts`) behind
 `agent_runtime_oar_antigravity` (#oar-raft:#2; the flag only routes it, new
@@ -62,12 +67,14 @@ refuses the resume (`ResumeCwdError` `not_listed`, OAR 0.108+) and the start
 opens a new OAR session instead (`newSessionOnResumeNotListed`;
 `daemon.agent.oar.resume_elsewhere_new_session` with `resume_cwd_reason`, an
 Activity Log `system` row `ANTIGRAVITY_SESSION_NOT_LISTED_TEXT`). A model agy
-no longer offers (OAR `ModelConfirmationError` with a catalog that does not name
+no longer offers (OAR `ModelConfirmationError` with a non-empty catalog that does not name
 it: it left the account or was renamed) fails the start here as
 `model_unsupported`, naming the models agy's catalog offers
 (`modelConfirmationFailure`), never the driver: it would pass the same model,
 and nothing picks another one for the person. A confirmation failure without a
-catalog, or with one that still names the model, falls back as before (#oar-raft:#25, where
+catalog, with an empty catalog (signed out, network issue, or older CLI with no
+ACP model option: #proj-runtime:#109), or with one that still names the model,
+falls back as before (#oar-raft:#25, where
 the model became required; a stored `default` still leaves it to agy). Any other cwd
 refusal, or another open failure, falls back to the driver (`daemon.agent.oar.fallback`; an OAR
 `UnsupportedOptionError` adds `refused_option` and, for a cwd refusal, `resume_cwd_reason`). That fallback passes the same model (verbatim) and effort
@@ -78,6 +85,34 @@ Computer's last model list shows the model doesn't offer, which agy would refuse
 rather than at the turn's answer. Run on a real `agy` 1.5.2 with a fake model (no account):
 opens, standing prompt in the request, workspace MCP connects, steer, resume.
 Not run with a real `agy` login yet.
+
+**codex access** (task #113, `oarCodexAccess.ts`, capability `codex-access:v1`):
+`runtimeConfig.codexAccess` absent is All Access (OAR's own
+`sandbox_mode="danger-full-access"`, approvals never). `auto` adds launchArgs
+`-c sandbox_mode="workspace-write"`, network on and writable roots for only
+this agent's own Raft CLI folders (each created and checked against links;
+never the workspace's own `.git`), after OAR's own `-c` (Codex keeps the last
+value), and moves package caches into the workspace; on
+Linux it refuses a Computer whose bubblewrap can't get a user namespace, and on
+Windows always. `inherit` sets OAR's `SessionOptions.nativePermissions:
+"inherit"` (OAR 0.131.0; `OAR_CODEX_NATIVE_PERMISSIONS_SUPPORTED`): no sandbox
+or approval override, so Codex follows its own config layers, and approval
+requests are declined (no one is asked).
+Neither runs `raft proc` (`procRuntimeAccess.ts`), and the agent's jobs from
+before are stopped when it starts or gets a config in either mode. Codex
+resumes a thread with its saved sandbox, so a launch never resumes a thread
+created under another mode, or one whose mode (Inherit: and the hash of every
+config layer: system, CODEX_HOME, project `.codex`, requirements, rules)
+the daemon's record can't prove (`codexThreadAccess.ts`, fails closed). Never
+`OAR_CODEX_SANDBOX`: OAR reads it process-wide.
+
+Inherit is convenience, not a restriction: the hash only decides resume or
+fresh. If the agent's `CODEX_HOME` or a `.codex` folder is somewhere its own
+sandbox lets it write, it can edit that config and get the new rules at its
+next start (no worse than All Access, the default; never describe Inherit as
+rules the agent cannot change). Not hashed: macOS managed preferences (MDM), a
+cloud `config_server`, and on Windows Codex's own system config folder (the hash
+probes only `/etc/codex`).
 
 **codex** has an OAR launch (`oarCodexLaunch.ts`), used wherever the Computer
 advertises `runtime-host:oar:codex` (its flag `agent_runtime_oar_codex` is
@@ -111,19 +146,96 @@ driver's does; OAR fails the open when that directory does not exist.
 **cursor** has an OAR launch (`oarCursorLaunch.ts`, #oar-raft:#10) behind
 `agent_runtime_oar_cursor` (server-scoped, default off), only from a Computer
 that advertises `runtime-host:oar:cursor`
-(`DAEMON_CAPABILITY_RUNTIME_HOST_OAR_CURSOR`: Linux, not the single-file SEA
-build, Node 22.13 or newer, and `@cursor/sdk` resolves beside the daemon;
-`cursorSdkAvailable` in `oarLoader.ts`). `@cursor/sdk` (1.4.1, OAR's peer) is a
+(`DAEMON_CAPABILITY_RUNTIME_HOST_OAR_CURSOR`: Linux, Node 22.13 or newer, and
+`@cursor/sdk` resolves beside the daemon, or a Linux x64/arm64 single-file SEA
+build; `cursorSdkAdvertised` in `oarLoader.ts`). `@cursor/sdk` (1.4.1, OAR's peer) is a
 daemon dependency, so npm and Electron installs of the Computer ship it with
 its native companion; the daemon never imports it. OAR 0.101 runs it **in a
 Node child per session** (`execution: "subprocess"`, `envBase: "clean"`), and
 in a one-shot child for each sign-in status read: the daemon's
 `process.execPath` running OAR's script, which imports the SDK from the file
-URL `cursorSdkModule()` resolves. A SEA cannot start that child and has no
-node_modules, so it never advertises the capability; its bundle aliases
-`@cursor/sdk` to an empty module, and `verifyBundledOarHost` does not check
-Cursor. OAR refuses `systemPrompt`, `appendSystemPrompt` and `launchArgs`
-for Cursor.
+URL `cursorSdkModule()` resolves. OAR refuses `systemPrompt`,
+`appendSystemPrompt` and `launchArgs` for Cursor.
+
+On the single-file (SEA) Computer (#proj-runtime:#116), whose bundle aliases
+`@cursor/sdk` to an empty module and has no node_modules:
+
+- Linux only (x64, arm64). macOS and Windows SEAs keep the Cursor CLI: the
+  installer refuses there before any download (`unsupported_platform`,
+  "Cursor runs through the Cursor CLI on macOS and Windows", in the daemon's
+  start log and trace and as Raft Code's Cursor entry), and the capability is
+  not advertised.
+- The capability is advertised before anything is installed
+  (`cursorSdkSupportedTarget`), as for Kimi, so the server flag can route the
+  first start; Cursor's claims in `ready.runtimeCapabilities` wait for the
+  install to be verified (`oarRouteAvailable`, `cursorSdkAvailable` =
+  `isCursorSdkReady()` on a SEA).
+- Install (`runtimeNative/cursorSdk.ts`, pins `cursorSdkPins.ts` generated by
+  `pnpm --filter @botiverse/raft-daemon generate:cursor-sdk-pins`): npm's own
+  tarballs of `@cursor/sdk` 1.4.1, its `@cursor/sdk-linux-<arch>` companion
+  and its exact pure-JS dependencies, from registry.npmjs.org then
+  registry.npmmirror.com, each checked against its pinned `dist.integrity`
+  before the strict tar reader unpacks it into a flat
+  `<Raft home>/computer/runtimes/cursor/<version>/node_modules`; staged and
+  renamed into place in one step (another daemon winning the rename is fine;
+  a tree found bad before the download is verified again before it is moved
+  aside, so another daemon's good tree placed meanwhile is kept and used).
+  Only an OAR-routed Cursor start triggers it (`oar_launch`); nothing is
+  fetched at daemon start. Backoff, free-space check, stale-staging cleanup
+  and `daemon.runtime.install` traces (`runtime=cursor`,
+  `install_source=npm_pinned`) as for Kimi.
+- Verify: at daemon start (off the start path) and after an install, every
+  file is hashed. The trust anchor is compiled in: each package's
+  `manifestSha256` in the pins (the digest of the per-file manifest the strict
+  reader produced from the npm tarball). The manifest written beside the tree
+  only carries the per-file values; it must hash to the pinned digests before
+  any file is compared, then every file must match it, executables must be
+  executable, and nothing else may be in the tree.
+- Loader: `cursorRuntimeOptions` gives OAR the installed entry
+  (`node_modules/@cursor/sdk/dist/esm/index.js`) as a file URL and
+  `childProcess: { command: "/proc/self/exe", args: ["__cursor-child"] }`
+  (the kernel resolves it at each spawn to this daemon's own image, so an
+  upgrade that renames the binary under a running daemon cannot leave the
+  cached runtime pointing at a stale path or another build): the SEA loader routes
+  `__cursor-child` to its own small asset, `cursor-child.cjs`
+  (`cursorChildEntry.ts`, OAR's `runCursorChild` and nothing else), smoked by
+  `verifyBundledOarHost` against a fake SDK (`verifyBundledCursorChild`). The
+  child's environment and TLS (`NODE_EXTRA_CA_CERTS`) are the non-SEA ones.
+  Every SEA path to `loadOarRuntime("cursor")` (which caches per id) is gated
+  on the verified install first; the loader throws otherwise.
+- A start before the SDK is ready fires the install and does not wait:
+  `supports()` hands it to the Cursor CLI driver (`cursor_sdk_<cause>`), except
+  an agent whose session is already an SDK session (the CLI would drop it),
+  or a start the driver could not run because `cursor-agent` is on no
+  directory of the PATH its spawn would get (`cursorCliOnSpawnPath`, looked
+  up in the agent's working directory; a lookup that throws counts as
+  present; the driver would crash, counted, seconds before the SDK is ready):
+  that start stays here and fails with the session kept (`cursor_sdk_installing`, or
+  `cursor_sdk_install_failed` / `cursor_sdk_start_failed` naming what failed,
+  texts in `runtimeNative/cursorSdkText.ts`). Installing and install-failed
+  starts report the spawn failure reason `runtime_install_pending`, which the
+  server's wake breaker never counts (`UNCOUNTED_SPAWN_FAILURE_REASONS`), so
+  messages during an install do not pause the agent; an older server drops a
+  reason it does not know, so it does not count them either. With work
+  waiting it is started again through the Server once the install settles
+  (`agent:wake:request` `reason: "runtime_installed"`,
+  `daemon.agent.oar.cursor_sdk_wake` with `outcome`): verified, it runs; failed,
+  its start says what failed and the one action (uncounted) and does not wait
+  again, so it is woken once per install run that ends not ready
+  (`runtimeNative/cursorSdkWiring.ts`). The Server records that start under
+  its own start cause, `runtime_installed_wake` (handled as an app-inbox wake). That wake is an automatic start: an
+  agent paused for another reason stays paused until a person starts it. A running CLI agent is never moved:
+  only its next start follows the route.
+- A child that cannot load the installed SDK for a deterministic cause
+  (`ERR_DLOPEN_FAILED`, a missing module, `EACCES`, ...), or three times in a
+  row for any other (a slow cold start, the child killed), marks it not ready
+  and blocks a new download until the tree changes or the daemon restarts
+  (`reportCursorSdkStartFailure`); a session that loads ends the run.
+- Shared Raft home: a running install touches its staging dir every minute,
+  and another daemon removes a staging dir only after 30 minutes untouched. A
+  daemon using the SDK touches its version dir at start and every 6 hours;
+  another version dir is removed only at a daemon start and only after a day
+  untouched.
 
 - Standing prompt: ahead of a fresh session's first input (the cursor driver
   has no native standing prompt), as on the legacy driver.
@@ -157,7 +269,13 @@ for Cursor.
   vars over the daemon's): with neither, signed out without starting a
   child; otherwise OAR's `authStatus` (a one-shot child that loads the SDK,
   reads the stored login from disk, no network, 20 s bound). Signed out: the start goes back to the driver silently
-  (`cursor_sdk_signed_out`). Unreadable (`cursor_sdk_status_unknown`): back
+  (`cursor_sdk_signed_out`), unless the driver could not run it either
+  (#proj-runtime:#118: `cursor-agent` on no directory of the PATH its spawn
+  would get, `cursorCliOnSpawnPath`): then the start fails here
+  (`cursor_sdk_signed_out_no_cli`, `failHere` with
+  `CURSOR_SIGNED_OUT_NO_CLI_TEXT`: add `CURSOR_API_KEY` to the agent's
+  Environment variables), reason `runtime_signed_out`, which the server's
+  wake breaker does not count; once signed in, the next start runs here. Unreadable (`cursor_sdk_status_unknown`): back
   to the driver only when the agent has no SDK session; with one, the start
   fails (`OarLaunch` hand-back `failHere`, router stage `oar_kept_failed`) and
   the session is kept for the next start.
@@ -187,10 +305,30 @@ for Cursor.
 Not run against a real Cursor account (no run through the real SDK in
 subprocess mode yet, here or in OAR).
 
-**opencode** has an OAR launch (`oarOpencodeLaunch.ts`) behind
-`agent_runtime_oar_opencode` (server-scoped, default off), only from a Computer
-that advertises `runtime-host:oar:opencode`
-(`DAEMON_CAPABILITY_RUNTIME_HOST_OAR_OPENCODE`: the OAR host on, not Windows),
+**grok** on Windows (`oarGrokLaunch.ts`, `#proj-raft-computer:#152`) advertises
+`runtime-host:oar:grok:win32` (`DAEMON_CAPABILITY_RUNTIME_HOST_OAR_GROK_WIN32`)
+behind `agent_runtime_oar_grok_windows` (server-scoped, default off; Linux/macOS
+keep `runtime-host:oar:grok` behind `agent_runtime_oar_grok`). Launch resolution
+probes OAR's `installation()` first using the agent's own launch env, keeps any
+native `grok.exe` on PATH verbatim, and switches to `<agent GROK_HOME>\bin\grok.exe`
+only when OAR resolves an npm/pnpm `.cmd`/`.bat` wrapper for `@xai-official/grok`
+and that binary is already unpacked (the same helper lets legacy `GrokDriver`
+and `probeGrok` use the unpacked `grok.exe` for rollback while skipping cold
+npm wrappers during inventory probes). On a cold `GROK_HOME`, OAR runs the
+wrapper with its 60-second `initialize` budget and process-tree cleanup,
+surfacing `GROK_WINDOWS_UNPACK_TIMEOUT_TEXT` on `initialize` timeout. Stored
+Windows Grok sessions resume across legacy <-> OAR switches; permanently
+unresumable sessions (`SessionNotFoundError` or `ResumeCwdError` with
+`other_cwd` / `not_listed`) start a fresh Grok session while transient/unconfirmed
+directory reads (`cwd_unreported` / `listing_unavailable`) keep the session.
+Linux/macOS Grok keeps its existing fallback behavior unchanged.
+
+**opencode** has an OAR launch (`oarOpencodeLaunch.ts`) routed by default on
+Linux and macOS wherever the Computer advertises `runtime-host:oar:opencode`
+(`DAEMON_CAPABILITY_RUNTIME_HOST_OAR_OPENCODE`, flag retired in #oar-raft:#46),
+and behind `agent_runtime_oar_opencode_windows` (server-scoped, default off) on
+Windows wherever the Computer advertises `runtime-host:oar:opencode:win32`
+(`DAEMON_CAPABILITY_RUNTIME_HOST_OAR_OPENCODE_WIN32`, #oar-raft:#64),
 so older Computers keep the driver. OAR runs `opencode acp`, one session across
 turns, where the driver runs `opencode run` per turn.
 
@@ -249,8 +387,8 @@ turns, where the driver runs `opencode run` per turn.
   advertises `_session/steering`, OAR 0.105+), through the same path as the
   other runtimes (a steer that lands `queued` is withdrawn and held), else held
   for the turn end. Other runtimes keep the status-led delivery.
-- Fresh sessions (#raft-feature-flag:#12): while `wake_recycle_oar` is on,
-  OpenCode gets the cold-idle stop, warm recycle and the recycle at wake
+- Fresh sessions (#raft-feature-flag:#12): OpenCode gets the cold-idle stop,
+  warm recycle and the recycle at wake
   (OAR declares `contextUsage` for every OpenCode installation,
   `summarySuppliesResumeFacts`), its context size from ACP
   `usage_update`. A session that ever ran a background sub-agent is never
@@ -288,16 +426,16 @@ token goes as a header. It goes again on every open, resume included.
 |---|---|---|
 | codex | `-c mcp_servers.<name>.url` and `bearer_token_env_var` as `launchArgs`; the token in the app-server's env (`RAFT_MANAGED_MCP_TOKEN`) | `mcpServers`: OAR sends `config.mcp_servers.<name>.http_headers` on `thread/start` / `thread/resume` over stdin; neither the `-c` overrides nor the env token are passed. The first input still waits for `mcpServer/startupStatus/updated` for that server |
 | grok | none (the driver sends ACP `mcpServers: []`) | `mcpServers` when the agent has managed MCP tools: ACP `mcpServers[].headers` on `session/new` / `session/resume` (grok declares `mcpCapabilities.http`) |
-| qwen | none | `mcpServers` when the agent has managed MCP tools and OAR's answer for the installed version lists `"http"` in `mcpTransports` (OAR 0.124: Qwen 0.26.0 and later; an older or unreadable version declares none, so nothing is attached and a warning is logged): the stream-json `initialize` control request (`oarOnlyLaunchPolicy`) |
+| qwen | none | `mcpServers` when the agent has managed MCP tools and OAR's answer for the installed version lists `"http"` in `mcpTransports` (OAR 0.125: Qwen 0.26.0 and later; an older or unreadable version declares none, so nothing is attached and a warning is logged): the stream-json `initialize` control request (`oarOnlyLaunchPolicy`) |
 | dsh | none | none (`oarOnlyLaunchPolicy`): OAR declares `mcpTransports: ["stdio"]` and `mcpServerCredentials` refused; Raft's entry is an HTTP proxy with the token in a header |
-| qoder | none | none, by Raft's own allow-list (`RAFT_ADMITS_MANAGED_MCP`, only qwen): OAR declares `mcpTransports: ["stdio", "http"]` and no credentials refusal, and its channel is now a 0600 FIFO removed after the read (Windows: a 0600 file removed after `initialize`). Qoder joins once OAR's audit #core:#347 confirms it (#oar-raft:#39) |
+| qoder | none | `mcpServers` when the agent has managed MCP tools (`oarOnlyLaunchPolicy`): OAR declares `mcpTransports: ["stdio", "http"]` and no credentials refusal, which from OAR 0.125.0 (#1047) means the credential's isolation is verified. OAR hands the `--mcp-config` document over a 0600 FIFO in a private temporary directory, removed after the read (Windows: a 0600 file removed after `initialize`) |
 | cursor | the workspace's `.cursor/mcp.json` with the token in the URL path, readable by the agent | `mcpServers`: the SDK's `mcpServers` record with `headers` on create and on resume (over IPC to the session's child, never its environment or argv). Whether the SDK keeps the entry on disk (its agent store, transcripts) is not audited yet |
 | opencode | `OPENCODE_CONFIG_CONTENT`'s `mcp` entry, with the token in the URL path, in the runtime's environment | `mcpServers`: ACP `mcpServers[].headers` on `session/new` / `session/resume` (stdin), always attached as the driver does; the config text no longer carries it |
 | antigravity | the workspace's `.agents/mcp_config.json` (token in the URL path, a 0600 file removed with the launch) | unchanged: OAR refuses an entry with `headers` or `env` (`mcpServerCredentials`), because `agy` stores session entries in plain text in its conversation database. Raft's entry always carries a token. Putting it in the URL would get past the check, but the token would still be stored |
 
 Every tool on that server comes from the Server's catalog (named
 `r<sha8>_<tool>`) and is forwarded to the Server, except one: with the
-Server's `continuation_tool_v0` flag on and a runtime in
+Server's `continuations_pilot_v0` flag on and a runtime in
 `CONTINUATIONS_PILOT_RUNTIMES` (Claude, on the legacy driver), the launch's
 server also lists the daemon-local `answer_continuation`
 (`continuationAnswerTool.ts`). It runs the launch's own `raft __continue <id>
@@ -350,7 +488,7 @@ Per start, never per session:
 
    In an incident, turn the Server's flag for that runtime off first: it applies at the next start, without a deploy.
    `RAFT_AGENT_RUNTIME_OAR_DISABLED` is an environment variable of the server
-   process and needs a redeploy (as does the daemon-side switch below).
+   process and needs a redeploy.
 2. The router sends the start to the OAR host when it asked for OAR, the legacy
    host holds no process or start for the agent, and `supports()` says yes;
    otherwise to the legacy host. Every decision is traced as
@@ -363,8 +501,13 @@ Per start, never per session:
    on OAR (see below); the legacy host then runs that same start
    (`stage: "oar_fallback"`).
 
-`RAFT_DAEMON_OAR_HOST_DISABLED=1` turns the OAR host off on one daemon: no
-router, no capability, every start on the drivers.
+There is no daemon-side switch. `RAFT_DAEMON_OAR_HOST_DISABLED` used to turn
+the OAR host off on one daemon, but Codex, Qwen Code, Qoder and DeepSeek
+Harness run only on the OAR host, so it was no rollback. A daemon whose
+environment still sets it (to anything but `0`, `false` or `off`) refuses to
+start and says why; the Computer's runner for a server exits EX_CONFIG (78),
+so the Computer service marks it degraded and does not restart it until
+`raft-computer restart <server>`.
 
 ## Host switches keep the session
 
@@ -464,9 +607,9 @@ later turn end; a compaction disarms it until the context is back at the
 threshold. Each decision is `daemon.agent.turn_end_compaction` (skips once per
 session and reason).
 
-The OAR host's cold-idle stop (#proj-runtime:#54) runs only while the Server's
-`wake_recycle_oar` is on for the agent (`AgentConfig.wakeRecycleOar`, also
-answered by `server:features`; a change restarts nothing), for a session
+The OAR host's cold-idle stop (#proj-runtime:#54) is on by default
+(`wake_recycle_oar` retired on 2026-11-27; `AgentConfig.wakeRecycleOar` is
+still sent as always-true for older Computers and ignored here), for a session
 whose summary supplies the facts (`summarySuppliesResumeFacts`: a runtime RFC
 070 enables, `WAKE_RECYCLE_ENABLED_RUNTIMES`, on an installation OAR declares
 `contextUsage.tokens` for; the summary records that declaration,
@@ -490,11 +633,26 @@ fresh with the briefing (`daemon.agent.wake_recycle`, `host: "oar"`). The
 reconcile sweep keeps running while a session may turn cold
 (`coldIdleCandidate`), since a session turns cold with no event.
 
+A start that recycles (cold or warm) shows one `system` Activity Log row
+(`wakeRecycleActivityEntry`, wakeSessionRecycle.ts) only while the Server's
+`wake_recycle_activity_entry` is on for the agent
+(`AgentConfig.wakeRecycleActivityEntry`, also answered by `server:features`;
+a change restarts nothing; task #triage:#657). The row opens the first turn
+the fresh session runs, after the previous turn's summary and before its
+"Message received" (`publishMessageReceived` on the first new turn), so a reader sees
+which turns ran on a rebuilt context; a first input with no message shows it
+on its own. It says cold (woken after idle) or warm (stopped at a turn end for
+its size) and what the context was rebuilt from, never ids or token counts.
+The legacy host shows the same row the same way. Off or absent, only the
+`daemon.agent.wake_recycle` trace records the recycle.
+
 Warm recycle (#proj-runtime:#54, RFC 070 §6.5, `wakeRecycleWarm.ts`) runs only
 while the Server's `wake_recycle_warm` is on for the agent
-(`AgentConfig.wakeRecycleWarm`, also answered by `server:features`; a change
-restarts nothing), for the same runtimes and under the same `wake_recycle_oar`
-as the cold-idle stop (the next start needs the summary's facts). At a clean
+(`AgentConfig.wakeRecycleWarm`, also answered by `server:features` and gated
+on `DAEMON_CAPABILITY_WAKE_RECYCLE_WARM_V2`; a change restarts nothing), for
+the same runtimes as the cold-idle stop
+(the next start needs the summary's facts), except `WARM_RECYCLE_EXCLUDED_RUNTIMES`
+(`antigravity`, #oar-raft:#58). At a clean
 turn end (completed, with output) with nothing running, held or queued, a
 summary context past 250k on a window of at least 400k marks the session
 (`maybeMarkWarmRecycle`; it goes before turn-end compaction, and only one of
@@ -585,8 +743,12 @@ the activity are the legacy host's, with `host: "oar"`
 `queued_messages_count`; `daemon.agent.stalled_recovery.gave_up`); model
 output (text, reasoning, a tool start), a turn end or a person's stop ends the
 streak. OAR's "No runtime output for N min" report stays the fact (C15),
-at the same threshold, except while a tool call is open (a long command is not
-a stall; `daemon.runtime.stall.silent_tool` instead, #oar-raft:#22).
+at the same threshold, and records `daemon.runtime.stall.detected` (with
+`host: "oar"`, `model`, `runtime_cli_version`, `last_record_kind`,
+`queued_messages_count`, `subagents_running_count`, `session_status_kind`, and
+the open turn's event/tool/send counters, plus a span event on the open
+`daemon.runtime.turn` span), except while a tool call is open (a long command
+is not a stall; `daemon.runtime.stall.silent_tool` instead, #oar-raft:#22).
 A turn silent for 60 minutes (`SILENT_TURN_END_MS`) with no tool open, no
 sub-agent or background task running, nothing held and no delivery waiting
 (waiting deliveries are step 9's) is ended with OAR's abort where the Server's
@@ -602,7 +764,9 @@ finishes past `end_turn`, OpenCode 2.x replying after a background sub-agent
 reports) is no turn since OAR 0.121: OAR's status stays idle and records the
 output as `activity`, so the silent-turn limit never applies to it. Its
 output (compactions included) is not shown as work either
-(`outsideTurnContent`: no turn end would return the agent to idle): a
+(`outsideTurnContent`: no turn end would return the agent to idle) and does
+not open a `daemon.runtime.turn` (`reason: "runtime-progress"`) span (only a
+runtime-initiated `turn_active` run does): a
 working display goes back to Idle, an error or notice shown stays, and its
 entries do not reach the activity log. A delivery is prompted at once, and
 the runtime takes it into the run it is doing (#oar-raft:bf7c6b31). "Outside"
@@ -776,9 +940,12 @@ share with the server's re-send cycle; it is out of step 10b's scope.
 The start commits when the runtime takes the first input. Only then does the
 host report the process (`agent:process_spawned`, naming every accepted launch
 still waiting, as the legacy spawn does), `agent:status active`,
-`agent:session`, the start's activity, and deliver what arrived meanwhile. A
-start that ends before that reports nothing and closes its open record as
-never started (`processNotStarted`).
+`agent:session` (immediately for a resumed session; for a freshly opened or
+wake-recycled session only once real model/turn progress arrives,
+`#proj-runtime:#93`, so a session that never ran a turn is never persisted and
+later resumed into `SessionNotFoundError`), the start's activity, and deliver
+what arrived meanwhile. A start that ends before that reports nothing and
+closes its open record as never started (`processNotStarted`).
 
 ## Delivery and exit semantics
 
@@ -999,9 +1166,18 @@ sequence:
   record knows of, after a restart, the same watch over the shared homes sends
   `machine:runtime_credentials:changed` once a fresh status reads the runtime
   signed in, docs/contracts/runtime-auth.md §5), model output from a turn on it
-  started after the record, an explicit stop of an agent on it (the Retry),
-  or, for `user_model_access` on an agent's own credential, a start with
-  another model. A credentials-change release that now signs in as another
+  started after the record, an explicit stop of an agent on it (the Retry;
+  a silent one, a move to another host or Computer, ends only an agent's own
+  credential's record; a shutdown none), a passed trial of a `user_reauth`
+  record (`credentialTrials.ts`:
+  the runtime's account-usage read, 5 min after the record, doubling to at
+  most 30 min, at once at a start of an agent it holds and for a record
+  restored at startup; one per credential; a refused read records it again,
+  and so does one soon after a passed trial, which counts as failed;
+  `daemon.credential.trial`), or, for `user_model_access` on an agent's own
+  credential, a start with another model. A runner's own readiness record
+  older than 24 h is not restored at startup (`RuntimeReadinessStore.attach`).
+  A credentials-change release that now signs in as another
   provider account (Codex `auth.json` `tokens.account_id`, Claude
   `.claude.json` `oauthAccount.accountUuid`, compared with the account at the
   session's start; or unreadable while it was known) does not hand the held
@@ -1031,6 +1207,39 @@ sequence:
   it, so the latest frame is the state. The server passes it through to the
   web, which names the reason instead of Online and offers Retry (the manual
   restart). An older daemon sends none: the web shows Online, as before.
+- Delivery custody (#136, `oarDeliveryCustody.ts`,
+  docs/contracts/agent-delivery-hold.md): to a server advertising
+  `agent:delivery-hold-server-v1` the core marks every `agent:deliver`
+  `ackOnTake`, and the host takes it `custody: false`: acked when the runtime
+  takes it (`accept`), reported `agent:delivery:pending` when it waits (a
+  turn, the commit, a drain) and every 10 min while it does. A hold the ledger
+  states (credential invalid, provider limit; not a short rate-limit backoff)
+  is stated once per agent (`agent:delivery:hold` `held`, with `untilMs` and
+  `nextTrialAtMs`), then every such delivery the host holds goes back
+  (`agent:delivery:rejected`, `held`); one arriving while held goes back at
+  once. The host keeps only its own inputs (a held first input, notices). The
+  stated hold outlives the ledger's wait: it ends (`released`) at a release in
+  the ledger (a sign-in, a usage read with room, a passed sign-in trial, a
+  stop), at model output from a turn started after it, at a passed trial, or
+  when the agent leaves the host (a stop, the legacy fallback; not at a
+  shutdown: the next instance's ready clears it); the `released` frame says
+  why (`releaseCause`, #proj-runtime:#106: `ledger`, `trial_passed`,
+  `stopped`, `left`, `superseded`; only the first two are evidence of
+  recovery for the owner notice). Holds are kept by agent id
+  (`custodyHolds`): an in-place restart keeps the hold and its breaker.
+  Releases since the last ready are stated again after the next one. A
+  delivery not taken (refused, or dropped by a stop) is acked as a custody one
+  was, its app event reported dropped; an exit planned for a wake hands it
+  back `no_process`. Trials: one breaker per sign-in (ledger key), 5 min
+  doubling to 30 min, at a reported reset instead, never before the ledger's
+  wait ends, at once when the sign-in changes on disk (`requestQuotaRecheck`)
+  or a start begins without a kept hold (a person's restart, an arrival). The first delivery of a due trial goes through alone,
+  past the hold; its ack waits for model output (passed: every agent on the
+  sign-in released) or the turn's end without it (failed: the agents state
+  the next time, then it goes back held). Every other delivery for the
+  sign-in goes back meanwhile; one that finds the server's gate open first
+  states a later time, and a trial window with no delivery closes after
+  2 min. Every hold is stated again after each `ready`.
 - Credential restored (#proj-raft-computer:#48, reconciler step 4b): the
   ledger keeps, with each invalid record, the agents that showed it (the
   reporting agent's own error, the held notice; moved to a record that
@@ -1055,10 +1264,16 @@ sequence:
   `daemon.agent.oar.delivery` `held_for_provider_limit`); a start opens and
   reports its session as usual and holds its first input the same way. The
   session is not ended. A shorter limit never cuts a longer one still running
-  on the same credential (the ledger keeps the later end). The wait's end, or a release on
-  either host (credentials change for the runtime, real model output from a
-  turn started after the limit was recorded, an explicit stop), hands the held
-  deliveries over.
+  on the same credential (the ledger keeps the later end). The wait's end (a
+  reported reset is its end: the held deliveries are tried then, whether or
+  not the account's usage can be read), or a release on either host
+  (credentials change for the runtime: a web login, or its source changing on
+  disk to another account, while the same account only has its usage read
+  again; real model output from a turn started after the limit was recorded;
+  an explicit stop, or a silent one for the agent's own credential only; a
+  usage read or refresh whose
+  account reads `ok` with room, the machine login's or, for agents' own
+  account folders, theirs), hands the held deliveries over.
 - A start carrying an RFC 071 recovery grant (an admitted human start) runs on
   the legacy host (`recovery_grant`): the grant is spent at its spawn gate. A
   rebind onto a running OAR session spends it at the OAR host's rebind gate.
@@ -1070,8 +1285,8 @@ whose turns keep failing the same way (other than a provider limit) keeps
 taking deliveries; crash loops are still seen through
 `process_exited`/status exits. Nor the legacy wake-loop guard
 (`agentWakeLoopGuard.ts`: a message that started 3 clean turns in a row with
-no tool call, read or send is held once, then no longer offered until the
-agent is stopped), so an
+no tool call, read or send is held once, then parked until its trial 1 h
+later, doubling up to 24 h, or until the agent reads it or is stopped), so an
 OAR-hosted agent woken again and again by the same message is not stopped by
 the daemon.
 
@@ -1080,10 +1295,12 @@ the daemon.
 | Reason | Why |
 | --- | --- |
 | `runtime_not_hosted:<runtime>` | Of the runtimes with a legacy driver, only antigravity, codex, cursor and grok have an OAR launch. |
-| `platform_unsupported` | Windows: every runtime but Codex (each needs its driver's Windows launch resolution checked). Cursor: any platform but Linux. |
+| `platform_unsupported` | Windows: runtimes not yet CI-verified on Windows in OAR (`grok`, `cursor`). Cursor: any platform but Linux. |
 | `grok_cli_not_verified` | Grok: the Grok slot runs something other than Grok Build 1.0.70 or later. |
-| `cursor_sdk_unavailable` | Cursor: this daemon cannot run the Cursor SDK's child (SEA build, Node older than 22.13, or `@cursor/sdk` not installed). |
+| `cursor_sdk_unavailable` | Cursor: this daemon cannot run the Cursor SDK's child (Node older than 22.13, or `@cursor/sdk` not installed beside it). |
+| `cursor_sdk_<cause>` | Cursor on a Linux single-file Computer before the pinned SDK is verified: `not_installed`, `verifying`, `installing`, `install_failed`, `verify_failed`, `start_failed` (the install is fired, the start runs on the CLI driver), or `unsupported_platform` / `unsupported_target` / `node_too_old`. An agent with an SDK session, or any agent when the Cursor CLI is not on the PATH the driver's spawn would get, instead stays on the OAR host and fails its start with the session kept (`cursor_sdk_installing`, `cursor_sdk_install_failed`, `cursor_sdk_start_failed`, router stage `oar_kept_failed`). |
 | `cursor_sdk_signed_out` | Cursor, at the launch (`fallback`, before anything opened): the SDK has no sign-in of its own. Silent to the user. |
+| `cursor_sdk_signed_out_no_cli` | Cursor, at the launch: signed out as above, and the Cursor CLI is not on the PATH the driver's spawn would get. The start fails (`oar_kept_failed`, `runtime_signed_out`, uncounted) with how to sign in. |
 | `cursor_sdk_status_unknown` | Cursor, at the launch: the SDK's sign-in could not be read. Handed back only when the agent has no SDK session; otherwise the start fails (`oar_kept_failed`). |
 | `runtime_profile_control` / `runtime_profile_message` | Deprecated runtime-profile migrations are completed by the legacy host. |
 | `recovery_grant` | See RFC 071 above. |
@@ -1094,7 +1311,7 @@ the daemon.
 | Feature | OAR host |
 | --- | --- |
 | View Context | Same service, on the legacy host's manager: this host reports each session (`deps.contextView`), and the launch's proxy reports sends with no Local Inbox coordinator (`agentCredentialProxyMessageCommitted`). After a session ends the manager keeps its last config and session, so its messages can still be viewed; a daemon restart loses that until the next start. |
-| Skills list | **Yes, OAR only.** `listSkills` reads OAR's skills inventory for Antigravity, Claude Code, Codex, Cursor, Grok, Kimi and OpenCode (`runtimeSkills/oarSkills.ts`: cwd the agent's workspace, env its configured env vars, cached 5 min per agent, runtime and env; groups by OAR's `scope` (0.112+): `builtin` is Built-in, `project` Workspace, `user`/`managed` Global, otherwise by path). Raft reads no runtime folders itself and adds nothing to OAR's list (xxchan, #oar-raft:7e06ebc9): a failed read answers `unavailable` with its reason (the server serves the last list, stale, or unavailable with Retry); another runtime lists nothing. Kimi's read starts `kimi web` on 127.0.0.1 (no session or prompt) and registers the workspace there; a read cut off by the deadline can leave that registration. OpenCode's read starts `opencode serve` in the workspace with the launch's config isolation over the agent's env vars (`openCodeWorkspaceProcessEnv`: `OPENCODE_DISABLE_PROJECT_CONFIG=1`, the empty `OPENCODE_CONFIG_DIR`, and the agent's `OPENCODE_CONFIG_CONTENT` without its `plugin` list), so a plugin the agent wrote into its workspace does not run there; OpenCode 1.x is read with `opencode debug skill` (no server) in the agent's env. Cursor's read (OAR 0.113) reads the SDK's skill folders under the workspace and HOME (no SDK import, session, hook, MCP server or model request; it runs `git rev-parse` and, in a repository, the SDK's ripgrep to find nested roots), with a Cursor session child's environment without `CURSOR_API_KEY` (`cursorAuthEnv`); a single-file build without the SDK has no reader (unavailable). Antigravity's read runs `agy models` then `agy --print=/skills` in the workspace with the launch's environment (`ANTIGRAVITY_ENV_OVERRIDES`: no SSH variables; the agent's env vars); a non-default HOME is refused by OAR (`scope_unavailable`). OAR 0.113's Devin, DSH and Factory readers start a native process in the workspace, so they join only with their launch isolation (`defaultLaunchEnv`). Claude's read starts a short `claude -p` in the agent's workspace, so that workspace's settings (MCP servers, hooks) apply to it, with the daemon's env plus the agent's env vars, not the launch-time scrubbing. It sends control requests only (`initialize`, `get_context_usage`) and never a user message, so it starts no model turn and spends no quota: checked 11-16 against `claude` 2.1.323 with `ANTHROPIC_BASE_URL` on a logging listener, which saw only `HEAD /api/hello`. A reader change that sends a prompt breaks this. The read is reachable only through `GET /agents/:id/skills`, behind `canInspectAgentPrivateSurfaces` (the `editAgents` capability or the agent's human creator; only its owner for a personal assistant): people who can already change the agent's env and restart it, so it adds no new way to run a workspace's hooks or MCP servers. Neither reads a hosted session's config: an agent with its own `CODEX_HOME` lists the default home's skills. |
+| Skills list | **Yes, OAR only.** `listSkills` reads OAR's skills inventory for Antigravity, Claude Code, Codex, Cursor, Grok, Kimi and OpenCode (`runtimeSkills/oarSkills.ts`: cwd the agent's workspace, env its configured env vars, cached 5 min per agent, runtime and env; groups by OAR's `scope` (0.112+): `builtin` is Built-in, `project` Workspace, `user`/`managed` Global, otherwise by path). Raft reads no runtime folders itself and adds nothing to OAR's list (xxchan, #oar-raft:7e06ebc9): a failed read answers `unavailable` with its reason (the server serves the last list, stale, or unavailable with Retry); another runtime lists nothing. Kimi's read starts `kimi web` on 127.0.0.1 (no session or prompt) and registers the workspace there; a read cut off by the deadline can leave that registration. OpenCode's read starts `opencode serve` in the workspace with the launch's config isolation over the agent's env vars (`openCodeWorkspaceProcessEnv`: `OPENCODE_DISABLE_PROJECT_CONFIG=1`, the empty `OPENCODE_CONFIG_DIR`, and the agent's `OPENCODE_CONFIG_CONTENT` without its `plugin` list), so a plugin the agent wrote into its workspace does not run there; OpenCode 1.x is read with `opencode debug skill` (no server) in the agent's env. Cursor's read (OAR 0.113) reads the SDK's skill folders under the workspace and HOME (no SDK import, session, hook, MCP server or model request; it runs `git rev-parse` and, in a repository, the SDK's ripgrep to find nested roots), with a Cursor session child's environment without `CURSOR_API_KEY` (`cursorAuthEnv`); a single-file build has a reader only once its pinned SDK is installed and verified (Linux; unavailable before, and on macOS and Windows). Antigravity's read runs `agy models` then `agy --print=/skills` in the workspace with the launch's environment (`ANTIGRAVITY_ENV_OVERRIDES`: no SSH variables; the agent's env vars); a non-default HOME is refused by OAR (`scope_unavailable`). OAR 0.113's Devin, DSH and Factory readers start a native process in the workspace, so they join only with their launch isolation (`defaultLaunchEnv`). Claude's read starts a short `claude -p` in the agent's workspace, so that workspace's settings (MCP servers, hooks) apply to it, with the daemon's env plus the agent's env vars, not the launch-time scrubbing. It sends control requests only (`initialize`, `get_context_usage`) and never a user message, so it starts no model turn and spends no quota: checked 11-16 against `claude` 2.1.323 with `ANTHROPIC_BASE_URL` on a logging listener, which saw only `HEAD /api/hello`. A reader change that sends a prompt breaks this. The read is reachable only through `GET /agents/:id/skills`, behind `canInspectAgentPrivateSurfaces` (the `editAgents` capability or the agent's human creator; only its owner for a personal assistant): people who can already change the agent's env and restart it, so it adds no new way to run a workspace's hooks or MCP servers. Neither reads a hosted session's config: an agent with its own `CODEX_HOME` lists the default home's skills. |
 | First input (start ladder) | Same code (`startupInput.ts`). |
 | Wake session recycling and constructed briefing | Same code. |
 | Startup MEMORY.md block | Same code. |
@@ -1103,25 +1320,25 @@ the daemon.
 | Held server context (task #26) | Written ahead of the next input of each session that has not had it. |
 | Activity and turn summaries (task #17) | Same activity shapes and `TurnSummaryTracker`; heartbeat and probe replies. |
 | Tool rows | OAR's `classifyTool` names a command, a file read or edit and a search the same way on every runtime (`oarActivity.ts`); anything else keeps the runtime's own name. Codex keeps its reader for one `file_change` row per file with its kind. |
-| Stall report and recovery (row C15, reconciler step 9) | The report: OAR `observeStalls` at the stall threshold (15 min), except while a tool call is open (the host's open calls, or OAR's last record a `tool_call_started`): a long command is not a stall, only a `daemon.runtime.stall.silent_tool` event (#oar-raft:#22). Stalled with deliveries held: ended and started again on its session with them, the legacy rule on OAR's facts (above). |
+| Stall report and recovery (row C15, reconciler step 9) | The report: OAR `observeStalls` at the stall threshold (15 min) emits `daemon.runtime.stall.detected` (standalone + turn span event, with `last_record_kind`, `model`, `runtime_cli_version`, `session_status_kind`, queue/subagent/turn counters), except while a tool call is open (the host's open calls, or OAR's last record a `tool_call_started`): a long command is not a stall, only a `daemon.runtime.stall.silent_tool` event (#oar-raft:#22). Stalled with deliveries held: ended and started again on its session with them, the legacy rule on OAR's facts (above). |
 | App-inbox notices | Same notice text, once per item, `requireIdle` honoured. |
 | Working → Idle hook (built-in apps: MEMORY.md cleaner, idle task reminder) | Yes: after a completed or interrupted turn that ended with nothing held (a held delivery opens the next turn; its end is the edge). |
 | Idle task reminder notice | Handed over as it is, only into an idle session with nothing held; never kept. Its running sub-agents count as background tasks, as they do for the OAR cold-idle stop. |
 | Tooling and instruction shape (`oarCodexTraces.ts`) | Codex on OAR records `daemon.runtime.tooling.exposure` when the launch commits and when the managed MCP server settles, and `daemon.codex.request_instruction_shape` at that commit, around each compaction and at the next request, as the legacy driver does, from the launch's options: OAR doesn't show the request it sent. |
 | Sub-agents (`oarTaskActivity.ts`) | An OAR task of type `agent` makes a Sub-agents `system` row, whichever session reports it, and the frame restates the agent's own status. Stop goes through `Session.stopTask` (Claude, Codex, Qoder; Grok and Qwen answer `unsupported`); accepted ends nothing, the row ends on `task_ended`, or on Codex on the child's aborted turn after a person asked. On a runtime that only queues sub-agent results for its next turn (`needsWakeAfterSubagents`: Codex), the last sub-agent's end while the main turn is over wakes the agent with the sub-agents-finished input as a host-written delivery, if any sub-agent ended on its own since the turn ended, as on the legacy host (`daemon.runtime.subagent.finished_wake`, `host: "oar"`: `written`, or skipped `stopped_by_user`, `stopping`, `not_deliverable`, `turn_stopped`, `messages_pending`, `blocked`; `write_failed`). Not done: the status line doesn't count running tasks, as on the legacy host. |
-| Silent background tasks (`backgroundTaskHealth.ts`) and long idle holds (`agentIdleHold.ts`) | Legacy host only. Its 10-minute sweep presumes a background task ended after an hour with no event naming it (its lifecycle envelopes, or its sub-agent's own rows matched by task id or by the one task of their call), unless the runtime's process tree is unreadable or holds a process started since the task did (Linux /proc, elsewhere `ps lstart`; an unknown start counts as the task's) (`daemon.runtime.background_task.presumed_ended`, `removed` true or false); a runtime spec restart (gate `spec_restart`), a cold-idle stop of a process past the cold gap (gate `cold_idle`) or pi rotation held 30 minutes by the same reason is traced (`daemon.agent.idle_hold_long`). The OAR host counts no background tasks (0), so nothing is held by one; its spec restart held 30 minutes is traced the same way (`host: "oar"`). |
+| Silent background tasks (`backgroundTaskHealth.ts`) and long idle holds (`agentIdleHold.ts`) | Legacy host only. Its 10-minute sweep presumes a background task ended after an hour with no event naming it (its lifecycle envelopes, or its sub-agent's own rows matched by task id or by the one task of their call), unless the runtime's process tree is unreadable or holds a process started since the task did (Linux /proc, elsewhere `ps lstart`; an unknown start counts as the task's) (`daemon.runtime.background_task.presumed_ended`, `removed` true or false); a runtime spec restart (gate `spec_restart`), a cold-idle stop of a process past the cold gap (gate `cold_idle`) or pi rotation held 30 minutes by the same reason is traced (`daemon.agent.idle_hold_long`, `stage: "long"`). A spec restart held 2 hours (`stage: "cap"`, #proj-runtime:#108) goes ahead when only a delivery or mention in flight holds it (`daemon.agent.idle_hold_cap_restart`), and keeps waiting for a running turn, whose frames then carry `waitNotice` `config_waiting`. The OAR host counts no background tasks (0), so nothing is held by one; its spec restart is traced the same way (`host: "oar"`) and states `config_waiting` for a running turn past the cap, but never restarts at the cap (its in-flight deliveries are held deliveries with their own ends). |
 | Server features (`server:features`, reconciler step 6) | Yes: the router hands every answer to both hosts. A committed session that started on values its runtime renders differently (`serverFeaturesDrift`; `agentContextView` never counts) is ended once it is idle (`reconcileSpec`, `agentNotIdleReason` from OAR's facts: the session's status is `idle`, nothing held or being handed over, no background tasks; never `queuedInputPending`, since nothing is written into a running turn behind OAR's status), with no status or activity, the way a stop that keeps the session ends it; the next delivery finds no process and the Server's next start carries the new values. Decided again at its turn end, when held deliveries are gone, and by a sweep that runs only while a session is held (`daemon.agent.spec_restart_stop`, `drift: "features"`, names the `trigger`). No "what changed" notice at the next start (the legacy host's `formatServerFeaturesNotice`), and no config is rewritten here. |
 | Runtime spec (reconciler step 7, `runtimeSpec.ts`) | Same rule as the legacy host, one entry (`reconcileSpec`, also the server features above). A rebind of a committed session replaces its request's config; a session whose launch's `runtimeConfig` differs from it on a whitelisted component (`runtime`, `model`, `runtime_config`: mode and reasoning effort, `env`, `provider`: provider and connection id and the Claude command, `execution_mode`; compared after `hydrateRuntimeConfig`, canonical JSON hashed, empty values and key order aside) is ended once idle, decided after the rebind's wake is held (so that wake's turn runs first). Anything else (prompt inputs, runtime context, credentials, a field added later) never ends a session. `daemon.agent.spec_restart_stop` carries `drift` (kinds only, never an env var's name or value), `trigger` and `host`. A session that started on another runtime, or a Codex session on another model, is not resumed by the next start on either host (`SessionSpecMemory`, shared, memory only; `daemon.agent.session_dropped_for_spec` with the `reason`). The runtime profile reports the launch's own config (`hostedSession`). |
 | Config push (`agent:config`, reconciler step 11, `DAEMON_CAPABILITY_AGENT_CONFIG_PUSH`) | Yes: the router hands it to the host that owns the agent. The core orders pushes first (`agentConfigRevisions.ts`: a push at or below the last applied revision, an `agent:start` `configRevision` included, is dropped). One rule for every config: none replaces a newer one. A start whose `configRevision` is older than the applied one still rebinds its launch, session and wake on either host, but the running config stays (an equal revision, or a start with none from an older server, replaces it as before); the latest push is kept for the next registration, so a stale start that registers a new process gets it applied. The session's request takes the config, keeping its session and runner credential, and the step 7 entry decides it: drift ends it once idle; the optional component `managed_mcp` counts only when both sides carry it. A push never wakes, rebinds a launch or reports a status; a rebind with a wake keeps the session busy until that wake's turn ends, a push only waits for the current turn and held deliveries. A push that arrives before a host registered the agent is held (shared with the legacy host) and applied at registration only if newer than that start (a start with no revision drops it); one naming another runtime before the launch is planned waits for the plan and is then drift. As every spec stop here, nothing starts the agent again on this host: the next delivery finds no agent and the server's start runs on the new config; the legacy host does the same for a spec stop whose config names another runtime or host (`specChangeNeedsServerStart`): it releases the process at once (a silent stop: no restart snapshot, the next start waits for its exit), so a delivery during the stop's grace is refused to the server (a tracked mention ends `IDENTITY_UNKNOWN` and the server redelivers it untracked) and never restarts it on the legacy host. On the legacy host a config naming another runtime than the process runs does not wait for idle: the runtime binding fence refuses that process's input and output from then on (`runtime_mismatch`, its turn end included), so it is stopped at once, busy or not (a per-turn process too). A start naming another runtime is never rebound onto the running process, whichever path takes it (a start while running, a queued or deferred one, one that arrives while the old process registers): it stops the process and starts its own runtime after that exit, with its wake (`daemon.agent.start.replaces_process`). A turn the stopped process was running is lost, as at a person's stop: messages it had not read stay unread on the server; ones it had already taken are not delivered again. Neither host reports a session its config drops (a Codex model or runtime change, `reportableSessionId`). |
 | Third-party event delivered reports | Through the CLI transport proxy, as on the driver. |
 | Session transcripts / runtime profile reports | Read by the process manager through `setHostedSessions` (grok's own session files). Reports are sent at the commit (`session_init`) and after an explicit stop (`stop`), built by the process manager; not at turn ends (the legacy host reports there only when the session id changed). Runtime artifacts: the grok driver writes none. |
 | First-turn end report (`agent:turn:ended`) | Yes. |
-| Session summary for a fresh session's briefing (#wg-ax task #3) | OAR host only: `<raft home>/agent-session-summaries/<agentId>.json` (daemon state, never the agent's workspace, where a planted symlink could redirect the write; not carried by migration, it is a cache), folded from the session's OAR records and rewritten when a prompt is accepted (turn start), at each root turn end and at release. Rolling windows across sessions (last 25 messages, 40 actions, 14 files, each tagged with its session); context size, turn and compaction counts and the wake input reset per session; plus the latest turn's final model text, the last 2 turns' latest text (`notes`, kept past a tool call) and the latest todo / plan list (`todos`: Codex `turn/plan/updated`, ACP `plan` updates, `TodoWrite` / `update_plan` calls), both optional fields an older file lacks. No file contents, no tool output except raft reader output. Read by the fresh-session decision (`planWakeSessionRecycle`, facts from `sessionSummaryResumeFacts`; unknown while the latest turn has not ended) and the briefing (`buildConstructedPanelFromSummary`: the transcript build's sections plus the dated last note), but only when the summary records that OAR declared `contextUsage.tokens` for the installation that wrote it (`SessionSummary.contextUsage`, `summarySuppliesResumeFacts`), for a runtime RFC 070 enables, and only while the Server's `wake_recycle_oar` is on for the agent; off, the summary is never read for a decision. |
+| Session summary for a fresh session's briefing (#wg-ax task #3) | OAR host only: `<raft home>/agent-session-summaries/<agentId>.json` (daemon state, never the agent's workspace, where a planted symlink could redirect the write; not carried by migration, it is a cache), folded from the session's OAR records and rewritten when a prompt is accepted (turn start), at each root turn end and at release. Rolling windows across sessions (last 25 messages, 40 actions, 14 files, each tagged with its session); context size, turn and compaction counts and the wake input reset per session; plus the latest turn's final model text, the last 2 turns' latest text (`notes`, kept past a tool call) and the latest todo / plan list (`todos`: Codex `turn/plan/updated`, ACP `plan` updates, `TodoWrite` / `update_plan` calls), both optional fields an older file lacks. No file contents, no tool output except raft reader output. Read by the fresh-session decision (`planWakeSessionRecycle`, facts from `sessionSummaryResumeFacts`; unknown while the latest turn has not ended) and the briefing (`buildConstructedPanelFromSummary`: the transcript build's sections plus the dated last note), but only when the summary records that OAR declared `contextUsage.tokens` for the installation that wrote it (`SessionSummary.contextUsage`, `summarySuppliesResumeFacts`), for a runtime RFC 070 enables. |
 | Daemon Local Inbox / freshness hold | Not wired: `raft message check` and sends of an OAR-hosted agent go to the server (the proxy's server path). |
 | In-daemon crash respawn, idle cold start, deferred spawn | No: the server's next start. The one restart of its own: a stall replacement (reconciler step 9). |
 | Daemon start queue (concurrency / rate limit) | No: OAR starts are not queued. |
 | Stop kills what the turn started (`turn_interrupt.tree_kill`) | Codex: OAR's `endTurnProcessesOnAbort` (OAR 0.88.0) ends the processes the aborted turn started, keeping ones that ran before the prompt; nothing on Windows: OAR interrupts the turn in place and the turn's commands keep running. The driver sends no `turn/interrupt` on Windows, so its Stop restarts the app-server instead, and its turn tree kill selects nothing there: on neither host does Raft end the turn's commands on Windows. Grok (OAR 0.99): the same option ends the ACP terminals the aborted turn created, keeping ones from before the prompt; from OAR 0.100 only once that turn has closed and grok accepted the abort, and a closed turn's terminal list is dropped, so a long session no longer accumulates them (no Raft change). The Stop is complete only at OAR's `cleanup` response on the abort request, traced as `daemon.agent.turn_interrupt.cleanup` (outcome, `signalled`). Other OAR runtimes: no. |
-| Turn span (`daemon.runtime.turn`, `oarTurnTrace.ts`) | One per turn, `host: "oar"`: opened at a prompt's `turn_started` (or, with none open, at model work, as the legacy host does), ended once with the legacy outcome values and counters (`runtimeCommunicationTrace.ts`, the same event cap). Tool calls, text, thinking and compaction are counted from the activity facts; Raft sends from the proxy's send outcome; tokens from OAR's `usage` running totals (Codex: its token telemetry, as on the legacy driver). A completed turn is `turn-completed`, a failed one `runtime-error`, an interrupt `turn-interrupted` (the legacy host reports that as `turn-completed`), an exit that cut the turn `process-exit`/`process-crash` by the exit plan (a cut turn whose exit does not come within 5 s, or before the next turn's model work, is `turn-interrupted`), a stop `process-exit` (`cancelled`, `expectedTerminationReason`), a stall replacement `runtime-stalled`, a rejected prompt `runtime-start-failed`. Sub-agents' events are not counted. |
+| Turn span (`daemon.runtime.turn`, `oarTurnTrace.ts`) | One per turn, `host: "oar"`: opened at a prompt's `turn_started` (or, for a runtime-initiated `turn_active` run with none open, at model work), ended once with the legacy outcome values and counters (`runtimeCommunicationTrace.ts`, the same event cap). Tool calls, text, thinking and compaction are counted from the activity facts; Raft sends from the proxy's send outcome; tokens from OAR's `usage` running totals (Codex: its token telemetry, as on the legacy driver). A completed turn is `turn-completed`, a failed one `runtime-error`, an interrupt `turn-interrupted` (the legacy host reports that as `turn-completed`), an exit that cut the turn `process-exit`/`process-crash` by the exit plan (a cut turn whose exit does not come within 5 s, or before the next turn's model work, is `turn-interrupted`), a stop `process-exit` (`cancelled`, `expectedTerminationReason`), a stall replacement `runtime-stalled`, a rejected prompt `runtime-start-failed`. Sub-agents' events are not counted. |
 | Codex telemetry | The Codex reader maps native `thread/tokenUsage/updated` and `account/rateLimits/updated` frames through the legacy `parseCodexTelemetryEvent`, to the same `daemon.runtime.telemetry.*` events with `host: "oar"`. Token totals stay codex's session totals, not OAR's count net of the resume baseline. A completed turn that showed text with no tool call records `daemon.runtime.turn.communication_gap`, with the legacy identity attrs. Trace only. Rates aren't fully comparable across hosts: legacy also records interrupted and failed turns, OAR counts a `sleep` item as a tool call, and its text and thinking counts are coalesced chunks. The tooling and instruction-shape traces aren't ported yet. |
 | OOM preference | On Linux the launch command becomes a script (`oarOomPreference.ts`, under `<raft home>/oar-launch`) that raises `oom_score_adj` to 500 and execs the runtime: same pid, set before the runtime starts, only ever raising. No OAR option: the host chooses the command. OAR gives the ACP terminal commands it starts for a runtime (e.g. Grok's) the same score, from 0.90. Through `/bin/sh`, inherited environment variables whose names aren't identifiers can be dropped (dash does; e.g. `BASH_FUNC_x%%`). |
 | Provider reconnect | OAR 0.89 reports a Codex reconnect as `retry` from the native `error` notification with `willRetry`, so no stderr is needed. It shows the legacy "Codex reconnecting to provider…" activity and `daemon.agent.provider_reconnect`. |
@@ -1211,6 +1428,13 @@ OAR-hosted agent loads neither.
   capability rule, session ownership by host, the CLI-session move, an SDK
   session that cannot be resumed, the `supports()` and sign-in hand-backs,
   steer.
+- `oarAgentHost.cursorSdkInstall.test.ts` (#116): on a single-file Computer,
+  a start before the pinned SDK is ready (install fired, CLI driver), an SDK
+  session failing with its session kept and woken once ready, the failed-setup
+  text, the startup verify wait, and a child that cannot load the SDK.
+  `runtimeNative/cursorSdk.test.ts`: the installer and on-disk verify
+  (integrity, registry fallback, refused entries, rename race, backoff,
+  start-failure hold, cleanup, tampering, the platform gate, the pins' shape).
 - `core.test.ts` ("RFC 060"): the capability in `ready`, and an OAR-hosted
   grok start through the real core, process manager and outbox.
 - `oarOpencodeLaunch.test.ts`, `oarAgentHost.opencode.test.ts`: OpenCode's

@@ -26,6 +26,7 @@ import {
 } from "./claudeLimitResetCopy";
 import type { ClaudeLimitResetAvailable } from "./claudeLimitResetCopy";
 import type { RuntimeLimitResetOutcome } from "./limitResetOutcome";
+import { refusalSentenceOf } from "../../utils/apiErrorResponse";
 
 /**
  * Claude limit resets on the usage card (claude_limit_reset_v2), as Claude
@@ -85,7 +86,7 @@ export function ClaudeLimitResetConfirmDialog({
       if (limitResetRequestOutcomeUnknown(error)) {
         throw new Error(formatMessage({ id: "machine.runtimeUsage.claudeReset.timeout" }));
       }
-      throw new Error(formatMessage({ id: limitResetRequestErrorMessageId(error) }, { runtime: "Claude Code" }));
+      throw new Error(refusalSentenceOf(error) ?? formatMessage({ id: limitResetRequestErrorMessageId(error) }, { runtime: "Claude Code" }));
     }
     const note = claudeLimitResetNote(formatMessage, kind, reply.result);
     onOutcome({ kind, result: reply.result, snapshot: reply.snapshot, note });
@@ -206,7 +207,7 @@ export function ClaudeLimitResetsDialog({
         phase: "failed",
         message: limitResetRequestOutcomeUnknown(error)
           ? formatMessage({ id: canUse ? "machine.runtimeUsage.claudeReset.readTimeout" : "machine.runtimeUsage.claudeReset.readTimeoutViewOnly" })
-          : formatMessage({ id: limitResetRequestErrorMessageId(error) }, { runtime: "Claude Code" }),
+          : refusalSentenceOf(error) ?? formatMessage({ id: limitResetRequestErrorMessageId(error) }, { runtime: "Claude Code" }),
       });
       return;
     }

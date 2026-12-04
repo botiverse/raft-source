@@ -46,6 +46,21 @@ function mockRect(el: Element, rect: { top?: number; bottom?: number; left?: num
   });
 }
 
+// raft-ui's VirtualList observes through one ResizeObserver per window, made by the first list to mount
+// and kept: the timeline tests below share this mock, and what it observes.
+const timelineObserved = new Map<Element, ResizeObserverCallback[]>();
+class MockTimelineRO {
+  private readonly cb: ResizeObserverCallback;
+  constructor(cb: ResizeObserverCallback) { this.cb = cb; }
+  observe(target: Element) {
+    const list = timelineObserved.get(target) ?? [];
+    list.push(this.cb);
+    timelineObserved.set(target, list);
+  }
+  unobserve() {}
+  disconnect() {}
+}
+
 test("samePlanTopology stays true across continuous width changes and flips on fold, tab grouping, expansion, or rebalance", () => {
   const base = (available: number, wasFolded = false, expanded: string | null = null) => planRow({
     available,
@@ -347,7 +362,8 @@ test("topVisibleMessage and useTimelineWidthAnchor anchor scrolled-up channels (
 });
 
 test("VirtualMessageTimeline re-follows after user scroll when widened to fit, and programmatic jumps clear active width anchors", () => {
-  const observed = new Map<Element, ResizeObserverCallback[]>();
+  const observed = timelineObserved;
+  observed.clear();
   const OrigRO = globalThis.ResizeObserver;
   const OrigWindowRO = window.ResizeObserver;
   const origRaf = globalThis.requestAnimationFrame;
@@ -359,17 +375,7 @@ test("VirtualMessageTimeline re-follows after user scroll when widened to fit, a
     rafQueue.push(cb);
     return rafQueue.length;
   };
-  globalThis.ResizeObserver = window.ResizeObserver = class MockTimelineRO {
-    private readonly cb: ResizeObserverCallback;
-    constructor(cb: ResizeObserverCallback) { this.cb = cb; }
-    observe(target: Element) {
-      const list = observed.get(target) ?? [];
-      list.push(this.cb);
-      observed.set(target, list);
-    }
-    unobserve() {}
-    disconnect() {}
-  } as unknown as typeof ResizeObserver;
+  globalThis.ResizeObserver = window.ResizeObserver = MockTimelineRO as unknown as typeof ResizeObserver;
 
   const fireResize = (target: Element) => {
     for (const cb of observed.get(target) ?? []) {
@@ -479,6 +485,151 @@ test("VirtualMessageTimeline re-follows after user scroll when widened to fit, a
 
     view.unmount();
   } finally {
+    globalThis.ResizeObserver = OrigRO;
+    window.ResizeObserver = OrigWindowRO;
+    globalThis.requestAnimationFrame = origRaf;
+    window.requestAnimationFrame = origWindowRaf;
+  }
+});
+
+test("VirtualMessageTimeline puts the reply it focused back in view when its scroller gets shorter before the reader scrolls (#650)", () => {
+  const observed = timelineObserved;
+  observed.clear();
+  const OrigRO = globalThis.ResizeObserver;
+  const OrigWindowRO = window.ResizeObserver;
+  const origRaf = globalThis.requestAnimationFrame;
+  const origWindowRaf = window.requestAnimationFrame;
+  const rafQueue: FrameRequestCallback[] = [];
+  // global-jsdom: `window` is not `globalThis`, and raft-ui VirtualList takes frames and its
+  // ResizeObserver from the element's own window, so both are stubbed.
+  globalThis.requestAnimationFrame = window.requestAnimationFrame = (cb: FrameRequestCallback) => {
+    rafQueue.push(cb);
+    return rafQueue.length;
+  };
+  globalThis.ResizeObserver = window.ResizeObserver = MockTimelineRO as unknown as typeof ResizeObserver;
+  const fireResize = (target: Element) => {
+    for (const cb of observed.get(target) ?? []) {
+      cb([{ target, contentRect: target.getBoundingClientRect() } as ResizeObserverEntry], {} as ResizeObserver);
+    }
+  };
+  const flushRaf = (t: number) => {
+    act(() => {
+      while (rafQueue.length > 0) rafQueue.shift()!(t);
+    });
+  };
+
+  // The scroller's geometry from before it mounts (the list reads its height as it mounts): twelve
+  // 72px replies, 864px of content, in a 600px view.
+  const ROW = 72;
+  const content = 12 * ROW;
+  let height = 600;
+  let top = 0;
+  const isScroller = (el: HTMLElement) => el.dataset.testid === "message-scroller";
+  // Stubbed on HTMLElement.prototype for the scroller alone (other elements read what they inherit), and
+  // put back as they were: the prototype's own property, or none.
+  const proto = window.HTMLElement.prototype;
+  const stubbed = ["offsetHeight", "clientHeight", "scrollHeight", "offsetWidth", "clientWidth", "scrollTop", "scrollTo"];
+  const originals = stubbed.map((name) => [name, Object.getOwnPropertyDescriptor(proto, name)] as const);
+  const inherited = (name: string) => Object.getOwnPropertyDescriptor(proto, name) ?? Object.getOwnPropertyDescriptor(window.Element.prototype, name);
+  const clamp = (value: number) => Math.max(0, Math.min(content - height, value));
+  const stub = (name: string, scroller: () => number) => {
+    const original = inherited(name);
+    Object.defineProperty(proto, name, {
+      configurable: true,
+      get(this: HTMLElement) { return isScroller(this) ? scroller() : original?.get?.call(this); },
+    });
+  };
+  stub("offsetHeight", () => height);
+  stub("clientHeight", () => height);
+  stub("scrollHeight", () => content);
+  stub("offsetWidth", () => 480);
+  stub("clientWidth", () => 480);
+  const scrollTop = inherited("scrollTop");
+  Object.defineProperty(proto, "scrollTop", {
+    configurable: true,
+    get(this: HTMLElement) { return isScroller(this) ? top : scrollTop?.get?.call(this); },
+    set(this: HTMLElement, value: number) {
+      if (isScroller(this)) top = clamp(value);
+      else scrollTop?.set?.call(this, value);
+    },
+  });
+  // The list scrolls with `scrollTo({ top })`; the browser clamps it to the content.
+  const scrollTo = inherited("scrollTo");
+  Object.defineProperty(proto, "scrollTo", {
+    configurable: true,
+    writable: true,
+    value(this: HTMLElement, ...args: unknown[]) {
+      if (!isScroller(this)) return (scrollTo?.value as ((...a: unknown[]) => void) | undefined)?.apply(this, args);
+      const options = args[0] as ScrollToOptions;
+      if (options.top !== undefined) top = clamp(options.top);
+    },
+  });
+  // A reply's box: its slot in the content, moved by the scroll; the scroller's, below the chrome above it.
+  let chrome = 100;
+  const origRect = window.Element.prototype.getBoundingClientRect;
+  window.Element.prototype.getBoundingClientRect = function (this: Element) {
+    const el = this as HTMLElement;
+    const rect = (y: number, h: number) => ({ top: y, bottom: y + h, left: 0, right: 480, width: 480, height: h, x: 0, y, toJSON: () => ({}) }) as DOMRect;
+    if (isScroller(el)) return rect(chrome, height);
+    const id = el.dataset.timelineMessageId ?? (el.hasAttribute("data-virtual-list-item-key") ? el.querySelector<HTMLElement>("[data-timeline-message-id]")?.dataset.timelineMessageId : undefined);
+    if (id) return rect(chrome + (Number(id.slice(1)) - 1) * ROW - top, ROW);
+    return origRect.call(this);
+  };
+
+  try {
+    const messages = Array.from({ length: 12 }, (_, i) => ({
+      id: `m${i + 1}`, channelId: "c1", content: `reply ${i + 1}`, createdAt: `2026-11-16T00:00:${String(i).padStart(2, "0")}Z`, seq: i + 1,
+    })) as unknown as Message[];
+    const view = render(createElement(
+      TestIntlProvider,
+      null,
+      createElement(MessageTimeline, {
+        keepTopOnWidthChange: true,
+        source: {
+          messages,
+          hasOlder: false,
+          hasNewer: false,
+          loading: false,
+          loadOlder: () => {},
+          loadNewer: () => {},
+          // A link to the last reply: centred, it is clamped to the end of the list.
+          initialFocusMessageId: "m12",
+        },
+        renderItem: (msg) => createElement("div", null, msg.content),
+      }),
+    ));
+    const scroller = view.getByTestId("message-scroller");
+    act(() => { fireResize(scroller); });
+    flushRaf(16);
+    assert.equal(top, content - height, "the linked last reply rests at the end of the list");
+
+    // The desktop-link banner arrives above the timeline before the reader scrolls: 69px shorter.
+    height = 531;
+    chrome = 169;
+    act(() => { fireResize(scroller); });
+    flushRaf(32);
+    assert.equal(top + height, content, "the linked reply is wholly in view again, its bottom on the view's");
+
+    // Once the reader has scrolled, a height change leaves the view where the reader put it.
+    act(() => {
+      scroller.dispatchEvent(new window.Event("wheel", { bubbles: true }));
+      scroller.scrollTop = 100;
+      scroller.dispatchEvent(new window.Event("scroll"));
+    });
+    flushRaf(48);
+    height = 600;
+    chrome = 100;
+    act(() => { fireResize(scroller); });
+    flushRaf(64);
+    assert.equal(top, 100, "no re-anchoring against the reader");
+
+    view.unmount();
+  } finally {
+    window.Element.prototype.getBoundingClientRect = origRect;
+    for (const [name, descriptor] of originals) {
+      if (descriptor) Object.defineProperty(proto, name, descriptor);
+      else delete (proto as unknown as Record<string, unknown>)[name];
+    }
     globalThis.ResizeObserver = OrigRO;
     window.ResizeObserver = OrigWindowRO;
     globalThis.requestAnimationFrame = origRaf;

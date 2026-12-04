@@ -13,6 +13,7 @@ import {
   KITCHEN_SINK_STATES,
   kitchenSinkRows,
   REAL_FORM_HIDDEN_FIELDS,
+  REAL_FORM_PICKER_CASES,
   RUNTIME_FORM_VISUAL_CASES_FILE,
   type KitchenSinkPage,
   type RuntimeFormVisualCase,
@@ -199,7 +200,44 @@ test("every visual case is declared in the shared visual case manifest", () => {
   for (const entry of cases) {
     const declared = manifest.cases.find((candidate) => candidate.id === entry.caseId);
     assert.ok(declared, `${entry.caseId} is not in packages/visual-testing/shared/sharedCases.json`);
-    // A form grows with its rows: capture it whole.
-    assert.ok(declared.capture?.fullLength, `${entry.caseId} needs capture.fullLength`);
+    if (entry.picker) {
+      // An open list is captured on one screen: full length would grow the capture to the list's own scroller.
+      assert.ok(!declared.capture?.fullLength, `${entry.caseId} opens a list: no capture.fullLength`);
+    } else {
+      // A form grows with its rows: capture it whole.
+      assert.ok(declared.capture?.fullLength, `${entry.caseId} needs capture.fullLength`);
+    }
+  }
+});
+
+test("a picker case opens a drawn choice field, and its query matches some of the options but not all", () => {
+  const { cases } = fixture(RUNTIME_FORM_VISUAL_CASES_FILE) as { cases: RuntimeFormVisualCase[] };
+  const pickers = cases.filter((entry) => entry.picker);
+  assert.deepEqual(pickers.map((entry) => entry.caseId), REAL_FORM_PICKER_CASES.map((entry) => entry.caseId));
+  for (const entry of pickers) {
+    const picker = entry.picker;
+    if (!picker) continue;
+    assert.equal(entry.state, undefined, `${entry.caseId}: a picker case starts at the form's initial values`);
+    const form = parseRuntimeFormV2(fixture(entry.form));
+    assert.ok(form, entry.form);
+    const sources = Object.fromEntries(Object.entries(entry.sources).map(([id, file]) => [id, fixture(file)])) as RuntimeFormV2Sources;
+    const values = initialRuntimeFormV2Values(form, sources);
+    const field = form.fields.find((candidate) => candidate.key === picker.field);
+    assert.ok(field, `${entry.caseId}: no field ${picker.field}`);
+    assert.ok(isRuntimeFormV2FieldVisible(field, values, sources), `${entry.caseId}: ${picker.field} is not drawn`);
+    const choices = runtimeFormV2Choices(field, sources, values);
+    assert.equal(choices?.kind, "select", `${entry.caseId}: ${picker.field} is not a choice field`);
+    if (picker.query === undefined) continue;
+    // Both clients search a list longer than ten options (web: a combobox for every option-source list).
+    const options = choices?.kind === "select" ? choices.options : [];
+    assert.ok(options.length > 10, `${entry.caseId}: ${picker.field} lists ${options.length} options; a list of ten or fewer has no search on mobile`);
+    // Web runtimeChoiceMatches / mobile raftComboboxFilter: every term in the name, id, group or description.
+    const terms = picker.query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    assert.ok(terms.length > 0, `${entry.caseId}: an empty query`);
+    const matched = options.filter((option) => {
+      const haystack = [option.label, option.value, option.group, option.description].filter(Boolean).join(" ").toLowerCase();
+      return terms.every((term) => haystack.includes(term));
+    });
+    assert.ok(matched.length > 1 && matched.length < options.length, `${entry.caseId}: "${picker.query}" matches ${matched.length} of ${options.length}`);
   }
 });

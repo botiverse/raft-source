@@ -21,6 +21,7 @@ import {
   FieldLabel,
   LabelOptional,
 } from "@botiverse/raft-ui";
+import type { HelperText } from "@botiverse/raft-ui";
 import { enFallback } from "../../i18n/messages/enFallback";
 
 
@@ -31,8 +32,9 @@ export type FormFieldProps = {
    *  required field's label carries no mark (DS Forms: only optional fields
    *  are marked); put `required` or `aria-required` on the control. */
   optional?: boolean;
-  /** Helper text rendered below the control. */
-  hint?: ReactNode;
+  /** Helper text rendered below the control: a `helperText(…)` that names
+   *  its reason (raft-ui 0.103 Writing › Helper text). */
+  hint?: HelperText;
   /** Error text rendered below the control (takes precedence over `hint`). */
   error?: ReactNode;
   /** Small control or tooltip rendered beside the label. */

@@ -465,6 +465,8 @@ export async function login(input: LoginInput, options: LoginOptions = {}): Prom
   if (r.status === "unreachable") {
     throw new ComputerServiceError("LOGIN_FAILED", lostConnectionMessage(baseUrl, r.cause, "raft-computer login"), r.cause);
   }
+  // refusal-ok: device_code_consumed only picks the local message (the answer
+  // was lost); the Server's sentence has no step yet.
   if (r.status === "error" && r.code === "device_code_consumed") {
     // Only this machine holds the device code, so the server consumed it for
     // an earlier poll of ours whose answer never arrived.

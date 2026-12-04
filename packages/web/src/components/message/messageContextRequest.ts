@@ -20,6 +20,8 @@ export function buildThreadParentContextRequest(parentMessageId: string, parentC
   };
 }
 
+// A quoted link's preview draws the linked message alone: no surrounding
+// window either (#triage:#555; the default read up to 31 messages, ~100KB).
 export function buildQuotedMessageContextRequest(channelId: ParsedRaftPermalink["channelId"]) {
-  return buildMessageContextRequestConfig(channelId);
+  return { params: { ...(channelId ? { channelId } : {}), before: 0, after: 0 } };
 }

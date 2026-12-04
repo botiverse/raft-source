@@ -21,7 +21,8 @@ export const DEVICE_LOGIN_PATH = "/login/device";
 export function codeTargetServer(request: DeviceLoginRequest, serverId: string | null): AttachableServer | null {
   const { grant } = request;
   if (!serverId || !grant || (grant.kind !== "computer_attach" && grant.kind !== "computer_migrate")) return null;
-  return grant.servers.find((server) => server.id === serverId) ?? null;
+  // A handover-bound grant (#599 PR B) lists no servers: the device login page approves it.
+  return (grant.servers ?? []).find((server) => server.id === serverId) ?? null;
 }
 
 /** Errors the device login page can still help with (another server, a kind only it explains): offer it. */

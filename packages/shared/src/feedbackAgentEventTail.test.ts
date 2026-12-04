@@ -291,6 +291,8 @@ test("failure objects build and parse; corpus unavailable is a collection failur
 
 test("T15 ledger classifier: new kind recognised; an unknown kind keeps its raw string", () => {
   assert.equal(classifyFeedbackReportLedgerEntry({ feedback_attachment_kind: "agent_event_tail", request_id: REQUEST }).attachment, "agent_event_tail");
+  // #132: the Computer diagnostics zip is a known kind, not `unknown`.
+  assert.equal(classifyFeedbackReportLedgerEntry({ feedback_attachment_kind: "computer_diagnostics_bundle", request_id: REQUEST }).attachment, "computer_diagnostics_bundle");
   const unknown = classifyFeedbackReportLedgerEntry({ feedback_attachment_kind: "future_kind" });
   assert.equal(unknown.attachment, "unknown");
   assert.equal(unknown.rawKind, "future_kind");

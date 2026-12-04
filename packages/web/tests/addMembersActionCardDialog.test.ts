@@ -137,8 +137,9 @@ test("AddMembersDialog uses the member-list surface and submits only candidates 
   // Taking someone off the add list is reversible: a quiet icon button, not red.
   assert.match(removeMei.className, /hover:bg-fill-medium/);
   assert.doesNotMatch(removeMei.className, /danger/);
-  // raft-ui ghost icon-md: a 32px box whose recipe sizes the glyph (18px).
-  assert.match(removeMei.className, /(?:^|\s)size-8(?:\s|$)/);
+  // raft-ui ghost icon-md: the 32px small control (`control-height-small`)
+  // whose recipe sizes the glyph (18px).
+  assert.match(removeMei.className, /(?:^|\s)size-control-small(?:\s|$)/);
   assert.ok(removeMei.querySelector("svg"), "remove control renders its glyph");
   fireEvent.click(removeMei);
 
@@ -210,9 +211,10 @@ test("channel member role UI hides Member and swaps Channel Admin for hover acti
   assert.equal(removeAction.textContent, "");
   assert.ok(removeAction.querySelector("svg"), "remove action renders its icon");
   // Both hover actions are the DS small control (32): the role action is
-  // raft-ui's `size="md"` (h-8), the remove control is a hand-sized 32 square.
-  assert.match(roleAction.className, /(^| )h-8( |$)/);
-  assert.match(removeAction.className, /size-8|h-8/);
+  // raft-ui's `size="md"` (h-control-small), the remove control its `icon-md`
+  // square (size-control-small).
+  assert.match(roleAction.className, /(^| )h-control-small( |$)/);
+  assert.match(removeAction.className, /(^| )size-control-small( |$)/);
   assert.doesNotMatch(removeAction.className, /(?:^|\s)mt-1(?:\s|$)/);
 
   fireEvent.click(roleAction);

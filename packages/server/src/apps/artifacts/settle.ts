@@ -1,5 +1,4 @@
-// Settled (#334; flag artifact_settled_v0, evaluated on the Artifact's own
-// server): the one rule the agent API (`POST …/:artifact/settle | unsettle`)
+// Settled (#334): the one rule the agent API (`POST …/:artifact/settle | unsettle`)
 // and the web API (`POST | DELETE /:id/settle`) settle and unsettle by, and
 // how the rest of the module reads the state off the item row.
 //
@@ -79,7 +78,7 @@ export type SettlementOutcome =
 
 /**
  * Settle (`settle`) or unsettle the item for `by`, a caller already checked
- * (sees it, may write to it, takes part in it, the flag on), in one
+ * (sees it, may write to it, takes part in it), in one
  * transaction with the item row locked (the file's header has the order).
  */
 export async function changeSettlement(input: {

@@ -14,7 +14,7 @@ import { __setPreviewHttpForTests, __settleAppLinkPreviewRechecksForTests, regis
 import { allowLinkPreviews, declineLinkPreviews, listLinkPreviewChoices } from "../services/appLinkPreviewConsentService";
 import { __setLinkCardActionHooksForTests } from "../services/linkCardActionService";
 import { linkCardReceiptReadable, type LinkCardMessageReader } from "../services/linkCardLiveState";
-import { isAccountLoginEnabledFor } from "../services/oauthAccountLogin";
+import { evaluateAccountLoginGate } from "../services/oauthAccountLogin";
 import { OAUTH_ACCOUNT_LOGIN_FEATURE_FLAG_KEY } from "../services/featureFlagService";
 import { createOAuthClient } from "../services/oauthService";
 import { seedBoundGuest } from "../test/guestFixture";
@@ -135,7 +135,15 @@ test("D17: one Allow on any Server covers every Server where the account-mode Ap
   const f = await seedVault(db, seed, { installOnC: true });
   await switchToAccountMode(db, f.vault.client.id);
   const assertions = recordAssertions();
-  assert.equal(await isAccountLoginEnabledFor(f.person.id), true);
+  assert.deepEqual(
+    await evaluateAccountLoginGate({
+      userId: f.person.id,
+      clientRecordId: f.vault.client.id,
+      accountLoginSuspendedAt: null,
+      surface: "link_preview_read",
+    }),
+    { allowed: true },
+  );
 
   for (const server of ["a", "b", "c"] as const) {
     assert.deepEqual(await readPreviews(app.baseUrl, f.as[server], f.messages[server].id), { previews: [], prompts: [f.vault.client.id] }, `${server}: a prompt first`);

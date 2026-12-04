@@ -38,7 +38,7 @@ export interface YoursAppsSources {
 /**
  * Who made an App built here, by user id, from the Server's people the page
  * already has (`serverStore.members`): the name they go by. Someone who left
- * isn't in it, and their App's card says "Internal" alone.
+ * isn't in it, and their App's card says "Built in-house" alone.
  */
 export function appMakerNames(members: readonly { userId: string; name: string; displayName: string | null }[]): Map<string, string> {
   return new Map(members.map((member) => [member.userId, member.displayName || member.name]));
@@ -74,6 +74,7 @@ function entryView(entry: InstalledConnectedApp, context: AppViewContext): AppVi
     origin: entry.editable ? "internal" : entry.privateShared ? "shared" : "marketplace",
     publisherName: entry.editable ? null : entry.developer,
     listedByRaft: false,
+    endpointHost: null,
     createdByUserId: null,
     reach: null,
     added: true,

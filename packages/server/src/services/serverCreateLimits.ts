@@ -4,8 +4,9 @@ import { createFixedWindowCounter } from "./fixedWindowRateLimit";
 // Bounds on a person creating servers: each one commits a server, its owner
 // membership, #all, the onboarding channel, default apps and a hosted Cindy.
 // Every path that creates a server for its caller goes through
-// createServerAsOwner (serverCreateService.ts): POST /api/servers and an
-// external invite's connect-new-server.
+// createServerAsOwner (serverCreateService.ts): POST /api/servers, an
+// external invite's connect-new-server and a channel member's
+// POST /api/channels/:id/connect-new-server.
 
 /** Servers one person may create in a window. */
 export const SERVER_CREATE_PER_USER = 10;

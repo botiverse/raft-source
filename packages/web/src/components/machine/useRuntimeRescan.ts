@@ -1,40 +1,86 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { clearClockTimeout, setClockTimeout } from "@botiverse/raft-shared";
+import type { MachineRuntimeDetection } from "../../store/machineStore";
 
 /**
- * task #1268: the recovery action for an `incomplete` runtime detection.
- * Tracks the request so the page can show "rescanning", and a rejected
- * request (403, offline, network) is surfaced instead of swallowed. State is
- * never written after unmount.
+ * task #1268 / #587: asking a Computer to detect its runtimes again (the
+ * Computer page's Retry, onboarding's Check again).
+ *
+ * One `running` state from the press until the Computer answers: the request
+ * in flight, then the wait for its next report. An answer is a change of
+ * `answerKey` from what the press saw; callers build it from what the
+ * Computer reports (runtimeDetectionAnswerKey), never from object identity:
+ * a machine-list refetch replaces every machine object with the same data.
+ * Exits:
+ * - 403 → `forbidden`, 409 → `offline`, no HTTP response → `not_sent`, any
+ *   other HTTP failure → `failed`, straight away;
+ * - 200 but no answer within RESCAN_NO_RESULT_MS → `no_result`.
+ * An answer clears a failure too (an offline Computer that comes back reports
+ * its new state). State is never written after unmount.
  */
+export const RESCAN_NO_RESULT_MS = 10_000;
+
+export type RuntimeRescanError = "forbidden" | "offline" | "not_sent" | "failed" | "no_result";
+
 export type RuntimeRescanState =
   | { status: "idle" }
   | { status: "running" }
-  | { status: "failed"; error: string };
+  | { status: "failed"; error: RuntimeRescanError };
 
-export function describeRescanError(error: unknown): string {
-  const e = error as { response?: { status?: number; data?: { error?: unknown } }; message?: unknown } | null;
-  const status = e?.response?.status;
+// refusal-ok: status only: 403 not allowed, 409 the Computer offline, any other answer a failure.
+export function describeRescanError(error: unknown): RuntimeRescanError {
+  const status = (error as { response?: { status?: number } } | null)?.response?.status;
   if (status === 403) return "forbidden";
-  if (typeof status === "number") return `http_${status}`;
-  return "network";
+  if (status === 409) return "offline";
+  if (typeof status === "number") return "failed";
+  return "not_sent";
+}
+
+/** What the Computer last reported about detection: the server stamps each report (`updatedAtMs`). */
+export function runtimeDetectionAnswerKey(detection: Pick<MachineRuntimeDetection, "status" | "updatedAtMs"> | null | undefined): string {
+  return detection ? `${detection.status}@${detection.updatedAtMs ?? ""}` : "none";
 }
 
 export function useRuntimeRescan(
-  machineId: string,
-  rescanRuntimes: (machineId: string) => Promise<void>,
+  answerKey: string,
+  request: () => Promise<unknown>,
 ): { state: RuntimeRescanState; rescan: () => void } {
-  const [state, setState] = useState<RuntimeRescanState>({ status: "idle" });
+  // What the press saw: a different answer since then is the Computer's
+  // answer, so whatever was running or failed is over (derived, not stored).
+  const [pressed, setPressed] = useState<{ state: RuntimeRescanState; answerKey: string } | null>(null);
   const mounted = useRef(true);
+  // Each press gets a number; a newer press makes older answers moot.
+  const attempt = useRef(0);
+  const timer = useRef<unknown>(null);
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; };
+    return () => {
+      mounted.current = false;
+      clearClockTimeout(timer.current);
+      timer.current = null;
+    };
   }, []);
+
   const rescan = useCallback(() => {
-    setState({ status: "running" });
-    rescanRuntimes(machineId).then(
-      () => { if (mounted.current) setState({ status: "idle" }); },
-      (error: unknown) => { if (mounted.current) setState({ status: "failed", error: describeRescanError(error) }); },
+    const mine = ++attempt.current;
+    clearClockTimeout(timer.current);
+    timer.current = null;
+    const set = (state: RuntimeRescanState) => {
+      if (mounted.current && attempt.current === mine) setPressed({ state, answerKey });
+    };
+    set({ status: "running" });
+    void Promise.resolve().then(request).then(
+      () => {
+        if (!mounted.current || attempt.current !== mine) return;
+        timer.current = setClockTimeout(() => {
+          timer.current = null;
+          set({ status: "failed", error: "no_result" });
+        }, RESCAN_NO_RESULT_MS);
+      },
+      (error: unknown) => set({ status: "failed", error: describeRescanError(error) }),
     );
-  }, [machineId, rescanRuntimes]);
+  }, [answerKey, request]);
+
+  const state: RuntimeRescanState = pressed && pressed.answerKey === answerKey ? pressed.state : { status: "idle" };
   return { state, rescan };
 }

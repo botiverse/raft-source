@@ -21,6 +21,7 @@ import { useArtifactComments } from "./ArtifactCommentsContext";
 import { ArtifactVersionBadge } from "./ArtifactMessageCard";
 import { artifactActorName } from "./artifactFacts";
 import { ArtifactSearchMarks } from "./ArtifactSearchMarks";
+import { COMMENT_LINE_END_BUTTON } from "./artifactCommentLineButton";
 
 const NO_TERMS: readonly string[] = [];
 
@@ -101,7 +102,13 @@ export function CommentItem({
           <DropdownMenu onOpenChange={setMenuOpen}>
             <DropdownMenuTrigger
               render={(
-                <Button variant="ghost" size="icon-md" className="ms-auto" aria-label={moreLabel} data-testid="artifact-comment-menu">
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  className={COMMENT_LINE_END_BUTTON}
+                  aria-label={moreLabel}
+                  data-testid="artifact-comment-menu"
+                >
                   <EllipsisVertical />
                 </Button>
               )}

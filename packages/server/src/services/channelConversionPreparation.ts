@@ -1,6 +1,5 @@
 import { currentDate } from "@botiverse/raft-shared";
 import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
-import { randomUUID } from "node:crypto";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import {
   attachmentTransferIntents,
@@ -28,6 +27,7 @@ import {
 } from "./channelConversionFenceService";
 import { advance, ChannelConversionError, conversionTraceAttrs, persistResourceBatchProgress, requireCanonicalChannelId, requireStorageNamespaceId, stableStringify, stateForLegacyPhase, type ChannelConversionJob, type ChannelConversionPhase } from "./channelConversionPhaseContext";
 import { CHANNEL_CONVERSION_BATCH_SIZE, conversionThreadMapping, moveConversionResources, verifyConversionResources } from "./channelConversionResources";
+import { addTraceEvent } from "../tracing/semanticTrace";
 import { taskConversationChannelName } from "./taskConversationService";
 import { RESERVATION_IN_FLIGHT, SESSION_IN_FLIGHT, TRANSFER_INTENT_IN_FLIGHT } from "./channelConversionUploadActivity";
 
@@ -574,6 +574,8 @@ async function prepareCanonicalThreads(
   job: ChannelConversionJob,
   parentChannelId: string,
   storageNamespaceId: string,
+  /** Only these threads (an online_prepare_threads batch, locked by its caller). */
+  onlyIds?: readonly string[],
 ): Promise<PreparedSourceThread[]> {
   const sourceThreadsResult = await tx.execute(sql`
       SELECT
@@ -588,6 +590,7 @@ async function prepareCanonicalThreads(
         AND thread_channel.type = 'thread'
         AND thread_channel.deleted_at IS NULL
         AND parent_message.channel_id = ${parentChannelId}
+        ${onlyIds ? sql`AND thread_channel.id = ANY(${`{${onlyIds.join(",")}}`}::uuid[])` : sql``}
         AND NOT EXISTS (
           SELECT 1
           FROM ${jointChannelServers} existing_projection
@@ -598,43 +601,77 @@ async function prepareCanonicalThreads(
   `);
   const sourceThreads = sourceThreadsResult.rows as PreparedSourceThread[];
 
-  for (const sourceThread of sourceThreads) {
-    const canonicalThreadId = randomUUID();
-    await tx
-      .update(channels)
-      .set({ parentMessageId: null })
-      .where(eq(channels.id, sourceThread.oldThreadId));
-    await tx.insert(channels).values({
-      id: canonicalThreadId,
-      serverId: storageNamespaceId,
-      name: `thread-${sourceThread.parentMessageId.slice(0, 8)}`,
-      description: sourceThread.oldThreadDescription,
-      type: "thread",
-      parentMessageId: sourceThread.parentMessageId,
-      createdAt: sourceThread.oldThreadCreatedAt instanceof Date
-        ? sourceThread.oldThreadCreatedAt
-        : new Date(sourceThread.oldThreadCreatedAt),
-    });
-    const [jointThread] = await tx
-      .insert(jointChannels)
-      .values({
-        canonicalChannelId: canonicalThreadId,
-        createdByServerId: job.serverId,
-        createdByUserId: job.createdByUserId,
-      })
-      .returning({ id: jointChannels.id });
-    await tx.insert(jointChannelServers).values({
-      jointChannelId: jointThread.id,
-      serverId: job.serverId,
-      localChannelId: sourceThread.oldThreadId,
-      role: "host",
-      status: "active",
-      joinedByUserId: job.createdByUserId,
-    });
-    await tx.update(messages).set({ threadId: canonicalThreadId })
-      .where(eq(messages.id, sourceThread.parentMessageId));
-  }
+  if (sourceThreads.length === 0) return sourceThreads;
+  // Set-based (a fixed number of statements however many threads; each one
+  // could stall on a cold page while the batch holds its threads FOR UPDATE):
+  // the same rows, in the same order, as the former per-thread loop.
+  const localIds = uuidArrayParam(sourceThreads.map((thread) => thread.oldThreadId));
+  // Detach first, in a statement of its own: one live thread per parent
+  // message (idx_channels_active_thread_parent), and the canonical thread
+  // below takes the parent.
+  await tx.execute(sql`UPDATE ${channels} SET parent_message_id = NULL WHERE id = ANY(${localIds}::uuid[])`);
+  const written = await tx.execute(sql`
+    WITH pair AS MATERIALIZED (
+      SELECT source.ord, source.local_id, source.parent_message_id, source.name,
+             local_thread.description,
+             -- The former loop copied created_at through a JS Date (milliseconds).
+             date_trunc('milliseconds', local_thread.created_at) AS created_at,
+             gen_random_uuid() AS canonical_id,
+             gen_random_uuid() AS joint_id
+        FROM unnest(
+               ${localIds}::uuid[],
+               ${uuidArrayParam(sourceThreads.map((thread) => thread.parentMessageId))}::uuid[],
+               ${textArrayParam(sourceThreads.map((thread) => `thread-${thread.parentMessageId.slice(0, 8)}`))}::text[]
+             ) WITH ORDINALITY AS source(local_id, parent_message_id, name, ord)
+        JOIN ${channels} local_thread ON local_thread.id = source.local_id
+    ),
+    canonical AS (
+      INSERT INTO ${channels} (id, server_id, name, description, type, parent_message_id, created_at)
+      SELECT canonical_id, ${storageNamespaceId}::uuid, name, description, 'thread', parent_message_id, created_at
+        FROM pair ORDER BY ord
+      RETURNING id
+    ),
+    joint AS (
+      INSERT INTO ${jointChannels} (id, canonical_channel_id, created_by_server_id, created_by_user_id)
+      SELECT pair.joint_id, canonical.id, ${job.serverId}::uuid, ${job.createdByUserId}::uuid
+        FROM canonical JOIN pair ON pair.canonical_id = canonical.id
+       ORDER BY pair.ord
+      RETURNING id
+    ),
+    projection AS (
+      INSERT INTO ${jointChannelServers} (joint_channel_id, server_id, local_channel_id, role, status, joined_by_user_id)
+      SELECT joint.id, ${job.serverId}::uuid, pair.local_id, 'host', 'active', ${job.createdByUserId}::uuid
+        FROM joint JOIN pair ON pair.joint_id = joint.id
+       ORDER BY pair.ord
+      RETURNING local_channel_id
+    ),
+    parent AS (
+      UPDATE ${messages} parent_message SET thread_id = pair.canonical_id::text
+        FROM pair WHERE parent_message.id = pair.parent_message_id
+      RETURNING parent_message.id
+    )
+    SELECT (SELECT count(*) FROM projection)::int AS projections, (SELECT count(*) FROM parent)::int AS parents
+  `);
+  assertSetBasedPairing("threads", sourceThreads.length, written.rows[0] as { projections: number; parents: number });
   return sourceThreads;
+}
+
+/** A Postgres array literal of uuids (safe: every element is a uuid). */
+function uuidArrayParam(ids: readonly string[]): string {
+  return `{${ids.join(",")}}`;
+}
+
+/** A Postgres array literal of text, each element quoted and escaped. */
+function textArrayParam(values: readonly string[]): string {
+  return `{${values.map((value) => `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`).join(",")}}`;
+}
+
+/** A set-based pairing wrote one row of each kind per locked subconversation, or the batch fails. */
+function assertSetBasedPairing(kind: string, expected: number, written: { projections: number; parents?: number }): void {
+  const counts = [Number(written.projections), ...(written.parents === undefined ? [] : [Number(written.parents)])];
+  if (counts.some((count) => count !== expected)) {
+    throw new Error(`set-based ${kind} preparation wrote ${counts.join("/")} rows for ${expected} subconversations`);
+  }
 }
 
 /**
@@ -663,6 +700,8 @@ async function prepareTaskConversationProjections(
   storageNamespaceId: string,
   /** The channel the tasks are in: the canonical channel, or the source in an online move. */
   taskChannelId: string,
+  /** An online_prepare_threads batch: only these conversations (locked by its caller), and no ledger entry of its own (the batch records one). */
+  batch?: { onlyIds: readonly string[] },
 ): Promise<number> {
   const result = await tx.execute(sql`
     SELECT
@@ -677,6 +716,7 @@ async function prepareTaskConversationProjections(
      AND conversation.deleted_at IS NULL
     WHERE task.channel_id = ${taskChannelId}
       AND conversation.server_id = ${job.serverId}
+      ${batch ? sql`AND conversation.id = ANY(${`{${batch.onlyIds.join(",")}}`}::uuid[])` : sql``}
       AND NOT EXISTS (
         SELECT 1
         FROM ${jointChannelServers} existing_projection
@@ -691,45 +731,61 @@ async function prepareTaskConversationProjections(
     createdAt: Date | string;
     taskId: string;
   }>;
-  for (const source of sourceConversations) {
+  if (sourceConversations.length) {
+    // Set-based, as prepareCanonicalThreads: the same rows as the former
+    // per-conversation loop, in a fixed number of statements.
+    const localIds = uuidArrayParam(sourceConversations.map((source) => source.oldConversationId));
     // Detach first: (task_id, parent_channel_id) is unique per live task
     // conversation, and the canonical row below takes the canonical parent.
-    await tx.update(channels)
-      .set({ parentChannelId: job.sourceChannelId })
-      .where(eq(channels.id, source.oldConversationId));
-    const canonicalConversationId = randomUUID();
-    await tx.insert(channels).values({
-      id: canonicalConversationId,
-      serverId: storageNamespaceId,
-      name: taskConversationChannelName(source.taskId),
-      description: source.description,
-      type: "task",
-      taskId: source.taskId,
-      parentMessageId: null,
-      parentChannelId: canonicalChannelId,
-      createdAt: source.createdAt instanceof Date ? source.createdAt : new Date(source.createdAt),
-    });
-    await tx.update(tasks)
-      .set({ conversationChannelId: canonicalConversationId })
-      .where(and(eq(tasks.id, source.taskId), eq(tasks.conversationChannelId, source.oldConversationId)));
-    const [jointConversation] = await tx
-      .insert(jointChannels)
-      .values({
-        canonicalChannelId: canonicalConversationId,
-        createdByServerId: job.serverId,
-        createdByUserId: job.createdByUserId,
-      })
-      .returning({ id: jointChannels.id });
-    await tx.insert(jointChannelServers).values({
-      jointChannelId: jointConversation.id,
-      serverId: job.serverId,
-      localChannelId: source.oldConversationId,
-      role: "host",
-      status: "active",
-      joinedByUserId: job.createdByUserId,
-    });
+    await tx.execute(sql`UPDATE ${channels} SET parent_channel_id = ${job.sourceChannelId}::uuid WHERE id = ANY(${localIds}::uuid[])`);
+    const written = await tx.execute(sql`
+      WITH pair AS MATERIALIZED (
+        SELECT source.ord, source.local_id, source.task_id, source.name,
+               local_conversation.description,
+               -- The former loop copied created_at through a JS Date (milliseconds).
+               date_trunc('milliseconds', local_conversation.created_at) AS created_at,
+               gen_random_uuid() AS canonical_id,
+               gen_random_uuid() AS joint_id
+          FROM unnest(
+                 ${localIds}::uuid[],
+                 ${uuidArrayParam(sourceConversations.map((source) => source.taskId))}::uuid[],
+                 ${textArrayParam(sourceConversations.map((source) => taskConversationChannelName(source.taskId)))}::text[]
+               ) WITH ORDINALITY AS source(local_id, task_id, name, ord)
+          JOIN ${channels} local_conversation ON local_conversation.id = source.local_id
+      ),
+      canonical AS (
+        INSERT INTO ${channels} (id, server_id, name, description, type, task_id, parent_message_id, parent_channel_id, created_at)
+        SELECT canonical_id, ${storageNamespaceId}::uuid, name, description, 'task', task_id, NULL, ${canonicalChannelId}::uuid, created_at
+          FROM pair ORDER BY ord
+        RETURNING id
+      ),
+      task AS (
+        UPDATE ${tasks} task SET conversation_channel_id = pair.canonical_id
+          FROM pair WHERE task.id = pair.task_id AND task.conversation_channel_id = pair.local_id
+        RETURNING task.id
+      ),
+      joint AS (
+        INSERT INTO ${jointChannels} (id, canonical_channel_id, created_by_server_id, created_by_user_id)
+        SELECT pair.joint_id, canonical.id, ${job.serverId}::uuid, ${job.createdByUserId}::uuid
+          FROM canonical JOIN pair ON pair.canonical_id = canonical.id
+         ORDER BY pair.ord
+        RETURNING id
+      ),
+      projection AS (
+        INSERT INTO ${jointChannelServers} (joint_channel_id, server_id, local_channel_id, role, status, joined_by_user_id)
+        SELECT joint.id, ${job.serverId}::uuid, pair.local_id, 'host', 'active', ${job.createdByUserId}::uuid
+          FROM joint JOIN pair ON pair.joint_id = joint.id
+         ORDER BY pair.ord
+        RETURNING local_channel_id
+      )
+      SELECT (SELECT count(*) FROM projection)::int AS projections, (SELECT count(*) FROM task)::int AS tasks
+    `);
+    const counts = written.rows[0] as { projections: number; tasks: number };
+    // The task's re-key is conditional (as before): a task no longer on this
+    // conversation keeps its own; only the projections must all be written.
+    assertSetBasedPairing("task conversations", sourceConversations.length, { projections: counts.projections });
   }
-  if (sourceConversations.length) await recordConversionPhaseCommit(tx, {
+  if (sourceConversations.length && !batch) await recordConversionPhaseCommit(tx, {
     jobId: job.id, conversionEpoch: job.conversionEpoch, phase: job.phase,
     batchKey: `task_conversations:${sourceConversations[0]!.oldConversationId}`,
     sourceCount: sourceConversations.length, targetCount: sourceConversations.length,
@@ -809,18 +865,6 @@ async function readThreadProjectionMap(
   }));
 }
 
-/**
- * channel_conversion_online_move_v1: the whole preparation, inline in the
- * start's transaction (which holds the conversion lock exclusively, the
- * source row and its threads and task conversations FOR UPDATE): today's
- * prepare (canonical channel, joint rows, host projection) and prepare_tasks
- * phases with their ledger entries, the task-number high-water carried to
- * the canonical channel, then every existing thread and task conversation of
- * the source turned joint from the source's current parents. The job ends in
- * phase `online_move`, from which onlineMoveCanonicalForRoot routes the
- * source's new root messages to the canonical channel. Its ledger entry
- * (phase online_move, batch "prepared") records what was prepared.
- */
 let onlineMoveStepObserverForTest: ((step: string, ms: number) => void) | null = null;
 
 /** Test seam (the timing measurement): told each step of the online start and how long it took. */
@@ -847,22 +891,77 @@ export class OnlineMoveStartBudgetExceededError extends Error {
  */
 export class OnlineMoveStartBudget {
   private readonly deadline: number;
+  private readonly startedAt = performance.now();
+  private readonly statementCapMs: number;
   constructor(
     private readonly tx: DatabaseExecutor,
     totalMs: number,
-    private readonly statementCapMs: number,
+    statementCapMs: number,
     private readonly lockCapMs: number,
   ) {
-    this.deadline = performance.now() + totalMs;
+    this.deadline = this.startedAt + (onlineMoveBudgetsLiftedForTest ? LIFTED_BUDGET_MS : totalMs);
+    this.statementCapMs = onlineMoveBudgetsLiftedForTest ? LIFTED_BUDGET_MS : statementCapMs;
   }
 
+  /** Milliseconds since the budget began (its transaction's work so far). */
+  elapsedMs(): number {
+    return performance.now() - this.startedAt;
+  }
+
+  /**
+   * One step under the budget. Each step is traced with its time
+   * (server.channel_conversion.online_move.step), and an abort carries the
+   * step it stopped in and the time spent (onlineMoveAbortContext), so a
+   * refused start or switch says where its budget went (#wg-rbac:#113).
+   */
   async step<T>(step: string, work: () => Promise<T>): Promise<T> {
     const remaining = Math.floor(this.deadline - performance.now());
-    if (remaining <= 0) throw new OnlineMoveStartBudgetExceededError(step);
-    await this.tx.execute(sql`SELECT set_config('statement_timeout', ${`${Math.min(this.statementCapMs, remaining)}ms`}, true),
-      set_config('lock_timeout', ${`${Math.min(this.lockCapMs, remaining)}ms`}, true)`);
-    return onlineMoveStep(step, work);
+    if (remaining <= 0) throw tagOnlineMoveAbort(new OnlineMoveStartBudgetExceededError(step), step, this.elapsedMs());
+    const startedAt = performance.now();
+    try {
+      await this.tx.execute(sql`SELECT set_config('statement_timeout', ${`${Math.min(this.statementCapMs, remaining)}ms`}, true),
+        set_config('lock_timeout', ${`${Math.min(this.lockCapMs, remaining)}ms`}, true)`);
+      return await onlineMoveStep(step, work);
+    } catch (error) {
+      throw tagOnlineMoveAbort(error, step, this.elapsedMs());
+    } finally {
+      addTraceEvent("server.channel_conversion.online_move.step", { step, ms: Math.round(performance.now() - startedAt) });
+    }
   }
+}
+
+const ABORT_CONTEXT = Symbol("onlineMoveAbortContext");
+
+/** The innermost step an error left (a nested step tags it first) and the budget's time spent then. */
+function tagOnlineMoveAbort(error: unknown, step: string, elapsedMs: number): unknown {
+  if (error && typeof error === "object" && !(ABORT_CONTEXT in error)) {
+    Object.defineProperty(error, ABORT_CONTEXT, { value: { step, elapsedMs: Math.round(elapsedMs) }, enumerable: false });
+  }
+  return error;
+}
+
+/** Where an online-move budget's abort stopped: its step and the time spent; null for an error no budget step saw. */
+export function onlineMoveAbortContext(error: unknown): { step: string; elapsedMs: number } | null {
+  if (!error || typeof error !== "object" || !(ABORT_CONTEXT in error)) return null;
+  return (error as { [ABORT_CONTEXT]: { step: string; elapsedMs: number } })[ABORT_CONTEXT];
+}
+
+const LIFTED_BUDGET_MS = 600_000;
+let onlineMoveBudgetsLiftedForTest = false;
+/**
+ * Test seam (the scaling measurement): every OnlineMoveStartBudget (the
+ * start's, the switch's, the cancel's final transaction's) and its statement
+ * cap become ten minutes, so a size past the real budgets can be timed to its
+ * end. Lock waits keep their caps.
+ */
+export function setOnlineMoveBudgetsLiftedForTest(lifted: boolean): void {
+  if (process.env.NODE_ENV !== "test") throw new Error("online move budget seams are test-only");
+  onlineMoveBudgetsLiftedForTest = lifted;
+}
+
+/** A statement cap as the seam leaves it (lifted: ten minutes). */
+export function onlineMoveStatementCapMs(capMs: number): number {
+  return onlineMoveBudgetsLiftedForTest ? LIFTED_BUDGET_MS : capMs;
 }
 
 /** Runs one step of the online start; times it only while the test seam is set. */
@@ -876,7 +975,25 @@ async function onlineMoveStep<T>(step: string, work: () => Promise<T>): Promise<
   }
 }
 
-export async function prepareOnlineMove(tx: DatabaseExecutor, jobId: string, budget: OnlineMoveStartBudget): Promise<ChannelConversionJob> {
+/**
+ * channel_conversion_online_move_v1: the start's preparation, inline in the
+ * start's transaction (which holds the conversion lock exclusively and the
+ * source row FOR UPDATE): today's prepare (canonical channel, joint rows,
+ * host projection) and prepare_tasks phases with their ledger entries, and the
+ * task-number high-water carried to the canonical channel. It does nothing per
+ * thread or task conversation: their pairs are made afterwards, in batches,
+ * by online_prepare_threads (prepareOnlineMoveThreadsBatch). The job ends in
+ * phase `online_prepare_threads`, a routed phase: from this commit on
+ * onlineMoveCanonicalForRoot routes the source's new root messages to the
+ * canonical channel. Its ledger entry (phase online_prepare_threads, batch
+ * "prepared") records what was prepared.
+ */
+export async function prepareOnlineMove(
+  tx: DatabaseExecutor,
+  jobId: string,
+  budget: OnlineMoveStartBudget,
+  options: { startedAt?: number } = {},
+): Promise<ChannelConversionJob> {
   const onlineMoveStep = <T>(step: string, work: () => Promise<T>) => budget.step(step, work);
   const reload = async () => {
     const [current] = await tx.select().from(channelConversionJobs).where(eq(channelConversionJobs.id, jobId)).limit(1);
@@ -895,59 +1012,214 @@ export async function prepareOnlineMove(tx: DatabaseExecutor, jobId: string, bud
   });
   if (current.phase !== "move_parent_messages") throw new Error(`online move expected move_parent_messages after prepare_tasks, not ${current.phase}`);
   const canonicalChannelId = await requireCanonicalChannelId(tx, current);
-  const storageNamespaceId = await requireStorageNamespaceId(tx, canonicalChannelId);
   // The canonical channel numbers the tasks created during the move: past
   // every number the source handed out (RFC 078: never reused).
   await onlineMoveStep("high_water", () => carryTaskNumberHighWater(tx, current.sourceChannelId, canonicalChannelId));
 
-  const ledgerJob: ChannelConversionJob = { ...current, phase: "online_move" };
-  const preparedThreads: PreparedSourceThread[] = [];
-  await onlineMoveStep("threads", async () => {
-    for (;;) {
-      const batch = await prepareCanonicalThreads(tx, ledgerJob, current.sourceChannelId, storageNamespaceId);
-      preparedThreads.push(...batch);
-      if (batch.length < CHANNEL_CONVERSION_BATCH_SIZE) break;
-    }
-  });
-  let preparedTaskConversations = 0;
-  await onlineMoveStep("task_conversations", async () => {
-    for (;;) {
-      const batch = await prepareTaskConversationProjections(tx, ledgerJob, canonicalChannelId, storageNamespaceId, current.sourceChannelId);
-      preparedTaskConversations += batch;
-      if (batch < CHANNEL_CONVERSION_BATCH_SIZE) break;
-    }
-  });
-  const threadProjectionMap = await onlineMoveStep("projection_map", () => readThreadProjectionMap(tx, current, current.sourceChannelId));
+  // The start's own time so far (its caller's clock, from its first read of
+  // the source), recorded for the staging calibration of the online cap.
+  const onlineStartMs = Math.round(performance.now() - (options.startedAt ?? performance.now()));
   const progress = parseConversionProgress(current.progress);
   const preparedAt = currentDate();
   await recordConversionPhaseCommit(tx, {
-    jobId: current.id, conversionEpoch: current.conversionEpoch, phase: "online_move", batchKey: "prepared",
-    sourceCount: preparedThreads.length + preparedTaskConversations,
-    targetCount: preparedThreads.length + preparedTaskConversations,
+    jobId: current.id, conversionEpoch: current.conversionEpoch, phase: "online_prepare_threads", batchKey: "prepared",
+    sourceCount: 0,
+    targetCount: 0,
     checksumInput: stableStringify({
       canonicalChannelId,
       jointChannelId: current.jointChannelId,
-      preparedThreads: preparedThreads.length,
-      preparedTaskConversations,
-      threadProjectionMap,
       taskRowsAffected: progress.taskRowsAffected ?? 0,
       threadTaskRowsAffected: progress.threadTaskRowsAffected ?? 0,
     }),
   });
   const [prepared] = await tx.update(channelConversionJobs).set({
-    phase: "online_move",
-    state: stateForLegacyPhase("online_move"),
+    phase: "online_prepare_threads",
+    state: stateForLegacyPhase("online_prepare_threads"),
     status: "running",
     progress: {
       ...progress,
-      preparedThreads: preparedThreads.length,
-      ...(preparedThreads.length ? { preparedThreadsCursor: preparedThreads.at(-1)!.oldThreadId } : {}),
-      preparedTaskConversations,
-      threadProjectionMap,
+      threadsPrepared: 0,
       onlineMovePreparedAt: preparedAt.toISOString(),
+      ...(options.startedAt === undefined ? {} : { onlineStartMs }),
     },
     updatedAt: preparedAt,
   }).where(eq(channelConversionJobs.id, current.id)).returning();
   if (!prepared) throw new Error("conversion job missing while preparing an online move");
   return prepared;
+}
+
+/** The most subconversations one online_prepare_threads batch pairs. */
+export const ONLINE_PREPARE_THREADS_BATCH_SIZE = CHANNEL_CONVERSION_BATCH_SIZE;
+
+/**
+ * The next live subconversations of an online move's source that have no
+ * pair yet: the host's threads whose parent message is in the source and the
+ * host's task conversations whose task is in the source (the scopes
+ * prepareCanonicalThreads and prepareTaskConversationProjections pair), with
+ * no active projection, in id order, at most `limit`, locked FOR UPDATE in
+ * that order. Selected by "no projection yet", never by a cursor: a thread
+ * created during the move (createOnlineMoveThreadInTransaction) has its pair
+ * already, and one whose id sorts before an earlier batch's is still found.
+ *
+ * FOR UPDATE, not FOR NO KEY UPDATE: a writer to a thread resolves its route
+ * under the thread row FOR KEY SHARE (lockAndResolveMessageStorage) and its
+ * insert's foreign key takes the same lock, so this lock is what makes a
+ * reply land either before the batch (the local thread, moved later) or after
+ * it (the canonical thread), never across it. The source row is taken FOR KEY
+ * SHARE first, as writers and thread creators take it (parent before thread);
+ * read-state resolution takes a thread FOR KEY SHARE and then its parent FOR
+ * KEY SHARE, which never waits on this batch's KEY SHARE (no cycle).
+ */
+async function lockUnpreparedSubConversations(
+  tx: DatabaseExecutor,
+  job: Pick<ChannelConversionJob, "serverId" | "sourceChannelId">,
+  limit: number,
+): Promise<Array<{ id: string; kind: "thread" | "task" }>> {
+  await tx.select({ id: channels.id }).from(channels).where(eq(channels.id, job.sourceChannelId)).for("key share");
+  // SKIP LOCKED (Tenny be50147f): a thread a reply holds right now is left for
+  // the next batch (it still has no projection, so it is selected again, and
+  // the exhaustive check below keeps the phase from ending without it); the
+  // rest of the batch is paired at once instead of waiting out the lock.
+  const result = await tx.execute(sql`${unpairedSubConversationsByParentSql(job, limit)} FOR UPDATE OF sub SKIP LOCKED`);
+  return (result.rows as Array<{ id: string; kind: string }>).map((row) => ({ id: row.id, kind: row.kind === "task" ? "task" : "thread" }));
+}
+
+/**
+ * A batch's selection (Ray 9f19f946): the source's subconversations through
+ * their own `parent_channel_id` (the parent_channel_id index with server_id),
+ * so its cost is this channel's subconversations, not the server's threads.
+ * On production every live thread with a parent message has parent_channel_id
+ * = that message's channel and every live task conversation = its task's
+ * channel (0 mismatches over ~1.07M and 31,773); conversion re-keys only the
+ * canonical copy. The exhaustive scope (unpreparedSubConversationsSql) stays
+ * the reference: the phase ends only when it finds nothing either, and a row
+ * it finds that this one misses fails the batch.
+ */
+function unpairedSubConversationsByParentSql(job: Pick<ChannelConversionJob, "serverId" | "sourceChannelId">, limit: number): SQL {
+  return sql`
+    SELECT sub.id::text AS id, sub.type::text AS kind
+      FROM ${channels} sub
+     WHERE sub.parent_channel_id = ${job.sourceChannelId}
+       AND sub.type IN ('thread', 'task')
+       AND sub.deleted_at IS NULL
+       AND sub.server_id = ${job.serverId}
+       AND NOT EXISTS (
+         SELECT 1 FROM ${jointChannelServers} existing_projection
+          WHERE existing_projection.local_channel_id = sub.id
+            AND existing_projection.status = 'active')
+     ORDER BY sub.id
+     LIMIT ${limit}`;
+}
+
+/** The exhaustive scope: threads by their parent message, task conversations by their task (the start's scope, and the pairing statements' predicates). */
+function unpreparedSubConversationsSql(job: Pick<ChannelConversionJob, "serverId" | "sourceChannelId">, limit: number): SQL {
+  return sql`
+    SELECT sub.id::text AS id, sub.type::text AS kind
+      FROM ${channels} sub
+     WHERE sub.id IN (
+       SELECT thread_channel.id
+         FROM ${messages} parent_message
+         JOIN ${channels} thread_channel
+           ON thread_channel.parent_message_id = parent_message.id
+          AND thread_channel.type = 'thread'
+          AND thread_channel.deleted_at IS NULL
+          AND thread_channel.server_id = ${job.serverId}
+        WHERE parent_message.channel_id = ${job.sourceChannelId}
+       UNION ALL
+       SELECT conversation.id
+         FROM ${tasks} task
+         JOIN ${channels} conversation
+           ON conversation.id = task.conversation_channel_id
+          AND conversation.type = 'task'
+          AND conversation.deleted_at IS NULL
+          AND conversation.server_id = ${job.serverId}
+        WHERE task.channel_id = ${job.sourceChannelId}
+     )
+       AND sub.deleted_at IS NULL
+       AND NOT EXISTS (
+         SELECT 1 FROM ${jointChannelServers} existing_projection
+          WHERE existing_projection.local_channel_id = sub.id
+            AND existing_projection.status = 'active')
+     ORDER BY sub.id
+     LIMIT ${limit}`;
+}
+
+/**
+ * Whether the phase may end: the exhaustive scope finds no unpaired
+ * subconversation. One it finds that the fast selection cannot see (a
+ * subconversation whose parent_channel_id is not the source) fails the batch
+ * rather than ending the phase without it.
+ */
+async function noUnpairedSubConversationsLeft(tx: DatabaseExecutor, job: Pick<ChannelConversionJob, "serverId" | "sourceChannelId">): Promise<boolean> {
+  const left = (await tx.execute(unpreparedSubConversationsSql(job, 1))).rows as Array<{ id: string }>;
+  if (left.length === 0) return true;
+  const visible = (await tx.execute(sql`SELECT 1 FROM ${channels} WHERE id = ${left[0]!.id} AND parent_channel_id = ${job.sourceChannelId}`)).rows.length > 0;
+  if (!visible) {
+    throw new Error(`online_prepare_threads: subconversation ${left[0]!.id} is in the source's scope but its parent_channel_id is not the source`);
+  }
+  return false;
+}
+
+export type OnlineThreadsBatchResult =
+  /**
+   * These subconversations were paired (maybe fewer than locked: one paired
+   * meanwhile is skipped). `noneLeft`: a short batch looked again after its
+   * pairs and found none left without a pair (the caller moves the job on
+   * to online_move in this same commit).
+   */
+  | { kind: "prepared"; locked: number; threads: number; taskConversations: number; lastId: string; noneLeft: boolean }
+  /** None left without a pair: the caller moves the job on to online_move. */
+  | { kind: "none_left" }
+  /** Every unpaired subconversation is held by a writer right now (SKIP LOCKED): the next batch. */
+  | { kind: "all_held" };
+
+/**
+ * One online_prepare_threads batch, in the caller's transaction (the mover's
+ * batch: the conversion lock shared, the job row FOR UPDATE): the next
+ * unpaired subconversations locked (lockUnpreparedSubConversations), then
+ * today's preparation for just those ids: for each thread its canonical copy,
+ * the parent's thread_id, the joint record and the host's local projection;
+ * for each task conversation the same with the task re-keyed. A thread's
+ * projection row commits in the same transaction as its route switch (Ray's
+ * invariant: no reader sees a canonical reply without its mapping). One
+ * ledger entry per batch, keyed by how many were paired before it.
+ */
+export async function prepareOnlineMoveThreadsBatch(
+  tx: DatabaseExecutor,
+  job: ChannelConversionJob,
+  threadsPreparedBefore: number,
+  limit: number = ONLINE_PREPARE_THREADS_BATCH_SIZE,
+): Promise<OnlineThreadsBatchResult> {
+  const canonicalChannelId = await requireCanonicalChannelId(tx, job);
+  const locked = await lockUnpreparedSubConversations(tx, job, limit);
+  if (locked.length === 0) {
+    // Nothing selectable now: either every subconversation is paired, or the
+    // rest are held by writers (SKIP LOCKED) and the next batch takes them.
+    return await noUnpairedSubConversationsLeft(tx, job) ? { kind: "none_left" } : { kind: "all_held" };
+  }
+  const storageNamespaceId = await requireStorageNamespaceId(tx, canonicalChannelId);
+  const threadIds = locked.filter((row) => row.kind === "thread").map((row) => row.id);
+  const taskConversationIds = locked.filter((row) => row.kind === "task").map((row) => row.id);
+  const threads = threadIds.length
+    ? await prepareCanonicalThreads(tx, job, job.sourceChannelId, storageNamespaceId, threadIds)
+    : [];
+  const taskConversations = taskConversationIds.length
+    ? await prepareTaskConversationProjections(tx, job, canonicalChannelId, storageNamespaceId, job.sourceChannelId, { onlyIds: taskConversationIds })
+    : 0;
+  const paired = threads.length + taskConversations;
+  await recordConversionPhaseCommit(tx, {
+    jobId: job.id, conversionEpoch: job.conversionEpoch, phase: "online_prepare_threads",
+    batchKey: `threads:${threadsPreparedBefore}`,
+    sourceCount: locked.length, targetCount: paired,
+    checksumInput: stableStringify({ locked: locked.map((row) => row.id), threads: threads.map((row) => row.oldThreadId), taskConversations }),
+  });
+  // Locked rows of which none could be paired: the selection and the pairing
+  // statements disagree. Never `busy` (the lane would retry forever, no
+  // attempt counted, no alert; Tenny be50147f): the attempt fails, and the
+  // task's attempts and its exhaustion (#16199) take over.
+  if (paired === 0) {
+    throw new Error(`online_prepare_threads: locked subconversations none of which could be paired: ${locked.map((row) => row.id).join(",")}`);
+  }
+  const noneLeft = locked.length < limit && await noUnpairedSubConversationsLeft(tx, job);
+  return { kind: "prepared", locked: locked.length, threads: threads.length, taskConversations, lastId: locked.at(-1)!.id, noneLeft };
 }

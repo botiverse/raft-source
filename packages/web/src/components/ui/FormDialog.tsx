@@ -85,9 +85,13 @@ export function FormDialog({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [current, setCurrent] = useState(sections[0]?.id);
   // On a phone the DialogBody already sits on the 16px margin. The padding
-  // is on the ScrollArea's content, so its scrollbar stays at the edge.
+  // is on the ScrollArea's content, so its scrollbar stays at the edge. It is
+  // the dialog body's inset on every side: FormSection starts flush with its
+  // container (the DS: the body keeps the room), so without the top inset the
+  // first section's head and its status badge were cut against the head's
+  // seam and the scrollbar.
   const presentation = useNarrowPresentation(narrow);
-  const scrollPadding = presentation ? undefined : "px-(--surface-inset)";
+  const scrollPadding = presentation ? undefined : "p-(--surface-inset)";
 
   const handleOpenChange = useCallback<NonNullable<ComponentProps<typeof Dialog>["onOpenChange"]>>(
     (nextOpen) => {

@@ -153,9 +153,17 @@ test("origin of a Raft App", () => {
   assert.equal(raftAppView(builtHere(), { ...manager, serverId: undefined }).origin, "internal");
 });
 
-test("origin of a connected service: Raft's listing is marketplace, a URL is internal", () => {
+test("a connected service's host: only for one added by its MCP URL, null when the server doesn't send it", () => {
+  assert.equal(connectedServiceView({ ...urlService, endpointHost: "mcp.feishu.cn" }, manager).endpointHost, "mcp.feishu.cn");
+  assert.equal(connectedServiceView({ ...urlService, endpointHost: null }, manager).endpointHost, null);
+  assert.equal(connectedServiceView(urlService, manager).endpointHost, null);
+  // One of Raft's listings says "Listed by Raft", never a host.
+  assert.equal(connectedServiceView({ ...service(), endpointHost: "mcp.notion.com" }, manager).endpointHost, null);
+});
+
+test("origin of a connected service: Raft's listing is marketplace, one added by its MCP URL is url (R12)", () => {
   assert.equal(connectedServiceView(service(), manager).origin, "marketplace");
-  assert.equal(connectedServiceView(urlService, manager).origin, "internal");
+  assert.equal(connectedServiceView(urlService, manager).origin, "url");
   assert.equal(listingView(serviceListing(), manager).origin, "marketplace");
 });
 

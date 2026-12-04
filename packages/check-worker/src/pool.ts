@@ -70,8 +70,8 @@ export const POOL_OPTIONS: PoolOptions = {
 /** A session as Browser Rendering lists it (`sessions()`): a `connectionId` while some client is connected. */
 export interface PoolSession {
   sessionId: string;
-  /** When it started, in ms since the epoch (seconds are taken too). */
-  startTime: number;
+  /** When reported, in ms since the epoch (seconds are taken too). */
+  startTime?: number;
   connectionId?: string;
 }
 
@@ -112,9 +112,15 @@ export type Released = "kept" | "closed" | "left";
 const msOf = (time: number) => (time > 0 && time < 1e12 ? time * 1000 : time);
 
 /** The sessions a check may take, in the order it tries them: free (no connection), young enough, at random; at most `connectTries`. */
-export function reuseCandidates(sessions: readonly PoolSession[], now: number, options: PoolOptions, random: () => number = Math.random): PoolSession[] {
+export function reuseCandidates(sessions: readonly PoolSession[], now: number, options: PoolOptions, random: () => number = Math.random) {
   const free = sessions.filter(
-    (session) => typeof session.sessionId === "string" && session.sessionId !== "" && !session.connectionId && Number.isFinite(session.startTime) && now - msOf(session.startTime) < options.maxAgeMs,
+    (session): session is PoolSession & { startTime: number } =>
+      typeof session.sessionId === "string" &&
+      session.sessionId !== "" &&
+      !session.connectionId &&
+      typeof session.startTime === "number" &&
+      Number.isFinite(session.startTime) &&
+      now - msOf(session.startTime) < options.maxAgeMs,
   );
   // Fisher-Yates, so two checks listing the same sessions seldom try the same one first.
   for (let at = free.length - 1; at > 0; at -= 1) {

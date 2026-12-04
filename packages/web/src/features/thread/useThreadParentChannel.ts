@@ -6,7 +6,7 @@ import { findStoredChannel } from "../../store/storedChannel";
 import type { Channel } from "../../store/channelStore";
 import type { Server } from "../../store/serverStore";
 import { forwardAvailability } from "../../components/message/forwardSelectionUtils";
-import { isExternalFreezeActive, isJointChannelReadOnly } from "../../utils/jointChannelLimit";
+import { isExternalFreezeActive } from "../../utils/jointChannelLimit";
 
 /**
  * The thread's parent channel or DM as the panel reads it: its route kind,
@@ -33,7 +33,7 @@ export function useThreadParentChannel({
   agents: Agent[];
   currentServer: Server | null;
   formatMessage: IntlShape["formatMessage"];
-  /** "{Name}'s Lounge" when the parent is a Lounge: its name, never the raw `<agent>-lounge`. */
+  /** "{Name}'s Lounge" when the parent is a Lounge: its name, never its channel name (a reserved slug). */
   loungeTitle?: string;
 }) {
   // Semantic parent of a thread is its parent channel/dm. Fall back to chat
@@ -59,9 +59,8 @@ export function useThreadParentChannel({
       : parentChannel,
     [parentChannel, threadChannelId],
   );
-  const parentJointFeatureLocked = isJointChannelReadOnly(parentChannel);
-  // The lock is the free plan's external channel freeze, not a joint's over-limit grace.
-  const parentExternalFrozen = isExternalFreezeActive(parentChannel);
+  // The free plan's external channel freeze, the one plan lock of a parent channel.
+  const parentJointFeatureLocked = isExternalFreezeActive(parentChannel);
   // Stryker restore all
   // A thread in the DM with an App Bot removed from its App (#11295): the Bot
   // can't answer here either, so the reply composer is the DM's read-only
@@ -81,17 +80,17 @@ export function useThreadParentChannel({
     if (parentChannel.type === "dm") {
       return `@${parentChannel.peerDisplayName || parentChannel.peerName || parentChannel.name}${threadSuffix}`;
     }
-    if (parentChannel.loungeAgentId && loungeTitle) return `${loungeTitle}${threadSuffix}`;
+    if (parentChannel.loungeAgentId) return `${loungeTitle ?? formatMessage({ id: "agent.lounge.label" })}${threadSuffix}`;
     return `#${parentChannel.name}${threadSuffix}`;
   }, [formatMessage, loungeTitle, parentChannel]);
   // Stryker restore all
   // Same tri-state contract as ChatPanel's channel composer: true means the
   // current human can reply, false means show the join CTA, undefined means
   // membership is still hydrating so we should not flash the wrong control.
-  // A Lounge is open to every member and posting is what joins it (Agent
-  // Lounge v0), so its threads take replies before you joined, as its
-  // channel does (ChatPanel); one you may only read gets the read-only
-  // composer, never a Join.
+  // A Lounge is open to every member of the server and nobody joins it
+  // (Agent Lounge v0: a person is not its member), so its threads take
+  // replies from whoever may post there, as its channel does (ChatPanel);
+  // one you may only read gets the read-only composer, never a Join.
   const parentIsLounge = !!parentChannel?.loungeAgentId;
   const parentLoungeReadOnly = parentIsLounge && parentChannel?.canPost === false;
   const parentJoined: boolean | undefined = parentChannel?.type === "dm" || (parentIsLounge && !parentLoungeReadOnly)
@@ -109,7 +108,6 @@ export function useThreadParentChannel({
     parentChannel,
     threadSourceChannel,
     parentJointFeatureLocked,
-    parentExternalFrozen,
     parentDmAgent,
     parentDmAppBotRemoved,
     isGuest,

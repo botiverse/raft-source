@@ -66,8 +66,8 @@ export interface GuestChannelPolicyInput {
   deleted: boolean;
   /**
    * Joint channels only (P3): the server resolved that this Guest enters the
-   * joint through the host projection it is bound to (host external_channels_v1
-   * on, current joint membership). Absent or false keeps the joint closed.
+   * joint through the host projection it is bound to (current joint
+   * membership). Absent or false keeps the joint closed.
    */
   jointEntry?: boolean;
 }
@@ -79,8 +79,7 @@ export interface GuestChannelPolicyInput {
  * it must be live (an archived channel cuts its Guest off). Nothing else is
  * readable: no other channel, #all or DM. A joint channel is readable only when
  * it is the bound channel (the host's projection) and the server resolved the
- * joint entry (`jointEntry`, P3: host external_channels_v1 and current joint
- * membership). A Guest with no binding (legacy) reads nothing. Sub-conversation
+ * joint entry (`jointEntry`, P3: current joint membership). A Guest with no binding (legacy) reads nothing. Sub-conversation
  * (thread / task conversation) callers must resolve against the parent first.
  */
 export function canGuestReadChannel(input: GuestChannelPolicyInput): boolean {

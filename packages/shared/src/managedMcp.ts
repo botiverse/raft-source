@@ -62,6 +62,22 @@ export interface ManagedMcpCredentialPatch {
 }
 
 /**
+ * Which account an Agent uses for an MCP App, as shown in the Agent's Apps tab (`GET
+ * /api/mcp/agents/:agentId` while `mcp_personal_accounts` is on). `connectionId` and `label` are
+ * present only for a server manager or the personal account's owner (`label` is `null` for an
+ * `agent_manager` viewing a shared account or another member's personal account, matching Q21); a
+ * personal account always carries `ownerUserId` and `ownerDisplayName` (`null` when retired).
+ */
+export interface ManagedMcpAgentAccountView {
+  kind: "personal" | "shared";
+  connectionId?: string;
+  name: string | null;
+  label: string | null;
+  ownerUserId?: string;
+  ownerDisplayName?: string | null;
+}
+
+/**
  * How ONE Agent uses an MCP App, as the Agent's Apps tab shows it (`GET /api/mcp/agents/:agentId`).
  *
  * `mode` is the Agent's choice: follow the server default, pinned to one Connection, or switched
@@ -90,6 +106,12 @@ export interface ManagedMcpAgentConnectionView {
    * Absent from an older server, which granted every App to every Agent.
    */
   grant?: ManagedMcpAgentGrant;
+  /**
+   * The account admission picks right now (RFC 087), present only while the server flag
+   * `mcp_personal_accounts` is on. `null` when off/refused or when an observer is not the personal
+   * account's owner. Absent while the flag is off.
+   */
+  account?: ManagedMcpAgentAccountView | null;
 }
 
 /**
@@ -117,6 +139,31 @@ export interface ManagedMcpOAuthClientInput {
  */
 export const MANAGED_MCP_OAUTH_CLIENT_MODES = ["automatic", "registered", "either"] as const;
 export type ManagedMcpOAuthClientMode = (typeof MANAGED_MCP_OAUTH_CLIENT_MODES)[number];
+
+/** Upper bound on a Connection's OAuth `scope` string (space-separated), and so on a template's scopes joined. */
+export const MANAGED_MCP_OAUTH_CLIENT_SCOPE_MAX = 4000;
+
+/** Upper bound on a template's setup note: a sentence or two, shown as written. */
+export const MANAGED_MCP_OAUTH_CLIENT_SETUP_NOTE_MAX = 500;
+
+/**
+ * How to register an OAuth client by hand with a recommended template's provider, set per template
+ * by Raft App admin and shown to whoever adds a Connection with their own client. Guidance only: it
+ * prefills the form, the user can change every value, and the server enforces none of it (unlike
+ * {@link ManagedMcpOAuthClientPolicy}, which fixes Google's settings in code).
+ */
+export interface ManagedMcpOAuthClientSetup {
+  /** The provider's developer console page where the OAuth app is created (https). */
+  consoleUrl: string;
+  /** The provider's own instructions for that app (https). */
+  docsUrl?: string;
+  /** The scopes to grant the app and request at sign-in; prefilled into the form, so joined with spaces they fit {@link MANAGED_MCP_OAUTH_CLIENT_SCOPE_MAX}. */
+  scopes?: string[];
+  /** How the provider expects the client to authenticate at its token endpoint; prefilled. */
+  tokenEndpointAuthMethod?: ManagedMcpOAuthClientInput["tokenEndpointAuthMethod"];
+  /** Anything else the user must choose while creating the app, shown as written. */
+  note?: string;
+}
 
 /**
  * OAuth client settings Raft fixes for a provider instead of asking the user. Google's Workspace
@@ -259,6 +306,13 @@ export interface McpAppListItem {
    */
   source: { kind: "url" | "template"; templateKey: string | null; maintainedByRaft: boolean; publisherName: string | null };
   /**
+   * The host of the App's MCP server address ("mcp.feishu.cn"), for the card's source line: no
+   * scheme, port, path, query or credentials. The App view already shows the address itself
+   * (`server.endpointUrl`) to every viewer. Null when the stored address is not a valid https URL;
+   * absent from a server older than this field.
+   */
+  endpointHost?: string | null;
+  /**
    * `defaultConnectionStatus`: the auth status of the App's default Connection, null when it has none.
    * Always null for a viewer who does not manage integrations.
    */
@@ -311,11 +365,35 @@ export interface ManagedMcpUnavailableServer {
   status: "reconnect_required";
 }
 
+/** Which account an MCP call used (RFC 087 §8, O5). Absent for auth-less Apps and older Servers. */
+export type ManagedMcpAccountKind = "personal" | "shared";
+
+/**
+ * The account an Agent currently uses for an MCP App (RFC 087 §8, D9).
+ * Never carries an email or account label — only `kind` and, for a personal account, the owning
+ * member's Raft handle (`users.name`) so the Agent knows who it acts as and who can reconnect it.
+ */
+export interface ManagedMcpAgentAccount {
+  kind: ManagedMcpAccountKind;
+  /** Present only when `kind === "personal"`: the owning member's Raft handle (`users.name`). */
+  authorizedBy?: string;
+}
+
+/** Per granted enabled MCP App in the runtime snapshot (RFC 087 §8). */
+export interface ManagedMcpRuntimeApp {
+  mcpServerId: string;
+  serverName: string;
+  account: ManagedMcpAgentAccount | null;
+  membersCanConnect: boolean;
+}
+
 export interface ManagedMcpRuntimeSnapshot {
   catalogVersion: 1;
   tools: ManagedMcpRuntimeTool[];
   /** Additive; absent from older Servers. Never mapped to tools. */
   unavailable?: ManagedMcpUnavailableServer[];
+  /** Additive (RFC 087 §8); per granted enabled MCP App: current account + whether members can connect. */
+  apps?: ManagedMcpRuntimeApp[];
 }
 
 export interface ManagedMcpCallRequest {
@@ -336,6 +414,8 @@ export interface ManagedMcpCallResult {
   content: ManagedMcpResultContent[];
   isError: boolean;
   structuredContent?: Record<string, unknown>;
+  /** Which account this call acted as (RFC 087 §8, O5). Absent for auth-less Apps, Raft Apps tools, and older Servers. */
+  account?: { kind: ManagedMcpAccountKind };
 }
 
 function stableToolNameHash(value: string): string {
@@ -366,6 +446,53 @@ export function formatManagedMcpPromptName(value: string): string {
   const chars = Array.from(flattenManagedMcpPromptText(value));
   const capped = chars.length > MANAGED_MCP_PROMPT_NAME_LIMIT ? `${chars.slice(0, MANAGED_MCP_PROMPT_NAME_LIMIT).join("")}…` : chars.join("");
   return JSON.stringify(capped);
+}
+
+/**
+ * One canonical model-facing phrase for which account an MCP App uses (RFC 087 §8).
+ * Used across CLI (`raft integration list`), Pi tool descriptions, native MCP proxy,
+ * and `raft_apps_list` so local and hosted agents read identical words.
+ */
+export function formatManagedMcpAccountLabel(account: ManagedMcpAgentAccount): string {
+  if (account.kind === "personal") {
+    const handle = account.authorizedBy ? flattenManagedMcpPromptText(account.authorizedBy) : "";
+    return handle ? `personal account of @${handle}` : "personal account";
+  }
+  return "shared account";
+}
+
+/**
+ * Who can connect or reconnect an MCP App account (RFC 087 §8).
+ * Shared across CLI, daemon refusals, server call errors, `raft_apps_list`, and SDK.
+ */
+export function formatManagedMcpWhoCanConnect(
+  membersCanConnect: boolean,
+  verb: "connect" | "reconnect" = "connect",
+): string {
+  if (membersCanConnect) {
+    return `a Server owner/admin can ${verb} a shared account, or a member of this Server (not a guest) can connect their own`;
+  }
+  return `a Server owner/admin can ${verb} a shared account`;
+}
+
+/**
+ * Self-contained bracketed notice appended when an MCP App switches account kind mid-session
+ * (RFC 087 §8, O5). Names the App and, on personal -> shared, the previous member and what to check
+ * before sensitive actions. Personal -> shared happens only once the personal grant is gone (taken
+ * back, revoked, or its owner left): an unusable personal account is refused, never replaced (§5).
+ */
+export function formatManagedMcpAccountChangeNotice(input: {
+  serverName: string;
+  previous: ManagedMcpAgentAccount;
+  currentKind: ManagedMcpAccountKind;
+}): string {
+  const app = formatManagedMcpPromptName(input.serverName);
+  if (input.previous.kind === "personal" && input.currentKind === "shared") {
+    const handle = input.previous.authorizedBy ? flattenManagedMcpPromptText(input.previous.authorizedBy) : "";
+    const previousPhrase = handle ? `@${handle}'s personal account` : "its previous personal account";
+    return `[Raft: this call to ${app} used its shared account, not ${previousPhrase} as before (it was taken back or revoked, or its owner left). Check the shared account still fits the task before anything sensitive.]`;
+  }
+  return `[Raft: this call to ${app} used a personal account, not its shared account as before.]`;
 }
 
 /** The prefix every runtime tool name of this connector starts with (`mcp_<id8>_`). */

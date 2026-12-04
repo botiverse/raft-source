@@ -11,12 +11,13 @@ import { ConnectedAppBotInstallOption } from "../../components/settings/Connecte
 import { ConnectedAppLogo } from "../../components/settings/ConnectedAppLogo";
 import SectionEyebrow from "../../components/ui/SectionEyebrow";
 import { CONNECTED_APP_CATEGORY_LABEL_ID } from "./connected-apps/connectedAppCatalog";
-import { ConnectedAppDetailModal } from "./connected-apps/ConnectedAppDetailModal";
+import { ConnectedAppDetail } from "./connected-apps/ConnectedAppDetail";
 import { ConnectedAppDetailRow } from "./connected-apps/ConnectedAppDetailRow";
 import { ConnectedAppDetailSection } from "./connected-apps/ConnectedAppDetailSection";
 import { ConnectedAppMarketplaceInstallBadge } from "./connected-apps/ConnectedAppMarketplaceInstallBadge";
 import { OAuthScopeSummaryPanel } from "./connected-apps/OAuthScopeSummaryPanel";
 import { ConnectedAppUrlLink } from "./connected-apps/ConnectedAppUrlLink";
+import { AppRemoveSection } from "./AppRemoveSection";
 import type { ConnectedAppListing } from "./connected-apps/connectedAppTypes";
 
 const TITLE_ID = "connected-app-detail-title";
@@ -70,7 +71,11 @@ export function MarketplaceListingDetail({
   const { formatMessage } = useIntl();
   const canAdd = canManage && !listing.installed;
   return (
-    <ConnectedAppDetailModal
+    <ConnectedAppDetail
+      appKey={listing.id}
+      title={listing.name}
+      logoUrl={listing.logoUrl}
+      logoSeed={listing.defaultLogoSeed}
       labelledBy={TITLE_ID}
       onClose={onClose}
       closeLabel={formatMessage({ id: "settings.connectedApps.closeAppDetail" })}
@@ -93,16 +98,6 @@ export function MarketplaceListingDetail({
           {formatMessage({ id: saving ? "apps.detail.adding" : "apps.card.add" })}
         </Button>
       ) : null}
-      footer={(
-        <div>
-          <Separator className="mb-4" />
-          <div className="flex items-center justify-end gap-2">
-            <Button type="button" variant="outline" onClick={onClose} size="lg">
-              {formatMessage({ id: "settings.common.close" })}
-            </Button>
-          </div>
-        </div>
-      )}
     >
       {errorBanner}
       <ConnectedAppDetailSection title={formatMessage({ id: "settings.connectedApps.section.profile" })}>
@@ -209,23 +204,8 @@ export function MarketplaceListingDetail({
         </ConnectedAppDetailSection>
       ) : null}
       {canManage && listing.installed && (
-        <ConnectedAppDetailSection title={formatMessage({ id: "settings.connectedApps.section.dangerZone" })}>
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div className="text-footnote text-foreground-muted">
-              {formatMessage({ id: "settings.connectedApps.detail.removeInstalledDescription" })}
-            </div>
-            <Button
-              type="button"
-              disabled={saving}
-              onClick={onRequestUninstall}
-              variant="danger"
-              size="md"
-            >
-              {formatMessage({ id: saving ? "settings.connectedApps.uninstalling" : "settings.connectedApps.uninstallFromServer" })}
-            </Button>
-          </div>
-        </ConnectedAppDetailSection>
+        <AppRemoveSection appName={listing.name} serverName={serverName} cardsRespond={false} busy={saving} onRemove={onRequestUninstall} />
       )}
-    </ConnectedAppDetailModal>
+    </ConnectedAppDetail>
   );
 }

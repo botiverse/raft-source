@@ -27,7 +27,7 @@ export interface HistoryReadRecordInput {
   after?: string;
   data: {
     target?: unknown;
-    messages?: ReadonlyArray<{ seq?: unknown }>;
+    messages?: ReadonlyArray<{ seq?: unknown; body_cut?: unknown }>;
     last_read_seq?: unknown;
     has_older?: unknown;
     model_seen_up_to_seq?: unknown;
@@ -67,7 +67,11 @@ export function planHistoryReadRecording(input: HistoryReadRecordInput): History
   if (!canonicalRecordTarget) return null;
   const alias = { spelling: input.requestedTarget, canonical: canonicalRecordTarget };
 
+  // A row whose body the page cut to fit (`body_cut`) was not shown whole:
+  // not seen, and the Server's `model_seen_up_to_seq` stops before it.
+  const cutRows = rows.filter((row) => row.body_cut === true).length;
   const exactSeqs = rows
+    .filter((row) => row.body_cut !== true)
     .map((row) => row.seq)
     .filter((seq): seq is number => typeof seq === "number" && Number.isInteger(seq) && seq > 0);
   // `--around` is an anchored context lookup, not a read-through boundary.
@@ -94,6 +98,7 @@ export function planHistoryReadRecording(input: HistoryReadRecordInput): History
     return { target: canonicalRecordTarget, alias, record: { kind: "read", seq: modelSeenUpToSeq } };
   }
   if (exactSeqs.length === 0) {
+    if (cutRows > 0) return { target: canonicalRecordTarget, alias, record: { kind: "exact", seqs: [] } };
     return { target: canonicalRecordTarget, alias, record: { kind: "read" } };
   }
   return { target: canonicalRecordTarget, alias, record: { kind: "exact", seqs: exactSeqs } };

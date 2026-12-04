@@ -8,6 +8,7 @@ import {
   loginWithCredentials,
   newAuthenticatedContext,
 } from "../../fixtures/session";
+import { seedJointChannel } from "../../fixtures/scenario";
 
 function headers(token: string, serverId?: string) {
   return {
@@ -93,28 +94,7 @@ test.describe("joint channel permalink previews", () => {
     expect(targetServerResponse.ok()).toBeTruthy();
     const targetServer = await targetServerResponse.json() as { id: string; slug: string };
 
-    const createJointResponse = await request.post(`${seedState.urls.api}/api/channels`, {
-      headers: headers(ownerLogin.accessToken, seedState.server.id),
-      data: {
-        name: `joint-e2e-${runId}`,
-        visibility: "joint",
-        targetServerSlug: targetServer.slug,
-        invitedPeople: [seedState.user.email],
-      },
-    });
-    expect(createJointResponse.ok()).toBeTruthy();
-    const hostProjection = await createJointResponse.json() as {
-      id: string;
-      jointInvite: { id: string };
-    };
-
-    const acceptResponse = await request.post(
-      `${seedState.urls.api}/api/channels/joint-invites/${hostProjection.jointInvite.id}/accept`,
-      {
-        headers: headers(ownerLogin.accessToken, targetServer.id),
-      },
-    );
-    expect(acceptResponse.ok()).toBeTruthy();
+    const hostProjection = await seedJointChannel({ hostServerId: seedState.server.id, targetServerId: targetServer.id, name: `joint-e2e-${runId}` });
 
     const containingChannel = await createChannel(
       request,

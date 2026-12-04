@@ -1,26 +1,29 @@
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { noteActivityRowOpened, readActivityRowOnOpen } from "../../store/inboxUnreadFlipTrace";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent, ReactNode, UIEvent } from "react";
 import { useIntl } from "react-intl";
 import Tooltip from "../../components/ui/Tooltip";
-import { ArrowUp, CheckCheck, ChevronDown, ListFilter, TriangleAlert } from "lucide-react";
+import { ArrowUp, CheckCheck, TriangleAlert } from "lucide-react";
 import { isUnreadInboxFilter, objectUnreadCountForFilter, useInboxStore } from "../../store/inboxStore";
 import type { InboxItem, MarkDoneOptions } from "../../store/inboxStore";
 import { inboxItemChannelId } from "../../store/inboxItem";
 import { isScopeMarkedUnread } from "../../store/markedUnreadStore";
 import { activityFilterOf, inboxStateForActivityFilter, parseActivityFilterChoice, writeActivityFilterChoice } from "../../store/activityFilterPreference";
+import { ToAnswerList } from "./ToAnswerList";
+import { useToAnswerFilter } from "./useToAnswerFilter";
 import type { ActivityFilterChoice } from "../../store/activityFilterPreference";
-import { ActivityInboxPanel, Banner, BannerAction, BannerDescription, Button, DropdownMenu, DropdownMenuContent, DropdownMenuItemLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuTrigger, PickerTriggerButton, ScrollArea, useLocated } from "@botiverse/raft-ui";
+import { ActivityInboxPanel, Banner, BannerAction, BannerTitle, Button, ScrollArea, helperText, useLocated } from "@botiverse/raft-ui";
 import { MessageIcon } from "@botiverse/ricons";
 import { InboxItemListGroup, InboxItemListHeading } from "@botiverse/raft-ui/wip";
 import { useMessageStore } from "../../store/messageStore";
 import { captureReceiverPrivateIngressContext } from "../../store/receiverPrivateIngress";
 import { useServerStore } from "../../store/serverStore";
-import { TASK_V2_CONVERSATIONS_FLAG_KEY, useServerFeatureFlag } from "../../store/serverFeatureFlags";
 import { useSavedStore } from "../../store/savedStore";
 import { useThreadStore } from "../../store/threadStore";
 import { useSearchContentStore } from "../../store/searchContentStore";
 import { trackActivityItemOpen, trackActivityMark } from "../../analytics/activity";
 import { useAppNavigate } from "../../hooks/useAppNavigate";
+import { usePagePerformance } from "../../observability/usePagePerformance";
 import { useSettledValue } from "../../hooks/useSettledValue";
 import { activityInboxTraceScope, currentActivityInboxTraceCycle, traceActivityInboxTransition } from "../../utils/activityInboxTrace";
 import { TabRootBar } from "../../components/layout/TabRootBar";
@@ -43,8 +46,9 @@ import { recordActivityUnreadSnapshot, showActivityUnreadSnapshot, useActivityUn
 import { ContentLoading } from "../../components/ui/ContentLoading";
 import { ACTIVITY_SURFACES, StaleCountsNotice } from "../../components/layout/StaleCountsNotice";
 import { useRwUnconfigured } from "../../store/rwFreshness";
-import { ACTIVITY_FILTER_ICON, ACTIVITY_FILTER_LABEL_ID, ACTIVITY_FILTER_MENU } from "./activityFilterMenu";
+import { ACTIVITY_FILTER_LABEL_ID } from "./activityFilterMenu";
 import { ActiveFilterChip } from "./ActiveFilterChip";
+import { ActivityFilterDropdown } from "./ActivityFilterDropdown";
 import { sortInboxRowsByTime } from "./activityDayGroups";
 import { useActivityDayGroups } from "./useActivityDayGroups";
 import { InboxRow } from "./InboxRow";
@@ -65,6 +69,7 @@ export function ThreadsInbox() {
   const loading = useInboxStore((s) => s.loading);
   const loaded = useInboxStore((s) => s.loaded);
   const loadFailed = useInboxStore((s) => s.loadFailed);
+  usePagePerformance("activity", loadFailed && !loaded ? "error" : loaded ? "data" : "pending");
   // 503 rw_unconfigured: the failed state says Activity is temporarily unavailable.
   const inboxUnconfigured = useRwUnconfigured(ACTIVITY_SURFACES);
   const loadingMore = useInboxStore((s) => s.loadingMore);
@@ -79,7 +84,6 @@ export function ThreadsInbox() {
   const objectUnreadCount = useInboxStore((s) => s.objectUnreadCount);
   const filterObjectUnreadCount = useInboxStore((s) => objectUnreadCountForFilter(s.filter, s));
   const inboxSearchQuery = useInboxStore((s) => s.searchQuery);
-  const taskV2 = useServerFeatureFlag(TASK_V2_CONVERSATIONS_FLAG_KEY).enabled;
   const focusedItemKey = useInboxStore((s) => s.focusedItemKey);
   const focusRequestId = useInboxStore((s) => s.focusRequestId);
   const pendingFocusKind = useInboxStore((s) => s.pendingFocusKind);
@@ -139,6 +143,8 @@ export function ThreadsInbox() {
   // it was, until the list changes, the server changes or the visit ends.
   const sortDirection = useInboxStore((s) => s.sortDirection);
   const serverId = useServerStore((s) => s.current?.id ?? null);
+  // "To answer" (#triage:#654): a Filter choice with a list of its own, where to_answer_list is on.
+  const { activeFilter, showing: showingToAnswer, count: shownToAnswerCount, choose: chooseToAnswer, ...toAnswer } = useToAnswerFilter(serverId, activityFilterOf(filter, scope));
   const snapshotList = isUnreadInboxFilter(filter)
     ? JSON.stringify([serverId, filter, scope, channelFilterId, sortDirection, inboxSearchQuery])
     : null;
@@ -295,19 +301,13 @@ export function ThreadsInbox() {
     }
   }, [shownInOrder, setSavedScrollTop]);
 
-  const { activateTimerRef, handleOpen, navigateToChat, openObjectRow } = useThreadsInboxOpen({
-    contentSlot,
-    loaded,
-    markRead,
-    nav,
-    openContentSlot,
-    openTaskConversation,
-    openThread,
-    visibleItems,
+  const { activateTimerRef, handleOpen, navigateToChat, openObjectRow, tryActivateInNewWindow } = useThreadsInboxOpen({
+    contentSlot, formatMessage, loaded, markRead, nav, openContentSlot, openTaskConversation, openThread, visibleItems,
   });
   useActivityVisitSurface();
 
   const handleActivate = useCallback((event: React.MouseEvent | ReactKeyboardEvent, item: InboxItem) => {
+    if (tryActivateInNewWindow(event, item)) return;
     const activationDetail = "detail" in event ? event.detail : 1;
     if (item.kind === "object") {
       // Opened by the double click's first click: its second opens nothing again.
@@ -330,7 +330,8 @@ export function ThreadsInbox() {
         activateTimerRef.current = null;
       }
       trackActivityItemOpen(item.kind);
-      if (item.unreadCount > 0 || isScopeMarkedUnread(inboxItemChannelId(item))) void markRead(item);
+      if (item.unreadCount > 0 || isScopeMarkedUnread(inboxItemChannelId(item))) void readActivityRowOnOpen(item, () => markRead(item));
+      else noteActivityRowOpened(item);
       navigateToChat(item);
       return;
     }
@@ -339,7 +340,7 @@ export function ThreadsInbox() {
       activateTimerRef.current = null;
       handleOpen(item);
     }, 220);
-  }, [activateTimerRef, handleOpen, markRead, navigateToChat, openObjectRow]);
+  }, [activateTimerRef, handleOpen, markRead, navigateToChat, openObjectRow, tryActivateInNewWindow]);
 
   const openCtxMenu = useCallback((e: React.MouseEvent, item: InboxItem) => {
     e.preventDefault();
@@ -476,11 +477,11 @@ export function ThreadsInbox() {
     // Scrolling the list closes the open row.
     if (openSwipeKey !== null) setOpenSwipeKey(null);
     isNearTopRef.current = target.scrollTop < 50;
-    setSavedScrollTop(target.scrollTop);
+    if (!showingToAnswer) setSavedScrollTop(target.scrollTop);
     if (isNearTopRef.current) setNewUpdateCount(0);
     pagesWithoutScrollRef.current = 0;
-    if (nearLoadedEnd(target) && hasMore && !loadingMore) void loadInbox();
-  }, [hasMore, loadInbox, loadingMore, openSwipeKey, setSavedScrollTop]);
+    if (nearLoadedEnd(target) && hasMore && !loadingMore && !showingToAnswer) void loadInbox();
+  }, [hasMore, loadInbox, loadingMore, openSwipeKey, setSavedScrollTop, showingToAnswer]);
 
   const contextMenuBackdrop = ctxMenu ? (
     <DismissBackdrop onDismiss={dismissCtxMenu} trapContextMenu />
@@ -491,25 +492,22 @@ export function ThreadsInbox() {
   ) : null;
 
   // Counts are numbers, so Space Mono, like Tasks' count. Both numbers use
-  // the one <mono> tag, so each chunk gets its own key.
+  // the one <mono> tag, so each chunk gets its own key. Under To answer: the cards waiting.
   let monoChunk = 0;
-  const headerSubtitle = formatMessage({ id: "thread.header.subtitle" }, {
-    activeCount: shownTotalCount,
-    unreadCount: shownTotalUnreadCount,
-    mono: (chunks: ReactNode[]) => <span key={`mono-${monoChunk++}`} className="font-mono">{chunks}</span>,
-  });
+  const mono = (chunks: ReactNode[]) => <span key={`mono-${monoChunk++}`} className="font-mono">{chunks}</span>;
+  const headerSubtitle = showingToAnswer ? formatMessage({ id: "thread.toAnswer.subtitle" }, { count: shownToAnswerCount, mono }) : formatMessage({ id: "thread.header.subtitle" }, { activeCount: shownTotalCount, unreadCount: shownTotalUnreadCount, mono });
 
   // Task #172 (stdrc, Option A): one Filter button opens the four lists; the
   // one shown, when it isn't All, is a chip beside it whose × goes back to
   // All. The choice is kept per server (store/activityFilterPreference) and
   // the inbox store restores it when the server becomes current.
-  const activeFilter = activityFilterOf(filter, scope);
   const filterTriggerRef = useRef<HTMLButtonElement>(null);
   const chooseFilter = useCallback((choice: ActivityFilterChoice) => {
     writeActivityFilterChoice(serverId, choice);
+    chooseToAnswer(choice);
     const next = inboxStateForActivityFilter(choice);
     setFilter(next.filter, next.scope);
-  }, [serverId, setFilter]);
+  }, [chooseToAnswer, serverId, setFilter]);
   const handleFilterChange = useCallback((value: unknown) => {
     chooseFilter(parseActivityFilterChoice(value));
   }, [chooseFilter]);
@@ -521,59 +519,29 @@ export function ThreadsInbox() {
   const toolbar = (
     <div
       data-testid="inbox-toolbar"
-      // Match ConversationPanelTabs: 32px tabs, 8px above/below, and its 1px seam;
-      // with a mouse on a desktop a 44px header row, its seam included, as
-      // raft-ui's tab row and the Tasks toolbar (stdrc, 2026-11-04).
+      // The toolbar over a list (raft-ui `list-toolbar`, shared with the apps):
+      // 49px with its seam on a phone and a touch screen, a 44px header row
+      // with a mouse on a desktop, as raft-ui's tab row and the Tasks toolbar.
       // Its sides are the list column's margin, 20px at every width: the
       // Filter button, the title above and the rows' leading content start
       // on one line (raft-design patterns/lists.md, One edge).
       // At least 16px between the filter chip and Mark all read: the chip's
       // × tap area reaches 10px past its end (raft-ui 0.73 FilterChip).
-      className={`@container flex h-[calc(--spacing(12)+1px)] md:pointer-fine:h-(--header-height) shrink-0 items-center justify-between gap-4 border-b border-line-seam bg-layer-canvas px-(--column-margin) ${isPhoneTabRoot ? "sticky top-0 z-chrome" : ""}`}
+      className={`@container flex h-list-toolbar shrink-0 items-center justify-between gap-4 border-b border-line-seam bg-layer-canvas px-(--column-margin) ${isPhoneTabRoot ? "sticky top-0 z-chrome" : ""}`}
     >
       <div className="flex min-w-0 items-center gap-2">
-        <DropdownMenu>
-          <DropdownMenuTrigger
-            ref={filterTriggerRef}
-            data-testid="inbox-filter-button"
-            // Open, the outlined trigger takes its hover fill, like any
-            // button whose popup is open (mockup s1-option-a).
-            className="data-popup-open:bg-fill-medium"
-            render={<PickerTriggerButton type="button" />}
-          >
-            <ListFilter aria-hidden data-icon="inline-start" />
-            {formatMessage({ id: "thread.filter.button" })}
-            <span data-picker-trigger-indicator="" aria-hidden="true">
-              <ChevronDown />
-            </span>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent aria-label={formatMessage({ id: "thread.filter.ariaLabel" })} data-testid="inbox-filter-menu">
-            <DropdownMenuRadioGroup value={activeFilter} onValueChange={handleFilterChange}>
-              {ACTIVITY_FILTER_MENU.map(({ choice, separated }) => {
-                const Icon = ACTIVITY_FILTER_ICON[choice];
-                return (
-                  <Fragment key={choice}>
-                    {separated && <DropdownMenuSeparator />}
-                    <DropdownMenuRadioItem value={choice} data-testid={`inbox-filter-${choice}`}>
-                      <Icon aria-hidden />
-                      <DropdownMenuItemLabel>{formatMessage({ id: ACTIVITY_FILTER_LABEL_ID[choice] })}</DropdownMenuItemLabel>
-                    </DropdownMenuRadioItem>
-                  </Fragment>
-                );
-              })}
-            </DropdownMenuRadioGroup>
-          </DropdownMenuContent>
-        </DropdownMenu>
+        <ActivityFilterDropdown activeFilter={activeFilter} onChange={handleFilterChange} toAnswerOn={toAnswer.on} toAnswerCount={shownToAnswerCount} triggerRef={filterTriggerRef} />
         {activeFilter !== "all" && (
           <ActiveFilterChip
             choice={activeFilter}
             label={formatMessage({ id: ACTIVITY_FILTER_LABEL_ID[activeFilter] })}
+            count={activeFilter === "toAnswer" && shownToAnswerCount > 0 ? shownToAnswerCount : undefined}
             clearLabel={formatMessage({ id: "thread.filter.clear" })}
             onClear={clearFilter}
           />
         )}
       </div>
-      {showMarkAllRead && (
+      {showMarkAllRead && !showingToAnswer && (
         <Tooltip content={formatMessage({ id: "thread.markAllRead.title" })}>
           <Button
             onClick={handleMarkAllRead}
@@ -603,11 +571,11 @@ export function ThreadsInbox() {
   // end and wait (task #5).
   useEffect(() => {
     const container = scrollRef.current;
-    if (!container || firstLoad || !hasMore || loadingMore) return;
+    if (!container || firstLoad || !hasMore || loadingMore || showingToAnswer) return;
     if (pagesWithoutScrollRef.current >= MAX_PAGES_WITHOUT_SCROLL || !nearLoadedEnd(container)) return;
     pagesWithoutScrollRef.current += 1;
     void loadInbox();
-  }, [firstLoad, hasMore, listedItems.length, loadInbox, loadingMore]);
+  }, [firstLoad, hasMore, listedItems.length, loadInbox, loadingMore, showingToAnswer]);
   // Nothing to keep and the load failed: the failed state, never the empty
   // one (Raft DS › Feedback, "Empty, loading and failed"; task #164).
   const showLoadFailed = !firstLoad && loadFailed && listedItems.length === 0;
@@ -666,7 +634,7 @@ export function ThreadsInbox() {
             data-testid="inbox-scroll"
             // The scroller stays when the rows arrive, so it carries the busy
             // state; the skeleton list goes away (raft-ui InboxItem, Loading).
-            aria-busy={firstLoad || undefined}
+            aria-busy={(showingToAnswer ? toAnswer.list.status === "loading" : firstLoad) || undefined}
             className="flex-1 bg-layer-canvas"
             contentClassName={`flex min-h-full flex-col *:shrink-0 safe-bottom ${isPhoneTabRoot ? "pb-1" : "py-1"}`}
             railInset={isPhoneTabRoot ? PHONE_ACTIVITY_RAIL_INSET : ACTIVITY_RAIL_INSET}
@@ -675,7 +643,7 @@ export function ThreadsInbox() {
             {/* Phone tab root: the filter row is the scroller's first child
                 and pins under the bar, like Tasks' (TasksPanel). */}
             {isPhoneTabRoot && toolbar}
-            {newUpdateCount > 0 && (
+            {newUpdateCount > 0 && !showingToAnswer && (
               <Button
                 onClick={scrollToTop}
                 size="md"
@@ -692,15 +660,16 @@ export function ThreadsInbox() {
                 {formatMessage({ id: "thread.newUpdates" }, { count: newUpdateCount })}
               </Button>
             )}
-            {firstLoad ? (
+            {showingToAnswer ? <ToAnswerList {...toAnswer.list} phone={isPhoneTabRoot} /> : firstLoad ? (
               <ActivityInboxSkeleton phone={isPhoneTabRoot} />
             ) : showLoadFailed ? (
               <div className="px-(--column-margin) py-3">
                 <Banner status="warning" role="alert" data-testid="inbox-load-failed">
                   <TriangleAlert aria-hidden />
-                  <BannerDescription>
+                  {/* What failed is a status (the title); Retry is the way out. */}
+                  <BannerTitle>
                     {formatMessage({ id: inboxUnconfigured ? "thread.unavailableNotice" : "thread.loadFailed" })}
-                  </BannerDescription>
+                  </BannerTitle>
                   <BannerAction>
                     <Button
                       type="button"
@@ -723,6 +692,8 @@ export function ThreadsInbox() {
                   ? formatMessage({ id: "thread.empty.pinnedTitle" })
                   : scope === "saved"
                   ? formatMessage({ id: "thread.empty.savedTitle" })
+                  : scope === "tasks"
+                  ? formatMessage({ id: "thread.empty.tasksTitle" })
                   : scope === "artifacts"
                   ? formatMessage({ id: "thread.empty.artifactsTitle" })
                   : filter === "mentions"
@@ -730,17 +701,19 @@ export function ThreadsInbox() {
                   : activityReadFilter(filter) === "unread"
                     ? formatMessage({ id: "thread.empty.unreadTitle" })
                     : formatMessage({ id: "thread.empty.defaultTitle" })}
-                description={scope === "pinned"
-                  ? formatMessage({ id: "thread.empty.pinnedDescription" })
+                // Why it's empty and what fills it: kept after #250 because it tells people what's happening
+                // (xxchan, Kirby): how the list gets filled, the way out of an empty one.
+                description={helperText(formatMessage({ id: scope === "pinned"
+                  ? "thread.empty.pinnedDescription"
                   : scope === "saved"
-                  ? formatMessage({ id: "thread.empty.savedDescription" })
-                  // Why it's empty and what fills it: back after #250 because it tells people what's happening
-                  // (xxchan, Kirby), as Pinned's and Saved's lines do.
+                  ? "thread.empty.savedDescription"
+                  : scope === "tasks"
+                  ? "thread.empty.tasksDescription"
                   : scope === "artifacts"
-                  ? formatMessage({ id: "thread.empty.artifactsDescription" })
+                  ? "thread.empty.artifactsDescription"
                   : filter === "mentions"
-                  ? formatMessage({ id: "thread.empty.mentionsDescription" })
-                  : formatMessage({ id: "thread.empty.defaultDescription" })}
+                  ? "thread.empty.mentionsDescription"
+                  : "thread.empty.defaultDescription" }), { why: "recovery", about: "activity list" })}
               />
             ) : (
               // A list of cells: 2px between rows, 8px at its ends with the
@@ -778,7 +751,7 @@ export function ThreadsInbox() {
                       return item.kind === "object" ? (
                         <ObjectInboxRow key={key} item={item} swipe={phoneTouch ? (key === liveOpenSwipeKey ? openRowSwipe : closedRowSwipe) : undefined} {...rowProps} />
                       ) : (
-                        <InboxRow key={key} item={item} searchQuery={inboxSearchQuery} taskV2={taskV2} swipe={phoneTouch ? (key === liveOpenSwipeKey ? openRowSwipe : closedRowSwipe) : undefined} {...rowProps} />
+                        <InboxRow key={key} item={item} searchQuery={inboxSearchQuery} swipe={phoneTouch ? (key === liveOpenSwipeKey ? openRowSwipe : closedRowSwipe) : undefined} {...rowProps} />
                       );
                     })}
                   </InboxItemListGroup>

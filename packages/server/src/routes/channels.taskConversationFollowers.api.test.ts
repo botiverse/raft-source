@@ -1,6 +1,5 @@
 import { fixturePasswordHash, tokenForHuman } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 /**
  * Task v2: a task conversation's Agent followers are managed exactly as a
  * thread's (GET /channels/threads/followers, DELETE .../followers/agents/:id,
@@ -66,7 +65,6 @@ async function fixture(slug: string, createdBy: "creator" | "agent" = "creator")
   // As in the thread test, the follower Agent is not a channel member unless
   // it creates the task, so its delivery is decided by the follow alone.
   if (createdBy === "agent") await addAgent(channel.id, agent.id);
-  await enableTaskV2ConversationsForServer(server.id);
 
   const created = createdBy === "agent"
     ? await createTasks(channel.id, "agent", agent.id, [{ title: "agent-made task" }], { initiatingServerId: server.id })

@@ -3,7 +3,6 @@ import { randomUUID } from "node:crypto";
 import type Stripe from "stripe";
 import { eq } from "drizzle-orm";
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import { seedPrepaidPurchase } from "../test/prepaidProFixture";
 import { getDb } from "../db/index";
 import { isInTransaction } from "../db/ambientTransaction";
@@ -35,7 +34,6 @@ afterEach(async () => {
   __resetStripeForTests();
   __resetPrepaidPriceCacheForTests();
   __resetPrepaidSweepFailuresForTests();
-  await closeTestDatabase();
 });
 
 const DAY = 24 * 60 * 60 * 1000;

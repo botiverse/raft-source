@@ -5,6 +5,7 @@ import { AppThemeProvider } from "./theme/AppThemeProvider";
 import { LocaleProvider } from "./i18n/LocaleProvider";
 import { IntlProviderWrapper } from "./i18n/IntlProviderWrapper";
 import LocalizedToastProvider from "./components/LocalizedToastProvider";
+import { DesktopDownloadToasts } from "./components/DesktopDownloadToasts";
 
 /**
  * The application's root provider composition — the ONE place that defines
@@ -43,6 +44,8 @@ export function AppProviders({ children, router: Router = BrowserRouter, insideR
           <LocaleProvider>
             <IntlProviderWrapper>
               <LocalizedToastProvider>
+                {/* Raft Desktop's in-app downloads say here when one ends (nothing in a browser). */}
+                <DesktopDownloadToasts />
                 {children}
               </LocalizedToastProvider>
             </IntlProviderWrapper>

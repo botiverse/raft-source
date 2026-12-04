@@ -1,6 +1,5 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { alias, type AnyPgColumn } from "drizzle-orm/pg-core";
-import { JOINT_CHANNEL_OVER_LIMIT_GRACE_MS } from "@botiverse/raft-shared";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { channels, jointChannels, jointChannelServers, messages } from "../db/schema";
 
@@ -12,23 +11,6 @@ import { channels, jointChannels, jointChannelServers, messages } from "../db/sc
 // are sub-records too: a joint task conversation's canonical row (type
 // 'task') names its canonical parent channel on the row (parent_channel_id),
 // where a thread's is its parent message's channel.
-
-export type JointLimitState = {
-  parentJointId: string;
-  overLimitSince: Date | null;
-  graceEndsAt: Date | null;
-  readOnly: boolean;
-};
-
-export function jointGraceEndsAt(overLimitSince: Date | null): Date | null {
-  return overLimitSince ? new Date(overLimitSince.getTime() + JOINT_CHANNEL_OVER_LIMIT_GRACE_MS) : null;
-}
-
-/** Read-only is computed from the stored start, never flipped by a timer (§18.11 item 7). */
-export function isJointReadOnlyAt(overLimitSince: Date | null, now: Date): boolean {
-  const graceEndsAt = jointGraceEndsAt(overLimitSince);
-  return graceEndsAt !== null && now.getTime() >= graceEndsAt.getTime();
-}
 
 /** A joint record of a sub-conversation (thread or task v2 conversation), never a top-level joint. */
 export function isSubRecordType(type: string): boolean {
@@ -163,84 +145,4 @@ export async function resolveGatingParentJointId(
     console.warn(`[JointLimit] No parent joint for joint ${jointChannelId} (channel ${channelId}, server ${serverId}); treating as not limited`);
   }
   return parentJointId;
-}
-
-export async function getJointLimitState(
-  executor: DatabaseExecutor,
-  parentJointId: string,
-  now: Date,
-): Promise<JointLimitState> {
-  const [row] = await executor
-    .select({ overLimitSince: jointChannels.overLimitSince })
-    .from(jointChannels)
-    .where(eq(jointChannels.id, parentJointId))
-    .limit(1);
-  const overLimitSince = row?.overLimitSince ?? null;
-  return {
-    parentJointId,
-    overLimitSince,
-    graceEndsAt: jointGraceEndsAt(overLimitSince),
-    readOnly: isJointReadOnlyAt(overLimitSince, now),
-  };
-}
-
-/**
- * Batch form of resolveParentJointId + getJointLimitState for list endpoints
- * (sidebar, channel lists): one statement for any number of joints instead of
- * two per joint. Keyed by the given joint id; joints with no resolvable parent
- * map to null, as resolveParentJointId does.
- */
-export async function getJointLimitStatesForJoints(
-  executor: DatabaseExecutor,
-  jointChannelIds: readonly string[],
-  now: Date,
-): Promise<Map<string, JointLimitState | null>> {
-  const states = new Map<string, JointLimitState | null>();
-  const ids = [...new Set(jointChannelIds)];
-  if (ids.length === 0) return states;
-  const parentMessage = alias(messages, "joint_limit_parent_message");
-  const parentJoint = alias(jointChannels, "joint_limit_parent_joint");
-  const rows = await executor
-    .selectDistinctOn([jointChannels.id], {
-      id: jointChannels.id,
-      canonicalType: channels.type,
-      overLimitSince: jointChannels.overLimitSince,
-      parentJointId: parentJoint.id,
-      parentOverLimitSince: parentJoint.overLimitSince,
-    })
-    .from(jointChannels)
-    .innerJoin(channels, eq(channels.id, jointChannels.canonicalChannelId))
-    .leftJoin(parentMessage, eq(parentMessage.id, channels.parentMessageId))
-    .leftJoin(parentJoint, subRecordParentJointCondition(parentJoint, parentMessage))
-    .where(inArray(jointChannels.id, ids))
-    .orderBy(jointChannels.id);
-  for (const row of rows) {
-    const isThread = isSubRecordType(row.canonicalType);
-    const parentJointId = isThread ? row.parentJointId : row.id;
-    if (!parentJointId) {
-      states.set(row.id, null);
-      continue;
-    }
-    const overLimitSince = (isThread ? row.parentOverLimitSince : row.overLimitSince) ?? null;
-    states.set(row.id, {
-      parentJointId,
-      overLimitSince,
-      graceEndsAt: jointGraceEndsAt(overLimitSince),
-      readOnly: isJointReadOnlyAt(overLimitSince, now),
-    });
-  }
-  for (const id of ids) if (!states.has(id)) states.set(id, null);
-  return states;
-}
-
-/** One stored-field read for the posting gate (§18.11 item 6). */
-export async function isChannelReadOnlyByJointLimit(
-  channelId: string,
-  serverId: string,
-  now: Date = new Date(),
-  executor: DatabaseExecutor = getDb(),
-): Promise<boolean> {
-  const parentJointId = await resolveGatingParentJointId(executor, channelId, serverId);
-  if (!parentJointId) return false;
-  return (await getJointLimitState(executor, parentJointId, now)).readOnly;
 }

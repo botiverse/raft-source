@@ -1,5 +1,7 @@
 import {
   type CredentialHoldActivityDiagnostic,
+  type AgentWaitNoticeDiagnostic,
+  type DeliveryHoldActivityDiagnostic,
   type DeliveryConsumptionActivityDiagnostic,
   type AgentActivityDetailKind,
   type AgentActivityKind,
@@ -30,6 +32,12 @@ export type DaemonActivityInput = {
   toolStuck?: ToolStuckActivityDiagnostic;
   /** Reconciler step 4b: only on the idle frame that shows the credential-invalid held notice. */
   credentialHold?: CredentialHoldActivityDiagnostic;
+  /** The agent's delivery hold, on every frame while it lasts (DAEMON_CAPABILITY_DELIVERY_HOLD_V1). */
+  deliveryHold?: DeliveryHoldActivityDiagnostic;
+  /** #proj-runtime:#108: a long wait the owner is told about, on every frame while it lasts. */
+  waitNotice?: AgentWaitNoticeDiagnostic;
+  /** The session's reported live service tier (e.g. `default`, `priority`, `fast`). */
+  serviceTier?: string;
 };
 
 export type DaemonActivityDrop = {
@@ -142,6 +150,9 @@ export function buildDaemonActivityMessage(input: DaemonActivityInput): DaemonAc
       ...(input.deliveryConsumption ? { deliveryConsumption: input.deliveryConsumption } : {}),
       ...(input.toolStuck ? { toolStuck: input.toolStuck } : {}),
       ...(input.credentialHold ? { credentialHold: input.credentialHold } : {}),
+      ...(input.deliveryHold ? { deliveryHold: input.deliveryHold } : {}),
+      ...(input.waitNotice ? { waitNotice: input.waitNotice } : {}),
+      ...(input.serviceTier ? { serviceTier: input.serviceTier } : {}),
     },
   };
 }

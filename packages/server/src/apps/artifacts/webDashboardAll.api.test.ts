@@ -36,6 +36,7 @@ import {
   ARTIFACT_DASHBOARD_AUTHORS_MAX,
   ARTIFACT_DASHBOARD_CONVERSATIONS_LIMIT,
   WEB_SEARCH_QUERY_MAX_CHARS,
+  agentLoungeSlug,
   artifactWebPaths,
   asArtifactId,
   asObjectFileId,
@@ -50,7 +51,7 @@ import {
   type ServerId,
 } from "@botiverse/raft-shared";
 import { getDb } from "../../db/index";
-import { agents, channels } from "../../db/schema";
+import { agentLounges, agents, channels } from "../../db/schema";
 import { accessTokenForTest } from "../../test/integration/credentials";
 import { createAgent } from "../../services/agentService";
 import { AGENT_API_KEY_HMAC_SECRET_ENV } from "../../services/agentCredentialService";
@@ -226,6 +227,7 @@ test("every Artifact the reader can see, newest update first, each card core's s
   assert.equal(byId.get(items.readerDm.id).home.conversation.type, "dm");
   assert.equal(byId.get(items.newer.id).version, 1);
   assert.equal(byId.get(items.newer.id).commentCount, 0);
+  assert.equal(byId.get(items.newer.id).following, false);
 
   // Each card is exactly the summary core answers for the same reader (the viewer's card), but the summaries' own `unseen`.
   const summaries = await call(app, "POST", objectWebPaths.summaries(), world.who.reader, { kind: "artifact", refs: res.body.rows.map((row: { card: { id: string } }) => ({ id: row.card.id })) });
@@ -445,13 +447,13 @@ const author = {
   agent: (id: string): ArtifactDashboardAuthor => `agent:${id}`,
 };
 
-test("`author` on the All tab: me, my agents (my assistant and the agents I made that are no one's assistant), a person, an agent, several as any of them; only what the reader sees", async ({ app, seed }) => {
+test("`author` on the All tab: me, my agents (my personal assistant only, never a plain agent I created or someone else's assistant), a person, an agent, several as any of them; only what the reader sees", async ({ app, seed }) => {
   const world = await seedAuthors(seed);
   const { items, authored, crew } = world;
   const reader = world.who.reader;
   assert.deepEqual(idsOf(await all(app, reader, { author: ["me"] })), [items.newer.id]);
-  // Not the owner's assistant the reader made, nor its deleted one; never #secret's.
-  assert.deepEqual(idsOf(await all(app, reader, { author: ["my-agents"] })), [authored.byAssistant.id, authored.byMine.id]);
+  // Only the reader's personal assistant: neither a plain agent the reader made (`mine`), nor the owner's assistant, nor its deleted one.
+  assert.deepEqual(idsOf(await all(app, reader, { author: ["my-agents"] })), [authored.byAssistant.id]);
   // The owner's: its assistant only (it made the reader's assistant, which is the reader's now).
   assert.deepEqual(idsOf(await all(app, world.who.owner, { author: ["my-agents"] })), [authored.byOwnersAssistant.id]);
   // Someone else's, as the reader sees them: never #secret's.
@@ -464,7 +466,7 @@ test("`author` on the All tab: me, my agents (my assistant and the agents I made
   assert.deepEqual(idsOf(await all(app, reader, { author: [author.agent(crew.mine.id.toUpperCase())] })), [authored.byMine.id]);
   // Several: any of them, each Artifact once.
   assert.deepEqual(idsOf(await all(app, reader, { author: ["me", author.agent(world.agent.id)] })), [items.readerDm.id, items.newer.id]);
-  assert.deepEqual(idsOf(await all(app, reader, { author: ["me", "my-agents", author.user(world.reader.id)] })), [authored.byAssistant.id, authored.byMine.id, items.newer.id]);
+  assert.deepEqual(idsOf(await all(app, reader, { author: ["me", "my-agents", author.user(world.reader.id)] })), [authored.byAssistant.id, items.newer.id]);
   // No one, and my agents when I have none: nothing.
   assert.deepEqual(idsOf(await all(app, reader, { author: [author.user(randomUUID())] })), []);
   assert.deepEqual(idsOf(await all(app, world.who.outsider, { author: ["my-agents"] })), []);
@@ -505,7 +507,7 @@ test("`author` on the sections, the first pages and the next one alike: only the
   };
   const each = (ids: readonly string[]) => sections.map(() => sorted(ids));
   assert.deepEqual(await listed(), each([items.newer.id, items.older.id, items.readerDm.id, authored.byMine.id, authored.byAssistant.id, authored.byOwnersAssistant.id]), "never #secret's");
-  assert.deepEqual(await listed({ author: ["my-agents"] }), each([authored.byMine.id, authored.byAssistant.id]));
+  assert.deepEqual(await listed({ author: ["my-agents"] }), each([authored.byAssistant.id]));
   assert.deepEqual(await listed({ author: ["me"] }), each([items.newer.id]));
   assert.deepEqual(await listed({ author: [author.user(world.owner.id), author.agent(world.agent.id)] }), each([items.older.id, items.readerDm.id]));
   assert.deepEqual(await listed({ author: [author.agent(world.crew.mine.id)] }), each([authored.byMine.id]), "not #secret's by the same agent");
@@ -514,7 +516,7 @@ test("`author` on the sections, the first pages and the next one alike: only the
   for (const section of sections) {
     const res = await call(app, "GET", artifactWebPaths.dashboardSection(section, { author: ["my-agents"] }), world.who.reader);
     assert.equal(res.status, 200, JSON.stringify(res.body));
-    assert.deepEqual(sorted(rowIdsOf(res.body)), sorted([authored.byMine.id, authored.byAssistant.id]), section);
+    assert.deepEqual(sorted(rowIdsOf(res.body)), sorted([authored.byAssistant.id]), section);
   }
 });
 
@@ -628,6 +630,7 @@ test("onBehalfOf: a personal assistant author names whose it is, inside its serv
   assert.equal(inside.author.id, crew.assistant.id);
   const outside = await summaryFor(world.who.peerOwner);
   assert.equal(outside.fromAnotherServer, true);
+  assert.equal("following" in outside, false, "outsider cards carry no following state");
   assert.deepEqual(Object.keys(outside.author).sort(), ["avatarUrl", "displayName", "name", "type"]);
   assert.ok(!JSON.stringify(outside).includes(world.reader.id), "no one of that server by id");
 });
@@ -973,14 +976,14 @@ test("`sort=opened` pages by keyset across the never-opened: a page ending on th
   assert.equal(fieldOf(first, "openedAt").get(x!.id), "2026-02-01T00:00:00.123Z");
 });
 
-test("`relevant=1`: every Artifact the reader is involved with, read or not (made, follows, mentioned on), what has news first, waiting first, then the rest by update, whatever `sort` says; never what the reader can't see, a stopped follow, a deleted or own mention, or the unrelated; every row's `news`, the same with the filter off", async ({ app, seed }) => {
+test("`relevant=1`: every Artifact the reader follows or has an unread mention on, what has news first, waiting first, then the rest by update, whatever `sort` says; unfollowed items leave once read; every row's `news` and `card.following`, the same with the filter off", async ({ app, seed }) => {
   const world = await seedWorld(seed);
   const { items } = world;
   await seedNews(world);
   const me: Actor = { type: "user", id: world.reader.id };
   const owner: Actor = { type: "user", id: world.owner.id };
   const ownerDm = await findOrCreateDM(world.server.id, world.owner.id, world.agent.id);
-  // Visible to the reader, and nothing of theirs: no author, a follow stopped, a mention deleted, a mention of someone else, its own mention.
+  // Visible to the reader, and nothing of theirs: no follow, a follow stopped, a mention deleted, a mention of someone else, its own mention.
   const unrelated = await artifact({ serverId: world.serverId, title: "Unrelated", author: owner, serverHome: true, updatedAt: at(30) });
   await followedBy(unrelated, owner);
   await noteOn(unrelated, owner, [owner]);
@@ -989,20 +992,25 @@ test("`relevant=1`: every Artifact the reader is involved with, read or not (mad
   const unmentioned = await artifact({ serverId: world.serverId, title: "Unmentioned", author: owner, serverHome: true, updatedAt: at(32) });
   await noteOn(unmentioned, owner, [me], { deleted: true });
   await noteOn(unmentioned, me, [me]);
-  // The reader's own, in a DM it isn't in: still not listed.
-  await artifact({ serverId: world.serverId, title: "Mine, out of sight", author: me, homeChannelId: ownerDm!.id, updatedAt: at(33) });
+  // Followed by the reader, in a DM it isn't in: still not listed.
+  const hidden = await artifact({ serverId: world.serverId, title: "Mine, out of sight", author: me, homeChannelId: ownerDm!.id, updatedAt: at(33) });
+  await followedBy(hidden, me);
 
   const on = await all(app, world.who.reader, { relevant: true });
-  // News first: waiting (`serverWide`, `older`), then `open`'s new comments; then read or nothing new, by update:
-  // `readerDm` (mentioned, read; its follow stopped), `newer` (the reader's own, followed, read). Each by update (a comment moves it).
-  assert.deepEqual(idsOf(on), [...await byUpdate([items.serverWide, items.older]), items.open.id, ...await byUpdate([items.readerDm, items.newer])]);
-  assert.deepEqual(on.body.counts, { total: 8, filtered: 5, relevant: 3 });
+  // News first: waiting (`serverWide`, `older`), then `open`'s new comments; then followed with nothing new (`newer`).
+  // `readerDm` had its mention read and its follow stopped, so it is out of `relevant=1`.
+  assert.deepEqual(idsOf(on), [...await byUpdate([items.serverWide, items.older]), items.open.id, items.newer.id]);
+  assert.deepEqual(on.body.counts, { total: 8, filtered: 4, relevant: 3 });
+  const followingById = new Map<string, boolean>(on.body.rows.map((row: { card: { id: string; following?: boolean } }) => [row.card.id, row.card.following!]));
+  assert.equal(followingById.get(items.serverWide.id), true);
+  assert.equal(followingById.get(items.open.id), true);
+  assert.equal(followingById.get(items.newer.id), true);
+  assert.equal(followingById.get(items.older.id), false, "unread mention without a follow");
   const news = fieldOf(on, "news");
   // Never opened, so the version is new too (the `following` rule); one row, though it is in both.
   assert.deepEqual(news.get(items.serverWide.id), { mentions: 1, versions: 1, comments: 1 });
   assert.deepEqual(news.get(items.older.id), { mentions: 2, versions: 0, comments: 0 });
   assert.deepEqual(news.get(items.open.id), { mentions: 0, versions: 0, comments: 2 });
-  assert.deepEqual(news.get(items.readerDm.id), noNews);
   assert.deepEqual(news.get(items.newer.id), noNews);
 
   // The filter's order is its own: `sort` and `dir` are checked, and order nothing.
@@ -1018,23 +1026,23 @@ test("`relevant=1`: every Artifact the reader is involved with, read or not (mad
 
   // Off: everything, the same news on the same cards, nothing on the rest (`readerDm` has new comments, but the reader doesn't follow it).
   const off = await all(app, world.who.reader, { sort: "opened" });
-  assert.deepEqual(sorted(idsOf(off)), sorted([...idsOf(on), unrelated.id, stopped.id, unmentioned.id]));
+  assert.deepEqual(sorted(idsOf(off)), sorted([...idsOf(on), items.readerDm.id, unrelated.id, stopped.id, unmentioned.id]));
   assert.deepEqual(off.body.counts, { total: 8, filtered: 8, relevant: 3 });
   const offNews = fieldOf(off, "news");
   for (const id of idsOf(on)) assert.deepEqual(offNews.get(id), news.get(id), id);
+  assert.equal(off.body.rows.find((row: { card: { id: string } }) => row.card.id === items.readerDm.id).card.following, false);
 
-  // Opening clears the news, not the involvement: `older` stays, among the read, and leaves N.
+  // Opening an unfollowed Artifact clears its unread mention, so it leaves `relevant=1`; followed ones stay once read.
   await openedBy(items.older, me, at(400));
   const after = await all(app, world.who.reader, { relevant: true });
-  assert.deepEqual(idsOf(after), [items.serverWide.id, items.open.id, ...await byUpdate([items.readerDm, items.newer, items.older])]);
-  assert.deepEqual(after.body.counts, { total: 8, filtered: 5, relevant: 2 });
-  assert.deepEqual(fieldOf(after, "news").get(items.older.id), noNews);
+  assert.deepEqual(idsOf(after), [items.serverWide.id, items.open.id, items.newer.id]);
+  assert.deepEqual(after.body.counts, { total: 8, filtered: 3, relevant: 2 });
 
-  // Read everything: the list is the same Artifacts, by update alone, and N is 0.
+  // Read the followed ones: they stay in `relevant=1`, by update alone, and N is 0.
   for (const item of [items.serverWide, items.open]) await openedBy(item, me, at(500));
   const read = await all(app, world.who.reader, { relevant: true });
-  assert.deepEqual(idsOf(read), await byUpdate([items.readerDm, items.open, items.serverWide, items.newer, items.older]));
-  assert.deepEqual(read.body.counts, { total: 8, filtered: 5, relevant: 0 });
+  assert.deepEqual(idsOf(read), await byUpdate([items.open, items.serverWide, items.newer]));
+  assert.deepEqual(read.body.counts, { total: 8, filtered: 3, relevant: 0 });
 
   // Involved with nothing: an empty list (the page's empty state), the counts still saying what there is.
   const quiet = await all(app, world.who.outsider, { relevant: true });
@@ -1042,52 +1050,165 @@ test("`relevant=1`: every Artifact the reader is involved with, read or not (mad
   assert.deepEqual(quiet.body.counts, { total: 5, filtered: 0, relevant: 0 });
 });
 
-test("`relevant=1` each way in: made it (published v1, or only v2, or by an agent the reader created), follows it (read), mentioned on it (read); never by someone else's agent, a deleted agent, or where the reader can't see; leaving the channel takes out what it made and followed there", async ({ app, seed }) => {
+test("`relevant=1` auto-follow and unfollow (#386): v1 push (assistant owner, DM peer, thread initiator) and @mention auto-follow; plain agent creator does not; unfollowing drops items from `relevant=1` and sticks across later @mentions", async ({ app, seed }) => {
   const world = await seedWorld(seed);
   const me: Actor = { type: "user", id: world.reader.id };
   const owner: Actor = { type: "user", id: world.owner.id };
-  const outsider: Actor = { type: "user", id: world.outsider.id };
-  const viaAuthor = await artifact({ serverId: world.serverId, title: "Made by me", author: me, serverHome: true, updatedAt: at(50) });
-  const viaFollow = await artifact({ serverId: world.serverId, title: "Followed", author: owner, homeChannelId: world.team.id, updatedAt: at(51) });
-  await followedBy(viaFollow, me);
-  await openedBy(viaFollow, me, at(60));
-  const viaMention = await artifact({ serverId: world.serverId, title: "Mentioned", author: owner, homeChannelId: world.team.id, updatedAt: at(52) });
-  await noteOn(viaMention, outsider, [me]);
-  await openedBy(viaMention, me, at(61));
-  // The owner made it; the reader published only v2 (and follows nothing, is mentioned nowhere).
-  const viaV2 = await artifact({ serverId: world.serverId, title: "My v2", author: owner, homeChannelId: world.team.id, updatedAt: at(53) });
-  await publishedBy(viaV2, me);
-  // A version the reader published and was revoked is not "made it".
-  const revokedV2 = await artifact({ serverId: world.serverId, title: "My revoked v2", author: owner, serverHome: true, updatedAt: at(54) });
-  await publishedBy(revokedV2, me);
-  await getDb().update(artifactVersions).set({ revokedAt: new Date() }).where(and(eq(artifactVersions.itemId, revokedV2.id), eq(artifactVersions.number, 2)));
-  await getDb().update(artifactItems).set({ currentVersionId: revokedV2.versionId }).where(eq(artifactItems.id, revokedV2.id));
-  // Agents: one the reader created, one the owner created (the seeded one), one the reader created and deleted.
-  const mine = await createAgent(world.server.id, `mine-${label()}`, { runtime: "claude", model: "sonnet" });
-  const gone = await createAgent(world.server.id, `gone-${label()}`, { runtime: "claude", model: "sonnet" });
-  await getDb().update(agents).set({ creatorType: "user", creatorId: world.reader.id }).where(inArray(agents.id, [mine.id, gone.id]));
-  await getDb().update(agents).set({ deletedAt: new Date() }).where(eq(agents.id, gone.id));
-  await getDb().update(agents).set({ creatorType: "user", creatorId: world.owner.id }).where(eq(agents.id, world.agent.id));
-  const viaMyAgent = await artifact({ serverId: world.serverId, title: "By my agent", author: { type: "agent", id: mine.id }, serverHome: true, updatedAt: at(55) });
-  await artifact({ serverId: world.serverId, title: "By the owner's agent", author: { type: "agent", id: world.agent.id }, serverHome: true, updatedAt: at(56) });
-  await artifact({ serverId: world.serverId, title: "By my deleted agent", author: { type: "agent", id: gone.id }, serverHome: true, updatedAt: at(57) });
-  // My agent in #secret, which the agent may see and the reader can't: never listed for the reader.
-  await artifact({ serverId: world.serverId, title: "By my agent, out of sight", author: { type: "agent", id: mine.id }, homeChannelId: world.secret.id, updatedAt: at(58) });
-  // The seeded `newer` is the reader's too, in #team.
-  const expected = await byUpdate([viaMyAgent, viaV2, viaMention, viaFollow, viaAuthor, world.items.newer]);
+  const { mintAgentCredential } = await import("../../services/agentCredentialService");
+  const { createMessage } = await import("../../services/messageService");
+  const { getOrCreateThread } = await import("../../services/channelService");
+  const { addAgent } = await import("../../services/channelService");
+  const { __setArtifactR2StoreForTests } = await import("./blobStore");
+  const r2 = new Map<string, Buffer>();
+  const { Readable } = await import("node:stream");
+  __setArtifactR2StoreForTests({
+    async put(k, b) { r2.set(k, b); },
+    async delete(k) { r2.delete(k); },
+    async read(blob) { const b = blob.r2Key ? r2.get(blob.r2Key) : undefined; return b ? { stream: Readable.from([b]), size: b.length } : null; },
+    async presign() { return null; },
+  });
+  try {
+    // Plain agent created by reader (`creatorId = reader`): its Artifact is NOT auto-followed by reader.
+    const plain = await createAgent(world.server.id, `plain-${label()}`, { runtime: "claude", model: "sonnet", creatorType: "user", creatorId: world.reader.id });
+    await addAgent(world.team.id, plain.id);
+    const plainKey = (await mintAgentCredential({ agentId: plain.id, scopes: ["read", "send"], name: `pk-${label()}`, issuedVia: "computer", createdByUserId: null })).apiKey;
+    const agentPush = async (apiKey: string, body: Record<string, unknown>) => {
+      const res = await fetch(`${app.baseUrl}/internal/agent-api/artifacts/push`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      assert.equal(res.status, 201);
+      return (await res.json() as { artifact: { id: string } }).artifact.id;
+    };
 
-  const on = await all(app, world.who.reader, { relevant: true });
-  assert.deepEqual(idsOf(on), expected);
-  for (const id of expected) assert.deepEqual(fieldOf(on, "news").get(id), noNews, id);
-  assert.deepEqual(on.body.counts, { total: 13, filtered: 6, relevant: 0 });
-  // Its narrowing still applies: the #team ones.
-  assert.deepEqual(idsOf(await all(app, world.who.reader, { relevant: true, home: "channel" })), await byUpdate([viaV2, viaMention, viaFollow, world.items.newer]));
+    const byPlainChannel = await agentPush(plainKey, { target: `#${world.team.name}`, title: "Plain in channel", files: [{ path: "index.md", content: "# hi" }] });
+    // 1:1 DM with reader: v1 push auto-follows reader.
+    const plainDm = (await findOrCreateDM(world.server.id, world.reader.id, plain.id))!;
+    assert.ok(plainDm);
+    const byPlainDm = await agentPush(plainKey, { target: `dm:@${world.reader.name}`, title: "Plain in DM", files: [{ path: "index.md", content: "# dm" }] });
+    // Thread in #team started by reader: v1 push targeting `#team:<shortId>` auto-follows reader.
+    const rootMsg = await createMessage(world.team.id, "user", world.reader.id, `Please build it @${plain.name}`);
+    await getOrCreateThread(rootMsg.id, world.reader.id, "user");
+    const byPlainThread = await agentPush(plainKey, { target: `#${world.team.name}:${rootMsg.id.slice(0, 8)}`, title: "Plain in thread", files: [{ path: "index.md", content: "# thread" }] });
+    // Personal assistant of reader (`assistantOwnerUserId = reader`): v1 push via publish service in a public channel auto-follows reader.
+    const openPub = await seed.channel({ server: world.server, members: [world.owner, world.reader], visibility: "channel", name: `pub-${label()}` });
+    const assistant = await createAgent(world.server.id, `pa-${label()}`, { runtime: "claude", model: "sonnet", creatorType: "user", creatorId: world.owner.id });
+    await getDb().update(agents).set({ assistantOwnerUserId: world.reader.id }).where(eq(agents.id, assistant.id));
+    const { createPublishOperations } = await import("./publish");
+    const pubOps = createPublishOperations();
+    const paOut = await pubOps.publish(
+      { agentId: assistant.id, serverId: world.serverId },
+      { target: `#${openPub.name}`, title: "By assistant", files: [{ path: "index.md", content: "# pa" }] },
+      {
+        queue: async () => ({ eventId: randomUUID(), created: true }),
+        push: async () => {},
+        withdraw: async () => {},
+        withdrawUnread: async () => ({ withdrawn: 0, pushEventId: null }),
+        queueInboxOnly: async () => [],
+      },
+    );
+    assert.equal(paOut.kind, "json");
+    const byAssistant = (paOut.body as { artifact: { id: string } }).artifact.id;
 
-  // The reader is removed from #team: what it made (created or published), followed and was mentioned on there leaves the list and the counts.
-  await removeHuman(world.team.id, world.reader.id, { self: true });
-  const left = await all(app, world.who.reader, { relevant: true });
-  assert.deepEqual(idsOf(left), [viaMyAgent.id, viaAuthor.id]);
-  assert.deepEqual(left.body.counts, { total: 8, filtered: 2, relevant: 0 });
+    // Seed old history on `byPlainChannel` (v2 + 3 plain comments before any mention) so `lastPosition > 1`:
+    // mentioning `@reader` must advance reader's read_position to just before the mention, leaving ONLY the mentioning comment unread!
+    await publishedBy({ id: byPlainChannel }, { type: "agent", id: plain.id });
+    await commentsOn({ id: byPlainChannel }, owner, 3);
+    const mentionRes = await call(app, "POST", artifactWebPaths.comments(asArtifactId(byPlainChannel)), world.who.owner, {
+      version: 1,
+      target: { scope: "artifact" },
+      replyTo: null,
+      body: [{ type: "mention", actor: { type: "user", id: world.reader.id } }, { type: "text", text: " check this" }],
+    });
+    assert.equal(mentionRes.status, 201, JSON.stringify(mentionRes.body));
+
+    // Also test comment-edit (`PATCH`) and agent review (`POST /reviews`) auto-follow + unread counts on old Artifacts:
+    const byEditMention = await agentPush(plainKey, { target: `#${world.team.name}`, title: "Edited mention", files: [{ path: "index.md", content: "# edit" }] });
+    await commentsOn({ id: byEditMention }, owner, 2);
+    const plainComment = await call(app, "POST", artifactWebPaths.comments(asArtifactId(byEditMention)), world.who.owner, {
+      version: 1,
+      target: { scope: "artifact" },
+      replyTo: null,
+      body: [{ type: "text", text: "initial note" }],
+    });
+    assert.equal(plainComment.status, 201);
+    const editRes = await call(app, "PATCH", artifactWebPaths.comment(asArtifactId(byEditMention), plainComment.body.comment.id), world.who.owner, {
+      body: [{ type: "text", text: "edited for " }, { type: "mention", actor: { type: "user", id: world.reader.id } }],
+    });
+    assert.equal(editRes.status, 200, JSON.stringify(editRes.body));
+
+    const byReviewMention = await agentPush(plainKey, { target: `#${world.team.name}`, title: "Review mention", files: [{ path: "index.md", content: "# rev" }] });
+    await commentsOn({ id: byReviewMention }, owner, 2);
+    const seenRes = await fetch(`${app.baseUrl}/internal/agent-api/artifacts/${encodeURIComponent(byReviewMention)}/comments`, {
+      headers: { Authorization: `Bearer ${plainKey}` },
+    });
+    assert.equal(seenRes.status, 200);
+    const revRes = await fetch(`${app.baseUrl}/internal/agent-api/artifacts/${encodeURIComponent(byReviewMention)}/reviews`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${plainKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        comments: [{ path: "index.md", body: "Line note" }],
+        body: `Please check @${world.reader.name}`,
+      }),
+    });
+    assert.equal(revRes.status, 201, await revRes.clone().text());
+
+    const initial = await all(app, world.who.reader, { relevant: true });
+    assert.deepEqual(sorted(idsOf(initial)), sorted([byPlainDm, byPlainThread, byAssistant, byPlainChannel, byEditMention, byReviewMention]));
+    for (const row of initial.body.rows) assert.equal(row.card.following, true, row.card.id);
+    const newsOf = (id: string) => initial.body.rows.find((r: { card: { id: string } }) => r.card.id === id)!.news;
+    assert.deepEqual(newsOf(byPlainChannel), { mentions: 1, versions: 0, comments: 1 }, "only the mentioning comment is unread, not v1/v2 or 3 prior comments");
+    assert.deepEqual(newsOf(byEditMention), { mentions: 1, versions: 0, comments: 1 }, "only the edited comment is unread, not v1 or 2 prior comments");
+    assert.deepEqual(newsOf(byReviewMention), { mentions: 1, versions: 0, comments: 2 }, "only the review's 2 comments are unread, not v1 or 2 prior comments");
+
+    // Backfill existing Personal Assistant Artifacts + human publishers missing a subscription (`backfillAssistantOwnerFollows`):
+    const { backfillAssistantOwnerFollows } = await import("./notices");
+    const legacyPa = await artifact({ serverId: world.serverId, title: "Legacy PA", author: { type: "agent", id: assistant.id }, homeChannelId: openPub.id, updatedAt: at(5) });
+    await commentsOn(legacyPa, owner, 2);
+    const dryStats = await backfillAssistantOwnerFollows({ serverId: world.serverId, dryRun: true });
+    assert.equal(dryStats.subscribed, 1);
+    assert.ok(dryStats.missingHumanPublishersFound >= 1, "counts human publishers without a subscription row");
+    const stats = await backfillAssistantOwnerFollows({ serverId: world.serverId });
+    assert.equal(stats.subscribed, 1);
+    assert.equal(stats.humanPublishersSubscribed, dryStats.humanPublishersSubscribed);
+    const afterBackfill = await all(app, world.who.reader, { relevant: true });
+    const legacyRow = afterBackfill.body.rows.find((r: { card: { id: string } }) => r.card.id === legacyPa.id);
+    assert.ok(legacyRow, "backfilled PA Artifact appears in relevant=1");
+    assert.equal(legacyRow.card.following, true);
+    assert.deepEqual(legacyRow.news, { mentions: 0, versions: 0, comments: 0 }, "backfilled PA Artifact advances read position so history stays read");
+
+    // Opening `byPlainChannel` clears the unread mention while keeping it in `relevant=1` (because `@mention` auto-followed).
+    await openedBy({ id: byPlainChannel }, me, new Date(Date.now() + 1000));
+    assert.ok(idsOf(await all(app, world.who.reader, { relevant: true })).includes(byPlainChannel));
+
+    // Explicit unfollow drops read Artifacts (`byPlainChannel`, `byPlainDm`, `legacyPa`) immediately,
+    // while `byEditMention` and `byReviewMention` stay while their @mention is still unread (`following: false`), then leave once read!
+    // (Note: backfill also subscribed `me` to seed fixture `world.items.newer`, which `me` authored without a subscription row — unfollow it too.)
+    await publishedBy({ id: byPlainDm }, me);
+    for (const dropId of [byPlainChannel, byPlainDm, byEditMention, byReviewMention, legacyPa.id, world.items.newer.id]) {
+      assert.equal((await call(app, "DELETE", artifactWebPaths.subscription(asArtifactId(dropId)), world.who.reader)).status, 200);
+    }
+    await backfillAssistantOwnerFollows({ serverId: world.serverId });
+    assert.deepEqual(sorted(idsOf(await all(app, world.who.reader, { relevant: true }))), sorted([byPlainThread, byAssistant, byEditMention, byReviewMention]));
+    await openedBy({ id: byEditMention }, me, new Date(Date.now() + 1500));
+    await openedBy({ id: byReviewMention }, me, new Date(Date.now() + 1500));
+    assert.deepEqual(sorted(idsOf(await all(app, world.who.reader, { relevant: true }))), sorted([byPlainThread, byAssistant]));
+
+    // Later @mention on unfollowed `byPlainChannel`: appears in `relevant=1` while unread (`following: false`), and leaves again once read!
+    await noteOn({ id: byPlainChannel }, owner, [me]);
+    const rementioned = await all(app, world.who.reader, { relevant: true });
+    assert.ok(idsOf(rementioned).includes(byPlainChannel));
+    assert.equal(rementioned.body.rows.find((r: { card: { id: string } }) => r.card.id === byPlainChannel).card.following, false);
+    await openedBy({ id: byPlainChannel }, me, new Date(Date.now() + 2000));
+    assert.ok(!idsOf(await all(app, world.who.reader, { relevant: true })).includes(byPlainChannel));
+
+    // Leaving #team hides #team's followed items (`byPlainThread`), keeping `byAssistant` in public `openPub`.
+    await removeHuman(world.team.id, world.reader.id, { self: true });
+    assert.deepEqual(idsOf(await all(app, world.who.reader, { relevant: true })), [byAssistant]);
+  } finally {
+    __setArtifactR2StoreForTests(undefined);
+  }
 });
 
 test("`counts`: total is everything the reader can see whatever was asked; filtered and relevant keep `home`, `author` and `q`", async ({ app, seed }) => {
@@ -1101,11 +1222,12 @@ test("`counts`: total is everything the reader can see whatever was asked; filte
   assert.deepEqual(await countsOf({}), { total: 5, filtered: 5, relevant: 3 });
   // `older` and `newer` in #team, the first waiting.
   assert.deepEqual(await countsOf({ home: "channel" }), { total: 5, filtered: 2, relevant: 1 });
-  // With the filter on, `filtered` is what it lists: everything involved (`newer` is the reader's own), news or not.
-  assert.deepEqual(await countsOf({ relevant: true }), { total: 5, filtered: 5, relevant: 3 });
+  // With the filter on, `filtered` is what it lists: followed (`serverWide`, `open`, `newer`) + unread mention (`older`).
+  assert.deepEqual(await countsOf({ relevant: true }), { total: 5, filtered: 4, relevant: 3 });
   assert.deepEqual(await countsOf({ home: "channel", relevant: true }), { total: 5, filtered: 2, relevant: 1 });
   assert.deepEqual(await countsOf({ home: "public" }), { total: 5, filtered: 1, relevant: 1 });
   assert.deepEqual(await countsOf({ home: "dm" }), { total: 5, filtered: 1, relevant: 0 });
+  assert.deepEqual(await countsOf({ home: "dm", relevant: true }), { total: 5, filtered: 0, relevant: 0 });
   // `older`, `newer` and `open` are about the budget.
   assert.deepEqual(await countsOf({ q: "budget" }), { total: 5, filtered: 3, relevant: 2 });
   assert.deepEqual(await countsOf({ q: "budget", relevant: true }), { total: 5, filtered: 3, relevant: 2 });
@@ -1135,8 +1257,10 @@ test("`relevant=1` pages by keyset: waiting, then other news, then the read, acr
   for (const row of waiting) await noteOn(row, byOwner, [me]);
   for (const row of [...followedNew, ...read]) await followedBy(row, me);
   for (const row of read) await openedBy(row, me, at(900));
-  // `newer`, the reader's own (read: nothing new), is the oldest of the read.
+  // `newer`, followed and read (as a real publish leaves it), is the oldest of the read.
   const newer = world.items.newer;
+  await followedBy(newer, me);
+  await openedBy(newer, me, at(900));
   const walk = async (relevantCount: number) => {
     const first = await all(app, world.who.reader, { relevant: true });
     assert.deepEqual(first.body.counts, { total: 58, filtered: 54, relevant: relevantCount });
@@ -1184,10 +1308,13 @@ test("`relevant=1` across pages: a read between pages moves an Artifact down, ne
   await noteOn(x, byOwner, [me]);
   await openedBy(x, me, at(900));
   await commentsOn(x, byOwner, 1);
-  // One that waits, last of the waiting: shown on page one.
+  // One that waits (and is followed, as a real @-mention auto-subscribes), last of the waiting: shown on page one, then moves to read on page two when opened.
   const w = waiting[0]!;
+  await followedBy(w, me);
   await getDb().update(artifactItems).set({ updatedAt: at(2) }).where(inArray(artifactItems.id, [x.id, w.id]));
   const newer = world.items.newer;
+  await followedBy(newer, me);
+  await openedBy(newer, me, at(900));
 
   const first = await all(app, world.who.reader, { relevant: true });
   assert.deepEqual(first.body.counts, { total: 71, filtered: 67, relevant: 61 });
@@ -1264,7 +1391,9 @@ test("`relevant` refused: anything but 1, or twice; a cursor pages only its own 
   await openedBy(items.open, me, at(100));
   const fromOpened = forged(["opened", "desc", at(100).toISOString(), at(23).toISOString(), items.open.id]);
   assert.deepEqual(idsOf(await all(app, world.who.reader, { sort: "opened", cursor: fromOpened })), [items.readerDm.id, items.serverWide.id, items.newer.id, items.older.id]);
-  // `relevant`: the reader made `newer` (nothing new on it): past any tier above it, and past it among the read, nothing.
+  // `relevant`: the reader follows `newer` (read: nothing new on it): past any tier above it, and past it among the read, nothing.
+  await followedBy(items.newer, me);
+  await openedBy(items.newer, me, at(100));
   assert.deepEqual(idsOf(await all(app, world.who.reader, { relevant: true, cursor: place.relevant })), [items.newer.id]);
   assert.deepEqual(idsOf(await all(app, world.who.reader, { relevant: true, cursor: forged(["relevant", "desc", when, 1, 0, when, id]) })), [items.newer.id]);
   assert.deepEqual(idsOf(await all(app, world.who.reader, { relevant: true, cursor: forged(["relevant", "desc", when, 0, 0, at(30).toISOString(), id]) })), [items.newer.id]);
@@ -1487,6 +1616,7 @@ test("the list stays a constant number of queries however long it is, with `rele
   const reader = { userId: world.reader.id, serverId: world.serverId, sessionFamilyId: null };
   const me: Actor = { type: "user", id: world.reader.id };
   const byOwner: Actor = { type: "user", id: world.owner.id };
+  await followedBy(world.items.newer, me);
   const more = async (count: number) => {
     for (let index = 0; index < count; index += 1) {
       const row = await artifact({ serverId: world.serverId, title: `Note ${label()}`, author: byOwner, homeChannelId: world.team.id, updatedAt: at(700 + index) });
@@ -1708,6 +1838,27 @@ test("conversations' `q`: contained in the name or a DM peer's, any case, trimme
   assert.deepEqual((await conversationsOf(app, world.who.reader)).map(({ id }) => id), made);
 });
 
+test("conversations' `q` finds an Agent Lounge by its agent's current name, as the web shows it, and still by its reserved slug; a rename follows (reverse: `q` matched the `_lounge-…` slug only)", async ({ app, seed }) => {
+  const world = await seedWorld(seed);
+  const agent = await createAgent(world.server.id, `cove-${label()}`, { runtime: "claude", model: "sonnet" });
+  const lounge = await seed.channel({ server: world.server, members: [world.owner, world.reader], visibility: "channel", name: `lounge-seed-${label()}` });
+  const slug = agentLoungeSlug(`zz${label()}`, agent.id);
+  await getDb().update(channels).set({ name: slug }).where(eq(channels.id, lounge.id));
+  await getDb().insert(agentLounges).values({ channelId: lounge.id, serverId: world.serverId, agentId: agent.id });
+  await artifact({ serverId: world.serverId, title: "In the lounge", author: { type: "user", id: world.owner.id }, homeChannelId: lounge.id, updatedAt: at(40) });
+  const ids = async (q: string) => (await conversationsOf(app, world.who.reader, q)).map(({ id }) => id);
+
+  assert.deepEqual(await ids(agent.name), [lounge.id], "by the agent's whole name");
+  assert.deepEqual(await ids(agent.name.slice(1, 7).toUpperCase()), [lounge.id], "by a part, any case");
+  assert.deepEqual(await ids(slug), [lounge.id], "the slug still finds it");
+  assert.deepEqual(await ids(world.team.name), [world.team.id], "no other conversation picks the lounge up");
+
+  const renamed = `reef-${label()}`;
+  await getDb().update(agents).set({ name: renamed }).where(eq(agents.id, agent.id));
+  assert.deepEqual(await ids(renamed), [lounge.id], "the current name");
+  assert.deepEqual(await ids(agent.name), [], "not the name before the rename");
+});
+
 limitedTest("the conversations share the dashboard's rate limit: 429 RATE_LIMITED past it", async ({ app, seed }) => {
   const world = await seedWorld(seed);
   assert.equal((await call(app, "GET", artifactWebPaths.dashboardConversations(), world.who.reader)).status, 200);
@@ -1735,13 +1886,19 @@ test("conversations and the `conversation` filter stay a constant number of quer
   await more(1);
   const small = await countQueries(() => api.dashboardConversations(reader, {}));
   const smallFiltered = await countQueries(() => api.dashboardAll(reader, { conversation: world.team.id }));
+  // With `q` too: the Agent Lounge name lookup is one query however many rows it reads.
+  const smallSearched = await countQueries(() => api.dashboardConversations(reader, { q: "count-" }));
   await more(4);
   const large = await countQueries(() => api.dashboardConversations(reader, {}));
+  const largeSearched = await countQueries(() => api.dashboardConversations(reader, { q: "count-" }));
   const largeFiltered = await countQueries(() => api.dashboardAll(reader, { conversation: world.team.id }));
   assert.equal(lengths(small), 4);
   assert.equal(lengths(large), 12);
   assert.equal(large.queries, small.queries);
   assert.equal(largeFiltered.queries, smallFiltered.queries);
+  assert.equal(lengths(smallSearched), 1);
+  assert.equal(lengths(largeSearched), 5);
+  assert.equal(largeSearched.queries, smallSearched.queries);
 });
 
 test("an Artifact moved from a private channel to the whole server is in a non-member's list and under no conversation: the channel isn't offered, by name, id or `q`, and its member's count is what the filter lists", async ({ app, seed }) => {

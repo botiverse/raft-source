@@ -308,6 +308,26 @@ test("a stale expectedRevision is 409 card_revision_conflict with the current re
   assert.match(invalid.body.error, /fix it and run the same command again/);
 });
 
+test("content the sender wrote over 32,000 characters is refused on a card send and on an update; exactly 32,000 is stored", async ({ app }) => {
+  const fixture = await seedFixture();
+  const target = `#${fixture.channel.name}`;
+  const tooLong = "This message is 32,001 characters; a message holds at most 32,000. Shorten it, or put the long part in a file and attach it, or push it as an Artifact and post the link.";
+
+  const refusedSend = await sendV2(app.baseUrl, fixture.apiKey, { target, card: buildCard("In review"), content: "a".repeat(32_001) });
+  assert.deepEqual([refusedSend.status, refusedSend.body.code, refusedSend.body.error], [400, "message_too_long", tooLong]);
+  assert.deepEqual(await getDb().select({ id: messages.id }).from(messages).where(eq(messages.channelId, fixture.channel.id)), []);
+
+  const messageId = await sendCard(app.baseUrl, fixture);
+  const refusedUpdate = await updateCard(app.baseUrl, fixture.apiKey, messageId, { card: buildCard("Testing"), content: "a".repeat(32_001) });
+  assert.deepEqual([refusedUpdate.status, refusedUpdate.body.code, refusedUpdate.body.error], [400, "message_too_long", tooLong]);
+  assert.equal((await messageRow(messageId)).content, fallbackOf("In review"));
+  assert.equal((await revisionsOf(messageId)).length, 1);
+
+  const updated = await updateCard(app.baseUrl, fixture.apiKey, messageId, { card: buildCard("Testing"), content: "a".repeat(32_000) });
+  assert.equal(updated.status, 200, JSON.stringify(updated.body));
+  assert.equal((await messageRow(messageId)).content.length, 32_000);
+});
+
 test("v2.0: an update to a card with a header, Markdown, Fields and a Divider stores it and reads back; a refused one changes nothing", async ({ app }) => {
   const fixture = await seedFixture();
   const messageId = await sendCard(app.baseUrl, fixture);

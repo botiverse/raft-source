@@ -1,6 +1,14 @@
 import { agentInboxPreview } from "./agentInboxApp";
 
 /**
+ * Maximum number of same-conversation `> msg=<id>` quote blocks resolved per
+ * message by the server and accepted by the Web multi-quote composer.
+ * Excess quote blocks gracefully degrade to plain blockquotes on display
+ * without blocking sends or causing unbounded SQL fan-out (#proj-chat:#37).
+ */
+export const MAX_INLINE_QUOTES_PER_MESSAGE = 10;
+
+/**
  * Ephemeral viewer-scoped quote resolution attached by the server on read
  * (never persisted in DB, never expanded in agent CLI reads, never attached
  * to room-wide real-time WS broadcasts).
@@ -244,6 +252,242 @@ export function serializeInlineQuoteReply(
     .join("\n");
   const body = replyBody.trim();
   return body ? `${quoteLines}\n> msg=${shortId}\n\n${body}` : `${quoteLines}\n> msg=${shortId}`;
+}
+
+export type InlineQuoteComposeSegment =
+  | { kind: "text"; text: string }
+  | { kind: "quote"; excerpt: string; targetMessageId: string };
+
+/**
+ * Serialize an ordered sequence of interleaved text and same-conversation quote
+ * blocks into the canonical Markdown wire format (`> <excerpt>\n> msg=<shortId>`
+ * separated by blank lines), isomorphic with Agent CLI messages.
+ */
+export function serializeInlineQuoteBlocks(
+  segments: readonly InlineQuoteComposeSegment[],
+): string {
+  const parts: string[] = [];
+  for (const seg of segments) {
+    if (seg.kind === "quote") {
+      const serialized = serializeInlineQuoteReply(seg.excerpt, seg.targetMessageId, "");
+      if (serialized) parts.push(serialized);
+    } else {
+      const trimmed = seg.text.trim();
+      if (trimmed.length > 0) parts.push(trimmed);
+    }
+  }
+  return parts.join("\n\n");
+}
+
+const TRUNCATED_QUOTE_REF_LINE_RE =
+  /^msg=(?:[0-9a-f]{0,8}|[0-9a-f]{8}-[0-9a-f-]{0,28})…$/i;
+
+// Single-line collapsed same-conversation quote ref (`> excerpt > msg=<id>` or truncated `> msg=<prefix>…`).
+const COLLAPSED_QUOTE_REF_TOKEN_RE =
+  /\s+>\s*msg=(?:[0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?|(?:[0-9a-f]{0,8}|[0-9a-f]{8}-[0-9a-f-]{0,28})…)(?=\s|$)/gi;
+
+function stripTrailingTruncatedQuoteBlock(content: string, mode: "extract" | "strip-ref"): string {
+  if (!content.includes("…") || !content.includes("msg=") || !content.includes(">")) {
+    return content;
+  }
+
+  const lines = content.split(/\r?\n/);
+  let lastNonEmpty = lines.length - 1;
+  while (lastNonEmpty >= 0 && lines[lastNonEmpty]!.trim().length === 0) {
+    lastNonEmpty -= 1;
+  }
+  if (lastNonEmpty < 1) return content;
+
+  const lastBqMatch = BLOCKQUOTE_LINE_RE.exec(lines[lastNonEmpty]!);
+  if (!lastBqMatch || !TRUNCATED_QUOTE_REF_LINE_RE.test(lastBqMatch[1]!.trim())) {
+    return content;
+  }
+
+  // Verify the trailing line is not inside an open fenced code block.
+  let activeFenceChar: "`" | "~" | null = null;
+  let activeFenceLen = 0;
+  for (let i = 0; i <= lastNonEmpty; i += 1) {
+    const line = lines[i]!;
+    if (activeFenceChar !== null) {
+      const closeRe = new RegExp(`^\\s{0,3}${activeFenceChar}{${activeFenceLen},}\\s*$`);
+      if (closeRe.test(line)) {
+        activeFenceChar = null;
+        activeFenceLen = 0;
+      }
+      continue;
+    }
+    if (BLOCKQUOTE_LINE_RE.test(line)) continue;
+    const fenceOpen = FENCE_OPEN_RE.exec(line);
+    if (fenceOpen) {
+      const marker = fenceOpen[1]!;
+      const ch = marker[0] as "`" | "~";
+      if (ch === "~" || !line.slice(fenceOpen.index + fenceOpen[0].length).includes("`")) {
+        activeFenceChar = ch;
+        activeFenceLen = marker.length;
+      }
+    }
+  }
+  if (activeFenceChar !== null) return content;
+
+  let runStart = lastNonEmpty - 1;
+  while (runStart >= 0 && BLOCKQUOTE_LINE_RE.test(lines[runStart]!)) {
+    runStart -= 1;
+  }
+  runStart += 1;
+
+  const excerptLines: string[] = [];
+  for (let i = runStart; i < lastNonEmpty; i += 1) {
+    const match = BLOCKQUOTE_LINE_RE.exec(lines[i]!);
+    if (match) excerptLines.push(match[1]!);
+  }
+  while (excerptLines.length > 0 && excerptLines[0]!.trim().length === 0) excerptLines.shift();
+  while (excerptLines.length > 0 && excerptLines[excerptLines.length - 1]!.trim().length === 0) excerptLines.pop();
+  if (excerptLines.length === 0) return content;
+
+  const before = lines.slice(0, runStart).join("\n").trim();
+  const excerptRaw = excerptLines.join("\n");
+  const excerptWithEllipsis = excerptRaw.endsWith("…") ? excerptRaw : `${excerptRaw.trimEnd()}…`;
+
+  if (mode === "extract") {
+    return before.length > 0 ? before : excerptWithEllipsis;
+  }
+  const plainQuote = formatPlainBlockquote(excerptWithEllipsis);
+  return before.length > 0 ? `${before}\n\n${plainQuote}` : plainQuote;
+}
+
+function stripInlineCollapsedQuoteRefs(text: string): string {
+  COLLAPSED_QUOTE_REF_TOKEN_RE.lastIndex = 0;
+  let result = "";
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = COLLAPSED_QUOTE_REF_TOKEN_RE.exec(text)) !== null) {
+    const token = match[0];
+    const before = text.slice(lastIndex, match.index);
+    result += token.endsWith("…") ? `${before.trimEnd()}…` : before;
+    lastIndex = match.index + token.length;
+  }
+  if (lastIndex === 0) return text;
+  result += text.slice(lastIndex);
+  return result.replace(/\s+/g, " ").trim();
+}
+
+function cleanCollapsedSingleLineQuoteRefs(content: string, mode: "extract" | "strip-ref"): string {
+  if (mode === "strip-ref") {
+    return stripInlineCollapsedQuoteRefs(content);
+  }
+
+  if (!/^\s*>/.test(content)) {
+    return stripInlineCollapsedQuoteRefs(content);
+  }
+
+  let cursor = 0;
+  const excerpts: string[] = [];
+  let lastEndedWithEllipsis = false;
+
+  while (cursor < content.length) {
+    const slice = content.slice(cursor);
+    const lead = /^\s*>\s*/.exec(slice);
+    if (!lead) break;
+    const afterLead = cursor + lead[0].length;
+    COLLAPSED_QUOTE_REF_TOKEN_RE.lastIndex = afterLead;
+    const refMatch = COLLAPSED_QUOTE_REF_TOKEN_RE.exec(content);
+    if (!refMatch) break;
+    const excerpt = content.slice(afterLead, refMatch.index).replace(/\s+>\s+/g, " ").trim();
+    if (!excerpt) break;
+    excerpts.push(excerpt);
+    lastEndedWithEllipsis = refMatch[0].endsWith("…");
+    cursor = refMatch.index + refMatch[0].length;
+  }
+
+  if (excerpts.length === 0) {
+    return stripInlineCollapsedQuoteRefs(content);
+  }
+
+  const rest = stripInlineCollapsedQuoteRefs(content.slice(cursor).trim());
+  if (rest.length > 0) return rest;
+
+  const fallback = excerpts.join(" ");
+  return lastEndedWithEllipsis && !fallback.endsWith("…") ? `${fallback.trimEnd()}…` : fallback;
+}
+
+/**
+ * Strip trailing `> msg=<id>` ref lines while keeping quoted excerpts as plain
+ * Markdown blockquotes. Used on multi-line/context-preserving human surfaces
+ * (e.g. forwarded bundles, touch select-text drawer, search snippet fallback)
+ * so humans never see raw `> msg=<id>` metadata while agent reads stay verbatim.
+ */
+export function stripQuoteReplyRefsForPreview(content: string): string {
+  if (!content || !content.includes("msg=") || !content.includes(">")) return content;
+
+  if (hasSameConversationQuoteRef(content)) {
+    const segments = parseMessageQuoteSegments(content);
+    const parts: string[] = [];
+    let hasQuoteBlock = false;
+    for (const seg of segments) {
+      if (seg.kind === "quote_block") {
+        hasQuoteBlock = true;
+        parts.push(formatPlainBlockquote(seg.excerpt));
+      } else {
+        const cleaned = stripTrailingTruncatedQuoteBlock(seg.text, "strip-ref");
+        if (cleaned.trim().length > 0) parts.push(cleaned);
+      }
+    }
+    if (!hasQuoteBlock) {
+      return stripTrailingTruncatedQuoteBlock(content, "strip-ref");
+    }
+    return parts.join("\n\n");
+  }
+
+  if (content.includes("\n") || content.includes("\r")) {
+    return stripTrailingTruncatedQuoteBlock(content, "strip-ref");
+  }
+
+  return cleanCollapsedSingleLineQuoteRefs(content, "strip-ref");
+}
+
+/**
+ * Extract clean preview text from a message that may contain same-conversation
+ * Quote Reply blocks (`> <excerpt>\n> msg=<id>`):
+ * - When the author wrote reply text, returns their own text (dropping quoted
+ *   ancestor blocks) so compact surfaces (inline thread replies, Activity,
+ *   notifications, outline, drafts, saved, task source, DM list) lead with
+ *   what this sender actually said instead of repeating the quoted message or
+ *   leaking raw `> msg=<id>` refs.
+ * - When the message consists solely of quote block(s), falls back to the clean
+ *   quoted excerpt(s) without `> ` or `> msg=<id>`.
+ * - Also handles legacy/truncated single-line collapsed previews safely and
+ *   leaves plain blockquotes (without `> msg=<id>`) and code blocks untouched.
+ */
+export function extractQuoteReplyPreviewText(content: string): string {
+  if (!content || !content.includes("msg=") || !content.includes(">")) return content;
+
+  if (hasSameConversationQuoteRef(content)) {
+    const segments = parseMessageQuoteSegments(content);
+    const quoteBlocks: ParsedQuoteBlock[] = [];
+    const textParts: string[] = [];
+    for (const seg of segments) {
+      if (seg.kind === "quote_block") {
+        quoteBlocks.push(seg);
+      } else {
+        const cleaned = stripTrailingTruncatedQuoteBlock(seg.text, "extract").trim();
+        if (cleaned.length > 0) textParts.push(cleaned);
+      }
+    }
+    if (quoteBlocks.length === 0) {
+      return stripTrailingTruncatedQuoteBlock(content, "extract");
+    }
+    if (textParts.length > 0) {
+      return textParts.join("\n\n");
+    }
+    const excerpts = quoteBlocks.map((b) => b.excerpt.trim()).filter(Boolean);
+    return excerpts.length > 0 ? excerpts.join("\n\n") : content;
+  }
+
+  if (content.includes("\n") || content.includes("\r")) {
+    return stripTrailingTruncatedQuoteBlock(content, "extract");
+  }
+
+  return cleanCollapsedSingleLineQuoteRefs(content, "extract");
 }
 
 function normalizeWhitespace(text: string): string {

@@ -2,6 +2,7 @@ import { forwardRef, useCallback } from "react";
 import { AppRailItem, AppRailItemAttention, AppRailItemIcon, AppRailItemLabel } from "@botiverse/raft-ui";
 
 import Tooltip from "../ui/Tooltip";
+import { useRailDragging } from "./railDrag";
 
 /** A rail item's tooltip goes beside the rail, on the side away from it. */
 const TOOLTIP_CONTENT_PROPS = {
@@ -53,6 +54,8 @@ export const RailTabButton = forwardRef<HTMLButtonElement, RailTabButtonProps>(f
   ...buttonProps
 }, forwardedRef) {
   const dotVisible = Boolean(showDot && (!dotInactiveOnly || !active));
+  // No hover tooltip while a place is dragged: only the drag's own hint shows.
+  const dragging = useRailDragging();
   const setButtonRefs = useCallback((node: HTMLButtonElement | null) => {
     setReactRef(buttonRef, node);
     setReactRef(forwardedRef, node);
@@ -85,6 +88,7 @@ export const RailTabButton = forwardRef<HTMLButtonElement, RailTabButtonProps>(f
 
   return showTooltip ? (
     <Tooltip
+      disabled={dragging}
       content={dotVisible && dotTooltip ? dotTooltip : label}
       contentProps={TOOLTIP_CONTENT_PROPS[tooltipSide]}
     >

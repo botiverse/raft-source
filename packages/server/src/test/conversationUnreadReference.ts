@@ -34,8 +34,10 @@
  *     keeps the FULL count (no mute_from_seq cut) -- and active user thread follows.
  *   - unread: seq > cursor (user_channel_read_cursors.last_read_seq), excluding the
  *     user's own sends, system messages whose causal actor is the user (a NULL
- *     causal actor never excludes), and the noise subtypes
- *     channel.self_unfollow_thread / task.deleted_summary.
+ *     causal actor never excludes), and messages that do not count as unread
+ *     activity (messageCountsAsUnreadActivitySql: counts_unread false, or a noise
+ *     subtype). RisingWave does not read counts_unread yet; with every row true
+ *     (flag off) the two agree.
  *   - task conversations (channels.type = 'task') are sub-conversations like
  *     threads (rw_conversation_parent_v1): reached through a follow, parent = the
  *     task's channel (channels.parent_channel_id); their rows say kind 'task'
@@ -61,6 +63,7 @@
  */
 import { sql } from "drizzle-orm";
 import { getDb } from "../db/index";
+import { messageCountsAsUnreadActivitySql } from "../services/inboxUnreadEligibility";
 import type {
   ConversationUnreadRow,
   ConversationUnreadSource,
@@ -68,7 +71,6 @@ import type {
   SidebarUnreadTotalsQuery,
 } from "../services/conversationUnreadSource";
 
-const NOISE_SUBTYPES = sql`('channel.self_unfollow_thread', 'task.deleted_summary')`;
 
 // The view keys every row by uuid::text, which is always the canonical lowercase
 // form; any other spelling matches nothing there. Checking that here lets the
@@ -99,7 +101,7 @@ export async function referenceConversationUnreadViewRows(
   const unreadPredicate = sql`m.seq > COALESCE(rc.last_read_seq, 0)
     AND NOT (m.sender_type = 'user' AND m.sender_id = ${userId}::text)
     AND NOT COALESCE(m.message_type = 'system' AND m.causal_actor_type = 'user' AND m.causal_actor_id = ${userId}::text, FALSE)
-    AND (m.system_subtype IS NULL OR m.system_subtype NOT IN ${NOISE_SUBTYPES})`;
+    AND ${messageCountsAsUnreadActivitySql(sql`m`, "user")}`;
 
   const result = await getDb().execute(sql`
     WITH proj AS (

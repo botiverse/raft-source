@@ -384,12 +384,52 @@ export type RuntimeAccountUsageWindow = z.infer<typeof runtimeAccountUsageWindow
 export type RuntimeAccountUsageAccount = z.infer<typeof runtimeAccountUsageAccountSchema>;
 export type RuntimeAccountUsageSnapshot = z.infer<typeof runtimeAccountUsageSnapshotSchema>;
 
+/**
+ * The earliest instant a usage window's reset can be: 2000-01-01T00:00:00Z.
+ * Antigravity (through OAR) reports the Unix epoch as the reset of a quota
+ * with nothing to reset (an unused Claude allowance); no runtime quota resets
+ * that long ago, so a reset at or before this means "no reset", not one that
+ * passed (cs11: "resets 20782 days ago").
+ */
+export const RUNTIME_USAGE_RESET_FLOOR_MS = Date.UTC(2000, 0, 1);
+
+/** Whether a reported reset is a real instant: parseable and after RUNTIME_USAGE_RESET_FLOOR_MS. */
+export function isPlausibleUsageResetAt(value: string | null | undefined): value is string {
+  if (!value) return false;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) && ms > RUNTIME_USAGE_RESET_FLOOR_MS;
+}
+
+/**
+ * Drops each window's reset that is not a real instant
+ * (`isPlausibleUsageResetAt`), as if the runtime had reported none. Applied
+ * on every parse, so a Computer that predates the floor (still sending the
+ * epoch) reads the same on the server, in its cache, and in every client.
+ */
+export function withoutImplausibleResets(snapshot: RuntimeAccountUsageSnapshot): RuntimeAccountUsageSnapshot {
+  if (!snapshot.accounts.some((account) => account.windows.some((window) => window.resetsAt !== undefined && !isPlausibleUsageResetAt(window.resetsAt)))) {
+    return snapshot;
+  }
+  return {
+    ...snapshot,
+    accounts: snapshot.accounts.map((account) => ({
+      ...account,
+      windows: account.windows.map((window) => {
+        if (window.resetsAt === undefined || isPlausibleUsageResetAt(window.resetsAt)) return window;
+        const { resetsAt: _dropped, ...rest } = window;
+        return rest;
+      }),
+    })),
+  };
+}
+
 export function parseRuntimeAccountUsageSnapshot(value: unknown): RuntimeAccountUsageSnapshot {
-  return runtimeAccountUsageSnapshotSchema.parse(value);
+  return withoutImplausibleResets(runtimeAccountUsageSnapshotSchema.parse(value));
 }
 
 export function safeParseRuntimeAccountUsageSnapshot(value: unknown) {
-  return runtimeAccountUsageSnapshotSchema.safeParse(value);
+  const parsed = runtimeAccountUsageSnapshotSchema.safeParse(value);
+  return parsed.success ? { ...parsed, data: withoutImplausibleResets(parsed.data) } : parsed;
 }
 
 /**
@@ -714,9 +754,13 @@ function roomiestModelGroup(windows: readonly RuntimeAccountUsageWindow[]): Runt
  * `modelLine` is false, so the same model is never shown twice. An account
  * of model groups only (Antigravity) counts as its group with the most left,
  * and its model line shows the others. A limit reached only on a window left
- * out leaves the account its percentage (health `ok`): OAR marks the whole
- * account rate limited when any window is at its limit, a model's too. Display
- * and notices only; agent blocking follows the account's own health.
+ * out leaves the account its percentage (health `ok`): before 0.126 OAR marked
+ * the whole account rate limited when any window was at its limit, a model's
+ * too. From 0.126 (#1073) `rateLimited` is the account's alone and a model's
+ * limit stays in its window, so a newer Computer's health already says this;
+ * the rule stays for older Computers. Display and notices only; agent
+ * blocking follows the agent's own failed turns (a `quota` failure), never
+ * this health.
  */
 export function allModelsUsageAccount(account: RuntimeAccountUsageAccount): { account: RuntimeAccountUsageAccount; modelLine: boolean } {
   const counted = account.windows.filter((window) => !isClaudeOAuthAppsWindow(window));

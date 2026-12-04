@@ -22,8 +22,8 @@
 //
 // Settled (#334): every card carries the Artifact's current state
 // (`settled`, `reopened`: settledState.ts), whichever version it shows, where
-// the Artifact's server has artifact_settled_v0 on and the reader isn't an
-// outsider to it; absent otherwise, so a client offers nothing of it.
+// the reader isn't an outsider to it; absent otherwise, so a client offers
+// nothing of it.
 import { and, desc, eq, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
 import {
   artifactFileType,
@@ -44,9 +44,9 @@ import { conversationNames, UNRESOLVED_JOINT_HOME, unresolvedJointHomes, type Co
 import { getDb } from "../../platform/db";
 import { accessOf, artifactAppUrl, readsAsOutsider, reportRead, type ArtifactActorRef } from "./apiCommon";
 import { cardCheckShots, cardShotKey, type CardCheckShots, type CardShotAsk } from "./checks";
-import { reopenedOf, settledOf, settledServers, type SettledState } from "./settledState";
+import { reopenedOf, settledOf, type SettledState } from "./settledState";
 import { profiler, shownActorOf, type ArtifactWebReader } from "./webCommon";
-import { artifactAudit, artifactComments, artifactItems, artifactReadPositions, artifactVersions, type ArtifactItemRow, type ArtifactVersionRow } from "./schema";
+import { artifactAudit, artifactComments, artifactItems, artifactReadPositions, artifactSubscriptions, artifactVersions, type ArtifactItemRow, type ArtifactVersionRow } from "./schema";
 
 /** A visible Artifact at the version a card shows. */
 export interface ShownArtifact {
@@ -122,7 +122,9 @@ export interface ArtifactCardFacts {
   /** Homes in a joint the reader's server has no projection of (unresolvedJointHomes): shown as UNRESOLVED_JOINT_HOME. */
   unresolvedJoints: ReadonlySet<string>;
   screenshots: ReadonlyMap<string, CardCheckShots>;
-  /** Items whose cards say whether they are Settled (settledOn): the flag on for its server, the reader not an outsider. */
+  /** Items the reader currently follows (`subscriptions` without `unsubscribed_at`), among items they keep own state on. */
+  following: ReadonlySet<string>;
+  /** Items whose cards say whether they are Settled: the reader not an outsider. */
   settledShown: ReadonlySet<string>;
   /** Who settled them (one profile lookup), for `settled` and `reopened`. */
   settlerOf: (actor: ArtifactActorRef) => ArtifactActor;
@@ -137,12 +139,18 @@ export interface ArtifactCardFacts {
  * publish-check screenshots (one query; the flag only when there are some),
  * at once.
  */
-export async function artifactCardFacts(reader: ArtifactWebReader, items: readonly ArtifactItemRow[], showing: readonly CardShotAsk[]): Promise<ArtifactCardFacts> {
+export async function artifactCardFacts(
+  reader: ArtifactWebReader,
+  items: readonly ArtifactItemRow[],
+  showing: readonly CardShotAsk[],
+  opts: { skipFollowing?: boolean } = {},
+): Promise<ArtifactCardFacts> {
   const counted = [...new Set(items.filter((item) => accessOf(reader, item).comments).map((item) => item.id))];
+  const ownStateIds = opts.skipFollowing ? [] : [...new Set(items.filter((item) => !readsAsOutsider(reader.serverId, item)).map((item) => item.id))];
   const channelIds = [...new Set(items.flatMap((item) => (item.homeKind === "conversation" && item.homeChannelId ? [item.homeChannelId] : [])))];
-  // Settled (#334): only items with a settle, standing or lapsed, need the flag and a name.
+  // Settled (#334): only items with a settle, standing or lapsed, need a name.
   const settling = items.filter((item) => item.settledAt !== null && !readsAsOutsider(reader.serverId, item));
-  const [counts, conversations, screenshots, settledOn] = await Promise.all([
+  const [counts, conversations, screenshots, followedRows] = await Promise.all([
     counted.length > 0
       ? getDb().select({ itemId: artifactComments.itemId, count: sql<number>`count(*)::int` }).from(artifactComments)
         .where(and(inArray(artifactComments.itemId, counted), isNull(artifactComments.deletedAt)))
@@ -150,9 +158,17 @@ export async function artifactCardFacts(reader: ArtifactWebReader, items: readon
       : [],
     channelIds.length > 0 ? conversationNames(reader, channelIds) : new Map<string, ConversationName>(),
     cardCheckShots(reader.serverId, showing),
-    settledServers(items.filter((item) => !readsAsOutsider(reader.serverId, item)).map((item) => item.serverId)),
+    ownStateIds.length > 0
+      ? getDb().select({ itemId: artifactSubscriptions.itemId }).from(artifactSubscriptions)
+        .where(and(
+          eq(artifactSubscriptions.actorType, "user"),
+          eq(artifactSubscriptions.actorId, reader.userId),
+          isNull(artifactSubscriptions.unsubscribedAt),
+          inArray(artifactSubscriptions.itemId, ownStateIds),
+        ))
+      : [],
   ]);
-  const settledShown = new Set(items.filter((item) => settledOn.has(item.serverId) && !readsAsOutsider(reader.serverId, item)).map((item) => item.id));
+  const settledShown = new Set(items.filter((item) => !readsAsOutsider(reader.serverId, item)).map((item) => item.id));
   const settlers = settling.filter((item) => settledShown.has(item.id)).flatMap((item) => {
     const settle = settledOf(item) ?? reopenedOf(item)?.was;
     return settle ? [settle.by] : [];
@@ -161,7 +177,15 @@ export async function artifactCardFacts(reader: ArtifactWebReader, items: readon
     unresolvedJointHomes(channelIds, conversations),
     profiler(settlers),
   ]);
-  return { commentCounts: new Map(counts.map((row) => [row.itemId, row.count])), conversations, unresolvedJoints, screenshots, settledShown, settlerOf };
+  return {
+    commentCounts: new Map(counts.map((row) => [row.itemId, row.count])),
+    conversations,
+    unresolvedJoints,
+    screenshots,
+    following: new Set(followedRows.map((row) => row.itemId)),
+    settledShown,
+    settlerOf,
+  };
 }
 
 /** A card's `settled` and `reopened` (#334): the Artifact's current state, or nothing where the card says nothing of it. */
@@ -226,7 +250,7 @@ export function cardsOf(
     updatedAt: (pinned ? version.createdAt : item.updatedAt).toISOString(),
     commentCount: commentCounts.get(item.id) ?? 0,
     home: homeOf(item),
-    ...(readsAsOutsider(reader.serverId, item) ? { fromAnotherServer: true as const } : {}),
+    ...(readsAsOutsider(reader.serverId, item) ? { fromAnotherServer: true as const } : { following: facts.following.has(item.id) }),
     ...settledFieldsOf(reader, facts, item),
   }));
 }

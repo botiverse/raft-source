@@ -195,6 +195,37 @@ test("a contribution mark separates what was told before it from what was told a
   assert.equal(state.hasContributedMessage({ seq: 2 }, "session-1"), true, "without a mark, told is told");
 });
 
+test("forgetContributedSince un-tells only what was told after the mark, across a learned session id", () => {
+  const state = new RuntimeNotificationState();
+  state.recordNoticeWritten("fp-0", "session-1", [{ seq: 0 }]);
+  const mark = state.contributionMark();
+  assert.equal(state.forgetContributedSince(mark), 0, "nothing told since the mark");
+  assert.equal(state.isDuplicateNotice("fp-0", "session-1"), true, "nothing told since: the last notice still counts");
+
+  const fresh = new RuntimeNotificationState();
+  const turnStart = fresh.contributionMark();
+  // A fresh session's spawn notice: its id is learned later (task #389).
+  fresh.recordNoticeWritten("fp-1", null, [{ seq: 1 }]);
+  fresh.recordNoticeWritten("fp-2", "session-2", [{ seq: 1 }, { seq: 2 }]);
+  assert.deepEqual(fresh.filterUncontributedMessages([{ seq: 1 }, { seq: 2 }], "session-2"), []);
+
+  assert.equal(fresh.forgetContributedSince(turnStart), 2);
+  assert.deepEqual(
+    fresh.filterUncontributedMessages([{ seq: 1 }, { seq: 2 }], "session-2"),
+    [{ seq: 1 }, { seq: 2 }],
+    "both are named again",
+  );
+  assert.equal(fresh.isDuplicateNotice("fp-2", "session-2"), false, "the last notice is not a duplicate any more");
+
+  const partial = new RuntimeNotificationState();
+  partial.recordNoticeWritten("fp-a", "session-3", [{ seq: 10 }]);
+  const between = partial.contributionMark();
+  partial.recordNoticeWritten("fp-b", "session-3", [{ seq: 10 }, { seq: 11 }]);
+  assert.equal(partial.forgetContributedSince(between), 1);
+  assert.equal(partial.hasContributedMessage({ seq: 10 }, "session-3"), true, "told before the mark stays told");
+  assert.equal(partial.hasContributedMessage({ seq: 11 }, "session-3"), false);
+});
+
 test("task #triage:#399: a held notice moves its debt out of pending; release gives it back, clear drops it", () => {
   const state = new RuntimeNotificationState();
   state.add(1);

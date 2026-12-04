@@ -76,7 +76,7 @@ export const MemberTile = memo(function MemberTile({ entry, isSelf, selected, on
         data-member-entry-id={entry.id}
         aria-current={selected ? "true" : undefined}
         data-selected={selected ? "" : undefined}
-        className={`${MEMBER_TILE_MIN_H} relative w-full flex-row items-center gap-3 overflow-hidden px-4 py-3 text-left outline-none pointer-coarse:py-2 active:overlay-medium focus-visible:shadow-focus ${selected ? "bg-info-soft" : "group-hover/edit:overlay-subtle"}`}
+        className={`${MEMBER_TILE_MIN_H} relative w-full flex-row items-center gap-3 overflow-hidden px-4 py-list-row-inset pointer-fine:py-3 text-left outline-none active:overlay-medium focus-visible:shadow-focus ${selected ? "bg-info-soft" : "group-hover/edit:overlay-subtle"}`}
       >
         {tag ? <span id={`${id}-tag`} className="contents"><RoleCornerTag label={tag} /></span> : null}
         <MemberEntryAvatar entry={entry} context="list-row" />

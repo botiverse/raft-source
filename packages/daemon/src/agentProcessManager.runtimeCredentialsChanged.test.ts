@@ -15,6 +15,7 @@ import os from "node:os";
 import path from "node:path";
 import { asAxSurfaceText, sharedCredentialsAuthRuntime, type AgentConfig, type AgentMessage, type MachineToServerMessage } from "@botiverse/raft-shared";
 import { AgentProcessManager } from "./agentProcessManager";
+import { providerLimitsOf } from "./testing/providerLimitLedgerService";
 import { setDaemonFetchImplForTests } from "./daemonFetch";
 import type { ParsedEvent, RuntimeDriver } from "./drivers/index";
 import { promptConfig } from "./testing/promptFixture";
@@ -243,7 +244,7 @@ test("#46 regression: an auth error on the shared Codex sign-in keeps the proces
     expect(ap.sessionId, "its session is kept").toBe("session-1");
     expect(inactiveFrames(h)).toEqual([]);
     expect(h.m.lifecycleRecords.terminalFailures.has(AGENT)).toBe(false);
-    expect(h.manager.providerLimitLedger.invalidFor("shared:codex", agentConfig().model)).toMatchObject({ invalidReason: "user_reauth" });
+    expect(providerLimitsOf(h.manager).ledger.invalidFor("shared:codex", agentConfig().model)).toMatchObject({ invalidReason: "user_reauth" });
     expect(lastError(h)?.detail, "the user still sees what to do").toMatch(/not logged in/);
     expect(lastError(h)?.runtimeError?.requiredAction).toBe("user_reauth");
     expect(eventsNamed(h, "daemon.agent.credential_invalid.recorded").at(-1)?.attrs)
@@ -259,13 +260,13 @@ test("#46 regression: an auth error on the shared Codex sign-in keeps the proces
     expect(writes(h)).toBe(held);
     expect(ap.inbox.map((entry) => entry.content)).toEqual(expect.arrayContaining(["held 1", "held 2"]));
 
-    h.manager.noteRuntimeCredentialsChanged("codex", "login");
+    providerLimitsOf(h.manager).noteRuntimeCredentialsChanged("codex", "login");
     await settle(() => writes(h) > held);
 
     expect(writes(h), "the held deliveries go to the same process").toBeGreaterThan(held);
     expect(h.children, "neither stopped nor restarted").toHaveLength(1);
     expect(h.m.agents.get(AGENT)).toBe(ap);
-    expect(h.manager.providerLimitLedger.hasAnyInvalid()).toBe(false);
+    expect(providerLimitsOf(h.manager).ledger.hasAnyInvalid()).toBe(false);
     expect(clearedEvents(h).at(-1)?.attrs).toMatchObject({
       runtime: "codex", reason: "login", release_cause: "credentials_changed", credential_invalid_released: 1, credential_invalid_reason: "user_reauth",
     });
@@ -300,7 +301,7 @@ test("a process that exits while its credential is invalid keeps its restart sna
     await settle();
     expect(h.children, "not restarted into the same rejection").toHaveLength(1);
 
-    h.manager.noteRuntimeCredentialsChanged("codex", "login");
+    providerLimitsOf(h.manager).noteRuntimeCredentialsChanged("codex", "login");
     await settle(() => h.children.length > 1, 2_000);
 
     expect(h.children).toHaveLength(2);
@@ -332,7 +333,7 @@ test("a server start of an agent held for its invalid credential does not spawn;
     });
     expect(inactiveFrames(h)).toEqual([]);
 
-    h.manager.noteRuntimeCredentialsChanged("codex", "login");
+    providerLimitsOf(h.manager).noteRuntimeCredentialsChanged("codex", "login");
     await settle(() => h.children.length > 1, 2_000);
     expect(h.children).toHaveLength(2);
     const inbox = h.m.agents.get(AGENT)?.inbox.map((entry) => entry.content) ?? [];
@@ -367,8 +368,8 @@ test("a 402 billing hold holds a server start too; after the hold's deadline a s
 test("an agent with its own CODEX_HOME stays held after a Codex login: its credential did not change", async () => {
   await withManager(async (h) => {
     await idleAgentHitsError(h, agentConfig({ envVars: { CODEX_HOME: "/srv/codex-agent-1" } }), AUTH_ERROR);
-    h.manager.noteRuntimeCredentialsChanged("codex", "login");
-    expect(h.manager.providerLimitLedger.invalidFor(`agent:${AGENT}`, agentConfig().model)).toMatchObject({ invalidReason: "user_reauth" });
+    providerLimitsOf(h.manager).noteRuntimeCredentialsChanged("codex", "login");
+    expect(providerLimitsOf(h.manager).ledger.invalidFor(`agent:${AGENT}`, agentConfig().model)).toMatchObject({ invalidReason: "user_reauth" });
     expect(await deliveryReachesRuntime(h, "still held")).toBe(false);
     expect(clearedEvents(h).at(-1)?.attrs.credential_invalid_released).toBe(0);
   });
@@ -377,10 +378,10 @@ test("an agent with its own CODEX_HOME stays held after a Codex login: its crede
 test("a login for another runtime, or a logout, releases nothing; a login on the runtime lifts its unusable model", async () => {
   await withManager(async (h) => {
     await idleAgentHitsError(h, agentConfig(), AUTH_ERROR);
-    h.manager.noteRuntimeCredentialsChanged("claude", "login");
-    h.manager.noteRuntimeCredentialsChanged("kimi", "connect_provider");
-    h.manager.noteRuntimeCredentialsChanged("codex", "logout");
-    expect(h.manager.providerLimitLedger.hasAnyInvalid()).toBe(true);
+    providerLimitsOf(h.manager).noteRuntimeCredentialsChanged("claude", "login");
+    providerLimitsOf(h.manager).noteRuntimeCredentialsChanged("kimi", "connect_provider");
+    providerLimitsOf(h.manager).noteRuntimeCredentialsChanged("codex", "logout");
+    expect(providerLimitsOf(h.manager).ledger.hasAnyInvalid()).toBe(true);
     expect(await deliveryReachesRuntime(h, "still held")).toBe(false);
   });
   // Reconciler step 12 (Tenny msg 96fa8766, decision 2): a model the runtime
@@ -394,10 +395,10 @@ test("a login for another runtime, or a logout, releases nothing; a login on the
     const sticky = (h.m as unknown as { lifecycleRecords: { exitStreaks: { sticky: StickyFailureRecords } } }).lifecycleRecords.exitStreaks.sticky;
     const unusable = () => sticky.isUnusableModel(AGENT, "codex", agentConfig().model);
     expect(unusable()).toBe(true);
-    h.manager.noteRuntimeCredentialsChanged("claude", "login");
-    h.manager.noteRuntimeCredentialsChanged("codex", "logout");
+    providerLimitsOf(h.manager).noteRuntimeCredentialsChanged("claude", "login");
+    providerLimitsOf(h.manager).noteRuntimeCredentialsChanged("codex", "logout");
     expect(unusable()).toBe(true);
-    h.manager.noteRuntimeCredentialsChanged("codex", "login");
+    providerLimitsOf(h.manager).noteRuntimeCredentialsChanged("codex", "login");
     expect(unusable()).toBe(false);
   });
 }, 20_000);
@@ -430,7 +431,7 @@ test("a Codex login ends the provider-limit wait of an agent on the shared login
     await closeInsideQuotaBackoff(h, agentConfig());
     expect(h.m.lifecycleRecords.getProviderLimit("shared:codex")).toBeDefined();
 
-    h.manager.noteRuntimeCredentialsChanged("codex", "login");
+    providerLimitsOf(h.manager).noteRuntimeCredentialsChanged("codex", "login");
     await settle(() => h.children.length > 1, 2_000);
 
     expect(h.children, "started without waiting out the hour").toHaveLength(2);
@@ -446,7 +447,7 @@ test("a Codex login ends the provider-limit wait of an agent on the shared login
 test("a Codex login ends a provider-limit wait days long: the closed agent starts from its pending inbox at once", async () => {
   await withManager(async (h) => {
     await closeInsideQuotaBackoff(h, agentConfig(), 3 * 24 * HOUR_MS);
-    h.manager.noteRuntimeCredentialsChanged("codex", "login");
+    providerLimitsOf(h.manager).noteRuntimeCredentialsChanged("codex", "login");
     await settle(() => h.children.length > 1, 2_000);
     expect(h.children, "started without waiting for the reset").toHaveLength(2);
     expect(h.m.lifecycleRecords.getProviderLimit("shared:codex")).toBeUndefined();
@@ -457,15 +458,15 @@ test("a Codex login ends a provider-limit wait days long: the closed agent start
 test("the provider-limit wait stays for an agent with its own CODEX_HOME, after another runtime's login, and after a logout", async () => {
   await withManager(async (h) => {
     await closeInsideQuotaBackoff(h, agentConfig({ envVars: { CODEX_HOME: "/srv/codex-agent-1" } }));
-    h.manager.noteRuntimeCredentialsChanged("codex", "login");
+    providerLimitsOf(h.manager).noteRuntimeCredentialsChanged("codex", "login");
     await settle();
     expect(h.children).toHaveLength(1);
     expect(h.m.lifecycleRecords.getProviderLimit(`agent:${AGENT}`)).toBeDefined();
   });
   await withManager(async (h) => {
     await closeInsideQuotaBackoff(h, agentConfig());
-    h.manager.noteRuntimeCredentialsChanged("claude", "login");
-    h.manager.noteRuntimeCredentialsChanged("codex", "logout");
+    providerLimitsOf(h.manager).noteRuntimeCredentialsChanged("claude", "login");
+    providerLimitsOf(h.manager).noteRuntimeCredentialsChanged("codex", "logout");
     await settle();
     expect(h.children).toHaveLength(1);
     expect(h.m.lifecycleRecords.getProviderLimit("shared:codex")).toBeDefined();
@@ -504,7 +505,7 @@ test("a server features stop while the credential is invalid: no restart at the 
     expect(h.children).toHaveLength(1);
     expect(eventsNamed(h, "daemon.agent.credential_invalid.hold_renewed").length).toBeGreaterThanOrEqual(2);
 
-    h.manager.noteRuntimeCredentialsChanged("codex", "login");
+    providerLimitsOf(h.manager).noteRuntimeCredentialsChanged("codex", "login");
     await settle(() => h.children.length > 1, 2_000);
     expect(h.children).toHaveLength(2);
     expect(h.m.agents.get(AGENT)?.inbox.map((entry) => entry.content)).toEqual(expect.arrayContaining(["after the deadline"]));

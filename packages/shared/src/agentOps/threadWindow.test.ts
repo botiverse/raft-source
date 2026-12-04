@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { renderThreadWindow, THREAD_WINDOW_PREVIEW_CHARS } from "./passiveResources";
+import { agentHoldMessageShownWhole } from "../agentText/hold";
 
 describe("renderThreadWindow", () => {
   it("anchors the skipped line on the lowest shown seq and names the command for older messages", () => {
@@ -17,8 +18,8 @@ describe("renderThreadWindow", () => {
       "  │ @richard  root",
       "  ├ ⋯ 2 earlier messages skipped in this notice. Older: raft message read --target \"#ops:1a2b3c4d\" --before 8 ⋯",
       `  ├ Latest 2 ${"─".repeat(28)}`,
-      "  │ @scout 09:01  b",
-      "  │ @scout 09:00  a",
+      "  │ @scout 10-15 09:01Z  b",
+      "  │ @scout 10-15 09:00Z  a",
       `  └ ${"─".repeat(40)}`,
     ]);
   });
@@ -68,5 +69,13 @@ describe("renderThreadWindow", () => {
     const full = (content: string) => renderThreadWindow({ target: "#ops", omittedCount: 0, messages: [{ seq: 2, content: "short" }], start: { seq: 1, content } }).at(-1);
     expect(full("x".repeat(THREAD_WINDOW_PREVIEW_CHARS))).toBe(`  └ ${"─".repeat(40)}`);
     expect(full("x".repeat(THREAD_WINDOW_PREVIEW_CHARS + 1))).toBe("  └ Previews are truncated. Full text: raft message read --target \"#ops\"");
+  });
+
+  it("a held row is shown whole only when its preview is not cut and names no attachments", () => {
+    const row = (content: string, extra: Record<string, unknown> = {}) => ({ seq: 1, id: "m-1", content, ...extra });
+    expect(agentHoldMessageShownWhole(row("x".repeat(THREAD_WINDOW_PREVIEW_CHARS)))).toBe(true);
+    expect(agentHoldMessageShownWhole(row("x".repeat(THREAD_WINDOW_PREVIEW_CHARS + 1)))).toBe(false);
+    expect(agentHoldMessageShownWhole(row(`${"x".repeat(THREAD_WINDOW_PREVIEW_CHARS)}\n\n`))).toBe(true);
+    expect(agentHoldMessageShownWhole(row("see file", { attachments: [{ id: "f-1" }] }))).toBe(false);
   });
 });

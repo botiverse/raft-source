@@ -1,4 +1,4 @@
-import { Button, Dialog, DialogBody, DialogClose, DialogFooter, DialogHeader, DialogTitle, Field, FieldDescription, FieldError, FieldLabel, Input, Select, SelectContent, SelectIcon, SelectItem, SelectItemIndicator, SelectItemText, SelectList, SelectTrigger, SelectValue, Spinner } from "@botiverse/raft-ui";
+import { Button, Dialog, DialogBody, DialogClose, DialogFooter, DialogHeader, DialogTitle, Field, FieldError, FieldLabel, Input, Select, SelectContent, SelectIcon, SelectItem, SelectItemIndicator, SelectItemText, SelectList, SelectTrigger, SelectValue, Spinner } from "@botiverse/raft-ui";
 import { ChoiceList } from "@botiverse/raft-ui/wip";
 import type { ChoiceListGroup, ChoiceListItem } from "@botiverse/raft-ui/wip";
 import { getRuntimeDisplayName } from "@botiverse/raft-shared";
@@ -117,7 +117,8 @@ export function RuntimeProviderConnectDialog({
         value: provider.id,
         label: provider.label,
         searchText: [provider.label, provider.description, groupLabel(provider)].filter(Boolean).join(" "),
-        description: [
+        // The provider's own line and whether it is set up already are data about the row: meta.
+        meta: [
           provider.description ?? null,
           provider.configured
             ? <span key="configured" data-testid={`runtime-provider-configured-${provider.id}`}>{formatMessage({ id: "machine.runtimeAuth.provider.alreadyConfigured" })}</span>
@@ -251,7 +252,7 @@ export function RuntimeProviderConnectDialog({
             </div>
           ) : list.kind === "failed" ? (
             <Banner intent="warning" withIcon data-testid="runtime-provider-list-failed">
-              {formatMessage({ id: list.failure.messageId }, values)}
+              {list.failure.sentence ?? formatMessage({ id: list.failure.messageId }, values)}
             </Banner>
           ) : step === "choose" || !chosen ? (
             <div className="grid gap-3" data-testid="runtime-provider-choose">
@@ -294,7 +295,6 @@ export function RuntimeProviderConnectDialog({
                       </SelectList>
                     </SelectContent>
                   </Select>
-                  <FieldDescription>{formatMessage({ id: "machine.runtimeAuth.provider.endpointHint" })}</FieldDescription>
                 </Field>
               ) : null}
               {needsBaseUrl ? (
@@ -312,9 +312,7 @@ export function RuntimeProviderConnectDialog({
                     data-invalid={fieldError === "baseUrl" || undefined}
                     data-testid="runtime-provider-base-url"
                   />
-                  {fieldError === "baseUrl"
-                    ? <FieldError match>{formatMessage({ id: FIELD_MESSAGE.baseUrl })}</FieldError>
-                    : <FieldDescription>{formatMessage({ id: "machine.runtimeAuth.provider.baseUrlHint" })}</FieldDescription>}
+                  {fieldError === "baseUrl" ? <FieldError match>{formatMessage({ id: FIELD_MESSAGE.baseUrl })}</FieldError> : null}
                 </Field>
               ) : null}
               {needsModel ? (
@@ -330,9 +328,7 @@ export function RuntimeProviderConnectDialog({
                     data-invalid={fieldError === "model" || undefined}
                     data-testid="runtime-provider-model"
                   />
-                  {fieldError === "model"
-                    ? <FieldError match>{formatMessage({ id: FIELD_MESSAGE.model })}</FieldError>
-                    : <FieldDescription>{formatMessage({ id: "machine.runtimeAuth.provider.modelHint" })}</FieldDescription>}
+                  {fieldError === "model" ? <FieldError match>{formatMessage({ id: FIELD_MESSAGE.model })}</FieldError> : null}
                 </Field>
               ) : null}
               <Field invalid={fieldError === "apiKey"}>
@@ -361,7 +357,7 @@ export function RuntimeProviderConnectDialog({
               </p>
               {failure ? (
                 <Banner intent="warning" withIcon data-testid="runtime-provider-failed">
-                  {formatMessage({ id: failure.messageId }, values)}
+                  {failure.sentence ?? formatMessage({ id: failure.messageId }, values)}
                 </Banner>
               ) : null}
             </form>

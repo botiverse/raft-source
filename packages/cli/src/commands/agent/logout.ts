@@ -20,7 +20,7 @@ import { selfRevokeAgentKey } from "../../agentLogin/selfRevoke";
 import { AgentBootstrapError, resolveProfileDir, type AgentContext } from "../../auth/env";
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
-import { CliError, cliError } from "../../core/errors";
+import { CliError, cliError, listedCliErrorCode } from "../../core/errors";
 import { writeText } from "../../core/renderer";
 import {
   describeLogoutRevokeFailure,
@@ -47,7 +47,7 @@ Profile:
     const profileSlug = ctx.env.RAFT_PROFILE ?? ctx.env.SLOCK_PROFILE;
     if (!profileSlug) {
       throw cliError(
-        "LOGOUT_REQUIRES_PROFILE",
+        undefined,
         "No profile is selected. `raft agent logout` logs out a profile saved by `raft agent login`.",
         { suggestedNextAction: `Run \`${logoutCommandLine("<slug>")}\` with the profile's slug.` },
       );
@@ -56,7 +56,7 @@ Profile:
     try {
       profileDir = resolveProfileDir(profileSlug, ctx.env);
     } catch (err) {
-      if (err instanceof AgentBootstrapError) throw cliError(err.code, err.message, { cause: err });
+      if (err instanceof AgentBootstrapError) throw cliError(listedCliErrorCode(err.code), err.message, { cause: err });
       throw err;
     }
     const paths: LoginProfilePaths = { profileSlug, profileDir, credentialPath: path.join(profileDir, "credential.json") };
@@ -86,7 +86,7 @@ Profile:
       return;
     }
     const failure = describeLogoutRevokeFailure(outcome, credentialId, paths);
-    throw cliError(failure.code, failure.message, { suggestedNextAction: failure.suggestedNextAction });
+    throw cliError(listedCliErrorCode(failure.code), failure.message, { suggestedNextAction: failure.suggestedNextAction });
   },
 );
 

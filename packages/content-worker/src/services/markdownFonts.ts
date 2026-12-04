@@ -1,9 +1,8 @@
 /**
  * Raft's fonts for a Markdown page (markdown.ts, `MARKDOWN_FONT_FACES`), carried in the Worker's
- * bundle (wrangler.jsonc's `*.woff2` rule) and served beside the page under the version as
- * `_raft-fonts/<file>`, as the PDF viewer's files are (pdfViewer.ts): from the page's own origin,
- * under the frame's CSP as it is (its `font-src` is open to the version's own files), with
- * Porthole's headers for a version's file (`font/woff2`, its ETag, `immutable` once sealed).
+ * bundle (wrangler.jsonc's `*.woff2` rule) and served on each Artifact's own origin under
+ * `/_raft/static/fonts/<sha256_16>/<file>` (`staticAssets.ts`, `public, max-age=31536000, immutable`)
+ * and on the embed host under `/_embed/fonts/<file>` (`embed.ts`).
  *
  * The files are the web's (packages/web/src/assets/fonts, Google Fonts' Space Grotesk v22 and Space
  * Mono v17), byte for byte (test/markdown-fonts.test.ts). Both are under the SIL Open Font License

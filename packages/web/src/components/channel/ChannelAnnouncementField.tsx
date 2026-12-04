@@ -10,11 +10,11 @@ import type { ArtifactCard } from "@botiverse/raft-shared";
 
 import { artifactKindIcon, useConversationArtifacts } from "../../apps/artifacts";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
-import { setChannelAnnouncement, useChannelAnnouncement } from "../../store/channelAnnouncementStore";
+import { setChannelAnnouncement, useChannelAnnouncement, useChannelAnnouncementUnavailable } from "../../store/channelAnnouncementStore";
 import ConfirmDialog from "../ConfirmDialog";
 import SectionHeader from "../ui/SectionHeader";
 import { CHANNEL_ANNOUNCEMENT_ROW_ID } from "./channelAnnouncementParts";
-import { PinnedArtifactRow, PinnedEmptyRow } from "./PinnedArtifactRow";
+import { PinnedArtifactRow, PinnedEmptyRow, PinnedUnavailableRow } from "./PinnedArtifactRow";
 import type { PinnedArtifactActions } from "./PinnedArtifactRow";
 
 type Step =
@@ -31,6 +31,8 @@ type Step =
  *   change it (editChannelMetadata: the channel's owner, a server owner or admin), a ⋯ before the chevron whose
  *   menu offers Replace pin and Unpin (not coloured: the confirmation carries the consequence);
  * - without: for who may change it, a muted "Nothing pinned" and Pin an Artifact; no section at all for anyone else.
+ *   A joint a sharing server has pinned content off on (`announcementUnavailable`) can't be given one: instead of
+ *   Pin an Artifact, a line saying why (the server would refuse the pin).
  * Pin and Replace choose among the channel's own Artifacts (a Dialog md with a ChoiceList); Replace and Unpin then
  * confirm in a Dialog sm whose confirm is `primary`, not `danger`: nothing is deleted, the Artifact stays in the
  * channel and can be pinned again.
@@ -46,6 +48,7 @@ export function ChannelAnnouncementField({ channelId, channelName, channelType, 
   const { formatMessage } = useIntl();
   const headingId = useId();
   const announcement = useChannelAnnouncement(channelId, channelType);
+  const unavailable = useChannelAnnouncementUnavailable(channelId, channelType) !== undefined;
   const [step, setStep] = useState<Step>({ kind: "idle" });
   const close = useCallback(() => setStep({ kind: "idle" }), []);
   const startRemove = useCallback(() => setStep({ kind: "remove" }), []);
@@ -65,6 +68,8 @@ export function ChannelAnnouncementField({ channelId, channelName, channelType, 
     [canEdit, startReplace, startRemove],
   );
 
+  const isDm = channelType === "dm";
+
   // Not read yet, the flag off, or a channel that can't have one; and nothing to show someone who can't pin one.
   if (announcement === undefined || (announcement === null && !canEdit)) return null;
 
@@ -77,15 +82,18 @@ export function ChannelAnnouncementField({ channelId, channelName, channelType, 
       <ListRowGroup>
         {announcement ? (
           <PinnedArtifactRow channelId={channelId} announcement={announcement} onOpened={onOpened} actions={actions} />
+        ) : unavailable ? (
+          <PinnedUnavailableRow />
         ) : (
           <PinnedEmptyRow onPin={startSet} />
         )}
       </ListRowGroup>
 
-      {step.kind === "pick" ? (
+      {step.kind === "pick" && !unavailable ? (
         <AnnouncementPicker
           channelId={channelId}
           channelName={channelName}
+          isDm={isDm}
           mode={step.mode}
           currentId={announcement?.artifactId ?? null}
           onClose={close}
@@ -96,7 +104,10 @@ export function ChannelAnnouncementField({ channelId, channelName, channelType, 
       {step.kind === "replace" && announcement ? (
         <ConfirmDialog
           title={formatMessage({ id: "channel.announcement.replace.title" })}
-          message={formatMessage({ id: "channel.announcement.replace.body" }, { next: step.next.title, current: announcement.title, channel: channelName })}
+          message={formatMessage(
+            { id: isDm ? "channel.announcement.replace.dmBody" : "channel.announcement.replace.body" },
+            { next: step.next.title, current: announcement.title, channel: channelName },
+          )}
           confirmLabel={formatMessage({ id: "channel.announcement.details.replace" })}
           confirmVariant="primary"
           initialFocus="cancel"
@@ -109,7 +120,10 @@ export function ChannelAnnouncementField({ channelId, channelName, channelType, 
       {step.kind === "remove" && announcement ? (
         <ConfirmDialog
           title={formatMessage({ id: "channel.announcement.remove.title" })}
-          message={formatMessage({ id: "channel.announcement.remove.body" }, { title: announcement.title, channel: channelName })}
+          message={formatMessage(
+            { id: isDm ? "channel.announcement.remove.dmBody" : "channel.announcement.remove.body" },
+            { title: announcement.title, channel: channelName },
+          )}
           confirmLabel={formatMessage({ id: "channel.announcement.details.remove" })}
           confirmVariant="primary"
           initialFocus="cancel"
@@ -123,10 +137,11 @@ export function ChannelAnnouncementField({ channelId, channelName, channelType, 
   );
 }
 
-/** Pin / Replace pin: one of the channel's own Artifacts (the Files list), the one pinned now left out. */
-function AnnouncementPicker({ channelId, channelName, mode, currentId, onClose, onPicked, finalFocus }: {
+/** Pin / Replace pin: one of the conversation's own Artifacts (the Files list), the one pinned now left out. */
+function AnnouncementPicker({ channelId, channelName, isDm, mode, currentId, onClose, onPicked, finalFocus }: {
   channelId: string;
   channelName: string;
+  isDm: boolean;
   mode: "set" | "replace";
   currentId: string | null;
   onClose: () => void;
@@ -148,26 +163,39 @@ function AnnouncementPicker({ channelId, channelName, mode, currentId, onClose, 
     group: "here",
   })), [cards, formatCompactDate, formatMessage]);
   const chosenCard = cards.find((card) => card.id === chosen) ?? null;
-  const groups = useMemo(() => [{ value: "here", label: formatMessage({ id: "channel.announcement.picker.group" }, { channel: channelName }) }], [channelName, formatMessage]);
+  const groups = useMemo(() => [{
+    value: "here",
+    label: isDm
+      ? formatMessage({ id: "channel.announcement.picker.dmGroup" })
+      : formatMessage({ id: "channel.announcement.picker.group" }, { channel: channelName }),
+  }], [channelName, formatMessage, isDm]);
   const handleConfirm = useCallback(() => (chosenCard ? onPicked(chosenCard) : undefined), [chosenCard, onPicked]);
 
   const body = (
     <div className="stack-y-3">
-      <p className="text-subhead text-foreground-muted">{formatMessage({ id: "channel.announcement.picker.lead" }, { channel: channelName })}</p>
+      <p className="text-subhead text-foreground-muted">
+        {isDm
+          ? formatMessage({ id: "channel.announcement.picker.dmLead" }, { peer: channelName })
+          : formatMessage({ id: "channel.announcement.picker.lead" }, { channel: channelName })}
+      </p>
       {view.status === "loading" || view.status === "hidden" ? (
         <p className="text-callout text-foreground-hint" role="status">{formatMessage({ id: "channel.announcement.picker.loading" })}</p>
       ) : view.status === "failed" ? (
         <div className="flex flex-col items-start gap-2" role="alert">
-          <p className="text-callout text-foreground-muted">{formatMessage({ id: "channel.announcement.picker.failed" })}</p>
+          <p className="text-callout text-foreground-muted">{formatMessage({ id: isDm ? "channel.announcement.picker.dmFailed" : "channel.announcement.picker.failed" })}</p>
           <Button type="button" size="md" variant="outline" onClick={retry}>{formatMessage({ id: "channel.announcement.picker.retry" })}</Button>
         </div>
       ) : (
         <ChoiceList
-          aria-label={formatMessage({ id: "channel.announcement.picker.label" }, { channel: channelName })}
+          aria-label={isDm
+            ? formatMessage({ id: "channel.announcement.picker.dmLabel" }, { peer: channelName })
+            : formatMessage({ id: "channel.announcement.picker.label" }, { channel: channelName })}
           searchLabel={formatMessage({ id: "channel.announcement.picker.search" })}
           clearSearchLabel={formatMessage({ id: "channel.announcement.picker.clearSearch" })}
           noMatchLabel={formatMessage({ id: "channel.announcement.picker.noMatch" })}
-          empty={formatMessage({ id: "channel.announcement.picker.empty" }, { channel: channelName })}
+          empty={isDm
+            ? formatMessage({ id: "channel.announcement.picker.dmEmpty" })
+            : formatMessage({ id: "channel.announcement.picker.empty" }, { channel: channelName })}
           groups={groups}
           items={items}
           value={chosen}

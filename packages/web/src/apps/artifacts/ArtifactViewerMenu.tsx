@@ -1,34 +1,34 @@
-import { useCallback, useMemo, useRef, useState } from "react";
-import type { Ref, RefObject } from "react";
+import { Fragment, useCallback, useMemo, useRef, useState } from "react";
+import type { ReactNode, Ref, RefObject } from "react";
 import { useIntl } from "react-intl";
 import {
-  Code,
+  Bug,
   Download,
   EllipsisVertical,
   Files,
   Flag,
   FolderDown,
-  Forward,
+  GitFork,
   Link,
-  MonitorSmartphone,
   Pencil,
-  Search,
+  Share,
   SquareDashedMousePointer,
   Trash2,
-  Users,
 } from "lucide-react";
 import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuItemLabel,
   DropdownMenuSeparator,
-  DropdownMenuSubmenu,
-  DropdownMenuSubmenuTrigger,
   DropdownMenuTrigger,
   PanelAction,
+  Text,
+  helperText,
   useToast,
 } from "@botiverse/raft-ui";
+import type { DialogContentProps } from "@botiverse/raft-ui";
 import {
   CommentIcon,
   FollowArtifactIcon,
@@ -47,11 +47,11 @@ import { artifactErrorCode } from "./artifactApi";
 import { artifactEmbedCode, copyTextLater, offersEmbed } from "./artifactEmbed";
 import type { LaterCopy } from "./artifactEmbed";
 import { artifactUrl } from "./artifactLinks";
-import { artifactSource, deleteArtifactHere, renameArtifactHere } from "./artifactSource";
+import { currentOwnFollowSeq, useOwnFollow } from "./artifactOwnFollows";
+import { artifactSource, deleteArtifactHere, renameArtifactHere, setArtifactFollowingHere } from "./artifactSource";
 import { useCommentWritesOnArtifact } from "./artifactCommentWrites";
 import { useArtifactDownload } from "./artifactDownloads";
-import { ArtifactShareFileItem } from "./ArtifactShareFileItem";
-import { ArtifactScopeMenuItem, ArtifactVisibilityOptions, artifactVisibility } from "./ArtifactScopeLabel";
+import { artifactVisibility } from "./ArtifactScopeLabel";
 import type { ArtifactVisibility } from "./ArtifactScopeLabel";
 import { artifactShareHost, artifactShareNoteKey } from "./artifactShareHost";
 import { startArtifactForkNote } from "./artifactForkInRaft";
@@ -61,11 +61,13 @@ import { currentArtifactServerName } from "./artifactServerName";
 import { ArtifactRenameDialog } from "./ArtifactRenameDialog";
 import { ArtifactVersionHistoryMenuItem } from "./ArtifactVersionHistory";
 import { ArtifactOpenElsewhereItem } from "./ArtifactOpenElsewhereItem";
+import { useArtifactOpenElsewhereShown } from "./artifactWindowOpening";
 import type { PickVersion } from "./ArtifactVersionHistory";
-import { ColumnMoveMenuItems } from "../../components/layout/appPanelHead";
+import { ColumnMoveMenuItems, useColumnMoveItems } from "../../components/layout/appPanelHead";
 import { readsAsOutsider, readsInOwnServer } from "./artifactOwnServer";
 import { artifactAbuseHref } from "./artifactAbuseReport";
 import { ArtifactHostMenuItems } from "./artifactHostMenu";
+import { artifactHostMenuShown } from "./artifactPageOpening";
 import { useArtifactSettle } from "./useArtifactSettle";
 import type { ArtifactSettle } from "./useArtifactSettle";
 import { ArtifactSettleMenuItem } from "./ArtifactSettledParts";
@@ -135,7 +137,7 @@ export interface ArtifactRename {
 export interface ArtifactViewerActions {
   /** The data as shown: the viewer data with what this reader's writes changed (home, capabilities). */
   view: ArtifactViewerData | null;
-  /** What this reader may move it to; null: no Visibility (the chip and ⋯'s, one rule). */
+  /** What this reader may move it to; null: read-only Who can open in Share (#proj-workspace:#375). */
   visibility: ArtifactVisibility | null;
   following: boolean;
   toggleFollow: () => void;
@@ -150,11 +152,10 @@ export interface ArtifactViewerActions {
   /** Settle or Unsettle (#334); null where the card says nothing of it (the flag off) or the reader may not comment. */
   settle: ArtifactSettle | null;
   /**
-   * ⋯'s Embed (#proj-workspace:#260, artifactEmbed.ts): a public Artifact's embed code copied; on one this reader
-   * may make public, the turn-on-link-sharing confirmation first, then the code copied. Null where it isn't offered
-   * (embeds off, a kind the embed page doesn't frame, or not public and the reader may not make it so).
+   * Copy embed code from inside the Share panel (#proj-workspace:#375): copies silently when already public (`"copied"`,
+   * so the panel shows inline "Copied ✓" instead of a duplicate toast), or opens the public confirmation (`"confirm"`).
    */
-  embed: (() => void) | null;
+  embedInPanel: (() => Promise<"copied" | "confirm" | "failed">) | null;
   /** The dialogs' state, for ArtifactViewerDialogs. */
   dialogs: {
     sharing: boolean;
@@ -214,11 +215,13 @@ export function useArtifactViewerActions(data: ArtifactViewerData | null, shownK
     if (on) setWritten({ on, shownKey: requestKey, ...change });
   }, []);
   const id = view?.card.id ?? null;
-  const following = followChange ?? view?.following ?? false;
+  const followBaselineSeq = useMemo(() => (data && shownKey ? currentOwnFollowSeq() : 0), [data, shownKey]);
+  const sharedFollow = useOwnFollow(id, followBaselineSeq);
+  const following = sharedFollow ?? followChange ?? view?.following ?? false;
   const toggleFollow = useCallback(() => {
     if (!id) return;
     trackArtifactViewerAction(following ? "unfollow" : "follow");
-    void artifactSource().setFollowing(id, !following).then((answer) => setFollowChange(answer.following), () => {});
+    void setArtifactFollowingHere(id, !following).then((answer) => setFollowChange(answer.following), () => {});
   }, [id, following]);
   /**
    * Where it lives now and what this viewer may do there, read again: after a move whose answer
@@ -296,14 +299,15 @@ export function useArtifactViewerActions(data: ArtifactViewerData | null, shownK
     [mayRename, renaming, startRename, cancelRename, saveTitle],
   );
   const askDelete = useCallback(() => setConfirmDelete(true), []);
+  // Share panel open already tracked `share_open`; opening ForwardDialog from inside Share does not double-count it.
   const openShare = useCallback(() => {
-    trackArtifactViewerAction("share_open");
     setSharing(true);
   }, []);
   const openFork = useCallback(() => {
+    trackArtifactViewerAction("share_open");
     if (id) startArtifactForkNote(artifactShareNoteKey(id), formatMessage);
-    openShare();
-  }, [id, formatMessage, openShare]);
+    setSharing(true);
+  }, [id, formatMessage]);
   const capabilities = view?.capabilities;
   const closeSharing = useCallback(() => setSharing(false), []);
   const handleShared = useCallback((home: ArtifactHome) => {
@@ -327,7 +331,7 @@ export function useArtifactViewerActions(data: ArtifactViewerData | null, shownK
   }, [widen]);
   // Link sharing off through unpublish asks as the previewed narrowing does, from either route.
   const askUnpublish = useCallback(() => setNarrowing("unpublish"), []);
-  // ⋯'s Embed: the code for this Artifact (its id and the title shown), copied with the app's toast.
+  // Share's Copy embed code: the code for this Artifact (its id and the title shown).
   const embedOrigin = useArtifactsEmbedOrigin();
   const embedOffer = view ? offersEmbed(embedOrigin, view) : null;
   const embedCode = embedOrigin && view ? artifactEmbedCode(embedOrigin, view.card.id, view.card.title) : null;
@@ -338,19 +342,24 @@ export function useArtifactViewerActions(data: ArtifactViewerData | null, shownK
       toast.success(formatMessage({ id: "artifacts.menu.embedCopied" }));
     } else if (result === "failed") toast.warning(formatMessage({ id: "artifacts.frame.copyFailed" }));
   }, [formatMessage, toast]);
-  const embed = useMemo(() => {
+  const embedInPanel = useMemo(() => {
     if (embedOffer === null || embedCode === null) return null;
-    return () => {
+    return async (): Promise<"copied" | "confirm" | "failed"> => {
       if (embedOffer === "copy") {
-        // In the click: the code is known now.
-        void copyTextToClipboard(embedCode, undefined, { view: ownerWindow }).then(() => "copied" as const, () => "failed" as const).then(copiedEmbed);
-      } else {
-        // Not public yet: the turn-on-link-sharing confirmation, as Who can see's, Embed's words in it.
-        setEmbedding(true);
-        setNarrowing("public");
+        try {
+          await copyTextToClipboard(embedCode, undefined, { view: ownerWindow });
+          trackArtifactViewerAction("embed_copy");
+          return "copied";
+        } catch {
+          toast.warning(formatMessage({ id: "artifacts.frame.copyFailed" }));
+          return "failed";
+        }
       }
+      setEmbedding(true);
+      setNarrowing("public");
+      return "confirm";
     };
-  }, [embedOffer, embedCode, copiedEmbed, ownerWindow]);
+  }, [embedOffer, embedCode, ownerWindow, toast, formatMessage]);
   const widenPublicNow = useCallback(async () => {
     if (!embedding || embedCode === null) {
       await widen("public");
@@ -364,7 +373,7 @@ export function useArtifactViewerActions(data: ArtifactViewerData | null, shownK
     await shared;
     copiedEmbed(await copied);
   }, [widen, embedding, embedCode, copiedEmbed, ownerWindow]);
-  // One set of visibility rules for the chip a manager clicks and the ⋯ menu.
+  // Visibility choices for Share's Who can open Select (#proj-workspace:#375).
   const visibility = useMemo(
     () => (view ? artifactVisibility(view, { onWiden: askWiden, onUnpublish: askUnpublish, onNarrow: setNarrowing }) : null),
     [view, askWiden, askUnpublish],
@@ -381,17 +390,17 @@ export function useArtifactViewerActions(data: ArtifactViewerData | null, shownK
     readHomeAgain,
     rename,
     settle,
-    embed,
+    embedInPanel,
     dialogs: { sharing, closeSharing, handleShared, narrowing, closeNarrowing, narrowed, unpublishNow: unpublish, widenPublicNow, embedding, confirmDelete, cancelDelete, confirmDeleteNow },
-  }), [view, visibility, following, toggleFollow, openShare, openFork, askDelete, readHomeAgain, rename, settle, embed, sharing, closeSharing, handleShared, narrowing, closeNarrowing, narrowed, unpublish, widenPublicNow, embedding, confirmDelete, cancelDelete, confirmDeleteNow]);
+  }), [view, visibility, following, toggleFollow, openShare, openFork, askDelete, readHomeAgain, rename, settle, embedInPanel, sharing, closeSharing, handleShared, narrowing, closeNarrowing, narrowed, unpublish, widenPublicNow, embedding, confirmDelete, cancelDelete, confirmDeleteNow]);
 }
 
-/** What ⋯'s items open: Send to conversation, a smaller home's confirmation, Rename Artifact, Delete's. */
+/** What Share and ⋯'s items open: Send to conversation, home confirmations, Rename Artifact, Delete's. */
 export function ArtifactViewerDialogs({ data, actions, finalFocus, menuFocus }: {
   data: ArtifactViewerData;
   actions: ArtifactViewerActions;
-  /** Where focus goes back when a narrowing dialog closes: the meta line's scope label (a button on both shells). */
-  finalFocus: RefObject<HTMLElement | null>;
+  /** Where focus goes back when a home confirmation closes: the open Share panel's Who can open Select, else its header trigger. */
+  finalFocus: DialogContentProps["finalFocus"];
   /** Where focus goes back when Rename Artifact closes: ⋯, which opened it. */
   menuFocus: RefObject<HTMLElement | null>;
 }) {
@@ -434,9 +443,9 @@ export function ArtifactViewerDialogs({ data, actions, finalFocus, menuFocus }: 
 export interface ArtifactMenuFold {
   comments: { open: boolean; label: string; onOpenChange: (open: boolean) => void } | null;
   /**
-   * Comment mode's head controls, folded where the head has no room (#189 rule 6): the Comment button (pressed in
-   * comment mode), its ▾'s Show All Comments and Doesn't display well here (`reportDisplay`, where the reader may
-   * comment: #proj-workspace:#243), and Retry where the head shows it.
+   * Comment mode's head controls, folded where the head has no room (#189 rule 6): the Comment toggle (pressed in
+   * comment mode), Show All Comments (the Comments toggle's), Doesn't display well here on a page with blocks to pick
+   * (`reportDisplay`, where the reader may comment: #proj-workspace:#243), and Retry where the head shows it.
    */
   review?: {
     commenting: boolean;
@@ -444,15 +453,11 @@ export interface ArtifactMenuFold {
     onToggle: (pressed: boolean) => void;
     showAllLabel: string;
     onShowAll: () => void;
-    retry: { label: string; onSelect: () => void } | null;
+    retry: { label: string; description: string; onSelect: () => void } | null;
     reportDisplay: { label: string; onSelect: () => void } | null;
   } | null;
-  /** The head's visibility chip, folded with them: ⋯'s Visibility where the reader can change it, else where it lives. */
-  scope?: boolean;
-  /** Fork in Raft (#proj-workspace:#140), where the header is compact: the menu's first item, not a labelled button. */
+  /** Fork in Raft (#proj-workspace:#140), where the header is compact: with the menu's sharing items, not a labelled button. */
   fork?: { label: string; onSelect: () => void } | null;
-  /** Find in page (artifactFind), folded from the head: it opens the find bar, whose field takes focus. */
-  find?: { label: string; onSelect: () => void } | null;
 }
 
 /**
@@ -461,28 +466,23 @@ export interface ArtifactMenuFold {
  *
  * `surface` is where it is drawn, and decides only what makes no sense
  * there: on the Artifact's own page ("page") there is no "Open in new page"
- * (it is that page) and nothing to expand (the page is the whole window);
- * Copy link is in its top bar, so here only where that bar folds it in (a
- * phone, `onCopyLink`). Everything else comes from the capabilities and
- * where it lives, the same on both.
+ * (it is that page) and nothing to expand (the page is the whole window).
+ * Copy link stays in ⋯ on every surface (#proj-workspace:#375), while Who can
+ * open, Send to conversation and Copy embed code live in ArtifactShareMenu.
  *
- * After what the head folded in, four groups, each two apart by a separator,
- * an empty one left out with its separator (#proj-workspace:#169, xxchan's
- * mockup): taking it elsewhere (Copy link, Embed, Send to conversation, Who
- * can see ›), the Artifact itself (Settle or Unsettle first, #334; Rename, Version history › but for another
- * server's reader, who reads the current version only, Files,
- * then Download, or Download all (one zip) for more than one file:
- * useArtifactDownload: none for another server's reader; then Share, the
- * file itself to the system share sheet, where the browser can), this reader's own
- * (Follow or Unfollow, a member of the Artifact's own server's only: another
- * server's reader gets nothing from following it; Doesn't display well here
- * where the reader may comment but there is no comment mode, so no Comment
- * button's ▾ to hold it, Move Left / Move Right), then Delete. The menu is
- * the Artifact's own, so its items don't name it again
- * (Raft DS writing.md, "Actions and their dialogs", raft-design #1090); the
- * dialog an item opens may (Rename opens Rename Artifact, Delete asks "Delete
- * this Artifact?" and its red button says Delete Artifact). No trailing "…"
- * (Raft DS DropdownMenu, writing.md).
+ * Seven groups (updated in #proj-workspace:#375, #386 and #408), a separator only
+ * between two with items, an empty one left out: opening it elsewhere (Open in
+ * new page or window, the App's Desktop mode); sharing & download (Share when
+ * folded from a narrow phone head, Copy link, Fork in Raft when compact,
+ * Download / Download all); review & follow (Follow or Unfollow for a member
+ * of its own server, folded comment controls, Comments, Report a display
+ * problem, Version history ›, Files); Move Left / Move Right; changing it
+ * (Rename, Settle or Unsettle, #334); Delete; Report abuse. The menu is the
+ * Artifact's own, so its items don't name it again (Raft DS writing.md,
+ * "Actions and their dialogs", raft-design #1090); the dialog an item opens
+ * may (Rename opens Rename Artifact, Delete asks "Delete this Artifact?" and
+ * its red button says Delete Artifact). No trailing "…" (Raft DS DropdownMenu,
+ * writing.md).
  *
  * No Copy for AI, Open in ChatGPT or Open in Claude here (xxchan): a
  * signed-in reader, of its own server or another, has their agents in Raft
@@ -491,13 +491,11 @@ export interface ArtifactMenuFold {
 export function ArtifactViewerMenu({
   data,
   surface,
-  visibility,
   following,
   onToggleFollow,
   onDelete,
-  onSend,
   onCopyLink,
-  onEmbed = null,
+  onShare = null,
   onRename,
   settle = null,
   onPickVersion,
@@ -510,20 +508,16 @@ export function ArtifactViewerMenu({
 }: {
   data: ArtifactViewerData;
   surface: "viewer" | "page";
-  /** What this viewer may move it to; null: no Visibility item. */
-  visibility: ArtifactVisibility | null;
   following: boolean;
   onToggleFollow: () => void;
   onDelete: () => void;
-  /** "Send to conversation" (F21); null: not in ⋯, the header has it as Fork in Raft (#proj-workspace:#140). */
-  onSend: (() => void) | null;
-  /** Copy link here; null: the surface has it elsewhere (the page's top bar). */
+  /** Copy link, always present in ⋯ on every surface (#proj-workspace:#375). */
   onCopyLink: (() => void) | null;
-  /** Embed (useArtifactViewerActions' `embed`), after where Copy link is; null or absent: not offered. */
-  onEmbed?: (() => void) | null;
+  /** Share folded into ⋯ only when a narrow phone header cannot fit the Share button (#375). */
+  onShare?: (() => void) | null;
   /** Rename: opens Rename Artifact; null where the reader may not (no `capabilities.publish`). */
   onRename: (() => void) | null;
-  /** Settle or Unsettle (#334), leading the Artifact-itself group; null or absent: not offered. */
+  /** Settle or Unsettle (#334), after Rename; null or absent: not offered. */
   settle?: ArtifactSettle | null;
   onPickVersion: PickVersion;
   /** On a phone, Version history opens its sheet. */
@@ -533,9 +527,8 @@ export function ArtifactViewerMenu({
   /**
    * Doesn't display well here (#proj-workspace:#243): opens the comment list's box with what it measured
    * (useArtifactDisplayReport); null or
-   * absent where the reader may not comment (`capabilities.comment`), or where it is the Comment button's ▾'s
-   * (an HTML page's split button; folded in, it is `fold.review.reportDisplay`). A page with no block to pick has
-   * one Comments button and no ▾, so it is here.
+   * absent where the reader may not comment (`capabilities.comment`), or where comment mode's controls are folded
+   * in with it (`fold.review.reportDisplay`).
    */
   onReportDisplay?: (() => void) | null;
   fold?: ArtifactMenuFold | null;
@@ -545,9 +538,9 @@ export function ArtifactViewerMenu({
 }) {
   const { formatMessage } = useIntl();
   const { card, capabilities } = data;
-  // Rename, Doesn't display well here and Find in page hand focus to what they open (Rename Artifact, the comment
-  // list's box, the find bar's field), and Files to the panel it opens: closing, the menu doesn't take it back to ⋯
-  // (the dialog, or Esc in the panel, gives it back).
+  // Rename, Doesn't display well here and Share (when folded) hand focus to what they open (Rename
+  // Artifact, the comment list's box, the Share sheet), and Files to the panel it opens:
+  // closing, the menu doesn't take it back to ⋯ (the dialog, or Esc in the panel, gives it back).
   const handsFocus = useRef(false);
   const rename = useCallback(() => {
     handsFocus.current = true;
@@ -557,6 +550,10 @@ export function ArtifactViewerMenu({
     handsFocus.current = true;
     onOpenFiles?.();
   }, [onOpenFiles]);
+  const openShare = useCallback(() => {
+    handsFocus.current = true;
+    onShare?.();
+  }, [onShare]);
   const reportDisplay = useCallback(() => {
     handsFocus.current = true;
     onReportDisplay?.();
@@ -572,11 +569,6 @@ export function ArtifactViewerMenu({
     handsFocus.current = true;
     foldedWrite?.();
   }, [foldedWrite]);
-  const foldedFind = fold?.find?.onSelect;
-  const openFind = useCallback(() => {
-    handsFocus.current = true;
-    foldedFind?.();
-  }, [foldedFind]);
   const finalFocus = useCallback(() => {
     const toTrigger = !handsFocus.current;
     handsFocus.current = false;
@@ -588,23 +580,162 @@ export function ArtifactViewerMenu({
   const testId = surface === "page" ? "artifact-page-menu" : "artifact-viewer-menu";
   const download = useArtifactDownload(data);
   const review = fold?.review ?? null;
-  // The viewer's Open in New Page is always here, first (a desktop head and a phone's have no button for it).
-  const openHere = surface === "viewer";
-  const scopeFolded = !!fold?.scope && !visibility;
-  const folded = openHere || scopeFolded || review !== null || fold?.comments != null || fold?.find != null || fold?.fork != null;
-  const shares = onCopyLink !== null || onEmbed !== null || onSend !== null || visibility !== null;
+  // Shown first when available (#399 omits it inside an Artifact mini window and in standalone mobile PWAs).
+  const openElsewhereShown = useArtifactOpenElsewhereShown();
+  const openHere = surface === "viewer" && openElsewhereShown;
   // Another server's reader reads the current version only (the server's accessOf historyLimited: its versions
   // list just that one, any other is not found), so no Version history for them.
   const versionHistory = readsInOwnServer(card);
-  const itself = settle !== null || !!onRename || versionHistory || (!!onOpenFiles && data.files.length > 0) || download !== null;
   // Follow is the Artifact's own server's (readsInOwnServer): another server's reader would follow nothing.
   const follow = readsInOwnServer(card);
-  // What of the reader's own group this menu knows it draws; Move Left / Move Right are ColumnMoveMenuItems' to know.
-  const own = follow || !!onReportDisplay;
   // Another server's reader of a public Artifact: Report abuse, last and apart, as on the public page (the Artifacts
   // feature matrix, xxchan and Kirby 2026-11-10): they have none of its server's people to tell. A mail naming the link.
   const reportAbuse = readsAsOutsider(card) ? artifactAbuseHref(artifactUrl(card.id), formatMessage({ id: "artifacts.public.reportSubject" })) : null;
   const reportAbuseLabel = formatMessage({ id: "artifacts.public.reportAbuse" });
+  // Menu groups (raft-design #1435, #proj-mobile:#366):
+  // 1. Open in new page (desktop viewer only)
+  // 2. Copy link, Download, Follow / Unfollow (and Share / Fork in Raft when folded)
+  // 3. Version history, Files (and folded review/comments when on a narrow desktop card)
+  // 4. Report a display problem, Desktop mode (display-related actions together)
+  // 5. Move Left / Right (desktop multi-column)
+  // 6. Rename, Settle, Delete
+  // 7. Report abuse (outsider only)
+  const filesShown = !!onOpenFiles && data.files.length > 0;
+  const hostShown = surface === "page" && artifactHostMenuShown();
+  const moves = useColumnMoveItems("artifact");
+  const shareGroup = onShare !== null || onCopyLink !== null || download !== null || follow || fold?.fork != null;
+  const historyFilesGroup = versionHistory || filesShown || review !== null || fold?.comments != null;
+  const displayGroup = !!review?.reportDisplay || !!onReportDisplay || hostShown;
+  const changeGroup = !!onRename || settle !== null || capabilities.delete;
+  const groups: Array<{ key: string; items: ReactNode }> = [];
+  if (openHere) groups.push({ key: "open", items: <ArtifactOpenElsewhereItem card={card} /> });
+  if (shareGroup) groups.push({ key: "share", items: (
+    <>
+      {onShare ? (
+        <DropdownMenuItem onClick={openShare} data-testid={`${testId}-share-panel`}>
+          <Share />
+          {formatMessage({ id: "artifacts.shareMenu.button" })}
+        </DropdownMenuItem>
+      ) : null}
+      {onCopyLink ? (
+        <DropdownMenuItem onClick={onCopyLink} data-testid={`${testId}-copy-link`}>
+          <Link />
+          {formatMessage({ id: "artifacts.menu.copyLink" })}
+        </DropdownMenuItem>
+      ) : null}
+      {download ? (
+        <DropdownMenuItem onClick={download.download} data-testid="artifact-viewer-menu-download" data-download={download.all ? "zip" : "file"}>
+          {download.all ? <FolderDown /> : <Download />}
+          {formatMessage({ id: download.all ? "artifacts.menu.downloadAll" : "artifacts.menu.download" })}
+        </DropdownMenuItem>
+      ) : null}
+      {follow ? (
+        <DropdownMenuItem onClick={onToggleFollow} data-testid="artifact-viewer-menu-follow">
+          {following ? <UnfollowArtifactIcon /> : <FollowArtifactIcon />}
+          {formatMessage({ id: following ? "artifacts.menu.unfollow" : "artifacts.menu.follow" })}
+        </DropdownMenuItem>
+      ) : null}
+      {fold?.fork ? (
+        <DropdownMenuItem onClick={fold.fork.onSelect} data-testid="artifact-viewer-menu-fork">
+          <GitFork />
+          {fold.fork.label}
+        </DropdownMenuItem>
+      ) : null}
+    </>
+  ) });
+  if (historyFilesGroup) groups.push({ key: "history", items: (
+    <>
+      {versionHistory ? <ArtifactVersionHistoryMenuItem data={data} phone={phone} onPick={onPickVersion} onOpenSheet={onOpenVersions} /> : null}
+      {filesShown ? (
+        <DropdownMenuItem onClick={openFiles} data-testid="artifact-viewer-menu-files">
+          <Files />
+          {formatMessage({ id: "artifacts.menu.files" })}
+        </DropdownMenuItem>
+      ) : null}
+      {review ? (
+        <>
+          {foldedWrite ? (
+            <DropdownMenuItem onClick={writeFolded} data-testid="artifact-viewer-menu-write">
+              <CommentIcon />
+              {review.label}
+            </DropdownMenuItem>
+          ) : (
+            <DropdownMenuCheckboxItem checked={review.commenting} onCheckedChange={review.onToggle} closeOnClick data-testid="artifact-viewer-menu-comment">
+              <SquareDashedMousePointer />
+              {review.label}
+            </DropdownMenuCheckboxItem>
+          )}
+          <DropdownMenuItem onClick={review.onShowAll} data-testid="artifact-viewer-menu-show-all-comments">
+            <CommentIcon />
+            {review.showAllLabel}
+          </DropdownMenuItem>
+        </>
+      ) : null}
+      {fold?.comments ? (
+        <DropdownMenuCheckboxItem
+          checked={fold.comments.open}
+          onCheckedChange={fold.comments.onOpenChange}
+          closeOnClick
+          data-testid="artifact-viewer-menu-comments"
+        >
+          <CommentIcon />
+          {fold.comments.label}
+        </DropdownMenuCheckboxItem>
+      ) : null}
+      {review?.retry ? (
+        <DropdownMenuItem onClick={review.retry.onSelect} data-testid="artifact-viewer-menu-drafts-retry">
+          <span className="flex min-w-0 flex-1 flex-col">
+            <DropdownMenuItemLabel className="flex-none">{review.retry.label}</DropdownMenuItemLabel>
+            <Text.Sans render={<span />} size="caption" variant="muted" className="font-normal">
+              {helperText(review.retry.description, { why: "recovery", about: "drafts" })}
+            </Text.Sans>
+          </span>
+        </DropdownMenuItem>
+      ) : null}
+    </>
+  ) });
+  if (displayGroup) groups.push({ key: "display", items: (
+    <>
+      {review?.reportDisplay ? (
+        <DropdownMenuItem onClick={reportFolded} data-testid="artifact-viewer-menu-display-report">
+          <Bug />
+          {review.reportDisplay.label}
+        </DropdownMenuItem>
+      ) : null}
+      {onReportDisplay ? (
+        <DropdownMenuItem onClick={reportDisplay} data-testid="artifact-viewer-menu-display-report">
+          <Bug />
+          {formatMessage({ id: "artifacts.menu.displayReport" })}
+        </DropdownMenuItem>
+      ) : null}
+      {hostShown ? <ArtifactHostMenuItems /> : null}
+    </>
+  ) });
+  // In the row's column: Move Left / Move Right where it can move (#189 rule 7), this reader's layout.
+  if (moves.length > 0) groups.push({ key: "moves", items: <ColumnMoveMenuItems region="artifact" /> });
+  if (changeGroup) groups.push({ key: "change", items: (
+    <>
+      {onRename ? (
+        <DropdownMenuItem onClick={rename} data-testid={`${testId}-rename`}>
+          <Pencil />
+          {formatMessage({ id: "artifacts.menu.rename" })}
+        </DropdownMenuItem>
+      ) : null}
+      {settle ? <ArtifactSettleMenuItem settle={settle} testId={`${testId}-settle`} /> : null}
+      {capabilities.delete ? (
+        <DropdownMenuItem onClick={onDelete} data-testid="artifact-viewer-menu-delete">
+          <Trash2 />
+          {formatMessage({ id: "artifacts.menu.deleteAsk" })}
+        </DropdownMenuItem>
+      ) : null}
+    </>
+  ) });
+  if (reportAbuse) groups.push({ key: "report-abuse", items: (
+    <DropdownMenuItem render={<a href={reportAbuse} aria-label={reportAbuseLabel} />} data-testid="artifact-viewer-menu-report-abuse">
+      <Flag />
+      {reportAbuseLabel}
+    </DropdownMenuItem>
+  ) });
   return (
     <DropdownMenu>
       <Tooltip content={moreLabel}>
@@ -617,164 +748,12 @@ export function ArtifactViewerMenu({
         />
       </Tooltip>
       <DropdownMenuContent side="bottom" align="end" sideOffset={4} finalFocus={finalFocus} aria-label={moreLabel} data-testid={testId}>
-        {/* In the App, where it declared its own items, they come first: the page's bar is the only one (artifactHostMenu). */}
-        {surface === "page" ? <ArtifactHostMenuItems /> : null}
-        {/* The viewer's first item, for every kind (the head has Expand beside ⋯; leaving the conversation is here).
-            Open in new page is the page itself on the Artifact's own page. */}
-        {openHere ? <ArtifactOpenElsewhereItem card={card} /> : null}
-        {/* Where the header is compact, its Fork in Raft comes next: the one primary action, folded in
-            (#proj-workspace:#140), so a long label never squeezes the title. Then a phone's head's own actions,
-            folded in, in the head's order (Expand never folds in). */}
-        {fold?.fork ? (
-          <DropdownMenuItem onClick={fold.fork.onSelect} data-testid="artifact-viewer-menu-fork">
-            <Forward />
-            {fold.fork.label}
-          </DropdownMenuItem>
-        ) : null}
-        {scopeFolded ? <ArtifactScopeMenuItem home={card.home} fromAnotherServer={card.fromAnotherServer} /> : null}
-        {review?.retry ? (
-          <DropdownMenuItem onClick={review.retry.onSelect} data-testid="artifact-viewer-menu-drafts-retry">
-            {review.retry.label}
-          </DropdownMenuItem>
-        ) : null}
-        {review ? (
-          <>
-            {foldedWrite ? (
-              <DropdownMenuItem onClick={writeFolded} data-testid="artifact-viewer-menu-write">
-                <CommentIcon />
-                {review.label}
-              </DropdownMenuItem>
-            ) : (
-              <DropdownMenuCheckboxItem checked={review.commenting} onCheckedChange={review.onToggle} closeOnClick data-testid="artifact-viewer-menu-comment">
-                <SquareDashedMousePointer />
-                {review.label}
-              </DropdownMenuCheckboxItem>
-            )}
-            <DropdownMenuItem onClick={review.onShowAll} data-testid="artifact-viewer-menu-show-all-comments">
-              <CommentIcon />
-              {review.showAllLabel}
-            </DropdownMenuItem>
-            {/* The ▾'s second item, folded with it: it posts a comment, so it stays with the comment controls. */}
-            {review.reportDisplay ? (
-              <DropdownMenuItem onClick={reportFolded} data-testid="artifact-viewer-menu-display-report">
-                <MonitorSmartphone />
-                {review.reportDisplay.label}
-              </DropdownMenuItem>
-            ) : null}
-          </>
-        ) : null}
-        {fold?.comments ? (
-          // It opens or closes the comments, so the menu closes too: left open, it covers the
-          // panel it just opened on a phone or a narrow card (a Base UI checkbox item stays open by default).
-          <DropdownMenuCheckboxItem
-            checked={fold.comments.open}
-            onCheckedChange={fold.comments.onOpenChange}
-            closeOnClick
-            data-testid="artifact-viewer-menu-comments"
-          >
-            <CommentIcon />
-            {fold.comments.label}
-          </DropdownMenuCheckboxItem>
-        ) : null}
-        {fold?.find ? (
-          <DropdownMenuItem onClick={openFind} data-testid="artifact-viewer-menu-find">
-            <Search />
-            {fold.find.label}
-          </DropdownMenuItem>
-        ) : null}
-        {folded ? <DropdownMenuSeparator /> : null}
-        {/* Then four groups, a separator between each two (#proj-workspace:#169): taking it elsewhere, the
-            Artifact itself, this reader's own, and Delete. An item that opens a dialog says the dialog's title, with no trailing "…". */}
-        {onCopyLink ? (
-          <DropdownMenuItem onClick={onCopyLink} data-testid={`${testId}-copy-link`}>
-            <Link />
-            {formatMessage({ id: "artifacts.menu.copyLink" })}
-          </DropdownMenuItem>
-        ) : null}
-        {onEmbed ? (
-          <DropdownMenuItem onClick={onEmbed} data-testid={`${testId}-embed`}>
-            <Code />
-            {formatMessage({ id: "artifacts.menu.embed" })}
-          </DropdownMenuItem>
-        ) : null}
-        {onSend ? (
-          <DropdownMenuItem onClick={onSend} data-testid="artifact-viewer-menu-send">
-            <Forward />
-            {formatMessage({ id: "artifacts.menu.sendToConversation" })}
-          </DropdownMenuItem>
-        ) : null}
-        {visibility ? (
-          <DropdownMenuSubmenu>
-            <DropdownMenuSubmenuTrigger data-testid="artifact-viewer-menu-visibility">
-              <Users />
-              {formatMessage({ id: "artifacts.menu.visibility" })}
-            </DropdownMenuSubmenuTrigger>
-            <DropdownMenuContent side="left" align="start">
-              <ArtifactVisibilityOptions visibility={visibility} />
-            </DropdownMenuContent>
-          </DropdownMenuSubmenu>
-        ) : null}
-        {shares && itself ? <DropdownMenuSeparator /> : null}
-        {settle ? <ArtifactSettleMenuItem settle={settle} testId={`${testId}-settle`} /> : null}
-        {onRename ? (
-          <DropdownMenuItem onClick={rename} data-testid={`${testId}-rename`}>
-            <Pencil />
-            {formatMessage({ id: "artifacts.menu.rename" })}
-          </DropdownMenuItem>
-        ) : null}
-        {versionHistory ? <ArtifactVersionHistoryMenuItem data={data} phone={phone} onPick={onPickVersion} onOpenSheet={onOpenVersions} /> : null}
-        {onOpenFiles && data.files.length > 0 ? (
-          <DropdownMenuItem onClick={openFiles} data-testid="artifact-viewer-menu-files">
-            <Files />
-            {formatMessage({ id: "artifacts.menu.files" })}
-          </DropdownMenuItem>
-        ) : null}
-        {download ? (
-          // More than one file: all of them in one zip (an entry's images come with it); one: that file.
-          <DropdownMenuItem onClick={download.download} data-testid="artifact-viewer-menu-download" data-download={download.all ? "zip" : "file"}>
-            {download.all ? <FolderDown /> : <Download />}
-            {formatMessage({ id: download.all ? "artifacts.menu.downloadAll" : "artifacts.menu.download" })}
-          </DropdownMenuItem>
-        ) : null}
-        {/* Download's reader only; drawn only where this browser shares the file (ArtifactShareFileItem). */}
-        {download ? <ArtifactShareFileItem data={data} testId={testId} /> : null}
-        {/* The group's separator: before Follow or the display report; with neither, before the moves if there are any. */}
-        {(shares || itself) && own ? <DropdownMenuSeparator /> : null}
-        {follow ? (
-          <DropdownMenuItem onClick={onToggleFollow} data-testid="artifact-viewer-menu-follow">
-            {following ? <UnfollowArtifactIcon /> : <FollowArtifactIcon />}
-            {formatMessage({ id: following ? "artifacts.menu.unfollow" : "artifacts.menu.follow" })}
-          </DropdownMenuItem>
-        ) : null}
-        {/* With the reader's own, after Follow, where there is no Comment button's ▾ to hold it (no comment mode, or a
-            page with no block to pick: Markdown, a PDF): the page doesn't show well on their screen; it opens the comment list's box with what the
-            viewer measured (#proj-workspace:#243). No hint anywhere else. */}
-        {onReportDisplay ? (
-          <DropdownMenuItem onClick={reportDisplay} data-testid="artifact-viewer-menu-display-report">
-            <MonitorSmartphone />
-            {formatMessage({ id: "artifacts.menu.displayReport" })}
-          </DropdownMenuItem>
-        ) : null}
-        {/* In the row's column: Move Left / Move Right where it can move (#189 rule 7), this reader's layout. */}
-        <ColumnMoveMenuItems region="artifact" lead={(shares || itself) && !own ? <DropdownMenuSeparator /> : undefined} />
-        {capabilities.delete ? (
-          <>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem onClick={onDelete} data-testid="artifact-viewer-menu-delete">
-              <Trash2 />
-              {formatMessage({ id: "artifacts.menu.deleteAsk" })}
-            </DropdownMenuItem>
-          </>
-        ) : null}
-        {reportAbuse ? (
-          <>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem render={<a href={reportAbuse} aria-label={reportAbuseLabel} />} data-testid="artifact-viewer-menu-report-abuse">
-              <Flag />
-              {reportAbuseLabel}
-            </DropdownMenuItem>
-          </>
-        ) : null}
+        {groups.map(({ key, items }, index) => (
+          <Fragment key={key}>
+            {index > 0 ? <DropdownMenuSeparator /> : null}
+            {items}
+          </Fragment>
+        ))}
       </DropdownMenuContent>
     </DropdownMenu>
   );

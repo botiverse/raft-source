@@ -8,8 +8,8 @@
 // surface that mounts on its own (the Computers page hides the sidebar, which
 // otherwise holds it) start from "not known yet": the list showed this device
 // in its plain place, then moved it to the top once the bridge answered.
-// The main process polls the status on its own (every 5 s while a window
-// shows), so holding the subscription costs nothing more.
+// The main process polls the status on its own while a window shows (faster
+// on a computer page), so holding the subscription costs nothing more.
 //
 // Off the desktop (no bridge) every reader gets the empty snapshot and nothing
 // subscribes.

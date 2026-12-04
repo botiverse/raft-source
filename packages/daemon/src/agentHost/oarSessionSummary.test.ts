@@ -133,6 +133,37 @@ test("received messages come from raft reader output only, never from other tool
   });
 });
 
+test("#90 a received message keeps its attached frames; a long one is cut before the frame the cut falls in", () => {
+  withStore((store) => {
+    const r = new Records("s1");
+    const rec = recorder(store, "s1");
+    const frames = [
+      "[raft about who=@tygg by=self]",
+      "│ maintainer",
+      "│ [target=#x msg=00000000 time=2026-11-27 11:40:00Z type=human] @owner: hi",
+      "[raft attachment id=ab12cd34]",
+      "│ report.pdf",
+      "Download: raft attachment view --id ab12cd34 --output <path>",
+      "Reply: raft task reply \"#wg-ax:#3\"",
+    ].join("\n");
+    // The header field that says the frames under a message are its own (#wg-ax:#91).
+    const framed = (line: string) => line.replace("type=human]", "type=human frames=1]");
+    const short = `${framed(header("#wg-ax:#3", "cccccccc", "task talk"))}\n${frames}`;
+    const long = `${framed(header("#general", "dddddddd", "x".repeat(7_900)))}\n${frames}`;
+    for (const record of r.tool("c1", "shell", "raft task read \"#wg-ax:#3\" --unread", `${short}\n${long}`)) rec.observe(record);
+    const messages = rec.current().messages;
+    assert.deepEqual(messages.map((m) => [m.msgId, m.target]), [["cccccccc", "#wg-ax:#3"], ["dddddddd", "#general"]]);
+    assert.equal(messages[0]!.raw, short);
+    // 8,000 characters end inside the about frame: it goes whole, with every frame after it.
+    assert.equal(messages[1]!.raw, `${framed(header("#general", "dddddddd", "x".repeat(7_900)))}\n[… cut at 8000 characters]`);
+    // Without the field nothing under a header is a frame: the message is its header line.
+    const old = new Records("s2");
+    const oldRec = recorder(store, "s2");
+    for (const record of old.tool("c1", "shell", "raft task read \"#wg-ax:#3\" --unread", `${header("#wg-ax:#3", "eeeeeeee", "task talk")}\n${frames}`)) oldRec.observe(record);
+    assert.deepEqual(oldRec.current().messages.map((m) => m.raw), [header("#wg-ax:#3", "eeeeeeee", "task talk")]);
+  });
+});
+
 test("a held send counts as sent only when its --send-draft goes through; --discard-draft drops it", () => {
   withStore((store) => {
     const r = new Records("s1");

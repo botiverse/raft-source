@@ -56,6 +56,8 @@ export const ASSISTANT_DELEGATION_REFUSED_ACTION: Partial<Record<AgentApiRouteKe
   // RFC 081: they move the assistant's own read state (RFC 080 §4.3: delegated reads have none).
   inboxRead: "read an inbox item",
   inboxDismiss: "dismiss inbox items",
+  inboxAppFollow: "follow or unfollow an App topic",
+  inboxAppMute: "mute or unmute an App",
 };
 
 /** RFC 080 §7.1 `assistant_delegation_not_allowed`. */

@@ -116,14 +116,36 @@ export function parseWatermarkFile(raw: unknown, source = "watermark file"): Wat
 }
 
 /**
- * What `check` is given: a raft-perf report (its `metrics`, and the `page` it measured) or a flat object of
- * metric -> number. Either may carry a `page` object; a flat object's `page` is the page, not a metric.
+ * What `check` is given: a raft-perf report (its `metrics`, or `load`'s multi-page `pages` map flattened as
+ * `<page>.<metric>`, plus the `page` / load identity it measured) or a flat object of metric -> number.
+ * Either may carry a `page` object; a flat object's `page` is the page, not a metric.
  */
 export function readValues(report: unknown): { values: Record<string, number | null | undefined>; page: Record<string, unknown> | null } {
   const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
   if (!isObject(report)) throw new Error("the values are not a JSON object");
   const { page, cohort: _cohort, ...rest } = report;
-  return { values: (isObject(report.metrics) ? report.metrics : rest) as Record<string, number | null | undefined>, page: isObject(page) ? page : null };
+  if (isObject(report.metrics)) {
+    return { values: report.metrics as Record<string, number | null | undefined>, page: isObject(page) ? page : null };
+  }
+  if (isObject(report.pages)) {
+    const values: Record<string, number | null | undefined> = {};
+    for (const [pageName, summary] of Object.entries(report.pages)) {
+      if (!isObject(summary)) continue;
+      for (const [metric, val] of Object.entries(summary)) {
+        if (val === null || typeof val === "number") values[`${pageName}.${metric}`] = val;
+      }
+    }
+    const inferredPage: Record<string, unknown> = {};
+    for (const key of ["project", "env", "state", "net"] as const) {
+      const value = report[key];
+      if (typeof value === "string" && value.trim()) inferredPage[key] = value;
+    }
+    return {
+      values,
+      page: isObject(page) ? page : Object.keys(inferredPage).length > 0 ? inferredPage : null,
+    };
+  }
+  return { values: rest as Record<string, number | null | undefined>, page: isObject(page) ? page : null };
 }
 
 /** Extract a report's `cohort` object when present (`null` when the report predates cohorts or is a flat map). */

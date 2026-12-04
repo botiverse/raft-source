@@ -103,7 +103,6 @@ test("every invite the caller cannot use answers the same 404 on the page and on
   const stranger = await outsider(app.baseUrl, "ext-stranger");
   const elsewhere = await seedWorld(app.baseUrl);
   const doomed = await createChannel(world.server.id, `ext-doomed-${world.tag}`, undefined, "private", { type: "user", id: world.owner.id });
-  const flagOff = await seedWorld(app.baseUrl, { flag: false });
   // One open invite per (channel, address): the open cases each get a channel.
   const spare = () => createChannel(world.server.id, `ext-spare-${randomBytes(4).toString("hex")}`, undefined, "private", { type: "user", id: world.owner.id });
 
@@ -116,7 +115,6 @@ test("every invite the caller cannot use answers the same 404 on the page and on
     ["deleted channel", as, (await seedInvite(world, { email: user.email, channelId: doomed.id })).token],
     // channels.server_id never changes; an invite naming another host than its channel's is refused all the same.
     ["channel of another server", as, (await seedInvite(world, { email: user.email, channelId: (await spare()).id, hostServerId: elsewhere.server.id })).token],
-    ["flag off on the host", as, (await seedInvite(flagOff, { email: user.email })).token],
   ];
   await deleteChannel(doomed.id);
   // Accept only: the page shows a valid invite to anyone holding the link.
@@ -249,9 +247,6 @@ test("a new person accepts as a Guest: bound to the channel, a member of it, and
   await getDb().update(users).set({ emailVerified: false }).where(eq(users.id, user.id));
   assert.deepEqual(await (await inviteePage(app.baseUrl, as, token)).json(), NEUTRAL);
   await getDb().update(users).set({ emailVerified: true }).where(eq(users.id, user.id));
-  // The flag off on the host: the neutral 404 to them too.
-  await getDb().delete(featureFlagRules).where(sql`${featureFlagRules.values} @> ${JSON.stringify([world.server.id])}::jsonb`);
-  assert.deepEqual(await (await inviteePage(app.baseUrl, as, token)).json(), NEUTRAL);
 });
 
 test("an accepted Guest invite keeps its archived receipt but reveals nothing after membership removal", async ({ app }) => {
@@ -546,7 +541,7 @@ test("a Guest accepting a server invite becomes a member, unbound, still in its 
   const memberInvite = await seedServerInvite(world, world.member.email);
   const refused = await acceptServerInvite(app.baseUrl, memberToken, memberInvite);
   assert.equal(refused.status, 400);
-  assert.deepEqual(await refused.json(), { error: "You are already a member of this server" });
+  assert.deepEqual(await refused.json(), { code: "invite_accept_invalid", error: "You are already a member of this server", errorCode: "invite_accept_invalid" });
   const [unused] = await getDb().select({ status: serverInvites.status }).from(serverInvites).where(eq(serverInvites.tokenHash, sha256(memberInvite)));
   assert.equal(unused?.status, "pending", "a member's refused invite is not used");
 });
@@ -559,7 +554,7 @@ test("a Guest's promotion is made as the inviter: refused once they can no longe
 
   const refused = await acceptServerInvite(app.baseUrl, guestToken, fromAdmin);
   assert.equal(refused.status, 400);
-  assert.deepEqual(await refused.json(), { error: "This invite is no longer valid" });
+  assert.deepEqual(await refused.json(), { code: "invite_accept_invalid", error: "This invite is no longer valid", errorCode: "invite_accept_invalid" });
   assert.deepEqual(await membership(world.server.id, world.guest.id), { role: "guest", guestChannelId: world.room.id });
   const [invite] = await getDb().select({ status: serverInvites.status }).from(serverInvites).where(eq(serverInvites.tokenHash, sha256(fromAdmin)));
   assert.equal(invite?.status, "pending");

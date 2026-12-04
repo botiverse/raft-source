@@ -88,13 +88,23 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       send({ id: message.id, result: { turn: { id: turnId, status: "inProgress", items: [] } } });
       send({ method: "turn/started", params: { threadId, turn: { id: turnId, status: "inProgress", items: [] } } });
       // A scripted turn (FAKE_CODEX_TURN: notifications), each sent for this thread and turn.
-      if (process.env.FAKE_CODEX_TURN) for (const note of JSON.parse(fs.readFileSync(process.env.FAKE_CODEX_TURN, "utf8"))) send({ method: note.method, params: { threadId, turnId, ...note.params } });
+      if (process.env.FAKE_CODEX_TURN) {
+        for (const note of JSON.parse(fs.readFileSync(process.env.FAKE_CODEX_TURN, "utf8"))) send({ method: note.method, params: { threadId, turnId, ...note.params } });
+      } else {
+        send({ method: "item/started", params: { threadId, turnId, item: { type: "agentMessage", id: "msg-" + turnId, phase: "final_answer", text: "" } } });
+        send({ method: "item/agentMessage/delta", params: { threadId, turnId, itemId: "msg-" + turnId, delta: "ok" } });
+        send({ method: "item/completed", params: { threadId, turnId, item: { type: "agentMessage", id: "msg-" + turnId, phase: "final_answer", text: "ok" } } });
+      }
       send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", items: [] } } });
       // FAKE_CODEX_LATE_COMMAND: a background command the turn started reports
       // its end after the turn's (#oar-raft:79368d4d), outside any turn.
       if (process.env.FAKE_CODEX_LATE_COMMAND) send({ method: "item/completed", params: { threadId, turnId, item: { type: "commandExecution", id: "late-" + turnId, command: "/bin/bash -lc 'sleep 5 &'", status: "completed", exitCode: 0, aggregatedOutput: "" } } });
       return;
     }
+    case "config/read":
+      // OAR 0.125 reads the effective config at open (appendSystemPrompt over
+      // configured developer_instructions; disallowedTools): none configured here.
+      return send({ id: message.id, result: { config: {} } });
     case "thread/queue/add":
       // Codex's own in-memory queue: the input runs after the turn that is running, if any.
       return send({ id: message.id, result: {} });
@@ -241,7 +251,7 @@ test("the OAR host resumes a thread it started across restarts with the same thr
   try {
     assert.deepEqual(await host.start(startRequest(null)), { kind: "started" });
     const oarStart = (await waitForLogged(fake, "thread/start", 0))[0]!;
-    const threadId = host.getAgentSessionId("agent-1");
+    const threadId = await until("the OAR host reports the new thread after model progress", () => host.getAgentSessionId("agent-1") ?? undefined);
     assert.ok(threadId, "the OAR host reports the new thread");
     assert.match(threadId, /^thread-0-/);
     assert.equal(oarStart.params.developerInstructions, standingPrompt(fake));
@@ -280,7 +290,7 @@ test("fast mode opens on OAR: it asks for codex's own tier id, which codex repor
     assert.deepEqual(await host.start(startRequest(null, fast)), { kind: "started" });
     const start = (await waitForLogged(fake, "thread/start", 0))[0]!;
     assert.equal(start.params.serviceTier, "priority");
-    const threadId = host.getAgentSessionId("agent-1");
+    const threadId = await until("the OAR host reports the fast-mode thread after model progress", () => host.getAgentSessionId("agent-1") ?? undefined);
     assert.ok(threadId);
     await host.stopAll();
 
@@ -294,20 +304,27 @@ test("fast mode opens on OAR: it asks for codex's own tier id, which codex repor
   }
 });
 
-test("a thread codex cannot find is handed back, never replaced by a fresh one", async () => {
+test("#proj-raft-computer:#133: a thread codex cannot find is invalidated and replaced by a fresh thread with a visible notice", async () => {
   const fake = installFakeCodex();
   const frames: MachineToServerMessage[] = [];
   const host = hostFor(fake, frames);
   try {
     const outcome = await host.start(startRequest("thread-unknown"));
-    assert.equal(outcome.kind, "fallback");
-    assert.equal(outcome.kind === "fallback" && outcome.reason, "resume_failed:SessionNotFoundError");
+    assert.deepEqual(outcome, { kind: "started" });
     const methods = fake.log().map((entry) => entry.method);
-    assert.ok(methods.includes("thread/resume"));
-    assert.ok(!methods.includes("thread/start"), `no fresh thread: ${methods.join(",")}`);
-    assert.ok(!methods.includes("turn/start"));
-    assert.deepEqual(frames.filter((frame) => frame.type === "agent:process_spawned" || frame.type === "agent:status"), []);
-    assert.equal(host.owns("agent-1"), false);
+    assert.ok(methods.includes("thread/resume"), `tried resume first: ${methods.join(",")}`);
+    assert.ok(methods.includes("thread/start"), `opened fresh thread after SessionNotFoundError: ${methods.join(",")}`);
+    assert.ok(
+      frames.some((frame) => frame.type === "agent:session:invalidate" && frame.sessionId === "thread-unknown" && frame.reason === "missing"),
+      "invalidated the missing thread on the server",
+    );
+    await until("New Codex CLI session Activity Log notice", () =>
+      frames.some((frame) =>
+        frame.type === "agent:activity"
+        && frame.entries?.some((entry) => entry.kind === "system" && entry.title === "New Codex CLI session" && entry.text.includes("thread-unknown")),
+      ) ? true : undefined,
+    );
+    assert.equal(host.owns("agent-1"), true);
   } finally {
     await host.stopAll();
     fake.restore();

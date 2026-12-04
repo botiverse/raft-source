@@ -1451,7 +1451,7 @@ export async function commentOnProductFeedbackTicket(input: {
   const attachments = input.attachments ?? [];
   if (attachments.length > 3 || attachments.some((attachment) => (
     attachment.buffer.byteLength > PRODUCT_FEEDBACK_ATTACHMENT_MAX_BYTES
-    || !SAFE_CONTENT_TYPES.has(attachment.contentType.toLowerCase())
+    || !UPLOADABLE_CONTENT_TYPES.has(attachment.contentType.toLowerCase())
   ))) {
     throw new ProductFeedbackConversationError(400, "feedback_invalid");
   }
@@ -1582,6 +1582,10 @@ function validContentType(value: string): boolean {
 }
 
 const SAFE_CONTENT_TYPES = new Set(["image/gif", "image/jpeg", "image/png", "image/webp"]);
+// #132: what a reporter may send. A diagnostics zip goes up as application/zip
+// (the route checked it starts like a zip); it is served back as
+// application/octet-stream, since SAFE_CONTENT_TYPES lists inline images only.
+const UPLOADABLE_CONTENT_TYPES = new Set([...SAFE_CONTENT_TYPES, "application/zip"]);
 
 export function safeProductFeedbackContentType(value: string | null): string {
   if (!value || /[\r\n\x00-\x1f\x7f]/.test(value) || !validContentType(value)) {

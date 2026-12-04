@@ -16,6 +16,7 @@
  *   stop                               stop the service + managed daemons
  *   status                             aggregate Computer view
  *   detach <serverSlug>                revoke this machine's key there, then forget it
+ *   handover accept <serverSlug>       take over a Computer handed over to you (new key)
  *   doctor                             per-server health + login + service
  *   logs   [serverSlug | --service]
  *   runners list   [serverSlug]
@@ -59,8 +60,9 @@ import { runLogin, runLogout } from "./login";
 import { runAttach, runAttachWithTokenFromStdin } from "./attach";
 import { readMachineTurnActivity } from "./turnActivity";
 import { parseForceUnbindIds, runDetach } from "./detach";
+import { runHandoverAccept } from "./handover";
 import { runSetup } from "./setup";
-import { formatStatusReport, printProcJobsStatus, readServerComputerNames } from "./status";
+import { formatStatusReport, printProcJobsStatus, readServerComputerNames, readStatusLocalFacts } from "./status";
 import { runRunnersList, runRunnersStop } from "./runners";
 import { noteStartNeverRan, runStart, runStop, startAcceptsPartialReady, startNotesUpgradeStep, startWaitForCaller } from "./startStop";
 import { runResident, runService, isSeaBinary, RESIDENT_CLI_PATH_ENV_VAR } from "./service";
@@ -68,9 +70,10 @@ import { runDoctor, runDoctorJson, runDoctorMigrationDetails } from "./doctorCli
 import { runLogs } from "./logs";
 import { formatLeftovers, readLeftovers } from "./leftovers";
 import { CliExit, info, fail, present } from "./output";
+import { refuseHostingComputerLifecycle, refuseHostingServerDetach } from "./hostingComputerGuard";
 import { createComputerApi } from "./lib/api";
 import { createComputerTracer } from "./lib/computerTracer";
-import { COMPUTER_CLI_ATTACH_TOKEN_STDIN_FLAG, COMPUTER_CLI_CAPABILITIES, currentDate, currentTimeMs, type Tracer } from "@botiverse/raft-shared";
+import { COMPUTER_CLI_ATTACH_TOKEN_STDIN_FLAG, COMPUTER_CLI_CAPABILITIES, COMPUTER_CLI_DESKTOP_LOG_NAMES, COMPUTER_CLI_DESKTOP_LOGS_FLAG, currentDate, currentTimeMs, type Tracer } from "@botiverse/raft-shared";
 import { withMutationLock } from "./concurrency";
 import { runChannelShow, runChannelSet, runChannelVersions } from "./channel";
 import { installerArgs, runInstallerAttended, scrubInstallerOperationEnv } from "./externalInstaller";
@@ -98,6 +101,7 @@ import { callerIsRunnerHosted } from "./restartReadiness";
 import { connectService } from "./lib/ipc-client";
 import { removeServiceAddedMallocEnv } from "./runnerChildEnv";
 import { PAIR_FLAG_DESC, resolvePairFlag } from "./pairFlag";
+import { runDiagnosticsExport } from "./diagnosticsExportCli";
 
 function withCliExit<A extends unknown[]>(fn: (...args: A) => Promise<void>) {
   return async (...args: A) => {
@@ -468,8 +472,29 @@ program
     "other people's agents on this machine to unbind and stop with the detach: the ids a refused detach listed, comma-separated",
   )
   .action(withCliExit(async (serverSlug: string, opts: { yes?: boolean; forceUnbind?: string }) => {
+    refuseHostingServerDetach(serverSlug, resolveRaftHome());
     const forceUnbind = parseForceUnbindIds(opts.forceUnbind);
     await withMutationLock(() => runDetach({ serverSlug, yes: opts.yes, forceUnbind }));
+  }));
+
+// --- handover accept <serverSlug> (#599 PR B) ---
+// The person a Computer is handed over to takes it over on that machine: a
+// browser approval with their own account, then the server rotates this
+// machine's key and makes them its Attached by; the new key is saved and the
+// runner restarted with it (handover.ts).
+const handover = program
+  .command("handover")
+  .description("Take over a Computer that is being handed over to you.");
+handover
+  .command("accept")
+  .argument("<serverSlug>", SERVER_SLUG_TARGET_DESC)
+  .description("Accept the handover of this Computer to you: approve in the browser, then this machine switches to a new key.")
+  .action(withCliExit(async (serverSlug: string) => {
+    // It restarts this server's runner: not from an agent this Computer runs.
+    refuseHostingComputerLifecycle("restart", resolveRaftHome());
+    await withMutationLock(async (signal) => {
+      await runHandoverAccept({ serverSlug }, { restart: () => runRestartCommand(serverSlug, {}, signal) });
+    });
   }));
 
 // --- setup <serverSlug> (task #41 PR-J3 — login + attach + start wrapper) ---
@@ -574,22 +599,26 @@ program
   .description("Stop Raft Computer and any agents it is running.")
   .option("--jobs", "also stop the agents' background jobs (raft proc), which otherwise keep running")
   .action(withCliExit(async (opts: { jobs?: boolean }) => {
+    refuseHostingComputerLifecycle("stop", resolveRaftHome());
     await withMutationLock((signal) => runStop({ signal, hostLifecycleOwner: "cli", jobs: opts.jobs === true ? "stop" : "report" }));
   }));
 
 // --- restart [serverSlug] ---
 // A clean full restart of the persistent service + all managed per-server
 // server-runners. From a person's terminal it is stop then start from that
-// terminal (task #1202). From inside an agent process, route through the live
-// service's IPC self-restart seam so a command launched by a managed daemon is
-// not the process responsible for killing that same daemon before the
-// replacement is running. Cold-boot restart stays equivalent to start.
+// terminal (task #1202). From inside an agent session, restarting the Computer
+// that runs the session is refused up front (#proj-raft-computer:#125); the
+// IPC self-restart seam below still covers an agent restarting another
+// Computer's home, so a command launched by a managed daemon is never the
+// process that kills a daemon before its replacement runs. Cold-boot restart
+// stays equivalent to start.
 program
   .command("restart")
   .argument("[serverSlug]", SERVER_SLUG_OPTIONAL_DESC)
   .description("Restart Raft Computer.")
   .option("--foreground", FOREGROUND_DESC)
   .action(withCliExit(async (serverSlug: string | undefined, opts: { foreground?: boolean }) => {
+    refuseHostingComputerLifecycle("restart", resolveRaftHome());
     await withMutationLock(async (signal) => {
       await runRestartCommand(serverSlug, opts, signal);
     });
@@ -631,7 +660,7 @@ program
     }
     await present(async () => {
       const [report, names] = await Promise.all([api.getStatus(), readServerComputerNames(slockHome)]);
-      formatStatusReport(report, names);
+      formatStatusReport(report, names, await readStatusLocalFacts(report));
       await printProcJobsStatus(slockHome);
     });
   }));
@@ -694,6 +723,24 @@ program
   .option("--service", "show machine-level logs instead of server-specific logs")
   .action(withCliExit(async (serverSlug: string | undefined, opts: { lines?: number; service?: boolean }) => {
     await runLogs({ lines: opts.lines, server: serverSlug ?? null, service: !!opts.service });
+  }));
+
+// --- diagnostics export ---
+const diagnostics = program
+  .command("diagnostics")
+  .description("Collect this Computer's logs for a support report.");
+diagnostics
+  .command("export")
+  .argument("[serverSlug]", `${SERVER_SLUG_OPTIONAL_DESC} (only that server's runner logs; default all servers on this Computer)`)
+  .description("Write a zip of recent logs, installer and upgrade records, and status. Secrets are redacted. Works without login, service or network; prints the zip's path last.")
+  .option("--since <span>", "how far back: 1h, 24h, 7d or 14d (default 24h)")
+  .option("--from <time>", "window start, ISO time with zone (e.g. 2026-11-24T08:00:00Z)")
+  .option("--to <time>", "window end, ISO time with zone (default now)")
+  .option("--out <path>", "file or existing directory to write the zip to (default <Raft home>/computer/diagnostics/)")
+  .option(`${COMPUTER_CLI_DESKTOP_LOGS_FLAG} <dir>`, `also read Raft Desktop's logs from this directory (only ${COMPUTER_CLI_DESKTOP_LOG_NAMES.join(", ")}); repeatable`, (value: string, prev: string[] = []) => [...prev, value])
+  .option("--json", "print one JSON line (zip path and summary) instead of text")
+  .action(withCliExit(async (serverSlug: string | undefined, opts: { since?: string; from?: string; to?: string; out?: string; desktopLogs?: string[]; json?: boolean }) => {
+    await runDiagnosticsExport({ server: serverSlug ?? null, ...opts });
   }));
 
 // --- runners list|stop ---

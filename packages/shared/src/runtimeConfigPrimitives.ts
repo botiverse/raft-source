@@ -1,0 +1,176 @@
+// Pure leaf constants, types, and runtime-config helpers shared by
+// `staticRuntimeModels.ts`, `runtimeConfigEngine.ts`, and `index.ts` without
+// creating circular runtime imports or pulling in `piBuiltinModels.generated.ts`.
+
+export const RUNTIME_CONFIG_VERSION = 1 as const;
+
+export const CODEX_ACCESS_VALUES = ["auto", "inherit"] as const;
+export type CodexAccess = typeof CODEX_ACCESS_VALUES[number];
+export function isCodexAccess(value: unknown): value is CodexAccess {
+  return typeof value === "string" && (CODEX_ACCESS_VALUES as readonly string[]).includes(value);
+}
+/** The Codex access choice a config launches with; undefined is All Access. */
+export function runtimeConfigCodexAccess(config: { runtime?: string; codexAccess?: unknown } | null | undefined): CodexAccess | undefined {
+  return config?.runtime === "codex" && isCodexAccess(config.codexAccess) ? config.codexAccess : undefined;
+}
+
+
+export type ClaudeCustomProviderAuthType = "api_key" | "auth_token";
+
+export function claudeCustomProviderAuthEnvKey(
+  authType: ClaudeCustomProviderAuthType | undefined,
+): "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN" {
+  return authType === "auth_token" ? "ANTHROPIC_AUTH_TOKEN" : "ANTHROPIC_API_KEY";
+}
+
+/** #proj-runtime:#50: bounds for a custom model's declared limits, in tokens. */
+export const CUSTOM_MODEL_CONTEXT_WINDOW_MAX = 10_000_000;
+export const CUSTOM_MODEL_MAX_OUTPUT_TOKENS_MAX = 1_000_000;
+
+// ── Reasoning Effort ──
+
+export type KnownReasoningEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
+/**
+ * Persisted agent-row reasoning values remain the closed, database-backed
+ * vocabulary. Runtime-owned vocabularies live inside RuntimeConfig instead.
+ */
+export type ReasoningEffort = KnownReasoningEffort;
+export type RuntimeReasoningEffort = ReasoningEffort | (string & {});
+
+export const REASONING_EFFORTS: { id: KnownReasoningEffort; label: string }[] = [
+  { id: "off", label: "No reasoning" },
+  { id: "minimal", label: "Minimal" },
+  { id: "low", label: "Low" },
+  { id: "medium", label: "Medium" },
+  { id: "high", label: "High" },
+  { id: "xhigh", label: "Extra high" },
+  { id: "max", label: "Max" },
+  { id: "ultra", label: "Ultra" },
+];
+
+/**
+ * The reasoning efforts available to any reasoning-capable model that does NOT
+ * declare an explicit `supportedReasoningEfforts` gate. `max`/`ultra` are opt-in
+ * only — a model must declare them (Codex GPT-5.6+ declares both; Claude models
+ * declare `max`, never `ultra`); they must never leak to models that inherit this
+ * base set (e.g. a custom model id). tygg/stdrc 2026-07-10 task #496.
+ */
+export const BASE_REASONING_EFFORTS: readonly ReasoningEffort[] = ["low", "medium", "high", "xhigh"];
+
+/**
+ * Pi and Built-in Pi offer every Pi thinking level for every model; Pi maps a
+ * level a model does not take to one it does (`clampThinkingLevel`), so no
+ * per-model list is kept (xxchan, #proj-runtime:980f40ee).
+ */
+export const PI_REASONING_EFFORTS: readonly ReasoningEffort[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const PI_REASONING_EFFORT_RUNTIMES: ReadonlySet<string> = new Set(["pi", "pi-sdk", "builtin"]);
+
+/**
+ * `off` and `minimal` are Pi thinking levels: in the shared vocabulary they
+ * are offered and accepted on Pi runtimes only, whatever a model list
+ * declares. Kimi Code is outside this rule: it owns its own effort strings.
+ */
+export function isReasoningEffortOfferedOnRuntime(runtime: string, effort: string): boolean {
+  return (effort !== "off" && effort !== "minimal") || PI_REASONING_EFFORT_RUNTIMES.has(runtime);
+}
+
+/** The efforts a model that declares none offers: Pi's full set on Pi runtimes, else BASE. */
+export function defaultReasoningEffortsForRuntime(runtime: string): readonly ReasoningEffort[] {
+  return PI_REASONING_EFFORT_RUNTIMES.has(runtime) ? PI_REASONING_EFFORTS : BASE_REASONING_EFFORTS;
+}
+
+/**
+ * Whether a model that declares no efforts still offers the runtime's base set
+ * in the pickers (the v2 form, the bulk change). Antigravity does not: agy's
+ * thought levels are per model and it can only apply a level the Computer
+ * listed for that model (OAR `listModels` reads them for the current model only).
+ * Nor does DeepSeek Harness: OAR lists each model's own efforts (none for a
+ * model without reasoning), and dsh refuses one it does not support.
+ */
+export function runtimeOffersUndeclaredReasoningEfforts(runtime: string): boolean {
+  return runtime !== "antigravity" && runtime !== "dsh";
+}
+
+/**
+ * Efforts the agents.reasoning_effort column and the agent API carry. `off` and
+ * `minimal` (Pi only) live in runtimeConfig alone, so agent-facing responses
+ * never show older CLIs a value their schema rejects.
+ */
+export type LegacyColumnReasoningEffort = Exclude<KnownReasoningEffort, "off" | "minimal">;
+export const LEGACY_COLUMN_REASONING_EFFORTS: readonly LegacyColumnReasoningEffort[] = ["low", "medium", "high", "xhigh", "max", "ultra"];
+
+/**
+ * Runtimes that support configurable reasoning effort. Antigravity's is agy's
+ * thought level, and DeepSeek Harness's its model's reasoning effort, each
+ * offered only for a model whose levels the Computer lists (OAR `listModels`)
+ * and passed as the OAR session's `effort`.
+ */
+export const REASONING_EFFORT_RUNTIMES = new Set(["builtin", "claude", "codex", "grok", "antigravity", "copilot", "pi", "pi-sdk", "kimi-sdk", "dsh"]);
+
+/** Runtimes that support the shared fast-mode launch variant. */
+export const RUNTIME_FAST_MODE_RUNTIMES = new Set(["claude", "codex"]);
+
+/**
+ * #wg-runtime-form:#27: fast-mode runtimes whose fast mode can name a tier
+ * (`mode.serviceTier`), chosen from the model's `serviceTierChoices`.
+ */
+export const RUNTIME_SERVICE_TIER_RUNTIMES = new Set(["codex"]);
+
+/** Codex's primary fast tier: what fast mode launches when no tier is named. */
+export const CODEX_PRIMARY_FAST_SERVICE_TIER = "priority";
+
+/** A runtime-native service tier id as Raft stores and forwards it (Codex: `priority`, `ultrafast`). */
+export const RUNTIME_SERVICE_TIER_ID_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
+
+export function isRuntimeServiceTierId(value: unknown): value is string {
+  return typeof value === "string" && RUNTIME_SERVICE_TIER_ID_PATTERN.test(value);
+}
+
+/**
+ * Parse an untrusted live `serviceTier` carried on `agent:activity` or
+ * `agent:activity_state`. Keeps only a valid runtime-native tier id
+ * (`default`, `priority`, `fast`, `ultrafast`, `flex`); anything else is dropped.
+ */
+export function parseActivityServiceTier(value: unknown): string | undefined {
+  return isRuntimeServiceTierId(value) ? value : undefined;
+}
+
+/**
+ * Codex tiers that are not a faster speed: the explicit `default` opt-out and
+ * the slower, cheaper `flex`. Never offered as a fast-mode choice.
+ */
+export const CODEX_NON_FAST_SERVICE_TIERS: ReadonlySet<string> = new Set(["default", "flex"]);
+
+/**
+ * A runtime-written tier name or description as every form viewer reads it:
+ * one line, no control, bidi or zero-width characters, at most `max` chars.
+ */
+export function runtimeServiceTierText(value: unknown, max: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const text = value
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return text ? (text.length > max ? `${text.slice(0, max - 1)}…` : text) : undefined;
+}
+
+/**
+ * Models a fast-mode runtime does not run fast. Claude Code 2.1.316: fast mode
+ * for Opus 4.8 is deprecated (2026-10-30) and removed on 2026-11-30, after
+ * which a fast request for it fails instead of falling back to the standard
+ * speed. Matched on the configured model id: the `opus` alias resolves to a
+ * current model.
+ */
+const RUNTIME_FAST_MODE_UNSUPPORTED_MODELS: Partial<Record<string, ReadonlySet<string>>> = {
+  claude: new Set(["claude-opus-4-8"]),
+};
+
+/**
+ * Whether `runtime` runs `modelId` in fast mode; an empty id is the runtime's
+ * default model. A trailing variant tag (Claude Code's `[1m]` context window)
+ * names the same model.
+ */
+export function runtimeModelSupportsFastMode(runtime: string, modelId: string): boolean {
+  const baseId = modelId.trim().replace(/\[[^\]]*\]$/, "");
+  return RUNTIME_FAST_MODE_RUNTIMES.has(runtime) && !RUNTIME_FAST_MODE_UNSUPPORTED_MODELS[runtime]?.has(baseId);
+}

@@ -8,7 +8,7 @@ import { useCallback, useMemo, useRef } from "react";
 import { useIntl } from "react-intl";
 import { cn } from "@botiverse/raft-ui/cn";
 import { useTruncated } from "@botiverse/raft-ui/wip";
-import { renderActionCardMsg } from "@botiverse/raft-shared";
+import { renderActionCardMsg } from "@botiverse/raft-shared/src/actionCardSpec";
 import type { ActionCardSpecEntityRef, ActionCardSpecMsg } from "@botiverse/raft-shared";
 import { useEntityLookupFor } from "./actionCardEntities";
 import { ActionCardResultHeadlineText } from "./ActionCardSpecRenderer";

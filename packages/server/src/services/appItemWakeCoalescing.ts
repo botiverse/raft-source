@@ -27,7 +27,7 @@
 import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { thirdPartyAgentEvents } from "../db/schema";
-import { agentCliInboxItemsState } from "./agentCliInboxItems";
+import { agentCliInboxItemsState, agentCliInboxItemsStates } from "./agentCliInboxItems";
 import { appEventInboxItemTarget, inboxItemsEnabled, inboxItemsLaunch } from "./inboxItemsLaunch";
 import { claimQueuedThirdPartyAgentEventForDelivery, listPendingThirdPartyAgentEventMessages, releaseThirdPartyAgentEventDeliveryClaim } from "./oauthService";
 import type { AgentOrchestrator } from "./agentOrchestrator";
@@ -68,6 +68,32 @@ export async function inboxOnlyDeliveryUnavailable(
   if (!launch || appEventInboxItemTarget({ createdAt: now, systemApp: null, objectRef }, appKey, launch) === null) return "server";
   const cli = await agentCliInboxItemsState(agentId);
   return cli === "lists" ? null : cli === "old_cli" ? "agent_cli_old" : "agent_cli_unknown";
+}
+
+/**
+ * inboxOnlyDeliveryUnavailable for many notices of one app at once, read
+ * through `executor` (inside the caller's transaction): one inbox-items
+ * answer per server and one read of the agents' CLI answers for the batch.
+ * One answer per entry, in order.
+ */
+export async function inboxOnlyDeliveryUnavailableFor(
+  executor: DatabaseExecutor,
+  appKey: string,
+  entries: ReadonlyArray<{ serverId: string; agentId: string; objectRef: string | null }>,
+  now: Date = new Date(),
+): Promise<Array<InboxOnlyDeliveryUnavailable | null>> {
+  if (entries.length === 0) return [];
+  const itemsOn = new Map<string, boolean>();
+  for (const serverId of new Set(entries.map((entry) => entry.serverId))) itemsOn.set(serverId, await inboxItemsEnabled(serverId, executor));
+  const launch = inboxItemsLaunch();
+  const listed = (entry: (typeof entries)[number]) => itemsOn.get(entry.serverId) === true && launch !== null
+    && appEventInboxItemTarget({ createdAt: now, systemApp: null, objectRef: entry.objectRef }, appKey, launch) !== null;
+  const cli = await agentCliInboxItemsStates(entries.filter(listed).map((entry) => entry.agentId), { now, executor });
+  return entries.map((entry) => {
+    if (!listed(entry)) return "server";
+    const state = cli.get(entry.agentId);
+    return state === "lists" ? null : state === "old_cli" ? "agent_cli_old" : "agent_cli_unknown";
+  });
 }
 
 /**

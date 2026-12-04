@@ -170,11 +170,13 @@ test("a 401 and a 403 share statusBucket auth_401_403 but keep their exact statu
       return Promise.resolve(jsonResponse({ ok: true }));
     });
 
+    // No refresh token: terminal whatever the status (a 403 alone keeps the
+    // session since refusal P3 B2), so both verdicts are flushed.
     for (const status of [401, 403]) {
       assert.equal(
         getProtectedRequestAuthFailureAction({
           status,
-          hasRefreshToken: true,
+          hasRefreshToken: false,
           hasAccessToken: true,
           initialized: true,
           restoreState: "authenticated",

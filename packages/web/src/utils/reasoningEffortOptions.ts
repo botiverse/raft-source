@@ -4,8 +4,8 @@ import {
   defaultReasoningEffortsForRuntime,
   isReasoningEffortOfferedOnRuntime,
   runtimeOffersUndeclaredReasoningEfforts,
-  RUNTIME_MODELS,
 } from "@botiverse/raft-shared";
+import { RUNTIME_MODELS } from "@botiverse/raft-shared/src/runtimeConfigEngine";
 import type {
   ReasoningEffort,
   RuntimeModelInfo,

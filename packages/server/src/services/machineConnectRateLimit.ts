@@ -163,6 +163,10 @@ export interface CachedMachineConnectRejection {
   reason: string;
   stage: string;
   principalKind: string;
+  /** Which Computer the refused key proved to be (#triage:#602 B2): ids and revoke time, never the key. */
+  subject?: { computerId: string; serverId: string; machineId: string | null; revokedAt: string | null };
+  /** The listed code the rejection was sent with (Slock-Refusal-Code), stored as sent. */
+  refusalCode?: string;
 }
 const rejectionKey = (fingerprint: string) => `slock:machine-connect-rejected:${fingerprint}`;
 const rejections = new Map<string, { value: CachedMachineConnectRejection; expiresAtMs: number }>();
@@ -200,10 +204,76 @@ export async function cachedMachineConnectRejection(fingerprint: string, nowMs =
   }
 }
 
+/**
+ * A key whose Computer was just refused on `ready` for being below the
+ * built-in version floor (agentOrchestrator refuseUnsupportedComputerAtReady).
+ * Daemons reset their reconnect backoff when a socket opens, so an open-then-
+ * close at `ready` would bring them back within ~2.5 s; for this long their
+ * handshake is answered 409 `computer_version_unsupported` before any
+ * verification instead, which never opens, so their backoff grows. Short:
+ * the same key comes back from a reinstalled (current) Computer, which must
+ * not wait longer than this. Shared through Redis (per replica without it).
+ * Keyed on the full-key fingerprint, set only after that key verified.
+ */
+export const MACHINE_CONNECT_VERSION_REFUSAL_TTL_SECONDS = 60;
+const versionRefusalKey = (fingerprint: string) => `slock:machine-connect-version-refused:${fingerprint}`;
+const versionRefusals = new Map<string, number>();
+
+export async function rememberMachineConnectVersionRefusal(fingerprint: string, nowMs = Date.now()): Promise<void> {
+  if (!isRedisAvailable()) {
+    versionRefusals.set(fingerprint, nowMs + MACHINE_CONNECT_VERSION_REFUSAL_TTL_SECONDS * 1000);
+    if (versionRefusals.size > 10_000) {
+      for (const [k, expiresAtMs] of versionRefusals) if (expiresAtMs <= nowMs) versionRefusals.delete(k);
+    }
+    return;
+  }
+  try {
+    await getRedis().set(versionRefusalKey(fingerprint), "1", "EX", MACHINE_CONNECT_VERSION_REFUSAL_TTL_SECONDS);
+  } catch {
+    // Not remembered: the next attempt verifies and is refused at `ready` again.
+  }
+}
+
+export async function isMachineConnectVersionRefused(fingerprint: string, nowMs = Date.now()): Promise<boolean> {
+  if (!isRedisAvailable()) return (versionRefusals.get(fingerprint) ?? 0) > nowMs;
+  try {
+    return (await getRedis().exists(versionRefusalKey(fingerprint))) === 1;
+  } catch {
+    return false;
+  }
+}
+
+/** A supported `ready` on this key: drop any version refusal still remembered for it. */
+export async function forgetMachineConnectVersionRefusal(fingerprint: string): Promise<void> {
+  if (!isRedisAvailable()) {
+    versionRefusals.delete(fingerprint);
+    return;
+  }
+  try {
+    await getRedis().del(versionRefusalKey(fingerprint));
+  } catch {
+    // It expires on its own within the TTL.
+  }
+}
+
+/**
+ * The key fingerprint a machine socket was accepted with (set by the
+ * /daemon/connect handshake), so the orchestrator can remember or forget a
+ * version refusal for it without ever seeing the key.
+ */
+const socketFingerprints = new WeakMap<object, string>();
+export function bindMachineConnectFingerprint(ws: object, fingerprint: string): void {
+  socketFingerprints.set(ws, fingerprint);
+}
+export function machineConnectFingerprintOf(ws: object): string | null {
+  return socketFingerprints.get(ws) ?? null;
+}
+
 /** Test seam: forget the in-memory windows (CI runs these tests without Redis). */
 export function __resetMachineConnectRateLimitForTests(): void {
   memory.clear();
   failures.clear();
   verified.clear();
   rejections.clear();
+  versionRefusals.clear();
 }

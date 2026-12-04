@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { ComputerServiceError } from "./errors";
 import { start as startService } from "./start";
@@ -34,7 +34,7 @@ import {
   serviceVersionPath,
 } from "../paths";
 import { isServerManaged, setServerManaged } from "../serverState";
-import { isDegraded, markTerminalUnlinked, readTerminalUnlinked, recordCrash } from "../health";
+import { isDegraded, markFatalConfig, markTerminalUnlinked, readTerminalUnlinked, recordCrash } from "../health";
 import { buildDetachedServiceEnv, INSTALL_VERSION_PIN_ENV_VAR, PARENT_LOCK_HELD_ENV_VAR } from "../service";
 import { readSupervisorRecord, writeSupervisorRecord } from "../externalSupervisor";
 import { COMPUTER_VERSION } from "../version";
@@ -144,6 +144,49 @@ test("start service: no attached servers throws NO_ATTACHMENT", async () => {
           (err as ComputerServiceError).message,
           "No server attachments yet. Run `raft-computer attach /<serverSlug>` first.",
         );
+        return true;
+      },
+    );
+  });
+});
+
+test("start service: nothing attached but an archived earlier connection → NO_ATTACHMENT says so and does not suggest attach", async () => {
+  await withHome(async (home) => {
+    const dir = join(home, "computer", "servers", SERVER_A);
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "runner.state.json.unlinked-20261121T090000Z-ab12cd34.bak"), JSON.stringify({
+      kind: "computer-attachment",
+      serverId: SERVER_A,
+      serverSlug: "aidoc",
+      serverMachineId: "cm-archived",
+      apiKey: "sk_computer_ARCHIVED-MUST-NOT-PRINT",
+    }));
+    await assert.rejects(
+      () => start({ slockHome: home }),
+      (err: unknown) => {
+        assert.ok(err instanceof ComputerServiceError);
+        assert.equal(err.code, "NO_ATTACHMENT");
+        assert.match(err.message, /^No server attachments now\. This machine was previously attached to \/aidoc \(server [^)]+\) as Computer cm-archived; it was disconnected\. Old state archived at /);
+        assert.match(err.message, /Don't run attach.*approve `raft-computer setup \/aidoc` to reconnect it\.$/);
+        assert.doesNotMatch(err.message, /`raft-computer attach/);
+        assert.equal(err.message.includes("sk_computer_"), false);
+        return true;
+      },
+    );
+  });
+});
+
+test("start service: a selected server that was attached before (another one is attached now) → NOT_ATTACHED with its history, no attach", async () => {
+  await withHome(async (home) => {
+    await writeAttach(home, SERVER_B);
+    await markTerminalUnlinked(home, SERVER_A, "cm-old", 401, "computer_revoked", Date.parse("2026-11-20T10:32:00.000Z"));
+    await assert.rejects(
+      () => start({ serverId: SERVER_A, slockHome: home }),
+      (err: unknown) => {
+        assert.ok(err instanceof ComputerServiceError);
+        assert.equal(err.code, "NOT_ATTACHED");
+        assert.match(err.message, new RegExp(`^Not attached to server ${SERVER_A} now\\. This machine was previously attached to server ${SERVER_A} as Computer cm-old; it was disconnected on 2026-11-20`));
+        assert.doesNotMatch(err.message, /`raft-computer attach/);
         return true;
       },
     );
@@ -867,6 +910,92 @@ test("start service: unscoped start skips a terminally unlinked server and start
   });
 });
 
+test("start service: unscoped start skips a server whose marker says it was deleted (server_not_found) and names detach", async () => {
+  await withHome(async (home) => {
+    await writeAttach(home, SERVER_A);
+    await writeAttach(home, SERVER_B);
+    await markTerminalUnlinked(home, SERVER_A, `cm-${SERVER_A}`, 401, "server_not_found");
+    await mkdir(join(home, "computer", "run"), { recursive: true });
+    await writeFile(servicePidPath(home), String(process.pid));
+    await writeServiceVersion(home, COMPUTER_VERSION, process.pid);
+    await writeReadyRunner(home, SERVER_B);
+
+    const events: Array<{ kind: string; serverIds?: string[]; deletedServerLabels?: Record<string, string> }> = [];
+    const result = await start(
+      { slockHome: home },
+      {
+        ensureTimeoutMs: 1000,
+        ensurePollIntervalMs: 1,
+        onEvent: (event) => events.push(event as (typeof events)[number]),
+      },
+    );
+
+    // Skipped up front: no 30 s wait on a runner-disconnected target.
+    assert.equal(result.status, "already_running");
+    assert.deepEqual(result.managedTargets, [SERVER_B]);
+    const skipped = events.find((event) => event.kind === "start.skipped_unlinked");
+    assert.deepEqual(skipped?.serverIds, [SERVER_A]);
+    assert.deepEqual(skipped?.deletedServerLabels, { [SERVER_A]: "/alpha" });
+    assert.equal(await isServerManaged(home, SERVER_A), false);
+  });
+});
+
+test("start service: scoped start of a deleted server refuses with deleted + detach, not setup", async () => {
+  await withHome(async (home) => {
+    await writeAttach(home, SERVER_A);
+    await markTerminalUnlinked(home, SERVER_A, `cm-${SERVER_A}`, 401, "server_not_found");
+
+    await assert.rejects(
+      () => start(
+        { serverId: SERVER_A, serverLabel: "/alpha", slockHome: home },
+        {
+          spawnDetachedService: async () => {
+            throw new Error("must not spawn");
+          },
+        },
+      ),
+      (err: unknown) => {
+        assert.ok(err instanceof ComputerServiceError);
+        assert.equal(err.code, "COMPUTER_MACHINE_UNLINKED");
+        assert.match(err.message, /server_not_found/);
+        assert.match(err.message, /The server \/alpha was deleted/);
+        assert.match(err.message, /raft-computer detach \/alpha/);
+        assert.doesNotMatch(err.message, /raft-computer setup/);
+        return true;
+      },
+    );
+  });
+});
+
+test("start service: daemon timeout on a server_not_found handshake says deleted + detach", async () => {
+  await withHome(async (home) => {
+    await writeAttach(home, SERVER_A);
+    await mkdir(join(home, "computer", "run"), { recursive: true });
+    await writeFile(servicePidPath(home), String(process.pid));
+    await writeServiceVersion(home, COMPUTER_VERSION, process.pid);
+    await writeRunnerLog(
+      home,
+      SERVER_A,
+      "[Daemon] WebSocket handshake rejected (status=401, slock_reason=server_not_found)\n",
+    );
+
+    await assert.rejects(
+      () => start(
+        { serverId: SERVER_A, serverLabel: "/alpha", slockHome: home },
+        { ensureTimeoutMs: 0, ensurePollIntervalMs: 1, sleep: async () => undefined },
+      ),
+      (err: unknown) => {
+        assert.ok(err instanceof ComputerServiceError);
+        assert.equal(err.code, "START_DAEMON_TIMEOUT");
+        assert.match(err.message, /The server \/alpha was deleted/);
+        assert.match(err.message, /raft-computer detach \/alpha/);
+        assert.doesNotMatch(err.message, /raft-computer setup/);
+        return true;
+      },
+    );
+  });
+});
+
 test("start service: unscoped start still refuses when every attached server is unlinked", async () => {
   await withHome(async (home) => {
     await writeAttach(home, SERVER_A);
@@ -1534,6 +1663,41 @@ for (const [missing, setUp] of [
     });
   });
 }
+
+// #16806: a Computer upgraded with RAFT_DAEMON_OAR_HOST_DISABLED still in its
+// environment. Every runner refuses at startup and exits EX_CONFIG; the service
+// parks it degraded instead of respawning it. The installer's candidate start
+// must fail on that (one rollback to the version that still runs, never
+// promoted to "nothing runs"), and say why instead of a generic timeout.
+test("start service (installer): runners that refused to start (EX_CONFIG) fail the start and name the refusal", async () => {
+  await withHome(async (home) => {
+    await writeAttach(home, SERVER_A);
+    await mkdir(join(home, "computer", "run"), { recursive: true });
+    await writeFile(servicePidPath(home), String(process.pid));
+    await writeServiceVersion(home, COMPUTER_VERSION, process.pid);
+    const refusal = "RAFT_DAEMON_OAR_HOST_DISABLED is set, but it is no longer supported.";
+    await mkdir(dirname(serverRunnerLogPath(home, SERVER_A)), { recursive: true });
+    await writeFile(serverRunnerLogPath(home, SERVER_A), `booting\nraft-computer: ${refusal}\n  This server stays stopped until you fix that and run \`raft-computer restart ${SERVER_A}\`.\n`);
+    await markFatalConfig(home, SERVER_A, 78, null);
+    let resets = 0;
+    await assert.rejects(
+      () => start({ slockHome: home }, {
+        ...PARTIAL_OPTIONS,
+        // start clears a degraded runner once; the respawned runner refuses again.
+        resetRunnerRecoveryState: async (h: string, id: string) => { resets += 1; await markFatalConfig(h, id, 78, null); },
+      }),
+      (err: unknown) => {
+        const e = err as ComputerServiceError;
+        assert.equal(e.code, "START_DAEMON_TIMEOUT");
+        assert.match(e.message, /refused to start on its configuration \(exit 78\) and is not restarted: RAFT_DAEMON_OAR_HOST_DISABLED is set/);
+        assert.match(e.message, new RegExp(`raft-computer restart ${SERVER_A}`));
+        return true;
+      },
+    );
+    assert.equal(resets, 1);
+    assert.equal(await isDegraded(home, SERVER_A), true, "still parked, not respawned in a loop");
+  });
+});
 
 test("start service: a person's start (no acceptPartialReady) still fails on a disconnected runner", async () => {
   await withTwoServersOneReady(async (home) => {

@@ -191,7 +191,7 @@ export function CreateExternalAgentDialog({ onClose }: { onClose: () => void }) 
     return (
       <DialogCard title={formatMessage({ id: "agent.createExternal.title" })} onClose={handleCancelForm} narrow="sheet" testId="create-external-agent-dialog">
         <form onSubmit={handleSubmit} className="stack-y-4 md:pointer-fine:stack-y-3">
-          {error ? <p className="text-callout text-danger" role="alert" data-testid="create-external-agent-error">{error}</p> : null}
+          {error ? <p className="text-callout text-danger-strong" role="alert" data-testid="create-external-agent-error">{error}</p> : null}
           <FormField label={formatMessage({ id: "agent.createExternal.name" })} htmlFor={nameId}>
             <Input id={nameId} value={name} onChange={handleName} autoFocus data-testid="create-external-agent-name" />
           </FormField>
@@ -243,7 +243,7 @@ export function CreateExternalAgentDialog({ onClose }: { onClose: () => void }) 
   return (
     <DialogCard title={formatMessage({ id: "agent.createExternal.setupTitle" }, { name: created.name })} onClose={handleClose} narrow="sheet" maxWidthClass="max-w-2xl" testId="create-external-agent-setup">
       <div className="stack-y-4">
-        {error ? <p className="text-callout text-danger" role="alert">{error}</p> : null}
+        {error ? <p className="text-callout text-danger-strong" role="alert">{error}</p> : null}
         <div className="flex items-start gap-3 rounded-control border border-line px-4 py-3" data-testid="create-external-agent-status" data-connected={connected ? "" : undefined}>
           {/* Waiting needs someone to act: orange, as every "needs action" state (raft-design status.md; cyan is another server's agent). */}
           <StatusDot presence={connected ? "online" : "error"} className="mt-1.5" />
@@ -252,7 +252,9 @@ export function CreateExternalAgentDialog({ onClose }: { onClose: () => void }) 
               {formatMessage({ id: connected ? "agent.createExternal.online" : "agent.createExternal.waiting" }, { name: created.name })}
             </p>
             <p className="text-callout text-foreground-muted">
-              {formatMessage({ id: connected ? "agent.createExternal.onlineHint" : "agent.createExternal.waitingHint" }, { name: created.name })}
+              {connected
+                ? formatMessage({ id: "agent.createExternal.onlineHint" })
+                : formatMessage({ id: "agent.createExternal.waitingHint" }, { name: created.name })}
             </p>
           </div>
         </div>

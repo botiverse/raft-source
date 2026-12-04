@@ -7,9 +7,9 @@
 // `systemPrompt`, `appendSystemPrompt` and `launchArgs` for it, so the launch
 // carries `cwd`, `env`, `model`, `resume` and `mcpServers`:
 //
-// - Standing prompt: no native channel. The OAR host puts it ahead of a fresh
-//   session's first input (the cursor driver sets no
-//   `supportsNativeStandingPrompt`), as the legacy Cursor driver does.
+// - Standing prompt: no native channel. The launch sets
+//   `standingPromptInFirstInput: true`, so OarAgentHost and WorkerHost both
+//   prepend the standing prompt ahead of a fresh session's first input.
 // - Environment (`cursorChildEnv`): the child, and the tool shells the SDK
 //   starts, get only what the session's `env` gives them: a few of the
 //   daemon's variables a shell and Node need (HOME, TMPDIR, the locale, the
@@ -35,26 +35,49 @@ import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { AuthStatus } from "@botiverse/oar";
-import { hydrateRuntimeConfig, runtimeConfigToLaunchFields } from "@botiverse/raft-shared";
-import { prepareCliTransport } from "../drivers/cliTransport";
+import { hydrateRuntimeConfig, runtimeConfigToLaunchFields, type AgentConfig } from "@botiverse/raft-shared";
+import { CURSOR_CLI_COMMAND, CURSOR_SPAWN_EXTRA_ENV, findOnPosixSpawnPath, prepareCliTransport, runtimeSpawnBasePath } from "../drivers/cliTransport";
 import type { SpawnContext } from "../drivers/types";
 import type { ManagedMcpRuntimeEndpoint } from "../managedMcpRuntimeProxy";
 import { ambientProcessEnv } from "../processEnvPatch";
 import { isCursorSdkSessionId } from "../runtimeSpec";
-import type { OarLaunch } from "./oarLaunch";
+import { singleExecutableHost } from "../oarLoader";
+import { cursorSdkStatus } from "../runtimeNative/cursorSdk";
+import { OarLaunchDeclined, type OarLaunch } from "./oarLaunch";
 import { managedMcpSessionOptions, prepareOarManagedMcp } from "./oarManagedMcp";
 
+export interface CursorSdkModelSelection {
+  model: string | null;
+  serviceTier: "default" | "fast" | null;
+}
+
 /**
- * The Cursor SDK model for an agent's configured model. The Cursor CLI's
- * "let Cursor pick" ids (`default`, `auto`) are the SDK catalog's `default`
- * entry, which OAR opens when no model is given (and on a resume, the model
- * the agent's latest run used). Any other id passes as is; one the SDK does
- * not list fails the open, which hands the start back to the legacy driver.
+ * The Cursor SDK model and service tier for an agent's configured model.
+ * - `default` / `auto` / empty: the SDK catalog's `default` entry (no `model`
+ *   or `serviceTier` given; on resume, keeps the model the latest run used).
+ * - `<model>-fast`: `{ model: "<model>", serviceTier: "fast" }`
+ *   (`params.fast = "true"`), matching Cursor CLI's `-fast` model ids
+ *   (`composer-2-fast`, `composer-2.5-fast`, `gpt-5.3-codex-fast`, etc.).
+ * - Any other named model: `{ model: trimmed, serviceTier: "default" }` so
+ *   models whose SDK default variant enables `fast: "true"` (`composer-2`,
+ *   `composer-2.5`, `grok-4.7`/`4.6`/`4.5`, `gpt-5.3-codex`, `gpt-5.2`) run on
+ *   standard service instead of silently billing fast; on non-fast models OAR
+ *   treats `serviceTier: "default"` as a no-op.
  */
-export function cursorSdkModel(model: string | null | undefined): string | null {
+export function cursorSdkModelSelection(model: string | null | undefined): CursorSdkModelSelection {
   const trimmed = model?.trim();
-  if (!trimmed) return null;
-  return /^(default|auto)$/i.test(trimmed) ? null : trimmed;
+  if (!trimmed || /^(default|auto)$/i.test(trimmed)) {
+    return { model: null, serviceTier: null };
+  }
+  const fastMatch = /^(.+)-fast$/i.exec(trimmed);
+  if (fastMatch) {
+    return { model: fastMatch[1]!, serviceTier: "fast" };
+  }
+  return { model: trimmed, serviceTier: "default" };
+}
+
+export function cursorSdkModel(model: string | null | undefined): string | null {
+  return cursorSdkModelSelection(model).model;
 }
 
 /**
@@ -159,19 +182,20 @@ export function cursorOarLaunch(
   input: { env: Record<string, string>; managedMcp?: ManagedMcpRuntimeEndpoint | null },
 ): OarLaunch {
   const launchFields = runtimeConfigToLaunchFields(hydrateRuntimeConfig(ctx.config));
-  const model = cursorSdkModel(launchFields.model);
+  const { model, serviceTier } = cursorSdkModelSelection(launchFields.model);
   const sessionId = ctx.config.sessionId?.trim();
   // A Cursor CLI id never reaches the SDK (dropped before the launch); kept out here too.
   const resume = sessionId && isCursorSdkSessionId(sessionId) ? sessionId : null;
   return {
     runtimeId: "cursor",
-    // The SDK beside the daemon, run in OAR's child (oarLoader.ts cursorSdkModule).
+    // The SDK beside the daemon, or a SEA's verified pinned install, run in OAR's child (oarLoader.ts cursorRuntimeOptions).
     installation: { kind: "available", via: "bundled" },
     options: {
       cwd: ctx.workingDirectory,
       // The child's whole environment (envBase "clean"); OAR moves CURSOR_API_KEY to the SDK's apiKey.
       env: input.env,
       ...(model ? { model } : {}),
+      ...(serviceTier ? { serviceTier } : {}),
       ...(resume ? { resume } : {}),
       // Given on every open: the SDK keeps none for an agent across a resume.
       ...managedMcpSessionOptions(input.managedMcp),
@@ -179,11 +203,52 @@ export function cursorOarLaunch(
     // The SDK's run takes mid-run input (`run.steer`); with no run OAR answers
     // `no_active_turn` and the host holds the delivery for the turn end.
     busyDelivery: "now",
+    // OAR refuses both `systemPrompt` and `appendSystemPrompt` for Cursor, so
+    // the host prepends the standing prompt to a fresh session's first input.
+    standingPromptInFirstInput: true,
   };
 }
 
+/**
+ * #116: why OAR's Cursor child could not load the SDK (the open or a status
+ * read failed with OAR's "could not load @cursor/sdk in its child process":
+ * a native module that would not load, a missing file, the child exiting or
+ * hanging before it was ready), as a closed code for
+ * reportCursorSdkStartFailure: the child's errno-style code, else
+ * `sdk_load_failed`. Null for any other failure (sign-in, network, model).
+ */
+export function cursorSdkLoadFailureCause(error: unknown): string | null {
+  let current: unknown = error;
+  for (let depth = 0; depth < 6 && current instanceof Error; depth += 1) {
+    if (/^cursor could not load @cursor\/sdk in its child process/.test(current.message)) {
+      const code = (current.cause as { code?: unknown } | undefined)?.code;
+      return typeof code === "string" && /^[A-Z][A-Z0-9_]{1,40}$/.test(code) ? code : "sdk_load_failed";
+    }
+    current = (current as { cause?: unknown }).cause;
+  }
+  return null;
+}
+
 export async function prepareCursorOarLaunch(ctx: SpawnContext): Promise<OarLaunch> {
+  // #116: on a SEA only the verified pinned install runs (oarLoader.ts cursorRuntimeOptions);
+  // the OAR host gates its starts before this, a Worker of a Cursor parent lands here too.
+  if (singleExecutableHost() === true) {
+    const status = cursorSdkStatus();
+    if (status.kind !== "available") throw new OarLaunchDeclined(`cursor_sdk_${status.cause}`, `The Cursor SDK is not ready on this Computer (${status.cause})`);
+  }
   // The credential proxy, the wrappers and the launch environment.
   const { spawnEnv, launchEnv } = await prepareCliTransport(ctx);
   return cursorOarLaunch(ctx, { env: cursorChildEnv(spawnEnv, launchEnv), managedMcp: await prepareOarManagedMcp(ctx) });
+}
+
+/**
+ * #proj-runtime:#118: whether the Cursor CLI driver's spawn for `config` in
+ * `cwd` would find the Cursor CLI, off Windows: `cursor-agent` by name on the
+ * PATH its spawn env gets (`runtimeSpawnBasePath`; the wrapper dir Raft puts
+ * in front holds only Raft's own commands), searched as the OS does. Read
+ * without preparing a launch, for the OAR host to know whether handing a
+ * signed-out start back to the driver could run.
+ */
+export function cursorCliOnSpawnPath(config: AgentConfig, cwd: string, daemonEnv: NodeJS.ProcessEnv = ambientProcessEnv()): boolean {
+  return findOnPosixSpawnPath(CURSOR_CLI_COMMAND, runtimeSpawnBasePath(config, CURSOR_SPAWN_EXTRA_ENV, "linux", daemonEnv), cwd) !== null;
 }

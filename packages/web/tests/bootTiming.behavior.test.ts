@@ -7,6 +7,7 @@ import {
   markBootTokenRefreshedFirst,
   startBootTiming,
 } from "../src/boot/bootTiming";
+import { BOOT_REFRESH_GLOBAL, clearBootRefreshHandle } from "../src/boot/bootRefresh";
 
 let events: Array<Record<string, unknown>> = [];
 let urgentFlags: boolean[] = [];
@@ -26,6 +27,7 @@ function setVisibility(state: "visible" | "hidden") {
 }
 
 afterEach(() => {
+  clearBootRefreshHandle();
   __resetBootTimingForTest();
 });
 
@@ -35,7 +37,18 @@ test("bootLandingOf reads what the URL opens, without ids", () => {
   assert.equal(bootLandingOf("/s/acme/dm/d1", ""), "dm");
   assert.equal(bootLandingOf("/s/acme/channel/c1", "?thread=c1:m1&msg=m1"), "thread");
   assert.equal(bootLandingOf("/s/acme/channel/c1", "?msg=m1"), "message");
-  assert.equal(bootLandingOf("/s/acme/activity", ""), "other");
+  assert.equal(bootLandingOf("/s/acme/tasks", "?tab=all"), "tasks");
+  assert.equal(bootLandingOf("/s/acme/activity", ""), "activity");
+  assert.equal(bootLandingOf("/s/acme/inbox", ""), "activity");
+  assert.equal(bootLandingOf("/s/acme/artifacts", ""), "artifacts");
+  assert.equal(bootLandingOf("/artifacts/abc123", ""), "artifacts");
+  assert.equal(bootLandingOf("/s/acme/computers", ""), "computers");
+  assert.equal(bootLandingOf("/s/acme/computer/m1", ""), "computers");
+  assert.equal(bootLandingOf("/s/acme/members", ""), "members");
+  assert.equal(bootLandingOf("/s/acme/agent/a1", ""), "members");
+  assert.equal(bootLandingOf("/s/acme/saved", ""), "saved");
+  assert.equal(bootLandingOf("/s/acme/apps", ""), "apps");
+  assert.equal(bootLandingOf("/s/acme/settings/general", ""), "settings");
   assert.equal(bootLandingOf("/login", ""), "other");
 });
 
@@ -57,10 +70,30 @@ test("a conversation landing reports once, at its content, with every milestone 
   assert.equal(JSON.stringify(event).includes("c1"), false, "no ids or URLs");
 });
 
+test("core non-conversation data pages wait for their own content milestone instead of reporting at frame", () => {
+  for (const path of ["/s/acme/tasks", "/s/acme/activity", "/s/acme/artifacts", "/s/acme/computers", "/s/acme/members", "/s/acme/saved"]) {
+    events = [];
+    urgentFlags = [];
+    __resetBootTimingForTest((_name, attrs, urgent) => {
+      events.push(attrs);
+      urgentFlags.push(urgent);
+    });
+    startBootTiming({ pathname: path, search: "" });
+    markBootMilestone("frame");
+    assert.equal(events.length, 0, `${path} must wait for content milestone, not close at frame`);
+    markBootMilestone("content");
+    assert.equal(events.length, 1, `${path} reports once content settles`);
+    assert.equal(events[0].outcome, "rendered");
+    assert.equal(typeof events[0].frame_ms, "number");
+    assert.equal(typeof events[0].content_ms, "number");
+  }
+});
+
 test("another landing's content is its frame", () => {
-  startBootTiming({ pathname: "/s/acme/activity", search: "" });
+  startBootTiming({ pathname: "/s/acme/settings/general", search: "" });
   markBootMilestone("frame");
   assert.equal(events.length, 1);
+  assert.equal(events[0].landing, "settings");
   assert.equal(events[0].content_ms, events[0].frame_ms);
 });
 
@@ -93,7 +126,7 @@ test("a tab opened in the background says so, and a later hide before content st
 
 test("a rendered load goes out on the normal batch", () => {
   setVisibility("visible");
-  startBootTiming({ pathname: "/s/acme/activity", search: "" });
+  startBootTiming({ pathname: "/s/acme/settings", search: "" });
   markBootMilestone("frame");
   assert.deepEqual(urgentFlags, [false]);
   assert.equal(events[0].started_hidden, false);
@@ -123,4 +156,18 @@ test("milestones not reached are null, not 0", () => {
   assert.equal(event.messages_sent_ms, null);
   assert.equal(event.messages_ms, null);
   setVisibility("visible");
+});
+
+test("startBootTiming sets token_refreshed_first when a pre-bundle boot refresh handle is already present", () => {
+  (globalThis as Record<string, unknown>)[BOOT_REFRESH_GLOBAL] = {
+    rt: "refresh-old",
+    p: Promise.resolve({ ok: true, tokens: { accessToken: "fresh-at", refreshToken: "refresh-new" } }),
+    done: true,
+    ok: true,
+    tokens: { accessToken: "fresh-at", refreshToken: "refresh-new" },
+  };
+  startBootTiming({ pathname: "/s/acme/channel/c1", search: "" });
+  markBootMilestone("content");
+  assert.equal(events.length, 1);
+  assert.equal(events[0].token_refreshed_first, true);
 });

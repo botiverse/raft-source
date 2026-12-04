@@ -5,6 +5,7 @@ import { DATA_EXPORT_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import type { DataExportKind } from "@botiverse/raft-shared";
 
 import { getDb } from "../db/index";
+import { unknownRouteBody } from "../lib/unknownRoute";
 import { accountDeletionRequests, dataExports, featureFlagRules, serverMembers, servers, sessionFamilies } from "../db/schema";
 import { signAccessToken } from "../middleware/auth";
 import { createAgent } from "../services/agentService";
@@ -100,7 +101,7 @@ function captureEmails() {
 }
 const codeIn = (delivery: EmailDelivery | undefined) => /\n(\d{6})\n/.exec(delivery?.text ?? "")?.[1];
 
-test("flag off: every route of both mounts answers 404 and writes nothing; no-store on every answer", async ({ app, seed }) => {
+test("flag off: every route of both mounts answers 404 and writes nothing; the personal mount as a path no route takes, the server mount no-store", async ({ app, seed }) => {
   const human = await seed.human(passwordUser);
   const server = await seed.server({ owner: human });
   oneBatch("personal");
@@ -120,7 +121,13 @@ test("flag off: every route of both mounts answers 404 and writes nothing; no-st
   for (const [method, path, body] of routes) {
     const res = await call(app.baseUrl, method, path, token, body, scoped(server.id));
     assert.equal(res.status, 404, `${method} ${path}: ${JSON.stringify(res.body)}`);
-    assert.equal(res.headers.get("cache-control"), "no-store", `${method} ${path}`);
+    if (path.startsWith(ME)) {
+      assert.deepEqual(res.body, unknownRouteBody(path.split("?")[0]!), `${method} ${path}`);
+      const unknown = await call(app.baseUrl, method, "/api/me/no-such-route", token, body, scoped(server.id));
+      assert.equal(res.headers.get("cache-control"), unknown.headers.get("cache-control"), `${method} ${path}`);
+    } else {
+      assert.equal(res.headers.get("cache-control"), "no-store", `${method} ${path}`);
+    }
   }
   // The kill switch is off too, whatever the default says.
   await setDataExportFlag(true, { killSwitch: true });

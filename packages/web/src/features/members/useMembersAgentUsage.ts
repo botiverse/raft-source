@@ -1,8 +1,7 @@
 import { useMemo, useState } from "react";
-import { AGENT_USAGE_FEATURE_FLAG_KEY, currentTimeMs } from "@botiverse/raft-shared";
+import { currentTimeMs } from "@botiverse/raft-shared";
 import type { AgentUsageResponse } from "@botiverse/raft-shared";
 import type { Agent } from "../../store/agentStore";
-import { useServerFeatureFlag } from "../../store/serverFeatureFlags";
 import { canViewAgentPrivateSurfaces } from "../../utils/agentVisibility";
 import { utcDay } from "../agent/agentUsage";
 import type { AgentUsageView } from "../agent/agentUsage";
@@ -15,13 +14,11 @@ import { knownUsageFilterPicks, resolveUsageFilter, usageFilterOptions } from ".
 // and its period, cache reads, sort and one read per period.
 
 /**
- * Whether the reader gets the usage view: agent_usage_v0 is on and they may
- * inspect at least one listed agent (the Activity rule; the server answers
- * for exactly those).
+ * Whether the reader gets the usage view: they may inspect at least one
+ * listed agent (the Activity rule; the server answers for exactly those).
  */
 export function useMembersUsageAccess(agents: readonly Agent[], userId: string | undefined, canEditAgents: boolean): boolean {
-  const enabled = useServerFeatureFlag(AGENT_USAGE_FEATURE_FLAG_KEY).enabled;
-  return enabled && agents.some((agent) => canViewAgentPrivateSurfaces(agent, userId, canEditAgents));
+  return agents.some((agent) => canViewAgentPrivateSurfaces(agent, userId, canEditAgents));
 }
 
 /**

@@ -37,7 +37,7 @@ const COMPUTER_NOT_FOUND: RefusalInput = { code: "machine_not_found", error: "Th
 const JOB_NOT_FOUND: RefusalInput = { code: "proc_job_not_found", error: "That job is not on this Computer." };
 const STOP_FORBIDDEN: RefusalInput = {
   code: "insufficient_role",
-  error: "Only the person who connected this Computer, or a server owner or admin, can stop its jobs.",
+  error: "Only the person who attached this Computer, or a server owner or admin, can stop its jobs.",
 };
 const STOP_INVALID: RefusalInput = { code: "proc_job_invalid", error: "Send the job's agentId and name." };
 const COMPUTER_OFFLINE: RefusalInput = { code: "computer_offline", error: "This Computer is offline." };

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import type { CpuProfile } from "../lib/cpuProfileCapture";
 import type { StorageBackend } from "../services/storageService";
+import { unknownRouteBody } from "../lib/unknownRoute";
 import { createApiTest } from "../test/integration/apiTest";
 
 const TOKEN = "t".repeat(40);
@@ -64,7 +65,7 @@ function post(baseUrl: string, body?: unknown, token: string | null = TOKEN): Pr
 
 async function assertHidden(response: Response): Promise<void> {
   assert.equal(response.status, 404);
-  assert.deepEqual(await response.json(), { error: "Not found", code: "not_found", path: "/api/ops/cpu-profile" });
+  assert.deepEqual(await response.json(), unknownRouteBody("/api/ops/cpu-profile"));
 }
 
 test("hidden (app JSON 404) unless flag, token, bucket and storage are all configured", async ({ app }) => {

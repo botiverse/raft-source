@@ -1,14 +1,13 @@
 import { sql, type SQL, type SQLWrapper } from "drizzle-orm";
 
 /**
- * Task v2, per-task mode (RFC 078 "Per-task mode"). A task created the v2 way
- * (`tasks.own_conversation`) or one that already has its conversation
- * (`tasks.conversation_channel_id`) keeps working the v2 way whatever
- * `task_v2_conversations_v0` says for the server reading or writing it: its
- * discussion is its own conversation, created lazily by the first action that
- * needs it, and it is addressed `#channel:#7`. The flag decides only how NEW
- * tasks are created, whether the new entry points show, and whether a pre-v2
- * task (host message thread) gets a conversation lazily.
+ * Task v2, per-task mode (RFC 078 "Per-task mode"). Task v2 is the only task
+ * implementation: every task's discussion is its own conversation, created
+ * lazily by the first action that needs it, and it is addressed `#channel:#7`.
+ * A task created the v2 way (`tasks.own_conversation`) or one that already has
+ * its conversation (`tasks.conversation_channel_id`) is a v2 task; a pre-v2
+ * task (created before task v2, discussed in its host message's thread) gets
+ * its conversation on its first write.
  */
 export type TaskModeFields = {
   ownConversation: boolean;
@@ -21,32 +20,17 @@ export function isV2Task(task: TaskModeFields): boolean {
 }
 
 /**
- * Whether the task's discussion is (or, lazily, will be) its own conversation
- * for a request whose server has the flag `flagOn`: always for a v2 task; for
- * a pre-v2 task only where the flag is on (else its host message's thread).
- */
-export function taskUsesOwnConversation(task: TaskModeFields, flagOn: boolean): boolean {
-  return flagOn || isV2Task(task);
-}
-
-/**
- * `in_review` is retired for task v2 tasks (tygg + stdrc, #wg-task-v2:f7043517).
- * A write that asks for it on a task whose discussion is (or, by this write,
- * becomes) its own conversation stores `in_progress` instead, assignee
- * unchanged; the request enum keeps `in_review` so older clients still parse.
- * Pre-v2 tasks on a server without the flag keep `in_review` exactly as before.
- * The SQL backfill of existing rows can only see the stored columns, so it uses
- * `isV2Task` (see the `in_review_retired_for_task_v2` migration).
+ * `in_review` is retired (tygg + stdrc, #wg-task-v2:f7043517). A write that
+ * asks for it stores `in_progress` instead, assignee unchanged; the request
+ * enum keeps `in_review` so older clients still parse. The SQL backfill of
+ * existing rows can only see the stored columns, so it uses `isV2Task` (see
+ * the `in_review_retired_for_task_v2` migration).
  */
 export const TASK_V2_RETIRED_IN_REVIEW_REASON = "in_review_retired_for_task_v2";
 
-/** The status a status write stores: `requested`, except `in_review` on a task v2 task. */
-export function taskV2StoredStatus<S extends string>(
-  task: TaskModeFields,
-  flagOn: boolean,
-  requested: S,
-): S | "in_progress" {
-  return requested === "in_review" && taskUsesOwnConversation(task, flagOn) ? "in_progress" : requested;
+/** The status a status write stores: `requested`, except `in_review`, retired for `in_progress`. */
+export function taskV2StoredStatus<S extends string>(requested: S): S | "in_progress" {
+  return requested === "in_review" ? "in_progress" : requested;
 }
 
 type PendingFollowTask = TaskModeFields & {

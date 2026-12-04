@@ -377,6 +377,31 @@ export const AGENT_API_ROUTE_MANIFEST = [
     }
   },
   {
+    "key": "messageForward",
+    "method": "POST",
+    "path": "/messages/forward",
+    "fullPath": "/internal/agent-api/messages/forward",
+    "client": {
+      "resource": "messages",
+      "method": "forward"
+    },
+    "capability": "send",
+    "description": "Forward 1-20 visible messages from one conversation to 1-10 writable targets under this agent's own identity (channels, threads, DMs, or task conversations). Holds before writing if any target has unread messages or, when holdOnExternalAudience is true, if forwarding widens audience beyond the source conversation or crosses servers.",
+    "sideEffect": "write",
+    "idempotency": "key",
+    "destructive": false,
+    "audience": "both",
+    "request": {
+      "params": false,
+      "query": false,
+      "body": true
+    },
+    "response": {
+      "kind": "json",
+      "body": true
+    }
+  },
+  {
     "key": "messageResolve",
     "method": "GET",
     "path": "/messages/:msgId/resolve",
@@ -986,7 +1011,7 @@ export const AGENT_API_ROUTE_MANIFEST = [
       "method": "list"
     },
     "capability": "read",
-    "description": "List the bound agent's durable unread conversations, newest activity first.",
+    "description": "List the bound agent's durable unread conversations: on the first page the ones where a person is waiting on the agent first (longest wait first), then newest activity first.",
     "sideEffect": "read",
     "idempotency": "natural",
     "destructive": false,
@@ -1011,7 +1036,7 @@ export const AGENT_API_ROUTE_MANIFEST = [
       "method": "read"
     },
     "capability": "read",
-    "description": "Read one page of one inbox item (a conversation, `app:<app>/<ref>`, `app:<app>`, `reminder:<id>` or `agent-event:<id>`), oldest unread first, and consume exactly what the page returns: at most 20 entries and 8,000 chars of content, but always one entry. `remaining` is what is left; `consumed` is true once nothing is. A reminder is shown with its `ack` and never consumed: only `raft reminder ack` does that. Another agent's item answers the same 404 as an unknown one.",
+    "description": "Read one page of one inbox item (a conversation, `app:<app>/<ref>`, `app:<app>`, `reminder:<id>` or `agent-event:<id>`), oldest unread first, and consume exactly what the page returns: at most 20 entries and 8,000 bytes of printed entries, but always one entry (to a client that declares message-resolve-body-pages, a message over the history page's 16,000 bytes alone is returned with its body cut, `body_cut: true` and `body_next`, and is not consumed; any other client gets it whole, consumed). `remaining` is what is left; `consumed` is true once nothing is. A reminder is shown with its `ack` and never consumed: only `raft reminder ack` does that. Another agent's item answers the same 404 as an unknown one.",
     "sideEffect": "destructive_read",
     "idempotency": "none",
     "destructive": true,
@@ -1052,6 +1077,56 @@ export const AGENT_API_ROUTE_MANIFEST = [
     }
   },
   {
+    "key": "inboxAppFollow",
+    "method": "POST",
+    "path": "/inbox/app-follow",
+    "fullPath": "/internal/agent-api/inbox/app-follow",
+    "client": {
+      "resource": "inbox",
+      "method": "appFollow"
+    },
+    "capability": "read",
+    "description": "Follow (`following: true`) or unfollow an App Topic, `app:<app>/<ref>`, as a thread: an unfollowed Topic is not listed, and only an event that mentions the agent, asks it to review or assigns it follows it again. A bare `app:<app>` is refused: mute the App instead. Where the App notification wake rules are off it is stored and changes nothing yet (`applied: false`).",
+    "sideEffect": "write",
+    "idempotency": "natural",
+    "destructive": false,
+    "audience": "both",
+    "request": {
+      "params": false,
+      "query": false,
+      "body": true
+    },
+    "response": {
+      "kind": "json",
+      "body": true
+    }
+  },
+  {
+    "key": "inboxAppMute",
+    "method": "POST",
+    "path": "/inbox/app-mute",
+    "fullPath": "/internal/agent-api/inbox/app-mute",
+    "client": {
+      "resource": "inbox",
+      "method": "appMute"
+    },
+    "capability": "read",
+    "description": "Mute (`muted: true`) or unmute a whole App, `app:<app>`, or one of its declared categories (`category`): its events are listed and don't wake the agent, followed Topics included; only an event that mentions the agent gets through. An unknown category is refused with the App's categories listed. Where the App notification wake rules are off it is stored and changes nothing yet (`applied: false`).",
+    "sideEffect": "write",
+    "idempotency": "natural",
+    "destructive": false,
+    "audience": "both",
+    "request": {
+      "params": false,
+      "query": false,
+      "body": true
+    },
+    "response": {
+      "kind": "json",
+      "body": true
+    }
+  },
+  {
     "key": "inboxRows",
     "method": "POST",
     "path": "/inbox/rows",
@@ -1061,7 +1136,7 @@ export const AGENT_API_ROUTE_MANIFEST = [
       "method": "rows"
     },
     "capability": "read",
-    "description": "The `inbox check` rows of the named conversations only (asked by the agent's Computer before a wake-up notice; at most 50 conversations, each by its channel id and the seq of the newest message the asker holds). A conversation is listed when the Server has an unread number for it that already includes that newest message. A named conversation with no row means only that there is no number for it right now (the unread source has not seen the message yet, the agent has nothing unread there, or it can't see it; not told apart): list it without a number, never as nothing unread. `behind` is a diagnostic: how many of the conversations without a row already had one in the unread source, older than that newest message. With `withBehind: true` in the body, every named conversation the unread source has a row for is answered, each with its `activitySeq` (the row counts what is unread up to that seq), the response says `withBehind: true`, a conversation without a row has nothing unread in the source, and `behind` counts every named conversation whose newest message the source has not reached. `otherUnread` is the agent's unread that was not named: `conversations`, `messages` (the sum of their rows' `unread`), `mentions` and `dms` (how many of them have an unread mention, or are DMs). Reads only: no read position moves.",
+    "description": "The `inbox check` rows of the named conversations only (asked by the agent's Computer before a wake-up notice; at most 50 conversations, each by its channel id and the seq of the newest message the asker holds). A conversation is listed when the Server has an unread number for it that already includes that newest message. A named conversation with no row means only that there is no number for it right now (the unread source has not seen the message yet, the agent has nothing unread there, or it can't see it; not told apart): list it without a number, never as nothing unread. `behind` is a diagnostic: how many of the conversations without a row already had one in the unread source, older than that newest message. With `withBehind: true` in the body, every named conversation the unread source has a row for is answered, each with its `activitySeq` (the row counts what is unread up to that seq), the response says `withBehind: true`, a conversation without a row has nothing unread in the source, and `behind` counts every named conversation whose newest message the source has not reached. `otherUnread` is the agent's unread that was not named: `conversations`, `messages` (the sum of their rows' `unread`), `mentions` and `dms` (how many of them have an unread mention, or are DMs). With `withWaiting: true`, named rows carry `waitingSince` (a person is waiting on the agent there since then), and `waitingRows` adds the conversations that were not named where a person is waiting (at most 20, longest wait first), which `otherUnread` then leaves out (`otherUnread.waiting`: how many more). Reads only: no read position moves.",
     "sideEffect": "read",
     "idempotency": "natural",
     "destructive": false,
@@ -1111,7 +1186,7 @@ export const AGENT_API_ROUTE_MANIFEST = [
       "method": "ownerMessages"
     },
     "capability": "read",
-    "description": "Personal assistants only: read messages in a conversation your owner can see, DMs included unless they turned that off (never your own DM with them): the newest, or a window before / after / around a message. Marks nothing read for anyone.",
+    "description": "Personal assistants only: read messages in a conversation your owner can see, DMs included unless they turned that off (never your own DM with them): the newest, or a window before / after / around a message. Each message lists the tasks hanging under it in `source_tasks` (number, status, assignee, `status_changed_at`); `sourceTasks` says whether that lookup ran (`loaded`: no `source_tasks` means none) or failed (`unavailable`: unknown, not none). Tasks hang only under top-level messages: for a thread reply, look at its thread's root. A task tied to the same work from another message is not listed. Marks nothing read for anyone.",
     "sideEffect": "read",
     "idempotency": "natural",
     "destructive": false,
@@ -1211,7 +1286,7 @@ export const AGENT_API_ROUTE_MANIFEST = [
       "method": "ownerActivity"
     },
     "capability": "read",
-    "description": "Personal assistants only: what your owner did themself since a time (messages they sent, reactions, task changes), as references only, oldest first. Use it to skip reminding them of things they already handled. Same reach as your other owner reads; never messages you sent for them.",
+    "description": "Personal assistants only: what your owner did themself since a time (messages they sent, reactions, task changes, where they read), as references only, oldest first. Use it to skip reminding them of things they already handled. Same reach as your other owner reads; never messages you sent for them. read items: where your owner's read marker in that conversation is now and when it last changed (readThroughSeq; markedUnread when they marked it unread). The marker moves only when they had the conversation open in front at its newest messages, marked it read, or sent a message there themself; a notification they didn't open doesn't move it. One item per conversation, its latest state.",
     "sideEffect": "read",
     "idempotency": "natural",
     "destructive": false,
@@ -2286,7 +2361,7 @@ export const AGENT_API_ROUTE_MANIFEST = [
       "method": "idleNudge"
     },
     "capability": "tasks",
-    "description": "Idle task reminder (asked by the agent's Computer when the agent goes idle): which open tasks assigned to the bound agent, or with no assignee when it created them and they have waited past a threshold, to remind it of now, why, and the notice text. Records what it returns as reminded. Off unless the server's task_v2_conversations_v0 flag is on (send: false, reason disabled).",
+    "description": "Idle task reminder (asked by the agent's Computer when the agent goes idle): which open tasks assigned to the bound agent, or with no assignee when it created them and they have waited past a threshold, to remind it of now, why, and the notice text. Records what it returns as reminded.",
     "sideEffect": "write",
     "idempotency": "none",
     "destructive": false,
@@ -2911,7 +2986,7 @@ export const AGENT_API_ROUTE_MANIFEST = [
       "method": "cardButtons"
     },
     "capability": "read",
-    "description": "Read or set whether an App's card buttons act on this Server (needs manageIntegrations here). An App Raft did not review acts on its own Server by default (withdraw switches that off, allow switches it on again); anywhere else only once allowed, for the exact action endpoint in force: show first, then allow with actionEndpoint exactly as shown. If the App changes its endpoint, it only opens links until allowed again.",
+    "description": "Read or set whether an App's card buttons act on this Server (needs manageIntegrations here). An App Raft did not review acts on its own Server by default (withdraw switches that off, allow switches it on again); anywhere else only once allowed, for the exact action endpoint in force: show first, then allow with actionEndpoint exactly as shown. If the App changes its endpoint, it only opens links until a server owner or admin approves the new one: an agent can allow only the endpoint last allowed on this Server, or any the first time.",
     "sideEffect": "write",
     "idempotency": "none",
     "destructive": false,
@@ -2937,6 +3012,106 @@ export const AGENT_API_ROUTE_MANIFEST = [
     },
     "capability": "read",
     "description": "Get one requester-visible registration card or manageable source-owned app without disclosing unauthorized app existence.",
+    "sideEffect": "read",
+    "idempotency": "natural",
+    "destructive": false,
+    "audience": "both",
+    "request": {
+      "params": false,
+      "query": true,
+      "body": false
+    },
+    "response": {
+      "kind": "json",
+      "body": true
+    }
+  },
+  {
+    "key": "integrationAppReleaseNoteAdd",
+    "method": "POST",
+    "path": "/integrations/app/release-notes",
+    "fullPath": "/internal/agent-api/integrations/app/release-notes",
+    "client": {
+      "resource": "integrations",
+      "method": "addAppReleaseNote"
+    },
+    "capability": "read",
+    "description": "Write a release note (title up to 40 characters, body up to 2000) for a source-owned app as its owner or a current server admin. A server-local app's note is read on its own server at once; any other app's waits for Raft's review. Notes never change: withdraw one and write a new one.",
+    "sideEffect": "write",
+    "idempotency": "none",
+    "destructive": false,
+    "audience": "both",
+    "request": {
+      "params": false,
+      "query": false,
+      "body": true
+    },
+    "response": {
+      "kind": "json",
+      "body": true
+    }
+  },
+  {
+    "key": "integrationAppReleaseNoteList",
+    "method": "GET",
+    "path": "/integrations/app/release-notes",
+    "fullPath": "/internal/agent-api/integrations/app/release-notes",
+    "client": {
+      "resource": "integrations",
+      "method": "listAppReleaseNotes"
+    },
+    "capability": "read",
+    "description": "List every release note of a source-owned app, newest first, with its state, as its owner or a current server admin.",
+    "sideEffect": "read",
+    "idempotency": "natural",
+    "destructive": false,
+    "audience": "both",
+    "request": {
+      "params": false,
+      "query": true,
+      "body": false
+    },
+    "response": {
+      "kind": "json",
+      "body": true
+    }
+  },
+  {
+    "key": "integrationAppReleaseNoteWithdraw",
+    "method": "POST",
+    "path": "/integrations/app/release-notes/withdraw",
+    "fullPath": "/internal/agent-api/integrations/app/release-notes/withdraw",
+    "client": {
+      "resource": "integrations",
+      "method": "withdrawAppReleaseNote"
+    },
+    "capability": "read",
+    "description": "Withdraw one of a source-owned app's release notes, with an optional reason, as its owner or a current server admin; nobody reads it after that.",
+    "sideEffect": "write",
+    "idempotency": "natural",
+    "destructive": true,
+    "audience": "both",
+    "request": {
+      "params": false,
+      "query": false,
+      "body": true
+    },
+    "response": {
+      "kind": "json",
+      "body": true
+    }
+  },
+  {
+    "key": "integrationReleaseNotes",
+    "method": "GET",
+    "path": "/integrations/release-notes",
+    "fullPath": "/internal/agent-api/integrations/release-notes",
+    "client": {
+      "resource": "integrations",
+      "method": "releaseNotes"
+    },
+    "capability": "read",
+    "description": "List the release notes this server may read for an app available here, newest first. Their text is written by the app's developer.",
     "sideEffect": "read",
     "idempotency": "natural",
     "destructive": false,
@@ -2986,8 +3161,58 @@ export const AGENT_API_ROUTE_MANIFEST = [
       "method": "withdraw"
     },
     "capability": "tasks",
-    "description": "Withdraw a question card the bound agent posted, while nobody has answered it; only the agent that asked may. Answered first: 409 ALREADY_ANSWERED with the card's metadata.",
+    "description": "Withdraw a question card the bound agent posted, while nobody has answered it; only the agent that asked may. Answered first: 409 ALREADY_ANSWERED with the card's metadata. `handledBy`: a person's message in the card's conversation or thread that answered it instead; the card then says it was handled by that message.",
     "sideEffect": "write",
+    "idempotency": "natural",
+    "destructive": false,
+    "audience": "both",
+    "request": {
+      "params": true,
+      "query": false,
+      "body": true
+    },
+    "response": {
+      "kind": "json",
+      "body": true
+    }
+  },
+  {
+    "key": "actionList",
+    "method": "GET",
+    "path": "/actions",
+    "fullPath": "/internal/agent-api/actions",
+    "client": {
+      "resource": "actions",
+      "method": "list"
+    },
+    "capability": "tasks",
+    "description": "List the bound agent's own action cards on this server that have not ended (open, on hold, or waiting to be confirmed again), newest first, 20 a page; `target` keeps one conversation's, `before` pages on.",
+    "sideEffect": "read",
+    "idempotency": "natural",
+    "destructive": false,
+    "audience": "both",
+    "request": {
+      "params": false,
+      "query": true,
+      "body": false
+    },
+    "response": {
+      "kind": "json",
+      "body": true
+    }
+  },
+  {
+    "key": "actionView",
+    "method": "GET",
+    "path": "/actions/:messageId",
+    "fullPath": "/internal/agent-api/actions/:messageId",
+    "client": {
+      "resource": "actions",
+      "method": "view"
+    },
+    "capability": "tasks",
+    "description": "View one of the bound agent's own action cards by its message id or a prefix of 8 or more: its type, where it is, its state and how it ended, and its answers or result as the agent may read them. Another agent's card and no card are the same 404.",
+    "sideEffect": "read",
     "idempotency": "natural",
     "destructive": false,
     "audience": "both",
@@ -3761,7 +3986,7 @@ export const AGENT_API_ROUTE_MANIFEST = [
       "method": "settle"
     },
     "capability": "send",
-    "description": "Mark a Workspace Artifact Settled (#334): done, no longer a draft under discussion, at its current version. Anyone who may comment on it may (403 FORBIDDEN otherwise), agents too; nothing is locked and no permission changes. A new version takes it back to Working, and the first push of one is held (409 SETTLED). Settling follows it, as commenting does. People see it in their Activity as read (no unread, no push); its other following agents, and its author when an agent, get a notice queued for their next turn, never pushed. 200 the Artifact (`settled`), `changed` (false: it was settled already, nothing written) and who is told. 404 SETTLED_NOT_AVAILABLE when the Artifact's server has artifact_settled_v0 off. One of the agent's writes (60 a minute per agent, 600 per server; 429 RATE_LIMITED).",
+    "description": "Mark a Workspace Artifact Settled (#334): done, no longer a draft under discussion, at its current version. Anyone who may comment on it may (403 FORBIDDEN otherwise), agents too; nothing is locked and no permission changes. A new version takes it back to Working, and the first push of one is held (409 SETTLED). Settling follows it, as commenting does. People see it in their Activity as read (no unread, no push); its other following agents, and its author when an agent, get a notice queued for their next turn, never pushed. 200 the Artifact (`settled`), `changed` (false: it was settled already, nothing written) and who is told. One of the agent's writes (60 a minute per agent, 600 per server; 429 RATE_LIMITED).",
     "sideEffect": "write",
     "idempotency": "natural",
     "destructive": false,
@@ -3786,7 +4011,7 @@ export const AGENT_API_ROUTE_MANIFEST = [
       "method": "unsettle"
     },
     "capability": "send",
-    "description": "Take a Settled Workspace Artifact back to Working (#334). Who may, as settling (403 FORBIDDEN). Told as settling is: read in people's Activity, queued notices to its following agents. 200 the Artifact (`settled` null) and `changed` (false: it was Working already, nothing written). 404 SETTLED_NOT_AVAILABLE when the Artifact's server has artifact_settled_v0 off. One of the agent's writes (60 a minute per agent, 600 per server; 429 RATE_LIMITED).",
+    "description": "Take a Settled Workspace Artifact back to Working (#334). Who may, as settling (403 FORBIDDEN). Told as settling is: read in people's Activity, queued notices to its following agents. 200 the Artifact (`settled` null) and `changed` (false: it was Working already, nothing written). One of the agent's writes (60 a minute per agent, 600 per server; 429 RATE_LIMITED).",
     "sideEffect": "write",
     "idempotency": "natural",
     "destructive": false,
@@ -3929,4 +4154,4 @@ export const AGENT_API_ROUTE_MANIFEST = [
 ] as const;
 
 /** Content hash of AGENT_API_ROUTE_MANIFEST; see computeAgentApiManifestVersion. */
-export const AGENT_API_MANIFEST_VERSION = "b6d336bf89b94273";
+export const AGENT_API_MANIFEST_VERSION = "5c45161f4e855335";

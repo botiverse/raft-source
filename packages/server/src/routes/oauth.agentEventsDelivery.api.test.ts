@@ -22,9 +22,9 @@ import { AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, createFeatureFlag } from "../servic
 import { INBOX_ITEMS_LAUNCH_AT_ENV, listAgentAppItemGroups } from "../services/agentInboxItems";
 import { __resetInboxItemsLaunchWarningsForTests, inboxItemsLaunch } from "../services/inboxItemsLaunch";
 import { wakeForEventsMergedSinceHandover } from "../services/appItemWakeCoalescing";
-import { AGENT_CLI_INBOX_ITEMS_NO_COMPUTER_TTL_MS, SEEN_AT_REFRESH_MS, agentCliInboxItemsState, agentCliListsAppInboxItems, recordAgentCliInboxItems, resetAgentCliInboxItemsCacheForTests } from "../services/agentCliInboxItems";
+import { AGENT_CLI_INBOX_ITEMS_NO_COMPUTER_TTL_MS, SEEN_AT_REFRESH_MS, agentCliHasAppChoiceCommands, agentCliInboxItemsState, agentCliListsAppInboxItems, recordAgentCliInboxItems, resetAgentCliInboxItemsCacheForTests } from "../services/agentCliInboxItems";
 import { mintAgentCredential } from "../services/agentCredentialService";
-import { INBOX_ITEMS_CAPABILITY, MANUAL_CONTEXT_CAPABILITY, RAFT_CLIENT_CAPABILITIES_HEADER } from "@botiverse/raft-shared";
+import { APP_NOTIFICATION_CHOICES_CAPABILITY, INBOX_ITEMS_CAPABILITY, MANUAL_CONTEXT_CAPABILITY, RAFT_CLIENT_CAPABILITIES_HEADER } from "@botiverse/raft-shared";
 
 const test = createApiTest();
 
@@ -272,6 +272,30 @@ test("only the CLI's own requests record it: inbox-items@1 holds the event, its 
   const woken = await s.send({ object: { ref: "pr-2" }, delivery: "inbox" });
   assert.equal(woken.body.delivery, "wake");
   assert.ok((woken.body.warnings as string[]).some((warning) => warning.startsWith(OLD_CLI_WARNING)));
+});
+
+test("RFC 081 §15.10 note 4: app-notification-choices@1 is recorded with the same answer and counts by the same rule; answers from before it read as no", async ({ app }) => {
+  await itemsOn();
+  const s = await seed(app, { cli: false });
+  const apiKey = (await mintAgentCredential({ agentId: s.agent.id, scopes: ["send", "read"], name: "cli", issuedVia: "computer", createdByUserId: null })).apiKey;
+  // Today's CLI: the answer is written exactly as before (no appChoices key), so recorded answers stay equal.
+  await agentRequest(app.baseUrl, apiKey, { "X-Raft-Client": "cli", [RAFT_CLIENT_CAPABILITIES_HEADER]: `${MANUAL_CONTEXT_CAPABILITY},${INBOX_ITEMS_CAPABILITY}` });
+  await untilObservation(s.agent.id, { declared: true, machineId: null, daemonVersion: null });
+  assert.equal(await agentCliHasAppChoiceCommands(s.agent.id), false);
+  // A CLI with the commands.
+  await agentRequest(app.baseUrl, apiKey, { "X-Raft-Client": "cli", [RAFT_CLIENT_CAPABILITIES_HEADER]: `${INBOX_ITEMS_CAPABILITY},${APP_NOTIFICATION_CHOICES_CAPABILITY}` });
+  await untilObservation(s.agent.id, { declared: true, machineId: null, daemonVersion: null, appChoices: true });
+  assert.equal(await agentCliHasAppChoiceCommands(s.agent.id), true);
+  assert.equal(await agentCliInboxItemsState(s.agent.id), "lists", "the inbox-items answer is unchanged by it");
+  // Moved to a Computer: unknown there until its CLI says again, as for delivery inbox.
+  const [machine] = await getDb().insert(machines).values({ serverId: s.server.id, userId: s.owner.id, name: "m", apiKeyHash: randomUUID(), runtimes: [], daemonVersion: "1.25.7" }).returning();
+  await getDb().update(agents).set({ machineId: machine!.id }).where(eq(agents.id, s.agent.id));
+  assert.equal(await agentCliHasAppChoiceCommands(s.agent.id), false);
+  await recordAgentCliInboxItems(s.agent.id, machine!.id, true, new Date(), { appChoices: true });
+  assert.equal(await agentCliHasAppChoiceCommands(s.agent.id), true);
+  // Its CLI downgraded (it says it lists items, without the commands).
+  await recordAgentCliInboxItems(s.agent.id, machine!.id, true);
+  assert.equal(await agentCliHasAppChoiceCommands(s.agent.id), false);
 });
 
 test("what the CLI said counts only on the Computer and daemon version it said it on", async ({ app }) => {

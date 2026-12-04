@@ -30,6 +30,12 @@ export const conversionThreadProjectionSchema = z.object({
 export const conversionAudienceSchema = z.object({
   threadIds: ids, retainedUserIds: ids, lostUserIds: ids, retainedAgentIds: ids, lostAgentIds: ids,
   sourceType: z.enum(["channel", "private"]),
+  /**
+   * The gated online switch (channel_conversion_online_gated_switch_v1)
+   * records only the channel-level audience: `threadIds` is empty until its
+   * first cleanup batch reads the scope and fills it in (then false).
+   */
+  threadIdsDeferred: z.boolean().optional(),
 });
 export const conversionAudienceLedgerSchema = z.object({
   epoch: z.string(), sourceType: z.enum(["channel", "private"]), scopeCount: count,
@@ -71,6 +77,21 @@ const resourceSchema = z.object({ moved: count, cursor: nullableId, checksum: nu
 export type ConversionResourceProgress = z.infer<typeof resourceSchema>;
 export type ConversionResources = Partial<Record<ConversionResourceScope, Partial<Record<ConversionResourceFamily, ConversionResourceProgress>>>>;
 
+export const onlineMoverSchema = z.object({
+  direction: z.enum(["forward", "reverse"]),
+  /** Rows per family the next batch moves (adapted to ONLINE_MOVE_BATCH_TARGET_MS). */
+  batchSize: count,
+  batches: count,
+  moved: count,
+  /** The last row the last batch moved: its family, id and (messages) seq. The rows still to move are found from where they are. */
+  cursor: z.object({ family: z.string(), id: z.string(), seq: nullableId }).nullable(),
+  lastBatchMs: count.optional(),
+  lastBatchAt: z.string().optional(),
+  finishedAt: z.string().optional(),
+  checksum: z.string().optional(),
+});
+export type OnlineMoverProgress = z.infer<typeof onlineMoverSchema>;
+
 const progressSchema = z.object({
   version: z.literal(1).default(1), ledgerVersion: z.literal(2).optional(), finalizedAt: z.string().optional(),
   lockedAt: z.string().optional(), preparedAt: z.string().optional(), preparedThreads: count.optional(),
@@ -89,8 +110,62 @@ const progressSchema = z.object({
   awaitingRetryAt: z.string().optional(), errorClass: z.string().optional(), errorPhase: z.string().optional(),
   errorCode: z.string().optional(), uploadCount: count.optional(), taskIdentityPreservedAt: z.string().optional(),
   canonicalCopyStarted: z.boolean().optional(), externalBindingsPaused: count.optional(),
-  /** channel_conversion_online_move_v1: the start prepared everything inline and admitted writers. */
+  /** channel_conversion_online_move_v1: the start prepared the channel's own pair inline and admitted writers. */
   onlineMovePreparedAt: z.string().optional(),
+  /** online_prepare_threads: how many threads and task conversations its batches paired so far (a count, never a list). */
+  threadsPrepared: count.optional(),
+  /** online_prepare_threads: the last subconversation id its last batch locked. For display only: batches select "no pair yet", not "after the cursor". Dropped once all are prepared. */
+  threadCursor: z.string().optional(),
+  /** When online_prepare_threads found none left without a pair and set online_move. */
+  threadsPreparedAt: z.string().optional(),
+  /** How long the online start's work took, in ms (from its read of the source to its prepared threads); only recorded, for the staging calibration of the online cap (CHANNEL_CONVERSION_ONLINE_MAX_SUBCONVERSATIONS). */
+  onlineStartMs: count.optional(),
+  /** The online move's mover (channelConversionOnlineMover): its direction, batch size, totals and cursor. */
+  onlineMover: z.lazy(() => onlineMoverSchema).optional(),
+  /** When a cancel turned the online move around (online_cancel). */
+  cancelRequestedAt: z.string().optional(),
+  /** How many rows the cancel's final transaction moved back itself. */
+  onlineCancelDrained: count.optional(),
+  /** When the switch (finishOnlineMoveSwitch) committed, and how many late rows it moved itself. */
+  onlineSwitchedAt: z.string().optional(),
+  onlineSwitchLateRows: count.optional(),
+  /** How many times the switch found more late rows than it moves and sent the job back to the mover. */
+  onlineSwitchReturns: count.optional(),
+  /**
+   * The gated switch's writer gate (channel_conversion_online_gated_switch_v1):
+   * set in its own transaction under the conversion lock exclusively, it
+   * refuses the channel's writers (onlineDrainGateHolds) while its verify
+   * transactions recheck the move in chunks and the switch commits. It holds
+   * only while the job is running in online_moved with the mover finish it was
+   * set on (moverFinishedAt: onlineMover.finishedAt), so any phase change
+   * voids it. `verifiedThrough`: the last local id its verify has checked.
+   */
+  onlineDrainGate: z.object({
+    epoch: z.string(), setAt: z.string(), moverFinishedAt: z.string().nullable(),
+    verifiedThrough: z.string().optional(), lateRows: count.optional(), verifyTransactions: count.optional(),
+  }).optional(),
+  /** The gate's epoch once its verify found every pair clean: the switch commits only on a match. */
+  onlineDrainVerified: z.string().optional(),
+  /** The switch ran gated (its audience's threads deferred to the first cleanup batch, the backstop below due). */
+  onlineSwitchGated: z.boolean().optional(),
+  /** After a gated switch: when a cleanup batch's forward recheck found nothing left in the local faces (the backstop for a writer that never checks the gate). */
+  onlineLateRowsBackstopAt: z.string().optional(),
+  /** Rows the cleanup batches' backstop moved after a gated switch. */
+  onlineLateRowsAfterSwitch: count.optional(),
+  /** The first cleanup batch after the switch found the principals with leftover state (the residue discovery). */
+  onlineResidueDiscoveredAt: z.string().optional(),
+  /** Cleanup batches after the switch that failed in a row (a busy lock is not one). */
+  onlineCleanupFailures: count.optional(),
+  /** Cleanup batches after the switch that gave up a lock wait or a statement, in a row. */
+  onlineCleanupBusy: count.optional(),
+  /** Steps of an online move before its switch that failed in a row (a busy one is not one): ONLINE_MOVE_MAX_FAILURES. */
+  onlineMoveFailures: count.optional(),
+  /** Steps of an online move before its switch that answered busy in a row, waiting on a lock: ONLINE_MOVE_MAX_BUSY. */
+  onlineMoveBusy: count.optional(),
+  /** Switches that ran out of their time not waiting on a lock (the channel's size): ONLINE_MOVE_SWITCH_MAX_SIZE_BUSY. */
+  onlineSwitchSizeBusy: count.optional(),
+  /** When the failure bound ran the move back: its run back ends failed (restored), not canceled. */
+  onlineMoveFailedAt: z.string().optional(),
 });
 /** Internal state: no legacy keys or unvalidated JSON may enter phase functions. */
 export type ConversionProgress = z.infer<typeof progressSchema> & { resources: ConversionResources };

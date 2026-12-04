@@ -254,9 +254,7 @@ test("server member without issueAgentCredentials or creator authority gets 403 
       assert.equal(res.status, 403, `expected 403, got ${res.status}`);
       const body = (await res.json()) as { code: string; error: string };
       assert.equal(body.code, "insufficient_role");
-      assert.match(body.error, /issueAgentCredentials/);
-      assert.match(body.error, /human creator authority/);
-      assert.doesNotMatch(body.error, /owners and admins/);
+      assert.equal(body.error, "Only this agent's creator or a server owner or admin can manage its credentials.");
       for (const method of ["GET", "DELETE"]) {
         const suffix = method === "DELETE" ? "/00000000-0000-0000-0000-000000000001" : "";
         const denied = await fetch(`${app.baseUrl}/api/agents/${agent.id}/credentials${suffix}`, { method, headers: { Authorization: `Bearer ${token}` } });

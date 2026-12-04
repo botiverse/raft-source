@@ -35,24 +35,15 @@ test("delivery_unconsumed has dedicated copy in both catalogs and the descriptor
 
 test("the store keeps the deliveryConsumption carrier next to the activity state, and clears it on the next plain activity", () => {
   const store = useAgentStore.getState();
-  store.updateActivity(
-    "agent-1",
-    "online",
-    "3 deliveries written, runtime not consuming",
-    10,
-    500,
-    { launchId: "launch-1", clientSeq: 7 },
-    "online",
-    "delivery_unconsumed",
-    { clientEventId: "evt-1" },
-    false,
-    false,
-    carrier,
-  );
+  store.updateActivity("agent-1", "online", {
+    activityDetail: "3 deliveries written, runtime not consuming", serverSeq: 10, timestamp: 500, joinKeys: { launchId: "launch-1", clientSeq: 7 },
+    activityKind: "online", detailKind: "delivery_unconsumed", traceJoin: { clientEventId: "evt-1" }, isHeartbeat: false, isRefreshOnly: false,
+    deliveryConsumption: carrier,
+  });
   const state = useAgentStore.getState().agentActivities["agent-1"];
   assert.equal(state?.detailKind, "delivery_unconsumed");
   assert.deepEqual(state?.deliveryConsumption, carrier);
 
-  useAgentStore.getState().updateActivity("agent-1", "working", "Running command", 11, 600, { launchId: "launch-1", clientSeq: 8 }, "working", "running_command");
+  useAgentStore.getState().updateActivity("agent-1", "working", { activityDetail: "Running command", serverSeq: 11, timestamp: 600, joinKeys: { launchId: "launch-1", clientSeq: 8 }, activityKind: "working", detailKind: "running_command" });
   assert.equal(useAgentStore.getState().agentActivities["agent-1"]?.deliveryConsumption, undefined, "a later plain activity drops the carrier");
 });

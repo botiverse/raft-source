@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import dns from "node:dns";
 import { vi } from "vitest";
-import { parseErrorResponse, registerClient, UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
+import { parseErrorResponse, refreshAuthorization, registerClient, UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { InvalidClientError, InvalidGrantError, ServerError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import { InvalidClientError, InvalidGrantError, ServerError, TemporarilyUnavailableError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import {
   isManagedMcpAddressAllowed,
   ManagedMcpGatewayError,
@@ -17,7 +17,10 @@ import {
   normalizeManagedMcpClientError,
   normalizeManagedMcpClientErrorForConnection,
   normalizeManagedMcpToolCatalog,
+  managedMcpRequestFailure,
+  observeOAuthRefresh,
   validateManagedMcpEndpoint,
+  withManagedMcpOAuthRefreshOutcome,
 } from "./managedMcpGateway";
 import { applyManagedMcpOAuthClientPolicy, managedMcpOAuthClientPolicy } from "@botiverse/raft-shared";
 import { ManagedMcpOAuthProvider, type ManagedMcpOAuthStorage } from "./managedMcpOAuthProvider";
@@ -165,12 +168,12 @@ test("managed MCP 401/403 copy follows the connection auth mode (afe07b8d right-
   assert.equal(normalizeManagedMcpClientError(new StreamableHTTPError(500, "boom"), false, 'none').code, "managed_mcp_unreachable");
 });
 
-test("managed MCP headers-mode 401 copy names configured credentials (Tao A)", () => {
+test("managed MCP headers-mode 401 copy names the saved credentials (Tao A)", () => {
   const copy = normalizeManagedMcpClientError(new StreamableHTTPError(401, "Unauthorized"), false, "headers");
   assert.equal(copy.code, "managed_mcp_endpoint_auth_rejected");
-  assert.match(copy.message, /configured credentials/);
+  assert.match(copy.message, /saved credentials/);
   assert.ok(!/oauth/i.test(copy.message));
-  assert.ok(!/without credentials/.test(copy.message));
+  assert.ok(!/has none/.test(copy.message));
 });
 
 test("managed MCP OAuth transport path keeps reconnect copy when provider rejects with 401", () => {
@@ -242,7 +245,7 @@ test("starting OAuth against a provider without client registration names that, 
     clientMetadata: { redirect_uris: ["https://raft.example.test/api/mcp/oauth/callback"] },
   }).then(() => assert.fail("registration without an endpoint must fail"), (error: unknown) => error);
   assert.equal(managedMcpOAuthStartError(sdkError).code, "managed_mcp_oauth_client_registration_unsupported");
-  assert.equal(managedMcpOAuthStartError(new Error("HTTP 500 trying to load well-known OAuth metadata")).code, "managed_mcp_unreachable");
+  assert.equal(managedMcpOAuthStartError(new Error("HTTP 500 trying to load well-known OAuth metadata")).code, "managed_mcp_oauth_discovery_failed");
 });
 
 test("a Google sign-in requests only the policy's scopes, not the server's full scopes_supported", async () => {
@@ -392,11 +395,123 @@ test("managed MCP failure trace attributes name the cause without any message te
     mcp_cause_network_code: "ECONNREFUSED",
   });
 
+  // The SDK's plain Errors get a fixed reason from their opening words only; nothing after them is read.
+  const plain = (message: string) => managedMcpFailureTraceAttrs(normalizeManagedMcpClientError(new Error(message), false));
+  assert.deepEqual(plain("Not connected"), { mcp_timed_out: false, mcp_cause_class: "Error", mcp_cause_reason: "not_connected" });
+  assert.equal(plain("Server sent invalid initialize result: {\"token\":\"abc\"}").mcp_cause_reason, "invalid_initialize");
+  assert.equal(plain("Server's protocol version is not supported: 1999-01-01").mcp_cause_reason, "protocol_version");
+  assert.equal(plain("SSE stream disconnected: TypeError: terminated").mcp_cause_reason, "sse_disconnected");
+  assert.equal(plain("Failed to reconnect SSE stream: boom").mcp_cause_reason, "reconnect_failed");
+  assert.equal(plain("Maximum reconnection attempts (2) exceeded.").mcp_cause_reason, "reconnect_exhausted");
+  const other = plain("something private at https://mcp.example/secret");
+  assert.equal(other.mcp_cause_reason, "other");
+  assert.ok(!JSON.stringify(other).includes("secret"));
+  // An HTTP status in the message, a network code or a named class leave the reason out.
+  assert.equal(plain("HTTP 404 trying to load well-known OAuth metadata").mcp_cause_reason, undefined);
+  assert.equal(managedMcpFailureTraceAttrs(normalizeManagedMcpClientError(connect, false)).mcp_cause_reason, undefined);
+  assert.equal(managedMcpFailureTraceAttrs(http).mcp_cause_reason, undefined);
+
   // A timeout is marked as such.
-  const timedOut = normalizeManagedMcpClientError(new DOMException("This operation was aborted", "AbortError"), true);
+  const timedOut =normalizeManagedMcpClientError(new DOMException("This operation was aborted", "AbortError"), true);
   assert.equal(managedMcpFailureTraceAttrs(timedOut).mcp_timed_out, true);
 
   // Errors without a cause, and non-gateway errors, add nothing beyond what is known.
   assert.deepEqual(managedMcpFailureTraceAttrs(new ManagedMcpGatewayError("too big", "managed_mcp_result_too_large")), {});
   assert.deepEqual(managedMcpFailureTraceAttrs(new Error("x")), {});
+});
+
+test("plain Errors from OAuth client checks and Raft's refresh guard get their own reasons", () => {
+  const plain = (message: string) => managedMcpFailureTraceAttrs(normalizeManagedMcpClientError(new Error(message), false, "oauth"));
+  assert.equal(plain("Managed MCP OAuth token refresh is temporarily unavailable").mcp_cause_reason, "oauth_refresh_unavailable");
+  assert.equal(plain("OAuth client information is bound to authorization server https://a.example, not https://b.example").mcp_cause_reason, "client_bound_other_auth_server");
+  assert.equal(plain("Unsupported client authentication method: private_key_jwt").mcp_cause_reason, "unsupported_client_auth");
+});
+
+test("a failed token refresh the SDK swallows is still recorded on the failure, as a status or network code only", async () => {
+  // The SDK's own refresh request goes through the observed fetch, so its shape is pinned here.
+  const answered = observeOAuthRefresh((async () => new Response("upstream exploded token=abc", { status: 503 })) as typeof fetch);
+  await assert.rejects(refreshAuthorization("https://auth.example.test", {
+    clientInformation: { client_id: "c" },
+    refreshToken: "synthetic-refresh",
+    fetchFn: answered.fetch,
+  }));
+  assert.deepEqual(answered.outcome(), { status: 503 });
+
+  const unreachable = observeOAuthRefresh((async () => {
+    throw new TypeError("fetch failed", { cause: Object.assign(new Error("getaddrinfo ENOTFOUND auth.example.test"), { code: "ENOTFOUND" }) });
+  }) as typeof fetch);
+  await assert.rejects(refreshAuthorization("https://auth.example.test", {
+    clientInformation: { client_id: "c" },
+    refreshToken: "synthetic-refresh",
+    fetchFn: unreachable.fetch,
+  }));
+  assert.deepEqual(unreachable.outcome(), { networkCode: "ENOTFOUND" });
+
+  // Other requests (the MCP POST, metadata discovery) are not refreshes.
+  const other = observeOAuthRefresh((async () => new Response("{}", { status: 500 })) as typeof fetch);
+  await other.fetch("https://mcp.example.test/mcp", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0" }) });
+  await other.fetch("https://auth.example.test/token", { method: "POST", body: new URLSearchParams({ grant_type: "authorization_code" }) });
+  assert.equal(other.outcome(), undefined);
+
+  const failure = normalizeManagedMcpClientError(new Error("Managed MCP OAuth token refresh is temporarily unavailable"), false, "oauth");
+  failure.oauthRefresh = answered.outcome();
+  const attrs = managedMcpFailureTraceAttrs(failure);
+  assert.equal(attrs.mcp_oauth_refresh_attempted, true);
+  assert.equal(attrs.mcp_oauth_refresh_status, 503);
+  assert.equal(attrs.mcp_cause_reason, "oauth_refresh_unavailable");
+  assert.ok(!JSON.stringify(attrs).includes("abc"));
+
+  failure.oauthRefresh = unreachable.outcome();
+  assert.equal(managedMcpFailureTraceAttrs(failure).mcp_oauth_refresh_network_code, "ENOTFOUND");
+});
+
+test("a refresh the provider refused with a 4xx turns an OAuth failure into reconnect-required, keeping its trace reasons", async () => {
+  // The SDK swallows a 4xx refresh whose body is not a standard OAuth error; the call then ends in
+  // Raft's refresh guard. Pin that the SDK still raises a ServerError for both bodies seen in production.
+  for (const body of ["<html>Bad Request</html>", JSON.stringify({ error: "token_revoked_upstream" })]) {
+    const observed = observeOAuthRefresh((async () => new Response(body, { status: 400 })) as typeof fetch);
+    await assert.rejects(refreshAuthorization("https://auth.example.test", {
+      clientInformation: { client_id: "c" },
+      refreshToken: "synthetic-refresh",
+      fetchFn: observed.fetch,
+    }), ServerError);
+    assert.deepEqual(observed.outcome(), { status: 400 });
+  }
+  // A standard "try again later" body is noted as a flag only, and keeps the failure transient.
+  for (const code of ["temporarily_unavailable", "server_error"]) {
+    const observed = observeOAuthRefresh((async () => new Response(JSON.stringify({ error: code, error_description: "busy token=abc" }), { status: 400 })) as typeof fetch);
+    await assert.rejects(refreshAuthorization("https://auth.example.test", {
+      clientInformation: { client_id: "c" },
+      refreshToken: "synthetic-refresh",
+      fetchFn: observed.fetch,
+    }));
+    assert.deepEqual(observed.outcome(), { status: 400, transientError: true });
+  }
+  const guard = () => normalizeManagedMcpClientError(new Error("Managed MCP OAuth token refresh is temporarily unavailable"), false, "oauth");
+
+  for (const status of [400, 401, 403, 404]) {
+    const failure = withManagedMcpOAuthRefreshOutcome(guard(), { status }, "oauth");
+    assert.equal(failure.code, "managed_mcp_oauth_required", `HTTP ${status}`);
+    assert.equal(failure.message, `MCP OAuth renewal refused by the provider (HTTP ${status}); reconnect from Settings`);
+    const attrs = managedMcpFailureTraceAttrs(failure);
+    assert.equal(attrs.mcp_cause_reason, "oauth_refresh_unavailable");
+    assert.equal(attrs.mcp_oauth_refresh_status, status);
+  }
+  for (const outcome of [{ status: 500 }, { status: 503 }, { status: 408 }, { status: 425 }, { status: 429 }, { status: 400, transientError: true as const }, { status: 200 }, { networkCode: "ECONNRESET" }, {}]) {
+    const failure = withManagedMcpOAuthRefreshOutcome(guard(), outcome, "oauth");
+    assert.equal(failure.code, "managed_mcp_unreachable", JSON.stringify(outcome));
+    assert.deepEqual(failure.oauthRefresh, outcome);
+  }
+  // Only OAuth requests, and only failures otherwise reported as unreachable.
+  assert.equal(withManagedMcpOAuthRefreshOutcome(guard(), { status: 400 }, "headers").code, "managed_mcp_unreachable");
+  const tooLarge = new ManagedMcpGatewayError("MCP result is too large", "managed_mcp_result_too_large");
+  assert.equal(withManagedMcpOAuthRefreshOutcome(tooLarge, { status: 400 }, "oauth"), tooLarge);
+  assert.equal(withManagedMcpOAuthRefreshOutcome(guard(), undefined, "oauth").oauthRefresh, undefined);
+  // A parsed OAuth error the SDK re-raised keeps its own classification.
+  const temporarily = normalizeManagedMcpClientError(new TemporarilyUnavailableError("busy"), false, "oauth");
+  assert.equal(withManagedMcpOAuthRefreshOutcome(temporarily, { status: 400 }, "oauth").code, "managed_mcp_unreachable");
+  // The request path decides OAuth from the provider, as normalization does.
+  const provider = new ManagedMcpOAuthProvider({ redirectUrl: "https://raft.example.test/callback" }, async () => {});
+  const viaRequest = managedMcpRequestFailure(new Error("Managed MCP OAuth token refresh is temporarily unavailable"), false, {}, provider, "none", { status: 400 });
+  assert.equal(viaRequest.code, "managed_mcp_oauth_required");
 });

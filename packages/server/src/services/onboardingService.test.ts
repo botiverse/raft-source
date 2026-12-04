@@ -938,8 +938,8 @@ test("triggerOwnerOnboardingOnAgentActivation seeds opener v2 after adding Cindy
   assert.match(deliveredMessages[0].message.content, /skipped.*persistent refusal-memory/);
   assert.match(deliveredMessages[0].message.content, /later.*blocked.*Neither status upgrades a hard no/);
   assert.match(deliveredMessages[0].message.content, /raft manual get recipes\/seeded --intent "Choose a safe Raft workflow" --reason "Need the core recipe map now"/);
-  assert.match(deliveredMessages[0].message.content, /raft manual search "preview before merge" --scope recipes --intent "Safely preview a change before merge" --reason "Need the recommended preview workflow now"/);
-  assert.match(deliveredMessages[0].message.content, /raft manual get recipes\/technique\/preview-env --intent "Safely preview a change before merge" --reason "Need exact preview setup steps now"/);
+  assert.match(deliveredMessages[0].message.content, /raft manual search "verify my own results" --scope recipes --intent "Check my own change before asking for review" --reason "Need ways to verify the result myself"/);
+  assert.match(deliveredMessages[0].message.content, /raft manual get recipes\/work\/see-your-own-results --intent "Check my own change before asking for review" --reason "Need ways to verify the result myself"/);
   assert.match(deliveredMessages[0].message.content, /raft action prepare/);
   assert.match(deliveredMessages[0].message.content, /never auto-create agents\/channels/);
   // The survey answer only reaches Cindy if it rides this ledger wake: opener v2 is

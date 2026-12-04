@@ -38,6 +38,14 @@
  *
  * The socket server is set once by server.ts (as activityRealtime's), and by
  * the test app; with none set (a job runner, a unit test) nothing is sent.
+ *
+ * permission-updates:changed also has a committed hook
+ * (setPermissionUpdatesCommittedHook), set by server.ts to the App permission
+ * update notices (services/appPermissionUpdateNotices.ts): every send of the
+ * ping, for each server, also calls it, so every writer the contract test
+ * holds to announcing is also a trigger of those notices. It is called where
+ * the ping is sent (after the commit, after a coalesceListChanges ends), with
+ * or without a socket server, and an error it throws is logged.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { and, eq, inArray } from "drizzle-orm";
@@ -57,10 +65,20 @@ import { socketUserServerRoom } from "../socket/platformScope";
 type ListChangedEmitter = Pick<SocketServer, "to">;
 
 let emitter: ListChangedEmitter | null = null;
+let permissionUpdatesCommittedHook: ((serverId: string) => void) | null = null;
 
 /** Set by server.ts once Socket.io is up (and by the test app); null stops sending. */
 export function setListChangedRealtimeIO(io: ListChangedEmitter | null): void {
   emitter = io;
+}
+
+/**
+ * Set by server.ts (and by a test that wants it): called with the server of
+ * each permission-updates:changed sent. Must not block (it runs in the
+ * sender's call); null removes it.
+ */
+export function setPermissionUpdatesCommittedHook(hook: ((serverId: string) => void) | null): void {
+  permissionUpdatesCommittedHook = hook;
 }
 
 /**
@@ -77,6 +95,12 @@ function send(event: ListChangedEventName, room: string, serverId: string): void
     emitter?.to(room).emit(event, payload);
   } catch (error) {
     console.error(`[listChanged] ${event} to ${room} failed:`, error);
+  }
+  if (event !== PERMISSION_UPDATES_CHANGED_EVENT || !permissionUpdatesCommittedHook) return;
+  try {
+    permissionUpdatesCommittedHook(serverId);
+  } catch (error) {
+    console.error(`[listChanged] ${event} committed hook for ${serverId} failed:`, error);
   }
 }
 
@@ -131,7 +155,7 @@ export function announcePermissionUpdatesCommitted(serverIds: Iterable<string>):
  * deletes); sends after the commit.
  */
 export async function announcePermissionUpdatesForApp(executor: DatabaseExecutor, clientId: string): Promise<void> {
-  if (!emitter) return;
+  if (!emitter && !permissionUpdatesCommittedHook) return;
   const rows = await executor.selectDistinct({ serverId: oauthClientInstalls.serverId })
     .from(oauthClientInstalls)
     .where(eq(oauthClientInstalls.clientId, clientId));

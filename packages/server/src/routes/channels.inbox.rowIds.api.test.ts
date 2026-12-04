@@ -12,6 +12,8 @@ import { addHuman, createChannel, getOrCreateThread, inboxItemRowId, recordThrea
 import { createMessage } from "../services/messageService";
 import { createServer, headers, seedUser } from "./channels.api.fixtures";
 import { readInboxRowsForSync } from "./channels";
+import { __setActivityReadSourceForTests } from "../services/activityReadSource";
+import { referenceActivityReadSource } from "../test/risingWaveReadReference";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -200,4 +202,41 @@ test("readInboxRowsForSync (rows only) answers exactly the ?ids= rows", async ({
   // One id: the unfollowed thread alone (the overlay narrowed to it) is still its list row.
   const single = await readInboxRowsForSync({ userId: f.owner.id, serverId: f.server.id as ServerId, sessionFamilyId: null }, [f.unfollowedThread.id]);
   assert.deepEqual(JSON.parse(JSON.stringify(single.items)), (await readInbox(app.baseUrl, token, f.server.id, `ids=${f.unfollowedThread.id}`)).body.items);
+});
+
+// #244: an ids read is a row read. The web now asks one row per follow-unknown
+// thread reply, so the route must not load the viewer's whole unfollowed-thread
+// overlay (uncapped for ids) or the groups and totals the answer never sends.
+test("GET /channels/inbox?ids= reads rows only: no list-wide unfollowed overlay", async ({ app }) => {
+  const f = await seedFixture();
+  const token = await tokenForHuman(f.owner.email);
+  const rowsOnlySeen: Array<boolean | undefined> = [];
+  const statsThreadIds: string[] = [];
+  __setActivityReadSourceForTests({
+    ...referenceActivityReadSource,
+    async inboxItems(serverId, userId, query) {
+      rowsOnlySeen.push(query.rowsOnly);
+      return referenceActivityReadSource.inboxItems(serverId, userId, query);
+    },
+    async followedThreadStats(query) {
+      statsThreadIds.push(...query.threads.map((thread) => thread.threadChannelId));
+      return referenceActivityReadSource.followedThreadStats(query);
+    },
+  });
+  try {
+    const { status, body } = await readInbox(app.baseUrl, token, f.server.id, `ids=${f.room.id},${f.thread.id}`);
+    assert.equal(status, 200);
+    assert.deepEqual(body.items.map(inboxItemRowId).sort(), [f.room.id, f.thread.id].sort());
+    assert.deepEqual(rowsOnlySeen, [true], "the active read is rows only");
+    assert.equal(statsThreadIds.includes(f.unfollowedThread.id), false, "the overlay did not load an unasked unfollowed thread");
+
+    // Control: a list read still loads the overlay.
+    rowsOnlySeen.length = 0;
+    statsThreadIds.length = 0;
+    assert.equal((await readInbox(app.baseUrl, token, f.server.id, "filter=all&limit=30")).status, 200);
+    assert.notEqual(rowsOnlySeen[0], true);
+    assert.equal(statsThreadIds.includes(f.unfollowedThread.id), true, "control: the list read loads the overlay");
+  } finally {
+    __setActivityReadSourceForTests(referenceActivityReadSource);
+  }
 });

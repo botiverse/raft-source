@@ -6,6 +6,8 @@ import { Navigate, useLocation } from "react-router-dom";
 import { Button, Card, Dialog, ScrollArea } from "@botiverse/raft-ui";
 import type { DialogProps } from "@botiverse/raft-ui";
 import { useMachineStore } from "../../store/machineStore";
+import { bootListKey, loadedWithin, useServerStore } from "../../store/serverStore";
+import { useCanRescanRuntimes } from "../../hooks/useCanRescanRuntimes";
 import { useComputerConnectionWatch } from "../../hooks/useComputerConnectionWatch";
 import { useAppNavigate } from "../../hooks/useAppNavigate";
 import { FramedDialogContent } from "../ui/NarrowDialog";
@@ -33,12 +35,8 @@ import { serverSetupCopyAction, trackServerSetupAction, trackServerSetupBlocked,
 import type { ServerSetupStep } from "../../analytics/serverSetup";
 import { useStartOverConfirm } from "./useStartOverConfirm";
 import type { CopyTarget } from "../machine/ComputerCommandGuide";
-import {
-  useOnboardingAnnouncementGateStore,
-} from "../../store/onboardingAnnouncementGateStore";
-import type {
-  OnboardingAnnouncementGateState,
-} from "../../store/onboardingAnnouncementGateStore";
+import { useOnboardingAnnouncementGateStore } from "../../store/onboardingAnnouncementGateStore";
+import type { OnboardingAnnouncementGateState } from "../../store/onboardingAnnouncementGateStore";
 import {
   createHostedCindyTestEntry,
   getServerSetupProjection,
@@ -307,8 +305,13 @@ export default function ServerSetupProjectionGate({
   }, [refreshProjection]);
 
   useEffect(() => {
-    void Promise.all([loadMachines(), refreshProjection()]);
-  }, [loadMachines, refreshProjection]);
+    const { current, serverEpoch } = useServerStore.getState();
+    const machinesFresh = !dedicatedSurface
+      && current?.id === serverId
+      && useMachineStore.getState().loadStatus === "loaded"
+      && loadedWithin(bootListKey.machines(serverId, serverEpoch), 5_000);
+    void Promise.all([machinesFresh ? Promise.resolve() : loadMachines(), refreshProjection()]);
+  }, [dedicatedSurface, loadMachines, refreshProjection, serverId]);
 
   useEffect(() => {
     if (!effectiveWakeGeneration || !projection) return;
@@ -411,12 +414,14 @@ export default function ServerSetupProjectionGate({
     active: projection?.surface === "computer_runtime",
   });
 
+  const canRescanRuntimes = useCanRescanRuntimes(connectionProgress.machine);
   const computer = useMemo<ServerSetupComputer | null>(() => {
     const machine = connectionProgress.machine;
     return machine
-      ? { id: machine.id, name: machine.name, status: machine.status, runtimeIds: machine.runtimes, isComputer: machine.isComputer }
+      ? { id: machine.id, name: machine.name, status: machine.status, runtimeIds: machine.runtimes, isComputer: machine.isComputer,
+        runtimeDetection: machine.runtimeDetection ?? null, canRescanRuntimes }
       : null;
-  }, [connectionProgress.machine]);
+  }, [canRescanRuntimes, connectionProgress.machine]);
 
   // Every handler is declared here, above the early returns below, so the hook order
   // is the same on every render.

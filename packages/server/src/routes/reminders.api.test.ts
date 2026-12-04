@@ -3,7 +3,8 @@ import { createApiTest } from "../test/integration/apiTest";
 import assert from "node:assert/strict";
 
 import { getDb } from "../db/index";
-import { users } from "../db/schema";
+import { agents, users } from "../db/schema";
+import { eq } from "drizzle-orm";
 import { addMember, createServer } from "../services/serverService";
 import { createAgent } from "../services/agentService";
 import { createReminder } from "../apps/reminder/service";
@@ -177,4 +178,38 @@ test("GET /api/reminders without ownerAgentId lists only reminders of agents the
   // The explicit filter keeps refusing an agent the caller may not inspect.
   assert.equal(await visibleTitles(bystander, `?ownerAgentId=${agentX.id}`), 403);
   assert.deepEqual(await visibleTitles(creator, `?ownerAgentId=${agentY.id}`), ["y-review"]);
+});
+
+test("GET /api/reminders?ownerAgentId= answers another person's personal assistant exactly as an unknown id", async ({ app }) => {
+  const db = getDb();
+  const [owner, assistantOwner] = await db
+    .insert(users)
+    .values(await Promise.all(["owner", "assistant-owner"].map(async (name) => ({
+      email: `reminders-assistant-${name}@slock.test`,
+      name: `reminders-assistant-${name}`,
+      displayName: name,
+      passwordHash: await fixturePasswordHash("password123"),
+      emailVerified: true,
+      profileSetupCompletedAt: new Date(),
+    }))))
+    .returning();
+  const server = await createServer("Reminders Assistant", "reminders-assistant", owner.id);
+  await addMember(server.id, assistantOwner.id);
+  const assistant = await createAgent(server.id, "r-helper", { runtime: "claude" });
+  await db.update(agents).set({ assistantOwnerUserId: assistantOwner.id }).where(eq(agents.id, assistant.id));
+
+  const read = async (user: { email: string }, agentId: string) => {
+    const res = await fetch(`${app.baseUrl}/api/reminders?ownerAgentId=${agentId}`, {
+      headers: authHeaders(await tokenForHuman(user.email), server.id),
+    });
+    return { status: res.status, body: await res.text() };
+  };
+
+  // The server owner holds editAgents, yet another person's assistant is not findable: the same 404 bytes as no agent.
+  const hidden = await read(owner, assistant.id);
+  const unknown = await read(owner, "00000000-0000-4000-8000-000000000000");
+  assert.equal(hidden.status, 404);
+  assert.deepEqual(hidden, unknown);
+  // Its owner still reads it.
+  assert.equal((await read(assistantOwner, assistant.id)).status, 200);
 });

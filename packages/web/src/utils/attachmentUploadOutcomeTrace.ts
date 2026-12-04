@@ -25,10 +25,33 @@
  *                   upload failed before the file was prepared
  *   resize_ratio_pct  sent size as a whole percentage of the original, null
  *                   unless resized
+ *   prepare_ms      preparing the file (resizing), null if never reached
+ *   request_body_ms sending the image: request sent (including any CORS
+ *                   preflight) → browser reports the last body byte handed
+ *                   over (direct PUT or legacy POST; the last send if the
+ *                   body went twice), null if never reached
+ *   response_wait_ms that last byte → the response (an HTTP error counts),
+ *                   null if no answer came. For legacy it includes the
+ *                   server's work, for direct only the store's; the OS send
+ *                   buffer may still be draining, so a slow link also lands
+ *                   here for small files.
+ *   control_ms      summed time of the first attempt of each control call:
+ *                   the capability probe (the only one on legacy), plus on
+ *                   direct the session create and the first complete
+ *                   request. A failed call counts the time it took. null if
+ *                   no control call was reached (e.g. the upload ended while
+ *                   preparing). A token refresh and resend inside a control
+ *                   call (the api client's 401 interceptor) counts here.
+ *   The rest of duration_ms is retries (later complete attempts and their
+ *   back-off), recovery polling (checking an existing session and its
+ *   completes), body resends (an earlier send of the legacy POST body),
+ *   resolving a thread channel, and local work.
+ *   Field names, control_ms included, match the mobile apps' upload timing
+ *   (#triage:#559, #triage:#560).
  */
 
 import { AttachmentUploadClientError, AttachmentUploadTimeoutError } from "./directAttachmentUpload";
-import type { AttachmentUploadPhase, AttachmentUploadRoute } from "./directAttachmentUpload";
+import type { AttachmentUploadPhase, AttachmentUploadRoute, UploadPhaseTimings } from "./directAttachmentUpload";
 import { directPutClientScheme, directPutElapsedBucket, directPutSizeBucket } from "./directPutFailureTrace";
 import type { PreparedAttachmentFile } from "./attachmentImageResize";
 import { emitWebEvent } from "./webAuthTrace";
@@ -62,7 +85,13 @@ export type AttachmentUploadFinished = Readonly<{
   cancelled?: boolean;
   /** How the file was prepared; null/absent when it never got that far. */
   resize?: Pick<PreparedAttachmentFile, "file" | "outcome" | "originalBytes"> | null;
+  /** Where the time went, as far as the upload got. */
+  timings?: Readonly<UploadPhaseTimings>;
 }>;
+
+function wholeMs(value: number | undefined): number | null {
+  return value === undefined || !Number.isFinite(value) ? null : Math.max(0, Math.round(value));
+}
 
 function currentProtocol(): string | undefined {
   try {
@@ -97,6 +126,10 @@ export function attachmentUploadFinishedAttrs(finished: AttachmentUploadFinished
     resize_ratio_pct: resized && resize.originalBytes > 0
       ? Math.round((resize.file.size / resize.originalBytes) * 100)
       : null,
+    prepare_ms: wholeMs(finished.timings?.prepareMs),
+    request_body_ms: wholeMs(finished.timings?.requestBodyMs),
+    response_wait_ms: wholeMs(finished.timings?.responseWaitMs),
+    control_ms: wholeMs(finished.timings?.controlMs),
   };
 }
 

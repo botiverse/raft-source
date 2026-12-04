@@ -5,7 +5,7 @@ import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { clearClockTimeout, CURSOR_MODEL_DETECTION_TIMEOUT_MS, hydrateRuntimeConfig, setClockTimeout, runtimeConfigToLaunchFields, runtimeModelSourceOutcomeFromSet, type AgentConfig, type RuntimeModelInfo, type RuntimeModelSet, type RuntimeModelSourceOutcome , type AxSurfaceText } from "@botiverse/raft-shared";
 import type { RuntimeDriver, SpawnContext, SpawnResult, ParsedEvent } from "./types";
-import { buildCliTransportSystemPrompt, prepareCliTransport } from "./cliTransport";
+import { buildCliTransportSystemPrompt, CURSOR_CLI_COMMAND, CURSOR_SPAWN_EXTRA_ENV, prepareCliTransport } from "./cliTransport";
 import { OpenToolCalls } from "./openToolCalls";
 import { withWindowsUserEnvironment, type ProbeDeps } from "./probe";
 import { resolveRuntimeLaunch, type DirectLaunch, type WindowsLaunchDeps } from "./windowsLaunch";
@@ -25,9 +25,10 @@ interface CursorModelsCommandResult {
 type CursorModelsAsyncCommand = () => Promise<CursorModelsCommandResult>;
 
 export async function buildCursorSpawnEnv(ctx: SpawnContext, deps: ProbeDeps = {}): Promise<NodeJS.ProcessEnv> {
-  const { spawnEnv } = await prepareCliTransport(ctx, { NO_COLOR: "1" });
+  const { spawnEnv } = await prepareCliTransport(ctx, CURSOR_SPAWN_EXTRA_ENV);
   return withWindowsUserEnvironment(spawnEnv, deps);
 }
+
 
 export function buildCursorManagedMcpConfig(
   config: Record<string, unknown>,
@@ -147,7 +148,7 @@ export function resolveCursorWindowsInstallLaunch(
 }
 
 export function resolveCursorLaunch(args: string[], deps: CursorLaunchDeps = {}): DirectLaunch {
-  return resolveRuntimeLaunch("cursor", "cursor-agent", args, {
+  return resolveRuntimeLaunch("cursor", CURSOR_CLI_COMMAND, args, {
     ...deps,
     resolveBatchLaunch: (shimPath, batchArgs) => resolveCursorWindowsInstallLaunch(shimPath, batchArgs, deps),
   });

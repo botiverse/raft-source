@@ -8,6 +8,9 @@ import {
   __resetNotificationBadgesForTests,
   __setNotificationBadgeLoaderForTests,
   alertBadge,
+  badgeTraceAttrs,
+  loadBadgeStaleRef,
+  rememberBadgeStaleRef,
   loadLastSentBadges,
   loadNotificationBadges,
   rememberSentBadge,
@@ -28,6 +31,16 @@ describe("alertBadge", () => {
     assert.equal(alertBadge(0), 1);
     assert.equal(alertBadge(1), 1);
     assert.equal(alertBadge(42), 42);
+  });
+});
+
+describe("badgeTraceAttrs", () => {
+  test("carries the kind, the number sent, the 0->1 floor and the last sent value; unknowns are absent", () => {
+    assert.deepEqual(badgeTraceAttrs("alert", 0, alertBadge(0), 3), { push_kind: "alert", badge: 1, badge_unavailable: false, badge_floor_applied: true, badge_prev_sent: 3 });
+    assert.deepEqual(badgeTraceAttrs("alert", 5, alertBadge(5), undefined), { push_kind: "alert", badge: 5, badge_unavailable: false, badge_floor_applied: false });
+    assert.deepEqual(badgeTraceAttrs("alert", undefined, alertBadge(undefined), 2), { push_kind: "alert", badge_unavailable: true, badge_floor_applied: false, badge_prev_sent: 2 });
+    assert.deepEqual(badgeTraceAttrs("sync", 0, 0, 4), { push_kind: "sync", badge: 0, badge_unavailable: false, badge_floor_applied: false, badge_prev_sent: 4 });
+    assert.deepEqual(badgeTraceAttrs("retract", undefined, undefined, undefined), { push_kind: "retract", badge_unavailable: true, badge_floor_applied: false });
   });
 });
 
@@ -91,4 +104,19 @@ dbTest("loadNotificationBadges sums servers not at none, caps at 9999, and isola
   assert.equal(badges.get(loner.id)?.total, 0);
 
   assert.deepEqual([...await loadNotificationBadges([], db)], []);
+});
+
+describe("badge stale reference (telemetry only, local fallback)", () => {
+  test("defaults to the last sent badge, lowers when remembered, and is discarded when the last sent badge changes", async () => {
+    assert.equal(await loadBadgeStaleRef("u1", 5), 5);
+    await rememberBadgeStaleRef("u1", 5, 2);
+    assert.equal(await loadBadgeStaleRef("u1", 5), 2);
+    assert.equal(await loadBadgeStaleRef("u1", 6), 6, "a newer push reset the phone's badge");
+    await rememberBadgeStaleRef("u1", 5, 2);
+    await rememberSentBadge("u1", 5);
+    assert.equal(await loadBadgeStaleRef("u1", 5), 5, "a new push with the same number restarts the reference");
+    assert.deepEqual([...await loadLastSentBadges(["u2"])], [], "remembering a reference never writes the send path's key");
+    await rememberBadgeStaleRef("u2", 4, 1);
+    assert.deepEqual([...await loadLastSentBadges(["u2"])], []);
+  });
 });

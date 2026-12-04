@@ -296,7 +296,7 @@ test("after-send ambiguity never repeats add and authenticated bot presence reco
   }, {
     kind: "response", status: 200, headers: {}, body: {
       ok: true,
-      message: { reactions: [{ name: "thumbsup", count: 1, users: ["U_BOT"] }] },
+      message: { reactions: [{ name: "+1", count: 1, users: ["U_BOT"] }] },
     },
     observedAuthority: { providerAppId: "A_REACTION", providerAuthorityId: "T_REACTION" },
   }]);
@@ -317,7 +317,7 @@ test("after-send ambiguity never repeats add and authenticated bot presence reco
   assert.deepEqual(attempts.map((attempt) => attempt.outcome), ["outcome_unknown", "reconciled_present"]);
 });
 
-test("already reacted closes desired-present while custom Unicode records unsupported without provider I/O", async () => {
+test("already reacted closes desired-present while an invalid skin tone records unsupported without provider I/O", async () => {
   const state = await fixture();
   const p = provider([{
     kind: "response", status: 200, headers: {}, body: { ok: false, error: "already_reacted" },
@@ -332,14 +332,14 @@ test("already reacted closes desired-present while custom Unicode records unsupp
   await state.db.transaction((tx) => enqueueSlackReactionAggregateTransition({
     tx,
     raftMessageId: (state.link as typeof state.link).raftMessageId,
-    canonicalEmoji: "🦄",
+    canonicalEmoji: "🔥🏾",
     localDiscussionVersion: 2,
     localAggregateCount: 1,
     desiredPresent: true,
     now: NOW,
   }));
   const unsupported = await state.db.select().from(externalReactionCommands)
-    .where(eq(externalReactionCommands.canonicalEmoji, "🦄"));
+    .where(eq(externalReactionCommands.canonicalEmoji, "🔥🏾"));
   assert.equal(unsupported[0]?.state, "deterministic_failure");
   assert.equal(p.calls.length, 1);
 });

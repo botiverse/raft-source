@@ -22,7 +22,9 @@ import { mcpAppErrorMessage } from "../settings/mcpApps/mcpAppApi";
 import type { McpConnectionAuthorizationView } from "../settings/mcpApps/mcpAppApi";
 import { useMcpOAuthSignIn } from "../settings/mcpApps/useMcpOAuthSignIn";
 import type { McpOAuthOutcome } from "../settings/mcpApps/useMcpOAuthSignIn";
+import { useAgentStore } from "../../store/agentStore";
 import { agentMcpConnection } from "./AgentMcpAppRow";
+import { McpAgentAccountPanel } from "./McpAgentAccountPanel";
 import { CONNECTION_STATUS_MESSAGE_ID } from "./mcpConnectionStatusMessages";
 
 type Choice = "default" | "new" | `pin:${string}`;
@@ -49,6 +51,10 @@ function Option({ value, testId, label, description, disabled = false }: { value
  * Every option comes from the viewer-scoped `connection-authorization` projection. A save sends
  * only `connectionId` (null = the server default), so a tool restriction is never lifted by
  * changing the Connection. `enabled: true` is added only if the Agent does not have the App.
+ *
+ * While the Server flag `mcp_personal_accounts` is on (the view carries `options`), the body is
+ * McpAgentAccountPanel instead: which account the Agent uses, and the accounts the viewer may give it
+ * (RFC 087). Without `options` the drawer is exactly as before.
  */
 export function McpAgentConnectionDrawer({
   agentId,
@@ -64,7 +70,11 @@ export function McpAgentConnectionDrawer({
   const { formatMessage } = useIntl();
   const current = agentMcpConnection(server);
   const isOff = current.mode === "off";
-  const [loaded, setLoaded] = useState<{ view: McpConnectionAuthorizationView } | "failed" | null>(null);
+  // Kept with the Agent and App it was read for, so a drawer reopened for another one never shows
+  // the previous answer while its own loads.
+  const loadKey = `${agentId}:${server.id}`;
+  const [loadedFor, setLoadedFor] = useState<{ key: string; result: { view: McpConnectionAuthorizationView } | "failed" } | null>(null);
+  const loaded = loadedFor?.key === loadKey ? loadedFor.result : null;
   /** What the person picked; `undefined` until they pick, so the current choice shows first. */
   const [picked, setPicked] = useState<Choice | null | undefined>(undefined);
   /** The new Connection's name as typed; until then the App's name. */
@@ -75,12 +85,23 @@ export function McpAgentConnectionDrawer({
   useEffect(() => {
     let canceled = false;
     api.get<McpConnectionAuthorizationView>(`/mcp/servers/${server.id}/connection-authorization`, { params: { agentId } })
-      .then(({ data }) => { if (!canceled) setLoaded({ view: data }); })
-      .catch(() => { if (!canceled) setLoaded("failed"); });
+      .then(({ data }) => { if (!canceled) setLoadedFor({ key: `${agentId}:${server.id}`, result: { view: data } }); })
+      .catch(() => { if (!canceled) setLoadedFor({ key: `${agentId}:${server.id}`, result: "failed" }); });
     return () => { canceled = true; };
+  }, [agentId, server.id]);
+  /** Re-reads the view (the accounts panel, after a sign-in whose follow-up failed). */
+  const reload = useCallback(async () => {
+    const { data } = await api.get<McpConnectionAuthorizationView>(`/mcp/servers/${server.id}/connection-authorization`, { params: { agentId } });
+    setLoadedFor({ key: `${agentId}:${server.id}`, result: { view: data } });
   }, [agentId, server.id]);
 
   const view = loaded !== null && loaded !== "failed" ? loaded.view : null;
+  // RFC 087 (Server flag on): the view's `options` are the signal, as on the Connect card.
+  const accountsView = view?.options !== undefined ? view : null;
+  const agentName = useAgentStore((state) => {
+    const agent = state.agents.find((candidate) => candidate.id === agentId);
+    return agent ? agent.displayName || agent.name : null;
+  }) ?? formatMessage({ id: "agent.mcpApps.accounts.thisAgent" });
   const loadFailed = loaded === "failed";
   // The current choice is preselected; a pin this viewer cannot see (or that is gone) is not, and
   // neither is "the server default" while the App has none (nothing would be chosen by it).
@@ -210,9 +231,27 @@ export function McpAgentConnectionDrawer({
         <DrawerHeader>
           {/* A side drawer's header is a row (title | close); the title fills its cell. */}
           <div className="min-w-0 flex-1" data-testid="mcp-agent-connection-heading">
-            <DrawerTitle>{formatMessage({ id: "agent.mcpApps.drawer.title" }, { name: server.name })}</DrawerTitle>
+            <DrawerTitle>
+              {accountsView
+                ? formatMessage({ id: "agent.mcpApps.accounts.title" }, { app: server.name, agent: agentName })
+                : formatMessage({ id: "agent.mcpApps.drawer.title" }, { name: server.name })}
+            </DrawerTitle>
           </div>
         </DrawerHeader>
+        {accountsView ? (
+          <McpAgentAccountPanel
+            key={loadKey}
+            view={accountsView}
+            appId={server.id}
+            appName={accountsView.app?.name ?? server.name}
+            agentId={agentId}
+            agentName={agentName}
+            isOff={isOff}
+            onClose={close}
+            onSaved={onSaved}
+            onReload={reload}
+          />
+        ) : (<>
         <DrawerBody className="stack-y-4 md:pointer-fine:stack-y-3">
           {error ? <Banner intent="warning" density="sm" className="font-bold" data-testid="mcp-agent-connection-error">{error}</Banner> : null}
           {loadFailed ? (
@@ -344,6 +383,7 @@ export function McpAgentConnectionDrawer({
             </Button>
           ) : null}
         </DrawerFooter>
+        </>)}
       </DrawerContent>
     </Drawer>
   );

@@ -4,8 +4,9 @@ import type { Task } from "../../store/taskStore";
 import { useThreadStore } from "../../store/threadStore";
 import { useLegacyTaskPanelStore } from "../../store/legacyTaskPanelStore";
 import { useProfileStore } from "../../store/profileStore";
-import { TASK_V2_CONVERSATIONS_FLAG_KEY, useServerFeatureFlag } from "../../store/serverFeatureFlags";
-import { directTaskConversationChannelId, opensAsTaskConversation } from "../../utils/taskConversation";
+import { directTaskConversationChannelId } from "../../utils/taskConversation";
+import { useObjectWindow } from "../../features/objectWindows/objectWindowContext";
+import { raiseMainWindow } from "../../features/objectWindows/raiseMainWindow";
 
 /**
  * Task v2: open the task dialog on the task's own conversation, keyed by the
@@ -22,21 +23,20 @@ export function openTaskConversationDialog(task: Task): void {
 
 /**
  * Open a task's details: the centered task dialog for a task with a
- * conversation, the read-only legacy panel for a pre-thread orphan. Decided
- * per task: a task made the v2 way opens its dialog even with the flag off;
- * with the flag off a pre-v2 task opens its host message's thread.
+ * conversation (a pre-v2 task gets one on its first send), the read-only
+ * legacy panel for a pre-thread orphan.
  *
  * Shared by the Tasks page and the channel Tasks panel so a task opens in the
  * same container wherever it is clicked.
  */
 export function useOpenTask() {
-  const openThread = useThreadStore((s) => s.openThread);
+  const isObjectWindow = useObjectWindow() !== null;
   const closeThread = useThreadStore((s) => s.closeThread);
   const closeProfile = useProfileStore((s) => s.closeProfile);
   const openLegacyTask = useLegacyTaskPanelStore((s) => s.openLegacyTask);
   const closeLegacyTask = useLegacyTaskPanelStore((s) => s.closeLegacyTask);
-  const taskV2 = useServerFeatureFlag(TASK_V2_CONVERSATIONS_FLAG_KEY).enabled;
   return useCallback((task: Task) => {
+    if (isObjectWindow) void raiseMainWindow();
     closeProfile();
     if (task.isLegacy) {
       closeThread();
@@ -44,10 +44,6 @@ export function useOpenTask() {
       return;
     }
     closeLegacyTask();
-    if (opensAsTaskConversation(task, taskV2)) {
-      openTaskConversationDialog(task);
-      return;
-    }
-    void openThread({ parentChannelId: task.channelId, parentMessageId: task.messageId, intent: "task" });
-  }, [closeProfile, closeThread, closeLegacyTask, openLegacyTask, openThread, taskV2]);
+    openTaskConversationDialog(task);
+  }, [closeProfile, closeThread, closeLegacyTask, isObjectWindow, openLegacyTask]);
 }

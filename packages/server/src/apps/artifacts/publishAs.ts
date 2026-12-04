@@ -194,7 +194,7 @@ async function publishAsPerson(input: ArtifactPublishAsInput, userId: string): P
     if (input.home === undefined) return homeRequired();
     // Posting asks the person's standing in the server first (core's channel access).
     const home = await postableConversation({ userId, serverId: input.serverId }, input.home);
-    if (home === null) return targetNotFound({ home: input.home }, "push");
+    if (home === null) return targetNotFound({ home: input.home });
     // A joint's home is its canonical channel, the same on every server in it.
     located = { home: { kind: "conversation", channelId: home.homeChannelId } };
     body = knownRequest(input.request);
@@ -232,7 +232,7 @@ export function publishArtifactAs(input: ArtifactPublishAsInput): Promise<Artifa
       if (input.home === undefined) return homeRequired();
       // The conversation as the author addresses it; the publish checks from there that the author can see it and place into it.
       const target = (await agentConversationRefs(agent, [input.home])).get(input.home)?.target ?? null;
-      if (target === null) return targetNotFound({ home: input.home }, "push");
+      if (target === null) return targetNotFound({ home: input.home });
       body = { ...knownRequest(input.request), target };
     }
 

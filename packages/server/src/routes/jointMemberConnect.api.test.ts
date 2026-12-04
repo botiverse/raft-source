@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { asServerId, EXTERNAL_CHANNELS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
+import { asServerId } from "@botiverse/raft-shared";
 import type { Database } from "../db";
 import {
+  channelConversionJobs,
   channelExternalInvites,
   channelHumans,
   channels,
   computers,
+  featureFlagRules,
   featureFlags,
   inboxTargetMuteStates,
   integrationAuditEvents,
@@ -22,16 +24,17 @@ import {
   userChannelReadCursors,
 } from "../db/schema";
 import { acceptJointChannelInvite, addHuman, canUserAccessChannel, createChannel, createJointChannel } from "../services/channelService";
-import { runChannelConversionJob } from "../services/channelConversionService";
+import { runChannelConversionJob, runOnlineMoveJob } from "../services/channelConversionService";
 import { runChannelConversionWorkerPass } from "../services/channelConversionWorker";
 import { __setSelfConnectHookForTests } from "../services/externalInviteConnectService";
+import { CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, EXTERNAL_CONNECT_ONLINE_MOVE_FEATURE_FLAG_KEY } from "../services/featureFlagService";
 import { prepareJointHumanMembershipMirror } from "../services/jointHumanMembershipMirror";
 import { addMember, removeMember } from "../services/serverService";
 import { matchAssistantOwnerActionRoute } from "../services/assistantOwnerActions";
 import { createApiTest } from "../test/integration/apiTest";
 import { createHttpClient } from "../test/integration/http";
 import type { createSeed } from "../test/integration/seed";
-import { enableExternalChannelsFlag, storeRetiredMemberConnectFlag } from "../test/externalInviteFixture";
+import { storeRetiredExternalChannelsFlagKilled, storeRetiredMemberConnectFlag } from "../test/externalInviteFixture";
 import { seedBoundGuest } from "../test/guestFixture";
 import { setJointFlags } from "../test/jointSourceExitScenario";
 import { assertNoDmNotice, channelSystemLines, storedSystemMessages, workerPublish } from "../test/externalChannelSystemMessages";
@@ -65,7 +68,7 @@ async function joinGuest(db: Database, hostChannelId: string, guestId: string, a
  * of S; Z is a member of S only. G is H's Guest bound to H's copy (in J
  * through it) and owns SG.
  */
-async function world(db: Database, seed: Seed, options: { sourceExit?: boolean; flags?: boolean } = {}) {
+async function world(db: Database, seed: Seed, options: { sourceExit?: boolean } = {}) {
   await setJointFlags(db, options.sourceExit ?? false);
   const hostOwner = await seed.human(), hostAdmin = await seed.human(), hostOutsider = await seed.human();
   const peerOwner = await seed.human(), x = await seed.human(), y = await seed.human(), z = await seed.human(), g = await seed.human();
@@ -80,8 +83,6 @@ async function world(db: Database, seed: Seed, options: { sourceExit?: boolean; 
   const pLocal = (await acceptJointChannelInvite({ inviteId: created.invites[0]!.id, targetServerId: p.id, acceptedByUserId: peerOwner.id })).id;
   await addHuman(pLocal, x.id);
   await addHuman(pLocal, y.id);
-  // The one gate (#wg-rbac:#55): external_channels_v1 for the host, nothing else.
-  if (options.flags !== false) await enableExternalChannelsFlag(h.id);
   await seedBoundGuest({ serverId: h.id, userId: g.id, channelId: created.channel.id });
   await joinGuest(db, created.channel.id, g.id, hostOwner.id);
   return { hostOwner, hostAdmin, hostOutsider, peerOwner, x, y, z, g, h, p, s, sg, J: created.jointChannel.id, hLocal: created.channel.id, pLocal };
@@ -211,7 +212,7 @@ test("a participant's member connects a server they own: connected, a source of 
 
 // ── Refusals ──
 
-test("refusals: a server they only belong to (server_admin_required), anyone not in the channel and an unknown channel alike (the same 404), the host's external_channels_v1 off (404, whatever the retired joint_member_connect_v1 stores), a public channel (400); the participant's own flags are not read", async ({ app, db, seed }) => {
+test("refusals: a server they only belong to (server_admin_required), anyone not in the channel and an unknown channel alike (the same 404), a public channel (400); the retired flags are not read", async ({ app, db, seed }) => {
   const w = await world(db, seed);
   const memberOnly = await seed.server({ owner: w.peerOwner, members: [w.x] });
   await founder(db, memberOnly.id);
@@ -232,28 +233,17 @@ test("refusals: a server they only belong to (server_admin_required), anyone not
     assert.equal(answer.text, unknown.text, "byte-identical to an unknown channel");
   }
   assert.equal(unknown.text, NOT_FOUND);
-
-  // The host's external_channels_v1 off: hidden too, with the retired
-  // joint_member_connect_v1 stored off, and stored on for the host (it opens nothing).
-  await db.execute(sql`DELETE FROM feature_flag_rules WHERE flag_key = 'external_channels_v1'`);
-  for (const retired of ["killed", { allow: [w.h.id] }] as const) {
-    await storeRetiredMemberConnectFlag(retired === "killed" ? retired : { allow: [...retired.allow] });
-    const externalOff = await connect(app.baseUrl, w.x, w.p, w.pLocal, [w.s.id]);
-    assert.equal(externalOff.status, 404, JSON.stringify(retired));
-    assert.equal(externalOff.text, NOT_FOUND, JSON.stringify(retired));
-  }
   assert.equal(await projection(db, w.J, w.s.id), null, "nothing connected");
 
-  // A public channel of a host with external_channels_v1 on: not supported.
-  await enableExternalChannelsFlag(w.h.id);
+  // A public channel: not supported.
   const open = await createChannel(w.h.id, `mc-open-${randomUUID().slice(0, 6)}`, undefined, "channel", { type: "user", id: w.hostOwner.id });
   const publicAnswer = await connect(app.baseUrl, w.hostOwner, w.h, open.id, [w.s.id]);
   assert.equal(publicAnswer.status, 400, publicAnswer.text);
   assert.equal(publicAnswer.body.code, "channel_not_invitable");
 
-  // P (the participant) has no flag: X still connects, the host's is the one read.
-  // The retired joint_member_connect_v1 stored off for everyone closes nothing.
+  // The retired joint_member_connect_v1 and external_channels_v1, stored off for everyone, close nothing.
   await storeRetiredMemberConnectFlag("killed");
+  await storeRetiredExternalChannelsFlagKilled();
   const done = await connect(app.baseUrl, w.x, w.p, w.pLocal, [w.s.id]);
   assert.equal(outcomes(done.body)[w.s.id]?.state, "connected", done.text);
 });
@@ -263,7 +253,10 @@ test("GET connect-my-servers, on opening: the member's servers they own or admin
   const list = async (who: { id: string }, server: Server, channelId: string) => {
     const response = await createHttpClient(app.baseUrl).as(who, server).request(`/api/channels/${channelId}/connect-my-servers`, { method: "GET" });
     const text = await response.text();
-    return { status: response.status, text, body: text ? JSON.parse(text) as { servers?: Array<{ id: string; atLimit: boolean; canUpgrade: boolean; owners: Array<{ id: string; name: string }> }> } : {} };
+    return { status: response.status, text, body: text ? JSON.parse(text) as {
+      servers?: Array<{ id: string; atLimit: boolean; canUpgrade: boolean; owners: Array<{ id: string; name: string }> }>;
+      askServers?: Array<{ id: string; name: string; approvers: Array<{ id: string; name: string }> }>;
+    } : {} };
   };
   // Free and already in an external channel (a bound Guest): one X owns, one X administers.
   const ownedFree = await seed.server({ owner: w.x });
@@ -283,6 +276,13 @@ test("GET connect-my-servers, on opening: the member's servers they own or admin
     [administeredFree.id]: { atLimit: true, canUpgrade: false, owners: [w.peerOwner.id] },
   }, "never P (already in the channel, and only a member), the host, or a server they only belong to");
   assert.equal(shown.body.servers!.find((row) => row.id === administeredFree.id)!.owners[0]!.name, w.peerOwner.displayName);
+  // The servers they only belong to, apart, with who can connect them (its owners and admins): read only, for "Ask ... to connect it".
+  const asked = (shown.body.askServers ?? []).find((row) => row.id === memberOnly.id);
+  assert.ok(asked, shown.text);
+  assert.deepEqual(asked.approvers.map((approver) => approver.id), [w.peerOwner.id]);
+  assert.ok(!(shown.body.askServers ?? []).some((row) => [w.s.id, ownedFree.id, administeredFree.id, w.p.id, w.h.id].includes(row.id)), "never one they connect themselves, the channel's servers or the host");
+  const refused = await connect(app.baseUrl, w.x, w.p, w.pLocal, [memberOnly.id]);
+  assert.equal(outcomes(refused.body)[memberOnly.id]?.state, "refused", "listed to ask, never connected by a member");
 
   // Anyone not in the channel, and an unknown channel: the POST's 404, byte for byte.
   const unknown = await list(w.x, w.p, randomUUID());
@@ -290,15 +290,11 @@ test("GET connect-my-servers, on opening: the member's servers they own or admin
     assert.equal(answer.status, 404, answer.text);
     assert.equal(answer.text, NOT_FOUND);
   }
-  // The host's external_channels_v1 off: hidden too.
-  await db.execute(sql`DELETE FROM feature_flag_rules WHERE flag_key = 'external_channels_v1'`);
-  const off = await list(w.x, w.p, w.pLocal);
-  assert.equal(off.status, 404);
-  assert.equal(off.text, NOT_FOUND);
 });
 
 test("an agent never reaches the route: a personal assistant's key acting as its owner is refused before it (not an owner action)", () => {
   assert.deepEqual(matchAssistantOwnerActionRoute("POST", `/api/channels/${randomUUID()}/connect-my-servers`), []);
+  assert.deepEqual(matchAssistantOwnerActionRoute("POST", `/api/channels/${randomUUID()}/connect-new-server`), []);
 });
 
 // ── A Guest of the host ──
@@ -438,7 +434,6 @@ async function privateWorld(db: Database, seed: Seed) {
   await founder(db, h.id, sg.id);
   const room = await createChannel(h.id, `mc-room-${randomUUID().slice(0, 6)}`, undefined, "private", { type: "user", id: hostOwner.id });
   await seedBoundGuest({ serverId: h.id, userId: g.id, channelId: room.id });
-  await enableExternalChannelsFlag(h.id);
   return { hostOwner, g, h, sg, room };
 }
 
@@ -547,6 +542,29 @@ for (const when of ["after the reservation", "after the reservation, then back a
   });
 }
 
+test("on the online move (both flags on for the host): a private channel's Guest who leaves during the move is refused (membership_changed), never (re)joined by the operation, SG not connected", async ({ app, db, seed }) => {
+  const w = await privateWorld(db, seed);
+  for (const key of [CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, EXTERNAL_CONNECT_ONLINE_MOVE_FEATURE_FLAG_KEY]) {
+    await db.insert(featureFlags).values({ key, enabled: true, defaultEnabled: false, randomizationUnit: "server", salt: key }).onConflictDoNothing();
+    await db.insert(featureFlagRules).values({ flagKey: key, stage: "server", decision: "allow", values: [w.h.id] });
+  }
+  const op = await reserve(app.baseUrl, db, w);
+  // The job's lane runs the move's first batch after the connect request.
+  await runOnlineMoveJob(op.connectConversionJobId!, { maxBatches: 1 });
+  const [job] = await db.select().from(channelConversionJobs).where(eq(channelConversionJobs.id, op.connectConversionJobId!));
+  assert.ok(job && job.status === "running" && ["online_move", "online_moved"].includes(job.phase), "the online move");
+  await removeMember(w.h.id, w.g.id, { reason: "left", actorUserId: w.g.id });
+  await drainWorker(db, op.id, app.app);
+  const jointId = (await jointOfRoom(db, w.room.id))!;
+  assert.ok(jointId, "the channel switched to joint");
+  const ended = await opRow(db, op.id);
+  assert.equal(ended.status, "revoked", "the operation ended, nothing connected");
+  assert.equal(await projection(db, jointId, w.sg.id), null);
+  assert.equal(await member(db, jointId, w.g.id), null, "not (re)joined by the operation");
+  assert.equal((await sources(db, jointId, w.g.id)).some((row) => row.serverId === w.sg.id), false, "no SG source");
+  assert.deepEqual(await connectedAudits(db), []);
+});
+
 for (const matches of [true, false]) {
   test(`an older release's finalize (it moves connecting reservations only): this release's worker makes up the step from what the conversion wrote; ${matches ? "the same stint: connected" : "a different stint: refused, the seat kept"}`, async ({ app, db, seed }) => {
     const w = await privateWorld(db, seed);
@@ -599,7 +617,6 @@ test("every invite entry point handles origin explicitly: an origin this release
   const h = await seed.server({ owner: hostOwner });
   const target = await seed.server({ owner: approver, members: [unknownInvitee, selfActor] });
   await founder(db, h.id, target.id);
-  await enableExternalChannelsFlag(h.id);
   const room = await createChannel(h.id, `mc-origins-${randomUUID().slice(0, 6)}`, undefined, "private", { type: "user", id: hostOwner.id });
   const { createHash } = await import("node:crypto");
   const hash = (token: string) => createHash("sha256").update(token).digest("hex");
@@ -689,20 +706,13 @@ test("every invite entry point handles origin explicitly: an origin this release
 
 // ── The private channel's reservation re-checks everything under its own locks (Cody 0cd40cd6) ──
 
-for (const change of ["the host's external_channels_v1 turned off", "the actor no longer administers SG", "the actor left the channel", "the actor's account deletion requested"] as const) {
+for (const change of ["the actor no longer administers SG", "the actor left the channel", "the actor's account deletion requested"] as const) {
   test(`a private channel's reservation, ${change} after the route's checks: refused, no conversion started, no reservation, nothing half done`, async ({ app, db, seed }) => {
     const w = await privateWorld(db, seed);
-    const { withFeatureFlagLock } = await import("../services/featureFlagService");
     const { requestAccountDeletion } = await import("../services/accountDeletion/requests");
     __setSelfConnectHookForTests(async (stage) => {
       if (stage !== "before_reservation") return;
-      if (change === "the host's external_channels_v1 turned off") {
-        // The retired flag still stored on for the host keeps nothing open.
-        await storeRetiredMemberConnectFlag({ allow: [w.h.id] });
-        await withFeatureFlagLock(EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, async (tx) => {
-          await tx.update(featureFlags).set({ killSwitch: true }).where(eq(featureFlags.key, EXTERNAL_CHANNELS_FEATURE_FLAG_KEY));
-        });
-      } else if (change === "the actor no longer administers SG") {
+      if (change === "the actor no longer administers SG") {
         await db.update(serverMembers).set({ role: "member" }).where(and(eq(serverMembers.serverId, w.sg.id), eq(serverMembers.userId, w.g.id)));
       } else if (change === "the actor left the channel") {
         await removeMember(w.h.id, w.g.id, { reason: "left", actorUserId: w.g.id });
@@ -718,11 +728,7 @@ for (const change of ["the host's external_channels_v1 turned off", "the actor n
       __setSelfConnectHookForTests(null);
     }
     assert.equal(answer.status, 200, answer.text);
-    // external_channels_v1 off also closes Guests in joint channels, and the
-    // conversion start refuses the channel's bound Guest (the actor) before the
-    // flag's own check under its lock (revalidateUnderLocks) is reached: as
-    // before #wg-rbac:#55 for this flag going off in this window.
-    const expected = { "the host's external_channels_v1 turned off": "guests_present", "the actor no longer administers SG": "server_admin_required",
+    const expected = { "the actor no longer administers SG": "server_admin_required",
       "the actor left the channel": "membership_changed", "the actor's account deletion requested": "connect_unavailable" }[change];
     assert.deepEqual([outcomes(answer.body)[w.sg.id]?.state, outcomes(answer.body)[w.sg.id]?.code], ["refused", expected], answer.text);
     const count = async (table: string) => Number((await db.execute<{ n: number }>(sql`SELECT count(*)::int AS n FROM ${sql.raw(table)} WHERE source_channel_id = ${w.room.id}::uuid`)).rows[0]!.n);
@@ -736,9 +742,10 @@ for (const change of ["the host's external_channels_v1 turned off", "the actor n
   });
 }
 
-test("a private channel's member connecting their own server to a host at its hosting limit: refused with the neutral sentence, never the host's plan or the channel using its slot (#wg-rbac:#61)", async ({ app, db, seed }) => {
+test("a Free host already over its one external channel (downgraded): its Guest connecting their own server into the Guest's channel is not refused, since it adds no external channel (cindyz, #wg-rbac:559b3fff)", async ({ app, db, seed }) => {
   const w = await privateWorld(db, seed);
-  // The host's one hosting slot: a joint of it another server joined. Then the host is on the Free plan.
+  // A joint of the host another server joined, then the host on the Free
+  // plan: with the Guest's channel it is in two external channels.
   const peerOwner = await seed.human();
   const peer = await seed.server({ owner: peerOwner });
   await founder(db, peer.id);
@@ -747,14 +754,145 @@ test("a private channel's member connecting their own server to a host at its ho
   await acceptJointChannelInvite({ inviteId: used.invites[0]!.id, targetServerId: peer.id, acceptedByUserId: peerOwner.id });
   await db.update(servers).set({ plan: "free" }).where(eq(servers.id, w.h.id));
 
-  const refused = await connect(app.baseUrl, w.g, w.h, w.room.id, [w.sg.id]);
-  assert.equal(refused.status, 200, refused.text);
-  const outcome = outcomes(refused.body)[w.sg.id] as Outcome & { error?: string };
-  assert.deepEqual({ state: outcome.state, status: outcome.status, code: outcome.code }, { state: "refused", status: 409, code: "joint_channel_free_limit_reached" });
-  assert.equal(outcome.error, "This channel's server can't share another channel with people outside it right now. Ask the person who invited you.");
-  assert.equal(refused.text.includes(used.channel.name), false, refused.text);
-  assert.equal(/Free plan|Upgrade/.test(refused.text), false, refused.text);
-  const [room] = await db.select({ type: channels.type }).from(channels).where(eq(channels.id, w.room.id));
-  assert.equal(room?.type, "private", "no conversion started");
-  assert.deepEqual(await seat(db, w.h.id, w.g.id), { role: "guest", guestChannelId: w.room.id }, "the seat kept");
+  // The retired Free hosting limit refused this; the external channel rule
+  // does not: the room is external already, and the Guest becomes a server.
+  await reserve(app.baseUrl, db, w);
+});
+
+// ── A new server: POST /api/channels/:id/connect-new-server ──
+
+async function connectNew(baseUrl: string, who: { id: string }, server: Server, channelId: string, body: unknown) {
+  const response = await createHttpClient(baseUrl).as(who, server).request(`/api/channels/${channelId}/connect-new-server`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const text = await response.text();
+  return { status: response.status, text, body: text ? JSON.parse(text) as Record<string, unknown> : {} };
+}
+
+const newServerBody = () => ({ name: "Brand new", slug: `mc-new-${randomUUID().slice(0, 8)}` });
+
+/** The servers the person owns. */
+async function ownedServers(db: Database, userId: string) {
+  return (await db.select({ serverId: serverMembers.serverId }).from(serverMembers)
+    .where(and(eq(serverMembers.userId, userId), eq(serverMembers.role, "owner")))).map((row) => row.serverId).sort();
+}
+
+test("connect-new-server, a Guest of the host's private channel with no server of their own: a server they own is created and connecting while the channel converts; the worker connects it and the Guest seat ends", async ({ app, db, seed }) => {
+  await setJointFlags(db, false);
+  const hostOwner = await seed.human(), g = await seed.human();
+  const h = await seed.server({ owner: hostOwner });
+  await founder(db, h.id);
+  const room = await createChannel(h.id, `mc-new-${randomUUID().slice(0, 6)}`, undefined, "private", { type: "user", id: hostOwner.id });
+  await seedBoundGuest({ serverId: h.id, userId: g.id, channelId: room.id });
+  assert.deepEqual(await ownedServers(db, g.id), [], "fixture: no server of their own");
+
+  const done = await connectNew(app.baseUrl, g, h, room.id, newServerBody());
+  assert.equal(done.status, 200, done.text);
+  const serverId = done.body.serverId as string;
+  assert.deepEqual(await ownedServers(db, g.id), [serverId], "the one new server, theirs");
+  assert.deepEqual((done.body.servers as Outcome[]).map((row) => [row.serverId, row.state]), [[serverId, "connecting"]], done.text);
+  const [op] = await selfInvites(db, room.id);
+  assert.ok(op);
+  assert.equal(op.status, "self_connecting");
+  assert.deepEqual(await seat(db, h.id, g.id), { role: "guest", guestChannelId: room.id }, "the seat is kept while it runs");
+
+  assert.equal((await runChannelConversionJob(op.connectConversionJobId!)).status, "done");
+  await drainWorker(db, op.id, app.app);
+  const jointId = (await jointOfRoom(db, room.id))!;
+  assert.equal((await opRow(db, op.id)).status, "accepted");
+  assert.ok(await projection(db, jointId, serverId), "the new server connected");
+  assert.equal(await seat(db, h.id, g.id), null, "the seat ended with it");
+  assert.equal((await guestConvertedAudits(db, g.id)).length, 1);
+});
+
+test("connect-new-server, a Guest of the host on a joint channel: connected now, the seat ends in that commit, in through the new server", async ({ app, db, seed }) => {
+  const w = await world(db, seed);
+  const before = await member(db, w.J, w.g.id);
+  const done = await connectNew(app.baseUrl, w.g, w.h, w.hLocal, newServerBody());
+  assert.equal(done.status, 200, done.text);
+  const serverId = done.body.serverId as string;
+  assert.deepEqual(await ownedServers(db, w.g.id), [w.sg.id, serverId].sort());
+  const [row] = done.body.servers as Outcome[];
+  assert.deepEqual([row?.serverId, row?.state], [serverId, "connected"], done.text);
+  const local = await projection(db, w.J, serverId);
+  assert.ok(local);
+  assert.equal(row?.channelId, local.localChannelId);
+  assert.equal(await seat(db, w.h.id, w.g.id), null, "no longer the host's Guest");
+  assert.equal((await member(db, w.J, w.g.id))?.generation, before?.generation, "the same membership");
+  assert.equal(await canUserAccessChannel(local.localChannelId, w.g.id, asServerId(serverId)), true, "in through the new server");
+  assert.equal((await connectedAudits(db)).length, 1);
+});
+
+test("connect-new-server refusals create no server: anyone not in the channel (the same 404), a Guest bound to another channel, a public channel, a Guest with a Computer on the host, another connection under way, an invalid create body", async ({ app, db, seed }) => {
+  const w = await world(db, seed);
+  const owned = async (...people: Array<{ id: string }>) => Promise.all(people.map((who) => ownedServers(db, who.id)));
+  const before = await owned(w.hostOutsider, w.z, w.g, w.hostOwner);
+
+  // Not in the channel: byte-identical to an unknown channel.
+  for (const answer of [
+    await connectNew(app.baseUrl, w.hostOutsider, w.h, w.hLocal, newServerBody()),
+    await connectNew(app.baseUrl, w.z, w.s, w.pLocal, newServerBody()),
+    await connectNew(app.baseUrl, w.x, w.p, randomUUID(), newServerBody()),
+  ]) {
+    assert.equal(answer.status, 404, answer.text);
+    assert.equal(answer.text, NOT_FOUND);
+  }
+
+  // A Guest bound to another private channel of the host, though listed in this one: not theirs to connect to.
+  const other = await seed.human();
+  const roomA = await createChannel(w.h.id, `mc-a-${randomUUID().slice(0, 6)}`, undefined, "private", { type: "user", id: w.hostOwner.id });
+  const roomB = await createChannel(w.h.id, `mc-b-${randomUUID().slice(0, 6)}`, undefined, "private", { type: "user", id: w.hostOwner.id });
+  await seedBoundGuest({ serverId: w.h.id, userId: other.id, channelId: roomB.id });
+  await db.insert(channelHumans).values({ channelId: roomA.id, userId: other.id }).onConflictDoNothing();
+  const elsewhere = await connectNew(app.baseUrl, other, w.h, roomA.id, newServerBody());
+  assert.equal(elsewhere.status, 404, elsewhere.text);
+  assert.equal(elsewhere.text, NOT_FOUND);
+  assert.deepEqual(await ownedServers(db, other.id), []);
+
+  // A public channel.
+  const open = await createChannel(w.h.id, `mc-open-${randomUUID().slice(0, 6)}`, undefined, "channel", { type: "user", id: w.hostOwner.id });
+  const publicAnswer = await connectNew(app.baseUrl, w.hostOwner, w.h, open.id, newServerBody());
+  assert.equal(publicAnswer.status, 400, publicAnswer.text);
+  assert.equal(publicAnswer.body.code, "channel_not_invitable");
+
+  // An invalid create body: ServerCreateInputError's status, after the member gates.
+  const invalid = await connectNew(app.baseUrl, w.g, w.h, w.hLocal, { name: "", slug: "" });
+  assert.equal(invalid.status, 400, invalid.text);
+  assert.equal(invalid.body.serverId, undefined);
+
+  // A Guest with a Computer attached on the host.
+  await db.insert(computers).values({ serverId: w.h.id, name: "g-laptop", apiKeyHash: "x", apiKeyHmac: Buffer.from(randomUUID()), apiKeyPrefix: "rk_test", attachedByUserId: w.g.id });
+  const withComputer = await connectNew(app.baseUrl, w.g, w.h, w.hLocal, newServerBody());
+  assert.equal(withComputer.status, 409, withComputer.text);
+  assert.equal(withComputer.body.code, "guest_has_computer");
+  assert.equal(withComputer.body.serverId, undefined);
+  assert.deepEqual(await seat(db, w.h.id, w.g.id), { role: "guest", guestChannelId: w.hLocal });
+
+  assert.deepEqual(await owned(w.hostOutsider, w.z, w.g, w.hostOwner), before, "no server created by any of them");
+  assert.deepEqual(await connectedAudits(db), []);
+});
+
+test("connect-new-server's preflight: another connection under way on the private channel refuses it (connect_in_progress) before any server is created", async ({ app, db, seed }) => {
+  const w = await privateWorld(db, seed);
+  await reserve(app.baseUrl, db, w);
+  const before = await ownedServers(db, w.g.id);
+  const refused = await connectNew(app.baseUrl, w.g, w.h, w.room.id, newServerBody());
+  assert.equal(refused.status, 409, refused.text);
+  assert.equal(refused.body.code, "connect_in_progress");
+  assert.equal(refused.body.serverId, undefined, "no server to name");
+  assert.deepEqual(await ownedServers(db, w.g.id), before, "nothing created");
+});
+
+test("connect-new-server: a participant's member who can still open the copy, but whose joint's host copy is gone, is refused by the member check alone (the same 404) and nothing is created", async ({ app, db, seed }) => {
+  const w = await world(db, seed);
+  await db.update(jointChannelServers).set({ status: "disconnected" })
+    .where(and(eq(jointChannelServers.jointChannelId, w.J), eq(jointChannelServers.serverId, w.h.id)));
+  assert.equal(await canUserAccessChannel(w.pLocal, w.x.id, asServerId(w.p.id)), true, "fixture: past canSeeChannel");
+  const before = await ownedServers(db, w.x.id);
+  const refused = await connectNew(app.baseUrl, w.x, w.p, w.pLocal, newServerBody());
+  assert.equal(refused.status, 404, refused.text);
+  assert.equal(refused.text, NOT_FOUND);
+  assert.deepEqual(await ownedServers(db, w.x.id), before, "nothing created");
 });

@@ -12,7 +12,10 @@ function privateDirectory(directory: string): void {
   if (!stat.isDirectory() || (process.getuid && stat.uid !== process.getuid())) {
     throw new Error("Local message state directory is not owned by this user");
   }
-  fs.chmodSync(directory, 0o700);
+  // Only when it differs: under Codex Auto (task #113) the namespace folder is
+  // read-only inside the sandbox and only this agent's own folder is writable,
+  // so an unconditional chmod would fail on a folder that is already private.
+  if ((stat.mode & 0o777) !== 0o700) fs.chmodSync(directory, 0o700);
 }
 
 export function privateStatePath(baseOverride: string | undefined, namespace: string, agentId: string, filename: string): string {

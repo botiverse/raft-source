@@ -5,7 +5,7 @@ import { useLocation } from "react-router-dom";
 import { X } from "lucide-react";
 import { REFERRAL_SOURCES, currentTimeMs, isReferralSourceId } from "@botiverse/raft-shared";
 import type { ReferralSourceId } from "@botiverse/raft-shared";
-import { Button, Card, CardContent, CardFooter, CardHeader, CardTitle, Input, RadioGroup, RadioGroupItem, ScrollArea } from "@botiverse/raft-ui";
+import { Button, Card, CardContent, CardHeader, CardTitle, Input, RadioGroup, RadioGroupItem, ScrollArea } from "@botiverse/raft-ui";
 import { getEmbedMode } from "../../embed";
 import { useAnnouncementStore } from "../../store/announcementStore";
 import { useAuthStore } from "../../store/authStore";
@@ -162,7 +162,8 @@ function ReferralSourcePromptCard({ userId }: { userId: string }) {
               />
             ) : null}
           </CardContent>
-          <CardFooter className="shrink-0 justify-end gap-2 border-0 px-4 pt-0 pb-4">
+          {/* The card's buttons: an action row, not CardFooter (raft-ui's CardFooter holds a helper line only). */}
+          <div className="flex min-w-0 shrink-0 items-center justify-end gap-2 px-4 pt-0 pb-4">
             <Button type="button" variant="ghost" disabled={saving} onClick={handleSkip} data-testid="referral-source-prompt-skip">
               {formatMessage({ id: "layout.referralPrompt.skip" })}
             </Button>
@@ -171,7 +172,7 @@ function ReferralSourcePromptCard({ userId }: { userId: string }) {
                 ? formatMessage({ id: "layout.onboarding.savingLabel" })
                 : formatMessage({ id: "layout.referralPrompt.submit" })}
             </Button>
-          </CardFooter>
+          </div>
         </form>
       </Card>
     </div>

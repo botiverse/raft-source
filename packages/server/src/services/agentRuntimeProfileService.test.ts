@@ -1,5 +1,4 @@
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { eq } from "drizzle-orm";
 import { BasicTracer, MemoryTraceSink } from "@botiverse/raft-shared";
@@ -29,10 +28,6 @@ import { runWithTraceSpan } from "../tracing/semanticTrace";
 // deterministic. Surfaced as 10+ RED staging runs starting 2026-06-03
 // 13:00Z, mis-attributed to #2570 before root cause was found in #2566.
 disableRuntimeProfileWriteCooldownForTests();
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 async function seedRuntimeProfileAgent() {
   const db = getDb();

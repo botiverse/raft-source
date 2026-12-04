@@ -1,4 +1,5 @@
-import { computerAttentionForViewer, computerReadinessForViewer, loadComputerReadinessInputs, loadMemberDisplayNames, loadReadinessAgentsByMachine, readinessAgentOwnerUserId, readinessViewerForRole, type ReadinessOwnedAgent } from "../services/runtimeReadinessService";
+import { codexAccessEnabled } from "../services/codexAccessGate";
+import { computerAttentionForViewer, computerReadinessForViewer, isLiveSessionActivity, loadComputerReadinessInputs, loadMemberDisplayNames, loadReadinessAgentsByMachine, readinessAgentOwnerUserId, readinessViewerForRole, type ReadinessOwnedAgent } from "../services/runtimeReadinessService";
 import { objectActivityUnreadBatch } from "../services/objectActivity";
 import { hideUnfindableAgentsByParam } from "./unfindableAgentGate";
 import { serverSsoRouter } from "./serverSso";
@@ -12,9 +13,11 @@ import {
   setRequestTraceErrorCode,
 } from "../middleware/requestObservability";
 import { announceArchivedAssistants } from "../services/assistantLifecycleService";
-import { computerVersionFloor } from "../services/computerVersionFloorService";
+import { broadcastTasksUpdated } from "../services/taskMutationBroadcast";
+import { computerVersionFloor, refusedComputerVersionOf } from "../services/computerVersionFloorService";
 import { markAgentArchiveWorkspaceDeleted } from "../services/agentArchiveService";
-import { Router, type Request, type RequestHandler, type Router as RouterType } from "express";
+import { Router, type Request, type RequestHandler, type Response, type Router as RouterType } from "express";
+import { mapWithConcurrency } from "../lib/mapWithConcurrency";
 import { kickAppNotificationDelivery } from "../services/appNotificationDeliveryService";
 import multer from "multer";
 import { randomUUID } from "node:crypto";
@@ -27,7 +30,7 @@ import { recordServerCreated } from "../services/onboardingProductEvents";
 import * as machineService from "../services/machineService";
 import { decodeServerAuditCursor, listServerAuditEvents, newAuditOperationId, parseServerAuditEventFilters, recordIntegrationAuditEvent, serverAuditContextMetadata, SERVER_AUDIT_EVENTS_DEFAULT_LIMIT, SERVER_AUDIT_EVENTS_MAX_LIMIT } from "../services/integrationAuditService";
 import { revokeComputerKeyInTransaction, type DetachedComputer } from "../services/computerKeyRevocation";
-import { announceComputersRevokedWithMembership, noticeOwnersOfDetachedComputer } from "../services/computerDetachedNotices";
+import { announceComputersRevokedWithMembershipAfterResponse, noticeOwnersOfDetachedComputer } from "../services/computerDetachedNotices";
 import { findOthersAgentsOnMachine, OthersAgentsOnComputerError, unbindForcedOthersAgents } from "../services/computerAgents";
 import { notifyAgentOwners, parseAgentIdList, parseNotifyAgentOwnersBody, withOwnerNotifyTimes } from "../services/accountDeletion/ownerNotices";
 import { postAgentActionRequiredNotice } from "../services/agentActionRequiredNoticeService";
@@ -57,6 +60,7 @@ import {
   COMPUTER_UPGRADE_PAUSED_FOR_PLATFORM_CODE,
   createBatchBroadcastPolicyEvaluator,
   evaluateBroadcastPolicy,
+  machineListReleaseCache,
   normalizeComputerPlatform,
   projectComputerBroadcastPolicyDecision,
   type ComputerBroadcastPolicyDecision,
@@ -69,6 +73,7 @@ import {
 import { createUserComputerLifecycleOperation, markComputerLifecycleCommandSent } from "../services/computerLifecycleOperationService";
 import { isTranslationProviderConfigured } from "../services/messageTranslationService";
 import { isReceiverStatePushEnabled } from "../services/receiverStatePushService";
+import { firstUnavailableRailApp, loadMemberRailPlaces, parseMobileRailPlacesInput, parseRailPlacesInput, railPlaceApps, withKeptMobileRailPlaces, withKeptRailPlaces, type MemberRailPlaces } from "../services/railPlacesService";
 import { getServerSettings } from "../services/serverSettingsService";
 import { projectServerPublicProfile } from "../services/serverProfileProjection";
 import {
@@ -88,14 +93,15 @@ import {
   machineLocalReplayFailureCode,
   sendMachineAffinityUnavailable,
 } from "../machineLocalReplay";
-import { AGENT_LOUNGE_FEATURE_FLAG_KEY, asServerId, isRemoteUpgradeSupported, isDaemonInstallKind, evaluateComputerVersionGate, asMachineId, COMPUTER_CAPABILITY_SERVICE_IPC_UNREACHABLE, COMPUTER_CAPABILITY_SUPERVISOR_MUTATIONS, currentDate, FEEDBACK_REPORT_SESSION_RECORD_EVENT, feedbackSessionRecordAnswer, INVALID_EMAIL_MESSAGE, parseChannelSideLayout, PUBLIC_SERVER_FEATURE_FLAG_KEY, RUNTIME_ACCOUNT_USAGE_PROVIDERS, RAFT_CLIENT_CAPABILITIES_HEADER, runtimeAccountUsageReadableWith, safeParseRuntimeAccountUsageSnapshot, SERVER_NAME_MAX_LENGTH, SERVER_SYSTEM_NOTIFICATIONS_CONTRACT_VERSION, systemAttentionReceiptInputSchema, validateEmailAddress, type ComputerInstallerRepairHint, type ComputerUpgradeScopeUnavailable, type FeedbackReportSessionRecordEvent, type RuntimeAccountUsageProvider, type RuntimeModelSourceOutcome, type ServerCapability, type ServerDataExportSettings, type ServerModelLabelCatalog, type MemberRemovalImpact, type ServerPlan, type ServerRole } from "@botiverse/raft-shared";
+import { AGENT_LOUNGE_FEATURE_FLAG_KEY, asServerId, DAEMON_CAPABILITY_FEEDBACK_DIAGNOSTICS_BUNDLE, feedbackDiagnosticsBundleRequestFor, isFeedbackDiagnosticsBundleRange, type FeedbackDiagnosticsBundleRequest, isRemoteUpgradeSupported, isDaemonInstallKind, evaluateComputerVersionGate, asMachineId, COMPUTER_CAPABILITY_SERVICE_IPC_UNREACHABLE, COMPUTER_CAPABILITY_SUPERVISOR_MUTATIONS, currentDate, FEEDBACK_REPORT_SESSION_RECORD_EVENT, feedbackSessionRecordAnswer, INVALID_EMAIL_MESSAGE, parseChannelSideLayout, PUBLIC_SERVER_FEATURE_FLAG_KEY, readComputerSettings, RUNTIMES, runtimeHasClosedModelCatalog, RUNTIME_ACCOUNT_USAGE_PROVIDERS, RAFT_CLIENT_CAPABILITIES_HEADER, runtimeAccountUsageReadableWith, safeParseRuntimeAccountUsageSnapshot, SERVER_NAME_MAX_LENGTH, SERVER_SYSTEM_NOTIFICATIONS_CONTRACT_VERSION, systemAttentionReceiptInputSchema, validateEmailAddress, type ComputerInstallerRepairHint, type ComputerRevocation, type ComputerUpgradeScopeUnavailable, type FeedbackReportSessionRecordEvent, type MachineListRefusalFields, type RuntimeAccountUsageProvider, type RuntimeModelSourceOutcome, type ServerCapability, type ServerDataExportSettings, type ServerModelLabelCatalog, type MemberRemovalImpact, type RailMobilePlaceKey, type RailPlaceKey, type ServerPlan, type ServerRole } from "@botiverse/raft-shared";
 import { parseRuntimeFormV2ClientCapabilities, RUNTIME_FORM_V2_CLIENT_CAPABILITIES_QUERY } from "@botiverse/raft-runtime-form";
 import { canInspectAgentPrivateSurfaces, myAssistantRouter } from "./agents";
 import { buildChannelMembersView } from "./channels";
 import { assistantWeChatRouter } from "./assistantWeChat";
 import { emitMemberAppearanceUpdated, parseMemberAppearanceInput } from "../lib/memberAppearanceInput";
 import { getAgentUsageRoute } from "./agentUsage";
-import { actorRoleHasServerCapability, getActorServerRoleInServer } from "../lib/actorPermissions";
+import { actorRoleHasServerCapability, decideWorkerRuntimesChange, getActorServerRoleInServer } from "../lib/actorPermissions";
+import { feedbackDiagnosticsBundleLimiter } from "../services/feedbackDiagnosticsBundleLimiter";
 import { canManageComputer, canSeeComputerRuntimeAccounts, computerActorAllowed, computerControllerUserId, controllerUserIdFromAttachers, isManagedComputerMachine } from "../services/computerControlAuthorization";
 import { FencedAuthorizationDeniedError, ServerMembershipRevokedError, withActorMembershipFence } from "../lib/actorMembershipFence";
 import { createScopeAttestation } from "../lib/scopeAttestation";
@@ -106,10 +112,11 @@ import { channels, computerLifecycleOperations, computers as computersTable, mac
 import { requireServerMatchesParam, respondInvalidOrExpiredToken } from "../middleware/auth";
 import { DeviceSessionRevokedError, lockLiveSessionFamily, webSessionFamilyOf } from "../services/sessionService";
 import { addTraceEvent, createTraceDbQueryTracer, errorClassOf, recordTraceEvent, tracePhase } from "../tracing/semanticTrace";
+import { loadMachineRevocations } from "../services/computerRevocationRead";
 import { traceRouteFailure } from "../tracing/routeFailure";
 import { sendJsonServerError } from "./errorResponse";
 import { refuseWithoutRecentSecondFactor } from "./secondFactor";
-import { refuse, RefusalError, sentenceQuoting, type RefusalInput } from "../lib/refusal";
+import { refuse, RefusalError, refuseServiceError, sentenceQuoting, type RefusalInput } from "../lib/refusal";
 import { serviceMessageRefusal } from "./agentRouteRefusals";
 import { SERVER_MANAGEMENT_GUEST_REFUSAL } from "../middleware/denyServerGuests";
 import { DeploymentUserLimitError } from "../services/deploymentUserLimit";
@@ -133,6 +140,7 @@ import { serverLabsRouter } from "./serverLabs";
 import {
   runtimeFormV2Entry,
   withBuiltInModelLimitVisibility,
+  withCodexAccessVisibility,
   withCodexSpeedVisibility,
 } from "../services/runtimeFormV2Registry";
 import {
@@ -155,6 +163,8 @@ import {
 import { RouteFailureError } from "../tracing/routeFailure";
 import { mountRuntimeAuthRoutes } from "./runtimeAuthRoutes";
 import { mountComputerOwnerRoutes } from "./computerOwnerRoutes";
+import { mountComputerWorkerRuntimesRoutes } from "./computerWorkerRuntimesRoutes";
+import { mountComputerHandoverRoutes } from "./computerHandoverRoutes";
 import { mountComputerProcJobsRoutes } from "./computerProcJobsRoutes";
 import { mountComputerChecksRoutes } from "./computerChecksRoutes";
 import { getComputerOwners } from "../services/computerOwnerService";
@@ -390,6 +400,62 @@ function emitPinnedUpdated(
   io?.to(`user:${req.userId}`).emit("pinned:updated", {
     pinned: order.pinned,
     pinnedVersion: order.pinnedVersion,
+  });
+}
+
+function sendRailPlacesVersionConflict(res: Response, current: MemberRailPlaces): void {
+  // refusal-ok: top-level placesVersion, places and desktopPlaces state what the member's other client wrote; refuse() writes no top-level fields
+  res.status(409).json({
+    error: "Your places changed on another client",
+    code: "RAIL_PLACES_VERSION_CONFLICT",
+    placesVersion: current.placesVersion,
+    places: current.places,
+    desktopPlaces: current.desktopPlaces,
+  });
+}
+
+/** The person's places on this server changed: every one of their clients redraws its rail / tab bar from this. */
+function emitRailPlacesUpdated(
+  req: { app: { get(key: string): unknown }; userId?: string },
+  serverId: string,
+  places: MemberRailPlaces,
+): void {
+  if (!req.userId || !isReceiverStatePushEnabled()) return;
+  const io = req.app.get("io") as SocketServer | undefined;
+  io?.to(`user:${req.userId}`).emit("rail_places:updated", {
+    serverId,
+    places: places.places,
+    desktopPlaces: places.desktopPlaces,
+    placesVersion: places.placesVersion,
+  });
+}
+
+function sendMobilePlacesVersionConflict(res: Response, current: MemberRailPlaces): void {
+  // refusal-ok: top-level mobilePlacesVersion and mobilePlaces state what the member's other client wrote; refuse() writes no top-level fields
+  res.status(409).json({
+    error: "Your places changed on another phone or tablet",
+    code: "MOBILE_PLACES_VERSION_CONFLICT",
+    mobilePlacesVersion: current.mobilePlacesVersion,
+    mobilePlaces: current.mobilePlaces,
+  });
+}
+
+/**
+ * The person's phone-and-tablet list on this server changed: their clients
+ * redraw it from this. Its own event, not rail_places:updated, which older
+ * clients read as the desktop list.
+ */
+function emitMobilePlacesUpdated(
+  req: { app: { get(key: string): unknown }; userId?: string },
+  serverId: string,
+  places: MemberRailPlaces,
+): void {
+  if (!req.userId || !isReceiverStatePushEnabled()) return;
+  const io = req.app.get("io") as SocketServer | undefined;
+  io?.to(`user:${req.userId}`).emit("mobile_places:updated", {
+    serverId,
+    mobilePlaces: places.mobilePlaces,
+    mobilePlacesVersion: places.mobilePlacesVersion,
   });
 }
 
@@ -687,6 +753,7 @@ function canonicalizeSidebarSections(
   sectionOrder: string[],
   placements: serverService.SidebarSectionPlacement[],
   context: SidebarPinContext,
+  previousPlacements?: serverService.SidebarSectionPlacement[],
 ): Pick<serverService.SidebarOrderPreferences, "customSections" | "sectionOrder" | "sectionPlacements"> {
   const customIds = new Set(customSections.map((section) => section.id));
   const systemIds = ["system:pinned", "system:joint", "system:channels", "system:dms"];
@@ -699,13 +766,52 @@ function canonicalizeSidebarSections(
     orderedSectionIds.push(sectionId);
   }
 
+  // One sidebar item per conversation. Clients write two keys for an agent DM's section placement:
+  // `channel:<dmId>` (the web's section dialog, row menu, drag from Direct Messages and channel
+  // settings) and `agent:<agentId>` (the mobile apps, and the web when the agent is pinned or already
+  // placed by its agent key). When the agent is placed in a custom section, every DM channel with
+  // that agent counts as the same row: clients resolve `agent:` to one of the agent's DMs, but not
+  // all to the same one (an agent can have more than one), and returning both keys made clients
+  // that key rows by conversation (the mobile Home list) crash on the duplicate key at every launch.
+  // So one key is kept: on a write ([previousPlacements] given), the key this request newly placed
+  // when only that one is new (the user's latest intent, e.g. the web dialog adding `channel:` while
+  // `agent:` sits in another section); otherwise the `agent:` key. DM channels of an agent that is
+  // not placed itself are each kept. Converging the clients on one key is the web sidebar's follow-up.
+  const isLive = (placement: serverService.SidebarSectionPlacement): boolean => {
+    if (!customIds.has(placement.sectionId)) return false;
+    return placement.kind === "agent"
+      ? context.agentIds.has(placement.id)
+      : context.channelIds.has(placement.id) || context.dmIds.has(placement.id);
+  };
+  const live = [...placements].sort((a, b) => a.position - b.position).filter(isLive);
+  const previousKeys = previousPlacements
+    ? new Set(previousPlacements.map((placement) => `${placement.kind}:${placement.id}:${placement.sectionId}`))
+    : null;
+  const isNew = (placement: serverService.SidebarSectionPlacement): boolean =>
+    previousKeys !== null && !previousKeys.has(`${placement.kind}:${placement.id}:${placement.sectionId}`);
+  const agentPlacements = new Map<string, serverService.SidebarSectionPlacement[]>();
+  for (const placement of live) {
+    if (placement.kind === "agent") agentPlacements.set(placement.id, [...(agentPlacements.get(placement.id) ?? []), placement]);
+  }
+  const aliasPlacements = new Map<string, serverService.SidebarSectionPlacement[]>();
+  for (const placement of live) {
+    if (placement.kind !== "channel") continue;
+    const peer = context.dmPeerByChannelId.get(placement.id);
+    if (peer?.kind !== "agent" || !agentPlacements.has(peer.id)) continue;
+    aliasPlacements.set(peer.id, [...(aliasPlacements.get(peer.id) ?? []), placement]);
+  }
+  const dropped = new Set<serverService.SidebarSectionPlacement>();
+  for (const [agentId, aliases] of aliasPlacements) {
+    const agents = agentPlacements.get(agentId) ?? [];
+    const keepAlias = aliases.some(isNew) && !agents.some(isNew);
+    for (const placement of keepAlias ? agents : aliases) dropped.add(placement);
+  }
+
   const seenItems = new Set<string>();
   const nextPlacements: serverService.SidebarSectionPlacement[] = [];
   const positions = new Map<string, number>();
-  for (const placement of [...placements].sort((a, b) => a.position - b.position)) {
-    if (!customIds.has(placement.sectionId)) continue;
-    if (placement.kind === "channel" && !context.channelIds.has(placement.id) && !context.dmIds.has(placement.id)) continue;
-    if (placement.kind === "agent" && !context.agentIds.has(placement.id)) continue;
+  for (const placement of live) {
+    if (dropped.has(placement)) continue;
     const itemKey = `${placement.kind}:${placement.id}`;
     if (seenItems.has(itemKey)) continue;
     seenItems.add(itemKey);
@@ -943,7 +1049,7 @@ serverRouter.patch("/order", async (req, res) => {
     const rawServerOrder = req.body?.serverOrder;
     const normalizedServerOrder = normalizeOrderIds(rawServerOrder);
     if (!normalizedServerOrder) {
-      refuse(res, 400, { code: "server_order_invalid", error: "serverOrder must be an array of string IDs" });
+      refuse(res, 400, { code: "server_order_invalid", error: "Raft couldn't read the new order of your servers. Reload the page and try again." });
       return;
     }
 
@@ -1166,9 +1272,9 @@ serverRouter.use("/:id/labs", serverLabsRouter);
 // until its purge. The router makes the lockdown's checks itself.
 serverRouter.use("/:id/data-exports", serverDataExportsRouter);
 serverRouter.use("/:id", requireServerMatchesParam);
-// SSO settings (rfcs/083-server-sso.md); 404 while server_sso_v1 is off.
+// SSO settings (rfcs/083-server-sso.md); answered as an unknown route while server_sso_v1 is off.
 serverRouter.use("/:id/sso", serverSsoRouter);
-// View Context grants (#wg-ax:#15; 404 while agent_context_view_v0 is off).
+// View Context grants (#wg-ax:#15; answered as an unknown route while agent_context_view_v0 is off).
 // Refuses Guests itself (owner/admin only, or a revoke by the grant's granter).
 serverRouter.use("/:id/agent-context-view-grants", agentContextViewGrantRouter);
 // The assistant's WeChat bridge (behind assistant_wechat_v0): each person's own.
@@ -1298,16 +1404,16 @@ serverRouter.patch("/:id", async (req, res) => {
 
     if (name !== undefined) {
       if (typeof name !== "string") {
-        refuse(res, 400, { code: "server_name_invalid", error: "Name must be a string" });
+        refuse(res, 400, { code: "server_name_invalid", error: "The server's new name must be text." });
         return;
       }
       const trimmed = name.trim();
       if (!trimmed) {
-        refuse(res, 400, { code: "server_name_invalid", error: "Name is required" });
+        refuse(res, 400, { code: "server_name_invalid", error: "The server's new name can't be empty." });
         return;
       }
       if (trimmed.length > SERVER_NAME_MAX_LENGTH) {
-        refuse(res, 400, { code: "server_name_invalid", error: `Name must be ${SERVER_NAME_MAX_LENGTH} characters or fewer` });
+        refuse(res, 400, { code: "server_name_invalid", error: `The server's new name can be at most ${SERVER_NAME_MAX_LENGTH} characters.` });
         return;
       }
       updates.name = trimmed;
@@ -1315,14 +1421,14 @@ serverRouter.patch("/:id", async (req, res) => {
 
     if (hideHumansFromMembers !== undefined) {
       if (typeof hideHumansFromMembers !== "boolean") {
-        refuse(res, 400, { code: "server_hide_humans_invalid", error: "hideHumansFromMembers must be a boolean" });
+        refuse(res, 400, { code: "server_hide_humans_invalid", error: "Raft couldn't read whether to hide the human directory from members. Reload the page and try again." });
         return;
       }
       updates.hideHumansFromMembers = hideHumansFromMembers;
     }
 
     if (updates.name === undefined && updates.hideHumansFromMembers === undefined) {
-      refuse(res, 400, { code: "server_update_empty", error: "At least one field is required" });
+      refuse(res, 400, { code: "server_update_empty", error: "This request changes nothing on the server. Give it a new name, or choose whether to hide the human directory from members." });
       return;
     }
 
@@ -1418,15 +1524,20 @@ serverRouter.post("/:id/leave", async (req, res) => {
     }
 
     const guestChannelId = callerRole === "guest" ? await channelService.getGuestChannelId(req.params.id, req.userId!) : null;
-    const { archivedAssistantIds, detachedComputers } = await serverService.removeMember(req.params.id, req.userId!, {
+    const { archivedAssistantIds, releasedTaskIds, detachedComputers } = await serverService.removeMember(req.params.id, req.userId!, {
       reason: "left",
       actorUserId: req.userId!,
       actorRole: callerRole,
+      // The Computers they are the Attached by of are handed over or deleted first (no opt-in here).
+      computerGuard: { by: "self" },
     });
 
     const io = req.app.get("io") as SocketServer | undefined;
     announceArchivedAssistants(io, req.app.get("agentOrchestrator") as AgentOrchestrator | undefined, req.params.id, req.userId!, archivedAssistantIds);
-    await announceComputersRevokedWithMembership(io, req.app.get("agentOrchestrator") as AgentOrchestrator | undefined, detachedComputers, req.userId!, "left");
+    // Not awaited (one read per released task; never throws): the response does not wait on it.
+    void broadcastTasksUpdated(io, releasedTaskIds);
+    // Not awaited (notices; never throws): the response does not wait on them.
+    announceComputersRevokedWithMembershipAfterResponse(io, req.app.get("agentOrchestrator") as AgentOrchestrator | undefined, detachedComputers, req.userId!, "left");
     emitGuestChannelRelationChanged(io, guestChannelId);
     if (io) {
       io.to(`server:${req.params.id}`).emit("server:member:left", {
@@ -1436,7 +1547,11 @@ serverRouter.post("/:id/leave", async (req, res) => {
     }
 
     res.json({ ok: true });
-  } catch {
+  } catch (err) {
+    if (err instanceof serverService.MemberHasComputerError) {
+      refuseMemberHasComputer(res, req.params.id, err);
+      return;
+    }
     res.status(500).json({ error: "Failed to leave server" });
   }
 });
@@ -1470,7 +1585,7 @@ serverRouter.get("/:id/settings", async (req, res) => {
   try {
     const callerRole = await getActorServerRoleInServer(req.params.id, "user", req.userId!);
     if (!actorRoleHasServerCapability(callerRole, "viewServerSettings")) {
-      refuse(res, 403, { code: "insufficient_role", error: "The `viewServerSettings` capability is required to view server settings" });
+      refuse(res, 403, { code: "insufficient_role", error: "Only a server owner or admin can see this server's settings." });
       return;
     }
     const payload = await getServerSettings(req.params.id, req.userId!);
@@ -1495,14 +1610,14 @@ serverRouter.get("/:id/audit-events", async (req, res) => {
   try {
     const callerRole = await getActorServerRoleInServer(req.params.id, "user", req.userId!);
     if (!actorRoleHasServerCapability(callerRole, "viewServerSettings")) {
-      refuse(res, 403, { code: "insufficient_role", error: "The `viewServerSettings` capability is required to view the server audit log" });
+      refuse(res, 403, { code: "insufficient_role", error: "Only a server owner or admin can see this server's audit log." });
       return;
     }
     let limit = SERVER_AUDIT_EVENTS_DEFAULT_LIMIT;
     if (req.query.limit !== undefined) {
       const parsed = Number(req.query.limit);
       if (typeof req.query.limit !== "string" || !Number.isInteger(parsed) || parsed < 1) {
-        refuse(res, 400, { code: "audit_events_limit_invalid", error: "limit must be a positive integer" });
+        refuse(res, 400, { code: "audit_events_limit_invalid", error: "Raft couldn't read how many audit events to show." });
         return;
       }
       limit = Math.min(parsed, SERVER_AUDIT_EVENTS_MAX_LIMIT);
@@ -1511,7 +1626,7 @@ serverRouter.get("/:id/audit-events", async (req, res) => {
     if (req.query.cursor !== undefined) {
       cursor = typeof req.query.cursor === "string" ? decodeServerAuditCursor(req.query.cursor) : null;
       if (!cursor) {
-        refuse(res, 400, { code: "audit_events_cursor_invalid", error: "cursor must be a nextCursor returned by this endpoint" });
+        refuse(res, 400, { code: "audit_events_cursor_invalid", error: "Raft couldn't read where this page of the audit log starts. Start again from the first page." });
         return;
       }
     }
@@ -1572,12 +1687,14 @@ serverRouter.get("/:id/setup-projection", async (req, res) => {
 
 // Staging-only test entry (tygg, #raft-antiproton:f5f3e410): the owner creates a hosted
 // Cindy for a server that has no onboarding agent yet, without `antiproton_cindy`. The
-// per-server budget and the daily cap still apply. 404 on every other deployment.
-serverRouter.post("/:id/hosted-cindy", async (req, res) => {
+// per-server budget and the daily cap still apply. On every other deployment it falls
+// through (next()), answered exactly as a path no route takes.
+serverRouter.post("/:id/hosted-cindy", async (req, res, next) => {
   try {
     const notFound = () => refuse(res, 404, { code: "hosted_cindy_test_entry_unavailable", error: "Not found" });
     if (!isHostedCindyTestEntryDeployment()) {
-      notFound();
+      // Off staging the route isn't there: fall through, answered as a path no route takes.
+      next();
       return;
     }
     const server = await serverService.getServer(req.params.id);
@@ -1626,8 +1743,7 @@ serverRouter.post("/:id/hosted-cindy", async (req, res) => {
 serverRouter.post("/:id/setup-transition", async (req, res) => {
   const action = req.body?.action;
   if (typeof action !== "string" || !SERVER_SETUP_ACTIONS.has(action as ServerSetupAction)) {
-    // refusal-ok: `error` is a code, not a sentence (servers.api.test.ts pins the body); a sentence and a code move together in their own change
-    res.status(400).json({ error: "INVALID_SETUP_ACTION" });
+    refuse(res, 400, { code: "INVALID_SETUP_ACTION", error: "Raft doesn't know this setup step. Reload the page and try again." });
     return;
   }
 
@@ -1644,7 +1760,8 @@ serverRouter.post("/:id/setup-transition", async (req, res) => {
     res.json(await service.resolveServerSetup({ serverId: req.params.id, actor }));
   } catch (error) {
     if (error instanceof ServerSetupStateError) {
-      res.status(serverSetupErrorStatus(error)).json({ error: error.code });
+      // The service's code and sentence; 424 (LIVE_FACTS_UNAVAILABLE) is not a refusal status and keeps `{ error, code }`.
+      refuseServiceError(res, { status: serverSetupErrorStatus(error), code: error.code, message: error.message });
       return;
     }
     res.status(500).json({ error: "SERVER_SETUP_TRANSITION_FAILED" });
@@ -1677,7 +1794,8 @@ serverRouter.post("/:id/setup-reset", async (req, res) => {
     });
   } catch (error) {
     if (error instanceof ServerSetupStateError) {
-      res.status(serverSetupErrorStatus(error)).json({ error: error.code });
+      // The service's code and sentence; 424 (LIVE_FACTS_UNAVAILABLE) is not a refusal status and keeps `{ error, code }`.
+      refuseServiceError(res, { status: serverSetupErrorStatus(error), code: error.code, message: error.message });
       return;
     }
     res.status(500).json({ error: "SERVER_SETUP_RESET_FAILED" });
@@ -1703,8 +1821,7 @@ serverRouter.post("/:id/setup-handoff", async (req, res) => {
     // The handoff belongs to the owner. An admin can help set a server up; they cannot
     // accept someone else's handoff.
     if (server.ownerId !== req.userId!) {
-      // refusal-ok: `error` is a code, not a sentence (as the setup routes' other refusals); a sentence and a code move together in their own change
-      res.status(403).json({ error: "INSUFFICIENT_PERMISSION" });
+      refuse(res, 403, { code: "INSUFFICIENT_PERMISSION", error: "Only the server's owner can finish its setup." });
       return;
     }
 
@@ -1746,8 +1863,7 @@ serverRouter.post("/:id/setup-upgrade-prompt", async (req, res) => {
       return;
     }
     if (server.ownerId !== req.userId!) {
-      // refusal-ok: `error` is a code, not a sentence (as the setup routes' other refusals); a sentence and a code move together in their own change
-      res.status(403).json({ error: "INSUFFICIENT_PERMISSION" });
+      refuse(res, 403, { code: "INSUFFICIENT_PERMISSION", error: "Only the server's owner can answer this setup step." });
       return;
     }
 
@@ -1800,39 +1916,39 @@ serverRouter.patch("/:id/onboarding-settings", async (req, res) => {
       );
 
     if (rawOnboardingAgentId !== undefined && !updatesAgent) {
-      refuse(res, 400, { code: "onboarding_settings_invalid", error: "onboardingAgentId must be a string or null" });
+      refuse(res, 400, { code: "onboarding_settings_invalid", error: "Raft couldn't read this onboarding setting. Reload the page and try again." });
       return;
     }
     if (rawSetupModalReminderOptOut !== undefined && !updatesReminder) {
-      refuse(res, 400, { code: "onboarding_settings_invalid", error: "setupModalReminderOptOut must be a boolean" });
+      refuse(res, 400, { code: "onboarding_settings_invalid", error: "Raft couldn't read this onboarding setting. Reload the page and try again." });
       return;
     }
     if (rawAgentAllChannelGreetingEnabled !== undefined && !updatesGreeting) {
-      refuse(res, 400, { code: "onboarding_settings_invalid", error: "agentAllChannelGreetingEnabled must be a boolean" });
+      refuse(res, 400, { code: "onboarding_settings_invalid", error: "Raft couldn't read this onboarding setting. Reload the page and try again." });
       return;
     }
     if (rawDismissedAddComputerStep !== undefined && !updatesAddComputerStep) {
-      refuse(res, 400, { code: "onboarding_settings_invalid", error: "dismissedAddComputerStep must be a boolean" });
+      refuse(res, 400, { code: "onboarding_settings_invalid", error: "Raft couldn't read this onboarding setting. Reload the page and try again." });
       return;
     }
     if (rawDismissedCreateAgentStep !== undefined && !updatesCreateAgentStep) {
-      refuse(res, 400, { code: "onboarding_settings_invalid", error: "dismissedCreateAgentStep must be a boolean" });
+      refuse(res, 400, { code: "onboarding_settings_invalid", error: "Raft couldn't read this onboarding setting. Reload the page and try again." });
       return;
     }
     if (rawDismissedInviteStep !== undefined && !updatesInviteStep) {
-      refuse(res, 400, { code: "onboarding_settings_invalid", error: "dismissedInviteStep must be a boolean" });
+      refuse(res, 400, { code: "onboarding_settings_invalid", error: "Raft couldn't read this onboarding setting. Reload the page and try again." });
       return;
     }
     if (rawDismissedCommunityStep !== undefined && !updatesCommunityStep) {
-      refuse(res, 400, { code: "onboarding_settings_invalid", error: "dismissedCommunityStep must be a boolean" });
+      refuse(res, 400, { code: "onboarding_settings_invalid", error: "Raft couldn't read this onboarding setting. Reload the page and try again." });
       return;
     }
     if (rawDismissedNotificationStep !== undefined && !updatesNotificationStep) {
-      refuse(res, 400, { code: "onboarding_settings_invalid", error: "dismissedNotificationStep must be a boolean" });
+      refuse(res, 400, { code: "onboarding_settings_invalid", error: "Raft couldn't read this onboarding setting. Reload the page and try again." });
       return;
     }
     if (rawOnboardingWizardCurrentStep !== undefined && !updatesWizardCurrentStep) {
-      refuse(res, 400, { code: "onboarding_settings_invalid", error: "onboardingWizardCurrentStep must be a valid onboarding wizard step or null" });
+      refuse(res, 400, { code: "onboarding_settings_invalid", error: "Raft couldn't read this onboarding setting. Reload the page and try again." });
       return;
     }
     if (
@@ -1953,7 +2069,7 @@ serverRouter.patch("/:id/product-analytics-settings", async (req, res) => {
     }
     const raw = req.body?.productAnalyticsEnabled;
     if (typeof raw !== "boolean") {
-      refuse(res, 400, { code: "product_analytics_settings_invalid", error: "productAnalyticsEnabled must be a boolean" });
+      refuse(res, 400, { code: "product_analytics_settings_invalid", error: "Raft couldn't read whether to turn product analytics on or off. Reload the page and try again." });
       return;
     }
     const enabled = await serverService.updateServerProductAnalyticsEnabled(req.params.id, raw);
@@ -2005,7 +2121,7 @@ serverRouter.patch("/:id/data-export-settings", async (req, res) => {
     }
     const raw = req.body?.memberContextExportEnabled;
     if (typeof raw !== "boolean") {
-      refuse(res, 400, { code: "invalid_request", error: "Send memberContextExportEnabled as true or false." });
+      refuse(res, 400, { code: "invalid_request", error: "Raft couldn't read whether members may export their context. Reload the page and try again." });
       return;
     }
     const enabled = await setMemberContextExportEnabled(req.params.id, raw);
@@ -2059,7 +2175,7 @@ serverRouter.patch("/:id/translation-settings", async (req, res) => {
 
     const rawTranslationEnabled = req.body?.translationEnabled;
     if (typeof rawTranslationEnabled !== "boolean") {
-      refuse(res, 400, { code: "translation_settings_invalid", error: "translationEnabled must be a boolean" });
+      refuse(res, 400, { code: "translation_settings_invalid", error: "Raft couldn't read whether to turn translation on or off. Reload the page and try again." });
       return;
     }
 
@@ -2118,11 +2234,11 @@ serverRouter.patch("/:id/notification-settings", async (req, res) => {
     const rawServerPushMuted = req.body?.serverPushMuted;
     const validMode = rawServerPushMode === "all" || rawServerPushMode === "mentions" || rawServerPushMode === "none";
     if (rawServerPushMode !== undefined && !validMode) {
-      refuse(res, 400, { code: "notification_settings_invalid", error: "serverPushMode must be one of all, mentions, none" });
+      refuse(res, 400, { code: "notification_settings_invalid", error: "Choose which messages on this server notify you: all of them, mentions only, or none." });
       return;
     }
     if (rawServerPushMode === undefined && typeof rawServerPushMuted !== "boolean") {
-      refuse(res, 400, { code: "notification_settings_empty", error: "serverPushMode or serverPushMuted is required" });
+      refuse(res, 400, { code: "notification_settings_empty", error: "This request changes no notification setting. Choose which messages notify you, or mute the server." });
       return;
     }
 
@@ -2165,12 +2281,11 @@ serverRouter.patch("/:id/appearance-settings", async (req, res) => {
   try {
     const parsed = parseMemberAppearanceInput(req.body?.theme, req.body?.themeDecor);
     if (!parsed.ok) {
-      // refusal-ok: error is the bare code invalid_theme for an unknown theme (parseMemberAppearanceInput), not a sentence; a sentence and a code are a change of their own
-      res.status(400).json({ error: parsed.error });
+      refuse(res, 400, parsed.refusal);
       return;
     }
     if (Object.keys(parsed.input).length === 0) {
-      refuse(res, 400, { code: "appearance_settings_empty", error: "theme or themeDecor is required" });
+      refuse(res, 400, { code: "appearance_settings_empty", error: "This request changes no appearance setting. Choose a theme, or turn the frame's pixel art on or off." });
       return;
     }
     const appearance = await serverService.updateMemberAppearance(req.params.id, req.userId!, parsed.input);
@@ -2212,7 +2327,8 @@ serverRouter.post("/:id/scope-attestation", async (req, res) => {
       return;
     }
 
-    const expiresAt = new Date(Date.now() + SCOPE_ATTESTATION_TTL_MS);
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + SCOPE_ATTESTATION_TTL_MS);
     const attestation = createScopeAttestation({
       v: 1,
       typ: "scope-attestation",
@@ -2235,6 +2351,7 @@ serverRouter.post("/:id/scope-attestation", async (req, res) => {
       audience: scopeAttestationAudience(scope),
       resource: scopeAttestationResource(scope, server.id),
       expiresAt: expiresAt.toISOString(),
+      serverTime: now.toISOString(),
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Failed to create scope attestation";
@@ -2294,12 +2411,14 @@ serverRouter.get("/:id/members", async (req, res) => {
 /**
  * The GET /api/servers/:id/sidebar-order body for a member (the caller
  * checked membership); null when they have no member row. Also
- * GET /api/sync/changes' `sidebar_order` row.
+ * GET /api/sync/changes' `sidebar_order` row. Carries the person's places
+ * here (`desktopPlaces`, `places`, `placesVersion`, and the phone-and-tablet
+ * list's `mobilePlaces`, `mobilePlacesVersion`; railPlacesService.ts).
  */
 export async function loadSidebarOrderResponse(serverId: string, userId: string) {
   // The stored order and the ids it may reference are independent reads;
   // they run side by side.
-  const [sidebarOrder, allowedIds] = await Promise.all([tracePhase(
+  const [sidebarOrder, allowedIds, places] = await Promise.all([tracePhase(
     () => serverService.getSanitizedMemberSidebarOrder(serverId, userId, {
       traceQuery: createTraceDbQueryTracer("sidebar_order.loaded"),
     }),
@@ -2324,9 +2443,9 @@ export async function loadSidebarOrderResponse(serverId: string, userId: string)
     }),
   ), getAllowedSidebarIds(serverId, userId, {
     traceQuery: createTraceDbQueryTracer("sidebar_order.pinned_context_loaded"),
-  })]);
-  if (!sidebarOrder) return null;
-  return hydrateSidebarPinnedResponse(sidebarOrder, allowedIds);
+  }), loadMemberRailPlaces(serverId, userId)]);
+  if (!sidebarOrder || !places) return null;
+  return { ...hydrateSidebarPinnedResponse(sidebarOrder, allowedIds), ...places };
 }
 
 // Get current member's persisted sidebar order
@@ -2401,6 +2520,10 @@ serverRouter.patch("/:id/sidebar-order", async (req, res) => {
     const rawSectionPlacements = req.body?.sectionPlacements;
     const rawSectionsVersion = req.body?.sectionsVersion;
     const rawChannelSideLayout = req.body?.channelSideLayout;
+    const rawPlaces = req.body?.places;
+    const rawPlacesVersion = req.body?.placesVersion;
+    const rawMobilePlaces = req.body?.mobilePlaces;
+    const rawMobilePlacesVersion = req.body?.mobilePlacesVersion;
     const normalizedChannelOrder = rawChannelOrder === undefined ? undefined : normalizeOrderIds(rawChannelOrder);
     const normalizedAgentOrder = rawAgentOrder === undefined ? undefined : normalizeOrderIds(rawAgentOrder);
     const normalizedDmOrder = rawDmOrder === undefined ? undefined : normalizeOrderIds(rawDmOrder);
@@ -2442,17 +2565,42 @@ serverRouter.patch("/:id/sidebar-order", async (req, res) => {
       || (rawSectionsVersion !== undefined && (!Number.isInteger(rawSectionsVersion) || rawSectionsVersion < 0))
       || (rawChannelSideLayout !== undefined && rawChannelSideLayout !== null && !normalizedChannelSideLayout)
     ) {
-      refuse(res, 400, { code: "sidebar_order_invalid", error: "Invalid sidebar order, pinned, or custom section fields" });
+      refuse(res, 400, { code: "sidebar_order_invalid", error: "Raft couldn't read the new layout of your sidebar." });
       return;
     }
+
+    // The person's places (railPlacesService.ts): the whole list and the version it was read at.
+    const parsedPlaces = rawPlaces === undefined ? undefined : parseRailPlacesInput(rawPlaces);
+    if (parsedPlaces && !parsedPlaces.ok) {
+      const { code, error, key } = parsedPlaces.refusal;
+      refuse(res, 400, { code, error: key === undefined ? error : sentenceQuoting([key], `${error}: "${key}"`, error) });
+      return;
+    }
+    if (rawPlacesVersion !== undefined && (!Number.isInteger(rawPlacesVersion) || rawPlacesVersion < 0)) {
+      refuse(res, 400, { code: "rail_places_invalid", error: "Raft couldn't read which version of your sidebar this change was made on." });
+      return;
+    }
+    const placesKeys = parsedPlaces?.ok ? parsedPlaces.keys : undefined;
+    // The phone-and-tablet list, on its own version (railPlacesService.ts).
+    const parsedMobilePlaces = rawMobilePlaces === undefined ? undefined : parseMobileRailPlacesInput(rawMobilePlaces);
+    if (parsedMobilePlaces && !parsedMobilePlaces.ok) {
+      const { code, error, key } = parsedMobilePlaces.refusal;
+      refuse(res, 400, { code, error: key === undefined ? error : sentenceQuoting([key], `${error}: "${key}"`, error) });
+      return;
+    }
+    if (rawMobilePlacesVersion !== undefined && (!Number.isInteger(rawMobilePlacesVersion) || rawMobilePlacesVersion < 0)) {
+      refuse(res, 400, { code: "rail_places_invalid", error: "Raft couldn't read which version of your phone and tablet places this change was made on." });
+      return;
+    }
+    const mobilePlacesKeys = parsedMobilePlaces?.ok ? parsedMobilePlaces.keys : undefined;
 
     const hasLegacyPinnedFields = normalizedPinnedChannelIds !== undefined || normalizedPinnedAgentIds !== undefined || normalizedPinnedOrder !== undefined;
     if (normalizedPinned !== undefined && hasLegacyPinnedFields) {
-      refuse(res, 400, { code: "sidebar_order_pinned_conflict", error: "pinned cannot be combined with pinnedChannelIds, pinnedAgentIds, or pinnedOrder" });
+      refuse(res, 400, { code: "sidebar_order_pinned_conflict", error: "This request saves pinned items in both the new and the old way, so nothing was saved. Reload the page and try again." });
       return;
     }
 
-    if (normalizedChannelOrder === undefined && normalizedAgentOrder === undefined && normalizedDmOrder === undefined && normalizedChannelSortMode === undefined && normalizedJointChannelSortMode === undefined && normalizedDmSortMode === undefined && normalizedPinnedSortMode === undefined && normalizedPinnedChannelIds === undefined && normalizedPinnedAgentIds === undefined && normalizedPinnedOrder === undefined && normalizedPinned === undefined && normalizedHiddenDmIds === undefined && normalizedChannelPanelTabOrder === undefined && normalizedAgentPanelTabOrder === undefined && normalizedCustomSections === undefined && normalizedSectionOrder === undefined && normalizedSectionPlacements === undefined && normalizedChannelSideLayout === undefined) {
+    if (normalizedChannelOrder === undefined && normalizedAgentOrder === undefined && normalizedDmOrder === undefined && normalizedChannelSortMode === undefined && normalizedJointChannelSortMode === undefined && normalizedDmSortMode === undefined && normalizedPinnedSortMode === undefined && normalizedPinnedChannelIds === undefined && normalizedPinnedAgentIds === undefined && normalizedPinnedOrder === undefined && normalizedPinned === undefined && normalizedHiddenDmIds === undefined && normalizedChannelPanelTabOrder === undefined && normalizedAgentPanelTabOrder === undefined && normalizedCustomSections === undefined && normalizedSectionOrder === undefined && normalizedSectionPlacements === undefined && normalizedChannelSideLayout === undefined && placesKeys === undefined && mobilePlacesKeys === undefined) {
       refuse(res, 400, { code: "sidebar_order_empty", error: "At least one field is required" });
       return;
     }
@@ -2501,12 +2649,82 @@ serverRouter.patch("/:id/sidebar-order", async (req, res) => {
       const pinned = canonicalizePinnedRefs([...nextExpressiblePinned, ...preservedNewOnlyPinned], allowedIds);
       pinnedUpdate = { pinned, ...filteredLegacyInput };
     }
+    // The Apps either list may hold (railPlaceApps), read once for both.
+    let placeAppsRead: ReturnType<typeof railPlaceApps> | undefined;
+    const placeApps = () => (placeAppsRead ??= railPlaceApps(req.params.id, req.userId!));
+    let placesUpdate: { keys: RailPlaceKey[] | null; expectedVersion: number } | undefined;
+    if (placesKeys !== undefined) {
+      // Like sectionsVersion: a write that names no version can't be on the current one.
+      if (rawPlacesVersion === undefined) {
+        const currentPlaces = await loadMemberRailPlaces(req.params.id, req.userId!);
+        if (!currentPlaces) {
+          refuse(res, 404, MEMBER_NOT_FOUND_REFUSAL);
+          return;
+        }
+        sendRailPlacesVersionConflict(res, currentPlaces);
+        return;
+      }
+      const apps = await placeApps();
+      const unavailable = placesKeys === null ? null : firstUnavailableRailApp(placesKeys, apps);
+      if (unavailable) {
+        const error = "places has an App you can't open from here: it isn't installed and enabled on this server with a homepage, or you are a guest";
+        refuse(res, 400, { code: "rail_place_app_unavailable", error: sentenceQuoting([unavailable], `${error} ("${unavailable}")`, error) });
+        return;
+      }
+      // Chat and Activity left out (an older client's save) and stored Apps
+      // hidden only for now survive the save, merged against the list at the
+      // version this request names (railPlacesService.ts).
+      const keys = placesKeys === null ? null : await withKeptRailPlaces(req.params.id, req.userId!, placesKeys, apps, rawPlacesVersion);
+      if (keys === "stale") {
+        const latestPlaces = await loadMemberRailPlaces(req.params.id, req.userId!);
+        if (!latestPlaces) {
+          refuse(res, 404, MEMBER_NOT_FOUND_REFUSAL);
+          return;
+        }
+        sendRailPlacesVersionConflict(res, latestPlaces);
+        return;
+      }
+      placesUpdate = { keys, expectedVersion: rawPlacesVersion };
+    }
+    let mobilePlacesUpdate: { keys: RailMobilePlaceKey[] | null; expectedVersion: number } | undefined;
+    if (mobilePlacesKeys !== undefined) {
+      if (rawMobilePlacesVersion === undefined) {
+        const currentPlaces = await loadMemberRailPlaces(req.params.id, req.userId!);
+        if (!currentPlaces) {
+          refuse(res, 404, MEMBER_NOT_FOUND_REFUSAL);
+          return;
+        }
+        sendMobilePlacesVersionConflict(res, currentPlaces);
+        return;
+      }
+      const apps = await placeApps();
+      const unavailable = mobilePlacesKeys === null ? null : firstUnavailableRailApp(mobilePlacesKeys, apps);
+      if (unavailable) {
+        const error = "mobilePlaces has an App you can't open from here: it isn't installed and enabled on this server with a homepage, or you are a guest";
+        refuse(res, 400, { code: "rail_place_app_unavailable", error: sentenceQuoting([unavailable], `${error} ("${unavailable}")`, error) });
+        return;
+      }
+      // Stored Apps hidden only for now survive the save, merged against the
+      // list at the version this request names; a partial list stays partial.
+      const keys = mobilePlacesKeys === null ? null : await withKeptMobileRailPlaces(req.params.id, req.userId!, mobilePlacesKeys, apps, rawMobilePlacesVersion);
+      if (keys === "stale") {
+        const latestPlaces = await loadMemberRailPlaces(req.params.id, req.userId!);
+        if (!latestPlaces) {
+          refuse(res, 404, MEMBER_NOT_FOUND_REFUSAL);
+          return;
+        }
+        sendMobilePlacesVersionConflict(res, latestPlaces);
+        return;
+      }
+      mobilePlacesUpdate = { keys, expectedVersion: rawMobilePlacesVersion };
+    }
     const sectionUpdate = hasSectionUpdateFields
       ? canonicalizeSidebarSections(
           normalizedCustomSections ?? currentPinnedOrder!.customSections,
           normalizedSectionOrder ?? currentPinnedOrder!.sectionOrder,
           normalizedSectionPlacements ?? currentPinnedOrder!.sectionPlacements,
           allowedIds,
+          currentPinnedOrder!.sectionPlacements,
         )
       : undefined;
     const sidebarOrder = await serverService.updateMemberSidebarOrder(req.params.id, req.userId!, {
@@ -2529,8 +2747,19 @@ serverRouter.patch("/:id/sidebar-order", async (req, res) => {
       sectionPlacements: sectionUpdate?.sectionPlacements,
       sectionsVersion: hasSectionUpdateFields ? rawSectionsVersion : undefined,
       channelSideLayout: normalizedChannelSideLayout,
-    });
+    }, placesUpdate, mobilePlacesUpdate);
     if (!sidebarOrder) {
+      if (placesUpdate || mobilePlacesUpdate) {
+        const latestPlaces = await loadMemberRailPlaces(req.params.id, req.userId!);
+        if (latestPlaces && placesUpdate && latestPlaces.placesVersion !== placesUpdate.expectedVersion) {
+          sendRailPlacesVersionConflict(res, latestPlaces);
+          return;
+        }
+        if (latestPlaces && mobilePlacesUpdate && latestPlaces.mobilePlacesVersion !== mobilePlacesUpdate.expectedVersion) {
+          sendMobilePlacesVersionConflict(res, latestPlaces);
+          return;
+        }
+      }
       if (hasSectionUpdateFields) {
         const latestOrder = await serverService.getMemberSidebarOrder(req.params.id, req.userId!);
         if (latestOrder) {
@@ -2549,11 +2778,11 @@ serverRouter.patch("/:id/sidebar-order", async (req, res) => {
     // PATCH is authoritative to the Web store in the same way GET is. Re-read
     // through the sanitized projection so ids deleted since they were stored
     // cannot be reintroduced by a sparse update response.
-    const sanitizedSidebarOrder = await serverService.getSanitizedMemberSidebarOrder(
-      req.params.id,
-      req.userId!,
-    );
-    if (!sanitizedSidebarOrder) {
+    const [sanitizedSidebarOrder, places] = await Promise.all([
+      serverService.getSanitizedMemberSidebarOrder(req.params.id, req.userId!),
+      loadMemberRailPlaces(req.params.id, req.userId!),
+    ]);
+    if (!sanitizedSidebarOrder || !places) {
       refuse(res, 404, MEMBER_NOT_FOUND_REFUSAL);
       return;
     }
@@ -2561,7 +2790,9 @@ serverRouter.patch("/:id/sidebar-order", async (req, res) => {
     if (currentPinnedOrder && responseOrder.pinnedVersion !== currentPinnedOrder.pinnedVersion) {
       emitPinnedUpdated(req, responseOrder);
     }
-    res.json(responseOrder);
+    if (placesUpdate) emitRailPlacesUpdated(req, req.params.id, places);
+    if (mobilePlacesUpdate) emitMobilePlacesUpdated(req, req.params.id, places);
+    res.json({ ...responseOrder, ...places });
   } catch {
     res.status(500).json({ error: "Failed to update sidebar order" });
   }
@@ -2787,6 +3018,37 @@ async function checkMemberRemoval(
   return { ok: true, targetRole };
 }
 
+/**
+ * The remove route's opt-in to disconnect the member's Computers with the
+ * removal (their keys revoked, as revoke-computer-key does; agents stay bound
+ * and offline): `{ revokeComputers: true, computerIds: [...] }`, the ids the
+ * caller was shown (removal-impact `attachedComputers`). Undefined without
+ * it; invalid for any other shape.
+ */
+function parseRevokeComputersBody(body: unknown): readonly string[] | undefined | "invalid" {
+  if (!body || typeof body !== "object") return undefined;
+  const { revokeComputers, computerIds } = body as { revokeComputers?: unknown; computerIds?: unknown };
+  if (revokeComputers === undefined && computerIds === undefined) return undefined;
+  if (revokeComputers !== true || !Array.isArray(computerIds) || computerIds.length === 0 || computerIds.length > 200
+    || !computerIds.every((id): id is string => typeof id === "string" && UUID_PATTERN.test(id))) return "invalid";
+  return computerIds;
+}
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * 409 `member_has_computer`: the person leaving, or being removed, is still
+ * the Attached by of live Computers here; `computers` lists them, as the
+ * removal impact's `attachedComputers` does. Recorded as
+ * `member_removal.refused`.
+ */
+function refuseMemberHasComputer(res: Response, serverId: string, err: serverService.MemberHasComputerError): void {
+  addTraceEvent("member_removal.refused", { server_id: serverId, reason: err.code, computer_count: err.computers.length, by: err.by });
+  setRequestTraceErrorCode(res, err.code);
+  // refusal-ok: top-level computers lists the Computers in the way (the leave and remove dialogs read the same list from removal-impact); refuse() writes no top-level fields
+  res.status(409).json({ error: err.message, code: err.code, computers: err.computers });
+}
+
 // What removing this member (or, asked about oneself, leaving) takes offline:
 // the remove-member and leave dialogs say it beforehand. Anyone the remove
 // route would refuse gets that same refusal; a Guest asking about itself too
@@ -2820,17 +3082,29 @@ serverRouter.delete("/:id/members/:memberId", async (req, res) => {
       return;
     }
     const { targetRole } = check;
+    const revokeComputerIds = parseRevokeComputersBody(req.body);
+    if (revokeComputerIds === "invalid") {
+      refuse(res, 400, { code: "member_removal_revoke_computers_invalid", error: "Raft couldn't read which of this member's Computers to disconnect, so nobody was removed. Reload the page and try again." });
+      return;
+    }
 
     const guestChannelId = targetRole === "guest" ? await channelService.getGuestChannelId(req.params.id, req.params.memberId) : null;
-    const { archivedAssistantIds, detachedComputers } = await serverService.removeMember(req.params.id, req.params.memberId, {
+    const { archivedAssistantIds, releasedTaskIds, detachedComputers, disconnectedComputers } = await serverService.removeMember(req.params.id, req.params.memberId, {
       reason: "removed",
       actorUserId: req.userId!,
       actorRole: callerRole,
+      computerGuard: { by: "admin", ...(revokeComputerIds ? { revokeComputerIds } : {}) },
     });
     const io = req.app.get("io") as SocketServer | undefined;
     emitGuestChannelRelationChanged(io, guestChannelId);
     announceArchivedAssistants(io, req.app.get("agentOrchestrator") as AgentOrchestrator | undefined, req.params.id, req.params.memberId, archivedAssistantIds);
-    await announceComputersRevokedWithMembership(io, req.app.get("agentOrchestrator") as AgentOrchestrator | undefined, detachedComputers, req.params.memberId, "removed");
+    // Not awaited (one read per released task; never throws): the response does not wait on it.
+    void broadcastTasksUpdated(io, releasedTaskIds);
+    // Not awaited (notices and emails, one per Computer and per owner or admin; never throw): the response does not wait on them.
+    announceComputersRevokedWithMembershipAfterResponse(io, req.app.get("agentOrchestrator") as AgentOrchestrator | undefined, detachedComputers, req.params.memberId, "removed");
+    // Only the Computers this removal disconnected because the remover named them: every owner and admin hears which, and who removed whom.
+    announceComputersRevokedWithMembershipAfterResponse(io, req.app.get("agentOrchestrator") as AgentOrchestrator | undefined, disconnectedComputers, req.params.memberId, "removed",
+      { removedByUserId: req.userId! });
     io?.to(`server:${req.params.id}`).emit("server:member-removed", {
       serverId: req.params.id,
       userId: req.params.memberId,
@@ -2839,7 +3113,21 @@ serverRouter.delete("/:id/members/:memberId", async (req, res) => {
       serverId: req.params.id,
     });
     res.json({ ok: true });
-  } catch {
+  } catch (err) {
+    if (err instanceof serverService.MemberHasComputerError) {
+      refuseMemberHasComputer(res, req.params.id, err);
+      return;
+    }
+    // The remover's role, re-read under the locks, may no longer disconnect the named Computers: nothing changed.
+    if (err instanceof serverService.MemberRemovalComputerRevokeDeniedError) {
+      refuse(res, 403, { code: "insufficient_role", error: "Only a server owner or admin can disconnect a member's Computers, so nobody was removed." });
+      return;
+    }
+    // The remover's own membership ended before the locks.
+    if (err instanceof ServerMembershipRevokedError) {
+      refuse(res, 403, { code: err.code, error: err.message });
+      return;
+    }
     res.status(500).json({ error: "Failed to remove member" });
   }
 });
@@ -2870,7 +3158,7 @@ serverRouter.post("/:id/invites", async (req, res) => {
 
     const rawRole = req.body.role;
     if (rawRole !== undefined && rawRole !== "member" && rawRole !== "guest") {
-      refuse(res, 400, { code: "invite_role_invalid", error: "role must be one of: member, guest" });
+      refuse(res, 400, { code: "invite_role_invalid", error: "An invite is for a member or a guest. Choose one." });
       return;
     }
     if (rawRole === "guest") {
@@ -2952,11 +3240,11 @@ serverRouter.post("/:id/join-links", async (req, res) => {
     const parsedMaxUses = maxUses === undefined || maxUses === null || maxUses === "" ? null : Number(maxUses);
 
     if (parsedExpiresAt && Number.isNaN(parsedExpiresAt.getTime())) {
-      refuse(res, 400, { code: "join_link_expires_at_invalid", error: "expiresAt must be a valid date" });
+      refuse(res, 400, { code: "join_link_expires_at_invalid", error: "Choose a valid expiry date for the join link." });
       return;
     }
     if (parsedMaxUses != null && (!Number.isInteger(parsedMaxUses) || parsedMaxUses < 1)) {
-      refuse(res, 400, { code: "join_link_max_uses_invalid", error: "maxUses must be a positive integer" });
+      refuse(res, 400, { code: "join_link_max_uses_invalid", error: "A join link's number of uses must be a whole number of 1 or more." });
       return;
     }
 
@@ -3152,8 +3440,10 @@ export async function buildMachineList(input: {
   agentOrchestrator: AgentOrchestrator;
   app: { get(name: string): unknown };
   machineIds?: readonly string[];
+  /** Caller's role on `serverId` when the route already checked it (avoids re-reading `server_members`). */
+  callerRole?: ServerRole | null;
 }) {
-  const { serverId, userId, agentOrchestrator, app, machineIds } = input;
+  const { serverId, userId, agentOrchestrator, app, machineIds, callerRole } = input;
   const allMachines = await tracePhase(
     () => machineService.listMachines(serverId, {
       traceQuery: createTraceDbQueryTracer("machines.loaded"),
@@ -3169,10 +3459,23 @@ export async function buildMachineList(input: {
   // still follow the whole list's order.
   const onlyIds = machineIds ? new Set(machineIds) : null;
   const machines = onlyIds ? allMachines.filter((m) => onlyIds.has(m.id)) : allMachines;
-  const [computerLinkedMachineAttachers, computerLinkedMachineCreators, computerOwners] = await Promise.all([
+  const viewerRolePromise = callerRole !== undefined
+    ? Promise.resolve(callerRole)
+    : getActorServerRoleInServer(serverId, "user", userId);
+  const [computerLinkedMachineAttachers, computerLinkedMachineCreators, computerOwners, revocations, viewerRole] = await Promise.all([
     getComputerLinkedMachineAttachers(serverId),
     getComputerLinkedMachineCreators(serverId),
     getComputerOwners(serverId),
+    // #603: why each machine with no live Computer had its last one revoked,
+    // named as this viewer may see. Additive: a failure leaves it out.
+    viewerRolePromise
+      .then((viewerRole) => loadMachineRevocations({ serverId, machineIds: machines.map((m) => m.id), viewerRole }))
+      .catch((error: unknown) => {
+        addTraceEvent("machines.revocations.failed", { error_class: errorClassOf(error) });
+        return new Map<string, ComputerRevocation>();
+      }),
+    // Worker v1 step 2: who may change which runtimes Workers may use (decideWorkerRuntimesChange). A failure reads as no one.
+    viewerRolePromise.catch(() => null),
   ]);
   const agentCountsByMachine = await machineService.countActiveAgentsByMachine(serverId, { userId }, {
     traceQuery: createTraceDbQueryTracer("machines.agent_counts.loaded"),
@@ -3181,6 +3484,7 @@ export async function buildMachineList(input: {
   // (viewMachines); null while computer_host_identity_v0 is off, and then
   // the field is left out entirely.
   const sameMachineGroups = await sameMachineGroupsForServer(serverId, allMachines.map((m) => m.id)).catch(() => null);
+  const refusedNowMs = currentDate().getTime();
   const enriched = await tracePhase(
     () => Promise.all(
       machines.map(async (m) => {
@@ -3199,7 +3503,18 @@ export async function buildMachineList(input: {
           controlledByCurrentUser: controllerUserIdFromAttachers(computerLinkedMachineAttachers, m) === userId,
           // Computer owner v1: who Raft records as its owner; null = Public.
           owner: computerOwners.get(m.id) ?? null,
+          // Worker v1 step 2 (computerSettingsService): the runtimes turned on for Workers here, whether
+          // this viewer may change them (the route's own decision, server-computed), and who can:
+          // `owner_or_admin` on an owned Computer (its `owner`, or an owner or admin), `any_member` on a Public one.
+          workerRuntimesTurnedOn: readComputerSettings(m.computerSettings).workerRuntimes ?? [],
+          canChangeWorkerRuntimes: decideWorkerRuntimesChange({ actorType: "user", actorUserId: userId, actorRole: viewerRole, ownerUserId: computerOwners.get(m.id)?.id ?? null }) === "allowed",
+          workerRuntimesChangeBy: computerOwners.has(m.id) ? "owner_or_admin" as const : "any_member" as const,
+          // #603: set only for a machine whose Computers are all revoked.
+          revocation: revocations.get(m.id) ?? null,
           ...(sameMachineGroups ? { sameMachineGroup: sameMachineGroups.get(m.id) ?? null } : {}),
+          // The reinstall notice's version for an offline machine refused at
+          // ready recently (computerVersion stays null offline). Additive.
+          refusedComputerVersion: refusedComputerVersionOf(readModel.status, m, refusedNowMs) satisfies MachineListRefusalFields["refusedComputerVersion"],
         };
       }),
     ),
@@ -3222,62 +3537,92 @@ export async function buildMachineList(input: {
     }),
   );
   // Hold flags are read once per server and platform for the whole list.
-  const evaluatePolicy = computerBroadcastPolicyEvaluator(app, createBatchBroadcastPolicyEvaluator());
-  let policyNow: Date | null = null;
-  const latestUpgradeRequests = await listLatestComputerUpgradeRequests(
-    enriched.filter((machine) => machine.isComputer).map((machine) => machine.id),
+  // The Hands release may come from the list-only last-good cache (display
+  // only: sending an upgrade always reads Hands fresh).
+  const evaluatePolicy = computerBroadcastPolicyEvaluator(
+    app,
+    createBatchBroadcastPolicyEvaluator({ releaseCache: machineListReleaseCache }),
   );
-  // Version floor: one policy read for the list; null on every machine when no floor is configured.
-  const versionFloorNowMs = currentDate().getTime();
-  const versionFloorPolicy = await computerVersionFloor.policy(versionFloorNowMs, serverId).catch(() => null);
-  const machinesWithComputerUpgradeState = await Promise.all(enriched.map(async (machine) => {
-    const {
-      computerVersionObservedAt,
-      computerVersionProvenance,
-      // Policy input only (Raft Desktop's bundled Computer is not web-upgraded);
-      // the response carries the decision's reason instead.
-      installKind,
-      ...publicMachineFields
-    } = machine;
-    const publicMachine = {
-      ...publicMachineFields,
-      versionGate: evaluateComputerVersionGate(machine.computerVersion, versionFloorPolicy, versionFloorNowMs),
-    };
-    if (!machine.isComputer) {
+  const policyDecisions: ComputerBroadcastPolicyDecision[] = [];
+  let policyNow: Date | null = null;
+  const machinesWithComputerUpgradeState = await tracePhase(async () => {
+    const versionFloorNowMs = currentDate().getTime();
+    const [latestUpgradeRequests, versionFloorPolicy] = await Promise.all([
+      listLatestComputerUpgradeRequests(
+        enriched.filter((machine) => machine.isComputer).map((machine) => machine.id),
+      ),
+      // Version floor: one policy read for the list (the built-in floor applies with no env configured).
+      computerVersionFloor.policy(versionFloorNowMs, serverId).catch(() => null),
+    ]);
+    return Promise.all(enriched.map(async (machine) => {
+      const {
+        computerVersionObservedAt,
+        computerVersionProvenance,
+        // Policy input only (Raft Desktop's bundled Computer is not web-upgraded);
+        // the response carries the decision's reason instead.
+        installKind,
+        ...publicMachineFields
+      } = machine;
+      const publicMachine = {
+        ...publicMachineFields,
+        versionGate: evaluateComputerVersionGate(machine.computerVersion, versionFloorPolicy, versionFloorNowMs),
+      };
+      if (!machine.isComputer) {
+        return {
+          ...publicMachine,
+          computerUpgradeAvailable: null,
+          computerBroadcastPolicy: null,
+          remoteUpgradeSupported: null,
+        };
+      }
+      policyNow ??= new Date(agentOrchestrator.getCurrentTimeMs());
+      const decision = await evaluatePolicy({
+        source: {
+          version: machine.computerVersion,
+          observedAt: computerVersionObservedAt,
+          provenance: computerVersionProvenance,
+        },
+        platform: normalizeComputerPlatform(machine.os),
+        now: policyNow,
+        serverId: serverId,
+        serviceUnreachable: reportsServiceUnreachable(agentOrchestrator, machine.id),
+        installKind: isDaemonInstallKind(installKind) ? installKind : null,
+      });
+      policyDecisions.push(decision);
+      const upgradeRequestRow = latestUpgradeRequests.get(machine.id);
       return {
         ...publicMachine,
-        computerUpgradeAvailable: null,
-        computerBroadcastPolicy: null,
-        remoteUpgradeSupported: null,
+        computerUpgradeAvailable: decision.eligibility === "eligible",
+        computerBroadcastPolicy: projectComputerBroadcastPolicyDecision(decision),
+        // Advisory (#proj-raft-computer task #34): the web recommends the
+        // install command next to Upgrade; it does not change eligibility.
+        installerRepairHint: await readInstallerRepairHint(agentOrchestrator, machine.id),
+        // The web hides Upgrade for an explicit refusal (null: as before).
+        upgradeScope: await readUpgradeScope(agentOrchestrator, machine.id),
+        upgradeRequest: upgradeRequestRow ? projectComputerUpgradeRequest(upgradeRequestRow, await agentOrchestrator.getComputerUpgradeDrain(machine.id)) : null,
+        remoteUpgradeSupported: isRemoteUpgradeSupported(machine.computerVersion),
       };
-    }
-    policyNow ??= new Date(agentOrchestrator.getCurrentTimeMs());
-    const decision = await evaluatePolicy({
-      source: {
-        version: machine.computerVersion,
-        observedAt: computerVersionObservedAt,
-        provenance: computerVersionProvenance,
-      },
-      platform: normalizeComputerPlatform(machine.os),
-      now: policyNow,
-      serverId: serverId,
-      serviceUnreachable: reportsServiceUnreachable(agentOrchestrator, machine.id),
-      installKind: isDaemonInstallKind(installKind) ? installKind : null,
-    });
-    const upgradeRequestRow = latestUpgradeRequests.get(machine.id);
+    }));
+  }, (_durationMs, result) => {
+    const countOf = (predicate: (decision: ComputerBroadcastPolicyDecision) => boolean) =>
+      policyDecisions.filter(predicate).length;
     return {
-      ...publicMachine,
-      computerUpgradeAvailable: decision.eligibility === "eligible",
-      computerBroadcastPolicy: projectComputerBroadcastPolicyDecision(decision),
-      // Advisory (#proj-raft-computer task #34): the web recommends the
-      // install command next to Upgrade; it does not change eligibility.
-      installerRepairHint: await readInstallerRepairHint(agentOrchestrator, machine.id),
-      // The web hides Upgrade for an explicit refusal (null: as before).
-      upgradeScope: await readUpgradeScope(agentOrchestrator, machine.id),
-      upgradeRequest: upgradeRequestRow ? projectComputerUpgradeRequest(upgradeRequestRow, agentOrchestrator.getComputerUpgradeDrain(machine.id)) : null,
-      remoteUpgradeSupported: isRemoteUpgradeSupported(machine.computerVersion),
+      // Duration covers upgrade requests, version floor, and each Computer's
+      // upgrade state, of which the Hands release read (up to its fetch
+      // deadline) is the slow part.
+      name: "machines.upgrade_policy.evaluated",
+      attrs: {
+        machines_count: result.length,
+        evaluated_count: policyDecisions.length,
+        eligible_count: countOf((d) => d.reasonCode === "eligible"),
+        hands_unavailable_count: countOf((d) => d.reasonCode === "hands_unavailable"),
+        hands_response_invalid_count: countOf((d) => d.reasonCode === "hands_response_invalid"),
+        release_fetched_count: countOf((d) => d.handsReleaseSource === "fetched"),
+        release_list_cache_count: countOf((d) => d.handsReleaseSource === "list_cache"),
+        release_list_cache_stale_count: countOf((d) => d.handsReleaseSource === "list_cache_stale"),
+      },
     };
-  }));
+  });
   // #proj-raft-computer:#68: each Computer's readiness and its runtimes,
   // trimmed for this viewer (its owners and server admins see the reasons).
   // Readiness is additive: a failure here leaves the list as it was, never a 500.
@@ -3285,39 +3630,86 @@ export async function buildMachineList(input: {
     readiness?: ReturnType<typeof computerReadinessForViewer>;
     attention?: ReturnType<typeof computerAttentionForViewer>;
   };
-  let machinesWithReadiness: MachineWithReadiness[] = machinesWithComputerUpgradeState;
-  try {
-    const readinessInputs = await loadComputerReadinessInputs(
-      machinesWithComputerUpgradeState.map((machine) => machine.id),
-      agentOrchestrator,
-      new Set(machinesWithComputerUpgradeState.filter((machine) => machine.versionGate?.enforced === true).map((machine) => machine.id)),
-    );
-    const viewerRole = readinessInputs.size > 0 ? await getActorServerRoleInServer(serverId, "user", userId).catch(() => null) : null;
-    const readinessViewer = readinessViewerForRole(userId, viewerRole);
-    const readinessNowMs = agentOrchestrator.getCurrentTimeMs();
-    // "Needs attention" per Computer (composeReadinessAttention): what a person
-    // must act on, each with who fixes it by name. A failure leaves it out.
-    const readinessAgents = readinessInputs.size > 0
-      ? await loadReadinessAgentsByMachine([...readinessInputs.keys()], { userId }).catch(() => null)
-      : null;
-    const readinessOwnerNames = readinessAgents
-      ? await loadMemberDisplayNames(serverId, [...readinessAgents.values()].flat().map(readinessAgentOwnerUserId)).catch(() => new Map<string, string>())
-      : new Map<string, string>();
-    machinesWithReadiness = machinesWithComputerUpgradeState.map((machine) => {
-      const inputs = readinessInputs.get(machine.id);
-      if (!inputs) return machine;
-      const update = machine.versionGate ? "required" as const : machine.computerUpgradeAvailable === true ? "available" as const : null;
-      return {
-        ...machine,
-        readiness: computerReadinessForViewer(machine.runtimes, inputs, readinessViewer, readinessNowMs),
-        ...(readinessAgents
-          ? { attention: computerAttentionForViewer(inputs, readinessAgents.get(machine.id) ?? ([] as ReadinessOwnedAgent[]), update, readinessViewer, readinessNowMs, readinessOwnerNames) }
-          : {}),
-      };
-    });
-  } catch (error) {
-    console.warn("[Slock] machine list readiness skipped:", error instanceof Error ? error.message : String(error));
-  }
+  const readinessResult = await tracePhase(
+    async (): Promise<{
+      machines: MachineWithReadiness[];
+      readinessCount: number;
+      attentionLoaded: boolean;
+      skipped: boolean;
+      errorClass?: string;
+    }> => {
+      try {
+        const readinessInputs = await loadComputerReadinessInputs(
+          machinesWithComputerUpgradeState.map((machine) => machine.id),
+          agentOrchestrator,
+          new Set(machinesWithComputerUpgradeState.filter((machine) => machine.versionGate?.enforced === true).map((machine) => machine.id)),
+        );
+        const readinessViewer = readinessViewerForRole(userId, viewerRole);
+        const readinessNowMs = agentOrchestrator.getCurrentTimeMs();
+        // "Needs attention" per Computer (composeReadinessAttention): what a person
+        // must act on, each with who fixes it by name. A failure leaves it out.
+        const readinessAgents = readinessInputs.size > 0
+          ? await loadReadinessAgentsByMachine([...readinessInputs.keys()], { userId }).catch(() => null)
+          : null;
+        const readinessOwnerNames = readinessAgents
+          ? await loadMemberDisplayNames(serverId, [...readinessAgents.values()].flat().map(readinessAgentOwnerUserId)).catch(() => new Map<string, string>())
+          : new Map<string, string>();
+        // #proj-runtime:#121 (Tenny #4): an agent with a live warm session stays advisory
+        // (not counted as blocked attention) until the session stops. Only probe activity
+        // for agents on closed-catalog runtimes so other machines pay zero extra reads.
+        const liveClosedCatalogAgentIds = new Set<string>();
+        if (readinessAgents) {
+          const closedCatalogIds = [...readinessAgents.values()].flat()
+            .filter((agent) => runtimeHasClosedModelCatalog(agent.runtime))
+            .map((agent) => agent.id);
+          if (closedCatalogIds.length > 0) {
+            await mapWithConcurrency(closedCatalogIds, 8, async (id) => {
+              const resolved = await agentOrchestrator.getActivity(id).catch(() => null);
+              if (resolved && isLiveSessionActivity(resolved.activity)) liveClosedCatalogAgentIds.add(id);
+            });
+          }
+        }
+        const machinesWithReadiness: MachineWithReadiness[] = machinesWithComputerUpgradeState.map((machine) => {
+          const inputs = readinessInputs.get(machine.id);
+          if (!inputs) return machine;
+          const update = machine.versionGate ? "required" as const : machine.computerUpgradeAvailable === true ? "available" as const : null;
+          return {
+            ...machine,
+            readiness: computerReadinessForViewer(machine.runtimes, inputs, readinessViewer, readinessNowMs),
+            ...(readinessAgents
+              ? { attention: computerAttentionForViewer(inputs, readinessAgents.get(machine.id) ?? ([] as ReadinessOwnedAgent[]), update, readinessViewer, readinessNowMs, readinessOwnerNames, liveClosedCatalogAgentIds) }
+              : {}),
+          };
+        });
+        return {
+          machines: machinesWithReadiness,
+          readinessCount: readinessInputs.size,
+          attentionLoaded: readinessAgents !== null,
+          skipped: false,
+        };
+      } catch (error) {
+        console.warn("[Slock] machine list readiness skipped:", error instanceof Error ? error.message : String(error));
+        return {
+          machines: machinesWithComputerUpgradeState,
+          readinessCount: 0,
+          attentionLoaded: false,
+          skipped: true,
+          errorClass: errorClassOf(error),
+        };
+      }
+    },
+    (_durationMs, result) => ({
+      name: "machines.readiness.loaded",
+      attrs: {
+        machines_count: result.machines.length,
+        readiness_count: result.readinessCount,
+        attention_loaded: result.attentionLoaded,
+        skipped: result.skipped,
+        ...(result.errorClass ? { error_class: result.errorClass } : {}),
+      },
+    }),
+  );
+  const machinesWithReadiness = readinessResult.machines;
   const responseReady = {
     machines_count: machinesWithComputerUpgradeState.length,
     online_machines_count: machinesWithComputerUpgradeState.filter((machine) => machine.status === "online").length,
@@ -3359,7 +3751,7 @@ serverRouter.get("/:id/machines", async (req, res) => {
       return;
     }
     if (!actorRoleHasServerCapability(callerRole, "viewMachines")) {
-      refuse(res, 403, { code: "insufficient_role", error: "The `viewMachines` capability is required to list machines" });
+      refuse(res, 403, { code: "insufficient_role", error: "Your role on this server can't see its Computers. Ask a server owner or admin to change your role." });
       return;
     }
     const { body, responseReady } = await buildMachineList({
@@ -3367,6 +3759,7 @@ serverRouter.get("/:id/machines", async (req, res) => {
       userId: req.userId!,
       agentOrchestrator: req.app.get("agentOrchestrator") as AgentOrchestrator,
       app: req.app,
+      callerRole,
     });
     addTraceEvent("response.ready", responseReady);
     res.json(body);
@@ -3384,7 +3777,7 @@ serverRouter.post("/:id/machines", async (req, res) => {
       return;
     }
     if (!actorRoleHasServerCapability(callerRole, "registerMachines")) {
-      refuse(res, 403, { code: "insufficient_role", error: "The `registerMachines` capability is required to register machines" });
+      refuse(res, 403, { code: "insufficient_role", error: "Only a server owner or admin can add a Computer to this server." });
       return;
     }
     const { name } = req.body;
@@ -3418,7 +3811,7 @@ serverRouter.post("/:id/machines", async (req, res) => {
       return;
     }
     if (err instanceof FencedAuthorizationDeniedError) {
-      refuse(res, 403, { code: "insufficient_role", error: "The `registerMachines` capability is required to register machines" });
+      refuse(res, 403, { code: "insufficient_role", error: "Only a server owner or admin can add a Computer to this server." });
       return;
     }
     if (err instanceof DeviceSessionRevokedError) {
@@ -3449,7 +3842,7 @@ serverRouter.patch("/:id/machines/:machineId", async (req, res) => {
       return;
     }
     if (!await canManageComputer(getDb(), { userId: req.userId!, role: callerRole }, req.params.id, machine, "edit")) {
-      refuse(res, 403, { code: "insufficient_role", error: "The `editMachines` capability or machine creator authority is required to edit machines" });
+      refuse(res, 403, { code: "insufficient_role", error: "Only the person who attached this Computer, or a server owner or admin, can change it." });
       return;
     }
     const { name, description } = req.body ?? {};
@@ -3507,7 +3900,7 @@ serverRouter.patch("/:id/machines/:machineId", async (req, res) => {
       if (error.reason === "not_found") {
         refuse(res, 404, MACHINE_NOT_IN_SERVER_REFUSAL);
       } else {
-        refuse(res, 403, { code: "insufficient_role", error: "The `editMachines` capability or machine creator authority is required to edit machines" });
+        refuse(res, 403, { code: "insufficient_role", error: "Only the person who attached this Computer, or a server owner or admin, can change it." });
       }
       return;
     }
@@ -3529,7 +3922,7 @@ serverRouter.delete("/:id/machines/:machineId", async (req, res) => {
       return;
     }
     if (!await canManageComputer(getDb(), { userId: req.userId!, role: callerRole }, req.params.id, machine, "remove")) {
-      refuse(res, 403, { code: "insufficient_role", error: "The `removeMachines` capability or machine creator authority is required to remove machines" });
+      refuse(res, 403, { code: "insufficient_role", error: "Only the person who attached this Computer, or a server owner or admin, can remove it." });
       return;
     }
     const linkedComputerIds = await getComputerLinkedMachineIds(req.params.id);
@@ -3593,7 +3986,7 @@ serverRouter.delete("/:id/machines/:machineId", async (req, res) => {
       if (err.reason === "not_found") {
         refuse(res, 404, MACHINE_NOT_IN_SERVER_REFUSAL);
       } else {
-        refuse(res, 403, { code: "insufficient_role", error: "The `removeMachines` capability or machine creator authority is required to remove machines" });
+        refuse(res, 403, { code: "insufficient_role", error: "Only the person who attached this Computer, or a server owner or admin, can remove it." });
       }
       return;
     }
@@ -3669,18 +4062,18 @@ serverRouter.post("/:id/machines/:machineId/revoke-computer-key", async (req, re
       return;
     }
     if (!await canManageComputer(getDb(), { userId: req.userId!, role: callerRole }, req.params.id, machine, "remove")) {
-      refuse(res, 403, { code: "insufficient_role", error: "The `removeMachines` capability or machine creator authority is required to revoke a Computer's key" });
+      refuse(res, 403, { code: "insufficient_role", error: "Only the person who attached this Computer, or a server owner or admin, can revoke its key." });
       return;
     }
     const body = req.body && typeof req.body === "object" ? req.body as { forceAgentIds?: unknown; delete?: unknown } : {};
     const rawForce = body.forceAgentIds;
     const forceAgentIds = rawForce === undefined ? [] : parseAgentIdList(rawForce);
     if (!forceAgentIds) {
-      refuse(res, 400, { code: "invalid_force_agent_ids", error: "forceAgentIds must be a list of at most 200 agent ids." });
+      refuse(res, 400, { code: "invalid_force_agent_ids", error: "Raft couldn't read which agents to take off this Computer (at most 200). Reload the page and try again." });
       return;
     }
     if (body.delete !== undefined && typeof body.delete !== "boolean") {
-      refuse(res, 400, { code: "invalid_input", error: "The delete field must be true or false." });
+      refuse(res, 400, { code: "invalid_input", error: "Raft couldn't read whether to remove this Computer as well. Reload the page and try again." });
       return;
     }
     const alsoDelete = body.delete === true;
@@ -3833,7 +4226,7 @@ serverRouter.post("/:id/machines/:machineId/revoke-computer-key", async (req, re
       if (err.reason === "not_found") {
         refuse(res, 404, MACHINE_NOT_IN_SERVER_REFUSAL);
       } else {
-        refuse(res, 403, { code: "insufficient_role", error: "The `removeMachines` capability or machine creator authority is required to revoke a Computer's key" });
+        refuse(res, 403, { code: "insufficient_role", error: "Only the person who attached this Computer, or a server owner or admin, can revoke its key." });
       }
       return;
     }
@@ -3867,12 +4260,12 @@ serverRouter.post("/:id/machines/:machineId/notify-agent-owners", async (req, re
       return;
     }
     if (!await canManageComputer(getDb(), { userId: req.userId!, role: callerRole }, req.params.id, machine, "remove")) {
-      refuse(res, 403, { code: "insufficient_role", error: "The `removeMachines` capability or machine creator authority is required to ask about this Computer's agents" });
+      refuse(res, 403, { code: "insufficient_role", error: "Only the person who attached this Computer, or a server owner or admin, can ask about the agents on it." });
       return;
     }
     const agentIds = parseNotifyAgentOwnersBody(req.body);
     if (!agentIds) {
-      refuse(res, 400, { code: "invalid_agent_ids", error: "agentIds must be a list of 1 to 200 agent ids." });
+      refuse(res, 400, { code: "invalid_agent_ids", error: "Raft couldn't read which agents this asks about (1 to 200). Reload the page and try again." });
       return;
     }
     const io = req.app.get("io") as SocketServer | undefined;
@@ -3905,6 +4298,24 @@ class ComputerKeyRotationUnsupportedError extends Error {
   }
 }
 
+/**
+ * Any Computer row for the machine, revoked ones included: rotate-key never gives a Computer's machine a
+ * fresh sk_machine_* key (it would mint runner credentials under the same issued_by_machine_id as the
+ * revoked key, and a Computer authenticates with its own key anyway). Asked once before the role check
+ * and again under the fence's lock.
+ */
+async function machineHasAnyComputer(executor: DatabaseExecutor, machineId: string): Promise<boolean> {
+  const [row] = await executor.select({ id: computersTable.id }).from(computersTable).where(eq(computersTable.machineId, machineId)).limit(1);
+  return Boolean(row);
+}
+
+function refuseComputerKeyRotation(res: Response): void {
+  refuse(res, 409, {
+    code: "computer_key_rotation_unsupported",
+    error: "This is a Computer: rotating the machine key does not affect it. To cut it off, remove the machine.",
+  });
+}
+
 serverRouter.post("/:id/machines/:machineId/rotate-key", async (req, res) => {
   try {
     const callerRole = await getActorServerRoleInServer(req.params.id, "user", req.userId!);
@@ -3917,8 +4328,15 @@ serverRouter.post("/:id/machines/:machineId/rotate-key", async (req, res) => {
       refuse(res, 404, MACHINE_NOT_IN_SERVER_REFUSAL);
       return;
     }
+    // A Computer's key is never rotated here, for anyone (the fenced check below): say so first to whoever
+    // can already see the server's Computers (viewMachines), so no one is told an owner or admin could.
+    // Before step-up on purpose: no second factor is asked for an action that is always refused.
+    if (actorRoleHasServerCapability(callerRole, "viewMachines") && await machineHasAnyComputer(getDb(), machine.id)) {
+      refuseComputerKeyRotation(res);
+      return;
+    }
     if (!await canManageComputer(getDb(), { userId: req.userId!, role: callerRole }, req.params.id, machine, "rotateKey")) {
-      refuse(res, 403, { code: "insufficient_role", error: "The `rotateMachineKeys` capability or machine creator authority is required to rotate machine keys" });
+      refuse(res, 403, { code: "insufficient_role", error: "Only a server owner or admin can replace this Computer's key." });
       return;
     }
     // Task #91: rotate under the caller's membership share lock (member row first, machine row second). The new key is
@@ -3949,12 +4367,7 @@ serverRouter.post("/:id/machines/:machineId/rotate-key", async (req, res) => {
       // must not get a fresh sk_machine_* key, which would mint runner
       // credentials under the same issued_by_machine_id as the revoked key
       // (and blur what a per-Computer revoke reaches).
-      const [anyComputer] = await tx
-        .select({ id: computersTable.id })
-        .from(computersTable)
-        .where(eq(computersTable.machineId, lockedMachine.id))
-        .limit(1);
-      if (anyComputer) throw new ComputerKeyRotationUnsupportedError();
+      if (await machineHasAnyComputer(tx, lockedMachine.id)) throw new ComputerKeyRotationUnsupportedError();
       const rotatedKey = await machineService.regenerateApiKey(req.params.machineId, { executor: tx, webSessionFamilyId });
       // Never the key: the event names the machine only.
       await recordIntegrationAuditEvent({
@@ -3982,10 +4395,7 @@ serverRouter.post("/:id/machines/:machineId/rotate-key", async (req, res) => {
       return;
     }
     if (error instanceof ComputerKeyRotationUnsupportedError) {
-      refuse(res, 409, {
-        code: "computer_key_rotation_unsupported",
-        error: "This is a Computer: rotating the machine key does not affect it. To cut it off, remove the machine.",
-      });
+      refuseComputerKeyRotation(res);
       return;
     }
     if (error instanceof ServerMembershipRevokedError) {
@@ -3996,7 +4406,7 @@ serverRouter.post("/:id/machines/:machineId/rotate-key", async (req, res) => {
       if (error.reason === "not_found") {
         refuse(res, 404, MACHINE_NOT_IN_SERVER_REFUSAL);
       } else {
-        refuse(res, 403, { code: "insufficient_role", error: "The `rotateMachineKeys` capability or machine creator authority is required to rotate machine keys" });
+        refuse(res, 403, { code: "insufficient_role", error: "Only a server owner or admin can replace this Computer's key." });
       }
       return;
     }
@@ -4041,7 +4451,7 @@ serverRouter.post("/:id/machines/:machineId/computer/:action", async (req, res) 
     ) {
       refuse(res, 400, {
         code: "invalid_target_version",
-        error: "A valid targetVersion is required only for upgrade",
+        error: "Raft couldn't read the version to install. Only an upgrade takes a version; a restart doesn't.",
       });
       return;
     }
@@ -4079,7 +4489,7 @@ serverRouter.post("/:id/machines/:machineId/computer/:action", async (req, res) 
         server_id: req.params.id,
         machine_id: req.params.machineId,
       });
-      refuse(res, 403, { code: "insufficient_role", error: "The `controlComputers` capability, or being the person this Computer is attached by, is required to control Computers" });
+      refuse(res, 403, { code: "insufficient_role", error: "Only the person who attached this Computer, or a server owner or admin, can restart or upgrade it." });
       return;
     }
     if (!await isManagedComputerMachine(req.params.id, machine.id)) {
@@ -4140,9 +4550,9 @@ serverRouter.post("/:id/machines/:machineId/computer/:action", async (req, res) 
         return;
       }
       const sourceFact = await readComputerSourceFact(agentOrchestrator, machine.id);
-      // Older Computers are not driven from the web (the button is greyed and
-      // the panel shows the local upgrade hint); refuse here too so the state
-      // cannot be bypassed by a direct request.
+      // A Computer below the built-in floor is not driven from the web (it is
+      // refused at connect; its page gives the install command to re-run);
+      // refuse here too so the state cannot be bypassed by a direct request.
       if (isRemoteUpgradeSupported(sourceFact?.version) !== true) {
         addTraceEvent("computer.control.rejected", {
           action,
@@ -4153,7 +4563,7 @@ serverRouter.post("/:id/machines/:machineId/computer/:action", async (req, res) 
         });
         refuse(res, 409, {
           code: "computer_remote_upgrade_unsupported",
-          error: "This Computer version cannot be upgraded from the web. Upgrade it once on the machine itself.",
+          error: "This Computer version cannot be upgraded from the web. Re-run the install command from its Computer page on the machine itself: it stays the same Computer, with its agents.",
         });
         return;
       }
@@ -4371,7 +4781,7 @@ serverRouter.post("/:id/machines/:machineId/computer/:action", async (req, res) 
       if (error.reason === "not_found") {
         refuse(res, 404, MACHINE_NOT_IN_SERVER_REFUSAL);
       } else {
-        refuse(res, 403, { code: "insufficient_role", error: "The `controlComputers` capability, or being the person this Computer is attached by, is required to control Computers" });
+        refuse(res, 403, { code: "insufficient_role", error: "Only the person who attached this Computer, or a server owner or admin, can restart or upgrade it." });
       }
       return;
     }
@@ -4396,17 +4806,17 @@ serverRouter.post("/:id/machines/:machineId/computer-lifecycle-operations", asyn
     return;
   }
   if (typeof operationId !== "string" || !UUID_RE.test(operationId)) {
-    refuse(res, 400, { code: "invalid_operation_id", error: "A valid operationId is required" });
+    refuse(res, 400, { code: "invalid_operation_id", error: "Raft couldn't tell which operation this request belongs to." });
     return;
   }
   if (typeof parentOperationId !== "string" || !UUID_RE.test(parentOperationId)) {
-    refuse(res, 400, { code: "invalid_parent_operation_id", error: "A valid parentOperationId is required" });
+    refuse(res, 400, { code: "invalid_parent_operation_id", error: "Raft couldn't tell which operation this request belongs to." });
     return;
   }
   if ((action === "upgrade" && targetVersion !== undefined && (typeof targetVersion !== "string"
     || !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(targetVersion)))
     || (action !== "upgrade" && targetVersion !== undefined)) {
-    refuse(res, 400, { code: "invalid_target_version", error: "A valid targetVersion is required only for upgrade" });
+    refuse(res, 400, { code: "invalid_target_version", error: "Only an upgrade takes a version to install, and it must be one Raft can read." });
     return;
   }
   if (completionMode !== undefined && (action !== "upgrade" || completionMode !== "legacy_k_promoted")) {
@@ -4424,7 +4834,7 @@ serverRouter.post("/:id/machines/:machineId/computer-lifecycle-operations", asyn
     return;
   }
   if (!await canManageComputer(getDb(), { userId: req.userId!, role: callerRole }, req.params.id, machine, "control")) {
-    refuse(res, 403, { code: "insufficient_role", error: "The `controlComputers` capability, or being the person this Computer is attached by, is required to control Computers" });
+    refuse(res, 403, { code: "insufficient_role", error: "Only the person who attached this Computer, or a server owner or admin, can start, stop, restart or upgrade it." });
     return;
   }
   const orchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
@@ -4560,7 +4970,7 @@ serverRouter.post("/:id/machines/:machineId/computer-lifecycle-operations", asyn
       if (error.reason === "not_found") {
         refuse(res, 404, MACHINE_NOT_IN_SERVER_REFUSAL);
       } else {
-        refuse(res, 403, { code: "insufficient_role", error: "The `controlComputers` capability, or being the person this Computer is attached by, is required to control Computers" });
+        refuse(res, 403, { code: "insufficient_role", error: "Only the person who attached this Computer, or a server owner or admin, can start, stop, restart or upgrade it." });
       }
       return;
     }
@@ -4616,7 +5026,8 @@ serverRouter.get("/:id/machines/:machineId/workspaces", async (req, res) => {
       return;
     }
 
-    const directories = await agentOrchestrator.scanMachineWorkspaces(req.params.machineId);
+    // `?refresh=1`: a person asked, so not the Computer's cached answer.
+    const directories = await agentOrchestrator.scanMachineWorkspaces(req.params.machineId, { refresh: req.query.refresh === "1" });
 
     // The daemon lists every workspace under the Computer's shared data root, and a
     // Computer attached to several servers holds each server's agents there side by
@@ -4666,9 +5077,12 @@ serverRouter.get("/:id/runtimes", async (req, res) => {
       refuse(res, 404, SERVER_NOT_FOUND_REFUSAL);
       return;
     }
-    res.json(projectServerRuntimeCatalog(
-      await resolveRuntimeAdmissionPolicy({ serverId: req.params.id, userId: req.userId! }),
-    ));
+    const policy = await resolveRuntimeAdmissionPolicy({ serverId: req.params.id, userId: req.userId! });
+    const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator | undefined;
+    const hostRoutes = typeof agentOrchestrator?.resolveServerDefaultHostRoutes === "function"
+      ? await agentOrchestrator.resolveServerDefaultHostRoutes(req.params.id, RUNTIMES.map((runtime) => runtime.id))
+      : undefined;
+    res.json(projectServerRuntimeCatalog(policy, hostRoutes));
   } catch (err) {
     sendJsonServerError(req, res, {
       error: "Failed to load runtimes",
@@ -4692,16 +5106,27 @@ serverRouter.get("/:id/machines/:machineId/runtime-options", async (req, res) =>
       return;
     }
     if (!await canManageComputer(getDb(), { userId: req.userId!, role: callerRole }, req.params.id, machine, "edit")) {
-      refuse(res, 403, { code: "insufficient_role", error: "The `editMachines` capability or machine creator authority is required to inspect runtime options" });
+      refuse(res, 403, { code: "insufficient_role", error: "Only the person who attached this Computer, or a server owner or admin, can see the runtimes on it." });
       return;
     }
+    const projection = runtimeOptionProjectionFromHeaders(req.headers);
+    const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator | undefined;
+    const [capabilityContext, effectiveRuntimes] = await Promise.all([
+      projection.includeRaftCapabilities && typeof agentOrchestrator?.resolveRuntimeCapabilityContext === "function"
+        ? agentOrchestrator.resolveRuntimeCapabilityContext(req.params.id, machine.id, RUNTIMES.map((runtime) => runtime.id))
+        : Promise.resolve(undefined),
+      typeof agentOrchestrator?.resolveEffectiveMachineRuntimes === "function"
+        ? agentOrchestrator.resolveEffectiveMachineRuntimes(req.params.id, machine.id, machine.runtimes ?? [])
+        : Promise.resolve(machine.runtimes),
+    ]);
     res.json({
       context: "new_agent",
       machineId: machine.id,
       options: projectNewAgentRuntimeOptions(
-        machine.runtimes ?? [],
-        runtimeOptionProjectionFromHeaders(req.headers),
+        effectiveRuntimes ?? [],
+        projection,
         await resolveRuntimeAdmissionPolicy({ serverId: req.params.id, userId: req.userId! }),
+        capabilityContext,
       ),
     });
   } catch {
@@ -4736,7 +5161,7 @@ serverRouter.get("/:id/machines/:machineId/runtime-account-usage/:provider", asy
       return;
     }
     if (!await canInspectRuntimeAccountUsage(req.params.id, machine.id, req.userId!)) {
-      refuse(res, 403, { code: "insufficient_role", error: "The `editMachines` capability or attaching-human authority is required to inspect runtime account usage" });
+      refuse(res, 403, { code: "insufficient_role", error: "Only the person who attached this Computer, or a server owner or admin, can see the usage of its runtime accounts." });
       return;
     }
 
@@ -4761,6 +5186,11 @@ serverRouter.get("/:id/machines/:machineId/runtime-account-usage/:provider", asy
 });
 
 serverRouter.post("/:id/machines/:machineId/runtime-account-usage/:provider/refresh", async (req, res) => {
+  // Set while this request holds the refresh cooldown and no data has come
+  // back (cleared once a reply arrives or a background refresh is sent): a
+  // refresh that fails before then gives it back so the caller's retry is not
+  // a cooldown. Best effort: a failed release only leaves it to expire.
+  let releaseHeldCooldown: (() => Promise<void>) | null = null;
   try {
     if (!isRuntimeAccountUsageProvider(req.params.provider)) {
       refuse(res, 404, { code: "provider_not_found", error: "Runtime account usage provider not found" });
@@ -4772,7 +5202,7 @@ serverRouter.post("/:id/machines/:machineId/runtime-account-usage/:provider/refr
       return;
     }
     if (!await canInspectRuntimeAccountUsage(req.params.id, machine.id, req.userId!)) {
-      refuse(res, 403, { code: "insufficient_role", error: "The `editMachines` capability or attaching-human authority is required to refresh runtime account usage" });
+      refuse(res, 403, { code: "insufficient_role", error: "Only the person who attached this Computer, or a server owner or admin, can refresh the usage of its runtime accounts." });
       return;
     }
 
@@ -4781,11 +5211,14 @@ serverRouter.post("/:id/machines/:machineId/runtime-account-usage/:provider/refr
       return;
     }
     const reason = req.body?.reason === "stale_or_missing" ? "stale_or_missing" : "manual";
-    const acquired = await runtimeAccountUsageCacheService.tryAcquireRefresh(machine.id, req.params.provider);
-    if (!acquired) {
+    const cooldownToken = await runtimeAccountUsageCacheService.tryAcquireRefresh(machine.id, req.params.provider);
+    if (!cooldownToken) {
       res.status(202).json({ accepted: false, state: "cooldown" });
       return;
     }
+    const releaseCooldown = () =>
+      runtimeAccountUsageCacheService.releaseRefresh(machine.id, req.params.provider, cooldownToken).catch(() => {});
+    releaseHeldCooldown = releaseCooldown;
     const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
     if (reason !== "manual") {
       // Background-triggered refreshes stay fire-and-forget: the snapshot
@@ -4795,6 +5228,8 @@ serverRouter.post("/:id/machines/:machineId/runtime-account-usage/:provider/refr
         req.params.provider,
         reason,
       );
+      if (sent) releaseHeldCooldown = null;
+      else await releaseCooldown();
       res.status(202).json({
         accepted: sent,
         state: sent ? "requested" : "computer_offline",
@@ -4810,6 +5245,8 @@ serverRouter.post("/:id/machines/:machineId/runtime-account-usage/:provider/refr
         machine.id,
         req.params.provider,
       );
+      // A reply arrived (and is cached): the cooldown stays even if answering fails.
+      releaseHeldCooldown = null;
       // The reply is the computer's own payload: return it only in the shape
       // the read path guarantees, so one malformed snapshot (e.g. `windows`
       // not an array) cannot reach clients that render it as-is.
@@ -4821,16 +5258,19 @@ serverRouter.post("/:id/machines/:machineId/runtime-account-usage/:provider/refr
       });
     } catch (error) {
       if (error instanceof RouteFailureError && error.subkind === "daemon_timeout") {
+        await releaseCooldown();
         res.status(200).json({ accepted: true, state: "timeout" });
         return;
       }
       if (error instanceof RouteFailureError && error.subkind === "daemon_offline") {
+        await releaseCooldown();
         res.status(202).json({ accepted: false, state: "computer_offline" });
         return;
       }
       throw error;
     }
   } catch {
+    await releaseHeldCooldown?.();
     res.status(500).json({ error: "Failed to refresh runtime account usage" });
   }
 });
@@ -4839,6 +5279,8 @@ serverRouter.post("/:id/machines/:machineId/runtime-account-usage/:provider/refr
 mountRuntimeAuthRoutes(serverRouter);
 // Computer owner v1 (#wg-rbac:#32): who Raft records as a Computer's owner.
 mountComputerOwnerRoutes(serverRouter, { buildMachineList });
+mountComputerWorkerRuntimesRoutes(serverRouter, { buildMachineList });
+mountComputerHandoverRoutes(serverRouter);
 // `raft proc` jobs on the Computer page and a person's Stop of one (docs/contracts/proc-jobs.md).
 mountComputerProcJobsRoutes(serverRouter);
 // "On this computer" checks: the last report and a refresh (docs/contracts/computer-checks.md).
@@ -4885,7 +5327,7 @@ const handleRuntimeFormDefinition: RequestHandler<{ id: string; machineId: strin
       return;
     }
     if (!await canManageComputer(getDb(), { userId: req.userId!, role: callerRole }, req.params.id, machine, "edit")) {
-      refuse(res, 403, { code: "insufficient_role", error: "The `editMachines` capability or machine creator authority is required to inspect runtime form definitions" });
+      refuse(res, 403, { code: "insufficient_role", error: "Only the person who attached this Computer, or a server owner or admin, can choose runtime settings on it." });
       return;
     }
     const v2 = runtimeFormV2Entry(req.params.runtimeId);
@@ -4925,6 +5367,8 @@ const handleRuntimeFormDefinition: RequestHandler<{ id: string; machineId: strin
       } else {
         definition = withCodexSpeedVisibility(definition, []);
       }
+      // Task #113: the Access field only where codex_access_v0 is on for this server.
+      definition = withCodexAccessVisibility(definition, await codexAccessEnabled(req.params.id, { cached: true }));
     }
     // runtime_form.v3: the same form in v3 shapes (services/runtimeFormV3).
     if (isRuntimeFormV3Request(clientCapabilities)) {
@@ -4953,7 +5397,7 @@ const handleRuntimeFormOptionSource: RequestHandler<{ id: string; machineId: str
       return;
     }
     if (!await canManageComputer(getDb(), { userId: req.userId!, role: callerRole }, req.params.id, machine, "edit")) {
-      refuse(res, 403, { code: "insufficient_role", error: "The `editMachines` capability or machine creator authority is required to inspect runtime form option sources" });
+      refuse(res, 403, { code: "insufficient_role", error: "Only the person who attached this Computer, or a server owner or admin, can choose runtime settings on it." });
       return;
     }
     setRequestTraceComputerTarget(res, {
@@ -5099,7 +5543,7 @@ serverRouter.post("/:id/machines/:machineId/runtimes/rescan", async (req, res) =
       return;
     }
     if (!await canManageComputer(getDb(), { userId: req.userId!, role: callerRole }, req.params.id, machine, "edit")) {
-      refuse(res, 403, { code: "insufficient_role", error: "The `editMachines` capability or machine creator authority is required to rescan runtimes" });
+      refuse(res, 403, { code: "insufficient_role", error: "Only the person who attached this Computer, or a server owner or admin, can look for runtimes on it again." });
       return;
     }
     const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator | undefined;
@@ -5176,7 +5620,7 @@ serverRouter.get("/:id/machines/:machineId/runtime-models/:runtime", async (req,
       return;
     }
     if (!await canManageComputer(getDb(), { userId: req.userId!, role: callerRole }, req.params.id, machine, "edit")) {
-      refuse(res, 403, { code: "insufficient_role", error: "The `editMachines` capability or machine creator authority is required to inspect runtime models" });
+      refuse(res, 403, { code: "insufficient_role", error: "Only the person who attached this Computer, or a server owner or admin, can see the models its runtimes offer." });
       return;
     }
     observedDaemonVersion = machine.daemonVersion;
@@ -5421,7 +5865,7 @@ serverRouter.get("/:id/machines/:machineId/agents/:agentId/diagnostic/session-tr
       return;
     }
     if (!await canInspectAgentPrivateSurfaces(req.params.id, req.userId!, agent)) {
-      refuse(res, 403, { code: "insufficient_role", error: "The `editAgents` capability or human creator authority is required to view agent diagnostics" });
+      refuse(res, 403, { code: "insufficient_role", error: "Only this agent's creator or a server owner or admin can see its diagnostics." });
       return;
     }
 
@@ -5483,7 +5927,7 @@ serverRouter.post("/:id/machines/:machineId/agents/:agentId/feedback/:reportId/t
       return;
     }
     if (!await canInspectAgentPrivateSurfaces(req.params.id, req.userId!, agent)) {
-      refuse(res, 403, { code: "insufficient_role", error: "The `editAgents` capability or human creator authority is required to request transcript collection" });
+      refuse(res, 403, { code: "insufficient_role", error: "Only this agent's creator or a server owner or admin can collect its session transcript." });
       return;
     }
 
@@ -5511,7 +5955,7 @@ serverRouter.post("/:id/machines/:machineId/agents/:agentId/feedback/:reportId/t
         || !Number.isFinite(Date.parse(requestedReportGeneratedAt))
       )
     ) {
-      refuse(res, 400, { code: "invalid_input", error: "reportGeneratedAt must be an ISO timestamp" });
+      refuse(res, 400, { code: "invalid_input", error: "Raft couldn't read when this report was made. Reload the page and try again." });
       return;
     }
     const reportGeneratedAt = typeof requestedReportGeneratedAt === "string"
@@ -5529,7 +5973,7 @@ serverRouter.post("/:id/machines/:machineId/agents/:agentId/feedback/:reportId/t
     // the web UI is not the authorization.
     const requestedMachineLogTail = req.body?.includeMachineLogTail;
     if (requestedMachineLogTail !== undefined && typeof requestedMachineLogTail !== "boolean") {
-      refuse(res, 400, { code: "invalid_input", error: "includeMachineLogTail must be a boolean" });
+      refuse(res, 400, { code: "invalid_input", error: "Raft couldn't read whether to include the Computer's recent logs. Reload the page and try again." });
       return;
     }
     const includeMachineLogTail = requestedMachineLogTail === true;
@@ -5540,13 +5984,64 @@ serverRouter.post("/:id/machines/:machineId/agents/:agentId/feedback/:reportId/t
       });
       return;
     }
+    // #132: the Computer diagnostics bundle is machine-wide (service log,
+    // installer records; the machine may serve other servers), so only the
+    // machine's OWNER, the person its Computer is attached by now, may ask for
+    // it. Server owners/admins and editMachines members who are not that
+    // person keep the runner log tail above and nothing more (Tenny a5eb3049
+    // point 5). The web sends a closed range preset; the server alone turns it
+    // into the daemon's { scope, from, to } (never a path or directory).
+    const requestedBundleRange = req.body?.diagnosticsBundleRange;
+    if (requestedBundleRange !== undefined && !isFeedbackDiagnosticsBundleRange(requestedBundleRange)) {
+      refuse(res, 400, { code: "invalid_input", error: "Choose how far back the diagnostics go: the hour before the report, the last 24 hours, or the last 7 days." });
+      return;
+    }
+    let diagnosticsBundle: FeedbackDiagnosticsBundleRequest | undefined;
+    let diagnosticsBundleStatus: "requested" | "unsupported" | "busy" | "rate_limited" | undefined;
+    let releaseDiagnosticsBundle: (() => void) | undefined;
+    if (requestedBundleRange !== undefined) {
+      if (await computerControllerUserId(getDb(), req.params.id, machine) !== req.userId) {
+        refuse(res, 403, {
+          code: "diagnostics_bundle_owner_required",
+          error: "Only the person this machine's Computer is attached by may include its diagnostics bundle in a report",
+        });
+        return;
+      }
+      if (!agentOrchestrator.hasMachineCapability(req.params.machineId, DAEMON_CAPABILITY_FEEDBACK_DIAGNOSTICS_BUNDLE)) {
+        // An older Computer: the report goes ahead with the runner log tail.
+        diagnosticsBundleStatus = "unsupported";
+      } else {
+        // Build the request before taking a slot: if building it throws, no
+        // slot is held and the machine is not locked out for the window (Tenny 38d05854).
+        const request = feedbackDiagnosticsBundleRequestFor(requestedBundleRange, reportGeneratedAt);
+        const admission = feedbackDiagnosticsBundleLimiter.admit(req.params.machineId);
+        if (admission.ok) {
+          diagnosticsBundle = request;
+          releaseDiagnosticsBundle = admission.release;
+          diagnosticsBundleStatus = "requested";
+        } else {
+          diagnosticsBundleStatus = admission.reason;
+        }
+      }
+    }
     const reporterUserId = req.userId!;
     const io = req.app.get("io") as SocketServer | undefined;
     // Fire-and-forget: do not await the daemon response so the HTTP call returns quickly.
     agentOrchestrator.collectFeedbackTranscript(req.params.agentId, feedbackReportId, {
       reportGeneratedAt,
       reportTimeSource,
-    }, { includeMachineLogTail }).then(
+    }, {
+      // The owner asking for the bundle always qualifies for the tail, and it
+      // always comes along: even a bundle this server admitted may still be
+      // refused by the Computer (busy / rate_limited, counted across all its
+      // runners), and the tail is small.
+      includeMachineLogTail: includeMachineLogTail || diagnosticsBundleStatus !== undefined,
+      // The slot is held until the bundle's final outcome (its own result
+      // frame), not the transcript result, which no longer waits for it. The
+      // orchestrator settles exactly once on every path (frame, quick refusal
+      // in the transcript result, send failure, no machine, 10-minute timeout).
+      ...(diagnosticsBundle ? { diagnosticsBundle, onDiagnosticsBundleSettled: () => releaseDiagnosticsBundle?.() } : {}),
+    }).then(
       (outcome) => {
         console.info(`[FeedbackTranscript] collected for report=${feedbackReportId} agent=${req.params.agentId}`, {
           reachable: outcome.reachable,
@@ -5556,6 +6051,7 @@ serverRouter.post("/:id/machines/:machineId/agents/:agentId/feedback/:reportId/t
           transcriptWindow: outcome.transcriptWindow,
           machineLogTail: outcome.machineLogTail,
           machineEvidence: outcome.machineEvidence,
+          diagnosticsBundle: outcome.diagnosticsBundle,
           lookup: outcome.lookup,
           upload: outcome.upload,
           outcomeObject: outcome.outcomeObject,
@@ -5581,7 +6077,12 @@ serverRouter.post("/:id/machines/:machineId/agents/:agentId/feedback/:reportId/t
       },
     );
 
-    res.status(202).json({ accepted: true, feedbackReportId, agentId: req.params.agentId });
+    res.status(202).json({
+      accepted: true,
+      feedbackReportId,
+      agentId: req.params.agentId,
+      ...(diagnosticsBundleStatus ? { diagnosticsBundle: diagnosticsBundleStatus } : {}),
+    });
   } catch (err: any) {
     sendJsonServerError(req, res, {
       error: "Failed to request feedback transcript collection",
@@ -5606,7 +6107,7 @@ serverRouter.delete("/:id/machines/:machineId/workspaces/:directoryName", async 
       return;
     }
     if (!await canManageComputer(getDb(), { userId: req.userId!, role: callerRole }, req.params.id, machine, "control")) {
-      refuse(res, 403, { code: "insufficient_role", error: "The `controlComputers` capability or machine creator authority is required to delete machine workspaces" });
+      refuse(res, 403, { code: "insufficient_role", error: "Only the person who attached this Computer, or a server owner or admin, can delete agent workspaces on it." });
       return;
     }
 
@@ -5668,13 +6169,9 @@ serverRouter.delete("/:id/machines/:machineId/workspaces/:directoryName", async 
 // GET returns the exact channel list that becomes world-readable, so the UI can
 // show "these channels will be visible to anyone" instead of asking the owner to
 // infer it. That list is the same predicate the anonymous route uses.
-serverRouter.get("/:id/public-visibility", async (req, res) => {
+serverRouter.get("/:id/public-visibility", async (req, res, next) => {
   try {
-    const callerRole = await getActorServerRoleInServer(req.params.id, "user", req.userId!);
-    if (callerRole !== "owner") {
-      refuse(res, 403, { code: "insufficient_role", error: "Only the server owner can manage public visibility" });
-      return;
-    }
+    // Off: answered as a path no route takes, before the owner check.
     const gate = await evaluateFeatureFlag({
       key: PUBLIC_SERVER_FEATURE_FLAG_KEY,
       serverId: req.params.id,
@@ -5682,7 +6179,12 @@ serverRouter.get("/:id/public-visibility", async (req, res) => {
       platform: "web",
     });
     if (!gate.enabled) {
-      refuse(res, 404, { code: "not_found", error: "Not found" });
+      next();
+      return;
+    }
+    const callerRole = await getActorServerRoleInServer(req.params.id, "user", req.userId!);
+    if (callerRole !== "owner") {
+      refuse(res, 403, { code: "insufficient_role", error: "Only the server owner can manage public visibility" });
       return;
     }
     const [server] = await getDb()
@@ -5720,13 +6222,9 @@ serverRouter.get("/:id/public-visibility", async (req, res) => {
   }
 });
 
-serverRouter.patch("/:id/public-visibility", async (req, res) => {
+serverRouter.patch("/:id/public-visibility", async (req, res, next) => {
   try {
-    const callerRole = await getActorServerRoleInServer(req.params.id, "user", req.userId!);
-    if (callerRole !== "owner") {
-      refuse(res, 403, { code: "insufficient_role", error: "Only the server owner can manage public visibility" });
-      return;
-    }
+    // Off: answered as a path no route takes, before the owner check.
     const gate = await evaluateFeatureFlag({
       key: PUBLIC_SERVER_FEATURE_FLAG_KEY,
       serverId: req.params.id,
@@ -5734,12 +6232,17 @@ serverRouter.patch("/:id/public-visibility", async (req, res) => {
       platform: "web",
     });
     if (!gate.enabled) {
-      refuse(res, 404, { code: "not_found", error: "Not found" });
+      next();
+      return;
+    }
+    const callerRole = await getActorServerRoleInServer(req.params.id, "user", req.userId!);
+    if (callerRole !== "owner") {
+      refuse(res, 403, { code: "insufficient_role", error: "Only the server owner can manage public visibility" });
       return;
     }
     const { publiclyVisible } = req.body ?? {};
     if (typeof publiclyVisible !== "boolean") {
-      refuse(res, 400, { code: "invalid_input", error: "publiclyVisible must be a boolean" });
+      refuse(res, 400, { code: "invalid_input", error: "Raft couldn't read whether to make this server public. Reload the page and try again." });
       return;
     }
     const [updated] = await getDb().transaction(async (tx) => {
@@ -5772,13 +6275,9 @@ serverRouter.patch("/:id/public-visibility", async (req, res) => {
 // public visibility, and only meaningful while the server is public: it never
 // makes anything readable, it only decides whether readable content may be
 // indexed on raft.build (routes/publicSearch.ts).
-serverRouter.patch("/:id/public-search", async (req, res) => {
+serverRouter.patch("/:id/public-search", async (req, res, next) => {
   try {
-    const callerRole = await getActorServerRoleInServer(req.params.id, "user", req.userId!);
-    if (callerRole !== "owner") {
-      refuse(res, 403, { code: "insufficient_role", error: "Only the server owner can manage public search" });
-      return;
-    }
+    // Off: answered as a path no route takes, before the owner check.
     const gate = await evaluateFeatureFlag({
       key: PUBLIC_SERVER_FEATURE_FLAG_KEY,
       serverId: req.params.id,
@@ -5786,12 +6285,17 @@ serverRouter.patch("/:id/public-search", async (req, res) => {
       platform: "web",
     });
     if (!gate.enabled) {
-      refuse(res, 404, { code: "not_found", error: "Not found" });
+      next();
+      return;
+    }
+    const callerRole = await getActorServerRoleInServer(req.params.id, "user", req.userId!);
+    if (callerRole !== "owner") {
+      refuse(res, 403, { code: "insufficient_role", error: "Only the server owner can manage public search" });
       return;
     }
     const { publicSearchEnabled } = req.body ?? {};
     if (typeof publicSearchEnabled !== "boolean") {
-      refuse(res, 400, { code: "invalid_input", error: "publicSearchEnabled must be a boolean" });
+      refuse(res, 400, { code: "invalid_input", error: "Raft couldn't read whether to turn public search on or off. Reload the page and try again." });
       return;
     }
     // The role read above is only an early answer. The write re-authorizes

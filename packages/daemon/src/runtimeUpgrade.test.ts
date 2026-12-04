@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 
-import type { Runtime, UpgradeResult } from "@botiverse/oar";
+import type { InstallationSnapshot, Runtime, UpgradeResult } from "@botiverse/oar";
 import type { RuntimeAuthRuntime, RuntimeUpgradeResult } from "@botiverse/raft-shared";
 
 import { RuntimeAuthHost } from "./runtimeAuth/runtimeAuthHost";
@@ -81,9 +81,18 @@ test("a CLI OAR finds too old is upgraded as it is (the web's update notice, #oa
   assert.deepEqual(old.sent[0]!.result, { kind: "upgraded", from: "1.4.9", to: "1.5.9" });
   assert.equal(old.rescans(), 1);
 
-  const other = host({ installation: async () => ({ kind: "unsupported" as const, reason: "unrecognized build" }), upgrade: async () => assert.fail("must not run") });
-  await other.upgradeHost.upgrade("other", "antigravity");
-  assert.deepEqual(other.sent[0]!.result, { kind: "unsupported", reason: "unsupported_installation" });
+  // OAR 0.126's setup refusals: an update does not fix them, so OAR's updater never runs.
+  const setupProblems: InstallationSnapshot[] = [
+    { kind: "unsupported", code: "unrecognized_executable", via: "executable", command: "/usr/local/bin/agy", reason: "not Antigravity's CLI" },
+    { kind: "unsupported", code: "readiness_failed", via: "executable", command: "/usr/local/bin/agy", reason: "readiness check failed" },
+    { kind: "unsupported", code: "unsupported_platform", reason: "not on this platform" },
+    { kind: "unsupported", code: "dependency_missing", reason: "a required package is missing" },
+  ];
+  for (const snapshot of setupProblems) {
+    const other = host({ installation: async () => snapshot, upgrade: async () => assert.fail("must not run") });
+    await other.upgradeHost.upgrade("other", "antigravity");
+    assert.deepEqual(other.sent[0]!.result, { kind: "unsupported", reason: "unsupported_installation" }, JSON.stringify(snapshot));
+  }
 });
 
 test("one upgrade per runtime at a time: a second request while one runs answers in_progress", async () => {

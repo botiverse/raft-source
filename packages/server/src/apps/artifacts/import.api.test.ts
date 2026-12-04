@@ -47,6 +47,7 @@ import { __setLegacyWorkerFetchForTests, __setLegacyWorkerTimeoutsForTests } fro
 import { artifactAudit, artifactBlobs, artifactItems, artifactReadPositions, artifactSubscriptions, artifactVersionFiles, artifactVersions } from "./schema";
 import { seedBoundGuest } from "../../test/guestFixture";
 import { __answerFlagForTests } from "../../services/deploymentAnsweredFlags";
+import { waitForRequestSpans } from "../../test/handlerTraceEvents";
 
 const LEGACY_OTHER_SERVER_ERROR = "This link's server name now belongs to another server, and an import only brings in this server's artifacts: if it is that server's, ask someone there to import it.";
 
@@ -59,7 +60,8 @@ function traced(app: { app: { set(key: string, value: unknown): unknown } }): Me
 }
 
 /** One import's spans: the import's (under its request's) and its steps (under it), as [name, status, attrs picked]. */
-function importSpans(sink: MemoryTraceSink, keys: readonly string[]): Array<[string, string, Record<string, unknown>]> {
+async function importSpans(sink: MemoryTraceSink, keys: readonly string[]): Promise<Array<[string, string, Record<string, unknown>]>> {
+  await waitForRequestSpans(() => sink.getAllSpans().filter((span) => span.name === "server.http.request"));
   const all = sink.getAllSpans();
   const imports = all.filter((span) => span.name === "server.artifacts.import");
   assert.equal(imports.length, 1, "one import span");
@@ -679,7 +681,7 @@ test("a file that doesn't hash to its sha256 fails the whole import: no Artifact
   const res = await webImport(app, world.who.owner, { from: world.link("tampered"), conversationId: world.pub.id });
   assert.equal(res.status, 502);
   assert.deepEqual(res.body.details, { path: "b.html", reason: "sha256" });
-  assert.deepEqual(importSpans(sink, ["via", "outcome", "status_code", "code", "files_bucket"]), [
+  assert.deepEqual(await importSpans(sink, ["via", "outcome", "status_code", "code", "files_bucket"]), [
     ["server.artifacts.import", "error", { via: "web", outcome: "IMPORT_MISMATCH", status_code: 502 }],
     ["server.artifacts.import.manifest", "ok", { outcome: "found", files_bucket: "2-5" }],
     ["server.artifacts.import.blobs", "error", { code: "IMPORT_MISMATCH" }],
@@ -792,7 +794,7 @@ test("at most two imports run at once in a server, people's and agents' together
   one.open();
   assert.equal((await first).status, 201);
   // (Read once later requests have ended.) Each refusal's request span names the limiter, as core's limiters do.
-  const limited = sink.getAllSpans().filter((span) => span.name === "server.http.request" && span.attrs?.rate_limiter === ARTIFACT_IMPORT_RATE_LIMITER);
+  const limited = await waitForRequestSpans(() => sink.getAllSpans().filter((span) => span.name === "server.http.request" && span.attrs?.rate_limiter === ARTIFACT_IMPORT_RATE_LIMITER), 2);
   assert.equal(limited.length, 2);
   assert.equal((await webImport(app, world.who.member, { from: world.link("three") })).status, 201);
 
@@ -832,7 +834,7 @@ test("success (agent): the Artifact, version 1 with its note, the files (reusing
   const res = await agentImport(app, world, { from: `https://www.raft-artifacts.com/p/${world.server.slug}/rollout-plan/v/2`, target: `#${world.pub.name}` });
   assert.equal(res.status, 201, JSON.stringify(res.body));
   // The import and its steps, timed: counts and sizes in buckets, never a name, link or hash.
-  assert.deepEqual(importSpans(sink, ["via", "outcome", "status_code", "files_bucket", "bytes_bucket", "created"]), [
+  assert.deepEqual(await importSpans(sink, ["via", "outcome", "status_code", "files_bucket", "bytes_bucket", "created"]), [
     ["server.artifacts.import", "ok", { via: "agent", outcome: "created", status_code: 201 }],
     ["server.artifacts.import.manifest", "ok", { outcome: "found", files_bucket: "2-5", bytes_bucket: "<10KiB" }],
     ["server.artifacts.import.blobs", "ok", { files_bucket: "1", bytes_bucket: "<10KiB" }],

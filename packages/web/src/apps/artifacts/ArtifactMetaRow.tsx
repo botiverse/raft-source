@@ -23,10 +23,7 @@ import { PanelMeta } from "@botiverse/raft-ui";
  *
  * Two columns (#proj-workspace:#286): the text's may give way to nothing, the
  * readers' never does, so the row is never narrower than the readers and they
- * can't run past it onto the header's first action. (It was a size container,
- * which made it 0 wide beside the title on a desktop: the readers spilled over
- * Open in New Page, and their count never showed.) The head's fold counts the
- * readers beside the title (useHeadReadersWidth), and the head's content is
+ * can't run past it onto the header's first action; the head's content is
  * the container their count measures: under 16rem, faces alone
  * (ArtifactPresence; on a phone they are faces alone).
  */

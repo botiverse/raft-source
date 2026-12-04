@@ -6,6 +6,10 @@ import api from "../src/api/client";
 import { useInboxStore } from "../src/store/inboxStore";
 import { useServerStore } from "../src/store/serverStore";
 import { useThreadStore } from "../src/store/threadStore";
+import { setInboxResetGapForTests } from "../src/store/inboxResetGate";
+
+// Each read here stands for one after the reset gap (#triage:#618, inboxResetGate.ts).
+setInboxResetGapForTests(0);
 
 /** X-Raft-Fetch-Reason on whole-list reads (AndyLok, Activity multi-device spec §6). */
 
@@ -125,5 +129,17 @@ test("replies into a followed conversation the list does not hold reload it once
     vi.useRealTimers();
     get.mockRestore();
     useServerStore.setState({ current: savedServer } as never);
+  }
+});
+
+test("#triage:#618: a page further down says so (`page`), never untagged", SERIAL, async () => {
+  const t = captureGets();
+  try {
+    useInboxStore.setState({ loaded: true, loading: false, loadingMore: false, hasMore: true, items: [{ kind: "channel", channelId: "c-1" } as never] });
+    await useInboxStore.getState().loadInbox();
+    assert.deepEqual(t.seen.filter((call) => call.url === "/channels/inbox").map((call) => call.reason), ["page"]);
+  } finally {
+    useInboxStore.setState({ items: [], hasMore: false });
+    t.restore();
   }
 });

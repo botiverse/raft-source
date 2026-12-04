@@ -209,7 +209,6 @@ interface TaskState {
   loadTaskHistory: (taskId: string) => Promise<void>;
   registerTaskHistoryConsumer: (taskId: string) => () => void;
   deleteTask: (channelId: string, taskId: string) => Promise<void>;
-  convertMessage: (messageId: string) => Promise<Task>;
   // Called by socket events to update a single task in place
   upsertTask: (task: Task) => void;
   /** Task v2: a reply (person or agent, not a lifecycle line) landed in the
@@ -630,6 +629,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
       set((state) => ({
         serverTaskPages: {
           ...state.serverTaskPages,
+          // refusal-ok: status only: a 400 is the page's cursor refused: start over.
           [status]: statusCode === 400
             ? { nextCursor: null, loading: false, loaded: false }
             : { ...state.serverTaskPages[status], loading: false },
@@ -872,20 +872,6 @@ export const useTaskStore = create<TaskState>((set, get) => ({
       (current) => removeTaskState(current, taskId),
       "deleted",
     ));
-  },
-
-  convertMessage: async (messageId) => {
-    const { data } = await api.post("/tasks/convert-message", { messageId });
-    const task = (data as { task: Task }).task;
-    // Socket task:created event will upsert, but also add locally for immediate feedback
-    set((state) => reduceTaskWithTrace(
-      state,
-      "convert-message",
-      task.id,
-      (current) => patchTaskState(current, task),
-      "converted",
-    ));
-    return task;
   },
 
   bumpTaskConversationReplyCount: (taskId, at) => set((state) => {

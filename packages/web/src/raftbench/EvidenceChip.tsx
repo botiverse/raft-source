@@ -4,7 +4,7 @@ import { useIntl } from "react-intl";
 import { MessageSquareText } from "lucide-react";
 import api from "../api/client";
 import { ReferenceChip } from "../components/message/ReferenceChip";
-import { useThreadStore } from "../store/threadStore";
+import { isSubConversationChannel, useThreadStore } from "../store/threadStore";
 import { readHistoryLimitedError } from "../store/hiddenHistoryStore";
 import type { ContextCanonicalTarget } from "../store/hiddenHistoryStore";
 import { resolveThreadTargetByShortId } from "../utils/threadRefNavigation";
@@ -24,6 +24,7 @@ export function EvidenceChip({ target, messageId, channelId }: { target: string;
   const open = useCallback(async (event: MouseEvent) => {
     event.preventDefault();
     if (!channelId) return;
+    if (isSubConversationChannel(channelId)) { setUnavailable(true); return; }
     if (!threadShortId) { void openThread({ parentChannelId: channelId, parentMessageId: messageId, intent: "thread" }); return; }
     const { summaries, followedThreads } = useThreadStore.getState();
     const thread = await resolveThreadTargetByShortId({
@@ -39,7 +40,7 @@ export function EvidenceChip({ target, messageId, channelId }: { target: string;
         }
       },
     });
-    if (!thread) { setUnavailable(true); return; }
+    if (!thread || isSubConversationChannel(thread.parentChannelId)) { setUnavailable(true); return; }
     void openThread({ parentChannelId: thread.parentChannelId, parentMessageId: thread.parentMessageId, threadChannelId: thread.threadChannelId ?? null, focusedMessageId: messageId, intent: "thread" });
   }, [openThread, channelId, messageId, threadShortId]);
   const label = <>{target}<span className="ml-1 font-mono text-label font-normal text-foreground-hint">{messageId.slice(0, 8)}</span></>;

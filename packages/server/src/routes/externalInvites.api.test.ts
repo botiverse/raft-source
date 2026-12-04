@@ -5,13 +5,13 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 
 import { getDb } from "../db/index";
-import { EXTERNAL_CHANNELS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
-import { channelExternalInvites, channelHumans, channels, featureFlagRules, serverMembers, servers, userAnalyticsIds, users } from "../db/schema";
+import { channelExternalInvites, channelHumans, channels, featureFlagRules, inboxNotificationFacts, messageMentions, serverMembers, servers, userAnalyticsIds, users } from "../db/schema";
 import { addHuman, archiveChannel, createChannel, findOrCreateUserDM, getOrCreateThread, getSystemAllChannel, updateChannel } from "../services/channelService";
 import { createServer, removeMember } from "../services/serverService";
 import { createMessage } from "../services/messageService";
+import { recordInboxNotificationFacts } from "../services/inboxNotificationService";
 import { EXTERNAL_CHANNEL_MAX_SLOTS } from "../services/externalChannelLimitService";
-import { captureEmails, enableExternalChannelsFlag, login, seedUser, seedWorld, sha256, tokenOf } from "../test/externalInviteFixture";
+import { captureEmails, login, seedUser, seedWorld, sha256, storeRetiredExternalChannelsFlagKilled, tokenOf } from "../test/externalInviteFixture";
 import { seedJointChannel } from "../test/integration/jointFixture";
 import { seedBoundGuest } from "../test/guestFixture";
 import { fixturePasswordHash } from "../test/integration/credentials";
@@ -22,8 +22,6 @@ import { mintAgentCredential } from "../services/agentCredentialService";
 
 // External channel invites, P2a-1 (#wg-rbac:#16): a host owner/admin sends,
 // lists, resends and revokes email invites of people outside the Server.
-// Preview, send and resend are behind external_channels_v1; list and revoke
-// are not (plan §2a: turning the flag off never strands an open invite).
 const test = createApiTest();
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -32,31 +30,22 @@ async function inviteRows(channelId: string) {
   return getDb().select().from(channelExternalInvites).where(eq(channelExternalInvites.channelId, channelId));
 }
 
-test("with external_channels_v1 off, preview, send and resend are 404; list and revoke keep working for the host owner/admin", async ({ app }) => {
+test("the retired external_channels_v1 stored killed changes nothing: preview and send work; list and revoke too, for the host owner/admin only", async ({ app }) => {
   const world = await seedWorld(app.baseUrl);
+  await storeRetiredExternalChannelsFlagKilled();
   const mail = captureEmails();
   let invites: Array<{ id: string; email: string }>;
   try {
     const sent = await world.call("owner", "POST", `${world.room.id}/external-invites`, { emails: ["a@example.com", "b@example.com"] });
     assert.equal(sent.status, 200);
     invites = ((await sent.json()) as { sent: Array<{ id: string; email: string }> }).sent;
+    const preview = await world.call("owner", "POST", `${world.room.id}/external-invites/preview`, { emails: ["c@example.com"] });
+    assert.equal(preview.status, 200);
   } finally {
     mail.stop();
   }
-  // The kill switch: the flag goes off with invites open.
-  await getDb().delete(featureFlagRules).where(eq(featureFlagRules.flagKey, EXTERNAL_CHANNELS_FEATURE_FLAG_KEY));
 
-  const gated = await Promise.all([
-    world.call("owner", "POST", `${world.room.id}/external-invites/preview`, { emails: ["c@example.com"] }),
-    world.call("owner", "POST", `${world.room.id}/external-invites`, { emails: ["c@example.com"] }),
-    world.call("owner", "POST", `${world.room.id}/external-invites/${invites[0]!.id}/resend`),
-  ]);
-  for (const response of gated) {
-    assert.equal(response.status, 404);
-    assert.deepEqual(await response.json(), { error: "Not found", code: "not_found", errorCode: "not_found" });
-  }
-
-  // Same permission checks as with the flag on: members, channel admins and Guests are refused.
+  // Members, channel admins and Guests are refused.
   for (const as of ["member", "channelAdmin", "guest"] as const) {
     const responses = await Promise.all([
       world.call(as, "GET", `${world.room.id}/external-invites`),
@@ -78,15 +67,6 @@ test("with external_channels_v1 off, preview, send and resend are 404; list and 
     (await inviteRows(world.room.id)).map((row) => [row.email, row.status]).sort(),
     [["a@example.com", "revoked"], ["b@example.com", "pending"]],
   );
-});
-
-test("with external_channels_v1 off, an unknown channel or one the caller cannot see is still 404 for list and revoke", async ({ app }) => {
-  const world = await seedWorld(app.baseUrl, { flag: false });
-  const responses = await Promise.all([
-    world.call("owner", "GET", `${randomUUID()}/external-invites`),
-    world.call("owner", "DELETE", `${randomUUID()}/external-invites/${randomUUID()}`),
-  ]);
-  assert.deepEqual(responses.map((response) => response.status), [404, 404]);
 });
 
 test("only the host owner or admin manages external invites", async ({ app }) => {
@@ -157,6 +137,7 @@ test("preview classifies valid, duplicate, invalid, already pending and already 
     alreadyInChannel: [world.member.email, world.guest.email],
     alreadyInChannelMembers: [world.member.email],
     guestsElsewhere: [],
+    self: [],
     // The host, seedWorld's Guest and the one open invite take three slots.
     slotsLeft: EXTERNAL_CHANNEL_MAX_SLOTS - 3,
   });
@@ -189,7 +170,7 @@ async function isInChannel(channelId: string, userId: string) {
   return !!row;
 }
 
-test("preview: a Server member not in the channel will be added; Guests of another channel are blocked, the channel named only where the inviter sees it", async ({ app }) => {
+test("preview: a Server member not in the channel will be added; Guests of another channel are listed apart (invited, never as a second Guest), the channel named only where the inviter sees it", async ({ app }) => {
   const world = await seedWorld(app.baseUrl);
   const people = await seedPeopleElsewhere(world);
   const emails = [people.serverMember.email, world.member.email, people.guestShared.email, people.guestHidden.email];
@@ -207,6 +188,7 @@ test("preview: a Server member not in the channel will be added; Guests of anoth
       { email: people.guestShared.email, channelName: people.shared.name },
       { email: people.guestHidden.email, channelName: null },
     ],
+    self: [],
     // The host and seedWorld's Guest.
     slotsLeft: EXTERNAL_CHANNEL_MAX_SLOTS - 2,
   });
@@ -217,7 +199,7 @@ test("preview: a Server member not in the channel will be added; Guests of anoth
   ]);
 });
 
-test("send adds the Server's members to the channel, invites the outsiders, and sends nothing to Guests of another channel", async ({ app }) => {
+test("send adds the Server's members to the channel and sends each a member's invite too (no checkbox), and invites the outsiders, a Guest of another channel among them", async ({ app }) => {
   const world = await seedWorld(app.baseUrl);
   const people = await seedPeopleElsewhere(world);
   const mail = captureEmails();
@@ -227,8 +209,9 @@ test("send adds the Server's members to the channel, invites the outsiders, and 
     });
     assert.equal(response.status, 200);
     const body = (await response.json()) as { sent: Array<{ email: string }>; added: string[]; skipped: Record<string, unknown> };
-    assert.deepEqual(body.sent.map((invite) => invite.email), ["outside@example.com"]);
+    assert.deepEqual(body.sent.map((invite) => invite.email).sort(), ["outside@example.com", people.guestShared.email, people.serverMember.email].sort());
     assert.deepEqual(body.added, [people.serverMember.email]);
+    // Sent, so not skipped.
     assert.deepEqual(body.skipped, {
       duplicates: [],
       invalid: [],
@@ -236,15 +219,20 @@ test("send adds the Server's members to the channel, invites the outsiders, and 
       alreadyMembers: [],
       alreadyInChannel: [],
       alreadyInChannelMembers: [],
-      guestsElsewhere: [{ email: people.guestShared.email, channelName: people.shared.name }],
+      self: [],
     });
-    assert.deepEqual(mail.deliveries.map((delivery) => delivery.to), ["outside@example.com"]);
+    assert.deepEqual(mail.deliveries.map((delivery) => delivery.to).sort(), ["outside@example.com", people.guestShared.email, people.serverMember.email].sort());
   } finally {
     mail.stop();
   }
   assert.equal(await isInChannel(world.room.id, people.serverMember.id), true, "the member was added");
-  assert.equal(await isInChannel(world.room.id, people.guestShared.id), false, "the Guest of another channel was not");
-  assert.deepEqual((await inviteRows(world.room.id)).map((row) => row.email), ["outside@example.com"]);
+  assert.equal(await isInChannel(world.room.id, people.guestShared.id), false, "the Guest of another channel is only invited");
+  // The outsiders' are ordinary invites: they take a slot and the Free
+  // allowance; the member's is sent_to_host_member (neither).
+  assert.deepEqual(
+    (await inviteRows(world.room.id)).map((row) => [row.email, row.origin, row.sentToHostMember]).sort(),
+    [["outside@example.com", "external_invite", false], [people.guestShared.email, "external_invite", false], [people.serverMember.email, "external_invite", true]].sort(),
+  );
 });
 
 test("the review before Create Channel makes an External channel: flag-gated, host owner/admin only, nothing pending or in a channel yet", async ({ app }) => {
@@ -266,6 +254,7 @@ test("the review before Create Channel makes an External channel: flag-gated, ho
     alreadyInChannel: [],
     alreadyInChannelMembers: [],
     guestsElsewhere: [{ email: people.guestShared.email, channelName: people.shared.name }],
+    self: [],
     // A new channel's slots: the host's only.
     slotsLeft: EXTERNAL_CHANNEL_MAX_SLOTS - 1,
   });
@@ -274,10 +263,6 @@ test("the review before Create Channel makes an External channel: flag-gated, ho
     assert.equal((await world.call(as, "POST", "external-invites/preview", { emails })).status, 403, as);
   }
   assert.equal((await world.call("owner", "POST", "external-invites/preview", { emails: [] })).status, 400);
-
-  await getDb().delete(featureFlagRules).where(eq(featureFlagRules.flagKey, EXTERNAL_CHANNELS_FEATURE_FLAG_KEY));
-  const off = await world.call("owner", "POST", "external-invites/preview", { emails });
-  assert.equal(off.status, 404);
 });
 
 test("send creates one pending invite per new address, emails each its own link, and reports the rest as skipped", async ({ app }) => {
@@ -290,16 +275,18 @@ test("send creates one pending invite per new address, emails each its own link,
     });
     assert.equal(response.status, 200);
     const body = (await response.json()) as { sent: Array<{ id: string; email: string; expiresAt: string }>; skipped: Record<string, string[]> };
-    assert.deepEqual(body.sent.map((invite) => invite.email), ["one@example.com", "two@example.com"]);
-    assert.deepEqual(body.skipped, { duplicates: ["one@example.com"], invalid: ["bad"], alreadyPending: [], alreadyMembers: [], alreadyInChannel: [world.admin.email], alreadyInChannelMembers: [world.admin.email], guestsElsewhere: [] });
+    // The admin is in the channel already: not added, and sent a member's invite (always).
+    assert.deepEqual(body.sent.map((invite) => invite.email).sort(), ["one@example.com", "two@example.com", world.admin.email].sort());
+    assert.deepEqual(body.skipped, { duplicates: ["one@example.com"], invalid: ["bad"], alreadyPending: [], alreadyMembers: [], alreadyInChannel: [world.admin.email], alreadyInChannelMembers: [world.admin.email], self: [] });
     for (const invite of body.sent) {
+      if (invite.email === world.admin.email) continue;
       const lifetime = new Date(invite.expiresAt).getTime() - before;
       assert.ok(lifetime >= 14 * DAY_MS && lifetime < 14 * DAY_MS + 60_000, "expires 14 days out");
     }
 
-    assert.deepEqual(mail.deliveries.map((delivery) => delivery.to).sort(), ["one@example.com", "two@example.com"]);
+    assert.deepEqual(mail.deliveries.map((delivery) => delivery.to).sort(), ["one@example.com", "two@example.com", world.admin.email].sort());
     const rows = await inviteRows(world.room.id);
-    for (const delivery of mail.deliveries) {
+    for (const delivery of mail.deliveries.filter((candidate) => candidate.to !== world.admin.email)) {
       assert.equal(delivery.subject, `${world.owner.displayName} invited you to #${world.room.name} in External Host on Raft`);
       const row = rows.find((candidate) => candidate.email === delivery.to);
       assert.ok(row);
@@ -312,7 +299,7 @@ test("send creates one pending invite per new address, emails each its own link,
     const again = await world.call("owner", "POST", `${world.room.id}/external-invites`, { emails: ["one@example.com"] });
     assert.equal(again.status, 200);
     assert.deepEqual(((await again.json()) as { skipped: { alreadyPending: string[] } }).skipped.alreadyPending, ["one@example.com"]);
-    assert.equal((await inviteRows(world.room.id)).length, 2);
+    assert.equal((await inviteRows(world.room.id)).length, 3, "the two outsiders' and the admin's");
   } finally {
     mail.stop();
   }
@@ -343,6 +330,54 @@ test("a public channel needs makePrivate, which turns it private in the same sen
   } finally {
     mail.stop();
   }
+});
+
+// The invite send's makePrivate goes through the same private transition as
+// PATCH: a notified outsider @mention (notified_at, trusted by the RisingWave
+// mention view and the sidebar summary) is retired for non-members.
+test("makePrivate retires a non-member's notified mention of the channel, keeps a member's", async ({ app }) => {
+  const world = await seedWorld(app.baseUrl);
+  await getDb().update(servers).set({ plan: "pro" }).where(eq(servers.id, world.server.id));
+  const open = await createChannel(world.server.id, `ext-mention-${world.tag}`, undefined, "channel", { type: "user", id: world.owner.id });
+  await addHuman(open.id, world.channelAdmin.id);
+  const message = await createMessage(open.id, "user", world.owner.id, "loop in member and channel admin");
+  await getDb().insert(messageMentions).values([
+    {
+      messageId: message.id, messageSeq: message.seq, serverId: world.server.id, channelId: open.id,
+      targetType: "user", targetId: world.member.id, handleAtSendTime: "member",
+      source: "send_path", notifiableAtSend: false, notifiedAt: new Date(), notifiedByType: "user", notifiedById: world.owner.id, notifiedAction: "notify_only",
+    },
+    {
+      messageId: message.id, messageSeq: message.seq, serverId: world.server.id, channelId: open.id,
+      targetType: "user", targetId: world.channelAdmin.id, handleAtSendTime: "chadmin", source: "send_path", notifiableAtSend: true,
+    },
+  ]);
+  await recordInboxNotificationFacts([{
+    receiverType: "user", receiverId: world.member.id, serverId: world.server.id, kind: "channel",
+    sourceChannelId: open.id, messageId: message.id, messageSeq: message.seq, activityAt: message.createdAt, personalMention: true,
+  }]);
+  const summary = async (as: "member" | "channelAdmin") => {
+    const res = await world.call(as, "GET", "unread?summary=1");
+    assert.equal(res.status, 200);
+    return ((await res.json()) as { channels: Record<string, { hasMention: boolean }> }).channels[open.id];
+  };
+  assert.equal((await summary("member"))?.hasMention, true, "fixture: the notified outsider mention while public");
+
+  const mail = captureEmails();
+  try {
+    const sent = await world.call("owner", "POST", `${open.id}/external-invites`, { emails: ["mention-pub@example.com"], makePrivate: true });
+    assert.equal(sent.status, 200);
+  } finally {
+    mail.stop();
+  }
+
+  assert.equal(await summary("member"), undefined, "the private channel is no longer named to the non-member");
+  const [outsiderRow] = await getDb().select({ notifiedAt: messageMentions.notifiedAt }).from(messageMentions)
+    .where(and(eq(messageMentions.messageId, message.id), eq(messageMentions.targetId, world.member.id)));
+  assert.equal(outsiderRow?.notifiedAt, null);
+  assert.deepEqual(await getDb().select({ id: inboxNotificationFacts.id }).from(inboxNotificationFacts)
+    .where(and(eq(inboxNotificationFacts.receiverId, world.member.id), eq(inboxNotificationFacts.sourceChannelId, open.id))), []);
+  assert.equal((await summary("channelAdmin"))?.hasMention, true, "a member keeps the channel's mention");
 });
 
 test("archived channels answer 409; DMs, threads and #all answer 400", async ({ app }) => {
@@ -485,9 +520,9 @@ test("each invite email handed to the provider is one external_invite_email_sent
   const events = captureProductEvents(app, "external_invite_email_sent");
   const mail = captureEmails();
   try {
-    // The duplicate, the invalid entry and the member get no email: three emails, three events.
+    // The duplicate and the invalid entry get no email: three emails, three events.
     const sent = await world.call("owner", "POST", `${world.room.id}/external-invites`, {
-      emails: ["one@example.com", "two@example.com", "three@example.com", "one@example.com", "bad", world.admin.email],
+      emails: ["one@example.com", "two@example.com", "three@example.com", "one@example.com", "bad"],
     });
     assert.equal(sent.status, 200);
     const invites = ((await sent.json()) as { sent: Array<{ id: string; email: string }> }).sent;
@@ -690,34 +725,69 @@ test("a free host already in an external channel is refused a send to another, a
   assert.equal((await send(world, fresh.id, ["second@example.com"])).status, 200);
 });
 
-test("a free host's open invites count at send: a channel with one takes the free plan's one external channel until it is withdrawn", async ({ app }) => {
+/** Sends one external invite to `email` through the route, and returns its emailed token. */
+async function sendForToken(world: World, channelId: string, email: string): Promise<string> {
+  const mail = captureEmails();
+  try {
+    const response = await world.call("owner", "POST", `${channelId}/external-invites`, { emails: [email] });
+    assert.equal(response.status, 200, await response.clone().text());
+    const delivery = mail.deliveries.find((row) => row.to === email);
+    assert.ok(delivery, `an invite emailed to ${email}`);
+    return tokenOf(delivery);
+  } finally {
+    mail.stop();
+  }
+}
+
+function acceptAsGuest(baseUrl: string, as: string, token: string) {
+  return fetch(`${baseUrl}/api/external-invites/${token}/accept-as-guest`, { method: "POST", headers: { Authorization: `Bearer ${as}` } });
+}
+
+// cindyz: only a channel that is actually external takes a Free server's one
+// external channel; an open invite does not. The accept is the check.
+test("a free host's open invites do not take its one external channel: it invites to two channels at once, the first accepted takes it, and the other is refused at accept and at send", async ({ app }) => {
   const world = await seedWorld(app.baseUrl);
   // No Guest: the free host has no external channel yet.
   await getDb().delete(serverMembers).where(and(eq(serverMembers.serverId, world.server.id), eq(serverMembers.userId, world.guest.id)));
   const first = await createChannel(world.server.id, `ext-first-${world.tag}`, undefined, "private", { type: "user", id: world.owner.id });
   const second = await createChannel(world.server.id, `ext-second-${world.tag}`, undefined, "private", { type: "user", id: world.owner.id });
+  const third = await createChannel(world.server.id, `ext-third-${world.tag}`, undefined, "private", { type: "user", id: world.owner.id });
+  const alice = await seedUser(`ext-alice-${world.tag}`);
+  const bob = await seedUser(`ext-bob-${world.tag}`);
+  const availability = async () => (await world.call("owner", "GET", "external-availability")).json();
 
-  const sent = await send(world, first.id, ["one@example.com"]);
-  assert.equal(sent.status, 200);
-  // The same channel takes more; another is refused while the invite is open.
-  assert.equal((await send(world, first.id, ["two@example.com"])).status, 200);
-  await expectRefusal(await send(world, second.id, ["three@example.com"]), "free_external_limit");
-  await expectRefusal(await world.call("owner", "POST", `${second.id}/external-invites/preview`, { emails: ["three@example.com"] }), "free_external_limit");
+  // An open invite to the first channel blocks neither another channel's review and send, nor Create Channel's External.
+  const toFirst = await sendForToken(world, first.id, alice.email);
+  const preview = await world.call("owner", "POST", `${second.id}/external-invites/preview`, { emails: [bob.email] });
+  assert.equal(preview.status, 200, await preview.clone().text());
+  assert.equal((await world.call("owner", "POST", "external-invites/preview", { emails: [bob.email] })).status, 200, "the review before Create Channel");
+  assert.deepEqual(await availability(), { freeLimitReached: false });
+  const toSecond = await sendForToken(world, second.id, bob.email);
+  assert.deepEqual(await availability(), { freeLimitReached: false }, "two channels with open invites, neither external yet");
 
-  // Create Channel's External reads the same rule.
-  const availability = await world.call("owner", "GET", "external-availability");
-  assert.equal(availability.status, 200);
-  assert.deepEqual(await availability.json(), { freeLimitReached: true });
+  // The first accepted takes the one external channel.
+  const accepted = await acceptAsGuest(app.baseUrl, await login(app.baseUrl, alice.email), toFirst);
+  assert.equal(accepted.status, 200, await accepted.clone().text());
+  assert.deepEqual(await availability(), { freeLimitReached: true });
 
-  // Withdrawn (and an expired one counts no more than a withdrawn one), the other channel can invite.
-  for (const invite of await inviteRows(first.id)) {
-    assert.equal((await world.call("owner", "DELETE", `${first.id}/external-invites/${invite.id}`)).status, 200);
+  // The other channel's open invite is refused at accept: the host's limit, not told to the invitee.
+  const refused = await expectRefusal(await acceptAsGuest(app.baseUrl, await login(app.baseUrl, bob.email), toSecond), "free_external_limit");
+  assert.deepEqual({ side: refused.limitSide, server: refused.limitServerId }, { side: "host", server: world.server.id });
+  assert.equal(/free|plan|upgrade/i.test(String(refused.error)), false, "the invitee is not told the host's plan");
+  const [bobSeat] = await getDb().select().from(serverMembers).where(and(eq(serverMembers.serverId, world.server.id), eq(serverMembers.userId, bob.id)));
+  assert.equal(bobSeat, undefined, "not admitted");
+  assert.deepEqual((await inviteRows(second.id)).map((row) => row.status), ["pending"], "left open, for an upgrade");
+
+  // And at send, to that channel and to a new one; the external one keeps inviting.
+  for (const channelId of [second.id, third.id]) {
+    const body = await expectRefusal(await send(world, channelId, ["more@example.com"]), "free_external_limit");
+    assert.match(String(body.error), /already does\. Upgrade/);
+    await expectRefusal(await world.call("owner", "POST", `${channelId}/external-invites/preview`, { emails: ["more@example.com"] }), "free_external_limit");
   }
-  assert.deepEqual(await (await world.call("owner", "GET", "external-availability")).json(), { freeLimitReached: false });
-  assert.equal((await send(world, second.id, ["three@example.com"])).status, 200);
+  assert.equal((await send(world, first.id, ["more@example.com"])).status, 200, "the channel that is external keeps inviting");
 });
 
-test("external-availability is for the server's owners and admins, with the flag on", async ({ app }) => {
+test("external-availability is for the server's owners and admins", async ({ app }) => {
   const world = await seedWorld(app.baseUrl);
   // seedWorld's room is external and the server free.
   assert.deepEqual(await (await world.call("admin", "GET", "external-availability")).json(), { freeLimitReached: true });
@@ -726,8 +796,6 @@ test("external-availability is for the server's owners and admins, with the flag
   }
   await getDb().update(servers).set({ plan: "pro" }).where(eq(servers.id, world.server.id));
   assert.deepEqual(await (await world.call("owner", "GET", "external-availability")).json(), { freeLimitReached: false });
-  await getDb().delete(featureFlagRules).where(eq(featureFlagRules.flagKey, EXTERNAL_CHANNELS_FEATURE_FLAG_KEY));
-  assert.equal((await world.call("owner", "GET", "external-availability")).status, 404);
 });
 
 test(`a send counts the channel's ${EXTERNAL_CHANNEL_MAX_SLOTS} slots with its open invites: the preview says how many are left, a send past them is refused whole`, async ({ app }) => {
@@ -765,7 +833,6 @@ test(`a send counts the channel's ${EXTERNAL_CHANNEL_MAX_SLOTS} slots with its o
 async function seedHostedJoint(world: World, baseUrl: string) {
   const peerOwner = await seedUser(`ext-jpeer-${world.tag}`);
   const peer = await createServer("Joint Peer", `ext-jpeer-${world.tag}`, peerOwner.id);
-  await enableExternalChannelsFlag(peer.id);
   const joint = await seedJointChannel({ name: `ext-joint-${world.tag}`, serverIds: [world.server.id, peer.id], createdByUserId: world.owner.id });
   const [hostProjection, peerProjection] = joint.projections;
   for (const user of [world.owner, world.admin, world.member]) await addHuman(hostProjection!.id, user.id);
@@ -875,7 +942,7 @@ async function sendWith(world: World, channelId: string, body: Record<string, un
   }
 }
 
-test("Invite to connect: a checked member is added to the channel and sent an ordinary invite (its own email and link, listed, resent as one); an unchecked member is only added", async ({ app }) => {
+test("a member not in the channel, checked or not, is added to it and sent a member's invite (its own email and link, listed, resent as one)", async ({ app }) => {
   const world = await seedWorld(app.baseUrl);
   const checked = await seedHostMember(world, "checked");
   const unchecked = await seedHostMember(world, "unchecked");
@@ -886,14 +953,15 @@ test("Invite to connect: a checked member is added to the channel and sent an or
   });
   assert.equal(response.status, 200);
   const body = (await response.json()) as { sent: Array<{ id: string; email: string }>; added: string[] };
-  assert.deepEqual(body.sent.map((invite) => invite.email).sort(), ["outside@example.com", checked.email].sort());
+  assert.deepEqual(body.sent.map((invite) => invite.email).sort(), ["outside@example.com", checked.email, unchecked.email].sort());
   assert.deepEqual(body.added.sort(), [checked.email, unchecked.email].sort());
-  assert.deepEqual(deliveries.map((delivery) => delivery.to).sort(), ["outside@example.com", checked.email].sort());
+  assert.deepEqual(deliveries.map((delivery) => delivery.to).sort(), ["outside@example.com", checked.email, unchecked.email].sort());
   assert.equal(await isInChannel(world.room.id, checked.id), true, "the checked member is added directly");
   assert.equal(await isInChannel(world.room.id, unchecked.id), true, "the unchecked member too");
   const rows = await inviteRows(world.room.id);
   assert.deepEqual(rows.map((row) => ({ email: row.email, origin: row.origin, status: row.status, member: row.sentToHostMember })).sort((a, b) => a.email.localeCompare(b.email)), [
     { email: checked.email, origin: "external_invite", status: "pending", member: true },
+    { email: unchecked.email, origin: "external_invite", status: "pending", member: true },
     { email: "outside@example.com", origin: "external_invite", status: "pending", member: false },
   ].sort((a, b) => a.email.localeCompare(b.email)));
   const memberInvite = rows.find((row) => row.email === checked.email)!;
@@ -913,53 +981,88 @@ test("Invite to connect: a checked member is added to the channel and sent an or
   assert.equal((await world.call("owner", "DELETE", `${world.room.id}/external-invites/${resent.id}`)).status, 200, "withdrawn as any invite");
 });
 
-test("Invite to connect: a member already in the channel, checked, is sent a member's invite and not added again; unchecked, nothing; the channel's own Guest, nothing", async ({ app }) => {
+test("the sender's own address is never sent anything: listed only as `self` in the preview and the send's skipped, whatever its case", async ({ app }) => {
+  const world = await seedWorld(app.baseUrl);
+  const emails = [world.owner.email.toUpperCase(), world.member.email, "outside@example.com"];
+  const preview = await world.call("owner", "POST", `${world.room.id}/external-invites/preview`, { emails });
+  assert.equal(preview.status, 200);
+  const shown = (await preview.json()) as { valid: string[]; alreadyInChannel: string[]; alreadyInChannelMembers: string[]; self: string[] };
+  assert.deepEqual(shown.self, [world.owner.email]);
+  assert.deepEqual(shown.valid, ["outside@example.com"]);
+  assert.equal(shown.alreadyInChannel.includes(world.owner.email), false, "only under self");
+  assert.equal(shown.alreadyInChannelMembers.includes(world.owner.email), false, "only under self");
+
+  // An older page sends it anyway (and names it in the old checkbox field): the server skips it.
+  const { response, deliveries } = await sendWith(world, world.room.id, { emails, connectInviteMemberEmails: [world.owner.email] });
+  assert.equal(response.status, 200);
+  const body = (await response.json()) as { sent: Array<{ email: string }>; skipped: { self: string[] } };
+  assert.deepEqual(body.skipped.self, [world.owner.email]);
+  assert.deepEqual(body.sent.map((invite) => invite.email).sort(), ["outside@example.com", world.member.email].sort());
+  assert.equal(deliveries.some((delivery) => delivery.to === world.owner.email), false, "no email to the sender");
+  assert.equal((await inviteRows(world.room.id)).some((row) => row.email === world.owner.email), false, "no invite row for the sender");
+});
+
+test("a member already in the channel is always sent a member's invite and not added again, checkbox or not; the channel's own Guest, nothing", async ({ app }) => {
   const world = await seedWorld(app.baseUrl);
   const before = await getDb().select({ userId: channelHumans.userId }).from(channelHumans).where(eq(channelHumans.channelId, world.room.id));
   const { response, deliveries } = await sendWith(world, world.room.id, {
     emails: [world.member.email, world.admin.email, world.guest.email],
+    // The old "Invite to connect" checkbox, from an older client: accepted, changes nothing.
     connectInviteMemberEmails: [world.member.email, world.guest.email],
   });
   assert.equal(response.status, 200);
   const body = (await response.json()) as { sent: Array<{ email: string }>; added: string[]; skipped: { alreadyInChannel: string[]; alreadyInChannelMembers: string[] } };
-  assert.deepEqual(body.sent.map((invite) => invite.email), [world.member.email]);
+  assert.deepEqual(body.sent.map((invite) => invite.email).sort(), [world.member.email, world.admin.email].sort(), "both members, checked or not");
   assert.deepEqual(body.added, [], "already in: not added again");
   assert.deepEqual(body.skipped.alreadyInChannel.sort(), [world.member.email, world.admin.email, world.guest.email].sort());
   assert.deepEqual(body.skipped.alreadyInChannelMembers.sort(), [world.member.email, world.admin.email].sort(), "the channel's Guest is not a member of the host");
-  assert.deepEqual(deliveries.map((delivery) => delivery.to), [world.member.email]);
-  assert.deepEqual((await inviteRows(world.room.id)).map((row) => ({ email: row.email, member: row.sentToHostMember, status: row.status })), [
+  assert.deepEqual(deliveries.map((delivery) => delivery.to).sort(), [world.member.email, world.admin.email].sort());
+  assert.deepEqual((await inviteRows(world.room.id)).map((row) => ({ email: row.email, member: row.sentToHostMember, status: row.status })).sort((a, b) => a.email.localeCompare(b.email)), [
     { email: world.member.email, member: true, status: "pending" },
-  ]);
+    { email: world.admin.email, member: true, status: "pending" },
+  ].sort((a, b) => a.email.localeCompare(b.email)));
   const after = await getDb().select({ userId: channelHumans.userId }).from(channelHumans).where(eq(channelHumans.channelId, world.room.id));
   assert.equal(after.length, before.length, "no membership changed");
 
-  // A public channel the member is already in (added unchecked, which sends
-  // nothing): their invite makes it private, as any send that invites.
+  // A public channel the member is already in: a member's invite, with no
+  // checkbox, which leaves it public.
   const room = await createChannel(world.server.id, `ext-pubin-${world.tag}`, undefined, "channel", { type: "user", id: world.owner.id });
   const typeOf = async () => (await getDb().select({ type: channels.type }).from(channels).where(eq(channels.id, room.id)))[0]!.type;
   const joiner = await seedHostMember(world, "pubin");
-  assert.equal((await sendWith(world, room.id, { emails: [joiner.email], makePrivate: true })).response.status, 200);
-  assert.equal(await isInChannel(room.id, joiner.id), true);
-  assert.equal((await sendWith(world, room.id, { emails: [joiner.email], makePrivate: true })).response.status, 200);
-  assert.equal(await typeOf(), "channel", "unchecked: nothing sent, still public");
-  const checked = await sendWith(world, room.id, { emails: [joiner.email], makePrivate: true, connectInviteMemberEmails: [joiner.email] });
-  assert.equal(checked.response.status, 200);
-  assert.deepEqual(checked.deliveries.map((delivery) => delivery.to), [joiner.email]);
-  assert.equal(await typeOf(), "private");
+  await addHuman(room.id, joiner.id);
+  const sent = await sendWith(world, room.id, { emails: [joiner.email] });
+  assert.equal(sent.response.status, 200);
+  assert.deepEqual(sent.deliveries.map((delivery) => delivery.to), [joiner.email]);
+  assert.equal(await typeOf(), "channel", "a member's invite never makes it private");
   assert.deepEqual((await inviteRows(room.id)).map((row) => row.sentToHostMember), [true]);
 });
 
-test("Invite to connect on a public channel: only a send that invites someone makes it private", async ({ app }) => {
+test("on a public channel only an outsider's invite makes it private (and needs makePrivate); members' invites leave it public and need no makePrivate", async ({ app }) => {
   const world = await seedWorld(app.baseUrl);
   const member = await seedHostMember(world, "pubmember");
   const room = await createChannel(world.server.id, `ext-pub-${world.tag}`, undefined, "channel", { type: "user", id: world.owner.id });
   const typeOf = async () => (await getDb().select({ type: channels.type }).from(channels).where(eq(channels.id, room.id)))[0]!.type;
+  await addHuman(room.id, member.id);
   assert.equal((await sendWith(world, room.id, { emails: [member.email], makePrivate: true })).response.status, 200);
-  assert.equal(await typeOf(), "channel", "adding a member only, as before");
+  assert.equal(await typeOf(), "channel", "a member already in it: a member's invite, still public");
   const other = await seedHostMember(world, "pubmember2");
-  const { response } = await sendWith(world, room.id, { emails: [other.email], makePrivate: true, connectInviteMemberEmails: [other.email] });
+  // Not in the channel: added, and always sent a member's invite (no
+  // checkbox); no makePrivate needed, and the channel stays public.
+  const { response, deliveries } = await sendWith(world, room.id, { emails: [other.email] });
   assert.equal(response.status, 200);
-  assert.equal(await typeOf(), "private", "a member's invite is an invite sent");
+  assert.deepEqual(deliveries.map((delivery) => delivery.to), [other.email]);
+  assert.equal(await isInChannel(room.id, other.id), true);
+  const checkedIn = await sendWith(world, room.id, { emails: [member.email], connectInviteMemberEmails: [member.email] });
+  assert.equal(checkedIn.response.status, 200, "a checked member already in it: no makePrivate needed either");
+  assert.equal(await typeOf(), "channel", "members' invites never make it private");
+  // An outsider's invite still needs makePrivate, and makes it private.
+  const refused = await sendWith(world, room.id, { emails: ["pub-outsider@example.com"] });
+  assert.equal(refused.response.status, 400);
+  assert.equal(((await refused.response.json()) as { code: string }).code, "make_private_required");
+  // A paid host: the free plan's one external channel is seedWorld's room.
+  await getDb().update(servers).set({ plan: "pro" }).where(eq(servers.id, world.server.id));
+  assert.equal((await sendWith(world, room.id, { emails: ["pub-outsider@example.com"], makePrivate: true })).response.status, 200);
+  assert.equal(await typeOf(), "private", "an outsider's invite makes it private");
   const malformed = await world.call("owner", "POST", `${room.id}/external-invites`, { emails: [other.email], connectInviteMemberEmails: "x" });
   assert.equal(malformed.status, 400);
   assert.equal(((await malformed.json()) as { code: string }).code, "invalid_input");
@@ -980,8 +1083,9 @@ test("Invite to connect takes none of the channel's slots, even when it is full,
   await expectRefusal(await send(world, world.room.id, ["late@example.com"]), "channel_full");
 
   // Free plan: a host with no external channel yet. A member's invite to one
-  // channel does not take the one external channel; an ordinary invite to
-  // another does, and the first still takes members' invites, not outsiders'.
+  // channel does not take the one external channel; nor does an open
+  // ordinary invite to another (cindyz: only an external channel takes it),
+  // so the first still takes members' invites and outsiders' alike.
   const fresh = await seedWorld(app.baseUrl);
   await getDb().delete(serverMembers).where(and(eq(serverMembers.serverId, fresh.server.id), eq(serverMembers.userId, fresh.guest.id)));
   const first = await createChannel(fresh.server.id, `ext-mfirst-${fresh.tag}`, undefined, "private", { type: "user", id: fresh.owner.id });
@@ -992,8 +1096,8 @@ test("Invite to connect takes none of the channel's slots, even when it is full,
   assert.deepEqual(await (await fresh.call("owner", "GET", "external-availability")).json(), { freeLimitReached: false }, "no allowance taken");
   assert.equal((await send(fresh, second.id, ["outsider@example.com"])).status, 200, "the other channel may still be the external one");
   assert.equal((await sendWith(fresh, first.id, { emails: [m2.email], connectInviteMemberEmails: [m2.email] })).response.status, 200, "a member's invite needs no allowance");
-  await expectRefusal(await send(fresh, first.id, ["third@example.com"]), "free_external_limit");
-  assert.deepEqual((await inviteRows(first.id)).map((row) => row.sentToHostMember), [true, true]);
+  assert.equal((await send(fresh, first.id, ["third@example.com"])).status, 200, "an open invite elsewhere takes no allowance either");
+  assert.deepEqual((await inviteRows(first.id)).map((row) => row.sentToHostMember).sort(), [false, true, true]);
 });
 
 test("Invite to connect, the invitee's page: no guest way in while they are a member of the host (the accept refuses it), connecting a server offered; once they left the host it is an ordinary invite and they may join as a guest", async ({ app }) => {
@@ -1004,13 +1108,20 @@ test("Invite to connect, the invitee's page: no guest way in while they are a me
   assert.equal(response.status, 200);
   const token = tokenOf(deliveries.find((delivery) => delivery.to === member.email)!);
   const auth = { Authorization: `Bearer ${await login(app.baseUrl, member.email)}` };
-  type Page = { options: { guest: boolean; connect: { servers: Array<{ id: string }>; slotsLeft?: number }; newServer: boolean } };
+  type Page = {
+    alreadyInChannel: boolean;
+    openChannel?: { serverId: string; channelId: string; channelName: string };
+    options: { guest: boolean; connect: { servers: Array<{ id: string }>; slotsLeft?: number }; newServer: boolean };
+  };
   const page = async () => {
     const answer = await fetch(`${app.baseUrl}/api/external-invites/${token}`, { headers: auth });
     assert.equal(answer.status, 200);
     return (await answer.json()) as Page;
   };
   const asMember = await page();
+  assert.equal(await isInChannel(world.room.id, member.id), true, "the send added them");
+  assert.equal(asMember.alreadyInChannel, true, "told they are in the channel already");
+  assert.deepEqual(asMember.openChannel, { serverId: world.server.id, channelId: world.room.id, channelName: world.room.name });
   assert.equal(asMember.options.guest, false, "no guest way in for a member of the host");
   assert.deepEqual(asMember.options.connect.servers.map((server) => server.id), [own.id]);
   // The host and seedWorld's Guest: the member's invite gives back no slot of its own.
@@ -1021,10 +1132,76 @@ test("Invite to connect, the invitee's page: no guest way in while they are a me
   assert.equal(((await refused.json()) as { code: string }).code, "already_member");
 
   await removeMember(world.server.id, member.id, { reason: "left", actorUserId: member.id });
-  assert.equal((await page()).options.guest, true, "left the host: the invite is an ordinary one");
+  const left = await page();
+  assert.equal(left.options.guest, true, "left the host: the invite is an ordinary one");
+  assert.equal(left.alreadyInChannel, false);
+  assert.equal(left.openChannel, undefined);
   const accepted = await fetch(`${app.baseUrl}/api/external-invites/${token}/accept-as-guest`, { method: "POST", headers: auth });
   assert.equal(accepted.status, 200, await accepted.clone().text());
   const [seat] = await getDb().select({ role: serverMembers.role, guestChannelId: serverMembers.guestChannelId }).from(serverMembers)
     .where(and(eq(serverMembers.serverId, world.server.id), eq(serverMembers.userId, member.id)));
   assert.deepEqual(seat, { role: "guest", guestChannelId: world.room.id });
+});
+
+test("a member the send adds, no checkbox: their invite page says they are in the channel and offers only connecting (their server, a new one); the inviter lists it as pending until it is used or runs out", async ({ app }) => {
+  const world = await seedWorld(app.baseUrl);
+  const member = await seedHostMember(world, "nocheck");
+  const own = await createServer("No-check member's own", `ext-nocheck-${world.tag}`, member.id);
+  const { response, deliveries } = await sendWith(world, world.room.id, { emails: [member.email] });
+  assert.equal(response.status, 200);
+  assert.deepEqual(((await response.json()) as { added: string[] }).added, [member.email]);
+  assert.equal(await isInChannel(world.room.id, member.id), true);
+  const delivery = deliveries.find((candidate) => candidate.to === member.email);
+  assert.ok(delivery, "emailed without the checkbox");
+  // The member's variant: in the channel already, then connecting; never "join".
+  assert.match(delivery.subject, /^You're in #/);
+  assert.match(delivery.html, /You're in <strong>#/);
+  assert.doesNotMatch(delivery.html, /added you/);
+  assert.doesNotMatch(delivery.html, /as a guest/);
+  const [row] = (await inviteRows(world.room.id)).filter((candidate) => candidate.email === member.email);
+  assert.deepEqual({ status: row!.status, member: row!.sentToHostMember }, { status: "pending", member: true });
+
+  const answer = await fetch(`${app.baseUrl}/api/external-invites/${tokenOf(delivery)}`, {
+    headers: { Authorization: `Bearer ${await login(app.baseUrl, member.email)}` },
+  });
+  assert.equal(answer.status, 200);
+  const page = (await answer.json()) as {
+    alreadyInChannel: boolean;
+    openChannel?: { serverId: string; channelId: string; channelName: string };
+    options: { guest: boolean; connect: { servers: Array<{ id: string }> }; newServer: boolean };
+  };
+  assert.equal(page.alreadyInChannel, true);
+  assert.deepEqual(page.openChannel, { serverId: world.server.id, channelId: world.room.id, channelName: world.room.name });
+  assert.deepEqual(
+    { guest: page.options.guest, servers: page.options.connect.servers.map((server) => server.id), newServer: page.options.newServer },
+    { guest: false, servers: [own.id], newServer: true },
+  );
+
+  // An outsider's page does not say so.
+  const outsider = await seedUser(`ext-nocheck-out-${world.tag}`);
+  const outsiderSend = await sendWith(world, world.room.id, { emails: [outsider.email] });
+  assert.equal(outsiderSend.response.status, 200);
+  const outsiderPage = await fetch(`${app.baseUrl}/api/external-invites/${tokenOf(outsiderSend.deliveries[0]!)}`, {
+    headers: { Authorization: `Bearer ${await login(app.baseUrl, outsider.email)}` },
+  });
+  assert.equal(outsiderPage.status, 200);
+  const outsiderBody = (await outsiderPage.json()) as { alreadyInChannel: boolean; openChannel?: unknown };
+  assert.equal(outsiderBody.alreadyInChannel, false);
+  assert.equal(outsiderBody.openChannel, undefined);
+
+  const listedEmails = async () => ((await (await world.call("owner", "GET", `${world.room.id}/external-invites`)).json()) as { invites: Array<{ email: string }> })
+    .invites.map((invite) => invite.email);
+  assert.ok((await listedEmails()).includes(member.email), "listed as invited, not used yet");
+  // Used (a server connected with it): no longer listed.
+  await getDb().update(channelExternalInvites).set({ status: "accepted", outcome: "server", acceptedUserId: member.id, decidedAt: new Date() })
+    .where(eq(channelExternalInvites.id, row!.id));
+  assert.equal((await listedEmails()).includes(member.email), false, "used: not listed");
+
+  // Another member's invite that ran out: no longer listed either.
+  const other = await seedHostMember(world, "nocheck2");
+  assert.equal((await sendWith(world, world.room.id, { emails: [other.email] })).response.status, 200);
+  assert.ok((await listedEmails()).includes(other.email));
+  await getDb().update(channelExternalInvites).set({ expiresAt: new Date(Date.now() - 1000) })
+    .where(and(eq(channelExternalInvites.channelId, world.room.id), eq(channelExternalInvites.email, other.email)));
+  assert.equal((await listedEmails()).includes(other.email), false, "expired: not listed");
 });

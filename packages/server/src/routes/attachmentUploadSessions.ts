@@ -174,7 +174,7 @@ async function canCreateUploadSession(
   context: Extract<AttachmentUploadSessionContext, { userId: string }>,
   input: CreateAttachmentUploadSessionInput,
   /** A refusal that is a plan paywall (paywall_hit); `usage` with the monthly quota's. */
-  onPaywall: (gate: "upload_file_size" | "upload_monthly_quota" | "joint_channel_read_only", usage?: PaywallHitUsage) => void,
+  onPaywall: (gate: "upload_file_size" | "upload_monthly_quota", usage?: PaywallHitUsage) => void,
 ): Promise<AttachmentUploadSessionResult | null> {
   const { channelId, sizeBytes } = input;
   const canAccess = await channelService.canUserAccessChannel(channelId, context.userId, context.serverId);
@@ -185,10 +185,7 @@ async function canCreateUploadSession(
     return { status: 403, body: forbiddenBody };
   }
   const billingReadOnly = await getChannelBillingReadOnly(channelId, context.serverId);
-  if (billingReadOnly) {
-    if (billingReadOnly.reason === "joint_over_limit") onPaywall("joint_channel_read_only");
-    return { status: 403, body: forbiddenBody };
-  }
+  if (billingReadOnly) return { status: 403, body: forbiddenBody };
   if (await isChannelReadOnlyByQuota(channelId, context.serverId)) {
     return { status: 403, body: forbiddenBody };
   }

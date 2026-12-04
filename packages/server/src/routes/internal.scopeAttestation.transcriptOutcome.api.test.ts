@@ -2,7 +2,7 @@
 // counts, request id, and the new transcript_outcome attachment kind.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { SCOPE_ATTESTATION_MAX_CHARS } from "@botiverse/raft-shared";
+import { FEEDBACK_DIAGNOSTICS_BUNDLE_MAX_UPLOAD_BYTES, SCOPE_ATTESTATION_MAX_CHARS } from "@botiverse/raft-shared";
 import { fixturePasswordHash } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
 import { openTestApp } from "../test/integration/app";
@@ -123,6 +123,35 @@ test("S2 transcript_outcome kind: own key prefix (never trace-bundles/), JSON+gz
     assert.equal((await outcome({ agentId: undefined })).status, 400, "agent required");
     assert.equal((await outcome({ agentId: elsewhereAgentId })).status, 403, "agent on another machine");
     assert.equal((await outcome({ agentId: randomUUID() })).status, 403, "unknown agent");
+  });
+});
+
+test("S2b computer_diagnostics_bundle kind (#132): own key prefix, application/zip with no encoding, 10 MiB cap, request id required, agent on THIS machine", async () => {
+  await withSigningApp(async (app) => {
+    const { server, machine, apiKey, agentId, elsewhereAgentId } = await seed();
+    const bundle = (extra: Record<string, unknown>) => sign(app.baseUrl, apiKey, {
+      feedbackAttachmentKind: "computer_diagnostics_bundle",
+      feedbackReportId: "6f1c2a52-0d4e-4c8b-9a51-3e2f7b9d1c40",
+      agentId,
+      feedbackTranscriptRequestId: "req-1",
+      bundleContentType: "text/html",
+      bundleContentEncoding: "gzip",
+      feedbackTranscriptContent: "native_session_file",
+      ...extra,
+    });
+    const ok = await bundle({ bundleSizeBytes: FEEDBACK_DIAGNOSTICS_BUNDLE_MAX_UPLOAD_BYTES });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.metadata.feedbackAttachmentKind, "computer_diagnostics_bundle");
+    assert.match(String(ok.metadata.objectKey), new RegExp(`^feedback-diagnostics-bundles/${server.id}/${machine.id}/[0-9a-f-]+\\.zip$`));
+    assert.equal(ok.metadata.bundleContentType, "application/zip");
+    assert.equal("bundleContentEncoding" in ok.metadata, false, "stored as uploaded, never as gzip");
+    assert.equal(ok.metadata.maxBytes, FEEDBACK_DIAGNOSTICS_BUNDLE_MAX_UPLOAD_BYTES);
+    assert.equal("feedbackTranscriptContent" in ok.metadata, false);
+
+    assert.equal((await bundle({ bundleSizeBytes: FEEDBACK_DIAGNOSTICS_BUNDLE_MAX_UPLOAD_BYTES + 1 })).status, 400, "size bounded at signing");
+    assert.equal((await bundle({ feedbackTranscriptRequestId: undefined })).status, 400, "request id required");
+    assert.equal((await bundle({ feedbackReportId: undefined })).status, 400, "report required");
+    assert.equal((await bundle({ agentId: elsewhereAgentId })).status, 403, "agent on another machine");
   });
 });
 

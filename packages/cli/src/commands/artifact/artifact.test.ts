@@ -140,7 +140,7 @@ test("read: no artifact, an unrecognised link and a bad --rev fail before any re
   assert.equal(missing.suggestedNextAction, "List the ones you can see: raft artifact list");
 
   const link = await rejects(artifactReadCommand.handler(h.ctx, "https://example.com/x", {}));
-  assert.equal(link.code, "INVALID_ARTIFACT_REF");
+  assert.equal(link.code, undefined);
   assert.equal(link.message, `"https://example.com/x" isn't a link to an artifact.`);
   assert.equal(link.suggestedNextAction, "Pass the artifact's id, its link as shared, or its exact title; to find one: raft artifact list");
 
@@ -162,7 +162,7 @@ test("read: the Server's NOT_VISIBLE and ARTIFACTS_NOT_ENABLED become their own 
   const sentence = "2 artifacts you can see are called that: pass the id of the one you mean instead (pt_a, pt_b).";
   const several = harness({ status: 409, errorCode: "AMBIGUOUS_ARTIFACT_NAME", error: sentence, errorBody: { error: sentence, code: "AMBIGUOUS_ARTIFACT_NAME", next: RAFT_HINTS.artifactRead({ artifact: "pt_a" }), details: { ref: "Q3 report", candidates: [{ id: "pt_a", title: "Q3 report", home: { kind: "server" } }, { id: "pt_b", title: "Q3 Report", home: { kind: "server" } }] } } });
   const a = await rejects(artifactReadCommand.handler(several.ctx, "Q3 report", {}));
-  assert.equal(a.code, "AMBIGUOUS_ARTIFACT_NAME");
+  assert.equal(a.code, undefined);
   assert.equal(a.message, sentence);
   assert.equal(a.suggestedNextAction, "raft artifact read pt_a");
 
@@ -193,7 +193,8 @@ test("comments: path and --all go to the query; a path with .. is refused withou
 
   const refused = harness({ data: {} });
   const e = await rejects(artifactCommentsCommand.handler(refused.ctx, "pt_abc", { path: "../secret" }));
-  assert.equal(e.code, "INVALID_PATH");
+  assert.equal(e.code, undefined);
+  assert.match(e.message, /\.\.\/secret/);
   assert.equal(e.suggestedNextAction, "Use a path as listed by raft artifact read pt_abc --files");
   assert.deepEqual(refused.requests, []);
 });
@@ -212,7 +213,7 @@ test("download: one encoded path segment, bytes written as they are, receipt nam
     const noFile = "Version 12 of this artifact has no file at that path: use a path exactly as its file list shows it.";
     const missing = harness({ status: 404, errorCode: "FILE_NOT_FOUND", error: noFile, errorBody: { error: noFile, code: "FILE_NOT_FOUND", next: RAFT_HINTS.artifactRead({ artifact: "pt_abc", version: 12, files: true }), details: { path: "nope.png", version: 12 } } });
     const e = await rejects(artifactDownloadCommand.handler(missing.ctx, "pt_abc", "nope.png", { output }));
-    assert.equal(e.code, "FILE_NOT_FOUND");
+    assert.equal(e.code, undefined);
     assert.equal(e.message, noFile);
     assert.equal(e.suggestedNextAction, "raft artifact read pt_abc --rev 12 --files");
 
@@ -303,7 +304,7 @@ test("argv: a CLI too old for Artifacts prints the Server's sentence (how to upg
   assert.equal(e.message, UPGRADE_ERROR);
 });
 
-test("argv: download writes the file; the Server's FILE_NOT_FOUND on the binary route keeps its code", async () => {
+test("argv: download writes the file; the Server's refusal of a missing file on the binary route keeps its sentence and step", async () => {
   const dir = mkdtempSync(join(tmpdir(), "raft-artifact-argv-"));
   const output = join(dir, "logo.png");
   try {
@@ -315,7 +316,7 @@ test("argv: download writes the file; the Server's FILE_NOT_FOUND on the binary 
     const noFile = "Version 12 of this artifact has no file at that path: use a path exactly as its file list shows it.";
     const missing = await runArgv(["artifact", "download", "pt_abc", "nope.png", "--output", output], { status: 404, errorCode: "FILE_NOT_FOUND", error: noFile, errorBody: { error: noFile, code: "FILE_NOT_FOUND", next: RAFT_HINTS.artifactRead({ artifact: "pt_abc", files: true }) } });
     const text = `${missing.stderr}${missing.error instanceof Error ? missing.error.message : ""}${missing.error instanceof CliError ? ` ${missing.error.code} ${missing.error.suggestedNextAction}` : ""}`;
-    assert.ok(text.includes("FILE_NOT_FOUND"), text);
+    assert.ok(text.includes(noFile) && !text.includes("FILE_NOT_FOUND") && !text.includes("Code:"), text);
     assert.ok(text.includes("raft artifact read pt_abc --files"), text);
   } finally {
     rmSync(dir, { recursive: true, force: true });

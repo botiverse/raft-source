@@ -1,7 +1,7 @@
 import type { ReminderStatus, ReminderSummary } from "@botiverse/raft-shared";
 import type { ApiClient } from "../../client";
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
-import { cliError } from "../../core/errors";
+import { cliError, type CliErrorCode } from "../../core/errors";
 import { parseReminderIdInput } from "../../apps/reminder/sealGuard";
 
 export async function resolveReminderId(
@@ -10,7 +10,7 @@ export async function resolveReminderId(
   opts: {
     statuses?: ReminderStatus[];
     all?: boolean;
-    failureCode: string;
+    failureCode?: CliErrorCode;
   },
 ): Promise<string> {
   const trimmed = parseReminderIdInput(id).id;
@@ -35,7 +35,7 @@ export async function resolveReminderId(
     throw cliError("NOT_FOUND", `No ${scope} matches id prefix '${trimmed}'.`);
   }
   if (matches.length > 1) {
-    throw cliError("AMBIGUOUS", `Ambiguous id prefix '${trimmed}' matches ${matches.length} reminders; pass a longer id.`);
+    throw cliError(undefined, `Ambiguous id prefix '${trimmed}' matches ${matches.length} reminders; pass a longer id.`);
   }
   return matches[0].reminderId;
 }

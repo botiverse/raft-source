@@ -9,3 +9,14 @@
 //   to a smaller home, every socket leaves its rooms (a page still open is
 //   checked again when it next watches).
 export { announceObjectChanged, forgetObjectWatchers } from "../services/objectWatchRealtime";
+export {
+  AGENT_OBJECT_WORKING_TTL_MS,
+  cancelAgentWorkingObject,
+  clearAgentWorkingObject,
+  clearAgentWorkingObjects,
+  confirmAgentWorkingObject,
+  prepareAgentWorkingObject,
+  readAgentWorkingObject,
+  type AgentObjectWorkingState,
+  type PreparedAgentObjectWorking,
+} from "../services/agentObjectWorking";

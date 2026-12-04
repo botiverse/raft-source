@@ -6,7 +6,7 @@ import api from "../../api/client";
 import type { Channel } from "../../store/channelStore";
 import type { ConversationContext, Message } from "../../store/messageStore";
 import { channelLabel } from "../pickers/ChannelPicker";
-import { isJointChannelReadOnly } from "../../utils/jointChannelLimit";
+import { isExternalFreezeActive } from "../../utils/jointChannelLimit";
 
 export { MAX_FORWARD_DESTINATIONS, MAX_FORWARD_MESSAGES };
 export type MobileForwardStep = "targets" | "preview" | "detail";
@@ -15,7 +15,7 @@ export type JoinActionStatus = "idle" | "joining";
 export function canForwardToTarget(channel: Channel): boolean {
   if (channel.archivedAt || channel.type === "thread") return false;
   if (channel.type === "dm") return true;
-  if (isJointChannelReadOnly(channel)) return false;
+  if (isExternalFreezeActive(channel)) return false;
   return channel.joined === true;
 }
 

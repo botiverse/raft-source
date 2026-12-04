@@ -17,6 +17,9 @@
  *    a failure until the path follows the case. Position cases need no web
  *    adapter: the flag-on path runs reduceActivityRow itself (part 1), and the
  *    store's use of it is pinned by tests/inboxRowPositionFlag.test.ts.
+ *    With people_activity_rows_v0 also on for the reader's server (#324),
+ *    the adapter must give the case's `expect.flagOn.people_activity_rows_v0`
+ *    verdict where it has one, else its `verdict`.
  * 3. Web, flag off (the live patch before step 2: liveActivityUnread +
  *    liveUnreadFields, inboxInPlaceUnread.ts), documented: an agreed case must
  *    match, except the cases in FLAG_OFF_DIFFERS, which must still differ (the
@@ -55,6 +58,11 @@ const { liveActivityUnread, liveUnreadFields } = await import("../src/store/inbo
 const { rowPositionVerdict } = await import("../src/store/inboxRowPosition");
 const { useMessageStore } = await import("../src/store/messageStore");
 const { useChannelStore } = await import("../src/store/channelStore");
+const { useServerStore } = await import("../src/store/serverStore");
+const { PEOPLE_ACTIVITY_ROWS_FEATURE_FLAG_KEY } = await import("@botiverse/raft-shared");
+const { resetServerFeatureFlagsForTests, setServerFeatureFlagForTests } = await import("../src/store/serverFeatureFlags");
+
+const SERVER = "server-contract-cases";
 
 const KNOWN_FORMAT_VERSIONS = new Set([1]);
 
@@ -75,6 +83,7 @@ const FLAG_OFF_DIFFERS: Readonly<Record<string, string>> = {
   predicate_channel_self_unfollow_subtype: "the flag-off patch applies the noise subtypes on thread rows only",
   predicate_muted_channel_message: "the flag-off patch has no mute input",
   predicate_muted_channel_mention: "the flag-off patch has no mute input",
+  predicate_channel_agent_only_line: "the flag-off patch applies the agents-only subtypes on thread rows only",
 };
 
 type CaseRow = { unreadCount: number; hasMention: boolean; position: string | null; mentionOnly: boolean; readSeq?: string };
@@ -95,7 +104,7 @@ type ContractCase = {
   given: { row?: CaseRow; viewer?: ActivityUnreadViewer; scope?: ActivityUnreadScope; message?: ActivityUnreadMessage };
   steps: CaseStep[];
   checkpoints?: { afterStep: number; row?: Partial<ShownRow>; reread?: boolean; removed?: boolean }[];
-  expect?: { row?: Partial<ShownRow>; reread?: boolean; removed?: boolean; verdict?: Verdict };
+  expect?: { row?: Partial<ShownRow>; reread?: boolean; removed?: boolean; verdict?: Verdict; flagOn?: { people_activity_rows_v0?: { verdict: Verdict } } };
   decision?: { question: string; candidates: { id: string; currentBehaviourOf: string[]; expect: { verdict?: Verdict } }[] };
 };
 
@@ -136,6 +145,14 @@ function runShared(contractCase: ContractCase): void {
   if (contractCase.rule === "predicate") {
     const { viewer, scope, message } = contractCase.given;
     assert.deepEqual(activityLiveUnread(message!, viewer!, scope!), expect.verdict);
+    // people_activity_rows_v0 (#proj-raft-ui:#321): the shared rule with the
+    // flag's answer passed in. Web's flag-on adapter reads it for the reader's
+    // server (part 2, #324); part 3's patch has no `moves`.
+    assert.deepEqual(
+      activityLiveUnread(message!, viewer!, scope!, { peopleActivityRows: true }),
+      expect.flagOn?.people_activity_rows_v0?.verdict ?? expect.verdict,
+      "people_activity_rows_v0 on",
+    );
     return;
   }
   // sync_inbox_row: an upsert is an `answer` (the same merge), a delete the shared applySyncInboxRowChange.
@@ -199,9 +216,12 @@ function webToday(contractCase: ContractCase): Omit<Verdict, "moves"> {
  * screen's read-on-arrival as the live verdict's `counts` (liveActivityUnread
  * says false for a message read as it arrives).
  */
-function webFlagOn(contractCase: ContractCase): Verdict {
+function webFlagOn(contractCase: ContractCase, peopleActivityRows = false): Verdict {
   const { viewer, scope, message } = contractCase.given;
   assert.equal(viewer!.type, "user", "web's viewer is a person");
+  resetServerFeatureFlagsForTests();
+  useServerStore.setState({ current: { id: SERVER, slug: "s" } as never });
+  setServerFeatureFlagForTests(SERVER, PEOPLE_ACTIVITY_ROWS_FEATURE_FLAG_KEY, peopleActivityRows);
   useMessageStore.setState({ currentUserId: viewer!.id, currentChannelId: null });
   const muted = { id: "conversation-1", activityMuted: scope!.activityMuted === true, muteFromSeq: null };
   useChannelStore.setState({
@@ -257,6 +277,9 @@ describe("activity row predicate cases: web with inbox_row_position_v1 on", () =
     it(`${value.id}: web's flag-on verdict is the case's`, () => {
       assert.equal(gap, undefined, `a web knownGaps entry, but the flag-on path is meant to follow every agreed case: ${gap?.reason}`);
       assert.deepEqual(webFlagOn(value), value.expect!.verdict);
+    });
+    it(`${value.id}: with people_activity_rows_v0 on, web's verdict is the case's flag-on one`, () => {
+      assert.deepEqual(webFlagOn(value, true), value.expect!.flagOn?.people_activity_rows_v0?.verdict ?? value.expect!.verdict);
     });
   }
 });

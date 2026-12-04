@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { parseTraceSampleRate, resolveTraceSampleRate, traceSampleKeys, traceSampled } from "./traceSampling";
+import { PUSH_DELIVERY_TRACE_SAMPLE_FLAG_KEY } from "./featureFlags";
+import {
+  MOBILE_PUSH_DELIVERY_TRACE_NAME,
+  parseTraceSampleRate,
+  resolveTraceSampleRate,
+  traceSampleKeys,
+  traceSampled,
+} from "./traceSampling";
 
 const missing = (key: string) => ({ key, enabled: false, reason: "missing_flag" });
 
@@ -47,5 +54,14 @@ describe("trace sampling", () => {
     expect(traceSampled(1, () => 0.99)).toBe(true);
     expect(traceSampled(0.1, () => 0.05)).toBe(true);
     expect(traceSampled(0.1, () => 0.5)).toBe(false);
+  });
+
+  it("exports push delivery sampling flag key and defaults to 0 when missing or off", () => {
+    expect(PUSH_DELIVERY_TRACE_SAMPLE_FLAG_KEY).toBe("trace_sample.mobile.push_delivery");
+    expect(traceSampleKeys(MOBILE_PUSH_DELIVERY_TRACE_NAME)[0]).toBe(PUSH_DELIVERY_TRACE_SAMPLE_FLAG_KEY);
+    expect(resolveTraceSampleRate(MOBILE_PUSH_DELIVERY_TRACE_NAME, [missing(PUSH_DELIVERY_TRACE_SAMPLE_FLAG_KEY)], 0)).toBe(0);
+    expect(resolveTraceSampleRate(MOBILE_PUSH_DELIVERY_TRACE_NAME, [{ key: PUSH_DELIVERY_TRACE_SAMPLE_FLAG_KEY, enabled: false, reason: "flag_disabled" }], 0)).toBe(0);
+    expect(resolveTraceSampleRate(MOBILE_PUSH_DELIVERY_TRACE_NAME, [{ key: PUSH_DELIVERY_TRACE_SAMPLE_FLAG_KEY, enabled: true, reason: "default" }], 0)).toBe(1);
+    expect(resolveTraceSampleRate(MOBILE_PUSH_DELIVERY_TRACE_NAME, [{ key: PUSH_DELIVERY_TRACE_SAMPLE_FLAG_KEY, enabled: true, reason: "default", variant: "0.1" }], 0)).toBe(0.1);
   });
 });

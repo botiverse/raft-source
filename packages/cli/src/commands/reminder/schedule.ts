@@ -10,7 +10,7 @@ import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
 import { apiFailureError } from "../../core/apiFailure";
-import { CliError, cliError } from "../../core/errors";
+import { CliError, cliError, listedCliErrorCode } from "../../core/errors";
 import { writeText, adoptCliReplyText } from "../../core/renderer";
 import { applyDmPeerKind, PEER_KIND_OPTION } from "../_target";
 import { formatReminderScheduled } from "./_format";
@@ -112,7 +112,7 @@ export function buildScheduleBody(
     try {
       body.channel = opts.peerKind === undefined ? opts.channel : applyDmPeerKind((opts.channel ?? "").trim(), opts.peerKind);
     } catch (err) {
-      if (err instanceof CliError) return { body: {}, error: { code: err.code, message: err.message } };
+      if (err instanceof CliError) return { body: {}, error: { code: err.code ?? "INVALID_ARG", message: err.message } };
       throw err;
     }
   }
@@ -195,7 +195,7 @@ export const reminderScheduleCommand = defineCommand(
         throw cliError("INVALID_ARG", "--title is required");
       }
       const app = buildAppCreatePayload(opts);
-      if (app.error) throw cliError(app.error.code, app.error.message);
+      if (app.error) throw cliError(listedCliErrorCode(app.error.code), app.error.message);
 
       const agentContext = ctx.loadAgentContext();
       const viaApp = async () => {
@@ -208,7 +208,7 @@ export const reminderScheduleCommand = defineCommand(
       if (await reminderAppGate(ctx, agentContext) === "on") return viaApp();
 
       const built = buildScheduleBody(opts);
-      if (built.error) throw cliError(built.error.code, built.error.message);
+      if (built.error) throw cliError(listedCliErrorCode(built.error.code), built.error.message);
       const client = ctx.createApiClient(agentContext);
       const res = await createAgentApiSurfaceClient(client).reminders.create(
         built.body as AgentApiRequestBodyByRoute["reminderCreate"],
@@ -216,7 +216,7 @@ export const reminderScheduleCommand = defineCommand(
       if (wasMovedToApp(res)) return viaApp();
       if (!res.ok || !res.data?.reminder) {
         // Carries the server's code, e.g. reminders_unsupported_for_external_agents.
-        throw apiFailureError(res, "SCHEDULE_FAILED");
+        throw apiFailureError(res, undefined);
       }
       writeText(ctx.io, adoptCliReplyText(
         formatReminderScheduled(res.data.reminder, res.data.warning ?? null) + "\n",

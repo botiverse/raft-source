@@ -8,8 +8,36 @@
 // composer one layer instead of each popover carrying its own hard-coded
 // z-index.
 export function composerHostClassName(overlay: boolean): string {
-  return `!flex !shrink-0 !flex-col !items-stretch !p-0 !border-0 before:!hidden ${overlay ? "!absolute inset-x-0 bottom-0 z-chrome" : "!relative z-chrome"}`;
+  return `!flex !shrink-0 !flex-col !items-stretch !p-0 !border-0 before:!hidden ${overlay ? "!absolute inset-x-0 bottom-0 z-chrome" : "!relative z-chrome"} ${COMPOSER_EXPAND_CHAIN_CLASS}`;
 }
+
+// The expanded composer (#triage:#615, Kirby e7362d07, the look of Remy's Zen
+// mode v12 A): it grows in place over its own conversation's message list,
+// leaving the list a strip of about 120px for the latest messages; the head,
+// the sidebar and other panes stay. MessageInput marks its root
+// `data-composer-expanded`; the hosts react in CSS alone, so a host only
+// carries these classes and keeps no state of its own.
+//  - the footer and every box between it and MessageInput take the column's
+//    free height while it is expanded;
+//  - the message list right before the footer becomes the strip.
+export const COMPOSER_EXPAND_CHAIN_CLASS = "has-[[data-composer-expanded]]:flex has-[[data-composer-expanded]]:min-h-0 has-[[data-composer-expanded]]:flex-1 has-[[data-composer-expanded]]:flex-col";
+/** The attribute a host writes on that list, next to COMPOSER_EXPANDED_LIST_STRIP_CLASS: the expand motion finds it by it (useComposerExpand). */
+export const COMPOSER_LIST_STRIP_ATTR = "data-composer-list-strip";
+export const COMPOSER_EXPANDED_LIST_STRIP_CLASS = "has-[+*_[data-composer-expanded]]:h-30 has-[+*_[data-composer-expanded]]:flex-none";
+/**
+ * MessageInput's own parts while expanded (#triage:#629, cindyz's option A):
+ * the composer keeps its ink frame and grows up the column, the strip above
+ * it left undimmed for the latest messages; the input fills the height. The
+ * motion between the two is useComposerExpand's.
+ */
+export const COMPOSER_EXPANDED = {
+  root: "min-h-0 flex-1 items-stretch pt-3",
+  column: "min-h-0 flex-1",
+  frameBox: "flex min-h-0 flex-1 flex-col",
+  frame: "min-h-0 flex-1",
+  inputFrame: "min-h-0 flex-1",
+  input: "!h-full max-h-none field-sizing-fixed",
+} as const;
 
 // The side edge of a conversation's composer, 20px on a desktop and a phone:
 // MessageInput's full composer keeps its frame this far from the panel's

@@ -60,4 +60,7 @@ test("a version of one file downloads it named by the title with the file's own 
   // Several files: each its own name, whatever the title.
   assert.equal(artifactDownloadFileName({ title: "周计划", fileCount: 3, path: "index.html" }), "index.html");
   assert.equal(artifactDownloadFileName({ title: "周计划", fileCount: 2, path: "img/logo (1).png" }), "logo (1).png");
+  // Older stored rows with a line/paragraph separator still yield a safe download filename.
+  assert.equal(artifactDownloadFileName({ title: "Plan", fileCount: 2, path: "docs/a\u2028b\u2029c\u0085.md" }), "a_b_c_.md");
+  assert.equal(artifactDownloadFileName({ title: "???", fileCount: 1, path: "a\u2028b.txt" }), "a_b.txt");
 });

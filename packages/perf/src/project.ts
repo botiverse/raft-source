@@ -40,6 +40,17 @@ export type ProjectAuthConfig =
       kind: "storage-state";
       /** Environment variable holding a path to a Playwright `storageState` JSON file. */
       pathEnv: string;
+    }
+  | {
+      kind: "raft-login";
+      /** Environment variable holding the test account email (e.g. `RAFT_PERF_EMAIL`). */
+      emailEnv: string;
+      /** Environment variable holding the test account password (e.g. `RAFT_PERF_PASSWORD`). */
+      passwordEnv: string;
+      /** Optional API origin override; defaults to the environment's `origin`. */
+      apiOrigin?: string;
+      /** Optional fallback environment variable holding a Playwright `storageState` JSON file. */
+      storageStateEnv?: string;
     };
 
 export interface ProjectPage {
@@ -79,10 +90,18 @@ export interface ResolvedCookie {
   sameSite: "Lax";
 }
 
+export interface ResolvedRaftLogin {
+  email: string;
+  password: string;
+  apiOrigin: string;
+}
+
 export interface ResolvedProjectAuth {
   authenticated: boolean;
   storageStatePath: string | null;
   cookies: ResolvedCookie[];
+  /** Raft API email/password credentials resolved from env (used to mint localStorage tokens at run start). */
+  raftLogin?: ResolvedRaftLogin;
   /** Non-empty secret values read from `process.env` so callers scrub them from any diagnostic text. */
   secretsToScrub: string[];
 }
@@ -183,7 +202,40 @@ function parseAuthConfig(raw: unknown, label: string, bad: (what: string) => nev
     }
     return { kind: "storage-state", pathEnv: a.pathEnv };
   }
-  return bad(`${label}.kind must be "cookie" or "storage-state"`);
+  if (a.kind === "raft-login") {
+    rejectUnknownKeys(a, ["kind", "emailEnv", "passwordEnv", "apiOrigin", "storageStateEnv"], label, bad);
+    if (!isSafeEnvVarName(a.emailEnv)) {
+      return bad(`${label}.emailEnv must be an UPPER_SNAKE_CASE environment variable name like RAFT_PERF_EMAIL`);
+    }
+    if (!isSafeEnvVarName(a.passwordEnv)) {
+      return bad(`${label}.passwordEnv must be an UPPER_SNAKE_CASE environment variable name like RAFT_PERF_PASSWORD`);
+    }
+    let apiOrigin: string | undefined;
+    if (a.apiOrigin !== undefined) {
+      try {
+        const u = new URL(typeof a.apiOrigin === "string" ? a.apiOrigin : "");
+        if (!/^https?:$/.test(u.protocol) || u.pathname !== "/" || u.search || u.hash) throw new Error("origin");
+        apiOrigin = u.origin;
+      } catch {
+        return bad(`${label}.apiOrigin must be an http(s) origin with no path`);
+      }
+    }
+    let storageStateEnv: string | undefined;
+    if (a.storageStateEnv !== undefined) {
+      if (!isSafeEnvVarName(a.storageStateEnv)) {
+        return bad(`${label}.storageStateEnv must be an UPPER_SNAKE_CASE environment variable name`);
+      }
+      storageStateEnv = a.storageStateEnv as string;
+    }
+    return {
+      kind: "raft-login",
+      emailEnv: a.emailEnv,
+      passwordEnv: a.passwordEnv,
+      ...(apiOrigin ? { apiOrigin } : {}),
+      ...(storageStateEnv ? { storageStateEnv } : {}),
+    };
+  }
+  return bad(`${label}.kind must be "cookie", "storage-state", or "raft-login"`);
 }
 
 /** Validates a parsed config; throws naming the first thing that is wrong. */
@@ -377,8 +429,9 @@ export function detectAuthRedirect(
   if (!pageUsesAuth) {
     return { redirectedToAuth: false, finalPath };
   }
+  const expectedPathname = expectedPath.split(/[?#]/, 1)[0] ?? expectedPath;
   const crossHost = parsed.host !== targetOriginHost;
-  const loginWallUrl = finalPath !== expectedPath && LOGIN_REDIRECT_PATH.test(finalPath);
+  const loginWallUrl = finalPath !== expectedPathname && LOGIN_REDIRECT_PATH.test(finalPath);
   const inPlaceApiAuthWall = apiSamples.some(
     (s) => s.status === 401 || /^\/api\/([^/]+\/)?(sign-in|signin|login)(\?|$)/i.test(s.route),
   );
@@ -428,6 +481,37 @@ export function resolveProjectAuth(
       throw new Error(`${auth.pathEnv} points to a missing file: ${full}`);
     }
     return { authenticated: true, storageStatePath: full, cookies: [], secretsToScrub: [] };
+  }
+
+  if (auth.kind === "raft-login") {
+    const email = envVars[auth.emailEnv]?.trim();
+    const password = envVars[auth.passwordEnv]?.trim();
+    if (email && password) {
+      return {
+        authenticated: true,
+        storageStatePath: null,
+        cookies: [],
+        raftLogin: { email, password, apiOrigin: auth.apiOrigin ?? env.origin },
+        secretsToScrub: [password],
+      };
+    }
+    if (auth.storageStateEnv) {
+      const statePath = envVars[auth.storageStateEnv]?.trim();
+      if (statePath) {
+        const full = resolve(statePath);
+        if (!existsSync(full)) {
+          throw new Error(`${auth.storageStateEnv} points to a missing file: ${full}`);
+        }
+        return { authenticated: true, storageStatePath: full, cookies: [], secretsToScrub: [] };
+      }
+    }
+    const hints = [
+      `${auth.emailEnv} + ${auth.passwordEnv}`,
+      ...(auth.storageStateEnv ? [auth.storageStateEnv] : []),
+    ].join(" or ");
+    throw new Error(
+      `${config.project}/${envName} requires authentication: set ${hints} (or pass --storage-state <file>, or --unauthenticated to measure logged-out redirects)`,
+    );
   }
 
   // `auth.kind === "cookie"`

@@ -1,9 +1,10 @@
-import { ContextMenuLabel } from "@botiverse/raft-ui";
-import { Plus, Trash2, Pencil, GitBranch, Check, FolderPlus } from "lucide-react";
+import {
+  ContextMenu, ContextMenuCheckboxItem, ContextMenuContent, ContextMenuItem, ContextMenuItemLabel, ContextMenuLabel,
+  ContextMenuRadioGroup, ContextMenuSeparator,
+} from "@botiverse/raft-ui";
+import { Plus, Trash2, Pencil, FolderPlus, ListChecks } from "lucide-react";
 import { ExternalChannelIcon } from "../../../components/channel/channelKindIcon";
-import { AnchoredMenuPopover } from "../../../components/ui/AnchoredMenuPopover";
-import ContextMenuDivider from "../../../components/ui/ContextMenuDivider";
-import MenuItem from "../../../components/ui/MenuItem";
+import { ANCHORED_MENU_CLASS, cancelUnmanagedPopoverDismiss, useAnchorHiddenCloseRef } from "../../../components/ui/useAnchorHiddenClose";
 import DismissBackdrop from "../../../components/ui/DismissBackdrop";
 import { SectionSortModeMenuItem } from "../../../components/layout/SectionSortModeMenuItem";
 import { stopSidebarContextMenuPropagation } from "../sidebarContextMenu";
@@ -28,18 +29,18 @@ export function SidebarSectionContextMenu({ data, view, sync, createActions, ite
   items: SidebarItems;
   menuActions: SidebarMenuActions;
 }) {
-  const { formatMessage, externalChannelsEnabled } = data;
+  const { formatMessage } = data;
   const {
     sectionCtxMenu, canCreateChannel, canCreateJointChannel, channelSortMode,
     jointChannelSortMode, dmSortMode, pinnedSortMode, joinedChannelsOnly, hideEmptySections,
   } = view;
   const { closeSectionCtx } = sync;
-  const { openCreateChannelDialog, openCreateJointChannelDialog } = createActions;
+  const { openCreateChannelFromSectionMenu, openCreateJointChannelDialog } = createActions;
   const { jointSectionLabelId } = items;
   const {
     contextCustomSection, selectSectionSortMode, toggleJoinedChannelsOnlyFromMenu,
     toggleHideEmptySectionsFromMenu, renameContextSection, createSectionFromSectionMenu,
-    deleteContextSection,
+    deleteContextSection, sidebarSelecting, selectConversationsInContextSection,
   } = menuActions;
 
   const sectionContextLabel = contextCustomSection?.name
@@ -48,117 +49,96 @@ export function SidebarSectionContextMenu({ data, view, sync, createActions, ite
         ? formatMessage({ id: sectionCtxMenu.section === "jointChannels" ? jointSectionLabelId : SIDEBAR_SORT_SECTION_LABEL_ID[sectionCtxMenu.section as SidebarSortSection] })
         : "Section"
     );
+  const anchorHiddenRef = useAnchorHiddenCloseRef(sectionCtxMenu?.anchor, closeSectionCtx);
   return (
     <>
       {sectionCtxMenu && (
         <>
           <DismissBackdrop onDismiss={closeSectionCtx} trapContextMenu />
-          <AnchoredMenuPopover
-            open
-            anchor={sectionCtxMenu.anchor}
-            onAnchorHidden={closeSectionCtx}
-            role="menu"
-            aria-label={formatMessage(
-              { id: "layout.sidebar.sectionOptionsAria" },
-              { section: sectionContextLabel },
-            )}
-            data-testid={`sidebar-section-context-menu-${sectionCtxMenu.section}`}
-            className="w-60"
-            onMouseDown={stopSidebarContextMenuPropagation}
-          >
-            {sectionCtxMenu.section === "channels" && canCreateChannel && (
-              <>
-                <MenuItem
-                  icon={<Plus size={14} />}
-                  onClick={openCreateChannelDialog}
-                >
-                  {formatMessage({ id: "layout.sidebar.createChannel" })}
-                </MenuItem>
-                <ContextMenuDivider />
-              </>
-            )}
-            {sectionCtxMenu.section === "jointChannels" && canCreateJointChannel && (
-              <>
-                <MenuItem
-                  icon={externalChannelsEnabled ? <ExternalChannelIcon size={14} /> : <GitBranch size={14} />}
-                  onClick={openCreateJointChannelDialog}
-                >
-                  {formatMessage({ id: externalChannelsEnabled ? "layout.sidebar.createExternalChannel" : "layout.sidebar.createJointChannel" })}
-                </MenuItem>
-                <ContextMenuDivider />
-              </>
-            )}
-            <ContextMenuLabel>
-              {formatMessage({ id: "layout.sidebar.sortMenuTitle" })}
-            </ContextMenuLabel>
-            {SIDEBAR_SORT_MODES.map((mode) => {
-              const currentMode = contextCustomSection?.sortMode ?? (sectionCtxMenu.section === "pinned" ? pinnedSortMode
-                : sectionCtxMenu.section === "jointChannels" ? jointChannelSortMode
-                  : sectionCtxMenu.section === "channels" ? channelSortMode
-                    : dmSortMode);
-              return (
-                <SectionSortModeMenuItem
-                  key={mode}
-                  mode={mode}
-                  checked={mode === currentMode}
-                  onSelect={selectSectionSortMode}
-                />
-              );
-            })}
-            <ContextMenuDivider />
-            <ContextMenuLabel>
-              {formatMessage({ id: "layout.sidebar.displaySection" })}
-            </ContextMenuLabel>
-            {sectionCtxMenu.section === "channels" && (
-              <MenuItem
-                role="menuitemcheckbox"
-                aria-checked={joinedChannelsOnly}
-                trailing={joinedChannelsOnly ? <Check size={16} /> : null}
-                className={joinedChannelsOnly ? "font-bold" : ""}
-                onClick={toggleJoinedChannelsOnlyFromMenu}
+          <ContextMenu open onOpenChange={cancelUnmanagedPopoverDismiss}>
+            <ContextMenuContent
+              ref={anchorHiddenRef}
+              anchor={sectionCtxMenu.anchor}
+              aria-label={formatMessage(
+                { id: "layout.sidebar.sectionOptionsAria" },
+                { section: sectionContextLabel },
+              )}
+              data-testid={`sidebar-section-context-menu-${sectionCtxMenu.section}`}
+              className={`min-w-60 max-w-(--available-width) ${ANCHORED_MENU_CLASS}`}
+              onMouseDown={stopSidebarContextMenuPropagation}
+            >
+              <ContextMenuLabel>
+                {formatMessage({ id: "layout.sidebar.sortMenuTitle" })}
+              </ContextMenuLabel>
+              <ContextMenuRadioGroup
+                value={contextCustomSection?.sortMode ?? (sectionCtxMenu.section === "pinned" ? pinnedSortMode
+                  : sectionCtxMenu.section === "jointChannels" ? jointChannelSortMode
+                    : sectionCtxMenu.section === "channels" ? channelSortMode
+                      : dmSortMode)}
               >
-                {formatMessage({ id: "layout.sidebar.showJoinedChannelsOnly" })}
-              </MenuItem>
-            )}
-            <MenuItem
-              role="menuitemcheckbox"
-              aria-checked={hideEmptySections}
-              trailing={hideEmptySections ? <Check size={16} /> : null}
-              className={hideEmptySections ? "font-bold" : ""}
-              onClick={toggleHideEmptySectionsFromMenu}
-            >
-              {formatMessage({ id: "layout.sidebar.hideEmptySections" })}
-            </MenuItem>
-            <ContextMenuDivider />
-            {contextCustomSection && (
-              <>
-                <MenuItem
-                  icon={<Pencil size={14} />}
-                  onClick={renameContextSection}
-                >
-                  {formatMessage({ id: "layout.sidebar.renameSection" })}
-                </MenuItem>
-              </>
-            )}
-            <MenuItem
-              icon={<FolderPlus size={14} />}
-              onClick={createSectionFromSectionMenu}
-            >
-              {formatMessage({ id: "layout.sidebar.newSectionMenu" })}
-            </MenuItem>
-            {contextCustomSection && (
-              <>
-                <ContextMenuDivider />
-                <MenuItem
-                  icon={<Trash2 size={14} />}
-                  className="text-danger-strong"
-                  onClick={deleteContextSection}
-                >
-                  {formatMessage({ id: "layout.sidebar.deleteSection" })}
-                </MenuItem>
-              </>
-            )}
-          </AnchoredMenuPopover>
+                {SIDEBAR_SORT_MODES.map((mode) => (
+                  <SectionSortModeMenuItem key={mode} mode={mode} onSelect={selectSectionSortMode} />
+                ))}
+              </ContextMenuRadioGroup>
+              <ContextMenuSeparator />
+              <ContextMenuLabel>
+                {formatMessage({ id: "layout.sidebar.displaySection" })}
+              </ContextMenuLabel>
+              {sectionCtxMenu.section === "channels" && (
+                <ContextMenuCheckboxItem checked={joinedChannelsOnly} onClick={toggleJoinedChannelsOnlyFromMenu}>
+                  <ContextMenuItemLabel>{formatMessage({ id: "layout.sidebar.showJoinedChannelsOnly" })}</ContextMenuItemLabel>
+                </ContextMenuCheckboxItem>
+              )}
+              <ContextMenuCheckboxItem checked={hideEmptySections} onClick={toggleHideEmptySectionsFromMenu}>
+                <ContextMenuItemLabel>{formatMessage({ id: "layout.sidebar.hideEmptySections" })}</ContextMenuItemLabel>
+              </ContextMenuCheckboxItem>
+              <ContextMenuSeparator />
+              {sectionCtxMenu.section === "channels" && canCreateChannel && (
+                <>
+                  <ContextMenuItem onClick={openCreateChannelFromSectionMenu}>
+                    <Plus />
+                    <ContextMenuItemLabel>{formatMessage({ id: "layout.sidebar.createChannel" })}</ContextMenuItemLabel>
+                  </ContextMenuItem>
+                  <ContextMenuSeparator />
+                </>
+              )}
+              {sectionCtxMenu.section === "jointChannels" && canCreateJointChannel && (
+                <>
+                  <ContextMenuItem onClick={openCreateJointChannelDialog}>
+                    <ExternalChannelIcon />
+                    <ContextMenuItemLabel>{formatMessage({ id: "layout.sidebar.createExternalChannel" })}</ContextMenuItemLabel>
+                  </ContextMenuItem>
+                  <ContextMenuSeparator />
+                </>
+              )}
+              {contextCustomSection && (
+                <ContextMenuItem onClick={renameContextSection}>
+                  <Pencil />
+                  <ContextMenuItemLabel>{formatMessage({ id: "layout.sidebar.renameSection" })}</ContextMenuItemLabel>
+                </ContextMenuItem>
+              )}
+              <ContextMenuItem onClick={createSectionFromSectionMenu}>
+                <FolderPlus />
+                <ContextMenuItemLabel>{formatMessage({ id: "layout.sidebar.newSectionMenu" })}</ContextMenuItemLabel>
+              </ContextMenuItem>
+              {/* Multi-select mode's entry from a section: nothing ticked yet. */}
+              {!sidebarSelecting && (
+                <ContextMenuItem onClick={selectConversationsInContextSection} data-testid="sidebar-section-select-conversations">
+                  <ListChecks />
+                  <ContextMenuItemLabel>{formatMessage({ id: "layout.sidebar.selection.selectInSection" })}</ContextMenuItemLabel>
+                </ContextMenuItem>
+              )}
+              {contextCustomSection && (
+                <>
+                  <ContextMenuSeparator />
+                  <ContextMenuItem className="text-danger-strong" onClick={deleteContextSection}>
+                    <Trash2 />
+                    <ContextMenuItemLabel>{formatMessage({ id: "layout.sidebar.deleteSection" })}</ContextMenuItemLabel>
+                  </ContextMenuItem>
+                </>
+              )}
+            </ContextMenuContent>
+          </ContextMenu>
         </>
       )}
     </>

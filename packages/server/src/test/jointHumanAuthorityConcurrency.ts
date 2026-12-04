@@ -206,22 +206,22 @@ export async function jointHumanAuthorityConcurrency({
     }
     assert.equal(await addMember(b.id, victim.id), true);
     assert.equal(await member(), true);
-    await assert.rejects(
-      () =>
-        withLockedChannelActorCapability(
-          {
-            serverId: b.id,
-            channelId: target.id,
-            actorType: "user",
-            actorId: manager.id,
-            capability: "removeChannelMembers",
-            humanSubjectIds: [victim.id],
-          },
-          (tx, c) => removeHuman(target.id, victim.id, c, tx),
-        ),
-      /Channel capability required/,
-      "a peer entry cannot remove humans after identity rejoin",
+    // #wg-rbac:#133 rule 2: B's own admin removes B's side only; the victim
+    // is still in through A (a member of A), so they stay.
+    const peerRemoval = await withLockedChannelActorCapability(
+      {
+        serverId: b.id,
+        channelId: target.id,
+        actorType: "user",
+        actorId: manager.id,
+        capability: "removeChannelMembers",
+        humanSubjectIds: [victim.id],
+      },
+      (tx, c) => removeHuman(target.id, victim.id, c, tx),
     );
+    assert.deepEqual(peerRemoval.stillInChannelThrough?.map((server) => server.id), [a.id],
+      "a peer entry's removal after identity rejoin takes out only its own side");
+    assert.equal(await member(), true);
   }
   await removeHuman(created.channel.id, victim.id, { self: true });
   await addHuman(target.id, victim.id);

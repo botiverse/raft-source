@@ -5,7 +5,7 @@
 // router, history and stores. The shell only translates input; it never knows
 // a route, a store or a DOM node.
 
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import type { NavigateFunction } from "react-router-dom";
 import { desktopRouteFromPath } from "@botiverse/raft-shared";
@@ -16,7 +16,10 @@ import { pausedUntilForMinutes } from "../notifications/pause";
 import { getDesktopBridge } from "../utils/desktopBridge";
 import { markMessageLinkHandOff } from "../utils/messageLinkLanding";
 import { getServerSwitcherTarget } from "../utils/serverSwitcherNavigation";
+import { serverSlugOfPath } from "../utils/serverSlugOfPath";
 import { resolveServerSwitch } from "../utils/serverSwitchTarget";
+import { switchOrNavigateServer } from "./serverViews";
+import { navigateToServerInPlace } from "../navigation/serverSwitch";
 import { hasOpenLayer } from "../components/topbar/layerGuard";
 import { useHistoryStep, useHistoryTracker } from "../components/topbar/historyNavigation";
 import { useMachineStore } from "../store/machineStore";
@@ -51,9 +54,12 @@ export function executeHostCommand(command: HostCommand, deps: HostCommandDeps):
       if (deps.layerOpen()) return;
       const { servers, current } = useServerStore.getState();
       const target = resolveServerSwitch(servers, current?.id ?? null, command);
-      // Let the URL be the source of truth; ServerResolver switches the current
-      // server after the route changes (same as ServerSwitcherMenu).
-      if (target) deps.navigate(getServerSwitcherTarget(target.slug));
+      if (!target) return;
+      switchOrNavigateServer({
+        server: target,
+        currentServerId: current?.id ?? null,
+        navigateInPlace: () => navigateToServerInPlace(target, getServerSwitcherTarget(target.slug), deps.navigate),
+      });
       return;
     }
     case "open-route": {
@@ -61,6 +67,23 @@ export function executeHostCommand(command: HostCommand, deps: HostCommandDeps):
       // web checks again with the same function before navigating anywhere.
       const path = desktopRouteFromPath(command.path);
       if (!path) return;
+      const slug = serverSlugOfPath(path);
+      if (slug) {
+        const { servers, current } = useServerStore.getState();
+        const target = servers.find((s) => s.slug === slug);
+        if (target) {
+          switchOrNavigateServer({
+            server: target,
+            currentServerId: current?.id ?? null,
+            route: path,
+            navigateInPlace: () => {
+              markMessageLinkHandOff(path);
+              deps.navigate(path);
+            },
+          });
+          return;
+        }
+      }
       // A message link handed over from a browser lands like a fresh load
       // (deep links: the shared "Message not found" state, thread checks).
       markMessageLinkHandOff(path);
@@ -122,6 +145,24 @@ function useHostIntegration(): void {
   useEffect(() => {
     getDesktopBridge()?.setServerList?.({ servers: servers.map((s) => ({ id: s.id, name: s.name })), currentId });
   }, [servers, currentId]);
+
+  useLayoutEffect(() => {
+    const views = getDesktopBridge()?.serverViews;
+    if (!views || views.serverId !== null) return;
+    views.reportRootServer(currentId);
+  }, [currentId]);
+
+  useEffect(() => {
+    const views = getDesktopBridge()?.serverViews;
+    if (!views) return;
+    return views.onNavigate((route) => {
+      const path = desktopRouteFromPath(route);
+      if (!path) return;
+      markMessageLinkHandOff(path);
+      const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+      if (currentUrl !== path) void navigateRef.current(path);
+    });
+  }, []);
 
   useEffect(() => {
     const bridge = getDesktopBridge();

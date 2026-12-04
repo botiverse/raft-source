@@ -26,6 +26,7 @@ import { AgentProcessManager } from "./agentProcessManager";
 import type { ParsedEvent, RuntimeDriver, SpawnContext, SpawnResult } from "./drivers/index";
 import { spawnRuntimeChild } from "./drivers/runtimeChild";
 import { RuntimeProcessLedger, RUNTIME_PROCESS_LEDGER_FILE } from "./drivers/runtimeProcessLedger";
+import type { RuntimeProcessLedgerService } from "./runtimeProcessLedgerService";
 import { spawn } from "node:child_process";
 import { releaseAgentManagerForTests } from "./testing/agentManagerTeardown";
 
@@ -479,7 +480,7 @@ test.skipIf(process.platform === "win32")("reconciler step 5: at start the runne
     };
 
     // The daemon starts: the machine dir is known before any start.
-    ctx.manager.startRuntimeProcessLedger(machineDir);
+    (ctx.manager as unknown as { runtimeProcessLedgerService: RuntimeProcessLedgerService }).runtimeProcessLedgerService.start(machineDir);
     const started = ctx.manager.startAgent("agent-1", makeConfig());
     await sleep(GRACE_MS / 2);
     assert.equal(ctx.driver.spawnCalls.length, 0, "the agent's start waits for the reap");

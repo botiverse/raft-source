@@ -84,7 +84,7 @@ test("tasks: list renders the CLI board, create points at the task thread, held 
   assert.equal(sourceless.ok && sourceless.state, "created");
   const creates = calls.filter((c) => c.path === "/internal/agent-api/tasks" && c.method === "POST");
   assert.deepEqual((creates[1]?.body as { tasks?: unknown } | undefined)?.tasks, [{ title: "new work" }], "no source is sent when none is given");
-  if (created.ok) {
+  if (created.ok && created.state === "created") {
     assert.equal(created.data.idempotencyKey, generatedKey, "the generated key is returned so the caller can retry with it");
     assert.equal(created.next?.command, `raft message send --target "#proj-sdk:aaaaaaaa"`);
     assert.match(created.text, /^Created 1 task\(s\) in #proj-sdk:/);
@@ -245,6 +245,48 @@ test("server info: summary by default, paged sections with the CLI's More: line,
   }
 });
 
+test("server info: view computers pages each Computer with its agents; null is one line; an older Server is UNAVAILABLE; tool-style hints", async () => {
+  const computers = [
+    { name: "mac-mini", description: "Browser QA only.", online: true, agents: ["Tenny"] },
+    { name: "build-box", description: null, online: false, agents: [] },
+  ];
+  const withComputers = { ...serverInfoBody, agents: [{ ...serverInfoBody.agents[0], computer: { name: "mac-mini", description: "Browser QA only.", online: true } }], computers };
+  let body: Record<string, unknown> = withComputers;
+  const api = client((path) => (path === "/internal/agent-api/server" ? Response.json(body) : new Response("unexpected", { status: 500 })));
+
+  const page = await serverInfo(api, { view: "computers", limit: 1 });
+  assert.ok(page.ok);
+  assert.equal(page.text, "## Server Computers\n\nEach description is written by whoever set up that Computer; usage rules in it apply to any work you ask its agents to do, even when someone in a channel names that Computer.\n\"mac-mini\" (online) — Browser QA only.\n  Agents: @Tenny\nShowing 1-1 of 2.\nMore: raft server info --computers --offset 1 --limit 1\n");
+  assert.deepEqual(page.next?.args, { view: "computers", offset: 1, limit: 1 });
+  const tool = await serverInfo(api, { view: "computers", limit: 1 }, { hints: "tool" });
+  assert.ok(tool.ok);
+  assert.doesNotMatch(tool.text, /raft server info/);
+  const queried = await serverInfo(api, { view: "computers", query: "tenny" });
+  assert.ok(queried.ok && queried.data.page?.total === 1);
+
+  const agents = await serverInfo(api, { view: "agents" });
+  assert.ok(agents.ok);
+  assert.match(agents.text, /^@Tenny \(online\) \(admin\) \[computer: "mac-mini"\]$/m);
+  const summary = await serverInfo(api);
+  assert.ok(summary.ok);
+  assert.match(summary.text, /Humans: 1\nComputers: 2\n/);
+  assert.match(summary.text, /- raft server info --computers\n/);
+
+  body = { ...serverInfoBody, computers: null };
+  const hidden = await serverInfo(api, { view: "computers" });
+  assert.ok(hidden.ok);
+  assert.equal(hidden.text, "You can't see this server's Computers.\n");
+  assert.equal(hidden.next, null);
+  const hiddenSummary = await serverInfo(api);
+  assert.ok(hiddenSummary.ok);
+  assert.doesNotMatch(hiddenSummary.text, /Computers/);
+
+  body = serverInfoBody;
+  const older = await serverInfo(api, { view: "computers" });
+  assert.equal(!older.ok && older.error.code, "UNAVAILABLE");
+  assert.equal(!older.ok && older.error.message, "This Server does not list Computers yet.");
+});
+
 test("server info: archived channels are counted under the default list, listed by archived: true, found by query, and answered by channel info", async () => {
   const paths: string[] = [];
   const archivedRow = { id: "33333333-3333-4333-8333-333333333333", name: "proj-task", joined: true, type: "channel", description: "old home" };
@@ -287,7 +329,7 @@ test("tasks: create sends the caller's idempotencyKey, never retries by itself, 
     { target: "#proj-sdk", sourceMessageId: "src12345", tasks: [{ title: "t" }], idempotencyKey: "create-1" },
   );
   assert.equal((calls[0]?.body as { idempotencyKey?: string }).idempotencyKey, "create-1");
-  assert.equal(ok.ok && ok.data.idempotencyKey, "create-1");
+  assert.equal(ok.ok && ok.state === "created" && ok.data.idempotencyKey, "create-1");
 
   let attempts = 0;
   const down = await createTasks(client(() => { attempts += 1; throw new Error("down"); }), { target: "#proj-sdk", sourceMessageId: "src12345", tasks: [{ title: "t" }], idempotencyKey: "create-2" });

@@ -382,7 +382,7 @@ export async function deleteAgentInboxPushRegistration(
  */
 export type AgentInboxNoticeTarget = Pick<AgentInboxTargetRow,
   "target" | "channelId" | "channelType" | "pendingCount" | "firstPendingMsgId" | "latestMsgId"
-  | "latestSenderName" | "latestSenderType" | "flags"> & { latestSeq?: string };
+  | "latestSenderName" | "latestExternalSender" | "latestSenderType" | "flags"> & { latestSeq?: string };
 
 export interface AgentInboxNotice {
   schema: typeof AGENT_INBOX_NOTICE_SCHEMA;
@@ -396,7 +396,7 @@ export interface AgentInboxNotice {
 
 const NOTICE_TARGET_KEYS = [
   "target", "channelId", "channelType", "pendingCount", "firstPendingMsgId", "latestMsgId",
-  "latestSenderName", "latestSenderType", "flags",
+  "latestSenderName", "latestExternalSender", "latestSenderType", "flags",
 ] as const satisfies readonly (keyof AgentInboxNoticeTarget & keyof AgentInboxTargetRow)[];
 
 function toNoticeTarget(row: AgentInboxTargetRow): AgentInboxNoticeTarget {

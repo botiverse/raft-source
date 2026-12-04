@@ -81,6 +81,9 @@ async function call(baseUrl: string, fx: CardFixture, method: "PUT" | "DELETE" |
 const installRow = async (db: Database, id: string) => (await db.select({
   allowed: oauthClientInstalls.allowedActionEndpoint, allowedAt: oauthClientInstalls.actionsAllowedAt, offAt: oauthClientInstalls.actionsOffAt,
 }).from(oauthClientInstalls).where(eq(oauthClientInstalls.id, id)))[0];
+/** The endpoint last allowed on the row, kept through a withdraw (#wg-apps-ux:#36). */
+const lastAllowed = async (db: Database, id: string) => (await db.select({ last: oauthClientInstalls.lastAllowedActionEndpoint })
+  .from(oauthClientInstalls).where(eq(oauthClientInstalls.id, id)))[0]?.last;
 const audits = (db: Database, fx: CardFixture, eventType: string) => db.select().from(integrationAuditEvents)
   .where(and(eq(integrationAuditEvents.clientId, fx.client.id), eq(integrationAuditEvents.eventType, eventType)));
 const setEndpoint = (db: Database, fx: CardFixture, values: Partial<typeof oauthAppLinkPreviews.$inferInsert>) =>
@@ -211,7 +214,7 @@ test("own Server: on by default with an endpoint, switched off and on by manageI
     (error: unknown) => JSON.stringify(error, Object.getOwnPropertyNames(error)).includes("oauth_client_installs_actions_allowed"));
 });
 
-test("another Server: links only until allowed; the allow binds the exact reviewed endpoint in force; a change drops it to links until allowed again or reverted; withdrawn", async ({ app, db, seed }) => {
+test("another Server: links only until allowed; the allow binds the exact reviewed endpoint in force; a change drops it to links until Approve update approves it or it is reverted, never allowed again here; withdrawn", async ({ app, db, seed }) => {
   const { fx, elsewhere } = await installedElsewhere(db, seed);
   const calls = stubApp(() => appAnswer({ status: "accepted" }));
   const actionCalls = (url = fx.actionEndpoint) => calls.filter((c) => c.url === url).length;
@@ -247,6 +250,7 @@ test("another Server: links only until allowed; the allow binds the exact review
   assert.equal(allowed.status, 200, JSON.stringify(allowed.body));
   const row = await installRow(db, elsewhere.install.id);
   assert.equal(row?.allowed, fx.actionEndpoint); assert.ok(row?.allowedAt instanceof Date);
+  assert.equal(await lastAllowed(db, elsewhere.install.id), fx.actionEndpoint);
   assert.deepEqual([allowed.body.confirmed_action_endpoint, allowed.body.confirmed_at], [fx.actionEndpoint, row.allowedAt.toISOString()]);
   assert.deepEqual(allowed.body.card_buttons, {
     mode: "allow", state: "allowed", in_force: true, action_endpoint: fx.actionEndpoint, pending_action_endpoint: pending, allowed_action_endpoint: fx.actionEndpoint,
@@ -269,23 +273,38 @@ test("another Server: links only until allowed; the allow binds the exact review
   // Reverted to the allowed one: it acts again without anyone allowing.
   await setEndpoint(db, fx, { actionEndpoint: fx.actionEndpoint });
   assert.equal((await execute(app.baseUrl, elsewhere, elsewhereHandle(fx, elsewhere))).body.state, "accepted");
-  // Changed again and allowed again: bound to the new one.
+  // Changed again: allowing it again here is refused whatever is sent (#wg-apps-ux:#35): only Approve update,
+  // bound to the endpoint it shows, re-allows a changed one (approveUpdateActionEndpoint.api.test.ts). Nothing written.
   await setEndpoint(db, fx, { actionEndpoint: pending });
-  assert.equal((await allow(pending)).status, 200);
-  assert.equal((await installRow(db, elsewhere.install.id))?.allowed, pending);
-  assert.equal((await execute(app.baseUrl, elsewhere, elsewhereHandle(fx, elsewhere))).body.state, "accepted");
-  assert.equal(actionCalls(pending), 1);
+  for (const sent of [pending, fx.actionEndpoint, `${fx.actionEndpoint}-old`]) {
+    const refused = await allow(sent);
+    assert.deepEqual([refused.status, refused.body.code], [409, "OWN_SERVER_ACTIONS_APPROVE_UPDATE_REQUIRED"], sent);
+    assert.match(refused.body.error, /Approve update/);
+  }
+  assert.equal((await installRow(db, elsewhere.install.id))?.allowed, fx.actionEndpoint);
+  assert.equal((await audits(db, fx, "app.link_card_actions_allowed")).length, 1, "a refused re-allow writes nothing");
+  assert.deepEqual(pick((await get()).card_buttons), { mode: "allow", state: "endpoint_changed", in_force: false });
+  assert.equal((await execute(app.baseUrl, elsewhere, elsewhereHandle(fx, elsewhere))).status, 410);
+  assert.equal(actionCalls(pending), 0);
 
-  // Withdrawn: links only again, audited with what was allowed; again writes nothing.
+  // Withdrawn (still possible while changed): links only again, audited with what was allowed; again writes nothing.
   const withdrawn = await call(app.baseUrl, fx, "DELETE", elsewhere.headers);
   assert.equal(withdrawn.status, 200);
   assert.deepEqual([withdrawn.body.confirmed_action_endpoint, pick(withdrawn.body.card_buttons)], [null, { mode: "allow", state: "not_allowed", in_force: false }]);
   assert.deepEqual(await installRow(db, elsewhere.install.id), { allowed: null, allowedAt: null, offAt: null });
+  assert.equal(await lastAllowed(db, elsewhere.install.id), fx.actionEndpoint, "the withdraw keeps what was allowed last");
   assert.equal((await execute(app.baseUrl, elsewhere, elsewhereHandle(fx, elsewhere))).status, 410);
   assert.equal((await call(app.baseUrl, fx, "DELETE", elsewhere.headers)).status, 200);
   const withdrawals = await audits(db, fx, "app.link_card_actions_withdrawn");
   assert.equal(withdrawals.length, 1);
-  assert.deepEqual([withdrawals[0]!.serverId, withdrawals[0]!.metadata], [elsewhere.server.id, { clientKey: fx.client.clientId, actionEndpoint: pending }]);
+  assert.deepEqual([withdrawals[0]!.serverId, withdrawals[0]!.metadata], [elsewhere.server.id, { clientKey: fx.client.clientId, actionEndpoint: fx.actionEndpoint }]);
+  // With no allow left, a person's allow is a first allow again (people are unchanged by #wg-apps-ux:#36):
+  // bound to the endpoint in force, as shown, even though it is not the one allowed last.
+  assert.equal((await allow(pending)).status, 200);
+  assert.equal((await installRow(db, elsewhere.install.id))?.allowed, pending);
+  assert.equal(await lastAllowed(db, elsewhere.install.id), pending);
+  assert.equal((await execute(app.baseUrl, elsewhere, elsewhereHandle(fx, elsewhere))).body.state, "accepted");
+  assert.equal(actionCalls(pending), 1);
 });
 
 test("uninstall ends the allow; a reinstall starts from nothing (the allow is the installation row's, not the App's on that Server)", async ({ app, db, seed }) => {
@@ -303,6 +322,7 @@ test("uninstall ends the allow; a reinstall starts from nothing (the allow is th
   const [again] = await db.insert(oauthClientInstalls).values({ clientId: fx.client.id, serverId: elsewhere.server.id, installedByUserId: fx.owner.id }).returning();
   await db.update(oauthUserConsents).set({ revokedAt: null }).where(and(eq(oauthUserConsents.clientId, fx.client.id), eq(oauthUserConsents.serverId, elsewhere.server.id)));
   assert.deepEqual(await installRow(db, again!.id), { allowed: null, allowedAt: null, offAt: null });
+  assert.equal(await lastAllowed(db, again!.id), null, "nor what was allowed last: an agent's first allow here is not refused");
   assert.deepEqual(pick((await call(app.baseUrl, fx, "GET", elsewhere.headers)).body.card_buttons), { mode: "allow", state: "not_allowed", in_force: false });
   const reinstalled = { ...elsewhere, install: again! };
   const refused = await execute(app.baseUrl, elsewhere, elsewhereHandle(fx, reinstalled));
@@ -411,10 +431,123 @@ test("an agent with manageIntegrations on the Server allows and withdraws like a
   // The person's read names the agent too.
   assert.deepEqual((await call(app.baseUrl, fx, "GET", elsewhere.headers)).body.card_buttons.changed_by, { type: "agent", id: agent.id, name: agentRow!.displayName || agentRow!.name });
 
+  // The App changes the allowed endpoint: the agent can't allow it again; a person approves it in Approve update.
+  const changed = `${fx.actionEndpoint}-v2`;
+  await setEndpoint(db, fx, { actionEndpoint: changed });
+  assert.equal((await cardButtons({ action: "show" })).body.cardButtons.state, "endpoint_changed");
+  const again = await cardButtons({ action: "allow", actionEndpoint: changed });
+  assert.deepEqual([again.status, again.body.code], [409, "OWN_SERVER_ACTIONS_APPROVE_UPDATE_REQUIRED"], JSON.stringify(again.body));
+  assert.match(again.body.error, /Approve update/);
+  assert.match(again.body.suggestedNextAction, /approve its update/);
+  assert.equal((await installRow(db, elsewhere.install.id))?.allowed, fx.actionEndpoint);
+  assert.equal((await audits(db, fx, "app.link_card_actions_allowed")).length, 1);
+  await setEndpoint(db, fx, { actionEndpoint: fx.actionEndpoint });
+
   const withdrawn = await cardButtons({ action: "withdraw" });
   assert.deepEqual([withdrawn.status, withdrawn.body.cardButtons.state], [200, "not_allowed"]);
   assert.equal((await audits(db, fx, "app.link_card_actions_withdrawn"))[0]!.actorId, agent.id);
   assert.equal((await execute(app.baseUrl, elsewhere, elsewhereHandle(fx, elsewhere))).status, 410);
+});
+
+test("an agent can't bind a changed endpoint by withdrawing and allowing again: only the one allowed last; a person allows a changed one (#wg-apps-ux:#36)", async ({ app, db, seed }) => {
+  const { fx, elsewhere } = await installedElsewhere(db, seed);
+  const calls = stubApp(() => appAnswer({ status: "accepted" }));
+  const agent = await createAgent(elsewhere.server.id, `cards-reallow-${Date.now()}`, { runtime: "claude", model: "sonnet" });
+  await db.update(serverAgentMembers).set({ role: "admin" }).where(and(eq(serverAgentMembers.serverId, elsewhere.server.id), eq(serverAgentMembers.agentId, agent.id)));
+  const key = (await mintAgentCredential({ agentId: agent.id, scopes: ["send", "read"], name: "cards", issuedVia: "computer", createdByUserId: null })).apiKey;
+  const cardButtons = async (body: Record<string, unknown>) => {
+    const res = await fetch(`${app.baseUrl}/internal/agent-api/integrations/app/card-buttons`, {
+      method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" }, body: JSON.stringify({ clientKey: fx.client.clientId, ...body }),
+    });
+    return { status: res.status, body: await res.json() as Record<string, any> };
+  };
+  const agentAllow = (actionEndpoint: string) => cardButtons({ action: "allow", actionEndpoint });
+  const personAllow = (actionEndpoint: string) => call(app.baseUrl, fx, "PUT", elsewhere.headers, { action_endpoint: actionEndpoint });
+  const allowedCount = async () => (await audits(db, fx, "app.link_card_actions_allowed")).length;
+
+  // Never allowed here: the agent's first allow binds, as before.
+  assert.equal(await lastAllowed(db, elsewhere.install.id), null);
+  assert.equal((await agentAllow(fx.actionEndpoint)).status, 200);
+  assert.equal(await lastAllowed(db, elsewhere.install.id), fx.actionEndpoint);
+  assert.equal(await allowedCount(), 1);
+
+  // The App changes its endpoint; the agent withdraws (allowed), then tries to allow the new one: refused,
+  // whatever it sends (the new, the old, a stale URL), before any comparison with what was sent.
+  const changed = `${fx.actionEndpoint}-v2`;
+  await setEndpoint(db, fx, { actionEndpoint: changed });
+  assert.equal((await cardButtons({ action: "withdraw" })).status, 200);
+  assert.deepEqual(await installRow(db, elsewhere.install.id), { allowed: null, allowedAt: null, offAt: null });
+  assert.equal(await lastAllowed(db, elsewhere.install.id), fx.actionEndpoint, "the withdraw keeps what was allowed last");
+  assert.equal((await cardButtons({ action: "show" })).body.cardButtons.state, "not_allowed");
+  for (const sent of [changed, fx.actionEndpoint, `${fx.actionEndpoint}-old`]) {
+    const refused = await agentAllow(sent);
+    assert.deepEqual([refused.status, refused.body.code], [409, "OWN_SERVER_ACTIONS_PERSON_APPROVAL_REQUIRED"], `${sent}: ${JSON.stringify(refused.body)}`);
+    assert.match(refused.body.error, /server owner or admin/);
+    assert.match(refused.body.suggestedNextAction, /Ask a server owner or admin/);
+    // It names no way around itself.
+    assert.doesNotMatch(`${refused.body.error} ${refused.body.suggestedNextAction}`, /withdraw|revert|again/i);
+  }
+  assert.deepEqual(await installRow(db, elsewhere.install.id), { allowed: null, allowedAt: null, offAt: null }, "nothing written");
+  assert.equal(await lastAllowed(db, elsewhere.install.id), fx.actionEndpoint);
+  assert.equal(await allowedCount(), 1, "nor audited");
+  assert.equal((await execute(app.baseUrl, elsewhere, elsewhereHandle(fx, elsewhere))).status, 410);
+  assert.equal(calls.filter((c) => c.url === changed).length, 0);
+  // No endpoint in force: nothing to approve, the usual answer.
+  await setEndpoint(db, fx, { actionEndpoint: null });
+  assert.equal((await agentAllow(changed)).body.code, "OWN_SERVER_ACTIONS_NO_ENDPOINT");
+
+  // Reverted to the one allowed last: the agent may allow it back.
+  await setEndpoint(db, fx, { actionEndpoint: fx.actionEndpoint });
+  assert.equal((await agentAllow(fx.actionEndpoint)).status, 200);
+  assert.equal((await installRow(db, elsewhere.install.id))?.allowed, fx.actionEndpoint);
+  assert.equal(await allowedCount(), 2);
+
+  // Changed again and withdrawn: a person allows the new one (their ordinary first allow); it is the one allowed last now.
+  await setEndpoint(db, fx, { actionEndpoint: changed });
+  assert.equal((await cardButtons({ action: "withdraw" })).status, 200);
+  assert.equal((await agentAllow(changed)).body.code, "OWN_SERVER_ACTIONS_PERSON_APPROVAL_REQUIRED");
+  const byPerson = await personAllow(changed);
+  assert.equal(byPerson.status, 200, JSON.stringify(byPerson.body));
+  assert.equal((await installRow(db, elsewhere.install.id))?.allowed, changed);
+  assert.equal(await lastAllowed(db, elsewhere.install.id), changed);
+  const [byPersonEvent, ...others] = (await audits(db, fx, "app.link_card_actions_allowed")).filter((e) => e.actorType === "human");
+  assert.equal(others.length, 0);
+  assert.deepEqual([byPersonEvent!.actorId, byPersonEvent!.metadata], [fx.owner.id, { clientKey: fx.client.clientId, actionEndpoint: changed }]);
+  assert.equal((await execute(app.baseUrl, elsewhere, elsewhereHandle(fx, elsewhere))).body.state, "accepted");
+
+  // So the agent may withdraw and allow that one back.
+  assert.equal((await cardButtons({ action: "withdraw" })).status, 200);
+  assert.equal((await agentAllow(changed)).status, 200);
+  assert.equal((await installRow(db, elsewhere.install.id))?.allowed, changed);
+  assert.equal(await allowedCount(), 4);
+});
+
+test("a withdraw records what it withdraws: an allow an older image wrote (last allowed NULL) can't be traded for a changed endpoint by an agent (#wg-apps-ux:#36)", async ({ app, db, seed }) => {
+  const { fx, elsewhere } = await installedElsewhere(db, seed);
+  stubApp(() => appAnswer({ status: "accepted" }));
+  const agent = await createAgent(elsewhere.server.id, `cards-oldimage-${Date.now()}`, { runtime: "claude", model: "sonnet" });
+  await db.update(serverAgentMembers).set({ role: "admin" }).where(and(eq(serverAgentMembers.serverId, elsewhere.server.id), eq(serverAgentMembers.agentId, agent.id)));
+  const key = (await mintAgentCredential({ agentId: agent.id, scopes: ["send", "read"], name: "cards", issuedVia: "computer", createdByUserId: null })).apiKey;
+  const cardButtons = async (body: Record<string, unknown>) => {
+    const res = await fetch(`${app.baseUrl}/internal/agent-api/integrations/app/card-buttons`, {
+      method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" }, body: JSON.stringify({ clientKey: fx.client.clientId, ...body }),
+    });
+    return { status: res.status, body: await res.json() as Record<string, any> };
+  };
+
+  // An allow written during the rolling deploy by the image before this change: only allowed_action_endpoint.
+  await db.update(oauthClientInstalls).set({ allowedActionEndpoint: fx.actionEndpoint, actionsAllowedAt: new Date() }).where(eq(oauthClientInstalls.id, elsewhere.install.id));
+  assert.equal(await lastAllowed(db, elsewhere.install.id), null);
+
+  assert.equal((await cardButtons({ action: "withdraw" })).status, 200);
+  assert.equal(await lastAllowed(db, elsewhere.install.id), fx.actionEndpoint, "the withdraw records the endpoint it withdrew");
+
+  const changed = `${fx.actionEndpoint}-v2`;
+  await setEndpoint(db, fx, { actionEndpoint: changed });
+  const refused = await cardButtons({ action: "allow", actionEndpoint: changed });
+  assert.deepEqual([refused.status, refused.body.code], [409, "OWN_SERVER_ACTIONS_PERSON_APPROVAL_REQUIRED"], JSON.stringify(refused.body));
+  assert.deepEqual(await installRow(db, elsewhere.install.id), { allowed: null, allowedAt: null, offAt: null }, "nothing written");
+  assert.equal((await audits(db, fx, "app.link_card_actions_allowed")).length, 0, "nor audited");
 });
 
 test("unreviewed_app.v1: an unofficial App's execute and prepare refuse a handle that doesn't carry it (410), and call nothing; an official App's don't need it", async ({ app, db, seed }) => {

@@ -43,7 +43,7 @@ export default function RequestedScopeConsent({
   const requestedAccessCopy = formatMessage({
     id: unpresentedScopes.length > 0
       ? "oauth.consent.introUnrecognized"
-      : visibleScopes.includes("agent:read")
+      : visibleScopes.includes("agent:read") || visibleScopes.includes("agent_computer:read")
         ? "oauth.consent.introAgentDirectory"
         : visibleScopes.includes("app:read")
           ? "oauth.consent.introAppDirectory"

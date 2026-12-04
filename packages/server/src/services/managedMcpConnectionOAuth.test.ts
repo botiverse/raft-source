@@ -1,5 +1,4 @@
-import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
+import { dbTestEveryCase as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
@@ -60,7 +59,6 @@ async function fakeAuthorizationUrl(provider: OAuthClientProvider): Promise<URL>
 
 beforeEach(async () => {
   process.env.SLOCK_MCP_CREDENTIAL_KEY = Buffer.alloc(32, 21).toString("base64");
-  await openTestDatabase("pglite://");
   // The provider round-trips are faked; rows, attempts, leases and statuses are real.
   __setManagedMcpOAuthGatewayForTests({
     start: async (_endpoint, provider) => {
@@ -77,7 +75,6 @@ beforeEach(async () => {
 
 afterEach(async () => {
   __setManagedMcpOAuthGatewayForTests(null);
-  await closeTestDatabase();
   if (originalCredentialKey === undefined) delete process.env.SLOCK_MCP_CREDENTIAL_KEY;
   else process.env.SLOCK_MCP_CREDENTIAL_KEY = originalCredentialKey;
 });

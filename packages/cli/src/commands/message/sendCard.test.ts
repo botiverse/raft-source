@@ -179,7 +179,7 @@ test("a card that breaks a rule is refused with its path and limit before any re
     await assert.rejects(
       async () => { await messageSendCommand.handler(run.ctx, [], { target: "#builds", card: cardFile(card) }); },
       (err: { code?: string; message?: string; details?: Record<string, unknown>; suggestedNextAction?: string }) => {
-        assert.equal(err.code, "CARD_INVALID");
+        assert.equal(err.code, undefined);
         assert.match(err.message ?? "", message);
         assert.match(err.message ?? "", /fix it and run the same command again\. Nothing was sent\.$/);
         assert.deepEqual(err.details, { path: cardPath, limit });
@@ -214,7 +214,7 @@ test("v2.0: a card with a header, Markdown, Fields and a Divider is sent as writ
   await assert.rejects(
     async () => { await messageSendCommand.handler(run.ctx, [], { target: "#builds", card: cardFile(heading) }); },
     (err: { code?: string; message?: string; details?: Record<string, unknown> }) => {
-      assert.equal(err.code, "CARD_INVALID");
+      assert.equal(err.code, undefined);
       assert.match(err.message ?? "", /^Card invalid at card\.elements\.notes\.props\.content \(markdown\): Markdown has a heading at line 1, column 1/);
       assert.deepEqual(err.details, { path: "card.elements.notes.props.content", limit: "markdown", node: "heading" });
       return true;
@@ -226,7 +226,7 @@ test("v2.0: a card with a header, Markdown, Fields and a Divider is sent as writ
   const server = harness([refusal(400, "card_invalid", "Card invalid at card.elements.notes.props.content (markdown): Markdown has a table …", { path: "card.elements.notes.props.content", limit: "markdown", node: "table" })], ["text\n"]);
   await assert.rejects(
     async () => { await messageSendCommand.handler(server.ctx, [], { target: "#builds", card: cardFile(v2) }); },
-    { code: "CARD_INVALID", details: { path: "card.elements.notes.props.content", limit: "markdown", node: "table" } },
+    { code: undefined, message: /^Card invalid at card\.elements\.notes\.props\.content \(markdown\): Markdown has a table/, details: { path: "card.elements.notes.props.content", limit: "markdown", node: "table" } },
   );
 });
 
@@ -235,7 +235,7 @@ test("no text and nothing on the card to derive one from is refused before any r
   const run = harness([]);
   await assert.rejects(
     async () => { await messageSendCommand.handler(run.ctx, [], { target: "#builds", card: cardFile(onlyButton) }); },
-    { code: "CARD_INVALID", details: { path: "card", limit: "fallback" } },
+    { code: undefined, message: /^Card invalid at card \(fallback\)/, details: { path: "card", limit: "fallback" } },
   );
   assert.equal(run.requests.length, 0);
 });
@@ -250,7 +250,7 @@ test("--mention without text is refused: a derived fallback mentions no one", as
         mention: ["agent:00000000-1111-4222-8333-444455556666:hands"],
       });
     },
-    { code: "MESSAGE_CARD_MENTIONS_WITHOUT_CONTENT" },
+    { code: undefined, message: /mention/i, suggestedNextAction: /./ },
   );
   assert.equal(run.requests.length, 0);
 });
@@ -263,7 +263,7 @@ test("--card with --attachment-id is refused before any request or stdin read: a
     await assert.rejects(
       async () => { await messageSendCommand.handler(run.ctx, [], { target: "#builds", card: cardFile(), attachmentId }); },
       (err: { code?: string; message?: string; suggestedNextAction?: string }) => {
-        assert.equal(err.code, "MESSAGE_CARD_WITH_ATTACHMENTS");
+        assert.equal(err.code, undefined);
         assert.equal(err.message, "A card message carries no files: --card cannot be used with --attachment-id. Nothing was sent.");
         assert.equal(err.suggestedNextAction, "Send the card without --attachment-id, and send the files in a separate message.");
         return true;
@@ -278,7 +278,7 @@ test("a card file that cannot be read, or --card -, is refused before any reques
   const missing = harness([]);
   await assert.rejects(
     async () => { await messageSendCommand.handler(missing.ctx, [], { target: "#builds", card: path.join(root, "nope.json") }); },
-    { code: "CARD_FILE_UNREADABLE" },
+    { code: undefined, message: /^Cannot read the card file .*nope\.json \(.*\)\. Nothing was sent\.$/ },
   );
   const dash = harness([]);
   await assert.rejects(
@@ -288,7 +288,8 @@ test("a card file that cannot be read, or --card -, is refused before any reques
   assert.equal(missing.requests.length + dash.requests.length, 0);
 });
 
-test("the Server's card refusals keep their code and say what to do next", async () => {
+test("the Server's card refusals keep their sentence and say what to do next", async () => {
+  // The second column names the case; none of these refusals carries a code.
   const cases: Array<[Reply, string, RegExp]> = [
     [
       refusal(400, "message_cards_disabled", "Card messages are not enabled on this Server (flag message_cards); nothing was posted. Send it without the card, as text."),
@@ -312,15 +313,15 @@ test("the Server's card refusals keep their code and say what to do next", async
       /^Fix card\.elements\.title\.props\.text in .*card\.json, then run the same command again\.$/,
     ],
   ];
-  for (const [reply, code, next] of cases) {
+  for (const [reply, kind, next] of cases) {
     const run = harness([reply], ["text\n"]);
     await assert.rejects(
       async () => { await messageSendCommand.handler(run.ctx, [], { target: "#builds", card: cardFile() }); },
       (err: { code?: string; message?: string; suggestedNextAction?: string; details?: Record<string, unknown> }) => {
-        assert.equal(err.code, code);
+        assert.equal(err.code, undefined, kind);
         assert.equal(err.message, (reply.errorBody as { error: string }).error);
         assert.match(err.suggestedNextAction ?? "", next);
-        if (code === "CARD_INVALID") assert.deepEqual(err.details, { path: "card.elements.title.props.text", limit: "text" });
+        if (kind === "CARD_INVALID") assert.deepEqual(err.details, { path: "card.elements.title.props.text", limit: "text" });
         return true;
       },
     );
@@ -356,7 +357,7 @@ test("--card with --send-draft or --discard-draft is refused: the draft keeps th
     const run = harness([]);
     await assert.rejects(
       async () => { await messageSendCommand.handler(run.ctx, [], { target: "#builds", card: cardFile(), [flag]: true }); },
-      { code: "CARD_WITH_SAVED_DRAFT_UNSUPPORTED" },
+      { code: undefined, message: new RegExp(`^--card cannot be used with --${flag === "sendDraft" ? "send-draft" : "discard-draft"}`) },
     );
     assert.equal(run.requests.length, 0);
   }

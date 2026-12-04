@@ -7,9 +7,11 @@
  *
  * Start hooks: useAppNavigate's guarded navigation and the window's popstate
  * (beginViewSwitchToPath), threadStore.openThread / openTaskModal /
- * openTaskConversation (beginViewSwitch). End hook: useViewSwitchPaint in the
- * channel, thread, and task conversation message lists. The HTTP client's
- * trace (utils/webHttpClientTrace.ts) reports the requests.
+ * openTaskConversation (beginViewSwitch), and a switch to another server in
+ * place (beginServerViewSwitch, `scope = server`: the strip, the switcher,
+ * the host's ⌘N). End hook: useViewSwitchPaint in the channel, thread, and
+ * task conversation message lists. The HTTP client's trace
+ * (utils/webHttpClientTrace.ts) reports the requests.
  *
  * Attributes are closed enums and numbers only: the view keys and ids kept
  * here to match requests and lists never leave this module. Tracing never
@@ -21,10 +23,28 @@ import type { ActiveSpan, TraceSink, TraceStatus } from "@botiverse/raft-shared"
 import { webTraceSink } from "./webSpanSink";
 import { performanceNow } from "./resourceTiming";
 import type { RequestTiming } from "./resourceTiming";
+import { machineTraceAttrs } from "./machineInfo";
 
-export type ViewSwitchTarget = "channel" | "dm" | "thread" | "task" | "message_jump";
+export type NonConversationPageSurface = "tasks" | "activity" | "artifacts" | "computers" | "members" | "saved";
+export type ViewSwitchTarget = "channel" | "dm" | "thread" | "task" | "message_jump" | NonConversationPageSurface;
 export type ViewSwitchCache = "hit" | "stale" | "miss";
-export type ViewSwitchEnd = "rendered" | "superseded" | "error" | "hidden";
+/** `timeout`: the list showed no data within SWITCH_MAX_MS (a slow or lost answer); `error`: the list showed a failure. */
+export type ViewSwitchEnd = "rendered" | "superseded" | "error" | "timeout" | "hidden";
+/** What a conversation's list showed when the switch ended `rendered`: messages, or its loaded empty state. */
+export type ViewSwitchContent = "messages" | "empty";
+/** `server`: the switch also changed the current server (a click on another server's icon); `view`: within one server. */
+export type ViewSwitchScope = "view" | "server";
+/** The new server's channel list on the device at the start (store/localTables freshness): loaded in this tab, kept from an earlier visit, or none. */
+export type ServerChannelListCache = "fresh" | "local" | "empty";
+/** Where a server switch lands: its remembered place, or its root, which redirects to a channel once the channel list answers. */
+export type ServerSwitchLanding = "place" | "root";
+
+export interface ServerSwitchInput {
+  /** The new server: its requests (X-Server-Id) are counted for `server_request_delay_ms`. Never emitted. */
+  id: string;
+  channelListCache: ServerChannelListCache;
+}
+
 /** What a message list shows: a skeleton or a "Loading replies…" placeholder, its messages (or its loaded empty state), or a failure. */
 export type ViewListState = "pending" | "data" | "error";
 
@@ -37,6 +57,8 @@ export interface ViewSwitchRequest {
   doneAt?: number;
   bytes?: number;
   timing?: RequestTiming | null;
+  /** For a server switch's new server: 1 + the highest wave of its requests answered before this one was sent. */
+  wave?: number;
 }
 
 interface ActiveSwitch {
@@ -50,20 +72,35 @@ interface ActiveSwitch {
   /** The input event's timeStamp to the start hook running (browser work before the handler, plus handler work before navigating); null when the start is not the event's. */
   inputDelayMs: number | null;
   requests: ViewSwitchRequest[];
+  /** The first frame after the list showed its placeholder (a skeleton, "Loading replies…"); null when it never did. */
+  placeholderAt: number | null;
   /** When the list first showed data, and how many requests had answered by then. */
   dataAt: number | null;
+  /** What the list showed with its data (conversation lists only). */
+  content: ViewSwitchContent | null;
   answeredBeforeData: number;
   lastAnswerAt: number | null;
   ended: boolean;
   /** `tab.visibility` at the start. */
   visibility: "visible" | "hidden";
+  /** The click joined a first read sent while the mouse rested on the row, still in flight: how long before the start it went out. */
+  intentLeadMs: number | null;
+  /** A switch to another server: its id, what it had cached, where it lands, and the requests sent for it. */
+  server: (ServerSwitchInput & { landing: ServerSwitchLanding; requests: ViewSwitchRequest[] }) | null;
+  /** A root landing whose conversation is not known until the redirect (retargetServerViewSwitch). */
+  pendingRoot: boolean;
+  /** The messages came from the idle prefetch of unread conversations: its kept page's age at the open. */
+  idlePrefetchAgeMs: number | null;
+  /** The click joined the idle prefetch's read still in flight: how long before the start it went out. */
+  idlePrefetchLeadMs: number | null;
   cancelPaint?: () => void;
+  cancelPlaceholder?: () => void;
   cancelStop?: () => void;
 }
 
 /** An input event's timestamp is used when it is at most this old (a later handler, a slow prompt). */
 const EVENT_MAX_AGE_MS = 10_000;
-/** A switch whose list never shows data ends as `error` after this long. */
+/** A switch whose list never shows data ends as `timeout` after this long. */
 const SWITCH_MAX_MS = 30_000;
 /** A hidden tab paints no frame: the end falls back to this long after the data. */
 const PAINT_FALLBACK_MS = 1_000;
@@ -93,10 +130,11 @@ let clock: () => number = () => Date.now();
 let raf: Raf = defaultRaf;
 let setTimer: SetTimer = defaultSetTimer;
 let active: ActiveSwitch | null = null;
+let machineAttrs: () => Record<string, string | number | boolean> = machineTraceAttrs;
 /** Views that have been switched to in this tab, for `first_visit`. */
 let visited = new Set<string>();
-/** Views whose list shows data now. */
-let onScreen = new Set<string>();
+/** Views whose list shows data now, with what it shows (conversation lists). */
+let onScreen = new Map<string, ViewSwitchContent | null>();
 
 /** The internal key of a conversation's main message list. */
 export function conversationView(channelId: string): string {
@@ -111,6 +149,11 @@ export function threadView(parentMessageId: string): string {
 /** The internal key of a task conversation dialog, by the task id (or pre-v2 parent message id). */
 export function taskView(id: string): string {
   return `task:${id}`;
+}
+
+/** The internal key of a non-conversation server page (Tasks, Activity, Artifacts, Computers, Members, Saved). */
+export function pageView(surface: NonConversationPageSurface, subKey?: string | null): string {
+  return subKey ? `page:${surface}:${subKey}` : `page:${surface}`;
 }
 
 /**
@@ -170,6 +213,7 @@ function finish(sw: ActiveSwitch, end: ViewSwitchEnd): void {
   sw.ended = true;
   if (active === sw) active = null;
   sw.cancelPaint?.();
+  sw.cancelPlaceholder?.();
   sw.cancelStop?.();
   try {
     const at = clock();
@@ -182,9 +226,13 @@ function finish(sw: ActiveSwitch, end: ViewSwitchEnd): void {
     // Data in hand: the last answer before the list showed it (a miss), else the start.
     const dataInHand = cache === "miss" && sw.lastAnswerAt !== null ? sw.lastAnswerAt : sw.startAt;
     const status: TraceStatus = end === "rendered" ? "ok" : end === "superseded" || end === "hidden" ? "cancelled" : "error";
+    const sinceStart = (time: number) => Math.max(0, Math.round(time - sw.startAt));
+    const server = sw.server;
+    const firstMessageRead = sw.requests.filter((request) => request.messages).sort((a, b) => a.sentAt - b.sentAt)[0];
     sw.span.end(status, {
       attrs: {
         target: sw.target,
+        scope: server ? "server" : "view",
         end,
         "tab.visibility": sw.visibility,
         first_visit: sw.firstVisit,
@@ -199,12 +247,40 @@ function finish(sw: ActiveSwitch, end: ViewSwitchEnd): void {
           request_delay_ms: Math.max(0, Math.round(Math.min(...sw.requests.map((request) => request.sentAt)) - sw.startAt)),
         } : {}),
         ...(cache ? { cache } : {}),
+        // The messages read went out on hover, this long before the click (useRowIntentPrefetch).
+        ...(sw.intentLeadMs !== null ? { intent_lead_ms: sw.intentLeadMs } : {}),
+        // The page came from the idle prefetch (navigation/idleUnreadPrefetch.ts), this old.
+        ...(sw.idlePrefetchAgeMs !== null || sw.idlePrefetchLeadMs !== null ? { prefetch: "idle" } : {}),
+        ...(sw.idlePrefetchAgeMs !== null ? { prefetch_age_ms: sw.idlePrefetchAgeMs } : {}),
+        ...(sw.idlePrefetchLeadMs !== null ? { prefetch_lead_ms: sw.idlePrefetchLeadMs } : {}),
         ...(slowest?.ttfb_ms !== undefined ? {
           queue_ms: (slowest.queue_ms ?? 0) + (slowest.connect_ms ?? 0),
           ttfb_ms: slowest.ttfb_ms,
           download_ms: slowest.download_ms,
         } : {}),
         ...(end === "rendered" ? { render_ms: Math.max(0, Math.round(at - dataInHand)) } : {}),
+        // Segments from the click: the placeholder's first frame, then the data in the list (InNOut, tygg #_lounge-innout-8095:#2).
+        ...(sw.placeholderAt !== null ? { placeholder_ms: sinceStart(sw.placeholderAt) } : {}),
+        ...(sw.dataAt !== null ? { data_ms: sinceStart(sw.dataAt) } : {}),
+        // A conversation's list: messages shown, or its loaded empty state.
+        ...(end === "rendered" && sw.content !== null ? { content: sw.content } : {}),
+        // Click to the first messages read sent: with request_delay_ms, how long the read that ends the switch waited behind others.
+        ...(firstMessageRead ? { message_request_delay_ms: Math.max(0, Math.round(firstMessageRead.sentAt - sw.startAt)) } : {}),
+        ...(server ? {
+          channel_list_cache: server.channelListCache,
+          landing: server.landing,
+          // Every API request for the new server (its X-Server-Id) before the end: the channel's, its list's, members, settings…
+          server_requests: server.requests.length,
+          // The click to the first of them: the old server's teardown and the route render before anything for the new one goes out.
+          ...(server.requests.length > 0 ? {
+            server_request_delay_ms: Math.max(0, Math.round(Math.min(...server.requests.map((request) => request.sentAt)) - sw.startAt)),
+            // Round trips in series: 1 when everything went out without waiting for an answer.
+            server_request_waves: Math.max(...server.requests.map((request) => request.wave ?? 1)),
+          } : {}),
+          // The wave the first messages read went out in: 1 is at once, 2 after one answer (the channel list, the channel)…
+          ...(firstMessageRead?.wave !== undefined ? { message_request_wave: firstMessageRead.wave } : {}),
+        } : {}),
+        ...machineAttrs(),
       },
     });
   } catch {
@@ -212,8 +288,10 @@ function finish(sw: ActiveSwitch, end: ViewSwitchEnd): void {
   }
 }
 
-function markData(sw: ActiveSwitch): void {
+function markData(sw: ActiveSwitch, content: ViewSwitchContent | null): void {
   sw.dataAt = clock();
+  sw.content = content;
+  sw.cancelPlaceholder?.();
   sw.answeredBeforeData = sw.requests.filter((request) => request.done).length;
   const cancelFrame = raf(() => finish(sw, "rendered"));
   // No frame in time: a hidden tab. Not time anyone waited, so not "rendered" (AndyLok).
@@ -234,6 +312,10 @@ export interface BeginViewSwitchInput {
   event?: Event | null;
   /** Only while a trusted user input is being dispatched: not for a restore at boot, a URL sync after Back or an open after an await. */
   requireInput?: boolean;
+  /** A switch to another server (beginServerViewSwitch). */
+  server?: ServerSwitchInput & { landing: ServerSwitchLanding };
+  /** The view is a server root's placeholder until the redirect names the conversation. */
+  pendingRoot?: boolean;
 }
 
 /**
@@ -244,9 +326,10 @@ export interface BeginViewSwitchInput {
  */
 export function beginViewSwitch(input: BeginViewSwitchInput): void {
   try {
-    if (active && active.view === input.view && !active.ended) return;
+    // A server switch remounts the destination's list even when that conversation is on screen (a joint channel).
+    if (!input.server && active && active.view === input.view && !active.ended) return;
     if (input.requireInput && !userInputEvent(input.event)) return;
-    const already = onScreen.has(input.view);
+    const already = !input.server && onScreen.has(input.view);
     if (already && input.target !== "message_jump") {
       if (active) finish(active, "superseded");
       return;
@@ -262,27 +345,56 @@ export function beginViewSwitch(input: BeginViewSwitchInput): void {
       startAt,
       inputDelayMs,
       requests: [],
+      placeholderAt: null,
       dataAt: null,
+      content: null,
       answeredBeforeData: 0,
       lastAnswerAt: null,
       ended: false,
       visibility: tabVisibility(),
+      intentLeadMs: null,
+      server: input.server ? { ...input.server, requests: [] } : null,
+      pendingRoot: input.pendingRoot === true,
+      idlePrefetchAgeMs: null,
+      idlePrefetchLeadMs: null,
     };
-    visited.add(input.view);
+    if (!sw.pendingRoot) visited.add(input.view);
     active = sw;
-    sw.cancelStop = setTimer(() => finish(sw, "error"), SWITCH_MAX_MS);
-    if (already) markData(sw);
+    sw.cancelStop = setTimer(() => finish(sw, "timeout"), SWITCH_MAX_MS);
+    if (already) markData(sw, onScreen.get(input.view) ?? null);
   } catch {
     // Diagnostic only.
   }
 }
 
-/** The switch the app path leads to: a channel or DM, its message link, a thread link; null for any other page. */
+/** The switch the app path leads to: a channel/DM/thread/message, or a core non-conversation page; null for other pages. */
 export function viewSwitchForPath(path: string): Omit<BeginViewSwitchInput, "event"> | null {
   try {
     const url = new URL(path, "http://raft.invalid");
     const route = /\/(channel|dm)\/([^/]+)\/?$/.exec(url.pathname);
-    if (!route) return null;
+    if (!route) {
+      const pageMatch = /^\/s\/[^/]+\/(tasks|activity|inbox|threads|artifacts|computers|members|saved)\/?$/.exec(url.pathname);
+      if (!pageMatch) return null;
+      const raw = pageMatch[1]!;
+      switch (raw) {
+        case "tasks":
+          return { target: "tasks", view: pageView("tasks"), matches: ["/tasks/server"] };
+        case "activity":
+        case "inbox":
+        case "threads":
+          return { target: "activity", view: pageView("activity"), matches: ["/inbox", "/activity"] };
+        case "artifacts":
+          return { target: "artifacts", view: pageView("artifacts"), matches: ["/artifacts"] };
+        case "computers":
+          return { target: "computers", view: pageView("computers"), matches: ["/machines"] };
+        case "members":
+          return { target: "members", view: pageView("members"), matches: ["/members", "/agents"] };
+        case "saved":
+          return { target: "saved", view: pageView("saved"), matches: ["/channels/saved"] };
+        default:
+          return null;
+      }
+    }
     const kind = route[1] as "channel" | "dm";
     const channelId = decodeURIComponent(route[2]!);
     const messageId = url.searchParams.get("msg");
@@ -336,6 +448,67 @@ export function beginViewSwitchToPath(path: string, event?: Event | null): void 
   }
 }
 
+const SERVER_ROOT = /^\/s\/[^/?#]+\/?$/;
+
+/**
+ * A switch to another server in place, at the input (before the navigation):
+ * `scope = server`, ended by the destination's list as any switch. A
+ * remembered conversation or page is timed as `beginViewSwitchToPath` would;
+ * the server's root waits for its redirect to a channel to know which list
+ * ends it (retargetServerViewSwitch). Any other page is not timed.
+ */
+export function beginServerViewSwitch(path: string, server: ServerSwitchInput, event?: Event | null): void {
+  try {
+    const url = new URL(path, "http://raft.invalid");
+    const next = viewSwitchForPath(path);
+    if (next) {
+      beginViewSwitch({ ...next, event, server: { ...server, landing: "place" } });
+      return;
+    }
+    if (SERVER_ROOT.test(url.pathname)) {
+      beginViewSwitch({
+        target: "channel",
+        view: `server-root:${server.id}`,
+        matches: [],
+        event,
+        server: { ...server, landing: "root" },
+        pendingRoot: true,
+      });
+      return;
+    }
+    if (active) finish(active, "superseded");
+  } catch {
+    // Diagnostic only.
+  }
+}
+
+/**
+ * The server root's redirect to its first channel (DefaultRoute): a server
+ * switch that landed on the root is now timed to that channel's list. Null
+ * (the root opens no conversation: the phone's channel list, an empty server)
+ * ends it as `superseded`.
+ */
+export function retargetServerViewSwitch(path: string | null): void {
+  try {
+    const sw = active;
+    if (!sw || sw.ended || !sw.pendingRoot) return;
+    const next = path ? viewSwitchForPath(path) : null;
+    if (!next) {
+      finish(sw, "superseded");
+      return;
+    }
+    sw.pendingRoot = false;
+    sw.target = next.target;
+    sw.view = next.view;
+    for (const id of next.matches) if (id) sw.matches.add(id);
+    sw.firstVisit = !visited.has(next.view);
+    visited.add(next.view);
+    if (onScreen.has(next.view)) markData(sw, onScreen.get(next.view) ?? null);
+  } catch {
+    // Diagnostic only.
+  }
+}
+
 /** Back and Forward: the location has already changed when popstate fires. */
 function onPopState(event: Event): void {
   const { pathname, search } = window.location;
@@ -361,9 +534,10 @@ const MESSAGE_READ = /\/messages\/(?:channel\/[^/?#]+(?:[?#]|$)|context\/)/;
 /**
  * A request is being sent: when it is for the switch in flight (its URL
  * names one of the switch's ids) it is counted, and the returned handle
- * takes its answer. Requests sent after the end are not counted.
+ * takes its answer. Requests sent after the end are not counted. `serverId`
+ * (its X-Server-Id) counts it for a server switch's new server.
  */
-export function noteViewSwitchRequest(url: string | undefined): ViewSwitchRequest | null {
+export function noteViewSwitchRequest(url: string | undefined, serverId?: unknown): ViewSwitchRequest | null {
   try {
     const sw = active;
     if (!sw || sw.ended || !url) return null;
@@ -374,9 +548,20 @@ export function noteViewSwitchRequest(url: string | undefined): ViewSwitchReques
         break;
       }
     }
-    if (!matched) return null;
-    const request: ViewSwitchRequest = { sentAt: clock(), done: false, messages: MESSAGE_READ.test(url) };
-    sw.requests.push(request);
+    const forServer = !!sw.server && typeof serverId === "string" && serverId === sw.server.id;
+    if (!matched && !forServer) return null;
+    const at = clock();
+    const request: ViewSwitchRequest = { sentAt: at, done: false, messages: MESSAGE_READ.test(url) };
+    if (sw.server && forServer) {
+      // A request that could only go out once another answered is a wave later (a chain of round trips).
+      let after = 0;
+      for (const earlier of sw.server.requests) {
+        if (earlier.done && earlier.doneAt !== undefined && earlier.doneAt <= at) after = Math.max(after, earlier.wave ?? 1);
+      }
+      request.wave = after + 1;
+      sw.server.requests.push(request);
+    }
+    if (matched) sw.requests.push(request);
     return request;
   } catch {
     return null;
@@ -388,6 +573,39 @@ export function addViewSwitchMatch(view: string, id: string | null | undefined):
   try {
     const sw = active;
     if (sw && !sw.ended && sw.view === view && id) sw.matches.add(id);
+  } catch {
+    // Diagnostic only.
+  }
+}
+
+/**
+ * The switch's messages read went out while the mouse rested on the row
+ * (fetch-on-intent), `leadMs` before now, and is still in flight: the click
+ * joins it instead of sending one. It counts as one of the switch's requests
+ * (a message read, sent at the start for `request_delay_ms`), so a switch
+ * that waits for it is a `miss` as before; `intent_lead_ms` says how far
+ * ahead it went.
+ */
+export function joinViewSwitchIntentRead(view: string, leadMs: number, answer: Promise<unknown>, source: "hover" | "idle" = "hover"): void {
+  try {
+    const sw = active;
+    if (!sw || sw.ended || sw.view !== view) return;
+    if (source === "idle") sw.idlePrefetchLeadMs = Math.max(0, Math.round(leadMs));
+    else sw.intentLeadMs = Math.max(0, Math.round(leadMs));
+    const request: ViewSwitchRequest = { sentAt: sw.startAt, done: false, messages: true };
+    sw.requests.push(request);
+    const done = () => finishViewSwitchRequest(request, {});
+    answer.then(done, done);
+  } catch {
+    // Diagnostic only.
+  }
+}
+
+/** The switch's list shows a page the idle prefetch kept, `ageMs` old (`prefetch=idle`, `prefetch_age_ms`). */
+export function noteViewSwitchPrefetch(view: string, ageMs: number): void {
+  try {
+    const sw = active;
+    if (sw && !sw.ended && sw.view === view) sw.idlePrefetchAgeMs = Math.max(0, Math.round(ageMs));
   } catch {
     // Diagnostic only.
   }
@@ -411,15 +629,24 @@ export function finishViewSwitchRequest(
   }
 }
 
-/** A message list's state changed: data ends the switch to it at the next frame, an error ends it now. */
-export function reportViewList(view: string, state: ViewListState): void {
+/**
+ * A message list's state changed: data ends the switch to it at the next
+ * frame, an error ends it now, and the first placeholder is timed to its
+ * next frame. `content`: what a conversation's list shows with its data.
+ */
+export function reportViewList(view: string, state: ViewListState, content?: ViewSwitchContent | null): void {
   try {
-    if (state === "data") onScreen.add(view);
+    if (state === "data") onScreen.set(view, content ?? null);
     else onScreen.delete(view);
     const sw = active;
     if (!sw || sw.ended || sw.view !== view || sw.dataAt !== null) return;
-    if (state === "data") markData(sw);
+    if (state === "data") markData(sw, content ?? null);
     else if (state === "error") finish(sw, "error");
+    else if (sw.placeholderAt === null && !sw.cancelPlaceholder) {
+      sw.cancelPlaceholder = raf(() => {
+        if (!sw.ended && sw.dataAt === null) sw.placeholderAt = clock();
+      });
+    }
   } catch {
     // Diagnostic only.
   }
@@ -435,28 +662,30 @@ export function forgetViewList(view: string): void {
  * commit. `matchId` (a thread's channel id) joins the switch's request
  * matching; a layout effect, so before the list's fetch in its passive effects.
  */
-export function useViewSwitchPaint(view: string | null, state: ViewListState, matchId?: string | null): void {
+export function useViewSwitchPaint(view: string | null, state: ViewListState, matchId?: string | null, content?: ViewSwitchContent | null): void {
   useLayoutEffect(() => {
     if (view) addViewSwitchMatch(view, matchId);
   }, [view, matchId]);
   useLayoutEffect(() => {
     if (!view) return undefined;
-    reportViewList(view, state);
+    reportViewList(view, state, content);
     return () => forgetViewList(view);
-  }, [view, state]);
+  }, [view, state, content]);
 }
 
-/** Test seam: a memory sink, a fixed clock, manual frames and timers; resets all state. */
-export function __resetViewSwitchForTest(options: { sink?: TraceSink; clock?: () => number; raf?: Raf; setTimer?: SetTimer } = {}): void {
+/** Test seam: a memory sink, a fixed clock, manual frames and timers, the machine attributes; resets all state. */
+export function __resetViewSwitchForTest(options: { sink?: TraceSink; clock?: () => number; raf?: Raf; setTimer?: SetTimer; machine?: () => Record<string, string | number | boolean> } = {}): void {
   if (active) {
     active.cancelPaint?.();
+    active.cancelPlaceholder?.();
     active.cancelStop?.();
   }
   active = null;
   visited = new Set();
-  onScreen = new Set();
+  onScreen = new Map();
   clock = options.clock ?? (() => Date.now());
   raf = options.raf ?? defaultRaf;
   setTimer = options.setTimer ?? defaultSetTimer;
+  machineAttrs = options.machine ?? machineTraceAttrs;
   tracer = new BasicTracer({ sink: options.sink ?? webTraceSink, clock });
 }

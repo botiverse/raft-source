@@ -19,8 +19,11 @@
 // 2. the request (400 INVALID_REQUEST for a malformed body): the anchor's
 //    size (FIELD_TOO_LONG), the path (INVALID_PATH), `replyTo` a live
 //    comment of this Artifact (404 COMMENT_NOT_FOUND; a reply on the whole
-//    Artifact takes its parent's file and place, as on the agent API),
-//    `version` a published version (404 VERSION_NOT_FOUND) that has the file
+//    Artifact takes its parent's file and place, as on the agent API, and
+//    every reply its page, `place`), `place` (Porthole P155: the page the
+//    reader was at) its hash kept where it is in Porthole's shape, its page
+//    as the path of the file it names only where that is a file of the
+//    version, anything else left out, never refused, `version` a published version (404 VERSION_NOT_FOUND) that has the file
 //    (404 FILE_NOT_FOUND);
 // 3. mentions: at most ARTIFACT_COMMENT_MAX_MENTIONS distinct people and
 //    agents, the author included (400 TOO_MANY_MENTIONS); each one other than
@@ -67,14 +70,18 @@ import {
   asArtifactCommentId,
   asArtifactReviewId,
   asObjectFileId,
+  artifactCommentPagePath,
+  artifactCommentPlaceHash,
   createRaftStructuredUserRefRegex,
   currentDate,
   fitArtifactAnchorContext,
   isWellFormedArtifactFilePath,
+  readArtifactCommentPlace,
   structuredRaftMentionRanges,
   WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY,
   type ArtifactActor,
   type ArtifactCommentAnchor,
+  type ArtifactCommentPlace,
   type ArtifactNoticeReason,
   type ArtifactWebCommentCreated,
   type ArtifactWebCommentInput,
@@ -104,7 +111,7 @@ import {
   takesPartIn,
   versionNumbers,
 } from "./apiCommon";
-import { follow, insertComment, newCommentId, unfollow } from "./comments";
+import { autoSubscribeMentionedUsers, follow, insertComment, newCommentId, unfollow } from "./comments";
 import { claimCommentImages, commentImagesPart, releasedImagesGone, releaseImages } from "./commentImages";
 import { changeResolution, noteVersionFor, resolvableThread } from "./resolutions";
 import { announceObjectEvents } from "../../platform/activity";
@@ -171,6 +178,8 @@ const commentInputSchema = z.object({
     // The anchor is measured before its shape is refused (FIELD_TOO_LONG first; an annotation's context gives way before that).
     z.object({ scope: z.literal("file"), path: z.string(), anchor: z.json().nullable() }),
   ]),
+  // Where in the page the reader was (Porthole P155): kept where it is in Porthole's shape (checkWebComment), never refused.
+  place: z.json().nullable().optional(),
   replyTo: z.string().min(1).max(200).nullable(),
   // Absent: none (older clients send none). Each one's ownership is checked when it is claimed.
   images: z.array(z.string().min(1).max(200)).max(ARTIFACT_COMMENT_MAX_IMAGES).optional(),
@@ -295,11 +304,34 @@ export async function resolveBody(reader: ArtifactWebReader, item: ArtifactItemR
     text,
     // Only who can see it now: a stored mention is what `waiting` and the unread mention count read (Tenny).
     stored: mentions.filter((actor) => seeing.has(actorKey(actor))).map((actor) => ({ type: actor.type, id: actor.id })),
-    /** The mentions this body adds (not the author's own): an edit's event is for them (recordArtifactEvent keeps those of the Artifact's server). */
-    added: added.map((actor): ArtifactActorRef => ({ type: actor.type, id: actor.id })),
+    /** The mentions this body adds who can see it (not the author's own): an edit's event is for them (recordArtifactEvent keeps those of the Artifact's server). */
+    added: added.filter((actor) => seeing.has(actorKey(actor))).map((actor): ArtifactActorRef => ({ type: actor.type, id: actor.id })),
     /** The added agents who can see it: notices go to them (a joint's agent of another server too, told in its own server). */
     agentsToTell: added.filter((actor) => actor.type === "agent" && seeing.has(actorKey(actor))).map((actor) => actor.id),
   };
+}
+
+/**
+ * Where in the page the reader was (Porthole P155, the page's word), as Raft keeps it for a comment on `version`:
+ * its `hash` where it is in Porthole's shape and within its limit; its `page` as the path of the file it names
+ * (Porthole's `./` address decoded once, `./` alone the version's entry, or a path already so: a draft's) only
+ * where that is a file of this version, as a comment's `path` is checked; anything else left out, never refused.
+ * Shown as text only, never fetched, followed or made a link (Tenny).
+ */
+async function placeInVersion(sent: unknown, version: ArtifactVersionRow): Promise<ArtifactCommentPlace | null> {
+  if (typeof sent !== "object" || sent === null || Array.isArray(sent)) return null;
+  const { page, hash } = sent as { page?: unknown; hash?: unknown };
+  const named = artifactCommentPagePath(page);
+  const path = named === "" ? version.entry : named;
+  let file: string | undefined;
+  if (path !== null) {
+    const [found] = await getDb().select({ path: artifactVersionFiles.path }).from(artifactVersionFiles)
+      .where(and(eq(artifactVersionFiles.versionId, version.id), eq(artifactVersionFiles.path, path))).limit(1);
+    file = found?.path;
+  }
+  const keptHash = artifactCommentPlaceHash(hash);
+  if (file === undefined && keptHash === undefined) return null;
+  return { ...(file === undefined ? {} : { page: file }), ...(keptHash === undefined ? {} : { hash: keptHash }) };
 }
 
 /** A comment input that passed steps 2 and 3: where it goes, on which version, its text and mentions. */
@@ -307,6 +339,8 @@ export interface CheckedWebComment {
   input: ArtifactWebCommentInput;
   path: string | null;
   anchor: StoredAnchor | null;
+  /** Where in the page the reader was (Porthole P155), as kept; a reply's, its thread's. Null: none known. */
+  place: ArtifactCommentPlace | null;
   replyTo: string | null;
   version: ArtifactVersionRow;
   body: Awaited<ReturnType<typeof resolveBody>>;
@@ -326,6 +360,9 @@ export async function checkWebComment(reader: ArtifactWebReader, item: ArtifactI
   const input = parsed.data;
   let path: string | null = null;
   let anchor: StoredAnchor | null = null;
+  // Where in the page the reader was (Porthole P155): a reply's is its thread's; another's is checked once the
+  // version is known (placeInVersion).
+  let parentPlace: ArtifactCommentPlace | null = null;
   // The target as sent, its anchor in the shape the web reads (a draft keeps it so).
   let target: ArtifactWebCommentInput["target"] = { scope: "artifact" };
   if (input.target.scope === "file") {
@@ -352,11 +389,12 @@ export async function checkWebComment(reader: ArtifactWebReader, item: ArtifactI
   if (input.replyTo !== null) {
     const parent = await liveCommentOf(item.id, input.replyTo);
     if (!parent) return refuse(404, COMMENT_GONE);
-    // A reply is a comment at the same place (technical design §6b).
+    // A reply is a comment at the same place (technical design §6b), in the page its thread was written at.
     if (input.target.scope === "artifact") {
       path = parent.path;
       anchor = parent.anchor;
     }
+    parentPlace = readArtifactCommentPlace(parent.place);
   }
   const current = await currentVersionOf(item);
   const [version] = await getDb().select().from(artifactVersions)
@@ -367,6 +405,8 @@ export async function checkWebComment(reader: ArtifactWebReader, item: ArtifactI
       .where(and(eq(artifactVersionFiles.versionId, version.id), eq(artifactVersionFiles.path, path))).limit(1);
     if (!file) throw new ArtifactWebFailure(webFileNotFound(path, version.number));
   }
+  const sentPlace = input.replyTo === null ? await placeInVersion(input.place, version) : null;
+  const place = input.replyTo === null ? sentPlace : parentPlace;
   const images = input.images ?? [];
   const body = await resolveBody(reader, item, input.body, { images: images.length });
   return {
@@ -374,11 +414,14 @@ export async function checkWebComment(reader: ArtifactWebReader, item: ArtifactI
       body: input.body.map((part) => (part.type === "text" ? { type: "text" as const, text: part.text } : { type: "mention" as const, actor: { type: part.actor.type, id: part.actor.id } })),
       version: input.version,
       target,
+      // As kept (a draft keeps it so, checked again when posted); a reply's is its thread's, taken when it is posted.
+      ...(sentPlace === null ? {} : { place: sentPlace }),
       replyTo: input.replyTo === null ? null : asArtifactCommentId(input.replyTo),
       ...(images.length === 0 ? {} : { images: images.map(asObjectFileId) }),
     },
     path,
     anchor,
+    place,
     replyTo: input.replyTo,
     version,
     body,
@@ -438,6 +481,7 @@ async function webResolution(
         version: note!.version,
         path: root.path,
         anchor: root.anchor,
+        place: root.place,
         replyTo: root.id,
         body: note!.body.text,
         mentions: note!.body.stored,
@@ -461,19 +505,26 @@ async function webResolution(
   });
 }
 
+/** The written comment and who heard, with why. */
+export async function webCommentCreated(
+  item: ArtifactItemRow,
+  comment: ArtifactCommentRow,
+  versionNumber: number,
+  told: Array<{ agentId: string; reason: "mentioned" | "subscribed" }>,
+): Promise<ArtifactWebCommentCreated> {
+  const reasons = await followReasons(getDb(), item, told.filter((entry) => entry.reason === "subscribed").map((entry) => entry.agentId));
+  const actorOf = await profiler([...actorsOfComments([comment]), ...told.map((entry) => ({ type: "agent" as const, id: entry.agentId }))]);
+  return {
+    comment: webComment(comment, versionNumber, actorOf),
+    notified: told.map((entry) => ({
+      actor: actorOf({ type: "agent", id: entry.agentId }),
+      reason: entry.reason === "mentioned" ? "mentioned" as const : reasons.get(entry.agentId) ?? "subscribed",
+    })),
+  };
+}
+
 export function createWebCommentOperations() {
-  /** The written comment and who heard, with why. */
-  async function created(item: ArtifactItemRow, comment: ArtifactCommentRow, versionNumber: number, told: Array<{ agentId: string; reason: "mentioned" | "subscribed" }>): Promise<ArtifactWebCommentCreated> {
-    const reasons = await followReasons(getDb(), item, told.filter((entry) => entry.reason === "subscribed").map((entry) => entry.agentId));
-    const actorOf = await profiler([...actorsOfComments([comment]), ...told.map((entry) => ({ type: "agent" as const, id: entry.agentId }))]);
-    return {
-      comment: webComment(comment, versionNumber, actorOf),
-      notified: told.map((entry) => ({
-        actor: actorOf({ type: "agent", id: entry.agentId }),
-        reason: entry.reason === "mentioned" ? "mentioned" as const : reasons.get(entry.agentId) ?? "subscribed",
-      })),
-    };
-  }
+  const created = webCommentCreated;
 
   return {
     comments: (reader: ArtifactWebReader, id: string, query: { before?: unknown; path?: unknown; review?: unknown }): Promise<ArtifactApiJson<ArtifactWebCommentsPage> | ArtifactWebApiError> => answerWeb(async () => {
@@ -521,7 +572,7 @@ export function createWebCommentOperations() {
       await requireTakesPart(reader, item);
 
       // Steps 2 and 3.
-      const { path, anchor, version, body, input, images } = await checkWebComment(reader, item, rawBody);
+      const { path, anchor, place, version, body, input, images } = await checkWebComment(reader, item, rawBody);
 
       // Step 4.
       const now = currentDate();
@@ -549,6 +600,7 @@ export function createWebCommentOperations() {
           version,
           path,
           anchor,
+          place,
           replyTo: input.replyTo,
           body: body.text,
           mentions: body.stored,
@@ -594,6 +646,7 @@ export function createWebCommentOperations() {
           data: { comment: edited.id, position: edited.position },
           recipients: body.added.map((actor) => ({ actor, reason: "mentioned" as const })),
         });
+        await autoSubscribeMentionedUsers(tx, locked, body.added, readerActor(reader), edited.position - 1);
         const noticed = await noticeComment({ executor: tx, outbox, item: locked, comment: edited, mentioned: body.agentsToTell, now, followers: false });
         return { edited, eventId: event.id, ...noticed };
       });

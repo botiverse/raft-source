@@ -128,6 +128,36 @@ const coreSdkFixtures: Record<CoreAgentApiRouteKey, {
     input: [{ target: "#wg-raft-cli", content: "hello @wenyi", mentions: [{ type: "user", id: "11111111-1111-4111-8111-111111111111", name: "wenyi" }] }],
     response: { ok: true, state: "sent", messageId: "msg-v2", unresolvedMentionHandles: [] },
   },
+  messageForward: {
+    input: [{ messages: ["16debdf5"], targets: ["dm:@Artea"], note: "FYI", requestId: "99999999-9999-4999-8999-999999999999" }],
+    response: {
+      ok: true,
+      state: "sent",
+      source: {
+        channelId: "11111111-1111-4111-8111-111111111111",
+        target: "#proj-frontend",
+        channelType: "channel",
+        visibility: "public",
+        itemCount: 1,
+      },
+      results: [
+        {
+          target: "dm:@Artea",
+          canonicalTarget: "dm:@Artea",
+          channelId: "55555555-5555-4555-8555-555555555555",
+          status: "sent",
+          messageId: "77777777-7777-4777-8777-777777777777",
+          messageSeq: 42,
+          audience: {
+            outsideSourceHumanCount: 0,
+            outsideSourceAgentCount: 0,
+            crossServer: false,
+            expandsAudience: false,
+          },
+        },
+      ],
+    },
+  },
   messageResolve: {
     input: [{ msgId: asMessageId("msg/with space") }],
     response: {
@@ -391,6 +421,14 @@ const coreSdkFixtures: Record<CoreAgentApiRouteKey, {
   inboxDismiss: {
     input: [{ before: "2026-11-01" }],
     response: { dismissed: 2, conversations: 1, appItems: 1, skippedNeedsAck: 1, earliestActivityAt: "2026-11-01T00:00:00.000Z", remaining: 0 },
+  },
+  inboxAppFollow: {
+    input: [{ target: "app:stamp/pr-13754", following: false }],
+    response: { ok: true, target: "app:stamp/pr-13754", following: false, changed: true },
+  },
+  inboxAppMute: {
+    input: [{ target: "app:stamp", category: "merged", muted: true }],
+    response: { ok: true, target: "app:stamp", category: "merged", muted: true, changed: true },
   },
   inboxRows: {
     input: [{ targets: [{ channelId: "11111111-1111-4111-8111-111111111111", newestSeq: 1203 }] }],
@@ -989,6 +1027,22 @@ const coreSdkFixtures: Record<CoreAgentApiRouteKey, {
       },
     },
   },
+  integrationAppReleaseNoteAdd: {
+    input: [{ clientKey: "drive9", title: "Faster sync", body: "Sync now runs every minute." }],
+    response: { app: { clientId: "client-uuid-1", clientKey: "drive9", clientName: "Drive9" }, note: { id: "1a2b3c4d-1111-4222-8333-444455556666", title: "Faster sync", body: "Sync now runs every minute.", createdAt: "2026-11-25T09:00:00.000Z", state: "pending_review", createdByType: "agent", rejectReason: null, reviewedAt: null, withdrawnAt: null, withdrawReason: null } },
+  },
+  integrationAppReleaseNoteList: {
+    input: [{ client: "drive9" }],
+    response: { app: { clientId: "client-uuid-1", clientKey: "drive9", clientName: "Drive9" }, available: true, notes: [{ id: "1a2b3c4d-1111-4222-8333-444455556666", title: "Faster sync", body: "Sync now runs every minute.", createdAt: "2026-11-25T09:00:00.000Z", state: "pending_review", createdByType: "agent", rejectReason: null, reviewedAt: null, withdrawnAt: null, withdrawReason: null }], hasMore: false },
+  },
+  integrationAppReleaseNoteWithdraw: {
+    input: [{ clientKey: "drive9", noteId: "1a2b3c4d-1111-4222-8333-444455556666" }],
+    response: { app: { clientId: "client-uuid-1", clientKey: "drive9", clientName: "Drive9" }, note: { id: "1a2b3c4d-1111-4222-8333-444455556666", title: "Faster sync", body: "Sync now runs every minute.", createdAt: "2026-11-25T09:00:00.000Z", state: "withdrawn", createdByType: "agent", rejectReason: null, reviewedAt: null, withdrawnAt: "2026-11-25T10:00:00.000Z", withdrawReason: null }, alreadyWithdrawn: false },
+  },
+  integrationReleaseNotes: {
+    input: [{ service: "drive9" }],
+    response: { app: { clientId: "client-uuid-1", clientKey: "drive9", clientName: "Drive9" }, available: true, notes: [{ id: "1a2b3c4d-1111-4222-8333-444455556666", title: "Faster sync", body: "Sync now runs every minute.", createdAt: "2026-11-25T09:00:00.000Z" }], hasMore: false },
+  },
   actionPrepare: {
     input: [{
       target: "#wg-raft-cli",
@@ -1005,6 +1059,14 @@ const coreSdkFixtures: Record<CoreAgentApiRouteKey, {
       messageId: "msg-action-1",
       metadata: { kind: "action-card" },
     },
+  },
+  actionList: {
+    input: [{ target: "#general" }],
+    response: { cards: [{ messageId: "1a2b3c4d-1111-4222-8333-444455556666", shortId: "1a2b3c4d", type: "question:ask", conversation: "#general", state: "open", waitsOn: "@alice", createdAt: "2026-10-30T09:00:00.000Z", withdrawable: true }] },
+  },
+  actionView: {
+    input: [{ messageId: "1a2b3c4d" }],
+    response: { messageId: "1a2b3c4d-1111-4222-8333-444455556666", shortId: "1a2b3c4d", readable: false, state: "withdrawn", withdrawable: true, open: false },
   },
   actionOperations: {
     input: [],

@@ -34,8 +34,8 @@
  * carries `inbox.inplace.backend`: the judging answer's X-Raft-Inbox-Backend
  * (`risingwave` / `postgres`), copied unchanged; absent when it had none.
  */
-import { currentTimeMs } from "@botiverse/raft-shared";
-import type { InboxRefreshRefusal, InboxRefreshTrigger } from "@botiverse/raft-shared";
+import { currentTimeMs, messageCountsAsUnreadActivity } from "@botiverse/raft-shared";
+import type { InboxInsertRefusal, InboxRefreshRefusal, InboxRefreshTrigger } from "@botiverse/raft-shared";
 import { emitStateTransitionTrace } from "../utils/stateTransitionTrace";
 import { hasActivityReadHold } from "./activityReadState";
 import { compareActivitySeq, safeSeqToDecimalString } from "./activitySeq";
@@ -95,7 +95,8 @@ type UnreadFields = Pick<ConversationRow, "unreadCount" | "hasMention" | "firstU
  * still covering the scope, and a read already queued up to the message: the
  * open channel or DM at its bottom auto-reads a live append (messageStore
  * addMessage, which runs first), and that read is what decides it. Call after
- * the hold is released for the message.
+ * the hold is released for the message. A message the server marks history
+ * only (`countsUnread: false`) never counts.
  */
 export function liveActivityUnread(
   msg: Message,
@@ -109,22 +110,21 @@ export function liveActivityUnread(
   // otherwise it stays unread here until the read is persisted (read_persisted clears it).
   const shown = liveReplyUnread(msg.channelId, msg);
   const unread = shown === "unread" || (shown === "read" && !isOwnMessage(msg) && !isOpenThreadReadSaved(msg.channelId));
-  const counts = unread && !readQueued && !hasActivityReadHold(identity, msg.channelId);
-  const mention = counts && !!principalId
+  const attended = unread && !readQueued && !hasActivityReadHold(identity, msg.channelId);
+  const counts = attended && (msg as Message & SystemMessageProvenance).countsUnread !== false;
+  // A mention of the viewer lights the @ even on a history-only row (as shared activityLiveUnread).
+  const mention = attended && !!principalId
     && (msg.mentions ?? []).some((mention) => mention.type === "user" && mention.id === principalId);
   return { trigger, counts, mention, loaded: loadedProjectionCountsMessage(msg), event, open: scopeOnScreen(msg.channelId) };
 }
 
-// The followed-thread unread rule (infra/risingwave/sql/070-followed-thread-stats-v3.sql):
-// these system lines never count.
-const UNCOUNTED_THREAD_SYSTEM_SUBTYPES: ReadonlySet<string> = new Set(["channel.self_unfollow_thread", "task.deleted_summary"]);
-
 /** A system message's provenance columns, on `message:new` as the persisted row carries them. */
-type SystemMessageProvenance = { causalActorType?: string | null; causalActorId?: string | null; systemSubtype?: string | null };
+type SystemMessageProvenance = { causalActorType?: string | null; causalActorId?: string | null; systemSubtype?: string | null; countsUnread?: boolean; quietForPeople?: boolean };
 
 /**
  * Does a system message count on a thread row? As the server counts it: yes,
- * unless the person caused it or it is one of the uncounted subtypes; never on
+ * unless the person caused it or it is not unread activity (the shared
+ * messageCountsAsUnreadActivity: history only, or a noise subtype); never on
  * a task conversation's row (its count is chat replies only,
  * rw_task_conversation_unread_v1). A message without its provenance
  * (`systemSubtype` absent, not null) cannot be judged, and does not count (the
@@ -135,7 +135,7 @@ function threadSystemMessageCounts(row: ConversationRow, message: Message): bool
   if (isTaskConversationItem(row as Parameters<typeof isTaskConversationItem>[0])) return false;
   const provenance = message as Message & SystemMessageProvenance;
   if (!("systemSubtype" in provenance)) return false;
-  if (provenance.systemSubtype != null && UNCOUNTED_THREAD_SYSTEM_SUBTYPES.has(provenance.systemSubtype)) return false;
+  if (!messageCountsAsUnreadActivity(provenance, "user")) return false;
   const viewer = useMessageStore.getState().currentUserId;
   return !(provenance.causalActorType === "user" && !!viewer && provenance.causalActorId === viewer);
 }
@@ -150,9 +150,11 @@ function threadSystemMessageCounts(row: ConversationRow, message: Message): bool
  * projection already counted (`live.loaded`) is not counted again.
  */
 export function liveUnreadFields(row: ConversationRow, message: Message, live: InboxLiveUnread | undefined): Partial<UnreadFields> {
-  if (!live?.counts || live.loaded) return {};
+  if (!live || (!live.counts && !live.mention) || live.loaded) return {};
   if (row.kind === "thread" && (row.isFollowing === false || row.latestActivitySeq == null || typeof message.seq !== "number")) return {};
-  const counts = !(row.kind === "thread" && message.messageType === "system" && !threadSystemMessageCounts(row, message));
+  // A quiet line counts on no row for a person (the server's people count: counts_unread AND NOT quiet_for_people).
+  const quiet = (message as Message & SystemMessageProvenance).quietForPeople === true;
+  const counts = live.counts && !quiet && !(row.kind === "thread" && message.messageType === "system" && !threadSystemMessageCounts(row, message));
   return {
     ...(counts ? { unreadCount: row.unreadCount + 1 } : {}),
     ...(counts && row.unreadCount === 0 ? { firstUnreadMessageId: message.id } : {}),
@@ -384,7 +386,6 @@ export function readPersistedSkipsReread(
  * - a row whose read-state or Done frontier is not at its display seq (a
  *   zero-reply thread's parent seq, an older server's row): the patch moves
  *   the display seq only, and a Done or a read hold would use the old one;
- * - the person's own message with mentions: it may add a mention_action row;
  * - the person's own message on a row showing unread or a mention: the send
  *   reads the row on the server, and no read state comes to say so;
  * - a system line on a channel or DM row: the server does not count one the
@@ -403,7 +404,8 @@ function livePatchComplete(row: ConversationRow, message: Message, live: InboxLi
   if (row.doneFrontierSeq !== undefined && row.doneFrontierSeq !== seq) return false;
   const viewer = useMessageStore.getState().currentUserId;
   const own = message.senderType === "user" && !!viewer && message.senderId === viewer;
-  if (own && ((message.mentions ?? []).length > 0 || row.unreadCount > 0 || row.hasMention)) return false;
+  // #triage:#645: mentions in it no longer keep the re-read: the server produces no mention_action rows.
+  if (own && (row.unreadCount > 0 || row.hasMention)) return false;
   const system = message.messageType === "system";
   if (row.kind !== "thread") {
     // A sender in no roster takes the face the row carries, which the patch drops.
@@ -442,7 +444,10 @@ export function liveMessageRereadOutcome(
  * receiveChannelMessage): `skipped` its re-read, or not, and why not
  * (`refused`, sent as `X-Raft-Fetch-Refused` with the re-read it asks for).
  */
-export type LiveRowReceipt = { skipped: true } | { skipped: false; refused: InboxRefreshRefusal };
+export type LiveRowReceipt =
+  | { skipped: true }
+  /** `detail`: why a `not_listed` thread reply was not inserted (inboxThreadInsert.ts, `X-Raft-Fetch-Refused-Detail`). */
+  | { skipped: false; refused: InboxRefreshRefusal; detail?: InboxInsertRefusal };
 
 export const LIVE_ROW_SKIPPED: LiveRowReceipt = { skipped: true };
 

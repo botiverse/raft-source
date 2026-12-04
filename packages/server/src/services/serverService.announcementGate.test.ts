@@ -1,15 +1,10 @@
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { and, eq } from "drizzle-orm";
 import { getDb } from "../db/index";
 import { serverMembers, servers, users } from "../db/schema";
 import { markSetupHandoffAcknowledged } from "./serverService";
 
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 test("setup handoff stamps the account-global announcement gate once", async ({ db: database }) => {
 

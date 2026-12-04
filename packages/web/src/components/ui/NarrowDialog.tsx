@@ -1,11 +1,13 @@
-import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { ComponentProps, ComponentType, HTMLAttributes, ReactElement, ReactNode, RefObject } from "react";
+import { createContext, isValidElement, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { ComponentProps, ComponentType, HTMLAttributes, ReactElement, ReactNode, Ref, RefObject } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
-import { cn, DialogClose, DialogContent, DialogFooter, DialogTitle, PanelAction, PanelHeader, PanelHeaderContent, PanelTitle, ScrollArea } from "@botiverse/raft-ui";
+import { Button, cn, DialogClose, DialogContent, DialogFooter, DialogTitle, PanelAction, PanelHeader, PanelHeaderContent, PanelTitle, ScrollArea, TextLink } from "@botiverse/raft-ui";
+import type { ButtonProps, TextLinkProps } from "@botiverse/raft-ui";
 import { useMediaQuery } from "../../hooks/effectPrimitives";
+import { useMergedRef } from "../layout/headFit";
 import { SheetPopupBoundary } from "@botiverse/raft-ui/wip";
-import { narrowSurfaceClass, useNarrowKeyboardBox } from "./narrowSheet";
+import { narrowSurfaceClass, useNarrowKeyboardBox, useNarrowSheetHeightMotion } from "./narrowSheet";
 import { keepEscapeTakenInside, useOverlayLayer } from "./useOverlayLayer";
 
 /**
@@ -17,8 +19,9 @@ import { keepEscapeTakenInside, useOverlayLayer } from "./useOverlayLayer";
  *   toggle). While the on-screen keyboard is open it moves up, under the
  *   phone's top bar, so the keyboard opens below it (raft-ui 0.83 does this
  *   for every centred DialogContent).
- * - `sheet`: a bottom sheet 90% of the screen tall over the scrim (the top of
- *   the page shows dimmed above it) that slides up. Head: × on the left, the
+ * - `sheet`: a bottom sheet over the scrim, as tall as its content up to 90%
+ *   of the screen (the top of the page shows dimmed above it), that slides up
+ *   and animates to a new height when its content changes. Head: × on the left, the
  *   title, the dialog's own commit button at the end (small). No bottom
  *   button row: × is Cancel. For several fields, a pick from a long list,
  *   steps, or a body taller than the screen.
@@ -204,6 +207,47 @@ export function DialogCancel({ children }: { children: ReactElement }) {
 }
 
 /**
+ * The footer's one quiet link to somewhere else (dialog.md, "The footer"),
+ * drawn again at the end of the body only in a phone sheet, where the footer
+ * is hidden: nothing on a desktop, where the footer shows it. Write it last in
+ * the body, with the same TextLink the footer has.
+ *
+ * In the sheet a TextLink becomes a full-width outline Button (`default`,
+ * `md`: 32px, a 44px hit area): at the end of the body it is the only thing
+ * a finger must hit, which a TextLink, with no box and no hover underline on
+ * touch, can't be (raft-design dialog.md, "The sheet"; artin, 2026-11-27). It
+ * keeps its children, `render` (a real link) and handlers; its variant and
+ * class were for text and are left out. Anything else stays footnote text.
+ */
+export function DialogSheetFooterLink({ children }: { children: ReactElement }) {
+  const sheet = useNarrowSheet();
+  if (!sheet) return null;
+  return <div className="mt-4 empty:hidden">{sheetFooterLinkItem(children)}</div>;
+}
+
+function sheetFooterLinkItem(link: ReactElement) {
+  if (!isValidElement<TextLinkProps>(link) || link.type !== TextLink) {
+    return <div className="text-footnote">{link}</div>;
+  }
+  const {
+    variant: _variant,
+    className: _className,
+    nativeButton: _nativeButton,
+    render,
+    ...props
+  } = link.props;
+  return (
+    <Button
+      {...(props as ButtonProps)}
+      render={render as ButtonProps["render"]}
+      variant="default"
+      size="md"
+      className="w-full"
+    />
+  );
+}
+
+/**
  * Marks the dialog's one commit button. Its child is a function of where it
  * is drawn: in the bottom row (`inHead` false: as on a desktop) or, in a phone
  * sheet, at the end of the head (`inHead` true), where it is the
@@ -264,9 +308,16 @@ function OpenOverlayLayer() {
  * raft-ui (0.83) lifts a centred DialogContent while the keyboard is open
  * (`data-soft-keyboard`: top under the top bar, a max height). This sheet is a
  * DialogContent too but keeps its own keyboard box (useNarrowKeyboardBox), so
- * it overrides that lift; tailwind-merge drops raft-ui's classes for these.
+ * it overrides that lift and keeps its 90% cap; tailwind-merge drops raft-ui's
+ * classes for these.
  */
-const NARROW_SHEET_NO_LIFT_CLASS = "data-soft-keyboard:top-auto data-soft-keyboard:max-h-none data-soft-keyboard:translate-none";
+const NARROW_SHEET_NO_LIFT_CLASS = "data-soft-keyboard:top-auto data-soft-keyboard:max-h-[90dvh] data-soft-keyboard:translate-none";
+
+/** The popup element, for the sheet's height motion, alongside the caller's own ref. */
+function usePopupElement(ref: Ref<HTMLDivElement> | undefined) {
+  const [popup, setPopup] = useState<HTMLDivElement | null>(null);
+  return [popup, useMergedRef<HTMLDivElement>(ref, setPopup)] as const;
+}
 
 export function NarrowDialogContent({
   narrow,
@@ -280,6 +331,7 @@ export function NarrowDialogContent({
   testId,
   className,
   onKeyDown,
+  ref,
   children,
   ...contentProps
 }: Omit<ComponentProps<typeof DialogContent>, "title"> & {
@@ -300,6 +352,8 @@ export function NarrowDialogContent({
 }) {
   const presentation = useNarrowPresentation(narrow);
   const keyboardBox = useNarrowKeyboardBox(presentation === "sheet");
+  const [popup, popupRef] = usePopupElement(ref);
+  useNarrowSheetHeightMotion(presentation === "sheet" ? popup : null);
   const handleKeyDown = useCallback<NonNullable<typeof onKeyDown>>((event) => {
     // Read before the dialog's own onKeyDown: an Esc it marks handled (to keep it from the surface under the dialog)
     // is still the dialog's to close on; only one taken further inside isn't.
@@ -309,7 +363,7 @@ export function NarrowDialogContent({
   }, [onKeyDown]);
   if (!presentation) {
     return (
-      <DialogContent className={className} {...contentProps} {...(testId ? { "data-testid": testId } : null)} onKeyDown={handleKeyDown}>
+      <DialogContent className={className} {...contentProps} ref={popupRef} {...(testId ? { "data-testid": testId } : null)} onKeyDown={handleKeyDown}>
         {/* A nested card owns its actions; never borrow the parent sheet's slot. */}
         <NarrowScopeContext value={NO_NARROW_SCOPE}>
           <OpenOverlayLayer />
@@ -323,6 +377,7 @@ export function NarrowDialogContent({
     // The sheet keeps the dialog's scrim above it.
     <DialogContent
       {...contentProps}
+      ref={popupRef}
       onKeyDown={handleKeyDown}
       className={`${narrowSurfaceClass()} ${NARROW_SHEET_NO_LIFT_CLASS}`}
       style={keyboardBox}
@@ -361,7 +416,8 @@ const FRAMED_STEP_SCROLL_CONTENT_CLASS = "flex min-h-full w-full p-4";
  * raft-ui DialogContent around content that brings its own framed card (a DialogSurface: onboarding's setup steps,
  * SetupStepFrame in the billing dialogs). On a desktop the popup is unframed and the card inside is what shows;
  * `className` sizes the popup there. On a phone `sheet` is the bottom sheet over the dialog's scrim with the card
- * stretched in it, unframed (narrowSurfaceClass), and the sheet keeps its own keyboard box. As NarrowDialogContent:
+ * in it, unframed and as tall as its content up to the sheet's 90% (narrowSurfaceClass), and the sheet keeps its own
+ * keyboard box and height motion. As NarrowDialogContent:
  * a modal layer of the shortcut registry while open (⌘K stops under it), and an Esc something inside already took
  * doesn't close it.
  */
@@ -372,6 +428,7 @@ export function FramedDialogContent({
   onKeyDown,
   scrollsInWindow = false,
   modalLayer = true,
+  ref,
   children,
   ...contentProps
 }: ComponentProps<typeof DialogContent> & {
@@ -386,6 +443,8 @@ export function FramedDialogContent({
 }) {
   const presentation = useNarrowPresentation(narrow);
   const keyboardBox = useNarrowKeyboardBox(presentation === "sheet");
+  const [popup, popupRef] = usePopupElement(ref);
+  useNarrowSheetHeightMotion(presentation === "sheet" ? popup : null);
   const handleKeyDown = useCallback<NonNullable<typeof onKeyDown>>((event) => {
     const takenInside = event.defaultPrevented;
     onKeyDown?.(event);
@@ -395,6 +454,7 @@ export function FramedDialogContent({
   return (
     <DialogContent
       {...contentProps}
+      ref={popupRef}
       onKeyDown={handleKeyDown}
       className={presentation
         ? `${narrowSurfaceClass()} ${NARROW_SHEET_NO_LIFT_CLASS}`

@@ -359,7 +359,7 @@ test("sidebar All Read clears thread-only unread and a later reply becomes unrea
   await row.click({ button: "right" });
   const receipt = page.waitForResponse((response) =>
     response.url().endsWith(`/channels/${target.id}/conversation-read-all`) && response.request().method() === "POST");
-  await page.getByRole("menuitem", { name: "Mark all as read", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Mark all read", exact: true }).click();
   expect((await receipt).ok()).toBe(true);
   await expect(threadBadge).toHaveCount(0);
   await postReply("New reply after All Read must remain unread");

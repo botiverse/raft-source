@@ -7,7 +7,7 @@ import { openTestApp } from "../test/integration/app";
 import { getDb } from "../db/index";
 import { users } from "../db/schema";
 import { createServer } from "../services/serverService";
-import { registerMachine } from "../services/machineService";
+import { recordMachineComputerVersion, recordMachineVersionRefused, registerMachine } from "../services/machineService";
 import { attachComputer } from "../services/computerCredentialService";
 import { computerRestartDoneWebFrame } from "../services/agentOrchestrator";
 
@@ -33,7 +33,7 @@ async function seed() {
   const legacy = await registerMachine(server.id, owner.id, "legacy-machine");
   const computer = await attachComputer({ userId: owner.id, serverSlug: server.slug, name: "computer-machine" });
   assert.ok(computer.ok, "computer attachment should succeed");
-  return { server, legacyKey: legacy.apiKey, computerKey: computer.apiKey };
+  return { server, legacyKey: legacy.apiKey, computerKey: computer.apiKey, computerMachineId: computer.machineId };
 }
 
 function bearer(apiKey: string): Record<string, string> {
@@ -101,6 +101,61 @@ test("a Computer key reaches scope attestation only with POST", async () => {
     const res = await fetch(`${app.baseUrl}/internal/machine/scope-attestation`, { headers: bearer(computerKey) });
     assert.equal(res.status, 403);
     assert.equal((await res.json() as { code?: string }).code, "machine_key_route_retired");
+  } finally {
+    await app.close();
+  }
+});
+
+async function postScopeAttestation(baseUrl: string, apiKey: string): Promise<Response> {
+  return fetch(`${baseUrl}/internal/machine/scope-attestation`, { method: "POST", headers: bearer(apiKey), body: "{}" });
+}
+
+// #proj-raft-computer:#167: the Computer version floor holds for Computer keys
+// on scope attestation as it does for legacy keys (#148), with the same refusal.
+test("a Computer key whose machine was refused at ready below the floor gets no scope attestation until an accepted ready records a supported version", async () => {
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+  try {
+    const { computerKey, computerMachineId } = await seed();
+    await recordMachineComputerVersion(computerMachineId, "1.0.40");
+    await recordMachineVersionRefused(computerMachineId, new Date());
+    const refused = await postScopeAttestation(app.baseUrl, computerKey);
+    assert.equal(refused.status, 426);
+    const body = await refused.json() as { code?: string; error?: string };
+    assert.equal(body.code, "computer_version_unsupported");
+    assert.match(body.error ?? "", /re-runs the install command/);
+
+    // The accepted `ready` of the reinstalled Computer persists its version.
+    await recordMachineComputerVersion(computerMachineId, "1.0.60");
+    const accepted = await postScopeAttestation(app.baseUrl, computerKey);
+    assert.notEqual(accepted.status, 426);
+    assert.notEqual(accepted.status, 401);
+    assert.notEqual(accepted.status, 403);
+  } finally {
+    await app.close();
+  }
+});
+
+test("a Computer key whose machine was refused at ready with no version gets no scope attestation", async () => {
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+  try {
+    const { computerKey, computerMachineId } = await seed();
+    await recordMachineVersionRefused(computerMachineId, new Date(), { reportedNoVersion: true });
+    const res = await postScopeAttestation(app.baseUrl, computerKey);
+    assert.equal(res.status, 426);
+    assert.equal((await res.json() as { code?: string }).code, "computer_version_unsupported");
+  } finally {
+    await app.close();
+  }
+});
+
+test("a Computer key whose machine was never refused keeps scope attestation", async () => {
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+  try {
+    const { computerKey } = await seed();
+    const res = await postScopeAttestation(app.baseUrl, computerKey);
+    assert.notEqual(res.status, 426);
+    assert.notEqual(res.status, 401);
+    assert.notEqual(res.status, 403);
   } finally {
     await app.close();
   }

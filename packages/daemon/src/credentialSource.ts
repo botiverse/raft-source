@@ -221,7 +221,7 @@ export const runSecurityCommand: SecurityCommandRunner = (args) => new Promise((
     reject(new Error("refusing to read a Keychain secret"));
     return;
   }
-  execFile("/usr/bin/security", [...args], { env: securityCommandEnv(), timeout: 5_000, maxBuffer: 64 * 1024 }, (error, stdout) => {
+  execFile("/usr/bin/security", [...args], { env: securityCommandEnv(), timeout: 5_000, maxBuffer: 64 * 1024, windowsHide: true }, (error, stdout) => {
     const code = error ? (typeof (error as { code?: unknown }).code === "number" ? (error as { code: number }).code : null) : 0;
     resolve({ code, stdout: String(stdout ?? "") });
   });

@@ -1,3 +1,4 @@
+import type { MouseEvent } from "react";
 import { Pencil } from "lucide-react";
 import { useIntl } from "react-intl";
 import { Badge } from "@botiverse/raft-ui";
@@ -7,7 +8,7 @@ interface ThreadRepliesBadgeProps {
   replyCount: number;
   unreadCount: number;
   hasDraft: boolean;
-  onClick: () => void;
+  onClick: (event: MouseEvent<HTMLButtonElement>) => void;
 }
 
 export function ThreadRepliesBadge({
@@ -30,7 +31,6 @@ export function ThreadRepliesBadge({
       onClick={onClick}
       appearance={hasUnreadReplies ? "soft" : "solid"}
       variant={hasUnreadReplies ? "information" : "default"}
-      className="transition-colors"
     >
       {hasReplies ? (
         <>

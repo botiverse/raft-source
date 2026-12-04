@@ -46,8 +46,10 @@ export async function denyChannelAccess(
   forbiddenError: string,
 ): Promise<void> {
   if (await channelService.hasPriorChannelRelationship(userId, channelId)) {
+    // refusal-ok: the web tells a channel access loss from every other 403 by a codeless body (web/src/store/channelAccessLoss.ts), so no `code` may be added
     res.status(403).json({ error: forbiddenError });
     return;
   }
+  // refusal-ok: byte-identical to the missing-channel 404s (no existence oracle), and codeless for the web's channelAccessLoss.ts
   res.status(404).json(CHANNEL_NOT_FOUND_BODY);
 }

@@ -14,7 +14,8 @@
 // of the web session that approved the Computer's grant (approverSessionGrants.ts)
 // or that attached or adopted it (webSessionIssuedKeys.ts); and the end of the
 // attacher's membership of the Computer's server (serverService.ts
-// removeMemberInTransaction: removed, or left; accountDeletion/requests.ts:
+// removeMemberInTransaction: removed, or left, or an owner or admin removing
+// them and confirming these Computers go too; accountDeletion/requests.ts:
 // the account's deletion asked). Each revoke is
 // audited: the Computer's key (`computer.key_revoked`) and each credential
 // (`agent_credential.revoked`), with how (`via`) and, from the web, who.
@@ -31,6 +32,7 @@ import { and, eq, gt, inArray, isNull, lte, ne, notLike, sql } from "drizzle-orm
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { agentCredentials, agents, computerRevokeTokens, computers, machines } from "../db/schema";
 import { computeTokenLookupHash } from "./agentCredentialService";
+import { computerRevocationCauseOf, computerRevocationColumns, type ComputerRevocationFact } from "./computerRevocationCause";
 import { closeDeviceSessionKeys, type DeviceSessionKeyReach } from "./deviceSessionKeys";
 import { newAuditOperationId, recordIntegrationAuditEvent, serverAuditContextMetadata } from "./integrationAuditService";
 
@@ -56,8 +58,16 @@ export type ApproverSessionRevokeTrigger = "password_change" | "password_reset" 
 export type ComputerKeyRevoker =
   | { via: "revoke_link" }
   | { via: "detach" }
-  | { via: "approver_session_revoked"; grantId: string; trigger: ApproverSessionRevokeTrigger }
-  | { via: "web_session_revoked"; trigger: ApproverSessionRevokeTrigger }
+  /** `sessionUserId`: whose session it was (sessionFamilies.userId), recorded as whose sign-in it was (#603). */
+  | { via: "approver_session_revoked"; grantId: string; trigger: ApproverSessionRevokeTrigger; sessionUserId: string | null }
+  /**
+   * `sessionUserId`: whose web session held the key (sessionFamilies.userId:
+   * after an adoption, the adopter, not the attacher of record), recorded as
+   * whose sign-in it was (#603). A Computer on the machine of someone deleting
+   * their account (accountDeletion/requests.ts) passes them, with the
+   * account-deletion trigger.
+   */
+  | { via: "web_session_revoked"; trigger: ApproverSessionRevokeTrigger; sessionUserId: string | null }
   | { via: "web"; userId: string; actorRole: ServerRole }
   /**
    * The person who attached it is no longer a member of its server: removed by
@@ -67,7 +77,15 @@ export type ComputerKeyRevoker =
    * themselves, or the human accountable for an operator-submitted request,
    * `--accountable-user-id` in scripts/request-account-deletion.ts). No actor: the system ended the membership.
    */
-  | { via: "member_removed"; actorUserId: string | null; actorRole: ServerRole | null; departureReason: MemberDepartureReason };
+  | { via: "member_removed"; actorUserId: string | null; actorRole: ServerRole | null; departureReason: MemberDepartureReason }
+  /**
+   * An owner or admin (`actorUserId`, with the role read under their member
+   * row's lock) removed the person who attached it and confirmed, naming it,
+   * that its key goes with the removal (DELETE /servers/:id/members/:memberId
+   * with `revokeComputers`; serverService.ts prepareMemberRemoval). Audited
+   * under the removal's operation id; `departureReason` is always `removed`.
+   */
+  | { via: "member_removed_by_admin"; actorUserId: string; actorRole: ServerRole };
 
 /** Why the membership a `member_removed` revoke goes with ended. */
 export type MemberDepartureReason = "removed" | "left" | "account_deleted";
@@ -80,10 +98,24 @@ export type RevokeComputerKeyResult = {
   detached: DetachedComputer | null;
 };
 
-export type DetachedComputer = { machineId: string; serverId: string; computerName: string };
+/** `computerId`/`operationId`: the revoked Computer row and its revoke's audit operation (absent for a legacy machine key). */
+export type DetachedComputer = { machineId: string; serverId: string; computerName: string; computerId?: string; operationId?: string };
 
 const revokedByUserIdOf = (by: ComputerKeyRevoker): string | null =>
-  by.via === "web" ? by.userId : by.via === "member_removed" ? by.actorUserId : null;
+  by.via === "web" ? by.userId : by.via === "member_removed" || by.via === "member_removed_by_admin" ? by.actorUserId : null;
+
+/** The revoke as the cause mapping reads it (computerRevocationCause.ts, #603). */
+function revocationFactOf(by: ComputerKeyRevoker): ComputerRevocationFact {
+  switch (by.via) {
+    case "web": return { via: "web", userId: by.userId };
+    case "revoke_link": return { via: "revoke_link" };
+    case "detach": return { via: "detach" };
+    case "approver_session_revoked": return { via: "approver_session_revoked", trigger: by.trigger, sessionUserId: by.sessionUserId };
+    case "web_session_revoked": return { via: "web_session_revoked", trigger: by.trigger, sessionUserId: by.sessionUserId };
+    case "member_removed": return { via: "member_removed", actorUserId: by.actorUserId, departureReason: by.departureReason };
+    case "member_removed_by_admin": return { via: "member_removed_by_admin", actorUserId: by.actorUserId };
+  }
+}
 
 const unique = (values: Array<string | null | undefined>): string[] =>
   [...new Set(values.filter((value): value is string => Boolean(value)))];
@@ -101,12 +133,14 @@ export async function revokeComputerKeyInTransaction(
   input: { computerId: string; by: ComputerKeyRevoker; now?: Date; operationId?: string },
 ): Promise<RevokeComputerKeyResult | null> {
   const now = input.now ?? currentDate();
+  const operationId = input.operationId ?? newAuditOperationId();
   const [justRevoked] = await tx
     .update(computers)
     .set({
       revokedAt: now,
       revokedReason: COMPUTER_KEY_REVOKED_REASON,
-      revokedByUserId: revokedByUserIdOf(input.by),
+      // Why, in the same write (#603): the row says it without the audit log.
+      ...computerRevocationColumns(computerRevocationCauseOf(revocationFactOf(input.by)), operationId),
     })
     .where(and(eq(computers.id, input.computerId), isNull(computers.revokedAt)))
     .returning({ id: computers.id, name: computers.name, machineId: computers.machineId, serverId: computers.serverId, attachedByUserId: computers.attachedByUserId, revokedAt: computers.revokedAt });
@@ -143,7 +177,6 @@ export async function revokeComputerKeyInTransaction(
       .returning({ credentialId: agentCredentials.id, agentId: agentCredentials.agentId })
     : [];
 
-  const operationId = input.operationId ?? newAuditOperationId();
   // From the web, the person who did it; through the link, the system acting
   // for the person it was mailed to (like a device login's revoke link); on a
   // detach, the machine itself from its command line (source cli, no person;
@@ -152,7 +185,7 @@ export async function revokeComputerKeyInTransaction(
   // A membership's end: whoever removed them (or they, leaving), as the removal's own audit names them.
   const webActor = input.by.via === "web"
     ? { userId: input.by.userId, actorRole: input.by.actorRole }
-    : input.by.via === "member_removed" && input.by.actorUserId ? { userId: input.by.actorUserId, actorRole: input.by.actorRole } : null;
+    : (input.by.via === "member_removed" || input.by.via === "member_removed_by_admin") && input.by.actorUserId ? { userId: input.by.actorUserId, actorRole: input.by.actorRole } : null;
   const audit = webActor
     ? {
       outcome: "success" as const,
@@ -173,7 +206,8 @@ export async function revokeComputerKeyInTransaction(
   const cause = input.by.via === "approver_session_revoked"
     ? { grantId: input.by.grantId, trigger: input.by.trigger }
     : input.by.via === "web_session_revoked" ? { trigger: input.by.trigger }
-    : input.by.via === "member_removed" ? { departureReason: input.by.departureReason } : {};
+    : input.by.via === "member_removed" ? { departureReason: input.by.departureReason }
+    : input.by.via === "member_removed_by_admin" ? { departureReason: "removed" as const } : {};
   if (justRevoked) {
     await recordIntegrationAuditEvent({
       ...event,
@@ -202,7 +236,7 @@ export async function revokeComputerKeyInTransaction(
   return {
     revoked: Boolean(justRevoked),
     reach: { agentIds, machineIds: machineId ? [machineId] : [] },
-    detached: justRevoked && machineId ? { machineId, serverId: computer.serverId, computerName: computer.name } : null,
+    detached: justRevoked && machineId ? { machineId, serverId: computer.serverId, computerName: computer.name, computerId: computer.id, operationId } : null,
   };
 }
 

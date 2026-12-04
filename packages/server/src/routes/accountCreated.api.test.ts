@@ -1,7 +1,11 @@
 import { createApiTest } from "../test/integration/apiTest";
 import assert from "node:assert/strict";
 
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
 import { CURRENT_LEGAL_ACCEPTANCE } from "@botiverse/raft-shared";
+import { getDb } from "../db/index";
+import { appLoginRequests } from "../db/schema";
 import { __setEmailDeliveryObserverForTests } from "../services/emailService";
 import { PRODUCT_EVENT_SINK_APP_KEY } from "../services/productEventIngest";
 import type { ProductEventRow, ProductEventSink } from "../services/productEventScopeDbWriter";
@@ -83,6 +87,130 @@ test("account_created: a signup records its client, method and invite, without t
   const stored = JSON.stringify(created);
   assert.equal(stored.includes("@slock.test"), false, "no email");
   assert.equal(stored.includes("signup-"), false, "no name");
+});
+
+// Nova, 2026-11-22: a native app (mobile 1.15.3+) signs people up on the web
+// page it opens (`/login/app?request=<id>`), so the signup request is the
+// phone browser's and every such account counted as `mobile_web`. The app's
+// own platform is kept on the app login request at start (from its header)
+// and used when the sign-up names that open request as the page it was made on.
+test("account_created: a sign-up made on a native app's login page counts for the app, by the platform saved at start", async ({ app }) => {
+  const store = memoryProductEventSink();
+  app.app.set(PRODUCT_EVENT_SINK_APP_KEY, store.sink);
+  const previousAppUrl = process.env.APP_URL;
+  process.env.APP_URL = "https://app.raft.test";
+  try {
+    const startAppLogin = async (headers: Record<string, string>, extra: Record<string, unknown> = {}) => {
+      const response = await fetch(`${app.baseUrl}/api/auth/app-login/start`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...headers },
+        body: JSON.stringify({
+          returnUri: "raft://login/callback",
+          codeChallenge: createHash("sha256").update(randomBytes(32).toString("base64url")).digest("base64url"),
+          ...extra,
+        }),
+      });
+      assert.equal(response.status, 201);
+      const { requestId } = await response.json() as { requestId: string };
+      const [row] = await getDb().select({ clientPlatform: appLoginRequests.clientPlatform }).from(appLoginRequests).where(eq(appLoginRequests.id, requestId));
+      return { requestId, stored: row!.clientPlatform, page: `/login/app?request=${requestId}` };
+    };
+    // The web page's own requests: a phone browser.
+    const PHONE_BROWSER = { "X-Raft-Client-Platform": "browser", "User-Agent": IPHONE_SAFARI };
+    const register = async (name: string, returnTo?: string, headers: Record<string, string> = PHONE_BROWSER) => {
+      const response = await fetch(`${app.baseUrl}/api/auth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...headers },
+        body: JSON.stringify({ email: `${name}@slock.test`, password: "password123", name, ...LEGAL, ...(returnTo ? { returnTo } : {}) }),
+      });
+      assert.equal(response.status, 200, `${name} signs up`);
+      return (await response.json() as { user: { id: string } }).user.id;
+    };
+    const socialSignUp = async (name: string, returnTo: string) => {
+      const code = await createSocialAuthCompletion({
+        provider: "google",
+        mode: "login",
+        intendedAction: "login",
+        providerUserId: `google-${name}`,
+        providerEmail: `${name}@slock.test`,
+        providerDisplayName: name,
+        providerAvatarUrl: null,
+        providerEmailVerified: true,
+        returnTo,
+      });
+      const response = await fetch(`${app.baseUrl}/api/auth/google/complete`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...PHONE_BROWSER, Cookie: socialCompletionCookie("google", code) },
+        body: JSON.stringify({ code, ...LEGAL }),
+      });
+      assert.equal(response.status, 200, `${name} signs up`);
+    };
+
+    // Start: only a native app's header is kept. The body's `platform` is never read.
+    const ios = await startAppLogin({ "X-Raft-Client-Platform": "ios", "User-Agent": "Raft/1.15.3+412 (iOS 18.1; release) Mobile" });
+    assert.equal(ios.stored, "ios");
+    const android = await startAppLogin({ "X-Raft-Client-Platform": "android" });
+    assert.equal(android.stored, "android");
+    assert.equal((await startAppLogin({ "X-Raft-Client-Platform": "harmonyos" })).stored, "harmonyos");
+    const browser = await startAppLogin(PHONE_BROWSER);
+    assert.equal(browser.stored, null, "a browser's start keeps nothing");
+    assert.equal((await startAppLogin({ "X-Raft-Client-Platform": "desktop_app" })).stored, null, "Raft Desktop is not a native app");
+    assert.equal((await startAppLogin({ "X-Raft-Client-Platform": "toaster" })).stored, null);
+    const bodyOnly = await startAppLogin({}, { platform: "ios" });
+    assert.equal(bodyOnly.stored, null, "a platform the body claims is not trusted");
+
+    // Sign-ups on the page of an open request a native app started.
+    await register("applogin-ios-email", ios.page);
+    await socialSignUp("applogin-android-google", android.page);
+    await register("applogin-ios-desktop-ua", `${ios.page}&utm_source=x`, { "X-Raft-Client-Platform": "browser" });
+
+    // Unchanged: no app login, or one that keeps no platform.
+    await register("applogin-none");
+    await socialSignUp("applogin-none-google", "/");
+    await register("applogin-browser-start", browser.page);
+    await register("applogin-body-only", bodyOnly.page);
+    // Unchanged, and the sign-up still succeeds: an id that names no request, or is not an id.
+    await register("applogin-bogus", `/login/app?request=${randomUUID()}`);
+    await register("applogin-garbage", "/login/app?request=%27%3B%20drop--");
+    await register("applogin-no-id", "/login/app");
+    await register("applogin-other-page", `/s/acme?request=${ios.requestId}`);
+    // Unchanged: an expired request.
+    const expired = await startAppLogin({ "X-Raft-Client-Platform": "ios" });
+    await getDb().update(appLoginRequests).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(appLoginRequests.id, expired.requestId));
+    await register("applogin-expired", expired.page);
+    // Unchanged: someone else's request, already confirmed by them (no longer open).
+    const others = await startAppLogin({ "X-Raft-Client-Platform": "android" });
+    const otherUserId = await register("applogin-other-owner", undefined, { "X-Raft-Client-Platform": "desktop_app" });
+    await getDb().update(appLoginRequests).set({ status: "approved", userId: otherUserId, approvedAt: new Date() }).where(eq(appLoginRequests.id, others.requestId));
+    await register("applogin-others-request", others.page);
+    // Unchanged: a step-up request is not a login.
+    const stepUp = await startAppLogin({ "X-Raft-Client-Platform": "ios" });
+    await getDb().update(appLoginRequests).set({ purpose: "step_up" }).where(eq(appLoginRequests.id, stepUp.requestId));
+    await register("applogin-step-up", stepUp.page);
+
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const created = store.rows.filter((row) => row.event === "account_created");
+    assert.equal(created.length, 15, "one event per account, never a second one");
+    const count = (platform: string, method: string) =>
+      created.filter((row) => row.properties.platform === platform && row.properties.method === method).length;
+    assert.equal(count("ios", "email"), 2, "email sign-ups on the iOS app's login page");
+    assert.equal(count("android", "google"), 1, "a Google sign-up on the Android app's login page");
+    assert.equal(count("mobile_web", "email"), 10, "every other phone-browser email sign-up is as before");
+    assert.equal(count("mobile_web", "google"), 1);
+    assert.equal(count("desktop_app", "email"), 1);
+    for (const row of created) {
+      assert.deepEqual(Object.keys(row.properties).sort(), ["invited", "method", "platform"], "no new property");
+    }
+    assert.equal(JSON.stringify(created).includes(ios.requestId), false, "the request id is never recorded");
+
+    // The lookup only reads: the request is still open for the app.
+    const [after] = await getDb().select().from(appLoginRequests).where(eq(appLoginRequests.id, ios.requestId));
+    assert.equal(after!.status, "pending");
+    assert.equal(after!.userId, null);
+  } finally {
+    if (previousAppUrl === undefined) delete process.env.APP_URL;
+    else process.env.APP_URL = previousAppUrl;
+  }
 });
 
 // Task #55 (Nova, AndyLok's trace): the account row is committed before the

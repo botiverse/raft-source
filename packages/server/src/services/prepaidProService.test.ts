@@ -3,7 +3,6 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { PRO_AGENT_SEAT_BLOCK_SIZE } from "@botiverse/raft-shared";
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import { seedPrepaidPurchase } from "../test/prepaidProFixture";
 import type { Database } from "../db/index";
 import { appSumoLicenseBindings, appSumoLicenses, prepaidProPurchases, servers, subscriptions, users } from "../db/schema";
@@ -19,10 +18,6 @@ import {
   prepaidPeriodWindow,
 } from "./prepaidProService";
 import { sweepLapsedPrepaidServers } from "./prepaidProSweep";
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 const DAY = 24 * 60 * 60 * 1000;
 const at = (iso: string) => new Date(iso);

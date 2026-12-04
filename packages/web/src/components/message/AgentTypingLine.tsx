@@ -9,12 +9,19 @@ import { useLiveAgentActivityStore } from "../../store/liveAgentActivityStore";
 import type { LiveAgentActivityItem } from "../../utils/liveAgentActivity";
 import { WorkingFaces, WorkingNowPopover } from "../layout/WorkingNowSummary";
 import { useChannelWorkingAgents } from "./useChannelWorkingAgents";
+import { useConversationWorkerLineAgentIds } from "./conversationWorkerState";
+import { WorkerConversationLine } from "./WorkerConversationLine";
+import type { WorkerLineAgent } from "./WorkerConversationLine";
+import type { WorkerConversationTarget } from "./conversationWorkerState";
 
 /**
  * Agent typing line (raft-design 0042, stdrc #proj-chat:ce40cff2): who is
  * about to post here. Up to three still 19px faces and one muted sentence.
  * Nothing moves — no dots, no shimmer, no entrance.
  */
+
+/** The line's ink (raft-design 0042): the typing line's, and the Worker line's in the same slot. */
+const LINE_INK = "text-footnote text-foreground-muted";
 
 const SENTENCE_IDS = {
   typing: {
@@ -139,12 +146,18 @@ export const AgentTypingLine = memo(function AgentTypingLine({
   channelId,
   parentMessageId,
   workingAgentIdKey,
+  workerConversation,
+  workerAgents,
 }: {
   channelId: string | null | undefined;
   /** The thread's root message in a thread panel; null for the channel itself. */
   parentMessageId: string | null;
   /** A channel's agent ids (WORKING_ID_SEPARATOR): the line also says who works here. Unset in a DM, a lounge, a thread. */
   workingAgentIdKey?: string;
+  /** Worker v1: a thread's or task conversation's Worker line (in this slot while nobody types here). */
+  workerConversation?: WorkerConversationTarget | null;
+  /** The conversation's agents by id (the channel's members, another server's too), to name the Worker line's agents. */
+  workerAgents?: ReadonlyMap<string, WorkerLineAgent>;
 }) {
   const { formatMessage } = useIntl();
   const typing = useTypingAgents(channelId, parentMessageId);
@@ -169,12 +182,17 @@ export const AgentTypingLine = memo(function AgentTypingLine({
       ? formatMessage({ id: "message.agentTyping.workingHere" }, { count: faces.length })
       : formatMessage({ id: "message.agentTyping.typingAndOthers" }, { typing: typingSentence, others });
   const shown = shownFaces.length > 0;
+  // Worker v1: one line in this slot (Kirby): while anyone types here the typing line has it; the Worker line
+  // comes back once the message lands.
+  const workerLineShown = useWorkerLineShown(workerConversation, typingIds) && !shown;
   return (
     <div
-      data-agent-typing={shown ? "shown" : undefined}
+      data-agent-typing={shown || workerLineShown ? "shown" : undefined}
       className="peer/agent-typing pointer-events-none absolute inset-x-0 bottom-[var(--select-mode-reserve,0px)] z-float"
     >
       <span role="status" data-testid="agent-typing-status" className="sr-only">{typingSentence}</span>
+      {/* Always mounted (it reads and listens); it draws nothing while someone types here. */}
+      <WorkerConversationLine target={workerConversation} typingAgentIds={typingIds} agentById={workerAgents} inkClassName={LINE_INK} hidden={shown} />
       <div data-testid="agent-typing-line" className="relative h-6" hidden={!shown}>
         {shown && inChannel ? (
           <div className="absolute inset-x-5 bottom-0 flex h-6 min-w-0 items-center">
@@ -185,7 +203,7 @@ export const AgentTypingLine = memo(function AgentTypingLine({
               side="top"
               align="start"
               testId="agent-typing-trigger"
-              className="group pointer-events-auto -mx-1 flex h-6 min-w-0 max-w-full items-center gap-1.5 rounded-control px-1 text-left text-footnote text-foreground-muted outline-none focus-visible:shadow-focus"
+              className={`group pointer-events-auto -mx-1 flex h-6 min-w-0 max-w-full items-center gap-1.5 rounded-control px-1 text-left ${LINE_INK} outline-none focus-visible:shadow-focus`}
             >
               <WorkingFaces items={faces} still testId="agent-typing-faces" />
               <span className="min-w-0 truncate decoration-[1.5px] underline-offset-[3px] group-hover:underline">{sentence}</span>
@@ -194,7 +212,7 @@ export const AgentTypingLine = memo(function AgentTypingLine({
         ) : shown ? (
           <div
             aria-hidden="true"
-            className="absolute inset-x-5 bottom-0 flex h-6 min-w-0 items-center gap-1.5 text-footnote text-foreground-muted"
+            className={`absolute inset-x-5 bottom-0 flex h-6 min-w-0 items-center gap-1.5 ${LINE_INK}`}
           >
             <WorkingFaces items={typing} still testId="agent-typing-faces" />
             <span className="min-w-0 truncate">{sentence}</span>
@@ -227,15 +245,29 @@ export const AgentTypingListEnd = memo(function AgentTypingListEnd({
   channelId,
   parentMessageId,
   workingAgentIdKey,
+  workerConversation,
 }: {
   channelId: string | null | undefined;
   parentMessageId: string | null;
   workingAgentIdKey?: string;
+  /** Worker v1: the conversation's Worker lines take room too. */
+  workerConversation?: WorkerConversationTarget | null;
 }) {
   const typing = useAgentTypingShown(channelId, parentMessageId);
   const working = useAnyChannelAgentWorking(workingAgentIdKey);
-  return typing || working ? <div aria-hidden="true" data-testid="agent-typing-list-end" className="h-7.5" /> : null;
+  const visible = useAppearanceStore((state) => state.showLiveAgentActivityBar);
+  const typingIds = useAgentTyping(visible ? channelId : null, parentMessageId);
+  const typingIdSet = useMemo(() => new Set(typingIds), [typingIds]);
+  const workerLine = useWorkerLineShown(workerConversation, typingIdSet);
+  // One line in the slot, whichever it is.
+  return typing || working || workerLine ? <div aria-hidden="true" data-testid="agent-typing-list-end" className="h-7.5" /> : null;
 });
+
+/** Whether the conversation's Worker line shows: an agent with a Worker state there that is not typing there. */
+function useWorkerLineShown(target: WorkerConversationTarget | null | undefined, typingIds: ReadonlySet<string>): boolean {
+  const agentIds = useConversationWorkerLineAgentIds(target);
+  return agentIds !== "" && agentIds.split(",").some((agentId) => !typingIds.has(agentId));
+}
 
 /** Whether any of a channel's agents is at work (false while the setting is
  *  off). Re-renders only when that flips. */

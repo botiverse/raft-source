@@ -34,24 +34,14 @@ test("wake_crash_loop_blocked has dedicated copy in both catalogs and is not ren
 });
 
 test("the store keeps the wakeCrashLoop carrier with the blocked state and drops it on the next plain activity", () => {
-  useAgentStore.getState().updateActivity(
-    "agent-9",
-    "offline",
-    "Automatic wake paused after 3 early exits",
-    20,
-    900,
-    { launchId: "launch-3", clientSeq: 1 },
-    "offline",
-    "wake_crash_loop_blocked",
-    { clientEventId: "evt-9" },
-    false,
-    false,
-    undefined,
-    carrier,
-  );
+  useAgentStore.getState().updateActivity("agent-9", "offline", {
+    activityDetail: "Automatic wake paused after 3 early exits", serverSeq: 20, timestamp: 900, joinKeys: { launchId: "launch-3", clientSeq: 1 },
+    activityKind: "offline", detailKind: "wake_crash_loop_blocked", traceJoin: { clientEventId: "evt-9" }, isHeartbeat: false, isRefreshOnly: false,
+    wakeCrashLoop: carrier,
+  });
   const state = useAgentStore.getState().agentActivities["agent-9"];
   assert.equal(state?.detailKind, "wake_crash_loop_blocked");
   assert.deepEqual(state?.wakeCrashLoop, carrier);
-  useAgentStore.getState().updateActivity("agent-9", "working", "Starting", 21, 1000, { launchId: "launch-4", clientSeq: 2 }, "working", "starting");
+  useAgentStore.getState().updateActivity("agent-9", "working", { activityDetail: "Starting", serverSeq: 21, timestamp: 1000, joinKeys: { launchId: "launch-4", clientSeq: 2 }, activityKind: "working", detailKind: "starting" });
   assert.equal(useAgentStore.getState().agentActivities["agent-9"]?.wakeCrashLoop, undefined);
 });

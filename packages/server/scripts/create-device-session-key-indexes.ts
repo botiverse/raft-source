@@ -45,6 +45,10 @@ async function main() {
         `Creating ${spec.name} concurrently ` +
           `(statement_timeout=${DEVICE_SESSION_KEY_INDEX_STATEMENT_TIMEOUT}, lock_timeout=${DEVICE_SESSION_KEY_INDEX_LOCK_TIMEOUT})`,
       );
+      if (spec.beforeCreateSql) {
+        const closed = await client.query(spec.beforeCreateSql);
+        console.error(`${spec.name}: ${closed.rowCount ?? 0} row(s) closed before the build`);
+      }
       await client.query(spec.createSql);
       const after = await readTaskConversationIndexStatus(client, spec);
       assertTaskConversationIndexReady(spec, after);

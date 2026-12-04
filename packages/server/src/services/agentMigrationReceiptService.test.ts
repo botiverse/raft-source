@@ -11,6 +11,7 @@ import {
   asServerId,
   EXTERNAL_AGENT_RUNTIME_ID,
   MAX_AGENT_MIGRATION_EXCLUDED_REGENERABLE_COUNT,
+  MAX_AGENT_MIGRATION_TRANSFER_BYTES,
 } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import {
@@ -26,6 +27,7 @@ import {
   jointChannelServers,
   machines,
   messages,
+  notificationOutbox,
   servers,
   users,
 } from "../db/schema";
@@ -63,8 +65,11 @@ import {
 } from "../test/agentMigrationFixture";
 import {
   AGENT_MIGRATION_RECEIPT_MAX_ATTEMPTS,
+  agentMigrationNearCapNoticeText,
+  agentMigrationNearCapUse,
   agentMigrationReceiptRetryDelayMs,
   drainAgentMigrationReceiptOutbox,
+  enqueueAgentMigrationCompletedReceipt,
   formatAgentMigrationCompletedReceipt,
   formatHostedMigrationCompletedReceipt,
   formatReceiptBytes,
@@ -89,10 +94,6 @@ const TRANSFER_SUMMARY = {
     notesPresent: false,
   },
 } as const;
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 function fakeIo(targets: string[] = []): SocketServer {
   const operator = {
@@ -413,6 +414,141 @@ test("authoritative completion atomically persists one private frozen-name recei
   assert.equal(afterDuplicate.messages.length, 1);
   assert.equal(afterDuplicate.facts.length, 1);
   assert.equal(afterDuplicate.outbox.length, 1);
+});
+
+async function completeWithIncludedBytes(includedBytes: number) {
+  const fixture = await seedStartingMigration();
+  await getDb().update(agentMigrations)
+    .set({ transferSummary: { ...TRANSFER_SUMMARY, includedBytes } })
+    .where(eq(agentMigrations.id, fixture.migration.id));
+  await completeAgentMigrationAutoStart({
+    migrationId: fixture.migration.id,
+    agentId: fixture.agent.id,
+    targetMachineId: fixture.targetMachine.id,
+    now: new Date("2026-07-20T12:05:00.000Z"),
+  });
+  const [receipt] = await getDb().select().from(messages).where(eq(messages.channelId, fixture.receiptChannelId));
+  const notices = await getDb().select().from(notificationOutbox)
+    .where(eq(notificationOutbox.eventKey, `migration:${fixture.migration.id}:near_cap`));
+  return { fixture, receipt: receipt!, notices };
+}
+
+test("a move completed at 97% of the size limit warns the agent in its receipt and the starter once", async ({ db }) => {
+  const { fixture, receipt, notices } = await completeWithIncludedBytes(Math.ceil(MAX_AGENT_MIGRATION_TRANSFER_BYTES * 0.97));
+  assert.match(receipt.content, /Near the migration limit: this move was 9\.7 GB before compression, against a 10 GB limit \(97%\)\./);
+  assert.match(receipt.content, /接近迁移上限：这次迁移的内容压缩前有 9\.7 GB，上限是 10 GB（97%）。/);
+  assert.match(receipt.content, /\.raftbackupignore/);
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0]!.receiverId, fixture.owner.id);
+  assert.equal(notices[0]!.category, "system_notice");
+  const payload = notices[0]!.payload as { title: string; body: string; route: unknown };
+  assert.equal(payload.title, "receipt-agent moved to Frozen Target at 97% of the migration limit");
+  assert.match(payload.body, /^The move used 9\.7 GB of 10 GB\./);
+  assert.deepEqual(payload.route, { type: "agent", serverId: fixture.server.id, agentId: fixture.agent.id });
+
+  // A replayed completion neither adds a receipt nor a second notice.
+  await completeAgentMigrationAutoStart({
+    migrationId: fixture.migration.id,
+    agentId: fixture.agent.id,
+    targetMachineId: fixture.targetMachine.id,
+  });
+  assert.equal((await getDb().select().from(notificationOutbox)
+    .where(eq(notificationOutbox.eventKey, `migration:${fixture.migration.id}:near_cap`))).length, 1);
+
+  // Enqueuing the completed receipt again (same receipt) does not add a second notice either.
+  const [completed] = await getDb().select().from(agentMigrations).where(eq(agentMigrations.id, fixture.migration.id));
+  await enqueueAgentMigrationCompletedReceipt(getDb(), completed!, new Date("2026-07-20T12:06:00.000Z"));
+  assert.equal((await getDb().select().from(messages).where(eq(messages.channelId, fixture.receiptChannelId))).length, 1);
+  assert.equal((await getDb().select().from(notificationOutbox)
+    .where(eq(notificationOutbox.eventKey, `migration:${fixture.migration.id}:near_cap`))).length, 1);
+});
+
+test("a completed receipt written without the warning gets no near-limit notice on replay", async ({ db }) => {
+  const { fixture, receipt } = await completeWithIncludedBytes(1);
+  await getDb().update(agentMigrations)
+    .set({ transferSummary: { ...TRANSFER_SUMMARY, includedBytes: Math.ceil(MAX_AGENT_MIGRATION_TRANSFER_BYTES * 0.97) } })
+    .where(eq(agentMigrations.id, fixture.migration.id));
+  const [completed] = await getDb().select().from(agentMigrations).where(eq(agentMigrations.id, fixture.migration.id));
+  const replayed = await enqueueAgentMigrationCompletedReceipt(getDb(), completed!, new Date("2026-07-20T12:06:00.000Z"));
+  assert.equal(replayed.id, receipt.id);
+  assert.equal((await getDb().select().from(notificationOutbox)
+    .where(eq(notificationOutbox.eventKey, `migration:${fixture.migration.id}:near_cap`))).length, 0);
+});
+
+test("a move completed at 79% of the size limit has no near-limit warning", async ({ db }) => {
+  const { receipt, notices } = await completeWithIncludedBytes(Math.floor(MAX_AGENT_MIGRATION_TRANSFER_BYTES * 0.79));
+  assert.match(receipt.content, /Migration completed\./);
+  assert.doesNotMatch(receipt.content, /Near the migration limit|接近迁移上限/);
+  assert.equal(notices.length, 0);
+});
+
+test("near-limit use: 80% exactly warns, the largest share wins, and missing data counts as nothing", () => {
+  const GiB = 1024 ** 3;
+  const summary = (includedBytes: number, includedFileCount = 3) => ({ ...TRANSFER_SUMMARY, includedBytes, includedFileCount });
+  const control = (totalBytes: number, entryCount: number) =>
+    ({ bundle: { totalBytes }, archive: { entryCount } }) as unknown as NonNullable<Parameters<typeof agentMigrationNearCapUse>[0]["transportControlManifest"]>;
+  const row = (over: Partial<Parameters<typeof agentMigrationNearCapUse>[0]>) => ({
+    transferSummary: null,
+    transportControlManifest: null,
+    transportMaxBytes: 10 * GiB,
+    transportMaxArchiveEntries: 2_000_000,
+    ...over,
+  });
+
+  // Uncompressed bytes against the 10 GiB summary limit.
+  assert.equal(agentMigrationNearCapUse(row({ transferSummary: summary(MAX_AGENT_MIGRATION_TRANSFER_BYTES * 0.8 - 1) })), null);
+  assert.deepEqual(agentMigrationNearCapUse(row({ transferSummary: summary(MAX_AGENT_MIGRATION_TRANSFER_BYTES * 0.8) })), {
+    kind: "bytes", used: MAX_AGENT_MIGRATION_TRANSFER_BYTES * 0.8, limit: MAX_AGENT_MIGRATION_TRANSFER_BYTES, percent: 80,
+  });
+
+  // Entry count against the row's entry limit (its own value, else the default).
+  assert.equal(agentMigrationNearCapUse(row({ transportControlManifest: control(1, 1_580_000) })), null);
+  assert.deepEqual(agentMigrationNearCapUse(row({ transportControlManifest: control(1, 1_700_000) })), {
+    kind: "entries", used: 1_700_000, limit: 2_000_000, percent: 85,
+  });
+  assert.deepEqual(agentMigrationNearCapUse(row({ transportControlManifest: control(1, 1_700_000), transportMaxArchiveEntries: null })), {
+    kind: "entries", used: 1_700_000, limit: 2_000_000, percent: 85,
+  });
+  // The summary's file count against its 1,000,000 bound.
+  assert.equal(agentMigrationNearCapUse(row({ transferSummary: summary(1, 820_000) }))?.kind, "files");
+
+  // The packed bundle against the row's transport limit.
+  assert.deepEqual(agentMigrationNearCapUse(row({ transportControlManifest: control(9 * GiB, 10), transportMaxBytes: 10 * GiB })), {
+    kind: "bundle_bytes", used: 9 * GiB, limit: 10 * GiB, percent: 90,
+  });
+  assert.equal(agentMigrationNearCapUse(row({ transportControlManifest: control(9 * GiB, 10), transportMaxBytes: null })), null);
+
+  // Several limits over 80%: the closest one is named.
+  assert.equal(agentMigrationNearCapUse(row({
+    transferSummary: summary(MAX_AGENT_MIGRATION_TRANSFER_BYTES * 0.85),
+    transportControlManifest: control(1, 1_900_000),
+  }))?.kind, "entries");
+
+  // Legacy rows: no summary and no manifest.
+  assert.equal(agentMigrationNearCapUse(row({})), null);
+});
+
+test("near-limit receipt and notice name files and links for the entry limit", () => {
+  const use = { kind: "entries" as const, used: 1_700_000, limit: 2_000_000, percent: 85 };
+  const receipt = formatAgentMigrationCompletedReceipt({
+    sourceMachineName: "Source",
+    targetMachineName: "Target",
+    supportRef: "mig_AAAAAAAAAAAAAAAAAAAAAA",
+    summary: TRANSFER_SUMMARY,
+    nearCap: use,
+  });
+  assert.match(receipt, /Near the migration limit: this move had 1,700,000 files and links, against a limit of 2,000,000 \(85%\)\./);
+  assert.match(receipt, /接近迁移上限：这次迁移有 1,700,000 个文件和链接，上限是 2,000,000 个（85%）。/);
+  assert.doesNotMatch(formatAgentMigrationCompletedReceipt({
+    sourceMachineName: "Source",
+    targetMachineName: "Target",
+    supportRef: "mig_AAAAAAAAAAAAAAAAAAAAAA",
+    summary: TRANSFER_SUMMARY,
+  }), /Near the migration limit/);
+  assert.deepEqual(agentMigrationNearCapNoticeText(use, { agentName: "Kirby", targetMachineName: "cedar" }), {
+    title: "Kirby moved to cedar at 85% of the migration limit",
+    body: "The move used 1,700,000 of 2,000,000 files and links. Kirby's next move will fail if its workspace grows past the limit; it was told to clean up.",
+  });
 });
 
 test("completion rolls back state, message, inbox facts, and outbox together", async ({ db }) => {
@@ -1142,8 +1278,8 @@ test("completed receipt names each ignore file and marks a count at the bound as
       wildcard: { count: 2, fileCount: 6, bytes: 1_500 },
     },
   });
-  assert.match(twoFiles, /Not moved, as listed in \.raftbackupignore and \.raftmigrateignore: 4 paths \(\.raftbackupignore 3, \.raftmigrateignore 1; of which 2 through \*\*\/ patterns\), 9 files \(2 KB\)\./);
-  assert.match(twoFiles, /按 \.raftbackupignore 和 \.raftmigrateignore 未迁移：4 个路径（\.raftbackupignore 3，\.raftmigrateignore 1；其中 2 个来自 \*\*\/ 通配），9 个文件（2 KB）。/);
+  assert.match(twoFiles, /Not moved, as listed in \.raftbackupignore and \.raftmigrateignore: 4 paths \(\.raftbackupignore 3, \.raftmigrateignore 1; of which 2 through pattern lines\), 9 files \(2 KB\)\./);
+  assert.match(twoFiles, /按 \.raftbackupignore 和 \.raftmigrateignore 未迁移：4 个路径（\.raftbackupignore 3，\.raftmigrateignore 1；其中 2 个来自通配行），9 个文件（2 KB）。/);
   assert.doesNotMatch(twoFiles, /at least|至少/);
 
   const oneFile = receipt({
@@ -1182,8 +1318,8 @@ test("completed receipt names each ignore file and marks a count at the bound as
       wildcard: { count: 2, fileCount: 2, bytes: 2 },
     },
   });
-  assert.match(wildcardOnly, /as listed in \.raftbackupignore: 4 paths \(2 through \*\*\/ patterns\), 4 files/);
-  assert.match(wildcardOnly, /4 个路径（其中 2 个来自 \*\*\/ 通配），4 个文件/);
+  assert.match(wildcardOnly, /as listed in \.raftbackupignore: 4 paths \(2 through pattern lines\), 4 files/);
+  assert.match(wildcardOnly, /4 个路径（其中 2 个来自通配行），4 个文件/);
 
   const atBound = receipt({
     ...base,
@@ -1211,6 +1347,24 @@ test("completed receipt names each ignore file and marks a count at the bound as
   const allNamed = receipt({ ...base, skippedUnreadable: { count: 1, paths: ["a.log"] } });
   assert.match(allNamed, /no permission to read them: 1 path \(a\.log\)\./);
   assert.doesNotMatch(receipt(base), /no permission|读取权限/);
+
+  // Ignore-file lines that were not applied: named with their file and why, the count covers the rest.
+  const notApplied = receipt({
+    ...base,
+    ignoreLinesNotApplied: {
+      count: 3,
+      lines: [
+        { source: "agentFile", line: "data/[ab]*", reason: "pattern" },
+        { source: "legacyFile", line: "**/drizzle", reason: "pattern" },
+      ],
+    },
+  });
+  assert.match(notApplied, /3 ignore-file lines were not applied, so what they name moved anyway: "data\/\[ab\]\*" in \.raftbackupignore \(unsupported pattern\); "\*\*\/drizzle" in \.raftmigrateignore \(unsupported pattern\); …\./);
+  assert.match(notApplied, /有 3 行忽略规则没有生效，它们指向的内容照常迁移了：\.raftbackupignore 中的 "data\/\[ab\]\*"（不支持的写法）；/);
+  const oneNotApplied = receipt({ ...base, ignoreLinesNotApplied: { count: 1, lines: [{ source: "userFile", line: "*", reason: "too_broad" }] } });
+  assert.match(oneNotApplied, /1 ignore-file line was not applied, so what it names moved anyway: "\*" in \.raftbackupignore\.user \(would match nearly everything\)\./);
+  assert.match(oneNotApplied, /有 1 行忽略规则没有生效，它指向的内容照常迁移了：\.raftbackupignore\.user 中的 "\*"（范围过大）。/);
+  assert.doesNotMatch(receipt(base), /not applied|没有生效/);
 });
 
 test("receipt sizes are readable binary units", () => {

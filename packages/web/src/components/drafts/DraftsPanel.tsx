@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useId, useRef } from "react";
 import { useIntl } from "react-intl";
 import { Pencil } from "lucide-react";
+import { extractQuoteReplyPreviewText } from "@botiverse/raft-shared";
 import {
   InboxItem as RaftInboxItem,
   InboxItemBody,
@@ -76,7 +77,7 @@ const DraftItem = memo(function DraftItem({ entry, onOpen }: {
   const storedChannel = useChannelStore((s) => findStoredChannel(s, conversationId) ?? null);
   const channel = storedChannel?.type === "dm" ? null : storedChannel;
   const loungeAgentId = useLoungeAgentId(dmChannel ? null : conversationId);
-  const loungeTitle = useLoungeTitle(loungeAgentId, channel?.name);
+  const loungeTitle = useLoungeTitle(loungeAgentId);
   const serverPublicPageLive = useServerStore((s) => s.current?.publicPageLive === true);
   const taskId = place.kind === "task" ? place.taskId : null;
   const taskNumber = useTaskStore((s) => (taskId ? findTaskIn(s, taskId, place)?.taskNumber ?? null : null));
@@ -143,7 +144,7 @@ const DraftItem = memo(function DraftItem({ entry, onOpen }: {
               announce it as "Draft:". */}
           <Pencil role="img" aria-label={formatMessage({ id: "drafts.row.draftLabel" })} data-testid="draft-row-mark" className="mr-1 inline size-3.5 shrink-0 align-[-2px] text-foreground-hint" />
           {prefix ? <span className="mr-1">{prefix}</span> : null}
-          {entry.content}
+          {extractQuoteReplyPreviewText(entry.content)}
         </InboxItemBody>
       </InboxItemContent>
       {time ? (
@@ -215,7 +216,6 @@ export default function DraftsPanel() {
             className="flex flex-1 flex-col items-center justify-center"
             icon={<Pencil size={36} />}
             title={formatMessage({ id: "drafts.empty.title" })}
-            description={formatMessage({ id: "drafts.empty.description" })}
           />
         ) : (
           // A list of cells, as Activity's: 2px between rows (raft-design patterns/lists.md).

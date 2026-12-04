@@ -1,47 +1,28 @@
 import { currentTimeMs } from "@botiverse/raft-shared";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
-import type { StateStorage } from "zustand/middleware";
 import {
   normalizeSearchEntityUsage,
   recordSearchEntityOpen,
 } from "../features/search/searchHome";
 import type { SearchEntityUsage } from "../features/search/searchHome";
+import {
+  createSafeLocalStorage,
+  isScopeKeyForUser,
+  onUserLocalStoreForgotten,
+  pruneMultiUserScopedStore,
+} from "./userLocalStore";
 
 const SEARCH_ENTITY_USAGE_STORE_KEY = "raft:search-entity-usage-store:v1";
 const SEARCH_ENTITY_USAGE_SCOPE_LIMIT = 32;
-
-function localStorageOrNull(): Storage | null {
-  try {
-    return typeof globalThis.localStorage === "undefined" ? null : globalThis.localStorage;
-  } catch {
-    return null;
-  }
-}
-
-const dynamicLocalStorage: StateStorage = {
-  getItem: (name) => {
-    try {
-      return localStorageOrNull()?.getItem(name) ?? null;
-    } catch {
-      return null;
-    }
+let suppressPersist = false;
+const baseStorage = createSafeLocalStorage();
+const dynamicLocalStorage = {
+  getItem: (name: string) => baseStorage.getItem(name),
+  setItem: (name: string, value: string) => {
+    if (!suppressPersist) baseStorage.setItem(name, value);
   },
-  setItem: (name, value) => {
-    try {
-      localStorageOrNull()?.setItem(name, value);
-    } catch {
-      // Personal Search usage is a convenience surface. Storage denial or
-      // quota pressure must not interfere with navigation.
-    }
-  },
-  removeItem: (name) => {
-    try {
-      localStorageOrNull()?.removeItem(name);
-    } catch {
-      // Clearing optional local usage should stay fail-open too.
-    }
-  },
+  removeItem: (name: string) => baseStorage.removeItem(name),
 };
 
 interface SearchEntityUsageScope {
@@ -53,6 +34,7 @@ interface SearchEntityUsageState {
   scopes: Record<string, SearchEntityUsageScope>;
   recordOpen: (scopeKey: string, entityKey: string, openedAt?: number) => void;
   replaceScope: (scopeKey: string, usage: SearchEntityUsage, touchedAt?: number) => void;
+  forgetUser: (userId: string) => void;
 }
 
 export function getSearchEntityUsageScopeKey(
@@ -101,7 +83,7 @@ function updateScope(
 }
 
 export const useSearchEntityUsageStore = create<SearchEntityUsageState>()(persist(
-  (set) => ({
+  (set, get) => ({
     scopes: {},
     recordOpen: (scopeKey, entityKey, openedAt = currentTimeMs()) => set((state) => ({
       scopes: updateScope(
@@ -114,6 +96,19 @@ export const useSearchEntityUsageStore = create<SearchEntityUsageState>()(persis
     replaceScope: (scopeKey, usage, touchedAt = currentTimeMs()) => set((state) => ({
       scopes: updateScope(state.scopes, scopeKey, usage, touchedAt),
     })),
+    forgetUser: (userId) => {
+      const entries = Object.entries(get().scopes);
+      const kept = entries.filter(([scopeKey]) => !isScopeKeyForUser(scopeKey, userId));
+      if (kept.length !== entries.length) {
+        suppressPersist = true;
+        try {
+          set({ scopes: Object.fromEntries(kept) });
+        } finally {
+          suppressPersist = false;
+        }
+      }
+      pruneMultiUserScopedStore(SEARCH_ENTITY_USAGE_STORE_KEY, userId);
+    },
   }),
   {
     name: SEARCH_ENTITY_USAGE_STORE_KEY,
@@ -128,3 +123,7 @@ export const useSearchEntityUsageStore = create<SearchEntityUsageState>()(persis
     }),
   },
 ));
+
+onUserLocalStoreForgotten((userId) => {
+  useSearchEntityUsageStore.getState().forgetUser(userId);
+});

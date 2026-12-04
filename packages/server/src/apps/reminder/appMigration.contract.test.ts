@@ -1,5 +1,4 @@
 import { dbTest as test } from "../../test/integration/dbTest";
-import { closeTestDatabase } from "../../test/integration/database";
 import assert from "node:assert/strict";
 import { and, eq } from "drizzle-orm";
 
@@ -39,10 +38,6 @@ import {
   type ReminderAppInstall,
   type ReminderAppMigrationConfig,
 } from "./appMigration";
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 const NOW = new Date("2026-10-20T09:00:00.000Z");
 const CLOCK: TimeProvider = { now: () => NOW };

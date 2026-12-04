@@ -1,11 +1,12 @@
-import { agentReadinessForViewer, loadComputerReadinessInputs, loadMemberDisplayNames, readinessAgentOwnerUserId, readinessViewerForRole, type ComputerReadinessInputs } from "../services/runtimeReadinessService";
-import { AgentLoungeAgentNotFoundError, openOrCreateAgentLounge } from "../services/agentLoungeService";
+import { agentReadinessForViewer, isLiveSessionActivity, loadAgentModelSetAt, loadComputerReadinessInputs, loadMemberDisplayNames, readinessAgentOwnerUserId, readinessViewerForRole, type ComputerReadinessInputs } from "../services/runtimeReadinessService";
+import { codexAccessEnabled, codexAccessSaveRefusal } from "../services/codexAccessGate";
+import { AgentLoungeAgentNotFoundError, findAgentLounge, listedLoungeChannelIds, openOrCreateAgentLounge } from "../services/agentLoungeService";
 import { mcpAgentOwnerUserId } from "../services/managedMcpConnectionOwnership";
 import { AssistantCannotUseComputerError, findAccessRevokedMachineIds, MachineKeyRevokedError, machineTakesAgents } from "../services/computerAgents";
 import { resolveAgentContextViewStatus } from "../services/agentContextViewStatusService";
 import { AGENT_CONTEXT_VIEW_NOT_FOUND, type AgentContextViewRelay } from "../services/agentContextViewRelay";
 import { listAgentContextViews } from "../services/agentContextViewService";
-import { Router, type Request, type Response, type Router as RouterType } from "express";
+import { Router, type NextFunction, type Request, type Response, type Router as RouterType } from "express";
 import { mapWithConcurrency } from "../lib/mapWithConcurrency";
 import { parseRuntimeFormV2ClientCapabilities, RUNTIME_FORM_V2_CLIENT_CAPABILITIES_QUERY, type RuntimeFormV2SubmitRef } from "@botiverse/raft-runtime-form";
 import type { Server as SocketServer } from "socket.io";
@@ -26,12 +27,19 @@ import {
   type AgentMigrationTransferProgress,
   type AgentMigrationUserErrorCode,
   type AgentVoiceCallRefusalCode,
+  runtimePreflightRefuses,
+  runtimeHasClosedModelCatalog,
+  agentMigrationPreflightShown,
+  agentMigrationCannotRespondShown,
+  type AgentMigrationPreflightShown,
 } from "@botiverse/raft-shared";
 import { emitAgentApprovalCards } from "../services/agentRuntimeApprovalService";
 import { respondInvalidOrExpiredToken } from "../middleware/auth";
 import { DeviceSessionRevokedError, lockLiveSessionFamily, webSessionFamilyOf } from "../services/sessionService";
 import { refuseWithoutRecentSecondFactor } from "./secondFactor";
 import * as agentService from "../services/agentService";
+import { canView } from "../services/visibilityService";
+import { localChannelIdOfMessageChannel } from "../services/messageService";
 import { changedDescriptionLinkWarnings } from "../services/profileDescriptionLinks";
 import { assertActionCardWritable, isActionCardConversionError } from "../services/actionCardConversionService";
 import * as agentActivityLogService from "../services/agentActivityLogService";
@@ -43,6 +51,10 @@ import * as agentMigrationService from "../services/agentMigrationService";
 import { OFFICIAL_ONBOARDING_AGENT_IDENTITY } from "../services/officialOnboardingAgentIdentity";
 import * as agentRuntimeProfileService from "../services/agentRuntimeProfileService";
 import { getAgentModelLimitsWarning, getAgentModelLimitsWarnings } from "../services/agentModelLimitsService";
+import {
+  isSameRuntimeDuringPiSdkCutover,
+  normalizeLegacyPiRuntimeConfig,
+} from "../services/piRuntimeWriteNormalizer";
 import { bumpAgentConfigRevision } from "../services/agentConfigRevision";
 import * as machineService from "../services/machineService";
 import * as onboardingService from "../services/onboardingService";
@@ -55,6 +67,7 @@ import {
   AgentOrchestrator,
   KimiReasoningEffortUpgradeRequiredError,
   BuiltInProviderMissingStartError,
+  CodexAccessUpgradeRequiredError,
 } from "../services/agentOrchestrator";
 import { emitAgentMigrationUpdated } from "../services/agentMigrationRealtime";
 import {
@@ -77,7 +90,6 @@ import {
 } from "../services/computerProbeCacheService";
 import {
   buildLaunchPlan,
-  AGENT_MIGRATION_CAPABILITY,
   AGENT_MIGRATION_SOURCE_DRAIN_CAPABILITY,
   EXTERNAL_AGENT_RUNTIME_ID,
   EXTERNAL_AGENT_RUNTIME_MODEL,
@@ -91,6 +103,7 @@ import {
   parseRuntimeConfig,
   PI_BUILTIN_PROVIDER_ENV_KEYS,
   runtimeConfigModelValue,
+  runtimeConfigCodexAccess,
   stripControlledRuntimeEnvVars,
   newlyWrittenDisallowedAgentEnvVarNames,
   validateAgentName,
@@ -107,6 +120,7 @@ import {
   type ServerRole,
   DAEMON_CAPABILITY_CONSTRUCTED_INIT_V1,
   asMachineId,
+  asServerId,
 } from "@botiverse/raft-shared";
 import { parseBrandedUuidFromBody } from "../lib/brandedParse";
 import { connectorAssignableToAgent, actorCanChangeAgentServerMemberRole, actorHasServerCapabilityInServer, decideAgentConnectorAuthority, decideAgentResourceAuthority, withAssistantOwnerMembership, actorRoleHasServerCapability, canViewAgentContext, getActorServerRoleInServer, roleCanInspectAgentPrivateSurfaces, userCanActOnAgentResource } from "../lib/actorPermissions";
@@ -138,8 +152,9 @@ import { listAgentAppEventsDeliveredBetween, resolveAgentAppEventRefs } from "..
 import { withRunningTurn, type CurrentTurn } from "../services/activityTurnMerge";
 import { postAgentServerRoleChangedNotice } from "../services/agentServerRoleNoticeService";
 import { addTraceEvent, createTraceDbQueryTracer, errorClassOf, getCurrentTraceContext, recordTraceEvent, tracePhase } from "../tracing/semanticTrace";
+import { randomUUID } from "node:crypto";
 import { RouteFailureError, resolveRouteFailureKind, resolveRouteFailureSubkind, traceRouteFailure } from "../tracing/routeFailure";
-import { AssistantReservedHandleError, isPrincipalHandleConflictError } from "../services/principalHandleService";
+import { AssistantReservedHandleError, HandleConfusableError, isPrincipalHandleConflictError } from "../services/principalHandleService";
 import { isAgentFindableBy } from "../services/agentMemberListPolicy";
 import * as agentScopesService from "../services/agentScopesService";
 import {
@@ -148,6 +163,7 @@ import {
   getAgentsLastSeenAt,
   isAgentBootstrapSurfaceEnabled,
   issueAgentBootstrapToken,
+  readDatabaseNow,
   resolveRequestedAgentCapabilities,
 } from "../services/agentCredentialService";
 import { enforceAgentCredentialMintRate } from "../services/agentCredentialMintLimits";
@@ -167,6 +183,7 @@ import {
   getMigrationTransferProvisioner,
   hasActiveAgentMigration,
   isUuid,
+  MIGRATION_MACHINE_ONLINE_MAX_AGE_MS,
   leaseStateFromDelivery,
   machineSupportsRuntime,
   MigrationRoutePreflightError,
@@ -177,7 +194,13 @@ import {
   validateBuiltInPresetForWrite,
   validateComputerMigrationStart,
   type MigrationErrorDetails,
+  parseMigrationPreflightStart,
+  readMigrationLeaveOutStart,
+  targetRuntimeNotReadyMessage,
 } from "./agentMigrationStart";
+import { runMigrationTargetPreflight, seesComputerRuntimeAccounts, type MigrationPreflight } from "../services/agentMigrationPreflight";
+import { agentMoveWasAsked } from "../services/agentMoveAsked";
+import { migrationCannotRespondReason } from "../services/agentMigrationLanding";
 import {
   buildKimiSdkFormOptionSource,
   runtimeConfigIssue,
@@ -199,6 +222,7 @@ import {
   isRuntimeFormV2SubmitProtocol,
   validateRuntimeFormV2SubmitRef,
   type RuntimeFormValuesOptions,
+  withCodexAccessVisibility,
   withCodexSpeedVisibility,
   withoutUncheckedServiceTier,
 } from "../services/runtimeFormV2Registry";
@@ -215,12 +239,18 @@ import {
   toAgentArchiveView,
   type AgentArchiveRow,
 } from "../services/agentArchiveService";
+import { broadcastTasksUpdated } from "../services/taskMutationBroadcast";
 import { APP_BOT_LIFECYCLE_MANAGED } from "../services/appBotIdentityService";
 import { builtInTypedModelProvidersFor } from "../services/builtInTypedModelProviders";
 import { codexSpeedModelsFor } from "../services/codexSpeedModels";
 import { type AgentOperatorEventStoredKind } from "@botiverse/raft-shared";
 import { listAgentOperatorEvents, recordAgentOperatorEvent, type AgentOperatorEventDetailsInput } from "../services/agentOperatorEvents";
-import { AGENT_LOUNGE_FEATURE_FLAG_KEY, coarseAgentActivityState, AGENT_MIGRATION_HOSTED_FEATURE_FLAG_KEY, HOSTED_DEFAULT_MODEL, isAgentRuntimeProviderKind, isRuntimeDeprecated, SUBAGENT_TASK_ID_MAX_LENGTH } from "@botiverse/raft-shared";
+import { AGENT_LOUNGE_FEATURE_FLAG_KEY, coarseAgentActivityState, AGENT_MIGRATION_HOSTED_FEATURE_FLAG_KEY, HOSTED_DEFAULT_MODEL, isAgentRuntimeProviderKind, isRuntimeDeprecated, isRuntimeRetired, RETIRED_RUNTIME_REPLACEMENTS, retiredRuntimeNeedsComputerUpdate, SUBAGENT_TASK_ID_MAX_LENGTH } from "@botiverse/raft-shared";
+import { WORKER_NAME_PATTERN, WORKER_QUIET_AFTER_MS, WORKER_STOPPED_BY_PATTERN, WORKER_V1_FEATURE_FLAG_KEY, WORKERS_SNAPSHOT_STALE_MS, workersRowsDigest, type WorkerHolding, type WorkerTimelineResponse, type WorkersReadResponse, type WorkersReadRow, type WorkersRecentResponse, type WorkersSnapshot, type WorkersSnapshotWireRow } from "@botiverse/raft-shared";
+import { workersCacheService } from "../services/workersCacheService";
+import { heldUnion, listRecentWorkerLaunches, readLaunchesHeld, readWorkerTimeline, recentForViewer, resolveWorkerConversation, timelineForViewer, timelineHeldObjects } from "../services/workerEventsService";
+import { readWorkerHoldingsRecord } from "../services/workersCacheService";
+import { workerRowsForViewer, workerRowsHeldObjects, workerRowsObjects, workerWaitingForViewer } from "../services/workerHoldingsView";
 import { AgentRuntimeProviderError, resolveProviderConfig } from "../services/agentRuntimeProviderService";
 import { fetchProvisionImportLimits } from "../services/agentRuntimeProvisionImport";
 import { confirmHostedAgentMigration, getHostedMigrationReview, HostedMigrationConfirmError } from "../services/hostedAgentMigrationService";
@@ -281,9 +311,9 @@ import {
 import { newAuditOperationId, recordIntegrationAuditEvent, recordIntegrationAuditEventBestEffort, serverAuditContextMetadata } from "../services/integrationAuditService";
 import { isRuntimeErrorDetailActivity, type AgentRuntimeErrorState, type RuntimeErrorCode } from "@botiverse/raft-shared";
 import { projectRuntimeErrorActivityDetail, projectRuntimeErrorState, type RuntimeErrorViewer } from "../services/agentRuntimeErrorVisibility";
-import { AGENT_CONNECTION_CONNECTOR_ID_RE, type AgentBlockedReason, isAgentConnectionProvider, refusalSentenceProblem, type AgentConnectionProvider, type AgentConnectionRemovedView, type ServerId, type TraceAttributes } from "@botiverse/raft-shared";
+import { AGENT_CONNECTION_CONNECTOR_ID_RE, agentVoiceCallFeedbackRequestSchema, type AgentBlockedReason, isAgentConnectionProvider, refusalSentenceProblem, type AgentConnectionProvider, type AgentConnectionRemovedView, type ServerId, type TraceAttributes } from "@botiverse/raft-shared";
 import { agentVoiceSettings, listAgentVoiceQuestions } from "../services/agentVoiceService";
-import { hangUpAgentVoiceCall, renewAgentVoiceCallToken, startAgentVoiceCall } from "../services/agentVoiceCallService";
+import { hangUpAgentVoiceCall, renewAgentVoiceCallToken, startAgentVoiceCall, submitAgentVoiceCallFeedback } from "../services/agentVoiceCallService";
 import { refuse, sentenceQuoting, type RefusalInput } from "../lib/refusal";
 import { serviceMessageRefusal } from "./agentRouteRefusals";
 import { isAgentRuntimeProviderKillSwitched } from "../services/agentRuntimeProviderFeature";
@@ -401,7 +431,7 @@ const ASSISTANT_OWNER_ONLY_ERROR = {
 const AGENT_NOT_FOUND_REFUSAL: RefusalInput = { code: "agent_not_found", error: "Agent not found" };
 const EDIT_AGENTS_FORBIDDEN_REFUSAL: RefusalInput = {
   code: "insufficient_role",
-  error: "The `editAgents` capability or human creator authority is required to edit agents",
+  error: "Only this agent's creator or a server owner or admin can change it.",
 };
 
 // A personal assistant's lifecycle is its owner's alone. Since
@@ -470,6 +500,14 @@ function sendKimiReasoningEffortUpgradeRequired(
     code: "upgrade_required",
     issues: [{ code: "kimi_reasoning_effort_upgrade_required", pointer }],
   });
+}
+
+/** The sentence for a Kimi model or reasoning setting the selected computer doesn't offer (validateKimiSdkSelection's first issue). */
+function kimiSelectionInvalidSentence(issues: readonly AgentCreateFormIssue[]): string {
+  const pointer = issues[0]?.pointer;
+  if (pointer === "/runtimeConfig/model") return "Kimi on the selected Computer doesn't offer that model. Choose one of the models it lists.";
+  if (pointer === "/runtimeConfig/reasoningEffort") return "That Kimi model doesn't offer the chosen reasoning setting. Choose one it lists, or leave it unset.";
+  return "Raft couldn't read the Kimi models on the selected Computer. Try again; if it keeps failing, upgrade Raft on that Computer.";
 }
 
 function kimiModelPublishesReasoningCapability(
@@ -564,6 +602,13 @@ export function sendMigrationError(
   });
 }
 
+/** Who may act on an agent's move (decideAgentResourceAuthority): a personal assistant's owner only, else its creator or `migrateAgents`. */
+function migrationForbidden(action: string, agent?: { assistantOwnerUserId: string | null }): string {
+  return agent?.assistantOwnerUserId
+    ? `Only the owner of this personal assistant can ${action}.`
+    : `Only this agent's creator or a server owner or admin can ${action}.`;
+}
+
 function isoOrNull(value: Date | null | undefined): string | null {
   return value ? value.toISOString() : null;
 }
@@ -571,7 +616,10 @@ function isoOrNull(value: Date | null | undefined): string | null {
 function serializeOwnerMigrationStatus(
   row: agentMigrationService.AgentMigrationRow,
   transferProgress: AgentMigrationTransferProgress | null = null,
+  /** The viewer may see the target Computer's runtime accounts (runtime-auth.md §3); else `cannotRespond` is collapsed. */
+  seesTargetAccounts = false,
 ) {
+  const cannotRespond = migrationCannotRespondReason(row);
   return {
     migrationRef: row.supportRef,
     agentId: row.agentId,
@@ -633,6 +681,13 @@ function serializeOwnerMigrationStatus(
     cancelSourceOutcome: row.cancelSourceOutcome,
     cancelTargetAcknowledgedAt: isoOrNull(row.cancelTargetAckAt),
     cancelTargetOutcome: row.cancelTargetOutcome,
+    // Additive: when someone closed this ended-failed card on the profile
+    // (POST /:id/migration/dismiss); the profile then shows no last migration.
+    dismissedAt: isoOrNull(row.noticeDismissedAt),
+    // Additive (#proj-raft-computer:#135): a completed Computer move whose agent
+    // could not answer on the target, and why (agentMigrationLanding.ts); null otherwise.
+    // Why is the target's account state: a viewer who may not see it reads `not_ready`.
+    cannotRespond: cannotRespond ? agentMigrationCannotRespondShown(cannotRespond, seesTargetAccounts) : null,
     revision: row.revision,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
@@ -913,6 +968,22 @@ function retainNullLoadLocalPlugins(runtimeConfig: unknown, existing: RuntimeCon
   }
   return rest;
 }
+/**
+ * Task #113: a whole-runtimeConfig write from a client that predates
+ * `codexAccess` (installed mobile builds, older web bundles) carries none, or
+ * null. For a Codex agent staying on Codex that keeps the stored choice, so a
+ * model-only save never switches an agent to full access. Clearing it (back
+ * to All Access) is the v2 form's job, which says so explicitly.
+ */
+function retainOmittedCodexAccess(runtimeConfig: unknown, existing: RuntimeConfig): unknown {
+  if (!runtimeConfig || typeof runtimeConfig !== "object" || Array.isArray(runtimeConfig)) return runtimeConfig;
+  const incoming = runtimeConfig as Record<string, unknown>;
+  if (incoming.codexAccess !== undefined && incoming.codexAccess !== null) return runtimeConfig;
+  const { codexAccess: _dropped, ...rest } = incoming;
+  const stored = runtimeConfigCodexAccess(existing);
+  return incoming.runtime === "codex" && stored ? { ...rest, codexAccess: stored } : rest;
+}
+
 function retainLegacyKimiReasoningEffort(
   incoming: unknown,
   existing: RuntimeConfig,
@@ -972,7 +1043,7 @@ function redactMirroredProviderSecretEnvVars(
   if (runtimeConfig.runtime === "claude" && runtimeConfig.provider?.kind === "custom") {
     secretKeys.add("ANTHROPIC_API_KEY");
     secretKeys.add("ANTHROPIC_AUTH_TOKEN");
-  } else if (runtimeConfig.runtime === "pi" && runtimeConfig.provider?.kind === "pi-builtin") {
+  } else if ((runtimeConfig.runtime === "pi" || runtimeConfig.runtime === "pi-sdk") && runtimeConfig.provider?.kind === "pi-builtin") {
     const envKey = PI_BUILTIN_PROVIDER_ENV_KEYS[runtimeConfig.provider.providerId];
     if (envKey) secretKeys.add(envKey.toUpperCase());
   } else if (runtimeConfig.runtime === "builtin") {
@@ -1093,7 +1164,9 @@ function updateReasoningEffortFallback<Effort>(
   if (requestEffort !== undefined) return requestEffort;
   if (requestRuntimeConfig === undefined) return existing.reasoningEffort;
   if (requestRuntimeConfig && typeof requestRuntimeConfig === "object" && Object.hasOwn(requestRuntimeConfig, "reasoningEffort")) return null;
-  return updatedRuntime === existing.runtime ? existing.reasoningEffort : null;
+  return typeof updatedRuntime === "string" && isSameRuntimeDuringPiSdkCutover(updatedRuntime, existing.runtime)
+    ? existing.reasoningEffort
+    : null;
 }
 
 function normalizeRequestRuntimeConfig(input: {
@@ -1245,14 +1318,15 @@ function responseForAgentRouteFailure(err: unknown): { status: number; code: str
   if (err instanceof BuiltInProviderMissingStartError) {
     return { status: 422, code: err.code };
   }
+  if (err instanceof CodexAccessUpgradeRequiredError) {
+    return { status: 409, code: err.code };
+  }
   const subkind = resolveRouteFailureSubkind(err);
   switch (subkind) {
     case "daemon_offline":
       return { status: 409, code: "machine_offline" };
     case "daemon_timeout":
       return { status: 504, code: "daemon_timeout" };
-    case "daemon_error_unsupported":
-    case "daemon_threw":
     case "unknown":
       return { status: 500, code: "internal_error" };
   }
@@ -1283,6 +1357,8 @@ function toJointAgentProfile(agent: Record<string, unknown>, viewer: Description
     createdAt: agent.createdAt,
     activity: agent.activity ?? "offline",
     activityDetail: "",
+    // Presence only (some Workers are running), never the count.
+    ...(typeof agent.runningWorkers === "number" && agent.runningWorkers > 0 ? { runningWorkers: 1 } : {}),
   };
 }
 
@@ -1303,6 +1379,9 @@ function toGuestChannelAgentProfile(agent: Record<string, unknown>, viewer: Desc
     createdAt: agent.createdAt,
     activity: agent.activity ?? "offline",
     activityDetail: "",
+    // Presence only, as `toJointAgentProfile`: the count spans the agent's
+    // Workers in every conversation, which a Guest may not see.
+    ...(typeof agent.runningWorkers === "number" && agent.runningWorkers > 0 ? { runningWorkers: 1 } : {}),
     profileProjection: "channel_summary",
   };
 }
@@ -1396,7 +1475,7 @@ function adoptRuntimeFormV2Submission(
   const refIssues = validateRuntimeFormV2SubmitRef(ref);
   if (refIssues.length > 0) {
     // refusal-ok: top-level issues points the runtime form at the field (CreateAgentDialog reads issues[].pointer); refuse() writes no top-level fields
-    res.status(400).json({ error: "This runtime has no v2 runtime form", issues: refIssues });
+    res.status(400).json({ error: "Raft couldn't read this runtime's settings form. Reload the page and choose its settings again.", issues: refIssues });
     return "handled";
   }
   let formValues: unknown = req.body?.formValues;
@@ -1562,10 +1641,13 @@ export async function buildAgentListItems(input: {
       : agent.managedByAppInstallId ? { ...agent, inMemberLists: listedBotIds.has(agent.id) } : agent
   );
   if (callerRole === "guest") {
-    const guestActivities = await agentOrchestrator.getActivities(scopedList, { parent: getCurrentTraceContext() });
+    const [guestActivities, guestRunningWorkers] = await Promise.all([
+      agentOrchestrator.getActivities(scopedList, { parent: getCurrentTraceContext() }),
+      agentOrchestrator.getRunningWorkersCounts(scopedList),
+    ]);
     const publicProfiles = scopedList.map((agent, index) => {
       const { activity, activityDetail } = guestActivities[index]!;
-      return toGuestChannelAgentProfile(withMemberListing({ ...agent, activity, activityDetail, raftbenchService: serviceIds.has(agent.id) }), humanDescriptionViewer(serverId, callerRole));
+      return toGuestChannelAgentProfile(withMemberListing({ ...agent, activity, activityDetail, runningWorkers: guestRunningWorkers.get(agent.id), raftbenchService: serviceIds.has(agent.id) }), humanDescriptionViewer(serverId, callerRole));
     });
     return {
       agents: publicProfiles,
@@ -1628,6 +1710,13 @@ export async function buildAgentListItems(input: {
   const readinessOwnerNames = readinessInputs.size > 0
     ? await loadMemberDisplayNames(serverId, scopedList.map((a) => readinessAgentOwnerUserId(a))).catch(() => new Map<string, string>())
     : new Map<string, string>();
+  const closedCatalogAgentIds = readinessInputs.size > 0
+    ? scopedList.filter((a) => Boolean(a.machineId && readinessInputs.has(a.machineId) && runtimeHasClosedModelCatalog(a.runtime))).map((a) => a.id)
+    : [];
+  // Null on DB failure so stale-catalog guard fails safe (unknown) rather than comparing against createdAt.
+  const modelSetAtByAgent = closedCatalogAgentIds.length > 0
+    ? await loadAgentModelSetAt(closedCatalogAgentIds).catch(() => null)
+    : new Map<string, Date>();
   const readinessViewer = readinessViewerForRole(userId, callerRole);
   const readinessNowMs = agentOrchestrator.getCurrentTimeMs();
   // task #1357 item 1: the Raft-defaults signal of each Built-in custom gateway agent.
@@ -1641,10 +1730,12 @@ export async function buildAgentListItems(input: {
   // Fetch activities (in-memory orchestrator lookup, fast) per-agent then
   // batch-enrich creator + createdAgents via one combined DB pass instead
   // of 2N queries. See agentService.batchEnrichAgentsWithCreatorProfile.
+  // Each agent's running Workers: one batched read for the whole list.
+  const runningWorkersByAgent = await agentOrchestrator.getRunningWorkersCounts(scopedList);
   const withActivity = await tracePhase(
     async () => (await agentOrchestrator.getActivities(scopedList, { parent: getCurrentTraceContext() })).map((resolved, index) => {
       const a = scopedList[index]!;
-      const { activity, activityDetail, activityDetailKind, deliveryConsumption, wakeCrashLoop, toolStuck, credentialHold } = resolved;
+      const { activity, activityDetail, activityDetailKind, deliveryConsumption, wakeCrashLoop, toolStuck, credentialHold, deliveryHold, serviceTier } = resolved;
       return {
         ...withServerRoleProjection(withAgentProjection(a), roleByAgent.get(a.id) ?? null),
         raftbenchService: serviceIds.has(a.id),
@@ -1657,11 +1748,24 @@ export async function buildAgentListItems(input: {
         ...(toolStuck !== undefined ? { toolStuck } : {}),
         // Reconciler step 4b: the held notice's typed reason survives a refresh.
         ...(credentialHold !== undefined ? { credentialHold } : {}),
+        // The daemon's delivery hold, whatever the activity.
+        ...(deliveryHold !== undefined ? { deliveryHold } : {}),
+        ...(serviceTier !== undefined ? { serviceTier } : {}),
+        ...(runningWorkersByAgent.has(a.id) ? { runningWorkers: runningWorkersByAgent.get(a.id) } : {}),
         runtimeProfile: runtimeProfileByAgent.get(a.id) ?? null,
         ...(modelLimitsByAgent.has(a.id) ? { modelLimits: modelLimitsByAgent.get(a.id) } : {}),
-        blockedReason: agentBlockedReason(a.machineId, accessRevokedMachineIds, heldMachineIds),
+        blockedReason: agentBlockedReason(a.runtime, a.machineId, accessRevokedMachineIds, heldMachineIds),
         ...(a.machineId && readinessInputs.has(a.machineId)
-          ? { readiness: agentReadinessForViewer(a, readinessInputs.get(a.machineId)!, readinessViewer, readinessNowMs, readinessOwnerNames.get(readinessAgentOwnerUserId(a) ?? "")) }
+          ? {
+              readiness: agentReadinessForViewer(
+                { ...a, modelSetAt: modelSetAtByAgent ? (modelSetAtByAgent.get(a.id) ?? a.createdAt) : null },
+                readinessInputs.get(a.machineId)!,
+                readinessViewer,
+                readinessNowMs,
+                readinessOwnerNames.get(readinessAgentOwnerUserId(a) ?? ""),
+                { hasLiveSession: isLiveSessionActivity(activity) },
+              ),
+            }
           : {}),
         ...(isExternalAgentRuntime(a.runtime)
           ? { lastSeenAt: lastSeenByAgent.get(a.id)?.toISOString() ?? null }
@@ -1750,7 +1854,7 @@ agentRouter.get("/", async (req, res) => {
 });
 
 /** Creating an agent without `createAgents`, before the create or under its membership fence. */
-const AGENT_CREATE_FORBIDDEN_REFUSAL: RefusalInput = { code: "agent_create_forbidden", error: "The `createAgents` capability is required to create agents" };
+const AGENT_CREATE_FORBIDDEN_REFUSAL: RefusalInput = { code: "agent_create_forbidden", error: "Only a server owner or admin can create agents on this server." };
 /** Fallbacks for a pass-through parse message that doesn't read as a sentence (it quotes the request). */
 const ENV_VARS_INVALID_FALLBACK = "envVars must be an object of string names and values: check the names and values.";
 const RUNTIME_CONFIG_INVALID_FALLBACK = "Runtime configuration is invalid";
@@ -1807,7 +1911,7 @@ agentRouter.post("/", async (req, res) => {
     }
     if (createAvatarUrl !== undefined && createAvatarUrl !== null) {
       if (typeof createAvatarUrl !== "string" || !createAvatarUrl.startsWith("pixel:")) {
-        refuse(res, 400, { code: "agent_avatar_url_invalid", error: "avatarUrl must be a pixel: URL at creation time" });
+        refuse(res, 400, { code: "agent_avatar_url_invalid", error: "A new agent starts with one of Raft's own avatars. Pick one of those; you can change it once the agent is created." });
         return;
       }
       // Only the server sets the assistant avatar, and only on an assistant.
@@ -1821,7 +1925,7 @@ agentRouter.post("/", async (req, res) => {
     // re-checks it inside the create transaction.
     if (typeof actionCardMessageId === "string") {
       if (!isUuid(actionCardMessageId)) {
-        refuse(res, 400, { code: "action_card_message_id_invalid", error: "actionCardMessageId must be a UUID" });
+        refuse(res, 400, { code: "action_card_message_id_invalid", error: "Raft couldn't tell which card this request came from. Reload the page and try again." });
         return;
       }
       await assertActionCardWritable(
@@ -1863,7 +1967,7 @@ agentRouter.post("/", async (req, res) => {
       const refIssues = v2Submitted ? [] : validateRuntimeFormDefinitionRef(formDefinitionRef);
       if (refIssues.length > 0) {
         // refusal-ok: top-level issues points the runtime form at the field (CreateAgentDialog reads issues[].pointer); refuse() writes no top-level fields
-        res.status(409).json({ error: "Runtime form definition is stale or invalid", issues: refIssues });
+        res.status(409).json({ error: "This runtime's settings form changed since the page loaded. Reload the page and choose its settings again.", issues: refIssues });
         return;
       }
       const schemaParsed = parseRuntimeConfig({ runtimeConfig });
@@ -1890,7 +1994,7 @@ agentRouter.post("/", async (req, res) => {
     const rawProvider = req.body?.provider;
     if (rawProvider !== undefined && rawProvider !== null) {
       if (!external) {
-        refuse(res, 400, { code: "agent_runtime_provider_invalid", error: "provider is only valid for external agents" });
+        refuse(res, 400, { code: "agent_runtime_provider_invalid", error: "Only a cloud agent has a cloud provider. Leave the provider out for this agent." });
         return;
       }
       if (!isAgentRuntimeProviderKind(rawProvider)) {
@@ -1903,12 +2007,12 @@ agentRouter.post("/", async (req, res) => {
     // The model a hosted agent starts on: an offered id, or absent/null for the provider's default.
     const rawHostedModel = req.body?.hostedModel;
     if (rawHostedModel !== undefined && rawHostedModel !== null && !hostedProvider) {
-      refuse(res, 400, { code: "hosted_runtime_model_invalid", error: "hostedModel is only valid for a cloud agent" });
+      refuse(res, 400, { code: "hosted_runtime_model_invalid", error: "Only a cloud agent takes a cloud model. Leave the cloud model out for this agent." });
       return;
     }
     const hostedModel = parseHostedModelChoice(rawHostedModel);
     if (hostedModel === undefined) {
-      refuse(res, 400, { code: "hosted_runtime_model_invalid", error: "`hostedModel` must be a model id or null" });
+      refuse(res, 400, { code: "hosted_runtime_model_invalid", error: "Raft couldn't read the cloud model in this request. Choose the model again." });
       return;
     }
     if (hostedProvider) {
@@ -2057,6 +2161,18 @@ agentRouter.post("/", async (req, res) => {
       ));
       return;
     }
+    // Task #113: a Codex access choice only where the Computer can run it.
+    const createCodexAccessRefusal = await codexAccessSaveRefusal(
+      req.app.get("agentOrchestrator") as AgentOrchestrator,
+      assignedMachine?.id ?? null,
+      normalizedConfig.runtimeConfig,
+      null,
+      () => codexAccessEnabled(req.serverId),
+    );
+    if (createCodexAccessRefusal) {
+      refuse(res, 409, createCodexAccessRefusal);
+      return;
+    }
     if (v2Submitted) {
       const live = await applyRuntimeFormV2LiveModels(req, normalizedConfig, v2SubmittedReasoningEffort, assignedMachine?.id);
       if (live) {
@@ -2099,9 +2215,9 @@ agentRouter.post("/", async (req, res) => {
       try {
         detected = await agentOrchestrator.detectMachineRuntimeModels(assignedMachine.id, "kimi-sdk");
       } catch (error) {
-        // Legacy daemons may not provide a model table. Preserve the existing
-        // creation contract when no reasoning effort was requested; explicit
-        // effort still requires live capability data and must fail closed.
+        // An offline or slow Computer cannot answer: without a requested
+        // reasoning effort the agent is still created; explicit effort needs
+        // live capability data and fails closed.
         if (!(error instanceof RouteFailureError)
           || (error.subkind !== "daemon_timeout" && error.subkind !== "daemon_offline")) throw error;
         if (normalizedConfig.launch.reasoningEffort !== null) {
@@ -2109,25 +2225,17 @@ agentRouter.post("/", async (req, res) => {
           return;
         }
       }
-      // PRODUCT DECISION (@artin, 2026-09-06, #proj-uiux:8cf7b0a7): supporting Computers
-      // older than 1.0.25 outranks giving an actionable creation-time error. Those
-      // Computers DO implement the detect call (handler landed 2026-04-14, #768 --
-      // earlier than every computer-v1.0.x tag), so they *answer*; a machine whose Kimi
-      // is simply not logged in answers `missing_config` and would be refused here.
-      // Refusing it is what @artin rejected. So an answered non-live result is downgraded
-      // exactly as v1.12.2 does in production -- with `unsupported` still kept as a 409.
-      // Cost accepted by @artin: a not-logged-in user creates successfully and only sees
-      // the failure at runtime. ⛔ Do not re-narrow this without asking him.
+      // An answered non-live result (Kimi not logged in: `missing_config`;
+      // `unsupported`, ...) is refused with an actionable 409. Computers older
+      // than 1.0.25 used to be let through here; the Computer version floor
+      // (1.0.53) holds agents on them anyway (@artin, 2026-11-23).
       if (detected && detected.kind !== "live") {
-        if (normalizedConfig.launch.reasoningEffort !== null || detected.kind === "unsupported") {
-          // refusal-ok: top-level issues points the runtime form at the field (CreateAgentDialog reads issues[].pointer); refuse() writes no top-level fields
-          res.status(409).json({
-            error: "Kimi model source is unavailable",
-            issues: [{ code: `runtime_model_source_${detected.kind}`, pointer: "/runtimeConfig/model" }],
-          });
-          return;
-        }
-        detected = null;
+        // refusal-ok: top-level issues points the runtime form at the field (CreateAgentDialog reads issues[].pointer); refuse() writes no top-level fields
+        res.status(409).json({
+          error: "Kimi model source is unavailable",
+          issues: [{ code: `runtime_model_source_${detected.kind}`, pointer: "/runtimeConfig/model" }],
+        });
+        return;
       }
       if (
         detected
@@ -2153,7 +2261,7 @@ agentRouter.post("/", async (req, res) => {
         : [];
       if (selectionIssues.length > 0) {
         // refusal-ok: top-level issues points the runtime form at the field (CreateAgentDialog reads issues[].pointer); refuse() writes no top-level fields
-        res.status(400).json({ error: "Kimi runtime selection is invalid", issues: selectionIssues });
+        res.status(400).json({ error: kimiSelectionInvalidSentence(selectionIssues), issues: selectionIssues });
         return;
       }
     }
@@ -2161,7 +2269,13 @@ agentRouter.post("/", async (req, res) => {
       runtimeNeedsReportingComputer(normalizedConfig.launch.runtime)
       // An OAR-only runtime has nothing to run on without a Computer.
       && (assignedMachine
-        ? !machineSupportsRuntime(assignedMachine.runtimes, normalizedConfig.launch.runtime)
+        ? !machineSupportsRuntime(
+            assignedMachine.runtimes,
+            normalizedConfig.launch.runtime,
+            typeof agentOrchestrator?.resolveMachineRuntimeAvailability === "function"
+              ? await agentOrchestrator.resolveMachineRuntimeAvailability(req.serverId!, assignedMachine.id)
+              : undefined,
+          )
         : isOarOnlyRuntime(normalizedConfig.launch.runtime))
     ) {
       sendRuntimeCapabilityUnavailable(res, normalizedConfig.launch.runtime);
@@ -2224,6 +2338,8 @@ agentRouter.post("/", async (req, res) => {
         agent = openAgentRowSecretsIsolated(converted!);
       } else agent = await agentService.createAgent(req.serverId!, createName.trim(), {
         description: createDescription,
+        // The official onboarding agent's fixed handle (OFFICIAL_ONBOARDING_AGENT_IDENTITY) is Raft's, not chosen.
+        raftAssignedHandle: isCindyOnboardingAgent,
         model: normalizedConfig.launch.model,
         runtime: normalizedConfig.launch.runtime,
         runtimeConfig: normalizedConfig.runtimeConfig,
@@ -2339,6 +2455,9 @@ agentRouter.post("/", async (req, res) => {
     } else if (err instanceof AssistantReservedHandleError) {
       // Refused by the name alone, whether or not such an assistant exists.
       refuse(res, 400, { code: err.code, error: msg });
+    } else if (err instanceof HandleConfusableError) {
+      // Rule 2: too similar to an agent's or a member's handle here; names neither.
+      refuse(res, 409, { code: err.code, error: msg });
     } else if (isActionCardConversionError(err)) {
       // The source action card is frozen by a channel conversion or needs
       // reconfirmation: an expected 409 the dialog shows, not a server fault.
@@ -2513,9 +2632,11 @@ agentRouter.get("/:id", async (req, res) => {
     const canManage = agent.serverId === req.serverId
       && userCanActOnAgentResource(callerRole, req.userId!, agent, "editAgents");
     const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
-    const { activity, activityDetail, activityDetailKind, deliveryConsumption, wakeCrashLoop, toolStuck, credentialHold } = await agentOrchestrator.getActivity(agent.id, {
-      parent: getCurrentTraceContext(),
-    });
+    const [{ activity, activityDetail, activityDetailKind, deliveryConsumption, wakeCrashLoop, toolStuck, credentialHold, deliveryHold, serviceTier }, runningWorkersByAgent] = await Promise.all([
+      agentOrchestrator.getActivity(agent.id, { parent: getCurrentTraceContext() }),
+      agentOrchestrator.getRunningWorkersCounts([agent]),
+    ]);
+    const runningWorkers = runningWorkersByAgent.get(agent.id);
     const [serviceBinding] = await getDb().select({ agentId: raftbenchServiceAgents.agentId })
       .from(raftbenchServiceAgents).where(and(eq(raftbenchServiceAgents.serverId, agent.serverId), eq(raftbenchServiceAgents.agentId, agent.id))).limit(1);
     const raftbenchService = !!serviceBinding;
@@ -2527,6 +2648,7 @@ agentRouter.get("/:id", async (req, res) => {
         serverSlug: sourceServer?.slug ?? null,
         activity,
         activityDetail,
+        runningWorkers,
         raftbenchService,
         // The viewer reads from their own server, never the agent's: callerRole
         // is null here, and the servers differ either way.
@@ -2541,7 +2663,7 @@ agentRouter.get("/:id", async (req, res) => {
         ? { inMemberLists: (await agentService.filterAgentIdsInMemberLists([agent.id])).has(agent.id) }
         : {};
     if (callerRole === "guest") {
-      res.json(toGuestChannelAgentProfile({ ...agent, ...memberListing, activity, activityDetail, raftbenchService }, humanDescriptionViewer(req.serverId!, callerRole)));
+      res.json(toGuestChannelAgentProfile({ ...agent, ...memberListing, activity, activityDetail, runningWorkers, raftbenchService }, humanDescriptionViewer(req.serverId!, callerRole)));
       return;
     }
     const runtimeProfile = await agentRuntimeProfileService.getAgentRuntimeProfileSummary(agent.id);
@@ -2585,6 +2707,9 @@ agentRouter.get("/:id", async (req, res) => {
       ...(wakeCrashLoop !== undefined ? { wakeCrashLoop } : {}),
       ...(toolStuck !== undefined ? { toolStuck } : {}),
       ...(credentialHold !== undefined ? { credentialHold } : {}),
+      ...(deliveryHold !== undefined ? { deliveryHold } : {}),
+      ...(serviceTier !== undefined ? { serviceTier } : {}),
+      ...(runningWorkers !== undefined ? { runningWorkers } : {}),
       runtimeProfile,
       ...(modelLimits ? { modelLimits } : {}),
       managedByApp,
@@ -2606,7 +2731,7 @@ agentRouter.get("/:id", async (req, res) => {
 agentRouter.get("/:id/runtime-options", async (req, res) => {
   try {
     if (!await actorHasServerCapabilityInServer(req.serverId!, "user", req.userId!, "viewAgents")) {
-      refuse(res, 403, { code: "insufficient_role", error: "The `viewAgents` capability is required to inspect runtime options" });
+      refuse(res, 403, { code: "insufficient_role", error: "Your role on this server can't see which runtimes agents can use. Ask a server owner or admin to change your role." });
       return;
     }
     const agent = await agentService.getAgent(req.params.id);
@@ -2617,14 +2742,30 @@ agentRouter.get("/:id/runtime-options", async (req, res) => {
     const machine = agent.machineId
       ? await machineService.getMachine(asMachineId(agent.machineId))
       : null;
+    const scopedMachine = machine?.serverId === req.serverId ? machine : null;
+    const projection = runtimeOptionProjectionFromHeaders(req.headers);
+    const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator | undefined;
+    const [capabilityContext, effectiveRuntimes] = await Promise.all([
+      projection.includeRaftCapabilities && typeof agentOrchestrator?.resolveRuntimeCapabilityContext === "function"
+        ? agentOrchestrator.resolveRuntimeCapabilityContext(
+            req.serverId!,
+            scopedMachine?.id ?? null,
+            RUNTIMES.map((runtime) => runtime.id),
+          )
+        : Promise.resolve(undefined),
+      scopedMachine && typeof agentOrchestrator?.resolveEffectiveMachineRuntimes === "function"
+        ? agentOrchestrator.resolveEffectiveMachineRuntimes(req.serverId!, scopedMachine.id, scopedMachine.runtimes ?? [])
+        : Promise.resolve(scopedMachine ? scopedMachine.runtimes : []),
+    ]);
     res.json({
       context: "existing_agent",
-      machineId: machine?.serverId === req.serverId ? machine.id : null,
+      machineId: scopedMachine ? scopedMachine.id : null,
       options: projectExistingAgentRuntimeOptions(
-        machine?.serverId === req.serverId ? machine.runtimes ?? [] : [],
+        effectiveRuntimes ?? [],
         agent.runtime,
-        runtimeOptionProjectionFromHeaders(req.headers),
+        projection,
         await resolveRuntimeAdmissionPolicy({ userId: req.userId!, serverId: req.serverId! }),
+        capabilityContext,
       ),
     });
   } catch {
@@ -2648,7 +2789,7 @@ agentRouter.get("/:id/external-status", async (req, res) => {
       return;
     }
     if (!await canInspectAgentPrivateSurfaces(req.serverId!, req.userId!, agent)) {
-      refuse(res, 403, { code: "insufficient_role", error: "The `editAgents` capability or human creator authority is required to view external setup status" });
+      refuse(res, 403, { code: "insufficient_role", error: "Only this agent's creator or a server owner or admin can see how it is set up." });
       return;
     }
     const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
@@ -2673,7 +2814,7 @@ agentRouter.get("/:id/external-status", async (req, res) => {
 // right after the agent is made, and by the agent page's "Build it with the SDK instead" / "Use an existing
 // agent instead". Only which instructions the page shows first; it changes no credential or connection.
 agentRouter.put("/:id/external-setup-method", async (req, res) => {
-  const denied = "Changing how this agent connects needs the `editAgents` capability, or being the person who made it.";
+  const denied = "Only this agent's creator or a server owner or admin can change how it connects.";
   try {
     const agent = await agentService.getAgent(req.params.id);
     if (!agent || agent.serverId !== req.serverId) {
@@ -2691,7 +2832,7 @@ agentRouter.put("/:id/external-setup-method", async (req, res) => {
     }
     const method = (req.body as { method?: unknown } | undefined)?.method;
     if (method !== "existing_agent" && method !== "sdk") {
-      refuse(res, 400, { code: "external_setup_method_invalid", error: "Send method as existing_agent or sdk." });
+      refuse(res, 400, { code: "external_setup_method_invalid", error: "Choose how to set up this external agent: with an agent you already run, or with the SDK." });
       return;
     }
     // Written under the actor's authority fence, as PATCH /agents/:id, scopes and credentials are.
@@ -2729,7 +2870,7 @@ agentRouter.get("/:id/external-diagnostics", async (req, res) => {
     }
     const callerRole = await getActorServerRoleInServer(req.serverId!, "user", req.userId!);
     if (!roleCanInspectAgentPrivateSurfaces(callerRole, req.userId!, agent)) {
-      refuse(res, 403, { code: "insufficient_role", error: "The `editAgents` capability or human creator authority is required to view external agent diagnostics" });
+      refuse(res, 403, { code: "insufficient_role", error: "Only this agent's creator or a server owner or admin can see its diagnostics." });
       return;
     }
     const diagnostics = await getExternalAgentDiagnostics({
@@ -2786,18 +2927,22 @@ agentRouter.get("/:id/messages/:messageId/context", async (req, res) => {
     const agent = await findContextViewableAgent(req);
     const [message] = agent
       ? await getDb()
-        .select({ id: messages.id })
+        .select({ id: messages.id, channelId: messages.channelId })
         .from(messages)
-        .innerJoin(channels, eq(channels.id, messages.channelId))
         .where(and(
           eq(messages.id, String(req.params.messageId)),
           eq(messages.senderType, "agent"),
           eq(messages.senderId, agent.id),
-          eq(channels.serverId, agent.serverId),
         ))
         .limit(1)
       : [];
-    if (!agent || !message) {
+    // A message in a joint channel or joint thread is stored under the host
+    // server's canonical channel id, so check membership via the agent's home
+    // server's local projection (ordinary channel or active joint projection).
+    const localChannelId = agent && message
+      ? await localChannelIdOfMessageChannel(message.channelId, agent.serverId)
+      : null;
+    if (!agent || !message || !localChannelId) {
       contextViewNotFound(res);
       return;
     }
@@ -2858,7 +3003,7 @@ agentRouter.put("/:id/voice-settings", async (req, res) => {
     const askable: unknown = req.body?.askable;
     const callable: unknown = req.body?.callable;
     if ((askable !== undefined && typeof askable !== "boolean") || (callable !== undefined && typeof callable !== "boolean")) {
-      refuse(res, 400, { code: "invalid_voice_settings", error: "askable and callable must be true or false." });
+      refuse(res, 400, { code: "invalid_voice_settings", error: "Raft couldn't read whether this agent can be asked or called. Reload the page and try again." });
       return;
     }
     const agentId = String(req.params.id);
@@ -2961,6 +3106,47 @@ agentRouter.post("/:id/voice/calls/:callId/hang-up", async (req, res) => {
   }
 });
 
+agentRouter.post("/:id/voice/calls/:callId/feedback", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const parsed = agentVoiceCallFeedbackRequestSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    refuse(res, 400, { code: "invalid_request", error: "Invalid voice call feedback payload." });
+    return;
+  }
+  try {
+    const result = await submitAgentVoiceCallFeedback({
+      serverId: req.serverId!,
+      userId: req.userId!,
+      agentId: String(req.params.id),
+      callId: String(req.params.callId),
+      rating: parsed.data.rating,
+      ...(parsed.data.tags ? { tags: parsed.data.tags } : {}),
+      ...(parsed.data.note !== undefined ? { note: parsed.data.note } : {}),
+    });
+    if (result.ok) {
+      res.status(204).end();
+      return;
+    }
+    if (result.code === "not_found") {
+      refuse(res, 404, { code: "agent_not_found", error: "Agent not found." });
+      return;
+    }
+    if (result.code === "voice_feedback_rate_limited") {
+      res.setHeader("Retry-After", String(result.retryAfterSeconds));
+      refuse(res, 429, {
+        code: "voice_feedback_rate_limited",
+        error: "Too many feedback submissions. Try again shortly.",
+        retryAfterSeconds: result.retryAfterSeconds,
+      });
+      return;
+    }
+    res.status(503).json({ code: "voice_feedback_unavailable", error: "Voice feedback isn't available right now." });
+  } catch (err) {
+    console.error("[agents] voice call feedback failed", serializeErrorForLog(err));
+    res.status(500).json({ error: "Failed to submit voice call feedback" });
+  }
+});
+
 const VOICE_CALL_REFUSALS: Record<AgentVoiceCallRefusalCode, string> = {
   voice_call_unavailable: "Calls aren't available right now.",
   agent_offline: "The agent's Computer didn't answer. Send it a message instead.",
@@ -2985,8 +3171,11 @@ agentRouter.get("/:id/voice-questions", async (req, res) => {
   }
 });
 
-const HOSTED_RUNTIME_MISSING_REFUSAL: RefusalInput = { code: "hosted_runtime_missing", error: "Agent is not a cloud agent" };
-const HOSTED_RUNTIME_MODEL_INVALID_REFUSAL: RefusalInput = { code: "hosted_runtime_model_invalid", error: "`model` must be a model id or null" };
+// hosted_runtime_not_offered (listed): the web hides a cloud-agent panel on it. Sent
+// only after the viewer check, so it never tells someone who may not look whether
+// an agent is a cloud agent.
+const HOSTED_RUNTIME_NOT_OFFERED_REFUSAL: RefusalInput = { code: "hosted_runtime_not_offered", error: "Agent is not a cloud agent" };
+const HOSTED_RUNTIME_MODEL_INVALID_REFUSAL: RefusalInput = { code: "hosted_runtime_model_invalid", error: "Raft couldn't read the cloud model in this request. Choose the model again." };
 
 // Hosted runtime provisioning (raft-agent-provider.v1): our record plus, when
 // provisioned, the provider's own view (push status) as a passthrough.
@@ -2998,12 +3187,12 @@ agentRouter.get("/:id/hosted-runtime", async (req, res) => {
       return;
     }
     if (!await canInspectAgentPrivateSurfaces(req.serverId!, req.userId!, agent)) {
-      refuse(res, 403, { code: "insufficient_role", error: "The `editAgents` capability or human creator authority is required to view cloud agent status" });
+      refuse(res, 403, { code: "insufficient_role", error: "Only this agent's creator or a server owner or admin can see its cloud status." });
       return;
     }
     const hostedRuntime = await getHostedRuntimeSummary(agent.id);
     if (!hostedRuntime) {
-      refuse(res, 404, HOSTED_RUNTIME_MISSING_REFUSAL);
+      refuse(res, 404, HOSTED_RUNTIME_NOT_OFFERED_REFUSAL);
       return;
     }
     if (await isAgentRuntimeProviderKillSwitched(hostedRuntime.provider)) {
@@ -3037,12 +3226,12 @@ agentRouter.get("/:id/hosted-runtime/usage", async (req, res) => {
       return;
     }
     if (!await canInspectAgentPrivateSurfaces(req.serverId!, req.userId!, agent)) {
-      refuse(res, 403, { code: "insufficient_role", error: "The `editAgents` capability or human creator authority is required to view cloud agent usage" });
+      refuse(res, 403, { code: "insufficient_role", error: "Only this agent's creator or a server owner or admin can see its cloud usage." });
       return;
     }
     const hostedRuntime = await getHostedRuntimeSummary(agent.id);
     if (!hostedRuntime) {
-      refuse(res, 404, HOSTED_RUNTIME_MISSING_REFUSAL);
+      refuse(res, 404, HOSTED_RUNTIME_NOT_OFFERED_REFUSAL);
       return;
     }
     if (await isAgentRuntimeProviderKillSwitched(hostedRuntime.provider)) {
@@ -3139,12 +3328,12 @@ async function hostedModelAgentGuard(
     ? await canInspectAgentPrivateSurfaces(req.serverId!, req.userId!, agent)
     : await currentUserCanActOnAgent(req.serverId!, req.userId!, agent, "editAgents");
   if (!allowed) {
-    refuse(res, 403, { code: "insufficient_role", error: `The \`editAgents\` capability or human creator authority is required to ${action} a cloud agent's model` });
+    refuse(res, 403, { code: "insufficient_role", error: `Only this agent's creator or a server owner or admin can ${action === "view" ? "see" : "change"} its cloud model.` });
     return null;
   }
   const hostedRuntime = await getHostedRuntimeSummary(agent.id);
   if (!hostedRuntime) {
-    refuse(res, 404, HOSTED_RUNTIME_MISSING_REFUSAL);
+    refuse(res, 404, HOSTED_RUNTIME_NOT_OFFERED_REFUSAL);
     return null;
   }
   if (await isAgentRuntimeProviderKillSwitched(hostedRuntime.provider)) {
@@ -3220,37 +3409,78 @@ agentRouter.put("/:id/hosted-runtime/model", async (req, res) => {
 });
 
 /**
+ * The gates opening an agent's lounge shares with finding it (below): the
+ * flag, no Guest, an agent of this Server that isn't a personal assistant.
+ * Answers the agent, or null once it has answered. Flag off: the request goes
+ * on (next()), answered as a path no route takes.
+ */
+async function admitAgentLoungeRequest(req: Request, res: Response, next: NextFunction): Promise<NonNullable<Awaited<ReturnType<typeof agentService.getAgent>>> | null> {
+  const flag = await evaluateFeatureFlag({ key: AGENT_LOUNGE_FEATURE_FLAG_KEY, serverId: req.serverId!, userId: req.userId! });
+  if (!flag.enabled) {
+    next();
+    return null;
+  }
+  const role = await getActorServerRoleInServer(req.serverId!, "user", req.userId!);
+  if (role === null || role === "guest") {
+    refuse(res, 403, { code: "agent_lounge_guest", error: "Guests can't open an agent's lounge" });
+    return null;
+  }
+  const agent = await agentService.getAgent(String(req.params.id));
+  if (!agent || agent.serverId !== req.serverId || agent.assistantOwnerUserId) {
+    refuse(res, 404, AGENT_NOT_FOUND_REFUSAL);
+    return null;
+  }
+  return agent;
+}
+
+async function loungeAnswer(channel: typeof channels.$inferSelect, agentId: string, userId: string) {
+  const joined = await channelService.isChannelHuman(channel.id, userId);
+  const canPost = channel.archivedAt === null && await channelService.canUserPostToChannel(channel.id, userId);
+  // `listed`: whether the reader's sidebar lists it (listedLoungeChannelIds); clients read it, not `joined`.
+  const listed = (await listedLoungeChannelIds([channel.id], userId)).has(channel.id);
+  // The same numbers as the DM row's lounge (channelService.loungeUnreadForUser).
+  // Not listed: nothing to count, no unread read.
+  const unread = listed ? (await channelService.loungeUnreadForUser(channel.serverId, userId, [channel.id])).get(channel.id) : undefined;
+  return { channel: { ...channel, loungeAgentId: agentId, joined }, joined, canPost, listed, unreadCount: unread?.unreadCount ?? 0, mentionCount: unread?.mentionCount ?? 0 };
+}
+
+/**
+ * Agent Lounge v0 (#proj-chat:#15): find the agent's lounge without creating
+ * it, as following a `lounge:@agent` reference does: the same gates and
+ * answer as opening it (POST, below), and 404 agent_lounge_not_found while
+ * the agent has none.
+ */
+agentRouter.get("/:id/lounge", async (req, res, next) => {
+  try {
+    const agent = await admitAgentLoungeRequest(req, res, next);
+    if (!agent) return;
+    const found = await findAgentLounge(req.serverId!, agent.id);
+    // The lounge is a public channel of this Server: visible to the non-guest member the gates admitted, decided as every read decides it.
+    const [visible] = found ? await canView({ type: "user", id: req.userId!, serverId: asServerId(req.serverId!) }, [{ kind: "conversation", channelId: found.id }]) : [false];
+    const channel = visible ? found : null;
+    if (!channel) {
+      refuse(res, 404, { code: "agent_lounge_not_found", error: "This agent has no lounge yet" });
+      return;
+    }
+    res.json(await loungeAnswer(channel, agent.id, req.userId!));
+  } catch {
+    res.status(500).json({ error: "Failed to find agent lounge" });
+  }
+});
+
+/**
  * Agent Lounge v0 (#proj-chat:#15): open the agent's lounge, creating it on
- * first open. 404 while agent_lounge_v0 is off for this Server, and for an
- * agent the caller cannot reach (another Server's, deleted, or a personal
- * assistant, which stays in its owner's DM). Guests cannot open one. Opening
+ * first open. Answered as an unknown route while agent_lounge_v0 is off for
+ * this Server; 404 for an agent the caller cannot reach (another Server's,
+ * deleted, or a personal assistant, which stays in its owner's DM). Guests cannot open one. Opening
  * does not join the caller; their first post does.
  */
-agentRouter.post("/:id/lounge", async (req, res) => {
+agentRouter.post("/:id/lounge", async (req, res, next) => {
   try {
-    const flag = await evaluateFeatureFlag({ key: AGENT_LOUNGE_FEATURE_FLAG_KEY, serverId: req.serverId!, userId: req.userId! });
-    if (!flag.enabled) {
-      refuse(res, 404, { code: "not_found", error: "Not found" });
-      return;
-    }
-    const role = await getActorServerRoleInServer(req.serverId!, "user", req.userId!);
-    if (role === null || role === "guest") {
-      refuse(res, 403, { code: "agent_lounge_guest", error: "Guests can't open an agent's lounge" });
-      return;
-    }
-    const agent = await agentService.getAgent(req.params.id);
-    if (!agent || agent.serverId !== req.serverId || agent.assistantOwnerUserId) {
-      refuse(res, 404, AGENT_NOT_FOUND_REFUSAL);
-      return;
-    }
+    const agent = await admitAgentLoungeRequest(req, res, next);
+    if (!agent) return;
     const { channel, created } = await openOrCreateAgentLounge(req.serverId!, agent.id);
-    const joined = await channelService.isChannelHuman(channel.id, req.userId!);
-    const canPost = channel.archivedAt === null && await channelService.canUserPostToChannel(channel.id, req.userId!);
-    res.status(created ? 201 : 200).json({
-      channel: { ...channel, loungeAgentId: agent.id, joined },
-      joined,
-      canPost,
-    });
+    res.status(created ? 201 : 200).json(await loungeAnswer(channel, agent.id, req.userId!));
   } catch (err) {
     if (err instanceof AgentLoungeAgentNotFoundError) {
       refuse(res, 404, AGENT_NOT_FOUND_REFUSAL);
@@ -3262,7 +3492,7 @@ agentRouter.post("/:id/lounge", async (req, res) => {
 
 const RETRY_PROVISIONING_FORBIDDEN_REFUSAL: RefusalInput = {
   code: "insufficient_role",
-  error: "The `editAgents` capability or human creator authority is required to retry provisioning",
+  error: "Only this agent's creator or a server owner or admin can retry setting it up in the cloud.",
 };
 
 agentRouter.post("/:id/hosted-runtime/retry", async (req, res) => {
@@ -3298,7 +3528,7 @@ agentRouter.post("/:id/hosted-runtime/retry", async (req, res) => {
     const outcome = await withFencedAgentAuthority(req.serverId!, req.userId!, agent.id, "editAgents", (tx) =>
       retryAgentProvisioning(tx, agent.id, { model }));
     if (outcome === "not_found") {
-      refuse(res, 404, HOSTED_RUNTIME_MISSING_REFUSAL);
+      refuse(res, 404, HOSTED_RUNTIME_NOT_OFFERED_REFUSAL);
       return;
     }
     if (outcome === "nothing_to_retry") {
@@ -3308,7 +3538,7 @@ agentRouter.post("/:id/hosted-runtime/retry", async (req, res) => {
     if (outcome === "model_required") {
       refuse(res, 409, {
         code: "hosted_runtime_model_required",
-        error: "The provider refused the picked model; retry with `model` set to an offered id, or null for the default",
+        error: "The cloud didn't accept the model picked for this agent. Pick its model again (the default, if no other is offered) and retry.",
       });
       return;
     }
@@ -3467,7 +3697,7 @@ function withDetails(details: Record<string, unknown> | undefined): { details?: 
 function sendAgentConnectionFailure(res: Response, failure: AgentConnectionFailure): void {
   switch (failure.kind) {
     case "not_hosted":
-      refuse(res, 400, { code: "agent_connection_not_provider_backed", error: "This agent is not a cloud agent, so it has no account connections" });
+      refuse(res, 400, { code: "hosted_runtime_not_offered", error: "This agent is not a cloud agent, so it has no account connections" });
       return;
     case "disabled":
       sendAgentRuntimeProviderError(res, hostedRuntimeDisabledError());
@@ -3479,7 +3709,7 @@ function sendAgentConnectionFailure(res: Response, failure: AgentConnectionFailu
       refuse(res, 409, { code: "agent_connection_agent_not_active", error: "The agent is not provisioned on its provider yet; try again once it is ready" });
       return;
     case "unsupported":
-      refuse(res, 409, { code: "agent_connection_unsupported", error: "The agent's provider does not support account connections" });
+      refuse(res, 409, { code: "hosted_runtime_not_offered", error: "The agent's provider does not support account connections" });
       return;
     case "agent_missing_at_provider":
       refuse(res, 409, {
@@ -3817,7 +4047,7 @@ const AGENT_ACTIVITY_LOG_MAX_LIMIT = 500;
 // The activity log's and the activity overview's 403: one body.
 const VIEW_AGENT_ACTIVITY_FORBIDDEN_REFUSAL: RefusalInput = {
   code: "insufficient_role",
-  error: "The `editAgents` capability or human creator authority is required to view agent activity",
+  error: "Only this agent's creator or a server owner or admin can see its activity.",
 };
 
 agentRouter.get("/:id/activity-log", async (req, res) => {
@@ -3968,7 +4198,7 @@ agentRouter.get("/:id/operator-events", async (req, res) => {
       return;
     }
     if (!await canInspectAgentPrivateSurfaces(req.serverId!, req.userId!, agent)) {
-      refuse(res, 403, { code: "agent_activity_forbidden", error: "Viewing this agent's activity needs the editAgents capability or being its human creator." });
+      refuse(res, 403, { code: "agent_activity_forbidden", error: "Only this agent's creator or a server owner or admin can see its activity." });
       return;
     }
     const epochMs = (value: unknown): number | undefined => {
@@ -3995,7 +4225,7 @@ agentRouter.get("/:id/agent-dms", async (req, res) => {
       return;
     }
     if (!await canInspectAgentPrivateSurfaces(req.serverId!, req.userId!, agent)) {
-      refuse(res, 403, { code: "insufficient_role", error: "The `editAgents` capability or human creator authority is required to view agent DMs" });
+      refuse(res, 403, { code: "insufficient_role", error: "Only this agent's creator or a server owner or admin can see its DMs." });
       return;
     }
 
@@ -4014,7 +4244,7 @@ agentRouter.get("/:id/channels", async (req, res) => {
       return;
     }
     if (!await canInspectAgentPrivateSurfaces(req.serverId!, req.userId!, agent)) {
-      refuse(res, 403, { code: "insufficient_role", error: "The `editAgents` capability or human creator authority is required to view agent channels" });
+      refuse(res, 403, { code: "insufficient_role", error: "Only this agent's creator or a server owner or admin can see the channels it is in." });
       return;
     }
 
@@ -4072,6 +4302,8 @@ agentRouter.get("/:id/runtime-form", async (req, res) => {
       } else {
         body = withCodexSpeedVisibility(body, []);
       }
+      // Task #113: the Access field (and its value) only where codex_access_v0 is on for the agent's server.
+      body = withCodexAccessVisibility(body, await codexAccessEnabled(existing.serverId, { cached: true }));
     }
     if (!body) {
       // refusal-ok: top-level issues carries the reason (no_runtime_form at /runtimeConfig), the runtime form protocol's issue shape; refuse() writes no top-level fields
@@ -4097,6 +4329,12 @@ agentRouter.get("/:id/runtime-form", async (req, res) => {
 });
 
 // The JSON write's and the upload's refusal of a managed bot's avatar: one body.
+/** Task #113: an agent acting through a person's route may not change how Codex runs. */
+const CODEX_ACCESS_PERSON_ONLY_REFUSAL: RefusalInput = {
+  code: "codex_access_person_only",
+  error: "Only a person who can edit this agent can change how Codex runs for it.",
+};
+
 const MANAGED_BOT_AVATAR_FIXED_REFUSAL: RefusalInput = {
   code: "app_bot_avatar_managed",
   error: "A managed bot's avatar follows its app's logo and cannot be changed here",
@@ -4188,7 +4426,7 @@ agentRouter.patch("/:id", async (req, res) => {
       nextServerRole = requestedServerRole;
       const callerRole = await getActorServerRoleInServer(req.serverId!, "user", req.userId!);
       if (!actorRoleHasServerCapability(callerRole, "changeMemberRoles")) {
-        refuse(res, 403, { code: "insufficient_role", error: "The `changeMemberRoles` capability is required to change agent roles" });
+        refuse(res, 403, { code: "insufficient_role", error: "Only a server owner or admin can change an agent's role." });
         return;
       }
       const targetRole = await getActorServerRoleInServer(req.serverId!, "agent", existing.id);
@@ -4235,6 +4473,7 @@ agentRouter.patch("/:id", async (req, res) => {
     const updatedRuntime = typeof rawUpdatedRuntime === "string" ? rawUpdatedRuntime.trim() : rawUpdatedRuntime;
     const existingRuntimeConfig = hydrateRuntimeConfig(existing);
     let requestRuntimeConfig = retainNullLoadLocalPlugins(runtimeConfig, existingRuntimeConfig);
+    if (!v2Submitted) requestRuntimeConfig = retainOmittedCodexAccess(requestRuntimeConfig, existingRuntimeConfig);
     if (runtimeConfigTouched && updatedRuntime === "kimi-sdk" && formDefinitionRef === undefined) {
       if (reasoningEffort !== undefined && reasoningEffort !== null) {
         sendKimiReasoningEffortUpgradeRequired(res, "/formDefinitionRef");
@@ -4270,7 +4509,7 @@ agentRouter.patch("/:id", async (req, res) => {
       const refIssues = v2Submitted ? [] : validateRuntimeFormDefinitionRef(formDefinitionRef);
       if (refIssues.length > 0) {
         // refusal-ok: keeps the runtime form protocol's top-level issues (the edit form reads /formValues/ pointers, as CreateAgentDialog does on create); refuse() writes no top-level fields
-        res.status(409).json({ error: "Runtime form definition is stale or invalid", issues: refIssues });
+        res.status(409).json({ error: "This runtime's settings form changed since the page loaded. Reload the page and choose its settings again.", issues: refIssues });
         return;
       }
       if ((formDefinitionRef as { runtimeId?: unknown }).runtimeId !== updatedRuntime) {
@@ -4328,6 +4567,26 @@ agentRouter.patch("/:id", async (req, res) => {
       ));
       return;
     }
+    if (normalizedConfig?.runtimeConfig) {
+      // Task #113: only a person who may edit the agent changes how Codex runs.
+      // Agent keys never reach this route today (requireAuth's assistant-as-owner
+      // allowlist has no entry for it); this holds if that ever changes.
+      if (req.viaAssistant && runtimeConfigCodexAccess(normalizedConfig.runtimeConfig) !== runtimeConfigCodexAccess(existingRuntimeConfig)) {
+        refuse(res, 403, CODEX_ACCESS_PERSON_ONLY_REFUSAL);
+        return;
+      }
+      const codexAccessRefusal = await codexAccessSaveRefusal(
+        req.app.get("agentOrchestrator") as AgentOrchestrator,
+        existing.machineId,
+        normalizedConfig.runtimeConfig,
+        existingRuntimeConfig,
+        () => codexAccessEnabled(existing.serverId),
+      );
+      if (codexAccessRefusal) {
+        refuse(res, 409, codexAccessRefusal);
+        return;
+      }
+    }
     if (v2Submitted && normalizedConfig) {
       const live = await applyRuntimeFormV2LiveModels(req, normalizedConfig, v2SubmittedReasoningEffort, existing.machineId, existingRuntimeConfig);
       if (live) {
@@ -4339,7 +4598,7 @@ agentRouter.patch("/:id", async (req, res) => {
       dropUncheckedServiceTier(normalizedConfig, existingRuntimeConfig);
     }
     const normalizedLaunch = normalizedConfig?.launch ?? null;
-    const switchAdmissionPolicy = normalizedLaunch && normalizedLaunch.runtime !== existing.runtime
+    const switchAdmissionPolicy = normalizedLaunch && !isSameRuntimeDuringPiSdkCutover(normalizedLaunch.runtime, existing.runtime)
       ? await resolveRuntimeAdmissionPolicy({ userId: req.userId!, serverId: req.serverId! })
       : null;
     if (normalizedLaunch && switchAdmissionPolicy && isRuntimeDeprecated(normalizedLaunch.runtime)) {
@@ -4350,16 +4609,19 @@ agentRouter.patch("/:id", async (req, res) => {
       sendRuntimeDisabled(res, normalizedLaunch.runtime);
       return;
     }
-    if (normalizedLaunch && runtimeNeedsReportingComputer(normalizedLaunch.runtime)) {
+    const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
+    if (normalizedLaunch && !isSameRuntimeDuringPiSdkCutover(normalizedLaunch.runtime, existing.runtime) && runtimeNeedsReportingComputer(normalizedLaunch.runtime)) {
       const machine = existing.machineId
         ? await machineService.getMachine(asMachineId(existing.machineId))
         : null;
-      if (!machine || machine.serverId !== req.serverId || !machineSupportsRuntime(machine.runtimes, normalizedLaunch.runtime)) {
+      const availability = machine && machine.serverId === req.serverId && typeof agentOrchestrator?.resolveMachineRuntimeAvailability === "function"
+        ? await agentOrchestrator.resolveMachineRuntimeAvailability(req.serverId!, machine.id)
+        : undefined;
+      if (!machine || machine.serverId !== req.serverId || !machineSupportsRuntime(machine.runtimes, normalizedLaunch.runtime, availability)) {
         sendRuntimeCapabilityUnavailable(res, normalizedLaunch.runtime);
         return;
       }
     }
-    const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
     if (normalizedConfig?.runtimeConfig?.runtime === "kimi-sdk") {
       if (!existing.machineId) {
         // refusal-ok: keeps the runtime form protocol's top-level issues (the edit form reads /formValues/ pointers, as CreateAgentDialog does on create); refuse() writes no top-level fields
@@ -4380,25 +4642,17 @@ agentRouter.patch("/:id", async (req, res) => {
           return;
         }
       }
-      // PRODUCT DECISION (@artin, 2026-09-06, #proj-uiux:8cf7b0a7): supporting Computers
-      // older than 1.0.25 outranks giving an actionable creation-time error. Those
-      // Computers DO implement the detect call (handler landed 2026-04-14, #768 --
-      // earlier than every computer-v1.0.x tag), so they *answer*; a machine whose Kimi
-      // is simply not logged in answers `missing_config` and would be refused here.
-      // Refusing it is what @artin rejected. So an answered non-live result is downgraded
-      // exactly as v1.12.2 does in production -- with `unsupported` still kept as a 409.
-      // Cost accepted by @artin: a not-logged-in user creates successfully and only sees
-      // the failure at runtime. ⛔ Do not re-narrow this without asking him.
+      // An answered non-live result (Kimi not logged in: `missing_config`;
+      // `unsupported`, ...) is refused with an actionable 409. Computers older
+      // than 1.0.25 used to be let through here; the Computer version floor
+      // (1.0.53) holds agents on them anyway (@artin, 2026-11-23).
       if (detected && detected.kind !== "live") {
-        if (normalizedConfig.launch!.reasoningEffort !== null || detected.kind === "unsupported") {
-          // refusal-ok: keeps the runtime form protocol's top-level issues (the edit form reads /formValues/ pointers, as CreateAgentDialog does on create); refuse() writes no top-level fields
-          res.status(409).json({
-            error: "Kimi model source is unavailable",
-            issues: [{ code: `runtime_model_source_${detected.kind}`, pointer: "/runtimeConfig/model" }],
-          });
-          return;
-        }
-        detected = null;
+        // refusal-ok: keeps the runtime form protocol's top-level issues (the edit form reads /formValues/ pointers, as CreateAgentDialog does on create); refuse() writes no top-level fields
+        res.status(409).json({
+          error: "Kimi model source is unavailable",
+          issues: [{ code: `runtime_model_source_${detected.kind}`, pointer: "/runtimeConfig/model" }],
+        });
+        return;
       }
       if (detected?.kind === "live") {
         if (
@@ -4422,7 +4676,7 @@ agentRouter.patch("/:id", async (req, res) => {
         });
         if (selectionIssues.length > 0) {
           // refusal-ok: keeps the runtime form protocol's top-level issues (the edit form reads /formValues/ pointers, as CreateAgentDialog does on create); refuse() writes no top-level fields
-          res.status(400).json({ error: "Kimi runtime selection is invalid", issues: selectionIssues });
+          res.status(400).json({ error: kimiSelectionInvalidSentence(selectionIssues), issues: selectionIssues });
           return;
         }
       }
@@ -4470,7 +4724,7 @@ agentRouter.patch("/:id", async (req, res) => {
           );
       }
     }
-    const runtimeChanged = normalizedLaunch !== null && normalizedLaunch.runtime !== existing.runtime;
+    const runtimeChanged = normalizedLaunch !== null && !isSameRuntimeDuringPiSdkCutover(normalizedLaunch.runtime, existing.runtime);
     // #proj-runtime:#80: Codex always drops its session on model switch
     // (`thread/resume` pins the model). Other runtimes drop their session on
     // model switch only when the agent's Computer advertises
@@ -4496,7 +4750,8 @@ agentRouter.patch("/:id", async (req, res) => {
       );
     const updateAgentRow = profileFieldsTouched || runtimeChanged || normalizedConfig !== null;
     const runtimeConfigChanged = normalizedRuntimeConfig !== null
-      && JSON.stringify(normalizedRuntimeConfig) !== JSON.stringify(existingRuntimeConfig);
+      && JSON.stringify(normalizeLegacyPiRuntimeConfig(normalizedRuntimeConfig))
+        !== JSON.stringify(normalizeLegacyPiRuntimeConfig(existingRuntimeConfig));
     const runtimeProfileIdentityChanged =
       runtimeChanged
       || (normalizedLaunch !== null && normalizedLaunch.model !== existing.model)
@@ -4750,8 +5005,14 @@ agentRouter.post("/:id/avatar", async (req, res) => {
     const updated = await withFencedAgentAuthority(req.serverId!, req.userId!, agentId, "editAgents", (tx) =>
       agentService.updateAgent(agentId, { avatarUrl }, { executor: tx }));
     agentOrchestrator.evictCache(agentId);
+    if (!updated) {
+      refuse(res, 404, AGENT_NOT_FOUND_REFUSAL);
+      return;
+    }
     broadcastAgentUpdated(req, req.serverId!, agentId);
-    res.json(updated);
+    // The same projection as every other agent answer: write-only secrets
+    // (provider API keys, mirrored provider env vars) are never read back.
+    res.json(withAgentProjection(updated));
   } catch (err: any) {
     if (err instanceof ServerMembershipRevokedError) {
       refuse(res, 403, { code: err.code, error: err.message });
@@ -4798,6 +5059,10 @@ agentAvatarRouter.get("/pixel/:encodedKey.svg", (req, res) => {
 
   const svg = renderPixelAvatarSvg(key);
   res.setHeader("Content-Type", "image/svg+xml; charset=utf-8");
+  // Apps on their own sites put this URL in an <img> (directory `avatar_url`,
+  // userinfo `picture`). Helmet defaults CORP to same-origin, which the
+  // browser enforces as a broken image there. The SVG is public.
+  res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
   if (svg) {
     // A person's built avatar is cached for good only at the URL of the art
     // drawn (`?art=<revision>`, humanAvatarSvgPath): any other URL may outlive
@@ -4843,6 +5108,8 @@ agentAvatarRouter.get("/:namespace/:filename", async (req, res) => {
     const stream = await storage.get(storageKey);
     res.setHeader("Content-Type", "image/webp");
     res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+    // Public like the CDN copy, so Apps on other sites can show it too.
+    res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
     await streamStorageResponse(stream, res);
   } catch (err) {
     if (res.destroyed || res.headersSent) return;
@@ -4858,6 +5125,23 @@ agentAvatarRouter.get("/:namespace/:filename", async (req, res) => {
   }
 });
 
+/** The GET /:id/migration shape for one row: the status plus who started it, the retry comparison and the hosted review. */
+async function ownerMigrationStatusPayload(serverId: string, migration: agentMigrationService.AgentMigrationRow, viewerUserId: string) {
+  const hosted = migration.targetKind === "hosted" ? await getHostedMigrationReview(migration.id) : null;
+  const transferProgress = await agentMigrationService.getAgentMigrationTransferProgress(migration);
+  // A retry: what the failed attempt measured next to what this one packs (null otherwise).
+  const retriedMigration = migration.retryOfMigrationId ? await readRetriedAgentMigration(getDb(), migration) : null;
+  const retryComparison = migration.retryOfMigrationId ? agentMigrationRetryComparison(migration, retriedMigration) : null;
+  // Who started it, while they are still a member of this server; null otherwise.
+  const initiator = await agentService.getAgentCreator({ serverId, creatorType: "user", creatorId: migration.initiatedByUserId });
+  const initiatedBy = initiator ? { id: initiator.id, name: initiator.name, displayName: initiator.displayName } : null;
+  // Only asked when there is a reason to show.
+  const seesTargetAccounts = migration.targetMachineId && migrationCannotRespondReason(migration)
+    ? await seesComputerRuntimeAccounts(serverId, migration.targetMachineId, viewerUserId)
+    : false;
+  return { ...serializeOwnerMigrationStatus(migration, transferProgress, seesTargetAccounts), initiatedBy, retryComparison, ...(hosted ? { hosted } : {}) };
+}
+
 // Owner-initiated no-card migration. The owner's click is the authorization;
 // this route is the single identity/capability gate before any grant is minted.
 agentRouter.get("/:id/migration", async (req, res) => {
@@ -4868,26 +5152,12 @@ agentRouter.get("/:id/migration", async (req, res) => {
       return;
     }
     if (!await currentUserCanActOnAgent(req.serverId!, req.userId!, agent, "migrateAgents")) {
-      sendMigrationError(res, 403, "not_supported", "The `migrateAgents` capability or human creator authority is required to inspect agent migration status");
+      sendMigrationError(res, 403, "not_supported", migrationForbidden("see where it is moving", agent));
       return;
     }
 
     const migration = await agentMigrationService.getLatestAgentMigration(agent.id, undefined, currentDate());
-    const hosted = migration?.targetKind === "hosted" ? await getHostedMigrationReview(migration.id) : null;
-    const transferProgress = migration ? await agentMigrationService.getAgentMigrationTransferProgress(migration) : null;
-    // A retry: what the failed attempt measured next to what this one packs (null otherwise).
-    const retriedMigration = migration?.retryOfMigrationId ? await readRetriedAgentMigration(getDb(), migration) : null;
-    const retryComparison = migration?.retryOfMigrationId ? agentMigrationRetryComparison(migration, retriedMigration) : null;
-    // Who started it, while they are still a member of this server; null otherwise.
-    const initiator = migration
-      ? await agentService.getAgentCreator({ serverId: agent.serverId, creatorType: "user", creatorId: migration.initiatedByUserId })
-      : null;
-    const initiatedBy = initiator ? { id: initiator.id, name: initiator.name, displayName: initiator.displayName } : null;
-    res.json({
-      migration: migration
-        ? { ...serializeOwnerMigrationStatus(migration, transferProgress), initiatedBy, retryComparison, ...(hosted ? { hosted } : {}) }
-        : null,
-    });
+    res.json({ migration: migration ? await ownerMigrationStatusPayload(agent.serverId, migration, req.userId!) : null });
   } catch (err) {
     console.error("[agents] migration status error:", serializeErrorForLog(err));
     sendMigrationError(
@@ -4899,6 +5169,66 @@ agentRouter.get("/:id/migration", async (req, res) => {
   }
 });
 
+// Close the agent's ended-failed migration card on its profile. Same gate as
+// the status read; the ref and revision the person saw guard it like a cancel.
+agentRouter.post("/:id/migration/dismiss", async (req, res) => {
+  try {
+    const agent = await agentService.getAgent(req.params.id, true);
+    if (!agent || agent.serverId !== req.serverId || agent.deletedAt) {
+      sendMigrationError(res, 404, "AGENT_NOT_FOUND", "Agent not found");
+      return;
+    }
+    if (!await currentUserCanActOnAgent(req.serverId!, req.userId!, agent, "migrateAgents")) {
+      sendMigrationError(res, 403, "not_supported", migrationForbidden("dismiss its move", agent));
+      return;
+    }
+    const migrationRefResult = agentMigrationSupportRefSchema.safeParse(req.body?.migrationRef);
+    if (!migrationRefResult.success) {
+      sendMigrationError(res, 400, "MIGRATION_REF_INVALID", "This request didn't say which move it is about. Reload the page and try again.");
+      return;
+    }
+    const expectedRevision = req.body?.expectedRevision;
+    if (!Number.isInteger(expectedRevision) || expectedRevision < 1) {
+      sendMigrationError(res, 400, "MIGRATION_REVISION_INVALID", "This request didn't say which version of the move you saw. Reload the page and try again.");
+      return;
+    }
+    const dismissed = await agentMigrationService.dismissAgentMigrationNotice({
+      agentId: agent.id,
+      migrationRef: migrationRefResult.data,
+      expectedRevision,
+      actorFence: { serverId: req.serverId!, userId: req.userId!, capability: "migrateAgents" },
+    });
+    // Other open profiles re-read the status and drop the card.
+    if (dismissed.changed) await emitAgentMigrationUpdated(req.app.get("io") as SocketServer | undefined, dismissed.migration);
+    res.json({ migration: await ownerMigrationStatusPayload(agent.serverId, dismissed.migration, req.userId!) });
+  } catch (err) {
+    if (err instanceof ServerMembershipRevokedError) {
+      sendMigrationError(res, 403, "not_supported", err.message);
+      return;
+    }
+    if (err instanceof FencedAuthorizationDeniedError) {
+      if (err.reason === "not_found") sendMigrationError(res, 404, "AGENT_NOT_FOUND", "Agent not found");
+      else sendMigrationError(res, 403, "not_supported", migrationForbidden("dismiss its move"));
+      return;
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    if (message === "MIGRATION_SUPERSEDED") {
+      sendMigrationError(res, 409, "MIGRATION_SUPERSEDED", "This is no longer the agent's latest migration");
+      return;
+    }
+    if (message === "MIGRATION_NOT_DISMISSIBLE") {
+      sendMigrationError(res, 409, "MIGRATION_NOT_DISMISSIBLE", "Only a failed move between computers can be dismissed");
+      return;
+    }
+    if (message === "MIGRATION_REVISION_STALE" || message === "MIGRATION_CONCURRENT_UPDATE") {
+      sendMigrationError(res, 409, message, "This move changed while you were looking at it. Reload the page and try again.");
+      return;
+    }
+    console.error("[agents] migration dismiss error:", serializeErrorForLog(err));
+    sendMigrationError(res, 500, "MIGRATION_DISMISS_FAILED", "Failed to dismiss the migration");
+  }
+});
+
 agentRouter.post("/:id/migration/cancel", async (req, res) => {
   try {
     const agent = await agentService.getAgent(req.params.id, true);
@@ -4907,21 +5237,21 @@ agentRouter.post("/:id/migration/cancel", async (req, res) => {
       return;
     }
     if (!await currentUserCanActOnAgent(req.serverId!, req.userId!, agent, "migrateAgents")) {
-      sendMigrationError(res, 403, "not_supported", "The `migrateAgents` capability or human creator authority is required to cancel an agent migration");
+      sendMigrationError(res, 403, "not_supported", migrationForbidden("cancel its move", agent));
       return;
     }
     if (req.body && Object.prototype.hasOwnProperty.call(req.body, "migrationId")) {
-      sendMigrationError(res, 400, "MIGRATION_REF_INVALID", "migrationId is not accepted; use migrationRef");
+      sendMigrationError(res, 400, "MIGRATION_REF_INVALID", "This page is out of date: reload it and try again.");
       return;
     }
     const migrationRefResult = agentMigrationSupportRefSchema.safeParse(req.body?.migrationRef);
     if (!migrationRefResult.success) {
-      sendMigrationError(res, 400, "MIGRATION_REF_INVALID", "migrationRef is required");
+      sendMigrationError(res, 400, "MIGRATION_REF_INVALID", "This request didn't say which move it is about. Reload the page and try again.");
       return;
     }
     const expectedRevision = req.body?.expectedRevision;
     if (!Number.isInteger(expectedRevision) || expectedRevision < 1) {
-      sendMigrationError(res, 400, "MIGRATION_REVISION_INVALID", "expectedRevision must be a positive integer");
+      sendMigrationError(res, 400, "MIGRATION_REVISION_INVALID", "This request didn't say which version of the move you saw. Reload the page and try again.");
       return;
     }
 
@@ -4999,7 +5329,7 @@ agentRouter.post("/:id/migration/cancel", async (req, res) => {
       if (err.reason === "not_found") {
         sendMigrationError(res, 404, "AGENT_NOT_FOUND", "Agent not found");
       } else {
-        sendMigrationError(res, 403, "not_supported", "The `migrateAgents` capability or human creator authority is required to cancel an agent migration");
+        sendMigrationError(res, 403, "not_supported", migrationForbidden("cancel its move"));
       }
       return;
     }
@@ -5009,7 +5339,7 @@ agentRouter.post("/:id/migration/cancel", async (req, res) => {
       return;
     }
     if (message === "MIGRATION_REVISION_STALE" || message === "MIGRATION_CONCURRENT_UPDATE") {
-      sendMigrationError(res, 409, message, "Migration changed concurrently");
+      sendMigrationError(res, 409, message, "This move changed while you were looking at it. Reload the page and try again.");
       return;
     }
     if (message === "MIGRATION_NOT_CANCELABLE") {
@@ -5031,7 +5361,7 @@ agentRouter.post("/:id/migration/confirm-hosted", async (req, res) => {
       return;
     }
     if (!await currentUserCanActOnAgent(req.serverId!, req.userId!, agent, "migrateAgents")) {
-      sendMigrationError(res, 403, "not_supported", "The `migrateAgents` capability or human creator authority is required to confirm an agent migration");
+      sendMigrationError(res, 403, "not_supported", migrationForbidden("confirm its move to the cloud", agent));
       return;
     }
     if (!await hostedAgentMigrationEnabled(req)) {
@@ -5040,12 +5370,12 @@ agentRouter.post("/:id/migration/confirm-hosted", async (req, res) => {
     }
     const migrationRefResult = agentMigrationSupportRefSchema.safeParse(req.body?.migrationRef);
     if (!migrationRefResult.success) {
-      sendMigrationError(res, 400, "MIGRATION_REF_INVALID", "migrationRef is required");
+      sendMigrationError(res, 400, "MIGRATION_REF_INVALID", "This request didn't say which move it is about. Reload the page and try again.");
       return;
     }
     const expectedRevision = req.body?.expectedRevision;
     if (!Number.isInteger(expectedRevision) || expectedRevision < 1) {
-      sendMigrationError(res, 400, "MIGRATION_REVISION_INVALID", "expectedRevision must be a positive integer");
+      sendMigrationError(res, 400, "MIGRATION_REVISION_INVALID", "This request didn't say which version of the move you saw. Reload the page and try again.");
       return;
     }
     const migration = await confirmHostedAgentMigration({
@@ -5063,7 +5393,7 @@ agentRouter.post("/:id/migration/confirm-hosted", async (req, res) => {
   } catch (err) {
     if (err instanceof FencedAuthorizationDeniedError) {
       if (err.reason === "not_found") sendMigrationError(res, 404, "AGENT_NOT_FOUND", "Agent not found");
-      else sendMigrationError(res, 403, "not_supported", "The `migrateAgents` capability or human creator authority is required to confirm an agent migration");
+      else sendMigrationError(res, 403, "not_supported", migrationForbidden("confirm its move to the cloud"));
       return;
     }
     if (err instanceof HostedMigrationConfirmError) {
@@ -5085,7 +5415,7 @@ agentRouter.post("/:id/migrate", async (req, res) => {
       return;
     }
     if (!await currentUserCanActOnAgent(req.serverId!, req.userId!, subjectAgent, "migrateAgents")) {
-      sendMigrationError(res, 403, "not_supported", "The `migrateAgents` capability or human creator authority is required to start an agent migration");
+      sendMigrationError(res, 403, "not_supported", migrationForbidden("move it", subjectAgent));
       return;
     }
     // A personal assistant is never on a machine (agents_assistant_not_on_machine), so it has nothing to move.
@@ -5095,13 +5425,18 @@ agentRouter.post("/:id/migrate", async (req, res) => {
     }
 
     if (isHostedMigrationTargetBody(req.body?.target)) {
+      // Leaving paths out is offered for a move to another Computer only.
+      if (Array.isArray(req.body?.leaveOut) && req.body.leaveOut.length > 0) {
+        sendMigrationError(res, 409, "MIGRATION_LEAVE_OUT_UNSUPPORTED", "Paths can be left out only on a move to another computer.");
+        return;
+      }
       await startHostedAgentMigration(req, res, req.body.target);
       return;
     }
 
     const targetComputer = typeof req.body?.targetComputer === "string" ? req.body.targetComputer.trim() : "";
     if (!targetComputer) {
-      sendMigrationError(res, 400, "TARGET_COMPUTER_REQUIRED", "targetComputer is required");
+      sendMigrationError(res, 400, "TARGET_COMPUTER_REQUIRED", "Choose the Computer to move this agent to.");
       return;
     }
 
@@ -5120,6 +5455,63 @@ agentRouter.post("/:id/migrate", async (req, res) => {
       return;
     }
     const validatedMigration = validation.validated;
+    // Checked before the preflight and before anything is written. An agent
+    // placed without a source has nothing to leave out.
+    const leaveOut = validatedMigration.placeWithoutSource
+      ? { leaveOut: null }
+      : readMigrationLeaveOutStart({
+          body: req.body,
+          sourceCapabilities: validatedMigration.sourceCapabilities,
+          now,
+        });
+    if ("failure" in leaveOut) {
+      sendMigrationError(res, leaveOut.failure.status, leaveOut.failure.code, leaveOut.failure.error, leaveOut.failure.details);
+      return;
+    }
+    // #proj-raft-computer:#135: could the agent's runtime answer on the target?
+    // Asked only for a move with a source (placing an agent with none is
+    // forced: there is nowhere to stay). Refused only for a client that reads
+    // the answer (`preflight: "v1"`, the web dialog with "Move anyway"), never
+    // for an `unverified` answer, and not when the person chose to move anyway
+    // (`preflightOverride: true`, only that dialog sends it; an agent's
+    // agent:migrate card cannot carry it) or the move is forced (its
+    // Computer's owner or remover asked for it to be moved).
+    const preflightStart = parseMigrationPreflightStart(req.body);
+    let preflight: MigrationPreflight | null = null;
+    let preflightShown: AgentMigrationPreflightShown | null = null;
+    if (!validatedMigration.placeWithoutSource) {
+      preflight = await runMigrationTargetPreflight({
+        orchestrator: agentOrchestrator,
+        userId: req.userId!,
+        targetMachineId: validatedMigration.targetMachineId,
+        agent: validatedMigration.agentRuntime,
+      }).catch((): MigrationPreflight => ({ result: { kind: "unverified" }, source: "stored_status" }));
+      const forced = await agentMoveWasAsked(validatedMigration.agentId, validatedMigration.sourceMachineId);
+      // The reason is the target's account state (runtime-auth.md §3): a person
+      // who may not see it is told `not_ready` (Warden ec05ad82).
+      if (runtimePreflightRefuses(preflight.result)) {
+        preflightShown = agentMigrationPreflightShown(
+          preflight.result,
+          await seesComputerRuntimeAccounts(req.serverId!, validatedMigration.targetMachineId, req.userId!),
+        );
+      }
+      if (preflightStart.aware && !preflightStart.override && !forced && runtimePreflightRefuses(preflight.result)) {
+        recordTraceEvent("server.agent_migration.preflight", {
+          agent_id: validatedMigration.agentId,
+          preflight: preflight.result.kind,
+          source: preflight.source,
+          outcome: "refused",
+        });
+        sendMigrationError(res, 409, "TARGET_RUNTIME_NOT_READY", targetRuntimeNotReadyMessage(preflightShown ?? preflight.result), {
+          side: "target",
+          runtime: validatedMigration.agentRuntime.runtime,
+          computerName: validatedMigration.targetMachineName,
+          preflight: preflightShown ?? preflight.result,
+        });
+        return;
+      }
+    }
+
     const releaseCatalogAuthority = await acquireMigrationTargetCatalogAuthority(req, res, agentOrchestrator, validatedMigration);
     if (releaseCatalogAuthority === "handled") return;
 
@@ -5146,6 +5538,7 @@ agentRouter.post("/:id/migrate", async (req, res) => {
       validated: validatedMigration,
       initiatedByUserId: req.userId!,
       actorFence: { serverId: req.serverId!, userId: req.userId!, capability: "migrateAgents" },
+      leaveOut: leaveOut.leaveOut,
       provisioner: getMigrationTransferProvisioner(req),
       now,
     });
@@ -5158,9 +5551,28 @@ agentRouter.post("/:id/migrate", async (req, res) => {
     const provisioning = started.provisioning;
     const io = req.app.get("io") as SocketServer | undefined;
     await emitAgentMigrationUpdated(io, provisioning.migration);
+    // The person and the time are the event's. The event is shown to the agent's
+    // creator (operator-events): it records the collapsed answer only (`not_ready`
+    // for any refusing one) and whether the move went past it; the answer itself
+    // goes to the trace (Warden 6b9ac0bd, Tenny ef4c5c18).
+    const refused = preflight !== null && runtimePreflightRefuses(preflight.result);
+    const overridden = refused && preflightStart.override;
+    if (preflight) {
+      recordTraceEvent("server.agent_migration.preflight", {
+        agent_id: validatedMigration.agentId,
+        migration_ref: provisioning.migration.supportRef,
+        preflight: preflight.result.kind,
+        source: preflight.source,
+        ...(preflight.storedSignedIn ? { stored_signed_in: true } : {}),
+        outcome: overridden ? "overridden" : "started",
+      });
+    }
     await recordOperatorAction(req, { id: provisioning.migration.agentId, serverId: req.serverId! }, "migration_started", {
       fromMachineId: provisioning.source.machineId,
       toMachineId: provisioning.target.machineId,
+      migrationRef: provisioning.migration.supportRef,
+      ...(preflight ? { preflight: agentMigrationPreflightShown(preflight.result, false).kind as "usable" | "unverified" | "not_ready" } : {}),
+      ...(overridden ? { preflightOverride: true } : {}),
     });
     const leaseFailure = await sendComputerMigrationLeases({ io, orchestrator: agentOrchestrator, provisioning });
     if (leaseFailure) {
@@ -5171,6 +5583,10 @@ agentRouter.post("/:id/migrate", async (req, res) => {
     res.json({
       migrationRef: migration.supportRef,
       state: migration.state,
+      // Only an answer about the target (omitted when not asked, or on a stored_status fallback that already reported logged_in).
+      ...(preflight && preflight.source !== "not_asked" && !(preflight.source === "stored_status" && preflight.storedSignedIn === true)
+        ? { preflight: preflightShown ?? preflight.result }
+        : {}),
       sourceMachineId: migration.sourceMachineId,
       targetMachineId: migration.targetMachineId,
       prepDeadlineAt: migration.prepDeadlineAt.toISOString(),
@@ -5200,7 +5616,7 @@ agentRouter.post("/:id/migrate", async (req, res) => {
       if (err.reason === "not_found") {
         sendMigrationError(res, 404, "AGENT_NOT_FOUND", "Agent not found");
       } else {
-        sendMigrationError(res, 403, "not_supported", "The `migrateAgents` capability or human creator authority is required to start an agent migration");
+        sendMigrationError(res, 403, "not_supported", migrationForbidden("move it"));
       }
       return;
     }
@@ -5311,7 +5727,7 @@ async function startHostedAgentMigration(
   }
   const hostedModel = parseHostedModelChoice(target.hostedModel);
   if (hostedModel === undefined) {
-    sendMigrationError(res, 400, "HOSTED_TARGET_MODEL_INVALID", "`target.hostedModel` must be a model id or null");
+    sendMigrationError(res, 400, "HOSTED_TARGET_MODEL_INVALID", "Raft couldn't read the cloud model in this request. Choose the model again.");
     return;
   }
   try {
@@ -5346,12 +5762,23 @@ async function startHostedAgentMigration(
     if (!sourceMachine || (await findAccessRevokedMachineIds(tx, [sourceMachine.id])).has(sourceMachine.id)) {
       return { status: 409, code: "AGENT_HAS_NO_SOURCE_MACHINE", error: "Agent source computer is not available" } as const;
     }
+    // An offline source reports no migration transport: say it is offline, not that it needs an update.
+    const sourceStatus = agentOrchestrator ? await agentOrchestrator.getMachineStatus(sourceMachine.id) : "offline";
+    const sourceHeartbeatFresh = Boolean(
+      sourceMachine.lastHeartbeat &&
+      now.getTime() - sourceMachine.lastHeartbeat.getTime() <= MIGRATION_MACHINE_ONLINE_MAX_AGE_MS,
+    );
+    if (sourceStatus !== "online" || !sourceHeartbeatFresh) {
+      return { status: 409, code: "SOURCE_COMPUTER_OFFLINE", error: "Source computer is not online" } as const;
+    }
     const sourceTransport = await agentOrchestrator?.getMachineMigrationTransport(sourceMachine.id) ?? null;
-    if (!sourceTransport?.capabilities?.includes(AGENT_MIGRATION_CAPABILITY)) {
+    // Every Computer at or above the version floor advertises migration/v3 with its
+    // transport: no transport means the online source has not reported one.
+    if (!sourceTransport) {
       return {
         status: 422,
         code: "MIGRATION_RESUMABLE_CAPABILITY_REQUIRED",
-        error: `The source computer must run a Raft Computer that supports ${AGENT_MIGRATION_CAPABILITY}; upgrade it`,
+        error: "The agent's current Computer can't take part in a move right now. Make sure Raft Computer is up to date, then try again.",
         details: { side: "source", reason: "capability_missing" },
       } as const;
     }
@@ -5390,7 +5817,11 @@ async function startHostedAgentMigration(
       res,
       upstream ? 502 : 422,
       upstream ? "HOSTED_TARGET_UNAVAILABLE" : "HOSTED_TARGET_MODEL_INVALID",
-      upstream ? "The cloud is unavailable right now" : `This model cannot be used for a cloud agent here (${choice.kind})`,
+      upstream ? "The cloud is unavailable right now" : choice.kind === "not_listed"
+        ? "The cloud doesn't offer this model. Choose one from the current list."
+        : choice.kind === "locked"
+          ? "The model for cloud agents is fixed on this server. Use the default model."
+          : "This server doesn't let you choose a cloud agent model. Use the default model.",
     );
     return;
   }
@@ -5499,14 +5930,14 @@ async function startHostedAgentMigration(
  * #proj-runtime:#51: the person's action on this agent, for its Activity
  * overview. Called after the action was accepted; never fails the request.
  */
-function recordOperatorAction(req: Request, agent: { id: string; serverId: string }, kind: AgentOperatorEventStoredKind, details?: AgentOperatorEventDetailsInput): Promise<boolean> {
-  return recordAgentOperatorEvent({ serverId: agent.serverId, agentId: agent.id, kind, actorUserId: req.userId ?? null, details });
+function recordOperatorAction(req: Request, agent: { id: string; serverId: string }, kind: AgentOperatorEventStoredKind, details?: AgentOperatorEventDetailsInput, id?: string): Promise<boolean> {
+  return recordAgentOperatorEvent({ ...(id ? { id } : {}), serverId: agent.serverId, agentId: agent.id, kind, actorUserId: req.userId ?? null, details });
 }
 
 /** 403 for a runtime control (start, Stop turn, a sub-agent's stop, restart or session reset) without the authority. */
 const CONTROL_AGENTS_FORBIDDEN_REFUSAL: RefusalInput = {
   code: "insufficient_role",
-  error: "The `controlAgentRuntime` capability or human creator authority is required to control agents",
+  error: "Your role on this server can't start, restart or stop this agent's work. Ask a server owner or admin to change your role.",
 };
 /** 409: the agent has no Computer to start on or read a workspace from. */
 const MACHINE_UNASSIGNED_REFUSAL: RefusalInput = {
@@ -5545,6 +5976,12 @@ agentRouter.post("/:id/start", async (req, res) => {
       respondExternalManagedLifecycleUnsupported(res);
       return;
     }
+    // A retired runtime never starts, on any Computer: say why before routing.
+    if (isRuntimeRetired(agent.runtime)) {
+      addTraceEvent("agent.start.rejected", { reason: "runtime_retired", http_status: 409 });
+      await sendRuntimeRetired(res, agent);
+      return;
+    }
     if (!agent.machineId) {
       addTraceEvent("agent.start.rejected", {
         reason: "machine_unassigned",
@@ -5579,6 +6016,10 @@ agentRouter.post("/:id/start", async (req, res) => {
       sendComputerAccessRevoked(res);
       return;
     }
+    if (startResult.outcome === "skipped" && startResult.reason === "runtime_retired") {
+      await sendRuntimeRetired(res, agent);
+      return;
+    }
     if (startResult.outcome === "skipped" && startResult.reason === "computer_version_unsupported") {
       refuse(res, 409, {
         code: "computer_version_unsupported",
@@ -5590,16 +6031,35 @@ agentRouter.post("/:id/start", async (req, res) => {
     const migration = startResult.outcome === "dispatched"
       ? await agentMigrationService.getLatestAgentMigration(agent.id, undefined, currentDate())
       : null;
-    if (migration?.state === "starting" && migration.targetMachineId === agent.machineId) {
-      const completed = await agentMigrationService.completeAgentMigrationAutoStart({
+    const settlesFailedAutoStart = migration ? agentMigrationService.isAutoStartFailedAfterArrival(migration) : false;
+    if (
+      migration
+      && (migration.state === "starting" || settlesFailedAutoStart)
+      && migration.targetMachineId
+      && migration.targetMachineId === agent.machineId
+    ) {
+      const targetMachineId = migration.targetMachineId;
+      const complete = () => agentMigrationService.completeAgentMigrationAutoStart({
         migrationId: migration.id,
         agentId: agent.id,
-        targetMachineId: migration.targetMachineId,
+        targetMachineId,
+        settleFailedAutoStart: settlesFailedAutoStart,
         // Task #93 line C: the completion write re-authorizes the starter under row locks. The runtime start above was
         // already dispatched; fencing that effect is line A's membership epoch, not this write.
         actorFence: { serverId: req.serverId!, userId: req.userId!, capability: "controlAgentRuntime" },
       });
-      await emitAgentMigrationUpdated(req.app.get("io") as SocketServer | undefined, completed);
+      if (settlesFailedAutoStart) {
+        // Settling an old failed row is bookkeeping: the start is already dispatched, so a refusal here (superseded,
+        // concurrent update, receipt surface gone) must not report the start as failed.
+        try {
+          await emitAgentMigrationUpdated(req.app.get("io") as SocketServer | undefined, await complete());
+        } catch (err) {
+          if (err instanceof FencedAuthorizationDeniedError) throw err;
+          console.warn(`[AgentMigration] Could not settle auto-start-failed migration ${migration.id}:`, serializeErrorForLog(err));
+        }
+      } else {
+        await emitAgentMigrationUpdated(req.app.get("io") as SocketServer | undefined, await complete());
+      }
     }
     const io = req.app.get("io") as SocketServer | undefined;
     if (io) {
@@ -5661,7 +6121,7 @@ agentRouter.post("/:id/stop", async (req, res) => {
     // Stopping an agent is a server owner/admin's (or its creator's) call;
     // members keep restart, reset session and Stop turn (cindyz, 2026-10-29).
     if (!await currentUserCanActOnAgent(req.serverId!, req.userId!, agent, "stopAgents", { stop: true })) {
-      refuse(res, 403, { code: "insufficient_role", error: "The `stopAgents` capability or human creator authority is required to stop agents" });
+      refuse(res, 403, { code: "insufficient_role", error: "Only this agent's creator or a server owner or admin can stop it." });
       return;
     }
     const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
@@ -5780,14 +6240,6 @@ agentRouter.post("/:id/interrupt-turn", async (req, res) => {
       refuse(res, 409, COMPUTER_OFFLINE_REFUSAL);
       return;
     }
-    if (result.outcome === "computer_upgrade_required") {
-      trace(result.outcome);
-      refuse(res, 409, {
-        code: "computer_upgrade_required",
-        error: "This agent's computer needs an upgrade before a single turn can be stopped. You can stop the whole agent instead.",
-      });
-      return;
-    }
     trace(result.outcome, {
       ...("toolName" in result && result.toolName ? { tool: result.toolName } : {}),
       ...("stuckForMs" in result && result.stuckForMs !== undefined ? { stuck_for_ms: result.stuckForMs } : {}),
@@ -5885,6 +6337,294 @@ agentRouter.post("/:id/subagents/:taskId/interrupt", async (req, res) => {
   }
 });
 
+// ── Worker v1: an agent's Workers in its Workers panel (docs/contracts/worker-snapshot.md) ──
+
+const WORKER_V1_OFF_REFUSAL: RefusalInput = { code: "worker_v1_off", error: "Workers are not on for this server." };
+/** The Workers routes write "Computer" as the product names it (Sage); the older routes' shared line is left as it is. */
+const WORKER_COMPUTER_OFFLINE_REFUSAL = { code: "computer_offline", error: "This agent's Computer is offline." } satisfies RefusalInput;
+
+async function workerV1On(serverId: string): Promise<boolean> {
+  try {
+    return (await evaluateFeatureFlag({ key: WORKER_V1_FEATURE_FLAG_KEY, serverId })).enabled === true;
+  } catch {
+    return false;
+  }
+}
+
+/** A conversation a Worker holds, as a channel id the viewer's access is checked on: a task's conversation (or its board, before it has one), a thread, a channel. */
+async function workerObjectChannelId(serverId: string, agentId: string, object: string, objectKind: "task" | "thread"): Promise<string | null> {
+  return (await resolveWorkerConversation(serverId, agentId, object, objectKind))?.channelId ?? null;
+}
+
+/**
+ * A row with what the server works out by its own clock: the daemon's
+ * `lastEventAt` is shifted by the snapshot's clock offset (its receive time
+ * less its `reportedAt`), so a skewed Computer clock moves nothing.
+ */
+function withWorkerLiveness(row: WorkersSnapshotWireRow, snapshotReportedAt: string, receivedAt: string, nowMs: number): WorkersReadRow {
+  if (!row.lastEventAt || (row.doing !== "model" && row.doing !== "tool")) return row;
+  const offsetMs = Date.parse(receivedAt) - Date.parse(snapshotReportedAt);
+  const silentMs = Math.max(0, nowMs - (Date.parse(row.lastEventAt) + offsetMs));
+  if (!Number.isFinite(silentMs)) return row;
+  return row.doing === "model" ? { ...row, stalled: silentMs >= WORKER_QUIET_AFTER_MS } : { ...row, inToolForMs: silentMs };
+}
+
+/** The row's `waitingFrom`: the sender of the oldest waiting message its Worker (its launch) holds, when the daemon named one. */
+function withWaitingFrom(row: WorkersReadRow, waiting: WorkersSnapshot["waiting"]): WorkersReadRow {
+  if (!row.launchId || !waiting?.length) return row;
+  const oldest = waiting
+    .filter((entry) => entry.launchId === row.launchId && entry.holder === row.worker)
+    .sort((a, b) => Date.parse(a.sinceAt) - Date.parse(b.sinceAt))[0];
+  return oldest?.from ? { ...row, waitingFrom: oldest.from } : row;
+}
+
+/**
+ * Which of these channels the viewer reads (one batched read); a null channel
+ * (the agent could not view the conversation when its Worker started) is read
+ * by no one.
+ */
+async function viewerReadsChannels(req: Request, channelIds: ReadonlyArray<string | null>): Promise<boolean[]> {
+  const homes = channelIds.flatMap((channelId) => (channelId === null ? [] : [{ kind: "conversation" as const, channelId }]));
+  const visible = await canView({ type: "user", id: req.userId!, serverId: asServerId(req.serverId!) }, homes);
+  const visibleIds = new Set(homes.filter((_, index) => visible[index]).map((home) => home.channelId));
+  return channelIds.map((channelId) => channelId !== null && visibleIds.has(channelId));
+}
+
+/** The Workers panel's gate: the agent's activity-log readers, worker_v1 on; answered (404/403) and null otherwise. */
+async function workersPanelAgent(req: Request, res: Response): Promise<{ id: string; serverId: string; machineId: string | null } | null> {
+  const agentId = req.params.id;
+  const agent = typeof agentId === "string" ? await agentService.getAgent(agentId, true) : null;
+  if (!agent || agent.serverId !== req.serverId) {
+    refuse(res, 404, AGENT_NOT_FOUND_REFUSAL);
+    return null;
+  }
+  if (!await canInspectAgentPrivateSurfaces(req.serverId!, req.userId!, agent)) {
+    refuse(res, 403, VIEW_AGENT_ACTIVITY_FORBIDDEN_REFUSAL);
+    return null;
+  }
+  if (!await workerV1On(agent.serverId)) {
+    refuse(res, 404, WORKER_V1_OFF_REFUSAL);
+    return null;
+  }
+  return { id: agent.id, serverId: agent.serverId, machineId: agent.machineId ?? null };
+}
+
+/**
+ * `GET /api/agents/:id/workers`: the agent's rows from its Computer's last
+ * snapshot, for whoever may read its activity log; a row of a conversation
+ * the viewer cannot read is left out (as the Activity overview names only
+ * conversations its viewer reads). #22: a row that holds no full
+ * conversation is the parent's, shown to whoever passes this gate
+ * (workerHoldingsView.ts). Freshness is the server's: `ageMs` from
+ * its receive time, `stale` past 30 s.
+ */
+agentRouter.get("/:id/workers", async (req, res) => {
+  try {
+    const agent = await workersPanelAgent(req, res);
+    if (!agent) return;
+    // Live state: never from a cache between here and the viewer.
+    res.set("Cache-Control", "private, no-store");
+    const stored = agent.machineId ? await workersCacheService.read(agent.machineId) : null;
+    if (!stored) {
+      res.json({ status: "unknown" } satisfies WorkersReadResponse);
+      return;
+    }
+    const rows = stored.snapshot.workers.filter((row) => row.agentId === agent.id);
+    // Each conversation the rows name (#22: a row's holdings too), once each, one at a time (at most 10 rows
+    // per agent, the snapshot's cap), then one batched visibility read for the viewer: no per-row access check.
+    // Tenny (d8a7b2b0): what each row's launch has held by its events too, for its Worker's own words.
+    const held = await readLaunchesHeld(agent.id, rows.flatMap((row) => (row.launchId ? [row.launchId] : [])), Date.now());
+    const objects = [...workerRowsObjects(rows), ...workerRowsHeldObjects(rows, held)];
+    const channelIds: Array<string | null> = [];
+    for (const { object, objectKind } of objects) channelIds.push(await workerObjectChannelId(agent.serverId, agent.id, object, objectKind));
+    const readable = await viewerReadsChannels(req, channelIds);
+    const readObjects = new Set(objects.filter((_, index) => readable[index]).map(({ object }) => object));
+    const reads = (object: string) => readObjects.has(object);
+    const waiting = workerWaitingForViewer(stored.snapshot.waiting, reads);
+    const nowMs = Date.now();
+    const ageMs = Math.max(0, nowMs - Date.parse(stored.receivedAt));
+    res.json({
+      status: "known",
+      receivedAt: stored.receivedAt,
+      ageMs,
+      stale: ageMs > WORKERS_SNAPSHOT_STALE_MS,
+      // The nudge's digest (all the agent's rows, hidden ones too): the web skips a nudge for what it has.
+      digest: workersRowsDigest(rows),
+      // A stale snapshot says nothing about now: no stall or time in a tool is made up from it.
+      // A row only for a viewer of its first conversation (one with none: this gate's); its holdings only the ones they
+      // read (#22); its progress line only for a reader of all its launch has held (Tenny).
+      workers: workerRowsForViewer(rows, held, reads).map((row) => withWaitingFrom(ageMs > WORKERS_SNAPSHOT_STALE_MS ? row : withWorkerLiveness(row, stored.snapshot.reportedAt, stored.receivedAt, nowMs), waiting)),
+    } satisfies WorkersReadResponse);
+  } catch {
+    res.status(500).json({ error: "Failed to load the agent's Workers" });
+  }
+});
+
+/**
+ * `GET /api/agents/:id/workers/recent` (docs/contracts/worker-events.md): the
+ * agent's Workers of the last 7 days (server time), newest first, one row per
+ * launch, only those of conversations the viewer reads (a launch whose
+ * conversation the agent could not view when it started is no one's). The
+ * Workers panel's gate.
+ */
+agentRouter.get("/:id/workers/recent", async (req, res) => {
+  try {
+    const agent = await workersPanelAgent(req, res);
+    if (!agent) return;
+    res.set("Cache-Control", "private, no-store");
+    const nowMs = Date.now();
+    const launches = await listRecentWorkerLaunches(agent.id, nowMs);
+    // Tenny (d8a7b2b0): an ending note's line only for a reader of all its launch held: those launches' events and
+    // records, and each conversation without a stored channel resolved now, in the same batched check.
+    const noted = launches.filter((launch) => launch.noteFirstLine !== undefined).map((launch) => launch.launchId);
+    const held = await readLaunchesHeld(agent.id, noted, nowMs);
+    const records = new Map<string, WorkerHolding[] | null>();
+    for (const launchId of noted) records.set(launchId, (await readWorkerHoldingsRecord(agent.id, launchId).catch(() => null))?.holdings ?? null);
+    const unresolved = new Map<string, { object: string; objectKind: "task" | "thread" }>();
+    for (const launchId of noted) {
+      for (const each of heldUnion(held.get(launchId) ?? [], records.get(launchId) ?? [])) if (each.channelId === undefined) unresolved.set(each.object, each);
+    }
+    const objects = [...unresolved.values()];
+    const objectChannels: Array<string | null> = [];
+    for (const { object, objectKind } of objects) objectChannels.push(await workerObjectChannelId(agent.serverId, agent.id, object, objectKind));
+    const channelIds = [...new Set([...launches.map((launch) => launch.channelId), ...[...held.values()].flat().map((each) => each.channelId ?? null)].filter((id): id is string => id !== null))];
+    const readable = await viewerReadsChannels(req, [...channelIds, ...objectChannels]);
+    const readChannels = new Set(channelIds.filter((_, index) => readable[index]));
+    const readObjects = new Set(objects.filter((_, index) => readable[channelIds.length + index]).map(({ object }) => object));
+    res.json({
+      workers: recentForViewer(launches, held, records, (channelId) => readChannels.has(channelId), (object) => readObjects.has(object)),
+    } satisfies WorkersRecentResponse);
+  } catch {
+    res.status(500).json({ error: "Failed to load the agent's recent Workers" });
+  }
+});
+
+/**
+ * `GET /api/agents/:id/workers/:launchId/timeline`: one Worker's events by
+ * seq, only those of conversations the viewer reads (#22: a `delegated` /
+ * `undelegated` is of its own conversation, every other event of the
+ * launch's; of a launch started with none, the parent's, which this route's
+ * gate covers). 404 when there is no such launch or the viewer reads none of
+ * them (the same answer: nothing says which).
+ */
+agentRouter.get("/:id/workers/:launchId/timeline", async (req, res) => {
+  try {
+    const agent = await workersPanelAgent(req, res);
+    if (!agent) return;
+    const launchId = typeof req.params.launchId === "string" ? req.params.launchId : null;
+    // Every answer, a 404 for a malformed id too, is never kept by a cache between here and the viewer.
+    res.set("Cache-Control", "private, no-store");
+    const notFound = () => refuse(res, 404, { code: "worker_timeline_not_found", error: "Worker not found" });
+    if (!launchId || !/^worker-[A-Za-z0-9_-]{1,160}$/.test(launchId)) {
+      notFound();
+      return;
+    }
+    const timeline = await readWorkerTimeline(agent.id, launchId);
+    // #22: each event under its conversation's check (a delegated / undelegated its own, the rest the launch's).
+    const channels = timeline ? [...new Set(timeline.events.flatMap((event) => (event.channelId ? [event.channelId] : [])))] : [];
+    // A start that handed several (a handed_out's `conversations`), and what the launch's record holds with no stored
+    // channel: each resolved now and checked for the viewer (Tenny: the Worker's own words need all of them).
+    const record = timeline ? (await readWorkerHoldingsRecord(agent.id, launchId).catch(() => null))?.holdings ?? null : null;
+    const startObjects = timeline ? timelineHeldObjects(timeline.events, record) : [];
+    const startChannels: Array<string | null> = [];
+    for (const { object, objectKind } of startObjects) startChannels.push(await workerObjectChannelId(agent.serverId, agent.id, object, objectKind));
+    const readable = await viewerReadsChannels(req, [...channels, ...startChannels]);
+    const readStartObjects = new Set(startObjects.filter((_, index) => readable[channels.length + index]).map(({ object }) => object));
+    const events = timeline ? timelineForViewer(timeline.events, new Set(channels.filter((_, index) => readable[index])), (object) => readStartObjects.has(object), record) : null;
+    if (!events) {
+      notFound();
+      return;
+    }
+    res.json({ launchId, events } satisfies WorkerTimelineResponse);
+  } catch {
+    res.status(500).json({ error: "Failed to load the Worker's timeline" });
+  }
+});
+
+/**
+ * `POST /api/agents/:id/workers/:worker/stop`: a person's Stop of one Worker,
+ * with a sub-agent's Stop's authority (a personal assistant's owner only, else
+ * controlAgentRuntime). 409 with a reason when the Computer is offline, its
+ * snapshot is stale or it predates the Stop; idempotent (`not_found` for one
+ * that already ended). Every attempt past the checks is audited.
+ */
+agentRouter.post("/:id/workers/:worker/stop", async (req, res) => {
+  const agent = await agentService.getAgent(req.params.id).catch(() => null);
+  if (!agent || agent.serverId !== req.serverId) {
+    refuse(res, 404, AGENT_NOT_FOUND_REFUSAL);
+    return;
+  }
+  const worker = req.params.worker;
+  if (!worker || !WORKER_NAME_PATTERN.test(worker)) {
+    refuse(res, 400, { code: "worker_name_invalid", error: "Invalid Worker name" });
+    return;
+  }
+  const trace = (outcome: string) => addTraceEvent("agent.worker_stop", {
+    agent_id: agent.id,
+    server_id: agent.serverId,
+    user_id: req.userId!,
+    outcome,
+  });
+  const audit = (result: string) => recordIntegrationAuditEventBestEffort({
+    serverId: agent.serverId,
+    eventType: "agent.worker_stopped",
+    outcome: result === "stopped" || result === "not_found" ? "success" : "failure",
+    source: "web",
+    actor: { type: "human", id: req.userId! },
+    target: { type: "agent", id: agent.id },
+    metadata: { agentId: agent.id, machineId: agent.machineId ?? null, worker, result },
+  });
+  try {
+    if (agent.assistantOwnerUserId && agent.assistantOwnerUserId !== req.userId) {
+      trace("forbidden");
+      refuse(res, 403, ASSISTANT_OWNER_ONLY_ERROR);
+      return;
+    }
+    if (!await currentUserCanActOnAgent(req.serverId!, req.userId!, agent, "controlAgentRuntime")) {
+      trace("forbidden");
+      refuse(res, 403, CONTROL_AGENTS_FORBIDDEN_REFUSAL);
+      return;
+    }
+    if (!await workerV1On(agent.serverId)) {
+      trace("worker_v1_off");
+      refuse(res, 404, WORKER_V1_OFF_REFUSAL);
+      return;
+    }
+    const [person] = await getDb().select({ name: users.name }).from(users).where(eq(users.id, req.userId!)).limit(1);
+    const stoppedBy = person && WORKER_STOPPED_BY_PATTERN.test(person.name) ? person.name : null;
+    const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
+    const result = await agentOrchestrator.stopAgentWorker(agent.id, agent.machineId ?? null, worker, stoppedBy);
+    trace(result.outcome);
+    await audit(result.outcome);
+    if (result.outcome === "computer_offline") {
+      refuse(res, 409, WORKER_COMPUTER_OFFLINE_REFUSAL);
+      return;
+    }
+    if (result.outcome === "workers_snapshot_stale") {
+      refuse(res, 409, { code: "workers_snapshot_stale", error: "This agent's Computer hasn't reported its Workers for a while, so nothing was stopped. Check that the Computer is online, then try again." });
+      return;
+    }
+    if (result.outcome === "computer_upgrade_required") {
+      refuse(res, 409, { code: "computer_upgrade_required", error: "This agent's Computer needs an upgrade before a Worker can be stopped." });
+      return;
+    }
+    res.json(result);
+  } catch (error) {
+    if (error instanceof RouteFailureError && (error.subkind === "daemon_timeout" || error.subkind === "daemon_offline")) {
+      trace(error.subkind);
+      await audit(error.subkind === "daemon_timeout" ? "computer_timeout" : "computer_offline");
+      res.status(error.subkind === "daemon_timeout" ? 504 : 409).json({
+        error: error.subkind === "daemon_timeout" ? "This agent's Computer did not answer in time. Try again." : WORKER_COMPUTER_OFFLINE_REFUSAL.error,
+        code: error.subkind === "daemon_timeout" ? "computer_timeout" : "computer_offline",
+      });
+      return;
+    }
+    trace("error");
+    await audit("request_failed");
+    res.status(500).json({ error: "Failed to stop the Worker" });
+  }
+});
+
 // Reset/restart agent
 agentRouter.post("/:id/reset", async (req, res) => {
   try {
@@ -5903,7 +6643,7 @@ agentRouter.post("/:id/reset", async (req, res) => {
     const requiredCapability = mode === "full" ? "resetAgentWorkspace" : "controlAgentRuntime";
     if (!await currentUserCanActOnAgent(req.serverId!, req.userId!, agent, requiredCapability)) {
       refuse(res, 403, mode === "full"
-        ? { code: "insufficient_role", error: "The `resetAgentWorkspace` capability or human creator authority is required to reset agent workspaces" }
+        ? { code: "insufficient_role", error: "Only this agent's creator or a server owner or admin can reset its workspace." }
         : CONTROL_AGENTS_FORBIDDEN_REFUSAL);
       return;
     }
@@ -5921,14 +6661,23 @@ agentRouter.post("/:id/reset", async (req, res) => {
     // RFC 071 §5: a human reset (restart / session / full) is E3. It also
     // revokes the agent's earlier launches' runner keys once the Computer
     // reports the stopped launch gone, without holding up the start
-    // (revokeAgentRunnerCredentialsForReset).
+    // (revokeAgentRunnerCredentialsForReset); when it doesn't, the first use
+    // of a newer key does (#wg-rbac:#79, revokeAgentRunnerCredentialsOnFirstUse),
+    // bounded by the database clock read here, before the reset, and kept in
+    // the reset's Activity row (still written once the reset was accepted).
+    // A failed read: the orchestrator reads it again, and no first use counts.
+    const resetId = randomUUID();
+    const resetStartedAt = await readDatabaseNow().catch((err: unknown) => {
+      console.warn(`[Agents] Reading the database clock before the reset of ${req.params.id} failed:`, serializeErrorForLog(err));
+      return null;
+    });
+    await recordOperatorAction(req, agent, mode === "restart" ? "restart" : mode === "session" ? "reset_session" : "reset_full", { resetStartedAt }, resetId);
     void agentOrchestrator.resetAgent(req.params.id, mode, {
       terminalControl: "human_reset",
-      revokeRunnerCredentials: { actorUserId: req.userId! },
+      revokeRunnerCredentials: { actorUserId: req.userId!, resetId, ...(resetStartedAt ? { resetStartedAt } : {}) },
     }).catch((err: unknown) => {
       console.warn(`[Agents] Background reset failed for ${req.params.id}:`, serializeErrorForLog(err));
     });
-    await recordOperatorAction(req, agent, mode === "restart" ? "restart" : mode === "session" ? "reset_session" : "reset_full");
     res.status(202).json({ ok: true, status: "accepted" });
   } catch (err: any) {
     if (err instanceof KimiReasoningEffortUpgradeRequiredError) {
@@ -5958,7 +6707,7 @@ async function archiveAgentAsUser(req: Request, agentId: string, workspaceChoice
   // effect whose ordering is task #93's contract. Cache eviction happens after commit.
   // Hosted runtime: the agent's credentials are revoked inside this transaction, before the
   // provisioning worker can issue the provider DELETE (it only sees the tombstone after commit).
-  const { hostedDeletion, archive, assistantOwnerUserId } = await withFencedAgentAuthority(req.serverId!, req.userId!, agentId, "deleteAgents", async (tx, lockedRole) => {
+  const { hostedDeletion, archive, assistantOwnerUserId, releasedTaskIds } = await withFencedAgentAuthority(req.serverId!, req.userId!, agentId, "deleteAgents", async (tx, lockedRole) => {
     // The archive's and the hosted deletion's credential revocations are one operation.
     const audit = { actorRole: lockedRole, operationId: newAuditOperationId() };
     // Re-checked under the agent row lock taken by the fence.
@@ -5973,8 +6722,8 @@ async function archiveAgentAsUser(req: Request, agentId: string, workspaceChoice
     }
     // Before deleteAgent clears daemon_id: the archive remembers the Computer.
     const archive = await recordAgentArchive(tx, { agentId, userId: req.userId!, choice: workspaceChoice, audit });
-    await agentService.deleteAgent(agentId, { executor: tx });
-    return { hostedDeletion: await beginProvisionedAgentDeletion(tx, agentId, req.userId!, audit), archive, assistantOwnerUserId: managed?.assistantOwnerUserId ?? null };
+    const { releasedTaskIds } = await agentService.deleteAgent(agentId, { executor: tx });
+    return { hostedDeletion: await beginProvisionedAgentDeletion(tx, agentId, req.userId!, audit), archive, assistantOwnerUserId: managed?.assistantOwnerUserId ?? null, releasedTaskIds };
   });
   if (hostedDeletion) kickAgentRuntimeProvisionWorker();
   emitAgentArchiveUpdated(req.app.get("io"), archive, assistantOwnerUserId);
@@ -5988,13 +6737,16 @@ async function archiveAgentAsUser(req: Request, agentId: string, workspaceChoice
   // Notify all clients in this server (a personal assistant: only its owner's).
   const io = req.app.get("io");
   io?.to(agentEventRoom(req.serverId!, assistantOwnerUserId)).emit("agent:deleted", { agentId });
+  // The tasks it had claimed are unclaimed now: every list, page and card showing them. Not awaited: a
+  // long-lived agent's claims include every task it finished, one read each, and it never throws.
+  void broadcastTasksUpdated(io, releasedTaskIds);
   // Its held calls' cards now say they can no longer be decided (deleteAgent wrote them).
   await emitAgentApprovalCards(io, agentId).catch(() => {});
 }
 
 const DELETE_AGENTS_FORBIDDEN_REFUSAL: RefusalInput = {
   code: "insufficient_role",
-  error: "The `deleteAgents` capability or human creator authority is required to delete agents",
+  error: "Only this agent's creator or a server owner or admin can delete it.",
 };
 
 agentRouter.delete("/:id", async (req, res) => {
@@ -6015,7 +6767,7 @@ agentRouter.delete("/:id", async (req, res) => {
     }
     const requestedWorkspace = (req.body as { workspace?: unknown } | undefined)?.workspace ?? "keep";
     if (!(AGENT_ARCHIVE_WORKSPACE_CHOICES as readonly unknown[]).includes(requestedWorkspace)) {
-      refuse(res, 400, { code: "archive_workspace_choice_invalid", error: "workspace must be keep or delete" });
+      refuse(res, 400, { code: "archive_workspace_choice_invalid", error: "Choose whether to keep or delete this agent's workspace." });
       return;
     }
     const workspaceChoice = requestedWorkspace as AgentArchiveWorkspaceChoice;
@@ -6113,7 +6865,7 @@ agentRouter.post("/:id/archive/workspace", async (req, res) => {
     if (!agent) return;
     const action = (req.body as { action?: unknown } | undefined)?.action;
     if (action !== "delete") {
-      refuse(res, 400, { code: "archive_workspace_action_invalid", error: "action must be delete" });
+      refuse(res, 400, { code: "archive_workspace_action_invalid", error: "Raft couldn't read what to do with this workspace. Reload the page and try again." });
       return;
     }
     const archive = await withFencedArchivedAgentAuthority(req.serverId!, req.userId!, agent.id, (tx) =>
@@ -6132,18 +6884,38 @@ agentRouter.post("/:id/archive/workspace", async (req, res) => {
   }
 });
 
-/** The agent list's `blockedReason`: a revoked Computer first (it never connects, so no version applies). */
-function agentBlockedReason(machineId: string | null, accessRevoked: ReadonlySet<string>, versionHeld: ReadonlySet<string>): AgentBlockedReason | null {
+/**
+ * The agent list's `blockedReason`: a retired runtime first (it starts on no
+ * Computer), then a revoked Computer (it never connects, so no version applies).
+ */
+function agentBlockedReason(runtime: string, machineId: string | null, accessRevoked: ReadonlySet<string>, versionHeld: ReadonlySet<string>): AgentBlockedReason | null {
+  if (isRuntimeRetired(runtime)) return "runtime_retired";
   if (!machineId) return null;
   if (accessRevoked.has(machineId)) return "computer_access_revoked";
   return versionHeld.has(machineId) ? "computer_version_unsupported" : null;
+}
+
+/** A start for an agent on a retired runtime (`isRuntimeRetired`): its owner switches its runtime in its settings. */
+async function sendRuntimeRetired(res: Response, agent: { runtime: string; machineId: string | null }): Promise<void> {
+  const name = getRuntimeDisplayName(agent.runtime);
+  const replacement = isRuntimeRetired(agent.runtime) ? RETIRED_RUNTIME_REPLACEMENTS[agent.runtime] : null;
+  const machineRuntimes = isRuntimeRetired(agent.runtime) && agent.machineId
+    ? await machineService.getMachine(asMachineId(agent.machineId)).then((machine) => machine?.runtimes ?? null, () => null)
+    : null;
+  const updateFirst = isRuntimeRetired(agent.runtime) && retiredRuntimeNeedsComputerUpdate(agent.runtime, machineRuntimes);
+  refuse(res, 409, {
+    code: "runtime_retired",
+    error: updateFirst && replacement
+      ? `${name} is no longer supported, so this agent can't start. Its Computer is too old to run ${getRuntimeDisplayName(replacement)}: update the Computer first, then switch the runtime in the agent's settings; its workspace and MEMORY.md are kept and the conversation starts fresh. Messages sent to it wait unread until then.`
+      : `${name} is no longer supported, so this agent can't start. Switch its runtime in the agent's settings to keep using it; its workspace and MEMORY.md are kept and the conversation starts fresh. Messages sent to it wait unread until then.`,
+  });
 }
 
 /** Reconciler step 15 (B15): a start for an agent whose Computer's access was revoked (it stays bound to it). */
 function sendComputerAccessRevoked(res: Response): void {
   refuse(res, 409, {
     code: "computer_access_revoked",
-    error: "This agent's Computer lost its access to this server (its key was revoked) and cannot connect, so the agent cannot start. Move the agent to another computer. Attaching that machine again adds it as a new computer, which the agent then has to be moved to.",
+    error: "This agent's Computer lost its access to this server (its key was revoked) and cannot connect, so the agent cannot start. Move the agent to another computer, or have an owner or admin reattach the computer on that machine as the Computer's page shows; it comes back as the same computer with this agent, and whoever approves becomes its Attached by.",
   });
 }
 
@@ -6220,7 +6992,7 @@ async function sendArchivedWorkspace(
 
 const VIEW_AGENT_WORKSPACE_FORBIDDEN_REFUSAL: RefusalInput = {
   code: "insufficient_role",
-  error: "The `editAgents` capability or human creator authority is required to view agent workspace",
+  error: "Only this agent's creator or a server owner or admin can see its workspace.",
 };
 
 agentRouter.get("/:id/workspace-files", async (req, res) => {
@@ -6348,7 +7120,7 @@ agentRouter.get("/:id/workspace-files/read", async (req, res) => {
     }
     const filePath = req.query.path as string;
     if (!filePath) {
-      refuse(res, 400, { code: "workspace_file_path_required", error: "path query parameter is required" });
+      refuse(res, 400, { code: "workspace_file_path_required", error: "Choose a file in the workspace to open." });
       return;
     }
     if (agent.deletedAt) {
@@ -6547,11 +7319,11 @@ agentRouter.get("/:id/skills", async (req, res) => {
 
 const READ_AGENT_SCOPES_FORBIDDEN_REFUSAL: RefusalInput = {
   code: "insufficient_role",
-  error: "The `editAgents` capability or human creator authority is required to read agent scopes",
+  error: "Only this agent's creator or a server owner or admin can see what it is allowed to do.",
 };
 const UPDATE_AGENT_SCOPES_FORBIDDEN_REFUSAL: RefusalInput = {
   code: "insufficient_role",
-  error: "The `editAgents` capability or human creator authority is required to update agent scopes",
+  error: "Only this agent's creator or a server owner or admin can change what it is allowed to do.",
 };
 
 agentRouter.get("/:id/scopes", async (req, res) => {
@@ -6602,7 +7374,7 @@ agentRouter.put("/:id/scopes", async (req, res) => {
       return;
     }
     if (!Array.isArray(body.scopes)) {
-      refuse(res, 400, { code: "scopes_invalid", error: "scopes must be an array of scope literals" });
+      refuse(res, 400, { code: "scopes_invalid", error: "Raft couldn't read the list of what this agent may do." });
       return;
     }
     const set = await withFencedAgentAuthority(req.serverId!, req.userId!, req.params.id, "editAgents", (tx) =>
@@ -6700,7 +7472,7 @@ async function withFencedAgentAuthority<T>(
 
 const ISSUE_BOOTSTRAP_TOKENS_FORBIDDEN_REFUSAL: RefusalInput = {
   code: "insufficient_role",
-  error: "The `issueAgentCredentials` capability or human creator authority is required to issue agent bootstrap tokens",
+  error: "Only this agent's creator or a server owner or admin can issue a token to connect it.",
 };
 const BOOTSTRAP_AGENT_NOT_EXTERNAL_REFUSAL: RefusalInput = {
   code: "agent_not_external",
@@ -6774,13 +7546,13 @@ agentRouter.post("/:id/bootstrap-tokens", async (req, res) => {
     let ttlMs: number | undefined;
     if (body.ttlMs !== undefined) {
       if (typeof body.ttlMs !== "number" || !Number.isFinite(body.ttlMs) || body.ttlMs <= 0) {
-        refuse(res, 400, { code: "ttl_invalid", error: "ttlMs must be a positive number of milliseconds" });
+        refuse(res, 400, { code: "ttl_invalid", error: "A token's lifetime must be longer than zero. Choose how long it lasts and try again." });
         return;
       }
       // Cap at 24h to bound blast radius of accidental long-lived tokens.
       const MAX_TTL_MS = 24 * 60 * 60 * 1000;
       if (body.ttlMs > MAX_TTL_MS) {
-        refuse(res, 400, { code: "ttl_too_long", error: "ttlMs cannot exceed 24 hours" });
+        refuse(res, 400, { code: "ttl_too_long", error: "A token can last at most 24 hours. Choose a shorter lifetime." });
         return;
       }
       ttlMs = body.ttlMs;
@@ -6999,7 +7771,7 @@ myAssistantRouter.patch("/", async (req, res) => {
       return;
     }
     if (body.readsDms === undefined && body.sendAsOwner === undefined && body.ownerNotes === undefined) {
-      refuse(res, 400, { code: "invalid_request", error: "Send readsDms, sendAsOwner or ownerNotes." });
+      refuse(res, 400, { code: "invalid_request", error: "This request changes nothing about the assistant. Choose whether it reads your DMs or sends as you, or give it new notes." });
       return;
     }
     const ownerNotes = body.ownerNotes === undefined ? null : assistantService.normalizeAssistantOwnerNotes(body.ownerNotes);
@@ -7008,12 +7780,12 @@ myAssistantRouter.patch("/", async (req, res) => {
       return;
     }
     if (body.sendAsOwner !== undefined && typeof body.sendAsOwner !== "boolean") {
-      refuse(res, 400, { code: "invalid_send_as_owner", error: "sendAsOwner must be true or false." });
+      refuse(res, 400, { code: "invalid_send_as_owner", error: "Raft couldn't read whether the assistant may send as you. Reload the page and try again." });
       return;
     }
     const sendAsOwner = body.sendAsOwner as boolean | undefined;
     if (body.readsDms !== undefined && typeof body.readsDms !== "boolean") {
-      refuse(res, 400, { code: "invalid_reads_dms", error: "readsDms must be true or false." });
+      refuse(res, 400, { code: "invalid_reads_dms", error: "Raft couldn't read whether the assistant may read your DMs. Reload the page and try again." });
       return;
     }
     const readsDms = body.readsDms as boolean | undefined;
@@ -7068,13 +7840,18 @@ myAssistantRouter.delete("/delegated/:messageId", async (req, res) => {
   try {
     const messageId = String(req.params.messageId);
     if (!/^[0-9a-f-]{36}$/i.test(messageId)) {
+      setRequestTraceErrorCode(res, "message_not_found");
       // refusal-ok: byte-identical to retractDelegatedMessage's 404 (AssistantSendAsOwnerError, written below with a computed status), so a malformed id reads as a missing message or someone else's; they move together
       res.status(404).json({ error: "No message your assistant sent for you has this id.", code: "message_not_found" });
       return;
     }
-    res.json(await retractDelegatedMessage({ io: req.app.get("io"), serverId: req.serverId!, userId: req.userId!, messageId }));
+    const retracted = await retractDelegatedMessage({ io: req.app.get("io"), serverId: req.serverId!, userId: req.userId!, messageId });
+    // Worker observability: a person's retracted message is no longer waiting for an answer.
+    (req.app.get("agentOrchestrator") as AgentOrchestrator | undefined)?.endWorkerWaitsForDeletedMessage?.(retracted.messageId);
+    res.json(retracted);
   } catch (err) {
     if (err instanceof AssistantSendAsOwnerError) {
+      setRequestTraceErrorCode(res, err.code);
       res.status(err.status).json({ error: err.message, code: err.code });
       return;
     }

@@ -10,10 +10,9 @@ import {
   DropdownMenuItemLabel,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
-  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@botiverse/raft-ui";
-import { PanelTitleTrigger } from "@botiverse/raft-ui/wip";
+import { DropdownMenuPinnedFooter, PanelTitleTrigger } from "@botiverse/raft-ui/wip";
 import { artifactLinkId, parseArtifactId } from "@botiverse/raft-shared";
 import type { ArtifactId } from "@botiverse/raft-shared";
 
@@ -103,13 +102,12 @@ function RecentArtifactsMenu({ place, items, current }: { place: ArtifactConvers
         })}
       </DropdownMenuRadioGroup>
       {place.onShowAll ? (
-        <>
-          <DropdownMenuSeparator />
+        <DropdownMenuPinnedFooter>
           <DropdownMenuItem onClick={place.onShowAll} data-testid="artifact-recent-all">
             <Paperclip aria-hidden />
             <DropdownMenuItemLabel>{formatMessage({ id: "artifacts.viewer.recent.all" }, { conversation: place.name })}</DropdownMenuItemLabel>
           </DropdownMenuItem>
-        </>
+        </DropdownMenuPinnedFooter>
       ) : null}
     </DropdownMenuContent>
   );

@@ -884,6 +884,56 @@ test("baseline: the first idle reminds without naming a folder; none again befor
   });
 });
 
+test("#27: a reminder that is going out names the agent's ignore lines that are not applied; they never bring one on their own", async () => {
+  await withWorkspace(async ({ root, workspace }) => {
+    const fixture = runtimeFixture({ agentsDataDir: root, measurement: smallMemory });
+    fixture.runtime.applyConfig(config());
+    await writeFile(path.join(workspace, ".raftbackupignore"), "data/[ab]\nwork/x/*\n");
+    // Raft writes the user file and checks it: never named.
+    await writeFile(path.join(workspace, ".raftbackupignore.user"), "*\n");
+    await idleA(fixture);
+    assert.deepEqual(tiersAndTriggers(fixture), ["baseline:first"]);
+    assert.equal(lastSummary(fixture), `${CLEANER_BACKUP_IGNORE_REMINDER_GENERIC_SUMMARY} Not applied (see the manual): "data/[ab]".`);
+    assert.equal(reminderTraces(fixture)[0]!.not_applied_count, 1);
+    assert.equal(reminderTraces(fixture)[0]!.extras_shown, 1);
+
+    // Not a signal: hours of work with the line still there bring no reminder before 12 h.
+    for (let step = 0; step < 4; step += 1) await idleA(fixture, CLEANER_BACKUP_IGNORE_EARLY_MIN_SPACING_MS);
+    assert.equal(reminderTraces(fixture).length, 1);
+  });
+});
+
+test("#27: a named folder with same-prefix siblings gets one pattern line to cover them, which then counts as handling it", async () => {
+  await withWorkspace(async ({ root, workspace }) => {
+    const fixture = runtimeFixture({ agentsDataDir: root, measurement: smallMemory });
+    fixture.runtime.applyConfig(config());
+    fixture.runtime.noteMigrationReadiness("owner-a", readiness({ bytes: 600 }));
+    // Only wt-a has bytes to name; wt-b and wt-c are its siblings.
+    await makeFolders(workspace, { "wt-a": 9_000, "wt-b": 0, "wt-c": 0 });
+    await idleA(fixture);
+    assert.equal(lastSummary(fixture), "Over half the move size limit (60%). Largest folders that still move: wt-a/. wt-*/ matches 3 such folders.");
+    assert.equal(reminderTraces(fixture)[0]!.wildcard_suggested, true);
+
+    // The agent checked them and added the line: the folder it named no longer moves.
+    await writeFile(path.join(workspace, ".raftbackupignore"), "wt-*/\n");
+    await idleA(fixture, 60_000);
+    assert.deepEqual(reminderItems(fixture), [], "withdrawn: the named folder is now left out");
+  });
+});
+
+test("#27: no prefix wildcard when a same-prefix folder is marked kept, or the siblings are too few", async () => {
+  await withWorkspace(async ({ root, workspace }) => {
+    const fixture = runtimeFixture({ agentsDataDir: root, measurement: smallMemory });
+    fixture.runtime.applyConfig(config());
+    fixture.runtime.noteMigrationReadiness("owner-a", readiness({ bytes: 600 }));
+    await makeFolders(workspace, { "wt-a": 9_000, "wt-b": 0, "wt-c": 0, "wt-keep": 0 });
+    await writeFile(path.join(workspace, ".raftbackupignore"), "# keep: wt-keep\n");
+    await idleA(fixture);
+    assert.equal(lastSummary(fixture), "Over half the move size limit (60%). Largest folders that still move: wt-a/.");
+    assert.equal(reminderTraces(fixture)[0]!.wildcard_suggested, false);
+  });
+});
+
 test("early: a new top-level folder brings no reminder; a new signal does, at least 2h apart, and the same signal never repeats", async () => {
   await withWorkspace(async ({ root, workspace }) => {
     const fixture = runtimeFixture({ agentsDataDir: root, measurement: smallMemory });
@@ -1301,7 +1351,8 @@ test("the Server's largest paths of a new size failure are named without measuri
   await fixture.runtime.waitForIdle();
   assert.equal(lastSummary(fixture), "The last move failed: too large. Largest: datasets. Then run raft migration retry to retry the move once.");
   assert.equal(reminderTraces(fixture)[0]!.names_source, "top_paths");
-  assert.equal(reminderTraces(fixture)[0]!.scan_outcome, "not_scanned");
+  // The root is read (one bounded readdir, for a prefix wildcard among the names' siblings), never measured.
+  assert.equal(reminderTraces(fixture)[0]!.scan_outcome, "established");
   assert.equal(measurements, 0);
 
   // The same failure is not new 12h later, and the workspace is still over the limit.

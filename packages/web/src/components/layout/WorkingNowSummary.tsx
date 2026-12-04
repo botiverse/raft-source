@@ -13,6 +13,7 @@ import { useAppNavigate } from "../../hooks/useAppNavigate";
 import AvatarSlot from "../ui/AvatarSlot";
 import AgentActivitySubscription from "../agent/AgentActivitySubscription";
 import { FaceStack } from "./FaceStack";
+import { useWorkingNowItems } from "./useWorkingNowItems";
 import { faceStackTriggerClass } from "./faceStackTrigger";
 
 const MAX_FACES = 3;
@@ -31,8 +32,9 @@ export function useClearLiveAgentActivityOnServerChange(serverId: string | undef
  * faces and a count. It opens "Working now": one row per working agent, what
  * it is doing, and a way to its profile. Nothing blinks.
  *
- * An agent is listed while the live-activity store has it thinking or working;
- * the "Live agent activity" appearance setting hides the summary. With nobody
+ * An agent is listed while the live-activity store has it thinking or working,
+ * or while it is busy only through its Workers (useWorkingNowItems); the
+ * "Live agent activity" appearance setting hides the summary. With nobody
  * working it takes no space.
  */
 export function WorkingNowSummary({
@@ -46,10 +48,12 @@ export function WorkingNowSummary({
   onFrame?: boolean;
   className?: string;
 }) {
-  const items = useLiveAgentActivityStore((state) => state.items);
+  const liveItems = useLiveAgentActivityStore((state) => state.items);
+  // With the agents busy only through their Workers (Kirby); not the channel line's.
+  const items = useWorkingNowItems(liveItems);
   const visible = useAppearanceStore((state) => state.showLiveAgentActivityBar);
   const { formatMessage } = useIntl();
-  usePruneExpiredLiveActivity(items);
+  usePruneExpiredLiveActivity(liveItems);
 
   if (!visible || items.length === 0) {
     return null;
@@ -146,12 +150,12 @@ function WorkingNowList({ items, typingAgentIds, onNavigate }: {
     nav.toAgent(agentId);
   }, [nav, onNavigate]);
   return (
-    <div className="flex flex-col">
-      <div className="flex min-h-11 items-center border-b border-line-seam px-4 text-headline">
+    <div className="flex min-h-0 flex-col">
+      <div className="flex min-h-11 shrink-0 items-center border-b border-line-seam px-4 text-headline">
         {formatMessage({ id: "layout.workingNow.title" })}
       </div>
       {/* Every row is a button that takes focus, so the area is no tab stop. */}
-      <ScrollArea tabIndex={-1} className="max-h-[min(60vh,420px)]">
+      <ScrollArea tabIndex={-1} className="max-h-[min(60vh,420px)] min-h-0">
       <ul className="flex flex-col py-1.5">
         {items.map((item) => {
           const text = typingAgentIds?.has(item.agentId)

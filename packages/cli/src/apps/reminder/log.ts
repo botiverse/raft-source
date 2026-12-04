@@ -71,11 +71,11 @@ export const reminderLogCommand = defineCommand(
       if (!reminderId) throw cliError("INVALID_ARG", "--id is required");
       const res = await createAgentApiSurfaceClient(client).reminders.log({ reminderId });
       if (!res.ok || !res.data?.events) {
-        const code = res.status >= 500 ? "SERVER_5XX" : "LOG_FAILED";
+        const code = res.status >= 500 ? "SERVER_5XX" : undefined;
         throw cliError(code, res.error ?? `HTTP ${res.status}`);
       }
       if (!res.data.events[0]?.reminderId) {
-        throw cliError("LOG_FAILED", "Reminder log returned no source events");
+        throw cliError(undefined, "Reminder log returned no source events");
       }
       writeText(ctx.io, adoptCliReplyText(formatReminderLog(res.data.events) + "\n"));
   },

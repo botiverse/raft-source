@@ -20,7 +20,11 @@ import {
   CLEANER_DISK_NOTIFICATION_CLASS,
 } from "@botiverse/raft-shared/src/apps/cleaner/configProtocol";
 import type { AgentAppInboxStore } from "../../agentAppInbox";
-import { AGENT_MIGRATION_BACKUP_IGNORE_FILE } from "../../agentMigrationExport";
+import {
+  AGENT_MIGRATION_BACKUP_IGNORE_FILE,
+  readAgentMigrationAgentIgnoreLinesNotApplied,
+  type AgentMigrationIgnoreLineNotApplied,
+} from "../../agentMigrationExport";
 import { readVolumeCapacity } from "../../volumeCapacity";
 import {
   CLEANER_BACKUP_IGNORE_BASELINE_INTERVAL_MS,
@@ -47,6 +51,9 @@ import {
   largestDirectoryNames,
   namedFoldersStillMove,
   newReminderSignals,
+  notAppliedLinesTexts,
+  prefixWildcardSuggestion,
+  prefixWildcardText,
   normalizeMigrationReadiness,
   parsePersistedReminderState,
   readinessBand,
@@ -170,6 +177,8 @@ export interface CleanerRuntimeOptions {
     shouldStop: () => boolean;
   }) => Promise<CleanerDirectorySize[]>;
   statIgnoreFile?: (absolutePath: string) => Promise<CleanerIgnoreFileStamp>;
+  /** The agent's own ignore-file lines a migration does not apply, named by a reminder that is going out anyway. */
+  readIgnoreLinesNotApplied?: (absolutePath: string) => Promise<AgentMigrationIgnoreLineNotApplied[]>;
   /** Bounded measurement of Raft's own files, traced with a low-disk decision. */
   measureRaftDiskFootprint?: () => Promise<Readonly<Record<string, unknown>>>;
   /**
@@ -188,7 +197,7 @@ export interface CleanerRuntimeOptions {
   /** Whether another delivery is queued for the agent; undefined where the host cannot tell. */
   deliveryPending?: (ownerAgentId: string) => boolean | undefined;
   /**
-   * The agent's provider quota (production: AgentProcessManager.providerQuota,
+   * The agent's provider quota (production: ProviderLimitLedgerService.quotaFor,
    * from Claude's rate_limit_event); undefined means no reading.
    */
   providerQuota?: (ownerAgentId: string) => CleanerProviderQuota | undefined;
@@ -267,6 +276,8 @@ type CleanerReminderWithdrawalRule = "named_folders_handled" | "ignore_file_chan
 interface CleanerReminderNaming {
   source: CleanerReminderNamesSource["kind"];
   names: { prefix: string; items: readonly string[] } | null;
+  /** What rides along after the names, each as alternatives (backupIgnoreReminderSummary). */
+  extras: readonly (readonly string[])[];
   traceAttrs: Readonly<Record<string, unknown>>;
 }
 
@@ -277,6 +288,7 @@ interface CleanerReminderDecision {
   reasons: string[];
   namesSource: CleanerReminderNamesSource["kind"];
   names: { prefix: string; items: readonly string[] } | null;
+  extras: readonly (readonly string[])[];
   /** Ends the summary: the retry hint of a new size failure (sizeFailureRetryHint). */
   trailer: string | null;
   presented: boolean;
@@ -350,6 +362,7 @@ export class SystemCleanerRuntime {
   private readonly workspaceScanMaxEntries: number;
   private readonly measureWorkspaceDirectories: NonNullable<CleanerRuntimeOptions["measureWorkspaceDirectories"]>;
   private readonly statIgnoreFile: NonNullable<CleanerRuntimeOptions["statIgnoreFile"]>;
+  private readonly readIgnoreLinesNotApplied: NonNullable<CleanerRuntimeOptions["readIgnoreLinesNotApplied"]>;
 
   constructor(options: CleanerRuntimeOptions) {
     assertCleanerSchemaBounds(CLEANER_SCHEMA_BOUNDS);
@@ -370,6 +383,7 @@ export class SystemCleanerRuntime {
     );
     this.measureWorkspaceDirectories = options.measureWorkspaceDirectories ?? defaultMeasureWorkspaceDirectories;
     this.statIgnoreFile = options.statIgnoreFile ?? defaultStatIgnoreFile;
+    this.readIgnoreLinesNotApplied = options.readIgnoreLinesNotApplied ?? readAgentMigrationAgentIgnoreLinesNotApplied;
     this.beforeIdlePresent = options.beforeIdlePresent;
     this.deliveryPending = options.deliveryPending;
     this.providerQuota = options.providerQuota;
@@ -848,7 +862,33 @@ export class SystemCleanerRuntime {
     source: CleanerReminderNamesSource,
     scan: CleanerWorkspaceScan | null,
   ): Promise<CleanerReminderNaming> {
-    const candidates = scan ?? (source.kind === "largest" ? await this.scanWorkspace(workspace) : null);
+    // Named folders may get a prefix wildcard, which needs their siblings:
+    // the Server's paths are top-level too, so the root is read for them as well.
+    const candidates = scan ?? (source.kind !== "none" ? await this.scanWorkspace(workspace) : null);
+    const naming = await this.reminderFolderNames(workspace, source, candidates);
+    const extras: string[][] = [];
+    const traceAttrs: Record<string, unknown> = { ...naming.traceAttrs };
+    const suggestion = naming.names && candidates?.kind === "established"
+      ? prefixWildcardSuggestion(naming.names.items, candidates.directoryNames, candidates.keptDirectoryNames)
+      : null;
+    traceAttrs.wildcard_suggested = suggestion !== null;
+    if (suggestion) extras.push([prefixWildcardText(suggestion)]);
+    const notApplied = await this.measureWithTimeout<{ kind: "measured"; lines: AgentMigrationIgnoreLineNotApplied[] }>(
+      async () => ({ kind: "measured", lines: await this.readIgnoreLinesNotApplied(workspace) }),
+      CLEANER_WORKSPACE_SCAN_TIMEOUT_MS,
+    );
+    const notAppliedLines = notApplied.kind === "measured" ? notApplied.lines.map((entry) => entry.line) : [];
+    traceAttrs.not_applied_count = notAppliedLines.length;
+    if (notAppliedLines.length > 0) extras.push(notAppliedLinesTexts(notAppliedLines));
+    return { ...naming, extras, traceAttrs };
+  }
+
+  /** The names of reminderNames, from the scan `candidates` (null: not read). */
+  private async reminderFolderNames(
+    workspace: string,
+    source: CleanerReminderNamesSource,
+    candidates: CleanerWorkspaceScan | null,
+  ): Promise<Omit<CleanerReminderNaming, "extras">> {
     const traceAttrs: Record<string, unknown> = {
       names_source: source.kind,
       scan_outcome: candidates === null ? "not_scanned" : candidates.kind === "established" ? "established" : candidates.reason,
@@ -1020,6 +1060,7 @@ export class SystemCleanerRuntime {
       reasons: input.signals.map((signal) => signal.reason),
       namesSource: input.naming.source,
       names: input.naming.names,
+      extras: input.naming.extras,
       trailer,
       presented: false,
       traceAttrs: {
@@ -1070,7 +1111,7 @@ export class SystemCleanerRuntime {
     const reasons = tip?.disk && !decision.reasons.some((reason) => reason.startsWith("Disk is low"))
       ? [diskReason(tip.disk.availableBytes), ...decision.reasons]
       : decision.reasons;
-    const { summary, namedCount } = backupIgnoreReminderSummary(reasons, decision.names, decision.trailer);
+    const { summary, namedCount, extrasShown } = backupIgnoreReminderSummary(reasons, decision.names, decision.trailer, decision.extras);
     const minted = this.getInbox(ownerAgentId).mint({
       appId: CLEANER_APP_ID,
       notificationClass: CLEANER_DISK_NOTIFICATION_CLASS,
@@ -1101,6 +1142,7 @@ export class SystemCleanerRuntime {
       notificationClass: CLEANER_DISK_NOTIFICATION_CLASS,
       ...decision.traceAttrs,
       named_count: namedCount,
+      extras_shown: extrasShown,
       merged_with_tip: tip !== null,
     });
     return minted.item;

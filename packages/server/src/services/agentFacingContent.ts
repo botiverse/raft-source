@@ -20,6 +20,7 @@
 // - A message an external system mirrored in (`external_message`) was rendered
 //   when it was queued and is passed through unchanged.
 import { withInboxItemTargets } from "./inboxItemsLaunch";
+import { withRelatedTargets } from "./agentInboxItems";
 import { renderThirdPartyInertText, type AgentMessage } from "@botiverse/raft-shared";
 import { and, eq, inArray, isNotNull, isNull } from "drizzle-orm";
 import { getDb, type DatabaseExecutor } from "../db/index";
@@ -121,6 +122,7 @@ export async function renderPushedMessages<M extends HandedMessage>(
   }
   let next = 0;
   const rendered = messages.map((message) => (isAppEvent(message) ? { ...message, content: contents[next++]! } : message));
-  // RFC 081: each app event that is an inbox item says which (`third_party_event.inbox_item_target`).
-  return withInboxItemTargets(rendered, agentId, serverId, executor);
+  // RFC 081: each app event that is an inbox item says which (`third_party_event.inbox_item_target`),
+  // and the conversation it is about where it kept one (`related_target`: a Worker holding it gets it).
+  return withRelatedTargets(await withInboxItemTargets(rendered, agentId, serverId, executor), agentId, serverId);
 }

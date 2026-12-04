@@ -1,4 +1,4 @@
-import { parseActionCardSpec, stripActionCardSpec } from "@botiverse/raft-shared";
+import { parseActionCardSpec, stripActionCardSpec } from "@botiverse/raft-shared/src/actionCardSpec";
 import type { ActionCardRenderedCard, ActionCardSpecCapability } from "@botiverse/raft-shared";
 import { isElectronDesktopShell } from "../../utils/desktopShell";
 import { withOneReload } from "./actionCardTreeParts";

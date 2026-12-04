@@ -13,6 +13,7 @@ import {
   inboxReadEntriesWithTarget,
   inboxReadExpiredRefusal,
   RAFT_HINTS,
+  refusalSentence,
 } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import type { ApiResponse } from "../../client";
@@ -21,8 +22,10 @@ import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
 import { CliError } from "../../core/errors";
 import { writeText, NL } from "../../core/renderer";
+import { channelCardForRead } from "../../ax/channelCard";
+import { countRendered } from "../../ax/renderCounts";
 import { apiFailureError, rateLimitedResponseError } from "../_apiFailure";
-import { formatTarget } from "../message/_format";
+import { formatChannelCard, formatTarget } from "../message/_format";
 import { recordConsumedExactSeqs } from "../message/_consumedSeqState";
 import { elideSeenSenders } from "../message/_senderElision";
 import { formatInboxRead, type InboxReadEntry } from "./_format";
@@ -78,10 +81,12 @@ function readWithoutInboxItems(target: string): string {
 function mapReadFailure(res: ApiResponse<unknown>, target: string): CliError {
   const rateLimited = rateLimitedResponseError(res, formatHint(RAFT_HINTS.inboxRead({ target })));
   if (rateLimited) return rateLimited;
+  // The code picks only the step (this item's own read command), never the
+  // words: the sentence is the Server's (an older Server's answer had none).
   if (res.status === 404 && res.errorCode === "INBOX_ITEMS_DISABLED") {
     return new CliError({
       code: "INBOX_ITEMS_DISABLED",
-      message: "Inbox items are not on for this server.",
+      message: refusalSentence(res.errorBody) ?? "Inbox items are not on for this server.",
       suggestedNextAction: readWithoutInboxItems(target),
     });
   }
@@ -129,7 +134,7 @@ export const inboxReadCommand = defineCommand(
       { flags: "--cursor <cursor>", description: "Reminders only: the cursor from the Next: line" },
     ],
     helpAfter:
-      "\nEach run prints at most one page (20 entries, about 8,000 characters). When more is left, the first line says how many; run the same command again for the rest.\n" +
+      "\nEach run prints at most one page (20 entries, about 8 KB). When more is left, the first line says how many; run the same command again for the rest.\n" +
       "A reminder is shown but stays until you ack it (raft reminder ack).\n" +
       "To re-read something already read, use raft message read --target <target>.\n" +
       "\nWhat this prints counts as seen by you, so a later send is not held for it.\n" +
@@ -157,17 +162,33 @@ export const inboxReadCommand = defineCommand(
     const entries = inboxReadEntriesWithTarget(res.data, res.data.entries as InboxReadEntry[]);
     // Sender descriptions already shown in this context print as `@name` only.
     const senders = elideSeenSenders(entries, agentContext.agentId);
+    // As on `raft message read`: a conversation's channel card (a thread's is
+    // its parent channel's) goes first the first time this context sees it.
+    const channelCard = channelCardForRead(res.data.kind === "conversation" ? res.data.channel_card : undefined, agentContext.agentId);
+    if (channelCard.card) {
+      const text = formatChannelCard(channelCard.card.card, channelCard.card.changed);
+      writeText(ctx.io, text);
+      countRendered(agentContext.agentId, "channel_card", text);
+    }
     writeText(ctx.io, formatInboxRead({ response: res.data, entries: senders.messages }), NL);
     await senders.settle(ctx.io);
+    await channelCard.settle(ctx.io);
     // What the page printed counts as seen, so a later send is not held for
     // it. A page is not a contiguous history window (a reminder's revisions,
     // an app item's events), so only the exact seqs are recorded, as
     // `raft message check` does.
+    // A conversation page is also recorded under the target as typed, which
+    // may be spelled unlike the page's (case, `~human`, a thread's full id):
+    // a send typed the same way then finds it.
     const consumed: Record<string, number[]> = {};
     for (const entry of entries) {
+      // A body the page cut to fit was not seen: the Server left it unread too.
+      if ((entry as { body_cut?: unknown }).body_cut === true) continue;
       const seq = positiveSeq(entry);
       if (seq === undefined) continue;
-      (consumed[formatTarget(entry)] ??= []).push(seq);
+      const pageTarget = formatTarget(entry);
+      (consumed[pageTarget] ??= []).push(seq);
+      if (res.data.kind === "conversation" && target !== pageTarget) (consumed[target] ??= []).push(seq);
     }
     recordConsumedExactSeqs(agentContext.agentId, consumed);
   },

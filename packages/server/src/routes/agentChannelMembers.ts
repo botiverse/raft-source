@@ -6,12 +6,14 @@ import type { Server as SocketServer } from "socket.io";
 import * as agentService from "../services/agentService";
 import * as channelService from "../services/channelService";
 import * as messageService from "../services/messageService";
+import { deliverRemovedAgentNotice } from "../services/removedAgentNotice";
 import * as serverService from "../services/serverService";
 import { getActorServerRoleInServer } from "../lib/actorPermissions";
 import { actorHasChannelCapability, resolveChannelActorContext, channelActorHasCapability, withLockedChannelActorCapability } from "../lib/channelActorPermissions";
 import { addTraceEvent, errorClassOf } from "../tracing/semanticTrace";
 import type { AgentOrchestrator } from "../services/agentOrchestrator";
 import { AGENT_CHANNEL_ID_NOT_FOUND_REFUSAL, AGENT_NO_LONGER_EXISTS_REFUSAL, agentRefusalBody, agentServerRoleRequiredBody, asSentence, type AgentRouteResult } from "../lib/agentServerRoleRequired";
+import { stillInChannelBody } from "../services/jointEntrySideRemovalText";
 
 export interface AgentChannelMemberActor {
   id: string;
@@ -186,7 +188,7 @@ async function broadcastMembershipSystemMessage(
   const broadcast = persistedMessage || channel.type === "joint"
     ? messageService.broadcastSystemMessageToLocalSurfaces
     : messageService.broadcastSystemMessage;
-  await broadcast(
+  return broadcast(
     io,
     agentOrchestrator,
     channel.id,
@@ -203,6 +205,9 @@ async function broadcastMembershipSystemMessage(
       // The agent that added/removed the member should not see its own action
       // as unread.
       targetAgentIds,
+      // The added agent still gets a history-only notice, as a mention. A
+      // removed one gets it after its removal (deliverRemovedAgentHistoryOnlyNotice).
+      ...(target.type === "agent" && action === "added" && { historyOnlySubjects: [{ type: "agent" as const, id: target.id, name: target.name }] }),
       persistedMessage,
     },
   );
@@ -314,7 +319,7 @@ export async function addChannelMemberForAgent(input: {
       reason: "capability_required",
       status_code: 403,
     });
-    return { ok: false, status: 403, refusal: await agentServerRoleRequiredBody({ serverId, agentId: actor.id, capabilities: ["addChannelMembers"], action: "add channel members" }) };
+    return { ok: false, status: 403, refusal: await agentServerRoleRequiredBody({ serverId, agentId: actor.id, capabilities: ["addChannelMembers"], action: "add members to this channel" }) };
   }
 
   const payload = typeof body === "object" && body !== null ? body as Record<string, unknown> : {};
@@ -361,6 +366,8 @@ export async function addChannelMemberForAgent(input: {
         await broadcastMembershipSystemMessage(io, agentOrchestrator, channel, target, "added", actor);
       }
     } else {
+      // Read before the transaction (never inside it).
+      const historyOnlyEnabled = await messageService.systemNoticeHistoryOnlyEnabled(channel.id);
       const persisted = await withLockedChannelActorCapability({
         serverId,
         channelId: channel.id,
@@ -374,6 +381,7 @@ export async function addChannelMemberForAgent(input: {
         userName: target.name,
         causalActor: { type: "agent", id: actor.id },
         executor: tx,
+        historyOnlyEnabled,
       }));
       alreadyMember = !persisted.added;
       if (persisted.added) {
@@ -437,7 +445,7 @@ export async function addChannelMemberForAgent(input: {
         reason: "capability_required_under_lock",
         status_code: 403,
       });
-      return { ok: false, status: 403, refusal: await agentServerRoleRequiredBody({ serverId, agentId: actor.id, capabilities: ["addChannelMembers"], action: "add channel members" }) };
+      return { ok: false, status: 403, refusal: await agentServerRoleRequiredBody({ serverId, agentId: actor.id, capabilities: ["addChannelMembers"], action: "add members to this channel" }) };
     }
     addTraceEvent("agent_channel_member_add.request.failed", {
       reason: "unexpected_error",
@@ -555,7 +563,7 @@ export async function removeChannelMemberForAgent(input: {
       reason: "capability_required",
       status_code: 403,
     });
-    return { ok: false, status: 403, refusal: await agentServerRoleRequiredBody({ serverId, agentId: actor.id, capabilities: ["removeChannelMembers"], action: "remove channel members", ...(channel.type === "joint" ? { jointChannel: channel.name } : { channelAdminIn: channel.name }) }) };
+    return { ok: false, status: 403, refusal: await agentServerRoleRequiredBody({ serverId, agentId: actor.id, capabilities: ["removeChannelMembers"], action: "remove members from this channel", ...(channel.type === "joint" ? { jointChannel: channel.name } : { channelAdminIn: channel.name }) }) };
   }
   if (channel.archivedAt) {
     addTraceEvent("agent_channel_member_remove.request.failed", {
@@ -596,15 +604,26 @@ export async function removeChannelMemberForAgent(input: {
         memberTargetType: "agent",
       }, (tx, context) => channelService.removeAgent(channel.id, target.id, tx, context, lastMember)));
       if (!removal) return lastMemberRefused(channel, target);
-      if (wasMember && targetChannel && !removal.channelDeleted) {
-        await broadcastMembershipSystemMessage(io, agentOrchestrator, targetChannel, target, "removed", actor);
-      }
+      const removalNotice = wasMember && targetChannel && !removal.channelDeleted
+        ? await broadcastMembershipSystemMessage(io, agentOrchestrator, targetChannel, target, "removed", actor)
+        : undefined;
+      // Worker observability: people there no longer wait on this agent (any channel).
+      if (wasMember && targetChannel) agentOrchestrator?.endWorkerWaitsBestEffort?.([target.id], { how: "agent_left", channelIds: [targetChannel.id] });
       if (wasMember && targetChannel && channel.type !== "channel") {
         await agentOrchestrator?.purgeAgentInboxForChannelTree(
           target.id,
           targetChannel.id,
           "channel_membership_removed",
         );
+      }
+      if (removalNotice && targetChannel && agentOrchestrator) {
+        // Posted after the removal on this route: the removed agent's own
+        // history-only notice reaches it here (flag off: no-op, as before).
+        await deliverRemovedAgentNotice(agentOrchestrator, {
+          agentId: target.id,
+          channel: targetChannel,
+          notice: removalNotice,
+        });
       }
     } else {
       removal = await removeUnlessLastMember(() => withLockedChannelActorCapability({
@@ -639,6 +658,8 @@ export async function removeChannelMemberForAgent(input: {
         member: { type: target.type, id: target.id, name: target.name },
         ...(wasMember ? { attention: buildChannelMemberRemovalAttention(channel, target) } : {}),
         ...(removal.channelDeleted ? { channelDeleted: true } : {}),
+        // #wg-rbac:#133: only this server's side of their membership ended.
+        ...stillInChannelBody(target.name, removal.stillInChannelThrough),
       },
     };
   } catch (err) {
@@ -648,7 +669,7 @@ export async function removeChannelMemberForAgent(input: {
         reason: "capability_required_under_lock",
         status_code: 403,
       });
-      return { ok: false, status: 403, refusal: await agentServerRoleRequiredBody({ serverId, agentId: actor.id, capabilities: ["removeChannelMembers"], action: "remove channel members", ...(channel.type === "joint" ? { jointChannel: channel.name } : { channelAdminIn: channel.name }) }) };
+      return { ok: false, status: 403, refusal: await agentServerRoleRequiredBody({ serverId, agentId: actor.id, capabilities: ["removeChannelMembers"], action: "remove members from this channel", ...(channel.type === "joint" ? { jointChannel: channel.name } : { channelAdminIn: channel.name }) }) };
     }
     if (msg.includes("Cannot remove")) {
       addTraceEvent("agent_channel_member_remove.request.failed", {

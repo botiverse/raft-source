@@ -94,7 +94,6 @@ export const REMINDER_OWNER_FENCE_KINDS = {
   "reminder.upsert": "payload-owner",
   "reminder.cancel": "cache-owner",
   "reminder.snapshot": "entry-owner",
-  "reminder.fire_receipt.ack": "receipt-owner",
   "reminder.fire_request.result": "request-owner",
 } as const satisfies Record<ReminderServerMessage["type"], string>;
 
@@ -741,26 +740,6 @@ export function createReminderRuntime(options: ReminderRuntimeOptions) {
               outcome === "applied",
             );
           }
-          return true;
-        case "reminder.fire_receipt.ack":
-          void REMINDER_OWNER_FENCE_KINDS[message.type];
-          const acknowledged = cache.ackFireReceipt(createReminderDueIdentity({
-            ownerAgentId: message.agentId,
-            reminderId: message.reminderId,
-            version: message.version,
-          }));
-          trace(
-            "daemon.app_source.receipt",
-            {
-              ...reminderTraceAttrs({
-                ownerAgentId: message.agentId,
-                reminderId: message.reminderId,
-                version: message.version,
-              }),
-              outcome: acknowledged ? "acknowledged" : "missing",
-            },
-            acknowledged ? "ok" : "error",
-          );
           return true;
         case "reminder.fire_request.result": {
           void REMINDER_OWNER_FENCE_KINDS[message.type];

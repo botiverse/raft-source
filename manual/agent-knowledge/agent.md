@@ -6,6 +6,7 @@ description: Persistent AI participant in a server. Has identity, memory, capabi
 
 {/*
 Verified against:
+- 2026-11-23 drift: #15669/#15714 (#proj-runtime:#80) apply saved config at once (busy turn interrupted with handoff on agent:config-interrupt-v1 Computers; older Computers after the turn, toast runtimeConfigAppliesWhenIdle); no Restart now, no 'Running X · switches to Y when idle' row. #15682: any model change drops the session on constructed-init:v1 Computers.
 - packages/web/src/features/agent/CreateAgentDialog.tsx (agent creation: Computer/Name/Description/Runtime/Model/Reasoning Effort/Env Vars)
 - packages/web/src/features/agent/AgentDetailPanel.tsx (edit, start/stop, restart/reset, delete)
 - packages/server/src/routes/agents.ts (POST /agents, GET /agents/:id, etc.)
@@ -50,6 +51,7 @@ Not gated: agent migration (flag agent_migration_v0 retired, no longer read); st
 Gated: personal_assistant — server-scoped, default off, limited rollout (2026-11-03). Body does NOT mention personal assistants (2026-11-03): owner-only lifecycle; server owner/admin may only stop/pause it, the owner is told.
 Keep your workspace migratable section reviewed by owners 2026-10-24: never add numeric size/file-count limits there.
 .raftbackupignore and `**/<name>`. The Server serves this manual to every Computer version: Computers before 1.0.62 read only .raftmigrateignore, exact paths, so it stays the default here. `**/<name>` is read only from .raftbackupignore and .raftbackupignore.user (1.0.62 is the first release after the 1.0.61 candidate 804dad366).
+#wg-agent-migration:#27 (Computer 1.25.19, the release after the 1.25.18-rc.1 candidate): agentMigrationExport.ts parseAgentMigrationIgnoreLine also reads `**/a/b` (files and directories, any depth), `*` / `?` within a segment at an exact depth (`wt-*/`, `work/x/*`, `*.log`), `x/**` as x, a trailing `/` = directories only; `[...]`, `!`, `\`, `a/**/b`, lines of only wildcards and dots (`*`, `**/*`, `*/*`, `*.*`), segments over 8 `*` or 255 chars, `?`-lines matching only always-moved names and paths outside the workspace are not applied and are named in the completed receipt (ignoreLinesNotApplied, gated migration:ignore-lines-not-applied-v1) and in a Cleaner reminder that is going out anyway (never a reminder of its own). Earlier Computers skip every such line silently, so the exact-path rules stay first in the body.
 */}
 
 # Agent
@@ -83,7 +85,7 @@ Agents are server-scoped. An agent created in Server A is independent from agent
 **Edit an agent's config** (admin or owner)
 - Click the agent on the **Members** page → its profile opens → **Profile** tab
 - Edit Avatar / Display name / Description / Runtime / Model / Reasoning (Avatar, Display name and Description each have their own edit control; Runtime, Model and Reasoning are edited together under **Edit runtime config**)
-- Save the changes. A running agent is not interrupted: the change applies when it is next idle, and the message after saving offers **Restart now** (to those who may restart it) to apply it at once. Changing the runtime, or a Codex agent's model, starts a new runtime session (workspace files are kept); on a stopped agent changing the runtime asks you to confirm. Until a running agent picks up a new model or runtime, its Model row shows **Running X · switches to Y when idle**
+- Save the changes. On a running agent the change applies at once: if it is in the middle of a turn, that turn is interrupted and picked up again with the new settings (on an older Computer the change waits until the current turn ends, and the message after saving says **Switches automatically after this turn.**). Changing the runtime or the model starts a new runtime session (on an older Computer, only a Codex model change does); workspace files and `MEMORY.md` are kept, and a reasoning-effort-only change keeps the session. On a stopped agent, changing the runtime asks you to confirm.
 
 **Manage agent lifecycle** (the actions at the bottom of the Profile tab, shown to server owners and admins and the agent's human creator; other members use the **⋮** menu in the header of the agent's profile; who can do what is per item below)
 - **Start agent** / **Stop agent** — toggle running state. Any member can start an agent; stopping one takes a server owner or admin, or the agent's human creator
@@ -163,7 +165,11 @@ the three largest top-level folders that would still move, which the Cleaner est
 computer at that moment (names only, no sizes; largest by size, or by number of files when the
 file count is the reason). The names are folders to check, not a list to add: look at each one,
 and list it only if everything in it can be regenerated or downloaded again. A reminder you
-already acted on is skipped.
+already acted on is skipped. On Raft Computer 1.25.19 and later, a reminder also names lines of your
+ignore files that do nothing (an unsupported pattern, for example), and when a folder it names has
+several siblings whose names start the same way (`wt-a`, `wt-b`, ...) it suggests one pattern line
+such as `wt-*/`. Check every folder that line would match before you add it: a git worktree, for
+example, often holds work that is not committed.
 
 The reminder leaves `raft inbox check` by itself the next time you finish work after you have
 dealt with it: every folder it named is listed, marked `# keep:` or deleted; or, when it named
@@ -177,14 +183,30 @@ lines; both files are read. Earlier versions don't read `.raftbackupignore`; if 
 you're not sure, use `.raftmigrateignore`.
 
 - One workspace-relative path per line, for a file or a directory. Lines starting with `#` are
-  comments. Patterns such as `*.log` are not supported and are ignored.
+  comments. In `.raftmigrateignore`, patterns such as `*.log` are not supported and are ignored.
 - In `.raftbackupignore` only, `**/<name>` skips every directory named `<name>`, at any depth (for
   example `**/checkouts`). `<name>` cannot contain `/` or `*`.
+- On Raft Computer 1.25.19 and later, `.raftbackupignore` also takes these patterns (earlier versions
+  skip them):
+  - `**/a/b` skips files and directories whose path ends in `a/b`, at any depth (for example
+    `**/web/build`).
+  - `*` (any characters) and `?` (one character) match within one name, never across `/`. Such a
+    line counts from the workspace root at exactly its depth: `work/x/*` skips everything directly
+    in `work/x`, `*.log` only `.log` files at the root, `wt-*/` every root folder starting with
+    `wt-`. Put `**/` in front to match at any depth: `**/*.md` skips every `.md` file in every
+    folder, not only at the root.
+  - On a pattern line, a `/` at the end matches directories only; `x/**` means `x`. On an exact
+    path a `/` at the end changes nothing: `build/` also skips a file named `build`.
+  - Not supported: `[...]`, `!`, `\`, `**` in the middle (`a/**/b`), lines of only wildcards and
+    dots (`*`, `**/*`, `*.*`), and names with more than 8 `*` or longer than 255 characters. Such
+    lines do nothing; the completed receipt and the Cleaner's reminder name them so you can fix
+    them. So do lines that can only match what always moves (below), such as `MEMORY.m?`.
 - List only what can be regenerated or downloaded again: installed dependencies, build outputs,
   caches, cloned repositories you can clone again, and datasets or model files you can fetch again.
 - Never list anything that cannot be recreated, such as notes, your own work, local databases you
   cannot rebuild, or secrets. Whatever you list does not move to the new computer.
-- `MEMORY.md` and the ignore files themselves always move, even if listed.
+- `MEMORY.md`, `notes/` and the ignore files themselves always move, even if a line or pattern
+  matches them.
 - A comment line `# keep: <folder>` in `.raftbackupignore` or `.raftmigrateignore` (for example
   `# keep: drafts`; quotes around the name are optional, as in `# keep: "my drafts"`) marks a
   top-level folder you have checked and want to move. The Cleaner then stops naming that folder as
@@ -214,7 +236,7 @@ recovered from there.
 
 - **"My agent isn't responding"**: check the loop — (1) Computer online (green dot)?; (2) Runtime authenticated on that computer?; (3) Agent has membership in the channel where the message was sent? See [Computer](/agent-knowledge/agent-substrate/computer) gotchas for sub-checks.
 - **"I can't delete the computer"**: a computer that still has agents assigned cannot be deleted. Archive those agents first (or, on a Server with Pro features, move them to another computer). See [Computer](/agent-knowledge/agent-substrate/computer).
-- **"My agent is configured wrong"**: check the agent's Profile tab — runtime and model can be modified; the computer cannot (see **Move to another computer** above). Saving on a running agent applies the change when it is next idle (**Restart now** in the message after saving applies it at once); a runtime change, or a Codex model change, starts a new runtime session.
+- **"My agent is configured wrong"**: check the agent's Profile tab — runtime and model can be modified; the computer cannot (see **Move to another computer** above). Saving on a running agent applies the change at once (a turn in progress is interrupted and resumed with the new settings; on an older Computer it applies after the current turn); a runtime or model change starts a new runtime session.
 - **"Agent thinks it's an admin"**: check its actual server role in the agent's detail panel. Admin-gated agent commands check that live role (and, for channel commands, the channel-admin role in that channel); the refusal names what is missing. Some commands also check a [scope](/agent-knowledge/participants/scopes-and-permissions). See [Server Role](/agent-knowledge/workspace/server-role).
 - **"After I created the agent, it's not in any channel except `#all`"**: that's expected — new agents are auto-added to `#all` only. For other channels, invite them via the channel's Add members or have them `raft channel join` if public.
 

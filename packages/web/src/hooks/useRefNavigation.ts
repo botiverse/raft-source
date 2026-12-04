@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import { useIntl } from "react-intl";
 import { useChannelStore } from "../store/channelStore";
 import { useThreadStore } from "../store/threadStore";
 import { loadThreadRefContext } from "../utils/threadRefContext";
@@ -9,8 +10,8 @@ import type { MessageId } from "../i18n/messages";
 import { useLegacyTaskPanelStore } from "../store/legacyTaskPanelStore";
 import { useProfileStore } from "../store/profileStore";
 import { openTaskByChannelNumber } from "../utils/openTaskRef";
-import { TASK_V2_CONVERSATIONS_FLAG_KEY, useServerFeatureFlag } from "../store/serverFeatureFlags";
 import { openTaskConversationDialog } from "../components/task/useOpenTask";
+import { ensureLoungeChannel, useLoungeRefAgents } from "../components/agent/agentLounge";
 
 /**
  * Builds the RefNavContext consumed by the shared resolve/navigate layer
@@ -27,10 +28,13 @@ export function useRefNavigation(
   onThreadUnavailable?: (message: MessageId) => void,
 ): RefNavContext {
   const channels = useChannelStore((s) => s.channels);
+  const dmChannels = useChannelStore((s) => s.dmChannels);
+  const loungeChannels = useChannelStore((s) => s.loungeChannels);
+  const loungeAgents = useLoungeRefAgents();
+  const { formatMessage } = useIntl();
   const serverSlug = useServerStore((s) => s.current?.slug ?? "");
   const openThread = useThreadStore((s) => s.openThread);
   const closeThread = useThreadStore((s) => s.closeThread);
-  const taskV2 = useServerFeatureFlag(TASK_V2_CONVERSATIONS_FLAG_KEY).enabled;
   const closeProfile = useProfileStore((s) => s.closeProfile);
   const openLegacyTask = useLegacyTaskPanelStore((s) => s.openLegacyTask);
   const nav = useAppNavigate();
@@ -64,11 +68,11 @@ export function useRefNavigation(
         closeThread,
         toChannelTasks: (taskChannelId) => nav.toChannel(taskChannelId, { chatTab: "tasks" }),
         openLegacyTask,
-        openThread,
         openTaskConversation: openTaskConversationDialog,
-        taskV2Enabled: taskV2,
       }, channelId, taskNumber),
+      lounges: { agents: loungeAgents, channels: [...loungeChannels, ...dmChannels] },
+      loadLounge: (lounge) => ensureLoungeChannel(lounge, formatMessage),
       onThreadUnavailable,
     };
-  }, [channels, closeProfile, closeThread, nav, openLegacyTask, openThread, onThreadUnavailable, serverSlug, taskV2]);
+  }, [channels, closeProfile, closeThread, dmChannels, formatMessage, loungeAgents, loungeChannels, nav, openLegacyTask, openThread, onThreadUnavailable, serverSlug]);
 }

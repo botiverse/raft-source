@@ -31,12 +31,25 @@ export interface CommandSpec {
   options?: CommandOptionSpec[];
   helpAfter?: string;
   /**
+   * Replaces the whole generated `--help` with this exact text: a command
+   * whose help is a reviewed page, word for word (`raft worker start`).
+   */
+  help?: string;
+  /**
    * Usage guidance of a consequential command (RFC 072 §7): always printed in
    * full by `--help`; the first run in an agent's model context delivers it
    * instead of executing (ax/commandGuidance.ts). At most MAX_GUIDANCE_LINES
    * lines and MAX_GUIDANCE_CHARS characters.
    */
   guidance?: string;
+  /**
+   * Whether this run asks instead of holding when its guidance is new (the
+   * continuation pilot): the guidance is printed without "run it again",
+   * `ctx.guidanceAsk` is set, and the handler asks before it sends anything
+   * (`raft task create`, `claim`). Read only for a hold; false (or failing):
+   * today's hold.
+   */
+  guidanceAsk?: (ctx: CommandContext) => Promise<boolean>;
 }
 
 export type CommandHandler = (ctx: CommandContext, ...args: any[]) => Promise<void> | void;
@@ -119,10 +132,20 @@ export function registerCliCommand(
   if (command.spec.helpAfter) {
     child.addHelpText("after", command.spec.helpAfter);
   }
+  if (command.spec.help) {
+    const help = command.spec.help.endsWith("\n") ? command.spec.help : `${command.spec.help}\n`;
+    child.helpInformation = () => help;
+  }
   child.action(async (...args: any[]) => {
     const ctx = createCommandContext(runtimeOptions);
     try {
-      if (command.spec.guidance && gateCommandGuidance(commandPath(child), command.spec.guidance, ctx.io.stdout, ctx.env, argsHashOf(args, ctx.env)) === "held") {
+      const guidanceAsk = command.spec.guidanceAsk;
+      const gate = command.spec.guidance
+        ? await gateCommandGuidance(commandPath(child), command.spec.guidance, ctx.io.stdout, ctx.env, argsHashOf(args, ctx.env), guidanceAsk && (() => guidanceAsk(ctx)))
+        : "execute";
+      // Asking instead: the handler builds the request and asks before sending it (task/_taskWriteContinuation.ts).
+      if (gate === "ask") ctx.guidanceAsk = true;
+      if (gate === "held") {
         throw cliError("GUIDANCE_DELIVERED", "Not executed; the command's guidance was delivered instead.", {
           effect: "not_executed",
           retryable: true,

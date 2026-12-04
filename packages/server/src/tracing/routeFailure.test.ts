@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
+import { BasicTracer, MemoryTraceSink } from "@botiverse/raft-shared";
 import {
-  EMITTABLE_ROUTE_FAILURE_SUBKINDS,
+  ROUTE_FAILURE_SUBKINDS,
   RouteFailureError,
   resolveRouteFailureKind,
   resolveRouteFailureSubkind,
   sanitizeRouteErrorMessage,
-  type RouteFailureSubkind,
+  traceRouteFailure,
 } from "./routeFailure";
+import { serializeErrorForLog } from "./safeErrorLog";
+import { runWithTraceSpan } from "./semanticTrace";
 
 test("resolveRouteFailureSubkind returns the tagged subkind for a RouteFailureError", () => {
   assert.equal(
@@ -16,10 +19,6 @@ test("resolveRouteFailureSubkind returns the tagged subkind for a RouteFailureEr
   assert.equal(
     resolveRouteFailureSubkind(new RouteFailureError("daemon_offline", "ws not ready")),
     "daemon_offline",
-  );
-  assert.equal(
-    resolveRouteFailureSubkind(new RouteFailureError("daemon_error_unsupported", "unsupported")),
-    "daemon_error_unsupported",
   );
 });
 
@@ -36,54 +35,25 @@ test("resolveRouteFailureSubkind never sniffs a free-form message — falls back
 test("resolveRouteFailureKind groups closed subkinds into low-cardinality owner buckets", () => {
   assert.equal(resolveRouteFailureKind("daemon_offline"), "daemon_unavailable");
   assert.equal(resolveRouteFailureKind("daemon_timeout"), "daemon_unavailable");
-  assert.equal(resolveRouteFailureKind("daemon_error_unsupported"), "daemon_error");
-  assert.equal(resolveRouteFailureKind("daemon_threw"), "daemon_error");
   assert.equal(resolveRouteFailureKind("unknown"), "server_exception");
 });
 
-test("daemon_threw is in the ratified taxonomy but NOT in the emittable set (path-b)", () => {
-  // daemon_threw is forward-declared in the type but requires a structured
-  // daemon errorCode (task #77) before the server may emit it. Guard the
-  // path-(b) emittable set so a future edit that accidentally starts emitting
-  // it (e.g. via string-matching a free-form message) fails here.
-  const emittable = new Set<RouteFailureSubkind>(EMITTABLE_ROUTE_FAILURE_SUBKINDS);
-  assert.ok(!emittable.has("daemon_threw"), "daemon_threw must stay reserved");
-
-  // Locks the ratified initial set (design anchor #proj-daemon:40c26bd4).
-  assert.deepEqual(
-    [...EMITTABLE_ROUTE_FAILURE_SUBKINDS].sort(),
-    ["daemon_error_unsupported", "daemon_offline", "daemon_timeout", "unknown"],
-  );
+test("the closed subkind set is locked", () => {
+  // The ratified initial set (design anchor #proj-daemon:40c26bd4), less
+  // daemon_error_unsupported and the reserved daemon_threw: every daemon past
+  // the 1.0.53 floor reports runtime-model results as a structured `outcome`,
+  // so neither can be constructed.
+  assert.deepEqual([...ROUTE_FAILURE_SUBKINDS].sort(), ["daemon_offline", "daemon_timeout", "unknown"]);
 });
 
-test("every emittable subkind round-trips through RouteFailureError; reserved values are excluded by type", () => {
-  // RouteFailureError accepts only EmittableRouteFailureSubkind, so a reserved
-  // value like `new RouteFailureError("daemon_threw", ...)` is a COMPILE error
-  // (the real guard). At runtime we assert every emittable value round-trips,
-  // and that nothing the resolver can produce via a RouteFailureError is the
-  // reserved value.
-  for (const subkind of EMITTABLE_ROUTE_FAILURE_SUBKINDS) {
-    const resolved = resolveRouteFailureSubkind(new RouteFailureError(subkind, "x"));
-    assert.equal(resolved, subkind);
-    assert.notEqual(resolved, "daemon_threw");
+test("every subkind round-trips through RouteFailureError; the constructor rejects values outside the set", () => {
+  for (const subkind of ROUTE_FAILURE_SUBKINDS) {
+    assert.equal(resolveRouteFailureSubkind(new RouteFailureError(subkind, "x")), subkind);
   }
-  // @ts-expect-error reserved value must not be constructable
+  // @ts-expect-error a value outside the closed set must not be constructable
   void (() => new RouteFailureError("daemon_threw", "must not compile"));
-});
-
-test("RouteFailureError runtime guard rejects a reserved subkind cast through `as any`", () => {
-  // Defense-in-depth: the type guard is the primary line, but a dynamic/wire
-  // value cast through `as any` could bypass it. The constructor must still
-  // refuse, so a reserved value can never reach a trace before its enabling
-  // path lands (task #77).
-  assert.throws(
-    () => new RouteFailureError("daemon_threw" as never, "x"),
-    /not emittable/,
-  );
-  assert.throws(
-    () => new RouteFailureError("nonsense" as never, "x"),
-    /not emittable/,
-  );
+  assert.throws(() => new RouteFailureError("daemon_threw" as never, "x"), /not in the closed set/);
+  assert.throws(() => new RouteFailureError("nonsense" as never, "x"), /not in the closed set/);
 });
 
 test("sanitizeRouteErrorMessage redacts secrets and URLs (byte-aligned with #74)", () => {
@@ -185,4 +155,57 @@ test("sanitizeRouteErrorMessage redacts customer LLM API keys and sealed envelop
     assert.equal(clean.includes(leaked), false, `secret survived sanitization: ${clean}`);
   }
   assert.equal(sanitizeRouteErrorMessage("short token sk-short stays readable"), "short token sk-short stays readable");
+});
+
+test("sanitizeRouteErrorMessage, serializeErrorForLog, and traceRouteFailure redact draftBefore/draft_before/draftAfter/draft_after/contactHints/contact_hints (#wg-call:#9, #wg-call:#19)", () => {
+  const cases: Array<[string, string[]]> = [
+    ['failed parsing {"draftBefore":"SECRET_DRAFT_JSON","draftAfter":"SECRET_AFTER_JSON","contactHints":["SECRET_HINT_A","SECRET_HINT_B"]}', ["SECRET_DRAFT_JSON", "SECRET_AFTER_JSON", "SECRET_HINT_A", "SECRET_HINT_B"]],
+    ['failed with draft_before="SECRET_QUOTED_DRAFT" draft_after="SECRET_QUOTED_AFTER" contact_hints=["SECRET_ARR_HINT"]', ["SECRET_QUOTED_DRAFT", "SECRET_QUOTED_AFTER", "SECRET_ARR_HINT"]],
+    ["failed with draft_before='SECRET_SINGLE_DRAFT' draft_after='SECRET_SINGLE_AFTER' contactHints=SECRET_BARE_HINT", ["SECRET_SINGLE_DRAFT", "SECRET_SINGLE_AFTER", "SECRET_BARE_HINT"]],
+    ["failed with draftBefore=SECRET_BARE_DRAFT draftAfter=SECRET_BARE_AFTER contact_hints='SECRET_SINGLE_HINT'", ["SECRET_BARE_DRAFT", "SECRET_BARE_AFTER", "SECRET_SINGLE_HINT"]],
+  ];
+  for (const [raw, secrets] of cases) {
+    const clean = sanitizeRouteErrorMessage(raw);
+    const logged = serializeErrorForLog(new Error(raw));
+    for (const secret of secrets) {
+      assert.equal(clean.includes(secret), false, `secret leaked in sanitizeRouteErrorMessage: ${clean}`);
+      assert.equal(logged.message.includes(secret), false, `secret leaked in serializeErrorForLog: ${logged.message}`);
+    }
+  }
+
+  const sink = new MemoryTraceSink();
+  const tracer = new BasicTracer({ sink });
+  const span = tracer.startSpan("server.http.request", { surface: "server", kind: "server" });
+  runWithTraceSpan(span, () => {
+    traceRouteFailure(
+      "voice.dictation.failed",
+      new Error('bad request {"draft_before":"SECRET_ERR_DRAFT","draft_after":"SECRET_ERR_AFTER","contact_hints":["SECRET_ERR_HINT"]}'),
+      {
+        route_pattern: "/api/voice/dictation/permits",
+        draftBefore: "SECRET_ATTR_DRAFT_CAMEL",
+        draft_before: "SECRET_ATTR_DRAFT_SNAKE",
+        draftAfter: "SECRET_ATTR_AFTER_CAMEL",
+        draft_after: "SECRET_ATTR_AFTER_SNAKE",
+        contactHints: ["SECRET_ATTR_HINT_CAMEL"],
+        contact_hints: ["SECRET_ATTR_HINT_SNAKE"],
+      },
+    );
+  });
+  span.end();
+
+  const serialized = JSON.stringify(sink.getAllSpans());
+  for (const secret of [
+    "SECRET_ERR_DRAFT",
+    "SECRET_ERR_AFTER",
+    "SECRET_ERR_HINT",
+    "SECRET_ATTR_DRAFT_CAMEL",
+    "SECRET_ATTR_DRAFT_SNAKE",
+    "SECRET_ATTR_AFTER_CAMEL",
+    "SECRET_ATTR_AFTER_SNAKE",
+    "SECRET_ATTR_HINT_CAMEL",
+    "SECRET_ATTR_HINT_SNAKE",
+  ]) {
+    assert.equal(serialized.includes(secret), false, `secret leaked into route failure trace: ${serialized}`);
+  }
+  assert.ok(serialized.includes("/api/voice/dictation/permits"));
 });

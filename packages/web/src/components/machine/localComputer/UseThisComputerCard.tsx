@@ -8,7 +8,7 @@
 import { useCallback, useState } from "react";
 import { useIntl } from "react-intl";
 import type { IntlShape } from "react-intl";
-import { Banner, BannerDescription, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Spinner, Text } from "@botiverse/raft-ui";
+import { Banner, BannerTitle, Button, Card, CardContent, CardDescription, CardHeader, CardSubtitle, CardTitle, Spinner, Text, helperText } from "@botiverse/raft-ui";
 import type { LocalComputerHost } from "./useLocalComputerHost";
 import { localComputerErrorMessage } from "./localComputerCopy";
 import type { MessageId } from "../../../i18n/messages";
@@ -97,15 +97,20 @@ function RecoverThisComputerCard({ host, serverName }: { host: LocalComputerHost
     <Card variant="inset" data-testid="onboarding-desktop-recover" data-state={kind}>
       <CardHeader>
         <CardTitle>{formatMessage({ id: mac ? "computerHost.onboarding.recoverTitleMac" : "computerHost.onboarding.recoverTitleOther" })}</CardTitle>
-        <CardDescription>
-          {reconnecting ? (
-            // Waiting for the server: the line carries the spinner; there is no action row.
+        {/* The sentence that names the way back is helper text (recovery); waiting, or the state alone, is a status. */}
+        {reconnecting ? (
+          // Waiting for the server: the line carries the spinner; there is no action row.
+          <CardSubtitle role="status">
             <span className="inline-flex items-center gap-2" data-testid="onboarding-desktop-recover-waiting">
               <Spinner size="sm" aria-hidden="true" />
               {waiting}
             </span>
-          ) : plan.sentence ?? thisDeviceStatePhrase(kind, intl)}
-        </CardDescription>
+          </CardSubtitle>
+        ) : plan.sentence ? (
+          <CardDescription>{helperText(plan.sentence, { why: "recovery", about: "this computer" })}</CardDescription>
+        ) : (
+          <CardSubtitle role="status">{thisDeviceStatePhrase(kind, intl)}</CardSubtitle>
+        )}
       </CardHeader>
       {plan.action || (plan.pending && !reconnecting) ? (
         <CardContent className="flex items-center gap-3">
@@ -116,14 +121,15 @@ function RecoverThisComputerCard({ host, serverName }: { host: LocalComputerHost
           ) : (
             <>
               <Spinner aria-hidden="true" />
-              <Text.Sans size="caption" variant="muted" data-testid="onboarding-desktop-recover-pending">{thisDeviceStatePhrase(kind, intl)}</Text.Sans>
+              <Text.Sans size="caption" variant="note" role="status" data-testid="onboarding-desktop-recover-pending">{thisDeviceStatePhrase(kind, intl)}</Text.Sans>
             </>
           )}
         </CardContent>
       ) : null}
       {error ? (
         <Banner status="warning" size="sm">
-          <BannerDescription>{localComputerErrorMessage(error, intl)}</BannerDescription>
+          {/* What failed: a status, the banner's title. */}
+          <BannerTitle>{localComputerErrorMessage(error, intl)}</BannerTitle>
         </Banner>
       ) : null}
     </Card>

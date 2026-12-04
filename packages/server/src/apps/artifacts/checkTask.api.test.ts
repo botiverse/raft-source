@@ -40,6 +40,7 @@ import { ARTIFACT_CHECK_RUN_WINDOW_MS, expireStaleChecks } from "./checkTask";
 import { ARTIFACT_OBJECT_KIND } from "./kinds";
 import { artifactItems, artifactVersionChecks, artifactVersions, type ArtifactVersionCheckRow, type ArtifactVersionRow } from "./schema";
 import { __answerFlagForTests } from "../../services/deploymentAnsweredFlags";
+import { waitForRequestSpans } from "../../test/handlerTraceEvents";
 
 const test = createApiTest();
 
@@ -148,10 +149,10 @@ function traced(app: { app: { set(key: string, value: unknown): unknown } }): Me
 }
 
 /** The spans named `name`, oldest first, each checked to be a child of its request's span and timed. */
-function spansOf(sink: MemoryTraceSink, name: string): CompletedTraceSpan[] {
+async function spansOf(sink: MemoryTraceSink, name: string): Promise<CompletedTraceSpan[]> {
   const spans = sink.getAllSpans().filter((span) => span.name === name);
   for (const span of spans) {
-    const parent = sink.getAllSpans().find((candidate) => candidate.context.spanId === span.context.parentSpanId);
+    const [parent] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) => candidate.context.spanId === span.context.parentSpanId));
     assert.equal(parent?.name, "server.http.request", `${name} is a child of its request's span`);
     assert.equal(typeof span.attrs?.duration_ms, "number");
   }
@@ -644,10 +645,10 @@ test("spans: a finished result says how long the whole check and its run took, a
     await getDb().update(artifactVersionChecks).set({ leaseExpiresAt: expiry }).where(eq(artifactVersionChecks.id, queued.check.id));
     assert.deepEqual((await result(app.baseUrl, queued.check.id, okReport(leased, { lease: expiry.toISOString() }), { desktop: PNG("desktop") })).body, { status: "done" });
 
-    const [leaseSpan] = spansOf(sink, "server.artifacts.check.lease");
+    const [leaseSpan] = await spansOf(sink, "server.artifacts.check.lease");
     assert.deepEqual([leaseSpan!.attrs?.outcome, leaseSpan!.status], ["leased", "ok"]);
 
-    const [done, ...more] = spansOf(sink, "server.artifacts.check.result");
+    const [done, ...more] = await spansOf(sink, "server.artifacts.check.result");
     assert.equal(more.length, 0);
     const row = await rowOf(queued.check.id);
     const { load, outcome, kind, check_ms, run_ms, duration_ms: requestMs } = done!.attrs as Record<string, unknown>;
@@ -669,7 +670,7 @@ test("spans: a finished result says how long the whole check and its run took, a
     const second = (await lease(app.baseUrl)).body!;
     assert.deepEqual((await result(app.baseUrl, failing.check.id, okReport(second, { load: { outcome: "timeout" } }))).body, { status: "failed" });
     const failedRow = await rowOf(failing.check.id);
-    const failed = spansOf(sink, "server.artifacts.check.result")[1]!;
+    const failed = (await spansOf(sink, "server.artifacts.check.result"))[1]!;
     assert.deepEqual(
       [failed.attrs?.load, failed.attrs?.outcome, failed.attrs?.kind, failed.attrs?.check_ms, failed.attrs?.run_ms],
       ["timeout", "failed", "html", failedRow.finishedAt!.getTime() - failedRow.createdAt.getTime(), failedRow.finishedAt!.getTime() - (Date.parse(second.lease) - ARTIFACT_CHECK_LEASE_MS)],
@@ -677,16 +678,16 @@ test("spans: a finished result says how long the whole check and its run took, a
 
     // A result that finished nothing (the same one again: 409) carries no kind and no times; a lease never does.
     assert.equal((await result(app.baseUrl, failing.check.id, okReport(second, { load: { outcome: "timeout" } }))).status, 409);
-    const refused = spansOf(sink, "server.artifacts.check.result")[2]!;
+    const refused = (await spansOf(sink, "server.artifacts.check.result"))[2]!;
     assert.deepEqual([refused.attrs?.load, refused.attrs?.outcome], ["timeout", "conflict"]);
     for (const key of ["kind", "check_ms", "run_ms"]) assert.equal(key in refused.attrs!, false, `no ${key} on a result that finished nothing`);
     assert.equal((await lease(app.baseUrl)).status, 204);
-    const leases = spansOf(sink, "server.artifacts.check.lease");
+    const leases = await spansOf(sink, "server.artifacts.check.lease");
     assert.deepEqual(leases.map((span) => span.attrs?.outcome), ["leased", "leased", "none"]);
     for (const span of leases) for (const key of ["kind", "check_ms", "run_ms"]) assert.equal(key in span.attrs!, false, `no ${key} on a lease`);
 
     // Never an id in a span of either route: not itself, and no attribute is added to say one (a hash of one neither).
-    const all = [...leases, ...spansOf(sink, "server.artifacts.check.result")];
+    const all = [...leases, ...(await spansOf(sink, "server.artifacts.check.result"))];
     const said = JSON.stringify(all.map((span) => span.attrs));
     for (const id of [item.id, queued.version.id, queued.check.id, failing.version.id, failing.check.id]) assert.ok(!said.includes(id), "never a raw id");
     for (const span of all) assert.deepEqual(Object.keys(span.attrs ?? {}).filter((key) => /hash|^version|^artifact|_id$/.test(key)), [], "no attribute names a version, an Artifact or a check");
@@ -707,7 +708,7 @@ test("spans: a finished result also says where the Worker's run went, stage by s
     const first = (await lease(app.baseUrl)).body!;
     const timing = { browserMs: 2_100, prepareMs: 40, loadMs: 900, settleMs: 5_500, shotsMs: 6_300 };
     assert.deepEqual((await result(app.baseUrl, timed.check.id, okReport(first, { timing }), { desktop: PNG("desktop") })).body, { status: "done" });
-    const [said] = spansOf(sink, "server.artifacts.check.result");
+    const [said] = await spansOf(sink, "server.artifacts.check.result");
     assert.deepEqual(stages.map((key) => said!.attrs?.[key]), [2_100, 40, 900, 5_500, 6_300]);
     assert.ok((said!.attrs?.run_ms as number) >= 0, "beside the run's own time, as before");
 
@@ -724,7 +725,7 @@ test("spans: a finished result also says where the Worker's run went, stage by s
       const next = await world.push(item.id, version);
       const leased = (await lease(app.baseUrl)).body!;
       assert.deepEqual((await result(app.baseUrl, next.check.id, okReport(leased, { timing: bad as never }), { desktop: PNG("desktop") })).body, { status: "done" }, JSON.stringify(bad));
-      const span = spansOf(sink, "server.artifacts.check.result").at(-1)!;
+      const span = (await spansOf(sink, "server.artifacts.check.result")).at(-1)!;
       for (const key of stages) assert.equal(key in span.attrs!, false, `no ${key} from ${JSON.stringify(bad)}`);
       assert.equal(span.attrs?.outcome, "done");
     }

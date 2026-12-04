@@ -4,7 +4,7 @@ import {
   Badge,
   SearchEntityResult,
   SearchEntityResultContent,
-  SearchEntityResultDescription,
+  SearchEntityResultSubtitle,
   SearchEntityResultHeader,
   SearchEntityResultIcon,
   SearchEntityResultLeading,
@@ -34,12 +34,12 @@ export interface ArtifactSearchHitProps {
  */
 export function ArtifactSearchHit({ hit, highlight, selected, onOpen }: ArtifactSearchHitProps) {
   const intl = useIntl();
-  const homeText = useArtifactHomeText();
   const { card } = hit;
+  const homeText = useArtifactHomeText(card.home, card.fromAnotherServer);
   const when = formatRelativeTime(card.updatedAt, intl.locale);
   // Its home conversation is archived (`home.conversation.archived`; absent: not archived, and from older servers).
   const homeArchived = card.home.kind === "conversation" && card.home.conversation.archived === true;
-  const line = [homeText(card.home, card.fromAnotherServer), artifactActorName(card.author, intl.formatMessage), when].filter((part): part is string => !!part).join(" · ");
+  const line = [homeText, artifactActorName(card.author, intl.formatMessage), when].filter((part): part is string => !!part).join(" · ");
   // The row is the button itself, a direct child of the section's list, with
   // the test id and the keyboard marker; a list cell draws no line between
   // rows (raft-design patterns/lists.md).
@@ -62,7 +62,7 @@ export function ArtifactSearchHit({ hit, highlight, selected, onOpen }: Artifact
             <Badge appearance="soft" variant="muted" data-testid="search-app-hit-archived">{intl.formatMessage({ id: "search.archived" })}</Badge>
           ) : null}
         </SearchEntityResultHeader>
-        <SearchEntityResultDescription>{line}</SearchEntityResultDescription>
+        <SearchEntityResultSubtitle>{line}</SearchEntityResultSubtitle>
       </SearchEntityResultContent>
     </SearchEntityResult>
   );

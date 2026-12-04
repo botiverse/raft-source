@@ -40,6 +40,8 @@ import { referenceAgentInboxChain } from "../test/agentInboxChainReference";
 import { recordInboxNotificationFacts } from "../services/inboxNotificationService";
 import * as taskService from "../services/taskService";
 import { revealAllChannelForTest } from "../test/allChannelFixture";
+import { seedPreV2Tasks } from "../test/integration/preV2Task";
+import { waitForRequestSpans } from "../test/handlerTraceEvents";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -287,7 +289,7 @@ test("agent receive long-poll records semantic phases without raw ids", async ({
   assert.equal(res.status, 200, `expected 200, got ${res.status}`);
   assert.deepEqual(await res.json(), { messages: [] });
 
-  const [span] = sink.getAllSpans();
+  const [span] = await waitForRequestSpans(() => sink.getAllSpans());
   assert.equal(span.name, "server.http.request");
   assert.equal(span.attrs?.route_pattern, "/internal/agent/:id/receive");
   assert.equal(span.attrs?.caller_kind, "agent");
@@ -320,7 +322,7 @@ test("legacy agent receive refreshes a task amended after enqueue before returni
   try {
     const { agent, apiKey, channel, owner } = await seed();
     await channelService.addHuman(channel.id, owner.id);
-    const { tasks: [created], hostMessages: [hostMessage] } = await taskService.createTasks(
+    const { tasks: [created], hostMessages: [hostMessage] } = await seedPreV2Tasks(
       channel.id,
       "user",
       owner.id,
@@ -468,7 +470,8 @@ test("agent receive long-poll records timeout and failure outcomes", async () =>
       headers: machineHeaders(apiKey),
     });
     assert.equal(res.status, 200, `expected 200, got ${res.status}`);
-    const [span] = sink.getAllSpans();
+    await res.text();
+    const [span] = await waitForRequestSpans(() => sink.getAllSpans());
     const receivedEvent = span.events.find((event) => event.name === "agent_receive.messages.received");
     assert.equal(receivedEvent?.attrs?.outcome, "timeout");
   } finally {
@@ -494,7 +497,8 @@ test("agent receive long-poll records timeout and failure outcomes", async () =>
       headers: machineHeaders(apiKey),
     });
     assert.equal(res.status, 500, `expected 500, got ${res.status}`);
-    const [span] = sink.getAllSpans();
+    await res.text();
+    const [span] = await waitForRequestSpans(() => sink.getAllSpans());
     assert.equal(span.status, "error");
     const failedEvent = span.events.find((event) => event.name === "agent_receive.request.failed");
     assert.equal(failedEvent?.attrs?.error_class, "Error");
@@ -998,7 +1002,7 @@ test("agent internal route allows the member role's createPublicChannels capabil
   assert.equal(body.createdByAgentId, agent.id);
 });
 
-test("agent channel create denial names the createPublicChannels capability", async ({ app }) => {
+test("agent channel create denial says the agent is not a member of the server", async ({ app }) => {
   const { agent, apiKey, server } = await seed();
   await getDb()
     .delete(serverAgentMembers)
@@ -1012,7 +1016,7 @@ test("agent channel create denial names the createPublicChannels capability", as
 
   assert.equal(res.status, 403, `expected 403, got ${res.status}`);
   assert.deepEqual(await res.json(), {
-    error: "Agent requires createPublicChannels capability to create channels",
+    error: "You aren't a member of this server, so you can't create channels.",
     code: "server_role_required",
     errorCode: "server_role_required",
     suggestedNextAction:
@@ -1046,10 +1050,10 @@ test("agent internal route creates channel for agent admin and joins creator age
   assert.equal(await isAgentInChannel(body.id, agent.id), true);
   assert.ok(events.some((event) => event.room === `user:${owner.id}` && event.event === "channel:updated"));
 
-  const span = sink.getAllSpans().find((candidate) =>
+  const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
     candidate.name === "server.http.request"
     && candidate.attrs?.route_pattern === "/internal/agent/:id/channels"
-  );
+  ));
   assert.ok(span, "expected agent channel create request span");
   const traceEvents = new Map(span.events.map((event) => [event.name, event]));
   assert.equal(traceEvents.get("agent_channel_create.request.started")?.attrs?.actor_server_match, true);
@@ -1086,10 +1090,10 @@ test("agent internal route updates a regular channel for agent admin", async ({ 
   assert.equal(body.type, "private");
   assert.ok(!events.some((event) => event.event === "channel:updated"), "no connected human belongs to this private channel");
 
-  const span = sink.getAllSpans().find((candidate) =>
+  const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
     candidate.name === "server.http.request"
     && candidate.attrs?.route_pattern === "/internal/agent/:id/channels/:channelId"
-  );
+  ));
   assert.ok(span, "expected agent channel update request span");
   const traceEvents = new Map(span.events.map((event) => [event.name, event]));
   assert.equal(traceEvents.get("agent_channel_update.authorization.checked")?.attrs?.outcome, "allowed");
@@ -1114,10 +1118,10 @@ test("agent without server membership gets an exact addChannelMembers denial", a
 
   assert.equal(res.status, 403, `expected 403, got ${res.status}`);
   const body = (await res.json()) as { error?: string };
-  assert.equal(body.error, "Agent requires addChannelMembers capability to add channel members");
+  assert.equal(body.error, "You aren't a member of this server, so you can't add members to this channel.");
 });
 
-test("agent mutation denials name their exact server capabilities", async ({ app }) => {
+test("agent mutation denials say what the role does not allow", async ({ app }) => {
   const { agent, apiKey, owner, channel } = await seed();
   await channelService.addHuman(channel.id, owner.id);
 
@@ -1129,7 +1133,7 @@ test("agent mutation denials name their exact server capabilities", async ({ app
   assert.equal(updateChannel.status, 403, `expected 403, got ${updateChannel.status}`);
   assert.equal(
     ((await updateChannel.json()) as { error?: string }).error,
-    "Agent requires editChannelMetadata or changeChannelVisibility capability to update channels",
+    "Your role on this server doesn't let you change this channel.",
   );
 
   const removeMember = await fetch(`${app.baseUrl}/internal/agent/${agent.id}/channels/${channel.id}/members`, {
@@ -1140,7 +1144,7 @@ test("agent mutation denials name their exact server capabilities", async ({ app
   assert.equal(removeMember.status, 403, `expected 403, got ${removeMember.status}`);
   assert.equal(
     ((await removeMember.json()) as { error?: string }).error,
-    "Agent requires removeChannelMembers capability to remove channel members",
+    "Your role on this server doesn't let you remove members from this channel.",
   );
   assert.equal(await isHumanInChannel(channel.id, owner.id), true);
 
@@ -1152,7 +1156,7 @@ test("agent mutation denials name their exact server capabilities", async ({ app
   assert.equal(updateServer.status, 403, `expected 403, got ${updateServer.status}`);
   assert.equal(
     ((await updateServer.json()) as { error?: string }).error,
-    "Agent requires editServerSettings capability to edit the server profile",
+    "Your role on this server doesn't let you change this server's profile.",
   );
 });
 
@@ -1196,10 +1200,10 @@ test("agent internal route lets a member agent add a human member by handle", as
   assert.equal(actorFact?.unreadEligible, false, "the acting agent's membership notice should be born-read");
   assert.equal(targetFact?.unreadEligible, true, "the added human should receive the membership notice unread");
 
-  const span = sink.getAllSpans().find((candidate) =>
+  const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
     candidate.name === "server.http.request"
     && candidate.attrs?.route_pattern === "/internal/agent/:id/channels/:channelId/members"
-  );
+  ));
   assert.ok(span, "expected agent channel add-member request span");
   const traceEvents = new Map(span.events.map((event) => [event.name, event]));
   assert.equal(traceEvents.get("agent_channel_member_add.request.started")?.attrs?.actor_server_match, true);
@@ -1349,11 +1353,11 @@ test("agent internal route removes a human member by handle for agent admin", as
   assert.equal(await isHumanInChannel(channel.id, owner.id), false);
   assert.ok(events.some((event) => event.room === `server:${server.id}` && event.event === "channel:members-updated"));
 
-  const span = sink.getAllSpans().find((candidate) =>
+  const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
     candidate.name === "server.http.request"
     && candidate.attrs?.route_pattern === "/internal/agent/:id/channels/:channelId/members"
     && candidate.events.some((event) => event.name === "agent_channel_member_remove.removed")
-  );
+  ));
   assert.ok(span, "expected agent channel remove-member request span");
   const traceEvents = new Map(span.events.map((event) => [event.name, event]));
   assert.equal(traceEvents.get("agent_channel_member_remove.authorization.checked")?.attrs?.outcome, "allowed");
@@ -1385,11 +1389,11 @@ test("agent internal route updates server profile for agent admin", async ({ app
     .where(eq(servers.id, server.id));
   assert.equal(stored?.name, "Renamed Server");
 
-  const span = sink.getAllSpans().find((candidate) =>
+  const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
     candidate.name === "server.http.request"
     && candidate.attrs?.route_pattern === "/internal/agent/:id/server"
     && candidate.events.some((event) => event.name === "agent_server_profile.updated")
-  );
+  ));
   assert.ok(span, "expected agent server profile update request span");
   const traceEvents = new Map(span.events.map((event) => [event.name, event]));
   assert.equal(traceEvents.get("agent_server_profile.authorization.checked")?.attrs?.outcome, "allowed");
@@ -1465,12 +1469,12 @@ test("CLI e2e: channel archive and unarchive enforce admin authority and restore
     await assertSlockCliFails(
       ["channel", "archive", "--target", "#focus-room"],
       agentProfile.env,
-      /Agent requires archiveChannels capability to archive channels/,
+      /Your role on this server doesn't let you archive this channel\./,
     );
     await assertSlockCliFails(
       ["channel", "unarchive", "--target", "#focus-room"],
       agentProfile.env,
-      /Agent requires archiveChannels capability to unarchive channels/,
+      /Your role on this server doesn't let you unarchive this channel\./,
     );
     const [afterDenied] = await getDb()
       .select({ archivedAt: channels.archivedAt })
@@ -1744,7 +1748,7 @@ test("CLI e2e: member agent can create channels but other management mutations s
     await assertSlockCliFails(
       ["channel", "update", "--target", "#focus-room", "--name", "#member-cli-renamed-denied"],
       agentProfile.env,
-      /Agent requires editChannelMetadata or changeChannelVisibility capability to update channels/,
+      /Your role on this server doesn't let you change this channel\./,
     );
     const [channelAfterDeniedUpdate] = await getDb()
       .select({ name: channels.name })
@@ -1755,14 +1759,14 @@ test("CLI e2e: member agent can create channels but other management mutations s
     await assertSlockCliFails(
       ["channel", "remove-member", "--target", "#focus-room", "--user", `@${owner.name}`],
       agentProfile.env,
-      /Agent requires removeChannelMembers capability to remove channel members/,
+      /Your role on this server doesn't let you remove members from this channel\./,
     );
     assert.equal(await isHumanInChannel(channel.id, owner.id), true, "member-agent CLI remove-member denial must preserve human");
 
     await assertSlockCliFails(
       ["server", "update", "--name", "Member CLI Rename Denied"],
       agentProfile.env,
-      /Agent requires editServerSettings capability to edit the server profile/,
+      /Your role on this server doesn't let you change this server's profile\./,
     );
     const [serverAfterDeniedUpdate] = await getDb()
       .select({ name: servers.name })
@@ -1949,33 +1953,30 @@ test("agent resolves, creates, and claims joint tasks through its local projecti
   assert.equal(resolveBody.message.channel_name, peerProjection.name);
   assert.equal(resolveBody.message.content, "joint task candidate");
 
-  const claimRes = await fetch(`${app.baseUrl}/internal/agent/${peerAgent.id}/tasks/claim`, {
-    method: "POST",
-    headers: machineHeaders(apiKey),
-    body: JSON.stringify({ channel: "#botiverse-scopedb", message_ids: [message.id.slice(0, 8)] }),
-  });
-  assert.equal(claimRes.status, 200, `expected joint claim 200, got ${claimRes.status}`);
-  const claimBody = await claimRes.json() as {
-    results: Array<{ messageId?: string; success: boolean; taskNumber?: number }>;
-  };
-  assert.deepEqual(claimBody.results.map((result) => result.success), [true]);
-  const claimedTask = await taskService.getTaskByMessageId(message.id);
-  assert.ok(claimedTask, "claim should create one canonical task");
-  assert.equal(claimedTask.channelId, canonical.id);
-  assert.equal(claimedTask.claimedById, peerAgent.id);
-
   const createRes = await fetch(`${app.baseUrl}/internal/agent/${peerAgent.id}/tasks`, {
     method: "POST",
     headers: machineHeaders(apiKey),
-    body: JSON.stringify({ channel: "#botiverse-scopedb", tasks: [{ title: "joint task" }] }),
+    body: JSON.stringify({ channel: "#botiverse-scopedb", tasks: [{ title: "joint task", source_message_id: message.id.slice(0, 8) }] }),
   });
   assert.equal(createRes.status, 200, `expected joint create 200, got ${createRes.status}`);
-  const createBody = await createRes.json() as { tasks: Array<{ id: string; channelId: string }> };
+  const createBody = await createRes.json() as { tasks: Array<{ id: string; channelId: string; taskNumber: number }> };
   assert.equal(createBody.tasks.length, 1);
   assert.equal(createBody.tasks[0]!.channelId, peerProjection.id, "response must stay on the requester's local surface");
   const createdTask = await taskService.resolveTaskById(createBody.tasks[0]!.id);
   assert.ok(createdTask, "created task should persist once");
   assert.equal(createdTask.row.channelId, canonical.id);
+  assert.equal(createdTask.row.sourceMessageId, message.id);
+
+  const claimRes = await fetch(`${app.baseUrl}/internal/agent/${peerAgent.id}/tasks/claim`, {
+    method: "POST",
+    headers: machineHeaders(apiKey),
+    body: JSON.stringify({ channel: "#botiverse-scopedb", task_numbers: [createBody.tasks[0]!.taskNumber] }),
+  });
+  assert.equal(claimRes.status, 200, `expected joint claim 200, got ${claimRes.status}`);
+  const claimBody = await claimRes.json() as { results: Array<{ success: boolean }> };
+  assert.deepEqual(claimBody.results.map((result) => result.success), [true]);
+  const claimedTask = await taskService.resolveTaskById(createBody.tasks[0]!.id);
+  assert.equal(claimedTask?.row.claimedById, peerAgent.id);
 });
 
 test("GET /agent/:id/tasks validates the ?status filter", async ({ app }) => {

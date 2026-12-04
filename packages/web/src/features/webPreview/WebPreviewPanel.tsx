@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useMemo, useRef } from "react";
+import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { ArrowLeft, ArrowUpRight, Monitor, RefreshCw, ShieldAlert, Smartphone, X } from "lucide-react";
@@ -15,18 +15,22 @@ import {
   PanelTitle,
   Text,
   TextLink,
+  helperText,
 } from "@botiverse/raft-ui";
 
 import Tooltip from "../../components/ui/Tooltip";
 import EmptyState from "../../components/ui/EmptyState";
 import { PanelHeadChromeContext, RowExpandAction, RowRegionBody, useHeadWidth, useRowInRow } from "../../components/layout/appPanelHead";
+import { FrameSlot, HostedFramePortal, useFrameHost } from "../../components/layout/frameHost";
+import type { FrameHostLayerTier } from "../../components/layout/frameHost";
 import { usePhoneHistoryEntry } from "../../apps/artifacts";
 import { useMediaQuery } from "../../hooks/effectPrimitives";
 import { canShowWebPreview, openWebPreviewInNewTab, useWebPreviewStore, WEB_PREVIEW_PHONE_WIDTH, WEB_PREVIEW_SANDBOX, webPreviewUrl } from "./webPreviewStore";
 import type { WebPreviewPage, WebPreviewWidth } from "./webPreviewStore";
-import { useDesktopWebPreviewState, useDesktopWebPreviewView } from "./useWebPreview";
+import { desktopWebPreviewView, useDesktopWebPreviewState } from "./useWebPreview";
 import { DesktopSiteView } from "./DesktopWebPreviewView";
 import { DesktopWebPreviewHead } from "./DesktopWebPreviewHead";
+import { SiteDomain } from "./SiteDomain";
 
 
 /** Below this head width Refresh steps out of the head (the head has no ⋯ of its own). */
@@ -41,8 +45,8 @@ const HEAD_OPEN_MIN = 200;
  * hash) muted after it, each truncating on its own and both selectable, so
  * the address can be read and copied. The full address is the title's
  * tooltip. The frame's later navigation can't be read (another origin): this
- * is the address that was opened. In the desktop app's native view
- * (desktop_web_preview_view_v0) it is the view's current address.
+ * is the address that was opened. In the desktop app's native view it is
+ * the view's current address.
  */
 function useAddressParts(url: string): { host: string; rest: string } {
   return useMemo(() => {
@@ -53,15 +57,33 @@ function useAddressParts(url: string): { host: string; rest: string } {
   }, [url]);
 }
 
-function SiteFrame({ url, title, width, reloads, native }: { url: string; title: string; width: WebPreviewWidth; reloads: number; native: DesktopWebPreviewBridge | null }) {
+function SiteFrame({ url, title, width, reloads, native, layer }: { url: string; title: string; width: WebPreviewWidth; reloads: number; native: DesktopWebPreviewBridge | null; layer: FrameHostLayerTier }) {
+  // Shared fixed iframe host layer (#proj-workspace:#467, #470): inside the
+  // workspace row the frame lives in `<FrameHostLayer>` and only a slot sits
+  // here, so the side card expanding, collapsing, moving between the side
+  // column's places (beside, floating, covering), being resized or covered
+  // never reparents the iframe, which would reload the page (losing what the
+  // person typed, a sign-in, the scroll). Outside `<FrameHostProvider>` (or
+  // under DisableFrameHost) it renders inline as before. One entry per panel
+  // instance (`useId`); Refresh is a new key and a new entry. The native
+  // view below is not a frame and is left as it is.
+  const frameHost = useFrameHost();
+  const instanceId = useId();
+  const hostedId = `web:${url}#${reloads}:${instanceId}`;
+  // Busy (the layer never evicts it) until the page's first load: an evicted
+  // frame comes back as a fresh one, so it is busy again.
+  const [loadedId, setLoadedId] = useState<string | null>(null);
+  const onLoad = useCallback(() => setLoadedId(hostedId), [hostedId]);
+  const onEvict = useCallback(() => setLoadedId(null), []);
   // `credentialless` (Chromium): the page loads in a fresh, throwaway storage
   // partition with no cookies of the person's, so a site they are signed in
   // to elsewhere shows signed out here and can't act as them. A boolean
   // attribute React knows; browsers without it ignore it.
   const credentialless = { credentialless: true };
-  // Raft Desktop with desktop_web_preview_view_v0: a placeholder the shell's
-  // real browser view is laid over (DesktopWebPreviewView), not a frame.
-  const frame = native ? <DesktopSiteView bridge={native} url={url} title={title} /> : (
+  // Raft Desktop with its web preview view: a placeholder the shell's real
+  // browser view is laid over (DesktopWebPreviewView), not a frame.
+  if (native) return <DesktopSiteView bridge={native} url={url} title={title} />;
+  const frame = (
     <iframe
       key={`${url}#${reloads}`}
       src={url}
@@ -79,25 +101,39 @@ function SiteFrame({ url, title, width, reloads, native }: { url: string; title:
       // clipboard, payment, fullscreen and the rest are denied to the page.
       allow=""
       {...credentialless}
+      onLoad={onLoad}
       className="block size-full border-0"
       data-testid="web-preview-frame"
     />
   );
-  if (width === "desktop") return frame;
-  return (
-    <div className="flex h-full justify-center overflow-hidden bg-fill-subtle py-4" data-testid="web-preview-phone">
+  // Phone width: the 390px box goes with the frame into the layer, whole. The
+  // two widths keep one element tree, so the frame stays the same element (no
+  // reload) when the width changes, as it does when the card starts covering
+  // (covering shows the desktop width).
+  const phone = width === "phone";
+  const content = (
+    <div className={phone ? "flex h-full justify-center overflow-hidden bg-fill-subtle py-4" : "size-full"} data-testid={phone ? "web-preview-phone" : undefined}>
       <div
-        className="h-full shrink-0 overflow-hidden rounded-[6px] border border-line-hairline bg-layer-card"
-        style={{ width: WEB_PREVIEW_PHONE_WIDTH }}
+        className={phone ? "h-full shrink-0 overflow-hidden rounded-[6px] border border-line-hairline bg-layer-card" : "size-full"}
+        style={phone ? { width: WEB_PREVIEW_PHONE_WIDTH } : undefined}
       >
         {frame}
       </div>
     </div>
   );
+  if (frameHost === null) return content;
+  return (
+    <>
+      <FrameSlot id={hostedId} layer={layer} className="size-full" data-testid="web-preview-frame-slot" />
+      <HostedFramePortal id={hostedId} busy={loadedId !== hostedId} onEvict={onEvict}>
+        {content}
+      </HostedFramePortal>
+    </>
+  );
 }
 
 /**
- * The page beside the conversation (web_preview_v0), in the side area's
+ * The page beside the conversation, in the side area's
  * Artifact place, laid out, resized and covering on a phone as the Artifact
  * viewer is. The head is the panel head every column has: the address (host
  * bold, the rest muted), then its own actions: Open in new tab, the width
@@ -111,7 +147,7 @@ function SiteFrame({ url, title, width, reloads, native }: { url: string; title:
  * an empty state says so and opens it in a new tab (the native view below
  * shows it, its address bar marked Not secure).
  *
- * In Raft Desktop with desktop_web_preview_view_v0 on, the page is a real
+ * In Raft Desktop with its web preview view, the page is a real
  * browser view the shell lays over a placeholder (DesktopWebPreviewView):
  * the head is a tab row and an address bar (DesktopWebPreviewHead, after
  * Remy's side-window prototype): the view's current address, Back, Forward,
@@ -120,7 +156,12 @@ function SiteFrame({ url, title, width, reloads, native }: { url: string; title:
  * the page (the view has its own keyboard focus; nothing forwards it here).
  * Off, or in a browser: the frame.
  */
-export function WebPreviewPanel({ page, covering }: { page: WebPreviewPage; covering: boolean }) {
+export function WebPreviewPanel({ page, covering, frameLayer = "base" }: {
+  page: WebPreviewPage;
+  covering: boolean;
+  /** The frame host layer's tier for the page's frame: "cover" while the card covers or floats over the conversation. */
+  frameLayer?: FrameHostLayerTier;
+}) {
   const { formatMessage } = useIntl();
   const width = useWebPreviewStore((s) => s.width);
   const reloads = useWebPreviewStore((s) => s.reloads);
@@ -131,8 +172,8 @@ export function WebPreviewPanel({ page, covering }: { page: WebPreviewPage; cove
   const rowTabs = chrome?.tabs ?? null;
   const inRow = useRowInRow("artifact");
   const [measureHead, headWidth] = useHeadWidth();
-  // The desktop app's native view (desktop_web_preview_view_v0), else null: the frame.
-  const native = useDesktopWebPreviewView();
+  // The desktop app's native view, else null: the frame.
+  const native = desktopWebPreviewView();
   const nativeState = useDesktopWebPreviewState(native);
   const currentUrl = (native && nativeState?.url) || page.url;
   const { host, rest } = useAddressParts(currentUrl);
@@ -218,7 +259,7 @@ export function WebPreviewPanel({ page, covering }: { page: WebPreviewPage; cove
             {rowTabs ?? (
               <PanelHeading>
                 {/* The panel's heading (raft-design panel.md, Accessibility). */}
-                <PanelTitle render={<h2>{host}</h2>} title={currentUrl} className="select-text" data-testid="web-preview-host" />
+                <PanelTitle render={<h2><SiteDomain host={host} /></h2>} title={currentUrl} className="select-text" data-testid="web-preview-host" />
               </PanelHeading>
             )}
             {rowTabs || !rest ? null : (
@@ -268,10 +309,10 @@ export function WebPreviewPanel({ page, covering }: { page: WebPreviewPage; cove
           // The page is full-bleed: cut on a hard line where a clipped column ends (index.css Rule 2).
           <div className="flex min-h-0 flex-1 flex-col" data-clip-edge="cut">
             <div className="min-h-0 flex-1 overflow-hidden">
-              <SiteFrame url={page.url} title={host} width={covering || native ? "desktop" : width} reloads={reloads} native={native} />
+              <SiteFrame url={page.url} title={host} width={covering || native ? "desktop" : width} reloads={reloads} native={native} layer={frameLayer} />
             </div>
             {native ? null : <Text.Sans size="caption" variant="muted" className="block shrink-0 truncate border-t border-line-seam px-(--column-margin) py-1.5" data-testid="web-preview-hint">
-              {formatMessage({ id: "webPreview.notShowing" }, { link: newTabLink })}
+              {helperText(formatMessage({ id: "webPreview.notShowing" }, { link: newTabLink }), { why: "recovery", about: "web preview" })}
             </Text.Sans>}
           </div>
         ) : (
@@ -280,7 +321,6 @@ export function WebPreviewPanel({ page, covering }: { page: WebPreviewPage; cove
               icon={<ShieldAlert size={36} />}
               title={formatMessage({ id: "webPreview.insecureTitle" })}
               titleHeading="h3"
-              description={formatMessage({ id: "webPreview.insecureDescription" })}
               action={(
                 <Button variant="default" size="md" onClick={openTab} data-testid="web-preview-insecure-open">
                   {openLabel}

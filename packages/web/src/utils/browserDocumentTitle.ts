@@ -122,9 +122,14 @@ export function getServerRouteDocumentTitle(
   return fallbacks.computers;
 }
 
-/** A channel's part of the page title: `#name`, or `@peer` for a DM. */
-export function documentTitleChannelLabel(channel: Channel | null | undefined): string | null {
+/**
+ * A channel's part of the page title: `#name`, `@peer` for a DM, and for an
+ * agent's Lounge `loungeTitle` ("{Name}'s Lounge", useLoungeTitleForChannel),
+ * never its reserved slug.
+ */
+export function documentTitleChannelLabel(channel: Channel | null | undefined, loungeTitle: string | null): string | null {
   if (!channel) return null;
+  if (channel.loungeAgentId) return loungeTitle;
   if (channel.type === "dm") {
     const peerLabel = (channel.peerDisplayName || channel.peerName || channel.name).trim();
     return peerLabel ? `@${peerLabel}` : null;

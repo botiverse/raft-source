@@ -1,5 +1,4 @@
-import { dbTest as test } from "../../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../../test/integration/database";
+import { dbTestEveryCase as test } from "../../test/integration/dbTest";
 /**
  * Recurring reminder slot-anchor correctness (task #806).
  *
@@ -29,10 +28,6 @@ import { agents, reminderEvents, reminders, servers, users } from "../../db/sche
 import type { Recurrence } from "../../services/recurrence";
 import { createReminder, fireReminder, FIRE_DUE_TOLERANCE_MS, type TimeProvider } from "./service";
 
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 /**
  * Valid stored shapes only. A hand-invented recurrence (e.g. a bare
@@ -68,7 +63,6 @@ function clockAt(instant: Date): TimeProvider {
 }
 
 async function seed() {
-  await openTestDatabase("pglite://");
   const db = getDb();
   const suffix = randomUUID();
   const [user] = await db.insert(users).values({

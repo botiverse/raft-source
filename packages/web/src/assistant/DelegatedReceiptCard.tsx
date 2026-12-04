@@ -18,7 +18,6 @@ import {
   MessageActionCardCollapseTrigger,
   MessageActionCardContent,
   MessageActionCardHeader,
-  MessageActionCardHeaderDescription,
   MessageActionCardHeaderIcon,
   MessageActionCardHeaderTitle,
   MessageActionCardProperties,
@@ -27,6 +26,8 @@ import {
   MessageActionCardPropertyValue,
   MessageActionCardStatus,
   toast,
+  MessageActionCardHeaderMeta,
+  helperText,
 } from "@botiverse/raft-ui";
 import { MessageIcon } from "@botiverse/ricons";
 import { DELEGATED_RECEIPT_KIND } from "@botiverse/raft-shared";
@@ -228,9 +229,9 @@ export function DelegatedReceiptCard({ message, receipt, time }: {
             <span data-testid="delegated-receipt-title">
               {formatMessage({ id: titleId }, { place: placeChip })}
             </span>
-            <MessageActionCardHeaderDescription>
+            <MessageActionCardHeaderMeta>
               {time}
-            </MessageActionCardHeaderDescription>
+            </MessageActionCardHeaderMeta>
           </MessageActionCardHeaderTitle>
           {retracted ? (
             <>
@@ -281,7 +282,7 @@ export function DelegatedReceiptCard({ message, receipt, time }: {
               </Banner>
             ) : null}
             <Banner status="destructive" size="sm">
-              <DialogDescription>{formatMessage({ id: "assistant.receipt.retractBody" })}</DialogDescription>
+              <DialogDescription>{helperText(formatMessage({ id: "assistant.receipt.retractBody" }), { why: "consequence", about: "message" })}</DialogDescription>
             </Banner>
           </DialogBody>
           <DialogFooter>

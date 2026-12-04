@@ -1,23 +1,26 @@
+import { extractQuoteReplyPreviewText } from "@botiverse/raft-shared";
 import { useIntl } from "react-intl";
 import { Badge } from "@botiverse/raft-ui";
 import { formatTaskConversationRef, formatTaskConversationTitle } from "../../utils/taskConversation";
 import { TruncatedTooltip } from "./TruncatedTooltip";
+import { useLoungeRefName } from "../agent/agentLounge";
 import type { ForwardSearchTarget } from "./forwardComposerModel";
 
 const TITLE_CLASS = "block min-w-0 truncate";
 
 /** A thread / task row's text: `#channel › first line` or `#channel:#7 title`, as the server names it. */
-function conversationTargetText(target: ForwardSearchTarget): string {
+function conversationTargetText(target: ForwardSearchTarget, loungeAgentName: string | null): string {
   if (target.title) return target.title;
   if (target.type === "task" && typeof target.taskNumber === "number") {
     const ref = formatTaskConversationRef({
       taskNumber: target.taskNumber,
       channelName: target.parentChannelName,
       channelType: target.parentChannelType,
+      loungeAgentName,
     });
     return formatTaskConversationTitle(ref, target.taskTitle);
   }
-  return target.parentMessagePreview ?? "";
+  return extractQuoteReplyPreviewText(target.parentMessagePreview ?? "");
 }
 
 /**
@@ -36,7 +39,9 @@ export function ForwardConversationTargetTitle({
   current: boolean;
 }) {
   const { formatMessage } = useIntl();
-  const text = conversationTargetText(target);
+  // A task in a Lounge reads `lounge:@agent:#7`, by its agent's current name.
+  const loungeAgentName = useLoungeRefName(target.type === "task" ? target.parentChannelId : null);
+  const text = conversationTargetText(target, loungeAgentName);
   return (
     <span className="flex min-w-0 flex-1 items-center gap-1.5">
       {isMobile ? (

@@ -124,8 +124,8 @@ class CapturingOrchestrator extends AgentOrchestrator {
     return this.stubAgent ?? super.getAuthoritativeAgentForDelivery(agentId);
   }
 
-  override async machineAdvertisesCapability(machineId: string, capability: string): Promise<boolean> {
-    return this.capable ?? super.machineAdvertisesCapability(machineId, capability);
+  override async machineCapabilityIfKnown(machineId: string, capability: string): Promise<boolean | null> {
+    return this.capable ?? super.machineCapabilityIfKnown(machineId, capability);
   }
 }
 
@@ -134,7 +134,7 @@ function fakeWs() {
 }
 
 const ready = (capabilities: string[]) => ({
-  type: "ready", runtimes: ["claude"], runningAgents: [], daemonVersion: "1.0.99", capabilities, daemonInstanceId: `inst-${capabilities.length}`,
+  type: "ready", runtimes: ["claude"], runningAgents: [], daemonVersion: "1.0.99", computerVersion: "1.0.99", capabilities, daemonInstanceId: `inst-${capabilities.length}`,
 }) as never;
 
 async function setup(opts: { flag: boolean }) {
@@ -434,3 +434,17 @@ for (const capable of [true, false]) {
     }
   });
 }
+
+test("Focus support is unknown (null) with no record of the Computer's connection, and known once it connects", async ({ db: _db }) => {
+  const { machine, orchestrator, connect } = await setup({ flag: true });
+  try {
+    assert.equal(await orchestrator.machineCapabilityIfKnown(machine.id, DAEMON_CAPABILITY_AGENT_FOCUS_V1), null);
+    assert.equal(await orchestrator.machineAdvertisesCapability(machine.id, DAEMON_CAPABILITY_AGENT_FOCUS_V1), false, "the boolean form reads unknown as no");
+    await connect([]);
+    assert.equal(await orchestrator.machineCapabilityIfKnown(machine.id, DAEMON_CAPABILITY_AGENT_FOCUS_V1), false);
+    await connect([DAEMON_CAPABILITY_AGENT_FOCUS_V1]);
+    assert.equal(await orchestrator.machineCapabilityIfKnown(machine.id, DAEMON_CAPABILITY_AGENT_FOCUS_V1), true);
+  } finally {
+    await orchestrator.shutdown();
+  }
+});

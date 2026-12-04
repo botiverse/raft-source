@@ -2,6 +2,7 @@ import type { ServerRole } from "@botiverse/raft-shared";
 import { sql } from "drizzle-orm";
 import type { DatabaseExecutor } from "../db/index";
 import type { ChannelActorContext } from "../lib/channelActorPermissions";
+import { jointAuthorityBasis, type JointAuthorityBasis } from "../lib/jointHostAuthority";
 import { recordIntegrationAuditEvents, serverAuditContextMetadata, type IntegrationAuditSource } from "./integrationAuditService";
 
 /**
@@ -38,6 +39,12 @@ export interface ChannelMembershipEndAudit {
   /** The acting person's or agent's server role, as the permission check loaded it. */
   actorRole?: ServerRole | null;
   operationId?: string;
+  /**
+   * A joint channel removal on channel authority (#wg-rbac:#133): what it was
+   * authorized as (jointAuthorityBasis); with `initiatingServerId` it names
+   * the copy it came through and whether as the host's owner/admin or appointed.
+   */
+  jointAuthority?: JointAuthorityBasis;
 }
 
 /** One channel (or, for a joint channel, one joint) a person lost. */
@@ -89,13 +96,20 @@ export function removalActorUserId(targetUserId: string, actor: ChannelRemovalAc
 export function channelRemovalAudit(targetUserId: string, actor: ChannelRemovalActor): ChannelMembershipEndAudit {
   if ("self" in actor) return { reason: "self_leave", actor: { type: "human", id: targetUserId } };
   if ("system" in actor) return { reason: actor.reason, actor: { type: "system" } };
-  if (actor.actorType === "agent") return { reason: "agent_api", actor: { type: "agent", id: actor.actorId }, actorRole: actor.serverRole };
+  if (actor.actorType === "agent") {
+    const agentBasis = actor.jointAuthority ? jointAuthorityBasis(actor.jointAuthority) : null;
+    return { reason: "agent_api", actor: { type: "agent", id: actor.actorId }, actorRole: actor.serverRole, ...(agentBasis ? { jointAuthority: agentBasis } : {}) };
+  }
   if (actor.actorId === targetUserId) return { reason: "self_leave", actor: { type: "human", id: targetUserId }, actorRole: actor.serverRole };
-  const inherited = actor.serverRole === "owner" || actor.serverRole === "admin";
+  const basis = actor.jointAuthority ? jointAuthorityBasis(actor.jointAuthority) : null;
+  // In a joint channel the authority the check granted: the host's owner/admin
+  // role (from either copy) or the entry's own owner/admin; else channel authority.
+  const inherited = basis ? basis !== "host_appointed" : actor.serverRole === "owner" || actor.serverRole === "admin";
   return {
     reason: inherited ? "removed_by_admin" : "removed_by_channel_admin",
     actor: { type: "human", id: actor.actorId },
     actorRole: actor.serverRole,
+    ...(basis ? { jointAuthority: basis } : {}),
   };
 }
 
@@ -128,7 +142,15 @@ function auditSource(actor: ChannelMembershipAuditActor): IntegrationAuditSource
  */
 export async function recordChannelMembershipsEnded(
   tx: DatabaseExecutor,
-  input: ChannelMembershipEndAudit & { targetUserId: string; memberships: readonly EndedChannelMembership[] },
+  input: ChannelMembershipEndAudit & {
+    targetUserId: string;
+    memberships: readonly EndedChannelMembership[];
+    /**
+     * #wg-rbac:#133 rule 2: only the entry's side of a joint membership ended;
+     * the person stays in the channel through these servers.
+     */
+    keptThroughServerIds?: readonly string[];
+  },
 ): Promise<void> {
   const { actor, targetUserId } = input;
   const eventType = actor.type === "human" && actor.id === targetUserId ? "channel.member_left" as const : "channel.member_removed" as const;
@@ -148,6 +170,8 @@ export async function recordChannelMembershipsEnded(
         jointChannelId: membership.joint.jointChannelId,
         initiatingServerId: membership.serverId,
         hostServerId: membership.joint.hostServerId,
+        ...(input.jointAuthority ? { jointAuthority: input.jointAuthority } : {}),
+        ...(input.keptThroughServerIds?.length ? { keptThroughServerIds: [...input.keptThroughServerIds] } : {}),
       } : {}),
       ...context,
     },

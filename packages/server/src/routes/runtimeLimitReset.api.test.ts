@@ -159,7 +159,9 @@ test("limit reset: offline, old or unattached Computers are refused; outcomes an
   app.app.set("agentOrchestrator", fakeOrchestrator({ availability: "computer_offline" }).orchestrator);
   const offline = await redeem(tokens.attacher);
   assert.equal(offline.status, 409);
-  assert.equal((await offline.json() as { code: string }).code, "computer_offline");
+  const offlineBody = await offline.json() as { code: string; error: string };
+  assert.equal(offlineBody.code, "computer_offline");
+  assert.equal(offlineBody.error, "This Computer is offline. No reset was used. Try again once it's back online.", "a refusal before the Computer says no reset was used");
 
   const old = fakeOrchestrator({ availability: "computer_upgrade_required" });
   app.app.set("agentOrchestrator", old.orchestrator);

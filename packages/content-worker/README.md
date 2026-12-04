@@ -90,7 +90,9 @@ Raft's manifest gives each file's key **relative** to that prefix (`servers/<ser
 - `ARTIFACTS_EMBED_ORIGIN` (optional): `https://<EMBED_DOMAIN>`, the server's embed switch, set and unset together with the Worker's `EMBEDS`: the web offers Copy embed code while it is set, and unset, Raft says no Artifact embeds.
 - `APP_STORAGE_R2_ENDPOINT`, `APP_STORAGE_R2_REGION`, `APP_STORAGE_R2_ACCESS_KEY_ID`, `APP_STORAGE_R2_SECRET_ACCESS_KEY` and `APP_STORAGE_R2_BUCKET`: the app-content bucket the Worker reads (its `R2_BUCKET`). The server's token writes; the Worker's is a separate, read-only one.
 
-Each direction needs its own token. If `ARTIFACTS_CONTENT_WORKER_TOKEN` is also in `ARTIFACTS_CONTENT_RAFT_TOKENS`, the server treats both as unusable: framed Artifacts answer 503 and the internal content routes 404. The web build's `VITE_ARTIFACTS_CONTENT_DOMAIN` is the same content domain. Deploy this Worker before (or with) a server that signs tickets: an older Worker has no `/_raft/open`.
+Each direction needs its own token. If `ARTIFACTS_CONTENT_WORKER_TOKEN` is also in `ARTIFACTS_CONTENT_RAFT_TOKENS`, the server treats both as unusable: framed Artifacts answer 503 and the internal content routes aren't there (answered as any `/internal` path no route takes).
+
+With no usable `ARTIFACTS_CONTENT_RAFT_TOKENS` on Raft (unset, too short, or shared as above), Raft's internal content routes aren't there, so this Worker's calls get core's machine-auth 401, not a 404. A manifest or embed lookup then throws (an error, never cached) instead of caching a not-found, and authorize denies as `unavailable`: a misconfigured Raft shows up as Worker errors rather than cached negatives. The web build's `VITE_ARTIFACTS_CONTENT_DOMAIN` is the same content domain. Deploy this Worker before (or with) a server that signs tickets: an older Worker has no `/_raft/open`.
 
 ## Development
 

@@ -9,10 +9,14 @@ import {
   signArtifactContentTicket,
 } from "@botiverse/raft-shared/src/artifactContentTicket";
 
+import pdfjsPkg from "pdfjs-dist/package.json" with { type: "json" };
 import { artifactFramedPagePath } from "@botiverse/raft-shared/src/artifactFiles";
 
 import { renderedPagePath } from "../src/files";
+import { MARKDOWN_FONT_FACES, markdownStaticFontPath } from "../src/markdown";
 import { samplePdf } from "./samplePdf";
+
+const PDFJS_VERSION = pdfjsPkg.version;
 import {
   FAMILY_ID,
   PREVIOUS_RAFT_TOKEN,
@@ -453,10 +457,14 @@ test("the Worker refuses a page that is no path below the version, a page on a c
 /** The frame's document as the shell carries it (a JSON string), unescaped enough to read its markup. */
 const carried = (body: string) => body.replace(/\\u003c/gi, "<").replace(/\\u003e/gi, ">").replaceAll('\\"', '"');
 
-test("a Markdown file and a PDF that aren't the entry open at the page made beside each, with Raft's fonts and pdf.js beside them", async (t) => {
+const PDFJS_STATIC_DIR = `/_raft/static/pdfjs@${PDFJS_VERSION}/`;
+
+test("a Markdown file and a PDF that aren't the entry open at the page made beside each, with Raft's static fonts and pdf.js on the Artifact's origin", async (t) => {
   const app = await setup(t);
   const pdf = samplePdf(["One"]);
   const published = await app.publish({ "index.html": HTML, "docs/release notes.md": "# Release notes\n\nSome *text*.", "reports/q3.pdf": pdf });
+  const origin = app.originOf(published);
+  const latinFace = MARKDOWN_FONT_FACES.find((face) => face.file === "space-grotesk-latin.woff2")!;
   // One rule names the page, for the server that signs the frame and for the Worker that makes it.
   assert.equal(artifactFramedPagePath("docs/release notes.md"), renderedPagePath("docs/release notes.md"));
   assert.equal(artifactFramedPagePath("reports/q3.pdf"), "reports/q3.pdf.html");
@@ -469,14 +477,14 @@ test("a Markdown file and a PDF that aren't the entry open at the page made besi
   assert.match(page, /<h1 id="release-notes"/, "rendered by the Worker's renderer");
   assert.ok(page.includes("<em>text</em>") && !notes.body.includes("Raft page"), "the file's page, not the entry");
   assert.ok(page.includes("<title>release notes.md</title>"), "named after its file");
-  assert.ok(page.includes("url(./../_raft-fonts/space-grotesk-latin.woff2)"), "the fonts by a path relative to the page");
-  assert.equal((await app.contentFetch(`${notes.base}_raft-fonts/space-grotesk-latin.woff2`)).status, 200);
+  assert.ok(page.includes(`url(${markdownStaticFontPath(latinFace)})`), "the fonts at their immutable static path");
+  assert.equal((await app.contentFetch(`${origin}${markdownStaticFontPath(latinFace)}`)).status, 200);
   assert.equal((await app.contentFetch(`${notes.base}docs/release%20notes.md`)).headers.get("content-type"), "text/markdown; charset=utf-8", "its source stays beside it");
 
   const report = await openSigned(app, published, signTicket(app.claimsFor(published, { page: "reports/q3.pdf.html" })));
   assert.equal(report.served.status, 200, report.body.slice(0, 300));
-  assert.ok(report.body.includes("../_raft-pdf/pdf.min.mjs") && report.body.includes("./q3.pdf"), "the viewer page, its library and its PDF by relative paths");
-  assert.equal((await app.contentFetch(`${report.base}_raft-pdf/pdf.min.mjs`)).status, 200);
+  assert.ok(report.body.includes(`${PDFJS_STATIC_DIR}pdf.min.mjs`) && report.body.includes("./q3.pdf"), "the viewer page, static pdf.js and relative PDF");
+  assert.equal((await app.contentFetch(`${origin}${PDFJS_STATIC_DIR}pdf.min.mjs`)).status, 200);
   assert.deepEqual(new Uint8Array(await (await app.contentFetch(`${report.base}reports/q3.pdf`)).arrayBuffer()), pdf);
 
   // The door answers for those pages as the content does; the entry still opens as it did.
@@ -504,10 +512,10 @@ test("a page made for a file that isn't the entry fills an empty path only: a ve
   assert.ok(own.body.includes("VERSION OWN PAGE") && !carried(own.body).includes("Rendered heading"), "the version's own page at that path");
   const other = await openSigned(app, published, signTicket(app.claimsFor(published, { page: "other.md.html" })));
   assert.match(carried(other.body), /<h1 id="other-heading"/, "a Markdown file with no page of the version's own gets one");
-  assert.equal(await (await app.contentFetch(`${other.base}_raft-fonts/space-grotesk-latin.woff2`)).text(), "VERSION OWN FONT", "the version's own file at a font's path");
-  assert.equal((await app.contentFetch(`${other.base}_raft-fonts/space-mono-latin-400.woff2`)).status, 200, "Raft's font where the version has none");
-  assert.equal(await (await app.contentFetch(`${other.base}_raft-pdf/pdf.min.mjs`)).text(), "window.versionOwnPdfjs = 1;", "the version's own file at a viewer file's path");
-  assert.equal((await app.contentFetch(`${other.base}_raft-pdf/pdf.worker.min.mjs`)).status, 200);
+  assert.equal(await (await app.contentFetch(`${other.base}_raft-fonts/space-grotesk-latin.woff2`)).text(), "VERSION OWN FONT", "the version's own file at _raft-fonts/");
+  assert.equal((await app.contentFetch(`${other.base}_raft-fonts/space-mono-latin-400.woff2`)).status, 404, "no fonts duplicated under the version");
+  assert.equal(await (await app.contentFetch(`${other.base}_raft-pdf/pdf.min.mjs`)).text(), "window.versionOwnPdfjs = 1;", "the version's own file at _raft-pdf/");
+  assert.equal((await app.contentFetch(`${other.base}_raft-pdf/pdf.worker.min.mjs`)).status, 404, "no pdf.js duplicated under the version");
 
   // A version with no Markdown file or PDF beside its entry gets nothing new.
   const plain = await app.publish({ "index.html": HTML, "style.css": "h1{color:red}" });

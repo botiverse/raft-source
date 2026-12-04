@@ -1,9 +1,9 @@
 import { Dialog, DialogDescription, DialogTitle, ScrollArea } from "@botiverse/raft-ui";
-import type { DialogProps } from "@botiverse/raft-ui";
+import type { DialogProps, HelperText } from "@botiverse/raft-ui";
 import CloseButton from "./CloseButton";
 import { X } from "lucide-react";
 import { useCallback, useRef } from "react";
-import type { ReactNode } from "react";
+import type { ReactNode, RefObject } from "react";
 import { useIntl } from "react-intl";
 import { ICON_BAR_END_PULL } from "./headEdges";
 import { NarrowDialogContent, useNarrowPresentation } from "./NarrowDialog";
@@ -15,8 +15,8 @@ type OpenChangeDetails = Parameters<NonNullable<DialogProps["onOpenChange"]>>[1]
 type DialogCardProps = {
   title: ReactNode;
   titleId?: string;
-  /** DialogDescription: one sentence under the title, muted callout text that wraps. */
-  description?: ReactNode;
+  /** DialogDescription: one `helperText(…)` sentence under the title. */
+  description?: HelperText;
   onClose: () => void;
   children: ReactNode;
   maxWidthClass?: string;
@@ -29,6 +29,8 @@ type DialogCardProps = {
   closeOnBackdrop?: boolean;
   /** Phone presentation (< 768px). Default: the centred card. */
   narrow?: DialogNarrow;
+  /** Where focus goes when it closes, when what opened it is gone (a chooser dialog that handed over to it). */
+  finalFocus?: RefObject<HTMLElement | null>;
 };
 
 /**
@@ -65,6 +67,7 @@ export default function DialogCard({
   closeOnBackdrop = false,
   layer,
   narrow = "centered",
+  finalFocus,
 }: DialogCardProps) {
   const { formatMessage } = useIntl();
   const popupRef = useRef<HTMLDivElement | null>(null);
@@ -89,6 +92,7 @@ export default function DialogCard({
         // Focus starts on the dialog itself, as the old Modal: not on ×. A
         // field that autofocused is already inside, and Base UI leaves it there.
         initialFocus={popupRef}
+        finalFocus={finalFocus}
         layer={(layer ?? 0) >= 1 ? 1 : 0}
         className={maxWidthClass}
         testId={testId}

@@ -6,7 +6,7 @@ import type { Command } from "commander";
 import type { AgentContext } from "../../auth/env";
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
-import { cliError } from "../../core/errors";
+import { cliError, listedCliErrorCode } from "../../core/errors";
 import { writeJson, writeText, NL, adoptCliReplyText } from "../../core/renderer";
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import type { RegisteredIntegrationService } from "./_format";
@@ -201,7 +201,7 @@ export const integrationEnvCommand = defineCommand(
     const api = createAgentApiSurfaceClient(client);
     const res = await api.integrations.list();
     if (!res.ok || !res.data) {
-      const code = res.status >= 500 ? "SERVER_5XX" : "INTEGRATION_LIST_FAILED";
+      const code = res.status >= 500 ? "SERVER_5XX" : undefined;
       throw cliError(code, res.error ?? `HTTP ${res.status}`);
     }
 
@@ -214,14 +214,14 @@ export const integrationEnvCommand = defineCommand(
     }
     if (!service) {
       const mcpApp = findMcpAppForService(integrations, serviceQuery);
-      if (mcpApp) throw cliError("INTEGRATION_SERVICE_IS_MCP_APP", mcpAppIsNotAgentLoginMessage(mcpApp, "env"));
+      if (mcpApp) throw cliError(undefined, mcpAppIsNotAgentLoginMessage(mcpApp, "env"));
       throw cliError("INTEGRATION_NOT_FOUND", `No registered integration matched ${serviceQuery}`);
     }
     let resolution;
     try {
       resolution = await resolveIntegrationEnv({ ctx, service });
     } catch (err) {
-      if (err instanceof IntegrationEnvError) throw cliError(err.code, err.message, { cause: err });
+      if (err instanceof IntegrationEnvError) throw cliError(listedCliErrorCode(err.code), err.message, { cause: err });
       throw err;
     }
 

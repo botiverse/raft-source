@@ -192,7 +192,7 @@ test("invalid or duplicate mutations fail before auth bootstrap or network acces
   }
 });
 
-test("revision conflicts preserve the typed server error and give a retry action", async () => {
+test("revision conflicts keep the server's sentence and give a retry action", async () => {
   const conflict: ApiResponse<unknown> = {
     ok: false,
     status: 409,
@@ -206,7 +206,7 @@ test("revision conflicts preserve the typed server error and give a retry action
     async () => appConfigCommand.handler(ctx, { app: "system.cleaner", set: ["enabled=false"] }),
     (error: unknown) => {
       assert.ok(error instanceof CliError);
-      assert.equal(error.code, "RAP_APP_CONFIG_REVISION_STALE");
+      assert.equal(error.code, undefined);
       assert.equal(error.message, "Config revision changed");
       assert.match(error.suggestedNextAction ?? "", /Rerun the same command/);
       return true;

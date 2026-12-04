@@ -29,8 +29,10 @@ import {
   completeManagedMcpOAuth as gatewayCompleteManagedMcpOAuth,
   listManagedMcpOAuthTools as gatewayListManagedMcpOAuthTools,
   ManagedMcpGatewayError,
+  managedMcpFailureTraceAttrs,
   managedMcpOAuthFailureCategory,
   managedMcpOAuthFailureDetail,
+  managedMcpOAuthRefreshRefusedStatus,
   startManagedMcpOAuth as gatewayStartManagedMcpOAuth,
   validateManagedMcpEndpoint,
 } from "./managedMcpGateway";
@@ -850,6 +852,16 @@ export async function startManagedMcpOAuthConnection(input: {
     // `state` is for the route's browser binding cookie only; it never goes into a response body.
     return { authorizationUrl, attemptId: attemptId!, connectionId: target.connectionId, state };
   } catch (error) {
+    if (error instanceof ManagedMcpGatewayError) {
+      // Fixed vocabulary only (step, upstream host and status, OAuth error code, error class).
+      console.warn("mcp.oauth.start_failed", {
+        serverId: input.serverId,
+        mcpServerId: input.mcpServerId,
+        connectionId: target.connectionId,
+        code: error.code,
+        ...managedMcpFailureTraceAttrs(error),
+      });
+    }
     await getDb()
       .update(managedMcpOAuthAttempts)
       .set({ status: "failed" })
@@ -897,7 +909,14 @@ export async function completeManagedMcpOAuthConnection(input: {
     // personal one needs the flag, the App's members_can_connect and the starter still a member who
     // is not a guest (the toggle or the person may have changed while they were at the provider).
     if (personal) {
-      const refusal = await personalSignInRefusal(getDb(), { serverId: attempt.serverId, appId: attempt.mcpServerId, userId: attempt.userId });
+      // A sign-in that made its Connection records its `name`; without one it signs in again an
+      // existing personal Connection, which the kill switch does not refuse (personalSignInRefusal).
+      const refusal = await personalSignInRefusal(getDb(), {
+        serverId: attempt.serverId,
+        appId: attempt.mcpServerId,
+        userId: attempt.userId,
+        existing: attempt.intent?.name === undefined,
+      });
       if (refusal) {
         refusedPersonal = true;
         throw new ManagedMcpOAuthError(PERSONAL_ACCOUNT_REFUSAL_MESSAGES[refusal], "managed_mcp_oauth_invalid_state");
@@ -1012,8 +1031,10 @@ export function managedMcpOAuthCompletionError(stage: "token" | "tools" | null, 
 /**
  * Why a tool call's Connection must be reconnected, for its status line and the log. Only what the
  * call observed: whether the Connection had a refresh token stored, which renewal refusal the SDK
- * acted on, and the provider's failure as a fixed category (`managedMcpOAuthFailureCategory`: an
- * OAuth error code or HTTP status, never provider text, so nothing it sent reaches either).
+ * acted on, the HTTP status of a refresh the provider refused without a standard OAuth error (which
+ * the SDK does not act on), and the provider's failure as a fixed category
+ * (`managedMcpOAuthFailureCategory`: an OAuth error code or HTTP status, never provider text, so
+ * nothing it sent reaches either).
  */
 export function managedMcpOAuthReconnectReason(
   hadRefreshToken: boolean,
@@ -1028,6 +1049,11 @@ export function managedMcpOAuthReconnectReason(
     return { cause: "client_refused", category: null, message: "OAuth renewal refused by the provider (OAuth client rejected); reconnect required" };
   }
   if (category) return { cause: "rejected", category, message: `OAuth authorization rejected (${category}); reconnect required` };
+  // Only after the categories: a refusal with a standard OAuth error is named by its code above.
+  const refusedStatus = error instanceof ManagedMcpGatewayError ? managedMcpOAuthRefreshRefusedStatus(error.oauthRefresh) : null;
+  if (refusedStatus !== null) {
+    return { cause: "refresh_refused", category: `HTTP ${refusedStatus}`, message: `OAuth renewal refused by the provider (HTTP ${refusedStatus}); reconnect required` };
+  }
   if (!hadRefreshToken) {
     return { cause: "no_refresh_token", category: null, message: "OAuth authorization expired and this Connection has no refresh token stored; reconnect required" };
   }
@@ -1180,8 +1206,11 @@ export async function disconnectManagedMcpOAuthConnection(
             ...(storage.raftClientScope ? { raftClientScope: storage.raftClientScope } : {}),
             authorizationState: randomBytes(32).toString("base64url"),
           } satisfies ManagedMcpOAuthStorage),
-          // No sign-in is held any more, so it acts as nobody.
+          // No sign-in is held any more, so it acts as nobody and is authorized for no endpoint.
+          // Clearing authorizedEndpointUrl keeps an intentional sign-out from looking like an
+          // endpoint-change `needs_auth` to the expired-sign-in notice (managedMcpSignInNotice.ts).
           signedInByUserId: null,
+          authorizedEndpointUrl: null,
           credentialVersion: sql`${managedMcpCredentials.credentialVersion} + 1`,
           updatedAt: currentDate(),
         })

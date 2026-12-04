@@ -25,7 +25,6 @@ import {
   Dialog,
   DialogBody,
   DialogClose,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -33,6 +32,7 @@ import {
   FieldLabel,
   RadioGroup,
   RadioGroupItem,
+  Text,
 } from "@botiverse/raft-ui";
 import { ChevronDown } from "lucide-react";
 import { useCallback, useMemo, useRef, useState } from "react";
@@ -121,9 +121,8 @@ export function TransferComputerOwnerDialog({
       >
         <DialogBody className="grid gap-4 font-normal" unstable_scrollArea>
           <form className="grid gap-4" onSubmit={handleSubmit} noValidate>
-            <DialogDescription>
-              {formatMessage({ id: "machine.owner.dialog.description" }, { computer: computerName })}
-            </DialogDescription>
+            {/* Which computer is data: its name, in body text. The sentence around it named no reason. */}
+            <Text.Sans size="small" className="font-semibold" data-testid="transfer-owner-computer">{computerName}</Text.Sans>
             <RadioGroup
               value={choice}
               onValueChange={handleChoice}

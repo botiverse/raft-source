@@ -363,6 +363,18 @@ function clientEligibility(client: AnnouncementClient | null | undefined) {
 }
 
 /**
+ * `audience.appMinBuilds` (#raft-operations:#17): a request from a named App
+ * must state a build at or above that platform's floor; every other request
+ * (web, desktop, unrecognised client, an App not named) passes. Mirrors
+ * matchesAnnouncementAppMinBuilds.
+ */
+function appMinBuildEligibility(client: AnnouncementClient | null | undefined) {
+  if (!client) return sql`true`;
+  return sql`(not coalesce(${announcements.audience}->'appMinBuilds' ? ${client.platform}, false)
+    or (${client.buildNumber ?? null}::bigint is not null and (${announcements.audience}->'appMinBuilds'->>${client.platform})::bigint <= ${client.buildNumber ?? null}::bigint))`;
+}
+
+/**
  * Versions (task #38, #14892). A row is replaced once a later published or
  * expired, undeleted version of its series has started; the replacement takes
  * over in the same request, so there is never a gap or two versions at once.
@@ -385,7 +397,7 @@ function notReplaced(now: Date) {
 
 /**
  * SQL predicate for whether an `announcements` row is the currently active/displayed
- * version of its series at `now`. Shared by `listUndismissedForUser`, `dismiss`,
+ * version of its series at `now`. Shared by `listUndismissedForUser`
  * and the SQL-vs-shared-TS equivalence test in `announcementVersions.test.ts`.
  */
 export function announcementActiveVersionSql(now: Date): SQL {
@@ -395,6 +407,22 @@ export function announcementActiveVersionSql(now: Date): SQL {
     lte(announcements.startsAt, now),
     or(isNull(announcements.endsAt), gt(announcements.endsAt, now)),
     notReplaced(now),
+  )!;
+}
+
+/**
+ * SQL predicate for whether an `announcements` row can be dismissed at `now`:
+ * the active-version window without `notReplaced`. A client that loaded a
+ * version before a later one replaced it still shows the old one until it
+ * refetches; dismissing it there must be recorded so the series'
+ * `dismissal_floor_version` rule can carry it to the replacing version.
+ */
+function announcementDismissibleSql(now: Date): SQL {
+  return and(
+    eq(announcements.status, "published"),
+    isNull(announcements.deletedAt),
+    lte(announcements.startsAt, now),
+    or(isNull(announcements.endsAt), gt(announcements.endsAt, now)),
   )!;
 }
 
@@ -456,7 +484,7 @@ function audienceEligibility(userId: string, serverId?: ServerId, client?: Annou
     where ${serverMembers.userId} = ${userId} and ${serverMembers.role} <> 'guest'
       and ${servers.deletedAt} is null and ${servers.kind} <> 'joint_storage'
   ))`;
-  return sql`(not ${guestInServer} and not ${guestOnly}) and ${clientEligibility(client)} and (
+  return sql`(not ${guestInServer} and not ${guestOnly}) and ${clientEligibility(client)} and ${appMinBuildEligibility(client)} and (
     ${announcements.audience}->>'type' = 'all'
     or (${announcements.audience}->>'type' = 'users' and ${announcements.audience}->'userIds' @> ${JSON.stringify([userId])}::jsonb)
     or (${currentMember} and (
@@ -729,7 +757,7 @@ export async function dismiss(
     .where(and(
       eq(announcements.id, announcementId),
       audienceEligibility(userId, serverId, client),
-      announcementActiveVersionSql(now),
+      announcementDismissibleSql(now),
     ))
     .limit(1);
   const [exists] = found ? await filterByRules([found], userId, serverId, platform, now) : [];

@@ -1,6 +1,6 @@
-import type { ManagedMcpOAuthClientInput, ManagedMcpOAuthClientMode, ManagedMcpOAuthClientPolicy } from "@botiverse/raft-shared";
+import type { ManagedMcpOAuthClientInput, ManagedMcpOAuthClientMode, ManagedMcpOAuthClientPolicy, ManagedMcpOAuthClientSetup } from "@botiverse/raft-shared";
 import { McpOAuthClientFields } from "./McpOAuthClientFields";
-import { emptyOAuthClientDraft, editOAuthClientDraft, oauthClientPayload } from "./managedMcpOAuthClient";
+import { emptyOAuthClientDraft, editOAuthClientDraft, oauthClientDraftComplete, oauthClientPayload, withOAuthClientSetup } from "./managedMcpOAuthClient";
 import { Button, Checkbox, Input } from "@botiverse/raft-ui";
 import { useCallback, useId, useState } from "react";
 import type { ChangeEvent } from "react";
@@ -59,6 +59,7 @@ export function McpConnectionForm({
   oauthClientPolicy = null,
   raftOAuthClient = false,
   oauthClientMode = "either",
+  oauthClientSetup = null,
   busy,
   waiting = false,
   submitLabel,
@@ -77,6 +78,8 @@ export function McpConnectionForm({
   raftOAuthClient?: boolean;
   /** The App template's client mode: automatic registration, a registered client, or either; null while it cannot be confirmed. */
   oauthClientMode?: ManagedMcpOAuthClientMode | null;
+  /** The template's guidance for registering a client by hand: shown with, and prefilling, the client fields. */
+  oauthClientSetup?: ManagedMcpOAuthClientSetup | null;
   busy: boolean;
   /** Waiting for an OAuth sign-in elsewhere: submitting is off, Cancel (which ends the wait) is not. */
   waiting?: boolean;
@@ -88,7 +91,10 @@ export function McpConnectionForm({
   // The server refuses sign-in until it can confirm the template's mode; say so instead of a form it would reject.
   const clientModeUnknown = authKind === "oauth" && oauthClientMode === null;
   const clientMode = oauthClientMode ?? "either";
-  const [oauthClient, setOAuthClient] = useState(() => mode === "replace" ? editOAuthClientDraft(hasConfiguredOAuthClient, oauthClientPolicy, raftOAuthClient, clientMode) : emptyOAuthClientDraft(false, oauthClientPolicy, raftOAuthClient, clientMode));
+  const [oauthClient, setOAuthClient] = useState(() => withOAuthClientSetup(
+    mode === "replace" ? editOAuthClientDraft(hasConfiguredOAuthClient, oauthClientPolicy, raftOAuthClient, clientMode) : emptyOAuthClientDraft(false, oauthClientPolicy, raftOAuthClient, clientMode),
+    oauthClientPolicy ? null : oauthClientSetup,
+  ));
   const [name, setName] = useState("");
   const [values, setValues] = useState<Record<string, string>>({});
   const [makeDefault, setMakeDefault] = useState(defaultMakeDefault);
@@ -97,7 +103,7 @@ export function McpConnectionForm({
   const handleMakeDefault = useCallback((checked: boolean) => setMakeDefault(checked), []);
   const needsHeaders = authKind === "headers";
   const complete = !clientModeUnknown && (mode === "replace" || name.trim().length > 0)
-    && (needsHeaders || oauthClient.mode !== "custom" || (oauthClient.clientId.trim().length > 0 && (oauthClient.method === "none" || oauthClient.clientSecret.trim().length > 0)))
+    && (needsHeaders || oauthClientDraftComplete(oauthClient))
     && (!needsHeaders || headerNames.every((header) => (values[header] ?? "").trim().length > 0));
   const handleSubmit = useCallback(() => {
     if (!complete || busy || waiting) return;
@@ -139,7 +145,7 @@ export function McpConnectionForm({
         </Banner>
       ) : (
         <>
-          <McpOAuthClientFields value={oauthClient} onChange={setOAuthClient} policy={oauthClientPolicy} raftClient={raftOAuthClient} clientMode={clientMode} />
+          <McpOAuthClientFields value={oauthClient} onChange={setOAuthClient} policy={oauthClientPolicy} raftClient={raftOAuthClient} clientMode={clientMode} setup={oauthClientSetup} />
         </>
       )}
       {mode === "add" ? (

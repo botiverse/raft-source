@@ -11,14 +11,14 @@ import LoginPage from "../src/components/auth/LoginPage";
 import { SsoAuthCallbackPage } from "../src/components/auth/SsoAuthCallbackPage";
 import { ssoServerStartUrl, ssoStartUrlWithReturnTo, ssoTestLandingPath } from "../src/utils/ssoSignIn";
 
-const fixture = vi.hoisted(() => ({ post: vi.fn(), setTokens: vi.fn(), loadUser: vi.fn(), ssoOffered: true }));
+const fixture = vi.hoisted(() => ({ post: vi.fn(), setTokens: vi.fn(), loadUser: vi.fn(), ssoOffered: true, providers: [] as { id: string; label: string }[] }));
 vi.mock("../src/api/client", () => ({ default: { post: fixture.post } }));
 vi.mock("../src/store/authStore", () => {
   const state = { login: vi.fn(), setTokens: fixture.setTokens, loadUser: fixture.loadUser, loading: false };
   return { useAuthStore: Object.assign((select: (s: typeof state) => unknown) => select(state), { getState: () => state }) };
 });
 vi.mock("../src/hooks/useAuthProviders", () => ({
-  useAuthProviders: () => ({ loading: false, enabledProviders: [], expectedCount: 0, ssoOffered: fixture.ssoOffered }),
+  useAuthProviders: () => ({ loading: false, enabledProviders: fixture.providers, expectedCount: 0, ssoOffered: fixture.ssoOffered }),
 }));
 
 const SERVER_ID = "6f1c2c1e-6d55-4c1b-9a59-2a4a3c4d5e6f";
@@ -30,6 +30,7 @@ function httpError(status: number, data: Record<string, unknown>) {
 beforeEach(() => {
   vi.clearAllMocks();
   fixture.ssoOffered = true;
+  fixture.providers = [];
   window.history.replaceState({}, "", "/");
 });
 afterEach(() => cleanup());
@@ -60,6 +61,16 @@ test("several organizations on one domain: the person picks one", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Continue with SSO" }));
   expect(await screen.findByRole("button", { name: "Acme Okta" })).toBeTruthy();
   expect(screen.getByRole("button", { name: "Acme Labs" })).toBeTruthy();
+});
+
+test("Continue with SSO is drawn as the other ways of signing in: same button, its mark first", () => {
+  fixture.providers = [{ id: "google", label: "Google" }];
+  renderLogin();
+  const google = screen.getByRole("button", { name: "Continue with Google" });
+  const sso = screen.getByRole("button", { name: "Continue with SSO" });
+  expect(sso.className).toBe(google.className);
+  expect(sso.querySelectorAll("svg[aria-hidden='true'].size-5")).toHaveLength(1);
+  expect(google.querySelectorAll("img[aria-hidden='true'].size-5")).toHaveLength(1);
 });
 
 test("no Continue with SSO while no Server offers it", () => {

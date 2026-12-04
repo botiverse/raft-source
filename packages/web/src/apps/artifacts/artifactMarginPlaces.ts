@@ -338,6 +338,26 @@ export const isRefreshMark = (id: string) => id.startsWith("margin-refresh-");
 export const MARGIN_FOOT_PX = 8;
 
 /**
+ * Distance inside the margin's bottom edge over which a collapsed card's bottom-overflow lift
+ * ramps from 0 to 1, px: continuous as a passage enters from below, and short enough that a
+ * comment on the document's very last line finishes lifting completely.
+ */
+export const COLLAPSED_LIFT_RAMP_PX = 40;
+
+/** One placed card's passage anchor and rendered box in the margin column's coordinates (unlifted, px from column top). */
+export interface MarginCardBox {
+  readonly anchorTop: number;
+  readonly cardTop: number;
+  readonly cardBottom: number;
+}
+
+/** Allowed vertical wheel scroll offset for the margin column relative to its auto/open-lifted baseline, px. */
+export interface MarginWheelBounds {
+  readonly min: number;
+  readonly max: number;
+}
+
+/**
  * The CSS variable on the margin's column that holds `openCardRoom` (px), which the open thread's
  * card takes as its greatest height (ThreadInBubble's `max-h-(--artifact-margin-card-room)`).
  */
@@ -363,6 +383,101 @@ export function openCardRoom(columnHeight: number): number | null {
 export function openCardLift(card: { top: number; bottom: number }, column: { top: number; bottom: number }): number {
   const over = card.bottom + MARGIN_FOOT_PX - column.bottom;
   return over > 0 ? Math.max(0, Math.min(over, card.top - column.top - MARGIN_FOOT_PX)) : 0;
+}
+
+/**
+ * How far a margin of collapsed cards moves up when collision stacking pushes cards whose passages
+ * are already in view past the column's foot (#triage:#558): for example, several consecutive
+ * comments on the last lines of a document where the page can't scroll any further down.
+ *
+ * - Cards whose passages are still below the viewport (`anchorTop >= columnHeight`) ask for no
+ *   lift, so offscreen bottom comments never jump up while the reader is higher in the page.
+ * - As a passage enters from below (`columnHeight` -> `columnHeight - COLLAPSED_LIFT_RAMP_PX`),
+ *   its lift ramps linearly from 0 to 1 for continuous motion with no pop.
+ * - Never pushes the first card whose passage is inside the viewport above `MARGIN_FOOT_PX`: when
+ *   a dense cluster is taller than the column, the remaining overhang is reached by wheel scrolling
+ *   the margin (`marginWheelBounds` / `marginWheelStep`).
+ */
+export function collapsedCardsLift(cards: readonly MarginCardBox[], columnHeight: number): number {
+  if (columnHeight <= 2 * MARGIN_FOOT_PX || cards.length === 0) return 0;
+  const footEdge = columnHeight - MARGIN_FOOT_PX;
+  let wanted = 0;
+  let firstVisibleTop = Number.POSITIVE_INFINITY;
+  let firstOverhangingTop = Number.POSITIVE_INFINITY;
+  for (const card of cards) {
+    if (card.anchorTop >= columnHeight) continue;
+    if (card.anchorTop >= 0) firstVisibleTop = Math.min(firstVisibleTop, card.cardTop);
+    const over = card.cardBottom - footEdge;
+    if (over <= 0) continue;
+    firstOverhangingTop = Math.min(firstOverhangingTop, card.cardTop);
+    const progress = Math.min(1, Math.max(0, (columnHeight - card.anchorTop) / COLLAPSED_LIFT_RAMP_PX));
+    wanted = Math.max(wanted, over * progress);
+  }
+  if (wanted <= 0) return 0;
+  const capTop = Number.isFinite(firstVisibleTop) ? firstVisibleTop : firstOverhangingTop;
+  if (!Number.isFinite(capTop)) return 0;
+  const maxLift = Math.max(0, capTop - MARGIN_FOOT_PX);
+  return Math.min(wanted, maxLift);
+}
+
+/**
+ * Extra vertical wheel-scroll range for the margin column when cards whose passages are already
+ * in/above view still extend past the column's top or foot after `baseLift` (#triage:#558).
+ * Returns `{ min: 0, max: 0 }` whenever every visible-passage card already fits inside the column,
+ * so wheel events over the margin forward straight to the document instead of detaching the column.
+ */
+export function marginWheelBounds(cards: readonly MarginCardBox[], baseLift: number, columnHeight: number): MarginWheelBounds {
+  if (columnHeight <= 2 * MARGIN_FOOT_PX || cards.length === 0) return { min: 0, max: 0 };
+  const footEdge = columnHeight - MARGIN_FOOT_PX;
+  let min = 0;
+  let max = 0;
+  for (const card of cards) {
+    if (card.anchorTop >= columnHeight) continue;
+    const top = card.cardTop - baseLift;
+    const bottom = card.cardBottom - baseLift;
+    if (bottom > footEdge) max = Math.max(max, bottom - footEdge);
+    if (card.anchorTop >= 0 && top < MARGIN_FOOT_PX) min = Math.min(min, top - MARGIN_FOOT_PX);
+  }
+  return { min, max };
+}
+
+/**
+ * Applies a wheel delta (CSS px, positive = scroll down) to the margin column's wheel offset within
+ * `bounds`, returning the new offset, how much the margin consumed, and the unconsumed remainder to
+ * forward to the document frame.
+ */
+export function marginWheelStep(
+  current: number,
+  deltaY: number,
+  bounds: MarginWheelBounds,
+): { readonly next: number; readonly consumed: number; readonly remainder: number } {
+  if (!Number.isFinite(deltaY) || deltaY === 0) {
+    const clamped = Math.min(bounds.max, Math.max(bounds.min, current));
+    return { next: clamped, consumed: 0, remainder: 0 };
+  }
+  const clampedCurrent = Math.min(bounds.max, Math.max(bounds.min, current));
+  const next = Math.min(bounds.max, Math.max(bounds.min, clampedCurrent + deltaY));
+  const consumed = next - clampedCurrent;
+  return { next, consumed, remainder: deltaY - consumed };
+}
+
+/** Decays a margin wheel offset smoothly toward 0 as the document itself scrolls by `distance` px. */
+export function decayMarginWheelOffset(offset: number, distance: number): number {
+  if (offset === 0 || !Number.isFinite(distance) || distance <= 0) return offset;
+  if (offset > 0) return Math.max(0, offset - distance);
+  return Math.min(0, offset + distance);
+}
+
+/** Extracts an exact http(s) origin from an iframe `src`, or null if absent/invalid (never `"*"`). */
+export function frameOriginOf(src: string | null | undefined): string | null {
+  if (!src) return null;
+  try {
+    const url = new URL(src);
+    if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+    return url.origin;
+  } catch {
+    return null;
+  }
 }
 
 /** Which refresh a refresh mark's id says it is (`refreshMark`); null for any other mark. */

@@ -13,7 +13,7 @@ import { CREATE_INSERT_XID_INDEX_SQL } from "../../scripts/messages-insert-xid-i
 import { addHuman, createChannel } from "./channelService";
 import { createMessage, syncMessagesWithHorizon } from "./messageService";
 import { createServer } from "./serverService";
-import { readSyncHorizon, type SyncHorizon } from "./syncHorizon";
+import { readSyncHorizon, readSyncStart, type SyncHorizon } from "./syncHorizon";
 
 // The skip bug and its fix with two real connections (PGlite runs one
 // transaction at a time, so it cannot hold a transaction open across a read).
@@ -175,6 +175,30 @@ test(
       const round5 = await read(b.seq, round4.horizon);
       assert.deepEqual(round5.messages.map((m) => m.id), [a2.id, b2.id]);
       assert.equal(round5.lateCount, 0, "both arrive on the page: the cursor never passed them");
+
+      // --- Scenario 3: a fresh page's start (the latest page's X-Sync-Seq /
+      // X-Sync-Horizon: readSyncStart's seq and horizon). A3 inserted and stays
+      // open; C3 only took its seq (nextval) and inserts after the start was read.
+      await txA.query("BEGIN");
+      const a3 = await insertMessage(txA, channel.id, owner!.id, "A3 (in flight at the start)");
+      await txB.query("BEGIN");
+      const reserved = Number((await txB.query<{ seq: string }>("SELECT nextval(pg_get_serial_sequence('messages', 'seq'))::text AS seq")).rows[0]!.seq);
+      const pageStart = await readSyncStart();
+      assert.ok(pageStart.seq !== null && pageStart.seq >= reserved && reserved > a3.seq, "the start seq covers every seq handed out before it");
+      assert.ok(BigInt(pageStart.horizon) <= BigInt(a3.insertXid), "the in-flight A3 is not below the start horizon");
+      await txA.query("COMMIT");
+      const c3 = await txB.query<{ id: string; insert_xid: string }>(
+        `INSERT INTO messages (id, seq, channel_id, sender_type, sender_id, content) VALUES ($1, $2, $3, 'user', $4, 'C3 (seq before the start)')
+         RETURNING id, insert_xid::text AS insert_xid`,
+        [randomUUID(), reserved, channel.id, owner!.id],
+      );
+      await txB.query("COMMIT");
+      assert.ok(BigInt(c3.rows[0]!.insert_xid) >= BigInt(pageStart.horizon), "C3's transaction is not below the start horizon");
+      const d3 = await createMessage(channel.id, "user", owner!.id, "D3 (after the start)");
+      // The first resume from (seq, horizon): both rows at or below the seq (late arm), the new one (page arm), nothing older.
+      const fromStart = await read(pageStart.seq!, pageStart.horizon);
+      assert.deepEqual(fromStart.messages.map((m) => m.id), [a3.id, c3.rows[0]!.id, d3.id]);
+      assert.equal(fromStart.lateCount, 2);
 
       // The standalone horizon (socket sync:horizon) sees no transaction in flight now.
       const current = await readSyncHorizon();

@@ -23,6 +23,7 @@ import {
   TabsPanel,
   TabsTab,
   Text,
+  helperText,
 } from "@botiverse/raft-ui";
 import {
   DEFAULT_HUMAN_AVATAR_RECIPE,
@@ -116,12 +117,12 @@ const FACE_LABEL: Record<HumanAvatarOptionId<"face">, MessageId> = {
 // the avatar's own sticker and a bold caption. Hover and press add the medium
 // overlay to an unchosen tile; keyboard focus rings the whole tile.
 const OPTION_GRID_CLASS = "grid grid-cols-[repeat(auto-fill,4.5rem)] justify-start gap-x-2 gap-y-3";
-const TILE_CLASS = "group/tile flex w-18 cursor-pointer flex-col items-center gap-1 rounded-control py-1.5 outline-none transition-colors has-[:focus-visible]:shadow-focus has-disabled:cursor-not-allowed not-has-[[data-checked]]:hover:bg-fill-medium not-has-[[data-checked]]:active:bg-fill-medium";
-const TILE_AVATAR_CLASS = "flex rounded-sticker outline-2 outline-offset-2 outline-transparent transition-[outline-color] duration-100 group-has-[[data-checked]]/tile:outline-foreground";
+const TILE_CLASS = "group/tile flex w-18 cursor-pointer flex-col items-center gap-1 rounded-control py-1.5 outline-none has-[:focus-visible]:shadow-focus has-disabled:cursor-not-allowed not-has-[[data-checked]]:hover:bg-fill-medium not-has-[[data-checked]]:active:bg-fill-medium";
+const TILE_AVATAR_CLASS = "flex rounded-sticker outline-2 outline-offset-2 outline-transparent group-has-[[data-checked]]/tile:outline-foreground";
 const TILE_LABEL_CLASS = "line-clamp-2 max-w-full text-center text-caption text-foreground-muted group-has-[[data-checked]]/tile:font-bold group-has-[[data-checked]]/tile:text-foreground";
 // A swatch's tile is the 44px touch target, the 32px dot centred in it.
-const SWATCH_TILE_CLASS = "group/tile flex size-11 cursor-pointer items-center justify-center rounded-full outline-none transition-colors has-[:focus-visible]:shadow-focus has-disabled:cursor-not-allowed not-has-[[data-checked]]:hover:bg-fill-medium not-has-[[data-checked]]:active:bg-fill-medium";
-const SWATCH_CLASS = "block size-8 rounded-full border-[1.5px] border-sticker-ink outline-2 outline-offset-2 outline-transparent transition-[outline-color] duration-100 group-has-[[data-checked]]/tile:outline-foreground";
+const SWATCH_TILE_CLASS = "group/tile flex size-11 cursor-pointer items-center justify-center rounded-full outline-none has-[:focus-visible]:shadow-focus has-disabled:cursor-not-allowed not-has-[[data-checked]]:hover:bg-fill-medium not-has-[[data-checked]]:active:bg-fill-medium";
+const SWATCH_CLASS = "block size-8 rounded-full border-[1.5px] border-sticker-ink outline-2 outline-offset-2 outline-transparent group-has-[[data-checked]]/tile:outline-foreground";
 
 /** Choose `value` for `field`; a value that isn't one of its ids changes nothing. */
 type PickOption = (field: HumanAvatarField, value: unknown) => void;
@@ -317,7 +318,7 @@ function BuilderDialog({ onOpenChange, avatarUrl, onSaved }: Omit<HumanAvatarBui
           {replacesPhoto ? (
             <Banner status="info" size="sm" data-avatar-builder-replaces-photo="">
               <Info aria-hidden="true" />
-              <BannerDescription>{t("avatar.builder.replacesPhoto")}</BannerDescription>
+              <BannerDescription>{helperText(t("avatar.builder.replacesPhoto"), { why: "consequence", about: "avatar" })}</BannerDescription>
             </Banner>
           ) : null}
           {failed ? (
@@ -325,16 +326,14 @@ function BuilderDialog({ onOpenChange, avatarUrl, onSaved }: Omit<HumanAvatarBui
             // still there, is the way out; the sentence says so.
             <Banner status="warning" size="sm" role="alert" data-avatar-builder-error="">
               <TriangleAlert aria-hidden="true" />
-              <BannerDescription>{t("avatar.builder.saveFailed")}</BannerDescription>
+              <BannerDescription>{helperText(t("avatar.builder.saveFailed"), { why: "recovery", about: "avatar" })}</BannerDescription>
             </Banner>
           ) : null}
           <Tabs value={tab} onValueChange={setTab}>
-            {/* raft-ui's row scrolls sideways (overflow-x auto, so y is hidden
-                too) and is exactly a tab tall: the chosen tab's 1.5px outer ring
-                was cut at the top, bottom and the row's ends. 2px of padding
-                inside the scroller holds the whole ring; raft-ui's
-                scroll-into-view already counts the row's padding. */}
-            <TabsList aria-label={t("avatar.builder.parts")} className="p-0.5">
+            {/* raft-ui's row keeps room inside it for the chosen tab's outer
+                edge and the focus ring (raft-ui 0.105.0), so it takes no
+                padding of its own here. */}
+            <TabsList aria-label={t("avatar.builder.parts")}>
               {TABS.map((value) => (
                 <TabsTab key={value} value={value} data-avatar-builder-tab={value}>{t(TAB_LABEL[value])}</TabsTab>
               ))}

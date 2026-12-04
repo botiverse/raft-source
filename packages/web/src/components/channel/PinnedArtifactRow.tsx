@@ -10,6 +10,7 @@ import {
   DropdownMenuTrigger,
   ListRow,
   ListRowBody,
+  ListRowDescription,
   ListRowChevron,
   ListRowIcon,
   ListRowSubtitle,
@@ -140,6 +141,22 @@ export function PinnedEmptyRow({ onPin }: { onPin: () => void }) {
       <Button type="button" size="md" variant="outline" className="shrink-0" onClick={onPin} data-testid="channel-settings-announcement-set">
         {formatMessage({ id: "channel.announcement.details.set" })}
       </Button>
+    </ListRow>
+  );
+}
+
+/**
+ * Nothing pinned, and nothing can be: a joint a server sharing which has pinned content off
+ * (`announcementUnavailable`), so the server refuses a pin. Says why instead of offering Pin an Artifact.
+ */
+export function PinnedUnavailableRow() {
+  const { formatMessage } = useIntl();
+  return (
+    <ListRow variant="plain" interactive={false} data-testid="channel-settings-announcement-unavailable">
+      <ListRowBody>
+        <ListRowTitle className="text-foreground-muted">{formatMessage({ id: "channel.announcement.details.emptyTitle" })}</ListRowTitle>
+        <ListRowDescription wrap>{formatMessage({ id: "channel.announcement.details.unavailableJoint" })}</ListRowDescription>
+      </ListRowBody>
     </ListRow>
   );
 }

@@ -1,6 +1,7 @@
 import { useCallback } from "react";
 import type { ReactNode } from "react";
-import { LayoutList, Store, X } from "lucide-react";
+import { KeyRound, LayoutList, ListFilter, X } from "lucide-react";
+import { useNavigate } from "react-router-dom";
 import { useIntl } from "react-intl";
 import {
   Select,
@@ -16,6 +17,9 @@ import { MARKETPLACE_LISTINGS_QUERY_MAX_CHARS, OAUTH_CLIENT_CATEGORIES } from "@
 import type { OAuthClientCategory } from "@botiverse/raft-shared";
 import { CONNECTED_APP_CATEGORY_LABEL_ID } from "../../features/apps/connected-apps/connectedAppCatalog";
 import type { ConnectedAppsTab } from "../settings/SettingsSegmentedControls";
+import { canViewServerApplications, settingsRouteSlugForTab } from "../settings/settingsNavigation";
+import { useServerPermissions } from "../../hooks/useServerPermissions";
+import { useServerStore } from "../../store/serverStore";
 import { LIST_TOOLBAR_AIR_CLASS, LIST_TOOLBAR_STEP, LIST_TOOLBAR_MORE_GROUP_CLASS } from "../ui/listToolbar";
 import { ListScope, ListToolbarMore } from "../ui/ListToolbarParts";
 import type { ListScopeOption } from "../ui/ListToolbarParts";
@@ -28,7 +32,7 @@ function FilterSelect<T extends string>({
   value,
   values,
   labelOf,
-  nameOf,
+  triggerLabelOf = labelOf,
   icon,
   applied,
   labelOrder,
@@ -38,8 +42,8 @@ function FilterSelect<T extends string>({
   value: T;
   values: readonly T[];
   labelOf: (value: T) => string;
-  /** The trigger's accessible name when the value alone doesn't say the filter ("Source: All"); it holds the visible text. */
-  nameOf?: (value: T) => string;
+  /** The trigger's words when the value alone doesn't say the filter ("Source: All"); the menu lists the values alone. */
+  triggerLabelOf?: (value: T) => string;
   icon: ReactNode;
   applied: boolean;
   labelOrder: number;
@@ -53,18 +57,18 @@ function FilterSelect<T extends string>({
     <Select<T> value={value} onValueChange={handleChange}>
       {/* Raft DS › Select › Filters: a button that shows the current value,
           filled info-soft once applied; the same list on a phone. Its name is
-          the value it shows (WCAG 2.5.3 Label in Name): a combobox takes no
+          the text it shows (WCAG 2.5.3 Label in Name): a combobox takes no
           name from its content, so the visible text is set as the label. */}
       <FitToolbarPicker
         trigger={<SelectTrigger />}
         icon={icon}
         labelOrder={labelOrder}
-        aria-label={nameOf ? nameOf(value) : labelOf(value)}
+        aria-label={triggerLabelOf(value)}
         data-has-value={applied ? "" : undefined}
         data-active={applied ? "" : undefined}
         data-testid={testId}
       >
-        {labelOf(value)}
+        {triggerLabelOf(value)}
       </FitToolbarPicker>
       <SelectContent align="start">
         <SelectList>
@@ -81,12 +85,39 @@ function FilterSelect<T extends string>({
 }
 
 /**
+ * Settings › App authorizations from the Apps page (RFC 087, Q5): the viewer's own link previews,
+ * and while the Server flag `mcp_personal_accounts` is on the accounts they connected for this
+ * server's agents (admins: every account). For every member: the Apps page has no link-preview row
+ * of its own (#wg-apps-ux:#32). A secondary action, so it shows only its icon before Add App
+ * becomes +.
+ */
+function AuthorizedAccountsButton() {
+  const { formatMessage } = useIntl();
+  const navigate = useNavigate();
+  const serverSlug = useServerStore((s) => s.current?.slug ?? null);
+  const handleClick = useCallback(() => {
+    if (serverSlug) navigate(`/s/${serverSlug}/settings/${settingsRouteSlugForTab("authorized-accounts")}`);
+  }, [navigate, serverSlug]);
+  return (
+    <FitToolbarButton
+      variant="outline"
+      icon={<KeyRound />}
+      labelOrder={LIST_TOOLBAR_STEP.secondaryLabels}
+      onClick={handleClick}
+      data-testid="apps-authorized-accounts"
+    >
+      {formatMessage({ id: "settings.tabs.appAuthorizations" })}
+    </FitToolbarButton>
+  );
+}
+
+/**
  * The Apps list's toolbar, the toolbar over a list (Raft DS › Patterns ›
  * Responsive › The toolbar over a list), on raft-ui's FitToolbar: the scope
  * (Yours, Discover, with their counts; none for a member, who has Yours alone) at its start, the search filling the
  * line, the scope's one filter (Yours: where the App came from; Discover:
  * its Category), Clear All pinned after it once something narrows the list,
- * then Add App, the primary action, last. No view switch: Apps are always
+ * then App authorizations, then Add App, the primary action, last. No view switch: Apps are always
  * cards. No scope names an App type (R4), and neither has a Sort: Discover
  * keeps the server's order, the most used first. As it narrows: the filter
  * shows its icon, then moves to a scrolling second line with its words back,
@@ -115,10 +146,13 @@ export function AppsToolbar({
   variant?: "page" | "settings";
 }) {
   const { formatMessage } = useIntl();
+  const { role } = useServerPermissions();
+  // Every member, the flag on or off: the page always has their own link previews (#wg-apps-ux:#32).
+  const authorizedAccounts = variant === "page" && canViewServerApplications(role);
   const handleSearch = useCallback((search: string) => onChange({ search }), [onChange]);
   const handleOrigin = useCallback((origin: AppsOriginFilter) => onChange({ origin }), [onChange]);
   const originLabel = useCallback((origin: AppsOriginFilter) => formatMessage({ id: APPS_ORIGIN_LABEL_ID[origin] }), [formatMessage]);
-  const originName = useCallback(
+  const originTriggerLabel = useCallback(
     (origin: AppsOriginFilter) => formatMessage({ id: "apps.filter.originName" }, { value: formatMessage({ id: APPS_ORIGIN_LABEL_ID[origin] }) }),
     [formatMessage],
   );
@@ -138,8 +172,8 @@ export function AppsToolbar({
       value={filters.origin}
       values={APPS_ORIGIN_FILTERS}
       labelOf={originLabel}
-      nameOf={originName}
-      icon={<Store />}
+      triggerLabelOf={originTriggerLabel}
+      icon={<ListFilter />}
       applied={filters.origin !== "all"}
       labelOrder={LIST_TOOLBAR_STEP.filterLabels}
       onChange={handleOrigin}
@@ -188,8 +222,9 @@ export function AppsToolbar({
         >
           {filter}
         </FitToolbarGroup>
-        <FitToolbarGroup firstLine className={addApp ? "gap-2" : LIST_TOOLBAR_MORE_GROUP_CLASS}>
+        <FitToolbarGroup firstLine className={addApp || authorizedAccounts ? "gap-2" : LIST_TOOLBAR_MORE_GROUP_CLASS}>
           <ListToolbarMore testId="apps-toolbar-more" />
+          {authorizedAccounts ? <AuthorizedAccountsButton /> : null}
           {addApp}
         </FitToolbarGroup>
       </FitToolbar>

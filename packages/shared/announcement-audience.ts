@@ -32,8 +32,16 @@ export interface AnnouncementClient {
  */
 export const ANNOUNCEMENT_DEVICES = ["desktop", "mobile"] as const;
 export type AnnouncementDevice = (typeof ANNOUNCEMENT_DEVICES)[number];
+/**
+ * Lowest native App build that may see the announcement, per platform
+ * (cindyz, #raft-operations:a6097f2c: old Apps render announcements badly).
+ * Unlike `clients` it only constrains requests from that App: web, desktop and
+ * other Apps are unaffected. A request from that App that states no build
+ * number is excluded.
+ */
+export type AnnouncementAppMinBuilds = Partial<Record<AnnouncementClientPlatform, number>>;
 /** Absent `clients` = every client. Present = only requests from a listed native App build. */
-type ClientFilter = { devices?: AnnouncementDevice[]; clients?: AnnouncementClientTarget[]; rules?: AnnouncementAudienceRules };
+type ClientFilter = { devices?: AnnouncementDevice[]; clients?: AnnouncementClientTarget[]; appMinBuilds?: AnnouncementAppMinBuilds; rules?: AnnouncementAudienceRules };
 export type AnnouncementAudience = ClientFilter & (
   | { type: "all" }
   | { type: "users"; userIds: AnnouncementRecipientUserId[] }
@@ -119,6 +127,54 @@ function clients(value: unknown): AnnouncementClientTarget[] {
   return [...byKey].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, target]) => target);
 }
 
+function appMinBuilds(value: unknown): AnnouncementAppMinBuilds {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("audience appMinBuilds must be an object");
+  const input = value as Record<string, unknown>;
+  const unknownKey = Object.keys(input).find((key) => !ANNOUNCEMENT_CLIENT_PLATFORMS.includes(key as AnnouncementClientPlatform));
+  if (unknownKey !== undefined) throw new Error(`audience appMinBuilds keys must be ${ANNOUNCEMENT_CLIENT_PLATFORMS.join(", ")}`);
+  const result: AnnouncementAppMinBuilds = {};
+  // Fixed key order keeps stored JSON stable.
+  for (const platform of ANNOUNCEMENT_CLIENT_PLATFORMS) {
+    const min = build(input[platform], `appMinBuilds.${platform}`);
+    if (min !== undefined) result[platform] = min;
+  }
+  if (Object.keys(result).length === 0) throw new Error("audience appMinBuilds must name at least one platform");
+  return result;
+}
+
+/** Mirrors the server's SQL predicate (announcementService.appMinBuildEligibility). */
+export function matchesAnnouncementAppMinBuilds(min: AnnouncementAppMinBuilds | undefined, client: AnnouncementClient | null | undefined): boolean {
+  const floor = client ? min?.[client.platform] : undefined;
+  return floor === undefined || (client?.buildNumber !== undefined && client.buildNumber >= floor);
+}
+
+/**
+ * True when the rules can only pass on a non-App platform: a required group
+ * (top-level `all`, or the only group) requires a platform condition that names
+ * no App. The editor stores "desktop only" this way (#14753; Tenny, PR 16314).
+ */
+function rulesExcludeApps(rules: AnnouncementAudienceRules | undefined): boolean {
+  if (!rules || (rules.match !== "all" && rules.groups.length !== 1)) return false;
+  return rules.groups.some((group) => (group.match === "all" || group.conditions.length === 1)
+    && group.conditions.some((condition) => condition.field === "platform" && !condition.negate
+      && !condition.values.some((platform) => (ANNOUNCEMENT_CLIENT_PLATFORMS as readonly string[]).includes(platform))));
+}
+
+/**
+ * Publish-time check (cindyz, #raft-operations:5a512c05): an announcement that
+ * can reach a phone App must name a lowest build for every App platform.
+ * Returns the platforms still missing; empty = ok. An audience limited to
+ * desktop (legacy `devices`, or a required platform rule naming no App), or
+ * one already narrowed by `clients`, cannot reach an App it does not name and
+ * needs none.
+ */
+export function missingAnnouncementAppMinBuilds(audience: AnnouncementAudience): AnnouncementClientPlatform[] {
+  if (audience.clients) return [];
+  if (audience.devices && !audience.devices.includes("mobile")) return [];
+  if (rulesExcludeApps(audience.rules)) return [];
+  return ANNOUNCEMENT_CLIENT_PLATFORMS.filter((platform) => audience.appMinBuilds?.[platform] === undefined);
+}
+
 function devices(value: unknown): AnnouncementDevice[] {
   if (!Array.isArray(value) || value.length === 0 || value.some((item) => !ANNOUNCEMENT_DEVICES.includes(item as AnnouncementDevice))) {
     throw new Error(`audience devices must list 1-${ANNOUNCEMENT_DEVICES.length} of ${ANNOUNCEMENT_DEVICES.join(", ")}`);
@@ -133,22 +189,23 @@ export function validateAnnouncementAudience(value: unknown): AnnouncementAudien
   // Omitted keys stay omitted: stored audiences without them keep their exact JSON.
   const withDevices: AnnouncementAudience = input?.devices === undefined ? audience : { ...audience, devices: devices(input.devices) };
   const withClients: AnnouncementAudience = input?.clients === undefined ? withDevices : { ...withDevices, clients: clients(input.clients) };
-  return input?.rules === undefined ? withClients : { ...withClients, rules: validateAnnouncementAudienceRules(input.rules) };
+  const withMin: AnnouncementAudience = input?.appMinBuilds === undefined ? withClients : { ...withClients, appMinBuilds: appMinBuilds(input.appMinBuilds) };
+  return input?.rules === undefined ? withMin : { ...withMin, rules: validateAnnouncementAudienceRules(input.rules) };
 }
 
 function validateAudienceType(value: unknown): AnnouncementAudience {
   if (value === undefined) return { type: "all" };
-  const type = record(value, ["type", "userIds", "serverIds", "targets", "devices", "clients", "rules"]).type;
+  const type = record(value, ["type", "userIds", "serverIds", "targets", "devices", "clients", "appMinBuilds", "rules"]).type;
   switch (type) {
     case "all":
-      record(value, ["type", "devices", "clients", "rules"]);
+      record(value, ["type", "devices", "clients", "appMinBuilds", "rules"]);
       return { type };
     case "users":
-      return { type, userIds: ids(record(value, ["type", "userIds", "devices", "clients", "rules"]).userIds).map(asAnnouncementRecipientUserId) };
+      return { type, userIds: ids(record(value, ["type", "userIds", "devices", "clients", "appMinBuilds", "rules"]).userIds).map(asAnnouncementRecipientUserId) };
     case "server_members":
-      return { type, serverIds: ids(record(value, ["type", "serverIds", "devices", "clients", "rules"]).serverIds).map(asServerId) };
+      return { type, serverIds: ids(record(value, ["type", "serverIds", "devices", "clients", "appMinBuilds", "rules"]).serverIds).map(asServerId) };
     case "server_users": {
-      const input = record(value, ["type", "targets", "devices", "clients", "rules"]);
+      const input = record(value, ["type", "targets", "devices", "clients", "appMinBuilds", "rules"]);
       if (!Array.isArray(input.targets) || input.targets.length === 0 || input.targets.length > ANNOUNCEMENT_AUDIENCE_MAX_IDS) {
         throw new Error("server_users requires bounded nonempty targets");
       }
@@ -210,6 +267,7 @@ export function matchesAnnouncementAudience(
   client?: AnnouncementClient | null,
 ): boolean {
   if (!matchesAnnouncementClient(audience.clients, client)) return false;
+  if (!matchesAnnouncementAppMinBuilds(audience.appMinBuilds, client)) return false;
   switch (audience.type) {
     case "all": return true;
     case "users": return audience.userIds.includes(userId);

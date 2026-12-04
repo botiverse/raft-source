@@ -53,7 +53,7 @@ test("ApiClient marks requests as slock CLI traffic", async () => {
   const headers = new Headers(calls[0].headers);
   assert.equal(headers.get("X-Raft-Client"), "cli");
   // The Manual context contract, that it posts plan:upgrade cards, `inbox read`, `message resolve --forwarded`, then the first-party app entries this CLI carries (artifacts).
-  assert.equal(headers.get(RAFT_CLIENT_CAPABILITIES_HEADER), `${MANUAL_CONTEXT_CAPABILITY},action-card:plan:upgrade@1,inbox-items@1,message-resolve-forwarded@1,reminder-app-cli@1,guide-app:artifacts@6`);
+  assert.equal(headers.get(RAFT_CLIENT_CAPABILITIES_HEADER), `${MANUAL_CONTEXT_CAPABILITY},action-card:plan:upgrade@1,inbox-items@1,message-resolve-forwarded@1,message-resolve-body-pages@1,reminder-app-cli@1,guide-app:artifacts@6`);
   assert.equal(hasForwardedResolveCapability(headers.get(RAFT_CLIENT_CAPABILITIES_HEADER)), true);
   assert.equal(headers.get("X-Agent-Id"), "agent-1");
   assert.equal(headers.get("X-Server-Id"), "server-1");
@@ -485,12 +485,10 @@ test("ApiClient maps agent-api events response to legacy message check shape", a
   assert.equal(url.searchParams.get("since"), "latest");
 });
 
-test("ApiClient rewrites 403 scope deny with current human remediation", async () => {
-  // Server middleware shape: { error, requiredScope, reason }. The CLI
-  // surfaces the raw `error` everywhere via `fail(code, res.error ...)`,
-  // so the agent only sees "missing required scope" without a rewrite.
-  // The client must transform this into a self-explanatory message that
-  // names the missing capability and an available human remediation path.
+test("ApiClient shows a 403 scope deny's sentence with the scope it names, then the human remediation", async () => {
+  // Server middleware shape: { error, requiredScope, reason }. The Server's
+  // sentence is shown as sent (#wg-ax:#13 P3), with the scope from
+  // `requiredScope`, then the step in the same line: many commands print only `error`.
   const original = globalThis.fetch;
   globalThis.fetch = (async () => {
     return new Response(
@@ -509,12 +507,9 @@ test("ApiClient rewrites 403 scope deny with current human remediation", async (
     assert.equal(response.ok, false);
     assert.equal(response.status, 403);
     assert.equal(response.errorCode, "SCOPE_DENIED");
-    assert.match(response.error ?? "", /Permission denied/);
-    assert.match(response.error ?? "", /message:send/);
-    assert.match(response.error ?? "", /human/i);
-    assert.match(response.error ?? "", /authorized human/);
-    assert.match(response.error ?? "", /scope grant through the API/);
-    assert.doesNotMatch(response.error ?? "", /Permissions tab|toggle/);
+    assert.equal(response.error, "missing required scope: `message:send`. Ask a human with editAgents authority to extend this agent's scopes.");
+    assert.equal(response.suggestedNextAction, undefined, "the step is not printed twice");
+    assert.doesNotMatch(response.suggestedNextAction ?? "", /Permissions tab|toggle/);
   } finally {
     globalThis.fetch = original;
   }
@@ -934,4 +929,89 @@ test("ApiClient forwards the caller abort signal to canonical JSON transport", a
   try {
     await new ApiClient(ctx).request("POST", "/internal/agent-api/integrations/token", { service: "test-rp" }, { signal: controller.signal });
   } finally { globalThis.fetch = original; }
+});
+
+// #proj-o11y:#47: a key the Server will not take again stops every command the
+// same way: not retryable, its own exit status, the Server's code kept.
+async function refusedCredentialError(
+  clientCtx: AgentContext,
+  status: number,
+  body: Record<string, unknown>,
+  call: (client: ApiClient) => Promise<unknown> = (client) => client.request("GET", "/internal/agent-api/server"),
+): Promise<CliError | null> {
+  const original = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  })) as typeof fetch;
+  try {
+    await call(new ApiClient(clientCtx));
+    return null;
+  } catch (err) {
+    if (err instanceof CliError) return err;
+    throw err;
+  } finally {
+    globalThis.fetch = original;
+  }
+}
+
+test("a revoked or unknown agent key stops the command: not retryable, exit 77, the Server's code", async () => {
+  for (const code of ["agent_credential_revoked", "agent_credential_unknown"]) {
+    const err = await refusedCredentialError(
+      { ...ctx, profileSlug: "my-bot" },
+      401,
+      { error: "Invalid agent credential", code, errorCode: code },
+    );
+    assert.ok(err, code);
+    assert.equal(err.code, code);
+    assert.equal(err.exitCode, 77);
+    assert.equal(err.retryable, false);
+    assert.equal(err.effect, "not_executed");
+    assert.match(err.suggestedNextAction ?? "", /Do not retry/);
+    assert.match(err.suggestedNextAction ?? "", /raft agent login --profile-slug my-bot/);
+  }
+});
+
+test("a managed runner's refused key points at a restart by its owner, not at a login", async () => {
+  const err = await refusedCredentialError(
+    { ...ctx, clientMode: "managed-runner", secretSource: "agent-proxy-token-file" },
+    401,
+    { error: "Invalid agent credential", code: "agent_credential_revoked" },
+  );
+  assert.ok(err);
+  assert.equal(err.exitCode, 77);
+  assert.match(err.suggestedNextAction ?? "", /restart it/);
+  assert.doesNotMatch(err.suggestedNextAction ?? "", /raft agent login/);
+});
+
+test("a key refused so often it is no longer checked (429) stops too, with the Server's wait in details", async () => {
+  const err = await refusedCredentialError(ctx, 429, {
+    error: "This agent credential has been refused too many times in a row and is no longer checked for a while: stop retrying it and use a valid credential.",
+    code: "agent_credential_refusals_limited",
+    retryAfterSeconds: 600,
+  });
+  assert.ok(err);
+  assert.equal(err.code, "agent_credential_refusals_limited");
+  assert.equal(err.exitCode, 77);
+  assert.equal(err.retryable, false);
+  assert.deepEqual(err.details, { retryAfterSeconds: 600 });
+});
+
+test("the wake-hint stream (a body route) stops on a refused key as well", async () => {
+  const err = await refusedCredentialError(
+    ctx,
+    401,
+    { error: "Invalid agent credential", code: "agent_credential_unknown" },
+    (client) => client.streamWakeHints(new URLSearchParams()),
+  );
+  assert.ok(err);
+  assert.equal(err.code, "agent_credential_unknown");
+  assert.equal(err.exitCode, 77);
+});
+
+test("an expired key and a plain 401 are not this refusal (the daemon renews the one, the command explains the other)", async () => {
+  const expired = await refusedCredentialError(ctx, 401, { error: "expired", code: "agent_credential_expired" });
+  assert.equal(expired, null);
+  const plain = await refusedCredentialError(ctx, 401, { error: "Agent no longer exists" });
+  assert.equal(plain, null);
 });

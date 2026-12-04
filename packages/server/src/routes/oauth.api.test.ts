@@ -75,7 +75,6 @@ async function seedRetiredBuiltInOAuthClient(input: {
     createdByUserId: input.createdByUserId,
     clientId: input.clientId,
     clientSecretHash: hashSecret(clientSecret),
-    clientSecret,
     appType: "slock_builtin",
     enabled: true,
     publishStatus: "published",
@@ -692,6 +691,140 @@ test("installation credentials and principal credentials are mutually rejected a
   }
 });
 
+test("POST /api/oauth/installation-token returns 403 group_not_granted for missing read groups and keeps 400 invalid_input for bad requests", async ({ app }) => {
+  const suffix = randomUUID();
+  const owner = await seedUser(`oauth-group-owner-${suffix}@slock.test`, `oauth-group-owner-${suffix}`);
+  const server = await createServer("OAuth Group Refusal", `oauth-group-refusal-${suffix}`, owner.id);
+  const { client, clientSecret } = await createOAuthClient({
+    serverId: server.id,
+    createdByUserId: owner.id,
+    appType: "third_party_global",
+    name: "OAuth Group Refusal Client",
+    clientId: `oauth-group-${suffix.slice(0, 8)}`,
+  });
+  const [revision] = await getDb().insert(oauthAppPermissionRevisions).values({
+    clientId: client.id,
+    revision: 1,
+    requestedGroups: ["server"],
+    requestedEvents: [],
+    state: "active",
+    createdByType: "human",
+    createdById: owner.id,
+  }).returning();
+  await getDb().update(oauthClients).set({
+    outboundRequestRevision: 1,
+    outboundCurrentRevisionId: revision.id,
+    outboundCurrentGroups: ["server"],
+    outboundCurrentEvents: [],
+  }).where(eq(oauthClients.id, client.id));
+  const [unapprovedInstall] = await getDb().insert(oauthClientInstalls).values({
+    serverId: server.id,
+    clientId: client.id,
+    installedByUserId: owner.id,
+    approvedGroups: [],
+    grantRevision: 1,
+  }).returning();
+
+  const authHeader = `Basic ${Buffer.from(`${client.clientId}:${clientSecret}`).toString("base64")}`;
+  const postToken = (body: Record<string, unknown>) => fetch(`${app.baseUrl}/api/oauth/installation-token`, {
+    method: "POST",
+    headers: { Authorization: authHeader, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+
+  // 1. Requested valid group not approved on the installation -> 403 group_not_granted.
+  const requestedUnapproved = await postToken({ installation_id: unapprovedInstall.id, groups: ["server"] });
+  assert.equal(requestedUnapproved.status, 403);
+  assert.equal(requestedUnapproved.headers.get("cache-control"), "private, no-store");
+  assert.deepEqual(await requestedUnapproved.json(), {
+    code: "group_not_granted",
+    errorCode: "group_not_granted",
+    error: "Requested credential groups exceed effective installation authority",
+  });
+
+  // 2. Omitted groups when installation has no effective read groups -> 403 group_not_granted.
+  const omittedGroups = await postToken({ installation_id: unapprovedInstall.id });
+  assert.equal(omittedGroups.status, 403);
+  assert.equal(omittedGroups.headers.get("cache-control"), "private, no-store");
+  assert.deepEqual(await omittedGroups.json(), {
+    code: "group_not_granted",
+    errorCode: "group_not_granted",
+    error: "Installation has no effective read groups",
+  });
+
+  // 3. Malformed / invalid input stays 400 invalid_input (never misclassified as group_not_granted).
+  for (const [label, body, expectedError] of [
+    ["missing installation_id", { groups: ["server"] }, "installation_id is required"],
+    ["null groups", { installation_id: unapprovedInstall.id, groups: null }, "group must be an array"],
+    ["non-array groups", { installation_id: unapprovedInstall.id, groups: "server" }, "group must be an array"],
+    ["unknown group alone", { installation_id: unapprovedInstall.id, groups: ["not_a_group"] }, "Unknown group value"],
+    ["unknown group mixed with unapproved valid group", { installation_id: unapprovedInstall.id, groups: ["server", "not_a_group"] }, "Unknown group value"],
+    ["explicit empty groups on unapproved install", { installation_id: unapprovedInstall.id, groups: [] }, "groups must contain at least one group"],
+  ] as const) {
+    const res = await postToken(body);
+    assert.equal(res.status, 400, label);
+    assert.deepEqual(await res.json(), { code: "invalid_input", errorCode: "invalid_input", error: expectedError }, label);
+  }
+
+  // 4. Suspended installation still returns 404 installation_not_found rather than 403 group_not_granted.
+  const otherServer = await createServer("OAuth Suspended Server", `oauth-suspended-${suffix}`, owner.id);
+  const [suspendedInstall] = await getDb().insert(oauthClientInstalls).values({
+    serverId: otherServer.id,
+    clientId: client.id,
+    installedByUserId: owner.id,
+    status: "suspended",
+    approvedGroups: [],
+    grantRevision: 1,
+  }).returning();
+  const suspendedRes = await postToken({ installation_id: suspendedInstall.id, groups: ["server"] });
+  assert.equal(suspendedRes.status, 404);
+  assert.deepEqual(await suspendedRes.json(), {
+    code: "installation_not_found",
+    errorCode: "installation_not_found",
+    error: "Active installation not found",
+  });
+
+  // 5. Partial grant: approved group mints 200 (deduplicated); unapproved/mixed -> 403 group_not_granted; explicit [] -> 400 invalid_input.
+  await getDb().update(oauthClientInstalls)
+    .set({ approvedRequestRevisionId: revision.id, approvedGroups: ["server"] })
+    .where(eq(oauthClientInstalls.id, unapprovedInstall.id));
+
+  for (const groups of [["agent"], ["server", "agent"]] as const) {
+    const res = await postToken({ installation_id: unapprovedInstall.id, groups });
+    assert.equal(res.status, 403);
+    assert.deepEqual(await res.json(), {
+      code: "group_not_granted",
+      errorCode: "group_not_granted",
+      error: "Requested credential groups exceed effective installation authority",
+    });
+  }
+
+  const emptyGroupsOnApproved = await postToken({ installation_id: unapprovedInstall.id, groups: [] });
+  assert.equal(emptyGroupsOnApproved.status, 400);
+  assert.deepEqual(await emptyGroupsOnApproved.json(), {
+    code: "invalid_input",
+    errorCode: "invalid_input",
+    error: "groups must contain at least one group",
+  });
+
+  const tokensBeforeSuccess = await getDb().select({ id: oauthAppInstallationTokens.id })
+    .from(oauthAppInstallationTokens)
+    .where(eq(oauthAppInstallationTokens.installationId, unapprovedInstall.id));
+  assert.equal(tokensBeforeSuccess.length, 0, "refused mint attempts must never issue tokens");
+  const auditsBeforeSuccess = await getDb().select({ id: integrationAuditEvents.id })
+    .from(integrationAuditEvents)
+    .where(and(
+      eq(integrationAuditEvents.clientId, client.id),
+      eq(integrationAuditEvents.eventType, "installation.token_issued"),
+    ));
+  assert.equal(auditsBeforeSuccess.length, 0, "refused mint attempts must not record token issuance");
+
+  const minted = await postToken({ installation_id: unapprovedInstall.id, groups: ["server", "server"] });
+  assert.equal(minted.status, 200);
+  const mintedBody = await minted.json() as { groups: string[] };
+  assert.deepEqual(mintedBody.groups, ["server"]);
+});
+
 test("App client credentials discover only their active installation on an exact Server", async ({ app }) => {
   const suffix = randomUUID();
   const owner = await seedUser(`oauth-discovery-owner-${suffix}@slock.test`, `oauth-discovery-owner-${suffix}`);
@@ -779,6 +912,7 @@ test("App client credentials discover only their active installation on an exact
   assert.deepEqual(await discovered.json(), {
     installation_id: installation.id,
     server_id: targetServer.id,
+    login_mode: "server",
     server: targetRow,
     app_page_url: appPageUrl(targetRow.slug),
     setup: { status: "not_required", url: null, description: null, revision: 1, completedAt: null },
@@ -786,6 +920,20 @@ test("App client credentials discover only their active installation on an exact
   });
   assert.match(appPageUrl(targetRow.slug), /^https?:\/\/[^/]+\/s\/oauth-discovery-target-[0-9a-f-]{36}\/apps\?installed_app=[0-9a-f-]{36}$/);
   assert.notEqual(client.id, client.clientId);
+
+  // login_mode tracks the App's live Login with Raft mode so an App can detect
+  // its forward-only switch to account mode with its own client credentials (A2, #proj-stamp:#130).
+  await getDb().update(oauthClients).set({ loginMode: "account" }).where(eq(oauthClients.id, client.id));
+  const afterSwitch = await lookup({ clientKey: client.clientId, secret: clientSecret, serverId: targetServer.id });
+  assert.equal(afterSwitch.status, 200);
+  assert.equal((await afterSwitch.json() as { login_mode: string }).login_mode, "account");
+  const unauthedLookup = await fetch(`${app.baseUrl}/api/oauth/installations/lookup`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ server_id: targetServer.id }),
+  });
+  assert.equal(unauthedLookup.status, 401);
+  assert.equal("login_mode" in (await unauthedLookup.json() as Record<string, unknown>), false);
 
   // Read with each lookup, not kept: a rename (name and slug) shows at once.
   await getDb().update(servers).set({ name: "Renamed Target", slug: `oauth-discovery-renamed-${suffix}` })
@@ -2368,17 +2516,23 @@ test("a third-party event summary is folded to one line across every line separa
   const firstLine = delivered[0]!.content.split(/\r\n|[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]/)[0];
   assert.equal(firstLine, `Third-party event: Build ready ${forged} ${forged} ${forged}`);
   // `{}` is no payload: no line about one, no warning about it to the app
-  // (only RFC 081's hint to send object.ref, which this event leaves out).
+  // (only RFC 081's hint to send object.ref and step 3's to send a relation,
+  // which this event leaves out).
   assert.equal(delivered[0]!.content, firstLine);
   const warnings = ((await posted.json()) as { warnings?: string[] }).warnings ?? [];
   assert.equal(warnings.some((warning) => warning.startsWith("payload")), false);
-  assert.deepEqual(warnings.map((warning) => warning.split(":")[0]), ["object.ref is missing"]);
+  assert.deepEqual(warnings.map((warning) => warning.split(":")[0]), ["object.ref is missing", "relation missing"]);
 });
 
 test("a third-party event summary over the limit is the app's error, not a server failure", async ({ app }) => {
-  const { accessToken } = await createAgentEventAccessToken(app, { suffix: randomUUID() });
+  const traceSink = new MemoryTraceSink();
+  app.app.set("serverTracer", new BasicTracer({ sink: traceSink }));
+  const { client, accessToken } = await createAgentEventAccessToken(app, { suffix: randomUUID() });
   const posted = await postAgentEvent(app.baseUrl, accessToken, { kind: "event", summary: "x".repeat(2001) });
   assert.deepEqual([posted.status, await posted.json()], [400, { error: "summary is too long", code: "invalid_input", errorCode: "invalid_input" }]);
+  // A refusal leaves no event row: the span names the App so it can be counted per App.
+  const span = traceSink.getAllSpans().find((entry) => entry.name === "server.oauth.agent_event.ingest");
+  assert.deepEqual([span?.attrs?.outcome, span?.attrs?.invalid_field, span?.attrs?.client_id], ["invalid_request", "summary", client.id]);
 });
 
 test("third-party agent event endpoint preserves source provenance without warning prose", async ({ app }) => {
@@ -2412,10 +2566,11 @@ test("third-party agent event endpoint preserves source provenance without warni
   assert.ok(postedBody.id);
   assert.match(postedBody.payloadHash, /^[0-9a-f]{64}$/);
   // An app that sends a payload is told it is deprecated and not shown (and,
-  // RFC 081, to send object.ref, which this event leaves out).
-  assert.equal(postedBody.warnings?.length, 2);
+  // RFC 081, to send object.ref, and step 3, a relation, which this event leaves out).
+  assert.equal(postedBody.warnings?.length, 3);
   assert.match(postedBody.warnings![0]!, /payload is deprecated: agents see only the summary/);
   assert.match(postedBody.warnings![1]!, /^object\.ref is missing/);
+  assert.match(postedBody.warnings![2]!, /^relation missing: /);
 
   assert.equal(delivered.length, 1);
   assert.equal(delivered[0]?.agentId, agent.id);
@@ -2517,6 +2672,9 @@ test("third-party agent event endpoint preserves source provenance without warni
   assert.ok(duplicateSpan, "expected duplicate event ingest span");
   assert.equal(duplicateSpan.attrs?.deduped, true);
   assert.equal(duplicateSpan.attrs?.delivered, false);
+  // Which App sent it (its record id), so refusals that leave no event row can be counted per App.
+  assert.equal(queuedSpan.attrs?.client_id, client.id);
+  assert.equal(duplicateSpan.attrs?.client_id, client.id);
   for (const span of [requestSpan, tokenSpan, queuedSpan, duplicateSpan]) {
     assert.equal(Object.values(span!.attrs ?? {}).includes(server.id), false);
     assert.equal(Object.values(span!.attrs ?? {}).includes(agent.id), false);

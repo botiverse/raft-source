@@ -12,6 +12,7 @@ import { getRedis, isRedisAvailable } from "../redis";
 // test reset are its own.
 
 export type FixedWindowAdmission = { admitted: true } | { admitted: false; retryAfterSeconds: number };
+export type FixedWindowGrant = { granted: number; resetInMs: number };
 
 /** INCRBY the window counter by ARGV[2] units, start its TTL on the first hit (and repair a lost one); returns {count, ttl seconds}. */
 const COUNT = `
@@ -31,13 +32,18 @@ export interface FixedWindowCounter {
    * batch (the rest still counts as spent).
    */
   grant(name: string, limit: number, windowSeconds: number, units: number, nowMs?: number): Promise<number>;
+  /**
+   * Same partial budget as `grant`, also returning milliseconds until the
+   * current window resets so callers shaping over-cap work know when to drain.
+   */
+  grantWithReset(name: string, limit: number, windowSeconds: number, units: number, nowMs?: number): Promise<FixedWindowGrant>;
   /** Tests only: forget this process's counts. */
   clear(): void;
 }
 
 export function createFixedWindowCounter(): FixedWindowCounter {
   const memory = new Map<string, { count: number; resetAtMs: number }>();
-  const countInMemory = (name: string, windowSeconds: number, nowMs: number, units: number): [number, number] => {
+  const countInMemory = (name: string, windowSeconds: number, nowMs: number, units: number): [number, number, number] => {
     let entry = memory.get(name);
     if (!entry || entry.resetAtMs <= nowMs) {
       entry = { count: 0, resetAtMs: nowMs + windowSeconds * 1000 };
@@ -47,16 +53,29 @@ export function createFixedWindowCounter(): FixedWindowCounter {
     if (memory.size > 10_000) {
       for (const [k, v] of memory) if (v.resetAtMs <= nowMs) memory.delete(k);
     }
-    return [entry.count, (entry.resetAtMs - nowMs) / 1000];
+    const remainingMs = Math.max(1, entry.resetAtMs - nowMs);
+    return [entry.count, remainingMs / 1000, remainingMs];
   };
-  const count = async (name: string, windowSeconds: number, nowMs: number, spend: number): Promise<[number, number]> => {
+  const count = async (name: string, windowSeconds: number, nowMs: number, spend: number): Promise<[number, number, number]> => {
     if (!isRedisAvailable()) return countInMemory(name, windowSeconds, nowMs, spend);
     try {
       const result = await getRedis().eval(COUNT, 1, name, String(windowSeconds), String(spend)) as [number, number];
-      return [Number(result[0]), Number(result[1])];
+      // Redis TTL uses half-up rounding (floor((pttl + 500) / 1000)), so k seconds can mean up to k*1000 + 499 ms left.
+      // Pad resetInMs by 500 ms (capped at the window) so shaping timers don't wake early and emit empty drains.
+      const ttl = Math.max(0, Number(result[1]));
+      const resetInMs = Math.min(windowSeconds * 1000, ttl * 1000 + 500);
+      return [Number(result[0]), ttl > 0 ? ttl : 0.5, resetInMs];
     } catch {
       return countInMemory(name, windowSeconds, nowMs, spend);
     }
+  };
+  const grantWithReset = async (name: string, limit: number, windowSeconds: number, units: number, nowMs = Date.now()): Promise<FixedWindowGrant> => {
+    const spend = Math.max(1, Math.floor(units));
+    const [spent, , resetInMs] = await count(name, windowSeconds, nowMs, spend);
+    return {
+      granted: Math.min(spend, Math.max(0, limit - (spent - spend))),
+      resetInMs,
+    };
   };
   return {
     async admit(name, limit, windowSeconds, nowMs = Date.now(), units = 1) {
@@ -64,10 +83,9 @@ export function createFixedWindowCounter(): FixedWindowCounter {
       return spent <= limit ? { admitted: true } : { admitted: false, retryAfterSeconds: Math.max(1, Math.ceil(ttlSeconds)) };
     },
     async grant(name, limit, windowSeconds, units, nowMs = Date.now()) {
-      const spend = Math.max(1, Math.floor(units));
-      const [spent] = await count(name, windowSeconds, nowMs, spend);
-      return Math.min(spend, Math.max(0, limit - (spent - spend)));
+      return (await grantWithReset(name, limit, windowSeconds, units, nowMs)).granted;
     },
+    grantWithReset,
     clear: () => memory.clear(),
   };
 }

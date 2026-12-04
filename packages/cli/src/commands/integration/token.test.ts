@@ -44,7 +44,7 @@ test("JWT process launch failure does not issue a token", async () => {
   await assert.rejects(deliverAgentTokenToProcess({
     program: "/no-such-raft-jwt-receiver", args: [], timeoutMs: 1000, env: {}, io: memoryIo().io,
     issue: async () => { calls++; return issued; },
-  }), { code: "PROCESS_START_FAILED" });
+  }), { code: undefined, message: "Could not start the JWT receiving program" });
   assert.equal(calls, 0);
 });
 
@@ -61,11 +61,11 @@ test("JWT receiver nonzero exit and timeout are failures rather than successful 
   await assert.rejects(deliverAgentTokenToProcess({
     program: process.execPath, args: ["-e", "require('node:fs').readFileSync(3);process.exit(7)"],
     timeoutMs: 2000, env: {}, io: memoryIo().io, issue: async () => issued,
-  }), { code: "RECEIVER_FAILED" });
+  }), { code: undefined, message: "The JWT receiving program did not complete successfully" });
   await assert.rejects(deliverAgentTokenToProcess({
     program: process.execPath, args: ["-e", "require('node:fs').readFileSync(3);setInterval(()=>{},1000)"],
     timeoutMs: 100, env: {}, io: memoryIo().io, issue: async () => issued,
-  }), { code: "PROCESS_TIMEOUT" });
+  }), { code: undefined, message: "The JWT receiving program was cancelled or timed out" });
 });
 
 
@@ -101,6 +101,6 @@ test("JWT timeout aborts an in-flight issuance request and terminates the receiv
     issue: async (signal) => new Promise((_resolve, reject) => signal.addEventListener("abort", () => {
       aborted = true; reject(new Error("request-aborted"));
     }, { once: true })),
-  }), { code: "PROCESS_TIMEOUT" });
+  }), { code: undefined, message: /cancelled or timed out/ });
   assert.equal(aborted, true);
 });

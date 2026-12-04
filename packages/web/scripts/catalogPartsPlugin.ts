@@ -1,14 +1,16 @@
 import { createHash } from "node:crypto";
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, readFile, writeFile } from "node:fs/promises";
 import { join, posix, resolve } from "node:path";
 import { transformWithOxc } from "vite";
 import type { Plugin } from "vite";
+import { entryModuleId } from "./startupChunkGroups";
 import {
   BOOT_CHUNK_LOADERS,
   BOOT_CHUNK_PAGES,
   CATALOG_GATE,
   CATALOG_PARTS,
   FIRST_PART_PAGES,
+  LOCALE_CATALOGS_ELEMENT_ID,
   idsNamedBy,
   partKey,
   splitCatalog,
@@ -140,9 +142,39 @@ async function readCatalogs(root: string): Promise<Map<string, Record<string, st
   return catalogs;
 }
 
-export function catalogPartsPlugin(): Plugin {
+export interface CatalogPartsPluginOptions {
+  /** Web package root owning `src/i18n/messages` and the boot/first-part page modules. Defaults to Vite's `config.root`. */
+  webRoot?: string;
+  /** Emit unhashed `assets/<locale>-<part>.js` filenames (for Desktop's versioned local `app.asar` to keep OTA deltas minimal). */
+  stableFileNames?: boolean;
+  /**
+   * Inject `<script type="application/json" id="raft-locale-catalogs">` directly into
+   * the built `index.html` during `closeBundle` instead of emitting `.vite/catalog-parts.json`
+   * (used by Desktop, which does not run Web's `bootShellPlugin` / `renderBootShellPage`).
+   */
+  injectIndexHtml?: boolean;
+}
+
+/**
+ * Injects `<script type="application/json" id="raft-locale-catalogs">` before the
+ * first `<script>` in `<head>` (non-executable JSON data block, CSP-safe without
+ * inline-script hashes).
+ */
+export function injectLocaleCatalogsIntoHtml(html: string, map: Readonly<Record<string, string>>): string {
+  const head = /<head>[\s\S]*?<\/head>/.exec(html);
+  if (!head) throw new Error("catalog parts: index.html has no <head>");
+  const script = head[0].search(/<script\b/);
+  if (script < 0) throw new Error("catalog parts: index.html's <head> has no script tag");
+  const at = head.index + script;
+  const json = JSON.stringify(map).replace(/</g, "\\u003c");
+  return `${html.slice(0, at)}<script type="application/json" id="${LOCALE_CATALOGS_ELEMENT_ID}">${json}</script>\n    ${html.slice(at)}`;
+}
+
+export function catalogPartsPlugin(options: CatalogPartsPluginOptions = {}): Plugin {
   let base = "/";
   let root = process.cwd();
+  let outDir = resolve(process.cwd(), "dist");
+  let emittedMap: Record<string, string> | null = null;
   let bootFacades = new Set<string>();
   let firstPartFacades = new Set<string>();
   let first: Set<string> | null = null;
@@ -154,24 +186,27 @@ export function catalogPartsPlugin(): Plugin {
     config: () => ({ define: { __RAFT_CATALOG_PARTS__: "true" } }),
     configResolved(config) {
       base = config.base;
-      root = config.root;
+      root = options.webRoot ?? config.root;
+      outDir = resolve(config.root, config.build.outDir);
     },
     buildEnd(error) {
       if (error) return;
       bootFacades = new Set();
       for (const loader of BOOT_CHUNK_LOADERS) {
-        const info = this.getModuleInfo(resolve(root, loader));
+        const info = this.getModuleInfo(entryModuleId(resolve(root, loader), this));
         if (!info?.dynamicallyImportedIds.length) this.error(`catalog parts: ${loader} (BOOT_CHUNK_LOADERS) is not in the build or loads nothing`);
         for (const id of info!.dynamicallyImportedIds) bootFacades.add(id);
       }
       firstPartFacades = new Set();
       for (const page of FIRST_PART_PAGES) {
-        const id = resolve(root, page);
+        // Windows: resolve gives backslashes, module ids use forward slashes.
+        const id = entryModuleId(resolve(root, page), this);
         if (!this.getModuleInfo(id)) this.error(`catalog parts: ${page} (FIRST_PART_PAGES) is not in the build`);
         firstPartFacades.add(id);
       }
       for (const page of BOOT_CHUNK_PAGES) {
-        const id = resolve(root, page);
+        // Windows: resolve gives backslashes, module ids use forward slashes.
+        const id = entryModuleId(resolve(root, page), this);
         if (!this.getModuleInfo(id)) this.error(`catalog parts: ${page} (BOOT_CHUNK_PAGES) is not in the build`);
         bootFacades.add(id);
       }
@@ -205,13 +240,23 @@ export function catalogPartsPlugin(): Plugin {
         const parts = splitCatalog(catalog, firstIds, bootIds);
         for (const part of CATALOG_PARTS) {
           const source = catalogPartSource(parts[part]);
-          const hash = createHash("sha256").update(source).digest("base64url").slice(0, 8);
-          const fileName = `assets/${locale}-${part}-${hash}.js`;
+          const fileName = options.stableFileNames
+            ? `assets/${locale}-${part}.js`
+            : `assets/${locale}-${part}-${createHash("sha256").update(source).digest("base64url").slice(0, 8)}.js`;
           this.emitFile({ type: "asset", fileName, source });
           map[partKey(locale, part)] = `${base}${fileName}`;
         }
       }
-      this.emitFile({ type: "asset", fileName: CATALOG_PARTS_FILE, source: `${JSON.stringify(map, null, 2)}\n` });
+      emittedMap = map;
+      if (!options.injectIndexHtml) {
+        this.emitFile({ type: "asset", fileName: CATALOG_PARTS_FILE, source: `${JSON.stringify(map, null, 2)}\n` });
+      }
+    },
+    async closeBundle() {
+      if (!options.injectIndexHtml || !emittedMap) return;
+      const indexPath = join(outDir, "index.html");
+      const html = await readFile(indexPath, "utf8");
+      await writeFile(indexPath, injectLocaleCatalogsIntoHtml(html, emittedMap));
     },
   };
 }

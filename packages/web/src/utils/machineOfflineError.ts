@@ -1,7 +1,8 @@
 import type { IntlShape } from "react-intl";
 import { useMachineStore } from "../store/machineStore";
+import { refusalSentenceOf } from "./apiErrorResponse";
 
-/** The server refused because the agent's Computer is offline (409 `machine_offline`, e.g. POST /agents/:id/start). */
+/** The server refused because the agent's Computer is offline (409 `machine_offline`, listed, e.g. POST /agents/:id/start). */
 export function isMachineOfflineError(error: unknown): boolean {
   const response = (error as { response?: { status?: number; data?: { code?: unknown } } } | null)?.response;
   return response?.data?.code === "machine_offline";
@@ -20,6 +21,5 @@ export function noteMachineOfflineRefusal(error: unknown, machineId: string | nu
 
 /** What to say about a Start the server refused for another reason: its own words, else the generic failure. */
 export function startRefusalText(error: unknown, formatMessage: IntlShape["formatMessage"]): string {
-  const said = (error as { response?: { data?: { error?: unknown } } } | null)?.response?.data?.error;
-  return typeof said === "string" && said ? said : formatMessage({ id: "agent.detail.startAgentFailed" });
+  return refusalSentenceOf(error) ?? formatMessage({ id: "agent.detail.startAgentFailed" });
 }

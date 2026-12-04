@@ -1,3 +1,4 @@
+import { schedulePaidLifecycleForServer } from "./paidLifecycleService";
 import { agentFindableBy } from "./agentMemberListPolicy";
 import { JointActorUnavailableError, lockJointUsersFirst, prepareJointHumanMembershipMirror } from "./jointHumanMembershipMirror";
 import { NotificationLevelError, setLevel as setNotificationLevel } from "./notifications/settings";
@@ -11,16 +12,19 @@ import { ISSUER_LEFT_SERVER_REVOKE_REASON, revokeAgentCredentialsIssuedBy } from
 import { clearComputerOwnershipOf } from "./computerOwnerService";
 import { liveLegacyMachinesRegisteredBy, revokeComputerKeyInTransaction, revokeLegacyMachineKeysOfDepartingRegistrant, type DetachedComputer } from "./computerKeyRevocation";
 import { findAgentsBoundToMachines } from "./computerAgents";
+import { cancelHandoversToDepartingDesignee, findComputersHandedOverBy, notifyHandoversToDepartedDesignee, type DepartedDesigneeHandover } from "./computerHandoverService";
 import { closeDeviceSessionKeys } from "./deviceSessionKeys";
 import { createHash } from "crypto";
 import { eq, and, asc, isNull, inArray, sql, count, ne, or, lt } from "drizzle-orm";
 import { headcountAgent } from "./agentMemberListPolicy";
 import { getDb, type DatabaseExecutor, type DatabaseTransaction } from "../db/index";
+import { lockActorMembershipRow } from "../lib/actorMembershipFence";
 import { sqlUuidOrNull } from "../db/sqlUuid";
 import { CURRENT_CONTRACT_VERSION } from "./serverSetupStateService";
-import { computers, machines, servers, serverMembers, serverMembershipDepartures, serverMemberRoleAuditEvents, serverAgentMembers, users, channels, channelHumans, messages, agents, subscriptions, threadFollows, oauthAccessTokens, oauthUserConsents, oauthLinkPreviewDeclines, jointChannelServers, userNotificationLevelVersions } from "../db/schema";
+import { computers, machines, servers, serverMembers, serverMembershipDepartures, serverMemberRoleAuditEvents, serverAgentMembers, users, channels, channelHumans, messages, agents, subscriptions, threadFollows, oauthAccessTokens, oauthUserConsents, oauthLinkPreviewDeclines, jointChannelServers, userNotificationLevelVersions, managedMcpCredentials, managedMcpPersonalGrants, oauthClientInstalls } from "../db/schema";
 import { emitAppFacingMemberEvents, kickAppNotificationDelivery } from "./appNotificationDeliveryService";
-import { ALL_CHANNEL_TEAM_THRESHOLD, DEPRECATED_GRAVATAR_HASH, canTransitionServerRole, currentDate, hasServerCapability, isAdminOrOwner, isOwnerRole, isRaftThemeId, MEMBER_REMOVAL_IMPACT_MAX_COMPUTER_NAMES, parseChannelSideLayout, type ChannelSideLayout, type MemberRemovalImpact, type RaftThemeId, type ServerRole } from "@botiverse/raft-shared";
+import { recordAppInstallationRemoval } from "./appInstallationRemovals";
+import { ALL_CHANNEL_TEAM_THRESHOLD, DEPRECATED_GRAVATAR_HASH, canTransitionServerRole, currentDate, hasServerCapability, isAdminOrOwner, isOwnerRole, isRaftThemeId, MEMBER_REMOVAL_IMPACT_MAX_COMPUTER_NAMES, parseChannelSideLayout, type ChannelSideLayout, type MemberAttachedComputer, type MemberRemovalImpact, type RaftThemeId, type RailMobilePlaceKey, type RailPlaceKey, type ServerRole } from "@botiverse/raft-shared";
 import { untracedDbQuery, type DbQueryTracer } from "../tracing/dbQueryTrace";
 import * as serverAgreementService from "./serverAgreementService";
 import { refreshSubscriptionForServerIfStale } from "./billingService";
@@ -32,6 +36,8 @@ import { newAuditOperationId, recordIntegrationAuditEvent, recordSystemAgentRole
 import { recordChannelMembershipsEnded, type ChannelMembershipEndAudit, type EndedChannelMembership } from "./channelMembershipAudit";
 import { announceSeatJoinBlocksForSeatChange } from "./listChangedRealtime";
 import { assertHumanAccountRoom } from "./deploymentUserLimit";
+import { bumpAgentConfigRevision } from "./agentConfigRevision";
+import { mobileRailPlacesUpdateColumns, railPlacesUpdateColumns } from "./railPlacesService";
 
 export interface SidebarOrderPreferences {
   channelOrder: string[];
@@ -218,6 +224,58 @@ interface RemoveMemberOptions {
    * caller restarts instead of locking out of order.
    */
   lockedJointIds?: readonly string[];
+  /**
+   * The person's leaving (`self`) or an owner or admin removing them
+   * (`admin`): refused (MemberHasComputerError, 409 `member_has_computer`)
+   * while they are the Attached by of a live Computer here, read under their
+   * member row's lock (prepareMemberRemoval). With `revokeComputerIds`
+   * (`admin` only) the remover confirmed these Computers go with the removal:
+   * when they are exactly the live ones, and the remover's role (read under
+   * their own member row's lock) may revoke each, as revoke-computer-key
+   * allows, their keys are revoked with it (`via: "member_removed_by_admin"`,
+   * the removal's operation id). The agents on them stay bound and offline.
+   * The Guest-channel paths, the external-invite release and account
+   * deletion leave it unset.
+   */
+  computerGuard?: { by: "self" } | { by: "admin"; revokeComputerIds?: readonly string[] };
+}
+
+/** Who a `member_has_computer` refusal stopped: the person leaving, or an owner or admin removing them. */
+export type MemberHasComputerRefusedBy = "self" | "admin";
+
+/**
+ * Refused: the person leaving, or being removed, is still the Attached by
+ * (授权人) of live Computers on the server. Each must be handed over or
+ * deleted first; an owner or admin may name them all (`revokeComputers`) to
+ * disconnect them with the removal. `computers` is the fresh list, read under
+ * the person's member row lock.
+ */
+export class MemberHasComputerError extends Error {
+  readonly code = "member_has_computer";
+  constructor(readonly by: MemberHasComputerRefusedBy, readonly computers: MemberAttachedComputer[]) {
+    const n = computers.length;
+    const what = n === 1 ? "1 Computer" : `${n} Computers`;
+    const it = n === 1 ? "it" : "them";
+    super(n === 0
+      // The remover named Computers this member no longer has (deleted or disconnected meanwhile): their list is read again.
+      ? "The Computers you named are no longer attached by this member. Review the list again before removing them."
+      : by === "self"
+        ? `You attached ${what} on this server. Delete ${it} before you leave.`
+        : `This member attached ${what} on this server. Delete ${it}, or disconnect ${it} with the removal, before removing them.`);
+    this.name = "MemberHasComputerError";
+  }
+}
+
+/**
+ * Refused: the remover named the member's Computers to disconnect with the
+ * removal, but the role read under their member row's lock may not revoke
+ * them (it changed since the route's check). Nothing changes.
+ */
+export class MemberRemovalComputerRevokeDeniedError extends Error {
+  constructor() {
+    super("member_removal_computer_revoke_denied");
+    this.name = "MemberRemovalComputerRevokeDeniedError";
+  }
 }
 
 export async function createServer(name: string, slug: string, ownerId: string) {
@@ -1098,7 +1156,7 @@ export async function addMember(
 
     if (role !== "guest") {
       const entitlement = await getServerBillingEntitlement(db, serverId);
-      const usage = await getServerBillingUsage(db, serverId);
+      const usage = await getServerBillingUsage(db, serverId, entitlement.pricing);
       assertHumanCapacityAvailable(entitlement, usage);
     }
 
@@ -1206,6 +1264,7 @@ export async function addMember(
     // one more person count.
     if (inserted) await assertHumanAccountRoom(db, userId, { serverId, previousRole: null });
 
+    if (inserted && role === "owner") schedulePaidLifecycleForServer(serverId, [userId]);
     return !!inserted;
   };
 
@@ -1250,14 +1309,28 @@ export interface RemovedMemberEffects {
   revokedCredentialAgentIds: string[];
   /** The Computers this person attached here, revoked with the membership: what to close after commit. */
   revokedComputers: { agentIds: string[]; machineIds: string[]; detached: DetachedComputer[] };
-  /** Set when a membership ended: its MCP Connections still signed in as the person are told about after commit. */
+  /** Revoked because the remover named them (`member_removed_by_admin`; not in `revokedComputers.detached`): told about as such. Only an owner's or admin's removal sets it. */
+  disconnectedComputers?: DetachedComputer[];
+  /** Set when a membership ended: its MCP Connections are revoked (personal) or told about (shared) after commit. */
   departedAt?: Date;
+  /** Personal MCP Connections this member owned on this Server when the membership ended (revoked after commit, RFC 087 §7.3). */
+  departedPersonalMcpConnectionIds?: string[];
+  /** Personal grants cleared (and configRevision bumped) in-tx for those Connections (connectionId -> agentIds), for post-commit audit. */
+  departedPersonalMcpGrants?: Record<string, string[]>;
+  /** Audit operation id of the removal, carried to post-commit personal MCP Connection audit rows. */
+  operationId?: string;
+  /** Pending handovers to the departed person, canceled with the membership: their Attached by is told after commit. */
+  departedDesigneeHandovers?: DepartedDesigneeHandover[];
 }
 
 export interface RemovedMember {
   archivedAssistantIds: string[];
+  /** Tasks the archived assistants had claimed, released with them: the caller sends `task:updated` (broadcastTasksUpdated). */
+  releasedTaskIds: string[];
   /** Computers taken offline with the membership; the caller tells the owners of the agents on them (computerDetachedNotices.ts). */
   detachedComputers: DetachedComputer[];
+  /** Those the remover named and disconnected with the removal (`member_removed_by_admin`): owners and admins are told who removed whom. */
+  disconnectedComputers: DetachedComputer[];
 }
 
 export async function removeMember(serverId: string, userId: string, options: RemoveMemberOptions = {}): Promise<RemovedMember> {
@@ -1270,7 +1343,7 @@ export async function removeMember(serverId: string, userId: string, options: Re
     await lockJointUsersFirst(tx, { userIds: [userId, options.actorUserId] });
     return removeMemberInTransaction(tx, serverId, userId, options);
   });
-  if (!effects) return { archivedAssistantIds: [], detachedComputers: [] };
+  if (!effects) return { archivedAssistantIds: [], releasedTaskIds: [], detachedComputers: [], disconnectedComputers: [] };
   return finishRemovedMember(serverId, userId, effects);
 }
 
@@ -1318,6 +1391,25 @@ export async function prepareMemberRemoval(
     WHERE id = ${serverId}
     FOR SHARE
   `);
+  // Revoking the person's Computers with the removal re-authorizes the remover
+  // under their own member row's lock (below). Both rows are taken here, in
+  // user id order (as transitionMemberRole and
+  // lockServerMembershipsAfterChannel take two member rows): the target's FOR
+  // UPDATE, the remover's FOR SHARE (it is only read, and a share lock does
+  // not hold back the remover's other fenced writes). Taking the target's and
+  // then the remover's would deadlock two admins removing each other at once;
+  // in id order the second waits on the first's lower row instead. The
+  // target's FOR UPDATE below is then re-entrant.
+  const revokesComputers = options.computerGuard?.by === "admin" && options.computerGuard.revokeComputerIds !== undefined;
+  if (revokesComputers && options.actorUserId && options.actorUserId !== userId) {
+    for (const id of [userId, options.actorUserId].sort()) {
+      if (id === userId) {
+        await tx.execute(sql`SELECT 1 FROM server_members WHERE server_id = ${serverId} AND user_id = ${id} FOR UPDATE`);
+      } else {
+        await tx.execute(sql`SELECT 1 FROM server_members WHERE server_id = ${serverId} AND user_id = ${id} FOR SHARE`);
+      }
+    }
+  }
   const memberRows = await tx.execute<{ role: string; guest_channel_id: string | null }>(sql`
     SELECT role, guest_channel_id
     FROM server_members
@@ -1329,6 +1421,32 @@ export async function prepareMemberRemoval(
   if (options.onlyIfGuestBoundTo !== undefined
     && (removedRole !== "guest" || memberRows.rows[0]?.guest_channel_id !== options.onlyIfGuestBoundTo)) {
     return null;
+  }
+  // Under the member row's lock, the one a Computer's attach takes (FOR SHARE,
+  // computerCredentialService): the list cannot grow before this commit.
+  let revokeConfirmedBy: PreparedMemberRemoval["revokeConfirmedBy"] = null;
+  if (options.computerGuard && removedRole !== undefined) {
+    const attached = await findLiveComputersAttachedBy(tx, serverId, userId);
+    const guard = options.computerGuard;
+    const named = guard.by === "admin" ? guard.revokeComputerIds : undefined;
+    // Named Computers must be exactly the live ones, none included: a remover who
+    // saw Computers that are gone now is refused with the (empty) list, not
+    // removed with a notice about Computers this removal did not disconnect.
+    if (named !== undefined && attached.length === 0) throw new MemberHasComputerError(guard.by, attached);
+    if (attached.length > 0) {
+      const namedSet = new Set(named ?? []);
+      if (!named || namedSet.size !== attached.length || attached.some((computer) => !namedSet.has(computer.id))) {
+        throw new MemberHasComputerError(guard.by, attached);
+      }
+      // The remover may revoke each, as revoke-computer-key allows (canManageComputer `remove`):
+      // its controller is the person being removed, so it is the remover's role, read under the lock taken above.
+      const actorUserId = options.actorUserId;
+      if (!actorUserId) throw new MemberRemovalComputerRevokeDeniedError();
+      const actorRole = await lockActorMembershipRow(tx, serverId, actorUserId, "share");
+      const { computerActorAllowed } = await import("./computerControlAuthorization");
+      if (!computerActorAllowed({ userId: actorUserId, role: actorRole }, userId, "remove")) throw new MemberRemovalComputerRevokeDeniedError();
+      revokeConfirmedBy = { actorUserId, actorRole };
+    }
   }
   // An exit: with source exit on, the person also leaves every J this server
   // was their last live source of (audited below with the other ended joints).
@@ -1353,6 +1471,7 @@ export async function prepareMemberRemoval(
     guestChannelId: memberRows.rows[0]?.guest_channel_id ?? null,
     mirrorHumans,
     jointsBefore: jointsBefore.rows,
+    revokeConfirmedBy,
   };
 }
 
@@ -1365,6 +1484,8 @@ export interface PreparedMemberRemoval {
   guestChannelId: string | null;
   mirrorHumans: Awaited<ReturnType<typeof prepareJointHumanMembershipMirror>>;
   jointsBefore: ReadonlyArray<{ jointChannelId: string; localChannelId: string; hostServerId: string }>;
+  /** The owner or admin who named every live Computer to revoke with the removal (computerGuard.revokeComputerIds), with their role read under lock; null otherwise. */
+  revokeConfirmedBy: { actorUserId: string; actorRole: ServerRole } | null;
 }
 
 /**
@@ -1382,6 +1503,8 @@ export async function executeMemberRemoval(tx: DatabaseTransaction, prepared: Pr
     revokedCredentialAgentIds: [],
     revokedComputers: { agentIds: [], machineIds: [], detached: [] },
   };
+  const disconnected: DetachedComputer[] = [];
+  effects.disconnectedComputers = disconnected;
   const endedChannels: EndedChannelMembership[] = [];
 
   const serverChannelIds = await tx
@@ -1484,6 +1607,7 @@ export async function executeMemberRemoval(tx: DatabaseTransaction, prepared: Pr
     eq(serverMembers.serverId, serverId),
     eq(serverMembers.userId, userId),
   ));
+  if (removedRole === "owner") schedulePaidLifecycleForServer(serverId, [userId]);
   // Every audit event this removal writes (channel memberships, membership,
   // revoked credentials, departed assistants) shares one operation id.
   const reason = options.reason ?? "removed";
@@ -1523,6 +1647,55 @@ export async function executeMemberRemoval(tx: DatabaseTransaction, prepared: Pr
 
   if (removedRole === undefined) return { ...effects, announced: false };
   effects.departedAt = departedAt;
+  effects.operationId = audit.operationId;
+  // Personal MCP Connections owned by the departing member on this Server: captured under the
+  // removal so a fast rejoin can never have its new Connection swept by a late finishRemovedMember.
+  // Also clear their grants and mark the Connections needs_auth in this commit so even a crash or
+  // transient disconnect failure after commit can never resurrect them if the person rejoins;
+  // finishRemovedMember then wipes OAuth tokens under the credential lease and deletes the rows.
+  const personalConnectionIds = (await tx
+    .select({ id: managedMcpCredentials.id })
+    .from(managedMcpCredentials)
+    .where(and(
+      eq(managedMcpCredentials.serverId, serverId),
+      eq(managedMcpCredentials.ownerKind, "personal"),
+      eq(managedMcpCredentials.ownerUserId, userId),
+    ))
+    .orderBy(asc(managedMcpCredentials.createdAt), asc(managedMcpCredentials.id)))
+    .map((row) => row.id);
+  effects.departedPersonalMcpConnectionIds = personalConnectionIds;
+  if (personalConnectionIds.length > 0) {
+    const personalGrants = await tx
+      .select({ connectionId: managedMcpPersonalGrants.connectionId, agentId: managedMcpPersonalGrants.agentId })
+      .from(managedMcpPersonalGrants)
+      .where(and(
+        eq(managedMcpPersonalGrants.serverId, serverId),
+        inArray(managedMcpPersonalGrants.connectionId, personalConnectionIds),
+      ));
+    const grantsByConnection: Record<string, string[]> = {};
+    for (const grant of personalGrants) {
+      grantsByConnection[grant.connectionId] = [...(grantsByConnection[grant.connectionId] ?? []), grant.agentId];
+    }
+    const allGrantAgentIds = [...new Set(personalGrants.map((grant) => grant.agentId))];
+    effects.departedPersonalMcpGrants = grantsByConnection;
+    await tx.delete(managedMcpPersonalGrants).where(and(
+      eq(managedMcpPersonalGrants.serverId, serverId),
+      inArray(managedMcpPersonalGrants.connectionId, personalConnectionIds),
+    ));
+    if (allGrantAgentIds.length > 0) await bumpAgentConfigRevision(tx, allGrantAgentIds);
+    await tx.update(managedMcpCredentials)
+      .set({
+        authStatus: "needs_auth",
+        credentialVersion: sql`${managedMcpCredentials.credentialVersion} + 1`,
+        updatedAt: departedAt,
+      })
+      .where(and(
+        eq(managedMcpCredentials.serverId, serverId),
+        eq(managedMcpCredentials.ownerKind, "personal"),
+        eq(managedMcpCredentials.ownerUserId, userId),
+        inArray(managedMcpCredentials.id, personalConnectionIds),
+      ));
+  }
   // A seat freed: the server's seat notices show only while the seats are full.
   if (removedRole !== "guest") await announceSeatJoinBlocksForSeatChange(tx, serverId);
   // A Guest leaving can leave its channel with no Guest, no longer external:
@@ -1567,7 +1740,10 @@ export async function executeMemberRemoval(tx: DatabaseTransaction, prepared: Pr
   // Computers this person owned here become Public (Computer owner v1, #wg-rbac:#32); each change audited.
   await clearComputerOwnershipOf(tx, { userId, serverId, reason: "owner_left_server", actorUserId: auditActorId, audit });
   // Every live Computer this person attached here is revoked, as its "Revoke
-  // Computer key" does (computerKeyRevocation.ts): the key and what its machine
+  // Computer key" does. Leaving and an owner or admin removing someone refuse
+  // while there is one (computerGuard) unless the remover named them all
+  // (`member_removed_by_admin`); otherwise this is for the paths that do not
+  // ask (a Guest's channel removal, the external-invite release), as it does (computerKeyRevocation.ts): the key and what its machine
   // minted, each audited under this removal's operation id. The machine and its
   // agents stay bound; the connection closes after commit. Their Computers on
   // other servers are untouched. A demotion revokes nothing.
@@ -1577,16 +1753,19 @@ export async function executeMemberRemoval(tx: DatabaseTransaction, prepared: Pr
     .where(liveComputersAttachedBy(serverId, userId))
     .orderBy(asc(computers.id));
   const computerReach = { agentIds: new Set<string>(), machineIds: new Set<string>() };
+  const confirmed = prepared.revokeConfirmedBy;
   for (const computer of attached) {
     const result = await revokeComputerKeyInTransaction(tx, {
       computerId: computer.id,
-      by: { via: "member_removed", actorUserId: auditActorId, actorRole: audit.actorRole, departureReason: reason },
+      by: confirmed
+        ? { via: "member_removed_by_admin", actorUserId: confirmed.actorUserId, actorRole: confirmed.actorRole }
+        : { via: "member_removed", actorUserId: auditActorId, actorRole: audit.actorRole, departureReason: reason },
       now: departedAt,
       operationId: audit.operationId,
     });
     for (const agentId of result?.reach.agentIds ?? []) computerReach.agentIds.add(agentId);
     for (const machineId of result?.reach.machineIds ?? []) computerReach.machineIds.add(machineId);
-    if (result?.detached) effects.revokedComputers.detached.push(result.detached);
+    if (result?.detached) (confirmed ? disconnected : effects.revokedComputers.detached).push(result.detached);
   }
   // And every legacy machine key (`sk_machine_*`) they registered here, with
   // what those machines minted (#wg-rbac:#78): the key acted for them, as the
@@ -1604,6 +1783,15 @@ export async function executeMemberRemoval(tx: DatabaseTransaction, prepared: Pr
   effects.revokedComputers.detached.push(...legacy.detached);
   effects.revokedComputers.agentIds = [...computerReach.agentIds];
   effects.revokedComputers.machineIds = [...computerReach.machineIds];
+  // Handovers of Computers here to this person die with the membership (#599
+  // PR B, `designee_left`); after the Computer rows above, as the lock order goes.
+  effects.departedDesigneeHandovers = await cancelHandoversToDepartingDesignee(tx, {
+    serverId,
+    userId,
+    actorUserId: auditActorId,
+    operationId: audit.operationId,
+    now: departedAt,
+  });
 
   const auditActor = auditActorId ? { type: "human" as const, id: auditActorId } : { type: "system" as const };
   const auditSource = auditActorId ? "web" as const : "system" as const;
@@ -1656,19 +1844,36 @@ export async function countLiveComputersAttachedBy(executor: DatabaseExecutor, s
 }
 
 /**
- * What removing this person from the server, or their leaving it, takes
- * offline (MemberRemovalImpact): the Computers removeMemberInTransaction
- * revokes and the live agents bound to their machines. An agent is the
+ * The live Computers the person is the Attached by of here, by name, each
+ * with the live agents on its machine and how many are not the person's own
+ * (findAgentsBoundToMachines): the list `member_has_computer` refuses with.
+ */
+export async function findLiveComputersAttachedBy(executor: DatabaseExecutor, serverId: string, userId: string): Promise<MemberAttachedComputer[]> {
+  const rows = await executor
+    .select({ id: computers.id, machineId: computers.machineId, name: computers.name })
+    .from(computers)
+    .where(liveComputersAttachedBy(serverId, userId))
+    .orderBy(asc(computers.name), asc(computers.id));
+  const machineIds = [...new Set(rows.flatMap((row) => (row.machineId ? [row.machineId] : [])))];
+  const bound = await findAgentsBoundToMachines(executor, machineIds, userId);
+  return rows.map((row) => {
+    const onIt = row.machineId ? bound.filter((agent) => agent.machineId === row.machineId) : [];
+    return { ...row, agentCount: onIt.length, othersAgentCount: onIt.filter((agent) => !agent.ownedByActor).length };
+  });
+}
+
+/**
+ * What removing this person from the server, or their leaving it, involves
+ * (MemberRemovalImpact): the Computers they are the Attached by of, which
+ * block it (`blocking`, listed in `attachedComputers`), and the legacy
+ * machines the removal revokes, with the live agents bound to them. An agent is the
  * person's own when they created it or it is their personal assistant
  * (findAgentsBoundToMachines); every other one, another person's or one an
  * agent created, counts in othersAgents. No agent is named.
  */
 export async function getMemberRemovalImpact(serverId: string, userId: string): Promise<MemberRemovalImpact> {
-  const attached = await getDb()
-    .select({ name: computers.name, machineId: computers.machineId })
-    .from(computers)
-    .where(liveComputersAttachedBy(serverId, userId))
-    .orderBy(asc(computers.name), asc(computers.id));
+  const attachedComputers = await findLiveComputersAttachedBy(getDb(), serverId, userId);
+  const attached: Array<{ name: string; machineId: string | null }> = attachedComputers.map(({ name, machineId }) => ({ name, machineId }));
   // And the legacy machines they registered here, whose keys the removal revokes too (#wg-rbac:#78).
   const legacy = await getDb()
     .select({ name: machines.name, machineId: machines.id })
@@ -1683,6 +1888,9 @@ export async function getMemberRemovalImpact(serverId: string, userId: string): 
     agents: bound.length,
     othersAgents: bound.filter((agent) => !agent.ownedByActor).length,
     computerNames: attached.slice(0, MEMBER_REMOVAL_IMPACT_MAX_COMPUTER_NAMES).map((computer) => computer.name),
+    blocking: attachedComputers.length > 0,
+    attachedComputers,
+    handedOverComputers: await findComputersHandedOverBy(getDb(), serverId, userId),
   };
 }
 
@@ -1695,18 +1903,32 @@ export async function finishRemovedMember(serverId: string, userId: string, effe
     for (const agentId of departed.agentIds) await broadcastAgentCredentialRevocation(agentId);
   }
   await revokeSocketAccess({ userId, removedFromServerId: serverId });
+  if (effects.departedDesigneeHandovers?.length) await notifyHandoversToDepartedDesignee(serverId, effects.departedDesigneeHandovers);
   // After commit: close the revoked credentials' open streams on every replica.
   for (const agentId of effects.revokedCredentialAgentIds) {
     await broadcastAgentCredentialRevocation(agentId);
   }
   // The revoked Computers' connections and what their machines minted, on every replica.
   await closeDeviceSessionKeys({ agentIds: effects.revokedComputers.agentIds, machineIds: effects.revokedComputers.machineIds });
-  // MCP Connections that still act as the person: their admins and the person are told; nothing is revoked. Never throws.
+  // RFC 087 §7.3: personal MCP Connections belong only to this member here — tokens then rows go
+  // on leave; shared Connections they signed in stay and are told about below. Neither throws.
   if (effects.departedAt) {
-    const { noticeConnectionsOfDepartedMember } = await import("./managedMcpSignedInBy");
+    const { noticeConnectionsOfDepartedMember, revokePersonalConnectionsOfDepartedMember } = await import("./managedMcpSignedInBy");
+    await revokePersonalConnectionsOfDepartedMember({
+      serverId,
+      userId,
+      connectionIds: effects.departedPersonalMcpConnectionIds,
+      preClearedAgentIds: effects.departedPersonalMcpGrants,
+      operationId: effects.operationId,
+    });
     await noticeConnectionsOfDepartedMember({ serverId, userId, departedAt: effects.departedAt });
   }
-  return { archivedAssistantIds: departed?.agentIds ?? [], detachedComputers: effects.revokedComputers.detached };
+  return {
+    archivedAssistantIds: departed?.agentIds ?? [],
+    releasedTaskIds: departed?.releasedTaskIds ?? [],
+    detachedComputers: effects.revokedComputers.detached,
+    disconnectedComputers: effects.disconnectedComputers ?? [],
+  };
 }
 
 /**
@@ -1926,7 +2148,7 @@ export async function transitionMemberRoleInTransaction(
   const removedAllChannelIds: string[] = [];
   if (target.role === "guest" && input.nextRole !== "guest") {
     const entitlement = await getServerBillingEntitlement(tx, input.serverId);
-    const usage = await getServerBillingUsage(tx, input.serverId);
+    const usage = await getServerBillingUsage(tx, input.serverId, entitlement.pricing);
     assertHumanCapacityAvailable(entitlement, usage);
   }
   const [updated] = await tx
@@ -1942,6 +2164,7 @@ export async function transitionMemberRoleInTransaction(
     ))
     .returning();
   if (!updated) throw new ServerMemberRoleTransitionError("transition_forbidden");
+  if (target.role === "owner" || input.nextRole === "owner") schedulePaidLifecycleForServer(input.serverId, [input.targetUserId]);
   await mirrorHumans.apply([input.targetUserId], { actorUserId: input.actorUserId });
   // To or from Guest takes or frees a seat (the seat notices show only while
   // full), and any role change changes which notices this person is shown
@@ -2834,9 +3057,16 @@ export async function updateMemberSidebarOrder(
   serverId: string,
   userId: string,
   updates: Partial<SidebarOrderPreferences>,
+  /** The person's places (railPlacesService.ts): the whole list (null = back to the account's order), written only while the stored version is `expectedVersion`. */
+  placesUpdate?: { keys: RailPlaceKey[] | null; expectedVersion: number },
+  /** The phone-and-tablet list (railPlacesService.ts): the keys (null = back to the default), written only while its own stored version is `expectedVersion`. */
+  mobilePlacesUpdate?: { keys: RailMobilePlaceKey[] | null; expectedVersion: number },
 ): Promise<SidebarOrderPreferences | null> {
   const db = getDb();
-  const payload: Partial<typeof serverMembers.$inferInsert> = {};
+  const payload: Partial<typeof serverMembers.$inferInsert> = {
+    ...(placesUpdate ? railPlacesUpdateColumns(placesUpdate.keys) : {}),
+    ...(mobilePlacesUpdate ? mobileRailPlacesUpdateColumns(mobilePlacesUpdate.keys) : {}),
+  };
   const updatesPinnedState = updates.pinnedSortMode !== undefined
     || updates.pinned !== undefined
     || updates.pinnedChannelIds !== undefined
@@ -2922,13 +3152,16 @@ export async function updateMemberSidebarOrder(
     return getMemberSidebarOrder(serverId, userId);
   }
 
-  const memberPredicate = updatesSectionState && updates.sectionsVersion !== undefined
-    ? and(
-        eq(serverMembers.serverId, serverId),
-        eq(serverMembers.userId, userId),
-        eq(serverMembers.sidebarSectionsVersion, updates.sectionsVersion),
-      )
-    : and(eq(serverMembers.serverId, serverId), eq(serverMembers.userId, userId));
+  // A versioned write (sections, places, the phone-and-tablet places) lands
+  // only on the version it read; none of the request's fields are written
+  // otherwise.
+  const memberPredicate = and(
+    eq(serverMembers.serverId, serverId),
+    eq(serverMembers.userId, userId),
+    updatesSectionState && updates.sectionsVersion !== undefined ? eq(serverMembers.sidebarSectionsVersion, updates.sectionsVersion) : undefined,
+    placesUpdate ? eq(serverMembers.railPlacesVersion, placesUpdate.expectedVersion) : undefined,
+    mobilePlacesUpdate ? eq(serverMembers.mobileRailPlacesVersion, mobilePlacesUpdate.expectedVersion) : undefined,
+  );
 
   const [member] = await db
     .update(serverMembers)
@@ -3013,7 +3246,8 @@ export async function deleteServer(serverId: string, options: { deletedByUserId?
 
 /**
  * deleteServer's transaction: the tombstone, the members' removal announced
- * to apps, the joint mirror and the local billing row, in the caller's
+ * to apps, each App installation's removal (record and `installation.removed`),
+ * the joint mirror and the local billing row, in the caller's
  * transaction. The caller cancels the Stripe subscription (outside any
  * transaction) and, when `announced`, kicks app delivery after commit. Null
  * when there is no such server.
@@ -3032,13 +3266,20 @@ export async function softDeleteServerInTransaction(tx: DatabaseTransaction, ser
     ? await announceServerDeletionToApps(tx, serverId)
     : false;
 
+  const deletedAt = new Date();
   const [updated] = existing.deletedAt == null
     ? await tx
       .update(servers)
-      .set({ deletedAt: new Date() })
+      .set({ deletedAt })
       .where(and(eq(servers.id, serverId), isNull(servers.deletedAt)))
       .returning()
     : [];
+  // Every App installed here is told its installation is gone, and its later
+  // calls say so (appInstallationRemovals.ts). The installation rows stay
+  // until the closed-server purge uninstalls them.
+  if (updated) {
+    await recordServerDeletionForApps(tx, serverId, deletedAt);
+  }
 
   // An account deletion's cleanup passes no person: the system retires them.
   await mirrorHumans.apply(undefined, options.deletedByUserId ? { actorUserId: options.deletedByUserId } : {});
@@ -3049,13 +3290,29 @@ export async function softDeleteServerInTransaction(tx: DatabaseTransaction, ser
 
   // The local billing row and tombstone are one commit. A failure here rolls
   // the tombstone back instead of hiding a half-deleted server from retries.
-  await tx.delete(subscriptions).where(eq(subscriptions.serverId, serverId));
+  const removedSubscriptions = await tx.delete(subscriptions).where(eq(subscriptions.serverId, serverId)).returning({ payer: subscriptions.createdByUserId });
+  if (updated || removedSubscriptions.length) schedulePaidLifecycleForServer(serverId, removedSubscriptions.flatMap(row => row.payer ? [row.payer] : []));
 
   return {
     server: updated ?? existing,
     newlyDeleted: Boolean(updated),
     announced,
   };
+}
+
+async function recordServerDeletionForApps(tx: DatabaseExecutor, serverId: string, deletedAt: Date): Promise<void> {
+  const installations = await tx.select({ id: oauthClientInstalls.id, clientId: oauthClientInstalls.clientId })
+    .from(oauthClientInstalls)
+    .where(eq(oauthClientInstalls.serverId, serverId));
+  for (const installation of installations) {
+    await recordAppInstallationRemoval(tx, {
+      installationId: installation.id,
+      clientId: installation.clientId,
+      serverId,
+      removedAt: deletedAt,
+      reason: "server_deleted",
+    });
+  }
 }
 
 async function announceServerDeletionToApps(tx: DatabaseExecutor, serverId: string): Promise<boolean> {

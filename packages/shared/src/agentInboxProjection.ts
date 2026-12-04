@@ -3,7 +3,7 @@
 // the server's External Agent inbox notice push, so both render the same rows.
 import type { AgentInboxFlag, AgentInboxTargetRow } from "./agentInbox";
 import type { AttentionHint } from "./attentionDependencyOracle";
-import { formatAgentMessageTaskRef } from "./agentMessageText";
+import { formatAgentMessageTaskRef, parseAgentExternalSender, type AgentExternalSender } from "./agentMessageText";
 
 export type AgentInboxProjectionMessage = {
   seq?: number;
@@ -15,10 +15,14 @@ export type AgentInboxProjectionMessage = {
   parent_channel_id?: string;
   parent_channel_type?: string;
   parent_channel_name?: string;
+  /** In an Agent Lounge: its agent's current name; the target is then `lounge:@<name>`. */
+  lounge_agent_name?: string | null;
   sender_type?: string;
   senderType?: string;
   sender_name?: string;
   senderName?: string;
+  /** The author is not a Raft account (AgentExternalSender); read through parseAgentExternalSender. */
+  external_sender?: unknown;
   task_number?: number | null;
   task_status?: string | null;
   /** Task v2: tasks hanging under the message (servers with task v2 conversations only). */
@@ -26,6 +30,8 @@ export type AgentInboxProjectionMessage = {
   /** Task v2: the message is in this task's own conversation (its target is the task ref). */
   task_conversation_number?: number | null;
   mentioned?: boolean;
+  /** @mentions the agent by name (a task assignment alone does not); absent from an older Server. */
+  personal_mention?: boolean;
   non_member_mention?: boolean;
   attention_hint?: AttentionHint;
   /**
@@ -34,6 +40,8 @@ export type AgentInboxProjectionMessage = {
    * without a wake are never pushed, so the row's count comes from here.
    */
   third_party_event?: { id?: string; kind?: string; client_id?: string; client_name?: string; inbox_item_target?: string; inbox_item_unread?: number } | null;
+  /** When the message was sent (ISO); read only for `waitingSince`. */
+  timestamp?: string;
   /** Message body; read only by the latest-message previews below. */
   content?: string;
   /** A preview shows text only, so a message with attachments is never shown whole. */
@@ -52,6 +60,8 @@ export type AgentInboxProjectionMessage = {
  */
 export type AgentInboxLatestPreview = {
   senderName?: string;
+  /** The sender is not a Raft account; printed `slack:"Cindy Z"`, never `@…`. */
+  externalSender?: AgentExternalSender;
   text: string;
   truncated: boolean;
 };
@@ -99,7 +109,8 @@ export function projectAgentInboxLatestPreviews(
     const preview = formatAgentInboxPreviewText(message.content);
     if (!preview) continue;
     const senderName = message.sender_name ?? message.senderName;
-    previews.set(target, { ...(senderName ? { senderName } : {}), ...preview });
+    const externalSender = parseAgentExternalSender(message.external_sender);
+    previews.set(target, { ...(senderName ? { senderName } : {}), ...(externalSender ? { externalSender } : {}), ...preview });
   }
   return previews;
 }
@@ -300,6 +311,7 @@ function projectBucket(target: string, messages: readonly AgentInboxProjectionMe
     if (message.non_member_mention === true) flags.add("non_member_mention");
   }
   const attentionHint = [...sorted].reverse().find((message) => message.attention_hint)?.attention_hint;
+  const waiting = sorted.find(isPersonWaitingMessage);
   return stripUndefined({
     target,
     channelId: latest.channel_id ?? latest.parent_channel_id,
@@ -310,10 +322,32 @@ function projectBucket(target: string, messages: readonly AgentInboxProjectionMe
     latestMsgId: messageId(latest),
     latestSeq: messageSeq(latest),
     latestSenderName: latest.sender_name ?? latest.senderName,
+    latestExternalSender: parseAgentExternalSender(latest.external_sender) ?? undefined,
     latestSenderType: normalizeSenderType(latest.sender_type ?? latest.senderType),
+    waitingSince: waiting ? waitingTimestamp(waiting) : undefined,
     flags: [...flags].sort(),
     attentionHint,
   });
+}
+
+/**
+ * A message a person is waiting on the agent with (agentInboxWaiting.ts): a
+ * person sent it, and it is in a DM (or a DM thread) or @mentions the agent
+ * by name (`personal_mention`; `mentioned` alone is also set for a task
+ * assignment, so it does not count, and an older Server that does not send
+ * `personal_mention` marks waiting from DMs only). An agent's DM or mention
+ * is not.
+ */
+function isPersonWaitingMessage(message: AgentInboxProjectionMessage): boolean {
+  if (normalizeSenderType(message.sender_type ?? message.senderType) !== "human") return false;
+  if (message.third_party_event || waitingTimestamp(message) === undefined) return false;
+  const inDm = message.channel_type === "dm" || (message.channel_type === "thread" && message.parent_channel_type === "dm");
+  return inDm || message.personal_mention === true;
+}
+
+function waitingTimestamp(message: AgentInboxProjectionMessage): string | undefined {
+  const at = typeof message.timestamp === "string" ? Date.parse(message.timestamp) : Number.NaN;
+  return Number.isFinite(at) ? new Date(at).toISOString() : undefined;
 }
 
 function compareInboxMessages(a: AgentInboxProjectionMessage, b: AgentInboxProjectionMessage): number {
@@ -322,7 +356,7 @@ function compareInboxMessages(a: AgentInboxProjectionMessage, b: AgentInboxProje
 
 /**
  * The canonical send target of one delivered inbox message (`#name`,
- * `#name:<8hex>`, `dm:@peer`, `dm:@peer:<8hex>`) -- the same string the CLI's
+ * `#name:<8hex>`, `dm:@peer`, `dm:@peer:<8hex>`, `lounge:@agent[:<8hex>]`) -- the same string the CLI's
  * `formatTarget` prints for it and `/send` resolves. DM names are already the
  * recipient-resolved peer refs (with `~agent`/`~human` when disambiguated).
  * Null when the message has no conversation name (e.g. third-party events).
@@ -336,9 +370,11 @@ export function formatInboxMessageTarget(message: AgentInboxProjectionMessage): 
       ? String(message.channel_name).slice("thread-".length)
       : String(message.channel_name));
     if (message.parent_channel_type === "dm") return `dm:@${message.parent_channel_name}:${shortId}`;
+    if (message.lounge_agent_name) return `lounge:@${message.lounge_agent_name}:${shortId}`;
     return `#${message.parent_channel_name}:${shortId}`;
   }
   if (message.channel_type === "dm" && message.channel_name) return `dm:@${message.channel_name}`;
+  if (message.lounge_agent_name && message.channel_name) return `lounge:@${message.lounge_agent_name}`;
   if (message.channel_name) return `#${message.channel_name}`;
   return null;
 }

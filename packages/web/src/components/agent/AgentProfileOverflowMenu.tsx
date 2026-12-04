@@ -3,6 +3,7 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
   PanelAction,
 } from "@botiverse/raft-ui";
@@ -100,6 +101,10 @@ export default function AgentProfileOverflowMenu({
   const moves = useColumnMoveItems(region);
   const foldMessage = messageInMenu && canMessageAgent;
   const menuAlways = foldMessage || moves.length > 0;
+  // The ⋯'s groups (menu order v4): reach the agent (Direct Message, Call, Lounge); Move Left / Right; its runtime.
+  const hasReachItems = foldMessage || Boolean(onCall) || Boolean(onOpenLounge);
+  const hasMoves = moves.length > 0;
+  const hasRuntimeItems = canStartStop || canRestartReset || Boolean(onPauseAssistant);
   if (!canMessageAgent && !hasFoldingCommands && moves.length === 0) return null;
 
   // Header icon buttons are raft-ui PanelAction (44 on a phone, the DS small
@@ -222,6 +227,11 @@ export default function AgentProfileOverflowMenu({
               {loungeLabel}
             </DropdownMenuItem>
           )}
+          {/* In the row's column: Move Left / Move Right where it can move (#189 rule 7), their own group;
+              then the runtime's controls, last. A divider only between groups with items. */}
+          {hasMoves && hasReachItems ? <DropdownMenuSeparator /> : null}
+          <ColumnMoveMenuItems />
+          {hasRuntimeItems && (hasReachItems || hasMoves) ? <DropdownMenuSeparator /> : null}
           {canStartStop && (
             <DropdownMenuItem
               onClick={onStartStop}
@@ -251,8 +261,6 @@ export default function AgentProfileOverflowMenu({
               {pauseAssistantLabel}
             </DropdownMenuItem>
           )}
-          {/* In the row's column: Move Left / Move Right where it can move (#189 rule 7). */}
-          <ColumnMoveMenuItems />
         </DropdownMenuContent>
       </DropdownMenu>
     </div>

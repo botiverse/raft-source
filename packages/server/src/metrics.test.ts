@@ -40,6 +40,8 @@ test("application metrics include privacy-safe deployment identity labels", asyn
   assert.match(metrics, /# HELP slock_attachment_lifecycle_gc_outcomes_total/);
   assert.match(metrics, /# HELP slock_attachment_lifecycle_gc_jobs/);
   assert.match(metrics, /# HELP slock_attachment_lifecycle_gc_oldest_pending_seconds/);
+  assert.match(metrics, /# HELP slock_cpu_profile_cut_duration_seconds/);
+  assert.match(metrics, /# HELP slock_cpu_profile_uploads_total/);
 });
 
 test("git_sha is the release commit, or unknown without a valid build identity", () => {

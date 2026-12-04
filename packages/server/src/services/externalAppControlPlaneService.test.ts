@@ -1,6 +1,5 @@
 import { newSlackMentionAuthorizationId } from "./slackMentionReconcileState";
-import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
+import { dbTestEveryCase as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
@@ -31,15 +30,6 @@ import {
   markExternalOAuthExchangeUnknown,
   resolveExternalBindingAuthority,
 } from "./externalAppControlPlaneService";
-
-
-beforeEach(async () => {
-  await openTestDatabase("pglite://");
-});
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 async function seedControlPlane() {
   const [owner] = await getDb()

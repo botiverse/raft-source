@@ -1,7 +1,7 @@
 // Idle task reminder (#wg-task-v2:#9): the per-task decision, without a
 // database. Change-based: a task is listed when it is newly the agent's, when
 // someone else acted after the agent, or when it went untouched past a
-// threshold (30m todo / in_review, 2h in_progress, then 8h, then daily); a
+// threshold (30m todo / in_review, 1h in_progress, then 4h, then daily); a
 // recorded reminder is never repeated for the same news; a new session lists
 // everything once; background tasks pause the "untouched" reminders only.
 import assert from "node:assert/strict";
@@ -37,14 +37,14 @@ function decide(f: IdleTaskReminderFacts, record: IdleTaskReminderRecord | null,
   return decideIdleTaskReminder(f, record, { now: at(nowMs), freshSession: opts.freshSession ?? false, staleSuspended: opts.staleSuspended ?? false });
 }
 
-test("idleTaskStaleStep: first threshold per status, then 8h, then one step a day", () => {
+test("idleTaskStaleStep: first threshold per status, then 4h, then one step a day", () => {
   assert.equal(idleTaskStaleStep("todo", 29 * MIN), 0);
   assert.equal(idleTaskStaleStep("todo", 30 * MIN), 1);
   assert.equal(idleTaskStaleStep("in_review", 30 * MIN), 1);
-  assert.equal(idleTaskStaleStep("in_progress", 2 * HOUR - 1), 0);
-  assert.equal(idleTaskStaleStep("in_progress", 2 * HOUR), 1);
-  assert.equal(idleTaskStaleStep("in_progress", 8 * HOUR - 1), 1);
-  assert.equal(idleTaskStaleStep("todo", 8 * HOUR), 2);
+  assert.equal(idleTaskStaleStep("in_progress", HOUR - 1), 0);
+  assert.equal(idleTaskStaleStep("in_progress", HOUR), 1);
+  assert.equal(idleTaskStaleStep("in_progress", 4 * HOUR - 1), 1);
+  assert.equal(idleTaskStaleStep("todo", 4 * HOUR), 2);
   assert.equal(idleTaskStaleStep("todo", DAY - 1), 2);
   assert.equal(idleTaskStaleStep("todo", DAY), 3);
   assert.equal(idleTaskStaleStep("todo", 2 * DAY), 4);
@@ -75,11 +75,11 @@ test("the agent's own claim is not news; it goes stale from the claim", () => {
   assert.deepEqual(stale?.record, { seenOthersActionAt: null, staleSinceAt: T0, staleStep: 1 });
 });
 
-test("untouched: each threshold is reminded once (30m, 8h, then daily); the agent's own action restarts the clock", () => {
+test("untouched: each threshold is reminded once (30m, 4h, then daily); the agent's own action restarts the clock", () => {
   const own = facts({ myLastActionAt: T0, assignment: { at: T0, bySelf: true, actorHandle: null }, othersLastAction: null });
   const first = decide(own, null, 31 * MIN)!;
-  assert.equal(decide(own, first.record, 2 * HOUR), null, "still the first threshold");
-  const second = decide(own, first.record, 8 * HOUR)!;
+  assert.equal(decide(own, first.record, 4 * HOUR - MIN), null, "still the first threshold");
+  const second = decide(own, first.record, 4 * HOUR)!;
   assert.equal(second.reason, "stale");
   assert.equal(second.record.staleStep, 2);
   assert.equal(decide(own, second.record, 20 * HOUR), null);
@@ -96,10 +96,11 @@ test("untouched: each threshold is reminded once (30m, 8h, then daily); the agen
   assert.deepEqual(again.record, { seenOthersActionAt: null, staleSinceAt: at(HOUR), staleStep: 1 });
 });
 
-test("in_progress goes stale after 2h, not 30m", () => {
+test("in_progress goes stale after 1h, not 30m", () => {
   const working = facts({ status: "in_progress", myLastActionAt: T0, assignment: { at: T0, bySelf: true, actorHandle: null }, othersLastAction: null });
-  assert.equal(decide(working, null, HOUR), null);
-  assert.equal(decide(working, null, 2 * HOUR + MIN)?.reason, "stale");
+  assert.equal(decide(working, null, 31 * MIN), null);
+  assert.equal(decide(working, null, HOUR - MIN), null);
+  assert.equal(decide(working, null, HOUR + MIN)?.reason, "stale");
 });
 
 test("someone else acted after the agent's last action; again only for a newer action", () => {
@@ -198,16 +199,17 @@ function unassigned(overrides: Partial<IdleTaskReminderFacts> = {}): IdleTaskRem
   };
 }
 
-test("no assignee: the first threshold is 8h for a todo, 2h for in_progress, then the same 8h and daily", () => {
+test("no assignee: the first threshold is 8h for a todo, 1h for in_progress, then the same 4h and daily", () => {
   assert.equal(IDLE_TASK_REMINDER_UNASSIGNED_TODO_FIRST_STALE_MS, 8 * HOUR);
   assert.equal(idleTaskStaleStep("todo", 8 * HOUR - 1, true), 0);
-  assert.equal(idleTaskStaleStep("todo", 8 * HOUR, true), 2, "the first threshold and the 8h one are the same reminder");
+  assert.equal(idleTaskStaleStep("todo", 8 * HOUR, true), 2, "the first threshold is past the 4h one: one reminder covers both");
   assert.equal(idleTaskStaleStep("todo", DAY - 1, true), 2);
   assert.equal(idleTaskStaleStep("todo", DAY, true), 3);
   assert.equal(idleTaskStaleStep("todo", 2 * DAY, true), 4);
-  assert.equal(idleTaskStaleStep("in_progress", 2 * HOUR - 1, true), 0);
-  assert.equal(idleTaskStaleStep("in_progress", 2 * HOUR, true), 1);
-  assert.equal(idleTaskStaleStep("in_progress", 8 * HOUR, true), 2);
+  assert.equal(idleTaskStaleStep("in_progress", HOUR - 1, true), 0);
+  assert.equal(idleTaskStaleStep("in_progress", HOUR, true), 1);
+  assert.equal(idleTaskStaleStep("in_progress", 4 * HOUR - 1, true), 1);
+  assert.equal(idleTaskStaleStep("in_progress", 4 * HOUR, true), 2);
   // An assigned todo keeps its 30m.
   assert.equal(idleTaskStaleStep("todo", 30 * MIN), 1);
 });
@@ -227,14 +229,14 @@ test("no assignee, todo: reminded at 8h, a day and two days, once each; nothing 
   assert.equal(decide(todo, second.record, 2 * DAY)?.record.staleStep, 4);
 });
 
-test("no assignee, in_progress: reminded at 2h, 8h, a day", () => {
+test("no assignee, in_progress: reminded at 1h, 4h, a day", () => {
   const working = unassigned({ status: "in_progress" });
-  assert.equal(decide(working, null, 2 * HOUR - 1), null);
-  const first = decide(working, null, 2 * HOUR)!;
+  assert.equal(decide(working, null, HOUR - 1), null);
+  const first = decide(working, null, HOUR)!;
   assert.equal(first.reason, "stale");
   assert.equal(first.record.staleStep, 1);
-  assert.equal(decide(working, first.record, 8 * HOUR - 1), null);
-  const second = decide(working, first.record, 8 * HOUR)!;
+  assert.equal(decide(working, first.record, 4 * HOUR - 1), null);
+  const second = decide(working, first.record, 4 * HOUR)!;
   assert.equal(second.record.staleStep, 2);
   assert.equal(decide(working, second.record, DAY)?.record.staleStep, 3);
 });
@@ -298,7 +300,8 @@ test("no assignee: a task the in_review retirement moved is not due, even for a 
 test("no assignee: due only from the first threshold on; a task assigned to the agent always counts", () => {
   assert.equal(isIdleTaskDue(unassigned(), at(8 * HOUR - 1)), false);
   assert.equal(isIdleTaskDue(unassigned(), at(8 * HOUR)), true);
-  assert.equal(isIdleTaskDue(unassigned({ status: "in_progress" }), at(2 * HOUR)), true);
+  assert.equal(isIdleTaskDue(unassigned({ status: "in_progress" }), at(HOUR - 1)), false);
+  assert.equal(isIdleTaskDue(unassigned({ status: "in_progress" }), at(HOUR)), true);
   assert.equal(isIdleTaskDue(facts(), at(0)), true);
 });
 

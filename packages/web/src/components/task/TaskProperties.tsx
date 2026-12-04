@@ -6,12 +6,13 @@ import type { MessageId } from "../../i18n/messages";
 
 import AvatarSlot from "../ui/AvatarSlot";
 import SectionEyebrow from "../ui/SectionEyebrow";
+import Tooltip from "../ui/Tooltip";
+import { useTimeFormatter } from "../../hooks/useTimeFormatter";
 import { useChannelMembers } from "../../hooks/useChannelMembers";
 import { useAuthStore } from "../../store/authStore";
 import { useTaskStore } from "../../store/taskStore";
 import type { Task, TaskHistoryEvent, TaskStatus } from "../../store/taskStore";
 import { useServerPermissions } from "../../hooks/useServerPermissions";
-import { TASK_V2_CONVERSATIONS_FLAG_KEY, useServerFeatureFlag } from "../../store/serverFeatureFlags";
 import { DescriptionDetails, DescriptionItem, DescriptionList, DescriptionTerm } from "@botiverse/raft-ui";
 
 import InlineBadgeEditor from "../InlineBadgeEditor";
@@ -58,7 +59,7 @@ function mentionLabel(name: string): string {
   return `@${name}`;
 }
 
-export default function TaskProperties({ task, sourceRow, trailingRows, assigneeAsPerson = false, onOpenProfile }: {
+export default function TaskProperties({ task, sourceRow, trailingRows, createdAt, compact = false, assigneeAsPerson = false, onOpenProfile }: {
   task: Task;
   /** Task v2 dialog: the assignee's avatar opens their profile, as a sender's
    *  avatar does in a conversation. It is a button of its own beside the
@@ -69,8 +70,14 @@ export default function TaskProperties({ task, sourceRow, trailingRows, assignee
   assigneeAsPerson?: boolean;
   /** Task v2: the Source fact, placed after Assignee (absent: no row). */
   sourceRow?: React.ReactNode;
-  /** Task v2: facts after Created by (Created at, Earlier discussion). */
+  /** Task v2: facts after Created by (Earlier discussion). */
   trailingRows?: React.ReactNode;
+  /** Task v2: when the task was created, shown on the creator's name instead
+   *  of a row of its own (cindyz, #wg-task-v2:37dd627b: the head took the
+   *  reading room above the conversation). */
+  createdAt?: string;
+  /** Task v2 head: History sits closer to the properties. */
+  compact?: boolean;
 }) {
   const { formatMessage } = useIntl();
   const currentUser = useAuthStore((s) => s.user);
@@ -119,11 +126,10 @@ export default function TaskProperties({ task, sourceRow, trailingRows, assignee
       ? formatMessage({ id: "task.permissions.done" })
       : undefined;
   const currentUserId = currentUser?.id;
-  const taskV2 = useServerFeatureFlag(TASK_V2_CONVERSATIONS_FLAG_KEY).enabled;
   const statusOptions = useMemo(
-    () => getTaskStatusOptions(task, currentUserId, canManageServer, taskV2)
+    () => getTaskStatusOptions(task, currentUserId, canManageServer)
       .map((option) => ({ id: option.id, label: formatMessage({ id: option.labelId }) })),
-    [task, currentUserId, canManageServer, taskV2, formatMessage],
+    [task, currentUserId, canManageServer, formatMessage],
   );
 
   const unassignedLabel = formatMessage({ id: "task.properties.unassigned" });
@@ -186,7 +192,7 @@ export default function TaskProperties({ task, sourceRow, trailingRows, assignee
       type="button"
       onClick={() => onOpenProfile(claimedByKind, claimedById)}
       aria-label={formatMessage({ id: "task.properties.openAssigneeProfile" }, { name: assigneeDisplay })}
-      className="shrink-0 self-center rounded-sticker outline-none hover:brightness-90 focus-visible:shadow-focus"
+      className="shrink-0 self-center rounded-sticker outline-none group/avatar-trigger focus-visible:shadow-focus"
       data-testid="task-properties-assignee-avatar"
     >
       <TaskAssigneeAvatar task={task} identity={assigneeIdentity} />
@@ -390,14 +396,14 @@ export default function TaskProperties({ task, sourceRow, trailingRows, assignee
       {sourceRow}
 
       <PropertyRow label={formatMessage({ id: "task.properties.createdBy" })}>
-        <span>{createdByDisplay}</span>
+        {createdAt ? <TaskCreatedByWithTime name={createdByDisplay} createdAt={createdAt} /> : <span>{createdByDisplay}</span>}
       </PropertyRow>
       {trailingRows}
     </DescriptionList>
     {task.readOnlyReason && <p className="mt-2 text-caption text-foreground-hint" data-testid="task-readonly-reason">
       {formatMessage({ id: "task.permissions.historicalJoint" })}
     </p>}
-    <div className="pt-4"><SectionEyebrow as="button" className="flex w-full items-center gap-1 rounded-sticker text-left outline-none hover:text-foreground focus-visible:shadow-focus" aria-expanded={historyOpen} onClick={toggleHistory}><span>{formatMessage({ id: "task.properties.history" })}</span>{historyOpen ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}</SectionEyebrow>
+    <div className={compact ? "pt-2" : "pt-4"}><SectionEyebrow as="button" className="flex w-full items-center gap-1 rounded-sticker text-left outline-none hover:text-foreground focus-visible:shadow-focus" aria-expanded={historyOpen} onClick={toggleHistory}><span>{formatMessage({ id: "task.properties.history" })}</span>{historyOpen ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}</SectionEyebrow>
       {historyOpen && <div className="mt-3 w-full">{historyError ? <p className="text-caption text-warning-strong">{formatMessage({ id: "task.history.error" })}</p> : visibleHistory.length === 0 ? <p className="text-caption text-foreground-hint">{formatMessage({ id: "task.history.empty" })}</p> : <HistoryTimeline history={visibleHistory} resolveName={displayNameFor} />}</div>}
     </div>
   </>);
@@ -407,6 +413,23 @@ export function TimelineText({ text, bold = false, className = "" }: { text: str
   const ref = useRef<HTMLSpanElement>(null); const [open, setOpen] = useState(false); const [long, setLong] = useState(false);
   useLayoutEffect(() => { const el = ref.current; if (!el) return; const measure = () => setLong(el.scrollHeight > (Number.parseFloat(window.getComputedStyle(el).lineHeight) || 16) + 1); measure(); window.addEventListener("resize", measure); return () => window.removeEventListener("resize", measure); }, [text]);
   return <span className={`block ${className}`}><button type="button" className={`text-left ${bold ? "font-bold" : ""}`} onClick={() => long && setOpen((v) => !v)}><span ref={ref} className={`whitespace-pre-wrap break-words ${long && !open ? "line-clamp-1" : ""}`}>{text}</span>{long && (open ? <ChevronDown className="ml-1 inline" size={12} aria-hidden="true" /> : <ChevronRight className="ml-1 inline" size={12} aria-hidden="true" />)}</button></span>;
+}
+
+/** The creator's name, with the creation time in a tooltip and for screen
+ *  readers (it is also the first entry of History). */
+function TaskCreatedByWithTime({ name, createdAt }: { name: string; createdAt: string }) {
+  const { formatMessage } = useIntl();
+  const { formatMediumDateTime24 } = useTimeFormatter();
+  const when = formatMediumDateTime24(createdAt);
+  const label = formatMessage({ id: "task.properties.createdAtValue" }, { time: when });
+  return (
+    <Tooltip content={label}>
+      <span data-testid="task-modal-created-at">
+        {name}
+        <time dateTime={createdAt} className="sr-only">{label}</time>
+      </span>
+    </Tooltip>
+  );
 }
 
 export function TimelineDetail({ event, resolveName, formatMessage }: { event: TaskHistoryEvent; resolveName: (type: "agent" | "user", id: string) => string | null; formatMessage: ReturnType<typeof useIntl>["formatMessage"] }) {

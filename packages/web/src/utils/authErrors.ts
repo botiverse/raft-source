@@ -1,5 +1,11 @@
-export function isAuthErrorStatus(status: number | undefined): boolean {
-  return status === 401 || status === 403;
+/**
+ * The answer that ends a session: 401, whatever its code (an unknown 401
+ * too, so a revoked sign-in can't linger). A 403 never does: it refuses
+ * one thing to a session that is still good (account_deletion_pending,
+ * SSO_REQUIRED, or a sentence to show; authStore restoreRefusal).
+ */
+export function isSessionEndedStatus(status: number | undefined): boolean {
+  return status === 401;
 }
 
 export class MissingRefreshTokenError extends Error {

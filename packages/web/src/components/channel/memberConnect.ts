@@ -1,28 +1,26 @@
-import { EXTERNAL_CHANNELS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import api from "../../api/client";
 import type { MessageId } from "../../i18n/messages";
 import type { Channel } from "../../store/channelStore";
-import { useServerFeatureFlag } from "../../store/serverFeatureFlags";
 import type { Server } from "../../store/serverStore";
 import { useServerStore } from "../../store/serverStore";
 import { DEFAULT_COMMUNITY_SERVER_SLUG, CHINESE_COMMUNITY_SERVER_SLUG } from "../../utils/communityServers";
-import { apiErrorCode, apiErrorStatus, approverErrorMessage, refusalAsError } from "../externalInvite/externalInviteAccept";
-import type { ServerConnectOutcome, ServerOwnerRef } from "../externalInvite/externalInviteAccept";
+import { refusalSentenceOf } from "../../utils/apiErrorResponse";
+import { apiErrorStatus, approverErrorMessage, listedCodeOf, refusalAsError } from "../externalInvite/externalInviteAccept";
+import type { RefusalMessage, ServerConnectOutcome, ServerOwnerRef } from "../externalInvite/externalInviteAccept";
 
 /**
  * A channel member connects a server they own or administer to the channel,
  * no host approval (#wg-rbac:#36, design Wef3ZksBhcoE6GVV4nCskn, entry C:
  * the Connected servers ⋯ menu). POST /channels/:id/connect-my-servers
  * (`:id` the viewer's own copy) answers each chosen server on its own. The
- * route is behind the host's external_channels_v1 and answers 404 for anyone
- * not in the channel; there is no list endpoint for a member, so the servers offered are derived here from the viewer's
+ * route answers 404 for anyone not in the channel; there is no list endpoint for a member, so the servers offered are derived here from the viewer's
  * own servers and the channel's connected ones, by the server's rule
  * (listConnectableServers: not the host, not connected, no community server,
  * owner or admin to connect it).
  */
 
-type MemberConnectChannel = Pick<Channel, "id" | "name" | "type" | "serverId" | "archivedAt" | "joined" | "jointServers">;
+type MemberConnectChannel = Pick<Channel, "id" | "name" | "type" | "serverId" | "archivedAt" | "joined" | "jointServers"> & Partial<Pick<Channel, "jointRole">>;
 
 /** Why a server of the viewer's is listed but can't be chosen. */
 export type MemberConnectRowState = "eligible" | "connected" | "notAdmin";
@@ -74,20 +72,60 @@ export function memberConnectRows(
 
 /**
  * Whether the Connected servers ⋯ offers Connect your servers, and what the
- * dialog lists: external_channels_v1 on (read for the current server), the
- * viewer in the channel, and at least one server they can connect. Off, the entry is
- * not drawn at all (no greyed item).
+ * dialog lists: the viewer in the channel, and at least one server they can
+ * connect. Otherwise the entry is not drawn at all (no greyed item).
  */
 export function useMemberConnectRows(channel: MemberConnectChannel | null | undefined): { available: boolean; rows: MemberConnectRow[] } {
-  const external = useServerFeatureFlag(EXTERNAL_CHANNELS_FEATURE_FLAG_KEY).enabled;
   const servers = useServerStore((s) => s.servers);
   const currentServerId = useServerStore((s) => s.current?.id ?? null);
-  if (!external) return { available: false, rows: NO_ROWS };
   const rows = memberConnectRows(channel, servers, currentServerId);
   return { available: rows.some((row) => row.state === "eligible"), rows };
 }
 
-const NO_ROWS: MemberConnectRow[] = [];
+/**
+ * A public channel takes no member's server (#16635). The servers of the
+ * viewer's that Connect your servers would let them choose once it is
+ * private (the same rule: owner or admin, not the host, not connected, no
+ * community server), so the invite dialog can still offer the link and the
+ * dialog say to make the channel private first (cindyz, #wg-rbac:#127).
+ * Empty for any other channel.
+ */
+export function useMemberConnectRowsOncePrivate(channel: MemberConnectChannel | null | undefined): MemberConnectRow[] {
+  const servers = useServerStore((s) => s.servers);
+  const currentServerId = useServerStore((s) => s.current?.id ?? null);
+  if (channel?.type !== "channel") return [];
+  return memberConnectRows({ ...channel, type: "private" }, servers, currentServerId).filter((row) => row.state === "eligible");
+}
+
+/** What ConnectYourServersDialog takes besides its close, for a caller that opens it itself. */
+export interface MemberConnectDialogEntry {
+  channelId: string;
+  /** Without its #. */
+  channelName: string;
+  channelType: "joint" | "private";
+  hostName: string;
+  guest: boolean;
+  rows: MemberConnectRow[];
+}
+
+/**
+ * The Guest's way in from Add member (cindyz): a Guest of the host bound to
+ * this channel can't add members, so Add member opens Connect your servers
+ * instead, with a create-a-server action. Null for anyone else, and where the
+ * channel takes no member's server; the rows may be empty (the dialog's empty
+ * list, plus create). The server enforces who may connect.
+ */
+export function useGuestConnectEntry(channel: MemberConnectChannel | null | undefined): MemberConnectDialogEntry | null {
+  const current = useServerStore((s) => s.current);
+  const { rows } = useMemberConnectRows(channel);
+  if (current?.role !== "guest" || !isMemberConnectChannel(channel, current.id)) return null;
+  // A Guest is bound to the host's copy: only there is this the host.
+  if (channel.type === "joint" && channel.jointRole !== "host") return null;
+  const hostName = channel.type === "joint"
+    ? channel.jointServers?.find((server) => server.role === "host")?.serverName || current.name
+    : current.name;
+  return { channelId: channel.id, channelName: channel.name, channelType: channel.type === "joint" ? "joint" : "private", hostName, guest: true, rows };
+}
 
 /**
  * A server of the viewer's at the free plan's one external channel (design v4
@@ -110,10 +148,12 @@ const NO_LIMITS: ReadonlyMap<string, MemberConnectLimit> = new Map();
  * the dialog is open; the rows stay the ones derived here (memberConnectRows)
  * and take each server's limit from it. An older server has no such route
  * (404), and nothing is at its limit until Connect is refused, as before.
+ * `enabled` false: not read (a public channel, which the route refuses).
  */
-export function useMemberConnectLimits(channelId: string): ReadonlyMap<string, MemberConnectLimit> {
+export function useMemberConnectLimits(channelId: string, enabled = true): ReadonlyMap<string, MemberConnectLimit> {
   const [limits, setLimits] = useState<{ channelId: string; byServer: ReadonlyMap<string, MemberConnectLimit> } | null>(null);
   useEffect(() => {
+    if (!enabled) return undefined;
     let live = true;
     api.get<ConnectMyServersList>(`/channels/${channelId}/connect-my-servers`)
       .then(({ data }) => {
@@ -129,7 +169,7 @@ export function useMemberConnectLimits(channelId: string): ReadonlyMap<string, M
     return () => {
       live = false;
     };
-  }, [channelId]);
+  }, [channelId, enabled]);
   return limits?.channelId === channelId ? limits.byServer : NO_LIMITS;
 }
 
@@ -139,51 +179,59 @@ export async function connectMyServers(channelId: string, serverIds: string[]): 
   return data.servers;
 }
 
-// ── What a refusal says ──
+/**
+ * POST /channels/:id/connect-new-server: create a server (the caller its
+ * owner, as POST /api/servers takes a name and slug) and connect it, answered
+ * as connect-my-servers plus the new server's id. A refusal after the server
+ * exists names it (apiErrorServerId): the caller keeps it.
+ */
+export async function connectNewServer(channelId: string, input: { name: string; slug: string }): Promise<{ serverId: string; servers: ServerConnectOutcome[] }> {
+  const { data } = await api.post<{ serverId: string; servers: ServerConnectOutcome[] }>(`/channels/${channelId}/connect-new-server`, input);
+  return data;
+}
 
-/** A whole request refused: by code, else by status. `closed`: the route is gone for this viewer (flag off, not in the channel). */
-export function memberConnectRequestError(err: unknown): { id: MessageId; closed: boolean } {
-  const code = apiErrorCode(err);
-  if (code === "guest_has_computer") return { id: "channel.memberConnect.error.guestHasComputer", closed: true };
-  if (code === "channel_not_invitable") return { id: "channel.memberConnect.error.notAllowed", closed: true };
-  if (code === "invalid_input") return { id: "serverConnectRequest.error.generic", closed: false };
+// ── What a refusal says ──
+// The server's sentence (its codes only picked wording, #wg-ax:#13 P3), else
+// a short local line by status. Values for the local lines: {channel} (with #).
+
+type Refused = Extract<ServerConnectOutcome, { state: "refused" }>;
+
+/**
+ * A whole request refused. `closed`: the route is gone for this viewer.
+ * refusal-ok: by status, a 403 or 404 (the flag off, not in the channel) closes
+ * the form, and 429 is "too many tries"; channel_archived (listed) closes the
+ * host's form too.
+ */
+function connectRequestError(err: unknown, closed: boolean): RefusalMessage & { closed: boolean } {
   const status = apiErrorStatus(err);
-  if (status === 404 || status === 403) return { id: "channel.memberConnect.error.notAllowed", closed: true };
-  if (status === 429) return { id: "externalInvite.error.tooManyAttempts", closed: false };
-  return { id: "serverConnectRequest.error.generic", closed: false };
+  const gone = status === 403 || status === 404;
+  const id: MessageId = gone ? "channel.memberConnect.error.notAllowed" : status === 429 ? "externalInvite.error.tooManyAttempts" : "serverConnectRequest.error.generic";
+  // A closed form says so in its own words: the route's "not found" reads oddly beside the channel.
+  return { text: gone ? null : refusalSentenceOf(err), id, upgrade: false, closed: gone || closed };
+}
+
+export function memberConnectRequestError(err: unknown): RefusalMessage & { closed: boolean } {
+  return connectRequestError(err, false);
+}
+
+/** The same for the host's own connect (POST /channels/:id/external-connect-servers, the host's owner or admin on a public channel, #wg-rbac:#127). */
+export function hostConnectRequestError(err: unknown): RefusalMessage & { closed: boolean } {
+  return connectRequestError(err, listedCodeOf(err) === "channel_archived");
+}
+
+/** One chosen server's refusal: its sentence, said for that server (the caller names it). */
+export function connectRefusalMessage(outcome: Refused): RefusalMessage {
+  return approverErrorMessage(refusalAsError(outcome), { id: outcome.serverId });
 }
 
 /**
- * One chosen server's refusal, as a sentence: this flow's own words where the
- * actor is the one connecting (no longer an admin, already connected, their
- * membership changed), else the approver's (serverConnectRequest), which
- * speaks to someone connecting a server they administer, and a few of the
- * invitee's (externalInvite). Values: {target}, {channel} (with #), {host}, {max}.
+ * After a refusal, how the row reads: chosen again only where trying again
+ * could help. already_connected (listed) is connected; refusal-ok: a 403 for
+ * one server is "you may not connect it" (no longer its owner or admin).
  */
-const MEMBER_REFUSAL_IDS: Record<string, MessageId> = {
-  server_admin_required: "channel.memberConnect.error.notAdmin",
-  already_connected: "channel.memberConnect.error.alreadyConnected",
-  membership_changed: "channel.memberConnect.error.membershipChanged",
-  server_membership_required: "externalInvite.error.serverMembershipRequired",
-  invalid_server: "externalInvite.error.invalidServer",
-  channel_archived: "externalInvite.error.archived",
-  channel_name_taken: "externalInvite.error.channelNameTaken",
-  channel_full: "serverConnectRequest.error.channelFull",
-  joint_server_limit: "serverConnectRequest.error.channelFull",
-};
-
-export function memberConnectRefusalMessageId(outcome: Extract<ServerConnectOutcome, { state: "refused" }>): MessageId {
-  if (outcome.code && MEMBER_REFUSAL_IDS[outcome.code]) return MEMBER_REFUSAL_IDS[outcome.code];
-  // A limit refusal says whose limit it is; the target is the viewer's own
-  // server, so "upgrade it" is theirs to do. No plan is known here: the
-  // answer's limitServerId decides.
-  return approverErrorMessage(refusalAsError(outcome), { id: outcome.serverId }).id;
-}
-
-/** After a refusal, how the row reads: chosen again only where trying again could help. */
-export function memberConnectRefusalRowState(outcome: Extract<ServerConnectOutcome, { state: "refused" }>): MemberConnectRowState | null {
+export function memberConnectRefusalRowState(outcome: Refused): MemberConnectRowState | null {
   if (outcome.code === "already_connected") return "connected";
-  if (outcome.code === "server_admin_required") return "notAdmin";
+  if (outcome.status === 403) return "notAdmin";
   return null;
 }
 

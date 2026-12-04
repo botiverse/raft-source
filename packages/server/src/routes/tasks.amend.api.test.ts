@@ -1,6 +1,5 @@
 import { fixturePasswordHash } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 /**
  * Editing a task's title and description from the web (Task v2 to-do list,
  * #wg-task-v2:#10; @stdrc 2026-10-31 msg 7bf6030a): PATCH /api/tasks/:taskId.
@@ -89,7 +88,7 @@ function humanHeaders(token: string, serverId: string) {
 }
 
 /** Owner (creator) + member + agent in one public channel, an outsider in the server only, one v2 task. */
-async function setup(slug: string, opts: { taskV2?: boolean } = {}) {
+async function setup(slug: string) {
   const db = getDb();
   const owner = await seedUser(`${slug}-owner`);
   const member = await seedUser(`${slug}-member`);
@@ -102,7 +101,6 @@ async function setup(slug: string, opts: { taskV2?: boolean } = {}) {
   await addHuman(channel.id, member.id);
   const agent = await createAgent(server.id, `${slug}-bot-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
   await addAgent(channel.id, agent.id);
-  if (opts.taskV2 !== false) await enableTaskV2ConversationsForServer(server.id);
   const { tasks: [task] } = await taskService.createTasks(
     channel.id, "user", owner.id, [{ title: `${slug} task`, description: `${slug} details` }],
   );
@@ -302,29 +300,3 @@ test("raft task amend writes the same line as a web edit", async ({ app }) => {
   assert.equal(notice!.messageType, "system");
 });
 
-test("flag off (pre-v2 task): the edit line goes to the host message's thread, its discussion", async ({ app }) => {
-  const { owner, server, task } = await setup("amend-off", { taskV2: false });
-  installRecordingOrchestrator(app.app);
-  const token = await login(app.baseUrl, owner.email);
-
-  const res = await editTask(app.baseUrl, token, server.id, task.id, { title: "Renamed pre-v2" });
-  assert.equal(res.status, 200, await res.clone().text());
-  const row = await readTask(task.id);
-  assert.equal(row.title, "Renamed pre-v2");
-  assert.equal(row.conversationChannelId, null, "no conversation is created with the flag off");
-  assert.ok(row.messageId, "a pre-v2 task has a host message");
-
-  const notice = await waitFor("host-thread line", async () => {
-    const [thread] = await getDb().select({ id: channels.id }).from(channels).where(and(
-      eq(channels.parentMessageId, row.messageId!),
-      eq(channels.type, "thread"),
-    ));
-    if (!thread) return null;
-    const [line] = await getDb().select().from(messages).where(and(
-      eq(messages.channelId, thread.id),
-      eq(messages.systemSubtype, "task.lifecycle_thread"),
-    ));
-    return line ?? null;
-  });
-  assert.equal(notice.content, `✏️ ${owner.displayName} changed the title of #${task.taskNumber} "Renamed pre-v2"`);
-});

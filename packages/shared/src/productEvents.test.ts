@@ -8,10 +8,19 @@ import {
   APP_SETTINGS,
   ARTIFACT_EVENT_KINDS,
   ARTIFACT_FRAMED_EVENT_KINDS,
+  ARTIFACT_OPEN_IN_BROWSER_ACTIONS,
+  ARTIFACT_OPEN_IN_BROWSER_SURFACES,
   ARTIFACT_OPEN_SOURCES,
+  ARTIFACT_PHONE_STATUS_ACTIONS,
+  ARTIFACT_PHONE_STATUS_STATES,
+  ARTIFACT_PHONE_TALK_ACTIONS,
+  ARTIFACT_PHONE_TALK_SURFACES,
   BILLING_ENTRIES,
   BILLING_PORTAL_FROM,
   CHECKOUT_ENTRIES,
+  COMPUTER_CONNECT_ELAPSED_BUCKETS,
+  COMPUTER_CONNECT_STAGES,
+  COMPUTER_CONNECT_VIA,
   COMPUTERS_LIST_RUNTIMES,
   COMPUTERS_LIST_SORT_RUNTIMES,
   NOTIFICATION_SETTINGS_MOBILE_DELAYS,
@@ -27,6 +36,8 @@ import {
   PRODUCT_EVENT_REGISTRY,
   DESKTOP_COMPUTER_MIGRATION_ERROR_CODE_MAX_LENGTH,
   DESKTOP_DOWNLOAD_TARGETS,
+  SOCIAL_SIGNUP_METHODS,
+  SOCIAL_SIGNUP_REFUSED_REASONS,
   DESKTOP_COMPUTER_MIGRATION_ERROR_CODES,
   EXTERNAL_CONNECT_PATHS,
   EXTERNAL_CONNECT_REFUSAL_CODES,
@@ -36,6 +47,10 @@ import {
   SERVER_SETUP_GATE_BLOCK_REASONS,
   SERVER_SETUP_START_RUNTIMES,
   SERVER_SETUP_STEPS,
+  WEB_PREVIEW_ACTION_SURFACES,
+  WEB_PREVIEW_ACTIONS,
+  WEB_PREVIEW_OPEN_VIA,
+  WEB_PREVIEW_PLACEMENTS,
   type ProductEventSpec,
   campaignPath,
   campaignToken,
@@ -53,10 +68,16 @@ test("the product event registry changes only on purpose", () => {
     "account_profile_completed",
     "action_card_action",
     "action_card_shown",
+    "activity_action_selected",
     "activity_item_open",
     "activity_mark",
     "activity_open",
     "agent_create_opened",
+    "agent_migration_cancel_dialog_closed",
+    "agent_migration_cancel_dialog_opened",
+    "agent_migration_dialog_closed",
+    "agent_migration_dialog_opened",
+    "agent_migration_log_opened",
     "announcement_interacted",
     "announcement_shown",
     "app_download_clicked",
@@ -68,7 +89,10 @@ test("the product event registry changes only on purpose", () => {
     "artifact_comment_posted",
     "artifact_frame_loaded",
     "artifact_imported",
+    "artifact_open_in_browser",
     "artifact_opened",
+    "artifact_phone_status",
+    "artifact_phone_talk",
     "artifact_saved_from_attachment",
     "artifact_shared",
     "artifact_viewer_action",
@@ -89,6 +113,7 @@ test("the product event registry changes only on purpose", () => {
     "channel_tab_selected",
     "checkout_started",
     "community_cn_qr_page_view",
+    "computer_connect_progress",
     "computers_list_computer_opened",
     "computers_list_control_changed",
     "computers_list_viewed",
@@ -137,15 +162,21 @@ test("the product event registry changes only on purpose", () => {
     "pwa_install_ios_instruction_dismissed",
     "pwa_install_native_prompt_result",
     "pwa_install_standalone_detected",
+    "send_prompt_closed",
+    "send_prompt_opened",
     "server_created",
     "server_setup_blocked",
     "server_setup_step_action",
     "server_setup_step_shown",
+    "sidebar_action_selected",
+    "social_signup_refused",
     "undo_offered",
     "undo_used",
     "upgrade_prompt_interacted",
     "upgrade_prompt_shown",
     "upload_limit_hit",
+    "web_preview_action",
+    "web_preview_opened",
   ]);
 });
 
@@ -220,6 +251,39 @@ test("desktop_download_requested: a server fact of the route's target, likely_bo
   }
   for (const extra of ["user_agent", "ip", "version", "url", "device_id"]) {
     assert.deepEqual(validateProductEvent("desktop_download_requested", { ...request, [extra]: "x" }, "server"), { ok: false, reason: "unknown_property", property: extra });
+  }
+});
+
+// Nova (2026-11-22): a new person's social sign-up refused for want of terms acceptance (the Raft Desktop dead end).
+test("social_signup_refused: a server fact of the client, the provider and the reason, nothing identifying", () => {
+  const ok = { ok: true, event: "social_signup_refused" };
+  assert.deepEqual([...SOCIAL_SIGNUP_METHODS], ["google", "github", "apple"]);
+  assert.deepEqual([...SOCIAL_SIGNUP_REFUSED_REASONS], ["legal_acceptance_required", "terms_changed"]);
+  for (const platform of ["web", "mobile_web", "pwa", "desktop_app", "ios", "android", "harmonyos", "unknown"]) {
+    for (const method of SOCIAL_SIGNUP_METHODS) {
+      for (const reason of SOCIAL_SIGNUP_REFUSED_REASONS) {
+        assert.deepEqual(validateProductEvent("social_signup_refused", { platform, method, reason }, "server"), ok, `${platform} ${method} ${reason}`);
+      }
+    }
+  }
+  const refusal = { platform: "desktop_app", method: "google", reason: "legal_acceptance_required" };
+  for (const source of ["web", "desktop", "ios", "android", "harmonyos"] as const) {
+    assert.deepEqual(validateProductEvent("social_signup_refused", refusal, source), { ok: false, reason: "source_not_allowed" }, source);
+  }
+  for (const property of ["platform", "method", "reason"]) {
+    const { [property]: _left, ...rest } = refusal as Record<string, unknown>;
+    assert.deepEqual(validateProductEvent("social_signup_refused", rest, "server"), { ok: false, reason: "missing_property", property });
+  }
+  // `email` is account_created's method, never a social one; the reasons are the two answers, not the HTTP error names.
+  for (const [property, value] of [["platform", "electron"], ["method", "email"], ["reason", "LEGAL_ACCEPTANCE_REQUIRED"], ["reason", "registration_disabled"]] as const) {
+    assert.deepEqual(
+      validateProductEvent("social_signup_refused", { ...refusal, [property]: value }, "server"),
+      { ok: false, reason: "invalid_property_value", property },
+      `${property}=${value}`,
+    );
+  }
+  for (const extra of ["email", "provider_user_id", "user_id", "ip", "user_agent", "code", "invited"]) {
+    assert.deepEqual(validateProductEvent("social_signup_refused", { ...refusal, [extra]: "x" }, "server"), { ok: false, reason: "unknown_property", property: extra });
   }
 });
 
@@ -486,7 +550,9 @@ test("upgrade path events name their prompt and action, and checkout carries no 
   assert.equal(validateProductEvent("checkout_started", { ...checkout, opened_from: "agent_card" }, "web").ok, true);
   // A member's request for Pro (the same card, from a person; task #10) is its own opener.
   assert.equal(validateProductEvent("checkout_started", { ...checkout, opened_from: "member_request" }, "web").ok, true);
-  for (const openedFrom of ["paywall", "agent_card_7"]) {
+  // One of Raft's own apps linking to the upgrade (task #30): `app:<id>`, only for a listed app.
+  assert.equal(validateProductEvent("checkout_started", { ...checkout, opened_from: "app:deck" }, "web").ok, true);
+  for (const openedFrom of ["paywall", "agent_card_7", "app:", "app:other", "deck"]) {
     assert.equal(
       validateProductEvent("checkout_started", { ...checkout, opened_from: openedFrom }, "web").ok,
       false,
@@ -691,14 +757,44 @@ test("conversation_header_action_selected: every client, fixed values, a require
   assert.deepEqual(validateProductEvent("conversation_header_action_selected", { ...search, action: "pin" }, "web"), { ok: false, reason: "invalid_property_value", property: "action" });
   assert.deepEqual(validateProductEvent("conversation_header_action_selected", { ...search, action: "settings" }, "web"), { ok: false, reason: "invalid_property_value", property: "action" }, "Settings opening the details is open_details");
   assert.deepEqual(validateProductEvent("conversation_header_action_selected", { ...search, surface: "context_menu" }, "web"), { ok: false, reason: "invalid_property_value", property: "surface" });
-  assert.deepEqual(validateProductEvent("conversation_header_action_selected", { ...search, conversation: "thread" }, "web"), { ok: false, reason: "invalid_property_value", property: "conversation" });
+  assert.deepEqual(validateProductEvent("conversation_header_action_selected", { ...search, conversation: "artifact" }, "web"), { ok: false, reason: "invalid_property_value", property: "conversation" });
   assert.deepEqual(validateProductEvent("conversation_header_action_selected", { ...search, compact: "yes" }, "web"), { ok: false, reason: "invalid_property_value", property: "compact" });
   assert.deepEqual(validateProductEvent("conversation_header_action_selected", { ...search, channel_id: "c-1" }, "web"), { ok: false, reason: "unknown_property", property: "channel_id" });
+
+  // Artea / Nova, 2026-11-21: threads, the announcement strip and the followers popover.
+  for (const [action, surface, conversation] of [["close", "header", "thread"], ["move_left", "more_menu", "thread"], ["scroll_to_start", "title", "thread"], ["remove_follower", "followers_popover", "thread"], ["open_profile", "title", "dm"], ["open_menu", "announcement", "channel"], ["copy_link", "announcement", "channel"], ["expand", "header", "channel"]]) {
+    assert.equal(validateProductEvent("conversation_header_action_selected", { action, surface, conversation, compact: false }, "web").ok, true, `${action} ${surface} ${conversation}`);
+  }
+
+  // Lagoon / Nova, 2026-11-21 (#proj-mobile:7e5fdb23): the native apps' own entries, registered before the apps send them.
+  for (const [action, surface, conversation] of [["copy_name", "title", "dm"], ["open_members", "header", "channel"], ["close_details", "title", "channel"]]) {
+    assert.equal(validateProductEvent("conversation_header_action_selected", { action, surface, conversation, compact: true }, "ios").ok, true, `${action} ${surface} ${conversation}`);
+  }
 
   assert.equal(validateProductEvent("channel_tab_selected", { tab: "tasks", surface: "more_menu", was_active: false, compact: true }, "web").ok, true, "Tasks inside the ⋯");
   assert.equal(validateProductEvent("channel_tab_selected", { tab: "files", surface: "side_card_toggle", was_active: true, compact: false }, "web").ok, true, "the header's toggle, not folded");
   assert.equal(validateProductEvent("channel_tab_selected", { tab: "files", surface: "side_card_toggle", was_active: true }, "ios").ok, true, "an older client without compact");
   assert.deepEqual(validateProductEvent("channel_tab_selected", { tab: "files", surface: "side_card_toggle", was_active: true, compact: 1 }, "web"), { ok: false, reason: "invalid_property_value", property: "compact" });
+});
+
+// Artea / Nova, 2026-11-21: the sidebar's menus and section heads, and an Activity row's menu and buttons.
+test("sidebar_action_selected and activity_action_selected: every client, fixed values, no ids", () => {
+  const pin = { action: "pin", surface: "row_menu", row: "agent_dm" };
+  const done = { action: "done", surface: "row_button" };
+  for (const source of ["web", "desktop", "ios", "android", "harmonyos"] as const) {
+    assert.equal(validateProductEvent("sidebar_action_selected", pin, source).ok, true, source);
+    assert.equal(validateProductEvent("activity_action_selected", done, source).ok, true, source);
+  }
+  assert.deepEqual(validateProductEvent("sidebar_action_selected", pin, "server"), { ok: false, reason: "source_not_allowed" });
+  assert.equal(validateProductEvent("sidebar_action_selected", { action: "sort_alpha", surface: "section_header" }, "web").ok, true, "row is optional");
+  assert.deepEqual(validateProductEvent("sidebar_action_selected", { action: "pin" }, "web"), { ok: false, reason: "missing_property", property: "surface" });
+  assert.deepEqual(validateProductEvent("sidebar_action_selected", { ...pin, row: "thread" }, "web"), { ok: false, reason: "invalid_property_value", property: "row" });
+  assert.deepEqual(validateProductEvent("sidebar_action_selected", { ...pin, channel_id: "c-1" }, "web"), { ok: false, reason: "unknown_property", property: "channel_id" });
+  // Lagoon / Nova, 2026-11-21 (#proj-mobile:7e5fdb23): the native apps' own entries, registered before the apps send them.
+  assert.equal(validateProductEvent("sidebar_action_selected", { action: "open_reorder", surface: "row_menu", row: "channel" }, "android").ok, true, "a row menu's Sort");
+  assert.equal(validateProductEvent("activity_action_selected", { action: "unfollow_artifact", surface: "row_menu" }, "ios").ok, true, "an Artifact row's Unfollow");
+  assert.deepEqual(validateProductEvent("activity_action_selected", { action: "done" }, "web"), { ok: false, reason: "missing_property", property: "surface" });
+  assert.deepEqual(validateProductEvent("activity_action_selected", { ...done, surface: "swipe" }, "web"), { ok: false, reason: "invalid_property_value", property: "surface" }, "swipes are not recorded");
 });
 
 // Ginny/huxijin via Lagoon, 2026-11-12 (#proj-mobile:66f15a50): the store rating prompt request.
@@ -719,7 +815,7 @@ test("app_rating_prompt_requested: iOS and Android only, a required trigger, not
 });
 
 // cindyz via Nova and Lagoon, 2026-11-13 (#proj-mobile:16766892): where an Android install came from.
-test("app_install_source_read: Android only, a required store and fresh_install, campaign values optional", () => {
+test("app_install_source_read: Android and Raft Desktop, a required store and fresh_install, campaign values optional", () => {
   const ok = { ok: true, event: "app_install_source_read" };
   assert.deepEqual(validateProductEvent("app_install_source_read", { store: "direct", fresh_install: true }, "android"), ok);
   assert.deepEqual(
@@ -730,10 +826,14 @@ test("app_install_source_read: Android only, a required store and fresh_install,
     validateProductEvent("app_install_source_read", { store: "google_play", fresh_install: true, utm_source: "raft_build", utm_medium: "website", utm_campaign: "botiverse/raft.js" }, "android"),
     ok,
   );
-  for (const source of ["ios", "harmonyos", "web", "desktop", "server"] as const) {
+  for (const source of ["ios", "harmonyos", "web", "server"] as const) {
     assert.deepEqual(validateProductEvent("app_install_source_read", { store: "direct", fresh_install: true }, source), { ok: false, reason: "source_not_allowed" });
   }
   assert.deepEqual(validateProductEvent("app_install_source_read", { store: "direct", fresh_install: "true" }, "android"), { ok: false, reason: "invalid_property_value", property: "fresh_install" });
+  // Raft Desktop (Nova, 2026-11-22): its own installer link, or unknown, by system.
+  assert.deepEqual(validateProductEvent("app_install_source_read", { store: "unknown", fresh_install: true, os: "macos" }, "desktop"), ok);
+  assert.deepEqual(validateProductEvent("app_install_source_read", { store: "raft_download", fresh_install: true, os: "windows", utm_source: "newsletter", referrer_domain: "example.com" }, "desktop"), ok);
+  assert.deepEqual(validateProductEvent("app_install_source_read", { store: "raft_download", fresh_install: true, os: "win32" }, "desktop"), { ok: false, reason: "invalid_property_value", property: "os" });
   // What Play sends for "no campaign" is not a campaign path: the app leaves it out, the registry would refuse it.
   assert.deepEqual(validateProductEvent("app_install_source_read", { store: "google_play", fresh_install: true, utm_campaign: "(not set)" }, "android"), { ok: false, reason: "invalid_property_value", property: "utm_campaign" });
   assert.deepEqual(validateProductEvent("app_install_source_read", { fresh_install: true }, "android"), { ok: false, reason: "missing_property", property: "store" });
@@ -1072,6 +1172,55 @@ test("Artifact events come from the web with fixed values only, every property r
   assert.deepEqual(web("artifact_frame_loaded", { result: "ok", kind: "html", duration_bucket: 420 }), { ok: false, reason: "invalid_property_value", property: "duration_bucket" });
 });
 
+test("artifact_open_in_browser: temporary 1.30 mobile Artifact Open in browser funnel requires action and surface, no ids or URLs", () => {
+  assert.deepEqual([...ARTIFACT_OPEN_IN_BROWSER_ACTIONS], ["shown", "clicked"]);
+  assert.deepEqual([...ARTIFACT_OPEN_IN_BROWSER_SURFACES], ["native_bar", "web_bar"]);
+  const ok = { ok: true, event: "artifact_open_in_browser" };
+  for (const source of ["web", "desktop", "ios", "android", "harmonyos"] as const) {
+    for (const action of ARTIFACT_OPEN_IN_BROWSER_ACTIONS) {
+      for (const surface of ARTIFACT_OPEN_IN_BROWSER_SURFACES) {
+        assert.deepEqual(validateProductEvent("artifact_open_in_browser", { action, surface }, source), ok, `${source} ${action} ${surface}`);
+      }
+    }
+  }
+  assert.deepEqual(validateProductEvent("artifact_open_in_browser", { action: "shown", surface: "web_bar" }, "server"), { ok: false, reason: "source_not_allowed" });
+  assert.deepEqual(validateProductEvent("artifact_open_in_browser", { surface: "web_bar" }, "ios"), { ok: false, reason: "missing_property", property: "action" });
+  assert.deepEqual(validateProductEvent("artifact_open_in_browser", { action: "clicked" }, "android"), { ok: false, reason: "missing_property", property: "surface" });
+  assert.deepEqual(validateProductEvent("artifact_open_in_browser", { action: "opened", surface: "web_bar" }, "ios"), { ok: false, reason: "invalid_property_value", property: "action" });
+  assert.deepEqual(validateProductEvent("artifact_open_in_browser", { action: "shown", surface: "more_menu" }, "ios"), { ok: false, reason: "invalid_property_value", property: "surface" });
+  for (const extra of ["artifact_id", "url", "title", "version"]) {
+    assert.deepEqual(validateProductEvent("artifact_open_in_browser", { action: "clicked", surface: "web_bar", [extra]: "x" }, "ios"), { ok: false, reason: "unknown_property", property: extra });
+  }
+});
+
+test("artifact_phone_talk & artifact_phone_status: 1.31 phone Artifact funnel and status line across web and native sources, no content or ids (#proj-mobile:#377)", () => {
+  assert.deepEqual([...ARTIFACT_PHONE_TALK_ACTIONS], ["shown", "opened", "sent"]);
+  assert.deepEqual([...ARTIFACT_PHONE_TALK_SURFACES], ["talk_bar", "selection", "list"]);
+  assert.deepEqual([...ARTIFACT_PHONE_STATUS_ACTIONS], ["shown", "pressed"]);
+  assert.deepEqual([...ARTIFACT_PHONE_STATUS_STATES], ["working", "sent", "replied", "published", "drafts", "failed"]);
+
+  for (const source of ["web", "desktop", "ios", "android", "harmonyos"] as const) {
+    assert.deepEqual(validateProductEvent("artifact_phone_talk", { action: "shown", surface: "talk_bar" }, source), { ok: true, event: "artifact_phone_talk" });
+    assert.deepEqual(validateProductEvent("artifact_phone_talk", { action: "opened", surface: "selection" }, source), { ok: true, event: "artifact_phone_talk" });
+    assert.deepEqual(validateProductEvent("artifact_phone_talk", { action: "sent", surface: "list", seconds_since_open: 12 }, source), { ok: true, event: "artifact_phone_talk" });
+    for (const action of ARTIFACT_PHONE_STATUS_ACTIONS) {
+      for (const state of ARTIFACT_PHONE_STATUS_STATES) {
+        assert.deepEqual(validateProductEvent("artifact_phone_status", { action, state }, source), { ok: true, event: "artifact_phone_status" });
+      }
+    }
+  }
+
+  assert.deepEqual(validateProductEvent("artifact_phone_talk", { action: "shown", surface: "talk_bar" }, "server"), { ok: false, reason: "source_not_allowed" });
+  assert.deepEqual(validateProductEvent("artifact_phone_status", { action: "shown", state: "working" }, "server"), { ok: false, reason: "source_not_allowed" });
+  assert.deepEqual(validateProductEvent("artifact_phone_talk", { action: "sent", surface: "talk_bar", seconds_since_open: -1 }, "ios"), { ok: false, reason: "invalid_property_value", property: "seconds_since_open" });
+  assert.deepEqual(validateProductEvent("artifact_phone_talk", { action: "sent", surface: "talk_bar", seconds_since_open: 86_401 }, "android"), { ok: false, reason: "invalid_property_value", property: "seconds_since_open" });
+  assert.deepEqual(validateProductEvent("artifact_phone_talk", { action: "sent", surface: "talk_bar", seconds_since_open: 1.5 }, "web"), { ok: false, reason: "invalid_property_value", property: "seconds_since_open" });
+  for (const extra of ["artifact_id", "text", "body", "url", "title"]) {
+    assert.deepEqual(validateProductEvent("artifact_phone_talk", { action: "sent", surface: "talk_bar", [extra]: "x" }, "ios"), { ok: false, reason: "unknown_property", property: extra });
+    assert.deepEqual(validateProductEvent("artifact_phone_status", { action: "pressed", state: "working", [extra]: "x" }, "android"), { ok: false, reason: "unknown_property", property: extra });
+  }
+});
+
 test("the Artifact event kinds are the shared ArtifactKind and ARTIFACT_FRAMED_KINDS", () => {
   const kinds: Record<ArtifactKind, true> = { html: true, markdown: true, text: true, csv: true, image: true, pdf: true, video: true, other: true };
   assert.deepEqual([...ARTIFACT_EVENT_KINDS].sort(), Object.keys(kinds).sort());
@@ -1192,6 +1341,85 @@ test("computers_list_viewed is a web snapshot of the view, grouping, sort, count
   }
 });
 
+// Move to another computer (cindyz, 2026-11-22): the dialog's funnel before a move starts; agent_migrations holds the rest.
+test("agent migration dialog events are web enums and a capped count, never an agent, computer or server id", () => {
+  const opened = { entry: "agent_panel" };
+  const closed = { entry: "agent_panel", outcome: "started", step: "choose_target", target_count: 2, cloud_offered: false };
+  for (const source of ["web", "desktop"] as const) {
+    assert.equal(validateProductEvent("agent_migration_dialog_opened", opened, source).ok, true, source);
+    assert.equal(validateProductEvent("agent_migration_dialog_closed", closed, source).ok, true, source);
+  }
+  for (const source of ["server", "ios", "android", "harmonyos"] as const) {
+    assert.deepEqual(validateProductEvent("agent_migration_dialog_opened", opened, source), { ok: false, reason: "source_not_allowed" }, source);
+    assert.deepEqual(validateProductEvent("agent_migration_dialog_closed", closed, source), { ok: false, reason: "source_not_allowed" }, source);
+  }
+  for (const entry of ["agent_panel", "retry", "action_card", "computers_rack", "account_deletion"]) {
+    assert.equal(validateProductEvent("agent_migration_dialog_opened", { ...opened, entry }, "web").ok, true, entry);
+  }
+  for (const outcome of ["started", "placed", "pro_required", "dismissed"]) {
+    assert.equal(validateProductEvent("agent_migration_dialog_closed", { ...closed, outcome, step: "start_error" }, "web").ok, true, outcome);
+  }
+  assert.equal(validateProductEvent("agent_migration_dialog_closed", { ...closed, target_count: 0, cloud_offered: true }, "web").ok, true, "only the cloud");
+  assert.deepEqual(validateProductEvent("agent_migration_dialog_opened", { entry: "sidebar" }, "web"), { ok: false, reason: "invalid_property_value", property: "entry" });
+  // The targets are read at the close, not at opening.
+  assert.deepEqual(validateProductEvent("agent_migration_dialog_opened", { ...opened, target_count: 2 }, "web"), { ok: false, reason: "unknown_property", property: "target_count" });
+  for (const [property, value] of Object.entries({ outcome: "failed", step: "review", target_count: 101, cloud_offered: "yes" })) {
+    assert.deepEqual(validateProductEvent("agent_migration_dialog_closed", { ...closed, [property]: value }, "web"), { ok: false, reason: "invalid_property_value", property });
+  }
+  for (const property of Object.keys(opened)) {
+    const props: Record<string, unknown> = { ...opened };
+    delete props[property];
+    assert.deepEqual(validateProductEvent("agent_migration_dialog_opened", props, "web"), { ok: false, reason: "missing_property", property });
+  }
+  for (const property of Object.keys(closed)) {
+    const props: Record<string, unknown> = { ...closed };
+    delete props[property];
+    assert.deepEqual(validateProductEvent("agent_migration_dialog_closed", props, "web"), { ok: false, reason: "missing_property", property });
+  }
+  assert.deepEqual(validateProductEvent("agent_migration_dialog_closed", { ...closed, target_count: -1 }, "web"), { ok: false, reason: "invalid_property_value", property: "target_count" });
+  for (const property of ["agent_id", "machine_id", "target_machine_id", "server_id"]) {
+    assert.deepEqual(validateProductEvent("agent_migration_dialog_closed", { ...closed, [property]: "x" }, "web"), { ok: false, reason: "unknown_property", property });
+  }
+});
+
+// Cancel a running move, and the migration log's links (cindyz, 2026-11-22): web enums and booleans only.
+test("agent migration cancel dialog and log events are web enums and booleans, never an agent, computer or server id", () => {
+  const opened = { hosted: false };
+  const closed = { hosted: true, outcome: "confirmed" };
+  const log = { entry: "agent_panel" };
+  for (const source of ["web", "desktop"] as const) {
+    assert.equal(validateProductEvent("agent_migration_cancel_dialog_opened", opened, source).ok, true, source);
+    assert.equal(validateProductEvent("agent_migration_cancel_dialog_closed", closed, source).ok, true, source);
+    assert.equal(validateProductEvent("agent_migration_log_opened", log, source).ok, true, source);
+  }
+  for (const source of ["server", "ios", "android", "harmonyos"] as const) {
+    assert.deepEqual(validateProductEvent("agent_migration_cancel_dialog_opened", opened, source), { ok: false, reason: "source_not_allowed" }, source);
+    assert.deepEqual(validateProductEvent("agent_migration_cancel_dialog_closed", closed, source), { ok: false, reason: "source_not_allowed" }, source);
+    assert.deepEqual(validateProductEvent("agent_migration_log_opened", log, source), { ok: false, reason: "source_not_allowed" }, source);
+  }
+  for (const outcome of ["confirmed", "kept", "failed"]) {
+    assert.equal(validateProductEvent("agent_migration_cancel_dialog_closed", { ...closed, outcome }, "web").ok, true, outcome);
+  }
+  for (const entry of ["agent_panel", "upgrade_banner", "computer"]) {
+    assert.equal(validateProductEvent("agent_migration_log_opened", { entry }, "web").ok, true, entry);
+  }
+  assert.deepEqual(validateProductEvent("agent_migration_cancel_dialog_closed", { ...closed, outcome: "dismissed" }, "web"), { ok: false, reason: "invalid_property_value", property: "outcome" });
+  assert.deepEqual(validateProductEvent("agent_migration_cancel_dialog_opened", { hosted: "yes" }, "web"), { ok: false, reason: "invalid_property_value", property: "hosted" });
+  assert.deepEqual(validateProductEvent("agent_migration_log_opened", { entry: "settings" }, "web"), { ok: false, reason: "invalid_property_value", property: "entry" });
+  // The outcome is the close's, not the opening's.
+  assert.deepEqual(validateProductEvent("agent_migration_cancel_dialog_opened", { ...opened, outcome: "kept" }, "web"), { ok: false, reason: "unknown_property", property: "outcome" });
+  for (const [event, props] of [["agent_migration_cancel_dialog_opened", opened], ["agent_migration_cancel_dialog_closed", closed], ["agent_migration_log_opened", log]] as const) {
+    for (const property of Object.keys(props)) {
+      const partial: Record<string, unknown> = { ...props };
+      delete partial[property];
+      assert.deepEqual(validateProductEvent(event, partial, "web"), { ok: false, reason: "missing_property", property }, `${event} ${property}`);
+    }
+    for (const property of ["agent_id", "machine_id", "computer_id", "migration_ref", "server_id"]) {
+      assert.deepEqual(validateProductEvent(event, { ...props, [property]: "x" }, "web"), { ok: false, reason: "unknown_property", property }, `${event} ${property}`);
+    }
+  }
+});
+
 test("the Computers page's runtimes are the usage providers, written out in the registry", () => {
   assert.deepEqual([...COMPUTERS_LIST_SORT_RUNTIMES], [...RUNTIME_ACCOUNT_USAGE_PROVIDERS]);
   assert.deepEqual([...COMPUTERS_LIST_RUNTIMES], [...RUNTIME_ACCOUNT_USAGE_PROVIDERS, "other"]);
@@ -1307,4 +1535,60 @@ test("external agent setup events: web and desktop only, closed vocabularies, no
   // The two external entries that used to be unrecorded or folded into channel_members.
   assert.equal(validateProductEvent("agent_create_opened", { entry: "channel_members_external" }, "web").ok, true);
   assert.equal(validateProductEvent("agent_create_opened", { entry: "link_external" }, "web").ok, true);
+});
+
+test("web_preview_opened / web_preview_action: Raft Desktop's built-in browser, desktop only, categories only", () => {
+  assert.deepEqual([...WEB_PREVIEW_OPEN_VIA], ["content_link", "link_menu", "card_button", "app_link", "rail_app", "page_link", "new_tab"]);
+  assert.deepEqual([...WEB_PREVIEW_PLACEMENTS], ["beside", "background", "main"]);
+  for (const via of WEB_PREVIEW_OPEN_VIA) {
+    for (const placement of WEB_PREVIEW_PLACEMENTS) {
+      assert.deepEqual(validateProductEvent("web_preview_opened", { via, placement }, "desktop"), { ok: true, event: "web_preview_opened" }, `${via} ${placement}`);
+    }
+  }
+  const opened = { via: "content_link", placement: "beside" };
+  for (const source of ["web", "server", "ios", "android", "harmonyos"] as const) {
+    assert.deepEqual(validateProductEvent("web_preview_opened", opened, source), { ok: false, reason: "source_not_allowed" }, source);
+  }
+  assert.deepEqual(validateProductEvent("web_preview_opened", { placement: "beside" }, "desktop"), { ok: false, reason: "missing_property", property: "via" });
+  assert.deepEqual(validateProductEvent("web_preview_opened", { via: "content_link" }, "desktop"), { ok: false, reason: "missing_property", property: "placement" });
+  assert.deepEqual(validateProductEvent("web_preview_opened", { ...opened, via: "address_bar" }, "desktop"), { ok: false, reason: "invalid_property_value", property: "via" });
+  assert.deepEqual(validateProductEvent("web_preview_opened", { ...opened, placement: "window" }, "desktop"), { ok: false, reason: "invalid_property_value", property: "placement" });
+  for (const extra of ["url", "host", "origin", "app_id", "app_name", "title", "installed_app"]) {
+    assert.deepEqual(validateProductEvent("web_preview_opened", { ...opened, [extra]: "x" }, "desktop"), { ok: false, reason: "unknown_property", property: extra });
+  }
+  assert.deepEqual([...WEB_PREVIEW_ACTION_SURFACES], ["tab_menu", "tab", "address_bar"]);
+  for (const action of WEB_PREVIEW_ACTIONS) {
+    for (const surface of WEB_PREVIEW_ACTION_SURFACES) {
+      assert.deepEqual(validateProductEvent("web_preview_action", { action, surface }, "desktop"), { ok: true, event: "web_preview_action" }, `${action} ${surface}`);
+    }
+  }
+  for (const source of ["web", "server", "ios", "android", "harmonyos"] as const) {
+    assert.deepEqual(validateProductEvent("web_preview_action", { action: "close", surface: "tab" }, source), { ok: false, reason: "source_not_allowed" }, source);
+  }
+  assert.deepEqual(validateProductEvent("web_preview_action", { action: "bookmark", surface: "tab_menu" }, "desktop"), { ok: false, reason: "invalid_property_value", property: "action" });
+  assert.deepEqual(validateProductEvent("web_preview_action", { action: "close", surface: "keyboard" }, "desktop"), { ok: false, reason: "invalid_property_value", property: "surface" });
+  for (const extra of ["url", "host", "origin", "app_id", "app_name", "title", "installed_app"]) {
+    assert.deepEqual(validateProductEvent("web_preview_action", { action: "open_in_browser", surface: "tab_menu", [extra]: "x" }, "desktop"), { ok: false, reason: "unknown_property", property: extra });
+  }
+});
+
+test("computer_connect_progress: server only, stage and via required, closed enums", () => {
+  for (const stage of COMPUTER_CONNECT_STAGES) {
+    for (const via of COMPUTER_CONNECT_VIA) {
+      assert.deepEqual(validateProductEvent("computer_connect_progress", { stage, via }, "server"), { ok: true, event: "computer_connect_progress" }, `${stage} ${via}`);
+    }
+  }
+  for (const since_requested of COMPUTER_CONNECT_ELAPSED_BUCKETS) {
+    assert.equal(validateProductEvent("computer_connect_progress", { stage: "attached", via: "cli", since_requested }, "server").ok, true, since_requested);
+  }
+  for (const source of ["web", "desktop", "ios", "android", "harmonyos"] as const) {
+    assert.deepEqual(validateProductEvent("computer_connect_progress", { stage: "requested", via: "cli" }, source), { ok: false, reason: "source_not_allowed" }, source);
+  }
+  assert.deepEqual(validateProductEvent("computer_connect_progress", { via: "cli" }, "server"), { ok: false, reason: "missing_property", property: "stage" });
+  assert.deepEqual(validateProductEvent("computer_connect_progress", { stage: "attached" }, "server"), { ok: false, reason: "missing_property", property: "via" });
+  assert.deepEqual(validateProductEvent("computer_connect_progress", { stage: "expired", via: "cli" }, "server"), { ok: false, reason: "invalid_property_value", property: "stage" });
+  assert.deepEqual(validateProductEvent("computer_connect_progress", { stage: "attached", via: "cli", since_requested: "45s" }, "server"), { ok: false, reason: "invalid_property_value", property: "since_requested" });
+  for (const extra of ["grant_id", "computer_id", "machine_name", "server_slug", "user_code"]) {
+    assert.deepEqual(validateProductEvent("computer_connect_progress", { stage: "attached", via: "cli", [extra]: "x" }, "server"), { ok: false, reason: "unknown_property", property: extra });
+  }
 });

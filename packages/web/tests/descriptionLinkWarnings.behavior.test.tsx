@@ -96,6 +96,6 @@ test("a person's link warned of in two servers is one link: one entry, each serv
   assert.match(entries[0]!.textContent ?? "", /people in Alpha outside it can't open it/);
   assert.match(entries[0]!.textContent ?? "", /people in Beta who can see this description can't open it/);
   assert.equal(entries[0]!.querySelectorAll("ul li").length, 4, "each fix once");
-  assert.match(notice.textContent ?? "", /change who can see it to everyone in the server/);
+  assert.match(notice.textContent ?? "", /change who can open it to everyone in the server/);
   assert.match(notice.textContent ?? "", /shown to everyone who can see you/);
 });

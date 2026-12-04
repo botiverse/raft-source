@@ -22,10 +22,10 @@
   },
   "devDependencies": {
     "@botiverse/lint": "^0.1.0",
-    "@oxc-node/core": "^0.1.6",
+    "@oxc-node/core": "^1.0.3",
     "libpg-query": "17.8.2",
     "marked": "^18.0.7",
-    "playwright": "^1.64.0",
+    "playwright": "^1.65.1",
     "tsrs": "0.18.0-ts7.1.0-dev.20260929",
     "typescript": "6.0.3",
     "vitest": "^5.0.3"

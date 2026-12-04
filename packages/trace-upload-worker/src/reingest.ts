@@ -172,6 +172,7 @@ export async function reingestCandidates(
         ledger.feedback_attachment_kind === "machine_evidence"
         || ledger.feedback_attachment_kind === "transcript_outcome"
         || ledger.feedback_attachment_kind === "agent_event_tail"
+        || ledger.feedback_attachment_kind === "computer_diagnostics_bundle"
       ) {
         outcomes.push({ ...candidate, action: "skipped_not_trace" });
         continue;

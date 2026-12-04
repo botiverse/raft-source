@@ -45,6 +45,8 @@ export function artifactScreenshotRoute(card: ArtifactCard, fileId: ObjectFileId
 const MAX_KEPT = 64;
 const MAX_KEPT_BYTES = 32 * 1024 * 1024;
 const FAILED_MS = 30_000;
+/** Cap concurrent screenshot blob reads so an Artifacts grid doesn't burst 15+ full-res PNGs + CORS preflights at once. */
+const MAX_CONCURRENT_READS = 4;
 
 type Kept = { url: string; size: number };
 
@@ -55,6 +57,29 @@ const held = new Map<string, number>();
 const reading = new Map<string, Promise<Kept | null>>();
 /** When a read of each failed (FAILED_MS). */
 const failedAt = new Map<string, number>();
+let readEpoch = 0;
+let activeReads = 0;
+const readQueue: Array<() => void> = [];
+
+function acquireReadSlot(): Promise<void> {
+  if (activeReads < MAX_CONCURRENT_READS) {
+    activeReads += 1;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    readQueue.push(() => {
+      activeReads += 1;
+      resolve();
+    });
+  });
+}
+
+function releaseReadSlot(epoch: number): void {
+  if (epoch !== readEpoch) return;
+  activeReads = Math.max(0, activeReads - 1);
+  const next = readQueue.shift();
+  if (next) next();
+}
 
 const keyOf = (route: string) => `${artifactReaderScope() ?? "-"}|${route}`;
 
@@ -113,18 +138,28 @@ function read(key: string, route: string): Promise<Kept | null> {
   if (failedLately(key)) return Promise.resolve(null);
   const known = reading.get(key);
   if (known) return known;
-  const answer = api.get<Blob>(route, { responseType: "blob" }).then(
-    ({ data }): Kept | null => (
-      data instanceof Blob && SCREENSHOT_TYPES.has(data.type.split(";")[0]!.trim().toLowerCase()) && canMakeUrls()
-        ? { url: URL.createObjectURL(data), size: data.size }
-        : null
-    ),
-    (): null => null,
-  ).then((value) => {
+  const epoch = readEpoch;
+  const answer = acquireReadSlot().then(() => {
+    if (epoch !== readEpoch) return null;
+    return api.get<Blob>(route, { responseType: "blob" }).then(
+      ({ data }): Kept | null => (
+        data instanceof Blob && SCREENSHOT_TYPES.has(data.type.split(";")[0]!.trim().toLowerCase()) && canMakeUrls()
+          ? { url: URL.createObjectURL(data), size: data.size }
+          : null
+      ),
+      (): null => null,
+    ).finally(() => releaseReadSlot(epoch));
+  }).then((value) => {
+    if (epoch !== readEpoch) {
+      if (value && canMakeUrls()) URL.revokeObjectURL(value.url);
+      return null;
+    }
     if (value) keep(key, value);
     else failedAt.set(key, Date.now());
     return value;
-  }).finally(() => reading.delete(key));
+  }).finally(() => {
+    if (reading.get(key) === answer) reading.delete(key);
+  });
   reading.set(key, answer);
   return answer;
 }
@@ -133,35 +168,112 @@ function read(key: string, route: string): Promise<Kept | null> {
 const NEAR_MARGIN = "160px";
 
 /**
+ * Per-microtask cache of `scrollRootOf` lookups so mounting N cards in one
+ * React commit checks `getComputedStyle` / `scrollHeight` once per shared
+ * container instead of forcing N synchronous layouts.
+ */
+let scrollRootCache = new WeakMap<Element, Element | null>();
+let scrollRootCacheFlushScheduled = false;
+
+function scheduleScrollRootCacheFlush(): void {
+  if (scrollRootCacheFlushScheduled) return;
+  scrollRootCacheFlushScheduled = true;
+  queueMicrotask(() => {
+    scrollRootCache = new WeakMap();
+    scrollRootCacheFlushScheduled = false;
+  });
+}
+
+/**
  * The nearest ancestor that scrolls `element` vertically (the timeline's scroller, the home page's): the
  * observer's root, so NEAR_MARGIN reaches past its edges (with the viewport as root, the margin grows only the
  * viewport and the scroller still clips at its own edge). Null (the viewport) when none scrolls yet: then all of
  * it is on screen or clipped by the page.
  */
 function scrollRootOf(element: Element): Element | null {
+  const visited: Element[] = [];
+  let found: Element | null = null;
   for (let node = element.parentElement; node; node = node.parentElement) {
+    if (scrollRootCache.has(node)) {
+      found = scrollRootCache.get(node) ?? null;
+      break;
+    }
     const { overflowY } = getComputedStyle(node);
-    if ((overflowY === "auto" || overflowY === "scroll") && node.scrollHeight > node.clientHeight) return node;
+    if ((overflowY === "auto" || overflowY === "scroll") && node.scrollHeight > node.clientHeight) {
+      found = node;
+      break;
+    }
+    visited.push(node);
   }
-  return null;
+  if (visited.length > 0) {
+    scheduleScrollRootCacheFlush();
+    for (const node of visited) scrollRootCache.set(node, found);
+  }
+  return found;
+}
+
+interface SharedObserverEntry {
+  observer: IntersectionObserver;
+  callbacks: Map<Element, Set<() => void>>;
+}
+
+/** One shared IntersectionObserver per scroll root instead of one observer instance per mounted card. */
+const sharedObservers = new Map<Element | null, SharedObserverEntry>();
+
+function observeNearScreen(target: Element, onNear: () => void): () => void {
+  const root = scrollRootOf(target);
+  let entry = sharedObservers.get(root);
+  if (!entry) {
+    const callbacks = new Map<Element, Set<() => void>>();
+    const observer = new IntersectionObserver((entries) => {
+      for (const item of entries) {
+        if (!item.isIntersecting) continue;
+        const listeners = callbacks.get(item.target);
+        if (!listeners) continue;
+        callbacks.delete(item.target);
+        observer.unobserve(item.target);
+        for (const notify of [...listeners]) notify();
+      }
+      if (callbacks.size === 0 && sharedObservers.get(root) === entry) {
+        observer.disconnect();
+        sharedObservers.delete(root);
+      }
+    }, { root, rootMargin: NEAR_MARGIN });
+    entry = { observer, callbacks };
+    sharedObservers.set(root, entry);
+  }
+  let listeners = entry.callbacks.get(target);
+  if (!listeners) {
+    listeners = new Set();
+    entry.callbacks.set(target, listeners);
+    entry.observer.observe(target);
+  }
+  listeners.add(onNear);
+  return () => {
+    const current = entry.callbacks.get(target);
+    if (!current) return;
+    current.delete(onNear);
+    if (current.size === 0) {
+      entry.callbacks.delete(target);
+      entry.observer.unobserve(target);
+    }
+    if (entry.callbacks.size === 0 && sharedObservers.get(root) === entry) {
+      entry.observer.disconnect();
+      sharedObservers.delete(root);
+    }
+  };
 }
 
 /**
  * Whether `target` has come within NEAR_MARGIN of the screen for `key` (once it has, it stays so for that key):
- * one IntersectionObserver until it does. Without IntersectionObserver (old WebViews), at once.
+ * shares one IntersectionObserver per scroll root. Without IntersectionObserver (old WebViews), at once.
  */
 function useNearScreen(target: Element | null, key: string | null): boolean {
   const [nearKey, setNearKey] = useState<string | null>(null);
   const near = key !== null && (nearKey === key || typeof IntersectionObserver === "undefined");
   useEffect(() => {
     if (key === null || near || !target || typeof IntersectionObserver === "undefined") return;
-    const observer = new IntersectionObserver((entries) => {
-      if (!entries.some((entry) => entry.isIntersecting)) return;
-      setNearKey(key);
-      observer.disconnect();
-    }, { root: scrollRootOf(target), rootMargin: NEAR_MARGIN });
-    observer.observe(target);
-    return () => observer.disconnect();
+    return observeNearScreen(target, () => setNearKey(key));
   }, [key, near, target]);
   return near;
 }
@@ -179,13 +291,13 @@ export function useArtifactScreenshotSrc(card: ArtifactCard, phone: boolean, tar
   const fileId = artifactScreenshotFile(card, phone);
   const route = fileId ? artifactScreenshotRoute(card, fileId) : null;
   const key = route ? keyOf(route) : null;
-  const near = useNearScreen(target, key);
-  // What this card's read answered, by key (a new value each time, so the card draws again); a URL is always the cache's.
-  const [answered, setAnswered] = useState<{ key: string; ok: boolean } | null>(null);
   // A kept one is already there: the card holds it while mounted, so it isn't revoked under it. Held in a layout
   // effect, before the browser paints the URL: in a passive effect another read finishing between the paint and the
   // hold could evict this one and revoke a URL the card already shows (Kirby, #13046).
   const shown = key ? kept.get(key)?.url ?? null : null;
+  const near = useNearScreen(target, shown ? null : key);
+  // What this card's read answered, by key (a new value each time, so the card draws again); a URL is always the cache's.
+  const [answered, setAnswered] = useState<{ key: string; ok: boolean } | null>(null);
   useLayoutEffect(() => {
     if (!key) return;
     retain(key);
@@ -193,7 +305,7 @@ export function useArtifactScreenshotSrc(card: ArtifactCard, phone: boolean, tar
     return () => release(key);
   }, [key]);
   useEffect(() => {
-    if (!key || !route || !near) return;
+    if (!key || !route || !near || shown) return;
     let live = true;
     void read(key, route).then((value) => {
       if (live) setAnswered({ key, ok: value !== null });
@@ -201,7 +313,7 @@ export function useArtifactScreenshotSrc(card: ArtifactCard, phone: boolean, tar
     return () => {
       live = false;
     };
-  }, [key, route, near]);
+  }, [key, route, near, shown]);
   if (shown) return { src: shown, loading: false };
   const failed = answered !== null && answered.key === key && !answered.ok;
   return { src: null, loading: key !== null && !failed };
@@ -209,6 +321,13 @@ export function useArtifactScreenshotSrc(card: ArtifactCard, phone: boolean, tar
 
 /** For tests: nothing kept, held, read or failed (the cache is module-level: one test's reads would answer the next's). */
 export function resetArtifactScreenshotsForTests() {
+  readEpoch += 1;
+  activeReads = 0;
+  readQueue.length = 0;
+  for (const entry of sharedObservers.values()) entry.observer.disconnect();
+  sharedObservers.clear();
+  scrollRootCache = new WeakMap();
+  scrollRootCacheFlushScheduled = false;
   for (const value of kept.values()) if (canMakeUrls()) URL.revokeObjectURL(value.url);
   kept.clear();
   keptBytes = 0;

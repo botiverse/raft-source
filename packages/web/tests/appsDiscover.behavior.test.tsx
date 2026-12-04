@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { useEffect } from "react";
+import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
+import type { NavigateFunction } from "react-router-dom";
 import api from "../src/api/client";
 import { IntegrationsSection } from "../src/features/apps/IntegrationsSection";
 import { en } from "../src/i18n/messages/en";
 import { forgetMarketplaceRecords } from "../src/lib/marketplaceRecords";
+import { useAgentStore } from "../src/store/agentStore";
 import { useAuthStore } from "../src/store/authStore";
 import { resetServerFeatureFlagsForTests } from "../src/store/serverFeatureFlags";
 import { useServerStore } from "../src/store/serverStore";
@@ -202,10 +205,24 @@ function serveDiscover({
   return { gets, listingParams, posts };
 }
 
+/** The page's router, for a link followed while the page is open. */
+const router: { navigate: NavigateFunction | null; search: string } = { navigate: null, search: "" };
+
+function RouterProbe() {
+  const navigate = useNavigate();
+  const { search } = useLocation();
+  useEffect(() => {
+    router.navigate = navigate;
+    router.search = search;
+  }, [navigate, search]);
+  return null;
+}
+
 function renderApps(entry = "/s/launch/apps?tab=discover") {
   return render(
     <TestIntlProvider>
       <MemoryRouter initialEntries={[entry]}>
+        <RouterProbe />
         <IntegrationsSection variant="page" />
       </MemoryRouter>
     </TestIntlProvider>,
@@ -224,9 +241,9 @@ const card = (discover: HTMLElement, name: string) => within(discover).getByRole
 /** The card itself (its cover button's card), by the listing's id. */
 const cardOf = (discover: HTMLElement, listingId: string) => within(discover).getByTestId(`apps-marketplace-row-${listingId}`);
 
-/** The open detail: the dialog named after the App. */
+/** The open detail: the Apps page's side panel, a region named after the App. */
 async function openDetail(name: string): Promise<HTMLElement> {
-  return screen.findByRole("dialog", { name });
+  return screen.findByRole("region", { name });
 }
 
 test("a link's ?tab=discover opens Discover: every listing as the same card, Add on what isn't added, Added on what is", async () => {
@@ -271,7 +288,43 @@ test("a card opens the App's details first; a Raft App not added has Add at the 
   fireEvent.click(add);
   await waitFor(() => assert.deepEqual(probe.posts.map((post) => post.url), ["/integrations/marketplace/retro/install"]));
   // Added: the details close (no setup step), and the lists are read again.
-  await waitFor(() => assert.ok(screen.queryByRole("dialog", { name: "Retro Board" }) === null));
+  await waitFor(() => assert.ok(screen.queryByRole("region", { name: "Retro Board" }) === null));
+});
+
+test("one App's details at a time: another card, of any kind and on either scope, takes the panel; Back closes it", async () => {
+  setViewer("owner");
+  serveDiscover();
+  renderApps();
+  const discover = await loadedDiscover();
+  // A Raft App's listing, then a connected service's: one panel, the second's.
+  fireEvent.click(card(discover, "Retro Board"));
+  await openDetail("Retro Board");
+  await waitFor(() => assert.equal(router.search, "?marketplace_app=retro"));
+  // Its card shows selected (the card names the App by its record id).
+  const retroCard = () => discover.querySelector<HTMLElement>("[data-app-key='retro']");
+  assert.ok(retroCard()?.hasAttribute("data-selected"), "its card shows selected");
+  fireEvent.click(card(discover, "Linear"));
+  await openDetail("Linear");
+  assert.equal(screen.getAllByTestId("app-detail-panel").length, 1);
+  assert.ok(screen.queryByRole("region", { name: "Retro Board" }) === null);
+  assert.ok(!retroCard()?.hasAttribute("data-selected"));
+  // It took the entry's place: Back closes it and goes back to the list, not to Retro Board.
+  await act(async () => {
+    await router.navigate?.(-1);
+  });
+  await waitFor(() => assert.ok(screen.queryByTestId("app-detail-panel") === null));
+  // (The link's ?tab= left the address once applied.)
+  assert.equal(router.search, "");
+
+  // A listing, then Yours and an installed App's card: still one panel, the installed App's.
+  fireEvent.click(card(await loadedDiscover(), "Retro Board"));
+  await openDetail("Retro Board");
+  fireEvent.click(screen.getByTestId("connected-apps-tab-yours"));
+  const yours = await screen.findByTestId("connected-apps-yours-tab");
+  fireEvent.click(await within(yours).findByRole("button", { name: "Stamp" }));
+  await openDetail("Stamp");
+  assert.equal(screen.getAllByTestId("app-detail-panel").length, 1);
+  assert.ok(screen.getByTestId("connected-app-installed-uninstall"));
 });
 
 test("an added Raft App's card opens its details with no Add", async () => {
@@ -282,7 +335,7 @@ test("an added Raft App's card opens its details with no Add", async () => {
   fireEvent.click(card(discover, "Stamp"));
   const detail = await openDetail("Stamp");
   assert.ok(within(detail).queryByTestId("connected-app-detail-actions") === null);
-  assert.ok(within(detail).getByRole("button", { name: "Uninstall from this server" }));
+  assert.ok(within(detail).getByRole("button", { name: "Remove Stamp" }));
 });
 
 test("a Raft App's card Add opens its install confirmation, not its details: what installing approves, its bot, then Add", async () => {
@@ -317,7 +370,7 @@ test("a Raft App's card Add opens its install confirmation, not its details: wha
   assert.ok(screen.queryByTestId("apps-install-confirm") === null);
 });
 
-test("a connected service's card Add adds it at once, from Raft's listing, and opens it on its accounts", async () => {
+test("a connected service's card Add adds it at once, from Raft's listing, and opens its details (Overview, its Accounts first)", async () => {
   setViewer("owner");
   const probe = serveDiscover();
   renderApps();
@@ -326,9 +379,11 @@ test("a connected service's card Add adds it at once, from Raft's listing, and o
   await waitFor(() => assert.equal(probe.posts.length, 1));
   assert.equal(probe.posts[0]!.url, "/mcp/apps");
   assert.deepEqual((probe.posts[0]!.body as { source: unknown }).source, { kind: "template", templateKey: "linear" });
-  // No details in between: the editor of what was made opens.
+  // No listing details in between: the details of what was made open, in the side panel, on Overview, its Accounts first.
   assert.ok(screen.queryByTestId("apps-discover-service-detail") === null);
-  assert.ok(await screen.findByTestId("mcp-app-editor"));
+  const detail = await screen.findByTestId("mcp-app-detail");
+  assert.equal(detail.getAttribute("data-tab"), "overview");
+  assert.ok(screen.queryByTestId("mcp-app-editor") === null);
 });
 
 test("a connected service not added: its details have who makes it and Information, Add at the top right, and no Tools", async () => {
@@ -346,18 +401,19 @@ test("a connected service not added: its details have who makes it and Informati
   assert.ok(within(detail).getByText("Developer"));
   assert.ok(within(detail).getByText("Listed by"));
   assert.ok(within(detail).getByRole("link", { name: /linear\.example\.test/u }));
-  // R40: no Tools before a sign-in, no "Try asking" (the listing has no examples), no selling points.
-  for (const absent of ["Tools", "Try asking", "What it does in Raft"]) assert.ok(within(detail).queryByText(absent) === null, absent);
+  // R40: no Tools before a sign-in, no "Try it" (the listing has no examples), no selling points.
+  for (const absent of ["Tools", "Try it", "What it does in Raft"]) assert.ok(within(detail).queryByText(absent) === null, absent);
   assert.ok(!/MCP/u.test(detail.textContent ?? ""), detail.textContent ?? "");
 
-  // Its Add, named after the App, makes it; the details close and its editor opens.
+  // Its Add, named after the App, makes it; the App's own details take the listing's place, its Accounts first.
   fireEvent.click(within(within(detail).getByTestId("connected-app-detail-actions")).getByRole("button", { name: "Add Linear" }));
   await waitFor(() => assert.deepEqual(probe.posts.map((post) => post.url), ["/mcp/apps"]));
-  assert.ok(await screen.findByTestId("mcp-app-editor"));
+  assert.equal((await screen.findByTestId("mcp-app-detail")).getAttribute("data-tab"), "overview");
+  assert.ok(screen.queryByTestId("mcp-app-editor") === null);
   assert.ok(screen.queryByTestId("apps-discover-service-detail") === null);
 });
 
-test("a connected service with no maker named says Raft listed it; an added one opens its editor for an owner", async () => {
+test("a connected service with no maker named says Raft listed it; an added one opens its details for an owner", async () => {
   setViewer("owner");
   const probe = serveDiscover();
   renderApps();
@@ -366,11 +422,12 @@ test("a connected service with no maker named says Raft listed it; an added one 
   const detail = await openDetail("Postgres");
   assert.equal(within(detail).getByTestId("apps-discover-detail-source").textContent, "Listed by Raft");
   assert.ok(within(detail).queryByText("Developer") === null);
-  fireEvent.click(within(detail).getByRole("button", { name: "Close" }));
-  await waitFor(() => assert.ok(screen.queryByRole("dialog", { name: "Postgres" }) === null));
+  fireEvent.click(within(detail).getByRole("button", { name: "Close app detail" }));
+  await waitFor(() => assert.ok(screen.queryByRole("region", { name: "Postgres" }) === null));
 
   fireEvent.click(card(discover, "Notion"));
-  assert.ok(await screen.findByTestId("mcp-app-editor"));
+  assert.ok(await screen.findByTestId("mcp-app-detail"));
+  assert.ok(screen.queryByTestId("mcp-app-editor") === null);
   assert.ok(probe.gets.includes("/mcp/apps/notion-app"), probe.gets.join(", "));
   assert.ok(screen.queryByTestId("apps-discover-service-detail") === null);
 });
@@ -447,8 +504,8 @@ test("Recommended for the Server tops Discover, as the same card: it opens the d
   assert.ok(await openDetail("Stamp"));
 
   // A search or a category hides it.
-  fireEvent.click(screen.getByRole("button", { name: "Close" }));
-  await waitFor(() => assert.ok(screen.queryByRole("dialog", { name: "Stamp" }) === null));
+  fireEvent.click(screen.getByRole("button", { name: "Close app detail" }));
+  await waitFor(() => assert.ok(screen.queryByRole("region", { name: "Stamp" }) === null));
   fireEvent.change(screen.getByRole("searchbox", { name: "Search connected apps" }), { target: { value: "retro" } });
   await waitFor(() => assert.ok(within(discover).queryByTestId("apps-recommended") === null));
 
@@ -497,7 +554,7 @@ test("a connected service's card Add says Adding… and waits; every other Add w
   const status = await within(cardOf(discover, "mcp:linear")).findByRole("alert");
   assert.equal(status.textContent, ADD_REFUSED);
   assert.equal(screen.getAllByText(ADD_REFUSED).length, 1);
-  assert.ok(screen.queryByTestId("mcp-app-editor") === null);
+  assert.ok(screen.queryByTestId("mcp-app-detail") === null);
   // The Add is back, described by what failed, and every other Add with it.
   const again = within(cardOf(discover, "mcp:linear")).getByRole("button", { name: "Add Linear" }) as HTMLButtonElement;
   assert.equal(again.disabled, false);
@@ -531,8 +588,8 @@ test("a connected service's details show their own Add's failure, inside them al
   assert.equal(screen.getAllByText(ADD_REFUSED).length, 1);
   assert.ok(within(cardOf(discover, "mcp:linear")).queryByRole("alert") === null);
 
-  fireEvent.click(within(detail).getByRole("button", { name: "Close" }));
-  await waitFor(() => assert.ok(screen.queryByRole("dialog", { name: "Linear" }) === null));
+  fireEvent.click(within(detail).getByRole("button", { name: "Close app detail" }));
+  await waitFor(() => assert.ok(screen.queryByRole("region", { name: "Linear" }) === null));
   assert.ok(screen.queryByText(ADD_REFUSED) === null);
   fireEvent.click(card(discover, "Linear"));
   assert.ok(within(await openDetail("Linear")).queryByTestId("apps-discover-detail-error") === null);
@@ -571,16 +628,72 @@ test("a Raft App added from its card's confirmation, then uninstalled: a link to
     const yours = await screen.findByTestId("connected-apps-yours-tab");
     fireEvent.click(await within(yours).findByRole("button", { name: "Retro Board" }));
     fireEvent.click(await screen.findByTestId("connected-app-installed-uninstall"));
-    window.history.replaceState(null, "", "/s/launch/apps?marketplace_app=retro");
     Object.assign(retro, notInstalled);
     fireEvent.click(await screen.findByTestId("connected-app-uninstall-confirm-button"));
     await waitFor(() => assert.deepEqual(deletes, ["/integrations/marketplace/retro/install"]));
+    await waitFor(() => assert.ok(screen.queryByRole("region", { name: "Retro Board" }) === null));
 
-    // The lists are read again and the link's App opens: as its details.
+    // A link to it, followed once the lists are read again: it opens as its details.
+    await act(async () => {
+      await router.navigate?.("/s/launch/apps?marketplace_app=retro");
+    });
     const detail = await openDetail("Retro Board");
     assert.ok(within(detail).getByTestId("connected-app-detail-body"));
     assert.ok(screen.queryByTestId("apps-install-confirm") === null);
   } finally {
+    window.history.replaceState(null, "", before);
+  }
+});
+
+test("added for Selected agents (the App suggests it): its installed details open on the agent list's dialog; uninstalling says the choice isn't kept", async () => {
+  setViewer("owner");
+  const agentsBefore = useAgentStore.getState().agents;
+  useAgentStore.setState({
+    agents: ["scout", "atlas"].map((id, index) => ({
+      id, name: id, displayName: id[0]!.toUpperCase() + id.slice(1), avatarUrl: null, createdAt: new Date(Date.UTC(2026, 0, index + 1)).toISOString(),
+      creatorType: "user", creatorId: "user-1", creator: null, deletedAt: null,
+    })),
+  } as never);
+  const retro: Record<string, unknown> = { ...RETRO, agentAccessDefault: "selected" };
+  const probe = serveDiscover({ marketplace: [STAMP, retro] });
+  const post = api.post;
+  api.post = (async (url: string, body?: unknown) => {
+    const answer = await post(url, body);
+    if (url === "/integrations/marketplace/retro/install") {
+      Object.assign(retro, {
+        installationId: "retro-install", installStatus: "active", installedAt: "2026-11-01T00:00:00.000Z",
+        agentAccess: { allAgents: false, mode: "selected", agentIds: [], exceptAgentIds: ["scout", "atlas"], turnedOff: [], switchableAgentIds: ["scout", "atlas"] },
+      });
+    }
+    return answer;
+  }) as typeof api.post;
+  const before = window.location.href;
+  // The Marketplace listing's App carries the suggestion too.
+  const listed = LISTED.find((entry) => entry.id === "app:retro") as { app: Record<string, unknown> };
+  listed.app = retro;
+  try {
+    renderApps();
+    const discover = await loadedDiscover();
+    fireEvent.click(within(discover).getByRole("button", { name: "Add Retro Board" }));
+    const confirm = await screen.findByRole("dialog", { name: "Add Retro Board" });
+    assert.equal(within(confirm).getByRole("radio", { name: /Selected agents/u }).getAttribute("aria-checked"), "true", "as the App suggests");
+    fireEvent.click(within(confirm).getByTestId("apps-install-confirm-add"));
+    await waitFor(() => assert.deepEqual(probe.posts.map((entry) => entry.url), ["/integrations/marketplace/retro/install"]));
+    assert.equal((probe.posts[0]!.body as { agentAccess?: string }).agentAccess, "selected");
+    // The details open with the agent list in its dialog over them (the details inert under it meanwhile).
+    const list = await screen.findByRole("dialog", { name: "Choose agents for Retro Board" });
+    assert.deepEqual(within(list).getAllByTestId(/^agent-access-switch-/u).map((item) => item.getAttribute("aria-checked")), ["false", "false"]);
+    fireEvent.click(within(list).getByRole("button", { name: "Close" }));
+    await waitFor(() => assert.ok(screen.queryByTestId("agent-access-dialog") === null));
+    const detail = await openDetail("Retro Board");
+    assert.equal(within(detail).getByTestId("agent-access-scope").getAttribute("data-mode"), "selected");
+
+    fireEvent.click(await screen.findByTestId("connected-app-installed-uninstall"));
+    const uninstall = await screen.findByRole("dialog", { name: "Remove Retro Board from Launch Server?" });
+    assert.match(uninstall.textContent ?? "", /Which agents can use it won’t be kept\./u);
+  } finally {
+    listed.app = RETRO;
+    useAgentStore.setState({ agents: agentsBefore } as never);
     window.history.replaceState(null, "", before);
   }
 });

@@ -5,8 +5,7 @@ import type { SocialAuthProviderId } from "../../hooks/useAuthProviders";
 import { cancelDesktopOAuthAttempt, useDesktopOAuthWaiting } from "../../utils/desktopOAuth";
 import { DESKTOP_PASSKEY_PROVIDER } from "../../utils/desktopPasskeySignIn";
 import { AppleLogo, GitHubLogo, GoogleLogo } from "../icons/ProviderLogos";
-
-const SOCIAL_BUTTON_BASE = "w-full gap-3";
+import { SignInMethodButton } from "./SignInMethodButton";
 
 export default function SocialProviderButton({
   providerId,
@@ -30,17 +29,9 @@ export default function SocialProviderButton({
       : <AppleLogo />;
 
   return (
-    <Button
-      disabled={disabled}
-      type="button"
-      variant="outline"
-      size="lg"
-      className={SOCIAL_BUTTON_BASE}
-      onClick={handleClick}
-    >
-      {logo}
-      <span>{formatMessage({ id: "auth.social.continueWith" }, { provider: label })}</span>
-    </Button>
+    <SignInMethodButton icon={logo} disabled={disabled} onClick={handleClick}>
+      {formatMessage({ id: "auth.social.continueWith" }, { provider: label })}
+    </SignInMethodButton>
   );
 }
 
@@ -73,7 +64,7 @@ export function SocialProviderSection({
         <Separator className="my-1">{separator}</Separator>
         <div className="stack-y-2">
           {Array.from({ length: expectedCount }, (_, index) => (
-            <Button key={index} type="button" variant="outline" size="lg" className={SOCIAL_BUTTON_BASE} tabIndex={-1} disabled />
+            <Button key={index} type="button" variant="outline" size="lg" className="w-full" tabIndex={-1} disabled />
           ))}
         </div>
       </div>

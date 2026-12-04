@@ -33,8 +33,12 @@ export interface AssistantSettingChange {
   createdAt: string;
 }
 
-/** What the assistant did on the owner's say-so (confirmed on a card, or a saved message): shown with its own settings. */
-export const ASSISTANT_ACTION_SETTINGS = ["agentMove", "messageSave"] as const satisfies readonly AssistantChangedSetting[];
+/**
+ * What the assistant did as the owner, outside any one settings page (an agent moved, a message saved, the
+ * sidebar rearranged or pinned): shown with the assistant's own settings and in its Recent changes. The sidebar
+ * has no settings page, so its changes are listed here, never under an unrelated page such as Theme.
+ */
+export const ASSISTANT_ACTION_SETTINGS = ["agentMove", "messageSave", "sidebarMove", "sidebarPin", "sidebarArrange"] as const satisfies readonly AssistantChangedSetting[];
 
 const SETTINGS = new Set<string>(["theme", "themeDecor", "displayLanguage", "preferredTimezone", "conversationMute", "notificationLevel", "sidebarMove", "sidebarPin", "sidebarArrange", "agentMove", "messageSave"] satisfies AssistantChangedSetting[]);
 

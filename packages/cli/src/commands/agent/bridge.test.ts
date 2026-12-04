@@ -639,6 +639,157 @@ test("bridge loop reports fatal bridge errors through agent activity before exit
   assert.ok(log.some((entry) => entry.type === "bridge_fatal_activity_forwarded"));
 });
 
+// #proj-raft-computer:#146: a refused agent key (revoked, unknown, or refused
+// too often) must stop the bridge with exit 77 and send nothing more: the
+// BridgeFatal activity report would be refused with the same key.
+import { agentCredentialRefusedError, AGENT_CREDENTIAL_REFUSED_EXIT_CODE } from "../../core/apiFailure";
+import { CliExit } from "../../core/errors";
+
+function refusedCredential(status: 401 | 429, errorCode: string): CliError {
+  // What ApiClient throws for the Server's refusal (client.ts throwAgentCredentialRefusal).
+  const refused = agentCredentialRefusedError({ status, errorCode, errorBody: { errorCode } }, {
+    clientMode: "self-hosted-runner",
+    profileSlug: agentContext.profileSlug,
+  });
+  assert.ok(refused);
+  return refused;
+}
+
+test("bridge exits 77 on a refused agent credential and posts no fatal activity (poll)", async () => {
+  const { io, stderr } = memoryIo();
+  const requests: string[] = [];
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "slock-agent-bridge-refused-poll-"));
+  const program = new Command();
+  program.exitOverride();
+  const agentCmd = program.command("agent");
+  registerAgentBridgeCommand(agentCmd, {
+    io,
+    env: {},
+    loadAgentContext: () => agentContext,
+    createApiClient: () => ({
+      request: async (method: string, pathname: string): Promise<ApiResponse<unknown>> => {
+        requests.push(`${method} ${pathname}`);
+        throw refusedCredential(401, "agent_credential_revoked");
+      },
+    }) as any,
+  });
+
+  await assert.rejects(
+    () => program.parseAsync(["agent", "bridge", "--expected-agent", agentContext.agentId, "--state-dir", stateDir, "--poll-interval-ms", "1"], { from: "user" }),
+    (err: unknown) => err instanceof CliExit && err.exitCode === AGENT_CREDENTIAL_REFUSED_EXIT_CODE,
+  );
+
+  assert.equal(requests.length, 1, "only the refused wake-hints fetch; no retry and no activity report");
+  assert.match(requests[0]!, /wake-hints/);
+  assert.match(stderr.join(""), /refused this agent's credential: it was revoked/);
+  const log = fs.readFileSync(path.join(stateDir, "bridge.log"), "utf-8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.ok(log.some((entry) => entry.type === "bridge_fatal" && entry.errorCode === "agent_credential_revoked"));
+  assert.ok(!log.some((entry) => String(entry.type).startsWith("bridge_fatal_activity")));
+});
+
+test("bridge exits 77 when the wake-hint stream is refused and posts no fatal activity", async () => {
+  const { io } = memoryIo();
+  const requests: string[] = [];
+  const ctx = createCommandContext({
+    io,
+    loadAgentContext: () => agentContext,
+    createApiClient: () => ({
+      streamWakeHints: async () => {
+        throw refusedCredential(429, "agent_credential_refusals_limited");
+      },
+      request: async (method: string, pathname: string): Promise<ApiResponse<unknown>> => {
+        requests.push(`${method} ${pathname}`);
+        return { ok: true, status: 200, error: null, data: { ok: true, acceptedCount: 1, rejectedCount: 0, droppedCount: 0 } };
+      },
+    }) as any,
+  });
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "slock-agent-bridge-refused-stream-"));
+
+  await assert.rejects(
+    async () => runAgentBridge(ctx, { stateDir, pollIntervalMs: "1" }),
+    (err: unknown) => err instanceof CliError
+      && err.code === "agent_credential_refusals_limited"
+      && err.exitCode === AGENT_CREDENTIAL_REFUSED_EXIT_CODE,
+  );
+  assert.deepEqual(requests, [], "no activity report and no poll fallback after a refused key");
+});
+
+test("bridge exits 77 when a reconcile peek on a live stream is refused", async () => {
+  const { io } = memoryIo();
+  let heartbeatTimer: NodeJS.Timeout | undefined;
+  const requests: string[] = [];
+  const ctx = createCommandContext({
+    io,
+    loadAgentContext: () => agentContext,
+    createApiClient: () => ({
+      streamWakeHints: async () => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(": connected\n\n"));
+            heartbeatTimer = setInterval(() => {
+              try { controller.enqueue(new TextEncoder().encode(": ka\n\n")); } catch { /* closed */ }
+            }, 5);
+          },
+          cancel() {
+            if (heartbeatTimer) clearInterval(heartbeatTimer);
+          },
+        });
+        return {
+          ok: true,
+          status: 200,
+          error: null,
+          response: new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } }),
+        };
+      },
+      request: async (method: string, pathname: string): Promise<ApiResponse<unknown>> => {
+        requests.push(`${method} ${pathname}`);
+        throw refusedCredential(401, "agent_credential_unknown");
+      },
+    }) as any,
+  });
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "slock-agent-bridge-refused-reconcile-"));
+
+  try {
+    await assert.rejects(
+      async () => runAgentBridge(ctx, { stateDir, pollIntervalMs: "1", reconcileIntervalMs: "1" }),
+      (err: unknown) => err instanceof CliError
+        && err.code === "agent_credential_unknown"
+        && err.exitCode === AGENT_CREDENTIAL_REFUSED_EXIT_CODE,
+    );
+  } finally {
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+  }
+  assert.equal(requests.length, 1, "the one refused reconcile peek; no activity report");
+  assert.match(requests[0]!, /wake-hints/);
+});
+
+test("bridge keeps reporting other fatal 4xx through agent activity (exit 1)", async () => {
+  const { io } = memoryIo();
+  const requests: Array<{ path: string; body: unknown }> = [];
+  const ctx = createCommandContext({
+    io,
+    loadAgentContext: () => agentContext,
+    createApiClient: () => ({
+      request: async (_method: string, pathname: string, body?: unknown): Promise<ApiResponse<unknown>> => {
+        requests.push({ path: pathname, body });
+        if (pathname.includes("/activity")) {
+          return { ok: true, status: 200, error: null, data: { ok: true, acceptedCount: 1, rejectedCount: 0, droppedCount: 0 } };
+        }
+        return { ok: false, status: 403, error: "forbidden", errorCode: "forbidden", data: null };
+      },
+    }) as any,
+  });
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "slock-agent-bridge-fatal-4xx-"));
+
+  await assert.rejects(
+    async () => runAgentBridge(ctx, { stateDir, pollIntervalMs: "1" }),
+    (err: unknown) => err instanceof CliError && err.code === "BRIDGE_WAKE_HINTS_FAILED" && err.exitCode === 1,
+  );
+  const activityRequest = requests.find((request) => request.path.includes("/activity"));
+  assert.ok(activityRequest, "a non-credential fatal error still posts the BridgeFatal activity");
+  assert.equal((activityRequest.body as any).events[0].errorClass, "BRIDGE_WAKE_HINTS_FAILED");
+});
+
 test("bridge --once surfaces even transient errors (debug single-shot)", async () => {
   const { io } = memoryIo();
   const ctx = createCommandContext({

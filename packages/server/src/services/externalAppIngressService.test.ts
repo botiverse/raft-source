@@ -1,6 +1,6 @@
 import { recoverSlackLifecyclePauses } from "./slackChannelLifecycleRecovery";
 import { projectSlackProviderChannelsForServer, refreshSlackConversationAuthority, type SlackBridgeProvisioningProvider } from "./slackBridgeProvisioningControlPlane";
-import { dbTest as test } from "../test/integration/dbTest";
+import { dbTestEveryCase as test } from "../test/integration/dbTest";
 import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { createHash, createHmac, randomUUID } from "node:crypto";
@@ -48,14 +48,9 @@ const NOW = new Date("2026-08-05T12:00:00.000Z");
 const SIGNING_SECRET = "test-only-signing-secret";
 const REQUEST_URL = "https://bridge-test.example.test/api/slack-bridge/events";
 
-afterEach(async () => {
-  await closeTestDatabase();
-});
-
 async function seedIngressAuthority(
   privacyClass: "public" | "private" = "public",
 ) {
-  await openTestDatabase("pglite://");
   const db = getDb();
   const [owner] = await db.insert(users).values({
     email: `slack-ingress-${randomUUID()}@test.invalid`,
@@ -1020,12 +1015,15 @@ test("Slack app_uninstalled requires the real event_callback wrapper and revokes
 });
 
 test("signed Slack channel lifecycle pauses only the exact binding and preserves the Raft channel", async () => {
+  // Each event type seeds its own database.
+  await closeTestDatabase();
   for (const [providerEventType, privacyClass, expectedReason, expectedRecoveryAction] of [
     ["channel_archive", "public", "provider_channel_archived", "unarchive_slack_channel"],
     ["channel_deleted", "public", "provider_channel_deleted", "select_replacement_slack_channel"],
     ["group_archive", "private", "provider_channel_archived", "unarchive_slack_channel"],
     ["group_deleted", "private", "provider_channel_deleted", "select_replacement_slack_channel"],
   ] as const) {
+    await openTestDatabase("pglite://");
     const fixture = await seedIngressAuthority(privacyClass);
     const [historical] = await getDb().insert(externalChannelBindings).values({
       ...fixture.binding, id: randomUUID(), state: "revoked", stateReason: "binding_removed",

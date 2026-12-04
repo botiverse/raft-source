@@ -191,3 +191,32 @@ test("Codex: a person stopped the turn: finishing sub-agents don't undo that (tu
     await h.cleanup();
   }
 });
+
+test("#proj-runtime:#87: Codex wakes when its last sub-agent ends even while a non-agent shell background task is still running", async () => {
+  let agentTask!: ScriptedTask;
+  let shellTask!: ScriptedTask;
+  let turns = 0;
+  const h = await harness({
+    turn: async (turn) => {
+      turns += 1;
+      if (turns === 1) {
+        agentTask = turn.task({ taskType: "agent", description: "sub-agent", background: true });
+        shellTask = turn.task({ taskType: "shell", description: "long build", background: true });
+      }
+      turn.say("ok");
+    },
+  });
+  try {
+    await h.host.start(request({ config: codexShared() }));
+    await until(() => idle(h), "the first turn ended");
+    assert.equal(h.host.idleNoticeFacts(agentId)?.backgroundTasks, 2);
+    agentTask.end("completed");
+    await until(() => wakes(h) === 1, "Codex woken for sub-agent even though shell task is still running");
+    await until(() => wakeEvents(h).length === 1, "wake trace recorded");
+    assert.equal(wakeEvents(h)[0]!.outcome, "written");
+    shellTask.end("completed");
+    await until(() => h.host.idleNoticeFacts(agentId)?.backgroundTasks === 0, "shell task cleared");
+  } finally {
+    await h.cleanup();
+  }
+});

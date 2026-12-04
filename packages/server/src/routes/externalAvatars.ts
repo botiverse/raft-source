@@ -13,6 +13,7 @@ export const externalAvatarPublicRouter: RouterType = Router();
 externalAvatarPublicRouter.get("/:id.webp", async (req, res) => {
   try {
     if (!UUID_PATTERN.test(req.params.id)) {
+      // refusal-ok: public avatar image route, plain-text 404 to browsers and crawlers
       res.status(404).send("Not found");
       return;
     }
@@ -27,6 +28,7 @@ externalAvatarPublicRouter.get("/:id.webp", async (req, res) => {
       isNotNull(externalProjectionAvatarArtifacts.storageKey),
     )).limit(1);
     if (!artifact?.storageKey) {
+      // refusal-ok: public avatar image route, plain-text 404 to browsers and crawlers
       res.status(404).send("Not found");
       return;
     }
@@ -49,6 +51,7 @@ externalAvatarPublicRouter.get("/:id.webp", async (req, res) => {
     res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
     await streamStorageResponse(stream, res);
   } catch {
+    // refusal-ok: public avatar image route, plain-text 404 to browsers and crawlers
     if (!res.headersSent) res.status(404).send("Not found");
     else res.destroy();
   }

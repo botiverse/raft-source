@@ -58,6 +58,7 @@ export function loadAgentContextViewStatus(agentId: string, options: { force?: b
   const request = api.get<AgentContextViewStatus>(`/agents/${encodeURIComponent(agentId)}/context-view/status`)
     .then(({ data }) => patch(agentId, { status: data, at: Date.now(), pending: false, failed: false }))
     .catch((error: unknown) => {
+      // refusal-ok: a 404 is no context view for this viewer here (one neutral answer).
       if (axios.isAxiosError(error) && error.response?.status === 404) {
         patch(agentId, { status: null, at: Date.now(), pending: false, failed: false });
       } else {

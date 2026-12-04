@@ -3,7 +3,8 @@ import { EventEmitter } from "node:events";
 import { BasicTracer, MemoryTraceSink, traceEventRowsForSpan, traceSpanFactRowForSpan } from "@botiverse/raft-shared";
 import { vi } from "vitest";
 import { CLIENT_IP_HASH_SALT_ENV } from "../tracing/clientIpHash";
-import { httpRequestDuration, httpRequestsTotal } from "../metrics";
+import { httpRequestDuration, httpRequestsByIngressTotal, httpRequestsTotal, register } from "../metrics";
+import { ORIGIN_VERIFY_HEADER_VALUES_ENV } from "../lib/requestIngress";
 import { traceAgentIdHash } from "../tracing/traceIdentity";
 import { __traceUserIdForTests, rememberTraceUserId } from "../tracing/traceUserId";
 import { attachAuthTraceIdentity, bucketHttpStatus, httpOutcomeForStatus, inferHttpCallerKind, normalizeObservedRoutePattern, requestClientAttrs, requestObservabilityMiddleware, setRequestTraceComputerCaller, setRequestTraceComputerTarget, setRequestTraceErrorCode } from "./requestObservability";
@@ -280,6 +281,7 @@ test("requestObservabilityMiddleware records auth-route user and session attribu
       userId: "user-1",
       sessionId: "session-1",
       source: "refresh",
+      accessTokenTtlSeconds: 86_400,
     });
   });
   res.emit("finish");
@@ -291,8 +293,10 @@ test("requestObservabilityMiddleware records auth-route user and session attribu
   assert.equal(span.attrs?.session_id, "session-1");
   assert.equal(span.attrs?.session_id_present, true);
   assert.equal(span.attrs?.auth_trace_source, "refresh");
+  assert.equal(span.attrs?.access_token_ttl_seconds, 86_400);
   assert.equal(span.events.at(-1)?.attrs?.user_id, "user-1");
   assert.equal(span.events.at(-1)?.attrs?.session_id, "session-1");
+  assert.equal(span.events.at(-1)?.attrs?.access_token_ttl_seconds, 86_400);
 });
 
 test("requestObservabilityMiddleware records auth rejection reason without fabricated identity", () => {
@@ -331,6 +335,7 @@ test("requestObservabilityMiddleware records auth rejection reason without fabri
   assert.equal(span.attrs?.session_id_present, false);
   assert.equal(span.attrs?.auth_trace_source, "refresh");
   assert.equal(span.attrs?.auth_trace_reason, "invalid_or_expired_refresh");
+  assert.equal(span.attrs?.access_token_ttl_seconds, undefined);
 });
 
 test("requestObservabilityMiddleware closes aborted request spans once without metrics", async () => {
@@ -423,7 +428,7 @@ test("requestObservabilityMiddleware classifies agent-origin HTTP without raw ag
   assert.equal(responseRow.caller_kind, "agent");
 });
 
-test("a refused agent request carries a hash of the agent id it claimed, never the raw id", () => {
+test("a refused or refusal-limited agent request carries a hash of the agent id it claimed, never the raw id", () => {
   process.env.JWT_SECRET ??= "test-jwt-secret-for-claimed-agent-hash";
   const run = (statusCode: number, actingAgentId?: string) => {
     const sink = new MemoryTraceSink();
@@ -450,8 +455,14 @@ test("a refused agent request carries a hash of the agent id it claimed, never t
   assert.equal("agent_id_hash" in refused, false);
   assert.equal(Object.values(refused).includes("agent-raw-id"), false);
 
+  const limited = run(429);
+  assert.equal(limited.claimed_agent_id_hash, traceAgentIdHash("agent-raw-id"));
+  assert.equal(Object.values(limited).includes("agent-raw-id"), false);
+
   assert.equal("claimed_agent_id_hash" in run(200), false);
+  assert.equal("claimed_agent_id_hash" in run(403), false);
   assert.equal("claimed_agent_id_hash" in run(401, "agent-verified"), false);
+  assert.equal("claimed_agent_id_hash" in run(429, "agent-verified"), false);
 });
 
 test("inferHttpCallerKind treats internal agent and machine routes as separate caller kinds", () => {
@@ -704,6 +715,106 @@ test("every request span carries the salted client_ip_hash once the salt is set,
   } finally {
     vi.unstubAllEnvs();
   }
+});
+
+// lib/requestIngress.ts: the span says which way a request came in, and the
+// origin secret that decides it never reaches a span, an event, a log or a metric.
+test("the request span carries ingress, and never the origin secret, valid or not", async () => {
+  const ORIGIN_SECRET = "0123456789abcdef0123456789abcdef";
+  const WRONG_SECRET = "fedcba9876543210fedcba9876543210";
+  vi.stubEnv(CLIENT_IP_HASH_SALT_ENV, `v1:${"k".repeat(40)}`);
+  vi.stubEnv(ORIGIN_VERIFY_HEADER_VALUES_ENV, ORIGIN_SECRET);
+  const logged: string[] = [];
+  const capture = (...args: unknown[]) => { logged.push(args.map((arg) => (typeof arg === "string" ? arg : JSON.stringify(arg))).join(" ")); };
+  const spies = (["log", "info", "warn", "error", "debug"] as const).map((method) => vi.spyOn(console, method).mockImplementation(capture));
+  httpRequestsByIngressTotal.reset();
+  try {
+    const sink = new MemoryTraceSink();
+    const tracer = new BasicTracer({ sink, traceIdGenerator: () => "8".repeat(32), spanIdGenerator: () => "c".repeat(16) });
+    const spanFor = (secret: string) => {
+      const headers: Record<string, string> = {
+        "x-origin-verify": secret,
+        "cloudfront-viewer-address": "203.0.113.7:443",
+        "cloudfront-viewer-country": "BR",
+      };
+      const req: any = {
+        method: "GET",
+        originalUrl: "/api/channels",
+        url: "/api/channels",
+        baseUrl: "",
+        ip: "130.176.0.10",
+        headers,
+        header: (name: string) => headers[name.toLowerCase()],
+        socket: { localPort: 3001 },
+        app: { get: (key: string) => (key === "serverTracer" ? tracer : undefined) },
+      };
+      const res: any = new EventEmitter();
+      res.statusCode = 200;
+      res.locals = {};
+      requestObservabilityMiddleware(req, res, () => {});
+      res.emit("finish");
+      return sink.getAllSpans().at(-1)!;
+    };
+    const valid = spanFor(ORIGIN_SECRET);
+    const invalid = spanFor(WRONG_SECRET);
+    for (const [span, ingress, source] of [[valid, "cloudfront", "viewer"], [invalid, "direct", "edge"]] as const) {
+      const finished = span.events.find((event) => event.name === "http.response.finished")?.attrs;
+      for (const attrs of [span.attrs, finished]) {
+        assert.equal(attrs?.ingress, ingress);
+        assert.equal(attrs?.client_ip_source, source);
+      }
+    }
+    const metrics = await register.metrics();
+    assert.match(metrics, /slock_http_requests_by_ingress_total\{[^}]*ingress="cloudfront"[^}]*\} 1/);
+    assert.match(metrics, /slock_http_requests_by_ingress_total\{[^}]*ingress="direct"[^}]*\} 1/);
+    const recorded = [
+      JSON.stringify(valid),
+      JSON.stringify(invalid),
+      JSON.stringify(sink.getAllSpans()),
+      ...traceEventRowsForSpan(valid, TRACE_EVENT_ROW_TEST_RESOURCE).map((row) => JSON.stringify(row)),
+      ...traceEventRowsForSpan(invalid, TRACE_EVENT_ROW_TEST_RESOURCE).map((row) => JSON.stringify(row)),
+      metrics,
+      ...logged,
+    ];
+    for (const secret of [ORIGIN_SECRET, WRONG_SECRET]) {
+      for (const [index, text] of recorded.entries()) {
+        assert.equal(text.includes(secret), false, `recorded output #${index} carries the ${secret === ORIGIN_SECRET ? "valid" : "invalid"} secret`);
+      }
+    }
+  } finally {
+    for (const spy of spies) spy.mockRestore();
+    vi.unstubAllEnvs();
+  }
+});
+
+// #wg-rbac:#128: the span says how this server encoded the body; the attribute
+// contract must let it through (it was set and then dropped on staging).
+test("the request span carries http.response.compressed as this server encoded the body", () => {
+  const spanFor = (encoding: string | undefined) => {
+    const sink = new MemoryTraceSink();
+    const tracer = new BasicTracer({ sink, traceIdGenerator: () => "8".repeat(32), spanIdGenerator: () => "c".repeat(16) });
+    const req: any = {
+      method: "GET",
+      originalUrl: "/api/release-notes",
+      url: "/api/release-notes",
+      baseUrl: "",
+      ip: "198.51.100.23",
+      headers: {},
+      header: () => undefined,
+      app: { get: (key: string) => (key === "serverTracer" ? tracer : undefined) },
+    };
+    const res: any = new EventEmitter();
+    res.statusCode = 200;
+    res.locals = {};
+    res.getHeader = (name: string) => (name.toLowerCase() === "content-encoding" ? encoding : undefined);
+    requestObservabilityMiddleware(req, res, () => {});
+    res.emit("finish");
+    const [span] = sink.getAllSpans();
+    return span!;
+  };
+  assert.equal(spanFor("gzip").attrs?.["http.response.compressed"], "gzip");
+  assert.equal(spanFor("br").attrs?.["http.response.compressed"], "br");
+  assert.equal(spanFor(undefined).attrs?.["http.response.compressed"], "none");
 });
 
 test("client claims that are not a short name, a version or a known platform are dropped, never written raw", () => {
@@ -977,7 +1088,15 @@ test("an unmatched 5xx names its path prefix without ids or caller input", () =>
   assert.equal(unmatchedSpanAttrs(`/api/${"a".repeat(41)}`, 500)?.unmatched_prefix, "/api/*");
 });
 
-test("only an unmatched 5xx records a path prefix", () => {
+test("an unmatched 401/403 (refused by auth before routing) names its path prefix", () => {
+  assert.equal(unmatchedSpanAttrs("/internal/agent-api/events?since=12", 401)?.unmatched_prefix, "/internal/agent-api/events");
+  assert.equal(unmatchedSpanAttrs("/internal/agent-api/wake-hints/stream", 401)?.unmatched_prefix, "/internal/agent-api/wake-hints");
+  assert.equal(unmatchedSpanAttrs("/api/servers/550e8400-e29b-41d4-a716-446655440000/settings", 403)?.unmatched_prefix, "/api/servers/*");
+});
+
+test("only an unmatched 5xx, 401 or 403 records a path prefix", () => {
   assert.equal(unmatchedSpanAttrs("/api/apps/widgets", 404)?.unmatched_prefix, undefined);
+  assert.equal(unmatchedSpanAttrs("/api/apps/widgets", 400)?.unmatched_prefix, undefined);
+  assert.equal(unmatchedSpanAttrs("/api/apps/widgets", 429)?.unmatched_prefix, undefined);
 });
 

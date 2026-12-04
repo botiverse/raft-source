@@ -13,13 +13,15 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import pg from "pg";
 import { closeDatabase, getDb, initDatabase } from "../db/index";
 import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import {
   channelHumans,
   channels,
+  computers,
+  machines,
   readMutations,
   serverMembers,
   serverMembershipDepartures,
@@ -34,6 +36,7 @@ import {
   executeReadMutationClaim,
   isReadMutationFenceRefusal,
 } from "./readMutationSequencer";
+import { ServerMembershipRevokedError } from "../lib/actorMembershipFence";
 import { removeMember, ServerMemberRoleTransitionError, transitionMemberRole } from "./serverService";
 
 const REAL_PG_URL = process.env.ACTOR_MEMBERSHIP_FENCE_REAL_PG_URL;
@@ -64,6 +67,28 @@ async function backendPid(client: pg.PoolClient): Promise<number> {
 }
 
 /** Waits until a backend running `queryLike` is lock-waiting behind `blockedBy`, and returns its pid. */
+/** This database's deadlock counter (pg_stat_database; a fresh stats snapshot each read). */
+async function deadlockCount(observer: pg.Pool): Promise<number> {
+  const client = await observer.connect();
+  try {
+    await client.query("SELECT pg_stat_clear_snapshot()");
+    const { rows } = await client.query<{ n: string }>("SELECT deadlocks::text n FROM pg_stat_database WHERE datname = current_database()");
+    return Number(rows[0]?.n ?? 0);
+  } finally {
+    client.release();
+  }
+}
+
+/** True once the counter passes `before` (a backend flushes it after its transaction ends: polled briefly). */
+async function deadlockDetectedSince(observer: pg.Pool, before: number): Promise<boolean> {
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline) {
+    if (await deadlockCount(observer) > before) return true;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return false;
+}
+
 async function waitForLockWaiter(observer: pg.Pool, queryLike: string, blockedBy: number): Promise<number> {
   const deadline = Date.now() + LOCK_WAIT_TIMEOUT_MS;
   while (Date.now() < deadline) {
@@ -291,6 +316,7 @@ test("real PG: old removal order (channel rows before the member row) deadlocks 
   await withRealPg(async (observer) => {
     const seeded = await seed();
     const claim = await admitAndClaim(seeded);
+    const deadlocksBefore = await deadlockCount(observer);
     const oldRemoval = await observer.connect();
     let apply: ReturnType<typeof trackSettled<unknown>> | undefined;
     let removalError: unknown;
@@ -313,7 +339,12 @@ test("real PG: old removal order (channel rows before the member row) deadlocks 
     }
     const [applyOutcome] = await Promise.allSettled([apply!.tracked]);
     const applyDeadlocked = applyOutcome.status === "rejected" && isDeadlock(applyOutcome.reason);
-    assert.ok(isDeadlock(removalError) || applyDeadlocked, "the old order must hit a 40P01 deadlock with apply");
+    // Apply retries once on 40P01 (executeReadMutationClaim), so when PostgreSQL picks apply as the victim its retry
+    // succeeds and no error surfaces: the deadlock is then seen only in the database's counter.
+    assert.ok(
+      isDeadlock(removalError) || applyDeadlocked || await deadlockDetectedSince(observer, deadlocksBefore),
+      "the old order must hit a 40P01 deadlock with apply",
+    );
   });
 }, TEST_TIMEOUT_MS);
 
@@ -398,5 +429,63 @@ test("real PG: removeMember for a user who is not a member, and for a missing Se
     // Missing Server: there is no membership to end, so nothing is written and nothing is cleaned up.
     await removeMember(randomUUID(), seeded.member.id, { reason: "removed" });
     assert.deepEqual(await memberResidue(seeded), { members: 1, channelHumans: 1, threadFollows: 1 }, "nothing was partially cleaned up");
+  });
+}, TEST_TIMEOUT_MS);
+
+/** A live Computer `userId` attached to the server, with a machine row of theirs. */
+async function seedComputer(serverId: string, userId: string, label: string) {
+  const suffix = randomUUID().slice(0, 8);
+  const [machine] = await getDb().insert(machines).values({ serverId, userId, name: `${label}-${suffix}`, apiKeyHash: `hash-${randomUUID()}` }).returning();
+  const [computer] = await getDb().insert(computers).values({
+    serverId, name: `${label}-${suffix}`, machineId: machine.id, apiKeyHash: `hash-${randomUUID()}`,
+    apiKeyPrefix: `sk_computer_${suffix}`, attachedByUserId: userId,
+  }).returning();
+  return computer;
+}
+
+test("real PG: two admins remove each other at once, each disconnecting the other's Computers — no deadlock, one wins", async () => {
+  await withRealPg(async (observer) => {
+    const owner = await seedUser("owner");
+    const first = await seedUser("admin-a");
+    const second = await seedUser("admin-b");
+    const suffix = randomUUID().slice(0, 8);
+    const [server] = await getDb().insert(servers).values({ name: `remove-each-other-${suffix}`, slug: `remove-each-other-${suffix}`, ownerId: owner.id }).returning();
+    await getDb().insert(serverMembers).values([
+      { serverId: server.id, userId: owner.id, role: "owner" },
+      { serverId: server.id, userId: first.id, role: "admin" },
+      { serverId: server.id, userId: second.id, role: "admin" },
+    ]);
+    const firstComputer = await seedComputer(server.id, first.id, "first-box");
+    const secondComputer = await seedComputer(server.id, second.id, "second-box");
+    const deadlocksBefore = await deadlockCount(observer);
+
+    // Both removals queue behind one session holding the server row, then run together.
+    const hold = await observer.connect();
+    let removals: Array<ReturnType<typeof trackSettled<unknown>>> = [];
+    try {
+      await hold.query("BEGIN");
+      const holdPid = await backendPid(hold);
+      await hold.query("SELECT 1 FROM servers WHERE id = $1 FOR UPDATE", [server.id]);
+      removals = [
+        trackSettled(removeMember(server.id, second.id, { reason: "removed", actorUserId: first.id, actorRole: "admin", computerGuard: { by: "admin", revokeComputerIds: [secondComputer.id] } })),
+        trackSettled(removeMember(server.id, first.id, { reason: "removed", actorUserId: second.id, actorRole: "admin", computerGuard: { by: "admin", revokeComputerIds: [firstComputer.id] } })),
+      ];
+      await waitForLockWaiter(observer, "%from servers%", holdPid);
+      await hold.query("COMMIT");
+    } finally {
+      await hold.query("ROLLBACK").catch(() => undefined);
+      hold.release();
+    }
+    const outcomes = await Promise.allSettled(removals.map((removal) => removal.tracked));
+    for (const outcome of outcomes) {
+      if (outcome.status === "rejected") assert.equal(isDeadlock(outcome.reason), false, "removing each other must not deadlock");
+    }
+    assert.equal(outcomes.filter((outcome) => outcome.status === "fulfilled").length, 1, "one removal wins");
+    const loser = outcomes.find((outcome) => outcome.status === "rejected") as PromiseRejectedResult;
+    assert.ok(loser.reason instanceof ServerMembershipRevokedError, `the other finds its remover gone: ${String(loser.reason)}`);
+    assert.equal(await deadlockDetectedSince(observer, deadlocksBefore), false);
+    const live = await getDb().select({ id: computers.id }).from(computers)
+      .where(and(inArray(computers.id, [firstComputer.id, secondComputer.id]), isNull(computers.revokedAt)));
+    assert.equal(live.length, 1, "only the removed admin's Computer is disconnected");
   });
 }, TEST_TIMEOUT_MS);

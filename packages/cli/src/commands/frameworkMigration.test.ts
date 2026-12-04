@@ -318,14 +318,14 @@ test("newly migrated commands use injected client and write canonical success ou
 });
 
 test("newly migrated commands map server failures to CliError", async () => {
-  const cases: Array<{ name: string; code: string; run: (ctx: ReturnType<typeof createCommandContext>) => MaybePromise<void> }> = [
-    { name: "integration list", code: "INTEGRATION_LIST_FAILED", run: (ctx) => integrationListCommand.handler(ctx, {}) },
-    { name: "integration login", code: "INTEGRATION_LOGIN_FAILED", run: (ctx) => integrationLoginCommand.handler(ctx, { service: "docs" }) },
-    { name: "profile update", code: "PROFILE_UPDATE_FAILED", run: (ctx) => profileUpdateCommand.handler(ctx, { displayName: "xxchan" }) },
+  const cases: Array<{ name: string; code: string | undefined; run: (ctx: ReturnType<typeof createCommandContext>) => MaybePromise<void> }> = [
+    { name: "integration list", code: undefined, run: (ctx) => integrationListCommand.handler(ctx, {}) },
+    { name: "integration login", code: undefined, run: (ctx) => integrationLoginCommand.handler(ctx, { service: "docs" }) },
+    { name: "profile update", code: undefined, run: (ctx) => profileUpdateCommand.handler(ctx, { displayName: "xxchan" }) },
     { name: "reminder cancel", code: "CANCEL_FAILED", run: (ctx) => reminderCancelCommand.handler(ctx, { id: reminderId }) },
     { name: "reminder list", code: "LIST_FAILED", run: (ctx) => reminderListCommand.handler(ctx, {}) },
-    { name: "reminder log", code: "LOG_FAILED", run: (ctx) => reminderLogCommand.handler(ctx, { id: reminderId }) },
-    { name: "reminder snooze", code: "SNOOZE_FAILED", run: (ctx) => reminderSnoozeCommand.handler(ctx, { id: reminderId, by: "30m" }) },
+    { name: "reminder log", code: undefined, run: (ctx) => reminderLogCommand.handler(ctx, { id: reminderId }) },
+    { name: "reminder snooze", code: undefined, run: (ctx) => reminderSnoozeCommand.handler(ctx, { id: reminderId, by: "30m" }) },
     { name: "reminder update", code: "UPDATE_FAILED", run: (ctx) => reminderUpdateCommand.handler(ctx, { id: reminderId, title: "Updated" }) },
     { name: "task claim", code: "CLAIM_FAILED", run: (ctx) => taskClaimCommand.handler(ctx, undefined, { target: "#engineering", number: ["7"] }) },
     { name: "task create", code: "CREATE_FAILED", run: (ctx) => taskCreateCommand.handler(ctx, { target: "#engineering", title: ["Ship"] }) },

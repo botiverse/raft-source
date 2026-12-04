@@ -130,11 +130,18 @@ export type FeatureFlagMatchedRuleSummary = {
 export type ReadyFeatureFlagLabCohortInput = {
   status: "ready";
   effectiveLabKeys: ReadonlySet<string>;
+  /**
+   * `lab` rules are read even with no server in the evaluation:
+   * `effectiveLabKeys` is then the union over every server the person belongs
+   * to as a full member (MEMBER_SERVERS_LAB_FEATURE_FLAG_KEYS). Absent: `lab`
+   * rules match only for the evaluated server, as before.
+   */
+  acrossMemberServers?: boolean;
 };
 
 export type FeatureFlagLabCohortInput =
   | ReadyFeatureFlagLabCohortInput
-  | { status: "unavailable"; reason: "lab_read_failed" };
+  | { status: "unavailable"; reason: "lab_read_failed"; acrossMemberServers?: boolean };
 
 export type ReadyFeatureFlagPlanCohortInput = {
   status: "ready";
@@ -468,7 +475,7 @@ export function evaluateFeatureFlagRow(params: {
     }
   }
 
-  if (input.serverId) {
+  if (input.serverId || cohorts.lab.acrossMemberServers === true) {
     const labRules = sortFeatureFlagRulesForStage(rules, "lab");
     if (labRules.length > 0) {
       if (cohorts.lab.status === "unavailable") {
@@ -489,7 +496,9 @@ export function evaluateFeatureFlagRow(params: {
         }
       }
     }
+  }
 
+  if (input.serverId) {
     const planRules = sortFeatureFlagRulesForStage(rules, "plan");
     if (planRules.length > 0) {
       if (cohorts.plan.status === "unavailable") {

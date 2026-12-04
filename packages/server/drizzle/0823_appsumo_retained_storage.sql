@@ -1,0 +1,1 @@
+CREATE INDEX "idx_attachment_objects_active_origin" ON "attachment_objects" USING btree ("origin_server_id") WHERE "attachment_objects"."lifecycle_state" = 'active';

@@ -262,6 +262,7 @@ const DSH_LIVE: RuntimeModelSourceOutcome = {
       { id: "deepseek/deepseek-v4", label: "DeepSeek V4", supportedReasoningEfforts: ["low", "medium", "high"], defaultReasoningEffort: "high", verified: "launchable" },
       { id: "deepseek/deepseek-chat", label: "DeepSeek Chat", verified: "launchable" },
     ],
+    default: "deepseek/deepseek-chat",
   },
 };
 
@@ -274,6 +275,7 @@ test("dsh: the Computer's DeepSeek Harness models, a typed provider/model allowe
   const source = (resolution as unknown as { source: Record<string, unknown> }).source;
   assert.equal(source.status, "live");
   assert.equal(source.customValueAllowed, true);
+  assert.equal(source.defaultValue, "deepseek/deepseek-chat", "preselects the default model DSH reported");
   assert.deepEqual(source.options, [
     { value: "deepseek/deepseek-v4", label: "DeepSeek V4", supportedReasoningEfforts: ["low", "medium", "high"], defaultReasoningEffort: "high" },
     // No efforts listed: none offered, never the base set (dsh would refuse it).
@@ -292,6 +294,39 @@ test("dsh: the Computer's DeepSeek Harness models, a typed provider/model allowe
     kind: "rejected",
     issue: { code: "reasoning_effort_not_supported", pointer: "/formValues/reasoningEffort" },
   });
+});
+
+test("dsh: non-live probes (no key on Computer / no_models / detect_failed / offline) fall back to DSH default + official models", async () => {
+  const entry = runtimeFormV2Entry("dsh")!;
+  const cases: Array<{ routing?: "confirmed_local" | "not_routed"; outcome: RuntimeModelSourceOutcome; expectedReason: string }> = [
+    { outcome: { kind: "no_models" }, expectedReason: "no_models" },
+    { outcome: { kind: "error", retryable: true, code: "runtime_not_authenticated" }, expectedReason: "not_signed_in" },
+    { outcome: { kind: "error", retryable: false, code: "detect_failed" }, expectedReason: "probe_failed" },
+    { routing: "not_routed", outcome: { kind: "no_models" }, expectedReason: "machine_offline" },
+  ];
+  for (const { routing = "confirmed_local", outcome, expectedReason } of cases) {
+    const { context } = optionSourceContext(async () => outcome, routing);
+    const resolution = await entry.resolveOptionSource({ ...context, sourceStatus: true } as RuntimeFormOptionSourceContext);
+    const source = (resolution as unknown as { source: Record<string, unknown> }).source;
+    assert.equal(source.status, "fallback", expectedReason);
+    assert.equal(source.reason, expectedReason);
+    assert.equal(source.retryable, true);
+    assert.equal(source.customValueAllowed, true);
+    assert.equal(source.defaultValue, "default");
+    assert.deepEqual(source.options, [
+      { value: "default", label: "Configured Default / Auto", supportedReasoningEfforts: [] },
+      { value: "deepseek-official/deepseek-flash", label: "DeepSeek-V4.1-Flash", supportedReasoningEfforts: ["low", "high", "max"], defaultReasoningEffort: "high" },
+      { value: "deepseek-official/deepseek-v4-pro", label: "DeepSeek-V4-Pro", supportedReasoningEfforts: ["low", "high", "max"], defaultReasoningEffort: "high" },
+    ]);
+  }
+  const savedDefault = submitted("dsh", { model: "default" }) as unknown as RuntimeConfig;
+  assert.deepEqual(savedDefault.model, { kind: "preset", id: "default" });
+  assert.deepEqual(submitted("dsh", { model: "deepseek-official/deepseek-flash", reasoningEffort: "high" }).model, { kind: "preset", id: "deepseek-official/deepseek-flash" });
+  // Edit round-trip: a saved "default" stays intact even once the Computer returns a live list.
+  const editValues = entry.valuesFromRuntimeConfig(savedDefault as unknown as Record<string, unknown>);
+  assert.equal(editValues?.model, "default");
+  const liveModels = (DSH_LIVE as { value: { models: RuntimeModelInfo[] } }).value.models;
+  assert.deepEqual(entry.reconcileWithLiveModels!(savedDefault, null, liveModels), { kind: "unchanged" });
 });
 
 test("dsh: a typed model must be provider/model (OAR refuses a bare name only at the start); the field says so", () => {

@@ -30,7 +30,7 @@ import { jointChannelMembers, jointMembershipDepartures } from "../db/schema";
 import { openTestApp } from "../test/integration/app";
 import { createSeed } from "../test/integration/seed";
 import { installRisingWaveReadReferences } from "../test/risingWaveReadReference";
-import { skipJointRealPg, withJointRealPgDatabase } from "../test/jointRealPgDatabase";
+import { createJointRealPgClient, skipJointRealPg, withJointRealPgDatabase } from "../test/jointRealPgDatabase";
 import { installQueryPauseHook, pauseQuery, uninstallQueryPauseHook } from "../test/pgQueryPause";
 import { setJointFlags, sourceExitJoint } from "../test/jointSourceExitScenario";
 import { withLockedChannelActorCapability } from "../lib/channelActorPermissions";
@@ -84,7 +84,7 @@ test.skipIf(skipJointRealPg)("source exit: leave holding SM, channel write and a
     // queue once deadlock_timeout passes. The writers' own lock_timeout is 2s;
     // with deadlock_timeout above it (as on a server tuned that way) the old
     // order surfaces as A's lock timeout instead of a 1s stall. Model that.
-    const setup = new pg.Client({ connectionString: url });
+    const setup = createJointRealPgClient({ connectionString: url }, "jse-order-setup");
     await setup.connect();
     await setup.query(`ALTER DATABASE "${new URL(url).pathname.slice(1)}" SET deadlock_timeout = '5s'`);
     await setup.end();

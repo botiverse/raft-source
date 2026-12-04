@@ -19,8 +19,9 @@ import { buildRaftProgram } from "../../program";
 import { __setCliTraceSinkForTest, type CliTraceSpanRecord } from "../../transportTrace";
 import { resolveStateDbPath } from "../../state/agentLedger";
 import { createCliContinuationStore } from "../../state/continuationStore";
-import { getConsumedSeq } from "./_consumedSeqState";
-import { getSavedDraft } from "./_continueDraftState";
+import { getConsumedSeq, recordConsumedSeqs } from "./_consumedSeqState";
+import { getSavedDraft, setSavedDraft } from "./_continueDraftState";
+import { chosenSendTarget, type SendContinuationArgs } from "./_sendContinuation";
 
 /** Reaches the command or the server's reply; none of it may reach a span. */
 const PRIVATE = { body: "PRIVATE-PILOT-BODY", reply: "PRIVATE-PILOT-REPLY", held: "PRIVATE-HELD-CONTEXT" };
@@ -529,4 +530,169 @@ test("held for a channel description alone: the question says so, the descriptio
   ].join("\n"));
   assert.equal((await cont(server, id, "c")).exitCode, 0);
   assert.equal(server.booked.size, 1);
+});
+
+// ---- the thread-target check (glimpse G2-5) as a question, before anything is sent ----
+
+const THREAD = `${TARGET}:a1b2c3d4`;
+/** This context read a thread of #ops more recently than #ops itself. */
+const readThread = () => recordConsumedSeqs(agentId, { [THREAD]: 105 });
+const targetOptions = (id: string) => [
+  `  a) Send it in the thread you just read (${THREAD})`,
+  `     cont ${id} a`,
+  `  b) Send it at top level as given (${TARGET})`,
+  `     cont ${id} b`,
+  "  c) Don't send it",
+  `     cont ${id} c`,
+];
+
+test("on: a top-level send right after reading one of its threads asks where it goes, before anything is sent", async () => {
+  readThread();
+  const server = fakeServer();
+  const run = await send(server);
+  const id = continuationIdOf(run);
+  assert.equal(run.stdout, [
+    `You last read the thread ${THREAD}, but this message goes to ${TARGET} at top level.`,
+    `Answer with one of these (continuation ${id}, expires at 13:12 UTC):`,
+    ...targetOptions(id),
+    "",
+  ].join("\n"));
+  assert.equal(run.stderr, "");
+  assert.equal(server.bodies.length, 0, "nothing was sent");
+  assert.equal(server.contextReads, 1, "the flag, read once");
+  assert.equal(getSavedDraft(agentId, TARGET), null, "no confirmation draft");
+  const [created] = spansNamed("cli.continuation.created");
+  assert.equal(created?.attrs.cause, "thread_confirmation", "counted apart from holds");
+  assert.equal(created?.attrs.pilot, true);
+  assert.equal(created?.attrs.ask_kind, "choice");
+});
+
+test("a sends it in the thread, b at top level, c sends nothing", async () => {
+  readThread();
+  const toThread = fakeServer();
+  const a = await cont(toThread, continuationIdOf(await send(toThread)), "a");
+  assert.equal(a.exitCode, 0, a.stderr);
+  assert.match(a.stdout, /^Message sent to #ops:a1b2c3d4\. Message ID: msg-1/);
+  assert.deepEqual(toThread.bodies.map((body) => body.target), [THREAD]);
+  assert.equal(toThread.bodies[0]!.content, `${PRIVATE.body}\n`);
+  assert.equal(toThread.bodies[0]!.seenUpToSeq, 105, "what was read in the thread is attested");
+
+  agentId = `${agentId}-b`;
+  readThread();
+  const topLevel = fakeServer();
+  const b = await cont(topLevel, continuationIdOf(await send(topLevel)), "b");
+  assert.equal(b.exitCode, 0, b.stderr);
+  assert.deepEqual(topLevel.bodies.map((body) => body.target), [TARGET]);
+
+  agentId = `${agentId}-c`;
+  readThread();
+  const quiet = fakeServer();
+  const c = await cont(quiet, continuationIdOf(await send(quiet)), "c");
+  assert.deepEqual(c, { stdout: "Not sent.\n", stderr: "", exitCode: 0 });
+  assert.equal(quiet.bodies.length, 0);
+  assert.equal(getSavedDraft(agentId, TARGET), null);
+});
+
+test("a, then held: the same continuation asks about the thread's new messages; its replays never ask the target again or change it", async () => {
+  readThread();
+  const server = fakeServer(["held", "held"]);
+  const first = continuationIdOf(await send(server));
+  const heldRun = await cont(server, first, "a");
+  const second = continuationIdOf(heldRun);
+  assert.ok(heldRun.stdout.startsWith(`New messages arrived in ${THREAD} since you last read it.\n`), heldRun.stdout);
+  assert.ok(!heldRun.stdout.includes("You last read the thread"), "the target is not asked again");
+  assert.equal(spansNamed("cli.continuation.created").at(-1)?.attrs.cause, "held");
+
+  // The thread is no longer the latest read: the check would not fire now. The replay keeps the answer.
+  recordConsumedSeqs(agentId, { [TARGET]: 200 });
+  const thirdRun = await cont(server, second, "c");
+  const third = continuationIdOf(thirdRun);
+  assert.ok(thirdRun.stdout.startsWith(`New messages arrived in ${THREAD} since you last read it.\n`), thirdRun.stdout);
+  const sent = await cont(server, third, "c");
+  assert.equal(sent.exitCode, 0, sent.stderr);
+  assert.deepEqual(server.bodies.map((body) => body.target), [THREAD, THREAD, THREAD]);
+  assert.deepEqual(server.bodies.map((body) => body.idempotencyKey), [
+    `continuation:${first}:send`, `continuation:${first}:send#2`, `continuation:${first}:send#3`,
+  ]);
+  assert.deepEqual(server.bodies.map((body) => body.draftReholdCount), [0, 1, 2]);
+  assert.equal(server.booked.size, 1);
+});
+
+test("a with drafts on both: the target's floors stay behind, the thread's own draft is replaced as a normal send replaces it", async () => {
+  readThread();
+  const draft = (content: string, key: string, reholdCount: number, seenUpToSeq: number) => ({
+    content, attachmentIds: [], idempotencyKey: key, mentions: [], savedAt: Date.now(), reholdCount, seenUpToSeq, seenExactSeqs: [], cause: "held" as const,
+  });
+  setSavedDraft(agentId, TARGET, draft("top-level draft", "key-top", 2, 500));
+  setSavedDraft(agentId, THREAD, draft("thread draft", "key-thread", 1, 90));
+  const server = fakeServer();
+  const asked = await send(server);
+  assert.ok(asked.stderr.startsWith(`Warning: replacing an unsent draft for ${TARGET}.\n`), asked.stderr);
+  assert.equal(getSavedDraft(agentId, TARGET), null);
+  assert.equal(getSavedDraft(agentId, THREAD)?.content, "thread draft", "untouched until the agent picks the thread");
+
+  const sent = await cont(server, continuationIdOf(asked), "a");
+  assert.equal(sent.exitCode, 0, sent.stderr);
+  assert.ok(sent.stderr.startsWith(`Warning: replacing an unsent draft for ${THREAD}.\n`), sent.stderr);
+  const [body] = server.bodies;
+  assert.equal(body!.target, THREAD);
+  assert.equal(body!.seenUpToSeq, 105, "the thread's read cursor, never the top-level draft's 500");
+  assert.equal(body!.draftReholdCount, 1, "the thread draft's holds, not the top-level draft's 2");
+  assert.equal(getSavedDraft(agentId, THREAD), null);
+  assert.deepEqual(spansNamed("cli.draft.resolved").map((span) => [span.attrs.target_kind, span.attrs.outcome]), [["channel", "superseded"], ["thread", "replaced_and_sent"]]);
+});
+
+test("after a, the check and rerun lines name the thread, not the target given", async () => {
+  readThread();
+  const server = fakeServer(["held"]);
+  const held = continuationIdOf(await cont(server, continuationIdOf(await send(server)), "a"));
+  now += 10 * 60_000 + 1;
+  const expired = await cont(server, held, "c");
+  assert.equal(expired.exitCode, 1);
+  assert.ok(expired.stderr.endsWith(`check before running anything again:\n  raft message read --target "${THREAD}"\n`), expired.stderr);
+
+  // Answered a too late: nothing ran, so the command to run again, to the thread.
+  agentId = `${agentId}-late`;
+  readThread();
+  now = T0;
+  const late = fakeServer();
+  const id = continuationIdOf(await send(late));
+  now += 10 * 60_000 + 1;
+  const refused = await cont(late, id, "a");
+  assert.equal(refused.exitCode, 1);
+  assert.ok(refused.stderr.includes(`\n  raft message send --target "${THREAD}" <<'RAFTMSG'\n`), refused.stderr);
+  assert.equal(late.bodies.length, 0);
+
+  const args: SendContinuationArgs = { target: TARGET, threadTarget: THREAD, content: "", attachmentIds: [], mentions: [], reholdCount: 0, seenUpToSeq: null, seenExactSeqs: [] };
+  assert.equal(chosenSendTarget(args, []), TARGET, "nothing chosen yet");
+  assert.equal(chosenSendTarget(args, [{ kind: "ask", id: "target", answer: { choice: "b" } }]), TARGET);
+  assert.equal(chosenSendTarget(args, [{ kind: "ask", id: "target", answer: { choice: "a" } }, { kind: "step", id: "target#chosen", result: { target: THREAD }, readOnly: true }]), THREAD);
+});
+
+test("pilot off, another runtime, --target-confirmed: today's thread-target check, unchanged", async () => {
+  readThread();
+  const off = fakeServer([], "off");
+  const offRun = await send(off);
+  assert.equal(offRun.exitCode, 1);
+  assert.match(offRun.stderr, /Code: THREAD_CONTEXT_TARGET_CONFIRMATION_REQUIRED/);
+  assert.ok(offRun.stderr.includes(`raft message send --send-draft --target "${TARGET}"`), offRun.stderr);
+  assert.equal(off.bodies.length, 0);
+  assert.equal(getSavedDraft(agentId, TARGET)?.cause, "thread_confirmation");
+
+  agentId = `${agentId}-codex`;
+  readThread();
+  const codex = fakeServer();
+  const codexRun = await runRaft(["message", "send", "--target", TARGET], codex, { stdin: `${PRIVATE.body}\n`, runtime: "codex" });
+  assert.deepEqual(codexRun, offRun, "byte for byte");
+  assert.equal(codex.contextReads, 0, "the runtime decides before the flag is read");
+  assert.equal(getSavedDraft(agentId, TARGET)?.cause, "thread_confirmation");
+  assert.equal(spansNamed("cli.continuation.created").length, 0);
+
+  // Confirmed up front: no question, sent at top level.
+  agentId = `${agentId}-confirmed`;
+  readThread();
+  const confirmed = fakeServer();
+  const run = await runRaft(["message", "send", "--target-confirmed", "--target", TARGET], confirmed, { stdin: `${PRIVATE.body}\n` });
+  assert.equal(run.exitCode, 0, run.stderr);
+  assert.deepEqual(confirmed.bodies.map((body) => body.target), [TARGET]);
 });

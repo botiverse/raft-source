@@ -10,8 +10,13 @@
  *
  * There is no way back: an App never leaves account mode (D16), and the
  * oauth_clients_login_mode_forward_only trigger (migration 0560) refuses it
- * whatever the writer. The kill switch, the feature flag oauth_account_login,
- * is not this script's: the runbook says when to turn it on.
+ * whatever the writer. The global kill switch (`oauth_account_login`) and
+ * per-App emergency suspension (`oauth_clients.account_login_suspended_at`,
+ * operated in App Admin through `app_admin_set_account_login_suspension`) are
+ * not written by this script: `show` reports any active per-App suspension.
+ * Note also the CHECK constraint `oauth_clients_account_login_suspension_account_only`:
+ * `account_login_suspended_at` requires `login_mode = 'account'`, so any
+ * login_mode change on a suspended row requires resuming it in App Admin first.
  *
  * `switch`, in one transaction: lock the App's row (FOR UPDATE, so a
  * concurrent switch, or a login row whose guard reads the mode FOR SHARE,
@@ -140,6 +145,8 @@ const CLIENT_COLUMNS = {
   name: oauthClients.name,
   appType: oauthClients.appType,
   loginMode: oauthClients.loginMode,
+  accountLoginSuspendedAt: oauthClients.accountLoginSuspendedAt,
+  accountLoginSuspendedReason: oauthClients.accountLoginSuspendedReason,
   userManaged: sql<boolean>`(${oauthClientIsUserManagedPredicate()})`,
   enabled: oauthClients.enabled,
   publishStatus: oauthClients.publishStatus,
@@ -194,6 +201,8 @@ export interface OAuthLoginModeState {
   name: string;
   appType: string;
   loginMode: OAuthClientLoginMode;
+  accountLoginSuspendedAt: string | null;
+  accountLoginSuspendedReason: string | null;
   userManaged: boolean;
   enabled: boolean;
   publishStatus: string;
@@ -214,6 +223,8 @@ export async function showOAuthLoginMode(clientKey: string, executor: DatabaseEx
     name: row.name,
     appType: row.appType,
     loginMode: row.loginMode,
+    accountLoginSuspendedAt: row.accountLoginSuspendedAt ? row.accountLoginSuspendedAt.toISOString() : null,
+    accountLoginSuspendedReason: row.accountLoginSuspendedReason,
     userManaged: row.userManaged === true,
     enabled: row.enabled,
     publishStatus: row.publishStatus,

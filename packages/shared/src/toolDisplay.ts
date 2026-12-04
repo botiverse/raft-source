@@ -1,4 +1,4 @@
-import { formatDmPeerRef, isDmPeerKind, parseDmPeerRef } from "./dmPeerRef";
+import { formatDmPeerRef, isDmPeerKind, parseDmPeerRef, THREAD_TARGET_SUFFIX_RE } from "./dmPeerRef";
 
 export type ToolSemantic =
   | "send_message"
@@ -817,7 +817,6 @@ type SendTargetSearch =
   | { status: "none" };
 
 const DM_TARGET_RE = /^dm:@/i;
-const DM_THREAD_SUFFIX_RE = /:([0-9a-f]{8})$/i;
 
 /** The CLI's `--peer-kind` rewrite (packages/cli `applyDmPeerKind`); null where the CLI would refuse. */
 function applySendTargetPeerKind(target: string, rawKind: string | undefined): string | null {
@@ -825,7 +824,7 @@ function applySendTargetPeerKind(target: string, rawKind: string | undefined): s
   const kind = rawKind.trim().toLowerCase();
   if (!isDmPeerKind(kind) || !DM_TARGET_RE.test(target)) return null;
   const rest = target.slice(4);
-  const thread = DM_THREAD_SUFFIX_RE.exec(rest);
+  const thread = THREAD_TARGET_SUFFIX_RE.exec(rest);
   const parsed = parseDmPeerRef(thread ? rest.slice(0, thread.index) : rest);
   if (!parsed.ok || (parsed.peerKind !== null && parsed.peerKind !== kind)) return null;
   return `${target.slice(0, 4)}${formatDmPeerRef(parsed.peerName, kind)}${thread ? thread[0] : ""}`;
@@ -927,7 +926,7 @@ const TASK_REPLY_VALUE_OPTIONS = new Set([
   "--attachment-id",
   "--mention",
 ]);
-const TASK_REPLY_REF_RE = /^(?:#[^\s:#]+|dm:@[^\s:#]+):#\d+$/i;
+const TASK_REPLY_REF_RE = /^(?:#[^\s:#]+|dm:@[^\s:#]+|lounge:@[^\s:#]+):#\d+$/i;
 
 /**
  * Task v2: `raft task reply "#channel:#7"` (or `--target "#channel" --number

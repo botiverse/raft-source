@@ -23,6 +23,8 @@ import type { ButtonProps } from "@botiverse/raft-ui";
 
 interface ConfirmDialogProps {
   title: string;
+  /** Before the title in its row, such as the App's logo on Remove an App? (as AppUpdateReviewDialog's head). */
+  titleLeading?: ReactNode;
   message: ReactNode;
   confirmLabel?: string;
   cancelLabel?: string;
@@ -114,6 +116,7 @@ interface ConfirmDialogProps {
  */
 export default function ConfirmDialog({
   title,
+  titleLeading,
   message,
   confirmLabel,
   cancelLabel,
@@ -229,7 +232,12 @@ export default function ConfirmDialog({
         closeDisabled={loading}
         header={(
           <DialogHeader>
-            <DialogTitle>{title}</DialogTitle>
+            {titleLeading ? (
+              <div className="flex min-w-0 items-center gap-2">
+                {titleLeading}
+                <DialogTitle>{title}</DialogTitle>
+              </div>
+            ) : <DialogTitle>{title}</DialogTitle>}
             <DialogClose
               disabled={loading}
               aria-label={closeLabel}

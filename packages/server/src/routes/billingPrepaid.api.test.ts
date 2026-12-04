@@ -7,7 +7,7 @@ import { fixturePasswordHash, tokenForHuman } from "../test/integration/credenti
 import { createApiTest } from "../test/integration/apiTest";
 import { seedPrepaidPurchase } from "../test/prepaidProFixture";
 import { getDb } from "../db/index";
-import { featureFlags, servers, users } from "../db/schema";
+import { featureFlags, servers, subscriptions, users } from "../db/schema";
 import { addMember, createServer } from "../services/serverService";
 import { __resetStripeForTests, __setStripeForTests } from "../services/billingService";
 import { __resetPrepaidPriceCacheForTests } from "../services/prepaidProBilling";
@@ -47,7 +47,7 @@ async function seedVerifiedUser(label: string) {
   return user;
 }
 
-function fakeStripe() {
+function fakeStripe(portalCustomers: string[] = [], portalError?: () => unknown) {
   const created: Stripe.Checkout.SessionCreateParams[] = [];
   const prices = ([1, 12] as const).map(months => ({
     id: `price_prepaid_${months}m`, active: true, type: "one_time", currency: "usd", product: "prod_raft_pro", lookup_key: PREPAID_PRO_PRICE_LOOKUP_KEYS[months], unit_amount: months * 1000,
@@ -57,6 +57,13 @@ function fakeStripe() {
     checkout: { sessions: {
       create: async (params: Stripe.Checkout.SessionCreateParams) => { created.push(params); return { id: `cs_test_${randomUUID()}`, url: "https://checkout.stripe.test/prepaid" }; },
       retrieve: async (id: string) => ({ id, status: "expired" }),
+    } },
+    billingPortal: { sessions: {
+      create: async (params: Stripe.BillingPortal.SessionCreateParams) => {
+        portalCustomers.push(params.customer ?? "");
+        if (portalError) throw portalError();
+        return { url: "https://billing.stripe.test/p/session" };
+      },
     } },
   } as unknown as Stripe);
   return created;
@@ -150,9 +157,10 @@ test("while prepaid time grants Pro, subscription routes answer 409 and the port
     const owner = await seedVerifiedUser("prepaid-guard-owner");
     const server = await createServer("Prepaid guard", `prepaid-guard-${randomUUID()}`, owner.id);
     const now = Date.now();
-    await seedPrepaidPurchase(getDb(), { serverId: server.id, startsAt: new Date(now - 60_000), endsAt: new Date(now + 10 * 86_400_000), seatQuantity: 2 });
+    await seedPrepaidPurchase(getDb(), { serverId: server.id, startsAt: new Date(now - 60_000), endsAt: new Date(now + 10 * 86_400_000), seatQuantity: 2, customerId: "cus_prepaid_guard" });
     await getDb().update(servers).set({ plan: "pro" }).where(eq(servers.id, server.id));
-    fakeStripe();
+    const portalCustomers: string[] = [];
+    fakeStripe(portalCustomers);
     const h = { Authorization: `Bearer ${await tokenForHuman(owner.email)}`, "X-Server-Id": server.id, "Content-Type": "application/json" };
     const post = (path: string, body: Record<string, unknown> = {}) => fetch(`${app.baseUrl}/api/billing${path}`, { method: "POST", headers: h, body: JSON.stringify(body) });
     const sub = await post("/checkout", { targetPlan: "pro", successUrl: "http://127.0.0.1:4173/b", cancelUrl: "http://127.0.0.1:4173/b" });
@@ -163,12 +171,86 @@ test("while prepaid time grants Pro, subscription routes answer 409 and the port
       assert.equal(res.status, 409, path);
       assert.equal((await res.json() as { code: string }).code, "PREPAID_BILLING_MANAGED", path);
     }
+    // Invoices stay reachable: the portal opens for the customer the Alipay Checkout created (task #36).
     const portal = await post("/portal", { returnUrl: "http://127.0.0.1:4173/b" });
-    assert.notEqual(portal.status, 409, "invoices stay reachable");
-    const summary = await (await fetch(`${app.baseUrl}/api/billing/subscription`, { headers: h })).json() as { source: string; price: unknown; prepaid: { seatQuantity: number } };
+    assert.equal(portal.status, 200);
+    assert.equal((await portal.json() as { url: string }).url, "https://billing.stripe.test/p/session");
+    assert.deepEqual(portalCustomers, ["cus_prepaid_guard"]);
+    const summary = await (await fetch(`${app.baseUrl}/api/billing/subscription`, { headers: h })).json() as { source: string; price: unknown; prepaid: { seatQuantity: number }; stripePortal: boolean };
+    assert.equal(summary.stripePortal, true);
     assert.equal(summary.source, "prepaid");
     assert.equal(summary.price, null);
     assert.equal(summary.prepaid.seatQuantity, 2);
+  });
+});
+
+test("the portal opens for the owner of a server that paid through Stripe after its prepaid time or subscription ended; never for one that didn't", async ({ app }) => {
+  await withBillingEnv(async () => {
+    const owner = await seedVerifiedUser("prepaid-portal-owner");
+    const admin = await seedVerifiedUser("prepaid-portal-admin");
+    const lapsed = await createServer("Prepaid lapsed", `prepaid-lapsed-${randomUUID()}`, owner.id);
+    const never = await createServer("Never paid", `never-paid-${randomUUID()}`, owner.id);
+    const canceled = await createServer("Subscription canceled", `sub-canceled-${randomUUID()}`, owner.id);
+    const internal = await createServer("Founder plan", `founder-plan-${randomUUID()}`, owner.id);
+    await addMember(lapsed.id, admin.id, "admin");
+    const now = Date.now();
+    // Paid once, long ended: the server is Free again, its invoices are still in Stripe.
+    await seedPrepaidPurchase(getDb(), { serverId: lapsed.id, startsAt: new Date(now - 90 * 86_400_000), endsAt: new Date(now - 60 * 86_400_000), customerId: "cus_prepaid_lapsed" });
+    // A subscription that ended: Free again, its invoices too.
+    await getDb().insert(subscriptions).values({ serverId: canceled.id, stripeCustomerId: "cus_sub_canceled", stripeSubscriptionId: "sub_canceled", status: "canceled", currentPeriodEnd: new Date(now - 30 * 86_400_000) });
+    // An internal plan never shows it, a Stripe customer or not.
+    await seedPrepaidPurchase(getDb(), { serverId: internal.id, startsAt: new Date(now - 90 * 86_400_000), endsAt: new Date(now - 60 * 86_400_000), customerId: "cus_internal" });
+    await getDb().update(servers).set({ plan: "founder" }).where(eq(servers.id, internal.id));
+    const portalCustomers: string[] = [];
+    fakeStripe(portalCustomers);
+    const h = async (email: string, serverId: string) => ({ Authorization: `Bearer ${await tokenForHuman(email)}`, "X-Server-Id": serverId, "Content-Type": "application/json" });
+    const portal = async (email: string, serverId: string) => fetch(`${app.baseUrl}/api/billing/portal`, { method: "POST", headers: await h(email, serverId), body: JSON.stringify({ returnUrl: "http://127.0.0.1:4173/b" }) });
+    const summary = async (email: string, serverId: string) => (await fetch(`${app.baseUrl}/api/billing/subscription`, { headers: await h(email, serverId) })).json() as Promise<{ plan: string; stripePortal: boolean }>;
+
+    const lapsedSummary = await summary(owner.email, lapsed.id);
+    assert.equal(lapsedSummary.plan, "free");
+    assert.equal(lapsedSummary.stripePortal, true);
+    assert.equal((await portal(admin.email, lapsed.id)).status, 403, "owners only, as before");
+    assert.equal((await portal(owner.email, lapsed.id)).status, 200);
+    assert.equal((await portal(owner.email, canceled.id)).status, 200);
+    assert.deepEqual(portalCustomers, ["cus_prepaid_lapsed", "cus_sub_canceled"]);
+
+    assert.equal((await summary(owner.email, never.id)).stripePortal, false);
+    const refused = await portal(owner.email, never.id);
+    assert.equal(refused.status, 409);
+    assert.equal((await refused.json() as { code: string }).code, "billing_portal_unavailable");
+    assert.deepEqual(portalCustomers, ["cus_prepaid_lapsed", "cus_sub_canceled"], "no portal session without a customer");
+    assert.equal((await summary(owner.email, internal.id)).stripePortal, false);
+  });
+});
+
+test("a portal Stripe refuses answers without Stripe's text: a customer gone from Stripe is a 409, anything else a 500", async ({ app }) => {
+  await withBillingEnv(async () => {
+    const owner = await seedVerifiedUser("prepaid-portal-error-owner");
+    const server = await createServer("Portal error", `portal-error-${randomUUID()}`, owner.id);
+    const now = Date.now();
+    await seedPrepaidPurchase(getDb(), { serverId: server.id, startsAt: new Date(now - 90 * 86_400_000), endsAt: new Date(now - 60 * 86_400_000), customerId: "cus_portal_secretish" });
+    const h = { Authorization: `Bearer ${await tokenForHuman(owner.email)}`, "X-Server-Id": server.id, "Content-Type": "application/json" };
+    const portal = () => fetch(`${app.baseUrl}/api/billing/portal`, { method: "POST", headers: h, body: JSON.stringify({ returnUrl: "http://127.0.0.1:4173/b" }) });
+    const logged: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => { logged.push(args.map(arg => typeof arg === "string" ? arg : JSON.stringify(arg)).join(" ")); };
+    try {
+      fakeStripe([], () => Object.assign(new Error("No such customer: 'cus_portal_secretish'"), { type: "StripeInvalidRequestError", code: "resource_missing", param: "customer" }));
+      const missing = await portal();
+      assert.equal(missing.status, 409);
+      const missingText = await missing.text();
+      assert.equal((JSON.parse(missingText) as { code: string }).code, "billing_portal_unavailable");
+      assert.ok(!missingText.includes("cus_portal_secretish"), missingText);
+
+      fakeStripe([], () => Object.assign(new Error("Invalid API request for 'cus_portal_secretish'"), { type: "StripeAPIError" }));
+      const failed = await portal();
+      assert.equal(failed.status, 500);
+      assert.ok(!(await failed.text()).includes("cus_portal_secretish"));
+    } finally {
+      console.error = originalError;
+    }
+    assert.ok(!logged.some(line => line.includes("cus_portal_secretish")), "Stripe's text is not logged");
   });
 });
 

@@ -2,8 +2,7 @@
 // server (disconnectParticipantServerByHost). Its lock order, all before J:
 // actor users row -> both servers rows KEY SHARE (id order) -> host channel
 // row -> participant channel row -> host servers row SHARE -> the actor's host
-// server_members row -> external_channels_v1 share lock ->
-// lockComputedJointActor -> J.
+// server_members row -> lockComputedJointActor -> J.
 //
 // 1. Paused at its first J request (B's departure INSERT, FK to B, still
 //    ahead), against deleting that
@@ -14,10 +13,7 @@
 //    row before taking any channel row, then refuses (server_not_connected).
 //    With B's row taken after the channel rows, deleting B's departure INSERT
 //    (FK to B's projection channel row) closes a channel <-> B cycle.
-// 2. The same pause against a rollout write turning external_channels_v1
-//    off: the writer queues on the flag's exclusive lock until the disconnect
-//    commits, so the flag can't change between its read and its writes.
-// 3. The same pause against demoting the acting admin. The demotion waits on
+// 2. The same pause against demoting the acting admin. The demotion waits on
 //    the admin's server_members row, which the disconnect holds.
 //
 // Runs in `test:joint-source-preview-real-pg` (JOINT_SOURCE_PREVIEW_REAL_PG_URL).
@@ -26,20 +22,17 @@ import { AsyncResource } from "node:async_hooks";
 import { test } from "vitest";
 import pg from "pg";
 import { and, eq, inArray } from "drizzle-orm";
-import { EXTERNAL_CHANNELS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import type { Database } from "../db";
 import { getDb } from "../db";
 import { isInTransaction } from "../db/ambientTransaction";
-import { channels, featureFlags, integrationAuditEvents, jointChannelServers, serverMembers, servers } from "../db/schema";
+import { channels, integrationAuditEvents, jointChannelServers, serverMembers, servers } from "../db/schema";
 import { openTestApp } from "../test/integration/app";
 import { createSeed } from "../test/integration/seed";
-import { enableExternalChannelsFlag } from "../test/externalInviteFixture";
 import { installRisingWaveReadReferences } from "../test/risingWaveReadReference";
-import { skipJointRealPg, withJointRealPgDatabase } from "../test/jointRealPgDatabase";
+import { createJointRealPgClient, skipJointRealPg, withJointRealPgDatabase } from "../test/jointRealPgDatabase";
 import { installQueryPauseHook, pauseQuery, uninstallQueryPauseHook } from "../test/pgQueryPause";
 import { setJointFlags } from "../test/jointSourceExitScenario";
 import { acceptJointChannelInvite, createJointChannel, disconnectParticipantServerByHost, JointServerNotConnectedError } from "./channelService";
-import { withFeatureFlagLock } from "./featureFlagService";
 import { deleteServer } from "./serverService";
 
 const outside = AsyncResource.bind(<T>(run: () => Promise<T>): Promise<T> => run());
@@ -87,8 +80,6 @@ async function seedJoint(db: Database, label: string) {
   const created = await createJointChannel({ hostServerId: h.id, createdByUserId: hostOwner.id, name: label,
     targetServerSlug: b.slug, invitedPeople: [`@${peerOwner.name}`], userIds: [hostAdmin.id] });
   const bLocal = (await acceptJointChannelInvite({ inviteId: created.invites[0]!.id, targetServerId: b.id, acceptedByUserId: peerOwner.id })).id;
-  // The one gate (#wg-rbac:#55): external_channels_v1 for the host.
-  await enableExternalChannelsFlag(h.id);
   return { hostOwner, hostAdmin, peerOwner, h, b, J: created.jointChannel.id, hLocal: created.channel.id, bLocal };
 }
 
@@ -182,33 +173,12 @@ test.skipIf(skipJointRealPg)("deleting the participant server first: the disconn
   });
 }, 120_000);
 
-test.skipIf(skipJointRealPg)("external_channels_v1 is pinned: a rollout write turning it off waits for the disconnect", async () => {
-  await withRealPg("joint_host_disconnect_flag", async (observer) => {
-    const db = getDb();
-    const x = await seedJoint(db, "hd-flag-pin");
-    const pause = pauseQuery(atAuditInsert);
-    try {
-      const disconnect = start(() => disconnectParticipantServerByHost(x.hLocal, x.b.id, x.hostOwner.id));
-      await pause.atPause;
-      const flagOff = start(() => withFeatureFlagLock(EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, async (tx) => {
-        await tx.update(featureFlags).set({ killSwitch: true }).where(eq(featureFlags.key, EXTERNAL_CHANNELS_FEATURE_FLAG_KEY));
-      }));
-      await until(observer, "the flag writer to wait on the flag's lock", waitingOn("%pg_advisory_xact_lock(%"));
-      pause.release();
-      assertAllOk({ disconnect: await disconnect, flagOff: await flagOff });
-      assert.equal((await bProjection(db, x)).status, "disconnected");
-    } finally {
-      pause.restore();
-    }
-  });
-}, 120_000);
-
 test.skipIf(skipJointRealPg)("demoting the acting admin waits for the disconnect on the admin's member row", async () => {
   await withRealPg("joint_host_disconnect_demote", async (observer, url) => {
     const db = getDb();
     const x = await seedJoint(db, "hd-demote");
     const pause = pauseQuery(atAuditInsert);
-    const demoter = new pg.Client({ connectionString: url, application_name: "hd-demoter" });
+    const demoter = createJointRealPgClient({ connectionString: url, application_name: "hd-demoter" }, "hd-demoter");
     try {
       const disconnect = start(() => disconnectParticipantServerByHost(x.hLocal, x.b.id, x.hostAdmin.id));
       await pause.atPause;

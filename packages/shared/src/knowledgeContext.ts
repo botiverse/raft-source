@@ -36,6 +36,28 @@ export function hasInboxItemsCapability(raw: unknown): boolean {
 }
 
 /**
+ * A client's declaration that it has the agent's own App notification
+ * choices (RFC 081 §15.6, D26, D27): `raft thread follow/unfollow --target
+ * "app:<app>/<ref>"` and `raft inbox mute/unmute --target "app:<app>"
+ * [--category <id>]`. The wake-up text names those commands (an App item's
+ * `unfollow:` / `mute:` lines, "followed again") only for an agent whose CLI
+ * declared it, judged as `delivery: "inbox"` is for INBOX_ITEMS_CAPABILITY
+ * (§15.10 note 4; server `agentCliInboxItems.ts`): a command the CLI lacks
+ * would answer `unknown command`. Versioned like the other tokens.
+ */
+const APP_NOTIFICATION_CHOICES_CAPABILITY_VERSION = 1;
+export const APP_NOTIFICATION_CHOICES_CAPABILITY = `app-notification-choices@${APP_NOTIFICATION_CHOICES_CAPABILITY_VERSION}`;
+
+/** Whether a request's `X-Raft-Client-Capabilities` value declares APP_NOTIFICATION_CHOICES_CAPABILITY, at its version or later. */
+export function hasAppNotificationChoicesCapability(raw: unknown): boolean {
+  if (typeof raw !== "string") return false;
+  return raw.split(",").some((value) => {
+    const match = /^app-notification-choices@([1-9][0-9]*)$/u.exec(value.trim());
+    return match !== null && Number(match[1]) >= APP_NOTIFICATION_CHOICES_CAPABILITY_VERSION;
+  });
+}
+
+/**
  * A client's declaration that its `raft reminder` commands call the Reminder
  * app where a Server's reminders moved there (the agent context's
  * `features.reminderApp`). The Server teaches an external agent's guide
@@ -53,6 +75,26 @@ export function hasReminderAppCliCapability(raw: unknown): boolean {
   return raw.split(",").some((value) => {
     const match = /^reminder-app-cli@([1-9][0-9]*)$/u.exec(value.trim());
     return match !== null && Number(match[1]) >= REMINDER_APP_CLI_CAPABILITY_VERSION;
+  });
+}
+
+/**
+ * A client's declaration, in its `X-Raft-Client-Capabilities` request header,
+ * that its `/runtime-options` decoder accepts `option.raftCapabilities`
+ * (`ResolvedRuntimeRaftCapabilities`). Released mobile apps (1.12, 1.13) decode
+ * runtime options strictly and fail on unknown keys, so the Server attaches
+ * `raftCapabilities` to `/runtime-options` rows only when this capability is
+ * declared (docs/contracts/runtime-capabilities.md).
+ */
+const RUNTIME_OPTIONS_CAPABILITIES_VERSION = 1;
+export const RUNTIME_OPTIONS_CAPABILITIES_CLIENT_CAPABILITY = `runtime-options-capabilities@${RUNTIME_OPTIONS_CAPABILITIES_VERSION}`;
+
+/** Whether a request's `X-Raft-Client-Capabilities` value declares `runtime-options-capabilities@1` (or later). */
+export function hasRuntimeOptionsCapabilitiesCapability(raw: unknown): boolean {
+  if (typeof raw !== "string") return false;
+  return raw.split(",").some((value) => {
+    const match = /^runtime-options-capabilities@([1-9][0-9]*)$/u.exec(value.trim());
+    return match !== null && Number(match[1]) >= RUNTIME_OPTIONS_CAPABILITIES_VERSION;
   });
 }
 
@@ -88,6 +130,27 @@ export function hasReminderServerAckCapability(raw: unknown): boolean {
  */
 const FORWARDED_RESOLVE_CAPABILITY_VERSION = 1;
 export const FORWARDED_RESOLVE_CAPABILITY = `message-resolve-forwarded@${FORWARDED_RESOLVE_CAPABILITY_VERSION}`;
+
+/**
+ * A client's declaration that it reads a message too long for one read page
+ * a page at a time (agentReadPage.ts): a read page may cut the body of a
+ * message over a whole page (`body_cut`, left unread), and `raft message
+ * resolve` pages a long body (`from`, `body_page`), booking only the page
+ * that reaches the end. A client that does not declare it (every CLI before
+ * it, and older SDKs) gets such a message whole and marked read, as before:
+ * nothing else could ever read it to the end. Declared by the CLI and the SDK.
+ */
+const RESOLVE_BODY_PAGES_CAPABILITY_VERSION = 1;
+export const RESOLVE_BODY_PAGES_CAPABILITY = `message-resolve-body-pages@${RESOLVE_BODY_PAGES_CAPABILITY_VERSION}`;
+
+/** Whether a request's `X-Raft-Client-Capabilities` value declares RESOLVE_BODY_PAGES_CAPABILITY, at its version or later. */
+export function hasResolveBodyPagesCapability(raw: unknown): boolean {
+  if (typeof raw !== "string") return false;
+  return raw.split(",").some((value) => {
+    const match = /^message-resolve-body-pages@([1-9][0-9]*)$/u.exec(value.trim());
+    return match !== null && Number(match[1]) >= RESOLVE_BODY_PAGES_CAPABILITY_VERSION;
+  });
+}
 
 /** Whether a request's `X-Raft-Client-Capabilities` value declares FORWARDED_RESOLVE_CAPABILITY, at its version or later. */
 export function hasForwardedResolveCapability(raw: unknown): boolean {

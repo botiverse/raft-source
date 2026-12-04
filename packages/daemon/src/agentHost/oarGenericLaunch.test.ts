@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { AvailableInstallation, Runtime } from "@botiverse/oar";
 import type { AgentConfig } from "@botiverse/raft-shared";
 import type { SpawnContext } from "../drivers/types";
+import { loadOarSessionRuntime } from "../oarLoader";
 import { OarLaunchDeclined } from "./oarLaunch";
 import {
   genericOarLaunch,
@@ -96,11 +97,23 @@ test("genericOarLaunch derives SessionOptions and busyDelivery from OAR runtime 
     assert.equal(restricted.busyDelivery, "after_turn");
     assert.equal(restricted.options.systemPrompt, undefined);
     assert.equal(restricted.options.appendSystemPrompt, "You are Pi.");
+    assert.equal(restricted.standingPromptInFirstInput, undefined);
     assert.equal(restricted.options.mcpServers, undefined);
     assert.equal(restricted.options.endTurnProcessesOnAbort, undefined);
     assert.equal(restricted.options.disallowedTools, undefined);
     assert.equal(restricted.options.launchArgs, undefined);
     assert.equal(restricted.options.userConfiguration, undefined);
+
+    const noPromptRuntime: Pick<Runtime, "refusedSessionOptions" | "sessionCapabilities"> = {
+      refusedSessionOptions: { systemPrompt: "no", appendSystemPrompt: "no" },
+      sessionCapabilities: () => ({ steer: true, images: true }),
+    };
+    const noPrompt = genericOarLaunch("pi", noPromptRuntime, BUNDLED_INSTALLATION, ctx, { PATH: "/usr/bin" }, {
+      inherited: { PATH: "/usr/bin" },
+    });
+    assert.equal(noPrompt.options.systemPrompt, undefined);
+    assert.equal(noPrompt.options.appendSystemPrompt, undefined);
+    assert.equal(noPrompt.standingPromptInFirstInput, true);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -285,6 +298,76 @@ test("preparePiOarLaunch enforces canary decline guards and builds OAR Pi launch
     );
     assert.equal(defaultModelLaunch.options.model, undefined);
     assert.equal(defaultModelLaunch.options.effort, "high");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("#oar-raft:#64: preparePiOarLaunch against real OAR 0.130.0 Pi RPC runtime admits credentialed managed MCP", async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "oar-pi-real-mcp-"));
+  const agentDir = path.join(tmp, "pi-agent");
+  const cwd = path.join(tmp, "work");
+  mkdirSync(cwd, { recursive: true });
+  const realPiRuntime = await loadOarSessionRuntime("pi");
+  try {
+    // OAR 0.130.0 (#1161) hands Pi RPC startup config + MCP credentials over a private fd 3 pipe.
+    assert.equal(realPiRuntime.refusedSessionOptions?.mcpServers, undefined);
+    assert.equal(realPiRuntime.refusedSessionOptions?.mcpServerCredentials, undefined);
+
+    const launch = await preparePiOarLaunch(makeSpawnContext(cwd), {
+      buildEnv: async () => ({ PATH: "/usr/bin", NO_COLOR: "1", PI_CODING_AGENT_DIR: agentDir }),
+      loadRuntime: async () => realPiRuntime,
+      prepareManagedMcp: async () => ({
+        name: "raftmcp",
+        url: "http://127.0.0.1:4242/mcp/tok-pi-real",
+        endpointUrl: "http://127.0.0.1:4242/mcp",
+        token: "tok-pi-real",
+      }),
+      inheritedEnv: { PATH: "/usr/bin" },
+    });
+    assert.equal(launch.runtimeId, "pi");
+    assert.equal(launch.options.mcpServers?.length, 1);
+    assert.equal(launch.options.mcpServers?.[0]?.name, "raftmcp");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("#oar-raft:#64: preparePiOarLaunch declines to legacy before session migration when OAR refuses mcpServers or mcpServerCredentials", async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "oar-pi-refused-mcp-"));
+  const agentDir = path.join(tmp, "pi-agent");
+  const cwd = path.join(tmp, "work");
+  mkdirSync(path.join(cwd, ".pi-sessions"), { recursive: true });
+  writeFileSync(
+    path.join(cwd, ".pi-sessions", "2026-11-23_sess-pi-refused.jsonl"),
+    `${JSON.stringify({ type: "session", id: "sess-pi-refused" })}\n`,
+  );
+  try {
+    for (const refusal of [
+      { mcpServerCredentials: "credentialed MCP refused" },
+      { mcpServers: "MCP servers refused" },
+    ]) {
+      const refusingRuntime = {
+        refusedSessionOptions: {},
+        sessionCapabilities: () => ({ steer: true, images: true, refusedSessionOptions: refusal }),
+        installation: async () => BUNDLED_INSTALLATION,
+      } as unknown as Runtime;
+      let sideEffects = 0;
+      await assert.rejects(
+        preparePiOarLaunch(makeSpawnContext(cwd, { sessionId: "sess-pi-refused" }), {
+          loadRuntime: async () => refusingRuntime,
+          buildEnv: async () => { sideEffects += 1; return { PATH: "/usr/bin", PI_CODING_AGENT_DIR: agentDir }; },
+          prepareManagedMcp: async () => { sideEffects += 1; return null; },
+        }),
+        (err: unknown) => err instanceof OarLaunchDeclined && err.reason === "pi_managed_mcp_refused",
+      );
+      assert.equal(sideEffects, 0, "declined launch must not build env or register managed MCP");
+      assert.equal(
+        existsSync(path.join(piOarSessionDir(cwd, agentDir), "2026-11-23_sess-pi-refused.jsonl")),
+        false,
+        "declined launch must not migrate legacy .pi-sessions/ file",
+      );
+    }
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

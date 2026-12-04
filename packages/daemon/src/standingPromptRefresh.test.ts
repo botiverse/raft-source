@@ -138,14 +138,11 @@ test("which runtimes rebuild the standing prompt on resume is pinned (measured, 
   const { ClaudeDriver } = await import("./drivers/claude");
   const { GrokDriver } = await import("./drivers/grok");
   const { CursorDriver } = await import("./drivers/cursor");
-  const { GeminiDriver } = await import("./drivers/gemini");
-  const { CopilotDriver } = await import("./drivers/copilot");
-  const { KimiDriver } = await import("./drivers/kimi");
   const refreshes = (Driver: unknown) =>
     new (Driver as new () => { standingPromptRefreshesOnResume?: boolean })().standingPromptRefreshesOnResume === true;
   // Fresh on resume: Pi / Built-in (systemPromptOverride), OpenCode 1.18.35 and the Kimi SDK 0.34 (measured).
   for (const Driver of [PiDriver, BuiltInDriver, OpenCodeDriver, KimiSdkDriver]) assert.equal(refreshes(Driver), true, Driver.name);
-  // Keep the session's original prompt: Codex >= 0.105, Claude Code 2.1.288 (measured); Grok and the Kimi CLI
-  // (system file rewritten every launch) not measured yet; Cursor / Gemini / Copilot have no native standing prompt.
-  for (const Driver of [CodexDriver, ClaudeDriver, GrokDriver, KimiDriver, CursorDriver, GeminiDriver, CopilotDriver]) assert.equal(refreshes(Driver), false, Driver.name);
+  // Keep the session's original prompt: Codex >= 0.105, Claude Code 2.1.288 (measured); Grok not measured yet;
+  // Cursor has no native standing prompt.
+  for (const Driver of [CodexDriver, ClaudeDriver, GrokDriver, CursorDriver]) assert.equal(refreshes(Driver), false, Driver.name);
 });

@@ -32,6 +32,20 @@ test("the sampler emits one server.event_loop.delay event per interval", async (
   for (const key of ["delay_p50_ms", "delay_p99_ms", "delay_max_ms", "delay_mean_ms", "utilization"]) {
     assert.equal(typeof event.attrs?.[key], "number", key);
   }
+  assert.equal(event.attrs?.continuous_profiling, false);
+});
+
+test("the sampler tags continuous_profiling when continuous pprof sampling is active", async () => {
+  const events: TraceLogEvent[] = [];
+  const tracer = new BasicTracer({ sink: { record: () => undefined, recordLogEvent: (event) => { events.push(event); } } });
+  let active = true;
+  const stop = startEventLoopDelaySampler(tracer, 25, undefined, undefined, () => active);
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  active = false;
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  stop();
+  assert.ok(events.some((e) => e.attrs?.continuous_profiling === true));
+  assert.ok(events.some((e) => e.attrs?.continuous_profiling === false));
 });
 
 test("toCpuGcSample reports CPU as cores used over the wall interval", () => {

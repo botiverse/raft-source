@@ -9,8 +9,8 @@ import { installedAppDetailSearch } from "../apps/useAppBotLink";
 
 /**
  * An App bot's profile names the App it belongs to; that name links to the
- * App's installed detail on the Apps page, the dialog its card there opens
- * (`?installed_app=`, features/apps/useAppBotLink.ts). The profile's
+ * App's installed detail on the Apps page, the details its card there opens
+ * (`?installed_app=`, the App's address: features/apps/useAppDetailAddress.ts). The profile's
  * `managedByApp.clientId` is the App's row id (server routes/agents.ts), which
  * is what the Apps page matches. A plain click navigates in the app; Cmd/Ctrl,
  * Shift or the middle button is the browser's (a new tab or window).

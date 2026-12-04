@@ -92,6 +92,12 @@ function responseStatus(error: unknown): number | undefined {
   return (error as { response?: { status?: number } } | null)?.response?.status;
 }
 
+/** The server's error code (`{ code }` in the body), if any. */
+export function ssoErrorCode(error: unknown): string | null {
+  const code = (error as { response?: { data?: { code?: unknown } } } | null)?.response?.data?.code;
+  return typeof code === "string" ? code : null;
+}
+
 /** The server's own message, or `fallback`. */
 export function ssoErrorMessage(error: unknown, fallback: string): string {
   const message = (error as { response?: { data?: { error?: unknown } } } | null)?.response?.data?.error;
@@ -110,6 +116,7 @@ export async function getServerSso(serverId: string): Promise<ServerSsoSettings 
     return data && typeof data === "object" && Array.isArray(data.domains) ? data : null;
   } catch (error) {
     const status = responseStatus(error);
+    // refusal-ok: status only: SSO not offered here / not this viewer's.
     if (status === 404 || status === 403) return null;
     throw error;
   }
@@ -144,6 +151,9 @@ export async function addSsoDomain(serverId: string, domain: string): Promise<Ss
 export async function verifySsoDomain(serverId: string, domainId: string): Promise<SsoDomainView> {
   const { data } = await api.post<{ domain: SsoDomainView; result: SsoDomainCheckResult }>(
     `/servers/${serverId}/sso/domains/${domainId}/verify`,
+    undefined,
+    // Two 5 s DNS lookups at most; the page re-checks by itself, so a check must settle.
+    { timeout: 30_000 },
   );
   return data.domain;
 }

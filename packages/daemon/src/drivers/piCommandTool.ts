@@ -76,6 +76,7 @@ function resolvePosixShell(): { shell: string; args: string[] } {
       env: ambientProcessEnv(),
       encoding: "utf8",
       timeout: 5_000,
+      windowsHide: true,
     });
     const shell = result.status === 0 ? result.stdout.trim().split(/\r?\n/)[0] : "";
     if (shell) return { shell, args: ["-c"] };
@@ -427,10 +428,12 @@ export function createPiCommandTool(
       : { operations: createPiPosixOperations(deps) }),
     spawnHook: (spawnContext) => ({
       ...spawnContext,
-      env: {
-        ...spawnContext.env,
-        ...toolSpawnEnv,
-      },
+      // `toolSpawnEnv` is already a complete, scrubbed child environment built
+      // from `ambientProcessEnv()` + launch env (with daemon secrets, profile
+      // selectors, and Built-in provider keys deleted). Spreading
+      // `spawnContext.env` (`process.env`) underneath would resurrect any
+      // deleted key that exists in the daemon's own environment.
+      env: { ...toolSpawnEnv },
     }),
   });
 

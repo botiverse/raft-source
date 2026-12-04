@@ -1,5 +1,5 @@
-// Settled (#334, settle.ts; flag artifact_settled_v0) over HTTP, the agent API
-// and the web API together: the flag (off: no route, no field, no hold), who
+// Settled (#334, settle.ts) over HTTP, the agent API
+// and the web API together: retired flag row ignored, outsiders excluded, who
 // may (whoever may comment: an agent and a person of the server; one that
 // can't see it the one 404), settling again or unsettling a Working one
 // changing nothing, settling following the Artifact, the state on read, list
@@ -12,9 +12,9 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { and, asc, eq } from "drizzle-orm";
-import { ARTIFACT_SETTLED_FEATURE_FLAG_KEY, artifactWebPaths, asArtifactId, type AgentMessage, type ArtifactAgentAppEvent, type ArtifactId } from "@botiverse/raft-shared";
+import { artifactWebPaths, asArtifactId, type AgentMessage, type ArtifactAgentAppEvent, type ArtifactId } from "@botiverse/raft-shared";
 import { getDb } from "../../db/index";
-import { featureFlagRules, objectEvents, objectInboxStates, thirdPartyAgentEvents } from "../../db/schema";
+import { featureFlags, objectEvents, objectInboxStates, thirdPartyAgentEvents } from "../../db/schema";
 import { accessTokenForTest } from "../../test/integration/credentials";
 import { createAgent } from "../../services/agentService";
 import { AGENT_API_KEY_HMAC_SECRET_ENV, mintAgentCredential } from "../../services/agentCredentialService";
@@ -42,19 +42,16 @@ type Who = { token: string; serverId: string };
 type App = { baseUrl: string; app: { get(key: string): unknown } };
 
 /**
- * A server with Artifacts on and Settled on unless `settled: false`: the
+ * A server with Artifacts on: the
  * owner and a member (people), agents A and B in #priv (private) with both
  * people, agentOut outside it. Site: an Artifact in #priv pushed by A
  * (index.html). Notices pushed (not just queued) land in `delivered`.
  */
-async function seedWorld(seed: ReturnType<typeof createSeed>, app: App, opts: { settled?: boolean } = {}) {
+async function seedWorld(seed: ReturnType<typeof createSeed>, app: App) {
   const owner = await seed.human();
   const member = await seed.human();
   const server = await seed.server({ owner, members: [member] });
   __answerFlagForTests(WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY, true);
-  if (opts.settled !== false) {
-    await getDb().insert(featureFlagRules).values({ flagKey: ARTIFACT_SETTLED_FEATURE_FLAG_KEY, stage: "server", priority: 0, decision: "allow", values: [server.id] });
-  }
   const make = (prefix: string) => createAgent(server.id, `${prefix}-${label()}`, { runtime: "claude", model: "sonnet" });
   const agentA = await make("st-a");
   const agentB = await make("st-b");
@@ -115,33 +112,49 @@ const queuedTo = async (agentId: string) => (await getDb().select().from(thirdPa
   .map((event) => (event.payload as { app_event?: ArtifactAgentAppEvent }).app_event!)
   .filter((event) => event.settlement);
 
-test("flag off: the routes answer 404 SETTLED_NOT_AVAILABLE, no answer carries `settled`, and a push isn't held", async ({ app, seed }) => {
-  const world = await seedWorld(seed, app, { settled: false });
+test("retired artifact_settled_v0 flag row changes nothing; an outsider to a public Artifact sees no `settled` and may not settle", async ({ app, seed }) => {
+  const world = await seedWorld(seed, app);
+  await getDb().insert(featureFlags).values({
+    key: "artifact_settled_v0",
+    description: "Retired Settled flag",
+    enabled: false,
+    killSwitch: true,
+    randomizationUnit: "server",
+    defaultEnabled: false,
+    salt: "artifact_settled_v0",
+  }).onConflictDoUpdate({
+    target: featureFlags.key,
+    set: { enabled: false, killSwitch: true, defaultEnabled: false },
+  });
 
-  const agent = await settle(app, world.keys.b, world.site);
-  assert.equal(agent.status, 404, JSON.stringify(agent.body));
-  assert.equal(agent.body.code, "SETTLED_NOT_AVAILABLE");
-  const person = await web(app, "POST", artifactWebPaths.settle(world.site), world.who.owner);
-  assert.equal(person.status, 404, JSON.stringify(person.body));
-  assert.equal(person.body.code, "SETTLED_NOT_AVAILABLE");
-  assert.equal((await itemOf(world.site)).settledAt, null, "nothing written");
+  const settled = await settle(app, world.keys.b, world.site);
+  assert.equal(settled.status, 200, JSON.stringify(settled.body));
+  assert.equal(settled.body.changed, true);
 
-  const shown = await read(app, world.keys.a, world.site);
-  assert.equal(shown.status, 200);
-  assert.equal("settled" in shown.body.artifact, false);
-  assert.equal("reopened" in shown.body.artifact, false);
-  const viewer = await web(app, "GET", artifactWebPaths.details(world.site), world.who.owner);
-  assert.equal(viewer.status, 200, JSON.stringify(viewer.body));
-  assert.equal("settled" in viewer.body.card, false);
+  await getDb().update(artifactItems).set({ homeKind: "public", homeChannelId: null }).where(eq(artifactItems.id, world.site));
+  const outsiderHuman = await seed.human();
+  const otherServer = await seed.server({ owner: outsiderHuman });
+  const outsiderWho: Who = { token: await accessTokenForTest(outsiderHuman.id), serverId: otherServer.id };
+  const outsiderAgent = await createAgent(otherServer.id, `st-ext-${label()}`, { runtime: "claude", model: "sonnet" });
+  const outsiderKey = (await mintAgentCredential({ agentId: outsiderAgent.id, scopes: ["read", "send"], name: `st-${label()}`, issuedVia: "computer", createdByUserId: null })).apiKey;
 
-  // Even with a settle on the row (say the flag was turned off after it), a push goes through, not held.
-  await getDb().update(artifactItems).set({ settledAt: new Date(), settledByType: "agent", settledById: world.agentB.id, settledVersionNumber: 1 }).where(eq(artifactItems.id, world.site));
-  const pushed = await push(app, world.keys.a, world.site, 1, "<h1>v2</h1>");
-  assert.equal(pushed.status, 201, JSON.stringify(pushed.body));
-  assert.equal("wasSettled" in pushed.body, false);
-  // Nor does its version event say it ended a settle (so Activity can't either).
-  const [version] = (await eventsOf(world.site, "version")).filter((event) => (event.data as { version?: number }).version === 2);
-  assert.equal("wasSettled" in (version!.data as object), false);
+  const outsiderDetails = await web(app, "GET", artifactWebPaths.details(world.site), outsiderWho);
+  assert.equal(outsiderDetails.status, 200, JSON.stringify(outsiderDetails.body));
+  assert.equal("settled" in outsiderDetails.body.card, false);
+  assert.equal("reopened" in outsiderDetails.body.card, false);
+
+  const outsiderRead = await read(app, outsiderKey, world.site);
+  assert.equal(outsiderRead.status, 200, JSON.stringify(outsiderRead.body));
+  assert.equal("settled" in outsiderRead.body.artifact, false);
+  assert.equal("reopened" in outsiderRead.body.artifact, false);
+
+  const outsiderWebSettle = await web(app, "POST", artifactWebPaths.settle(world.site), outsiderWho);
+  assert.equal(outsiderWebSettle.status, 403);
+  assert.equal(outsiderWebSettle.body.code, "FORBIDDEN");
+
+  const outsiderAgentSettle = await settle(app, outsiderKey, world.site);
+  assert.equal(outsiderAgentSettle.status, 403);
+  assert.equal(outsiderAgentSettle.body.code, "FORBIDDEN");
 });
 
 test("an agent settles: the state on read and list, settling follows it, again changes nothing; unsettle takes it back, again changes nothing", async ({ app, seed }) => {

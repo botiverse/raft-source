@@ -23,7 +23,7 @@
 import { isQuestionAskConfirm, plainActionCardText, QUESTION_ASK_LIMITS, QUESTION_CARD_SIZE_THRESHOLD, type QuestionCardQuestionBytes } from "./actionCards";
 import type {
   ActionCardAction, ActionCardQuestionAnswer, ActionCardResult, AgentApproveCallAction, AgentMigrateAction, AssistantOwnerActionCardAction, AgentCallApprovalDecidedBy, QuestionAskAction, QuestionAskQuestion,
-  SeatsAddAction, SeatsAddPurpose, StoredActionCardAction,
+  SeatsAddAction, SeatsAddPurpose, StoredActionCardAction, StoredChannelInviteExternalAction,
 } from "./actionCards";
 import {
   actionCardRawText, actionCardSpecIssues, parseActionCardSpec,
@@ -34,7 +34,7 @@ import {
 import { actionCardMsg, actionCardPluralMsg, type ActionCardMessageKey } from "./actionCardMessages";
 import { cardCodePoints } from "./cardElements";
 import { getRuntimeDisplayName } from "./runtimeCatalog";
-import { searchSnippetCharWidth } from "./searchSnippet";
+import { questionAskPlacement } from "./questionAskPlacement";
 import { GENERAL_UPGRADE_GATE, type AgentUpgradeCardGate } from "./upgradeGates";
 import {
   PREPARED_REQUEST_DECISION_FIELD, preparedRequestFormId,
@@ -342,6 +342,34 @@ function channelAddMember(action: Of<"channel:add_member">, names?: ActionCardSp
       ]),
       ...reasonParts(action.draftHint),
       button("addMembers", "actionCard.verb.addMembers", { kind: "open", intent: "add_members" }),
+    ],
+  };
+}
+
+/**
+ * An agent proposes inviting people outside the server to a joint channel
+ * its server hosts (#wg-rbac:#123): how many people, never who (the
+ * addresses don't travel with the card: storedChannelInviteExternalActionSchema;
+ * the dialog reads them for a person who may send them), the agent's reason
+ * with the line that it stays on the card, and no button: who may send is
+ * the viewer's, so the web's frame draws them (inviteExternalCard.tsx: Invite
+ * people, which opens the dialog, and Decline). No addresses: the person connects
+ * servers of their own. Done, the frame's "Committed by" line says who and
+ * the result the card's count; nothing of what came of each address.
+ */
+function channelInviteExternal(action: StoredChannelInviteExternalAction, names?: ActionCardSpecNames): Built {
+  const channel = entityParam("channel", action.channel, names);
+  return {
+    icon: "user_plus",
+    title: action.addresses > 0
+      ? actionCardPluralMsg("actionCard.title.inviteExternal", "count", action.addresses, { channel })
+      : actionCardMsg("actionCard.title.connectOwnServers", { channel }),
+    body: [
+      group("properties", [
+        ...entityFields("channel", "actionCard.field.channel", "channel", [action.channel], names),
+      ]),
+      ...reasonParts(action.draftHint),
+      !!action.draftHint && action.addresses > 0 ? text("reasonNotEmailed", actionCardMsg("actionCard.inviteExternal.reasonNotEmailed"), "muted") : null,
     ],
   };
 }
@@ -1016,27 +1044,7 @@ function questionSteps(action: QuestionAskAction): ActionCardSpecFormStep[] | nu
   return pages.length >= 2 ? pages.map((fields) => ({ fields: [...fields] })) : null;
 }
 
-/**
- * When a question card is answered on the card itself (question-card spec
- * §5.9): at most 3 questions, every one a choice (single or multiple; Other…
- * is the card's own row and its input shows only once chosen), each option's
- * label at most 32 columns wide (a CJK or fullwidth character takes two), so
- * on a 390-wide phone an option is one line, and no `pages` (an agent that
- * pages its questions gets the sheet it asked for). The spec's other two
- * conditions, at most 5 options and none with a description, hold for every
- * question card (QUESTION_ASK_LIMITS: 4 options; options take no description).
- */
-export const QUESTION_ASK_INLINE_LIMITS = { questions: 3, optionLabelColumns: 32 } as const;
-
-/** Where a question card's form is filled in: `inline` on the card (QUESTION_ASK_INLINE_LIMITS), else the sheet. */
-export function questionAskPlacement(action: Pick<QuestionAskAction, "questions" | "pages">): ActionCardFormPlacement {
-  const columns = (text: string) => Array.from(text).reduce((sum, char) => sum + searchSnippetCharWidth(char.codePointAt(0)!), 0);
-  const inline = action.pages === undefined
-    && action.questions.length <= QUESTION_ASK_INLINE_LIMITS.questions
-    && action.questions.every((question) => question.kind !== "text"
-      && (question.options ?? []).every((option) => columns(option.label) <= QUESTION_ASK_INLINE_LIMITS.optionLabelColumns));
-  return inline ? "inline" : "sheet";
-}
+export { QUESTION_ASK_INLINE_LIMITS, questionAskPlacement, questionAskSheetReasons, type QuestionAskSheetReason } from "./questionAskPlacement";
 
 /**
  * The question card's form (form.v1): a Choice per choice question (with
@@ -1166,8 +1174,8 @@ export function buildQuestionAskCard(action: QuestionAskAction, ctx: ActionCardS
   return withActionCardForms(buildActionCardSpec(action, ctx), buildQuestionAskForms(action, ctx));
 }
 
-/** The states a question card can end in; the frame paints the state, so withdrawn and expired are the unanswered card. */
-export type QuestionCardState = "unanswered" | "answered" | "withdrawn" | "expired";
+/** The states a question card can end in; the frame paints the state, so withdrawn, expired and closed are the unanswered card. */
+export type QuestionCardState = "unanswered" | "answered" | "withdrawn" | "expired" | "closed";
 
 export interface QuestionCardMeasure {
   /** UTF-8 bytes of the card's JSON in its largest state, measured as the 24 KiB check measures (the emit-parsed card). */
@@ -1237,7 +1245,7 @@ function worstAnswer(question: QuestionAskQuestion): ActionCardQuestionAnswer {
 /**
  * The size gate for a question card (question-card spec §2.3): builds it
  * with the real builders in every state it can reach (unanswered, which is
- * also withdrawn and expired; answered, with each question's answer the one
+ * also withdrawn, expired and closed; answered, with each question's answer the one
  * it may get that shows the most, the person's own text in 4-byte
  * characters) and the names it shows at their longest (80 four-byte characters), and
  * measures each as the 24 KiB check does. `ok` when the largest is at most
@@ -1271,7 +1279,7 @@ export function measureQuestionCard(action: QuestionAskAction, ctx: ActionCardSp
   // Each question's answer shows in its own row only, so the largest per question makes the largest card.
   const unanswered = measure(null);
   const answered = measure(answeredWith(Object.fromEntries(action.questions.map((question) => [question.id, worstAnswer(question)]))));
-  const states: Record<QuestionCardState, number> = { unanswered: unanswered.bytes, answered: answered.bytes, withdrawn: unanswered.bytes, expired: unanswered.bytes };
+  const states: Record<QuestionCardState, number> = { unanswered: unanswered.bytes, answered: answered.bytes, withdrawn: unanswered.bytes, expired: unanswered.bytes, closed: unanswered.bytes };
   const bytes = Math.max(...Object.values(states));
   const own = (card: ActionCardSpecCard | null, id: string) => {
     if (!card) return 0;
@@ -1365,6 +1373,7 @@ function buildBody(action: StoredActionCardAction, ctx: ActionCardSpecBuildConte
     case "agent:create": return agentCreate(action, ctx.names);
     case "agent:migrate": return agentMigrate(action, ctx);
     case "channel:add_member": return channelAddMember(action, ctx.names, ctx.result);
+    case "channel:invite_external": return channelInviteExternal(action, ctx.names);
     case "integration:approve_agent_login": return approveAgentLogin(action);
     case "integration:install_marketplace_app": return installMarketplaceApp(action);
     case "integration:register_app": return registerApp(action);
@@ -1436,6 +1445,11 @@ function resultParts(action: StoredActionCardAction, result: ActionCardResult, n
         agent: entityParam("agent", result.agentId, names),
         to: entityParam("computer", result.targetMachineId, names),
       }))];
+    case "external-invites":
+      // Done: the frame's "Committed by" line says who and when, and this the
+      // card's own count; nothing per address and no server, in the same
+      // words whatever was sent or connected (#wg-rbac:#123).
+      return [text("summary", actionCardPluralMsg("actionCard.result.externalInvitesHandled", "count", result.addresses), "muted")];
     case "channel-members": {
       // The body lists who was added (channelAddMember), so no list or count
       // here (the title and the list say both). Only, when the person changed

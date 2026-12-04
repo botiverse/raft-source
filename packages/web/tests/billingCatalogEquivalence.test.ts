@@ -102,6 +102,10 @@ const GENUINELY_NEW = new Set([
   // The action is itself a cancel, so its Cancel says what stays. New copy, not
   // migrated; the rendered dialog is pinned in src/features/settings/tests/billingSummary.behavior.test.tsx.
   "billing.keepSubscription",
+  // Per-person pricing (person_v2, task #proj-commercial:#35): the seat sentence
+  // when agents take no seat. New copy, not migrated; both locales and the
+  // pricing-to-id wiring are pinned in tests/billingPlanPresentation.i18n.test.ts.
+  "billing.proSeatsPurchased.person",
   // New AppSumo lifetime source copy, never part of the legacy billingText map.
   // Billing/redemption mounted behavior is covered in appsumoRedemption and billingSummary tests.
   "billing.appsumoLifetimePlan",
@@ -110,8 +114,6 @@ const GENUINELY_NEW = new Set([
   "billing.appsumoStripePeriodEnd",
   // New checkout uncertainty and concurrent billing-change guidance; behavior
   // is covered by billingConfirmComposition.behavior.test.tsx.
-  "billing.checkoutOutcomeUnknown",
-  "billing.sourceCheckBusy",
   // PR B2b FINAL slice. Three composed messages whose legacy counterpart cannot
   // exist by construction: billingText's map was keyed by the finished English
   // SOURCE STRING, and each of these varies at runtime (an amount, a percent), so

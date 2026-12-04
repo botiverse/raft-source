@@ -193,7 +193,7 @@ test("joint conversation walk: host and joint messages merged newest first; off,
     const page = await recentPage(f, "jointwalk", 20);
     assert.deepEqual(page.results.map((row) => row.id), [h1.id, j1.id, h2.id, j2.id]);
     assert.equal(page.results[1]!.channelId, f.jointLocalId, "the joint hit is projected to the local channel");
-    assert.ok(on.executed.some((rendered) => /\bWHERE t\.conversation_id = ANY\(\$\d+::uuid\[\]\)/.test(rendered)), "the joint lane");
+    assert.ok(on.executed.some((rendered) => /\bsearch_candidates AS\b.*\bWHERE t\.conversation_id = \$\d+::uuid\b/.test(rendered)), "the joint lane, one branch per conversation");
     assert.ok(on.executed.some((rendered) => /\bWHERE t\.conversation_id = \$\d+::uuid\b.*\bOFFSET \$\d+ LIMIT 2\b/.test(rendered)), "the joint lane's frontier");
     __resetSearchServiceDepsForTests();
 

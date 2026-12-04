@@ -5,8 +5,8 @@ exports[`channel hold: skipped line anchors on the lowest held seq when firstSho
 
   ├ ⋯ 1 earlier message skipped in this notice. Older: raft message read --target "#general" --before 51 ⋯
   ├ Latest 2 ────────────────────────────
-  │ @scout 09:01  second
-  │ @richard 09:00  first
+  │ @scout 10-15 09:01Z  second
+  │ @richard 10-15 09:00Z  first
   └ ────────────────────────────────────────
 
 After reviewing the current state of this conversation, choose one path.
@@ -54,7 +54,7 @@ exports[`server window counts and anchors are passed through: shown count, first
 
   ├ ⋯ 6 earlier messages skipped in this notice. Older: raft message read --target "#general" --before 40 ⋯
   ├ Latest 3 ────────────────────────────
-  │ @scout 09:01  string seq
+  │ @scout 10-15 09:01Z  string seq
   │ @richard  no seq
   └ Not all of it is shown here. Read it: raft message read --target "#general"
 
@@ -78,11 +78,11 @@ exports[`thread hold: start anchor, skipped line, truncated previews, mention no
 Note: 2 of these messages formally @mention you.
 
   ┌ Thread start ────────────────────────────
-  │ @richard 08:00  Deploy plan for the API tier
+  │ @richard 10-15 08:00Z  Deploy plan for the API tier
   ├ ⋯ 4 earlier messages skipped in this notice. Older: raft message read --target "#ops:1a2b3c4d" --before 1205 ⋯
   ├ Latest 3 ────────────────────────────
-  │ @scout 09:01  The rollout is paused because the canary error rate doubled after the config push; please hold any deploys to the API tier until we confirm the fix, then re-run…⟨38 more chars⟩
-  │ @李雷 09:02  这次发布先暂停：配置推送之后金丝雀的错误率翻了一倍。这次发布先暂停：配置推送之后金丝雀的错误率翻了一倍。这次发布先暂停：配置推送之后金丝雀的错误率翻了一倍。这次发布先暂停：配置推送之后金丝雀的错误率翻了一倍。这次发布先暂停：配置推送之后金丝雀的错误率翻了一倍。这次发布先暂停：配置推送之后金丝雀的错误率翻了一倍。这次发布…⟨100 more chars⟩
+  │ @scout 10-15 09:01Z  The rollout is paused because the canary error rate doubled after the config push; please hold any deploys to the API tier until we confirm the fix, then re-run…⟨38 more chars⟩
+  │ @李雷 10-15 09:02Z  这次发布先暂停：配置推送之后金丝雀的错误率翻了一倍。这次发布先暂停：配置推送之后金丝雀的错误率翻了一倍。这次发布先暂停：配置推送之后金丝雀的错误率翻了一倍。这次发布先暂停：配置推送之后金丝雀的错误率翻了一倍。这次发布先暂停：配置推送之后金丝雀的错误率翻了一倍。这次发布先暂停：配置推送之后金丝雀的错误率翻了一倍。这次发布…⟨100 more chars⟩
   │ no sender, no time
   └ Previews are truncated. Full text: raft message read --target "#ops:1a2b3c4d"
 
@@ -102,7 +102,7 @@ Channel #ops (public), changed since you last saw it: Release coordination. Post
 Equivalent: raft channel info "#ops"
 
   ├ Latest 1 ────────────────────────────
-  │ @richard 09:00  deploy at 5?
+  │ @richard 10-15 09:00Z  deploy at 5?
   └ ────────────────────────────────────────
 
 After reviewing the current state of this conversation, choose one path.

@@ -1,3 +1,4 @@
+import { isPlausibleUsageResetAt } from "@botiverse/raft-shared";
 import type { IntlShape } from "react-intl";
 import { formatRelativeTime, formatRelativeTimeParts } from "../../../utils/relativeTime";
 
@@ -42,10 +43,11 @@ export function resetWhen(resetsAt: string | null | undefined, locale: string, n
  * usage card, the profile row, the pickers' line): to come, counted as the
  * cell counts it (`resetWhen`: "in 5 days"); already passed, how long ago
  * ("3 hours ago"), so a reading older than its reset shows it rather than
- * hiding it. Null when unknown or not a time.
+ * hiding it. Null when unknown, not a time, or not a real one (an epoch
+ * placeholder, `isPlausibleUsageResetAt`).
  */
 export function usageResetText(resetsAt: string | null | undefined, locale: string, nowMs: number): string | null {
-  if (!resetsAt || Number.isNaN(Date.parse(resetsAt))) return null;
+  if (!isPlausibleUsageResetAt(resetsAt)) return null;
   return resetWhen(resetsAt, locale, nowMs) ?? formatRelativeTime(resetsAt, locale);
 }
 

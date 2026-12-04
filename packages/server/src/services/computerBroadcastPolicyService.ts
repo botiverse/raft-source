@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import {
   clearClockTimeout,
   compareComputerVersions,
+  currentTimeMs,
   type DaemonInstallKind,
   isComputerSemver,
   REMOTE_COMPUTER_UPGRADE_PLATFORM_HOLD_FEATURE_FLAG_KEYS,
@@ -10,6 +11,7 @@ import {
 } from "@botiverse/raft-shared";
 import { evaluateFeatureFlag } from "./featureFlagService";
 import { isPrivacyModeOn } from "../config/privacyMode";
+import { recordTraceEvent } from "../tracing/semanticTrace";
 
 // Keep the existing response/snapshot field names for older Web/Computer clients.
 // They describe a Hands release selection now, not a Server-maintained allowlist.
@@ -66,6 +68,12 @@ export interface ComputerBroadcastPolicyDecision {
   migrationClass: "controlled_reinstall_repair" | "seamless" | null;
   policyRow: null;
   handsRelease?: ComputerHandsReleaseIdentity;
+  /**
+   * Machine list only (a `releaseCache` was passed): where the Hands release
+   * came from. Absent on every other path, which always reads Hands fresh.
+   * Not projected to clients; the list reports it in its trace.
+   */
+  handsReleaseSource?: MachineListReleaseSource;
 }
 export interface EvaluateComputerBroadcastPolicyInput {
   source: ComputerSourceFact | null;
@@ -100,6 +108,12 @@ export interface ComputerHandsResolutionDependencies {
    * it unset and the real feature flags are read.
    */
   isPlatformHeld?: (serverId: string | null, os: ComputerPlatform["os"]) => boolean | Promise<boolean>;
+  /**
+   * Machine list only: read the release through this last-good cache. Never
+   * pass it on a dispatch path (control POST, lifecycle operation,
+   * orchestrator), which must read Hands fresh every time.
+   */
+  releaseCache?: MachineListReleaseCache;
 }
 // Task #805 (artin, 2026-09-13): the Server-driven check that users see on the
 // Computer page always resolves the STABLE channel (`main`). Alpha is a manual
@@ -127,8 +141,9 @@ const releaseSchema = z.object({
 });
 type HandsRelease = z.infer<typeof releaseSchema>;
 
-// Only collapse concurrent reads (e.g. a machine-list response). No stale cache
-// can keep a withdrawn release eligible at a later dispatch attempt.
+// Only collapse concurrent reads. No stale cache can keep a withdrawn release
+// eligible at a later dispatch attempt; only the machine list (display) opts
+// into MachineListReleaseCache below.
 let pendingRelease: Promise<HandsRelease> | null = null;
 async function fetchRelease(deps: ComputerHandsResolutionDependencies): Promise<HandsRelease> {
   const controller = new AbortController();
@@ -152,6 +167,104 @@ function readRelease(deps: ComputerHandsResolutionDependencies): Promise<HandsRe
   pendingRelease ??= fetchRelease(deps).finally(() => { pendingRelease = null; });
   return pendingRelease;
 }
+
+export type MachineListReleaseSource = "fetched" | "list_cache" | "list_cache_stale";
+/** A cached release younger than this is used with no Hands request. */
+export const MACHINE_LIST_RELEASE_FRESH_MS = 60_000;
+/** A cached release up to this old is still returned (and refreshed behind). */
+export const MACHINE_LIST_RELEASE_MAX_AGE_MS = 10 * 60_000;
+/** After a failed background refresh, the next one waits this long. */
+export const MACHINE_LIST_RELEASE_RETRY_MS = 60_000;
+
+export interface MachineListReleaseRefreshFailure {
+  reasonCode: "hands_unavailable" | "hands_response_invalid";
+  errorName: string;
+}
+
+function refreshFailureOf(error: unknown): MachineListReleaseRefreshFailure {
+  return {
+    reasonCode: error instanceof z.ZodError || error instanceof SyntaxError ? "hands_response_invalid" : "hands_unavailable",
+    errorName: error instanceof Error ? error.name : typeof error,
+  };
+}
+
+/**
+ * Last good Hands release for the machine LIST only (2026-11-25: a slow
+ * hands.build held every list for the full 5 s fetch deadline).
+ * Stale-while-revalidate: a release up to MACHINE_LIST_RELEASE_MAX_AGE_MS old
+ * (age from when its response arrived) is returned at once; past
+ * MACHINE_LIST_RELEASE_FRESH_MS one shared background refresh starts too. A
+ * failed refresh is recorded as a trace event and not retried for MACHINE_LIST_RELEASE_RETRY_MS.
+ * With no release that young, the list waits for Hands exactly as before.
+ * The list is display: every upgrade that is actually sent re-reads Hands
+ * fresh without this cache, so a withdrawn release shown here is refused at
+ * dispatch.
+ */
+export class MachineListReleaseCache {
+  private lastGood: { release: HandsRelease; fetchedAtMs: number } | null = null;
+  private pending: Promise<HandsRelease> | null = null;
+  private lastFailureAtMs: number | null = null;
+  private generation = 0;
+
+  constructor(
+    private readonly nowMs: () => number = currentTimeMs,
+    // A trace event, not a log line: it lands in otel.logs, where the
+    // readback counts failed refreshes by reason.
+    private readonly onRefreshFailure: (failure: MachineListReleaseRefreshFailure) => void = (failure) => {
+      recordTraceEvent("machines.release_list_cache.refresh_failed", {
+        reason_code: failure.reasonCode,
+        error_name: failure.errorName,
+        retry_after_ms: MACHINE_LIST_RELEASE_RETRY_MS,
+      });
+    },
+  ) {}
+
+  reset(): void {
+    this.lastGood = null;
+    this.pending = null;
+    this.lastFailureAtMs = null;
+    this.generation += 1;
+  }
+
+  async read(deps: ComputerHandsResolutionDependencies): Promise<{ release: HandsRelease; source: MachineListReleaseSource }> {
+    const nowMs = this.nowMs();
+    const last = this.lastGood;
+    const ageMs = last ? nowMs - last.fetchedAtMs : Infinity;
+    if (last && ageMs <= MACHINE_LIST_RELEASE_MAX_AGE_MS) {
+      if (ageMs < MACHINE_LIST_RELEASE_FRESH_MS) return { release: last.release, source: "list_cache" };
+      const retryBlocked = this.lastFailureAtMs !== null && nowMs - this.lastFailureAtMs < MACHINE_LIST_RELEASE_RETRY_MS;
+      if (!this.pending && !retryBlocked) {
+        const generation = this.generation;
+        this.fetch(deps).catch((error: unknown) => {
+          if (generation !== this.generation) return;
+          this.lastFailureAtMs = this.nowMs();
+          this.onRefreshFailure(refreshFailureOf(error));
+        });
+      }
+      return { release: last.release, source: "list_cache_stale" };
+    }
+    // Nothing young enough: wait for Hands with the normal deadline, as before.
+    return { release: await this.fetch(deps), source: "fetched" };
+  }
+
+  /** One Hands request at a time for every list request on this replica. */
+  private fetch(deps: ComputerHandsResolutionDependencies): Promise<HandsRelease> {
+    if (this.pending) return this.pending;
+    const generation = this.generation;
+    const pending: Promise<HandsRelease> = fetchRelease(deps).then((release) => {
+      if (generation === this.generation) {
+        this.lastGood = { release, fetchedAtMs: this.nowMs() };
+        this.lastFailureAtMs = null;
+      }
+      return release;
+    }).finally(() => { if (this.pending === pending) this.pending = null; });
+    this.pending = pending;
+    return pending;
+  }
+}
+
+/** The one cache the machine list route uses. */
+export const machineListReleaseCache = new MachineListReleaseCache();
 
 export function normalizeComputerPlatform(rawOs: string | null | undefined): ComputerPlatform | null {
   if (!rawOs) return null;
@@ -226,8 +339,13 @@ export async function evaluateBroadcastPolicy(
   if (hold) return { ...decision, reasonCode: hold };
   if (input.serviceUnreachable) return { ...decision, reasonCode: "service_unreachable" };
   let release: HandsRelease;
+  let releaseSource: MachineListReleaseSource | undefined;
   try {
-    release = await readRelease(deps);
+    if (deps.releaseCache && !isPrivacyModeOn()) {
+      ({ release, source: releaseSource } = await deps.releaseCache.read(deps));
+    } else {
+      release = await readRelease(deps);
+    }
   } catch (error) {
     return { ...decision, reasonCode: error instanceof z.ZodError || error instanceof SyntaxError
       ? "hands_response_invalid" : "hands_unavailable" };
@@ -235,7 +353,9 @@ export async function evaluateBroadcastPolicy(
   const os = { macos: "darwin", linux: "linux", windows: "win32" }[input.platform.os];
   const assets = release.assets.filter((asset) => asset.platform === os
     && asset.arch === input.platform!.architecture && asset.variant === null && asset.filetype === "binary");
-  if (assets.length !== 1) return { ...decision, reasonCode: "hands_artifact_missing" };
+  if (assets.length !== 1) {
+    return { ...decision, reasonCode: "hands_artifact_missing", ...(releaseSource ? { handsReleaseSource: releaseSource } : {}) };
+  }
   const asset = assets[0]!;
   const selected: ComputerBroadcastPolicyDecision = {
     ...decision,
@@ -243,6 +363,7 @@ export async function evaluateBroadcastPolicy(
     targetVersion: release.build.version, targetRole: "post_K", migrationClass: "seamless",
     handsRelease: { releaseId: release.scoped.release_id, buildId: release.build.id, channel: "main",
       version: release.build.version, sha256: asset.sha256, size: asset.size_bytes, url: asset.download_url },
+    ...(releaseSource ? { handsReleaseSource: releaseSource } : {}),
   };
   if (input.requestedTargetVersion != null && input.requestedTargetVersion !== release.build.version) {
     return { ...selected, reasonCode: "requested_target_mismatch" };

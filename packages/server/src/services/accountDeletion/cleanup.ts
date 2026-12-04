@@ -34,8 +34,11 @@
  * own transaction, at most `batchesPerRequest` batches per request per run),
  * end what kept rows still hold open (KEEP_ACTIONS), and remove the person
  * from Resend and cancel their scheduled onboarding email first (outside any
- * transaction; a failure leaves those rows for the next run). When every
- * step is done the request is `completed`; otherwise the next run resumes.
+ * transaction; a failure leaves those rows for the next run). Their login
+ * rows (oauth_access_tokens, oauth_user_consents) wait while a membership
+ * event about them is still being delivered, at most a day after retirement
+ * (membershipEventStillOwed). When every step is done the request is
+ * `completed`; otherwise the next run resumes.
  *
  * A person with no due request is never touched.
  */
@@ -53,6 +56,9 @@ import {
   agentRuntimeProfiles,
   agents,
   machines,
+  notificationDeliveries,
+  notificationEvents,
+  notificationRecipients,
   oauthAccessRequests,
   oauthAccessTokens,
   oauthUserConsents,
@@ -77,6 +83,7 @@ import { recordAgentArchive } from "../agentArchiveService";
 import { getActiveAgentMigration } from "../agentMigrationService";
 import { beginProvisionedAgentDeletion, kickAgentRuntimeProvisionWorker } from "../agentRuntimeProvisionService";
 import { deleteAgent } from "../agentService";
+import { broadcastTasksUpdated } from "../taskMutationBroadcast";
 import { emitAppFacingMemberEvents, kickAppNotificationDelivery } from "../appNotificationDeliveryService";
 import { announceSeatJoinBlocksForSeatChange } from "../listChangedRealtime";
 import { openAccessRequestPredicate } from "../oauthService";
@@ -126,6 +133,12 @@ export const ACCOUNT_DELETION_RETIREMENTS_PER_RUN = 10;
 export const ACCOUNT_DELETION_CLEANUPS_PER_RUN = 5;
 /** How long one replica holds a request's phase B. */
 const CLEANUP_LEASE_MS = 30 * 60_000;
+/**
+ * The longest a retired person's login rows wait for a membership event about
+ * them to be delivered (membershipEventStillOwed). Delivery gives up well
+ * before: its last retry is about 15 hours after the first attempt.
+ */
+export const ACCOUNT_DELETION_LOGIN_ROWS_HOLD_MS = 24 * 60 * 60_000;
 
 export const DELETED_USER_DISPLAY_NAME = "Deleted user";
 export const ACCOUNT_DELETED_RETIRED_REASON = "account_deleted";
@@ -406,6 +419,13 @@ async function retireOneDueAccount(
     email: deletedUserEmail(userId),
     emailVerified: false,
     name: deletedUserHandle(userId),
+    // The old handle's confusable keys go with it (#wg-rbac:#137 rule 2): key A
+    // is the old handle lower-cased, so it is personal data, and kept it would
+    // refuse that handle and its look-alikes to everyone forever. The tombstone
+    // handle gets no keys: no one can choose it (past the length limit).
+    handleKeyA: null,
+    handleKeyB: null,
+    handleKeysExempt: false,
     displayName: DELETED_USER_DISPLAY_NAME,
     description: null,
     avatarUrl: null,
@@ -692,6 +712,8 @@ async function promoteToOwner(
 type AgentTransferNotice = { toUserId: string; agentId: string; agentName: string; serverId: string; machineCleared: boolean; hosted: boolean };
 type DisposedAgents = {
   archived: string[];
+  /** Tasks the archived agents had claimed, released by deleteAgent: `task:updated` after commit. */
+  releasedTaskIds: string[];
   hostedDeletion: boolean;
   transferred: AgentTransferNotice[];
   dispositions: AccountDeletionAgentDisposition[];
@@ -737,7 +759,7 @@ export async function disposeAgentsOfDeletedUser(tx: DatabaseTransaction, userId
       sql`((${agents.creatorType} = 'user' and ${agents.creatorId} = ${userId}) or ${agents.assistantOwnerUserId} = ${userId})`,
     ))
     .orderBy(asc(agents.id));
-  const disposed: DisposedAgents = { archived: [], hostedDeletion: false, transferred: [], dispositions: [] };
+  const disposed: DisposedAgents = { archived: [], releasedTaskIds: [], hostedDeletion: false, transferred: [], dispositions: [] };
   for (const agent of rows) {
     const base = { agentId: agent.id, serverId: agent.serverId };
     if (agent.managedBy) {
@@ -754,7 +776,7 @@ export async function disposeAgentsOfDeletedUser(tx: DatabaseTransaction, userId
       : null;
     if (archiveReason) {
       await recordAgentArchive(tx, { agentId: agent.id, userId, choice: "keep", now });
-      await deleteAgent(agent.id, { executor: tx });
+      disposed.releasedTaskIds.push(...(await deleteAgent(agent.id, { executor: tx })).releasedTaskIds);
       if (await beginProvisionedAgentDeletion(tx, agent.id, userId)) disposed.hostedDeletion = true;
       disposed.archived.push(agent.id);
       disposed.dispositions.push({ ...base, outcome: "archived", reason: archiveReason });
@@ -798,7 +820,7 @@ async function runRetiredEffects(retired: RetiredAccount, deps: AccountDeletionC
       await bestEffort("cancel_subscription", `cancelling the subscription of server ${server.serverId}`, userId, () => cancel(server.serverId, stripeSubscriptionId));
     }
   }
-  const { archived, hostedDeletion, transferred, dispositions } = retired.disposedAgents;
+  const { archived, releasedTaskIds, hostedDeletion, transferred, dispositions } = retired.disposedAgents;
   const skipped = dispositions.filter((d) => d.outcome === "skipped").map((d) => d.agentId);
   if (skipped.length > 0) console.error(`[account-deletion] ${skipped.length} agent(s) of ${userId} left as they are (migrating or app-managed): ${skipped.join(", ")}`);
   if (hostedDeletion) kickAgentRuntimeProvisionWorker();
@@ -808,6 +830,8 @@ async function runRetiredEffects(retired: RetiredAccount, deps: AccountDeletionC
     deps.orchestrator?.forgetAgentActivity?.(agentId);
     await bestEffort("close_agent_streams", `closing agent ${agentId}'s streams`, userId, () => broadcastAgentCredentialRevocation(agentId));
   }
+  // The tasks those agents had claimed are unclaimed now (broadcastTasksUpdated never throws).
+  await broadcastTasksUpdated(deps.io, releasedTaskIds);
   // A handed-over agent's cached row still names the person as its creator.
   for (const notice of transferred) deps.orchestrator?.evictCache(notice.agentId);
   // The last email, to the address the account had (it is scrubbed now).
@@ -871,11 +895,18 @@ async function notifyAgentRecipients(deletedName: string, transferred: AgentTran
 
 // ─── Phase B ───────────────────────────────────────────────────────────────
 
-type StepOutcome = "done" | "more" | "failed";
+/**
+ * "more": out of budget, the remaining steps wait for the next run. "held":
+ * this step waits for a later run; the rest go on. Either way the request
+ * resumes later.
+ */
+type StepOutcome = "done" | "more" | "failed" | "held";
 
 type CleanupContext = {
   userId: string;
   now: Date;
+  /** When phase A retired the account (account_deletion_requests.account_retired_at). */
+  retiredAt: Date | null;
   batchSize: number;
   /** Batches this request may still run in this run. */
   budget: { batches: number };
@@ -921,6 +952,8 @@ type DeleteStepOverride = {
   batched?: boolean;
   /** Runs after every other step. */
   last?: boolean;
+  /** While this answers true the step is left for a later run ("held"). */
+  heldWhile?: (ctx: CleanupContext) => Promise<boolean>;
   /** Replaces the plain delete (an external call first). */
   run?: (ctx: CleanupContext) => Promise<StepOutcome>;
 };
@@ -936,12 +969,39 @@ const DELETE_STEP_OVERRIDES: Partial<Record<UserForeignKey, DeleteStepOverride>>
   "session_token_predecessors.user_id": { where: "family_id IN (SELECT id FROM session_families WHERE user_id = $1)" },
   // Last: the revoke cascade read the families when the deletion was asked.
   "session_families.user_id": { last: true },
+  // Phase A announced the person's removal to Apps (announceDepartureToApps)
+  // and revoked these rows; delivery reads them to recognise the person:
+  // their `sub`, and whether an App without `server` gets it at all
+  // (appOwnMemberEvents). They stay until it is delivered, at most a day.
+  "oauth_access_tokens.user_id": { heldWhile: membershipEventStillOwed },
+  "oauth_user_consents.user_id": { heldWhile: membershipEventStillOwed },
   "newsletter_audience_contacts.user_id": { run: deleteNewsletterContacts },
   "paid_lifecycle_journeys.user_id": { run: deletePaidLifecycleJourney },
   "onboarding_email_journeys.user_id": { run: deleteOnboardingEmailJourneys },
   // The archives in storage go first (an open upload aborted), then the rows (design v7 §6).
   "data_exports.requester_user_id": { run: (ctx) => deleteDataExportsOfDeletedUser(ctx.userId) },
 };
+
+/**
+ * A membership event about the person is still to be delivered or retried
+ * (not yet delivered, suppressed or dead-lettered), within
+ * ACCOUNT_DELETION_LOGIN_ROWS_HOLD_MS of the retirement. Past it the rows go
+ * regardless, so deletion is never held up for good.
+ */
+async function membershipEventStillOwed(ctx: CleanupContext): Promise<boolean> {
+  if (!ctx.retiredAt || ctx.now.getTime() - ctx.retiredAt.getTime() >= ACCOUNT_DELETION_LOGIN_ROWS_HOLD_MS) return false;
+  // From the few unfinished deliveries (idx_notification_deliveries_ready) to their events.
+  const [owed] = await getDb().select({ id: notificationDeliveries.id }).from(notificationDeliveries)
+    .innerJoin(notificationRecipients, eq(notificationRecipients.id, notificationDeliveries.notificationId))
+    .innerJoin(notificationEvents, eq(notificationEvents.id, notificationRecipients.eventId))
+    .where(and(
+      inArray(notificationDeliveries.status, ["pending", "processing"]),
+      eq(notificationEvents.subjectType, "member"),
+      eq(notificationEvents.subjectId, ctx.userId),
+    ))
+    .limit(1);
+  return !!owed;
+}
 
 /** Each newsletter contact leaves Resend before its row goes; a failure keeps the row for the next run. */
 async function deleteNewsletterContacts(ctx: CleanupContext): Promise<StepOutcome> {
@@ -1178,9 +1238,12 @@ export function accountDeletionCleanupSteps(): CleanupStep[] {
     const where = override.where ?? `${column} = $1`;
     const step: CleanupStep = {
       name: key,
-      run: (ctx) => override.batched
-        ? deleteInBatches(ctx, table, personWhere(where, ctx.userId))
-        : deleteAtOnce(table, personWhere(where, ctx.userId)),
+      run: async (ctx) => {
+        if (override.heldWhile && await override.heldWhile(ctx)) return "held";
+        return override.batched
+          ? deleteInBatches(ctx, table, personWhere(where, ctx.userId))
+          : deleteAtOnce(table, personWhere(where, ctx.userId));
+      },
     };
     (override.last ? last : deletes).push(step);
   }
@@ -1224,7 +1287,7 @@ export async function cleanUpRetiredAccounts(options: AccountDeletionCleanupOpti
     if (due.length === 0) return [];
     return tx.update(accountDeletionRequests).set({ cleanupLeaseUntil: leaseUntil })
       .where(inArray(accountDeletionRequests.id, due.map((row) => row.id)))
-      .returning({ id: accountDeletionRequests.id, userId: accountDeletionRequests.userId });
+      .returning({ id: accountDeletionRequests.id, userId: accountDeletionRequests.userId, retiredAt: accountDeletionRequests.accountRetiredAt });
   });
 
   const steps = accountDeletionCleanupSteps();
@@ -1234,6 +1297,7 @@ export async function cleanUpRetiredAccounts(options: AccountDeletionCleanupOpti
     const ctx: CleanupContext = {
       userId: request.userId,
       now,
+      retiredAt: request.retiredAt,
       batchSize: options.batchSize ?? ACCOUNT_DELETION_BATCH_SIZE,
       budget: { batches: options.batchesPerRequest ?? ACCOUNT_DELETION_BATCHES_PER_REQUEST },
       deps: options.deps ?? {},

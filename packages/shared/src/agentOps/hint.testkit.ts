@@ -74,6 +74,11 @@ export const RAFT_HINT_SAMPLES: Record<RaftHintBuilderName, RaftHintSample[]> = 
       cli: `raft message send --target "dm:@name" <<<'it'\\''s up: https://x'`,
       tool: `messages_send({ target: "dm:@name", content: "it's up: https://x" })`,
     },
+    {
+      hint: RAFT_HINTS.messageSendContent({ target: "#proj-sdk:#7", content: "<what to look at>: https://app.raft.build/artifacts/pt_abc" }),
+      cli: `raft task reply "#proj-sdk:#7" <<'RAFTMSG'\n<what to look at>: https://app.raft.build/artifacts/pt_abc\nRAFTMSG`,
+      tool: `tasks_reply({ target: "#proj-sdk", taskNumber: 7, content: "<what to look at>: https://app.raft.build/artifacts/pt_abc" })`,
+    },
   ],
   messageReply: [
     {
@@ -89,6 +94,9 @@ export const RAFT_HINT_SAMPLES: Record<RaftHintBuilderName, RaftHintSample[]> = 
     { hint: RAFT_HINTS.inboxList({ before: 40 }), cli: "raft inbox check --before 40", tool: "inbox_list({ before: 40 })" },
     { hint: RAFT_HINTS.inboxList({ view: "mentions", before: 40 }), cli: "raft inbox check --view mentions --before 40", tool: `inbox_list({ view: "mentions", before: 40 })` },
   ],
+  messageResolveFrom: [
+    { hint: RAFT_HINTS.messageResolveFrom({ messageId: MSG, from: 15_812 }), cli: `raft message resolve ${MSG} --from 15812`, tool: `messages_resolve({ messageId: "${MSG}", from: 15812 })` },
+  ],
   inboxRead: [
     { hint: RAFT_HINTS.inboxRead({ target: "#ops" }), cli: `raft inbox read --target "#ops"`, tool: `inbox_read({ target: "#ops" })` },
     { hint: RAFT_HINTS.inboxRead({ target: `reminder:${UUID}`, cursor: "c2" }), cli: `raft inbox read --target "reminder:${UUID}" --cursor c2`, tool: `inbox_read({ target: "reminder:${UUID}", cursor: "c2" })` },
@@ -96,6 +104,60 @@ export const RAFT_HINT_SAMPLES: Record<RaftHintBuilderName, RaftHintSample[]> = 
   inboxDismiss: [
     { hint: RAFT_HINTS.inboxDismiss({ target: "app:stamp/pr-1" }), cli: `raft inbox dismiss --target "app:stamp/pr-1"`, tool: RAFT_NO_TOOL_WORDING },
     { hint: RAFT_HINTS.inboxDismiss({ before: "2026-11-01" }), cli: "raft inbox dismiss --before 2026-11-01", tool: RAFT_NO_TOOL_WORDING },
+  ],
+  integrationList: [
+    { hint: RAFT_HINTS.integrationList(), cli: `raft integration list`, tool: RAFT_NO_TOOL_WORDING },
+  ],
+  inboxReadWorker: [
+    { hint: RAFT_HINTS.inboxReadWorker("worker:w1"), cli: `raft inbox read --target worker:w1`, tool: RAFT_NO_TOOL_WORDING },
+  ],
+  workerStart: [
+    { hint: RAFT_HINTS.workerStart(), cli: `raft worker start`, tool: RAFT_NO_TOOL_WORDING },
+    { hint: RAFT_HINTS.workerStart({ target: "#eng:<shortid>" }), cli: `raft worker start --target "#eng:<shortid>"`, tool: RAFT_NO_TOOL_WORDING },
+    { hint: RAFT_HINTS.workerStart({ target: "<object>", model: "<id>", effort: "<level>", rule: "<rule>" }), cli: `raft worker start --target <object> --model <id> --effort <level> --rule "<rule>"`, tool: RAFT_NO_TOOL_WORDING },
+    { hint: RAFT_HINTS.workerStart({ target: "#eng:#7", runtime: "codex", model: "<id>", rule: "task conversations always go out", expiresIn: "90m" }), cli: `raft worker start --target "#eng:#7" --runtime codex --model <id> --rule "task conversations always go out" --expires-in 90m`, tool: RAFT_NO_TOOL_WORDING },
+  ],
+  workerRuntimes: [
+    { hint: RAFT_HINTS.workerRuntimes(), cli: `raft worker runtimes`, tool: RAFT_NO_TOOL_WORDING },
+  ],
+  workerList: [
+    { hint: RAFT_HINTS.workerList(), cli: `raft worker list`, tool: RAFT_NO_TOOL_WORDING },
+    { hint: RAFT_HINTS.workerList("#eng:#7"), cli: `raft worker list "#eng:#7"`, tool: RAFT_NO_TOOL_WORDING },
+  ],
+  workerSend: [
+    { hint: RAFT_HINTS.workerSend("#eng:#7"), cli: `raft worker send "#eng:#7"`, tool: RAFT_NO_TOOL_WORDING },
+    { hint: RAFT_HINTS.workerSend("<object>"), cli: `raft worker send <object>`, tool: RAFT_NO_TOOL_WORDING },
+  ],
+  workerStop: [
+    { hint: RAFT_HINTS.workerStop("#eng:#7"), cli: `raft worker stop "#eng:#7"`, tool: RAFT_NO_TOOL_WORDING },
+    { hint: RAFT_HINTS.workerStop("<object or worker>"), cli: `raft worker stop <object or worker>`, tool: RAFT_NO_TOOL_WORDING },
+  ],
+  workerDelegate: [
+    { hint: RAFT_HINTS.workerDelegate("w1", ["#eng:5be3e1aa", "#eng:#7"]), cli: `raft worker delegate w1 "#eng:5be3e1aa" "#eng:#7"`, tool: RAFT_NO_TOOL_WORDING },
+    { hint: RAFT_HINTS.workerDelegate("w1", ["#announcements"], { postOnly: true }), cli: `raft worker delegate w1 "#announcements" --post-only`, tool: RAFT_NO_TOOL_WORDING },
+    { hint: RAFT_HINTS.workerDelegate("<worker>", ["<conversation>"]), cli: `raft worker delegate <worker> <conversation>`, tool: RAFT_NO_TOOL_WORDING },
+  ],
+  workerUndelegate: [
+    { hint: RAFT_HINTS.workerUndelegate("w1", ["#eng:#7"]), cli: `raft worker undelegate w1 "#eng:#7"`, tool: RAFT_NO_TOOL_WORDING },
+    { hint: RAFT_HINTS.workerUndelegate("<worker>", ["<conversation>"]), cli: `raft worker undelegate <worker> <conversation>`, tool: RAFT_NO_TOOL_WORDING },
+  ],
+  workerReport: [
+    { hint: RAFT_HINTS.workerReport(), cli: `raft worker report`, tool: RAFT_NO_TOOL_WORDING },
+    { hint: RAFT_HINTS.workerReport("needs_parent"), cli: `raft worker report --kind needs_parent`, tool: RAFT_NO_TOOL_WORDING },
+    { hint: RAFT_HINTS.workerReport("progress"), cli: `raft worker report --kind progress`, tool: RAFT_NO_TOOL_WORDING },
+  ],
+  workerEnd: [
+    { hint: RAFT_HINTS.workerEnd(), cli: `raft worker end`, tool: RAFT_NO_TOOL_WORDING },
+    { hint: RAFT_HINTS.workerEnd({ how: "done" }), cli: `raft worker end --done`, tool: RAFT_NO_TOOL_WORDING },
+    { hint: RAFT_HINTS.workerEnd({ how: "waiting_on" }), cli: `raft worker end --waiting-on @<name>`, tool: RAFT_NO_TOOL_WORDING },
+    { hint: RAFT_HINTS.workerEnd({ how: "stopped_by", who: "@<who did it>" }), cli: `raft worker end --stopped-by @<who did it>`, tool: RAFT_NO_TOOL_WORDING },
+  ],
+  workerFollow: [
+    { hint: RAFT_HINTS.workerFollow("app:stamp/github/botiverse/slock#16909"), cli: `raft worker follow "app:stamp/github/botiverse/slock#16909"`, tool: RAFT_NO_TOOL_WORDING },
+    { hint: RAFT_HINTS.workerFollow("<app item>"), cli: `raft worker follow <app item>`, tool: RAFT_NO_TOOL_WORDING },
+  ],
+  manualGetTopic: [
+    { hint: RAFT_HINTS.manualGetTopic("worker"), cli: `raft manual get worker`, tool: RAFT_NO_TOOL_WORDING },
   ],
   reminderAck: [
     { hint: RAFT_HINTS.reminderAck({ id: UUID, revision: "3" }), cli: `raft reminder ack --id ${UUID} --revision 3`, tool: RAFT_NO_TOOL_WORDING },
@@ -132,6 +194,8 @@ export const RAFT_HINT_SAMPLES: Record<RaftHintBuilderName, RaftHintSample[]> = 
   channelMuteName: [{ hint: RAFT_HINTS.channelMuteName(), cli: "raft channel mute", tool: "channels_mute({ target: … })" }],
   channelUnmuteName: [{ hint: RAFT_HINTS.channelUnmuteName(), cli: "raft channel unmute", tool: "channels_unmute({ target: … })" }],
   threadUnfollowName: [{ hint: RAFT_HINTS.threadUnfollowName(), cli: "raft thread unfollow", tool: "threads_unfollow({ target: … })" }],
+  appTopicUnfollow: [{ hint: RAFT_HINTS.appTopicUnfollow("app:stamp/pr-123"), cli: `raft thread unfollow --target "app:stamp/pr-123"`, tool: RAFT_NO_TOOL_WORDING }],
+  inboxAppMute: [{ hint: RAFT_HINTS.inboxAppMute("app:stamp"), cli: `raft inbox mute --target "app:stamp"`, tool: RAFT_NO_TOOL_WORDING }],
   focus: [{ hint: RAFT_HINTS.focus("#ops:abcd1234"), cli: `raft focus "#ops:abcd1234"`, tool: RAFT_NO_TOOL_WORDING }],
   unfocus: [{ hint: RAFT_HINTS.unfocus("dm:@Tenny"), cli: `raft unfocus "dm:@Tenny"`, tool: RAFT_NO_TOOL_WORDING }],
   focusList: [{ hint: RAFT_HINTS.focusList(), cli: "raft focus", tool: RAFT_NO_TOOL_WORDING }],
@@ -161,24 +225,32 @@ export const RAFT_HINT_SAMPLES: Record<RaftHintBuilderName, RaftHintSample[]> = 
     { hint: RAFT_HINTS.taskClaim({ target: "#proj-sdk", taskNumber: 3 }), cli: `raft task claim --target "#proj-sdk" --number 3`, tool: `tasks_claim({ target: "#proj-sdk", taskNumbers: [3] })` },
   ],
   taskReply: [
-    { hint: RAFT_HINTS.taskReply("#proj-sdk:#7"), cli: `raft task reply "#proj-sdk:#7"`, tool: RAFT_NO_TOOL_WORDING },
-    { hint: RAFT_HINTS.messageSend({ target: "dm:@cody:#3" }), cli: `raft task reply "dm:@cody:#3"`, tool: RAFT_NO_TOOL_WORDING },
+    { hint: RAFT_HINTS.taskReply("#proj-sdk:#7"), cli: `raft task reply "#proj-sdk:#7"`, tool: `tasks_reply({ target: "#proj-sdk", taskNumber: 7, content: … })` },
+    {
+      hint: RAFT_HINTS.taskReply("#proj-sdk:#7", "att-1"),
+      cli: `raft task reply "#proj-sdk:#7" --attachment-id att-1`,
+      tool: `tasks_reply({ target: "#proj-sdk", taskNumber: 7, attachmentIds: ["att-1"], content: … })`,
+    },
+    { hint: RAFT_HINTS.messageSend({ target: "dm:@cody:#3" }), cli: `raft task reply "dm:@cody:#3"`, tool: `tasks_reply({ target: "dm:@cody", taskNumber: 3, content: … })` },
+    { hint: RAFT_HINTS.messageReply({ target: "#proj-sdk:#7" }), cli: `raft task reply "#proj-sdk:#7"`, tool: `tasks_reply({ target: "#proj-sdk", taskNumber: 7, content: … })` },
   ],
   taskRead: [
-    { hint: RAFT_HINTS.taskRead({ ref: "#proj-sdk:#7" }), cli: `raft task read "#proj-sdk:#7"`, tool: RAFT_NO_TOOL_WORDING },
-    { hint: RAFT_HINTS.messageRead({ target: "#proj-sdk:#7", after: 12 }), cli: `raft task read "#proj-sdk:#7" --after 12`, tool: RAFT_NO_TOOL_WORDING },
-    { hint: RAFT_HINTS.messageRead({ target: "#proj-sdk:#7", after: 12, limit: 100 }), cli: `raft task read "#proj-sdk:#7" --after 12 --limit 100`, tool: RAFT_NO_TOOL_WORDING },
+    { hint: RAFT_HINTS.taskRead({ ref: "#proj-sdk:#7" }), cli: `raft task read "#proj-sdk:#7"`, tool: `tasks_read({ target: "#proj-sdk", taskNumber: 7 })` },
+    { hint: RAFT_HINTS.taskRead({ ref: "#proj-sdk:#7", unread: true }), cli: `raft task read "#proj-sdk:#7" --unread`, tool: `tasks_read({ target: "#proj-sdk", taskNumber: 7, unread: true })` },
+    { hint: RAFT_HINTS.messageRead({ target: "#proj-sdk:#7", after: 12 }), cli: `raft task read "#proj-sdk:#7" --after 12`, tool: `tasks_read({ target: "#proj-sdk", taskNumber: 7, after: 12 })` },
+    { hint: RAFT_HINTS.messageRead({ target: "#proj-sdk:#7", after: 12, limit: 100 }), cli: `raft task read "#proj-sdk:#7" --after 12 --limit 100`, tool: `tasks_read({ target: "#proj-sdk", taskNumber: 7, after: 12, limit: 100 })` },
     {
       hint: RAFT_HINTS.messageRead({ target: "dm:@cody:#3", around: { shown: "abcdef12", id: MSG } }),
       cli: `raft task read "dm:@cody:#3" --around abcdef12`,
-      tool: RAFT_NO_TOOL_WORDING,
+      tool: `tasks_read({ target: "dm:@cody", taskNumber: 3, around: "${MSG}" })`,
     },
   ],
   taskView: [{ hint: RAFT_HINTS.taskView("#proj-sdk:#7"), cli: `raft task view "#proj-sdk:#7"`, tool: RAFT_NO_TOOL_WORDING }],
+  taskHistory: [{ hint: RAFT_HINTS.taskHistory({ target: "#proj-sdk", taskNumber: 7 }), cli: `raft task history --target "#proj-sdk" --number 7`, tool: RAFT_NO_TOOL_WORDING }],
   taskFollow: [{ hint: RAFT_HINTS.taskFollow("#proj-sdk:#7"), cli: `raft task follow "#proj-sdk:#7"`, tool: RAFT_NO_TOOL_WORDING }],
   taskUnfollow: [{ hint: RAFT_HINTS.taskUnfollow("#proj-sdk:#7"), cli: `raft task unfollow "#proj-sdk:#7"`, tool: RAFT_NO_TOOL_WORDING }],
-  taskReplyName: [{ hint: RAFT_HINTS.taskReplyName(), cli: "raft task reply", tool: RAFT_NO_TOOL_WORDING }],
-  taskReadName: [{ hint: RAFT_HINTS.taskReadName(), cli: "raft task read", tool: RAFT_NO_TOOL_WORDING }],
+  taskReplyName: [{ hint: RAFT_HINTS.taskReplyName(), cli: "raft task reply", tool: "tasks_reply({ target: …, taskNumber: …, content: … })" }],
+  taskReadName: [{ hint: RAFT_HINTS.taskReadName(), cli: "raft task read", tool: "tasks_read({ target: …, taskNumber: … })" }],
   taskUpdateName: [{ hint: RAFT_HINTS.taskUpdateName(), cli: "raft task update", tool: "tasks_update_status({ target: …, taskNumber: …, status: … })" }],
   taskAssignName: [{ hint: RAFT_HINTS.taskAssignName(), cli: "raft task assign", tool: "tasks_assign({ target: …, taskNumber: …, assignee: … })" }],
   taskAssignWithReason: [{
@@ -187,6 +259,10 @@ export const RAFT_HINT_SAMPLES: Record<RaftHintBuilderName, RaftHintSample[]> = 
     tool: 'tasks_assign({ target: "#proj-sdk", taskNumber: 51, assignee: "@grace", reason: … })',
   }],
   taskHandoff: [{ hint: RAFT_HINTS.taskHandoff(), cli: 'raft task assign "#channel:#N" @who --reason "what you need from them"', tool: "tasks_assign({ target: …, taskNumber: …, assignee: …, reason: … })" }],
+  taskReassign: [
+    { hint: RAFT_HINTS.taskReassign("#proj-runtime:#51"), cli: 'raft task assign "#proj-runtime:#51" @<other>', tool: "tasks_assign({ target: …, taskNumber: …, assignee: … })" },
+    { hint: RAFT_HINTS.taskReassign(null), cli: 'raft task assign "<task ref>" @<other>', tool: "tasks_assign({ target: …, taskNumber: …, assignee: … })" },
+  ],
   taskClaimName: [{ hint: RAFT_HINTS.taskClaimName(), cli: "raft task claim", tool: "tasks_claim({ target: …, taskNumbers: … })" }],
   taskListName: [{ hint: RAFT_HINTS.taskListName(), cli: "raft task list --target <board>", tool: "tasks_list({ target: … })" }],
   taskListMine: [{ hint: RAFT_HINTS.taskListMine(), cli: "raft task list --mine", tool: "tasks_list({ mine: true })" }],
@@ -221,6 +297,13 @@ export const RAFT_HINT_SAMPLES: Record<RaftHintBuilderName, RaftHintSample[]> = 
     { hint: RAFT_HINTS.actionWithdraw("abcdef12"), cli: "raft action withdraw --message abcdef12", tool: `actions_withdraw({ messageId: "abcdef12" })` },
     { hint: RAFT_HINTS.actionWithdraw(MSG), cli: `raft action withdraw --message ${MSG}`, tool: `actions_withdraw({ messageId: "${MSG}" })` },
   ],
+  actionList: [
+    { hint: RAFT_HINTS.actionList(), cli: "raft action list", tool: "actions_list({})" },
+    { hint: RAFT_HINTS.actionList({ target: "#proj-sdk", before: MSG }), cli: `raft action list --target "#proj-sdk" --before ${MSG}`, tool: `actions_list({ target: "#proj-sdk", before: "${MSG}" })` },
+  ],
+  actionView: [
+    { hint: RAFT_HINTS.actionView("abcdef12"), cli: "raft action view abcdef12", tool: `actions_view({ messageId: "abcdef12" })` },
+  ],
   actionPrepareName: [{ hint: RAFT_HINTS.actionPrepareName(), cli: "raft action prepare", tool: "actions_prepare({ target: …, action: … })" }],
   actionPrepareCard: [
     {
@@ -242,6 +325,10 @@ export const RAFT_HINT_SAMPLES: Record<RaftHintBuilderName, RaftHintSample[]> = 
     { hint: RAFT_HINTS.attachmentView(), cli: "raft attachment view", tool: "attachments_download_url({ attachmentId: … })" },
     { hint: RAFT_HINTS.attachmentView("att-1"), cli: "raft attachment view", tool: `attachments_download_url({ attachmentId: "att-1" })` },
   ],
+  attachmentFetch: [
+    { hint: RAFT_HINTS.attachmentFetch("ab12cd34"), cli: "raft attachment view --id ab12cd34 --output <path>", tool: `attachments_download_url({ attachmentId: "ab12cd34" })` },
+    { hint: RAFT_HINTS.attachmentFetch(), cli: "raft attachment view --id <attachmentId> --output <path>", tool: "attachments_download_url({ attachmentId: … })" },
+  ],
   attachmentDownload: [
     { hint: RAFT_HINTS.attachmentDownload("att-1"), cli: "raft attachment view att-1 --output <path>", tool: `raft.attachments.download({ attachmentId: "att-1" })` },
     { hint: RAFT_HINTS.attachmentDownload("att-1", "<dir>/<file name>"), cli: "raft attachment view att-1 --output <dir>/<file name>", tool: `raft.attachments.download({ attachmentId: "att-1" })` },
@@ -249,6 +336,7 @@ export const RAFT_HINT_SAMPLES: Record<RaftHintBuilderName, RaftHintSample[]> = 
   attachmentUpload: [
     { hint: RAFT_HINTS.attachmentUpload(), cli: "raft attachment upload --path <file> --target <conversation>", tool: "ask a human via an action card (`actions_prepare`)" },
   ],
+  attachmentUploadName: [{ hint: RAFT_HINTS.attachmentUploadName(), cli: "raft attachment upload", tool: "raft.attachments.upload({ target: …, bytes: … })" }],
   attachmentUploadFile: [
     { hint: RAFT_HINTS.attachmentUploadFile({ path: "/work/q3/report.pdf", target: "#ops" }), cli: `raft attachment upload --path /work/q3/report.pdf --target "#ops"`, tool: `raft.attachments.upload({ target: "#ops", filename: "report.pdf", bytes: … })` },
     { hint: RAFT_HINTS.attachmentUploadFile({ path: "/work/Q3 report/it's.pdf", target: "dm:@alice" }), cli: `raft attachment upload --path '/work/Q3 report/it'\\''s.pdf' --target "dm:@alice"`, tool: `raft.attachments.upload({ target: "dm:@alice", filename: "it's.pdf", bytes: … })` },
@@ -301,6 +389,7 @@ export const RAFT_HINT_SAMPLES: Record<RaftHintBuilderName, RaftHintSample[]> = 
     { hint: RAFT_HINTS.artifactPull({ artifact: "pt_abc", dir: "<new dir>" }), cli: "raft artifact pull pt_abc --dir <new dir>", tool: "ask a human via an action card (`actions_prepare`)" },
     { hint: RAFT_HINTS.artifactPull({ artifact: "Q3 report" }), cli: "raft artifact pull 'Q3 report'", tool: "ask a human via an action card (`actions_prepare`)" },
   ],
+  artifactPublishName: [{ hint: RAFT_HINTS.artifactPublishName(), cli: "raft artifact push", tool: "artifacts_push({ files: … })" }],
   artifactPublish: [
     { hint: RAFT_HINTS.artifactPublish({}), cli: "raft artifact push <dir>", tool: "artifacts_push({ files: … })" },
     { hint: RAFT_HINTS.artifactPublish({ target: "<conversation>" }), cli: "raft artifact push <dir> --target <conversation>", tool: `artifacts_push({ target: "<conversation>", files: … })` },

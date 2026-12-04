@@ -29,7 +29,13 @@ test(`anonymous ${contentType} delivery rejects drafts and future publications w
     assert.deepEqual(new Uint8Array(await published.arrayBuffer()), new Uint8Array(bytes));
     await db.update(announcements).set({ status: "expired", endsAt: new Date() }).where(eq(announcements.id, announcementId));
     assert.equal((await get()).status, 200);
-    assert.equal((await fetch(`${app.baseUrl}/api/announcements/images/${randomUUID()}`)).status, 404);
+    const unknown = await fetch(`${app.baseUrl}/api/announcements/images/${randomUUID()}`);
+    assert.equal(unknown.status, 404);
+    const notFoundBody = { error: "Announcement image not found", code: "announcement_image_not_found", errorCode: "announcement_image_not_found" };
+    assert.deepEqual(await unknown.json(), notFoundBody);
+    const malformedId = await fetch(`${app.baseUrl}/api/announcements/images/not-a-uuid`);
+    assert.equal(malformedId.status, 404);
+    assert.deepEqual(await malformedId.json(), notFoundBody, "a malformed id reads as an unknown one");
     storage.mockReturnValue(null); assert.equal((await get()).status, 503);
   } finally { storage.mockRestore(); }
 });

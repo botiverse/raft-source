@@ -67,3 +67,20 @@ test("drafts without images keep their steps beside one with images (no regressi
   await act(async () => { await result.current.redo(); });
   assert.deepEqual(calls, ["remove:d2", "create:plain:0"], "made again as it was, with no images");
 });
+
+test("#421: sending one draft drops only its undo/redo steps while keeping other drafts' steps", async () => {
+  const { result, calls } = setup();
+  const first = draft("d1", "first");
+  const second = draft("d2", "second");
+  act(() => result.current.created(first));
+  act(() => result.current.created(second));
+  act(() => result.current.edited(first, { ...first, body: [{ type: "text", text: "first edited" }] }));
+  assert.equal(result.current.canUndo, true);
+
+  // Sending `first` removes both its create and edit steps, leaving `second`'s create step intact.
+  act(() => result.current.sent(first.id));
+  assert.equal(result.current.canUndo, true);
+  await act(async () => { await result.current.undo(); });
+  assert.deepEqual(calls, ["remove:d2"], "undo acts on the remaining draft, never the sent one");
+  assert.equal(result.current.canUndo, false);
+});

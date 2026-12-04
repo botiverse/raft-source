@@ -137,7 +137,7 @@ test("list --json passes the server's mcpApps through, and adds none for an olde
 async function rejectsAsMcpApp(run: () => Promise<unknown>, command: string) {
   await assert.rejects(run, (error: unknown) => {
     assert.ok(error instanceof CliError);
-    assert.equal(String(error.code), "INTEGRATION_SERVICE_IS_MCP_APP");
+    assert.equal(error.code, undefined);
     assert.match(error.message, /"Team Notion" is an MCP App \(type: MCP\), not an Agent Login service/u);
     assert.match(error.message, new RegExp(`\`raft integration ${command}\` does not apply to it`, "u"));
     assert.match(error.message, /State: needs sign-in; next: run `raft integration login --service "[^"]+" --target <channel-or-thread>` to post a request card/u);
@@ -186,14 +186,32 @@ test("⭐ login on an MCP App: a posted request, a ready App and a missing --tar
   }
 });
 
-test("login on a disabled MCP App surfaces the server's message with its code", async () => {
+test("login on a disabled MCP App surfaces the server's message", async () => {
   const { io } = memoryIo();
   const message = "\"Paused Tracker\" is an MCP App ... It is switched off on this Server; a Server owner/admin can switch it on.";
   const ctx = context(io, () => ({ ok: false, status: 409, data: null, error: message, errorCode: "INTEGRATION_MCP_APP_DISABLED" }));
   await assert.rejects(async () => { await integrationLoginCommand.handler(ctx, { service: "Paused Tracker" }); }, (error: unknown) => {
     assert.ok(error instanceof CliError);
-    assert.equal(String(error.code), "INTEGRATION_MCP_APP_DISABLED");
+    assert.equal(error.code, undefined);
     assert.equal(error.message, message);
     return true;
   });
+});
+
+test("RFC 087 §8: list prints active account (canonical phrase), prints membersCanConnect only when not ready, and specializes next step", () => {
+  const output = formatIntegrationList(listData([
+    mcpApp({ id: "mcp-personal", name: "Personal Notion", state: "ready", grant: "granted", account: { kind: "personal", authorizedBy: "alice" }, membersCanConnect: true }),
+    mcpApp({ id: "mcp-shared", name: "Shared Linear", state: "ready", grant: "granted", account: { kind: "shared" }, membersCanConnect: false }),
+    mcpApp({ id: "mcp-need-member", name: "Open OAuth", state: "login_required", grant: "granted", account: null, membersCanConnect: true }),
+    mcpApp({ id: "mcp-need-admin", name: "Admin OAuth", state: "login_required", grant: "granted", account: null, membersCanConnect: false }),
+  ]));
+  const personalBlock = output.slice(output.indexOf("- Personal Notion"), output.indexOf("- Shared Linear"));
+  const sharedBlock = output.slice(output.indexOf("- Shared Linear"), output.indexOf("- Open OAuth"));
+  assert.match(personalBlock, /- Personal Notion\n {2}type: MCP\n {2}id: mcp-personal\n {2}grant: granted\n {2}state: ready\n {2}account: personal account of @alice\n {2}tools:/u);
+  assert.doesNotMatch(personalBlock, /members can connect:/u, "ready App omits members can connect");
+  assert.match(sharedBlock, /- Shared Linear\n {2}type: MCP\n {2}id: mcp-shared\n {2}grant: granted\n {2}state: ready\n {2}account: shared account\n {2}tools:/u);
+  assert.doesNotMatch(sharedBlock, /members can connect:/u, "ready App omits members can connect");
+  assert.match(output, /- Open OAuth[^]*?members can connect: yes[^]*?a Server owner\/admin can connect a shared account, or a member of this Server \(not a guest\) can connect their own/u);
+  assert.match(output, /- Admin OAuth[^]*?members can connect: no[^]*?a Server owner\/admin can connect a shared account \(calling any of its tools/u);
+  assert.doesNotMatch(output, /- Open OAuth[^]*?account:/u, "null account prints no account line");
 });

@@ -273,6 +273,7 @@ class ViewWaiter {
     if (answer.kind === "failure") return (await this.writeFailure(answer.reason, answer.tooLargeCause)) ? "delivered" : "viewer_gone";
     if (answer.kind === "refused") {
       this.state = "answering";
+      // refusal-ok: byte-identical to the View Context route's own 404 (contextViewNotFound, routes/agents.ts); they move to AGENT_NOT_FOUND_REFUSAL together
       this.res.status(404).json(AGENT_CONTEXT_VIEW_NOT_FOUND);
       this.finish("refused");
       return "delivered";

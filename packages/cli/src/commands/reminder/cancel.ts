@@ -75,7 +75,7 @@ export const reminderCancelCommand = defineCommand(
           // Not a reminder from before the move either (none matched, or the
           // Server refused it, e.g. one the import moved): the app's answer
           // says what to do. A seal or an unreachable Server is its own answer.
-          if (legacyError instanceof CliError && LEGACY_NOT_FOUND.includes(legacyError.code)) throw reminderAppFailure(error, { write: true });
+          if (legacyError instanceof CliError && LEGACY_NOT_FOUND.includes(legacyError.code ?? "")) throw reminderAppFailure(error, { write: true });
           throw legacyError;
         }
       }

@@ -43,7 +43,9 @@ import {
   ListRowGroup,
   ListRowTitle,
   TextLink,
+  helperText,
 } from "@botiverse/raft-ui";
+import type { HelperText } from "@botiverse/raft-ui";
 import { EllipsisVertical, KeyRound, Pencil, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import type { ChangeEvent, ReactNode } from "react";
@@ -83,7 +85,7 @@ import {
   secondFactorSettingsChanged,
   useSecondFactorSettings,
 } from "./TwoStepVerificationSection";
-import { useAnswer, useFailureCopy } from "./secondFactorAnswer";
+import { passkeyRenameFailure, useAnswer, useFailureCopy } from "./secondFactorAnswer";
 import type { FailureCopy } from "./secondFactorAnswer";
 import VerifyItsYouDialog from "./VerifyItsYouDialog";
 
@@ -123,6 +125,7 @@ function PasskeysCard({ passwordConfigured }: { passwordConfigured: boolean | nu
     }, (err: unknown) => {
       if (cancelled) return;
       // The server evaluates the flag for the person alone: its 404 is the final word.
+      // refusal-ok: the feature off is the route's 404 (no code).
       const off = secondFactorFailureOf(err).status === 404;
       setLoad((current) => (off ? { ...current, loaded: null } : { ...current, loadFailed: true }));
     });
@@ -140,15 +143,14 @@ function PasskeysCard({ passwordConfigured }: { passwordConfigured: boolean | nu
       await finishPasskeyRegistration(await createPasskey(options));
       secondFactorSettingsChanged();
     } catch (err) {
-      const code = secondFactorFailureOf(err).code;
+      // The browser's own answers (cancelled, already on this device) are ours to word; the server's refusals say themselves.
       if (isPasskeyCancel(err)) {
         setNotice({ intent: "info", message: formatMessage({ id: "settings.passkeys.addCancelled" }) });
-      } else if (isPasskeyAlreadyOnDevice(err) || code === "passkey_already_registered") {
+      } else if (isPasskeyAlreadyOnDevice(err)) {
         setNotice({ intent: "warning", message: formatMessage({ id: "settings.passkeys.alreadyExists" }) });
-      } else if (code === "passkeys_unavailable") {
-        setNotice({ intent: "warning", message: formatMessage({ id: "settings.passkeys.unavailable" }) });
       } else {
-        setNotice({ intent: "warning", message: formatMessage({ id: "settings.passkeys.addFailed" }) });
+        const failure = secondFactorFailureOf(err);
+        setNotice({ intent: "warning", message: failure.sentence ?? formatMessage({ id: failure.status === 503 ? "settings.passkeys.unavailable" : "settings.passkeys.addFailed" }) });
       }
     } finally {
       setAdding(false);
@@ -169,10 +171,9 @@ function PasskeysCard({ passwordConfigured }: { passwordConfigured: boolean | nu
         setDialog({ kind: passwordConfigured === false ? "noPassword" : "reauth" });
       } else if (failure.code === "step_up_required") {
         setDialog({ kind: "verifyAdd", methods: failure.methods });
-      } else if (failure.code === "passkeys_unavailable") {
-        setNotice({ intent: "warning", message: formatMessage({ id: "settings.passkeys.unavailable" }) });
       } else {
-        setNotice({ intent: "warning", message: formatMessage({ id: "common.confirm.somethingWentWrong" }) });
+        // refusal-ok: a 503 is passkeys unavailable here (passkeys_unavailable's sentence is a 5xx's, not shown).
+        setNotice({ intent: "warning", message: failure.sentence ?? formatMessage({ id: failure.status === 503 ? "settings.passkeys.unavailable" : "common.confirm.somethingWentWrong" }) });
       }
       return;
     }
@@ -274,7 +275,7 @@ function PasskeysCard({ passwordConfigured }: { passwordConfigured: boolean | nu
       {dialog?.kind === "noPassword" ? <NoPasswordDialog onClose={closeDialog} /> : null}
       {dialog?.kind === "verifyAdd" ? (
         <VerifyItsYouDialog
-          description={formatMessage({ id: "settings.passkeys.stepUpAdd" })}
+          description={helperText(formatMessage({ id: "settings.passkeys.stepUpAdd" }), { why: "consequence", about: "verification" })}
           methods={dialog.methods}
           onAnswer={answerAdd}
           onClose={closeDialog}
@@ -352,12 +353,12 @@ function PasskeyRow({ passkey, deleteDisabled, onRename, onDelete }: {
 /**
  * The password again, for a 403 `reauth_required` (design dlg-reauth-password):
  * adding a passkey here, signing out a device (Signed-in devices). `description`
- * says what it is for.
+ * says which action the password approves (consequence).
  */
 export function ReauthDialog({ onVerified, onClose, description, testId = "passkeys-reauth-dialog" }: {
   onVerified: () => Promise<void>;
   onClose: () => void;
-  description?: string;
+  description?: HelperText;
   testId?: string;
 }) {
   const { formatMessage } = useIntl();
@@ -398,7 +399,9 @@ export function ReauthDialog({ onVerified, onClose, description, testId = "passk
         </>
       )}
     >
-      <DialogDescription>{description ?? formatMessage({ id: "settings.passkeys.reauthDescription" })}</DialogDescription>
+      <DialogDescription>
+        {description ?? helperText(formatMessage({ id: "settings.passkeys.reauthDescription" }), { why: "consequence", about: "verification" })}
+      </DialogDescription>
       <AnswerField
         kind="password"
         label={formatMessage({ id: "settings.twoStep.passwordLabel" })}
@@ -411,10 +414,11 @@ export function ReauthDialog({ onVerified, onClose, description, testId = "passk
   );
 }
 
-/** A `reauth_required` for an account without a password: only a fresh sign-in proves it. */
+/** A `reauth_required` for an account without a password: only a fresh sign-in proves it.
+ *  `description` is how to get past it for the caller's action (recovery). */
 export function NoPasswordDialog({ onClose, description, testId = "passkeys-reauth-dialog" }: {
   onClose: () => void;
-  description?: string;
+  description?: HelperText;
   testId?: string;
 }) {
   const { formatMessage } = useIntl();
@@ -429,7 +433,9 @@ export function NoPasswordDialog({ onClose, description, testId = "passkeys-reau
       testId={testId}
       footer={<DoneButton onClose={onClose} />}
     >
-      <DialogDescription>{description ?? formatMessage({ id: "settings.passkeys.reauthNoPassword" })}</DialogDescription>
+      <DialogDescription>
+        {description ?? helperText(formatMessage({ id: "settings.passkeys.reauthNoPassword" }), { why: "recovery", about: "passkey" })}
+      </DialogDescription>
     </StepDialog>
   );
 }
@@ -466,10 +472,8 @@ function RenameDialog({ passkey, initialName, onChanged, onClose }: {
       onChanged();
     } catch (err) {
       setBusy(false);
-      const code = secondFactorFailureOf(err).code;
-      if (code === "invalid_request") setFailure({ field: formatMessage({ id: "settings.passkeys.nameInvalid" }) });
-      else if (code === "passkey_not_found") onChanged();
-      else setFailure({ banner: formatMessage({ id: "common.confirm.somethingWentWrong" }) });
+      if (secondFactorFailureOf(err).code === "passkey_not_found") onChanged();
+      else setFailure(passkeyRenameFailure(err, formatMessage));
     }
   }, [formatMessage, onChanged, passkey.id, trimmed]);
 
@@ -495,7 +499,7 @@ function RenameDialog({ passkey, initialName, onChanged, onClose }: {
     >
       <FormField
         label={formatMessage({ id: "settings.passkeys.nameLabel" })}
-        hint={formatMessage({ id: "settings.passkeys.nameHint" })}
+        hint={helperText(formatMessage({ id: "settings.passkeys.nameHint" }), { why: "audience", about: "passkey name" })}
         error={failure.field}
         htmlFor={id}
       >
@@ -525,10 +529,10 @@ function DeleteDialog({ passkey, onChanged, onClose }: {
       onChanged();
       return;
     }
-    setBanner(failure.code === "last_factor"
+    setBanner(failure.sentence ?? (failure.code === "last_factor"
       // Here the reason is plain text: the dialog is the delete step, not the place to turn it off.
       ? formatMessage({ id: "settings.passkeys.lastFactor" }, { turnOff: (chunks: string[]) => chunks.join("") })
-      : formatMessage({ id: "common.confirm.somethingWentWrong" }));
+      : formatMessage({ id: "common.confirm.somethingWentWrong" })));
   }, [formatMessage, onChanged]);
 
   const submit = useCallback(async () => {
@@ -567,7 +571,7 @@ function DeleteDialog({ passkey, onChanged, onClose }: {
   if (stepUpMethods) {
     return (
       <VerifyItsYouDialog
-        description={formatMessage({ id: "settings.passkeys.stepUpDelete" })}
+        description={helperText(formatMessage({ id: "settings.passkeys.stepUpDelete" }), { why: "consequence", about: "verification" })}
         methods={stepUpMethods}
         onAnswer={answerDelete}
         onClose={onClose}

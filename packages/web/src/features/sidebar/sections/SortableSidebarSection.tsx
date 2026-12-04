@@ -10,11 +10,14 @@ export function SortableSidebarSection({
   id,
   testId,
   order,
+  groupLabel,
   children,
 }: {
   id: string;
   testId: string;
   order: number;
+  /** Multi-select mode: the section is a named group of checkboxes (its rows). */
+  groupLabel?: string;
   children: ReactNode;
 }) {
   const { attributes, listeners, setActivatorNodeRef, setNodeRef, transform, transition, isDragging } = useSortable({ id });
@@ -32,7 +35,7 @@ export function SortableSidebarSection({
 
   return (
     <SidebarSectionDragHandleContext.Provider value={dragHandle}>
-      <div ref={setNodeRef} style={style} data-testid={testId}>
+      <div ref={setNodeRef} style={style} data-testid={testId} role={groupLabel ? "group" : undefined} aria-label={groupLabel}>
         {children}
       </div>
     </SidebarSectionDragHandleContext.Provider>

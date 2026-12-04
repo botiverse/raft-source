@@ -20,7 +20,7 @@ import { addTraceEvent } from "../tracing/semanticTrace";
 import { hasAppSumoBillingReservation } from "./appSumoLicenseService";
 import { projectPaidSourceServerPlan } from "./appSumoLifecycleService";
 import { CheckoutOutcomeUnknownError, canBuyPrepaid, markCheckoutAmbiguous, markCheckoutKnown, reserveStripeCheckout } from "./billingCheckoutCustody";
-import { getServerBillingUsage } from "./planService";
+import { getServerBillingEntitlement, getServerBillingUsage } from "./planService";
 import { PREPAID_PRO_PRICE_LOOKUP_KEYS, PREPAID_PRO_PRICING_CONTRACT, isPrepaidCheckoutSession } from "./prepaidProContracts";
 import { parsePrepaidSeatsCheckoutTerms, prepaidSeatsAmountMatches } from "./prepaidProSeatsPricing";
 import { getActivePrepaidGrant, getPrepaidPaidThrough, prepaidPeriodWindow } from "./prepaidProService";
@@ -90,7 +90,8 @@ async function seatsFitPaidTime(tx: DatabaseExecutor, serverId: string, endsAt: 
 }
 
 async function minimumSeatQuantity(serverId: string): Promise<number> {
-  const usage = await getServerBillingUsage(getDb(), serverId);
+  const { pricing } = await getServerBillingEntitlement(getDb(), serverId);
+  const usage = await getServerBillingUsage(getDb(), serverId, pricing);
   return Math.max(1, Math.ceil(usage.universalSeats));
 }
 
@@ -200,7 +201,7 @@ export async function createPrepaidCheckout(stripe: Stripe, serverId: string, us
   const { months, seatQuantity } = request;
   const minimum = await minimumSeatQuantity(serverId);
   if (seatQuantity < minimum) {
-    throw new PrepaidRequestError(400, "seat_quantity_below_usage", `seatQuantity must be at least ${minimum} to cover current server usage`);
+    throw new PrepaidRequestError(400, "seat_quantity_below_usage", `This server uses ${minimum} ${minimum === 1 ? "seat" : "seats"} now, so choose at least ${minimum}.`);
   }
   const prices = await getPrepaidPrices(stripe);
   const price = prices?.get(months);

@@ -3,7 +3,7 @@ import { useIntl } from "react-intl";
 import { Info } from "lucide-react";
 import { EXTERNAL_LINK_SCHEMES } from "@botiverse/raft-shared";
 import type { DesktopWebPreviewBlocked } from "@botiverse/raft-shared";
-import { Banner, BannerAction, BannerClose, BannerDescription, Button } from "@botiverse/raft-ui";
+import { Banner, BannerAction, BannerClose, BannerDescription, Button, helperText } from "@botiverse/raft-ui";
 
 import { mediaMessageId } from "./browserSitePermissions";
 import { useBrowserTabsStore } from "./browserTabsStore";
@@ -27,10 +27,12 @@ function schemeOf(url: string): string {
  *   browser, for the page the tab shows (it works there);
  * - another application's link: Open link, where Raft hands that scheme out
  *   at all (the shared allowlist); else the words alone;
- * - a download (the built-in browser saves no file: the shell handed its
- *   address to the system browser): says so, with the file's name, and Open
- *   in browser opens the address again (a download the browser did not
- *   start, or that needs this tab's sign-in, which the system browser lacks);
+ * - a download the shell did not save (it saves a tab's downloads into the
+ *   Downloads folder, #proj-desktop:#58, but not one from a page nobody sees;
+ *   one refused as too soon is said in a toast on the window's page instead,
+ *   DesktopDownloadToasts): says so, with the file's name, and Open in browser opens
+ *   its address (for a file the page made itself, the page) in the system
+ *   browser, which may need this tab's sign-in;
  * - the microphone or the camera the person allowed the site, refused Raft
  *   by the system (`media-system`, macOS): where to turn it on;
  * - no page at all (`storage`: the shell could not clear the site data the
@@ -47,7 +49,8 @@ export function BrowserBlockedNotice({ conversationId, tab, blocked }: { convers
   const dismissBlocked = useBrowserTabsStore((s) => s.dismissBlocked);
   const dismiss = useCallback(() => dismissBlocked(conversationId, tab.id), [conversationId, dismissBlocked, tab.id]);
   const scheme = schemeOf(blocked.url);
-  const pageUrl = tab.url;
+  // Prefer the tab's page address, falling back to askedUrl when a first-load redirect was refused before commit.
+  const pageUrl = tab.url ?? tab.askedUrl;
   const address = blocked.reason === "raft" || blocked.reason === "scheme" ? blockedAddressParts(blocked.url) : null;
   const openBlocked = useCallback(() => {
     openWebPreviewInNewTab(blocked.url);
@@ -81,14 +84,20 @@ export function BrowserBlockedNotice({ conversationId, tab, blocked }: { convers
     <div className="shrink-0 border-b border-line-seam bg-layer-canvas px-(--column-margin) py-2">
       <Banner status="info" size="sm" role="status" data-testid="web-preview-blocked" data-reason={blocked.reason}>
         <Info aria-hidden />
+        {/* What was blocked and the way past it (the button, or what to turn on): recovery. */}
         <BannerDescription>
-          <span data-testid="web-preview-blocked-text">{words}</span>
-          {address ? (
-            <span className="block break-all" title={address.full} data-testid="web-preview-blocked-address">
-              <span className="font-bold text-foreground">{address.lead}</span>
-              <span className="text-foreground-muted">{address.rest}</span>
-            </span>
-          ) : null}
+          {helperText(
+            <>
+              <span data-testid="web-preview-blocked-text">{words}</span>
+              {address ? (
+                <span className="block break-all" title={address.full} data-testid="web-preview-blocked-address">
+                  <span className="font-bold text-foreground">{address.lead}</span>
+                  <span className="text-foreground-muted">{address.rest}</span>
+                </span>
+              ) : null}
+            </>,
+            { why: "recovery", about: "built-in browser" },
+          )}
         </BannerDescription>
         {action ? (
           <BannerAction>

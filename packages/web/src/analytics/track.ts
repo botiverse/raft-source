@@ -17,10 +17,12 @@
 // not yet stored.
 
 import type { ProductEventName, ProductEventProperties } from "@botiverse/raft-shared";
+import { isHostShell } from "../embed";
 import { RUNTIME_API_BASE } from "../runtimeEndpoints";
 import { isInstalledWebApp } from "../utils/clientPlatformHint";
 import { isElectronDesktopShell } from "../utils/desktopShell";
 import { getDesktopBridge } from "../utils/desktopBridge";
+import { detectPhoneDevice } from "../utils/mobileDownloadUrl";
 import { WEB_APP_VERSION } from "../utils/webAppVersion";
 import { isPrivacyModeOn, isPrivacyModeUnknown, subscribePrivacyMode } from "../store/privacyMode";
 
@@ -32,6 +34,8 @@ const TOKEN_KEY = "slock_access_token";
 
 interface QueuedEvent {
   serverId: string;
+  /** Optional native host source (`ios` | `android`) for APP_CLIENTS events emitted from an in-app WebView. */
+  source?: "ios" | "android";
   /** Wants to know whether the server queued it for the store (TrackEventOptions.onDelivery): sent in a batch of its own. */
   onDelivery?: (delivered: boolean) => void;
   body: {
@@ -68,6 +72,18 @@ export function getProductEventServerId(): string | undefined {
   return serverIdGetter();
 }
 
+/**
+ * Native platform source (`ios` | `android`) when this web view is embedded inside
+ * the Raft mobile App shell (`shell=host`), or `undefined` in regular browsers / desktop.
+ */
+export function hostMobileEventSource(): "ios" | "android" | undefined {
+  if (!isHostShell() || typeof navigator === "undefined") return undefined;
+  const device = detectPhoneDevice(navigator);
+  if (device === "iphone" || device === "ipad") return "ios";
+  if (device === "android") return "android";
+  return undefined;
+}
+
 export interface TrackEventOptions {
   /**
    * Pins the event to the server a flow started in, for flows that finish
@@ -75,6 +91,12 @@ export interface TrackEventOptions {
    * goes to the current server.
    */
   serverId?: string;
+  /**
+   * Native app source (`ios` | `android`) when an `APP_CLIENTS` event is sent
+   * from an embedded mobile-App WebView so ingest records `platform` as `ios`
+   * or `android` instead of `mobile_web` (#proj-mobile:#377).
+   */
+  source?: "ios" | "android";
   /** The event's own uuid (one the caller may send again: ingest drops a repeat). Random by default. */
   uuid?: string;
   /**
@@ -105,6 +127,7 @@ export function trackEvent<E extends ProductEventName>(
   }
   queue.push({
     serverId,
+    ...(options.source ? { source: options.source } : {}),
     ...(options.onDelivery ? { onDelivery: options.onDelivery } : {}),
     body: {
       uuid: options.uuid ?? crypto.randomUUID(),
@@ -161,7 +184,10 @@ function webDisplayMode(): "standalone" | "browser" {
   return isInstalledWebApp() ? "standalone" : "browser";
 }
 
-function clientEnvelope(): Record<string, string> {
+function clientEnvelope(sourceOverride?: "ios" | "android"): Record<string, string> {
+  if (sourceOverride) {
+    return { source: sourceOverride, web_version: WEB_APP_VERSION };
+  }
   if (isElectronDesktopShell()) {
     askDesktopAppVersion();
     return { source: "desktop", ...(desktopAppVersion ? { app_version: desktopAppVersion } : {}), web_version: WEB_APP_VERSION };
@@ -209,15 +235,26 @@ export async function flushProductEvents(options: { onPageHide?: boolean; allowC
   try {
     const pending = queue;
     queue = [];
-    const envelope = clientEnvelope();
-    const byServer = new Map<string, { events: QueuedEvent["body"][]; tracked: QueuedEvent[] }>();
+    const byServer = new Map<string, { batches: Map<string, { source?: "ios" | "android"; events: QueuedEvent["body"][] }>; tracked: QueuedEvent[] }>();
     for (const entry of pending) {
-      const group = byServer.get(entry.serverId) ?? { events: [], tracked: [] };
-      if (entry.onDelivery) group.tracked.push(entry);
-      else group.events.push(entry.body);
-      byServer.set(entry.serverId, group);
+      let group = byServer.get(entry.serverId);
+      if (!group) {
+        group = { batches: new Map(), tracked: [] };
+        byServer.set(entry.serverId, group);
+      }
+      if (entry.onDelivery) {
+        group.tracked.push(entry);
+      } else {
+        const key = entry.source ?? "";
+        let bucket = group.batches.get(key);
+        if (!bucket) {
+          bucket = { ...(entry.source ? { source: entry.source } : {}), events: [] };
+          group.batches.set(key, bucket);
+        }
+        bucket.events.push(entry.body);
+      }
     }
-    for (const [serverId, { events, tracked }] of byServer) {
+    for (const [serverId, { batches, tracked }] of byServer) {
       let allowed = allowedByServer.get(serverId);
       if (allowed === undefined && (!options.onPageHide || options.allowConsentLookup)) {
         allowed = askAllowed(serverId, token, options.onPageHide === true);
@@ -237,7 +274,7 @@ export async function flushProductEvents(options: { onPageHide?: boolean; allowC
             method: "POST",
             headers: headers(token, serverId),
             keepalive: options.onPageHide === true,
-            body: JSON.stringify({ ...envelope, events: [entry.body] }),
+            body: JSON.stringify({ ...clientEnvelope(entry.source), events: [entry.body] }),
           });
           const answer = response.ok ? (await response.json().catch(() => null)) as { accepted?: unknown; duplicates?: unknown } | null : null;
           // Taken now, or taken before (a repeat of the same uuid).
@@ -248,16 +285,19 @@ export async function flushProductEvents(options: { onPageHide?: boolean; allowC
         }
         entry.onDelivery?.(delivered);
       }
-      for (let start = 0; start < events.length; start += MAX_BATCH_EVENTS) {
-        await getFetch()(`${RUNTIME_API_BASE}/product-events/batch`, {
-          method: "POST",
-          headers: headers(token, serverId),
-          keepalive: options.onPageHide === true,
-          body: JSON.stringify({
-            ...envelope,
-            events: events.slice(start, start + MAX_BATCH_EVENTS),
-          }),
-        }).catch(() => undefined);
+      for (const { source, events } of batches.values()) {
+        const batchEnvelope = clientEnvelope(source);
+        for (let start = 0; start < events.length; start += MAX_BATCH_EVENTS) {
+          await getFetch()(`${RUNTIME_API_BASE}/product-events/batch`, {
+            method: "POST",
+            headers: headers(token, serverId),
+            keepalive: options.onPageHide === true,
+            body: JSON.stringify({
+              ...batchEnvelope,
+              events: events.slice(start, start + MAX_BATCH_EVENTS),
+            }),
+          }).catch(() => undefined);
+        }
       }
     }
   } catch {

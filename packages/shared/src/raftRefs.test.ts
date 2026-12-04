@@ -5,6 +5,7 @@ import {
   createRaftDmTaskRefRegex,
   formatRaftChannelTaskRef,
   formatRaftDmTaskRef,
+  formatRaftLoungeTaskRef,
   RAFT_TASK_REF_SEPARATOR,
   createRaftDmThreadRefRegex,
   createRaftUserRefRegex,
@@ -600,4 +601,50 @@ test("extractRaftRefTargets claims #channel:#7 before #channel and bare #N", () 
     );
     assert.equal(projTask, undefined, text);
   }
+});
+
+// Agent Lounge address family (`lounge:@agent`, like `dm:@peer`).
+const _okLounge: RaftTargetString = "lounge:@ops";
+const _okLoungeThread: RaftTargetString = "lounge:@ops:abcd1234";
+const _okLoungeTask: RaftTargetString = formatRaftLoungeTaskRef("ops", 7);
+const _okLoungeMessage: RaftTargetString = "lounge:@ops:abcd1234 msg=0123abcd";
+void _okLounge;
+void _okLoungeThread;
+void _okLoungeTask;
+void _okLoungeMessage;
+
+test("lounge refs: parse and format round-trip every form", () => {
+  const cases: Array<[string, ReturnType<typeof parseRaftRefTarget>]> = [
+    ["lounge:@ops", { kind: "lounge", agentName: "ops" }],
+    ["lounge:@运维", { kind: "lounge", agentName: "运维" }],
+    ["lounge:@ops:abcd1234", { kind: "lounge-thread", agentName: "ops", threadShortId: "abcd1234" }],
+    ["lounge:@ops:abc123", { kind: "lounge-thread", agentName: "ops", threadShortId: "abc123" }],
+    [`lounge:@ops${RAFT_TASK_REF_SEPARATOR}7`, { kind: "task", loungeAgentName: "ops", taskNumber: 7 }],
+    ["lounge:@ops msg=0123abcd-ef", { kind: "lounge-message", agentName: "ops", messageId: "0123abcd-ef", threadParentShortId: null }],
+    ["lounge:@ops:abcd1234 msg=0123abcd", { kind: "lounge-message", agentName: "ops", messageId: "0123abcd", threadParentShortId: "abcd1234" }],
+  ];
+  for (const [raw, parsed] of cases) {
+    assert.deepEqual(parseRaftRefTarget(raw), parsed, raw);
+    assert.equal(formatRaftRefTarget(parsed!), raw, raw);
+  }
+  assert.equal(formatRaftLoungeTaskRef("ops", 7), `lounge:@ops${RAFT_TASK_REF_SEPARATOR}7`);
+  assert.equal(taskRefConversationTarget(formatRaftLoungeTaskRef("ops", 7)), "lounge:@ops");
+  // Not lounge refs: no `@`, a dotted or kinded name, a non-hex suffix, a second separator.
+  for (const bad of ["lounge:ops", "lounge:@", "lounge:@ops.x", "lounge:@ops~agent", "lounge:@ops:xyz", "lounge:@ops:#0", "lounge:@ops:#7:#8"]) {
+    assert.equal(parseRaftRefTarget(bad), null, bad);
+  }
+});
+
+test("lounge refs are detected in text: task, thread and the lounge itself", () => {
+  const L = formatRaftLoungeTaskRef;
+  const source = `ask in lounge:@ops, see lounge:@ops:abcd1234 and ${L("ops", 3)}; not lounge:@ops.x or \`lounge:@code\``;
+  const refs = extractRaftRefTargets(source, { dedupe: false });
+  assert.deepEqual(
+    refs.map((ref) => ({ target: formatRaftRefTarget(ref.target), slice: source.slice(ref.start, ref.end) })),
+    [
+      { target: "lounge:@ops", slice: "lounge:@ops" },
+      { target: "lounge:@ops:abcd1234", slice: "lounge:@ops:abcd1234" },
+      { target: L("ops", 3), slice: L("ops", 3) },
+    ],
+  );
 });

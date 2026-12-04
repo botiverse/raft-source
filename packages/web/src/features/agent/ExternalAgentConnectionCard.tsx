@@ -44,10 +44,11 @@ function StatusLine({ agent, status, expanded, onToggle }: {
   const lastSeen = formatRelativeTime(lastSeenAt, intl.locale);
   let titleTooltip: string | null = null;
   let title: string;
-  let hint: string;
+  // Online with no activity yet says nothing more: the title already says it.
+  let hint: string | null;
   if (state === "online") {
     title = formatMessage({ id: "agent.externalCard.online" });
-    hint = lastActive ? formatMessage({ id: "agent.externalCard.onlineActive" }, { time: lastActive }) : formatMessage({ id: "agent.externalCard.onlineHint" });
+    hint = lastActive ? formatMessage({ id: "agent.externalCard.onlineActive" }, { time: lastActive }) : null;
   } else if (state === "offline") {
     title = lastSeen ? formatMessage({ id: "agent.externalCard.offlineLastSeen" }, { time: lastSeen }) : formatMessage({ id: "agent.externalCard.offline" });
     titleTooltip = lastSeenAt ? intl.formatDate(lastSeenAt, { dateStyle: "medium", timeStyle: "short" }) : null;
@@ -74,7 +75,7 @@ function StatusLine({ agent, status, expanded, onToggle }: {
         ) : (
           <p className="text-body font-semibold text-foreground" data-testid="external-agent-status-title">{title}</p>
         )}
-        <p className="text-callout text-foreground-muted">{hint}</p>
+        {hint ? <p className="text-callout text-foreground-muted">{hint}</p> : null}
       </div>
       {connected ? (
         <Button size="md" variant="ghost" type="button" className="shrink-0" onClick={onToggle} aria-expanded={expanded} data-testid="external-agent-how-it-connects">

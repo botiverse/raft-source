@@ -4,12 +4,12 @@
 // selectable sent the person on with Kimi Code signed out, and Cindy exited a
 // second after every start. Screen B now reads the Computer's sign-in state:
 // a signed-out runtime says so on its row, and with every usable runtime signed
-// out the step leads with Sign In for the recommended one. And a Computer that
-// is online but never lists its runtimes gets a hint and a way on.
+// out the step leads with Sign In for the recommended one. (A Computer that is
+// online but lists no runtimes: tests/runtimesNotReportedHint.behavior.test.tsx.)
 import assert from "node:assert/strict";
 import type { ReactElement } from "react";
 import "./helpers/domSetup";
-import { act, cleanup, fireEvent, render as rtlRender, screen } from "@testing-library/react";
+import { act, cleanup, render as rtlRender, screen } from "@testing-library/react";
 import { getSetupRuntimeOptions } from "@botiverse/raft-shared";
 import type { RuntimeSelectionOption } from "@botiverse/raft-shared";
 import ServerSetupComputerRuntimeStep from "../src/components/onboarding/ServerSetupComputerRuntimeStep";
@@ -65,14 +65,12 @@ function renderStep({
   authView,
   canReset = false,
   onStartOver,
-  onRetryRuntimes,
 }: {
   runtimeIds: string[];
   runtimeStatus: ServerSetupRuntimeStatus;
   authView?: RuntimeAuthView;
   canReset?: boolean;
   onStartOver?: () => void;
-  onRetryRuntimes?: () => void;
 }) {
   return render(
     <ServerSetupComputerRuntimeStep
@@ -85,7 +83,6 @@ function renderStep({
       setupCommand="raft-computer setup /launch"
       canReset={canReset}
       onStartOver={onStartOver}
-      onRetryRuntimes={onRetryRuntimes}
       onNext={noop}
     />,
   );
@@ -146,65 +143,4 @@ test("a Computer that cannot report sign-in (unknown) keeps the step as it was",
   renderStep({ runtimeIds: ["kimi-sdk"], runtimeStatus: "ready_other", authView: view({}) });
   await act(async () => {});
   assert.ok(screen.queryByText("Sign in to a runtime") === null);
-});
-
-test("online but the runtimes never arrive: after a while a hint, Check Again, and Start Over while online", async () => {
-  vi.useFakeTimers();
-  let checks = 0;
-  let startOvers = 0;
-  renderStep({
-    runtimeIds: [],
-    runtimeStatus: "checking",
-    canReset: true,
-    onStartOver: () => { startOvers += 1; },
-    onRetryRuntimes: () => { checks += 1; },
-  });
-  await act(async () => { vi.advanceTimersByTime(14_000); });
-  assert.ok(screen.queryByTestId("onboarding-runtimes-not-reported") === null, "the normal gap says nothing");
-
-  await act(async () => { vi.advanceTimersByTime(1_000); });
-  const hint = screen.getByTestId("onboarding-runtimes-not-reported");
-  assert.equal(hint.textContent?.includes("Mei's PC is online but hasn't listed its runtimes yet."), true);
-
-  fireEvent.click(screen.getByTestId("onboarding-runtimes-start-over"));
-  assert.equal(startOvers, 1);
-  fireEvent.click(screen.getByTestId("onboarding-runtimes-check-again"));
-  assert.equal(checks, 1);
-  // Check Again starts a fresh wait: the hint goes until that one runs out too.
-  assert.ok(screen.queryByTestId("onboarding-runtimes-not-reported") === null);
-  await act(async () => { vi.advanceTimersByTime(15_000); });
-  assert.ok(screen.getByTestId("onboarding-runtimes-not-reported"));
-});
-
-test("no hint once the server has an answer", async () => {
-  vi.useFakeTimers();
-  renderStep({ runtimeIds: ["claude"], runtimeStatus: "ready_recommended" });
-  await act(async () => { vi.advanceTimersByTime(30_000); });
-  assert.ok(screen.queryByTestId("onboarding-runtimes-not-reported") === null);
-});
-
-test("a new wait starts its own 15 s: offline, then online again, shows no hint at once", async () => {
-  vi.useFakeTimers();
-  const step = (status: "online" | "offline") => (
-    <ServerSetupComputerRuntimeStep
-      computer={{ id: "computer-1", name: "Mei's PC", status, runtimeIds: [], isComputer: true }}
-      runtimeStatus="checking"
-      runtimeOptions={setupRuntimeOptions([])}
-      serverSlug="launch"
-      setupCommand="raft-computer setup /launch"
-      onRetryRuntimes={noop}
-      onNext={noop}
-    />
-  );
-  const { rerender } = render(step("online"));
-  await act(async () => { vi.advanceTimersByTime(15_000); });
-  assert.ok(screen.queryByTestId("onboarding-runtimes-not-reported") !== null);
-
-  rerender(step("offline"));
-  await act(async () => {});
-  rerender(step("online"));
-  await act(async () => {});
-  assert.ok(screen.queryByTestId("onboarding-runtimes-not-reported") === null, "the earlier timeout does not carry over");
-  await act(async () => { vi.advanceTimersByTime(15_000); });
-  assert.ok(screen.queryByTestId("onboarding-runtimes-not-reported") !== null);
 });

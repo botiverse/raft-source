@@ -25,7 +25,7 @@ import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from "
 import { useIntl } from "react-intl";
 import type { FormEvent, ReactNode } from "react";
 import { Button, MessageActionCardActions } from "@botiverse/raft-ui";
-import { checkActionCardFormValues } from "@botiverse/raft-shared";
+import { checkActionCardFormValues } from "@botiverse/raft-shared/src/actionCardSpec";
 import type { ActionCardFormIssue, ActionCardFormSubmission, ActionCardFormValue } from "@botiverse/raft-shared";
 import { removeActionCardFormDraft } from "../../store/actionCardFormDrafts";
 import Banner from "../ui/Banner";

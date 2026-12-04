@@ -14,11 +14,13 @@ import { useSearchHitMarkStore } from "../../store/searchHitMarkStore";
 import type { SearchHitAnchor } from "../../store/searchHitMarkStore";
 import { useThreadStore } from "../../store/threadStore";
 import { directTaskConversationChannelId } from "../../utils/taskConversation";
+import { noteMessageOpenIntent } from "../../utils/messageNotFoundTrace";
 import type { AppSearchHit } from "./AppSearchGroupSection";
 import type { SearchEntityResult as SearchEntityRecord } from "./searchEntities";
 import { fullPageSearchHopState, SEARCH_PRESENTATION_PAGE, SEARCH_PRESENTATION_PARAM } from "./searchOverlayLocation";
 import type { MessageSearchResult } from "./searchResultTypes";
 import type { SearchScopeTarget } from "./searchScope";
+import { handOffFocusToComposer } from "./searchComposerHandoff";
 import { lastOpenedResultKeys } from "./searchSnapshot";
 
 export interface SearchChannelContextMenuState {
@@ -196,6 +198,8 @@ export function useSearchResultActions({
     if (!slug) return;
     rememberMessageResultsSearchQuery();
     syncSelectedKey(`message:${result.id}`);
+    // The hit's message, asked for by the person (#555), as the routed open's `via: "search"` notes it.
+    noteMessageOpenIntent(result.id, "search");
     // Thread hit: open the thread directly in col 3 per stdrc msg=54304d0e —
     // NOT a parent-channel + col-4-thread-overlay split. Slot.id is the
     // thread channel itself; messageId is the reply to scroll/highlight.
@@ -324,6 +328,7 @@ export function useSearchResultActions({
     if (result.channelType === "thread") {
       if (result.parentChannelId && result.parentMessageId) {
         markOpenedSearchHit(result, [{ param: "thread", value: `${result.parentChannelId}:${result.parentMessageId}` }]);
+        handOffFocusToComposer(result.channelId);
         // Route-level opening has one transition owner. The canonical URL
         // hydrates threadStore through the existing URL→store projection;
         // pre-opening the store here would add an intermediate history entry.
@@ -332,7 +337,7 @@ export function useSearchResultActions({
           result.parentMessageId,
           result.id,
           result.parentChannelType === "dm" ? "dm" : "channel",
-          result.parentChannelType === "dm" ? undefined : { sidebarFocus: "center" },
+          result.parentChannelType === "dm" ? { via: "search" } : { sidebarFocus: "center", via: "search" },
         );
       } else {
         void openResult(result);
@@ -341,12 +346,13 @@ export function useSearchResultActions({
     }
     closeThread();
     markOpenedSearchHit(result, [{ route: result.channelType === "dm" ? "dm" : "channel", id: result.channelId }]);
+    handOffFocusToComposer(result.channelId);
     if (result.channelType === "dm") {
-      nav.toDmMessage(result.channelId, result.id);
+      nav.toDmMessage(result.channelId, result.id, { via: "search" });
       rememberOpenedChannel(result.channelId, "dm");
       return;
     }
-    nav.toMessage(result.channelId, result.id, { sidebarFocus: "center" });
+    nav.toMessage(result.channelId, result.id, { sidebarFocus: "center", via: "search" });
     rememberOpenedChannel(result.channelId, "channel");
   }, [closeSearchContent, closeThread, markOpenedSearchHit, nav, openResult, openTaskConversationHit, rememberMessageResultsSearchQuery, rememberOpenedChannel, slug, syncSelectedKey]);
 
@@ -357,6 +363,7 @@ export function useSearchResultActions({
     closeSearchContent();
     closeThread();
     if (result.type === "channel" && result.channelId) {
+      handOffFocusToComposer(result.channelId);
       nav.toChannel(result.channelId, { sidebarFocus: "center" });
       rememberSearchEntityOpen(result.key);
       return;
@@ -370,6 +377,7 @@ export function useSearchResultActions({
         const dmChannel = result.channelId
           ? { id: result.channelId }
           : await openDM(result.agentId);
+        handOffFocusToComposer(dmChannel.id);
         nav.toDm(dmChannel.id);
         rememberSearchEntityOpen(result.key);
         return;
@@ -378,6 +386,7 @@ export function useSearchResultActions({
         const dmChannel = result.channelId
           ? { id: result.channelId }
           : await openUserDM(result.userId);
+        handOffFocusToComposer(dmChannel.id);
         nav.toDm(dmChannel.id);
         rememberSearchEntityOpen(result.key);
       }

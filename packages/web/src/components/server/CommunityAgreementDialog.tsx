@@ -4,6 +4,7 @@ import { useIntl } from "react-intl";
 import Banner from "../ui/Banner";
 import AgreementBody from "./AgreementBody";
 import { DialogActions, DialogCommit, NarrowDialogContent, useNarrowPresentation } from "../ui/NarrowDialog";
+import { agreementRefusalCodeOf } from "../../utils/agreementRefusal";
 
 export interface CommunityAgreement {
   id: string;
@@ -33,9 +34,8 @@ export default function CommunityAgreementDialog({
     try {
       await onAgree(agreement.id);
     } catch (err: any) {
-      const response = err?.response?.data;
       setError(
-        response?.error === "agreement_changed"
+        agreementRefusalCodeOf(err?.response?.data) === "agreement_changed"
           ? formatMessage({ id: "server.communityAgreement.updated" })
           : formatMessage({ id: "server.communityAgreement.failedToJoin" }),
       );

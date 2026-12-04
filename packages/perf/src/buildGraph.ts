@@ -23,6 +23,8 @@ export interface GraphChunk {
   isDynamicEntry: boolean;
   /** Bytes of the emitted file (after minification). */
   bytes: number;
+  /** SHA-256 hex digest of the emitted chunk bytes (present in graphs written by raft-perf >= 0.30.0). */
+  sha256?: string;
   /** Output files this one imports statically / dynamically. */
   imports: string[];
   dynamicImports: string[];

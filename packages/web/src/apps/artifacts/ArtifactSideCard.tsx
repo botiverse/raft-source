@@ -1,58 +1,25 @@
 import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ArtifactIcon } from "@botiverse/ricons";
-import type { ComponentProps, ReactNode } from "react";
+import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
 
-import { importHandledLocally, lazyDeferred } from "../../boot/appChunkLoading";
+import { lazyDeferred } from "../../boot/appChunkLoading";
+import { DisableFrameHost } from "../../components/layout/frameHost";
 import { useMediaQuery } from "../../hooks/effectPrimitives";
+import { ArtifactFrameHostContext } from "./artifactFrameHostContext";
+import type { ArtifactFrameHostSlotState } from "./artifactFrameHostContext";
 import { PHONE_QUERY, usePhoneHistoryEntry } from "./artifactPhoneHistory";
 import { registerArtifactHost, registerArtifactShell, useArtifactViewerStore } from "./artifactViewerStore";
 import type { RevealArtifactHost } from "./artifactViewerStore";
-import { ArtifactChunkBoundary, useRetryableLazy } from "./artifactLazyChunk";
-import { ArtifactSplashScope } from "./ArtifactLoadingSplash";
-import type { LazyChunkSlot } from "./artifactLazyChunk";
 import { rememberArtifactShownTitle } from "./artifactShownTitle";
-import { loadArtifactViewer } from "./artifactViewerChunk";
-import ArtifactViewerPlaceholder from "./ArtifactViewerPlaceholder";
 import { useWorkspaceArtifactsEnabled } from "./useWorkspaceArtifactsEnabled";
 
-// The viewer loads off the first screen (artifactViewerChunk.ts).
-const ArtifactViewer = lazyDeferred(() => importHandledLocally(() => import("./ArtifactViewer")));
-const viewerSlot: LazyChunkSlot<ArtifactViewerProps> = { current: ArtifactViewer };
+const BASE_SLOT_STATE: ArtifactFrameHostSlotState = { layer: "base", occluded: false };
+const COVER_SLOT_STATE: ArtifactFrameHostSlotState = { layer: "cover", occluded: false };
 
-type ArtifactViewerProps = ComponentProps<typeof ArtifactViewer>;
-
-/**
- * The viewer, with ArtifactViewerPlaceholder while its code downloads and,
- * when the download fails, the same card with Try again (not the app's
- * RootErrorBoundary). Exported for its tests.
- */
-export function DeferredArtifactViewer(props: ArtifactViewerProps) {
-  const { Chunk, attempt, retry } = useRetryableLazy(viewerSlot, loadArtifactViewer);
-  const placeholder = (onRetry?: () => void) => (
-    <ArtifactViewerPlaceholder
-      target={props.target}
-      covering={props.covering}
-      ownBack={props.ownBack}
-      expanded={props.expanded}
-      onToggleExpanded={props.onToggleExpanded}
-      onClose={props.onClose}
-      onRetry={onRetry}
-      inWindow={!!props.inWindow}
-    />
-  );
-  // One loading splash from the opening, across the placeholder and the viewer taking over (ArtifactLoadingSplash).
-  return (
-    <ArtifactSplashScope openingKey={`${props.target.id}@${props.target.version ?? "latest"}#${props.opening ?? ""}`} size="side">
-      <ArtifactChunkBoundary resetKey={attempt} failed={placeholder(retry)}>
-        <Suspense fallback={placeholder()}>
-          <Chunk {...props} />
-        </Suspense>
-      </ArtifactChunkBoundary>
-    </ArtifactSplashScope>
-  );
-}
+// The viewer host (including its placeholder and loading splash) loads off the first screen.
+const DeferredArtifactViewer = lazyDeferred(() => import("./ArtifactSideViewerHost").then((mod) => ({ default: mod.DeferredArtifactViewer })));
 
 /**
  * The card's width beside the messages while it is open (Noel, F41): an
@@ -184,22 +151,26 @@ function useArtifactCard(showing: boolean, ownBack: boolean, addressed = false):
       splitLabel,
       expanded,
       render: (place: ArtifactCardPlace) => (
-        <DeferredArtifactViewer
-          key={`${id}@${version ?? "latest"}`}
-          target={target}
-          source={source}
-          comments={comments}
-          opening={openedAt}
-          expanded={place.mode === "expanded"}
-          covering={place.mode === "overlay"}
-          ownBack={ownBack}
-          onToggleExpanded={place.canExpand ? toggleExpanded : undefined}
-          onShowVersion={showVersion}
-          onShownTitle={rememberTitle}
-          onClose={close}
-          // Covering its channel (a phone, a narrow panel, expanded), it would hide the message it opened.
-          onOpenedMessage={place.mode === "overlay" || place.mode === "expanded" ? close : undefined}
-        />
+        <ArtifactFrameHostContext.Provider value={place.mode === "overlay" || place.mode === "float" ? COVER_SLOT_STATE : BASE_SLOT_STATE}>
+          <Suspense fallback={null}>
+            <DeferredArtifactViewer
+              key={`${id}@${version ?? "latest"}`}
+              target={target}
+              source={source}
+              comments={comments}
+              opening={openedAt}
+              expanded={place.mode === "expanded"}
+              covering={place.mode === "overlay"}
+              ownBack={ownBack}
+              onToggleExpanded={place.canExpand ? toggleExpanded : undefined}
+              onShowVersion={showVersion}
+              onShownTitle={rememberTitle}
+              onClose={close}
+              // Covering its channel (a phone, a narrow panel, expanded), it would hide the message it opened.
+              onOpenedMessage={place.mode === "overlay" || place.mode === "expanded" ? close : undefined}
+            />
+          </Suspense>
+        </ArtifactFrameHostContext.Provider>
       ),
     };
   }, [close, comments, expanded, label, openedAt, ownBack, rememberTitle, showVersion, source, splitLabel, target, toggleExpanded]);
@@ -248,21 +219,25 @@ export function ArtifactCoverViewer() {
   const target = useMemo(() => (open ? { id: open.id, version: open.version } : null), [open]);
   if (!cover || !open || !target) return null;
   return createPortal(
-    <div className="absolute inset-0 z-cover flex bg-layer-canvas" data-testid="artifact-cover">
-      <DeferredArtifactViewer
-        key={`${target.id}@${target.version ?? "latest"}`}
-        target={target}
-        source={open.source}
-        comments={open.comments ?? null}
-        opening={openedAt}
-        expanded={false}
-        covering
-        ownBack
-        onShowVersion={showVersion}
-        onClose={close}
-        onOpenedMessage={close}
-      />
-    </div>,
+    <DisableFrameHost>
+      <div className="absolute inset-0 z-cover flex bg-layer-canvas" data-testid="artifact-cover">
+        <Suspense fallback={null}>
+          <DeferredArtifactViewer
+            key={`${target.id}@${target.version ?? "latest"}`}
+            target={target}
+            source={open.source}
+            comments={open.comments ?? null}
+            opening={openedAt}
+            expanded={false}
+            covering
+            ownBack
+            onShowVersion={showVersion}
+            onClose={close}
+            onOpenedMessage={close}
+          />
+        </Suspense>
+      </div>
+    </DisableFrameHost>,
     cover,
   );
 }

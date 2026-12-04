@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
 import { claudeRuntime, codexRuntime, defineRuntime, kimiRuntime, grokRuntime } from "@botiverse/oar";
 import { runtimeAccountUsageSnapshotSchema } from "@botiverse/raft-shared";
-import { createRuntimeAccountUsageCollector } from "./collector";
+import { createRuntimeAccountUsageCollector, readOarAccountUsage } from "./collector";
 import type { KimiCodeAuth } from "./kimiAuth";
 import type { KimiFreshness } from "./kimiTokenRefresh";
 
 import type { AvailableInstallation, InstallationSnapshot, Runtime } from "@botiverse/oar";
 
-import { readOarAccountUsage } from "./collector";
 import { loadOarRuntime } from "../oarLoader";
 
 const BASE = {
@@ -58,22 +57,42 @@ test("a usage read asks for the count of limit resets only, with no env", async 
   assert.equal(snapshot.accounts[0]?.limitResetsAvailable, 3);
 });
 
-test("Antigravity's usage is read without the SSH variables, so agy reads the sign-in its agents run on", async () => {
+test("Antigravity's usage is read without SSH variables and with AGY_CLI_DISABLE_AUTO_UPDATE=true", async () => {
+  const probeOptions: unknown[] = [];
   const given: unknown[] = [];
   const runtime = defineRuntime({
     id: "recording",
     session: (() => {
       throw new Error("session must not be started by an account-usage read");
     }) as unknown as Runtime["session"],
-    installation: async () => ({ kind: "available", via: "executable", command: "/usr/local/bin/agy", version: "1.5.7" }),
+    installation: async (options) => {
+      probeOptions.push(options);
+      return { kind: "available", via: "executable", command: "/usr/local/bin/agy", version: "1.5.7" };
+    },
     accountUsage: async (_installation: AvailableInstallation, options) => {
       given.push(options);
       return { kind: "reauth_required", reason: "not_authenticated" } as const;
     },
   });
   const snapshot = await readOarAccountUsage({ ...BASE, provider: "antigravity", deps: { runtime, timeoutMs: 1234 } });
-  assert.deepEqual(given, [{ env: { SSH_CLIENT: null, SSH_CONNECTION: null, SSH_TTY: null }, timeoutMs: 1234, limitResetDetails: false }]);
+  const expectedEnv = { SSH_CLIENT: null, SSH_CONNECTION: null, SSH_TTY: null, AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
+  assert.deepEqual(probeOptions, [{ env: expectedEnv }]);
+  assert.deepEqual(given, [{ env: expectedEnv, timeoutMs: 1234, limitResetDetails: false }]);
   assert.equal(snapshot.accounts[0]?.health, "reauth_required", "not signed in to agy");
+
+  // #oar-raft:#71 (OAR 0.137.0): explicit manual refreshes opt into print-mode reads.
+  given.length = 0;
+  await readOarAccountUsage({ ...BASE, provider: "antigravity", allowPrintMode: true, deps: { runtime, timeoutMs: 1234 } });
+  assert.deepEqual(given, [{ env: expectedEnv, timeoutMs: 1234, limitResetDetails: false, allowPrintMode: true }]);
+});
+
+test("#oar-raft:#71: real Antigravity OAR 0.137.0 accountUsage refuses print mode by default without spawning agy", async () => {
+  const { antigravityRuntime } = await import("@botiverse/oar");
+  const result = await antigravityRuntime.accountUsage!(
+    { kind: "available", via: "executable", command: "/nonexistent/agy", version: "1.5.18" },
+    { timeoutMs: 5_000 },
+  );
+  assert.deepEqual(result, { kind: "unsupported", reason: "print_mode_disabled" });
 });
 
 // task #1282 (Tenny, #oar-raft:e385094a): OAR 0.113 would read through
@@ -129,7 +148,7 @@ test("the exact object from installation() is handed to accountUsage()", async (
 test("an unavailable installation short-circuits without calling accountUsage", async () => {
   for (const snapshot of [
     { kind: "not_found" } as const,
-    { kind: "unsupported", reason: "no parity" } as const,
+    { kind: "unsupported", code: "unsupported_platform", reason: "no parity" } as const,
   ]) {
     const { runtime, seen } = recordingRuntime(snapshot);
     const result = await readOarAccountUsage({ ...BASE, deps: { runtime } });

@@ -8,7 +8,7 @@
 // the search doesn't show (a marker in the page) ends the search.
 import assert from "node:assert/strict";
 import "./helpers/domSetup";
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { asArtifactCommentId } from "@botiverse/raft-shared";
 import type { ArtifactActor, ArtifactComment } from "@botiverse/raft-shared";
 
@@ -73,9 +73,9 @@ function setComments(patch: Record<string, unknown>) {
   for (const listener of comments.listeners) listener();
 }
 
-function renderPanel() {
+function renderPanel({ onClose = null, canComment = false }: { onClose?: (() => void) | null; canComment?: boolean } = {}) {
   comments.current = {
-    data: { card: { id: "artifact-1", version: 1 }, files: [], capabilities: { comment: false, delete: false } },
+    data: { card: { id: "artifact-1", version: 1 }, files: [], capabilities: { comment: canComment, delete: false } },
     viewer: { type: "user", id: "me" },
     comments: COMMENTS,
     failed: false,
@@ -103,7 +103,7 @@ function renderPanel() {
   };
   render(
     <TestIntlProvider>
-      <ArtifactCommentsPanel onClose={() => {}} />
+      <ArtifactCommentsPanel onClose={onClose} />
     </TestIntlProvider>,
   );
 }
@@ -299,5 +299,86 @@ describe("the comment list's search", () => {
     renderPanel();
     type("bohdan");
     assert.deepEqual(shown(), ["r2", "r1", "r3"]);
+  });
+});
+
+// The list is shown and hidden by the viewer header's Comments toggle, in one place either way: its own head has no
+// hide button beside or over the content, only a phone's bottom sheet keeps its × (`onClose`).
+describe("the comment list's head", () => {
+  afterEach(() => {
+    cleanup();
+    comments.current = null;
+  });
+
+  it("has no hide button beside or over the content", () => {
+    renderPanel();
+    assert.ok(screen.queryByTestId("artifact-comments-close") === null);
+  });
+
+  it("keeps the bottom sheet's × where it is given a close", () => {
+    const closed: string[] = [];
+    renderPanel({ onClose: () => closed.push("close") });
+    fireEvent.click(screen.getByTestId("artifact-comments-close"));
+    assert.deepEqual(closed, ["close"]);
+  });
+});
+
+// One rule for reply boxes (#proj-workspace:#447) + one box to write in at a time (#proj-workspace:#400):
+// clicking a thread selects it and shows its standing reply box immediately (no extra Reply button), putting
+// the list's foot box aside with its unsent words kept; deselecting brings the foot box back.
+describe("the comment list's foot box", () => {
+  afterEach(() => {
+    cleanup();
+    comments.current = null;
+  });
+
+  const foot = () => screen.getByTestId("artifact-list-composer");
+
+  it("shows a standing reply box on the selected thread without a Reply button, and restores the foot box on deselect", async () => {
+    renderPanel({ canComment: true });
+    const footBox = within(foot()).getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(footBox, { target: { value: "on the whole page" } });
+    assert.equal(foot().hidden, false);
+    // Unselected thread has neither a Reply button nor a reply box.
+    assert.ok(within(card("r2")).queryByTestId("artifact-comment-reply") === null);
+    assert.ok(within(card("r2")).queryByTestId("artifact-comment-box") === null);
+
+    // Selecting a thread opens its standing reply box directly.
+    fireEvent.click(card("r2"));
+    const replyBox = within(card("r2")).getByTestId("artifact-comment-box");
+    assert.ok(within(card("r2")).queryByTestId("artifact-comment-replying") === null, "no misleading 'Replying to {name}' pill");
+    assert.equal((within(replyBox).getByTestId("artifact-comment-input") as HTMLTextAreaElement).placeholder, "Reply to this thread…");
+    assert.equal(foot().hidden, true);
+
+    // Pressing Escape on the active single-comment card deselects it and brings the foot box back.
+    fireEvent.keyDown(card("r2"), { key: "Escape" });
+    assert.ok(within(card("r2")).queryByTestId("artifact-comment-box") === null, "the standing reply box closed");
+    await waitFor(() => assert.equal(foot().hidden, false));
+    assert.equal((within(foot()).getByRole("textbox") as HTMLTextAreaElement).value, "on the whole page");
+  });
+
+  it("expanding a collapsed thread selects it and shows its standing reply box; collapsing hides it", async () => {
+    renderPanel({ canComment: true });
+    assert.equal(expanded("r1"), false);
+    assert.ok(within(card("r1")).queryByTestId("artifact-comment-box") === null);
+
+    fireEvent.click(within(card("r1")).getByTestId("artifact-comment-thread-expand"));
+    assert.equal(expanded("r1"), true);
+    assert.ok(within(card("r1")).queryByTestId("artifact-comment-box") !== null);
+    assert.equal(foot().hidden, true);
+
+    fireEvent.click(within(card("r1")).getByTestId("artifact-comment-thread-collapse"));
+    assert.equal(expanded("r1"), false);
+    assert.ok(within(card("r1")).queryByTestId("artifact-comment-box") === null);
+    await waitFor(() => assert.equal(foot().hidden, false));
+  });
+
+  it("stays when the selected thread isn't shown (a search that doesn't find it)", async () => {
+    renderPanel({ canComment: true });
+    fireEvent.click(card("r2"));
+    assert.equal(foot().hidden, true);
+    type("header");
+    assert.deepEqual(shown(), ["r1"]);
+    await waitFor(() => assert.equal(foot().hidden, false));
   });
 });

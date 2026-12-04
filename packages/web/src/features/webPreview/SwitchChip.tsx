@@ -9,7 +9,7 @@ import Tooltip from "../../components/ui/Tooltip";
 import { browserOf, useBrowserTabsStore } from "./browserTabsStore";
 
 /**
- * The side window's switch chip (desktop_web_preview_view_v0, Raft Desktop):
+ * The side window's switch chip (Raft Desktop):
  * the window holds the built-in browser or the conversation's Artifact, one
  * in front and the other open behind it, and while both are open the chip
  * leads the first row and names the one behind. Pressing it brings that one

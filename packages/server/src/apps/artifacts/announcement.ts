@@ -30,8 +30,13 @@ export async function channelAnnouncementPushRefused(publisher: ArtifactActorRef
     const text = channelAnnouncementElsewherePushForbiddenText(item.title);
     return { code: "CHANNEL_ANNOUNCEMENT_PUSH_FORBIDDEN_ELSEWHERE", error: text.message, suggestedNextAction: text.nextAction, details: { title: item.title } };
   }
-  const text = channelAnnouncementPushForbiddenText(refused.channel);
-  return { code: "CHANNEL_ANNOUNCEMENT_PUSH_FORBIDDEN", error: text.message, suggestedNextAction: text.nextAction, details: { channel: refused.channel, title: item.title } };
+  const text = channelAnnouncementPushForbiddenText(refused.channel, "cli", refused.reason);
+  return {
+    code: "CHANNEL_ANNOUNCEMENT_PUSH_FORBIDDEN",
+    error: text.message,
+    suggestedNextAction: text.nextAction,
+    details: { channel: refused.channel, title: item.title, ...(refused.reason ? { reason: refused.reason } : {}) },
+  };
 }
 
 /** The first non-empty line of a version's excerpt (excerpt.ts: one line per block), null without one. */

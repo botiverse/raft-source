@@ -15,7 +15,7 @@ import { getDb, type DatabaseExecutor } from "../db/index";
 import { assistantChecks, assistantContactRules, assistantTold, channels, userChannelReadCursors } from "../db/schema";
 import { describeAssistantOf, listOwnerInboxRows, mayAssistantReadOwnerConversation, readableOwnerDmPolicy, type OwnerInboxRow } from "./assistantService";
 import * as channelService from "./channelService";
-import { asServerId } from "@botiverse/raft-shared";
+import { asServerId, type AgentExternalSender } from "@botiverse/raft-shared";
 import { contactContext } from "./assistantContactRulesService";
 import { languageName, ownerLanguageTag } from "./assistantLines";
 import {
@@ -51,6 +51,8 @@ export type CheckItem = {
   firstUnreadMessageId: string | null;
   latestSeq: number | null;
   latestSenderName: string | null;
+  /** The latest sender when it is not a Raft account: what the line Raft writes for the owner names them from. */
+  latestExternalSender?: AgentExternalSender | null;
   /** The person the activity is from (a DM's peer, else the latest sender when it is the only unread). */
   senderId: string | null;
   mention: boolean;
@@ -235,6 +237,7 @@ export async function planCheck(o: Owner & {
     // Only what was read: a telling recorded past it would hide the newer message for good (Tenny).
     latestSeq: row.latestSeq,
     latestSenderName: row.latestSenderName,
+    ...(row.latestExternalSender ? { latestExternalSender: row.latestExternalSender } : {}),
     // A system message is nobody's words: never the DM's peer (the owner, in their self-DM).
     senderId: isSystemSenderRow(row) ? null : row.channelType === "dm" ? row.peer?.id ?? null : row.unread <= 1 ? row.latestSenderId : null,
     mention: row.hasMention,

@@ -4,17 +4,18 @@ import { useServerStore } from "./serverStore";
 import { useMessageStore } from "./messageStore";
 import type { Message } from "./messageStore";
 import { clearChannelAccessLost } from "./channelAccessLoss";
-import type { InboxRefreshRefusal, InboxRefreshTrigger } from "@botiverse/raft-shared";
+import { refetchChannelAuthorityAfterChange } from "./channelAuthorityFetch";
+import type { InboxInsertRefusal, InboxRefreshRefusal, InboxRefreshTrigger } from "@botiverse/raft-shared";
 
 /** Asks for a throttled Activity re-read, naming the event that asked (#triage:#229) and, for a live message, why it was not patched in place (#244). */
-export type ScheduleInboxRefresh = (trigger: InboxRefreshTrigger, refused?: InboxRefreshRefusal) => void;
+export type ScheduleInboxRefresh = (trigger: InboxRefreshTrigger, refused?: InboxRefreshRefusal, detail?: InboxInsertRefusal) => void;
 
 export interface ChannelRealtimeSocket {
   emit(event: string, ...args: unknown[]): unknown;
 }
 
 type ChannelRealtimeBinding = {
-  event: "dm:new" | "channel:updated" | "channel:members-updated";
+  event: "dm:new" | "channel:updated" | "channel:members-updated" | "channel:authority-updated";
   handler: (payload: unknown) => void;
 };
 
@@ -81,16 +82,22 @@ function normalizeSeq(value: string | number | null | undefined): number | null 
   return null;
 }
 
+/**
+ * `askDmRow`: the Activity side of a `dm:new` (inboxUnlistedRow.ts askNewDmRow);
+ * true when it handled the DM's row without a list re-read (#triage:#618).
+ * Without it, or false, the list is re-read (`dm_new`).
+ */
 export function createChannelRealtimeBindings(
   socket: ChannelRealtimeSocket,
   scheduleInboxRefresh: ScheduleInboxRefresh,
+  askDmRow: (channelId: string) => boolean = () => false,
 ): ChannelRealtimeBinding[] {
   const dmNew = (payload: unknown) => {
     const channelId = readChannelId(payload);
     if (!channelId) return;
     socket.emit("join:channel", channelId);
     void useChannelStore.getState().addOrRefreshDM(channelId);
-    scheduleInboxRefresh("dm_new");
+    if (!askDmRow(channelId)) scheduleInboxRefresh("dm_new");
   };
 
   const channelUpdated = (payload: unknown) => {
@@ -135,10 +142,21 @@ export function createChannelRealtimeBindings(
     void useChannelStore.getState().loadChannels();
   };
 
+  // The viewer's role in a channel changed (channelMembershipRoleOutbox). It
+  // carries no capabilities: re-read the channel when it says more than the
+  // authority store holds (channelAuthorityFetch).
+  const channelAuthorityUpdated = (payload: unknown) => {
+    if (!payload || typeof payload !== "object") return;
+    const { channelId, authorityRevision } = payload as { channelId?: unknown; authorityRevision?: unknown };
+    if (typeof channelId !== "string" || typeof authorityRevision !== "number") return;
+    refetchChannelAuthorityAfterChange(channelId, authorityRevision);
+  };
+
   return [
     { event: "dm:new", handler: dmNew },
     { event: "channel:updated", handler: channelUpdated },
     { event: "channel:members-updated", handler: channelMembersUpdated },
+    { event: "channel:authority-updated", handler: channelAuthorityUpdated },
   ];
 }
 

@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import os from "node:os";
 import { resolveCursorLaunch } from "./cursor";
-import { readFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import {
   CursorDriver,
   buildCursorArgs,
@@ -20,6 +21,8 @@ import {
 } from "./cursor";
 import { CURSOR_MODEL_DETECTION_TIMEOUT_MS, runtimeModelDetectionRequestTimeoutMs } from "@botiverse/raft-shared";
 import type { SpawnContext } from "./types";
+import { CURSOR_SPAWN_EXTRA_ENV, runtimeSpawnBasePath } from "./cliTransport";
+import { cursorCliOnSpawnPath } from "../agentHost/oarCursorLaunch";
 
 function makeSpawnContext(envVars: Record<string, string> | null = null): SpawnContext {
   return {
@@ -593,4 +596,54 @@ test("Cursor on Windows rejects a wrapper with no usable installed version inste
     readFileSyncFn: () => "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -File \"%SCRIPT_DIR%\\cursor-agent.ps1\" %*\r\n",
     execFileSyncFn: (() => Buffer.from(`${shim}\r\n`)) as any,
   }), (error: unknown) => (error as { reason?: string }).reason === "batch_target_unresolved");
+});
+
+// #proj-runtime:#118: the OAR host asks this before handing a signed-out
+// Cursor start back to this driver. It must agree with the driver's spawn:
+// same command, same PATH (the agent's over the daemon's), searched as the OS
+// does from the agent's workspace.
+test.skipIf(process.platform === "win32")("cursorCliOnSpawnPath finds cursor-agent exactly where the driver's spawn would", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "cursor-cli-lookup-"));
+  try {
+    const bin = path.join(root, "bin");
+    const other = path.join(root, "other");
+    const workspace = path.join(root, "workspace");
+    for (const dir of [bin, other, workspace]) mkdirSync(dir);
+    const cli = path.join(bin, "cursor-agent");
+    writeFileSync(cli, "#!/bin/sh\nexit 0\n");
+    chmodSync(cli, 0o755);
+    const spawns = (pathValue: string) => spawnSync("cursor-agent", [], { cwd: workspace, env: { PATH: pathValue } }).error === undefined;
+    const config = (envVars: Record<string, string> | null) => makeSpawnContext(envVars).config;
+
+    // On the daemon's PATH, and not.
+    assert.equal(cursorCliOnSpawnPath(config(null), workspace, { PATH: `${other}:${bin}` }), true);
+    assert.equal(spawns(`${other}:${bin}`), true);
+    assert.equal(cursorCliOnSpawnPath(config(null), workspace, { PATH: other }), false);
+    assert.equal(spawns(other), false);
+    // The agent's own PATH wins over the daemon's, as in the spawn env.
+    assert.equal(cursorCliOnSpawnPath(config({ PATH: bin }), workspace, { PATH: other }), true);
+    assert.equal(cursorCliOnSpawnPath(config({ PATH: other }), workspace, { PATH: bin }), false);
+    // A relative entry is the workspace's, as for the spawn (its cwd).
+    assert.equal(cursorCliOnSpawnPath(config(null), workspace, { PATH: "../bin" }), true);
+    assert.equal(spawns("../bin"), true);
+    // Not executable: the spawn could not run it either.
+    chmodSync(cli, 0o644);
+    assert.equal(cursorCliOnSpawnPath(config(null), workspace, { PATH: bin }), false);
+    assert.equal(spawns(bin), false);
+    // A directory of that name is not the CLI.
+    rmSync(cli);
+    mkdirSync(cli);
+    assert.equal(cursorCliOnSpawnPath(config(null), workspace, { PATH: bin }), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the PATH the Cursor spawn env gets is the one the CLI lookup reads, behind Raft's wrapper dir", async () => {
+  const ctx = makeSpawnContext({ PATH: "/opt/agent-bin:/usr/bin" });
+  const spawnEnv = await buildCursorSpawnEnv(ctx);
+  assert.equal(runtimeSpawnBasePath(ctx.config, CURSOR_SPAWN_EXTRA_ENV), "/opt/agent-bin:/usr/bin");
+  assert.ok(spawnEnv.PATH?.endsWith(`${path.delimiter}/opt/agent-bin:/usr/bin`), spawnEnv.PATH);
+  const daemonOnly = await buildCursorSpawnEnv(makeSpawnContext(null));
+  assert.ok(daemonOnly.PATH?.endsWith(`${path.delimiter}${runtimeSpawnBasePath(makeSpawnContext(null).config)}`), daemonOnly.PATH);
 });

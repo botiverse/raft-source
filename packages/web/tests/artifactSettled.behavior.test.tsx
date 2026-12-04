@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import "./helpers/domSetup";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { createIntl } from "react-intl";
+import { afterEach } from "vitest";
 import { asArtifactId } from "@botiverse/raft-shared";
 import type { ArtifactCard, ArtifactSettled } from "@botiverse/raft-shared";
 
+import { ArtifactStatusSection } from "../src/apps/artifacts/ArtifactSettledParts";
 import type { ArtifactDashboardItem } from "../src/apps/artifacts/artifactDashboardItems";
+import { TestIntlProvider } from "./helpers/intl";
 import { readArtifactDashboardPrefs } from "../src/apps/artifacts/artifactDashboardPrefs";
 import type { ArtifactNews } from "../src/apps/artifacts/artifactNews";
 import { onOwnSettle, reportOwnSettle } from "../src/apps/artifacts/artifactOwnSettles";
@@ -177,4 +181,77 @@ test("words: the tag's who, when and version; a refusal by its code", () => {
   assert.equal(settleRefusal("FORBIDDEN"), "artifacts.settled.forbidden");
   assert.equal(settleRefusal("SETTLED_NOT_AVAILABLE"), "artifacts.settled.failed");
   assert.equal(settleRefusal(null), "artifacts.settled.failed");
+});
+
+afterEach(() => {
+  cleanup();
+});
+
+test("ArtifactStatusSection renders hover/focus toggle pill for updaters and read-only badge otherwise without filler copy", () => {
+  let toggles = 0;
+  const settle = { settled: false, busy: false, toggle: () => { toggles += 1; } };
+  const { rerender } = render(
+    <TestIntlProvider>
+      <ArtifactStatusSection card={card("w", { settled: null })} settle={settle} />
+    </TestIntlProvider>,
+  );
+  const body = screen.getByTestId("artifact-details-status-body");
+  assert.equal(body.getAttribute("data-state"), "working");
+  assert.ok(body.querySelector("p") === null, "no filler paragraph under Working");
+  const workingBtn = screen.getByTestId("artifact-details-settle") as HTMLButtonElement;
+  assert.equal(workingBtn.getAttribute("data-settle"), "settle");
+  assert.match(workingBtn.textContent ?? "", /Working/);
+  assert.match(workingBtn.textContent ?? "", /Settle/);
+  fireEvent.click(workingBtn);
+  assert.equal(toggles, 1);
+
+  const reopenedCard = { ...card("w", { settled: null }), reopened: { version: 4, was: SETTLED } };
+  rerender(
+    <TestIntlProvider>
+      <ArtifactStatusSection card={reopenedCard} settle={settle} />
+    </TestIntlProvider>,
+  );
+  assert.equal(screen.getByTestId("artifact-details-status-body").getAttribute("data-state"), "reopened");
+  assert.ok(screen.getByTestId("artifact-details-reopened") !== null);
+  assert.ok(screen.getByTestId("artifact-details-settle") !== null);
+
+  rerender(
+    <TestIntlProvider>
+      <ArtifactStatusSection card={card("s", { settled: SETTLED })} settle={{ ...settle, settled: true }} />
+    </TestIntlProvider>,
+  );
+  const settledBody = screen.getByTestId("artifact-details-status-body");
+  assert.equal(settledBody.getAttribute("data-state"), "settled");
+  assert.ok(settledBody.querySelector("p") !== null, "settled metadata line shown");
+  const settledBtn = screen.getByTestId("artifact-details-settle") as HTMLButtonElement;
+  assert.equal(settledBtn.getAttribute("data-settle"), "unsettle");
+  assert.match(settledBtn.textContent ?? "", /Settled/);
+  assert.match(settledBtn.textContent ?? "", /Unsettle/);
+  fireEvent.click(settledBtn);
+  assert.equal(toggles, 2);
+
+  rerender(
+    <TestIntlProvider>
+      <ArtifactStatusSection card={card("s", { settled: SETTLED })} settle={{ ...settle, settled: true, busy: true }} />
+    </TestIntlProvider>,
+  );
+  const busyBtn = screen.getByTestId("artifact-details-settle") as HTMLButtonElement;
+  assert.equal(busyBtn.disabled, true);
+  assert.equal(busyBtn.getAttribute("aria-busy"), "true");
+
+  rerender(
+    <TestIntlProvider>
+      <ArtifactStatusSection card={card("w", { settled: null })} settle={null} />
+    </TestIntlProvider>,
+  );
+  assert.ok(screen.queryByTestId("artifact-details-settle") === null);
+
+  rerender(
+    <TestIntlProvider>
+      <ArtifactStatusSection card={card("s", { settled: SETTLED })} settle={null} />
+    </TestIntlProvider>,
+  );
+  assert.ok(screen.queryByTestId("artifact-details-settle") === null);
+  assert.ok(screen.getByTestId("artifact-settled-tag") !== null);
+  assert.ok(screen.getByTestId("artifact-details-status-body").querySelector("p") !== null);
 });

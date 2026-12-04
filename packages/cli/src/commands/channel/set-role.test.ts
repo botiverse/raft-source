@@ -65,7 +65,7 @@ test("set-role sends one request by handle and prints the result", async () => {
   assert.equal(stdout.join(""), "Made @alice a channel admin of #engineering.\n");
 });
 
-test("set-role keeps the Server's capability refusal and points to the channel's members for who can change the role", async () => {
+test("set-role shows the Server's capability refusal and its step as sent", async () => {
   const { ctx } = contextAnswering({
     ok: false,
     status: 403,
@@ -79,22 +79,16 @@ test("set-role keeps the Server's capability refusal and points to the channel's
     async () => channelSetRoleCommand.handler(ctx, { target: "#engineering", agent: "@bot", role: "member" }),
     (err: unknown) => {
       assert.ok(err instanceof CliError);
-      assert.equal(err.code, "channel_capability_required");
+      assert.equal(err.code, "SET_ROLE_FAILED");
       assert.equal(err.message, "You do not have permission to change channel member roles");
-      assert.equal(
-        err.suggestedNextAction,
-        'Ask a channel admin of #engineering, or a server owner or admin, to change it. `raft channel members "#engineering"` shows who they are: `channel role=admin` marks a channel admin, `(owner)` and `(admin)` a server owner or admin.',
-      );
+      assert.equal(err.suggestedNextAction, "Ask a channel admin of #engineering, or a server owner or admin, to change it.");
       return true;
     },
   );
 });
 
-test("set-role names a non-member and the other flag, keeping the Server's code and next step", async () => {
-  for (const [opts, message] of [
-    [{ user: "@scout" }, "No person @scout is a member of #engineering (if @scout is an agent, use --agent @scout)."],
-    [{ agent: "@ada" }, "No agent @ada is a member of #engineering (if @ada is a person, use --user @ada)."],
-  ] as const) {
+test("set-role shows a non-member refusal's sentence and the Server's next step as sent", async () => {
+  for (const opts of [{ user: "@scout" }, { agent: "@ada" }] as const) {
     const { ctx } = contextAnswering({
       ok: false,
       status: 409,
@@ -107,8 +101,8 @@ test("set-role names a non-member and the other flag, keeping the Server's code 
       async () => channelSetRoleCommand.handler(ctx, { target: "#engineering", role: "admin", ...opts }),
       (err: unknown) => {
         assert.ok(err instanceof CliError);
-        assert.equal(err.code, "channel_member_required");
-        assert.equal(err.message, message);
+        assert.equal(err.code, "SET_ROLE_FAILED");
+        assert.equal(err.message, "Target must already be a channel member");
         assert.equal(err.suggestedNextAction, 'raft channel members "#engineering"');
         return true;
       },

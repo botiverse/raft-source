@@ -6,6 +6,7 @@ import {
   exitTrigger,
   nextRunnerStateOnExit,
   rehydrateRunnerRecord,
+  releaseUnlinkedPark,
   RUNNER_TRIGGER,
   type RunnerRecord,
 } from "./runnerStateMachine";
@@ -162,4 +163,22 @@ test("applyRunnerReset — non-degraded runners are untouched (reset never kills
     assert.equal(applyRunnerReset(r), false, `${lifecycle} must be a no-op`);
     assert.equal(r.lifecycle, lifecycle);
   }
+});
+
+test("releaseUnlinkedPark — an unlink-parked runner respawns once the marker is gone, without a service restart", () => {
+  const r = rec({ lifecycle: "degraded", parkedUnlinked: true });
+  assert.equal(releaseUnlinkedPark(r, { terminalUnlinked: true, degraded: false }), false);
+  assert.equal(r.lifecycle, "degraded");
+  assert.equal(releaseUnlinkedPark(r, { terminalUnlinked: false, degraded: true }), false);
+  assert.equal(r.lifecycle, "degraded");
+  assert.equal(releaseUnlinkedPark(r, { terminalUnlinked: false, degraded: false }), true);
+  assert.equal(r.lifecycle, "stopped");
+  assert.equal(r.parkedUnlinked, undefined);
+  assert.equal(canSpawn(r, true, 0), true);
+});
+
+test("releaseUnlinkedPark — crash/config parks are never lifted by it", () => {
+  const r = rec({ lifecycle: "degraded" });
+  assert.equal(releaseUnlinkedPark(r, { terminalUnlinked: false, degraded: false }), false);
+  assert.equal(r.lifecycle, "degraded");
 });

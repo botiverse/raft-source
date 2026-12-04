@@ -15,13 +15,21 @@ type NoticeTier = Exclude<ResolvedComputerVersionTier, { kind: "none" }>;
  * - upgrade: please upgrade, with the same one-click upgrade the Computer card
  *   offers (only when the card offers it), or the manual install where the
  *   card gives that instead (server remoteUpgradeSupported: false).
- * - reinstall: the web cannot upgrade it, because it is too old
- *   (computer_version_unsupported) or reports no version
- *   (computer_version_unknown); each says why, and both give the Add Computer
- *   dialog's install command for this machine's platform and the install guide.
+ * - reinstall: below the built-in floor (computer_version_unsupported) or
+ *   reporting no version (computer_version_unknown), so the server refuses it
+ *   at connect and the web cannot upgrade it, so it is usually offline (and
+ *   the machine list sends no `computerVersion` then). It shows while the
+ *   machine was refused at connect recently: `computerVersion` here is
+ *   noticeComputerVersion, the version it was refused with
+ *   (`refusedComputerVersion`) when known; without one the notice says it
+ *   reports no version. Each says
+ *   why, and both give the Add Computer dialog's install command for this
+ *   machine's platform (re-running it keeps the same Computer and its agents),
+ *   the npm / Homebrew note (the installer will not overwrite those) and the
+ *   install guide.
  *
- * The Upgrade button stays after enforcement: a quarantined Computer still
- * takes web upgrade commands.
+ * The Upgrade button stays after enforcement of a raised floor: a held
+ * Computer at or above the built-in floor still takes web upgrade commands.
  */
 export default function ComputerVersionNotice({
   tier,
@@ -93,6 +101,11 @@ export default function ComputerVersionNotice({
           {formatMessage({
             id: tier.kind === "upgrade" ? "machine.versionNotice.askAdminUpgrade" : "machine.versionNotice.askAdminReinstall",
           })}
+        </p>
+      )}
+      {canManage && tier.kind === "reinstall" && (
+        <p data-testid="computer-version-notice-package-manager">
+          {formatMessage({ id: "machine.versionNotice.packageManagerFirst" })}
         </p>
       )}
       {canManage && (tier.kind === "reinstall" || manualUpgrade) && (

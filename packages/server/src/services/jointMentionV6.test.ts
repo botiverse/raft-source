@@ -7,6 +7,7 @@
 // agentInboxChainReference) carry the same rule; these cases pin it.
 import { dbTest as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
+import { eq } from "drizzle-orm";
 import {
   agents,
   channelAgents,
@@ -23,6 +24,7 @@ import {
 import type { Database } from "../db/index";
 import { getInboxItems, getUnreadSummary } from "./channelService";
 import { referenceAgentInboxChain } from "../test/agentInboxChainReference";
+import { readAgentInboxWaiting } from "./agentInboxWaiting";
 
 async function jointFixture(db: Database) {
   const [sender, receiver, outsider, owner] = await db.insert(users).values(
@@ -167,4 +169,22 @@ test("a notified mention does not surface on a joint projection the receiver is 
     (await referenceAgentInboxChain(f.outsiderAgent.id)).some((row) => row.targetId === f.receiverLocal.id || row.targetId === f.senderLocal.id),
     false,
   );
+});
+
+test("a person's joint mention filed under the sender's projection marks the receiver's conversation waiting (#wg-ax:#55)", async ({ db }) => {
+  const f = await jointFixture(db);
+  const mention = await sendWithMentions(db, {
+    storageChannelId: f.canonical.id, mentionChannelId: f.senderLocal.id, serverId: f.senderServer.id, senderId: f.sender.id,
+    targets: [{ targetType: "agent", targetId: f.agent.id }],
+  });
+  const rows = await referenceAgentInboxChain(f.agent.id);
+  const row = rows.find((candidate) => candidate.targetId === f.receiverLocal.id);
+  assert.ok(row);
+  assert.equal(row.mentionUnread, 1);
+  const waiting = await readAgentInboxWaiting(f.agent.id, rows);
+  assert.equal(waiting.get(f.receiverLocal.id)?.at, mention.createdAt.toISOString(), "waiting since the person's mention");
+
+  // A disconnected sender server's projection is not read, as the inbox view does not count it.
+  await db.update(jointChannelServers).set({ status: "disconnected" }).where(eq(jointChannelServers.localChannelId, f.senderLocal.id));
+  assert.equal((await readAgentInboxWaiting(f.agent.id, rows)).has(f.receiverLocal.id), false);
 });

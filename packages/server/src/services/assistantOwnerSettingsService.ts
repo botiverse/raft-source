@@ -22,7 +22,7 @@
  */
 import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import type { Server as SocketServer } from "socket.io";
-import { effectiveRaftTheme, RAFT_THEME_IDS, raftThemeDecorShown, type RaftThemeId } from "@botiverse/raft-shared";
+import { effectiveRaftTheme, raftThemeDecorShown, type RaftThemeId } from "@botiverse/raft-shared";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { agents, integrationAuditEvents, serverMembers, servers, users } from "../db/schema";
 import { parseDisplayLanguage, parsePreferredTimezone } from "../lib/accountPreferenceParsers";
@@ -73,9 +73,6 @@ export class AssistantOwnerSettingsError extends Error {
   }
 }
 
-/** The web answers an unknown theme with the bare `invalid_theme`; the agent API with a sentence. */
-const INVALID_THEME_ERROR = `theme must be one of ${RAFT_THEME_IDS.join(", ")}`;
-
 type OwnerScope = { agentId: string; serverId: string; ownerUserId: string };
 
 type OwnerSettingsPatch = { appearance: MemberAppearanceInput; displayLanguage?: string | null; preferredTimezone?: string | null };
@@ -85,14 +82,12 @@ export function parseOwnerSettingsPatch(body: unknown): OwnerSettingsPatch {
   const record = body && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : {};
   const appearance = parseMemberAppearanceInput(record.theme, record.themeDecor);
   if (!appearance.ok) {
-    throw appearance.error === "invalid_theme"
-      ? new AssistantOwnerSettingsError(400, "invalid_theme", INVALID_THEME_ERROR)
-      : new AssistantOwnerSettingsError(400, "theme_decor_invalid", appearance.error);
+    throw new AssistantOwnerSettingsError(400, appearance.refusal.code, appearance.refusal.error);
   }
   const displayLanguage = parseAccountPreference("display_language_invalid", () => parseDisplayLanguage(record.displayLanguage));
   const preferredTimezone = parseAccountPreference("preferred_timezone_invalid", () => parsePreferredTimezone(record.preferredTimezone));
   if (Object.keys(appearance.input).length === 0 && displayLanguage === undefined && preferredTimezone === undefined) {
-    throw new AssistantOwnerSettingsError(400, "owner_settings_required", "theme, themeDecor, displayLanguage or preferredTimezone is required");
+    throw new AssistantOwnerSettingsError(400, "owner_settings_required", "This request changes nothing. Give a theme, whether to show the frame's pixel art, a display language or a time zone.");
   }
   return {
     appearance: appearance.input,

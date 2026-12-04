@@ -28,13 +28,20 @@ WITH structural AS (
     ON tf.follower_type = 'agent' AND pca.channel_id = tp.parent_channel_id AND pca.agent_id = tf.follower_id
   WHERE tf.unfollowed_at IS NULL
     AND (pc.type = 'channel' OR pch.user_id IS NOT NULL OR pca.agent_id IS NOT NULL)
+), targets AS (
+  -- One row per (receiver, server, target): a target counts once toward the 500 however many
+  -- paths reach it, and the stream key downstream is these four columns instead of every
+  -- upstream key of the union (RW081 16, 11-26: ~1 KB/row of state in the old window).
+  SELECT receiver_type, receiver_id, server_id, target_id
+  FROM structural
+  GROUP BY receiver_type, receiver_id, server_id, target_id
 ), ranked AS (
-  SELECT s.receiver_type, s.receiver_id, s.server_id, tl.latest_seq,
-         ROW_NUMBER() OVER (PARTITION BY s.receiver_type, s.receiver_id, s.server_id ORDER BY tl.latest_seq DESC) AS rk
-  FROM structural AS s
-  JOIN rw_target_latest_v4 AS tl ON tl.target_id = s.target_id
+  SELECT t.receiver_type, t.receiver_id, t.server_id, tl.latest_seq,
+         ROW_NUMBER() OVER (PARTITION BY t.receiver_type, t.receiver_id, t.server_id ORDER BY tl.latest_seq DESC) AS rk
+  FROM targets AS t
+  JOIN rw_target_latest_v4 AS tl ON tl.target_id = t.target_id
 )
-SELECT receiver_type, receiver_id, server_id, MIN(latest_seq) AS watermark_seq
-FROM ranked WHERE rk <= 500
-GROUP BY receiver_type, receiver_id, server_id
-HAVING COUNT(*) >= 500;
+-- The 500th most recent target is the watermark (one GroupTopN, OFFSET 499 LIMIT 1). Receivers
+-- with fewer than 500 targets emit no row, as the previous MIN + HAVING COUNT(*) >= 500 did.
+SELECT receiver_type, receiver_id, server_id, latest_seq AS watermark_seq
+FROM ranked WHERE rk = 500;

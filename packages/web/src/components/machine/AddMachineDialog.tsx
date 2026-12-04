@@ -1,4 +1,4 @@
-import { Input, Checkbox, Button, Field, FieldLabel, Spinner, TextLink } from "@botiverse/raft-ui";
+import { Input, Checkbox, Button, DescriptionDetails, DescriptionItem, DescriptionList, DescriptionTerm, Field, FieldLabel, Spinner, TextLink } from "@botiverse/raft-ui";
 import { ChoiceList } from "@botiverse/raft-ui/wip";
 import type { ChoiceListItem } from "@botiverse/raft-ui/wip";
 import { computerPlatformName } from "../../utils/computerDevice";
@@ -20,7 +20,6 @@ import type { ServerPlan } from "@botiverse/raft-shared";
 import DialogCard from "../ui/DialogCard";
 import FormField from "../ui/FormField";
 import Banner from "../ui/Banner";
-import KeyValueRow from "../ui/KeyValueRow";
 import ComputerCommandGuide from "./ComputerCommandGuide";
 import { ComputerAccessNotice } from "./ComputerAccessNotice";
 import MachineRuntimeChips from "./MachineRuntimeChips";
@@ -252,10 +251,11 @@ function AddMachineDialogBody({ onClose, host }: { onClose: () => void; host: Lo
     ...(host ? [{
       value: "this",
       label: formatMessage({ id: host.self.deviceKind === "mac" ? "machine.add.thisComputerMac" : "machine.add.thisComputerOther" }),
-      description: thisComputer === null
+      // Its state (checking, already here, can't be added): data about the row, so its meta.
+      meta: thisComputer === null
         ? formatMessage({ id: "computerHost.thisDevice.state.checking" })
         : thisComputer.kind === "connect"
-          ? formatMessage({ id: "machine.add.thisComputerDescription" })
+          ? undefined
           : formatMessage({ id: thisComputer.reason === "attached" ? "machine.add.thisComputerAdded" : "machine.add.thisComputerBlocked" }),
       media: <Laptop size={20} aria-hidden="true" />,
       disabled: !canAddThis,
@@ -268,7 +268,6 @@ function AddMachineDialogBody({ onClose, host }: { onClose: () => void; host: Lo
     {
       value: "own",
       label: formatMessage({ id: host ? "machine.add.anotherComputer" : "machine.add.yourComputer" }),
-      description: formatMessage({ id: "machine.add.yourComputerDescription" }),
       media: <Monitor size={20} aria-hidden="true" />,
     },
   ], [canAddThis, formatMessage, host, openThisDevice, thisComputer]);
@@ -508,22 +507,23 @@ function AddMachineDialogBody({ onClose, host }: { onClose: () => void; host: Lo
             {/* task #17: the same runtime badges as the Computer page, so a
                 runtime that is signed out can be signed in right here. */}
             {pendingMachine && pendingMachine.runtimes.length > 0 ? (
-              <KeyValueRow
-                className="mb-4"
-                label={formatMessage({ id: "machine.detail.detectedRuntimes" })}
-                value={
-                  <MachineRuntimeChips
-                    // A Show All choice belongs to the Computer it was made on.
-                    key={pendingMachine.id}
-                    machineId={pendingMachine.id}
-                    machineRuntimeIds={pendingMachine.runtimes}
-                    runtimeVersions={pendingMachine.runtimeVersions}
-                    serverId={serverId}
-                    canViewRuntimeAccountUsage={canViewMachineRuntimeAccountUsage(pendingMachine, currentUserId, capabilities)}
-                    testId="add-machine-detected-runtimes"
-                  />
-                }
-              />
+              <DescriptionList className="mb-4">
+                <DescriptionItem>
+                  <DescriptionTerm>{formatMessage({ id: "machine.detail.detectedRuntimes" })}</DescriptionTerm>
+                  <DescriptionDetails>
+                    <MachineRuntimeChips
+                      // A Show All choice belongs to the Computer it was made on.
+                      key={pendingMachine.id}
+                      machineId={pendingMachine.id}
+                      machineRuntimeIds={pendingMachine.runtimes}
+                      runtimeVersions={pendingMachine.runtimeVersions}
+                      serverId={serverId}
+                      canViewRuntimeAccountUsage={canViewMachineRuntimeAccountUsage(pendingMachine, currentUserId, capabilities)}
+                      testId="add-machine-detected-runtimes"
+                    />
+                  </DescriptionDetails>
+                </DescriptionItem>
+              </DescriptionList>
             ) : null}
 
             {needsComputerMatchConfirmation && (

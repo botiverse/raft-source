@@ -30,8 +30,10 @@
  *     and active agent thread follows. A muted membership (inbox_target_mute_states
  *     activity_muted) only admits messages with seq < mute_from_seq (NULL admits all).
  *   - unread: seq > cursor (COALESCE(last_read_seq8, last_read_seq)), excluding the
- *     agent's own sends, system messages whose causal actor is the agent, and the
- *     noise subtypes channel.self_unfollow_thread / task.deleted_summary. No join bound.
+ *     agent's own sends, system messages whose causal actor is the agent, and
+ *     messages that do not count as unread activity (messageCountsAsUnreadActivitySql:
+ *     counts_unread false, or a noise subtype). No join bound. RisingWave does not
+ *     read counts_unread yet; with every row true (flag off) the two agree.
  *   - mention arm (v7): message_mentions for the agent with seq > cursor that
  *     notify (notifiable_at_send, or notified_at set later). A mention
  *     stored under a joint local projection id (the SENDER's projection) is first
@@ -51,7 +53,7 @@
  *     rw_thread_parent_v3 resolves it.
  *   - task conversations (channels.type = 'task'): sub-conversations like threads
  *     (rw_conversation_parent_v1: parent = channels.parent_channel_id, no parent
- *     message), kind 'task' in the output. taskNumber / taskTitle are not view
+ *     message), kind 'task' in the output. taskNumber / taskTitle / taskId are not view
  *     columns: the reader adds them from Postgres; here they are joined directly.
  *   - offered rows only (rw_agent_inbox_v7): the agent is joined (membership or
  *     active follow, joined_at not null) and the row offers unread: the admitted
@@ -66,16 +68,16 @@
  */
 import { sql } from "drizzle-orm";
 import { getDb } from "../db/index";
+import { messageCountsAsUnreadActivitySql } from "../services/inboxUnreadEligibility";
 import type { AgentInboxChainRow } from "../services/channelService";
 
-const NOISE_SUBTYPES = sql`('channel.self_unfollow_thread', 'task.deleted_summary')`;
 
 export async function referenceAgentInboxChain(agentId: string): Promise<AgentInboxChainRow[]> {
   const agent = sql`${agentId}::text`;
   const unreadPredicate = sql`m.seq > COALESCE(rc.last_read_seq, 0)
     AND NOT (m.sender_type = 'agent' AND m.sender_id = ${agent})
     AND NOT COALESCE(m.message_type = 'system' AND m.causal_actor_type = 'agent' AND m.causal_actor_id = ${agent}, FALSE)
-    AND (m.system_subtype IS NULL OR m.system_subtype NOT IN ${NOISE_SUBTYPES})`;
+    AND ${messageCountsAsUnreadActivitySql(sql`m`, "agent")}`;
 
   const result = await getDb().execute(sql`
     WITH proj AS (
@@ -96,7 +98,7 @@ export async function referenceAgentInboxChain(agentId: string): Promise<AgentIn
       LEFT JOIN proj AS pj ON pj.local_channel_id = m.channel_id
     ), message_target AS (          -- rw_message_target_v3
       SELECT map.target_id, m.seq, m.created_at, m.sender_type, m.sender_id,
-             m.message_type, m.causal_actor_type, m.causal_actor_id, m.system_subtype
+             m.message_type, m.causal_actor_type, m.causal_actor_id, m.system_subtype, m.counts_unread
       FROM messages AS m
       JOIN chan_map AS map ON m.channel_id = map.storage_id
     ), target_latest AS (           -- rw_target_latest_v4
@@ -227,7 +229,7 @@ export async function referenceAgentInboxChain(agentId: string): Promise<AgentIn
     )
     SELECT CASE WHEN u.kind = 'thread' AND c.type = 'task' THEN 'task' ELSE u.kind END AS kind,
            u.target_id::text AS target_id,
-           conv_task.task_number AS task_number, conv_task.title AS task_title,
+           conv_task.task_number AS task_number, conv_task.title AS task_title, conv_task.id AS task_id,
            COALESCE(p.canonical_channel_id, u.target_id)::text AS storage_channel_id,
            u.server_id::text AS server_id,
            c.name AS channel_name, c.type AS channel_type,
@@ -285,7 +287,7 @@ export async function referenceAgentInboxChain(agentId: string): Promise<AgentIn
     activitySeq: Number(row.activity_seq),
     joinedAt: new Date(row.joined_at as string | Date),
     ...(row.kind === "task"
-      ? { taskNumber: num(row.task_number), taskTitle: row.task_title == null ? null : String(row.task_title) }
+      ? { taskNumber: num(row.task_number), taskTitle: row.task_title == null ? null : String(row.task_title), taskId: row.task_id == null ? null : String(row.task_id) }
       : {}),
   }));
 }

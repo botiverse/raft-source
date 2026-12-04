@@ -15,7 +15,7 @@ const pool = new pg.Pool({ connectionString: url, max: 1 });
 try { await migrate(drizzle(pool), { migrationsFolder: fileURLToPath(new URL("../drizzle", import.meta.url)) }); }
 finally { await pool.end(); }
 installRisingWaveReadReferences();
-const app = await openTestApp(url, 0, { taskV2ConversationsFlagDefaultEnabled: true });
+const app = await openTestApp(url, 0);
 const db = getDb(); const fixtures = { db, seed: createSeed(db) };
 try {
   if (!process.argv.includes("--route-only")) {

@@ -5,7 +5,7 @@ import { Trash2, UserPlus } from "lucide-react";
 import ConfirmDialog from "../ConfirmDialog";
 import SectionEyebrow from "../ui/SectionEyebrow";
 import { MemberRemovalImpactNote } from "./MemberRemovalImpactNote";
-import { useMemberRemovalImpact } from "./useMemberRemovalImpact";
+import { refreshesOnMemberHasComputer, removalBlockedByComputers, useMemberRemovalImpact } from "./useMemberRemovalImpact";
 
 /**
  * The Actions section of a person's profile (HumanDetailPanel): Promote to
@@ -34,7 +34,8 @@ export function HumanProfileActions({
   promoting: boolean;
   /** Guest → member, the same role change as the Role picker; the server checks the seat. */
   onPromote: () => Promise<void>;
-  onRemove: () => Promise<void>;
+  /** `revokeComputerIds`: the Computers the member is the Attached by of, disconnected with the removal. */
+  onRemove: (options?: { revokeComputerIds?: readonly string[] }) => Promise<void>;
 }) {
   const { formatMessage } = useIntl();
   const [confirming, setConfirming] = useState<"promote" | "remove" | null>(null);
@@ -48,10 +49,10 @@ export function HumanProfileActions({
     await onPromote();
     setConfirming(null);
   }, [onPromote]);
-  const confirmRemove = useCallback(async () => {
+  const confirmRemove = useCallback(async (revokeComputerIds: readonly string[]) => {
     setRemoving(true);
     try {
-      await onRemove();
+      await onRemove(revokeComputerIds.length > 0 ? { revokeComputerIds } : undefined);
     } finally {
       setRemoving(false);
     }
@@ -107,9 +108,14 @@ export function HumanProfileActions({
 }
 
 /**
- * Remove member: its danger banner also says which of the person's Computers
- * go offline (#13527), read when it opens. The confirm waits for that read,
- * which gives up after a few seconds, and stays available when it fails.
+ * Remove member: its danger banner also says what the removal involves, read
+ * when it opens. While the person is the Attached by of Computers here the
+ * banner lists them (agents, other people's agents, can't be reconnected)
+ * and the one confirm is Disconnect these Computers and remove: it names
+ * exactly those Computers, whose keys the server revokes as Revoke Computer
+ * key does (agents stay, offline), then removes the person; a different live
+ * set refuses and nothing happens. The confirm waits for that read, which gives up after a few
+ * seconds, and stays available when it fails.
  */
 function RemoveMemberConfirmDialog({
   serverId,
@@ -121,26 +127,33 @@ function RemoveMemberConfirmDialog({
   serverId: string | undefined;
   memberId: string;
   personName: string;
-  onConfirm: () => Promise<void>;
+  onConfirm: (revokeComputerIds: readonly string[]) => Promise<void>;
   onClose: () => void;
 }) {
   const { formatMessage } = useIntl();
-  const impact = useMemberRemovalImpact(serverId, memberId);
+  const [revision, setRevision] = useState(0);
+  const impact = useMemberRemovalImpact(serverId, memberId, revision);
+  const blocking = removalBlockedByComputers(impact);
+  const reload = useCallback(() => setRevision((n) => n + 1), []);
+  const confirm = useCallback(
+    () => onConfirm(blocking.map((computer) => computer.id)).catch((err: unknown) => refreshesOnMemberHasComputer(err, reload)),
+    [blocking, onConfirm, reload],
+  );
   return (
     <ConfirmDialog
       title={formatMessage({ id: "member.detail.removeMemberTitle" })}
       message={(
         <>
           {formatMessage({ id: "member.detail.removeMemberConfirmMessage" }, { name: personName })}
-          <MemberRemovalImpactNote state={impact} memberName={personName} />
+          <MemberRemovalImpactNote state={impact} memberName={personName} disconnectsOnConfirm />
         </>
       )}
-      confirmLabel={formatMessage({ id: "member.detail.removeAction" })}
+      confirmLabel={formatMessage({ id: blocking.length > 0 ? "member.detail.removeWithComputersAction" : "member.detail.removeAction" })}
       loadingLabel={formatMessage({ id: "member.detail.removing" })}
       confirmDisabled={impact.kind === "loading"}
       confirmTestId="human-remove-member-confirm"
       chromeLocale="active"
-      onConfirm={onConfirm}
+      onConfirm={confirm}
       onClose={onClose}
     />
   );

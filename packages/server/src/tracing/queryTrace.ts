@@ -1,5 +1,5 @@
 import { currentTimeMs, type TraceAttributes } from "@botiverse/raft-shared";
-import { withTraceChildSpan } from "./semanticTrace";
+import { errorClassOf, withTraceChildSpan } from "./semanticTrace";
 
 export type QueryFailureReason =
   | "statement_timeout"
@@ -66,6 +66,15 @@ export function boundedErrorClass(error: unknown): string {
 function sqlState(error: unknown): string | undefined {
   const code = errorCode(error);
   return code && isSqlStateShaped(code) ? code : undefined;
+}
+
+/** Log identifiers only. Error.name is writable, so do not emit arbitrary names. */
+export function messageFailureAttrs(error: unknown): TraceAttributes {
+  const name = errorClassOf(error);
+  const errorClass = ["Error", "TypeError", "RangeError", "AbortError", "DatabaseError", "DrizzleQueryError"].includes(name)
+    ? name : boundedErrorClass(error);
+  const code = sqlState(error);
+  return { error_class: errorClass, ...(code ? { sqlstate: code } : {}) };
 }
 
 /** The violated constraint's name from the driver error chain (an identifier, never a value). */

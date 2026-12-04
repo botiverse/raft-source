@@ -97,6 +97,8 @@ export interface RequestMethodMap {
   "list-runners": { params: void; result: ListRunnersResult };
   "restart-service": { params: RestartServiceParams | void; result: RestartServiceResult };
   "upgrade-start": { params: UpgradeStartParams; result: UpgradeStartResult };
+  /** #140: download an upgrade ahead of time; runs nothing (upgradePrefetch.ts). */
+  "upgrade-prefetch": { params: UpgradePrefetchParams; result: import("@botiverse/raft-shared").ComputerUpgradePrefetchResult };
   "reset-service": { params: void; result: ResetServiceResult };
   "reset-runner": { params: { serverId: string }; result: ResetRunnerResult };
 }
@@ -343,7 +345,20 @@ export type UpgradeStartParams =
        * before the installer is spawned. Absent: no drain, as before.
        */
       drain?: { deadlineMs: number };
+      /**
+       * #140: free bytes where the installer keeps its files, read by the
+       * runner. With it, an upgrade that would not fit is refused with
+       * `disk_full` before the installer is spawned. Absent: not checked.
+       */
+      diskAvailableBytes?: number;
     };
+
+/** #140: the runner's `upgrade-prefetch` request, once its agents were quiet. */
+export interface UpgradePrefetchParams {
+  targetVersion: string;
+  /** Free bytes where the installer keeps its files; null when the runner could not read them. */
+  diskAvailableBytes: number | null;
+}
 
 
 /**

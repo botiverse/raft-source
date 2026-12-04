@@ -200,6 +200,7 @@ async function routeMachineLocal<F>(
   if (isMachineLocal()) {
     if (incomingReplay === "invalid") {
       addMachineAffinityTrace("owner_not_local", machineId, { replay_signature_valid: false });
+      // refusal-ok: top-level machineAffinityRoute names the affinity outcome (machineLocalReplay.test.ts reads it); refuse() has no such field
       res.status(400).json({
         error: "Invalid internal replay signature",
         code: "invalid_replica_replay_signature",
@@ -213,6 +214,7 @@ async function routeMachineLocal<F>(
 
   if (incomingReplay === "valid") {
     addMachineAffinityTrace("owner_not_local", machineId);
+    // refusal-ok: top-level machineAffinityRoute names the affinity outcome (machineLocalReplay.test.ts reads it); refuse() has no such field
     res.status(409).json({
       error: "Machine is not connected to this replica",
       code: "machine_owner_not_local",
@@ -222,6 +224,7 @@ async function routeMachineLocal<F>(
   }
   if (incomingReplay === "invalid") {
     addMachineAffinityTrace("owner_not_local", machineId, { replay_signature_valid: false });
+    // refusal-ok: top-level machineAffinityRoute names the affinity outcome (machineLocalReplay.test.ts reads it); refuse() has no such field
     res.status(400).json({
       error: "Invalid internal replay signature",
       code: "invalid_replica_replay_signature",
@@ -542,6 +545,17 @@ function sendReplayFailureHandled(attempt: ReplayAttempt, res: Response): "handl
   return "handled";
 }
 
+/**
+ * The owner decides the request's ingress again (lib/requestIngress.ts) from
+ * these headers, so they carry the origin secret, X-Forwarded-For and the
+ * CloudFront-Viewer-* headers as received. The replay goes straight to the
+ * owner's private endpoint (no ALB appends a hop), so the owner's `req.ip`
+ * (`trust proxy 1`, the rightmost X-Forwarded-For hop) is the first hop's:
+ * a `cloudfront` or `direct` request keeps its ingress and visitor. A `ga`
+ * request arrives on the owner's server port, not GA_INGRESS_LOCAL_PORT, so it
+ * is `direct` there, with the same visitor and rate-limit address (with no
+ * secret configured a `direct` request has no viewerIp; rateLimitIp still matches).
+ */
 export function buildReplayHeaders(req: Request, machineId: string, body: BodyInit | undefined): Headers {
   const headers = new Headers();
   for (const [name, value] of Object.entries(req.headers)) {
@@ -556,6 +570,10 @@ export function buildReplayHeaders(req: Request, machineId: string, body: BodyIn
   if (body !== undefined && !headers.has("content-type")) {
     headers.set("content-type", "application/json");
   }
+  // The owner answers uncompressed: fetch would decode a compressed body but
+  // keep its Content-Encoding, and this replica compresses the final answer
+  // itself (middleware/responseCompression).
+  headers.set("accept-encoding", "identity");
   const activeTraceContext = getCurrentTraceContext();
   if (activeTraceContext) {
     // Bind the owner-replica server span to this exact ingress span. Forwarding
@@ -586,10 +604,12 @@ export function signReplicaRequestHeaders(method: string, url: string, subject: 
   };
 }
 
-function copyReplayResponseHeaders(response: globalThis.Response, res: Response): void {
+export function copyReplayResponseHeaders(response: globalThis.Response, res: Response): void {
   for (const [name, value] of response.headers) {
     const lower = name.toLowerCase();
     if (HOP_BY_HOP_HEADERS.has(lower)) continue;
+    // The body was read decoded (response.arrayBuffer()), so its encoding no longer applies.
+    if (lower === "content-encoding") continue;
     res.setHeader(name, value);
   }
 }

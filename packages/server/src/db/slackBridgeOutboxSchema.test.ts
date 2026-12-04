@@ -2,7 +2,6 @@ import { dbTest as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { eq } from "drizzle-orm";
 import { getDb } from "./index";
-import { closeTestDatabase } from "../test/integration/database";
 import {
   channels,
   externalDeliveryAttempts,
@@ -15,10 +14,6 @@ import {
   users,
 } from "./schema";
 
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 test("Slack Bridge outbox schema closes FIFO, lease, attempt, decision, and link shapes", async ({ db: database }) => {
 

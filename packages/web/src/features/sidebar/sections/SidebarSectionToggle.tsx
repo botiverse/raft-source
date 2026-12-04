@@ -4,6 +4,7 @@ import type { ButtonHTMLAttributes } from "react";
 import { SidebarSectionDragHandleContext } from "./sidebarSectionDragHandleContext";
 import { SidebarBrowserInUseMark } from "../rows/SidebarBrowserInUseMark";
 import type { SidebarBrowserInUse } from "../rows/SidebarBrowserInUseMark";
+import { longPressOwnerProps } from "../../../lib/longPressOwner";
 
 // Stryker disable all: drag-id helpers are exercised through source contracts and manual/browser DnD; the command-runner mutation oracle cannot synthesize dnd-kit pointer flows.
 // A collapsible section title (raft-ui SidebarSectionDisclosure) that is also
@@ -31,6 +32,8 @@ export function SidebarSectionToggle<K extends string>({
       className="cursor-default"
       {...sortable?.attributes}
       {...sortable?.listeners}
+      // A hold arms the section's drag: its tooltips leave it alone (DS Tooltip › Touch screens).
+      {...longPressOwnerProps(sortable !== null)}
       {...props}
       onClick={handleClick}
     >

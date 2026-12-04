@@ -892,6 +892,7 @@ export function runOpenCodeModelsCommand(
     encoding: "utf8",
     timeout: 5000,
     shell: false,
+    windowsHide: true,
   });
   return {
     status: result.status,
@@ -980,6 +981,7 @@ function resolveWindowsOpenCodePackageEntry(commandPath: string | null, deps: Op
         encoding: "utf8",
         stdio: ["ignore", "pipe", "ignore"],
         env,
+        windowsHide: true,
       })).trim();
       if (globalRoot) {
         for (const pkg of OPENCODE_NPM_PACKAGES) candidates.push(...opencodePackageEntryCandidates(winPath.join(globalRoot, pkg)));

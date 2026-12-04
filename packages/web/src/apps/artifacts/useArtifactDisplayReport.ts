@@ -4,24 +4,26 @@ import type { RefObject } from "react";
 import { displayReportShownFile, displayReportText, measureDisplayReportFacts } from "./artifactDisplayReport";
 import { useArtifactComments } from "./ArtifactCommentsContext";
 import { useArtifactListCompose } from "./artifactListCompose";
+import { useArtifactPhoneTalk } from "./artifactPhoneTalkContext";
 
 /**
- * Doesn't display well here (#proj-workspace:#243): no dialog of its own. Chosen, the viewer measures
- * the page as it is now (in `page`, the surface's content box, before the list takes any of its
- * width) and opens the comment list (the phone's comments sheet) with its ordinary box at the foot
- * focused, its lines in it (artifactDisplayReport's fixed English, then an empty line, the caret at the
- * end), on the whole Artifact as everything that box posts (artifactListCompose `composeInList`; the
- * lines name the file shown of a multi-file one). The rest is that box's: @, images, Send.
+ * Doesn't display well here (#proj-workspace:#243): opens the comment list (or on phone talk-bar
+ * layout, the talk bar's one-line reply box) prefilled with measured display facts.
  * Null where the reader may not comment (`capabilities.comment`).
  */
 export function useArtifactDisplayReport(page: RefObject<HTMLElement | null>): (() => void) | null {
   const comments = useArtifactComments();
   const data = comments?.data ?? null;
-  const shownPath = comments?.shownPath ?? null;
+  // The file the frame is on (a link in the page may have opened another of the set's), else the one opened.
+  const shownPath = comments ? comments.framePage.path ?? comments.shownPath : null;
   const composeInList = useArtifactListCompose()?.composeInList;
+  const phoneTalk = useArtifactPhoneTalk();
+  const phoneOpenWithText = phoneTalk?.enabled ? phoneTalk.openComposerWithText : null;
   const report = useCallback(() => {
-    if (!data || !composeInList) return;
-    composeInList(`${displayReportText(measureDisplayReportFacts(page.current, data.card.version), displayReportShownFile(data, shownPath))}\n\n`);
-  }, [data, shownPath, composeInList, page]);
-  return data?.capabilities.comment && composeInList ? report : null;
+    if (!data) return;
+    const text = `${displayReportText(measureDisplayReportFacts(page.current, data.card.version), displayReportShownFile(data, shownPath))}\n\n`;
+    if (phoneOpenWithText) phoneOpenWithText(text);
+    else composeInList?.(text);
+  }, [data, shownPath, composeInList, phoneOpenWithText, page]);
+  return data?.capabilities.comment && (phoneOpenWithText || composeInList) ? report : null;
 }

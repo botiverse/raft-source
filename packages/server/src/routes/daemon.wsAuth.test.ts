@@ -13,7 +13,7 @@ import { getDb } from "../db/index";
 import { computers, machines, serverMembers, servers, users } from "../db/schema";
 import { setupMachineWebSocket } from "./daemon";
 import { createServer as createRaftServer, addMember } from "../services/serverService";
-import { registerMachine } from "../services/machineService";
+import { extractApiKeyFingerprint, registerMachine } from "../services/machineService";
 import {
   generateComputerApiKeyMaterial,
   extractComputerApiKeyPrefix,
@@ -23,7 +23,10 @@ import type { AgentOrchestrator } from "../services/agentOrchestrator";
 import {
   MACHINE_CONNECT_FAILURES_PER_ADDRESS_MAX,
   MACHINE_CONNECT_RATE_LIMIT_MAX,
+  MACHINE_CONNECT_VERSION_REFUSAL_TTL_SECONDS,
   __resetMachineConnectRateLimitForTests,
+  cachedMachineConnectRejection,
+  rememberMachineConnectVersionRefusal,
 } from "../services/machineConnectRateLimit";
 import { __resetDrainStateForTests, markDraining } from "../services/drainState";
 
@@ -73,17 +76,9 @@ const capturingTracer = {
   },
 };
 
-// Task #374: which machine ids the stub treats as held duplicates.
-const heldDuplicateMachineIds = new Set<string>();
-const handshakeHoldChecks: string[] = [];
-
 const noopOrchestrator = {
   registerMachine: async (...args: unknown[]) => {
     registeredPrincipalKinds.push(String(args[4] ?? "unknown"));
-  },
-  refuseHeldDuplicateAtHandshake: async (machineId: string) => {
-    handshakeHoldChecks.push(machineId);
-    return heldDuplicateMachineIds.has(machineId);
   },
   handleMachineMessage: async () => {},
   handleMachineDisconnect: async () => {},
@@ -104,7 +99,7 @@ async function seedUser(): Promise<string> {
   return u.id;
 }
 
-type ConnectResult = { status?: number; reason?: string; open?: boolean; firstMessage?: unknown; upgradeHeaders?: Record<string, string | string[] | undefined> };
+type ConnectResult = { status?: number; reason?: string; refusalCode?: string; open?: boolean; firstMessage?: unknown; upgradeHeaders?: Record<string, string | string[] | undefined> };
 
 function attemptConnect(
   key: string | null,
@@ -136,9 +131,10 @@ function attemptConnect(
     ws.on("unexpected-response", (_req, res) => {
       clearTimeout(timer);
       const raw = res.headers["slock-reason"];
+      const code = res.headers["slock-refusal-code"];
       res.resume();
       ws.terminate();
-      finish({ status: res.statusCode, reason: Array.isArray(raw) ? raw[0] : raw });
+      finish({ status: res.statusCode, reason: Array.isArray(raw) ? raw[0] : raw, ...(code ? { refusalCode: Array.isArray(code) ? code[0] : code } : {}) });
     });
     // task #1268: the 101 response pre-reads the server capabilities for the daemon.
     let upgradeHeaders: Record<string, string | string[] | undefined> = {};
@@ -238,6 +234,8 @@ test("computer key with no matching row → 401 computer_not_found", async () =>
   assert.equal(res.reason, "computer_not_found");
   assertRejectSpanContract("computer_not_found", "computer_lookup");
   assert.equal(lastSpan().startAttrs.api_key_fingerprint !== undefined, true);
+  // #triage:#602 B2: a key that matched no Computer carries no ids (never guessed).
+  for (const attr of ["computer_id", "machine_id", "server_id", "revoked_at"]) assert.equal(lastSpan().endAttrs?.[attr], undefined, attr);
 });
 
 test("revoked computer attachment → 401 computer_revoked", async () => {
@@ -245,19 +243,29 @@ test("revoked computer attachment → 401 computer_revoked", async () => {
   const server = await createRaftServer("Revoked Co", `ws-rev-${randomUUID()}`, userId);
   const { machine } = await registerMachine(server.id, userId, "m");
   const mat = await generateComputerApiKeyMaterial();
-  await getDb().insert(computers).values({
+  const revokedAt = new Date("2026-11-20T03:06:37.355Z");
+  const [row] = await getDb().insert(computers).values({
     serverId: server.id,
     name: "revoked-box",
     apiKeyHash: mat.apiKeyHash,
     apiKeyPrefix: mat.apiKeyPrefix,
     attachedByUserId: userId,
     machineId: machine.id,
-    revokedAt: new Date(),
-  });
+    revokedAt,
+  }).returning({ id: computers.id });
   const res = await attemptConnect(mat.apiKey);
   assert.equal(res.status, 401);
   assert.equal(res.reason, "computer_revoked");
+  assert.equal(res.refusalCode, undefined, "no listed code beside a reason that is one");
   assertRejectSpanContract("computer_revoked", "computer_lookup");
+  // #triage:#602 B2: the refused key names the Computer it proved to be, so a machine still retrying with a
+  // revoked key is visible. Ids and the revoke time only: nothing derived from the key on the end attrs.
+  const end = lastSpan().endAttrs ?? {};
+  assert.equal(end.computer_id, row!.id);
+  assert.equal(end.machine_id, machine.id);
+  assert.equal(end.server_id, server.id);
+  assert.equal(end.revoked_at, revokedAt.toISOString());
+  for (const value of Object.values(end)) assert.ok(!String(value).includes(mat.apiKey.slice(0, 12)), "no key material on the span end");
 });
 
 test("a revoked key's rejection is remembered: the next attempt gets the same 401 without verifying; an unlinked one is not remembered", async () => {
@@ -279,6 +287,7 @@ test("a revoked key's rejection is remembered: the next attempt gets the same 40
   assertRejectSpanContract("computer_revoked", "computer_lookup");
   assert.equal(lastSpan().endAttrs?.rejection_cached, true);
   assert.equal(lastSpan().endAttrs?.argon2_verify_count, 0, "no verify for a remembered rejection");
+  assert.equal(lastSpan().endAttrs?.machine_id, machine.id, "a remembered rejection still names the machine (B2)");
 
   const unlinked = await generateComputerApiKeyMaterial();
   await getDb().insert(computers).values({
@@ -411,7 +420,38 @@ test("live attachment whose server is soft-deleted → 401 server_not_found", as
   const res = await attemptConnect(mat.apiKey);
   assert.equal(res.status, 401);
   assert.equal(res.reason, "server_not_found");
+  assert.equal(res.refusalCode, "server_deleted", "the listed code beside the reason older runners read");
   assertRejectSpanContract("server_not_found", "computer_lookup");
+  // Answered again from the rejection cache: the same reason and code.
+  const again = await attemptConnect(mat.apiKey);
+  assert.deepEqual([again.status, again.reason, again.refusalCode], [401, "server_not_found", "server_deleted"]);
+});
+
+// server_deleted only for a key that authenticated for its server (Tenny/Warden, wg-ax task 66).
+async function deletedServerComputer(label: string, extra: { revokedAt?: Date; wrongHash?: boolean } = {}) {
+  const userId = await seedUser();
+  const server = await createRaftServer(`${label} Co`, `ws-${label}-${randomUUID()}`, userId);
+  const { machine } = await registerMachine(server.id, userId, `${label}-m`);
+  const present = await generateComputerApiKeyMaterial();
+  const other = await generateComputerApiKeyMaterial();
+  await getDb().insert(computers).values({
+    serverId: server.id,
+    name: `${label}-box`,
+    apiKeyHash: extra.wrongHash ? other.apiKeyHash : present.apiKeyHash,
+    apiKeyPrefix: extractComputerApiKeyPrefix(present.apiKey),
+    attachedByUserId: userId,
+    machineId: machine.id,
+    ...(extra.revokedAt ? { revokedAt: extra.revokedAt } : {}),
+  });
+  await getDb().update(servers).set({ deletedAt: new Date() }).where(eq(servers.id, server.id));
+  return present.apiKey;
+}
+
+test("a deleted server: a key that doesn't verify gets today's computer_key_hash_mismatch, a revoked one computer_revoked, neither with Slock-Refusal-Code", async () => {
+  const mismatch = await attemptConnect(await deletedServerComputer("del-mm", { wrongHash: true }));
+  assert.deepEqual([mismatch.status, mismatch.reason, mismatch.refusalCode], [401, "computer_key_hash_mismatch", undefined]);
+  const revoked = await attemptConnect(await deletedServerComputer("del-rev", { revokedAt: new Date() }));
+  assert.deepEqual([revoked.status, revoked.reason, revoked.refusalCode], [401, "computer_revoked", undefined]);
 });
 
 test("valid computer attachment → 101 accepted; span carries ids, never the key", async () => {
@@ -490,7 +530,6 @@ test("draining → 503 server_draining before any auth work, even for a valid ke
     machineId: machine.id,
   });
   const verify = vi.spyOn(argon2, "verify");
-  const holdChecksBefore = handshakeHoldChecks.length;
   const registeredBefore = registeredPrincipalKinds.length;
   markDraining();
   try {
@@ -498,7 +537,6 @@ test("draining → 503 server_draining before any auth work, even for a valid ke
     assert.equal(res.status, 503);
     assert.equal(res.reason, "server_draining");
     assert.equal(verify.mock.calls.length, 0, "no argon2 verify on a draining task");
-    assert.equal(handshakeHoldChecks.length, holdChecksBefore, "no orchestrator handshake check");
     assert.equal(registeredPrincipalKinds.length, registeredBefore, "nothing registered");
     const span = lastSpan();
     assert.equal(span.ended, true);
@@ -513,44 +551,45 @@ test("draining → 503 server_draining before any auth work, even for a valid ke
   assert.equal((await attemptConnect(mat.apiKey)).open, true);
 });
 
-// Task #374: a held duplicate must be refused before the upgrade. A daemon
-// resets its reconnect backoff when a socket opens, so an after-open close
-// makes an old daemon retry at once; a rejected handshake never opens.
-test("task #374: a held duplicate machine is refused with 409 before the upgrade and never registers", async () => {
+// A Computer refused on `ready` for its version: for a minute its key is
+// answered at the handshake, before any verification, with a refusal that
+// never opens a socket (an open resets the daemon's backoff; a refused
+// handshake lets it grow). After that, the same key connects again (a
+// reinstalled Computer reuses it).
+test("a key refused for its Computer version is short-circuited at the handshake for a minute, then verified again", async () => {
   const userId = await seedUser();
-  const server = await createRaftServer("Dup Co", `ws-dup-${randomUUID()}`, userId);
+  const server = await createRaftServer("Version Refused Co", `ws-vr-${randomUUID()}`, userId);
   await addMember(server.id, userId, "owner");
-  const { machine } = await registerMachine(server.id, userId, "dup-m");
+  const { machine } = await registerMachine(server.id, userId, "vr-m");
   const mat = await generateComputerApiKeyMaterial();
   await getDb().insert(computers).values({
     serverId: server.id,
-    name: "dup-box",
+    name: "vr-box",
     apiKeyHash: mat.apiKeyHash,
     apiKeyPrefix: mat.apiKeyPrefix,
     attachedByUserId: userId,
     machineId: machine.id,
   });
-  heldDuplicateMachineIds.add(machine.id);
+  const fingerprint = extractApiKeyFingerprint(mat.apiKey);
+  await rememberMachineConnectVersionRefusal(fingerprint);
+  const verify = vi.spyOn(argon2, "verify");
   const registeredBefore = registeredPrincipalKinds.length;
   try {
     const res = await attemptConnect(mat.apiKey);
     assert.equal(res.status, 409);
-    assert.equal(res.reason, "duplicate_machine_connection_held");
-    assert.notEqual(res.open, true, "the socket never opens, so the daemon's backoff is not reset");
-    assert.equal(registeredPrincipalKinds.length, registeredBefore, "nothing is registered or replaced");
-    assert.ok(handshakeHoldChecks.includes(machine.id));
-    const span = lastSpan();
-    assert.equal(span.endAttrs?.outcome, "refused");
-    assert.equal(span.endAttrs?.reason, "duplicate_machine_connection_held");
-    assert.equal(span.endAttrs?.machine_id, machine.id);
-    assert.doesNotMatch(JSON.stringify(span), new RegExp(mat.apiKey));
+    assert.equal(res.reason, "computer_version_unsupported");
+    assert.notEqual(res.open, true, "the socket never opens");
+    assert.equal(verify.mock.calls.length, 0, "no key verification");
+    assert.equal(registeredPrincipalKinds.length, registeredBefore, "nothing registered");
+    assert.equal(lastSpan().endAttrs?.reason, "computer_version_unsupported");
   } finally {
-    heldDuplicateMachineIds.delete(machine.id);
+    verify.mockRestore();
   }
 
-  // Control: once the hold is gone the same key upgrades normally.
-  const ok = await attemptConnect(mat.apiKey);
-  assert.equal(ok.open, true);
+  // Past the window (remembered longer ago than the TTL): verified and accepted.
+  __resetMachineConnectRateLimitForTests();
+  await rememberMachineConnectVersionRefusal(fingerprint, Date.now() - (MACHINE_CONNECT_VERSION_REFUSAL_TTL_SECONDS + 1) * 1000);
+  assert.equal((await attemptConnect(mat.apiKey)).open, true);
 });
 
 test("argon2 cost on the auth span: 0 when no candidate, 1 on a legacy key's first connect, 0 from the auth cache", async () => {
@@ -572,16 +611,18 @@ test("argon2 cost on the auth span: 0 when no candidate, 1 on a legacy key's fir
   assert.equal(lastSpan().endAttrs?.argon2_verify_count, 0);
 });
 
-test("legacy query-string key remains accepted during daemon rollout", async () => {
+test("a ?key= query-string key is not read: only Authorization: Bearer authenticates", async () => {
   const userId = await seedUser();
   const server = await createRaftServer("Legacy Query Co", `ws-lq-${randomUUID()}`, userId);
   await addMember(server.id, userId, "owner");
   const { apiKey } = await registerMachine(server.id, userId, "legacy-query-m");
 
   const res = await attemptConnect(apiKey, "query");
-  assert.equal(res.open, true);
-  assert.equal(lastSpan().endAttrs?.outcome, "accepted");
-  assert.equal(registeredPrincipalKinds.at(-1), "legacy_machine");
+  assert.equal(res.status, 401);
+  assert.equal(res.reason, "missing_key");
+  assert.notEqual(res.open, true);
+  // The same key in the header connects.
+  assert.equal((await attemptConnect(apiKey)).open, true);
 });
 
 test("task #1268: the accepted 101 response carries Raft-Server-Capabilities with runtime-detection-async-v1, matching machine:context", async () => {
@@ -687,6 +728,16 @@ test("a key that verified before still connects from an address whose failure bu
 // MUST be the last test: it closes the DB to force the auth lookup to throw,
 // exercising the exception branch (500). The `afterAll` hook tolerates the
 // already-closed DB.
+// Closes the test database: it runs next to last, before the other test that does.
+test("a deleted server whose lookup fails: a 500 without Slock-Refusal-Code, and nothing remembered", async () => {
+  const apiKey = await deletedServerComputer("del-fail");
+  await closeTestDatabase();
+  const res = await attemptConnect(apiKey);
+  assert.equal(res.status, 500);
+  assert.equal(res.refusalCode, undefined);
+  assert.equal(await cachedMachineConnectRejection(extractApiKeyFingerprint(apiKey)!), null);
+});
+
 test("auth resolution throws → 500; span ended outcome=error reason=exception, no leak", async () => {
   const { apiKey } = await generateComputerApiKeyMaterial();
   await closeTestDatabase();
@@ -702,4 +753,3 @@ test("auth resolution throws → 500; span ended outcome=error reason=exception,
   assert.equal(dump.includes(apiKey), false);
   assert.equal(dump.includes("sk_computer_"), false);
 });
-

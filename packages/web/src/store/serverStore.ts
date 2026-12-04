@@ -1,9 +1,10 @@
 import { create } from "zustand";
+import { applyRailPlacesResponse } from "./railPlacesStore";
 import api from "../api/client";
 import { getRwRead } from "../api/overloadRetry";
 import { saveLastCounts } from "./lastCounts";
 import { getCurrentPrincipalId } from "./principalRuntime";
-import { parseChannelSideLayout } from "@botiverse/raft-shared";
+import { canReadBillingSummary, hasServerCapability, parseChannelSideLayout } from "@botiverse/raft-shared";
 import type { ChannelSideLayout, GuestChannelField, RaftThemeId, ServerRole } from "@botiverse/raft-shared";
 import {
   DEFAULT_SIDEBAR_ORDER,
@@ -15,6 +16,8 @@ import type {
 } from "./events/serverEvents";
 import { serverPersistence } from "./serverPersistenceRegistry";
 import { triggerServerReset } from "./serverResetRegistry";
+import { placeFor } from "../hooks/placeMemory";
+import { activateServerView, getPinnedServerViewId, isSecondaryServerView, shouldActivateServerView } from "../host/serverViews";
 import { currentActorScope, humanActorRow, registerLocalActorLookup, upsertActorsIfCurrent } from "./localTables/actorResolve";
 import { setAuthTraceServerIdGetter } from "../utils/webAuthTrace";
 import { setProductEventServerIdGetter } from "../analytics/track";
@@ -37,7 +40,9 @@ import {
 } from "./sidebarSections";
 import type { SidebarCustomSection, SidebarSectionPlacement } from "./sidebarSections";
 import { localTableSession, writeServerList } from "./localTables/storeWriters";
+import { bootListKey, coalesce, loadedWithin, noteFreshLoad, settleInFlightLoader } from "./bootLoaderCache";
 
+export { bootListKey, coalesce, loadedWithin, noteFreshLoad, resetInFlightLoadersForTest, settleInFlightLoader } from "./bootLoaderCache";
 export type { SidebarCustomSection, SidebarSectionPlacement } from "./sidebarSections";
 
 interface SidebarSectionUpdateQueue {
@@ -194,70 +199,6 @@ function takeEarlyServerList(): Promise<Server[]> | null {
   }
 }
 
-/**
- * Coalesces concurrent async loaders by key: a second call while a first is
- * still in flight awaits the same promise instead of issuing a duplicate
- * request. Keyed per logical resource (and cleared on completion), so a later
- * genuine refresh still fetches.
- */
-const inFlightLoaders = new Map<string, Promise<void>>();
-export function coalesce(key: string, run: () => Promise<void>): Promise<void> {
-  const existing = inFlightLoaders.get(key);
-  if (existing) return existing;
-  const promise = run().finally(() => {
-    if (inFlightLoaders.get(key) === promise) inFlightLoaders.delete(key);
-  });
-  inFlightLoaders.set(key, promise);
-  return promise;
-}
-
-/**
- * When each boot list last loaded successfully, by its coalesce key. The
- * connect / first-join reloads skip a list loaded moments ago by the boot
- * path (same request, same answer); reconnects and events always read again.
- */
-const freshLoads = new Map<string, number>();
-/** The keys both sides use (the loaders mark, socketBridge checks). */
-export const bootListKey = {
-  servers: "servers:list",
-  sidebarOrder: (serverId: string, epoch: number) => `sidebar-order:${serverId}:${epoch}`,
-  channels: (serverId: string, epoch: number) => `channels:${serverId}:${epoch}`,
-};
-export function noteFreshLoad(key: string): void {
-  freshLoads.set(key, Date.now());
-}
-export function loadedWithin(key: string, ms: number): boolean {
-  const at = freshLoads.get(key);
-  return at !== undefined && Date.now() - at <= ms;
-}
-
-/**
- * Let the coalesced load under `key` land, if one is in flight. A reload that
- * must reflect something learnt now (sync/changes) waits for it and then
- * issues its own request, instead of joining one sent earlier.
- */
-export async function settleInFlightLoader(key: string): Promise<void> {
-  await inFlightLoaders.get(key)?.catch(() => undefined);
-}
-
-/**
- * Drop every in-flight coalescing window.
- *
- * `inFlightLoaders` lives in this module rather than in store state, so it is
- * invisible to `useServerStore.setState(reset)` and survives between tests. A
- * test that stubs `api` with a promise that never settles therefore strands the
- * window for every later test in the same file, which then silently reads the
- * earlier request instead of issuing its own. Tests that stub `api` must call
- * this in their setup so each case starts with no inherited window.
- *
- * Test-only seam: production has no caller, and clearing the map cannot change
- * behaviour for a real page, where a settled window is already deleted by the
- * `finally` above.
- */
-export function resetInFlightLoadersForTest(): void {
-  inFlightLoaders.clear();
-}
-
 interface ServerState {
   servers: Server[];
   current: Server | null;
@@ -328,10 +269,27 @@ interface ServerState {
     role: ServerRole,
     options?: { serverId?: string; onlyIfRole?: ServerRole },
   ) => Promise<"updated" | "changed" | "skipped">;
-  removeMember: (userId: string) => Promise<void>;
+  /** `revokeComputerIds`: disconnect these Computers the member is the Attached by of with the removal (the removal impact's `attachedComputers`; the server refuses a different live set). */
+  removeMember: (userId: string, options?: { revokeComputerIds?: readonly string[] }) => Promise<void>;
   loadUsage: () => Promise<void>;
   loadBilling: () => Promise<void>;
+  /**
+   * Billing for a surface that only needs it present, not re-read: reads it
+   * when this server has none yet (or its last read is older than
+   * `BILLING_REUSE_MS`), else keeps what is there. Changes arrive through
+   * `server:plan-updated` and the Stripe return refresh, which call
+   * `loadBilling` directly.
+   */
+  ensureBilling: () => Promise<void>;
 }
+
+/**
+ * How long an opened channel reuses the billing already read for this server
+ * instead of asking again. Bounds how stale a missed `server:plan-updated`
+ * (sent while the socket was down) can leave the plan the channel shows.
+ */
+export const BILLING_REUSE_MS = 5 * 60_000;
+const billingKey = (serverId: string, epoch: number) => `billing:${serverId}:${epoch}`;
 
 function normalizeSidebarSortMode(value: unknown): SidebarOrderPreferences["channelSortMode"] {
   return value === "recent" || value === "az" || value === "manual" ? value : "manual";
@@ -438,8 +396,11 @@ function applyServerSwitch(
   set: (partial: Partial<ServerState>) => void,
   get: () => ServerState
 ) {
-  serverPersistence.writeLastServerSlug(server.slug);
+  const pinnedId = getPinnedServerViewId();
+  if (pinnedId !== null && server.id !== pinnedId) return;
+  if (!isSecondaryServerView()) serverPersistence.writeLastServerSlug(server.slug);
   applyServerDomainEvent({ kind: "patch", patch: "current-set", server }, set, get);
+  const canViewSettings = hasServerCapability(server.role, "viewServerSettings");
   set({
     members: [],
     membersLoadError: false,
@@ -448,12 +409,12 @@ function applyServerSwitch(
     billing: null,
     loadingBilling: true,
     settings: null,
-    loadingSettings: true,
+    loadingSettings: canViewSettings,
   });
   triggerServerReset();
   get().loadMembers();
   if (hasChatSurfaces()) get().loadSidebarOrder();
-  void get().loadSettings();
+  if (canViewSettings) void get().loadSettings();
 }
 
 /** The current server is not one of this person's any more: no current server, nothing of it kept. */
@@ -538,7 +499,7 @@ export const useServerStore = create<ServerState>((set, get) => ({
     // Boot-time fan-in: layout bootstrap, server-list refreshers and other
     // stores can all trigger this within the same window; coalesce concurrent
     // calls onto one request (later genuine refreshes still fetch).
-    if (options.fresh) await inFlightLoaders.get("servers:list")?.catch(() => undefined);
+    if (options.fresh) await settleInFlightLoader("servers:list");
     const early = options.fresh ? null : takeEarlyServerList();
     return coalesce("servers:list", async () => {
       const session = localTableSession();
@@ -646,13 +607,16 @@ export const useServerStore = create<ServerState>((set, get) => ({
   },
 
   setCurrent: (server) => {
+    const pinnedId = getPinnedServerViewId();
+    if (pinnedId !== null && server.id !== pinnedId) return;
     unconfirmedCurrentId = null;
     applyServerSwitch(server, set, get);
   },
 
   setCurrentFromDevice: (server) => {
     // Only before the network's list and any other choice of server.
-    if (!get().loading || get().current) return false;
+    const pinnedId = getPinnedServerViewId();
+    if (!get().loading || get().current || (pinnedId !== null && server.id !== pinnedId)) return false;
     applyServerSwitch(server, set, get);
     unconfirmedCurrentId = server.id;
     return true;
@@ -676,6 +640,10 @@ export const useServerStore = create<ServerState>((set, get) => ({
   createServer: async (name, slug) => {
     const { data } = await api.post("/servers", { name, slug });
     const server: Server = { ...data, role: "owner" };
+    if (shouldActivateServerView(server.id, get().current?.id ?? null)) {
+      applyServerDomainEvent({ kind: "patch", patch: "server-upsert", server }, set, get);
+      if (await activateServerView(server, placeFor(server.slug))) return server;
+    }
     applyServerSwitch(server, set, get);
     return server;
   },
@@ -691,6 +659,9 @@ export const useServerStore = create<ServerState>((set, get) => ({
     const joined = get().servers.find((s) => s.slug === slug);
     if (!joined) {
       throw new Error("server.community.missingAfterJoin");
+    }
+    if (shouldActivateServerView(joined.id, get().current?.id ?? null)) {
+      if (await activateServerView(joined, placeFor(joined.slug))) return joined;
     }
     applyServerSwitch(joined, set, get);
     return joined;
@@ -818,6 +789,7 @@ export const useServerStore = create<ServerState>((set, get) => ({
       try {
         const { data } = await api.get(`/servers/${serverId}/sidebar-order`);
         if (get().serverEpoch !== epoch) return;
+        applyRailPlacesResponse(serverId, data);
         applyServerDomainEvent({
           kind: "hydrate",
           source: "sidebar-order",
@@ -941,6 +913,7 @@ export const useServerStore = create<ServerState>((set, get) => ({
             applyServerDomainEvent({ kind: "patch", patch: "sidebar-order-set", sidebarOrder }, set, get);
           }
           const status = (error as { response?: { status?: number } }).response?.status;
+          // refusal-ok: status only: a 409 is the order changed meanwhile: read it again.
           if (status === 409) void get().loadSidebarOrder();
         }
       }
@@ -995,10 +968,13 @@ export const useServerStore = create<ServerState>((set, get) => ({
     return "updated";
   },
 
-  removeMember: async (userId) => {
+  removeMember: async (userId, options) => {
     const { current } = get();
     if (!current) return;
-    await api.delete(`/servers/${current.id}/members/${userId}`);
+    const revokeComputerIds = options?.revokeComputerIds ?? [];
+    await api.delete(`/servers/${current.id}/members/${userId}`, revokeComputerIds.length > 0
+      ? { data: { revokeComputers: true, computerIds: revokeComputerIds } }
+      : undefined);
     set((state) => ({
       members: state.members.filter((member) => member.userId !== userId),
     }));
@@ -1032,17 +1008,29 @@ export const useServerStore = create<ServerState>((set, get) => ({
     }
     // ChatPanel, the socket bridge and settings surfaces all ask for billing
     // on the same boot/server switch (x2-3 concurrent on staging); share one.
-    await coalesce(`billing:${serverId}:${epoch}`, async () => {
+    const key = billingKey(serverId, epoch);
+    await coalesce(key, async () => {
       set({ loadingBilling: true });
       try {
         const { data } = await api.get("/billing/subscription");
         if (get().serverEpoch !== epoch) return;
+        noteFreshLoad(key);
         set({ billing: data, loadingBilling: false });
       } catch {
         if (get().serverEpoch !== epoch) return;
         set({ loadingBilling: false });
       }
     });
+  },
+
+  ensureBilling: async () => {
+    const { billing, current, serverEpoch } = get();
+    // A member or guest gets 403 here (no viewBilling) and reads the plan from `current`: nothing to ensure.
+    if (current && !canReadBillingSummary(current.role)) return;
+    // Billing is cleared on every server switch, so a non-null value is this
+    // server's; the freshness key carries the epoch for the same reason.
+    if (billing && current && loadedWithin(billingKey(current.id, serverEpoch), BILLING_REUSE_MS)) return;
+    await get().loadBilling();
   },
 
 }));

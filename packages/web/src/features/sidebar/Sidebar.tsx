@@ -1,5 +1,6 @@
 import { ScrollArea, SidebarRoot } from "@botiverse/raft-ui";
-import { memo } from "react";
+import { Suspense, memo } from "react";
+import { lazyDeferred } from "../../boot/deferredUi";
 import { SettingsSearch } from "../settings/search/DeferredSettingsSearch";
 import { useSidebarData } from "./hooks/useSidebarData";
 import { useSidebarViewState } from "./hooks/useSidebarViewState";
@@ -13,14 +14,17 @@ import { useSidebarBrowserInUse } from "./hooks/useSidebarBrowserInUse";
 import { useSidebarDnd } from "./hooks/useSidebarDnd";
 import { useSidebarHomeEntries } from "./hooks/useSidebarHomeEntries";
 import { useSidebarMenuActions } from "./hooks/useSidebarMenuActions";
+import { useSidebarSelection } from "./hooks/useSidebarSelection";
 import { SidebarTopBar } from "./SidebarTopBar";
 import { SidebarComputersRail } from "./computers/SidebarComputersRail";
 import { SidebarHomeEntries } from "./rows/SidebarHomeEntries";
 import { SidebarChatSections } from "./sections/SidebarChatSections";
-import { SidebarDialogs } from "./SidebarDialogs";
-import { SidebarSectionContextMenu } from "./menus/SidebarSectionContextMenu";
-import { SidebarSurfaceContextMenu } from "./menus/SidebarSurfaceContextMenu";
-import { SidebarRowContextMenu } from "./menus/SidebarRowContextMenu";
+
+const SidebarSelectionBar = lazyDeferred(() => import("./selection/SidebarSelectionBar").then((mod) => ({ default: mod.SidebarSelectionBar })));
+const SidebarDialogs = lazyDeferred(() => import("./SidebarDialogs").then((mod) => ({ default: mod.SidebarDialogs })));
+const SidebarSectionContextMenu = lazyDeferred(() => import("./menus/SidebarSectionContextMenu").then((mod) => ({ default: mod.SidebarSectionContextMenu })));
+const SidebarSurfaceContextMenu = lazyDeferred(() => import("./menus/SidebarSurfaceContextMenu").then((mod) => ({ default: mod.SidebarSurfaceContextMenu })));
+const SidebarRowContextMenu = lazyDeferred(() => import("./menus/SidebarRowContextMenu").then((mod) => ({ default: mod.SidebarRowContextMenu })));
 
 // Stryker disable all: drag-id helpers are exercised through source contracts and manual/browser DnD; the command-runner mutation oracle cannot synthesize dnd-kit pointer flows.
 interface SidebarProps {
@@ -55,6 +59,7 @@ export const Sidebar = memo(function Sidebar({ mobileInline, hideTitle = false, 
   const home = useSidebarHomeEntries(mobileInline, data, view, route);
   const menuActions = useSidebarMenuActions(data, view, sync, items, dnd);
   const browserInUse = useSidebarBrowserInUse(data, view, items, projection);
+  const selection = useSidebarSelection(data, view, items, projection);
   const { sidebarScrollRef } = data;
   const { railMode, showSettingsRail, showComputersRail, showChatRail } = view;
   const { openSidebarSurfaceCtxMenu } = rowHandlers;
@@ -131,12 +136,22 @@ export const Sidebar = memo(function Sidebar({ mobileInline, hideTitle = false, 
               <SidebarChatSections
                 data={data} view={view} sync={sync} rowHandlers={rowHandlers} route={route}
                 createActions={createActions} items={items} projection={projection} dnd={dnd}
-                browserInUse={browserInUse}
+                browserInUse={browserInUse} selection={selection}
               />
+              {/* Selecting: room under the last row for the bar that floats over the list. */}
+              {selection.selecting ? <div aria-hidden="true" className="h-20 shrink-0" /> : null}
             </>
           ) : null /* Members is its own page with no sidebar (shellRouteLayout). */}
           </ScrollArea>
+          {/* Multi-select mode's bar, floating at the bottom of the list (Chat only). */}
+          {showChatRail && !showSettingsRail && !showComputersRail && (selection.selecting || selection.leaveConfirm) ? (
+            <Suspense fallback={null}>
+              <SidebarSelectionBar mobileInline={mobileInline} data={data} selection={selection} />
+            </Suspense>
+          ) : null}
         </div>
+        {/* Said once to a screen reader: how selecting works on entering it, and that it ended. */}
+        <span role="status" aria-live="polite" className="sr-only" data-testid="sidebar-selection-announcement">{selection.announcement}</span>
 
         {announcementSlot}
 
@@ -146,13 +161,29 @@ export const Sidebar = memo(function Sidebar({ mobileInline, hideTitle = false, 
             flyout (desktop) and the MobileTabBar's Settings tab (mobile). */}
       </SidebarRoot>
 
-      <SidebarDialogs data={data} view={view} menuActions={menuActions} />
+      {(data.showCreateChannel || data.showCreateJointChannel || view.deleteConfirm || view.archiveConfirm || view.leaveConfirm || view.sectionDialog || view.deleteSectionConfirm) ? (
+        <Suspense fallback={null}>
+          <SidebarDialogs data={data} view={view} menuActions={menuActions} />
+        </Suspense>
+      ) : null}
 
-      <SidebarSectionContextMenu data={data} view={view} sync={sync} createActions={createActions} items={items} menuActions={menuActions} />
+      {view.sectionCtxMenu ? (
+        <Suspense fallback={null}>
+          <SidebarSectionContextMenu data={data} view={view} sync={sync} createActions={createActions} items={items} menuActions={menuActions} />
+        </Suspense>
+      ) : null}
 
-      <SidebarSurfaceContextMenu data={data} view={view} sync={sync} menuActions={menuActions} />
+      {view.sidebarSurfaceCtxMenu ? (
+        <Suspense fallback={null}>
+          <SidebarSurfaceContextMenu data={data} view={view} sync={sync} menuActions={menuActions} />
+        </Suspense>
+      ) : null}
 
-      <SidebarRowContextMenu data={data} view={view} sync={sync} items={items} menuActions={menuActions} />
+      {data.ctxMenu ? (
+        <Suspense fallback={null}>
+          <SidebarRowContextMenu data={data} view={view} sync={sync} items={items} menuActions={menuActions} />
+        </Suspense>
+      ) : null}
     </>
   );
 });

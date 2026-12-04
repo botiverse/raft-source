@@ -13,7 +13,7 @@
 // non-idempotent write; the route client sends it once).
 
 import type { AgentApiClient } from "../agentApiClient";
-import { flattenManagedMcpPromptText, formatManagedMcpPromptName } from "../managedMcp";
+import { flattenManagedMcpPromptText, formatManagedMcpPromptName, formatManagedMcpWhoCanConnect } from "../managedMcp";
 import type { AgentApiManagedMcpCallResponse, AgentApiManagedMcpToolsResponse } from "../agentApiContract";
 import { failureFromClientResult, failureOutcome, opError, type RaftFailure, type RaftOutcome } from "./outcome";
 
@@ -26,6 +26,9 @@ export { formatManagedMcpPromptName as formatMcpPromptName, flattenManagedMcpPro
 
 export type RaftMcpTool = AgentApiManagedMcpToolsResponse["tools"][number];
 
+/** Per granted enabled MCP App in the runtime snapshot: active account kind and whether members can connect (RFC 087 §8). */
+export type RaftMcpApp = NonNullable<AgentApiManagedMcpToolsResponse["apps"]>[number];
+
 /** A connector this agent may use that needs reconnecting before it has tools. */
 export interface RaftMcpReconnectRequired {
   mcpServerId: string;
@@ -36,6 +39,8 @@ export interface RaftMcpCatalog {
   tools: RaftMcpTool[];
   /** Connectors that contribute no tools until someone reconnects them (empty from Servers before this field). */
   reconnectRequired: RaftMcpReconnectRequired[];
+  /** Granted enabled MCP Apps with their active account and `membersCanConnect` (empty from older Servers). */
+  apps: RaftMcpApp[];
 }
 
 /**
@@ -45,8 +50,11 @@ export interface RaftMcpCatalog {
  * is quoted on one line (`formatManagedMcpPromptName`), so a connector name
  * cannot break out of the sentence.
  */
-export function formatMcpReconnectRequired(serverName: string): string {
-  return `${formatManagedMcpPromptName(serverName)} is set up on this server but disconnected right now; someone who manages this server's integrations has to reconnect it in Raft. If a task needs it, tell the person who asked.`;
+export function formatMcpReconnectRequired(serverName: string, options?: { membersCanConnect?: boolean }): string {
+  const who = options?.membersCanConnect
+    ? `${formatManagedMcpWhoCanConnect(true, "reconnect")} in Raft`
+    : "someone who manages this server's integrations has to reconnect it in Raft";
+  return `${formatManagedMcpPromptName(serverName)} is set up on this server but disconnected right now; ${who}. If a task needs it, tell the person who asked.`;
 }
 
 function catalogText(catalog: RaftMcpCatalog): string {
@@ -57,7 +65,11 @@ function catalogText(catalog: RaftMcpCatalog): string {
     const description = tool.description ? flattenManagedMcpPromptText(tool.description) : "";
     lines.push(`- ${tool.runtimeName} (${formatManagedMcpPromptName(tool.serverName)}: ${formatManagedMcpPromptName(tool.toolName)})${description ? `: ${description}` : ""}`);
   }
-  for (const server of catalog.reconnectRequired) lines.push(formatMcpReconnectRequired(server.serverName));
+  const appById = new Map(catalog.apps.map((app) => [app.mcpServerId, app]));
+  for (const server of catalog.reconnectRequired) {
+    const app = appById.get(server.mcpServerId);
+    lines.push(formatMcpReconnectRequired(server.serverName, app?.membersCanConnect ? { membersCanConnect: true } : undefined));
+  }
   return lines.join("\n");
 }
 
@@ -68,6 +80,7 @@ export async function listMcpTools(client: Pick<AgentApiClient, "mcp">): Promise
   const catalog: RaftMcpCatalog = {
     tools: result.data.tools,
     reconnectRequired: (result.data.unavailable ?? []).map(({ mcpServerId, serverName }) => ({ mcpServerId, serverName })),
+    apps: result.data.apps ?? [],
   };
   return {
     ok: true,
@@ -101,6 +114,8 @@ export interface CallMcpToolRequest {
 export interface RaftMcpResult {
   content: AgentApiManagedMcpCallResponse["content"];
   structuredContent?: Record<string, unknown>;
+  /** Which account this call acted as (RFC 087 §8, O5). Absent for auth-less Apps and older Servers. */
+  account?: AgentApiManagedMcpCallResponse["account"];
 }
 
 function contentText(content: AgentApiManagedMcpCallResponse["content"]): string {
@@ -171,6 +186,7 @@ export async function callMcpTool(
   const data: RaftMcpResult = {
     content: result.data.content,
     ...(result.data.structuredContent ? { structuredContent: result.data.structuredContent } : {}),
+    ...(result.data.account ? { account: result.data.account } : {}),
   };
   if (result.data.isError) {
     const full = contentText(result.data.content) || `${tool.runtimeName ?? formatManagedMcpPromptName(tool.toolName)} failed`;

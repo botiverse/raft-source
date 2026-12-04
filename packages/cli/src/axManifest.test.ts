@@ -43,7 +43,7 @@ test("branded mint-site gate turns RED on a raw `as MachineCreateLock` outside m
   const path = await import("node:path");
   const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), "machine-create-lock-mint-"));
   try {
-    for (const dir of ["packages/shared/src", "packages/daemon/src", "packages/cli/src", "packages/server/src/services"]) {
+    for (const dir of ["packages/shared/src", "packages/daemon/src", "packages/cli/src", "packages/server/src/services", "apps/desktop/src"]) {
       fs.mkdirSync(path.join(fixtureRoot, dir), { recursive: true });
     }
     const cast = "export const token = Object.freeze({}) as MachineCreateLock;\n";

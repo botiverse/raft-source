@@ -7,7 +7,7 @@ import { PanelAction, PanelMeta, PanelTitle, ScrollArea, ThreadPanelBody, Thread
 import { ThreadIcon } from "@botiverse/ricons";
 import type { Message } from "../../store/messageStore";
 import MessageItem from "../../components/message/MessageItem";
-import { taskHandoffReturns } from "../../components/task/taskHandoffNotice";
+import { taskHandoffTimeline } from "../../components/task/taskHandoffNotice";
 import type { MentionEntry } from "../../components/message/MessageItem";
 import PanelHeader from "../../components/ui/PanelHeader";
 import EmptyState from "../../components/ui/EmptyState";
@@ -44,13 +44,13 @@ export function ReadOnlyThreadPanel({
     ? "flex"
     : "hidden lg:flex";
   const readOnlyParentChannelName = readOnlyData.channels.find((channel) => channel.id === readOnlyData.parentChannelId)?.name;
-  // Task hand-off cards: when each came back to whoever handed it off.
-  const handoffReturns = useMemo(() => taskHandoffReturns(readOnlyData.replies), [readOnlyData.replies]);
+  // Task hand-off cards: who held the task before each.
+  const handoffTimeline = useMemo(() => taskHandoffTimeline(readOnlyData.replies), [readOnlyData.replies]);
   const renderMessage = useCallback((message: Message) => (
     <div className="px-3" style={{ overflow: "clip visible" }}>
       <MessageItem
         message={message}
-        taskHandoffReturn={handoffReturns.get(message.id) ?? null}
+        taskHandoffTimeline={handoffTimeline.get(message.id) ?? null}
         mentionMap={EMPTY_PUBLIC_MENTION_MAP}
         channels={readOnlyData.channels}
         parentChannelId={readOnlyData.parentChannelId}
@@ -61,7 +61,7 @@ export function ReadOnlyThreadPanel({
         hideThreadActions
       />
     </div>
-  ), [handoffReturns, readOnlyData.channels, readOnlyData.parentChannelId, readOnlyData.parentMessage.id, readOnlyData.senderByMessageId]);
+  ), [handoffTimeline, readOnlyData.channels, readOnlyData.parentChannelId, readOnlyData.parentMessage.id, readOnlyData.senderByMessageId]);
   const parent = useMemo(() => (
     <div data-testid="thread-panel-parent" className={THREAD_PANEL_PARENT_CLASS_NAME}>
       <MessageItem

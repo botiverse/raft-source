@@ -1,14 +1,26 @@
-import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
+import { dbTestEveryCase as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { eq, like } from "drizzle-orm";
+import { and, eq, like } from "drizzle-orm";
 import { getDb } from "../db/index";
-import { managedMcpCredentials, managedMcpServers, notificationOutbox, users } from "../db/schema";
-import { addMember, createServer, removeMember } from "./serverService";
-import { decryptManagedMcpSecret } from "./managedMcpCredentialService";
-import { createManagedMcpServer, updateManagedMcpServer } from "./managedMcpService";
 import {
+  agents,
+  featureFlags,
+  integrationAuditEvents,
+  managedMcpCredentials,
+  managedMcpPersonalGrants,
+  managedMcpServers,
+  notificationOutbox,
+  users,
+} from "../db/schema";
+import { seedBoundGuest } from "../test/guestFixture";
+import { MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY } from "./featureFlagService";
+import { createAgent } from "./agentService";
+import { addMember, createServer, removeMember, removeMemberInTransaction } from "./serverService";
+import { decryptManagedMcpSecret } from "./managedMcpCredentialService";
+import { admittedMcpConnectionId, createManagedMcpServer, updateManagedMcpServer } from "./managedMcpService";
+import {
+  __recordConnectionOAuthStatusForTests,
   __setManagedMcpOAuthGatewayForTests,
   disconnectManagedMcpOAuthConnection,
   startManagedMcpOAuthConnection,
@@ -21,7 +33,12 @@ import {
 } from "./managedMcpConnectionService";
 import { getMcpAppView } from "./managedMcpAppService";
 import { __setEmailDeliveryObserverForTests, type EmailDelivery } from "./emailService";
-import { departedSignInNoticeText, noticeConnectionsOfDepartedMember } from "./managedMcpSignedInBy";
+import {
+  departedSignInNoticeText,
+  noticeConnectionsBeforeAccountDeletion,
+  noticeConnectionsOfDepartedMember,
+  revokePersonalConnectionsOfDepartedMember,
+} from "./managedMcpSignedInBy";
 import type { ManagedMcpOAuthStorage } from "./managedMcpOAuthProvider";
 
 // Connections signed in with a person's own account: who signed in is recorded on every write of
@@ -37,7 +54,6 @@ let emails: EmailDelivery[] = [];
 
 beforeEach(async () => {
   process.env.SLOCK_MCP_CREDENTIAL_KEY = Buffer.alloc(32, 29).toString("base64");
-  await openTestDatabase("pglite://");
   emails = [];
   __setEmailDeliveryObserverForTests((delivery) => emails.push(delivery));
   __setManagedMcpOAuthGatewayForTests({
@@ -56,7 +72,6 @@ beforeEach(async () => {
 afterEach(async () => {
   __setManagedMcpOAuthGatewayForTests(null);
   __setEmailDeliveryObserverForTests(null);
-  await closeTestDatabase();
   if (originalCredentialKey === undefined) delete process.env.SLOCK_MCP_CREDENTIAL_KEY;
   else process.env.SLOCK_MCP_CREDENTIAL_KEY = originalCredentialKey;
 });
@@ -164,18 +179,18 @@ test("signedInBy.departed is read from membership: still a member, left, rejoine
   const signedInBy = async (appId: string, id: string) =>
     (await listManagedMcpConnections(f.server.id, appId)).find((connection) => connection.id === id)!.signedInBy;
 
-  assert.deepEqual(await signedInBy(f.oauthAppId, work), { userId: f.admin.id, departed: false });
+  assert.deepEqual(await signedInBy(f.oauthAppId, work), { userId: f.admin.id, departed: false, displayName: "Ada" });
   assert.equal(await signedInBy(f.headerAppId, (await defaultOf(f.headerAppId)).id), null);
 
   await removeMember(f.server.id, f.admin.id, { reason: "left", actorUserId: f.admin.id });
-  assert.deepEqual(await signedInBy(f.oauthAppId, work), { userId: f.admin.id, departed: true });
+  assert.deepEqual(await signedInBy(f.oauthAppId, work), { userId: f.admin.id, departed: true, displayName: "Ada" });
   assert.equal((await row(work)).authStatus, "ready", "leaving revokes nothing");
   assert.ok((decryptManagedMcpSecret((await row(work)).encryptedOAuth!) as ManagedMcpOAuthStorage).tokens, "nor deletes its tokens");
   await addMember(f.server.id, f.admin.id, "member");
-  assert.deepEqual(await signedInBy(f.oauthAppId, work), { userId: f.admin.id, departed: false }, "rejoining clears it");
+  assert.deepEqual(await signedInBy(f.oauthAppId, work), { userId: f.admin.id, departed: false, displayName: "Ada" }, "rejoining clears it");
 
   await getDb().update(users).set({ retiredAt: new Date() }).where(eq(users.id, f.otherAdmin.id));
-  assert.deepEqual(await signedInBy(f.headerAppId, key), { userId: f.otherAdmin.id, departed: true }, "a retired account has left");
+  assert.deepEqual(await signedInBy(f.headerAppId, key), { userId: f.otherAdmin.id, departed: true, displayName: null }, "a retired account has left and clears displayName");
 });
 
 test("signedInBy is on the manager's App view only", async () => {
@@ -249,4 +264,211 @@ test("the account deletion notice says when OAuth Connections stop, and not for 
   assert.equal(text.title, "Ada is deleting their account");
   assert.match(text.body, /Notion \(Acme\), signed in by Ada: this stops on November 23, 2026 \(UTC\)/);
   assert.match(text.body, /Docs › Prod key, added by Ada\./);
+});
+
+test("RFC 087 §7.3 leave: personal Connections are revoked (tokens then rows, grants gone, agents fall back, audited) and excluded from shared departed notices; becoming a guest stops personal grants", async () => {
+  const f = await seedServer();
+  const db = getDb();
+  await db.insert(featureFlags)
+    .values({ key: MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY, randomizationUnit: "server", salt: "test", defaultEnabled: true })
+    .onConflictDoUpdate({ target: featureFlags.key, set: { defaultEnabled: true } });
+  const agent = await createAgent(f.server.id, `bot-${randomUUID().slice(0, 8)}`, { creatorType: "user", creatorId: f.owner.id });
+  // Make the App's shared default ready so fallback lands on it.
+  const defaultId = (await defaultOf(f.oauthAppId)).id;
+  await signIn(f, f.owner.id, defaultId);
+  await db.update(managedMcpServers).set({ membersCanConnect: true, serverVouchedAt: new Date(), serverVouchedByUserId: f.owner.id }).where(eq(managedMcpServers.id, f.oauthAppId));
+
+  // Admin has BOTH a shared OAuth Connection they signed in AND their own personal OAuth Connection.
+  const sharedByAdmin = await signIn(f, f.admin.id, undefined, "Shared Work");
+  const personalStarted = await startManagedMcpOAuthConnection({
+    serverId: f.server.id, userId: f.admin.id, mcpServerId: f.oauthAppId, redirectUrl: REDIRECT_URL,
+    connection: { newConnectionName: "Ada Personal" }, intent: { kind: "personal" },
+  });
+  await completeManagedMcpOAuthCallback({ state: stateOf(personalStarted.authorizationUrl), authorizationCode: "ada-personal" });
+  const personalId = personalStarted.connectionId;
+  await db.insert(managedMcpPersonalGrants).values({
+    serverId: f.server.id, agentId: agent.id, mcpServerId: f.oauthAppId, connectionId: personalId, grantedByUserId: f.admin.id,
+  });
+  assert.equal(await admittedMcpConnectionId(db, f.server.id, agent.id, f.oauthAppId), personalId);
+  const revBefore = (await db.select({ rev: agents.configRevision }).from(agents).where(eq(agents.id, agent.id)))[0]!.rev;
+
+  await removeMember(f.server.id, f.admin.id, { reason: "left", actorUserId: f.admin.id });
+
+  // Personal Connection and its grant are gone; agent falls back to the shared default and config revision bumped.
+  assert.equal((await db.select().from(managedMcpCredentials).where(eq(managedMcpCredentials.id, personalId))).length, 0);
+  assert.equal((await db.select().from(managedMcpPersonalGrants).where(eq(managedMcpPersonalGrants.connectionId, personalId))).length, 0);
+  assert.equal(await admittedMcpConnectionId(db, f.server.id, agent.id, f.oauthAppId), defaultId);
+  const revAfter = (await db.select({ rev: agents.configRevision }).from(agents).where(eq(agents.id, agent.id)))[0]!.rev;
+  assert.ok(revAfter > revBefore, "agent configRevision bumped on personal leave revoke");
+
+  // Audited mcp_connection.deleted (system actor, reason member_left, agentIds, no label/endpoint).
+  const deletedAudits = await db.select().from(integrationAuditEvents).where(and(
+    eq(integrationAuditEvents.serverId, f.server.id),
+    eq(integrationAuditEvents.eventType, "mcp_connection.deleted"),
+  ));
+  assert.equal(deletedAudits.length, 1);
+  assert.equal(deletedAudits[0]!.actorType, "system");
+  assert.equal(deletedAudits[0]!.subjectId, f.admin.id);
+  const meta = deletedAudits[0]!.metadata as Record<string, unknown>;
+  assert.equal(meta.connectionId, personalId);
+  assert.equal(meta.ownerKind, "personal");
+  assert.equal(meta.ownerUserId, f.admin.id);
+  assert.equal(meta.reason, "member_left");
+  assert.deepEqual(meta.agentIds, [agent.id]);
+  const [removedAudit] = await db.select().from(integrationAuditEvents).where(and(
+    eq(integrationAuditEvents.serverId, f.server.id),
+    eq(integrationAuditEvents.eventType, "membership.removed"),
+  ));
+  assert.equal(meta.operationId, (removedAudit!.metadata as Record<string, unknown>).operationId, "operationId links deletion to membership.removed");
+  assert.equal(JSON.stringify(meta).includes("Acme"), false, "no account label in audit");
+
+  // Shared Connection stays ready; departed notices and email name ONLY the shared one, never the personal one.
+  assert.equal((await row(sharedByAdmin)).authStatus, "ready");
+  const notices = await departedNotices(f.server.id);
+  assert.deepEqual(notices.map((n) => n.receiverId).sort(), [f.owner.id, f.otherAdmin.id].sort());
+  const noticeBody = (notices[0]!.payload as { body: string }).body;
+  assert.match(noticeBody, /Shared Work/);
+  assert.doesNotMatch(noticeBody, /Ada Personal/);
+  assert.equal(emails.length, 1);
+  assert.match(emails[0]!.text!, /Shared Work/);
+  assert.doesNotMatch(emails[0]!.text!, /Ada Personal/);
+
+  // A member with ONLY a personal Connection leaving: revoked cleanly, zero departed notices or emails.
+  emails = [];
+  const memberStarted = await startManagedMcpOAuthConnection({
+    serverId: f.server.id, userId: f.member.id, mcpServerId: f.oauthAppId, redirectUrl: REDIRECT_URL,
+    connection: { newConnectionName: "Max Personal" }, intent: { kind: "personal" },
+  });
+  await completeManagedMcpOAuthCallback({ state: stateOf(memberStarted.authorizationUrl), authorizationCode: "max-personal" });
+  const maxPersonalId = memberStarted.connectionId;
+  await db.insert(managedMcpPersonalGrants).values({
+    serverId: f.server.id, agentId: agent.id, mcpServerId: f.oauthAppId, connectionId: maxPersonalId, grantedByUserId: f.member.id,
+  });
+  assert.equal(await admittedMcpConnectionId(db, f.server.id, agent.id, f.oauthAppId), maxPersonalId);
+
+  // Turning the member into a guest immediately stops their personal grant (falls back to shared).
+  await seedBoundGuest({ serverId: f.server.id, userId: f.member.id });
+  assert.equal(await admittedMcpConnectionId(db, f.server.id, agent.id, f.oauthAppId), defaultId, "guest cannot hold an active personal grant");
+
+  // Leaving then revokes the personal Connection with no shared departed notice or email.
+  await removeMember(f.server.id, f.member.id, { reason: "left", actorUserId: f.member.id });
+  assert.equal((await db.select().from(managedMcpCredentials).where(eq(managedMcpCredentials.id, maxPersonalId))).length, 0);
+  assert.ok((await departedNotices(f.server.id)).every((n) => !n.eventKey!.includes(f.member.id)));
+  assert.equal(emails.length, 0);
+});
+
+test("RFC 087 §7.3 leave: OAuth tokens are wiped before the personal Connection row is deleted; a disconnect failure keeps the row", async () => {
+  const f = await seedServer();
+  const db = getDb();
+  await db.insert(featureFlags)
+    .values({ key: MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY, randomizationUnit: "server", salt: "test", defaultEnabled: true })
+    .onConflictDoUpdate({ target: featureFlags.key, set: { defaultEnabled: true } });
+  const agent = await createAgent(f.server.id, `bot-${randomUUID().slice(0, 8)}`, { creatorType: "user", creatorId: f.owner.id });
+  const defaultId = (await defaultOf(f.oauthAppId)).id;
+  await signIn(f, f.owner.id, defaultId);
+  await db.update(managedMcpServers).set({ membersCanConnect: true, serverVouchedAt: new Date(), serverVouchedByUserId: f.owner.id }).where(eq(managedMcpServers.id, f.oauthAppId));
+
+  const started = await startManagedMcpOAuthConnection({
+    serverId: f.server.id, userId: f.member.id, mcpServerId: f.oauthAppId, redirectUrl: REDIRECT_URL,
+    connection: { newConnectionName: "Max OAuth" }, intent: { kind: "personal" },
+  });
+  await completeManagedMcpOAuthCallback({ state: stateOf(started.authorizationUrl), authorizationCode: "max-tok" });
+  const personalId = started.connectionId;
+  await db.insert(managedMcpPersonalGrants).values({
+    serverId: f.server.id, agentId: agent.id, mcpServerId: f.oauthAppId, connectionId: personalId, grantedByUserId: f.member.id,
+  });
+
+  // If clearing tokens fails, the row is NOT deleted before tokens are wiped, and the helper never throws.
+  const failed = await revokePersonalConnectionsOfDepartedMember({ serverId: f.server.id, userId: f.member.id }, {
+    disconnectOAuth: async () => { throw new Error("lease busy"); },
+  });
+  assert.deepEqual(failed, { revoked: 0, failed: 1 });
+  assert.equal((await db.select().from(managedMcpCredentials).where(eq(managedMcpCredentials.id, personalId))).length, 1);
+
+  // On success: tokens are wiped via Disconnect's helper WHILE the row still exists, before row deletion.
+  const order: string[] = [];
+  const ok = await revokePersonalConnectionsOfDepartedMember({ serverId: f.server.id, userId: f.member.id }, {
+    disconnectOAuth: async (serverId, appId, connectionId) => {
+      const before = await row(connectionId!);
+      assert.ok((decryptManagedMcpSecret(before.encryptedOAuth!) as ManagedMcpOAuthStorage).tokens, "tokens present before disconnect");
+      order.push("disconnect_start");
+      await disconnectManagedMcpOAuthConnection(serverId, appId, connectionId);
+      const after = await row(connectionId!);
+      assert.equal((decryptManagedMcpSecret(after.encryptedOAuth!) as ManagedMcpOAuthStorage).tokens, undefined, "tokens wiped before row deletion");
+      assert.equal(after.signedInByUserId, null);
+      assert.equal(after.authorizedEndpointUrl, null);
+      order.push("disconnect_done");
+    },
+  });
+  assert.deepEqual(ok, { revoked: 1, failed: 0 });
+  assert.deepEqual(order, ["disconnect_start", "disconnect_done"]);
+  assert.equal((await db.select().from(managedMcpCredentials).where(eq(managedMcpCredentials.id, personalId))).length, 0);
+  assert.equal(await admittedMcpConnectionId(db, f.server.id, agent.id, f.oauthAppId), defaultId);
+
+  // Account deletion request: admin notices list shared Connections only, while the person's own
+  // deletion email list includes both shared and live personal OAuth Connections during grace period.
+  const sharedByOther = await signIn(f, f.otherAdmin.id, undefined, "Shared Team");
+  const personalOther = await startManagedMcpOAuthConnection({
+    serverId: f.server.id, userId: f.otherAdmin.id, mcpServerId: f.oauthAppId, redirectUrl: REDIRECT_URL,
+    connection: { newConnectionName: "Bea Personal" }, intent: { kind: "personal" },
+  });
+  await completeManagedMcpOAuthCallback({ state: stateOf(personalOther.authorizationUrl), authorizationCode: "bea-personal" });
+  const ending = await noticeConnectionsBeforeAccountDeletion({
+    requestId: randomUUID(), userId: f.otherAdmin.id, personName: "Bea", scheduledFor: new Date("2026-11-30T00:00:00Z"),
+  });
+  assert.equal(ending.length, 1);
+  assert.ok(ending[0]!.connections.some((label) => label.includes("Shared Team")), "shared OAuth in deletion email");
+  assert.ok(ending[0]!.connections.some((label) => label.includes("Bea Personal")), "personal OAuth in person's deletion email");
+  const delAdminNotices = await db.select().from(notificationOutbox)
+    .where(like(notificationOutbox.eventKey, "mcp_connections_account_deletion:%"));
+  assert.ok(delAdminNotices.length > 0);
+  const delAdminBody = (delAdminNotices[0]!.payload as { body: string }).body;
+  assert.match(delAdminBody, /Shared Team/);
+  assert.doesNotMatch(delAdminBody, /Bea Personal/, "admins are not told to reconnect someone's personal account");
+  assert.equal((await row(sharedByOther)).authStatus, "ready");
+});
+
+test("RFC 087 §7.3 leave in-tx fence: bumps credentialVersion (blocking stale ready write-back) and bumps agent configRevision before finishRemovedMember", async () => {
+  const f = await seedServer();
+  const db = getDb();
+  await db.insert(featureFlags)
+    .values({ key: MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY, randomizationUnit: "server", salt: "test", defaultEnabled: true })
+    .onConflictDoUpdate({ target: featureFlags.key, set: { defaultEnabled: true } });
+  const agent = await createAgent(f.server.id, `bot-${randomUUID().slice(0, 8)}`, { creatorType: "user", creatorId: f.owner.id });
+  await db.update(managedMcpServers).set({ membersCanConnect: true, serverVouchedAt: new Date(), serverVouchedByUserId: f.owner.id }).where(eq(managedMcpServers.id, f.oauthAppId));
+
+  const started = await startManagedMcpOAuthConnection({
+    serverId: f.server.id, userId: f.member.id, mcpServerId: f.oauthAppId, redirectUrl: REDIRECT_URL,
+    connection: { newConnectionName: "Max Fence" }, intent: { kind: "personal" },
+  });
+  await completeManagedMcpOAuthCallback({ state: stateOf(started.authorizationUrl), authorizationCode: "max-fence" });
+  const personalId = started.connectionId;
+  await db.insert(managedMcpPersonalGrants).values({
+    serverId: f.server.id, agentId: agent.id, mcpServerId: f.oauthAppId, connectionId: personalId, grantedByUserId: f.member.id,
+  });
+
+  const beforeConn = await row(personalId);
+  const revBefore = (await db.select({ rev: agents.configRevision }).from(agents).where(eq(agents.id, agent.id)))[0]!.rev;
+
+  // Commit only executeMemberRemoval without running finishRemovedMember (crash or disconnectOAuth failure).
+  await db.transaction(async (tx) => {
+    await removeMemberInTransaction(tx, f.server.id, f.member.id, { reason: "left", actorUserId: f.member.id });
+  });
+
+  assert.equal((await db.select().from(managedMcpPersonalGrants).where(eq(managedMcpPersonalGrants.connectionId, personalId))).length, 0);
+  const revAfter = (await db.select({ rev: agents.configRevision }).from(agents).where(eq(agents.id, agent.id)))[0]!.rev;
+  assert.ok(revAfter > revBefore, "agent configRevision bumped in-tx when grants are cleared");
+
+  const afterConn = await row(personalId);
+  assert.equal(afterConn.authStatus, "needs_auth");
+  assert.equal(afterConn.credentialVersion, beforeConn.credentialVersion + 1, "credentialVersion bumped in-tx");
+
+  // A stale in-flight tool-call write-back carrying the pre-removal credentialVersion cannot flip the row back to ready.
+  const [appRow] = await db.select().from(managedMcpServers).where(eq(managedMcpServers.id, f.oauthAppId));
+  const wrote = await __recordConnectionOAuthStatusForTests(appRow!, personalId, {
+    status: "ready",
+    expectedCredentialVersion: beforeConn.credentialVersion,
+  });
+  assert.equal(wrote, false, "stale write-back rejected by bumped credentialVersion");
+  assert.equal((await row(personalId)).authStatus, "needs_auth");
 });

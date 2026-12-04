@@ -22,6 +22,7 @@ import type { RuntimeDriver } from "./drivers/index";
 import { promptConfig } from "./testing/promptFixture";
 import type { AgentLifecycleRecords, AgentLifecycleRecord } from "./agentLifecycleRecord";
 import { drainAgentManagerForTests } from "./testing/agentManagerTeardown";
+import { serverStartsOf } from "./testing/serverStartLedgerService";
 
 class FakeChild extends EventEmitter {
   exitCode: number | null = null;
@@ -174,7 +175,8 @@ test("task #365: a stale launch refused during an active cooldown is a refusal: 
     const agentId = "cooldown-stale-launch";
     const config = enterCooldown(manager, agentId);
     // The server claimed this automatic start against connection A; the daemon is now on B.
-    manager.setServerStartContext({ spawnErrorCapable: true, connectionEpochId: "epoch-B" });
+    manager.setServerStartContext({ spawnErrorCapable: true });
+    serverStartsOf(manager).setConnectionEpochId("epoch-B");
     await expect(
       manager.startAgent(agentId, config, undefined, undefined, undefined, "launch-stale", false, undefined, undefined, null, undefined, null, "epoch-A"),
     ).rejects.toThrow(/earlier connection/);

@@ -1,4 +1,4 @@
-import { and, eq, gt, inArray, isNotNull, isNull, lt, lte, ne, notExists, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, isNull, lt, lte, ne, notExists, or, sql, type SQL } from "drizzle-orm";
 import { AUTH_REFRESH_ROTATED_REPLAY_GRACE_MS, currentDate, setClockTimeout } from "@botiverse/raft-shared";
 import {
   createCipheriv,
@@ -46,6 +46,8 @@ type RecentRotation = {
   sessionId?: string;
   familyId: string;
   userId: string;
+  scope?: SessionScope;
+  issuedClientPlatform?: string | null;
   refreshToken: string;
   expiresAt: Date;
   replayUntilMs: number;
@@ -86,6 +88,8 @@ export type RefreshedSession = {
   sessionId: string;
   familyId: string;
   userId: string;
+  scope: SessionScope;
+  issuedClientPlatform: string | null;
   refreshToken: string;
   expiresAt: Date;
   replayedRotation: boolean;
@@ -214,6 +218,8 @@ function serializeRotation(rotation: RotationReplayPayload): string {
     sessionId: rotation.sessionId,
     familyId: rotation.familyId,
     userId: rotation.userId,
+    scope: rotation.scope,
+    ...(rotation.issuedClientPlatform !== undefined ? { issuedClientPlatform: rotation.issuedClientPlatform } : {}),
     refreshToken: rotation.refreshToken,
     expiresAt: rotation.expiresAt.toISOString(),
     rememberedAtMs: rotation.rememberedAtMs,
@@ -227,6 +233,8 @@ function parseRotation(raw: string | null): RotationReplayPayload | null {
       sessionId: unknown;
       familyId: unknown;
       userId: unknown;
+      scope: unknown;
+      issuedClientPlatform: unknown;
       refreshToken: unknown;
       expiresAt: unknown;
       rememberedAtMs: unknown;
@@ -235,6 +243,8 @@ function parseRotation(raw: string | null): RotationReplayPayload | null {
       (parsed.sessionId !== undefined && typeof parsed.sessionId !== "string")
       || typeof parsed.familyId !== "string"
       || typeof parsed.userId !== "string"
+      || (parsed.scope !== undefined && parsed.scope !== "full" && parsed.scope !== "device")
+      || (parsed.issuedClientPlatform !== undefined && parsed.issuedClientPlatform !== null && typeof parsed.issuedClientPlatform !== "string")
       || typeof parsed.refreshToken !== "string"
       || typeof parsed.expiresAt !== "string"
       || (parsed.rememberedAtMs !== undefined && typeof parsed.rememberedAtMs !== "number")
@@ -247,6 +257,8 @@ function parseRotation(raw: string | null): RotationReplayPayload | null {
       sessionId: parsed.sessionId,
       familyId: parsed.familyId,
       userId: parsed.userId,
+      scope: parsed.scope,
+      issuedClientPlatform: parsed.issuedClientPlatform,
       refreshToken: parsed.refreshToken,
       expiresAt,
       rememberedAtMs: Number.isFinite(parsed.rememberedAtMs) ? parsed.rememberedAtMs : undefined,
@@ -344,14 +356,37 @@ async function rememberRotation(oldTokenHash: string, rotation: RotationReplayPa
 }
 
 async function replayRecentRotation(oldTokenHash: string): Promise<{
-  replay: (RotationReplayPayload & { sessionId: string }) | null;
+  replay: (RotationReplayPayload & { sessionId: string; scope: SessionScope; issuedClientPlatform: string | null }) | null;
   trace: AuthRefreshReplayTrace;
 }> {
-  async function activeRotation(rotation: RotationReplayPayload): Promise<(RotationReplayPayload & { sessionId: string }) | null> {
+  async function activeRotation(
+    rotation: RotationReplayPayload,
+  ): Promise<(RotationReplayPayload & { sessionId: string; scope: SessionScope; issuedClientPlatform: string | null }) | null> {
     const session = await validateSession(rotation.refreshToken);
     if (!session || session.userId !== rotation.userId) return null;
+    let scope: SessionScope | undefined = rotation.scope;
+    let issuedClientPlatform: string | null | undefined = rotation.issuedClientPlatform;
+    if (!scope || issuedClientPlatform === undefined) {
+      const [family] = await getDbForService()
+        .select({
+          scope: sessionFamilies.scope,
+          issuedClientPlatform: sessionFamilies.issuedClientPlatform,
+        })
+        .from(sessionFamilies)
+        .where(and(
+          eq(sessionFamilies.id, rotation.familyId),
+          eq(sessionFamilies.userId, rotation.userId),
+          isNull(sessionFamilies.revokedAt),
+          isNull(sessionFamilies.retiredAt),
+        ))
+        .limit(1);
+      scope = scope ?? family?.scope ?? "device";
+      issuedClientPlatform = issuedClientPlatform !== undefined ? issuedClientPlatform : (family?.issuedClientPlatform ?? null);
+    }
     return {
       ...rotation,
+      scope,
+      issuedClientPlatform,
       sessionId: rotation.sessionId ?? session.id,
     };
   }
@@ -367,6 +402,8 @@ async function replayRecentRotation(oldTokenHash: string): Promise<{
       const replay = await activeRotation({
         userId: rotation.userId,
         familyId: rotation.familyId,
+        scope: rotation.scope,
+        issuedClientPlatform: rotation.issuedClientPlatform,
         refreshToken: rotation.refreshToken,
         expiresAt: rotation.expiresAt,
         rememberedAtMs: rotation.rememberedAtMs,
@@ -423,11 +460,17 @@ export function refreshLifetimeMs(scope: SessionScope): number {
  * the family's sessions in the same transaction, so a rotation should never
  * find one; this keeps that from being the only guard.
  */
-async function familyScope(tx: DatabaseExecutor, familyId: string, now: Date): Promise<SessionScope | null> {
+async function familyRotationMeta(
+  tx: DatabaseExecutor,
+  familyId: string,
+  now: Date,
+): Promise<{ scope: SessionScope; issuedClientPlatform: string | null } | null> {
   // The read is the write that marks the family active (`last_active_at`) and
-  // keeps its client claims current (sessionClient.ts; display only): one
+  // keeps its display-only client claims current (sessionClient.ts): one
   // statement on the row the rotation already reads, under the person's
   // `users` lock it already holds. Only a live family is marked.
+  // `issuedClientPlatform` is deliberately NEVER updated here — it stays frozen
+  // at whatever `createSession` recorded when the login started.
   const client = currentSessionClient();
   const live = sql`${sessionFamilies.revokedAt} is null and ${sessionFamilies.retiredAt} is null`;
   const [family] = await tx.update(sessionFamilies)
@@ -437,10 +480,15 @@ async function familyScope(tx: DatabaseExecutor, familyId: string, now: Date): P
       clientVersion: sql`case when ${live} then coalesce(${client.version}::text, ${sessionFamilies.clientVersion}) else ${sessionFamilies.clientVersion} end`,
     })
     .where(eq(sessionFamilies.id, familyId))
-    .returning({ scope: sessionFamilies.scope, revokedAt: sessionFamilies.revokedAt, retiredAt: sessionFamilies.retiredAt });
+    .returning({
+      scope: sessionFamilies.scope,
+      issuedClientPlatform: sessionFamilies.issuedClientPlatform,
+      revokedAt: sessionFamilies.revokedAt,
+      retiredAt: sessionFamilies.retiredAt,
+    });
   if (!family) throw new Error("SESSION_FAMILY_MISSING");
   if (family.revokedAt || family.retiredAt) return null;
-  return family.scope;
+  return { scope: family.scope, issuedClientPlatform: family.issuedClientPlatform ?? null };
 }
 
 /** A device login's session was revoked while one of its requests was minting. */
@@ -545,7 +593,14 @@ export async function createSession(
   proof: SessionIssueProof,
   executor?: DatabaseExecutor,
   options: { scope?: SessionScope } = {},
-): Promise<{ sessionId: string; familyId: string; refreshToken: string; expiresAt: Date }> {
+): Promise<{
+  sessionId: string;
+  familyId: string;
+  scope: SessionScope;
+  issuedClientPlatform: string | null;
+  refreshToken: string;
+  expiresAt: Date;
+}> {
   const db = getDbForService();
   const { userId } = proof;
   const sessionId = randomUUID();
@@ -554,10 +609,10 @@ export async function createSession(
   const tokenHash = hashToken(refreshToken);
   const scope = options.scope ?? "full";
   const expiresAt = new Date(Date.now() + refreshLifetimeMs(scope));
+  const client = currentSessionClient();
 
   const create = async (tx: DatabaseExecutor) => {
     if (!(await lockActiveUser(tx, userId))) throw new Error("USER_RETIRED");
-    const client = currentSessionClient();
     await tx.insert(sessionFamilies).values({
       id: familyId,
       userId,
@@ -565,6 +620,9 @@ export async function createSession(
       // Display only (sessionClient.ts): the sign-in request's own claims.
       clientPlatform: client.platform,
       clientVersion: client.version,
+      // Client self-declared sign-in platform (not verified identity), immutable on refresh;
+      // used solely for access-token TTL scoping (#proj-desktop:#54), never authorization.
+      issuedClientPlatform: client.platform,
       lastActiveAt: currentDate(),
       // An app login inherits the approver's verification time (proofForAppLogin); any other proof verified just now.
       ...(proof.secondFactor === "verified"
@@ -590,7 +648,7 @@ export async function createSession(
   if (executor) await create(executor);
   else await db.transaction(create);
 
-  return { sessionId, familyId, refreshToken, expiresAt };
+  return { sessionId, familyId, scope, issuedClientPlatform: client.platform, refreshToken, expiresAt };
 }
 
 export async function validateSession(refreshToken: string) {
@@ -682,6 +740,37 @@ export async function revokeSession(refreshToken: string): Promise<{ sessionId: 
     if (result.familyId) await revokeKeysOfRevokedDeviceSessions({ familyId: result.familyId });
   }
   return { sessionId: result.sessionId, userId: result.userId };
+}
+
+/**
+ * Revoke a session family directly on explicit logout when the caller presents
+ * a verified Bearer access token without a refresh token (#proj-desktop:#54).
+ * Uses the exact same transactional family revocation, socket eviction, and
+ * device-session key cleanup as `revokeSession`.
+ */
+export async function revokeSessionFamilyByLogout(
+  userId: string,
+  familyId: string,
+): Promise<{ userId: string; familyId: string } | null> {
+  const db = getDbForService();
+  const revoked = await db.transaction(async (tx) => {
+    await lockActiveUser(tx, userId);
+    const [family] = await tx
+      .select({ id: sessionFamilies.id })
+      .from(sessionFamilies)
+      .where(and(eq(sessionFamilies.id, familyId), eq(sessionFamilies.userId, userId)))
+      .limit(1);
+    if (!family) return null;
+    await revokeSessionFamilyInTransaction(tx, userId, familyId, "logout", currentDate());
+    return { userId, familyId };
+  });
+  if (!revoked) return null;
+  try {
+    await revokeSocketAccess({ userId: revoked.userId, familyId: revoked.familyId });
+  } finally {
+    await revokeKeysOfRevokedDeviceSessions({ familyId: revoked.familyId });
+  }
+  return revoked;
 }
 
 /**
@@ -896,6 +985,20 @@ export type OtherSessionsRevokedReason =
   | typeof USER_REVOKED_OTHERS_REVOKED_REASON;
 
 /**
+ * The person's live `full` sign-ins but `keepFamilyId`: what revoking every
+ * other one revokes (below), and what its preview reads as about to be
+ * revoked (securityRevokePreview.ts), so the two can't drift.
+ */
+export function otherLiveWebFamiliesOf(userId: string, keepFamilyId: string): SQL {
+  return and(
+    eq(sessionFamilies.userId, userId),
+    eq(sessionFamilies.scope, "full"),
+    ne(sessionFamilies.id, keepFamilyId),
+    isNull(sessionFamilies.revokedAt),
+  )!;
+}
+
+/**
  * Signs out every live `full` family of the person (their own sign-ins: web,
  * desktop, mobile) except `keepFamilyId`, the one that made the change.
  * Device families (Computers, the raft CLI) stay: revoking one also revokes
@@ -914,12 +1017,7 @@ export async function revokeOtherWebSessionFamiliesInTransaction(
   const revoked = await tx.update(sessionFamilies).set({
     revokedAt: now, revokedReason: reason,
     capabilityRetainUntil: new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000),
-  }).where(and(
-    eq(sessionFamilies.userId, userId),
-    eq(sessionFamilies.scope, "full"),
-    ne(sessionFamilies.id, keepFamilyId),
-    isNull(sessionFamilies.revokedAt),
-  )).returning({ id: sessionFamilies.id });
+  }).where(otherLiveWebFamiliesOf(userId, keepFamilyId)).returning({ id: sessionFamilies.id });
   const ids = revoked.map((family) => family.id);
   await deleteRevokedSessionsInTransaction(tx, userId, ids);
   await denyLoginCodesApprovedBy(tx, userId, ids, now);
@@ -973,7 +1071,17 @@ export async function revokeAllUserSessions(userId: string) {
  * row with no family: rotation never starts a login, only createSession does
  * (through its gate), so such a row is left alone and cannot be refreshed.
  */
-export async function rotateSession(oldRefreshToken: string, userId: string): Promise<{ sessionId: string; familyId: string; refreshToken: string; expiresAt: Date } | null> {
+export async function rotateSession(
+  oldRefreshToken: string,
+  userId: string,
+): Promise<{
+  sessionId: string;
+  familyId: string;
+  scope: SessionScope;
+  issuedClientPlatform: string | null;
+  refreshToken: string;
+  expiresAt: Date;
+} | null> {
   const db = getDbForService();
   const oldTokenHash = hashToken(oldRefreshToken);
 
@@ -991,8 +1099,9 @@ export async function rotateSession(oldRefreshToken: string, userId: string): Pr
 
     if (!consumed?.familyId) return null;
 
-    const scope = await familyScope(tx, consumed.familyId, currentDate());
-    if (!scope) return null;
+    const family = await familyRotationMeta(tx, consumed.familyId, currentDate());
+    if (!family) return null;
+    const { scope, issuedClientPlatform } = family;
     const sessionId = randomUUID();
     const familyId = consumed.familyId;
     const refreshToken = randomBytes(32).toString("hex");
@@ -1011,7 +1120,7 @@ export async function rotateSession(oldRefreshToken: string, userId: string): Pr
       tokenHash: oldTokenHash, sessionId: consumed.id, userId, familyId, expiresAt: consumed.expiresAt,
     });
 
-    return { sessionId, familyId, refreshToken, expiresAt };
+    return { sessionId, familyId, scope, issuedClientPlatform, refreshToken, expiresAt };
   });
 
   if (rotated) {
@@ -1057,8 +1166,9 @@ async function refreshSessionWithDurableReplay(
       });
 
     if (consumed?.familyId) {
-      const scope = await familyScope(tx, consumed.familyId, now);
-      if (!scope) return { refreshed: null, replayTrace: replayTrace("child_invalid", redisAvailable) };
+      const family = await familyRotationMeta(tx, consumed.familyId, now);
+      if (!family) return { refreshed: null, replayTrace: replayTrace("child_invalid", redisAvailable) };
+      const { scope, issuedClientPlatform } = family;
       const familyId = consumed.familyId;
 
       const sessionId = randomUUID();
@@ -1109,6 +1219,8 @@ async function refreshSessionWithDurableReplay(
           sessionId,
           familyId,
           userId: consumed.userId,
+          scope,
+          issuedClientPlatform,
           refreshToken: successorRefreshToken,
           expiresAt: successorExpiresAt,
           replayedRotation: false,
@@ -1210,6 +1322,8 @@ async function refreshSessionWithDurableReplay(
           sessionId: successor.id,
           familyId: receipt.familyId,
           userId: receipt.userId,
+          scope: family.scope,
+          issuedClientPlatform: family.issuedClientPlatform,
           refreshToken: successorRefreshToken,
           expiresAt: new Date(successor.expiresAt),
           replayedRotation: true,
@@ -1259,6 +1373,57 @@ export async function refreshSession(
   durableBinding?: DurableRefreshReplayBinding,
 ): Promise<RefreshedSession | null> {
   return (await refreshSessionWithTrace(refreshToken, durableBinding)).refreshed;
+}
+
+export const SESSION_FAMILY_LAST_ACTIVE_THROTTLE_MS = 15 * 60_000;
+const SESSION_FAMILY_ACTIVE_RECENT_LIMIT = 10_000;
+const recentSessionFamilyActiveWrites = new Map<string, number>();
+
+/**
+ * Throttled request-path update of `session_families.last_active_at`
+ * (#proj-desktop:#54): keeps "Signed-in devices" (`services/mySessions.ts`)
+ * fresh at 15-minute granularity even when access tokens live longer than 15m.
+ * Skips the DB write whenever the observed timestamp or this process's local
+ * write cache is already within the throttle window; the SQL predicate guards
+ * cross-replica writes as well. Best-effort: swallows transient DB errors.
+ */
+export async function recordSessionFamilyActivity(
+  familyId: string,
+  observedLastActiveAt: Date | null,
+  nowMs: number = Date.now(),
+): Promise<void> {
+  if (observedLastActiveAt && nowMs - observedLastActiveAt.getTime() < SESSION_FAMILY_LAST_ACTIVE_THROTTLE_MS) {
+    return;
+  }
+  const lastWrite = recentSessionFamilyActiveWrites.get(familyId);
+  if (lastWrite !== undefined && nowMs - lastWrite < SESSION_FAMILY_LAST_ACTIVE_THROTTLE_MS) {
+    return;
+  }
+  if (recentSessionFamilyActiveWrites.size >= SESSION_FAMILY_ACTIVE_RECENT_LIMIT) {
+    recentSessionFamilyActiveWrites.clear();
+  }
+  recentSessionFamilyActiveWrites.set(familyId, nowMs);
+  try {
+    const cutoff = new Date(nowMs - SESSION_FAMILY_LAST_ACTIVE_THROTTLE_MS);
+    await getDbForService()
+      .update(sessionFamilies)
+      .set({ lastActiveAt: new Date(nowMs) })
+      .where(and(
+        eq(sessionFamilies.id, familyId),
+        isNull(sessionFamilies.revokedAt),
+        isNull(sessionFamilies.retiredAt),
+        or(
+          isNull(sessionFamilies.lastActiveAt),
+          lt(sessionFamilies.lastActiveAt, cutoff),
+        ),
+      ));
+  } catch {
+    recentSessionFamilyActiveWrites.delete(familyId);
+  }
+}
+
+export function __resetSessionFamilyActivityThrottleForTest(): void {
+  recentSessionFamilyActiveWrites.clear();
 }
 
 export async function cleanupExpiredSessions() {

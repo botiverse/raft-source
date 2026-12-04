@@ -100,3 +100,9 @@ test("unfollow thread command maps invalid target into typed CliError", async ()
     },
   );
 });
+
+test("parseThreadTarget accepts an Agent Lounge thread, not the lounge itself", () => {
+  assert.equal(parseThreadTarget("lounge:@ops:abcd1234"), "lounge:@ops:abcd1234");
+  assert.equal(parseThreadTarget("lounge:@ops"), null);
+  assert.equal(parseThreadTarget("lounge:@ops:#7"), null);
+});

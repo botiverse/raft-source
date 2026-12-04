@@ -169,7 +169,11 @@ dbTest("join initialization and agent read positions never fan out human read st
 for (const exclusion of ["guest", "left", "disconnected", "deleted"] as const) {
   dbTest(`fanout does not write an entry excluded by ${exclusion}`, async ({ db, seed }) => {
     const x = await jointHumanReadFixture({ db, seed });
-    if (exclusion === "guest") await db.update(serverMembers).set({ role: "guest", guestChannelId: x.joint.channel.id }).where(and(eq(serverMembers.serverId, x.a.id), eq(serverMembers.userId, x.peer.id)));
+    // A Guest bound to another channel of the server (a host Guest bound to the host's copy enters, P3).
+    const elsewhere = exclusion === "guest"
+      ? (await db.insert(channels).values({ serverId: x.a.id, name: `guest-elsewhere-${randomUUID().slice(0, 6)}`, type: "private" }).returning())[0]!.id
+      : null;
+    if (exclusion === "guest") await db.update(serverMembers).set({ role: "guest", guestChannelId: elsewhere }).where(and(eq(serverMembers.serverId, x.a.id), eq(serverMembers.userId, x.peer.id)));
     if (exclusion === "left") await db.delete(serverMembers).where(and(eq(serverMembers.serverId, x.a.id), eq(serverMembers.userId, x.peer.id)));
     if (exclusion === "disconnected") await db.update(jointChannelServers).set({ status: "disconnected" }).where(eq(jointChannelServers.localChannelId, x.joint.channel.id));
     if (exclusion === "deleted") await db.update(servers).set({ deletedAt: new Date() }).where(eq(servers.id, x.a.id));

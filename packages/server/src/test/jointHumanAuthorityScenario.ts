@@ -124,11 +124,12 @@ export async function jointHumanAuthorityScenario({
         )
     )[0];
   const bOwner = await context(b.id, target.id, owner.id);
+  // Outside a person's own full session (a direct service call), the H role
+  // never follows them to B (#wg-rbac:#133: only their own session carries it).
   for (const cap of [
     "editChannelMetadata",
     "archiveChannels",
     "changeChannelMemberRoles",
-    "removeChannelMembers",
     "federateChannels",
   ] as const)
     assert.equal(
@@ -161,8 +162,8 @@ export async function jointHumanAuthorityScenario({
   const bm = await context(b.id, target.id, manager.id);
   assert.equal(
     channelActorHasCapability(bm, "removeChannelMembers"),
-    false,
-    "B admin cannot remove a human",
+    true,
+    "B admin removes B's own people (#wg-rbac:#133 rule 2)",
   );
   assert.equal(
     channelActorHasCapability(bm, "removeChannelMembers", "agent"),
@@ -170,18 +171,18 @@ export async function jointHumanAuthorityScenario({
     "B admin may manage own agents",
   );
   await addHuman(target.id, bOnly.id);
-  await assert.rejects(
-    remove(b.id, target.id, manager.id, bOnly.id),
-    /Channel capability required/,
-  );
-  assert.ok(
+  const removedByB = await remove(b.id, target.id, manager.id, bOnly.id);
+  assert.equal(removedByB.stillInChannelThrough, undefined);
+  assert.equal(
     await current(bOnly.id),
-    "even a B-only introduction cannot be removed by B",
+    undefined,
+    "B removes a B-only introduction: B's side was all of it (rule 2)",
   );
-  await assert.rejects(
-    remove(b.id, target.id, manager.id, manager.id),
-    /Channel capability required/,
-  );
+  // H's owner also owns B here: B's admin ends only B's side; they stay in through H.
+  const ownerKept = await remove(b.id, target.id, manager.id, owner.id);
+  assert.deepEqual(ownerKept.stillInChannelThrough?.map((server) => server.id), [h.id]);
+  assert.ok(await current(owner.id), "H's owner stays in through H");
+  await addHuman(target.id, bOnly.id);
   // A B-introduced J member currently in H is appointable, even with no source rows.
   await addHuman(target.id, candidate.id);
   await db

@@ -30,6 +30,9 @@
  *   - LATCH (module-level, read once): survives any navigation that drops the query.
  *   - PRESERVE (in the URL): survives a WebView cold start / reload / OS kill —
  *     the URL is the only thing that lives through that, and a latch does not.
+ * `lang=<tag>` (i18n/locale.ts, #proj-workspace:#388): preserved alongside the
+ * embed params on both `shell=host` and `shell=web` when present at entry so an
+ * SPA version switch (`/v/<n>`) followed by a reload keeps the host's language.
  * Drop either half and you get a bug that never errors: one day the header appears.
  *
  * ── Who honours it ─────────────────────────────────────────────────────────
@@ -44,12 +47,13 @@
  * and kept in the URL with the rest.
  *
  * `hostMenu=desktop-mode,open-in-browser` with the host shell (Lagoon, artin: one top bar in the App's Artifact
- * viewer, mobile #4635): the App offers these items of its own, and lets the page draw the only bar once it says it
- * does. The page's toolbar then carries the title and version too, its ⋯ starts with the items named (each asks the
+ * viewer, mobile #4635; temporary 1.30 exception #proj-mobile:#364): the App offers these items of its own, and lets
+ * the page draw the only bar once it says it does. The page's toolbar then carries the title and version too, renders
+ * `open-in-browser` at the header's end (`hostOpenInBrowser=1` once mounted) and `desktop-mode` in ⋯ (each asks the
  * App through `#host=<item>`), and once drawn the page writes `hostToolbar=1`; the App drops its own bar after that.
  * `hostDesktop=on|off` is the App's Desktop mode, which the App keeps current in the query and announces with a
- * `raft:host-state` event on the window. All three are kept in the URL by the keeper: a navigation that dropped
- * `hostToolbar` would bring the App's bar back over the page's.
+ * `raft:host-state` event on the window. Kept in the URL by the keeper: a navigation that dropped `hostToolbar` would
+ * bring the App's bar back over the page's.
  *
  * `hostLoaded=1` (#proj-workspace:#302, Lagoon, mobile #4829): with the host shell, the page writes it into its
  * address once, the moment the Artifact's loading splash would start its ending (the page in the frame, or the file
@@ -63,6 +67,31 @@
  * opened the Artifact from (its message card, its Files). The page's own bar (`hostMenu`) then makes the title the
  * menu of the Artifacts recently opened there, as the side card beside a conversation does (#proj-workspace:#291).
  * Latched with the rest and kept in the URL by the keeper, so picking another one (a new address) keeps it.
+ *
+ * `hostHead=<px>` with the host shell (#proj-workspace:#383, Lagoon, xxchan): when the App opens the page in a
+ * side-by-side split pane (tablet touch 56, pointer-fine 44; valid range 36–96), the host supplies its header height
+ * instead of letting the page guess from viewport width (`768px`) or `isHostShell()`. The page locks its toolbar and
+ * loading placeholder to that height (using desktop 28px controls when <= 48) and draws the desktop one-line head
+ * while keeping mobile sheets for the narrow pane. Latched and kept in the URL by the keeper.
+ *
+ * `hostOpen=message` with the host shell (#proj-workspace:#351, Lagoon): the App opens a message natively, over the
+ * Artifact page, which stays as it is (no route change, so no blank frame before the App's conversation covers it).
+ * A link to a message there (the original message, in the bar and in the title's details; a "Linked from" message)
+ * then asks the App with `#host=open&to=<encoded address>` (artifactPageOpening) instead of going there. Any other
+ * value is ignored (the page goes there itself, as before); a comma list naming `message` counts. Latched with the rest and kept in the URL by the keeper.
+ *
+ * `#host=open-external&to=<encoded http(s) URL>` with the host shell, on any page (#proj-workspace:#355; Lagoon,
+ * Tenny): a link to another site asks the App to open it outside its WebView, as the person's link setting says,
+ * instead of opening a window or going there (embed/hostOpenExternal.ts; the App pages' homepage link today). Not
+ * latched: the settings WebView handles it from mobile 1.28 and an older App ignores it, so such a link also offers
+ * Copy link.
+ *
+ * `hostOpen=app` with the host shell (#proj-workspace:#356, Lagoon): the App opens an App's homepage itself, knowing it
+ * is an App's and not any other site. The App pages' homepage link then asks the App with `#host=open-app&to=<encoded
+ * https URL>` (embed/hostOpenExternal.ts) instead of `#host=open-external`, which can't say so: mobile 1.28 drops that
+ * request when it carries anything more. An address that isn't https still asks with `#host=open-external`, as before.
+ * Any other value is ignored; a comma list naming `app` counts (`message,app`). Latched with the rest and kept in the
+ * URL by the keeper.
  *
  * Legacy `embed=1` is deliberately NOT supported (@artin: 不用兼容). An old client
  * therefore falls back to a normal page — one extra web header, not a double header.
@@ -101,16 +130,45 @@ export interface EmbedMode {
    * characters only, else ignored). Latched with the rest, and kept in the URL by the keeper.
    */
   hostConversation?: string;
+  /**
+   * `hostOpen=message` with the host shell: the App opens a message over the page when asked with
+   * `#host=open&to=<address>` (#proj-workspace:#351). Latched with the rest, and kept in the URL by the keeper.
+   */
+  hostOpensMessages?: true;
+  /**
+   * `hostOpen=app` with the host shell: the App opens an App's homepage itself when asked with
+   * `#host=open-app&to=<https URL>` (#proj-workspace:#356). Latched with the rest, and kept in the URL by the keeper.
+   */
+  hostOpensApps?: true;
+  /**
+   * `hostHead=<px>` with the host shell (#proj-workspace:#383): integer header height in px (`36..96`),
+   * supplied by a split-pane host so the embedded Artifact page draws its one-line head at that exact height.
+   * Latched with the rest, and kept in the URL by the keeper.
+   */
+  hostHead?: number;
+  /**
+   * `lang=<tag>` (i18n/locale.ts, #proj-workspace:#388): host-requested display locale (`BCP 47` tag
+   * or `system`, trimmed), latched at entry and kept in the URL by the keeper across SPA navigations
+   * such as Artifact version switches (`/v/<n>`).
+   */
+  lang?: string;
 }
 
-/**
- * Something the App does itself when the page asks through `#host=<item>` (artifactPageOpening): `desktop-mode` and
- * `open-in-browser` are items of the page's ⋯; `copy-link` is the page's own Copy link, done with the system clipboard
- * (a WebView may refuse the page's clipboard write; Lagoon, mobile #4870).
- */
-export type HostMenuItem = "desktop-mode" | "open-in-browser" | "copy-link";
+const HOST_HEAD_MIN_PX = 36;
+const HOST_HEAD_MAX_PX = 96;
+const HOST_HEAD_VALUE = /^[1-9]\d{1,2}$/;
+const EMBED_LANG_VALUE = /^[A-Za-z0-9_-]{1,32}$/;
 
-const HOST_MENU_ITEMS: readonly HostMenuItem[] = ["desktop-mode", "open-in-browser", "copy-link"];
+/**
+ * Something the App does itself when the page asks through `#host=<item>` (artifactPageOpening): `desktop-mode` is an
+ * item of the page's ⋯; `open-in-browser` renders at the end of the page's header for 1.30 (#proj-mobile:#364);
+ * `copy-link` is the page's own Copy link, done with the system clipboard (a WebView may refuse the page's clipboard
+ * write; Lagoon, mobile #4870); `share-link` opens the native share sheet for the Artifact's link from the phone Share
+ * drawer (#proj-workspace:#375).
+ */
+export type HostMenuItem = "desktop-mode" | "open-in-browser" | "copy-link" | "share-link" | "float-window";
+
+const HOST_MENU_ITEMS: readonly HostMenuItem[] = ["desktop-mode", "open-in-browser", "copy-link", "share-link", "float-window"];
 
 function parseHostMenu(value: string | null): HostMenuItem[] {
   if (!value) return [];
@@ -130,14 +188,18 @@ export function parseEmbedMode(search: string): EmbedMode {
   // v2 value against an older web build and get a plain page, never a broken one.
   if (embed !== SUPPORTED_EMBED) return NOT_EMBEDDED;
   const shell = params.get("shell") === "web" ? "web" : "host";
-  if (shell === "web") return { embedded: true, shell };
+  if (shell === "web") return { embedded: true, shell, ...embedLangOf(params) };
   return {
     embedded: true,
     shell,
     ...(params.get("chrome") === "none" ? { chromeless: true as const } : {}),
     ...(params.get("back") === "host" ? { hostBack: true as const } : {}),
+    ...(hostOpenNames(params.get("hostOpen"), "message") ? { hostOpensMessages: true as const } : {}),
+    ...(hostOpenNames(params.get("hostOpen"), "app") ? { hostOpensApps: true as const } : {}),
     ...hostMenuOf(params),
     ...hostConversationOf(params),
+    ...hostHeadOf(params),
+    ...embedLangOf(params),
   };
 }
 
@@ -152,6 +214,18 @@ function hostConversationOf(params: URLSearchParams): { hostConversation?: strin
 function hostMenuOf(params: URLSearchParams): { hostMenu?: readonly HostMenuItem[] } {
   const items = parseHostMenu(params.get("hostMenu"));
   return items.length > 0 ? { hostMenu: items } : {};
+}
+
+function hostHeadOf(params: URLSearchParams): { hostHead?: number } {
+  const raw = params.get("hostHead");
+  if (raw === null || !HOST_HEAD_VALUE.test(raw)) return {};
+  const px = Number.parseInt(raw, 10);
+  return px >= HOST_HEAD_MIN_PX && px <= HOST_HEAD_MAX_PX ? { hostHead: px } : {};
+}
+
+function embedLangOf(params: URLSearchParams): { lang?: string } {
+  const raw = params.get("lang")?.trim();
+  return raw !== undefined && EMBED_LANG_VALUE.test(raw) ? { lang: raw } : {};
 }
 
 /**
@@ -179,14 +253,16 @@ export function getEmbedMode(): EmbedMode {
 }
 
 /**
- * `hostLoaded=1` says a moment of THIS document (markHostPageShown). A reload or a restored WebView loads the
- * address it was written into, so it is dropped as the document starts: the App then sees it only when this load
- * writes it again.
+ * `hostLoaded=1` says a moment of THIS document (markHostPageShown), and `hostOpenInBrowser=1` says THIS document's
+ * header mounted the App's Open in browser button (markHostOpenInBrowserShown). A reload or a restored WebView loads
+ * the address they were written into, so both are dropped as the document starts: the App then sees them only when
+ * this load writes them again.
  */
 function dropStaleHostLoaded(): void {
   const url = new URL(window.location.href);
-  if (!url.searchParams.has("hostLoaded")) return;
+  if (!url.searchParams.has("hostLoaded") && !url.searchParams.has("hostOpenInBrowser")) return;
   url.searchParams.delete("hostLoaded");
+  url.searchParams.delete("hostOpenInBrowser");
   window.history.replaceState(window.history.state, "", url);
 }
 
@@ -217,6 +293,34 @@ export function hasHostBack(): boolean {
   return mode.embedded && mode.shell === "host" && mode.hostBack === true;
 }
 
+/** True when the App opens a message over the page (`hostOpen=message` with the host shell) ⇒ a message link sets `#host=open&to=`. */
+export function hostOpensMessages(): boolean {
+  const mode = getEmbedMode();
+  return mode.embedded && mode.shell === "host" && mode.hostOpensMessages === true;
+}
+
+/** True when the App opens an App's homepage itself (`hostOpen=app` with the host shell) ⇒ the homepage link sets `#host=open-app&to=`. */
+export function hostOpensApps(): boolean {
+  const mode = getEmbedMode();
+  return mode.embedded && mode.shell === "host" && mode.hostOpensApps === true;
+}
+
+/** What the App opens itself, as `hostOpen=` names it: a message (`#host=open&to=`), an App's homepage (`#host=open-app&to=`). */
+type HostOpenName = "message" | "app";
+
+/** `hostOpen=` names what the App opens itself, a comma list (`message`, `app`, maybe more later): whether it names `name`. */
+function hostOpenNames(value: string | null, name: HostOpenName): boolean {
+  return value !== null && value.split(",").includes(name);
+}
+
+/** What the App named in `hostOpen=` at entry, as the keeper writes it back: all in one value (`message,app`). */
+function declaredHostOpen(mode: EmbedMode): HostOpenName[] {
+  const names: HostOpenName[] = [];
+  if (mode.hostOpensMessages) names.push("message");
+  if (mode.hostOpensApps) names.push("app");
+  return names;
+}
+
 const NO_HOST_MENU: readonly HostMenuItem[] = [];
 
 /** The App's own items for the page's ⋯ (`hostMenu=`, with the host shell): none when it declared none. */
@@ -229,6 +333,12 @@ export function hostMenuItems(): readonly HostMenuItem[] {
 export function hostConversationId(): string | null {
   const mode = getEmbedMode();
   return mode.embedded && mode.shell === "host" ? mode.hostConversation ?? null : null;
+}
+
+/** The split-pane header height (`hostHead=<px>`, with the host shell): null when none or invalid. */
+export function hostHeadHeight(): number | null {
+  const mode = getEmbedMode();
+  return mode.embedded && mode.shell === "host" ? mode.hostHead ?? null : null;
 }
 
 /**
@@ -246,6 +356,28 @@ export function hostToolbarDrawn(): boolean {
 export function markHostToolbarDrawn(): boolean {
   if (toolbarDrawn || hostMenuItems().length === 0) return false;
   toolbarDrawn = true;
+  return true;
+}
+
+/**
+ * Whether the page's own bar has mounted the App's Open in browser button (`hostMenu` includes `open-in-browser`,
+ * #proj-mobile:#364): `hostOpenInBrowser=1`, written once the button mounts on screen and kept by the keeper across
+ * SPA version switches so mobile 1.30 records `{ action: "shown", surface: "web_bar" }` only when the button is shown.
+ */
+let openInBrowserShown = false;
+
+export function hostOpenInBrowserShown(): boolean {
+  return openInBrowserShown;
+}
+
+export function markHostOpenInBrowserShown(): boolean {
+  if (openInBrowserShown || isChromeless() || !hostMenuItems().includes("open-in-browser") || typeof window === "undefined") {
+    return false;
+  }
+  openInBrowserShown = true;
+  const url = new URL(window.location.href);
+  url.searchParams.set("hostOpenInBrowser", "1");
+  window.history.replaceState(window.history.state, "", url);
   return true;
 }
 
@@ -304,11 +436,18 @@ export function withEmbedParams(current: URLSearchParams): URLSearchParams {
   // `back=host` too: a reload after a navigation that dropped the query must still draw the page's Back
   // (the App draws none, so without it there would be no way out).
   if (mode.hostBack) next.set("back", "host");
+  // `hostOpen=` too: after a reload, a message link (`message`) or an App's homepage (`app`) must still ask the App
+  // rather than leave the page. All it named goes back in one value, so putting one back never drops the other.
+  const opens = declaredHostOpen(mode);
+  if (opens.some((name) => !hostOpenNames(next.get("hostOpen"), name))) next.set("hostOpen", opens.join(","));
   // The App's items and the bar's flag, so a reload keeps one bar; Desktop mode only where the query lost it (the App
   // writes it, and a value it wrote is never overwritten with an older one).
   if (mode.hostMenu && !next.has("hostMenu")) next.set("hostMenu", mode.hostMenu.join(","));
   if (mode.hostConversation && !next.has("hostConversation")) next.set("hostConversation", mode.hostConversation);
+  if (mode.hostHead !== undefined && !next.has("hostHead")) next.set("hostHead", String(mode.hostHead));
+  if (mode.lang && !next.has("lang")) next.set("lang", mode.lang);
   if (toolbarDrawn) next.set("hostToolbar", "1");
+  if (openInBrowserShown) next.set("hostOpenInBrowser", "1");
   if (lastHostDesktop !== null && !next.has("hostDesktop")) next.set("hostDesktop", lastHostDesktop ? "on" : "off");
   return next;
 }
@@ -336,9 +475,13 @@ export function needsEmbedRepair(search: string): boolean {
   if (!mode.embedded) return false; // not embedded ⇒ never touch the URL, ever
   const params = new URLSearchParams(search);
   return params.get("embed") !== SUPPORTED_EMBED || params.get("shell") !== mode.shell || (mode.hostBack === true && params.get("back") !== "host")
+    || declaredHostOpen(mode).some((name) => !hostOpenNames(params.get("hostOpen"), name))
     || (mode.hostMenu !== undefined && !params.has("hostMenu"))
     || (mode.hostConversation !== undefined && !params.has("hostConversation"))
+    || (mode.hostHead !== undefined && !params.has("hostHead"))
+    || (mode.lang !== undefined && !params.has("lang"))
     || (toolbarDrawn && params.get("hostToolbar") !== "1")
+    || (openInBrowserShown && params.get("hostOpenInBrowser") !== "1")
     || (lastHostDesktop !== null && !params.has("hostDesktop"));
 }
 
@@ -346,7 +489,7 @@ export function needsEmbedRepair(search: string): boolean {
 export const __embedTestInternals = {
   parseEmbedMode,
   SUPPORTED_EMBED,
-  reset: () => { latched = null; toolbarDrawn = false; lastHostDesktop = null; pageShown = false; },
+  reset: () => { latched = null; toolbarDrawn = false; openInBrowserShown = false; lastHostDesktop = null; pageShown = false; },
 };
 
 /**
@@ -360,4 +503,20 @@ export const __embedTestInternals = {
  */
 export function hasChatSurfaces(): boolean {
   return !isHostShell();
+}
+
+/**
+ * Sets the hash to a `#host=` request so that a hashchange fires every time, even when it already is (the App didn't
+ * act on the last tap): then it is first taken off without an event (replaceState), and set again. Replaced, never
+ * pushed: a tap leaves no history entry behind if the App stays open. Shared by the Artifact page's requests
+ * (artifactPageOpening), `#host=open-external` and `#host=open-app` (embed/hostOpenExternal).
+ */
+export function setHostHash(hash: string): void {
+  const url = new URL(window.location.href);
+  if (url.hash === hash) {
+    url.hash = "";
+    window.history.replaceState(window.history.state, "", url);
+  }
+  url.hash = hash;
+  window.location.replace(url.href);
 }

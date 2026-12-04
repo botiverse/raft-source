@@ -3,6 +3,7 @@ import { UUID_RE } from "../lib/messageId";
 import * as featureFlagService from "../services/featureFlagService";
 import * as serverService from "../services/serverService";
 import { sendJsonServerError } from "./errorResponse";
+import { refuse } from "../lib/refusal";
 
 export const featureFlagsRouter: RouterType = Router();
 
@@ -10,7 +11,7 @@ const FLAG_KEY_RE = /^[a-z0-9][a-z0-9_.-]{0,127}$/;
 const PLATFORMS = new Set<featureFlagService.FeatureFlagPlatform>(["web", "mobile"]);
 
 function badRequest(res: Response, error: string) {
-  res.status(400).json({ error });
+  refuse(res, 400, { code: "invalid_request", error });
 }
 
 function parseFlagKey(value: unknown): string | null {
@@ -47,7 +48,7 @@ featureFlagsRouter.post("/evaluate", async (req, res) => {
       return;
     }
     if (serverId && !(await serverService.isMember(serverId, req.userId!))) {
-      res.status(403).json({ error: "Not a member of this server" });
+      refuse(res, 403, { code: "not_server_member", error: "Not a member of this server" });
       return;
     }
 

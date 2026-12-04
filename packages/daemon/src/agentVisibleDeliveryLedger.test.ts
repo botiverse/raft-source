@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import type { AgentMessage } from "@botiverse/raft-shared";
-import { AgentVisibleDeliveryLedger, isThreadVisibleTarget } from "./agentVisibleDeliveryLedger";
+import { AgentVisibleDeliveryLedger, formatProxyVisibleMessageTarget, isThreadVisibleTarget } from "./agentVisibleDeliveryLedger";
 import { normalizeInboxVisibleMessages } from "./agentInboxStateMachine";
+import { classifySendAttachmentTargetKind } from "./sendAttachmentObservability";
+import { parseDelegationObject } from "./worker/delegationTable";
 
 function pendingMessage(overrides: Partial<AgentMessage> = {}): AgentMessage {
   return {
@@ -469,6 +471,31 @@ test("a whole notice preview counts for freshness but never for delivery dedup o
   assert.deepEqual(ledger.freshnessView("agent-1", undefined).getExactSeenSeqs("#general"), []);
 });
 
+// A hold's cut preview (held_cut_preview_unseen_v0) is not the message: it
+// vouches for the held call's rerun, never for delivery, and a preflight must
+// not consume it. A whole preview of the same message later outranks it.
+test("a cut hold preview counts for freshness only and stays cut-only until shown whole or consumed", () => {
+  const ledger = new AgentVisibleDeliveryLedger();
+  const cut = pendingMessage({ message_id: "m-70", seq: 70, content: "x".repeat(500) });
+  ledger.recordCutPreviewShown("agent-1", { target: "#general", messages: [cut], contextId: "ctx-1" });
+
+  const view = ledger.freshnessView("agent-1", { contextId: "ctx-1" });
+  assert.equal(view.isModelSeen("#general", cut), true, "the rerun is not held for it");
+  assert.deepEqual(view.getExactSeenSeqs("#general"), [70]);
+  assert.equal(view.getBoundary("#general"), undefined, "never a boundary");
+  assert.equal(ledger.isModelSeen("agent-1", "#general", cut), false, "not consumed: delivery still hands it over");
+  assert.equal(ledger.isCutPreviewOnly("agent-1", "#general", cut), true);
+
+  ledger.recordWholePreviewSeen("agent-1", { messages: [cut] });
+  assert.equal(ledger.isCutPreviewOnly("agent-1", "#general", cut), false, "a whole preview showed all of it");
+
+  const other = pendingMessage({ message_id: "m-71", seq: 71 });
+  ledger.recordCutPreviewShown("agent-1", { messages: [other] });
+  assert.equal(ledger.isCutPreviewOnly("agent-1", "#general", other), true);
+  ledger.recordConsumed("agent-1", { target: "#general", messages: [other], source: "spawn_wake_message" });
+  assert.equal(ledger.isCutPreviewOnly("agent-1", "#general", other), false, "delivered in full");
+});
+
 test("a whole notice preview recorded under a context stops counting after the context changes", () => {
   const ledger = new AgentVisibleDeliveryLedger();
   const previewed = pendingMessage({ message_id: "m-60", seq: 60 });
@@ -517,4 +544,151 @@ test("isThreadVisibleTarget recognises channel and DM threads but not task refs"
   assert.equal(isThreadVisibleTarget("dm:@richard"), false);
   assert.equal(isThreadVisibleTarget("#general:#7"), false);
   assert.equal(isThreadVisibleTarget("agent-event:aaaabbbb"), false);
+});
+
+test("learnConversationId files every spelling's facts under the conversation, moving what was filed before", () => {
+  const ledger = new AgentVisibleDeliveryLedger();
+  const conversationId = "11111111-2222-4333-8444-555555555555";
+  const thread = { channel_type: "thread", channel_name: "aaaabbbb", parent_channel_type: "channel", parent_channel_name: "general" };
+  // Booked before the id was known, under two spellings, in a context and process-wide.
+  ledger.recordConsumed("agent-1", { messages: [{ ...thread, seq: 5, message_id: "m-5" }], source: "agent_api_inbox_read", contextId: "ctx-1" });
+  ledger.recordConsumed("agent-1", {
+    target: "#General:aaaabbbb",
+    messages: [{ seq: 6, message_id: "m-6" }],
+    source: "agent_api_history",
+    contextId: "ctx-1",
+  });
+  ledger.learnConversationId("agent-1", conversationId, ["#general:aaaabbbb", "#General:aaaabbbb", "#general:aaaabbbb-cccc-dddd-eeee-ffffffffffff"]);
+  ledger.recordConsumed("agent-1", { messages: [{ ...thread, seq: 7, message_id: "msg00007" }], source: "agent_api_inbox_read", contextId: "ctx-1" });
+
+  const full = "#general:aaaabbbb-cccc-dddd-eeee-ffffffffffff";
+  assert.deepEqual(ledger.getExactSeenSeqs("agent-1", full), [5, 6, 7]);
+  assert.deepEqual(ledger.freshnessView("agent-1", { contextId: "ctx-1" }).getExactSeenSeqs(full), [5, 6, 7]);
+  assert.deepEqual(ledger.freshnessView("agent-1", undefined).getExactSeenSeqs("#General:aaaabbbb"), [5, 6, 7]);
+  assert.equal(ledger.isModelSeen("agent-1", full, { message_id: "m-6" }), true);
+  // An unknown spelling stays on its own key.
+  assert.deepEqual(ledger.getExactSeenSeqs("agent-1", "#GENERAL:aaaabbbb"), []);
+  // A reply seen in the thread is still found by the thread's name.
+  assert.equal(ledger.threadTargetOfMessage("agent-1", "#general", "msg00007"), "#general:aaaabbbb");
+
+  ledger.clearAgent("agent-1");
+  ledger.recordConsumed("agent-1", { messages: [{ ...thread, seq: 8, message_id: "m-8" }], source: "agent_api_inbox_read" });
+  assert.deepEqual(ledger.getExactSeenSeqs("agent-1", full), [], "clearAgent forgets the spellings too");
+});
+
+test("recordConsumed with requestedTarget also books the page under the typed spelling", () => {
+  const ledger = new AgentVisibleDeliveryLedger();
+  const consumed = ledger.recordConsumed("agent-1", {
+    requestedTarget: "dm:@alice",
+    messages: [{ channel_type: "dm", channel_name: "alice~human", seq: 3, message_id: "m-3" }],
+    source: "agent_api_inbox_read",
+  });
+  assert.deepEqual(ledger.getExactSeenSeqs("agent-1", "dm:@alice"), [3]);
+  assert.deepEqual(ledger.getExactSeenSeqs("agent-1", "dm:@alice~human"), [3]);
+  assert.equal(ledger.getBoundary("agent-1", "dm:@alice"), undefined, "exact facts only");
+  assert.equal(consumed?.shouldSuppress(pendingMessage({ channel_type: "dm", channel_name: "alice~human", seq: 3, message_id: "m-3" })), true);
+});
+
+test("the typed requestedTarget gets exact facts only, even from a source that advances a boundary", () => {
+  const ledger = new AgentVisibleDeliveryLedger();
+  ledger.recordConsumed("agent-1", {
+    requestedTarget: "dm:@alice",
+    messages: [{ channel_type: "dm", channel_name: "alice~human", seq: 9, message_id: "m-9" }],
+    source: "verified_contiguous_content_consumption",
+  });
+  assert.equal(ledger.getBoundary("agent-1", "dm:@alice~human"), 9, "the conversation the message names moves its boundary");
+  assert.equal(ledger.getBoundary("agent-1", "dm:@alice"), undefined, "the typed spelling never gets a boundary");
+  assert.deepEqual(ledger.getExactSeenSeqs("agent-1", "dm:@alice"), [9]);
+});
+
+test("a conversation is named by the Server's spelling even when the typed alias was learned first", () => {
+  const ledger = new AgentVisibleDeliveryLedger();
+  const full = "#general:aaaabbbb-cccc-4ddd-8eee-ffffffffffff";
+  // The proxy's order: typed spelling first, then the Server's, then its name.
+  ledger.learnConversationId("agent-1", "11111111-2222-4333-8444-555555555555", [full, "#general:aaaabbbb"], "#general:aaaabbbb");
+  const thread = { channel_type: "thread", channel_name: "aaaabbbb", parent_channel_type: "channel", parent_channel_name: "general" };
+  ledger.recordConsumed("agent-1", { messages: [{ ...thread, seq: 7, message_id: "msg00007" }], source: "agent_api_inbox_read" });
+
+  const landing = ledger.threadTargetOfMessage("agent-1", "#general", "msg00007");
+  assert.equal(landing, "#general:aaaabbbb");
+  // A task write's attached context is booked under that landing: its rows' own metadata must match it.
+  assert.doesNotThrow(() => ledger.recordConsumed("agent-1", {
+    target: landing,
+    messages: [{ ...thread, seq: 8, message_id: "msg00008" }],
+    source: "server_held_context",
+  }));
+});
+
+test("a spelling remapped to another conversation leaves the first one's facts behind", () => {
+  const ledger = new AgentVisibleDeliveryLedger();
+  const first = "11111111-2222-4333-8444-555555555555";
+  const second = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+  ledger.learnConversationId("agent-1", first, ["#general", "#General"]);
+  ledger.recordConsumed("agent-1", {
+    target: "#general",
+    messages: [{ seq: 4, message_id: "m-4" }, { seq: 5, message_id: "m-5" }],
+    source: "verified_contiguous_content_consumption",
+  });
+  assert.equal(ledger.getBoundary("agent-1", "#General"), 5);
+
+  ledger.learnConversationId("agent-1", second, ["#general"]);
+  assert.equal(ledger.getBoundary("agent-1", "#general"), undefined);
+  assert.deepEqual(ledger.getExactSeenSeqs("agent-1", "#general"), []);
+  assert.equal(ledger.getBoundary("agent-1", "#General"), 5, "a spelling still naming the first conversation keeps its facts");
+  assert.deepEqual(ledger.getExactSeenSeqs("agent-1", "#General"), [4, 5]);
+
+  // The last spelling leaves: the first conversation is forgotten, and learning it again starts empty.
+  ledger.learnConversationId("agent-1", second, ["#General"]);
+  ledger.learnConversationId("agent-1", first, ["#GENERAL"]);
+  assert.equal(ledger.getBoundary("agent-1", "#GENERAL"), undefined);
+  assert.deepEqual(ledger.getExactSeenSeqs("agent-1", "#GENERAL"), []);
+});
+
+test("moving preview facts to the conversation keeps a message shown whole under either spelling whole", () => {
+  const ledger = new AgentVisibleDeliveryLedger();
+  const message = pendingMessage({ channel_name: "general", seq: 9, message_id: "m-9" });
+  ledger.recordCutPreviewShown("agent-1", { target: "#General", messages: [{ seq: 9, message_id: "m-9" }, { seq: 10, message_id: "m-10" }] });
+  ledger.recordWholePreviewSeen("agent-1", { messages: [message] });
+  assert.equal(ledger.isCutPreviewOnly("agent-1", "#General", message), true);
+
+  ledger.learnConversationId("agent-1", "11111111-2222-4333-8444-555555555555", ["#General", "#general"]);
+  assert.equal(ledger.isCutPreviewOnly("agent-1", "#General", message), false, "seen whole wins over cut");
+  assert.equal(ledger.isCutPreviewOnly("agent-1", "#general", { seq: 10, message_id: "m-10" }), true, "only ever cut stays cut");
+  assert.deepEqual(ledger.freshnessView("agent-1", undefined).getExactSeenSeqs("#general"), [9, 10]);
+});
+
+test("Agent Lounge: a message with lounge_agent_name is keyed by its lounge address", () => {
+  const top = { channel_type: "channel", channel_name: "ops-lounge", lounge_agent_name: "ops" };
+  assert.equal(formatProxyVisibleMessageTarget(top), "lounge:@ops");
+  const thread = { channel_type: "thread", channel_name: "thread-abcd1234", parent_channel_type: "channel", parent_channel_name: "ops-lounge", lounge_agent_name: "ops" };
+  assert.equal(formatProxyVisibleMessageTarget(thread), "lounge:@ops:abcd1234");
+  const task = { ...thread, task_conversation_number: 7 };
+  assert.equal(formatProxyVisibleMessageTarget(task), "lounge:@ops:#7");
+  // No lounge name: the channel's own name, as before (an older Server).
+  assert.equal(formatProxyVisibleMessageTarget({ channel_type: "channel", channel_name: "ops-lounge" }), "#ops-lounge");
+  // A DM never becomes a lounge.
+  assert.equal(formatProxyVisibleMessageTarget({ channel_type: "dm", channel_name: "ops", lounge_agent_name: "ops" }), "dm:@ops");
+});
+
+test("Agent Lounge: thread keys, parsed targets, attachment kinds and delegations", () => {
+  assert.equal(isThreadVisibleTarget("lounge:@ops:abcd1234"), true);
+  assert.equal(isThreadVisibleTarget("lounge:@ops"), false);
+  assert.equal(isThreadVisibleTarget("lounge:@ops:#7"), false);
+
+  // A read page of `lounge:@ops[:short]` whose rows carry no channel fields keys back to that address.
+  const [top] = normalizeInboxVisibleMessages([{ id: "m1" }], "lounge:@ops");
+  assert.equal(formatProxyVisibleMessageTarget(top!), "lounge:@ops");
+  const [thread] = normalizeInboxVisibleMessages([{ id: "m2" }], "lounge:@ops:abcd1234");
+  assert.equal(formatProxyVisibleMessageTarget(thread!), "lounge:@ops:abcd1234");
+
+  assert.equal(classifySendAttachmentTargetKind("lounge:@ops"), "channel");
+  assert.equal(classifySendAttachmentTargetKind("lounge:@ops:abcd1234"), "thread");
+  assert.equal(classifySendAttachmentTargetKind("lounge:@ops:#7"), "task");
+
+  assert.deepEqual(parseDelegationObject({ target: "lounge:@Ops:ABCD1234" }), { ok: true, object: { kind: "thread", target: "lounge:@ops:abcd1234" } });
+  assert.deepEqual(parseDelegationObject({ target: "lounge:@ops" }), { ok: false, reason: "top_level" });
+  assert.deepEqual(parseDelegationObject({ target: "lounge:@ops:#7", taskSourceMessageId: "deadbeef-0000" }), {
+    ok: true,
+    object: { kind: "task", target: "lounge:@ops:#7", sourceThread: "lounge:@ops:deadbeef" },
+  });
 });

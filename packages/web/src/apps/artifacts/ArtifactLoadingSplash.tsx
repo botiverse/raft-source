@@ -1,7 +1,7 @@
 import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import { useIntl } from "react-intl";
-import { Skeleton } from "@botiverse/raft-ui";
+import { PanelAction, Skeleton } from "@botiverse/raft-ui";
 import { currentTimeMs } from "@botiverse/raft-shared";
 import type { ArtifactKind } from "@botiverse/raft-shared";
 
@@ -261,5 +261,33 @@ export function ArtifactSplashMetaPlaceholder() {
     <span className="flex h-[18px] w-28 min-w-0 max-w-full items-center" data-testid="artifact-splash-meta-placeholder">
       {appeared ? <Skeleton variant="line" className="w-full animate-none" /> : null}
     </span>
+  );
+}
+
+/**
+ * Reserves the leading home/back link slot on a direct-link page header while
+ * nothing is known about the Artifact yet, so the loaded `← #channel` link (or
+ * phone arrow / logo button) never shifts the title right when revealed.
+ */
+export function ArtifactSplashHomePlaceholder({ showLabel = true }: { showLabel?: boolean }) {
+  const appeared = useArtifactSplashAppeared();
+  return (
+    <PanelAction
+      nativeButton={false}
+      render={<span />}
+      aria-hidden="true"
+      tabIndex={-1}
+      className="pointer-events-none min-w-0 shrink"
+      data-testid="artifact-page-back-slot"
+    >
+      <span className="flex size-control-icon shrink-0 items-center justify-center" data-testid="artifact-page-back-icon-slot">
+        {appeared ? <Skeleton variant="block" className="size-full animate-none rounded-chip" /> : null}
+      </span>
+      {showLabel ? (
+        <span className="hidden h-4 w-15 items-center md:flex" data-testid="artifact-page-back-label-slot">
+          {appeared ? <Skeleton variant="line" className="w-full animate-none" /> : null}
+        </span>
+      ) : null}
+    </PanelAction>
   );
 }

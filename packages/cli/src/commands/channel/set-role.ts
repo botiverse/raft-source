@@ -1,13 +1,13 @@
 // `raft channel set-role --target <#channel> (--user <@handle> | --agent <@handle>) --role admin|member`
 // -> POST /internal/agent-api/channels/member-role
 
-import { formatChannelMemberRoleRefusal, formatChannelMemberRoleSet } from "@botiverse/raft-shared/src/agentCliSurface";
+import { formatChannelMemberRoleSet } from "@botiverse/raft-shared/src/agentCliSurface";
 import type { Command } from "commander";
 
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
-import { CliError, cliError } from "../../core/errors";
+import { CliError, cliError, serverRefusalCode } from "../../core/errors";
 import { adoptCliReplyText, writeText, NL } from "../../core/renderer";
 import { parseRegularChannelTarget } from "./leave";
 
@@ -83,18 +83,11 @@ export const channelSetRoleCommand = defineCommand(
       role,
     });
     if (!res.ok || !res.data) {
-      // The Server's code and sentence, made specific where only the CLI knows the flags.
-      const refusal = formatChannelMemberRoleRefusal({
-        target: channelRef,
-        member: user ? { kind: "user", name: user } : { kind: "agent", name: agent },
-        code: res.status >= 500 ? undefined : res.errorCode ?? undefined,
-        serverMessage: res.error ?? `HTTP ${res.status}`,
-        serverStep: res.suggestedNextAction ?? `Check the channel's members with: raft channel members "${channelRef}"`,
-      });
+      // The Server's sentence and step as sent (its codes are not listed).
       throw cliError(
-        res.status >= 500 ? "SERVER_5XX" : res.errorCode ?? "SET_ROLE_FAILED",
-        refusal.message,
-        { suggestedNextAction: refusal.nextAction },
+        res.status >= 500 ? "SERVER_5XX" : serverRefusalCode(res.errorCode) ?? "SET_ROLE_FAILED",
+        res.error ?? `HTTP ${res.status}`,
+        { suggestedNextAction: res.suggestedNextAction ?? `Check the channel's members with: raft channel members "${channelRef}"` },
       );
     }
 

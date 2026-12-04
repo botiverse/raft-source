@@ -9,7 +9,10 @@ import type { createSeed } from "../test/integration/seed";
 import {
   AGENT_FOCUS_LIMIT,
   AGENT_UNFOCUS_MEMORY,
+  AUTO_FOCUS_KEEP_RECENT_MS,
+  AUTO_FOCUS_MANUAL_IDLE_MS,
   autoFocus,
+  autoFocusMayLetGo,
   drop,
   focus,
   touch,
@@ -65,6 +68,21 @@ test("eviction: exactly the excess, autos first then manuals, and never the conv
 test("eviction: a tie on last-active time is broken the same way every time", () => {
   const entries = [entry("b", "auto", 1), entry("a", "auto", 1), entry("c", "auto", 1), entry("new", "manual", 9)];
   assert.deepEqual(names(pickFocusEvictions(entries, asChannelId("new"))), ["a"]);
+});
+
+test("auto-focus lets go only of an auto entry idle 5 minutes or a manual one idle 2 hours (#wg-ax:#41)", () => {
+  assert.equal(AUTO_FOCUS_KEEP_RECENT_MS, 5 * 60_000);
+  assert.equal(AUTO_FOCUS_MANUAL_IDLE_MS, 120 * 60_000);
+  const now = at(200);
+  assert.equal(autoFocusMayLetGo(entry("auto-4m", "auto", 196), now), false);
+  assert.equal(autoFocusMayLetGo(entry("auto-5m", "auto", 195), now), true);
+  assert.equal(autoFocusMayLetGo(entry("manual-119m", "manual", 81), now), false);
+  assert.equal(autoFocusMayLetGo(entry("manual-120m", "manual", 80), now), true);
+  // The narrowed candidates keep the order: an idle auto before an idle manual, however old the manual one is.
+  const entries = [entry("manual-old", "manual", 0), entry("auto-recent", "auto", 199), entry("auto-idle", "auto", 150), entry("new", "auto", 200)];
+  assert.deepEqual(names(pickFocusEvictions(entries, asChannelId("new"), AGENT_FOCUS_LIMIT, (item) => autoFocusMayLetGo(item, now))), ["auto-idle"]);
+  const noIdleAuto = [entry("manual-old", "manual", 0), entry("auto-recent", "auto", 199), entry("manual-young", "manual", 190), entry("new", "auto", 200)];
+  assert.deepEqual(names(pickFocusEvictions(noIdleAuto, asChannelId("new"), AGENT_FOCUS_LIMIT, (item) => autoFocusMayLetGo(item, now))), ["manual-old"]);
 });
 
 test("source: auto becomes manual, manual never goes back to auto", () => {
@@ -273,4 +291,34 @@ dbTest("at most AGENT_UNFOCUS_MEMORY unfocuses are remembered per agent, the new
   assert.equal(remembered.length, AGENT_UNFOCUS_MEMORY);
   assert.deepEqual(new Set(remembered.map((row) => row.channelId)), new Set(channelIds.slice(3)));
   assert.deepEqual(await list(agent.id), []);
+});
+
+dbTest("auto-focus: a place in use in the last 5 minutes is not taken (recent); a manual entry idle 2 hours is (#wg-ax:#41)", async ({ seed }) => {
+  const { agent, channelIds: [a, b, c, d, e] } = await fixture(seed, 5);
+  await focus(agent.id, a!, "auto", { now: at(0) });
+  await focus(agent.id, b!, "auto", { now: at(1) });
+  await focus(agent.id, c!, "manual", { now: at(2) });
+  // At minute 4 every place was used in the last 5 minutes, or is a manual entry used in the last 2 hours.
+  assert.equal(await autoFocus(agent.id, d!, { now: at(4) }), "recent");
+  assert.deepEqual(new Set((await list(agent.id)).map((item) => item.channelId)), new Set([a, b, c]), "nothing written");
+  // At minute 5 the oldest auto entry is idle long enough.
+  const taken = await autoFocus(agent.id, d!, { now: at(5) });
+  assert.ok(typeof taken === "object");
+  assert.deepEqual(taken.evicted.map((item) => item.channelId), [a]);
+
+  // Every place manual and used within 2 hours: full, as before.
+  const manualOnly = await fixture(seed, 4);
+  const [m1, m2, m3, m4] = manualOnly.channelIds;
+  await focus(manualOnly.agent.id, m1!, "manual", { now: at(0) });
+  await focus(manualOnly.agent.id, m2!, "manual", { now: at(10) });
+  await focus(manualOnly.agent.id, m3!, "manual", { now: at(20) });
+  assert.equal(await autoFocus(manualOnly.agent.id, m4!, { now: at(119) }), "full");
+  // At 2 hours the least recently active manual entry is let go, and reported so the agent is told.
+  const pushed = await autoFocus(manualOnly.agent.id, m4!, { now: at(120) });
+  assert.ok(typeof pushed === "object");
+  assert.deepEqual(pushed.evicted.map((item) => [item.channelId, item.source]), [[m1, "manual"]]);
+
+  // The agent's own focus still lets go of anything, however recent.
+  const own = await focus(agent.id, e!, "manual", { now: at(6) });
+  assert.equal(own.evicted.length, 1);
 });

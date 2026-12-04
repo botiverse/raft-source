@@ -13,8 +13,8 @@ export function authorValueOf(actor: Pick<ArtifactActor, "type" | "id">): Artifa
   return actor.type === "agent" ? `agent:${actor.id}` : `user:${actor.id}`;
 }
 
-const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
-const ONE_AUTHOR = new RegExp(`^(user|agent):${UUID}$`, "i");
+const UUID = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
+const ONE_AUTHOR = new RegExp(`^(user|agent):${UUID}$`);
 
 /**
  * Whether a string is an ArtifactDashboardAuthor as the contract has it: `me`,

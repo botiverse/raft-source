@@ -20,13 +20,16 @@ export function useRuntimeUpgrade(
   serverId: string,
   machineId: string,
   runtime: RuntimeAuthRuntime | null,
+  onSettled?: (state: RuntimeUpgradeState) => void,
 ): { state: RuntimeUpgradeState; start: () => void } {
   const subject = `${serverId}\0${machineId}\0${runtime ?? ""}`;
   const [held, setHeld] = useState<{ subject: string; state: RuntimeUpgradeState } | null>(null);
   const current = useRef(subject);
+  const onSettledRef = useRef(onSettled);
   useEffect(() => {
     current.current = subject;
-  }, [subject]);
+    onSettledRef.current = onSettled;
+  }, [onSettled, subject]);
   const state: RuntimeUpgradeState = held?.subject === subject ? held.state : IDLE;
   const running = state.kind === "running";
 
@@ -34,7 +37,9 @@ export function useRuntimeUpgrade(
     if (!runtime || running) return;
     const startedFor = subject;
     const settle = (next: RuntimeUpgradeState) => {
-      if (current.current === startedFor) setHeld({ subject: startedFor, state: next });
+      if (current.current !== startedFor) return;
+      setHeld({ subject: startedFor, state: next });
+      onSettledRef.current?.(next);
     };
     setHeld({ subject: startedFor, state: { kind: "running" } });
     void client.upgradeRuntime(serverId, machineId, runtime).then(
@@ -60,8 +65,9 @@ export function useOfferedRuntimeUpgrade(
   machineId: string,
   runtime: RuntimeAuthRuntime | null,
   view: RuntimeAuthView | null,
+  onSettled?: (state: RuntimeUpgradeState) => void,
 ): { state: RuntimeUpgradeState; onUpgrade: () => void } | null {
-  const { state, start } = useRuntimeUpgrade(client, serverId, machineId, runtime);
+  const { state, start } = useRuntimeUpgrade(client, serverId, machineId, runtime, onSettled);
   const offered = runtimeUpgradeOffered(view, runtime);
   return useMemo(() => (offered ? { state, onUpgrade: start } : null), [offered, start, state]);
 }

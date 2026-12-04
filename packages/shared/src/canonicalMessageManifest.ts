@@ -237,8 +237,11 @@ export const CANONICAL_MESSAGE_EXCLUSIONS = Object.freeze({
     // (retracted) was promoted to an optionalAggregate canonical field in manifest v7.
     // voiceCallId: the Raft voice call that posted the message in the agent's name; read by
     // agents only (`posted_by=voice_call`); people see the call's own 📞 prefix.
-    fields: ["updatedAt", "delegatedBy", "delegatedByAgentId", "voiceCallId"] as readonly string[],
-    migrationStatus: "web canonical zero-consumption; mobile legacy consumption to retire in round-2 (label/event-key/SQL cache -> (epoch,seq,id/revision) adjudication); RFC 077 delegation fields: web/mobile label pending (Kirby / Lagoon); voiceCallId: agent-facing only, no client label planned",
+    // externalMentionSpans: on a Slack-bridged row only, where its body names a Slack member
+    // picked in Slack ({ id, label, start, end }); the web reads it in its projection layer
+    // (the body's member chips), not as part of its `Message` surface; never sent to agents.
+    fields: ["updatedAt", "delegatedBy", "delegatedByAgentId", "voiceCallId", "externalMentionSpans"] as readonly string[],
+    migrationStatus: "web canonical zero-consumption; mobile legacy consumption to retire in round-2 (label/event-key/SQL cache -> (epoch,seq,id/revision) adjudication); RFC 077 delegation fields: web/mobile label pending (Kirby / Lagoon); voiceCallId: agent-facing only, no client label planned; externalMentionSpans: web projection-layer reader (body member chips), mobile shows no chip until it reads it (Lagoon)",
   }),
   /** Viewer-scoped nested metadata: shared broadcasts strip these; truth comes
    *  only from actor-scoped HTTP / receiver-private surfaces. */
@@ -269,7 +272,7 @@ export type CanonicalMessageField =
 export interface CanonicalMessageManifest {
   version: typeof CANONICAL_MESSAGE_MANIFEST_VERSION;
   /** Producer surface registry anchor: slock#4593 merged commit. The registry
-   *  (messageRealtimeEvents.test.ts) is the closed set of producer surfaces;
+   *  (messageRealtimeEvents.contract.test.ts) is the closed set of producer surfaces;
    *  its post-projection payload keys are the G6 source. */
   producerRegistryAnchor: string;
   fields: ReadonlyArray<CanonicalFieldDescriptor>;

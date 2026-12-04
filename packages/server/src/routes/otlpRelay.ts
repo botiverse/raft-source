@@ -1,6 +1,5 @@
-import type { Request, Response } from "express";
+import type { NextFunction, Request, Response } from "express";
 import { isPrivacyModeOn } from "../config/privacyMode";
-import { refuse } from "../lib/refusal";
 
 const DEFAULT_MAX_BYTES = 10 * 1024 * 1024;
 
@@ -14,9 +13,14 @@ export interface OtlpRelayConfig {
   privacyMode?: boolean;
 }
 
-export async function otlpRelayHandler(req: Request, res: Response, config: OtlpRelayConfig = {}): Promise<void> {
+/**
+ * In privacy mode the relay isn't there: `next()`, so the request is answered as a path no route takes.
+ * Only a backstop: app.ts skips the route before its raw body parser in privacy mode, so the body is
+ * parsed as for any other path too.
+ */
+export async function otlpRelayHandler(req: Request, res: Response, next: NextFunction, config: OtlpRelayConfig = {}): Promise<void> {
   if (config.privacyMode ?? isPrivacyModeOn()) {
-    refuse(res, 404, { code: "otlp_relay_disabled", error: "This server runs in privacy mode (RAFT_PRIVACY_MODE), so it relays no traces; unset it to relay." });
+    next();
     return;
   }
   const expectedAuthorization = config.authorization ?? process.env.OTLP_RELAY_AUTHORIZATION;
@@ -26,6 +30,7 @@ export async function otlpRelayHandler(req: Request, res: Response, config: Otlp
   }
 
   if (req.get("authorization") !== expectedAuthorization) {
+    // refusal-ok: OTLP/HTTP ingest for trace exporters, which read only the status; the 401 body is the single word "Unauthorized"
     res.status(401).json({ error: "Unauthorized" });
     return;
   }
@@ -39,6 +44,7 @@ export async function otlpRelayHandler(req: Request, res: Response, config: Otlp
   const maxBytes = parsePositiveInt(config.maxBytes ?? process.env.OTLP_RELAY_MAX_BYTES, DEFAULT_MAX_BYTES);
   const body = Buffer.isBuffer(req.body) ? new Uint8Array(req.body) : new Uint8Array();
   if (body.byteLength > maxBytes) {
+    // refusal-ok: OTLP/HTTP ingest for trace exporters, which read only the status; the 401 body is the single word "Unauthorized"
     res.status(413).json({ error: "Payload too large" });
     return;
   }

@@ -180,7 +180,7 @@ test("agent-api: a key that authenticated is refused as expired once its expires
   assert.equal(after.body.code, "agent_credential_expired");
 });
 
-test("agent-api: a revoked key still answers the invalid-credential 401, never agent_credential_expired", async ({ app }) => {
+test("agent-api: a revoked key answers 401 agent_credential_revoked, never agent_credential_expired", async ({ app }) => {
   const f = await seed();
   declareRenew(app, [f.machineId]);
   const key = await mintViaRoute(app, f);
@@ -189,8 +189,9 @@ test("agent-api: a revoked key still answers the invalid-credential 401, never a
   const unknown = await probe(app, `sk_agent_${"0".repeat(64)}`);
   const revoked = await probe(app, key.apiKey);
   assert.equal(revoked.status, 401);
-  assert.notEqual(revoked.body.code, "agent_credential_expired");
-  assert.deepEqual(revoked, unknown, "refused exactly like an unknown key");
+  assert.equal(revoked.body.code, "agent_credential_revoked");
+  assert.equal(unknown.body.code, "agent_credential_unknown");
+  assert.equal(revoked.body.error, unknown.body.error, "older clients get the same sentence for both");
 });
 
 test("agent-api: a send with an expired key answers 401 agent_credential_expired and writes no message", async ({ app }) => {

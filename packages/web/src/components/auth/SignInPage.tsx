@@ -6,6 +6,8 @@ import type { LoginPageProps } from "./LoginPage";
 // The second step a sign-in may ask next, loaded through this page's chunk
 // (pages/landingPages.ts loadPendingSecondFactorSignInStep).
 export { PendingSecondFactorSignInStep } from "./SecondFactorSignInStep";
+// So is the consent a Raft Desktop social sign-up may ask next.
+export { PendingDesktopSocialConsentStep } from "./DesktopSocialConsentStep";
 
 /**
  * The sign-in page a signed-out person gets at the address they opened
@@ -18,7 +20,6 @@ export { PendingSecondFactorSignInStep } from "./SecondFactorSignInStep";
  * at the bottom. They hand over the landed address, by the same rules: the
  * landing (utils/pageLanding.ts), the addresses an app opens
  * (utils/appClaimedPath.ts), this browser's preference and quiet time.
- * Signed out their gate is the before-login flag (deepLinksFlag.ts).
  *
  * Nowhere else: sign-up, password reset, an invite and sign-in at any other
  * address have no offer.

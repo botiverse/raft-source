@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import {
+  isMobileUnsupportedNotificationRoute,
   isNotificationQuiet,
   isWithinQuietHours,
   legacyNotificationRoute,
@@ -52,6 +53,8 @@ test("routes build the app paths the web parses, and survive a JSON round trip",
       "/s/acme/dm/c?task=c%3Atask%3At",
     ],
     [{ type: "agent", serverId: "s", agentId: "a" }, "/s/acme/agent/a"],
+    // An installed App's detail (Approve update): the Apps page's `?installed_app=` link.
+    [{ type: "app", serverId: "s", appId: "c 1" }, "/s/acme/apps?installed_app=c+1"],
   ];
   for (const [route, path] of routes) {
     assert.equal(notificationRoutePath(route, "acme"), path);
@@ -59,6 +62,8 @@ test("routes build the app paths the web parses, and survive a JSON round trip",
   }
   assert.equal(parseNotificationRoute({ type: "task", serverId: "s" }), null);
   assert.equal(parseNotificationRoute({ type: "nope", serverId: "s" }), null);
+  assert.equal(parseNotificationRoute({ type: "app", serverId: "s" }), null);
+  assert.equal(parseNotificationRoute({ type: "app", serverId: "s", appId: "" }), null);
 });
 
 test("the legacy route of a task opens its parent conversation", () => {
@@ -66,6 +71,16 @@ test("the legacy route of a task opens its parent conversation", () => {
     legacyNotificationRoute({ type: "task", serverId: "s", parentChannelId: "c", parentChannelType: "channel", taskId: "t", messageId: "m" }),
     { type: "channel", serverId: "s", channelId: "c", messageId: "m" },
   );
+});
+
+test("an App route has no legacy shape: the notice's empty-channel route, and mobile opens Activity", () => {
+  const route: NotificationRoute = { type: "app", serverId: "s", appId: "c" };
+  assert.deepEqual(legacyNotificationRoute(route), { type: "channel", serverId: "s", channelId: "", messageId: null });
+  assert.equal(isMobileUnsupportedNotificationRoute(route), true);
+  assert.equal(isMobileUnsupportedNotificationRoute({ type: "agent", serverId: "s", agentId: "a" }), false);
+  // An older envelope parser (before `app`) drops the target; this one keeps it.
+  assert.deepEqual(parseNotificationEnvelopeFields({ target: route }), { target: route });
+  assert.deepEqual(parseNotificationEnvelopeFields({ target: { type: "app-v2", serverId: "s", appId: "c" } }), {});
 });
 
 test("quiet hours span midnight in the given time zone", () => {

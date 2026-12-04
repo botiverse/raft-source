@@ -6,6 +6,7 @@
  */
 import { useCallback, useEffect } from "react";
 import { useIntl } from "react-intl";
+import { helperText } from "@botiverse/raft-ui";
 
 import type { MessageId } from "../../i18n/messages/en";
 import { useAuthStore } from "../../store/authStore";
@@ -60,7 +61,8 @@ export default function SecondFactorStepUpHost() {
   if (!pending) return null;
   return (
     <VerifyItsYouDialog
-      description={formatMessage({ id: DESCRIPTION_IDS[pending.reason] })}
+      // Which action this second step approves: the person must see what they are confirming.
+      description={helperText(formatMessage({ id: DESCRIPTION_IDS[pending.reason] }), { why: "consequence", about: "verification" })}
       methods={pending.methods}
       onAnswer={handleAnswer}
       onClose={handleClose}

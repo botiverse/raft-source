@@ -6,17 +6,21 @@
  * as `rootAppId` when the migration trigger has written one.
  */
 import { mcpAgentGrantAllows, mcpAutoGrantCoversAgent } from "./managedMcpAgentGrant";
-import { and, asc, eq, isNull, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import {
+  AGENT_BODY_LINE_SEPARATOR,
   canonicalizeOAuthClientCategory,
   currentDate,
+  currentTimeMs,
   MANAGED_MCP_TRANSPORT,
   managedMcpOAuthClientPolicy,
   type ManagedMcpAuthMode,
   type ManagedMcpOAuthClientMode,
+  type ManagedMcpOAuthClientSetup,
   type ManagedMcpToolCatalogEntry,
   type AppAgentAccess,
   type McpAppListItem,
+  type ServerRole,
 } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import {
@@ -27,13 +31,16 @@ import {
   managedMcpCredentials,
   managedMcpOAuthAttempts,
   managedMcpServers,
+  users,
 } from "../db/schema";
-import { actorHasServerCapabilityInServer } from "../lib/actorPermissions";
+import { actorHasServerCapabilityInServer, agentAppAccessActingAs, getActorServerRoleInServer } from "../lib/actorPermissions";
 import { listedServerAgent } from "./agentMemberListPolicy";
 import { ManagedMcpGatewayError, validateManagedMcpEndpoint } from "./managedMcpGateway";
+import { loadConnectionAgentsForViewer, type McpAccountAgent } from "./managedMcpAccountsService";
 import { listManagedMcpConnections, type ManagedMcpConnectionView } from "./managedMcpConnectionService";
+import { liveUserDisplayName } from "./managedMcpSignedInBy";
 import { availableRaftOAuthClientKind } from "./managedMcpRaftOAuthClient";
-import { managedMcpOAuthClientModeForApp } from "./managedMcpOAuthClientMode";
+import { managedMcpOAuthClientSettingsForApp } from "./managedMcpOAuthClientMode";
 import {
   admitFromRows,
   applyMcpAppServerChange,
@@ -49,12 +56,14 @@ import {
   refreshManagedMcpCatalog,
   validateManagedMcpConfiguredEndpoint,
 } from "./managedMcpService";
+import { MCP_APP_CHECK_WAIT_MS, mcpAppCheckIsFresh, withMcpAppCheckClaim, type McpAppCheckClaimBackend } from "./managedMcpAppCheckGate";
 import { probeManagedMcpEndpointWithCatalog, type McpProbeResult } from "./managedMcpProbe";
 import { mcpPersonalAccountsEnabled } from "./managedMcpPersonalAccounts";
 import { findActiveMcpAppTemplate, findMcpAppTemplate, mcpAppTemplatePublisherNames } from "./mcpAppTemplates";
-import { normalizeWhenToUse, storeIntegrationLogo } from "./oauthService";
+import { normalizeAppDescription, normalizeWhenToUse, storeIntegrationLogo } from "./oauthService";
 import { getCdnStorage, getStorage } from "./storageService";
 import { clientLogoUrl } from "../config/privacyMode";
+import { serializeErrorForLog } from "../tracing/safeErrorLog";
 
 type AppRow = typeof managedMcpServers.$inferSelect;
 type CredentialAuthStatus = (typeof managedMcpCredentials.$inferSelect)["authStatus"];
@@ -69,6 +78,11 @@ export interface McpAppProfileInput {
   category?: string | null;
   whenToUse?: string | null;
 }
+
+export type McpAppConnectionView = ManagedMcpConnectionView & {
+  /** Personal: the Agents given it. Shared: the Agents pinned to it. Only Agents the viewer can find. */
+  agents: McpAccountAgent[];
+};
 
 export interface McpAppView {
   id: string;
@@ -88,6 +102,8 @@ export interface McpAppView {
     raftOAuthClient: boolean;
     /** How Connections get an OAuth client: automatic registration, a registered client, or either; null while the template's mode cannot be confirmed (sign-in is refused). */
     oauthClientMode: ManagedMcpOAuthClientMode | null;
+    /** The template's steps for registering a client by hand (console link, scopes, note); null when it has none. */
+    oauthClientSetup: ManagedMcpOAuthClientSetup | null;
     health: { status: "reachable" | "unreachable" | "unknown"; checkedAt: string | null; error: string | null; latencyMs: number | null };
     toolCount: number;
     /** `annotations`: the tool's boolean hints, absent when it declared none. */
@@ -95,10 +111,10 @@ export interface McpAppView {
     enabled: boolean;
   };
   /**
-   * Every Connection for a viewer who manages integrations (with `ownerKind` and `owner`); for
-   * anyone else only their own personal Connections (RFC 087 §7.2).
+   * Every Connection for a viewer who manages integrations (with `ownerKind`, `owner` and viewer-findable
+   * `agents`); for anyone else only their own personal Connections (RFC 087 §7.2).
    */
-  connections: ManagedMcpConnectionView[];
+  connections: McpAppConnectionView[];
   /**
    * "Members can connect their own account" (D1), for every viewer. False while the Server flag
    * `mcp_personal_accounts` is off, whatever is stored (the toggle is not offered then).
@@ -133,8 +149,15 @@ export interface McpAgentAccountView {
   connectionId?: string;
   name: string | null;
   label: string | null;
-  /** A personal account's owner. */
+  /** A personal account's owner and display name (null if retired/missing). */
   ownerUserId?: string;
+  ownerDisplayName?: string | null;
+}
+
+/** The host of the address the App view shows (publicManagedMcpEndpoint), or null when it shows none. */
+function endpointHostOf(endpointUrl: string): string | null {
+  const shown = publicManagedMcpEndpoint(endpointUrl);
+  return shown ? new URL(shown).hostname : null;
 }
 
 /** `publishers`: mcpAppTemplatePublisherNames(), read once per request. */
@@ -193,8 +216,16 @@ async function openCardCounts(serverId: string): Promise<Map<string, number>> {
  * agentsSummary and agentAccess from one read of the Server's agents (and one of the App's personal
  * grants). Whether an Agent has the App is the call path's grant (`admitFromRows`): a member's
  * personal grant counts, an explicit off beats it. The summary's modes describe the admin layer.
+ * `agentAccess.switchableAgentIds`: the listed agents whose switch the viewer may flip, by the rule the
+ * assignment route authorizes with (`userCanActOnAgentResource(..., "manageExternalAuth")`, which is
+ * agentAppAccessActingAs), so the two cannot differ.
  */
-async function agentsUse(serverId: string, app: AppRow, actionNeeded: number): Promise<Pick<McpAppView, "agentsSummary" | "agentAccess">> {
+async function agentsUse(
+  serverId: string,
+  app: AppRow,
+  actionNeeded: number,
+  viewer: { userId: string; role: ServerRole | null },
+): Promise<Pick<McpAppView, "agentsSummary" | "agentAccess">> {
   const personalGrantByAgent = new Map((await loadPersonalGrants(getDb(), serverId, { mcpServerId: app.id })).map((grant) => [grant.agentId, grant]));
   const rows = await getDb()
     .select({
@@ -206,6 +237,7 @@ async function agentsUse(serverId: string, app: AppRow, actionNeeded: number): P
       boundConnectionId: managedMcpAssignments.boundConnectionId,
       creatorType: agents.creatorType,
       creatorId: agents.creatorId,
+      assistantOwnerUserId: agents.assistantOwnerUserId,
     })
     .from(agents)
     .leftJoin(managedMcpAssignments, and(eq(managedMcpAssignments.agentId, agents.id), eq(managedMcpAssignments.mcpServerId, app.id)))
@@ -219,6 +251,7 @@ async function agentsUse(serverId: string, app: AppRow, actionNeeded: number): P
   const summary = { total: rows.length, usingDefault: 0, pinned: 0, noConnection: 0, off: 0, actionNeeded };
   const agentIds: string[] = [];
   const exceptAgentIds: string[] = [];
+  const switchableAgentIds: string[] = [];
   for (const row of rows) {
     // "Off" is every Agent that does not have the App: revoked, or never granted (automatically, by a
     // person, or with a member's own account).
@@ -234,7 +267,10 @@ async function agentsUse(serverId: string, app: AppRow, actionNeeded: number): P
       defaultCredential: null,
     });
     const allowed = mcpAgentGrantAllows(grant);
-    if (row.listed) (allowed ? agentIds : exceptAgentIds).push(row.id);
+    if (row.listed) {
+      (allowed ? agentIds : exceptAgentIds).push(row.id);
+      if (agentAppAccessActingAs(viewer.role, viewer.userId, row) !== null) switchableAgentIds.push(row.id);
+    }
     if (!allowed) summary.off += 1;
     else if (row.connectionMode === "pinned") {
       // The same rule as the Agent's own view and the call path: a shared Connection of this App.
@@ -243,7 +279,7 @@ async function agentsUse(serverId: string, app: AppRow, actionNeeded: number): P
       else summary.noConnection += 1;
     } else summary.usingDefault += 1;
   }
-  return { agentsSummary: summary, agentAccess: { allAgents: exceptAgentIds.length === 0, agentIds, exceptAgentIds } };
+  return { agentsSummary: summary, agentAccess: { allAgents: exceptAgentIds.length === 0, agentIds, exceptAgentIds, switchableAgentIds } };
 }
 
 /**
@@ -293,7 +329,7 @@ async function viewerAgentAccounts(serverId: string, app: AppRow, viewerUserId: 
   const grants = new Map((await loadPersonalGrants(getDb(), serverId, { mcpServerId: app.id }))
     .filter((grant) => ownIds.has(grant.agentId))
     .map((grant) => [grant.agentId, grant]));
-  return own.map((agent) => {
+  const admittedByAgent = own.map((agent) => {
     const assignment = agent.enabled === null || agent.connectionMode === null
       ? null
       : { enabled: agent.enabled, connectionMode: agent.connectionMode, boundConnectionId: agent.boundConnectionId };
@@ -310,16 +346,35 @@ async function viewerAgentAccounts(serverId: string, app: AppRow, viewerUserId: 
     const used = decision.block === null && decision.connection.allowed && decision.connection.credentialId
       ? byId.get(decision.connection.credentialId) ?? null
       : null;
-    if (!used) return { agentId: agent.id, account: null };
+    return { agentId: agent.id, used };
+  });
+  const personalOwnerIds = [...new Set(
+    admittedByAgent
+      .map((entry) => (entry.used?.ownerKind === "personal" ? entry.used.ownerUserId : null))
+      .filter((id): id is string => id !== null),
+  )];
+  const ownerDisplayNameById = new Map(
+    personalOwnerIds.length === 0
+      ? []
+      : (await getDb()
+          .select({ id: users.id, name: users.name, displayName: users.displayName, retiredAt: users.retiredAt })
+          .from(users)
+          .where(inArray(users.id, personalOwnerIds)))
+          .map((person) => [person.id, liveUserDisplayName(person)]),
+  );
+  return admittedByAgent.map(({ agentId, used }) => {
+    if (!used) return { agentId, account: null };
     const seeId = canManage || (used.ownerKind === "personal" && used.ownerUserId === viewerUserId);
     return {
-      agentId: agent.id,
+      agentId,
       account: {
         kind: used.ownerKind,
         ...(seeId ? { connectionId: used.id } : {}),
         name: used.name,
         label: used.accountLabel,
-        ...(used.ownerKind === "personal" && used.ownerUserId ? { ownerUserId: used.ownerUserId } : {}),
+        ...(used.ownerKind === "personal" && used.ownerUserId
+          ? { ownerUserId: used.ownerUserId, ownerDisplayName: ownerDisplayNameById.get(used.ownerUserId) ?? null }
+          : {}),
       },
     };
   });
@@ -335,8 +390,13 @@ export async function getMcpAppView(serverId: string, appId: string, viewerUserI
     .where(eq(appMcpProfiles.managedMcpServerId, app.id))
     .limit(1);
   const connections = await listManagedMcpConnections(serverId, appId);
+  const visibleConnections = canManage
+    ? connections
+    : connections.filter((connection) => connection.ownerKind === "personal" && connection.owner?.userId === viewerUserId);
+  const agentsByConnection = await loadConnectionAgentsForViewer(getDb(), serverId, viewerUserId, visibleConnections);
   const actionNeeded = (await openCardCounts(serverId)).get(app.id) ?? 0;
   const publishers = await mcpAppTemplatePublisherNames();
+  const clientSettings = await managedMcpOAuthClientSettingsForApp(app);
   return {
     id: app.id,
     rootAppId: root?.appId ?? null,
@@ -359,7 +419,8 @@ export async function getMcpAppView(serverId: string, appId: string, viewerUserI
       serverInfo: app.serverInfo,
       authProbe: app.authProbe,
       raftOAuthClient: availableRaftOAuthClientKind(managedMcpOAuthClientPolicy(app.endpointUrl)) !== null,
-      oauthClientMode: await managedMcpOAuthClientModeForApp(app),
+      oauthClientMode: clientSettings.mode,
+      oauthClientSetup: clientSettings.setup,
       health: healthOf(app),
       toolCount: app.toolCatalog.length,
       tools: app.toolCatalog.map((tool) => {
@@ -374,15 +435,16 @@ export async function getMcpAppView(serverId: string, appId: string, viewerUserI
       enabled: app.enabled,
     },
     // Connection ids, names and account labels are for the people who manage them, and a member's
-    // own Connections for that member.
-    connections: canManage
-      ? connections
-      : connections.filter((connection) => connection.ownerKind === "personal" && connection.owner?.userId === viewerUserId),
+    // own Connections for that member; each carries the Agents it is given/pinned to that the viewer can find.
+    connections: visibleConnections.map((connection) => ({
+      ...connection,
+      agents: agentsByConnection.get(connection.id) ?? [],
+    })),
     membersCanConnect: personalAccounts && app.membersCanConnect,
     personalAccounts,
     myAgents: await viewerAgentAccounts(serverId, app, viewerUserId, canManage),
     defaultConnectionId: canManage ? connections.find((connection) => connection.isServerDefault)?.id ?? null : null,
-    ...await agentsUse(serverId, app, actionNeeded),
+    ...await agentsUse(serverId, app, actionNeeded, { userId: viewerUserId, role: await getActorServerRoleInServer(serverId, "user", viewerUserId) }),
     serverVouched: app.serverVouchedAt !== null,
     serverVouchedAt: app.serverVouchedAt?.toISOString() ?? null,
     distribution: { kind: "server_local", publishStatus: "private" },
@@ -426,6 +488,7 @@ export async function listMcpApps(serverId: string, viewerUserId: string | null)
     category: app.category,
     distribution: "server_local" as const,
     source: sourceOf(app, publishers),
+    endpointHost: endpointHostOf(app.endpointUrl),
     status: {
       health: healthOf(app).status,
       toolCount: app.toolCatalog.length,
@@ -447,11 +510,13 @@ function normalizeProfile(input: McpAppProfileInput, requireName: boolean) {
   if (input.name !== undefined || requireName) {
     const name = typeof input.name === "string" ? input.name.trim() : "";
     if (!name || name.length > 120) invalid("profile.name is required (at most 120 characters)");
+    // An App's name is one line, as for every other App (oauthService.assertAppNameOneLine).
+    if (AGENT_BODY_LINE_SEPARATOR.test(name)) invalid("profile.name must be one line: remove the line break");
     out.name = name;
   }
   if (input.description !== undefined) {
     if (input.description !== null && (typeof input.description !== "string" || input.description.length > 4_000)) invalid("profile.description is invalid");
-    out.description = input.description?.trim() || null;
+    out.description = normalizeAppDescription(input.description);
   }
   if (input.homepageUrl !== undefined) {
     if (input.homepageUrl === null || input.homepageUrl === "") out.homepageUrl = null;
@@ -724,9 +789,61 @@ export async function setMcpAppServerVouch(input: {
   });
 }
 
-export async function refreshMcpApp(serverId: string, appId: string, viewerUserId: string): Promise<McpAppView> {
-  await refreshManagedMcpCatalog(serverId, appId);
+/**
+ * Checks the App's server and reads its tools again. `force` (the default: Refresh, Check again) always
+ * contacts the server and fails with the check's error. An automatic check (`force: false`, the details
+ * page opening) contacts it only when nobody checked within the hour and no other check is running for
+ * this App on any replica. When one is running it waits (up to `MCP_APP_CHECK_WAIT_MS`) for that check's
+ * answer; when the last check is recent it answers that. Its failure is the App's status (unreachable,
+ * with the error), not an error response. See `managedMcpAppCheckGate`.
+ */
+export async function refreshMcpApp(
+  serverId: string,
+  appId: string,
+  viewerUserId: string,
+  options: { force?: boolean } = {},
+  deps: {
+    refresh?: (serverId: string, appId: string) => Promise<unknown>;
+    claims?: McpAppCheckClaimBackend;
+    waitMs?: number;
+    pollMs?: number;
+  } = {},
+): Promise<McpAppView> {
+  const force = options.force ?? true;
+  const refresh = deps.refresh ?? refreshManagedMcpCatalog;
+  if (force) {
+    // The App must be this Raft server's before its claim is touched (a foreign id waits nobody).
+    await loadApp(serverId, appId);
+    await withMcpAppCheckClaim(appId, { force: true }, async () => { await refresh(serverId, appId); }, deps.claims);
+    return getMcpAppView(serverId, appId, viewerUserId);
+  }
+  const lastCheckedAt = async () => (await loadApp(serverId, appId)).lastCheckedAt;
+  if (mcpAppCheckIsFresh(await lastCheckedAt(), currentTimeMs())) {
+    return getMcpAppView(serverId, appId, viewerUserId);
+  }
+  const { ran } = await withMcpAppCheckClaim(appId, { force: false }, async () => {
+    // A check that ended between the read above and the claim answers this one too.
+    if (mcpAppCheckIsFresh(await lastCheckedAt(), currentTimeMs())) return;
+    try {
+      await refresh(serverId, appId);
+    } catch (error) {
+      // The check writes its failure to the App (last_check_error), which the view below shows.
+      if (!(error instanceof ManagedMcpServiceError) && !(error instanceof ManagedMcpGatewayError)) {
+        console.warn("[mcp-app-check] automatic check failed", serializeErrorForLog(error));
+      }
+    }
+  }, deps.claims);
+  if (!ran) await waitForMcpAppCheck(lastCheckedAt, deps.waitMs ?? MCP_APP_CHECK_WAIT_MS, deps.pollMs ?? 1_000);
   return getMcpAppView(serverId, appId, viewerUserId);
+}
+
+/** Another check is running for the App: wait, a bounded time, until its answer is written. */
+async function waitForMcpAppCheck(lastCheckedAt: () => Promise<Date | null>, waitMs: number, pollMs: number): Promise<void> {
+  const deadline = currentTimeMs() + waitMs;
+  while (currentTimeMs() < deadline) {
+    await new Promise((resolve) => { setTimeout(resolve, pollMs); });
+    if (mcpAppCheckIsFresh(await lastCheckedAt(), currentTimeMs())) return;
+  }
 }
 
 export async function deleteMcpApp(serverId: string, appId: string): Promise<void> {

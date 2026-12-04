@@ -11,6 +11,7 @@ import { isComputerError } from "./lib/errors";
 import { noteStartCommandForRemoteUpgrade } from "./remoteUpgradeTrace";
 import type { StartReadinessReport } from "./machineReadiness";
 import { COMPUTER_VERSION } from "./version";
+import { deletedServerAdvice } from "./health";
 import {
   formatProcJobsLeftRunning,
   formatProcJobsStopped,
@@ -241,8 +242,11 @@ export async function runStart(
           };
         } else if (event.kind === "start.skipped_unlinked") {
           for (const serverId of event.serverIds) {
+            const deletedLabel = event.deletedServerLabels[serverId];
             info(
-              `Skipped ${serverId}: the server unlinked this Computer. Run \`raft-computer setup ${serverId}\` to reconnect it.`,
+              deletedLabel !== undefined
+                ? `Skipped ${serverId}: ${deletedServerAdvice(deletedLabel)}`
+                : `Skipped ${serverId}: the server unlinked this Computer. Run \`raft-computer setup ${serverId}\` to reconnect it.`,
             );
           }
         } else if (event.kind === "start.ready") {

@@ -76,7 +76,7 @@ test("only the requesting Agent can resume its approved request with the origina
   const verifier = randomBytes(32).toString("base64url");
   const challenge = createHash("sha256").update(verifier).digest("base64url");
   const [request] = await getDb().insert(oauthAccessRequests).values({ serverId: server.id, agentId: agent.id, clientId: client.id, principalType: "agent", scopes: ["identity"], status: "pending", remember: false, agentHandoffChallenge: challenge }).returning();
-  await approveAccessRequest({ serverId: server.id, requestId: request!.id, resolvedByUserId: owner.id, remember: false });
+  await approveAccessRequest({ serverId: server.id, requestId: request!.id, resolvedByUserId: owner.id, remember: false, actingAs: "admin" });
   const login = (token: string, suppliedChallenge: string) => fetch(`${app.baseUrl}/internal/agent-api/integrations/login`, {
     method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ service: client.clientId, scopes: ["identity"], resumeRequestId: request!.id, agentHandoffChallenge: suppliedChallenge }),
   });
@@ -104,7 +104,7 @@ test("a pending v1 request reuses only a grant covering its full original scope"
   const approved = await resume();
   assert.equal(approved.status, "approved");
   assert.equal(approved.request!.remember, true);
-  await revokeGrant({ serverId: server.id, grantId: grant!.id, revokedByUserId: owner.id });
+  await revokeGrant({ serverId: server.id, grantId: grant!.id, revokedByUserId: owner.id, actingAs: "admin" });
   await getDb().insert(oauthGrants).values({ serverId: server.id, agentId: agent.id, clientId: client.id, scopes: ["identity"], grantedByUserId: owner.id });
   await assert.rejects(exchangeAccessRequest({ clientId: client.id, requestId: request!.id, codeVerifier: verifier }), /access_denied/, "the grant is checked again at redemption");
 });

@@ -13,23 +13,25 @@ import {
   PanelStatus,
   PanelTitle,
   RaftLogo,
+  helperText,
 } from "@botiverse/raft-ui";
 import { isArtifactFramedKind } from "@botiverse/raft-shared";
 import type { ArtifactId, ArtifactPublicView } from "@botiverse/raft-shared";
 
 import EmptyState from "../../components/ui/EmptyState";
 import Tooltip from "../../components/ui/Tooltip";
-import { useMediaQuery } from "../../hooks/effectPrimitives";
+import { hasHostBack, hostHeadHeight, hostMenuItems, isChromeless, isHostShell } from "../../embed";
 import { formatRelativeTime } from "../../utils/relativeTime";
 import { useArtifactPageDocumentTitle } from "../../utils/browserDocumentTitle";
-import { publicArtifactFrame, publicArtifactLinks, publicArtifactView } from "./apiArtifactSource";
+import { hostHeadStyle, isCompactHostHead } from "./artifactHostToolbar";
+import { publicArtifactFileReader, publicArtifactFrame, publicArtifactLinks, publicArtifactMeta, publicArtifactView } from "./apiArtifactSource";
 import { isArtifactDrawnKind } from "./artifactDrawnKind";
 import { PublicArtifactDrawn } from "./PublicArtifactDrawn";
 import ArtifactFrame from "./ArtifactFrame";
 import { useArtifactFindBodyShortcut, useArtifactFindKeyDown } from "./artifactFind";
-import { ArtifactFindAction, ArtifactFindBar, ArtifactFindProvider } from "./ArtifactFindBar";
-import { PHONE_QUERY } from "./artifactPhoneHistory";
-import ArtifactLinkLoading from "./ArtifactLinkLoading";
+import { ArtifactFindBar, ArtifactFindProvider } from "./ArtifactFindBar";
+import { ArtifactFileReaderContext, useKeyedLoadWithError } from "./artifactSource";
+import ArtifactLinkLoading, { ArtifactHostBack } from "./ArtifactLinkLoading";
 import { artifactLinkWaitStarted } from "./artifactLinkWait";
 import { ArtifactSplashScope } from "./ArtifactLoadingSplash";
 import PublicArtifactAiActions from "./PublicArtifactAiActions";
@@ -221,8 +223,6 @@ function PublicArtifactFindPanel({ title, children }: { title: string; children:
 
 export default function PublicArtifactPage({ id, version, reader, onUnavailable, known }: PublicArtifactPageProps) {
   const { formatMessage, locale } = useIntl();
-  // On a phone the header folds Find in page into ⋯, as the Artifact's own page's does.
-  const phone = useMediaQuery(PHONE_QUERY);
   const target = artifactPermalinkTarget(id, version);
   const targetId = target?.id ?? null;
   const [state, setState] = useState<{ key: string; page: PageState } | null>(null);
@@ -256,6 +256,10 @@ export default function PublicArtifactPage({ id, version, reader, onUnavailable,
   // Back from sign-in with the marker (`?fork=1`): the dialog opens once, and the marker leaves the address.
   // A visitor's page leaves it for the sign-in it waits for.
   useArtifactForkMarker(reader.kind === "visitor" ? "wait" : LinkSendDialog ? "open" : "drop", fork);
+  const hostShell = isHostShell();
+  const headHeight = hostShell ? hostHeadHeight() : null;
+  const ownBar = hostShell && !isChromeless() && hostMenuItems().length > 0;
+  const headStyle = useMemo(() => hostHeadStyle(headHeight), [headHeight]);
 
   // The host's callback, whatever its identity: the address and the attempt alone decide when to ask.
   const onUnavailableRef = useRef(onUnavailable);
@@ -274,6 +278,7 @@ export default function PublicArtifactPage({ id, version, reader, onUnavailable,
       },
       (error: unknown) => {
         if (cancelled) return;
+        // refusal-ok: the public route's one neutral 404 for every reason it can't be shown.
         if ((error as { status?: unknown } | null)?.status === 404) onUnavailableRef.current();
         else setState({ key, page: { status: "failed" } });
       },
@@ -282,6 +287,10 @@ export default function PublicArtifactPage({ id, version, reader, onUnavailable,
   }, [key, targetId, seeded]);
 
   const page: PageState = seeded ? { status: "ready", view: seeded } : state?.key === key ? state.page : { status: "loading" };
+  // A framed page's files, so its link to one of its images opens Raft's image viewer (#proj-workspace:#359).
+  const framedVersion = page.status === "ready" && isArtifactFramedKind(page.view.kind) ? page.view.version.number : null;
+  const meta = useKeyedLoadWithError(`${targetId}@${framedVersion}/meta`, () => publicArtifactMeta(targetId!), targetId !== null && framedVersion !== null);
+  const frameFiles = meta && Array.isArray(meta.files) ? meta.files : undefined;
   const noindex = <meta name="robots" content="noindex" />;
 
   if (page.status === "loading") {
@@ -289,7 +298,7 @@ export default function PublicArtifactPage({ id, version, reader, onUnavailable,
     return (
       <>
         {noindex}
-        <ArtifactLinkLoading testId="public-artifact-loading" />
+        <ArtifactLinkLoading testId="public-artifact-loading" homeLabelSlot={false} />
       </>
     );
   }
@@ -337,7 +346,7 @@ export default function PublicArtifactPage({ id, version, reader, onUnavailable,
         icon={<FileX size={36} />}
         title={formatMessage({ id: "artifacts.viewer.noPreview" })}
         // Why signing in: it tells a visitor what's happening (xxchan, Kirby, after #250).
-        description={onSignIn ? formatMessage({ id: "artifacts.public.noPreviewSignIn" }) : undefined}
+        description={onSignIn ? helperText(formatMessage({ id: "artifacts.public.noPreviewSignIn" }), { why: "recovery", about: "artifact" }) : undefined}
         action={onSignIn ? (
           <Button variant="outline" size="md" onClick={onSignIn} data-testid="public-artifact-open-in-raft">
             <LogIn />
@@ -355,7 +364,7 @@ export default function PublicArtifactPage({ id, version, reader, onUnavailable,
   return (
     // A frame runs to the screen's edge: only the device inset below it, or the page's own ground shows
     // as a strip under a white page.
-    <main className={`flex min-h-0 flex-1 flex-col bg-layer-canvas font-display safe-top ${isArtifactFramedKind(view.kind) ? "pb-[env(safe-area-inset-bottom)]" : "safe-bottom"}`} data-testid="public-artifact-page">
+    <main className={`flex min-h-0 flex-1 flex-col bg-layer-canvas font-display safe-top ${isArtifactFramedKind(view.kind) ? "pb-[env(safe-area-inset-bottom)]" : "safe-bottom"}`} style={headStyle} data-testid="public-artifact-page">
       {noindex}
       <PublicArtifactDocumentTitle title={view.title} />
       {onSignIn ? (
@@ -366,15 +375,22 @@ export default function PublicArtifactPage({ id, version, reader, onUnavailable,
         </div>
       ) : null}
       <PublicArtifactPanel title={view.title}>
-        <PanelHeader data-testid="public-artifact-header">
-          {/* The header's start: Back only after a page of the app (history back to it); else the Raft logo,
-              to Raft's website for a visitor, to their own Raft for someone signed in (#proj-workspace:271de2d0). */}
+        <PanelHeader
+          data-host-head={headHeight ?? undefined}
+          data-host-head-compact={isCompactHostHead(headHeight) ? "" : undefined}
+          data-testid="public-artifact-header"
+        >
+          {/* The header's start: Back only after a page of the app (history back to it); else the App's
+              native host Back (`back=host` / `ownBar`), or the Raft logo, to Raft's website for a visitor,
+              to their own Raft for someone signed in (#proj-workspace:271de2d0). */}
           {back ? (
             <Tooltip content={backLabel}>
               <PanelAction aria-label={backLabel} onClick={back} activateOnTouchEnd data-testid="public-artifact-back">
                 <ArrowLeft />
               </PanelAction>
             </Tooltip>
+          ) : hostShell && !isChromeless() && (hasHostBack() || ownBar) ? (
+            <ArtifactHostBack ownBar={ownBar} />
           ) : reader.kind === "signedIn" ? (
             <PanelAction aria-label={logoLabel} onClick={reader.onBack} data-testid="public-artifact-logo">
               {logo}
@@ -401,7 +417,6 @@ export default function PublicArtifactPage({ id, version, reader, onUnavailable,
               ) : null}
             </PanelMeta>
           </PanelHeaderContent>
-          {phone ? null : <ArtifactFindAction testId="public-artifact-find" />}
           {forkOffered ? (
             // The page's one pink action (Raft DS › Button: a labelled `md` Button is a panel header's), before ⋯.
             <Button type="button" variant="primary" size="md" className="shrink-0" onClick={fork} data-testid="public-artifact-fork">
@@ -411,7 +426,7 @@ export default function PublicArtifactPage({ id, version, reader, onUnavailable,
           {/* Copy for AI, Open in ChatGPT, Open in Claude: this page exists only for a public Artifact (#proj-workspace:#101),
               and only a signed-out visitor is offered them (a signed-in reader asks their agents in Raft). Copy link first and
               Report Abuse last, for all. */}
-          <PublicArtifactAiActions id={targetId} title={view.title} link={url} askAi={reader.kind === "visitor"} reportLabel={reportLabel} reportHref={reportHref} findInMenu={phone} />
+          <PublicArtifactAiActions id={targetId} title={view.title} link={url} askAi={reader.kind === "visitor"} reportLabel={reportLabel} reportHref={reportHref} />
         </PanelHeader>
         <ArtifactFindBar />
         {onSignIn && phonePromptOpen ? (
@@ -434,20 +449,23 @@ export default function PublicArtifactPage({ id, version, reader, onUnavailable,
                   own copy?" and Fork in Raft is the header's (a visitor signs in first), as for another server's reader
                   in the viewer (useArtifactPageForkAsk). */}
               <ArtifactPageForkContext value={pageFork}>
-                <ArtifactFrame
-                  // Another version is another frame, with its own ticket.
-                  key={`${targetId}@${view.version.number}`}
-                  id={targetId}
-                  version={view.version.number}
-                  kind={view.kind}
-                  title={view.title}
-                  pageUrl={url}
-                  locate={publicFrame}
-                  links={publicLinks}
-                  // No sign-in, no analytics identity: nothing is reported.
-                  analytics={false}
-                  onOpenInRaft={onSignIn ?? undefined}
-                />
+                <ArtifactFileReaderContext value={publicArtifactFileReader}>
+                  <ArtifactFrame
+                    // Another version is another frame, with its own ticket.
+                    key={`${targetId}@${view.version.number}`}
+                    id={targetId}
+                    version={view.version.number}
+                    kind={view.kind}
+                    title={view.title}
+                    pageUrl={url}
+                    locate={publicFrame}
+                    links={publicLinks}
+                    // No sign-in, no analytics identity: nothing is reported.
+                    analytics={false}
+                    onOpenInRaft={onSignIn ?? undefined}
+                    files={frameFiles}
+                  />
+                </ArtifactFileReaderContext>
               </ArtifactPageForkContext>
             </ArtifactSplashScope>
           ) : isArtifactDrawnKind(view.kind) ? (

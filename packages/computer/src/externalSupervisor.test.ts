@@ -7,8 +7,12 @@ import {
   RELAUNCH_EXIT_CODES,
   SUPERVISED_RELAUNCH_EXIT_CODE,
   UPGRADE_SAFE_KILL_MODES,
+  checkUnitExecStart,
   clearSupervisorRecord,
   describeKillModeRequirement,
+  describeUnmanagedExecStart,
+  managedServiceExecutables,
+  parseExecStartPaths,
   describeOomPolicyRequirement,
   detectSystemdSupervisor,
   externalSupervisorOptIn,
@@ -186,4 +190,79 @@ test("task #917: exit codes form two closed classes and the relaunch code is not
   assert.deepEqual([...RELAUNCH_EXIT_CODES], [SUPERVISED_RELAUNCH_EXIT_CODE, 1]);
   assert.equal(SUPERVISED_RELAUNCH_EXIT_CODE, 75);
   for (const code of INTENTIONAL_STOP_EXIT_CODES) assert.ok(!RELAUNCH_EXIT_CODES.includes(code));
+});
+
+const execStartOf = (bin: string) => `{ path=${bin} ; argv[]=${bin} start --foreground ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }`;
+
+test("ExecStart: the executables systemctl show reports, one per command line", () => {
+  assert.deepEqual(parseExecStartPaths(execStartOf("/home/u/.local/bin/raft-computer")), ["/home/u/.local/bin/raft-computer"]);
+  assert.deepEqual(parseExecStartPaths(`${execStartOf("/a/x")}\n${execStartOf("/b/y")}`), ["/a/x", "/b/y"]);
+  assert.deepEqual(parseExecStartPaths(""), []);
+  assert.deepEqual(parseExecStartPaths("garbage"), []);
+});
+
+test("ExecStart: the installer's location (RAFT_COMPUTER_INSTALL_DIR, else ~/.local/bin) and the K slots are managed; another copy is not; unreadable or a wrapper is unknown", async () => {
+  const managed = managedServiceExecutables("/home/u/.raft", {}, "/home/u");
+  assert.deepEqual(managed, { binaries: ["/home/u/.local/bin/raft-computer"], slotRoot: "/home/u/.raft/computer/k" });
+  assert.deepEqual(managedServiceExecutables("/h", { RAFT_COMPUTER_INSTALL_DIR: "/opt/raft/bin" }, "/home/u").binaries, ["/opt/raft/bin/raft-computer"]);
+  const answering = (stdout: string | null): SystemctlRunner => async () => (stdout === null ? { code: 1, stdout: "", stderr: "no" } : { code: 0, stdout, stderr: "" });
+  const record = { scope: "system" as const, unit: "raft.service" };
+  // No symlinks here: every path is its own real path.
+  const real = async (p: string) => p;
+  assert.deepEqual(await checkUnitExecStart(answering(execStartOf("/home/u/.local/bin/raft-computer")), record, managed, real), { kind: "managed", executable: "/home/u/.local/bin/raft-computer" });
+  assert.equal((await checkUnitExecStart(answering(execStartOf("/home/u/.raft/computer/k/slots/stable/artifact.bin")), record, managed, real)).kind, "managed");
+  assert.deepEqual(await checkUnitExecStart(answering(execStartOf("/opt/old/raft-computer")), record, managed, real), { kind: "unmanaged", executable: "/opt/old/raft-computer", managedPath: "/home/u/.local/bin/raft-computer" });
+  // A symlink to the managed install counts as it.
+  const linked = async (p: string) => (p === "/usr/local/bin/raft-computer" ? "/home/u/.local/bin/raft-computer" : p);
+  assert.equal((await checkUnitExecStart(answering(execStartOf("/usr/local/bin/raft-computer")), record, managed, linked)).kind, "managed");
+  assert.equal((await checkUnitExecStart(answering(null), record, managed, real)).kind, "unknown");
+  assert.equal((await checkUnitExecStart(answering(""), record, managed, real)).kind, "unknown");
+  assert.equal((await checkUnitExecStart(answering(execStartOf("/usr/bin/env")), record, managed, real)).kind, "unknown");
+  assert.equal((await checkUnitExecStart(answering(execStartOf("/opt/other/agent")), record, managed, real)).kind, "unknown", "a program that is not our binary is not refused");
+  const text = describeUnmanagedExecStart("raft.service", "user", "/opt/old/raft-computer", "/home/u/.local/bin/raft-computer");
+  assert.match(text, /raft\.service, whose ExecStart starts \/opt\/old\/raft-computer/);
+  assert.match(text, /Change ExecStart in raft\.service to \/home\/u\/\.local\/bin\/raft-computer/);
+  assert.match(text, /`systemctl --user daemon-reload`/);
+});
+
+test("ExecStart: only the path= opening each command block counts; an argument holding ` path=/x ;` is not an executable", () => {
+  const injected = "{ path=/home/u/.local/bin/raft-computer ; argv[]=/home/u/.local/bin/raft-computer start --foreground --label { path=/opt/old/raft-computer ; ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }";
+  assert.deepEqual(parseExecStartPaths(injected), ["/home/u/.local/bin/raft-computer"]);
+  assert.deepEqual(parseExecStartPaths("{ argv[]=x path=/opt/old/raft-computer ; }"), []);
+});
+
+test("ExecStart: a wrapper that is not our binary lets the upgrade go on; another raft-computer or artifact.bin is refused", async () => {
+  const managed = managedServiceExecutables("/home/u/.raft", {}, "/home/u");
+  const answering = (stdout: string): SystemctlRunner => async () => ({ code: 0, stdout, stderr: "" });
+  const record = { scope: "user" as const, unit: "raft.service" };
+  const real = async (p: string) => p;
+  for (const wrapper of ["/usr/bin/xvfb-run", "/usr/bin/dbus-run-session", "/usr/bin/flock", "/usr/bin/numactl", "/usr/bin/firejail", "/usr/bin/tini", "/usr/bin/doas", "/bin/ksh"]) {
+    const check = await checkUnitExecStart(answering(execStartOf(wrapper)), record, managed, real);
+    assert.equal(check.kind, "unknown", wrapper);
+  }
+  assert.equal((await checkUnitExecStart(answering(execStartOf("/opt/k/slots/stable/artifact.bin")), record, managed, real)).kind, "unmanaged");
+  assert.equal((await checkUnitExecStart(answering(execStartOf("/opt/old/raft-computer")), record, managed, real)).kind, "unmanaged");
+  // A symlink named otherwise that points at another copy of our binary.
+  const linked = async (p: string) => (p === "/usr/local/bin/rc" ? "/opt/old/raft-computer" : p);
+  assert.equal((await checkUnitExecStart(answering(execStartOf("/usr/local/bin/rc")), record, managed, linked)).kind, "unmanaged");
+});
+
+test("ExecStart: RAFT_COMPUTER_BINARY is managed like the install directory, and is the path a refusal names", async () => {
+  const env = { RAFT_COMPUTER_BINARY: "/srv/raft/raft-computer" };
+  const managed = managedServiceExecutables("/home/u/.raft", env, "/home/u");
+  assert.deepEqual(managed.binaries, ["/srv/raft/raft-computer", "/home/u/.local/bin/raft-computer"]);
+  const answering = (stdout: string): SystemctlRunner => async () => ({ code: 0, stdout, stderr: "" });
+  const record = { scope: "user" as const, unit: "raft.service" };
+  const real = async (p: string) => p;
+  assert.equal((await checkUnitExecStart(answering(execStartOf("/srv/raft/raft-computer")), record, managed, real)).kind, "managed");
+  assert.deepEqual(await checkUnitExecStart(answering(execStartOf("/opt/old/raft-computer")), record, managed, real), { kind: "unmanaged", executable: "/opt/old/raft-computer", managedPath: "/srv/raft/raft-computer" });
+});
+
+test("ExecStart: an unparsable value is unknown and its detail carries only a length, never the command line", async () => {
+  const managed = managedServiceExecutables("/home/u/.raft", {}, "/home/u");
+  const secret = "argv[]=/opt/x --token=hunter2";
+  const check = await checkUnitExecStart(async () => ({ code: 0, stdout: secret, stderr: "" }), { scope: "user", unit: "raft.service" }, managed, async (p) => p);
+  assert.deepEqual(check, { kind: "unknown", detail: `ExecStart could not be parsed (${secret.length} characters)` });
+  const wrapped = await checkUnitExecStart(async () => ({ code: 0, stdout: execStartOf("/usr/bin/xvfb-run"), stderr: "" }), { scope: "user", unit: "raft.service" }, managed, async (p) => p);
+  assert.ok(wrapped.kind === "unknown" && !wrapped.detail.includes("--foreground") && !wrapped.detail.includes("/usr/bin"), "no argv or path in the detail");
 });

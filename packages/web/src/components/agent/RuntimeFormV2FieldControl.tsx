@@ -1,7 +1,6 @@
 import { isTypedCustomValue } from "./runtimeChoiceOptionId";
-import { Card, CardDescription, CardHeader, CardLeading, CardTitle, Checkbox, Input } from "@botiverse/raft-ui";
-import { RefreshCw } from "lucide-react";
-import { useCallback, useId, useMemo } from "react";
+import { Card, CardDescription, CardHeader, CardLeading, CardTitle, Checkbox, Input, helperText } from "@botiverse/raft-ui";
+import { useCallback, useContext, useId, useMemo } from "react";
 import type { ChangeEvent } from "react";
 import {
   isRuntimeFormV2FieldRequired,
@@ -10,13 +9,16 @@ import {
   runtimeFormV2SourceStatus,
 } from "@botiverse/raft-runtime-form";
 import type { RuntimeFormV2ChoiceOption, RuntimeFormV2Field, RuntimeFormV2Sources, RuntimeFormV2Value, RuntimeFormV2Values } from "@botiverse/raft-runtime-form";
+import { getRuntimeDisplayName } from "@botiverse/raft-shared";
 import { useIntl } from "react-intl";
-import { Field, FieldAction, RuntimeFormV2StringMapField, RuntimeSelectControl } from "./RuntimeConfigFields";
-import Tooltip from "../ui/Tooltip";
+import { Field, RuntimeFormV2StringMapField, RuntimeSelectControl } from "./RuntimeConfigFields";
 import { RuntimeFormV2ChoiceCombobox } from "./RuntimeChoiceCombobox";
 import type { RuntimeOption } from "./RuntimeConfigFields";
 import { RuntimeFormV2SourceStatusLine } from "./RuntimeFormV2SourceStatusLine";
 import { RuntimeFormV2HintText } from "./RuntimeFormV2HintText";
+import { runtimeModelHintId } from "../../utils/runtimeCapabilityHint";
+import { RuntimeUpgradeTargetContext } from "../../features/computer/runtimeUpgradeTarget";
+import { classifyUnavailableModelReason, resolveModelUpgradeHint } from "../../features/computer/runtimeModelUpgradeHint";
 
 const RUNTIME_FORM_V2_EMPTY_CHOICE = "__runtime_form_v2_default__";
 
@@ -26,6 +28,7 @@ const EMPTY_STRING_MAP: Record<string, string> = {};
 
 /** One protocol v2 field, rendered by its kind. */
 export function RuntimeFormV2FieldControl({
+  runtimeId,
   field,
   sources,
   values,
@@ -35,6 +38,7 @@ export function RuntimeFormV2FieldControl({
   onRetrySource,
   retryingSourceIds,
 }: {
+  runtimeId?: string;
   field: RuntimeFormV2Field;
   sources: RuntimeFormV2Sources;
   values: RuntimeFormV2Values;
@@ -45,6 +49,7 @@ export function RuntimeFormV2FieldControl({
   retryingSourceIds: readonly string[];
 }) {
   const { formatMessage } = useIntl();
+  const upgradeTarget = useContext(RuntimeUpgradeTargetContext);
   const fieldKey = field.key;
   const choices = useMemo(() => runtimeFormV2Choices(field, sources, values), [field, sources, values]);
   const value = values[fieldKey];
@@ -56,24 +61,53 @@ export function RuntimeFormV2FieldControl({
     ...(option.description ? { description: option.description } : {}),
     ...(option.unavailable === true ? { disabled: true } : {}),
   }), []);
-  // Every field bound to an option source (the Computer's models) gets a refresh action: it
-  // re-requests the source with `?refresh=1`; for a Computer-reported list
-  // that also bypasses the Computer's model-list cache. The copy names no
-  // origin, since the list may come from either. A
-  // non-live source with a retryable status already shows "Retry" below the
-  // control, so the header action would only repeat it.
+  // Every field bound to an option source (the Computer's models) gets a
+  // bottom-of-list "Refresh list" action inside the dropdown (v5 unified
+  // refresh UX): it re-requests the source with `?refresh=1`, bypassing cache.
   const sourceId = field.kind !== "derived_select" ? field.optionSourceId : undefined;
   const sourceStatus = runtimeFormV2SourceStatus(field, sources);
   const refreshing = sourceId !== undefined && retryingSourceIds.includes(sourceId);
-  const showRefresh = sourceId !== undefined && onRetrySource !== undefined && !(sourceStatus?.retryable === true);
   const handleRefreshSource = useCallback(() => {
     if (sourceId) onRetrySource?.(sourceId);
   }, [onRetrySource, sourceId]);
-  const refreshTitle = formatMessage({ id: "agent.runtimeFormV2.refreshSourceTitle" });
-  const refreshLabel = formatMessage({ id: "agent.runtimeFormV2.refreshSourceAria" });
-  // Server hint copy may carry inline Markdown links (https only).
+  const refreshAction = useMemo(
+    () => (sourceId && onRetrySource
+      ? {
+          label: formatMessage({ id: "agent.runtimeFormV2.refreshList" }),
+          runningLabel: formatMessage({ id: "agent.runtimeFormV2.refreshingList" }),
+          refreshing,
+          onRefresh: handleRefreshSource,
+          testId: `runtime-form-v2-refresh-source-${fieldKey}`,
+        }
+      : undefined),
+    [fieldKey, formatMessage, handleRefreshSource, onRetrySource, refreshing, sourceId],
+  );
+  // `OptionSource.unavailableOptions`: models this Computer's runtime listed as
+  // disabled, a disabled group after the list ("Not available on this
+  // computer"). The reason is plain text.
+  const unavailableSource = field.kind !== "derived_select" && field.optionSourceId ? sources[field.optionSourceId]?.unavailableOptions : undefined;
+  const effectiveRuntimeId = runtimeId ?? upgradeTarget?.runtimeId;
+  const modelUpgradeHint = useMemo(
+    () => (fieldKey === "model"
+      ? resolveModelUpgradeHint({
+          runtimeId: effectiveRuntimeId,
+          installedVersion: upgradeTarget?.runtimeVersion,
+          sourceStatus,
+          unavailableOptions: unavailableSource,
+        })
+      : null),
+    [effectiveRuntimeId, fieldKey, sourceStatus, unavailableSource, upgradeTarget?.runtimeVersion],
+  );
+  const hasBelowStatusLine = Boolean((sourceStatus || modelUpgradeHint) && field.kind !== "derived_select" && field.optionSourceId);
+  // Server hint copy may carry inline Markdown links (https only). When a
+  // source status or upgrade hint is shown directly below the control, it takes
+  // the single message slot instead of stacking the generic server field hint.
   const fieldHint = useMemo(() => (field.hint ? <RuntimeFormV2HintText hint={field.hint} /> : undefined), [field.hint]);
-  const hint = secretKept ? formatMessage({ id: "agent.runtimeFormV2.secretKept" }) : fieldHint;
+  const modelHintId = fieldKey === "model" ? runtimeModelHintId(runtimeId, text) : null;
+  const modelHint = modelHintId ? formatMessage({ id: modelHintId }) : undefined;
+  const hint = secretKept
+    ? formatMessage({ id: "agent.runtimeFormV2.secretKept" })
+    : (modelHint ?? (hasBelowStatusLine ? undefined : fieldHint));
   const required = isRuntimeFormV2FieldRequired(field, values) && !secretKept;
   const common = useMemo(
     () => ({
@@ -81,46 +115,40 @@ export function RuntimeFormV2FieldControl({
       hint,
       required,
       error,
-      ...(showRefresh
-        ? {
-            // The refresh action for a source-bound list, built inside the
-            // memo so its identity is stable.
-            labelAccessory: (
-              <Tooltip content={refreshTitle}>
-                <FieldAction
-                  tone="icon"
-                  type="button"
-                  onClick={handleRefreshSource}
-                  disabled={refreshing}
-                  aria-label={refreshLabel}
-                  data-testid={`runtime-form-v2-refresh-source-${fieldKey}`}
-                >
-                  <RefreshCw size={14} className={refreshing ? "animate-spin" : ""} aria-hidden="true" />
-                </FieldAction>
-              </Tooltip>
-            ),
-          }
-        : {}),
+      ...(hasBelowStatusLine ? { reserveMessage: false } : {}),
     }),
-    [showRefresh, refreshTitle, handleRefreshSource, refreshing, refreshLabel, fieldKey, field.label, hint, required, error],
+    [field.label, hint, required, error, hasBelowStatusLine],
   );
-  // `OptionSource.unavailableOptions`: models this Computer's runtime listed as
-  // disabled, a disabled group after the list ("Not available on this
-  // computer"). The reason is plain text.
-  const unavailableSource = field.kind !== "derived_select" && field.optionSourceId ? sources[field.optionSourceId]?.unavailableOptions : undefined;
   const unavailableOptions = useMemo((): RuntimeOption[] => {
     if (!Array.isArray(unavailableSource)) return NO_RUNTIME_OPTIONS;
     const group = formatMessage({ id: "agent.runtimeModels.unavailableGroup" });
+    const runtimeName = effectiveRuntimeId ? getRuntimeDisplayName(effectiveRuntimeId) : "";
     return unavailableSource
       .filter((option) => typeof option?.value === "string" && option.value !== "")
-      .map((option) => ({
-        value: option.value,
-        label: typeof option.label === "string" && option.label ? option.label : option.value,
-        disabled: true,
-        group,
-        ...(typeof option.reason === "string" && option.reason ? { description: option.reason } : {}),
-      }));
-  }, [unavailableSource, formatMessage]);
+      .map((option) => {
+        const classified = classifyUnavailableModelReason(option.reason);
+        const description = classified === null
+          ? undefined
+          : classified.kind === "upgrade_version" && runtimeName
+            ? formatMessage(
+                { id: "agent.runtimeFormV2.upgradeHint.unavailableReasonVersion" },
+                { runtime: runtimeName, version: classified.version },
+              )
+            : classified.kind === "upgrade_generic" && runtimeName
+              ? formatMessage(
+                  { id: "agent.runtimeFormV2.upgradeHint.unavailableReason" },
+                  { runtime: runtimeName },
+                )
+              : option.reason;
+        return {
+          value: option.value,
+          label: typeof option.label === "string" && option.label ? option.label : option.value,
+          disabled: true,
+          group,
+          ...(description ? { description } : {}),
+        };
+      });
+  }, [effectiveRuntimeId, unavailableSource, formatMessage]);
   const listedOptions = useMemo(
     () => (choices?.kind === "select" ? choices.options.map(toRuntimeOptionV2) : NO_RUNTIME_OPTIONS),
     [choices, toRuntimeOptionV2],
@@ -177,7 +205,7 @@ export function RuntimeFormV2FieldControl({
                 <Checkbox checked={value === true} onCheckedChange={handleCheckedChange} aria-labelledby={optionTitleId} data-testid={testId} />
               </CardLeading>
               <CardTitle id={optionTitleId}>{field.label}</CardTitle>
-              {fieldHint && <CardDescription>{fieldHint}</CardDescription>}
+              {fieldHint && <CardDescription>{helperText(fieldHint, { why: "consequence", about: "runtime setting" })}</CardDescription>}
             </CardHeader>
           </Card>
         </Field>
@@ -189,13 +217,16 @@ export function RuntimeFormV2FieldControl({
           label={field.label}
           hint={fieldHint}
           onChange={handleValueChange}
+          allowCopyFromAgent={field.key === "envVars"}
         />
       );
     default: {
       const status = sourceStatus;
-      const statusLine = status && field.optionSourceId ? (
+      const statusLine = (status || modelUpgradeHint) && field.optionSourceId ? (
         <RuntimeFormV2SourceStatusLine
           status={status}
+          upgradeHint={modelUpgradeHint}
+          runtimeId={effectiveRuntimeId}
           sourceId={field.optionSourceId}
           testId={testId}
           onRetrySource={onRetrySource}
@@ -238,6 +269,7 @@ export function RuntimeFormV2FieldControl({
               onValueChange={handleValueChange}
               emptyOption={choices.allowEmpty ? emptyOption : undefined}
               unavailableOptions={unavailableOptions}
+              refreshAction={refreshAction}
               allowCustom={choices.allowCustom}
               // A value not in the list of a field that takes a typed one is
               // the person's own model id: shown as custom, not as a saved

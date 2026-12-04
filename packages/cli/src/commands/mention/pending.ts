@@ -53,7 +53,7 @@ export const mentionPendingCommand = defineCommand(
       limit === undefined ? undefined : { limit: String(limit) },
     );
     if (!res.ok || !res.data) {
-      throw cliError(res.status >= 500 ? "SERVER_5XX" : "MENTION_PENDING_FAILED", res.error ?? `HTTP ${res.status}`);
+      throw cliError(res.status >= 500 ? "SERVER_5XX" : undefined, res.error ?? `HTTP ${res.status}`);
     }
 
     const actions = normalizePendingMentionActions(res.data);

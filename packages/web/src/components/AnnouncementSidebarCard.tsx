@@ -1,4 +1,4 @@
-import { Button, Card, CardContent, CardFooter, CardHeader, CardTitle, InlineCode, MarkdownLink, TextLinkExternalIcon, ScrollArea } from "@botiverse/raft-ui";
+import { Button, Card, CardContent, CardHeader, CardTitle, InlineCode, MarkdownLink, TextLinkExternalIcon, ScrollArea } from "@botiverse/raft-ui";
 import { AnnouncementDialogLabel } from "@botiverse/raft-ui/wip";
 import { ArrowUpRight, X } from "lucide-react";
 import { useMemo } from "react";
@@ -122,7 +122,8 @@ export default function AnnouncementSidebarCard({ content, imageUrl, defaultLabe
         <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={markdownComponents}>{content.pages[0]?.body ?? ""}</ReactMarkdown>
       </div>
     </CardContent>
-    <CardFooter className="flex-col items-stretch gap-2 border-0 px-4 pt-0 pb-4">
+    {/* The card's buttons: not a CardFooter, which holds only helper text since raft-ui 0.103. */}
+    <div className="flex min-w-0 flex-col items-stretch gap-2 px-4 pt-0 pb-4">
       {content.cta && (
         <Button variant="primary" className="h-auto min-h-8 w-full whitespace-normal break-words py-1" onClick={onAction}>
           {content.cta.label}
@@ -136,7 +137,7 @@ export default function AnnouncementSidebarCard({ content, imageUrl, defaultLabe
       )}
       {/* Below the call to action when there is one (Cindy, #wg-announcement:6ec5ae99). */}
       <Button variant={content.cta ? "ghost" : "primary"} className="w-full" onClick={content.cta ? onAcknowledge : onAction}>{gotItLabel}</Button>
-    </CardFooter>
+    </div>
   </Card>;
   if (!behind) return card;
   // Edges of the cards still to come, so a reader can tell more follow.

@@ -39,7 +39,7 @@ export const ARTIFACT_PAGE_COLORS = {
   "--brand-400": "oklch(0.883 0.162 91.89)",
   // The ink on brand-400, which stays a bright colour in dark.
   "--sticker-ink": "oklch(0.1813 0.005 17.62)",
-  "--warning-soft": "oklch(0.9413 0.0275 40.2)",
+  "--warning-soft": "oklch(0.94 0.045 72)",
 } as const;
 
 /**

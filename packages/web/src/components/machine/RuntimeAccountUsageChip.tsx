@@ -7,7 +7,7 @@ import {
   setClockTimeout,
 } from "@botiverse/raft-shared";
 import { formatReadiness, readinessHolds, useMachineRuntimeReadiness } from "../../utils/readinessCopy";
-import { isValidElement, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { isValidElement, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ComponentProps, FocusEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { useMediaQuery } from "../../hooks/effectPrimitives";
@@ -65,6 +65,8 @@ export interface RuntimeUsageTriggerState {
   attention: boolean;
 }
 
+export type RuntimeUsageInitialIntent = "hover_open" | "focus" | "pinned";
+
 /**
  * The usage card as a hover card on a trigger the caller draws: hover opens
  * it after 200ms and leaving closes it 160ms later, focus opens it, a click
@@ -73,11 +75,14 @@ export interface RuntimeUsageTriggerState {
  */
 export function RuntimeUsageHoverCard({
   renderTrigger,
+  initialIntent,
   client = runtimeAccountUsageClient,
   authClient = runtimeAuthClient,
   ...rest
 }: RuntimeUsageCardProps & {
   renderTrigger: (props: RuntimeUsageTriggerProps, state: RuntimeUsageTriggerState) => ReactNode;
+  /** Optional first-interaction intent when a dense list lazily mounts the hover card on demand. */
+  initialIntent?: RuntimeUsageInitialIntent;
 }) {
   const { formatMessage } = useIntl();
   const subject = { ...rest, client, authClient };
@@ -91,6 +96,8 @@ export function RuntimeUsageHoverCard({
   const pointerDownTimerRef = useRef<ReturnType<typeof setClockTimeout> | null>(null);
   const suppressFocusOpenRef = useRef(false);
   const pointerDownRef = useRef(false);
+  const initialFocusRestoredRef = useRef(false);
+  const initialHoverVerifiedRef = useRef(false);
 
   const cancelHoverTimers = useCallback(() => {
     if (hoverOpenTimerRef.current) {
@@ -132,7 +139,15 @@ export function RuntimeUsageHoverCard({
     machineId: string;
     provider: typeof provider;
     serverId: string;
-  } | null>(null);
+  } | null>(() => {
+    if (initialIntent === "pinned") {
+      return { open: true, mode: "pinned", client, machineId, provider, serverId };
+    }
+    if ((initialIntent === "focus" || initialIntent === "hover_open") && !mobile) {
+      return { open: true, mode: "hover", client, machineId, provider, serverId };
+    }
+    return null;
+  });
   const sameSubject =
     cardState !== null &&
     cardState.client === client &&
@@ -175,6 +190,32 @@ export function RuntimeUsageHoverCard({
     void readSnapshot();
     rereadAuth();
   }, [cancelHoverTimers, client, machineId, provider, readSnapshot, rereadAuth, serverId]);
+
+  useLayoutEffect(() => {
+    if ((initialIntent !== "focus" && initialIntent !== "pinned") || mobile || initialFocusRestoredRef.current) return;
+    initialFocusRestoredRef.current = true;
+    const node = triggerRef.current;
+    if (node && document.activeElement !== node) {
+      suppressFocusOpenRef.current = true;
+      node.focus({ preventScroll: true });
+      suppressFocusOpenRef.current = false;
+    }
+  }, [initialIntent, mobile]);
+
+  useEffect(() => {
+    if (initialIntent !== "hover_open" || mobile || mode !== "hover" || initialHoverVerifiedRef.current) return undefined;
+    const timer = setClockTimeout(() => {
+      initialHoverVerifiedRef.current = true;
+      const node = triggerRef.current;
+      // Only run when a real browser pointer is tracked (:hover matches an element);
+      // if the pointer exited across the lazy-mount swap (and isn't over the popover),
+      // close the unpinned hover card instead of leaving it stranded open.
+      if (!node || typeof node.matches !== "function" || document.querySelector(":hover") === null) return;
+      if (node.matches(":hover") || popoverRef.current?.matches(":hover")) return;
+      closeSurface();
+    }, HOVER_CLOSE_DELAY_MS);
+    return () => clearClockTimeout(timer);
+  }, [closeSurface, initialIntent, mobile, mode]);
 
   const handlePopoverOpenChange = useCallback((next: boolean, details: PopoverOpenChangeDetails) => {
     pointerDownRef.current = false;

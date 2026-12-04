@@ -386,7 +386,7 @@ test("GET /api/servers/:id/audit-events: owners read newest-first events; member
   const badLimit = await fetch(`${app.baseUrl}/api/servers/${server.id}/audit-events?limit=0`, { headers: headers(ownerToken, server.id) });
   assert.equal(badLimit.status, 400);
   assert.deepEqual(await badLimit.json(), {
-    error: "limit must be a positive integer",
+    error: "Raft couldn't read how many audit events to show.",
     code: "audit_events_limit_invalid",
     errorCode: "audit_events_limit_invalid",
   });

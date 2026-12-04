@@ -10,13 +10,13 @@
 // `oarOnly` flag is the line along which these fields move into a per-runtime
 // OAR descriptor next to `OAR_LAUNCHES`.
 
-import type { AvailableInstallation, ModelEntry, Runtime, VersionUnsupportedInstallation } from "@botiverse/oar";
+import type { AvailableInstallation, ModelEntry, Runtime, UnsupportedInstallation, VersionUnsupportedInstallation } from "@botiverse/oar";
 import type { AgentConfig, AxSurfaceText, RuntimeModelSourceOutcome } from "@botiverse/raft-shared";
 import { loadOarRuntime, type OarOnlyRuntimeId } from "../oarLoader";
 import { detectModelSourceViaOar } from "../runtimeModels/oarListModels";
 import { buildCliTransportSystemPrompt, prepareCliTransport } from "./cliTransport";
 import { lookupCommandOnPath, readCommandVersion, type ProbeDeps } from "./probe";
-import type { ParsedEvent, RuntimeDriver, RuntimeProbeResult, SpawnContext, SpawnResult } from "./types";
+import type { ParsedEvent, RuntimeCompactionReporting, RuntimeDriver, RuntimeProbeResult, SpawnContext, SpawnResult } from "./types";
 
 /** The OAR-only runtimes: their ids are both Raft's and OAR's. */
 export type { OarOnlyRuntimeId };
@@ -43,6 +43,13 @@ interface OarOnlyRuntimeSpec {
   /** Keep OAR's effort menu: only where Raft's form offers an effort for the runtime (DSH). */
   keepReasoningEfforts: boolean;
   /**
+   * Whether OAR reports automatic compaction events (`compaction_started` /
+   * `compaction_ended`) for this runtime (`installedSessionCapabilities().compactionEvents`).
+   * Kept in lockstep with OAR by `runtimeCapabilities.test.ts`; the OAR host
+   * also reads `installedSessionCapabilities().compactionEvents` at launch time.
+   */
+  compaction: RuntimeCompactionReporting;
+  /**
    * Detection counts the binary only when its `--version` line is a plain
    * semver, as OAR reads it (DSH: Debian's distributed shell is `/usr/bin/dsh`
    * too, and OAR refuses a version it cannot parse).
@@ -60,6 +67,7 @@ export const OAR_ONLY_RUNTIMES: Record<OarOnlyRuntimeId, OarOnlyRuntimeSpec> = {
     binary: "qwen",
     standingPromptRefreshesOnResume: true,
     keepReasoningEfforts: false,
+    compaction: "unreported",
   },
   qoder: {
     id: "qoder",
@@ -67,6 +75,7 @@ export const OAR_ONLY_RUNTIMES: Record<OarOnlyRuntimeId, OarOnlyRuntimeSpec> = {
     binary: "qodercli",
     standingPromptRefreshesOnResume: true,
     keepReasoningEfforts: false,
+    compaction: "unreported",
   },
   dsh: {
     id: "dsh",
@@ -80,6 +89,8 @@ export const OAR_ONLY_RUNTIMES: Record<OarOnlyRuntimeId, OarOnlyRuntimeSpec> = {
     // OAR lists each model's own reasoning efforts (dsh's catalog) and applies
     // the session's `effort` as dsh's `reasoningEffort`, refusing one dsh did not apply.
     keepReasoningEfforts: true,
+    // OAR declares `compactionEvents: { started: true, ended: true }` for DSH.
+    compaction: "reported",
     // Not Debian's distributed shell (`/usr/bin/dsh`), whose `--version` is no semver.
     requireSemverVersion: true,
   },
@@ -95,15 +106,60 @@ export function isOarOnlyRuntimeId(id: string): id is OarOnlyRuntimeId {
 }
 
 /**
+ * An installation OAR refuses for a reason an update does not fix (OAR 0.126
+ * codes): the executable on PATH is not the vendor's CLI
+ * (`unrecognized_executable`), it failed its readiness check
+ * (`readiness_failed`), or this host cannot run it (`unsupported_platform`,
+ * `unsupported_node_version`, `unsupported_host`, `dependency_missing`). A
+ * setup problem, said as one; never offered an upgrade or a reinstall.
+ */
+export type OarInstallationSetupProblem = Exclude<UnsupportedInstallation, VersionUnsupportedInstallation>;
+
+/**
  * The installation OAR would launch; the one it found but refuses as too old
  * (`version_unsupported`, e.g. Qoder below 1.1.78 from OAR 0.115), so callers
- * say "update" rather than "not found"; or null when OAR finds none.
+ * say "update" rather than "not found"; one it refuses for a setup problem
+ * (OarInstallationSetupProblem), so callers say what is wrong rather than
+ * "not found" or "update"; or null when OAR finds none.
  */
-export async function oarOnlyInstallation(runtime: Runtime): Promise<AvailableInstallation | VersionUnsupportedInstallation | null> {
+export async function oarOnlyInstallation(runtime: Runtime): Promise<AvailableInstallation | UnsupportedInstallation | null> {
   if (!runtime.installation) return null;
   const installation = await runtime.installation();
-  if (installation.kind === "available") return installation;
-  return installation.kind === "unsupported" && installation.code === "version_unsupported" ? installation : null;
+  return installation.kind === "not_found" ? null : installation;
+}
+
+/** Whether OAR refuses this installation for a setup problem (not usable, not merely too old). */
+export function isOarInstallationSetupProblem(installation: AvailableInstallation | UnsupportedInstallation): installation is OarInstallationSetupProblem {
+  return installation.kind === "unsupported" && installation.code !== "version_unsupported";
+}
+
+/**
+ * Reads an OAR-only runtime's usable-now model list through OAR's `listModels`,
+ * forwarding OAR's `default: true` selection so forms preselect the runtime's
+ * configured default model (e.g. DSH's `agent-default-model`).
+ */
+export async function detectOarOnlyModelSource(
+  id: OarOnlyRuntimeId,
+  deps: { loadRuntime?: (runtimeId: OarOnlyRuntimeId) => Promise<Runtime> } = {},
+): Promise<RuntimeModelSourceOutcome> {
+  const spec = OAR_ONLY_RUNTIMES[id];
+  const runtime = await (deps.loadRuntime ?? loadOarRuntime)(id);
+  if (!runtime.listModels) return { kind: "error", retryable: false, code: "detect_failed" };
+  const installation = await oarOnlyInstallation(runtime);
+  if (!installation) return { kind: "error", retryable: true, code: "runtime_not_found" };
+  // A setup problem (not the vendor's CLI, a failed readiness check, a host it cannot run on): nothing to list, and no update to suggest.
+  if (isOarInstallationSetupProblem(installation)) return { kind: "error", retryable: true, code: "detect_failed" };
+  // As oarListModels maps a lister's own `version_unsupported`: the form says to update the CLI.
+  if (installation.kind === "unsupported") return { kind: "error", retryable: true, code: "protocol_unsupported" };
+  return detectModelSourceViaOar({
+    lister: runtime.listModels,
+    installation,
+    deadlineMs: OAR_ONLY_MODEL_DETECTION_DEADLINE_MS,
+    label: (entry: ModelEntry) => entry.displayName ?? entry.id,
+    keepReasoningEfforts: spec.keepReasoningEfforts,
+    reportDefault: true,
+    onUnsupported: () => ({ kind: "error", retryable: false, code: "detect_failed" }),
+  });
 }
 
 export class OarOnlyDriver implements RuntimeDriver {
@@ -112,12 +168,11 @@ export class OarOnlyDriver implements RuntimeDriver {
   readonly lifecycle = { kind: "persistent", stdin: "direct", inFlightWake: "steer" } as const;
   readonly communication = { chat: "slock_cli", runtimeControl: "none" } as const;
   readonly stdoutChannel = "structured_protocol" as const;
-  readonly session = {
-    recovery: "resume_or_fresh",
-    // The OAR host does not forward a compaction event for these runtimes.
-    compaction: "unreported",
-    compactionFailure: "does_not_stick",
-  } as const;
+  readonly session: {
+    readonly recovery: "resume_or_fresh";
+    readonly compaction: RuntimeCompactionReporting;
+    readonly compactionFailure: "does_not_stick";
+  };
   readonly model = { detectedModelsVerifiedAs: "launchable" } as const;
   readonly startupReadiness = "initial_turn" as const;
   readonly supportsStdinNotification = false;
@@ -131,6 +186,11 @@ export class OarOnlyDriver implements RuntimeDriver {
     this.spec = OAR_ONLY_RUNTIMES[id];
     this.id = id;
     this.standingPromptRefreshesOnResume = this.spec.standingPromptRefreshesOnResume;
+    this.session = {
+      recovery: "resume_or_fresh",
+      compaction: this.spec.compaction,
+      compactionFailure: "does_not_stick",
+    };
   }
 
   probe(): RuntimeProbeResult {
@@ -170,19 +230,6 @@ export class OarOnlyDriver implements RuntimeDriver {
   }
 
   async detectModels(): Promise<RuntimeModelSourceOutcome> {
-    const runtime = await loadOarRuntime(this.id);
-    if (!runtime.listModels) return { kind: "error", retryable: false, code: "detect_failed" };
-    const installation = await oarOnlyInstallation(runtime);
-    if (!installation) return { kind: "error", retryable: true, code: "runtime_not_found" };
-    // As oarListModels maps a lister's own `version_unsupported`: the form says to update the CLI.
-    if (installation.kind === "unsupported") return { kind: "error", retryable: true, code: "protocol_unsupported" };
-    return detectModelSourceViaOar({
-      lister: runtime.listModels,
-      installation,
-      deadlineMs: OAR_ONLY_MODEL_DETECTION_DEADLINE_MS,
-      label: (entry: ModelEntry) => entry.displayName ?? entry.id,
-      keepReasoningEfforts: this.spec.keepReasoningEfforts,
-      onUnsupported: () => ({ kind: "error", retryable: false, code: "detect_failed" }),
-    });
+    return detectOarOnlyModelSource(this.id);
   }
 }

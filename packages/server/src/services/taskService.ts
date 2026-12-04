@@ -1,9 +1,10 @@
+import { insertMessageBody } from "./messageBodyWriter";
 import { lockJointTaskWriteAuthority, type JointTaskWriteActor } from "./jointTaskWriteAuthority";
-import { recordMessageReferences } from "./messageReferences";
-import { resolveJointHumanEntrySql, jointHumanConnectedIdentitySql, jointMembershipRemovalPendingSql, acquireJointSourceExitFlagReadLock, jointHumanHasLiveSourceSql, resolveJointSourceExitJointIds, resolveJointGuestEntryJointIds } from "./jointHumanMembershipAccess";
+import { resolveJointHumanEntrySql, jointHumanConnectedIdentitySql, jointMembershipRemovalPendingSql, acquireJointSourceExitFlagReadLock, jointHumanHasLiveSourceSql, resolveJointSourceExitJointIds } from "./jointHumanMembershipAccess";
 import { conversionReadChannelIdsQuery, conversionReadChannelPredicate } from "./channelConversionReadScope";
 import { withChannelWriterFence, assertChannelWritableInTransaction } from "./channelConversionFenceService";
 import { recordAssistantOwnerTaskAction } from "./assistantService";
+import { messageCountsAsUnreadActivitySql } from "./inboxUnreadEligibility";
 import { randomUUID } from "node:crypto";
 import { eq, and, inArray, sql, asc, isNotNull, isNull, lte, or, type SQL } from "drizzle-orm";
 import { getDb, type DatabaseExecutor } from "../db/index";
@@ -19,8 +20,6 @@ import {
   serverMembershipDepartures,
   tasks,
   taskEvents,
-  messageMentions,
-  userChannelInboxStates,
   jointChannels,
   jointChannelMembers,
   jointChannelServers,
@@ -38,7 +37,6 @@ import {
   type TaskReadOnlyReason,
   TASK_ASSIGN_REASON_UNCHANGED_MESSAGE,
   TASK_CLAIM_REASON_ALREADY_CLAIMED_BY_YOU,
-  TASK_STATUSES,
   TASK_DESCRIPTION_MAX_LENGTH,
   TASK_TITLE_MAX_LENGTH,
   checkTaskCreateStatus,
@@ -59,8 +57,8 @@ import { asTaskChannelType, getTaskReadOnlyReason, resolveTaskChannelSurfaces, t
 import { canView, visibleRootChannelIds } from "./visibilityService";
 import { loadTaskCurrentProjectionsByTaskId } from "./messageTaskProjection";
 import { ensureTaskConversation } from "./taskConversationService";
-import { hasTaskSourceMessage, isTaskV2ConversationsEnabled, isTaskV2ConversationsEnabledForRequest, TaskV2NotEnabledError } from "./taskConversationsGate";
-import { isV2Task, pendingTaskConversationFollowerSql, TASK_V2_RETIRED_IN_REVIEW_REASON, taskAliasColumns, taskUsesOwnConversation, taskV2StoredStatus } from "./taskV2Mode";
+import { resolveSystemMessageQuietForPeople } from "./systemMessageHistoryOnly";
+import { pendingTaskConversationFollowerSql, TASK_V2_RETIRED_IN_REVIEW_REASON, taskAliasColumns, taskV2StoredStatus } from "./taskV2Mode";
 
 type MessageRow = typeof messages.$inferSelect;
 
@@ -178,18 +176,6 @@ export type TaskCreationAssignee = {
   id: string;
 };
 
-export type TaskAssignmentReceiptRequest = {
-  /** Exact server-resolved handle, without the leading `@`. */
-  assigneeName: string;
-};
-
-export type TaskAssignmentReceipt = {
-  message: MessageRow;
-  content: string;
-  assignee: string;
-  state: "started" | "assigned";
-};
-
 export class TaskCreationAssigneeEligibilityError extends Error {
   readonly code = "assignee_cannot_claim" as const;
 
@@ -239,24 +225,9 @@ export class TaskCreateStatusError extends Error {
   }
 }
 
-function assertTaskCreateStatus(requested: TaskCreateStatus | undefined, opts: { taskV2?: boolean } = {}): void {
-  const refusal = checkTaskCreateStatus(requested, opts);
+function assertTaskCreateStatus(requested: TaskCreateStatus | undefined): void {
+  const refusal = checkTaskCreateStatus(requested);
   if (refusal) throw new TaskCreateStatusError(refusal);
-}
-
-/**
- * A status write asked for a status this task can't have: `backlog` on a
- * pre-v2 task where task conversations are off. To the caller it is an invalid
- * status (400), not a refused move (409): the status does not exist here.
- */
-export class TaskStatusNotAvailableError extends Error {
-  readonly status = 400;
-  readonly code = "task_status_not_available" as const;
-
-  constructor(status: string) {
-    super(`valid status is required (${TASK_STATUSES.filter((known) => known !== "backlog").join(", ")}): ${status} needs task conversations, which this task does not have`);
-    this.name = "TaskStatusNotAvailableError";
-  }
 }
 
 export type TaskCreateItem = {
@@ -265,6 +236,12 @@ export type TaskCreateItem = {
   createsResource?: boolean;
   /** Task v2: the visible chat message this task hangs under (full UUID, same channel). */
   sourceMessageId?: string | null;
+  /**
+   * The thread reply given as the source, when it was one (`sourceMessageId`
+   * is then its thread's root): recorded on the `created` event so a done
+   * task's result @mentions whoever wrote the reply, not the root.
+   */
+  sourceThreadReplyId?: string | null;
 };
 
 /**
@@ -303,48 +280,6 @@ async function assertTaskSourceMessages(
     }
     if (row.messageType === "system") throw new TaskSourceMessageError("system messages cannot carry tasks");
   }
-}
-
-/**
- * Pre-task-v2 host messages (task_v2_conversations_v0 off): one PLAIN, visible
- * channel chat message per task (no task_status) that serves as the task's
- * display line and thread parent; the task fact lives in `tasks`, linked by
- * messageId. Callers broadcast / deliver / record inbox facts for them.
- */
-function taskHostMessageValues(
-  channelId: string,
-  createdByType: "user" | "agent",
-  createdById: string,
-  items: readonly TaskCreateItem[],
-) {
-  return items.map((item) => ({
-    channelId,
-    senderType: createdByType,
-    senderId: createdById,
-    messageType: "chat" as const,
-    content: item.title,
-  }));
-}
-
-/**
- * Resolve the write-side mode of a create batch and refuse a source message
- * where task v2 conversations are off. The flag is read for the INITIATING
- * server: the server whose local channel the request came through. For a
- * joint channel the storage channel lives on the shared joint storage server,
- * whose flag never says anything about the requester.
- */
-async function resolveTaskConversationMode(
-  tx: DatabaseExecutor,
-  initiatingServerId: string,
-  items: readonly TaskCreateItem[],
-  initialStatus?: TaskCreateStatus,
-): Promise<{ conversations: boolean }> {
-  const conversations = await isTaskV2ConversationsEnabled(initiatingServerId, tx);
-  // A new task has no row to ask `taskUsesOwnConversation`: this read decides
-  // whether it is task v2 (its `own_conversation`), so it decides backlog too.
-  assertTaskCreateStatus(initialStatus, { taskV2: conversations });
-  if (!conversations && hasTaskSourceMessage(items)) throw new TaskV2NotEnabledError();
-  return { conversations };
 }
 
 type JointAssignmentRouting = {
@@ -537,28 +472,6 @@ export async function getFormattedTaskClaimConflictReason(
   return formatTaskClaimConflictReason(getDb(), task, claimedByType, claimedById);
 }
 
-/** Shape-agnostic claim pre-check: works on whichever side owns the task. */
-export async function getClaimConflictReasonForOwner(
-  owner: TaskOwner,
-  claimedByType: "user" | "agent",
-  claimedById: string,
-): Promise<string | null> {
-  return formatTaskClaimConflictReason(getDb(), canonicalClaimShape(owner.row), claimedByType, claimedById);
-}
-
-/**
- * Detailed claim pre-check for an owner the caller has ALREADY resolved
- * within the requester's authorized scope (channel-bound resolution happens
- * before this point). Reason and conflict derive from the same read.
- */
-export async function getClaimRejectionForOwner(
-  owner: TaskOwner,
-  claimedByType: "user" | "agent",
-  claimedById: string,
-): Promise<TaskClaimRejection | null> {
-  return describeTaskClaimRejection(getDb(), canonicalClaimShape(owner.row), claimedByType, claimedById);
-}
-
 // The one closed set of effects a claim conflict blocks. Anything not in it
 // is not blocked by the conflict — it stays governed by its own
 // authority/policy (in particular, request_reassign is a request path, not a
@@ -694,8 +607,8 @@ async function lockTaskAssigneeEligibility(
     // row after J. Source departure/role writers own SM before J.
     const membership = await tx.select({ id: jointChannelMembers.userId }).from(jointChannelMembers).where(and(
       eq(jointChannelMembers.jointChannelId, joint.id), eq(jointChannelMembers.userId, assignee.id),
-      // P3: a bound host Guest is assignable only while the host admits guests.
-      jointHumanConnectedIdentitySql(jointChannelMembers.jointChannelId, jointChannelMembers.userId, await resolveJointGuestEntryJointIds([joint.id], tx)),
+      // P3: a bound host Guest is assignable through its host projection.
+      jointHumanConnectedIdentitySql(jointChannelMembers.jointChannelId, jointChannelMembers.userId),
       // With source exit, a member without a live source is not assignable.
       (await resolveJointSourceExitJointIds([joint.id], tx)).has(joint.id)
         ? jointHumanHasLiveSourceSql(jointChannelMembers.jointChannelId, jointChannelMembers.userId)
@@ -1293,6 +1206,8 @@ function serverTaskQueryPredicate(query: string): SQL | null {
 const STATUSES_SHOWN_AS_IN_PROGRESS = ["in_progress", "in_review"] as const satisfies readonly TaskStatus[];
 // Relation tabs count work that is still open; backlog is parked (as UNFINISHED_TASK_STATUSES).
 const RELATION_COUNTED_STATUSES = ["todo", ...STATUSES_SHOWN_AS_IN_PROGRESS] as const satisfies readonly TaskStatus[];
+// Unfinished statuses shown by the Tasks page's `我的` sections (backlog / todo / in_progress + stored in_review).
+const MINE_UNFINISHED_STATUSES = ["backlog", "todo", ...STATUSES_SHOWN_AS_IN_PROGRESS] as const satisfies readonly TaskStatus[];
 
 function storedBoardStatuses(statuses: readonly TaskStatus[]): TaskStatus[] {
   const stored = new Set<TaskStatus>(statuses);
@@ -1314,7 +1229,7 @@ function serverTaskRelationPredicate(relation: ServerTaskRelation, userId: strin
     case "created_by_me":
       return sql`(${createdByMe} AND NOT ${claimedByMe})`;
     case "from_my_message":
-      return sql`(NOT ${createdByMe} AND NOT ${claimedByMe} AND EXISTS (
+      return sql`(NOT ${createdByMe} AND NOT ${claimedByMe} AND ${tasks.sourceMessageId} IS NOT NULL AND EXISTS (
         SELECT 1 FROM ${messages}
         WHERE ${messages.id} = ${tasks.sourceMessageId}
           AND ${messages.senderType} = 'user'
@@ -1372,11 +1287,22 @@ function narrowServerTaskBoard(boardChannelIds: string[], channelIds: readonly s
   return boardChannelIds.filter((id) => wanted.has(id));
 }
 
+export interface ServerTaskMineCounts {
+  /** Unfinished tasks assigned to the requesting person (backlog / todo / in_progress + in_review). */
+  assigned: number;
+  /** Unfinished + recently done (`completed_at >= mine_done_since`) tasks created by them and not assigned to them. */
+  created: number;
+  /** Unfinished + recently done (`completed_at >= mine_done_since`) tasks from their message, neither created nor assigned to them. */
+  from_my_message: number;
+}
+
 export interface ServerTaskCounts {
   /** Per board column; `in_progress` includes stored in_review rows. */
   counts: { backlog: number; todo: number; in_progress: number; done: number; closed: number };
   /** Open (todo / in progress) tasks per relation, within every filter but `relation`. */
   relations: Record<ServerTaskRelation, number>;
+  /** Present when `mine_done_since` is requested: totals for the Tasks page's `我的` sections within every filter but `relation`. */
+  mine?: ServerTaskMineCounts;
 }
 
 /**
@@ -1385,11 +1311,18 @@ export interface ServerTaskCounts {
  * visible surfaces, same per-surface rows, so a column's count is the number
  * of rows its pages hold. One aggregate query, no rows loaded.
  */
-export async function countServerTasks(serverId: string, userId: string, filters: ServerTaskFilters): Promise<ServerTaskCounts> {
+export async function countServerTasks(
+  serverId: string,
+  userId: string,
+  filters: ServerTaskFilters,
+  options: { mineDoneSince?: Date } = {},
+): Promise<ServerTaskCounts> {
   const boardChannelIds = narrowServerTaskBoard(await listServerTaskBoardChannelIds(serverId, userId), filters.channelIds);
+  const mineDoneSince = options.mineDoneSince;
   const zero: ServerTaskCounts = {
     counts: { backlog: 0, todo: 0, in_progress: 0, done: 0, closed: 0 },
     relations: { assigned_to_me: 0, created_by_me: 0, from_my_message: 0 },
+    ...(mineDoneSince ? { mine: { assigned: 0, created: 0, from_my_message: 0 } } : {}),
   };
   if (boardChannelIds.length === 0) return zero;
   const surfaces = await resolveOrderedTaskSurfaces(serverId, boardChannelIds);
@@ -1405,17 +1338,41 @@ export async function countServerTasks(serverId: string, userId: string, filters
     sql<number>`count(*) FILTER (WHERE ${statusIn(RELATION_COUNTED_STATUSES)} AND ${serverTaskRelationPredicate(relation, userId)})`.mapWith(Number);
   const conditions = serverTaskConditions(undefined, filters, userId, { ignoreRelation: true });
 
+  const baseSelect = {
+    backlog: column(["backlog"]),
+    todo: column(["todo"]),
+    inProgress: column(STATUSES_SHOWN_AS_IN_PROGRESS),
+    done: column(["done"]),
+    closed: column(["closed"]),
+    assignedToMe: relationCount("assigned_to_me"),
+    createdByMe: relationCount("created_by_me"),
+    fromMyMessage: relationCount("from_my_message"),
+  };
+
+  if (mineDoneSince) {
+    const mineSinceIso = mineDoneSince.toISOString();
+    const mineUnfinished = statusIn(MINE_UNFINISHED_STATUSES);
+    const mineStartedStatus = sql`(${mineUnfinished} OR (${tasks.status} = 'done' AND ${tasks.completedAt} >= ${mineSinceIso}::timestamptz))`;
+    const [row] = await getDb()
+      .select({
+        ...baseSelect,
+        mineAssigned: sql<number>`count(*) FILTER (WHERE ${mineUnfinished} AND ${serverTaskRelationPredicate("assigned_to_me", userId)})`.mapWith(Number),
+        mineCreated: sql<number>`count(*) FILTER (WHERE ${mineStartedStatus} AND ${serverTaskRelationPredicate("created_by_me", userId)})`.mapWith(Number),
+        mineFromMyMessage: sql<number>`count(*) FILTER (WHERE ${mineStartedStatus} AND ${serverTaskRelationPredicate("from_my_message", userId)})`.mapWith(Number),
+      })
+      .from(serverTaskSurfaceSource(surfaces))
+      .innerJoin(tasks, eq(tasks.channelId, sql`read_scope.id`))
+      .where(conditions.length > 0 ? and(...conditions) : undefined);
+    if (!row) return zero;
+    return {
+      counts: { backlog: row.backlog, todo: row.todo, in_progress: row.inProgress, done: row.done, closed: row.closed },
+      relations: { assigned_to_me: row.assignedToMe, created_by_me: row.createdByMe, from_my_message: row.fromMyMessage },
+      mine: { assigned: row.mineAssigned, created: row.mineCreated, from_my_message: row.mineFromMyMessage },
+    };
+  }
+
   const [row] = await getDb()
-    .select({
-      backlog: column(["backlog"]),
-      todo: column(["todo"]),
-      inProgress: column(STATUSES_SHOWN_AS_IN_PROGRESS),
-      done: column(["done"]),
-      closed: column(["closed"]),
-      assignedToMe: relationCount("assigned_to_me"),
-      createdByMe: relationCount("created_by_me"),
-      fromMyMessage: relationCount("from_my_message"),
-    })
+    .select(baseSelect)
     .from(serverTaskSurfaceSource(surfaces))
     .innerJoin(tasks, eq(tasks.channelId, sql`read_scope.id`))
     .where(conditions.length > 0 ? and(...conditions) : undefined);
@@ -1426,7 +1383,93 @@ export async function countServerTasks(serverId: string, userId: string, filters
   };
 }
 
-type ServerTaskSurfaceRow = { position: number; task: TaskRow };
+type ServerTaskSurfaceRow = { position: number; task: TaskRow; descriptionBytes?: number };
+
+/**
+ * Columns needed for `detail=summary` board reads: omits unbounded `description`
+ * text (computing UTF-8 `octet_length` in Postgres so TOAST blobs are not sent
+ * over the wire) and full-card-only metadata.
+ */
+const SUMMARY_TASK_COLUMNS = {
+  id: tasks.id,
+  channelId: tasks.channelId,
+  taskNumber: tasks.taskNumber,
+  title: tasks.title,
+  descriptionBytes: sql<number>`COALESCE(octet_length(${tasks.description}), 0)`.mapWith(Number),
+  status: tasks.status,
+  createdByType: tasks.createdByType,
+  createdById: tasks.createdById,
+  claimedByType: tasks.claimedByType,
+  claimedById: tasks.claimedById,
+  claimedAt: tasks.claimedAt,
+  completedAt: tasks.completedAt,
+  revision: tasks.revision,
+  messageId: tasks.messageId,
+  conversationChannelId: tasks.conversationChannelId,
+  ownConversation: tasks.ownConversation,
+  sourceMessageId: tasks.sourceMessageId,
+  createdAt: tasks.createdAt,
+  updatedAt: tasks.updatedAt,
+  lastActivityAt: tasks.lastActivityAt,
+};
+
+type SummaryTaskSelectRow = {
+  id: string;
+  channelId: string;
+  taskNumber: number;
+  title: string;
+  descriptionBytes: number;
+  status: TaskRow["status"];
+  createdByType: TaskRow["createdByType"];
+  createdById: string;
+  claimedByType: TaskRow["claimedByType"];
+  claimedById: string | null;
+  claimedAt: Date | null;
+  completedAt: Date | null;
+  revision: number;
+  messageId: string | null;
+  conversationChannelId: string | null;
+  ownConversation: boolean;
+  sourceMessageId: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+  lastActivityAt: Date | null;
+};
+
+function summarySelectRowToTaskRow(row: SummaryTaskSelectRow): TaskRow {
+  return {
+    id: row.id,
+    channelId: row.channelId,
+    taskNumber: row.taskNumber,
+    title: row.title,
+    description: null,
+    status: row.status,
+    createdByType: row.createdByType,
+    createdById: row.createdById,
+    claimedByType: row.claimedByType,
+    claimedById: row.claimedById,
+    claimedAt: row.claimedAt,
+    completedAt: row.completedAt,
+    closedAt: null,
+    closedByType: null,
+    closedById: null,
+    requiresResourceReceipt: false,
+    resourceReceipt: null,
+    resourceReceiptRecordedAt: null,
+    resourceReceiptRecordedByType: null,
+    resourceReceiptRecordedById: null,
+    resourceTeardownOwnerAgentId: null,
+    resourceExpiryFollowupId: null,
+    revision: row.revision,
+    messageId: row.messageId,
+    conversationChannelId: row.conversationChannelId,
+    ownConversation: row.ownConversation,
+    sourceMessageId: row.sourceMessageId,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    lastActivityAt: row.lastActivityAt,
+  };
+}
 
 /**
  * The visible task surfaces among `orderedChannelIds`, in that order: the
@@ -1476,7 +1519,7 @@ function serverTaskSurfaceSource(surfaces: TaskChannelSurface[]): SQL {
 async function selectServerTaskRows(
   surfaces: TaskChannelSurface[],
   filterConditions: SQL[],
-  page?: { after?: { position: number; taskNumber: number } | null; limit?: number },
+  page?: { after?: { position: number; taskNumber: number } | null; limit?: number; detail?: "full" | "summary" },
 ): Promise<ServerTaskSurfaceRow[]> {
   if (surfaces.length === 0) return [];
   // WITH ORDINALITY is 1-based; positions exposed to callers are 0-based.
@@ -1484,6 +1527,20 @@ async function selectServerTaskRows(
   const conditions: SQL[] = [...filterConditions];
   if (page?.after) {
     conditions.push(sql`(${position} > ${page.after.position} OR (${position} = ${page.after.position} AND ${tasks.taskNumber} > ${page.after.taskNumber}))`);
+  }
+  if (page?.detail === "summary") {
+    const query = getDb()
+      .select({ position, task: SUMMARY_TASK_COLUMNS })
+      .from(serverTaskSurfaceSource(surfaces))
+      .innerJoin(tasks, eq(tasks.channelId, sql`read_scope.id`))
+      .where(conditions.length > 0 ? and(...conditions) : undefined)
+      .orderBy(sql`surface.position`, asc(tasks.taskNumber), asc(tasks.id));
+    const rows = page.limit != null ? await query.limit(page.limit) : await query;
+    return rows.map((row) => ({
+      position: Number(row.position),
+      task: summarySelectRowToTaskRow(row.task),
+      descriptionBytes: row.task.descriptionBytes,
+    }));
   }
   const query = getDb()
     .select({ position, task: tasks })
@@ -1496,10 +1553,17 @@ async function selectServerTaskRows(
 }
 
 /** Enrich all rows once (enrichment is per-row keyed) and project each onto its surface. */
-async function projectServerTaskRows(surfaces: TaskChannelSurface[], rows: ServerTaskSurfaceRow[]) {
+async function projectServerTaskRows(
+  surfaces: TaskChannelSurface[],
+  rows: ServerTaskSurfaceRow[],
+  options: { includeCreatorMembership?: boolean } = {},
+) {
   const uniqueRows = [...new Map(rows.map((row) => [row.task.id, row.task])).values()];
   const enrichedById = new Map(
-    (await enrichTaskRows(uniqueRows, getDb(), { includeCurrentProjection: false })).map((task) => [task.id, task]),
+    (await enrichTaskRows(uniqueRows, getDb(), {
+      includeCurrentProjection: false,
+      includeCreatorMembership: options.includeCreatorMembership ?? true,
+    })).map((task) => [task.id, task]),
   );
   return rows.map((row) => projectTaskToChannel(enrichedById.get(row.task.id)!, surfaces[row.position]!.localChannel));
 }
@@ -1702,10 +1766,22 @@ async function selectSortedServerTaskRows(
   }));
 }
 
-/** The full rows of a sorted page, in its order; a task deleted since the first read drops out. */
-async function loadSortedServerTaskRows(picked: readonly SortedServerTaskSurfaceRow[]): Promise<ServerTaskSurfaceRow[]> {
+/** The full (or summary-projected) rows of a sorted page, in its order; a task deleted since the first read drops out. */
+async function loadSortedServerTaskRows(
+  picked: readonly SortedServerTaskSurfaceRow[],
+  detail: "full" | "summary" = "full",
+): Promise<ServerTaskSurfaceRow[]> {
   if (picked.length === 0) return [];
-  const rows = await getDb().select().from(tasks).where(inArray(tasks.id, [...new Set(picked.map((row) => row.taskId))]));
+  const taskIds = [...new Set(picked.map((row) => row.taskId))];
+  if (detail === "summary") {
+    const rows = await getDb().select(SUMMARY_TASK_COLUMNS).from(tasks).where(inArray(tasks.id, taskIds));
+    const byId = new Map(rows.map((row) => [row.id, row]));
+    return picked.flatMap((row) => {
+      const summary = byId.get(row.taskId);
+      return summary ? [{ position: row.position, task: summarySelectRowToTaskRow(summary), descriptionBytes: summary.descriptionBytes }] : [];
+    });
+  }
+  const rows = await getDb().select().from(tasks).where(inArray(tasks.id, taskIds));
   const byId = new Map(rows.map((row) => [row.id, row]));
   return picked.flatMap((row) => {
     const task = byId.get(row.taskId);
@@ -1790,8 +1866,12 @@ async function loadServerTaskSourceSenders(rows: readonly TaskRow[]): Promise<Ma
   return senders;
 }
 
-function toServerTaskSummary(task: ServerTaskListItem, sourceSender: ServerTaskSourceSender | undefined): ServerTaskSummary {
-  const descriptionBytes = task.description ? Buffer.byteLength(task.description, "utf8") : 0;
+function toServerTaskSummary(
+  task: ServerTaskListItem,
+  sourceSender: ServerTaskSourceSender | undefined,
+  descriptionBytesOverride?: number,
+): ServerTaskSummary {
+  const descriptionBytes = descriptionBytesOverride ?? (task.description ? Buffer.byteLength(task.description, "utf8") : 0);
   return {
     id: task.id,
     readOnlyReason: task.readOnlyReason,
@@ -1896,9 +1976,30 @@ export async function listServerTasksPage(
   const rows = await selectServerTaskRows(surfaces, serverTaskConditions(statusFilter, options.filters, userId), {
     after,
     limit: limit != null ? limit + 1 : undefined,
+    detail: options.detail,
   });
   const hasMore = limit != null && rows.length > limit;
   const pageRows = hasMore ? rows.slice(0, limit) : rows;
+
+  if (options.detail === "summary") {
+    const [items, sourceSenders] = await Promise.all([
+      projectServerTaskRows(surfaces, pageRows, { includeCreatorMembership: false }),
+      loadServerTaskSourceSenders(pageRows.map((row) => row.task)),
+    ]);
+    const last = items[items.length - 1];
+    const nextCursor = hasMore && last
+      ? { channelId: last.channelId, taskNumber: last.taskNumber }
+      : null;
+    const descriptionBytesById = new Map<string, number>();
+    for (const row of pageRows) {
+      if (row.descriptionBytes !== undefined) descriptionBytesById.set(row.task.id, row.descriptionBytes);
+    }
+    return {
+      tasks: items.map((item) => toServerTaskSummary(item, sourceSenders.get(item.id), descriptionBytesById.get(item.id))),
+      nextCursor,
+    };
+  }
+
   const items = await projectServerTaskRows(surfaces, pageRows);
 
   // The cursor resumes against `serverChannels`, whose ids are this server's
@@ -1909,10 +2010,6 @@ export async function listServerTasksPage(
     ? { channelId: last.channelId, taskNumber: last.taskNumber }
     : null;
 
-  if (options.detail === "summary") {
-    const sourceSenders = await loadServerTaskSourceSenders(pageRows.map((row) => row.task));
-    return { tasks: items.map((item) => toServerTaskSummary(item, sourceSenders.get(item.id))), nextCursor };
-  }
   return { tasks: items, nextCursor };
 }
 
@@ -1943,8 +2040,7 @@ async function listSortedServerTasksPage(
   });
   const hasMore = limit != null && picked.length > limit;
   const pagePicked = hasMore ? picked.slice(0, limit) : picked;
-  const pageRows = await loadSortedServerTaskRows(pagePicked);
-  const items = await projectServerTaskRows(surfaces, pageRows);
+  const pageRows = await loadSortedServerTaskRows(pagePicked, options.detail);
 
   // From the ordered read itself, not the reloaded row: a write between the
   // two reads must not move the resume point.
@@ -1954,9 +2050,21 @@ async function listSortedServerTasksPage(
     : null;
 
   if (options.detail === "summary") {
-    const sourceSenders = await loadServerTaskSourceSenders(pageRows.map((row) => row.task));
-    return { tasks: items.map((item) => toServerTaskSummary(item, sourceSenders.get(item.id))), nextCursor };
+    const [items, sourceSenders] = await Promise.all([
+      projectServerTaskRows(surfaces, pageRows, { includeCreatorMembership: false }),
+      loadServerTaskSourceSenders(pageRows.map((row) => row.task)),
+    ]);
+    const descriptionBytesById = new Map<string, number>();
+    for (const row of pageRows) {
+      if (row.descriptionBytes !== undefined) descriptionBytesById.set(row.task.id, row.descriptionBytes);
+    }
+    return {
+      tasks: items.map((item) => toServerTaskSummary(item, sourceSenders.get(item.id), descriptionBytesById.get(item.id))),
+      nextCursor,
+    };
   }
+
+  const items = await projectServerTaskRows(surfaces, pageRows);
   return { tasks: items, nextCursor };
 }
 
@@ -1965,7 +2073,7 @@ async function listSortedServerTasksPage(
  *  - a task with its own conversation (`conversation_channel_id`): chat
  *    messages in it (lifecycle lines are system rows and do not count);
  *  - a pre-v2 task without one: replies in its host message's thread (the
- *    discussion it has had so far, flag off or not yet moved).
+ *    discussion it has had so far, not yet moved).
  * Keyed by task id; tasks without a discussion are absent (0).
  */
 async function loadTaskConversationReplyCounts(
@@ -1974,33 +2082,39 @@ async function loadTaskConversationReplyCounts(
 ): Promise<Map<string, number>> {
   const counts = new Map<string, number>();
   const conversationIds = [...new Set(rows.map((t) => t.conversationChannelId).filter((id): id is string => Boolean(id)))];
-  if (conversationIds.length > 0) {
-    const countRows = await db
-      .select({ channelId: messages.channelId, replyCount: sql<number>`count(${messages.id})::int` })
-      .from(messages)
-      .where(and(inArray(messages.channelId, conversationIds), eq(messages.messageType, "chat")))
-      .groupBy(messages.channelId);
-    const byConversation = new Map(countRows.map((row) => [row.channelId, Number(row.replyCount)]));
+  const hostIds = [...new Set(rows.filter((t) => !t.conversationChannelId).map((t) => t.messageId).filter((id): id is string => Boolean(id)))];
+  const [conversationRows, hostRows] = await Promise.all([
+    conversationIds.length > 0
+      ? db
+          .select({ channelId: messages.channelId, replyCount: sql<number>`count(${messages.id})::int` })
+          .from(messages)
+          .where(and(inArray(messages.channelId, conversationIds), eq(messages.messageType, "chat")))
+          .groupBy(messages.channelId)
+      : Promise.resolve([]),
+    hostIds.length > 0
+      ? db
+          .select({
+            parentMessageId: channels.parentMessageId,
+            replyCount: sql<number>`count(${messages.id})::int`,
+          })
+          .from(channels)
+          .innerJoin(messages, eq(messages.channelId, channels.id))
+          .where(and(
+            inArray(channels.parentMessageId, hostIds),
+            eq(channels.type, "thread"),
+            isNull(channels.deletedAt),
+          ))
+          .groupBy(channels.parentMessageId)
+      : Promise.resolve([]),
+  ]);
+  if (conversationRows.length > 0) {
+    const byConversation = new Map(conversationRows.map((row) => [row.channelId, Number(row.replyCount)]));
     for (const t of rows) {
       if (t.conversationChannelId) counts.set(t.id, byConversation.get(t.conversationChannelId) ?? 0);
     }
   }
-  const hostIds = [...new Set(rows.filter((t) => !t.conversationChannelId).map((t) => t.messageId).filter((id): id is string => Boolean(id)))];
-  if (hostIds.length > 0) {
-    const countRows = await db
-      .select({
-        parentMessageId: channels.parentMessageId,
-        replyCount: sql<number>`count(${messages.id})::int`,
-      })
-      .from(channels)
-      .innerJoin(messages, eq(messages.channelId, channels.id))
-      .where(and(
-        inArray(channels.parentMessageId, hostIds),
-        eq(channels.type, "thread"),
-        isNull(channels.deletedAt),
-      ))
-      .groupBy(channels.parentMessageId);
-    const byHost = new Map(countRows.map((row) => [row.parentMessageId, Number(row.replyCount)]));
+  if (hostRows.length > 0) {
+    const byHost = new Map(hostRows.map((row) => [row.parentMessageId, Number(row.replyCount)]));
     for (const t of rows) {
       if (!t.conversationChannelId && t.messageId) counts.set(t.id, byHost.get(t.messageId) ?? 0);
     }
@@ -2033,6 +2147,24 @@ async function loadTaskConversationReplyCounts(
  * the host's sender: someone else's message was converted; the creator's own
  * message is read as the echo.
  */
+/**
+ * The thread reply a task was created from, as its `created` event records
+ * it: the reply's id, `null` when the source is the message itself, and
+ * `undefined` when the event does not say (a task created before it was
+ * recorded, or one converted from a message).
+ */
+export async function getTaskSourceThreadReplyId(taskId: string, db: DatabaseExecutor = getDb()): Promise<string | null | undefined> {
+  const [event] = await db
+    .select({ payload: taskEvents.payload })
+    .from(taskEvents)
+    .where(and(eq(taskEvents.taskId, taskId), eq(taskEvents.eventType, "created")))
+    .limit(1);
+  const payload = event?.payload as Record<string, unknown> | null | undefined;
+  if (!payload || !("sourceThreadReplyId" in payload)) return undefined;
+  const value = payload.sourceThreadReplyId;
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
 async function loadPreV2RecordedSources(rows: readonly (typeof tasks.$inferSelect)[], db: DatabaseExecutor): Promise<Set<string>> {
   const recorded = new Set<string>();
   const hosted = rows.filter(isPreV2HostedSource);
@@ -2066,20 +2198,13 @@ async function loadPreV2RecordedSources(rows: readonly (typeof tasks.$inferSelec
  * Whether a task has a recorded source, the message that asked for the work
  * ("A task must always have a source", #wg-task-v2:#23). A task v2 task has
  * one when `source_message_id` is set (agents and the web always set it now;
- * older ones may have none). A pre-v2 task: loadPreV2RecordedSources, read
- * only where task v2 is on; with the flag off its host stays its source.
+ * older ones may have none). A pre-v2 task: loadPreV2RecordedSources.
  */
 function sourceRecordedOf(
   row: typeof tasks.$inferSelect,
   preV2Recorded: ReadonlySet<string>,
-  taskV2Servers: ReadonlySet<string>,
-  serverId: string | undefined,
 ): boolean {
-  if (isPreV2HostedSource(row)) {
-    // Flag off: a pre-v2 task's host stands for its source, as before.
-    if (!serverId || !taskV2Servers.has(serverId)) return true;
-    return preV2Recorded.has(row.id);
-  }
+  if (isPreV2HostedSource(row)) return preV2Recorded.has(row.id);
   return row.sourceMessageId !== null;
 }
 
@@ -2091,13 +2216,18 @@ function isPreV2HostedSource(row: typeof tasks.$inferSelect): boolean {
 async function enrichTaskRows(
   rows: (typeof tasks.$inferSelect)[],
   executor: DatabaseExecutor = getDb(),
-  options: { includeCurrentProjection?: boolean; failClosedCurrentProjection?: boolean } = {},
+  options: { includeCurrentProjection?: boolean; failClosedCurrentProjection?: boolean; includeCreatorMembership?: boolean } = {},
 ) {
   if (rows.length === 0) return [];
   // Callers inside a transaction MUST pass `tx`: the assigned-create path holds
   // a channel advisory lock, and enriching over a second connection deadlocks
   // against it. This mirrors enrichWithNames' executor parameter.
   const db = executor;
+  const includeCreatorMembership = options.includeCreatorMembership ?? true;
+  // Server-wide task lists omit the current-text projection: it duplicates
+  // title/description (and costs a task_events scan) and no list consumer
+  // reads it. Single-channel boards and task payloads keep it.
+  const includeCurrentProjection = options.includeCurrentProjection ?? true;
 
   const userIds = new Set<string>();
   const agentIds = new Set<string>();
@@ -2111,57 +2241,83 @@ async function enrichTaskRows(
     }
   }
 
+  const userIdList = [...userIds];
+  const agentIdList = [...agentIds];
+  const channelIds = [...new Set(rows.map((t) => t.channelId))];
+
+  const [
+    userRows,
+    agentRows,
+    channelRows,
+    jointRows,
+    currentProjections,
+    conversationReplyCounts,
+    preV2RecordedSources,
+  ] = await Promise.all([
+    userIdList.length > 0
+      ? db
+          .select({ id: users.id, name: users.name, displayName: users.displayName })
+          .from(users)
+          .where(inArray(users.id, userIdList))
+      : Promise.resolve([]),
+    agentIdList.length > 0
+      ? db
+          .select({
+            id: agents.id,
+            serverId: agents.serverId,
+            name: agents.name,
+            displayName: agents.displayName,
+            deletedAt: agents.deletedAt,
+          })
+          .from(agents)
+          .where(inArray(agents.id, agentIdList))
+      : Promise.resolve([]),
+    channelIds.length > 0
+      ? db
+          .select({ id: channels.id, name: channels.name, serverId: channels.serverId, type: channels.type })
+          .from(channels)
+          .where(inArray(channels.id, channelIds))
+      : Promise.resolve([]),
+    includeCreatorMembership && channelIds.length > 0
+      ? db
+          .select({ id: jointChannels.id, canonicalChannelId: jointChannels.canonicalChannelId })
+          .from(jointChannels)
+          .where(inArray(jointChannels.canonicalChannelId, channelIds))
+      : Promise.resolve([]),
+    includeCurrentProjection
+      ? loadTaskCurrentProjectionsByTaskId(rows, db, { failClosed: options.failClosedCurrentProjection })
+      : Promise.resolve(new Map<string, never>()),
+    loadTaskConversationReplyCounts(rows, db),
+    // A pre-v2 task whose "source" is its own echo is "not recorded".
+    loadPreV2RecordedSources(rows.filter(isPreV2HostedSource), db),
+  ]);
+
   const nameMap = new Map<string, string>();
   const handleMap = new Map<string, string>();
   const agentPresenceMap = new Map<string, { serverId: string; deletedAt: Date | null }>();
-  const channelIds = [...new Set(rows.map((t) => t.channelId))];
   const channelMap = new Map<string, {
     name: string;
     serverId: string;
     type: TaskChannelType;
   }>();
 
-  if (userIds.size > 0) {
-    const userRows = await db
-      .select({ id: users.id, name: users.name, displayName: users.displayName })
-      .from(users)
-      .where(inArray(users.id, [...userIds]));
-    for (const u of userRows) {
-      nameMap.set(u.id, u.displayName || u.name || "User");
-      handleMap.set(u.id, u.name || "User");
-    }
+  for (const u of userRows) {
+    nameMap.set(u.id, u.displayName || u.name || "User");
+    handleMap.set(u.id, u.name || "User");
   }
 
-  if (agentIds.size > 0) {
-    const agentRows = await db
-      .select({
-        id: agents.id,
-        serverId: agents.serverId,
-        name: agents.name,
-        displayName: agents.displayName,
-        deletedAt: agents.deletedAt,
-      })
-      .from(agents)
-      .where(inArray(agents.id, [...agentIds]));
-    for (const a of agentRows) {
-      nameMap.set(a.id, a.displayName || a.name || "Agent");
-      handleMap.set(a.id, a.name || "Agent");
-      agentPresenceMap.set(a.id, { serverId: a.serverId, deletedAt: a.deletedAt });
-    }
+  for (const a of agentRows) {
+    nameMap.set(a.id, a.displayName || a.name || "Agent");
+    handleMap.set(a.id, a.name || "Agent");
+    agentPresenceMap.set(a.id, { serverId: a.serverId, deletedAt: a.deletedAt });
   }
 
-  if (channelIds.length > 0) {
-    const channelRows = await db
-      .select({ id: channels.id, name: channels.name, serverId: channels.serverId, type: channels.type })
-      .from(channels)
-      .where(inArray(channels.id, channelIds));
-    for (const channel of channelRows) {
-      channelMap.set(channel.id, {
-        name: channel.name,
-        serverId: channel.serverId,
-        type: asTaskChannelType(channel.type),
-      });
-    }
+  for (const channel of channelRows) {
+    channelMap.set(channel.id, {
+      name: channel.name,
+      serverId: channel.serverId,
+      type: asTaskChannelType(channel.type),
+    });
   }
 
   // Preserve a historical creator handle for audit context, but carry a
@@ -2169,100 +2325,105 @@ async function enrichTaskRows(
   // exactly like a live mention token. Joint tasks live on canonical storage
   // channels shared by multiple servers, so their membership fact comes from
   // the union of active local projections rather than the storage server.
+  // `detail=summary` board lists never emit `createdByMembershipStatus`, so
+  // they pass `includeCreatorMembership: false` and skip these lookups.
   const canonicalJointChannelIds = new Set<string>();
   const jointIdByCanonicalChannel = new Map<string, string>();
-  if (channelIds.length > 0) {
-    const jointRows = await db
-      .select({ id: jointChannels.id, canonicalChannelId: jointChannels.canonicalChannelId })
-      .from(jointChannels)
-      .where(inArray(jointChannels.canonicalChannelId, channelIds));
+  const activeJointCreatorKeys = new Set<string>();
+  const activeHumanMembershipKeys = new Set<string>();
+  const humanDepartureReasonByKey = new Map<string, "left" | "removed">();
+
+  if (includeCreatorMembership) {
     for (const row of jointRows) {
       canonicalJointChannelIds.add(row.canonicalChannelId);
       jointIdByCanonicalChannel.set(row.canonicalChannelId, row.id);
     }
-  }
 
-  const activeJointCreatorKeys = new Set<string>();
-  const jointIds = [...jointIdByCanonicalChannel.values()];
-  if (jointIds.length > 0 && userIds.size > 0) {
-    const permission=await resolveJointHumanEntrySql({jointIds},db);
-    const jointHumanRows = await db
-      .select({
-        canonicalChannelId: jointChannels.canonicalChannelId,
-        userId: users.id,
-      })
-      .from(jointChannels)
-      .innerJoin(jointChannelServers, and(
-        eq(jointChannelServers.jointChannelId, jointChannels.id),
-        eq(jointChannelServers.status, "active"),
-      ))
-      .innerJoin(users,inArray(users.id,[...userIds]))
-      .where(and(
-        permission(jointChannelServers.localChannelId,users.id),
-        inArray(jointChannels.id, jointIds),
-        eq(jointChannels.status, "active"),
-      ));
+    const jointIds = [...jointIdByCanonicalChannel.values()];
+    const membershipServerIds = [...new Set(
+      [...channelMap.entries()]
+        .filter(([channelId, channel]) => (
+          channel.type !== "joint" && !canonicalJointChannelIds.has(channelId)
+        ))
+        .map(([, channel]) => channel.serverId),
+    )];
+
+    const [jointHumanRows, jointAgentRows, membershipRows, departureRows] = await Promise.all([
+      jointIds.length > 0 && userIdList.length > 0
+        ? (async () => {
+            const permission = await resolveJointHumanEntrySql({ jointIds }, db);
+            return db
+              .select({
+                canonicalChannelId: jointChannels.canonicalChannelId,
+                userId: users.id,
+              })
+              .from(jointChannels)
+              .innerJoin(jointChannelServers, and(
+                eq(jointChannelServers.jointChannelId, jointChannels.id),
+                eq(jointChannelServers.status, "active"),
+              ))
+              .innerJoin(users, inArray(users.id, userIdList))
+              .where(and(
+                permission(jointChannelServers.localChannelId, users.id),
+                inArray(jointChannels.id, jointIds),
+                eq(jointChannels.status, "active"),
+              ));
+          })()
+        : Promise.resolve([]),
+      jointIds.length > 0 && agentIdList.length > 0
+        ? db
+            .select({
+              canonicalChannelId: jointChannels.canonicalChannelId,
+              agentId: channelAgents.agentId,
+            })
+            .from(jointChannels)
+            .innerJoin(jointChannelServers, and(
+              eq(jointChannelServers.jointChannelId, jointChannels.id),
+              eq(jointChannelServers.status, "active"),
+            ))
+            .innerJoin(channelAgents, and(
+              eq(channelAgents.channelId, jointChannelServers.localChannelId),
+              inArray(channelAgents.agentId, agentIdList),
+            ))
+            .where(and(
+              sql`NOT (${jointMembershipRemovalPendingSql(jointChannels.id, "agent", channelAgents.agentId)})`,
+              inArray(jointChannels.id, jointIds),
+              eq(jointChannels.status, "active"),
+            ))
+        : Promise.resolve([]),
+      userIdList.length > 0 && membershipServerIds.length > 0
+        ? db
+            .select({ serverId: serverMembers.serverId, userId: serverMembers.userId })
+            .from(serverMembers)
+            .where(and(
+              inArray(serverMembers.serverId, membershipServerIds),
+              inArray(serverMembers.userId, userIdList),
+            ))
+        : Promise.resolve([]),
+      userIdList.length > 0 && membershipServerIds.length > 0
+        ? db
+            .select({
+              serverId: serverMembershipDepartures.serverId,
+              userId: serverMembershipDepartures.userId,
+              reason: serverMembershipDepartures.reason,
+            })
+            .from(serverMembershipDepartures)
+            .where(and(
+              inArray(serverMembershipDepartures.serverId, membershipServerIds),
+              inArray(serverMembershipDepartures.userId, userIdList),
+            ))
+        : Promise.resolve([]),
+    ]);
+
     for (const membership of jointHumanRows) {
       activeJointCreatorKeys.add(`${membership.canonicalChannelId}:user:${membership.userId}`);
     }
-  }
-  if (jointIds.length > 0 && agentIds.size > 0) {
-    const jointAgentRows = await db
-      .select({
-        canonicalChannelId: jointChannels.canonicalChannelId,
-        agentId: channelAgents.agentId,
-      })
-      .from(jointChannels)
-      .innerJoin(jointChannelServers, and(
-        eq(jointChannelServers.jointChannelId, jointChannels.id),
-        eq(jointChannelServers.status, "active"),
-      ))
-      .innerJoin(channelAgents, and(
-        eq(channelAgents.channelId, jointChannelServers.localChannelId),
-        inArray(channelAgents.agentId, [...agentIds]),
-      ))
-      .where(and(
-        sql`NOT (${jointMembershipRemovalPendingSql(jointChannels.id,"agent",channelAgents.agentId)})`,
-        inArray(jointChannels.id, jointIds),
-        eq(jointChannels.status, "active"),
-      ));
     for (const membership of jointAgentRows) {
       activeJointCreatorKeys.add(`${membership.canonicalChannelId}:agent:${membership.agentId}`);
     }
-  }
-
-  const membershipServerIds = [...new Set(
-    [...channelMap.entries()]
-      .filter(([channelId, channel]) => (
-        channel.type !== "joint" && !canonicalJointChannelIds.has(channelId)
-      ))
-      .map(([, channel]) => channel.serverId),
-  )];
-  const activeHumanMembershipKeys = new Set<string>();
-  const humanDepartureReasonByKey = new Map<string, "left" | "removed">();
-  if (userIds.size > 0 && membershipServerIds.length > 0) {
-    const membershipRows = await db
-      .select({ serverId: serverMembers.serverId, userId: serverMembers.userId })
-      .from(serverMembers)
-      .where(and(
-        inArray(serverMembers.serverId, membershipServerIds),
-        inArray(serverMembers.userId, [...userIds]),
-      ));
     for (const membership of membershipRows) {
       activeHumanMembershipKeys.add(`${membership.serverId}:${membership.userId}`);
     }
-
-    const departureRows = await db
-      .select({
-        serverId: serverMembershipDepartures.serverId,
-        userId: serverMembershipDepartures.userId,
-        reason: serverMembershipDepartures.reason,
-      })
-      .from(serverMembershipDepartures)
-      .where(and(
-        inArray(serverMembershipDepartures.serverId, membershipServerIds),
-        inArray(serverMembershipDepartures.userId, [...userIds]),
-      ));
     for (const departure of departureRows) {
       humanDepartureReasonByKey.set(
         `${departure.serverId}:${departure.userId}`,
@@ -2273,6 +2434,7 @@ async function enrichTaskRows(
 
   type CreatorMembershipStatus = "active" | "left" | "removed" | null;
   const creatorMembershipStatus = (task: typeof tasks.$inferSelect): CreatorMembershipStatus => {
+    if (!includeCreatorMembership) return null;
     const channel = channelMap.get(task.channelId);
     if (!channel || channel.type === "joint") {
       return null;
@@ -2295,29 +2457,6 @@ async function enrichTaskRows(
       : "removed";
   };
 
-  // Server-wide task lists omit the current-text projection: it duplicates
-  // title/description (and costs a task_events scan) and no list consumer
-  // reads it. Single-channel boards and task payloads keep it.
-  const includeCurrentProjection = options.includeCurrentProjection ?? true;
-  const currentProjections = includeCurrentProjection
-    ? await loadTaskCurrentProjectionsByTaskId(rows, db, { failClosed: options.failClosedCurrentProjection })
-    : new Map<string, never>();
-  const conversationReplyCounts = await loadTaskConversationReplyCounts(rows, db);
-  // Only where task v2 is on (the task's channel's server) is a pre-v2 echo
-  // "not recorded"; flag-off servers keep the host as the source, unread.
-  const hostedServerIds = [...new Set(rows.filter(isPreV2HostedSource).flatMap((t) => {
-    const serverId = channelMap.get(t.channelId)?.serverId;
-    return serverId ? [serverId] : [];
-  }))];
-  const taskV2Servers = new Set<string>();
-  for (const serverId of hostedServerIds) {
-    if (await isTaskV2ConversationsEnabled(serverId, db)) taskV2Servers.add(serverId);
-  }
-  const preV2RecordedSources = await loadPreV2RecordedSources(
-    rows.filter((t) => isPreV2HostedSource(t) && taskV2Servers.has(channelMap.get(t.channelId)?.serverId ?? "")),
-    db,
-  );
-
   return rows.map((t) => ({
     id: t.id,
     // Pre-v2 host message (thread = earlier discussion). Task v2 tasks have
@@ -2334,13 +2473,13 @@ async function enrichTaskRows(
      * whose "source" is the message it was posted as (its own echo): clients
      * show "Source not recorded" (sourceRecordedOf).
      */
-    sourceRecorded: sourceRecordedOf(t, preV2RecordedSources, taskV2Servers, channelMap.get(t.channelId)?.serverId),
+    sourceRecorded: sourceRecordedOf(t, preV2RecordedSources),
     conversationReplyCount: conversationReplyCounts.get(t.id) ?? 0,
     /**
      * Task v2: the task's own (canonical) conversation, channels.type =
      * 'task'. Null for a pre-v2 task that has not been written to since task
-     * v2 (its discussion is still `messageId`'s thread) and for every task on
-     * a flag-off server. A joint surface resolves its local conversation via
+     * v2 (its discussion is still `messageId`'s thread). A joint surface
+     * resolves its local conversation via
      * POST /api/tasks/:id/conversation.
      */
     conversationChannelId: t.conversationChannelId ?? null,
@@ -2473,11 +2612,6 @@ export async function resolveClaimTargetByMessageId(messageId: string): Promise<
   return { kind: "ambiguous", tasks: rows, taskNumbers: rows.map((row) => row.taskNumber) };
 }
 
-/** Claim rejection for a message that carries several tasks. */
-export function describeAmbiguousClaimByMessage(taskNumbers: readonly number[]): string {
-  return `message has ${taskNumbers.length} tasks (${taskNumbers.map((n) => `#${n}`).join(", ")}) — claim one with --number`;
-}
-
 /** Get a single message-task by ID (message ID where taskStatus is not null). */
 export async function getTask(taskId: string) {
   return (await resolveTaskById(taskId))?.row ?? null;
@@ -2516,20 +2650,6 @@ export async function getTaskByNumber(channelId: string, taskNumber: number) {
   const owner = await resolveTaskByNumber(channelId, taskNumber);
   if (!owner || isOrphanTask(owner)) return null;
   return owner.row;
-}
-
-/**
- * Task v2, per-task mode (./taskV2Mode): which of these task numbers in the
- * channel are v2 tasks (created the v2 way, or already with a conversation).
- */
-export async function listV2TaskNumbers(channelId: string, taskNumbers: readonly number[]): Promise<Set<number>> {
-  const numbers = [...new Set(taskNumbers)];
-  if (numbers.length === 0) return new Set();
-  const rows = await getDb()
-    .select({ taskNumber: tasks.taskNumber, ownConversation: tasks.ownConversation, conversationChannelId: tasks.conversationChannelId })
-    .from(tasks)
-    .where(and(eq(tasks.channelId, channelId), inArray(tasks.taskNumber, numbers)));
-  return new Set(rows.filter(isV2Task).map((row) => row.taskNumber));
 }
 
 /** Get a canonical `tasks` row by channel ID + task number. */
@@ -2795,11 +2915,11 @@ export async function createTasks(
      */
     beforeCommit?: (
       executor: DatabaseExecutor,
-      result: { tasks: Awaited<ReturnType<typeof enrichTaskRows>>; hostMessages: MessageRow[] },
+      result: { tasks: Awaited<ReturnType<typeof enrichTaskRows>> },
     ) => Promise<void>;
     /**
-     * The server whose local channel the request came through (task v2 flag
-     * gate). Defaults to the storage channel's server, which is right for
+     * The server whose local channel the request came through (joint write
+     * authority). Defaults to the storage channel's server, which is right for
      * every non-joint channel.
      */
     initiatingServerId?: string;
@@ -2816,7 +2936,7 @@ export async function createTasks(
     initialStatus?: TaskCreateStatus;
   } = {},
 ) {
-  if (items.length === 0) return { tasks: [], hostMessages: [], hostMessagesVisible: false };
+  if (items.length === 0) return { tasks: [] };
   assertTaskCreateStatus(opts.initialStatus);
   const initialStatus = resolveTaskCreateStatus(opts.initialStatus, "none");
   const db = getDb();
@@ -2846,23 +2966,14 @@ export async function createTasks(
     // Numbers past every message, task and deleted task (never reused).
     let nextNum = await reserveTaskNumbers(tx, channelId, items.length);
 
-    const initiatingServerId = opts.initiatingServerId ?? channel.serverId;
-    const { conversations } = await resolveTaskConversationMode(tx, initiatingServerId, items, initialStatus);
     await assertTaskSourceMessages(tx, channelId, channel.type, items);
 
-    // Task v2 (flag on): no message at all — each task gets its own
-    // conversation (channels.type = 'task') below; `source_message_id` = the
-    // chat message the task hangs under, if any. Flag off: the pre-v2 visible
-    // host message, whose thread is the discussion and which is also the
-    // task's source message. The task fact lives only in `tasks` either way.
-    const hostMessages = conversations
-      ? []
-      : await tx.insert(messages).values(taskHostMessageValues(channelId, createdByType, createdById, items)).returning();
-
+    // Task v2: no message at all — each task gets its own conversation
+    // (channels.type = 'task') below; `source_message_id` = the chat message
+    // the task hangs under, if any. The task fact lives only in `tasks`.
     const taskRows: (typeof tasks.$inferSelect)[] = [];
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
-      const host = hostMessages[i] ?? null;
       const [taskRow] = await tx
         .insert(tasks)
         .values({
@@ -2874,10 +2985,10 @@ export async function createTasks(
           requiresResourceReceipt: item.createsResource === true,
           createdByType,
           createdById,
-          messageId: host?.id ?? null,
-          sourceMessageId: host ? host.id : item.sourceMessageId ?? null,
+          messageId: null,
+          sourceMessageId: item.sourceMessageId ?? null,
           // Task v2: its discussion is its own (lazily created) conversation.
-          ownConversation: conversations,
+          ownConversation: true,
           lastActivityAt: TASK_ACTIVITY_NOW,
         })
         .returning();
@@ -2885,6 +2996,9 @@ export async function createTasks(
         taskNumber: taskRow.taskNumber,
         status: initialStatus,
         requiresResourceReceipt: taskRow.requiresResourceReceipt,
+        // Always written with a source (null: the source is the message
+        // itself), so a reader can tell it from a task created before it was.
+        ...(item.sourceMessageId ? { sourceThreadReplyId: item.sourceThreadReplyId ?? null } : {}),
       });
       taskRows.push(taskRow);
     }
@@ -2896,38 +3010,18 @@ export async function createTasks(
 
     if (opts.beforeCommit) {
       const enrichedInTransaction = await enrichTaskRows(taskRows, tx);
-      await opts.beforeCommit(tx, { tasks: enrichedInTransaction, hostMessages });
-      return { hostMessages, taskRows, enrichedInTransaction, conversations };
+      await opts.beforeCommit(tx, { tasks: enrichedInTransaction });
+      return { taskRows, enrichedInTransaction };
     }
-    return { hostMessages, taskRows, enrichedInTransaction: null, conversations };
+    return { taskRows, enrichedInTransaction: null };
   }, undefined, { transaction: "tasks.create_transaction", rowRoles: { stored: channelId, creator: createdById } });
 
-  if (!created.conversations) {
-    // A pre-v2 host message's title is its text: its links to first-party
-    // objects (#proj-workspace:#336), after the commit, never awaited; nothing
-    // for text without an address on Raft's hosts.
-    for (const host of created.hostMessages) recordMessageReferences({ messageId: host.id, content: host.content, previousContent: null });
-    // Pre-v2 visible host messages are channel activity.
-    const { recordInboxFactsForPersistedMessages } = await import("./messageService");
-    await recordInboxFactsForPersistedMessages(created.hostMessages, {
-      inboxFactPolicy: {
-        mode: "record",
-        producer: "task.body",
-        reason: "task body messages are durable shared work items and count as channel activity",
-      },
-      dedupeLogicalReceiverAcrossJointProjections: true,
-    });
-  }
-  // Task v2 (flag on): there is no message, so no inbox fact, and the routes
-  // post no `task.created_summary` either — creating a task posts nothing in
-  // the channel (spec §2, §4).
+  // Task v2: there is no message, so no inbox fact, and the routes post no
+  // `task.created_summary` either — creating a task posts nothing in the
+  // channel (spec §2, §4).
 
   const enrichedTasks = created.enrichedInTransaction ?? await enrichTaskRows(created.taskRows);
-  return {
-    tasks: enrichedTasks,
-    hostMessages: created.hostMessages,
-    hostMessagesVisible: !created.conversations,
-  };
+  return { tasks: enrichedTasks };
 }
 
 const TASK_SYSTEM_MESSAGE_SUMMARY_MAX = 80;
@@ -2939,8 +3033,10 @@ function summarizeTaskTitle(text: string): string {
 }
 
 /**
- * Assigned creation is intentionally a separate API: callers cannot reserve
- * task rows without also committing the canonical assignment receipt.
+ * Assigned creation: the tasks are created with their assignee under the
+ * assignee's eligibility and membership locks. (The name is historical: no
+ * channel assignment receipt is posted any more; the caller announces the
+ * assignment in each task's own conversation.)
  */
 export async function createTasksWithAssignmentReceipt(
   channelId: string,
@@ -2948,7 +3044,6 @@ export async function createTasksWithAssignmentReceipt(
   createdById: string,
   items: TaskCreateItem[],
   assignee: TaskCreationAssignee,
-  receiptRequest: TaskAssignmentReceiptRequest,
   opts: {
     initiatingLocalChannelId?: string;
     /** As createTasks' `localChannelId`; defaults to `initiatingLocalChannelId`. */
@@ -2969,26 +3064,17 @@ export async function createTasksWithAssignmentReceipt(
      */
     beforeCommit?: (
       executor: DatabaseExecutor,
-      result: {
-        tasks: Awaited<ReturnType<typeof enrichTaskRows>>;
-        hostMessages: MessageRow[];
-        assignmentReceipt: TaskAssignmentReceipt | null;
-      },
+      result: { tasks: Awaited<ReturnType<typeof enrichTaskRows>> },
     ) => Promise<void>;
   } = {},
 ): Promise<{
-  tasks: Awaited<ReturnType<typeof enrichTaskRows>>;
-  hostMessages: MessageRow[];
-  /** Pre-v2 visible host messages (flag off): the caller broadcasts and delivers them. */
-  hostMessagesVisible: boolean;
   /**
-   * The channel assignment receipt (flag off). Null with task v2
-   * conversations on: creating a task posts nothing in the channel, and the
+   * Creating a task posts nothing in the channel (no assignment receipt): the
    * caller announces the assignment in each task's own conversation instead
    * (`taskConversationNotice.announceTaskCreationAssignment`), which mentions
    * the assignee exactly like a later assign.
    */
-  assignmentReceipt: TaskAssignmentReceipt | null;
+  tasks: Awaited<ReturnType<typeof enrichTaskRows>>;
 }> {
   if (items.length === 0) throw new Error("Assigned task creation requires at least one task");
   assertTaskCreateStatus(opts.initialStatus);
@@ -3061,26 +3147,12 @@ export async function createTasksWithAssignmentReceipt(
     const startsAssignedWork = initialStatus === "in_progress";
     const claimedAt = startsAssignedWork ? currentDate() : null;
 
-    // The initiating server gates task v2 (a joint storage channel lives on
-    // the shared joint storage server).
-    const initiatingServerId = jointRouting
-      ? jointRouting.projections.find((projection) => projection.localChannelId === opts.initiatingLocalChannelId)?.serverId
-        ?? channel.serverId
-      : channel.serverId;
-    const { conversations } = await resolveTaskConversationMode(tx, initiatingServerId, items, initialStatus);
     await assertTaskSourceMessages(tx, channelId, channel.type, items);
 
-    // Task v2 (flag on): no message; each task gets its own conversation
-    // below. Flag off: the pre-v2 visible host messages (see createTasks).
-    // Canonical tasks rows either way; the assignee and status live on the
-    // task row.
-    const created = conversations
-      ? []
-      : await tx.insert(messages).values(taskHostMessageValues(channelId, createdByType, createdById, items)).returning();
-
+    // Task v2: no message; each task gets its own conversation (lazily). The
+    // assignee and status live on the task row.
     const taskRows: (typeof tasks.$inferSelect)[] = [];
     for (let i = 0; i < items.length; i++) {
-      const host = created[i] ?? null;
       const [taskRow] = await tx
         .insert(tasks)
         .values({
@@ -3095,10 +3167,10 @@ export async function createTasksWithAssignmentReceipt(
           claimedByType: assignee.type,
           claimedById: assignee.id,
           claimedAt,
-          messageId: host?.id ?? null,
-          sourceMessageId: host ? host.id : items[i].sourceMessageId ?? null,
+          messageId: null,
+          sourceMessageId: items[i].sourceMessageId ?? null,
           // Task v2: its discussion is its own (lazily created) conversation.
-          ownConversation: conversations,
+          ownConversation: true,
           lastActivityAt: TASK_ACTIVITY_NOW,
         })
         .returning();
@@ -3119,142 +3191,16 @@ export async function createTasksWithAssignmentReceipt(
       taskIds: taskRows.map((task) => task.id),
     }, async () => undefined);
 
-    // Task v2 (flag on): nothing is posted in the channel — no host message,
-    // no assignment receipt — so the channel gains no activity, and no
+    // Task v2: nothing is posted in the channel — no host message, no
+    // assignment receipt — so the channel gains no activity, and no
     // conversation is created here. The caller announces the assignment in
     // each task's conversation after commit (one personal notification);
     // that first line creates the conversation lazily, and its creation makes
     // the creator (`authored`) and the assignee (`assigned`) follow it.
-    if (conversations) {
-      const enrichedConversations = await enrichTaskRows(taskRows, tx);
-      const conversationResult = {
-        tasks: enrichedConversations,
-        hostMessages: created,
-        hostMessagesVisible: false,
-        assignmentReceipt: null,
-      };
-      if (opts.beforeCommit) await opts.beforeCommit(tx, conversationResult);
-      return conversationResult;
-    }
-
-    await tx.update(userChannelInboxStates)
-      .set({ doneAt: null, updatedAt: currentDate() })
-      .where(and(
-        eq(userChannelInboxStates.channelId, channelId),
-        isNotNull(userChannelInboxStates.doneAt),
-      ));
-
-    // Pre-v2 host messages are channel activity, recorded in this transaction
-    // as before; the assignment receipt below is the durable, visible
-    // attention record.
-    const messageService = await import("./messageService");
-    await messageService.recordInboxFactsForPersistedMessages(created, {
-      inboxFactPolicy: {
-        mode: "record",
-        producer: "task.body",
-        reason: "task body messages are durable shared work items and count as channel activity",
-      },
-      executor: tx,
-      channel,
-      ...(jointRouting && {
-        jointProjections: jointRouting.projections,
-        recordJointLocalFace: true,
-        dedupeLogicalReceiverAcrossJointProjections: true,
-      }),
-    });
-    await failpoints.hit("server.task.assignedCreate.afterTaskFacts", {
-      channelId,
-      taskIds: created.map((task) => task.id),
-    }, async () => undefined);
-
-    // "started" reads "@x started …": only true when the creator started its
-    // own work. Starting it for someone else is still their assignment.
-    const state = startsAssignedWork && selfAssigned ? "started" as const : "assigned" as const;
-    const assigneeRef = `@${receiptRequest.assigneeName}`;
-    const taskList = taskRows
-      .map((task) => `task #${task.taskNumber} "${summarizeTaskTitle(task.title)}"`)
-      .join(", ");
-    const receiptContent = state === "started"
-      ? `📌 ${assigneeRef} started ${taskRows.length === 1 ? taskList : `${taskRows.length} new tasks: ${taskList}`}`
-      : `📌 Assigned ${assigneeRef} to ${taskRows.length === 1 ? taskList : `${taskRows.length} new tasks: ${taskList}`}`;
-    const [receiptMessage] = await tx.insert(messages).values({
-      channelId,
-      senderType: "user",
-      senderId: "system",
-      messageType: "system",
-      content: receiptContent,
-      searchText: buildSearchText(receiptContent),
-      // born-read causal actor = the task creator (createdBy). "started" is the
-      // self-start case (assignee === creator), "assigned" is the assigner; both
-      // resolve to createdBy, matching the inbox-fact causal actor below.
-      causalActorType: createdByType,
-      causalActorId: createdById,
-      systemSubtype: "task.assignment_receipt",
-    }).returning();
-    if (!receiptMessage) throw new Error("Failed to persist task assignment receipt");
-
-    await failpoints.hit("server.task.assignedCreate.afterReceiptRow", {
-      channelId,
-      receiptMessageId: receiptMessage.id,
-    }, async () => undefined);
-
-    await tx.insert(messageMentions).values({
-      messageId: receiptMessage.id,
-      messageSeq: receiptMessage.seq,
-      serverId: jointRouting?.preferredProjection.serverId ?? channel.serverId,
-      channelId: jointRouting?.preferredProjection.localChannelId ?? channelId,
-      targetType: assignee.type,
-      targetId: assignee.id,
-      handleAtSendTime: receiptRequest.assigneeName,
-      source: "send_path",
-      confidence: "exact",
-      notifiableAtSend: true,
-    });
-
-    await messageService.recordInboxFactsForPersistedMessages(
-      [{ message: receiptMessage, causalActor: { type: createdByType, id: createdById } }],
-      {
-        inboxFactPolicy: {
-          mode: "record",
-          producer: "task.assignment_receipt",
-          reason: "a task assignment is durable directed attention for its assignee",
-        },
-        executor: tx,
-        channel,
-        ...(jointRouting && {
-          jointProjections: jointRouting.projections,
-          recordJointLocalFace: true,
-          dedupeLogicalReceiverAcrossJointProjections: true,
-        }),
-        targetVisibleMentionsByMessageId: new Map([[
-          receiptMessage.id,
-          [{ type: assignee.type, id: assignee.id, name: receiptRequest.assigneeName }],
-      ]]),
-    });
-    await failpoints.hit("server.task.assignedCreate.afterReceiptFacts", {
-      channelId,
-      taskIds: created.map((task) => task.id),
-      receiptMessageId: receiptMessage.id,
-    }, async () => undefined);
-
-    const enriched = await enrichTaskRows(taskRows, tx);
-    const result = {
-      tasks: enriched,
-      hostMessages: created,
-      hostMessagesVisible: true,
-      assignmentReceipt: {
-        message: receiptMessage,
-        content: receiptContent,
-        assignee: assigneeRef,
-        state,
-      },
-    };
+    const result = { tasks: await enrichTaskRows(taskRows, tx) };
     if (opts.beforeCommit) await opts.beforeCommit(tx, result);
     return result;
   }, undefined, { transaction: "tasks.assigned_create_transaction", rowRoles: { stored: channelId, request: opts.initiatingLocalChannelId, creator: createdById, assignee: assignee.id } });
-  // Pre-v2 host messages' titles (createTasks): their links to first-party
-  // objects, after the commit, never awaited.
-  for (const host of assigned.hostMessages) recordMessageReferences({ messageId: host.id, content: host.content, previousContent: null });
   return assigned;
 }
 
@@ -3320,6 +3266,8 @@ export type TaskMutationResult =
      * lifecycle line for it.
      */
     unchanged?: true;
+    /** assignTask: who held the task as the write saw it (null: nobody), for its line (#wg-task-v2:#29). */
+    previousAssignee?: { type: "user" | "agent"; id: string } | null;
   }
   | string;
 
@@ -3394,7 +3342,7 @@ export async function batchClaimTasks(
   return results;
 }
 
-/** Unclaim a task (remove assignee). Does not change status. Only the assignee can unclaim. */
+/** Unclaim a task (remove assignee). Does not change status. Returns who held it (`previousAssignee`). */
 export async function unclaimTask(
   taskId: string,
   requesterType: "user" | "agent",
@@ -3403,7 +3351,14 @@ export async function unclaimTask(
 ): Promise<TaskMutationResult> {
   const owner = await resolveTaskById(taskId);
   if (!owner) return "task not found";
-  return wrapCanonical(await withTaskWriter(owner.row, (tx) => writeCanonicalUnclaim(tx, owner.row, requesterType, requesterId), { type: requesterType, id: requesterId, serverId }));
+  const observed = owner.row;
+  // The CAS in writeCanonicalUnclaim writes against `observed`: who held it
+  // then is who it was released from (a member may release someone else's task).
+  const previousAssignee = observed.claimedById && (observed.claimedByType === "user" || observed.claimedByType === "agent")
+    ? { type: observed.claimedByType, id: observed.claimedById }
+    : null;
+  const written = wrapCanonical(await withTaskWriter(observed, (tx) => writeCanonicalUnclaim(tx, observed, requesterType, requesterId), { type: requesterType, id: requesterId, serverId }));
+  return typeof written === "string" ? written : { ...written, previousAssignee };
 }
 
 /**
@@ -3469,7 +3424,10 @@ export async function assignTask(
     return wrapCanonical(observed);
   }
 
-  return wrapCanonical(await withTaskWriter(observed, async (tx) => {
+  const previousAssignee = observed.claimedById && (observed.claimedByType === "user" || observed.claimedByType === "agent")
+    ? { type: observed.claimedByType, id: observed.claimedById }
+    : null;
+  const written = wrapCanonical(await withTaskWriter(observed, async (tx) => {
     const [channel] = await tx
       .select()
       .from(channels)
@@ -3531,17 +3489,12 @@ export async function assignTask(
     });
     return updated;
   }, { type: actorType, id: actorId, serverId: opts.serverId }));
+  // The CAS above wrote against `observed`: who held it then is who it moved from.
+  return typeof written === "string" ? written : { ...written, previousAssignee };
 }
 
-/** Where a status write came from, for the task v2 rules (`taskV2StoredStatus`). */
+/** What a status write carries beside the status. */
 export type TaskStatusWriteContext = {
-  /**
-   * The server whose surface the request came through: its
-   * `task_v2_conversations_v0` decides whether a pre-v2 task counts as task
-   * v2 (`taskUsesOwnConversation`). Absent: `serverId`, else the server that
-   * owns the task's storage channel.
-   */
-  initiatingServerId?: string | null;
   /** A move into backlog: what would bring it back, already normalized (`checkTaskStatusReason`). */
   backlogReason?: string;
 };
@@ -3549,10 +3502,9 @@ export type TaskStatusWriteContext = {
 /**
  * Update task status. Sets completedAt when transitioning to done.
  *
- * Task v2: `in_review` is retired for task v2 tasks; asking for it stores
- * `in_progress` (assignee unchanged). The returned row is what was stored, so
- * callers must report `row.status`, not the requested status. `backlog` is task
- * v2 only; asking for it on any other task throws `TaskStatusNotAvailableError`.
+ * Task v2: `in_review` is retired; asking for it stores `in_progress`
+ * (assignee unchanged). The returned row is what was stored, so callers must
+ * report `row.status`, not the requested status.
  */
 export async function updateTaskStatus(
   taskId: string,
@@ -3569,7 +3521,6 @@ export async function updateTaskStatus(
       requesterId,
       requesterType,
       serverId,
-      initiatingServerId: context.initiatingServerId,
       backlogReason: context.backlogReason,
     }),
   );
@@ -3610,18 +3561,14 @@ export async function forceUpdateTaskStatus(
     requesterType: actorType,
     requesterId: actorId,
     serverId,
-    initiatingServerId: context.initiatingServerId,
     backlogReason: context.backlogReason,
   }));
 }
 
 /**
- * Convert an existing message into a task.
- *
- * v1.4: this creates a canonical `tasks` row associated to the message via
- * `tasks.messageId`. The message itself is left untouched — `messages.task_*`
- * is never written on a convert again, so convert can no longer manufacture a
- * second representation of the same task.
+ * Make a task from an existing message (send-as-task): a canonical `tasks`
+ * row with the message as its source (`tasks.source_message_id`) and its own
+ * conversation. The message itself is left untouched.
  *
  * If expectedChannelId is provided, validates the message belongs to that
  * channel (prevents cross-channel attacks).
@@ -3651,7 +3598,7 @@ export async function convertMessageToTask(
   if (existingLink) return "already converted";
 
   const [channel] = await db
-    .select({ type: channels.type, serverId: channels.serverId })
+    .select({ type: channels.type })
     .from(channels)
     .where(eq(channels.id, msg.channelId));
   if (!channel) return "channel not found";
@@ -3664,8 +3611,8 @@ export async function convertMessageToTask(
   if (msg.messageType === "system")
     return "system messages cannot be claimed as tasks — if the message describes an action you should take, just do it; otherwise ignore it. Don't claim.";
 
-  // v1.4 (tasks-table-canonical): create a canonical tasks row linked to the
-  // message; the message itself stays a plain message (task_status untouched).
+  // A canonical tasks row with the message as its source; the message itself
+  // stays a plain message (task_status untouched).
   const created = await withTaskChannelWriter(msg.channelId, async (tx) => {
     const [fresh] = await tx.select({ channelId: messages.channelId }).from(messages).where(eq(messages.id, messageId)).limit(1);
     if (fresh && fresh.channelId !== msg.channelId) throw new TaskMutationConflictError();
@@ -3679,77 +3626,43 @@ export async function convertMessageToTask(
     // Agents' `task convert` / `task claim --message-id` and the web convert
     // route refuse with `task_v2_use_create` before reaching here; humans and
     // agents create tasks from a message through createTasks
-    // (`sourceMessageId`). The one remaining flag-on caller is send-as-task
+    // (`sourceMessageId`). The one remaining caller is send-as-task
     // (`ensureTaskForMessage`), kept tolerant for older web clients: the task
     // gets its own conversation with the message as its source, created once
-    // per message so replayed sends converge (the conversation itself
-    // is created lazily). Without the flag the message is
-    // the host, as before.
-    // The flag is the sender's server's (the Joint entry the send locked), not
-    // the joint storage server's, as createTasks reads it.
-    if (await isTaskV2ConversationsEnabled(entryServerId ?? channel.serverId, tx)) {
-      const [raced] = await tx
-        .select({ id: tasks.id })
-        .from(tasks)
-        .where(eq(tasks.sourceMessageId, messageId))
-        .limit(1);
-      if (raced) return null;
-      // Reserved only once the task will be inserted, so a lost race leaves no gap.
-      const nextNum = await reserveTaskNumbers(tx, msg.channelId);
-      const [inserted] = await tx
-        .insert(tasks)
-        .values({
-          channelId: msg.channelId,
-          taskNumber: nextNum,
-          // The message's first line is the title and the rest its
-          // description, as the New task dialog writes them.
-          ...taskTextFromMessage(msg.content),
-          status: "todo",
-          createdByType: convertedByType,
-          createdById: convertedById,
-          messageId: null,
-          sourceMessageId: messageId,
-          ownConversation: true,
-          lastActivityAt: TASK_ACTIVITY_NOW,
-        })
-        .returning();
-      await recordTaskEvent(tx, inserted.id, "created", convertedByType, convertedById, {
-        taskNumber: nextNum,
-        status: "todo",
-        convertedFromMessage: true,
-      });
-      // Its conversation is created lazily, by the first action that needs it.
-      return inserted;
-    }
-
-    // A concurrent convert of this message took the same channel advisory
-    // lock and has committed by now: settle the race before reserving a number
-    // (the conflict target below stays as the backstop).
-    const [linked] = await tx.select({ id: tasks.id }).from(tasks).where(eq(tasks.messageId, messageId)).limit(1);
-    if (linked) return null;
+    // per message so replayed sends converge (the conversation itself is
+    // created lazily).
+    const [raced] = await tx
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(eq(tasks.sourceMessageId, messageId))
+      .limit(1);
+    if (raced) return null;
+    // Reserved only once the task will be inserted, so a lost race leaves no gap.
     const nextNum = await reserveTaskNumbers(tx, msg.channelId);
-    const [row] = await tx
+    const [inserted] = await tx
       .insert(tasks)
       .values({
         channelId: msg.channelId,
         taskNumber: nextNum,
-        title: msg.content,
+        // The message's first line is the title and the rest its
+        // description, as the New task dialog writes them.
+        ...taskTextFromMessage(msg.content),
         status: "todo",
         createdByType: convertedByType,
         createdById: convertedById,
-        messageId,
+        messageId: null,
         sourceMessageId: messageId,
+        ownConversation: true,
         lastActivityAt: TASK_ACTIVITY_NOW,
       })
-      .onConflictDoNothing({ target: tasks.messageId })
       .returning();
-    if (!row) return null;
-    await recordTaskEvent(tx, row.id, "created", convertedByType, convertedById, {
+    await recordTaskEvent(tx, inserted.id, "created", convertedByType, convertedById, {
       taskNumber: nextNum,
       status: "todo",
       convertedFromMessage: true,
     });
-    return row;
+    // Its conversation is created lazily, by the first action that needs it.
+    return inserted;
   }, executor);
 
   if (!created) return "already converted";
@@ -4244,27 +4157,14 @@ async function writeCanonicalStatus(
     requesterType?: "user" | "agent";
     force?: boolean;
     serverId?: string;
-    initiatingServerId?: string | null;
     backlogReason?: string;
   },
 ): Promise<TaskRow | string | CanonicalStatusUnchanged> {
   const previousStatus = observed.status as TaskStatus;
   const force = opts.force === true;
-  // Task v2: in_review is retired; a task v2 task asked for it stores
-  // in_progress, through every rule below exactly as if in_progress had been
-  // asked for. The flag is read only when it can matter (in_review or backlog
-  // on a pre-v2 task: on that server it gets its conversation, so it is task v2).
-  const flagOn = (requestedStatus === "in_review" || requestedStatus === "backlog") && !isV2Task(observed)
-    ? await isTaskV2ConversationsEnabledForRequest({
-      initiatingServerId: opts.initiatingServerId ?? opts.serverId,
-      storageChannelId: observed.channelId,
-    })
-    : false;
-  // Backlog is task v2 only, for every writer, the admin force path included.
-  if (requestedStatus === "backlog" && !taskUsesOwnConversation(observed, flagOn)) {
-    throw new TaskStatusNotAvailableError(requestedStatus);
-  }
-  const newStatus: TaskStatus = taskV2StoredStatus(observed, flagOn, requestedStatus);
+  // Task v2: in_review is retired; asking for it stores in_progress, through
+  // every rule below exactly as if in_progress had been asked for.
+  const newStatus: TaskStatus = taskV2StoredStatus(requestedStatus);
   const inReviewRetired = newStatus !== requestedStatus;
 
   // This is a completion invariant, not a permission check. Every writer,
@@ -4557,6 +4457,9 @@ export async function recordTaskResourceReceipt(
 
   const owner = await resolveTaskById(input.taskId);
   if (!owner) return RECEIPT_TASK_NOT_FOUND;
+  // The receipt line below is a people-quiet task line (step 2c): the flag is
+  // read here, before the writer transaction (it is never read inside one).
+  const receiptLineQuietForPeople = await resolveSystemMessageQuietForPeople("task.lifecycle_thread", input.teardownOwnerServerId);
   return withTaskWriter<TaskResourceReceiptResult | TaskResourceReceiptRefusal>(owner.row, async (tx) => {
     const [observed] = await tx
       .select()
@@ -4609,7 +4512,7 @@ export async function recordTaskResourceReceipt(
         ?? conversation.localByServer.get(input.teardownOwnerServerId);
       const content = `🧾 Resource receipt recorded for #${observed.taskNumber} "${summarizeTaskTitle(observed.title)}": `
         + `${summarizeTaskTitle(normalized.object)} · teardown ${normalized.teardown_owner} · expires ${normalized.expiry}`;
-      const [line] = await tx.insert(messages).values({
+      const [line] = await insertMessageBody(tx, {
         // Messages live in the canonical conversation (joint: on storage).
         channelId: conversation.canonicalChannelId,
         senderType: "user",
@@ -4620,6 +4523,7 @@ export async function recordTaskResourceReceipt(
         causalActorType: input.actorType,
         causalActorId: input.actorId,
         systemSubtype: "task.lifecycle_thread",
+        quietForPeople: receiptLineQuietForPeople,
       }).returning();
       if (!line) throw new Error("Failed to persist the resource receipt line");
       followupMessageId = line.id;
@@ -4831,7 +4735,7 @@ export async function listAgentFollowedTaskConversations(
           ), 0)
           AND NOT (m.sender_type = 'agent' AND m.sender_id = ${agentId}::text)
           AND NOT COALESCE(m.message_type = 'system' AND m.causal_actor_type = 'agent' AND m.causal_actor_id = ${agentId}::text, FALSE)
-          AND (m.system_subtype IS NULL OR m.system_subtype NOT IN ('channel.self_unfollow_thread', 'task.deleted_summary'))
+          AND ${messageCountsAsUnreadActivitySql(sql`m`, "agent")}
       ) AS "unread"
     FROM thread_follows tf
     JOIN channels c ON c.id = tf.thread_channel_id

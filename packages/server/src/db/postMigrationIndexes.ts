@@ -711,6 +711,79 @@ export const POST_MIGRATION_INDEXES: readonly PostMigrationIndexSpec[] = [
     predicate: "((type = 'thread'::text) AND (deleted_at IS NULL))",
     createScript: "db:create-device-session-key-indexes",
   },
+  {
+    // A channel's upload reservations, for the online move's mover (migration attachment_reservation_intent_channel_indexes).
+    name: "idx_attachment_upload_reservations_channel",
+    table: "attachment_upload_reservations",
+    columns: ["channel_id"],
+    unique: false,
+    predicate: null,
+    createScript: "db:create-device-session-key-indexes",
+  },
+  {
+    // A channel's transfer intents, for the online move's mover (same migration).
+    name: "idx_attachment_transfer_intents_channel",
+    table: "attachment_transfer_intents",
+    columns: ["channel_id"],
+    unique: false,
+    predicate: null,
+    createScript: "db:create-device-session-key-indexes",
+  },
+  {
+    // A channel's notified mentions, for retiring outsiders' mentions when it goes private (migration message_mentions_channel_notified_index).
+    name: "idx_message_mentions_channel_notified",
+    table: "message_mentions",
+    columns: ["channel_id", "id"],
+    unique: false,
+    predicate: "(notified_at IS NOT NULL)",
+    createScript: "db:create-device-session-key-indexes",
+  },
+  {
+    // #140: at most one open upgrade request per machine row (migration computer_upgrade_requests_one_open).
+    name: "idx_computer_upgrade_requests_one_open",
+    table: "computer_upgrade_requests",
+    columns: ["machine_id"],
+    unique: true,
+    predicate: "(outcome IS NULL)",
+    createScript: "db:create-device-session-key-indexes",
+  },
+  {
+    // The same notified mentions with their target, so the retirement tests membership on the index alone (migration message_mentions_channel_notified_targets_index).
+    name: "idx_message_mentions_channel_notified_targets",
+    table: "message_mentions",
+    columns: ["channel_id", "target_type", "target_id", "id"],
+    unique: false,
+    predicate: "(notified_at IS NOT NULL)",
+    createScript: "db:create-device-session-key-indexes",
+  },
+  {
+    // The conversion freeze's candidates: a channel's open action cards (migration action_card_root_channel).
+    name: "idx_action_cards_prepared_root_channel",
+    table: "action_cards",
+    columns: ["root_channel_id"],
+    unique: false,
+    predicate: "(state = 'prepared'::text)",
+    createScript: "db:create-device-session-key-indexes",
+  },
+  {
+    // And the open action cards whose root is not known (migration action_card_root_channel).
+    name: "idx_action_cards_prepared_unknown_root",
+    table: "action_cards",
+    columns: ["id"],
+    unique: false,
+    predicate: "((state = 'prepared'::text) AND (root_channel_id IS NULL))",
+    createScript: "db:create-device-session-key-indexes",
+  },
+  {
+    // And card messages by the channel they name, channel:add_member's (migration action_card_root_channel).
+    name: "idx_messages_action_named_channel",
+    table: "messages",
+    columns: [],
+    unique: false,
+    predicate: "(((action_metadata -> 'action'::text) ->> 'channel'::text) IS NOT NULL)",
+    keys: "(((action_metadata -> 'action'::text) ->> 'channel'::text))",
+    createScript: "db:create-device-session-key-indexes",
+  },
 ];
 
 /** One index of a catalog table, as pg_index describes it. */

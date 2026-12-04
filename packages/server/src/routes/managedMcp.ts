@@ -1,5 +1,5 @@
 import { type ServerCapability, type ServerRole } from "@botiverse/raft-shared";
-import { setRequestTraceErrorCode } from "../middleware/requestObservability";
+import { setRequestTraceErrorCode, setRequestTraceManagedMcpFailure } from "../middleware/requestObservability";
 import { Router, type NextFunction, type Request, type Response, type Router as RouterType } from "express";
 import { MANAGED_MCP_OAUTH_RESULT_CHANNEL } from "@botiverse/raft-shared";
 import { and, eq, inArray, isNotNull } from "drizzle-orm";
@@ -24,7 +24,7 @@ import type { Server as SocketServer } from "socket.io";
 import { announceResolvedActionCards } from "../services/actionCardsService";
 import { ManagedMcpCredentialError } from "../services/managedMcpCredentialService";
 import { normalizeManagedMcpOAuthClient } from "../services/managedMcpOAuthClient";
-import { ManagedMcpGatewayError, managedMcpOAuthFailureDetail } from "../services/managedMcpGateway";
+import { ManagedMcpGatewayError, managedMcpFailureTraceAttrs, managedMcpOAuthFailureDetail } from "../services/managedMcpGateway";
 import {
   disconnectManagedMcpOAuthConnection,
   failManagedMcpOAuthAttempt,
@@ -50,12 +50,13 @@ import {
   mcpConnectionKind,
   signOutMcpConnection,
   listMcpAccounts,
+  listMcpAppAccountAgents,
   readSharedPins,
   setMcpConnectionAgents,
   setMembersCanConnect,
 } from "../services/managedMcpAccountsService";
 import { notifyPersonalGrants } from "../services/managedMcpAccountNotices";
-import { mcpPersonalAccountsEnabled, PERSONAL_ACCOUNT_REFUSAL_MESSAGES, personalSignInRefusal } from "../services/managedMcpPersonalAccounts";
+import { isOwnExistingPersonalConnection, mcpPersonalAccountsEnabled, PERSONAL_ACCOUNT_REFUSAL_MESSAGES, personalSignInRefusal } from "../services/managedMcpPersonalAccounts";
 import { MAX_AGENTS_PER_WRITE, requireAgentsVisibleTo } from "../services/managedMcpPersonalGrants";
 import { ManagedMcpServiceError } from "../services/managedMcpService";
 import { guardUuidPathParams } from "../lib/uuidPathParams";
@@ -409,6 +410,14 @@ function sendManagedMcpError(error: unknown, res: Response, next: NextFunction):
           ? 503
           : 400;
     setRequestTraceErrorCode(res, error.code);
+    if (error instanceof ManagedMcpGatewayError) {
+      setRequestTraceManagedMcpFailure(res, managedMcpFailureTraceAttrs(error));
+      // The provider's OAuth error code (a fixed list, `oauth_error` otherwise) for a refused
+      // automatic registration, so the client can name it. Added field; older clients ignore it.
+      const oauthError = error.code === "managed_mcp_oauth_registration_rejected" ? error.oauthStart?.oauthError : undefined;
+      res.status(status).json({ error: error.message, code: error.code, ...(oauthError ? { oauthError } : {}) });
+      return;
+    }
     res.status(status).json({ error: error.message, code: error.code });
     return;
   }
@@ -442,11 +451,19 @@ function sendFencedManagedMcpError(error: unknown, res: Response, next: NextFunc
   sendManagedMcpError(error, res, next);
 }
 
+/** Who may do what a capability allows on these routes, as a person reads it. */
+const CAPABILITY_REFUSALS: Partial<Record<ServerCapability, string>> = {
+  viewAgents: "Your role on this server can't see its Apps. Ask a server owner or admin to change your role.",
+  manageIntegrations: "Only a server owner or admin can change this server's Apps.",
+  manageExternalAuth: "Only a server owner or admin can manage this server's shared App accounts.",
+};
+const AGENT_APP_ACCOUNTS_FORBIDDEN = "Only this agent's creator or a server owner or admin can change which Apps it uses.";
+
 function requireCapability(capability: ServerCapability) {
   return async (req: Request, res: Response, next: NextFunction) => {
     try {
       if (!await actorHasServerCapabilityInServer(req.serverId!, "user", req.userId!, capability)) {
-        res.status(403).json({ error: `${capability} capability required`, code: "managed_mcp_forbidden" });
+        refuse(res, 403, { code: "managed_mcp_forbidden", error: CAPABILITY_REFUSALS[capability] ?? "Your role on this server doesn't allow this. Ask a server owner or admin." });
         return;
       }
       next();
@@ -498,7 +515,7 @@ function requireAgentCapabilityOrCreator(capability: ServerCapability) {
         .where(and(eq(agents.id, agentId), eq(agents.serverId, req.serverId!)));
       const callerRole = await getActorServerRoleInServer(req.serverId!, "user", req.userId!);
       if (!agent || !userCanActOnAgentResource(callerRole, req.userId!, agent, capability)) {
-        res.status(403).json({ error: `${capability} capability or agent creator authority required`, code: "managed_mcp_forbidden" });
+        refuse(res, 403, { code: "managed_mcp_forbidden", error: AGENT_APP_ACCOUNTS_FORBIDDEN });
         return;
       }
       next();
@@ -537,6 +554,7 @@ managedMcpRouter.get("/agents/:agentId", requireCapability("viewAgents"), async 
     // still answered 404 by the catalogue's own lookup).
     res.json(await listAgentManagedMcpCatalog(req.serverId!, agentId, {
       includeConnectionNames: viewerRole !== "observer",
+      viewer: { userId: req.userId!, role: viewerRole },
       ...(agent ? { agent } : {}),
     }));
   } catch (error) {
@@ -774,8 +792,15 @@ managedMcpRouter.post(
         : null;
       let agentIds: string[] | undefined;
       if (kind === "personal") {
-        const refusal = await personalSignInRefusal(getDb(), { serverId: req.serverId!, appId, userId: req.userId! });
+        // Signing in again one of the person's own personal Connections (one that was signed in
+        // before, not a pending new one): allowed while `mcp_personal_accounts` is off, so an owner
+        // can repair the account their Agents wait on. Choosing agents with it stays behind the flag.
+        const existing = connectionId !== undefined && await isOwnExistingPersonalConnection(getDb(), { serverId: req.serverId!, appId, connectionId, userId: req.userId! });
+        const refusal = await personalSignInRefusal(getDb(), { serverId: req.serverId!, appId, userId: req.userId!, existing });
         if (refusal) throw new ManagedMcpServiceError(PERSONAL_ACCOUNT_REFUSAL_MESSAGES[refusal], refusal);
+        if (existing && rawIntent?.agentIds !== undefined && !await mcpPersonalAccountsEnabled(req.serverId!)) {
+          throw new ManagedMcpServiceError(PERSONAL_ACCOUNT_REFUSAL_MESSAGES.managed_mcp_personal_accounts_off, "managed_mcp_personal_accounts_off");
+        }
         if (input.makeDefault === true) {
           throw new ManagedMcpServiceError("A member's own account can't be the App's default Connection.", "managed_mcp_connection_request_invalid");
         }
@@ -957,6 +982,21 @@ managedMcpRouter.get("/apps/:appId", requireCapability("viewAgents"), async (req
   }
 });
 
+/**
+ * Candidate Agents for one MCP App's account agent-picker (RFC 087 web G2, G3, G13):
+ * external-channel marker, explicit-off vs admin-layer enabled state, active personal grant owner
+ * (display name only for non-admins, Q21), and (for admins) shared pin (Q25). Behind
+ * `mcp_personal_accounts`; non-guest members only, and non-admins must either be allowed to connect
+ * a personal account or already own one on this App.
+ */
+managedMcpRouter.get("/apps/:appId/account-agents", requireCapability("viewAgents"), async (req, res, next) => {
+  try {
+    res.json(await listMcpAppAccountAgents(req.serverId!, pathParam(req.params.appId), req.userId!));
+  } catch (error) {
+    sendManagedMcpError(error, res, next);
+  }
+});
+
 managedMcpRouter.patch("/apps/:appId", requireCapability("manageIntegrations"), async (req, res, next) => {
   try {
     res.json(await updateMcpApp({
@@ -1032,9 +1072,31 @@ managedMcpRouter.put(
   },
 );
 
-managedMcpRouter.post("/apps/:appId/refresh", requireCapability("manageIntegrations"), probeLimiter, async (req, res, next) => {
+/**
+ * The details page's automatic check (`{ force: false }`) has its own, looser budget instead of the
+ * outbound one: it contacts the server at most once an hour per App for everyone (refreshMcpApp), and
+ * spending a manager's outbound budget on it would leave their next Refresh refused. This budget only
+ * bounds how many such requests (each a few reads, or a bounded wait) one person can make.
+ */
+const autoCheckLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => `${req.serverId ?? "none"}:${req.userId ?? "none"}`,
+  message: { error: "Too many MCP server checks; wait a minute", code: "managed_mcp_probe_rate_limited" },
+});
+
+function refreshLimiter(req: Request, res: Response, next: NextFunction) {
+  void (body(req).force === false ? autoCheckLimiter : probeLimiter)(req, res, next);
+}
+
+managedMcpRouter.post("/apps/:appId/refresh", requireCapability("manageIntegrations"), refreshLimiter, async (req, res, next) => {
   try {
-    res.json(await refreshMcpApp(req.serverId!, pathParam(req.params.appId), req.userId!));
+    // `{ force: false }`: the details page's automatic check, deduplicated per App (see refreshMcpApp).
+    // Anything else, the empty body included, is a manual check and always contacts the server.
+    const force = body(req).force !== false;
+    res.json(await refreshMcpApp(req.serverId!, pathParam(req.params.appId), req.userId!, { force }));
   } catch (error) {
     sendManagedMcpError(error, res, next);
   }
@@ -1054,7 +1116,7 @@ managedMcpRouter.post("/apps/:appId/logo", requireCapability("manageIntegrations
   try {
     const file = await runSingleLogoUpload(req);
     if (!file) {
-      res.status(400).json({ error: "No logo file provided" });
+      refuse(res, 400, { code: "invalid_request", error: "No logo file provided" });
       return;
     }
     res.json(await updateMcpAppLogo({ serverId: req.serverId!, userId: req.userId!, appId: pathParam(req.params.appId), fileBuffer: file.buffer }));
@@ -1236,6 +1298,35 @@ managedMcpRouter.put("/connections/:connectionId/agents/:agentId", requirePerson
 });
 
 /**
+ * Atomic single-agent take-back / unpin (RFC 087 W6 follow-up, #wg-apps-ux:#14): removes only this
+ * Agent from this Connection without touching any other Agent or `allAgents`
+ * (`setMcpConnectionAgents` `remove`). Idempotent when this Agent is not on this Connection.
+ * A member's own Connection: its owner only (including expired/non-ready Connections), while the
+ * Server flag is on. A shared one: `manageExternalAuth` (unpins back to the server default;
+ * `enabled` is untouched). A person's own session, under the membership fence.
+ * An Agent the caller can't find answers 404 (hideUnfindableAgentsByParam).
+ */
+managedMcpRouter.delete("/connections/:connectionId/agents/:agentId", requirePersonsOwnSession, accountWriteLimiter, async (req, res, next) => {
+  try {
+    const closedCards: string[] = [];
+    const written = await withActorMembershipFence(req.serverId!, req.userId!, (tx, lockedRole) => setMcpConnectionAgents(tx, {
+      serverId: req.serverId!,
+      connectionId: pathParam(req.params.connectionId),
+      actorUserId: req.userId!,
+      actorRole: lockedRole,
+      agentIds: [pathParam(req.params.agentId)],
+      mode: "remove",
+    }, closedCards));
+    await announceClosedConnectCards(req, closedCards, req.userId!);
+    const orchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator | undefined;
+    for (const agentId of written.changedAgentIds) await orchestrator?.applyAgentConfig(agentId, { fallbackRestartMode: "restart" });
+    res.json(written.result);
+  } catch (error) {
+    sendFencedManagedMcpError(error, res, next);
+  }
+});
+
+/**
  * Deletes a Connection (RFC 087 §6, §7.2): a member's own by its owner or an admin (revoke; the
  * owner is told), a shared one by those who manage integrations. A person's own session. Tokens go
  * first, then the row; its personal grants go with it and those Agents fall back to their shared account.
@@ -1368,11 +1459,11 @@ managedMcpRouter.put("/agents/:agentId/assignments/:mcpServerId", requirePersons
     res.json(view);
   } catch (error) {
     if (error instanceof ServerMembershipRevokedError) {
-      res.status(403).json({ error: error.message });
+      refuse(res, 403, { code: error.code, error: error.message });
       return;
     }
     if (error instanceof FencedAuthorizationDeniedError) {
-      res.status(403).json({ error: "manageExternalAuth capability or agent creator authority required", code: "managed_mcp_forbidden" });
+      refuse(res, 403, { code: "managed_mcp_forbidden", error: AGENT_APP_ACCOUNTS_FORBIDDEN });
       return;
     }
     sendManagedMcpError(error, res, next);
@@ -1428,11 +1519,11 @@ managedMcpRouter.put("/agents/:agentId/assignments", requirePersonsOwnSession, r
     res.json(catalog);
   } catch (error) {
     if (error instanceof ServerMembershipRevokedError) {
-      res.status(403).json({ error: error.message });
+      refuse(res, 403, { code: error.code, error: error.message });
       return;
     }
     if (error instanceof FencedAuthorizationDeniedError) {
-      res.status(403).json({ error: "manageExternalAuth capability or agent creator authority required", code: "managed_mcp_forbidden" });
+      refuse(res, 403, { code: "managed_mcp_forbidden", error: AGENT_APP_ACCOUNTS_FORBIDDEN });
       return;
     }
     sendManagedMcpError(error, res, next);

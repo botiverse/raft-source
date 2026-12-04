@@ -14,6 +14,7 @@
  *   writable on the plan, then `persistForwardBundle` re-checks source and
  *   destination authority in the writing transaction.
  */
+import { getLoungeAgentNames } from "./agentLoungeService";
 import { createHash, randomUUID } from "node:crypto";
 import type { Server as SocketServer } from "socket.io";
 import {
@@ -36,7 +37,7 @@ import { getActorServerRoleInServer } from "../lib/actorPermissions";
 import type { AgentOrchestrator } from "./agentOrchestrator";
 import { getTaskForConversationChannel } from "./taskConversationService";
 import { getServerHistoryWindowForRead, humanHistoryLimitedError, isBehindHistoryWindow } from "./historyWindow";
-import { channelBillingReadOnlyBody, isChannelReadOnlyByBillingFeature, isChannelReadOnlyByQuota } from "./planService";
+import { channelBillingReadOnlyBody, getChannelBillingReadOnly, isChannelReadOnlyByBillingFeature, isChannelReadOnlyByQuota } from "./planService";
 import { checkHumanPostAdmission, HUMAN_POST_REFUSALS } from "./humanPostAdmission";
 import { canView } from "./visibilityService";
 import {
@@ -147,14 +148,14 @@ function forwardRequestDigest(opts: {
     .digest("hex");
 }
 
-function hasActionMetadata(value: unknown): boolean {
+export function hasActionMetadata(value: unknown): boolean {
   if (value == null) return false;
   if (Array.isArray(value)) return value.length > 0;
   if (typeof value === "object") return Object.keys(value).length > 0;
   return true;
 }
 
-function isForwardedBundleActionMetadata(value: unknown): boolean {
+export function isForwardedBundleActionMetadata(value: unknown): boolean {
   return !!value
     && typeof value === "object"
     && !Array.isArray(value)
@@ -225,7 +226,7 @@ function sourceTargetSnapshot(channel: MessageChannel, displayType = channel.typ
   };
 }
 
-async function resolveForwardSourceVisibleChannel(opts: {
+export async function resolveForwardSourceVisibleChannel(opts: {
   serverId: ServerId;
   storageChannel: MessageChannel;
 }): Promise<MessageChannel | null> {
@@ -333,19 +334,30 @@ async function resolveForwardSourceContext(opts: {
   };
 }
 
-export async function buildForwardedBundleMetadata(opts: {
-  serverId: ServerId;
-  forwarderUserId: string;
-  /**
-   * RFC 077: an assistant forwarding for its owner (`forwarderUserId`). Each
-   * source is then read as the delegated actor: the owner's visibility minus
-   * the DMs the assistant may not read (assistantDmScope), so a source in a
-   * DM (or a thread or task conversation under one) is the same
-   * `source_not_found` as one the owner cannot see.
-   */
-  delegatedByAgentId?: string;
-  sourceMessageIds: string[];
-}) {
+export async function buildForwardedBundleMetadata(opts: (
+  | {
+      serverId: ServerId;
+      forwarderUserId: string;
+      /**
+       * RFC 077: an assistant forwarding for its owner (`forwarderUserId`). Each
+       * source is then read as the delegated actor: the owner's visibility minus
+       * the DMs the assistant may not read (assistantDmScope), so a source in a
+       * DM (or a thread or task conversation under one) is the same
+       * `source_not_found` as one the owner cannot see.
+       */
+      delegatedByAgentId?: string;
+      forwarderAgentId?: undefined;
+      sourceMessageIds: string[];
+    }
+  | {
+      serverId: ServerId;
+      /** #wg-ax:#47: an ordinary agent forwarding under its own identity (no delegation). */
+      forwarderAgentId: string;
+      forwarderUserId?: undefined;
+      delegatedByAgentId?: undefined;
+      sourceMessageIds: string[];
+    }
+)) {
   const sourceRows: Array<{
     message: NonNullable<Awaited<ReturnType<typeof messageService.getMessage>>>;
     channel: NonNullable<Awaited<ReturnType<typeof channelService.getChannel>>>;
@@ -376,11 +388,15 @@ export async function buildForwardedBundleMetadata(opts: {
       }
       // The forwarder must see the source conversation (canView; re-checked
       // under lock by persistForwardBundle's source authority). An assistant
-      // forwarding for its owner reads it as the delegated actor.
+      // forwarding for its owner reads it as the delegated actor; an ordinary
+      // agent reads it as itself.
+      const viewActor = opts.forwarderAgentId !== undefined
+        ? { type: "agent" as const, id: opts.forwarderAgentId, serverId: opts.serverId }
+        : opts.delegatedByAgentId
+          ? { type: "delegated" as const, id: opts.forwarderUserId, agentId: opts.delegatedByAgentId, serverId: opts.serverId }
+          : { type: "user" as const, id: opts.forwarderUserId, serverId: opts.serverId };
       const [canReadSource] = await canView(
-        opts.delegatedByAgentId
-          ? { type: "delegated", id: opts.forwarderUserId, agentId: opts.delegatedByAgentId, serverId: opts.serverId }
-          : { type: "user", id: opts.forwarderUserId, serverId: opts.serverId },
+        viewActor,
         [{ kind: "conversation", channelId: visibleChannel.id }],
       );
       if (!canReadSource) {
@@ -432,7 +448,9 @@ export async function buildForwardedBundleMetadata(opts: {
     throw new ForwardRequestError(400, "Forwarded bundles must come from a single source", "cross_source_bundle");
   }
 
-  const forwarder = await getSenderSnapshot("user", opts.forwarderUserId);
+  const forwarder = opts.forwarderAgentId !== undefined
+    ? await getSenderSnapshot("agent", opts.forwarderAgentId)
+    : await getSenderSnapshot("user", opts.forwarderUserId);
   const forwardedAt = new Date().toISOString();
   const orderedRows = [...contextualSourceRows].sort((a, b) => {
     const aParent = a.channel.forwardSourceContext.sourceParentMessageId === a.message.id;
@@ -584,7 +602,6 @@ export async function forwardBundleAsUser(input: {
   requestId?: string | null;
   randomId?: string | null;
   delegatedByAgentId?: string | null;
-  onPaywallHit?: (gate: "joint_channel_read_only") => void;
   onPhase?: (phase: "persist_broadcast") => void;
 }) {
   const { serverId, userId, targetChannelId, requestId } = input;
@@ -592,7 +609,6 @@ export async function forwardBundleAsUser(input: {
   const admission = await checkHumanPostAdmission(serverId, userId, targetChannelId);
   if (!admission.ok) {
     if (admission.refusal === "billing_read_only") {
-      if (admission.billing.reason === "joint_over_limit") input.onPaywallHit?.("joint_channel_read_only");
       throw new ForwardRequestError(403, channelBillingReadOnlyBody(admission.billing).error, "destination_unavailable", "destination_billing_read_only");
     }
     const refusal = HUMAN_POST_REFUSALS[admission.refusal];
@@ -661,6 +677,103 @@ export async function forwardBundleAsUser(input: {
   };
 }
 
+/**
+ * #wg-ax:#47: forward a bundle built by `buildForwardedBundleMetadata` into one
+ * destination under an ordinary agent's own identity (`senderType: "agent"`,
+ * no `delegatedByAgentId`). Reuses the exact transactional persistence and
+ * broadcast pipeline as `forwardBundleAsUser`.
+ */
+export async function forwardBundleAsAgent(input: {
+  io: SocketServer;
+  orchestrator: AgentOrchestrator;
+  serverId: ServerId;
+  agentId: string;
+  senderName: string;
+  targetChannelId: string;
+  /** The message text: the note, or "Forwarded N messages". */
+  content: string;
+  note: string;
+  mentions?: messageService.StructuredMentionInput[];
+  sourceMessageIds: string[];
+  bundleMetadata: ForwardedBundleMetadata;
+  requestId?: string | null;
+  randomId?: string | null;
+}) {
+  const { serverId, agentId, targetChannelId, requestId } = input;
+  const destination = await channelService.getChannel(targetChannelId);
+  if (!destination || destination.serverId !== serverId || destination.deletedAt) {
+    throw new ForwardRequestError(404, "Conversation not found", "destination_unavailable", "destination_not_found");
+  }
+  if (!(await channelService.canAgentPostToChannel(targetChannelId, agentId))) {
+    throw new ForwardRequestError(403, "You don't have permission to post in this destination", "destination_unavailable", "destination_forbidden");
+  }
+  const billingReadOnly = await getChannelBillingReadOnly(targetChannelId, serverId);
+  if (billingReadOnly) {
+    throw new ForwardRequestError(403, channelBillingReadOnlyBody(billingReadOnly).error, "destination_unavailable", "destination_billing_read_only");
+  }
+  if (await isChannelReadOnlyByQuota(targetChannelId, serverId)) {
+    throw new ForwardRequestError(403, "This channel is read-only on your current plan.", "destination_unavailable", "destination_quota_read_only");
+  }
+  const { storageChannelId: destinationStorageChannelId, parentChannelId: destinationParentChannelId } =
+    await resolveForwardDestinationStorage(serverId, destination);
+  await channelService.assertChannelNotArchived(targetChannelId);
+
+  const requestDigest = requestId
+    ? forwardRequestDigest({
+        serverId,
+        userId: `agent:${agentId}`,
+        sourceMessageIds: input.sourceMessageIds,
+        destinationChannelId: targetChannelId,
+        note: input.note,
+      })
+    : null;
+  const actionMetadata = {
+    ...input.bundleMetadata,
+    destinationTargetId: targetChannelId,
+    ...(requestDigest ? { _forwardRequestDigest: requestDigest } : {}),
+  };
+  const persisted = await persistForwardBundle({
+    destinationStorageChannelId,
+    destinationRequestChannelId: targetChannelId,
+    destinationParentChannelId,
+    senderType: "agent",
+    senderId: agentId,
+    content: input.content,
+    randomId: requestId
+      ? forwardRequestRandomId(requestId, targetChannelId)
+      : input.randomId ?? `forward-${randomUUID()}`,
+    sourceMessageIds: input.sourceMessageIds,
+    requestServerId: serverId,
+    metadata: actionMetadata as InternalForwardBundleMetadata,
+  });
+  // slack-bridge-ordinary-message-producer: agent_api.messages.forward_bundle
+  const enriched = await messageService.broadcastAndDeliver(input.io, input.orchestrator, {
+    channelId: targetChannelId,
+    senderType: "agent",
+    senderId: agentId,
+    senderName: input.senderName,
+    content: input.content,
+    mentions: input.mentions,
+    mentionContract: "v2",
+    // Only the sender's own note triggers @mentions; the generated fallback ("Forwarded N messages") mentions no one.
+    contentMentions: input.note.length > 0,
+    randomId: persisted.message.randomId ?? undefined,
+    actionMetadata: persisted.message.actionMetadata,
+    prePersisted: persisted,
+  });
+  return {
+    message: enriched,
+    replayed: persisted.replayed,
+    messageId: persisted.message.id,
+    messageSeq: persisted.message.seq,
+    createdAt: persisted.message.createdAt,
+    pendingMentionActions: messageService.getSenderPendingMentionActions(enriched),
+    unresolvedMentionHandles: messageService.getSenderUnresolvedMentionHandles(enriched),
+    deliveredToAgents: messageService.getSenderDeliveredAgentNames(enriched),
+    notStartedAgents: messageService.getSenderNotStartedAgents(enriched),
+  };
+}
+
 const MAX_FORWARD_SEARCH_LIMIT = 20;
 
 /** One place a person can forward to, as the web's forward composer lists it. */
@@ -714,7 +827,7 @@ export async function admitForwardConversationTargets(opts: {
     candidates.map((candidate) => ({ kind: "conversation" as const, channelId: candidate.channelId })),
   );
   let dmChannels = opts.dmChannels;
-  const admitted: ForwardConversationTarget[] = [];
+  const admitted: Array<Parameters<typeof formatForwardConversationTarget>> = [];
   for (const [index, candidate] of candidates.entries()) {
     if (admitted.length >= limit) break;
     if (!visible[index]) continue;
@@ -738,13 +851,15 @@ export async function admitForwardConversationTargets(opts: {
       if (!dm) continue;
       dmPeerName = dm.peerName || dm.peerDisplayName || dm.name;
     }
-    admitted.push(formatForwardConversationTarget(
+    admitted.push([
       candidate,
       { id: parent.id, name: parent.name, type: parentType },
       dmPeerName,
-    ));
+    ]);
   }
-  return admitted;
+  // Agent Lounges are named by their agent (`lounge:@agent`): one query for every admitted row.
+  const loungeAgentNames = await getLoungeAgentNames(admitted.flatMap(([, parent]) => parent.type === "channel" ? [parent.id] : []));
+  return admitted.map(([candidate, parent, dmPeerName]) => formatForwardConversationTarget(candidate, parent, dmPeerName, loungeAgentNames.get(parent.id) ?? null));
 }
 
 /**

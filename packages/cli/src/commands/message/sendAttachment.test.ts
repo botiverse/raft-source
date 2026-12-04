@@ -93,7 +93,7 @@ test("a runtime that does not report compaction gets the cards and latest messag
   assert.match(read.path, /consume=false/);
   assert.match(read.path, /before=m-9/);
   assert.match(read.path, /limit=3/);
-  assert.match(run.out(), /Message sent to #ops\. Message ID: m-9.*\n\nNot part of your message: the latest in #ops before it \(shown after every send because this runtime does not report context compaction\):\nChannel #ops \(public\): Release coordination\.\nEquivalent: raft channel info "#ops"\n  ├ Latest 2 ─+\n  │ @richard 09:00  deploy at 5\?\n  │ @scout 09:02  canary is green\n  └ ─{40}\n$/s);
+  assert.match(run.out(), /Message sent to #ops\. Message ID: m-9.*\n\nNot part of your message: the latest in #ops before it \(shown after every send because this runtime does not report context compaction\):\nChannel #ops \(public\): Release coordination\.\nEquivalent: raft channel info "#ops"\n  ├ Latest 2 ─+\n  │ @richard 10-15 09:00Z  deploy at 5\?\n  │ @scout 10-15 09:02Z  canary is green\n  └ ─{40}\n$/s);
   // Counted for the daemon's turn report: the attachment as printed, from its leading blank line.
   const attached = run.out().slice(run.out().indexOf("\nNot part of your message"));
   assert.deepEqual(readPassiveRenderCountsForTest(AGENT), [

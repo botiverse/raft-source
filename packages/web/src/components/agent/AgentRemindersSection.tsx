@@ -146,7 +146,6 @@ export default function AgentRemindersSection({
             className="flex h-full flex-col items-center justify-center bg-layer-canvas"
             icon={<AlarmClock size={36} />}
             title={formatMessage({ id: "emptyState.noRemindersTitle" })}
-            description={formatMessage({ id: "emptyState.noRemindersDesc" })}
           />
         ) : (
           <div className="text-callout text-foreground-hint">{formatMessage({ id: "agent.reminders.noPending" })}</div>

@@ -300,10 +300,15 @@ test("public search service access: the in-flight cap holds a slot until the res
   assert.equal((await send(access)).res.statusCode, 429, "…so the cap is still exactly one");
 
   // Two replicas, one shared store: the third request in the minute is refused whichever gate takes it.
+  // Pin `now` (matching publicSearchServiceBucket.realRedis.test.ts) because the bucket is keyed by
+  // wall-clock minute; on the real clock the 3 sequential 30ms sends can straddle a minute rollover
+  // and split across two windows (staging run 46111133611).
+  const fixedMidMinute = new Date("2026-01-01T00:00:30.000Z");
   const shared = createMemoryPublicSearchBucketStore();
   const gate = () => createPublicSearchAccess({
     anonymousLimiter: passThrough, verifyLimiter: passThrough, keySource: keysNow, bucketStore: shared,
     limits: readPublicSearchServiceLimits({ RAFT_LANDING_SERVICE_RATE_PER_MINUTE: "2" }),
+    now: () => fixedMidMinute,
   });
   const [replicaA, replicaB] = [gate(), gate()];
   const outcomes: number[] = [];

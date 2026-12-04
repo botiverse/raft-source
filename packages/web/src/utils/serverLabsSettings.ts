@@ -1,4 +1,4 @@
-import { isAdminOrOwner, isOwnerRole } from "@botiverse/raft-shared";
+import { DESKTOP_SERVER_VIEWS_LAB_KEY, isAdminOrOwner, isOwnerRole } from "@botiverse/raft-shared";
 import type { ServerRole } from "@botiverse/raft-shared";
 import type { MessageId } from "../i18n/messages/en";
 
@@ -52,7 +52,14 @@ export interface ServerLabSettingsAuthority {
 
 export type ServerLabsMessageId = Extract<MessageId, `settings.labs.${string}`>;
 
-const SERVER_LAB_DESCRIPTION_MESSAGE_IDS: Partial<Record<string, ServerLabsMessageId>> = {};
+// A lab's name and description come from its catalog row (lab_definitions, made
+// in FFA) in English; a lab listed here shows the translated words instead.
+const SERVER_LAB_NAME_MESSAGE_IDS: Partial<Record<string, ServerLabsMessageId>> = {
+  [DESKTOP_SERVER_VIEWS_LAB_KEY]: "settings.labs.desktopServerViews.name",
+};
+const SERVER_LAB_DESCRIPTION_MESSAGE_IDS: Partial<Record<string, ServerLabsMessageId>> = {
+  [DESKTOP_SERVER_VIEWS_LAB_KEY]: "settings.labs.desktopServerViews.description",
+};
 // Retired experiments whose flag record still exists (older mobile apps read
 // attachment_comments_v0): never show them as Labs entries.
 const RETIRED_SERVER_LAB_KEYS = new Set(["attachment_comments_v0"]);
@@ -78,6 +85,10 @@ export function getServerLabStateMessageId(state: ServerLabLifecycleState): Serv
     case "retired":
       return "settings.labs.stateRetired";
   }
+}
+
+export function getServerLabNameMessageId(labKey: string): ServerLabsMessageId | undefined {
+  return SERVER_LAB_NAME_MESSAGE_IDS[labKey];
 }
 
 export function getServerLabDescriptionMessageId(labKey: string): ServerLabsMessageId | undefined {

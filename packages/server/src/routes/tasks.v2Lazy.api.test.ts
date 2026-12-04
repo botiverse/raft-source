@@ -1,8 +1,7 @@
 import { fixturePasswordHash } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 /**
- * Task v2 (spec §4–§7), the pieces that depend on the server flag:
+ * Task v2 (spec §4–§7):
  *  - a task created before task v2 gets its own conversation lazily, the first
  *    time a task event line must be written or someone opens it to write
  *    (`POST /api/tasks/:id/conversation`); its old host thread is untouched;
@@ -15,7 +14,6 @@ import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Fl
  *    2026-10-21): creating a task creates only the task; the first action that
  *    needs the conversation creates it, and its creator (`authored`) and
  *    assignee (`assigned`) follow it from then on.
- * Flag off, every one of these keeps its pre-v2 behavior.
  */
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -33,6 +31,7 @@ import { createMessage } from "../services/messageService";
 import { createServer } from "../services/serverService";
 import { ensureTaskConversation } from "../services/taskConversationService";
 import * as taskService from "../services/taskService";
+import { seedPreV2Tasks } from "../test/integration/preV2Task";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -87,11 +86,10 @@ async function login(baseUrl: string, email: string) {
 }
 
 /**
- * Owner + member + agent in one channel and ONE PRE-V2 TASK (created while the
- * flag is off: its conversation parent is a visible host chat message).
- * `taskV2` turns the flag on afterwards.
+ * Owner + member + agent in one channel and ONE PRE-V2 TASK (its conversation
+ * parent is a visible host chat message; it has no conversation yet).
  */
-async function setup(slug: string, opts: { taskV2?: boolean } = {}) {
+async function setup(slug: string) {
   const db = getDb();
   const owner = await seedUser(`${slug}-o`);
   const member = await seedUser(`${slug}-m`);
@@ -102,10 +100,9 @@ async function setup(slug: string, opts: { taskV2?: boolean } = {}) {
   await addHuman(channel.id, member.id);
   const agent = await createAgent(server.id, `${slug}-bot-${randomUUID().slice(0, 4)}`, { runtime: "claude" });
   await addAgent(channel.id, agent.id);
-  const { tasks: [task], hostMessages: [host] } = await taskService.createTasks(
+  const { tasks: [task], hostMessages: [host] } = await seedPreV2Tasks(
     channel.id, "user", owner.id, [{ title: `${slug} old task` }],
   );
-  if (opts.taskV2) await enableTaskV2ConversationsForServer(server.id);
   const { apiKey } = await mintAgentCredential({
     agentId: agent.id,
     scopes: ["send", "read", "tasks", "channels"],
@@ -160,8 +157,8 @@ async function channelSystemLines(channelId: string, subtype: string) {
 
 // ── Lazy conversation for pre-v2 tasks ──
 
-for (const taskV2 of [true, false]) test(`pre-v2 task, web assign: the event line goes to ${taskV2 ? "a new conversation (old host thread untouched)" : "the host message thread, as before"}`, async ({ app }) => {
-  const { owner, member, server, task, host } = await setup(`assign-${taskV2 ? "on" : "off"}`, { taskV2 });
+test("pre-v2 task, web assign: the event line goes to a new conversation (old host thread untouched)", async ({ app }) => {
+  const { owner, member, server, task, host } = await setup("assign-on");
   installRecordingOrchestrator(app.app);
   const ownerToken = await login(app.baseUrl, owner.email);
   const res = await fetch(`${app.baseUrl}/api/tasks/${task.id}/assignee`, {
@@ -171,21 +168,6 @@ for (const taskV2 of [true, false]) test(`pre-v2 task, web assign: the event lin
   });
   assert.equal(res.status, 200, await res.clone().text());
   const responded = (await res.json() as { task: { messageId: string; conversationAnchored: boolean } }).task;
-
-  if (!taskV2) {
-    // Flag off: exactly the pre-v2 (staging) line in the host thread — the
-    // assignee's display name, no mention, no follow.
-    assert.deepEqual([responded.messageId, responded.conversationAnchored], [host.id, false]);
-    const [notice] = await waitFor("host-thread notice", async () => {
-      const rows = await threadMessages(host.id);
-      return rows.length > 0 ? rows : null;
-    });
-    assert.match(notice!.content, new RegExp(`to ${member.displayName}$`));
-    assert.deepEqual(await getDb().select().from(messageMentions).where(eq(messageMentions.messageId, notice!.id)), []);
-    assert.equal((await taskRow(task.id)).conversationChannelId, null, "flag off never creates a conversation");
-    return;
-  }
-
   const conversationId = await waitFor("lazy conversation", async () => (await taskRow(task.id)).conversationChannelId);
   assert.deepEqual([responded.messageId, responded.conversationAnchored, (responded as { conversationChannelId?: string }).conversationChannelId], [host.id, true, conversationId], "the response already names the new conversation");
   const [conversation] = await getDb().select().from(channels).where(eq(channels.id, conversationId!));
@@ -206,8 +188,8 @@ for (const taskV2 of [true, false]) test(`pre-v2 task, web assign: the event lin
   assert.equal(await threadOf(host.id), null, "the old host message thread is never written");
 });
 
-test("pre-v2 task on a v2 server: claim by number and status updates go to its new conversation", async ({ app }) => {
-  const { channel, task, host, apiKey } = await setup("claim-on", { taskV2: true });
+test("pre-v2 task: claim by number and status updates go to its new conversation", async ({ app }) => {
+  const { channel, task, host, apiKey } = await setup("claim-on");
   installRecordingOrchestrator(app.app);
 
   const claim = await agentPost(app.baseUrl, apiKey, "tasks/claim", { channel: `#${channel.name}`, task_numbers: [task.taskNumber] });
@@ -227,14 +209,11 @@ test("pre-v2 task on a v2 server: claim by number and status updates go to its n
   assert.equal(await threadOf(host.id), null);
 });
 
-test("task list: a pre-v2 task without its conversation is conversationPending on v2 servers only", async ({ app }) => {
-  const on = await setup("list-on", { taskV2: true });
-  const off = await setup("list-off");
+test("task list: a pre-v2 task without its conversation is conversationPending", async ({ app }) => {
+  const on = await setup("list-on");
   const listOn = await agentGet(app.baseUrl, on.apiKey, `tasks?channel=${encodeURIComponent(`#${on.channel.name}`)}`);
   assert.equal(listOn.status, 200, JSON.stringify(listOn.body));
   assert.equal(listOn.body.tasks[0].conversationPending, true);
-  const listOff = await agentGet(app.baseUrl, off.apiKey, `tasks?channel=${encodeURIComponent(`#${off.channel.name}`)}`);
-  assert.equal("conversationPending" in listOff.body.tasks[0], false, "flag off: pre-v2 shape");
 
   await ensureTaskConversation(on.task.id);
   const after = await agentGet(app.baseUrl, on.apiKey, `tasks?channel=${encodeURIComponent(`#${on.channel.name}`)}`);
@@ -242,8 +221,8 @@ test("task list: a pre-v2 task without its conversation is conversationPending o
   assert.equal("conversationPending" in after.body.tasks[0], false);
 });
 
-test("POST /api/tasks/:id/conversation: creates the task conversation once (v2); flag off answers task_v2_not_enabled", async ({ app }) => {
-  const on = await setup("conv-on", { taskV2: true });
+test("POST /api/tasks/:id/conversation: creates the task conversation once", async ({ app }) => {
+  const on = await setup("conv-on");
   const memberToken = await login(app.baseUrl, on.member.email);
   const open = () => fetch(`${app.baseUrl}/api/tasks/${on.task.id}/conversation`, {
     method: "POST",
@@ -258,16 +237,6 @@ test("POST /api/tasks/:id/conversation: creates the task conversation once (v2);
   const second = await (await open()).json() as typeof body;
   assert.deepEqual(second, { ...body, created: false }, "idempotent");
   assert.equal(await threadOf(on.host.id), null, "the host thread is not created");
-
-  const off = await setup("conv-off");
-  const ownerToken = await login(app.baseUrl, off.owner.email);
-  const offRes = await fetch(`${app.baseUrl}/api/tasks/${off.task.id}/conversation`, {
-    method: "POST",
-    headers: humanHeaders(ownerToken, off.server.id),
-  });
-  assert.equal(offRes.status, 409);
-  assert.equal((await offRes.json() as { code: string }).code, "task_v2_not_enabled", "flag off: the discussion is the host message thread");
-  assert.equal((await taskRow(off.task.id)).conversationChannelId, null);
 
   // Someone outside the channel cannot open it.
   const outsider = await seedUser("conv-outsider");
@@ -285,8 +254,8 @@ test("POST /api/tasks/:id/conversation: creates the task conversation once (v2);
 
 // ── convert / claim --message-id refusals ──
 
-test("v2 server: agent convert is refused with task_v2_use_create and the create command; nothing is written", async ({ app }) => {
-  const { owner, agent, channel, apiKey } = await setup("convert-on", { taskV2: true });
+test("agent convert is refused with task_v2_use_create and the create command; nothing is written", async ({ app }) => {
+  const { owner, agent, channel, apiKey } = await setup("convert-on");
   installRecordingOrchestrator(app.app);
   const message = await createMessage(channel.id, "user", owner.id, "ship the \"pricing\" page");
   const res = await agentPost(app.baseUrl, apiKey, "tasks/convert", { channel: `#${channel.name}`, message_id: message.id.slice(0, 8) });
@@ -299,17 +268,8 @@ test("v2 server: agent convert is refused with task_v2_use_create and the create
   assert.equal((await getDb().select().from(tasks).where(eq(tasks.channelId, channel.id))).length, 1, "only the seeded task");
 });
 
-test("pre-v2 server: agent convert still converts", async ({ app }) => {
-  const { owner, channel, apiKey } = await setup("convert-off");
-  installRecordingOrchestrator(app.app);
-  const message = await createMessage(channel.id, "user", owner.id, "convert me");
-  const res = await agentPost(app.baseUrl, apiKey, "tasks/convert", { channel: `#${channel.name}`, message_id: message.id });
-  assert.equal(res.status, 200, JSON.stringify(res.body));
-  assert.equal(res.body.task.messageId, message.id);
-});
-
-test("v2 server: a claim mixing --number and --message-id claims nothing", async ({ app }) => {
-  const { owner, channel, task, apiKey } = await setup("claim-mixed", { taskV2: true });
+test("a claim mixing --number and --message-id claims nothing", async ({ app }) => {
+  const { owner, channel, task, apiKey } = await setup("claim-mixed");
   installRecordingOrchestrator(app.app);
   const message = await createMessage(channel.id, "user", owner.id, "something");
   const res = await agentPost(app.baseUrl, apiKey, "tasks/claim", {
@@ -321,8 +281,8 @@ test("v2 server: a claim mixing --number and --message-id claims nothing", async
   assert.equal((await taskRow(task.id)).claimedById, null);
 });
 
-for (const taskV2 of [true, false]) test(`legacy daemon claim --message-id: ${taskV2 ? "refused with the same hint" : "converts + claims as before"}`, async ({ app }) => {
-  const { owner, agent, server, channel, task, host } = await setup(`legacy-${taskV2 ? "on" : "off"}`, { taskV2 });
+test("legacy daemon claim --message-id: refused with the same hint", async ({ app }) => {
+  const { owner, agent, server, channel, task, host } = await setup("legacy-on");
   installRecordingOrchestrator(app.app);
   const { machine, apiKey } = await registerMachine(server.id, owner.id, `lazy-machine-${randomUUID().slice(0, 4)}`);
   await placeAgentOnMachine(agent.id, machine.id);
@@ -332,20 +292,14 @@ for (const taskV2 of [true, false]) test(`legacy daemon claim --message-id: ${ta
     body: JSON.stringify({ channel: `#${channel.name}`, message_ids: [host.id.slice(0, 8)] }),
   });
   const body = await res.json() as any;
-  if (taskV2) {
-    assert.equal(res.status, 409, JSON.stringify(body));
-    assert.equal(body.code, "task_v2_use_create");
-    assert.ok(body.error.includes(`raft task claim --target "#${channel.name}" --number ${task.taskNumber}`), body.error);
-    assert.equal((await taskRow(task.id)).claimedById, null);
-  } else {
-    assert.equal(res.status, 200, JSON.stringify(body));
-    assert.equal(body.results[0].success, true);
-    assert.equal((await taskRow(task.id)).claimedById, agent.id);
-  }
+  assert.equal(res.status, 409, JSON.stringify(body));
+  assert.equal(body.code, "task_v2_use_create");
+  assert.ok(body.error.includes(`raft task claim --target "#${channel.name}" --number ${task.taskNumber}`), body.error);
+  assert.equal((await taskRow(task.id)).claimedById, null);
 });
 
-for (const taskV2 of [true, false]) test(`web convert-message: ${taskV2 ? "refused with task_v2_use_create" : "converts as before"}`, async ({ app }) => {
-  const { owner, server, channel } = await setup(`webconv-${taskV2 ? "on" : "off"}`, { taskV2 });
+test("web convert-message: refused with task_v2_use_create", async ({ app }) => {
+  const { owner, server, channel } = await setup("webconv-on");
   installRecordingOrchestrator(app.app);
   const message = await createMessage(channel.id, "user", owner.id, "from the menu");
   const ownerToken = await login(app.baseUrl, owner.email);
@@ -355,26 +309,18 @@ for (const taskV2 of [true, false]) test(`web convert-message: ${taskV2 ? "refus
     body: JSON.stringify({ messageId: message.id }),
   });
   const body = await res.json() as any;
-  if (taskV2) {
-    assert.equal(res.status, 409, JSON.stringify(body));
-    assert.equal(body.code, "task_v2_use_create");
-    assert.equal((await getDb().select().from(tasks).where(eq(tasks.sourceMessageId, message.id))).length, 0);
-  } else {
-    assert.equal(res.status, 200, JSON.stringify(body));
-    assert.equal(body.task.messageId, message.id);
-  }
+  assert.equal(res.status, 409, JSON.stringify(body));
+  assert.equal(body.code, "task_v2_use_create");
+  assert.equal((await getDb().select().from(tasks).where(eq(tasks.sourceMessageId, message.id))).length, 0);
 });
 
 // ── creation posts nothing in the channel (v2) ──
 
-for (const taskV2 of [true, false]) test(`creation channel notices: ${taskV2 ? "none on a v2 server; the assignee is told in the task conversation" : "created summary + assignment receipt as before"}`, async ({ app }) => {
-  const { owner, member, agent, server, channel, apiKey } = await setup(`create-${taskV2 ? "on" : "off"}`, { taskV2 });
+test("creation channel notices: none; the assignee is told in the task conversation", async ({ app }) => {
+  const { owner, member, agent, server, channel, apiKey } = await setup("create-on");
   installRecordingOrchestrator(app.app);
-  // Task v2: an agent's task always has a source (its own message here);
-  // flag off a source is refused, so none.
-  const agentSource = async (content: string) => (taskV2
-    ? { source_message_id: (await createMessage(channel.id, "agent", agent.id, content)).id }
-    : {});
+  // Task v2: an agent's task always has a source (its own message here).
+  const agentSource = async (content: string) => ({ source_message_id: (await createMessage(channel.id, "agent", agent.id, content)).id });
   const ownerToken = await login(app.baseUrl, owner.email);
 
   const web = await fetch(`${app.baseUrl}/api/tasks/channel/${channel.id}`, {
@@ -393,12 +339,6 @@ for (const taskV2 of [true, false]) test(`creation channel notices: ${taskV2 ? "
 
   const summaries = await channelSystemLines(channel.id, "task.created_summary");
   const receipts = await channelSystemLines(channel.id, "task.assignment_receipt");
-  if (!taskV2) {
-    await waitFor("created summaries", async () => (await channelSystemLines(channel.id, "task.created_summary")).length === 2);
-    assert.equal(receipts.length, 1);
-    assert.ok(assigned.body.assignmentReceipt);
-    return;
-  }
   assert.deepEqual(summaries, [], "creating a task posts no created summary in the channel");
   assert.deepEqual(receipts, [], "no channel assignment receipt either");
   assert.equal(assigned.body.assignmentReceipt, undefined);
@@ -442,7 +382,7 @@ async function followOf(conversationId: string, followerType: "user" | "agent", 
 }
 
 test("task v2 task: no conversation after creation; view reports its creator as following, read is an empty page", async ({ app }) => {
-  const { owner, agent, server, channel, apiKey } = await setup("v2-none", { taskV2: true });
+  const { owner, agent, server, channel, apiKey } = await setup("v2-none");
   installRecordingOrchestrator(app.app);
   const board = `#${channel.name}`;
   const source = await createMessage(channel.id, "agent", agent.id, "lazy one");
@@ -505,13 +445,13 @@ test("task v2 task: no conversation after creation; view reports its creator as 
 });
 
 test("task v2 task: the first agent reply creates the conversation — creator authored, assignee assigned, replier replied", async ({ app }) => {
-  const { owner, member, agent, channel, apiKey } = await setup("v2-first-reply", { taskV2: true });
+  const { owner, member, agent, channel, apiKey } = await setup("v2-first-reply");
   installRecordingOrchestrator(app.app);
   // Assigned creation through the service: no announcement line, so nothing
   // has needed the conversation yet.
   const created = await taskService.createTasksWithAssignmentReceipt(
     channel.id, "user", owner.id, [{ title: "assigned, quiet" }],
-    { type: "user", id: member.id }, { assigneeName: member.name },
+    { type: "user", id: member.id },
   );
   const task = created.tasks[0]!;
   assert.equal((await taskRow(task.id)).conversationChannelId, null);
@@ -529,7 +469,7 @@ test("task v2 task: the first agent reply creates the conversation — creator a
 });
 
 test("task v2 task: its creator's unfollow creates the conversation and leaves it (with the line); a non-follower's unfollow creates nothing", async ({ app }) => {
-  const { owner, agent, channel, apiKey } = await setup("v2-unfollow", { taskV2: true });
+  const { owner, agent, channel, apiKey } = await setup("v2-unfollow");
   installRecordingOrchestrator(app.app);
   const board = `#${channel.name}`;
   const source = await createMessage(channel.id, "agent", agent.id, "mine, then not");

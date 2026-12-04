@@ -1,5 +1,5 @@
 // Task v2: the agent-facing address of a task, `#channel:#7` (a task in a DM:
-// `dm:@peer:#7`). A task with its own conversation is replied to, read,
+// `dm:@peer:#7`, in an Agent Lounge: `lounge:@agent:#7`). A task with its own conversation is replied to, read,
 // viewed and followed through `raft task reply|read|view|follow|unfollow
 // <ref>`; it is never a `raft message send/read` target.
 //
@@ -8,7 +8,7 @@
 // the separator lives in one place.
 
 import { formatHint, RAFT_HINTS } from "../agentOps/hint";
-import { formatRaftChannelTaskRef, formatRaftDmTaskRef, parseRaftRefTarget } from "../raftRefs";
+import { formatRaftChannelTaskRef, formatRaftDmTaskRef, formatRaftLoungeTaskRef, parseRaftRefTarget } from "../raftRefs";
 
 /** Same as raftCliGuide MESSAGE_HEREDOC_DELIMITER (kept local so this module stays bundle-light). */
 const TASK_REPLY_HEREDOC_DELIMITER = "RAFTMSG";
@@ -22,17 +22,20 @@ function canonicalConversationTarget(target: string): string {
 
 /**
  * The task ref of task `taskNumber` on the board of conversation `target`
- * (`#channel`, `dm:@peer`, legacy `dm:user:peer`): `#channel:#7`,
- * `dm:@peer:#7`. Null when `target` names neither a channel nor a DM.
+ * (`#channel`, `dm:@peer`, legacy `dm:user:peer`, `lounge:@agent`):
+ * `#channel:#7`, `dm:@peer:#7`, `lounge:@agent:#7`. Null when `target` names
+ * no channel, DM or lounge.
  */
 export function formatAgentTaskRef(target: string, taskNumber: number): string | null {
   const canonical = canonicalConversationTarget(target);
   const parsed = parseRaftRefTarget(canonical);
   if (parsed?.kind === "channel") return formatRaftChannelTaskRef(parsed.channelName, taskNumber);
   if (parsed?.kind === "dm") return formatRaftDmTaskRef(parsed.peerName, taskNumber);
+  if (parsed?.kind === "lounge") return formatRaftLoungeTaskRef(parsed.agentName, taskNumber);
   // A name outside the ref grammar still gets a ref in the same shape.
   if (/^#[^\s:]+$/u.test(canonical)) return formatRaftChannelTaskRef(canonical.slice(1), taskNumber);
   if (/^dm:@[^\s:]+$/iu.test(canonical)) return formatRaftDmTaskRef(canonical.slice(4), taskNumber);
+  if (/^lounge:@[^\s:]+$/iu.test(canonical)) return formatRaftLoungeTaskRef(canonical.slice("lounge:@".length), taskNumber);
   return null;
 }
 
@@ -50,15 +53,15 @@ export function formatAgentTaskRefTail(taskNumber: number): string {
 }
 
 export interface ParsedAgentTaskRef {
-  /** The canonical ref, `#channel:#7` / `dm:@peer:#7`. */
+  /** The canonical ref, `#channel:#7` / `dm:@peer:#7` / `lounge:@agent:#7`. */
   ref: string;
-  /** The board's conversation target, `#channel` / `dm:@peer`. */
+  /** The board's conversation target, `#channel` / `dm:@peer` / `lounge:@agent`. */
   target: string;
   taskNumber: number;
 }
 
 /**
- * Parse `#channel:#7` / `dm:@peer:#7`. The legacy `task #7` (no conversation)
+ * Parse `#channel:#7` / `dm:@peer:#7` / `lounge:@agent:#7`. The legacy `task #7` (no conversation)
  * is not an address and returns null.
  */
 export function parseAgentTaskRef(raw: string): ParsedAgentTaskRef | null {
@@ -69,6 +72,9 @@ export function parseAgentTaskRef(raw: string): ParsedAgentTaskRef | null {
   }
   if (parsed.peerName !== undefined) {
     return { ref: formatRaftDmTaskRef(parsed.peerName, parsed.taskNumber), target: `dm:@${parsed.peerName}`, taskNumber: parsed.taskNumber };
+  }
+  if (parsed.loungeAgentName !== undefined) {
+    return { ref: formatRaftLoungeTaskRef(parsed.loungeAgentName, parsed.taskNumber), target: `lounge:@${parsed.loungeAgentName}`, taskNumber: parsed.taskNumber };
   }
   return null;
 }

@@ -191,7 +191,9 @@ export async function readTaskConversationIndexStatus(
         i.indisunique AS "isUnique",
         i.indisvalid AS "isValid",
         i.indisready AS "isReady",
-        array_agg(a.attname ORDER BY key.ordinality) AS "columns",
+        -- Plain key columns only; an expression key (attnum 0) has no attribute.
+        -- The LEFT JOIN keeps an index whose keys are all expressions.
+        COALESCE(array_agg(a.attname ORDER BY key.ordinality) FILTER (WHERE a.attname IS NOT NULL), '{}') AS "columns",
         pg_get_expr(i.indpred, i.indrelid) AS "predicate"
       FROM pg_class idx
       JOIN pg_namespace ns ON ns.oid = idx.relnamespace
@@ -199,7 +201,7 @@ export async function readTaskConversationIndexStatus(
       JOIN pg_class tbl ON tbl.oid = i.indrelid
       JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS key(attnum, ordinality)
         ON true
-      JOIN pg_attribute a ON a.attrelid = tbl.oid AND a.attnum = key.attnum
+      LEFT JOIN pg_attribute a ON a.attrelid = tbl.oid AND a.attnum = key.attnum
       WHERE ns.nspname = 'public'
         AND tbl.relname = $2
         AND idx.relname = $1

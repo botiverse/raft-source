@@ -60,7 +60,7 @@ export function readinessLight(readiness: Readiness): { variant: NonNullable<Bad
 function runtimeOf(readiness: Readiness, fallbackRuntimeId: string | null | undefined): string {
   const resource = readiness.primary?.resource;
   if (resource?.kind === "runtime") return getRuntimeDisplayName(resource.runtime);
-  if ((resource?.kind === "login" || resource?.kind === "login_window") && resource.key.startsWith("shared:")) {
+  if ((resource?.kind === "login" || resource?.kind === "login_window" || resource?.kind === "model") && typeof resource.key === "string" && resource.key.startsWith("shared:")) {
     return getRuntimeDisplayName(resource.key.slice("shared:".length));
   }
   return fallbackRuntimeId ? getRuntimeDisplayName(fallbackRuntimeId) : "";
@@ -145,6 +145,20 @@ export function formatReadiness(
         actor,
         link: null,
       };
+    case "model_unavailable": {
+      const model = typeof primary.params?.model === "string" && primary.params.model.length > 0
+        ? primary.params.model
+        : primary.resource.kind === "model"
+          ? primary.resource.model
+          : "";
+      return {
+        title: formatMessage({ id: "readiness.model_unavailable.title" }),
+        scope,
+        detail: formatMessage({ id: "readiness.model_unavailable.detail" }, { runtime, model }),
+        actor,
+        link: null,
+      };
+    }
   }
 }
 
@@ -167,6 +181,7 @@ const WHO_IDS = {
   sign_in: "readiness.can.sign_in",
   verify_account: "readiness.can.verify_account",
   update_computer: "readiness.can.update_computer",
+  change_model: "readiness.can.change_model",
   fix: "readiness.can.fix",
 } as const satisfies Record<ReadinessAction, string>;
 
@@ -174,6 +189,7 @@ const OWNER_CAN_IDS = {
   sign_in: "readiness.ownerCan.sign_in",
   verify_account: "readiness.ownerCan.verify_account",
   update_computer: "readiness.ownerCan.update_computer",
+  change_model: "readiness.ownerCan.change_model",
   fix: "readiness.ownerCan.fix",
 } as const satisfies Record<ReadinessAction, string>;
 
@@ -181,6 +197,7 @@ const DO_IDS = {
   sign_in: "readiness.do.sign_in",
   verify_account: "readiness.do.verify_account",
   update_computer: "readiness.do.update_computer",
+  change_model: "readiness.do.change_model",
   fix: "readiness.do.fix",
 } as const satisfies Record<ReadinessAction, string>;
 
@@ -236,9 +253,9 @@ export function formatAttentionItem(
   };
   const title = formatReadiness(formatMessage, readiness).title;
   const resource = item.resource;
-  const onLogin = (resource.kind === "login" || resource.kind === "login_window") && resource.key.startsWith("shared:");
+  const onRuntime = (resource.kind === "login" || resource.kind === "login_window" || resource.kind === "model") && resource.key.startsWith("shared:");
   return {
-    title: onLogin ? formatMessage({ id: "readiness.attention.onRuntime" }, { runtime: runtimeOf(readiness, null), title }) : title,
+    title: onRuntime ? formatMessage({ id: "readiness.attention.onRuntime" }, { runtime: runtimeOf(readiness, null), title }) : title,
     who,
   };
 }

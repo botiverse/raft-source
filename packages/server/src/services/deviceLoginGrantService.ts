@@ -43,6 +43,14 @@ import { userCanActOnAgentResource } from "../lib/actorPermissions";
 import { recordIntegrationAuditEvent, serverAuditContextMetadata } from "./integrationAuditService";
 import { addTraceEvent } from "../tracing/semanticTrace";
 
+/**
+ * A grant bound to a handover (#599 PR B): EITHER binding column set. Every
+ * route but handover accept refuses such a grant; accept needs both.
+ */
+export function isHandoverBoundGrant(row: { handoverId: string | null; handoverComputerId: string | null }): boolean {
+  return row.handoverId !== null || row.handoverComputerId !== null;
+}
+
 export const ATTACH_TOKEN_PREFIX = "dvat_";
 export const MIGRATE_TOKEN_PREFIX = "dvmt_";
 const ATTACH_TOKEN_BYTES = 32;
@@ -57,6 +65,13 @@ export interface DeviceLoginGrantRequest {
   os: string | null;
   /** agent_key: the agent the client has in mind. A hint for the page, never the pick. */
   agentId: string | null;
+  /**
+   * computer_migrate only, from `raft-computer handover accept` (#599 PR B):
+   * the Computer's open handover and that Computer, as its own key read them
+   * (GET /internal/computer/self). The route checks they name an open,
+   * unexpired handover of that Computer before the grant is written.
+   */
+  handover: { handoverId: string; computerId: string } | null;
 }
 
 export type ParseDeviceLoginGrantResult =
@@ -96,7 +111,15 @@ export function parseDeviceLoginGrantRequest(raw: unknown): ParseDeviceLoginGran
     }
     agentId = body.agentId.toLowerCase();
   }
-  return { ok: true, grant: { kind: body.kind, machineName: machineName.value, hostname: hostname.value, os: os.value, agentId } };
+  let handover: DeviceLoginGrantRequest["handover"] = null;
+  if ((body.handoverId !== undefined && body.handoverId !== null) || (body.computerId !== undefined && body.computerId !== null)) {
+    if (body.kind !== "computer_migrate" || typeof body.handoverId !== "string" || !UUID_RE.test(body.handoverId)
+      || typeof body.computerId !== "string" || !UUID_RE.test(body.computerId)) {
+      return { ok: false, code: "grant_invalid", error: "grant.handoverId and grant.computerId must both be ids, for a computer_migrate grant" };
+    }
+    handover = { handoverId: body.handoverId.toLowerCase(), computerId: body.computerId.toLowerCase() };
+  }
+  return { ok: true, grant: { kind: body.kind, machineName: machineName.value, hostname: hostname.value, os: os.value, agentId, handover } };
 }
 
 export interface OneTimeGrant {
@@ -330,11 +353,14 @@ async function findServerTokenGrant(
       expiresAt: deviceLoginGrants.expiresAt,
       machineName: deviceLoginGrants.machineName,
       serverSlug: servers.slug,
+      handoverId: deviceLoginGrants.handoverId,
+      handoverComputerId: deviceLoginGrants.handoverComputerId,
     })
     .from(deviceLoginGrants)
     .leftJoin(servers, and(eq(servers.id, deviceLoginGrants.serverId), isNull(servers.deletedAt)))
     .where(eq(deviceLoginGrants.attachTokenLookupHash, tokenLookupHash));
-  if (!row || row.kind !== kind) return { ok: false, error: "invalid" };
+  // A grant bound to a handover (either id set) is redeemed by handover accept only (findHandoverTokenGrant).
+  if (!row || row.kind !== kind || isHandoverBoundGrant(row)) return { ok: false, error: "invalid" };
   if (row.status === "consumed") return { ok: false, error: "consumed" };
   if (row.status !== "approved" || !row.expiresAt || row.expiresAt <= now) {
     if (row.status === "approved") await markExpired(row.id);
@@ -372,6 +398,32 @@ export async function findAttachTokenGrant(rawToken: string, now = new Date()): 
 export async function findMigrateTokenGrant(rawToken: string, now = new Date()): Promise<FindMigrateTokenGrantResult> {
   const found = await findServerTokenGrant(rawToken, "computer_migrate", now);
   return found.ok ? found : { ok: false, error: `migrate_token_${found.error}` };
+}
+
+/** The grant a handover-bound migrate token was issued for (accept locks and checks it again). */
+export interface HandoverTokenGrant {
+  id: string;
+  handoverId: string;
+  computerId: string;
+  tokenLookupHash: Buffer;
+}
+
+/**
+ * A `dvmt_*` token whose grant is bound to a handover (#599 PR B), for
+ * POST /internal/computer/handover/accept: null for any other token (an
+ * unbound migrate token, an attach token, garbage). Only a first read: accept
+ * locks the grant and checks status, expiry, approver and binding under the
+ * handover's lock.
+ */
+export async function findHandoverTokenGrant(rawToken: string): Promise<HandoverTokenGrant | null> {
+  if (!rawToken.startsWith(MIGRATE_TOKEN_PREFIX) || rawToken.length > MAX_ATTACH_TOKEN_LENGTH) return null;
+  const tokenLookupHash = computeTokenLookupHash(rawToken);
+  const [row] = await getDb()
+    .select({ id: deviceLoginGrants.id, kind: deviceLoginGrants.kind, handoverId: deviceLoginGrants.handoverId, computerId: deviceLoginGrants.handoverComputerId })
+    .from(deviceLoginGrants)
+    .where(eq(deviceLoginGrants.attachTokenLookupHash, tokenLookupHash));
+  if (!row || row.kind !== "computer_migrate" || !row.handoverId || !row.computerId) return null;
+  return { id: row.id, handoverId: row.handoverId, computerId: row.computerId, tokenLookupHash };
 }
 
 /**

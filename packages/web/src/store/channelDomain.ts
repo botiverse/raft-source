@@ -1,6 +1,7 @@
 import { channelTypeSupportsActivityMute } from "@botiverse/raft-shared";
 import { sameJsonData } from "../utils/sameJsonData";
-import type { ApiChannel, Channel } from "./channelStore";
+import type { DmlessLounge } from "./agentLoungeRequests";
+import type { AgentLoungeSummary, ApiChannel, Channel } from "./channelStore";
 
 export interface ChannelDomainState {
   channels: Channel[];
@@ -12,6 +13,28 @@ export interface ChannelDomainState {
    * it reads as having none.
    */
   loungeChannels?: Channel[];
+  /**
+   * Agent Lounge v0: the Lounges the sidebar lists for this person of agents
+   * they have no DM with (the DM list's `lounges`, DmlessLounge). An agent's
+   * DM row that carries its Lounge comes first wherever both are read
+   * (findAgentLoungeSummary). Absent: none.
+   */
+  dmlessLounges?: DmlessLounge[];
+  /**
+   * Agent Lounge v0: per Lounge, the patch clock (`nextPatchSeq`) when this
+   * client last saw its person follow a thread there (markLoungesListed). A
+   * DM list answer asked before that was worked out before the follow, so it
+   * does not unlist the Lounge (hydrateDmChannels); one asked after settles
+   * it. Absent: none.
+   */
+  loungeFollowedAt?: Record<string, number>;
+  /**
+   * The last GET /channels/dm answer applied: the patch clock its request
+   * took, and whether it was the object that names the Lounges of agents
+   * with no DM (a server that says `listed`). A new record with every
+   * answer, so a read that applied none leaves it as it was. Absent: none yet.
+   */
+  dmListAnswer?: { seq: number; namesLounges: boolean };
   channelActivity: Record<string, string | null>;
   channelLocalMembership?: Record<string, boolean>;
   /**
@@ -95,15 +118,56 @@ export function toChannel(c: ApiChannel, defaultType: Channel["type"] = "channel
   // the time we get here, and it must NOT ride the spread into the domain
   // object — otherwise the store holds a second copy of the union the adapter
   // is supposed to be the only interpreter of.
-  const { lastMessageAt: _drop, readState: _rawUnion, type, ...rest } = c;
+  const {
+    lastMessageAt: _drop,
+    readState: _rawUnion,
+    // The viewer's authority is per viewer and lives in channelAuthorityStore
+    // (written by the per-viewer reads themselves): no row carries it, so no
+    // row writer (`channel:updated`, a PATCH answer) can set or erase it.
+    channelRole: _role,
+    channelAdminBasis: _adminBasis,
+    channelCapabilities: _capabilities,
+    channelAuthorityRevision: _revision,
+    type,
+    ...rest
+  } = c;
   void _drop;
   void _rawUnion;
-  return { ...rest, type: (type as Channel["type"]) || defaultType };
+  void _role;
+  void _adminBasis;
+  void _capabilities;
+  void _revision;
+  // One announcement field per row: a patch merged over the stored row
+  // (patchRow) must not leave the other source's older value beside it, and
+  // keeps the boolean `hasAnnouncement` hint aligned with live pin/unpin writes.
+  const announcementFields = rest.announcementArtifactId !== undefined
+    ? { announcement: undefined, hasAnnouncement: rest.announcementArtifactId !== null }
+    : rest.announcement !== undefined
+      ? { announcementArtifactId: undefined, hasAnnouncement: rest.announcement !== null }
+      : rest.hasAnnouncement !== undefined
+        ? { announcement: undefined, announcementArtifactId: undefined }
+        : {};
+  return { ...rest, ...announcementFields, type: (type as Channel["type"]) || defaultType };
 }
 
 /** An agent's Lounge (Agent Lounge v0): the server names its agent on the row. */
 export function isLoungeChannel(channel: { loungeAgentId?: string | null } | null | undefined): boolean {
   return typeof channel?.loungeAgentId === "string" && channel.loungeAgentId.length > 0;
+}
+
+/**
+ * Whether this person may react to the messages of `channel` (its own
+ * timeline): never in an archived one; in a DM or a thread; in a channel they
+ * joined (a Guest in its own channel too). A Lounge has no members among
+ * people: whoever may post there reacts (`canPost`, absent = may), which is
+ * the server's rule for a reaction, and `joined` is not read for it.
+ */
+export function canReactInChannel(
+  channel: Pick<Channel, "type" | "joined" | "canPost" | "archivedAt" | "loungeAgentId"> | null | undefined,
+): boolean {
+  if (!channel || channel.archivedAt) return false;
+  if (channel.type === "dm" || channel.type === "thread") return true;
+  return isLoungeChannel(channel) ? channel.canPost !== false : channel.joined === true;
 }
 
 /** The Lounge slice with this row merged in (or added). */
@@ -229,13 +293,71 @@ export function hydrateChannels(
   };
 }
 
-export function hydrateDmChannels(state: ChannelDomainState, apiDms: ApiChannel[]): ChannelDomainState {
-  const fetched = apiDms.map((c) => toChannel(c, "dm"));
+/** `rows` with each row `change` answers replaced by its answer; the same array when it answers none (null). */
+function mapRows<T>(rows: T[], change: (row: T) => T | null): T[] {
+  let changed = false;
+  const next = rows.map((row) => {
+    const replaced = change(row);
+    if (replaced === null) return row;
+    changed = true;
+    return replaced;
+  });
+  return changed ? next : rows;
+}
+
+/**
+ * Applies a GET /channels/dm answer: its DMs and its Lounges of agents this
+ * person has no DM with (`lounges` of readDmListAnswer; null or left out: an
+ * older server, which names none, so those are as they were).
+ *
+ * The answer is the freshest word on where each Lounge is listed: a Lounge
+ * row the store holds takes the `listed` its summary has (the agent DM row's,
+ * or its entry's), and one with no summary in an answer that names every
+ * listed Lounge is not listed. Except where a thread was followed there after
+ * the answer was asked for (`requestSeq`, the patch clock its request took;
+ * left out: the answer is newer than every local follow): the answer was
+ * worked out before that follow, so the Lounge stays listed until a later one.
+ */
+export function hydrateDmChannels(
+  state: ChannelDomainState,
+  apiDms: ApiChannel[],
+  lounges?: DmlessLounge[] | null,
+  requestSeq = Number.POSITIVE_INFINITY,
+): ChannelDomainState {
+  const followedAt = state.loungeFollowedAt ?? {};
+  const followedSince = (loungeId: string) => (followedAt[loungeId] ?? 0) > requestSeq;
+  const keepFollowed = <T extends AgentLoungeSummary>(summary: T): T => (
+    summary.listed === false && followedSince(summary.channelId) ? { ...summary, listed: true } : summary
+  );
+  const fetched = apiDms.map((c) => {
+    const dm = toChannel(c, "dm");
+    const lounge = dm.lounge && keepFollowed(dm.lounge);
+    return lounge === dm.lounge ? dm : { ...dm, lounge };
+  });
+  const dmless = lounges?.map((entry) => {
+    const lounge = keepFollowed(entry.lounge);
+    return lounge === entry.lounge ? entry : { ...entry, lounge };
+  });
+  const said = new Map<string, boolean>();
+  for (const summary of [...fetched.map((dm) => dm.lounge), ...(dmless ?? []).map((entry) => entry.lounge)]) {
+    if (typeof summary?.listed === "boolean") said.set(summary.channelId, summary.listed);
+  }
+  const loungeChannels = state.loungeChannels && mapRows(state.loungeChannels, (row) => {
+    const listed = said.get(row.id) ?? (dmless && typeof row.listed === "boolean" && !followedSince(row.id) ? false : row.listed);
+    return listed === row.listed ? null : { ...row, listed };
+  });
   const fetchedIds = new Set(fetched.map((c) => c.id));
   const localOnly = state.dmChannels.filter((c) => !fetchedIds.has(c.id));
+  const stillNewer = Object.entries(followedAt).filter(([, seq]) => seq > requestSeq);
   return {
     ...state,
     dmChannels: reconcileChannelList(state.dmChannels, [...fetched, ...localOnly]),
+    // The same list as before keeps its array: nothing that reads it renders again.
+    ...(dmless && !sameJsonData(state.dmlessLounges ?? [], dmless) ? { dmlessLounges: dmless } : {}),
+    ...(loungeChannels && loungeChannels !== state.loungeChannels ? { loungeChannels } : {}),
+    // The answer settles every follow up to its request; only newer ones are kept.
+    ...(stillNewer.length < Object.keys(followedAt).length ? { loungeFollowedAt: Object.fromEntries(stillNewer) } : {}),
+    dmListAnswer: { seq: requestSeq, namesLounges: Array.isArray(lounges) },
     channelActivity: mergeChannelActivity(state.channelActivity, activityFrom(apiDms)),
   };
 }
@@ -275,10 +397,30 @@ function patchRow(
   }
   if (channelWithMembership.type === "dm") {
     const exists = state.dmChannels.some((c) => c.id === channelWithMembership.id);
+    const isSyntheticBareDmRow = /^dm:/iu.test(apiChannel.name)
+      && channelWithMembership.peerType === undefined
+      && channelWithMembership.peerId === undefined;
+    if (isSyntheticBareDmRow && !exists) {
+      // A bare DB row (channel:updated) has no peer metadata; never append a synthetic dm:... row.
+      return state;
+    }
     return {
       ...state,
       dmChannels: exists
-        ? replaceRow(state.dmChannels, channelWithMembership.id, () => channelWithMembership)
+        ? replaceRow(state.dmChannels, channelWithMembership.id, (row) => {
+          if (isSyntheticBareDmRow) {
+            return {
+              ...row,
+              ...channelWithMembership,
+              name: row.name,
+              ...(row.lounge !== undefined && channelWithMembership.lounge === undefined ? { lounge: row.lounge } : {}),
+            };
+          }
+          // Only the DM list carries the agent's Lounge (`lounge`): a single row without it keeps the one the list gave.
+          return channelWithMembership.lounge === undefined && row.lounge
+            ? { ...channelWithMembership, lounge: row.lounge }
+            : channelWithMembership;
+        })
         : [...state.dmChannels, channelWithMembership],
       channelActivity: withActivity(state.channelActivity, channelWithMembership.id, nextActivity),
     };
@@ -414,17 +556,61 @@ export function matchesMessageDisplayPrefsState(
 }
 
 export function canToggleActivityMute(
-  channel: Pick<Channel, "type" | "joined" | "activityMuted" | "activityMuteSupported"> | undefined,
+  channel: Pick<Channel, "type" | "joined" | "activityMuted" | "activityMuteSupported" | "loungeAgentId"> | undefined,
 ) {
   // A DM: the server decides which DMs can be muted (a DM with an App bot) and
   // says so in `activityMuteSupported`; it is not recomputed here. A stored
   // mute keeps its Unmute even when the DM no longer qualifies (its bot was
   // removed), so a mute can always be undone.
   if (channel?.type === "dm") return channel.activityMuteSupported === true || channel.activityMuted === true;
+  // A Lounge has no Mute: a person follows threads there and it has no unread
+  // of its own to hold back. One muted before keeps its Unmute, as a DM does.
+  if (isLoungeChannel(channel)) return channel?.activityMuted === true;
   // Channel-type eligibility is the shared contract (`@botiverse/raft-shared`); the
   // `joined` requirement is client-side only. Both halves must hold.
   return channelTypeSupportsActivityMute(channel?.type)
     && channel?.joined === true;
+}
+
+/**
+ * This person follows a thread in each of these conversations now. For an
+ * agent's Lounge the server lists by `listed` (the field is there, false),
+ * that lists it: `listed` turns true on its summary (the agent DM row's, or
+ * the one of an agent with no DM) and on the Lounge row the store holds,
+ * without waiting for the DM list to be read again. Nothing for any other
+ * conversation, and nothing from an older server, which sends no `listed` to
+ * turn. `followedSeq`: the follow happened just now, at this value of the
+ * patch clock; it is kept for each Lounge among them (`loungeFollowedAt`), so
+ * a DM list answer asked before it does not unlist the Lounge. The same state
+ * when nothing changes.
+ */
+export function markLoungesListed<S extends ChannelDomainState>(state: S, channelIds: readonly string[], followedSeq?: number): S {
+  if (channelIds.length === 0) return state;
+  const followedIn = new Set(channelIds);
+  const lounges = new Set<string>();
+  const turn = <T extends { listed?: boolean }>(loungeId: string, at: T): T | null => {
+    if (!followedIn.has(loungeId)) return null;
+    lounges.add(loungeId);
+    return at.listed === false ? { ...at, listed: true } : null;
+  };
+  const dmChannels = mapRows(state.dmChannels, (dm) => {
+    const lounge = dm.lounge && turn(dm.lounge.channelId, dm.lounge);
+    return lounge ? { ...dm, lounge } : null;
+  });
+  const loungeChannels = state.loungeChannels && mapRows(state.loungeChannels, (row) => turn(row.id, row));
+  const dmlessLounges = state.dmlessLounges && mapRows(state.dmlessLounges, (entry) => {
+    const lounge = turn(entry.lounge.channelId, entry.lounge);
+    return lounge ? { ...entry, lounge } : null;
+  });
+  const stamped = followedSeq !== undefined && lounges.size > 0;
+  if (!stamped && dmChannels === state.dmChannels && loungeChannels === state.loungeChannels && dmlessLounges === state.dmlessLounges) return state;
+  return {
+    ...state,
+    dmChannels,
+    ...(loungeChannels ? { loungeChannels } : {}),
+    ...(dmlessLounges ? { dmlessLounges } : {}),
+    ...(stamped ? { loungeFollowedAt: { ...state.loungeFollowedAt, ...Object.fromEntries([...lounges].map((id) => [id, followedSeq])) } } : {}),
+  };
 }
 
 export function setLocalChannelMembership(

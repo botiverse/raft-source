@@ -1,4 +1,5 @@
 // Request parsing, size-limited body reading, JSON responses and web CORS helpers.
+import type { RefusalCode } from "@botiverse/raft-shared";
 import type { TraceUploadWorkerEnv } from "../env";
 
 export type JsonObject = Record<string, unknown>;
@@ -7,7 +8,11 @@ export class HttpError extends Error {
   /** When set, the error response carries `Retry-After: <seconds>`. */
   readonly retryAfterSeconds?: number;
 
-  constructor(public readonly status: number, message: string) {
+  /**
+   * `code`: when set, the error body carries it beside `error`: a code from
+   * Raft's closed list (packages/shared/src/refusalCodes.ts) that a client acts on.
+   */
+  constructor(public readonly status: number, message: string, public readonly code?: RefusalCode) {
     super(message);
   }
 }

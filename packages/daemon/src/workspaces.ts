@@ -64,79 +64,6 @@ export function resolveWorkspaceDirectoryPath(dataDir: string, directoryName: st
   return target;
 }
 
-interface WorkspaceDirectorySummary {
-  totalSizeBytes: number;
-  fileCount: number;
-  latestMtime: Date;
-}
-
-function emptyWorkspaceDirectorySummary(latestMtime = new Date(0)): WorkspaceDirectorySummary {
-  return {
-    totalSizeBytes: 0,
-    fileCount: 0,
-    latestMtime,
-  };
-}
-
-function mergeWorkspaceDirectorySummaries(
-  base: WorkspaceDirectorySummary,
-  next: WorkspaceDirectorySummary,
-): WorkspaceDirectorySummary {
-  return {
-    totalSizeBytes: base.totalSizeBytes + next.totalSizeBytes,
-    fileCount: base.fileCount + next.fileCount,
-    latestMtime: next.latestMtime > base.latestMtime ? next.latestMtime : base.latestMtime,
-  };
-}
-
-async function summarizeWorkspaceEntry(entryPath: string, entry: { isDirectory(): boolean; isFile(): boolean }): Promise<WorkspaceDirectorySummary> {
-  try {
-    const info = await stat(entryPath);
-    if (entry.isDirectory()) {
-      return summarizeWorkspaceDirectory(entryPath);
-    }
-
-    if (entry.isFile()) {
-      return {
-        totalSizeBytes: info.size,
-        fileCount: 1,
-        latestMtime: info.mtime,
-      };
-    }
-
-    return emptyWorkspaceDirectorySummary(info.mtime);
-  } catch {
-    return emptyWorkspaceDirectorySummary();
-  }
-}
-
-async function summarizeWorkspaceDirectory(dirPath: string): Promise<WorkspaceDirectorySummary> {
-  let summary = emptyWorkspaceDirectorySummary();
-  try {
-    const rootInfo = await stat(dirPath);
-    summary = emptyWorkspaceDirectorySummary(rootInfo.mtime);
-  } catch {
-    return summary;
-  }
-
-  let entries;
-  try {
-    entries = await readdir(dirPath, { withFileTypes: true });
-  } catch {
-    return summary;
-  }
-
-  const childSummaries = await Promise.all(
-    entries.map((entry) => summarizeWorkspaceEntry(path.join(dirPath, entry.name), entry)),
-  );
-
-  for (const childSummary of childSummaries) {
-    summary = mergeWorkspaceDirectorySummaries(summary, childSummary);
-  }
-
-  return summary;
-}
-
 /** `~/…` for a path under the user's home, else the absolute path; trailing separator marks a directory. */
 export function workspaceDisplayPath(dirPath: string, homeDir: string = os.homedir()): string {
   const resolved = path.resolve(dirPath);
@@ -146,38 +73,228 @@ export function workspaceDisplayPath(dirPath: string, homeDir: string = os.homed
   return `${shown}/`;
 }
 
-export async function scanWorkspaceDirectories(dataDir: string): Promise<WorkspaceDirectoryInfo[]> {
-  let entries;
+/**
+ * Bounds on one workspace scan (#triage:#592). A scan walks every file of
+ * every workspace, `.git` and `node_modules` included, and used to stat them
+ * all at once with no end: it competed with working agents for the disk and
+ * could outlast the server's 15 s wait for the answer.
+ */
+export interface WorkspaceScanLimits {
+  /** File system calls (readdir/stat) in flight at once, over the whole scan. */
+  maxConcurrentFsCalls: number;
+  /** Files counted per workspace; past it the workspace is reported `partial`. */
+  maxFilesPerWorkspace: number;
+  /** The whole scan answers by then with what it counted; unfinished workspaces are `partial`. Well under the server's 15 s. */
+  budgetMs: number;
+}
+
+export const WORKSPACE_SCAN_LIMITS: WorkspaceScanLimits = {
+  maxConcurrentFsCalls: 16,
+  maxFilesPerWorkspace: 200_000,
+  budgetMs: 8_000,
+};
+
+export interface WorkspaceScanOptions {
+  /**
+   * The server asking. A workspace whose owner marker names another server is
+   * that server's agent's and is neither walked nor reported. Null or absent:
+   * every workspace (the server keeps only its own agents' anyway).
+   */
+  serverId?: string | null;
+  limits?: Partial<WorkspaceScanLimits>;
+  /**
+   * The file system call limiter to share (WorkspaceScanCache: one per
+   * daemon), so calls a timed-out scan left stuck count against the next
+   * scan instead of adding to them. Default: one for this scan.
+   */
+  limiter?: FsCallLimiter;
+}
+
+export type FsCallLimiter = <T>(fn: () => Promise<T>) => Promise<T>;
+
+/** At most `max` calls at once; the rest wait their turn in order. */
+export function createFsCallLimiter(max: number): FsCallLimiter {
+  let active = 0;
+  const waiting: Array<() => void> = [];
+  return async <T>(fn: () => Promise<T>): Promise<T> => {
+    if (active >= max) await new Promise<void>((resolve) => waiting.push(resolve));
+    else active += 1;
+    try {
+      return await fn();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else active -= 1;
+    }
+  };
+}
+
+interface WorkspaceTally {
+  totalSizeBytes: number;
+  fileCount: number;
+  latestMtime: Date;
+  /** Some of it was not counted: the file cap or the time budget. */
+  partial: boolean;
+  done: boolean;
+}
+
+function noteMtime(tally: WorkspaceTally, mtime: Date): void {
+  if (mtime > tally.latestMtime) tally.latestMtime = mtime;
+}
+
+export async function scanWorkspaceDirectories(dataDir: string, options: WorkspaceScanOptions = {}): Promise<WorkspaceDirectoryInfo[]> {
+  const limits = { ...WORKSPACE_SCAN_LIMITS, ...options.limits };
+  const serverId = options.serverId ?? null;
+  const limit = options.limiter ?? createFsCallLimiter(limits.maxConcurrentFsCalls);
+  let timedOut = false;
+  // Past the budget or the file cap, queued calls give up without touching the disk.
+  const stopped = (tally: WorkspaceTally) => timedOut || tally.partial;
+
+  const walkDirectory = async (dirPath: string, tally: WorkspaceTally): Promise<void> => {
+    if (stopped(tally)) return;
+    let children;
+    try {
+      children = await limit(() => readdir(dirPath, { withFileTypes: true }));
+    } catch {
+      return;
+    }
+    await Promise.all(children.map(async (child) => {
+      const childPath = path.join(dirPath, child.name);
+      if (child.isFile() && tally.fileCount >= limits.maxFilesPerWorkspace) {
+        tally.partial = true;
+      }
+      if (stopped(tally)) return;
+      let info;
+      try {
+        info = await limit(() => (stopped(tally) ? Promise.resolve(null) : stat(childPath)));
+      } catch {
+        return;
+      }
+      if (!info || stopped(tally)) return;
+      noteMtime(tally, info.mtime);
+      if (child.isDirectory()) {
+        await walkDirectory(childPath, tally);
+      } else if (child.isFile()) {
+        if (tally.fileCount >= limits.maxFilesPerWorkspace) {
+          tally.partial = true;
+          return;
+        }
+        tally.totalSizeBytes += info.size;
+        tally.fileCount += 1;
+      }
+    }));
+  };
+
+  const workspaces: Array<{ name: string; dirPath: string; tally: WorkspaceTally }> = [];
+  const listAndWalk = async (): Promise<void> => {
+    let entries;
+    try {
+      entries = await readdir(dataDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (timedOut) return;
+      // RFC 071's outbox and the agents' daemon state live beside the workspaces; they are not ones.
+      if (!entry.isDirectory() || DAEMON_STATE_DIR_NAMES.has(entry.name)) continue;
+      // Another server's agent: not this server's to see, nor worth the disk.
+      if (serverId !== null) {
+        const owner = readWorkspaceOwnerServerId(dataDir, entry.name);
+        if (owner !== null && owner !== serverId) continue;
+      }
+      workspaces.push({
+        name: entry.name,
+        dirPath: path.join(dataDir, entry.name),
+        tally: { totalSizeBytes: 0, fileCount: 0, latestMtime: new Date(0), partial: false, done: false },
+      });
+    }
+
+    await Promise.all(workspaces.map(async ({ dirPath, tally }) => {
+      try {
+        const rootInfo = await limit(() => (timedOut ? Promise.resolve(null) : stat(dirPath)));
+        if (rootInfo) {
+          noteMtime(tally, rootInfo.mtime);
+          await walkDirectory(dirPath, tally);
+        }
+      } catch {
+        // Gone or unreadable: reported as found so far.
+      }
+      tally.done = true;
+    }));
+  };
+  // The budget covers the whole scan, the agents dir's own listing too: a
+  // stuck mount must not leave a scan (and every request joined to it) hanging.
+  let budgetTimer: ReturnType<typeof setTimeout> | undefined;
+  const budget = new Promise<void>((resolve) => {
+    budgetTimer = setTimeout(() => {
+      timedOut = true;
+      resolve();
+    }, limits.budgetMs);
+    budgetTimer.unref?.();
+  });
   try {
-    entries = await readdir(dataDir, { withFileTypes: true });
-  } catch {
-    return [];
+    await Promise.race([listAndWalk(), budget]);
+  } finally {
+    clearTimeout(budgetTimer);
   }
 
-  const results = await Promise.all(
-    entries.map(async (entry): Promise<WorkspaceDirectoryInfo | null> => {
-      // RFC 071's outbox and the agents' daemon state live beside the workspaces; they are not ones.
-      if (!entry.isDirectory() || DAEMON_STATE_DIR_NAMES.has(entry.name)) {
-        return null;
-      }
+  return workspaces.map(({ name, dirPath, tally }) => ({
+    directoryName: name,
+    totalSizeBytes: tally.totalSizeBytes,
+    lastModified: tally.latestMtime.toISOString(),
+    fileCount: tally.fileCount,
+    displayPath: workspaceDisplayPath(dirPath),
+    ...(tally.partial || !tally.done ? { partial: true } : {}),
+  }));
+}
 
-      const dirPath = path.join(dataDir, entry.name);
-      try {
-        const summary = await summarizeWorkspaceDirectory(dirPath);
-        return {
-          directoryName: entry.name,
-          totalSizeBytes: summary.totalSizeBytes,
-          lastModified: summary.latestMtime.toISOString(),
-          fileCount: summary.fileCount,
-          displayPath: workspaceDisplayPath(dirPath),
-        } satisfies WorkspaceDirectoryInfo;
-      } catch {
-        return null;
-      }
-    }),
-  );
+/** How long a scan's answer is reused. */
+export const WORKSPACE_SCAN_CACHE_TTL_MS = 5 * 60_000;
 
-  return results.filter((entry): entry is WorkspaceDirectoryInfo => entry !== null);
+/**
+ * The last scan of one agents dir, per asking server, for
+ * `WORKSPACE_SCAN_CACHE_TTL_MS`; while a scan runs, every request for it
+ * waits on that one instead of starting another. `refresh` (a person pressed
+ * Refresh) skips the cached answer, but still joins a scan already running:
+ * that one is as fresh.
+ */
+export class WorkspaceScanCache {
+  private readonly entries = new Map<string, { at: number; directories: WorkspaceDirectoryInfo[] }>();
+  private readonly inFlight = new Map<string, Promise<WorkspaceDirectoryInfo[]>>();
+  private generation = 0;
+  private readonly limiter = createFsCallLimiter(WORKSPACE_SCAN_LIMITS.maxConcurrentFsCalls);
+
+  constructor(
+    private readonly dataDir: string,
+    private readonly scan: typeof scanWorkspaceDirectories = scanWorkspaceDirectories,
+    private readonly now: () => number = Date.now,
+    private readonly ttlMs: number = WORKSPACE_SCAN_CACHE_TTL_MS,
+  ) {}
+
+  get(serverId: string | null, options: { refresh?: boolean } = {}): Promise<WorkspaceDirectoryInfo[]> {
+    const key = serverId ?? "";
+    const running = this.inFlight.get(key);
+    if (running) return running;
+    const cached = this.entries.get(key);
+    if (!options.refresh && cached && this.now() - cached.at < this.ttlMs) return Promise.resolve(cached.directories);
+    const generation = this.generation;
+    const scan = this.scan(this.dataDir, { serverId, limiter: this.limiter }).then((directories) => {
+      // A workspace deleted while this ran must not come back from the cache.
+      if (generation === this.generation) this.entries.set(key, { at: this.now(), directories });
+      return directories;
+    }).finally(() => {
+      if (this.inFlight.get(key) === scan) this.inFlight.delete(key);
+    });
+    this.inFlight.set(key, scan);
+    return scan;
+  }
+
+  /** A workspace was deleted or reset: the next request scans again. */
+  invalidate(): void {
+    this.generation += 1;
+    this.entries.clear();
+    this.inFlight.clear();
+  }
 }
 
 /**
@@ -259,10 +376,29 @@ export function workspaceDeleteRefusal(
   if (!resolveWorkspaceDirectoryPath(dataDir, directoryName)) return "outside_data_dir";
   const ids = new Set([directoryName, directoryName.toLowerCase()]);
   if ([...ids].some((id) => guard.isAgentRunning(id))) return "agent_running";
+  return workspaceOwnerRefusal(dataDir, directoryName, guard.serverId);
+}
+
+export type WorkspaceResetRefusal = Exclude<WorkspaceDeleteRefusal, "agent_running">;
+
+/**
+ * Why an agent's workspace must not be reset (`agent:reset-workspace`), or
+ * null when it may be: the same guards as a delete but the running one (the
+ * Server sends the reset right after the agent's stop, without waiting for
+ * its exit, and another daemon's running agent is invisible here anyway; the
+ * owner marker is what keeps another server's agent safe).
+ */
+export function workspaceResetRefusal(dataDir: string, agentId: string, serverId: string | null): WorkspaceResetRefusal | null {
+  if (!looksLikeUuid(agentId)) return "not_agent_id";
+  if (!resolveWorkspaceDirectoryPath(dataDir, agentId)) return "outside_data_dir";
+  return workspaceOwnerRefusal(dataDir, agentId, serverId);
+}
+
+function workspaceOwnerRefusal(dataDir: string, directoryName: string, serverId: string | null): "owner_server_unknown" | "owner_server_mismatch" | null {
   const owner = readWorkspaceOwnerServerId(dataDir, directoryName);
   if (owner !== null) {
-    if (guard.serverId === null) return "owner_server_unknown";
-    if (owner !== guard.serverId) return "owner_server_mismatch";
+    if (serverId === null) return "owner_server_unknown";
+    if (owner !== serverId) return "owner_server_mismatch";
   } else if (workspaceOwnerMarkerExists(dataDir, directoryName)) {
     logger.warn(`[Workspace] Owner marker of ${JSON.stringify(directoryName)} is unreadable; deciding the delete without it`);
   }

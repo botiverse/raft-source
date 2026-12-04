@@ -48,7 +48,7 @@ export interface BuiltInLocalAppRuntimeOptions {
     literalFileName: "MEMORY.md";
     absolutePath: string;
   }) => Promise<CleanerMeasurement>;
-  /** The agent's provider quota reading (AgentProcessManager.providerQuota.quotaFor). */
+  /** The agent's provider quota reading (ProviderLimitLedgerService.quotaFor). */
   cleanerProviderQuota?: (agentId: string) => CleanerProviderQuota | undefined;
   /** Tests: the Cleaner's reminder state store in place of the per-agent file. */
   cleanerReminderStateStore?: CleanerReminderStateStore;

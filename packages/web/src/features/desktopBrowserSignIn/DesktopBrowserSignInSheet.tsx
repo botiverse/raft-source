@@ -12,7 +12,7 @@ import type { DesktopBrowserSignInRequest } from "./desktopBrowserSignInRequest"
 
 /**
  * Raft Desktop: Login with Raft for a page of the built-in browser, in the
- * app's own window (desktop_browser_raft_sign_in_v0). A page cannot draw
+ * app's own window. A page cannot draw
  * here: the sheet is a raft-ui Dialog over the whole window, and while it is
  * open the browser's native view is hidden behind a still of the page under
  * the scrim (webPreviewOverlays.ts), so the page can neither cover the sheet
@@ -38,10 +38,15 @@ import type { DesktopBrowserSignInRequest } from "./desktopBrowserSignInRequest"
  * (the scrim covers a web page the person may be trying to click), and
  * nothing closes it while "Verify it's you" is open over it.
  */
-export function DesktopBrowserSignInSheet({ request, preferredServerId, onResult, onClose }: {
+export function DesktopBrowserSignInSheet({ request, preferredServerId, railApp = null, onResult, onClose }: {
   request: DesktopBrowserSignInRequest;
   /** The Server of the conversation the browser sits beside. */
   preferredServerId: string | null;
+  /**
+   * The App whose page in the main area asked (an App opened from the rail, with no conversation beside it), by
+   * name: the notice names it. Null: a page in the browser beside a conversation asked.
+   */
+  railApp?: string | null;
   /** The address the setup would have gone to: the App's return address with the code, or with its error. */
   onResult: (url: string) => void;
   onClose: () => void;
@@ -54,7 +59,10 @@ export function DesktopBrowserSignInSheet({ request, preferredServerId, onResult
     embedded: true,
     notice: (
       <Banner intent="info" density="sm" data-testid="desktop-browser-sign-in-notice">
-        {formatMessage(
+        {railApp !== null ? formatMessage(
+          { id: "desktopBrowserSignIn.noticeRailApp" },
+          { app: railApp, host: returnHost, b: (chunks) => <strong key="host" className="break-all">{chunks}</strong> },
+        ) : formatMessage(
           { id: "desktopBrowserSignIn.notice" },
           { host: returnHost, b: (chunks) => <strong key="host" className="break-all">{chunks}</strong> },
         )}
@@ -64,7 +72,7 @@ export function DesktopBrowserSignInSheet({ request, preferredServerId, onResult
     source: "desktop_browser",
     registeredReturnOnly: true,
     approveAfterMs: APPROVE_AFTER_MS,
-  }), [formatMessage, onResult, preferredServerId, request.setupSearch, returnHost]);
+  }), [formatMessage, onResult, preferredServerId, railApp, request.setupSearch, returnHost]);
   const handleOpenChange = useCallback((open: boolean) => {
     if (open || useSecondFactorStepUpStore.getState().pending) return;
     onClose();

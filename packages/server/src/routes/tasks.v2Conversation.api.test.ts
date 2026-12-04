@@ -1,8 +1,8 @@
 import { fixturePasswordHash } from "../test/integration/credentials";
+import { seedPreV2Task } from "../test/integration/preV2Task";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 /**
- * Task v2 (flag on): a task's discussion is its own task conversation
+ * Task v2: a task's discussion is its own task conversation
  * (`channels.type = 'task'`), and it follows the thread rules end to end — for
  * agents and people alike. One scenario, step by step, on an ordinary channel
  * and on a joint channel shared by two servers:
@@ -390,7 +390,6 @@ test("task v2 conversation: agents and people hear each other by the thread rule
   const agentB = await createAgent(server.id, `${slug}-b-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
   const agentC = await createAgent(server.id, `${slug}-c-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
   for (const agent of [agentA, agentB, agentC]) await addAgent(channel.id, agent.id);
-  await enableTaskV2ConversationsForServer(server.id);
   const deliveries = installRecordingOrchestrator(app.app);
 
   const { conversationIds } = await runScenario({
@@ -447,8 +446,6 @@ test("task v2 conversation on a joint channel: two servers' agents and people he
   await addAgent(hostProjection.id, agentA.id);
   await addAgent(peerProjection.id, agentB.id);
   await addAgent(peerProjection.id, agentC.id);
-  // The flag is read for the INITIATING server (agent A's), never the storage server's.
-  await enableTaskV2ConversationsForServer(hostServer.id);
   const deliveries = installRecordingOrchestrator(app.app);
 
   const { conversationIds } = await runScenario({
@@ -473,57 +470,6 @@ test("task v2 conversation on a joint channel: two servers' agents and people he
   assert.ok(hostFace && peerFace, "each server has a local task conversation under its local channel");
 });
 
-test("task v2 on a joint channel: the flag is read for the initiating server, not the storage server", async ({ app }) => {
-  const db = getDb();
-  const slug = "v2gate";
-  const hostOwner = await seedUser(`${slug}-host-owner`);
-  const peerOwner = await seedUser(`${slug}-peer-owner`);
-  const hostServer = await createServer("Gate Host", `${slug}-host-${randomUUID().slice(0, 6)}`, hostOwner.id);
-  const peerServer = await createServer("Gate Peer", `${slug}-peer-${randomUUID().slice(0, 6)}`, peerOwner.id);
-  const canonical = await createChannel(hostServer.id, `${slug}-storage`, undefined, "channel");
-  const hostProjection = await createChannel(hostServer.id, `${slug}-room`, undefined, "joint");
-  const peerProjection = await createChannel(peerServer.id, `${slug}-room`, undefined, "joint");
-  const [joint] = await db.insert(jointChannels).values({ canonicalChannelId: canonical.id, createdByServerId: hostServer.id }).returning();
-  await db.insert(jointChannelServers).values([
-    { jointChannelId: joint!.id, serverId: hostServer.id, localChannelId: hostProjection.id, role: "host" },
-    { jointChannelId: joint!.id, serverId: peerServer.id, localChannelId: peerProjection.id, role: "participant" },
-  ]);
-  const hostAgent = await createAgent(hostServer.id, `${slug}-host-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
-  const peerAgent = await createAgent(peerServer.id, `${slug}-peer-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
-  await addAgent(hostProjection.id, hostAgent.id);
-  await addAgent(peerProjection.id, peerAgent.id);
-  // Only the PEER server has task v2; the storage channel lives on the host.
-  await enableTaskV2ConversationsForServer(peerServer.id);
-  installRecordingOrchestrator(app.app);
-
-  const fromPeer = await agentPost(app.baseUrl, await agentKey(peerAgent.id), "tasks", { channel: `#${slug}-room`, tasks: [{ title: "from the peer", source_message_id: await ownSource(canonical.id, peerAgent.id, "from the peer") }] });
-  assert.equal(fromPeer.status, 200, JSON.stringify(fromPeer.body));
-  const fromHost = await agentPost(app.baseUrl, await agentKey(hostAgent.id), "tasks", { channel: `#${slug}-room`, tasks: [{ title: "from the host" }] });
-  assert.equal(fromHost.status, 200, JSON.stringify(fromHost.body));
-  const [peerTask] = await db.select().from(tasks).where(and(eq(tasks.channelId, canonical.id), eq(tasks.title, "from the peer")));
-  const [hostTask] = await db.select().from(tasks).where(and(eq(tasks.channelId, canonical.id), eq(tasks.title, "from the host")));
-  // Created through the flag-on peer: a task v2 task — no host message, and its
-  // conversation is created lazily (not yet: nothing needed it).
-  assert.equal(peerTask!.messageId, null);
-  assert.equal(peerTask!.ownConversation, true);
-  assert.equal(peerTask!.conversationChannelId, null, "creating a task creates only the task");
-  // Created through the flag-off host: the pre-v2 visible host message.
-  assert.equal(hostTask!.ownConversation, false);
-  assert.equal(hostTask!.conversationChannelId, null);
-  assert.ok(hostTask!.messageId);
-
-  // The peer's first reply creates the peer task's conversation (initiating
-  // server = the flag-on peer), with its creator following.
-  const reply = await agentPost(app.baseUrl, await agentKey(peerAgent.id), "tasks/reply", {
-    channel: `#${slug}-room`, task_number: peerTask!.taskNumber, content: "first reply",
-  });
-  assert.equal(reply.status, 200, JSON.stringify(reply.body));
-  const [peerAfter] = await db.select().from(tasks).where(eq(tasks.id, peerTask!.id));
-  assert.ok(peerAfter!.conversationChannelId, "the first reply created the conversation");
-  const peerLocal = await localConversation(peerTask!.id, peerProjection.id);
-  assert.equal((await followRow(peerLocal.id, "agent", peerAgent.id))?.reason, "authored", "its creator follows (and replying keeps that reason)");
-});
-
 test("control: an ordinary thread under the same rules — B replies to A's message, A hears it", async ({ app }) => {
   const owner = await seedUser("ctl-owner");
   const server = await createServer("Ctl", `ctl-${randomUUID()}`, owner.id);
@@ -532,7 +478,6 @@ test("control: an ordinary thread under the same rules — B replies to A's mess
   const agentA = await createAgent(server.id, `ctl-a-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
   const agentB = await createAgent(server.id, `ctl-b-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
   for (const agent of [agentA, agentB]) await addAgent(channel.id, agent.id);
-  await enableTaskV2ConversationsForServer(server.id);
   const deliveries = installRecordingOrchestrator(app.app);
   const keyA = await agentKey(agentA.id);
   const keyB = await agentKey(agentB.id);
@@ -542,29 +487,6 @@ test("control: an ordinary thread under the same rules — B replies to A's mess
   await waitFor("thread reply wake", async () => deliveries.some((d) => d.agentId === agentA.id && d.payload.message_id === reply));
   const [thread] = await getDb().select().from(channels).where(and(eq(channels.parentMessageId, root), eq(channels.type, "thread")));
   assert.equal((await followRow(thread!.id, "agent", agentA.id))?.reason, "authored", "a thread's parent author follows at the first reply");
-});
-
-test("task refs on a flag-off server: not message targets (existing errors), and no task conversation to reply in", async ({ app }) => {
-  const owner = await seedUser("off-owner");
-  const server = await createServer("Off", `off-${randomUUID()}`, owner.id);
-  const channel = await createChannel(server.id, "off");
-  await addHuman(channel.id, owner.id);
-  const agent = await createAgent(server.id, `off-a-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
-  await addAgent(channel.id, agent.id);
-  installRecordingOrchestrator(app.app);
-  const key = await agentKey(agent.id);
-  const created = await agentPost(app.baseUrl, key, "tasks", { channel: `#${channel.name}`, tasks: [{ title: "pre-v2 task" }] });
-  assert.equal(created.status, 200, JSON.stringify(created.body));
-  const taskNumber = created.body.tasks[0].taskNumber as number;
-
-  const send = await agentPost(app.baseUrl, key, "send", { target: `#${channel.name}:#${taskNumber}`, content: "hi" });
-  assert.equal(send.status, 404, JSON.stringify(send.body));
-  assert.notEqual(send.body.code, "task_target_use_task_command", "flag off keeps the pre-v2 answer");
-
-  const reply = await agentPost(app.baseUrl, key, "tasks/reply", { channel: `#${channel.name}`, task_number: taskNumber, content: "hi" });
-  assert.equal(reply.status, 409, JSON.stringify(reply.body));
-  assert.equal(reply.body.code, "task_conversations_not_enabled");
-  assert.match(String(reply.body.suggestedNextAction), new RegExp(`^raft message send --target "#${channel.name}:[0-9a-f]{8}"$`));
 });
 
 test("a task from before task v2: raft task reply creates its conversation; view names its earlier thread", async ({ app }) => {
@@ -585,10 +507,9 @@ test("a task from before task v2: raft task reply creates its conversation; view
   const keyC = await agentKey(agentC.id);
   const keyD = await agentKey(agentD.id);
 
-  // Flag off: the task is posted as a message whose thread is its discussion.
-  const created = await agentPost(app.baseUrl, keyA, "tasks", { channel: `#${channel.name}`, tasks: [{ title: "old style" }] });
-  assert.equal(created.status, 200, JSON.stringify(created.body));
-  const taskNumber = created.body.tasks[0].taskNumber as number;
+  // A pre-v2 task: posted as a message whose thread was its discussion.
+  const { task: seededTask } = await seedPreV2Task(channel.id, "agent", agentA.id, "old style");
+  const taskNumber = seededTask.taskNumber;
   const [task] = await db.select().from(tasks).where(and(eq(tasks.channelId, channel.id), eq(tasks.taskNumber, taskNumber)));
   assert.ok(task!.messageId);
   const hostThread = `#${channel.name}:${task!.messageId!.slice(0, 8)}`;
@@ -604,9 +525,6 @@ test("a task from before task v2: raft task reply creates its conversation; view
     eq(threadFollows.followerId, agentD.id),
   ));
 
-  const contextOff = await agentGet(app.baseUrl, keyA, "context");
-  assert.equal(contextOff.body.features?.taskConversations, undefined, "flag off: the features object keeps its shape");
-  await enableTaskV2ConversationsForServer(server.id);
   const contextOn = await agentGet(app.baseUrl, keyA, "context");
   assert.equal(contextOn.body.features?.taskConversations, true);
   const ref = `#${channel.name}:#${taskNumber}`;
@@ -668,7 +586,6 @@ test("canView: an agent sees a task conversation exactly when it sees the task's
     await addAgent(channel.id, member.id);
   }
   await addAgent(open.id, outsider.id);
-  await enableTaskV2ConversationsForServer(server.id);
   installRecordingOrchestrator(app.app);
   const key = await agentKey(member.id);
   const conversationOf = async (channel: { id: string; name: string }) => {
@@ -693,7 +610,6 @@ test("a task's own conversation holds no tasks: the batch create refuses it like
   await addHuman(channel.id, owner.id);
   const agent = await createAgent(server.id, `nest-a-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
   await addAgent(channel.id, agent.id);
-  await enableTaskV2ConversationsForServer(server.id);
   installRecordingOrchestrator(app.app);
   const key = await agentKey(agent.id);
   const created = await agentPost(app.baseUrl, key, "tasks", { channel: `#${channel.name}`, tasks: [{ title: "parent", source_message_id: await ownSource(channel.id, agent.id, "parent") }] });
@@ -720,7 +636,6 @@ test("raft task list --following: followed task conversations with unread counts
   const agentA = await createAgent(server.id, `fol-a-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
   const agentB = await createAgent(server.id, `fol-b-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
   for (const agent of [agentA, agentB]) await addAgent(channel.id, agent.id);
-  await enableTaskV2ConversationsForServer(server.id);
   installRecordingOrchestrator(app.app);
   const keyA = await agentKey(agentA.id);
   const keyB = await agentKey(agentB.id);
@@ -751,11 +666,11 @@ test("raft task list --following: followed task conversations with unread counts
   const listedB = await agentGet(app.baseUrl, keyB, "tasks/following");
   assert.deepEqual(listedB.body.tasks.map((t: { taskRef: string; unread: number; reason: string }) => [t.taskRef, t.unread, t.reason]), [[ref, 0, "replied"]]);
   // Threads are not listed here, and task conversations are not in the thread
-  // list. The only thread A follows is its source message's, where the 📌
-  // notice went (A authored that message).
+  // list. A follows no thread: the 📌 notice in its source message's thread
+  // only labels the message and makes nobody follow (#wg-task-v2:885317c5).
   const threadsA = await agentGet(app.baseUrl, keyA, "threads");
   const threadParents = (threadsA.body.threads as Array<{ parentMessageId: string }>).map((t) => t.parentMessageId);
-  assert.deepEqual(threadParents, [sourceId], JSON.stringify(threadsA.body.threads));
+  assert.deepEqual(threadParents, [], JSON.stringify(threadsA.body.threads));
 
   // Reading the unread moves the count; unfollowing drops the row.
   const read = await agentGet(app.baseUrl, keyA, `tasks/read?channel=${encodeURIComponent(board)}&task_number=${taskNumber}&unread=true`);

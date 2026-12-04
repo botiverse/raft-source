@@ -39,8 +39,15 @@ export const UPGRADE_FREEZE_AT_PARAM = "upgradeFreezeAt";
  * (ServerUpgradeDialog), and Stripe brings them back to that page.
  */
 export const UPGRADE_SERVER_PARAM = "upgradeServer";
+/**
+ * The app's address to go back to, when a link from one of Raft's own apps
+ * opened the dialog (`upgradeSource` `app:<id>`, task #30): checked against
+ * the app's origins again when it comes back (appUpgradeReturn), and dropped
+ * from the address once read, so a reload never leaves twice.
+ */
+export const UPGRADE_APP_RETURN_PARAM = "upgradeAppReturn";
 /** Every parameter of a Stripe return. */
-export const UPGRADE_RETURN_PARAMS = [UPGRADE_RETURN_PARAM, UPGRADE_CANCELED_PARAM, UPGRADE_SOURCE_PARAM, UPGRADE_ENTRY_PARAM, UPGRADE_RENEW_FROM_PARAM, UPGRADE_SURFACE_PARAM, UPGRADE_SERVER_PARAM, UPGRADE_FREEZE_AT_PARAM] as const;
+export const UPGRADE_RETURN_PARAMS = [UPGRADE_RETURN_PARAM, UPGRADE_CANCELED_PARAM, UPGRADE_SOURCE_PARAM, UPGRADE_ENTRY_PARAM, UPGRADE_RENEW_FROM_PARAM, UPGRADE_SURFACE_PARAM, UPGRADE_SERVER_PARAM, UPGRADE_FREEZE_AT_PARAM, UPGRADE_APP_RETURN_PARAM] as const;
 
 type GateCopy = { title: MessageId; hint: MessageId; ask: MessageId; done: MessageId };
 // No specific limit (an agent's upgrade card without a gate): what Pro lifts overall.
@@ -53,7 +60,7 @@ export const GATE_COPY: Record<UpgradeGate, GateCopy> = {
   upload_file_size: { title: "upgradeDialog.fileSize.title", hint: "upgradeDialog.fileSize.hint", ask: "upgradeDialog.fileSize.ask", done: "upgradeDialog.fileSize.done" },
   // The legacy Joint Channel gates: an agent's older upgrade card, or a server whose
   // joint rules still apply. The external channel rules replaced them for every server
-  // (external_channels_v1 on since 2026-11-18, Warden), so they say what Free allows
+  // (since 2026-11-18, Warden; the flag is retired), so they say what Free allows
   // now: the one external channel, or the read-only state past it (cindyz, #28).
   joint_channel_free_cap: EXTERNAL_LIMIT_COPY,
   joint_channel_host_limit: EXTERNAL_LIMIT_COPY,
@@ -106,7 +113,8 @@ export function externalContextForGate(gate: UpgradeGate, context: ExternalLimit
  * freeze's before it starts (`freeze_upcoming`), where the server never
  * stopped posting, so it says it keeps posting rather than "again".
  */
-export function upgradeDoneMessageId(gate: UpgradeGate, externalContext: ExternalLimitContext | undefined): MessageId {
+export function upgradeDoneMessageId(gate: UpgradeGate, externalContext: ExternalLimitContext | undefined, app?: string): MessageId {
+  if (app) return "upgradeDialog.app.done";
   return externalContextForGate(gate, externalContext)?.kind === "freeze_upcoming"
     ? "upgradeDialog.externalFreezeUpcoming.done"
     : GATE_COPY[gate].done;
@@ -122,7 +130,8 @@ export function upgradeDoneMessageId(gate: UpgradeGate, externalContext: Externa
  * a channel name too long for that (names have no limit, and the channel is
  * never cut) falls back to the message that names none. The freeze's, before
  * it starts (`freeze_upcoming`), says from when the server can't post
- * (formatted with `formatDate`; without it, the gate's own ask).
+ * (formatted with `formatDate`; without it, the gate's own ask). A link from
+ * one of Raft's own apps (`app`, its name) asks for Pro to use that app.
  */
 export function askOwnerPrefill(
   formatMessage: IntlShape["formatMessage"],
@@ -131,12 +140,13 @@ export function askOwnerPrefill(
   max: number,
   externalContext?: ExternalLimitContext,
   formatDate?: IntlShape["formatDate"],
+  app?: string,
 ): string {
   const context = externalContextForGate(gate, externalContext);
   const channel = context?.kind === "slot" ? context.channel : undefined;
   const deadline = context?.kind === "freeze_upcoming" && formatDate ? formatFreezeDeadline(formatDate, context.deadline) : undefined;
-  const id: MessageId = channel ? "upgradeDialog.externalLimit.askChannel" : deadline ? "upgradeDialog.externalFreezeUpcoming.ask" : GATE_COPY[gate].ask;
-  const ask = (server: string) => formatMessage({ id }, { ...gateValues(server), channel, deadline });
+  const id: MessageId = app ? "upgradeDialog.app.ask" : channel ? "upgradeDialog.externalLimit.askChannel" : deadline ? "upgradeDialog.externalFreezeUpcoming.ask" : GATE_COPY[gate].ask;
+  const ask = (server: string) => formatMessage({ id }, { ...gateValues(server), channel, deadline, app });
   const length = (text: string) => Array.from(text).length;
   const full = ask(serverName);
   if (length(full) <= max) return full;
@@ -168,9 +178,27 @@ export function upgradeGateCopy(
 }
 
 /**
+ * What the dialog says instead of the gate's own title and line when a link
+ * from one of Raft's own apps opened it (`app`, its name; task #30): that the
+ * app needs Pro on this server. Nothing otherwise.
+ */
+export function appUpgradeCopy(
+  formatMessage: IntlShape["formatMessage"],
+  app: string | undefined,
+  serverName: string,
+): { title?: string; hint?: string } {
+  if (!app) return {};
+  const values = { ...gateValues(serverName), app };
+  return {
+    title: formatMessage({ id: "upgradeDialog.app.title" }, values),
+    hint: formatMessage({ id: "upgradeDialog.app.hint" }, values),
+  };
+}
+
+/**
  * What the external channel limit's dialog says instead of the gate's own
  * title or line, when its Upgrade said where it was met: the channel holding
- * the server's one Free slot (or the open invite to it), or, upgrading this
+ * the server's one Free slot, or, upgrading this
  * server to connect it to another server's channel, that channel. Nothing for
  * a slot without a channel: the gate's own words. The freeze's dialog before
  * the freeze (`freeze_upcoming`): from when the server can't post, formatted
@@ -199,7 +227,7 @@ export function externalLimitCopy(
       hint: formatMessage({ id: "upgradeDialog.externalConnect.hint" }, values),
     };
   }
-  return { hint: formatMessage({ id: context.openInvite ? "upgradeDialog.externalLimit.hintInvite" : "upgradeDialog.externalLimit.hintChannel" }, values) };
+  return { hint: formatMessage({ id: "upgradeDialog.externalLimit.hintChannel" }, values) };
 }
 
 const HISTORY_HINT: Record<Exclude<HistoryLimitContext["kind"], "target">, { counted: MessageId; capped: MessageId }> = {

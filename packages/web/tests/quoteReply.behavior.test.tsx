@@ -2,14 +2,17 @@ import assert from "node:assert/strict";
 import "./helpers/domSetup";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import { QUOTE_REPLY_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import type { ResolvedInlineQuote, ResolvedInlineQuotesMap } from "@botiverse/raft-shared";
 import { toast } from "@botiverse/raft-ui";
+import { setToastManager } from "../src/components/toastBridge";
 
 import api from "../src/api/client";
+import InlineMarkdownPreview from "../src/components/markdown/InlineMarkdownPreview";
+import ForwardedBundleCard from "../src/components/message/ForwardedBundleCard";
 import MessageItem from "../src/components/message/MessageItem";
 import { QuoteReplyBlocks } from "../src/components/message/QuoteReplyBlocks";
 import { QuoteReplyPreview } from "../src/components/message/QuoteReplyPreview";
+import { resolveThreadHeaderOriginal, threadOriginalFirstLine } from "../src/features/thread/threadHeaderTitle";
 import {
   QuotedMessageLocalJumpContext,
   useQuoteJumpHighlightStore,
@@ -18,8 +21,9 @@ import { messageHoverToolbarActions } from "../src/components/message/MessageHov
 import { getMessageSelectionShortcutTarget } from "../src/components/message/messageSelectionShortcutUtils";
 import { emitSelectedTextQuote } from "../src/components/message/selectedTextQuote";
 import { MessageInput } from "../src/features/composer/MessageInput";
-import { useComposerQuoteStore } from "../src/features/composer/composerQuoteStore";
+import { rememberComposerQuoteMeta, useComposerQuoteStore } from "../src/features/composer/composerQuoteStore";
 import { clearDraftPendingFilesForTests, clearFailedSendMentionsForTests } from "../src/features/composer/draftPendingFilesCache";
+import { useAgentStore } from "../src/store/agentStore";
 import { useAuthStore } from "../src/store/authStore";
 import { useChannelStore } from "../src/store/channelStore";
 import { useMessageStore } from "../src/store/messageStore";
@@ -28,7 +32,6 @@ import {
   clearResolvedQuotesHydration,
   hydrateLiveMessageResolvedQuotes,
 } from "../src/store/resolvedQuotesHydrationStore";
-import { resetServerFeatureFlagsForTests, setServerFeatureFlagForTests } from "../src/store/serverFeatureFlags";
 import { useServerStore } from "../src/store/serverStore";
 import { TestIntlProvider } from "./helpers/intl";
 import { resetUploadCapability, withUploadCapability } from "./helpers/uploadCapability";
@@ -67,11 +70,10 @@ function resetAll() {
   clearResolvedQuotesHydration();
   clearDraftPendingFilesForTests();
   clearFailedSendMentionsForTests();
-  resetServerFeatureFlagsForTests();
   resetUploadCapability();
 }
 
-function seedStores(flagEnabled: boolean) {
+function seedStores() {
   useAuthStore.setState({
     user: { id: "user-1", email: "u@example.com", name: "artea", displayName: "Artea", composerSendKey: "enter" },
     initialized: true,
@@ -89,7 +91,6 @@ function seedStores(flagEnabled: boolean) {
     ],
     dmChannels: [],
   } as never);
-  setServerFeatureFlagForTests(SERVER_ID, QUOTE_REPLY_FEATURE_FLAG_KEY, flagEnabled);
 }
 
 const noop = () => {};
@@ -124,7 +125,7 @@ test("MessageHoverToolbar omits quote when flag off and places quote right after
 
 test("QuoteReplyBlocks renders interleaved multi-point verified quotes, triggers partial-jump passage highlight, and hides msg=<id> on degraded blocks", async () => {
   try {
-    seedStores(true);
+    seedStores();
     let getCalls = 0;
     api.get = (async () => {
       getCalls += 1;
@@ -161,7 +162,6 @@ test("QuoteReplyBlocks renders interleaved multi-point verified quotes, triggers
             <QuoteReplyBlocks
               {...baseMarkdownProps()}
               messageId="reply-multi-1"
-              quoteReplyEnabled={true}
               resolvedQuotes={resolvedQuotes}
               content={content}
             />
@@ -187,25 +187,106 @@ test("QuoteReplyBlocks renders interleaved multi-point verified quotes, triggers
     assert.ok(!degraded.textContent?.includes("msg=deadbeef"), "degraded quote must hide trailing msg=<id> line in Web UI");
     assert.equal(getCalls, 0, "verified/degraded HTTP-loaded message must never trigger extra fetch on mount");
 
-    // Clicking partial quote sets passage highlight alongside local jump
-    fireEvent.click(firstQuote);
+    // Each quote is a chip: a passage starts with "…", a whole message does not.
+    const firstChip = screen.getByTestId("message-quote-reply-reply-multi-1-chip");
+    const secondChip = screen.getByTestId("message-quote-reply-reply-multi-1-1-chip");
+    assert.equal(firstChip.querySelector("[data-quote-chip-excerpt]")?.textContent, "…follow raft design system");
+    assert.equal(secondChip.querySelector("[data-quote-chip-excerpt]")?.textContent, "keep agent read verbatim");
+    assert.equal(firstChip.tagName, "BUTTON");
+    assert.equal(firstChip.getAttribute("aria-label"), "Quote from Artea: …follow raft design system. Go to the quoted message");
+    assert.equal(firstChip.getAttribute("aria-expanded"), null, "no expanded state in the message");
+    assert.equal(firstQuote.querySelectorAll("[data-quote-chip]").length, 1, "only the chip, nothing under it");
+
+    // Pressing a partial quote's chip jumps straight to it and highlights the passage.
+    fireEvent.click(firstChip);
     assert.deepEqual(jumped, [SAMPLE_QUOTE_1.messageId]);
     assert.equal(useQuoteJumpHighlightStore.getState().target?.messageId, SAMPLE_QUOTE_1.messageId);
     assert.equal(useQuoteJumpHighlightStore.getState().target?.passage, "follow raft design system");
+    assert.equal(firstQuote.querySelectorAll("[data-quote-chip]").length, 1, "a press never opens anything in place");
 
-    // Clicking whole-message quote clears/does not set passage highlight for whole message
+    // A whole-message quote jumps without a passage highlight.
     useQuoteJumpHighlightStore.getState().clear();
-    fireEvent.click(secondQuote);
+    fireEvent.click(secondChip);
     assert.deepEqual(jumped, [SAMPLE_QUOTE_1.messageId, SAMPLE_QUOTE_2.messageId]);
     assert.equal(useQuoteJumpHighlightStore.getState().target, null);
+
+    // The message's content (what agents read) is untouched by the chip display.
+    assert.ok(!container.textContent?.includes("msg=54a733de"));
   } finally {
+    resetAll();
+  }
+});
+
+test("quote chip avatar never guesses: by the loaded message's sender, else only a single name match", () => {
+  const originalAgents = useAgentStore.getState().agents;
+  const originalChannelMessages = useMessageStore.getState().channelMessages;
+  try {
+    seedStores();
+    const member = (userId: string, displayName: string) => ({
+      userId, email: null, name: userId, displayName, description: null, avatarUrl: null, role: "member", joinedAt: "",
+    });
+    const agent = (id: string, displayName: string) => ({ id, name: id, displayName, avatarUrl: "pixel:robot" });
+    const samQuote: ResolvedInlineQuote = { ...SAMPLE_QUOTE_1, author: { type: "user", name: "Sam" } };
+    const sageQuote: ResolvedInlineQuote = { ...SAMPLE_QUOTE_2, author: { type: "agent", name: "Sage" } };
+    const renderChips = () => render(
+      <MemoryRouter initialEntries={["/s/raft/channel/chan-quote-1"]}>
+        <TestIntlProvider>
+          <QuoteReplyPreview messageId="m-avatar" blockIndex={0} excerpt="first" quote={samQuote} />
+          <QuoteReplyPreview messageId="m-avatar" blockIndex={1} excerpt="second" quote={sageQuote} />
+        </TestIntlProvider>
+      </MemoryRouter>,
+    );
+    const avatarOf = (testId: string) => screen.getByTestId(testId).querySelector("[data-quote-chip-avatar]");
+
+    // Two people and two agents share the quoted names, nothing loaded: no avatar, never a guess.
+    useServerStore.setState({ members: [member("u-sam-1", "Sam"), member("u-sam-2", "Sam")] } as never);
+    useAgentStore.setState({ agents: [agent("a-sage-1", "Sage"), agent("a-sage-2", "Sage")] } as never);
+    renderChips();
+    assert.ok(avatarOf("message-quote-reply-m-avatar") === null, "ambiguous person name: no avatar");
+    assert.ok(avatarOf("message-quote-reply-m-avatar-1") === null, "ambiguous agent name: no avatar");
+    assert.equal(screen.getByTestId("message-quote-reply-m-avatar").querySelector("[data-quote-chip-author]")?.textContent, "Sam");
+    cleanup();
+
+    // No one by that name: no avatar either.
+    useServerStore.setState({ members: [member("u-kim", "Kim")] } as never);
+    useAgentStore.setState({ agents: [] } as never);
+    renderChips();
+    assert.ok(avatarOf("message-quote-reply-m-avatar") === null, "unknown person: no avatar");
+    assert.ok(avatarOf("message-quote-reply-m-avatar-1") === null, "unknown agent: no avatar");
+    cleanup();
+
+    // Exactly one with that name: their avatar.
+    useServerStore.setState({ members: [member("u-sam-1", "Sam"), member("u-kim", "Kim")] } as never);
+    useAgentStore.setState({ agents: [agent("a-sage-1", "Sage")] } as never);
+    renderChips();
+    assert.ok(avatarOf("message-quote-reply-m-avatar") !== null, "single person match shows the avatar");
+    assert.ok(avatarOf("message-quote-reply-m-avatar-1") !== null, "single agent match shows the avatar");
+    cleanup();
+
+    // Names are ambiguous, but the quoted message is loaded: its sender, by id.
+    useServerStore.setState({ members: [member("u-sam-1", "Sam"), member("u-sam-2", "Sam")] } as never);
+    useAgentStore.setState({ agents: [agent("a-sage-1", "Sage"), agent("a-sage-2", "Sage")] } as never);
+    useMessageStore.setState({
+      channelMessages: {
+        [CHANNEL_ID]: [
+          { id: SAMPLE_QUOTE_1.messageId, channelId: CHANNEL_ID, senderType: "user", senderId: "u-sam-2", senderName: "Sam", content: "first", createdAt: SAMPLE_QUOTE_1.createdAt },
+          { id: SAMPLE_QUOTE_2.messageId, channelId: CHANNEL_ID, senderType: "agent", senderId: "a-sage-1", senderName: "Sage", content: "second", createdAt: SAMPLE_QUOTE_2.createdAt },
+        ],
+      },
+    } as never);
+    renderChips();
+    assert.ok(avatarOf("message-quote-reply-m-avatar") !== null, "loaded message: the sender's avatar");
+    assert.ok(avatarOf("message-quote-reply-m-avatar-1") !== null, "loaded agent message: the sender's avatar");
+  } finally {
+    useAgentStore.setState({ agents: originalAgents });
+    useMessageStore.setState({ channelMessages: originalChannelMessages });
     resetAll();
   }
 });
 
 test("hydrateLiveMessageResolvedQuotes upgrades a WS-received message via per-viewer GET /messages/:id/resolved-quotes", async () => {
   try {
-    seedStores(true);
+    seedStores();
     const requestedUrls: string[] = [];
     api.get = (async (url: string) => {
       requestedUrls.push(url);
@@ -219,7 +300,6 @@ test("hydrateLiveMessageResolvedQuotes upgrades a WS-received message via per-vi
           <QuoteReplyBlocks
             {...baseMarkdownProps()}
             messageId="ws-live-1"
-            quoteReplyEnabled={true}
             resolvedQuotes={undefined}
             content={liveContent}
           />
@@ -244,18 +324,24 @@ test("hydrateLiveMessageResolvedQuotes upgrades a WS-received message via per-vi
 
 test("QuoteReplyPreview shows one uniform toast for every 404 (missing/private/DM/history_limited)", async () => {
   try {
-    seedStores(true);
+    seedStores();
+    const traceId = "b".repeat(32);
     api.get = (async () => {
-      const error = new Error("Not found") as Error & { response?: { status: number } };
-      error.response = { status: 404 };
+      const error = new Error("Not found") as Error & { response?: { status: number; headers: Record<string, string> } };
+      error.response = { status: 404, headers: { "x-trace-id": traceId } };
       throw error;
     }) as typeof api.get;
 
+    // Through the app's toast bridge: an info toast that carries the failed read's trace id (bug #555).
     const toasts: string[] = [];
-    toast.info = ((msg: string) => {
-      toasts.push(String(msg));
+    const traceIds: Array<string | undefined> = [];
+    setToastManager({ add: (shown) => {
+      if (shown.type === "info") {
+        toasts.push(shown.title);
+        traceIds.push(shown.data?.traceId);
+      }
       return "";
-    }) as typeof toast.info;
+    } });
 
     render(
       <MemoryRouter initialEntries={["/s/raft/channel/chan-quote-1"]}>
@@ -270,19 +356,21 @@ test("QuoteReplyPreview shows one uniform toast for every 404 (missing/private/D
       </MemoryRouter>,
     );
 
-    fireEvent.click(screen.getByTestId("message-quote-reply-reply-404"));
+    fireEvent.click(screen.getByTestId("message-quote-reply-reply-404-chip"));
     await waitFor(() => {
       assert.equal(toasts.length, 1);
     });
     assert.match(toasts[0]!, /isn't available/i);
+    assert.deepEqual(traceIds, [traceId]);
   } finally {
+    setToastManager(null);
     resetAll();
   }
 });
 
 test("MessageItem hides Quote when right-clicking inside [data-quote-reply-preview] and shows Quote on body right-click", async () => {
   try {
-    seedStores(true);
+    seedStores();
     const replyMsg: Message = {
       id: "msg-with-quote-1",
       channelId: CHANNEL_ID,
@@ -366,7 +454,7 @@ test("MessageInput serializes ComposerQuoteBar directly into unified `> ...\\n> 
     const sentCalls: Array<{ channelId: string; content: string }> = [];
     const optimisticCalls: Message[] = [];
     try {
-      seedStores(true);
+      seedStores();
       useMessageStore.setState({
         addOptimisticMessage: (msg: Message) => {
           optimisticCalls.push(msg);
@@ -424,10 +512,10 @@ test("MessageInput serializes ComposerQuoteBar directly into unified `> ...\\n> 
   });
 });
 
-test("MessageInput preserves legacy plain `> ...` insertion when quote_reply_v0 is off", async () => {
+test("MessageInput falls back to plain `> ...` insertion when quoting without source metadata", async () => {
   await withUploadCapability(async () => {
     try {
-      seedStores(false);
+      seedStores();
       render(
         <MemoryRouter initialEntries={["/s/raft/channel/chan-quote-1"]}>
           <TestIntlProvider>
@@ -437,7 +525,48 @@ test("MessageInput preserves legacy plain `> ...` insertion when quote_reply_v0 
       );
 
       act(() => {
-        emitSelectedTextQuote(CHANNEL_ID, "legacy quoted words", {
+        emitSelectedTextQuote(CHANNEL_ID, "plain quoted words");
+      });
+
+      const textarea = screen.getByTestId("composer-textarea") as HTMLTextAreaElement;
+      await waitFor(() => {
+        assert.equal(textarea.value, "> plain quoted words\n\n");
+      });
+      assert.ok(screen.queryByTestId("composer-quote-bar") === null);
+    } finally {
+      resetAll();
+    }
+  });
+});
+
+test("MessageInput supports calm stacked quotes, inline insert-below button, empty-row Backspace, ArrowUp intro line, and optimistic resolvedQuotes", async () => {
+  await withUploadCapability(async () => {
+    const originalSend = useMessageStore.getState().sendMessage;
+    const originalAddOptimistic = useMessageStore.getState().addOptimisticMessage;
+    const sentCalls: Array<{ channelId: string; content: string }> = [];
+    const optimisticCalls: Message[] = [];
+    try {
+      seedStores();
+      useMessageStore.setState({
+        drafts: {},
+        addOptimisticMessage: (msg: Message) => { optimisticCalls.push(msg); },
+        sendMessage: async (channelId: string, content: string): Promise<SendMessageResult> => {
+          sentCalls.push({ channelId, content });
+          return { messageId: "sent-multi-1", pendingMentionActions: [], unresolvedMentionHandles: [] };
+        },
+      });
+
+      render(
+        <MemoryRouter initialEntries={["/s/raft/channel/chan-quote-1"]}>
+          <TestIntlProvider>
+            <MessageInput channelId={CHANNEL_ID} channelName="proj-chat" />
+          </TestIntlProvider>
+        </MemoryRouter>,
+      );
+
+      // Quote 1 + Quote 2 back-to-back -> stacked strips, quiet counter stays hidden below 7
+      act(() => {
+        emitSelectedTextQuote(CHANNEL_ID, "first quoted point", {
           messageId: SAMPLE_QUOTE_1.messageId,
           authorName: "Artea",
           authorType: "user",
@@ -445,14 +574,459 @@ test("MessageInput preserves legacy plain `> ...` insertion when quote_reply_v0 
           isPartial: true,
         });
       });
-
-      const textarea = screen.getByTestId("composer-textarea") as HTMLTextAreaElement;
-      await waitFor(() => {
-        assert.equal(textarea.value, "> legacy quoted words\n\n");
+      act(() => {
+        emitSelectedTextQuote(CHANNEL_ID, "second quoted point", {
+          messageId: SAMPLE_QUOTE_2.messageId,
+          authorName: "Sage",
+          authorType: "agent",
+          createdAt: SAMPLE_QUOTE_2.createdAt,
+          isPartial: false,
+        });
       });
-      assert.ok(screen.queryByTestId("composer-quote-bar") === null);
+
+      await waitFor(() => {
+        assert.ok(screen.getByTestId("composer-quote-card-0"));
+        assert.ok(screen.getByTestId("composer-quote-card-1"));
+        assert.ok(screen.getByTestId("composer-quote-insert-below-0"));
+        assert.ok(screen.queryByTestId("composer-quote-insert-below-1") === null, "bottom quote already has trailing textarea below it");
+        assert.ok(screen.queryByTestId("composer-quote-count") === null, "quiet counter stays hidden below 7 quotes");
+      });
+
+      // Open interleaved gap below Q1, then press Backspace in the empty row ->
+      // must remove ONLY the empty row and NEVER arm or delete Q1.
+      fireEvent.click(screen.getByTestId("composer-quote-insert-below-0"));
+      const emptyMidBox = screen.getByTestId("composer-textarea") as HTMLTextAreaElement;
+      assert.equal(emptyMidBox.value, "");
+      emptyMidBox.setSelectionRange(0, 0);
+      fireEvent.keyDown(emptyMidBox, { key: "Backspace" });
+      await waitFor(() => {
+        assert.equal(screen.getByTestId("composer-quote-blocks").getAttribute("data-quote-count"), "2");
+        assert.ok(screen.getByTestId("composer-quote-insert-below-0"), "empty interleaved row collapsed cleanly");
+        assert.equal(screen.getByTestId("composer-quote-card-0").getAttribute("data-quote-armed"), null);
+      });
+
+      // Press ArrowUp at caret 0 when no earlier text block exists -> seamlessly opens intro line above Q1
+      const bottomBoxBeforeIntro = screen.getByTestId("composer-textarea") as HTMLTextAreaElement;
+      bottomBoxBeforeIntro.setSelectionRange(0, 0);
+      fireEvent.keyDown(bottomBoxBeforeIntro, { key: "ArrowUp" });
+      const topBox = screen.getByTestId("composer-textarea") as HTMLTextAreaElement;
+      assert.equal(topBox.getAttribute("aria-label"), "Reply before quote from Artea");
+      fireEvent.change(topBox, { target: { value: "Two quick thoughts:" } });
+
+      // Insert interleaved reply between Q1 and Q2 via native inline icon button
+      fireEvent.click(screen.getByTestId("composer-quote-insert-below-0"));
+      const midBox = screen.getByTestId("composer-textarea") as HTMLTextAreaElement;
+      assert.equal(midBox.getAttribute("aria-label"), "Reply below quote from Artea");
+      fireEvent.change(midBox, { target: { value: "Reply to first." } });
+      assert.ok(screen.queryByTestId("composer-quote-insert-below-0") === null, "inline insert button hides once reply text exists below Q1");
+
+      // Type trailing reply below Q2
+      const trailingBoxes = Array.from(document.querySelectorAll("textarea[data-composer-block-id]")) as HTMLTextAreaElement[];
+      const trailingBox = trailingBoxes[trailingBoxes.length - 1]!;
+      assert.equal(trailingBox.getAttribute("aria-label"), "Reply below quote from Sage");
+      fireEvent.focus(trailingBox);
+      fireEvent.change(trailingBox, { target: { value: "Reply to second." } });
+
+      // Draft persists live in messageStore.drafts[channelId]
+      assert.equal(
+        useMessageStore.getState().drafts[CHANNEL_ID],
+        [
+          "Two quick thoughts:",
+          "",
+          "> first quoted point",
+          "> msg=54a733de",
+          "",
+          "Reply to first.",
+          "",
+          "> second quoted point",
+          "> msg=99bbccdd",
+          "",
+          "Reply to second.",
+        ].join("\n"),
+      );
+
+      fireEvent.keyDown(trailingBox, { key: "Enter" });
+      await waitFor(() => {
+        assert.equal(sentCalls.length, 1);
+      });
+      assert.equal(sentCalls[0]!.content, [
+        "Two quick thoughts:",
+        "",
+        "> first quoted point",
+        "> msg=54a733de",
+        "",
+        "Reply to first.",
+        "",
+        "> second quoted point",
+        "> msg=99bbccdd",
+        "",
+        "Reply to second.",
+      ].join("\n"));
+      assert.equal(optimisticCalls[0]?.resolvedQuotes?.["0"]?.messageId, SAMPLE_QUOTE_1.messageId);
+      assert.equal(optimisticCalls[0]?.resolvedQuotes?.["1"]?.messageId, SAMPLE_QUOTE_2.messageId);
     } finally {
+      useMessageStore.setState({
+        drafts: {},
+        sendMessage: originalSend,
+        addOptimisticMessage: originalAddOptimistic,
+      });
       resetAll();
     }
+  });
+});
+
+test("MessageInput shows every quote, at the top or between paragraphs, as the same chip with a labelled × and full width on a phone", async () => {
+  await withUploadCapability(async () => {
+    try {
+      seedStores();
+      rememberComposerQuoteMeta({
+        messageId: SAMPLE_QUOTE_1.messageId,
+        authorName: "Artea",
+        authorType: "user",
+        excerpt: "follow raft design system",
+        isPartial: true,
+        createdAt: SAMPLE_QUOTE_1.createdAt,
+      });
+      rememberComposerQuoteMeta({
+        messageId: SAMPLE_QUOTE_2.messageId,
+        authorName: "Sage",
+        authorType: "agent",
+        excerpt: "keep agent read verbatim",
+        isPartial: false,
+        createdAt: SAMPLE_QUOTE_2.createdAt,
+      });
+      useMessageStore.setState({
+        drafts: {
+          [CHANNEL_ID]: [
+            "> follow raft design system",
+            "> msg=54a733de",
+            "",
+            "Agreed on design.",
+            "",
+            "> keep agent read verbatim",
+            "> msg=99bbccdd",
+            "",
+            "Agreed on AX.",
+          ].join("\n"),
+        },
+      });
+
+      render(
+        <MemoryRouter initialEntries={["/s/raft/channel/chan-quote-1"]}>
+          <TestIntlProvider>
+            <MessageInput channelId={CHANNEL_ID} channelName="proj-chat" />
+          </TestIntlProvider>
+        </MemoryRouter>,
+      );
+
+      const top = await screen.findByTestId("composer-quote-card-0");
+      const inline = screen.getByTestId("composer-quote-card-1");
+      const topChip = top.querySelector("[data-quote-chip]")!;
+      const inlineChip = inline.querySelector("[data-quote-chip]")!;
+
+      // One style: a quote between paragraphs is the same filled chip as one at the top.
+      assert.equal(topChip.className, inlineChip.className);
+      assert.match(topChip.className, /\bbg-fill-muted\b/);
+      assert.match(topChip.className, /\brounded-chip\b/);
+
+      // Phone (the type scale's phone: below md or a touch screen) makes every chip
+      // the full width of the input so the × line up; desktop hugs up to 360px.
+      assert.match(topChip.className, /(^|\s)w-full(\s|$)/);
+      assert.match(topChip.className, /md:pointer-fine:w-fit/);
+      assert.match(topChip.className, /md:pointer-fine:max-w-\[360px\]/);
+
+      // Footnote type, muted ink; a passage starts with "…", a whole message does not.
+      const jump = topChip.querySelector("button")!;
+      assert.match(jump.className, /\btext-footnote\b/);
+      assert.match(jump.className, /\btext-foreground-muted\b/);
+      assert.equal(top.querySelector("[data-quote-chip-excerpt]")?.textContent, "…follow raft design system");
+      assert.equal(inline.querySelector("[data-quote-chip-excerpt]")?.textContent, "keep agent read verbatim");
+      assert.equal(top.querySelector("[data-quote-chip-author]")?.textContent, "Artea");
+
+      // One quote to a screen reader, with its controls inside: jump and ×.
+      assert.equal(top.getAttribute("role"), "group");
+      assert.equal(top.getAttribute("aria-label"), "Quote from Artea: …follow raft design system");
+      assert.equal(inline.getAttribute("aria-label"), "Quote from Sage: keep agent read verbatim");
+      assert.equal(jump.getAttribute("aria-label"), "Jump to quoted message from Artea");
+
+      // × is always there (no hover-only opacity), inside the chip, a focusable labelled button.
+      const remove = screen.getByTestId("composer-quote-clear");
+      assert.equal(remove.tagName, "BUTTON");
+      assert.equal(remove.getAttribute("aria-label"), "Remove quote");
+      assert.ok(topChip.contains(remove));
+      assert.doesNotMatch(remove.className, /opacity-0/);
+      remove.focus();
+      assert.ok(document.activeElement === remove, "× takes keyboard focus");
+      assert.ok(inlineChip.contains(screen.getByTestId("composer-quote-remove-1")));
+
+      fireEvent.click(remove);
+      await waitFor(() => {
+        assert.equal(screen.getByTestId("composer-quote-blocks").getAttribute("data-quote-count"), "1");
+      });
+    } finally {
+      useMessageStore.setState({ drafts: {} });
+      resetAll();
+    }
+  });
+});
+
+test("MessageInput allows multi-excerpt from same message, rejects exact duplicate, enforces 10-quote cap, and supports two-step Backspace", async () => {
+  await withUploadCapability(async () => {
+    const shownToasts: Array<{ title: string; type?: string }> = [];
+    setToastManager({
+      add: (shown) => {
+        shownToasts.push({ title: shown.title, type: shown.type });
+        return "";
+      },
+    });
+    try {
+      seedStores();
+      useMessageStore.setState({ drafts: {} });
+
+      render(
+        <MemoryRouter initialEntries={["/s/raft/channel/chan-quote-1"]}>
+          <TestIntlProvider>
+            <MessageInput channelId={CHANNEL_ID} channelName="proj-chat" />
+          </TestIntlProvider>
+        </MemoryRouter>,
+      );
+
+      // Same messageId, 2 different excerpts -> both allowed
+      act(() => {
+        emitSelectedTextQuote(CHANNEL_ID, "first sentence from same message", {
+          messageId: SAMPLE_QUOTE_1.messageId,
+          authorName: "Artea",
+          authorType: "user",
+          createdAt: SAMPLE_QUOTE_1.createdAt,
+          isPartial: true,
+        });
+      });
+      act(() => {
+        emitSelectedTextQuote(CHANNEL_ID, "second sentence from same message", {
+          messageId: SAMPLE_QUOTE_1.messageId,
+          authorName: "Artea",
+          authorType: "user",
+          createdAt: SAMPLE_QUOTE_1.createdAt,
+          isPartial: true,
+        });
+      });
+      await waitFor(() => {
+        assert.equal(screen.getByTestId("composer-quote-blocks").getAttribute("data-quote-count"), "2");
+      });
+
+      // Exact same (messageId, normalized excerpt) -> rejected with info toast
+      act(() => {
+        emitSelectedTextQuote(CHANNEL_ID, "  FIRST   sentence from same message ", {
+          messageId: SAMPLE_QUOTE_1.messageId,
+          authorName: "Artea",
+          authorType: "user",
+          createdAt: SAMPLE_QUOTE_1.createdAt,
+          isPartial: true,
+        });
+      });
+      assert.equal(screen.getByTestId("composer-quote-blocks").getAttribute("data-quote-count"), "2");
+      assert.ok(shownToasts.some((t) => t.type === "info" && /already quoted/i.test(t.title)));
+
+      // Two-step Backspace at caret 0 below card 1: 1st press arms (the chip turns
+      // danger-soft with a danger ring and the hint follows it), 2nd removes
+      const textarea = screen.getByTestId("composer-textarea") as HTMLTextAreaElement;
+      textarea.setSelectionRange(0, 0);
+      fireEvent.keyDown(textarea, { key: "Backspace" });
+      await waitFor(() => {
+        const armedCard = screen.getByTestId("composer-quote-card-1");
+        assert.equal(armedCard.getAttribute("data-quote-armed"), "true");
+        const armedChip = armedCard.querySelector("[data-quote-chip]")!;
+        assert.match(armedChip.className, /\bbg-danger-soft\b/);
+        assert.match(armedChip.className, /\binset-ring-danger-strong\b/);
+        assert.doesNotMatch(armedChip.className, /\bbg-fill-muted\b/);
+        assert.ok(armedChip.textContent?.includes("Artea"), "the author stays whole on the armed chip");
+        assert.match(screen.getByTestId("composer-quote-armed-hint-1").textContent ?? "", /again to remove/i);
+        const restingChip = screen.getByTestId("composer-quote-card-0").querySelector("[data-quote-chip]")!;
+        assert.match(restingChip.className, /\bbg-fill-muted\b/);
+        assert.equal(screen.getByTestId("composer-quote-card-0").getAttribute("data-quote-armed"), null);
+      });
+      fireEvent.keyDown(textarea, { key: "Backspace" });
+      await waitFor(() => {
+        assert.equal(screen.getByTestId("composer-quote-blocks").getAttribute("data-quote-count"), "1");
+      });
+
+      // Fill up to 10 quotes, then 11th triggers warning toast
+      for (let i = 2; i <= 10; i += 1) {
+        const hex = i.toString(16).padStart(8, "0");
+        act(() => {
+          emitSelectedTextQuote(CHANNEL_ID, `point #${i}`, {
+            messageId: `${hex}-1111-4222-8333-1234567890ab`,
+            authorName: "Artea",
+            authorType: "user",
+            createdAt: SAMPLE_QUOTE_1.createdAt,
+            isPartial: true,
+          });
+        });
+      }
+      await waitFor(() => {
+        assert.equal(screen.getByTestId("composer-quote-count").textContent, "10/10");
+      });
+
+      act(() => {
+        emitSelectedTextQuote(CHANNEL_ID, "eleventh point", {
+          messageId: "0000000b-1111-4222-8333-1234567890ab",
+          authorName: "Artea",
+          authorType: "user",
+          createdAt: SAMPLE_QUOTE_1.createdAt,
+          isPartial: true,
+        });
+      });
+      assert.equal(screen.getByTestId("composer-quote-blocks").getAttribute("data-quote-count"), "10");
+      assert.ok(shownToasts.some((t) => t.type === "warning" && /10/.test(t.title)));
+    } finally {
+      setToastManager(null);
+      useMessageStore.setState({ drafts: {} });
+      resetAll();
+    }
+  });
+});
+
+test("MessageInput persists structured quotes across unmount/remount and restores all quotes on send failure", async () => {
+  await withUploadCapability(async () => {
+    const originalSend = useMessageStore.getState().sendMessage;
+    const originalAddOptimistic = useMessageStore.getState().addOptimisticMessage;
+    const originalRemoveOptimistic = useMessageStore.getState().removeOptimisticMessage;
+    try {
+      seedStores();
+      useMessageStore.setState({
+        drafts: {},
+        addOptimisticMessage: noop,
+        removeOptimisticMessage: noop,
+        sendMessage: async () => {
+          throw new Error("network down");
+        },
+      });
+
+      const firstRender = render(
+        <MemoryRouter initialEntries={["/s/raft/channel/chan-quote-1"]}>
+          <TestIntlProvider>
+            <MessageInput channelId={CHANNEL_ID} channelName="proj-chat" />
+          </TestIntlProvider>
+        </MemoryRouter>,
+      );
+
+      act(() => {
+        emitSelectedTextQuote(CHANNEL_ID, "persisted quote excerpt", {
+          messageId: SAMPLE_QUOTE_1.messageId,
+          authorName: "Artea",
+          authorType: "user",
+          createdAt: SAMPLE_QUOTE_1.createdAt,
+          isPartial: true,
+        });
+      });
+      await waitFor(() => {
+        assert.ok(screen.getByTestId("composer-quote-bar"));
+      });
+      fireEvent.change(screen.getByTestId("composer-textarea"), { target: { value: "Draft reply" } });
+
+      // Unmount (channel switch / reload) and remount with only drafts[channelId] persisted
+      firstRender.unmount();
+
+      render(
+        <MemoryRouter initialEntries={["/s/raft/channel/chan-quote-1"]}>
+          <TestIntlProvider>
+            <MessageInput channelId={CHANNEL_ID} channelName="proj-chat" />
+          </TestIntlProvider>
+        </MemoryRouter>,
+      );
+
+      await waitFor(() => {
+        assert.ok(screen.getByTestId("composer-quote-bar"));
+      });
+      assert.ok(screen.getByTestId("composer-quote-bar").textContent?.includes("Artea"));
+      assert.ok(screen.getByTestId("composer-quote-bar").textContent?.includes("persisted quote excerpt"));
+      assert.equal((screen.getByTestId("composer-textarea") as HTMLTextAreaElement).value, "Draft reply");
+
+      // Trigger failing send -> quote card + reply text must restore intact
+      fireEvent.keyDown(screen.getByTestId("composer-textarea"), { key: "Enter" });
+      await waitFor(() => {
+        assert.ok(screen.getByTestId("composer-quote-bar"));
+        assert.equal((screen.getByTestId("composer-textarea") as HTMLTextAreaElement).value, "Draft reply");
+      });
+
+      // Removing the last quote card returns to stock 0-quote textarea with reply text preserved
+      fireEvent.click(screen.getByTestId("composer-quote-clear"));
+      await waitFor(() => {
+        assert.ok(screen.queryByTestId("composer-quote-blocks") === null);
+        assert.equal((screen.getByTestId("composer-textarea") as HTMLTextAreaElement).value, "Draft reply");
+      });
+    } finally {
+      useMessageStore.setState({
+        drafts: {},
+        sendMessage: originalSend,
+        addOptimisticMessage: originalAddOptimistic,
+        removeOptimisticMessage: originalRemoveOptimistic,
+      });
+      resetAll();
+    }
+  });
+});
+
+test("InlineMarkdownPreview, ForwardedBundleCard, and threadHeaderTitle never leak raw > msg=<id> refs", () => {
+  const quoteReply = "> Status page banner goes live at 9:00 PT\n> msg=c54e1234\n\nCan we move it to **8:30** so it's up before the flags flip?";
+
+  // InlineMarkdownPreview (Activity, QuotedMessageCard, TaskSource, HistoryPaywall, AgentDMConversationCard)
+  const previewView = render(
+    <TestIntlProvider>
+      <InlineMarkdownPreview markdown={quoteReply} />
+    </TestIntlProvider>,
+  );
+  assert.equal(previewView.container.textContent, "Can we move it to 8:30 so it's up before the flags flip?");
+  previewView.unmount();
+
+  // Collapsed legacy preview passed to InlineMarkdownPreview
+  const legacyView = render(
+    <TestIntlProvider>
+      <InlineMarkdownPreview markdown="> Status page banner goes live at 9:00 PT > msg=c54e1…" />
+    </TestIntlProvider>,
+  );
+  assert.equal(legacyView.container.textContent, "Status page banner goes live at 9:00 PT…");
+  legacyView.unmount();
+
+  // ForwardedBundleCard preserves the blockquote cleanly while hiding `> msg=<id>`
+  const forwardView = render(
+    <TestIntlProvider>
+      <ForwardedBundleCard
+        metadata={{
+          kind: "forwarded-bundle",
+          forwardedItems: [
+            {
+              sourceMessageId: "m-fwd-1",
+              sourceAuthorSnapshot: { type: "user", name: "Maya Chen" },
+              contentSnapshot: quoteReply,
+            },
+          ],
+        }}
+      />
+    </TestIntlProvider>,
+  );
+  const forwardText = forwardView.container.textContent ?? "";
+  assert.ok(forwardText.includes("Status page banner goes live at 9:00 PT"), forwardText);
+  assert.ok(forwardText.includes("Can we move it to 8:30"), forwardText);
+  assert.ok(!forwardText.includes("msg=c54e1234"), forwardText);
+  forwardView.unmount();
+
+  // Thread header title (both loaded parent and glimpse preview)
+  const formatMessage = (({ id }: { id: string }) => id) as Parameters<typeof threadOriginalFirstLine>[1];
+  assert.equal(
+    threadOriginalFirstLine({ content: quoteReply }, formatMessage),
+    "Can we move it to 8:30 so it's up before the flags flip?",
+  );
+  const headerFromGlimpse = resolveThreadHeaderOriginal({
+    parentMessage: null,
+    glimpse: { senderType: "user", senderId: "u-maya", senderName: "Maya Chen", preview: quoteReply },
+    unavailable: false,
+    senderName: "Maya Chen",
+    formatMessage,
+  });
+  assert.deepEqual(headerFromGlimpse, {
+    state: "shown",
+    sender: "Maya Chen",
+    text: "Can we move it to 8:30 so it's up before the flags flip?",
   });
 });

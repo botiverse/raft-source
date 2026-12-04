@@ -205,9 +205,9 @@ test("page_viewed carries only a route name for tracked in-server pages", () => 
   assert.deepEqual(pageRouteFor("/s/acme/settings"), { route: "settings" });
   assert.deepEqual(pageRouteFor("/s/acme/settings/anything-typed-here"), { route: "settings" }, "unknown tabs are dropped");
   assert.deepEqual(pageRouteFor("/s/acme/settings/mcp"), { route: "settings" }, "a retired tab is a redirect, not a tab view");
-  assert.deepEqual(pageRouteFor("/s/acme/settings/applications", true), { route: "settings", settingsTab: "integrations" }, "a guest's Applications is the tab `integrations` under another path");
-  assert.deepEqual(pageRouteFor("/s/acme/settings/applications"), { route: "settings" }, "for everyone else Applications redirects to the Apps page");
-  for (const redirecting of ["integrations", "mcp", "mcp-servers", "browser", "moderation"]) {
+  assert.deepEqual(pageRouteFor("/s/acme/settings/applications"), { route: "settings" }, "Applications redirects everywhere, the host shell too (to the Apps page; a guest to App authorizations)");
+  assert.deepEqual(pageRouteFor("/s/acme/settings/app-authorizations"), { route: "settings", settingsTab: "authorized-accounts" }, "App authorizations keeps its first tab id");
+  for (const redirecting of ["integrations", "mcp", "mcp-servers", "browser", "moderation", "authorized-accounts"]) {
     assert.deepEqual(pageRouteFor(`/s/acme/settings/${redirecting}`, true), { route: "settings" }, `${redirecting} redirects: the target is the one counted`);
   }
   assert.deepEqual(pageRouteFor("/s/acme/settings/server-labs"), { route: "settings", settingsTab: "labs" }, "an alias that shows a tab without redirecting");

@@ -245,6 +245,7 @@ test("setup gate opens only after a computer is BOTH online and has reported run
       hostname: "gate-box",
       os: "linux",
       daemonVersion: "0.0.0-test",
+      computerVersion: "1.0.53",
     }));
 
     await waitFor(

@@ -83,14 +83,15 @@ export function ChoiceFieldControl({ id, field, value, issue, disabled, onChange
     ...field.options.map((option) => ({
       value: option.value,
       label: textOf(option.label),
-      ...(option.description ? { description: textOf(option.description) } : {}),
+      // The sender's words about an option, not helper text with a reason: the item's data line.
+      ...(option.description ? { meta: textOf(option.description) } : {}),
     })),
     ...(other ? [{
       value: OTHER,
       // Marked, so a tap on it is told from a tap on an option.
       label: <span data-action-card-choice-other="">{textOf(other.label)}</span>,
       searchText: textOf(other.label),
-      ...(other.description ? { description: textOf(other.description) } : {}),
+      ...(other.description ? { meta: textOf(other.description) } : {}),
     }] : []),
   ], [field.options, other, textOf]);
   const withOther = useCallback((selected: string[], chosen: boolean): ActionCardChoiceValue => (

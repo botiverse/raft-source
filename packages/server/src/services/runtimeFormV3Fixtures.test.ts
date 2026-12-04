@@ -130,6 +130,8 @@ const fixtures = async (): Promise<Record<string, unknown>> => ({
   "codex.option-source.reasoning-effort.v3.json": await v3Source("codex", "reasoningEffort", CODEX_LIVE),
   // #wg-runtime-form:#27: a key only for a model with two or more named fast tiers.
   "codex.option-source.speed.v3.json": await v3Source("codex", "speed", CODEX_TIERED_LIVE),
+  // Task #113: the static Codex access select.
+  "codex.option-source.codex-access.v3.json": await v3Source("codex", "codexAccess", CODEX_LIVE),
   "grok.form.v3.json": v3("grok", buildRuntimeFormV2("grok")),
   "claude.form.v3.json": v3("claude", buildRuntimeFormV2("claude")),
   "claude.edit.v3.json": v3("claude", edit("claude", {

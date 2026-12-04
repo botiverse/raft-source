@@ -17,7 +17,7 @@ function elapsedMs(since: number): number {
 /**
  * Socket catch-up (services/syncHorizon.ts has the full contract).
  *
- * `sync:resume` { lastSeq, sinceHorizon?, heldIds? } -> `sync:resume:response`
+ * `sync:resume` { lastSeq, sinceHorizon?, heldIds?, cause? } -> `sync:resume:response`
  *   { messages, currentSeq, hasMore, horizon, horizonReset }.
  * Older clients send { lastSeq } and read { messages, currentSeq, hasMore }:
  * for them the rows are unchanged; `horizon` / `horizonReset` are additive.
@@ -40,6 +40,9 @@ function elapsedMs(since: number): number {
  * ids, or over the cap) is ignored as a whole (traced: held_ids_invalid), and
  * so is a list without a valid sinceHorizon. Older servers ignore the field;
  * older clients do not send it.
+ * `cause` (telemetry only, the trace event's `cause`): "load" for the first
+ * resume after the client adopted a fresh start (page load, server switch,
+ * re-sign-in), "reconnect" for a later one; anything else is left out.
  *
  * `sync:horizon` (ack) -> { horizon }: the current horizon only, no message
  * access; a client that already holds its messages (a fresh page load) takes
@@ -53,10 +56,11 @@ export function attachSyncHandlers(
 
   socket.on("sync:resume", async (payload: unknown) => {
     // Same guard as before the horizon: older clients' payloads behave as they did.
-    const { lastSeq, sinceHorizon: rawSinceHorizon, heldIds: rawHeldIds } = (payload ?? {}) as {
+    const { lastSeq, sinceHorizon: rawSinceHorizon, heldIds: rawHeldIds, cause: rawCause } = (payload ?? {}) as {
       lastSeq: number;
       sinceHorizon?: unknown;
       heldIds?: unknown;
+      cause?: unknown;
     };
     if (!lastSeq || lastSeq <= 0) return;
     if (!serverId) return;
@@ -74,6 +78,8 @@ export function attachSyncHandlers(
     let queryMs: number | undefined;
     // The step a failure happened in: drizzle wraps a database error in a bare `Error`.
     let stage: "plan" | "query" | "context" | "answer" = "plan";
+    // Telemetry only: a value this server does not know is left out.
+    const causeAttr = rawCause === "load" || rawCause === "reconnect" ? { cause: rawCause } : {};
 
     try {
       // The plan's history window, as on every other read: a Free server's
@@ -107,6 +113,7 @@ export function attachSyncHandlers(
       observeSyncResumeReplay({ pageCount, lateCount: missed.length - pageCount, horizonReset: result.horizonReset });
       recordTraceEvent("server.socket.sync_resume", {
         outcome: "ok",
+        ...causeAttr,
         horizon_requested: Boolean(sinceHorizon),
         since_horizon_invalid: sinceHorizonInvalid,
         late_count: result.lateCount,
@@ -133,6 +140,7 @@ export function attachSyncHandlers(
       syncResumeTotal.labels("error").inc();
       recordTraceEvent("server.socket.sync_resume", {
         outcome: "error",
+        ...causeAttr,
         horizon_requested: Boolean(sinceHorizon),
         since_horizon_invalid: sinceHorizonInvalid,
         held_ids_invalid: heldIdsInvalid,

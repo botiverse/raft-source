@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { getSavedDraft, setSavedDraft } from "./_continueDraftState";
 import { recordConsumedSeqs, getConsumedSeq } from "./_consumedSeqState";
+import { privateStatePath } from "./_privateStateFile";
 
 for (const kind of ["draft", "cursor"] as const) test(`${kind} state is private and never follows symlinks`, () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "audit-cli-state-"));
@@ -138,5 +139,36 @@ test("legacy import refuses symlinks and does not run under an explicit state di
     if (saved.override === undefined) delete process.env.SLOCK_CLI_DRAFT_STATE_DIR; else process.env.SLOCK_CLI_DRAFT_STATE_DIR = saved.override;
     if (saved.home === undefined) delete process.env.RAFT_HOME; else process.env.RAFT_HOME = saved.home;
     if (saved.slockHome !== undefined) process.env.SLOCK_HOME = saved.slockHome;
+  }
+});
+
+// Task #113: under Codex Auto only the agent's own folder is writable; the
+// namespace folder holding every agent's is read-only. An already-private
+// folder is not chmod-ed again, so the write into the agent's own folder works.
+test("an already-private state folder is not chmod-ed again (Codex Auto: read-only namespace folder)", () => {
+  if (process.platform === "win32") return;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "audit-cli-state-ro-"));
+  const namespace = path.join(root, "slock-cli-consumed-seq");
+  const agentId = `audit-${process.pid}-ro`;
+  fs.mkdirSync(path.join(namespace, agentId), { recursive: true, mode: 0o700 });
+  fs.chmodSync(namespace, 0o700);
+  const chmod = fs.chmodSync;
+  const chmodded: string[] = [];
+  (fs as { chmodSync: typeof fs.chmodSync }).chmodSync = ((target: fs.PathLike, mode: fs.Mode) => {
+    chmodded.push(String(target));
+    return chmod(target, mode);
+  }) as typeof fs.chmodSync;
+  try {
+    const file = privateStatePath(root, "slock-cli-consumed-seq", agentId, "consumed-seqs.json");
+    assert.equal(file, path.join(namespace, agentId, "consumed-seqs.json"));
+    assert.deepEqual(chmodded, [], "no chmod of a folder that is already 0700");
+    fs.chmodSync(path.join(namespace, agentId), 0o755);
+    chmodded.length = 0;
+    privateStatePath(root, "slock-cli-consumed-seq", agentId, "consumed-seqs.json");
+    assert.deepEqual(chmodded, [path.join(namespace, agentId)], "a folder that isn't private still is made so");
+    assert.equal(fs.statSync(path.join(namespace, agentId)).mode & 0o777, 0o700);
+  } finally {
+    (fs as { chmodSync: typeof fs.chmodSync }).chmodSync = chmod;
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

@@ -6,8 +6,12 @@ import {
   __resetViewSwitchForTest,
   addViewSwitchMatch,
   beginViewSwitch,
+  beginServerViewSwitch,
   beginViewSwitchToPath,
   conversationView,
+  retargetServerViewSwitch,
+  pageView,
+  joinViewSwitchIntentRead,
   reportViewList,
   taskView,
   threadView,
@@ -16,6 +20,7 @@ import {
 import {
   __setWebHttpClientTraceSinkForTest,
   attachWebHttpClientTrace,
+  continueWebHttpClientTrace,
   finishWebHttpClientTrace,
 } from "../src/utils/webHttpClientTrace";
 import { apiRouteTemplate } from "../src/observability/apiRouteTemplate";
@@ -32,7 +37,9 @@ const PARENT_MESSAGE = "a11ce000-1111-4222-8333-444455556666";
 const MESSAGE = "b0b00000-1111-4222-8333-444455556666";
 const IDS = [CHANNEL, OTHER_CHANNEL, PARENT_MESSAGE, MESSAGE, "my-server", "general"];
 const ALLOWED_ATTRS = new Set([
-  "target", "cache", "first_visit", "requests", "message_requests", "bytes", "request_delay_ms", "input_delay_ms", "queue_ms", "ttfb_ms", "download_ms", "render_ms", "end", "tab.visibility",
+  "target", "scope", "cache", "first_visit", "message_request_delay_ms",
+  "channel_list_cache", "landing", "server_requests", "server_request_delay_ms", "server_request_waves", "message_request_wave", "requests", "message_requests", "bytes", "request_delay_ms", "input_delay_ms", "queue_ms", "ttfb_ms", "download_ms", "render_ms", "end", "tab.visibility", "intent_lead_ms", "prefetch", "prefetch_age_ms", "prefetch_lead_ms",
+  "placeholder_ms", "data_ms", "content",
 ]);
 
 let now = 1_000_000;
@@ -85,8 +92,8 @@ function stubPerformance(entries: Array<Partial<PerformanceResourceTiming> & { n
 }
 
 /** One API request through the HTTP client trace, as the Axios interceptors run it. */
-function request(url: string, answer: { status?: number; contentLength?: number; headers?: Record<string, string> } = {}): () => void {
-  const config = { method: "get", url, baseURL: "https://api.example.test/api", headers: {} as Record<string, unknown> };
+function request(url: string, answer: { status?: number; contentLength?: number; headers?: Record<string, string> } = {}, serverId?: string): () => void {
+  const config = { method: "get", url, baseURL: "https://api.example.test/api", headers: (serverId ? { "X-Server-Id": serverId } : {}) as Record<string, unknown> };
   attachWebHttpClientTrace(config);
   return () => {
     now += 5;
@@ -122,6 +129,8 @@ beforeEach(() => {
         timers = timers.filter((other) => other !== timer);
       };
     },
+    // machineInfo.test.ts covers the machine.* attributes; one test below checks they reach the span.
+    machine: () => ({}),
   });
   __setWebHttpClientTraceSinkForTest(httpSink);
 });
@@ -152,6 +161,7 @@ test("a channel switch painted from local data is a hit, timed from the click's 
   assert.equal(span.status, "ok");
   assert.deepEqual(span.attrs, {
     target: "channel",
+    scope: "view",
     end: "rendered",
     "tab.visibility": "visible",
     first_visit: true,
@@ -161,6 +171,7 @@ test("a channel switch painted from local data is a hit, timed from the click's 
     input_delay_ms: 40,
     cache: "hit",
     render_ms: 59,
+    data_ms: 43,
   });
 });
 
@@ -283,6 +294,12 @@ test("thread and message_jump targets", () => {
   });
   assert.equal(viewSwitchForPath(`/s/x/channel/${CHANNEL}/search`), null);
   assert.equal(viewSwitchForPath("/s/x/agent/a1"), null);
+  assert.deepEqual(viewSwitchForPath("/s/x/tasks?tab=all"), { target: "tasks", view: pageView("tasks"), matches: ["/tasks/server"] });
+  assert.deepEqual(viewSwitchForPath("/s/x/activity"), { target: "activity", view: pageView("activity"), matches: ["/inbox", "/activity"] });
+  assert.deepEqual(viewSwitchForPath("/s/x/artifacts"), { target: "artifacts", view: pageView("artifacts"), matches: ["/artifacts"] });
+  assert.deepEqual(viewSwitchForPath("/s/x/computers"), { target: "computers", view: pageView("computers"), matches: ["/machines"] });
+  assert.deepEqual(viewSwitchForPath("/s/x/members"), { target: "members", view: pageView("members"), matches: ["/members", "/agents"] });
+  assert.deepEqual(viewSwitchForPath("/s/x/saved"), { target: "saved", view: pageView("saved"), matches: ["/channels/saved"] });
 
   // A thread opened from its message; its link then also opens it through the URL: one switch.
   beginViewSwitch({ target: "thread", view: threadView(PARENT_MESSAGE), matches: [CHANNEL, PARENT_MESSAGE, null] });
@@ -316,6 +333,28 @@ test("a thread opened with no input (a restore at boot, a URL sync) is not timed
   reportViewList(threadView(PARENT_MESSAGE), "data");
   flushFrame();
   assert.equal(only().attrs?.target, "thread");
+});
+
+test("non-conversation server page switch tracks API requests and ends on first painted data frame", () => {
+  beginViewSwitchToPath("/s/my-server/tasks");
+  const doneCounts = request("/tasks/server/counts", { contentLength: 180 });
+  const doneList = request("/tasks/server?sort=activity&limit=40&detail=summary", { contentLength: 4200 });
+  now += 40;
+  doneCounts();
+  now += 60;
+  doneList();
+  reportViewList(pageView("tasks"), "data");
+  now += 16;
+  flushFrame();
+
+  const span = only();
+  assert.equal(span.status, "ok");
+  assert.equal(span.attrs?.target, "tasks");
+  assert.equal(span.attrs?.cache, "miss");
+  assert.equal(span.attrs?.requests, 2);
+  assert.equal(span.attrs?.bytes, 4380);
+  assert.equal(span.attrs?.end, "rendered");
+  assert.equal(typeof span.attrs?.render_ms, "number");
 });
 
 test("only a trusted user input counts as the input: not the scheduler's or a network callback's window.event", () => {
@@ -361,13 +400,14 @@ test("a thread's replies are matched by its channel id once known; the parent ch
   assert.equal(span.attrs?.cache, "miss");
 });
 
-test("a switch whose list never shows data ends as error at 30 s; a hidden tab ends as hidden 1 s after the data", () => {
+test("a switch whose list never shows data ends as timeout at 30 s; a hidden tab ends as hidden 1 s after the data", () => {
   beginViewSwitchToPath(`/s/my-server/channel/${CHANNEL}`);
   reportViewList(conversationView(CHANNEL), "pending");
   advance(29_999);
   assert.equal(switchSpans().length, 0);
   advance(1);
-  assert.equal(only().attrs?.end, "error");
+  assert.equal(only().attrs?.end, "timeout");
+  assert.equal(only().status, "error");
 
   sink.clear();
   beginViewSwitchToPath(`/s/my-server/channel/${OTHER_CHANNEL}`);
@@ -456,6 +496,64 @@ test("web.http.client carries the route template, the response size and the Reso
   assert.equal(apiRouteTemplate("https://api.example.test/api/channels/general/members?x=1#y"), "/api/channels/:id/members");
   assert.equal(apiRouteTemplate("https://elsewhere.example.test/upload/abc"), ":other");
   assert.equal(apiRouteTemplate(undefined), ":other");
+});
+
+test("a request the boot script sent keeps its Resource Timing, and says how long its answer waited for the app", () => {
+  // The script's fetch went out at performance 1_000 (epoch 9_001_000); the app took it over at 2_400.
+  const bootUrl = `https://api.example.test/api/messages/channel/${CHANNEL}?limit=50`;
+  const otherUrl = `https://api.example.test/api/messages/channel/${OTHER_CHANNEL}?limit=50`;
+  const stub = (timeOrigin: number | undefined, entries: Array<Record<string, number | string>>) => {
+    let perfNow = 2_400;
+    Object.defineProperty(globalThis, "performance", {
+      configurable: true,
+      value: {
+        ...(timeOrigin === undefined ? {} : { timeOrigin }),
+        now: () => perfNow,
+        getEntriesByName: (name: string) => entries.filter((entry) => entry.name === name),
+        getEntriesByType: () => [],
+      },
+    });
+    return (at: number) => { perfNow = at; };
+  };
+  const entry = (name: string, startTime: number, responseEnd: number) => ({
+    name, entryType: "resource", initiatorType: "fetch", startTime, fetchStart: startTime + 1, domainLookupStart: startTime + 10,
+    requestStart: startTime + 250, responseStart: responseEnd - 100, responseEnd, encodedBodySize: 2_048,
+  });
+  const adopt = (setNow: (at: number) => void) => {
+    const config = { method: "get", url: `/messages/channel/${CHANNEL}?limit=50`, baseURL: "https://api.example.test/api", headers: {} as Record<string, unknown> };
+    attachWebHttpClientTrace(config);
+    continueWebHttpClientTrace(config, "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01", 9_001_000);
+    setNow(2_450); // the response interceptors run later; the take-over time is the continue's
+    finishWebHttpClientTrace(config, { statusCode: 200, responseHeaders: {} });
+    return httpSink.getAllSpans().at(-1);
+  };
+
+  let setNow = stub(9_000_000, [entry(bootUrl, 1_000, 1_600), entry(otherUrl, 2_460, 2_540)]);
+  let span = adopt(setNow);
+  assert.equal(span?.attrs?.queue_ms, 10, "the entry that started before the app took the request over still counts");
+  assert.equal(span?.attrs?.connect_ms, 240);
+  assert.equal(span?.attrs?.ttfb_ms, 250);
+  assert.equal(span?.attrs?.download_ms, 100);
+  assert.equal(span?.attrs?.adopt_lag_ms, 800, "last byte at 1_600, taken over at 2_400");
+  const ordinary = { method: "get", url: `/messages/channel/${OTHER_CHANNEL}?limit=50`, baseURL: "https://api.example.test/api", headers: {} as Record<string, unknown> };
+  attachWebHttpClientTrace(ordinary);
+  finishWebHttpClientTrace(ordinary, { statusCode: 200, responseHeaders: {} });
+  const plain = httpSink.getAllSpans().at(-1);
+  assert.equal(plain?.attrs?.download_ms, 100, "the ordinary request has its entry");
+  assert.equal(plain?.attrs?.adopt_lag_ms, undefined, "only a boot script's request has adopt_lag_ms");
+
+  // The wall clock ran 600 ms ahead of performance's: the send converts to 1_600, the entry started at 1_000.
+  setNow = stub(8_999_400, [entry(bootUrl, 1_000, 1_600)]);
+  assert.equal(adopt(setNow)?.attrs?.ttfb_ms, 250, "within the slack");
+  // An entry from long before the send (not this request) is not taken.
+  setNow = stub(9_000_000, [entry(bootUrl, -500, 0)]);
+  assert.equal(adopt(setNow)?.attrs?.ttfb_ms, undefined, "an entry 1.5 s before the send is not the boot request's");
+  // No timeOrigin: the send time can't be converted; the URL's entry still counts.
+  setNow = stub(undefined, [entry(bootUrl, 1_000, 1_600)]);
+  assert.equal(adopt(setNow)?.attrs?.adopt_lag_ms, 800);
+  // An entry that ended after the take-over is a later request's: no adopt_lag_ms.
+  setNow = stub(9_000_000, [entry(bootUrl, 2_420, 2_440)]);
+  assert.equal(adopt(setNow)?.attrs?.adopt_lag_ms, undefined);
 });
 
 test("web.http.client splits a new connection into DNS, TCP and TLS, and names the CloudFront edge", () => {
@@ -547,7 +645,7 @@ test("the list hooks' states: skeletons, 'Loading replies…' and live rows only
   assert.equal(chatPanelListState({ ...shown, held: true }, true), "pending", "held for a landed link");
   assert.equal(chatPanelListState({ ...shown, unavailable: true }, true), "error");
 
-  const replies = { threadChannelId: "t1", repliesFor: "t1", loading: false, failed: false, resolving: false, resolveFailed: false };
+  const replies = { threadChannelId: "t1", repliesFor: "t1", loading: false, failed: false, resolving: false, resolveFailed: false, hasReplies: true };
   assert.equal(threadRepliesState(replies), "data");
   assert.equal(threadRepliesState({ ...replies, loading: true }), "pending", "Loading replies…");
   assert.equal(threadRepliesState({ ...replies, repliesFor: "t0" }), "pending", "the previous thread's replies");
@@ -612,4 +710,199 @@ test("task conversation switches time task v2 and pre-v2 task dialogs via target
   const serialized = JSON.stringify(span.attrs);
   assert.equal(serialized.includes(TASK_ID), false, "no task id in attrs");
   assert.equal(serialized.includes(TASK_CHANNEL), false, "no task channel id in attrs");
+});
+
+test("a click that joins a read sent on hover counts it as its message read and says how far ahead it went", async () => {
+  let answer!: () => void;
+  const read = new Promise<void>((resolve) => { answer = resolve; });
+  beginViewSwitchToPath(`/s/my-server/channel/${CHANNEL}`);
+  joinViewSwitchIntentRead(conversationView(OTHER_CHANNEL), 99, read);
+  joinViewSwitchIntentRead(conversationView(CHANNEL), 230.4, read);
+  now += 250;
+  answer();
+  await read;
+  await Promise.resolve();
+  reportViewList(conversationView(CHANNEL), "data");
+  now += 16;
+  flushFrame();
+  const span = only();
+  assert.equal(span.attrs.intent_lead_ms, 230);
+  assert.equal(span.attrs.requests, 1, "only the joined read; the other view's join is ignored");
+  assert.equal(span.attrs.message_requests, 1);
+  assert.equal(span.attrs.cache, "miss", "it waited for the hover's read");
+  assert.equal(span.attrs.request_delay_ms, 0);
+  assert.equal(span.attrs.render_ms, 16, "from the answer, not from the start");
+});
+
+const NEW_SERVER = "5e5e5e5e-1111-4222-8333-444455556666";
+const OLD_SERVER = "01d01d00-1111-4222-8333-444455556666";
+
+test("a server switch is scope=server: the old server's requests are not its, and the click to the new server's first request is timed", () => {
+  stubPerformance([], 50_000);
+  beginServerViewSwitch(`/s/other/channel/${CHANNEL}`, { id: NEW_SERVER, channelListCache: "local" }, input(49_990));
+  // The old server's last request, and the route render, before anything for the new server.
+  request("/agents", {}, OLD_SERVER)();
+  now += 180;
+  // ServerResolver makes the server current: its loads and the conversation's preload go out together.
+  const members = request("/servers/members", {}, NEW_SERVER);
+  const channel = request(`/channels/${CHANNEL}`, {}, NEW_SERVER);
+  const page = request(`/messages/channel/${CHANNEL}?limit=50`, {}, NEW_SERVER);
+  now += 300;
+  members();
+  channel();
+  // Sent after one of the new server's answers came in: a second wave.
+  request("/channels?archived=include", {}, NEW_SERVER)();
+  page();
+  reportViewList(conversationView(CHANNEL), "data");
+  flushFrame();
+
+  const span = only();
+  assert.equal(span.attrs?.target, "channel");
+  assert.equal(span.attrs?.scope, "server");
+  assert.equal(span.attrs?.landing, "place");
+  assert.equal(span.attrs?.channel_list_cache, "local");
+  assert.equal(span.attrs?.requests, 2, "the conversation's: the channel and its page");
+  assert.equal(span.attrs?.server_requests, 4, "everything for the new server");
+  assert.equal(span.attrs?.server_request_delay_ms, 195, "input delay plus the render before the first request");
+  assert.equal(span.attrs?.message_request_delay_ms, 195);
+  assert.equal(span.attrs?.message_request_wave, 1, "the page went out without waiting for another answer");
+  assert.equal(span.attrs?.server_request_waves, 2, "the channel list waited for an answer");
+  assert.equal(span.attrs?.cache, "miss");
+});
+
+test("a server switch to the root waits for the redirect to know its channel; the messages read after the list is a second wave", () => {
+  beginServerViewSwitch("/s/other", { id: NEW_SERVER, channelListCache: "empty" });
+  const list = request("/channels?archived=include", {}, NEW_SERVER);
+  // The placeholder view is no list: a conversation's data does not end it.
+  reportViewList(conversationView(CHANNEL), "data");
+  flushFrame();
+  assert.equal(switchSpans().length, 0);
+  reportViewList(conversationView(CHANNEL), "pending");
+  now += 300;
+  list();
+  retargetServerViewSwitch(`/s/other/channel/${OTHER_CHANNEL}`);
+  now += 20;
+  const page = request(`/messages/channel/${OTHER_CHANNEL}?limit=50`, {}, NEW_SERVER);
+  now += 300;
+  page();
+  reportViewList(conversationView(OTHER_CHANNEL), "data");
+  flushFrame();
+
+  const span = only();
+  assert.equal(span.attrs?.scope, "server");
+  assert.equal(span.attrs?.landing, "root");
+  assert.equal(span.attrs?.channel_list_cache, "empty");
+  assert.equal(span.attrs?.end, "rendered");
+  assert.equal(span.attrs?.first_visit, true);
+  assert.equal(span.attrs?.requests, 1);
+  assert.equal(span.attrs?.message_request_delay_ms, 325, "the list (answered 5 ms after it was due), the redirect, then the read");
+  assert.equal(span.attrs?.message_request_wave, 2);
+  assert.equal(span.attrs?.server_request_waves, 2);
+});
+
+test("a root landing that opens no conversation ends superseded; a server switch to a page that is not timed ends the one in flight", () => {
+  beginServerViewSwitch("/s/other", { id: NEW_SERVER, channelListCache: "fresh" });
+  retargetServerViewSwitch(null);
+  assert.equal(only().attrs?.end, "superseded");
+
+  sink.clear();
+  beginViewSwitchToPath(`/s/my-server/channel/${CHANNEL}`);
+  beginServerViewSwitch("/s/other/settings", { id: NEW_SERVER, channelListCache: "fresh" });
+  assert.equal(only().attrs?.end, "superseded");
+  assert.equal(only().attrs?.scope, "view");
+  // A redirect with no root landing pending changes nothing.
+  retargetServerViewSwitch(`/s/other/channel/${CHANNEL}`);
+  assert.equal(switchSpans().length, 1);
+});
+
+test("a server switch's attributes carry no ids", () => {
+  beginServerViewSwitch(`/s/my-server/channel/${CHANNEL}`, { id: NEW_SERVER, channelListCache: "fresh" });
+  request(`/messages/channel/${CHANNEL}?limit=50`, {}, NEW_SERVER)();
+  reportViewList(conversationView(CHANNEL), "data");
+  flushFrame();
+  const span = only();
+  for (const [key, value] of Object.entries(span.attrs ?? {})) {
+    assert.ok(ALLOWED_ATTRS.has(key), `unexpected attribute ${key}`);
+    assert.ok(["number", "boolean"].includes(typeof value) || /^[a-z_]+$/.test(String(value)), `${key}=${String(value)}`);
+  }
+  const serialized = JSON.stringify(span.attrs);
+  for (const id of [...IDS, NEW_SERVER]) assert.ok(!serialized.includes(id), `attributes carry ${id}`);
+});
+
+test("segments from the click: the placeholder's first frame, then the data; content says messages or an empty channel", () => {
+  beginViewSwitchToPath(`/s/my-server/channel/${CHANNEL}`);
+  now += 4;
+  const answer = request(`/messages/channel/${CHANNEL}?limit=50`);
+  now += 6;
+  reportViewList(conversationView(CHANNEL), "pending");
+  now += 10;
+  flushFrame();
+  now += 100;
+  answer();
+  reportViewList(conversationView(CHANNEL), "data", "empty");
+  now += 16;
+  flushFrame();
+  const span = only();
+  assert.equal(span.attrs?.end, "rendered");
+  assert.equal(span.attrs?.request_delay_ms, 4);
+  assert.equal(span.attrs?.placeholder_ms, 20, "the skeleton's frame");
+  assert.equal(span.attrs?.data_ms, 125, "the list showed the answer");
+  assert.equal(span.attrs?.content, "empty", "a loaded empty channel, told apart from a slow one");
+
+  sink.clear();
+  beginViewSwitchToPath(`/s/my-server/channel/${OTHER_CHANNEL}`);
+  reportViewList(conversationView(OTHER_CHANNEL), "data", "messages");
+  flushFrame();
+  const hit = only();
+  assert.equal(hit.attrs?.content, "messages");
+  assert.ok(!("placeholder_ms" in (hit.attrs ?? {})), "no placeholder was shown");
+});
+
+test("a placeholder frame after the data, or a switch that never got data, adds no content", () => {
+  beginViewSwitchToPath(`/s/my-server/channel/${CHANNEL}`);
+  reportViewList(conversationView(CHANNEL), "pending");
+  reportViewList(conversationView(CHANNEL), "data", "messages");
+  flushFrame();
+  const span = only();
+  assert.ok(!("placeholder_ms" in (span.attrs ?? {})), "the data came before the placeholder's frame");
+  assert.equal(span.attrs?.content, "messages");
+
+  sink.clear();
+  beginViewSwitchToPath(`/s/my-server/channel/${OTHER_CHANNEL}`);
+  reportViewList(conversationView(OTHER_CHANNEL), "pending");
+  flushFrame();
+  advance(30_000);
+  const timedOut = only();
+  assert.equal(timedOut.attrs?.end, "timeout");
+  assert.equal(typeof timedOut.attrs?.placeholder_ms, "number");
+  assert.ok(!("content" in (timedOut.attrs ?? {})));
+  assert.ok(!("data_ms" in (timedOut.attrs ?? {})));
+});
+
+test("a server switch carries the same segments, and the machine attributes reach the span", () => {
+  __resetViewSwitchForTest({
+    sink,
+    clock: () => now,
+    raf: (callback) => {
+      frames.push(callback);
+      return () => {
+        frames = frames.filter((frame) => frame !== callback);
+      };
+    },
+    setTimer: () => () => {},
+    machine: () => ({ "machine.cores": 8, "machine.gpu_vendor": "intel" }),
+  });
+  beginServerViewSwitch(`/s/other-server/channel/${CHANNEL}`, { id: "srv-2", channelListCache: "local" });
+  now += 30;
+  reportViewList(conversationView(CHANNEL), "pending");
+  flushFrame();
+  now += 50;
+  reportViewList(conversationView(CHANNEL), "data", "messages");
+  flushFrame();
+  const span = only();
+  assert.equal(span.attrs?.scope, "server");
+  assert.equal(span.attrs?.placeholder_ms, 30);
+  assert.equal(span.attrs?.data_ms, 80);
+  assert.equal(span.attrs?.["machine.cores"], 8);
+  assert.equal(span.attrs?.["machine.gpu_vendor"], "intel");
 });

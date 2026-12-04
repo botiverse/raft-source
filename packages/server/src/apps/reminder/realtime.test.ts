@@ -1,5 +1,4 @@
 import { dbTest as test } from "../../test/integration/dbTest";
-import { closeTestDatabase } from "../../test/integration/database";
 import assert from "node:assert/strict";
 import type { Server as SocketServer } from "socket.io";
 import type { ReminderSummary } from "@botiverse/raft-shared";
@@ -9,10 +8,6 @@ import { users } from "../../db/schema";
 import { createAgent } from "../../services/agentService";
 import { createServer } from "../../services/serverService";
 import { publishReminderEvent } from "./realtime";
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 interface FakeSocket {
   data: { userId?: string; serverRole?: string; accessRevoked?: boolean };

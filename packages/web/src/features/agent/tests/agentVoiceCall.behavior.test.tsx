@@ -11,10 +11,12 @@ import api from "../../../api/client";
 import { en } from "../../../i18n/messages/en";
 import { useAuthStore } from "../../../store/authStore";
 import { resetServerFeatureFlagsForTests, setServerFeatureFlagForTests } from "../../../store/serverFeatureFlags";
+import { resetPrivacyModeForTests, setPrivacyMode } from "../../../store/privacyMode";
 import { useServerStore } from "../../../store/serverStore";
 import { useMachineStore } from "../../../store/machineStore";
 import { TestIntlProvider } from "../../../../tests/helpers/intl";
 import { AgentVoiceCallWindow } from "../AgentVoiceCallWindow";
+import { loadAgentVoiceCallCard } from "../agentVoiceCallCardChunk";
 import { readCallAnswer, startProblemOf } from "../agentVoiceCallClient";
 import { useAgentVoiceCallAction } from "../agentVoiceCallEntry";
 import { formatCallClock, useAgentVoiceCallStore } from "../agentVoiceCallStore";
@@ -32,6 +34,8 @@ const STARTED = { callId: CALL_ID, room: { url: "wss://live.test", token: "grant
 
 type Handlers = NonNullable<JoinOptions["on"]>;
 
+beforeAll(() => loadAgentVoiceCallCard());
+
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
@@ -39,6 +43,7 @@ afterEach(() => {
   useAgentVoiceCallStore.setState(useAgentVoiceCallStore.getInitialState(), true);
   useServerStore.setState(useServerStore.getInitialState(), true);
   resetServerFeatureFlagsForTests();
+  resetPrivacyModeForTests();
   useAuthStore.setState({ user: null, accessToken: null, refreshToken: null } as never);
   for (const storage of new Set([window.localStorage, globalThis.localStorage])) storage?.removeItem("slock_access_token");
 });
@@ -529,4 +534,52 @@ test("a Call button only with the flag on, for a member, for an agent that can t
 
   useServerStore.setState({ current: { id: SERVER, slug: "s", name: "S", role: "guest" } } as never);
   assert.equal(renderHook(() => useAgentVoiceCallAction(agent)).result.current, undefined);
+});
+
+test("post-call feedback: hidden while privacy mode is unknown/on; when off, 1-tap thumbs up saves, thumbs down overwrites, and errors can retry", async () => {
+  const { post } = await liveCall();
+  fireEvent.click(screen.getByTestId("agent-voice-call-hang-up"));
+  await waitFor(() => assert.equal(phase(), "ended"));
+
+  // Hidden while privacy mode is unknown or on
+  assert.ok(screen.queryByTestId("agent-voice-call-feedback") === null, "feedback hidden while privacy mode is unknown");
+  act(() => setPrivacyMode(true));
+  assert.ok(screen.queryByTestId("agent-voice-call-feedback") === null, "feedback hidden when privacy mode is on");
+
+  // Once privacy mode resolves off, feedback bar appears in ended phase
+  act(() => {
+    resetPrivacyModeForTests();
+    setPrivacyMode(false);
+  });
+  await waitFor(() => assert.ok(screen.getByTestId("agent-voice-call-feedback")));
+  fireEvent.click(screen.getByTestId("agent-voice-call-feedback-good"));
+
+  await waitFor(() => assert.ok(screen.getByTestId("agent-voice-call-feedback-saved")));
+  const feedbackCalls = () => post.mock.calls.filter(([url]) => String(url).endsWith("/feedback"));
+  assert.deepEqual(feedbackCalls(), [[
+    `/agents/agent-1/voice/calls/${CALL_ID}/feedback`,
+    { rating: "good" },
+    { headers: { "X-Server-Id": SERVER } },
+  ]]);
+
+  // Switching to bad expands tag chips & note without leaving the ended card
+  fireEvent.click(screen.getByTestId("agent-voice-call-feedback-bad"));
+  assert.ok(screen.getByTestId("agent-voice-call-feedback-details"));
+  fireEvent.click(screen.getByTestId("agent-voice-call-feedback-tag-wrong_answer"));
+  fireEvent.click(screen.getByTestId("agent-voice-call-feedback-tag-too_slow"));
+  fireEvent.change(screen.getByTestId("agent-voice-call-feedback-note"), { target: { value: "  Delayed response  " } });
+  fireEvent.click(screen.getByTestId("agent-voice-call-feedback-submit"));
+
+  await waitFor(() => assert.equal(feedbackCalls().length, 2));
+  assert.deepEqual(feedbackCalls()[1], [
+    `/agents/agent-1/voice/calls/${CALL_ID}/feedback`,
+    { rating: "bad", tags: ["wrong_answer", "too_slow"], note: "Delayed response" },
+    { headers: { "X-Server-Id": SERVER } },
+  ]);
+  await waitFor(() => assert.ok(screen.getByTestId("agent-voice-call-feedback-saved")));
+
+  // Failure surfaces error cleanly so the user can retry
+  post.mockRejectedValueOnce(new Error("Network Error"));
+  fireEvent.click(screen.getByTestId("agent-voice-call-feedback-good"));
+  await waitFor(() => assert.ok(screen.getByTestId("agent-voice-call-feedback-error")));
 });

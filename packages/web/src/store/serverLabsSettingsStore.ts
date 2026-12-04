@@ -214,6 +214,7 @@ export async function loadServerLabsSettings(context: ServerLabsStoreContext): P
     publishServerLabsReadback(context, normalized, "load");
   } catch (err: any) {
     if (latestLoadTokens.get(context.serverId) !== context.token || !isActiveServerLabsContext(context)) return;
+    // refusal-ok: status only: a 404 is the labs route missing (an older server).
     if (err.response?.status === 404) {
       publishSnapshot({
         serverId: context.serverId,

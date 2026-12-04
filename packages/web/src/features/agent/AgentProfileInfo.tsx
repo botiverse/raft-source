@@ -1,4 +1,4 @@
-import { Badge, Button, Card, Separator, DescriptionList } from "@botiverse/raft-ui";
+import { Badge, Button, Card, Separator, DescriptionList, Text, helperText } from "@botiverse/raft-ui";
 import type { ButtonProps } from "@botiverse/raft-ui";
 import Tooltip from "../../components/ui/Tooltip";
 import { useState, useEffect, useRef, useMemo, useCallback, useImperativeHandle } from "react";
@@ -6,7 +6,8 @@ import type { ReactNode, Ref } from "react";
 import { useIntl } from "react-intl";
 import { Pencil, HelpCircle, MoveRight } from "lucide-react";
 import { useAppNavigate } from "../../hooks/useAppNavigate";
-import { isExternalAgentRuntime, runtimeConfigModelValue } from "@botiverse/raft-shared";
+import { isExternalAgentRuntime, isRuntimeRetired } from "@botiverse/raft-shared";
+import { runtimeConfigModelValue } from "@botiverse/raft-shared/src/runtimeConfigEngine";
 import type { ServerRole } from "@botiverse/raft-shared";
 import { useRuntimeDeprecatedHere } from "../../hooks/useServerRuntimeCatalog";
 import { formatRuntimeLabelWithStatus } from "../../utils/runtimeAvailabilityLabel";
@@ -16,7 +17,7 @@ import { AgentRuntimeUsageRow } from "./AgentRuntimeUsageRow";
 import { useModelLabelCatalog } from "../../store/modelLabelCatalogStore";
 import { projectRuntimeModelLabelPresentation, useRuntimeModels } from "../../hooks/useRuntimeModels";
 import { useExistingAgentRuntimeOptions as useExistingAgentRuntimeSelectionOptions } from "../../hooks/useRuntimeSelectionCatalog";
-import { useAgentStore } from "../../store/agentStore";
+import { useAgentCurrentActivityState, useAgentStore } from "../../store/agentStore";
 import type { Agent, ExternalAgentStatus, OnboardingIdentityAdoptionPreview } from "../../store/agentStore";
 import { useMachineStore } from "../../store/machineStore";
 import { resolveAgentMachineRow } from "../../utils/agentMachineRow";
@@ -26,7 +27,7 @@ import { useAuthStore } from "../../store/authStore";
 import { useProfileStore } from "../../store/profileStore";
 import { useThreadStore } from "../../store/threadStore";
 import { useServerPermissions } from "../../hooks/useServerPermissions";
-import { hydrateRuntimeConfigForm, runtimeConfigApiUrl, runtimeConfigCommand, runtimeConfigFastMode, supportsRuntimeFastMode } from "../../utils/runtimeConfigForm";
+import { hydrateRuntimeConfigForm, isDisplayedFastModeFallback, resolveDisplayedFastMode, runtimeConfigApiUrl, runtimeConfigCommand, supportsRuntimeFastMode } from "../../utils/runtimeConfigForm";
 import { useAssistantPause } from "../../assistant/AssistantPaused";
 import { canViewMachineRuntimeAccountUsage } from "../../utils/machineRuntimeUsageVisibility";
 import StatusDot from "../../components/ui/StatusDot";
@@ -85,6 +86,7 @@ export function AgentProfileInfo({ agent, canManageAgent, canChangeAgentRole, on
 }) {
   const archivedMachineName = useArchivedAgentMachineName(agent.deletedAt ? agent.id : null);
   const { formatDate, formatMessage } = useIntl();
+  const agentActivityState = useAgentCurrentActivityState(agent.id);
   const formatMessageRef = useRef(formatMessage);
   formatMessageRef.current = formatMessage;
   const fetchExternalAgentStatus = useAgentStore((s) => s.fetchExternalAgentStatus);
@@ -145,6 +147,9 @@ export function AgentProfileInfo({ agent, canManageAgent, canChangeAgentRole, on
     : currentRuntimeModelPresentation.label;
   // The Reasoning row's value, as the Members list and hover card write it; null where the runtime takes no effort.
   const reasoningLabel = reasoningEffortDisplayLabel(currentRuntimeConfig, formatMessage);
+  const visibleDescription = agent.managedByAppInstallId
+    ? (agent.managedByApp ? agent.managedByApp.description : agent.description)
+    : agent.description;
   const availableRuntimes = agentMachine?.runtimes || [];
   // Gated on the same flag that governs display, so the loader and the surface
   // cannot drift apart: a remote joint agent shows no operational info and must
@@ -354,7 +359,10 @@ export function AgentProfileInfo({ agent, canManageAgent, canChangeAgentRole, on
         </div>
       )}
 
-      {/* Description */}
+      {/* Description. A bounded profile (an agent of another server, or a channel summary) may
+          get no description because this viewer may not see it, not because it has none: an
+          empty one is left out rather than shown as "No description". */}
+      {(showOperationalInfo || visibleDescription) && (
       <div className="px-(--surface-inset) py-3">
         <div className="flex items-center gap-2 mb-1">
           <SectionEyebrow as="div">
@@ -374,13 +382,12 @@ export function AgentProfileInfo({ agent, canManageAgent, canChangeAgentRole, on
           )}
         </div>
         <p className="text-subhead text-foreground">
-          {(agent.managedByAppInstallId
-            ? (agent.managedByApp ? agent.managedByApp.description : agent.description)
-            : agent.description) || (
+          {visibleDescription || (
             <span className="text-foreground-hint">{formatMessage({ id: "machine.detail.noDescription" })}</span>
           )}
         </p>
       </div>
+      )}
 
       {showOperationalInfo && isExternalAgent && canManageAgent && !agent.managedByAppInstallId && (
         <>
@@ -620,7 +627,8 @@ export function AgentProfileInfo({ agent, canManageAgent, canChangeAgentRole, on
                       </RuntimeAccountUsageGateChip>
                   </InfoRow>
                   <AgentRuntimeUsageRow enabled={canViewRuntimeAccountUsage && !isExternalAgent} serverId={currentServer?.id ?? null} machineId={agentMachine?.id ?? ""} runtimeId={currentRuntimeConfig.runtime} agentId={agent.id} model={currentRuntimeModel} />
-                  {currentRuntimeDeprecated && (
+                  {/* A retired runtime no longer runs: the status chip says so, with Change runtime. */}
+                  {currentRuntimeDeprecated && !isRuntimeRetired(currentRuntimeConfig.runtime) && (
                     <Banner intent="warning" density="sm" className="col-span-full my-1">
                       {formatMessage({ id: "agent.detail.deprecatedRuntimeWarning" })}
                     </Banner>
@@ -636,10 +644,15 @@ export function AgentProfileInfo({ agent, canManageAgent, canChangeAgentRole, on
                   {supportsRuntimeFastMode(currentRuntimeConfig.runtime) && (
                     <InfoRow label={formatMessage({ id: "agent.runtimeConfig.mode" })}>
                       <span>
-                        {runtimeConfigFastMode(currentRuntimeConfig)
+                        {resolveDisplayedFastMode(currentRuntimeConfig, agentActivityState)
                           ? formatMessage({ id: "agent.runtimeConfig.fastMode" })
                           : formatMessage({ id: "agent.runtimeConfig.default" })}
                       </span>
+                      {isDisplayedFastModeFallback(currentRuntimeConfig, agentActivityState) && (
+                        <Text.Sans size="caption" variant="muted" className="mt-1">
+                          {helperText(formatMessage({ id: "agent.runtimeConfig.fastModeFallbackHint" }), { why: "consequence", about: "fast mode" })}
+                        </Text.Sans>
+                      )}
                     </InfoRow>
                   )}
                   {currentRuntimeConfig.runtime === "claude" && (

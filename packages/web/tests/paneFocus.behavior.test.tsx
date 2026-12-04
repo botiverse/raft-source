@@ -78,3 +78,13 @@ it("tells a shell that predates pane keys nothing, and does not break", () => {
   expect(() => act(() => screen.getByTestId("pane").focus())).not.toThrow();
   expect(told).toEqual([]);
 });
+
+it("suppresses paneFocus updates on secondary server views", () => {
+  (window as unknown as { raftDesktop?: unknown }).raftDesktop = {
+    paneFocus: { set: (focus: DesktopPaneFocus | null) => told.push(focus) },
+    serverViews: { serverId: "srv-2" },
+  };
+  render(<Window />);
+  act(() => screen.getByTestId("pane").focus());
+  expect(told).toEqual([]);
+});

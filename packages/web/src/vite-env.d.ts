@@ -5,6 +5,8 @@ interface ImportMetaEnv {
   readonly VITE_ARTIFACTS_CONTENT_DOMAIN?: string;
   readonly VITE_ARTIFACTS_SOURCE?: string;
   readonly VITE_DEPLOYMENT_ENV?: string;
+  /** `<app>=<origin>` entries an app's upgrade link may go back to (utils/appUpgradeLink.ts). */
+  readonly VITE_APP_UPGRADE_RETURN_ORIGINS?: string;
   readonly VITE_PREVIEW_BRANCH?: string;
   readonly VITE_PREVIEW_API_TARGET?: string;
   readonly VITE_COMMIT_SHA?: string;

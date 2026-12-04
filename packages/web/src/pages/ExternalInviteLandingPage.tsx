@@ -40,6 +40,7 @@ export function ExternalInviteLandingPage({ token, onChoose }: ExternalInviteLan
         if (!cancelled) setState({ kind: "valid", preview });
       })
       .catch((err: unknown) => {
+        // refusal-ok: the one neutral 404 for an unavailable invite (no reason, by design).
         if (!cancelled) setState(apiErrorStatus(err) === 404 ? { kind: "invalid" } : { kind: "loadFailed" });
       });
     return () => {

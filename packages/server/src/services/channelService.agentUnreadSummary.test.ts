@@ -18,6 +18,20 @@ test("the resume unread summary keeps DMs first, then the most unread, and folds
   assert.equal(capAgentUnreadSummary({ "#a": 1 }, 5)["#a"], 1);
 });
 
+test("the resume unread summary keeps the conversations a person waits in first, and never only sums the ones past the cap", () => {
+  const counts: Record<string, number> = { "dm:@alice": 1, "#proj-x:3f4b1fd4": 1, "dm:@zed": 1, "dm:@yan": 1 };
+  for (let i = 0; i < 30; i += 1) counts[`#room-${String(i).padStart(2, "0")}`] = i + 1;
+  const waiting = new Set(["#proj-x:3f4b1fd4", "dm:@alice", "dm:@zed", "dm:@yan"]);
+  const capped = capAgentUnreadSummary(counts, 3, waiting);
+  // Waiting first (then DMs first, the most unread, the label), no wait times.
+  assert.deepEqual(Object.keys(capped), [
+    "dm:@alice", "dm:@yan", "dm:@zed",
+    "(31 more conversations, 1 of them where a person is waiting — run `raft inbox check` to list them)",
+  ]);
+  // Under the cap: reordered, nothing folded.
+  assert.deepEqual(Object.keys(capAgentUnreadSummary({ "#a": 5, "dm:@alice": 1 }, 5, new Set(["#a"]))), ["#a", "dm:@alice"]);
+});
+
 dbTest("the resume unread summary leaves out a DM no target can open", async ({ db }) => {
   const [owner] = await db.insert(users).values({ email: "receipt-owner@test.com", name: "ReceiptOwner", passwordHash: "x", emailVerified: true }).returning();
   const [server] = await db.insert(servers).values({ name: "receipt", slug: "receipt", ownerId: owner.id }).returning();

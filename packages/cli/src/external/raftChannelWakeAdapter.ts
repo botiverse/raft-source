@@ -153,6 +153,7 @@ async function parseWakeResponse(response: Response): Promise<ClaudeCodeChannelW
   }
 }
 
+// refusal-ok: the external runtime's own wake endpoint (raft-channel.v0), not the Raft Server: status classes only.
 function statusFailureClass(status: number): ExternalAgentAdapterFailure {
   if (status === 401 || status === 403) return "auth_revoked";
   if (status === 409 || status === 429) return "busy";

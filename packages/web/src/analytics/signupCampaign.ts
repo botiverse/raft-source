@@ -42,7 +42,7 @@ export interface SignupCampaign {
 const REFERRER_PARAM = "ref_domain";
 
 /** Storage/URL adapter: only the valid values, each in the shape the registry stores. */
-function validCampaign(read: (key: keyof SignupCampaign) => unknown): SignupCampaign {
+export function validCampaign(read: (key: keyof SignupCampaign) => unknown): SignupCampaign {
   const text = (key: keyof SignupCampaign) => {
     const value = read(key);
     return typeof value === "string" ? value : null;

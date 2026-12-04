@@ -33,15 +33,10 @@ const ARTIFACT_SUBCOMMANDS_BY_VERSION: Record<number, readonly string[]> = {
  * `resolve` and `reopen` (#249): `raft artifact comments` names them under the
  * threads it lists (open ones and resolved ones), and a resolve notice names
  * `reopen`; the `artifact` Manual topic says when to resolve.
+ * `settle` and `unsettle` (#334): `raft artifact read`, a held push (`SETTLED`)
+ * and the `artifact` Manual topic name them when an artifact is settled.
  */
-const NAMED_BY_OTHER_OUTPUT = new Set(["check", "resolve", "reopen"]);
-
-/**
- * Subcommands behind a server flag, left out of the prompt until the flag is on
- * everywhere (then they join the entry with a new `commandsVersion`). `settle`
- * and `unsettle`: artifact_settled_v0 (#334); meanwhile `raft artifact read` and a held push say when one is Settled.
- */
-const BEHIND_A_FLAG = new Set(["settle", "unsettle"]);
+const NAMED_BY_OTHER_OUTPUT = new Set(["check", "resolve", "reopen", "settle", "unsettle"]);
 
 test("the prompt's Artifacts entry names every `raft artifact` subcommand, and only those", () => {
   const entry = FIRST_PARTY_APP_GUIDE_ENTRIES.find((candidate) => candidate.appId === "artifacts");
@@ -52,7 +47,7 @@ test("the prompt's Artifacts entry names every `raft artifact` subcommand, and o
   assert.ok(artifact, "the CLI has no `raft artifact`");
   assert.deepEqual(
     [...new Set(named)].sort(),
-    artifact.commands.map((command) => command.name()).filter((name) => !NAMED_BY_OTHER_OUTPUT.has(name) && !BEHIND_A_FLAG.has(name)).sort(),
+    artifact.commands.map((command) => command.name()).filter((name) => !NAMED_BY_OTHER_OUTPUT.has(name)).sort(),
   );
   assert.deepEqual(
     [...new Set(named)].sort(),

@@ -1,5 +1,4 @@
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
@@ -17,10 +16,6 @@ import { resolveExternalConversationTarget } from "./externalConversationTargetS
 import { resolveSlackOutboundMessageSurface } from "./slackBridgeDatabaseOutboundRuntime";
 import { listSlackBridgeRaftConversationTargets } from "./slackBridgeProvisioningControlPlane";
 
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 test("external conversation target preserves ordinary identity and maps only active Joint projections", async ({ db: database }) => {
 

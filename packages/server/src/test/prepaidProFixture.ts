@@ -12,6 +12,8 @@ export async function seedPrepaidPurchase(db: DatabaseExecutor, input: {
   seatQuantity?: number;
   status?: "paid" | "refunded" | "conflict";
   userId?: string | null;
+  /** The Stripe customer the Checkout paid as; none by default. */
+  customerId?: string | null;
 }): Promise<string> {
   const kind = input.kind ?? "period";
   const status = input.status ?? "paid";
@@ -25,6 +27,7 @@ export async function seedPrepaidPurchase(db: DatabaseExecutor, input: {
     status,
     conflictReason: status === "conflict" ? "paid_source" : null,
     stripeCheckoutSessionId: `cs_test_${randomUUID()}`,
+    stripeCustomerId: input.customerId ?? null,
     amountTotal: 2000,
     currency: "usd",
     purchasedByUserId: input.userId ?? null,

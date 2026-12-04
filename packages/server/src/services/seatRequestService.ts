@@ -1,3 +1,4 @@
+import { insertMessageBody } from "./messageBodyWriter";
 // Seat requests (task #10 #proj-commercial): a member or admin who runs out of
 // Pro seats asks an owner for them with an action card in their DM, the same
 // card system an agent's cards use. Only an owner adds the seats (in the
@@ -30,6 +31,7 @@ import {
   type ActionCardAction,
   type ActionCardMetadata,
   type AgentUpgradeCardGate,
+  type ProPricing,
   type SeatRequestOutcome,
   type SeatsAddAction,
   type SeatsAddPurpose,
@@ -42,6 +44,7 @@ import { actorHasServerCapabilityInServer, getActorServerRoleInServer } from "..
 import type { AgentOrchestrator } from "./agentOrchestrator";
 import { emitActionCardMessageUpdated, postActionCardResultReply, type ActionCardResultReplyOutcome } from "./actionCardsService";
 import { actionCardPresentationFor, storedActionCardSpecNames } from "./actionCardPresentation";
+import { actionCardRootForInsertSql } from "./actionCardConversionService";
 import { isServerOnFreePlan } from "./agentUpgradeCardService";
 import { refreshSubscriptionForServerIfStale } from "./billingService";
 import { evaluateFeatureFlag } from "./featureFlagService";
@@ -73,7 +76,8 @@ export type SeatRequestErrorCode =
   | "ALREADY_RESOLVED"
   | "EXPIRED"
   | "SEATS_STILL_SHORT"
-  | "NOT_READY";
+  | "NOT_READY"
+  | "NO_SEAT_NEEDED";
 
 export class SeatRequestError extends Error {
   constructor(readonly status: number, readonly code: SeatRequestErrorCode, message: string) {
@@ -122,15 +126,26 @@ async function requesterMayDo(serverId: string, userId: string, purpose: SeatsAd
   }
 }
 
-/** Seats the server would need to add for `tenths` more, now (subscription refreshed first, as invites do); 0 when it fits. */
-async function seatsShort(serverId: string, tenths: number): Promise<{ short: number; universal: boolean }> {
+/**
+ * Seats the server would need to add for what `purpose` is for, now
+ * (subscription refreshed first, as invites do); 0 when it fits. Counted under
+ * the server's pricing as it is now, not as it was when the request was made:
+ * under person_v2 an agent or assistant needs nothing (`needTenths` 0), so a
+ * request left open from before a server moved to it costs its owner nothing,
+ * even on a server with more people than seats (what takes nothing is never
+ * short).
+ */
+async function seatsShort(serverId: string, purpose: SeatsAddPurpose): Promise<{ short: number; universal: boolean; needTenths: number; pricing: ProPricing }> {
   await refreshSubscriptionForServerIfStale(serverId);
   const db = getDb();
   const entitlement = await getServerBillingEntitlement(db, serverId);
+  const { pricing } = entitlement;
+  const needTenths = seatsAddPurposeTenths(purpose, pricing);
   const seats = entitlement.capacity.maxUniversalSeats;
-  if (seats === -1) return { short: 0, universal: false };
-  const usage = await getServerBillingUsage(db, serverId);
-  return { short: seatsShortFor({ seats, usedTenths: seatTenths(usage.humans, usage.agents), needTenths: tenths }), universal: true };
+  if (seats === -1) return { short: 0, universal: false, needTenths, pricing };
+  if (needTenths === 0) return { short: 0, universal: true, needTenths, pricing };
+  const usage = await getServerBillingUsage(db, serverId, pricing);
+  return { short: seatsShortFor({ seats, usedTenths: seatTenths(usage.humans, usage.agents, pricing), needTenths }), universal: true, needTenths, pricing };
 }
 
 async function displayName(userId: string): Promise<string> {
@@ -241,8 +256,10 @@ export async function requestSeats(args: RequestSeatsArgs): Promise<{ messageId:
   if (!await requesterMayDo(args.serverId, args.requesterUserId, purpose)) {
     throw new SeatRequestError(403, "NOT_ALLOWED", "You can't do what these seats are for.");
   }
-  const { short, universal } = await seatsShort(args.serverId, seatsAddPurposeTenths(purpose));
+  const { short, universal, needTenths } = await seatsShort(args.serverId, purpose);
   if (!universal) throw new SeatRequestError(409, "NOT_PRO", "This server has no seats to add.");
+  // person_v2: an agent or assistant takes no seat, so there is nothing to ask an owner for.
+  if (needTenths === 0) throw new SeatRequestError(409, "NO_SEAT_NEEDED", "Agents and assistants don't take seats on this server; nothing needs adding.");
 
   const action: SeatsAddAction = {
     type: "seats:add",
@@ -375,7 +392,7 @@ function insertPersonCardOnce(
       await endInTransaction(tx, open.id, open.messageId, "expired", {}, null);
       expiredMessageId = open.messageId;
     }
-    const [message] = await tx.insert(messages).values({
+    const [message] = await insertMessageBody(tx, {
       channelId,
       senderType: "user",
       senderId: args.requesterUserId,
@@ -392,6 +409,8 @@ function insertPersonCardOnce(
       payload: action,
       dedupeKey,
       state: "prepared",
+      // A DM carrier: no conversion lock, the root is stored only for a DM (#wg-rbac:#100).
+      rootChannelId: actionCardRootForInsertSql(sql`${message!.channelId}::uuid`, []),
     });
     return { kind: "posted", message: message!, expiredMessageId };
   });
@@ -582,7 +601,7 @@ export async function completeSeatRequest(args: ResolveSeatRequestArgs): Promise
   // Asked first: whether the requester still can decides whether seats are needed at all.
   const allowed = await requesterStillCan(request.serverId, request.requesterUserId, purpose);
   if (allowed) {
-    const { short } = await seatsShort(request.serverId, seatsAddPurposeTenths(purpose));
+    const { short } = await seatsShort(request.serverId, purpose);
     if (short > 0) throw new SeatRequestError(409, "SEATS_STILL_SHORT", "Add the seats first.");
   }
 
@@ -677,8 +696,10 @@ async function finishAsOwner(args: ResolveSeatRequestArgs, serverId: string, pur
  * it ends it without seats), and how many seats are short now (0: complete it
  * straight away). It changes nothing. For a `join`, `requesterAllowed` means
  * the person a full link turned away still needs a seat (requesterStillCan).
+ * `pricing` is the card's server's, for the owner's add-seats dialog: the
+ * card is in a DM and may be about another server than the one open.
  */
-export async function checkSeatRequest(args: ResolveSeatRequestArgs): Promise<{ requesterAllowed: boolean; seatsShort: number }> {
+export async function checkSeatRequest(args: ResolveSeatRequestArgs): Promise<{ requesterAllowed: boolean; seatsShort: number; pricing: ProPricing }> {
   const request = await loadRequest(args.messageId);
   if (request.serverId !== args.serverId) throw new SeatRequestError(404, "NOT_FOUND", "Request not found.");
   await assertFlagOn(request.serverId, args.userId);
@@ -687,11 +708,11 @@ export async function checkSeatRequest(args: ResolveSeatRequestArgs): Promise<{ 
     throw new SeatRequestError(409, "ALREADY_RESOLVED", "This request was already answered.");
   }
   const purpose = request.action.purpose;
-  const [allowed, { short }] = await Promise.all([
+  const [allowed, { short, pricing }] = await Promise.all([
     requesterStillCan(request.serverId, request.requesterUserId, purpose),
-    seatsShort(request.serverId, seatsAddPurposeTenths(purpose)),
+    seatsShort(request.serverId, purpose),
   ]);
-  return { requesterAllowed: allowed, seatsShort: short };
+  return { requesterAllowed: allowed, seatsShort: short, pricing };
 }
 
 /** How long after a seat request is completed its owner may still send back the card to create its agent. */
@@ -751,7 +772,7 @@ export async function sendCreateAgentCard(args: ResolveSeatRequestArgs): Promise
       .where(and(inArray(actionCards.requesterUserId, dmHumans), eq(actionCards.dedupeKey, dedupeKey)))
       .limit(1);
     if (sent) return { kind: "existing", messageId: sent.messageId };
-    const [message] = await tx.insert(messages).values({
+    const [message] = await insertMessageBody(tx, {
       channelId: dmChannelId,
       senderType: "user",
       senderId: args.userId,
@@ -768,6 +789,8 @@ export async function sendCreateAgentCard(args: ResolveSeatRequestArgs): Promise
       payload: action.data,
       dedupeKey,
       state: "prepared",
+      // A DM carrier: no conversion lock, the root is stored only for a DM (#wg-rbac:#100).
+      rootChannelId: actionCardRootForInsertSql(sql`${message!.channelId}::uuid`, []),
     });
     return { kind: "posted", message: message!, expiredMessageId: null };
   });

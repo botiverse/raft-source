@@ -1,5 +1,4 @@
 import { dbTest as test } from "../../test/integration/dbTest";
-import { closeTestDatabase } from "../../test/integration/database";
 import assert from "node:assert/strict";
 
 import { getDb } from "../../db/index";
@@ -13,10 +12,6 @@ import {
   updateAppReminder,
 } from "./crud";
 
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 const FIXED_NOW = new Date("2026-08-07T02:00:00.000Z");
 const FIXED_CLOCK = { now: () => FIXED_NOW };

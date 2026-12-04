@@ -15,7 +15,9 @@ import { asAxSurfaceText, BasicTracer, MemoryTraceSink, type AgentConfig, type A
 import type { RuntimeDriver, SpawnContext, SpawnResult, ParsedEvent } from "./drivers/index";
 import { AgentProcessManager, resolveRuntimeSessionRef } from "./agentProcessManager";
 import { collectFeedbackTranscriptAttachment } from "./feedbackTranscriptCollector";
+import { transcriptsOf } from "./testing/agentTranscriptService";
 import { releaseAgentManagerForTests } from "./testing/agentManagerTeardown";
+import { runtimeProfilesOf } from "./testing/agentRuntimeProfileService";
 
 // Loaded per test so a missing module fails the test that needs it, not the file.
 const outcomeModule = () => import("./feedbackTranscriptOutcomeUpload") as Promise<any>;
@@ -146,7 +148,7 @@ describe("A: getSessionTranscript returns a typed content kind", () => {
   test("A1 native file missing → content=placeholder, NO bytes, not reachable, reason=native_session_file_not_found", async () => {
     await withManager(async ({ manager }) => {
       await manager.startAgent("agent-1", makeConfig({ sessionId: "missing-session" }));
-      const result = await manager.getSessionTranscript("agent-1") as any;
+      const result = await transcriptsOf(manager).getSessionTranscript("agent-1") as any;
       assert.equal(result.transcriptContent, "placeholder");
       assert.equal(result.transcript, null, "the handoff text must never be returned as transcript bytes");
       assert.equal(result.reachable, false);
@@ -160,7 +162,7 @@ describe("A: getSessionTranscript returns a typed content kind", () => {
     for (const runtime of ["gemini", "cursor", "copilot", "opencode"]) {
       await withManager(async ({ manager }) => {
         await manager.startAgent("agent-1", makeConfig({ runtime, sessionId: `s-${runtime}` }));
-        const result = await manager.getSessionTranscript("agent-1") as any;
+        const result = await transcriptsOf(manager).getSessionTranscript("agent-1") as any;
         assert.equal(result.transcriptContent, "placeholder", runtime);
         assert.equal(result.transcript, null, runtime);
         assert.equal(result.reasonCode, "runtime_has_no_native_lookup", runtime);
@@ -174,7 +176,7 @@ describe("A: getSessionTranscript returns a typed content kind", () => {
       const content = '{"type":"user","text":"hi"}\n{"type":"assistant","text":"there"}\n';
       await writeClaudeSession(homeDir, "present", content);
       await manager.startAgent("agent-1", makeConfig({ sessionId: "present" }));
-      const result = await manager.getSessionTranscript("agent-1") as any;
+      const result = await transcriptsOf(manager).getSessionTranscript("agent-1") as any;
       assert.equal(result.transcriptContent, "native_session_file");
       assert.equal(result.reachable, true);
       assert.equal(result.sourceBytes, Buffer.byteLength(content));
@@ -191,7 +193,7 @@ describe("A: getSessionTranscript returns a typed content kind", () => {
       await mkdir(sessionDir, { recursive: true });
       await writeFile(path.join(sessionDir, "state.json"), '{"state":1}');
       await manager.startAgent(agentId, makeConfig({ runtime: "kimi", sessionId }));
-      const result = await manager.getSessionTranscript(agentId) as any;
+      const result = await transcriptsOf(manager).getSessionTranscript(agentId) as any;
       assert.equal(result.transcriptContent, "native_state_file");
       assert.equal(result.sourceBytes, Buffer.byteLength('{"state":1}'));
     });
@@ -206,7 +208,7 @@ describe("A: getSessionTranscript returns a typed content kind", () => {
       await writeFile(path.join(sessionDir, "state.json"), '{"state":1}');
       await writeFile(path.join(sessionDir, "agents", "main", "wire.jsonl"), '{"type":"context.append_message"}\n');
       await manager.startAgent("agent-1", makeConfig({ runtime: "kimi-sdk", sessionId, envVars: { KIMI_CODE_HOME: kimiHome } }));
-      const result = await manager.getSessionTranscript("agent-1") as any;
+      const result = await transcriptsOf(manager).getSessionTranscript("agent-1") as any;
       assert.equal(result.transcriptContent, "native_session_file");
       assert.equal(result.transcript, '{"type":"context.append_message"}\n');
     });
@@ -229,7 +231,7 @@ describe("A: getSessionTranscript returns a typed content kind", () => {
   test("A6 the feedback lookup still leaves the handoff marker for the runtime-profile join, but does not read it as a transcript", async () => {
     await withManager(async ({ manager, dataDir }) => {
       await manager.startAgent("agent-1", makeConfig({ sessionId: "missing-again" }));
-      const result = await manager.getSessionTranscript("agent-1") as any;
+      const result = await transcriptsOf(manager).getSessionTranscript("agent-1") as any;
       const markerPath = path.join(dataDir, "agent-1", ".slock", "runtime-sessions", "claude-missing-again.jsonl");
       const marker = JSON.parse((await readFile(markerPath, "utf8")).trim().split("\n").at(-1)!);
       assert.equal(marker.type, "runtime_session_handoff");
@@ -240,7 +242,7 @@ describe("A: getSessionTranscript returns a typed content kind", () => {
   test("A7 runtime profile report still carries the handoff sessionRef (reachable) when the native file is missing", async () => {
     await withManager(async ({ manager }) => {
       await manager.startAgent("agent-1", makeConfig({ sessionId: "profile-miss" }));
-      const report = manager.getAgentRuntimeProfileReport("agent-1") as any;
+      const report = runtimeProfilesOf(manager).report("agent-1") as any;
       assert.equal(report?.facts?.sessionRef?.reachable, true);
       assert.match(String(report?.facts?.sessionRef?.reason), /daemon handoff file/);
     });
@@ -253,7 +255,7 @@ describe("A: getSessionTranscript returns a typed content kind", () => {
 describe("B: reason codes are observations, not conclusions", () => {
   test("B1 no config in memory, workspace directory absent → no_config_in_memory + local lookup info; never 'not on this machine'", async () => {
     await withManager(async ({ manager }) => {
-      const result = await manager.getSessionTranscript("ghost-agent") as any;
+      const result = await transcriptsOf(manager).getSessionTranscript("ghost-agent") as any;
       assert.equal(result.reasonCode, "no_config_in_memory");
       assert.equal(result.workspaceDirPresent, false);
       assert.equal(result.lookupMethod, "in_memory_agent_config");
@@ -266,7 +268,7 @@ describe("B: reason codes are observations, not conclusions", () => {
   test("B2 no config in memory, workspace directory present → same code, workspaceDirPresent=true", async () => {
     await withManager(async ({ manager, dataDir }) => {
       await mkdir(path.join(dataDir, "stopped-agent"), { recursive: true });
-      const result = await manager.getSessionTranscript("stopped-agent") as any;
+      const result = await transcriptsOf(manager).getSessionTranscript("stopped-agent") as any;
       assert.equal(result.reasonCode, "no_config_in_memory");
       assert.equal(result.workspaceDirPresent, true);
     });
@@ -276,7 +278,7 @@ describe("B: reason codes are observations, not conclusions", () => {
     await withManager(async ({ manager, homeDir }) => {
       await writeClaudeSession(homeDir, "empty", "");
       await manager.startAgent("agent-1", makeConfig({ sessionId: "empty" }));
-      const result = await manager.getSessionTranscript("agent-1") as any;
+      const result = await transcriptsOf(manager).getSessionTranscript("agent-1") as any;
       assert.equal(result.reasonCode, "session_file_empty");
       assert.equal(result.sourceBytes, 0);
       assert.equal(result.transcriptContent, "absent");
@@ -290,7 +292,7 @@ describe("B: reason codes are observations, not conclusions", () => {
       const huge = `{"type":"user","text":"${"x".repeat(10 * 1024 * 1024 + 1024)}"`;
       await writeClaudeSession(homeDir, "window-empty", huge);
       await manager.startAgent("agent-1", makeConfig({ sessionId: "window-empty" }));
-      const result = await manager.getSessionTranscript("agent-1") as any;
+      const result = await transcriptsOf(manager).getSessionTranscript("agent-1") as any;
       assert.equal(result.reasonCode, "window_empty");
       assert.equal(result.sourceBytes, Buffer.byteLength(huge));
       assert.equal(result.transcriptContent, "absent");
@@ -305,7 +307,7 @@ describe("B: reason codes are observations, not conclusions", () => {
       await mkdir(dir, { recursive: true });
       await symlink(outside, path.join(dir, "linked.jsonl"));
       await manager.startAgent("agent-1", makeConfig({ sessionId: "linked" }));
-      const result = await manager.getSessionTranscript("agent-1") as any;
+      const result = await transcriptsOf(manager).getSessionTranscript("agent-1") as any;
       assert.equal(result.reasonCode, "native_session_file_not_found");
       assert.equal(result.transcript, null);
     });
@@ -320,7 +322,7 @@ describe("B: reason codes are observations, not conclusions", () => {
       await mkdir(path.join(homeDir, ".kimi"), { recursive: true });
       await writeFile(path.join(homeDir, ".kimi", "session_index.jsonl"), `${JSON.stringify({ sessionId: "k", sessionDir })}\n`);
       await manager.startAgent(agentId, makeConfig({ runtime: "kimi", sessionId: "k" }));
-      const result = await manager.getSessionTranscript(agentId) as any;
+      const result = await transcriptsOf(manager).getSessionTranscript(agentId) as any;
       assert.equal(result.reasonCode, "path_rejected");
       assert.equal(result.transcript, null);
     });
@@ -332,7 +334,7 @@ describe("B: reason codes are observations, not conclusions", () => {
       await chmod(file, 0o000);
       try {
         await manager.startAgent("agent-1", makeConfig({ sessionId: "unreadable" }));
-        const result = await manager.getSessionTranscript("agent-1") as any;
+        const result = await transcriptsOf(manager).getSessionTranscript("agent-1") as any;
         assert.equal(result.reasonCode, "read_failed");
       } finally {
         await chmod(file, 0o600);
@@ -343,7 +345,7 @@ describe("B: reason codes are observations, not conclusions", () => {
   test("B7 config but no session id → no_session_id", async () => {
     await withManager(async ({ manager }) => {
       await manager.startAgent("agent-1", makeConfig({ sessionId: null }));
-      const result = await manager.getSessionTranscript("agent-1") as any;
+      const result = await transcriptsOf(manager).getSessionTranscript("agent-1") as any;
       if (result.sessionId !== "unknown") return; // driver assigned one; nothing to assert
       assert.equal(result.reasonCode, "no_session_id");
     });
@@ -352,7 +354,7 @@ describe("B: reason codes are observations, not conclusions", () => {
   test("B8 searched paths leave the machine with the home directory folded to ~", async () => {
     await withManager(async ({ manager, homeDir }) => {
       await manager.startAgent("agent-1", makeConfig({ sessionId: "fold" }));
-      const result = await manager.getSessionTranscript("agent-1") as any;
+      const result = await transcriptsOf(manager).getSessionTranscript("agent-1") as any;
       for (const p of result.searchedPaths as string[]) assert.ok(!p.startsWith(homeDir), p);
       assert.ok((result.searchedPaths as string[]).some((p) => p.startsWith("~")));
     });
@@ -367,7 +369,7 @@ describe("A/B via collectFeedbackTranscript", () => {
     const { fetchImpl, log } = recordingFetch();
     await withManager(async ({ manager }) => {
       await manager.startAgent("agent-1", makeConfig({ sessionId: "missing" }));
-      const result = await manager.collectFeedbackTranscript("agent-1", "report-1", WINDOW, { requestId: "req-1" } as any) as any;
+      const result = await transcriptsOf(manager).collectFeedbackTranscript("agent-1", "report-1", WINDOW, { requestId: "req-1" } as any) as any;
       assert.equal(log.attestations.filter((m) => m.feedbackAttachmentKind === undefined || m.feedbackAttachmentKind === "session_transcript").length, 0);
       assert.equal(result.reachable, false);
       assert.equal(result.outcomeVersion, 1);
@@ -387,7 +389,7 @@ describe("A/B via collectFeedbackTranscript", () => {
       const content = '{"type":"user","timestamp":"2026-10-04T07:59:00.000Z"}\n';
       await writeClaudeSession(homeDir, "hit", content);
       await manager.startAgent("agent-1", makeConfig({ sessionId: "hit" }));
-      const result = await manager.collectFeedbackTranscript("agent-1", "report-1", WINDOW, { requestId: "req-1" } as any) as any;
+      const result = await transcriptsOf(manager).collectFeedbackTranscript("agent-1", "report-1", WINDOW, { requestId: "req-1" } as any) as any;
       const transcript = log.attestations.find((m) => m.feedbackAttachmentKind === undefined);
       assert.ok(transcript, "transcript attestation requested");
       assert.equal(transcript.feedbackTranscriptContent, "native_session_file");
@@ -407,9 +409,9 @@ describe("A/B via collectFeedbackTranscript", () => {
       const content = '{"type":"user","timestamp":"2026-10-04T07:59:00.000Z"}\n';
       await writeClaudeSession(homeDir, "hit", content);
       // Never started here: without the lookup this is no_config_in_memory.
-      const without = await manager.collectFeedbackTranscript("agent-1", "report-0", WINDOW, { requestId: "req-0" } as any) as any;
+      const without = await transcriptsOf(manager).collectFeedbackTranscript("agent-1", "report-0", WINDOW, { requestId: "req-0" } as any) as any;
       assert.equal(without.lookup.reasonCode, "no_config_in_memory");
-      const result = await manager.collectFeedbackTranscript("agent-1", "report-1", WINDOW, {
+      const result = await transcriptsOf(manager).collectFeedbackTranscript("agent-1", "report-1", WINDOW, {
         requestId: "req-1",
         serverLookup: { runtime: "claude", model: "sonnet", sessionHomeEnv: null, sessionId: "hit" },
       } as any) as any;
@@ -820,10 +822,10 @@ describe("D: searched paths stay local", () => {
     const { fetchImpl, log } = recordingFetch();
     await withManager(async ({ manager, dataDir }) => {
       assert.ok(!dataDir.startsWith(os.homedir()), "positive control needs a dataDir outside the home directory");
-      const local = await manager.getSessionTranscript("ghost-agent") as any;
+      const local = await transcriptsOf(manager).getSessionTranscript("ghost-agent") as any;
       assert.equal(local.reasonCode, "no_config_in_memory");
       assert.ok(local.searchedPaths.some((p: string) => p.startsWith(dataDir)), "local diagnostic keeps the searched path for debugging");
-      const result = await manager.collectFeedbackTranscript("ghost-agent", "report-1", WINDOW, { requestId: "req-1" }) as any;
+      const result = await transcriptsOf(manager).collectFeedbackTranscript("ghost-agent", "report-1", WINDOW, { requestId: "req-1" }) as any;
       const frameJson = JSON.stringify(result);
       assert.ok(!frameJson.includes(dataDir), `result frame carries the dataDir: ${frameJson}`);
       assert.ok(!frameJson.includes("searchedPaths"), frameJson);
@@ -835,9 +837,9 @@ describe("D: searched paths stay local", () => {
   test("D5 real manager, claude miss: the local diagnostic keeps the home-folded searched paths", async () => {
     await withManager(async ({ manager }) => {
       await manager.startAgent("agent-1", makeConfig({ sessionId: "missing-local" }));
-      const local = await manager.getSessionTranscript("agent-1") as any;
+      const local = await transcriptsOf(manager).getSessionTranscript("agent-1") as any;
       assert.ok(local.searchedPaths.some((p: string) => p.startsWith("~")), JSON.stringify(local.searchedPaths));
-      const result = await manager.collectFeedbackTranscript("agent-1", "report-1", WINDOW, { requestId: "req-1" }) as any;
+      const result = await transcriptsOf(manager).collectFeedbackTranscript("agent-1", "report-1", WINDOW, { requestId: "req-1" }) as any;
       assertNoPath(JSON.stringify(result.lookup), "result frame lookup");
     });
   });

@@ -6,12 +6,12 @@ import { deferredPanel } from "../../boot/deferredUi";
 import { useMediaQuery } from "../../hooks/effectPrimitives";
 import { useColumnWidth } from "../../store/columnWidthStore";
 import { useSearchContentStore } from "../../store/searchContentStore";
-import { TASK_V2_CONVERSATIONS_FLAG_KEY, useServerFeatureFlag } from "../../store/serverFeatureFlags";
 import { useUIStore } from "../../store/uiStore";
 import { TaskFocusContext } from "../task/tasksPage/taskFocus";
 import type { TaskFocus } from "../task/tasksPage/taskFocus";
 import { focusTasksPageRowAfterClose } from "../task/tasksPage/tasksPageOpen";
 import { TasksPageShownContext } from "../task/tasksPage/tasksPageShown";
+import { loadTasksPage } from "../task/tasksPage/tasksPageChunk";
 import { ACTIVITY_MASTER_DETAIL_QUERY } from "../thread/activityLayout";
 import ColumnResizeHandle from "../ui/ColumnResizeHandle";
 import { ContentSlotThreadPanel } from "./ContentSlotThreadPanel";
@@ -22,8 +22,7 @@ import { RowColumnSlotContext } from "./rowColumnSlot";
 import { toggleRowExpand, useRowExpand, useRowPlanStore } from "./rowPlanStore";
 import { TaskContentSlot } from "./TaskContentSlot";
 
-const TasksPanel = deferredPanel(() => import("../task/TasksPanel"));
-const TasksPage = deferredPanel(() => import("../task/tasksPage/TasksPage").then((m) => ({ default: m.TasksPage })));
+const TasksPage = deferredPanel(loadTasksPage);
 
 function TasksFallback() {
   const { formatMessage } = useIntl();
@@ -68,7 +67,7 @@ function useTaskFocus(openTaskId: string | null, inRow: boolean): { focused: boo
 }
 
 /**
- * Route: /tasks. With task v2 (task_v2_conversations_v0) the Tasks page of
+ * Route: /tasks. The Tasks page of
  * 方案 A (TasksPage), whose task opens in the page's own detail slot
  * (`?open=task:<id>` beside `?task=`, TaskContentSlot): beside the list on
  * desktop, a page in place of it on a phone (its Back returning to the list).
@@ -80,12 +79,9 @@ function useTaskFocus(openTaskId: string | null, inRow: boolean): { focused: boo
  * desktop it is the row's conversation beside the task's column (resizable
  * on the task's left seam, a seam of the row), on a phone it is hidden
  * under the task, so its scroll position, folded groups and loaded rows are
- * as they were when the task closes. Flag off: the status board (TasksPanel),
- * as before; it also shows while the flags are still being read, as
- * everything task v2 gates.
+ * as they were when the task closes.
  */
 export function TasksRoute() {
-  const taskV2 = useServerFeatureFlag(TASK_V2_CONVERSATIONS_FLAG_KEY).enabled;
   const slot = useSearchContentStore((s) => s.slot);
   const closeSlot = useSearchContentStore((s) => s.close);
   const masterDetail = useMediaQuery(ACTIVITY_MASTER_DETAIL_QUERY);
@@ -94,9 +90,8 @@ export function TasksRoute() {
   const rowSlot = useContext(RowColumnSlotContext);
   const slotOpen = slot?.kind === "task" || slot?.kind === "thread";
   // Beside the list on a desktop, in MainLayout's row: a column of it.
-  const inRow = taskV2 && slotOpen && masterDetail && rowSlot !== undefined;
+  const inRow = slotOpen && masterDetail && rowSlot !== undefined;
   const { focused, focus } = useTaskFocus(slot?.kind === "task" ? slot.id : null, inRow);
-  if (!taskV2) return <Suspense fallback={<TasksFallback />}><TasksPanel /></Suspense>;
   const detail = slot?.kind === "task"
     ? <TaskContentSlot slot={slot} closeSlot={closeSlot} focusRowAfterClose={focusTasksPageRowAfterClose} />
     : slot?.kind === "thread"

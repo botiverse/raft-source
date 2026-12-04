@@ -12,6 +12,7 @@
 import { COLUMN_BOUNDS } from "../lib/panelBounds";
 import { BOOT_FETCHES_GLOBAL } from "./bootPrefetch";
 import { LATEST_PAGE_QUERY } from "../store/channelPageQuery";
+import { DM_LIST_PATH } from "../store/dmListQuery";
 import { LOCALE_CATALOGS_ELEMENT_ID } from "../i18n/messages/catalogParts";
 
 /** serverTheme.ts's SERVER_THEME_STORAGE_PREFIX; kept literal so the Vite config can load this file (tests compare them). */
@@ -107,6 +108,7 @@ export const BOOT_COMPLETE_LOCALES = ["en", "zh-cn"] as const;
  */
 export const BOOT_CATALOG_PRELOAD_STATEMENT = String.raw`try{var C=JSON.parse(document.getElementById(${JSON.stringify(BOOT_LOCALE_CATALOGS_ID)}).textContent||"{}"),L=lc||"en",W=[C[L]];
 if(${JSON.stringify(BOOT_COMPLETE_LOCALES)}.indexOf(L)<0)W.push(C.en);
+if(s&&s.getItem("slock_access_token")&&(/^\/s\/[^/]+\/(?:tasks|activity|inbox|threads|artifacts|saved|computers|members)(?:\/|$)/.test(p)||/[?&]thread=/.test(location.search))){W.push(C[L+":boot"]);if(${JSON.stringify(BOOT_COMPLETE_LOCALES)}.indexOf(L)<0)W.push(C["en:boot"])}
 for(j=0;j<W.length;j++){if(typeof W[j]!=="string"||!/^\/assets\/[^"<>]+\.js$/.test(W[j]))continue;x=document.createElement("link");x.rel="modulepreload";x.crossOrigin="";x.href=W[j];document.head.appendChild(x)}}catch(e){}`;
 
 /** The `<script type="application/json">` the build writes with the sign-in page's files (scripts/bootShellPlugin.ts signInPreloadFiles). */
@@ -144,23 +146,31 @@ export const BOOT_ROOT_REDIRECT_MEDIA_QUERY = "(min-width: 768px)";
 /** messageTimelineShared.ts's scroll memory key for a conversation, literal as above (tests compare them). */
 export const BOOT_SCROLL_MEMORY_PREFIX = "slock.scroll-memory.v1.channel:";
 
+/** Non-home page storage keys mirrored from their modules (tests compare parity). */
+export const BOOT_TASKS_TAB_PREFIX = "raft.tasks.tab.";
+export const BOOT_TASKS_VIEW_MODE_KEY = "slock.tasks.viewMode";
+export const BOOT_ACTIVITY_FILTER_PREFIX = "raft.activity.filter.";
+export const BOOT_ARTIFACTS_PREFS_KEY = "raft:artifacts:dashboard:v1";
+export const BOOT_ARTIFACTS_FILTERS_PREFIX = "raft:artifacts:filters:v1:";
+
 /**
  * The first screen's reads, sent while the page is still downloading the
  * app's code (docs/frontend/boot-requests.md, "From the HTML"): on a
- * conversation link (`/s/<slug>/channel|dm/<id>`) with a stored token that
- * hasn't expired, the signed-in check and the server list, and, for the
- * server the URL names, the conversation, its latest page of messages, the
- * channel and DM lists, the sidebar order and the members. The server's id
- * comes from the device (the theme cache keeps it beside the slug); without
- * it, from the server list this script just asked for, and the list then
- * carries that wait as `w` (a promise that settles once the server's reads
- * went out, or it is known they won't), so a server read the app asks for
- * meanwhile waits for it instead of racing it (bootPrefetch.ts,
- * bootServerWait). Each request goes out
- * with the headers the API client would send (client.ts), so the client can
- * take its answer instead of asking again (boot/bootPrefetch.ts compares them;
- * any difference, an error or a 401 and it asks itself). Nothing here reads
- * an answer but the server list, and only for the id; nothing is stored.
+ * conversation link (`/s/<slug>/channel|dm/<id>`), a server root (`/s/<slug>`),
+ * or a non-home core page (`/s/<slug>/(tasks|activity|inbox|threads|artifacts|
+ * computers|members|saved)`) with a stored token that hasn't expired, the
+ * signed-in check and the server list, and, for the server the URL names, the
+ * page's primary reads alongside the channel and DM lists, sidebar order and
+ * members. The server's id comes from the device (the theme cache keeps it
+ * beside the slug); without it, from the server list this script just asked
+ * for, and the list then carries that wait as `w` (a promise that settles once
+ * the server's reads went out, or it is known they won't), so a server read
+ * the app asks for meanwhile waits for it instead of racing it
+ * (bootPrefetch.ts, bootServerWait). Each request goes out with the headers
+ * the API client would send (client.ts), so the client can take its answer
+ * instead of asking again (boot/bootPrefetch.ts compares them; any difference,
+ * an error or a 401 and it asks itself). Nothing here reads an answer but the
+ * server list, and only for the id; nothing is stored.
  *
  * Not on a thread or message link, nor where the conversation remembers a
  * scroll position, for the messages: the app opens another window there
@@ -176,11 +186,14 @@ export const BOOT_SCROLL_MEMORY_PREFIX = "slock.scroll-memory.v1.channel:";
  * null) from the script around it.
  */
 export const BOOT_PREFETCH_STATEMENT = String.raw`try{var P=JSON.parse(document.getElementById(${JSON.stringify(BOOT_PREFETCH_CONFIG_ID)}).textContent||"null"),
-c=/^\/s\/[^/]+(?:\/(?:channel|dm)\/([0-9A-Za-z_-]+))?\/?$/.exec(p),t=s.getItem("slock_access_token"),y=null,o=null,H,Q,A,F,S,G;
+c=/^\/s\/[^/]+(?:\/(?:channel|dm)\/([0-9A-Za-z_-]+))?\/?$/.exec(p),
+b=/^\/s\/[^/]+\/(tasks|activity|inbox|threads|artifacts|computers|members|saved)(?:\/|$)/.exec(p),
+t=s.getItem("slock_access_token"),y=null,o=null,r=null,H,Q,A,F,S,G;
 G=function(q){try{return matchMedia(q).matches}catch(e){return false}};
 try{y=JSON.parse(atob(t.split(".")[1].replace(/-/g,"+").replace(/_/g,"/")))}catch(e){}
 if(c)o=c[1]||(sid&&y&&typeof y.sub==="string"&&G(${JSON.stringify(BOOT_ROOT_REDIRECT_MEDIA_QUERY)})?s.getItem(${JSON.stringify(BOOT_ROOT_CONVERSATION_PREFIX)}+y.sub+":"+sid):null);
-if(P&&o&&/^[0-9A-Za-z_-]+$/.test(o)&&t&&typeof P.api==="string"&&/^(https?:\/\/[^/?#]+)?\/api$/.test(P.api)&&typeof P.version==="string"&&typeof fetch==="function"
+else if(b)r=b[1];
+if(P&&((o&&/^[0-9A-Za-z_-]+$/.test(o))||r)&&t&&typeof P.api==="string"&&/^(https?:\/\/[^/?#]+)?\/api$/.test(P.api)&&typeof P.version==="string"&&typeof fetch==="function"
 &&!window.raftDesktop&&!/[?&]auth_callback(=|&|$)/.test(location.search)){
 if(!(y&&typeof y.exp==="number"&&isFinite(y.exp)&&y.exp*1000-30000<=Date.now())){
 A=P.api.charAt(0)==="/"?location.origin+P.api:P.api;Q=window[${JSON.stringify(BOOT_FETCHES_GLOBAL)}]=[];
@@ -189,15 +202,43 @@ H={"Accept":"application/json, text/plain, */*","Authorization":"Bearer "+t,
 "X-Raft-Client-Version":P.version};
 F=function(u,i,x){var h={},k,n=new Uint8Array(24),r="",e;for(k in H)h[k]=H[k];if(i)h["X-Server-Id"]=i;for(k in x)h[k]=x[k];
 crypto.getRandomValues(n);for(k=0;k<24;k++)r+=(n[k]<16?"0":"")+n[k].toString(16);h.traceparent="00-"+r.slice(0,32)+"-"+r.slice(32)+"-00";
-e={u:A+u,h:h,t:Date.now(),p:fetch(A+u,{headers:h})};e.p.then(function(){e.d=Date.now()},function(){e.d=Date.now()});Q.push(e);return e.p};
-S=function(i){var v=null;if(typeof i!=="string"||!/^[0-9a-f-]{36}$/i.test(i))return;
+e={u:A+u,h:h,t:Date.now(),p:fetch(A+u,{headers:h})};e.p.then(function(z){e.d=Date.now();if(z&&z.ok)e.b=z.text().catch(function(){return null})},function(){e.d=Date.now()});Q.push(e);return e};
+S=function(i){var v=null,ds,sp,hasF,vm,tb,sr,af,ap,ed;if(typeof i!=="string"||!/^[0-9a-f-]{36}$/i.test(i))return;
+if(o){
 F("/channels/"+o,i,{"X-Raft-Fetch-Reason":"preload"});
 try{v=sessionStorage.getItem(${JSON.stringify(BOOT_SCROLL_MEMORY_PREFIX)}+o)}catch(e){}
 if(v===null&&!/[?&](thread|msg)(=|&|$)/.test(location.search))F("/messages/channel/"+o+"${LATEST_PAGE_QUERY}",i);
-F("/channels?archived=include",i);F("/channels/dm",i);F("/servers/"+i+"/sidebar-order",i);F("/servers/"+i+"/members",i)};
+F("/channels?archived=include",i);F("${DM_LIST_PATH}",i);F("/servers/"+i+"/sidebar-order",i);F("/servers/"+i+"/members",i);
+return}
+if(r==="tasks"&&/^\/s\/[^/]+\/tasks\/?$/.test(p)){
+ds=new Date(Math.floor(Date.now()/60000)*60000-86400000).toISOString();ed=encodeURIComponent(ds);
+window.__raftBootTasksDoneSince={s:ds,t:Date.now()};
+sp=new URLSearchParams(location.search);
+hasF=sp.has("channel")||sp.has("status")||sp.has("creator")||sp.has("assignee")||!!(sp.get("q")||"").trim();
+vm=sp.get("view")||s.getItem(${JSON.stringify(BOOT_TASKS_VIEW_MODE_KEY)})||"list";
+if(!hasF&&vm!=="board"){
+tb=sp.get("tab");if(tb!=="mine"&&tb!=="all")tb=y&&typeof y.sub==="string"?s.getItem(${JSON.stringify(BOOT_TASKS_TAB_PREFIX)}+i+"."+y.sub):null;if(tb!=="mine"&&tb!=="all")tb="mine";
+sr=sp.get("sort");if(sr!=="activity"&&sr!=="activity_asc"&&sr!=="created")sr="activity";
+if(tb==="all")F("/tasks/server?sort="+sr+"&limit=40&detail=summary",i);
+else{F("/tasks/server?status=backlog%2Cin_progress%2Cin_review%2Ctodo&relation=assigned_to_me&sort="+sr+"&limit=40&detail=summary",i);
+F("/tasks/server?status=backlog%2Cdone%2Cin_progress%2Cin_review%2Ctodo&relation=created_by_me&completed_since="+ed+"&sort="+sr+"&limit=40&detail=summary",i);
+F("/tasks/server?status=backlog%2Cdone%2Cin_progress%2Cin_review%2Ctodo&relation=from_my_message&completed_since="+ed+"&sort="+sr+"&limit=40&detail=summary",i)}}
+F("/tasks/server/counts?mine_done_since="+ed,i)}
+else if(r==="activity"||r==="inbox"||r==="threads"){
+af=s.getItem(${JSON.stringify(BOOT_ACTIVITY_FILTER_PREFIX)}+i);
+if(af!=="unread"&&af!=="mentions"&&af!=="pinned"&&af!=="saved"&&af!=="artifacts")af="all";
+if(af==="pinned"||af==="saved"||af==="artifacts"){F("/channels/inbox?filter=all&sort=desc&scope="+af+"&limit=50&offset=0",i,{"X-Raft-Fetch-Reason":"initial"});F("/channels/inbox?filter=all&limit=1&offset=0",i,{"X-Raft-Fetch-Reason":"initial"})}
+else{F("/channels/inbox?filter="+af+"&sort=desc&limit=50&offset=0",i,{"X-Raft-Fetch-Reason":"initial"});if(af!=="all")F("/channels/inbox?filter=all&limit=1&offset=0",i,{"X-Raft-Fetch-Reason":"initial"})}}
+else if(r==="artifacts"&&/^\/s\/[^/]+\/artifacts\/?$/.test(p)){
+if(!(y&&typeof y.sub==="string"&&s.getItem(${JSON.stringify(BOOT_ARTIFACTS_FILTERS_PREFIX)}+y.sub+":"+i)!==null)){
+ap=null;try{ap=JSON.parse(s.getItem(${JSON.stringify(BOOT_ARTIFACTS_PREFS_KEY)})||"null")}catch(e){}
+F("/artifacts/dashboard/all"+(ap&&ap.listSort==="updated"?"":"?sort=opened"),i)}}
+else if(r==="saved"){F("/channels/saved?limit=50&offset=0&sort=desc",i)}
+else if(r==="computers"){F("/servers/"+i+"/machines",i);F("/agents",i)}
+else if(r==="members"){F("/servers/"+i+"/members",i);F("/agents",i)}};
 F("/auth/me");
 x=F("/servers");
-if(sid)S(sid);else Q.w=x.then(function(r){return r.ok?r.clone().json():null}).then(function(l){for(j=0;l&&j<l.length;j++)if(l[j]&&l[j].slug===slug){S(l[j].id);break}}).catch(function(){})}}}catch(e){}`;
+if(sid)S(sid);else Q.w=x.p.then(function(z){return z&&z.ok?(x.b||z.text()):null}).then(function(tx){var l=tx?JSON.parse(tx):null;for(j=0;l&&j<l.length;j++)if(l[j]&&l[j].slug===slug){S(l[j].id);break}}).catch(function(){})}}}catch(e){}`;
 
 export const BOOT_HINTS_SCRIPT = `(function(){var d=document.documentElement,s=null;try{s=localStorage}catch(e){}
 var p=location.pathname,m=/^\\/s\\/([^/?#]+)/.exec(p);

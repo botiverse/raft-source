@@ -245,6 +245,25 @@ try {
       prepared_action_id: "p", prepared_digest: "g", client_request_id: binding.crq, handle_exp: binding.exp };
     const opened = await app.openSealedInputs({ jwe: sealed, keys: [{ ...sealKey, d }], claims, remember: app.createSealedInputsMemory().remember });
     if (!opened.ok || opened.values.value !== "pack") throw new Error("packed sealed inputs did not round-trip: " + JSON.stringify(opened));
+    // #proj-workspace:#358: Raft-Host auto sign-in helper exports stay off root and ./agent.
+    for (const name of ["createRaftHostAutoSignIn", "parseRaftHost", "isRaftHostCancelledCallback", "appendVaryHeader"]) {
+      if (typeof app[name] !== "function") throw new Error(name + " export missing from ./app");
+      if (name in root || name in agent) throw new Error(name + " must stay off the root and ./agent");
+    }
+    for (const name of ["RAFT_HOST_HEADER", "RAFT_HOST_PLATFORMS", "DEFAULT_RAFT_HOST_GUARD_COOKIE", "DEFAULT_RAFT_HOST_GUARD_MAX_AGE_SECONDS"]) {
+      if (!(name in app)) throw new Error(name + " constant missing from ./app");
+      if (name in root || name in agent) throw new Error(name + " must stay off the root and ./agent");
+    }
+    const autoSignIn = app.createRaftHostAutoSignIn({ loginUrl: "/login/raft" });
+    const decision = await autoSignIn.evaluate(new Request("https://app.example/docs", { headers: { "Raft-Host": "desktop", Accept: "text/html" } }), { isAuthenticated: false });
+    if (decision.action !== "redirect" || decision.location !== "/login/raft" || decision.response().status !== 302) {
+      throw new Error("packed Raft-Host auto sign-in failed: " + JSON.stringify(decision));
+    }
+    let badCaught = false;
+    try { app.createRaftHostAutoSignIn({ loginUrl: "//evil.example" }); } catch (err) {
+      badCaught = err instanceof app.RaftAppError && err.code === "invalid_options";
+    }
+    if (!badCaught) throw new Error("packed Raft-Host invalid_options did not throw RaftAppError");
   `;
   const fillApp = (load) => appSmoke
     .replace("LOAD_APP", load("@botiverse/raft-sdk/app"))
@@ -372,11 +391,17 @@ import {
 } from "@botiverse/raft-sdk/agent";
 import {
   createRaftAppClient,
+  createRaftHostAutoSignIn,
   createSealedInputsMemory,
   openSealedInputs,
+  parseRaftHost,
   sealedInputsBinding,
   RaftAppError,
   type OpenSealedInputsResult,
+  type RaftHostAutoSignIn,
+  type RaftHostNodeRequestLike,
+  type RaftHostNodeResponseLike,
+  type RaftHostPlatform,
   type SealedInputsBinding,
   type RaftAppClient,
   type RaftAppServer,
@@ -421,6 +446,20 @@ void openSealedInputs({ jwe: "", keys: [], claims: {} });
 // @ts-expect-error A plain string is not a ServerId.
 const notMinted: ServerId = "95f993fa-1c2d-4e5f-8a9b-0c1d2e3f4a5b";
 void notMinted;
+
+// #proj-workspace:#358: verify consumer assignability against Web Request/Response + node:http.
+const autoSignIn: RaftHostAutoSignIn = createRaftHostAutoSignIn({
+  isAuthenticated: () => false,
+  loginUrl: ({ url }) => "/login/raft?next=" + encodeURIComponent(url.pathname + url.search),
+});
+const hostPlatform: RaftHostPlatform | null = parseRaftHost(new Headers({ "Raft-Host": "desktop" }));
+void hostPlatform;
+const workerFetch: (req: Request, env: { DB: unknown }) => Promise<Response> = autoSignIn.handle(
+  async (_req: Request, _env: { DB: unknown }) => new Response("ok"),
+);
+void workerFetch;
+const nodeMw: (req: RaftHostNodeRequestLike, res: RaftHostNodeResponseLike, next: (err?: unknown) => void) => void = autoSignIn.nodeMiddleware();
+void nodeMw;
 
 const agentOptions: CreateRaftAgentOptions = { serverUrl: "https://raft.example", credential: "sk_agent_type_smoke" };
 const agentClient: RaftAgent = createRaftAgent(agentOptions);

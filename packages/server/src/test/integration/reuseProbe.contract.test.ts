@@ -21,6 +21,18 @@ const user = `INSERT INTO users (id, email, name, password_hash) VALUES (gen_ran
 // change_log.seq takes its default from change_log_seq_seq, a sequence no OWNED BY ties to the table (0450).
 const changeLog = `INSERT INTO change_log (scope_kind, scope_id, entity, entity_id, op) VALUES ('server', gen_random_uuid(), 'probe', 'probe', 'upsert')`;
 const touchFlag = "UPDATE feature_flags SET updated_at = now() WHERE ctid = (SELECT ctid FROM feature_flags LIMIT 1)";
+// A user, their server, its membership and a channel: each row references the one before (no sequences).
+const linkedIds = { user: "00000000-0000-4000-8000-000000000516", server: "00000000-0000-4000-8000-000000000517", channel: "00000000-0000-4000-8000-000000000518" };
+const linked = [
+  `INSERT INTO users (id, email, name, password_hash) VALUES ('${linkedIds.user}', 'linked@example.com', 'Linked', 'x')`,
+  `INSERT INTO servers (id, name, slug, owner_id) VALUES ('${linkedIds.server}', 'Linked', 'reuse-probe-linked', '${linkedIds.user}')`,
+  `INSERT INTO server_members (server_id, user_id) VALUES ('${linkedIds.server}', '${linkedIds.user}')`,
+  `INSERT INTO channels (id, server_id, name) VALUES ('${linkedIds.channel}', '${linkedIds.server}', 'linked')`,
+];
+const linkedTables = ["users", "servers", "server_members", "channels"];
+// About 20 pages of durable_tasks (some 50 rows a page): past the 10 the planner assumes of a fresh table.
+const manyTasks = `INSERT INTO durable_tasks (kind, payload_version, payload, state, attempts, max_attempts, lease_until)
+  SELECT 'probe', 1, '{}', 'open', 1, 1, now() FROM generate_series(1, 1000)`;
 
 async function withFreshDatabase<T>(work: (client: PGlite) => Promise<T>): Promise<T> {
   await openTestDatabase();
@@ -44,7 +56,7 @@ beforeAll(async () => {
 
 function reclaim(client: PGlite, options: { caseFailed?: boolean; selfCheck?: boolean; baseline?: ReuseBaseline } = {}) {
   return reclaimDatabase(client, options.baseline ?? baseline, {
-    caseFailed: options.caseFailed ?? false, catalogMark: baseline.catalogMark, selfCheck: options.selfCheck ?? true, measure,
+    caseFailed: options.caseFailed ?? false, catalogMark: (options.baseline ?? baseline).catalogMark, selfCheck: options.selfCheck ?? true, measure,
   });
 }
 
@@ -60,8 +72,11 @@ async function reclaimAfter(statements: string[], caseFailed = false): Promise<{
 const reusable: Array<[string, string[], Partial<ReuseCounts>]> = [
   ["an untouched database", [], { writtenTables: 0, seededRestored: 0 }],
   ["a written table", [task], { writtenTables: 1, seededRestored: 0 }],
-  ["a write rolled back (its pages remain)", ["BEGIN", task, "ROLLBACK"], { writtenTables: 1 }],
-  ["a referenced table, its CASCADE reaching a seeded table", [user], { seededRestored: 1 }],
+  // A table's pages outlast its rows (a rollback, a DELETE): only tables holding rows count as written.
+  ["a write rolled back (its pages remain)", ["BEGIN", task, "ROLLBACK"], { writtenTables: 0 }],
+  ["rows the case deleted again (their pages remain)", [user, "DELETE FROM users"], { writtenTables: 0 }],
+  // mcp_app_templates (seeded) references users; with FK actions off nothing reaches it.
+  ["a table a seeded table references", [user], { seededRestored: 0 }],
   ["a changed seeded row", [touchFlag], { writtenTables: 0, seededRestored: 1 }],
   ["a seeded row its trigger guards, deleted", ["DELETE FROM read_cursor_widen_phase"], { seededRestored: 1 }],
   ["a change_log row (its sequence is a column default's, not OWNED BY)", [changeLog], {}],
@@ -97,6 +112,7 @@ const dropped: Array<[string, string[], string]> = [
   ["the case's own TRUNCATE", ["TRUNCATE durable_tasks"], "catalog"],
   ["a new role", ["CREATE ROLE reuse_probe_role NOLOGIN"], "catalog"],
   ["a comment", ["COMMENT ON TABLE users IS 'reuse probe'"], "catalog"],
+  ["an ANALYZE (planner statistics)", [task, "ANALYZE durable_tasks"], "catalog"],
   ["a temp table", ["CREATE TEMP TABLE reuse_probe_temp (id int)"], "tempTables"],
 ];
 
@@ -108,6 +124,80 @@ for (const [name, statements, reason] of dropped) {
     assert.equal(counts.probeError, undefined);
   });
 }
+
+test("rows in FK-linked tables are deleted, parents and children alike, and the catalogs don't move", async () => {
+  await withFreshDatabase(async (client) => {
+    for (const statement of linked) await client.exec(statement);
+    const { counts, catalogMark } = await reclaim(client);
+    assert.equal(counts.reusable, 1, JSON.stringify(counts));
+    assert.ok(counts.writtenTables! >= linkedTables.length, `the case's own tables and what its triggers wrote: ${JSON.stringify(counts)}`);
+    assert.equal(catalogMark, baseline.catalogMark, "DELETE moves no catalog row: the next case is checked against the template's mark");
+    const left = (await client.query(linkedTables.map((name) => `SELECT '${name}' AS name, count(*)::int AS rows FROM ${name}`).join(" UNION ALL "))).rows;
+    assert.deepEqual(left, linkedTables.map((name) => ({ name, rows: 0 })));
+    assert.equal(await selfCheck(client, baseline), true);
+    // The same ids again: nothing of the deleted rows is in the way.
+    for (const statement of linked) await client.exec(statement);
+    assert.equal((await reclaim(client)).counts.reusable, 1);
+  });
+});
+
+test("not reusable when the clean's DELETE leaves rows, and the count names the table", async () => {
+  await withFreshDatabase(async (client) => {
+    // A rule enabled ALWAYS still runs with triggers and rules off: it keeps every row a DELETE targets.
+    await client.exec(`CREATE TABLE reuse_probe_kept (id int);
+      CREATE RULE reuse_probe_keep AS ON DELETE TO reuse_probe_kept DO INSTEAD NOTHING;
+      ALTER TABLE reuse_probe_kept ENABLE ALWAYS RULE reuse_probe_keep`);
+    const kept = await readReuseBaseline(client);
+    await client.exec("INSERT INTO reuse_probe_kept VALUES (1)");
+    const { counts, catalogMark } = await reclaim(client, { baseline: kept });
+    assert.equal(counts["drop.rowsLeft"], 1, JSON.stringify(counts));
+    assert.equal(counts["rowsLeft.reuse_probe_kept"], 1, JSON.stringify(counts));
+    assert.deepEqual([counts.reusable, counts.probeError, catalogMark], [undefined, undefined, null], JSON.stringify(counts));
+  });
+});
+
+test("not reusable once a table's pages pass what the planner assumes of a fresh one, its rows deleted or not", async () => {
+  for (const statements of [[manyTasks], [manyTasks, "DELETE FROM durable_tasks"]]) {
+    const { counts } = await reclaimAfter(statements);
+    assert.equal(counts["drop.deadPages"], 1, JSON.stringify(counts));
+    assert.equal(counts["deadPages.durable_tasks"], 1, JSON.stringify(counts));
+    assert.deepEqual([counts.reusable, counts.probeError], [undefined, undefined], JSON.stringify(counts));
+  }
+});
+
+test("a seeded table gets back only its changed rows, and its restores pile up dead pages until the database is discarded", async () => {
+  await withFreshDatabase(async (client) => {
+    // One changed row comes back as one row: many restores fit in the pages the planner assumes.
+    for (let round = 0; round < 20; round++) {
+      await client.exec(touchFlag);
+      const { counts } = await reclaim(client);
+      assert.deepEqual([counts.reusable, counts.seededRestored], [1, 1], `round ${round}: ${JSON.stringify(counts)}`);
+    }
+    // Every row changed: each restore writes the whole table again, so its pages grow until it's dropped.
+    const verdicts: ReuseCounts[] = [];
+    do {
+      await client.exec("UPDATE feature_flags SET updated_at = now()");
+      verdicts.push((await reclaim(client)).counts);
+    } while (verdicts.at(-1)!.reusable === 1 && verdicts.length < 50);
+    const last = verdicts.at(-1)!;
+    assert.ok(verdicts.length > 1, `restored and reused first: ${verdicts.length}`);
+    assert.equal(last["drop.deadPages"], 1, JSON.stringify(last));
+    assert.equal(last["deadPages.feature_flags"], 1, JSON.stringify(last));
+  });
+});
+
+test("not reusable when a seeded table without a unique key can't be given its rows back", async () => {
+  await withFreshDatabase(async (client) => {
+    await client.exec("CREATE TABLE reuse_probe_seeded (v int); INSERT INTO reuse_probe_seeded VALUES (1)");
+    const seeded = await readReuseBaseline(client);
+    // A second, identical row: rows compare as a set, so the restore can't tell which one to delete.
+    await client.exec("INSERT INTO reuse_probe_seeded VALUES (1)");
+    const { counts, catalogMark } = await reclaim(client, { baseline: seeded });
+    assert.equal(counts["drop.seededRestore"], 1, JSON.stringify(counts));
+    assert.equal(counts["seededRestore.reuse_probe_seeded"], 1, JSON.stringify(counts));
+    assert.deepEqual([counts.reusable, counts.probeError, catalogMark], [undefined, undefined, null], JSON.stringify(counts));
+  });
+});
 
 test("not reusable after a sequence no table owns moved, and the count names it", async () => {
   assert.ok(baseline.sequenceOwners.has("public.change_log_seq_seq"), "a sequence a column default calls counts as that table's");
@@ -122,8 +212,18 @@ test("not reusable after a sequence no table owns moved, and the count names it"
 test("the self-check fails a database that was not cleared (negative controls)", async () => {
   await withFreshDatabase(async (client) => {
     assert.equal(await selfCheck(client, baseline), true, "a fresh database passes");
-    await client.exec(task);
-    assert.equal(await selfCheck(client, baseline), false, "a written table fails it");
+    await client.exec(user);
+    assert.equal(await selfCheck(client, baseline), false, "a row in a table the template has none in fails it");
+    await client.exec("DELETE FROM users");
+    assert.equal(await selfCheck(client, baseline), true, "its pages alone don't");
+    await client.exec(`INSERT INTO users (id, email, name, password_hash)
+      SELECT gen_random_uuid(), 'probe' || i || '@example.com', 'Probe ' || i, 'x' FROM generate_series(1, 1000) AS i`);
+    await client.exec("DELETE FROM users");
+    assert.equal(await selfCheck(client, baseline), false, "more pages than the planner assumes of a fresh table fail it");
+  });
+  await withFreshDatabase(async (client) => {
+    await client.exec("DELETE FROM read_cursor_widen_phase_audit");
+    assert.equal(await selfCheck(client, baseline), false, "a deleted seeded row fails it");
   });
   await withFreshDatabase(async (client) => {
     await client.exec(touchFlag);
@@ -132,6 +232,10 @@ test("the self-check fails a database that was not cleared (negative controls)",
   await withFreshDatabase(async (client) => {
     await client.exec("SELECT nextval(pg_get_serial_sequence('durable_tasks', 'id'))");
     assert.equal(await selfCheck(client, baseline), false, "a moved sequence fails it");
+  });
+  await withFreshDatabase(async (client) => {
+    await client.exec("COMMENT ON TABLE users IS 'reuse probe'");
+    assert.equal(await selfCheck(client, baseline), false, "moved catalogs fail it");
   });
 });
 

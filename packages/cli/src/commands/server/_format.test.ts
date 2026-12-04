@@ -55,7 +55,7 @@ test("formatServerInfo: full server with channels, agents, humans", () => {
   assert.match(out, /- Reasoning: high/);
   assert.match(out, /- Server ID: server-1/);
   assert.match(out, /- Computer: Dev Mac \(machine-1\)/);
-  assert.match(out, /- Computer Description: Runs browser QA and local web previews\./);
+  assert.match(out, /- Computer Description: Runs browser QA and local web previews\.\n- Usage rules in this Computer Description apply to work anyone asks you to do here, even when someone in a channel names this Computer\.\n- Hostname:/);
   assert.match(out, /- Hostname: dev-mac.local/);
   assert.match(out, /- OS: darwin arm64/);
   assert.match(out, /- Daemon: v0.41.1/);
@@ -172,4 +172,10 @@ test("formatChannelMembers: empty members", () => {
 test("formatServerInfo: empty server", () => {
   const out = formatServerInfo({ channels: [], agents: [], humans: [] });
   assert.match(out, /\(none\)/);
+});
+
+test("formatServerInfo: no usage-rules line without a Computer Description", () => {
+  const out = formatServerInfo({ runtimeContext: { agentId: "agent-1", machineName: "Dev Mac", machineId: "machine-1" }, channels: [], agents: [], humans: [] });
+  assert.match(out, /- Computer: Dev Mac \(machine-1\)\n/);
+  assert.doesNotMatch(out, /Usage rules/);
 });

@@ -42,7 +42,6 @@ import {
   type JointMembershipDepartureId,
 } from "../services/jointMembershipDeparture";
 import { activateJointSourceExit, JointSourceExitActivationRefusedError } from "../services/jointSourceExitActivation";
-import { enableExternalChannelsFlag } from "./externalInviteFixture";
 import type { createSeed } from "./integration/seed";
 
 type Fixture = { db: Database; seed: ReturnType<typeof createSeed> };
@@ -337,7 +336,6 @@ export async function jointSourceExitHostSideArchiveScenario(f: Fixture, size: "
   const { db } = f;
   await setJointFlags(db, true);
   const x = await sourceExitJoint(f, `source-exit-archive-${size}`);
-  await enableExternalChannelsFlag(x.h.id);
   const people = size === "small" ? [await x.viaB()] : await x.seedViaB(JOINT_DEPARTURE_BATCH_SIZE + 1);
   // The host owner leaves J: the host side is now only people whose source is B.
   await removeHuman(x.hLocal, x.hostOwner.id, { self: true });
@@ -356,7 +354,6 @@ export async function jointSourceExitRetireArchiveAttributionScenario(f: Fixture
   const { db, seed } = f;
   await setJointFlags(db, true);
   const x = await sourceExitJoint(f, "source-exit-retire-archive-1");
-  await enableExternalChannelsFlag(x.h.id);
   const second = await createJointChannel({ hostServerId: x.h.id, createdByUserId: x.hostOwner.id, name: "source-exit-retire-archive-2",
     targetServerSlug: x.b.slug, invitedPeople: [`@${x.peerOwner.name}`] });
   const secondB = await acceptJointChannelInvite({ inviteId: second.invites[0]!.id, targetServerId: x.b.id, acceptedByUserId: x.peerOwner.id });

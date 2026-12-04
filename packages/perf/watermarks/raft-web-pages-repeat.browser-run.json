@@ -1,0 +1,157 @@
+{
+  "runner": "PROVISIONAL lines from ONE collection (2026-11-23 18:34-18:39Z, staging web edb2ab13, perf a8cb86cb, one daily-raft-pages collection on Browser Run (4 cores, colo ARN; 5 cold + 3 repeat loads per page; qa-perf-bench with 170 tasks in #bench-tasks)). Lines are about 1.4-1.6x the medians so a multi-second stall breaches but normal spread does not; re-set after a week of daily runs.",
+  "cohort": {
+    "browserWhere": "browser-run",
+    "net": "fast",
+    "cpuSlowdown": 1,
+    "addedRttMs": 0
+  },
+  "page": {
+    "project": "raft-web",
+    "env": "staging",
+    "state": "repeat",
+    "net": "fast"
+  },
+  "marks": {
+    "tasks.ready_ms": {
+      "max": 2400,
+      "note": "repeat load to the page's own content; median at set time 1235 ms"
+    },
+    "tasks.shell_ms": {
+      "max": 2000,
+      "note": "app frame visible; median at set time 1019 ms"
+    },
+    "tasks.first_raf_ms": {
+      "max": 300,
+      "note": "first animation frame: a page that paints nothing for seconds (the 5.7 s /tasks case) breaches here"
+    },
+    "tasks.max_raf_gap_ms": {
+      "max": 600,
+      "note": "longest frame gap before ready; median at set time 267 ms"
+    },
+    "tasks.longtask_ms": {
+      "max": 1200,
+      "note": "long-task time before ready; median at set time 705 ms"
+    },
+    "tasks-all.ready_ms": {
+      "max": 2400,
+      "note": "repeat load to the page's own content; median at set time 1562 ms"
+    },
+    "tasks-all.shell_ms": {
+      "max": 2000,
+      "note": "app frame visible; median at set time 1112 ms"
+    },
+    "tasks-all.first_raf_ms": {
+      "max": 300,
+      "note": "first animation frame: a page that paints nothing for seconds (the 5.7 s /tasks case) breaches here"
+    },
+    "tasks-all.max_raf_gap_ms": {
+      "max": 600,
+      "note": "longest frame gap before ready; median at set time 267 ms"
+    },
+    "tasks-all.longtask_ms": {
+      "max": 1200,
+      "note": "long-task time before ready; median at set time 774 ms"
+    },
+    "activity.ready_ms": {
+      "max": 2400,
+      "note": "repeat load to the page's own content; median at set time 1518 ms"
+    },
+    "activity.shell_ms": {
+      "max": 2000,
+      "note": "app frame visible; median at set time 1518 ms"
+    },
+    "activity.first_raf_ms": {
+      "max": 300,
+      "note": "first animation frame: a page that paints nothing for seconds (the 5.7 s /tasks case) breaches here"
+    },
+    "activity.max_raf_gap_ms": {
+      "max": 600,
+      "note": "longest frame gap before ready; median at set time 267 ms"
+    },
+    "activity.longtask_ms": {
+      "max": 1200,
+      "note": "long-task time before ready; median at set time 791 ms"
+    },
+    "artifacts.ready_ms": {
+      "max": 2400,
+      "note": "repeat load to the page's own content; median at set time 1558 ms"
+    },
+    "artifacts.shell_ms": {
+      "max": 2000,
+      "note": "app frame visible; median at set time 1192 ms"
+    },
+    "artifacts.first_raf_ms": {
+      "max": 300,
+      "note": "first animation frame: a page that paints nothing for seconds (the 5.7 s /tasks case) breaches here"
+    },
+    "artifacts.max_raf_gap_ms": {
+      "max": 600,
+      "note": "longest frame gap before ready; median at set time 233 ms"
+    },
+    "artifacts.longtask_ms": {
+      "max": 1200,
+      "note": "long-task time before ready; median at set time 686 ms"
+    },
+    "computers.ready_ms": {
+      "max": 2400,
+      "note": "repeat load to the page's own content; median at set time 1290 ms"
+    },
+    "computers.shell_ms": {
+      "max": 2000,
+      "note": "app frame visible; median at set time 1040 ms"
+    },
+    "computers.first_raf_ms": {
+      "max": 300,
+      "note": "first animation frame: a page that paints nothing for seconds (the 5.7 s /tasks case) breaches here"
+    },
+    "computers.max_raf_gap_ms": {
+      "max": 600,
+      "note": "longest frame gap before ready; median at set time 233 ms"
+    },
+    "computers.longtask_ms": {
+      "max": 1200,
+      "note": "long-task time before ready; median at set time 681 ms"
+    },
+    "members.ready_ms": {
+      "max": 2400,
+      "note": "repeat load to the page's own content; median at set time 1119 ms"
+    },
+    "members.shell_ms": {
+      "max": 2000,
+      "note": "app frame visible; median at set time 1119 ms"
+    },
+    "members.first_raf_ms": {
+      "max": 300,
+      "note": "first animation frame: a page that paints nothing for seconds (the 5.7 s /tasks case) breaches here"
+    },
+    "members.max_raf_gap_ms": {
+      "max": 600,
+      "note": "longest frame gap before ready; median at set time 217 ms"
+    },
+    "members.longtask_ms": {
+      "max": 1200,
+      "note": "long-task time before ready; median at set time 650 ms"
+    },
+    "saved.ready_ms": {
+      "max": 2400,
+      "note": "repeat load to the page's own content; median at set time 1683 ms"
+    },
+    "saved.shell_ms": {
+      "max": 2000,
+      "note": "app frame visible; median at set time 1283 ms"
+    },
+    "saved.first_raf_ms": {
+      "max": 300,
+      "note": "first animation frame: a page that paints nothing for seconds (the 5.7 s /tasks case) breaches here"
+    },
+    "saved.max_raf_gap_ms": {
+      "max": 600,
+      "note": "longest frame gap before ready; median at set time 217 ms"
+    },
+    "saved.longtask_ms": {
+      "max": 1200,
+      "note": "long-task time before ready; median at set time 717 ms"
+    }
+  }
+}

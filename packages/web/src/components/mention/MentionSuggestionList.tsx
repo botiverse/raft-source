@@ -17,6 +17,7 @@ import {
 
 import { useAppBotAgent } from "../../store/agentStore";
 import type { Agent } from "../../store/agentStore";
+import { useAgentPresenceKnown } from "../../store/agentPresenceSync";
 import AgentActivityDot from "../agent/AgentActivityDot";
 import AppBadge from "../agent/AppBadge";
 import AvatarSlot from "../ui/AvatarSlot";
@@ -113,16 +114,19 @@ export function MentionCandidateAvatar({
   muted: boolean;
   appBotAgent?: Agent | null;
 }) {
-  // An App bot has no presence to show.
+  // An App bot has no presence to show; an unknown agent (standalone page while
+  // loading, another server's agent in a joint channel, or a restricted viewer)
+  // omits the badge rather than showing a false offline dot (#proj-workspace:#446).
   const storeAppBot = useAppBotAgent(appBotAgent === undefined && candidate.type === "agent" ? candidate.id : null);
   const appBot = (appBotAgent === undefined ? storeAppBot : appBotAgent) !== null;
+  const presenceKnown = useAgentPresenceKnown(candidate.type === "agent" && !muted && !appBot ? candidate.id : null);
   if (candidate.type === "agent") {
     return (
       <AvatarSlot
         context="compact-list"
         type="agent"
         agentAvatarUrl={candidate.avatarUrl}
-        badge={muted || appBot ? undefined : <MentionCandidateActivityBadge agentId={candidate.id} />}
+        badge={muted || appBot || !presenceKnown ? undefined : <MentionCandidateActivityBadge agentId={candidate.id} />}
         corner={candidate.origin ? <AvatarOriginCorner origin={candidate.origin} dot /> : undefined}
         className={muted ? "opacity-60" : undefined}
       />

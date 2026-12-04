@@ -1,9 +1,14 @@
 import type { MessageId } from "../i18n/messages";
+import type { ProPricing } from "@botiverse/raft-shared";
+import { agentsTakeSeats } from "../store/billingInfo";
+
 export interface BillingControlsStateInput {
   source?: "server" | "subscription" | "appsumo" | "prepaid";
   appsumoBillingReserved?: boolean;
   plan?: string | null;
   subscriptionStatus?: "active" | "past_due" | "canceled" | "incomplete" | null;
+  /** The server paid through Stripe before (`stripePortal`): its invoices are in the portal. */
+  stripePortal?: boolean;
 }
 
 export interface BillingControlsState {
@@ -26,6 +31,8 @@ export interface BillingPlanPresentationInput {
   currentAgentSeats?: number;
   currentSeatQuantity?: number;
   proAgentSeatFractionLabel: string;
+  /** The server's pricing (`billingPricing`): under person_v2 agents take no seat. */
+  pricing: ProPricing;
 }
 
 export interface BillingPlanPresentation {
@@ -122,11 +129,10 @@ export function getBillingPlanPresentation(input: BillingPlanPresentationInput):
       // carried a hand-written zh fallback beside this call precisely because the
       // lookup could not resolve it. One ICU message replaces both the unresolvable
       // template and that workaround, so the call site's locale branch goes away.
-      description: "billing.proSeatsPurchased",
-      descriptionValues: {
-        count: currentSeatQuantity,
-        fraction: input.proAgentSeatFractionLabel,
-      },
+      description: !agentsTakeSeats(input.pricing) ? "billing.proSeatsPurchased.person" : "billing.proSeatsPurchased",
+      descriptionValues: !agentsTakeSeats(input.pricing)
+        ? { count: currentSeatQuantity }
+        : { count: currentSeatQuantity, fraction: input.proAgentSeatFractionLabel },
       includedFeatures: PRO_INCLUDED_FEATURES,
       notIncludedFeatures: [],
       hasProFeatures: true,
@@ -164,6 +170,7 @@ export function getSettingsBillingPlanPresentation(
   currentAgentSeats: number,
   currentSeatQuantity: number,
   proAgentSeatFractionLabel: string,
+  pricing: ProPricing,
 ): BillingPlanPresentation {
   return getBillingPlanPresentation({
     plan,
@@ -172,6 +179,7 @@ export function getSettingsBillingPlanPresentation(
     currentAgentSeats,
     currentSeatQuantity,
     proAgentSeatFractionLabel,
+    pricing,
   });
 }
 
@@ -185,6 +193,9 @@ export function getBillingControlsState(input: BillingControlsStateInput): Billi
     hasEntitlingSubscription,
     canCheckout: !hasEntitlingSubscription && !hasInternalEntitlement && !isPrepaid,
     canUpdatePacks: hasEntitlingSubscription && hasProProjection,
-    canOpenPortal: hasEntitlingSubscription,
+    // The server decides (`stripePortal`, task #36): invoices and billing details
+    // stay in Stripe after a subscription ends and for prepaid (Alipay) time.
+    // `hasEntitlingSubscription` keeps it for a server older than that field.
+    canOpenPortal: hasEntitlingSubscription || (!hasInternalEntitlement && input.stripePortal === true),
   };
 }

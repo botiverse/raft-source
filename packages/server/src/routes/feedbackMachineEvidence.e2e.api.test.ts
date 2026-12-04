@@ -265,24 +265,12 @@ test("every former failure boundary stores the transcript (worker 16 KiB gate at
   });
 });
 
-test("old daemon (a8039c677 collector) sending the diagnostics inside transcript metadata: 200, transcript stored, fields stripped with a warning", async () => {
+test("old daemon (a8039c677 collector) sending the diagnostics inside transcript metadata: 200, transcript stored", async () => {
   await withApp(async (app) => {
-    const sink = new MemoryTraceSink();
-    app.app.set("serverTracer", new BasicTracer({ sink }));
     const { apiKey, agentId } = await seed();
-    const warnings: string[] = [];
-    const warn = vi.spyOn(console, "warn").mockImplementation((...args: unknown[]) => { warnings.push(args.map(String).join(" ")); });
-    try {
-      const o = await runChain(app.baseUrl, apiKey, { records: 500, agentId, daemon: "a8039c677" });
-      assert.deepEqual(o.attestationStatuses, [200], "the ~178 KB legacy request is accepted, not 413");
-      assertTranscriptStored(o, "legacy daemon");
-    } finally {
-      warn.mockRestore();
-    }
-    assert.ok(warnings.some((w) => /stripping unsigned feedback diagnostics/.test(w)), `warning emitted: ${warnings.join(" | ")}`);
-    const event = sink.getAllSpans().flatMap((span) => span.events).find((e) => e.name === "machine.trace_bundle.evidence_unsigned");
-    assert.ok(event, "trace event emitted");
-    assert.equal(event.attrs?.fields, "feedbackMachineState,feedbackTraceTail,observedFailureSummary");
+    const o = await runChain(app.baseUrl, apiKey, { records: 500, agentId, daemon: "a8039c677" });
+    assert.deepEqual(o.attestationStatuses, [200], "the ~178 KB legacy request is accepted, not 413");
+    assertTranscriptStored(o, "legacy daemon");
   });
 });
 

@@ -3,7 +3,6 @@ import {
   shouldKeepSessionAfterLoadUserFailure,
   shouldLogoutAfterPostRefreshLoadUserFailure,
   shouldLogoutAfterRefreshFailure,
-  shouldRetryLoadUserAfterError,
 } from "../src/utils/authSessionPolicy";
 
 type RequestOutcome =
@@ -23,9 +22,6 @@ function simulateLoadUserFlow(params: {
 
   const initialStatus = params.initialMe.status;
   if (shouldKeepSessionAfterLoadUserFailure(initialStatus)) {
-    return "kept-session";
-  }
-  if (!shouldRetryLoadUserAfterError(initialStatus)) {
     return "kept-session";
   }
 
@@ -82,10 +78,19 @@ test("loadUser keeps the session when access token refresh fails transiently", (
 test("loadUser logs out when refresh fails with an explicit auth error", () => {
   const result = simulateLoadUserFlow({
     initialMe: { kind: "failure", status: 401 },
-    refresh: { kind: "failure", status: 403, hasRefreshToken: true },
+    refresh: { kind: "failure", status: 401, hasRefreshToken: true },
   });
 
   assert.equal(result, "logged-out");
+});
+
+test("loadUser keeps the session when refresh is refused with a 403 (a refusal, not a sign-out)", () => {
+  const result = simulateLoadUserFlow({
+    initialMe: { kind: "failure", status: 401 },
+    refresh: { kind: "failure", status: 403, hasRefreshToken: true },
+  });
+
+  assert.equal(result, "kept-session");
 });
 
 test("loadUser logs out on refresh auth error while restore is still deciding", () => {
@@ -159,13 +164,13 @@ test("protected request logs out when refresh token is missing", () => {
   assert.equal(result, "logged-out");
 });
 
-test("protected request logs out when refresh fails with 401/403", () => {
+test("protected request logs out when refresh fails with 401, keeps the session on a 403", () => {
   assert.equal(
     simulateProtectedRequest401Flow({ kind: "failure", status: 401, hasRefreshToken: true }),
     "logged-out",
   );
   assert.equal(
     simulateProtectedRequest401Flow({ kind: "failure", status: 403, hasRefreshToken: true }),
-    "logged-out",
+    "kept-session",
   );
 });

@@ -168,7 +168,7 @@ test("commit through the real route as the person: the owner's archive runs; the
     assert.deepEqual({ kind: result.kind, outcome: result.outcome, status: result.status, attempt: result.attempt }, { kind: "prepared-request", outcome: "success", status: 200, attempt: 1 });
     const told = await waitFor(() => replies(w, card.messageId), (lines) => lines.length > 0);
     assert.equal(told.length, 1, JSON.stringify(told));
-    assert.match(told[0]!, /ended success\. @[\w-]+ confirmed it, and it ran\.$/);
+    assert.match(told[0]!, /\): done\. @[\w-]+ confirmed it, and it ran\.$/);
     assert.ok(told[0]!.includes(`#${w.target.name}`));
     // The route answered with the archived channel; none of it reaches the agent or the card.
     assert.ok(!told[0]!.includes("archivedAt") && !JSON.stringify(result).includes("archived"));
@@ -198,7 +198,7 @@ test("commit: the route's own permission check refuses a person without it; the 
     assert.deepEqual({ status: action.refusal?.status, code: action.refusal?.code, attempt: action.refusal?.attempt }, { status: 403, code: "channel_archive_forbidden", attempt: 1 });
     assert.ok(!JSON.stringify(action).includes("Only admins"), "the route's sentence is not on the card the agent reads");
     const told = await waitFor(() => replies(w, card.messageId), (lines) => lines.length > 0);
-    assert.match(told[0]!, /ended refused \(channel_archive_forbidden\)\./);
+    assert.match(told[0]!, /\): still open\. @[\w-]+ confirmed it, but the request was refused \(channel_archive_forbidden\)\./);
   } finally {
     reset();
   }
@@ -225,8 +225,8 @@ test("a 4xx reopens the card and the next confirm runs with the next attempt's i
     assert.equal(calls[0]!.ownerRequest.headers.authorization, `Bearer ${w.tokens.owner}`, "the person's own session");
     assert.equal(calls[0]!.serverId, w.server.id);
     const told = await waitFor(() => replies(w, card.messageId), (lines) => lines.length >= 2);
-    assert.ok(told.some((line) => line.includes("ended refused (agent_busy)")));
-    assert.ok(told.some((line) => line.includes("ended success")));
+    assert.ok(told.some((line) => line.includes("): still open.") && line.includes("refused (agent_busy)")));
+    assert.ok(told.some((line) => line.includes("): done.")));
     for (const line of told) assert.ok(!line.includes("route-body-sentinel") && !line.includes("busy\""), line);
     assert.ok(!JSON.stringify(await stored(card.messageId)).includes("route-body-sentinel"));
   } finally {
@@ -285,7 +285,7 @@ test("a 5xx, no answer in time, or a throw is unknown: the card ends and never r
       assert.ok(again.status === 200 || again.status === 409, again.text);
       assert.equal(calls.length, 1, "never run again");
       const told = await waitFor(() => replies(w, card.messageId), (lines) => lines.length > 0);
-      assert.match(told[0]!, /ended unknown\. .* it may have run\. It won't run again/);
+      assert.match(told[0]!, /\): may have run\. .* it may have run\. It won't run again/);
     } finally {
       setOwnerRouteDispatcherForTest(null);
     }
@@ -310,7 +310,7 @@ test("a claim that outlived its run (the process stopped) is ended unknown by th
     assert.equal((row.result as Body).outcome, "unknown");
     assert.equal(calls.length, 0);
     const told = await waitFor(() => replies(w, card.messageId), (lines) => lines.length > 0);
-    assert.match(told[0]!, /ended unknown/);
+    assert.match(told[0]!, /\): may have run\./);
   } finally {
     reset();
   }
@@ -384,7 +384,7 @@ test("a changed summary the preparing agent can't see is never offered: the card
     assert.equal((row.result as Body).outcome, "changed_since_prepared");
     assert.equal(calls.length, 0);
     const told = await waitFor(() => replies(w, card.messageId), (lines) => lines.length > 0);
-    assert.match(told[0]!, /ended changed_since_prepared/);
+    assert.match(told[0]!, /\): can't be carried out\. It changed since you prepared it/);
     assert.ok(!told[0]!.includes(w.target.name), "the agent isn't told the name it can no longer see");
 
     // At Confirm again: the card changed while the agent could see it, then the agent lost it.
@@ -428,10 +428,14 @@ test("declined: nothing runs, the agent hears it, and clients are served a state
     assert.equal(((broadcast?.payload as Body)?.actionMetadata as Body)?.state, "expired");
     assert.equal(calls.length, 0);
     const told = await waitFor(() => replies(w, card.messageId), (lines) => lines.length > 0);
-    assert.match(told[0]!, /ended declined\. @[\w-]+ declined it\. Nothing ran\.$/);
+    assert.match(told[0]!, /\): declined\. @[\w-]+ declined it\. Nothing ran\.$/);
     const late = await decide(app.baseUrl, w, "owner", card.messageId, "confirm");
     assert.equal(late.status, 409, late.text);
     assert.equal(calls.length, 0);
+    // Its agent can't withdraw it, and is told it was declined (never its served or stored state).
+    const withdraw = await agentApi(app.baseUrl, w.agentKey, `/actions/${card.messageId}/withdraw`);
+    assert.equal(withdraw.body.errorCode, "NOT_WITHDRAWABLE", withdraw.text);
+    assert.equal(withdraw.body.error, "This request already ended: it was declined.");
   } finally {
     reset();
   }
@@ -450,7 +454,7 @@ test("30 days unconfirmed: a confirm is refused, the sweep ends it expired and t
     assert.equal((await cardRow(card.messageId)).state, "expired");
     assert.equal(calls.length, 0);
     const told = await waitFor(() => replies(w, card.messageId), (lines) => lines.length > 0);
-    assert.match(told[0]!, /ended expired\. Nobody confirmed it within 30 days/);
+    assert.match(told[0]!, /\): expired\. Nobody confirmed it within 30 days/);
   } finally {
     reset();
   }

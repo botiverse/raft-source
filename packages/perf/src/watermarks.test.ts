@@ -80,6 +80,41 @@ describe("readValues and readCohort", () => {
     expect(readValues(raw)).toEqual({ values: { channel_switch_ms: 300 }, page: { server: "qa", channel: "busy" } });
     expect(readCohort(raw)).toEqual({ browserWhere: "local" });
   });
+  it("flattens raft-perf load multi-page reports as <page>.<metric> and derives project/env/state/net identity", () => {
+    const raw = {
+      tool: "raft-perf load",
+      project: "raft-web",
+      env: "staging",
+      state: "cold",
+      net: "fast",
+      pages: {
+        tasks: { shell_ms: 630, ready_ms: 880, max_raf_gap_ms: 140, api_requests: [] },
+        "tasks-all": { shell_ms: 580, ready_ms: 1010, max_raf_gap_ms: null },
+      },
+    };
+    const read = readValues(raw);
+    expect(read).toEqual({
+      values: {
+        "tasks.shell_ms": 630,
+        "tasks.ready_ms": 880,
+        "tasks.max_raf_gap_ms": 140,
+        "tasks-all.shell_ms": 580,
+        "tasks-all.ready_ms": 1010,
+        "tasks-all.max_raf_gap_ms": null,
+      },
+      page: { project: "raft-web", env: "staging", state: "cold", net: "fast" },
+    });
+    const wf = parseWatermarkFile({
+      page: { project: "raft-web", env: "staging", state: "cold", net: "fast" },
+      marks: {
+        "tasks.ready_ms": { max: 1200 },
+        "tasks.max_raf_gap_ms": { max: 500 },
+        "tasks-all.ready_ms": { max: 1400 },
+      },
+    });
+    expect(checkWatermarks(read.values, wf, read.page)).toMatchObject({ ok: true, checked: 3, pageMatch: "same" });
+    expect(checkWatermarks(read.values, wf, { ...read.page, state: "repeat" })).toMatchObject({ ok: false, checked: 0, pageMatch: "different" });
+  });
   it("a flat object of values may carry a page too, and it is compared: it cannot pass as 'no page'", () => {
     const read = readValues({ page: { server: "x", channel: "y" }, channel_switch_ms: 300 });
     expect(read).toEqual({ values: { channel_switch_ms: 300 }, page: { server: "x", channel: "y" } });

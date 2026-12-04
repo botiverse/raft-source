@@ -17,9 +17,19 @@ import {
   MessageTimelineKeepMessageVisibleContext,
   MessageTimelinePreserveViewportContext,
 } from "./MessageTimeline";
+import { MessageContentClampLinesContext } from "./messageContentClamp";
 
 const COLLAPSED_MESSAGE_CONTENT_HEIGHT_PX = 320;
 export const MESSAGE_CONTENT_EXPANSION_CACHE_LIMIT = 200;
+
+/** The height of `lines` lines of the body's text, read from its own line height. */
+function clampHeightPx(content: HTMLElement, lines: number): number {
+  const body = content.firstElementChild instanceof HTMLElement ? content.firstElementChild : content;
+  const style = getComputedStyle(body);
+  const lineHeight = Number.parseFloat(style.lineHeight);
+  const perLine = Number.isFinite(lineHeight) ? lineHeight : Number.parseFloat(style.fontSize) * 1.5;
+  return Math.ceil(lines * (Number.isFinite(perLine) && perLine > 0 ? perLine : 22));
+}
 
 const expandedMessageIds = new Map<string, true>();
 const measuredMessageOverflow = new Map<string, boolean>();
@@ -127,9 +137,14 @@ export default function CollapsibleMessageContent({
   const cachedOverflow = measuredMessageOverflow.get(measurementKey);
   const measurementCompleteRef = useRef(cachedOverflow !== undefined);
   const contentDomId = useId();
+  const clampLines = useContext(MessageContentClampLinesContext);
+  // The clamped fold's height, once measured (clampLines only).
+  const [clampHeight, setClampHeight] = useState<number | null>(null);
   const preserveTimelineViewport = useContext(MessageTimelinePreserveViewportContext);
   const keepTimelineMessageVisible = useContext(MessageTimelineKeepMessageVisibleContext);
-  const [expanded, setExpanded] = useState(() => expandedMessageIds.has(messageId));
+  // A clamped surface (the send-prompt look-back) keeps its own expansion: the
+  // timelines' cache is keyed by message alone and would leak both ways.
+  const [expanded, setExpanded] = useState(() => !clampLines && expandedMessageIds.has(messageId));
   const [beforePaintMeasurementComplete, setBeforePaintMeasurementComplete] = useState(
     cachedOverflow !== undefined,
   );
@@ -141,7 +156,13 @@ export default function CollapsibleMessageContent({
 
   // Stryker disable ArrayDeclaration: the callback closes over no changing values, so synthetic dependency entries are behavior-equivalent.
   const measure = useCallback((renderedHeight: number) => {
-    const nextOverflows = messageContentExceedsCollapseHeight(renderedHeight);
+    const content = contentRef.current;
+    const clampPx = clampLines && content ? clampHeightPx(content, clampLines) : null;
+    if (clampPx !== null) setClampHeight(clampPx);
+    // A line's rounding is no overflow.
+    const nextOverflows = clampPx !== null
+      ? renderedHeight > clampPx + 1
+      : messageContentExceedsCollapseHeight(renderedHeight);
     const firstMeasurement = !measurementCompleteRef.current;
     measurementCompleteRef.current = true;
     if (firstMeasurement && measureBeforePaint) {
@@ -175,7 +196,7 @@ export default function CollapsibleMessageContent({
     }
 
     setOverflows(nextOverflows);
-  }, [measurementKey, measureBeforePaint]);
+  }, [measurementKey, measureBeforePaint, clampLines]);
   // Stryker restore ArrayDeclaration
 
   // Stryker disable ArrayDeclaration: measure is stable by construction; removing the dependency is behavior-equivalent.
@@ -191,24 +212,26 @@ export default function CollapsibleMessageContent({
     // browser can paint, then carry the result across the optimistic ->
     // persisted ID handoff via measurementKey. Historical timeline rows keep
     // the shared observer path and avoid per-row synchronous layout reads.
-    if (measureBeforePaint && !measurementCompleteRef.current) {
+    // A clamp is a few lines, far under the 320px fold the row first renders
+    // at: measure before paint so the row never shows taller, then shrinks.
+    if ((measureBeforePaint || clampLines) && !measurementCompleteRef.current) {
       measure(content.scrollHeight);
     }
     return observeContentHeight(content, measure);
-  }, [measure, measureBeforePaint, disabled]);
+  }, [measure, measureBeforePaint, clampLines, disabled]);
   // Stryker restore ArrayDeclaration
 
   const toggleExpanded = useCallback(() => {
     const next = !expanded;
     if (next) {
       preserveTimelineViewport?.();
-      rememberExpandedMessage(messageId);
+      if (!clampLines) rememberExpandedMessage(messageId);
     } else {
       keepTimelineMessageVisible?.(messageId);
-      forgetExpandedMessage(messageId);
+      if (!clampLines) forgetExpandedMessage(messageId);
     }
     setExpanded(next);
-  }, [expanded, preserveTimelineViewport, keepTimelineMessageVisible, messageId]);
+  }, [expanded, preserveTimelineViewport, keepTimelineMessageVisible, messageId, clampLines]);
   const handleToggleClick = useCallback((event: React.MouseEvent) => {
     event.stopPropagation();
     toggleExpanded();
@@ -235,7 +258,7 @@ export default function CollapsibleMessageContent({
         // spacing.md › Edges fade), so a hovered, located or tinted row shows
         // through the fade instead of a canvas-coloured band.
         className={collapsed ? (overflows ? "relative overflow-clip mask-fade-b" : "relative overflow-clip") : ""}
-        style={collapsed ? { maxHeight: COLLAPSED_MESSAGE_CONTENT_HEIGHT_PX } : undefined}
+        style={collapsed ? { maxHeight: clampLines && clampHeight !== null ? clampHeight : COLLAPSED_MESSAGE_CONTENT_HEIGHT_PX } : undefined}
         onFocusCapture={(event) => {
           if (!collapsed) return;
           const contentBounds = event.currentTarget.getBoundingClientRect();

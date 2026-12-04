@@ -36,6 +36,7 @@ import {
   type TranslationProviderVersion,
 } from "../services/translation/index";
 import { openTestApp } from "../test/integration/app";
+import { waitForRequestSpans } from "../test/handlerTraceEvents";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -182,7 +183,7 @@ test("POST /api/message-translations:batch rejects when server translation is di
   });
 
   assert.equal(res.status, 403);
-  assert.deepEqual(await res.json(), { error: "Translation is disabled for this server" });
+  assert.deepEqual(await res.json(), { error: "Translation is disabled for this server", code: "translation_disabled", errorCode: "translation_disabled" });
 });
 
 test("public translation generates anonymously only for messages still on the public projection", async ({ app }) => {
@@ -520,6 +521,8 @@ test("POST /api/message-translations:batch emits sanitized translation trace eve
     messageIds: [zhMessage.id, enMessage.id, "00000000-0000-0000-0000-000000000000"],
   });
   assert.equal(res.status, 200);
+  await res.text();
+  await waitForRequestSpans(() => sink.getAllSpans().filter((span) => span.name === "server.http.request"));
 
   const events = sink.getAllSpans().flatMap((span) => span.events);
   const providerCall = events.find((event) => event.name === "translation.provider.call");
@@ -558,6 +561,8 @@ test("POST /api/message-translations:batch traces server-disabled skips", async 
     messageIds: [message.id],
   });
   assert.equal(res.status, 403);
+  await res.text();
+  await waitForRequestSpans(() => sink.getAllSpans().filter((span) => span.name === "server.http.request"));
 
   const skip = sink.getAllSpans()
     .flatMap((span) => span.events)

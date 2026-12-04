@@ -1,10 +1,9 @@
 // Task v2: a task always has a source, the message that asked for it
-// (#wg-task-v2:#23). A create that comes without one and cannot be asked for
-// one gets its creator's own ordinary channel message, posted now: a person's
-// from the web's New task (routes/tasks.ts), an agent's from a CLI too old to
-// send a source (routes/internalAgentApi.ts taskCreate, isPreTaskSourceCli).
-// Each route checks its sender may post and keys its retries; the message,
-// what agents are told about it, and the send's refusals are the same here.
+// (#wg-task-v2:#23). The web's New task (routes/tasks.ts) comes without one
+// and cannot be asked for one: it gets the person's own ordinary channel
+// message, posted now. The route checks the person may post and keys its
+// retries; the message, what agents are told about it, and the send's refusals
+// are here. (Agents always send a source: routes/internalAgentApi.ts taskCreate.)
 
 import type { Server as SocketServer } from "socket.io";
 
@@ -45,8 +44,8 @@ export const TASK_SOURCE_MESSAGE_TOO_LONG_REFUSAL = {
  * typed task titles, not a chat message, so an `@name` in a title pings no
  * one. Sent through the local channel; on a joint channel broadcastAndDeliver
  * stores it in the canonical (storage) channel, where createTasks requires the
- * source. `randomId` (a person's) or `agentSendKey` (an agent's) makes a retry
- * get the same message back instead of a second one. Throws what the send
+ * source. `randomId` makes a retry get the same message back instead of a
+ * second one. Throws what the send
  * throws (taskCreatorSourceSendRefusal answers the shared ones).
  */
 export async function postTaskCreatorSourceMessage(
@@ -54,11 +53,10 @@ export async function postTaskCreatorSourceMessage(
   agentOrchestrator: AgentOrchestrator,
   input: {
     localChannelId: string;
-    creator: { type: "user" | "agent"; id: string; name: string };
+    creator: { type: "user"; id: string; name: string };
     taskCount: number;
     content: string;
     randomId?: string;
-    agentSendKey?: string;
   },
 ) {
   const one = input.taskCount === 1;
@@ -72,15 +70,12 @@ export async function postTaskCreatorSourceMessage(
     contentMentions: false,
     // Agents get it before the tasks exist: say what it is, so an agent
     // doesn't take the titles as a new request to make into tasks itself.
-    agentContentPrefix: `[Posted automatically as the source of the ${one ? "task" : "tasks"} this ${input.creator.type === "user" ? "person" : "agent"} is creating from it in Raft now; ${one ? "it is" : "they are"} not yours unless assigned to you.]`,
+    agentContentPrefix: `[Posted automatically as the source of the ${one ? "task" : "tasks"} this person is creating from it in Raft now; ${one ? "it is" : "they are"} not yours unless assigned to you.]`,
     ...(input.randomId ? { randomId: input.randomId } : {}),
-    // A replay under the same key with other text or another channel is the
-    // key reused for a different create: refused, never answered with it.
-    ...(input.agentSendKey ? { agentSendKey: input.agentSendKey, rejectMismatchedAgentSendReplay: true } : {}),
   });
 }
 
-/** The refusal for an error postTaskCreatorSourceMessage threw that either sender can meet; null for any other. */
+/** The refusal for an error postTaskCreatorSourceMessage threw that the send can meet; null for any other. */
 export function taskCreatorSourceSendRefusal(err: unknown): { status: RefusalStatus; refusal: RefusalInput } | null {
   if (err instanceof DmPeerNotMemberError || err instanceof JointChannelAccessChangedError) {
     return { status: err.status, refusal: { code: err.code, error: err.message } };

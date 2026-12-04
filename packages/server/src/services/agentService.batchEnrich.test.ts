@@ -1,5 +1,4 @@
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { getDb } from "../db/index";
 import { agents, servers, serverMembers, users } from "../db/schema";
@@ -9,10 +8,6 @@ import {
 } from "./agentService";
 import type { DbQueryTracer } from "../tracing/dbQueryTrace";
 
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 async function seed() {
   const db = getDb();

@@ -13,6 +13,7 @@ import {
 } from "./runtimeAdmissionService";
 import { hasServerCompletedSetupForProjection } from "./serverSetupCompletionService";
 import { newAuditOperationId, recordIntegrationAuditEvent, serverAuditContextMetadata } from "./integrationAuditService";
+import { computerRevocationCauseOf, computerRevocationColumns } from "./computerRevocationCause";
 
 /**
  * ONBOARDING HAS ONE SERVER-WIDE TERMINAL STATE. One owner completing setup completes the
@@ -513,24 +514,24 @@ export function createServerSetupStateService(deps: ServerSetupStateServiceDeps)
 
   async function assertMutationAuthority(input: TransitionServerSetupStateInput): Promise<void> {
     if (input.actor.type !== "user") {
-      throw new ServerSetupStateError("ACTOR_NOT_HUMAN", "Only human setup managers may change server setup state");
+      throw new ServerSetupStateError("ACTOR_NOT_HUMAN", "Only a person can change server setup, not an agent. Ask a person on this server to do it.");
     }
     if (input.actor.id !== input.userId) {
-      throw new ServerSetupStateError("CROSS_USER_TRANSITION", "Setup managers may only change their own setup state row");
+      throw new ServerSetupStateError("CROSS_USER_TRANSITION", "You can change only your own setup progress on this server.");
     }
 
     let role: ServerRole | null;
     try {
       role = await deps.resolveActorRole(input.serverId, input.actor);
     } catch (error) {
-      throw new ServerSetupStateError("INSUFFICIENT_PERMISSION", "Could not verify server setup authority", { cause: error });
+      throw new ServerSetupStateError("INSUFFICIENT_PERMISSION", "Raft couldn't check your role on this server, so setup didn't change. Try again in a moment.", { cause: error });
     }
     // Setting up a server is the OWNER's business, not "anyone who can manage the server".
     // An admin arriving at a half-set-up server was being handed the wizard — and with it
     // the owner's survey and the owner's handoff, which are personal and not theirs to
     // answer (stdrc, 2026-07-13: "只有 owner 才能看到").
     if (role !== "owner") {
-      throw new ServerSetupStateError("INSUFFICIENT_PERMISSION", "Server setup belongs to the server owner");
+      throw new ServerSetupStateError("INSUFFICIENT_PERMISSION", "Only the server's owner can set up this server.");
     }
   }
 
@@ -542,7 +543,7 @@ export function createServerSetupStateService(deps: ServerSetupStateServiceDeps)
     if (input.action === "complete") {
       const current = await deps.repository.get(input.serverId, input.userId);
       if (!current) {
-        throw new ServerSetupStateError("STATE_NOT_FOUND", "Server setup state was not found");
+        throw new ServerSetupStateError("STATE_NOT_FOUND", "This server's setup wasn't found. Reload the page and try again.");
       }
       if (current.status === "complete") return { state: current, changed: false };
 
@@ -550,12 +551,12 @@ export function createServerSetupStateService(deps: ServerSetupStateServiceDeps)
       try {
         live = await deps.resolveLiveFacts(input.serverId, input.userId);
       } catch (error) {
-        throw new ServerSetupStateError("LIVE_FACTS_UNAVAILABLE", "Could not verify official onboarding agent state", { cause: error });
+        throw new ServerSetupStateError("LIVE_FACTS_UNAVAILABLE", "Raft couldn't check whether the onboarding agent is ready, so setup isn't finished yet. Try again in a moment.", { cause: error });
       }
       if (live.officialOnboardingAgent !== "usable") {
         throw new ServerSetupStateError(
           "OFFICIAL_ONBOARDING_AGENT_NOT_USABLE",
-          "Server setup cannot complete until the official onboarding agent is usable",
+          "Setup can't finish until the onboarding agent is ready. Wait for it to come online, then try again.",
         );
       }
     }
@@ -579,7 +580,7 @@ export function createServerSetupStateService(deps: ServerSetupStateServiceDeps)
     });
 
     if (!transition) {
-      throw new ServerSetupStateError("STATE_NOT_FOUND", "Server setup state was not found");
+      throw new ServerSetupStateError("STATE_NOT_FOUND", "This server's setup wasn't found. Reload the page and try again.");
     }
 
     const changed = transition.changed && !statesEqual(transition.previous, transition.state);
@@ -908,7 +909,7 @@ const RECOMMENDED_SETUP_RUNTIMES = new Set(["claude", "codex"]);
 export async function resolveServerSetupLiveFacts(
   serverId: string,
   actorUserId: string,
-  orchestrator: Pick<AgentOrchestrator, "getMachineStatus">,
+  orchestrator: Pick<AgentOrchestrator, "getMachineStatus"> & Partial<Pick<AgentOrchestrator, "resolveEffectiveMachineRuntimesForMachines">>,
 ): Promise<ServerSetupLiveFacts> {
   const serverMachines = await getDb()
     .select({ id: machines.id, runtimes: machines.runtimes })
@@ -993,7 +994,12 @@ export async function resolveServerSetupLiveFacts(
     // lag" to avoid (that was the mistaken premise of #142's in-memory read).
     // `null` = not reported yet → "unknown" (self-heals on `ready`). See task
     // #154 / Screen B Next readiness (multi-replica).
-    const perMachineRuntimes = onlineConnected.map(({ machine }) => machine.runtimes);
+    const perMachineRuntimes = orchestrator.resolveEffectiveMachineRuntimesForMachines
+      ? await orchestrator.resolveEffectiveMachineRuntimesForMachines(
+          serverId,
+          onlineConnected.map(({ machine }) => machine),
+        )
+      : onlineConnected.map(({ machine }) => machine.runtimes);
     const runtimeIds = perMachineRuntimes.flatMap((runtimes) => runtimes ?? []);
     runtimeOptions = projectSetupRuntimeOptions(runtimeIds);
     const availableRuntimeIds = runtimeOptions
@@ -1058,7 +1064,7 @@ export async function resetServerSetup(input: {
   actor: ServerSetupActor;
 }): Promise<{ revokedComputers: number; revokedMachineIds: string[] }> {
   if (input.actor.type !== "user") {
-    throw new ServerSetupStateError("ACTOR_NOT_HUMAN", "Only a human may reset setup");
+    throw new ServerSetupStateError("ACTOR_NOT_HUMAN", "Only a person can start setup over, not an agent. Ask a person on this server to do it.");
   }
 
   // Namespace 1 is the agent-create lock. Reset and create are two competing answers to the
@@ -1072,12 +1078,12 @@ export async function resetServerSetup(input: {
       .from(servers)
       .where(and(eq(servers.id, input.serverId), isNull(servers.deletedAt)));
     if (!server) {
-      throw new ServerSetupStateError("STATE_NOT_FOUND", "Server not found");
+      throw new ServerSetupStateError("STATE_NOT_FOUND", "This server wasn't found; it may have been deleted.");
     }
     // The owner's flow, and the owner's server. An admin may help someone set a server up;
     // they may not throw someone else's away.
     if (server.ownerId !== input.actor.id) {
-      throw new ServerSetupStateError("INSUFFICIENT_PERMISSION", "Only the owner may reset setup");
+      throw new ServerSetupStateError("INSUFFICIENT_PERMISSION", "Only the server's owner can start setup over.");
     }
     // Task #91: `servers.ownerId` is immutable and another owner may remove or demote the primary owner, so the
     // stale field alone is not authority. Require a live owner member row, locked here (after the agent-create
@@ -1088,7 +1094,7 @@ export async function resetServerSetup(input: {
       throw error;
     });
     if (lockedRole !== "owner") {
-      throw new ServerSetupStateError("INSUFFICIENT_PERMISSION", "Only the owner may reset setup");
+      throw new ServerSetupStateError("INSUFFICIENT_PERMISSION", "Only the server's owner can start setup over.");
     }
 
     // Reset authority is deliberately independent from the UI projection helper. Both consume
@@ -1098,18 +1104,23 @@ export async function resetServerSetup(input: {
     if (await hasServerCrossedSetupResetBoundary(tx, input.serverId, server.onboardingAgentId)) {
       throw new ServerSetupStateError(
         "SERVER_ALREADY_SET_UP",
-        "Setup is complete; it cannot be rolled back",
+        "This server is already set up, so setup can't start over.",
       );
     }
 
+    // One reset, one operation id; the rows record why in the same write (#603).
+    const operationId = newAuditOperationId();
     const revoked = await tx
       .update(computers)
-      .set({ revokedAt: currentDate() })
+      .set({
+        revokedAt: currentDate(),
+        ...computerRevocationColumns(computerRevocationCauseOf({ via: "setup_reset", actorUserId: input.actor.id }), operationId),
+      })
       .where(and(eq(computers.serverId, input.serverId), isNull(computers.revokedAt)))
       .returning({ id: computers.id, name: computers.name, machineId: computers.machineId, attachedByUserId: computers.attachedByUserId });
     // Each revoked Computer is audited in this commit: the owner reset it; whoever
-    // attached it had authorized its access. One reset, one operation id.
-    const audit = serverAuditContextMetadata({ actorRole: lockedRole, operationId: newAuditOperationId() });
+    // attached it had authorized its access.
+    const audit = serverAuditContextMetadata({ actorRole: lockedRole, operationId });
     for (const computer of revoked) {
       await recordIntegrationAuditEvent({
         serverId: input.serverId,

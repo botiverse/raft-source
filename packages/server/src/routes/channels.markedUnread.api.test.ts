@@ -21,7 +21,6 @@ import { getOrCreateThread, markThreadDone, recordThreadFollow, unfollowThread }
 import { createMessage } from "../services/messageService";
 import { createTasks } from "../services/taskService";
 import { ensureTaskConversation, insertTaskConversationFollow } from "../services/taskConversationService";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 import { createApiTest } from "../test/integration/apiTest";
 import type { createSeed } from "../test/integration/seed";
 import { installFakeIo, type EmittedEvent } from "./channels.api.fixtures";
@@ -325,7 +324,6 @@ test("a task conversation counts chat messages only: with only lifecycle lines f
   const peer = await seed.human();
   const server = await seed.server({ owner, members: [peer] });
   const channel = await seed.channel({ server, members: [owner, peer] });
-  await enableTaskV2ConversationsForServer(server.id);
   const task = (await createTasks(channel.id, "user", owner.id, [{ title: "ship it" }], { initiatingServerId: server.id })).tasks[0]!;
   const conversation = (await ensureTaskConversation(task.id, { initiatingServerId: server.id }))!.conversation;
   const conversationId = conversation.canonicalChannelId;

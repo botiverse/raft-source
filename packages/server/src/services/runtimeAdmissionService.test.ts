@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { RUNTIMES } from "@botiverse/raft-shared";
+import { RAFT_CLIENT_CAPABILITIES_HEADER, RUNTIMES, RUNTIME_OPTIONS_CAPABILITIES_CLIENT_CAPABILITY } from "@botiverse/raft-shared";
 import {
   projectExistingAgentRuntimeOptions as projectExistingAgentRuntimeOptionsFor,
   projectNewAgentRuntimeOptions as projectNewAgentRuntimeOptionsFor,
   projectSetupRuntimeOptions,
+  resolveOptionRaftCapabilities,
   resolveRuntimeAdmissionPolicy,
   runtimeOptionProjectionFromHeaders,
 } from "./runtimeAdmissionService";
@@ -273,3 +274,115 @@ for (const flag of [true, false]) {
     assert.deepEqual(order, RUNTIMES.filter((runtime) => order.includes(runtime.id)).map((runtime) => runtime.id));
   });
 }
+
+test("#proj-runtime:#94: raftCapabilities on /runtime-options is opt-in via X-Raft-Client-Capabilities (protects strict mobile decoders)", () => {
+  const withoutOptIn = runtimeOptionProjectionFromHeaders({ "x-raft-runtime-form-v2": "1" });
+  assert.equal(withoutOptIn.includeRaftCapabilities, false);
+  const plainOptions = projectNewAgentRuntimeOptionsFor(["claude", "opencode"], withoutOptIn);
+  assert.equal(plainOptions.some((option) => "raftCapabilities" in option), false);
+
+  // Version/format edge cases for X-Raft-Client-Capabilities opt-in parsing.
+  assert.equal(
+    runtimeOptionProjectionFromHeaders({ [RAFT_CLIENT_CAPABILITIES_HEADER.toLowerCase()]: "runtime-options-capabilities@0" }).includeRaftCapabilities,
+    false,
+  );
+  assert.equal(
+    runtimeOptionProjectionFromHeaders({ [RAFT_CLIENT_CAPABILITIES_HEADER.toLowerCase()]: "other@1, runtime-options-capabilities@2" }).includeRaftCapabilities,
+    true,
+  );
+  assert.equal(
+    runtimeOptionProjectionFromHeaders({ [RAFT_CLIENT_CAPABILITIES_HEADER.toLowerCase()]: ["foo@1", RUNTIME_OPTIONS_CAPABILITIES_CLIENT_CAPABILITY] }).includeRaftCapabilities,
+    true,
+  );
+
+  const withOptIn = runtimeOptionProjectionFromHeaders({
+    "x-raft-runtime-form-v2": "1",
+    [RAFT_CLIENT_CAPABILITIES_HEADER.toLowerCase()]: RUNTIME_OPTIONS_CAPABILITIES_CLIENT_CAPABILITY,
+  });
+  assert.equal(withOptIn.includeRaftCapabilities, true);
+  const capabilityContext = {
+    hostRoutes: new Map<string, "legacy" | "oar">([["opencode", "oar"]]),
+    reportedCapabilities: {
+      opencode: {
+        legacy: { midTurnSteering: false, subagents: false, compactionReported: false },
+        oar: { midTurnSteering: true, subagents: false, compactionReported: false },
+      },
+    },
+  };
+  const richOptions = projectNewAgentRuntimeOptionsFor(["claude", "opencode"], withOptIn, undefined, capabilityContext);
+  const opencode = richOptions.find((option) => option.runtimeId === "opencode");
+  assert.equal(opencode?.raftCapabilities?.source, "machine");
+  assert.equal(opencode?.raftCapabilities?.midTurnSteering, true);
+  // Unreported runtime falls back to shared defaults with source: "default".
+  const claude = richOptions.find((option) => option.runtimeId === "claude");
+  assert.equal(claude?.raftCapabilities?.source, "default");
+  assert.equal(claude?.raftCapabilities?.midTurnSteering, true);
+
+  // Existing-agent projection applies the same opt-in and capabilityContext.
+  const existingPlain = projectExistingAgentRuntimeOptionsFor(["claude", "opencode"], "opencode", withoutOptIn, undefined, capabilityContext);
+  assert.equal(existingPlain.some((option) => "raftCapabilities" in option), false);
+  const existingRich = projectExistingAgentRuntimeOptionsFor(["claude", "opencode"], "opencode", withOptIn, undefined, capabilityContext);
+  assert.equal(existingRich.find((option) => option.runtimeId === "opencode")?.raftCapabilities?.source, "machine");
+  assert.equal(existingRich.find((option) => option.runtimeId === "opencode")?.raftCapabilities?.midTurnSteering, true);
+});
+
+test("#proj-runtime:#94: resolveOptionRaftCapabilities merges host routes, sole-route CLI fallback, and conservative old-Computer fallback", () => {
+  // 1. Machine reports only legacy (e.g. older OpenCode CLI below OAR version threshold) even when server prefers OAR.
+  const oldCli = resolveOptionRaftCapabilities("opencode", {
+    hostRoutes: new Map([["opencode", "oar"]]),
+    reportedCapabilities: {
+      opencode: {
+        legacy: { midTurnSteering: false, subagents: false, compactionReported: false },
+      },
+    },
+  });
+  assert.deepEqual(oldCli, {
+    midTurnSteering: false,
+    subagents: false,
+    compactionReported: false,
+    source: "machine",
+  });
+
+  // 2. Old/offline Computer (hostRoutes selects legacy because runtime-host:oar:grok is absent) never over-claims OAR subagents.
+  const oldComputerGrok = resolveOptionRaftCapabilities("grok", {
+    hostRoutes: new Map([["grok", "legacy"]]),
+    reportedCapabilities: {},
+  });
+  assert.equal(oldComputerGrok?.source, "default");
+  assert.equal(oldComputerGrok?.subagents, false);
+
+  // 3. Computer advertising runtime-host:oar:grok with flag on (hostRoutes selects oar, predates ready.runtimeCapabilities) gets OAR default.
+  const oarDefaultGrok = resolveOptionRaftCapabilities("grok", {
+    hostRoutes: new Map([["grok", "oar"]]),
+    reportedCapabilities: {},
+  });
+  assert.equal(oarDefaultGrok?.source, "default");
+  assert.equal(oarDefaultGrok?.subagents, true);
+});
+
+test("#proj-runtime:#116: an agent's current runtime stays selectable when absent from reported runtimes, while switching another agent into it stays unavailable", () => {
+  // Existing Cursor agent on an offline SDK-only Computer (or CLI uninstalled):
+  // current row stays selectable so model/env var edits remain possible.
+  const existingCursor = projectExistingAgentRuntimeOptions(["claude"], "cursor");
+  const cursorSelf = existingCursor.find((option) => option.runtimeId === "cursor");
+  assert.equal(cursorSelf?.current, true);
+  assert.equal(cursorSelf?.capabilityStatus, "not_installed");
+  assert.equal(cursorSelf?.manageableForCurrentAgent, true);
+  assert.equal(cursorSelf?.canSelectInThisContext, true);
+
+  // Built-in runtime missing (update_required) also stays selectable for an existing agent.
+  const existingBuiltin = projectExistingAgentRuntimeOptions([], "builtin");
+  const builtinSelf = existingBuiltin.find((option) => option.runtimeId === "builtin");
+  assert.equal(builtinSelf?.current, true);
+  assert.equal(builtinSelf?.capabilityStatus, "update_required");
+  assert.equal(builtinSelf?.manageableForCurrentAgent, true);
+  assert.equal(builtinSelf?.canSelectInThisContext, true);
+
+  // Switching a different agent (Claude) into Cursor on that Computer stays unavailable.
+  const existingClaude = projectExistingAgentRuntimeOptions(["claude"], "claude");
+  const cursorSwitch = existingClaude.find((option) => option.runtimeId === "cursor");
+  assert.equal(cursorSwitch?.current, false);
+  assert.equal(cursorSwitch?.capabilityStatus, "not_installed");
+  assert.equal(cursorSwitch?.manageableForCurrentAgent, false);
+  assert.equal(cursorSwitch?.canSelectInThisContext, false);
+});

@@ -1,5 +1,4 @@
 import { createApiTest } from "../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 /**
  * Focus, part 1 (flag `agent_focus_v0`): `POST /internal/agent-api/focus`,
  * `POST /unfocus`, `GET /focus`. An agent keeps at most three threads, DMs
@@ -132,7 +131,6 @@ test("flag off for the agent's server: focus, unfocus and the list refuse AGENT_
 test("focus a thread, a DM and a task conversation; the list names them as the agent addresses them; a fourth unfocuses the least recently active", async ({ app }) => {
   installRecordingOrchestrator(app.app);
   const { owner, server, channel, agent, key } = await setup("focus-on", { focus: true });
-  await enableTaskV2ConversationsForServer(server.id);
   const first = await thread(channel, owner.id, "first root");
   const second = await thread(channel, owner.id, "second root");
   const dm = await findOrCreateDM(server.id, owner.id, agent.id);

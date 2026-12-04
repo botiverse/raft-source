@@ -560,8 +560,15 @@ const COUNT_KEYS = [
   "matched", "emitted", "overCount", "overBytes", "attrInvalidValues", "eventsWithInvalidAttrs",
 ] as const;
 
-function fail(message: string): never {
-  throw new Error(`agent event tail: ${message}`);
+/** Why a tail does not parse; `unsupportedSchema` when it is another kind or schema version (a newer writer), not a broken one. */
+export class FeedbackAgentEventTailParseError extends Error {
+  constructor(message: string, readonly unsupportedSchema = false) {
+    super(`agent event tail: ${message}`);
+  }
+}
+
+function fail(message: string, unsupportedSchema = false): never {
+  throw new FeedbackAgentEventTailParseError(message, unsupportedSchema);
 }
 
 function exactKeys(value: unknown, keys: readonly string[], what: string): Record<string, unknown> {
@@ -602,8 +609,8 @@ export function parseFeedbackAgentEventTail(raw: unknown, opts: { maxBytes?: num
   const maxBytes = opts.maxBytes ?? FEEDBACK_AGENT_EVENT_TAIL_MAX_BYTES;
   const top = asObject(raw);
   if (!top) fail("must be a JSON object");
-  if (top.type !== FEEDBACK_AGENT_EVENT_TAIL_TYPE) fail("type is invalid");
-  if (top.schema_version !== FEEDBACK_AGENT_EVENT_TAIL_SCHEMA_VERSION) fail("schema_version is unsupported");
+  if (top.type !== FEEDBACK_AGENT_EVENT_TAIL_TYPE) fail("type is invalid", true);
+  if (top.schema_version !== FEEDBACK_AGENT_EVENT_TAIL_SCHEMA_VERSION) fail("schema_version is unsupported", true);
   const collection = exactKeys(top.collection, ["status", "failure"], "collection");
   const ok = collection.status === "ok";
   if (ok) {
@@ -798,7 +805,8 @@ export function readAgentEventTailAttachment(input: {
   try {
     envelope = parseFeedbackAgentEventTailJson(fetched.text);
   } catch (err) {
-    const unsupported = err instanceof Error && /schema_version is unsupported|type is invalid/.test(err.message);
+    // The parser says why (its own error, not a refusal's words): no matching on the message.
+    const unsupported = err instanceof FeedbackAgentEventTailParseError && err.unsupportedSchema;
     return { state: "unreadable", reason: unsupported ? "unsupported_schema" : "strict_parse_failed", downloadAllowed: true };
   }
   if (envelope.feedbackReportId !== report.feedbackReportId) return mismatch("object_report");

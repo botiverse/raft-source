@@ -18,6 +18,12 @@ import { removeWeChatBridgeOfDepartingMember } from "./wechatBridgeCleanup";
 export interface DepartedOwnerAssistants {
   agentIds: string[];
   hostedDeletion: boolean;
+  /**
+   * Canonical tasks whose claims the archived assistants held (deleteAgent),
+   * for the caller's post-commit `task:updated`. Optional: a durable payload
+   * written before it existed, or decoded without it, carries none.
+   */
+  releasedTaskIds?: string[];
 }
 
 /** Inside the removal transaction (member row already locked): archive the user's assistants in this server. */
@@ -35,12 +41,13 @@ export async function archiveAssistantsOfDepartingOwner(
   // Nothing of theirs in this server mirrors to WeChat any more.
   await removeWeChatBridgeOfDepartingMember(tx, { serverId: input.serverId, userId: input.ownerUserId, actorUserId: input.actorUserId });
   let hostedDeletion = false;
+  const releasedTaskIds: string[] = [];
   for (const { id } of owned) {
     // A hosted assistant keeps no workspace on a Computer.
     await recordAgentArchive(tx, { agentId: id, userId: input.actorUserId, choice: "keep", audit: input.audit });
-    await deleteAgent(id, { executor: tx });
+    releasedTaskIds.push(...(await deleteAgent(id, { executor: tx })).releasedTaskIds);
     // recordAgentArchive revoked every credential of the agent (and audited it).
     if (await beginProvisionedAgentDeletion(tx, id, input.actorUserId, input.audit)) hostedDeletion = true;
   }
-  return { agentIds: owned.map((row) => row.id), hostedDeletion };
+  return { agentIds: owned.map((row) => row.id), hostedDeletion, releasedTaskIds };
 }

@@ -15,6 +15,7 @@
 
 import {
   DESKTOP_NOTIFICATION_EVENT,
+  extractQuoteReplyPreviewText,
   isDesktopNotificationRoute,
   parseDesktopNotificationV1,
   parseNotificationEnvelopeFields,
@@ -62,7 +63,7 @@ export function adaptServerNotification(
     kind: p.kind,
     title: text.title,
     ...(text.subtitle ? { subtitle: text.subtitle } : {}),
-    body: messageCardFallbackText(text.body),
+    body: extractQuoteReplyPreviewText(messageCardFallbackText(text.body)),
     ...(p.serverName ? { groupTitle: p.serverName } : {}),
     groupKey: p.groupKey,
     ...(p.replaceKey ? { replaceKey: p.replaceKey } : {}),

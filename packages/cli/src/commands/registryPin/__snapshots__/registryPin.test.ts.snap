@@ -18,7 +18,10 @@ exports[`action prepare > a card type this CLI does not know (sent as written) 1
     },
   ],
   "stderr": "",
-  "stdout": "Action card posted to #general as message 99990000-1111-4222-8333-444455556666 (short 99990000). The human can click the action verb to commit.
+  "stdout": "Action card posted to #general as message 99990000-1111-4222-8333-444455556666 (short 99990000).
+It waits for a person to press its button; it then runs with their permissions.
+When it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.
+It can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.
 ",
 }
 `;
@@ -43,7 +46,10 @@ exports[`action prepare > agent:create 1`] = `
     },
   ],
   "stderr": "",
-  "stdout": "Action card posted to #general as message 99990000-1111-4222-8333-444455556666 (short 99990000). The human can click the action verb to commit.
+  "stdout": "Action card posted to #general as message 99990000-1111-4222-8333-444455556666 (short 99990000).
+It waits for a person to press its button; it then runs with their permissions.
+When it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.
+It can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.
 ",
 }
 `;
@@ -72,7 +78,10 @@ exports[`action prepare > channel:add_member 1`] = `
     },
   ],
   "stderr": "",
-  "stdout": "Action card posted to #general as message 99990000-1111-4222-8333-444455556666 (short 99990000). The human can click the action verb to commit.
+  "stdout": "Action card posted to #general as message 99990000-1111-4222-8333-444455556666 (short 99990000).
+It waits for a person to press its button; it then runs with their permissions.
+When it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.
+It can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.
 ",
 }
 `;
@@ -95,7 +104,7 @@ exports[`action prepare > channel:add_member without members (server refusal) 1`
     },
   ],
   "stderr": "Error: channel:add_member must include at least one human or agent
-Code: INVALID_PAYLOAD
+Code: PREPARE_FAILED
 Retryable: no
 ",
   "stdout": "",
@@ -129,7 +138,40 @@ exports[`action prepare > channel:create 1`] = `
     },
   ],
   "stderr": "",
-  "stdout": "Action card posted to #general as message 99990000-1111-4222-8333-444455556666 (short 99990000). The human can click the action verb to commit.
+  "stdout": "Action card posted to #general as message 99990000-1111-4222-8333-444455556666 (short 99990000).
+It waits for a person to press its button; it then runs with their permissions.
+When it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.
+It can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.
+",
+}
+`;
+
+exports[`action prepare > channel:invite_external 1`] = `
+{
+  "exitCode": 0,
+  "requests": [
+    {
+      "body": {
+        "action": {
+          "channel": "#launch-partners",
+          "draftHint": "Sam named Alex as the launch contact.",
+          "emails": [
+            "alex@northwind.example",
+          ],
+          "type": "channel:invite_external",
+        },
+        "idempotencyKey": "<uuid>",
+        "target": "#general",
+      },
+      "method": "POST",
+      "path": "/internal/agent-api/prepare-action",
+    },
+  ],
+  "stderr": "",
+  "stdout": "Action card posted to #general as message 99990000-1111-4222-8333-444455556666 (short 99990000).
+It waits for a person to press its button; it then runs with their permissions.
+When it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.
+It can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.
 ",
 }
 `;
@@ -153,7 +195,10 @@ exports[`action prepare > feedback:submit 1`] = `
     },
   ],
   "stderr": "",
-  "stdout": "Action card posted to #general as message 99990000-1111-4222-8333-444455556666 (short 99990000). The human can click the action verb to commit.
+  "stdout": "Action card posted to #general as message 99990000-1111-4222-8333-444455556666 (short 99990000).
+It waits for a person to press its button; it then runs with their permissions.
+When it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.
+It can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.
 ",
 }
 `;
@@ -185,7 +230,10 @@ exports[`action prepare > integration:approve_agent_login 1`] = `
     },
   ],
   "stderr": "",
-  "stdout": "Action card posted to #general as message 99990000-1111-4222-8333-444455556666 (short 99990000). The human can click the action verb to commit.
+  "stdout": "Action card posted to #general as message 99990000-1111-4222-8333-444455556666 (short 99990000).
+It waits for a person to press its button; it then runs with their permissions.
+When it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.
+It can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.
 ",
 }
 `;
@@ -216,7 +264,10 @@ exports[`action prepare > integration:install_marketplace_app 1`] = `
     },
   ],
   "stderr": "",
-  "stdout": "Action card posted to #general as message 99990000-1111-4222-8333-444455556666 (short 99990000). The human can click the action verb to commit.
+  "stdout": "Action card posted to #general as message 99990000-1111-4222-8333-444455556666 (short 99990000).
+It waits for a person to press its button; it then runs with their permissions.
+When it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.
+It can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.
 ",
 }
 `;
@@ -240,7 +291,10 @@ exports[`action prepare > integration:recover_app_owner 1`] = `
     },
   ],
   "stderr": "",
-  "stdout": "Action card posted to #general as message 99990000-1111-4222-8333-444455556666 (short 99990000). The human can click the action verb to commit.
+  "stdout": "Action card posted to #general as message 99990000-1111-4222-8333-444455556666 (short 99990000).
+It waits for a person to press its button; it then runs with their permissions.
+When it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.
+It can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.
 ",
 }
 `;
@@ -267,7 +321,10 @@ exports[`action prepare > integration:register_app 1`] = `
     },
   ],
   "stderr": "",
-  "stdout": "Action card posted to #general as message 99990000-1111-4222-8333-444455556666 (short 99990000). The human can click the action verb to commit.
+  "stdout": "Action card posted to #general as message 99990000-1111-4222-8333-444455556666 (short 99990000).
+It waits for a person to press its button; it then runs with their permissions.
+When it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.
+It can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.
 ",
 }
 `;
@@ -291,7 +348,10 @@ exports[`action prepare > integration:update_app_registration 1`] = `
     },
   ],
   "stderr": "",
-  "stdout": "Action card posted to #general as message 99990000-1111-4222-8333-444455556666 (short 99990000). The human can click the action verb to commit.
+  "stdout": "Action card posted to #general as message 99990000-1111-4222-8333-444455556666 (short 99990000).
+It waits for a person to press its button; it then runs with their permissions.
+When it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.
+It can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.
 ",
 }
 `;
@@ -375,7 +435,7 @@ exports[`action prepare > plan:upgrade in a shared channel (server refusal) 1`] 
     },
   ],
   "stderr": "Error: Upgrade cards can't be posted in a shared channel: upgrading is for this server's own people. Post it in one of this server's channels or a DM instead.
-Code: JOINT_CHANNEL_NOT_ALLOWED
+Code: PREPARE_FAILED
 Retryable: no
 ",
   "stdout": "",
@@ -402,7 +462,7 @@ exports[`action prepare > plan:upgrade with agent text (server refusal) 1`] = `
     },
   ],
   "stderr": "Error: The card was refused: plan:upgrade takes only "reason" and an optional "gate". Remove the other fields.
-Code: INVALID_ACTION
+Code: PREPARE_FAILED
 Retryable: no
 Next action: Fix the fields named above and prepare the card again.
 ",
@@ -511,7 +571,7 @@ exports[`focus / unfocus > raft focus #general (a plain channel) 1`] = `
     },
   ],
   "stderr": "Error: Channel focus is deliberately not available yet: focus a thread, a DM or a task conversation instead, as your inbox names them.
-Code: FOCUS_CHANNEL_UNAVAILABLE
+Code: FOCUS_FAILED
 Next action: raft inbox check
 ",
   "stdout": "",
@@ -531,7 +591,7 @@ exports[`focus / unfocus > raft focus #general:aaaabbbb (Focus off) 1`] = `
     },
   ],
   "stderr": "Error: Focus is not switched on for this server yet: nothing was focused, and every conversation reaches your inbox as before.
-Code: AGENT_FOCUS_DISABLED
+Code: FOCUS_FAILED
 Next action: raft inbox check
 ",
   "stdout": "",
@@ -1058,7 +1118,7 @@ Retryable: no
   "stdout": "Held — 1 unread message in #general. Your message has been saved as a draft (kept for 10 minutes).
 
   ├ Latest 1 ────────────────────────────
-  │ @scout 11:45  healthcheck is timing out
+  │ @scout 10-03 11:45Z  healthcheck is timing out
   └ ────────────────────────────────────────
 
 After reviewing the current state of this conversation, choose one path.
@@ -1102,8 +1162,8 @@ Retryable: no
   "stdout": "Held — 2 unread messages in #general. Your message has been saved as a draft (kept for 10 minutes).
 
   ├ Latest 2 ────────────────────────────
-  │ @scout 11:45  healthcheck is timing out
-  │ @richard 11:58  rolling back now
+  │ @scout 10-03 11:45Z  healthcheck is timing out
+  │ @richard 10-03 11:58Z  rolling back now
   └ ────────────────────────────────────────
 
 After reviewing the current state of this conversation, choose one path.
@@ -1234,7 +1294,6 @@ exports[`message send --discard-draft > raft message send --discard-draft --targ
       "exitCode": 1,
       "requests": [],
       "stderr": "Error: The saved draft no longer matches the expected idempotency key. Nothing was discarded: the current draft belongs to a different logical send.
-Code: SAVED_DRAFT_IDENTITY_CHANGED
 Retryable: no
 Draft saved: yes
 Next action: Review the current draft before deciding whether to send or discard it; do not treat it as the earlier logical send.
@@ -1538,6 +1597,10 @@ exports[`task claim > raft task claim --target #general --number 3 (freshness he
       "method": "POST",
       "path": "/internal/agent-api/tasks/claim",
     },
+    {
+      "method": "GET",
+      "path": "/internal/agent-api/context",
+    },
   ],
   "stderr": "Error: Held for unseen messages. Your task claim was not applied.
 Code: TASK_WRITE_HELD
@@ -1546,7 +1609,7 @@ Retryable: yes
   "stdout": "Held — 1 unread message in #general:#3. Your task claim was not applied.
 
   ├ Latest 1 ────────────────────────────
-  │ @scout 11:45  I'll take #3 actually
+  │ @scout 10-03 11:45Z  I'll take #3 actually
   └ ────────────────────────────────────────
 
 After reviewing the current state of this conversation, choose one path.
@@ -1590,6 +1653,7 @@ exports[`task create > raft task create --target #general --title Fix it --title
     {
       "body": {
         "channel": "#general",
+        "idempotencyKey": "<uuid>",
         "tasks": [
           {
             "title": "Fix it",
@@ -1622,6 +1686,7 @@ exports[`task create > raft task create --target #general --title Fix it 1`] = `
     {
       "body": {
         "channel": "#general",
+        "idempotencyKey": "<uuid>",
         "tasks": [
           {
             "title": "Fix it",

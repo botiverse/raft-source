@@ -10,6 +10,7 @@ import {
   type MachineToServerMessage,
 } from "@botiverse/raft-shared";
 import { AgentProcessManager } from "./agentProcessManager";
+import { runtimeProfilesOf } from "./testing/agentRuntimeProfileService";
 import { installDaemonFetchMockForTests } from "./daemonFetch";
 import { answerGatewayModelListRead } from "./testing/gatewayModelListProbe";
 import { BuiltInDriver } from "./drivers/pi";
@@ -343,7 +344,7 @@ test("idle restart snapshot produces a handoff marker carrying the cached launch
       processInstanceId: "pi-idle-v3",
     });
 
-    const report = manager.getAgentRuntimeProfileReport("agent-idle");
+    const report = runtimeProfilesOf(manager).report("agent-idle");
     assert.ok(report, "expected a runtime profile report from the idle snapshot");
     const ref = report!.facts.sessionRef;
     assert.ok(ref && typeof ref === "object", "expected a structured session ref");

@@ -141,6 +141,13 @@ test("buildAgentConfig: the start sends the config it builds, unchanged from bef
         limits: { maxBytes: MAX_AGENT_MIGRATION_TRANSPORT_BYTES, maxEntries: AGENT_MIGRATION_MAX_ARCHIVE_ENTRIES },
       },
       managedMcpFingerprint: await agentManagedMcpFingerprint(server.id, agent.id),
+      // Task conversations are the only task model; the Computer is always told so.
+      taskConversations: true,
+      // Retired flags always sent as true for older Computers.
+      subagentDelegation: true,
+      piSessionRotation: true,
+      wakeRecycleOar: true,
+      wakeRecycleTierGate: true,
     });
     assert.equal((start.config.runtimeConfig as { runtime?: string }).runtime, "claude");
   } finally {
@@ -327,6 +334,7 @@ const readyFrame = (agentId: string, revisions: Record<string, number> | undefin
   runtimes: ["claude"],
   runningAgents,
   daemonVersion: "1.0.99",
+  computerVersion: "1.0.99",
   ...(revisions ? { runningAgentConfigRevisions: revisions } : {}),
 }) as never;
 const configFrames = (sent: Array<Record<string, unknown>>) => sent.filter((frame) => frame.type === "agent:config") as unknown as ConfigFrame[];

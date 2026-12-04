@@ -284,21 +284,18 @@ test("agent-facing release notice: public Alpha 1.0.24 -> 1.0.25 carries the exa
   assert.doesNotMatch(allCopy, /stable promotion|production deployment/);
 });
 
-// Repository carrier tuple after Computer 1.25.8-rc.1 was cut
-// (2026-11-19, tag computer-v1.25.8-rc.1 on 0d428c74; 1.25.8 went stable on
-// the same commit 2026-11-20 and STABLE_FLOOR is 1.25.8): the next carrier is
-// 1.25.9, bumped right away so staging builds (`<version>-staging.*`, which
-// SemVer orders below the released version) can publish to alpha again, and so
-// that the fixes merged after the rc land as the next patch: Hands keeps one
-// build per version name, so a later commit cannot become 1.25.8-rc.2
-// (docs/operations/computer-release-sop.md, step 4). Every Raft product shares
-// one release number since 1.22.0 (tygg, #proj-deploy:#7). The CLI carries the
-// Computer number (xxchan), so all three are 1.25.9. The daemon is not released
-// on its own (docs/operations/computer-release-version.md). This does not
-// describe the CLI inside an already-published Computer artifact. Deliberate
-// package bumps must update this snapshot, so an unaccounted version change
-// goes red here.
-test("Computer 1.25.9 closes the Computer, CLI, and daemon carrier tuple", () => {
+// Repository carrier tuple for the next Computer release. Computer
+// 1.43.0-rc.1 was cut from staging 6dbef47c (2026-11-27,
+// #proj-raft-computer:#168), so staging moves to the next free Raft minor,
+// 1.44.0, and one version name never maps to two sources (an alpha
+// `1.43.0-staging.*` and the candidate) (docs/operations/computer-release-sop.md step 3).
+// Every Raft product shares one release number since 1.22.0 (tygg,
+// #proj-deploy:#7). The CLI carries the Computer number (xxchan), so all three
+// are 1.44.0. The daemon is not released on its own
+// (docs/operations/computer-release-version.md). This does not describe the CLI
+// inside an already-published Computer artifact. Deliberate package bumps must
+// update this snapshot, so an unaccounted version change goes red here.
+test("Computer 1.44.0 closes the Computer, CLI, and daemon carrier tuple", () => {
   assert.deepEqual(
     {
       computer: readPackageVersion("computer"),
@@ -306,11 +303,28 @@ test("Computer 1.25.9 closes the Computer, CLI, and daemon carrier tuple", () =>
       daemon: readPackageVersion("daemon"),
     },
     {
-      computer: "1.25.9",
-      cli: "1.25.9",
-      daemon: "1.25.9",
+      computer: "1.44.0",
+      cli: "1.44.0",
+      daemon: "1.44.0",
     },
   );
+});
+
+test("agent-facing release notes: 1.25.17 -> 1.25.18 registers the exec capability and its no-output contract", () => {
+  assert.deepEqual(getAgentDaemonReleaseNotesBetween("1.25.16", "1.25.17"), []);
+  const notes = getAgentDaemonReleaseNotesBetween("1.25.17", "1.25.18");
+  assert.deepEqual(notes.map((note) => note.version), ["1.25.18"]);
+  const entry = notes.flatMap((note) => note.entries).find((candidate) => candidate.capabilityId === "integration-exec");
+  assert.ok(entry);
+  assert.deepEqual(entry.commands, ["raft integration exec"]);
+  assert.match(entry.summary, /result: child_env/);
+  assert.match(entry.summary, /keeps them out of its own output, errors, logs and disk; they stay available to you and to the command/);
+  assert.doesNotMatch(`${entry.summary} ${entry.whyItMatters ?? ""}`, /prints none|never see|can't see|cannot see|invisible/);
+  assert.match(entry.summary, /one stderr line with the names and expiry only/);
+  assert.match(entry.whyItMatters ?? "", /don't run one that prints its environment \(`echo \$X`, `env`, `printenv`, `set -x`\)/);
+  assert.match(entry.summary, /`raft integration invoke` refuses such an action before sending anything/);
+  assert.match(entry.whyItMatters ?? "", /sh -c/);
+  assert.match(entry.whyItMatters ?? "", /runs nothing/);
 });
 
 test("agent-facing release notes: 1.0.1 -> 1.0.15 registers the exact App-management capability", () => {
@@ -337,6 +351,12 @@ test("agent-facing release notes: 1.0.1 -> 1.0.15 registers the exact App-manage
     "raft integration app delete",
     "raft integration app list",
     "raft integration app status",
+    // Added later with App release notes (#proj-apps:#111). This is the
+    // capability's one release-note entry, so its list grows; no new notice
+    // is sent for them (they are behind app_release_notes_v0).
+    "raft integration app release-notes add",
+    "raft integration app release-notes list",
+    "raft integration app release-notes withdraw",
   ]);
   assert.match(entry.summary, /register and manage source-owned Apps/);
   assert.match(entry.summary, /rotate-secret --client <key> --output <new-private-path>/);

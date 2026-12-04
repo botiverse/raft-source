@@ -101,14 +101,15 @@ function AgentMenuItems({ entry, agent, actions }: { entry: MemberEntry; agent: 
   const edit = useCallback(() => actions.requestEdit(agent), [actions, agent]);
   return (
     <>
+      {/* Direct Message alone, then managing the agent: Edit agent…, Start or Stop, Restart / reset (menu order v4). */}
       <MessageItem entry={entry} actions={actions} labelId="agent.detail.directMessage" />
+      {canEdit || hasControls ? <ContextMenuSeparator /> : null}
       {canEdit ? (
         <ContextMenuItem onClick={edit} data-testid="member-menu-edit">
           <Pencil />
           {formatMessage({ id: "members.page.editAgentMenu" })}
         </ContextMenuItem>
       ) : null}
-      {hasControls ? <ContextMenuSeparator /> : null}
       {controls.start || controls.stop ? (
         <ContextMenuItem onClick={startStop} data-testid="member-menu-start-stop">
           {controls.stop ? <Square /> : <Play />}

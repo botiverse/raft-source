@@ -9,7 +9,7 @@ import { skipJointRealPg, withJointRealPgDatabase } from "../test/jointRealPgDat
 // Runs in `test:joint-source-preview-real-pg` on a random database created from the admin URL.
 test.skipIf(skipJointRealPg)("joint source removal, person-scoped locks and HTTP/mention writers serialize on PostgreSQL", async () => {
   await withJointRealPgDatabase("joint_human_membership", async url => {
-    installRisingWaveReadReferences(); const app = await openTestApp(url, 0, { taskV2ConversationsFlagDefaultEnabled: true });
+    installRisingWaveReadReferences(); const app = await openTestApp(url, 0);
     const fixtures = { db: getDb(), seed: createSeed(getDb()) };
     try {
       await jointHumanMembershipConcurrency(fixtures);

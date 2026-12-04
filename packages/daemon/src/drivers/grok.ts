@@ -19,7 +19,7 @@ import {
   isRuntimeModelDetectionLookupReason,
 } from "@botiverse/raft-shared";
 import { buildCliTransportSystemPrompt, prepareCliTransport } from "./cliTransport";
-import { resolveGrokHomeFromEnv } from "./grokHome";
+import { isGrokNpmWindowsWrapper, readEnvCaseInsensitive, resolveGrokHomeFromEnv, resolveUnpackedGrokNpmExe, resolveWindowsGrokHomeFromEnv } from "./grokHome";
 import {
   parseGrokJsonRpcLine,
   GrokEventNormalizer,
@@ -145,9 +145,16 @@ function describeProbeFailure(error: unknown): string {
   return "probe failed";
 }
 
-function grokDirectLaunch(command: string, args: string[], deps: ProbeDeps): GrokLaunch {
+function grokDirectLaunch(command: string, args: string[], deps: ProbeDeps & { cwd?: string }): GrokLaunch {
   const platform = deps.platform ?? process.platform;
   if (platform !== "win32") return { command, args, shell: false };
+  const unpackedExe = resolveUnpackedGrokNpmExe(
+    command,
+    deps.env ?? ambientProcessEnv(),
+    deps.cwd ?? process.cwd(),
+    { existsSyncFn: deps.existsSyncFn, readFileSyncFn: deps.readFileSyncFn },
+  );
+  if (unpackedExe) return { command: unpackedExe, args, shell: false };
   return resolveWindowsDirectLaunch("grok", command, args, deps);
 }
 
@@ -161,6 +168,7 @@ function readGrokVersion(command: string, deps: ProbeDeps): string | null {
       env,
       timeout: 5000,
       shell: false,
+      windowsHide: true,
     });
     return (Buffer.isBuffer(output) ? output.toString("utf8") : String(output ?? "")).trim().split(/\r?\n/)[0] || null;
   } catch {
@@ -212,13 +220,20 @@ function isProbeAbort(error: unknown): boolean {
  * Windows, the environment read and the `node` lookup behind a shim) run as
  * bounded probe children instead of execFileSync.
  */
-export async function resolveGrokSpawnAsync(args: string[], deps: ProbeDeps = {}): Promise<GrokLaunch> {
+export async function resolveGrokSpawnAsync(args: string[], deps: ProbeDeps & { cwd?: string } = {}): Promise<GrokLaunch> {
   const { command, missReason } = await lookupCommandOnPathAsync("grok", deps);
   if (!command) {
     throw new RuntimeExecutableNotFoundError({ runtimeId: "grok", message: grokNotResolvedMessage(missReason), reason: missReason });
   }
   const platform = deps.platform ?? process.platform;
   if (platform !== "win32") return { command, args, shell: false };
+  const unpackedExe = resolveUnpackedGrokNpmExe(
+    command,
+    deps.env ?? ambientProcessEnv(),
+    deps.cwd ?? process.cwd(),
+    { existsSyncFn: deps.existsSyncFn, readFileSyncFn: deps.readFileSyncFn },
+  );
+  if (unpackedExe) return { command: unpackedExe, args, shell: false };
   return resolveWindowsDirectLaunchAsync("grok", command, args, deps);
 }
 
@@ -245,15 +260,24 @@ export interface GrokLaunchPlan {
   resumeSessionId?: string;
 }
 
-export async function prepareGrokLaunch(ctx: SpawnContext, deps: ProbeDeps = {}): Promise<GrokLaunchPlan> {
+export interface GrokLaunchEnvironment {
+  /** The complete launch environment (agent envVars + Raft CLI transport, NO_COLOR=1). */
+  env: NodeJS.ProcessEnv;
+  /** Absent for the runtime's default (`default` or none configured). */
+  model?: string;
+  /** The effort the agent chose, with or without a model. */
+  reasoningEffort?: string;
+  /** The native grok session (`session/load`) this launch resumes. */
+  resumeSessionId?: string;
+}
+
+export async function prepareGrokLaunchEnvironment(ctx: SpawnContext): Promise<GrokLaunchEnvironment> {
   const { spawnEnv } = await prepareCliTransport(ctx, { NO_COLOR: "1" });
   const launchFields = runtimeConfigToLaunchFields(hydrateRuntimeConfig(ctx.config));
   const model = launchFields.model === "default" ? null : nonEmptyString(launchFields.model);
   const reasoningEffort = nonEmptyString(launchFields.reasoningEffort);
   const resumeSessionId = nonEmptyString(ctx.config.sessionId);
-  const launch = await resolveGrokSpawnAsync([...GROK_AGENT_ARGS], { ...deps, env: deps.env ?? spawnEnv, signal: ctx.launchSignal });
   return {
-    command: launch.command,
     env: spawnEnv,
     ...(model ? { model } : {}),
     ...(reasoningEffort ? { reasoningEffort } : {}),
@@ -261,20 +285,59 @@ export async function prepareGrokLaunch(ctx: SpawnContext, deps: ProbeDeps = {})
   };
 }
 
-export function probeGrok(deps: ProbeDeps = {}): RuntimeProbeResult {
+export async function lookupGrokCommandOnPathAsync(
+  env: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
+  commandName: string = "grok",
+): Promise<string | null> {
+  const { command } = await lookupCommandOnPathAsync(commandName, { env, signal });
+  return command;
+}
+
+export async function prepareGrokLaunch(ctx: SpawnContext, deps: ProbeDeps = {}): Promise<GrokLaunchPlan> {
+  const base = await prepareGrokLaunchEnvironment(ctx);
+  const launch = await resolveGrokSpawnAsync([...GROK_AGENT_ARGS], { ...deps, env: deps.env ?? base.env, cwd: ctx.workingDirectory, signal: ctx.launchSignal });
+  return {
+    command: launch.command,
+    ...base,
+  };
+}
+
+export function probeGrok(deps: ProbeDeps & { cwd?: string } = {}): RuntimeProbeResult {
   const { command, missReason } = lookupCommandOnPath("grok", deps);
   if (!command) {
     return { available: false, unavailableReason: missReason, diagnostic: "No Grok Build CLI was found on PATH." };
   }
+  const platform = deps.platform ?? process.platform;
+  if (platform === "win32" && isGrokNpmWindowsWrapper(command, deps.readFileSyncFn)) {
+    const probeEnv = withWindowsUserEnvironment(deps.env ?? ambientProcessEnv(), deps);
+    const unpackedExe = resolveUnpackedGrokNpmExe(
+      command,
+      probeEnv,
+      deps.cwd ?? process.cwd(),
+      { existsSyncFn: deps.existsSyncFn, readFileSyncFn: deps.readFileSyncFn },
+    );
+    if (!unpackedExe) {
+      // Do not spawn the npm wrapper during inventory probes while grok.exe is missing:
+      // it would start a 176 MB unpack only to be killed at the probe timeout on every
+      // refresh, and legacy GrokDriver cannot run an unpacked-missing npm wrapper either.
+      return {
+        available: false,
+        unavailableReason: "probe_failed",
+        diagnostic: "Grok Build's npm wrapper is installed, but grok.exe has not been unpacked yet. Run `grok --version` once in a terminal on this Computer, then restart Raft Computer.",
+      };
+    }
+  }
   const execFileSyncFn = deps.execFileSyncFn ?? execFileSync;
   try {
-    const launch = grokDirectLaunch(command, [...GROK_AGENT_PROBE_ARGS], deps);
-    const env = withWindowsUserEnvironment(launch.env ?? deps.env ?? ambientProcessEnv(), deps);
+    const env = withWindowsUserEnvironment(deps.env ?? ambientProcessEnv(), deps);
+    const launch = grokDirectLaunch(command, [...GROK_AGENT_PROBE_ARGS], { ...deps, env });
     execFileSyncFn(launch.command, launch.args, {
       stdio: ["ignore", "pipe", "pipe"],
-      env,
+      env: launch.env ?? env,
       timeout: 5000,
       shell: false,
+      windowsHide: true,
     });
   } catch (error) {
     if (error instanceof RuntimeExecutableNotFoundError) {
@@ -287,13 +350,14 @@ export function probeGrok(deps: ProbeDeps = {}): RuntimeProbeResult {
       diagnostic: `Grok Build agent stdio probe failed: ${describeProbeFailure(error)}.`,
     };
   }
+  const versionEnv = withWindowsUserEnvironment(deps.env ?? ambientProcessEnv(), deps);
   return {
     available: true,
-    version: readGrokVersion(command, deps) ?? undefined,
+    version: readGrokVersion(command, { ...deps, env: versionEnv }) ?? undefined,
   };
 }
 
-export { resolveGrokHomeFromEnv };
+export { isGrokNpmWindowsWrapper, readEnvCaseInsensitive, resolveGrokHomeFromEnv, resolveUnpackedGrokNpmExe, resolveWindowsGrokHomeFromEnv };
 
 function initializeParams(): Record<string, unknown> {
   return {
@@ -547,7 +611,7 @@ export class GrokDriver implements RuntimeDriver {
     // task #1277: the PATH lookup (and on Windows the environment read and the
     // node-behind-shim lookup) run as bounded probe children under this start
     // attempt's signal; a cancelled lookup is rethrown, never a verdict.
-    const launch = await resolveGrokSpawnAsync([...GROK_AGENT_ARGS], { env: spawnEnv, signal: ctx.launchSignal });
+    const launch = await resolveGrokSpawnAsync([...GROK_AGENT_ARGS], { env: spawnEnv, cwd: ctx.workingDirectory, signal: ctx.launchSignal });
     // task #365: after the last await, right before the child exists.
     ctx.assertLaunchCurrent?.();
     // A start stopped while the lookup ran must not create a child.
@@ -898,6 +962,7 @@ export async function detectGrokModelsFromAcp(
       // task #1277: its own process group, so a cancel can end the whole ACP
       // tree (grok may start helpers), not only the direct child.
       detached: process.platform !== "win32",
+      windowsHide: true,
     });
     let settled = false;
     let buffer = "";

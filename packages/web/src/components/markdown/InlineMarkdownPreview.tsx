@@ -4,6 +4,7 @@ import type { Components, Options } from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 import remarkCjkFriendly from "remark-cjk-friendly";
+import { extractQuoteReplyPreviewText } from "@botiverse/raft-shared";
 import { InlineCode } from "@botiverse/raft-ui";
 import { remarkAutolinkBareUrls } from "../../utils/markdownAutolink";
 import { messageCardFallbackText } from "../../utils/messageCardFallbackText";
@@ -61,8 +62,9 @@ interface InlineMarkdownPreviewProps {
 }
 
 function InlineMarkdownPreviewImpl({ markdown: source, linkClassName }: InlineMarkdownPreviewProps) {
-  // A card message's preview reads its acting buttons as their labels (RFC 086; messageCardFallbackText.ts).
-  const markdown = messageCardFallbackText(source);
+  // A card message's preview reads its acting buttons as their labels (RFC 086; messageCardFallbackText.ts),
+  // and a Quote Reply's preview leads with the reply text rather than raw `> msg=<id>` refs.
+  const markdown = extractQuoteReplyPreviewText(messageCardFallbackText(source));
   // The same <span> the parser renders the paragraph as (INLINE_COMPONENTS.p).
   if (isPlainPreviewText(markdown)) return <span>{markdown}</span>;
   return <ParsedMarkdownPreview markdown={markdown} linkClassName={linkClassName} />;

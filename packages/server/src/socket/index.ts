@@ -1,6 +1,7 @@
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
 import { errorClassOf, recordTraceEvent, safeAddTraceEvent } from "../tracing/semanticTrace";
 import type http from "node:http";
+import type { CorsOptions } from "cors";
 import {
   AGENT_ACTIVITY_SUBSCRIBE_EVENT,
   AGENT_ACTIVITY_SUBSCRIBE_MAX_IDS,
@@ -311,13 +312,9 @@ export function refuseSocketHandshakeWhileDraining(
   res.end(JSON.stringify({ code: "server_draining", message: "This server is restarting; reconnect" }));
 }
 
-export function setupSocket(server: http.Server, corsOrigin: string | string[]) {
-  const io = new Server(server, {
-    cors: {
-      origin: corsOrigin,
-      credentials: true,
-    },
-  });
+/** `cors`: the API's (webCorsOptions), so a polling preflight is answered as any API path's. */
+export function setupSocket(server: http.Server, cors: CorsOptions) {
+  const io = new Server(server, { cors });
   io.engine.use(refuseSocketHandshakeWhileDraining);
 
   // Use Redis adapter for multi-replica broadcast when Redis is available

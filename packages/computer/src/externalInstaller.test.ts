@@ -88,7 +88,9 @@ test("service upgrade mutation returns a channel selector without inventing a ta
     mkdirSync(join(home, "computer"), { recursive: true });
     writeFileSync(join(home, "computer", "channel"), "alpha");
     let exercised = false;
-    await runService({ stopAfterMutationsReady: true, onMutationsReady: async (mutations) => {
+    // The launch is mocked to pid 4321, which may be a live process on the runner: without this the
+    // second upgrade finds the first one's installer claim "alive" and answers already-running.
+    await runService({ stopAfterMutationsReady: true, installerPidAliveFn: () => false, onMutationsReady: async (mutations) => {
       const remote = { scope: "remote" as const, requestId: "channel-request", originServerId: "test-server", trigger: "web" as const };
       assert.deepEqual(await mutations.upgradeStart!(remote), { status: "started", upgradeId: remote.requestId, channel: "alpha" });
       assert.deepEqual(launch.mock.calls.at(-1)?.slice(0, 3), [home, ["upgrade", "--channel", "alpha"], remote.requestId]);
@@ -240,6 +242,62 @@ test("remote upgrade v2: the launching runner relays an installer that gave up w
       "no receipt by the deadline → nothing, the server's deadline settles it",
     );
     assert.deepEqual(polls, [4_000, 4_000, 4_000]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("remote upgrade v2: an unresolved receipt is relayed and the watch goes on to the final one (rolled back by the recovery worker)", async () => {
+  const home = mkdtempSync(join(tmpdir(), "ru2-unresolved-"));
+  try {
+    const path = receiptPath(home, "req-u");
+    const unresolved = { protocol: "raft-computer-installer/v3", id: "req-u", operation: "upgrade", outcome: "unresolved", exitCode: 3, code: "recovery_unresolved", targetVersion: "1.25.10", reason: "HOST_EFFECT_UNRESOLVED: stop" };
+    const rolledBack = { protocol: "raft-computer-installer/v3", id: "req-u", operation: "upgrade", outcome: "rolled-back", exitCode: 1, targetVersion: "1.25.10", reason: "Raft Computer 1.25.10 didn't start correctly." };
+    let clock = 0;
+    const polls: number[] = [];
+    const relayed: Array<{ outcome: string; reason: string | null }> = [];
+    writeFileSync(path, JSON.stringify(unresolved));
+    const sleep = async (ms: number) => {
+      polls.push(ms);
+      clock += ms;
+      // The supervisor's recovery worker rewrites the receipt three polls later.
+      if (polls.length === 3) writeFileSync(path, JSON.stringify(rolledBack));
+    };
+    const final = await waitForRemoteUpgradeFailureReceipt(home, "req-u", {
+      pollMs: 5_000, sleep, now: () => clock,
+      onUnresolved: (receipt) => { relayed.push({ outcome: receipt.outcome, reason: receipt.reason ?? null }); },
+    });
+    assert.deepEqual([...relayed], [{ outcome: "unresolved", reason: "HOST_EFFECT_UNRESOLVED: stop" }], "the unresolved receipt is relayed once, not on every poll");
+    assert.deepEqual(final, { targetVersion: "1.25.10", outcome: "rolled_back", reason: "Raft Computer 1.25.10 didn't start correctly." });
+    assert.deepEqual(polls, [5_000, 5_000, 5_000], "the watch ends with the final receipt");
+
+    // A promotion after the unresolved one: nothing more for this runner to report.
+    writeFileSync(path, JSON.stringify(unresolved));
+    clock = 0;
+    polls.length = 0;
+    relayed.length = 0;
+    const promote = async (ms: number) => {
+      polls.push(ms);
+      clock += ms;
+      writeFileSync(path, JSON.stringify({ ...unresolved, outcome: "promoted", exitCode: 0, code: undefined, reason: undefined }));
+    };
+    assert.equal(await waitForRemoteUpgradeFailureReceipt(home, "req-u", { sleep: promote, now: () => clock, onUnresolved: (receipt) => { relayed.push({ outcome: receipt.outcome, reason: receipt.reason ?? null }); } }), null);
+    assert.equal(relayed.length, 1);
+    assert.equal(polls.length, 1);
+
+    // Only the unresolved one by the deadline: relayed once, then the wait ends as before.
+    writeFileSync(path, JSON.stringify(unresolved));
+    clock = 0;
+    polls.length = 0;
+    relayed.length = 0;
+    const quiet = async (ms: number) => { polls.push(ms); clock += ms; };
+    assert.equal(await waitForRemoteUpgradeFailureReceipt(home, "req-u", { timeoutMs: 10_000, pollMs: 4_000, sleep: quiet, now: () => clock, onUnresolved: (receipt) => { relayed.push({ outcome: receipt.outcome, reason: receipt.reason ?? null }); } }), null);
+    assert.equal(relayed.length, 1);
+    assert.deepEqual(polls, [4_000, 4_000, 4_000]);
+
+    // Without onUnresolved (other callers) the unresolved receipt still ends the wait.
+    const plain = await waitForRemoteUpgradeFailureReceipt(home, "req-u", { sleep: quiet, now: () => clock });
+    assert.equal(plain?.outcome, "unresolved");
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

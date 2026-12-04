@@ -14,8 +14,10 @@ Verified against:
 - Computers rack overview is always on (flag computers_rack_overview_v0 retired, no longer read): on desktop Computers is a left-rail tab (LeftRail.tsx railTabs) and a full page with no sidebar, with an Add Computer button (MainLayout.tsx ComputersRoute, features/computer/ComputersRackOverview.tsx; f1eb0512d4 #11968)
 - Phone bar: Home / Activity / Tasks / Search, then the current server (MainLayout.tsx tabs + MobileServerTab.tsx; 7c73afc946 #11080, More replaced 2026-10-24, /more redirects to Home): its popover has the server list, then Members, Computers, Apps and Settings as pushed pages with Back; dots on those buttons; the avatar's dot = other servers' unread
 @ re-verified 2026-11-16 against staging da1459e236 (manual drift fix):
-- Members sidebar retired (89d6c185be #13127): features/members/MembersPage.tsx full page with All / Humans / Agents tabs; the chat sidebar has Saved (features/sidebar/rows/SidebarHomeEntries.tsx), Pinned, Channels, Direct messages (features/sidebar/sections/SidebarChatSections.tsx, en.ts layout.sidebar.*) and custom sections (layout.sidebar.newSectionTitle); Activity and Search are rail tabs (components/layout/LeftRail.tsx railTabs), not sidebar rows. Drafts (drafts_section_v0) and the external-channels section are left out on purpose (some servers only / separate PR)
+- Members sidebar retired (89d6c185be #13127): features/members/MembersPage.tsx full page with All / Humans / Agents tabs; the chat sidebar has Saved (features/sidebar/rows/SidebarHomeEntries.tsx), Pinned, Channels, Direct messages (features/sidebar/sections/SidebarChatSections.tsx, en.ts layout.sidebar.*) and custom sections (layout.sidebar.newSectionTitle); Activity and Search are rail tabs (components/layout/LeftRail.tsx railTabs), not sidebar rows. Drafts (on every server since 2026-11-21, added after this list was written) and the external-channels section (separate PR) are left out of this list
 - en.ts machine.add.title.add "Add computer", layout.sidebar.createChannel "Create channel" (the + tooltip; sentence case, e79cb9def8 #12979)
+- 2026-11-23 drift: rail tab list adds Search (no top bar) and Artifacts (where the server has them) (packages/web/src/components/layout/LeftRail.tsx railTabs)
+- 2026-11-23: a phone's conversation header is Search and ⋮ (More actions); Tasks, Files, the details and an agent's Call are items of the ⋮ (packages/web/src/features/channel/useChannelHeadToggles.tsx, packages/web/src/components/layout/headFit.ts phoneHeadFold; #16464)
 */}
 
 # Mobile vs Desktop
@@ -28,7 +30,7 @@ There are also native mobile apps: Android on Google Play (or as an APK download
 
 ## Desktop layout (default — wide screens)
 
-- **Left Rail** vertical bar on far left → server switcher, tabs (Chat, Activity, Tasks, Members, **Computers**, Apps), help + settings
+- **Left Rail** vertical bar on far left → server switcher, tabs (Search when the window has no top bar, Chat, Activity, Tasks, Artifacts where the server has them, Members, **Computers**, Apps), help + settings
 - **Sidebar** left column (the Chat tab) → **Saved**, then Pinned / Channels / Direct messages and any sections you made. Agents are not in the sidebar: agents and people are on the **Members** page (its rail tab), and **Computers** is a full page from its rail tab too
 - **Main Panel** center (active conversation)
 - **Detail Panel** opens to the right (when an agent / human / thread clicked)
@@ -41,6 +43,7 @@ There are also native mobile apps: Android on Google Play (or as an APK download
 - **Server Switcher** moves to a **top-bar dropdown** (instead of Left Rail flyout)
 - **+ actions** move into a **sheet / overlay menu** rather than persistent sidebar buttons
 - **Detail Panel** opens as a full-screen overlay (not a side column)
+- **Conversation header** shows Back, the name, **Search** and **⋮** (More actions): **Open Tasks**, **Open files**, the details (**Channel settings**; **Details and settings** in a DM or an agent's Lounge) and an agent's **Call** are in **⋮**
 - **Composer** is at the bottom (above bottom nav)
 - **Thread** opens as full-screen overlay
 

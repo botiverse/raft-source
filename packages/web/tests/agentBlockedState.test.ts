@@ -58,8 +58,8 @@ test("a revoked Computer's agent reads Computer access revoked, over its activit
   assert.equal(state.blocked, "computer_access_revoked");
   assert.equal(state.activity, "error", "someone has to act: the warning chip");
   assert.equal(state.isOnline, false);
-  assert.equal(state.activityText, "Computer access revoked: move the agent to another computer (re-attaching adds a new one)");
-  const expected = { en: "Computer access revoked: move the agent to another computer (re-attaching adds a new one)", "zh-cn": "Computer 访问权限已撤销：请把 Agent 移到另一台 Computer（重新加入会新增一台 Computer）" } as const;
+  assert.equal(state.activityText, "Computer access revoked: reattach the computer or move the agent");
+  const expected = { en: "Computer access revoked: reattach the computer or move the agent", "zh-cn": "Computer 访问权限已撤销：请重新加入这台 Computer，或把 Agent 迁走" } as const;
   for (const locale of ["en", "zh-cn"] as const) {
     const intl = createIntl({ locale, defaultLocale: "en", messages: mergedMessages(locale) });
     assert.equal(formatAgentDisplayStateText(intl, state), expected[locale]);

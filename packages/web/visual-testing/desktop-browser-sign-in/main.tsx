@@ -10,9 +10,8 @@ import type { Server } from "../../src/store/serverStore";
 import { VisualTestingRoot } from "../VisualTestingRoot";
 import "../../src/index.css";
 
-// Raft Desktop's "Sign in with Raft" sheet (desktop_browser_raft_sign_in_v0)
-// drawn with the real component and no server, for local screenshots
-// (desktop-browser-sign-in.shot.mjs):
+// Raft Desktop's "Sign in with Raft" sheet drawn with the real component and
+// no server, for local screenshots (desktop-browser-sign-in.shot.mjs):
 // ?mode=light|dark&servers=1|2|8&layout=server|install|account&logo=0|1. The
 // App's lookup is answered here; `servers` is how many Servers it is on
 // (1: the Server is a line; 2: the picker; 8: a long list of scopes too, so

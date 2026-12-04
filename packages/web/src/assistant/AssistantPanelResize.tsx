@@ -32,7 +32,7 @@ const EDGE_CLASS: Record<Edge, string> = {
   corner: "left-0 top-0 size-3 cursor-nwse-resize before:left-0 before:top-0 before:size-1.5 before:rounded-[1px]",
 };
 
-const LINE_CLASS = "before:pointer-events-none before:absolute before:bg-transparent before:transition-colors before:content-[''] hover:before:bg-foreground-muted data-[dragging=true]:before:bg-foreground-muted focus-visible:keyboard:before:bg-foreground";
+const LINE_CLASS = "before:pointer-events-none before:absolute before:bg-transparent before:content-[''] hover:before:bg-foreground-muted data-[dragging=true]:before:bg-foreground-muted focus-visible:keyboard:before:bg-foreground";
 
 export function AssistantPanelResize({ size }: { size: PanelSize }) {
   const { formatMessage } = useIntl();

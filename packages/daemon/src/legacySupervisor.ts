@@ -26,6 +26,7 @@ function execFileText(file: string, args: string[]): string | undefined {
       timeout: 1_000,
       maxBuffer: 256 * 1024,
       stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
     });
   } catch {
     return undefined;

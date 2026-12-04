@@ -39,6 +39,10 @@
       "types": "./src/agentOps/raftHome.ts",
       "default": "./src/agentOps/raftHome.ts"
     },
+    "./src/railBrowserOwner": {
+      "types": "./src/railBrowserOwner.ts",
+      "default": "./src/railBrowserOwner.ts"
+    },
     "./src/desktopRoutes": {
       "types": "./src/desktopRoutes.ts",
       "default": "./src/desktopRoutes.ts"
@@ -46,6 +50,22 @@
     "./src/desktopNotifications": {
       "types": "./src/desktopNotifications.ts",
       "default": "./src/desktopNotifications.ts"
+    },
+    "./src/notifications": {
+      "types": "./src/notifications.ts",
+      "default": "./src/notifications.ts"
+    },
+    "./src/computerCliContract": {
+      "types": "./src/computerCliContract.ts",
+      "default": "./src/computerCliContract.ts"
+    },
+    "./src/productEvents": {
+      "types": "./src/productEvents.ts",
+      "default": "./src/productEvents.ts"
+    },
+    "./src/serverSlugValidation": {
+      "types": "./src/serverSlugValidation.ts",
+      "default": "./src/serverSlugValidation.ts"
     },
     "./src/feedbackSubmit": {
       "types": "./src/feedbackSubmit.ts",
@@ -111,6 +131,18 @@
       "types": "./src/agentCliSurface.ts",
       "default": "./src/agentCliSurface.ts"
     },
+    "./src/manualRecoverySnapshot": {
+      "types": "./src/manualRecoverySnapshot.ts",
+      "default": "./src/manualRecoverySnapshot.ts"
+    },
+    "./src/refusal": {
+      "types": "./src/refusal.ts",
+      "default": "./src/refusal.ts"
+    },
+    "./src/refusalCodes": {
+      "types": "./src/refusalCodes.ts",
+      "default": "./src/refusalCodes.ts"
+    },
     "./src/agentMessageText": {
       "types": "./src/agentMessageText.ts",
       "default": "./src/agentMessageText.ts"
@@ -143,6 +175,14 @@
       "types": "./src/agentText/continuations.ts",
       "default": "./src/agentText/continuations.ts"
     },
+    "./src/agentText/workers": {
+      "types": "./src/agentText/workers.ts",
+      "default": "./src/agentText/workers.ts"
+    },
+    "./src/agentText/workerCli": {
+      "types": "./src/agentText/workerCli.ts",
+      "default": "./src/agentText/workerCli.ts"
+    },
     "./src/continuations/index": {
       "types": "./src/continuations/index.ts",
       "default": "./src/continuations/index.ts"
@@ -174,6 +214,10 @@
     "./src/bareLinkEnd": {
       "types": "./src/bareLinkEnd.ts",
       "default": "./src/bareLinkEnd.ts"
+    },
+    "./src/markdownCjkEmphasisCases": {
+      "types": "./src/markdownCjkEmphasisCases.ts",
+      "default": "./src/markdownCjkEmphasisCases.ts"
     },
     "./src/artifactCheckContract": {
       "types": "./src/artifactCheckContract.ts",
@@ -210,6 +254,14 @@
     "./src/tracing/eventRows": {
       "types": "./src/tracing/eventRows.ts",
       "default": "./src/tracing/eventRows.ts"
+    },
+    "./src/tracing/desktopUpdateTrace": {
+      "types": "./src/tracing/desktopUpdateTrace.ts",
+      "default": "./src/tracing/desktopUpdateTrace.ts"
+    },
+    "./src/tracing/desktopWindowRecoveryTrace": {
+      "types": "./src/tracing/desktopWindowRecoveryTrace.ts",
+      "default": "./src/tracing/desktopWindowRecoveryTrace.ts"
     },
     "./src/clock": {
       "types": "./src/clock.ts",
@@ -274,6 +326,10 @@
       "types": "./announcement-version-rules.ts",
       "default": "./announcement-version-rules.ts"
     },
+    "./src/appAgentEventFields": {
+      "types": "./src/appAgentEventFields.ts",
+      "default": "./src/appAgentEventFields.ts"
+    },
     "./src/appLinkPreview": {
       "types": "./src/appLinkPreview.ts",
       "default": "./src/appLinkPreview.ts"
@@ -285,6 +341,14 @@
     "./src/sealedInputsVectors.testkit": {
       "types": "./src/sealedInputsVectors.testkit.ts",
       "default": "./src/sealedInputsVectors.testkit.ts"
+    },
+    "./src/actionCardSpec": {
+      "types": "./src/actionCardSpec.ts",
+      "default": "./src/actionCardSpec.ts"
+    },
+    "./src/runtimeConfigEngine": {
+      "types": "./src/runtimeConfigEngine.ts",
+      "default": "./src/runtimeConfigEngine.ts"
     }
   },
   "scripts": {
@@ -296,9 +360,14 @@
     "test:attachment-upload-contract": "vitest run src/attachmentUploadContract.test.ts",
     "test:read-state-contract": "vitest run src/readStateContract.test.ts",
     "check:openapi": "pnpm check:openapi-fresh && pnpm check:openapi-deterministic && pnpm lint:openapi && pnpm check:openapi-consumer && pnpm test:attachment-upload-contract && pnpm test:read-state-contract",
+    "generate:confusables": "node --import @oxc-node/core/register scripts/generate-confusables.ts",
     "generate:runtime-provider-display-names": "node --import @oxc-node/core/register scripts/generate-runtime-provider-display-names.ts",
     "check:runtime-provider-display-names-fresh": "pnpm generate:runtime-provider-display-names && git diff --exit-code src/generated/runtimeProviderDisplayNames.ts",
+    "generate:runtime-support-matrix": "node --import @oxc-node/core/register scripts/generate-runtime-support-matrix.ts",
+    "check:runtime-support-matrix-fresh": "pnpm generate:runtime-support-matrix && git diff --exit-code ../../manual/agent-knowledge/runtime-support-matrix.md ../../docs/runtime/support-matrix-internal.md",
     "generate:sealed-inputs-vectors": "node --import @oxc-node/core/register scripts/generate-sealed-inputs-vectors.ts",
+    "generate:raft-frame-vectors": "node --import @oxc-node/core/register scripts/generate-raft-frame-vectors.ts",
+    "generate:manual-recovery-snapshot": "node --import @oxc-node/core/register scripts/generate-manual-recovery-snapshot.ts",
     "generate:agent-api-routes": "node --import @oxc-node/core/register scripts/generate-agent-api-routes.ts",
     "check:agent-api-routes-fresh": "pnpm generate:agent-api-routes && git diff --exit-code src/generated/agentApiRoutes.ts",
     "generate:agent-api-description": "node --import @oxc-node/core/register scripts/generate-agent-api-description.ts",
@@ -321,7 +390,7 @@
     "zod": "^4.6.6"
   },
   "devDependencies": {
-    "@oxc-node/core": "^0.1.6",
+    "@oxc-node/core": "^1.0.3",
     "@redocly/cli": "2.40.0",
     "@types/mdast": "^4.0.4",
     "@types/node": "^25.5.0",

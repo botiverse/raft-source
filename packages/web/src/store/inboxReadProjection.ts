@@ -2,12 +2,16 @@
 import type { InboxItem } from "./inboxStore";
 import { compareActivitySeq } from "./activitySeq";
 import { projectionCoversActivity, projectionProvesLowering } from "./readStateSync";
+import { inFlightReadKeepsRead } from "./inboxInFlightReadHold";
+import { inboxItemChannelId } from "./inboxItem";
 import type { ReadStateProjection } from "./readStateSync";
 
 // Stryker disable all: pure Activity-row projection glue is covered by read-state behavior tests; surviving mutants here are identity/no-op variants or mention_action type narrowing.
 export function projectInboxItem(item: InboxItem, projection: ReadStateProjection, loadedSeqOf?: (messageId: string) => number | null): InboxItem {
   // #triage:#244: a row with a message the loaded messages lack (never received here) keeps its count.
   if (item.kind === "mention_action" || item.kind === "object" || !projectionCoversActivity(projection, item.readStateLatestActivitySeq)) return item;
+  // #triage:#682: this person's read of it is in flight; the ledger has not got its answer yet.
+  if (inFlightReadKeepsRead(inboxItemChannelId(item), item, projection)) return item;
   // #triage:#244 (AndyLok's 1,215 projection lowerings, served 53 kept at 1):
   // a count BELOW the row's is only taken when the read covers the row's
   // newest known activity, or the complete loaded window (no gap, reaches the

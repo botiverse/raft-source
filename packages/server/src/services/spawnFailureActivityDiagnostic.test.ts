@@ -95,3 +95,11 @@ test("message: a daemon's start error text is scrubbed and capped at 300 again; 
   }
   assert.deepEqual(normalizeSpawnFailureActivityDiagnostic({ reason: "runtime_spawn_failed", message: "x" }, { source: "server" }), { reason: "runtime_spawn_failed" });
 });
+
+test("#116: runtime_install_pending passes through as a bare reason (the wake breaker does not count it)", () => {
+  assert.deepEqual(normalizeSpawnFailureActivityDiagnostic({ reason: "runtime_install_pending", model: "gpt-x" }), { reason: "runtime_install_pending" });
+});
+
+test("#118: runtime_signed_out passes through as a bare reason (the wake breaker does not count it)", () => {
+  assert.deepEqual(normalizeSpawnFailureActivityDiagnostic({ reason: "runtime_signed_out", model: "gpt-x" }), { reason: "runtime_signed_out" });
+});

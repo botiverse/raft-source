@@ -6,16 +6,14 @@ import { getDb } from "../db/index";
 import { channels, integrationAuditEvents, jointChannelServers } from "../db/schema";
 import { addMember } from "../services/serverService";
 import { resolveJointHumanMembershipScopes } from "../services/jointHumanMembershipAccess";
-import { enableExternalChannelsFlag } from "../test/externalInviteFixture";
-import { createServer, headers, seedUser } from "./channels.api.fixtures";
+import { createServer, headers, seedUser, fetchWithRetiredJointEntry } from "./channels.api.fixtures";
 
 /**
  * Disconnect under computed joint membership: the host-only management rules must not take Disconnect away. Each other
  * connected server's owner/admin may disconnect their own server (the web
  * shows it from channelCapabilities.deleteChannels); a plain member may not.
- * With external_channels_v1 on for the host, the host can't disconnect itself
- * (host_cannot_disconnect): its owner/admins may only remove the other
- * servers. With it off, the host's owner/admin may, as before.
+ * The host can't disconnect itself (host_cannot_disconnect): its
+ * owner/admins may only remove the other servers.
  *
  * Audit (#wg-rbac:#62): the joint invite's accept writes one
  * `channel.server_connected` on the host; a server disconnecting itself writes
@@ -41,7 +39,7 @@ async function seedComputedJoint(baseUrl: string) {
     peerMember: await tokenForHuman(peerMember.email),
   };
 
-  const created = await fetch(`${baseUrl}/api/channels`, {
+  const created = await fetchWithRetiredJointEntry(`${baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(token.hostOwner, hostServer.id),
     body: JSON.stringify({ name: "jdc-room", visibility: "joint", targetServerSlug: peerServer.slug, invitedPeople: [`@${peerOwner.name}`] }),
@@ -82,7 +80,7 @@ async function seedComputedJoint(baseUrl: string) {
 }
 
 async function capabilities(baseUrl: string, token: string, serverId: string, channelId: string) {
-  const response = await fetch(`${baseUrl}/api/channels`, { headers: headers(token, serverId) });
+  const response = await fetchWithRetiredJointEntry(`${baseUrl}/api/channels`, { headers: headers(token, serverId) });
   const raw = await response.text();
   assert.equal(response.status, 200, raw);
   const row = (JSON.parse(raw) as Array<Record<string, any>>).find((channel) => channel.id === channelId);
@@ -98,7 +96,7 @@ test("with computed membership each other server's owner/admin may disconnect th
   assert.equal(peerOwner.editChannelMetadata, false, "renaming stays with the host");
   assert.equal(peerOwner.archiveChannels, false, "archiving stays with the host");
   const hostOwner = await capabilities(app.baseUrl, f.token.hostOwner, f.hostServer.id, f.hostProjection.id);
-  assert.equal(hostOwner.deleteChannels, true, "external channels off: the host's owner sees Disconnect");
+  assert.equal(hostOwner.deleteChannels, false, "the host can't disconnect its own copy");
   const peerMember = await capabilities(app.baseUrl, f.token.peerMember, f.peerServer.id, f.peerProjection.id);
   assert.equal(peerMember.deleteChannels, false, "a member doesn't");
 
@@ -151,7 +149,6 @@ async function projectionState(serverId: string, channelId: string) {
 
 test("external channels on for the host: its owner can't disconnect the host's copy; nothing changes and the partner still can", async ({ app }) => {
   const f = await seedComputedJoint(app.baseUrl);
-  await enableExternalChannelsFlag(f.hostServer.id);
   const hostOwner = await capabilities(app.baseUrl, f.token.hostOwner, f.hostServer.id, f.hostProjection.id);
   assert.equal(hostOwner.deleteChannels, false, "the host's owner doesn't see Disconnect");
   assert.equal(hostOwner.editChannelMetadata, true, "the host's owner still manages it");
@@ -177,16 +174,6 @@ test("external channels on for the host: its owner can't disconnect the host's c
   assert.equal((await projectionState(f.hostServer.id, f.hostProjection.id)).status, "active");
 });
 
-test("external channels off: the host's owner can still disconnect the host's copy", async ({ app }) => {
-  const f = await seedComputedJoint(app.baseUrl);
-  const disconnected = await fetch(`${app.baseUrl}/api/channels/${f.hostProjection.id}/disconnect`, {
-    method: "POST", headers: headers(f.token.hostOwner, f.hostServer.id),
-  });
-  assert.equal(disconnected.status, 200, await disconnected.text());
-  assert.deepEqual(await projectionState(f.hostServer.id, f.hostProjection.id), { status: "disconnected", role: "host", deleted: true });
-  assert.deepEqual(await auditRows("channel.server_disconnected"), [], "the host leaving its own channel is not a participant's disconnect: no event");
-});
-
 test("a channel the caller can't open answers disconnect, joint invite resend and joint invites like a missing id, admins included", async ({ app }) => {
   const f = await seedComputedJoint(app.baseUrl);
   const missingId = "00000000-0000-4000-8000-000000000000";
@@ -200,7 +187,7 @@ test("a channel the caller can't open answers disconnect, joint invite resend an
   };
 
   // A private, non-joint channel on the partner server that its plain member is not in.
-  const created = await fetch(`${app.baseUrl}/api/channels`, {
+  const created = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(f.token.peerOwner, f.peerServer.id),
     body: JSON.stringify({ name: "jdc-private", visibility: "private" }),

@@ -1070,7 +1070,7 @@
       "durationMs": 101
     },
     {
-      "file": "src/services/messageRealtimeEvents.test.ts",
+      "file": "src/services/messageRealtimeEvents.contract.test.ts",
       "durationMs": 89
     },
     {
@@ -1090,7 +1090,7 @@
       "durationMs": 48
     },
     {
-      "file": "src/services/ordinaryMessageExternalProjection.test.ts",
+      "file": "src/services/ordinaryMessageExternalProjection.contract.test.ts",
       "durationMs": 47
     },
     {

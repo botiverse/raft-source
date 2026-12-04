@@ -111,8 +111,9 @@ import {
 } from "./embed";
 import { markdownFontFiles } from "./markdownFonts";
 export { EMBEDDABLE_TTL_SECONDS, NOT_EMBEDDABLE_TTL_SECONDS } from "./embed";
-import { pdfViewerFiles, pdfViewerPage, pdfViewerPath } from "./pdfViewer";
+import { pdfViewerPage, pdfViewerPath } from "./pdfViewer";
 import { r2Get, R2ReadError, type R2ReadSettings } from "./r2Read";
+import { STATIC_ASSET_PREFIX, serveStaticContentAsset, withStaticAssetCsp } from "./staticAssets";
 
 export type RaftContentEnv = {
   /** Porthole's ticket table, and nothing else (migrations/). */
@@ -705,18 +706,18 @@ export async function embeddableOf(env: RaftContentEnv, artifact: string): Promi
  * What a version is on its origin: its files, each read from R2 by its key
  * (P081), under Artifacts' prefix. A Markdown entry is rendered to a page beside it (`notes.md` opens
  * as `notes.md.html`, so its relative images are its own version's), only
- * when that page is read, with Raft's fonts beside it (`_raft-fonts/…`,
- * markdownFonts.ts). A PDF opens in a viewer page beside it
- * (`report.pdf` as `report.pdf.html`), which draws it with the viewer's own
- * files (pdfViewer.ts). Those made pages, the fonts and the viewer's files win
- * over a version's own at their paths. A file Raft doesn't list (an `s3` one) is a 404.
+ * when that page is read, loading Raft's fonts from `/_raft/static/fonts/…`
+ * (`staticAssets.ts`). A PDF opens in a viewer page beside it
+ * (`report.pdf` as `report.pdf.html`), which draws it with `/_raft/static/pdfjs@…/`
+ * (`pdfViewer.ts`). Those made entry pages win over a version's own at their
+ * paths. A file Raft doesn't list (an `s3` one) is a 404.
  *
  * Every other Markdown file and PDF of the version gets its page the same way (#proj-workspace:#272:
  * a file the reader opens from the app's Files, in a frame that opens at that page; shared
  * `artifactFramedPagePath` names it, for the server that signs the frame and for this), made only
- * when it is read. Those fill empty paths only: where the version has a file of its own (at the
- * page's path, at a font's or a viewer file's), that file stays, so nothing a version served before
- * changes; a version with no such file gets nothing new.
+ * when it is read. Those fill empty paths only: where the version has a file of its own at the
+ * page's path, that file stays, so nothing a version served before changes; a version with no such
+ * file gets nothing new.
  */
 export function storedFilesOf(env: RaftContentEnv, manifest: RaftManifest): StoredFiles | null {
   const source = manifest.files.get(manifest.entry);
@@ -742,29 +743,18 @@ export function storedFilesOf(env: RaftContentEnv, manifest: RaftManifest): Stor
       return object ? utf8(renderMarkdownToHtml(await object.text(), title, path)) : null;
     });
   };
-  /** Raft's own files beside the made pages (the fonts, pdf.js): over a version's own at their paths (`win`), or only where it has none. */
-  const support = (assets: ReadonlyMap<string, { readonly bytes: Uint8Array; readonly sha256: string }>, win: boolean) => {
-    for (const [path, file] of assets) {
-      if (made.has(path) || (!win && manifest.files.has(path))) continue;
-      files[path] = { size: file.bytes.byteLength, sha256: file.sha256 };
-      made.set(path, async () => file.bytes);
-    }
-  };
   if (manifest.kind === "markdown") {
     // Always rendered, at `<entry>.html`: a version's own file there never shadows the page (it
     // would leave the raw .md as the entry, inert, and the frame blocked).
     entry = renderedPagePath(manifest.entry);
     markdownPage(entry, manifest.entry, source, manifest.title);
-    // Its fonts win over a version's own files at their paths, as the PDF viewer's do.
-    support(markdownFontFiles(), true);
   }
   if (manifest.kind === "pdf") {
-    // The viewer and its files win over a version's own at their paths: a PDF always opens in it.
+    // The viewer page wins over a version's own file at its path: a PDF always opens in it.
     entry = pdfViewerPath(manifest.entry);
     const page = utf8(pdfViewerPage(manifest.entry, manifest.title));
     files[entry] = { size: page.byteLength, sha256: source.sha256 };
     made.set(entry, async () => page);
-    support(pdfViewerFiles(), true);
   }
   // The version's other Markdown files and PDFs: a page beside each, at an empty path only.
   for (const [path, file] of manifest.files) {
@@ -776,11 +766,9 @@ export function storedFilesOf(env: RaftContentEnv, manifest: RaftManifest): Stor
     const name = path.slice(path.lastIndexOf("/") + 1);
     if (kind === "markdown") {
       markdownPage(page, path, file, name);
-      support(markdownFontFiles(), false);
     } else {
       files[page] = { size: file.size, sha256: file.sha256 };
       made.set(page, async () => utf8(pdfViewerPage(path, name)));
-      support(pdfViewerFiles(), false);
     }
   }
   return {
@@ -1272,7 +1260,8 @@ export async function openTicket(request: Request, env: RaftContentEnv): Promise
   // The document as Porthole answers its own ticket's address; the shell moves the frame to the
   // version's sealed address before anything loads, so the signed ticket leaves the address too.
   const answered = (await raftContent.fetch(new Request(location.url, { method: "GET", headers: request.headers }), env)) ?? contentUnavailable();
-  return opened.check ? forCheck(answered) : answered;
+  const withStatic = withStaticAssetCsp(answered, url.origin);
+  return opened.check ? forCheck(withStatic) : withStatic;
 }
 
 /**
@@ -1451,7 +1440,8 @@ export async function openEmbed(request: Request, env: RaftContentEnv): Promise<
     handingOff = false;
   }
   const location = await issuing;
-  return (await raftContent.fetch(new Request(location.url, { method: "GET", headers: request.headers }), env)) ?? contentUnavailable();
+  const answered = (await raftContent.fetch(new Request(location.url, { method: "GET", headers: request.headers }), env)) ?? contentUnavailable();
+  return withStaticAssetCsp(answered, new URL(request.url).origin);
 }
 
 /** Whether a request's host is under the content domain (Porthole's alone). */
@@ -1487,11 +1477,14 @@ export async function handleRaftContent(request: Request, env: RaftContentEnv): 
     }
     // Expired embed authorize memos go, with Porthole's copies of them, before Porthole answers anything.
     sweepEmbedAuthorized(env);
-    const { pathname } = new URL(request.url);
+    const url = new URL(request.url);
+    const { pathname } = url;
     if (pathname === ARTIFACT_CONTENT_OPEN_PATH) return openTicket(request, env);
     if (pathname === ARTIFACT_CONTENT_DOOR_PATH) return openDoor(request, env);
     if (pathname === ARTIFACT_CONTENT_EMBED_PATH) return openEmbed(request, env);
-    return (await raftContent.fetch(request, env)) ?? refusal(404, "not-found", "Not found");
+    if (pathname.startsWith(STATIC_ASSET_PREFIX) && labelArtifactOf(request, env) !== null) return serveStaticContentAsset(request);
+    const answered = await raftContent.fetch(request, env);
+    return answered ? withStaticAssetCsp(answered, url.origin) : refusal(404, "not-found", "Not found");
   }
   return refusal(404, "not-found", "Not found");
 }

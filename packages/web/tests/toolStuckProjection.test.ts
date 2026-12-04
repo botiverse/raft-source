@@ -18,10 +18,10 @@ const toolStuck = {
 };
 
 function frame(agentId: string, extra?: typeof toolStuck) {
-  useAgentStore.getState().updateActivity(
-    agentId, "working", "Running command…", undefined, Date.now(), undefined, "working", "running_command",
-    undefined, true, true, undefined, undefined, undefined, extra,
-  );
+  useAgentStore.getState().updateActivity(agentId, "working", {
+    activityDetail: "Running command…", timestamp: Date.now(), activityKind: "working", detailKind: "running_command",
+    isHeartbeat: true, isRefreshOnly: true, toolStuck: extra,
+  });
 }
 
 test("a stuck frame that repeats the same activity still sets toolStuck, and the next plain frame clears it", () => {

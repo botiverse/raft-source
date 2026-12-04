@@ -1,5 +1,4 @@
-import { deferredDialog, deferredPanel } from "../../boot/deferredUi";
-import { PanelLoading } from "../layout/PanelLoading";
+import { deferredPanel } from "../../boot/deferredUi";
 import type { ReactNode } from "react";
 import { Children, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useIntl } from "react-intl";
@@ -14,12 +13,15 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  PanelAction,
   PanelToggleAction,
+  helperText,
 } from "@botiverse/raft-ui";
-import { ChannelPreferencesSection } from "./ChannelPreferencesSection";
-import { ChannelDetailsIdentity, ChannelDetailsSurface } from "./ChannelDetailsSurface";
 import { prepareChannelDetailsOpen } from "./channelDetails";
-import { MemberAvatarPreloader, MembersStrip } from "./MembersStrip";
+import { MemberAvatarPreloader } from "./MemberAvatarPreloader";
+import { PHONE_MEDIA_QUERY } from "../ui/NarrowDialog";
+import { useMediaQuery } from "../../hooks/effectPrimitives";
+import { useGuestConnectDialog } from "./useGuestConnectDialog";
 import type { ChannelAgent, ChannelExternalMember, ChannelHuman } from "../../hooks/useChannelMembers";
 import { useAgentStore } from "../../store/agentStore";
 import { useAuthStore } from "../../store/authStore";
@@ -27,28 +29,27 @@ import { useChannelStore } from "../../store/channelStore";
 import { findStoredChannel } from "../../store/storedChannel";
 import { useServerStore } from "../../store/serverStore";
 import { canUseChannelMemberAction } from "../../utils/channelMemberPermissions";
+import { useChannelAuthority } from "../../hooks/useChannelAuthority";
+import { authorityAllows } from "../../store/channelAuthorityStore";
 import { channelKeepsPrivateForExternal, useChannelExternalInvites, useExternalInviteManagement } from "./externalInvites";
 import { clearChannelSwitchInterceptor, setChannelSwitchInterceptor } from "../../navigation/channelSwitchGuard";
 import { ColumnOverflowMenu } from "../layout/ColumnOverflowMenu";
 import type { ColumnMenuItem } from "../layout/ColumnOverflowMenu";
+import type { PhoneHeadShown } from "../layout/headFit";
 import { OverflowMenuTrigger } from "../ui/OverflowSheet";
 import Tooltip from "../ui/Tooltip";
 import { trackConversationHeaderAction } from "../../analytics/entries";
+import { useObjectWindow } from "../../features/objectWindows/objectWindowContext";
 
-const EditChannelDialog = deferredDialog(() => import("../../features/channel/EditChannelDialog").then((mod) => ({ default: mod.EditChannelDialog })));
-// The members page (opened from the sheet), off the first download: under the
-// sheet's Suspense, with Try again in place on a failed load.
-const ChannelMembers = deferredPanel(() => import("../../features/channel/ChannelMembers").then((module) => ({ default: module.ChannelMembers })));
-
-const NO_CHANNEL_AGENTS: ChannelAgent[] = [];
-const NO_CHANNEL_HUMANS: ChannelHuman[] = [];
-const NO_CHANNEL_EXTERNAL_MEMBERS: ChannelExternalMember[] = [];
+const ChannelOverflowDetails = deferredPanel(() => import("./ChannelOverflowDetails").then((mod) => ({ default: mod.ChannelOverflowDetails })));
 /**
  * The channel header's own buttons and the channel details (raft-design channel.md, Kirby's redesign that stdrc
  * approved, task #proj-raft-ui:#232, #proj-raft-ui:dae8db07).
  *
  * The header: Search, the toggles between (Tasks, Files), then Settings, a toggle pressed while the details are
- * open; they fold into ⋯ where the head is too narrow (#189 rule 6). The details are a column of the conversation's
+ * open; they fold into ⋯ where the head is too narrow (#189 rule 6), and on a phone all but one do (headFit
+ * `phoneHeadFold`): Search, or the one `mobile_phone_header_action_v0` picks (`primary`: Tasks, or the details where
+ * the head has no Tasks), the rest in ⋯ in the head's order. The details are a column of the conversation's
  * row, like a thread or a profile (ChannelDetailsSurface): no scrim, the conversation stays in reach; on a phone a
  * pushed page titled Details. They read first: the channel's name and description (Edit turns them into fields in
  * place), its members (MembersStrip; the heading row opens the member list inside the column, with Back), the
@@ -71,6 +72,12 @@ export interface ChannelOverflowMenuProps {
    * where the head is too narrow for them (#189 rule 6; ChatPanel measures it).
    */
   fold?: number;
+  /**
+   * The one own button left on a phone's head (headFit `phoneHeadPrimary`): `search`, a middle item's id, `details`
+   * (Settings), `none` (⋯ alone), or `pending` (the flag still being read, nothing remembered: the button's place is
+   * kept empty); every other is in ⋯, in the head's order. Null or omitted: `fold` decides.
+   */
+  primary?: PhoneHeadShown | null;
   /** What the header's entries record (conversation_header_action_selected): a channel (a Lounge too) or a DM. */
   conversation: "channel" | "dm";
   /** The header is folded: a phone's width, or some of its buttons folded into ⋯ (ChatPanel). */
@@ -133,6 +140,7 @@ export default function ChannelOverflowMenu({
   middleActions,
   middleItems,
   fold = 0, lead,
+  primary = null,
   conversation,
   compact,
   activityMute,
@@ -145,6 +153,8 @@ export default function ChannelOverflowMenu({
   onOpenChange,
 }: ChannelOverflowMenuProps) {
   const { formatMessage } = useIntl();
+  const phone = useMediaQuery(PHONE_MEDIA_QUERY);
+  const isObjectWindow = useObjectWindow() !== null;
   const [internalOpen, setInternalOpen] = useState(false);
   const [showUnsavedPrompt, setShowUnsavedPrompt] = useState(false);
   const [unsavedCanSave, setUnsavedCanSave] = useState(true);
@@ -163,19 +173,26 @@ export default function ChannelOverflowMenu({
   const channel = useChannelStore((s) =>
     findStoredChannel(s, channelId));
   const isDmChannel = channel?.type === "dm";
+  // A DM and an Agent Lounge are not channels: their Search and their details are named without the word (Search this
+  // conversation, Details and settings).
+  const namedChannel = conversation !== "dm" && !isDmChannel && !channel?.loungeAgentId;
   const currentUserId = useAuthStore((s) => s.user?.id);
   const currentServerId = useServerStore((s) => s.current?.id);
   const serverMembers = useServerStore((s) => s.members);
   const isAllChannel = channel?.name === "all" && channel?.type === "channel";
+  // A DM has no channel authority to read; a channel's is hidden until the server has said.
+  const authority = useChannelAuthority(isDmChannel || conversation === "dm" ? null : channelId);
   const canAddMembers = canUseChannelMemberAction({
     currentUserId,
     currentServerId,
     channelServerId: channel?.serverId,
     channelHumans: members?.humans ?? [],
     serverMembers,
-    hasChannelMemberCapability: channel?.channelCapabilities?.addChannelMembers === true,
+    hasChannelMemberCapability: authorityAllows(authority, "addChannelMembers"),
     isAllChannel,
   }) && !channel?.archivedAt;
+  // A Guest of this channel: the strip's add tile opens Connect your servers (useGuestConnectDialog).
+  const guestConnect = useGuestConnectDialog(channel, !canAddMembers && !channel?.archivedAt);
   // A channel with a Guest or an open external invite stays private
   // (#wg-rbac:#16; the server refuses with external_members_keep_private).
   // The channel row's `hasExternalRelation` says it for every non-guest member
@@ -206,11 +223,11 @@ export default function ChannelOverflowMenu({
       setView("root");
       setMembersInitialView(undefined);
     } else {
-      prepareChannelDetailsOpen(channelId);
+      prepareChannelDetailsOpen(channelId, { focusSideCard: !isObjectWindow });
     }
     if (onOpenChange) onOpenChange(next);
     else setInternalOpen(next);
-  }, [channelId, onOpenChange]);
+  }, [channelId, isObjectWindow, onOpenChange]);
   const close = useCallback(() => setOpen(false), [setOpen]);
   const handleOpen = useCallback(() => setOpen(true), [setOpen]);
   // The members page ✕ rides the same draft guard as every other close
@@ -251,14 +268,18 @@ export default function ChannelOverflowMenu({
   channelIdRef.current = channelId;
   const openRef = useRef(open);
   openRef.current = open;
+  const openUnsavedPromptForNavigation = useCallback((proceed: () => void) => {
+    postCloseActionRef.current = proceed;
+    setUnsavedCanSave(settingsSaveAndCloseAvailableRef.current);
+    setShowUnsavedPrompt(true);
+  }, []);
   useEffect(() => {
+    if (isObjectWindow) return;
     const sameChannelTarget = (targetPath: string) =>
       new RegExp(`/(?:channel|dm)/${channelIdRef.current}(?:$|[?#])`).test(targetPath);
     const interceptor = (targetPath: string, proceed: () => void) => {
       if (openRef.current && settingsDirtyRef.current && !sameChannelTarget(targetPath)) {
-        postCloseActionRef.current = proceed;
-        setUnsavedCanSave(settingsSaveAndCloseAvailableRef.current);
-        setShowUnsavedPrompt(true);
+        openUnsavedPromptForNavigation(proceed);
         return true;
       }
       return false;
@@ -267,7 +288,7 @@ export default function ChannelOverflowMenu({
     // Unregister only if the slot still holds THIS interceptor — a later
     // mount's unmount must not clear a newer registration.
     return () => clearChannelSwitchInterceptor(interceptor);
-  }, []);
+  }, [isObjectWindow, openUnsavedPromptForNavigation]);
 
   const handleOpenMembers = useCallback(() => {
     setMembersInitialView(undefined);
@@ -330,13 +351,13 @@ export default function ChannelOverflowMenu({
     else handleOpen();
   }, [guardedClose, handleOpen, open]);
   const closeDetails = useCallback(() => guardedClose(), [guardedClose]);
-  // Settings opening the details is `open_details`, as the name's (ChatPanel); a click that closes them records nothing.
+  // Settings opening the details is `open_details`, as the name's (ChatPanel); a click that closes them `close_details`.
   const handleSettings = useCallback(() => {
-    if (!open) trackConversationHeaderAction("open_details", "header", conversation, compact);
+    trackConversationHeaderAction(open ? "close_details" : "open_details", "header", conversation, compact);
     handleToggle();
   }, [compact, conversation, handleToggle, open]);
   const handleMenuSettings = useCallback(() => {
-    if (!open) trackConversationHeaderAction("open_details", "more_menu", conversation, compact);
+    trackConversationHeaderAction(open ? "close_details" : "open_details", "more_menu", conversation, compact);
     handleToggle();
   }, [compact, conversation, handleToggle, open]);
   const handleMenuOpenChange = useCallback((menuOpen: boolean) => {
@@ -352,40 +373,40 @@ export default function ChannelOverflowMenu({
   const total = 2 + middle.length;
   const leadItem = lead && fold > 0 ? lead.item : null; // the lead folds first, then the rest, the last first
   const shown = total - Math.min(foldable ? fold - (lead && fold > 0 ? 1 : 0) : 0, total);
-  const searchLabel = formatMessage({ id: "message.chatPanel.searchChannel" });
+  const searchLabelId = namedChannel ? "message.chatPanel.searchChannel" : "message.chatPanel.searchConversation";
+  const searchLabel = formatMessage({ id: searchLabelId });
   // The toggle keeps one name and says its state with aria-pressed; the folded ⋯ item, which has no state, says it.
-  const settingsLabel = formatMessage({ id: "message.chatPanel.overflow.open" });
-  const settingsItemLabel = formatMessage({ id: open ? "message.chatPanel.overflow.close" : "message.chatPanel.overflow.open" });
+  const settingsLabel = formatMessage({ id: namedChannel ? "message.chatPanel.overflow.open" : "message.chatPanel.overflow.openConversation" });
+  const closeLabelId = namedChannel ? "message.chatPanel.overflow.close" : "message.chatPanel.overflow.closeConversation";
+  const settingsItemLabel = open ? formatMessage({ id: closeLabelId }) : settingsLabel;
+  // A phone's head that the flag gives one button: that one shows, wherever it is in the head's order.
+  const picked = foldable && primary ? (primary === "details" ? "settings" : primary) : null;
   const folded = useMemo(() => [...(leadItem ? [leadItem] : []), ...[
     { id: "search", label: searchLabel, icon: <Search />, onSelect: handleMenuSearch, testId: "channel-header-overflow-search" },
     ...(middleItems ?? []),
     { id: "settings", label: settingsItemLabel, icon: <Settings />, onSelect: handleMenuSettings, testId: "channel-header-overflow-settings" },
-  ].slice(shown)], [handleMenuSearch, handleMenuSettings, leadItem, middleItems, searchLabel, settingsItemLabel, shown]);
-
-  const membersStrip = showMembers ? (
-    <MembersStrip
-      channelAgents={members?.agents ?? NO_CHANNEL_AGENTS}
-      channelHumans={members?.humans ?? NO_CHANNEL_HUMANS}
-      channelExternalMembers={members?.externalMembers ?? NO_CHANNEL_EXTERNAL_MEMBERS}
-      loading={members?.loading ?? true}
-      onOpen={handleOpenMembers}
-      onAdd={canAddMembers ? handleAddMembers : undefined}
-    />
-  ) : null;
+  ].slice(picked ? 0 : shown).filter(({ id }) => id !== picked)], [handleMenuSearch, handleMenuSettings, leadItem, middleItems, picked, searchLabel, settingsItemLabel, shown]);
+  const searchShown = picked ? picked === "search" : shown > 0;
+  const middleShown = picked ? middle.filter((_, index) => middleItems?.[index]?.id === picked) : middle.slice(0, Math.max(0, shown - 1));
+  const settingsShown = picked ? picked === "settings" : shown === total;
 
   return (
     <>
       {lead && !leadItem ? lead.node : null}
-      {shown > 0 ? (
+      {searchShown ? (
         <OverflowMenuTrigger
-          labelId="message.chatPanel.searchChannel"
+          labelId={searchLabelId}
           onClick={handleSearch}
           icon={<Search size={22} />}
           testId="channel-topbar-search"
         />
       ) : null}
-      {middle.slice(0, Math.max(0, shown - 1))}
-      {shown === total ? (
+      {middleShown}
+      {picked === "pending" ? (
+        /* The button's place, kept until the flag says which (useChannelHeadToggles): nothing moves under the finger. */
+        <PanelAction aria-hidden disabled tabIndex={-1} className="invisible" data-testid="channel-head-primary-placeholder" />
+      ) : null}
+      {settingsShown ? (
         /* A toggle, pressed while the details are open, as Tasks and Files are (raft-design channel.md). */
         <Tooltip content={settingsLabel}>
           <PanelToggleAction
@@ -399,6 +420,7 @@ export default function ChannelOverflowMenu({
           </PanelToggleAction>
         </Tooltip>
       ) : null}
+      {guestConnect.dialog}
       <ColumnOverflowMenu items={folded} testId="channel-header-overflow" onOpenChange={handleMenuOpenChange} />
       {showMembers && members && (
         <MemberAvatarPreloader
@@ -407,69 +429,40 @@ export default function ChannelOverflowMenu({
           loading={members.loading}
         />
       )}
-      <ChannelDetailsSurface
-        open={open}
-        onClose={closeDetails}
-        returnFocus={gear}
-        page={view === "members" ? (
-          <Suspense fallback={<PanelLoading label={formatMessage({ id: "layout.main.loading" })} />}>
-            <ChannelMembers
-              presentation="page"
-              channelId={channelId}
-              initialView={membersInitialView}
-              prefetchedMembers={prefetchedMembers}
-              onBack={handleBackToRoot}
-              onClose={guardedClose}
-              onRequestClose={close}
-            />
-          </Suspense>
-        ) : null}
-      >
-        {/* The root view stays MOUNTED (hidden) while the members page shows, so an unsaved name or description
-            survives the round trip. */}
-        <div className={view === "members" ? "hidden" : undefined}>
-          {/* Keyed by channel: ChatPanel is not remounted per channel, so open details survive a channel switch.
-              Without the key the form kept the previous channel's name and description as its "draft", and Save
-              would have renamed the new channel to the old one's name. */}
-          {settings ? (
-            <EditChannelDialog
-              key={channelId}
-              channelId={channelId}
-              initialName={settings.initialName}
-              initialDescription={settings.initialDescription}
-              onLeaveChannel={settings.onLeaveChannel}
-              onClose={close}
-              externalMembersKeepPrivate={externalMembersKeepPrivate}
-              dirtyRef={settingsDirtyRef}
-              saveAndCloseAvailableRef={settingsSaveAndCloseAvailableRef}
-              saveRef={settingsSaveRef}
-              activityMute={activityMute}
-              collapseLongMessages={collapseLongMessages}
-              onStopAllAgents={onStopAllAgents}
-              membersSlot={membersStrip}
-            />
-          ) : !isDmChannel && !channel?.loungeAgentId ? (
-            /* Someone who hasn't joined: the channel read-only and its members. */
-            <div className="stack-y-6">
-              <ChannelDetailsIdentity channel={channel} channelName={channelName} description={channel?.description} />
-              {membersStrip}
-            </div>
-          ) : null}
-
-          {/* task #703: a DM shares these details but has no name or description; it shows Your preferences.
-              Mute only when ChatPanel passes it (a DM with an App bot, or a mute stored). An Agent Lounge the same
-              (no section select) once you joined it. */}
-          {(isDmChannel || (!!channel?.loungeAgentId && !settings && (activityMute || collapseLongMessages))) && (
-            <ChannelPreferencesSection
-              channelId={channelId}
-              conversationKind={isDmChannel ? "dm" : "lounge"}
-              isPanel
-              activityMute={activityMute}
-              collapseLongMessages={collapseLongMessages}
-            />
-          )}
-        </div>
-      </ChannelDetailsSurface>
+      {open ? (
+        <Suspense fallback={null}>
+          <ChannelOverflowDetails
+            channelId={channelId}
+            channelName={channelName}
+            channel={channel}
+            isDmChannel={isDmChannel}
+            phone={phone}
+            view={view}
+            membersInitialView={membersInitialView}
+            closeLabelId={closeLabelId}
+            returnFocus={gear}
+            onCloseDetails={closeDetails}
+            onClose={close}
+            onGuardedClose={guardedClose}
+            onBackToRoot={handleBackToRoot}
+            onOpenMembers={handleOpenMembers}
+            onAddMembers={handleAddMembers}
+            showMembers={showMembers}
+            canAddMembers={canAddMembers}
+            guestConnectOpen={guestConnect.open}
+            members={members}
+            prefetchedMembers={prefetchedMembers}
+            settings={settings}
+            externalMembersKeepPrivate={externalMembersKeepPrivate}
+            settingsDirtyRef={settingsDirtyRef}
+            settingsSaveAndCloseAvailableRef={settingsSaveAndCloseAvailableRef}
+            settingsSaveRef={settingsSaveRef}
+            activityMute={activityMute}
+            collapseLongMessages={collapseLongMessages}
+            onStopAllAgents={onStopAllAgents}
+          />
+        </Suspense>
+      ) : null}
 
       {/* Closing the details with unsaved settings asks first. Only name/description drafts can be saved here; an
           invitation draft must be sent from its own form or explicitly discarded. Three actions, so a raft-ui Dialog
@@ -498,11 +491,11 @@ export default function ChannelOverflowMenu({
           </DialogHeader>
           <DialogBody>
             <DialogDescription>
-              {formatMessage({
+              {helperText(formatMessage({
                 id: unsavedCanSave
                   ? "message.chatPanel.overflow.unsavedMessage"
                   : "message.chatPanel.overflow.unsavedInvitationMessage",
-              })}
+              }), { why: "consequence", about: "unsaved changes" })}
             </DialogDescription>
           </DialogBody>
           <DialogFooter>

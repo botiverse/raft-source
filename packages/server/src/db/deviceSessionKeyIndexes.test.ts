@@ -18,7 +18,7 @@ const SERVER_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "
 
 test("the create script, the post-migration catalog and db:migrate:deploy describe the same indexes", async () => {
   for (const spec of DEVICE_SESSION_KEY_INDEXES) {
-    assert.match(spec.createSql, new RegExp(`CREATE INDEX CONCURRENTLY IF NOT EXISTS "${spec.name}"`));
+    assert.match(spec.createSql, new RegExp(`CREATE ${spec.unique ? "UNIQUE " : ""}INDEX CONCURRENTLY IF NOT EXISTS "${spec.name}"`));
     assert.deepEqual(POST_MIGRATION_INDEXES.find((entry) => entry.name === spec.name), {
       name: spec.name,
       table: spec.table,
@@ -86,7 +86,14 @@ test("on a migrated (small) database the migration built them, and the revoke ca
               // (idx_channels_server also leads with server_id).
               : spec.name === "idx_channels_thread_server_name"
                 ? `EXPLAIN SELECT id FROM "channels" WHERE server_id = '${familyId}' AND type = 'thread' AND name = 'thread-0a1b2c3d' AND deleted_at IS NULL`
-                : `EXPLAIN SELECT 1 FROM "${spec.table}" WHERE "${spec.columns[0]}" = '${familyId}'${partial}`;
+                // The conversion freeze's candidates (#wg-rbac:#100): the open
+                // cards of unknown root (keyed by id, so not an id probe), and
+                // card messages by the channel they name (an expression key).
+                : spec.name === "idx_action_cards_prepared_unknown_root"
+                  ? `EXPLAIN SELECT id FROM "action_cards" WHERE state = 'prepared' AND root_channel_id IS NULL`
+                  : spec.name === "idx_messages_action_named_channel"
+                    ? `EXPLAIN SELECT id FROM "messages" WHERE ((action_metadata -> 'action') ->> 'channel') = '${familyId}'`
+                    : `EXPLAIN SELECT 1 FROM "${spec.table}" WHERE "${spec.columns[0]}" = '${familyId}'${partial}`;
       const plan = await tx.execute(sql.raw(probe));
       text = plan.rows.map((row) => Object.values(row as Record<string, unknown>)[0]).join("\n");
       tx.rollback();

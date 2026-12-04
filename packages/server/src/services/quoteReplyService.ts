@@ -2,7 +2,7 @@ import {
   asServerId,
   extractSameConversationQuoteBlocks,
   isSubConversationType,
-  QUOTE_REPLY_FEATURE_FLAG_KEY,
+  MAX_INLINE_QUOTES_PER_MESSAGE,
   verifyQuoteExcerptInContent,
   type ResolvedInlineQuote,
   type ResolvedInlineQuotesMap,
@@ -13,7 +13,6 @@ import { agents, channels, externalActorProjections, messages, tasks, users } fr
 import { isMessageShortId, messageIdShortPrefixConditions, UUID_RE } from "../lib/messageId";
 import { mapWithConcurrency } from "../lib/mapWithConcurrency";
 import * as channelService from "./channelService";
-import { evaluateFeatureFlag } from "./featureFlagService";
 import { personLocalConversationId } from "./messageResourceAccess";
 import { canView } from "./visibilityService";
 
@@ -68,12 +67,11 @@ async function resolveStorageChannelIdForViewer(
  * - Same-conversation scope is determined strictly by stored channel / thread
  *   `parentMessageId` / task `sourceMessageId`, never by text inside the message.
  * - Author, timestamp, and jump target are attached ONLY when:
- *   (1) `quote_reply_v0` is enabled on the viewer's server,
- *   (2) the target lives in the same conversation (or is the thread root / task source),
- *   (3) the target has not been retracted (`deletedAt == null`),
- *   (4) the viewer has read visibility to the target's conversation (`canView`)
+ *   (1) the target lives in the same conversation (or is the thread root / task source),
+ *   (2) the target has not been retracted (`deletedAt == null`),
+ *   (3) the viewer has read visibility to the target's conversation (`canView`)
  *       and the target is strictly within the viewer's history window, and
- *   (5) `verifyQuoteExcerptInContent` confirms the excerpt appears in target content.
+ *   (4) `verifyQuoteExcerptInContent` confirms the excerpt appears in target content.
  * - Any failed check omits that entry identically, so every failure degrades to a
  *   plain blockquote with zero existence oracle.
  */
@@ -84,12 +82,6 @@ export async function resolveInlineQuotesMapForViewer(
   const result = new Map<string, ResolvedInlineQuotesMap>();
   if (inputMessages.length === 0) return result;
 
-  const flag = await evaluateFeatureFlag({
-    key: QUOTE_REPLY_FEATURE_FLAG_KEY,
-    serverId: viewer.serverId,
-  }).catch(() => ({ enabled: false }));
-  if (!flag.enabled) return result;
-
   const candidatesByMsg: Array<{
     msg: QuoteResolvableMessage;
     blocks: ReturnType<typeof extractSameConversationQuoteBlocks>;
@@ -98,7 +90,9 @@ export async function resolveInlineQuotesMapForViewer(
   for (const msg of inputMessages) {
     if (isRetracted(msg.deletedAt)) continue;
     if (msg.messageType && msg.messageType !== "chat") continue;
-    const blocks = extractSameConversationQuoteBlocks(msg.content);
+    // Cap resolved quote blocks per message to bound SQL fan-out; excess blocks
+    // stay omitted from resolvedQuotes and smoothly degrade to plain blockquotes.
+    const blocks = extractSameConversationQuoteBlocks(msg.content).slice(0, MAX_INLINE_QUOTES_PER_MESSAGE);
     if (blocks.length > 0) {
       candidatesByMsg.push({ msg, blocks });
     }

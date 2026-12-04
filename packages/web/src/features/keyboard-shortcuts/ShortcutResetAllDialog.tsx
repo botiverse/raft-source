@@ -10,6 +10,7 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  helperText,
 } from "@botiverse/raft-ui";
 import type { KeyboardPlatform } from "@botiverse/raft-ui/wip";
 import type { ShortcutCombo } from "../../utils/keyboardShortcuts";
@@ -50,7 +51,7 @@ export function ShortcutResetAllDialog({
           <DialogClose aria-label={formatMessage({ id: "common.confirm.closeDialog" })} />
         </DialogHeader>
         <DialogBody>
-          <DialogDescription>{formatMessage({ id: "keyboardShortcuts.edit.resetAllBody" }, { count: items.length })}</DialogDescription>
+          <DialogDescription>{helperText(formatMessage({ id: "keyboardShortcuts.edit.resetAllBody" }, { count: items.length }), { why: "consequence", about: "keyboard shortcuts" })}</DialogDescription>
           <ul className="mt-3 grid gap-2">
             {items.map((item) => (
               <li key={item.id} className="flex items-center justify-between gap-3" data-shortcut-reset-item={item.id}>

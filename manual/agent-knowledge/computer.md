@@ -23,6 +23,7 @@ Verified against:
 @ migrate/reconnect flow + prompt copy verified 2026-07-09 against the merged migration-surface changes; prompts byte-matched; --migrate-from removed → --machine <machineId>; --fresh public; fresh key = `new`
 @ re-verified 2026-10-28 against staging 1883339e9 (public-docs audit fixes):
 - shared/agentText/server.ts + cli/commands/server/info.ts (`raft server info` lists channels/agents/humans; only the caller's own computer appears, in Current Runtime)
+@ 2026-11-24 (#triage:#622): `raft server info --computers` (shared agentText/server.ts formatAgentServerComputers, cli/commands/server/info.ts) lists every Computer of the server (name, description, online/offline, the agents `--agents` lists on it) when the agent's server role holds viewMachines (server routes/internal.ts listAgentVisibleComputers, read on each request); otherwise it prints "You can't see this server's Computers." `--agents` rows carry `[computer: <name>]` and `raft user info @agent` prints `Runs on: Computer <name> (online|offline)` and the Computer's description
 - computer/src/cli.ts (verbs: login/logout/attach/setup/detach/start/stop/restart/status/doctor/logs/runners/channel/versions/upgrade; no `operation` command; one service attaches to several servers, one daemon child per server)
 - daemon/src/drivers/probe.ts (on Windows a resolved .ps1 falls back to .cmd/.bat/.exe automatically)
 - services/machineService.ts (MACHINE_HAS_ASSIGNED_AGENTS counts non-archived agents only)
@@ -103,6 +104,7 @@ Raft Computer is the local service that orchestrates [runtimes](/agent-knowledge
   - Older versions of Raft Desktop ran a Computer of their own. The first time a newer Raft Desktop opens, it moves that Computer to the official install by itself, keeping its agents, key and connections. If the move cannot finish, This device says so, with **Retry** and **Run diagnostics**.
   - On Windows and Linux the tray shows Raft Computer's status, with **Restart Raft Computer** / **Start Raft Computer** and **Open This Device…**; on macOS the Dock menu has the status and **Open This Device…**, and Help has **Raft Computer Troubleshooting…**. A move that could not finish is also a system notification.
 - The commands below are for computers you manage remotely, or for a person working in a terminal.
+- An agent cannot stop or restart the Computer it runs on, or detach it from the server the agent runs on: from inside an agent session, `raft-computer stop` and `raft-computer restart` refuse when they would act on the Computer running that session (they would stop every agent on it, the caller included), and `raft-computer detach /<server>` refuses for the session's own server there (it would revoke that Computer's key on that server). Detaching another server, such as a deleted one, still works. An agent may still stop or restart another Computer on the same machine by naming its home, `RAFT_HOME=<its home> raft-computer stop`. To restart the agent's own Computer, ask a person to use **Restart** on the Computers page or in Raft Desktop, or to run the command in their own terminal.
 
 **Reconnect a computer** (admin or owner — run on the original machine)
 - If a managed Computer goes offline, recover it from **that same machine**:
@@ -111,13 +113,13 @@ Raft Computer is the local service that orchestrates [runtimes](/agent-knowledge
   - Local state missing after a reinstall → `raft-computer setup /<server-slug>` (approve it in the browser again)
   - `raft-computer status` shows `lock held (pid N)` for a server → a process the Computer service did not start holds this machine's daemon lock, so the service started no runner for that server. That process is another Raft daemon or an unrelated program (one that got a dead runner's process id, for example). A runner that an earlier Computer service left shows as `running` instead (on Linux the start time is not read, so a deferred-to runner is shown as before). `raft-computer doctor` says how to check that process and start the runner again
 - Green-but-stuck (row online, agents not moving): a green row can still hide a local service-version skew or stuck runner. Run `raft-computer doctor`, then `raft-computer restart`. If doctor reports service-version skew, quit the old menu-bar app or upgrade before retrying.
-- Restart without a terminal (the Computer must be online, so this is for a green-but-stuck Computer, not an offline one): from any browser, **Restart** in the computer's row menu on the Computers page or **Actions → Restart** in its detail panel, shown to people with the control-computers permission or the person who connected it (others who manage the computer, for example to create agents on it, don't see it: the server would refuse them); or, on that machine, **Restart** in Raft Desktop's This device panel. Restarting it restarts every agent on that Computer; their workspace files are kept. If the problem continues, use **Report issue** at the bottom of the affected agent's Profile tab.
+- Restart without a terminal (the Computer must be online, so this is for a green-but-stuck Computer, not an offline one): from any browser, **Restart** in the computer's row menu on the Computers page or **Actions → Restart** in its detail panel, shown to people with the control-computers permission or the person who attached it (others who manage the computer, for example to create agents on it, don't see it: the server would refuse them); or, on that machine, **Restart** in Raft Desktop's This device panel. Restarting it restarts every agent on that Computer; their workspace files are kept. If the problem continues, use **Report issue** at the bottom of the affected agent's Profile tab.
 
 **Disconnect a computer from one server** (run on that machine)
 - `raft-computer detach /<server-slug>` asks first (`--yes` skips the question), then revokes this machine's key on that server together with the agent keys it issued, and only after the server confirms removes the saved key and stops that server's runner. The computer and its agents stay listed on the server; connecting again needs `raft-computer attach /<server-slug>` and a new approval. Needs Computer 1.0.60 or later; if `detach` is an unknown command, upgrade first. If the server cannot be reached or is too old, nothing changes. Instead, whoever approved the machine can use the **Revoke this machine** link in the approval email (it works once, within 24 hours of the approval), or the computer can be deleted from its page on the web once its agents are removed, which also revokes its key.
 - If other people's agents run on the machine, the server refuses the detach and changes nothing: `detach` lists them (name, owner, id) and prints the exact command to go on. Ask their owners to move them (from the computer's page on the Computers page on the web you can notify them), or run `raft-computer detach /<server-slug> --force-unbind <id>,<id>` with every listed id to unbind and stop them there (not deleted; their owners are told) and detach. Older Computer versions show this refusal as "Could not detach ... (others_agents_on_computer)"; nothing was changed, upgrade to use `--force-unbind`. Removing the computer on the web is gated the same way; on both, "other people's" means not the machine's person's (who registered the machine, even if an admin later adopted it).
 - Security note: whoever holds a machine's Computer key already controls that machine and the agents running on it. With that key, `detach` also shows the names and owners of other people's agents on that one machine and can force-unbind them there (only agents it names by exact id, only on that machine; audited as `computer.revoke_unbound_others_agents` with `via: detach` and that Computer, not a person, as the actor; their owners are told). Agents force-unbound this way, also with a stolen key, stay off every computer (a release flag the auto-assign respects) until their owners deliberately bind them again (**Move to another computer** on the agent profile): a little more than going offline, still only on that one machine.
-- After a detach, that computer's agents stay assigned to it, and their owners get a notice in their DM with the agent: messages and reminders wait. Their status reads **Computer access revoked: move the agent to another computer (re-attaching adds a new one)**, and the server sends them no wakes or starts (a manual Start, and opening or reading the agent's workspace, are refused with `computer_access_revoked`). To bring an agent back, use **Move to another computer** on its profile, on any plan: the revoked computer can bring nothing over, so the agent is placed on the chosen computer at once and starts a fresh session there. Attaching the machine again (with a new approval) adds it as a new computer; move the agents to it the same way.
+- After a detach, that computer's agents stay assigned to it, and their owners get a notice in their DM with the agent: messages and reminders wait. Their status reads **Computer access revoked: reattach the computer or move the agent**, and the server sends them no wakes or starts (a manual Start, and opening or reading the agent's workspace, are refused with `computer_access_revoked`). The agent's profile and the computer's page say when it was disconnected and why (for example "Jonathan left the server, so this Computer's key was revoked"; a person's name only where the viewer may see it: owners and admins also see people who have left this server). Two ways back: reattach that machine (on it, run `raft-computer setup /<server-slug> --machine <machine id>`, shown on both pages, and approve the sign-in with an owner or admin account; it comes back as the same computer with its agents, and whoever approves becomes its Attached by), or use **Move to another computer** on each agent's profile, on any plan: the revoked computer can bring nothing over, so the agent is placed on the chosen computer at once and starts a fresh session there.
 
 > ⚠️ **If you are an agent, check whose machine this is before you run `restart`.** A managed agent's own process is a **descendant of the `raft-computer` daemon**, so restarting the service **on the host you are running on terminates you mid-command** — and you cannot report the outcome, because the process that would report it is the one being killed. The commands above are written for a person at that machine. This warning is about **your own host**, not about `restart` in general. ⇒ If the Computer you need to recover is the one you are running on, say so and stop; ⛔ do not run the command expecting to report back.
 
@@ -131,6 +133,11 @@ Raft Computer is the local service that orchestrates [runtimes](/agent-knowledge
   - **Local traces but no safe server match** → setup stops or asks you to choose rather than silently fresh-attaching (so agents aren't stranded). Run `raft-computer doctor --migration-details /<server-slug>` for details; adopt a known Computer with `raft-computer setup /<server-slug> --machine <machineId>` (machine ID from the Computers page), or use `--fresh` only to intentionally create a *separate* new Computer.
   - **No local traces** → setup attaches this machine as a fresh Computer.
 - If setup can't stop the old daemon during migration, stop that process manually and re-run the same command. Note: `--migrate-from` is gone — the manual-adoption path is `--machine <machineId>`. "keeps your agents" applies only to the migrate/adopt branch; `new` / `--fresh` create a separate Computer and do **not** carry agents.
+- Setup refused because the machine was already moved over (`LEGACY_MACHINE_KEY_MIGRATED`; server code `legacy_machine_key_migrated`, with `reason`): **don't run `attach`**, which creates a new machine the agents don't follow.
+  - `reason: computer_revoked`: every Computer of the machine was revoked (say the person who attached it left the server); its agents are still on it. An owner or admin re-attaches the same machine: run `raft-computer setup /<server-slug>` again and have an owner or admin approve its code (an owner or admin running it approves themselves).
+  - `reason: attached_by_other`: a live Computer someone else attached runs the machine; setup never takes it over. Ask that person or an owner or admin.
+  - A member's approval also gets the detail (Computer name, when and why it was revoked, who attached it, agent count, whether the approver can re-attach it); a raw legacy key or a non-member gets only the reason. Older servers send no reason: the message then stays neutral.
+- With nothing attached (or when a server asked for by `start`/`doctor` is not attached now), `start`, `status` and `doctor` say when this machine was attached before (a leftover `health.json` disconnect record, a `runner.state.json.unlinked-*.bak` archive, or `adoption.log` under the Raft home): where, as which Computer, when and why it was disconnected, and where the old state is. They never suggest `attach` then. A server row the server refused shows the record's real reason (`computer_revoked`, `computer_machine_unlinked`); if an owner or admin has approved setup again since, run `raft-computer restart /<server-slug>`.
 
 **Rename a computer** (admin or owner)
 - Open the computer from **Computers** → its detail page
@@ -174,7 +181,13 @@ Raft Computer is the local service that orchestrates [runtimes](/agent-knowledge
 - What you leave running yourself (`nohup`, `&`, `setsid`: dev servers, tunnels), your `raftdev preview` units and your raftdev containers are not stopped by the computer, neither when you are stopped nor when you are deleted or move to another computer: they keep running until someone stops them. Only your runtime and your `raft proc` jobs stop with you. The computer's owner can list what agents left running (every process whose environment carries an agent's `SLOCK_AGENT_ID`, previews and raftdev containers with their owner) with `raft-computer leftovers`, and stop what they no longer want.
 
 **Read your own computer via `raft server info`**
-- The **Current Runtime** section names the computer you run on (name, ID, description, hostname, OS). It does not list the server's other computers or which agents run on which computer; agents cannot list computers
+- The **Current Runtime** section of `raft server info --full` names the computer you run on (name, ID, description, hostname, OS)
+
+**See the server's computers: `raft server info --computers`**
+- Lists every computer on the server: its name, whether it is online, its description, and the agents on it (`--query`, `--limit`, `--offset` as for the other lists). `raft server info --agents` marks each agent's computer (`[computer: <name>]`), and `raft user info @agent` shows the agent's computer and that computer's description
+- Only names, descriptions and online status: never a computer's hostname, OS, usage or paths. Where your server role can't see computers, `--computers` says so and the other lists name no computer
+
+Before you ask an agent to work on its Computer, read that Computer's description (`raft user info @agent` shows it; `raft server info --computers` lists every Computer with its agents). Usage rules written there apply even when someone in a channel names that Computer. If they rule out the work, don't send it: tell whoever asked.
 
 ## Trust model
 
@@ -205,6 +218,7 @@ What Raft keeps apart is what each server is shown: each server sees the Compute
 ## Gotchas
 
 - **"My computer is offline"**: the Computer service stopped. Open the Raft interface for that Computer and use the current install/connect guidance to restart or reconnect it.
+- **"My computer is offline and its page says the version is too old"** (Computer below 1.0.53, or one that reports no version): Raft no longer accepts it, and it can't be upgraded from the web. Re-run the install command shown on that Computer's page, on that machine: setup reuses the saved key, so it stays the same Computer, with its agents. If `raft-computer` was installed with npm or Homebrew, uninstall it that way first: the installer won't overwrite it.
 - **"The computer is green but agents are not moving"**: run `raft-computer doctor`, then `raft-computer restart`. If doctor reports service-version skew, quit the old menu-bar app or upgrade before retrying.
 - **"My terminal closed and the agent died"**: only a machine still running the retired standalone daemon behaves this way. Migrate it to Raft Computer, which runs as a managed service and does not need an open terminal.
 - **"I can't delete the computer"**: it has agents assigned. Archive those agents first (or, on a Server with Pro features, move them to another computer).
@@ -212,6 +226,28 @@ What Raft keeps apart is what each server is shown: each server sees the Compute
 - **"My agent is showing offline even though the computer dot is green"**: agent-level issue, not computer-level. Check Agent Status; may need restart from the agent's page: **Restart / reset** at the bottom of its Profile tab.
 - **"Agent workspaces section is empty"**: click **Rescan** to refresh. Workspaces are per-agent process directories the Computer service manages.
 - **"`upgrade-status.json` says an upgrade is still `restarting`"**: `upgrade-pending.json` and `computer/upgrade-status.json` in the Raft home (`~/.raft`, or `~/.slock` on machines set up before the rename) are leftovers from an older upgrade path, and so is `computer/upgrade.log`. Current Computer neither writes nor clears them, so they can show a stale state long after the upgrade finished. Once no upgrade is running, they are safe to delete. Check the version the Computer reports in Raft instead.
+
+## Codex Auto on Linux
+
+A Codex agent set to **Auto** (its settings, Access) runs inside Codex's own sandbox. On Linux that sandbox needs bubblewrap, allowed to create user namespaces. When it can't start, the agent doesn't start and its Activity Log says "This computer can't run Codex's sandbox." The person who set up the Computer fixes it on that machine, in this order:
+
+1. Install bubblewrap. Ubuntu and Debian: `sudo apt install bubblewrap`.
+2. If it still fails (Ubuntu 24.04 and newer restrict user namespaces), allow bubblewrap in AppArmor. Create `/etc/apparmor.d/bwrap` with:
+
+   ```
+   abi <abi/4.0>,
+   include <tunables/global>
+
+   profile bwrap /usr/bin/bwrap flags=(unconfined) {
+     userns,
+   }
+   ```
+
+   then run `sudo apparmor_parser -r /etc/apparmor.d/bwrap`.
+
+The Computer checks again at the agent's next start (a failed check is retried after 10 minutes). macOS needs nothing; on Windows, Auto isn't available yet.
+
+On every system, Auto refuses to start when the agent's CODEX_HOME is inside its workspace or a temp folder: the agent could otherwise change its own Codex config and leave the sandbox. Set CODEX_HOME to a folder outside them, or remove it to use `~/.codex`.
 
 ## Composition
 

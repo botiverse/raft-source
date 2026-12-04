@@ -1,7 +1,8 @@
 import { ARTIFACT_PAGE_CARD_MIN_WIDTH_PX, ARTIFACT_PAGE_COLORS, ARTIFACT_PAGE_THEME_VARIABLES, artifactPageVariable } from "@botiverse/raft-shared/src/artifactPageTheme";
 import type { ArtifactPageToken } from "@botiverse/raft-shared/src/artifactPageTheme";
 import { bareLinkBeforeFullWidthPunctuation } from "@botiverse/raft-shared/src/bareLinkEnd";
-import { marked, Tokenizer, type Tokens } from "marked";
+import { Marked, Renderer, Tokenizer, type MarkedExtension, type Tokens } from "marked";
+import markedCjkFriendly from "marked-cjk-friendly";
 
 /**
  * Markdown → a whole HTML page, served on the artifact's own content origin
@@ -54,12 +55,17 @@ const PRINT_COLORS = Object.entries(ARTIFACT_PAGE_THEME_VARIABLES)
   .join(" ");
 
 /**
- * Raft's faces, from the page's own origin: the files are served beside the page, under the
- * version, as the PDF viewer's `_raft-pdf/` are (services/markdownFonts.ts), so the frame's CSP,
- * which opens `font-src` to the version's own files, already allows them, and nothing is loaded
- * from another origin. They win over a version's own files at these paths.
+ * Raft's faces, from the page's own origin: the files are served under `/_raft/static/fonts/<hash>/`
+ * on the content Worker (`services/staticAssets.ts`, `public, max-age=31536000, immutable`), and the
+ * embed host reads the same font map (`MARKDOWN_FONTS_DIR`, `services/markdownFonts.ts`). Nothing is
+ * loaded from another origin, and reusing one content-hashed address lets browsers and WebViews cache
+ * the fonts across reopens and versions without touching the version's own files.
  */
 export const MARKDOWN_FONTS_DIR = "_raft-fonts/";
+export const MARKDOWN_STATIC_FONTS_DIR = "/_raft/static/fonts/";
+
+export const markdownStaticFontPath = ({ file, sha256 }: { readonly file: string; readonly sha256: string }): string =>
+  `${MARKDOWN_STATIC_FONTS_DIR}${sha256.slice(0, 16)}/${file}`;
 
 // Google Fonts' latin and latin-ext ranges, as the web's fonts.css has them.
 const LATIN_EXT =
@@ -82,11 +88,11 @@ export const MARKDOWN_FONT_FACES = [
   { file: "space-mono-latin-700.woff2", family: "Space Mono", weight: "700", range: LATIN, sha256: "af7cf6d2b897ec453acdcdacde4e9bcc8410718af5914de865b453e09f10eebc" },
 ] as const;
 
-/** The page's `@font-face` rules, each file by a relative address from the page's directory (`up`). */
-function fontFaces(up: string): string {
-  return MARKDOWN_FONT_FACES.map(({ file, family, weight, range }) =>
-    `  @font-face { font-family: '${family}'; font-style: normal; font-weight: ${weight}; font-display: swap;
-    src: url(./${up}${MARKDOWN_FONTS_DIR}${file}) format('woff2'); unicode-range: ${range}; }`).join("\n");
+/** The page's `@font-face` rules, each file at its immutable content-hashed path on the page's own origin. */
+function fontFaces(): string {
+  return MARKDOWN_FONT_FACES.map((face) =>
+    `  @font-face { font-family: '${face.family}'; font-style: normal; font-weight: ${face.weight}; font-display: swap;
+    src: url(${markdownStaticFontPath(face)}) format('woff2'); unicode-range: ${face.range}; }`).join("\n");
 }
 
 /**
@@ -243,6 +249,96 @@ const SURFACE_SCRIPT = `
   }
   followSurface();
   new MutationObserver(followSurface).observe(root, { attributes: true, attributeFilter: ["style"] });
+
+  // Scroll the document when the host forwards wheel deltas from the sibling comment margin
+  // (#triage:#558), so hovering the margin is never a scroll dead zone. One-way from window.parent;
+  // ignored while an overlay modal owns the viewport.
+  window.addEventListener("message", function (event) {
+    if (event.source !== window.parent) return;
+    var data = event.data;
+    if (!data || typeof data !== "object" || data.type !== "raft:margin-wheel") return;
+    if (getComputedStyle(document.body).overflowY === "hidden") return;
+    var dy = data.deltaY;
+    if (typeof dy !== "number" || !isFinite(dy) || dy === 0) return;
+    if (dy > 2000) dy = 2000;
+    else if (dy < -2000) dy = -2000;
+    window.scrollBy(0, dy);
+  });
+
+  // Track the active section in the sticky left Outline as the document scrolls (#triage:#558).
+  var outlineCol = document.querySelector(".outline-col");
+  var outlineLinks = Array.from(document.querySelectorAll("nav.outline a[href^='#']"));
+  if (outlineLinks.length > 0) {
+    var sections = outlineLinks.map(function (link) {
+      var id = link.getAttribute("href").slice(1);
+      return { id: id, link: link, item: link.parentElement, heading: document.getElementById(id) };
+    }).filter(function (entry) { return entry.heading; });
+    var activeId = null;
+    var pinnedId = null;
+    var pinTimer = 0;
+    var frame = 0;
+    function applyActive(nextId) {
+      if (!nextId || nextId === activeId) return;
+      activeId = nextId;
+      for (var i = 0; i < sections.length; i += 1) {
+        var entry = sections[i];
+        var active = entry.id === nextId;
+        entry.link.classList.toggle("is-active", active);
+        if (entry.item) entry.item.classList.toggle("is-active", active);
+        if (active) entry.link.setAttribute("aria-current", "location");
+        else entry.link.removeAttribute("aria-current");
+        if (active && outlineCol && outlineCol.scrollHeight > outlineCol.clientHeight) {
+          var colRect = outlineCol.getBoundingClientRect();
+          var linkRect = entry.link.getBoundingClientRect();
+          if (linkRect.top < colRect.top + 8) outlineCol.scrollTop -= (colRect.top + 8) - linkRect.top;
+          else if (linkRect.bottom > colRect.bottom - 8) outlineCol.scrollTop += linkRect.bottom - (colRect.bottom - 8);
+        }
+      }
+    }
+    function pickActive() {
+      frame = 0;
+      if (sections.length === 0) return;
+      if (pinnedId) {
+        applyActive(pinnedId);
+        return;
+      }
+      var atBottom = window.scrollY > 0 && window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 2;
+      if (atBottom) {
+        applyActive(sections[sections.length - 1].id);
+        return;
+      }
+      var cutoff = Math.min(120, Math.max(48, window.innerHeight * 0.2));
+      var chosen = sections[0].id;
+      for (var i = 0; i < sections.length; i += 1) {
+        if (sections[i].heading.getBoundingClientRect().top <= cutoff) chosen = sections[i].id;
+        else break;
+      }
+      applyActive(chosen);
+    }
+    function scheduleOutline() {
+      if (!frame) frame = requestAnimationFrame(pickActive);
+    }
+    function pinSection(id) {
+      if (!id) return;
+      pinnedId = id;
+      applyActive(id);
+      if (pinTimer) clearTimeout(pinTimer);
+      pinTimer = setTimeout(function () { pinnedId = null; }, 400);
+    }
+    sections.forEach(function (entry) {
+      entry.link.addEventListener("click", function () { pinSection(entry.id); });
+    });
+    window.addEventListener("hashchange", function () {
+      var raw = location.hash ? location.hash.slice(1) : "";
+      var id = raw;
+      try { id = decodeURIComponent(raw); } catch (_) { id = raw; }
+      if (sections.some(function (entry) { return entry.id === id; })) pinSection(id);
+      else scheduleOutline();
+    });
+    window.addEventListener("scroll", scheduleOutline, { passive: true });
+    window.addEventListener("resize", scheduleOutline, { passive: true });
+    pickActive();
+  }
 }());
 </script>`;
 
@@ -814,24 +910,30 @@ const IMAGE_VIEWER_SCRIPT = `
  * `https://…/artifacts/H6Xq`, and `（v10，第 6 轮）` is text after it. marked's own literal link
  * is read again from the cut address, so its rules (trailing punctuation, `www.`) apply to the cut
  * one; the lexer goes on from the link's shorter `raw`, reading the rest as text.
+ *
+ * Registered as a `MarkedExtension` plain object rather than a `Tokenizer` subclass because
+ * `Marked.use()` merges enumerable own properties onto `defaults.tokenizer` alongside
+ * `markedCjkFriendly()`.
  */
-class PageTokenizer extends Tokenizer {
-  override url(src: string): Tokens.Link | undefined {
-    const link = super.url(src);
-    if (!link) return link;
-    const cut = bareLinkBeforeFullWidthPunctuation(link.raw);
-    return cut === link.raw ? link : super.url(cut);
-  }
-}
+const pageBareLinkExtension: MarkedExtension = {
+  tokenizer: {
+    url(src: string): Tokens.Link | undefined {
+      const link = Tokenizer.prototype.url.call(this, src);
+      if (!link) return link;
+      const cut = bareLinkBeforeFullWidthPunctuation(link.raw);
+      return cut === link.raw ? link : Tokenizer.prototype.url.call(this, cut);
+    },
+  },
+};
 
 /**
  * The page for `markdown`, served at `<entry>.html` beside its source (`entry`, the version's
- * Markdown file: its directory decides the fonts' relative address).
+ * Markdown file).
  */
-export function renderMarkdownToHtml(markdown: string, title: string, entry = ""): string {
+export function renderMarkdownToHtml(markdown: string, title: string, _entry = ""): string {
   const outline: OutlineItem[] = [];
   const seen = new Map<string, number>();
-  const renderer = new marked.Renderer();
+  const renderer = new Renderer();
   renderer.heading = function ({ tokens, depth }: Tokens.Heading): string {
     const html = this.parser.parseInline(tokens);
     const plain = html.replace(/<[^>]+>/g, "").trim();
@@ -844,15 +946,21 @@ export function renderMarkdownToHtml(markdown: string, title: string, entry = ""
   };
 
   // As written: raw HTML is kept (the content origin is the boundary, not a sanitizer).
-  const html = marked.parse(markdown, { async: false, gfm: true, breaks: true, renderer, tokenizer: new PageTokenizer() });
+  // Both `pageBareLinkExtension` (full-width bare-link cutoff) and `markedCjkFriendly()`
+  // (CJK-friendly `**` / `*` / `~~` flanking rules matching chat's `remark-cjk-friendly`)
+  // extend the per-call `Marked` tokenizer without shared mutable state across requests.
+  const parser = new Marked(
+    { async: false, gfm: true, breaks: true, renderer },
+    pageBareLinkExtension,
+    markedCjkFriendly(),
+  );
+  const html = parser.parse(markdown, { async: false });
 
   const outlineNav = outline.length > 0
     ? `<aside class="outline-col"><nav class="outline" aria-label="Outline"><div class="outline-title">Outline</div><ol>${outline
         .map((item) => `<li class="lv${item.level}"><a href="#${item.id}" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</a></li>`)
         .join("")}</ol></nav></aside>`
     : "";
-
-  const up = "../".repeat(entry.split("/").length - 1);
 
   return `<!doctype html>
 <html lang="${pageLangOf(markdown)}">
@@ -861,7 +969,7 @@ export function renderMarkdownToHtml(markdown: string, title: string, entry = ""
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(title)}</title>
 <style>
-${fontFaces(up)}
+${fontFaces()}
 ${FONT_VARIABLES}
   * { box-sizing: border-box; }
   :root[data-raft-surface="dark"] { color-scheme: dark; }
@@ -880,9 +988,12 @@ ${FONT_VARIABLES}
   nav.outline { border-left: 1px solid ${HAIRLINE}; padding-left: 1rem; font-size: 0.875rem; }
   nav.outline .outline-title { font-size: 13px; font-weight: 700; color: ${HINT}; margin-bottom: 0.5rem; }
   nav.outline ol { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.375rem; }
+  nav.outline li { position: relative; }
   nav.outline a { display: block; font-size: 13px; font-weight: 500; color: ${MUTED}; text-decoration: none;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   nav.outline a:hover { color: ${INK}; }
+  nav.outline a.is-active { color: ${INK}; font-weight: 600; }
+  nav.outline li.is-active::before { content: ""; position: absolute; left: calc(-1rem - 1px); top: 0.125rem; bottom: 0.125rem; width: 2px; border-radius: 1px; background: ${INK}; }
   nav.outline li.lv2 { padding-left: 0.9rem; }
   nav.outline li.lv3 { padding-left: 1.8rem; }
   .doc p { margin: 0 0 .75rem; }

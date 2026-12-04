@@ -51,7 +51,7 @@ export function attachmentArtifactPushDir(filePath: string): { dir: string; copy
 }
 
 /** The file's sha256 and its first bytes (where an HTML page's `<title>` is), read in chunks. */
-function hashAndHead(filePath: string): { sha256: string; head: Uint8Array } {
+export function hashAndHead(filePath: string): { sha256: string; head: Uint8Array } {
   const hash = createHash("sha256");
   const chunk = Buffer.alloc(1024 * 1024);
   let head: Uint8Array | null = null;
@@ -75,12 +75,20 @@ function hashAndHead(filePath: string): { sha256: string; head: Uint8Array } {
  * once it went through. Any other file is never held, nor any file where
  * Artifacts isn't known to be on.
  */
-export async function attachmentArtifactHold(ctx: Pick<CommandContext, "env" | "now">, agentId: string, filePath: string, target: string): Promise<AttachmentArtifactHold> {
+export async function attachmentArtifactHold(
+  ctx: Pick<CommandContext, "env" | "now">,
+  agentId: string,
+  filePath: string,
+  target: string,
+  /** Told the hold's key when it holds (the continuation pilot asks instead, and forgets it). */
+  onHeld?: (key: string) => void,
+): Promise<AttachmentArtifactHold> {
   const path = resolve(filePath);
   if (!attachmentPrefersArtifact(basename(path)) || appEnabledPerEnv(ctx.env ?? {}, "artifacts") !== true) return { release: async () => undefined };
   const { sha256, head } = hashAndHead(path);
+  const store = heldOnceStore(agentId, "attachment_upload_page", ctx.env);
   return holdAttachmentForArtifact({ filename: basename(path), target, sha256, head }, {
-    store: heldOnceStore(agentId, "attachment_upload_page", ctx.env),
+    store: onHeld ? { ...store, hold: (key: string, at: number) => { onHeld(key); store.hold(key, at); } } : store,
     path,
     push: attachmentArtifactPushDir(path),
     ...(ctx.now ? { now: ctx.now } : {}),

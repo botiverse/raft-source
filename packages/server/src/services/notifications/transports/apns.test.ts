@@ -390,6 +390,23 @@ test("a test notification carries testId at the top level", () => {
   assert.equal("testId" in apnsAlertRequest(channelNotification(), 1).body, false);
 });
 
+test("sampled deliveryId travels at top level, survives payload truncation, and is absent when unsampled", () => {
+  const deliveryId = "11111111-2222-4333-8444-555555555555";
+  const built = channelNotification();
+  const unsampled = apnsAlertRequest(built, 1);
+  const explicitUndefined = apnsAlertRequest(built, 1, { deliveryId: undefined });
+  assert.equal("deliveryId" in unsampled.body, false, "unsampled payload omits deliveryId completely");
+  assert.equal(JSON.stringify(unsampled.body), JSON.stringify(explicitUndefined.body), "byte-for-byte identical when unsampled");
+
+  const sampled = apnsAlertRequest(built, 1, { deliveryId });
+  assert.equal(sampled.body.deliveryId, deliveryId);
+
+  const oversized = apnsAlertRequest(oversizedTaskNotification(), 99, { serverBadge: 12, previewKeySet: 2, deliveryId });
+  const size = Buffer.byteLength(JSON.stringify(oversized.body), "utf8");
+  assert.ok(size <= APNS_PAYLOAD_MAX_BYTES, `oversized body with deliveryId is ${size} bytes`);
+  assert.equal(oversized.body.deliveryId, deliveryId, "fitApnsBody preserves deliveryId while shrinking text");
+});
+
 test("background sync and retract go as content-available pushes with priority 5 and no collapse id", async () => {
   await withConfiguredApns(async (requests) => {
     await apnsTransport.send(TARGET, apnsBackgroundRequest({ type: "sync", badge: 4 }));

@@ -62,7 +62,7 @@ test("a valid card parses with its defaults filled in, and a card of the v1 elem
   assert.equal(linkCardV2Schema.safeParse(tree).success, true);
 });
 
-test("a Button's open is tab or beside (web_preview_v0), optional, and nothing else", () => {
+test("a Button's open is tab or beside, optional, and nothing else", () => {
   const withOpen = (open: unknown) => withElements({
     root: { type: "Stack", props: {}, children: ["go"] },
     go: { type: "Button", props: { label: "Open preview", action: { kind: "navigate", url: "https://preview.example.com/" }, open } },

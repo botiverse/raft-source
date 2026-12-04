@@ -8,7 +8,7 @@ import { lockJointPostingAuthority } from "../lib/channelActorPermissions";
 import { openTestApp } from "../test/integration/app";
 import { createSeed } from "../test/integration/seed";
 import { connected } from "../test/jointHumanMembershipScenarios";
-import { skipJointRealPg, withJointRealPgDatabase } from "../test/jointRealPgDatabase";
+import { createJointRealPgClient, createJointRealPgPool, skipJointRealPg, withJointRealPgDatabase } from "../test/jointRealPgDatabase";
 import { installRisingWaveReadReferences } from "../test/risingWaveReadReference";
 import { createAgent } from "./agentService";
 import { addAgent } from "./channelService";
@@ -47,8 +47,7 @@ async function concurrentJointSends(databaseUrl: string, forSend: boolean): Prom
   const sender = (name: string) => {
     const url = new URL(databaseUrl);
     url.searchParams.set("application_name", name);
-    const pool = new pg.Pool({ connectionString: url.toString(), max: 1 });
-    pool.on("error", () => {});
+    const pool = createJointRealPgPool({ connectionString: url.toString(), max: 1 }, name);
     pools.push(pool);
     return drizzle(pool, { schema });
   };
@@ -75,7 +74,7 @@ async function concurrentJointSends(databaseUrl: string, forSend: boolean): Prom
     await aHoldsJ.promise;
     const sendB = send(dbB, agentB.id, async () => {});
     // B queues: on J (old order, after taking the row shared) or on the row (new order).
-    const observer = new pg.Client({ connectionString: databaseUrl });
+    const observer = createJointRealPgClient({ connectionString: databaseUrl }, "joint-send-posting-observer");
     await observer.connect();
     try {
       const deadline = Date.now() + 10_000;
@@ -99,7 +98,7 @@ test.skipIf(skipJointRealPg)("two sends into one computed-membership Joint queue
   await withJointRealPgDatabase("joint_send_lock_order", async (url) => {
     installRisingWaveReadReferences();
     __setOrdinaryMessageOutboundAuthorizationResolverForTests(async () => null);
-    const app = await openTestApp(url, 0, { taskV2ConversationsFlagDefaultEnabled: true });
+    const app = await openTestApp(url, 0);
     try {
       const fixed = await concurrentJointSends(url, true);
       assert.deepEqual(fixed.map((result) => result.status), ["fulfilled", "fulfilled"], "both sends commit");

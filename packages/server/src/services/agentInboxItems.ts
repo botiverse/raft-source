@@ -9,6 +9,8 @@
 // `status = 'delivered'` (with `consumed_via`); a reminder revision's ack row.
 // Nothing here adds another. Every query is scoped to the acting agent in
 // SQL, so another agent's item and an unknown one take the same path (D6).
+import { appNotificationWakeRulesEnabled, appTopicKey, unfollowedAppTopicKeys } from "./agentAppNotificationChoices";
+import { resolveOAuthClientByKey } from "./oauthClientKeys";
 import { and, asc, desc, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
 import {
   AGENT_INBOX_APP_TARGET_PREFIX,
@@ -17,11 +19,13 @@ import {
   AGENT_INBOX_OBJECT_REF_MAX_CHARS,
   AGENT_INBOX_OBJECT_REF_PATTERN,
   agentInboxPreview,
-  AGENT_INBOX_READ_MAX_CHARS,
+  AGENT_INBOX_READ_MAX_BYTES,
+  agentReadTextSize,
   AGENT_INBOX_READ_REMAINING_CAP,
   AGENT_INBOX_REMINDER_TARGET_PREFIX,
   RAFT_TASK_REF_SEPARATOR,
   foldAgentOneLineText,
+  groupAgentInboxRows,
   renderThirdPartyInertText,
   type AgentApiInboxAckRef,
   type AgentApiInboxItemRow,
@@ -34,11 +38,13 @@ import { agents, channels, messages, oauthClients, tasks, thirdPartyAgentEvents,
 import { resolveAgentTaskRefConversation, taskRefOfMessageTarget } from "../routes/agentWritableTarget";
 import { isThreadTarget, resolveOrCreateThreadTarget } from "./agentThreadTarget";
 import * as channelService from "./channelService";
+import { countAgentMutedPeriodUnreadForChannels } from "./channelUnmuteWindow";
 import { THIRD_PARTY_EVENT_APP_COLUMNS, buildThirdPartyAgentMessage } from "./oauthService";
 import { filterReadableSystemAppEvents } from "./systemAppDeliveryGuards";
 import { localConversationIds } from "./visibilityService";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
 import { NOT_ITEM_SYSTEM_APPS, appEventInboxItemTarget, type InboxItemsLaunch } from "./inboxItemsLaunch";
+import { appItemRowFields } from "./appEventInboxRow";
 
 // ---------------------------------------------------------------------------
 // Switch and launch (inboxItemsLaunch.ts)
@@ -181,9 +187,19 @@ export async function renderRelatedTargets(serverId: string, agentId: string, ch
   for (const row of rows) {
     try {
       if (!await channelService.canAgentAccessChannel(row.id, agentId)) continue;
-      if (row.type === "thread" && row.parentChannelId && row.parentMessageId) {
-        const parent = await channelService.resolveAgentFacingChannelRef(serverId, agentId, row.parentChannelId);
-        if (parent) refs.set(row.id, `${parent}:${row.parentMessageId.slice(0, 8)}`);
+      if (row.type === "thread") {
+        // A joint thread's local copy stores no parent ids: resolveThreadParent
+        // reads them from this server's projection (canonical parent message,
+        // this server's parent copy), the same `#parent:<msg8>` the agent's
+        // message headers and `message read` use. Only the agent's own
+        // server's copy: never another server's (host's, sender's) row.
+        const parentOf = row.parentChannelId && row.parentMessageId
+          ? { parentChannelId: row.parentChannelId, parentMessageId: row.parentMessageId }
+          : row.serverId === serverId
+            ? await channelService.resolveThreadParent({ id: row.id, serverId, parentMessageId: row.parentMessageId })
+            : null;
+        const parent = parentOf ? await channelService.resolveAgentFacingChannelRef(serverId, agentId, parentOf.parentChannelId) : null;
+        if (parent && parentOf) refs.set(row.id, `${parent}:${parentOf.parentMessageId.slice(0, 8)}`);
         continue;
       }
       if (row.type === "task" && row.parentChannelId && row.taskNumber != null) {
@@ -202,6 +218,43 @@ export async function renderRelatedTargets(serverId: string, agentId: string, ch
     if (ref) out.set(id, ref);
   }
   return out;
+}
+
+/**
+ * Messages about to be pushed to a managed daemon (renderPushedMessages, after
+ * withInboxItemTargets): an app event that is an inbox item and kept a related
+ * conversation (`object.conversation`, `related_channel_id`) gets
+ * `third_party_event.related_target`, the conversation as the agent addresses
+ * it now (renderRelatedTargets: only one the agent can still open on its own
+ * server, a joint's projected to it; never another server's). The daemon hands
+ * the notice to the agent's Worker holding exactly that conversation, else to
+ * the agent; older daemons ignore it. Never throws: on a failure the events go
+ * without it, to the agent.
+ */
+export async function withRelatedTargets<M extends { third_party_event?: { id: string; inbox_item_target?: string; related_target?: string } | null }>(
+  messages: readonly M[],
+  agentId: string,
+  serverId: string | undefined,
+): Promise<M[]> {
+  const ids = [...new Set(messages.flatMap((message) => (message.third_party_event?.id && message.third_party_event.inbox_item_target ? [message.third_party_event.id] : [])))];
+  if (ids.length === 0 || !serverId) return [...messages];
+  try {
+    const rows = await getDb().select({ id: thirdPartyAgentEvents.id, relatedChannelId: thirdPartyAgentEvents.relatedChannelId })
+      .from(thirdPartyAgentEvents)
+      .where(and(eq(thirdPartyAgentEvents.agentId, agentId), inArray(thirdPartyAgentEvents.id, ids)));
+    const channelOf = new Map(rows.flatMap((row) => (row.relatedChannelId ? [[row.id, row.relatedChannelId] as const] : [])));
+    if (channelOf.size === 0) return [...messages];
+    const rendered = await renderRelatedTargets(serverId, agentId, [...channelOf.values()]);
+    return messages.map((message) => {
+      const event = message.third_party_event;
+      const channelId = event?.inbox_item_target ? channelOf.get(event.id) : undefined;
+      const target = channelId ? rendered.get(channelId) : undefined;
+      return event && target ? { ...message, third_party_event: { ...event, related_target: target } } : message;
+    });
+  } catch (err) {
+    console.warn("[AgentInboxItems] related targets not added to a push", serializeErrorForLog(err));
+    return [...messages];
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -245,20 +298,42 @@ async function messageFactsBySeq(seqs: readonly number[]): Promise<Map<number, M
 
 /** The `inbox check` rows for one page of the conversation list, in its order. */
 export async function conversationItemRows(input: {
+  agentId?: string;
+  /** The agent's server (muted-period counts honour its plan's history cutoff). */
+  serverId: string;
   items: readonly import("./channelService").AgentInboxConversation[];
   pageRows: readonly channelService.AgentInboxChainRow[];
   /** 00:00 UTC of the launch day: a row whose latest message is older is pre-launch (as conversationsBefore decides). */
   preLaunchBefore: Date | null;
 }): Promise<AgentApiInboxItemRow[]> {
-  const facts = await messageFactsBySeq([
-    ...input.items.map((item) => item.activitySeq),
-    ...input.pageRows.map((row) => row.firstUnreadSeq ?? 0),
+  const mutedChannels = input.agentId
+    ? input.items.flatMap((item, index) => {
+      const chain = input.pageRows[index];
+      const conversationKind = item.conversationKind === "task" ? "task" : item.kind === "dm" ? "dm" : item.kind === "thread" ? "thread" : "channel";
+      if (conversationKind !== "channel" || item.unread <= 0 || !chain) return [];
+      return [{
+        channelId: chain.targetId,
+        storageChannelId: chain.storageChannelId,
+        lastReadSeq: item.lastReadSeq,
+      }];
+    })
+    : [];
+  const [facts, mutedCounts] = await Promise.all([
+    messageFactsBySeq([
+      ...input.items.map((item) => item.activitySeq),
+      ...input.pageRows.map((row) => row.firstUnreadSeq ?? 0),
+    ]),
+    input.agentId && mutedChannels.length > 0
+      ? countAgentMutedPeriodUnreadForChannels({ agentId: input.agentId, serverId: input.serverId, channels: mutedChannels })
+      : Promise.resolve(new Map<string, number>()),
   ]);
   return input.items.map((item, index) => {
     const chain = input.pageRows[index];
     const latest = facts.get(item.activitySeq);
     const firstUnread = chain?.firstUnreadSeq ? facts.get(chain.firstUnreadSeq) : undefined;
     const conversationKind = item.conversationKind === "task" ? "task" : item.kind === "dm" ? "dm" : item.kind === "thread" ? "thread" : "channel";
+    const rawMutedPeriodUnread = chain ? mutedCounts.get(chain.targetId) ?? 0 : 0;
+    const mutedPeriodUnread = rawMutedPeriodUnread > 0 ? Math.min(rawMutedPeriodUnread, item.unread) : 0;
     return {
       target: item.target,
       kind: "conversation",
@@ -268,11 +343,14 @@ export async function conversationItemRows(input: {
       lastReadSeq: item.lastReadSeq,
       activitySeq: item.activitySeq,
       unread: item.unread,
+      ...(mutedPeriodUnread > 0 ? { mutedPeriodUnread } : {}),
       latestSender: latest?.senderName ? { name: latest.senderName, type: latest.senderType } : null,
       ...agentInboxPreview(latest?.content, latest?.inert ?? false),
       firstUnreadAt: firstUnread?.createdAt ?? null,
       latestAt: item.latestAt,
       preLaunch: input.preLaunchBefore !== null && item.latestAt !== null && Date.parse(item.latestAt) < input.preLaunchBefore.getTime(),
+      ...(item.waitingSince ? { waitingSince: item.waitingSince } : {}),
+      ...(conversationKind === "task" && item.waiting ? { waiting: item.waiting } : {}),
     };
   });
 }
@@ -324,8 +402,13 @@ export async function listAgentAppItemGroups(input: { agentId: string; launch: I
     .orderBy(desc(thirdPartyAgentEvents.createdAt), desc(thirdPartyAgentEvents.id))
     .limit(APP_LISTING_EVENT_SCAN);
   const readable = await filterReadableSystemAppEvents(scanned, (row) => row.event);
+  // #proj-apps:#101 (RFC 081 §15.6, D26): an unfollowed Topic is not listed,
+  // where the wake rules are on. Its events stay queued and expire as usual
+  // (an App's read query still answers queued, D18).
+  const unfollowed = await unfollowedTopicsWhereRulesOn(input.agentId, readable, now);
   const groups = new Map<string, EventWithApp[]>();
   for (const row of readable) {
+    if (unfollowed && row.event.clientId !== null && row.event.objectRef !== null && unfollowed.has(appTopicKey(row.event.clientId, row.event.objectRef))) continue;
     // The rule the push to the daemon applies too (inbox_item_target); the query above only narrows the scan.
     const key = appEventInboxItemTarget(row.event, row.clientKey, input.launch);
     if (key === null) continue;
@@ -336,14 +419,27 @@ export async function listAgentAppItemGroups(input: { agentId: string; launch: I
   return [...groups.values()];
 }
 
+/** The agent's unfollowed Topics, when any listed event is an App's about a Topic and the flag is on for its server; else null. */
+async function unfollowedTopicsWhereRulesOn(agentId: string, rows: readonly EventWithApp[], now: Date): Promise<Set<string> | null> {
+  const topicEvent = rows.find((row) => row.event.clientId !== null && row.event.objectRef !== null);
+  if (!topicEvent) return null;
+  if (!await appNotificationWakeRulesEnabled(topicEvent.event.serverId)) return null;
+  const keys = await unfollowedAppTopicKeys(agentId, now);
+  return keys.size > 0 ? keys : null;
+}
+
 /**
  * The agent's app items and fallback items (listAgentAppItemGroups), newest
  * activity first, at most AGENT_INBOX_MAX_APP_ROWS (the rest counted in
  * `omitted`), each naming its related conversation when the agent can open it.
+ * Where app_notification_wake_rules_v0 is on for the server, a row whose
+ * latest event has a title also carries the §15.3 fields (appItemRowFields:
+ * the latest title, the Topic's name and state); off, the rows are as before.
  */
 export async function listAgentAppItems(input: { serverId: string; agentId: string; launch: InboxItemsLaunch; now?: Date }): Promise<AppItemListing> {
   const ordered = await listAgentAppItemGroups(input);
   const listed = ordered.slice(0, AGENT_INBOX_MAX_APP_ROWS);
+  const topicRows = listed.some((group) => group[0]!.event.title !== null) && await appNotificationWakeRulesEnabled(input.serverId);
   const related = await renderRelatedTargets(
     input.serverId,
     input.agentId,
@@ -367,6 +463,7 @@ export async function listAgentAppItems(input: { serverId: string; agentId: stri
       firstUnreadAt: oldest.event.createdAt.toISOString(),
       latestAt: latest.event.createdAt.toISOString(),
       preLaunch: false,
+      ...(topicRows ? appItemRowFields(group.map((row) => row.event)) : {}),
     };
   });
   return { rows, omitted: Math.max(0, ordered.length - listed.length) };
@@ -376,7 +473,8 @@ export async function listAgentAppItems(input: { serverId: string; agentId: stri
 async function appSource(appKey: string): Promise<{ clientId: string } | { systemApp: `system.${string}` } | null> {
   if (!isItemAppKey(appKey)) return null;
   if (appKey.startsWith("system.")) return { systemApp: appKey as `system.${string}` };
-  const [client] = await getDb().select({ id: oauthClients.id }).from(oauthClients).where(eq(oauthClients.clientId, appKey)).limit(1);
+  // RFC 084 §4: through the App's aliases too, as the follow and mute routes resolve it.
+  const client = await resolveOAuthClientByKey(appKey);
   return client ? { clientId: client.id } : null;
 }
 
@@ -531,16 +629,18 @@ export function dismissReadSeq(row: channelService.AgentInboxChainRow): number {
 }
 
 /**
- * Entries that fit one page: in order, while their content stays within
- * AGENT_INBOX_READ_MAX_CHARS, and always the first (given whole, whatever its
- * size). The server consumes exactly what this returns.
+ * App and reminder entries that fit one page: in order, while their content
+ * stays within AGENT_INBOX_READ_MAX_BYTES (UTF-8, the read page measure of
+ * agentReadPage.ts), and always the first (given whole, whatever its size).
+ * The server consumes exactly what this returns. A conversation's page is
+ * cut by the history read (serveAgentHistoryRead), on the printed rows.
  */
-export function withinPageBudget<T>(entries: readonly T[], contentOf: (entry: T) => string, maxChars = AGENT_INBOX_READ_MAX_CHARS): T[] {
+export function withinPageBudget<T>(entries: readonly T[], contentOf: (entry: T) => string): T[] {
   const out: T[] = [];
   let used = 0;
   for (const entry of entries) {
-    const size = contentOf(entry).length;
-    if (out.length > 0 && used + size > maxChars) break;
+    const size = agentReadTextSize(contentOf(entry)).bytes;
+    if (out.length > 0 && used + size > AGENT_INBOX_READ_MAX_BYTES) break;
     out.push(entry);
     used += size;
   }
@@ -706,21 +806,23 @@ export function reminderEntry(fire: ReminderFire): Record<string, unknown> & { c
 // Rows in list order
 
 /**
- * Page 1: reminder rows first (they need an ack), then app rows and
- * conversation rows by latest activity, newest first. Later pages:
- * conversation rows only.
+ * Page 1: the conversations a person is waiting on first (the list leads
+ * with them, the longest wait first: shared groupAgentInboxRows), then
+ * reminder rows (they need an ack), then app rows and the other conversation
+ * rows by latest activity, newest first. Later pages: conversation rows only.
  */
 export function orderInboxItemRows(input: { reminders: readonly AgentApiInboxItemRow[]; apps: readonly AgentApiInboxItemRow[]; conversations: readonly AgentApiInboxItemRow[] }): AgentApiInboxItemRow[] {
   const at = (row: AgentApiInboxItemRow) => (row.latestAt ? Date.parse(row.latestAt) : 0);
+  const { waiting, others: conversations } = groupAgentInboxRows(input.conversations);
   // A merge, not a sort: conversations keep the list's own order (activity
   // seq), and each app row goes before the first conversation older than it.
   const apps = [...input.apps].sort((a, b) => at(b) - at(a));
   const merged: AgentApiInboxItemRow[] = [];
   let next = 0;
-  for (const conversation of input.conversations) {
+  for (const conversation of conversations) {
     while (next < apps.length && at(apps[next]!) > at(conversation)) merged.push(apps[next++]!);
     merged.push(conversation);
   }
   merged.push(...apps.slice(next));
-  return [...input.reminders, ...merged];
+  return [...waiting, ...input.reminders, ...merged];
 }

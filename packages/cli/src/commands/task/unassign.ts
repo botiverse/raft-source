@@ -24,6 +24,7 @@ import { PEER_KIND_OPTION, type TargetAliasOpts } from "../_target";
 import { formatTaskAssigned } from "./_format";
 import { resolveTaskWriteAddress, TASK_REF_ARGUMENT } from "./_taskAddress";
 import { exitIfHeldTaskWrite } from "../freshness/_taskHold";
+import { defineTaskWrite, runTaskWrite, taskViewCheck, taskWriteFlags } from "./_taskWriteContinuation";
 
 interface UnassignOpts extends TargetAliasOpts {
   number: string;
@@ -52,6 +53,40 @@ function validateUnassignOpts(refArg: string | undefined, opts: Partial<Unassign
   return { channel, taskNumber, expectedRevision };
 }
 
+/** `raft task unassign`'s request and what it prints for the response; held in the continuation pilot, a question (_taskWriteContinuation.ts). */
+export const TASK_UNASSIGN_WRITE = defineTaskWrite({
+  name: "task unassign",
+  action: "task_assign",
+  verb: "unassign",
+  send: (ctx, agentContext, body: AgentApiTaskAssignBody) => createAgentApiSurfaceClient(ctx.createApiClient(agentContext)).tasks.assign(body),
+  finish(ctx, agentId, body, res) {
+    if (!res.ok) {
+      const rateLimited = rateLimitedResponseError(res);
+      if (rateLimited) throw rateLimited;
+      throw new CliError({
+        code: res.status >= 500 ? "SERVER_5XX" : "ASSIGN_FAILED",
+        message: res.error ?? `HTTP ${res.status}`,
+        // The refusal's step (its `next`, in the CLI form): the error names no command.
+        suggestedNextAction: res.suggestedNextAction ?? undefined,
+      });
+    }
+    if (!res.data) {
+      throw new CliError({
+        code: "INVALID_JSON_RESPONSE",
+        message: "Agent API taskAssign returned an empty response body",
+      });
+    }
+    exitIfHeldTaskWrite(ctx, agentId, "task_assign", body, res.data);
+    writeText(ctx.io, formatTaskAssigned(body.task_number, null, res.data.taskRef), NL);
+  },
+  rerun: (body) => `raft task unassign ${taskWriteFlags([
+    ["--target", body.channel],
+    ["--number", body.task_number],
+    ["--expected-revision", body.expected_revision],
+  ])}`,
+  check: (body) => taskViewCheck(body),
+});
+
 export const taskUnassignCommand = defineCommand(
   {
     name: "unassign",
@@ -72,33 +107,13 @@ export const taskUnassignCommand = defineCommand(
   async (ctx, refArg: string | undefined, opts: Partial<UnassignOpts> = {}) => {
     const { channel, taskNumber, expectedRevision } = validateUnassignOpts(refArg, opts);
     const agentContext = ctx.loadAgentContext();
-    const client = ctx.createApiClient(agentContext);
     const body: AgentApiTaskAssignBody = {
       channel,
       task_number: taskNumber,
       assignee: null,
       ...(expectedRevision !== undefined ? { expected_revision: expectedRevision } : {}),
     };
-    const agentApi = createAgentApiSurfaceClient(client);
-    const res = await agentApi.tasks.assign(body);
-    if (!res.ok) {
-      const rateLimited = rateLimitedResponseError(res);
-      if (rateLimited) throw rateLimited;
-      throw new CliError({
-        code: res.status >= 500 ? "SERVER_5XX" : "ASSIGN_FAILED",
-        message: res.error ?? `HTTP ${res.status}`,
-        // The refusal's step (its `next`, in the CLI form): the error names no command.
-        suggestedNextAction: res.suggestedNextAction ?? undefined,
-      });
-    }
-    if (!res.data) {
-      throw new CliError({
-        code: "INVALID_JSON_RESPONSE",
-        message: "Agent API taskAssign returned an empty response body",
-      });
-    }
-    exitIfHeldTaskWrite(ctx, agentContext.agentId, "task_assign", body, res.data);
-    writeText(ctx.io, formatTaskAssigned(taskNumber, null, res.data.taskRef), NL);
+    await runTaskWrite(ctx, agentContext, TASK_UNASSIGN_WRITE, body);
   },
 );
 

@@ -16,6 +16,7 @@
 import { currentDate, type PaywallHitVia, type ServerId } from "@botiverse/raft-shared";
 import type { DatabaseTransaction } from "../db/index";
 import type { AppPaywallHit } from "./apps";
+import { noteAgentUploadQuotaBlock } from "../services/agentHistoryBlocks";
 import { agentUploadUpgradeHint } from "../services/agentUploadUpgradeHint";
 import type { UpgradeCardUploadSubject } from "../services/agentUpgradeCardService";
 import {
@@ -32,6 +33,7 @@ import {
 } from "../services/fileUploadQuotaService";
 
 export { FileUploadQuotaExceededError };
+export { checkArtifactStorageReuse } from "../services/fileUploadQuotaService";
 export type { DatabaseTransaction, FileUploadQuotaExceededResponse, FileUploadQuotaRefusalReader, FileUploadQuotaReservation as FileUploadReservation, UpgradeCardUploadSubject };
 
 /**
@@ -65,8 +67,8 @@ export function releaseFileUploadInTransaction(tx: DatabaseTransaction, reservat
 }
 
 /** Refuse up front (throws FileUploadQuotaExceededError) when `bytes` would not fit; reserves nothing. */
-export function checkFileUploadQuota(serverId: ServerId, bytes: number): Promise<void> {
-  return assertFileUploadQuotaAvailable(serverId, bytes, currentDate());
+export function checkFileUploadQuota(serverId: ServerId, bytes: number, reusedHashes?: readonly string[]): Promise<void> {
+  return assertFileUploadQuotaAvailable(serverId, bytes, currentDate(), reusedHashes);
 }
 
 /**
@@ -106,6 +108,16 @@ export function agentQuotaUpgradeHint(input: {
     gate: "upload_monthly_quota",
     uploadSubject: input.subject,
   });
+}
+
+/**
+ * Counts an agent's write the monthly quota refused, for the upload dialog's
+ * "your agents ran into this N times in the past 7 days" (task
+ * #proj-commercial:#25): one per agent, conversation (`channelId`, or none)
+ * and UTC day. Fire-and-forget; never throws.
+ */
+export function noteAgentUploadQuotaRefusal(input: { serverId: ServerId; agentId: string; channelId: string | null }): void {
+  noteAgentUploadQuotaBlock({ serverId: input.serverId, agentId: input.agentId, conversationId: input.channelId });
 }
 
 /**

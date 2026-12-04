@@ -12,12 +12,15 @@ import { writeSidebarCollapsedSection, writeSidebarCustomSectionCollapsed } from
 import type { SidebarCollapsedSection } from "../../../components/layout/sidebarCollapsedSections";
 import { capturePointAnchor } from "../../../components/ui/popupAnchor";
 import type { LongPressCoords } from "../../../hooks/useLongPress";
+import { sidebarRowKeyOf } from "../sidebarContextMenu";
 import type { CtxMenu } from "../sidebarContextMenu";
 import { arraysEqual, reconcileOrderIds } from "../sidebarOrderIds";
 import { expandSidebarSections } from "../expandSidebarSections";
 import type { SidebarData } from "./useSidebarData";
 import type { SidebarViewState } from "./useSidebarViewState";
 import { useShortcutLayer } from "../../../features/shortcuts/useShortcutLayer";
+import { trackSidebarRowAction } from "../sidebarActionTracking";
+import { trackSidebarAction } from "../../../analytics/entries";
 
 /* oxlint-disable react-doctor/no-derived-state, react-doctor/no-adjust-state-on-prop-change, react-doctor/no-event-handler --
  * this state and these effects were the single Sidebar component's own (#proj-frontend:#27); the rules
@@ -35,12 +38,12 @@ export function useSidebarSync(data: SidebarData, view: SidebarViewState) {
   const {
     dmChannels, channels, channelRowsDisplayOnlyRef, userId, serverId, serversCount, sidebarOrder,
     updateSidebarOrder, hasLocalUnread, loadInbox, navigate, location, loadServerUnreadSummary, ctxMenu,
-    setCtxMenu, setMoveToSectionMenuOpen,
+    setCtxMenu, sidebarSelectingRef,
   } = data;
   const {
     setSectionCtxMenu, sectionCtxMenu, setSidebarSurfaceCtxMenu, sidebarSurfaceCtxMenu,
     setCollapsedCustomSections, setCtxMenuClickShielded, ctxMenuShieldTimerRef, setShowUserMenu,
-    showUserMenu, setCollapsed,
+    showUserMenu, setCollapsed, collapsed, collapsedCustomSections,
   } = view;
 
   // Server-switch inbox reset. The first eligible run is skipped: boot is
@@ -60,13 +63,16 @@ export function useSidebarSync(data: SidebarData, view: SidebarViewState) {
   // Agent Lounge v0: a closed Lounge row is kept the same way, its channel id
   // in `hiddenDmIds` (the server accepts Lounge ids there).
   const closedDmIds = useMemo(() => new Set(sidebarOrder.hiddenDmIds), [sidebarOrder.hiddenDmIds]);
-  const closeDm = useCallback((dmId: string) => {
+  // Several ids in one write: an agent's row that stands for its Lounge too
+  // closes both (Agent Lounge v0), else the Lounge would take its place.
+  const closeDm = useCallback((...dmIds: string[]) => {
     const current = sidebarOrder.hiddenDmIds;
-    if (current.includes(dmId)) return;
-    void updateSidebarOrder({ hiddenDmIds: [...current, dmId] });
+    const added = dmIds.filter((dmId, index) => !current.includes(dmId) && dmIds.indexOf(dmId) === index);
+    if (added.length === 0) return;
+    void updateSidebarOrder({ hiddenDmIds: [...current, ...added] });
     // Navigate away if the closed DM (or Lounge, on the channel route) is currently active
     const slug = useServerStore.getState().current?.slug;
-    if (slug && (location.pathname === `/s/${slug}/dm/${dmId}` || location.pathname === `/s/${slug}/channel/${dmId}`)) {
+    if (slug && dmIds.some((dmId) => location.pathname === `/s/${slug}/dm/${dmId}` || location.pathname === `/s/${slug}/channel/${dmId}`)) {
       navigate(`/s/${slug}`);
     }
   }, [sidebarOrder.hiddenDmIds, updateSidebarOrder, location.pathname, navigate]);
@@ -99,7 +105,14 @@ export function useSidebarSync(data: SidebarData, view: SidebarViewState) {
   }, [sidebarOrder.dmOrder, dmChannels]);
 
 
+  // A section head's disclosure (sidebar_action_selected collapse_section / expand_section, section_header): the state
+  // it is in when pressed, read from refs so the toggles stay stable for the memo'd heads.
+  const collapsedRef = useRef(collapsed);
+  collapsedRef.current = collapsed;
+  const collapsedCustomRef = useRef(collapsedCustomSections);
+  collapsedCustomRef.current = collapsedCustomSections;
   const toggleSection = useCallback((section: SidebarCollapsedSection) => {
+    trackSidebarAction(collapsedRef.current[section] ? "expand_section" : "collapse_section", "section_header");
     setCollapsed((prev) => {
       const nextValue = !prev[section];
       const next = { ...prev, [section]: nextValue };
@@ -109,6 +122,7 @@ export function useSidebarSync(data: SidebarData, view: SidebarViewState) {
   }, [userId]);
 
   const toggleCustomSection = useCallback((sectionId: string) => {
+    trackSidebarAction(collapsedCustomRef.current[sectionId] ? "expand_section" : "collapse_section", "section_header");
     setCollapsedCustomSections((current) => {
       const nextValue = !current[sectionId];
       writeSidebarCustomSectionCollapsed(userId, sectionId, nextValue);
@@ -230,7 +244,6 @@ export function useSidebarSync(data: SidebarData, view: SidebarViewState) {
   const clearCtxMenu = useCallback(() => setCtxMenu(null), []);
   const closeCtx = useCallback(() => {
     setCtxMenu(null);
-    setMoveToSectionMenuOpen(false);
   }, []);
   // Each menu below is a layer on the registry's stack while open: Esc closes the innermost one (focus stays on
   // its trigger).
@@ -269,7 +282,10 @@ export function useSidebarSync(data: SidebarData, view: SidebarViewState) {
 
   const openCtxMenuAt = useCallback((x: number, y: number, target: Element | null, type: CtxMenu["type"], id: string) => {
     if (type === "channel" && channelRowsDisplayOnlyRef.current) return;
-    setCtxMenu({ anchor: capturePointAnchor(x, y, target), type, id });
+    // While selecting, a long press opens no row menu: a tap ticks the row.
+    if (sidebarSelectingRef.current) return;
+    trackSidebarRowAction("open_menu", { type, id });
+    setCtxMenu({ anchor: capturePointAnchor(x, y, target), type, id, rowKey: sidebarRowKeyOf(target) });
     // Shield against the phantom click that fires after the long-press
     // touchend on iOS PWA standalone mode. Without this, the synthetic
     // click lands on the overlay (or the first menu button, if the finger

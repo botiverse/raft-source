@@ -1,6 +1,6 @@
 import { eq, inArray, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import type { DatabaseExecutor } from "../db/index";
-import { channels, channelConversionJobs, jointChannels, jointChannelServers, messages } from "../db/schema";
+import { channels, channelConversionJobs, jointChannels, jointChannelServers, messages, tasks } from "../db/schema";
 
 /** Storage equivalence only; callers must authorize the local request surface.
  * Resolve in the read statement's snapshot so committing a batch cannot hide
@@ -69,7 +69,7 @@ export function resolvedConversionReadChannelPredicate(
 
 /**
  * Online move (channel_conversion_online_move_v1): while a conversion job is
- * in phase `online_move`, the source channel stays an ordinary channel that
+ * in one of ONLINE_MOVE_ROUTED_PHASES, the source channel stays an ordinary channel that
  * takes writes, but its new root messages are stored in the job's canonical
  * channel; its not yet moved messages stay in the source. This is the ONE
  * predicate for "this root is in an online move, and its canonical is ...":
@@ -92,10 +92,27 @@ export function onlineMoveJobsSql(sourceChannelIds: SQL): SQL {
        AND ${onlineMoveJobCondition(sql`online_job`)}`;
 }
 
+/**
+ * The phases of an online move during which its route is the canonical
+ * channel and its reads are paired: pairing its threads and task
+ * conversations (`online_prepare_threads`), moving forward (`online_move`), moved and
+ * parked for the switch (`online_moved`), and moving back for a cancel
+ * (`online_cancel`), until the final switch either way. The one place that
+ * names them: every route, read and authority check goes through
+ * onlineMoveJobCondition (or isOnlineMovePhase for a job row already read).
+ */
+export const ONLINE_MOVE_ROUTED_PHASES = ["online_prepare_threads", "online_move", "online_moved", "online_cancel"] as const;
+export type OnlineMoveRoutedPhase = typeof ONLINE_MOVE_ROUTED_PHASES[number];
+
+/** Whether a job's phase is one of ONLINE_MOVE_ROUTED_PHASES. */
+export function isOnlineMovePhase(phase: string): phase is OnlineMoveRoutedPhase {
+  return (ONLINE_MOVE_ROUTED_PHASES as readonly string[]).includes(phase);
+}
+
 /** The condition itself, on a channel_conversion_jobs row aliased `job`: in an online move. */
 function onlineMoveJobCondition(job: SQL): SQL {
   return sql`${job}.status IN ('pending', 'running')
-       AND ${job}.phase = 'online_move'
+       AND ${job}.phase IN (${sql.raw(ONLINE_MOVE_ROUTED_PHASES.map((phase) => `'${phase}'`).join(", "))})
        AND ${job}.canonical_channel_id IS NOT NULL`;
 }
 
@@ -104,7 +121,7 @@ function onlineMoveJobCondition(job: SQL): SQL {
  * an online move: joint storage whose people are still the source's ordinary
  * members (the audience moves at the switch), so a joint authority check
  * there has no joint membership to find. Served by
- * idx_channel_conversion_jobs_phase (phase = 'online_move' holds only the
+ * idx_channel_conversion_jobs_phase (the routed phases hold only the
  * in-flight online moves), filtered by canonical id.
  */
 export function isOnlineMoveCanonicalSql(canonicalChannelId: SQLWrapper): SQL {
@@ -119,7 +136,7 @@ export type OnlineMovePair = { sourceChannelId: string; canonicalChannelId: stri
 /**
  * The online move `channelId` takes part in, as its source or its canonical
  * channel, or null. Same condition as onlineMoveJobsSql; served by
- * idx_channel_conversion_jobs_phase (phase = 'online_move': in-flight online
+ * idx_channel_conversion_jobs_phase (the routed phases: in-flight online
  * moves only).
  */
 export async function onlineMovePairForChannel(executor: DatabaseExecutor, channelId: string): Promise<OnlineMovePair | null> {
@@ -158,6 +175,50 @@ export function onlineMoveSourceForChannelSql(channelId: SQLWrapper): SQL {
 export function onlineMoveOtherChannelSql(channelId: SQLWrapper): SQL {
   return sql`(SELECT CASE WHEN pair_job.source_channel_id::uuid = ${channelId} THEN pair_job.canonical_channel_id ELSE pair_job.source_channel_id END::uuid
     FROM (${onlineMovePairSql(channelId)}) pair_job)`;
+}
+
+/**
+ * onlineMoveOtherChannelSql for any conversation an online move splits (the
+ * mover's pairs, onlineMoveMappingSql): the root (source and canonical
+ * channel), and each host thread projection and task conversation projection
+ * with its canonical thread / conversation, either way round (local to
+ * canonical, canonical to local). Paired only while the root's job is in
+ * ONLINE_MOVE_ROUTED_PHASES (the thread's parent message, the task, in its
+ * source or canonical), so other channels' threads are as before. NULL when
+ * `channelId` is in no online move. A scalar SQL expression; each arm is an
+ * index probe (projection by local id, joint by canonical id, the job by
+ * source / canonical id among in-flight online moves), and COALESCE stops at
+ * the first that answers.
+ */
+export function onlineMoveOtherConversationSql(channelId: SQLWrapper): SQL {
+  const inOnlineMove = (conversation: SQL) => sql`EXISTS (
+    SELECT 1 FROM ${channelConversionJobs} conversation_job
+      LEFT JOIN ${messages} parent_message ON ${conversation}.type = 'thread' AND parent_message.id = ${conversation}.parent_message_id
+      LEFT JOIN ${tasks} conversation_task ON ${conversation}.type = 'task' AND conversation_task.id = ${conversation}.task_id
+        AND conversation_task.conversation_channel_id = ${conversation}.id
+     WHERE conversation_job.server_id = projection.server_id
+       AND COALESCE(parent_message.channel_id, conversation_task.channel_id) IN (conversation_job.source_channel_id, conversation_job.canonical_channel_id)
+       AND ${onlineMoveJobCondition(sql`conversation_job`)})`;
+  return sql`COALESCE(
+    ${onlineMoveOtherChannelSql(channelId)},
+    (SELECT authority.canonical_channel_id
+       FROM ${jointChannelServers} projection
+       JOIN ${jointChannels} authority ON authority.id = projection.joint_channel_id
+       JOIN ${channels} canonical_conversation ON canonical_conversation.id = authority.canonical_channel_id
+        AND canonical_conversation.type IN ('thread', 'task')
+      WHERE projection.local_channel_id = ${channelId}
+        AND projection.role = 'host' AND projection.status = 'active'
+        AND ${inOnlineMove(sql`canonical_conversation`)}
+      LIMIT 1),
+    (SELECT projection.local_channel_id
+       FROM ${jointChannels} authority
+       JOIN ${channels} canonical_conversation ON canonical_conversation.id = authority.canonical_channel_id
+        AND canonical_conversation.type IN ('thread', 'task')
+       JOIN ${jointChannelServers} projection ON projection.joint_channel_id = authority.id
+        AND projection.role = 'host' AND projection.status = 'active'
+      WHERE authority.canonical_channel_id = ${channelId}
+        AND ${inOnlineMove(sql`canonical_conversation`)}
+      LIMIT 1))`;
 }
 
 /** onlineMoveJobsSql as a scalar SQL expression: the canonical id for one source id expression, or NULL. */

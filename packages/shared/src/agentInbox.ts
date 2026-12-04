@@ -1,6 +1,7 @@
 import type { AttentionHint } from "./attentionDependencyOracle";
 import { formatHint, RAFT_HINTS } from "./agentOps/hint";
 import { parseAgentTaskRef } from "./agentText/taskRef";
+import { formatAgentSenderRef, type AgentExternalSender } from "./agentMessageText";
 
 const NON_MEMBER_MENTION_REPLY_GUIDANCE =
   "[Raft notice: You were notified as a non-member, so you cannot reply in that channel. If no reply is needed, no action is required. Otherwise, DM the person who mentioned you or join the channel to participate.]";
@@ -57,7 +58,15 @@ export type AgentInboxTargetRow = {
   latestMsgId?: string;
   latestSeq?: number;
   latestSenderName?: string;
+  /** The latest sender is not a Raft account (the message's `external_sender`); printed `slack:"Cindy Z"`, never `@…`. */
+  latestExternalSender?: AgentExternalSender;
   latestSenderType?: "human" | "agent" | "system" | "third_party_app";
+  /**
+   * A person is waiting on the agent here: the timestamp (ISO) of the oldest
+   * held message whose sender is a person and that is in a DM (or a DM
+   * thread) or @mentions the agent (`mentioned`). Absent: nobody waits.
+   */
+  waitingSince?: string;
   flags: AgentInboxFlag[];
   attentionHint?: AttentionHint;
   /**
@@ -83,7 +92,9 @@ export const AGENT_INBOX_TARGET_ROW_KEYS = [
   "latestMsgId",
   "latestSeq",
   "latestSenderName",
+  "latestExternalSender",
   "latestSenderType",
+  "waitingSince",
   "flags",
   "suppressedCount",
   "attentionHint",
@@ -141,7 +152,7 @@ export function formatAgentInboxDelta(
   options: {
     totalPendingMessages?: number;
     /** Task #387: latest-message previews by target (managed runtime notice only). */
-    previews?: ReadonlyMap<string, { senderName?: string; text: string; truncated: boolean }>;
+    previews?: ReadonlyMap<string, { senderName?: string; externalSender?: AgentExternalSender; text: string; truncated: boolean }>;
   } = {},
 ): string {
   const totalPendingMessages = options.totalPendingMessages;
@@ -177,9 +188,9 @@ export function formatAgentInboxDeltaHeader(changedTargets: number, totalPending
  */
 function formatAgentInboxPreviewLine(
   target: string,
-  preview: { senderName?: string; text: string; truncated: boolean },
+  preview: { senderName?: string; externalSender?: AgentExternalSender; text: string; truncated: boolean },
 ): string {
-  const sender = preview.senderName ? ` @${preview.senderName}` : "";
+  const sender = preview.senderName ? ` ${formatAgentSenderRef(preview.senderName, preview.externalSender)}` : "";
   const quoted = JSON.stringify(preview.truncated ? `${preview.text}…` : preview.text);
   const cut = preview.truncated ? "truncated preview" : "preview";
   // A task conversation (task v2, `#channel:#7`) is read with `raft task read`.
@@ -193,7 +204,7 @@ function formatAgentInboxRowDetails(row: AgentInboxTargetRow): string {
   const parts = [`pending: ${row.pendingCount} message${row.pendingCount === 1 ? "" : "s"}`];
   if (row.suppressedCount) parts.push(`${row.suppressedCount} suppressed (not delivered)`);
   if (row.firstPendingMsgId) parts.push(`first msg=${shortMessageId(row.firstPendingMsgId)}`);
-  if (row.latestSenderName) parts.push(`latest sender @${row.latestSenderName}`);
+  if (row.latestSenderName) parts.push(`latest sender ${formatAgentSenderRef(row.latestSenderName, row.latestExternalSender)}`);
   if (row.latestMsgId) parts.push(`latest msg=${shortMessageId(row.latestMsgId)}`);
   // The grouped third-party row rides a synthetic DM channel for transport;
   // its `dm` flag would make it read like a conversation it is not.

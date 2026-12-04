@@ -18,12 +18,13 @@
 // deployment has no billing configured, while the server pays, or the
 // conversation is shared, nor to a client that cannot post
 // the card (an older CLI refuses `plan:upgrade` locally; one that can declares
-// PLAN_UPGRADE_CARD_CAPABILITY, or its agent's Computer runs 1.0.53 or later,
-// whose CLI posts it but declares nothing), nor during the cooldown.
+// PLAN_UPGRADE_CARD_CAPABILITY, or its agent's Computer is at or above the
+// version floor, whose CLI posts it but declares nothing), nor during the cooldown.
 
 import { isStripeConfigured } from "./billingService";
 import { and, desc, eq, gt, isNull, sql } from "drizzle-orm";
 import {
+  COMPUTER_VERSION_FLOOR,
   currentDate,
   GENERAL_UPGRADE_GATE,
   hasPlanUpgradeCardCapability,
@@ -251,13 +252,6 @@ export function agentUpgradeCardCooldownRefusal(cooldown: AgentUpgradeCardCooldo
   };
 }
 
-/**
- * The oldest Computer whose bundled CLI posts `plan:upgrade` (computer-v1.0.53
- * added the type to the action types `raft action prepare` checks locally).
- * It declares no PLAN_UPGRADE_CARD_CAPABILITY, so its version stands in.
- */
-export const PLAN_UPGRADE_CARD_MIN_COMPUTER_VERSION = "1.0.53";
-
 /** Who would run a hinted `raft action prepare`: what its request declared, and the acting agent. */
 export interface UpgradeCardClient {
   /** The request's `X-Raft-Client-Capabilities` value (undefined when it sent none). */
@@ -268,16 +262,17 @@ export interface UpgradeCardClient {
 /**
  * Whether the client can post a `plan:upgrade` card: it declares
  * PLAN_UPGRADE_CARD_CAPABILITY, or else the agent's Computer last reported a
- * version at or above PLAN_UPGRADE_CARD_MIN_COMPUTER_VERSION by SemVer
- * precedence (1.0.54-rc.1 is; 1.0.53-rc.1 and the staging builds before the
- * 1.0.53 release are not, so a build that may lack the type never gets the
- * hint). No declaration and no known version (no Computer, an older daemon, a
- * version that is not SemVer) is not capable. One read, and only without a
- * declaration.
+ * version at or above the built-in Computer version floor release by SemVer
+ * precedence (the floor's own prereleases are not, though the server accepts
+ * them). The floor works here because it is at or above 1.0.53, the first
+ * Computer whose bundled CLI posts `plan:upgrade` (it added the type to the
+ * action types `raft action prepare` checks locally) but declares nothing. No
+ * declaration and no such Computer (an external or SDK client, an older
+ * Computer row) is not capable. One read, and only without a declaration.
  */
 export async function canClientPostUpgradeCard(client: UpgradeCardClient, executor: DatabaseExecutor = getDb()): Promise<boolean> {
   if (hasPlanUpgradeCardCapability(client.capabilities)) return true;
-  return agentComputerVersionAtLeast(client.agentId, PLAN_UPGRADE_CARD_MIN_COMPUTER_VERSION, executor);
+  return agentComputerVersionAtLeast(client.agentId, COMPUTER_VERSION_FLOOR.minVersion, executor);
 }
 
 /** What an upload refused at each upload gate ran into, after "this server is on the Free plan and". */

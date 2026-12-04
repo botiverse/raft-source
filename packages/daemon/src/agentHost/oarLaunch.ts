@@ -3,12 +3,14 @@
 // (oarAgentHost.ts), a `loadOarRuntime` loader, and its server flag.
 
 import type { AvailableInstallation, DeliverWhen, Session, SessionOptions } from "@botiverse/oar";
+import type { AxSurfaceText } from "../agentRuntimeInput";
 import type { OarOnlyRuntimeId } from "../drivers/index";
 import type { SpawnContext } from "../drivers/types";
+import { WAKE_SECTION_BREAK } from "../startupMemoryBlock";
 
 export interface OarLaunch {
   /** OAR runtime id (`@botiverse/oar/runtimes/<id>`, loaded through oarLoader). */
-  runtimeId: "antigravity" | "claude" | "codex" | "cursor" | "grok" | "opencode" | "pi" | OarOnlyRuntimeId;
+  runtimeId: "antigravity" | "claude" | "codex" | "cursor" | "grok" | "kimi" | "opencode" | "pi" | OarOnlyRuntimeId;
   installation: AvailableInstallation;
   /** `resume` is the native session this launch resumes, as the legacy driver would. */
   options: SessionOptions;
@@ -65,6 +67,77 @@ export interface OarLaunch {
    * good. Any other cwd refusal is handed back as before.
    */
   newSessionOnResumeNotListed?: true;
+  /**
+   * #proj-raft-computer:#152: start a fresh session on OAR when a stored
+   * session is confirmed permanently unresumable in this workspace
+   * (`ResumeCwdError` reasons `other_cwd` or `not_listed`), while keeping the
+   * session on transient/unconfirmed reads (`cwd_unreported`,
+   * `listing_unavailable`). Scoped to Windows Grok launches so Linux/macOS
+   * Grok keeps its existing fallback behavior.
+   */
+  newSessionOnResumeConfirmedElsewhere?: true;
+  /**
+   * #proj-raft-computer:#152: start a fresh session on OAR when `resume`
+   * rejects with `SessionNotFoundError`. Scoped to Windows Grok launches so
+   * Linux/macOS Grok keeps its existing fallback behavior.
+   */
+  newSessionOnResumeNotFound?: true;
+  /**
+   * The runtime has no native standing-prompt carrier on this launch (OAR
+   * refuses both `systemPrompt` and `appendSystemPrompt`, e.g. Cursor), so the
+   * host prepends the standing prompt ahead of a fresh session's first input
+   * (`prependOarFirstInputStandingPrompt`). Omitted when the launch carries the
+   * standing prompt natively (options or env).
+   */
+  standingPromptInFirstInput?: true;
+  /**
+   * #proj-raft-computer:#152: Windows Grok launch going through the npm `.cmd`
+   * wrapper while `$GROK_HOME\bin\grok.exe` is not yet unpacked. If OAR's
+   * 60-second `initialize` budget times out, `OarAgentHost` surfaces the
+   * user-facing unpack timeout guidance instead of a bare timeout or handing
+   * back to the legacy driver.
+   */
+  windowsGrokColdUnpack?: true;
+}
+
+/**
+ * Whether this launch's first input must carry the standing prompt: only when
+ * the launch has no native carrier (`standingPromptInFirstInput`) and is not
+ * resuming an existing session (a resumed session already received it at start,
+ * or receives a targeted refresh via `StandingPromptLedger`).
+ */
+export function oarLaunchNeedsStandingPromptInFirstInput(
+  launch: Pick<OarLaunch, "standingPromptInFirstInput" | "options">,
+  resumeSessionId: string | null = launch.options.resume ?? null,
+): boolean {
+  return launch.standingPromptInFirstInput === true && !resumeSessionId;
+}
+
+/**
+ * Prepends `standingPrompt` ahead of `firstInput` when the launch carries no
+ * native standing prompt and is starting a fresh session. Shared by
+ * `OarAgentHost` and `WorkerHost`.
+ */
+export function prependOarFirstInputStandingPrompt(
+  launch: Pick<OarLaunch, "standingPromptInFirstInput" | "options">,
+  standingPrompt: AxSurfaceText,
+  firstInput: AxSurfaceText,
+  resumeSessionId?: string | null,
+): AxSurfaceText;
+export function prependOarFirstInputStandingPrompt(
+  launch: Pick<OarLaunch, "standingPromptInFirstInput" | "options">,
+  standingPrompt: string,
+  firstInput: string,
+  resumeSessionId?: string | null,
+): string;
+export function prependOarFirstInputStandingPrompt(
+  launch: Pick<OarLaunch, "standingPromptInFirstInput" | "options">,
+  standingPrompt: string,
+  firstInput: string,
+  resumeSessionId: string | null = launch.options.resume ?? null,
+): string {
+  if (!standingPrompt || !oarLaunchNeedsStandingPromptInFirstInput(launch, resumeSessionId)) return firstInput;
+  return `${standingPrompt}${WAKE_SECTION_BREAK}${firstInput}`;
 }
 
 /**

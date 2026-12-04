@@ -31,6 +31,7 @@ import { formatServerSlugDisplay, normalizeServerSlug, resolveAttachedServerSlug
 import { canonicalizeServerUrl, resolveServerUrl, resolveServerUrlEnv } from "../serverUrl";
 import type { ComputerApiEvent } from "../lib/events";
 import { ComputerServiceError } from "./errors";
+import { clearTerminalUnlinkedForNewCredential } from "../health";
 import type { LoopbackLoginOptions } from "./login";
 import {
   ensureUsableUserSession,
@@ -221,6 +222,8 @@ export async function commitAttachment(
   // writeFile mode only applies on create; force 0o600 on the resume
   // (overwrite) path too so a rotated credential never widens perms.
   await chmod(file, 0o600);
+  // The marker was for the key the server rejected; this one was just issued.
+  await clearTerminalUnlinkedForNewCredential(slockHome, attached.serverId);
 
   const apiKeyRedactedPrefix = attached.apiKey.slice(0, 8);
   emitAttachEvent(options, {

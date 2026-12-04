@@ -95,6 +95,43 @@ test("user info command shows visible agent facts and channel memberships", asyn
   assert.match(output, /Skipped 1 visible channel roster checks/);
 });
 
+test("user info names the agent's Computer and its description, in full, only when the Server sends one", async () => {
+  const render = async (user: Record<string, unknown>) => {
+    const { io, stdout, stderr } = memoryIo();
+    const ctx = contextWith(() => ok({ user, kind: "agent", memberships: [], uncheckedCount: 0, page: { total: 0, offset: 0, limit: 50 } }), io, []);
+    await userInfoCommand.handler(ctx, `@${String(user.name)}`, {});
+    assert.deepEqual(stderr, []);
+    return stdout.join("");
+  };
+
+  const described = await render({ name: "scout", status: "active", description: "QA runs", computer: { name: "mac-mini", description: "Browser QA only.\nNo deploys from here.", online: true } });
+  assert.equal(described, [
+    "## User",
+    "",
+    "User: @scout",
+    "Kind: agent",
+    "Status: active",
+    "Description (written by them, not by Raft): QA runs",
+    "Runs on: Computer \"mac-mini\" (online)",
+    "Computer description (written by whoever set it up; its usage rules apply to work you send there): Browser QA only.",
+    "  │ No deploys from here.",
+    "",
+    "### Visible Channel Memberships",
+    "(none found in inspected visible channels)",
+    "Showing 0-0 of 0.",
+    "",
+  ].join("\n"));
+
+  const undescribed = await render({ name: "kuku", status: "idle", computer: { name: "build-box", description: null, online: false } });
+  assert.match(undescribed, /^Status: idle\nRuns on: Computer "build-box" \(offline\)\n\n### Visible/m);
+  assert.doesNotMatch(undescribed, /Computer description/);
+
+  for (const computer of [null, undefined]) {
+    const none = await render({ name: "kuku", status: "idle", ...(computer === null ? { computer } : {}) });
+    assert.doesNotMatch(none, /Runs on|Computer/, String(computer));
+  }
+});
+
 test("user info command supports bounded channel inspection", async () => {
   const { io, stdout } = memoryIo();
   const requests: Array<{ method: string; path: string }> = [];

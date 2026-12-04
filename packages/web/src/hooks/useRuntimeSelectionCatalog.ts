@@ -1,4 +1,8 @@
 import { useEffect, useState } from "react";
+import {
+  RAFT_CLIENT_CAPABILITIES_HEADER,
+  RUNTIME_OPTIONS_CAPABILITIES_CLIENT_CAPABILITY,
+} from "@botiverse/raft-shared";
 import type { RuntimeSelectionCatalog, RuntimeSelectionOption } from "@botiverse/raft-shared";
 import api from "../api/client";
 import { useServerStore } from "../store/serverStore";
@@ -11,9 +15,13 @@ type RuntimeSelectionCatalogState = {
 
 const EMPTY_OPTIONS: RuntimeSelectionOption[] = [];
 
-// The server sends each row's `runtimeFormV2` marker only to clients that ask:
-// released mobile apps decode runtime options strictly and break on unknown keys.
-const RUNTIME_FORM_V2_MARKER_HEADERS = { "X-Raft-Runtime-Form-V2": "1" } as const;
+// The server sends each row's `runtimeFormV2` marker and `raftCapabilities`
+// only to clients that opt in: released mobile apps (1.12, 1.13) decode
+// runtime options strictly and break on unknown keys.
+const RUNTIME_OPTIONS_REQUEST_HEADERS = {
+  "X-Raft-Runtime-Form-V2": "1",
+  [RAFT_CLIENT_CAPABILITIES_HEADER]: RUNTIME_OPTIONS_CAPABILITIES_CLIENT_CAPABILITY,
+} as const;
 
 function catalogOptions(payload: RuntimeSelectionCatalog): RuntimeSelectionOption[] {
   return Array.isArray(payload?.options) ? payload.options : EMPTY_OPTIONS;
@@ -42,7 +50,7 @@ function useRuntimeSelectionCatalog(
     if (!path) return;
     let cancelled = false;
     setState({ requestKey, options: EMPTY_OPTIONS, loading: true });
-    void api.get<RuntimeSelectionCatalog>(path, { headers: RUNTIME_FORM_V2_MARKER_HEADERS })
+    void api.get<RuntimeSelectionCatalog>(path, { headers: RUNTIME_OPTIONS_REQUEST_HEADERS })
       .then(({ data }) => {
         if (!cancelled) setState({ requestKey, options: catalogOptions(data), loading: false });
       })
@@ -100,7 +108,7 @@ export function useExistingAgentRuntimeOptions(
 export async function fetchExistingAgentRuntimeOptions(agentId: string): Promise<RuntimeSelectionOption[]> {
   try {
     const { data } = await api.get<RuntimeSelectionCatalog>(`/agents/${agentId}/runtime-options`, {
-      headers: RUNTIME_FORM_V2_MARKER_HEADERS,
+      headers: RUNTIME_OPTIONS_REQUEST_HEADERS,
     });
     return catalogOptions(data);
   } catch {

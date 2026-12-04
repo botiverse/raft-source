@@ -11,19 +11,22 @@ import type { AuthRestoreState } from "../src/utils/authRestoreMachine";
 // session?" decision through getAuthVerdict. The contract invariant being locked:
 //
 //   A persisted session is cleared (verdict "logout") IF AND ONLY IF the refresh
-//   credential is absent OR was definitively rejected by the server (HTTP 401/403
+//   credential is absent OR was definitively rejected by the server (HTTP 401
 //   on /auth/refresh or the post-refresh /auth/me). Every other failure
-//   (network / undefined status / 5xx / timeout / 429 / 408 / CORS) MUST yield
+//   (network / undefined status / 5xx / timeout / 429 / 408 / CORS, and any
+//   403: refusal P3 B2, a 403 refuses one thing to a session that is still
+//   good) MUST yield
 //   keep-session, defer-to-auth-restore, or retry — never logout.
 //
 // Expected verdicts below are written out EXPLICITLY per the contract, NOT
 // re-derived from the implementation, so that any future change to getAuthVerdict
 // that deviates from the contract trips this test.
 
-const TERMINAL_STATUSES: ReadonlyArray<number> = [401, 403];
+const TERMINAL_STATUSES: ReadonlyArray<number> = [401];
 const TRANSIENT_STATUSES: ReadonlyArray<number | undefined> = [
   undefined, // network error / aborted / CORS — no HTTP status
   0,
+  403, // a refusal, not a sign-out (account_deletion_pending, SSO_REQUIRED, a sentence)
   408, // request timeout
   429, // rate limited
   500,
@@ -35,7 +38,7 @@ const RESTORE_STATES: ReadonlyArray<AuthRestoreState> = ["booting", "signed_out"
 const BOOLS: ReadonlyArray<boolean> = [true, false];
 
 function isTerminalStatus(status: number | undefined): boolean {
-  return status === 401 || status === 403;
+  return status === 401;
 }
 
 // ── refresh_succeeded: always retry the original request, never clear ──
@@ -56,8 +59,8 @@ test("verdict[refresh_succeeded] is always retry regardless of restore context",
   }
 });
 
-// ── refresh_failed: logout IFF (no refresh token) OR (server rejected 401/403) ──
-test("verdict[refresh_failed] logs out only on missing refresh token or terminal 401/403", () => {
+// ── refresh_failed: logout IFF (no refresh token) OR (server rejected 401) ──
+test("verdict[refresh_failed] logs out only on missing refresh token or terminal 401", () => {
   for (const status of ALL_STATUSES) {
     for (const hasRefreshToken of BOOLS) {
       for (const initialized of BOOLS) {
@@ -117,7 +120,7 @@ test("verdict[post_refresh_me_failed] keeps the session on every transient statu
   }
 });
 
-test("verdict[post_refresh_me_failed] defers terminal 401/403 while restore is unsettled, else logs out", () => {
+test("verdict[post_refresh_me_failed] defers terminal 401 while restore is unsettled, else logs out", () => {
   for (const status of TERMINAL_STATUSES) {
     for (const initialized of BOOLS) {
       for (const restoreState of RESTORE_STATES) {

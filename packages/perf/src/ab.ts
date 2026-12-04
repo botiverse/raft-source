@@ -22,6 +22,7 @@ import { ApiReplayStore, canonicalApiRequestKey, evaluateReplayMisses, hashAccou
 import { cliArgs } from "./args";
 import { fetchAndVerifyFixture } from "./benchCheck";
 import { loadBenchFixture, resolveFixtureTargets } from "./benchFixture";
+import { withCdpTimeouts } from "./cdp";
 import { type BrowserDeviceProbe, buildCohort, probeBrowserDevice } from "./cohort";
 import { type HostSample, busyPairs, hostBenchmark, lopsided, readPressure, stallShares } from "./hostHealth";
 import { isProductionHost } from "./page";
@@ -454,7 +455,7 @@ async function main(): Promise<number> {
 
       const runMeasuredLoad = async (context: BrowserContext): Promise<StartupSample | null> => {
         const tab = await context.newPage();
-        const cdp = await context.newCDPSession(tab);
+        const cdp = withCdpTimeouts(await context.newCDPSession(tab));
         try {
           if (cpu > 1) await cdp.send("Emulation.setCPUThrottlingRate", { rate: cpu });
           await attachBuildAndReplayRoutes(tab, dir, routeMode, counters);
@@ -758,7 +759,7 @@ async function main(): Promise<number> {
     const { context, checkLeakedProd } = await setupProtectedContext(browser);
     try {
       const tab = await context.newPage();
-      const cdp = await context.newCDPSession(tab);
+      const cdp = withCdpTimeouts(await context.newCDPSession(tab));
       if (cpu > 1) await cdp.send("Emulation.setCPUThrottlingRate", { rate: cpu });
       await attachBuildAndReplayRoutes(tab, dir, replayStore ? "replay" : "live", counters);
       await tab.goto(`${origin}/s/${server.slug}/channel/${busy.id}`, { waitUntil: "load", timeout: 120_000 });

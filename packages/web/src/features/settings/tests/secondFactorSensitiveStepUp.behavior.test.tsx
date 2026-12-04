@@ -35,7 +35,6 @@ const ASSERTION_OPTIONS = { options: { challenge: "a".repeat(43), rpId: "localho
 const LAST_METHOD_KEY = "raft.second-factor.last-method";
 const SIGN_IN_METHOD_DESCRIPTION = en["settings.twoStep.stepUpDescription"];
 const AGENT_KEY_DESCRIPTION = en["settings.twoStep.stepUpAgentKeyDescription"];
-const WRONG_CODE = en["settings.twoStep.codeInvalid"];
 const API_KEY = "sk_agent_stepped-up-fixture";
 
 const originalApiGet = api.get;
@@ -224,7 +223,7 @@ test("password change: a wrong code stays in the dialog under the field; the rig
   const calls = stubWrites({
     "PATCH /auth/me": [fail(stepUpRequired(PASSWORD_REFUSAL)), passwordUpdated],
     [`POST ${STEP_UP_URL}`]: [
-      fail(httpError(400, { error: "Invalid code", code: "second_factor_code_invalid" })),
+      fail(httpError(400, { error: "That code didn't work. Check your authenticator app and try again.", code: "second_factor_code_invalid" })),
       () => ({ verified: true }),
     ],
   });
@@ -234,7 +233,7 @@ test("password change: a wrong code stays in the dialog under the field; the rig
 
   const verify = await findVerifyDialog();
   await enterCode(verify, "Authenticator code", "000000");
-  assert.ok(await within(verify).findByText(WRONG_CODE));
+  assert.ok(await within(verify).findByText("That code didn't work. Check your authenticator app and try again."));
   assert.equal(calls.filter((call) => call.method === "PATCH").length, 1, "not retried after a wrong code");
 
   await enterCode(verify, "Authenticator code", "123456");
@@ -248,7 +247,7 @@ test("password change: a used backup code says so; too many wrong codes says unt
   stubWrites({
     "PATCH /auth/me": [fail(stepUpRequired(PASSWORD_REFUSAL))],
     [`POST ${STEP_UP_URL}`]: [
-      fail(httpError(400, { error: "Used", code: "backup_code_used" })),
+      fail(httpError(400, { error: "backup_code_used" })),
       fail(httpError(429, { error: "Locked", code: "second_factor_locked", lockedUntil: "2026-10-31T12:30:00.000Z" })),
     ],
   });
@@ -259,7 +258,8 @@ test("password change: a used backup code says so; too many wrong codes says unt
   const verify = await findVerifyDialog();
   fireEvent.click(within(verify).getByRole("button", { name: "Use a backup code" }));
   await enterCode(verify, "Backup code", "k7p2m-9qztx");
-  assert.ok(await within(verify).findByText(en["settings.twoStep.backupCodeUsed"]));
+  // The old shape (the code as error, no sentence): the local line for a refused backup code, under the field.
+  assert.ok(await within(verify).findByText(en["settings.twoStep.backupCodeInvalid"]));
   await enterCode(verify, "Backup code", "a1b2c-3d4e5");
   assert.ok(await within(verify).findByText(/^Too many wrong codes\. Try again after .+\.$/));
 });

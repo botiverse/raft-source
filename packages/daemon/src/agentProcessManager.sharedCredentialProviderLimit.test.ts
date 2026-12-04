@@ -8,11 +8,13 @@
 // (`agent:<id>`), exactly as before.
 import { EventEmitter } from "node:events";
 import type { ChildProcess } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { asAxSurfaceText, type AgentConfig, type AgentMessage, type CredentialHoldReason, type MachineToServerMessage } from "@botiverse/raft-shared";
+import { utcInstantFromDate, type AccountUsageSnapshot } from "@botiverse/oar";
+import { asAxSurfaceText, type AgentConfig, type AgentMessage, type CredentialHoldReason, type MachineToServerMessage, type RuntimeAccountUsageProvider } from "@botiverse/raft-shared";
 import { AgentProcessManager } from "./agentProcessManager";
+import { providerLimitsOf } from "./testing/providerLimitLedgerService";
 import { setDaemonFetchImplForTests } from "./daemonFetch";
 import { ClaudeEventNormalizer } from "./drivers/claudeEventNormalizer";
 import { formatProviderLimitHeldDetail } from "./runtimeErrorDeliveryPolicy";
@@ -81,7 +83,15 @@ function message(content: string): AgentMessage {
   };
 }
 
-async function withManager(run: (h: Harness) => Promise<void>): Promise<void> {
+async function withManager(
+  run: (h: Harness) => Promise<void>,
+  opts: {
+    readAccountUsageForQuotaReset?: (input: {
+      provider: RuntimeAccountUsageProvider;
+      config: AgentConfig;
+    }) => Promise<AccountUsageSnapshot>;
+  } = {},
+): Promise<void> {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "raft-shared-credential-limit-test-"));
   const children = new Map<string, FakeChild[]>();
   const parsed = new Map<string, ParsedEvent[]>();
@@ -123,6 +133,7 @@ async function withManager(run: (h: Harness) => Promise<void>): Promise<void> {
     serverUrl: "https://raft.example.test", driverResolver: () => driver,
     runtimeErrorDeliveryBackoff: { jitterRatio: 0 },
     runtimeStartScheduler: { minStartIntervalMs: 0 },
+    ...(opts.readAccountUsageForQuotaReset ? { readAccountUsageForQuotaReset: opts.readAccountUsageForQuotaReset } : {}),
   });
   const events: Array<{ name: string; attrs: Record<string, unknown> }> = [];
   const m = manager as unknown as Internals & { recordDaemonEvent: (name: string, attrs: Record<string, unknown>, ...rest: unknown[]) => void };
@@ -212,6 +223,9 @@ test("one agent hitting the shared sign-in's quota holds the other live agents o
     expect(h.m.agents.get(B)?.runtimeErrorDeliveryBackoff, "B never hit the limit itself").toMatchObject({ kind: "backing_off", untilMs, reason: "rate_limited" });
     expect(restoredEvents(h, B).at(-1)?.attrs).toMatchObject({ restore_point: "shared_credential_limit", credential_key_kind: "shared" });
     expect(h.m.agents.get(C)?.runtimeErrorDeliveryBackoff.kind).toBe("idle");
+    // Delivery hold: B's idle status is re-stated with the hold at once, so the server shows it can't respond.
+    expect(activities(h, B).at(-1)?.deliveryHold).toEqual({ reason: "provider_limit", detail: "quota_exhausted", untilMs, since: expect.any(Number), resetsAtMs: expect.any(Number) });
+    expect(activities(h, C).some((frame) => frame.deliveryHold), "own credential: never held").toBe(false);
 
     expect(await deliveryReachesRuntime(h, B, "for B during the quota wait")).toBe(false);
     expect(h.m.agents.get(B)?.inbox.map((entry) => entry.content)).toEqual(["for B during the quota wait"]);
@@ -261,7 +275,7 @@ test("a Codex login releases every agent on the shared sign-in at once and leave
     }
     const before = { a: writes(h, A), b: writes(h, B), c: writes(h, C) };
 
-    h.manager.noteRuntimeCredentialsChanged("codex", "login");
+    providerLimitsOf(h.manager).noteRuntimeCredentialsChanged("codex", "login");
     await settle(() => writes(h, A) > before.a && writes(h, B) > before.b);
 
     expect(writes(h, A), "A's held delivery is flushed").toBeGreaterThan(before.a);
@@ -310,6 +324,31 @@ test("an explicit stop (manual restart) releases the agent's credential limit: e
     expect(h.m.lifecycleRecords.getProviderLimit(`agent:${C}`)).toBeUndefined();
     await startIdle(h, C, ownHome);
     expect(h.m.agents.get(C)?.runtimeErrorDeliveryBackoff.kind).toBe("idle");
+  });
+}, 20_000);
+
+test("a silent stop (the router's hand-over, a spec hand-back) ends the agent's own credential's limit, never the machine login's; a shutdown keeps the hold", async () => {
+  await withManager(async (h) => {
+    await startIdle(h, A);
+    await startIdle(h, B);
+    await startIdle(h, C, ownHome);
+    await hitQuota(h, A);
+    await hitQuota(h, C);
+    expect(await deliveryReachesRuntime(h, B, "for B")).toBe(false);
+
+    await h.manager.stopAgent(A, { silent: true });
+    expect(h.m.lifecycleRecords.getProviderLimit(SHARED), "the machine login's limit stays").toBeDefined();
+    expect(h.m.agents.get(B)?.runtimeErrorDeliveryBackoff.kind, "B still waits").toBe("backing_off");
+
+    await h.manager.stopAgent(C, { silent: true });
+    expect(h.m.lifecycleRecords.getProviderLimit(`agent:${C}`), "its own credential's limit ends").toBeUndefined();
+    expect(h.events.filter((event) => event.name === "daemon.agent.runtime_error_delivery_backoff.reset" && event.attrs.agentId === C).at(-1)?.attrs)
+      .toMatchObject({ reset_source: "silent_stop", release_cause: "explicit_stop", credential_key_kind: "agent" });
+
+    await hitError(h, B, AUTH_TEXT);
+    expect(providerLimitsOf(h.manager).ledger.hasAnyInvalid()).toBe(true);
+    await h.manager.stopAgent(B, { silent: true, reason: "shutdown" });
+    expect(providerLimitsOf(h.manager).ledger.hasAnyInvalid(), "a shutdown keeps the hold for the next start").toBe(true);
   });
 }, 20_000);
 
@@ -498,7 +537,7 @@ test("an elapsed limit holds nothing but carries its attempts for an hour; after
   });
 }, 20_000);
 
-// Step 3b: the ledger is shared with the OAR host (`providerLimitLedger`).
+// Step 3b: the ledger is shared with the OAR host (`ProviderLimitLedgerService.ledger`).
 // What the OAR host records there holds this host's agents on the sign-in,
 // what it releases ends their waits, and this host's own limits and releases
 // are announced to it.
@@ -511,7 +550,7 @@ test("a limit an OAR agent records on the shared sign-in holds the live legacy a
     await startIdle(h, C, ownHome);
     const untilMs = Date.now() + 30 * MINUTE_MS;
 
-    h.manager.providerLimitLedger.record(SHARED, oarLimit(untilMs), { host: "oar", agentId: "oar-agent" });
+    providerLimitsOf(h.manager).ledger.record(SHARED, oarLimit(untilMs), { host: "oar", agentId: "oar-agent" });
 
     expect(h.m.agents.get(A)?.runtimeErrorDeliveryBackoff).toMatchObject({ kind: "backing_off", untilMs, reason: "rate_limited" });
     expect(restoredEvents(h, A).at(-1)?.attrs).toMatchObject({ restore_point: "shared_credential_limit", credential_key_kind: "shared" });
@@ -519,7 +558,7 @@ test("a limit an OAR agent records on the shared sign-in holds the live legacy a
     expect(await deliveryReachesRuntime(h, C, "for C, on its own account")).toBe(true);
     const aWrites = writes(h, A);
 
-    h.manager.providerLimitLedger.release(SHARED, "model_output", { host: "oar", agentId: "oar-agent" });
+    providerLimitsOf(h.manager).ledger.release(SHARED, "model_output", { host: "oar", agentId: "oar-agent" });
     await settle(() => writes(h, A) > aWrites);
 
     expect(writes(h, A), "the held delivery goes at the OAR host's release").toBeGreaterThan(aWrites);
@@ -532,14 +571,14 @@ test("a limit an OAR agent records on the shared sign-in holds the live legacy a
 test("a legacy agent's limit on the shared sign-in, and its release by a login, are announced to the OAR host", async () => {
   await withManager(async (h) => {
     const changes: string[] = [];
-    h.manager.providerLimitLedger.subscribe((change) => {
+    providerLimitsOf(h.manager).ledger.subscribe((change) => {
       changes.push(`${change.kind}:${change.key}:${change.source.host}${change.kind === "released" ? `:${change.cause}` : ""}`);
     });
     await startIdle(h, A);
     await hitQuota(h, A);
     expect(changes).toEqual([`recorded:${SHARED}:legacy`]);
 
-    h.manager.noteRuntimeCredentialsChanged("codex", "login");
+    providerLimitsOf(h.manager).noteRuntimeCredentialsChanged("codex", "login");
     expect(changes).toEqual([`recorded:${SHARED}:legacy`, `released:${SHARED}:legacy:credentials_changed`]);
   });
 }, 20_000);
@@ -548,7 +587,7 @@ test("C6: a credentials change for the runtime (through the legacy host) release
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "oar-host-credentials-"));
   const manager = new AgentProcessManager(() => {}, "sk_machine_test", { dataDir, slockHome: dataDir, serverUrl: "http://localhost:3001" });
   const resetsAt = new Date(Date.now() + 30 * MINUTE_MS).toISOString();
-  const { h, ledger, turnInputs } = await limitHarness("quota", { failing: ["agent-1"], extra: { resetsAt }, ledger: manager.providerLimitLedger });
+  const { h, ledger, turnInputs } = await limitHarness("quota", { failing: ["agent-1"], extra: { resetsAt }, ledger: providerLimitsOf(manager).ledger });
   try {
     await h.host.start(startRequest("agent-1", codexShared()));
     await until(() => limitEvents(h, "agent-1").length > 0, "the shared limit");
@@ -556,7 +595,7 @@ test("C6: a credentials change for the runtime (through the legacy host) release
     await sleep(50);
     expect(turnInputs.get("agent-1")?.length, "held").toBe(1);
 
-    manager.noteRuntimeCredentialsChanged("codex", "login");
+    providerLimitsOf(manager).noteRuntimeCredentialsChanged("codex", "login");
 
     expect(ledger.has(SHARED)).toBe(false);
     await until(() => (turnInputs.get("agent-1")?.length ?? 0) === 2, "the held delivery after the login");
@@ -617,7 +656,7 @@ test("4a: an auth error on agent A holds agent B on the same sign-in; an agent w
 
     await hitError(h, A, AUTH_TEXT);
 
-    expect(h.manager.providerLimitLedger.invalidFor(SHARED, config(A).model)).toMatchObject({ invalidReason: "user_reauth" });
+    expect(providerLimitsOf(h.manager).ledger.invalidFor(SHARED, config(A).model)).toMatchObject({ invalidReason: "user_reauth" });
     expect(invalidEvents(h, "held", B).at(-1)?.attrs).toMatchObject({ credential_invalid_reason: "user_reauth", credential_key_kind: "shared", restore_point: "shared_credential_invalid" });
     expect(await deliveryReachesRuntime(h, A, "for A")).toBe(false);
     expect(await deliveryReachesRuntime(h, B, "for B, on the same sign-in")).toBe(false);
@@ -626,7 +665,7 @@ test("4a: an auth error on agent A holds agent B on the same sign-in; an agent w
     expect(h.children.get(A)!.at(-1)!.exitCode).toBeNull();
 
     const before = { a: writes(h, A), b: writes(h, B) };
-    h.manager.noteRuntimeCredentialsChanged("codex", "login");
+    providerLimitsOf(h.manager).noteRuntimeCredentialsChanged("codex", "login");
     await settle(() => writes(h, A) > before.a && writes(h, B) > before.b);
     expect(writes(h, A)).toBeGreaterThan(before.a);
     expect(writes(h, B)).toBeGreaterThan(before.b);
@@ -643,8 +682,8 @@ test("4a: Codex 'usage not included in your plan' makes the credential invalid f
 
     await hitError(h, A, CODEX_PLAN_TEXT);
 
-    expect(h.manager.providerLimitLedger.invalidFor(SHARED, "gpt-x")).toMatchObject({ invalidReason: "user_model_access", model: "gpt-x" });
-    expect(h.manager.providerLimitLedger.invalidFor(SHARED, "gpt-y")).toBeUndefined();
+    expect(providerLimitsOf(h.manager).ledger.invalidFor(SHARED, "gpt-x")).toMatchObject({ invalidReason: "user_model_access", model: "gpt-x" });
+    expect(providerLimitsOf(h.manager).ledger.invalidFor(SHARED, "gpt-y")).toBeUndefined();
     expect(h.m.lifecycleRecords.getProviderLimit(SHARED), "the plan, not a limit that waiting ends").toBeUndefined();
     expect(await deliveryReachesRuntime(h, B, "for B on gpt-x")).toBe(false);
     expect(await deliveryReachesRuntime(h, D, "for D on gpt-y")).toBe(true);
@@ -652,12 +691,28 @@ test("4a: Codex 'usage not included in your plan' makes the credential invalid f
 
     // Own credential: the agent restarted on another model is no longer held, and the record for the old model goes.
     await hitError(h, C, CODEX_PLAN_TEXT);
-    expect(h.manager.providerLimitLedger.invalidFor(`agent:${C}`, "gpt-x")).toMatchObject({ invalidReason: "user_model_access" });
+    expect(providerLimitsOf(h.manager).ledger.invalidFor(`agent:${C}`, "gpt-x")).toMatchObject({ invalidReason: "user_model_access" });
     await h.manager.stopAgent(C, { silent: true });
     await startIdle(h, C, { ...ownHome, model: "gpt-y" });
-    expect(h.manager.providerLimitLedger.invalidFor(`agent:${C}`, "gpt-x"), "model_changed").toBeUndefined();
+    expect(providerLimitsOf(h.manager).ledger.invalidFor(`agent:${C}`, "gpt-x"), "model_changed").toBeUndefined();
     expect(await deliveryReachesRuntime(h, C, "for C on gpt-y")).toBe(true);
   });
+}, 20_000);
+
+test("credential trial: a legacy start on a sign-in held invalid tries it at once with the usage read; a working read releases it", async () => {
+  const reads: string[] = [];
+  await withManager(async (h) => {
+    const released: string[] = [];
+    providerLimitsOf(h.manager).ledger.subscribe((change) => { if (change.kind === "invalid_released") released.push(change.cause); });
+    providerLimitsOf(h.manager).ledger.recordInvalid(SHARED, { invalidReason: "user_reauth", recordedAtMs: Date.now() - 60_000 }, { host: "oar", agentId: "elsewhere" });
+    await startIdle(h, A);
+    await settle(() => released.length > 0);
+    expect(reads).toEqual(["codex"]);
+    expect(released).toEqual(["trial_passed"]);
+    expect(providerLimitsOf(h.manager).ledger.hasAnyInvalid()).toBe(false);
+    expect(h.events.find((event) => event.name === "daemon.credential.trial")?.attrs).toMatchObject({ trigger: "agent_start", verdict: "valid", outcome: "released", host: "legacy", agentId: A });
+    expect(await deliveryReachesRuntime(h, A, "after the trial")).toBe(true);
+  }, { readAccountUsageForQuotaReset: async ({ provider }) => { reads.push(provider); return { kind: "available", windows: [] } as unknown as AccountUsageSnapshot; } });
 }, 20_000);
 
 test("4a: an explicit stop (manual restart, the Retry) releases the invalid credential for every agent on it", async () => {
@@ -671,7 +726,7 @@ test("4a: an explicit stop (manual restart, the Retry) releases the invalid cred
     await h.manager.stopAgent(A);
     await settle(() => writes(h, B) > bWrites);
 
-    expect(h.manager.providerLimitLedger.hasAnyInvalid()).toBe(false);
+    expect(providerLimitsOf(h.manager).ledger.hasAnyInvalid()).toBe(false);
     expect(writes(h, B), "B's held delivery is flushed").toBeGreaterThan(bWrites);
     expect(invalidEvents(h, "cleared", A).at(-1)?.attrs).toMatchObject({ release_cause: "explicit_stop", credential_invalid_reason: "user_reauth", credential_key_kind: "shared", host: "legacy" });
     expect(invalidEvents(h, "released", B).at(-1)?.attrs).toMatchObject({ release_cause: "explicit_stop", released: "held_deliveries" });
@@ -684,7 +739,7 @@ test("4a: model output from a later turn on the credential proves it works and r
     await startIdle(h, B);
     await hitError(h, A, AUTH_TEXT);
     await h.emit(A, [{ kind: "text", text: "late output of the turn that failed" }]);
-    expect(h.manager.providerLimitLedger.hasAnyInvalid()).toBe(true);
+    expect(providerLimitsOf(h.manager).ledger.hasAnyInvalid()).toBe(true);
 
     await vi.advanceTimersByTimeAsync(1_000);
     await startIdle(h, D);
@@ -692,7 +747,7 @@ test("4a: model output from a later turn on the credential proves it works and r
     await h.emit(D, [{ kind: "text", text: "answering" }]);
     await settle(() => writes(h, B) > bWrites);
 
-    expect(h.manager.providerLimitLedger.hasAnyInvalid()).toBe(false);
+    expect(providerLimitsOf(h.manager).ledger.hasAnyInvalid()).toBe(false);
     expect(invalidEvents(h, "cleared", D).at(-1)?.attrs).toMatchObject({ release_cause: "model_output" });
   });
 }, 20_000);
@@ -701,12 +756,12 @@ test("4a: an invalid credential the OAR host records holds the live legacy agent
   await withManager(async (h) => {
     await startIdle(h, A);
     await startIdle(h, C, ownHome);
-    h.manager.providerLimitLedger.recordInvalid(SHARED, { invalidReason: "user_reauth", recordedAtMs: Date.now() }, { host: "oar", agentId: "oar-agent" });
+    providerLimitsOf(h.manager).ledger.recordInvalid(SHARED, { invalidReason: "user_reauth", recordedAtMs: Date.now() }, { host: "oar", agentId: "oar-agent" });
     expect(await deliveryReachesRuntime(h, A, "for A")).toBe(false);
     expect(await deliveryReachesRuntime(h, C, "for C")).toBe(true);
     const aWrites = writes(h, A);
 
-    h.manager.providerLimitLedger.releaseInvalid(SHARED, "model_output", { host: "oar", agentId: "oar-agent" });
+    providerLimitsOf(h.manager).ledger.releaseInvalid(SHARED, "model_output", { host: "oar", agentId: "oar-agent" });
     await settle(() => writes(h, A) > aWrites);
     expect(writes(h, A)).toBeGreaterThan(aWrites);
     expect(invalidEvents(h, "released", A).at(-1)?.attrs).toMatchObject({ source_host: "oar", release_cause: "model_output" });
@@ -716,7 +771,7 @@ test("4a: an invalid credential the OAR host records holds the live legacy agent
 test("4a: an OAR auth failure keeps the session and holds its deliveries; a credentials change through the legacy host releases them", async () => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "oar-host-credential-invalid-"));
   const manager = new AgentProcessManager(() => {}, "sk_machine_test", { dataDir, slockHome: dataDir, serverUrl: "http://localhost:3001" });
-  const { h, ledger, turnInputs } = await limitHarness("auth", { failing: ["agent-1"], ledger: manager.providerLimitLedger });
+  const { h, ledger, turnInputs } = await limitHarness("auth", { failing: ["agent-1"], ledger: providerLimitsOf(manager).ledger });
   try {
     await h.host.start(startRequest("agent-1", codexShared()));
     await until(() => h.events.some((event) => event.name === "daemon.agent.credential_invalid.recorded"), "the invalid credential");
@@ -730,7 +785,7 @@ test("4a: an OAR auth failure keeps the session and holds its deliveries; a cred
     await sleep(50);
     expect(turnInputs.get("agent-1")?.length, "held").toBe(1);
 
-    manager.noteRuntimeCredentialsChanged("codex", "login");
+    providerLimitsOf(manager).noteRuntimeCredentialsChanged("codex", "login");
 
     expect(ledger.hasAnyInvalid()).toBe(false);
     await until(() => (turnInputs.get("agent-1")?.length ?? 0) === 2, "the held delivery after the login");
@@ -781,6 +836,7 @@ test("4a: an agent held for another agent's auth error on its sign-in shows why 
     expect(heldNotices(h, A)).toHaveLength(0);
     expect(heldNotices(h, B)).toHaveLength(1);
     expectHeldNoticeFrame(heldNotices(h, B)[0], /not logged in/, "user_reauth");
+    expect(heldNotices(h, B)[0]?.deliveryHold).toEqual({ reason: "credential_invalid", detail: "user_reauth", since: expect.any(Number) });
     expect(activities(h, C).length, "C is on its own credential").toBe(cFrames);
     expect(invalidEvents(h, "notice", B).map((event) => event.attrs)).toEqual([expect.objectContaining({
       notice: "shown", visible: true, trigger: "recorded", host: "legacy", credential_key_kind: "shared", credential_invalid_reason: "user_reauth",
@@ -795,10 +851,11 @@ test("4a: an agent held for another agent's auth error on its sign-in shows why 
     h.manager.respondToActivityProbe(B, "probe-held");
     expect(activities(h, B).at(-1)).toMatchObject({ probeId: "probe-held", detailKind: "idle", credentialHold: { reason: "user_reauth" } });
 
-    h.manager.noteRuntimeCredentialsChanged("codex", "login");
+    providerLimitsOf(h.manager).noteRuntimeCredentialsChanged("codex", "login");
     await settle();
     expect(activities(h, B).at(-1)).toMatchObject({ detailKind: "idle", detail: "Process idle" });
     expect(activities(h, B).at(-1)?.credentialHold, "released: the idle frame carries no reason").toBeUndefined();
+    expect(activities(h, B).at(-1)?.deliveryHold, "released: nor a delivery hold").toBeUndefined();
     h.manager.respondToActivityProbe(B, "probe-released");
     expect(activities(h, B).at(-1)).toMatchObject({ probeId: "probe-released", detailKind: "idle" });
     expect(activities(h, B).at(-1)?.credentialHold, "released: nor does a probe reply").toBeUndefined();
@@ -850,12 +907,12 @@ test("4a: an invalid credential the OAR host records shows the held notice on th
     await startIdle(h, A);
     await startIdle(h, C, ownHome);
     const cFrames = activities(h, C).length;
-    h.manager.providerLimitLedger.recordInvalid(SHARED, { invalidReason: "user_reauth", recordedAtMs: Date.now() }, { host: "oar", agentId: "oar-agent" });
+    providerLimitsOf(h.manager).ledger.recordInvalid(SHARED, { invalidReason: "user_reauth", recordedAtMs: Date.now() }, { host: "oar", agentId: "oar-agent" });
     expect(heldNotices(h, A)).toHaveLength(1);
     expectHeldNoticeFrame(heldNotices(h, A)[0], /not logged in/, "user_reauth");
     expect(activities(h, C).length).toBe(cFrames);
 
-    h.manager.providerLimitLedger.releaseInvalid(SHARED, "model_output", { host: "oar", agentId: "oar-agent" });
+    providerLimitsOf(h.manager).ledger.releaseInvalid(SHARED, "model_output", { host: "oar", agentId: "oar-agent" });
     await settle();
     expect(activities(h, A).at(-1)).toMatchObject({ detailKind: "idle", detail: "Process idle" });
     expect(activities(h, A).at(-1)?.credentialHold).toBeUndefined();
@@ -886,7 +943,7 @@ test("4b: a login tells the server for the agent that showed the error and the o
     expect(heldNotices(h, D), "busy: not shown the notice yet").toHaveLength(0);
     expect(restoredFrames(h), "nothing before the release").toEqual([]);
 
-    h.manager.noteRuntimeCredentialsChanged("codex", "login");
+    providerLimitsOf(h.manager).noteRuntimeCredentialsChanged("codex", "login");
     await settle();
 
     expect(restoredFrames(h)).toEqual([
@@ -899,7 +956,7 @@ test("4b: a login tells the server for the agent that showed the error and the o
     ]));
 
     // Released once: a second login reports nothing more.
-    h.manager.noteRuntimeCredentialsChanged("codex", "login");
+    providerLimitsOf(h.manager).noteRuntimeCredentialsChanged("codex", "login");
     await settle();
     expect(restoredFrames(h)).toHaveLength(2);
   });
@@ -912,7 +969,7 @@ test("4b: model output on the sign-in (on either host) reports the plan-access e
     await startIdle(h, D, { model: "gpt-y" });
     await hitError(h, A, CODEX_PLAN_TEXT);
 
-    h.manager.providerLimitLedger.releaseInvalid(SHARED, "model_output", { host: "oar", agentId: "oar-agent" });
+    providerLimitsOf(h.manager).ledger.releaseInvalid(SHARED, "model_output", { host: "oar", agentId: "oar-agent" });
     await settle();
 
     expect(restoredFrames(h)).toEqual([
@@ -928,7 +985,7 @@ test("4b: a billing record replacing the sign-in's auth record still reports the
     await startIdle(h, D);
     await hitError(h, A, AUTH_TEXT);
     await hitError(h, D, "Your credit balance is too low to access the API");
-    expect(h.manager.providerLimitLedger.invalidFor(SHARED, config(A).model)).toMatchObject({ invalidReason: "billing" });
+    expect(providerLimitsOf(h.manager).ledger.invalidFor(SHARED, config(A).model)).toMatchObject({ invalidReason: "billing" });
 
     await h.manager.stopAgent(D);
     await settle();
@@ -1096,6 +1153,7 @@ describe("#proj-runtime:#66: a used-up quota's error stays the status while it h
       const before = activities(h, A).length;
       expect(await deliveryReachesRuntime(h, A, "held by a throttle")).toBe(false);
       expect(activities(h, A).length, "nothing re-stated").toBe(before);
+      expect(activities(h, A).some((frame) => frame.deliveryHold), "a short throttle is no delivery hold (DELIVERY_HOLD_TRANSIENT_MIN_MS)").toBe(false);
       h.manager.respondToActivityProbe(A, "probe-throttle");
       expect(activities(h, A).at(-1)).toMatchObject({ probeId: "probe-throttle", detailKind: "message_received", detail: "Message received" });
       expect(activities(h, A).at(-1)?.runtimeError).toBeUndefined();
@@ -1153,6 +1211,435 @@ describe("#proj-runtime:#66: a used-up quota's error stays the status while it h
       await settle();
       expect(h.m.lifecycleRecords.getProviderLimit(SHARED)).toBeDefined();
       expect(h.m.agents.get(A)?.runtimeErrorDeliveryBackoff.kind).toBe("backing_off");
+    });
+  }, 20_000);
+});
+
+describe("#proj-runtime:#95: legacy host account-usage quota reset lookup and Kimi provider pool isolation", () => {
+  const NOW_MS = Date.parse("2026-11-22T12:00:00.000Z");
+  const RESET_ISO = "2026-11-22T17:00:00.000Z";
+  const RESET_INSTANT = utcInstantFromDate(new Date(RESET_ISO))!;
+  const RESET_MS = Date.parse(RESET_ISO);
+
+  async function withIsolatedKimiHome(configToml: string | null, run: () => Promise<void>): Promise<void> {
+    const kimiHome = await mkdtemp(path.join(os.tmpdir(), "raft-kimi-pool-test-"));
+    if (configToml !== null) {
+      await writeFile(path.join(kimiHome, "config.toml"), configToml, "utf8");
+    }
+    vi.stubEnv("KIMI_CODE_HOME", kimiHome);
+    try {
+      await run();
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(kimiHome, { recursive: true, force: true });
+    }
+  }
+
+  test("legacy kimi-sdk quota_exhausted without resetsAt reads account usage, upgrades own + peer backoff, isolates config.toml provider pools, and avoids duplicate trajectory entries", async () => {
+    const reads: Array<{ provider: RuntimeAccountUsageProvider; model: string | undefined }> = [];
+    const configToml = `
+default_model = "kimi-code"
+
+[models."kimi-code"]
+provider = "managed:kimi-code"
+model = "k3.1-pro"
+
+[models."kimi-code-ccs-928addb1"] # separate account profile (Hands bf60dfa9)
+provider = "kimi-code-ccs-928addb1"
+model = "k3.1-pro"
+`;
+    await withIsolatedKimiHome(configToml, () => withManager(
+      async (h) => {
+        vi.setSystemTime(NOW_MS);
+        await startIdle(h, A, { runtime: "kimi-sdk", model: "kimi-code" });
+        await startIdle(h, B, { runtime: "kimi-sdk", model: "default" });
+        // Agent C on a distinct Kimi provider pool in config.toml (no slash in model id) must stay isolated.
+        await startIdle(h, C, { runtime: "kimi-sdk", model: "kimi-code-ccs-928addb1" });
+
+        await h.emit(A, [
+          { kind: "error", message: "You've hit your usage limit. Try again later." },
+          { kind: "turn_end", sessionId: `session-${A}` },
+        ]);
+        await settle(() => (h.m.agents.get(A)?.runtimeErrorDeliveryBackoff.untilMs ?? 0) >= RESET_MS);
+
+        expect(reads).toEqual([{ provider: "kimi", model: "kimi-code" }]);
+        expect(h.m.agents.get(A)?.runtimeErrorDeliveryBackoff.untilMs).toBe(RESET_MS);
+        expect(h.m.agents.get(B)?.runtimeErrorDeliveryBackoff.untilMs, "default_model shares managed:kimi-code pool").toBe(RESET_MS);
+        expect(h.m.agents.get(C)?.runtimeErrorDeliveryBackoff.kind, "other Kimi provider pool is not held").toBe("idle");
+        expect(await deliveryReachesRuntime(h, C, "for C")).toBe(true);
+
+        const usageEvent = h.events.find((e) => e.name === "daemon.agent.provider_limit.account_usage_read");
+        expect(usageEvent?.attrs).toMatchObject({
+          agentId: A,
+          runtime: "kimi-sdk",
+          snapshot_kind: "available",
+          reset_found: true,
+          host: "legacy",
+        });
+
+        const lastErrorActivity = activities(h, A).at(-1);
+        expect(lastErrorActivity?.detailKind).toBe("runtime_error");
+        expect(lastErrorActivity?.detail).toContain(`(limit resets at ${RESET_ISO})`);
+        expect(
+          lastErrorActivity?.entries?.some((entry) => entry.kind === "text"),
+          "held status refresh must not append a duplicate Error text trajectory entry",
+        ).toBe(false);
+      },
+      {
+        readAccountUsageForQuotaReset: async ({ provider, config: cfg }) => {
+          reads.push({ provider, model: cfg.model });
+          return {
+            kind: "available",
+            rateLimited: true,
+            windows: [{ label: "5h limit", usedRatio: 1, resetsAt: RESET_INSTANT }],
+          };
+        },
+      },
+    ));
+  }, 20_000);
+
+  test("legacy grok quota_exhausted without resetsAt reads account usage and upgrades to real reset window", async () => {
+    let calls = 0;
+    await withManager(
+      async (h) => {
+        vi.setSystemTime(NOW_MS);
+        await startIdle(h, A, { runtime: "grok", model: "grok-4.5" });
+        await h.emit(A, [
+          { kind: "error", message: "You've hit your usage limit. Try again later." },
+          { kind: "turn_end", sessionId: `session-${A}` },
+        ]);
+        await settle(() => (h.m.agents.get(A)?.runtimeErrorDeliveryBackoff.untilMs ?? 0) >= RESET_MS);
+        expect(calls).toBe(1);
+        expect(h.m.agents.get(A)?.runtimeErrorDeliveryBackoff.untilMs).toBe(RESET_MS);
+      },
+      {
+        readAccountUsageForQuotaReset: async ({ provider }) => {
+          calls += 1;
+          expect(provider).toBe("grok");
+          return {
+            kind: "available",
+            rateLimited: true,
+            windows: [{ label: "Usage limit", usedRatio: 1, resetsAt: RESET_INSTANT }],
+          };
+        },
+      },
+    );
+  }, 20_000);
+
+  test("non-managed Kimi provider pool and API-key overrides skip managed Kimi account-usage lookup", async () => {
+    let calls = 0;
+    await withIsolatedKimiHome(null, () => withManager(
+      async (h) => {
+        vi.setSystemTime(NOW_MS);
+        await startIdle(h, A, { runtime: "kimi-sdk", model: "kimi-code-ccs-928addb1/k3.1-pro" });
+        await startIdle(h, B, { runtime: "kimi-sdk", model: "kimi-code/k3.1-pro" });
+        await startIdle(h, D, { runtime: "kimi-sdk", model: "default", envVars: { KIMI_API_KEY: "sk-kimi-own" } });
+
+        await h.emit(A, [
+          { kind: "error", message: "You've hit your usage limit. Try again later." },
+          { kind: "turn_end", sessionId: `session-${A}` },
+        ]);
+        await h.emit(D, [
+          { kind: "error", message: "You've hit your usage limit. Try again later." },
+          { kind: "turn_end", sessionId: `session-${D}` },
+        ]);
+        await settle();
+
+        expect(calls, "custom provider pool and KIMI_API_KEY agent must not read managed:kimi-code usage").toBe(0);
+        expect(h.m.agents.get(A)?.runtimeErrorDeliveryBackoff.kind).toBe("backing_off");
+        expect(h.m.agents.get(D)?.runtimeErrorDeliveryBackoff.kind).toBe("backing_off");
+        expect(h.m.agents.get(B)?.runtimeErrorDeliveryBackoff.kind, "managed pool stays unblocked").toBe("idle");
+      },
+      {
+        readAccountUsageForQuotaReset: async () => {
+          calls += 1;
+          return {
+            kind: "available",
+            rateLimited: true,
+            windows: [{ label: "5h limit", usedRatio: 1, resetsAt: RESET_INSTANT }],
+          };
+        },
+      },
+    ));
+  }, 20_000);
+
+  test("account-usage reset reading is deduped, releases dedupe on read error, and drops if released or stopped in flight", async () => {
+    let calls = 0;
+    let mode: "fail" | "hold" = "fail";
+    let releaseRead!: (snapshot: AccountUsageSnapshot) => void;
+    await withIsolatedKimiHome(null, () => withManager(
+      async (h) => {
+        vi.setSystemTime(NOW_MS);
+        await startIdle(h, A, { runtime: "kimi-sdk", model: "kimi-code/k3.1-pro" });
+
+        // First read rejects: must record read_failed and release the dedupe slot.
+        await h.emit(A, [
+          { kind: "error", message: "You've hit your usage limit. Try again later." },
+          { kind: "turn_end", sessionId: `session-${A}` },
+        ]);
+        await settle(() => h.events.some((e) => e.name === "daemon.agent.provider_limit.account_usage_read"));
+        expect(calls).toBe(1);
+        expect(h.events.at(-1)?.attrs).toMatchObject({ snapshot_kind: "read_failed", reset_found: false });
+
+        // Next two hits while a second read is in flight: deduped to a single read (calls === 2).
+        mode = "hold";
+        await h.emit(A, [
+          { kind: "error", message: "You've hit your usage limit. Try again later." },
+          { kind: "turn_end", sessionId: `session-${A}` },
+        ]);
+        await h.emit(A, [
+          { kind: "error", message: "You've hit your usage limit. Try again later." },
+          { kind: "turn_end", sessionId: `session-${A}` },
+        ]);
+        expect(calls).toBe(2);
+
+        // Model output clears the limit before the usage read resolves.
+        await h.emit(A, [{ kind: "text", text: "Recovered." }]);
+        expect(h.m.agents.get(A)?.runtimeErrorDeliveryBackoff.kind).toBe("idle");
+
+        releaseRead({
+          kind: "available",
+          rateLimited: true,
+          windows: [{ label: "5h limit", usedRatio: 1, resetsAt: RESET_INSTANT }],
+        });
+        await settle(() => h.events.filter((e) => e.name === "daemon.agent.provider_limit.account_usage_read").length === 2);
+
+        expect(h.m.agents.get(A)?.runtimeErrorDeliveryBackoff.kind, "stale reading must not re-arm backoff").toBe("idle");
+        const secondRead = h.events.filter((e) => e.name === "daemon.agent.provider_limit.account_usage_read")[1];
+        expect(secondRead?.attrs).toMatchObject({
+          reset_found: true,
+          dropped: "limit_changed",
+        });
+      },
+      {
+        readAccountUsageForQuotaReset: () => {
+          calls += 1;
+          if (mode === "fail") return Promise.reject(new Error("transient usage API outage"));
+          return new Promise<AccountUsageSnapshot>((resolve) => {
+            releaseRead = resolve;
+          });
+        },
+      },
+    ));
+  }, 20_000);
+
+  test("#proj-runtime:#98: incoming delivery past cooldown re-checks usage on legacy host and releases stale hold; daemon release also unblocks", async () => {
+    let cleared = false;
+    let reads = 0;
+    await withIsolatedKimiHome(null, () => withManager(
+      async (h) => {
+        vi.setSystemTime(NOW_MS);
+        await startIdle(h, A, { runtime: "kimi-sdk", model: "kimi-code/k3.1-pro" });
+        await h.emit(A, [
+          { kind: "error", message: "You've hit your usage limit. Try again later." },
+          { kind: "turn_end", sessionId: `session-${A}` },
+        ]);
+        await settle(() => h.events.some((e) => e.name === "daemon.agent.provider_limit.account_usage_read"));
+        expect(reads).toBe(1);
+        expect(h.m.agents.get(A)?.runtimeErrorDeliveryBackoff.kind).toBe("backing_off");
+
+        // Advance past delivery cooldown and mark account quota clear; arriving message immediately re-checks and releases.
+        vi.setSystemTime(NOW_MS + 120_000);
+        cleared = true;
+        expect(await h.manager.deliverMessage(A, message("m-wake-clear"))).toBe(true);
+        await settle(() => h.m.agents.get(A)?.runtimeErrorDeliveryBackoff.kind === "idle");
+        expect(reads).toBe(2);
+        const recheck = h.events.find(
+          (e) => e.name === "daemon.agent.provider_limit.account_usage_read" && e.attrs.trigger === "hold_recheck_delivery",
+        );
+        expect(recheck?.attrs).toMatchObject({ recheck_outcome: "released", full_window_count: 0 });
+      },
+      {
+        readAccountUsageForQuotaReset: async () => {
+          reads += 1;
+          return cleared
+            ? { kind: "available", rateLimited: false, windows: [{ label: "5h limit", usedRatio: 0.2 }] }
+            : { kind: "available", rateLimited: true, windows: [{ label: "5h limit", usedRatio: 1, resetsAt: RESET_INSTANT }] };
+        },
+      },
+    ));
+  }, 20_000);
+});
+
+// #proj-runtime:#102 (11-24, hetzner-ax42-maple): one Claude sign-in shared by
+// several agents. Kirby on Fable used up the Fable weekly window while the
+// account's own weekly window was at 77%; the whole sign-in was held, Ray on
+// Opus included, for ~12 h. A per-model window holds only that model's agents,
+// until that window's reset.
+describe("#proj-runtime:#102: a Claude per-model window holds only that model's agents (legacy host)", () => {
+  const NOW_MS = Date.parse("2026-11-23T22:04:00.000Z");
+  const RESET_ISO = "2026-11-24T18:59:59.000Z";
+  const RESET_MS = Date.parse(RESET_ISO);
+  const CLAUDE = "shared:claude";
+  const KIRBY = "kirby";
+  const RAY = "ray";
+  const FABLE_PEER = "fable-peer";
+  const FABLE_TEXT = "You've reached your Fable limit. Switch to another model, or manage usage credits at claude.ai.";
+  const claude = (model: string): Partial<AgentConfig> => ({ runtime: "claude", model });
+  /** Claude Code's lines for the hit: the rejected window (no type this daemon knows), then the refusal. */
+  const fableHit = (sessionId: string): ParsedEvent[] => {
+    const normalizer = new ClaudeEventNormalizer(() => NOW_MS);
+    normalizer.normalizeLine(JSON.stringify({ type: "rate_limit_event", session_id: sessionId, rate_limit_info: { status: "rejected", resetsAt: RESET_MS / 1000 } }));
+    return normalizer.normalizeLine(JSON.stringify({
+      type: "assistant",
+      error: "rate_limit",
+      is_api_error_message: true,
+      session_id: sessionId,
+      message: { model: "<synthetic>", content: [{ type: "text", text: FABLE_TEXT }] },
+    }));
+  };
+  const incidentUsage = (): AccountUsageSnapshot => ({
+    kind: "available",
+    rateLimited: false,
+    windows: [
+      { label: "Current week (all models)", id: "seven_day", usedRatio: 0.77, resetsAt: utcInstantFromDate(new Date(RESET_ISO))!, scope: { kind: "account" } },
+      { label: "Current week (Fable)", id: "model_scoped:Fable", usedRatio: 1, resetsAt: utcInstantFromDate(new Date(RESET_ISO))!, scope: { kind: "model", name: "Fable" } },
+    ],
+  } as AccountUsageSnapshot);
+  const fableHeldDetail = formatProviderLimitHeldDetail({ resetsAt: RESET_ISO, modelWindow: "Fable" });
+
+  test("Kirby's Fable hit holds the Fable agents until the Fable reset and not Ray on Opus; the held status names the weekly Fable window and its reset", async () => {
+    await withManager(async (h) => {
+      vi.setSystemTime(NOW_MS);
+      await startIdle(h, KIRBY, claude("fable"));
+      await startIdle(h, RAY, claude("opus"));
+      await startIdle(h, FABLE_PEER, claude("claude-fable-5-2"));
+
+      await h.emit(KIRBY, [...fableHit(`session-${KIRBY}`), { kind: "turn_end", sessionId: `session-${KIRBY}` }]);
+
+      const ledger = providerLimitsOf(h.manager).ledger;
+      expect(ledger.get(CLAUDE, Date.now(), "model:fable")).toMatchObject({ pool: "model:fable", modelWindow: "Fable", untilMs: RESET_MS, resetsAt: RESET_ISO });
+      expect(ledger.get(CLAUDE, Date.now(), "model:opus"), "nothing holds Opus").toBeUndefined();
+      expect(h.m.agents.get(KIRBY)?.runtimeErrorDeliveryBackoff).toMatchObject({ kind: "backing_off", untilMs: RESET_MS });
+      expect(h.m.agents.get(FABLE_PEER)?.runtimeErrorDeliveryBackoff).toMatchObject({ kind: "backing_off", untilMs: RESET_MS });
+      expect(h.m.agents.get(RAY)?.runtimeErrorDeliveryBackoff.kind).toBe("idle");
+      expect(activities(h, RAY).some((frame) => frame.deliveryHold), "Ray is never stated held").toBe(false);
+      // #proj-runtime:#106: the stated hold names the model and its reset; the first hit's event its pool and model window.
+      expect(activities(h, FABLE_PEER).filter((frame) => frame.deliveryHold).at(-1)?.deliveryHold).toMatchObject({ reason: "provider_limit", model: "Fable", resetsAtMs: RESET_MS });
+      expect(h.events.find((event) => event.name === "daemon.agent.runtime_error_delivery_backoff" && event.attrs.agentId === KIRBY)?.attrs)
+        .toMatchObject({ pool: "model:fable", modelWindow: "Fable" });
+
+      expect(await deliveryReachesRuntime(h, RAY, "for Ray on Opus")).toBe(true);
+      expect(await deliveryReachesRuntime(h, FABLE_PEER, "for the other Fable agent")).toBe(false);
+      h.manager.respondToActivityProbe(FABLE_PEER, "probe-fable-peer");
+      expect(activities(h, FABLE_PEER).at(-1)).toMatchObject({ probeId: "probe-fable-peer", detailKind: "runtime_error", detail: fableHeldDetail });
+      expect(fableHeldDetail).toContain("weekly Fable usage limit");
+      expect(fableHeldDetail).toContain(`(limit resets at ${RESET_ISO})`);
+
+      // The Fable hold ends at the Fable window's reset.
+      const peerWrites = writes(h, FABLE_PEER);
+      await vi.advanceTimersByTimeAsync(RESET_MS - Date.now());
+      await settle(() => writes(h, FABLE_PEER) > peerWrites);
+      expect(writes(h, FABLE_PEER)).toBeGreaterThan(peerWrites);
+    });
+  }, 20_000);
+
+  test("an agent of unknown model (default) hitting the Fable window records it as Fable's and its own: it and the Fable agents wait; Ray on Opus and another unknown-model agent do not (#107)", async () => {
+    await withManager(async (h) => {
+      vi.setSystemTime(NOW_MS);
+      const DEFAULT_AGENT = "default-model";
+      const OTHER_DEFAULT = "default-model-2";
+      await startIdle(h, DEFAULT_AGENT, claude("default"));
+      await startIdle(h, OTHER_DEFAULT, claude("opusplan"));
+      await startIdle(h, RAY, claude("opus"));
+      await startIdle(h, FABLE_PEER, claude("fable"));
+
+      await h.emit(DEFAULT_AGENT, [...fableHit(`session-${DEFAULT_AGENT}`), { kind: "turn_end", sessionId: `session-${DEFAULT_AGENT}` }]);
+
+      const ledger = providerLimitsOf(h.manager).ledger;
+      expect(ledger.get(CLAUDE, Date.now()), "not the whole sign-in").toBeUndefined();
+      expect(ledger.get(CLAUDE, Date.now(), "model:fable")?.pool).toBe("model:fable");
+      expect(h.m.agents.get(DEFAULT_AGENT)?.runtimeErrorDeliveryBackoff).toMatchObject({ kind: "backing_off", untilMs: RESET_MS });
+      expect(h.m.agents.get(FABLE_PEER)?.runtimeErrorDeliveryBackoff).toMatchObject({ kind: "backing_off", untilMs: RESET_MS });
+      expect(h.m.agents.get(RAY)?.runtimeErrorDeliveryBackoff.kind).toBe("idle");
+      // #proj-runtime:#107: another agent of unknown model inherits nobody's model window: only its own hit holds it.
+      expect(h.m.agents.get(OTHER_DEFAULT)?.runtimeErrorDeliveryBackoff.kind).toBe("idle");
+      expect(await deliveryReachesRuntime(h, RAY, "for Ray on Opus")).toBe(true);
+      expect(await deliveryReachesRuntime(h, OTHER_DEFAULT, "for the other unknown-model agent")).toBe(true);
+      expect(await deliveryReachesRuntime(h, DEFAULT_AGENT, "for the default-model agent")).toBe(false);
+    });
+  }, 20_000);
+
+  test("the incident's whole-sign-in hold: a re-check with its usage reading releases Ray on Opus and keeps the Fable agents held until the Fable reset", async () => {
+    const reads: Array<string | null | undefined> = [];
+    await withManager(async (h) => {
+      vi.setSystemTime(NOW_MS);
+      await startIdle(h, RAY, claude("opus"));
+      await startIdle(h, FABLE_PEER, claude("fable"));
+      // As 1.25.13 recorded Kirby's hit (on the OAR host): for the whole sign-in, until the Fable reset.
+      providerLimitsOf(h.manager).ledger.record(CLAUDE, {
+        attempts: 1,
+        reason: "rate_limited",
+        untilMs: RESET_MS,
+        providerLimitKind: "quota_exhausted",
+        resetsAt: RESET_ISO,
+        recordedAtMs: NOW_MS,
+      }, { host: "oar", agentId: KIRBY });
+      expect(h.m.agents.get(RAY)?.runtimeErrorDeliveryBackoff).toMatchObject({ kind: "backing_off", untilMs: RESET_MS });
+      expect(await deliveryReachesRuntime(h, FABLE_PEER, "for the Fable agent")).toBe(false);
+
+      // Past the re-check's anti-burst cooldown, a message for Ray re-checks the account's usage.
+      vi.setSystemTime(NOW_MS + 10 * MINUTE_MS);
+      const rayWrites = writes(h, RAY);
+      expect(await h.manager.deliverMessage(RAY, message("for Ray on Opus"))).toBe(true);
+      await settle(() => writes(h, RAY) > rayWrites);
+      expect(writes(h, RAY), "Ray's held message goes").toBeGreaterThan(rayWrites);
+      expect(reads).toEqual(["opus"]);
+
+      const ledger = providerLimitsOf(h.manager).ledger;
+      expect(ledger.get(CLAUDE, Date.now(), "model:opus")).toBeUndefined();
+      expect(ledger.get(CLAUDE, Date.now(), "model:fable")).toMatchObject({ pool: "model:fable", modelWindow: "Fable", untilMs: RESET_MS });
+      expect(h.m.agents.get(FABLE_PEER)?.runtimeErrorDeliveryBackoff).toMatchObject({ kind: "backing_off", untilMs: RESET_MS });
+      expect(h.events.find((event) => event.name === "daemon.agent.provider_limit.account_usage_read" && event.attrs.agentId === RAY)?.attrs)
+        .toMatchObject({ recheck_outcome: "released", rescoped_to_model_windows: true, host: "legacy" });
+      h.manager.respondToActivityProbe(FABLE_PEER, "probe-fable-held");
+      expect(activities(h, FABLE_PEER).at(-1)).toMatchObject({ probeId: "probe-fable-held", detail: fableHeldDetail });
+
+      const peerWrites = writes(h, FABLE_PEER);
+      await vi.advanceTimersByTimeAsync(RESET_MS - Date.now() - MINUTE_MS);
+      await settle();
+      expect(writes(h, FABLE_PEER), "still held a minute before the Fable reset").toBe(peerWrites);
+      await vi.advanceTimersByTimeAsync(MINUTE_MS);
+      await settle(() => writes(h, FABLE_PEER) > peerWrites);
+      expect(writes(h, FABLE_PEER), "released at the Fable reset").toBeGreaterThan(peerWrites);
+    }, {
+      readAccountUsageForQuotaReset: async ({ config: cfg }) => {
+        reads.push(cfg.model);
+        return incidentUsage();
+      },
+    });
+  }, 20_000);
+  test("an unseen model's full window (Zephyr) with room on the account: a re-check releases Ray on Opus and re-scopes the whole-sign-in hold to model:zephyr", async () => {
+    await withManager(async (h) => {
+      vi.setSystemTime(NOW_MS);
+      await startIdle(h, RAY, claude("opus"));
+      providerLimitsOf(h.manager).ledger.record(CLAUDE, {
+        attempts: 1,
+        reason: "rate_limited",
+        untilMs: RESET_MS,
+        providerLimitKind: "quota_exhausted",
+        resetsAt: RESET_ISO,
+        recordedAtMs: NOW_MS,
+      }, { host: "oar", agentId: "zephyr-agent" });
+      expect(h.m.agents.get(RAY)?.runtimeErrorDeliveryBackoff).toMatchObject({ kind: "backing_off", untilMs: RESET_MS });
+
+      vi.setSystemTime(NOW_MS + 10 * MINUTE_MS);
+      const rayWrites = writes(h, RAY);
+      expect(await h.manager.deliverMessage(RAY, message("for Ray on Opus"))).toBe(true);
+      await settle(() => writes(h, RAY) > rayWrites);
+      expect(writes(h, RAY), "Ray's held message goes").toBeGreaterThan(rayWrites);
+      const ledger = providerLimitsOf(h.manager).ledger;
+      expect(ledger.get(CLAUDE, Date.now()), "no whole-sign-in hold").toBeUndefined();
+      expect(ledger.get(CLAUDE, Date.now(), "model:zephyr")).toMatchObject({ pool: "model:zephyr", modelWindow: "Zephyr", untilMs: RESET_MS });
+    }, {
+      readAccountUsageForQuotaReset: async () => ({
+        kind: "available",
+        rateLimited: false,
+        windows: [
+          { label: "Current week (all models)", id: "seven_day", usedRatio: 0.4, resetsAt: utcInstantFromDate(new Date(RESET_ISO))!, scope: { kind: "account" } },
+          { label: "Current week (Zephyr)", id: "model_scoped:Zephyr", usedRatio: 1, resetsAt: utcInstantFromDate(new Date(RESET_ISO))!, scope: { kind: "model", name: "Zephyr" } },
+        ],
+      } as AccountUsageSnapshot),
     });
   }, 20_000);
 });

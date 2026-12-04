@@ -5,7 +5,8 @@ import { mkdirSync, mkdtempSync, rmSync, unlinkSync, utimesSync, writeFileSync }
 import os from "node:os";
 import path from "node:path";
 import { promptConfig } from "./testing/promptFixture";
-import { CredentialDiskWatch, SHARED_CREDENTIALS_CHANGE_MIN_GAP_MS, type CredentialDiskWatchDeps } from "./credentialDiskWatch";
+import { CredentialDiskWatch, limitsReleaseFor, SHARED_CREDENTIALS_CHANGE_MIN_GAP_MS, type CredentialDiskWatchDeps } from "./credentialDiskWatch";
+import { credentialTrialsFor } from "./credentialTrials";
 import { claudeKeychainService, NODE_CREDENTIAL_FS, securityCommandEnv, type CredentialFs, type SecurityCommandRunner } from "./credentialSource";
 import { ProviderLimitLedger, type ProviderLimitCredentialKey } from "./providerLimitLedger";
 import { writeKimiStoredToken } from "./runtimeAccountUsage/kimiTokenRefresh";
@@ -85,6 +86,7 @@ test("a held shared Codex credential whose auth.json is rewritten is released wi
     release_cause: "credentials_changed",
     credential_invalid_released: 1,
     credential_invalid_reason: "user_reauth",
+    provider_limits_released: 0,
   });
   // Never a path (a home path can hold a user name), a digest or content.
   expect(JSON.stringify(attrs)).not.toContain(home);
@@ -119,20 +121,51 @@ test("a sign-in after the record found no file releases (absent, then present)",
   expect(ledger.hasInvalid("shared:codex")).toBe(false);
 });
 
-test("a provider-limit hold is not released by a disk change (Q-3), and alone it starts no check", async () => {
-  write(sharedCodexAuth(), "{\"v\":1}");
-  const { ledger, watch, timers, hold } = setup();
-  const limit = { attempts: 1, reason: "quota", untilMs: Date.now() + 60_000, providerLimitKind: "quota_exhausted" as const, recordedAtMs: Date.now() };
-  ledger.record("shared:codex", limit, { host: "legacy", agentId: "agent-1" });
+const codexAuth = (accountId: string, token: string) => JSON.stringify({ tokens: { account_id: accountId, access_token: token } });
+const weeklyQuota = () => ({ attempts: 3, reason: "quota", untilMs: Date.now() + 5 * 24 * 60 * 60_000, providerLimitKind: "quota_exhausted" as const, rateLimitType: "seven_day" as const, recordedAtMs: Date.now() });
+
+test("a disk change of the same account (a token refresh) releases the invalid record but keeps the quota hold and asks for a re-read; a limit alone starts no check", async () => {
+  write(sharedCodexAuth(), codexAuth("acct-1", "old"));
+  const { ledger, watch, timers, hold, events } = setup();
+  const rechecks: string[] = [];
+  credentialTrialsFor(ledger).onQuotaRecheck((key) => { rechecks.push(key); });
+  ledger.record("shared:codex", weeklyQuota(), { host: "legacy", agentId: "agent-1" });
   expect(watch.running, "a limit alone is not watched").toBe(false);
   expect(timers.set).toBe(0);
 
   hold("shared:codex");
-  write(sharedCodexAuth(), "{\"v\":2}");
+  write(sharedCodexAuth(), codexAuth("acct-1", "refreshed"));
   bumpMtime(sharedCodexAuth());
   await watch.check();
   expect(ledger.hasInvalid("shared:codex"), "the invalid record is released").toBe(false);
-  expect(ledger.get("shared:codex", Date.now()), "the limit stays").toMatchObject({ reason: "quota" });
+  expect(ledger.get("shared:codex", Date.now()), "the same account has the same quota: kept").toMatchObject({ reason: "quota" });
+  expect(rechecks, "its usage is read again instead").toEqual(["shared:codex"]);
+  expect(releases(events)[0]!.attrs.provider_limits_released).toBe(0);
+});
+
+test("a disk change to another account releases the credential's provider limits with its invalid record, on both hosts", async () => {
+  write(sharedCodexAuth(), codexAuth("acct-1", "old"));
+  const { ledger, watch, hold, events } = setup();
+  const limitReleases: string[] = [];
+  ledger.subscribe((change) => { if (change.kind === "released") limitReleases.push(`${change.cause}:${change.source.host}`); });
+  ledger.record("shared:codex", weeklyQuota(), { host: "legacy", agentId: "agent-1" });
+  hold("shared:codex");
+  write(sharedCodexAuth(), codexAuth("acct-2", "new"));
+  bumpMtime(sharedCodexAuth());
+  await watch.check();
+  expect(ledger.hasInvalid("shared:codex")).toBe(false);
+  expect(ledger.get("shared:codex", Date.now()), "another account: released").toBeUndefined();
+  expect(limitReleases).toEqual(["credentials_changed:daemon"]);
+  expect(releases(events)[0]!.attrs.provider_limits_released).toBe(1);
+});
+
+test("only a known account changing to another known account releases; an account that does not read is no evidence", () => {
+  expect(limitsReleaseFor(null, null), "a runtime whose account is not read (Qoder's whole config dir)").toBe(false);
+  expect(limitsReleaseFor({ kind: "unknown" }, { kind: "unknown" })).toBe(false);
+  expect(limitsReleaseFor({ kind: "known", digest: "a" }, { kind: "known", digest: "a" })).toBe(false);
+  expect(limitsReleaseFor({ kind: "known", digest: "a" }, { kind: "known", digest: "b" })).toBe(true);
+  expect(limitsReleaseFor({ kind: "known", digest: "a" }, { kind: "unknown" }), "a torn read").toBe(false);
+  expect(limitsReleaseFor(null, { kind: "known", digest: "a" }), "the first known read is the baseline").toBe(false);
 });
 
 test("an agent with its own CODEX_HOME (B8) is watched there, not in the shared home", async () => {
@@ -353,9 +386,93 @@ test("PR 3: a shared Codex auth.json rewritten reports the runtime once; no chan
   expect(changes, "the same new state is not a second change").toEqual(["codex"]);
 
   const attrs = sharedChanges(events)[0]!.attrs;
-  expect(attrs).toEqual({ runtime: "codex", credential_key_kind: "shared", source_kind: "file" });
+  expect(attrs).toEqual({ runtime: "codex", credential_key_kind: "shared", source_kind: "file", provider_limits_released: 0, account_changed: false });
   expect(JSON.stringify(sharedChanges(events))).not.toContain(home);
   expect(JSON.stringify(sharedChanges(events))).not.toMatch(/[0-9a-f]{32}/u);
+});
+
+test("PR 3: the machine login changed on disk to another account releases its provider limits (a restored weekly limit included); a token refresh of the same account only asks for a re-read", async () => {
+  write(sharedCodexAuth(), codexAuth("acct-1", "old"));
+  const { watch, changes, events, ledger, advance } = sharedSetup();
+  const rechecks: string[] = [];
+  credentialTrialsFor(ledger).onQuotaRecheck((key) => { rechecks.push(key); });
+  ledger.record("shared:codex", weeklyQuota(), { host: "oar", agentId: "agent-1" });
+  ledger.record("agent:agent-2", weeklyQuota(), { host: "oar", agentId: "agent-2" });
+  watch.setSharedHomes(["codex"]);
+  watch.setSharedHomesActive(true);
+  await watch.check();
+  expect(ledger.get("shared:codex", Date.now()), "unchanged: still held").toBeDefined();
+
+  write(sharedCodexAuth(), codexAuth("acct-1", "refreshed"));
+  bumpMtime(sharedCodexAuth());
+  await watch.check();
+  expect(changes).toEqual(["codex"]);
+  expect(ledger.get("shared:codex", Date.now()), "the same account: kept").toBeDefined();
+  expect(rechecks).toEqual(["shared:codex"]);
+  expect(sharedChanges(events)[0]!.attrs).toMatchObject({ provider_limits_released: 0, account_changed: false });
+
+  advance(SHARED_CREDENTIALS_CHANGE_MIN_GAP_MS);
+  write(sharedCodexAuth(), codexAuth("acct-2", "new"));
+  bumpMtime(sharedCodexAuth(), 20);
+  await watch.check();
+  expect(changes).toEqual(["codex", "codex"]);
+  expect(ledger.get("shared:codex", Date.now()), "another account: released").toBeUndefined();
+  expect(ledger.get("agent:agent-2", Date.now()), "an agent's own credential is not the machine login").toBeDefined();
+  expect(sharedChanges(events)[1]!.attrs).toMatchObject({ provider_limits_released: 1, account_changed: true });
+});
+
+/** The shared Codex home rewritten with `content`, one change per gap; returns what the limits did. */
+async function sharedRewrite(h: ReturnType<typeof sharedSetup>, content: string, step: number): Promise<void> {
+  h.advance(SHARED_CREDENTIALS_CHANGE_MIN_GAP_MS);
+  write(sharedCodexAuth(), content);
+  bumpMtime(sharedCodexAuth(), 10 * step);
+  await h.watch.check();
+}
+
+test("PR 3: account A, then a torn read, then A again: never released, only re-read", async () => {
+  write(sharedCodexAuth(), codexAuth("acct-1", "t0"));
+  const h = sharedSetup();
+  const rechecks: string[] = [];
+  credentialTrialsFor(h.ledger).onQuotaRecheck((key) => { rechecks.push(key); });
+  h.ledger.record("shared:codex", weeklyQuota(), { host: "oar", agentId: "agent-1" });
+  h.watch.setSharedHomes(["codex"]);
+  h.watch.setSharedHomesActive(true);
+  await sharedRewrite(h, "{\"tokens\":", 1);
+  await sharedRewrite(h, codexAuth("acct-1", "t1"), 2);
+  expect(h.changes).toEqual(["codex", "codex"]);
+  expect(h.ledger.get("shared:codex", Date.now()), "kept").toBeDefined();
+  expect(sharedChanges(h.events).map((event) => event.attrs.provider_limits_released)).toEqual([0, 0]);
+  expect(rechecks.length, "at most re-reads").toBeLessThanOrEqual(2);
+});
+
+test("PR 3: account A, then a torn read, then account B: released once", async () => {
+  write(sharedCodexAuth(), codexAuth("acct-1", "t0"));
+  const h = sharedSetup();
+  const releasedLimits: string[] = [];
+  h.ledger.subscribe((change) => { if (change.kind === "released") releasedLimits.push(change.cause); });
+  h.ledger.record("shared:codex", weeklyQuota(), { host: "oar", agentId: "agent-1" });
+  h.watch.setSharedHomes(["codex"]);
+  h.watch.setSharedHomesActive(true);
+  await sharedRewrite(h, "{\"tokens\":", 1);
+  expect(h.ledger.get("shared:codex", Date.now()), "a torn read releases nothing").toBeDefined();
+  await sharedRewrite(h, codexAuth("acct-2", "t1"), 2);
+  expect(h.ledger.get("shared:codex", Date.now())).toBeUndefined();
+  h.ledger.record("shared:codex", weeklyQuota(), { host: "oar", agentId: "agent-1" });
+  await sharedRewrite(h, codexAuth("acct-2", "t2"), 3);
+  expect(releasedLimits, "once: B is the baseline now").toEqual(["credentials_changed"]);
+});
+
+test("PR 3: no account readable when the watch began, then account A: the first known read is the baseline, no release", async () => {
+  write(sharedCodexAuth(), "{\"tokens\":");
+  const h = sharedSetup();
+  h.ledger.record("shared:codex", weeklyQuota(), { host: "oar", agentId: "agent-1" });
+  h.watch.setSharedHomes(["codex"]);
+  h.watch.setSharedHomesActive(true);
+  await sharedRewrite(h, codexAuth("acct-1", "t1"), 1);
+  expect(h.changes).toEqual(["codex"]);
+  expect(h.ledger.get("shared:codex", Date.now()), "kept").toBeDefined();
+  await sharedRewrite(h, codexAuth("acct-2", "t2"), 2);
+  expect(h.ledger.get("shared:codex", Date.now()), "A was the baseline: B releases").toBeUndefined();
 });
 
 test("PR 3: a deleted file (logout) or the same bytes (touch) report nothing; a sign-in after a logout does", async () => {

@@ -11,12 +11,19 @@ export interface ThreadRepliesShown {
   /** The thread's channel is still being looked up, or that failed. */
   resolving: boolean;
   resolveFailed: boolean;
+  /** Replies are on screen (`content` of `web.view.switch`). */
+  hasReplies: boolean;
 }
 
 export interface ThreadViewSwitchTarget {
   parentMessageId: string | null;
   parentTaskId: string | null;
   isTaskModalSurface: boolean;
+}
+
+export interface ThreadViewSwitchOverrides {
+  resolving?: boolean;
+  resolveFailed?: boolean;
 }
 
 /** What the replies show, for `web.view.switch`: "Loading replies…" and the lookup shell are pending; no thread channel (no replies yet) is data. */
@@ -38,18 +45,22 @@ export function threadSurfaceViewKey(target: ThreadViewSwitchTarget): string | n
 export function useThreadViewSwitch(
   target: ThreadViewSwitchTarget,
   shown: Omit<ThreadRepliesShown, "resolving" | "resolveFailed">,
+  overrides?: ThreadViewSwitchOverrides,
 ): void {
   const isTaskSurface = target.parentTaskId !== null || target.isTaskModalSurface;
-  const resolving = useThreadStore((s) => (isTaskSurface ? (s.taskModal?.loading ?? false) : s.openThreadLoading));
-  const resolveFailed = useThreadStore((s) => (
+  const resolvingFromStore = useThreadStore((s) => (isTaskSurface ? (s.taskModal?.loading ?? false) : s.openThreadLoading));
+  const resolveFailedFromStore = useThreadStore((s) => (
     isTaskSurface
       ? s.taskModal?.error !== null && s.taskModal?.error !== undefined
       : s.openThreadError !== null
   ));
+  const resolving = overrides?.resolving ?? resolvingFromStore;
+  const resolveFailed = overrides?.resolveFailed ?? resolveFailedFromStore;
   useViewSwitchPaint(
     threadSurfaceViewKey(target),
     threadRepliesState({ ...shown, resolving, resolveFailed }),
     // The replies are fetched by the thread/task conversation's channel id, often not known at the click.
     shown.threadChannelId,
+    shown.hasReplies ? "messages" : "empty",
   );
 }

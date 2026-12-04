@@ -151,7 +151,7 @@ test("a held send reads the same as the CLI's held text, with tool-style command
     assert.equal(outcome.text, expected);
     assert.match(expected, /┌ Thread start/);
     assert.match(expected, /├ ⋯ 3 earlier messages skipped in this notice\./);
-    assert.match(expected, /│ @sample-human 09:00 {2}deploy at 5\?/);
+    assert.match(expected, /│ @sample-human 10-15 09:00Z {2}deploy at 5\?/);
     if (hints === "tool") {
       assert.match(expected, /Full text: messages_read\(\{ target: "#ops:1a2b3c4d" \}\)/);
       assert.match(expected, /Older: messages_read\(\{ target: "#ops:1a2b3c4d", before: 41 \}\) ⋯/);
@@ -172,7 +172,7 @@ test("a held task claim shows the same window, not just a count, in either hint 
       heldAction: "Your task claim was not applied.",
       draftInstructions: "After reviewing, rerun the claim if it is still correct.\n",
     }, hints).trimEnd());
-    assert.match(outcome.text, /│ @sample-agent 09:02 {2}canary is green/);
+    assert.match(outcome.text, /│ @sample-agent 10-15 09:02Z {2}canary is green/);
     if (hints === "tool") assert.doesNotMatch(outcome.text, /\braft [a-z]+ /);
   }
 });
@@ -215,6 +215,40 @@ test("a message read by id and then delivered shows the same msg= id both times,
     if (!resolved.ok || !delivered.ok) return;
     for (const outcome of [resolved, delivered]) assert.deepEqual(outcome.text.match(/\bmsg=[0-9a-f-]+/g), [`msg=${id.slice(0, 8)}`], hints);
   }
+});
+
+test("messages.resolve reads a long body a page at a time with from, as raft message resolve --from does", async () => {
+  const id = "5e1f0a2b-3c4d-4e5f-8a6b-7c8d9e0f1a2b";
+  const envelope = { channel_type: "channel", channel_name: "ops", message_id: id, timestamp: "2026-10-23T01:00:00.000Z", sender_type: "human", sender_name: "richard", seq: 42 };
+  const froms: Array<string | null> = [];
+  const { fetch } = recorder((call) => {
+    const url = new URL(call.url);
+    if (url.pathname !== `/internal/agent-api/messages/${id}/resolve`) return Response.json({ error: "not in this fake" }, { status: 500 });
+    const from = url.searchParams.get("from");
+    froms.push(from);
+    return from === "15812"
+      ? Response.json({ message: { ...envelope, content: "the end" }, body_page: { from: 15_812, next: null, total_bytes: 15_819 } })
+      : Response.json({ message: { ...envelope, content: "the start" }, body_page: { from: 0, next: 15_812, total_bytes: 15_819 } });
+  });
+  const raft = createRaft({ serverUrl: "https://raft.example", credential, fetch });
+  const first = await raft.messages.resolve({ messageId: id });
+  assert.ok(first.ok);
+  if (!first.ok) return;
+  assert.equal(first.state, "continues");
+  assert.deepEqual(first.data.bodyPage, { from: 0, next: 15_812, totalBytes: 15_819 });
+  // The same last line the CLI prints, and the operation that reads the rest.
+  assert.equal(first.text.split("\n").at(-1), `Message continues. Rest: raft message resolve ${id} --from 15812`);
+  assert.deepEqual(first.next?.operation, { name: "messages.resolve", args: { messageId: id, from: 15_812 } });
+  const rest = await raft.invoke("messages.resolve", first.next!.operation!.args as { messageId: string; from: number });
+  assert.ok(rest.ok);
+  if (!rest.ok) return;
+  assert.equal(rest.state, "message");
+  assert.deepEqual(rest.data.bodyPage, { from: 15_812, next: null, totalBytes: 15_819 });
+  assert.doesNotMatch(rest.text, /Message continues/);
+  // `from` is always sent (0 at first), so the Server pages the body instead of noting the rest can't be read.
+  assert.deepEqual(froms, ["0", "15812"]);
+  const tool = await createRaft({ serverUrl: "https://raft.example", credential, fetch, hints: "tool" }).messages.resolve({ messageId: id });
+  assert.ok(tool.ok && tool.text.endsWith(`Message continues. Rest: messages_resolve({ messageId: "${id}", from: 15812 })`));
 });
 
 test("a third-party app event delivered twice shows the same msg=, exactly the first 8 characters of its event_id", () => {

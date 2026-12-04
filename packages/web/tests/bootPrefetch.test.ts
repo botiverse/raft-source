@@ -20,7 +20,18 @@ const storage = new MemoryStorage();
 Object.defineProperty(globalThis, "localStorage", { configurable: true, value: storage });
 
 const {
-  BOOT_HINTS_SCRIPT, BOOT_PREFETCH_CONFIG_ID, BOOT_ROOT_CONVERSATION_PREFIX, BOOT_ROOT_REDIRECT_MEDIA_QUERY, BOOT_SCROLL_MEMORY_PREFIX, BOOT_SERVER_THEME_STORAGE_PREFIX,
+  BOOT_ACTIVITY_FILTER_PREFIX,
+  BOOT_ARTIFACTS_FILTERS_PREFIX,
+  BOOT_ARTIFACTS_PREFS_KEY,
+  BOOT_HINTS_SCRIPT,
+  BOOT_LOCALE_CATALOGS_ID,
+  BOOT_PREFETCH_CONFIG_ID,
+  BOOT_ROOT_CONVERSATION_PREFIX,
+  BOOT_ROOT_REDIRECT_MEDIA_QUERY,
+  BOOT_SCROLL_MEMORY_PREFIX,
+  BOOT_SERVER_THEME_STORAGE_PREFIX,
+  BOOT_TASKS_TAB_PREFIX,
+  BOOT_TASKS_VIEW_MODE_KEY,
 } = await import("../src/boot/bootInlineScript");
 const { BOOT_FETCH_TAKE_WITHIN_MS, __resetBootFetchesForTest, bootSentHistoryRead } = await import("../src/boot/bootPrefetch");
 const { default: api } = await import("../src/api/client");
@@ -30,6 +41,8 @@ const { latestPageRequest } = await import("../src/store/messagePagePrefetch");
 const { WEB_APP_VERSION } = await import("../src/utils/webAppVersion");
 const { clientRequestHeaders } = await import("../src/utils/clientPlatformHint");
 const { __setWebHttpClientTraceSinkForTest } = await import("../src/utils/webHttpClientTrace");
+const { serverTaskFilterParams, serverTaskPageParams } = await import("../src/components/task/tasksPage/tasksPageApi");
+const { NO_PAGE_FILTERS, assignedSectionFilters, recentDoneSince, startedSectionFilters } = await import("../src/components/task/tasksPage/tasksPageModel");
 
 const SERVER_ID = "0b6f3c2e-1d5a-4e8b-9c7f-2a4d6e8f0a1b";
 const CHANNEL_ID = "5f1e9a3c-7b2d-4c6e-8a0f-1d3b5c7e9f2a";
@@ -113,7 +126,7 @@ describe("the boot script's prefetch", () => {
       `/channels/${CHANNEL_ID}`,
       `/messages/channel/${CHANNEL_ID}?limit=50&threadPreviewChars=200`,
       "/channels?archived=include",
-      "/channels/dm",
+      "/channels/dm?include=lounges",
       `/servers/${SERVER_ID}/sidebar-order`,
       `/servers/${SERVER_ID}/members`,
     ]);
@@ -193,7 +206,7 @@ describe("on the server's root", () => {
         `/channels/${GUESS_ID}`,
         `/messages/channel/${GUESS_ID}?limit=50&threadPreviewChars=200`,
         "/channels?archived=include",
-        "/channels/dm",
+        "/channels/dm?include=lounges",
         `/servers/${SERVER_ID}/sidebar-order`,
         `/servers/${SERVER_ID}/members`,
       ], path);
@@ -384,5 +397,232 @@ describe("the API client adopts it", () => {
     bootOnChannel();
     await api.post("/auth/me");
     assert.deepEqual(network, ["/auth/me"]);
+  });
+
+  test("readBootFetch reuses an eagerly drained body promise (entry.b) when present", async () => {
+    const { readBootFetch } = await import("../src/boot/bootPrefetch");
+    let textCalls = 0;
+    const response = new Response(JSON.stringify({ eager: true }), { status: 200, headers: { "content-type": "application/json" } });
+    const origText = response.text.bind(response);
+    response.text = () => {
+      textCalls += 1;
+      return origText();
+    };
+    const eagerBody = response.text();
+    const answer = await readBootFetch({ u: `${PAGE}/api/auth/me`, h: {}, t: Date.now(), p: Promise.resolve(response), b: eagerBody });
+    assert.equal(answer?.status, 200);
+    assert.equal(answer?.data, JSON.stringify({ eager: true }));
+    assert.equal(textCalls, 1, "must reuse entry.b rather than reading response.text() twice");
+  });
+});
+
+describe("non-home core pages boot prefetch and adoption", () => {
+  afterEach(() => {
+    delete (globalThis as Record<string, unknown>).__raftBootTasksDoneSince;
+    Object.defineProperty(globalThis, "location", { configurable: true, value: new URL(`${PAGE}/s/acme/channel/c1`) });
+  });
+
+  function setupWarmServer() {
+    storage.setItem("slock_access_token", jwt(600));
+    storage.setItem(`${BOOT_SERVER_THEME_STORAGE_PREFIX}${SERVER_ID}`, JSON.stringify({ theme: "raft", slug: "acme" }));
+  }
+
+  test("/tasks?tab=all prefetches summary page + bundled mine_done_since counts matching the app's exact URLs", async () => {
+    setupWarmServer();
+    const boot = fakeFetch({
+      "/tasks/server?sort=activity&limit=40&detail=summary": { body: { tasks: [{ id: "t1" }], next_cursor: null } },
+    });
+    runBootScript("/s/acme/tasks?tab=all", { fetch: boot.fetch });
+    const doneSince = recentDoneSince();
+    const expectedCounts = `/tasks/server/counts?${serverTaskFilterParams({ mineDoneSince: doneSince }).toString()}`;
+    const expectedList = `/tasks/server?${serverTaskPageParams({ filters: {}, sort: "activity", limit: 40, detail: "summary" }).toString()}`;
+    assert.ok(paths(boot.sent).includes(expectedList), `expected ${expectedList} in ${paths(boot.sent).join(", ")}`);
+    assert.ok(paths(boot.sent).includes(expectedCounts), `expected ${expectedCounts} in ${paths(boot.sent).join(", ")}`);
+
+    // The API client adopts both with zero extra network calls.
+    const { data: listData } = await api.get(expectedList, { headers: { "X-Server-Id": SERVER_ID } });
+    assert.deepEqual(listData, { tasks: [{ id: "t1" }], next_cursor: null });
+    await api.get(expectedCounts, { headers: { "X-Server-Id": SERVER_ID } });
+    assert.deepEqual(network, []);
+  });
+
+  test("/tasks default (mine) prefetches all three mine lanes + bundled counts matching tasksPageModel", async () => {
+    setupWarmServer();
+    const boot = fakeFetch();
+    runBootScript("/s/acme/tasks", { fetch: boot.fetch });
+    const doneSince = recentDoneSince();
+    const [created, fromMsg] = startedSectionFilters(NO_PAGE_FILTERS, doneSince);
+    const expectedAssigned = `/tasks/server?${serverTaskPageParams({ filters: assignedSectionFilters(NO_PAGE_FILTERS), sort: "activity", limit: 40, detail: "summary" }).toString()}`;
+    const expectedCreated = `/tasks/server?${serverTaskPageParams({ filters: created!, sort: "activity", limit: 40, detail: "summary" }).toString()}`;
+    const expectedFromMsg = `/tasks/server?${serverTaskPageParams({ filters: fromMsg!, sort: "activity", limit: 40, detail: "summary" }).toString()}`;
+    const sentPaths = paths(boot.sent);
+    assert.ok(sentPaths.includes(expectedAssigned), `missing ${expectedAssigned} in ${sentPaths.join(", ")}`);
+    assert.ok(sentPaths.includes(expectedCreated), `missing ${expectedCreated} in ${sentPaths.join(", ")}`);
+    assert.ok(sentPaths.includes(expectedFromMsg), `missing ${expectedFromMsg} in ${sentPaths.join(", ")}`);
+
+    // Stored board view skips list prefetch but still prefetches counts.
+    storage.setItem(BOOT_TASKS_VIEW_MODE_KEY, "board");
+    const boardBoot = fakeFetch();
+    runBootScript("/s/acme/tasks", { fetch: boardBoot.fetch, target: {} });
+    assert.equal(paths(boardBoot.sent).some((p) => p.startsWith("/tasks/server?")), false);
+    assert.equal(paths(boardBoot.sent).some((p) => p.startsWith("/tasks/server/counts?")), true);
+
+    // Stored tab preference is honored when ?tab= is absent.
+    storage.setItem(BOOT_TASKS_VIEW_MODE_KEY, "list");
+    storage.setItem(`${BOOT_TASKS_TAB_PREFIX}${SERVER_ID}.u1`, "all");
+    const storedTabBoot = fakeFetch();
+    runBootScript("/s/acme/tasks", { fetch: storedTabBoot.fetch, target: {} });
+    assert.ok(paths(storedTabBoot.sent).includes("/tasks/server?sort=activity&limit=40&detail=summary"));
+  });
+
+  test("/activity prefetches inbox with stored filter & X-Raft-Fetch-Reason: initial, adopted by api.get", async () => {
+    setupWarmServer();
+    const defaultBoot = fakeFetch({ "/channels/inbox?filter=all&sort=desc&limit=50&offset=0": { body: { items: ["ok"] } } });
+    runBootScript("/s/acme/activity", { fetch: defaultBoot.fetch });
+    const inboxReq = defaultBoot.sent.find((req) => req.url.includes("/channels/inbox"));
+    assert.equal(inboxReq?.headers[CHANNEL_DETAIL_REASON_HEADER], "initial");
+    const { data } = await api.get("/channels/inbox", {
+      params: { filter: "all", sort: "desc", limit: 50, offset: 0 },
+      headers: { "X-Server-Id": SERVER_ID, [CHANNEL_DETAIL_REASON_HEADER]: "initial" },
+    });
+    assert.deepEqual(data, { items: ["ok"] });
+    assert.deepEqual(network, []);
+
+    storage.setItem(`${BOOT_ACTIVITY_FILTER_PREFIX}${SERVER_ID}`, "pinned");
+    const pinnedBoot = fakeFetch();
+    runBootScript("/s/acme/activity", { fetch: pinnedBoot.fetch, target: {} });
+    assert.ok(paths(pinnedBoot.sent).includes("/channels/inbox?filter=all&sort=desc&scope=pinned&limit=50&offset=0"));
+    assert.ok(paths(pinnedBoot.sent).includes("/channels/inbox?filter=all&limit=1&offset=0"));
+  });
+
+  test("/artifacts, /saved, /computers, and /members prefetch their primary reads", async () => {
+    setupWarmServer();
+    const artDefault = fakeFetch({ "/artifacts/dashboard/all?sort=opened": { body: { rows: [] } } });
+    runBootScript("/s/acme/artifacts", { fetch: artDefault.fetch });
+    assert.ok(paths(artDefault.sent).includes("/artifacts/dashboard/all?sort=opened"));
+    const { data: artData } = await api.get("/artifacts/dashboard/all?sort=opened", { headers: { "X-Server-Id": SERVER_ID } });
+    assert.deepEqual(artData, { rows: [] });
+    assert.deepEqual(network, []);
+
+    storage.setItem(BOOT_ARTIFACTS_PREFS_KEY, JSON.stringify({ listSort: "updated" }));
+    const artUpdated = fakeFetch();
+    runBootScript("/s/acme/artifacts", { fetch: artUpdated.fetch, target: {} });
+    assert.ok(paths(artUpdated.sent).includes("/artifacts/dashboard/all"));
+
+    storage.setItem(`${BOOT_ARTIFACTS_FILTERS_PREFIX}u1:${SERVER_ID}`, JSON.stringify({ v: 1 }));
+    const artFiltered = fakeFetch();
+    runBootScript("/s/acme/artifacts", { fetch: artFiltered.fetch, target: {} });
+    assert.equal(paths(artFiltered.sent).some((p) => p.startsWith("/artifacts/dashboard/all")), false, "stored filters skip default dashboardAll prefetch");
+
+    const savedBoot = fakeFetch({ "/channels/saved?limit=50&offset=0&sort=desc": { body: { saved: [] } } });
+    runBootScript("/s/acme/saved", { fetch: savedBoot.fetch });
+    assert.ok(paths(savedBoot.sent).includes("/channels/saved?limit=50&offset=0&sort=desc"));
+    await api.get("/channels/saved", { params: { limit: 50, offset: 0, sort: "desc" }, headers: { "X-Server-Id": SERVER_ID } });
+    assert.deepEqual(network, []);
+
+    const computersBoot = fakeFetch();
+    runBootScript("/s/acme/computers", { fetch: computersBoot.fetch, target: {} });
+    assert.ok(paths(computersBoot.sent).includes(`/servers/${SERVER_ID}/machines`));
+    assert.ok(paths(computersBoot.sent).includes("/agents"));
+
+    const membersBoot = fakeFetch();
+    runBootScript("/s/acme/members", { fetch: membersBoot.fetch, target: {} });
+    assert.equal(paths(membersBoot.sent).filter((p) => p === `/servers/${SERVER_ID}/members`).length, 1, "members not duplicated");
+    assert.ok(paths(membersBoot.sent).includes("/agents"));
+
+    // Non-home routes must not prefetch hidden-sidebar shell reads (channels, DMs, sidebar-order)
+    // so they don't bloat repeat-visit boot adoption before the page paints.
+    for (const [label, sent] of [
+      ["artifacts", artDefault.sent],
+      ["saved", savedBoot.sent],
+      ["computers", computersBoot.sent],
+      ["members", membersBoot.sent],
+    ] as const) {
+      assert.equal(paths(sent).includes("/channels?archived=include"), false, `${label} skips channels prefetch`);
+      assert.equal(paths(sent).includes("/channels/dm?include=lounges"), false, `${label} skips DM prefetch`);
+      assert.equal(paths(sent).includes(`/servers/${SERVER_ID}/sidebar-order`), false, `${label} skips sidebar-order prefetch`);
+    }
+  });
+
+  test("boot script eagerly drains response.text() into entry.b and parses cold /servers without cloning", async () => {
+    Object.defineProperty(globalThis, "location", { configurable: true, value: new URL(`${PAGE}/s/acme/tasks?tab=all`) });
+    storage.setItem("slock_access_token", jwt(600));
+    let cloneCalls = 0;
+    const boot = fakeFetch({
+      "/servers": { body: [{ id: SERVER_ID, slug: "acme" }] },
+      "/tasks/server?sort=activity&limit=40&detail=summary": { body: { tasks: [{ id: "eager-1" }], next_cursor: null } },
+    });
+    const fetch = (url: string, init: { headers: Record<string, string> }) =>
+      boot.fetch(url, init).then((res) => {
+        res.clone = () => {
+          cloneCalls += 1;
+          throw new Error("should not call clone()");
+        };
+        return res;
+      });
+    runBootScript("/s/acme/tasks?tab=all", { fetch });
+    await flush();
+    const list = (globalThis as Record<string, unknown>).__raftBootFetches as Array<{ u: string; b?: Promise<string | null> }>;
+    const tasksEntry = list.find((e) => e.u.includes("/tasks/server?"));
+    assert.ok(tasksEntry?.b, "boot fetch eagerly starts text() drain into entry.b");
+    assert.equal(cloneCalls, 0, "cold /servers parse reuses entry.b without clone()");
+    const { data } = await api.get("/tasks/server?sort=activity&limit=40&detail=summary", { headers: { "X-Server-Id": SERVER_ID } });
+    assert.deepEqual(data, { tasks: [{ id: "eager-1" }], next_cursor: null });
+    assert.deepEqual(network, []);
+
+    const { readBootFetch } = await import("../src/boot/bootPrefetch");
+    const failed = await readBootFetch({
+      u: `${PAGE}/api/auth/me`,
+      h: {},
+      t: Date.now(),
+      p: Promise.resolve(new Response("{}", { status: 200 })),
+      b: Promise.resolve(null),
+    });
+    assert.equal(failed, null, "null entry.b falls back cleanly instead of returning invalid data");
+  });
+
+  test("cold device /tasks coalesces onto bootServerWait instead of racing /servers", async () => {
+    Object.defineProperty(globalThis, "location", { configurable: true, value: new URL(`${PAGE}/s/acme/tasks?tab=all`) });
+    storage.setItem("slock_access_token", jwt(600));
+    const boot = fakeFetch({
+      "/servers": { body: [{ id: SERVER_ID, slug: "acme" }] },
+      "/tasks/server?sort=activity&limit=40&detail=summary": { body: { tasks: [{ id: "cold-1" }], next_cursor: null } },
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const fetch = (url: string, init: { headers: Record<string, string> }) =>
+      url.endsWith("/api/servers") ? gate.then(() => boot.fetch(url, init)) : boot.fetch(url, init);
+    runBootScript("/s/acme/tasks?tab=all", { fetch });
+    const asked = api.get("/tasks/server?sort=activity&limit=40&detail=summary", { headers: { "X-Server-Id": SERVER_ID } });
+    assert.deepEqual(network, [], "waits on boot script's server wait");
+    release();
+    const { data } = await asked;
+    assert.deepEqual(data, { tasks: [{ id: "cold-1" }], next_cursor: null });
+    assert.deepEqual(network, []);
+  });
+
+  test("BOOT_CATALOG_PRELOAD_STATEMENT preloads boot locale part on signed-in non-home boot-chunk routes only", () => {
+    storage.setItem("slock_access_token", jwt(600));
+    const runCatalogPreload = (path: string) => {
+      const links: string[] = [];
+      const doc = {
+        documentElement: { classList: { add: () => {} }, dataset: {}, style: { setProperty: () => {} }, setAttribute: () => {} },
+        getElementById: (id: string) => (id === BOOT_LOCALE_CATALOGS_ID
+          ? { textContent: JSON.stringify({ en: "/assets/en-first.js", "en:boot": "/assets/en-boot.js", "en:rest": "/assets/en-rest.js" }) }
+          : null),
+        createElement: () => ({ rel: "", crossOrigin: "", href: "" }),
+        head: { appendChild: (el: { href: string }) => { links.push(el.href); } },
+      };
+      new Function("document", "localStorage", "location", "navigator", "window", "fetch", "sessionStorage", "matchMedia", BOOT_HINTS_SCRIPT)(
+        doc, storage, new URL(path, PAGE), { languages: ["en"] }, {}, () => Promise.resolve(new Response("{}")), { getItem: () => null }, () => ({ matches: false }),
+      );
+      return links;
+    };
+    assert.deepEqual(runCatalogPreload(`/s/acme/channel/${CHANNEL_ID}`), ["/assets/en-first.js"]);
+    assert.deepEqual(runCatalogPreload("/s/acme/tasks"), ["/assets/en-first.js", "/assets/en-boot.js"]);
+    assert.deepEqual(runCatalogPreload("/s/acme/activity"), ["/assets/en-first.js", "/assets/en-boot.js"]);
+    assert.deepEqual(runCatalogPreload("/s/acme/artifacts"), ["/assets/en-first.js", "/assets/en-boot.js"]);
+    assert.deepEqual(runCatalogPreload("/s/acme/saved"), ["/assets/en-first.js", "/assets/en-boot.js"]);
+    assert.deepEqual(runCatalogPreload("/s/acme/members"), ["/assets/en-first.js", "/assets/en-boot.js"]);
   });
 });

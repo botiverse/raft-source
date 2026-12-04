@@ -10,8 +10,11 @@
 // whole row (raft-design patterns/lists.md). The menu here is the app's own,
 // so the row has no `data-popup-open` for raft-ui to read.
 // Stryker disable all: row class-token variants are visual-equivalent under the DOM oracle; wrap/unread behavior is pinned by focused Sidebar DOM tests.
-export function sidebarItemClass(selected: boolean, menuOpen = false) {
-  return `w-full ${!selected && menuOpen ? "before:bg-fill-cell-hover" : ""}`;
+// `checked`: ticked in multi-select mode. A ticked row takes the cell's selected
+// fill (`fill-cell-selected`), never the yellow sticker: yellow is "you are
+// here", and the current conversation keeps it while ticked.
+export function sidebarItemClass(selected: boolean, menuOpen = false, checked = false) {
+  return `w-full ${!selected && checked ? "before:bg-fill-cell-selected" : !selected && menuOpen ? "before:bg-fill-cell-hover" : ""}`;
 }
 // Stryker restore all
 

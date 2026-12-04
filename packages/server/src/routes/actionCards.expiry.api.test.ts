@@ -7,7 +7,9 @@ import { createApiTest } from "../test/integration/apiTest";
 // told. mark-executed, which records what a dialog already did, still
 // succeeds. Reads serve every prepared card with its deadline (`expiresAt`)
 // and a 30-day card past it as `expired`, to people, agents and broadcasts
-// alike, without storing either. A question card keeps its own deadline. The
+// alike, without storing either. A question card keeps its own deadline.
+// Within a day past its deadline, the sweep tells the card's agent once
+// (sweepExpiredActionCards); the press refusals below run no sweep. The
 // servers are on Pro: Free's 30-day history window would hide a card this old.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -27,7 +29,7 @@ import { actionCards, channels, messages, servers } from "../db/schema";
 import { reconfirmActionCard } from "../services/actionCardConversionService";
 import { servedActionCardMetadata } from "../services/actionCardExpiry";
 import { setActionCardFormHandlerForTest } from "../services/actionCardForms";
-import { emitActionCardMessageUpdated } from "../services/actionCardsService";
+import { emitActionCardMessageUpdated, sweepExpiredActionCards } from "../services/actionCardsService";
 import * as channelService from "../services/channelService";
 import {
   cardRow, channelCreateFormHandler, channelsNamed, goodValues, headers, post, prepareCreate, seed, submit, type Fixture,
@@ -53,6 +55,14 @@ async function preparedDaysAgo(messageId: string, days: number): Promise<string>
   await getDb().update(actionCards).set({ createdAt: at }).where(eq(actionCards.messageId, messageId));
   await getDb().update(messages).set({ createdAt: at }).where(eq(messages.id, messageId));
   return new Date(at.getTime() + 30 * DAY).toISOString();
+}
+
+/** The card's result replies to its agent, in its thread. */
+async function repliesTo(f: Fixture, messageId: string): Promise<string[]> {
+  const [thread] = await getDb().select().from(channels).where(and(eq(channels.type, "thread"), eq(channels.parentMessageId, messageId)));
+  if (!thread) return [];
+  const rows = await getDb().select().from(messages).where(and(eq(messages.channelId, thread.id), eq(messages.systemSubtype, "action_card.result_reply")));
+  return rows.map((row) => row.content).filter((content) => content.startsWith(`@${f.agent.name} `));
 }
 
 async function storedMetadata(messageId: string): Promise<ActionCardMetadata> {
@@ -262,4 +272,46 @@ test("a question card prepared 31 days ago keeps its own deadline: served prepar
   const answered = await post(app.baseUrl, f, "alice", `${messageId}/execute`, { expectedState: "prepared", form: { id: "answers", values: { window: { selected: ["wed"] } } } });
   assert.equal(answered.status, 200, answered.text);
   assert.equal(answered.body.metadata.state, "executed");
+});
+
+test("sweep: a card past its 30 days within the last day is announced to its agent once; one past it by more than a day, an executed one and an exempt one are not", async ({ app }) => {
+  const f = await seedPro(app);
+  const due = await prepareCreate(f, { name: "sweep-due", initialHumans: [] });
+  const stale = await prepareCreate(f, { name: "sweep-stale", initialHumans: [] });
+  const done = await prepareCreate(f, { name: "sweep-done", initialHumans: [] });
+  await preparedDaysAgo(due.messageId, 30.5);
+  await preparedDaysAgo(stale.messageId, 31.5);
+  const ran = await post(app.baseUrl, f, "owner", `${done.messageId}/execute`, { expectedState: "prepared" });
+  assert.equal(ran.status, 200, ran.text);
+  await preparedDaysAgo(done.messageId, 30.5);
+  const repliesBefore = await repliesTo(f, done.messageId);
+  const question = await fetch(`${app.baseUrl}/internal/agent-api/prepare-action`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${f.agentKey}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ target: `#${f.channel.name}`, action: { type: "question:ask", to: `@${f.alice.name}`, questions: [{ id: "ok", kind: "single", text: "OK?", options: [{ value: "yes", label: "Yes" }, { value: "no", label: "No" }] }] } }),
+  });
+  const questionText = await question.text();
+  assert.equal(question.status, 201, questionText);
+  const { messageId: exempt } = JSON.parse(questionText) as { messageId: string };
+  await preparedDaysAgo(exempt, 30.5);
+
+  const io = app.app.get("io") as Parameters<typeof sweepExpiredActionCards>[0];
+  const orchestrator = app.app.get("agentOrchestrator") as Parameters<typeof sweepExpiredActionCards>[1];
+  assert.equal(await sweepExpiredActionCards(io, orchestrator), 1, "only the card that expired within the last day");
+  assert.equal(await sweepExpiredActionCards(io, orchestrator), 0, "and only once");
+
+  const replies = await repliesTo(f, due.messageId);
+  assert.equal(replies.length, 1, "one reply over two sweeps");
+  assert.match(replies[0]!, new RegExp(`^@${f.agent.name} your action card \`${due.messageId.slice(0, 8)}\` \\(.+\\) expired: nobody acted on it within 30 days, so nothing happened\\. If it's still needed, prepare a new card\\.$`));
+  assert.deepEqual(await repliesTo(f, stale.messageId), [], "older than a day past its deadline: left alone");
+  assert.deepEqual(await repliesTo(f, done.messageId), repliesBefore, "executed: no expiry reply");
+  assert.deepEqual(await repliesTo(f, exempt), [], "an exempt type: no expiry reply");
+
+  // The claim changed nothing a read serves: still stored prepared, served expired, no marker key.
+  assert.equal((await cardRow(due.messageId)).state, "prepared");
+  assert.equal((await storedMetadata(due.messageId)).state, "prepared");
+  const read = await humanRead(app.baseUrl, f, due.messageId);
+  assert.equal(read.state, "expired");
+  assertServedKeysListed(read);
+  assertServedKeysListed(await agentRead(app.baseUrl, f, due.messageId));
 });

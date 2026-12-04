@@ -4,22 +4,33 @@
 // size-failed migration once, routes/internalAgentApi.ts) share, so both
 // starts check the same things in the same order and provision the same way.
 // Each route answers the failures in its own words and codes.
+import { codexAccessMoveRefusal } from "../services/codexAccessGate";
 import type { Request, Response } from "express";
 import type { Server as SocketServer } from "socket.io";
 import { and, eq, inArray, isNull, or } from "drizzle-orm";
 import {
-  AGENT_MIGRATION_CAPABILITY,
   AGENT_MIGRATION_SOURCE_DRAIN_CAPABILITY,
+  AGENT_MIGRATION_SOURCE_USER_IGNORE_CAPABILITY,
+  readAgentMigrationLeaveOut,
+  type AgentMigrationLeaveOutProblem,
+  type AgentMigrationLeaveOutRecord,
   hydrateRuntimeConfig,
   isBuiltInRuntimeConfigMissingProvider,
   isExternalAgentRuntime,
   type AgentMigrationUserErrorCode,
   type RuntimeConfig,
+  type RuntimeConfigHydrationInput,
+  type RuntimePreflightResult,
+  type AgentMigrationPreflightShown,
 } from "@botiverse/raft-shared";
 import { getDb, type DatabaseTransaction } from "../db/index";
 import { agentMigrations, agents, machines } from "../db/schema";
 import * as agentMigrationService from "../services/agentMigrationService";
 import type { AgentOrchestrator, MachineMigrationTransportState } from "../services/agentOrchestrator";
+import {
+  computerSupportsRuntimeForServer,
+  type ServerRuntimeAvailabilityContext,
+} from "../services/machineRuntimeAvailability";
 import { emitAgentMigrationUpdated } from "../services/agentMigrationRealtime";
 import { findAccessRevokedMachineIds } from "../services/computerAgents";
 import { BuiltInModelCatalogError, isBuiltInCatalogCheckedSelection } from "../services/builtinModelCatalogCompatibility";
@@ -35,11 +46,13 @@ export function sendBuiltInCatalogError(
   error: BuiltInModelCatalogError | MachineCatalogStaleError,
 ): void {
   if (error instanceof MachineCatalogStaleError) {
+    // refusal-ok: top-level recovery tells the migration dialog what to do next (web agentMigration/errors.ts)
     res
       .status(409)
       .json({ error: error.message, code: error.code, recovery: "retry" });
     return;
   }
+  // refusal-ok: top-level requestedModel / versions / recovery, read by the migration dialog (web agentMigration/errors.ts)
   res.status(409).json({
     error: error.message,
     code: error.code,
@@ -130,8 +143,12 @@ export class MigrationRoutePreflightError extends Error {
   }
 }
 
-export function machineSupportsRuntime(runtimes: string[] | null, runtime: string): boolean {
-  return Array.isArray(runtimes) && runtimes.includes(runtime);
+export function machineSupportsRuntime(
+  runtimes: string[] | null,
+  runtime: string,
+  context?: ServerRuntimeAvailabilityContext,
+): boolean {
+  return computerSupportsRuntimeForServer(runtimes, runtime, context);
 }
 
 export type MigrationComputerCapabilitySide = "source" | "target";
@@ -156,28 +173,130 @@ export interface MigrationTargetRuntimeDetectionDetails {
   retryable: true;
 }
 
+/** #proj-raft-computer:#135: why the target's runtime could not answer there (TARGET_RUNTIME_NOT_READY). */
+export interface MigrationTargetRuntimeNotReadyDetails {
+  side: "target";
+  runtime: string;
+  computerName: string;
+  /** The answer as this person may see it: `not_ready` when they may not see the target's runtime accounts. */
+  preflight: AgentMigrationPreflightShown;
+}
+
 export type MigrationErrorDetails = (
   | MigrationResumableCapabilityDetail
   | MigrationComputerCapabilityDetails
   | MigrationTargetRuntimeDetectionDetails
+  | MigrationTargetRuntimeNotReadyDetails
+  | MigrationLeaveOutInvalidDetails
 );
+
+/** MIGRATION_LEAVE_OUT_INVALID: the first refused path (null when `leaveOut` itself is malformed). */
+export interface MigrationLeaveOutInvalidDetails {
+  path: string | null;
+  problem: AgentMigrationLeaveOutProblem;
+}
 
 export function computerRuntimeFailures(args: {
   /** undefined: no source Computer (an agent placed on the target without one). */
   sourceRuntimes: string[] | null | undefined;
   targetRuntimes: string[] | null;
   runtime: string;
+  sourceAvailability?: ServerRuntimeAvailabilityContext;
+  targetAvailability?: ServerRuntimeAvailabilityContext;
 }): MigrationComputerCapabilityFailure[] {
   const failures: MigrationComputerCapabilityFailure[] = [];
-  for (const [side, runtimes] of [["source", args.sourceRuntimes], ["target", args.targetRuntimes]] as const) {
+  for (const [side, runtimes, availability] of [
+    ["source", args.sourceRuntimes, args.sourceAvailability],
+    ["target", args.targetRuntimes, args.targetAvailability],
+  ] as const) {
     if (runtimes === undefined) continue;
+    if (machineSupportsRuntime(runtimes, args.runtime, availability)) continue;
     if (!Array.isArray(runtimes)) {
       failures.push({ side, reason: "runtime_unconfirmed", runtime: args.runtime });
-    } else if (!machineSupportsRuntime(runtimes, args.runtime)) {
+    } else {
       failures.push({ side, reason: "runtime_missing", runtime: args.runtime });
     }
   }
   return failures;
+}
+
+function agentRuntimeColumns(agent: RuntimeConfigHydrationInput & { runtime: string; model: string | null }): ValidatedComputerMigration["agentRuntime"] {
+  return {
+    runtime: agent.runtime,
+    model: agent.model,
+    runtimeConfig: agent.runtimeConfig,
+    reasoningEffort: agent.reasoningEffort,
+    envVars: agent.envVars,
+  };
+}
+
+/**
+ * #proj-raft-computer:#135: what a migration start says about the target
+ * preflight. `aware`: the client reads TARGET_RUNTIME_NOT_READY and can offer
+ * "Move anyway" (`preflight: "v1"`); a client without it (an older web, the
+ * mobile app) is never refused for it and moves as before. `override`: the
+ * person chose to move anyway (`preflightOverride: true`), only meaningful
+ * with `aware`.
+ */
+export function parseMigrationPreflightStart(body: unknown): { aware: boolean; override: boolean } {
+  const fields = body && typeof body === "object" ? body as { preflight?: unknown; preflightOverride?: unknown } : {};
+  const aware = fields.preflight === "v1";
+  return { aware, override: aware && fields.preflightOverride === true };
+}
+
+/**
+ * A start's `leaveOut`: paths the person chose to leave out, offered after a
+ * migration over the size limit. Checked before anything is written: each
+ * path (agentMigrationLeaveOutProblem: never MEMORY.md or notes/; the
+ * Computer always keeps MEMORY.md but not yet notes/, so until a Computer
+ * version that always keeps notes/ is what users run, this refusal is the
+ * protection, not a hint: agentMigrationLeaveOut.api.test.ts guards it), then the
+ * source (it must advertise AGENT_MIGRATION_SOURCE_USER_IGNORE_CAPABILITY;
+ * an older one would pack them anyway). `leaveOut` (null without
+ * paths) is what the migration row stores; its source leases carry it.
+ */
+export function readMigrationLeaveOutStart(input: {
+  body: unknown;
+  sourceCapabilities: readonly string[] | null;
+  now: Date;
+}):
+  | { leaveOut: AgentMigrationLeaveOutRecord | null }
+  | { failure: ComputerMigrationStartFailure } {
+  const fields = input.body && typeof input.body === "object" ? input.body as { leaveOut?: unknown } : {};
+  const read = readAgentMigrationLeaveOut(fields.leaveOut);
+  if (read.kind === "absent") return { leaveOut: null };
+  if (read.kind === "invalid") {
+    return {
+      failure: {
+        status: 400,
+        code: "MIGRATION_LEAVE_OUT_INVALID",
+        error: read.problem === "always_moved"
+          ? "MEMORY.md, notes/, the ignore files and .raft/ always move; they cannot be left out."
+          : "Each path to leave out is a workspace-relative path or a `**/<name>` line.",
+        details: { path: read.path, problem: read.problem },
+      },
+    };
+  }
+  if (!input.sourceCapabilities?.includes(AGENT_MIGRATION_SOURCE_USER_IGNORE_CAPABILITY)) {
+    return {
+      failure: {
+        status: 409,
+        code: "MIGRATION_LEAVE_OUT_UNSUPPORTED",
+        error: "The source computer's Raft version cannot leave paths out of a migration; update it first.",
+      },
+    };
+  }
+  return { leaveOut: { paths: read.paths, addedAt: input.now.toISOString() } };
+}
+
+/** The error text of TARGET_RUNTIME_NOT_READY (clients show their own copy from `details.preflight`). */
+export function targetRuntimeNotReadyMessage(result: AgentMigrationPreflightShown): string {
+  switch (result.kind) {
+    case "needs_login": return "The agent's runtime is not signed in on the target computer";
+    case "credential_invalid": return "The agent's runtime sign-in on the target computer was rejected";
+    case "usage_limit": return "The agent's runtime has reached its usage limit on the target computer";
+    default: return "The agent's runtime cannot answer on the target computer";
+  }
 }
 
 export function isUuid(value: string): boolean {
@@ -185,8 +304,14 @@ export function isUuid(value: string): boolean {
 }
 
 /**
- * Migration needs AGENT_MIGRATION_CAPABILITY on both computers; an older
- * daemon must be upgraded first. `side` names the computer(s) to upgrade.
+ * Migration needs a migration transport reported by both computers. Every
+ * Computer at or above the built-in version floor advertises AGENT_MIGRATION_CAPABILITY
+ * with it, so a missing transport means the computer has not reported one
+ * (not ready yet, or too old). Both computers are checked online first
+ * (TARGET_COMPUTER_OFFLINE, SOURCE_COMPUTER_OFFLINE), so this is never the
+ * answer for an offline one. `side` names the computer(s) missing it.
+ * The `capability_missing` reason and MIGRATION_RESUMABLE_CAPABILITY_REQUIRED
+ * code are kept: web and the shared refusal registry read them.
  */
 export interface MigrationResumableCapabilityDetail {
   side: "source" | "target" | "both";
@@ -194,11 +319,11 @@ export interface MigrationResumableCapabilityDetail {
 }
 
 export function migrationCapabilityDetail(
-  source: Pick<MachineMigrationTransportState, "capabilities"> | null,
-  target: Pick<MachineMigrationTransportState, "capabilities"> | null,
+  source: MachineMigrationTransportState | null,
+  target: MachineMigrationTransportState | null,
 ): MigrationResumableCapabilityDetail | null {
-  const sourceMissing = !source?.capabilities?.includes(AGENT_MIGRATION_CAPABILITY);
-  const targetMissing = !target?.capabilities?.includes(AGENT_MIGRATION_CAPABILITY);
+  const sourceMissing = !source;
+  const targetMissing = !target;
   if (!sourceMissing && !targetMissing) return null;
   return { side: sourceMissing && targetMissing ? "both" : sourceMissing ? "source" : "target", reason: "capability_missing" };
 }
@@ -291,6 +416,8 @@ export interface ValidatedComputerMigration {
   /** The target's name now (the migration row snapshots it again under lock). */
   targetMachineName: string;
   runtimeConfig: RuntimeConfig;
+  /** The agent's runtime columns, opened (the migration preflight reads which login it signs in with). */
+  agentRuntime: RuntimeConfigHydrationInput & { runtime: string; model: string | null };
   /** No source to bring anything from (no Computer, or one whose access was revoked): placed, not migrated. */
   placeWithoutSource: boolean;
   revokedSourceMachineId: string | null;
@@ -391,10 +518,20 @@ export async function validateComputerMigrationStart(input: {
         details,
       };
     }
+    const [sourceAvailability, targetAvailability] = await Promise.all([
+      sourceMachine && agentOrchestrator?.resolveMachineRuntimeAvailability
+        ? agentOrchestrator.resolveMachineRuntimeAvailability(serverId, sourceMachine.id)
+        : Promise.resolve(undefined),
+      agentOrchestrator?.resolveMachineRuntimeAvailability
+        ? agentOrchestrator.resolveMachineRuntimeAvailability(serverId, targetMachine.id)
+        : Promise.resolve(undefined),
+    ]);
     const capabilityFailures = computerRuntimeFailures({
       sourceRuntimes: sourceMachine ? sourceMachine.runtimes : undefined,
       targetRuntimes: targetMachine.runtimes,
       runtime: agent.runtime,
+      sourceAvailability,
+      targetAvailability,
     });
     if (capabilityFailures.length > 0) {
       return {
@@ -405,6 +542,29 @@ export async function validateComputerMigrationStart(input: {
           : "Both source and target computers must support the agent's runtime",
         details: { failures: capabilityFailures },
       };
+    }
+
+    // Online first: an offline target reports no migration transport, and
+    // "not online" is the true answer there.
+    const targetStatus = agentOrchestrator ? await agentOrchestrator.getMachineStatus(targetMachine.id) : "offline";
+    const heartbeatFresh = Boolean(
+      targetMachine.lastHeartbeat &&
+      now.getTime() - targetMachine.lastHeartbeat.getTime() <= MIGRATION_MACHINE_ONLINE_MAX_AGE_MS,
+    );
+    if (targetStatus !== "online" || !heartbeatFresh) {
+      return { status: 409, code: "TARGET_COMPUTER_OFFLINE", error: "Target computer is not online" };
+    }
+    // The source too: an offline source reports no migration transport, and
+    // "needs a Raft Computer update" would be the wrong answer there.
+    if (sourceMachine) {
+      const sourceStatus = agentOrchestrator ? await agentOrchestrator.getMachineStatus(sourceMachine.id) : "offline";
+      const sourceHeartbeatFresh = Boolean(
+        sourceMachine.lastHeartbeat &&
+        now.getTime() - sourceMachine.lastHeartbeat.getTime() <= MIGRATION_MACHINE_ONLINE_MAX_AGE_MS,
+      );
+      if (sourceStatus !== "online" || !sourceHeartbeatFresh) {
+        return { status: 409, code: "SOURCE_COMPUTER_OFFLINE", error: "Source computer is not online" };
+      }
     }
 
     // Placing an agent on no Computer transfers nothing: no migration transport to require.
@@ -419,18 +579,22 @@ export async function validateComputerMigrationStart(input: {
       return {
         status: 422,
         code: "MIGRATION_RESUMABLE_CAPABILITY_REQUIRED",
-        error: `Both source and target computers must run a Raft Computer that supports ${AGENT_MIGRATION_CAPABILITY}; upgrade the ${capabilityDetail.side === "both" ? "source and target computers" : `${capabilityDetail.side} computer`}`,
+        error: capabilityDetail.side === "both"
+          ? "Neither Computer can take part in a move right now. Make sure Raft Computer is up to date on each, then try again."
+          : capabilityDetail.side === "source"
+            ? "The agent's current Computer can't take part in a move right now. Make sure Raft Computer is up to date, then try again."
+            : "The Computer you chose can't take part in a move right now. Make sure Raft Computer is up to date, then try again.",
         details: capabilityDetail,
       };
     }
 
-    const targetStatus = agentOrchestrator ? await agentOrchestrator.getMachineStatus(targetMachine.id) : "offline";
-    const heartbeatFresh = Boolean(
-      targetMachine.lastHeartbeat &&
-      now.getTime() - targetMachine.lastHeartbeat.getTime() <= MIGRATION_MACHINE_ONLINE_MAX_AGE_MS,
-    );
-    if (targetStatus !== "online" || !heartbeatFresh) {
-      return { status: 409, code: "TARGET_COMPUTER_OFFLINE", error: "Target computer is not online" };
+    // Task #113: an agent with a Codex access choice moves only to a Computer
+    // that runs it; an older one would start it with full access. Checked after
+    // the online check: an offline target's capability is unknown, and
+    // "not online" is the true answer there.
+    const codexAccessRefusal = await codexAccessMoveRefusal(agentOrchestrator, targetMachine.id, hydrateRuntimeConfig(openAgentRowSecrets(agent)));
+    if (codexAccessRefusal) {
+      return { status: 422, code: "COMPUTER_CAPABILITY_INSUFFICIENT", error: codexAccessRefusal.error };
     }
 
     if (await hasActiveAgentMigration(tx, agent.id)) {
@@ -443,6 +607,7 @@ export async function validateComputerMigrationStart(input: {
         targetMachineId: targetMachine.id,
         targetMachineName: targetMachine.name,
         runtimeConfig: hydrateRuntimeConfig(openAgentRowSecrets(agent)),
+        agentRuntime: agentRuntimeColumns(openAgentRowSecrets(agent)),
         placeWithoutSource,
         revokedSourceMachineId: sourceAccessRevoked ? boundMachine!.id : null,
         sourceMachineId: sourceMachine?.id ?? null,
@@ -518,6 +683,8 @@ export async function provisionComputerMigrationStart(input: {
   initiatedByUserId: string;
   actorFence: agentMigrationService.AgentMigrationActorFence;
   agentRetry?: { retryOfMigrationId: string; triggeredByAgentId: string };
+  /** The person's leave-out paths (readMigrationLeaveOutStart), for the source lease. */
+  leaveOut?: AgentMigrationLeaveOutRecord | null;
   provisioner: MigrationTransferProvisioner;
   now: Date;
   /** Runs in the start's write transaction once the row and leases exist (the retry's audit event). */
@@ -559,6 +726,7 @@ export async function provisionComputerMigrationStart(input: {
         // Task #93 line C: re-authorize the initiator under row locks inside this write transaction.
         actorFence: input.actorFence,
         ...(input.agentRetry ? { agentRetry: input.agentRetry } : {}),
+        ...(input.leaveOut ? { leaveOut: input.leaveOut } : {}),
         now,
         transportProvider: transferProvision.provider,
         transportSessionId: transferProvision.sessionId,

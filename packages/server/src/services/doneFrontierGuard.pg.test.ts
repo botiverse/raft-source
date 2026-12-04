@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 
 import { and, eq, inArray, sql } from "drizzle-orm";
+import { BasicTracer, MemoryTraceSink } from "@botiverse/raft-shared";
 
 import { getDb } from "../db/index";
 import {
@@ -33,6 +34,7 @@ import {
   DoneFrontierBeyondLatestError,
   DoneFrontierRequiredError,
 } from "./inboxSuppressionWriters";
+import { runWithTraceSpan } from "../tracing/semanticTrace";
 import {
   admitReadMutation,
   claimNextReadMutation,
@@ -196,6 +198,30 @@ test("Done frontier rejects invalid/empty/beyond with zero admission and persist
   await assert.rejects(
     () => markThreadDone(owner.id, withMessages.id, null),
     (error: unknown) => error instanceof DoneFrontierRequiredError,
+  );
+});
+
+test("the Done write is an inbox.done.mutation span saying whether it read the row and covered its latest (#proj-o11y:#53)", async ({ db }) => {
+  const { owner, withMessages } = await seedFixture();
+  const sink = new MemoryTraceSink();
+  const tracer = new BasicTracer({ sink });
+  const request = tracer.startSpan("server.http.request", { surface: "server", kind: "server" });
+  await runWithTraceSpan(request, async () => {
+    // Unread through 3; a Done through 2 covers less than is there.
+    await markChannelInboxDone(owner.id, withMessages.id, "2");
+    await markChannelInboxDone(owner.id, withMessages.id, "3");
+    // Read already: nothing left to read.
+    await markChannelInboxDone(owner.id, withMessages.id, "3");
+  }, tracer);
+  request.end("ok");
+  const spans = sink.getAllSpans().filter((span) => span.name === "inbox.done.mutation");
+  assert.deepEqual(
+    spans.map((span) => [span.context.parentSpanId === request.context.spanId, span.attrs?.target_kind, span.attrs?.frontier_lt_latest, span.attrs?.was_unread]),
+    [
+      [true, "channel", true, true],
+      [true, "channel", false, true],
+      [true, "channel", false, false],
+    ],
   );
 });
 

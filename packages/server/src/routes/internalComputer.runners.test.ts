@@ -395,17 +395,19 @@ test("a runner credential authenticates only while its agent is on the Machine t
   };
   const invalid = await probe(`sk_agent_${"0".repeat(64)}`);
   assert.equal(invalid.status, 401);
+  // #proj-o11y:#48: a key that exists but may no longer be used is refused as revoked.
+  const revoked = { status: 401, body: JSON.stringify({ error: "Invalid agent credential", code: "agent_credential_revoked", errorCode: "agent_credential_revoked" }) };
 
   assert.equal((await probe(machineAKey)).status, 200, "on its minting Machine");
 
   // Moved without the move's revoke (a row a move left behind): auth alone refuses it.
   await getDb().update(agents).set({ machineId: machineB.id }).where(eq(agents.id, f.agentId));
-  assert.deepEqual(await probe(machineAKey), invalid, "refused exactly like an invalid key");
+  assert.deepEqual(await probe(machineAKey), revoked, "refused as revoked");
   assert.equal((await probe(machineBKey)).status, 200, "the new Machine's key works");
   assert.equal((await probe(unattributedKey)).status, 200, "a computer key with no recorded Machine is not bound");
 
   await getDb().update(agents).set({ machineId: null }).where(eq(agents.id, f.agentId));
-  assert.deepEqual(await probe(machineBKey), invalid, "on no Machine, no Machine's key works");
+  assert.deepEqual(await probe(machineBKey), revoked, "on no Machine, no Machine's key works");
   assert.equal((await probe(unattributedKey)).status, 200);
 });
 

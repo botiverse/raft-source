@@ -1,4 +1,4 @@
-import { Button, Dialog, DialogBody, DialogClose, DialogFooter, DialogHeader, DialogTitle, Field, FieldDescription, FieldError, FieldLabel, Input, Spinner } from "@botiverse/raft-ui";
+import { Button, Dialog, DialogBody, DialogClose, DialogFooter, DialogHeader, DialogTitle, Field, FieldError, FieldLabel, Input, Spinner, helperText } from "@botiverse/raft-ui";
 import { ChoiceList } from "@botiverse/raft-ui/wip";
 import type { ChoiceListGroup, ChoiceListItem } from "@botiverse/raft-ui/wip";
 import { getRuntimeDisplayName, runtimeAuthChoosesOAuthMethod, runtimeAuthLiteralApiKeyFits } from "@botiverse/raft-shared";
@@ -150,12 +150,14 @@ export function PiSignInDialog({
         // A sign-in that ended as loopback_required on this Computer: greyed out for the session.
         const needsComputer = method.flow === "computer_only" || isLoopbackRequired(machineId, runtime, provider.id, method.label);
         const how = formatMessage({ id: FLOW_TEXT[needsComputer ? "computer_only" : method.flow] });
+        // How a row signs in is data (meta); a row that can't sign in here says where it can (recovery).
         accountRows.push({
           value: `account:${provider.id}#${index}`,
           // OpenCode's method labels ("Login with GitHub (device)") do not name the provider.
           label: choosesMethod ? formatMessage({ id: "machine.runtimeAuth.opencode.methodLabel" }, { provider: provider.label, method: method.label }) : method.label,
           searchText: `${method.label} ${provider.label}`,
-          description: [how, signedIn(provider, "oauth")],
+          description: needsComputer ? helperText(how, { why: "recovery", about: "provider sign-in" }) : undefined,
+          meta: [needsComputer ? null : how, signedIn(provider, "oauth")],
           disabled: needsComputer,
           group: "account",
         });
@@ -169,7 +171,8 @@ export function PiSignInDialog({
           value: `key:${provider.id}`,
           label: provider.label,
           searchText: `${provider.label} ${key.label}`,
-          description: [why, signedIn(provider, "api_key")],
+          description: why ? helperText(why, { why: "recovery", about: "API key" }) : undefined,
+          meta: signedIn(provider, "api_key"),
           disabled: key.entry !== "key",
           group: "key",
         });
@@ -331,9 +334,7 @@ export function PiSignInDialog({
                   <FieldError match data-testid="pi-key-refused">{formatMessage({ id: keyText.refused })}</FieldError>
                 ) : keyRefusedByServer ? (
                   <FieldError match>{formatMessage({ id: FIELD_MESSAGE.apiKey })}</FieldError>
-                ) : (
-                  <FieldDescription>{formatMessage({ id: "machine.runtimeAuth.pi.key.hint" }, { provider: chosen.provider.label })}</FieldDescription>
-                )}
+                ) : null}
               </Field>
               <p className="text-caption text-foreground-hint" data-testid="pi-scope">
                 {formatMessage({ id: "machine.runtimeAuth.pi.scopeNote" }, values)}

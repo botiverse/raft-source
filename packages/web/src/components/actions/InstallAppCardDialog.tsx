@@ -23,7 +23,6 @@ import { useIntl } from "react-intl";
 import {
   Banner,
   BannerAction,
-  BannerDescription,
   Button,
   Dialog,
   DialogBody,
@@ -33,6 +32,8 @@ import {
   DialogHeader,
   DialogTitle,
   Spinner,
+  helperText,
+  BannerTitle,
 } from "@botiverse/raft-ui";
 import { effectiveAllowedOAuthScopes, renderThirdPartyInertText, sha256Hex } from "@botiverse/raft-shared";
 import type { ActionCardMetadata } from "@botiverse/raft-shared";
@@ -284,15 +285,13 @@ export function InstallAppCardDialog({
     }
   }, [agentName, canInstall, confirmationVersion, formatMessage, messageId, onExecuted, onSubmitError, onSubmitStart, record, shownText]);
 
-  // What the dialog is about, in every state: it names the App only once its record is read, and
-  // says it approves the set below only when that set is listed.
-  const description = (
+  // What installing approves (a consequence), once the App's record is read and the set below is listed.
+  // Before that the title says what it is about.
+  const description = bound && record ? (
     <DialogDescription>
-      {bound && record
-        ? formatMessage({ id: "actionCard.installDialog.description" }, copyValues)
-        : formatMessage({ id: "actionCard.installDialog.descriptionWithoutApp" }, { agent: agentName })}
+      {helperText(formatMessage({ id: "actionCard.installDialog.description" }, copyValues), { why: "consequence", about: "app install" })}
     </DialogDescription>
-  );
+  ) : null;
   let body;
   if (!bound) {
     body = (
@@ -309,7 +308,7 @@ export function InstallAppCardDialog({
   } else if (load.status === "failed") {
     body = (
       <Banner status="warning" size="sm" role="alert" data-testid="install-app-card-load-failed">
-        <BannerDescription>{formatMessage({ id: "apps.marketplace.loadFailed" })}</BannerDescription>
+        <BannerTitle>{formatMessage({ id: "apps.marketplace.loadFailed" })}</BannerTitle>
         <BannerAction>
           <Button type="button" variant="default" size="md" onClick={retry}>
             {formatMessage({ id: "actionCard.installDialog.retry" })}

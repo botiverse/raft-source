@@ -4,6 +4,7 @@ import { PUBLIC_SERVER_VISIT_ENTRIES } from "@botiverse/raft-shared";
 import { getBearerAccessUserId } from "../middleware/auth";
 import { countIngest, getProductEventSink, getPublicVisitorSink } from "../services/productEventIngest";
 import { productEventContext } from "../services/productEventContext";
+import { requestIngress } from "../lib/requestIngress";
 import { countPublicVisit, recordPublicVisit } from "../services/publicVisitCounts";
 
 /**
@@ -86,7 +87,7 @@ publicVisitsRouter.post("/:slug", async (req, res) => {
         userId,
         source,
         anonymousId: anonymousId ?? null,
-        context: productEventContext({ userAgent: req.get("user-agent"), country: req.get("cloudfront-viewer-country") }),
+        context: productEventContext({ userAgent: req.get("user-agent"), country: requestIngress(req).country }),
       },
       getProductEventSink(req.app),
       Date.now(),

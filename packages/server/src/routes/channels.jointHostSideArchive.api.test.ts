@@ -21,8 +21,8 @@ import { channelActorHasCapability, resolveChannelActorContext } from "../lib/ch
 
 /**
  * cindyz 2026-10-30: when the last human member from the host leaves a joint
- * channel (computed membership), the channel is archived for every side,
- * behind the host's external_channels_v1. Partners' leaves never archive it.
+ * channel (computed membership), the channel is archived for every side.
+ * Partners' leaves never archive it.
  */
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -199,15 +199,6 @@ test("two last host members leaving at once archive it exactly once", async ({ a
   const tasks = await settled();
   assert.equal(tasks.length, 1, "exactly one of the two leaves saw the host side empty");
   assert.deepEqual(await archivedAt(f), { host: true, peer: true });
-});
-
-test("external channels off for the host: the last host member leaving doesn't archive", async ({ app }) => {
-  const f = await seedJoint(app.baseUrl, { externalChannels: false });
-  assert.equal(await leaveArchivesJoint(app.baseUrl, f.token.hostOwner, f.hostServer.id, f.hostProjection.id), false);
-  await leave(app.baseUrl, f.token.hostOwner, f.hostServer.id, f.hostProjection.id);
-  await settled();
-  assert.equal((await archiveTasks()).length, 0);
-  assert.deepEqual(await archivedAt(f), { host: false, peer: false });
 });
 
 // P1 failure boundaries: an attempt that fails after the archive committed but

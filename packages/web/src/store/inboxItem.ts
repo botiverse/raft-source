@@ -1,4 +1,4 @@
-import type { InboxItem } from "./inboxStore";
+import type { ActivityPersistedItem, InboxItem } from "./inboxStore";
 
 /** Pure helpers on one Activity row, shared by the inbox store and the kept open row. */
 
@@ -18,6 +18,19 @@ export function inboxItemChannelId(item: InboxItem): string | null {
 export function inboxItemGroupChannelId(item: InboxItem): string | null {
   if (item.kind === "mention_action" || item.kind === "object") return null;
   return item.kind === "thread" ? item.parentChannelId : item.channelId;
+}
+
+/**
+ * The reply a thread row (or a task conversation's) opens on for its unread:
+ * the first unread one, else none, and the thread opens at its latest
+ * replies. Never `latestActivityMessageId`: it is the thread's newest row of
+ * any kind (the server's max seq), which may be one people can't read, like
+ * an agent's "stopped following this thread" line. Focused, the thread asks
+ * for it, every lookup misses, and "Message not found" shows on opening the
+ * row, again on every reopen (#triage:#555, context `wrong_channel`).
+ */
+export function activityThreadUnreadFocusId(item: { unreadCount: number; firstUnreadMessageId: string | null }): string | null {
+  return item.unreadCount > 0 ? item.firstUnreadMessageId : null;
 }
 
 /** The row once read: nothing unread, no unread mention. */
@@ -88,4 +101,36 @@ export function retractInboxItemPreview(item: InboxItem, messageId: string, plac
     };
   }
   return item;
+}
+
+/** A reset that keeps the loaded window: the rows past the refreshed first page stay, once each. */
+export function preserveLoadedInboxTail(
+  refreshedItems: InboxItem[],
+  currentItems: InboxItem[],
+  hasMore: boolean,
+  canPreserveTail: boolean,
+): InboxItem[] {
+  if (!canPreserveTail || !hasMore || currentItems.length <= refreshedItems.length) return refreshedItems;
+
+  const seen = new Set(refreshedItems.map(getInboxItemKey));
+  const tail = currentItems.filter((item) => {
+    const key = getInboxItemKey(item);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  return [...refreshedItems, ...tail];
+}
+
+/** The row as Mark as Unread leaves it: unread from its latest message, as the server marks it. */
+export function unreadInboxItem(item: ActivityPersistedItem): ActivityPersistedItem {
+  if (item.unreadCount > 0) return item;
+  const latest = item.kind === "thread" ? item.latestActivityMessageId : item.lastMessageId;
+  return { ...item, unreadCount: 1, firstUnreadMessageId: latest };
+}
+
+/** The latest activity time of a conversation row (its sort key in the list). */
+export function inboxRowActivityAt(item: ActivityPersistedItem): number {
+  const at = Date.parse(item.kind === "thread" ? item.lastActivityAt : item.lastMessageAt);
+  return Number.isFinite(at) ? at : Number.NEGATIVE_INFINITY;
 }

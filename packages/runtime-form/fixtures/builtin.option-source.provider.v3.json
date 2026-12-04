@@ -48,12 +48,12 @@
     },
     {
       "value": "qwen-token-plan",
-      "label": "Qwen Token Plan",
+      "label": "Qwen Token Plan Team",
       "providerKind": "preset"
     },
     {
       "value": "qwen-token-plan-cn",
-      "label": "Qwen Token Plan CN",
+      "label": "Qwen Token Plan Team CN",
       "providerKind": "preset"
     },
     {

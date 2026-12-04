@@ -10,16 +10,17 @@ export interface AppSumoPlanLimits {
   maxHumans: number;
   maxAgents: number;
   maxHostedJointChannels: number;
+  /** Retained storage capacity. The API retains this original field name for older clients. */
   monthlyUploadBytes: number;
 }
 
 const GIB = 1024 ** 3;
-/** Agreed in #proj-Appsumo:18f81485: independent seats, UTC monthly uploads. */
+/** Per-server lifetime allowances. */
 export const APPSUMO_PLAN_LIMITS: Readonly<Record<AppSumoTier, Readonly<AppSumoPlanLimits>>> = {
-  1: { maxHumans: 2, maxAgents: 10, maxHostedJointChannels: 2, monthlyUploadBytes: GIB },
-  2: { maxHumans: 6, maxAgents: 30, maxHostedJointChannels: 5, monthlyUploadBytes: 5 * GIB },
-  3: { maxHumans: 12, maxAgents: 60, maxHostedJointChannels: 10, monthlyUploadBytes: 20 * GIB },
-  4: { maxHumans: 25, maxAgents: 100, maxHostedJointChannels: 20, monthlyUploadBytes: 100 * GIB },
+  1: { maxHumans: 1, maxAgents: -1, maxHostedJointChannels: 2, monthlyUploadBytes: GIB },
+  2: { maxHumans: 3, maxAgents: -1, maxHostedJointChannels: 5, monthlyUploadBytes: 5 * GIB },
+  3: { maxHumans: 6, maxAgents: -1, maxHostedJointChannels: 10, monthlyUploadBytes: 20 * GIB },
+  4: { maxHumans: 10, maxAgents: -1, maxHostedJointChannels: 20, monthlyUploadBytes: 100 * GIB },
 };
 
 export function isAppSumoTier(value: unknown): value is AppSumoTier {

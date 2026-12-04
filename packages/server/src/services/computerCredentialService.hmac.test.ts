@@ -3,7 +3,6 @@
 // store the HMAC; an HMAC from an older secret falls back to argon2 and is
 // rewritten; a rotation racing the store never inherits the old key's HMAC.
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import argon2 from "argon2";
@@ -28,7 +27,6 @@ const OTHER_SECRET = "computer-api-key-hmac-other-secret-9876543210";
 afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
-  await closeTestDatabase();
 });
 
 async function attach() {
@@ -102,10 +100,15 @@ test("a key rejected because its server was deleted pays argon2 once, not on eve
   vi.stubEnv(AGENT_API_KEY_HMAC_SECRET_ENV, SECRET);
   await getDb().update(servers).set({ deletedAt: new Date() }).where(eq(servers.id, serverId));
   const verify = vi.spyOn(argon2, "verify");
-  assert.deepEqual(await findComputerByApiKeyWithReason(apiKey), { ok: false, reason: "server_not_found" });
+  const refused = await findComputerByApiKeyWithReason(apiKey);
+  assert.equal(refused.ok, false);
+  assert.equal(!refused.ok && refused.reason, "server_not_found");
+  // #triage:#602 B2: the key verified, so the refusal names the Computer (ids only).
+  assert.deepEqual(!refused.ok && refused.subject && { computerId: refused.subject.computerId, serverId: refused.subject.serverId }, { computerId, serverId });
   assert.equal(verify.mock.calls.length, 1);
   assert.ok(await storedHmac(computerId), "the HMAC is stored even though auth is then refused");
-  assert.deepEqual(await findComputerByApiKeyWithReason(apiKey), { ok: false, reason: "server_not_found" });
+  const repeat = await findComputerByApiKeyWithReason(apiKey);
+  assert.equal(!repeat.ok && repeat.reason, "server_not_found");
   assert.equal(verify.mock.calls.length, 1, "the repeat rejection must not run argon2 again");
 });
 
@@ -152,8 +155,12 @@ test("a revoked key is refused on the HMAC path too", async ({ db }) => {
   void db;
   vi.stubEnv(AGENT_API_KEY_HMAC_SECRET_ENV, SECRET);
   const { apiKey, computerId } = await attach();
-  await getDb().update(computers).set({ revokedAt: new Date() }).where(eq(computers.id, computerId));
-  assert.deepEqual(await findComputerByApiKeyWithReason(apiKey), { ok: false, reason: "computer_revoked" });
+  const revokedAt = new Date("2026-11-20T03:06:37.355Z");
+  await getDb().update(computers).set({ revokedAt }).where(eq(computers.id, computerId));
+  const refused = await findComputerByApiKeyWithReason(apiKey);
+  assert.equal(!refused.ok && refused.reason, "computer_revoked");
+  assert.equal(!refused.ok && refused.subject?.computerId, computerId);
+  assert.equal(!refused.ok && refused.subject?.revokedAt, revokedAt.toISOString());
 });
 
 test("without the secret, a row carrying an HMAC verifies with argon2 as before", async ({ db }) => {

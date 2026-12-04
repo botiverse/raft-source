@@ -26,8 +26,8 @@ setTimeout(() => {
  * after, and is killed once `fn` returns.
  */
 export async function withFifos<T>(fifos: string[], fn: () => T | Promise<T>): Promise<{ result: T; elapsedMs: number; waitedForUnblock: boolean }> {
-  for (const fifo of fifos) execFileSync("mkfifo", [fifo], { env: ambientProcessEnv() });
-  const unblocker = spawn(process.execPath, ["-e", UNBLOCKER, String(UNBLOCK_AFTER_MS), ...fifos], { stdio: "ignore", env: ambientProcessEnv() });
+  for (const fifo of fifos) execFileSync("mkfifo", [fifo], { env: ambientProcessEnv(), windowsHide: true });
+  const unblocker = spawn(process.execPath, ["-e", UNBLOCKER, String(UNBLOCK_AFTER_MS), ...fifos], { stdio: "ignore", env: ambientProcessEnv(), windowsHide: true });
   const started = performance.now();
   try {
     const result = await fn();

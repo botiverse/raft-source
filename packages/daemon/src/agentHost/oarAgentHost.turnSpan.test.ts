@@ -8,13 +8,19 @@
 // `trace.turnRunning`) and the runtime's next turn is folded into it; drop
 // the exit wait's timer and a cut turn with no exit never ends.
 import assert from "node:assert/strict";
+import { mkdir } from "node:fs/promises";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "vitest";
 import type { Cursor, Event, EventObserver, EventsOptions, RawEvent, RawEventObserver, Session } from "@botiverse/oar";
 import type { ScriptedTurn } from "@botiverse/oar/testing";
-import { BasicTracer, MemoryTraceSink, type CompletedTraceSpan, type Tracer } from "@botiverse/raft-shared";
+import { BasicTracer, MemoryTraceSink, PASSIVE_RENDER_COUNTS_DDL, PASSIVE_RENDER_COUNTS_UPSERT, type CompletedTraceSpan, type Tracer } from "@botiverse/raft-shared";
+import { configPassiveAx, publishSpawnContextGeneration, readContextGeneration } from "../contextGeneration";
+import { spawnCliTransportDir } from "../drivers/cliTransport";
+import { senderLedgerPath } from "../senderLedger";
 import type { SpawnContext } from "../drivers/types";
-import { harness, message, request, until, withFailure, type Harness } from "../testing/oarAgentHostHarness";
-import type { OarAgentHostDeps } from "./oarAgentHost";
+import { harness, makeConfig, message, request, until, withFailure, type Harness } from "../testing/oarAgentHostHarness";
+import { trailingTurnUsageFromRecord, type OarAgentHostDeps } from "./oarAgentHost";
 
 /** A tracer that keeps every span and counts each span's `end` calls (BasicTracer ignores a second one). */
 function recordingTracer() {
@@ -104,7 +110,8 @@ test("a completed OAR turn is one daemon.runtime.turn span: outcome, counters, R
     turn: async (t) => {
       await t.tool("shell", "raft message send --target \"#a\" <<'RAFTMSG'\nOn it.\nRAFTMSG", () => {
         // What the agent's proxy hears from the Server for this send.
-        sendOutcome?.({ state: "sent", messageId: "m-sent" });
+        // Into a thread of the conversation the turn was delivered for (`#general`): it counts toward it.
+        sendOutcome?.({ state: "sent", messageId: "m-sent", conversationId: "thread-ch-9", target: "#general:abcd1234" });
         return "Message sent to #a.";
       });
       // An MCP send: the one tool call the legacy host counts as a send attempt (the shell send above is a command).
@@ -133,6 +140,7 @@ test("a completed OAR turn is one daemon.runtime.turn span: outcome, counters, R
     assert.equal(first!.attrs?.runtime_tool_outputs_count, 2);
     assert.equal(first!.attrs?.runtime_raft_message_send_attempts_count, 1);
     assert.equal(first!.attrs?.runtime_raft_messages_sent_count, 1);
+    assert.equal(first!.attrs?.runtime_raft_messages_sent_to_delivered_count, 1);
     assert.equal(first!.attrs?.runtime_text_events_count, 1);
     assert.equal(first!.attrs?.runtime_span_events_dropped_count, 0);
     // OAR's input includes the cache read; the span's is uncached, as the legacy host's.
@@ -153,6 +161,7 @@ test("a completed OAR turn is one daemon.runtime.turn span: outcome, counters, R
     assert.equal(second.attrs?.messages_count, 1);
     assert.equal(typeof second.attrs?.local_wait_ms, "number");
     assert.equal(second.attrs?.runtime_raft_messages_sent_count, 1);
+    assert.equal(second.attrs?.runtime_raft_messages_sent_to_delivered_count, 1);
     assert.equal(second.attrs?.input_tokens, 700);
     assert.equal(second.attrs?.output_tokens, 200);
     assert.equal(second.attrs?.cache_read_tokens, 100);
@@ -356,6 +365,7 @@ test("a failed OAR turn ends its span runtime-error with OAR's failure class", a
     const [span] = trace.turns();
     assert.equal(span!.status, "error");
     assert.equal(span!.attrs?.outcome, "runtime-error");
+    assert.equal(span!.attrs?.phase, "session_init");
     assert.equal(span!.attrs?.oar_failure, "unknown");
     assert.equal(typeof span!.attrs?.runtime_error_class, "string");
     // The turn's own cause, as on the legacy host: its fingerprint is the
@@ -438,10 +448,12 @@ test("a turn cut short with no exit is interrupted when the runtime starts its n
       if (t.input.includes("m-2")) t.say("my own turn");
       else await waitForAbort(t);
     },
-    // The second turn reaches the host as model work only (a runtime-started turn: no turn_started).
+    // The second turn reaches the host as a runtime-started turn (`turn_active`, no `turn_started`).
     wrapSession: (session) => withEvents(session, (event) => {
       if (event.kind === "turn_started") turnStarts += 1;
-      return event.kind === "turn_started" && turnStarts === 2 ? null : event;
+      return event.kind === "turn_started" && turnStarts === 2
+        ? ({ kind: "turn_active", sessionId: event.sessionId, agentPath: event.agentPath, seq: event.seq, receivedAt: event.receivedAt } as Event)
+        : event;
     }),
     deps: { turnExitWaitMs: 60_000 },
   });
@@ -484,6 +496,604 @@ test("a turn cut short whose exit never comes is interrupted after the bounded w
     assert.equal(cut!.attrs?.outcome, "turn-interrupted");
     assert.equal(cut!.attrs?.exit_wait_ended_by, "exit_wait_elapsed");
     assert.ok(cut!.durationMs < 2_000, `no idle time on the span (${cut!.durationMs} ms)`);
+    trace.assertEachEndedOnce();
+  } finally {
+    await h.cleanup();
+  }
+});
+
+/**
+ * Rewrites each root `usage` event in BOTH `rawEvents` frames and `events` so
+ * they carry `totals` in order (just as real OAR `finishRequest` / `result` /
+ * `agent_settled` emit `[turn_ended, usage]` in one frame record). Optionally
+ * injects an earlier mid-turn `usage` event (e.g. a steered cold-start prompt
+ * with `closes: false`) before the first turn's `turn_ended`.
+ */
+function withFrameUsage(session: Session, totals: Tokens[], options?: { coldSegmentUsage?: Tokens }): Session {
+  const bySeq = new Map<number, Tokens>();
+  let nextTurn = 0;
+  let injectedPre = false;
+  const tokensForSeq = (seq: number): Tokens | undefined => {
+    const existing = bySeq.get(seq);
+    if (existing) return existing;
+    if (nextTurn >= totals.length) return undefined;
+    const assigned = totals[nextTurn]!;
+    nextTurn += 1;
+    bySeq.set(seq, assigned);
+    return assigned;
+  };
+  return new Proxy(session, {
+    get(target, property, receiver) {
+      if (property === "rawEvents") {
+        return (observer: RawEventObserver, cursor?: Cursor) => target.rawEvents((record: RawEvent) => {
+          if (record.kind === "frame" && record.agentPath.length === 0 && record.body.events.some((event) => event.kind === "usage")) {
+            const assigned = tokensForSeq(record.seq);
+            if (assigned) {
+              observer({
+                ...record,
+                body: {
+                  ...record.body,
+                  events: record.body.events.map((event) => (event.kind === "usage" ? { ...event, usage: { ...event.usage, tokens: assigned } } : event)),
+                },
+              });
+              return;
+            }
+          }
+          observer(record);
+        }, cursor);
+      }
+      if (property === "events") {
+        return (observer: EventObserver, eventsOptions?: EventsOptions) => target.events((event: Event) => {
+          if (event.agentPath.length === 0 && event.kind === "usage") {
+            // The first turn's cold-start segment, reported before its closing total (both before turn_ended from OAR 0.128).
+            if (options?.coldSegmentUsage && !injectedPre) {
+              injectedPre = true;
+              observer({ ...event, seq: event.seq - 1, usage: { tokens: options.coldSegmentUsage } });
+            }
+            const assigned = tokensForSeq(event.seq);
+            if (assigned) {
+              observer({ ...event, usage: { ...event.usage, tokens: assigned } });
+              return;
+            }
+          }
+          observer(event);
+        }, eventsOptions);
+      }
+      const value = Reflect.get(target, property, receiver) as unknown;
+      return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+    },
+  });
+}
+
+function turnSummaryEntries(h: Harness) {
+  const entries = h.framesOf("agent:activity").flatMap((frame) => frame.entries ?? []);
+  return entries.filter((entry): entry is Extract<(typeof entries)[number], { kind: "turn_summary" }> => entry.kind === "turn_summary");
+}
+
+test("ActivityTurnSummary includes the closing frame's usage without double-counting (#proj-runtime:#86)", async () => {
+  const trace = recordingTracer();
+  const h = await harness({
+    turn: async (t) => {
+      await t.tool("shell", "echo hi", () => "hi");
+      t.say("done");
+    },
+    wrapSession: (session) => withFrameUsage(session, [
+      { input: 1_200, output: 300, cacheRead: 200 },
+      { input: 2_000, output: 500, cacheRead: 300 },
+    ]),
+  });
+  h.host.setTracer(trace.tracer);
+  try {
+    await h.host.start(request({ wakeMessage: message("m-1") }));
+    await until(() => trace.turns().length === 1 && turnSummaryEntries(h).length === 1, "first turn summary and span");
+    const firstSummary = turnSummaryEntries(h)[0]!.summary;
+    assert.equal(firstSummary.tokens?.input, 1_000);
+    assert.equal(firstSummary.tokens?.output, 300);
+    assert.equal(firstSummary.tokens?.cacheRead, 200);
+    assert.equal(trace.turns()[0]!.attrs?.input_tokens, 1_000);
+    assert.equal(trace.turns()[0]!.attrs?.output_tokens, 300);
+    assert.equal(trace.turns()[0]!.attrs?.cache_read_tokens, 200);
+
+    await h.host.deliverMessage("agent-1", message("m-2"), { deliveryId: "d-2" });
+    await until(() => trace.turns().length === 2 && turnSummaryEntries(h).length === 2, "second turn summary and span");
+    const secondSummary = turnSummaryEntries(h)[1]!.summary;
+    assert.equal(secondSummary.tokens?.input, 700);
+    assert.equal(secondSummary.tokens?.output, 200);
+    assert.equal(secondSummary.tokens?.cacheRead, 100);
+    assert.equal(trace.turns()[1]!.attrs?.input_tokens, 700);
+    assert.equal(trace.turns()[1]!.attrs?.output_tokens, 200);
+    assert.equal(trace.turns()[1]!.attrs?.cache_read_tokens, 100);
+    trace.assertEachEndedOnce();
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("steered multi-prompt turn summary includes the final warm usage, not only the cold-start segment (#proj-runtime:#86)", async () => {
+  const h = await harness({
+    turn: async (t) => {
+      await t.tool("shell", "echo step", () => "ok");
+      t.say("done");
+    },
+    // Cold-start first segment (0 cacheRead), then the closing frame carrying
+    // cumulative warm totals (19k cacheRead out of 21k total input); from OAR
+    // 0.128 (#1101) both come before turn_ended.
+    // Second turn verifies turnOpen resets counters cleanly between turns when no tracer is attached.
+    wrapSession: (session) => withFrameUsage(
+      session,
+      [
+        { input: 21_000, output: 500, cacheRead: 19_000 },
+        { input: 26_000, output: 700, cacheRead: 23_500 },
+      ],
+      { coldSegmentUsage: { input: 1_000, output: 100, cacheRead: 0 } },
+    ),
+  });
+  try {
+    // Also verifies ActivityTurnSummary keeps per-turn tokens when no OTel tracer is attached.
+    await h.host.start(request({ wakeMessage: message("m-1") }));
+    await until(() => turnSummaryEntries(h).length === 1, "first turn summary published without tracer");
+    const first = turnSummaryEntries(h)[0]!.summary;
+    assert.equal(first.tokens?.input, 2_000);
+    assert.equal(first.tokens?.output, 500);
+    assert.equal(first.tokens?.cacheRead, 19_000);
+
+    await h.host.deliverMessage("agent-1", message("m-2"), { deliveryId: "d-2" });
+    await until(() => turnSummaryEntries(h).length === 2, "second turn summary published without tracer");
+    const second = turnSummaryEntries(h)[1]!.summary;
+    assert.equal(second.tokens?.input, 500);
+    assert.equal(second.tokens?.output, 200);
+    assert.equal(second.tokens?.cacheRead, 4_500);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("trailingTurnUsageFromRecord extracts only root usage.tokens after turn_ended and before any next turn start", () => {
+  const base = { kind: "frame" as const, seq: 10, sessionId: "s-1", agentPath: [] as string[], receivedAt: 1 };
+  const tokens = { input: 500, output: 50, cacheRead: 400 };
+  assert.deepEqual(
+    trailingTurnUsageFromRecord({ ...base, body: { type: "p", native: {}, events: [{ kind: "turn_ended", outcome: { kind: "completed" } }, { kind: "usage", usage: { tokens } }] } } as unknown as RawEvent, "s-1"),
+    tokens,
+  );
+  // Already ordered before turn_ended: nothing trailing to fold.
+  assert.equal(
+    trailingTurnUsageFromRecord({ ...base, body: { type: "p", native: {}, events: [{ kind: "usage", usage: { tokens } }, { kind: "turn_ended", outcome: { kind: "completed" } }] } } as unknown as RawEvent, "s-1"),
+    null,
+  );
+  // Usage after a new turn_active in the same frame belongs to the next turn, not the ended one.
+  assert.equal(
+    trailingTurnUsageFromRecord({ ...base, body: { type: "p", native: {}, events: [{ kind: "turn_ended", outcome: { kind: "completed" } }, { kind: "turn_active" }, { kind: "usage", usage: { tokens } }] } } as unknown as RawEvent, "s-1"),
+    null,
+  );
+  // Context-only usage (no tokens) and sub-agent records are ignored.
+  assert.equal(
+    trailingTurnUsageFromRecord({ ...base, body: { type: "p", native: {}, events: [{ kind: "turn_ended", outcome: { kind: "completed" } }, { kind: "usage", usage: { context: { tokens: 100, contextWindow: 1000, percent: 10 } } }] } } as unknown as RawEvent, "s-1"),
+    null,
+  );
+  assert.equal(
+    trailingTurnUsageFromRecord({ ...base, agentPath: ["sub-1"], body: { type: "p", native: {}, events: [{ kind: "turn_ended", outcome: { kind: "completed" } }, { kind: "usage", usage: { tokens } }] } } as unknown as RawEvent, "s-1"),
+    null,
+  );
+});
+
+test("#oar-raft:#57: OAR turn span drains and clears passive_render_counts (including send_attachment) only when passive AX is on", async () => {
+  for (const passiveAx of [true, false]) {
+    const trace = recordingTracer();
+    let dbPath = "";
+    let publishedContextId: string | null = null;
+    let turnNumber = 0;
+    const h = await harness({
+      turn: (turn) => {
+        turnNumber += 1;
+        if (turnNumber === 1) {
+          // Simulate CLI writing send_attachment counts during turn 1 only.
+          const cli = new DatabaseSync(dbPath);
+          cli.prepare(PASSIVE_RENDER_COUNTS_UPSERT).run(publishedContextId ?? "ctx-none", "send_attachment", 600, 620);
+          cli.prepare(PASSIVE_RENDER_COUNTS_UPSERT).run(publishedContextId ?? "ctx-none", "send_attachment", 400, 410);
+          cli.close();
+        }
+        turn.say("done");
+      },
+      deps: {
+        prepareLaunch: async (ctx) => {
+          const dir = spawnCliTransportDir(ctx);
+          await mkdir(dir, { recursive: true });
+          publishSpawnContextGeneration(dir, { runtime: ctx.config.runtime ?? "grok", passiveAx: configPassiveAx(ctx.config), plan: ctx.contextGeneration });
+          publishedContextId = readContextGeneration(dir)?.contextId ?? null;
+          return {
+            runtimeId: "grok",
+            installation: { kind: "available", via: "bundled" },
+            options: { cwd: ctx.workingDirectory, systemPrompt: ctx.standingPrompt },
+            busyDelivery: "after_turn",
+          };
+        },
+      },
+    });
+    h.host.setTracer(trace.tracer);
+    try {
+      dbPath = senderLedgerPath(h.dataDir, "agent-1")!;
+      await mkdir(path.dirname(dbPath), { recursive: true });
+      const db = new DatabaseSync(dbPath);
+      db.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+      db.exec("INSERT INTO meta (key, value) VALUES ('version', '1')");
+      db.exec(PASSIVE_RENDER_COUNTS_DDL);
+      db.close();
+
+      await h.host.start(request({ config: makeConfig({ runtime: "grok", passiveAx }), wakeMessage: message("m-passive") }));
+      await until(() => trace.turns().length === 1, "turn span ended");
+      const attrs = trace.turns()[0]!.attrs ?? {};
+      const check = new DatabaseSync(dbPath);
+      const left = Number((check.prepare("SELECT COUNT(*) AS n FROM passive_render_counts").get() as { n: number }).n);
+      check.close();
+      if (!passiveAx) {
+        assert.equal(Object.keys(attrs).some((key) => key.startsWith("passive_render_")), false, "passive AX off: no attributes");
+        assert.equal(left, 1, "passive AX off: ledger untouched");
+      } else {
+        assert.equal(attrs.passive_render_outcome, "taken");
+        assert.equal(attrs.passive_render_carried_over, false);
+        assert.equal(attrs.model_context_id, publishedContextId);
+        assert.equal(attrs.passive_render_count, 2);
+        assert.equal(attrs.passive_render_char_count, 1_000);
+        assert.equal(attrs.passive_render_byte_count, 1_030);
+        assert.equal(attrs.passive_render_send_attachment_render_count, 2);
+        assert.equal(attrs.passive_render_send_attachment_byte_count, 1_030);
+        assert.equal(left, 0, "passive AX on: ledger cleared after turn");
+
+        // Second turn with no new CLI renders reports outcome "empty".
+        await h.host.deliverMessage("agent-1", message("m-passive-2"), { deliveryId: "d-passive-2" });
+        await until(() => trace.turns().length === 2, "second turn span ended");
+        const secondAttrs = trace.turns()[1]!.attrs ?? {};
+        assert.equal(secondAttrs.passive_render_outcome, "empty");
+        assert.equal(secondAttrs.passive_render_count, 0);
+        assert.equal(secondAttrs.passive_render_send_attachment_render_count, 0);
+      }
+    } finally {
+      await h.cleanup();
+    }
+  }
+});
+
+test("#oar-raft:#57: OAR mid-turn compaction rotates model_context_id and splits pre-compaction counts into other_context", async () => {
+  const trace = recordingTracer();
+  let dbPath = "";
+  let transportDir = "";
+  let initialContextId: string | null = null;
+  const taps: EventObserver[] = [];
+  let releaseTurn!: () => void;
+  const turnGate = new Promise<void>((resolve) => { releaseTurn = resolve; });
+  const h = await harness({
+    wrapSession: (session) => Object.assign(Object.create(Object.getPrototypeOf(session)), session, {
+      events: (observer: EventObserver, options?: EventsOptions) => {
+        taps.push(observer);
+        return session.events(observer, options);
+      },
+    }),
+    turn: async (turn) => {
+      const cli = new DatabaseSync(dbPath);
+      cli.prepare(PASSIVE_RENDER_COUNTS_UPSERT).run(initialContextId ?? "ctx-initial", "send_attachment", 500, 520);
+      cli.close();
+      await turnGate;
+      turn.say("done");
+    },
+    deps: {
+      prepareLaunch: async (ctx) => {
+        transportDir = spawnCliTransportDir(ctx);
+        await mkdir(transportDir, { recursive: true });
+        publishSpawnContextGeneration(transportDir, { runtime: "grok", passiveAx: true, plan: ctx.contextGeneration });
+        initialContextId = readContextGeneration(transportDir)?.contextId ?? null;
+        return {
+          runtimeId: "grok",
+          installation: { kind: "available", via: "bundled" },
+          options: { cwd: ctx.workingDirectory, systemPrompt: ctx.standingPrompt },
+          busyDelivery: "after_turn",
+        };
+      },
+    },
+  });
+  h.host.setTracer(trace.tracer);
+  try {
+    dbPath = senderLedgerPath(h.dataDir, "agent-1")!;
+    await mkdir(path.dirname(dbPath), { recursive: true });
+    const db = new DatabaseSync(dbPath);
+    db.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    db.exec("INSERT INTO meta (key, value) VALUES ('version', '1')");
+    db.exec(PASSIVE_RENDER_COUNTS_DDL);
+    db.close();
+
+    await h.host.start(request({ config: makeConfig({ runtime: "grok", passiveAx: true }), wakeMessage: message("m-compact") }));
+    await until(() => taps.length > 0 && h.sessions.length > 0, "event observer attached");
+    const session = h.sessions[0]!;
+    for (const tap of taps) {
+      tap({
+        kind: "compaction_started",
+        sessionId: session.id,
+        agentPath: [],
+        seq: 99,
+        receivedAt: Date.now(),
+        trigger: "auto",
+      } as Event);
+    }
+    releaseTurn();
+    await until(() => trace.turns().length === 1, "turn span ended");
+    const rotatedContextId = readContextGeneration(transportDir)?.contextId ?? null;
+    assert.ok(rotatedContextId && rotatedContextId !== initialContextId, "compaction rotated published contextId");
+    const attrs = trace.turns()[0]!.attrs ?? {};
+    assert.equal(attrs.passive_render_outcome, "taken");
+    assert.equal(attrs.model_context_id, rotatedContextId);
+    assert.equal(attrs.passive_render_count, 0);
+    assert.equal(attrs.passive_render_other_context_render_count, 1);
+    assert.equal(attrs.passive_render_other_context_char_count, 500);
+    assert.equal(attrs.passive_render_other_context_byte_count, 520);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("#oar-raft:#63: outside-turn output while OAR is idle does not open a phantom runtime-progress turn span, and advances session token baseline", async () => {
+  const trace = recordingTracer();
+  const taps: EventObserver[] = [];
+  let seq = 10_000;
+  const h = await harness({
+    turn: (t) => { t.say("ok"); },
+    wrapSession: (session) => {
+      const withUsage = withFrameUsage(session, [
+        { input: 100, output: 20, cacheRead: 10 },
+        { input: 350, output: 70, cacheRead: 40 },
+      ]);
+      return new Proxy(withUsage, {
+        get: (target, prop, receiver) => prop === "events"
+          ? (observer: EventObserver, options?: EventsOptions) => {
+            taps.push(observer);
+            return target.events(observer, options);
+          }
+          : Reflect.get(target, prop, receiver),
+      });
+    },
+    deps: {
+      prepareLaunch: async (ctx) => ({
+        runtimeId: "antigravity",
+        installation: { kind: "available", via: "executable", command: "/bin/agy", version: "1.5.14" },
+        options: { cwd: ctx.workingDirectory, appendSystemPrompt: ctx.standingPrompt },
+        busyDelivery: "now",
+      }),
+    },
+  });
+  h.host.setTracer(trace.tracer);
+  try {
+    await h.host.start(request({ config: makeConfig({ runtime: "antigravity" }) }));
+    await until(() => trace.turns().length === 1 && h.sessions[0]?.status().value.kind === "idle", "first turn ended and session idle");
+    assert.equal(trace.turns()[0]!.attrs?.runtime_cli_version, "1.5.14");
+
+    const session = h.sessions[0]!;
+    const emit = (body: Record<string, unknown>) => {
+      for (const tap of taps) {
+        tap({ ...body, sessionId: session.id, agentPath: [], seq: seq++, receivedAt: Date.now() } as unknown as Event);
+      }
+    };
+    // Simulate Antigravity self-waking after a background run_command finishes:
+    // model work + usage arrive with no turn_started/turn_active while OAR status stays idle.
+    emit({ kind: "reasoning", content: { kind: "text", text: "background command finished" } });
+    emit({ kind: "tool_call_started", callId: "bg-1", tool: "Bash", input: { command: "echo hi" } });
+    emit({ kind: "tool_call_ended", callId: "bg-1", result: "ok" });
+    emit({ kind: "text_delta", text: "still outside turn" });
+    emit({ kind: "usage", usage: { tokens: { input: 250, output: 50, cacheRead: 30 } } });
+    assert.equal(trace.startedCount(), 1, "outside-turn output started no span");
+
+    await h.host.deliverMessage("agent-1", message("m-2"));
+    await until(() => trace.turns().length === 2, "second prompted turn ended");
+    assert.equal(trace.turns().some((span) => span.attrs?.reason === "runtime-progress"), false, "no phantom runtime-progress span opened");
+    const second = trace.turns()[1]!;
+    assert.equal(second.attrs?.reason, "stdin-idle-delivery");
+    assert.equal(second.attrs?.outcome, "turn-completed");
+    assert.equal(second.attrs?.runtime_cli_version, "1.5.14");
+    // Outside-turn usage advanced sessionTokens to {input:220, output:50, cacheRead:30},
+    // so turn 2 (cumulative {input:310, output:70, cacheRead:40}) records only its own delta.
+    assert.equal(second.attrs?.input_tokens, 90);
+    assert.equal(second.attrs?.output_tokens, 20);
+    assert.equal(second.attrs?.cache_read_tokens, 10);
+    await h.host.stopAll();
+    trace.assertEachEndedOnce();
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("#oar-raft:#63: a native turn opened with turn_active still opens and closes a runtime-progress span even if OAR status is idle", async () => {
+  const trace = recordingTracer();
+  const taps: EventObserver[] = [];
+  let seq = 20_000;
+  const h = await harness({
+    turn: (t) => { t.say("ok"); },
+    wrapSession: (session) => new Proxy(session, {
+      get: (target, prop, receiver) => prop === "events"
+        ? (observer: EventObserver, options?: EventsOptions) => {
+          taps.push(observer);
+          return target.events(observer, options);
+        }
+        : Reflect.get(target, prop, receiver),
+    }),
+  });
+  h.host.setTracer(trace.tracer);
+  try {
+    await h.host.start(request());
+    await until(() => trace.turns().length === 1 && h.sessions[0]?.status().value.kind === "idle", "first turn ended");
+    const session = h.sessions[0]!;
+    const emit = (body: Record<string, unknown>) => {
+      for (const tap of taps) {
+        tap({ ...body, sessionId: session.id, agentPath: [], seq: seq++, receivedAt: Date.now() } as unknown as Event);
+      }
+    };
+    emit({ kind: "turn_active" });
+    emit({ kind: "tool_call_started", callId: "native-1", tool: "Bash", input: { command: "ls" } });
+    emit({ kind: "tool_call_ended", callId: "native-1", result: "ok" });
+    emit({ kind: "text_delta", text: "native reply" });
+    emit({ kind: "turn_ended", outcome: { kind: "completed" } });
+
+    await until(() => trace.turns().length === 2, "native turn span ended");
+    const native = trace.turns()[1]!;
+    assert.equal(native.attrs?.reason, "runtime-progress");
+    assert.equal(native.attrs?.outcome, "turn-completed");
+    assert.equal(native.attrs?.runtime_tool_calls_count, 1);
+    assert.equal(native.attrs?.runtime_text_events_count, 1);
+    await h.host.stopAll();
+    trace.assertEachEndedOnce();
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("#oar-raft:#63: outside-turn output while a cut turn awaits exit neither opens a phantom span nor leaks events or usage into the cut turn", async () => {
+  const trace = recordingTracer();
+  const taps: EventObserver[] = [];
+  let seq = 30_000;
+  const h = await harness({
+    turn: async (t) => {
+      if (t.input.includes("m-2")) t.say("fresh turn");
+      else await waitForAbort(t);
+    },
+    wrapSession: (session) => {
+      const withUsage = withFrameUsage(session, [
+        { input: 100, output: 10, cacheRead: 0 },
+        { input: 300, output: 60, cacheRead: 20 },
+      ]);
+      return new Proxy(withUsage, {
+        get: (target, prop, receiver) => prop === "events"
+          ? (observer: EventObserver, options?: EventsOptions) => {
+            taps.push(observer);
+            return target.events(observer, options);
+          }
+          : Reflect.get(target, prop, receiver),
+      });
+    },
+    deps: { turnExitWaitMs: 60 },
+  });
+  h.host.setTracer(trace.tracer);
+  try {
+    await h.host.start(request());
+    await until(() => h.sessions[0]?.status().value.kind === "running", "turn running");
+    await started(h, trace);
+    await h.sessions[0]!.abort();
+    await until(() => h.sessions[0]!.status().value.kind === "idle", "idle");
+    assert.equal(trace.turns().length, 0, "cut turn still awaiting exit");
+
+    const session = h.sessions[0]!;
+    for (const body of [
+      { kind: "text_delta", text: "outside-turn noise" },
+      { kind: "tool_call_started", callId: "bg-cut", tool: "Bash", input: {} },
+      { kind: "usage", usage: { tokens: { input: 200, output: 40, cacheRead: 10 } } },
+    ]) {
+      for (const tap of taps) {
+        tap({ ...body, sessionId: session.id, agentPath: [], seq: seq++, receivedAt: Date.now() } as unknown as Event);
+      }
+    }
+    assert.equal(trace.startedCount(), 1, "outside-turn output during awaitingExit started no span");
+
+    await until(() => trace.turns().length === 1, "cut turn ended by exit wait");
+    assert.equal(trace.turns().length, 1);
+    const [cut] = trace.turns();
+    assert.equal(cut!.attrs?.outcome, "turn-interrupted");
+    assert.equal(cut!.attrs?.exit_wait_ended_by, "exit_wait_elapsed");
+    assert.equal(cut!.attrs?.runtime_text_events_count, 0);
+    assert.equal(cut!.attrs?.runtime_tool_calls_count, 0);
+    // Cut turn keeps only its own closing-frame usage ({100, 10}), not the
+    // outside-turn usage ({200, 40, cacheRead:10}) emitted during awaitingExit.
+    assert.equal(cut!.attrs?.input_tokens, 100);
+    assert.equal(cut!.attrs?.output_tokens, 10);
+    assert.equal(cut!.attrs?.cache_read_tokens, 0);
+
+    // Outside-turn usage during awaitingExit still updated sessionTokens baseline
+    // ({input:190, output:40, cacheRead:10}), so the next turn records only its delta.
+    await h.host.deliverMessage("agent-1", message("m-2"));
+    await until(() => trace.turns().length === 2, "post-cut turn ended");
+    const afterCut = trace.turns()[1]!;
+    assert.equal(afterCut.attrs?.reason, "stdin-idle-delivery");
+    assert.equal(afterCut.attrs?.input_tokens, 90);
+    assert.equal(afterCut.attrs?.output_tokens, 20);
+    assert.equal(afterCut.attrs?.cache_read_tokens, 10);
+    await h.host.stopAll();
+    trace.assertEachEndedOnce();
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("#oar-raft:#63: outside-turn output arriving while an idle delivery is awaiting prompt neither opens a phantom span nor steals the prompted turn's reason", async () => {
+  const trace = recordingTracer();
+  const taps: EventObserver[] = [];
+  let seq = 40_000;
+  let releaseDeliver!: () => void;
+  let deliverEntered!: () => void;
+  const deliverEnteredP = new Promise<void>((resolve) => { deliverEntered = resolve; });
+  const deliverGate = new Promise<void>((resolve) => { releaseDeliver = resolve; });
+  const h = await harness({
+    turn: (t) => { t.say("ok"); },
+    wrapSession: (session) => new Proxy(session, {
+      get: (target, prop, receiver) => {
+        if (prop === "events") {
+          return (observer: EventObserver, options?: EventsOptions) => {
+            taps.push(observer);
+            return target.events(observer, options);
+          };
+        }
+        if (prop === "deliver") {
+          return async (...args: Parameters<Session["deliver"]>) => {
+            if (typeof args[0] === "string" && args[0].includes("m-race")) {
+              deliverEntered();
+              await deliverGate;
+            }
+            return target.deliver(...args);
+          };
+        }
+        if (prop === "prompt") {
+          return async (...args: Parameters<Session["prompt"]>) => {
+            if (typeof args[0] === "string" && args[0].includes("m-race")) {
+              deliverEntered();
+              await deliverGate;
+            }
+            return target.prompt(...args);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    }),
+    deps: {
+      prepareLaunch: async (ctx) => ({
+        runtimeId: "antigravity",
+        installation: { kind: "available", via: "executable", command: "/bin/agy", version: "1.5.14" },
+        options: { cwd: ctx.workingDirectory, appendSystemPrompt: ctx.standingPrompt },
+        busyDelivery: "now",
+      }),
+    },
+  });
+  h.host.setTracer(trace.tracer);
+  try {
+    await h.host.start(request({ config: makeConfig({ runtime: "antigravity" }) }));
+    await until(() => trace.turns().length === 1 && h.sessions[0]?.status().value.kind === "idle", "first turn ended");
+
+    const deliverPromise = h.host.deliverMessage("agent-1", message("m-race"));
+    await deliverEnteredP;
+
+    // While handOff has already set agent.nextTurn and is awaiting session.deliver,
+    // outside-turn output arrives from a background command on Antigravity.
+    const session = h.sessions[0]!;
+    for (const body of [
+      { kind: "tool_call_started", callId: "bg-race", tool: "Bash", input: { command: "echo bg" } },
+      { kind: "text_delta", text: "outside-turn during deliver" },
+    ]) {
+      for (const tap of taps) {
+        tap({ ...body, sessionId: session.id, agentPath: [], seq: seq++, receivedAt: Date.now() } as unknown as Event);
+      }
+    }
+    assert.equal(trace.startedCount(), 1, "outside-turn output during in-flight deliver started no phantom span");
+
+    releaseDeliver();
+    await deliverPromise;
+    await until(() => trace.turns().length === 2, "prompted turn ended");
+    const second = trace.turns()[1]!;
+    assert.equal(second.attrs?.reason, "stdin-idle-delivery");
+    assert.equal(second.attrs?.outcome, "turn-completed");
+    assert.equal(trace.turns().some((span) => span.attrs?.reason === "runtime-progress"), false);
+    await h.host.stopAll();
     trace.assertEachEndedOnce();
   } finally {
     await h.cleanup();

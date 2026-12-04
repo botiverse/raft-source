@@ -14,7 +14,6 @@ import {
   DialogBody,
   DialogClose,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -29,6 +28,7 @@ import {
   TooltipContent,
   TooltipTrigger,
   messageCard,
+  helperText,
 } from "@botiverse/raft-ui";
 import { AppLinkCardActions, DropdownMenuLinkItem, PreviewCardActions } from "@botiverse/raft-ui/wip";
 import { publicPreviewUrl } from "@botiverse/raft-shared/src/appLinkPreview";
@@ -52,7 +52,16 @@ import type { LinkCardFormProblem } from "./linkCardForm";
 import { LinkCardFormFields } from "./LinkCardFormFields";
 import { LINK_CARD_COARSE_POINTER_QUERY, LINK_CARD_HOVER_QUERY } from "./linkCardRead";
 import type { AppLinkResult } from "./useAppLinkPreviews";
-import { webLinkProps } from "../../features/webPreview/webLinkRouting";
+import {
+  consumeOverlayFinalFocus,
+  createOverlayDismissState,
+  dismissOverlayForBrowser,
+  handleOverlayDismissOpenChange,
+  registerWebPreviewOverlayDismisser,
+} from "../../features/webPreview/webLinkOpen";
+import type { OverlayDismissState } from "../../features/webPreview/webLinkOpen";
+import { appTabLinkProps, onCardOrigin, webLinkProps } from "../../features/webPreview/webLinkRouting";
+import { useOpensAsAppTab } from "../../features/webPreview/useOpensAsAppTab";
 
 // The buttons of an App link's card, in its hover card or its block card
 // (AppLinkBlockCard.tsx), and Raft's confirm dialog (addendum 5 §3; protocol
@@ -181,7 +190,7 @@ export function LinkCardActions({ result, owner, placement = "hover" }: { result
           id={statusId}
           role="status"
           size="small"
-          variant="muted"
+          variant="note"
           className="flex min-w-0 items-center gap-1.5"
           data-link-card-pending={status}
         >
@@ -248,6 +257,9 @@ function LinkCardButtonView({ result, button, owner, blocked, loading, described
   const disabled = !!disabledReason || (action.kind !== "navigate" && blocked);
   // Only http(s), in a new tab without opener or referrer, like the chip.
   const href = action.kind === "navigate" && !disabledReason ? appLinkOpenHref(action.url) : null;
+  // The App's own link (on the card's origin) or an installed App's: where a click opens it in Raft, no ↗.
+  const linkRef = useRef<HTMLAnchorElement>(null);
+  const inRaft = useOpensAsAppTab(href, linkRef, { appLink: href !== null && onCardOrigin(href, result.url) });
   if (action.kind === "navigate" && !disabledReason && !href) return null;
   // focusableWhenDisabled: a disabled button stays in the keyboard path, so
   // its reason (or the pending line) is read out and Tab moves on through the card.
@@ -256,12 +268,13 @@ function LinkCardButtonView({ result, button, owner, blocked, loading, described
       variant={variant}
       nativeButton={false}
       role="link"
-      render={<a href={href} target="_blank" rel="noopener noreferrer" {...webLinkProps} aria-label={opensInNewTabAriaLabel(formatMessage, label)} />}
+      // On the card link's own origin (its Open link, the App's own pages): the App's link, opened as its tab on desktop.
+      render={<a ref={linkRef} href={href} target="_blank" rel="noopener noreferrer" {...webLinkProps} {...(onCardOrigin(href, result.url) ? appTabLinkProps : null)} aria-label={inRaft ? undefined : opensInNewTabAriaLabel(formatMessage, label)} />}
       className={GROUP_BUTTON}
       data-link-card-button="navigate"
     >
       <span ref={labelRef} className="truncate" data-link-card-label="">{label}</span>
-      <LeavingRaftMark data-icon="inline-end" />
+      {inRaft ? null : <LeavingRaftMark data-icon="inline-end" />}
     </Button>
   ) : (
     <Button
@@ -282,7 +295,10 @@ function LinkCardButtonView({ result, button, owner, blocked, loading, described
   return (
     <>
       <Tooltip onOpenChange={tooltipOpenChange}>
-        <TooltipTrigger render={control} />
+        {/* The card sits in a message row, which owns the long press (its
+            touch menu); a disabled button takes the hold back so its reason
+            shows on a touch screen (DS Tooltip › Touch screens). */}
+        <TooltipTrigger render={control} openOnLongPress={disabledReason ? true : undefined} />
         <TooltipContent data-link-card-tooltip="">
           {showLabel ? <span className="block" data-link-card-tooltip-label="">{label}</span> : null}
           {disabledReason ? (
@@ -314,11 +330,31 @@ function LinkCardMoreMenu({ result, buttons, owner, blocked, describedBy }: {
 }) {
   const { formatMessage } = useIntl();
   const label = formatMessage({ id: "message.appLink.action.more" });
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const menuActionsRef = useRef<{ close: () => void; unmount: () => void } | null>(null);
+  const overlayStateRef = useRef<OverlayDismissState>(createOverlayDismissState());
+  const handleOpenChange = useCallback((nextOpen: boolean, eventDetails: { cancel: () => void; reason?: string; event?: Event }) => {
+    // Base UI's closeOnClick emits item-press close before WebLinkRouter's document click handler
+    // runs dismissBlockingModals, so mark navigate presses here before FloatingFocusManager unmounts.
+    if (!nextOpen && eventDetails.reason === "item-press") {
+      const target = eventDetails.event?.target;
+      if (target instanceof Element && target.closest('[data-link-card-button="navigate"]')) {
+        overlayStateRef.current.dismissedForBrowser = true;
+      }
+    }
+    handleOverlayDismissOpenChange(nextOpen, eventDetails, overlayStateRef.current);
+  }, []);
+  useEffect(() => registerWebPreviewOverlayDismisser((from) => {
+    dismissOverlayForBrowser(from, triggerRef.current, menuRef.current, overlayStateRef.current, menuActionsRef.current);
+  }), []);
+  const consumeFinalFocus = useCallback(() => consumeOverlayFinalFocus(overlayStateRef.current), []);
   return (
-    <DropdownMenu>
+    <DropdownMenu actionsRef={menuActionsRef} onOpenChange={handleOpenChange}>
       <DropdownMenuTrigger
         render={(
           <Button
+            ref={triggerRef}
             variant="ghost"
             size="icon-md"
             aria-label={label}
@@ -330,7 +366,7 @@ function LinkCardMoreMenu({ result, buttons, owner, blocked, describedBy }: {
         <Ellipsis aria-hidden="true" />
       </DropdownMenuTrigger>
       {/* Opens down and to the left of the ⋯: the group sits at the card's end, so the menu stays inside the card's width (Kirby). */}
-      <DropdownMenuContent align="end" aria-label={result.title} data-link-card-more-menu="">
+      <DropdownMenuContent ref={menuRef} finalFocus={consumeFinalFocus} align="end" aria-label={result.title} data-link-card-more-menu="">
         {buttons.map(([id, button]) => (
           <LinkCardMenuItem key={id} result={result} button={button} owner={owner} blocked={blocked} describedBy={describedBy} />
         ))}
@@ -351,18 +387,21 @@ function LinkCardMenuItem({ result, button, owner, blocked, describedBy }: {
   const reasonId = useId();
   const press = useCallback(() => void pressLinkCardButton({ result, button, owner, format: formatMessage }), [result, button, owner, formatMessage]);
   const { action, label, disabledReason } = button;
+  const href = action.kind === "navigate" && !disabledReason ? appLinkOpenHref(action.url) : null;
+  // As the row's button: where a click opens the App's link in Raft, no ↗.
+  const linkRef = useRef<HTMLAnchorElement>(null);
+  const inRaft = useOpensAsAppTab(href, linkRef, { appLink: href !== null && onCardOrigin(href, result.url) });
   if (action.kind === "navigate" && !disabledReason) {
     // A link item: opens in a new tab without opener or referrer, like the chip, and can be copied.
-    const href = appLinkOpenHref(action.url);
     if (!href) return null;
     return (
       <DropdownMenuLinkItem
         closeOnClick
-        render={<a href={href} target="_blank" rel="noopener noreferrer" {...webLinkProps} aria-label={opensInNewTabAriaLabel(formatMessage, label)} />}
+        render={<a ref={linkRef} href={href} target="_blank" rel="noopener noreferrer" {...webLinkProps} {...(onCardOrigin(href, result.url) ? appTabLinkProps : null)} aria-label={inRaft ? undefined : opensInNewTabAriaLabel(formatMessage, label)} />}
         data-link-card-button="navigate"
       >
         <DropdownMenuItemLabel>{label}</DropdownMenuItemLabel>
-        <LeavingRaftMark />
+        {inRaft ? null : <LeavingRaftMark />}
       </DropdownMenuLinkItem>
     );
   }
@@ -464,7 +503,8 @@ function OpenLinkCardConfirmDialog({ result, viewKey, confirm, finalFocus }: { r
     : formatMessage({ id: "message.appLink.action.unreviewed.runTitle" }, { label: confirm.kind === "run" ? confirm.label : "" });
   const domain = appLinkDomain(result.url);
   // Read out with the title: the App's body, then Raft's notice, which is the one place the person learns Raft hasn't reviewed it.
-  const describedBy = unreviewed ? [description?.body ? bodyId : null, noticeId].filter(Boolean).join(" ") : undefined;
+  // The App's body (its own words, so not a DialogDescription) and the unreviewed notice describe the dialog.
+  const describedBy = [description?.body ? bodyId : null, unreviewed ? noticeId : null].filter(Boolean).join(" ") || undefined;
   const notice = formatMessage({ id: "message.appLink.action.unreviewed.notice" }, { app: result.app.name });
   return (
     <Dialog open onOpenChange={openChange} disablePointerDismissal={!!form}>
@@ -485,7 +525,8 @@ function OpenLinkCardConfirmDialog({ result, viewKey, confirm, finalFocus }: { r
             </div>
           ) : null}
           {description?.body ? (
-            <DialogDescription id={bodyId} className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]" data-link-card-confirm-body="">{description.body}</DialogDescription>
+            // The App's own words about its action: its data, not Raft's helper text.
+            <Text.Sans size="small" id={bodyId} className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]" data-link-card-confirm-body="">{description.body}</Text.Sans>
           ) : null}
           {description?.rows?.length ? (
             <DescriptionList direction="horizontal" className="w-full" data-link-card-confirm-rows="">
@@ -498,23 +539,23 @@ function OpenLinkCardConfirmDialog({ result, viewKey, confirm, finalFocus }: { r
             </DescriptionList>
           ) : null}
           {description?.fine_print ? (
-            <Text.Sans size="small" variant="muted" className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]" data-link-card-confirm-fine-print="">
+            <Text.Sans size="small" variant="note" className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]" data-link-card-confirm-fine-print="">
               {description.fine_print}
             </Text.Sans>
           ) : null}
           {form && unreviewed ? (
             <Banner status="warning" data-link-card-confirm-source="unreviewed">
               <TriangleAlert />
-              <BannerDescription id={noticeId} className="break-words [overflow-wrap:anywhere]">{notice}</BannerDescription>
+              <BannerDescription id={noticeId} className="break-words [overflow-wrap:anywhere]">{helperText(notice, { why: "audience", about: "app" })}</BannerDescription>
             </Banner>
           ) : null}
           {form ? <LinkCardFormFields form={form} app={result.app.name} problems={problems} inputs={fields} disabled={executing} onSubmit={confirmAction} onTooLong={tooLong} /> : null}
           {form && unreviewed ? null : unreviewed ? (
             <Text.Sans id={noticeId} size="small" variant="muted" className="break-words [overflow-wrap:anywhere]" data-link-card-confirm-source="unreviewed">
-              {notice}
+              {helperText(notice, { why: "audience", about: "app" })}
             </Text.Sans>
           ) : (
-            <Text.Sans size="small" variant="muted" className="break-all" data-link-card-confirm-source="">
+            <Text.Sans size="small" variant="note" className="break-all" data-link-card-confirm-source="">
               {formatMessage({ id: "message.appLink.action.confirmSource" }, { app: result.app.name, domain: domain ?? "" })}
             </Text.Sans>
           )}

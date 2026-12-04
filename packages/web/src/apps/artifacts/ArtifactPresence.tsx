@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { ComponentProps, MouseEvent, ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { PanelMeta, Popover, PopoverContent, PopoverTrigger } from "@botiverse/raft-ui";
@@ -8,28 +8,68 @@ import type { ArtifactActor, ArtifactId, ArtifactPresence as Presence } from "@b
 import { FaceStack } from "../../components/layout/FaceStack";
 import { faceStackTriggerClass } from "../../components/layout/faceStackTrigger";
 import Tooltip from "../../components/ui/Tooltip";
+import { watchObject } from "../../objects/objectWatch";
 import { formatRelativeTime } from "../../utils/relativeTime";
 import { ArtifactActorAvatar } from "./ArtifactActorParts";
 import { actorKey } from "./artifactComments";
 import { useArtifactComments } from "./ArtifactCommentsContext";
 import { formatNameList } from "./artifactNameList";
 import { artifactShareHost } from "./artifactShareHost";
-import { artifactSource, useKeyedLoadWithError } from "./artifactSource";
+import { artifactSource } from "./artifactSource";
 import { isSelf, presenceModel, presenceViewer, someoneElse } from "./artifactPresenceModel";
 import type { PresenceModel, PresenceRow } from "./artifactPresenceModel";
+import { useCloseOnExternalLeave } from "./useCloseOnExternalLeave";
 
 const MAX_FACES = 3;
 
 /**
- * Who's here for the viewer of `id` (null: nothing open yet): one presence
- * read per opening, shown in the header's meta line under the title. Null
- * while it loads, undefined when it failed.
- *
- * TODO(S4 server): the first answer comes from the presence route; live
- * changes will come over the socket (`artifact:presence`).
+ * Who's here and whether the author agent is working for the viewer of `id`
+ * (null: nothing open yet): read once on opening and refreshed on the
+ * Artifact's live `working` / `resync` object-watch pings (#proj-mobile:#377),
+ * keeping the previous answer visible while a refresh is in flight. Null
+ * while the initial load is pending, undefined when the initial load failed.
  */
 export function useArtifactPresence(id: ArtifactId | null): Presence | null | undefined {
-  return useKeyedLoadWithError(id ?? "", () => (id === null ? Promise.reject(new Error("no Artifact")) : artifactSource().presence(id)), id !== null);
+  const [loaded, setLoaded] = useState<{ id: ArtifactId; value: Presence | undefined } | null>(null);
+  useEffect(() => {
+    if (id === null) return;
+    let live = true;
+    let state: "idle" | "reading" | "queued" = "idle";
+    let hasValue = false;
+    const run = () => {
+      state = "reading";
+      const next = () => {
+        if (!live) return;
+        if (state === "queued") run();
+        else state = "idle";
+      };
+      artifactSource().presence(id).then(
+        (value) => {
+          if (!live) return;
+          hasValue = true;
+          setLoaded({ id, value });
+          next();
+        },
+        () => {
+          if (!live) return;
+          if (!hasValue) setLoaded({ id, value: undefined });
+          next();
+        },
+      );
+    };
+    run();
+    const unwatch = watchObject("artifact", id, (signal) => {
+      if (signal !== "working" && signal !== "resync") return;
+      if (state === "idle") run();
+      else state = "queued";
+    });
+    return () => {
+      live = false;
+      unwatch();
+    };
+  }, [id]);
+  if (id === null) return null;
+  return loaded && loaded.id === id ? loaded.value : null;
 }
 
 const HERE_IDS = {
@@ -88,6 +128,8 @@ export function ArtifactPresence({ presence, facesOnly = false }: {
   const data = useArtifactComments()?.data;
   const [open, setOpen] = useState(false);
   const close = useCallback(() => setOpen(false), []);
+  // No backdrop: a press in the Artifact's page beside it closes the list too.
+  useCloseOnExternalLeave(open, close);
   if (!presence) return null;
   const model = presenceModel(presence, presenceViewer(data));
   // Alone, the viewer sees no presence at all.
@@ -132,8 +174,10 @@ export function ArtifactPresence({ presence, facesOnly = false }: {
       </PopoverTrigger>
       {/* I10: one list, the same on every version: here now first, then who has read it, the most recent first. */}
       <PopoverContent side="bottom" align="start" sideOffset={6} className="w-[300px] max-w-[calc(100vw-2rem)]" aria-label={intl.formatMessage({ id: "artifacts.presence.listLabel" })} data-testid="artifact-presence-list">
-        {/* DS Popover: the list sits 16px in (PopoverBody), not on the panel's edge. */}
-        <PopoverBody>
+        {/* DS Popover: the list sits 16px in (PopoverBody), not on the panel's edge. Everyone who read it: raft-ui's
+            PopoverBody scrolls inside the popover's available height. Overflowing, it is a tab stop (a row with no one
+            to open is no button), so it is a named region. */}
+        <PopoverBody role="region" aria-label={intl.formatMessage({ id: "artifacts.presence.listLabel" })} data-testid="artifact-presence-scroll">
           <ArtifactPresenceRows rows={model.rows} onOpened={close} />
         </PopoverBody>
       </PopoverContent>

@@ -9,6 +9,7 @@ import {
   WakeRecycleFailureMemory,
   buildRecycleBriefing,
   buildWarmRecycleNotice,
+  wakeRecycleActivityEntry,
   wakeRecycleKindTraceAttrs,
   type WarmRecycleStop,
   cacheTierFromUsage,
@@ -196,7 +197,7 @@ test("cold-idle gate: memory only, in order: enabled, a runtime the recycle supp
   assert.deepEqual(gate({ liveSessionId: null }), { pass: false, reason: "no_session" });
   assert.equal((gate({ liveSessionId: null, config: coldConfig({ sessionId: "session-config" }) }) as { sessionId?: string }).sessionId, "session-config", "the config's session when none is latched");
   assert.deepEqual(gate({ lastEventAtMs: nowMs - 60_000 }), { pass: false, reason: "recent_event" });
-  assert.deepEqual(gate({ lastEventAtMs: nowMs - HOUR_MS }), { pass: false, reason: "recent_event" }, "exactly the gap is not past it");
+  assert.deepEqual(gate({ lastEventAtMs: nowMs - 12 * 60_000 }), { pass: false, reason: "recent_event" }, "exactly the short cache-tier gate is not past it");
 });
 
 test("cold-idle verdict over the transcript: a large cold context is cold; unreadable facts, a small context or recent transcript activity are not", async () => {
@@ -293,7 +294,7 @@ test("planWakeSessionRecycle recycles end to end from a real transcript tail", a
 
 const DECLARED = { tokens: true, contextWindow: true } as const;
 
-test("task #3: an OAR session summary feeds the facts and the panel only while wake_recycle_oar is on, for its own session, when OAR declared its context size", async () => {
+test("task #3: an OAR session summary feeds the facts and the panel by default (ignoring retired wakeRecycleOar), for its own session, when OAR declared its context size", async () => {
   const nowMs = Date.now();
   const sessionId = "oar-sess-1";
   const summary = {
@@ -307,16 +308,15 @@ test("task #3: an OAR session summary feeds the facts and the panel only while w
   const config = { runtime: "grok", sessionId, envVars: null } as unknown as AgentConfig;
 
   const byDefault = await planWakeSessionRecycle({ config, hasResumePrompt: false, processEnv: {}, readSessionSummary: () => summary });
-  assert.deepEqual(byDefault, { action: "resume", reason: "session_facts_unavailable" }, "flag off (absent): the summary is not read");
-  const flagOff = await planWakeSessionRecycle({ config: { ...config, wakeRecycleOar: false } as AgentConfig, hasResumePrompt: false, processEnv: {}, readSessionSummary: () => summary });
-  assert.deepEqual(flagOff, { action: "resume", reason: "session_facts_unavailable" });
+  assert.equal(byDefault.action, "recycle", "absent wakeRecycleOar: summary facts decide by default");
+  const flagFalse = await planWakeSessionRecycle({ config: { ...config, wakeRecycleOar: false } as AgentConfig, hasResumePrompt: false, processEnv: {}, readSessionSummary: () => summary });
+  assert.equal(flagFalse.action, "recycle", "retired wakeRecycleOar=false is ignored");
   const flagOn = await planWakeSessionRecycle({ config: { ...config, wakeRecycleOar: true } as AgentConfig, hasResumePrompt: false, processEnv: {}, readSessionSummary: () => summary });
-  assert.equal(flagOn.action, "recycle", "wake_recycle_oar on: the summary's facts decide");
-  const flagOnLocalOff = await planWakeSessionRecycle({ config: { ...config, wakeRecycleOar: true, envVars: { RAFT_WAKE_RECYCLE: "0" } } as AgentConfig, hasResumePrompt: false, processEnv: {}, readSessionSummary: () => summary });
-  assert.equal(flagOnLocalOff.action, "resume", "the local off switch still wins");
+  assert.equal(flagOn.action, "recycle", "wakeRecycleOar=true still recycles");
+  const localOff = await planWakeSessionRecycle({ config: { ...config, envVars: { RAFT_WAKE_RECYCLE: "0" } } as AgentConfig, hasResumePrompt: false, processEnv: {}, readSessionSummary: () => summary });
+  assert.equal(localOff.action, "resume", "the local off switch still wins");
 
-  const on = { ...config, wakeRecycleOar: true } as AgentConfig;
-  const plan = await planWakeSessionRecycle({ config: on, hasResumePrompt: false, processEnv: {}, readSessionSummary: () => summary });
+  const plan = await planWakeSessionRecycle({ config, hasResumePrompt: false, processEnv: {}, readSessionSummary: () => summary });
   assert.equal(plan.action, "recycle");
   if (plan.action === "recycle") {
     assert.equal(plan.priorContextTokens, 300_000);
@@ -326,7 +326,7 @@ test("task #3: an OAR session summary feeds the facts and the panel only while w
   }
 
   const otherSession = await planWakeSessionRecycle({
-    config: { ...on, sessionId: "oar-sess-0" } as AgentConfig,
+    config: { ...config, sessionId: "oar-sess-0" } as AgentConfig,
     hasResumePrompt: false,
     processEnv: {},
     readSessionSummary: () => summary,
@@ -334,7 +334,7 @@ test("task #3: an OAR session summary feeds the facts and the panel only while w
   assert.deepEqual(otherSession, { action: "resume", reason: "session_facts_unavailable" }, "a summary of another session says nothing");
 
   const unreadable = await planWakeSessionRecycle({
-    config: on,
+    config,
     hasResumePrompt: false,
     processEnv: {},
     readSessionSummary: () => { throw new Error("EACCES"); },
@@ -343,14 +343,12 @@ test("task #3: an OAR session summary feeds the facts and the panel only while w
 });
 
 test("#54: the summary supplies resume facts by OAR's contextUsage declaration for the installation that wrote it, not by runtime id", async () => {
-  // The rule: wake_recycle_oar on, a runtime RFC 070 enables, and `contextUsage.tokens` declared.
-  assert.equal(summarySuppliesResumeFacts({ wakeRecycleOar: true }, "grok", DECLARED), true);
-  assert.equal(summarySuppliesResumeFacts({ wakeRecycleOar: true }, "cursor", { tokens: true, contextWindow: false }), true, "no window needed");
-  assert.equal(summarySuppliesResumeFacts({}, "grok", DECLARED), false, "flag off");
-  assert.equal(summarySuppliesResumeFacts({ wakeRecycleOar: false }, "grok", DECLARED), false, "flag off");
-  assert.equal(summarySuppliesResumeFacts({ wakeRecycleOar: true }, "grok", { tokens: false, contextWindow: false }), false, "declared untrustworthy");
-  assert.equal(summarySuppliesResumeFacts({ wakeRecycleOar: true }, "grok", undefined), false, "unmeasured: off");
-  assert.equal(summarySuppliesResumeFacts({ wakeRecycleOar: true }, "dsh", DECLARED), false, "a runtime RFC 070 does not enable stays off");
+  // The rule: a runtime RFC 070 enables, and `contextUsage.tokens` declared.
+  assert.equal(summarySuppliesResumeFacts("grok", DECLARED), true);
+  assert.equal(summarySuppliesResumeFacts("cursor", { tokens: true, contextWindow: false }), true, "no window needed");
+  assert.equal(summarySuppliesResumeFacts("grok", { tokens: false, contextWindow: false }), false, "declared untrustworthy");
+  assert.equal(summarySuppliesResumeFacts("grok", undefined), false, "unmeasured: off");
+  assert.equal(summarySuppliesResumeFacts("dsh", DECLARED), false, "a runtime RFC 070 does not enable stays off");
 
   // A fake installation's declaration decides, whatever the runtime id says.
   const nowMs = Date.now();
@@ -498,21 +496,19 @@ test("#54: the transcript reader keeps the tier of the last request that wrote c
   assert.equal((await readClaudeSessionResumeFacts("aaaaaaaa-0000-0000-0000-000000000000", home)).cacheTier, null);
 });
 
-test("#54: the flag and the env knobs: off by default; the Server's flag turns it on; env tunes the short gate and the floor", () => {
-  const off = resolveAgentWakeRecycleConfig({ envVars: null }, {});
-  assert.equal(off.tierGate, false);
-  const on = resolveAgentWakeRecycleConfig({ envVars: null, wakeRecycleTierGate: true }, {});
+test("#54: the cache-tier gate is on by default (retired server flag ignored); env tunes the short gate and the floor", () => {
+  const on = resolveAgentWakeRecycleConfig({ envVars: null }, {});
   assert.equal(on.tierGate, true);
   assert.equal(on.minColdGap5mTierMs, 12 * MIN);
   assert.equal(on.minContextTokensPastTier, 64_000);
   const tuned = resolveAgentWakeRecycleConfig(
-    { envVars: { RAFT_WAKE_RECYCLE_MIN_COLD_GAP_5M_TIER_MS: String(15 * MIN) }, wakeRecycleTierGate: true },
+    { envVars: { RAFT_WAKE_RECYCLE_MIN_COLD_GAP_5M_TIER_MS: String(15 * MIN) } },
     { RAFT_WAKE_RECYCLE_MIN_CONTEXT_TOKENS_PAST_TIER: "48000" },
   );
   assert.equal(tuned.minColdGap5mTierMs, 15 * MIN);
   assert.equal(tuned.minContextTokensPastTier, 48_000);
-  // The flag never turns recycling on against the local off switch.
-  assert.equal(resolveAgentWakeRecycleConfig({ envVars: { RAFT_WAKE_RECYCLE: "0" }, wakeRecycleTierGate: true }, {}).enabled, false);
+  // Local off switch still turns recycling off.
+  assert.equal(resolveAgentWakeRecycleConfig({ envVars: { RAFT_WAKE_RECYCLE: "0" } }, {}).enabled, false);
 });
 
 test("#54: thresholds: today's with the flag off or no tier; with it, the 5-minute tier's short gate, and 64k only past the hour", () => {
@@ -569,10 +565,10 @@ test("#54: the 64k floor applies only past the hour, whatever the tier; a 5-minu
 
 test("#54: the cold-idle stop uses the same gate: the memory-only gate opens at the short gap, the verdict applies the session's own tier", () => {
   const nowMs = Date.now();
-  const gate = (config: AgentConfig) => coldIdleGate({ config, liveSessionId: "session-cold", lastEventAtMs: nowMs - 13 * MIN, runtimeCliVersion: "2.1.304 (Claude Code)", nowMs, processEnv: {} });
-  assert.deepEqual(gate(coldConfig()), { pass: false, reason: "recent_event" }, "flag off: the hour");
-  const opened = gate(coldConfig({ wakeRecycleTierGate: true }));
-  assert.equal(opened.pass, true, "flag on: no session of this agent can be cold before 12 minutes, so the cheap gate opens there");
+  const gate = (config: AgentConfig, idleMs = 13 * MIN) => coldIdleGate({ config, liveSessionId: "session-cold", lastEventAtMs: nowMs - idleMs, runtimeCliVersion: "2.1.304 (Claude Code)", nowMs, processEnv: {} });
+  assert.deepEqual(gate(coldConfig(), 11 * MIN), { pass: false, reason: "recent_event" }, "below the 12-minute short gate");
+  const opened = gate(coldConfig());
+  assert.equal(opened.pass, true, "no session of this agent can be cold before 12 minutes, so the cheap gate opens there");
   if (!opened.pass) return;
   const verdict = (tier: "5m" | "1h" | null, contextTokens = 200_000) =>
     decideColdIdle(facts({ lastActivityAtMs: nowMs - 13 * MIN, lastContextTokens: contextTokens, cacheTier: tier }), { config: opened.config, lastEventAtMs: nowMs - 13 * MIN, nowMs });
@@ -585,7 +581,7 @@ test("#54: the cold-idle stop uses the same gate: the memory-only gate opens at 
   assert.deepEqual(verdict("5m", 70_000), { cold: false, reason: "context_below_threshold" }, "13 minutes: the 128k floor still holds a 70k session");
 });
 
-test("#54: planWakeSessionRecycle recycles a 5-minute-tier Claude session 13 minutes idle only while wake_recycle_tier_gate is on", async () => {
+test("#54: planWakeSessionRecycle recycles a 5-minute-tier Claude session 13 minutes idle regardless of the retired wakeRecycleTierGate field", async () => {
   const home = mkdtempSync(path.join(os.tmpdir(), "wake-recycle-"));
   const projectDir = path.join(home, ".claude", "projects", "-workspace-agent");
   mkdirSync(projectDir, { recursive: true });
@@ -603,14 +599,10 @@ test("#54: planWakeSessionRecycle recycles a 5-minute-tier Claude session 13 min
     homeDir: home,
     processEnv: { RAFT_WAKE_RECYCLE_PANEL_TOKENS: "0", RAFT_STARTUP_MEMORY_BLOCK: "0" },
   });
-  const on = await plan(true);
-  assert.equal(on.action, "recycle");
-  if (on.action === "recycle") assert.equal(on.thresholds.cacheTier, "5m");
-  const off = await plan(undefined);
-  assert.equal(off.action, "resume");
-  if (off.action === "resume") {
-    assert.equal(off.reason, "cache_possibly_warm");
-    assert.deepEqual(off.thresholds, { minColdGapMs: HOUR_MS, minContextTokens: 128_000, cacheTier: "5m", tierGate: false });
+  for (const field of [true, false, undefined] as const) {
+    const res = await plan(field);
+    assert.equal(res.action, "recycle");
+    if (res.action === "recycle") assert.equal(res.thresholds.cacheTier, "5m");
   }
 });
 
@@ -707,6 +699,37 @@ test("§6.5: the applied-recycle trace says warm or cold, the gap since the stop
     describeAppliedWakeRecycle("agent-1", cold).logLine,
     "Retiring runtime session session-1 at wake (cold recycle, idle 120m, ~500k context); starting fresh with briefing",
   );
+});
+
+test("#triage:#657: the recycle's Activity Log row: only with wake_recycle_activity_entry on, cold names the idle gap, warm the size stop, neither an id or a token count", () => {
+  const warm = decideWakeRecycle(warmInput());
+  const cold = decideWakeRecycle(decisionInput());
+  assert.equal(warm.action, "recycle");
+  assert.equal(cold.action, "recycle");
+  if (warm.action !== "recycle" || cold.action !== "recycle") return;
+  assert.equal(wakeRecycleActivityEntry({}, cold), null, "absent (an older Server): no row");
+  assert.equal(wakeRecycleActivityEntry({ wakeRecycleActivityEntry: false }, warm), null, "off: no row");
+  const on = { wakeRecycleActivityEntry: true };
+  assert.deepEqual(wakeRecycleActivityEntry(on, cold), {
+    kind: "system",
+    title: "Fresh session (cold recycle)",
+    text: "This agent was idle for 2 hours with a large context, so this turn started a new session instead of resuming it. Nothing from the previous session was carried over, so it starts from the messages that woke it.",
+  });
+  assert.deepEqual(wakeRecycleActivityEntry(on, warm), {
+    kind: "system",
+    title: "Fresh session (warm recycle)",
+    text: "The previous session had grown large, so it was stopped at a turn end and this turn started a new session instead of resuming it. Nothing from the previous session was carried over, so it starts from the messages that woke it.",
+  });
+  const rebuilt = (parts: { memory: boolean; panel: boolean }) => wakeRecycleActivityEntry(on, { ...cold, briefingParts: parts })!.text;
+  assert.match(rebuilt({ memory: true, panel: true }), /rebuilt from its memory and a summary of the previous session's recent work;/);
+  assert.match(rebuilt({ memory: true, panel: false }), /rebuilt from its memory;/);
+  assert.match(rebuilt({ memory: false, panel: true }), /rebuilt from a summary of the previous session's recent work;/);
+  assert.match(wakeRecycleActivityEntry(on, { ...cold, idleMs: 5 * 60 * MINUTE })!.text, /idle for 5 hours/);
+  assert.match(wakeRecycleActivityEntry(on, { ...cold, idleMs: 3 * 24 * 60 * MINUTE })!.text, /idle for 3 days/);
+  for (const plan of [cold, warm]) {
+    const text = wakeRecycleActivityEntry(on, plan)!.text;
+    assert.doesNotMatch(text, /session-1|\d+k|tokens/, "no session id or token count");
+  }
 });
 
 test("§6.5: planWakeSessionRecycle recycles a warm-stopped session minutes after its last activity, notice first; without the stop it resumes", async () => {

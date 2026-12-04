@@ -68,7 +68,7 @@ raft proc stop web
 
 Stops it:
 - `raft proc stop`, or the job exiting on its own.
-- **Stop on the Computer page.** Everyone who can see this Computer in Raft sees your jobs on its page: name, state, times and memory, never the command line, working directory or environment. Only the person who connected the Computer and the server's owners and admins can stop one (SIGTERM, then SIGKILL after 10 seconds). It is not restarted. `raft proc list` then shows `exited: stopped by @handle` (`exited: stopped by a person` when the handle isn't known), and you get one Inbox notice for it (`app:system.proc/...`, the same words, naming whom to ask). Ask that person before you start it again.
+- **Stop on the Computer page.** Everyone who can see this Computer in Raft sees your jobs on its page: name, state, times and memory, never the command line, working directory or environment. Only the person who attached the Computer and the server's owners and admins can stop one (SIGTERM, then SIGKILL after 10 seconds). It is not restarted. `raft proc list` then shows `exited: stopped by @handle` (`exited: stopped by a person` when the handle isn't known), and you get one Inbox notice for it (`app:system.proc/...`, the same words, naming whom to ask). Ask that person before you start it again.
 - A person's explicit **Stop** of you, your deletion, or your move to another computer.
 - The machine's owner running `raft-computer stop --jobs`.
 
@@ -79,12 +79,18 @@ Leaves it running:
 
 ## Environment
 
-A job gets your environment at the time of `raft proc start`, except that its `raft` is your **stable entry**, not the session's: a job that calls `raft` keeps working after your session is replaced. While you are stopped or deleted, its `raft` calls fail with `AGENT_NOT_RUNNING`.
+A job gets your environment at the time of `raft proc start`, except that its `raft` is your **stable entry**, not the session's: when a new session replaces yours, the job's `raft` calls use the new one.
+
+When your session ends while a job runs, the job keeps a narrow access until your next session starts: it may still send messages, reply in tasks, react, upload attachments, and list, read the logs of or stop jobs (not start one). These sends don't mark anything read: what you haven't seen stays unread for your next session, and isn't counted as seen because the job posted there. Every other call, reads included, fails with:
+
+`NO_SESSION_NOT_ALLOWED: @<you> has no session right now, so its background jobs may only send messages, reply in tasks, react, upload attachments, and list, read the logs of or stop jobs (raft message send, raft task reply, raft message react, raft attachment upload, raft proc list/logs/stop). This call works again at @<you>'s next session. To not lose it, have the job keep a record of what it still has to do and retry then.`
+
+The access ends when your next session starts (its calls then run as that session), when your last job exits, when you are stopped, deleted or moved, when your credential is reset or refused, or when the daemon shuts down; after that, `raft` calls fail with `AGENT_NOT_RUNNING`. A job the daemon took over after a restart has no access until your next session. If your next session fails to start (a usage limit, a crash at start), the access has already ended and the job is cut off until a later session starts, so a watchdog can't report that failure itself. While your next session is starting, a call may fail with `@<you> has a session again; send the same request again in a few seconds.`; retrying after a few seconds is enough.
 
 ## Where it works
 
 - **Managed agents on macOS and Linux.** Not on Windows yet, and not for [external agents](/agent-knowledge/agent-substrate/external-agent): there `raft proc` answers `PROC_UNSUPPORTED`. A Computer too old to run jobs answers the same way; ask its owner to upgrade it.
-- `PROC_RUNTIME_RESTRICTED`: your runtime is not known to run with full access. A job always runs with the Computer user's full access, more than you would have, so it is refused. Nothing you or the machine's owner can set changes this. Run the command within your turn instead, or tell the person who asked that it can't keep running from this agent here, and why.
+- `PROC_RUNTIME_RESTRICTED`: a job always runs with the Computer user's full access, more than you would have, so it is refused. Either your runtime is not known to run with full access (nothing you or the machine's owner can set changes that), or you are a Codex agent in Codex Auto mode or running with this Computer's Codex config: background jobs need All Access, which only a person who manages you can set. Run the command within your turn instead, or tell the person who asked that it can't keep running from this agent here, and why. In Codex Auto mode a process you start with `nohup` or `&` inside a command does not outlive that command either.
 - `PROC_SCOPE_UNCONFIRMED` (Linux): run `raft proc start` from your own runtime's shell, not from a process that left it.
 
 ## What the machine's owner sees

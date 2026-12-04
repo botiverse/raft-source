@@ -7,12 +7,12 @@ import { markThreadUnreadFromThread, toggleActivityRowRead } from "../thread/inb
 /**
  * Mark as Unread from inside an open thread (its ⋯ menu) does what a
  * channel's Mark as Unread does while the person is in that channel
- * (messageStore.markUnread: its next auto-read is skipped): the thread stays
+ * (messageStore.markUnread: its auto-reads are skipped): the thread stays
  * open and stays unread while the person is in it. Auto-read is held for
  * the thread (store/autoReadHold) until they leave it: the thread panel
  * closes or shows another thread. In Activity's detail pane, acting in the
- * thread ends the hold and reads it, as for a thread Activity reopened on its
- * own (activityVisit).
+ * thread (a click or tap, a key) ends the hold and reads it, as for a thread
+ * Activity reopened on its own (activityVisit); scrolling or swiping it does not.
  */
 let heldThreadId: string | null = null;
 const mountedPanels = new Map<string, number>();
@@ -20,6 +20,7 @@ const mountedPanels = new Map<string, number>();
 export function holdThreadUnread(threadChannelId: string, read: () => void): void {
   holdAutoRead(threadChannelId, {
     read,
+    manual: true,
     end: () => {
       if (heldThreadId === threadChannelId) heldThreadId = null;
     },

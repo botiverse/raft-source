@@ -3,19 +3,20 @@ import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, ne, or, sql, type A
 import { alias } from "drizzle-orm/pg-core";
 import { getDb, type DatabaseExecutor } from "../db";
 import { agents, integrationAuditEvents, oauthClients, oauthClientInstalls, oauthAppLinkPreviews, oauthLinkPreviewDeclines, oauthUserConsents, servers, serverMembers, users, type AppLinkPreviewSuspendReason } from "../db/schema";
-import { isOwnServerOfLocalApp } from "./linkCardExecuteEligibility";
+import { actionEndpointAllowState, isOwnServerOfLocalApp } from "./linkCardExecuteEligibility";
 import { isApprovedOfficialAppClient } from "./officialAppAutoInstallService";
 import { appHosts } from "../platform/links";
 import { appLinkPreviewRegistrationSchema, appLinkPreviewResponseSchema, appLinkReadUrls, matchesAppPreview, takeLinkCardObjectRef, DEFAULT_APP_LINK_PREVIEW_VERSIONS, type AppLinkPreview, type AppLinkPreviewPrompt, type AppLinkPreviewRevision, type AppLinkPreviewVersion, type LinkCardObjectKeySha256 } from "@botiverse/raft-shared/src/appLinkPreview";
 import { linkCardObjectKeySha256, recordLinkCardReaders } from "./linkCardReaders";
 import { previewHttp, type PreviewHttp } from "./appLinkPreviewHttp";
 import { validateOAuthScopesForClient } from "./oauthService";
-import { isAccountLoginEnabledFor } from "./oauthAccountLogin";
+import { createAccountLoginGateChecker } from "./oauthAccountLogin";
 import { marketplaceReviewApplies, nextActionEndpointState } from "./appActionEndpointPolicy";
 import { hasOfficialAppRegistryEntry } from "./officialAppAutoInstallService";
 import { oidcIssuer, signAppLinkPreviewAssertion } from "./oidcService";
 import { currentDate } from "@botiverse/raft-shared";
 import { recordIntegrationAuditEvent } from "./integrationAuditService";
+import { announcePermissionUpdatesChanged, announcePermissionUpdatesForApp } from "./listChangedRealtime";
 import { auditCardEncryptionKeyRemoved } from "./appCardEncryptionKeyService";
 import { recordTraceEvent } from "../tracing/semanticTrace";
 import { listOAuthClientKeys } from "./oauthClientKeys";
@@ -140,6 +141,8 @@ async function saveRegistration(client: RegisteringClient, config: RegistrationC
         .onConflictDoNothing({ target: oauthAppLinkPreviews.clientId }).returning();
       if (inserted) {
         await auditRegistration(tx, client, inserted.pendingActionEndpoint !== null, { takeover });
+        // An allow kept from an earlier registration may not match this endpoint (Approve update, RFC 076 §17).
+        if (inserted.actionEndpoint !== null) await announcePermissionUpdatesForApp(tx, client.id);
         return inserted;
       }
       [existing] = await tx.select().from(oauthAppLinkPreviews).where(eq(oauthAppLinkPreviews.clientId, client.id)).for("update");
@@ -189,6 +192,8 @@ async function saveRegistration(client: RegisteringClient, config: RegistrationC
       revision: sameInForce ? existing.revision : randomUUID() as AppLinkPreviewRevision, updatedAt: now,
     }).where(eq(oauthAppLinkPreviews.clientId, client.id)).returning();
     await auditRegistration(tx, client, action.requestedReview, { takeover, resumed: suspended });
+    // A Server that allowed the endpoint before now has it to approve again (RFC 076 §17).
+    if (existing.actionEndpoint !== saved!.actionEndpoint) await announcePermissionUpdatesForApp(tx, client.id);
     // A PUT replaces the registration, so one that leaves preview_versions out
     // takes the App off version 2 without any error: later reads are read-only
     // version 1 cards, with no buttons or block placement (Tenny, #proj-apps:#47
@@ -214,6 +219,8 @@ async function takeOverOrigin(tx: DatabaseExecutor, client: RegisteringClient, o
   if (!holder) return null;
   const correlationId = randomUUID();
   const [deleted] = await tx.delete(oauthAppLinkPreviews).where(eq(oauthAppLinkPreviews.clientId, holder.clientId)).returning({ kid: oauthAppLinkPreviews.cardEncryptionKid });
+  // No endpoint left: nothing for Approve update to re-allow (RFC 076 §17).
+  await announcePermissionUpdatesForApp(tx, holder.clientId);
   await recordIntegrationAuditEvent({ serverId: holder.serverId, clientId: holder.clientId, eventType: "app.updated", outcome: "success", source: "api",
     actor: { type: "system" }, target: { type: "app", id: holder.clientId }, correlationId,
     metadata: { changedFields: ["linkPreview"], clientKey: holder.clientKey, linkPreview: "taken_over" } }, tx);
@@ -267,6 +274,8 @@ async function auditRegistration(tx: DatabaseExecutor, client: RegisteringClient
 export async function deleteAppLinkPreview(client: Pick<typeof oauthClients.$inferSelect, "id" | "clientId" | "serverId">) {
   await getDb().transaction(async (tx) => {
     const [deleted] = await tx.delete(oauthAppLinkPreviews).where(eq(oauthAppLinkPreviews.clientId, client.id)).returning({ kid: oauthAppLinkPreviews.cardEncryptionKid });
+    // No endpoint left: nothing for Approve update to re-allow (RFC 076 §17).
+    if (deleted) await announcePermissionUpdatesForApp(tx, client.id);
     await recordIntegrationAuditEvent({ serverId: client.serverId, clientId: client.id, eventType: "app.updated", outcome: "success", source: "api",
       actor: { type: "system" }, requester: { type: "app", id: client.id }, target: { type: "app", id: client.id }, metadata: { changedFields: ["linkPreview"], clientKey: client.clientId } }, tx);
     // The card encryption key (RFC 086 §5.2) lives on the registration.
@@ -370,8 +379,8 @@ export type ActionEndpointState = NonNullable<Awaited<ReturnType<typeof getActio
  * - `allow` (any other Server it is installed on, or a shared or published
  *   App's own): `no_endpoint`, `pending_review` (its only endpoint waits for
  *   marketplace review: nothing to allow yet), `not_allowed`,
- *   `endpoint_changed` (the allowed endpoint is not the one in force: allow
- *   again), `suspended`, `allowed`.
+ *   `endpoint_changed` (the allowed endpoint is not the one in force:
+ *   approved only in Approve update), `suspended`, `allowed`.
  * `changedAt` / `changedBy`: own_server, when and by whom it was last
  * switched (null: never, it is on by default); allow, when and by whom the
  * allow in place was made.
@@ -400,10 +409,8 @@ export function cardButtonsView(state: ActionEndpointState): CardButtonsView | n
     };
   }
   const allowed = installation.allowedActionEndpoint;
-  const view = live === null ? (pending === null ? "no_endpoint" as const : "pending_review" as const)
-    : allowed === null ? "not_allowed" as const
-      : allowed !== live ? "endpoint_changed" as const
-        : suspended ? "suspended" as const : "allowed" as const;
+  const allowState = actionEndpointAllowState({ live, pending, allowed });
+  const view = allowState === "allowed" && suspended ? "suspended" as const : allowState;
   return {
     mode: "allow", state: view, inForce: view === "allowed", actionEndpoint: live, pendingActionEndpoint: pending, allowedActionEndpoint: allowed,
     changedAt: allowed === null ? null : installation.actionsAllowedAt, changedBy: allowed === null ? null : lastChange?.by ?? null,
@@ -418,6 +425,20 @@ export type CardButtonsChangeResult =
   | { kind: "not_found" }
   | { kind: "no_action_endpoint" }
   | { kind: "endpoint_changed"; actionEndpoint: string | null }
+  /**
+   * The App changed the endpoint this installation allowed
+   * (`endpoint_changed`): that is approved only in Approve update, bound to the
+   * endpoint shown there (RFC 076 §17, #wg-apps-ux:#35), never allowed again
+   * here. Nothing written; withdrawing still works.
+   */
+  | { kind: "approve_update_required" }
+  /**
+   * An agent's allow of an endpoint other than the one last allowed on this
+   * installation (kept through a withdraw, `last_allowed_action_endpoint`):
+   * a person approves it (#wg-apps-ux:#36). Nothing written, no audit. A
+   * person's allow, or an agent's of the endpoint last allowed, is unchanged.
+   */
+  | { kind: "person_approval_required" }
   /** The endpoint sent is a change still waiting for marketplace review: only the reviewed one in force can be allowed. */
   | { kind: "pending_review" }
   /**
@@ -435,7 +456,12 @@ export type CardButtonsChangeResult =
  * - On a server_local App's own Server: switches them back on (clears
  *   `actions_off_at`); from then on they follow the App's endpoint.
  * - Anywhere else it is actively installed: binds this installation's allow
- *   to that endpoint.
+ *   to that endpoint, the first time only. An allow the App's endpoint change
+ *   left behind (`endpoint_changed`) is `approve_update_required` whatever
+ *   was sent: Approve update re-allows it (updateAppInstallationGrant).
+ *   An agent's allow on an installation allowed before (withdrawn since) of
+ *   an endpoint other than the one last allowed there is
+ *   `person_approval_required`, whatever was sent: a person allows it.
  * The caller checks the actor holds manageIntegrations on `serverId`. One
  * transaction: the installation row FOR UPDATE (execute holds it FOR SHARE
  * while it decides), the change, the audit. Allowing what is allowed (or
@@ -447,6 +473,14 @@ export async function allowCardButtons(input: { clientId: string; serverId: stri
     if (!row) return { kind: "not_found" } as const;
     if (await isApprovedOfficialAppClient(input.clientId, tx, { forShare: true })) return { kind: "official" } as const;
     const { live, pending } = row;
+    if (row.mode === "allow" && actionEndpointAllowState({ live, pending, allowed: row.installation.allowedActionEndpoint }) === "endpoint_changed") {
+      return { kind: "approve_update_required" } as const;
+    }
+    // Before the comparison with what was sent, as above: an old or stale URL
+    // gets this answer too, never a hint to allow the new one.
+    if (row.mode === "allow" && input.actor.type === "agent" && requiresPersonApproval(row.installation, live)) {
+      return { kind: "person_approval_required" } as const;
+    }
     if (live !== input.actionEndpoint) {
       if (pending !== null && pending === input.actionEndpoint) return { kind: "pending_review" } as const;
       return live === null ? { kind: "no_action_endpoint" } as const : { kind: "endpoint_changed", actionEndpoint: live } as const;
@@ -458,21 +492,38 @@ export async function allowCardButtons(input: { clientId: string; serverId: stri
       }
       return { kind: "changed", mode: row.mode } as const;
     }
-    if (row.installation.allowedActionEndpoint !== live) {
-      await tx.update(oauthClientInstalls).set({ allowedActionEndpoint: live, actionsAllowedAt: sql`clock_timestamp()`, updatedAt: sql`clock_timestamp()` })
+    // Only the first allow gets here (not_allowed): endpoint_changed was refused above.
+    if (row.installation.allowedActionEndpoint === null) {
+      await tx.update(oauthClientInstalls).set({
+        allowedActionEndpoint: live, lastAllowedActionEndpoint: live, actionsAllowedAt: sql`clock_timestamp()`, updatedAt: sql`clock_timestamp()`,
+      })
         .where(eq(oauthClientInstalls.id, row.installation.id));
       await recordCardButtonsAudit(tx, row, input, "app.link_card_actions_allowed", live);
+      // Approve update shows the allow (action_endpoint.allowed).
+      announcePermissionUpdatesChanged([input.serverId]);
     }
     return { kind: "changed", mode: row.mode } as const;
   });
 }
 
 /**
+ * An agent may allow (with no allow in place) only what was allowed on this
+ * installation last, or anything when nothing ever was: a changed endpoint is
+ * a person's to approve (#wg-apps-ux:#36). No endpoint in force: nothing to
+ * approve (the allow answers `no_action_endpoint`).
+ */
+function requiresPersonApproval(installation: { allowedActionEndpoint: string | null; lastAllowedActionEndpoint: string | null }, live: string | null) {
+  const last = installation.lastAllowedActionEndpoint;
+  return installation.allowedActionEndpoint === null && live !== null && last !== null && last !== live;
+}
+
+/**
  * The reverse (same caller rules, same lock, audited): on a server_local
  * App's own Server, switches its card buttons off (`actions_off_at`, a time,
  * never a URL); anywhere else, withdraws this installation's allow. Its
- * buttons only open links again, on cards already shown too. Nothing to undo:
- * writes nothing.
+ * buttons only open links again, on cards already shown too. It records the
+ * endpoint it withdraws as `last_allowed_action_endpoint`: an agent's later
+ * allow of another one needs a person. Nothing to undo: writes nothing.
  */
 export async function withdrawCardButtons(input: { clientId: string; serverId: string; actor: CardButtonsActor }): Promise<CardButtonsChangeResult> {
   return getDb().transaction(async (tx) => {
@@ -487,9 +538,15 @@ export async function withdrawCardButtons(input: { clientId: string; serverId: s
     }
     const allowed = row.installation.allowedActionEndpoint;
     if (allowed !== null) {
-      await tx.update(oauthClientInstalls).set({ allowedActionEndpoint: null, actionsAllowedAt: null, updatedAt: sql`clock_timestamp()` })
-        .where(eq(oauthClientInstalls.id, row.installation.id));
+      // The withdraw records what it ends: an allow written by any writer
+      // (an older image during a rolling deploy writes only the allow) is
+      // the one an agent may allow back, and no other.
+      await tx.update(oauthClientInstalls).set({
+        allowedActionEndpoint: null, lastAllowedActionEndpoint: allowed, actionsAllowedAt: null, updatedAt: sql`clock_timestamp()`,
+      }).where(eq(oauthClientInstalls.id, row.installation.id));
       await recordCardButtonsAudit(tx, row, input, "app.link_card_actions_withdrawn", allowed);
+      // An endpoint_changed waiting in Approve update is gone with the allow.
+      announcePermissionUpdatesChanged([input.serverId]);
     }
     return { kind: "changed", mode: row.mode } as const;
   });
@@ -505,6 +562,7 @@ async function lockCardButtonsInstallation(tx: DatabaseExecutor, clientId: strin
   if (!UUID_RE.test(clientId) || !UUID_RE.test(serverId)) return null;
   const [installation] = await tx.select({
     id: oauthClientInstalls.id, allowedActionEndpoint: oauthClientInstalls.allowedActionEndpoint, actionsOffAt: oauthClientInstalls.actionsOffAt,
+    lastAllowedActionEndpoint: oauthClientInstalls.lastAllowedActionEndpoint,
   }).from(oauthClientInstalls)
     .where(and(eq(oauthClientInstalls.clientId, clientId), eq(oauthClientInstalls.serverId, serverId), eq(oauthClientInstalls.status, "active")))
     .for("update");
@@ -663,6 +721,39 @@ export async function readAppLinkPreview(clientId: string): Promise<RegisteredAp
   return value ?? null;
 }
 
+/**
+ * `sourceInstallation` in the App's link-preview readback (GET and PUT
+ * /api/oauth/link-preview, #proj-apps:#115): whether a server_local App's
+ * previews and card buttons can show on its own Server, and if not, who must
+ * act. They need an active installation there (registeredApps' join, which
+ * this does not change); registration alone creates none
+ * (docs/raft-app/server-local-installations.md), so without this readback an
+ * App's registration looked healthy while nothing showed. `not_applicable`
+ * for any other App type: a shared or published App is installed Server by
+ * Server, and saving its permissions does not create the installation.
+ */
+export type LinkPreviewSourceInstallation = {
+  state: "active" | "no_installation" | "installation_inactive" | "not_applicable";
+  /** Null while `active` or `not_applicable`; otherwise the one sentence the App's developer can act on. */
+  message: string | null;
+};
+
+type SourceInstallationClient = Pick<typeof oauthClients.$inferSelect, "id" | "serverId" | "appType" | "name">;
+
+export async function readLinkPreviewSourceInstallation(client: SourceInstallationClient): Promise<LinkPreviewSourceInstallation> {
+  if (client.appType !== "server_local") return { state: "not_applicable", message: null };
+  // Any status: a suspended row says something different from no row.
+  const [installation] = await getDb().select({ status: oauthClientInstalls.status }).from(oauthClientInstalls)
+    .where(and(eq(oauthClientInstalls.serverId, client.serverId), eq(oauthClientInstalls.clientId, client.id))).limit(1);
+  if (!installation) {
+    return { state: "no_installation", message: `Link previews and card buttons are off on this server until an owner or admin saves this App's permissions once (Apps → Yours → ${client.name}). Ask one of them.` };
+  }
+  if (installation.status !== "active") {
+    return { state: "installation_inactive", message: `Link previews and card buttons are off on this server: an owner or admin turned this App off (Apps → Yours → ${client.name}). Ask one of them to turn it back on.` };
+  }
+  return { state: "active", message: null };
+}
+
 /** What a link preview tells an App about its viewer, and so what the viewer's consent must cover. */
 export const LINK_PREVIEW_SCOPES = ["openid", "profile"] as const;
 
@@ -729,6 +820,7 @@ export async function registeredApps(serverId: string, userId: string, origins: 
     config: oauthAppLinkPreviews,
     app: { id: oauthClients.id, name: oauthClients.name, key: oauthClients.clientId, icon: oauthClients.logoUrl, allowedScopes: oauthClients.allowedScopes,
       serverId: oauthClients.serverId, appType: oauthClients.appType, loginMode: oauthClients.loginMode },
+    accountLoginSuspendedAt: oauthClients.accountLoginSuspendedAt,
     installationId: oauthClientInstalls.id,
     installation: { allowedActionEndpoint: oauthClientInstalls.allowedActionEndpoint, actionsOffAt: oauthClientInstalls.actionsOffAt },
     serverSlug: servers.slug, serverRole: serverMembers.role,
@@ -749,25 +841,43 @@ export async function registeredApps(serverId: string, userId: string, origins: 
       eq(accountDeclines.clientId, oauthClients.id)))
     .where(and(inArray(oauthAppLinkPreviews.origin, origins), isNull(oauthAppLinkPreviews.suspendedAt), notGuestOfAccountModeApp()));
   const allowed = rows.filter((row) => validateOAuthScopesForClient(LINK_PREVIEW_SCOPES, { clientId: row.app.key, allowedScopes: row.app.allowedScopes }).allowed);
-  // The kill switch, read once per call and only when an account-mode App is among the rows.
-  const accountLoginOn = allowed.some((row) => row.app.loginMode === "account") && await isAccountLoginEnabledFor(userId);
-  return allowed.flatMap(({ serverConsentId, accountConsentId, serverDeclineId, accountDeclineId, ...row }): RegisteredApp[] => {
-    if (row.app.loginMode !== "account" || accountLoginOn) {
-      return [{ ...row, consentId: accountConsentId ?? serverConsentId, declineId: accountDeclineId ?? serverDeclineId }];
+  // Global + per-App kill switch gate, evaluated through one function with the
+  // global flag memoized once per call across all account-mode Apps.
+  const checkGate = createAccountLoginGateChecker(userId, "link_preview_read");
+  const result: RegisteredApp[] = [];
+  for (const { serverConsentId, accountConsentId, serverDeclineId, accountDeclineId, accountLoginSuspendedAt, ...row } of allowed) {
+    if (row.app.loginMode !== "account") {
+      result.push({ ...row, consentId: accountConsentId ?? serverConsentId, declineId: accountDeclineId ?? serverDeclineId });
+      continue;
     }
-    // Kill switch off for the viewer: the account consent does not exist,
-    // and the App gets no prompt (it could not be answered). Only a consent
-    // or decline given on this Server before the switch keeps the App here,
-    // as before; a decline for every Server still stops it.
-    if (serverConsentId === null && serverDeclineId === null) return [];
-    return [{ ...row, consentId: serverConsentId, declineId: accountDeclineId ?? serverDeclineId }];
-  });
+    // Only evaluate the account-mode gate when account-mode state actually
+    // affects the outcome (an account consent exists, or there is no
+    // pre-switch Server consent/decline so a prompt would be offered). A
+    // pre-switch Server consent or decline resolves locally without hitting
+    // the gate or emitting a false-positive refusal trace/log.
+    const needsAccountGate = accountConsentId !== null || (serverConsentId === null && serverDeclineId === null);
+    if (!needsAccountGate) {
+      result.push({ ...row, consentId: serverConsentId, declineId: accountDeclineId ?? serverDeclineId });
+      continue;
+    }
+    if ((await checkGate({ id: row.app.id, accountLoginSuspendedAt })).allowed) {
+      result.push({ ...row, consentId: accountConsentId ?? serverConsentId, declineId: accountDeclineId ?? serverDeclineId });
+      continue;
+    }
+    // Kill switch off for this App or globally: the account consent does not
+    // exist, and the App gets no prompt (it could not be answered). Only a
+    // consent or decline given on this Server before the switch keeps the App
+    // here, as before; a decline for every Server still stops it.
+    if (serverConsentId === null && serverDeclineId === null) continue;
+    result.push({ ...row, consentId: serverConsentId, declineId: accountDeclineId ?? serverDeclineId });
+  }
+  return result;
 }
 
 // The human must have consented to this App (Login with Raft or the preview
 // prompt) on this Server, or once for every Server when the App is in
-// account mode (RFC 079 D17) and the kill switch oauth_account_login is on
-// for them, not since revoked, and not declined previews from it. Token expiry does not matter: human tokens live an hour. Viewing a
+// account mode (RFC 079 D17) and account-mode login is open for it (neither
+// globally off nor per-App suspended), not since revoked, and not declined previews from it. Token expiry does not matter: human tokens live an hour. Viewing a
 // message never creates consent or sends identity to an unconnected App.
 export const previewable = (row: RegisteredApp) => row.consentId !== null && row.declineId === null;
 // A decline hides the prompt as well as the preview.

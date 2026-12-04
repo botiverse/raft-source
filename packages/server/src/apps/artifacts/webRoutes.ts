@@ -354,8 +354,13 @@ export function createArtifactWebApi() {
       if (result.kind === "channel_announcement") {
         // A shared channel the reader's server has no copy of: nobody there can change it, so no step (#460).
         if (result.channel === null) return fail(403, { code: "CHANNEL_ANNOUNCEMENT_PUSH_FORBIDDEN", error: channelAnnouncementElsewhereChangeForbiddenText().message, details: { title: result.title } });
-        const text = channelAnnouncementChangeForbiddenText(result.channel);
-        return fail(403, { code: "CHANNEL_ANNOUNCEMENT_PUSH_FORBIDDEN", error: text.message, suggestedNextAction: text.nextAction, details: { channel: result.channel, title: result.title } });
+        const text = channelAnnouncementChangeForbiddenText(result.channel, result.reason);
+        return fail(403, {
+          code: "CHANNEL_ANNOUNCEMENT_PUSH_FORBIDDEN",
+          error: text.message,
+          ...(text.nextAction ? { suggestedNextAction: text.nextAction } : {}),
+          details: { channel: result.channel, title: result.title, ...(result.reason ? { reason: result.reason } : {}) },
+        });
       }
       if (result.kind !== "done") return webManageRefusal(result);
       return json((await viewerDataOf(reader, result.item, undefined)).body);

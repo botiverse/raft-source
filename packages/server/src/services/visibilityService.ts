@@ -30,8 +30,8 @@
 // visible (canUserAccessChannel has always answered true for it); whether a
 // surface lists archived conversations is that surface's product choice and
 // stays at the call site. Deleted conversations are never visible.
-import { and, eq, inArray, isNull, ne, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
-import { isAdminOrOwner, isGuestRole, type ServerId, type ServerRole } from "@botiverse/raft-shared";
+import { and, eq, inArray, isNotNull, isNull, ne, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { canGuestReadChannel, isAdminOrOwner, isGuestRole, type ServerId, type ServerRole } from "@botiverse/raft-shared";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { agents, channelAgents, channelHumans, channels, jointChannels, jointChannelServers, serverMembers, servers } from "../db/schema";
 import {
@@ -39,6 +39,8 @@ import {
   filterAgentsWithChannelAccess,
   filterUserAccessibleChannelIds,
   filterUsersWithChannelAccess,
+  isAllSystemChannel,
+  isEnabledAllChannel,
   isLiveAgentOfServer,
 } from "./channelService";
 import { resolveActorContext } from "../lib/actorPermissions";
@@ -454,7 +456,7 @@ export async function canViewHomedObjects(
     : [];
   if (authorAgentIds.length > 0) {
     const authorAgents = await executor
-      .select({ id: agents.id, creatorType: agents.creatorType, creatorId: agents.creatorId, assistantOwnerUserId: agents.assistantOwnerUserId })
+      .select({ id: agents.id, assistantOwnerUserId: agents.assistantOwnerUserId })
       .from(agents)
       .where(and(sql`${agents.id} = ANY(${uuidArray(authorAgentIds)})`, eq(agents.serverId, actor.serverId)));
     for (const agent of authorAgents) {
@@ -562,19 +564,19 @@ async function manageAnswers(
   return stands.map((allowed, index) => unlessModerating(allowed && manages, index));
 }
 
-/** The human who manages an agent: the owner of a personal assistant, otherwise its human creator. */
-function agentManager(agent: { creatorType: string | null; creatorId: string | null; assistantOwnerUserId: string | null }): string | null {
-  return agent.assistantOwnerUserId ?? (agent.creatorType === "user" ? agent.creatorId : null);
+/** The human who manages an agent: the owner of a personal assistant; an ordinary agent has none. */
+function agentManager(agent: { assistantOwnerUserId: string | null }): string | null {
+  return agent.assistantOwnerUserId;
 }
 
 /**
  * The human who manages a live agent of `serverId` (agentManager), by user
- * id; null when it has none (an agent made by an agent) or is no live agent
- * of that server. One query.
+ * id; null when it has none (any agent that is not a personal assistant) or
+ * is no live agent of that server. One query.
  */
 export async function agentManagerOf(agentId: string, serverId: ServerId, opts?: { executor?: DatabaseExecutor }): Promise<string | null> {
   const [agent] = await (opts?.executor ?? getDb())
-    .select({ creatorType: agents.creatorType, creatorId: agents.creatorId, assistantOwnerUserId: agents.assistantOwnerUserId })
+    .select({ assistantOwnerUserId: agents.assistantOwnerUserId })
     .from(agents)
     .where(and(eq(agents.id, agentId), eq(agents.serverId, serverId), isNull(agents.deletedAt)))
     .limit(1);
@@ -583,9 +585,8 @@ export async function agentManagerOf(agentId: string, serverId: ServerId, opts?:
 
 /**
  * agentManagerOf turned the other way: the live agents of `serverId` whose
- * manager (agentManager) is `userId`, by id: their personal assistant, and
- * the agents they made that are no one's assistant. One query
- * (idx_agents_server_assistant_owner, idx_agents_creator).
+ * manager (agentManager) is `userId`, by id (their personal assistant). One
+ * query (idx_agents_server_assistant_owner).
  */
 export async function agentsManagedBy(userId: string, serverId: ServerId, opts?: { executor?: DatabaseExecutor }): Promise<string[]> {
   const rows = await (opts?.executor ?? getDb())
@@ -594,25 +595,86 @@ export async function agentsManagedBy(userId: string, serverId: ServerId, opts?:
     .where(and(
       eq(agents.serverId, serverId),
       isNull(agents.deletedAt),
-      or(
-        eq(agents.assistantOwnerUserId, userId),
-        and(isNull(agents.assistantOwnerUserId), eq(agents.creatorType, "user"), eq(agents.creatorId, userId)),
-      ),
+      eq(agents.assistantOwnerUserId, userId),
     ));
   return rows.map((row) => row.id);
 }
 
 /**
- * The live agents of `serverId` that `userId` created (agents.creator), by id:
- * the person Raft records as having made them, one each (an agent made by an
- * agent has none). One query (idx_agents_creator).
+ * Live personal assistants and their human owners (optionally scoped to one server),
+ * for backfilling subscriptions on existing assistant-authored Artifacts (#386).
  */
-export async function agentsCreatedBy(userId: string, serverId: ServerId, opts?: { executor?: DatabaseExecutor }): Promise<string[]> {
+export async function liveAssistantOwners(
+  opts?: { serverId?: ServerId; executor?: DatabaseExecutor },
+): Promise<Array<{ agentId: string; serverId: ServerId; ownerUserId: string }>> {
   const rows = await (opts?.executor ?? getDb())
-    .select({ id: agents.id })
+    .select({
+      agentId: agents.id,
+      serverId: agents.serverId,
+      ownerUserId: agents.assistantOwnerUserId,
+    })
     .from(agents)
-    .where(and(eq(agents.serverId, serverId), isNull(agents.deletedAt), eq(agents.creatorType, "user"), eq(agents.creatorId, userId)));
-  return rows.map((row) => row.id);
+    .where(and(
+      isNull(agents.deletedAt),
+      isNotNull(agents.assistantOwnerUserId),
+      opts?.serverId ? eq(agents.serverId, opts.serverId) : undefined,
+    ));
+  return rows
+    .filter((row): row is { agentId: string; serverId: string; ownerUserId: string } => row.ownerUserId !== null)
+    .map((row) => ({ agentId: row.agentId, serverId: row.serverId as ServerId, ownerUserId: row.ownerUserId }));
+}
+
+/**
+ * Whether moving `object` from its current `home` to `{ kind: "server", serverId: object.serverId }`
+ * keeps the exact same human viewers (filterUserAccessibleChannelIds' rule,
+ * jointHomeRecords, and canGuestReadChannel): every non-guest member of
+ * `object.serverId` already sees `home`, no other server's people see it
+ * (not a joint), and no guest of `object.serverId` can read `home`.
+ */
+export async function homeMatchesServerAudience(
+  object: HomedObject,
+  opts?: { executor?: DatabaseExecutor },
+): Promise<boolean> {
+  if (object.home.kind !== "conversation") return false;
+  const executor = opts?.executor ?? getDb();
+  const [row] = await executor
+    .select({
+      id: channels.id,
+      serverId: channels.serverId,
+      name: channels.name,
+      type: channels.type,
+      archivedAt: channels.archivedAt,
+      deletedAt: channels.deletedAt,
+    })
+    .from(channels)
+    .where(eq(channels.id, object.home.channelId))
+    .limit(1);
+  if (!row || row.deletedAt !== null || row.serverId !== object.serverId) return false;
+  if (row.type !== "channel" || (isAllSystemChannel(row) && !isEnabledAllChannel(row))) return false;
+  const jointRecords = await jointHomeRecords([object.serverId], { localChannelIds: [row.id], executor });
+  if (jointRecords.length > 0) return false;
+  const [guestMember] = await executor
+    .select({ userId: serverMembers.userId })
+    .from(serverMembers)
+    .innerJoin(channelHumans, and(eq(channelHumans.channelId, row.id), eq(channelHumans.userId, serverMembers.userId)))
+    .where(and(
+      eq(serverMembers.serverId, object.serverId),
+      eq(serverMembers.role, "guest"),
+      eq(serverMembers.guestChannelId, row.id),
+    ))
+    .limit(1);
+  if (guestMember && canGuestReadChannel({
+    serverRole: "guest",
+    channelId: row.id,
+    channelType: "channel",
+    guestChannelId: row.id,
+    isChannelMember: true,
+    archived: row.archivedAt !== null,
+    deleted: false,
+  })) {
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -762,7 +824,7 @@ async function viewersInServer(
   let manager: string | null = null;
   const authorAgent = agentIdOf(object.author);
   if (authorAgent !== null) {
-    const [author] = await db.select({ creatorType: agents.creatorType, creatorId: agents.creatorId, assistantOwnerUserId: agents.assistantOwnerUserId })
+    const [author] = await db.select({ assistantOwnerUserId: agents.assistantOwnerUserId })
       .from(agents).where(and(eq(agents.id, authorAgent), eq(agents.serverId, serverId))).limit(1);
     manager = author ? agentManager(author) : null;
   }

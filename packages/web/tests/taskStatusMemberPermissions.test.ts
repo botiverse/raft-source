@@ -64,25 +64,25 @@ test("a member can edit status on an unclaimed task", () => {
 test("a non-assignee gets every status, not a menu of one", () => {
   // Previously a non-assignee outside `in_review` got `[current]` -- a dropdown
   // whose only entry was the status the task already had.
-  const options = getTaskStatusOptions(taskWith({ status: "in_progress" }), OTHER, false, false).map((o) => o.id);
-  assert.deepEqual(options, ["todo", "in_progress", "in_review", "done", "closed"]);
+  const options = getTaskStatusOptions(taskWith({ status: "in_progress" }), OTHER, false).map((o) => o.id);
+  assert.deepEqual(options, ["backlog", "todo", "in_progress", "done", "closed"]);
 });
 
 test("there are no transition limits: todo can go straight to done (stdrc 2026-10-31)", () => {
-  const options = getTaskStatusOptions(taskWith({ status: "todo" }), OTHER, false, false).map((o) => o.id);
-  assert.deepEqual(options, ["todo", "in_progress", "in_review", "done", "closed"]);
+  const options = getTaskStatusOptions(taskWith({ status: "todo" }), OTHER, false).map((o) => o.id);
+  assert.deepEqual(options, ["backlog", "todo", "in_progress", "done", "closed"]);
 });
 
 test("assignee and non-assignee now see identical menus", () => {
   for (const status of ["todo", "in_progress", "in_review", "done", "closed"] as const) {
-    const mine = getTaskStatusOptions(taskWith({ status }), ASSIGNEE, false, false).map((o) => o.id);
-    const theirs = getTaskStatusOptions(taskWith({ status }), OTHER, false, false).map((o) => o.id);
+    const mine = getTaskStatusOptions(taskWith({ status }), ASSIGNEE, false).map((o) => o.id);
+    const theirs = getTaskStatusOptions(taskWith({ status }), OTHER, false).map((o) => o.id);
     assert.deepEqual(theirs, mine, `menus diverge at status=${status}`);
   }
 });
 
 test("the in_review carve-out is gone: a reviewer can send work back, not only approve", () => {
-  const options = getTaskStatusOptions(taskWith({ status: "in_review" }), OTHER, false, false).map((o) => o.id);
+  const options = getTaskStatusOptions(taskWith({ status: "in_review" }), OTHER, false).map((o) => o.id);
   // The old rule granted a non-assignee exactly [in_review, done] here.
   assert.equal(options.includes("in_progress"), true, "sending it back must be offered too");
   assert.equal(options.includes("closed"), true);
@@ -92,14 +92,14 @@ test("closed work can be reopened by someone other than the original assignee", 
   const closed = taskWith({ status: "closed" });
   assert.equal(canEditTaskStatus(closed, OTHER, false), true);
   assert.deepEqual(
-    getTaskStatusOptions(closed, OTHER, false, false).map((o) => o.id),
-    ["todo", "in_progress", "in_review", "done", "closed"],
+    getTaskStatusOptions(closed, OTHER, false).map((o) => o.id),
+    ["backlog", "todo", "in_progress", "done", "closed"],
   );
 });
 
-test("backlog is offered on task v2 only, and a task already in it keeps it as its current option", () => {
-  const options = (status: Task["status"], taskV2: boolean) => getTaskStatusOptions(taskWith({ status }), OTHER, false, taskV2).map((option) => option.id);
-  assert.equal(options("todo", false).includes("backlog"), false);
-  assert.equal(options("todo", true).includes("backlog"), true);
-  assert.equal(options("backlog", false).includes("backlog"), true);
+test("backlog is offered on every task v2 task, and a legacy task already in it keeps it as its current option", () => {
+  const options = (fields: Partial<Task>) => getTaskStatusOptions(taskWith(fields), OTHER, false).map((option) => option.id);
+  assert.equal(options({ status: "todo" }).includes("backlog"), true);
+  assert.equal(options({ status: "todo", isLegacy: true }).includes("backlog"), false);
+  assert.equal(options({ status: "backlog", isLegacy: true }).includes("backlog"), true);
 });

@@ -20,6 +20,9 @@ import {
   type NotificationReceiver,
 } from "./envelope";
 import type { BuiltNotification } from "./types";
+import { fcmAlertMessage } from "./transports/fcm";
+import { mobileSocketPayload } from "./transports/mobileSocket";
+import { webPushPayload } from "./transports/webPush";
 
 const SERVER = { id: "srv-1", name: "Acme", slug: "acme" };
 const CREATED_AT = new Date("2026-01-15T12:00:00.000Z");
@@ -369,6 +372,102 @@ describe("task conversation", () => {
 // Server label: only for receivers in 2+ servers
 // ---------------------------------------------------------------------------
 
+describe("Agent Lounge (#624): its agent's name, never the `_lounge-…` slug", () => {
+  const SLUG = "_lounge-tenny-341a";
+  const LOUNGE: NotificationConversation = { surface: "channel", channelId: "lg-1", channelName: SLUG, loungeAgentName: "Tenny" };
+  const PARENT_LOUNGE = { id: "lg-1", type: "private" as const, name: SLUG, loungeAgentName: "Tenny" };
+  const MULTI = { ...THREAD_RECEIVER, multiServer: true };
+  const noSlug = (built: BuiltNotification) => assert.equal(JSON.stringify(built).includes(SLUG), false, "the slug is never sent");
+
+  test("a lounge message: `Tenny’s Lounge` with its key; the legacy channelName is the label", () => {
+    const built = buildNotification(messageContext({ conversation: LOUNGE }), { ...CHANNEL_RECEIVER, multiServer: true }, FULL);
+    assertWellFormed(built);
+    noSlug(built);
+    assert.equal(built.envelope.title, "Tenny’s Lounge");
+    assert.equal(built.push.title, "Tenny’s Lounge");
+    assert.equal(built.push.subtitle, "Acme");
+    assert.equal(built.envelope.body, "Alice: hello there");
+    assert.equal(built.push.channelName, "Tenny’s Lounge");
+    assert.deepEqual(built.push.localization, { titleKey: "push.title.lounge", titleArgs: ["Tenny"] });
+    assert.equal(webPushPayload(built, "https://raft.test").title, "Tenny’s Lounge · Acme");
+    assert.equal(mobileSocketPayload(built, "https://raft.test").title, "Tenny’s Lounge · Acme");
+  });
+
+  test("a thread in a lounge: `Thread in Tenny’s Lounge`", () => {
+    const built = buildNotification(
+      messageContext({ conversation: { surface: "thread", threadChannelId: "thr-1", parent: PARENT_LOUNGE, parentMessageId: "pm-1" } }),
+      THREAD_RECEIVER,
+      FULL,
+    );
+    assertWellFormed(built);
+    noSlug(built);
+    assert.equal(built.push.title, "Thread in Tenny’s Lounge");
+    assert.deepEqual(built.push.localization, { titleKey: "push.title.thread_in_lounge", titleArgs: ["Tenny"] });
+    assert.equal(built.push.channelName, "Tenny’s Lounge");
+  });
+
+  test("a task in a lounge: the lounge is the parent label (subtitle), `Task in Tenny’s Lounge` without the task", () => {
+    const task = (known: boolean): NotificationConversation => ({
+      surface: "task", conversationChannelId: "tc-1", parent: PARENT_LOUNGE, taskId: "task-1", task: known ? { number: 7, title: "Ship it" } : null, anchorMessageId: null,
+    });
+    const many = buildNotification(messageContext({ conversation: task(true) }), MULTI, FULL);
+    assertWellFormed(many);
+    noSlug(many);
+    assert.equal(many.push.title, "#7 Ship it");
+    assert.equal(many.push.subtitle, "Tenny’s Lounge · Acme");
+    assert.deepEqual(many.push.localization, { subtitleKey: "push.subtitle.lounge_server", subtitleArgs: ["Tenny", "Acme"] });
+    const one = buildNotification(messageContext({ conversation: task(true) }), { ...THREAD_RECEIVER, multiServer: false }, FULL);
+    assertWellFormed(one);
+    assert.equal(one.push.subtitle, "Tenny’s Lounge");
+    assert.deepEqual(one.push.localization, { subtitleKey: "push.subtitle.lounge", subtitleArgs: ["Tenny"] });
+    const unknown = buildNotification(messageContext({ conversation: task(false) }), THREAD_RECEIVER, FULL);
+    assertWellFormed(unknown);
+    noSlug(unknown);
+    assert.equal(unknown.push.title, "Task in Tenny’s Lounge");
+    assert.deepEqual(unknown.push.localization, { titleKey: "push.title.task_in_lounge", titleArgs: ["Tenny"] });
+    // sender_only: the lounge label stands in for the task title.
+    const redacted = buildNotification(messageContext({ conversation: task(true) }), MULTI, { previewMode: "sender_only", sound: true });
+    assertWellFormed(redacted);
+    assert.equal(redacted.push.title, "Tenny’s Lounge");
+    assert.equal(redacted.push.title.includes("Ship it"), false);
+    assert.deepEqual(redacted.push.localization, { titleKey: "push.title.lounge", titleArgs: ["Tenny"], bodyKey: "push.preview.sender_only.message", bodyArgs: ["Alice"] });
+  });
+
+  test("a task notice in a lounge task: the lounge is the parent label", () => {
+    const built = buildNotification(
+      messageContext({
+        conversation: { surface: "task", conversationChannelId: "tc-1", parent: PARENT_LOUNGE, taskId: "task-1", task: { number: 12, title: "Fix login" }, anchorMessageId: null },
+        sender: SYSTEM_SENDER,
+        content: "Ferris moved #12 to **In Review**",
+        notice: { type: "task_status", task: TASK },
+      }),
+      { category: "task_status", personal: true, multiServer: true },
+      FULL,
+    );
+    assertWellFormed(built);
+    noSlug(built);
+    assert.equal(built.push.title, "#12 Fix login");
+    assert.equal(built.push.subtitle, "Tenny’s Lounge · Acme");
+    assert.deepEqual(built.push.localization, { subtitleKey: "push.subtitle.lounge_server", subtitleArgs: ["Tenny", "Acme"] });
+  });
+
+  test("hidden drops the lounge name like any channel name", () => {
+    for (const conversation of [LOUNGE, { surface: "thread", threadChannelId: "thr-1", parent: PARENT_LOUNGE, parentMessageId: "pm-1" } as NotificationConversation]) {
+      const built = buildNotification(messageContext({ conversation }), MULTI, { previewMode: "hidden", sound: true });
+      assertWellFormed(built);
+      const json = JSON.stringify(built);
+      for (const word of [SLUG, "Tenny", "Lounge"]) assert.equal(json.includes(word), false, `${word} is not in the hidden payload`);
+      assert.equal(built.push.title, "Raft");
+      assert.equal(built.push.channelName, null);
+    }
+  });
+
+  test("a lounge whose agent name is unknown keeps today's label", () => {
+    const built = buildNotification(messageContext({ conversation: { ...LOUNGE, loungeAgentName: null } as NotificationConversation }), CHANNEL_RECEIVER, FULL);
+    assert.equal(built.push.title, `#${SLUG}`);
+  });
+});
+
 describe("server label by the receiver's server count", () => {
   const single = (receiver: NotificationReceiver): NotificationReceiver => ({ ...receiver, multiServer: false });
   const multi = (receiver: NotificationReceiver): NotificationReceiver => ({ ...receiver, multiServer: true });
@@ -615,6 +714,50 @@ describe("notice events without a message", () => {
     assert.equal(built.mobile.channelId, null);
     assert.deepEqual(built.envelope.agent, agent);
     assert.equal(built.envelope.title, "Confirm moving Ferris to the cloud");
+  });
+
+  test("system_notice with an App route: desktop and Web Push open the App's detail, mobile and older clients Activity", () => {
+    const route = { type: "app" as const, serverId: "srv-1", appId: "app-1" };
+    const titleArgs = ["Stamp", "Acme"];
+    const built = buildNotification(noticeContext("app_permission_update:inst-1:abc", {
+      title: formatNotificationCopy("push.title.app_permission_update", titleArgs),
+      titleKey: "push.title.app_permission_update",
+      titleArgs,
+      body: formatNotificationCopy("push.body.app_permission_update.data"),
+      bodyKey: "push.body.app_permission_update.data",
+      bodyArgs: [],
+      kind: "mention",
+      event: "system_notice",
+      route,
+    }), { category: "system_notice", personal: true }, FULL);
+    const wire = JSON.parse(JSON.stringify(built.envelope)) as unknown;
+    assert.ok(parseDesktopNotificationV1(wire), "an older desktop still accepts it");
+    assert.equal(built.envelope.title, "Stamp has an update to approve on Acme");
+    assert.equal(built.envelope.body, "It asks for more access to data on this Server. Approve the update or uninstall the App.");
+    assert.deepEqual(built.envelope.localization, {
+      titleKey: "push.title.app_permission_update", titleArgs,
+      bodyKey: "push.body.app_permission_update.data", bodyArgs: [],
+    });
+    // Desktop (url) and the exact target: the App's detail on the Apps page.
+    assert.equal(built.envelope.url, "/s/acme/apps?installed_app=app-1");
+    assert.deepEqual(built.envelope.target, route);
+    assert.deepEqual(parseNotificationEnvelopeFields(wire).target, route);
+    // The legacy route has no App shape: an account notice's empty-channel route.
+    assert.deepEqual(built.envelope.route, { type: "channel", serverId: "srv-1", channelId: "", messageId: null });
+    // Mobile does not know `app` yet: route null, Activity (contract §4.1).
+    assert.equal(built.route, null);
+    assert.equal(built.routeUrl, "/s/acme/activity");
+    const mobile = mobileSocketPayload(built, "https://raft.test");
+    assert.equal(mobile.route, null);
+    assert.equal(mobile.routeUrl, "/s/acme/activity");
+    assert.equal(mobile.url, "https://raft.test/s/acme/activity");
+    assert.equal(fcmAlertMessage(built, 1, { previewKeySet: 3 }).data.route, undefined);
+    assert.equal(fcmAlertMessage(built, 1, { previewKeySet: 3 }).data.routeUrl, "/s/acme/activity");
+    // Key set 4 keys: an app of set 3 gets the English text alone, an app of set 4 the keys.
+    assert.equal(fcmAlertMessage(built, 1, { previewKeySet: 3 }).data.titleKey, undefined);
+    assert.equal(fcmAlertMessage(built, 1, { previewKeySet: 4 }).data.titleKey, "push.title.app_permission_update");
+    // Web Push opens the envelope url.
+    assert.equal(webPushPayload(built, "https://raft.test").url, "https://raft.test/s/acme/apps?installed_app=app-1");
   });
 });
 

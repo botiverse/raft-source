@@ -482,7 +482,7 @@ test("formatMyTaskList: the same report-block title stays on one line (task #123
   assert.equal(taskLines.length, 1, `expected exactly 1 task line, got ${taskLines.length}`);
 });
 
-// Task v2 (server has task_v2_conversations_v0 on): a task is named by its
+// Task v2: a task is named by its
 // ref (`#channel:#7`) — it has its own conversation, or (pending) gets one on
 // its first write. No `conversation=` field; `source=` is the chat message it
 // came from. Tasks without either flag keep the exact pre-v2 bytes (pinned above).
@@ -599,6 +599,8 @@ test("formatTaskStatusUpdated: a task v2 task moved to in_review is steered to d
   assert.match(done, /^#general:#7 moved to done\.\n\nNot sent the result yet\? Answer the person who asked where they spoke/);
   assert.match(done, /raft task view "#general:#7"$/);
   assert.equal(formatTaskStatusUpdated(7, "in_progress", "#general:#7"), "#general:#7 moved to in_progress.");
+  const sendTo = formatTaskStatusUpdated(7, "done", "#general:#7", "done", { target: "#general:abcd1234", requester: "alice" });
+  assert.match(sendTo, /\nraft message send --target "#general:abcd1234" <<<'@alice <the result>'$/);
 });
 
 test("formatTaskList / formatMyTaskList: a pre-v2 task without its conversation on a task v2 server is named by ref", () => {

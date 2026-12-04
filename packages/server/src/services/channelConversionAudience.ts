@@ -94,10 +94,28 @@ function audienceCutoverFromJob(job: ChannelConversionJob): ChannelConversionAud
   };
 }
 
+/**
+ * The audience a conversion cut off, for evicting its sockets. After a gated
+ * online switch the job records no threads yet (threadIdsDeferred, until its
+ * first cleanup batch): they are read here, unlocked, after the commit
+ * (Tenny, #wg-rbac:#114 d7dab2be). A failed read still evicts the channel's
+ * own rooms; the threads' rooms are then left to the first cleanup batch's
+ * eviction, never skipped.
+ */
 export async function getChannelConversionAudienceCutover(jobId: string): Promise<ChannelConversionAudienceCutover | null> {
   const [job] = await getDb().select().from(channelConversionJobs).where(eq(channelConversionJobs.id, jobId));
-  if (!job || !parseConversionProgress(job.progress).audienceCutoverAt) return null;
-  return audienceCutoverFromJob(job);
+  if (!job) return null;
+  const progress = parseConversionProgress(job.progress);
+  if (!progress.audienceCutoverAt) return null;
+  const cutover = audienceCutoverFromJob(job);
+  if (!progress.audienceCutover?.threadIdsDeferred || !job.canonicalChannelId) return cutover;
+  try {
+    const threadIds = await conversionScopeThreadIds(getDb(), job, job.canonicalChannelId);
+    return { ...cutover, scopeChannelIds: [...new Set([...cutover.scopeChannelIds, ...threadIds])] };
+  } catch (error) {
+    console.warn("[ChannelConversion] reading the scope's threads for eviction failed; evicting the channel's rooms only", { jobId, error });
+    return cutover;
+  }
 }
 
 /** Remove lost principals from every request-facing room before the route
@@ -124,6 +142,15 @@ export function applyChannelConversionAudienceRealtimeCutover(
   }
 }
 
+/** The conversion scope's threads and task conversations (local and canonical faces), without the source and its canonical channel. */
+export async function conversionScopeThreadIds(
+  executor: DatabaseExecutor,
+  job: ChannelConversionJob,
+  canonicalChannelId: string,
+): Promise<string[]> {
+  return (await conversionScopeChannelIds(executor, job, canonicalChannelId)).filter((id) => id !== job.sourceChannelId && id !== canonicalChannelId);
+}
+
 async function conversionScopeChannelIds(
   tx: DatabaseExecutor,
   job: ChannelConversionJob,
@@ -145,7 +172,7 @@ function audienceChecksum(value: unknown): string {
 
 export async function audienceCutover(
   { tx, job, progress, span }: ConversionPhaseContext,
-  options: { applyMutations?: boolean; advanceJob?: boolean } = {},
+  options: { applyMutations?: boolean; advanceJob?: boolean; discoverResidue?: boolean; setJointType?: boolean; deferThreads?: boolean } = {},
 ): Promise<ConversionAudienceResult> {
   const applyMutations = options.applyMutations !== false;
   const canonicalChannelId = await requireCanonicalChannelId(tx, job);
@@ -186,15 +213,81 @@ export async function audienceCutover(
     .where(eq(channelAgents.channelId, job.sourceChannelId));
   const finalUserSet = new Set(finalUsers.map((row) => row.userId));
   const finalAgentSet = new Set(finalAgents.map((row) => row.agentId));
-  const threadIds = (await conversionScopeChannelIds(tx, job, canonicalChannelId)).filter((id) => id !== job.sourceChannelId && id !== canonicalChannelId);
+  // The gated online switch (deferThreads) records only the channel-level
+  // audience: its first cleanup batch reads the threads (O(threads), not in
+  // the switch's transaction).
+  const threadIds = options.deferThreads ? [] : await conversionScopeThreadIds(tx, job, canonicalChannelId);
   const scopeIds = [job.sourceChannelId, canonicalChannelId, ...threadIds];
+  // The 13-table residue discovery: here for the fenced path; the online
+  // switch leaves it to its first cleanup batch (discoverResidue: false).
+  const residuePrincipals = options.discoverResidue === false
+    ? { userIds: [], agentIds: [] }
+    : await discoverConversionResiduePrincipals(tx, job, scopeIds);
+  const serverMemberState = job.sourceChannelType === "channel"
+    ? await tx.select({ userId: serverMembers.userId }).from(serverMembers).where(eq(serverMembers.serverId, job.serverId))
+    : [];
+  const formerPublicUsers = job.sourceChannelType === "channel"
+    ? serverMemberState.map(row => row.userId) : [];
+  const formerPublicAgents = job.sourceChannelType === "channel"
+    ? (await tx.execute(sql`SELECT id::text AS id FROM agents WHERE server_id = ${job.serverId} AND deleted_at IS NULL`)).rows.map(row => String(row.id)) : [];
+  const lostUserIds = [...new Set([...formerPublicUsers, ...oldHumans.map((row) => row.userId), ...residuePrincipals.userIds])].filter((id) => !finalUserSet.has(id)).sort();
+  const lostAgentIds = [...new Set([...formerPublicAgents, ...oldAgents.map((row) => row.agentId), ...residuePrincipals.agentIds])].filter((id) => !finalAgentSet.has(id)).sort();
+  const result: ConversionAudienceResult = {
+    threadIds,
+    retainedUserIds: [...finalUserSet].sort(),
+    lostUserIds,
+    retainedAgentIds: [...finalAgentSet].sort(),
+    lostAgentIds,
+    sourceType: job.sourceChannelType,
+    ...(options.deferThreads ? { threadIdsDeferred: true } : {}),
+  };
+  const ledger = {
+    epoch: job.conversionEpoch,
+    sourceType: result.sourceType,
+    scopeCount: threadIds.length + 2,
+    retainedUserCount: result.retainedUserIds.length,
+    lostUserCount: result.lostUserIds.length,
+    retainedAgentCount: result.retainedAgentIds.length,
+    lostAgentCount: result.lostAgentIds.length,
+    checksum: audienceChecksum(result),
+  };
+  if (applyMutations && options.setJointType !== false) await tx.update(channels).set({
+    type: "joint",
+    guestVisible: false,
+  }).where(eq(channels.id, job.sourceChannelId));
+  if (options.advanceJob !== false) {
+    await advance(tx, job.id, "residual_cleanup", {
+      progress: {
+        ...progress,
+        audienceCutoverAt: currentDate().toISOString(),
+        audienceCutover: result,
+        audienceCutoverLedger: ledger,
+      },
+    });
+  }
+  span?.addEvent("server.channel_conversion.phase.finished", conversionTraceAttrs(job, { outcome: "ok", rowsCopied: result.retainedUserIds.length }));
+  return result;
+}
+
+/**
+ * Everyone (people and agents) who still has personal state in the
+ * conversion's scope: inbox facts, follows, inbox states, cursors, prefs,
+ * suppressions, mutes, the push outbox, activity rows and changes, agent read
+ * cursors, and (people) the scope pinned or ordered in their sidebar. The
+ * cleanup's discovery of whom to clean beyond the source's former audience.
+ */
+export async function discoverConversionResiduePrincipals(
+  tx: DatabaseExecutor,
+  job: Pick<ChannelConversionJob, "serverId">,
+  scopeIds: readonly string[],
+): Promise<{ userIds: string[]; agentIds: string[] }> {
   // One probe per scope id. A single IN/ANY list over the whole scope lets the
   // planner sum per-channel estimates (a busy channel's 720 ids came to ~945k
   // estimated vs 16k real inbox_notification_facts rows) and pick a full seq
   // scan of the table. LATERAL + OFFSET 0 keeps the per-id index lookup.
   const residueBranch = (columns: SQL, table: AnyPgTable, match: SQL) => sql`
     SELECT DISTINCT hit.id, hit.type
-      FROM unnest(${sql.param(scopeIds)}::uuid[]) AS scope(id)
+      FROM unnest(${sql.param([...scopeIds])}::uuid[]) AS scope(id)
      CROSS JOIN LATERAL (SELECT ${columns} FROM ${table} WHERE ${match} OFFSET 0) hit`;
   const residue = await tx.execute(sql.join([
     residueBranch(sql`receiver_id::text AS id, receiver_type::text AS type`, inboxNotificationFacts, sql`source_channel_id = scope.id`),
@@ -231,46 +324,7 @@ export async function audienceCutover(
     || (Array.isArray(member.pinnedChannelIds) && member.pinnedChannelIds.some((id) => scope.has(id)))
     || (Array.isArray(member.pinnedOrder) && member.pinnedOrder.some((id) => scope.has(id)))
   ).map((member) => member.userId);
-  const formerPublicUsers = job.sourceChannelType === "channel"
-    ? serverMemberState.map(row => row.userId) : [];
-  const formerPublicAgents = job.sourceChannelType === "channel"
-    ? (await tx.execute(sql`SELECT id::text AS id FROM agents WHERE server_id = ${job.serverId} AND deleted_at IS NULL`)).rows.map(row => String(row.id)) : [];
-  const lostUserIds = [...new Set([...formerPublicUsers, ...oldHumans.map((row) => row.userId), ...residueUsers, ...pinnedResidueUsers])].filter((id) => !finalUserSet.has(id)).sort();
-  const lostAgentIds = [...new Set([...formerPublicAgents, ...oldAgents.map((row) => row.agentId), ...residueAgents])].filter((id) => !finalAgentSet.has(id)).sort();
-  const result: ConversionAudienceResult = {
-    threadIds,
-    retainedUserIds: [...finalUserSet].sort(),
-    lostUserIds,
-    retainedAgentIds: [...finalAgentSet].sort(),
-    lostAgentIds,
-    sourceType: job.sourceChannelType,
-  };
-  const ledger = {
-    epoch: job.conversionEpoch,
-    sourceType: result.sourceType,
-    scopeCount: threadIds.length + 2,
-    retainedUserCount: result.retainedUserIds.length,
-    lostUserCount: result.lostUserIds.length,
-    retainedAgentCount: result.retainedAgentIds.length,
-    lostAgentCount: result.lostAgentIds.length,
-    checksum: audienceChecksum(result),
-  };
-  if (applyMutations) await tx.update(channels).set({
-    type: "joint",
-    guestVisible: false,
-  }).where(eq(channels.id, job.sourceChannelId));
-  if (options.advanceJob !== false) {
-    await advance(tx, job.id, "residual_cleanup", {
-      progress: {
-        ...progress,
-        audienceCutoverAt: currentDate().toISOString(),
-        audienceCutover: result,
-        audienceCutoverLedger: ledger,
-      },
-    });
-  }
-  span?.addEvent("server.channel_conversion.phase.finished", conversionTraceAttrs(job, { outcome: "ok", rowsCopied: result.retainedUserIds.length }));
-  return result;
+  return { userIds: [...new Set([...residueUsers, ...pinnedResidueUsers])].sort(), agentIds: [...new Set(residueAgents)].sort() };
 }
 
 function boundedCleanupRows(table: AnyPgTable, condition: SQL | undefined) {
@@ -279,7 +333,19 @@ function boundedCleanupRows(table: AnyPgTable, condition: SQL | undefined) {
 
 export async function residualCleanup(
   { tx, job, progress, span }: ConversionPhaseContext,
-  options: { advanceJob?: boolean; applyMutations?: boolean } = {},
+  options: {
+    advanceJob?: boolean;
+    applyMutations?: boolean;
+    /** Told this batch's outcome: whether a family filled its batch (another batch is needed) and how many rows it removed. */
+    report?: (batch: { hasMore: boolean; rows: number }) => void;
+    /**
+     * Server member rows (pins, sidebar order) another transaction holds are
+     * skipped, never waited on, and left for the next batch (hasMore). For a
+     * caller holding a joint's membership lock (J): a server removal takes
+     * its member row before J, so waiting for it here would close a cycle.
+     */
+    skipLockedMembers?: boolean;
+  } = {},
 ): Promise<ConversionCleanupLedger> {
   const applyMutations = options.applyMutations !== false;
   const canonicalChannelId = await requireCanonicalChannelId(tx, job);
@@ -303,6 +369,7 @@ export async function residualCleanup(
   let agentFollowRows = 0;
   let agentNotificationFactRows = 0;
   let agentReadCursorRows = 0;
+  let membersSkipped = false;
 
   if (applyMutations && lostUserIds.length > 0 && audienceCleanupMutationForTest !== "follow_resurrection") {
     // An explicit thread notification level goes with the follow (NULL: derived from it again).
@@ -315,33 +382,16 @@ export async function residualCleanup(
     followRows = updated.length;
   }
 
-  if (applyMutations && lostUserIds.length > 0 && audienceCleanupMutationForTest !== "pin_sidebar_residue") {
-    const members = await tx.select({ serverId: serverMembers.serverId, userId: serverMembers.userId, channelOrder: serverMembers.sidebarChannelOrder, pinnedRefs: serverMembers.pinnedRefs, pinnedChannelIds: serverMembers.pinnedChannelIds, pinnedOrder: serverMembers.pinnedOrder })
-      .from(serverMembers).where(and(eq(serverMembers.serverId, job.serverId), inArray(serverMembers.userId, lostUserIds)));
-    const scope = new Set(scopeIds);
-    for (const member of members) {
-      const refs = Array.isArray(member.pinnedRefs) ? member.pinnedRefs.filter((ref) => !(ref.kind === "channel" && scope.has(ref.id))) : member.pinnedRefs;
-      const channelOrder = Array.isArray(member.channelOrder) ? member.channelOrder.filter((id) => !scope.has(id)) : member.channelOrder;
-      const pinnedChannelIds = Array.isArray(member.pinnedChannelIds) ? member.pinnedChannelIds.filter((id) => !scope.has(id)) : member.pinnedChannelIds;
-      const pinnedOrder = Array.isArray(member.pinnedOrder) ? member.pinnedOrder.filter((id) => !scope.has(id)) : member.pinnedOrder;
-      if (JSON.stringify(refs) !== JSON.stringify(member.pinnedRefs) || JSON.stringify(channelOrder) !== JSON.stringify(member.channelOrder) || JSON.stringify(pinnedChannelIds) !== JSON.stringify(member.pinnedChannelIds) || JSON.stringify(pinnedOrder) !== JSON.stringify(member.pinnedOrder)) {
-        await tx.update(serverMembers).set({ pinnedRefs: refs, sidebarChannelOrder: channelOrder, pinnedChannelIds, pinnedOrder, pinnedVersion: sql`${serverMembers.pinnedVersion} + 1` }).where(and(eq(serverMembers.serverId, member.serverId), eq(serverMembers.userId, member.userId)));
-        pinRows += 1;
-        if (pinRows === CHANNEL_CONVERSION_BATCH_SIZE) break;
-      }
-    }
+  // What can still show the channel goes first (follows above, the push
+  // outbox, inbox facts and states, activity); pins, cursors and prefs after:
+  // a cleanup that runs in batches after the switch (online_switched) ends
+  // what a cut off person could still be shown soonest.
+  if (applyMutations && lostUserIds.length > 0 && audienceCleanupMutationForTest !== "pending_push_socket_leak") {
+    const push = await tx.update(notificationOutbox).set({ status: "revoked", processedAt: now, updatedAt: now, lastError: "channel_conversion_audience_cutover" }).where(boundedCleanupRows(notificationOutbox, and(eq(notificationOutbox.receiverType, "user"), inArray(notificationOutbox.receiverId, lostUserIds), inArray(notificationOutbox.sourceChannelId, scopeIds), inArray(notificationOutbox.status, ["pending", "processing"])))).returning({ id: notificationOutbox.id });
+    pushRows = push.length;
   }
 
   if (applyMutations && lostUserIds.length > 0 && audienceCleanupMutationForTest !== "unread_inbox_activity_residue") {
-    const userScopes = and(inArray(userChannelInboxStates.userId, lostUserIds), inArray(userChannelInboxStates.channelId, scopeIds));
-    inboxRows += (await tx.delete(userChannelInboxStates).where(boundedCleanupRows(userChannelInboxStates, userScopes)).returning({ userId: userChannelInboxStates.userId })).length;
-    if (audienceCleanupMutationForTest !== "rejoin_restores_old_state") {
-      readCursorRows = (await tx.delete(userChannelReadCursors).where(boundedCleanupRows(userChannelReadCursors, and(inArray(userChannelReadCursors.userId, lostUserIds), inArray(userChannelReadCursors.channelId, scopeIds)))).returning({ userId: userChannelReadCursors.userId })).length;
-    }
-    displayPrefRows = (await tx.delete(userChannelDisplayPrefs).where(boundedCleanupRows(userChannelDisplayPrefs, and(inArray(userChannelDisplayPrefs.userId, lostUserIds), inArray(userChannelDisplayPrefs.channelId, scopeIds)))).returning({ userId: userChannelDisplayPrefs.userId })).length;
-    // The channel notification level is per-user channel state too; counted
-    // with the display prefs (same ledger counter, same batching).
-    displayPrefRows += (await tx.delete(userChannelNotificationPrefs).where(boundedCleanupRows(userChannelNotificationPrefs, and(inArray(userChannelNotificationPrefs.userId, lostUserIds), inArray(userChannelNotificationPrefs.channelId, scopeIds)))).returning({ userId: userChannelNotificationPrefs.userId })).length;
     notificationFactRows = (await tx.delete(inboxNotificationFacts).where(boundedCleanupRows(inboxNotificationFacts, and(eq(inboxNotificationFacts.receiverType, "user"), inArray(inboxNotificationFacts.receiverId, lostUserIds), inArray(inboxNotificationFacts.sourceChannelId, scopeIds)))).returning({ id: inboxNotificationFacts.id })).length;
     // A suppression can be keyed by a canonical target while retaining the
     // converted source in `source_channel_id` (or vice versa for a projected
@@ -355,6 +405,8 @@ export async function residualCleanup(
       limit: CHANNEL_CONVERSION_BATCH_SIZE,
     });
     muteRows = (await tx.delete(inboxTargetMuteStates).where(boundedCleanupRows(inboxTargetMuteStates, and(eq(inboxTargetMuteStates.receiverType, "user"), inArray(inboxTargetMuteStates.receiverId, lostUserIds), inArray(inboxTargetMuteStates.sourceChannelId, scopeIds)))).returning({ receiverId: inboxTargetMuteStates.receiverId })).length;
+    const userScopes = and(inArray(userChannelInboxStates.userId, lostUserIds), inArray(userChannelInboxStates.channelId, scopeIds));
+    inboxRows += (await tx.delete(userChannelInboxStates).where(boundedCleanupRows(userChannelInboxStates, userScopes)).returning({ userId: userChannelInboxStates.userId })).length;
     // Activity rows are derived windows, not authority. Remove only rows whose
     // row id is in this conversion scope; preserve unrelated channels for a
     // retained principal. Any affected scope is rolled to a new epoch with a
@@ -405,9 +457,39 @@ export async function residualCleanup(
     }
   }
 
-  if (applyMutations && lostUserIds.length > 0 && audienceCleanupMutationForTest !== "pending_push_socket_leak") {
-    const push = await tx.update(notificationOutbox).set({ status: "revoked", processedAt: now, updatedAt: now, lastError: "channel_conversion_audience_cutover" }).where(boundedCleanupRows(notificationOutbox, and(eq(notificationOutbox.receiverType, "user"), inArray(notificationOutbox.receiverId, lostUserIds), inArray(notificationOutbox.sourceChannelId, scopeIds), inArray(notificationOutbox.status, ["pending", "processing"])))).returning({ id: notificationOutbox.id });
-    pushRows = push.length;
+  if (applyMutations && lostUserIds.length > 0 && audienceCleanupMutationForTest !== "pin_sidebar_residue") {
+    const memberQuery = tx.select({ serverId: serverMembers.serverId, userId: serverMembers.userId, channelOrder: serverMembers.sidebarChannelOrder, pinnedRefs: serverMembers.pinnedRefs, pinnedChannelIds: serverMembers.pinnedChannelIds, pinnedOrder: serverMembers.pinnedOrder })
+      .from(serverMembers).where(and(eq(serverMembers.serverId, job.serverId), inArray(serverMembers.userId, lostUserIds)));
+    const members = options.skipLockedMembers
+      ? await memberQuery.orderBy(serverMembers.userId).for("no key update", { skipLocked: true })
+      : await memberQuery;
+    if (options.skipLockedMembers) {
+      const [present] = await tx.select({ count: sql<number>`count(*)::int` }).from(serverMembers)
+        .where(and(eq(serverMembers.serverId, job.serverId), inArray(serverMembers.userId, lostUserIds)));
+      membersSkipped = Number(present?.count ?? 0) > members.length;
+    }
+    const scope = new Set(scopeIds);
+    for (const member of members) {
+      const refs = Array.isArray(member.pinnedRefs) ? member.pinnedRefs.filter((ref) => !(ref.kind === "channel" && scope.has(ref.id))) : member.pinnedRefs;
+      const channelOrder = Array.isArray(member.channelOrder) ? member.channelOrder.filter((id) => !scope.has(id)) : member.channelOrder;
+      const pinnedChannelIds = Array.isArray(member.pinnedChannelIds) ? member.pinnedChannelIds.filter((id) => !scope.has(id)) : member.pinnedChannelIds;
+      const pinnedOrder = Array.isArray(member.pinnedOrder) ? member.pinnedOrder.filter((id) => !scope.has(id)) : member.pinnedOrder;
+      if (JSON.stringify(refs) !== JSON.stringify(member.pinnedRefs) || JSON.stringify(channelOrder) !== JSON.stringify(member.channelOrder) || JSON.stringify(pinnedChannelIds) !== JSON.stringify(member.pinnedChannelIds) || JSON.stringify(pinnedOrder) !== JSON.stringify(member.pinnedOrder)) {
+        await tx.update(serverMembers).set({ pinnedRefs: refs, sidebarChannelOrder: channelOrder, pinnedChannelIds, pinnedOrder, pinnedVersion: sql`${serverMembers.pinnedVersion} + 1` }).where(and(eq(serverMembers.serverId, member.serverId), eq(serverMembers.userId, member.userId)));
+        pinRows += 1;
+        if (pinRows === CHANNEL_CONVERSION_BATCH_SIZE) break;
+      }
+    }
+  }
+
+  if (applyMutations && lostUserIds.length > 0 && audienceCleanupMutationForTest !== "unread_inbox_activity_residue") {
+    if (audienceCleanupMutationForTest !== "rejoin_restores_old_state") {
+      readCursorRows = (await tx.delete(userChannelReadCursors).where(boundedCleanupRows(userChannelReadCursors, and(inArray(userChannelReadCursors.userId, lostUserIds), inArray(userChannelReadCursors.channelId, scopeIds)))).returning({ userId: userChannelReadCursors.userId })).length;
+    }
+    displayPrefRows = (await tx.delete(userChannelDisplayPrefs).where(boundedCleanupRows(userChannelDisplayPrefs, and(inArray(userChannelDisplayPrefs.userId, lostUserIds), inArray(userChannelDisplayPrefs.channelId, scopeIds)))).returning({ userId: userChannelDisplayPrefs.userId })).length;
+    // The channel notification level is per-user channel state too; counted
+    // with the display prefs (same ledger counter, same batching).
+    displayPrefRows += (await tx.delete(userChannelNotificationPrefs).where(boundedCleanupRows(userChannelNotificationPrefs, and(inArray(userChannelNotificationPrefs.userId, lostUserIds), inArray(userChannelNotificationPrefs.channelId, scopeIds)))).returning({ userId: userChannelNotificationPrefs.userId })).length;
   }
 
   // Agents do not have personal sidebar/unread state, but their thread follow
@@ -474,6 +556,7 @@ export async function residualCleanup(
     suppressionRows, muteRows, activityRowRows, activityChangeRows, pushRows,
     agentFollowRows, agentNotificationFactRows, agentReadCursorRows];
   const batchNumber = Number(progress.cleanupBatchNumber ?? 0);
+  options.report?.({ hasMore: membersSkipped || batchCounts.some(count => count >= CHANNEL_CONVERSION_BATCH_SIZE), rows: batchCounts.reduce((a, b) => a + b, 0) });
   if (options.advanceJob !== false && batchCounts.some(count => count > 0)) {
     await recordConversionPhaseCommit(tx, {
       jobId: job.id, conversionEpoch: job.conversionEpoch, phase: job.phase,
@@ -565,42 +648,60 @@ export async function finalize(
     conversionEpoch: job.conversionEpoch,
   });
   await releaseChannelConversionFence(tx, job.id, "succeeded");
-  // An external invite connecting a server once this channel is joint
-  // (#wg-rbac:#16, P2a-3) moves to its connection step in this same commit:
-  // the worker connects the server from that row, also after a crash right
-  // here. The invite row is the last lock this transaction takes.
-  // Only the reservation this run converts for (its generation): never a
-  // later reservation of the same invite on a reused job.
-  // A self_connect operation's reservation (self_connecting, design v3 §10)
-  // moves the same way, and its actor's membership is resolved from what this
-  // transaction wrote (resolveSelfConnectCreation); an older release's
-  // finalize moves `connecting` ones only, which the worker then makes up for.
-  if (job.externalConnectGeneration) {
-    const moved = await tx.update(channelExternalInvites)
-      .set({ connectPhase: "connection", connectNextAttemptAt: null })
-      .where(and(
-        eq(channelExternalInvites.connectConversionJobId, job.id),
-        eq(channelExternalInvites.connectGeneration, job.externalConnectGeneration),
-        inArray(channelExternalInvites.status, ["connecting", "self_connecting"]),
-        eq(channelExternalInvites.connectPhase, "conversion"),
-      ))
-      .returning({ id: channelExternalInvites.id, status: channelExternalInvites.status });
-    await resolveJointCreationSources(tx, job.id, job.externalConnectGeneration, job.sourceChannelId);
-    for (const invite of moved) if (invite.status === "self_connecting") await resolveSelfConnectCreation(tx, invite.id);
-  }
+  // The invite row is the last lock this transaction takes.
+  await handOffExternalConnect(tx, job);
   span?.addEvent("server.channel_conversion.phase.finished", conversionTraceAttrs(job, { outcome: "ok" }));
 }
 
+/** What a hand-off did: the reservations it moved to their connection step, and the emailed joiners it refused (left during an online move). */
+export interface ExternalConnectHandOff {
+  moved: number;
+  refusedLeavers: number;
+}
+
 /**
- * The actor's own direct-connect invite whose operation this conversion is
- * (awaiting_joint_creation; externalInviteConnectService "Membership
- * sources"): resolved from the membership this transaction just wrote, under
- * its J lock and the invite row (locked by the move above). The actor a
- * member now: member_at_start at exactly that generation, so every server
- * the operation connects is a source of it. Not one (an owner/admin who was
- * not in the private channel): awaiting_first_join with their counter now,
- * so its first connection admits them as an ordinary first join.
+ * An external invite connecting a server once this channel is joint
+ * (#wg-rbac:#16, P2a-3) moves to its connection step in the commit that makes
+ * the source joint: the fenced conversion's finalize, or an online move's
+ * switch (finishOnlineMoveSwitch, its last step). The worker connects the
+ * server from that row, also after a crash right after the commit. Called
+ * last: the invite row is the last lock either transaction takes (as
+ * connectJointChannel takes J before it), and its writes name no users row
+ * (no new foreign key to check).
+ * Only the reservation this run converts for (its generation): never a later
+ * reservation of the same invite on a reused job. Matched on the source
+ * channel too, so the update finds its row through the channel's index (at
+ * most one invite of a channel is connecting) rather than scanning the table.
+ * A self_connect operation's reservation (self_connecting, design v3 §10)
+ * moves the same way, and its actor's membership is resolved from what this
+ * transaction wrote (resolveSelfConnectCreation); an older release's
+ * finalize moves `connecting` ones only, which the worker then makes up for.
+ * An emailed operation waiting for the joint (awaiting_joint_creation) is
+ * resolved the same way (resolveJointCreationSources), in either
+ * transaction.
+ * Nothing to do (no statement) when no connection rides this job.
  */
+export async function handOffExternalConnect(
+  tx: DatabaseExecutor,
+  job: Pick<ChannelConversionJob, "id" | "sourceChannelId" | "externalConnectGeneration">,
+): Promise<ExternalConnectHandOff> {
+  const generation = job.externalConnectGeneration;
+  if (!generation) return { moved: 0, refusedLeavers: 0 };
+  const moved = await tx.update(channelExternalInvites)
+    .set({ connectPhase: "connection", connectNextAttemptAt: null })
+    .where(and(
+      eq(channelExternalInvites.channelId, job.sourceChannelId),
+      eq(channelExternalInvites.connectConversionJobId, job.id),
+      eq(channelExternalInvites.connectGeneration, generation),
+      inArray(channelExternalInvites.status, ["connecting", "self_connecting"]),
+      eq(channelExternalInvites.connectPhase, "conversion"),
+    ))
+    .returning({ id: channelExternalInvites.id, status: channelExternalInvites.status });
+  const resolved = await resolveJointCreationSources(tx, job.id, generation, job.sourceChannelId);
+  for (const invite of moved) if (invite.status === "self_connecting") await resolveSelfConnectCreation(tx, invite.id);
+  return { moved: moved.length, refusedLeavers: resolved.refusedLeaver ? 1 : 0 };
+}
+
 /**
  * A self_connect operation on a private channel (design v3 §4), once the
  * conversion it reserved committed: the joint this conversion made (the source
@@ -608,13 +709,15 @@ export async function finalize(
  * it, which must be the stint the reservation bound: their joint membership's
  * joined_at is the channel_humans joined_at the reservation read (the mirror
  * carries it over, and nobody could be added back to the channel under the
- * conversion fence before the finalize; a later rejoin has a later joined_at).
+ * conversion fence before the finalize; a later rejoin has a later joined_at,
+ * so a leave and rejoin during an online move, which admits writers, never
+ * matches either).
  * Then member_at_start at that generation: each server the operation connects
  * is a source of exactly it. Anything else (they left, the joint is not this
  * conversion's, the stint differs) leaves it unresolved: the worker refuses
  * the connection (planInviteSources), never a first join. True when resolved.
- * Called under the invite row's lock (the finalize's move above, or
- * recoverSelfConnectFinalize).
+ * Called under the invite row's lock (handOffExternalConnect's move, in the
+ * finalize or an online move's switch, or recoverSelfConnectFinalize).
  */
 export async function resolveSelfConnectCreation(tx: DatabaseExecutor, inviteId: string): Promise<boolean> {
   const [resolved] = (await tx.execute<{ generation: number }>(sql`
@@ -633,27 +736,64 @@ export async function resolveSelfConnectCreation(tx: DatabaseExecutor, inviteId:
   return true;
 }
 
-async function resolveJointCreationSources(tx: DatabaseExecutor, jobId: string, generation: string, sourceChannelId: string): Promise<void> {
-  const [invite] = await tx.select({ id: channelExternalInvites.id, joinerUserId: channelExternalInvites.connectJoinerUserId })
+/**
+ * The operation waiting for the joint this conversion made
+ * (awaiting_joint_creation; externalInviteConnectService "Membership
+ * sources"): a host owner/admin's own direct connect, or an emailed invite
+ * whose joiner was in the private channel when its reservation started
+ * (emailedMemberAtReservation). Resolved from the membership this transaction
+ * just wrote, under its J lock and the invite row (locked by the move above).
+ * The joiner a member now: member_at_start at exactly that generation, so
+ * every server the operation connects is a source of it. Not one (an
+ * owner/admin who was not in the private channel): awaiting_first_join with
+ * their counter now, so its first connection admits them as an ordinary
+ * first join.
+ * An emailed joiner was in the private channel at the reservation
+ * (emailedMemberAtReservation), so no channel_humans row of theirs now means
+ * they left or were removed since: during an online move, which admits
+ * writers, by any leave; under a fence, by a removal from the host server
+ * (removeMember, not fenced). Decided on their own row (never on counts): gone,
+ * the operation records no_sources ("never re-adds a joiner who left"), so
+ * the worker refuses each of its servers while they are no member
+ * (planInviteSources: membership_changed, the refusal its connection records
+ * and emails) and never admits them as a first join; one added back another
+ * way gets the servers connected with no source of that membership. Anyone
+ * who joined meanwhile is a member through the mirror, never through this
+ * invite. Neither the switch nor the finalize is failed by it. One who left
+ * and was added back before it is in the channel: member_at_start of that
+ * membership. It only narrows: more refusals, never more admissions.
+ * Only the emailed flow: a host owner/admin's own direct connect may start
+ * outside the channel, so their absence says nothing about a leave.
+ */
+async function resolveJointCreationSources(
+  tx: DatabaseExecutor, jobId: string, generation: string, sourceChannelId: string,
+): Promise<{ refusedLeaver: boolean }> {
+  const [invite] = await tx.select({ id: channelExternalInvites.id, joinerUserId: channelExternalInvites.connectJoinerUserId, origin: channelExternalInvites.origin })
     .from(channelExternalInvites)
     .where(and(
+      eq(channelExternalInvites.channelId, sourceChannelId),
       eq(channelExternalInvites.connectConversionJobId, jobId),
       eq(channelExternalInvites.connectGeneration, generation),
       eq(channelExternalInvites.status, "connecting"),
       eq(channelExternalInvites.sourceState, "awaiting_joint_creation"),
     ));
-  if (!invite?.joinerUserId) return;
+  if (!invite?.joinerUserId) return { refusedLeaver: false };
   const [projection] = await tx.select({ jointChannelId: jointChannelServers.jointChannelId }).from(jointChannelServers)
     .where(eq(jointChannelServers.localChannelId, sourceChannelId));
-  if (!projection) return;
-  const membership = await tx.execute<{ generation: number | null; counter: number | null }>(sql`SELECT
+  if (!projection) return { refusedLeaver: false };
+  const membership = await tx.execute<{ generation: number | null; counter: number | null; inChannel: boolean }>(sql`SELECT
       (SELECT generation FROM joint_channel_members WHERE joint_channel_id = ${projection.jointChannelId}::uuid AND user_id = ${invite.joinerUserId}::uuid) AS generation,
       (SELECT last_generation FROM joint_membership_generations WHERE joint_channel_id = ${projection.jointChannelId}::uuid
-        AND principal_kind = 'user' AND principal_id = ${invite.joinerUserId}::uuid) AS counter`);
+        AND principal_kind = 'user' AND principal_id = ${invite.joinerUserId}::uuid) AS counter,
+      EXISTS (SELECT 1 FROM channel_humans WHERE channel_id = ${sourceChannelId}::uuid AND user_id = ${invite.joinerUserId}::uuid) AS "inChannel"`);
   const row = membership.rows[0];
   const memberGeneration = row?.generation == null ? null : Number(row.generation);
-  await tx.update(channelExternalInvites).set(memberGeneration === null
-    ? { sourceState: "awaiting_first_join", sourceStartGeneration: Number(row?.counter ?? 0), sourceGeneration: null }
-    : { sourceState: "member_at_start", sourceStartGeneration: null, sourceGeneration: memberGeneration })
-    .where(eq(channelExternalInvites.id, invite.id));
+  const leftSinceReservation = invite.origin === "external_invite" && row?.inChannel !== true;
+  const state = leftSinceReservation
+    ? { sourceState: "no_sources" as const, sourceStartGeneration: null, sourceGeneration: null }
+    : memberGeneration === null
+      ? { sourceState: "awaiting_first_join" as const, sourceStartGeneration: Number(row?.counter ?? 0), sourceGeneration: null }
+      : { sourceState: "member_at_start" as const, sourceStartGeneration: null, sourceGeneration: memberGeneration };
+  await tx.update(channelExternalInvites).set(state).where(eq(channelExternalInvites.id, invite.id));
+  return { refusedLeaver: leftSinceReservation };
 }

@@ -24,6 +24,7 @@
 import { getRedis, isRedisAvailable } from "../../redis";
 import { serializeErrorForLog } from "../../tracing/safeErrorLog";
 import type { AgentOwner } from "../computerAgents";
+import { recordAgentMoveAsked } from "../agentMoveAsked";
 
 /** How often one person may ask about one agent. */
 export const AGENT_OWNER_NOTICE_INTERVAL_MS = 24 * 60 * 60_000;
@@ -195,6 +196,8 @@ export async function notifyAgentOwners(input: {
       result.skipped.push({ agentId, reason: "not_delivered" });
       continue;
     }
+    // The move is now one the system asked for: the target preflight will not refuse it (agentMoveAsked.ts).
+    await recordAgentMoveAsked(agentId, nowMs);
     result.notified.push({ agentId, notifiedAt: new Date(nowMs).toISOString() });
   }
   return result;

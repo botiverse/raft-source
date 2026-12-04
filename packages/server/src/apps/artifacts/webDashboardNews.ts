@@ -97,45 +97,27 @@ export function followedNewsSql(reader: ArtifactWebReader, only?: readonly strin
 /**
  * What the reader is involved with, read or not, as a condition on the
  * statement's unaliased items (the All tab's `relevant` filter):
- * - made it: published any version of it (versions.publisher, published and
- *   not revoked: the page's "who updated", what the `recent` section calls its
- *   own), itself or through one of its agents (`agentIds`: the live agents of
- *   its server it created, platform/visibility agentsCreatedBy). Its creator
- *   is always v1's publisher (publish, save and import make them one), so a
- *   creator is a publisher; someone who published only v2 counts too;
  * - follows it: subscriptions, not stopped (what followedNewsSql starts from,
- *   idx_subscriptions_actor);
- * - mentioned on it: a live comment by someone else mentions it, read or not
- *   (what mentionedSql starts from, idx_comments_mentions).
+ *   idx_subscriptions_actor; auto-followed on v1 creation, chat link-posting,
+ *   and comment @-mentions, unless the reader explicitly unfollowed);
+ * - unread mention on it: a live comment by someone else after the reader's
+ *   read position mentions them (mentionedSql).
  * Every Artifact with news (dashboardNewsSql) is one of these: a mention is
- * the third, followed news the second.
+ * the second, followed news the first.
  *
  * It says nothing of visibility, and only narrows: the caller puts it beside
  * the reader's visibleArtifactsSql in the same statement, the one condition
  * every dashboard list uses, so each way in is shown only where the reader
- * can see it (one made or followed in a channel it left is not, nor one its
- * agent published where only the agent can see). Cost: all of it starts from
- * the reader's own rows (idx_versions_publisher, with the agents as one IN
- * list; idx_subscriptions_actor; idx_comments_mentions), one hashed set.
+ * can see it. Cost: all of it starts from the reader's own rows
+ * (idx_subscriptions_actor; idx_comments_mentions), one hashed set.
  */
-export function involvedSql(reader: ArtifactWebReader, agentIds: readonly string[]): SQL {
+export function involvedSql(reader: ArtifactWebReader): SQL {
   const me = sql`${reader.userId}::uuid`;
-  const mentionsMe = JSON.stringify([{ type: "user", id: reader.userId }]);
-  const byMyAgents = agentIds.length === 0
-    ? sql``
-    : sql`OR (pv.publisher_type = 'agent' AND pv.publisher_id IN (${sql.join(agentIds.map((id) => sql`${id}::uuid`), sql`, `)}))`;
   return sql`${artifactItems.id} IN (
-      SELECT pv.item_id FROM ${artifactVersions} pv
-      WHERE ((pv.publisher_type = 'user' AND pv.publisher_id = ${me}) ${byMyAgents})
-        AND pv.revoked_at IS NULL AND pv.position IS NOT NULL
-      UNION
       SELECT s.item_id FROM ${artifactSubscriptions} s
       WHERE s.actor_type = 'user' AND s.actor_id = ${me} AND s.unsubscribed_at IS NULL
       UNION
-      SELECT c.item_id FROM ${artifactComments} c
-      WHERE c.mentions @> ${mentionsMe}::jsonb
-        AND c.deleted_at IS NULL
-        AND NOT (c.author_type = 'user' AND c.author_id = ${me})
+      SELECT m.item_id FROM (${mentionedSql(reader)}) m
     )`;
 }
 

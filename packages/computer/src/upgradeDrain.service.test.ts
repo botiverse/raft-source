@@ -91,6 +91,14 @@ async function until(condition: () => boolean, what: string, timeoutMs = 3_000):
   }
 }
 
+async function untilAsync(condition: () => Promise<boolean>, what: string, timeoutMs = 3_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await condition())) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
 async function stepsOf(home: string) {
   return (await collectRemoteUpgradeSteps(home, { serverId: SERVER })).events.map((event) => [event.step, event.outcome, event.phase]);
 }
@@ -111,6 +119,9 @@ test("step 13: with drain, every runner is asked to drain and the installer is s
         assert.deepEqual(launch.log, [], "one runner still has an agent mid-turn: not spawned");
         writeRunnerState(home, SERVER, "req-d1", "quiet");
         await until(() => launch.log.length === 1, "the spawn after quiet");
+        // The spawn returns before the service records the installer claim and then traces
+        // installer_spawned (both async), so wait for the step itself, not the spawn.
+        await untilAsync(async () => (await stepsOf(home)).some(([step]) => step === "installer_spawned"), "the installer_spawned step");
       });
       const steps = await stepsOf(home);
       assert.deepEqual(steps.slice(0, 4), [
@@ -150,6 +161,7 @@ test("step 13: the drain's outcome is in the step log before the spawn; each ste
         writeRunnerState(home, SERVER, "req-t1", "quiet", [], 2);
         writeRunnerState(home, OTHER, "req-t1", "quiet", [], 1);
         await until(() => launch.log.length === 1, "the spawn after quiet");
+        await untilAsync(async () => (await stepsOf(home)).some(([step]) => step === "installer_spawned"), "the installer_spawned step");
       });
       assert.ok(drainAtSpawn, "the drain step was written before the spawn");
       // The installer stops the old service (its SIGTERM handler).
@@ -198,6 +210,7 @@ test("step 13: at the deadline the installer is spawned anyway, naming the agent
 });
 
 test("step 13: a second upgrade during the drain is already-running (a no-op); a server without drain is not drained (old-server compat)", async () => {
+  let installerAlive = true;
   await withServiceHome(async (home) => {
     const launch = fakeLaunch();
     try {
@@ -209,12 +222,16 @@ test("step 13: a second upgrade during the drain is already-running (a no-op); a
         writeRunnerState(home, SERVER, "req-d3", "quiet");
         writeRunnerState(home, OTHER, "req-d3", "quiet");
         await until(() => launch.log.length === 1, "spawned");
-        await new Promise((resolve) => setTimeout(resolve, 10));
+        // The claim is written after the spawn returns, before installer_spawned is traced.
+        await untilAsync(async () => (await stepsOf(home)).some(([step]) => step === "installer_spawned"), "the installer_spawned step");
         await clearUpgradeDrainRequests(home);
-        // The claim ends at the spawn: the next upgrade (no drain) runs as before.
+        // #140: after the spawn the installer's claim holds while it runs.
+        assert.deepEqual(await mutations.upgradeStart(remote("req-plain")), { status: "already-running", upgradeId: "req-d3", targetVersion: "1.0.99" });
+        // Once it has exited, the next upgrade (no drain) runs as before.
+        installerAlive = false;
         assert.deepEqual(await mutations.upgradeStart(remote("req-plain")), { status: "started", upgradeId: "req-plain", targetVersion: "1.0.99" });
         assert.equal(existsSync(serverUpgradeDrainRequestPath(home, SERVER)), false, "no drain without `drain`");
-      });
+      }, { installerPidAliveFn: () => installerAlive });
     } finally {
       launch.spy.mockRestore();
     }

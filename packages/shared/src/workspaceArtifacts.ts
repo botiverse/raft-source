@@ -189,6 +189,13 @@ export interface ArtifactCard {
   commentCount: number;
   home: ArtifactHome;
   /**
+   * Whether the signed-in reader currently follows this Artifact (subscriptions
+   * without `unsubscribed_at`). Present for a reader who keeps own state on it
+   * (same server or joint channel); absent for an outsider reading another
+   * server's public Artifact and from older Servers.
+   */
+  following?: boolean;
+  /**
    * The Artifact is another server's, read here as an outsider (a public
    * one): the card says so ("Public · from another server"), naming no
    * server, and it opens read-only. Absent otherwise, and from older Servers.
@@ -212,10 +219,10 @@ export interface ArtifactCard {
    * state, whichever version the card shows (as `latestVersion` and
    * `commentCount`), so an older message's card follows it. Null while it is
    * Working (never settled, unsettled, or a new version came since). Absent
-   * where the Artifact's server has `artifact_settled_v0` off, for a reader
-   * outside its server (another server's public Artifact), and from older
-   * Servers: then nothing of Settled is shown or offered (no tag, no Settle
-   * in a menu), so a client gates the feature on `settled !== undefined`.
+   * for a reader outside its server (another server's public Artifact) and
+   * from older Servers: then nothing of Settled is shown or offered (no tag,
+   * no Settle in a menu), so a client gates the feature on
+   * `settled !== undefined`.
    */
   settled?: ArtifactSettled | null;
   /**
@@ -416,13 +423,23 @@ export interface ArtifactViewerData {
  */
 export type ArtifactOriginVia = "attachment" | "share" | "link";
 
+/** A task conversation's task, as the viewer's server has it. */
+export interface ArtifactMessageTask {
+  taskId: string;
+  taskNumber: number;
+  /** The task's local conversation channel on the viewer's server; absent or null when resolved by the dialog (a joint channel). */
+  conversationChannelId?: ChannelId | null;
+}
+
 /** ArtifactViewerData.origin: where the message is, as the viewer's server has it. */
 export interface ArtifactOrigin {
   messageId: MessageId;
-  /** The top-level conversation (a thread reply's: the thread's parent conversation; a joint by the viewer's projection). */
+  /** The top-level conversation (a thread reply's or task conversation's: its parent conversation; a joint by the viewer's projection). */
   conversationId: ChannelId;
   /** A thread reply's thread: the message it hangs off. Absent outside a thread. */
   threadRootId?: MessageId;
+  /** A task conversation's task. Absent outside a task conversation. */
+  task?: ArtifactMessageTask;
   via: ArtifactOriginVia;
 }
 
@@ -455,6 +472,24 @@ export interface ArtifactAnnotationAnchorContext {
   headings?: string[];
   region?: string;
 }
+
+/**
+ * Where in the page the reader was (Porthole 0.18.0 P155 `PagePlace`, its
+ * scroll left out; artifactCommentPlace.ts holds the checks). Sent (the web's
+ * comment and draft input) as Porthole tells it: `page` the page's address as
+ * it loaded (`"./report.html"`, percent-encoded, `"./"` for an entry at the
+ * files' root; at most 2,048 characters), `hash` the address's fragment only
+ * where it names an element (`"#pricing"`; at most 256). Kept and read back
+ * (a comment's, a draft's) with `page` the path of the file it names
+ * (`"report.html"`), only where it is a file of the comment's version. The
+ * page's word, shown as text: never fetched, followed or made a link.
+ */
+// A type, not an interface: it must fit the agent API's passthrough schemas, whose objects carry an index
+// signature an interface doesn't satisfy.
+export type ArtifactCommentPlace = {
+  page?: string;
+  hash?: string;
+};
 
 /**
  * A place a page names itself (Porthole P090, P108): a page's button opens
@@ -538,6 +573,13 @@ export interface ArtifactComment {
   version: number;
   /** The Artifact as a whole, or one file of it: the whole file, or a place in it. */
   target: { scope: "artifact" } | { scope: "file"; path: string; anchor: ArtifactCommentAnchor | null };
+  /**
+   * Where in the page the reader was when it was written (Porthole P155): the
+   * page of the files the frame showed and the fragment naming an element of
+   * it; a reply has its thread's. Absent where none is known (older comments,
+   * agents', a page without files, an older content server).
+   */
+  place?: ArtifactCommentPlace;
   replyTo: ArtifactCommentId | null;
   /** The id of the review (S8) that posted it with others at once; absent for a single comment. */
   reviewId?: ArtifactReviewId;
@@ -595,6 +637,8 @@ export interface ArtifactCommentDraft {
   /** The version it is written on. */
   version: number;
   target: ArtifactComment["target"];
+  /** Where in the page the reader was (ArtifactComment's `place`); absent where none is known. */
+  place?: ArtifactCommentPlace;
   body: ArtifactCommentPart[];
   /** The comment it replies to; null: a comment of its own. */
   replyTo: ArtifactCommentId | null;
@@ -611,6 +655,8 @@ export interface ArtifactCommentDraftInput {
   version: number;
   /** A reply's is `{ scope: "artifact" }`: it takes its thread's place (else 400 INVALID_REQUEST). */
   target: ArtifactComment["target"];
+  /** Where in the page the reader was, as a comment's (ArtifactWebCommentInput `place`). */
+  place?: ArtifactCommentPlace | null;
   body: Array<{ type: "text"; text: string } | { type: "mention"; actor: { type: "user" | "agent"; id: string } }>;
   /**
    * A live comment of this Artifact this draft replies to; posted as a reply
@@ -646,8 +692,20 @@ export interface ArtifactReviewSubmitInput {
 /** Why someone hears about a new comment or version. */
 export type ArtifactNoticeReason = "author" | "publisher" | "commented" | "subscribed" | "mentioned";
 
+/** Active comment-triggered working state of an Artifact's author agent (#proj-mobile:#377). */
+export interface ArtifactAgentWorking {
+  since: string;
+  expiresAt: string;
+}
+
 /** Who is looking at the Artifact now, and who has read the shown version (I7, I8). */
 export interface ArtifactPresence {
+  /**
+   * Non-null while the Artifact's author agent was woken by a comment/review
+   * and has not yet published, replied, ended its turn, or expired (#proj-mobile:#377).
+   * Always absent for readers outside the Artifact's server.
+   */
+  agentWorking?: ArtifactAgentWorking | null;
   /**
    * People with it open (from the socket) and agents working on it: an agent
    * is "reading" when it read the Artifact in its current turn and "writing"

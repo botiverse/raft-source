@@ -64,7 +64,7 @@ function fakeWs() {
 }
 
 const ready = (instance: string) => ({
-  type: "ready", runtimes: ["builtin"], runningAgents: [], daemonVersion: "1.0.99", capabilities: [DAEMON_CAPABILITY_MODEL_LIMITS_REPORT_V1], daemonInstanceId: instance,
+  type: "ready", runtimes: ["builtin"], runningAgents: [], daemonVersion: "1.0.99", computerVersion: "1.0.99", capabilities: [DAEMON_CAPABILITY_MODEL_LIMITS_REPORT_V1], daemonInstanceId: instance,
 }) as never;
 
 const frame = (agentId: string, instance: string, seq: number) => ({

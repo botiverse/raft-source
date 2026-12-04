@@ -2,6 +2,7 @@ import { MAIN_COLUMN_MIN_WIDTH } from "../../lib/panelBounds";
 import { cascadeSeam, seamReach } from "./seamCascade";
 import { expandedRegion, restoreRowExpand } from "../layout/rowPlanStore";
 import type { SeamColumn } from "./seamCascade";
+import { viewOf } from "../../utils/ownerDocument";
 
 /**
  * The layout row's seams (#proj-raft-ui:#189, rule 1): every column in MainLayout's row registers how its width is
@@ -43,7 +44,8 @@ const widthOf = (element: Element) => element.getBoundingClientRect().width;
 
 /** A column standing in the row now: laid out in its flow, on screen, with a width. */
 export function standsInRow(element: HTMLElement): boolean {
-  const style = getComputedStyle(element);
+  // The element's own window's (an object's own window).
+  const style = viewOf(element).getComputedStyle(element);
   return style.display !== "none" && style.position !== "absolute" && style.position !== "fixed" && style.visibility !== "hidden" && widthOf(element) > 0;
 }
 
@@ -166,9 +168,17 @@ export function startSeamDrag(column: HTMLElement | null | undefined, edge: "lef
  * conversation hides its handle and still clips at the conversation's width (rule 3).
  */
 export function markClipped(column: HTMLElement, handle: HTMLElement | null, contentMin: number | undefined): void {
+  if (contentMin === undefined) {
+    if (column.hasAttribute("data-clipped")) {
+      column.removeAttribute("data-clipped");
+      column.style.removeProperty("--clip-width");
+      column.style.removeProperty("--content-min");
+    }
+    return;
+  }
   const width = widthOf(column);
-  const standing = !handle || getComputedStyle(handle).display !== "none" || column.closest("[data-row-plan]") !== null;
-  const clipped = contentMin !== undefined && width > 0 && width < contentMin - 0.5 && standing;
+  const standing = !handle || viewOf(handle).getComputedStyle(handle).display !== "none" || column.closest("[data-row-plan]") !== null;
+  const clipped = width > 0 && width < contentMin - 0.5 && standing;
   if (clipped) {
     column.setAttribute("data-clipped", "");
     column.style.setProperty("--clip-width", `${Math.round(width)}px`);

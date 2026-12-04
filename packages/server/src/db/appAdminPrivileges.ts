@@ -35,6 +35,14 @@ export const APP_ADMIN_EXECUTABLE_FUNCTIONS = [
   "public.app_admin_retire_mcp_app_template_v2(uuid, integer, uuid, text, uuid)",
   "public.app_admin_restore_mcp_app_template_v2(uuid, integer, text, uuid, text, uuid)",
   "public.app_admin_can_manage_mcp_templates(text, uuid)",
+  "public.app_admin_create_mcp_app_template_v3(text, text, text, text, text, text, text, text, text, jsonb, uuid, text, uuid)",
+  "public.app_admin_update_mcp_app_template_v3(uuid, integer, text, text, text, text, text, text, text, text, jsonb, uuid, text, uuid)",
+  "public.app_admin_set_account_login_suspension(uuid, boolean, text, text, uuid)",
+  "public.app_admin_preview_move_home_server(uuid, text, text, text, uuid)",
+  "public.app_admin_move_home_server(uuid, text, text, text, text, uuid, text)",
+  "public.app_admin_list_release_note_reviews(text, integer, text, uuid)",
+  "public.app_admin_decide_release_note_review(uuid, text, text, text, uuid)",
+  "public.app_admin_take_down_release_note(uuid, text, text, uuid)",
 ] as const;
 
 /**
@@ -47,13 +55,13 @@ export const APP_ADMIN_EXECUTABLE_FUNCTIONS = [
 export const APP_ADMIN_READABLE_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   external_app_registrations: ["oauth_client_id"],
   integration_audit_events: ["id", "server_id", "client_id", "event_type", "event_category", "outcome", "source", "actor_type", "actor_id", "requester_type", "requester_id", "subject_type", "subject_id", "target_type", "target_id", "correlation_id", "request_id", "metadata", "diff", "created_at"],
-  mcp_app_templates: ["id", "key", "name", "description", "homepage_url", "logo_url", "category", "endpoint_url", "auth_kind", "oauth_client_mode", "status", "revision", "created_by_user_id", "updated_by_user_id", "created_at", "updated_at"],
+  mcp_app_templates: ["id", "key", "name", "description", "homepage_url", "logo_url", "category", "endpoint_url", "auth_kind", "oauth_client_mode", "oauth_client_setup", "status", "revision", "created_by_user_id", "updated_by_user_id", "created_at", "updated_at"],
   oauth_access_requests: ["id", "client_id", "server_id", "principal_type", "user_id", "agent_id", "status", "consumed_at", "created_at"],
   oauth_access_tokens: ["request_id", "created_at"],
   oauth_app_link_previews: ["client_id", "origin", "action_endpoint", "pending_action_endpoint", "pending_action_endpoint_requested_at", "action_endpoint_reject_reason", "verified_at", "suspended_at"],
   oauth_app_permission_revisions: ["id", "client_id", "revision", "requested_groups", "requested_events", "state", "created_by_type", "created_at"],
   oauth_client_installs: ["client_id", "server_id"],
-  oauth_clients: ["id", "server_id", "client_id", "app_type", "name", "description", "homepage_url", "return_url", "agent_manifest_url", "logo_url", "logo_storage_key", "category", "enabled", "human_marketplace_visible", "publish_status", "publish_requested_at", "publish_reviewed_at", "publish_reviewed_by_user_id", "publish_rejection_reason", "created_by_user_id", "outbound_pending_revision_id", "outbound_current_groups", "outbound_current_events", "created_at", "updated_at"],
+  oauth_clients: ["id", "server_id", "client_id", "app_type", "login_mode", "account_login_suspended_at", "account_login_suspended_reason", "name", "description", "homepage_url", "return_url", "agent_manifest_url", "logo_url", "logo_storage_key", "category", "enabled", "human_marketplace_visible", "publish_status", "publish_requested_at", "publish_reviewed_at", "publish_reviewed_by_user_id", "publish_rejection_reason", "created_by_user_id", "outbound_pending_revision_id", "outbound_current_groups", "outbound_current_events", "created_at", "updated_at"],
   official_app_registry: ["oauth_client_id", "client_key", "publisher_server_id", "auto_install", "purpose", "status", "revision", "created_by_user_id", "updated_by_user_id", "created_at", "updated_at"],
   server_members: ["server_id", "user_id", "role"],
   servers: ["id", "name", "slug", "deleted_at"],
@@ -61,8 +69,8 @@ export const APP_ADMIN_READABLE_COLUMNS: Readonly<Record<string, readonly string
 };
 
 /** The receipt the latest reconciler writes: its migration redefines the reconciler in full. */
-export const APP_ADMIN_PRIVILEGE_CONTRACT_KEY = "app-admin-functions-v9";
-export const APP_ADMIN_PRIVILEGE_MIGRATION_TAG = "0666_app_admin_mcp_manager_probe";
+export const APP_ADMIN_PRIVILEGE_CONTRACT_KEY = "app-admin-functions-v13";
+export const APP_ADMIN_PRIVILEGE_MIGRATION_TAG = "0818_app_release_note_review";
 
 /**
  * App Admin resumes permission approvals once this exists (it looks it up with

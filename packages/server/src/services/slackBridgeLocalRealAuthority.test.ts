@@ -1,5 +1,4 @@
-import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
+import { dbTestEveryCase as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
@@ -71,7 +70,6 @@ interface RuntimeConfigJson {
 
 afterEach(async () => {
   await drainSenderReadReceiptsForTests();
-  await closeTestDatabase();
 });
 
 const noopOrchestrator = withChannelDelivery({ deliverMessage: async () => undefined }) as any;
@@ -182,7 +180,6 @@ async function writeManifestManagerCredential(input: {
 }
 
 async function fixture() {
-  await openTestDatabase("pglite://");
   const db = getDb();
   const [owner] = await db.insert(users).values({
     email: `real-authority-${randomUUID()}@test.invalid`,

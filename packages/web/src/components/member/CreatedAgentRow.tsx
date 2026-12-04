@@ -48,6 +48,7 @@ export function CreatedAgentRow({
       rightContent={
         <StatusDot
           activity={displayState.activity}
+          runningWorkers={displayState.runningWorkers}
           title={activityText}
         />
       }

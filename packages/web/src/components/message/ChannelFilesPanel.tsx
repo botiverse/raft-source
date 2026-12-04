@@ -26,9 +26,9 @@ import { openDocumentPreview } from "./openDocumentPreview";
 import { openMediaPreview } from "./openMediaPreview";
 import {
   ChannelFilesPanelFileRow,
-  downloadAttachment,
   isPreviewableImage,
 } from "./ChannelFilesPanelFileRow";
+import { downloadAttachmentById } from "./downloadAttachment";
 import { ContentLoading } from "../ui/ContentLoading";
 import { COMPACT_LIST_BLEED } from "../task/compactRow";
 import { PagePullToRefreshIndicator } from "../ui/PagePullToRefreshIndicator";
@@ -37,6 +37,8 @@ import { showToast } from "../toastBridge";
 import { useConversationArtifacts } from "../../apps/artifacts";
 import { ConversationArtifactsSection } from "./ChannelFilesArtifactRow";
 import { HistoryWindowBanner, reachesPastHistoryWindow, useHistoryWindowDays } from "./HistoryWindowNotices";
+import { useObjectWindow } from "../../features/objectWindows/objectWindowContext";
+import { raiseMainWindow } from "../../features/objectWindows/raiseMainWindow";
 
 export interface ChannelFileEntry {
   id: string;
@@ -92,6 +94,7 @@ function fileToMessageAttachment(file: ChannelFileEntry): MessageAttachment {
 export default function ChannelFilesPanel({ channel, variant = "card" }: { channel: Channel; variant?: "card" | "compact" }) {
   const { formatMessage } = useIntl();
   const nav = useAppNavigate();
+  const isObjectWindow = useObjectWindow() !== null;
   // On a plan with a history window, when the window hides some of the
   // channel's files (the first page says so), a Banner at the top says so (no
   // count; cindyz, 2026-10-29), as the search page does. An older server
@@ -237,6 +240,7 @@ export default function ChannelFilesPanel({ channel, variant = "card" }: { chann
   const openPreview = useCallback(async (file: ChannelFileEntry) => {
     const attachment = fileToMessageAttachment(file);
     if (isPreviewableImage(file)) {
+      if (isObjectWindow) void raiseMainWindow();
       useImageLightboxStore.getState().open(
         [attachment],
         0,
@@ -244,26 +248,30 @@ export default function ChannelFilesPanel({ channel, variant = "card" }: { chann
       return;
     }
     if (isDocumentPreviewAttachment(attachment)) {
+      if (isObjectWindow) void raiseMainWindow();
       await openDocumentPreview(attachment, {
-        onFallbackDownload: () => downloadAttachment(file),
+        onFallbackDownload: () => downloadAttachmentById(file),
       });
       return;
     }
     if (isHtmlPreviewAttachment(attachment)) {
+      if (isObjectWindow) void raiseMainWindow();
       await openMediaPreview("html", attachment, {
-        onFallbackDownload: () => downloadAttachment(file),
+        onFallbackDownload: () => downloadAttachmentById(file),
       });
       return;
     }
     if (isVideoPreviewAttachment(attachment)) {
+      if (isObjectWindow) void raiseMainWindow();
       await openMediaPreview("video", attachment, {
-        onFallbackDownload: () => downloadAttachment(file),
+        onFallbackDownload: () => downloadAttachmentById(file),
       });
       return;
     }
     if (isAudioPreviewAttachment(attachment)) {
+      if (isObjectWindow) void raiseMainWindow();
       await openMediaPreview("audio", attachment, {
-        onFallbackDownload: () => downloadAttachment(file),
+        onFallbackDownload: () => downloadAttachmentById(file),
       });
       return;
     }
@@ -271,11 +279,11 @@ export default function ChannelFilesPanel({ channel, variant = "card" }: { chann
     // opening its raw address in a new tab left Raft for a bare file
     // (design: Navigation › Links that leave Raft).
     try {
-      await downloadAttachment(file);
+      await downloadAttachmentById(file);
     } catch {
       // Swallow — the row's icon buttons still offer download / jump-to-message.
     }
-  }, []);
+  }, [isObjectWindow]);
 
   const handleViewportScroll = useCallback((event: UIEvent<HTMLDivElement>) => {
     handleScroll(event.currentTarget);
@@ -307,7 +315,6 @@ export default function ChannelFilesPanel({ channel, variant = "card" }: { chann
             className="h-full"
             icon={<Paperclip size={36} />}
             title={formatMessage({ id: "emptyState.noFilesTitle" })}
-            description={formatMessage({ id: "emptyState.noFilesDesc" })}
           />
         ) : (
           <>

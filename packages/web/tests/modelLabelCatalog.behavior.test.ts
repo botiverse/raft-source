@@ -85,6 +85,16 @@ test("agent model labels prefer the shared catalog and fall back to the bundled 
     "kimi-code/k3-256k",
     "without a catalog the bundled fallback chain still answers",
   );
+  assert.equal(
+    agentModelLabel({ runtime: "claude", model: "sonnet", machineId: "machine-1" }),
+    "Claude Sonnet",
+    "non-builtin static models resolve synchronously from the small startup table",
+  );
+  assert.equal(
+    agentModelLabel({ runtime: "builtin", model: "deepseek/deepseek-v4-pro", machineId: "machine-1" }),
+    "DeepSeek V4 Pro · DeepSeek",
+    "before the deferred Pi Built-in catalog loads, builtin models format cleanly without pulling piBuiltinModels.generated into startup",
+  );
 });
 
 test("the panel/profile presentation is catalog-first", () => {

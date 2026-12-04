@@ -1,9 +1,10 @@
-// ⋯'s Share (artifactShareFile.ts, #proj-workspace:#346): which file of the version is handed to the system share
-// sheet and by what name, when the browser is asked whether it shares it, and that a cancelled sheet is no failure.
+// Phone Share sheet's "Send file to other apps" (artifactShareFile.ts, #proj-workspace:#435):
+// single-file non-HTML Artifacts (PDF, image, CSV, text, Markdown) qualify; HTML pages and
+// multi-file Artifacts stay link-only; browser capability check and AbortError handling.
 import assert from "node:assert/strict";
 import { test } from "vitest";
 import { asArtifactId } from "@botiverse/raft-shared";
-import type { ArtifactViewerData } from "@botiverse/raft-shared";
+import type { ArtifactKind, ArtifactViewerData } from "@botiverse/raft-shared";
 
 import {
   ARTIFACT_SHARE_MAX_BYTES,
@@ -17,71 +18,106 @@ import type { FileShareNavigator } from "../src/apps/artifacts/webShareFiles";
 
 const ID = asArtifactId("pt_3c10b4ed-d947-49df-9031-91ae837f010a");
 
-function shown(title: string, files: Array<{ path: string; entry?: boolean; sizeBytes?: number }>): Pick<ArtifactViewerData, "card" | "files"> {
+function shown(
+  title: string,
+  cardKind: ArtifactKind,
+  files: Array<{ path: string; kind?: ArtifactKind; entry?: boolean; sizeBytes?: number }>,
+): Pick<ArtifactViewerData, "card" | "files"> {
   return {
-    card: { id: ID, version: 3, title },
-    files: files.map((file) => ({ path: file.path, entry: file.entry ?? false, sizeBytes: file.sizeBytes ?? 1024, kind: "other" })),
+    card: { id: ID, version: 3, title, kind: cardKind },
+    files: files.map((file) => ({
+      path: file.path,
+      entry: file.entry ?? false,
+      sizeBytes: file.sizeBytes ?? 1024,
+      kind: file.kind ?? cardKind,
+    })),
   } as unknown as Pick<ArtifactViewerData, "card" | "files">;
 }
 
-/** A navigator whose canShare answers `answer` and records what it was asked. */
-function sharing(answer: boolean | (() => boolean)): FileShareNavigator & { asked: File[][]; shared: ShareData[] } {
+function sharing(answer: boolean | ((data: ShareData) => boolean)): FileShareNavigator & { asked: File[][]; shared: ShareData[] } {
   const asked: File[][] = [];
   const shared: ShareData[] = [];
   return {
     asked,
     shared,
-    canShare: (data: ShareData) => {
-      asked.push([...(data.files ?? [])]);
-      return typeof answer === "function" ? answer() : answer;
+    canShare(data: ShareData) {
+      asked.push(data.files ?? []);
+      return typeof answer === "function" ? answer(data) : answer;
     },
-    share: async (data: ShareData) => {
+    async share(data: ShareData) {
       shared.push(data);
     },
   };
 }
 
-test("a version of one file shares it by the title with its extension, typed by the extension", () => {
-  assert.deepEqual(artifactShareTarget(shown("周计划", [{ path: "report.pdf", entry: true }])), {
-    path: "report.pdf",
-    name: "周计划.pdf",
+test("single-file non-HTML Artifacts (PDF, image, CSV, text, Markdown) produce a target named by Download's rule", () => {
+  assert.deepEqual(artifactShareTarget(shown("Q3 Contract", "pdf", [{ path: "contract.pdf", entry: true }])), {
+    path: "contract.pdf",
+    name: "Q3 Contract.pdf",
     type: "application/pdf",
   });
-  // The served type's parameters are not part of a file's type.
-  assert.deepEqual(artifactShareTarget(shown("Weekly plan", [{ path: "index.html", entry: true }])), {
-    path: "index.html",
-    name: "Weekly plan.html",
-    type: "text/html",
+  assert.deepEqual(artifactShareTarget(shown("Wireframe", "image", [{ path: "wireframe.png", entry: true }])), {
+    path: "wireframe.png",
+    name: "Wireframe.png",
+    type: "image/png",
+  });
+  assert.deepEqual(artifactShareTarget(shown("Signups", "csv", [{ path: "signups.csv", entry: true }])), {
+    path: "signups.csv",
+    name: "Signups.csv",
+    type: "text/csv",
+  });
+  assert.deepEqual(artifactShareTarget(shown("Runbook", "text", [{ path: "runbook.txt", entry: true }])), {
+    path: "runbook.txt",
+    name: "Runbook.txt",
+    type: "text/plain",
+  });
+  assert.deepEqual(artifactShareTarget(shown("Launch plan", "markdown", [{ path: "plan.md", entry: true }])), {
+    path: "plan.md",
+    name: "Launch plan.md",
+    type: "text/markdown",
   });
 });
 
-test("a version of several files shares its entry file by the file's own name", () => {
-  const data = shown("Site", [{ path: "style.css" }, { path: "pages/home.html", entry: true }, { path: "logo.png" }]);
-  assert.deepEqual(artifactShareTarget(data), { path: "pages/home.html", name: "home.html", type: "text/html" });
-  // None marked: the first, as Download takes it.
-  assert.equal(artifactShareTarget(shown("Site", [{ path: "a.md" }, { path: "b.md" }]))?.path, "a.md");
+test("HTML pages (single-file or multi-file) and multi-file non-HTML Artifacts return null", () => {
+  assert.equal(artifactShareTarget(shown("Weekly plan", "html", [{ path: "index.html", kind: "html", entry: true }])), null);
+  assert.equal(artifactShareTarget(shown("Sneaky html", "other", [{ path: "page.htm", kind: "other", entry: true }])), null);
+  assert.equal(artifactShareTarget(shown("Card html", "html", [{ path: "data.txt", kind: "text", entry: true }])), null);
+  assert.equal(
+    artifactShareTarget(shown("Site", "html", [{ path: "index.html", kind: "html", entry: true }, { path: "style.css", kind: "text" }])),
+    null,
+  );
+  assert.equal(
+    artifactShareTarget(shown("Docs", "markdown", [{ path: "a.md", kind: "markdown", entry: true }, { path: "b.md", kind: "markdown" }])),
+    null,
+  );
 });
 
-test("no file, or one above the cap, has nothing to share", () => {
-  assert.equal(artifactShareTarget(shown("Empty", [])), null);
-  assert.equal(artifactShareTarget(shown("Big", [{ path: "movie.mp4", entry: true, sizeBytes: ARTIFACT_SHARE_MAX_BYTES + 1 }])), null);
-  assert.notEqual(artifactShareTarget(shown("Fits", [{ path: "movie.mp4", entry: true, sizeBytes: ARTIFACT_SHARE_MAX_BYTES }])), null);
+test("no file, or one above the 50 MiB cap, returns null", () => {
+  assert.equal(artifactShareTarget(shown("Empty", "other", [])), null);
+  assert.equal(artifactShareTarget(shown("Big", "pdf", [{ path: "big.pdf", entry: true, sizeBytes: ARTIFACT_SHARE_MAX_BYTES + 1 }])), null);
+  assert.notEqual(artifactShareTarget(shown("Fits", "pdf", [{ path: "fits.pdf", entry: true, sizeBytes: ARTIFACT_SHARE_MAX_BYTES }])), null);
 });
 
-test("Share is offered only where share and canShare exist and canShare takes such a file", () => {
+test("offersArtifactShare requires share + canShare and canShare returning true for the file", () => {
   const target = { path: "report.pdf", name: "Plan.pdf", type: "application/pdf" };
   assert.equal(offersArtifactShare(target, undefined), false);
   assert.equal(offersArtifactShare(target, {}), false);
   assert.equal(offersArtifactShare(target, { canShare: () => true }), false, "no share");
   assert.equal(offersArtifactShare(target, { share: async () => {} }), false, "no canShare");
   assert.equal(offersArtifactShare(target, sharing(false)), false, "canShare says no");
-  assert.equal(offersArtifactShare(target, sharing(() => {
-    throw new TypeError("not allowed");
-  })), false, "canShare throws");
+  assert.equal(
+    offersArtifactShare(
+      target,
+      sharing(() => {
+        throw new TypeError("not allowed");
+      }),
+    ),
+    false,
+    "canShare throws",
+  );
 
   const nav = sharing(true);
   assert.equal(offersArtifactShare(target, nav), true);
-  // Asked of one file with the name and type the shared one will have.
   assert.equal(nav.asked.length, 1);
   assert.equal(nav.asked[0]!.length, 1);
   assert.equal(nav.asked[0]![0]!.name, "Plan.pdf");
@@ -89,18 +125,17 @@ test("Share is offered only where share and canShare exist and canShare takes su
   assert.equal(nav.shared.length, 0, "asking shares nothing");
 });
 
-test("the file shared has the bytes read, the target's name and its type", async () => {
+test("artifactShareFile builds a File with the target's name, type and bytes", async () => {
   const file = artifactShareFile({ path: "report.pdf", name: "周计划.pdf", type: "application/pdf" }, new Blob(["%PDF-1.7"]));
   assert.equal(file.name, "周计划.pdf");
   assert.equal(file.type, "application/pdf");
   assert.equal(await file.text(), "%PDF-1.7");
 });
 
-test("share is called before the first await, with the file alone", async () => {
+test("shareArtifactFile calls navigator.share synchronously before any await, with files alone", async () => {
   const file = new File(["bytes"], "Plan.pdf", { type: "application/pdf" });
   const nav = sharing(true);
   const result = shareArtifactFile(file, nav);
-  // Already called: nothing awaited before it, so the click's user activation still covers it.
   assert.equal(nav.shared.length, 1);
   assert.deepEqual(Object.keys(nav.shared[0]!), ["files"]);
   assert.equal(nav.shared[0]!.files![0], file);
@@ -111,10 +146,8 @@ test("a cancelled share sheet (AbortError) resolves quietly; any other failure r
   const file = new File(["bytes"], "Plan.pdf", { type: "application/pdf" });
   const rejecting = (error: unknown): FileShareNavigator => ({ canShare: () => true, share: () => Promise.reject(error) });
   assert.equal(await shareArtifactFile(file, rejecting(new DOMException("Share canceled", "AbortError"))), "cancelled");
-  // A web view's own share may reject with a plain error of that name.
   assert.equal(await shareArtifactFile(file, rejecting(Object.assign(new Error("cancelled"), { name: "AbortError" }))), "cancelled");
   await assert.rejects(shareArtifactFile(file, rejecting(new DOMException("No activation", "NotAllowedError"))), { name: "NotAllowedError" });
-  // One that throws rather than rejects is the same.
   const throwing: FileShareNavigator = {
     canShare: () => true,
     share: () => {
@@ -125,7 +158,7 @@ test("a cancelled share sheet (AbortError) resolves quietly; any other failure r
   await assert.rejects(shareArtifactFile(file, {}), TypeError);
 });
 
-test("canShareFiles and isShareAbort, as select mode's screenshots use them too", () => {
+test("canShareFiles and isShareAbort handle edge inputs", () => {
   const files = [new File(["png"], "page.png", { type: "image/png" })];
   assert.equal(canShareFiles(files, undefined), false);
   assert.equal(canShareFiles(files, sharing(true)), true);

@@ -49,6 +49,16 @@ import {
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
+/** The refusal envelope refuse() writes (lib/refusal.ts). */
+function refusal(code: string, error: string) {
+  return { error, code, errorCode: code };
+}
+const SLACK_BRIDGE_DISABLED_BODY = refusal("slack_bridge_disabled", "The Slack bridge is not turned on for this server.");
+const CHANNEL_PAIRS_INVALID_BODY = refusal(
+  "slack_bridge_channel_pairs_invalid",
+  "The channel pairs in this request are not valid: send 1 to 500 pairs, each with one Raft channel and one Slack channel (and the pair's binding epoch when removing it), with no channel used twice.",
+);
+
 const REVISION_6_REQUIRED_BOT_SCOPES = [
   "channels:history",
   "channels:read",
@@ -547,11 +557,19 @@ test("typed provisioning routes preserve principal authority and the 1:1 mutatio
         deliveryId: "22222222-2222-4222-8222-222222222222" }),
     });
     assert.equal(invalidRetry.status, 400, "the retry disclosure must be acknowledged");
+    assert.deepEqual(await invalidRetry.json(), refusal(
+      "slack_delivery_retry_invalid",
+      "The delivery retry request is not valid: it needs the binding ID and delivery ID as UUIDs, the binding epoch and expected provider attempts as positive whole numbers, and the duplicate risk acknowledged.",
+    ));
     const ambiguousReplay = await fetch(`${app.baseUrl}/api/slack-bridge/provisioning/replay-inbound`, {
       method: "POST", headers: requestHeaders, body: JSON.stringify({ bindingId: "11111111-1111-4111-8111-111111111111",
         bindingEpoch: 7, eventId: "not-an-id", reason: "bot_identity_pending" }),
     });
     assert.equal(ambiguousReplay.status, 400, "a malformed single-event request cannot become a batch");
+    assert.deepEqual(await ambiguousReplay.json(), refusal(
+      "slack_inbound_replay_invalid",
+      "The inbound replay request is not valid: it needs the binding ID as a UUID, the binding epoch as a positive whole number, and exactly one of an event ID (a UUID) or a reason (lowercase letters, digits and underscores, starting with a letter).",
+    ));
     assert.deepEqual(calls, [
       "load",
       "connect",
@@ -611,7 +629,7 @@ test("launch gate fail-closes new setup and OAuth while preserving removal and d
         ...(body ? { body: JSON.stringify(body) } : {}),
       });
       assert.equal(response.status, 403);
-      assert.deepEqual(await response.json(), { ok: false, code: "slack_bridge_disabled" });
+      assert.deepEqual(await response.json(), SLACK_BRIDGE_DISABLED_BODY);
     }
     assert.deepEqual(calls, []);
 
@@ -624,7 +642,7 @@ test("launch gate fail-closes new setup and OAuth while preserving removal and d
       grantEpoch: seeded.grant.grantEpoch,
     });
     assert.equal(oauth.status, 403);
-    assert.deepEqual(await oauth.json(), { ok: false, code: "slack_bridge_disabled" });
+    assert.deepEqual(await oauth.json(), SLACK_BRIDGE_DISABLED_BODY);
     assert.equal((await getDb().select().from(externalOAuthAttempts)).length, 0);
 
     const removal = await fetch(`${app.baseUrl}/api/slack-bridge/provisioning/channel-pairs`, {
@@ -689,6 +707,7 @@ test("provisioning rejects malformed pairs and invalid backend projections witho
       body: JSON.stringify({ pairs: [] }),
     });
     assert.equal(malformed.status, 400);
+    assert.deepEqual(await malformed.json(), CHANNEL_PAIRS_INVALID_BODY);
     assert.equal(pairCalls, 0);
 
     const duplicate = await fetch(`${app.baseUrl}/api/slack-bridge/provisioning/channel-pairs`, {
@@ -702,6 +721,7 @@ test("provisioning rejects malformed pairs and invalid backend projections witho
       }),
     });
     assert.equal(duplicate.status, 400);
+    assert.deepEqual(await duplicate.json(), CHANNEL_PAIRS_INVALID_BODY);
     assert.equal(pairCalls, 0);
 
     const removalWithoutEpoch = await fetch(
@@ -715,6 +735,7 @@ test("provisioning rejects malformed pairs and invalid backend projections witho
       },
     );
     assert.equal(removalWithoutEpoch.status, 400);
+    assert.deepEqual(await removalWithoutEpoch.json(), CHANNEL_PAIRS_INVALID_BODY);
     assert.equal(pairCalls, 0);
 
     const duplicateRemoval = await fetch(
@@ -731,6 +752,7 @@ test("provisioning rejects malformed pairs and invalid backend projections witho
       },
     );
     assert.equal(duplicateRemoval.status, 400);
+    assert.deepEqual(await duplicateRemoval.json(), CHANNEL_PAIRS_INVALID_BODY);
     assert.equal(pairCalls, 0);
 
     const malformedDisconnect = await fetch(
@@ -742,6 +764,10 @@ test("provisioning rejects malformed pairs and invalid backend projections witho
       },
     );
     assert.equal(malformedDisconnect.status, 400);
+    assert.deepEqual(await malformedDisconnect.json(), refusal(
+      "slack_bridge_disconnect_invalid",
+      "The disconnect request is not valid: send only the expected connection epoch, as a positive whole number.",
+    ));
     assert.equal(pairCalls, 0);
 
     const invalidProjection = await fetch(`${app.baseUrl}/api/slack-bridge/provisioning`, {
@@ -790,7 +816,7 @@ test("an OAuth callback from a browser that did not start the install is fenced 
         { redirect: "manual", ...(cookie ? { headers: { Cookie: cookie } } : {}) },
       );
       assert.equal(callback.status, 400, `callback with cookie ${cookie ?? "(none)"}`);
-      assert.deepEqual(await callback.json(), { ok: false, code: "slack_oauth_callback_unbound" });
+      assert.deepEqual(await callback.json(), refusal("slack_oauth_callback_unbound", "This Slack sign-in was started in another browser. Finish it there, or start connecting Slack again from the server's settings."));
       assert.match(callback.headers.getSetCookie()[0] ?? "", /^raft_slack_oauth_[0-9a-f]{16}=; Path=\/api\/slack-bridge\/oauth\/callback; Max-Age=0/u);
       // The state is spent: the starter cannot be raced into finishing it later either.
       const replay = await startingBrowserFetch(
@@ -998,6 +1024,7 @@ test("reauthorization URL selects the current team and a different returned team
     assert.equal(rejected.status, 409);
     assert.deepEqual(await rejected.json(), {
       ok: false, code: "external_app_workspace_mismatch",
+      error: "You selected another Slack workspace. Reauthorize the connected workspace, or disconnect it before switching.",
       message: "You selected another Slack workspace. Reauthorize the connected workspace, or disconnect it before switching.",
     });
     assert.deepEqual(await snapshot(), before, "a wrong workspace cannot write an install, credential or association");
@@ -1559,6 +1586,12 @@ test("channel-pair failures return bounded recovery reasons and keep the legacy 
   const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true, slackBridge: runtime({ provisioning }) });
   try {
     const seeded = await seedControlPlane();
+    const sentences = {
+      privacy_mismatch: "Pair a public Raft channel with a public Slack channel, or a private channel with a private one.",
+      not_member: "Invite the Raft app to the selected Slack channel, then refresh and try again.",
+      channel_unavailable: "A selected channel is no longer available. Refresh the channel list and choose again.",
+      provider_unavailable: "Slack's channel list couldn't be loaded. Refresh again in a moment.",
+    } as const;
     for (const reason of ["privacy_mismatch", "not_member", "channel_unavailable", "provider_unavailable", undefined] as const) {
       failureReason = reason;
       const response = await fetch(`${app.baseUrl}/api/slack-bridge/provisioning/channel-pairs`, {
@@ -1569,7 +1602,9 @@ test("channel-pair failures return bounded recovery reasons and keep the legacy 
       assert.equal(response.status, 400);
       assert.match(response.headers.get("cache-control") ?? "", /no-store/);
       assert.deepEqual(await response.json(), {
-        ok: false, code: "external_app_invalid_state", ...(reason ? { reason } : {}),
+        ok: false, code: "external_app_invalid_state",
+        error: reason ? sentences[reason] : "The Slack connection isn't ready for this change. Refresh its status and try again.",
+        ...(reason ? { reason } : {}),
       });
     }
   } finally { await app.close(); }

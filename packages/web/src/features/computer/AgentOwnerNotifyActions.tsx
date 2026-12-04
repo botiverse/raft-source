@@ -76,7 +76,7 @@ export function AgentOwnerNotifyActions({ agent, state, onNotify, testIdPrefix }
       </div>
       {state.failed.has(agent.id) || state.undelivered.has(agent.id) ? (
         <p className="m-0 text-callout text-foreground-muted">
-          <span className="text-danger" role="alert">
+          <span className="text-danger-strong" role="alert">
             {formatMessage({ id: state.undelivered.has(agent.id) ? "machine.othersAgents.notifyNotDelivered" : "machine.othersAgents.notifyFailed" })}
           </span>
         </p>

@@ -7,6 +7,7 @@ import type { DraggableSyntheticListeners } from "@dnd-kit/core";
 import Tooltip from "../../components/ui/Tooltip";
 import { transparentImageBackgroundClass } from "../../utils/imagePreviewStyles";
 import type { PendingFile } from "./composerTypes";
+import { longPressOwnerProps } from "../../lib/longPressOwner";
 
 /**
  * Pressing Remove with the mouse or a finger does not take the focus: the
@@ -87,6 +88,10 @@ export const AttachmentChipBody = memo(function AttachmentChipBody({
       <Tooltip content={preview && onPreview ? formatMessage({ id: "message.composer.previewImage" }) : undefined}>
       <div
         {...listeners}
+        // The drag region: a finger moving from here reorders the chip, so its
+        // tooltip leaves the hold to the drag (DS Tooltip › Touch screens).
+        // The failed cover's reason, outside this region, still opens on a hold.
+        {...longPressOwnerProps(listeners !== undefined)}
         role={preview && onPreview ? "button" : undefined}
         tabIndex={preview && onPreview ? 0 : undefined}
         onClick={preview && onPreview ? handlePreview : undefined}

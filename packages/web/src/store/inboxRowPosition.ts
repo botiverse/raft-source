@@ -47,10 +47,13 @@
  * A thread not listed whose `thread:updated` carries its whole row is
  * inserted by inboxThreadInsert.ts, with its state here (keepRowState).
  *
+ * A row not listed that a `dm:new`, a live message or a reply asks for (inboxUnlistedRow.ts) is re-read
+ * alone and inserted from the answer (requestRowInsert, inboxRowInsert.ts).
+ *
  * Not handled here (the list re-read stays): any other row not listed, a joint
- * conversation (its frontiers are in another server's seq space), my own
- * message with mentions (it may add a mention_action row), and the
- * thread-replies rebaseline. Flag off: nothing
+ * conversation (its frontiers are in another server's seq space), and the
+ * thread-replies rebaseline. #triage:#645: my own message with mentions is
+ * handled like any other: the server produces no mention_action rows. Flag off: nothing
  * here runs, every path is as before.
  */
 import {
@@ -66,6 +69,8 @@ import {
 } from "@botiverse/raft-shared";
 import type {
   ActivityRowAppliedSeq,
+  InboxInsertRefusal,
+  InboxRefreshRefusal,
   ActivityRowRereadReason,
   ActivityRowState,
   ActivityUnreadMessage,
@@ -76,9 +81,8 @@ import type {
 } from "@botiverse/raft-shared";
 import type { StoreApi } from "zustand";
 import api from "../api/client";
-import { isRetractedMessage } from "../components/message/delegatedMessage";
-import type { DelegatedByWire } from "../components/message/delegatedMessage";
 import { isTaskConversationItem, normalizeTaskConversationRow } from "../utils/taskConversation";
+import { withServedTaskWaiting } from "../utils/taskWaiting";
 import { isPageHidden } from "../utils/visiblePoll";
 import { getActivityReadStateRevision, hasActivityReadHold } from "./activityReadState";
 import { CHANNEL_DETAIL_REASON_HEADER } from "./channelDetailReason";
@@ -86,18 +90,24 @@ import { isMessageInMutedActivityRange } from "./channelRealtimeSync";
 import { safeSeqToDecimalString } from "./activitySeq";
 import { touchInboxGroupActivity } from "./inboxGroups";
 import { inboxRowPlaceAt } from "./inboxInsertedThreadRow";
-import { checkRowAnswerDrift, noteInPlaceRow, readPersistedSkipsReread, recordAuditNotJudged, skippedRereadFrontiers, takeInsertedRowKeep } from "./inboxInPlaceUnread";
+import { advancedRow, movedFrontiers, unreadFields } from "./inboxRowAdvance";
+import { insertAnsweredRows } from "./inboxRowInsert";
+import { checkRowAnswerDrift, noteInPlaceRow, readPersistedSkipsReread, recordAuditNotJudged, takeInsertedRowKeep } from "./inboxInPlaceUnread";
 import type { AuditNotJudgedCause, InboxLiveUnread } from "./inboxInPlaceUnread";
 import { getInboxItemKey } from "./inboxItem";
+import { withInboxUnreadSource } from "./inboxUnreadFlipTrace";
 import { clearLedgerReadFolds, rowReadFields, takeLedgerReadEvents } from "./inboxRowReadSeq";
 import type { RowReadEvent } from "./inboxRowReadSeq";
 import { inPlaceUnreadTotals } from "./inboxLivePatch";
-import type { ChannelInboxItem, InboxItem, InboxState, ThreadInboxItem } from "./inboxStore";
+import type { RowInsertPort } from "./inboxRowInsert";
+import type { InboxItem, InboxState } from "./inboxStore";
 import { getPendingReadSeq, useMessageStore } from "./messageStore";
 import type { Message } from "./messageStore";
 import { consumeReadStateSnapshotRows, getAcceptedReadState, getReadStateLedgerGeneration } from "./readStateSync";
+import { peopleActivityRowsOn } from "./quietLine";
 import { INBOX_ROW_POSITION_FLAG_KEY, readServerFeatureFlag } from "./serverFeatureFlags";
 import { registerServerReset } from "./serverResetRegistry";
+import { responseHeader } from "./responseHeader";
 import { useServerStore } from "./serverStore";
 
 type ConversationRow = Exclude<InboxItem, { kind: "mention_action" | "object" }>;
@@ -113,8 +123,8 @@ type InboxStorePort = {
   /** The open-read clock (currentInboxOpenReadClock): a row read captures it when sent. */
   openReadClock: () => number;
   /** The throttled list re-read (requestInboxBackgroundRefresh): a hidden page owes it, a failed row read falls back to it. */
-  listReread: (trigger: InboxRefreshTrigger) => void;
-};
+  listReread: (trigger: InboxRefreshTrigger, refused?: InboxRefreshRefusal, detail?: InboxInsertRefusal) => void;
+} & RowInsertPort;
 
 let port: InboxStorePort | null = null;
 
@@ -227,63 +237,12 @@ export function rowPositionVerdict(row: ConversationRow, message: Message, live:
   const scope: ActivityUnreadScope = row.kind === "thread"
     ? { rowKind: isTaskConversationItem(row) ? "task" : "thread", threadFollowed: row.isFollowing !== false, readOnArrival: !live.counts }
     : { rowKind: row.kind, activityMuted: isMessageInMutedActivityRange(message), readOnArrival: !live.counts };
-  return activityLiveUnread(message as unknown as ActivityUnreadMessage, { type: "user", id: viewer }, scope);
+  // people_activity_rows_v0 for the reader's server, as the server reads it for this row (#324).
+  return activityLiveUnread(message as unknown as ActivityUnreadMessage, { type: "user", id: viewer }, scope, { peopleActivityRows: peopleActivityRowsOn() });
 }
 
 function isJoint(row: ConversationRow): boolean {
   return (row.kind === "thread" ? row.parentChannelType : row.channelType) === "joint";
-}
-
-/** The row at a newer message: its preview, sender and seq (not its unread). */
-function advancedRow(row: ConversationRow, message: Message, seq: string): ConversationRow {
-  const delegatedBy = (message as { delegatedBy?: DelegatedByWire | null }).delegatedBy ?? null;
-  if (row.kind === "thread") {
-    const sameSender = message.senderId === row.latestActivitySenderId && message.senderType === row.latestActivitySenderType;
-    return {
-      ...row,
-      latestActivityPreview: message.content,
-      latestActivitySenderType: message.senderType,
-      latestActivitySenderId: message.senderId,
-      latestActivitySenderName: sameSender ? row.latestActivitySenderName : message.senderName ?? null,
-      latestActivityMessageId: message.id,
-      senderAvatarUrl: sameSender ? row.senderAvatarUrl : null,
-      latestDelegatedBy: delegatedBy,
-      latestRetracted: isRetractedMessage(message),
-      latestActivitySeq: seq,
-      replyCount: row.replyCount + 1,
-      lastActivityAt: message.createdAt,
-      lastReplyAt: message.createdAt,
-    } satisfies ThreadInboxItem;
-  }
-  return {
-    ...row,
-    lastMessageId: message.id,
-    latestActivitySeq: seq,
-    lastMessageAt: message.createdAt,
-    lastMessagePreview: message.content,
-    lastMessageSenderType: message.senderType,
-    lastMessageSenderId: message.senderId,
-    lastMessageSenderName: message.senderName ?? null,
-    latestDelegatedBy: delegatedBy,
-    latestRetracted: isRetractedMessage(message),
-    senderAvatarUrl: message.senderId === row.lastMessageSenderId ? row.senderAvatarUrl : null,
-  } satisfies ChannelInboxItem;
-}
-
-/** The frontiers move with the display seq when they were at it (as step 3b's skipped re-read). */
-function movedFrontiers(row: ConversationRow, seq: string): Partial<ConversationRow> {
-  const shown = row.latestActivitySeq;
-  if (row.readStateLatestActivitySeq !== shown || (row.doneFrontierSeq !== undefined && row.doneFrontierSeq !== shown)) return {};
-  return skippedRereadFrontiers(row, seq);
-}
-
-function unreadFields(before: ConversationRow, after: ActivityRowState, messageId: string): Partial<ConversationRow> {
-  return {
-    unreadCount: after.unreadCount,
-    hasMention: after.hasMention,
-    firstUnreadMessageId: after.unreadCount === 0 ? null : before.unreadCount === 0 ? messageId : before.firstUnreadMessageId,
-    firstMentionMessageId: !after.hasMention ? null : before.hasMention ? before.firstMentionMessageId : messageId,
-  };
 }
 
 /**
@@ -300,7 +259,6 @@ export function receiveLiveByPosition(message: Message, live: InboxLiveUnread | 
     ? item.kind === "thread" && item.threadChannelId === message.channelId
     : (item.kind === "channel" || item.kind === "dm") && item.channelId === message.channelId);
   if (!existing || isJoint(existing)) return false;
-  if (isOwn(message) && (message.mentions ?? []).length > 0) return false;
   const scopeId = scopeOf(existing);
   const seq = canonicalOrNull(safeSeqToDecimalString(message.seq));
   // A message the loaded messages' read-state projection already counted
@@ -335,7 +293,7 @@ export function receiveLiveByPosition(message: Message, live: InboxLiveUnread | 
     ...unreadFields(existing, after, message.id),
   } as ConversationRow;
   noteInPlaceRow(next, live, message, "position", !advances);
-  store.setState((current) => {
+  withInboxUnreadSource("in_place_patch", () => store.setState((current) => {
     const listed = current.items.find((item) => item === existing);
     if (!listed) return current;
     const others = current.items.filter((item) => item !== existing);
@@ -345,7 +303,7 @@ export function receiveLiveByPosition(message: Message, live: InboxLiveUnread | 
       ...inPlaceUnreadTotals(current, next, next.unreadCount - existing.unreadCount),
       ...(advances ? { groups: touchInboxGroupActivity(current.groups, next, message.createdAt) } : {}),
     };
-  });
+  }));
   if (!rereadAsked && store.getState().items.includes(next)) auditLiveApplied(scopeId, next);
   return true;
 }
@@ -378,9 +336,9 @@ export function readPersistedByPosition(row: ConversationRow): void {
   }
   keepRowState(scopeId, result.row);
   if (result.row.unreadCount === row.unreadCount && result.row.hasMention === row.hasMention) return;
-  port?.store.setState((current) => ({
+  withInboxUnreadSource("local_read", () => port?.store.setState((current) => ({
     items: current.items.map((item) => (item === row ? { ...row, ...unreadFields(row, result.row, "") } as ConversationRow : item)),
-  }));
+  })));
 }
 
 /** A read or Mark as Unread event for the scope's kept state (the listed row's, else the state kept for it). */
@@ -438,12 +396,13 @@ function mergeServedRow(current: ConversationRow, served: ConversationRow, pa: s
   const answer = { unreadCount: served.unreadCount, hasMention: served.hasMention, position: pa, mentionOnly: served.unreadCount === 0 && served.hasMention };
   const result = reduceActivityRow(before, { type: "answer", row: answer });
   if (result.reread) requestRowReread(scopeId, REREAD_TRIGGER[result.rereadReason ?? "inversion"]);
-  if (result.row === before) return { row: current, kept: true, note };
+  // A task's `waiting` is state, read fresh with every answer: the row shown takes it either way (utils/taskWaiting.ts).
+  if (result.row === before) return { row: withServedTaskWaiting(current, served), kept: true, note };
   keepRowState(scopeId, result.row);
   // A row shown at a newer message than the answer keeps what it shows (preview, order, frontiers).
   const shown = canonicalOrNull(current.latestActivitySeq);
   const newer = shown !== null && pa !== null && compareActivityRowSeq(shown, pa) > 0;
-  const base = newer ? current : served;
+  const base = newer ? withServedTaskWaiting(current, served) : served;
   const extra = result.row.unreadCount !== served.unreadCount || result.row.hasMention !== served.hasMention;
   return {
     kept: newer,
@@ -547,7 +506,11 @@ const ROW_IDS_MAX = 50;
  * Rows waiting for a read: the first trigger each was asked for with, how
  * many asks it stands for, and for an audit the row as the patch left it.
  */
-type PendingRow = { trigger: InboxRefreshTrigger; asks: number; audit?: ConversationRow; followup?: boolean };
+type PendingRow = { trigger: InboxRefreshTrigger; asks: number; audit?: ConversationRow; followup?: boolean; insert?: RowInsertAsk };
+/** A row asked for with requestRowInsert: inserted if answered and not listed; `retries`: answers that left it out so far. */
+type RowInsertAsk = { retries: number };
+/** Answers that may leave an insert ask's row out (the view behind the write) before it is taken as not this person's. */
+export const ROW_INSERT_RETRIES = 2;
 const pendingRows = new Map<string, PendingRow>();
 /** The rows of each read in flight, as they were asked for (the answer judges them). */
 const inFlightRows = new Set<string>();
@@ -574,9 +537,28 @@ export function requestRowReread(scopeId: string, trigger: InboxRefreshTrigger):
   if (pending?.audit) {
     recordAuditNotJudged(pending.audit, "superseded_by_reread");
     pendingRows.set(scopeId, { trigger, asks: 1 });
-  } else if (pending) pending.asks += 1;
-  else pendingRows.set(scopeId, { trigger, asks: 1 });
+  } else if (pending) {
+    pending.asks += 1;
+    // A follow-unknown ask keeps its trigger (the read says why it was asked).
+    if (trigger === "row_follow_unknown") pending.trigger = trigger;
+  } else pendingRows.set(scopeId, { trigger, asks: 1 });
   scheduleFlush();
+}
+
+/**
+ * #triage:#618: re-read this one row (requestRowReread) and, when the answer
+ * has it and the loaded list does not, insert it at its place instead of
+ * re-reading the whole list (insertAnsweredRows). An answer without it is
+ * asked again, up to ROW_INSERT_RETRIES times (the read model lags the write
+ * by ~1-2 s); left out each time, it is not this person's row and nothing
+ * more is read. A row that cannot be
+ * inserted re-reads the list (`X-Raft-Fetch-Refused: not_listed` with the
+ * cause in the detail header), as the list read this replaces did.
+ */
+export function requestRowInsert(scopeId: string, trigger: InboxRefreshTrigger, retries = 0): void {
+  const prior = pendingRows.get(scopeId)?.insert;
+  requestRowReread(scopeId, trigger);
+  pendingRows.get(scopeId)!.insert = { retries: Math.max(retries, prior?.retries ?? 0) };
 }
 
 /**
@@ -665,7 +647,10 @@ async function flushRowRereads(): Promise<void> {
     // A read changed under it: the answer may predate it; ask again (an audit is not judged).
     if (revision !== getActivityReadStateRevision()) {
       if (audit) notJudged(ready, "read_changed", backend);
-      else for (const scopeId of ids) requestRowReread(scopeId, trigger);
+      else for (const [scopeId, entry] of ready) {
+        if (entry.insert) requestRowInsert(scopeId, entry.trigger, entry.insert.retries);
+        else requestRowReread(scopeId, entry.trigger);
+      }
       return;
     }
     applyRowAnswer(serverId, response?.data?.items ?? [], ledgerGeneration, sentAt, new Map(ready), backend);
@@ -678,14 +663,6 @@ async function flushRowRereads(): Promise<void> {
       if (pendingRows.size > 0) scheduleFlush();
     }
   }
-}
-
-/** A response header from axios' AxiosHeaders or a plain (test) object, unchanged; null when absent. */
-function responseHeader(headers: unknown, name: string): string | null {
-  if (!headers || typeof headers !== "object") return null;
-  const getter = (headers as { get?: unknown }).get;
-  const value = typeof getter === "function" ? (getter as (key: string) => unknown).call(headers, name) : (headers as Record<string, unknown>)[name];
-  return typeof value === "string" && value !== "" ? value : null;
 }
 
 type ServedConversationRow = ConversationRow & { readState?: InboxScopeReadFrontier };
@@ -711,6 +688,8 @@ function auditRowMoved(audited: ConversationRow, current: ConversationRow): bool
  * rows it cannot see, Done, archived or gone are left out, with no error), so
  * an asked-for row missing from the answer is one the list no longer has:
  * the list is re-read (`row_missing`) rather than keep a row that is stale.
+ * A row asked for with requestRowInsert (a `row_follow_unknown` thread too)
+ * answered but not listed here is inserted (inboxRowInsert.ts).
  * An audited row the answer does not judge is recorded not judged
  * (`row_missing`: left out; `row_unlisted`: answered, no longer listed here).
  */
@@ -727,15 +706,20 @@ function applyRowAnswer(
     .filter((row): row is ServedConversationRow => !!row && typeof row === "object" && (row as InboxItem).kind !== "object")
     .map((row) => normalizeTaskConversationRow(row) as ServedConversationRow);
   const returned = new Set(rows.map(scopeOf));
-  const listed = new Set(port.store.getState().items.filter(isConversation).map(scopeOf));
+  const { store } = port;
+  const listed = new Set(store.getState().items.filter(isConversation).map(scopeOf));
   if ([...asked.keys()].some((scopeId) => !returned.has(scopeId) && listed.has(scopeId))) port.listReread("row_missing");
+  // An insert ask the answer left out: the view may be behind the write; again, then it is not this person's row.
+  for (const [scopeId, entry] of asked) {
+    if (entry.insert && entry.insert.retries < ROW_INSERT_RETRIES && !returned.has(scopeId) && !listed.has(scopeId)) requestRowInsert(scopeId, entry.trigger, entry.insert.retries + 1);
+  }
   const outcomes = consumeReadStateSnapshotRows(serverId, rows.map((row) => ({ scopeId: scopeOf(row), readState: row.readState })), { ledgerGenerationAtRequest: ledgerGeneration });
   const items = rows.map(({ readState: _readState, ...row }, index) => ({ ...row, readStateLatestActivitySeq: outcomes[index]?.latestActivitySeq ?? null }) as InboxItem);
   const held = port.holds(serverId, items, rows.map((row) => row.readState), sentAt);
   const servedSeq = new Map(rows.map((row) => [getInboxItemKey(row), canonicalOrNull(row.latestActivitySeq)]));
   const judged = new Set<string>();
   const followups: Array<[string, ConversationRow]> = [];
-  port.store.setState((state) => {
+  withInboxUnreadSource("background_reread", () => store.setState((state) => {
     let delta = 0;
     const kept = new Set<InboxItem>();
     const answered = new Map(held.filter(isConversation).map((row) => [getInboxItemKey(row), row]));
@@ -760,7 +744,8 @@ function applyRowAnswer(
       totalUnreadCount: Math.max(0, state.totalUnreadCount + delta),
       activeUnreadCount: Math.max(0, state.activeUnreadCount + delta),
     };
-  });
+  }));
+  insertAnsweredRows(port, held.filter((row): row is ConversationRow => isConversation(row) && !listed.has(scopeOf(row)) && asked.get(scopeOf(row))?.insert !== undefined).map((row) => [row, asked.get(scopeOf(row))!.trigger]));
   for (const [scopeId, entry] of asked) {
     if (entry.audit && !judged.has(scopeId)) recordAuditNotJudged(entry.audit, returned.has(scopeId) ? "row_unlisted" : "row_missing", backend, entry.followup ? ";followup=1" : "");
   }

@@ -46,9 +46,11 @@ async function fullSeats(serverId: string, executor: DatabaseExecutor = getDb())
   const entitlement = await getServerBillingEntitlement(executor, serverId);
   const seats = entitlement.capacity.maxUniversalSeats;
   if (seats === -1) return null;
-  const usage = await getServerBillingUsage(executor, serverId);
-  const state = getBillingCapacityLimitState(entitlement.capacity, usage, "human");
-  return state.reached && state.limitType === "universal" ? { seats, humans: usage.humans, agents: usage.agents } : null;
+  const usage = await getServerBillingUsage(executor, serverId, entitlement.pricing);
+  const state = getBillingCapacityLimitState(entitlement.capacity, usage, "human", entitlement.pricing);
+  return state.reached && state.limitType === "universal"
+    ? { seats, humans: usage.humans, agents: usage.agents, pricing: entitlement.pricing }
+    : null;
 }
 
 async function outOfSeatsForAPerson(serverId: string, executor: DatabaseExecutor = getDb()): Promise<boolean> {

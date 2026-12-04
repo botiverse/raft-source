@@ -16,10 +16,13 @@ import {
   AgentMigrationChunkDigestMismatchError,
   AgentMigrationWholeBundleDigestMismatchError,
   AgentMigrationWorkspaceConflictError,
+  assertAgentMigrationWorkspaceMayFit,
   classifyAgentMigrationTargetResidue,
   missingAgentMigrationChunks,
   pipeFileExactly,
   readFileExactly,
+  AGENT_MIGRATION_DIRECTORY_MODES_PATH,
+  restoreAgentMigrationDirectoryModes,
   stageAndCommitAgentMigrationResumableBundle,
   type AgentMigrationPlacementStep,
   streamAgentMigrationResumableBundle,
@@ -29,6 +32,7 @@ import {
   type AgentMigrationControlManifest,
   type StreamAgentMigrationResumableBundleInput,
 } from "./agentMigrationResumableBundle";
+import { readAgentMigrationBundle, readVerifiedAgentMigrationChunks } from "@botiverse/raft-shared/src/agentMigrationBundleReader";
 import { AgentMigrationKeyPathUnreadableError } from "./agentMigrationExport";
 import { AgentMigrationObjectStoreEntryCountLimitError } from "./agentMigrationObjectStoreBundle";
 import { archiveCompletedAgentMigrationSourceWorkspace } from "./agentMigrationWorkspaceArchive";
@@ -57,7 +61,7 @@ test("resumable chunks reuse verified receipts and commit the staged workspace a
       chunkSizeBytes: 1024 * 1024,
     });
     assert.ok(built.control.bundle.chunks.length >= 3);
-    assert.equal(built.control.archive.entryCount, 4);
+    assert.equal(built.control.archive.entryCount, 5, "4 workspace entries and the directory-modes entry");
     assert.equal(built.control.transferSummary.includedFileCount, built.control.archive.entryCount);
     assert.equal(built.control.transferSummary.includedBytes, built.control.archive.expandedBytes);
     assert.deepEqual(Object.keys(built.control.transferSummary).sort(), [
@@ -165,7 +169,7 @@ test("resumable chunks reuse verified receipts and commit the staged workspace a
       maxBytes: 8 * 1024 * 1024,
       chunkSizeBytes: 1024 * 1024,
     });
-    assert.equal(rebuilt.control.archive.entryCount, 4, "prior transport marker is never copied as user content");
+    assert.equal(rebuilt.control.archive.entryCount, 5, "prior transport marker is never copied as user content");
 
     const returnResidue = await classifyAgentMigrationTargetResidue({
       control: rebuilt.control,
@@ -574,12 +578,12 @@ function transferSummaryForArchive(includedFileCount: number, includedBytes: num
   };
 }
 
-async function tarGzip(entry: {
+async function tarGzip(...entries: {
   name: string;
   type: "file" | "symlink" | "link";
   linkname?: string;
   body: Buffer;
-}): Promise<Buffer> {
+}[]): Promise<Buffer> {
   const tarPack = pack();
   const chunks: Buffer[] = [];
   const completion = new Promise<Buffer>((resolve, reject) => {
@@ -587,12 +591,14 @@ async function tarGzip(entry: {
     tarPack.on("end", () => resolve(gzipSync(Buffer.concat(chunks))));
     tarPack.on("error", reject);
   });
-  tarPack.entry({
-    name: entry.name,
-    type: entry.type,
-    linkname: entry.linkname,
-    size: entry.body.byteLength,
-  }, entry.body);
+  for (const entry of entries) {
+    tarPack.entry({
+      name: entry.name,
+      type: entry.type,
+      linkname: entry.linkname,
+      size: entry.body.byteLength,
+    }, entry.body);
+  }
   tarPack.finalize();
   return await completion;
 }
@@ -784,9 +790,9 @@ test("a streamed bundle commits on the target with its transfer summary", async 
     assert.ok(streamed.maxInFlight > 1, "chunks upload concurrently");
     assert.ok(streamed.maxInFlight <= 3, "at most three chunks are held for upload");
     assert.deepEqual([...streamed.uploaded.keys()].sort((a, b) => a - b), streamed.control.bundle.chunks.map((chunk) => chunk.index));
-    assert.equal(streamed.control.archive.entryCount, 5);
+    assert.equal(streamed.control.archive.entryCount, 6, "5 workspace entries and the directory-modes entry");
     assert.deepEqual(streamed.control.transferSummary, {
-      includedFileCount: 5,
+      includedFileCount: 6,
       includedBytes: streamed.control.archive.expandedBytes,
       excludedRegenerableCount: 1,
       excludedRegenerableByCategory: { thirdPartyDependencies: 1, caches: 0, buildArtifacts: 0, otherRegenerable: 0 },
@@ -800,7 +806,8 @@ test("a streamed bundle commits on the target with its transfer summary", async 
     assert.deepEqual(reports.filter((report) => report.phase === "packing").at(-1), {
       phase: "packing",
       files: 5,
-      bytes: streamed.control.archive.expandedBytes,
+      // Progress counts workspace files; the directory-modes entry is not one.
+      bytes: 2_500_017,
     });
     assert.equal(reports.some((report) => report.phase === "hashing"), false, "nothing is re-read after packing");
 
@@ -874,7 +881,7 @@ test("unsafe symlink targets are never bundled", async () => {
       await symlink(target, path.join(workspace, `unsafe-link-${index}`));
     }
     const streamed = await streamToMemory(workspace);
-    assert.equal(streamed.control.archive.entryCount, 2);
+    assert.equal(streamed.control.archive.entryCount, 3, "2 links and the directory-modes entry");
     const tarBytes = gunzipSync(Buffer.concat(streamed.control.bundle.chunks.map((chunk) => streamed.uploaded.get(chunk.index)!)));
     assert.ok(tarBytes.includes("workspace/nested/safe-link"));
     assert.ok(tarBytes.includes("../target-file"));
@@ -921,18 +928,48 @@ test("unreadable files and directories are left behind, and named only for ends 
     await chmod(lockedDir, 0o000);
 
     const named = await streamToMemory(workspace, { reportSkippedUnreadable: () => true }, 0);
-    assert.equal(named.control.transferSummary.includedFileCount, 2, "MEMORY.md and kept.txt only");
+    assert.equal(named.control.transferSummary.includedFileCount, 3, "MEMORY.md, kept.txt and the directory-modes entry only");
     assert.deepEqual(named.control.transferSummary.skippedUnreadable, {
       count: 3,
       paths: ["a-small.txt", "docker-data/", "gradle/daemon.out.log"],
     });
 
     const older = await streamToMemory(workspace, { reportSkippedUnreadable: () => false }, 0);
-    assert.equal(older.control.transferSummary.includedFileCount, 2, "skipped either way");
+    assert.equal(older.control.transferSummary.includedFileCount, 3, "skipped either way");
     assert.equal("skippedUnreadable" in older.control.transferSummary, false, "an older end gets the summary it always got");
   } finally {
     for (const locked of [lockedFile, lockedSmall]) await chmod(locked, 0o644).catch(() => undefined);
     await chmod(lockedDir, 0o755).catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("ignore lines that were not applied are named in the summary only when both ends accept it, and returned for the log either way", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "migration-streamed-not-applied-"));
+  const workspace = path.join(root, "agents", "agent-not-applied");
+  try {
+    await mkdir(path.join(workspace, "wt-a"), { recursive: true });
+    await writeFile(path.join(workspace, "MEMORY.md"), "memory\n");
+    await writeFile(path.join(workspace, "wt-a", "f.txt"), "x");
+    await writeFile(path.join(workspace, "kept.txt"), "k");
+    await writeFile(path.join(workspace, ".raftbackupignore"), ["wt-*/", "data/[ab]", "*"].join("\n"));
+    await writeFile(path.join(workspace, ".raftmigrateignore"), "**/drizzle\n");
+    const expected = [
+      { source: "agentFile", line: "data/[ab]", reason: "pattern" },
+      { source: "agentFile", line: "*", reason: "too_broad" },
+      { source: "legacyFile", line: "**/drizzle", reason: "pattern" },
+    ];
+
+    const named = await streamToMemory(workspace, { reportIgnoreLinesNotApplied: () => true }, 0);
+    assert.deepEqual(named.control.transferSummary.ignoreLinesNotApplied, { count: 3, lines: expected });
+    assert.deepEqual(named.ignoreLinesNotApplied, expected);
+    assert.equal(named.control.transferSummary.excludedIgnored?.count, 1, "wt-a/ through wt-*/");
+
+    const older = await streamToMemory(workspace, { reportIgnoreLinesNotApplied: () => false }, 0);
+    assert.equal("ignoreLinesNotApplied" in older.control.transferSummary, false, "an older end gets the summary it always got");
+    assert.deepEqual(older.ignoreLinesNotApplied, expected, "still logged");
+    assert.equal(older.control.transferSummary.excludedIgnored?.count, 1, "applied the same either way");
+  } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -1059,8 +1096,103 @@ test("a workspace that compresses under the byte limit but is over the summary's
         assert.ok(error instanceof Error);
         assert.match(
           error.message,
-          /^MIGRATION_OBJECT_STORE_BUNDLE_TOO_LARGE:actualBytes=4500001:maxBytes=2000000:topEntries=z%2F,3000000;a%2F,1500000;MEMORY\.md,1$/,
+          /^MIGRATION_OBJECT_STORE_BUNDLE_TOO_LARGE:actualBytes=45001\d\d:maxBytes=2000000:topEntries=z%2F,3000000;a%2F,1500000;MEMORY\.md,1$/,
         );
+        return true;
+      },
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("the early size check fails a workspace whose uncompressed size is over the cap and its margin, naming the largest paths", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "migration-early-too-large-"));
+  try {
+    await mkdir(path.join(root, "a"), { recursive: true });
+    await mkdir(path.join(root, "z"), { recursive: true });
+    await writeFile(path.join(root, "a", "1.bin"), Buffer.alloc(1_000_000));
+    await writeFile(path.join(root, "z", "1.bin"), Buffer.alloc(1_000_000));
+    await writeFile(path.join(root, "z", "2.bin"), Buffer.alloc(1_000_000));
+    await writeFile(path.join(root, "MEMORY.md"), "m");
+    await writeFile(path.join(root, ".env"), "SECRET=1");
+    await assert.rejects(
+      assertAgentMigrationWorkspaceMayFit({ workspacePath: root, maxExpandedBytes: 2_000_000 }),
+      (error: unknown) => {
+        assert.ok(error instanceof Error);
+        // The same wire format the packing checks send (receipt lines, "leave out" choices).
+        assert.match(
+          error.message,
+          /^MIGRATION_OBJECT_STORE_BUNDLE_TOO_LARGE:actualBytes=3000009:maxBytes=2000000:topEntries=z%2F,2000000;a%2F,1000000;(MEMORY\.md|other%2F),\d+$/,
+        );
+        assert.doesNotMatch(error.message, /\.env/);
+        return true;
+      },
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("the early size check does not fail a workspace that would fit after compression, nor one only inside the margin", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "migration-early-fits-"));
+  try {
+    await mkdir(path.join(root, "a"), { recursive: true });
+    // 3 MB of zeros: far over a 1 MB compressed cap, yet it compresses under it.
+    await writeFile(path.join(root, "a", "zeros.bin"), Buffer.alloc(3_000_000));
+    await writeFile(path.join(root, "MEMORY.md"), "m");
+    const measured = await assertAgentMigrationWorkspaceMayFit({ workspacePath: root, maxExpandedBytes: 100_000_000 });
+    assert.deepEqual(measured, { entries: 2, bytes: 3_000_001 });
+    const streamed = await streamToMemory(root, { maxBytes: 1_000_000, maxExpandedBytes: 100_000_000 });
+    assert.ok(streamed.control.bundle.totalBytes < 1_000_000);
+
+    // Over the uncompressed cap, but within the margin (the agent may still
+    // delete files before the pack): left to the exact check after packing.
+    await assertAgentMigrationWorkspaceMayFit({ workspacePath: root, maxExpandedBytes: 2_900_000 });
+    // A walk that fails says nothing about size; packing meets it as before.
+    assert.equal(await assertAgentMigrationWorkspaceMayFit({ workspacePath: path.join(root, "missing") }), null);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("the early size check ends with the cancel, not a size answer, when the migration is cancelled during the walk", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "migration-early-cancel-"));
+  try {
+    await mkdir(path.join(root, "a"), { recursive: true });
+    await writeFile(path.join(root, "a", "1.bin"), Buffer.alloc(3_000_000));
+    await writeFile(path.join(root, "MEMORY.md"), "m");
+    const cancel = new AbortController();
+    cancel.abort(new Error("MIGRATION_TEST_CANCELLED"));
+    await assert.rejects(
+      assertAgentMigrationWorkspaceMayFit({ workspacePath: root, maxExpandedBytes: 1_000_000, signal: cancel.signal }),
+      /^Error: MIGRATION_TEST_CANCELLED$/,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("the early size check leaves out ignored, user-ignored and regenerable paths, and counts entries like the packing walk", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "migration-early-ignored-"));
+  try {
+    for (const dir of ["wt-old", "left-out", "node_modules", "keep"]) await mkdir(path.join(root, dir), { recursive: true });
+    await writeFile(path.join(root, "wt-old", "big.bin"), Buffer.alloc(3_000_000));
+    await writeFile(path.join(root, "left-out", "big.bin"), Buffer.alloc(3_000_000));
+    await writeFile(path.join(root, "node_modules", "big.js"), Buffer.alloc(3_000_000));
+    await writeFile(path.join(root, "keep", "small.txt"), "x");
+    await writeFile(path.join(root, "MEMORY.md"), "m");
+    await writeFile(path.join(root, ".raftbackupignore"), "wt-*/\n");
+    await writeFile(path.join(root, ".raftbackupignore.user"), "left-out/\n");
+    const measured = await assertAgentMigrationWorkspaceMayFit({ workspacePath: root, maxExpandedBytes: 1_000_000, maxEntries: 5 });
+    assert.ok(measured && measured.bytes < 1_000, `measured ${measured?.bytes} bytes`);
+
+    await assert.rejects(
+      assertAgentMigrationWorkspaceMayFit({ workspacePath: root, maxEntries: 2 }),
+      (error: unknown) => {
+        assert.ok(error instanceof AgentMigrationObjectStoreEntryCountLimitError);
+        assert.equal(error.entryCount, measured.entries);
+        assert.equal(error.maxEntries, 2);
         return true;
       },
     );
@@ -1237,6 +1369,237 @@ test("a chunk stream that breaks mid-body leaves no partial file; a digest misma
     });
     assert.equal(stored.outcome, "stored");
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+/** Stores every chunk of a streamed bundle on the target and stages it. */
+async function stageStreamed(built: Awaited<ReturnType<typeof buildBundle>>, targetHome: string, finalWorkspacePath: string) {
+  const residue = await classifyAgentMigrationTargetResidue({
+    control: built.control,
+    slockHome: targetHome,
+    finalWorkspacePath,
+  });
+  const chunksDirectory = path.join(residue.generationRootPath, "chunks");
+  for (const chunk of built.control.bundle.chunks) {
+    await verifyAndStoreAgentMigrationChunk({ control: built.control, chunkIndex: chunk.index, chunk: built.openChunk(chunk.index), chunksDirectory });
+  }
+  return await stageAndCommitAgentMigrationResumableBundle({
+    control: built.control,
+    controlSha256: built.controlSha256,
+    slockHome: targetHome,
+    chunksDirectory,
+    finalWorkspacePath,
+  });
+}
+
+async function permissionBits(filePath: string): Promise<number> {
+  return (await stat(filePath)).mode & 0o777;
+}
+
+/** Makes every directory under `root` writable again, so `rm` can clean up after 500 directories. */
+async function unlockTree(root: string): Promise<void> {
+  const entries = await readdir(root, { withFileTypes: true, recursive: true }).catch(() => []);
+  await chmod(root, 0o755).catch(() => undefined);
+  for (const entry of entries) {
+    if (entry.isDirectory()) await chmod(path.join(entry.parentPath, entry.name), 0o755).catch(() => undefined);
+  }
+}
+
+test("directory modes round-trip: 700 and 755 directories keep their modes, 500 parents still receive their files and arrive owner-writable (700), empty directories arrive", { skip: process.platform === "win32" }, async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "migration-directory-modes-"));
+  const workspace = path.join(root, "source", "agents", "agent-modes");
+  const targetHome = path.join(root, "target");
+  const finalWorkspace = path.join(targetHome, "agents", "agent-modes");
+  try {
+    await mkdir(path.join(workspace, "credentials", "vault"), { recursive: true });
+    await mkdir(path.join(workspace, "tools", "bin"), { recursive: true });
+    await mkdir(path.join(workspace, "locked", "inner"), { recursive: true });
+    await mkdir(path.join(workspace, "empty"), { recursive: true });
+    await writeFile(path.join(workspace, "MEMORY.md"), "m\n");
+    await writeFile(path.join(workspace, "credentials", "vault", "token"), "secret\n", { mode: 0o600 });
+    await writeFile(path.join(workspace, "tools", "bin", "run.sh"), "#!/bin/sh\n", { mode: 0o755 });
+    await writeFile(path.join(workspace, "locked", "a.txt"), "a\n");
+    await writeFile(path.join(workspace, "locked", "inner", "b.txt"), "b\n");
+    await chmod(path.join(workspace, "credentials"), 0o700);
+    await chmod(path.join(workspace, "credentials", "vault"), 0o700);
+    await chmod(path.join(workspace, "tools"), 0o755);
+    await chmod(path.join(workspace, "tools", "bin"), 0o755);
+    await chmod(path.join(workspace, "empty"), 0o750);
+    await chmod(path.join(workspace, "locked", "inner"), 0o500);
+    await chmod(path.join(workspace, "locked"), 0o500);
+
+    const built = await buildBundle({ workspacePath: workspace, ...streamIdentity, targetMachineId: "target-machine" });
+    const committed = await stageStreamed(built, targetHome, finalWorkspace);
+    assert.equal(committed.outcome, "committed");
+
+    assert.equal(await permissionBits(path.join(finalWorkspace, "credentials")), 0o700);
+    assert.equal(await permissionBits(path.join(finalWorkspace, "credentials", "vault")), 0o700);
+    assert.equal(await permissionBits(path.join(finalWorkspace, "tools")), 0o755);
+    assert.equal(await permissionBits(path.join(finalWorkspace, "tools", "bin")), 0o755);
+    assert.equal(await permissionBits(path.join(finalWorkspace, "locked")), 0o700);
+    assert.equal(await permissionBits(path.join(finalWorkspace, "locked", "inner")), 0o700);
+    assert.equal(await permissionBits(path.join(finalWorkspace, "empty")), 0o750);
+    assert.deepEqual(await readdir(path.join(finalWorkspace, "empty")), []);
+    assert.equal(await readFile(path.join(finalWorkspace, "locked", "inner", "b.txt"), "utf8"), "b\n");
+    assert.equal(await readFile(path.join(finalWorkspace, "credentials", "vault", "token"), "utf8"), "secret\n");
+    assert.equal(await permissionBits(path.join(finalWorkspace, "credentials", "vault", "token")), 0o600);
+    assert.equal(await permissionBits(path.join(finalWorkspace, "tools", "bin", "run.sh")), 0o755);
+    // The modes list is kept out of the workspace: only the commit marker is there.
+    assert.deepEqual(await readdir(path.join(finalWorkspace, ".raft-migration")), [path.basename(AGENT_MIGRATION_COMMIT_MARKER_PATH)]);
+
+    // Moving on again from the new home packs a fresh list, not a stale copy.
+    const again = await buildBundle({ workspacePath: finalWorkspace, ...streamIdentity, migrationId: "migration-again", sourceMachineId: "target-machine", targetMachineId: "third-machine" });
+    assert.equal(again.control.archive.entryCount, built.control.archive.entryCount);
+  } finally {
+    await unlockTree(root);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a new source's bundle still imports on an older target: the reader takes the modes list as a plain file", { skip: process.platform === "win32" }, async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "migration-directory-modes-old-target-"));
+  const workspace = path.join(root, "agents", "agent-old-target");
+  try {
+    await mkdir(path.join(workspace, "credentials"), { recursive: true });
+    await chmod(path.join(workspace, "credentials"), 0o700);
+    await writeFile(path.join(workspace, "credentials", "token"), "t\n");
+    const built = await buildBundle({ workspacePath: workspace });
+    // An older target validates the manifest unchanged and reads every entry with
+    // the shared reader (unchanged by this feature), writing each file it gets.
+    validateAgentMigrationControlManifest(built.control);
+    const seen: Array<{ path: string; type: string }> = [];
+    await readAgentMigrationBundle({
+      control: built.control,
+      chunks: readVerifiedAgentMigrationChunks(built.control, (chunk) => built.openChunk(chunk.index)),
+      onEntry: async (entry) => {
+        seen.push({ path: entry.relativePath, type: entry.type });
+        if (entry.type === "file") for await (const _part of entry.stream) { /* drain */ }
+      },
+    });
+    assert.deepEqual(seen, [
+      { path: "credentials/token", type: "file" },
+      { path: AGENT_MIGRATION_DIRECTORY_MODES_PATH, type: "file" },
+    ]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("an older source's bundle (no modes list) imports on a new target with default directory modes", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "migration-directory-modes-old-source-"));
+  try {
+    const body = Buffer.from("x\n");
+    const bundle = await tarGzip({ name: "workspace/nested/dir/file.txt", type: "file", body });
+    const control = controlForBundle(bundle, { entryCount: 1, expandedBytes: body.byteLength, maxEntryBytes: body.byteLength });
+    const finalWorkspacePath = path.join(root, "agents", "agent");
+    const residue = await classifyAgentMigrationTargetResidue({ control, slockHome: root, finalWorkspacePath });
+    const chunksDirectory = path.join(residue.generationRootPath, "chunks");
+    await verifyAndStoreAgentMigrationChunk({ control, chunkIndex: 0, chunk: Readable.from([bundle]), chunksDirectory });
+    const committed = await stageAndCommitAgentMigrationResumableBundle({ control, slockHome: root, chunksDirectory, finalWorkspacePath });
+    assert.equal(committed.outcome, "committed");
+    assert.equal(await readFile(path.join(finalWorkspacePath, "nested", "dir", "file.txt"), "utf8"), "x\n");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a modes list with an unsafe path fails the import", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "migration-directory-modes-unsafe-"));
+  try {
+    for (const directoryPath of ["../outside", "/abs", "a/../../b", "a//b"]) {
+      const body = Buffer.from(JSON.stringify({
+        schemaVersion: "agent-migration-directory-modes/v1",
+        migrationId: baseControl().identity.migrationId,
+        directories: [{ path: directoryPath, mode: 0o700 }],
+      }));
+      const bundle = await tarGzip({ name: `workspace/${AGENT_MIGRATION_DIRECTORY_MODES_PATH}`, type: "file", body });
+      const control = controlForBundle(bundle, { entryCount: 1, expandedBytes: body.byteLength, maxEntryBytes: body.byteLength });
+      const home = path.join(root, encodeURIComponent(directoryPath));
+      const finalWorkspacePath = path.join(home, "agents", "agent");
+      const residue = await classifyAgentMigrationTargetResidue({ control, slockHome: home, finalWorkspacePath });
+      const chunksDirectory = path.join(residue.generationRootPath, "chunks");
+      await verifyAndStoreAgentMigrationChunk({ control, chunkIndex: 0, chunk: Readable.from([bundle]), chunksDirectory });
+      await assert.rejects(
+        stageAndCommitAgentMigrationResumableBundle({ control, slockHome: home, chunksDirectory, finalWorkspacePath }),
+        /MIGRATION_DIRECTORY_MODES_INVALID/,
+        directoryPath,
+      );
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a modes list packed by another migration (stale, carried by an older daemon) is ignored: nothing is created or chmodded", { skip: process.platform === "win32" }, async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "migration-directory-modes-stale-"));
+  try {
+    const stale = Buffer.from(JSON.stringify({
+      schemaVersion: "agent-migration-directory-modes/v1",
+      migrationId: "an-earlier-migration",
+      directories: [{ path: "gone", mode: 0o700 }, { path: "kept", mode: 0o701 }],
+    }));
+    const file = Buffer.from("x\n");
+    const bundle = await tarGzip(
+      { name: "workspace/kept/file.txt", type: "file", body: file },
+      { name: `workspace/${AGENT_MIGRATION_DIRECTORY_MODES_PATH}`, type: "file", body: stale },
+    );
+    const control = controlForBundle(bundle, {
+      entryCount: 2,
+      expandedBytes: file.byteLength + stale.byteLength,
+      maxEntryBytes: stale.byteLength,
+    });
+    assert.notEqual(control.identity.migrationId, "an-earlier-migration");
+    const finalWorkspacePath = path.join(root, "agents", "agent");
+    const residue = await classifyAgentMigrationTargetResidue({ control, slockHome: root, finalWorkspacePath });
+    const chunksDirectory = path.join(residue.generationRootPath, "chunks");
+    await verifyAndStoreAgentMigrationChunk({ control, chunkIndex: 0, chunk: Readable.from([bundle]), chunksDirectory });
+    const committed = await stageAndCommitAgentMigrationResumableBundle({ control, slockHome: root, chunksDirectory, finalWorkspacePath });
+    assert.equal(committed.outcome, "committed");
+    assert.equal(await readFile(path.join(finalWorkspacePath, "kept", "file.txt"), "utf8"), "x\n");
+    await assert.rejects(stat(path.join(finalWorkspacePath, "gone")), { code: "ENOENT" });
+    assert.notEqual(await permissionBits(path.join(finalWorkspacePath, "kept")), 0o701);
+    await assert.rejects(stat(path.join(finalWorkspacePath, AGENT_MIGRATION_DIRECTORY_MODES_PATH)), { code: "ENOENT" });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("restoring directory modes never creates or changes anything through a symlink", { skip: process.platform === "win32" }, async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "migration-directory-modes-symlink-"));
+  const workspace = path.join(root, "workspace");
+  const outside = path.join(root, "outside");
+  try {
+    await mkdir(workspace, { recursive: true });
+    await mkdir(outside, { recursive: true });
+    await chmod(outside, 0o755);
+    await symlink(outside, path.join(workspace, "link"));
+    await restoreAgentMigrationDirectoryModes(workspace, [
+      { path: "link", mode: 0o700 },
+      { path: "link/made", mode: 0o700 },
+      { path: "real", mode: 0o711 },
+    ]);
+    assert.equal(await permissionBits(outside), 0o755);
+    assert.deepEqual(await readdir(outside), []);
+    assert.equal(await permissionBits(path.join(workspace, "real")), 0o711);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a Windows source writes no modes list", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "migration-directory-modes-win32-"));
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  try {
+    await mkdir(path.join(root, "dir"), { recursive: true });
+    await writeFile(path.join(root, "dir", "f.txt"), "f");
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    const built = await buildBundle({ workspacePath: root });
+    Object.defineProperty(process, "platform", platform);
+    assert.equal(built.control.archive.entryCount, 1);
+    assert.equal(built.control.transferSummary.includedFileCount, 1);
+  } finally {
+    Object.defineProperty(process, "platform", platform);
     await rm(root, { recursive: true, force: true });
   }
 });

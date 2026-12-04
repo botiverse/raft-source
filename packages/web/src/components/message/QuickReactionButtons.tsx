@@ -11,7 +11,7 @@ import { QUICK_REACTION_EMOJIS } from "./reactionConstants";
 // buttons, 2px apart, then the button for every other emoji. The message menu
 // shows the same bar.
 const QUICK_REACTION_GLYPH_SIZE = 18;
-/** The one reaction bar's buttons: the seven reactions and the button for every other emoji. */
+/** The one reaction bar's buttons: the eight reactions and the button for every other emoji. */
 export function QuickReactionButtons({ itemRole, onReact, onMore }: {
   itemRole?: "menuitem";
   onReact: (event: MouseEvent<HTMLElement>) => void;
@@ -23,6 +23,9 @@ export function QuickReactionButtons({ itemRole, onReact, onMore }: {
   // raft-ui's context-menu composition: a Tooltip around a quick button
   // renders its trigger onto it and replaces its data-slot. In the bar it is
   // named by the app's Tooltip, like the hover toolbar's buttons.
+  // In the message menu (a raft-ui ContextMenu) the buttons are no Tab stops, like the menu's items: the arrow keys
+  // reach them (messageMenuKeyboard), and the menu's own focus on opening lands on the menu, not on the first reaction.
+  const tabIndex = itemRole ? -1 : undefined;
   const named = (label: string, button: ReactElement) => (
     itemRole ? button : <Tooltip key={button.key ?? undefined} content={label}>{button}</Tooltip>
   );
@@ -31,13 +34,13 @@ export function QuickReactionButtons({ itemRole, onReact, onMore }: {
       {QUICK_REACTION_EMOJIS.map((emoji) => {
         const label = formatMessage({ id: "message.messageItem.reactWith" }, { emoji });
         return named(label, (
-          <MessageReactionQuickButton key={emoji} role={itemRole} data-reaction-emoji={emoji} onClick={onReact} title={itemRole ? label : undefined} aria-label={label}>
+          <MessageReactionQuickButton key={emoji} role={itemRole} tabIndex={tabIndex} data-reaction-emoji={emoji} onClick={onReact} title={itemRole ? label : undefined} aria-label={label}>
             <ReactionGlyph emoji={emoji} size={QUICK_REACTION_GLYPH_SIZE} className="block" />
           </MessageReactionQuickButton>
         ));
       })}
       {named(addLabel, (
-        <MessageReactionQuickButton key="add" role={itemRole} onClick={onMore} title={itemRole ? addLabel : undefined} aria-label={addLabel} data-message-affordance="reaction-add-any">
+        <MessageReactionQuickButton key="add" role={itemRole} tabIndex={tabIndex} onClick={onMore} title={itemRole ? addLabel : undefined} aria-label={addLabel} data-message-affordance="reaction-add-any">
           <SmilePlus size={18} aria-hidden />
         </MessageReactionQuickButton>
       ))}

@@ -144,6 +144,7 @@ async function attempt(view: OpenAgentContextView, viewerId: string | null, key:
   } catch (error) {
     // Aborted: the panel closed or moved on; nothing to say.
     if (axios.isCancel(error) || signal.aborted) return;
+    // refusal-ok: a 404 is the view not this viewer's (any more); anything else a failed read.
     answer = axios.isAxiosError(error) && error.response?.status === 404 ? { kind: "gone" } : READ_FAILED;
     if (answer.kind !== "gone") requestFailure = axios.isAxiosError(error) && !error.response ? "network_error" : "other";
   }

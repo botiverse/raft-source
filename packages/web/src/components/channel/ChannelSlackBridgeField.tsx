@@ -1,5 +1,5 @@
 import { ComboboxSelect } from "@botiverse/raft-ui/wip";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useIntl } from "react-intl";
 import { SLACK_BRIDGE_FEATURE_FLAG_KEYS } from "@botiverse/raft-shared";
 import {
@@ -15,6 +15,9 @@ import ConfirmDialog from "../ConfirmDialog";
 import type { SlackBridgeProvisioningProvider, SlackBridgeSetupSnapshot, SlackBridgeSetupStage } from "../settings/slackBridgeProvisioning";
 import { isSlackBridgePreflightPassed } from "../settings/slackBridgeProvisioning";
 import { slackBridgeProvisioningProvider } from "../settings/slackBridgeProvisioningApi";
+import { readSlackBridge } from "../settings/slackBridgeReadFloor";
+import { useSlackChannelListRead } from "../settings/useSlackChannelListRead";
+import { SlackChannelsReadFailed } from "../settings/SlackBridgeNoticeBanners";
 import { SLACK_BRIDGE_FAILURE_REASON_MESSAGE_ID } from "../settings/slackBridgeErrors";
 import FormField from "../ui/FormField";
 import { useServerFeatureFlag } from "../../store/serverFeatureFlags";
@@ -99,7 +102,7 @@ export function useChannelSlackBridgeEditor(input: {
     if (!input.canManage || !launchEnabled) {
       return () => { counter.value++; };
     }
-    void slackBridgeProvisioningProvider.load()
+    void readSlackBridge(slackBridgeProvisioningProvider)
       .then((view) => {
         if (counter.value !== revision || view.kind !== "ready") return;
         const current = input.channelId
@@ -122,7 +125,7 @@ export function useChannelSlackBridgeEditor(input: {
   const apply = useCallback(async (channelId: string) => {
     if (!launchEnabled || !snapshot || !available) return;
     const revision = ++loadRevision.current.value;
-    const fresh = await slackBridgeProvisioningProvider.load();
+    const fresh = await readSlackBridge(slackBridgeProvisioningProvider);
     const currentSnapshot = await applyChannelSlackBridgeSelection({
       provider: slackBridgeProvisioningProvider,
       snapshot: fresh.snapshot,
@@ -136,7 +139,7 @@ export function useChannelSlackBridgeEditor(input: {
 
   const refresh = useCallback(async () => {
     const revision = ++loadRevision.current.value;
-    const fresh = await slackBridgeProvisioningProvider.load();
+    const fresh = await readSlackBridge(slackBridgeProvisioningProvider);
     if (loadRevision.current.value === revision) {
       // Keep a choice the user has made but not yet saved.
       setState((current) => ({ ...current, snapshot: fresh.snapshot }));
@@ -164,7 +167,7 @@ export function ChannelSlackBridgeField({
   bare = false,
 }: {
   editor: SlackBridgeEditor;
-  /** Only the field, its help and Refresh, without the section heading: the body of the channel details' Slack dialog. */
+  /** Only the field and its help, without the section heading: the body of the channel details' Slack dialog. */
   bare?: boolean;
   /** Retained in the caller contract: pairing no longer depends on this
    *  channel's visibility, so the field ignores it. */
@@ -173,8 +176,12 @@ export function ChannelSlackBridgeField({
   className?: string;
 }) {
   const { formatMessage } = useIntl();
-  const [refreshing, setRefreshing] = useState(false);
-  const [refreshError, setRefreshError] = useState(false);
+  // #587 site 11: no Refresh. The list is read when the menu opens and when
+  // the person comes back to the tab, at most once a minute per tab.
+  const channelRead = useSlackChannelListRead({ read: editor.refresh, enabled: editor.available && !disabled });
+  const failureId = useId();
+  const input = useRef<HTMLInputElement>(null);
+  const focusInput = useCallback(() => input.current, []);
   // Every observed Slack channel is selectable — pairing across
   // public/private is allowed; each platform keeps its own visibility. The
   // option label marks the Slack side's class so the cross-class choice is
@@ -222,18 +229,6 @@ export function ChannelSlackBridgeField({
     }
   }, [setSelectedSlackChannelId]);
 
-  const refreshChannels = useCallback(async () => {
-    setRefreshing(true);
-    setRefreshError(false);
-    try {
-      await editor.refresh();
-    } catch {
-      setRefreshError(true);
-    } finally {
-      setRefreshing(false);
-    }
-  }, [editor]);
-
   if (!editor.available) return null;
 
   const body = (
@@ -253,10 +248,16 @@ export function ChannelSlackBridgeField({
           value={editor.selectedSlackChannelId || NOT_CONNECTED_VALUE}
           disabled={disabled}
           onValueChange={handleValueChange}
+          ref={input}
+          onOpenChange={channelRead.onMenuOpenChange}
           options={selectOptions}
           aria-label={formatMessage({ id: "channel.bridge.slackChannel" })}
+          aria-describedby={channelRead.failed ? failureId : undefined}
+          status={channelRead.failed ? "warning" : undefined}
           placeholder={formatMessage({ id: "settings.slackBridge.searchChannels" })}
           emptyContent={formatMessage({ id: "settings.slackBridge.noMatchingChannels" })}
+          loading={channelRead.reading && channelRead.menuOpen}
+          loadingContent={formatMessage({ id: "settings.slackBridge.readingChannels" })}
           showArrow
           autoHighlight
         />
@@ -264,21 +265,9 @@ export function ChannelSlackBridgeField({
       <p className="text-caption text-foreground-hint">
         {formatMessage({ id: "settings.slackBridge.slackChannelMembershipHint" })}
       </p>
-      <Button
-        type="button"
-        size="md"
-        variant="ghost"
-        disabled={disabled}
-        loading={refreshing}
-        loadingLabel={formatMessage({ id: "common.loading" })}
-        onClick={refreshChannels}
-      >
-        {formatMessage({ id: "settings.slackBridge.refreshChannels" })}
-      </Button>
-      {refreshError && (
-        <p role="alert" className="text-footnote text-foreground-muted">
-          {formatMessage({ id: "settings.slackBridge.operationFailed" })}
-        </p>
+      {channelRead.failed && (
+        <SlackChannelsReadFailed id={failureId} retrying={channelRead.retrying} disabled={disabled}
+          onRetry={channelRead.retry} returnFocusTo={focusInput} />
       )}
     </>
   );
@@ -304,8 +293,8 @@ export function ChannelSlackBridgeField({
 
 /**
  * The channel details' Slack row (Channel settings, raft-design channel.md, stdrc 2026-11-10): the pairing's state
- * in the row's description and Connect or Change at its end, which opens a dialog with the Slack channel, its help
- * and Refresh. The dialog's own Connect applies it: connecting has a side effect, so it is a button that names it,
+ * in the row's description and Connect or Change at its end, which opens a dialog with the Slack channel and its
+ * help. The dialog's own Connect applies it: connecting has a side effect, so it is a button that names it,
  * never part of the name and description's Save (DS Forms, "When a change takes effect").
  */
 export function ChannelSlackBridgeRow({

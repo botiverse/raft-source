@@ -21,10 +21,24 @@
 // as `attempt`; this file is only the exchange around it. A step's journaled
 // result keeps what the question needs: held or not, and the preview, which
 // is the agent's own context in its own ledger (never in spans).
+//
+// A top-level send right after reading one of its threads (the thread-target
+// check, glimpse G2-5) asks first, before anything is sent: the continuation
+// starts with
+//
+//   ask("target")         send it in that thread (a), at top level as given
+//                         (b), or don't send it (c).
+//   step("target#chosen") the target picked, journaled (read-only), so the
+//                         hold questions that may follow, and their replays,
+//                         never ask it again or change it; `rerun` and
+//                         `check` read it from the journal.
+//
+// then the attempts above, to the chosen target; here `send` is a real
+// attempt, since nothing was sent before the question.
 
 import { structuredRaftMentionStillAppears } from "@botiverse/raft-shared/src/agentCliSurface";
-import { heldSendContinuationAsk } from "@botiverse/raft-shared/src/agentText/continuations";
-import { defineCommand } from "@botiverse/raft-shared/src/continuations/index";
+import { heldSendContinuationAsk, threadTargetContinuationAsk } from "@botiverse/raft-shared/src/agentText/continuations";
+import { defineCommand, type JournalEntry } from "@botiverse/raft-shared/src/continuations/index";
 
 import { defineCliContinuationCommand, type CliContinuationCommand } from "../continuation/_runtime";
 import { formatSendContinuationOutcome, type SendContinuationOutcome } from "./_format";
@@ -37,9 +51,26 @@ const HEREDOC_DELIMITER = "RAFTMSG";
 /** A mention binding as the send carries it (JSON: kept with the continuation). */
 export type SendContinuationMention = { type: "user" | "agent"; id: string; name: string };
 
-/** What the send was started with. Its record keeps it 30 minutes at most, in the agent's own ledger. */
+/** The ask and the step of the thread-target question (ids unique within the command). */
+const TARGET_ASK = "target";
+const TARGET_STEP = "target#chosen";
+
+/**
+ * What the send was started with, in the agent's own ledger: the question can
+ * be answered for DEFAULT_CONTINUATION_TTL_MS (10 minutes), and an answered
+ * one keeps its outcome DEFAULT_CONTINUATION_RESULT_RETENTION_MS (30 minutes)
+ * after its run ends, so about 40 minutes at most.
+ */
 export type SendContinuationArgs = {
   target: string;
+  /**
+   * The thread of `target` read more recently than `target` itself, when the
+   * send asks first where it goes (the thread-target check); absent otherwise.
+   * Fixed with the args, so a replay asks about the same thread.
+   */
+  threadTarget?: string;
+  /** The draft `threadTarget` already had then (its floors, as `reholdCount` and the seen frontier below are the target's). */
+  threadDraft?: { reholdCount: number; seenUpToSeq: number | null; seenExactSeqs: number[] };
   content: string;
   attachmentIds: string[];
   mentions: SendContinuationMention[];
@@ -58,6 +89,8 @@ export type SendContinuationArgs = {
 export type SendAttemptMode = "new" | "same" | "anyway";
 
 export type SendAttempt = {
+  /** Where this attempt sends: `target`, or the thread the agent chose instead. */
+  target: string;
   content: string;
   mentions: SendContinuationMention[];
   mode: SendAttemptMode;
@@ -81,24 +114,60 @@ export interface SendContinuationParts {
   onPaused(): Promise<void>;
 }
 
+/** The chosen target's journaled step result. */
+type TargetChoice = { target: string };
+
+/**
+ * Where the send goes, as far as `journal` says: the target the agent chose
+ * (its step, else the answer itself, when the run that journals the step has
+ * not run yet), else `target`.
+ */
+export function chosenSendTarget(args: SendContinuationArgs, journal: readonly JournalEntry[] = []): string {
+  const step = journal.find((entry) => entry.kind === "step" && entry.id === TARGET_STEP);
+  const stepped = step?.kind === "step" ? (step.result as Partial<TargetChoice> | null | undefined)?.target : undefined;
+  if (typeof stepped === "string") return stepped;
+  const ask = journal.find((entry) => entry.kind === "ask" && entry.id === TARGET_ASK);
+  return ask?.kind === "ask" && ask.answer.choice === "a" && args.threadTarget ? args.threadTarget : args.target;
+}
+
 export function createSendContinuation(parts: SendContinuationParts): CliContinuationCommand<SendContinuationArgs, SendContinuationOutcome> {
+  // Which question the run paused at, for its span: these asks count apart from holds.
+  let cause: "held" | "thread_confirmation" = "held";
   const definition = defineCommand<SendContinuationArgs, SendContinuationOutcome>(MESSAGE_SEND_CONTINUATION, async (ctx, args) => {
+    let target = args.target;
+    if (args.threadTarget !== undefined) {
+      const threadTarget = args.threadTarget;
+      cause = "thread_confirmation";
+      const where = await ctx.ask(TARGET_ASK, threadTargetContinuationAsk(args.target, threadTarget));
+      if (where.choice === "c") return { status: "not_sent" };
+      const choice: TargetChoice = { target: where.choice === "a" ? threadTarget : args.target };
+      target = (await ctx.step<TargetChoice>(TARGET_STEP, () => choice, { readOnly: true })).target;
+    }
+    // The floors the args carry (rehold count, seen frontier) are the replaced draft's, under `target`: in the thread, its own draft's.
+    const floors = target === args.target ? args : {
+      ...args,
+      reholdCount: args.threadDraft?.reholdCount ?? 0,
+      seenUpToSeq: args.threadDraft?.seenUpToSeq ?? null,
+      seenExactSeqs: args.threadDraft?.seenExactSeqs ?? [],
+    };
     let content = args.content;
     let mode: SendAttemptMode = "new";
     let holds = 0;
     for (let attempt = 1; ; attempt += 1) {
       // A new message binds only the mentions it still names.
       const mentions = args.mentions.filter((mention) => structuredRaftMentionStillAppears(content, mention.name));
-      const sent = await ctx.step(attempt === 1 ? "send" : `send#${attempt}`, ({ idempotencyKey }) => parts.attempt(args, {
+      const sent = await ctx.step(attempt === 1 ? "send" : `send#${attempt}`, ({ idempotencyKey }) => parts.attempt(floors, {
+        target,
         content,
         mentions,
         mode,
-        reholdCount: args.reholdCount + holds,
+        reholdCount: floors.reholdCount + holds,
         idempotencyKey,
       }));
-      if (!sent.held) return { status: sent.status, target: args.target, messageId: sent.messageId };
+      if (!sent.held) return { status: sent.status, target, messageId: sent.messageId };
       holds += 1;
-      const answer = await ctx.ask(`fresh#${holds}`, heldSendContinuationAsk(args.target, sent));
+      cause = "held";
+      const answer = await ctx.ask(`fresh#${holds}`, heldSendContinuationAsk(target, sent));
       if (answer.choice === "a") return { status: "not_sent" };
       if (answer.choice === "b") {
         content = answer.input ?? content;
@@ -110,15 +179,15 @@ export function createSendContinuation(parts: SendContinuationParts): CliContinu
   });
   return defineCliContinuationCommand<SendContinuationArgs, SendContinuationOutcome>({
     definition,
-    // Never the body: the agent writes it again.
-    rerun: (args) => [
-      `raft message send --target ${JSON.stringify(args.target)}${args.attachmentIds.map((id) => ` --attachment-id ${id}`).join("")} <<'${HEREDOC_DELIMITER}'`,
+    // Never the body: the agent writes it again. To the target it chose, once it chose one.
+    rerun: (args, journal) => [
+      `raft message send --target ${JSON.stringify(chosenSendTarget(args, journal))}${args.attachmentIds.map((id) => ` --attachment-id ${id}`).join("")} <<'${HEREDOC_DELIMITER}'`,
       "<your message>",
       HEREDOC_DELIMITER,
     ].join("\n"),
-    check: (args) => `raft message read --target ${args ? JSON.stringify(args.target) : "<target>"}`,
+    check: (args, journal) => `raft message read --target ${args ? JSON.stringify(chosenSendTarget(args, journal)) : "<target>"}`,
     renderResult: (outcome) => formatSendContinuationOutcome(outcome, { printedAbove: outcome.status !== "not_sent" && parts.printedSentOutput() }),
     onPaused: () => parts.onPaused(),
-    createdSpanAttrs: { pilot: true },
+    createdSpanAttrs: () => ({ pilot: true, cause }),
   });
 }

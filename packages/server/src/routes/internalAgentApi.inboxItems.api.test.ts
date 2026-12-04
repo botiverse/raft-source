@@ -10,21 +10,25 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, vi } from "vitest";
 import {
   AGENT_INBOX_DISMISS_BEFORE_NEXT_ACTION,
+  APP_NOTIFICATION_WAKE_RULES_FEATURE_FLAG_KEY,
+  formatAgentInboxItemRow,
   INBOX_ITEMS_CAPABILITY,
+  RESOLVE_BODY_PAGES_CAPABILITY,
   MANUAL_CONTEXT_CAPABILITY,
   RAFT_CLIENT_CAPABILITIES_HEADER,
   REMINDER_SERVER_ACK_CAPABILITY,
 } from "@botiverse/raft-shared";
 
+import { formatAgentInboxReadText } from "@botiverse/raft-shared/src/agentCliSurface";
 import { createApiTest } from "../test/integration/apiTest";
 import { seedJointChannel } from "../test/integration/jointFixture";
 import { fixturePasswordHash } from "../test/integration/credentials";
 import { getDb } from "../db/index";
-import { agents, messages, reminderEvents, reminders, thirdPartyAgentEvents, users } from "../db/schema";
+import { agents, featureFlagRules, messages, reminderEvents, reminders, thirdPartyAgentEvents, users } from "../db/schema";
 import { reminderSourceAcknowledgements } from "../apps/reminder/sourceAckSchema";
 import { createServer } from "../services/serverService";
 import { createAgent } from "../services/agentService";
-import { __testRisingWaveInbox, addAgent, addHuman, createChannel, getAgentLegacyReadCursor, type AgentInboxChainRow } from "../services/channelService";
+import { __testRisingWaveInbox, addAgent, addHuman, createChannel, getAgentLegacyReadCursor, getOrCreateThread, removeAgent, type AgentInboxChainRow } from "../services/channelService";
 import { createMessage } from "../services/messageService";
 import * as messageService from "../services/messageService";
 import * as agentInboxItems from "../services/agentInboxItems";
@@ -36,6 +40,7 @@ import { __setAgentApiWriteBudgetsForTests } from "../services/agentApiWriteLimi
 import { listAgentAppEventsDeliveredBetween } from "../services/agentAppEventsService";
 import { INBOX_ITEMS_APP_EVENTS_FROM_ENV, INBOX_ITEMS_LAUNCH_AT_ENV } from "../services/agentInboxItems";
 import { __resetInboxItemsLaunchWarningsForTests } from "../services/inboxItemsLaunch";
+import { recordAgentCliInboxItems, resetAgentCliInboxItemsCacheForTests } from "../services/agentCliInboxItems";
 import * as tracing from "../tracing/semanticTrace";
 
 const test = createApiTest();
@@ -99,6 +104,8 @@ async function insertEvent(f: Fixture, input: {
   systemApp?: `system.${string}`;
   relatedChannelId?: string | null;
   payload?: Record<string, unknown>;
+  /** #proj-apps:#101: the event's title, Topic name and state, and how it followed its Topic (#16611, #16612). */
+  presentation?: Partial<Pick<typeof thirdPartyAgentEvents.$inferInsert, "title" | "titleTruncated" | "objectTitle" | "objectTitleTruncated" | "objectState" | "wakeFollow">>;
 }) {
   const createdAt = input.createdAt ?? new Date();
   const [row] = await getDb().insert(thirdPartyAgentEvents).values({
@@ -117,6 +124,7 @@ async function insertEvent(f: Fixture, input: {
     expiresAt: input.expiresAt ?? new Date(Date.now() + 24 * HOUR),
     objectRef: input.objectRef ?? null,
     relatedChannelId: input.relatedChannelId ?? null,
+    ...(input.presentation ?? {}),
   }).returning();
   return row!;
 }
@@ -226,8 +234,10 @@ function stubChain(rows: AgentInboxChainRow[]): void {
   });
 }
 
+/** What a CLI from before message-resolve-body-pages declares: it gets a message over a whole page whole, consumed. */
+const CLI_BEFORE_BODY_PAGES = `${MANUAL_CONTEXT_CAPABILITY},${INBOX_ITEMS_CAPABILITY}`;
 /** What the CLI declares on its own, and what a daemon before D17 forwards unchanged. */
-const CLI_ONLY = `${MANUAL_CONTEXT_CAPABILITY},${INBOX_ITEMS_CAPABILITY}`;
+const CLI_ONLY = `${CLI_BEFORE_BODY_PAGES},${RESOLVE_BODY_PAGES_CAPABILITY}`;
 /** What a daemon that acks reminders through the Server forwards (D17): the CLI's tokens plus its own. */
 const RUNNER = `${CLI_ONLY},${REMINDER_SERVER_ACK_CAPABILITY}`;
 
@@ -445,7 +455,7 @@ test("D4 D1: inbox read gives one page (20 entries), consumes exactly it, says w
   assert.deepEqual([again.body.entries.length, again.body.remaining, again.body.consumed], [0, 0, true]);
 });
 
-test("D4: the page budget is 8,000 chars of content, always at least one entry, an entry over it given whole", async ({ app }) => {
+test("D4: the page budget is 8,000 bytes, always at least one entry; an entry over it is given whole up to the history page, and cut past it", async ({ app }) => {
   const f = await seed("budget");
   for (let i = 0; i < 6; i += 1) await insertEvent(f, { objectRef: "big", summary: `${i}${"x".repeat(1990)}`, createdAt: new Date(Date.now() - (6 - i) * 1000) });
   const page = await read(app.baseUrl, f.apiKey, { target: `app:${f.appKey}/big` });
@@ -454,6 +464,7 @@ test("D4: the page budget is 8,000 chars of content, always at least one entry, 
   assert.equal(page.body.entries.length, 3, `3 entries of ~2,020 chars fit, a 4th would pass 8,000 (got ${total})`);
   assert.ok(total <= 8_000);
   assert.equal(page.body.remaining, 3);
+  assert.equal(page.body.cut_for_size, "newer", "the budget, not the entry limit, ended the page");
 
   // An app event's payload is not in an inbox read at all (message read of agent-event:<id> shows it).
   const withPayload = await insertEvent(f, { objectRef: "data", summary: "has data", payload: { blob: "y".repeat(20_000) } });
@@ -469,7 +480,28 @@ test("D4: the page budget is 8,000 chars of content, always at least one entry, 
   const huge = await read(app.baseUrl, f.apiKey, { target: `#${f.general.name}` });
   assert.equal(huge.body.entries.length, 1);
   assert.equal(huge.body.entries[0].content.length, 9_000, "not cut");
+  assert.equal(huge.body.entries[0].body_cut, undefined);
   assert.deepEqual([huge.body.remaining, huge.body.consumed], [1, false]);
+  assert.equal((await read(app.baseUrl, f.apiKey, { target: `#${f.general.name}` })).body.entries[0].content, "after");
+
+  // Over a whole history page (16 KB) alone: its body is cut, it says body_cut,
+  // and it is not consumed (the read position stays before it, it is still left).
+  const tooBig = await createMessage(f.general.id, "user", f.owner.id, "w".repeat(40_000));
+  const cut = await read(app.baseUrl, f.apiKey, { target: `#${f.general.name}` });
+  assert.equal(cut.body.entries.length, 1);
+  assert.equal(cut.body.entries[0].body_cut, true);
+  assert.ok(Buffer.byteLength(cut.body.entries[0].content, "utf8") < 16_000);
+  assert.ok(cut.body.entries[0].content.endsWith(`Read the rest to mark it read: raft message resolve ${tooBig.id} --from ${cut.body.entries[0].body_next}]`));
+  assert.deepEqual([cut.body.remaining, cut.body.consumed], [1, false]);
+  assert.ok(Number(await getAgentLegacyReadCursor(f.agent.id, f.general.id)) < Number(tooBig.seq), "not marked read");
+
+  // A CLI from before message-resolve-body-pages could never read the rest: it gets the message whole, consumed (#proj-runtime:#62).
+  const legacy = await read(app.baseUrl, f.apiKey, { target: `#${f.general.name}` }, CLI_BEFORE_BODY_PAGES);
+  assert.equal(legacy.body.entries.length, 1);
+  assert.equal(legacy.body.entries[0].content, "w".repeat(40_000));
+  assert.equal(legacy.body.entries[0].body_cut, undefined);
+  assert.deepEqual([legacy.body.remaining, legacy.body.consumed], [0, true]);
+  assert.equal(Number(await getAgentLegacyReadCursor(f.agent.id, f.general.id)), Number(tooBig.seq), "marked read");
 });
 
 test("D6: another agent's item and an unknown one answer the same bytes; an expired item 410 EXPIRED; malformed targets and cursors 400", async ({ app }) => {
@@ -765,7 +797,9 @@ test("D1 D4: a conversation reads as message read --unread does: its unread page
   const page = await read(app.baseUrl, f.apiKey, { target: `#${f.general.name}` });
   assert.equal(page.status, 200, page.text);
   assert.equal(page.body.kind, "conversation");
-  assert.equal(page.body.entries.length, 2, "two 3,000-char messages fit 8,000; a third would not");
+  assert.equal(page.body.entries.length, 2, "two 3,000-char messages fit 8,000 bytes; a third would not");
+  assert.equal(page.body.conversation_id, f.general.id, "the page names the conversation by id, so the Computer files what it saw by id, not by spelling");
+  assert.equal(page.body.cut_for_size, "newer");
   assert.deepEqual([page.body.remaining, page.body.consumed, page.body.unreadBefore], [3, false, 5]);
   const cursor = await getAgentLegacyReadCursor(f.agent.id, f.general.id);
   assert.equal(Number(cursor), page.body.entries[1].seq, "the read position moved through exactly the page");
@@ -1070,6 +1104,47 @@ test("inbox_item_target: the push names exactly the app items inbox check lists,
   assert.deepEqual(listed.map((row: any) => row.target).sort(), pushedTargets);
 });
 
+test("related_target: the push names the conversation an app's notice is about (a Worker's PR), only one the agent can open on its own server, and only on an inbox item", async ({ db: _db }) => {
+  const f = await seed("push-related");
+  const suffix = randomUUID().slice(0, 8);
+  const root = await createMessage(f.general.id, "user", f.owner.id, "open the PR from here");
+  const thread = await getOrCreateThread(root.id, f.owner.id, "user");
+  const left = await createChannel(f.server.id, `left-${suffix}`, undefined, "private");
+  await addHuman(left.id, f.owner.id);
+  await addAgent(left.id, f.agent.id);
+  const otherServer = await createServer("Inbox Items Other", `inbox-items-rel-${suffix}`, f.owner.id);
+  const joined = await seedJointChannel({ name: `joined-${suffix}`, serverIds: [otherServer.id, f.server.id], createdByUserId: f.owner.id });
+  const [theirCopy, ourCopy] = joined.projections as [typeof joined.projections[number], typeof joined.projections[number]];
+  await addAgent(ourCopy.id, f.agent.id);
+  const elsewhere = await createChannel(otherServer.id, `elsewhere-${suffix}`);
+
+  const inThread = await insertEvent(f, { objectRef: "pr-1", relatedChannelId: thread.id });
+  const inJoint = await insertEvent(f, { objectRef: "pr-2", relatedChannelId: theirCopy.id });
+  const hidden = await insertEvent(f, { objectRef: "pr-3", relatedChannelId: f.hidden.id });
+  const otherServers = await insertEvent(f, { objectRef: "pr-4", relatedChannelId: elsewhere.id });
+  const lostAccess = await insertEvent(f, { objectRef: "pr-5", relatedChannelId: left.id });
+  const none = await insertEvent(f, { objectRef: "pr-6" });
+  const preLaunch = await insertEvent(f, { objectRef: "pr-7", relatedChannelId: thread.id, createdAt: new Date("2025-12-31T00:00:00Z") });
+  await removeAgent(left.id, f.agent.id);
+
+  const out = await renderPushedMessages([inThread, inJoint, hidden, otherServers, lostAccess, none, preLaunch].map((event) => buildThirdPartyAgentMessage({ event, clientKey: f.appKey, clientName: "Stamp" })), f.agent.id, f.server.id);
+  const related = new Map(out.map((message) => [message.third_party_event!.id, message.third_party_event!.related_target]));
+  assert.equal(related.get(inThread.id), `#${f.general.name}:${root.id.slice(0, 8)}`, "a thread, as the agent's targets name it (a Worker's object)");
+  assert.equal(related.get(inJoint.id), `#${ourCopy.name}`, "a joint: the agent's own server's copy");
+  assert.equal(related.get(hidden.id), undefined, "one it can't open");
+  assert.equal(related.get(otherServers.id), undefined, "another server's");
+  assert.equal(related.get(lostAccess.id), undefined, "one it could open when the notice came, and no longer can");
+  assert.equal(related.get(none.id), undefined);
+  assert.equal(related.get(preLaunch.id), undefined, "not an inbox item: no Worker follows it");
+  assert.equal(out.find((message) => message.third_party_event!.id === inThread.id)!.third_party_event!.inbox_item_target, `app:${f.appKey}/pr-1`);
+
+  // Another agent's push never reads this agent's events, nor this agent's push for another server.
+  const [asOther] = await renderPushedMessages([buildThirdPartyAgentMessage({ event: inThread, clientKey: f.appKey, clientName: "Stamp" })], f.other.id, f.server.id);
+  assert.equal(asOther!.third_party_event!.related_target, undefined);
+  const [onOtherServer] = await renderPushedMessages([buildThirdPartyAgentMessage({ event: inThread, clientKey: f.appKey, clientName: "Stamp" })], f.agent.id, otherServer.id);
+  assert.equal(onOtherServer!.third_party_event!.related_target, undefined);
+});
+
 test("inbox_item_unread (#wg-ax:#24): the push carries its item's unread count, merged events included", async ({ db: _db }) => {
   const f = await seed("push-unread");
   const first = await insertEvent(f, { objectRef: "pr-1" });
@@ -1152,4 +1227,134 @@ test("inbox_item_target: absent when the flag is off, and when RAFT_INBOX_ITEMS_
   assert.equal((await pushed(on, [another])).get(another.id), `app:${on.appKey}/pr-1`, "control: both set");
   vi.stubEnv(INBOX_ITEMS_LAUNCH_AT_ENV, "");
   assert.equal((await pushed(on, [another])).get(another.id), undefined, "no launch time");
+});
+
+// ---------------------------------------------------------------------------
+// RFC 081 §15.3 (#proj-apps:#101, D23, D28): the Topic row and the titled
+// read, behind app_notification_wake_rules_v0. Off: byte for byte as before.
+
+/** The wake rules (and with them the new row format) on for one server, as Feature Flag Admin does. */
+async function wakeRulesOn(serverId: string) {
+  await getDb().insert(featureFlagRules).values({
+    flagKey: APP_NOTIFICATION_WAKE_RULES_FEATURE_FLAG_KEY,
+    stage: "server",
+    priority: 0,
+    decision: "allow",
+    values: [serverId],
+  });
+}
+
+/** One Topic with three unread events (the Topic name on the middle one, a newer one expired), a closed Topic and a catch-all notice, all titled. */
+async function seedTopics(f: Fixture) {
+  const now = Date.now();
+  await insertEvent(f, { objectRef: "pr-123", summary: "build queued", createdAt: new Date(now - 5000), presentation: { title: "build queued", objectTitle: "PR-123 old name" } });
+  await insertEvent(f, { objectRef: "pr-123", summary: "review requested by Tenny", createdAt: new Date(now - 4000), presentation: { title: "review requested", objectTitle: "PR-123 fix login redirect", wakeFollow: "refollow" } });
+  await insertEvent(f, {
+    objectRef: "pr-123",
+    summary: "3 of 120 tests failed in auth/redirect.test.ts; rerun after the fix",
+    relatedChannelId: f.general.id,
+    createdAt: new Date(now - 3000),
+    presentation: { title: "checks failed: unit-fast", titleTruncated: false },
+  });
+  await insertEvent(f, { objectRef: "pr-123", summary: "gone", createdAt: new Date(now - 1000), expiresAt: new Date(now - 500), presentation: { title: "expired, never the latest" } });
+  await insertEvent(f, { objectRef: "pr-9", summary: "merged into staging", createdAt: new Date(now - 2500), presentation: { title: "merged into staging", objectTitle: "PR-9 bump deps", objectState: "closed" } });
+  await insertEvent(f, { objectRef: null, summary: "weekly summary generated", createdAt: new Date(now - 2000), presentation: { title: "weekly summary generated" } });
+}
+
+const appRows = (body: any) => (body.rows as any[]).filter((row) => row.kind === "app" || row.kind === "app_fallback");
+
+test("§15.3 D28 flag off: titled events list, read and push exactly as before (no new field, the old preview and content)", async ({ app }) => {
+  const f = await seed("topic-off");
+  stubChain([]);
+  await seedTopics(f);
+  const listed = await check(app.baseUrl, f.apiKey);
+  assert.equal(listed.status, 200, listed.text);
+  const topic = appRows(listed.body).find((row) => row.target === `app:${f.appKey}/pr-123`);
+  assert.deepEqual(Object.keys(topic).sort(), ["app", "firstUnreadAt", "kind", "latestAt", "latestSender", "objectRef", "preLaunch", "preview", "previewTruncated", "related", "target", "unread"]);
+  assert.equal(topic.preview, "3 of 120 tests failed in auth/redirect.test.ts; rerun after the fix");
+  for (const row of appRows(listed.body)) {
+    for (const key of ["latestTitle", "latestTitleTruncated", "objectTitle", "objectTitleTruncated", "objectState", "followedAgain"]) assert.equal(key in row, false, `${row.target} ${key}`);
+  }
+  // The shared formatter draws the row from before.
+  assert.deepEqual(formatAgentInboxItemRow(topic, { inboxRead: true }), [
+    `app:${f.appKey}/pr-123 · 3 unread · from Stamp · about #${f.general.name}`,
+    "  \"3 of 120 tests failed in auth/redirect.test.ts; rerun after the fix\" (preview)",
+    `  read: raft inbox read --target "app:${f.appKey}/pr-123"`,
+  ]);
+  const page = await read(app.baseUrl, f.apiKey, { target: `app:${f.appKey}/pr-123` });
+  assert.equal(page.status, 200, page.text);
+  assert.deepEqual(page.body.entries.map((entry: any) => entry.content), [
+    "Third-party notification: build queued",
+    "Third-party notification: review requested by Tenny",
+    "Third-party notification: 3 of 120 tests failed in auth/redirect.test.ts; rerun after the fix",
+  ]);
+  const [event] = await getDb().select().from(thirdPartyAgentEvents).where(and(eq(thirdPartyAgentEvents.agentId, f.agent.id), eq(thirdPartyAgentEvents.objectRef, "pr-9")));
+  const [message] = await renderPushedMessages([buildThirdPartyAgentMessage({ event: event!, clientKey: f.appKey, clientName: "Stamp" })], f.agent.id, f.server.id);
+  assert.equal(message!.third_party_event!.inbox_item_target, `app:${f.appKey}/pr-9`, "control: an inbox item");
+  assert.equal("inbox_item_row" in message!.third_party_event!, false, "no row data pushed while off");
+});
+
+test("§15.3 D23 flag on: the Topic row from the latest unexpired event, the catch-all row, a closed Topic; inbox read prints each title and full text", async ({ app }) => {
+  const f = await seed("topic-on");
+  await wakeRulesOn(f.server.id);
+  stubChain([]);
+  await seedTopics(f);
+  const listed = await check(app.baseUrl, f.apiKey);
+  assert.equal(listed.status, 200, listed.text);
+  const byTarget = new Map(appRows(listed.body).map((row) => [row.target, row]));
+  const topic = byTarget.get(`app:${f.appKey}/pr-123`);
+  assert.deepEqual(
+    [topic.unread, topic.latestTitle, topic.latestTitleTruncated, topic.objectTitle, topic.objectTitleTruncated, topic.objectState, topic.followedAgain],
+    [3, "checks failed: unit-fast", false, "PR-123 fix login redirect", false, undefined, true],
+    "the latest unexpired event's title; the newest Topic name given; followed again by an unread event",
+  );
+  assert.equal(topic.preview, "3 of 120 tests failed in auth/redirect.test.ts; rerun after the fix", "the preview stays for older clients");
+  // The CLI (no choice commands yet) and the SDK draw it with the one formatter.
+  assert.deepEqual(formatAgentInboxItemRow(topic, { inboxRead: true }), [
+    `app:${f.appKey}/pr-123 · 3 unread · Stamp · PR-123 fix login redirect · "checks failed: unit-fast" · about #${f.general.name}`,
+    `  read: raft inbox read --target "app:${f.appKey}/pr-123"`,
+  ]);
+  assert.deepEqual(formatAgentInboxItemRow(byTarget.get(`app:${f.appKey}/pr-9`), { inboxRead: true })[0],
+    `app:${f.appKey}/pr-9 · 1 unread · Stamp · PR-9 bump deps · closed · "merged into staging"`);
+  assert.deepEqual(formatAgentInboxItemRow(byTarget.get(`app:${f.appKey}`), { inboxRead: true }), [
+    `app:${f.appKey} · 1 unread · Stamp · "weekly summary generated"`,
+    `  read: raft inbox read --target "app:${f.appKey}"`,
+  ]);
+
+  // Every notice in full, oldest first, nothing merged or dropped (§11); a title that is the whole text reads once.
+  const page = await read(app.baseUrl, f.apiKey, { target: `app:${f.appKey}/pr-123` });
+  assert.equal(page.status, 200, page.text);
+  assert.deepEqual(page.body.entries.map((entry: any) => entry.content), [
+    "Third-party notification: build queued",
+    "Third-party notification: review requested\n  review requested by Tenny",
+    "Third-party notification: checks failed: unit-fast\n  3 of 120 tests failed in auth/redirect.test.ts; rerun after the fix",
+  ]);
+  const text = formatAgentInboxReadText({ response: page.body, entries: page.body.entries });
+  assert.match(text, /\] @[^:]+: Third-party notification: checks failed: unit-fast\n {2}3 of 120 tests failed/);
+  for (const line of text.split("\n")) assert.ok(line === "" || /^(?:\[target=|From |About | {2}|Full data)/.test(line), line);
+
+  const single = await read(app.baseUrl, f.apiKey, { target: `app:${f.appKey}/pr-9` });
+  assert.deepEqual(single.body.entries.map((entry: any) => entry.content), ["Third-party notification: merged into staging"]);
+});
+
+test("§15.10 note 4 D26: the push carries the row for the wake-up, naming the unfollow and mute commands only for a CLI that declared it has them", async ({ db: _db }) => {
+  resetAgentCliInboxItemsCacheForTests();
+  const f = await seed("topic-push");
+  await wakeRulesOn(f.server.id);
+  const event = await insertEvent(f, { objectRef: "pr-123", summary: "3 failed", presentation: { title: "checks failed", objectTitle: "PR-123 fix", wakeFollow: "refollow" } });
+  const untitled = await insertEvent(f, { objectRef: "pr-7", summary: "stored before titles" });
+  const push = async () => {
+    const out = await renderPushedMessages([event, untitled].map((row) => buildThirdPartyAgentMessage({ event: row, clientKey: f.appKey, clientName: "Stamp" })), f.agent.id, f.server.id);
+    return new Map(out.map((message) => [message.third_party_event!.id, message.third_party_event!.inbox_item_row]));
+  };
+  const noAnswer = await push();
+  assert.deepEqual(noAnswer.get(event.id), { title: "checks failed", title_truncated: false, object_title: "PR-123 fix", object_title_truncated: false, followed_again: true });
+  assert.equal(noAnswer.get(untitled.id), undefined, "no title: the row as before");
+  await recordAgentCliInboxItems(f.agent.id, null, true);
+  assert.equal((await push()).get(event.id)!.choice_commands, undefined, "a CLI that lists items but has no choice commands");
+  await recordAgentCliInboxItems(f.agent.id, null, true, new Date(), { appChoices: true });
+  assert.equal((await push()).get(event.id)!.choice_commands, true);
+  const seenLongAgo = new Date(Date.now() - 48 * HOUR).toISOString();
+  await getDb().update(agents).set({ cliInboxItems: { declared: true, machineId: null, daemonVersion: null, appChoices: true, seenAt: seenLongAgo } }).where(eq(agents.id, f.agent.id));
+  assert.equal((await push()).get(event.id)!.choice_commands, undefined, "an answer that no longer counts (on no Computer, not seen for a day) is no");
 });

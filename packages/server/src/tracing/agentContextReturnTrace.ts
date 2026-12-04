@@ -44,6 +44,40 @@ export function recordAgentContextReturned(input: {
   launchId?: string | null;
   contextId?: string | null;
   seqs: readonly unknown[];
+  /**
+   * What a hold or attach did with the rows it showed (#wg-ax:#41, flag
+   * `held_cut_preview_unseen_v0`). Counts and booleans only.
+   */
+  heldOutcome?: {
+    /** Whether the flag was on for this hold. */
+    cutPreviewUnseen: boolean;
+    /** Rows shown only as a cut preview (or with attachments), whether or not the flag is on. */
+    rowsCut: number;
+    /** Whether the read position moved to the latest seq. */
+    readAdvanced: boolean;
+    /** With the flag on, rows the rerun attested (`seenExactSeqs`) kept the read position where it is. */
+    readAdvanceSkipped: boolean;
+    /** Rows shown whole that were not covered by a move to the latest seq. Equals rowsAdvancedPartial + rowsWholeAfterFirstProblem. */
+    rowsWholeLeftUnread: number;
+    /** Of rowsWholeLeftUnread: whole rows before the first problem row, read by a partial advance (#wg-ax:#41 6a2ec987). */
+    rowsAdvancedPartial: number;
+    /** Of rowsWholeLeftUnread: whole rows after the first problem row (cut, attested or omitted), which stay unread. */
+    rowsWholeAfterFirstProblem: number;
+    /** Rows the rerun attested as seen (`seenExactSeqs`, between the boundary and the latest seq) that stay unread because they kept the read position where it is; 0 unless `readAdvanceSkipped`. */
+    attestedRowsHeldBack: number;
+    /**
+     * The boundary the hold counted from, and where it came from
+     * (`client_seen` | `client_seen_exact` | `thread_parent` | `none`), so a
+     * hold whose count disagrees with `raft message read --unread` can be
+     * read from the event (#wg-ax:#41 5a4e5ea0).
+     */
+    boundarySeq?: number;
+    boundarySource?: string;
+    /** How many seqs the request attested in `seenExactSeqs`. */
+    seenExactCount?: number;
+    /** The count the hold told the agent ("N new messages"); holds only. */
+    holdCount?: number;
+  };
 }, fallbackTracer?: Tracer): void {
   const seqs = input.seqs
     .map((seq) => Number(seq))
@@ -67,5 +101,19 @@ export function recordAgentContextReturned(input: {
     ...(contextIdHash ? { context_id_hash: contextIdHash } : {}),
     ...(agentIdHash ? { agent_id_hash: agentIdHash } : {}),
     ...(conversationIdHash ? { conversation_id_hash: conversationIdHash } : {}),
+    ...(input.heldOutcome ? {
+      cut_preview_unseen: input.heldOutcome.cutPreviewUnseen,
+      rows_cut: input.heldOutcome.rowsCut,
+      read_advanced: input.heldOutcome.readAdvanced,
+      read_advance_skipped: input.heldOutcome.readAdvanceSkipped,
+      rows_whole_left_unread: input.heldOutcome.rowsWholeLeftUnread,
+      rows_advanced_partial: input.heldOutcome.rowsAdvancedPartial,
+      rows_whole_after_first_problem: input.heldOutcome.rowsWholeAfterFirstProblem,
+      attested_rows_held_back: input.heldOutcome.attestedRowsHeldBack,
+      ...(input.heldOutcome.boundarySeq !== undefined ? { boundary_seq: input.heldOutcome.boundarySeq } : {}),
+      ...(input.heldOutcome.boundarySource !== undefined ? { boundary_source: input.heldOutcome.boundarySource } : {}),
+      ...(input.heldOutcome.seenExactCount !== undefined ? { seen_exact_count: input.heldOutcome.seenExactCount } : {}),
+      ...(input.heldOutcome.holdCount !== undefined ? { hold_count: input.heldOutcome.holdCount } : {}),
+    } : {}),
   }, fallbackTracer);
 }

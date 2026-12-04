@@ -62,7 +62,7 @@ export function ArtifactBacklinksChip() {
  * the content's box, in the column the comment list takes its width from (so it is as wide as the
  * content, and covered with it where the list is over a narrow card).
  */
-export function ArtifactBacklinksFoot() {
+export function ArtifactBacklinksFoot({ hideStrip = false }: { hideStrip?: boolean } = {}) {
   const here = useArtifactBacklinksHere();
   const title = useBacklinksTitle(here?.countText ?? "");
   const sectionId = useId();
@@ -98,22 +98,25 @@ export function ArtifactBacklinksFoot() {
           </ScrollArea>
         </section>
       ) : null}
-      {/* raft-ui's ListRow, one slim line as wide as the content: its hover, press and focus ring. */}
-      <ListRow
-        ref={setStrip}
-        variant="entry"
-        tone="muted"
-        onClick={toggle}
-        aria-expanded={phone ? undefined : open}
-        aria-controls={shownHere ? sectionId : undefined}
-        aria-haspopup={phone ? "dialog" : undefined}
-        className="h-9 shrink-0 gap-1.5 border-t border-line-seam bg-layer-canvas py-0 text-callout [&_svg]:size-4 [&_svg]:shrink-0"
-        data-testid="artifact-backlinks-strip"
-      >
-        <Link2 aria-hidden />
-        <span className="min-w-0 truncate">{title}</span>
-        {open && !phone ? <ChevronDown aria-hidden /> : <ChevronUp aria-hidden />}
-      </ListRow>
+      {/* On phone talk-bar layout (#proj-mobile:#366), the bottom strip moves into Details ("Linked from N ›"),
+          while the bottom sheet stays mounted so Details opens it. */}
+      {hideStrip ? null : (
+        <ListRow
+          ref={setStrip}
+          variant="entry"
+          tone="muted"
+          onClick={toggle}
+          aria-expanded={phone ? undefined : open}
+          aria-controls={shownHere ? sectionId : undefined}
+          aria-haspopup={phone ? "dialog" : undefined}
+          className="h-9 shrink-0 gap-1.5 border-t border-line-seam bg-layer-canvas py-0 text-callout [&_svg]:size-4 [&_svg]:shrink-0"
+          data-testid="artifact-backlinks-strip"
+        >
+          <Link2 aria-hidden />
+          <span className="min-w-0 truncate">{title}</span>
+          {open && !phone ? <ChevronDown aria-hidden /> : <ChevronUp aria-hidden />}
+        </ListRow>
+      )}
       {phone ? <BacklinksSheet title={title} /> : null}
     </>
   );

@@ -7,7 +7,7 @@ import {
   Kbd,
   SearchEntityResult,
   SearchEntityResultContent,
-  SearchEntityResultDescription,
+  SearchEntityResultSubtitle,
   SearchEntityResultHeader,
   SearchEntityResultIcon,
   SearchEntityResultLeading,
@@ -167,7 +167,7 @@ export function EntityResultRow({
               <Badge appearance="outline" data-testid="search-entity-guest">{formatMessage({ id: "search.badgeGuest" })}</Badge>
             ) : null}
           </SearchEntityResultHeader>
-          <SearchEntityResultDescription id={descriptionId} muted={isArchivedChannelResult}>
+          <SearchEntityResultSubtitle id={descriptionId} muted={isArchivedChannelResult}>
             {/* Only real data (handles, descriptions) is marked, never a localized fallback label.
                 Not joined: the mark in ink, then the description if it has one (not the "Channel" fallback). */}
             {notJoined ? (
@@ -178,7 +178,7 @@ export function EntityResultRow({
             ) : subtitle.kind === "text"
               ? <SearchHighlight text={subtitle.text} query={query} />
               : formatEntitySubtitle(subtitle, formatMessage)}
-          </SearchEntityResultDescription>
+          </SearchEntityResultSubtitle>
         </SearchEntityResultContent>
         {returnHint && selected ? <Kbd aria-hidden="true">{RETURN_KEY_GLYPH}</Kbd> : null}
       </SearchEntityResult>
@@ -206,7 +206,8 @@ function SearchChannelIcon({ channelId, type, status }: {
     archivedAt: archived ? (stored?.archivedAt ?? "archived") : null,
     guestVisible: stored?.guestVisible,
     conversionJob: stored?.conversionJob ?? null,
-  }), [archived, external, stored?.archivedAt, stored?.conversionJob, stored?.guestVisible, type]);
+    bridge: stored?.bridge,
+  }), [archived, external, stored?.archivedAt, stored?.bridge, stored?.conversionJob, stored?.guestVisible, type]);
   if (!status) return <ChannelIcon channelId={channelId} type={type} />;
   return <ChannelIcon channel={source} />;
 }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ArtifactComment, ArtifactCommentDraft, ArtifactCommentDraftId, ArtifactCommentId, ArtifactCommentPart, ObjectFileId } from "@botiverse/raft-shared";
+import type { ArtifactComment, ArtifactCommentDraft, ArtifactCommentDraftId, ArtifactCommentId, ArtifactCommentPart, ArtifactCommentPlace, ObjectFileId } from "@botiverse/raft-shared";
 
 /**
  * Undo and redo of the person's draft changes on one Artifact, for as long as its viewer is open
@@ -28,6 +28,8 @@ interface DraftHandle {
   id: ArtifactCommentDraftId;
   version: number;
   target: ArtifactComment["target"];
+  /** Where in the page its writer was (Porthole P155), made again with it. */
+  place?: ArtifactCommentPlace;
   replyTo: ArtifactCommentId | null;
   body: ArtifactCommentPart[];
 }
@@ -57,6 +59,8 @@ export interface DraftHistory {
   edited: (before: ArtifactCommentDraft, after: ArtifactCommentDraft) => void;
   /** The deletion's step (null: not recorded, a draft with images). */
   deleted: (draft: ArtifactCommentDraft) => DraftHistoryStep | null;
+  /** Drop steps for a draft sent on its own (#421): sending can't be undone, while other drafts keep their steps. */
+  sent: (draftId: ArtifactCommentDraftId) => void;
   clear: () => void;
   /** Whether the step went through (false: nothing to do, or it failed and was dropped). */
   undo: () => Promise<boolean>;
@@ -120,7 +124,7 @@ export function useDraftHistory(writes: DraftWrites, onFailed: (direction: "undo
   const handleOf = useCallback((draft: ArtifactCommentDraft): DraftHandle => {
     const known = handles.current.get(draft.id);
     if (known) return known;
-    const handle: DraftHandle = { id: draft.id, version: draft.version, target: draft.target, replyTo: draft.replyTo ?? null, body: draft.body };
+    const handle: DraftHandle = { id: draft.id, version: draft.version, target: draft.target, ...(draft.place ? { place: draft.place } : {}), replyTo: draft.replyTo ?? null, body: draft.body };
     handles.current.set(draft.id, handle);
     return handle;
   }, []);
@@ -147,6 +151,14 @@ export function useDraftHistory(writes: DraftWrites, onFailed: (direction: "undo
     if (hasImages(draft)) return null;
     return record({ kind: "delete", draft: handleOf(draft) });
   }, [record, handleOf]);
+  const sent = useCallback((draftId: ArtifactCommentDraftId) => {
+    const handle = handles.current.get(draftId);
+    if (!handle) return;
+    handles.current.delete(draftId);
+    stacks.current.undo = stacks.current.undo.filter((step) => step.draft !== handle);
+    stacks.current.redo = stacks.current.redo.filter((step) => step.draft !== handle);
+    counted();
+  }, [counted]);
   const clear = useCallback(() => {
     stacks.current = { undo: [], redo: [] };
     handles.current.clear();
@@ -155,7 +167,7 @@ export function useDraftHistory(writes: DraftWrites, onFailed: (direction: "undo
 
   const { create, edit, remove } = writes;
   const makeAgain = useCallback(async (handle: DraftHandle) => {
-    const draft = await create({ version: handle.version, target: handle.target, replyTo: handle.replyTo, body: handle.body });
+    const draft = await create({ version: handle.version, target: handle.target, ...(handle.place ? { place: handle.place } : {}), replyTo: handle.replyTo, body: handle.body });
     handles.current.delete(handle.id);
     handle.id = draft.id;
     handles.current.set(draft.id, handle);
@@ -224,10 +236,11 @@ export function useDraftHistory(writes: DraftWrites, onFailed: (direction: "undo
     created,
     edited,
     deleted,
+    sent,
     clear,
     undo,
     redo,
     undoStep,
     watch,
-  }), [counts, busy, created, edited, deleted, clear, undo, redo, undoStep, watch]);
+  }), [counts, busy, created, edited, deleted, sent, clear, undo, redo, undoStep, watch]);
 }

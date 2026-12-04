@@ -1,4 +1,4 @@
-import { formatRaftChannelTaskRef, formatRaftDmTaskRef, parseDmPeerRef } from "@botiverse/raft-shared";
+import { formatRaftChannelTaskRef, formatRaftDmTaskRef, formatRaftLoungeTaskRef, parseDmPeerRef } from "@botiverse/raft-shared";
 // Shared reference resolve + navigate layer.
 //
 // This is the *only* piece shared between chat-message refs (rehype-AST
@@ -19,6 +19,8 @@ import { formatRaftChannelTaskRef, formatRaftDmTaskRef, parseDmPeerRef } from "@
 import type { Channel } from "../store/channelStore";
 import type { ThreadSummary, FollowedThread, OpenThreadRequest } from "../store/threadStore";
 import { captureThreadRouteAuthorityGuard, resolveThreadTargetByShortId } from "./threadRefNavigation";
+import { findLoungeByAgentName } from "./loungeRef";
+import type { LoungeRefAgent, ResolvedLounge } from "./loungeRef";
 import {
   createChannelTaskRefRegex,
   createChannelThreadRefRegex,
@@ -26,16 +28,21 @@ import {
   createDmTaskRefRegex,
   createDmThreadRefRegex,
   createDmRefRegex,
+  createLoungeRefRegex,
+  createLoungeTaskRefRegex,
+  createLoungeThreadRefRegex,
 } from "./messageReferencePatterns";
 import type { MessageId } from "../i18n/messages";
 
-export type RefKind = "channel" | "channel-thread" | "dm" | "dm-thread" | "task";
+export type RefKind = "channel" | "channel-thread" | "dm" | "dm-thread" | "lounge" | "lounge-thread" | "task";
 
 export interface RefParts {
   /** `#channel` / `#channel:shortid` */
   channelName?: string;
   /** `dm:@peer` / `dm:@peer:shortid` */
   dmPeer?: string;
+  /** `lounge:@agent` / `lounge:@agent:shortid` / `lounge:@agent:#7`: the agent's current name */
+  loungeAgent?: string;
   /** trailing `:shortid` on either form */
   threadShortId?: string;
   /** trailing `/7` on either form: a task of that channel / DM (task v2) */
@@ -71,6 +78,14 @@ export interface RefNavContext {
   /** Open the task dialog for a `#channel/7` / `dm:@peer/7` ref. Absent →
    *  task refs render as plain text. */
   openTask?: (channelId: string, taskNumber: number) => void | Promise<void>;
+  /** What a `lounge:@agent` ref resolves against: the agents (id, current
+   *  name) and the conversations that can carry a Lounge (Lounge rows, agent
+   *  DM rows). Absent → Lounge refs render as plain text. */
+  lounges?: { agents: readonly LoungeRefAgent[]; channels: readonly Channel[] };
+  /** Load a Lounge known only from its agent's DM row, or not at all, before
+   *  navigating to it (ensureLoungeChannel: GET, never making one). Absent →
+   *  navigate by its id as is (none known: nowhere). */
+  loadLounge?: (lounge: ResolvedLounge) => Promise<Channel | null>;
   /** Surfaced when a (legitimate) thread ref can't be resolved at click time. */
   onThreadUnavailable?: (message: MessageId) => void;
 }
@@ -86,6 +101,9 @@ export interface ResolvedRef {
    *  navigate() awaits loadThreadContext. */
   resolvable: boolean;
   navigate: () => void | Promise<void>;
+  /** A resolved Lounge ref: drawn as its Lounge's title (its agent's current
+   *  name) + `suffix` (`:shortid`, `:#7`), never as the name typed. */
+  lounge?: { agentId: string; suffix: string };
 }
 
 const THREAD_UNAVAILABLE: MessageId = "message.messageItem.threadUnavailable";
@@ -158,6 +176,10 @@ export function taskRefKey(channelId: string, taskNumber: number): string {
 }
 
 function buildLabel(parts: RefParts): string {
+  if (parts.loungeAgent !== undefined) {
+    if (parts.taskNumber !== undefined) return formatRaftLoungeTaskRef(parts.loungeAgent, parts.taskNumber);
+    return parts.threadShortId ? `lounge:@${parts.loungeAgent}:${parts.threadShortId}` : `lounge:@${parts.loungeAgent}`;
+  }
   if (parts.taskNumber !== undefined) {
     return parts.dmPeer
       ? formatRaftDmTaskRef(parts.dmPeer, parts.taskNumber)
@@ -181,6 +203,38 @@ function makeUnresolvable(kind: RefKind, label: string): ResolvedRef {
  */
 export function resolveRef(parts: RefParts, ctx: RefNavContext): ResolvedRef {
   const isThread = !!parts.threadShortId;
+
+  // ---- Lounge forms: `lounge:@agent`, `:shortid`, `:#7` -------------------
+  // The Lounge of the agent now called that (findLoungeByAgentName), found
+  // when followed if the stores don't hold it; an unknown or renamed agent
+  // (or a task in a Lounge not known yet) is plain text.
+  if (parts.loungeAgent !== undefined) {
+    const kind: RefKind = parts.taskNumber !== undefined ? "task" : isThread ? "lounge-thread" : "lounge";
+    const label = buildLabel(parts);
+    const lounge = ctx.lounges ? findLoungeByAgentName(ctx.lounges.agents, ctx.lounges.channels, parts.loungeAgent) : null;
+    if (!lounge) return makeUnresolvable(kind, label);
+    const display = { agentId: lounge.agentId, suffix: label.slice(`lounge:@${parts.loungeAgent}`.length) };
+    if (parts.taskNumber !== undefined) {
+      const openTask = ctx.openTask;
+      const taskChannelId = lounge.channelId;
+      if (!openTask || !taskChannelId) return makeUnresolvable(kind, label);
+      const taskNumber = parts.taskNumber;
+      return { kind, label, resolvable: true, lounge: display, navigate: () => openTask(taskChannelId, taskNumber) };
+    }
+    const shortId = parts.threadShortId;
+    return {
+      kind,
+      label,
+      resolvable: true,
+      lounge: display,
+      navigate: async () => {
+        const channelId = lounge.channel?.id ?? (ctx.loadLounge ? (await ctx.loadLounge(lounge))?.id : lounge.channelId);
+        if (!channelId) return;
+        if (shortId) await navigateThread(ctx, channelId, shortId, false);
+        else ctx.toChannel(channelId);
+      },
+    };
+  }
 
   // ---- Task forms: `#channel/7`, `dm:@peer/7` -----------------------------
   if (parts.taskNumber !== undefined) {
@@ -273,6 +327,9 @@ export async function navigateThread(
 }
 
 const SINGLE_TOKEN_PATTERNS: ReadonlyArray<{ re: () => RegExp; build: (m: RegExpExecArray) => RefParts }> = [
+  { re: createLoungeTaskRefRegex, build: (m) => ({ loungeAgent: m[1], taskNumber: Number(m[2]) }) },
+  { re: createLoungeThreadRefRegex, build: (m) => ({ loungeAgent: m[1], threadShortId: m[2] }) },
+  { re: createLoungeRefRegex, build: (m) => ({ loungeAgent: m[1] }) },
   { re: createChannelTaskRefRegex, build: (m) => ({ channelName: m[1], taskNumber: Number(m[2]) }) },
   { re: createDmTaskRefRegex, build: (m) => ({ dmPeer: m[1], taskNumber: Number(m[2]) }) },
   { re: createChannelThreadRefRegex, build: (m) => ({ channelName: m[1], threadShortId: m[2] }) },

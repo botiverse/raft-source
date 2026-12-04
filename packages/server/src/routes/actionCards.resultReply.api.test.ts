@@ -9,18 +9,21 @@ import { createApiTest } from "../test/integration/apiTest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
+import { BasicTracer, MemoryTraceSink } from "@botiverse/raft-shared";
+import { JointChannelAccessChangedError } from "../lib/channelActorPermissions";
+import { withTraceRoot } from "../tracing/semanticTrace";
+import { createMessage } from "../services/messageService";
 import { getDb } from "../db/index";
-import { channels, inboxNotificationFacts, jointChannels, jointChannelServers, messages, serverMembers, users } from "../db/schema";
+import { actionCards, channels, inboxNotificationFacts, jointChannels, jointChannelServers, messages, serverMembers, users } from "../db/schema";
 import { createServer } from "../services/serverService";
 import { createAgent } from "../services/agentService";
 import * as channelService from "../services/channelService";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { AgentOrchestrator } from "../services/agentOrchestrator";
-import { prepareActionCard } from "../services/actionCardsService";
+import { ActionCardError, prepareActionCard } from "../services/actionCardsService";
 import { __setExternalAgentInboxChainSelectorForTests } from "../services/messageService";
 import { referenceAgentInboxChain } from "../test/agentInboxChainReference";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 import { createTasks } from "../services/taskService";
 import { ensureTaskConversation } from "../services/taskConversationService";
 
@@ -179,7 +182,7 @@ test("a managed preparer gets an unread @mention reply in the card thread when i
   const [failReply] = await findResultReply(agent.name, failThread.id);
   assert.ok(failReply, "failure reply persisted in the failing card's thread");
   assert.match(failReply.content, /failed when/);
-  assert.match(failReply.content, /still pending and can be retried/);
+  assert.match(failReply.content, /\. The card is still open: @[\w-]+ can try again\.$/);
 });
 
 test("an external preparer of a Joint card receives the result reply through /events from the canonical thread", async ({ app }) => {
@@ -301,7 +304,6 @@ test("a card asked in a task conversation gets its result reply in that conversa
   await channelService.addHuman(channel.id, owner.id);
   const agent = await createAgent(server.id, "card-task-agent", { runtime: "claude" });
   await channelService.addAgent(channel.id, agent.id);
-  await enableTaskV2ConversationsForServer(server.id);
   const created = await createTasks(channel.id, "user", owner.id, [{ title: "set up the room" }], { initiatingServerId: server.id });
   const task = created.tasks[0]!;
   const conversation = (await ensureTaskConversation(task.id, { initiatingServerId: server.id }))?.conversation;
@@ -335,4 +337,83 @@ test("a card asked in a task conversation gets its result reply in that conversa
   const delivered = deliveries.find((delivery) => delivery.agentId === agent.id && delivery.payload.message_id === reply.id);
   assert.ok(delivered, "the asking agent is woken with the reply");
   assert.equal(delivered.payload.mentioned, true);
+});
+
+// The card's storage is resolved for a write (getMessageStorageChannelIdForWrite).
+// A Joint thread's projection is anchored on its canonical root's thread_id; a
+// root that lost it (corrupt data) left the face looking like an ordinary
+// thread, and the card was stored in the face, outside the Joint.
+test("an action card into a Joint thread face whose canonical root lost its thread_id is refused and stores nothing", async ({ app }) => {
+  const db = getDb();
+  const hostOwner = await seedUser("card-face-host");
+  const peerOwner = await seedUser("card-face-peer");
+  const hostServer = await createServer("Face Host", `face-host-${randomUUID().slice(0, 8)}`, hostOwner.id);
+  const peerServer = await createServer("Face Peer", `face-peer-${randomUUID().slice(0, 8)}`, peerOwner.id);
+  const canonical = await channelService.createChannel(hostServer.id, "face-joint-storage", undefined, "channel");
+  const hostProjection = await channelService.createChannel(hostServer.id, "face-joint", undefined, "joint");
+  const peerProjection = await channelService.createChannel(peerServer.id, "face-joint", undefined, "joint");
+  await channelService.addHuman(hostProjection.id, hostOwner.id);
+  await channelService.addHuman(peerProjection.id, peerOwner.id);
+  const [joint] = await db.insert(jointChannels).values({ canonicalChannelId: canonical.id, createdByServerId: hostServer.id, createdByUserId: hostOwner.id }).returning();
+  await db.insert(jointChannelServers).values([
+    { jointChannelId: joint!.id, serverId: hostServer.id, localChannelId: hostProjection.id, role: "host", joinedByUserId: hostOwner.id },
+    { jointChannelId: joint!.id, serverId: peerServer.id, localChannelId: peerProjection.id, role: "participant", joinedByUserId: peerOwner.id },
+  ]);
+  await fillJointMembersFromChannelHumans();
+  const agent = await createAgent(peerServer.id, "card-face-agent", { runtime: "claude" });
+  await channelService.addAgent(peerProjection.id, agent.id);
+  installRecordingOrchestrator(app.app);
+  installFakeIo(app.app);
+
+  const root = await createMessage(canonical.id, "user", peerOwner.id, "joint thread root");
+  const face = await channelService.getOrCreateThreadForChannel(peerProjection.id, root.id, peerOwner.id, "user");
+  const canonicalThreadId = face.canonicalThreadChannelId!;
+  assert.ok(canonicalThreadId && canonicalThreadId !== face.id, "the face stores in a separate canonical thread");
+  const prepareIn = (targetChannelId: string, name: string) => prepareActionCard({
+    serverId: peerServer.id,
+    requesterAgentId: agent.id,
+    targetChannelId,
+    action: { type: "channel:create", name, visibility: "public" },
+  });
+  const storedIn = (channelIds: string[]) => db.select({ id: messages.id }).from(messages).where(inArray(messages.channelId, channelIds));
+
+  await db.update(messages).set({ threadId: null }).where(eq(messages.id, root.id));
+  // The prepare's access check (canAgentPostToChannel) reads the same
+  // projection and refuses first.
+  await assert.rejects(prepareIn(face.id, "card-face-refused"),
+    (err: unknown) => err instanceof ActionCardError && err.code === "TARGET_NOT_ACCESSIBLE");
+  // The write's own storage resolution, which the card's transaction runs
+  // (and every writer under lockAndResolveMessageStorage), refuses it too:
+  // the backstop if the projection goes between that check and the write.
+  for (const resolve of [
+    () => db.transaction((tx) => channelService.getMessageStorageChannelIdForWrite(tx, face.id)),
+    () => db.transaction((tx) => channelService.lockAndResolveMessageStorage(tx, face.id)),
+  ]) {
+    const sink = new MemoryTraceSink();
+    await assert.rejects(
+      withTraceRoot(new BasicTracer({ sink }), "test.write", { surface: "server", kind: "server" }, resolve),
+      JointChannelAccessChangedError,
+    );
+    const refused = sink.getAllSpans().flatMap((span) => span.events)
+      .find((event) => event.name === "message_storage.joint_face.unresolved_refused");
+    assert.deepEqual(refused?.attrs, { target_type: "thread" });
+  }
+  // Reads still resolve the face to itself (nothing is written through them).
+  assert.equal(await channelService.getMessageStorageChannelIdWithExecutor(db, face.id), face.id);
+  assert.deepEqual(await storedIn([face.id, canonicalThreadId]), [], "no carrier in the face or the canonical thread");
+  assert.deepEqual(await db.select({ id: actionCards.id }).from(actionCards).where(eq(actionCards.requesterAgentId, agent.id)), [], "no card row");
+
+  // An ordinary thread on the same server is unaffected.
+  const room = await channelService.createChannel(peerServer.id, `card-face-room-${randomUUID().slice(0, 8)}`);
+  await channelService.addHuman(room.id, peerOwner.id);
+  await channelService.addAgent(room.id, agent.id);
+  const ordinaryRoot = await createMessage(room.id, "user", peerOwner.id, "ordinary root");
+  const ordinaryThread = await channelService.getOrCreateThread(ordinaryRoot.id, peerOwner.id, "user");
+  const ordinaryCard = await prepareIn(ordinaryThread.id, "card-face-ordinary");
+  assert.deepEqual(await storedIn([ordinaryThread.id]), [{ id: ordinaryCard.messageId }]);
+
+  // The anchor restored, the face posts into the canonical thread again.
+  await db.update(messages).set({ threadId: canonicalThreadId }).where(eq(messages.id, root.id));
+  const repaired = await prepareIn(face.id, "card-face-repaired");
+  assert.deepEqual(await storedIn([face.id, canonicalThreadId]), [{ id: repaired.messageId }]);
 });

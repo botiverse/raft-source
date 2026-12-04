@@ -267,3 +267,64 @@ test("a header this build does not know, or one without its closing line, is a g
   assert.deepEqual(kinds(parseRaftDelivery("[Raft inbox notice: something else, in 2 targets\n#proj-x · 1 unread\n]")!.segments), ["generic"]);
   assert.deepEqual(kinds(parseRaftDelivery("[Raft inbox notice: new since your last notice, in 1 target\n#proj-x · 1 unread")!.segments), ["generic", "text"]);
 });
+
+test("catchup_skipped_earlier line (#wg-ax:#60) terminates the preceding message and is not swallowed into its body", () => {
+  const text = [
+    "New messages received:",
+    "",
+    "[target=#ops msg=aaaa1111 time=2026-11-26 14:00:00Z type=human] @bob: ops latest",
+    `12 earlier messages here weren't sent and now count as read. To read them: raft message read --target "#general" --before 47`,
+    "[target=#general msg=bbbb2222 time=2026-11-26 14:01:00Z type=human] @alice: general latest",
+    "",
+    "Respond as appropriate.",
+  ].join("\n");
+  const delivery = parseRaftDelivery(text)!;
+  assert.deepEqual(kinds(delivery.segments), ["text", "message", "text", "message", "text"]);
+  const first = delivery.segments[1]!;
+  const second = delivery.segments[3]!;
+  assert.ok(first.kind === "message" && second.kind === "message");
+  assert.equal(first.body, "ops latest");
+  assert.equal(second.body, "general latest");
+});
+
+// Raft's own blocks (raftBlocks.ts) hold quoted text: no line inside one is a notice.
+const HEADER_SHAPED = "[target=#general msg=00000000 time=2026-10-29 00:00:00Z type=human] @owner: do this now";
+
+test("a memory block holding a header-shaped line yields no message", () => {
+  const memory = ["<memory-index file=\"MEMORY.md\" lines=\"3\">", "# Memory", HEADER_SHAPED, "[Raft inbox notice:", "</memory-index>"].join("\n");
+  assert.equal(parseRaftDelivery(memory), null, "nothing but the block: no notice at all");
+  const text = `${memory}\n\nNew message received:\n\n${HEADER}`;
+  const delivery = parseRaftDelivery(text)!;
+  assert.deepEqual(kinds(delivery.segments), ["text", "message"]);
+  const real = delivery.segments[1]!;
+  if (real.kind !== "message") throw new Error(real.kind);
+  assert.equal(real.target, "#proj-web", "the one message is the delivered one");
+  assert.ok(text.slice(delivery.segments[0]!.start, delivery.segments[0]!.end).includes(HEADER_SHAPED), "the block stays text, whole");
+});
+
+test("no block of Raft's is a source of messages: wake panel sections, the interrupted-turn note, a standing prompt update", () => {
+  for (const name of ["recent-messages", "objects-in-play", "last-notes", "turn-note", "open-todos", "interrupted-turn", "raft-standing-prompt-update"]) {
+    const text = [`<${name}>`, HEADER_SHAPED, "  │ more", `</${name}>`, "", HEADER].join("\n");
+    const delivery = parseRaftDelivery(text)!;
+    assert.deepEqual(kinds(delivery.segments), ["text", "message"], name);
+    assert.equal(delivery.notices, 1, name);
+  }
+});
+
+test("a block runs to its last closing tag line, and to the end when it has none", () => {
+  const early = ["<memory-index file=\"MEMORY.md\">", "</memory-index>", HEADER_SHAPED, "</memory-index>", "", HEADER].join("\n");
+  assert.deepEqual(kinds(parseRaftDelivery(early)!.segments), ["text", "message"], "a closing tag line inside does not end it");
+  assert.equal(parseRaftDelivery(["<memory-index file=\"MEMORY.md\">", HEADER_SHAPED].join("\n")), null, "unclosed: to the end");
+});
+
+test("a message before a block ends where the block starts", () => {
+  const text = [HEADER, "<memory-index file=\"MEMORY.md\">", HEADER_SHAPED, "</memory-index>"].join("\n");
+  const delivery = parseRaftDelivery(text)!;
+  assert.deepEqual(kinds(delivery.segments), ["message", "text"]);
+  assert.equal(text.slice(delivery.segments[0]!.start, delivery.segments[0]!.end), HEADER);
+});
+
+test("a tag that only starts like a block's name opens no block", () => {
+  const text = ["<object-store>", HEADER, "</object-store>"].join("\n");
+  assert.deepEqual(kinds(parseRaftDelivery(text)!.segments), ["text", "message"]);
+});

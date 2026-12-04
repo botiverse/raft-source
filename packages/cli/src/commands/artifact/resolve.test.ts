@@ -152,7 +152,7 @@ test("resolve: no comment is refused before any request; a reply and someone els
   // The Server's own sentences and steps (#wg-ax:#13 P3).
   const isReply = "That comment is a reply: only a whole thread is resolved, by its first comment (c_1).";
   const reply = await run(["artifact", "resolve", "pt_abc", "c_9"], () => refusedSaying(409, "COMMENT_IS_REPLY", isReply, { next: RAFT_HINTS.artifactResolve({ artifact: "pt_abc", comment: "c_1" }), details: { comment: "c_9", thread: "c_1" } }));
-  assert.ok(reply.stderr.startsWith(`Error: ${isReply}\nCode: COMMENT_IS_REPLY\nNext action: raft artifact resolve pt_abc c_1\n`), reply.stderr);
+  assert.ok(reply.stderr.startsWith(`Error: ${isReply}\nNext action: raft artifact resolve pt_abc c_1\n`), reply.stderr);
 
   const notResolver = "Only the thread's author, the artifact's author (or whoever manages it, when it's an agent), and the server's owners and admins can reopen a thread: to say it isn't done, reply in it instead (a reply reopens it).";
   const forbidden = await run(["artifact", "reopen", "pt_abc", "c_1"], () => refusedSaying(403, "FORBIDDEN", notResolver, { next: RAFT_HINTS.artifactComment({ artifact: "pt_abc", replyTo: "c_1" }), details: { reason: "not_resolver", title: "Proto", threadAuthor: kirby, author: { type: "user", name: "xxchan" } } }));

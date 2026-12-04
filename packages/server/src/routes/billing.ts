@@ -7,8 +7,9 @@ import { BILLING_PORTAL_FROM, PRO_PREPAID_FEATURE_FLAG_KEY, canMutateBilling, ca
 import { evaluateFeatureFlag } from "../services/featureFlagService";
 import { PrepaidRequestError, parsePrepaidCheckoutBody } from "../services/prepaidProBilling";
 import { parsePrepaidSeatQuantity } from "../services/prepaidProSeats";
-import { refuse } from "../lib/refusal";
+import { isRefusalStatus, refuse, RefusalError } from "../lib/refusal";
 import { getActivePrepaidGrant } from "../services/prepaidProService";
+import { getServerBillingEntitlement } from "../services/planService";
 import * as billingService from "../services/billingService";
 import { getActorServerRoleInServer } from "../lib/actorPermissions";
 import { sendJsonServerError } from "./errorResponse";
@@ -20,17 +21,22 @@ import { recordServerProductEvent } from "../services/serverProductEvents";
 
 export const billingRouter: RouterType = Router();
 
+/** A billing change by anyone but who may make it (canMutateBilling); the gate and each route answer the same. */
+const BILLING_MANAGE_REFUSAL = { code: "billing_manage_forbidden", error: "Only the server owner can manage billing" } as const;
+/** A billing read by anyone but owners and admins (canReadBillingSummary). */
+const BILLING_READ_REFUSAL = { code: "billing_read_forbidden", error: "Only server owners and admins can view billing" } as const;
+
 // License changes belong to AppSumo. A direct API call cannot start a second paid source.
 billingRouter.use(async (req, res, next) => {
   if (req.method !== "POST") return next();
   try {
     const role = await getActorServerRoleInServer(req.serverId!, "user", req.userId!);
     if (!canMutateBilling(role)) {
-      res.status(403).json({ error: "Only the server owner can manage billing" });
+      refuse(res, 403, BILLING_MANAGE_REFUSAL);
       return;
     }
     if (await hasAppSumoBillingReservation(getDb(), req.serverId!)) {
-      res.status(409).json({ code: "APPSUMO_BILLING_MANAGED", error: "Manage this lifetime license in AppSumo. Contact support for a billing conflict." });
+      refuse(res, 409, { code: "APPSUMO_BILLING_MANAGED", error: "Manage this lifetime license in AppSumo. Contact support for a billing conflict." });
       return;
     }
     // Prepaid time (task #19) has no subscription to change; a subscription
@@ -41,9 +47,9 @@ billingRouter.use(async (req, res, next) => {
     if (SUBSCRIPTION_ONLY_POSTS.has(path) && await getActivePrepaidGrant(getDb(), req.serverId!, new Date())) {
       if (path === "/checkout") {
         const err = new PrepaidActiveError();
-        res.status(409).json({ code: err.code, error: err.message });
+        refuse(res, 409, { code: err.code, error: err.message });
       } else {
-        res.status(409).json({ code: "PREPAID_BILLING_MANAGED", error: "This server has prepaid Pro time, not a subscription. Renew or add seats from Plan & billing." });
+        refuse(res, 409, { code: "PREPAID_BILLING_MANAGED", error: "This server has prepaid Pro time, not a subscription. Renew or add seats from Plan & billing." });
       }
       return;
     }
@@ -93,24 +99,24 @@ billingRouter.post("/checkout", async (req: Request, res: Response) => {
     // Verify owner
     const member = await getActorServerRoleInServer(req.serverId!, "user", req.userId!);
     if (!canMutateBilling(member)) {
-      res.status(403).json({ error: "Only the server owner can manage billing" });
+      refuse(res, 403, BILLING_MANAGE_REFUSAL);
       return;
     }
 
     // Check if already subscribed
     const existing = await billingService.getSubscription(req.serverId!);
     if (existing && (existing.status === "active" || existing.status === "past_due")) {
-      res.status(400).json({ error: "Server already has an entitling subscription" });
+      refuse(res, 400, { code: "invalid_input", error: "Server already has an entitling subscription" });
       return;
     }
 
     const { successUrl, cancelUrl } = req.body;
     if (!successUrl || !cancelUrl) {
-      res.status(400).json({ error: "successUrl and cancelUrl are required" });
+      refuse(res, 400, { code: "invalid_input", error: "successUrl and cancelUrl are required" });
       return;
     }
     if (!billingService.validateRedirectUrl(successUrl) || !billingService.validateRedirectUrl(cancelUrl)) {
-      res.status(400).json({ error: "Invalid redirect URL" });
+      refuse(res, 400, { code: "invalid_redirect_url", error: "Invalid redirect URL" });
       return;
     }
 
@@ -126,11 +132,11 @@ billingRouter.post("/checkout", async (req: Request, res: Response) => {
     res.json({ url });
   } catch (err: any) {
     if (err instanceof CheckoutOutcomeUnknownError || err instanceof BillingSourceCheckBusyError || err instanceof PrepaidActiveError) {
-      res.status(409).json({ error: err.message, code: err.code });
+      refuse(res, 409, { code: err.code, error: err.message });
       return;
     }
     if (err instanceof CheckoutPromotionUnavailableError) {
-      res.status(400).json({ error: "Promotion code is unavailable", code: err.code });
+      refuse(res, 400, { code: err.code, error: "Promotion code is unavailable" });
       return;
     }
     console.error("[Billing] Checkout error:", err);
@@ -138,7 +144,7 @@ billingRouter.post("/checkout", async (req: Request, res: Response) => {
     if (message.includes("is not configured")) {
       res.status(503).json({ error: message });
     } else if (message.includes("must be")) {
-      res.status(400).json({ error: message });
+      refuse(res, 400, { code: "invalid_request", error: message });
     } else {
       sendJsonServerError(req, res, {
         error: "Failed to create checkout session",
@@ -158,7 +164,7 @@ async function handleSeatPackQuantityUpdate(req: Request, res: Response) {
 
     const member = await getActorServerRoleInServer(req.serverId!, "user", req.userId!);
     if (!canMutateBilling(member)) {
-      res.status(403).json({ error: "Only the server owner can manage billing" });
+      refuse(res, 403, BILLING_MANAGE_REFUSAL);
       return;
     }
 
@@ -192,11 +198,17 @@ async function handleSeatPackQuantityUpdate(req: Request, res: Response) {
     res.json(result);
   } catch (err: any) {
     console.error("[Billing] Seat pack quantity update error:", err);
+    if (err instanceof RefusalError) {
+      // Refused by its code (seat_quantity_below_usage), ahead of the text matching below, which a
+      // refusal's sentence must never be classified by.
+      refuse(res, err.status, err.refusal);
+      return;
+    }
     const message = err?.message ?? "";
     if (message.includes("is not configured")) {
       res.status(503).json({ error: message });
     } else if (isSeatPackQuantityRequestError(message)) {
-      res.status(400).json({ error: message });
+      refuse(res, 400, { code: "invalid_request", error: message });
     } else {
       sendJsonServerError(req, res, {
         error: "Failed to update pack quantity",
@@ -216,7 +228,7 @@ async function handleSeatPackQuantityPreview(req: Request, res: Response) {
 
     const member = await getActorServerRoleInServer(req.serverId!, "user", req.userId!);
     if (!canMutateBilling(member)) {
-      res.status(403).json({ error: "Only the server owner can manage billing" });
+      refuse(res, 403, BILLING_MANAGE_REFUSAL);
       return;
     }
 
@@ -224,11 +236,17 @@ async function handleSeatPackQuantityPreview(req: Request, res: Response) {
     res.json(result);
   } catch (err: unknown) {
     console.error("[Billing] Seat pack quantity preview error:", err);
+    if (err instanceof RefusalError) {
+      // Refused by its code (seat_quantity_below_usage), ahead of the text matching below, which a
+      // refusal's sentence must never be classified by.
+      refuse(res, err.status, err.refusal);
+      return;
+    }
     const message = err instanceof Error ? err.message : "";
     if (message.includes("is not configured")) {
       res.status(503).json({ error: message });
     } else if (isSeatPackQuantityRequestError(message)) {
-      res.status(400).json({ error: message });
+      refuse(res, 400, { code: "invalid_request", error: message });
     } else {
       sendJsonServerError(req, res, {
         error: "Failed to preview pack quantity update",
@@ -261,7 +279,7 @@ billingRouter.post("/cancel", async (req: Request, res: Response) => {
 
     const member = await getActorServerRoleInServer(req.serverId!, "user", req.userId!);
     if (!canMutateBilling(member)) {
-      res.status(403).json({ error: "Only the server owner can manage billing" });
+      refuse(res, 403, BILLING_MANAGE_REFUSAL);
       return;
     }
 
@@ -283,7 +301,7 @@ billingRouter.post("/cancel", async (req: Request, res: Response) => {
     if (message.includes("is not configured")) {
       res.status(503).json({ error: message });
     } else if (message.includes("does not have")) {
-      res.status(400).json({ error: message });
+      refuse(res, 400, { code: "invalid_request", error: message });
     } else {
       sendJsonServerError(req, res, {
         error: "Failed to cancel subscription",
@@ -304,17 +322,17 @@ billingRouter.post("/portal", async (req: Request, res: Response) => {
 
     const member = await getActorServerRoleInServer(req.serverId!, "user", req.userId!);
     if (!canMutateBilling(member)) {
-      res.status(403).json({ error: "Only the server owner can manage billing" });
+      refuse(res, 403, BILLING_MANAGE_REFUSAL);
       return;
     }
 
     const { returnUrl } = req.body;
     if (!returnUrl) {
-      res.status(400).json({ error: "returnUrl is required" });
+      refuse(res, 400, { code: "invalid_input", error: "returnUrl is required" });
       return;
     }
     if (!billingService.validateRedirectUrl(returnUrl)) {
-      res.status(400).json({ error: "Invalid redirect URL" });
+      refuse(res, 400, { code: "invalid_redirect_url", error: "Invalid redirect URL" });
       return;
     }
 
@@ -346,7 +364,7 @@ billingRouter.get("/prepaid/offer", async (req: Request, res: Response) => {
   try {
     const member = await getActorServerRoleInServer(req.serverId!, "user", req.userId!);
     if (!canReadBillingSummary(member)) {
-      res.status(403).json({ error: "Only server owners and admins can view billing" });
+      refuse(res, 403, BILLING_READ_REFUSAL);
       return;
     }
     const flag = await evaluateFeatureFlag({ key: PRO_PREPAID_FEATURE_FLAG_KEY, serverId: req.serverId!, userId: req.userId! });
@@ -364,16 +382,16 @@ billingRouter.post("/prepaid/checkout", async (req: Request, res: Response) => {
   try {
     const flag = await evaluateFeatureFlag({ key: PRO_PREPAID_FEATURE_FLAG_KEY, serverId: req.serverId!, userId: req.userId! });
     if (!flag.enabled) {
-      res.status(403).json({ code: "FEATURE_DISABLED", error: "Prepaid Pro is not available on this server." });
+      refuse(res, 403, { code: "FEATURE_DISABLED", error: "Prepaid Pro is not available on this server." });
       return;
     }
     const { successUrl, cancelUrl } = req.body ?? {};
     if (typeof successUrl !== "string" || typeof cancelUrl !== "string" || !successUrl || !cancelUrl) {
-      res.status(400).json({ error: "successUrl and cancelUrl are required" });
+      refuse(res, 400, { code: "invalid_input", error: "successUrl and cancelUrl are required" });
       return;
     }
     if (!billingService.validateRedirectUrl(successUrl) || !billingService.validateRedirectUrl(cancelUrl)) {
-      res.status(400).json({ error: "Invalid redirect URL" });
+      refuse(res, 400, { code: "invalid_redirect_url", error: "Invalid redirect URL" });
       return;
     }
     const { months, seatQuantity } = parsePrepaidCheckoutBody(req.body);
@@ -392,11 +410,11 @@ billingRouter.post("/prepaid/checkout", async (req: Request, res: Response) => {
     res.json({ url });
   } catch (err) {
     if (err instanceof PrepaidRequestError) {
-      res.status(err.status).json({ code: err.code, error: err.message });
+      sendPrepaidRequestError(res, err);
       return;
     }
     if (err instanceof PrepaidPaidSourceError || err instanceof CheckoutOutcomeUnknownError || err instanceof BillingSourceCheckBusyError) {
-      res.status(409).json({ code: err.code, error: err.message });
+      refuse(res, 409, { code: err.code, error: err.message });
       return;
     }
     sendJsonServerError(req, res, { error: "Failed to create prepaid checkout", logPrefix: "[Billing] Prepaid checkout error:", err });
@@ -474,12 +492,29 @@ billingRouter.post("/prepaid/seats/checkout", async (req: Request, res: Response
   }
 });
 
+// GET /api/billing/pricing — which Pro pricing this server is on (task #proj-commercial:#35).
+// Any member may read it: it names a public price list, not the server's billing,
+// and a member's upgrade dialog quotes Pro from it (members can't read /subscription).
+billingRouter.get("/pricing", async (req: Request, res: Response) => {
+  try {
+    const member = await getActorServerRoleInServer(req.serverId!, "user", req.userId!);
+    if (!member) {
+      refuse(res, 403, { code: "NOT_A_MEMBER", error: "Only members of this server can see its pricing; join the server first." });
+      return;
+    }
+    const { pricing } = await getServerBillingEntitlement(getDb(), req.serverId!);
+    res.json({ pricing });
+  } catch (err) {
+    sendJsonServerError(req, res, { error: "Failed to load pricing", logPrefix: "[Billing] Pricing error:", err });
+  }
+});
+
 // GET /api/billing/subscription — get current subscription info
 billingRouter.get("/subscription", async (req: Request, res: Response) => {
   try {
     const member = await getActorServerRoleInServer(req.serverId!, "user", req.userId!);
     if (!canReadBillingSummary(member)) {
-      res.status(403).json({ error: "Only server owners and admins can view billing" });
+      refuse(res, 403, BILLING_READ_REFUSAL);
       return;
     }
     const summary = await billingService.getBillingSummary(req.serverId!);
@@ -503,7 +538,7 @@ billingRouter.get("/payment-method", async (req: Request, res: Response) => {
   try {
     const role = await getActorServerRoleInServer(req.serverId!, "user", req.userId!);
     if (!canMutateBilling(role)) {
-      res.status(403).json({ error: "Only the server owner can see the payment method", code: "payment_method_forbidden" });
+      refuse(res, 403, { code: "payment_method_forbidden", error: "Only the server owner can see the payment method" });
       return;
     }
     if (!billingService.isStripeConfigured()) {
@@ -524,14 +559,15 @@ billingRouter.get("/payment-method", async (req: Request, res: Response) => {
 
 // GET /api/billing/hosted-runtime-usage — the server's spend on its hosted
 // runtime (antiproton), as the provider reports it: today against the daily
-// limit and totals by UTC day or month. Owners and admins only. 404
-// `hosted_runtime_spend_not_enabled` when the server has no hosted runtime (the
-// Plan page hides the card); display-only, estimated, never stored.
+// limit and totals by UTC day or month. Owners and admins only (checked
+// first). 404 `hosted_runtime_not_offered` (listed) when the server has no
+// hosted runtime, or cloud agents are switched off (the kill switch; the
+// Plan page hides the card on it); display-only, estimated, never stored.
 billingRouter.get("/hosted-runtime-usage", async (req: Request, res: Response) => {
   try {
     const member = await getActorServerRoleInServer(req.serverId!, "user", req.userId!);
     if (!canReadBillingSummary(member)) {
-      res.status(403).json({ error: "Only server owners and admins can view cloud agent spend", code: "hosted_runtime_spend_forbidden" });
+      refuse(res, 403, { code: "hosted_runtime_spend_forbidden", error: "Only server owners and admins can view cloud agent spend" });
       return;
     }
     // Spend on agents the server already has: shown while the flag is on or once it has had one
@@ -539,12 +575,12 @@ billingRouter.get("/hosted-runtime-usage", async (req: Request, res: Response) =
     const hostedSpendVisible = !await isAgentRuntimeProviderKillSwitched("antiproton")
       && (await serverHasHostedProvision(req.serverId!, "antiproton") || await isAgentRuntimeProviderEnabledForServer(req.serverId!, "antiproton"));
     if (!hostedSpendVisible) {
-      res.status(404).json({ error: "This server has no cloud agents", code: "hosted_runtime_spend_not_enabled" });
+      refuse(res, 404, { code: "hosted_runtime_not_offered", error: "This server has no cloud agents" });
       return;
     }
     const query = parseHostedSpendQuery(req.query);
     if (!query.ok) {
-      res.status(400).json({ error: query.error, code: "hosted_runtime_spend_invalid_query" });
+      refuse(res, 400, { code: "hosted_runtime_spend_invalid_query", error: query.error });
       return;
     }
     const result = await getHostedRuntimeSpend(req.serverId!, "antiproton", { from: query.from, to: query.to, bucket: query.bucket });
@@ -557,9 +593,9 @@ billingRouter.get("/hosted-runtime-usage", async (req: Request, res: Response) =
     let code: string;
     let reason: string;
     if (result.kind === "unavailable") {
-      [status, code, reason] = [404, "hosted_runtime_spend_not_enabled", result.reason];
+      [status, code, reason] = [404, "hosted_runtime_not_offered", result.reason];
     } else if (result.kind === "not_found") {
-      [status, code, reason] = [404, "hosted_runtime_spend_not_enabled", "provider_tenant_not_found"];
+      [status, code, reason] = [404, "hosted_runtime_not_offered", "provider_tenant_not_found"];
     } else if (result.kind === "bad_request") {
       [status, code, reason] = [400, "hosted_runtime_spend_invalid_query", result.error?.code ?? "provider_bad_request"];
     } else {
@@ -572,10 +608,11 @@ billingRouter.get("/hosted-runtime-usage", async (req: Request, res: Response) =
       http_status: status,
       response_code: code,
     });
-    res.status(status).json({
-      error: status === 502 ? "The cloud agent provider did not answer; try again later" : "Cloud agent spend is not available",
-      code,
-    });
+    if (isRefusalStatus(status)) {
+      refuse(res, status, { code, error: "Cloud agent spend is not available" });
+      return;
+    }
+    res.status(status).json({ error: "The cloud agent provider did not answer; try again later", code });
   } catch {
     addTraceEvent("billing.hosted_runtime_spend.failed", {
       route_action: "hosted_runtime_spend",
@@ -596,6 +633,7 @@ export async function stripeWebhookHandler(req: Request, res: Response): Promise
 
   const signature = req.headers["stripe-signature"] as string;
   if (!signature) {
+    // refusal-ok: a provider's webhook; Stripe is the only caller and reads only the status (docs/contracts/agent-api-refusals.md "Not through refuse()")
     res.status(400).json({ error: "Missing stripe-signature header" });
     return;
   }
@@ -606,6 +644,7 @@ export async function stripeWebhookHandler(req: Request, res: Response): Promise
     res.json({ received: true });
   } catch (err: any) {
     console.error("[Billing] Webhook error:", err.message);
+    // refusal-ok: a provider's webhook; Stripe is the only caller and reads only the status (docs/contracts/agent-api-refusals.md "Not through refuse()")
     res.status(400).json({ error: "Webhook signature verification failed" });
   }
 }

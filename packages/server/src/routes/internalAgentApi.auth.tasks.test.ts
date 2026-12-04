@@ -1,12 +1,11 @@
 // Agent API auth suite: task create, assignment, mine, claim, status (incl.
-// forced status), delete, convert and lifecycle system messages.
+// forced status), delete and lifecycle system messages.
 // Shared fixtures: ./internalAgentApi.auth.testkit.ts.
 import { createApiTest } from "../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import argon2 from "argon2";
-import { and, desc, eq, inArray, like } from "drizzle-orm";
+import { and, desc, eq, inArray, like, max } from "drizzle-orm";
 import {
   __resetFailpointsForTests,
   __setFailpointsForTests,
@@ -47,23 +46,30 @@ import {
   findOrCreateDM,
   getOrCreateThread,
 } from "../services/channelService";
-import { createMessage, getMaxSeq } from "../services/messageService";
+import { createMessage } from "../services/messageService";
 import * as taskService from "../services/taskService";
 import { buildSearchText } from "../services/searchTokenizer";
 import { jsonHeaders, mintAgentKey, seedAuthFixture } from "./internalAgentApi.auth.testkit";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
+/** Task v2: an agent's task always has a source; here the fixture agent's own channel message. */
+async function sourceOf(fixture: { channelId: string; agentId: string }, content: string): Promise<string> {
+  return (await createMessage(fixture.channelId, "agent", fixture.agentId, content)).id;
+}
+
 test("agent-api task routes use the bound runner identity without legacy agent id paths", async ({ app }) => {
   const fixture = await seedAuthFixture();
   const channelRef = `#${fixture.channelName}`;
+  const taskRef = `${channelRef}:#1`;
+  const source = await createMessage(fixture.channelId, "agent", fixture.agentId, "native task route");
 
   const create = await fetch(`${app.baseUrl}/internal/agent-api/tasks`, {
     method: "POST",
     headers: jsonHeaders(fixture.agentApiKey),
     body: JSON.stringify({
       channel: channelRef,
-      tasks: [{ title: "native task route" }],
+      tasks: [{ title: "native task route", source_message_id: source.id }],
     }),
   });
   assert.equal(create.status, 200);
@@ -173,15 +179,17 @@ test("agent-api task routes use the bound runner identity without legacy agent i
   });
   assert.equal(claim.status, 200);
   const claimBody = await claim.json() as { results?: Array<{ taskNumber?: number; success?: boolean }> };
-  assert.deepEqual(claimBody.results, [{ taskNumber: 1, messageId: createBody.tasks?.[0]?.messageId, title: "native task route — current", success: true }]);
+  // `messageId` carries the ref's tail for clients from before task v2.
+  assert.deepEqual(claimBody.results, [{ taskNumber: 1, messageId: "#1", taskRef, title: "native task route — current", success: true }]);
 
+  // in_review is retired: asked for on started work, what it asks already holds.
   const update = await fetch(`${app.baseUrl}/internal/agent-api/tasks/update-status`, {
     method: "POST",
     headers: jsonHeaders(fixture.agentApiKey),
     body: JSON.stringify({ channel: channelRef, task_number: 1, status: "in_review" }),
   });
   assert.equal(update.status, 200);
-  assert.deepEqual(await update.json(), { ok: true, status: "in_review", title: "native task route — current" });
+  assert.deepEqual(await update.json(), { ok: true, status: "in_progress", title: "native task route — current", taskRef });
 
   const close = await fetch(`${app.baseUrl}/internal/agent-api/tasks/update-status`, {
     method: "POST",
@@ -189,7 +197,7 @@ test("agent-api task routes use the bound runner identity without legacy agent i
     body: JSON.stringify({ channel: channelRef, task_number: 1, status: "closed" }),
   });
   assert.equal(close.status, 200);
-  assert.deepEqual(await close.json(), { ok: true, status: "closed", title: "native task route — current" });
+  assert.deepEqual(await close.json(), { ok: true, status: "closed", title: "native task route — current", taskRef });
 
   const directResume = await fetch(`${app.baseUrl}/internal/agent-api/tasks/update-status`, {
     method: "POST",
@@ -197,7 +205,7 @@ test("agent-api task routes use the bound runner identity without legacy agent i
     body: JSON.stringify({ channel: channelRef, task_number: 1, status: "in_progress" }),
   });
   assert.equal(directResume.status, 200);
-  assert.deepEqual(await directResume.json(), { ok: true, status: "in_progress", title: "native task route — current" });
+  assert.deepEqual(await directResume.json(), { ok: true, status: "in_progress", title: "native task route — current", taskRef });
 
   const unclaim = await fetch(`${app.baseUrl}/internal/agent-api/tasks/unclaim`, {
     method: "POST",
@@ -205,7 +213,7 @@ test("agent-api task routes use the bound runner identity without legacy agent i
     body: JSON.stringify({ channel: channelRef, task_number: 1 }),
   });
   assert.equal(unclaim.status, 200);
-  assert.deepEqual(await unclaim.json(), { ok: true, title: "native task route — current" });
+  assert.deepEqual(await unclaim.json(), { ok: true, title: "native task route — current", taskRef });
 });
 
 test("agent-api resource task requires a structured receipt and creates an owner-anchored expiry reminder", async ({ app }) => {
@@ -220,12 +228,13 @@ test("agent-api resource task requires a structured receipt and creates an owner
     return true;
   };
   const channelRef = `#${fixture.channelName}`;
+  const source = await createMessage(fixture.channelId, "agent", fixture.agentId, "Create staging bucket");
   const create = await fetch(`${app.baseUrl}/internal/agent-api/tasks`, {
     method: "POST",
     headers: jsonHeaders(fixture.agentApiKey),
     body: JSON.stringify({
       channel: channelRef,
-      tasks: [{ title: "Create staging bucket", creates_resource: true }],
+      tasks: [{ title: "Create staging bucket", creates_resource: true, source_message_id: source.id }],
     }),
   });
   const created = await create.json() as {
@@ -234,7 +243,6 @@ test("agent-api resource task requires a structured receipt and creates an owner
   assert.equal(create.status, 200);
   assert.equal(created.tasks?.[0]?.requiresResourceReceipt, true);
   const taskNumber = created.tasks![0]!.taskNumber;
-  const messageId = created.tasks![0]!.messageId;
 
   const claim = await fetch(`${app.baseUrl}/internal/agent-api/tasks/claim`, {
     method: "POST",
@@ -301,11 +309,12 @@ test("agent-api resource task requires a structured receipt and creates an owner
     expiryFollowup?: { ownerAgentId: string; owner: string; msgId: string; targetChannelId: string };
   };
   assert.equal(receipt.status, 200);
+  // Task v2: the follow-up is anchored on the task's source message.
   assert.deepEqual(receiptBody.expiryFollowup, {
     ...receiptBody.expiryFollowup,
     ownerAgentId: fixture.agentId,
     owner: "@AgentApiAuthBot",
-    msgId: messageId,
+    msgId: source.id,
     targetChannelId: fixture.channelId,
   });
   assert.equal(reminderSyncs, 1, "the committed expiry reminder must be synced to its owner Computer");
@@ -316,7 +325,7 @@ test("agent-api resource task requires a structured receipt and creates an owner
     body: JSON.stringify({ channel: channelRef, task_number: taskNumber, status: "done" }),
   });
   assert.equal(completed.status, 200);
-  assert.deepEqual(await completed.json(), { ok: true, status: "done", title: "Create staging bucket" });
+  assert.deepEqual(await completed.json(), { ok: true, status: "done", taskRef: `${channelRef}:#${taskNumber}`, title: "Create staging bucket" });
 });
 
 test("agent-api task mine is untruncated, identity-bound, and hides inaccessible channel tasks", async ({ app }) => {
@@ -650,99 +659,8 @@ test("agent-api task mine resolves channel visibility in a constant number of qu
   }
 });
 
-test("agent-api bulk task create wakes each recipient once while preserving every inbox fact (task v2 off: visible task bodies)", async ({ app }) => {
-  const fixture = await seedAuthFixture();
-  const target = await createAgent(fixture.serverId, `batch-wake-${randomUUID().slice(0, 8)}`, {
-    runtime: "claude",
-    model: "sonnet",
-  });
-  await addAgent(fixture.channelId, target.id);
-
-  let targetAwake = false;
-  let wakeCount = 0;
-  const deliveredMessageIds: string[] = [];
-  const eventOrder: string[] = [];
-  const adapter = app.io.of("/").adapter as unknown as {
-    broadcast(packet: { data?: unknown[] }, opts: unknown): void;
-  };
-  const originalBroadcast = adapter.broadcast.bind(adapter);
-  adapter.broadcast = (packet, opts) => {
-    if (packet.data?.[0] === "task:created") eventOrder.push("task:created");
-    originalBroadcast(packet, opts);
-  };
-  const orchestrator = app.app.get("agentOrchestrator") as {
-    deliverMessage: (
-      agentId: string,
-      message: { message_id?: string },
-      options?: unknown,
-    ) => Promise<{ status: "queued"; reason: string }>;
-  };
-  orchestrator.deliverMessage = async (agentId, message) => {
-    if (agentId === target.id) {
-      if (deliveredMessageIds.length === 0) eventOrder.push("agent-delivery");
-      deliveredMessageIds.push(message.message_id ?? "");
-      if (!targetAwake) {
-        // Keep the inactive window open long enough that concurrent per-task
-        // fanout would deterministically attempt multiple wakes.
-        await new Promise((resolve) => setTimeout(resolve, 10));
-        wakeCount += 1;
-        targetAwake = true;
-      }
-    }
-    return { status: "queued", reason: "test" };
-  };
-
-  const create = await fetch(`${app.baseUrl}/internal/agent-api/tasks`, {
-    method: "POST",
-    headers: jsonHeaders(fixture.agentApiKey),
-    body: JSON.stringify({
-      channel: `#${fixture.channelName}`,
-      tasks: [
-        { title: "batch wake one" },
-        { title: "batch wake two" },
-        { title: "batch wake three" },
-      ],
-    }),
-  });
-  const createText = await create.text();
-  assert.equal(create.status, 200, createText);
-  const createBody = JSON.parse(createText) as { tasks: Array<{ messageId: string }> };
-  const createdIds = createBody.tasks.map((task) => task.messageId);
-
-  for (let attempt = 0; attempt < 40 && deliveredMessageIds.length < 4; attempt += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-
-  assert.equal(wakeCount, 1, "one bulk create must cause at most one inactive-recipient wake");
-  assert.ok(
-    eventOrder.indexOf("task:created") >= 0
-    && eventOrder.indexOf("task:created") < eventOrder.indexOf("agent-delivery"),
-    "human task-board realtime must not wait for agent delivery",
-  );
-  assert.deepEqual(
-    deliveredMessageIds.filter((messageId) => createdIds.includes(messageId)),
-    createdIds,
-    "all task bodies must still deliver in persisted sequence order",
-  );
-
-  const durableFacts = await getDb()
-    .select({ messageId: inboxNotificationFacts.messageId })
-    .from(inboxNotificationFacts)
-    .where(and(
-      eq(inboxNotificationFacts.receiverType, "agent"),
-      eq(inboxNotificationFacts.receiverId, target.id),
-      inArray(inboxNotificationFacts.messageId, createdIds),
-    ));
-  assert.deepEqual(
-    new Set(durableFacts.map((fact) => fact.messageId)),
-    new Set(createdIds),
-    "wake coalescing must not collapse the N durable inbox rows",
-  );
-});
-
 test("agent-api bulk task create on a task v2 server delivers nothing to channel agents: no message, no created summary", async ({ app }) => {
   const fixture = await seedAuthFixture();
-  await enableTaskV2ConversationsForServer(fixture.serverId);
   const target = await createAgent(fixture.serverId, `batch-wake-${randomUUID().slice(0, 8)}`, {
     runtime: "claude",
     model: "sonnet",
@@ -835,27 +753,6 @@ test("agent-api bulk task create on a task v2 server delivers nothing to channel
 test("agent-api task create stores description and a short-id source message (task v2)", async ({ app }) => {
   const fixture = await seedAuthFixture();
   const source = await createMessage(fixture.channelId, "user", fixture.ownerId, "ship the launch page");
-  // Task v2 off (default): a source message is refused, nothing is created.
-  const refused = await fetch(`${app.baseUrl}/internal/agent-api/tasks`, {
-    method: "POST",
-    headers: jsonHeaders(fixture.agentApiKey),
-    body: JSON.stringify({ channel: `#${fixture.channelName}`, tasks: [{ title: "hero", source_message_id: source.id }] }),
-  });
-  assert.equal(refused.status, 403);
-  const refusedBody = await refused.json() as { code?: string; error?: string };
-  assert.equal(refusedBody.code, "task_v2_not_enabled");
-  assert.match(refusedBody.error ?? "", /not available on this server/);
-  assert.equal((await getDb().select().from(tasks).where(eq(tasks.channelId, fixture.channelId))).length, 0);
-  // A description alone is fine while off.
-  const described = await fetch(`${app.baseUrl}/internal/agent-api/tasks`, {
-    method: "POST",
-    headers: jsonHeaders(fixture.agentApiKey),
-    body: JSON.stringify({ channel: `#${fixture.channelName}`, tasks: [{ title: "plain", description: "details" }] }),
-  });
-  assert.equal(described.status, 200, await described.clone().text());
-  assert.equal((await getDb().select().from(tasks).where(eq(tasks.title, "plain")))[0]?.description, "details");
-
-  await enableTaskV2ConversationsForServer(fixture.serverId);
   const create = await fetch(`${app.baseUrl}/internal/agent-api/tasks`, {
     method: "POST",
     headers: jsonHeaders(fixture.agentApiKey),
@@ -914,13 +811,15 @@ test("agent-api task create distinguishes self-start from member dispatch and pr
   });
   await addAgent(fixture.channelId, target.id);
   await addAgent(fixture.channelId, competitor.id);
+  // Task v2: an agent's task always has a source; here the agent's own message.
+  const source = (await createMessage(fixture.channelId, "agent", fixture.agentId, "work to hand out")).id;
 
   const selfCreate = await fetch(`${app.baseUrl}/internal/agent-api/tasks`, {
     method: "POST",
     headers: jsonHeaders(fixture.agentApiKey),
     body: JSON.stringify({
       channel: `#${fixture.channelName}`,
-      tasks: [{ title: "self starts atomically" }],
+      tasks: [{ title: "self starts atomically", source_message_id: source }],
       assignee: "@AgentApiAuthBot",
     }),
   });
@@ -936,7 +835,6 @@ test("agent-api task create distinguishes self-start from member dispatch and pr
       claimedAt: string | null;
       [key: string]: unknown;
     }>;
-    assignmentReceipt?: { messageId: string; content: string; assignee: string; state: string };
   };
   assert.deepEqual(selfBody.tasks.map((task) => ({
     status: task.status,
@@ -949,9 +847,6 @@ test("agent-api task create distinguishes self-start from member dispatch and pr
     claimedByType: "agent",
     claimedAt: "string",
   }]);
-  assert.equal(selfBody.assignmentReceipt?.state, "started");
-  assert.equal(selfBody.assignmentReceipt?.assignee, "@AgentApiAuthBot");
-  assert.match(selfBody.assignmentReceipt?.content ?? "", /@AgentApiAuthBot started task #1/);
   assert.equal("agentSendKey" in selfBody.tasks[0]!, false, "Agent API response must not leak storage fields");
   assert.equal("searchText" in selfBody.tasks[0]!, false, "Agent API response must not leak search storage");
 
@@ -963,6 +858,7 @@ test("agent-api task create distinguishes self-start from member dispatch and pr
   assert.equal(secondSelfClaim.status, 200);
   assert.deepEqual((await secondSelfClaim.json() as { results: unknown[] }).results, [{
     taskNumber: 1,
+    taskRef: `#${fixture.channelName}:#1`,
     success: false,
     reason: "already claimed by you",
   }]);
@@ -976,7 +872,7 @@ test("agent-api task create distinguishes self-start from member dispatch and pr
     headers: jsonHeaders(fixture.agentApiKey),
     body: JSON.stringify({
       channel: `#${fixture.channelName}`,
-      tasks: [{ title: "unknown handle still fails, but honestly" }],
+      tasks: [{ title: "unknown handle still fails, but honestly", source_message_id: source }],
       assignee: "@missing-handle",
     }),
   });
@@ -995,14 +891,14 @@ test("agent-api task create distinguishes self-start from member dispatch and pr
     headers: jsonHeaders(fixture.agentApiKey),
     body: JSON.stringify({
       channel: `#${fixture.channelName}`,
-      tasks: [{ title: outsiderTitle }],
+      tasks: [{ title: outsiderTitle, source_message_id: source }],
       assignee: `@${outsider.name}`,
     }),
   });
   assert.equal(outsiderDispatch.status, 403, "channel membership is still a real boundary");
   assert.equal((await outsiderDispatch.json() as { code?: string }).code, "assignee_cannot_claim");
   assert.deepEqual(
-    await db.select({ id: messages.id }).from(messages).where(eq(messages.content, outsiderTitle)),
+    await db.select({ id: tasks.id }).from(tasks).where(eq(tasks.title, outsiderTitle)),
     [],
     "a refused assignment must not leave a half-created task behind",
   );
@@ -1014,7 +910,7 @@ test("agent-api task create distinguishes self-start from member dispatch and pr
     headers: jsonHeaders(fixture.agentApiKey),
     body: JSON.stringify({
       channel: `#${fixture.channelName}`,
-      tasks: assignedTitles.map((title) => ({ title })),
+      tasks: assignedTitles.map((title) => ({ title, source_message_id: source })),
       assignee: `@${target.name}`,
     }),
   });
@@ -1030,7 +926,6 @@ test("agent-api task create distinguishes self-start from member dispatch and pr
       claimedByType: string | null;
       claimedAt: string | null;
     }>;
-    assignmentReceipt: { messageId: string; content: string; assignee: string; state: string };
   };
   assert.deepEqual(dispatchBody.tasks.map((task) => ({
     status: task.status,
@@ -1041,24 +936,6 @@ test("agent-api task create distinguishes self-start from member dispatch and pr
     { status: "todo", claimedById: target.id, claimedByType: "agent", claimedAt: null },
     { status: "todo", claimedById: target.id, claimedByType: "agent", claimedAt: null },
   ]);
-  assert.equal(dispatchBody.assignmentReceipt.state, "assigned");
-  assert.equal(dispatchBody.assignmentReceipt.assignee, `@${target.name}`);
-  assert.match(dispatchBody.assignmentReceipt.content, new RegExp(`Assigned @${target.name} to 2 new tasks`));
-
-  // v1.4: the reserved state lives on the canonical task row; the host
-  // message is a plain chat message carrying only the title.
-  const createdIds = dispatchBody.tasks.map((task) => task.messageId);
-  const persistedHosts = await db
-    .select({ id: messages.id, content: messages.content, status: messages.taskStatus })
-    .from(messages)
-    .where(inArray(messages.id, createdIds));
-  assert.deepEqual(new Set(persistedHosts.map((row) => row.content)), new Set(assignedTitles));
-  assert.equal(
-    persistedHosts.every((row) => row.status === null),
-    true,
-    "assign-other host messages must stay plain messages",
-  );
-
   const persisted = await db
     .select({
       id: tasks.id,
@@ -1069,7 +946,7 @@ test("agent-api task create distinguishes self-start from member dispatch and pr
       claimedAt: tasks.claimedAt,
     })
     .from(tasks)
-    .where(inArray(tasks.messageId, createdIds));
+    .where(and(eq(tasks.channelId, fixture.channelId), inArray(tasks.title, assignedTitles)));
   assert.deepEqual(new Set(persisted.map((row) => row.title)), new Set(assignedTitles));
   assert.equal(persisted.every((row) => (
     row.status === "todo"
@@ -1158,34 +1035,6 @@ test("agent-api task create distinguishes self-start from member dispatch and pr
   const repeatResults = (await competitorRepeatClaim.json() as { results: Array<{ success: boolean }> }).results;
   assert.equal(repeatResults[0]!.success, false, "conflicting execution claim must stay blocked");
 
-  // Cross-channel non-disclosure: a known task host-message UUID from a
-  // DIFFERENT channel, claimed under this channel, must be indistinguishable
-  // from a nonexistent message — prose "message not found", zero conflict
-  // fields, zero assignee/status/claimedAt leakage.
-  const outsideChannel = await createChannel(fixture.serverId, `claim-conflict-outside-${randomUUID().slice(0, 8)}`);
-  const outsideOwner = await createAgent(fixture.serverId, `OutsideOwner-${randomUUID().slice(0, 8)}`, { description: "outside lane owner" });
-  await addAgent(outsideChannel.id, outsideOwner.id);
-  const { tasks: [outsideTask] } = await taskService.createTasks(
-    outsideChannel.id, "agent", outsideOwner.id, [{ title: "outside-channel secret task" }],
-  );
-  const outsideClaim = await taskService.claimTask(outsideTask.id, "agent", outsideOwner.id);
-  assert.notEqual(typeof outsideClaim, "string");
-  const crossChannelClaim = await fetch(`${app.baseUrl}/internal/agent-api/tasks/claim`, {
-    method: "POST",
-    headers: jsonHeaders(competitorKey),
-    body: JSON.stringify({ channel: `#${fixture.channelName}`, message_ids: [outsideTask.messageId] }),
-  });
-  assert.equal(crossChannelClaim.status, 200);
-  const crossChannelBody = await crossChannelClaim.text();
-  const crossChannelResults = (JSON.parse(crossChannelBody) as {
-    results: Array<Record<string, unknown>>;
-  }).results;
-  assert.equal(crossChannelResults.length, 1);
-  assert.equal(crossChannelResults[0]!.success, false);
-  assert.equal(crossChannelResults[0]!.reason, "message not found");
-  assert.equal("conflict" in crossChannelResults[0]!, false, "cross-channel ref must not carry a conflict projection");
-  assert.doesNotMatch(crossChannelBody, new RegExp(outsideOwner.name), "cross-channel assignee identity must not leak");
-
   const targetKey = await mintAgentKey(target.id, ["tasks"]);
   const claimByNumber = await fetch(`${app.baseUrl}/internal/agent-api/tasks/claim`, {
     method: "POST",
@@ -1195,15 +1044,17 @@ test("agent-api task create distinguishes self-start from member dispatch and pr
   assert.equal(claimByNumber.status, 200);
   assert.deepEqual((await claimByNumber.json() as { results: unknown[] }).results, [{
     taskNumber: dispatchBody.tasks[0]!.taskNumber,
-    messageId: dispatchBody.tasks[0]!.messageId,
+    taskRef: `#${fixture.channelName}:#${dispatchBody.tasks[0]!.taskNumber}`,
+    messageId: `#${dispatchBody.tasks[0]!.taskNumber}`,
     title: dispatchBody.tasks[0]!.title,
     success: true,
   }]);
-  // v1.4: resolve by host message id, then read the state off the owning row.
-  const claimedByNumber = await taskService.resolveTaskByMessageId(dispatchBody.tasks[0]!.messageId);
-  assert.equal(claimedByNumber?.source, "tasks");
-  assert.equal(claimedByNumber?.source === "tasks" ? claimedByNumber.row.status : null, "in_progress");
-  assert.ok(claimedByNumber?.source === "tasks" && claimedByNumber.row.claimedAt instanceof Date);
+  const [claimedByNumber] = await db.select().from(tasks).where(and(
+    eq(tasks.channelId, fixture.channelId),
+    eq(tasks.taskNumber, dispatchBody.tasks[0]!.taskNumber),
+  ));
+  assert.equal(claimedByNumber?.status, "in_progress");
+  assert.ok(claimedByNumber?.claimedAt instanceof Date);
 
   const repeatedTargetClaim = await fetch(`${app.baseUrl}/internal/agent-api/tasks/claim`, {
     method: "POST",
@@ -1213,20 +1064,9 @@ test("agent-api task create distinguishes self-start from member dispatch and pr
   assert.equal(repeatedTargetClaim.status, 200);
   assert.deepEqual((await repeatedTargetClaim.json() as { results: unknown[] }).results, [{
     taskNumber: dispatchBody.tasks[0]!.taskNumber,
+    taskRef: `#${fixture.channelName}:#${dispatchBody.tasks[0]!.taskNumber}`,
     success: false,
     reason: "already claimed by you",
-  }]);
-
-  const claimByMessageId = await fetch(`${app.baseUrl}/internal/agent-api/tasks/claim`, {
-    method: "POST",
-    headers: jsonHeaders(targetKey),
-    body: JSON.stringify({ channel: `#${fixture.channelName}`, message_ids: [dispatchBody.tasks[1]!.messageId] }),
-  });
-  assert.equal(claimByMessageId.status, 200);
-  assert.deepEqual((await claimByMessageId.json() as { results: unknown[] }).results, [{
-    messageId: dispatchBody.tasks[1]!.messageId,
-    success: true,
-    taskNumber: dispatchBody.tasks[1]!.taskNumber,
   }]);
 });
 
@@ -1289,12 +1129,14 @@ test("agent-api task assignment fails closed for missing, ambiguous, and private
   ];
 
   for (const candidate of cases) {
+    const sourceChannelId = candidate.channel === `#${privateChannel.name}` ? privateChannel.id : fixture.channelId;
+    const source = await createMessage(sourceChannelId, "agent", fixture.agentId, `source of: ${candidate.title}`);
     const response = await fetch(`${app.baseUrl}/internal/agent-api/tasks`, {
       method: "POST",
       headers: jsonHeaders(fixture.agentApiKey),
       body: JSON.stringify({
         channel: candidate.channel,
-        tasks: [{ title: candidate.title }],
+        tasks: [{ title: candidate.title, source_message_id: source.id }],
         assignee: candidate.assignee,
       }),
     });
@@ -1307,9 +1149,14 @@ test("agent-api task assignment fails closed for missing, ambiguous, and private
     .from(messages)
     .where(inArray(messages.content, cases.map((candidate) => candidate.title)));
   assert.deepEqual(rejectedRows, [], "all assignment authorization failures must leave zero task/message rows");
+  const rejectedTasks = await db
+    .select({ id: tasks.id })
+    .from(tasks)
+    .where(inArray(tasks.title, cases.map((candidate) => candidate.title)));
+  assert.deepEqual(rejectedTasks, [], "no task row either");
 });
 
-test("assigned task creation is rollback-atomic and post-commit fanout failures still return success", async ({ app }) => {
+test("assigned task creation is rollback-atomic", async ({ app }) => {
 
   try {
     const fixture = await seedAuthFixture();
@@ -1374,21 +1221,20 @@ test("assigned task creation is rollback-atomic and post-commit fanout failures 
         doneAt: inboxRows[0]?.doneAt?.toISOString() ?? null,
       };
     };
+    // Task v2: an agent's task always has a source; posted before the counts are taken.
+    const source = await createMessage(fixture.channelId, "agent", fixture.agentId, "assigned work");
     const createAssigned = (title: string) => fetch(`${app.baseUrl}/internal/agent-api/tasks`, {
       method: "POST",
       headers: jsonHeaders(fixture.agentApiKey),
       body: JSON.stringify({
         channel: `#${fixture.channelName}`,
-        tasks: [{ title }],
+        tasks: [{ title, source_message_id: source.id }],
         assignee: `@${target.name}`,
       }),
     });
 
     for (const [failpoint, title] of [
       ["server.task.assignedCreate.afterTaskRows", "rollback after task rows"],
-      ["server.task.assignedCreate.afterTaskFacts", "rollback after task facts"],
-      ["server.task.assignedCreate.afterReceiptRow", "rollback after receipt row"],
-      ["server.task.assignedCreate.afterReceiptFacts", "rollback after receipt facts"],
     ] as const) {
       const before = await durableCounts();
       const registry = new InMemoryFailpointRegistry();
@@ -1402,63 +1248,24 @@ test("assigned task creation is rollback-atomic and post-commit fanout failures 
       assert.deepEqual(deliveries, []);
     }
 
-    const postCommitTitle = "post-commit fanout failure stays successful";
-    const postCommitRegistry = new InMemoryFailpointRegistry();
-    postCommitRegistry.configure("server.task.assignedCreate.postCommitFanout", {
-      effect: "throw",
-      payload: "injected post-commit fanout failure",
-    });
-    __setFailpointsForTests(postCommitRegistry);
-    const postCommitResponse = await createAssigned(postCommitTitle);
-    __resetFailpointsForTests();
-    const postCommitText = await postCommitResponse.text();
-    assert.equal(postCommitResponse.status, 200, postCommitText);
-    const body = JSON.parse(postCommitText) as {
-      tasks: Array<{ messageId: string; status: string; claimedById: string | null; claimedAt: string | null }>;
-      assignmentReceipt: { messageId: string; content: string };
-    };
-    const persisted = await db.select().from(messages).where(eq(messages.channelId, fixture.channelId));
-    const postCommitHosts = persisted.filter((row) => row.content === postCommitTitle && row.messageType === "chat");
-    assert.equal(postCommitHosts.length, 1);
-    assert.equal(postCommitHosts[0]?.taskStatus, null, "the host message stays a plain message under v1.4");
-    const postCommitTasks = await db.select().from(tasks)
-      .where(eq(tasks.messageId, postCommitHosts[0]!.id));
-    assert.equal(postCommitTasks.length, 1, "the committed task fact lives in the tasks table");
-    const receiptRows = persisted.filter((row) => row.messageType === "system" && row.content.includes(postCommitTitle));
-    assert.equal(receiptRows.length, 1);
-    assert.equal(receiptRows[0]?.searchText, buildSearchText(body.assignmentReceipt.content));
-    assert.ok(getMaxSeq(fixture.serverId) >= receiptRows[0]!.seq, "heartbeat catch-up must include the committed receipt seq");
-    assert.equal(body.tasks[0]?.status, "todo");
-    assert.equal(body.tasks[0]?.claimedById, target.id);
-    assert.equal(body.tasks[0]?.claimedAt, null);
-    assert.equal((await durableCounts()).doneAt, null, "successful assigned creation must clear preexisting done state");
-
-    const targetFacts = (await db.select().from(inboxNotificationFacts)
-      .where(eq(inboxNotificationFacts.messageId, body.assignmentReceipt.messageId)))
-      .filter((fact) => fact.receiverType === "agent" && fact.receiverId === target.id);
-    assert.equal(targetFacts.length, 1, "receipt must create exactly one directed fact for its assignee");
-    assert.equal(targetFacts[0]?.personalMention, true);
-    const receiptMentions = await db.select().from(messageMentions)
-      .where(eq(messageMentions.messageId, body.assignmentReceipt.messageId));
-    assert.equal(receiptMentions.length, 1);
-    assert.equal(receiptMentions[0]?.targetId, target.id);
-    // The notification outbox rows committed with the task, so the unified
-    // dispatcher delivers them whatever happened to the realtime fanout: a
-    // committed event must not lose its notification because an unrelated
-    // post-commit emit failed. Every other assigned-path emit stays absent.
-    await drainNotificationTasksForTests();
-    const fanoutEvents = socketEvents.filter((event) => !event.startsWith("notification:"));
-    assert.deepEqual(fanoutEvents, [], "the injected fanout failure occurs before every assigned-path emit");
-    assert.deepEqual(deliveries, []);
-    const hostOutbox = await db.select().from(notificationOutbox)
-      .where(eq(notificationOutbox.messageId, postCommitHosts[0]!.id));
-    assert.ok(hostOutbox.length > 0, "the committed host message has its outbox rows");
-    for (const row of hostOutbox) assert.notEqual(row.status, "pending", "the committed notification was dispatched");
   } finally {
     __resetFailpointsForTests();
     await app.close();
   }
 });
+
+/** Task v2: the assignment line a create posts in the task's own conversation. */
+async function creationAssignmentNotice(channelId: string, title: string) {
+  const db = getDb();
+  const [task] = await db.select().from(tasks).where(and(eq(tasks.channelId, channelId), eq(tasks.title, title)));
+  assert.ok(task?.conversationChannelId, `task ${title} must have a conversation after an assigned create`);
+  const [notice] = await db.select().from(messages).where(and(
+    eq(messages.channelId, task.conversationChannelId),
+    eq(messages.systemSubtype, "task.assignment_receipt"),
+  ));
+  assert.ok(notice, `task ${title} must have an assignment line`);
+  return notice;
+}
 
 test("assigned task creation keeps enabled #all as the virtual server audience", async ({ app }) => {
   const fixture = await seedAuthFixture();
@@ -1483,26 +1290,27 @@ test("assigned task creation keeps enabled #all as the virtual server audience",
     )),
     [],
   );
+  const source = await createMessage(allChannel!.id, "agent", fixture.agentId, "work for everyone");
 
   const response = await fetch(`${app.baseUrl}/internal/agent-api/tasks`, {
     method: "POST",
     headers: jsonHeaders(fixture.agentApiKey),
     body: JSON.stringify({
       channel: "#all",
-      tasks: [{ title: "virtual all assignment" }],
+      tasks: [{ title: "virtual all assignment", source_message_id: source.id }],
       assignee: `@${target.name}`,
     }),
   });
   const text = await response.text();
   assert.equal(response.status, 200, text);
-  const body = JSON.parse(text) as { assignmentReceipt: { messageId: string } };
+  const notice = await creationAssignmentNotice(allChannel!.id, "virtual all assignment");
   const receiptFacts = await db.select().from(inboxNotificationFacts)
-    .where(eq(inboxNotificationFacts.messageId, body.assignmentReceipt.messageId));
+    .where(eq(inboxNotificationFacts.messageId, notice.id));
   assert.ok(receiptFacts.some((fact) => (
     fact.receiverType === "agent"
     && fact.receiverId === target.id
     && fact.personalMention
-  )));
+  )), "an #all assignee who is not a channel_agents row still gets the assignment");
 });
 
 test("assignment receipts give only the muted human or agent assignee durable personal attention", async ({ app }) => {
@@ -1541,36 +1349,21 @@ test("assignment receipts give only the muted human or agent assignee durable pe
   const targetHuman = await makeHuman("muted-human-target");
   const unrelatedHuman = await makeHuman("muted-human-unrelated");
 
-  await db.insert(inboxTargetMuteStates).values([
-    {
-      receiverType: "agent",
-      receiverId: targetAgent.id,
-      serverId: fixture.serverId,
-      sourceChannelId: fixture.channelId,
-      muteFromSeq: 1,
-    },
-    {
-      receiverType: "agent",
-      receiverId: unrelatedAgent.id,
-      serverId: fixture.serverId,
-      sourceChannelId: fixture.channelId,
-      muteFromSeq: 1,
-    },
-    {
-      receiverType: "user",
-      receiverId: targetHuman.id,
-      serverId: fixture.serverId,
-      sourceChannelId: fixture.channelId,
-      muteFromSeq: 1,
-    },
-    {
-      receiverType: "user",
-      receiverId: unrelatedHuman.id,
-      serverId: fixture.serverId,
-      sourceChannelId: fixture.channelId,
-      muteFromSeq: 1,
-    },
-  ]);
+  // Everyone involved has the channel muted: the assignment still reaches
+  // exactly its assignee, and nobody else.
+  const muted: Array<["agent" | "user", string]> = [
+    ["agent", targetAgent.id],
+    ["agent", unrelatedAgent.id],
+    ["user", targetHuman.id],
+    ["user", unrelatedHuman.id],
+  ];
+  await db.insert(inboxTargetMuteStates).values(muted.map(([receiverType, receiverId]) => ({
+    receiverType,
+    receiverId,
+    serverId: fixture.serverId,
+    sourceChannelId: fixture.channelId,
+    muteFromSeq: 1,
+  })));
 
   const createAssigned = async (title: string, assignee: string) => {
     const response = await fetch(`${app.baseUrl}/internal/agent-api/tasks`, {
@@ -1578,27 +1371,23 @@ test("assignment receipts give only the muted human or agent assignee durable pe
       headers: jsonHeaders(fixture.agentApiKey),
       body: JSON.stringify({
         channel: `#${fixture.channelName}`,
-        tasks: [{ title }],
+        tasks: [{ title, source_message_id: await sourceOf(fixture, title) }],
         assignee: `@${assignee}`,
       }),
     });
     const text = await response.text();
     assert.equal(response.status, 200, text);
-    return JSON.parse(text) as {
-      assignmentReceipt: { messageId: string; content: string; assignee: string; state: string };
-    };
+    return creationAssignmentNotice(fixture.channelId, title);
   };
 
   const agentAssignment = await createAssigned("muted agent directed work", targetAgent.name);
   const humanAssignment = await createAssigned("muted human directed work", targetHuman.name);
 
   for (const expected of [
-    { receipt: agentAssignment.assignmentReceipt, type: "agent" as const, id: targetAgent.id, name: targetAgent.name },
-    { receipt: humanAssignment.assignmentReceipt, type: "user" as const, id: targetHuman.id, name: targetHuman.name },
+    { notice: agentAssignment, type: "agent" as const, id: targetAgent.id, name: targetAgent.name },
+    { notice: humanAssignment, type: "user" as const, id: targetHuman.id, name: targetHuman.name },
   ]) {
-    assert.equal(expected.receipt.state, "assigned");
-    assert.equal(expected.receipt.assignee, `@${expected.name}`);
-    assert.match(expected.receipt.content, new RegExp(`@${expected.name}`));
+    assert.match(expected.notice.content, new RegExp(`to @${expected.name}$`));
 
     const facts = await db
       .select({
@@ -1608,7 +1397,7 @@ test("assignment receipts give only the muted human or agent assignee durable pe
         unreadEligible: inboxNotificationFacts.unreadEligible,
       })
       .from(inboxNotificationFacts)
-      .where(eq(inboxNotificationFacts.messageId, expected.receipt.messageId));
+      .where(eq(inboxNotificationFacts.messageId, expected.notice.id));
     assert.deepEqual(facts.filter((fact) => fact.receiverType === expected.type && fact.receiverId === expected.id), [{
       receiverType: expected.type,
       receiverId: expected.id,
@@ -1632,7 +1421,7 @@ test("assignment receipts give only the muted human or agent assignee durable pe
         notifiedAt: messageMentions.notifiedAt,
       })
       .from(messageMentions)
-      .where(eq(messageMentions.messageId, expected.receipt.messageId));
+      .where(eq(messageMentions.messageId, expected.notice.id));
     assert.deepEqual(mentions.map((mention) => ({
       targetType: mention.targetType,
       targetId: mention.targetId,
@@ -1659,8 +1448,9 @@ test("agent-api task claim reports already claimed by you for self-claim", async
     body: JSON.stringify({ channel: `#${fixture.channelName}`, task_numbers: [task.taskNumber] }),
   });
   assert.equal(firstClaim.status, 200);
+  const taskRef = `#${fixture.channelName}:#${task.taskNumber}`;
   assert.deepEqual((await firstClaim.json() as { results?: unknown[] }).results, [
-    { taskNumber: task.taskNumber, messageId: task.messageId, title: "self claim route", success: true },
+    { taskNumber: task.taskNumber, taskRef, messageId: `#${task.taskNumber}`, title: "self claim route", success: true },
   ]);
 
   const secondClaim = await fetch(`${app.baseUrl}/internal/agent-api/tasks/claim`, {
@@ -1670,18 +1460,7 @@ test("agent-api task claim reports already claimed by you for self-claim", async
   });
   assert.equal(secondClaim.status, 200);
   assert.deepEqual((await secondClaim.json() as { results?: unknown[] }).results, [
-    { taskNumber: task.taskNumber, success: false, reason: "already claimed by you" },
-  ]);
-
-  const messageClaim = await fetch(`${app.baseUrl}/internal/agent-api/tasks/claim`, {
-    method: "POST",
-    headers: jsonHeaders(fixture.agentApiKey),
-    // v1.4: claiming by message id must use the HOST message id, not the task id.
-    body: JSON.stringify({ channel: `#${fixture.channelName}`, message_ids: [task.messageId.slice(0, 8)] }),
-  });
-  assert.equal(messageClaim.status, 200);
-  assert.deepEqual((await messageClaim.json() as { results?: unknown[] }).results, [
-    { messageId: task.messageId, success: false, reason: "already claimed by you", taskNumber: task.taskNumber },
+    { taskNumber: task.taskNumber, taskRef, success: false, reason: "already claimed by you" },
   ]);
 
   const claimSpans = sink.getAllSpans().filter((candidate) =>
@@ -1689,76 +1468,11 @@ test("agent-api task claim reports already claimed by you for self-claim", async
     && candidate.attrs?.query_name === "tasks.claim"
     && candidate.attrs?.phase === "agent_api_task_claim"
   );
-  assert.equal(claimSpans.length, 3);
-  assert.deepEqual(claimSpans.map((span) => span.attrs?.claim_mode), ["task_number", "task_number", "message_id"]);
-  assert.deepEqual(claimSpans.map((span) => span.attrs?.successful_claim_count), [1, 0, 0]);
+  assert.equal(claimSpans.length, 2);
+  assert.deepEqual(claimSpans.map((span) => span.attrs?.claim_mode), ["task_number", "task_number"]);
+  assert.deepEqual(claimSpans.map((span) => span.attrs?.successful_claim_count), [1, 0]);
   assert.equal(claimSpans.every((span) => span.context.parentSpanId != null), true);
   assert.equal(JSON.stringify(claimSpans).includes(fixture.channelName), false);
-});
-
-test("agent-api can claim an agent-DM task and reply using the DM task thread target", async ({ app }) => {
-  const fixture = await seedAuthFixture();
-  const peerAgent = await createAgent(fixture.serverId, "庄天翼", { runtime: "claude", model: "sonnet" });
-  const dm = await findOrCreateAgentDM(fixture.serverId, fixture.agentId, peerAgent.id);
-  assert.ok(dm, "expected agent-to-agent DM");
-  const taskParent = await createMessage(dm.id, "agent", peerAgent.id, "agent DM task parent");
-
-  const claim = await fetch(`${app.baseUrl}/internal/agent-api/tasks/claim`, {
-    method: "POST",
-    headers: jsonHeaders(fixture.agentApiKey),
-    body: JSON.stringify({ channel: `dm:@${peerAgent.name}`, message_ids: [taskParent.id.slice(0, 8)] }),
-  });
-  assert.equal(claim.status, 200);
-  assert.deepEqual((await claim.json() as { results?: unknown[] }).results, [
-    { messageId: taskParent.id, success: true, taskNumber: 1 },
-  ]);
-
-  const followUpTarget = `dm:@${peerAgent.name}:${taskParent.id.slice(0, 8)}`;
-  const send = await fetch(`${app.baseUrl}/internal/agent-api/send`, {
-    method: "POST",
-    headers: jsonHeaders(fixture.agentApiKey),
-    body: JSON.stringify({
-      target: followUpTarget,
-      content: "following up in the DM task thread",
-      seenUpToSeq: taskParent.seq,
-    }),
-  });
-  assert.equal(send.status, 200);
-  const sendBody = await send.json() as { messageId?: string; state?: string };
-  assert.equal(sendBody.state, "sent");
-  assert.ok(sendBody.messageId);
-
-  const db = getDb();
-  const [sentMessage] = await db
-    .select({ channelType: channels.type })
-    .from(messages)
-    .innerJoin(channels, eq(channels.id, messages.channelId))
-    .where(eq(messages.id, sendBody.messageId));
-  assert.equal(sentMessage?.channelType, "thread");
-});
-
-test("agent-api rejects thread-target task claims without throwing 5xx", async ({ app }) => {
-  const fixture = await seedAuthFixture();
-  const parent = await createMessage(fixture.channelId, "user", fixture.ownerId, "thread parent for invalid task claim");
-  const thread = await getOrCreateThread(parent.id, fixture.ownerId, "user");
-  const reply = await createMessage(thread.id, "agent", fixture.agentId, "thread reply should not become a task");
-
-  const claim = await fetch(`${app.baseUrl}/internal/agent-api/tasks/claim`, {
-    method: "POST",
-    headers: jsonHeaders(fixture.agentApiKey),
-    body: JSON.stringify({
-      channel: `#${fixture.channelName}:${parent.id.slice(0, 8)}`,
-      message_ids: [reply.id.slice(0, 8)],
-    }),
-  });
-
-  assert.equal(claim.status, 409);
-  const body = await claim.json() as { error?: string };
-  assert.equal(body.error, "A thread holds no tasks, so its messages can't be claimed as tasks: claim tasks in the thread's channel instead.");
-
-  const [unchangedReply] = await getDb().select().from(messages).where(eq(messages.id, reply.id));
-  assert.equal(unchangedReply?.taskStatus, null);
-  assert.equal(unchangedReply?.taskNumber, null);
 });
 
 test("agent-api DM task thread target scopes short parent ids to the requested DM", async ({ app }) => {
@@ -1785,30 +1499,38 @@ test("agent-api DM task thread target scopes short parent ids to the requested D
     content: "same-prefix agent DM task parent",
     searchText: "same-prefix agent DM task parent",
   }).returning();
+  const shortId = taskParent.id.slice(0, 8);
 
-  const claim = await fetch(`${app.baseUrl}/internal/agent-api/tasks/claim`, {
+  // Task v2: the DM task is created from the message (by its short id).
+  const create = await fetch(`${app.baseUrl}/internal/agent-api/tasks`, {
     method: "POST",
     headers: jsonHeaders(fixture.agentApiKey),
-    body: JSON.stringify({ channel: `dm:@${peerAgent.name}`, message_ids: [taskParent.id.slice(0, 8)] }),
+    body: JSON.stringify({ channel: `dm:@${peerAgent.name}`, tasks: [{ title: "DM task", source_message_id: shortId }] }),
   });
-  assert.equal(claim.status, 200);
-  assert.deepEqual((await claim.json() as { results?: unknown[] }).results, [
-    { messageId: taskParent.id, success: true, taskNumber: 1 },
-  ]);
+  assert.equal(create.status, 200, await create.clone().text());
+  const [task] = await db.select().from(tasks).where(eq(tasks.channelId, dm.id));
+  assert.equal(task?.sourceMessageId, taskParent.id, "the short id resolves inside the DM, not to the same-prefix decoy");
 
+  const [{ seq: seenUpToSeq }] = await db.select({ seq: max(messages.seq) }).from(messages);
   const send = await fetch(`${app.baseUrl}/internal/agent-api/send`, {
     method: "POST",
     headers: jsonHeaders(fixture.agentApiKey),
     body: JSON.stringify({
-      target: `dm:@${peerAgent.name}:${taskParent.id.slice(0, 8)}`,
+      target: `dm:@${peerAgent.name}:${shortId}`,
       content: "following up despite a server-wide short-id collision",
-      seenUpToSeq: taskParent.seq,
+      seenUpToSeq: Number(seenUpToSeq ?? 0),
     }),
   });
-  assert.equal(send.status, 200);
+  assert.equal(send.status, 200, await send.clone().text());
   const sendBody = await send.json() as { messageId?: string; state?: string };
   assert.equal(sendBody.state, "sent");
   assert.ok(sendBody.messageId);
+  const [sentIn] = await db
+    .select({ channelType: channels.type, parentMessageId: channels.parentMessageId })
+    .from(messages)
+    .innerJoin(channels, eq(channels.id, messages.channelId))
+    .where(eq(messages.id, sendBody.messageId));
+  assert.deepEqual(sentIn, { channelType: "thread", parentMessageId: taskParent.id }, "the reply lands in the DM message's thread");
 });
 
 /**
@@ -1854,7 +1576,7 @@ test("agent-api taskAssign stays opaque for a public-channel outsider human", as
   const created = await fetch(`${app.baseUrl}/internal/agent-api/tasks`, {
     method: "POST",
     headers: jsonHeaders(fixture.agentApiKey),
-    body: JSON.stringify({ channel: `#${fixture.channelName}`, tasks: [{ title: "opaque assign target" }] }),
+    body: JSON.stringify({ channel: `#${fixture.channelName}`, tasks: [{ title: "opaque assign target", source_message_id: await sourceOf(fixture, "opaque assign target") }] }),
   });
   assert.equal(created.status, 200, await created.clone().text());
   const { tasks: [createdTask] } = await created.json() as {
@@ -1903,7 +1625,7 @@ test("agent-api moving started work back to todo keeps the assignment, and the a
     headers: jsonHeaders(fixture.agentApiKey),
     body: JSON.stringify({
       channel: `#${fixture.channelName}`,
-      tasks: [{ title: "undo an accidental self-start" }],
+      tasks: [{ title: "undo an accidental self-start", source_message_id: await sourceOf(fixture, "undo an accidental self-start") }],
       assignee: "@AgentApiAuthBot",
     }),
   });
@@ -1970,7 +1692,7 @@ test("agent-api task status: a member agent moves any status to any status; the 
   const created = await fetch(`${app.baseUrl}/internal/agent-api/tasks`, {
     method: "POST",
     headers: jsonHeaders(fixture.agentApiKey),
-    body: JSON.stringify({ channel: `#${fixture.channelName}`, tasks: [{ title: "jump straight to done" }] }),
+    body: JSON.stringify({ channel: `#${fixture.channelName}`, tasks: [{ title: "jump straight to done", source_message_id: await sourceOf(fixture, "jump straight to done") }] }),
   });
   assert.equal(created.status, 200, await created.clone().text());
   const { tasks: [{ taskNumber }] } = await created.json() as { tasks: Array<{ taskNumber: number }> };
@@ -1991,7 +1713,8 @@ test("agent-api task status: a member agent moves any status to any status; the 
     const res = await setStatus(status);
     assert.equal(res.status, 200, `${status}: ${await res.clone().text()}`);
     const [row] = await db.select().from(tasks).where(eq(tasks.taskNumber, taskNumber));
-    assert.equal(row.status, status, "the status write must land");
+    // in_review is retired for task v2 tasks: it is stored as in_progress.
+    assert.equal(row.status, status === "in_review" ? "in_progress" : status, "the status write must land");
   }
 
   const same = await setStatus("in_progress");
@@ -2030,7 +1753,7 @@ test("agent-api task delete: creator yes, non-creator member no, non-creator adm
     const res = await fetch(`${app.baseUrl}/internal/agent-api/tasks`, {
       method: "POST",
       headers: jsonHeaders(fixture.agentApiKey),
-      body: JSON.stringify({ channel: `#${fixture.channelName}`, tasks: [{ title }] }),
+      body: JSON.stringify({ channel: `#${fixture.channelName}`, tasks: [{ title, source_message_id: await sourceOf(fixture, title) }] }),
     });
     assert.equal(res.status, 200, await res.clone().text());
     const { tasks: [created] } = await res.json() as { tasks: Array<{ taskNumber: number }> };
@@ -2067,59 +1790,6 @@ test("agent-api task delete: creator yes, non-creator member no, non-creator adm
   assert.equal(adminDeleted.status, 200, `admin agent must be able to delete: ${await adminDeleted.clone().text()}`);
   const afterAdminDelete = await db.select().from(tasks).where(eq(tasks.taskNumber, adminTarget));
   assert.equal(afterAdminDelete.length, 0, "the admin's delete must actually drop the row");
-});
-
-/**
- * Standalone convert: a message becomes a task WITHOUT being claimed.
- *
- * `taskClaim --message-id` already converted, but it assigns the result to the
- * caller — so an agent filing work for someone else had to take it first and
- * hand it back. The assertion that matters is `claimedById === null`: if this
- * route ever starts behaving like claim, that is the field that moves.
- */
-test("agent-api task convert turns a message into an UNCLAIMED task", async ({ app }) => {
-  const fixture = await seedAuthFixture();
-  const db = getDb();
-
-  const message = await createMessage(
-    fixture.channelId,
-    "user",
-    fixture.ownerId,
-    "someone should look at the retry storm",
-  );
-
-  const [beforeRow] = await db.select().from(tasks).where(eq(tasks.messageId, message.id));
-  assert.equal(beforeRow, undefined, "precondition: the message is not already a task");
-
-  const res = await fetch(`${app.baseUrl}/internal/agent-api/tasks/convert`, {
-    method: "POST",
-    headers: jsonHeaders(fixture.agentApiKey),
-    body: JSON.stringify({ channel: `#${fixture.channelName}`, message_id: message.id }),
-  });
-  assert.equal(res.status, 200, await res.clone().text());
-  const { task } = await res.json() as {
-    task: { taskNumber: number; messageId: string; status: string; claimedById: string | null };
-  };
-  assert.equal(task.messageId, message.id);
-  assert.equal(task.status, "todo");
-  assert.equal(task.claimedById, null, "convert must NOT assign the task to the calling agent");
-
-  const [row] = await db.select().from(tasks).where(eq(tasks.messageId, message.id));
-  assert.equal(row.status, "todo");
-  assert.equal(row.claimedById, null, "the persisted row must be unassigned, not just the response");
-  assert.equal(row.claimedAt, null, "an unclaimed task must not carry a claim timestamp");
-  assert.equal(row.createdByType, "agent");
-  assert.equal(row.createdById, fixture.agentId);
-
-  // Converting twice is a conflict, not a second task.
-  const again = await fetch(`${app.baseUrl}/internal/agent-api/tasks/convert`, {
-    method: "POST",
-    headers: jsonHeaders(fixture.agentApiKey),
-    body: JSON.stringify({ channel: `#${fixture.channelName}`, message_id: message.id }),
-  });
-  assert.equal(again.status, 409, await again.clone().text());
-  const rows = await db.select().from(tasks).where(eq(tasks.messageId, message.id));
-  assert.equal(rows.length, 1, "a repeated convert must not create a second task row");
 });
 
 /**
@@ -2162,7 +1832,7 @@ test("forced status records the forcing agent, and the agent route's close names
     headers: jsonHeaders(fixture.agentApiKey),
     body: JSON.stringify({
       channel: `#${fixture.channelName}`,
-      tasks: [{ title: "force-close someone else's work" }],
+      tasks: [{ title: "force-close someone else's work", source_message_id: await sourceOf(fixture, "force-close someone else's work") }],
       assignee: `@${victim.name}`,
     }),
   });
@@ -2213,7 +1883,7 @@ test("agent task status change posts a task.lifecycle_thread system message with
   const create = await fetch(`${app.baseUrl}/internal/agent-api/tasks`, {
     method: "POST",
     headers: jsonHeaders(fixture.agentApiKey),
-    body: JSON.stringify({ channel: channelRef, tasks: [{ title: "lifecycle notice task" }] }),
+    body: JSON.stringify({ channel: channelRef, tasks: [{ title: "lifecycle notice task", source_message_id: await sourceOf(fixture, "lifecycle notice task") }] }),
   });
   assert.equal(create.status, 200);
   const createBody = await create.json() as { tasks?: Array<{ taskNumber?: number }> };

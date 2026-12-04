@@ -1,87 +1,426 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useIntl } from "react-intl";
+import { currentTimeMs } from "@botiverse/raft-shared";
 import type { ArtifactCard, ArtifactId, ArtifactSettled, ArtifactWebDashboardAll } from "@botiverse/raft-shared";
 
-import { showToast } from "../../components/toastBridge";
+import { closeToast, showToast } from "../../components/toastBridge";
+import { onDraftsForgotten } from "../../store/appLocalDrafts";
 import { artifactErrorCode } from "./artifactApi";
+import { useArtifactReaderId } from "./artifactAuthorText";
 import type { ArtifactDashboardItem } from "./artifactDashboardItems";
+import type { ArtifactDashboardView } from "./artifactDashboardPrefs";
+import { buildArtifactHomeGroups } from "./artifactHomeDateGroups";
+import type { ArtifactHomeDateGroupsResult, ArtifactHomeStatusFilter } from "./artifactHomeDateGroups";
+import { onOwnFollow, withOwnFollows } from "./artifactOwnFollows";
+import type { ArtifactHomeFollow } from "./artifactOwnFollows";
 import { onOwnSettle, reportOwnSettle } from "./artifactOwnSettles";
-import { decideHomeGroups, groupArtifactItems, settleRefusal, settledShown, withOwnSettles } from "./artifactSettled";
-import type { ArtifactHomeDecision, ArtifactHomeGroups, ArtifactHomeSettle } from "./artifactSettled";
-import { artifactSource } from "./artifactSource";
+import { settleRefusal, settledShown, withOwnSettles } from "./artifactSettled";
+import type { ArtifactHomeSettle } from "./artifactSettled";
+import { artifactSource, setArtifactFollowingHere } from "./artifactSource";
 
-/** The reader's own answers, on the page of rows they were answered on: a new page is the server's word again. */
-interface OwnAnswers {
-  page: ArtifactWebDashboardAll | null;
-  settled: ReadonlyMap<string, ArtifactSettled | null>;
-}
-
-/** The reader's own acts on this server's rows, by Artifact: the latest act's sequence number (decideHomeGroups' `acts`). */
-interface OwnActs {
-  serverId: string | null;
-  acts: ReadonlyMap<string, number>;
-}
-
-const NO_ACTS: ReadonlyMap<string, number> = new Map();
-const NO_DECISIONS: ReadonlyMap<string, ArtifactHomeDecision> = new Map();
-
-export interface ArtifactHomeSettled {
-  /** The rows as drawn: with the reader's own settles and unsettles on them until the list is read again. */
-  items: ArtifactDashboardItem[];
-  /** Working and Other (#334); null where the rows say nothing of Settled (the flag off): one list, as before. */
-  groups: ArtifactHomeGroups | null;
-  /** Settle or unsettle one from its menu (ArtifactHomeMenu), and which are being asked. */
-  settle: ArtifactHomeSettle;
+interface RetainedUnfollowedItem {
+  item: ArtifactDashboardItem;
+  afterId: string | null;
 }
 
 /**
- * The home page's Working and Other (#334). Nothing moves while the page is open: each row's group is decided when
- * the page first lists it, and kept while the page stays mounted, through every read again (closing the viewer, new
- * activity, another filter or sort, "Show more"), so opening one, which clears what was new on it, doesn't send it
- * to the fold under the reader's eyes (decideHomeGroups). Two exceptions:
- * - the tab's cached page (the previous visit's rows, shown at once on mount) decides only until the page's own first
- *   read answers (`fresh`), which decides those rows again;
- * - the reader's own settle or unsettle moves its row at once, from the row's menu here or from the viewer
- *   (reportOwnSettle): its answer goes on the row and its group is decided again with it. From the menu the list is
- *   also read again behind it (not past the first page: that would drop what "Show more" added).
- * The next visit decides afresh; so does another server's list.
+ * The reader's own answers within the active view scope: preserved across
+ * background `keepRows: true` refreshes (`useArtifactActivityChanged`, `setSettled`)
+ * and reset whenever a filter/server change clears `page` to `null` or changes `scopeKey`.
  */
-export function useArtifactHomeGroups({ items, page, fresh, serverId, searching, extended, read }: {
+interface OwnAnswers {
+  reloadKey: string;
+  settled: ReadonlyMap<string, ArtifactSettled | null>;
+  follows: ReadonlyMap<string, boolean>;
+  unfollowedIds: ReadonlySet<string>;
+  retained: ReadonlyMap<string, RetainedUnfollowedItem>;
+}
+
+const EMPTY_SET: ReadonlySet<string> = new Set();
+
+function emptyOwnAnswers(reloadKey = ""): OwnAnswers {
+  return {
+    reloadKey,
+    settled: new Map(),
+    follows: new Map(),
+    unfollowedIds: EMPTY_SET,
+    retained: new Map(),
+  };
+}
+
+function mergeRetainedUnfollowed(
+  items: ArtifactDashboardItem[],
+  retained: ReadonlyMap<string, RetainedUnfollowedItem>,
+  follows: ReadonlyMap<string, boolean>,
+  unfollowedIds: ReadonlySet<string>,
+): ArtifactDashboardItem[] {
+  if (retained.size === 0) return items;
+  const present = new Set<string>(items.map((item) => item.card.id));
+  const missing: Array<[string, RetainedUnfollowedItem]> = [];
+  for (const [id, entry] of retained) {
+    if (!present.has(id) && (unfollowedIds.has(id) || follows.get(id) === true)) {
+      missing.push([id, entry]);
+    }
+  }
+  if (missing.length === 0) return items;
+  const merged = [...items];
+  for (const [id, { item, afterId }] of missing) {
+    const clearedNews = unfollowedIds.has(id) && !item.news.mentioned
+      ? { mentioned: false, newerVersion: false, newComments: 0 }
+      : item.news;
+    const restored: ArtifactDashboardItem = { ...item, news: clearedNews };
+    const anchorIdx = afterId === null ? -1 : merged.findIndex((row) => row.card.id === afterId);
+    merged.splice(anchorIdx + 1, 0, restored);
+    present.add(id);
+  }
+  return merged;
+}
+
+export interface ArtifactHomeSettled {
+  /** The rows with the reader's own settles, unsettles, and follows applied until the list is read again. */
   items: ArtifactDashboardItem[];
-  /** The rows' page: the reader's own answers are on it until another replaces it. */
+  /** Filtered + grouped home sections ("For you" + adaptive date groups, or flat when searching). */
+  grouped: ArtifactHomeDateGroupsResult;
+  /** Whether the settled feature is active on this server. */
+  settledEnabled: boolean;
+  /** Settle or unsettle one from its menu (ArtifactHomeMenu), and which are being asked. */
+  settle: ArtifactHomeSettle;
+  /** Follow or unfollow one from its menu (ArtifactHomeMenu), keeping unfollowed items in place until reload. */
+  follow: ArtifactHomeFollow;
+}
+
+/**
+ * Remembers per-(readerId, serverId) whether settled support was seen on that server
+ * so filtering to 0 rows, remounting, or hard-reloading preserves the Status filter
+ * without leaking across servers or accounts, and clears on sign-out (`onDraftsForgotten`).
+ */
+const SETTLED_SEEN_PREFIX = "raft:artifacts:settled-seen:v1:";
+const MOST_SETTLED_SERVERS = 16;
+const MAX_SERVER_ID_LEN = 200;
+const SAFE_KEY_PART = /^[0-9A-Za-z_-]+$/;
+
+const settledSeenByReader = new Map<string, Set<string>>();
+const hydratedReaders = new Set<string>();
+const settledSeenListeners = new Set<() => void>();
+let listeningSettledStorage = false;
+
+function settledStorage(): Storage | null {
+  try {
+    return typeof localStorage === "undefined" ? null : localStorage;
+  } catch {
+    return null;
+  }
+}
+
+function settledSeenStorageKey(readerId: string | null | undefined): string | null {
+  if (!readerId || !SAFE_KEY_PART.test(readerId)) return null;
+  return `${SETTLED_SEEN_PREFIX}${readerId}`;
+}
+
+function parseStoredSettledServers(raw: string | null): string[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const unique = new Set<string>();
+    for (const entry of parsed) {
+      if (typeof entry === "string" && entry.trim().length > 0 && entry.length <= MAX_SERVER_ID_LEN) {
+        unique.delete(entry);
+        unique.add(entry);
+      }
+    }
+    const list = [...unique];
+    return list.length > MOST_SETTLED_SERVERS ? list.slice(list.length - MOST_SETTLED_SERVERS) : list;
+  } catch {
+    return [];
+  }
+}
+
+function notifySettledSeen() {
+  for (const listener of [...settledSeenListeners]) listener();
+}
+
+function onSettledStorageEvent(event: StorageEvent) {
+  const store = settledStorage();
+  if (event.storageArea !== null && store !== null && event.storageArea !== store) return;
+  if (event.key === null) {
+    settledSeenByReader.clear();
+    hydratedReaders.clear();
+    notifySettledSeen();
+    return;
+  }
+  if (!event.key.startsWith(SETTLED_SEEN_PREFIX)) return;
+  const userId = event.key.slice(SETTLED_SEEN_PREFIX.length);
+  settledSeenByReader.delete(userId);
+  hydratedReaders.delete(userId);
+  notifySettledSeen();
+}
+
+function syncSettledStorageListener() {
+  if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+  if (settledSeenListeners.size > 0 && !listeningSettledStorage) {
+    window.addEventListener("storage", onSettledStorageEvent);
+    listeningSettledStorage = true;
+  } else if (settledSeenListeners.size === 0 && listeningSettledStorage) {
+    window.removeEventListener("storage", onSettledStorageEvent);
+    listeningSettledStorage = false;
+  }
+}
+
+function subscribeSettledSeen(listener: () => void) {
+  settledSeenListeners.add(listener);
+  syncSettledStorageListener();
+  return () => {
+    settledSeenListeners.delete(listener);
+    syncSettledStorageListener();
+  };
+}
+
+function ensureSettledReaderLoaded(readerId: string | null): Set<string> {
+  const rk = readerId ?? "";
+  const existing = settledSeenByReader.get(rk);
+  if (existing && (readerId === null || hydratedReaders.has(rk))) return existing;
+  const set = existing ?? new Set<string>();
+  const key = settledSeenStorageKey(readerId);
+  const store = settledStorage();
+  if (key && store && !hydratedReaders.has(rk)) {
+    hydratedReaders.add(rk);
+    try {
+      for (const server of parseStoredSettledServers(store.getItem(key))) set.add(server);
+    } catch {
+      // Storage unavailable.
+    }
+  }
+  settledSeenByReader.set(rk, set);
+  return set;
+}
+
+function persistSettledReader(readerId: string | null, servers: ReadonlySet<string>) {
+  const key = settledSeenStorageKey(readerId);
+  const store = settledStorage();
+  if (!key || !store) return;
+  try {
+    if (servers.size === 0) store.removeItem(key);
+    else store.setItem(key, JSON.stringify([...servers]));
+  } catch {
+    // Quota or private mode: memory still holds it for this session.
+  }
+}
+
+function readSettledSeen(readerId: string | null, serverId: string | null): boolean {
+  if (!serverId) return false;
+  return ensureSettledReaderLoaded(readerId).has(serverId);
+}
+
+function observeSettledSeen(readerId: string | null, serverId: string | null, detected: boolean, rowsLoaded: boolean) {
+  if (!serverId) return;
+  const servers = ensureSettledReaderLoaded(readerId);
+  if (detected) {
+    const hadAlready = servers.has(serverId);
+    const last = hadAlready ? [...servers].at(-1) : undefined;
+    if (hadAlready && last === serverId) return;
+    servers.delete(serverId);
+    servers.add(serverId);
+    while (servers.size > MOST_SETTLED_SERVERS) {
+      const oldest = servers.values().next().value;
+      if (oldest === undefined) break;
+      servers.delete(oldest);
+    }
+    persistSettledReader(readerId, servers);
+    if (!hadAlready) notifySettledSeen();
+    return;
+  }
+  if (rowsLoaded && servers.delete(serverId)) {
+    persistSettledReader(readerId, servers);
+    notifySettledSeen();
+  }
+}
+
+function forgetSettledSeen(userId: string | null | undefined) {
+  if (!userId) return;
+  settledSeenByReader.delete(userId);
+  hydratedReaders.delete(userId);
+  const key = settledSeenStorageKey(userId);
+  const store = settledStorage();
+  if (key && store) {
+    try {
+      store.removeItem(key);
+    } catch {
+      // Storage unavailable.
+    }
+  }
+  notifySettledSeen();
+}
+
+onDraftsForgotten(forgetSettledSeen);
+
+/** Drop only the in-memory settled-seen cache without touching `localStorage` (simulates a reload in tests). */
+export function clearSettledSeenMemoryOnlyForTests() {
+  settledSeenByReader.clear();
+  hydratedReaders.clear();
+  notifySettledSeen();
+}
+
+export function clearSettledSeenForTests() {
+  settledSeenByReader.clear();
+  hydratedReaders.clear();
+  const store = settledStorage();
+  if (store) {
+    try {
+      const doomed: string[] = [];
+      for (let i = 0; i < store.length; i += 1) {
+        const key = store.key(i);
+        if (key?.startsWith(SETTLED_SEEN_PREFIX)) doomed.push(key);
+      }
+      for (const key of doomed) store.removeItem(key);
+    } catch {
+      // Storage unavailable.
+    }
+  }
+  notifySettledSeen();
+}
+
+/**
+ * Manages immediate own-settle responsiveness (`onOwnSettle`, `ArtifactHomeSettleContext`)
+ * and builds the Artifacts home page's settled-filtered "For you" + adaptive date groups (#362).
+ */
+export function useArtifactHomeGroups({
+  items,
+  page,
+  serverId,
+  pageServerId = serverId,
+  reloadKey,
+  relevant = false,
+  view,
+  status,
+  searching,
+  byOpened,
+  extended,
+  read,
+  now,
+  timeZone,
+}: {
+  items: ArtifactDashboardItem[];
+  /** The rows' page: background `keepRows: true` refreshes replace `page` without going through `null`; filter reloads pass `null`. */
   page: ArtifactWebDashboardAll | null;
-  /** The rows come from a read of this page's own, not the tab's cache. */
-  fresh: boolean;
   serverId: string | null;
-  /** A title search: no groups, Working first. */
+  /** Which server produced `page`; defaults to `serverId` for standalone hook callers. */
+  pageServerId?: string | null;
+  /** Identifies the current filter/server load boundary; stable across `keepRows: true` refreshes. */
+  reloadKey?: string;
+  /** Whether the "Relevant to me" filter is active (retains unfollowed items in place across background refreshes). */
+  relevant?: boolean;
+  view: ArtifactDashboardView;
+  status: ArtifactHomeStatusFilter;
   searching: boolean;
+  byOpened: boolean;
   /** "Show more" added to the rows: no read again after a settle. */
   extended: boolean;
   read: (keepRows: boolean) => Promise<void>;
+  now?: number;
+  timeZone?: string | null;
 }): ArtifactHomeSettled {
-  const { formatMessage } = useIntl();
-  const [answers, setAnswers] = useState<OwnAnswers>({ page: null, settled: new Map() });
-  const [ownActs, setOwnActs] = useState<OwnActs>({ serverId, acts: NO_ACTS });
+  const intl = useIntl();
+  const { formatMessage } = intl;
+  const readerId = useArtifactReaderId();
+  const effectiveReloadKey = reloadKey ?? `${readerId ?? ""}|${pageServerId ?? serverId ?? ""}|${page === null ? "loading" : "ready"}`;
+  const [answers, setAnswers] = useState<OwnAnswers>(() => emptyOwnAnswers(effectiveReloadKey));
+
+  // Refresh the "today" anchor when the tab returns to focus so midnight boundaries stay current.
+  const [focusTick, setFocusTick] = useState(0);
+  useEffect(() => {
+    if (now !== undefined || typeof document === "undefined") return;
+    const onVisible = () => {
+      if (document.visibilityState === "visible") setFocusTick((t) => t + 1);
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [now]);
+
   // The reader's own answers, wherever they were made (the menu here, the viewer over the page).
-  useEffect(() => onOwnSettle(({ id, settled, seq }) => {
-    setAnswers((current) => ({ page, settled: new Map(current.page === page ? current.settled : []).set(id, settled) }));
-    setOwnActs((current) => ({ serverId, acts: new Map(current.serverId === serverId ? current.acts : []).set(id, seq) }));
-  }), [page, serverId]);
-  const shown = useMemo(() => (answers.page === page ? withOwnSettles(items, answers.settled) : items), [items, answers, page]);
-  const enabled = shown.some((item) => settledShown(item.card));
-  const acts = ownActs.serverId === serverId ? ownActs.acts : NO_ACTS;
-  // "Updated in the last 7 days" counts from when the page opened: it decides then, and nothing moves after.
-  const [openedAt] = useState(() => Date.now());
-  // Each row's group as decided so far, for the page's server: what decideHomeGroups adds is kept as it renders (it
-  // returns the same map when nothing is new, so this settles at once).
-  const [decided, setDecided] = useState<{ serverId: string | null; groups: ReadonlyMap<string, ArtifactHomeDecision> }>({ serverId, groups: NO_DECISIONS });
-  const kept = decided.serverId === serverId ? decided.groups : NO_DECISIONS;
-  const next = enabled ? decideHomeGroups(kept, shown, { now: openedAt, fresh, acts }) : kept;
-  if (next !== decided.groups || decided.serverId !== serverId) setDecided({ serverId, groups: next });
-  const groups = useMemo(
-    () => (enabled ? groupArtifactItems(shown, (item) => next.get(item.card.id)?.working ?? true, searching) : null),
-    [enabled, shown, next, searching],
+  const handleOwnSettle = useEffectEvent(({ id, settled }: { id: ArtifactId; settled: ArtifactSettled | null }) => {
+    if (page === null) return;
+    setAnswers((current) => {
+      const sameScope = current.reloadKey === effectiveReloadKey;
+      return {
+        reloadKey: effectiveReloadKey,
+        settled: new Map(sameScope ? current.settled : []).set(id, settled),
+        follows: sameScope ? current.follows : new Map(),
+        unfollowedIds: sameScope ? current.unfollowedIds : EMPTY_SET,
+        retained: sameScope ? current.retained : new Map(),
+      };
+    });
+  });
+  useEffect(() => onOwnSettle((act) => handleOwnSettle(act)), []);
+
+  const handleOwnFollow = useEffectEvent(({ id, following }: { id: ArtifactId; following: boolean }) => {
+    if (page === null) return;
+    setAnswers((current) => {
+      const sameScope = current.reloadKey === effectiveReloadKey;
+      const nextUnfollowed = new Set(sameScope ? current.unfollowedIds : []);
+      const nextRetained = new Map(sameScope ? current.retained : []);
+      if (following) {
+        nextUnfollowed.delete(id);
+      } else {
+        nextUnfollowed.add(id);
+        const idx = items.findIndex((row) => row.card.id === id);
+        if (idx >= 0) {
+          const afterId = idx > 0 ? items[idx - 1]!.card.id : null;
+          nextRetained.set(id, { item: items[idx]!, afterId });
+        }
+      }
+      return {
+        reloadKey: effectiveReloadKey,
+        settled: sameScope ? current.settled : new Map(),
+        follows: new Map(sameScope ? current.follows : []).set(id, following),
+        unfollowedIds: nextUnfollowed,
+        retained: nextRetained,
+      };
+    });
+  });
+  useEffect(() => onOwnFollow((act) => handleOwnFollow(act)), []);
+
+  const activeAnswers = page !== null && answers.reloadKey === effectiveReloadKey ? answers : null;
+  const shown = useMemo(() => {
+    if (!activeAnswers) return items;
+    const base = relevant
+      ? mergeRetainedUnfollowed(items, activeAnswers.retained, activeAnswers.follows, activeAnswers.unfollowedIds)
+      : items;
+    return withOwnFollows(withOwnSettles(base, activeAnswers.settled), activeAnswers.follows);
+  }, [items, activeAnswers, relevant]);
+
+  const pageForServer = page !== null && pageServerId === serverId;
+  const rowsLoaded = pageForServer && shown.length > 0;
+  const rowHasSettled = rowsLoaded && shown.some((item) => settledShown(item.card));
+  const rememberedSettled = useSyncExternalStore(
+    subscribeSettledSeen,
+    () => readSettledSeen(readerId, serverId),
+    () => false,
   );
+  useEffect(() => {
+    observeSettledSeen(readerId, serverId, rowHasSettled, rowsLoaded);
+  }, [readerId, serverId, rowHasSettled, rowsLoaded]);
+  const settledEnabled = rowsLoaded ? rowHasSettled : rememberedSettled;
+
+  const labels = useMemo(() => ({
+    today: formatMessage({ id: "artifacts.dashboard.group.today" }),
+    yesterday: formatMessage({ id: "artifacts.dashboard.group.yesterday" }),
+    thisWeek: formatMessage({ id: "artifacts.dashboard.group.thisWeek" }),
+    lastWeek: formatMessage({ id: "artifacts.dashboard.group.lastWeek" }),
+    earlier: formatMessage({ id: "artifacts.dashboard.group.earlier" }),
+  }), [formatMessage]);
+
+  const grouped = useMemo(() => buildArtifactHomeGroups(shown, {
+    view,
+    status,
+    searching,
+    byOpened,
+    labels,
+    locale: intl.locale,
+    timeZone,
+    now: now ?? (focusTick >= 0 ? currentTimeMs() : currentTimeMs()),
+    settledEnabled,
+  }), [shown, view, status, searching, byOpened, labels, intl.locale, timeZone, now, focusTick, settledEnabled]);
 
   // One settle or unsettle at a time per Artifact: a second press waits for the first's answer.
   const asking = useRef(new Set<ArtifactId>());
@@ -104,5 +443,47 @@ export function useArtifactHomeGroups({ items, page, fresh, serverId, searching,
   }, [extended, read, formatMessage]);
   const settle = useMemo(() => ({ setSettled, pending }), [setSettled, pending]);
 
-  return { items: shown, groups, settle };
+  const followAsking = useRef(new Set<ArtifactId>());
+  const unfollowToasts = useRef(new Map<ArtifactId, string>());
+  const [followPending, setFollowPending] = useState<ReadonlySet<string>>(() => new Set());
+  const applyFollow = useCallback(async (card: ArtifactCard, nextFollowing: boolean): Promise<boolean | null> => {
+    if (followAsking.current.has(card.id)) return null;
+    if (nextFollowing) {
+      closeToast(unfollowToasts.current.get(card.id));
+      unfollowToasts.current.delete(card.id);
+    }
+    followAsking.current.add(card.id);
+    setFollowPending(new Set(followAsking.current));
+    try {
+      const answer = await setArtifactFollowingHere(card.id, nextFollowing);
+      return answer.following;
+    } catch {
+      showToast({ title: formatMessage({ id: "artifacts.follow.failed" }), type: "error" });
+      return null;
+    } finally {
+      followAsking.current.delete(card.id);
+      setFollowPending(new Set(followAsking.current));
+    }
+  }, [formatMessage]);
+  const setFollowing = useCallback(async (card: ArtifactCard, nextFollowing: boolean) => {
+    const answered = await applyFollow(card, nextFollowing);
+    if (answered === false) {
+      closeToast(unfollowToasts.current.get(card.id));
+      const toastId = showToast({
+        title: formatMessage({ id: "artifacts.follow.unfollowed" }),
+        actionProps: {
+          children: formatMessage({ id: "artifacts.follow.undo" }),
+          onClick: () => { void applyFollow(card, true); },
+        },
+      });
+      if (toastId) unfollowToasts.current.set(card.id, toastId);
+    }
+  }, [applyFollow, formatMessage]);
+  const unfollowedIds = activeAnswers ? activeAnswers.unfollowedIds : EMPTY_SET;
+  const follow = useMemo<ArtifactHomeFollow>(
+    () => ({ setFollowing, pending: followPending, unfollowedIds }),
+    [setFollowing, followPending, unfollowedIds],
+  );
+
+  return { items: shown, grouped, settledEnabled, settle, follow };
 }

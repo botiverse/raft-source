@@ -340,8 +340,11 @@ function logDirectRunAtExit({ startedAt, heldAt, queued, argv, env }) {
   }
 }
 
-/** Whether this Vitest runs once (a test run) rather than watching. */
-function runsOnce(argv, stdinIsTTY) {
+/**
+ * Whether this Vitest runs once (a test run) rather than watching. Also read
+ * by packages/web/vitest.config.ts (its deps optimizer is off in watch mode).
+ */
+export function runsOnce(argv = process.argv, stdinIsTTY = process.stdin.isTTY === true) {
   const args = argv.slice(2);
   if (args.some((arg) => arg === "watch" || arg === "dev" || arg === "--watch" || arg === "-w")) return false;
   if (args.some((arg) => arg === "run" || arg === "--run" || arg === "bench")) return true;

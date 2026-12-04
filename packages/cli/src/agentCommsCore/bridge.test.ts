@@ -9,6 +9,7 @@ import {
   type ExternalAgentWakeEventEnvelope,
 } from "@botiverse/raft-shared";
 import type { AgentContext } from "../auth/env";
+import { agentCredentialRefusedError, AGENT_CREDENTIAL_REFUSED_EXIT_CODE } from "../core/apiFailure";
 import { buildRaftChannelWakeInjectedEvent } from "../external/raftChannelWakeAdapter";
 import {
   AgentCommsBridgeLockError,
@@ -380,6 +381,36 @@ test("bridge drains plugin activity, truncates content, and does not forward tra
   assert.ok(String(event.toolInput).length <= 4096);
   assert.match(String(event.toolInput), /\[truncated\]$/);
   assert.doesNotMatch(JSON.stringify(body), /transcript_path|should-not-forward/);
+});
+
+test("bridge stops on a refused agent credential while forwarding activity instead of reporting a failed drain", async () => {
+  const refused = agentCredentialRefusedError(
+    { status: 401, errorCode: "agent_credential_revoked", errorBody: { errorCode: "agent_credential_revoked" } },
+    { clientMode: "self-hosted-runner", profileSlug: "agent-a-profile" },
+  );
+  assert.ok(refused);
+  const forwardFailure = new Error("activity ingest down");
+  const run = (forwardError: Error) => runAgentCommsBridgeOnce({
+    agentContext: profileContext(),
+    source: { async fetchWakeHints() { return { hints: [], last_seen_hint_seq: null, has_more: false }; } },
+    stateDir: tempDir(),
+    now: fixedNow,
+    activitySource: {
+      async drainActivity() {
+        return {
+          schema: EXTERNAL_AGENT_ACTIVITY_DRAIN_SCHEMA,
+          events: [{ event_id: "activity-1", hook_event_name: "PreToolUse", tool_name: "Bash" } as any],
+        };
+      },
+    },
+    activitySink: { async forwardActivity() { throw forwardError; } },
+  });
+
+  await assert.rejects(() => run(refused), (err: unknown) => err === refused && refused.exitCode === AGENT_CREDENTIAL_REFUSED_EXIT_CODE);
+  // Any other forward failure is still reported and the bridge goes on.
+  const output = await run(forwardFailure);
+  const drain = output.find((event) => "type" in event && event.type === "agent_comms.activity_drain") as Record<string, unknown> | undefined;
+  assert.equal(drain?.outcome, "failed");
 });
 
 test("activity sanitizer keeps tool content but strips non-contract hook payload fields", () => {

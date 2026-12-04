@@ -20,6 +20,10 @@
  * Grant writes the Agent's assignment the way the Apps tab drawer does (`connectionId`, null = follow
  * the server default) plus `enabled: true`, then calls `onGranted`, which marks the card executed
  * (the server re-checks that the Agent is really admitted).
+ *
+ * While the Server flag `mcp_personal_accounts` is on the view carries `options` (RFC 087 §7.1), and
+ * the card is McpConnectCardAccountChoice instead: the viewer's own accounts, shared ones for a
+ * server manager, a new sign-in, or "Ask an admin". Everything above is the flag-off card.
  */
 import { Button, Checkbox } from "@botiverse/raft-ui";
 import { useCallback, useEffect, useState } from "react";
@@ -27,6 +31,8 @@ import { useIntl } from "react-intl";
 import api from "../../api/client";
 import ConfirmDialog from "../ConfirmDialog";
 import Banner from "../ui/Banner";
+import { McpConnectCardAccountChoice } from "./McpConnectCardAccountChoice";
+import { McpOAuthWaitingBanner } from "../settings/mcpApps/McpOAuthWaitingBanner";
 import { initialMcpCandidate, mcpGrantConnectionId, McpConnectionCandidates } from "../agent/McpConnectionCandidates";
 import type { McpConnectionCandidate } from "../agent/McpConnectionCandidates";
 import { mcpAppErrorMessage } from "../settings/mcpApps/mcpAppApi";
@@ -192,6 +198,21 @@ export function McpConnectCardBody({
   if (loaded === null) {
     return <div className="mt-2 text-caption text-foreground-muted">{formatMessage({ id: "common.loading" })}</div>;
   }
+  // RFC 087: the account choice. Before the observer check: a member may give their own account to
+  // an Agent they don't manage.
+  if (loaded.options !== undefined) {
+    return (
+      <McpConnectCardAccountChoice
+        view={loaded}
+        appId={appId}
+        agentId={agentId}
+        agentName={agentName}
+        actionCardMessageId={actionCardMessageId}
+        onGranted={onGranted}
+        onReload={load}
+      />
+    );
+  }
   if (loaded.viewerRole === "observer") {
     return (
       <Banner intent="info" density="sm" className="mt-2" data-testid="mcp-card-locked">
@@ -261,25 +282,7 @@ export function McpConnectCardBody({
       ) : null}
 
       {waiting ? (
-        <Banner
-          intent="info"
-          density="sm"
-          data-testid="mcp-card-oauth-waiting"
-          actions={(
-            <>
-              {blockedUrl ? (
-                <Button type="button" size="md" variant="outline" onClick={openSignInPage}>
-                  {formatMessage({ id: "settings.mcpApp.connections.openSignInPage" })}
-                </Button>
-              ) : null}
-              <Button type="button" size="md" variant="outline" onClick={cancel}>
-                {formatMessage({ id: "settings.mcpApp.connections.cancelSignIn" })}
-              </Button>
-            </>
-          )}
-        >
-          {formatMessage({ id: blockedUrl ? "settings.mcpApp.connections.popupBlocked" : "agent.mcpApps.drawer.waiting" })}
-        </Banner>
+        <McpOAuthWaitingBanner blockedUrl={blockedUrl} onOpenSignInPage={openSignInPage} onCancel={cancel} data-testid="mcp-card-oauth-waiting" />
       ) : null}
 
       <div className="flex flex-wrap items-center gap-2">

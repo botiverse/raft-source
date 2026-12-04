@@ -1,5 +1,4 @@
 import { dbTest as test } from "../../test/integration/dbTest";
-import { closeTestDatabase } from "../../test/integration/database";
 import assert from "node:assert/strict";
 import { eq } from "drizzle-orm";
 import { getDb } from "../../db/index";
@@ -32,10 +31,6 @@ function firedOk<T extends { ok: boolean }>(result: T): Extract<T, { ok: true }>
   }
   return result as Extract<T, { ok: true }>;
 }
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 // NOTE (task #674): fire-path fixtures below sit BEFORE FIXED_NOW because the
 // Server now independently re-checks that a reminder is actually due.

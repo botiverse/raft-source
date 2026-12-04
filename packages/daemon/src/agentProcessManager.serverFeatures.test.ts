@@ -28,6 +28,8 @@ import type { ChildProcess } from "node:child_process";
 import { asAxSurfaceText, type AgentConfig, type AgentMessage, type AxSurfaceText, type MachineToServerMessage } from "@botiverse/raft-shared";
 import { AgentProcessManager } from "./agentProcessManager";
 import type { RuntimeDriver, SpawnContext, SpawnResult, ParsedEvent } from "./drivers/index";
+import { transcriptsOf } from "./testing/agentTranscriptService";
+import { contextViewOf } from "./testing/agentContextViewService";
 import { releaseAgentManagerForTests } from "./testing/agentManagerTeardown";
 
 class FakeChildProcess extends EventEmitter {
@@ -282,8 +284,8 @@ async function recycleStop(ctx: Ctx, agentId: string): Promise<void> {
 
 test("unchanged features (order and duplicates aside) leave a running agent alone", async () => {
   await withManager(async (ctx) => {
-    const ap = await startIdle(ctx, "agent-same", { taskConversations: true, enabledApps: ["artifacts"] });
-    ctx.manager.applyServerFeatures({ taskConversations: true, passiveAx: false, enabledApps: ["artifacts", "artifacts"] });
+    const ap = await startIdle(ctx, "agent-same", { vaultApp: true, enabledApps: ["artifacts"] });
+    ctx.manager.applyServerFeatures({ vaultApp: true, passiveAx: false, enabledApps: ["artifacts", "artifacts"] });
     await (ctx.manager as any).sweepColdIdleRuntimes();
     await sleep(30);
     assert.equal(ctx.driver.processes[0]!.killed, false);
@@ -295,7 +297,7 @@ test("unchanged features (order and duplicates aside) leave a running agent alon
 
 test("changed features stop an idle agent once, the cold-idle way, and its next spawn tells it what changed, once", async () => {
   await withManager(async (ctx) => {
-    const ap = await startIdle(ctx, "agent-idle", { taskConversations: true, enabledApps: [] });
+    const ap = await startIdle(ctx, "agent-idle", { vaultApp: true, enabledApps: [] });
     ctx.manager.applyServerFeatures({ enabledApps: ["artifacts"] });
     const child = ctx.driver.processes[0]!;
     await waitFor(() => child.killed, "the stop");
@@ -304,12 +306,12 @@ test("changed features stop an idle agent once, the cold-idle way, and its next 
     assert.equal(child.kills, 1, "stopped: it was idle with nothing in the background");
     assert.equal(ap.gatedSteering.expectedTerminationReason, "cold_idle_recycle", "an expected termination, session kept");
     assert.deepEqual(ap.config.enabledApps, ["artifacts"]);
-    assert.equal(ap.config.taskConversations, undefined);
+    assert.equal(ap.config.vaultApp, undefined);
     assert.deepEqual(featuresStops(ctx), [{
       agentId: "agent-idle",
       session_id: "session-agent-idle",
       drift: "features",
-      changed_keys: "taskConversations,enabledApps",
+      changed_keys: "vaultApp,enabledApps",
       new_session: false,
       trigger: "signal",
       host: "legacy",
@@ -325,7 +327,7 @@ test("changed features stop an idle agent once, the cold-idle way, and its next 
     const snapshot = restartSnapshot(ctx.manager, "agent-idle");
     assert.ok(snapshot, "an idle, restartable record");
     assert.deepEqual(snapshot.config.enabledApps, ["artifacts"]);
-    assert.equal(snapshot.config.taskConversations, undefined);
+    assert.equal(snapshot.config.vaultApp, undefined);
     assert.equal(snapshot.sessionId, "session-agent-idle", "the session is kept");
 
     // The next wake (here a start from the snapshot, with the credential the
@@ -334,7 +336,7 @@ test("changed features stop an idle agent once, the cold-idle way, and its next 
     assert.equal(ctx.driver.spawnCalls.length, 2);
     const first = ctx.driver.spawnCalls[1]!;
     assert.match(first.prompt, NOTICE);
-    assert.match(first.prompt, /Artifacts turned on \(`raft artifact`\); Task conversations turned off for new tasks /);
+    assert.match(first.prompt, /Artifacts turned on \(`raft artifact`\); your instructions no longer cover the Vault app/);
     assert.deepEqual(first.config.enabledApps, ["artifacts"]);
     await recycleStop(ctx, "agent-idle");
     await ctx.manager.startAgent("agent-idle", { ...restartSnapshot(ctx.manager, "agent-idle")!.config, agentCredentialKey: "sk_agent_test" });
@@ -527,16 +529,18 @@ test("a runtime showing an error is stopped once idle: an error is not a hold; i
 
 test("a change a runtime makes nothing of updates the config without a stop", async () => {
   await withManager(async (ctx) => {
-    // The fake runtime renders no sub-agent section and does not rotate sessions.
+    // Retired flag fields (subagentDelegation, piSessionRotation, wakeRecycleOar, wakeRecycleTierGate) never trigger a stop.
     const ap = await startIdle(ctx, "agent-irrelevant", { enabledApps: [] });
-    ctx.manager.applyServerFeatures({ subagentDelegation: true, piSessionRotation: true, enabledApps: [] });
+    ctx.manager.applyServerFeatures({ subagentDelegation: true, piSessionRotation: true, wakeRecycleOar: true, wakeRecycleTierGate: true, enabledApps: [] });
     await (ctx.manager as any).sweepColdIdleRuntimes();
     await sleep(30);
     assert.equal(ctx.driver.processes[0]!.killed, false);
     assert.equal(ap.config.subagentDelegation, true);
     assert.equal(ap.config.piSessionRotation, true);
+    assert.equal(ap.config.wakeRecycleOar, true);
+    assert.equal(ap.config.wakeRecycleTierGate, true);
     // View Context state lives in the daemon, never in the session.
-    ctx.manager.applyServerFeatures({ subagentDelegation: true, piSessionRotation: true, agentContextView: true, enabledApps: [] });
+    ctx.manager.applyServerFeatures({ subagentDelegation: true, piSessionRotation: true, wakeRecycleOar: true, wakeRecycleTierGate: true, agentContextView: true, enabledApps: [] });
     await (ctx.manager as any).sweepColdIdleRuntimes();
     assert.equal(ctx.driver.processes[0]!.killed, false);
     assert.deepEqual(featuresStops(ctx), []);
@@ -553,13 +557,13 @@ test("a change a runtime makes nothing of updates the config without a stop", as
     assert.deepEqual((ctx.manager as any).idleHolds.trackedAgentIds(), [], "no hold is measured once nothing drifts");
   });
   await withManager(async (ctx) => {
+    // The retired sub-agent flag field changes nothing, even for a runtime that renders the section.
     await startIdle(ctx, "agent-subagents", { enabledApps: [] });
     ctx.manager.applyServerFeatures({ subagentDelegation: true, enabledApps: [] });
-    await waitFor(() => ctx.driver.processes[0]!.killed, "the stop: this runtime renders the sub-agent section");
-    await flush();
-    // The restart is not silent: its next start names the instruction change.
-    await ctx.manager.startAgent("agent-subagents", { ...restartSnapshot(ctx.manager, "agent-subagents")!.config, agentCredentialKey: "sk_agent_test" });
-    assert.match(ctx.driver.spawnCalls[1]!.prompt, /your instructions now cover working through sub-agents/);
+    await (ctx.manager as any).sweepColdIdleRuntimes();
+    await sleep(30);
+    assert.equal(ctx.driver.processes[0]!.killed, false);
+    assert.deepEqual(featuresStops(ctx), []);
   }, new FakeClaudeDriver({ supportsSubagents: true }));
 });
 
@@ -596,11 +600,11 @@ test("an agent with no process gets the values in its restart snapshot, credenti
     const before = makeConfig({ sessionId: "session-cached", agentCredentialKey: null, passiveAx: true, enabledApps: ["artifacts"] });
     (ctx.manager as any).lifecycleRecords.setRestartSnapshot("agent-cached", { config: before, sessionId: "session-cached", launchId: "launch-1" });
 
-    ctx.manager.applyServerFeatures({ taskConversations: true, enabledApps: [] });
+    ctx.manager.applyServerFeatures({ vaultApp: true, enabledApps: [] });
     const snapshot = restartSnapshot(ctx.manager, "agent-cached");
     assert.ok(snapshot);
     assert.deepEqual(snapshot, {
-      config: { ...makeConfig({ sessionId: "session-cached", agentCredentialKey: null }), taskConversations: true, enabledApps: [] },
+      config: { ...makeConfig({ sessionId: "session-cached", agentCredentialKey: null }), vaultApp: true, enabledApps: [] },
       sessionId: "session-cached",
       launchId: "launch-1",
     });
@@ -608,7 +612,7 @@ test("an agent with no process gets the values in its restart snapshot, credenti
 
     await ctx.manager.startAgent("agent-cached", { ...snapshot.config, agentCredentialKey: "sk_agent_test" });
     assert.match(ctx.driver.spawnCalls[0]!.prompt, NOTICE);
-    assert.match(ctx.driver.spawnCalls[0]!.prompt, /Artifacts turned off \(`raft artifact` no longer works here\); Task conversations turned on /);
+    assert.match(ctx.driver.spawnCalls[0]!.prompt, /Artifacts turned off \(`raft artifact` no longer works here\); your instructions now cover asking for credentials through the Vault app/);
   });
 });
 
@@ -682,7 +686,7 @@ test("an explicit stop drops the notice base", async () => {
 test("an answer that lands while a start is queued: the start spawns on the new values, with the notice", async () => {
   await withManager(async (ctx) => {
     const first = ctx.manager.startAgent("agent-a", makeConfig({ sessionId: "session-a", enabledApps: [] }));
-    const queued = ctx.manager.startAgent("agent-b", makeConfig({ sessionId: "session-b", enabledApps: [], taskConversations: true }));
+    const queued = ctx.manager.startAgent("agent-b", makeConfig({ sessionId: "session-b", enabledApps: [], vaultApp: true }));
     assert.equal((ctx.manager as any).agentStarts.hasQueued("agent-b"), true, "precondition: agent-b's start is queued");
     ctx.manager.applyServerFeatures({ enabledApps: ["artifacts"] });
     await Promise.all([first, queued]);
@@ -690,8 +694,8 @@ test("an answer that lands while a start is queued: the start spawns on the new 
     const spawnB = ctx.driver.spawnCalls.find((call) => call.config.sessionId === "session-b");
     assert.ok(spawnB, "agent-b spawned");
     assert.deepEqual(spawnB.config.enabledApps, ["artifacts"]);
-    assert.equal(spawnB.config.taskConversations, undefined);
-    assert.match(spawnB.prompt, /^Raft notice: this server's features changed: Artifacts turned on \(`raft artifact`\); Task conversations turned off for new tasks /);
+    assert.equal(spawnB.config.vaultApp, undefined);
+    assert.match(spawnB.prompt, /^Raft notice: this server's features changed: Artifacts turned on \(`raft artifact`\); your instructions no longer cover the Vault app/);
     const apB = (ctx.manager as any).agents.get("agent-b");
     assert.deepEqual(apB.config.enabledApps, ["artifacts"]);
     assert.deepEqual(apB.sessionServerFeatures, { enabledApps: ["artifacts"] }, "it spawned on them: no drift");
@@ -818,7 +822,7 @@ test("View Context: the start config and server answers gate an agent; its avail
       });
 
       ctx.manager.applyServerFeatures({});
-      await ctx.manager.handleAgentContextViewRequest({
+      await transcriptsOf(ctx.manager).handleAgentContextViewRequest({
         type: "agent:context_view_request",
         requestId: "ctxv_0123456789abcdef0123",
         agentId: "agent-cv",
@@ -869,7 +873,7 @@ test("View Context reads an agent on another host, while it runs and after its s
         + line("response_item", { type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }));
       const running = new Map([["agent-hosted", session]]);
       ctx.manager.setHostedSessions({ get: (agentId) => running.get(agentId) ?? null, agentIds: () => [...running.keys()] });
-      ctx.manager.noteHostedContextViewSession("agent-hosted", session, true);
+      contextViewOf(ctx.manager).onHostedSessionStart("agent-hosted", session, true);
       await waitFor(() => availability(ctx).length === 1, "availability at the session's start");
       assert.deepEqual(
         [(availability(ctx)[0] as { runtime?: string }).runtime, (availability(ctx)[0] as { supported?: boolean }).supported],
@@ -877,7 +881,7 @@ test("View Context reads an agent on another host, while it runs and after its s
       );
 
       // A send is indexed under the agent's own server.
-      ctx.manager.noteHostedMessageCommitted("agent-hosted", { messageId: "m-hosted", route: "send" });
+      contextViewOf(ctx.manager).onMessageCommitted("agent-hosted", "m-hosted", "send");
       const index = path.join(slockHome, "agent-context", "srv_cv", "agent-hosted", "index.jsonl");
       await waitFor(() => existsSync(index), "index line under the agent's server");
 
@@ -885,13 +889,13 @@ test("View Context reads an agent on another host, while it runs and after its s
       // line may report too (`first_index`, around the ready's clear), so the
       // count of reports is not fixed: wait for the ready's own report.
       const readyReported = () => ctx.events.some((event) => event.name === "daemon.agent_context_view.availability" && event.attrs.trigger === "ready");
-      ctx.manager.reportAgentContextViewAvailability("ready");
+      contextViewOf(ctx.manager).reportAllRunning("ready");
       await waitFor(readyReported, "availability after a ready");
       assert.equal((availability(ctx).at(-1) as { supported?: boolean }).supported, true);
 
       // Its session ended: its message can still be viewed.
       running.clear();
-      await ctx.manager.handleAgentContextViewRequest({
+      await transcriptsOf(ctx.manager).handleAgentContextViewRequest({
         type: "agent:context_view_request",
         requestId: "ctxv_0123456789abcdef0123",
         agentId: "agent-hosted",

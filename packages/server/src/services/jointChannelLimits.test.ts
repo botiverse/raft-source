@@ -1,41 +1,37 @@
-// Contract v0.3 §18.5–§18.11 (joint channel limits), test matrix 30–39.
+// Contract v0.3 §18.5–§18.11 (joint channel limits): a free host's joints
+// under the external channel rule (33; the Free hosting limit was retired,
+// #wg-rbac:559b3fff), the external channel rules on a joint invite accept,
+// and AppSumo's hosted-joint limit.
 // Every scenario builds its own servers and plans from scratch.
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
-import { JOINT_CHANNEL_OVER_LIMIT_GRACE_MS, PRO_AGENT_SEAT_BLOCK_SIZE } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
-import { jointChannels, jointChannelServers, jointMembershipDepartures, servers, subscriptions, users } from "../db/schema";
+import { APPSUMO_PLAN_LIMITS } from "@botiverse/raft-shared";
+import { appSumoLicenseBindings, appSumoLicenses, channels, jointChannels, jointChannelServers, jointMembershipDepartures, servers, users } from "../db/schema";
+import { parseAppSumoLicenseKey } from "./appSumoContracts";
+import { seedBoundGuest } from "../test/guestFixture";
 import { cleanJointMembershipDepartureBatch, type JointMembershipDepartureId } from "./jointMembershipDeparture";
 import { createServer, deleteServer } from "./serverService";
 import {
   acceptJointChannelInvite,
   acceptJointChannelInvites,
   createChannel,
+  archiveChannel,
   createJointChannel,
   disconnectJointChannel,
   getOrCreateThreadForChannel,
   inviteServerToJointChannel,
+  unarchiveChannel,
 } from "./channelService";
 import { createMessage } from "./messageService";
-import { isChannelReadOnlyByBillingFeature } from "./planService";
 import { startChannelToJointConversion } from "./channelConversionService";
 import {
   countHostedJointChannels,
   JointChannelLimitError,
-  onJointLimitStateChanged,
-  reconcileJointsForServer,
-  sweepJointOverLimit,
 } from "./jointChannelLimitService";
-import { emitJointLimitStateChange } from "../routes/channels";
-import { enableExternalChannelsFlag } from "../test/externalInviteFixture";
 import { ExternalChannelLimitError } from "./externalChannelLimitService";
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 type Plan = "free" | "founder" | "partner" | "pro";
 type Seeded = { owner: typeof users.$inferSelect; server: Awaited<ReturnType<typeof createServer>> };
@@ -56,28 +52,6 @@ async function seedServer(label: string, plan: Plan): Promise<Seeded> {
 
 async function setPlan(serverId: string, plan: Plan) {
   await getDb().update(servers).set({ plan }).where(eq(servers.id, serverId));
-}
-
-async function insertSubscription(serverId: string, ownerId: string, status: "active" | "past_due" | "canceled") {
-  const future = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
-  await getDb().insert(subscriptions).values({
-    serverId,
-    plan: "pro",
-    provider: "stripe",
-    stripeCustomerId: `cus_${randomUUID()}`,
-    stripeSubscriptionId: `sub_${randomUUID()}`,
-    stripeProPackItemId: `si_pro_${randomUUID()}`,
-    status,
-    provisionedHumanSeats: 1,
-    provisionedAgentSeats: PRO_AGENT_SEAT_BLOCK_SIZE,
-    proPackQuantity: 1,
-    trialFreePackQuantity: 1,
-    firstPackTrialEndsAt: future,
-    currentPeriodStart: new Date(),
-    currentPeriodEnd: future,
-    createdByUserId: ownerId,
-    updatedByUserId: ownerId,
-  });
 }
 
 async function createJoint(host: Seeded, targets: Seeded[] = []) {
@@ -109,86 +83,27 @@ async function invite(localChannelId: string, from: Seeded, target: Seeded) {
   });
 }
 
-async function overLimitSince(jointId: string) {
-  const [row] = await getDb().select({ since: jointChannels.overLimitSince }).from(jointChannels).where(eq(jointChannels.id, jointId));
-  return row?.since ?? null;
-}
-
-function rejectsWith(code: "joint_free_server_limit" | "joint_server_limit" | "joint_channel_free_limit_reached") {
+function rejectsWith(code: "joint_server_limit" | "joint_channel_plan_limit_reached") {
   return (error: unknown) => error instanceof JointChannelLimitError && error.code === code;
 }
 
-/** Host free + free participant + paid participant, all accepted. */
-async function jointAtTwoFreePlusPaid() {
-  const host = await seedServer("host", "free");
-  const freeA = await seedServer("free-a", "free");
-  const paid = await seedServer("paid", "founder");
-  const created = await createJoint(host, [freeA, paid]);
-  await accept(inviteFor(created, freeA).id, freeA);
-  await accept(inviteFor(created, paid).id, paid);
-  return {
-    host, freeA, paid, created,
-    jointId: created.jointChannel.id,
-    hostLocal: created.channel.id,
-    canonicalId: created.jointChannel.canonicalChannelId,
-  };
-}
-
-test("30: an invite that would make a third free server is rejected, and pending invites count", async ({ db: _db }) => {
-  const host = await seedServer("host", "founder");
-  const freeA = await seedServer("free-a", "free");
-  const freeB = await seedServer("free-b", "free");
-  const freeC = await seedServer("free-c", "free");
-  const created = await createJoint(host, [freeA]);
-  // A is only pending; B makes 2 free (pending included); C would make 3.
-  await invite(created.channel.id, host, freeB);
-  await assert.rejects(() => invite(created.channel.id, host, freeC), rejectsWith("joint_free_server_limit"));
-
-  // Creating with three free servers up front is rejected the same way.
-  const freeHost = await seedServer("free-host", "free");
-  await assert.rejects(() => createJoint(freeHost, [freeA, freeB]), rejectsWith("joint_free_server_limit"));
-});
-
-test("30b: a joint already at two free servers can still invite paid servers", async ({ db: _db }) => {
-  const host = await seedServer("host", "free");
-  const freeA = await seedServer("free-a", "free");
-  const paid = await seedServer("paid", "pro");
-  await insertSubscription(paid.server.id, paid.owner.id, "active");
-  const created = await createJoint(host, [freeA]);
-  await accept(inviteFor(created, freeA).id, freeA);
-  const result = await invite(created.channel.id, host, paid);
-  assert.equal(result.invites.length, 1);
-});
-
-test("32: after a downgrade, accepting an old free invite is rejected; only one of two concurrent accepts succeeds", async ({ db: _db }) => {
-  const host = await seedServer("host", "founder");
-  const freeB = await seedServer("free-b", "free");
-  const freeC = await seedServer("free-c", "free");
-  const created = await createJoint(host, [freeB, freeC]);
-  await setPlan(host.server.id, "free");
-
-  const results = await Promise.allSettled([
-    accept(inviteFor(created, freeB).id, freeB),
-    accept(inviteFor(created, freeC).id, freeC),
-  ]);
-  const fulfilled = results.filter((result) => result.status === "fulfilled");
-  const rejected = results.filter((result): result is PromiseRejectedResult => result.status === "rejected");
-  assert.equal(fulfilled.length, 1);
-  assert.equal(rejected.length, 1);
-  assert.ok(rejectsWith("joint_free_server_limit")(rejected[0]!.reason));
-});
-
-// Free host cap (task #32, 2026-10-13 rule): a free server may host at most
-// one joint channel that another server has actually joined.
+// A free host (task #32's slot, now the external channel rule): a free server
+// is in at most one external channel, so it hosts at most one joint another
+// server has joined. A joint whose host copy is archived is not one (cindyz,
+// #wg-rbac:559b3fff), and unarchiving it re-checks the rule.
 
 async function startConversion(host: Seeded) {
   const channel = await createChannel(host.server.id, `convert-${randomUUID().slice(0, 8)}`, "convert me", "channel");
   return startChannelToJointConversion({ serverId: host.server.id, sourceChannelId: channel.id, createdByUserId: host.owner.id });
 }
 
-function freeHostRejection(blockingChannelName?: string) {
-  return (error: unknown) => rejectsWith("joint_channel_free_limit_reached")(error)
-    && (blockingChannelName === undefined || (error as JointChannelLimitError).details.blockingChannelName === blockingChannelName);
+/**
+ * A first join of a free host's second connected joint at accept: the host's
+ * external channel rule refuses it (assertJointHostCanConnect).
+ */
+function hostExternalRejection(hostServerId: string) {
+  return (error: unknown) => error instanceof ExternalChannelLimitError
+    && error.code === "free_external_limit" && error.limitSide === "host" && error.limitServerId === hostServerId;
 }
 
 test("33: a free host's joints nobody has joined do not use the slot: create, convert and invite all go through", async ({ db: _db }) => {
@@ -203,7 +118,7 @@ test("33: a free host's joints nobody has joined do not use the slot: create, co
   assert.equal(await countHostedJointChannels(getDb(), host.server.id), 0);
 });
 
-test("33a: once a server joins A, a first join of B is rejected and B's new invites are preflight-rejected", async ({ db: _db }) => {
+test("33a: once a server joins A, every first join of another joint is refused by the external channel rule", async ({ db: _db }) => {
   const host = await seedServer("host", "free");
   const x = await seedServer("x", "founder");
   const y = await seedServer("y", "founder");
@@ -213,14 +128,43 @@ test("33a: once a server joins A, a first join of B is rejected and B's new invi
   await accept(inviteFor(a, x).id, x);
   assert.equal(await countHostedJointChannels(getDb(), host.server.id), 1);
 
-  await assert.rejects(() => accept(inviteFor(b, y).id, y), freeHostRejection());
-  await assert.rejects(() => invite(b.channel.id, host, z), freeHostRejection(a.channel.name));
-  await assert.rejects(() => createJoint(host, [z]), freeHostRejection(a.channel.name));
+  await assert.rejects(() => accept(inviteFor(b, y).id, y), hostExternalRejection(host.server.id));
+  // No hosting-limit preflight any more: an invite or a new joint is only
+  // pending, and its accept is refused the same way. Nothing connects.
+  const toB = await invite(b.channel.id, host, z);
+  await assert.rejects(() => accept(toB.invites[0]!.id, z), hostExternalRejection(host.server.id));
+  const c = await createJoint(host, [z]);
+  await assert.rejects(() => accept(inviteFor(c, z).id, z), hostExternalRejection(host.server.id));
+  assert.deepEqual(await activeServerIds(b.jointChannel.id), [host.server.id]);
+  assert.deepEqual(await activeServerIds(c.jointChannel.id), [host.server.id]);
 
   // A itself keeps working: inviting and adding a third server is not checked.
   const sent = await invite(a.channel.id, host, z);
   await accept(sent.invites[0]!.id, z);
   assert.equal(await countHostedJointChannels(getDb(), host.server.id), 1);
+});
+
+test("33a2: archiving A's host copy frees the free host's slot; unarchiving A while B is joined is refused", async ({ db: _db }) => {
+  const host = await seedServer("host", "free");
+  const x = await seedServer("x", "founder");
+  const y = await seedServer("y", "founder");
+  const a = await createJoint(host, [x]);
+  const b = await createJoint(host, [y]);
+  await accept(inviteFor(a, x).id, x);
+  await assert.rejects(() => accept(inviteFor(b, y).id, y), hostExternalRejection(host.server.id));
+
+  // Archived, A is no external channel (cindyz: an archived one does not
+  // take the slot), so B may connect.
+  await archiveChannel(a.channel.id, host.owner.id);
+  assert.equal(await countHostedJointChannels(getDb(), host.server.id), 0);
+  await accept(inviteFor(b, y).id, y);
+  assert.deepEqual(await activeServerIds(b.jointChannel.id), [host.server.id, y.server.id].sort());
+
+  // Unarchiving A would put the free host in a second external channel.
+  await assert.rejects(() => unarchiveChannel(a.channel.id), (error: unknown) =>
+    error instanceof ExternalChannelLimitError && error.code === "free_external_limit");
+  const [stillArchived] = await getDb().select({ archivedAt: channels.archivedAt }).from(channels).where(eq(channels.id, a.channel.id));
+  assert.ok(stillArchived?.archivedAt, "A stays archived");
 });
 
 test("33b: X disconnecting from A frees the slot for B; X coming back to A while B is joined is rejected", async ({ db: _db }) => {
@@ -230,7 +174,7 @@ test("33b: X disconnecting from A frees the slot for B; X coming back to A while
   const a = await createJoint(host, [x]);
   const b = await createJoint(host, [y]);
   const xLocal = await accept(inviteFor(a, x).id, x);
-  await assert.rejects(() => accept(inviteFor(b, y).id, y), freeHostRejection());
+  await assert.rejects(() => accept(inviteFor(b, y).id, y), hostExternalRejection(host.server.id));
 
   await disconnectJointChannel(xLocal.id, x.owner.id);
   assert.equal(await countHostedJointChannels(getDb(), host.server.id), 0);
@@ -243,7 +187,7 @@ test("33b: X disconnecting from A frees the slot for B; X coming back to A while
   // ...but B takes the slot first, so X's reconnect is a first join of A.
   const yInvite = await invite(b.channel.id, host, y);
   await accept(yInvite.invites[0]!.id, y);
-  await assert.rejects(() => accept(reinvite.invites[0]!.id, x), freeHostRejection());
+  await assert.rejects(() => accept(reinvite.invites[0]!.id, x), hostExternalRejection(host.server.id));
 });
 
 test("33c: a deleted server does not keep the slot", async ({ db: _db }) => {
@@ -275,9 +219,8 @@ test("33d: paid hosts are not capped; after a downgrade existing joints stay and
   // Both connected joints keep working, including adding servers to them.
   const sent = await invite(b.channel.id, host, z);
   await accept(sent.invites[0]!.id, z);
-  // A first join of a third joint is not.
-  await assert.rejects(() => accept(inviteFor(c, w).id, w), freeHostRejection());
-  await assert.rejects(() => createJoint(host, [w]), freeHostRejection());
+  // A first join of a third joint is not, by the external channel rule.
+  await assert.rejects(() => accept(inviteFor(c, w).id, w), hostExternalRejection(host.server.id));
 });
 
 test("33e: joint sub-threads the free server opens elsewhere never use its slot", async ({ db: _db }) => {
@@ -298,185 +241,17 @@ test("33e: joint sub-threads the free server opens elsewhere never use its slot"
   assert.equal(await countHostedJointChannels(getDb(), free.server.id), 0);
 
   const own = await createJoint(free, [x]);
+  // A free server already in an external channel hosts no second one (the external channel rule).
+  await assert.rejects(() => accept(inviteFor(own, x).id, x), hostExternalRejection(free.server.id));
+  await setPlan(free.server.id, "founder");
   await accept(inviteFor(own, x).id, x);
   assert.equal(await countHostedJointChannels(getDb(), free.server.id), 1);
 });
 
-test("34: downgrade starts the grace, read-only after 3 days, writable again after upgrade", async ({ db: _db }) => {
-  const { paid, jointId, hostLocal, host } = await jointAtTwoFreePlusPaid();
-  assert.equal(await overLimitSince(jointId), null);
 
-  const t0 = new Date();
-  await setPlan(paid.server.id, "free");
-  await reconcileJointsForServer(paid.server.id, t0);
-  const since = await overLimitSince(jointId);
-  assert.equal(since?.getTime(), t0.getTime());
-
-  const justBefore = new Date(t0.getTime() + JOINT_CHANNEL_OVER_LIMIT_GRACE_MS - 1);
-  const atEnd = new Date(t0.getTime() + JOINT_CHANNEL_OVER_LIMIT_GRACE_MS);
-  assert.equal(await isChannelReadOnlyByBillingFeature(hostLocal, host.server.id, justBefore), false);
-  assert.equal(await isChannelReadOnlyByBillingFeature(hostLocal, host.server.id, atEnd), true);
-
-  await setPlan(paid.server.id, "founder");
-  await reconcileJointsForServer(paid.server.id, atEnd);
-  assert.equal(await overLimitSince(jointId), null);
-  assert.equal(await isChannelReadOnlyByBillingFeature(hostLocal, host.server.id, atEnd), false);
-});
-
-test("35 + existing defect: joint sub-threads follow the parent, including local thread projections", async ({ db: _db }) => {
-  const { paid, host, freeA, hostLocal, created, canonicalId } = await jointAtTwoFreePlusPaid();
-  // Joint messages persist in the canonical storage channel.
-  const parent = await createMessage(canonicalId, "user", host.owner.id, "parent in joint");
-  const thread = await getOrCreateThreadForChannel(hostLocal, parent.id, host.owner.id, "user");
-
-  const t0 = new Date();
-  await setPlan(paid.server.id, "free");
-  await reconcileJointsForServer(paid.server.id, t0);
-  const afterGrace = new Date(t0.getTime() + JOINT_CHANNEL_OVER_LIMIT_GRACE_MS);
-
-  // Before this change a local joint-thread projection (type "thread" with no
-  // parentMessageId) resolved to "not joint" and stayed writable.
-  assert.equal(await isChannelReadOnlyByBillingFeature(thread.id, host.server.id, afterGrace), true);
-  assert.equal(await isChannelReadOnlyByBillingFeature(thread.id, host.server.id, t0), false);
-
-  // The sub-thread's own joint record never carries its own state.
-  const [threadJoint] = await getDb()
-    .select({ id: jointChannels.id, since: jointChannels.overLimitSince })
-    .from(jointChannels)
-    .where(eq(jointChannels.canonicalChannelId, thread.canonicalThreadChannelId));
-  assert.ok(threadJoint && threadJoint.id !== created.jointChannel.id);
-  assert.equal(threadJoint.since, null);
-  void freeA;
-});
-
-test("36: paid means founder, partner, pro subscription active/past_due, or pro without a subscription; canceled pro is free", async ({ db: _db }) => {
-  const host = await seedServer("host", "free");
-  const freeA = await seedServer("free-a", "free");
-  const created = await createJoint(host, [freeA]);
-  await accept(inviteFor(created, freeA).id, freeA);
-
-  const founder = await seedServer("founder", "founder");
-  const partner = await seedServer("partner", "partner");
-  const proActive = await seedServer("pro-active", "pro");
-  await insertSubscription(proActive.server.id, proActive.owner.id, "active");
-  const proPastDue = await seedServer("pro-past-due", "pro");
-  await insertSubscription(proPastDue.server.id, proPastDue.owner.id, "past_due");
-  const proNoSub = await seedServer("pro-no-sub", "pro");
-  for (const paid of [founder, partner, proActive, proPastDue, proNoSub]) {
-    await invite(created.channel.id, host, paid);
-  }
-
-  const proCanceled = await seedServer("pro-canceled", "pro");
-  await insertSubscription(proCanceled.server.id, proCanceled.owner.id, "canceled");
-  await assert.rejects(() => invite(created.channel.id, host, proCanceled), rejectsWith("joint_free_server_limit"));
-});
-
-test("37: the sweep finds an idle joint that went over and starts its grace", async ({ db: _db }) => {
-  const { paid, jointId } = await jointAtTwoFreePlusPaid();
-  await setPlan(paid.server.id, "free"); // no hook runs: nobody posts, no billing event
-  const t0 = new Date();
-  const result = await sweepJointOverLimit(t0);
-  assert.ok(result.started >= 1);
-  assert.equal((await overLimitSince(jointId))?.getTime(), t0.getTime());
-
-  // Idempotent: a second sweep keeps the first observation.
-  await sweepJointOverLimit(new Date(t0.getTime() + 60_000));
-  assert.equal((await overLimitSince(jointId))?.getTime(), t0.getTime());
-});
-
-test("38: going over, recovering, then going over again starts a fresh grace", async ({ db: _db }) => {
-  const { paid, jointId } = await jointAtTwoFreePlusPaid();
-  const t1 = new Date("2027-01-01T00:00:00Z");
-  const t2 = new Date("2027-01-02T00:00:00Z");
-  const t3 = new Date("2027-01-03T00:00:00Z");
-  await setPlan(paid.server.id, "free");
-  await sweepJointOverLimit(t1);
-  assert.equal((await overLimitSince(jointId))?.getTime(), t1.getTime());
-  await setPlan(paid.server.id, "founder");
-  await sweepJointOverLimit(t2);
-  assert.equal(await overLimitSince(jointId), null);
-  await setPlan(paid.server.id, "free");
-  await sweepJointOverLimit(t3);
-  assert.equal((await overLimitSince(jointId))?.getTime(), t3.getTime());
-});
-
-test("39: a deleted participant server never makes the joint go over", async ({ db: _db }) => {
-  const { paid, jointId } = await jointAtTwoFreePlusPaid();
-  await getDb().update(servers).set({ plan: "free", deletedAt: new Date() }).where(eq(servers.id, paid.server.id));
-  await sweepJointOverLimit(new Date());
-  assert.equal(await overLimitSince(jointId), null);
-});
-
-test("sub-thread joint records are not counted as joints by the sweep", async ({ db: _db }) => {
-  const { host, hostLocal, canonicalId } = await jointAtTwoFreePlusPaid();
-  const before = await sweepJointOverLimit(new Date());
-  const parent = await createMessage(canonicalId, "user", host.owner.id, "parent");
-  await getOrCreateThreadForChannel(hostLocal, parent.id, host.owner.id, "user");
-  const after = await sweepJointOverLimit(new Date());
-  assert.equal(after.scanned, before.scanned);
-});
-
-test("background observers notify clients only when the over-limit state changes", async ({ db: _db }) => {
-  const { paid, jointId } = await jointAtTwoFreePlusPaid();
-  const notified: string[] = [];
-  onJointLimitStateChanged((parentJointId) => { notified.push(parentJointId); });
-  try {
-    const t0 = new Date("2027-02-01T00:00:00Z");
-    // Billing sync: going over, staying over, recovering.
-    await setPlan(paid.server.id, "free");
-    await reconcileJointsForServer(paid.server.id, t0);
-    assert.deepEqual(notified.splice(0), [jointId], "entering grace notifies");
-    await reconcileJointsForServer(paid.server.id, new Date(t0.getTime() + 1000));
-    assert.deepEqual(notified.splice(0), [], "no change, no notification");
-    await setPlan(paid.server.id, "founder");
-    await reconcileJointsForServer(paid.server.id, new Date(t0.getTime() + 2000));
-    assert.deepEqual(notified.splice(0), [jointId], "recovering notifies");
-
-    // Sweep: same three cases.
-    await sweepJointOverLimit(new Date(t0.getTime() + 3000));
-    assert.deepEqual(notified.splice(0), [], "a sweep with nothing to change is silent");
-    await setPlan(paid.server.id, "free");
-    await sweepJointOverLimit(new Date(t0.getTime() + 4000));
-    assert.deepEqual(notified.splice(0), [jointId], "the sweep starting a grace notifies");
-    await setPlan(paid.server.id, "founder");
-    await sweepJointOverLimit(new Date(t0.getTime() + 5000));
-    assert.deepEqual(notified.splice(0), [jointId], "the sweep clearing it notifies");
-  } finally {
-    onJointLimitStateChanged(null);
-  }
-});
-
-test("a joint limit state change pushes fresh metadata to every participant's projection", async ({ db: _db }) => {
-  const { paid, jointId, created } = await jointAtTwoFreePlusPaid();
-  const t0 = new Date();
-  await setPlan(paid.server.id, "free");
-  await reconcileJointsForServer(paid.server.id, t0);
-
-  const emitted: Array<{ room: string; event: string; channel: { id: string; jointOverLimitGraceEndsAt?: string | null } }> = [];
-  const io = {
-    to: (room: string) => ({
-      emit: (event: string, payload: { channel: { id: string; jointOverLimitGraceEndsAt?: string | null } }) => {
-        emitted.push({ room, event, channel: payload.channel });
-      },
-    }),
-  };
-  await emitJointLimitStateChange(io as never, jointId);
-
-  assert.equal(emitted.length, 3, "host, free participant and paid participant each get their projection");
-  assert.ok(emitted.every((entry) => entry.event === "channel:updated" && entry.room === `channel:${entry.channel.id}`));
-  assert.ok(emitted.some((entry) => entry.channel.id === created.channel.id), "the host's local channel is included");
-  const graceEndsAt = new Date(t0.getTime() + JOINT_CHANNEL_OVER_LIMIT_GRACE_MS).toISOString();
-  assert.ok(
-    emitted.every((entry) => new Date(entry.channel.jointOverLimitGraceEndsAt ?? 0).toISOString() === graceEndsAt),
-    "each payload carries the new grace deadline",
-  );
-});
-
-
-// external_channels_v1 on for the joint's host: the free-plan rules of
-// external channels replace the per-joint free-server cap and its grace. A
-// free server is in at most one external channel; existing channels over a
-// limit are never frozen, only new connections are blocked.
+// The free-plan rules of external channels (no per-joint free-server cap, no
+// grace): a free server is in at most one external channel; existing
+// channels over a limit are never frozen, only new connections are blocked.
 
 async function seedServerOwnedBy(owner: typeof users.$inferSelect, label: string, plan: Plan): Promise<Seeded> {
   const suffix = randomUUID().slice(0, 8);
@@ -496,10 +271,9 @@ async function activeServerIds(jointId: string) {
   return rows.map((row) => row.serverId).sort();
 }
 
-/** A free host with external channels on, and two free participants accepted: three free servers. */
+/** A free host and two free participants accepted: three free servers. */
 async function externalJointWithThreeFree() {
   const host = await seedServer("ext-host", "free");
-  await enableExternalChannelsFlag(host.server.id);
   const freeA = await seedServer("ext-free-a", "free");
   const freeB = await seedServer("ext-free-b", "free");
   const created = await createJoint(host, [freeA, freeB]);
@@ -508,7 +282,7 @@ async function externalJointWithThreeFree() {
   return { host, freeA, freeB, created, jointId: created.jointChannel.id, hostLocal: created.channel.id };
 }
 
-test("external channels on for the host: a joint takes a third free server, at create, invite and accept", async ({ db: _db }) => {
+test("a joint takes a third free server, at create, invite and accept", async ({ db: _db }) => {
   const { host, freeA, freeB, created, jointId } = await externalJointWithThreeFree();
   assert.deepEqual(await activeServerIds(jointId), [host.server.id, freeA.server.id, freeB.server.id].sort());
 
@@ -517,19 +291,11 @@ test("external channels on for the host: a joint takes a third free server, at c
   const invited = await invite(created.channel.id, host, freeC);
   await accept(invited.invites[0]!.id, freeC);
   assert.equal((await activeServerIds(jointId)).length, 4);
-
-  // Flag off for the host: the cap still refuses the third free server.
-  const plainHost = await seedServer("plain-host", "free");
-  const plainA = await seedServer("plain-a", "free");
-  const plainB = await seedServer("plain-b", "free");
-  await assert.rejects(() => createJoint(plainHost, [plainA, plainB]), rejectsWith("joint_free_server_limit"));
 });
 
-test("external channels on for the host: a free server already in an external channel is refused a second by a joint invite accept; a paid one is not", async ({ db: _db }) => {
+test("a free server already in an external channel is refused a second by a joint invite accept; a paid one is not", async ({ db: _db }) => {
   const host1 = await seedServer("ext-host-1", "founder");
   const host2 = await seedServer("ext-host-2", "founder");
-  await enableExternalChannelsFlag(host1.server.id);
-  await enableExternalChannelsFlag(host2.server.id);
   const free = await seedServer("ext-free", "free");
   const paid = await seedServer("ext-paid", "founder");
   const first = await createJoint(host1, [free, paid]);
@@ -542,19 +308,11 @@ test("external channels on for the host: a free server already in an external ch
   await accept(inviteFor(first, paid).id, paid);
   await accept(inviteFor(second, paid).id, paid);
   assert.deepEqual(await activeServerIds(second.jointChannel.id), [host2.server.id, paid.server.id].sort());
-
-  // The host of the second joint without the flag: the old rules, no such refusal.
-  const plainHost = await seedServer("plain-host", "founder");
-  const third = await createJoint(plainHost, [free]);
-  await accept(inviteFor(third, free).id, free);
-  assert.deepEqual(await activeServerIds(third.jointChannel.id), [plainHost.server.id, free.server.id].sort());
 });
 
-test("external channels on for the host: a batch accept that would put a free server in a second external channel is refused as a whole", async ({ db: _db }) => {
+test("a batch accept that would put a free server in a second external channel is refused as a whole", async ({ db: _db }) => {
   const host1 = await seedServer("ext-host-1", "founder");
   const host2 = await seedServer("ext-host-2", "founder");
-  await enableExternalChannelsFlag(host1.server.id);
-  await enableExternalChannelsFlag(host2.server.id);
   const acceptor = (await seedServer("acceptor-home", "founder")).owner;
   const free = await seedServerOwnedBy(acceptor, "ext-free", "free");
   const paid = await seedServerOwnedBy(acceptor, "ext-paid", "founder");
@@ -571,32 +329,48 @@ test("external channels on for the host: a batch accept that would put a free se
   assert.deepEqual(await activeServerIds(second.jointChannel.id), [host2.server.id, paid.server.id].sort());
 });
 
-test("external channels on for the host: an over-limit joint never goes read-only; reconcile and the sweep clear a stored round and never start one", async ({ db: _db }) => {
-  const { host, freeA, jointId, hostLocal } = await externalJointWithThreeFree();
-  assert.equal(await overLimitSince(jointId), null, "the accept that made three free servers started no round");
-  const t0 = new Date("2027-03-01T00:00:00Z");
-  const afterGrace = new Date(t0.getTime() + JOINT_CHANNEL_OVER_LIMIT_GRACE_MS);
-  const notified: string[] = [];
-  onJointLimitStateChanged((parentJointId) => { notified.push(parentJointId); });
-  try {
-    // A round stored before the host's flag went on.
-    await getDb().update(jointChannels).set({ overLimitSince: t0 }).where(eq(jointChannels.id, jointId));
-    await sweepJointOverLimit(afterGrace);
-    assert.equal(await overLimitSince(jointId), null, "the sweep clears it");
-    assert.deepEqual(notified.splice(0), [jointId], "clearing notifies");
-    await sweepJointOverLimit(afterGrace);
-    assert.equal(await overLimitSince(jointId), null, "the sweep never starts one");
-    assert.deepEqual(notified.splice(0), [], "nothing changed, nothing notified");
 
-    await getDb().update(jointChannels).set({ overLimitSince: t0 }).where(eq(jointChannels.id, jointId));
-    await reconcileJointsForServer(freeA.server.id, afterGrace);
-    assert.equal(await overLimitSince(jointId), null, "billing reconcile clears it");
-    assert.deepEqual(notified.splice(0), [jointId], "clearing notifies");
-    await reconcileJointsForServer(freeA.server.id, afterGrace);
-    assert.equal(await overLimitSince(jointId), null, "billing reconcile never starts one");
-    assert.deepEqual(notified.splice(0), []);
-  } finally {
-    onJointLimitStateChanged(null);
+// JOINT_HOST (Tenny): the AppSumo plan keeps its own hosted-joint limit
+// (joint_channel_plan_limit_reached), counted as the external channel limit
+// counts (an archived host copy is not counted), and the external channel
+// rule is checked before it.
+
+/** `extraTarget`: one more joint, invited before the limit is reached (creating one at the limit is preflight-refused). */
+async function appSumoHostAtLimit(extraTarget: Seeded) {
+  const host = await seedServer("appsumo-host", "free");
+  const key = parseAppSumoLicenseKey(randomUUID())!;
+  await getDb().insert(appSumoLicenses).values({ productId: "fixture", licenseKey: key, tier: 1, status: "active", verifiedAt: new Date() });
+  await getDb().insert(appSumoLicenseBindings).values({ serverId: host.server.id, productId: "fixture", originalLicenseKey: key, currentLicenseKey: key, boundByUserId: host.owner.id });
+  const limit = APPSUMO_PLAN_LIMITS[1].maxHostedJointChannels;
+  const hosted = [];
+  for (let n = 0; n < limit; n += 1) {
+    const partner = await seedServer(`appsumo-partner-${n}`, "founder");
+    hosted.push({ joint: await createJoint(host, [partner]), partner });
   }
-  assert.equal(await isChannelReadOnlyByBillingFeature(hostLocal, host.server.id, afterGrace), false);
+  const extra = await createJoint(host, [extraTarget]);
+  for (const { joint, partner } of hosted) await accept(inviteFor(joint, partner).id, partner);
+  return { host, hosted: hosted.map((row) => row.joint), limit, extra };
+}
+
+test("JOINT_HOST: an AppSumo host's hosted-joint limit does not count a joint whose host copy is archived", async ({ db: _db }) => {
+  const next = await seedServer("appsumo-next", "founder");
+  const { host, hosted, limit, extra } = await appSumoHostAtLimit(next);
+  assert.equal(await countHostedJointChannels(getDb(), host.server.id), limit);
+  await assert.rejects(() => accept(inviteFor(extra, next).id, next), rejectsWith("joint_channel_plan_limit_reached"));
+
+  // Archived, as the external channel count leaves it out: the slot is free again.
+  await getDb().update(channels).set({ archivedAt: new Date() }).where(eq(channels.id, hosted[0]!.channel.id));
+  assert.equal(await countHostedJointChannels(getDb(), host.server.id), limit - 1);
+  await accept(inviteFor(extra, next).id, next);
+  assert.deepEqual(await activeServerIds(extra.jointChannel.id), [host.server.id, next.server.id].sort());
+});
+
+test("JOINT_HOST: the external channel rule is checked before an AppSumo host's hosted-joint limit", async ({ db: _db }) => {
+  // A free server already in an external channel (a bound Guest).
+  const free = await seedServer("appsumo-free-target", "free");
+  await seedBoundGuest({ serverId: free.server.id, userId: (await seedServer("appsumo-guest", "free")).owner.id });
+  const { host, extra } = await appSumoHostAtLimit(free);
+  // Both limits refuse; the external channel rule's refusal is the one met.
+  await assert.rejects(() => accept(inviteFor(extra, free).id, free), rejectsWithConnectingLimit(free.server.id));
+  assert.deepEqual(await activeServerIds(extra.jointChannel.id), [host.server.id]);
 });

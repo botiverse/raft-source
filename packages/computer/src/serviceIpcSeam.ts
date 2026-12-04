@@ -13,9 +13,11 @@ import {
   type ResetServiceResult,
   type RestartServiceParams,
   type RestartServiceResult,
+  type UpgradePrefetchParams,
   type UpgradeStartParams,
   type UpgradeStartResult,
 } from "./lib/types";
+import type { ComputerUpgradePrefetchResult } from "@botiverse/raft-shared";
 
 /**
  * Mutation surface the running service injects into its IPC seam so the
@@ -32,6 +34,8 @@ export interface ServiceIpcMutations {
   resetService(): Promise<ResetServiceResult>;
   resetRunner(serverId: string): Promise<ResetRunnerResult>;
   upgradeStart(params: UpgradeStartParams): Promise<UpgradeStartResult>;
+  /** #140: optional so seam tests and older stand-ins need not provide it. */
+  upgradePrefetch?(params: UpgradePrefetchParams): Promise<ComputerUpgradePrefetchResult>;
 }
 
 export function createServiceIpcSeam(
@@ -75,6 +79,15 @@ export function createServiceIpcSeam(
         );
       }
       return mutations.upgradeStart(params);
+    },
+    "upgrade-prefetch": async (params) => {
+      if (!mutations?.upgradePrefetch) {
+        throw new ServiceClientError(
+          "IPC_MALFORMED_FRAME",
+          "upgrade-prefetch requires a live supervisor mutation surface",
+        );
+      }
+      return mutations.upgradePrefetch(params);
     },
   };
   return createIpcServer({ installRoot: slockHome, handlers });

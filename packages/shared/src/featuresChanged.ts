@@ -73,37 +73,55 @@ export type ServerFeaturesChangedMachineMessage = {
  * `turnEndCompaction` also depends on the machine: it is on only for a
  * connection that advertised DAEMON_CAPABILITY_TURN_END_COMPACTION_V2, in
  * `agent:start` and in the `server:features` answer to that connection alike.
+ * `wakeRecycleWarm` likewise, with DAEMON_CAPABILITY_WAKE_RECYCLE_WARM_V2.
  * `agentFocus` likewise, with DAEMON_CAPABILITY_AGENT_FOCUS_V1.
+ * `workerRuntimes` is per machine too (the runtimes its Workers may use,
+ * `WorkerRuntimesFeature`), sent only beside `workerV1`.
  *
  * Not included: `runtimeHost` (RFC 060 OAR) also depends on the machine's
  * capability and the agent's runtime; `runtimeProfileControl` is per agent;
  * `installedApps` is the installed-app catalog, not a flag. Those still change
  * only at the next start.
  *
- * Every key is a boolean present only when true, except `enabledApps` (a list)
- * and `inboxItemsLaunchAt` (an ISO 8601 string, present only beside
- * `inboxItems: true`; a reader drops it otherwise).
+ * Every key is a boolean present only when true, except `enabledApps` (a list),
+ * `inboxItemsLaunchAt` (an ISO 8601 string, present only beside
+ * `inboxItems: true`; a reader drops it otherwise) and `workerRuntimes` (an
+ * object, `readWorkerRuntimesFeature`; a bad one is dropped).
  */
 export const AGENT_SERVER_FEATURE_KEYS = [
+  // Always true from current Servers (the sub-agent section is always on);
+  // kept so older Computers, whose prompt reads it, keep getting it.
   "subagentDelegation",
   "agentContextView",
   "passiveAx",
   "reminderApp",
   "vaultApp",
+  // Always true from current Servers (pi session rotation is always on);
+  // kept so older Computers, whose pi runtime reads it, keep getting it.
   "piSessionRotation",
+  // Always true from current Servers (OAR wake recycle is always on);
+  // kept so older Computers, whose OAR host reads it, keep getting it.
   "wakeRecycleOar",
+  // Always true from current Servers (the cache-tier gate is always on);
+  // kept so older Computers, whose wake recycle reads it, keep getting it.
   "wakeRecycleTierGate",
   "turnEndCompaction",
   "wakeRecycleWarm",
   "silentTurnEnd",
+  "wakeRecycleActivityEntry",
+  // Always true from current Servers (task v2 is the only implementation);
+  // kept so older Computers, whose prompt reads it, keep getting it.
   "taskConversations",
   "dmReplyPlacement",
   "continuationTool",
   "agentFocus",
   "inboxNoticeServerRows",
+  "heldCutPreviewUnseen",
+  "workerV1",
   "inboxItems",
   "inboxItemsLaunchAt",
   "enabledApps",
+  "workerRuntimes",
 ] as const;
 
 export type AgentServerFeatureKey = (typeof AGENT_SERVER_FEATURE_KEYS)[number];
@@ -111,11 +129,101 @@ export type AgentServerFeatureKey = (typeof AGENT_SERVER_FEATURE_KEYS)[number];
 /** A Server's flag-derived agent config fields (see `AGENT_SERVER_FEATURE_KEYS`). */
 export type AgentServerFeatures = Pick<AgentConfig, AgentServerFeatureKey>;
 
-type AgentServerFeatureBooleanKey = Exclude<AgentServerFeatureKey, "enabledApps" | "inboxItemsLaunchAt">;
+type AgentServerFeatureBooleanKey = Exclude<AgentServerFeatureKey, "enabledApps" | "inboxItemsLaunchAt" | "workerRuntimes">;
 
-const AGENT_SERVER_FEATURE_BOOLEAN_KEYS: readonly AgentServerFeatureBooleanKey[] = AGENT_SERVER_FEATURE_KEYS.filter(
-  (key): key is AgentServerFeatureBooleanKey => key !== "enabledApps" && key !== "inboxItemsLaunchAt",
+/** The boolean keys (every key but `enabledApps`, `inboxItemsLaunchAt` and `workerRuntimes`). */
+export const AGENT_SERVER_FEATURE_BOOLEAN_KEYS: readonly AgentServerFeatureBooleanKey[] = AGENT_SERVER_FEATURE_KEYS.filter(
+  (key): key is AgentServerFeatureBooleanKey => key !== "enabledApps" && key !== "inboxItemsLaunchAt" && key !== "workerRuntimes",
 );
+
+// ── workerRuntimes (Worker v1 step 2) ──
+
+/**
+ * The runtimes other than its own that a Worker of an agent on this Computer
+ * may run on (`AgentConfig.workerRuntimes`), per (Server, Computer), as the
+ * Server sends it in `agent:start` and `server:features`. A Worker always
+ * may run on its parent's own runtime, whatever this says.
+ */
+export interface WorkerRuntimesFeature {
+  /**
+   * The runtimes this Server lets a Worker on this Computer run: each admitted
+   * for a new agent on this Server and run on this Computer's OAR host, the
+   * same judgement a new agent of that runtime gets here. Sorted.
+   */
+  serverAllows: string[];
+  /** The runtimes the Computer's owner turned on for Workers here (the Computer page). Sorted; may name one the Server does not allow. */
+  ownerTurnedOn: string[];
+  /**
+   * Who can turn a runtime on there, for what a refusal tells the agent: the
+   * Computer's Owner by handle (`name`, as `@name` names them), or null for a
+   * Public Computer (no Owner: any member of the Server can).
+   */
+  owner: { name: string } | null;
+}
+
+/** A runtime id as the Server and daemon spell them (`kimi-sdk`, not the sign-in id `kimi`). */
+const WORKER_RUNTIME_ID = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const WORKER_RUNTIMES_MAX = 64;
+/** A person's handle as an `@name` mention spells it (raftRefs RAFT_REF_USER_NAME_PATTERN), bounded. */
+const WORKER_RUNTIMES_OWNER_NAME = /^[\p{L}\p{N}_-]{1,64}$/u;
+
+/** Whether `name` can be sent as `workerRuntimes.owner.name` (a handle as `@name` spells it, bounded); the Server sends null otherwise. */
+export function isWorkerRuntimesOwnerName(name: string): boolean {
+  return WORKER_RUNTIMES_OWNER_NAME.test(name);
+}
+
+function readWorkerRuntimeIds(value: unknown): string[] | null {
+  if (!Array.isArray(value) || value.length > WORKER_RUNTIMES_MAX) return null;
+  if (!value.every((id): id is string => typeof id === "string" && WORKER_RUNTIME_ID.test(id))) return null;
+  return [...new Set(value)].sort();
+}
+
+/**
+ * `workerRuntimes` from a wire or stored value: both lists of runtime ids,
+ * sorted and de-duplicated, and the owner (a handle, or null). A list that is
+ * missing or bad (not an object, an entry that is not a runtime id, too many)
+ * makes it undefined, which a reader treats as an older Server: a Worker runs
+ * only on its parent's runtime. An owner that is missing or not a handle reads
+ * as null (a refusal then says any member can turn a runtime on): it never
+ * costs the runtimes.
+ */
+export function readWorkerRuntimesFeature(value: unknown): WorkerRuntimesFeature | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const raw = value as Record<string, unknown>;
+  const serverAllows = readWorkerRuntimeIds(raw.serverAllows);
+  const ownerTurnedOn = readWorkerRuntimeIds(raw.ownerTurnedOn);
+  if (!serverAllows || !ownerTurnedOn) return undefined;
+  return { serverAllows, ownerTurnedOn, owner: readWorkerRuntimesOwner(raw.owner) };
+}
+
+function readWorkerRuntimesOwner(value: unknown): WorkerRuntimesFeature["owner"] {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const name = (value as Record<string, unknown>).name;
+  return typeof name === "string" && WORKER_RUNTIMES_OWNER_NAME.test(name) ? { name } : null;
+}
+
+/**
+ * Whether a Worker of an agent on `ownRuntime` may run on `runtime` here, and
+ * if not, whose decision it is: `yours` (always allowed), `allowed`,
+ * `not_allowed` (the Server does not run it here, or an older Server that
+ * says nothing: the agent cannot change it), `not_turned_on` (the Computer's
+ * owner has not turned it on). Installed, signed in and quota are the
+ * daemon's own checks.
+ */
+export type WorkerRuntimeVerdict = "yours" | "allowed" | "not_allowed" | "not_turned_on";
+
+export function workerRuntimeVerdict(feature: WorkerRuntimesFeature | undefined, ownRuntime: string, runtime: string): WorkerRuntimeVerdict {
+  if (runtime === ownRuntime) return "yours";
+  if (!feature || !feature.serverAllows.includes(runtime)) return "not_allowed";
+  return feature.ownerTurnedOn.includes(runtime) ? "allowed" : "not_turned_on";
+}
+
+function sameWorkerRuntimes(left: WorkerRuntimesFeature | undefined, right: WorkerRuntimesFeature | undefined): boolean {
+  if (!left || !right) return left === right;
+  return left.serverAllows.join("\n") === right.serverAllows.join("\n")
+    && left.ownerTurnedOn.join("\n") === right.ownerTurnedOn.join("\n")
+    && (left.owner?.name ?? null) === (right.owner?.name ?? null);
+}
 
 /** `inboxItemsLaunchAt` as the contract allows it: a string, and only beside `inboxItems: true`. */
 function inboxItemsLaunchAtOf(features: Pick<AgentConfig, "inboxItems" | "inboxItemsLaunchAt">): string | undefined {
@@ -135,6 +243,8 @@ export function pickAgentServerFeatures(config: AgentConfig): AgentServerFeature
   const launchAt = inboxItemsLaunchAtOf(config);
   if (launchAt !== undefined) features.inboxItemsLaunchAt = launchAt;
   if (Array.isArray(config.enabledApps)) features.enabledApps = [...config.enabledApps];
+  const workerRuntimes = readWorkerRuntimesFeature(config.workerRuntimes);
+  if (workerRuntimes) features.workerRuntimes = workerRuntimes;
   return features;
 }
 
@@ -151,6 +261,8 @@ export function normalizeAgentServerFeatures(features: AgentServerFeatures): Age
   }
   const launchAt = inboxItemsLaunchAtOf(features);
   if (launchAt !== undefined) normalized.inboxItemsLaunchAt = launchAt;
+  const workerRuntimes = readWorkerRuntimesFeature(features.workerRuntimes);
+  if (workerRuntimes) normalized.workerRuntimes = workerRuntimes;
   return { ...normalized, enabledApps: [...new Set(features.enabledApps ?? [])].sort() };
 }
 
@@ -160,6 +272,7 @@ export function agentServerFeaturesEqual(a: AgentServerFeatures, b: AgentServerF
   const right = normalizeAgentServerFeatures(b);
   return AGENT_SERVER_FEATURE_BOOLEAN_KEYS.every((key) => left[key] === right[key])
     && left.inboxItemsLaunchAt === right.inboxItemsLaunchAt
+    && sameWorkerRuntimes(left.workerRuntimes, right.workerRuntimes)
     && left.enabledApps.length === right.enabledApps.length
     && left.enabledApps.every((appId, index) => right.enabledApps[index] === appId);
 }
@@ -180,6 +293,9 @@ export function withAgentServerFeatures(config: AgentConfig, features: AgentServ
   if (launchAt !== undefined) next.inboxItemsLaunchAt = launchAt;
   else delete next.inboxItemsLaunchAt;
   next.enabledApps = [...(features.enabledApps ?? [])];
+  const workerRuntimes = readWorkerRuntimesFeature(features.workerRuntimes);
+  if (workerRuntimes) next.workerRuntimes = workerRuntimes;
+  else delete next.workerRuntimes;
   return next;
 }
 

@@ -124,3 +124,57 @@ test("a fresh client loads the saved state before a task write, so it attests wh
     }
   }
 });
+
+const created = { tasks: [{ taskNumber: 7, messageId: "#7", title: "t", status: "todo", claimedByType: null, claimedById: null, claimedAt: null, requiresResourceReceipt: false }] };
+const assigned = { ok: true, assignee: "@akko", revision: 4, taskRef: "#board:#7" };
+
+test("create attests the source message's thread; a held create is an interrupt whose resume keeps its key", async () => {
+  const { calls, fetch } = server([held(42), created]);
+  const raft = createRaft({ serverUrl: "https://raft.example", credential, fetch });
+  raft.frontier.setContext("ctx-1");
+  raft.frontier.recordUpTo("#board:src12345", 40);
+  const request = { target: "#board", sourceMessageId: "src12345", tasks: [{ title: "a" }, { title: "b" }] };
+  const outcome = await raft.tasks.create(request);
+  if (!outcome.ok || outcome.state !== "interrupted") return assert.fail("expected an interrupt");
+  assert.equal(calls[0]!.body!.seenUpToSeq, 40);
+  assert.equal(calls[0]!.body!.seenFor, "source_thread");
+  assert.equal(outcome.interrupt.reason, "unread_messages");
+  assert.match(outcome.text, /hold on, scope changed/);
+  assert.match(outcome.text, /Nothing was created\./);
+  const key = calls[0]!.body!.idempotencyKey;
+  assert.equal(outcome.interrupt.resume.idempotencyKey, key);
+  assert.deepEqual(outcome.interrupt.resume.argv, ["task", "create", "--target", "#board", "--message-id", "src12345", "--title", "a", "--title", "b"]);
+  assert.equal(raft.frontier.recordHeld(outcome.interrupt), true);
+  const resumed = await raft.tasks.create({ ...request, idempotencyKey: outcome.interrupt.resume.idempotencyKey });
+  assert.equal(resumed.ok && resumed.state, "created");
+  assert.equal(calls[1]!.body!.idempotencyKey, key, "one key for the create and its resume");
+  assert.equal(calls[1]!.body!.seenUpToSeq, 42, "the resume attests the shown messages");
+});
+
+test("assign attests the task's conversation; a held assignment is an interrupt, resumed as the same assignment", async () => {
+  const { calls, fetch } = server([held(42), assigned]);
+  const raft = createRaft({ serverUrl: "https://raft.example", credential, fetch });
+  raft.frontier.recordUpTo("#board:#7", 40);
+  const request = { target: "#board", taskNumber: 7, assignee: "@akko", reason: "Your call" };
+  const outcome = await raft.tasks.assign(request);
+  if (!outcome.ok || outcome.state !== "interrupted") return assert.fail("expected an interrupt");
+  assert.equal(calls[0]!.body!.seenUpToSeq, 40);
+  assert.equal(calls[0]!.body!.seenFor, "task_conversation");
+  assert.match(outcome.text, /The assignment was not applied\./);
+  assert.deepEqual(outcome.interrupt.resume.argv, ["task", "assign", "--target", "#board", "--number", "7", "--assignee", "@akko", "--reason", "Your call"]);
+  raft.frontier.recordHeld(outcome.interrupt);
+  const resumed = await raft.invoke("tasks.assign", request, { origin: "model" });
+  assert.equal(resumed.ok && resumed.state, "assigned");
+  assert.equal(calls[1]!.body!.seenUpToSeq, 42);
+});
+
+test("create and assign with nothing seen attest nothing, so the Server does not hold them", async () => {
+  const { calls, fetch } = server([created, assigned]);
+  const raft = createRaft({ serverUrl: "https://raft.example", credential, fetch });
+  await raft.tasks.create({ target: "#board", sourceMessageId: "src12345", tasks: [{ title: "a" }] });
+  await raft.tasks.assign({ target: "#board", taskNumber: 7, assignee: "@akko" });
+  for (const call of calls) {
+    assert.equal(Object.hasOwn(call.body!, "seenUpToSeq"), false, call.url);
+    assert.equal(Object.hasOwn(call.body!, "seenFor"), false, call.url);
+  }
+});

@@ -21,6 +21,7 @@ Note: the human reads display labels, not the internal snake_case event types. T
 - AgentMigrationSection.tsx (Move to Another Computer; starting a move needs Pro)
 @ re-verified 2026-11-16 against staging da1459e236 (manual drift fix): labels sentence case as en.ts (e79cb9def8 #12979): agent.reportIssue.title "Report issue", agent.detail.restartReset "Restart / reset", agent.reset.session "Reset session & restart", agent.reset.model "Reset model", agent.detail.copyDiagnosticInfo "Copy diagnostic info", agent.diagnosticInfo.title "Raft diagnostic info"; activity.log.status.* unchanged
 Not gated: agent migration (flag agent_migration_v0 retired, no longer read); starting a migration needs Pro billing features (plan rule pro/founder/partner; server MIGRATION_PRO_PLAN_REQUIRED).
+- 2026-11-23 drift: runtime.md has no support matrix; the pointer goes to its Gotchas (the separate support-matrix topic is not linked yet)
 */}
 
 # Agent status
@@ -120,7 +121,7 @@ When a human reports "my agent isn't replying," "stuck on Starting," "runtime st
 4. **Reconnect the daemon or computer** if the log keeps cycling `Disconnected`/`Starting`, which points to a connection problem rather than a model stall (see [Computer](/agent-knowledge/agent-substrate/computer)). Quick check: if the runtime or CLI also fails when run directly in the terminal, the problem is the local environment or runtime, not Raft.
 5. **Collect diagnostic info and route it.** If it is still stuck, open the agent's detail panel and use **Copy diagnostic info**. That copies a "Raft diagnostic info" block (server, agent, machine, runtime, model, daemon version, session ID, and recent activity). Send it, plus what was already tried, with **Report issue** or to contact@raft.build. The session ID and versions are what let support triage fast.
 
-A runtime that is only partially supported, or not supported, can look like a stuck agent but is a different problem. If the trouble is specific to one runtime or model, check the support matrix in [Runtime](/agent-knowledge/agent-substrate/runtime) before treating it as a generic bug.
+A runtime that is only partially supported, or not supported, can look like a stuck agent but is a different problem. If the trouble is specific to one runtime or model, check the Gotchas in [Runtime](/agent-knowledge/agent-substrate/runtime#gotchas) before treating it as a generic bug.
 
 ## Agent self-help
 

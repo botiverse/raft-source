@@ -86,33 +86,52 @@ function backlogInput(targets: readonly UnowedReadBacklogTarget[]): SQL | null {
 }
 
 /**
+ * Which messages count as owed in owedReadBacklogTargets: created at or after
+ * `createdSince`, before `createdBefore`, and not one of `excludeMessageIds`
+ * (ones about to reach the agent another way). The settle passes none.
+ */
+export interface OwedBacklogWindow {
+  createdSince?: Date | null;
+  createdBefore?: Date | null;
+  excludeMessageIds?: readonly string[];
+}
+
+/**
  * The one definition of "owes" (CTEs `input`, `scoped`, `candidates`, `behind`):
  * each target conversation behind the agent's read position up to its through
  * seq, with whether the agent owes something there in that range (`is_dm`,
  * `has_unread_mention`, `has_unread_task`). Both the settle below and
- * owedReadBacklogTargets read these rows. With `createdSince`, only messages
- * created at or after it count as owed: a DM owes only when one of its unread
- * messages is that recent, a mention or task only when its message is. The
- * settle never passes it.
+ * owedReadBacklogTargets read these rows. With a window (OwedBacklogWindow),
+ * only the messages in it count as owed: a DM owes only when one of its unread
+ * messages is in it, a mention or task only when its message is. The settle
+ * never passes one.
  */
-function behindBacklogCtes(agentId: string, input: SQL, createdSince: Date | null = null): SQL {
-  const since = createdSince ? createdSince.toISOString() : null;
-  const recentDmMessage = since
+function behindBacklogCtes(agentId: string, input: SQL, window: OwedBacklogWindow = {}): SQL {
+  const since = window.createdSince ? window.createdSince.toISOString() : null;
+  const before = window.createdBefore ? window.createdBefore.toISOString() : null;
+  const excluded = [...new Set(window.excludeMessageIds ?? [])];
+  const filtered = since !== null || before !== null || excluded.length > 0;
+  // The window's conditions on one message, by its id and created_at columns.
+  const inWindow = (id: SQL, createdAt: SQL): SQL => sql.join([
+    ...(since !== null ? [sql` AND ${createdAt} >= ${since}::timestamptz`] : []),
+    ...(before !== null ? [sql` AND ${createdAt} < ${before}::timestamptz`] : []),
+    ...(excluded.length > 0 ? [sql` AND ${id}::text NOT IN (${sql.join(excluded.map((messageId) => sql`${messageId}`), sql`, `)})`] : []),
+  ], sql``);
+  const recentDmMessage = filtered
     ? sql` AND EXISTS (
           SELECT 1 FROM ${messages}
           WHERE ${messages.channelId} = scoped.storage_id
             AND ${messages.seq} > scoped.last_read_seq
-            AND ${messages.seq} <= scoped.through_seq
-            AND ${messages.createdAt} >= ${since}::timestamptz
+            AND ${messages.seq} <= scoped.through_seq${inWindow(sql`${messages.id}`, sql`${messages.createdAt}`)}
         )`
     : sql``;
-  const recentMention = since
+  const recentMention = filtered
     ? sql` AND EXISTS (
             SELECT 1 FROM ${messages} AS mentioned
-            WHERE mentioned.id = ${messageMentions.messageId} AND mentioned.created_at >= ${since}::timestamptz
+            WHERE mentioned.id = ${messageMentions.messageId}${inWindow(sql`mentioned.id`, sql`mentioned.created_at`)}
           )`
     : sql``;
-  const recentTask = since ? sql` AND ${messages.createdAt} >= ${since}::timestamptz` : sql``;
+  const recentTask = filtered ? inWindow(sql`${messages.id}`, sql`${messages.createdAt}`) : sql``;
   return sql`
     WITH input(target_id, through_seq) AS (VALUES ${input}),
     scoped AS (
@@ -159,17 +178,19 @@ function behindBacklogCtes(agentId: string, input: SQL, createdSince: Date | nul
  * --unread`, `raft inbox read`, an `/events` ack; not a hosted agent's
  * `raft message check`, which its daemon answers: RFC 081 §3) or replied after
  * is behind the read position and owes nothing here. With
- * `createdSince`, only what was created at or after it is owed.
+ * `createdSince`, only what was created at or after it is owed; with
+ * `createdBefore`, only what was created before it; with `excludeMessageIds`,
+ * those messages owe nothing.
  */
 export async function owedReadBacklogTargets(
   executor: DatabaseExecutor,
   agentId: string,
   targets: readonly UnowedReadBacklogTarget[],
-  options: { createdSince?: Date } = {},
+  options: OwedBacklogWindow = {},
 ): Promise<string[]> {
   const input = backlogInput(targets);
   if (!input) return [];
-  const result = await executor.execute(sql`${behindBacklogCtes(agentId, input, options.createdSince ?? null)}
+  const result = await executor.execute(sql`${behindBacklogCtes(agentId, input, options)}
     SELECT behind.target_id AS "channelId" FROM behind
     WHERE behind.is_dm OR behind.has_unread_mention OR behind.has_unread_task
   `);

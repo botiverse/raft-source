@@ -1,4 +1,4 @@
-import { managedMcpOAuthClientPolicy, type ManagedMcpOAuthClientMode } from "@botiverse/raft-shared";
+import { managedMcpOAuthClientPolicy, type ManagedMcpOAuthClientMode, type ManagedMcpOAuthClientSetup } from "@botiverse/raft-shared";
 import { ManagedMcpGatewayError } from "./managedMcpGateway";
 import type { managedMcpServers } from "../db/schema";
 import { mcpAppSourceKind } from "./managedMcpService";
@@ -14,11 +14,20 @@ type ModeApp = Pick<typeof managedMcpServers.$inferSelect, "endpointUrl" | "temp
  * loosen an admin's `registered`.
  */
 export async function managedMcpOAuthClientModeForApp(app: ModeApp): Promise<ManagedMcpOAuthClientMode | null> {
-  if (managedMcpOAuthClientPolicy(app.endpointUrl)) return "registered";
+  return (await managedMcpOAuthClientSettingsForApp(app)).mode;
+}
+
+/**
+ * The client mode above plus the template's guidance for registering a client by hand, from one
+ * catalog read. No guidance for an App added by URL, for a provider whose policy is in code (Google
+ * has its own steps), or while the row cannot be read (sign-in is refused then anyway).
+ */
+export async function managedMcpOAuthClientSettingsForApp(app: ModeApp): Promise<{ mode: ManagedMcpOAuthClientMode | null; setup: ManagedMcpOAuthClientSetup | null }> {
+  if (managedMcpOAuthClientPolicy(app.endpointUrl)) return { mode: "registered", setup: null };
   const templateKey = app.templateKey ?? (mcpAppSourceKind(app) === "template" ? app.provider : null);
-  if (!templateKey) return "either";
+  if (!templateKey) return { mode: "either", setup: null };
   const template = await findMcpAppTemplateRow(templateKey);
-  return template === "unavailable" || !template ? null : template.oauthClientMode;
+  return template === "unavailable" || !template ? { mode: null, setup: null } : { mode: template.oauthClientMode, setup: template.oauthClientSetup };
 }
 
 /** The mode a sign-in must follow: an unconfirmed one refuses new sign-ins; existing tokens keep refreshing. */

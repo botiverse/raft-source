@@ -8,6 +8,7 @@ export function shouldAttemptSocketTokenRefresh(params: {
 }): boolean {
   if (params.refreshInFlight) return false;
 
+  // refusal-ok: socket.io's connect_error carries only the handshake middleware's fixed message (server socket/index.ts: "Authentication required", "Invalid or expired token", …), no code; session-drop rules are slice B2's.
   const message = (params.message ?? "").toLowerCase();
   return (
     message.includes("expired")

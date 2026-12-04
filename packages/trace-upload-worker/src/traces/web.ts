@@ -26,6 +26,9 @@ import {
 } from "./otlp";
 import { postOtlpJson } from "./otlpSink";
 import { sanitizeWebAgentActivityJoinKeys } from "./webAgentActivityJoinKeys";
+import { sanitizeDesktopUpdateAttemptIdAttr } from "./desktopUpdateAttemptId";
+import { sanitizeDesktopBootLaunchEventAttrs, sanitizeDesktopBootLaunchSpanAttrs } from "./desktopBootLaunchAttrs";
+import { sanitizeMobilePushDeliveryEvent } from "./pushDeliveryAttrs";
 import {
   projectV2BestEffort,
   projectorDisabledByMissingCanonicalSink,
@@ -49,8 +52,9 @@ export async function ingestWebTraceBatch(request: Request, env: TraceUploadWork
   validateWebTraceClaims(claims);
 
   const batchId = readOptionalString(body.batchId, "batchId", 128) ?? crypto.randomUUID();
+  const hasEventsInput = Array.isArray(body.events) && body.events.length > 0;
   const events = readWebEventRecords(body.events);
-  const records = readWebTraceRecords(body.records, events.length > 0);
+  const records = readWebTraceRecords(body.records, hasEventsInput);
   const resourceAttrs = readOptionalJsonObject(body.resource, "resource") ?? {};
   const webMetadata = {
     batchId,
@@ -174,7 +178,7 @@ function readWebTraceRecords(value: unknown, allowEmpty: boolean): WebTraceRecor
     if (!isLocalTraceRecord(record) || record.surface !== "web") {
       throw new HttpError(400, `Invalid web trace span record at index ${idx}`);
     }
-    return record as WebTraceRecord;
+    return sanitizeDesktopBootLaunchSpanAttrs(record as WebTraceRecord);
   });
 }
 
@@ -182,12 +186,18 @@ function readWebEventRecords(value: unknown): LocalEventRecord[] {
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value)) throw new HttpError(400, "events must be an array");
   if (value.length > WEB_TRACE_MAX_RECORDS) throw new HttpError(400, "events exceeds maxRecords");
-  return value.map((record, idx) => {
+  const out: LocalEventRecord[] = [];
+  for (let idx = 0; idx < value.length; idx += 1) {
+    const record = value[idx];
     if (!isLocalEventRecord(record) || record.surface !== "web") {
       throw new HttpError(400, `Invalid web trace event record at index ${idx}`);
     }
-    return sanitizeWebAgentActivityJoinKeys(record);
-  });
+    const sanitized = sanitizeMobilePushDeliveryEvent(
+      sanitizeDesktopBootLaunchEventAttrs(sanitizeDesktopUpdateAttemptIdAttr(sanitizeWebAgentActivityJoinKeys(record))),
+    );
+    if (sanitized !== null) out.push(sanitized);
+  }
+  return out;
 }
 
 function getConfiguredWebTraceMaxBytes(env: TraceUploadWorkerEnv): number {

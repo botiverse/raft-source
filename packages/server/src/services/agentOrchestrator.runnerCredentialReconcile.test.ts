@@ -119,7 +119,7 @@ function followupClock() {
   return { clock, pending, scheduled, fire };
 }
 
-const ready = (extra: Record<string, unknown>) => ({ type: "ready", runtimes: [], runningAgents: [], daemonVersion: "1.0.64", ...extra });
+const ready = (extra: Record<string, unknown>) => ({ type: "ready", runtimes: [], runningAgents: [], daemonVersion: "1.0.64", computerVersion: "1.0.64", ...extra });
 
 test("the first ready revokes the unlisted ones; a second ready on the connection revokes nothing", async ({ db: _db }) => {
   const { serverId, machineId, mint } = await seed("first");

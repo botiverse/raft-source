@@ -52,8 +52,11 @@ export type AccountLoginRefusal = "rootIssuerRequired" | "installationSuspended"
 export function accountLoginRefusalOf(err: unknown): AccountLoginRefusal | null {
   const response = errorResponse(err);
   if (response?.status === 400 && response.data?.code === "root_issuer_required") return "rootIssuerRequired";
+  const code = response?.data?.code ?? response?.data?.errorCode;
   if (response?.status === 403 && (
-    response.data?.errorCode === "OAUTH_INSTALLATION_SUSPENDED" || response.data?.error === "installation_suspended"
+    // refusal-ok: the OAuth error envelope's `error` is a code by spec (RFC 6749 §5.2); read only when the body carries neither `code` nor `errorCode`.
+    code === "OAUTH_INSTALLATION_SUSPENDED" || code === "installation_suspended"
+    || (code === undefined && response.data?.error === "installation_suspended")
   )) return "installationSuspended";
   return null;
 }

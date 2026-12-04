@@ -47,9 +47,8 @@ export function monthlyUploadUsedUp(now = new Date()): MonthlyUploadQuota | null
   const server = useServerStore.getState();
   if (!quota || serverId !== server.current?.id) return null;
   const plan = server.billing?.plan || server.current?.plan || "free";
-  const appsumo = plan === "pro" && (server.billing?.source === "appsumo" || quota.source === "appsumo");
-  if (plan !== "free" && !appsumo) return null;
-  if (plan === "free" && quota.source === "appsumo") return null;
+  // Deletion can free storage in another client. Let selection fetch fresh capacity.
+  if (plan !== "free" || quota.source === "appsumo") return null;
   if (quota.month !== currentUtcMonth(now)) return null;
   return quota.remainingBytes < MONTHLY_UPLOAD_USED_UP_BELOW_BYTES ? quota : null;
 }

@@ -5,6 +5,7 @@
 // assistant here is a hosted one made through the my-assistant API, as in
 // production.
 import assert from "node:assert/strict";
+import { vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { tokenForHuman } from "../test/integration/credentials";
@@ -12,7 +13,9 @@ import { createApiTest } from "../test/integration/apiTest";
 import { enablePersonalAssistants, withHostedRuntime, type ProviderCall } from "../test/hostedAssistantFixture";
 import { getDb } from "../db/index";
 import { agentCredentials, agentRuntimeProvisions, agents, messages } from "../db/schema";
+import { addHuman, createChannel } from "../services/channelService";
 import { addMember, removeMember } from "../services/serverService";
+import * as taskService from "../services/taskService";
 import { createServer, headers, seedUser } from "./channels.api.fixtures";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
@@ -51,10 +54,12 @@ const WRITES: Array<{ method: string; path: string; body?: unknown }> = [
   { method: "DELETE", path: "" },
   { method: "POST", path: "/stop" },
   { method: "POST", path: "/archive/workspace", body: { action: "delete" } },
+  // Worker v1 (docs/contracts/worker-snapshot.md): a person's Stop of one of its Workers.
+  { method: "POST", path: "/workers/w1/stop" },
 ];
 
 // By-id reads, under /api/agents and the routers that name an agent by `:agentId`.
-const READS = ["", "/hosted-runtime", "/activity-log", "/scopes", "/channels", "/archive"];
+const READS = ["", "/hosted-runtime", "/activity-log", "/scopes", "/channels", "/archive", "/workers", "/workers/recent", "/workers/worker-w1-5f0c1d2e/timeline"];
 
 async function call(baseUrl: string, s: Seed, email: string, method: string, path: string, body?: unknown, agentId = s.agentId) {
   const res = await fetch(`${baseUrl}/api/agents/${agentId}${path}`, {
@@ -208,7 +213,7 @@ test("a channel's stop-all and resume-all reach an assistant only through its ow
 test("the owner leaving the server archives the assistant; nobody else finds it archived either", async ({ app }) => {
   await withHostedRuntime(async () => {
     const s = await seed(app.baseUrl);
-    assert.deepEqual(await removeMember(s.server.id, s.owner.id, { actorUserId: s.admin.id }), { archivedAssistantIds: [s.agentId], detachedComputers: [] });
+    assert.deepEqual(await removeMember(s.server.id, s.owner.id, { actorUserId: s.admin.id }), { archivedAssistantIds: [s.agentId], releasedTaskIds: [], detachedComputers: [], disconnectedComputers: [] });
 
     const [row] = await getDb().select({ deletedAt: agents.deletedAt }).from(agents).where(eq(agents.id, s.agentId));
     assert.ok(row?.deletedAt, "archived with its owner");
@@ -226,6 +231,47 @@ test("the owner leaving the server archives the assistant; nobody else finds it 
         assert.equal(onAssistant.status, 404, `${who.name} ${path}`);
         assert.deepEqual([onAssistant.status, onAssistant.text], [onUnknown.status, onUnknown.text], `${who.name} ${path}`);
       }
+    }
+  });
+});
+
+// The assistant archived with its departing owner releases its task claims
+// (deleteAgent); the removal tells every surface showing them, as an archive does.
+test("removing the owner sends task:updated for the tasks their assistant had claimed, now unclaimed", async ({ app }) => {
+  await withHostedRuntime(async () => {
+    const s = await seed(app.baseUrl);
+    // Its DM is deleted with it, so no surface is left to tell about a task
+    // there; a claim on a live channel's task (arranged directly: an assistant
+    // joins no channel but its DM, assistant_channel_agents_guard) is.
+    const channel = await createChannel(s.server.id, `aoo-tasks-${randomUUID().slice(0, 8)}`);
+    await addHuman(channel.id, s.owner.id);
+    const { tasks: [task] } = await taskService.createTasks(channel.id, "user", s.owner.id, [{ title: "the assistant's" }]);
+    await taskService.claimTask(task.id, "agent", s.agentId);
+
+    const previousIo = app.app.get("io");
+    const events: Array<{ rooms: string[]; event: string; payload: unknown }> = [];
+    const audience = (rooms: string[]): { to(room: string): unknown; emit(event: string, payload: unknown): void } => ({
+      to: (room: string) => audience([...rooms, room]),
+      emit: (event: string, payload: unknown) => { events.push({ rooms, event, payload }); },
+    });
+    app.app.set("io", { to: (room: string) => audience([room]) });
+    try {
+      const res = await fetch(`${app.baseUrl}/api/servers/${s.server.id}/members/${s.owner.id}`, {
+        method: "DELETE",
+        headers: headers(await tokenForHuman(s.serverOwner.email), s.server.id),
+      });
+      assert.equal(res.status, 200, await res.text());
+      // Sent after the response (not awaited by the route).
+      await vi.waitFor(() => assert.ok(events.some((e) => e.event === "task:updated")));
+      const updates = events.filter((e) => e.event === "task:updated");
+      assert.equal(updates.length, 1);
+      assert.deepEqual(updates[0].rooms, [`channel:${channel.id}`]);
+      const sent = (updates[0].payload as { task: { id: string; claimedById: string | null; claimedByType: string | null } }).task;
+      assert.equal(sent.id, task.id);
+      assert.equal(sent.claimedById, null);
+      assert.equal(sent.claimedByType, null);
+    } finally {
+      app.app.set("io", previousIo);
     }
   });
 });

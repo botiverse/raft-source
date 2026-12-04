@@ -17,7 +17,9 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  helperText,
 } from "@botiverse/raft-ui";
+import type { DialogContentProps, HelperText } from "@botiverse/raft-ui";
 import { ARTIFACT_WEB_ERROR_CODES } from "@botiverse/raft-shared";
 import type { ArtifactViewerData, ArtifactWebHomeChange } from "@botiverse/raft-shared";
 
@@ -261,7 +263,7 @@ function NarrowingNotice({ narrowing, moving, onRetry }: {
     return (
       <Banner status="warning" size="sm" role="none" data-testid="artifact-narrow-refused">
         <TriangleAlert />
-        <BannerDescription>{narrowing.message}</BannerDescription>
+        <BannerDescription>{helperText(narrowing.message, { why: "recovery", about: "artifact home" })}</BannerDescription>
         {narrowing.retry ? (
           <BannerAction>
             <Button type="button" variant="outline" size="md" onClick={onRetry} disabled={moving} data-testid="artifact-narrow-retry">
@@ -280,20 +282,20 @@ function NarrowingNotice({ narrowing, moving, onRetry }: {
       {changed ? (
         <Banner status="warning" size="sm" role="none" data-testid="artifact-narrow-changed">
           <TriangleAlert />
-          <BannerDescription>{formatMessage({ id: "artifacts.narrow.changed" })}</BannerDescription>
+          <BannerDescription>{helperText(formatMessage({ id: "artifacts.narrow.changed" }), { why: "recovery", about: "artifact home" })}</BannerDescription>
         </Banner>
       ) : null}
       {loss || leaves ? (
         <Banner status="warning" size="sm" role="none" data-testid="artifact-narrow-preview">
           <TriangleAlert />
           {loss ? <BannerTitle data-testid="artifact-narrow-loss">{loss}</BannerTitle> : null}
-          {leaves ? <BannerDescription data-testid="artifact-narrow-leaves-public">{leaves}</BannerDescription> : null}
+          {leaves ? <BannerDescription data-testid="artifact-narrow-leaves-public">{helperText(leaves, { why: "audience", about: "link sharing" })}</BannerDescription> : null}
         </Banner>
       ) : null}
       {error ? (
         <Banner status="warning" size="sm" role="none" data-testid="artifact-narrow-error">
           <TriangleAlert />
-          <BannerDescription>{error}</BannerDescription>
+          <BannerDescription>{helperText(error, { why: "recovery", about: "artifact home" })}</BannerDescription>
         </Banner>
       ) : null}
     </>
@@ -307,10 +309,9 @@ interface NarrowDialogProps extends NarrowingCallbacks {
 }
 
 /**
- * Moving the Artifact to a smaller home (`capabilities.narrowHome`), the
- * chip's and the ⋯ menu's: `to` says which confirmation is open (null:
- * none). One root stays mounted so closing returns focus (`finalFocus`: the
- * chip).
+ * Moving the Artifact to a smaller home (`capabilities.narrowHome`) or confirming public link sharing from Share:
+ * `to` says which confirmation is open (null: none). One root stays mounted so closing returns focus (`finalFocus`:
+ * the open Share panel's `Who can open` Select, else the header trigger).
  */
 export function ArtifactNarrowHomeDialogs({ to, finalFocus, onClose, onUnpublish, onWidenPublic, embed = false, ...props }: NarrowDialogProps & {
   /**
@@ -318,13 +319,13 @@ export function ArtifactNarrowHomeDialogs({ to, finalFocus, onClose, onUnpublish
    * turned off without a preview (`unpublish`, no `narrowHome`), or link sharing turned on (`public`).
    */
   to: ArtifactHomeConfirmation | null;
-  finalFocus: RefObject<HTMLElement | null>;
+  finalFocus: DialogContentProps["finalFocus"];
   onClose: () => void;
   /** Link sharing off through its own route; settles once answered (a refusal says why itself). */
   onUnpublish: () => Promise<void>;
   /** Widen to anyone with the link; settles once answered (a refusal says why itself). */
   onWidenPublic: () => Promise<void>;
-  /** The `public` confirmation is ⋯'s Copy embed code's (#proj-workspace:#260): its body adds what anyone with the link gets and that the code is copied. */
+  /** The `public` confirmation is Share's Copy embed code's (#proj-workspace:#260): its body adds what anyone with the link gets and that the code is copied. */
   embed?: boolean;
 }) {
   const movingRef = useRef(false);
@@ -364,7 +365,7 @@ const HOME_CONFIRM_DIALOG: Record<ArtifactHomeConfirmation, ArtifactConfirmDialo
 };
 
 interface ActConfirmationProps {
-  finalFocus: RefObject<HTMLElement | null>;
+  finalFocus: DialogContentProps["finalFocus"];
   movingRef: MovingRef;
   onConfirm: () => Promise<void>;
   onClose: () => void;
@@ -388,7 +389,7 @@ function UnpublishConfirmation(props: ActConfirmationProps) {
       testId="artifact-unpublish-dialog"
       title={formatMessage({ id: "artifacts.narrow.serverTitle" })}
       body={null}
-      notice={formatMessage({ id: "artifacts.narrow.leavesPublic" }, server)}
+      notice={helperText(formatMessage({ id: "artifacts.narrow.leavesPublic" }, server), { why: "audience", about: "link sharing" })}
       confirmLabel={formatMessage({ id: "artifacts.narrow.serverConfirm" })}
       variant="warning"
     />
@@ -409,7 +410,7 @@ function WidenPublicConfirmation({ embed, ...props }: ActConfirmationProps & { e
       {...props}
       testId="artifact-widen-public-dialog"
       title={formatMessage({ id: "artifacts.widen.publicTitle" })}
-      body={formatMessage({ id: embed ? "artifacts.embed.publicBody" : "artifacts.share.widenPublicBody" })}
+      body={helperText(formatMessage({ id: embed ? "artifacts.embed.publicBody" : "artifacts.share.widenPublicBody" }), { why: "audience", about: "link sharing" })}
       notice={null}
       confirmLabel={formatMessage({ id: "artifacts.widen.publicConfirm" })}
       variant="accent"
@@ -421,10 +422,10 @@ function WidenPublicConfirmation({ embed, ...props }: ActConfirmationProps & { e
 function ActConfirmation({ finalFocus, movingRef, onConfirm, onClose, onConfirmStart, testId, title, body, notice, confirmLabel, variant }: ActConfirmationProps & {
   testId: string;
   title: string;
-  /** What it does beyond the title; null: nothing. */
-  body: string | null;
+  /** What it does beyond the title (who will see it); null: nothing. */
+  body: HelperText | null;
   /** What changes for others, in the orange banner; null: none. */
-  notice: string | null;
+  notice: HelperText | null;
   confirmLabel: string;
   variant: "warning" | "accent";
 }) {
@@ -471,7 +472,7 @@ function ActConfirmation({ finalFocus, movingRef, onConfirm, onClose, onConfirmS
 }
 
 interface NarrowContentProps extends NarrowDialogProps {
-  finalFocus: RefObject<HTMLElement | null>;
+  finalFocus: DialogContentProps["finalFocus"];
   movingRef: MovingRef;
   /** The person pressed the confirm (analytics). */
   onConfirmStart: () => void;

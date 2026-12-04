@@ -234,7 +234,7 @@ export default function ConnectedProfilePanel({
           setCachedAgentProfile(currentServerId, fallback);
           setAgentFallbackResult({ key: agentFallbackKey, value: fallback, complete: true });
           if (typeof fallback.activity === "string") {
-            updateAgentActivity(fallback.id, fallback.activity, fallback.activityDetail || "", undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, fallback.activityErrorCode);
+            updateAgentActivity(fallback.id, fallback.activity, { activityDetail: fallback.activityDetail || "", errorCode: fallback.activityErrorCode });
           }
         }
       })

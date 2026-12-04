@@ -13,11 +13,13 @@ import { addMember, removeMember } from "../services/serverService";
 import { createOAuthClient } from "../services/oauthService";
 import { __resetLinkCardReadBudgetForTests } from "../services/linkCardReadService";
 import {
-  __resetLinkCardChangedLimitsForTests, admitLinkCardChangedObjects, grantLinkCardChangedNudges, LINK_CARD_CHANGED_DROPPED_EVENT, LINK_CARD_CHANGED_MAX_BODY_BYTES,
+  __drainLinkCardChangedQueueForTests, __queuedLinkCardChangedCountForTests, __resetLinkCardChangedLimitsForTests, __resetLinkCardChangedNudgeBudgetForTests,
+  admitLinkCardChangedObjects, grantLinkCardChangedNudges, LINK_CARD_CHANGED_DROPPED_EVENT, LINK_CARD_CHANGED_MAX_BODY_BYTES, LINK_CARD_CHANGED_SENT_EVENT,
   LINK_CARD_CHANGED_NUDGES_PER_MINUTE, LINK_CARD_CHANGED_OBJECTS_PER_MINUTE, linkCardReadersStillMembers, sendLinkCardChangedNudges,
 } from "../services/linkCardChangedHints";
 import { __setLinkCardReaderStoreForTests, __settleLinkCardReadersForTests, memoryLinkCardReaderStore, type LinkCardReaderStore } from "../services/linkCardReaders";
 import { tokenForHuman } from "../test/integration/credentials";
+import { setDefaultTraceTracer } from "../tracing/semanticTrace";
 import { appAuth, cardFixture, recordEmits, stubApp, type CardFixture, type RecordedEmit } from "../test/linkCardActionFixture";
 
 // Link cards that update themselves (docs/development/app-link-previews.md,
@@ -41,6 +43,7 @@ afterEach(async () => {
   __setLinkCardReaderStoreForTests(null);
   __resetLinkCardReadBudgetForTests();
   __resetLinkCardChangedLimitsForTests();
+  setDefaultTraceTracer(null);
   vi.restoreAllMocks();
   for (const [name, value] of [["RAFT_OIDC_SIGNING_PRIVATE_KEY", originalKey], ["RAFT_OFFICIAL_PUBLISHER_SERVER_ID", originalOfficialServer]] as const) {
     if (value === undefined) delete process.env[name]; else process.env[name] = value;
@@ -322,9 +325,10 @@ test("the flag: off at the read records no one; off at the send (or the App susp
   assert.deepEqual(nudges(emits), [nudged("pr:3"), nudged("pr:4")]);
 });
 
-test("20,000 nudges per App per minute: the ones past it are dropped and counted", async ({ app, db, seed }) => {
+test("20,000 nudges per App per minute: excess readers are queued (not dropped) and delivered once the budget refreshes", async ({ app, db, seed }) => {
   const sink = new MemoryTraceSink();
   app.app.set("serverTracer", new BasicTracer({ sink }));
+  setDefaultTraceTracer(new BasicTracer({ sink }));
   const fx = await cardFixture(db, seed);
   await enableFlag(db, fx.server.id);
   answerWith(REF);
@@ -334,13 +338,29 @@ test("20,000 nudges per App per minute: the ones past it are dropped and counted
   assert.equal(await grantLinkCardChangedNudges(fx.client.id, LINK_CARD_CHANGED_NUDGES_PER_MINUTE - 1), LINK_CARD_CHANGED_NUDGES_PER_MINUTE - 1);
   const emits = recordEmits(app.io);
   assert.equal((await changed(app.baseUrl, appAuth(fx), { objects: [REF] })).status, 202);
-  assert.equal(nudges(emits).length, 1, "one nudge left in the minute");
-  const dropped = sink.getAllLogEvents().filter((event) => event.name === LINK_CARD_CHANGED_DROPPED_EVENT).map(({ attrs }) => [attrs?.app_key, attrs?.count]);
-  assert.deepEqual(dropped, [[fx.client.clientId, 1]]);
-  assert.equal(await grantLinkCardChangedNudges(fx.client.id, 5), 0, "the rest of the minute sends nothing");
+  assert.equal(nudges(emits).length, 1, "one nudge left in the minute goes at once");
+  assert.equal(__queuedLinkCardChangedCountForTests(fx.client.id), 1, "the remaining reader is queued for the next window");
+  const dropped = sink.getAllLogEvents().filter((event) => event.name === LINK_CARD_CHANGED_DROPPED_EVENT);
+  assert.deepEqual(dropped, [], "shaping queues instead of dropping");
+  assert.equal(await grantLinkCardChangedNudges(fx.client.id, 5), 0, "the rest of the minute grants nothing");
+
+  // Once the next minute's budget refreshes, the queued reader receives its nudge.
+  __resetLinkCardChangedNudgeBudgetForTests();
+  await __drainLinkCardChangedQueueForTests(fx.client.id);
+  assert.equal(__queuedLinkCardChangedCountForTests(fx.client.id), 0);
+  assert.deepEqual(
+    nudges(emits),
+    [
+      [room(fx.owner.id, fx.server.id), { app: fx.client.id, object_key_sha256: keyOf(fx.client.id, REF) }],
+      [room(second.id, fx.server.id), { app: fx.client.id, object_key_sha256: keyOf(fx.client.id, REF) }],
+    ],
+    "both readers eventually received the nudge",
+  );
 });
 
-test("the cap bounds the membership lookup too: with N nudges left only the first N readers are looked up, the rest dropped; a removed one among them still gets nothing", async ({ app, db, seed }) => {
+test("the cap bounds immediate membership lookup, queues the rest, and rechecks membership on budget refresh", async ({ app, db, seed }) => {
+  const sink = new MemoryTraceSink();
+  setDefaultTraceTracer(new BasicTracer({ sink }));
   const fx = await cardFixture(db, seed);
   await enableFlag(db, fx.server.id);
   answerWith(REF);
@@ -352,7 +372,6 @@ test("the cap bounds the membership lookup too: with N nudges left only the firs
   await __settleLinkCardReadersForTests();
   await removeMember(fx.server.id, leaving.id);
   assert.equal(await grantLinkCardChangedNudges(fx.client.id, LINK_CARD_CHANGED_NUDGES_PER_MINUTE - 3), LINK_CARD_CHANGED_NUDGES_PER_MINUTE - 3);
-  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
   const lookedUp: string[] = [];
   const sent: [string, unknown][] = [];
   const key = keyOf(fx.client.id, REF) as Parameters<typeof sendLinkCardChangedNudges>[1][number];
@@ -360,8 +379,103 @@ test("the cap bounds the membership lookup too: with N nudges left only the firs
     { id: fx.client.id, key: fx.client.clientId, hints: (reader, event) => { sent.push([reader.viewerId, event]); } }, [key], false,
     async (readers) => { lookedUp.push(...readers.map((reader) => reader.viewerId)); return linkCardReadersStillMembers(readers); },
   );
-  assert.deepEqual(lookedUp, [fx.owner.id, leaving.id, second.id], "only the three the budget allows reach the membership query");
+  assert.deepEqual(lookedUp, [fx.owner.id, leaving.id, second.id], "only the three the budget allows reach the membership query immediately");
   assert.deepEqual(sent, [fx.owner.id, second.id].map((id) => [id, { app: fx.client.id, object_key_sha256: key }]), "the removed member spent a unit and got nothing");
-  assert.match(JSON.stringify(warn.mock.calls), /"dropped":1/);
-  assert.deepEqual([...await linkCardReadersStillMembers([{ viewerId: cut.id, serverId: fx.server.id }])], [`${cut.id}:${fx.server.id}`], "the control: the cut one is a member, dropped only by the cap");
+  assert.equal(__queuedLinkCardChangedCountForTests(fx.client.id), 1, "the cut reader is queued, not dropped");
+  assert.deepEqual(sink.getAllLogEvents().filter((event) => event.name === LINK_CARD_CHANGED_DROPPED_EVENT), []);
+
+  // Budget refreshes -> queued reader is now looked up and delivered.
+  __resetLinkCardChangedNudgeBudgetForTests();
+  await __drainLinkCardChangedQueueForTests(fx.client.id);
+  assert.deepEqual(lookedUp, [fx.owner.id, leaving.id, second.id, cut.id], "the queued reader is checked on drain");
+  assert.deepEqual(sent, [fx.owner.id, second.id, cut.id].map((id) => [id, { app: fx.client.id, object_key_sha256: key }]));
+  assert.deepEqual(sentEvents(sink), [
+    { app_id: fx.client.id, app_key: fx.client.clientId, objects: 1, trailing: false, ineligible: false, readers: 4, over_cap: 1, not_member: 1, flag_off: 0, sent: 2 },
+    { app_id: fx.client.id, app_key: fx.client.clientId, objects: 1, trailing: true, ineligible: false, readers: 1, over_cap: 0, not_member: 0, flag_off: 0, sent: 1 },
+  ]);
+});
+
+test("queued drain rechecks membership, flag and App eligibility live before emitting", async ({ app, db, seed }) => {
+  const sink = new MemoryTraceSink();
+  setDefaultTraceTracer(new BasicTracer({ sink }));
+  const fx = await cardFixture(db, seed);
+  await enableFlag(db, fx.server.id);
+  answerWith(REF);
+  const leavingLater = await member(db, seed, fx);
+  const staying = await member(db, seed, fx);
+  for (const viewer of [ownerOf(fx), leavingLater, staying]) await read(app.baseUrl, fx, viewer);
+  await __settleLinkCardReadersForTests();
+  assert.equal(await grantLinkCardChangedNudges(fx.client.id, LINK_CARD_CHANGED_NUDGES_PER_MINUTE - 1), LINK_CARD_CHANGED_NUDGES_PER_MINUTE - 1);
+  const sent: string[] = [];
+  const key = keyOf(fx.client.id, REF) as Parameters<typeof sendLinkCardChangedNudges>[1][number];
+  await sendLinkCardChangedNudges({ id: fx.client.id, key: fx.client.clientId, hints: (reader) => { sent.push(reader.viewerId); } }, [key], false);
+  assert.deepEqual(sent, [fx.owner.id]);
+  assert.equal(__queuedLinkCardChangedCountForTests(fx.client.id), 2);
+
+  // leavingLater leaves the server before budget refreshes.
+  await removeMember(fx.server.id, leavingLater.id);
+  __resetLinkCardChangedNudgeBudgetForTests();
+  await __drainLinkCardChangedQueueForTests(fx.client.id);
+  assert.deepEqual(sent, [fx.owner.id, staying.id], "removed member skipped on drain, staying member nudged");
+  assert.equal(__queuedLinkCardChangedCountForTests(fx.client.id), 0);
+
+  // Queue again, then disable the Server flag before budget refreshes -> drain skips all with flag_off.
+  assert.equal(await grantLinkCardChangedNudges(fx.client.id, LINK_CARD_CHANGED_NUDGES_PER_MINUTE), LINK_CARD_CHANGED_NUDGES_PER_MINUTE - 2);
+  await sendLinkCardChangedNudges({ id: fx.client.id, key: fx.client.clientId, hints: (reader) => { sent.push(reader.viewerId); } }, [key], false);
+  assert.equal(__queuedLinkCardChangedCountForTests(fx.client.id), 3);
+  await disableFlag(db);
+  __resetLinkCardChangedNudgeBudgetForTests();
+  await __drainLinkCardChangedQueueForTests(fx.client.id);
+  assert.deepEqual(sent, [fx.owner.id, staying.id], "flag off at drain time emits nothing");
+  assert.equal(__queuedLinkCardChangedCountForTests(fx.client.id), 0);
+  assert.equal(sentEvents(sink).at(-1)?.flag_off, 2, "remaining active members counted as flag_off");
+  assert.equal(sentEvents(sink).at(-1)?.sent, 0);
+
+  // Re-enable flag, queue again, then suspend the App before budget refreshes -> queue is cleared with no emits.
+  await enableFlag(db, fx.server.id);
+  assert.equal(await grantLinkCardChangedNudges(fx.client.id, LINK_CARD_CHANGED_NUDGES_PER_MINUTE), LINK_CARD_CHANGED_NUDGES_PER_MINUTE - 3);
+  await sendLinkCardChangedNudges({ id: fx.client.id, key: fx.client.clientId, hints: (reader) => { sent.push(reader.viewerId); } }, [key], false);
+  assert.equal(__queuedLinkCardChangedCountForTests(fx.client.id), 3);
+  await db.update(oauthAppLinkPreviews).set({ suspendedAt: new Date(), suspendedReason: "proof_mismatch" }).where(eq(oauthAppLinkPreviews.clientId, fx.client.id));
+  __resetLinkCardChangedNudgeBudgetForTests();
+  await __drainLinkCardChangedQueueForTests(fx.client.id);
+  assert.deepEqual(sent, [fx.owner.id, staying.id], "suspended App drains nothing");
+  assert.equal(__queuedLinkCardChangedCountForTests(fx.client.id), 0);
+  assert.equal(sentEvents(sink).at(-1)?.ineligible, true);
+});
+
+const sentEvents = (sink: MemoryTraceSink) => sink.getAllLogEvents().filter((event) => event.name === LINK_CARD_CHANGED_SENT_EVENT).map(({ attrs }) => attrs);
+
+test("each send is counted in one event, counts only: nobody reading, the flag off at the send, an App no longer eligible at the end of the window", async ({ app, db, seed }) => {
+  // A send outside a request (the end-of-window one, or this direct call) records with the process's tracer.
+  const sink = new MemoryTraceSink();
+  setDefaultTraceTracer(new BasicTracer({ sink }));
+  const fx = await cardFixture(db, seed);
+  await enableFlag(db, fx.server.id);
+  answerWith(REF);
+  const sent: string[] = [];
+  const stamp = { id: fx.client.id, key: fx.client.clientId, hints: (reader: { viewerId: string }) => { sent.push(reader.viewerId); } };
+  const key = keyOf(fx.client.id, REF) as Parameters<typeof sendLinkCardChangedNudges>[1][number];
+  const unread = keyOf(fx.client.id, "pr:unread") as typeof key;
+  const counts = (extra: Record<string, unknown>) => ({ app_id: fx.client.id, app_key: fx.client.clientId, objects: 1, trailing: false, ineligible: false, readers: 0, over_cap: 0, not_member: 0, flag_off: 0, sent: 0, ...extra });
+
+  await sendLinkCardChangedNudges(stamp, [unread], false);
+  await read(app.baseUrl, fx, ownerOf(fx));
+  await __settleLinkCardReadersForTests();
+  await disableFlag(db);
+  await sendLinkCardChangedNudges(stamp, [key], false);
+  await enableFlag(db, fx.server.id);
+  await sendLinkCardChangedNudges(stamp, [key, unread], true);
+  await db.update(oauthAppLinkPreviews).set({ suspendedAt: new Date(), suspendedReason: "proof_mismatch" }).where(eq(oauthAppLinkPreviews.clientId, fx.client.id));
+  await sendLinkCardChangedNudges(stamp, [key], true);
+
+  assert.deepEqual(sent, [fx.owner.id], "only the send with the flag on and the App eligible reached the reader");
+  assert.deepEqual(sentEvents(sink), [
+    counts({}),
+    counts({ readers: 1, flag_off: 1 }),
+    counts({ objects: 2, trailing: true, readers: 1, sent: 1 }),
+    counts({ trailing: true, ineligible: true }),
+  ]);
+  const text = JSON.stringify(sentEvents(sink));
+  for (const secret of [key, unread, REF, fx.owner.id]) assert.ok(!text.includes(secret), "no object, ref or viewer in the event");
 });

@@ -118,7 +118,7 @@ test("formatIntegrationLogin explains human approval requirement", () => {
   assert.match(output, /Human approval required: Marketplace Demo/);
   assert.match(output, /approval card: card-1/);
   assert.match(output, /target: #proj-auth:bdc26350/);
-  assert.match(output, /next: ask a server owner\/admin to approve the card/);
+  assert.match(output, /^next: ask a server owner\/admin to approve the card; when they do, a reply in the card's thread @mentions you; then rerun this command$/m);
   assert.doesNotMatch(output, /complete: this agent login is configured/);
 });
 

@@ -460,7 +460,7 @@ test("DaemonConnection traces agent:activity sent spans with emit-side join keys
 test("DaemonConnection logs Slock-Reason for rejected WebSocket handshakes", async () => {
   const logs: string[] = [];
   const traceEvents: Array<{ name: string; attrs?: Record<string, unknown>; status?: TraceStatus }> = [];
-  const rejections: Array<{ statusCode: number; reason: string | null }> = [];
+  const rejections: Array<{ statusCode: number; reason: string | null; code?: string | null }> = [];
   const unsubscribe = subscribeDaemonLogs((event) => logs.push(event.message));
 
   class RejectingWebSocket extends EventEmitter {
@@ -512,7 +512,7 @@ test("DaemonConnection logs Slock-Reason for rejected WebSocket handshakes", asy
     "expected local log to include the closed-set Slock-Reason",
   );
   assert.equal(logs.some((message) => message.includes("sk_machine_secret_should_not_log")), false);
-  assert.deepEqual(rejections, [{ statusCode: 401, reason: "computer_revoked" }]);
+  assert.deepEqual(rejections, [{ statusCode: 401, reason: "computer_revoked", code: null }]);
   assert.deepEqual(
     traceEvents.find((event) => event.name === "daemon.connection.handshake_rejected"),
     {
@@ -521,6 +521,84 @@ test("DaemonConnection logs Slock-Reason for rejected WebSocket handshakes", asy
         status_code: 401,
         slock_reason_present: true,
         slock_reason: "computer_revoked",
+        slock_refusal_code: null,
+        cf_pop: null,
+      },
+      status: "error",
+    },
+  );
+  assert.ok(
+    traceEvents.some((event) => event.name === "daemon.connection.reconnect_scheduled"),
+    "non-migrated handshake rejections keep the existing reconnect behavior",
+  );
+  assert.equal(traceEvents.some((event) => event.name === "daemon.connection.reconnect_stopped"), false);
+});
+
+test("DaemonConnection passes Slock-Refusal-Code beside Slock-Reason (a deleted server), and logs and traces it", async () => {
+  const logs: string[] = [];
+  const traceEvents: Array<{ name: string; attrs?: Record<string, unknown>; status?: TraceStatus }> = [];
+  const rejections: Array<{ statusCode: number; reason: string | null; code?: string | null }> = [];
+  const unsubscribe = subscribeDaemonLogs((event) => logs.push(event.message));
+
+  class RejectingWebSocket extends EventEmitter {
+    readyState: number = WebSocket.CONNECTING;
+    send() {}
+    close() {
+      this.terminate();
+    }
+    terminate() {
+      if (this.readyState === WebSocket.CLOSED) return;
+      this.readyState = WebSocket.CLOSED;
+      this.emit("close", 1006, Buffer.from(""));
+    }
+  }
+
+  try {
+    const conn = new DaemonConnection({
+    reconnectDelayFor: (backoffMs: number) => backoffMs,
+      serverUrl: "http://localhost:9999",
+      apiKey: "sk_machine_secret_should_not_log",
+      onMessage: () => {},
+      onConnect: () => {},
+      onDisconnect: () => {},
+      onHandshakeRejected: (event) => rejections.push(event),
+      onTraceEvent: (name, attrs, status) => traceEvents.push({ name, attrs, status }),
+      minReconnectDelayMs: 60_000,
+      wsFactory: () => {
+        const ws = new RejectingWebSocket();
+        setImmediate(() => {
+          ws.emit("unexpected-response", {}, {
+            statusCode: 401,
+            headers: { "slock-reason": "server_not_found", "slock-refusal-code": "server_deleted" },
+            resume() {},
+          });
+        });
+        return ws as unknown as WebSocket;
+      },
+    });
+
+    conn.connect();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    conn.disconnect();
+  } finally {
+    unsubscribe();
+  }
+
+  assert.ok(
+    logs.some((message) => message.includes("WebSocket handshake rejected (status=401, slock_reason=server_not_found, slock_refusal_code=server_deleted)")),
+    "expected local log to include the closed-set Slock-Reason",
+  );
+  assert.equal(logs.some((message) => message.includes("sk_machine_secret_should_not_log")), false);
+  assert.deepEqual(rejections, [{ statusCode: 401, reason: "server_not_found", code: "server_deleted" }]);
+  assert.deepEqual(
+    traceEvents.find((event) => event.name === "daemon.connection.handshake_rejected"),
+    {
+      name: "daemon.connection.handshake_rejected",
+      attrs: {
+        status_code: 401,
+        slock_reason_present: true,
+        slock_reason: "server_not_found",
+        slock_refusal_code: "server_deleted",
         cf_pop: null,
       },
       status: "error",

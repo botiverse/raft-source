@@ -89,17 +89,24 @@ export const referenceActivityReadSource: ActivityReadSource = {
     return totalsByServer;
   },
 
-  async followedThreadStats({ userId, threads, traceQuery }) {
-    const { getFollowedThreadStatsFromPostgres } = await import("../services/channelService");
-    return getFollowedThreadStatsFromPostgres(userId, threads, undefined, traceQuery, "none");
+  async followedThreadStats({ serverId, userId, threads, traceQuery }) {
+    const [{ getFollowedThreadStatsFromPostgres }, { peopleActivityRowsEnabled }] = await Promise.all([
+      import("../services/channelService"),
+      import("../services/peopleActivityRows"),
+    ]);
+    // The variant the server is to pick per people_activity_rows_v0 (#321):
+    // RisingWave's `_quiet` (flag off) or `_full` (Ray's pass after RW081), as
+    // the canonical Postgres read above picks its rule.
+    return getFollowedThreadStatsFromPostgres(userId, threads, undefined, traceQuery, "none", await peopleActivityRowsEnabled(serverId));
   },
 
   async followedThreadRows({ serverId, userId, traceQuery }) {
-    const [{ getDb }, { sql }, { getFollowedThreadStatsFromPostgres }, { untracedDbQuery }] = await Promise.all([
+    const [{ getDb }, { sql }, { getFollowedThreadStatsFromPostgres }, { untracedDbQuery }, { peopleActivityRowsEnabled }] = await Promise.all([
       import("../db/index"),
       import("drizzle-orm"),
       import("../services/channelService"),
       import("../tracing/dbQueryTrace"),
+      import("../services/peopleActivityRows"),
     ]);
     const readRows = async (): Promise<FollowedThreadRwRow[]> => {
       // rw_followed_threads_v5 (074) in Postgres: v3's followed_threads CTE (every
@@ -171,6 +178,7 @@ export const referenceActivityReadSource: ActivityReadSource = {
         undefined,
         untracedDbQuery,
         "none",
+        await peopleActivityRowsEnabled(serverId),
       );
       const statsByThread = new Map(statsRows.map((row) => [row.threadChannelId, row]));
       return threadRows.map((row): FollowedThreadRwRow => {

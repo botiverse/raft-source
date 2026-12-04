@@ -1,4 +1,5 @@
 import { parseArtifactId } from "@botiverse/raft-shared";
+import { localStorageOrNull, pruneTimedEntries, removeLocalStorageKeysMatching } from "../../store/appLocalDrafts";
 
 /**
  * The Artifacts a person recently opened beside each conversation (#proj-workspace:#291): the side card's title
@@ -54,14 +55,6 @@ export function isRecentTitleTrigger(items: readonly RecentArtifact[]): boolean 
   return items.length >= 2;
 }
 
-function storage(): Storage | null {
-  try {
-    return typeof localStorage === "undefined" ? null : localStorage;
-  } catch {
-    return null;
-  }
-}
-
 export function recentArtifactsStorageKey(userId: string | null | undefined, serverId: string | null | undefined, conversationId: string | null | undefined): string | null {
   if (!userId || !serverId || !conversationId || !ID.test(userId) || !ID.test(serverId) || !ID.test(conversationId)) return null;
   return `${ARTIFACT_RECENT_STORAGE_PREFIX}${userId}:${serverId}`;
@@ -111,7 +104,7 @@ function readStored(raw: string | null): Stored {
 
 /** The stored text under `key` (the hook's snapshot: equal text, the same list); null for none or no storage. */
 export function readRecentArtifactsRaw(key: string | null): string | null {
-  const store = storage();
+  const store = localStorageOrNull();
   if (!key || !store) return null;
   try {
     return store.getItem(key);
@@ -151,7 +144,7 @@ function sameItems(a: readonly RecentArtifact[], b: readonly RecentArtifact[]): 
  */
 export function rememberRecentArtifact(userId: string | null | undefined, serverId: string | null | undefined, conversationId: string, entry: RecentArtifact, now: number = Date.now()): void {
   const key = recentArtifactsStorageKey(userId, serverId, conversationId);
-  const store = storage();
+  const store = localStorageOrNull();
   const item = recentOf(entry);
   if (!key || !store || !item) return;
   try {
@@ -160,9 +153,7 @@ export function rememberRecentArtifact(userId: string | null | undefined, server
     const items = normalizeItems([item, ...before.filter((other) => other.id !== item.id)]);
     if (sameItems(before, items)) return;
     stored.conversations[conversationId] = { at: now, items };
-    const conversations = Object.entries(stored.conversations).length <= ARTIFACT_RECENT_MAX_CONVERSATIONS
-      ? stored.conversations
-      : Object.fromEntries(Object.entries(stored.conversations).sort(([, a], [, b]) => b.at - a.at).slice(0, ARTIFACT_RECENT_MAX_CONVERSATIONS));
+    const conversations = pruneTimedEntries(stored.conversations, ARTIFACT_RECENT_MAX_CONVERSATIONS);
     store.setItem(key, JSON.stringify({ v: VERSION, conversations } satisfies Stored));
   } catch {
     // Storage full or blocked: nothing is remembered; the title stays plain.
@@ -173,18 +164,8 @@ export function rememberRecentArtifact(userId: string | null | undefined, server
 
 /** Sign-out: everything remembered for this person on this device, on every server. */
 export function forgetRecentArtifacts(userId: string | null | undefined): void {
-  const store = storage();
-  if (!userId || !store) return;
-  try {
-    const prefix = `${ARTIFACT_RECENT_STORAGE_PREFIX}${userId}:`;
-    const keys: string[] = [];
-    for (let index = 0; index < store.length; index += 1) {
-      const key = store.key(index);
-      if (key?.startsWith(prefix)) keys.push(key);
-    }
-    for (const key of keys) store.removeItem(key);
-  } catch {
-    // Storage unavailable: nothing to remove.
-  }
+  if (!userId) return;
+  const prefix = `${ARTIFACT_RECENT_STORAGE_PREFIX}${userId}:`;
+  removeLocalStorageKeysMatching((key) => key.startsWith(prefix));
   for (const listener of [...listeners]) listener();
 }

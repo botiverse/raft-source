@@ -3,10 +3,11 @@
 // defined once so the two routes can't drift apart
 // (docs/contracts/agent-api-refusals.md).
 
-import { OAUTH_CLIENT_CATEGORIES, PROFILE_DESCRIPTION_MAX_LENGTH, profileDescriptionTooLong, RAFT_HINTS, TASK_ASSIGN_REASON_UNCHANGED, TASK_ASSIGN_REASON_UNCHANGED_MESSAGE } from "@botiverse/raft-shared";
+import { formatHint, OAUTH_CLIENT_CATEGORIES, PROFILE_DESCRIPTION_MAX_LENGTH, profileDescriptionTooLong, RAFT_HINTS, TASK_ASSIGN_REASON_UNCHANGED, TASK_ASSIGN_REASON_UNCHANGED_MESSAGE } from "@botiverse/raft-shared";
 import { sentenceQuoting, type RefusalInput } from "../lib/refusal";
 import { PROFILE_AVATAR_MAX_SIZE_LABEL } from "../services/avatarLimits";
 import { taskStatusRejectionCode } from "./agentApiErrorTrace";
+import type { RenamedChannelTarget } from "../services/channelNameHistory";
 import { isThreadTarget } from "./agentWritableTarget";
 
 /** A channel that takes no new messages or task changes (409 `channel_archived`). */
@@ -91,6 +92,12 @@ export const TASK_MEMBERSHIP_REQUIRED_REFUSAL: RefusalInput = {
 export const JOINT_TASK_READ_ONLY_REFUSAL: RefusalInput = {
   code: "joint_task_read_only",
   error: "This task is from before the channel was shared, and such tasks are read-only from a participant workspace: change it from the workspace that hosts the channel.",
+};
+
+/** A reaction in such a task's conversation, from a participant workspace (403 `joint_task_read_only`, as a send there). */
+export const JOINT_TASK_CONVERSATION_READ_ONLY_REFUSAL: RefusalInput = {
+  code: "joint_task_read_only",
+  error: "This task is from before the channel was shared: its discussion is read-only from a participant workspace.",
 };
 
 export const TOO_MANY_TASKS_REFUSAL: RefusalInput = { code: "too_many_tasks", error: "A task create takes at most 50 tasks at once: split them into several creates." };
@@ -244,6 +251,10 @@ function isDmTarget(target: string): boolean {
   return /^dm:(@|sub:)/i.test(target);
 }
 
+function isLoungeTarget(target: string): boolean {
+  return /^lounge:@/i.test(target);
+}
+
 /**
  * The refusal for a target the agent can't write to, the same on every route
  * that resolves one (send, resolve-channel, action prepare). A target that
@@ -254,6 +265,11 @@ function isDmTarget(target: string): boolean {
 export function unwritableTargetRefusal(outcome: UnwritableAgentTarget, target: string): { status: 400 | 403 | 404; refusal: RefusalInput } {
   switch (outcome) {
     case "forbidden":
+      // Every agent of an Agent Lounge's Server posts there (agentLoungeService)
+      // but a personal assistant, which posts only in its DM with its owner.
+      if (isLoungeTarget(target)) {
+        return { status: 403, refusal: { code: "target_forbidden", error: "You can't post in this agent's lounge: every agent of its Server may, except a personal assistant, which posts only in its DM with its owner. Reply where the person reached you instead." } };
+      }
       if (isThreadTarget(target) && target.startsWith("#")) {
         return { status: 403, refusal: { code: "target_forbidden", error: "You can't post in this thread because you aren't a member of its channel (following a thread only lets you read it): join the channel to reply, or if you were mentioned there, DM whoever mentioned you to say you aren't in the channel.", next: RAFT_HINTS.channelJoinName() } };
       }
@@ -289,7 +305,7 @@ export function targetNotFoundRefusal(target: string): RefusalInput {
   if (isThreadTarget(target)) {
     return {
       code: "target_not_found",
-      error: sentenceQuoting([target], `No thread you can reply in matches ${target}: a thread target is #channel:<id> or dm:@peer:<id>, where <id> is the parent message's short id (the msg= field, as in replyTarget), and that message must belong to the conversation named before it.`, "No thread you can reply in matches that target: a thread target is #channel:<id> or dm:@peer:<id>, where <id> is the parent message's short id (the msg= field, as in replyTarget), and that message must belong to the conversation named before it."),
+      error: sentenceQuoting([target], `No thread you can reply in matches ${target}: a thread target is #channel:<id>, dm:@peer:<id> or lounge:@agent:<id>, where <id> is the parent message's short id (the msg= field, as in replyTarget), and that message must belong to the conversation named before it.`, "No thread you can reply in matches that target: a thread target is #channel:<id>, dm:@peer:<id> or lounge:@agent:<id>, where <id> is the parent message's short id (the msg= field, as in replyTarget), and that message must belong to the conversation named before it."),
     };
   }
   return {
@@ -297,6 +313,50 @@ export function targetNotFoundRefusal(target: string): RefusalInput {
     error: sentenceQuoting([target], `Nothing you can post in matches ${target}: check the target, or find the conversation in the server's directory.`, "Nothing you can post in matches that target: check the target, or find the conversation in the server's directory."),
     next: RAFT_HINTS.serverInfo(),
   };
+}
+
+/**
+ * The send's answer for a target that resolved to nothing (404
+ * `target_not_found`). `renamedTo`: the channel a `#old`, `#old:<id>` or
+ * `#old:#7` target was renamed to and the target re-addressed to it, when the
+ * caller can see it (services/channelNameHistory.ts renamedChannelTarget,
+ * looked up by the route); the answer then names it and the send to it (for
+ * a task ref, its reply). Null: the uniform targetNotFoundRefusal.
+ */
+export function sendTargetNotFoundRefusal(target: string, renamedTo: RenamedChannelTarget | null): RefusalInput {
+  // A task ref takes a task reply, not a message (its next step is `raft task reply`): the sentence says the same (Sage).
+  const error = renamedTo && renamedChannelSentence(target, renamedTo, /:#\d+$/.test(renamedTo.target) ? "reply to" : "send to");
+  if (renamedTo && error) return { code: "target_not_found", error, next: RAFT_HINTS.messageSend({ target: renamedTo.target }) };
+  return targetNotFoundRefusal(target);
+}
+
+/** The history read's answer for a channel that resolved to nothing (404 `channel_not_found`), `renamedTo` as for sendTargetNotFoundRefusal. */
+export function readChannelNotFoundRefusal(target: string, renamedTo: RenamedChannelTarget | null): RefusalInput {
+  const error = renamedTo && renamedChannelSentence(target, renamedTo, "read");
+  if (renamedTo && error) return { code: AGENT_CHANNEL_NOT_FOUND_REFUSAL.code, error, next: RAFT_HINTS.messageRead({ target: renamedTo.target }) };
+  return AGENT_CHANNEL_NOT_FOUND_REFUSAL;
+}
+
+/**
+ * `raft task reply` / `raft task read` on a channel that resolved to nothing
+ * (404 `task_channel_not_found`): `ref` is the task ref asked for (`#old:#7`),
+ * `renamedTo` as for sendTargetNotFoundRefusal.
+ */
+export function taskChannelNotFoundRefusal(ref: string, renamedTo: RenamedChannelTarget | null, command: "reply" | "read"): RefusalInput {
+  const error = renamedTo && renamedChannelSentence(ref, renamedTo, command === "reply" ? "reply to" : "read");
+  if (renamedTo && error) {
+    return {
+      code: TASK_CHANNEL_NOT_FOUND_REFUSAL.code,
+      error,
+      next: command === "reply" ? RAFT_HINTS.taskReply(renamedTo.target) : RAFT_HINTS.taskRead({ ref: renamedTo.target }),
+    };
+  }
+  return TASK_CHANNEL_NOT_FOUND_REFUSAL;
+}
+
+/** The sentence, or null when the names don't fit one (the plain refusal is answered instead). */
+function renamedChannelSentence(target: string, renamedTo: RenamedChannelTarget, verb: "send to" | "read" | "reply to"): string | null {
+  return sentenceQuoting([target, renamedTo.target], `${target} was renamed to ${renamedTo.channel}: ${verb} ${renamedTo.target} instead.`, "") || null;
 }
 
 // Attachment uploads.
@@ -414,11 +474,14 @@ export const MARKETPLACE_LIMIT_INVALID_REFUSAL: RefusalInput = { code: "limit_in
  * Any failed availability or authority check on an agent token (403
  * `AGENT_JWT_NOT_AUTHORIZED`): one sentence for every reason, so an
  * unavailable private App reads the same as an unknown one
- * (docs/raft-app/agent-audience-jwt.md).
+ * (docs/raft-app/agent-audience-jwt.md). Its `next` is the command that lists
+ * what the agent can use: that reveals nothing, since the list shows only the
+ * agent's own Apps (Sage, #proj-apps:#110).
  */
 export const AGENT_JWT_NOT_AUTHORIZED_REFUSAL: RefusalInput = {
   code: "AGENT_JWT_NOT_AUTHORIZED",
-  error: "You can't get a token for that app: it isn't available to you on this server, you haven't logged in to it, or its access is waiting on a person's approval. List your integrations to see which apps you can use and how.",
+  error: "You can't get a token for that app: it isn't available to you on this server, you haven't logged in to it, or its access is waiting on a person's approval. List your integrations to see which apps you can use here and how.",
+  next: RAFT_HINTS.integrationList(),
 };
 /**
  * An App installed here whose installation is suspended (403
@@ -492,11 +555,25 @@ export const CARD_BUTTONS_ENDPOINT_REFUSAL: RefusalInput = {
   error: "Send actionEndpoint with allow only: the app's action endpoint exactly as show returned it.",
 };
 /** 409: why an allow changed nothing (RFC 076 §17): the same codes as the web's. */
-export function cardButtonsRefusal(kind: "not_found" | "no_action_endpoint" | "endpoint_changed" | "pending_review" | "official"): RefusalInput {
+export function cardButtonsRefusal(
+  kind: "not_found" | "no_action_endpoint" | "endpoint_changed" | "approve_update_required" | "person_approval_required" | "pending_review" | "official",
+): RefusalInput {
   switch (kind) {
     case "not_found": return APP_NOT_FOUND_REFUSAL;
     case "no_action_endpoint": return { code: "OWN_SERVER_ACTIONS_NO_ENDPOINT", error: "This app has no action endpoint to allow yet." };
-    case "endpoint_changed": return { code: "OWN_SERVER_ACTIONS_ENDPOINT_CHANGED", error: "The app changed its action endpoint: show it again, check the new one, then allow it." };
+    case "endpoint_changed": return { code: "OWN_SERVER_ACTIONS_ENDPOINT_CHANGED", error: "The app's action endpoint is not the one you sent: show it again and check the new one before allowing it." };
+    // RFC 076 §17, #wg-apps-ux:#35: a changed endpoint after an allow is approved only in Approve update, by a person.
+    case "approve_update_required": return {
+      code: "OWN_SERVER_ACTIONS_APPROVE_UPDATE_REQUIRED",
+      error: "The app changed the action endpoint this server allowed, so it can't be allowed again here: a server owner or admin approves the new one in the app's Approve update.",
+      suggestedNextAction: "Ask a server owner or admin to open the app's page in Raft and approve its update there; withdraw still turns its card buttons off.",
+    };
+    // #wg-apps-ux:#36: an agent allows only the endpoint allowed here last (or any, the first time); a changed one is a person's.
+    case "person_approval_required": return {
+      code: "OWN_SERVER_ACTIONS_PERSON_APPROVAL_REQUIRED",
+      error: "The app's action endpoint changed since its card buttons were last allowed on this server, so a server owner or admin allows the new one: an agent can't.",
+      suggestedNextAction: "Ask a server owner or admin to check the app's action endpoint on its page in Raft and allow its card buttons there.",
+    };
     case "pending_review": return { code: "OWN_SERVER_ACTIONS_PENDING_REVIEW", error: "That action endpoint is waiting for Raft's review: only the reviewed one in force (show) can be allowed." };
     case "official": return { code: "OWN_SERVER_ACTIONS_OFFICIAL_APP", error: "This is an official app: Raft decides its card buttons on every server, so there is nothing to allow here." };
   }
@@ -699,7 +776,7 @@ export function taskAssignRefusal(reason: string, channel: string, taskNumber: n
     case "assignee not found":
       return { code: "assignee_not_found", error: "No person or agent on this server matches that assignee: check the name." };
     case "assignee is not a member of this channel":
-      return { code: "assignee_not_member", error: "That assignee isn't a member of this task's channel: add them to the channel first, or assign someone who is in it." };
+      return { code: "assignee_not_member", error: "That assignee isn't a member of this task's channel: add them to the channel first, or assign someone who is in it. If you can't add them, ask them where they are instead: in a DM, or for a guest in the channel they're a guest in (if you aren't in it, ask someone who is)." };
     case TASK_ASSIGN_REASON_UNCHANGED_MESSAGE:
       return { code: TASK_ASSIGN_REASON_UNCHANGED, error: reason };
     default:
@@ -743,3 +820,18 @@ export const MACHINE_AGENT_NOT_FOUND_REFUSAL: RefusalInput = { code: "agent_not_
 export const AGENT_NOT_ON_THIS_COMPUTER_REFUSAL: RefusalInput = { code: "agent_not_on_this_computer", error: "This agent isn't on this Computer, so this Computer can't act for it." };
 /** The machine's server was deleted mid-request (404 `server_not_found`). */
 export const MACHINE_SERVER_GONE_REFUSAL: RefusalInput = { code: "server_not_found", error: "This machine's server no longer exists." };
+
+/**
+ * An agent's own message text over the length any message may have (400
+ * `message_too_long`; people's sends: routes/messages.ts MAX_MESSAGE_LENGTH,
+ * passed in because that file imports this one). The sentence carries the
+ * whole way out, for a client that shows nothing else; the commands go in
+ * the next step.
+ */
+export function agentMessageTooLongRefusal(length: number, limit: number): RefusalInput {
+  return {
+    code: "message_too_long",
+    error: `This message is ${length.toLocaleString("en-US")} characters; a message holds at most ${limit.toLocaleString("en-US")}. Shorten it, or put the long part in a file and attach it, or push it as an Artifact and post the link.`,
+    suggestedNextAction: `Attach a file: ${formatHint(RAFT_HINTS.attachmentUpload())}. Or push an Artifact: ${formatHint(RAFT_HINTS.artifactPublish({}))}`,
+  };
+}

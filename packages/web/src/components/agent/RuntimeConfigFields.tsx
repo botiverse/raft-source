@@ -1,6 +1,6 @@
 import { ChevronDown, ChevronRight, RefreshCw } from "lucide-react";
 import type { ReactNode } from "react";
-import { Fragment, useCallback, useMemo, useState } from "react";
+import { Fragment, useCallback, useContext, useMemo, useState } from "react";
 import {
   isRuntimeFormV2FieldVisible,
   runtimeFormV2AdvancedStartsOpen,
@@ -15,12 +15,17 @@ import type {
 } from "@botiverse/raft-runtime-form";
 import type { RuntimeFormV2State } from "../../hooks/useRuntimeFormV2";
 import { useIntl } from "react-intl";
-import { Badge, Button, Select, SelectActionItem, SelectContent, SelectGroup, SelectGroupLabel, SelectIcon, SelectItem, SelectItemDescription, SelectItemIndicator, SelectItemText, SelectList, SelectSeparator, SelectTrigger, SelectValue, TextLink } from "@botiverse/raft-ui";
+import { Badge, Button, Select, SelectActionItem, SelectContent, SelectGroup, SelectGroupLabel, SelectIcon, SelectItem, SelectItemDescription, SelectItemIndicator, SelectItemText, SelectList, SelectSeparator, SelectTrigger, SelectValue, TextLink, TextSans, helperText } from "@botiverse/raft-ui";
 import StableField from "./StableField";
 import Banner from "../ui/Banner";
 import SectionEyebrow from "../ui/SectionEyebrow";
 import { KeyValueAddButton } from "../ui/KeyValueInput";
 import Tooltip from "../ui/Tooltip";
+import { CopyEnvVarsFromAgentMenu } from "./CopyEnvVarsFromAgentMenu";
+import { RuntimeEnvVarsCopyContext } from "./runtimeEnvVarsCopyContext";
+import type { RuntimeEnvVarsCopySource } from "./runtimeEnvVarsCopyContext";
+import { mergeCopiedEnvVars } from "./copyAgentEnvVars";
+import type { CopyableAgentEnvVars } from "./copyAgentEnvVars";
 import { RuntimeEnvVarRow } from "./RuntimeEnvVarRow";
 import { RuntimeFormV2FieldControl } from "./RuntimeFormV2FieldControl";
 import { RuntimeUpgradeTargetContext } from "../../features/computer/runtimeUpgradeTarget";
@@ -126,7 +131,8 @@ function renderSelectOption(option: RuntimeOption) {
     <SelectItem key={option.value} value={option.value} disabled={option.disabled}>
       <SelectItemText>{runtimeOptionLabel(option, true)}</SelectItemText>
       {addsToLabel(option.label, option.description) ? (
-        <SelectItemDescription>{option.description}</SelectItemDescription>
+        // The runtime's own words for what choosing it changes (an effort's reasoning depth, why a model can't be chosen).
+        <SelectItemDescription>{helperText(option.description, { why: "consequence", about: "runtime option" })}</SelectItemDescription>
       ) : null}
       <SelectItemIndicator />
     </SelectItem>
@@ -276,18 +282,8 @@ export interface EnvVarEntry {
 function runtimeFormUnavailableMessageId(
   loading: boolean,
   error: boolean,
-  errorCode?: string,
 ) {
   if (loading) return "agent.runtimeConfig.schemaLoading";
-  if (errorCode === "builtin_catalog_capability_required") {
-    return "agent.runtimeModels.builtInUpgradeRequired";
-  }
-  if (
-    errorCode === "builtin_catalog_unavailable" ||
-    errorCode === "builtin_catalog_stale"
-  ) {
-    return "agent.runtimeModels.builtInCatalogUnavailable";
-  }
   return error
     ? "agent.runtimeConfig.schemaErrorRefresh"
     : "agent.runtimeConfig.schemaUnavailable";
@@ -295,10 +291,9 @@ function runtimeFormUnavailableMessageId(
 
 /** Why the runtime's form is not shown yet. Loading is information (cyan);
  *  an error or a missing form is a recoverable problem (orange). */
-function RuntimeFormUnavailableNotice({ loading, error, errorCode, onRetry }: {
+function RuntimeFormUnavailableNotice({ loading, error, onRetry }: {
   loading: boolean;
   error: boolean;
-  errorCode?: string;
   /** Load the whole form again; offered only for a failed load. */
   onRetry?: () => void;
 }) {
@@ -313,7 +308,7 @@ function RuntimeFormUnavailableNotice({ loading, error, errorCode, onRetry }: {
         </Button>
       ) : undefined}
     >
-      {formatMessage({ id: runtimeFormUnavailableMessageId(loading, error, errorCode) })}
+      {formatMessage({ id: runtimeFormUnavailableMessageId(loading, error) })}
     </Banner>
   );
 }
@@ -348,6 +343,7 @@ export function RuntimeEnvVarsField({
   optional,
   hint,
   label,
+  copySource = null,
 }: {
   entries: EnvVarEntry[];
   onChange: (entries: EnvVarEntry[]) => void;
@@ -355,8 +351,22 @@ export function RuntimeEnvVarsField({
   hint?: ReactNode;
   /** The form's title for the field. */
   label: string;
+  /** #proj-runtime:#99: same-Computer agents whose env vars can be appended into this field. */
+  copySource?: RuntimeEnvVarsCopySource | null;
 }) {
   const { formatMessage } = useIntl();
+  const currentResetKey = copySource?.resetKey ?? null;
+  const [prevResetKey, setPrevResetKey] = useState<string | null>(currentResetKey);
+  const [copyFeedback, setCopyFeedback] = useState<{
+    agentName: string;
+    addedCount: number;
+    keptKeys: string[];
+  } | null>(null);
+  if (prevResetKey !== currentResetKey) {
+    setPrevResetKey(currentResetKey);
+    if (copyFeedback !== null) setCopyFeedback(null);
+  }
+  const activeFeedback = currentResetKey === prevResetKey ? copyFeedback : null;
   const handleKeyChange = useCallback((index: number, key: string) => {
     const updated = [...entries];
     updated[index] = { ...updated[index], key };
@@ -373,6 +383,43 @@ export function RuntimeEnvVarsField({
   const handleAdd = useCallback(() => {
     onChange([...entries, { key: "", value: "" }]);
   }, [entries, onChange]);
+  const handleCopyFromAgent = useCallback((candidate: CopyableAgentEnvVars) => {
+    const merged = mergeCopiedEnvVars(entries, candidate.entries);
+    if (merged.addedCount > 0) onChange(merged.next);
+    if (copySource) {
+      setCopyFeedback({
+        agentName: candidate.name,
+        addedCount: merged.addedCount,
+        keptKeys: merged.keptKeys,
+      });
+    }
+  }, [copySource, entries, onChange]);
+  const hasCopyCandidates = Boolean(copySource && copySource.candidates.length > 0);
+  const feedbackContent = activeFeedback
+    ? (() => {
+        const namesNode = <span key="names" className="font-mono">{activeFeedback.keptKeys.join(", ")}</span>;
+        if (activeFeedback.addedCount > 0) {
+          return activeFeedback.keptKeys.length > 0
+            ? formatMessage(
+                { id: "agent.runtimeConfig.copyFromAgentCopiedKept" },
+                { count: activeFeedback.addedCount, agent: activeFeedback.agentName, names: namesNode },
+              )
+            : formatMessage(
+                { id: "agent.runtimeConfig.copyFromAgentCopied" },
+                { count: activeFeedback.addedCount, agent: activeFeedback.agentName },
+              );
+        }
+        return activeFeedback.keptKeys.length > 0
+          ? formatMessage(
+              { id: "agent.runtimeConfig.copyFromAgentNothingNewKept" },
+              { agent: activeFeedback.agentName, names: namesNode },
+            )
+          : formatMessage(
+              { id: "agent.runtimeConfig.copyFromAgentNothingNew" },
+              { agent: activeFeedback.agentName },
+            );
+      })()
+    : null;
   return (
     <Field label={label} optional={optional} adopt={false}>
       {hint && <p className="mb-2 -mt-1 text-caption text-foreground-hint">{hint}</p>}
@@ -387,10 +434,29 @@ export function RuntimeEnvVarsField({
             onRemove={handleRemove}
           />
         ))}
-        <KeyValueAddButton
-          label={formatMessage({ id: "agent.runtimeConfig.addVariable" })}
-          onClick={handleAdd}
-        />
+        {hasCopyCandidates && copySource ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <KeyValueAddButton
+              label={formatMessage({ id: "agent.runtimeConfig.addVariable" })}
+              onClick={handleAdd}
+            />
+            <CopyEnvVarsFromAgentMenu
+              candidates={copySource.candidates}
+              computerName={copySource.computerName}
+              onPick={handleCopyFromAgent}
+            />
+          </div>
+        ) : (
+          <KeyValueAddButton
+            label={formatMessage({ id: "agent.runtimeConfig.addVariable" })}
+            onClick={handleAdd}
+          />
+        )}
+        {feedbackContent ? (
+          <TextSans size="caption" variant="muted" role="status" data-testid="env-vars-copy-status">
+            {helperText(feedbackContent, { why: "consequence", about: "copied environment variables" })}
+          </TextSans>
+        ) : null}
       </div>
     </Field>
   );
@@ -442,12 +508,18 @@ interface RuntimeConfigFieldsProps {
    */
   showValidationErrors?: boolean;
   /**
-   * The server and Computer the runtime runs on, for Upgrade on a model
-   * source whose CLI is too old (`runtime_outdated`), where it is offered.
-   * Omit where no Computer is chosen.
+   * The server, Computer, installed CLI version, and viewer permission for
+   * Upgrade hints on the model field. Omit where no Computer is chosen.
    */
   upgradeServerId?: string | null;
   upgradeMachineId?: string | null;
+  upgradeRuntimeVersion?: string | null;
+  upgradeCanManage?: boolean;
+  /**
+   * #proj-runtime:#99: same-Computer copy source for "Copy from an agent" in
+   * Advanced → Environment Variables. Omit where no Computer is chosen.
+   */
+  envVarsCopy?: RuntimeEnvVarsCopySource | null;
 }
 
 export default function RuntimeConfigFields({
@@ -464,10 +536,19 @@ export default function RuntimeConfigFields({
   showValidationErrors = true,
   upgradeServerId = null,
   upgradeMachineId = null,
+  upgradeRuntimeVersion = null,
+  upgradeCanManage,
+  envVarsCopy = null,
 }: RuntimeConfigFieldsProps) {
   const upgradeContext = useMemo<RuntimeUpgradeTarget | null>(() => (upgradeServerId && upgradeMachineId && runtime
-    ? { serverId: upgradeServerId, machineId: upgradeMachineId, runtimeId: runtime }
-    : null), [runtime, upgradeMachineId, upgradeServerId]);
+    ? {
+        serverId: upgradeServerId,
+        machineId: upgradeMachineId,
+        runtimeId: runtime,
+        runtimeVersion: upgradeRuntimeVersion,
+        canManage: upgradeCanManage,
+      }
+    : null), [runtime, upgradeCanManage, upgradeMachineId, upgradeRuntimeVersion, upgradeServerId]);
   const { formatMessage } = useIntl();
   const effectiveRuntimeLabel = runtimeLabel ?? formatMessage({ id: "agent.runtimeConfig.runtime" });
   // The chosen runtime's hint is the field's description, which the trigger's
@@ -508,6 +589,7 @@ export default function RuntimeConfigFields({
       {runtimeFormV2 && (
         runtimeFormV2.state.status === "ready" && runtimeFormV2.values ? (
           <RuntimeUpgradeTargetContext.Provider value={upgradeContext}>
+          <RuntimeEnvVarsCopyContext.Provider value={envVarsCopy}>
           <RuntimeFormV2Fields
             form={runtimeFormV2.state.form}
             sources={runtimeFormV2.state.sources}
@@ -519,6 +601,7 @@ export default function RuntimeConfigFields({
             onRetrySource={runtimeFormV2.state.retrySource}
             retryingSourceIds={runtimeFormV2.state.retryingSourceIds}
           />
+          </RuntimeEnvVarsCopyContext.Provider>
           </RuntimeUpgradeTargetContext.Provider>
         ) : (
           // "unsupported" (a form this build cannot render, or a runtime with no
@@ -527,7 +610,6 @@ export default function RuntimeConfigFields({
           <RuntimeFormUnavailableNotice
             loading={runtimeFormV2.state.status === "loading" || runtimeFormV2.state.status === "idle"}
             error={runtimeFormV2.state.status === "error"}
-            errorCode={runtimeFormV2.state.status === "error" ? runtimeFormV2.state.errorCode : undefined}
             onRetry={runtimeFormV2.state.status === "error" ? runtimeFormV2.state.reload : undefined}
           />
         )
@@ -606,6 +688,7 @@ export function RuntimeFormV2Fields({
     isRuntimeFormV2FieldVisible(field, values, sources) ? (
       <RuntimeFormV2FieldControl
         key={field.key}
+        runtimeId={form.runtimeId}
         field={field}
         sources={sources}
         values={values}
@@ -647,13 +730,16 @@ export function RuntimeFormV2StringMapField({
   label,
   hint,
   onChange,
+  allowCopyFromAgent = false,
 }: {
   value: Record<string, string>;
   /** The form's title for the field. */
   label: string;
   hint?: ReactNode;
   onChange: (next: Record<string, string>) => void;
+  allowCopyFromAgent?: boolean;
 }) {
+  const copySource = useContext(RuntimeEnvVarsCopyContext);
   const [entries, setEntries] = useState<EnvVarEntry[]>(() => Object.entries(value).map(([key, item]) => ({ key, value: item })));
   const handleChange = useCallback((next: EnvVarEntry[]) => {
     setEntries(next);
@@ -667,6 +753,7 @@ export function RuntimeFormV2StringMapField({
       label={label}
       hint={hint}
       onChange={handleChange}
+      copySource={allowCopyFromAgent ? copySource : null}
     />
   );
 }

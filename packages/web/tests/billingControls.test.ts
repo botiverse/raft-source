@@ -50,3 +50,19 @@ test("billing controls do not expose checkout for internal entitlement states", 
     assert.equal(withSubscription.canOpenPortal, false);
   }
 });
+
+test("the portal opens wherever the server paid through Stripe: prepaid time, an ended subscription (task #36); never for internal plans or AppSumo", () => {
+  assert.equal(getBillingControlsState({ plan: "pro", source: "prepaid", stripePortal: true }).canOpenPortal, true);
+  assert.equal(getBillingControlsState({ plan: "free", source: "server", stripePortal: true }).canOpenPortal, true);
+  assert.equal(getBillingControlsState({ plan: "free", subscriptionStatus: "canceled", stripePortal: true }).canOpenPortal, true);
+  // Nothing paid through Stripe (or an older server that doesn't say): nothing to show there.
+  assert.equal(getBillingControlsState({ plan: "pro", source: "prepaid", stripePortal: false }).canOpenPortal, false);
+  assert.equal(getBillingControlsState({ plan: "free", subscriptionStatus: "canceled" }).canOpenPortal, false);
+  for (const input of [
+    { plan: "partner", stripePortal: true },
+    { plan: "pro", source: "appsumo", stripePortal: true },
+    { plan: "free", appsumoBillingReserved: true, stripePortal: true },
+  ] as const) {
+    assert.equal(getBillingControlsState(input).canOpenPortal, false, JSON.stringify(input));
+  }
+});

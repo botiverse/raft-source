@@ -34,7 +34,7 @@ import {
 import { resolveProfileDir } from "../../auth/env";
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandContext, CommandRuntimeOptions } from "../../core/context";
-import { cliError } from "../../core/errors";
+import { cliError, listedCliErrorCode, serverRefusalCode } from "../../core/errors";
 import { NL, writeDiagnostic, writeText } from "../../core/renderer";
 import {
   formatAlreadyLoggedIn,
@@ -169,11 +169,11 @@ Token input:
         signal: AbortSignal.timeout(15_000),
       });
     } catch {
-      throw cliError("CREDENTIAL_CHECK_FAILED", "Could not verify the token with this server. The profile was not changed.");
+      throw cliError(undefined, "Could not verify the token with this server. The profile was not changed.");
     }
     if (!response.ok) {
       throw cliError(
-        response.status === 401 || response.status === 403 ? "INVALID_AGENT_TOKEN" : "CREDENTIAL_CHECK_FAILED",
+        undefined,
         "The server did not accept the token. The profile was not changed.",
       );
     }
@@ -182,10 +182,10 @@ Token input:
       || typeof identity.serverId !== "string" || !identity.serverId
       || typeof identity.credentialId !== "string" || !identity.credentialId
       || !Array.isArray(identity.scopes) || !identity.scopes.every((scope) => typeof scope === "string")) {
-      throw cliError("CREDENTIAL_CHECK_FAILED", "The server returned an invalid identity response. The profile was not changed.");
+      throw cliError(undefined, "The server returned an invalid identity response. The profile was not changed.");
     }
     if (identity.agentId !== options.agent) {
-      throw cliError("AGENT_IDENTITY_MISMATCH", "This token belongs to a different agent. The profile was not changed.");
+      throw cliError(undefined, "This token belongs to a different agent. The profile was not changed.");
     }
     await persistCredential(ctx, options, { ...identity, apiKey } as AgentCredentialResponse, paths);
   },
@@ -194,7 +194,7 @@ Token input:
 /** Never accept a bearer in argv or echo it, including readline's TTY redraws. */
 async function readAgentToken(ctx: CommandContext): Promise<string> {
   const input = ctx.io.stdin;
-  if (!input) throw cliError("AGENT_TOKEN_REQUIRED", `No token input is available. ${agentTokenStdinGuidance}`);
+  if (!input) throw cliError(undefined, `No token input is available. ${agentTokenStdinGuidance}`);
   const terminal = Boolean((input as NodeJS.ReadStream).isTTY);
   writeDiagnostic(ctx.io, formatAgentTokenPrompt(terminal));
   const muted = new Writable({ write(_chunk, _encoding, callback) { callback(); } });
@@ -204,17 +204,17 @@ async function readAgentToken(ctx: CommandContext): Promise<string> {
     reader.once("close", () => resolve(""));
     reader.once("SIGINT", () => { reader.close(); });
     input.once("error", onError);
-    function onError() { reject(cliError("AGENT_TOKEN_REQUIRED", "Could not read an agent token.")); reader.close(); }
+    function onError() { reject(cliError(undefined, "Could not read an agent token.")); reader.close(); }
     reader.once("close", () => input.removeListener("error", onError));
   });
   if (terminal) writeDiagnostic(ctx.io, NL);
   if (!token) {
-    throw cliError("AGENT_TOKEN_REQUIRED", terminal
+    throw cliError(undefined, terminal
       ? "No agent token was entered. Run login again and paste the token at the hidden prompt."
       : `No agent token was received on stdin. ${agentTokenStdinGuidance}`);
   }
   if (!/^sk_agent_[A-Za-z0-9_-]+$/.test(token) || token.length > 4096) {
-    throw cliError("INVALID_AGENT_TOKEN", "Enter a valid agent token from the External Agent setup page.");
+    throw cliError(undefined, "Enter a valid agent token from the External Agent setup page.");
   }
   return token;
 }
@@ -296,7 +296,7 @@ export const agentLoginWaitCommand = defineCommand(
     // A key for another agent never lands in this profile.
     if (credential.agentId.toLowerCase() !== options.agent.toLowerCase()) {
       throw cliError(
-        "AGENT_IDENTITY_MISMATCH",
+        undefined,
         `The approval gave a key for a different agent ('${credential.agentName}'), not ${options.agent}. The profile was not changed.`,
         {
           suggestedNextAction: `Ask the user to revoke the new key in the token list on the External setup card of '${credential.agentName}', then run \`${startCommandLine(options, paths)}\` and have them pick agent ${options.agent} on the approval page.`,
@@ -392,13 +392,13 @@ function validateServerAgent(options: { server: string; agent: string }): void {
     throw cliError("INVALID_ARG", "--server is required");
   }
   if (!options.agent?.trim()) {
-    throw cliError("INVALID_AGENT_ID", "--agent must not be empty.");
+    throw cliError(undefined, "--agent must not be empty.");
   }
   // Catches the most common operator confusion (passing a handle / channel
   // name / URL where the server expects an agent id) before any browser step.
   const invalidShape = describeInvalidAgentIdShape(options.agent);
   if (invalidShape) {
-    throw cliError("INVALID_AGENT_ID", invalidShape, {
+    throw cliError(undefined, invalidShape, {
       suggestedNextAction: `Run \`raft agent list --server ${options.server}\` to see valid agent ids, then rerun login with --agent <id>.`,
     });
   }
@@ -433,7 +433,7 @@ async function handleExistingCredential(
   }
   if (outcome === "mismatch") {
     throw cliError(
-      "PROFILE_ALREADY_EXISTS",
+      undefined,
       `Profile '${paths.profileSlug}' is already bound to a different agent or server at ${paths.credentialPath}.`,
       {
         suggestedNextAction: `Use a different \`--profile-slug <slug>\` to save another agent's token.`,
@@ -442,7 +442,7 @@ async function handleExistingCredential(
   }
   if (outcome === "unverified") {
     throw cliError(
-      "CREDENTIAL_CHECK_FAILED",
+      undefined,
       `Could not verify the existing credential for profile '${paths.profileSlug}' because the server is unreachable.`,
       {
         suggestedNextAction: `The existing credential may still be valid. Retry when the server is reachable.`,
@@ -526,14 +526,14 @@ async function mintAndPersist(
     const code = body?.code ?? `mint_failed_${mintRes.status}`;
     const detail = describeMintError(code, options.server);
     throw cliError(
-      code,
+      serverRefusalCode(body?.code),
       detail?.message ?? body?.error ?? `Failed to mint agent credential (status ${mintRes.status}).`,
       detail?.suggestedNextAction ? { suggestedNextAction: detail.suggestedNextAction } : undefined,
     );
   }
   const minted = (await mintRes.json()) as AgentCredentialResponse;
   if (!minted.apiKey || !minted.agentId || !minted.serverId) {
-    throw cliError("mint_response_invalid", "Server mint response was missing apiKey / agentId / serverId.");
+    throw cliError(undefined, "Server mint response was missing apiKey / agentId / serverId.");
   }
 
   await persistCredential(ctx, options, minted, paths);
@@ -602,7 +602,7 @@ function writeAuthorizedLoginReport(
 
 function asCliError(err: unknown): Error {
   if (err instanceof DeviceCodeLoginError) {
-    return cliError(err.code, err.message, { cause: err });
+    return cliError(listedCliErrorCode(err.code), err.message, { cause: err });
   }
   return err instanceof Error ? err : new Error(String(err));
 }
@@ -679,6 +679,8 @@ async function tryIdempotentLogin(
       return "mismatch";
     }
     // 401 / 403 → credential is explicitly invalid/revoked/expired.
+    // refusal-ok: a 401 is the honest "this key is not taken" (agent_credential_revoked,
+    // _unknown and _expired all answer 401); an older Server answered 403. Re-minting is the same for each.
     if (whoamiRes.status === 401 || whoamiRes.status === 403) {
       return "expired";
     }

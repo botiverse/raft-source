@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "vitest";
 import type { AgentConfig } from "@botiverse/raft-shared";
 import type { SpawnContext } from "../drivers/types";
-import { antigravityOarLaunch, resolveAntigravityOarCommand } from "./oarAntigravityLaunch";
+import { antigravityOarLaunch, resolveAntigravityOarCommand, resolveAntigravityOarInstallation } from "./oarAntigravityLaunch";
 import { OarLaunchDeclined } from "./oarLaunch";
+import { RuntimeInstallationSetupError } from "../spawnFailureErrors";
 import { loadOarSessionRuntime } from "../oarLoader";
 
 const ctx = (overrides: Partial<AgentConfig> = {}): SpawnContext => ({
@@ -85,10 +86,11 @@ test("resolveAntigravityOarCommand prefers OAR's resolved executable, declines u
   );
   await assert.rejects(
     resolveAntigravityOarCommand({}, {
-      readInstallation: async () => ({ kind: "unsupported", reason: "unusable install" }),
+      readInstallation: async () => ({ kind: "unsupported", code: "readiness_failed", via: "executable", command: "/usr/local/bin/agy", reason: "unusable install" }),
       fallbackResolve: () => "fallback-agy",
     }),
-    (err: unknown) => err instanceof OarLaunchDeclined && err.reason === "antigravity_installation_unsupported:unsupported",
+    // A setup problem is not handed to the legacy host's same executable: the start fails as runtime_config_invalid.
+    (err: unknown) => err instanceof RuntimeInstallationSetupError && err.code === "runtime_config_invalid" && err.setupCode === "readiness_failed",
   );
   assert.equal(
     await resolveAntigravityOarCommand({}, {
@@ -104,4 +106,42 @@ test("resolveAntigravityOarCommand prefers OAR's resolved executable, declines u
     }),
     "fallback-agy",
   );
+});
+
+test("resolveAntigravityOarInstallation preserves detected version and antigravityOarLaunch forwards it onto installation", async () => {
+  const detected = await resolveAntigravityOarInstallation({}, {
+    readInstallation: async () => ({ kind: "available", via: "executable", command: "/usr/local/bin/agy", version: "1.5.14" }),
+    fallbackResolve: () => "fallback-agy",
+  });
+  assert.deepEqual(detected, { command: "/usr/local/bin/agy", version: "1.5.14" });
+
+  const launchWithVersion = antigravityOarLaunch(ctx(), { command: detected.command, env: plan.env, version: detected.version }, {});
+  assert.deepEqual(launchWithVersion.installation, {
+    kind: "available",
+    via: "executable",
+    command: "/usr/local/bin/agy",
+    version: "1.5.14",
+  });
+
+  const withoutVersion = await resolveAntigravityOarInstallation({}, {
+    readInstallation: async () => ({ kind: "available", via: "executable", command: "/usr/local/bin/agy" }),
+    fallbackResolve: () => "fallback-agy",
+  });
+  assert.deepEqual(withoutVersion, { command: "/usr/local/bin/agy" });
+  assert.equal("version" in withoutVersion, false);
+
+  const blankVersion = await resolveAntigravityOarInstallation({}, {
+    readInstallation: async () => ({ kind: "available", via: "executable", command: "/usr/local/bin/agy", version: "   " }),
+    fallbackResolve: () => "fallback-agy",
+  });
+  assert.deepEqual(blankVersion, { command: "/usr/local/bin/agy" });
+  assert.equal("version" in blankVersion, false);
+  assert.equal("version" in antigravityOarLaunch(ctx(), { command: "/usr/local/bin/agy", env: plan.env, version: "  " }, {}).installation, false);
+
+  const fallback = await resolveAntigravityOarInstallation({}, {
+    readInstallation: async () => ({ kind: "not_found" }),
+    fallbackResolve: () => "fallback-agy",
+  });
+  assert.deepEqual(fallback, { command: "fallback-agy" });
+  assert.equal("version" in fallback, false);
 });

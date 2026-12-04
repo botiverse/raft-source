@@ -188,13 +188,15 @@ const PLACES: ReadonlyArray<readonly [string, string, RailMode, string]> = [
   ["Search with a result open", `${BASE}/search?q=mac&open=channel%3Ac1&msg=m1`, "search", `${BASE}/search`],
   ["Tasks with a task beside it and its dialog, filters kept", `${BASE}/tasks?tab=all&status=todo&open=task%3At1&task=t1`, "tasks", `${BASE}/tasks?tab=all&status=todo`],
   ["Computers with a profile, its filter kept", `${BASE}/computers?filter=attention&profile=computer%3Am1`, "computers", `${BASE}/computers?filter=attention`],
-  ["This device", `${BASE}/computers/this-device?section=troubleshoot&profile=computer%3Am1`, "computers", `${BASE}/computers/this-device`],
+  ["This device (an item under Computers, #customer-support:#15)", `${BASE}/computers/this-device?section=troubleshoot&profile=computer%3Am1`, "computers", `${BASE}/computers`],
   ["a phone-era computer page (phone → desktop)", `${BASE}/computer/m1`, "computers", `${BASE}/computers`],
   ["Members with a profile", `${BASE}/members?profile=human%3Au1`, "members", `${BASE}/members`],
   ["an agent page", `${BASE}/agent/a1?agentTab=activity`, "members", `${BASE}/members`],
   ["a person's page", `${BASE}/human/u1`, "members", `${BASE}/members`],
   ["Apps with a link's scope", `${BASE}/apps?tab=bots`, "apps", `${BASE}/apps`],
   ["a Settings page with a dialog", `${BASE}/settings/notifications?open=change-password`, "settings", `${BASE}/settings/notifications`],
+  ["a feedback ticket (an item of the feedback list, #customer-support:#73)", `${BASE}/settings/feedback/ticket/0b9e2c1a-6f4d-4a8b-9c3e-2d1f0a9b8c7d?platform=android`, "settings", `${BASE}/settings/feedback`],
+  ["New feedback", `${BASE}/settings/feedback/new`, "settings", `${BASE}/settings/feedback`],
   ["Artifacts with one open", `${BASE}/artifacts?artifact=x1`, "artifacts", `${BASE}/artifacts`],
   ["Assistant", `${BASE}/assistant`, "assistant", `${BASE}/assistant`],
 ];
@@ -367,6 +369,20 @@ for (const [list, panel, rail] of [
     await waitFor(() => assert.equal(useProfileStore.getState().profileId, null));
   });
 }
+
+test("place: from This device, the Computers rail lands on the list, from elsewhere and from This device itself (#customer-support:#15)", async () => {
+  const thisDevice = `${BASE}/computers/this-device`;
+  await mount(thisDevice, { chat: { to: CHANNEL } });
+  await settle();
+  fireEvent.click(screen.getByTestId("rail-computers"));
+  await waitFor(() => assert.equal(location(), `${BASE}/computers`));
+  fireEvent.click(screen.getByTestId("rail-chat"));
+  await waitFor(() => assert.equal(location(), BASE));
+  fireEvent.click(screen.getByTestId("chat"));
+  await waitFor(() => assert.equal(location(), CHANNEL));
+  fireEvent.click(screen.getByTestId("rail-computers"));
+  await waitFor(() => assert.equal(location(), `${BASE}/computers`));
+});
 
 // ---- Close (× / Esc) vs Back (the top bar's ‹) ----
 

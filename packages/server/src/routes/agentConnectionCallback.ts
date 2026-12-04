@@ -9,6 +9,7 @@
  */
 import { Router, type Router as RouterType } from "express";
 import { buildAgentConnectionLandingUrl } from "../services/agentConnectionService";
+import { refuse } from "../lib/refusal";
 
 export const agentConnectionCallbackRouter: RouterType = Router();
 
@@ -21,7 +22,7 @@ agentConnectionCallbackRouter.get("/callback/:serverId/:agentId", (req, res) => 
   res.setHeader("Cache-Control", "no-store");
   res.setHeader("Referrer-Policy", "no-referrer");
   if (!landing) {
-    res.status(404).json({ error: "Unknown connection callback" });
+    refuse(res, 404, { code: "not_found", error: "Unknown connection callback" });
     return;
   }
   res.redirect(302, landing);

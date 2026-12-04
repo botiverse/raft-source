@@ -265,7 +265,8 @@ test("an unrecognized passkey says so; trying again uses fresh options", async (
   renderLogin();
 
   await clickPasskeyLink();
-  await screen.findByText("That passkey wasn't recognized. Try again, or sign in another way.");
+  // The server's sentence (passkey_not_recognized only picked wording).
+  await screen.findByText("That passkey wasn't recognized.");
   assert.equal(useAuthStore.getState().user, null);
 
   await clickPasskeyLink();
@@ -402,7 +403,7 @@ test("a server without a legacy RP ID (no `rp` in its options) never shows the l
   assert.equal(earlierPasskeyLinks().length, 0);
 });
 
-test("the legacy RP ID gone meanwhile (404 passkey_rp_unavailable): the line goes, with the generic failure", async () => {
+test("the legacy RP ID gone meanwhile (404 passkey_rp_unavailable): the line goes, with the server's sentence", async () => {
   webauthn = installFakeWebAuthn({ get: () => { throw closedPrompt(); } });
   const grouped = groupedOptionsHandler();
   stubPosts({
@@ -419,9 +420,34 @@ test("the legacy RP ID gone meanwhile (404 passkey_rp_unavailable): the line goe
   await act(async () => {
     fireEvent.click(earlier);
   });
-  await screen.findByText("Sign-in failed");
+  await screen.findByText("There are no earlier passkeys to sign in with.");
   assert.equal(earlierPasskeyLinks().length, 0);
   assert.equal(webauthn.gets.length, 1, "no prompt without options");
+});
+
+test("an unrecognized passkey in the old shape (the code as error): the generic failure", async () => {
+  webauthn = installFakeWebAuthn({ get: () => credentialFor(assertionJSON()) });
+  stubPosts({ [OPTIONS_URL]: [optionsHandler()], [VERIFY_URL]: [fail(401, { error: "passkey_not_recognized" })] });
+  renderLogin();
+
+  await clickPasskeyLink();
+  await screen.findByText("Sign-in failed");
+  assert.equal(useAuthStore.getState().user, null);
+});
+
+test("the legacy RP ID gone, in the old shape (the code as error, no sentence): the line goes by the 404, with the generic failure", async () => {
+  webauthn = installFakeWebAuthn({ get: () => { throw closedPrompt(); } });
+  stubPosts({ [OPTIONS_URL]: [groupedOptionsHandler(), fail(404, { error: "passkey_rp_unavailable" })] });
+  renderLogin();
+
+  await clickPasskeyLink();
+  const earlier = await screen.findByRole("button", { name: "Use an earlier passkey" });
+  await waitFor(() => assert.equal(earlier.hasAttribute("disabled"), false));
+  await act(async () => {
+    fireEvent.click(earlier);
+  });
+  await screen.findByText("Sign-in failed");
+  assert.equal(earlierPasskeyLinks().length, 0);
 });
 
 // An earlier passkey keeps working as it is: nothing asks to replace it, even

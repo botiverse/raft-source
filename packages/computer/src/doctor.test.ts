@@ -176,6 +176,47 @@ test("doctor: fresh home → login + attachments checks fail (actionable)", asyn
   });
 });
 
+test("doctor: nothing attached but an earlier connection's traces → history, not \"run attach\"", async () => {
+  await withHome(async (home) => {
+    await markTerminalUnlinked(home, SERVER_A, `cm-${SERVER_A}`, 401, "computer_revoked", Date.parse("2026-11-20T10:32:00.000Z"));
+    await mkdir(join(home, "computer"), { recursive: true });
+    await writeFile(join(home, "computer", "adoption.log"), `ts=2026-06-01T00:00:00.000Z outcome=succeeded computer_id=${MACHINE_A}\n`);
+    const checks = await runDoctorChecks(home);
+    const byName = Object.fromEntries(checks.map((c) => [c.name, c]));
+    assert.equal(byName["attachments"].ok, false);
+    assert.match(byName["attachments"].detail, new RegExp(`previously attached to server ${SERVER_A} as Computer cm-${SERVER_A}; it was disconnected on 2026-11-20 \\(the server revoked this Computer's key, computer_revoked\\)`));
+    assert.match(byName["attachments"].detail, /adoption\.log/);
+    assert.match(byName["attachments"].detail, /Don't run attach/);
+    assert.doesNotMatch(byName["attachments"].detail, /`raft-computer attach/);
+    assert.equal(byName["user session"].ok, true);
+    assert.doesNotMatch(byName["user session"].detail, /raft-computer attach/);
+    assert.equal(byName["attachments"].detail.includes(MACHINE_A), false, "adoption.log content is not printed");
+  });
+});
+
+test("doctor: an invalid user session with history stays a failed check, without the attach hint", async () => {
+  await withHome(async (home) => {
+    await markTerminalUnlinked(home, SERVER_A, `cm-${SERVER_A}`, 401, "computer_revoked");
+    await mkdir(join(userSessionPath(home), ".."), { recursive: true });
+    await writeFile(userSessionPath(home), "{not json");
+    const checks = await runDoctorChecks(home);
+    const session = checks.find((c) => c.name === "user session")!;
+    assert.deepEqual({ ok: session.ok, detail: session.detail }, { ok: false, detail: "invalid user session file (see attachments below)" });
+  });
+});
+
+test("doctor: a selected server that was attached before (another is attached now) shows its history, not attach", async () => {
+  await withHome(async (home) => {
+    await writeAttach(home, SERVER_B, SECRET_KEY, { serverSlug: "beta" });
+    await markTerminalUnlinked(home, SERVER_A, `cm-${SERVER_A}`, 401, "computer_revoked", Date.parse("2026-11-20T10:32:00.000Z"));
+    const checks = await runDoctorChecks(home, { serverId: SERVER_A });
+    const attachments = checks.find((c) => c.name === "attachments")!;
+    assert.equal(attachments.ok, false);
+    assert.match(attachments.detail, new RegExp(`previously attached to server ${SERVER_A} as Computer cm-${SERVER_A}; it was disconnected on 2026-11-20 \\(the server revoked`));
+    assert.doesNotMatch(attachments.detail, /`raft-computer attach/);
+  });
+});
+
 test("doctor --migration-details: prints human-readable local evidence without fingerprint", async () => {
   await withHome(async (home) => {
     await writeLegacyOwner(
@@ -733,15 +774,65 @@ test("doctor: terminal unlink marker gives stale-state recovery even without log
       await writeAttach(home, SERVER_A, SECRET_KEY, { serverSlug: "android", serverUrl: ctx.baseUrl });
       await mkdir(join(serverRunnerPidPath(home, SERVER_A), ".."), { recursive: true });
       await writePidfileAt(serverRunnerPidPath(home, SERVER_A), process.pid);
-      await markTerminalUnlinked(home, SERVER_A, `cm-${SERVER_A}`, 401);
+      await markTerminalUnlinked(home, SERVER_A, `cm-${SERVER_A}`, 401, "computer_revoked", Date.parse("2026-11-20T10:32:00.000Z"));
 
       const checks = await runDoctorChecks(home);
       const runner = checks.find((c) => c.name === "runner /android");
       assert.ok(runner);
       assert.equal(runner.ok, false);
-      assert.match(runner.detail, /computer_machine_unlinked/);
-      assert.match(runner.detail, /raft-computer setup \/android/);
+      // The marker's reason, not a hard-coded computer_machine_unlinked.
+      assert.match(runner.detail, /server refused this Computer's key on 2026-11-20T10:32:00\.000Z \(the server revoked this Computer's key, computer_revoked\)/);
+      assert.doesNotMatch(runner.detail, /computer_machine_unlinked/);
+      assert.match(runner.detail, /approved `raft-computer setup \/android` again since, run `raft-computer restart \/android`/);
+      assert.match(runner.detail, /don't run attach/);
       assert.doesNotMatch(runner.detail, /back up|move the stale|runner\.state\.json aside/i);
+    } finally {
+      await stop(ctx.server);
+    }
+  });
+});
+
+test("doctor: server_not_found marker says the server was deleted and to detach, not setup", async () => {
+  await withHome(async (home) => {
+    await writeUserSession(home, SECRET_JWT);
+    const ctx = await startPreflightServer(200, { ok: true, serverSlug: "android" });
+    try {
+      await writeAttach(home, SERVER_A, SECRET_KEY, { serverSlug: "android", serverUrl: ctx.baseUrl });
+      await markTerminalUnlinked(home, SERVER_A, `cm-${SERVER_A}`, 401, "server_not_found");
+
+      const checks = await runDoctorChecks(home);
+      const runner = checks.find((c) => c.name === "runner /android");
+      assert.ok(runner);
+      assert.equal(runner.ok, false);
+      assert.match(runner.detail, /server_not_found/);
+      assert.match(runner.detail, /The server \/android was deleted/);
+      assert.match(runner.detail, /raft-computer detach \/android/);
+      assert.doesNotMatch(runner.detail, /raft-computer setup/);
+    } finally {
+      await stop(ctx.server);
+    }
+  });
+});
+
+test("doctor: runner log server_not_found rejection says deleted + detach", async () => {
+  await withHome(async (home) => {
+    await writeUserSession(home, SECRET_JWT);
+    const ctx = await startPreflightServer(200, { ok: true, serverSlug: "android" });
+    try {
+      await writeAttach(home, SERVER_A, SECRET_KEY, { serverSlug: "android", serverUrl: ctx.baseUrl });
+      await mkdir(join(serverRunnerPidPath(home, SERVER_A), ".."), { recursive: true });
+      await writePidfileAt(serverRunnerPidPath(home, SERVER_A), process.pid);
+      await writeFile(
+        serverRunnerLogPath(home, SERVER_A),
+        "[Daemon] WebSocket handshake rejected (status=401, slock_reason=server_not_found)\n",
+      );
+
+      const checks = await runDoctorChecks(home);
+      const runner = checks.find((c) => c.name === "runner /android");
+      assert.ok(runner);
+      assert.equal(runner.ok, false);
+      assert.match(runner.detail, /raft-computer detach \/android/);
+      assert.doesNotMatch(runner.detail, /raft-computer setup/);
     } finally {
       await stop(ctx.server);
     }

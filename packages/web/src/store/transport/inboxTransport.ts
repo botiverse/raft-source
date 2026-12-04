@@ -9,6 +9,7 @@ import type { AxiosResponse } from "axios";
 import api from "../../api/client";
 import { noteLocalReadAck } from "../inboxListRowLowered";
 import { clearMarkedUnreadForRead } from "../markedUnreadStore";
+import { holdInFlightRead, releaseInFlightRead } from "../inboxInFlightReadHold";
 
 const readAllInFlight = new Map<string, Promise<AxiosResponse>>();
 
@@ -54,6 +55,9 @@ export function postReadAllCoalesced(
   if (existing) return existing;
   // The person's own read (not an agent receiver's): their mark is read.
   if (!identity.receiver || identity.receiver.kind === "human") clearMarkedUnreadForRead(channelId);
+  const ownRead = !identity.receiver || identity.receiver.kind === "human";
+  // #triage:#682: its rows stay read until the answer reaches the read ledger.
+  const hold = ownRead ? holdInFlightRead(identity, channelId) : null;
   const promise = api.post(
     `/channels/${channelId}/read-all`,
     identity.receiver ? { receiver: identity.receiver } : undefined,
@@ -65,16 +69,20 @@ export function postReadAllCoalesced(
   // (e.g. the persisted-read notification that drives Activity reconcile must
   // fire at the same point it always did). Concurrent same-key callers share
   // this exact promise, so one network request serves them all.
-  const ownRead = !identity.receiver || identity.receiver.kind === "human";
   promise.then(
     (response) => {
       readAllInFlight.delete(key);
       // #triage:#244: this tab's own read ack settles its held lowered rows (Activity's Read, a thread opened).
       const data = response?.data as { maxReadSeq?: unknown; seq?: unknown } | undefined;
-      if (ownRead) noteLocalReadAck(channelId, data?.maxReadSeq ?? data?.seq);
+      if (!ownRead) return;
+      noteLocalReadAck(channelId, data?.maxReadSeq ?? data?.seq);
+      // #triage:#682: and the read ledger unread is counted from, now (loaded
+      // on demand: it reaches the Activity store, which imports this module).
+      void import("../applyReadStateUpdate").then(({ applyReadAllAck }) => applyReadAllAck(identity, channelId, response?.data));
     },
     () => {
       readAllInFlight.delete(key);
+      if (hold) releaseInFlightRead(channelId, hold);
     },
   );
   return promise;

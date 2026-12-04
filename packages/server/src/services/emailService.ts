@@ -120,13 +120,33 @@ export type EmailDelivery = {
   headers?: Record<string, string>;
 };
 
-let emailDeliveryObserverForTests: ((delivery: EmailDelivery) => void) | null = null;
+/** What a test observer sees: the delivery, and the provider idempotency key it goes with (not part of the provider's payload). */
+export type ObservedEmailDelivery = EmailDelivery & { idempotencyKey?: string };
+
+/** A returned promise is awaited: the send waits on it (a test can hold a send back). */
+let emailDeliveryObserverForTests: ((delivery: ObservedEmailDelivery) => unknown) | null = null;
 
 export function __setEmailDeliveryObserverForTests(
-  observer: ((delivery: EmailDelivery) => void) | null,
+  observer: ((delivery: ObservedEmailDelivery) => unknown) | null,
 ): void {
   emailDeliveryObserverForTests = observer;
 }
+
+/**
+ * The provider refused a send. `providerCode` is Resend's error name
+ * (`validation_error`, `rate_limit_exceeded`, ...), for callers that tell a
+ * refusal that will never succeed (EMAIL_SEND_PERMANENT_CODES) from one worth
+ * retrying. The message stays the generic one every caller already logs.
+ */
+export class EmailSendError extends Error {
+  constructor(readonly providerCode: string | null, readonly statusCode: number | null) {
+    super("Failed to send email");
+    this.name = "EmailSendError";
+  }
+}
+
+/** Provider refusals of the message itself (a bad address, a missing field): resending the same message fails again. */
+export const EMAIL_SEND_PERMANENT_CODES: ReadonlySet<string> = new Set(["validation_error", "invalid_parameter", "missing_required_field"]);
 
 async function sendEmail(
   to: string | string[],
@@ -145,7 +165,7 @@ async function sendEmail(
     scheduledAt: options.scheduledAt?.toISOString(),
     ...(options.headers ? { headers: options.headers } : {}),
   };
-  emailDeliveryObserverForTests?.(delivery);
+  await emailDeliveryObserverForTests?.(options.idempotencyKey !== undefined ? { ...delivery, idempotencyKey: options.idempotencyKey } : delivery);
   const client = getResend();
   if (!client) {
     if (emailDeliveryObserverForTests) return null;
@@ -165,7 +185,7 @@ async function sendEmail(
 
   if (error) {
     console.error("Failed to send email:", error);
-    throw new Error("Failed to send email");
+    throw new EmailSendError(error.name ?? null, error.statusCode ?? null);
   }
 
   return data?.id ?? null;
@@ -376,6 +396,115 @@ export async function sendAppReviewRequestEmail(
     renderAppReviewRequestEmailHtml(input),
     options,
   );
+}
+
+/** App Admin's review queues the hourly digest counts (appAdminReviewDigest.ts). */
+export const APP_ADMIN_REVIEW_QUEUES = ["publish", "permission", "action_endpoint", "release_note"] as const;
+export type AppAdminReviewQueue = (typeof APP_ADMIN_REVIEW_QUEUES)[number];
+
+export type AppAdminReviewDigestEmailInput = {
+  /** Queues with something waiting, in APP_ADMIN_REVIEW_QUEUES order. Counts and times only: never App-written text. */
+  queues: ReadonlyArray<{ queue: AppAdminReviewQueue; count: number; oldestAt: Date | null }>;
+  /** When the counts were taken; ages are measured to it. */
+  countedAt: Date;
+  /** The recipient's display language: Chinese gets Chinese, anything else English. */
+  locale?: string | null;
+};
+
+type AppAdminReviewDigestCopy = {
+  subject: (total: number) => string;
+  queue: Record<AppAdminReviewQueue, string>;
+  line: (label: string, count: number, age: string | null) => string;
+  age: (hours: number) => string;
+  cadence: string;
+  footer: string;
+  button: string;
+};
+
+const APP_ADMIN_REVIEW_DIGEST_COPY: Record<"en" | "zh-cn" | "zh-tw", AppAdminReviewDigestCopy> = {
+  en: {
+    subject: (total) => `${total} ${total === 1 ? "review is" : "reviews are"} waiting in App Admin`,
+    queue: {
+      publish: "Marketplace publish and offline requests",
+      permission: "Permission updates",
+      action_endpoint: "Card URLs",
+      release_note: "Release notes",
+    },
+    line: (label, count, age) => age === null ? `${label}: ${count}` : `${label}: ${count}, the oldest waiting ${age}`,
+    age: (hours) => hours < 1 ? "less than an hour" : hours < 48 ? `${hours} ${hours === 1 ? "hour" : "hours"}` : `${Math.floor(hours / 24)} days`,
+    cadence: "While something waits, this comes at most once an hour: when something new arrives, or once a day if the same items still wait. It names no App: open App Admin to see them.",
+    footer: "You're receiving this as an owner or admin of Botiverse, who decides App Admin's reviews.",
+    button: "Open App Admin",
+  },
+  "zh-cn": {
+    subject: (total) => `App Admin 有 ${total} 项审核待处理`,
+    queue: {
+      publish: "应用市场上架与下架申请",
+      permission: "权限更新",
+      action_endpoint: "卡片 URL",
+      release_note: "更新说明",
+    },
+    line: (label, count, age) => age === null ? `${label}：${count} 项` : `${label}：${count} 项，最早的已等待${age}`,
+    age: (hours) => hours < 1 ? "不到一小时" : hours < 48 ? ` ${hours} 小时` : ` ${Math.floor(hours / 24)} 天`,
+    cadence: "有待审核项时，这封邮件最多每小时一封：有新的待审核项时发送；同样的待审核项一直没处理时，每天一封。邮件里不写任何 App，请在 App Admin 中查看。",
+    footer: "你收到这封邮件，是因为你是 Botiverse 的所有者或管理员，负责 App Admin 的审核。",
+    button: "打开 App Admin",
+  },
+  "zh-tw": {
+    subject: (total) => `App Admin 有 ${total} 項審核待處理`,
+    queue: {
+      publish: "應用市場上架與下架申請",
+      permission: "權限更新",
+      action_endpoint: "卡片 URL",
+      release_note: "更新說明",
+    },
+    line: (label, count, age) => age === null ? `${label}：${count} 項` : `${label}：${count} 項，最早的已等待${age}`,
+    age: (hours) => hours < 1 ? "不到一小時" : hours < 48 ? ` ${hours} 小時` : ` ${Math.floor(hours / 24)} 天`,
+    cadence: "有待審核項時，這封郵件最多每小時一封：有新的待審核項時寄出；同樣的待審核項一直沒處理時，每天一封。郵件裡不寫任何 App，請在 App Admin 中查看。",
+    footer: "你收到這封郵件，是因為你是 Botiverse 的擁有者或管理員，負責 App Admin 的審核。",
+    button: "開啟 App Admin",
+  },
+};
+
+/**
+ * The hourly App Admin review digest (appAdminReviewDigest.ts): how many
+ * items wait in each of App Admin's review queues and how long the oldest
+ * has waited, and one link to App Admin. Built from counts and times alone:
+ * what an App wrote (name, description, notes) is unreviewed and never goes
+ * into it.
+ */
+export function renderAppAdminReviewDigestEmail(input: AppAdminReviewDigestEmailInput): { subject: string; html: string; text: string } {
+  const locale = normalizeDisplayLocale(input.locale);
+  const copy = APP_ADMIN_REVIEW_DIGEST_COPY[locale === "zh-cn" || locale === "zh-tw" ? locale : "en"];
+  const total = input.queues.reduce((sum, queue) => sum + queue.count, 0);
+  const subject = copy.subject(total);
+  const lines = input.queues.map(({ queue, count, oldestAt }) => copy.line(
+    copy.queue[queue],
+    count,
+    oldestAt === null ? null : copy.age(Math.max(0, Math.floor((input.countedAt.getTime() - oldestAt.getTime()) / 3_600_000))),
+  ));
+  const paragraph = (inner: string) => `<p style="margin: 0 0 12px 0; color: ${SLOCK_INK}; font-size: 16px; line-height: 1.5;">${inner}</p>`;
+  const html = renderEmailLayout(`
+    <h1 style="margin: 0 0 16px 0; color: ${SLOCK_INK}; font-size: 22px; font-weight: bold;">${escapeHtmlText(subject)}</h1>
+    ${lines.map((line) => paragraph(escapeHtmlText(line))).join("")}
+    ${renderEmailButton(APP_ADMIN_REVIEW_URL, copy.button)}
+    <p class="slock-muted" style="margin: 0; color: ${SLOCK_MUTED}; font-size: 13px; line-height: 1.5;">${escapeHtmlText(copy.cadence)}</p>
+  `, {
+    footerHtml: `
+          <tr>
+            <td style="padding-top: 24px; text-align: center;">
+              <p class="slock-muted" style="margin: 0; color: ${SLOCK_MUTED}; font-size: 12px; line-height: 1.5;">${escapeHtmlText(copy.footer)}</p>
+            </td>
+          </tr>`,
+  });
+  const text = [subject, "", ...lines, "", `${copy.button}: ${APP_ADMIN_REVIEW_URL}`, "", copy.cadence, "", copy.footer].join("\n");
+  return { subject, html, text };
+}
+
+/** One recipient per email (no one sees the others' addresses). `idempotencyKey` makes a retried send a no-op at the provider. */
+export async function sendAppAdminReviewDigestEmail(to: string, input: AppAdminReviewDigestEmailInput, idempotencyKey: string): Promise<string | null> {
+  const { subject, html, text } = renderAppAdminReviewDigestEmail(input);
+  return sendEmail(to, `${subject} — ${BRAND_NAME}`, html, { text, idempotencyKey });
 }
 
 function onboardingReplyToEmail(): string {
@@ -1026,7 +1155,7 @@ export function renderDeviceGrantEmailHtml(rawName: string, event: DeviceGrantEm
     ? `You approved a device login that added ${machine} to the server <strong>${serverName}</strong>. That machine now has its own key for this server only; it can't act for your account anywhere else.`
     : `You approved a device login that gave a program a key for the agent <strong>${agent}</strong> on <strong>${serverName}</strong>. The key acts as that agent only, not as you.`;
   const undo = revokeToken
-    ? "If you didn't do this, or someone asked you to approve it, revoke this machine now: that revokes its key and its agents' keys, and disconnects it. Your other computers are not affected. Then change or reset your password."
+    ? "If you didn't do this, or someone asked you to approve it, revoke this machine now: that revokes its key and its agents' keys, and disconnects it. Its agents go offline until they're moved to another computer or the machine is added again. Your other computers are not affected. Then change or reset your password."
     : event === "computer_attach"
       ? "If you didn't do this, or someone asked you to approve it, remove the machine from the server's Computers page now: that revokes its key and its agents' keys. Then change or reset your password."
       : "If you didn't do this, or someone asked you to approve it, revoke the key in the agent's credentials now. Then change or reset your password.";
@@ -1651,7 +1780,7 @@ export function renderLegacyMachineMovedEmail(rawName: string, input: { machineN
 export function renderComputerKeyReplacedByOtherEmail(rawName: string, input: { computerName: string; replacedByName: string; server: { name: string; slug: string } }): { subject: string; html: string; text: string } {
   const subject = `${input.replacedByName} replaced the key of your Computer ${input.computerName}`;
   const lines = [
-    `${input.replacedByName} set up ${input.computerName} again on ${input.server.name}. It is a Computer you connected; its key was replaced, so it no longer connects with the key you set it up with.`,
+    `${input.replacedByName} set up ${input.computerName} again on ${input.server.name}. It is a Computer you attached; its key was replaced, so it no longer connects with the key you set it up with.`,
     `If you did not expect this, ask an admin of ${input.server.name}.`,
   ];
   const url = `${appUrl()}/s/${encodeURIComponent(input.server.slug)}/computers`;
@@ -1669,6 +1798,47 @@ export function renderComputerKeyReplacedByOtherEmail(rawName: string, input: { 
 export async function sendComputerKeyReplacedByOtherEmail(to: string, name: string, input: { computerName: string; replacedByName: string; server: { name: string; slug: string } }): Promise<void> {
   const { subject, html, text } = renderComputerKeyReplacedByOtherEmail(name, input);
   await sendEmail(to, subject, html, { text });
+}
+
+/**
+ * To each owner and admin of a server: a Computer a person attached there was
+ * disconnected because they are deleting their account (on someone else's
+ * machine; accountDeletion/requests.ts revokeComputersOfDeletedAccount), or
+ * because an owner or admin (`removedByName`) removed them and disconnected
+ * the Computers they named (serverService.ts, `member_removed_by_admin`).
+ * Its agents (if any) stay offline until someone moves them; the Computer cannot be
+ * reconnected (setting it up again makes a new one). Names the Computer, the
+ * person, who removed them, and how many agents (computerDetachedNotices.ts).
+ */
+export type ComputerStoppedEmail = { departedName: string; removedByName?: string; computerName: string; agentCount: number; server: { name: string; slug: string } };
+
+export function renderComputerStoppedEmail(rawName: string, input: ComputerStoppedEmail): { subject: string; html: string; text: string } {
+  const subject = `${input.departedName}'s Computer ${input.computerName} stopped`;
+  const agents = input.agentCount === 1 ? "1 agent" : `${input.agentCount} agents`;
+  const why = input.removedByName
+    ? `${input.removedByName} removed ${input.departedName} from ${input.server.name}, and with them the Computer ${input.computerName} they attached there was disconnected. It can't be reconnected: setting it up again adds a new Computer.`
+    : `${input.departedName} is deleting their ${BRAND_NAME} account, so the Computer ${input.computerName} they attached to ${input.server.name} was disconnected. It stays disconnected even if they cancel.`;
+  // A Computer with no agents on it: nothing is offline, so no sentence about it.
+  const lines = input.agentCount === 0 ? [why] : [
+    why,
+    `${agents} on it ${input.agentCount === 1 ? "is" : "are"} offline until someone moves ${input.agentCount === 1 ? "it" : "them"} to another computer.`,
+  ];
+  const url = `${appUrl()}/s/${encodeURIComponent(input.server.slug)}/computers`;
+  const paragraph = (inner: string) => `<p style="margin: 0 0 12px 0; color: ${SLOCK_INK}; font-size: 16px; line-height: 1.5;">${inner}</p>`;
+  const html = renderEmailLayout(`
+    <h1 style="margin: 0 0 16px 0; color: ${SLOCK_INK}; font-size: 22px; font-weight: bold;">${escapeHtmlText(subject)}</h1>
+    ${paragraph(`Hey ${escapeHtmlText(rawName)},`)}
+    ${lines.map((line) => paragraph(escapeHtmlText(line))).join("")}
+    ${renderEmailButton(url, "Open Computers")}
+  `);
+  const text = [`Hey ${rawName},`, "", ...lines.flatMap((line) => [line, ""]), `Open Computers: ${url}`].join("\n");
+  return { subject, html, text };
+}
+
+/** `idempotencyKey`: one per Computer and recipient, so a retried notice is not mailed twice. */
+export async function sendComputerStoppedEmail(to: string, name: string, input: ComputerStoppedEmail, idempotencyKey: string): Promise<void> {
+  const { subject, html, text } = renderComputerStoppedEmail(name, input);
+  await sendEmail(to, subject, html, { text, idempotencyKey });
 }
 
 export async function sendLegacyMachineMovedEmail(to: string, name: string, input: { machineName: string; movedByName: string; server: { name: string; slug: string } }): Promise<void> {
@@ -1903,6 +2073,35 @@ export async function sendPrepaidProReminderEmail(to: string, name: string, inpu
   return sendEmail(to, subject, html, { text, idempotencyKey });
 }
 
+/** One piece of a plain letter: a small heading or a paragraph, as plain text (escaped when rendered). */
+export type LetterBlock = { heading: string } | { paragraph: string };
+
+/** A letter with no button: headings and paragraphs in the standard layout, and the same as plain text. */
+export function renderLetterEmail(blocks: readonly LetterBlock[]): { html: string; text: string } {
+  const html = renderEmailLayout(blocks.map((block) => "heading" in block
+    ? `<h2 style="margin: 24px 0 8px 0; color: ${SLOCK_INK}; font-size: 18px; font-weight: bold; line-height: 24px;">${escapeHtmlText(block.heading)}</h2>`
+    : `<p style="margin: 0 0 12px 0; color: ${SLOCK_INK}; font-size: 16px; line-height: 1.5;">${escapeHtmlText(block.paragraph)}</p>`).join("\n"));
+  const text = blocks.map((block) => ("heading" in block ? block.heading : block.paragraph)).join("\n\n");
+  return { html, text: `${text}\n` };
+}
+
+/** The sender of paid-plan mail (paidLifecycleContracts.ts): replies go to contact@raft.build. */
+export const BILLING_NOTICE_FROM = "Raft <notifications@raft.build>";
+export const BILLING_NOTICE_REPLY_TO = "contact@raft.build";
+
+/**
+ * A billing notice that is already rendered (the Pro pricing notice,
+ * proPricingNoticeEmail.ts). Returns the provider's email id; `idempotencyKey`
+ * makes a retried send a no-op at the provider.
+ */
+export async function sendBillingNoticeEmail(
+  to: string,
+  email: { subject: string; html: string; text: string },
+  idempotencyKey?: string,
+): Promise<string | null> {
+  return sendEmail(to, email.subject, email.html, { text: email.text, from: BILLING_NOTICE_FROM, replyTo: BILLING_NOTICE_REPLY_TO, idempotencyKey });
+}
+
 export type AgentsHandedOverEmail = {
   /** The deleted person's name, read before the account was scrubbed. */
   deletedName: string;
@@ -2042,6 +2241,12 @@ export type ExternalChannelInviteEmailInput = {
   serverName: string;
   token: string;
   expiresInDays: number;
+  /**
+   * A member of the host server's invite (sent_to_host_member): the send
+   * added them to the channel (or they were in it), so the email says they
+   * are in it already and offers only connecting a server of theirs.
+   */
+  sentToHostMember?: boolean;
 };
 
 /** Where an external channel invite's link lands (the accept page ships with P2a-2). */
@@ -2049,7 +2254,8 @@ export function externalChannelInviteUrl(token: string): string {
   return `${appUrl()}/external-invite/${encodeURIComponent(token)}`;
 }
 
-export function externalChannelInviteSubject(input: Pick<ExternalChannelInviteEmailInput, "inviterName" | "channelName" | "serverName">): string {
+export function externalChannelInviteSubject(input: Pick<ExternalChannelInviteEmailInput, "inviterName" | "channelName" | "serverName" | "sentToHostMember">): string {
+  if (input.sentToHostMember) return `You're in #${input.channelName} in ${input.serverName}: connect your server on ${BRAND_NAME}`;
   return `${input.inviterName} invited you to #${input.channelName} in ${input.serverName} on ${BRAND_NAME}`;
 }
 
@@ -2059,6 +2265,19 @@ export function renderExternalChannelInviteEmailHtml(input: ExternalChannelInvit
   const inviterName = escapeHtmlText(input.inviterName);
   const channelName = escapeHtmlText(input.channelName);
   const serverName = escapeHtmlText(input.serverName);
+  if (input.sentToHostMember) {
+    // A host member's (design: Kirby): never "you can join"; they are in the
+    // channel already. Never who added them: also sent to members who were in
+    // it. The layout's own footer: their address is a Raft account's.
+    return renderEmailLayout(`
+    <h1 style="margin: 0 0 16px 0; color: ${SLOCK_INK}; font-size: 22px; font-weight: bold;">You're in #${channelName}</h1>
+    <p style="margin: 0 0 8px 0; color: ${SLOCK_INK}; font-size: 16px; line-height: 1.5;">You're in <strong>#${channelName}</strong> in <strong>${serverName}</strong>.</p>
+    <p style="margin: 0; color: ${SLOCK_INK}; font-size: 16px; line-height: 1.5;">If your team uses ${BRAND_NAME} too, you can connect your server to bring in your teammates and agents.</p>
+    ${renderEmailButton(url, "Connect a server")}
+    <p class="slock-muted" style="margin: 0 0 4px 0; color: ${SLOCK_MUTED}; font-size: 13px; line-height: 1.5;">Or copy this link: <a class="slock-link" href="${url}" style="color: ${SLOCK_LINK}; word-break: break-all;">${url}</a></p>
+    <p class="slock-muted" style="margin: 0; color: ${SLOCK_MUTED}; font-size: 13px;">This invite expires in ${input.expiresInDays} days.</p>
+  `);
+  }
   return renderEmailLayout(`
     <h1 style="margin: 0 0 16px 0; color: ${SLOCK_INK}; font-size: 22px; font-weight: bold;">You're invited!</h1>
     <p style="margin: 0 0 8px 0; color: ${SLOCK_INK}; font-size: 16px; line-height: 1.5;"><strong>${inviterName}</strong> invited you to <strong>#${channelName}</strong> in <strong>${serverName}</strong> on ${BRAND_NAME}.</p>

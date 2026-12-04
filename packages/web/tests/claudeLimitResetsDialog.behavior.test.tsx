@@ -191,9 +191,7 @@ function claudeCard(claudeLimitReset: SurfaceClaudeLimitReset) {
         result={{ state: "fresh", snapshot: claudeSnapshot(claudeLimitReset.atFiveHourLimit) }}
         loading={false}
         loadError={false}
-        refreshState="idle"
-        cooldownLeftMs={0}
-        onRefresh={() => {}}
+        check={{ state: "idle", due: true, answerFlash: 0, onCheck: () => {}, onRetryRead: () => {} }}
         auth={null}
         runtimeName="Claude Code"
         limitReset={null}

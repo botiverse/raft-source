@@ -569,6 +569,23 @@ test("sendMessage names the agents the message was delivered to, as the CLI does
   assert.equal(uncounted.text, "Message sent to #general. Message ID: m-8");
 });
 
+test("sendMessage names an agent on a retired runtime apart from those it was delivered to: it can't start", async () => {
+  const sent = await sendMessage(client(() => Response.json({
+    ok: true,
+    state: "sent",
+    messageId: "m-9",
+    deliveredToAgents: ["Otter"],
+    notStartedAgents: [{ name: "Kimmy", reason: "runtime_retired", runtime: "Kimi CLI" }],
+  })), { target: "#general", content: "hi" });
+  assert.ok(sent.ok && sent.state === "sent");
+  assert.deepEqual(sent.data.notStartedAgents, [{ name: "Kimmy", reason: "runtime_retired", runtime: "Kimi CLI" }]);
+  assert.equal(
+    sent.text,
+    "Message sent to #general. Message ID: m-9\nDelivered to 1 agent: Otter.\n"
+      + "@Kimmy can't start: Kimi CLI is no longer supported. Its owner has to switch its runtime; until then, what you send waits unread.",
+  );
+});
+
 test("sendMessage retries a request that never reached the Server, with the same key, and gives up after three attempts", async () => {
   const calls: Array<{ method: string; path: string; body: unknown }> = [];
   let attempts = 0;
@@ -600,6 +617,20 @@ test("sendMessage maps a reused idempotency key to a typed error with the Server
   assert.equal(outcome.error.nextAction, "Use a new key.");
   assert.equal(outcome.error.retryable, false);
   assert.match(outcome.text, /^Error: /);
+});
+
+test("a scope deny (403 with requiredScope) is SCOPE_DENIED: the Server's sentence with the scope it names, as the CLI shows it", async () => {
+  const api = client(() => Response.json({ error: "missing required scope", requiredScope: "message:send", reason: "missing_scope" }, { status: 403 }));
+  const outcome = await sendMessage(api, { target: "#general", content: "hi" });
+  assert.equal(outcome.ok, false);
+  if (outcome.ok) return;
+  assert.equal(outcome.error.code, "SCOPE_DENIED");
+  assert.equal(outcome.error.message, "missing required scope: `message:send`");
+  assert.equal(outcome.error.retryable, false);
+
+  // A 403 without requiredScope is not a scope deny.
+  const other = await sendMessage(client(() => Response.json({ error: "Not a member of this channel" }, { status: 403 })), { target: "#general", content: "hi" });
+  assert.equal(other.ok ? null : other.error.code, "HTTP_ERROR");
 });
 
 // ── tasks ────────────────────────────────────────────────────────────────
@@ -734,4 +765,32 @@ test("readHistory retains bare camelCase messages using the returned conversatio
     assert.equal(message.sender.name, "richard");
     assert.equal(message.content, "owner asks for feedback help");
   }
+});
+
+test("listInbox: the conversations a person waits in come first, under their label, and the header says so", async () => {
+  const now = Date.parse("2026-11-23T12:00:00.000Z");
+  const row = (target: string, fields: Record<string, unknown>) => ({ target, kind: "conversation", unread: 1, mentions: 0, latestSender: { name: "builder", type: "agent" }, preview: null, previewTruncated: false, firstUnreadAt: null, latestAt: "2026-11-23T11:59:00.000Z", preLaunch: false, ...fields });
+  const api = client(() => Response.json({
+    view: "unread",
+    items: [],
+    rows: [
+      row("#airwing", {}),
+      row("dm:@amida", { conversationKind: "dm", latestSender: { name: "amida", type: "user" }, waitingSince: "2026-11-23T10:48:00.000Z" }),
+    ],
+    hasMore: false,
+    nextBeforeSeq: null,
+    totals: { conversations: 2, dms: 1, mentions: 0 },
+    waiting: { conversations: 1, longestSince: "2026-11-23T10:48:00.000Z" },
+  }), []);
+  const outcome = await listInbox(api, {}, { nowMs: now });
+  assert.equal(outcome.ok, true);
+  if (!outcome.ok) return;
+  const lines = outcome.text.split("\n");
+  assert.deepEqual(lines.slice(0, 3), [
+    "Inbox: 2 unread conversations; a person waiting on you in 1 conversation, longest 1h 12m.",
+    "Waiting on you, longest first:",
+    "dm:@amida · waiting 1h 12m · 1 unread · latest @amida 1m ago",
+  ]);
+  assert.ok(lines.includes("Everything else, newest first:"));
+  assert.deepEqual(outcome.next?.args, { target: "dm:@amida" });
 });

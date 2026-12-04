@@ -6,7 +6,7 @@ import { initialsForApp } from "../../login-with-raft/appInitials";
 import { useTimeFormatter } from "../../../hooks/useTimeFormatter";
 import type { AppLogin } from "./appLoginsApi";
 
-/** One App the person signed in to with Raft, a row of the section's ListRowGroup: logo, name, when, and Revoke. */
+/** One App the person signed in to with Raft (or that knows them through its card), a row of the section's ListRowGroup: logo, name, when, and Revoke. */
 export function AppLoginRow({ login, onRevoke, revokeRef }: {
   login: AppLogin;
   onRevoke: (login: AppLogin) => void;
@@ -30,7 +30,10 @@ export function AppLoginRow({ login, onRevoke, revokeRef }: {
       <ListRowBody>
         <ListRowTitle>{login.name}</ListRowTitle>
         <ListRowDescription>
-          {formatMessage({ id: "settings.account.appLogins.signedIn" }, { date: formatCompactDate(login.grantedAt) })}
+          {formatMessage(
+            { id: login.kind === "card" ? "settings.account.appLogins.usedCard" : "settings.account.appLogins.signedIn" },
+            { date: formatCompactDate(login.grantedAt) },
+          )}
         </ListRowDescription>
       </ListRowBody>
       <Button

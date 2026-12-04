@@ -15,17 +15,19 @@
  *   write status / decision / transports / first_failure / latency_ms
  */
 import type { Server as SocketServer } from "socket.io";
-import { randomInt } from "node:crypto";
+import { randomInt, randomUUID } from "node:crypto";
 import { setTimeout as sleepTimer, setImmediate as waitUntilNextTurn } from "node:timers/promises";
 import { and, asc, desc, eq, exists, gt, inArray, isNull, lt, or, sql, type SQL } from "drizzle-orm";
 import { mapWithConcurrency } from "../../lib/mapWithConcurrency";
 import { oncePushLagObserver } from "../../metrics";
 import {
   DEFAULT_NOTIFICATION_ACCOUNT_SETTINGS,
+  isAgentLoungeSlug,
   isNotificationCategory,
   noopTracer,
   notificationMobileDelayMs,
   setClockInterval,
+  traceSampled,
   type NotificationAccountSettings,
   type NotificationCategory,
   type Tracer,
@@ -49,13 +51,14 @@ import {
   users,
 } from "../../db/schema";
 import { UUID_RE } from "../../lib/messageId";
-import { addTraceEvent, errorClassOf, runWithTraceSpan } from "../../tracing/semanticTrace";
+import { addTraceEvent, errorClassOf, getCurrentTraceSpan, runWithTraceSpan } from "../../tracing/semanticTrace";
+import { getLoungeAgentDisplayNames } from "../agentLoungeService";
 import { withChannelWriterFence } from "../channelConversionFenceService";
 import { getJointThreadProjectionByLocalThread, getMessageStorageChannelIdWithExecutor, resolveConversationRoot } from "../channelService";
 import { onlineMoveOtherChannelSql } from "../channelConversionReadScope";
 import { resolveJointHumanEntrySql } from "../jointHumanMembershipAccess";
 import { systemMessageNotificationEvent } from "../systemMessageBornReadRegistry";
-import { alertBadge, loadLastSentBadges, loadNotificationBadges, rememberSentBadge, serverBadgeOf, type NotificationBadge } from "./badge";
+import { alertBadge, badgeTraceAttrs, loadLastSentBadges, loadNotificationBadges, rememberSentBadge, serverBadgeOf, type NotificationBadge } from "./badge";
 import {
   buildNotification,
   parseNotificationNoticePayload,
@@ -79,6 +82,7 @@ import {
   type MobileDeferralRow,
 } from "./mobileDeferral";
 import { loadMultiServerUserIds, loadNotificationPolicyPrefs } from "./settings";
+import { pushDeliverySampleTargetKey, resolvePushDeliverySampleRates } from "./pushDeliverySampling";
 import { apnsAlertRequest, apnsBackgroundRequest, apnsTransport } from "./transports/apns";
 import { emitDesktopNotification, emitDesktopNotificationWithAck } from "./transports/desktopSocket";
 import { fcmAlertMessage, fcmBackgroundMessage, fcmTransport } from "./transports/fcm";
@@ -142,6 +146,10 @@ export interface NotificationDispatchRuntime {
   clearInterval(handle: unknown): void;
   /** How long a desktop alert waits for acks (DESKTOP_ACK_TIMEOUT_MS). */
   desktopAckTimeoutMs: number;
+  /** Uniform [0, 1) draw for `trace_sample.mobile.push_delivery` sampling. */
+  random(): number;
+  /** Random UUID generator for sampled push `delivery_id` values. */
+  randomUuid(): string;
 }
 
 const tasksInFlight = new Set<Promise<void>>();
@@ -180,6 +188,8 @@ function defaultRuntime(): NotificationDispatchRuntime {
     setInterval: (fn, ms) => setClockInterval(fn, ms),
     clearInterval: (handle) => clearInterval(handle as ReturnType<typeof setInterval>),
     desktopAckTimeoutMs: DESKTOP_ACK_TIMEOUT_MS,
+    random: () => Math.random(),
+    randomUuid: () => randomUUID(),
   };
 }
 
@@ -530,10 +540,13 @@ export async function sendMobileBackgroundPush(
   registration: MobileRegistrationTarget,
   push: MobileBackgroundPush,
   executor: DatabaseExecutor,
+  /** The last badge the user's phones were sent (Redis `notif-badge:`), for the trace only. */
+  badgePrevSent?: number,
 ): Promise<ExternalDeliveryOutcome> {
+  const trace = { push_type: push.type, ...badgeTraceAttrs(push.type, push.badge, push.badge, badgePrevSent) };
   const outcome = registration.provider === "apns"
-    ? await deliverExternalWithRetry("apns", () => apnsTransport.send(registration, apnsBackgroundRequest(push)), apnsTransport, { push_type: push.type }, mobileTargetContext(registration))
-    : await deliverExternalWithRetry("fcm", () => fcmTransport.send(registration, fcmBackgroundMessage(push)), fcmTransport, { push_type: push.type }, mobileTargetContext(registration));
+    ? await deliverExternalWithRetry("apns", () => apnsTransport.send(registration, apnsBackgroundRequest(push)), apnsTransport, trace, mobileTargetContext(registration))
+    : await deliverExternalWithRetry("fcm", () => fcmTransport.send(registration, fcmBackgroundMessage(push)), fcmTransport, trace, mobileTargetContext(registration));
   if (outcome.outcome === "terminal") await revokeMobileRegistration(registration.id, outcome.failure.reason, executor);
   return outcome;
 }
@@ -747,6 +760,7 @@ async function loadMessageEvent(executor: DatabaseExecutor, row: NotificationOut
   } else {
     conversation = { surface: channel.type === "dm" ? "dm" : "channel", channelId: channel.id, channelName: channel.type === "dm" ? null : channel.name };
   }
+  await withLoungeAgentName(executor, conversation);
   // A conversation nested under another sub-conversation (a thread started in
   // a thread or a task conversation) has a parent that is not a root, and
   // receiversWithoutAccess only rechecks root types: recheck against the root,
@@ -779,6 +793,25 @@ async function loadMessageEvent(executor: DatabaseExecutor, row: NotificationOut
     levelChannelSeq,
     accessChannel,
   };
+}
+
+/**
+ * An Agent Lounge (the conversation, or a thread's / task's parent) is
+ * labelled by its agent's display name, not its `_lounge-…` slug: one lookup,
+ * made only when that channel's name is in the reserved lounge form.
+ */
+async function withLoungeAgentName(executor: DatabaseExecutor, conversation: NotificationConversation): Promise<void> {
+  const loungeName = async (channel: { id: string; name: string | null } | null) =>
+    channel?.name && isAgentLoungeSlug(channel.name)
+      ? (await getLoungeAgentDisplayNames([channel.id], executor)).get(channel.id) ?? null
+      : null;
+  if (conversation.surface === "channel") {
+    const agentName = await loungeName({ id: conversation.channelId, name: conversation.channelName });
+    if (agentName) conversation.loungeAgentName = agentName;
+  } else if (conversation.surface === "thread" || conversation.surface === "task") {
+    const agentName = await loungeName(conversation.parent);
+    if (agentName && conversation.parent) conversation.parent = { ...conversation.parent, loungeAgentName: agentName };
+  }
 }
 
 async function loadEvent(executor: DatabaseExecutor, row: NotificationOutboxRow, eventKey: string): Promise<LoadedEvent | null> {
@@ -1142,6 +1175,14 @@ async function deliverPrepared(
     new Promise<void>((resolve) => { headStartTimer = setTimeout(resolve, BADGE_HEAD_START_MS); }),
   ]).finally(() => clearTimeout(headStartTimer));
 
+  // Resolve push delivery sample rates once per group via the 30 s per-process cache
+  // (zero per-push DB queries; missing/disabled flag resolves globally to 0).
+  const pushSampleRates = await resolvePushDeliverySampleRates(
+    prepared
+      .filter((entry) => entry.decision.kind === "notify" && entry.built !== null)
+      .map((entry) => ({ userId: entry.row.receiverId, serverId: entry.row.serverId })),
+  );
+
   for (const entry of prepared) {
     const { row, decision } = entry;
     const userId = row.receiverId;
@@ -1160,6 +1201,8 @@ async function deliverPrepared(
       continue;
     }
     const built = entry.built;
+    const pushSampleRate = pushSampleRates.get(pushDeliverySampleTargetKey(userId, row.serverId)) ?? 0;
+    const sampled = traceSampled(pushSampleRate, runtime.random);
     // slock_message_push_lag_seconds: once per row per receiver class, at its
     // first send. Message rows only (a notice's createdAt is not a message's).
     const pushLagCreatedAt = row.messageId ? built.envelope.createdAt : null;
@@ -1231,9 +1274,36 @@ async function deliverPrepared(
       if (plan.mobileSocket) {
         external.push({ lane: "socket", task: async () => {
           if (!(await claimNotificationSend(row.id, "mobileSocket", "socket"))) return;
+          const deliveryId = sampled ? runtime.randomUuid() : undefined;
+          const started = runtime.now();
+          const baseAttrs = {
+            transport: "mobile_socket",
+            category: built.envelope.category,
+            attempt: 1,
+            sampled,
+            deferred: false,
+            phone_alert: plan.mobileAlert,
+            ...(deliveryId ? { delivery_id: deliveryId } : {}),
+          };
           try {
-            emitMobileNotification(io, userId, mobileSocketPayload(built, appUrl ?? "", { phoneAlert: plan.mobileAlert }));
+            emitMobileNotification(io, userId, mobileSocketPayload(built, appUrl ?? "", {
+              phoneAlert: plan.mobileAlert,
+              ...(deliveryId ? { deliveryId } : {}),
+            }));
+            addTraceEvent("notification.transport.attempt", {
+              ...baseAttrs,
+              status: "sent",
+              reason: null,
+              duration_ms: runtime.now() - started,
+            });
           } catch (error) {
+            addTraceEvent("notification.transport", {
+              ...baseAttrs,
+              outcome: "failed",
+              reason: failureReason(error),
+              http_status: null,
+              duration_ms: runtime.now() - started,
+            });
             await releaseNotificationSend(row.id, "mobileSocket", "socket");
             throw error;
           }
@@ -1287,9 +1357,19 @@ async function deliverPrepared(
         const userBadge = badges.get(userId);
         const badge = alertBadge(userBadge?.total);
         const serverBadge = serverBadgeOf(userBadge, row.serverId);
-        const outcome = await sendOnce(row.id, registration.provider, registration.id, () => registration.provider === "apns"
-          ? deliverExternalWithRetry("apns", () => apnsTransport.send(registration, apnsAlertRequest(built, badge, { serverBadge, previewKeySet: registration.previewKeySet })), apnsTransport, { category: built.envelope.category }, mobileTargetContext(registration))
-          : deliverExternalWithRetry("fcm", () => fcmTransport.send(registration, fcmAlertMessage(built, badge, { serverBadge, previewKeySet: registration.previewKeySet })), fcmTransport, { category: built.envelope.category }, mobileTargetContext(registration)));
+        const outcome = await sendOnce(row.id, registration.provider, registration.id, () => {
+          const deliveryId = sampled ? runtime.randomUuid() : undefined;
+          const traceAttrs = {
+            category: built.envelope.category,
+            sampled,
+            deferred: false,
+            ...(deliveryId ? { delivery_id: deliveryId } : {}),
+            ...badgeTraceAttrs("alert", userBadge?.total, badge, inputs.lastBadges.get(userId)),
+          };
+          return registration.provider === "apns"
+            ? deliverExternalWithRetry("apns", () => apnsTransport.send(registration, apnsAlertRequest(built, badge, { serverBadge, previewKeySet: registration.previewKeySet, ...(deliveryId ? { deliveryId } : {}) })), apnsTransport, traceAttrs, mobileTargetContext(registration))
+            : deliverExternalWithRetry("fcm", () => fcmTransport.send(registration, fcmAlertMessage(built, badge, { serverBadge, previewKeySet: registration.previewKeySet, ...(deliveryId ? { deliveryId } : {}) })), fcmTransport, traceAttrs, mobileTargetContext(registration));
+        });
         if (!outcome) return;
         if (outcome.outcome === "sent") {
           notePushedToPhone();
@@ -1384,7 +1464,7 @@ async function deliverPrepared(
     const serverBadge = serverBadgeOf(userBadge, sync.serverId);
     for (const registration of targets) {
       syncs.push({ lane: registration.provider, task: async () => {
-        const outcome = await sendMobileBackgroundPush(registration, { type: "sync", badge, serverId: sync.serverId, serverBadge }, db);
+        const outcome = await sendMobileBackgroundPush(registration, { type: "sync", badge, serverId: sync.serverId, serverBadge }, db, inputs.lastBadges.get(sync.userId));
         if (outcome.outcome === "sent") sync.result.counts.sync += 1;
         else if (outcome.outcome === "terminal") { sync.result.counts.revoked += 1; sync.result.firstFailure ??= outcome.failure; }
         else if (outcome.outcome === "failed") noteFailure(sync.result, outcome.failure);
@@ -1782,15 +1862,28 @@ async function fireMobileDeferral(deferral: MobileDeferralRow): Promise<void> {
 
   const registrations = ((await loadMobileRegistrations([userId], db)).get(userId) ?? []).filter(mobileDeviceAlertsAllowed);
   if (registrations.length === 0) return skip("no_device");
-  const userBadge = (await loadNotificationBadges([userId], db)).get(userId);
+  const [badges, lastBadges] = await Promise.all([loadNotificationBadges([userId], db), loadLastSentBadges([userId])]);
+  const userBadge = badges.get(userId);
   const badge = alertBadge(userBadge?.total);
   const serverBadge = serverBadgeOf(userBadge, row.serverId);
+  const pushSampleRates = await resolvePushDeliverySampleRates([{ userId, serverId: row.serverId }]);
+  const sampled = traceSampled(pushSampleRates.get(pushDeliverySampleTargetKey(userId, row.serverId)) ?? 0, runtime.random);
   let sent = 0;
   let failure: NotificationFailure | null = null;
   for (const registration of registrations) {
-    const outcome = await sendOnce(row.id, registration.provider, registration.id, () => registration.provider === "apns"
-      ? deliverExternalWithRetry("apns", () => apnsTransport.send(registration, apnsAlertRequest(built, badge, { serverBadge, previewKeySet: registration.previewKeySet })), apnsTransport, { category: built.envelope.category }, mobileTargetContext(registration))
-      : deliverExternalWithRetry("fcm", () => fcmTransport.send(registration, fcmAlertMessage(built, badge, { serverBadge, previewKeySet: registration.previewKeySet })), fcmTransport, { category: built.envelope.category }, mobileTargetContext(registration)));
+    const outcome = await sendOnce(row.id, registration.provider, registration.id, () => {
+      const deliveryId = sampled ? runtime.randomUuid() : undefined;
+      const traceAttrs = {
+        category: built.envelope.category,
+        sampled,
+        deferred: true,
+        ...(deliveryId ? { delivery_id: deliveryId } : {}),
+        ...badgeTraceAttrs("alert", userBadge?.total, badge, lastBadges.get(userId)),
+      };
+      return registration.provider === "apns"
+        ? deliverExternalWithRetry("apns", () => apnsTransport.send(registration, apnsAlertRequest(built, badge, { serverBadge, previewKeySet: registration.previewKeySet, ...(deliveryId ? { deliveryId } : {}) })), apnsTransport, traceAttrs, mobileTargetContext(registration))
+        : deliverExternalWithRetry("fcm", () => fcmTransport.send(registration, fcmAlertMessage(built, badge, { serverBadge, previewKeySet: registration.previewKeySet, ...(deliveryId ? { deliveryId } : {}) })), fcmTransport, traceAttrs, mobileTargetContext(registration));
+    });
     if (!outcome) continue;
     if (outcome.outcome === "sent") sent += 1;
     else if (outcome.outcome === "terminal") {
@@ -1844,7 +1937,8 @@ export function nextDeferralStep(
 export async function drainMobileDeferrals(batchSize = MOBILE_DEFERRAL_BATCH_SIZE): Promise<number> {
   const db = getDb();
   const due = await claimDueMobileDeferrals(db, runtime.now(), batchSize);
-  await runBounded(due.map((deferral) => async () => {
+  if (due.length === 0) return 0;
+  const fireAll = () => runBounded(due.map((deferral) => async () => {
     try {
       await fireMobileDeferral(deferral);
     } catch (err) {
@@ -1852,6 +1946,24 @@ export async function drainMobileDeferrals(batchSize = MOBILE_DEFERRAL_BATCH_SIZ
       console.error("[Notifications] Held phone alert failed:", err instanceof Error ? err.message : String(err));
     }
   }), NOTIFICATION_BOOKKEEPING_CONCURRENCY);
+  if (!getCurrentTraceSpan() && drainTracer !== noopTracer) {
+    const span = drainTracer.startSpan("server.notification.outbox.drain", {
+      surface: "server",
+      kind: "internal",
+      attrs: { trigger: "mobile_deferral", claimed_count: due.length },
+    });
+    try {
+      await runWithTraceSpan(span, fireAll, drainTracer);
+      span.end("ok");
+    } catch (error) {
+      const errorClass = errorClassOf(error);
+      span.addEvent("error", { error_class: errorClass });
+      span.end("error", { attrs: { error_class: errorClass } });
+      throw error;
+    }
+  } else {
+    await fireAll();
+  }
   return due.length;
 }
 

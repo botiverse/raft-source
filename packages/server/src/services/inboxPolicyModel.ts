@@ -1,6 +1,6 @@
 import {
-  ACTIVITY_UNCOUNTED_SYSTEM_SUBTYPES,
   formatInboxScopeCorruptionLine,
+  messageCountsAsUnreadActivity,
   makeInboxScopeReadFrontier,
   type InboxScopeCursorCorruption,
   type InboxScopeCursorRow,
@@ -32,6 +32,8 @@ export type InboxPolicyMessage = {
   messageType?: "chat" | "system";
   /** A system message's subtype; a noise subtype (shared ACTIVITY_UNCOUNTED_SYSTEM_SUBTYPES) never counts. */
   systemSubtype?: string | null;
+  /** `messages.counts_unread`; false never counts (shared messageCountsAsUnreadActivity). Absent: true. */
+  countsUnread?: boolean;
   /** Who caused a system message: the receiver's own never counts for them. */
   causalActorType?: string | null;
   causalActorId?: string | null;
@@ -670,7 +672,7 @@ function countsForReceiver(model: InboxPolicyModel, message: InboxPolicyMessage)
   if (message.senderType === currentReceiverType && message.senderId === currentReceiverId) return false;
   if (message.messageType !== "system") return true;
   if (message.causalActorType === currentReceiverType && message.causalActorId === currentReceiverId) return false;
-  return message.systemSubtype == null || !ACTIVITY_UNCOUNTED_SYSTEM_SUBTYPES.includes(message.systemSubtype);
+  return messageCountsAsUnreadActivity(message, currentReceiverType);
 }
 
 function unreadMessages(model: InboxPolicyModel, channelId: string): InboxPolicyMessage[] {

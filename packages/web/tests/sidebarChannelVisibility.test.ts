@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import type { Channel } from "../src/store/channelStore";
+import { channelKindIconProps } from "../src/components/channel/channelKind";
 import {
   filterSidebarChannelsByMembership,
+  isExternalMembersChannel,
+  isSidebarExternalSectionChannel,
+  sidebarChannelHomeSectionKey,
   readSidebarJoinedChannelsOnly,
   sidebarJoinedChannelsOnlyStorageKey,
   shouldShowSidebarChannelEmptyState,
@@ -75,4 +79,25 @@ test("sidebar visibility persistence tolerates unavailable storage and server id
 test("sidebar empty state appears only after the active view has no channels", () => {
   assert.equal(shouldShowSidebarChannelEmptyState([]), true);
   assert.equal(shouldShowSidebarChannelEmptyState([channel("joined", true)]), false);
+});
+
+test("a Slack channel sits in External and its icon carries the Slack mark, not the external arrow", () => {
+  const bridge = { provider: "slack", providerConversationId: "C1", state: "active" } as const;
+  const slackPublic = { type: "channel", bridge } as const;
+  const slackPrivate = { type: "private", bridge } as const;
+  const plain = { type: "private" } as const;
+
+  // stdrc, #proj-raft-ui:5609bab0: people outside the server read it, so External.
+  assert.equal(isSidebarExternalSectionChannel(slackPublic), true);
+  assert.equal(isSidebarExternalSectionChannel(slackPrivate), true);
+  assert.equal(isSidebarExternalSectionChannel(plain), false);
+  assert.equal(sidebarChannelHomeSectionKey(slackPrivate), "system:joint");
+  assert.equal(sidebarChannelHomeSectionKey(plain), "system:channels");
+
+  // Its details don't tag it External: nobody from outside is a member.
+  assert.equal(isExternalMembersChannel(slackPrivate), false);
+
+  assert.deepEqual(channelKindIconProps(slackPublic, false), { type: "channel", onPublicPage: false, external: false, slack: true });
+  assert.deepEqual(channelKindIconProps(slackPrivate, false), { type: "private", onPublicPage: false, external: false, slack: true });
+  assert.deepEqual(channelKindIconProps(plain, false), { type: "private", onPublicPage: false, external: false, slack: false });
 });

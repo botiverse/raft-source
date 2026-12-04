@@ -7,6 +7,8 @@ import {
   PopoverTitle,
   PopoverTrigger,
   TextLink,
+  helperText,
+  Text,
 } from "@botiverse/raft-ui";
 import { getMachineRuntimeDisplayOptions, getRuntimeDisplayName, getRuntimeInfo, runtimeAuthRuntimeFor, runtimeAvailabilitySuffix } from "@botiverse/raft-shared";
 import type { RuntimeAuthRuntime, RuntimeInfo, ServerRuntimeCatalog } from "@botiverse/raft-shared";
@@ -111,7 +113,7 @@ function UpdateComputerCard({ runtime, upgradeAction }: { runtime: RuntimeInfo; 
   return (
     <>
       <PopoverDescription>
-        {formatMessage({ id: "runtime.availability.needsNewerComputer" }, { runtime: getRuntimeDisplayName(runtime.id) })}
+        {helperText(formatMessage({ id: "runtime.availability.needsNewerComputer" }, { runtime: getRuntimeDisplayName(runtime.id) }), { why: "recovery", about: "runtime" })}
       </PopoverDescription>
       {upgradeAction ? (
         <div>
@@ -150,9 +152,10 @@ function InstallCard({
   const label = formatMessage({ id: mine && state.kind === "running" ? "machine.runtimeInstall.running" : "machine.runtimeInstall.action" });
   return (
     <>
-      <PopoverDescription>
+      {/* The runtime's state, not helper text; Install below is the way on. */}
+      <Text.Sans size="small">
         {formatMessage({ id: "machine.runtimeInstall.notInstalled" }, { runtime: getRuntimeDisplayName(runtime.id) })}
-      </PopoverDescription>
+      </Text.Sans>
       <div>
         <Button
           type="button"
@@ -178,9 +181,8 @@ function InstallCard({
  * out); an in-process runtime the computer predates is a warning chip with a
  * card saying it needs a newer Raft Computer. Runtimes it did not detect stay
  * out of the way until "Show All Supported" brings them in as muted chips; one
- * the Computer can install from here (behind
- * runtime_install_button, for the people who may Upgrade) opens a card with
- * Install.
+ * the Computer can install from here (for the people who may Upgrade) opens a
+ * card with Install.
  */
 export default function MachineRuntimeChips({
   machineId,
@@ -264,7 +266,7 @@ export default function MachineRuntimeChips({
         </span>
       ) : null}
       {/* Named by the sign-in id the install ran for: the Raft runtime id of every installable one (Kimi Code's is not). */}
-      <RuntimeInstallOutcome state={installState} />
+      <RuntimeInstallOutcome state={installState} machineName={machineName} />
       {installState.kind === "confirm" || installState.kind === "manual" ? (
         <RuntimeInstallDialog
           runtimeId={installState.runtime}

@@ -39,6 +39,12 @@ export interface MigrateApprovalInput {
   slockHome: string;
   /** The command a failure message tells the person to run again. */
   retryCommand: string;
+  /**
+   * `raft-computer handover accept` (#599 PR B): bind the approval to this
+   * Computer's pending handover; only its designee can approve it, and only
+   * the handover accept redeems it.
+   */
+  handover?: { handoverId: string; computerId: string };
 }
 
 /** A `dvmt_*` migrate token for one server, held in memory only. */
@@ -70,27 +76,39 @@ export async function requestMigrateApproval(
     machineName: input.name?.trim() || deriveDefaultComputerName(),
     hostname: osHostname(),
     os: approvalOsLabel(),
+    ...(input.handover ? { handoverId: input.handover.handoverId, computerId: input.handover.computerId } : {}),
   };
   const retry = input.retryCommand;
+  // `raft-computer handover accept` (#599 PR B) asks for the same approval, about a handover.
+  const code = (suffix: string) => `${input.handover ? "HANDOVER" : "MIGRATE"}_APPROVAL_${suffix}`;
+  const what = input.handover ? "Taking over this Computer" : "Moving the old daemon over";
 
   let r: Awaited<ReturnType<typeof runDeviceAuthorization>>;
   try {
     r = await runDeviceAuthorization(baseUrl, grant, options);
   } catch (err) {
     if (err instanceof ComputerServiceError && err.cause instanceof DeviceGrantRejectedError) {
+      // A binding the server refuses: it knows handovers, and this one is not pending any more.
+      if (input.handover && err.cause.code === "grant_invalid") {
+        throw new ComputerServiceError(
+          "HANDOVER_NOT_PENDING",
+          `This Computer's handover is no longer pending: it was canceled, replaced, accepted or it expired. Nothing was changed. Ask for it to be handed over to you again, then run \`${retry}\`.`,
+          err.cause,
+        );
+      }
       return { outcome: "grant-unsupported", baseUrl };
     }
     throw err;
   }
   if (r.status === "denied") {
     throw new ComputerServiceError(
-      "MIGRATE_APPROVAL_DENIED",
-      `Moving the old daemon over was not approved: it was denied on the page, or the approval can no longer be used. Nothing was changed. Run \`${retry}\` to ask again.`,
+      code("DENIED"),
+      `${what} was not approved: it was denied on the page, or the approval can no longer be used. Nothing was changed. Run \`${retry}\` to ask again.`,
     );
   }
   if (r.status === "expired") {
     throw new ComputerServiceError(
-      "MIGRATE_APPROVAL_EXPIRED",
+      code("EXPIRED"),
       `The code expired before it was approved. Nothing was changed. Run \`${retry}\` for a new code.`,
     );
   }
@@ -98,9 +116,11 @@ export async function requestMigrateApproval(
     throw new ComputerServiceError("MIGRATE_APPROVAL_FAILED", lostConnectionMessage(baseUrl, r.cause, retry, "Nothing was changed."), r.cause);
   }
   if (r.status === "error") {
+    // refusal-ok: device_code_consumed only picks the local message (the answer
+    // was lost); the Server's sentence has no step yet.
     if (r.code === "device_code_consumed") {
       throw new ComputerServiceError(
-        "MIGRATE_APPROVAL_USED",
+        code("USED"),
         `This code was already used: it was approved, but the server's answer was lost on the network before it reached this machine. Nothing was changed. Run \`${retry}\` for a new code.`,
       );
     }

@@ -1,4 +1,4 @@
-import { MACHINE_DUPLICATE_CONNECTION_HELD_CLOSE_REASON, RAFT_SERVER_CAPABILITIES_HEADER } from "@botiverse/raft-shared";
+import { HANDSHAKE_REFUSAL_CODE_HEADER, RAFT_SERVER_CAPABILITIES_HEADER, SERVER_DELETED_HANDSHAKE_CODE } from "@botiverse/raft-shared";
 import { serverMachineContextCapabilities } from "../runtimeOutcomeOutboxIngest";
 import { WebSocketServer, type WebSocket } from "ws";
 import type http from "node:http";
@@ -11,6 +11,7 @@ import {
 } from "../services/machineService";
 import {
   findComputerByApiKeyWithReason,
+  type ComputerAuthSubject,
   isComputerApiKey,
   type ComputerAuthDenyReason,
 } from "../services/computerCredentialService";
@@ -23,7 +24,7 @@ import type {
 import { newMachineConnectionEpochId, sendAuthenticatedMachineContext } from "../services/machineContext";
 import { errorClassOf, recordTraceEvent, runWithTraceSpan } from "../tracing/semanticTrace";
 import { argon2VerifyTraceAttrs, newArgon2VerifyStats, type Argon2VerifyStats } from "../services/argon2VerifyStats";
-import { admitMachineConnect, admitMachineConnectFromAddress, cachedMachineConnectRejection, isMachineConnectVerified, recordMachineConnectAuthFailure, recordMachineConnectVerified, rememberMachineConnectRejection } from "../services/machineConnectRateLimit";
+import { admitMachineConnect, admitMachineConnectFromAddress, bindMachineConnectFingerprint, cachedMachineConnectRejection, isMachineConnectVerified, isMachineConnectVersionRefused, recordMachineConnectAuthFailure, recordMachineConnectVerified, rememberMachineConnectRejection } from "../services/machineConnectRateLimit";
 import { clientIpForRateLimit } from "../lib/clientIpForRateLimit";
 import { isDraining, recordDrainRefusal } from "../services/drainState";
 import type { MachineToServerMessage } from "@botiverse/raft-shared";
@@ -64,7 +65,25 @@ type AuthStage =
   | "exception";
 type UpgradeAuthResult =
   | { outcome: "accepted"; principalKind: PrincipalKind; machine: MatchedMachine; computerId?: string }
-  | { outcome: "rejected"; principalKind: PrincipalKind; reason: AuthDenyReason; stage: AuthStage };
+  | {
+    outcome: "rejected"; principalKind: PrincipalKind; reason: AuthDenyReason; stage: AuthStage; subject?: ComputerAuthSubject;
+    /**
+     * The listed code sent beside the reason (Slock-Refusal-Code). Only where a
+     * key that authenticated for its server found that server deleted or absent
+     * (a failed lookup throws instead, and is never this).
+     */
+    refusalCode?: typeof SERVER_DELETED_HANDSHAKE_CODE;
+  };
+
+function rejectedSubjectTraceAttrs(subject: ComputerAuthSubject | undefined): Record<string, string> {
+  if (!subject) return {};
+  return {
+    computer_id: subject.computerId,
+    server_id: subject.serverId,
+    ...(subject.machineId ? { machine_id: subject.machineId } : {}),
+    ...(subject.revokedAt ? { revoked_at: subject.revokedAt } : {}),
+  };
+}
 
 function extractBearerToken(header: string | string[] | undefined): string | null {
   const raw = Array.isArray(header) ? header[0] : header;
@@ -101,16 +120,27 @@ async function resolveUpgradeAuth(apiKey: string | null, argon2Stats: Argon2Veri
       // The lookup owns the machine-link decision; keep the historical stage
       // for the unlinked reason so the trace contract is unchanged.
       const stage = lookup.reason === "computer_machine_unlinked" ? "machine_lookup" : "computer_lookup";
-      return { outcome: "rejected", principalKind, reason: lookup.reason, stage };
+      return {
+        outcome: "rejected", principalKind, reason: lookup.reason, stage,
+        ...(lookup.subject ? { subject: lookup.subject } : {}),
+        ...(lookup.reason === "server_not_found" ? { refusalCode: SERVER_DELETED_HANDSHAKE_CODE } : {}),
+      };
     }
+    const subject: ComputerAuthSubject = {
+      computerId: lookup.computer.computerId,
+      serverId: lookup.computer.serverId,
+      machineId: lookup.computer.machineId,
+      revokedAt: null,
+    };
     const machine = await getMachine(asMachineId(lookup.computer.machineId));
     if (!machine) {
       // Reachable only by a lookup/delete race; trace it distinctly.
-      return { outcome: "rejected", principalKind, reason: "machine_not_found", stage: "machine_lookup" };
+      return { outcome: "rejected", principalKind, reason: "machine_not_found", stage: "machine_lookup", subject };
     }
+    // Empty only for a deleted or absent server: a failed read throws.
     const server = await getServer(machine.serverId);
     if (!server) {
-      return { outcome: "rejected", principalKind, reason: "server_not_found", stage: "server_lookup" };
+      return { outcome: "rejected", principalKind, reason: "server_not_found", stage: "server_lookup", subject, refusalCode: SERVER_DELETED_HANDSHAKE_CODE };
     }
     return { outcome: "accepted", principalKind, machine, computerId: lookup.computer.computerId };
   }
@@ -138,22 +168,23 @@ async function resolveUpgradeAuth(apiKey: string | null, argon2Stats: Argon2Veri
 }
 
 /**
- * The address a `/daemon/connect` budget is keyed on, as an Express route with
- * `trust proxy 1` would see `req.ip` (the right-most X-Forwarded-For hop, else the
- * socket peer), refined by clientIpForRateLimit's viewer-header rule.
+ * The address a `/daemon/connect` budget is keyed on: `req.ip` as an Express
+ * route with `trust proxy 1` would see it (the right-most X-Forwarded-For hop,
+ * else the socket peer), refined by the same ingress rule as every HTTP route
+ * (lib/requestIngress.ts: CloudFront's viewer headers only with our
+ * CloudFront's origin secret, never on the Global Accelerator port).
  */
 export function upgradeRequestAddress(request: Pick<http.IncomingMessage, "headers" | "socket">): string {
   const forwarded = request.headers["x-forwarded-for"];
   const hops = (Array.isArray(forwarded) ? forwarded.join(",") : forwarded ?? "").split(",").map((hop) => hop.trim()).filter(Boolean);
   const ip = hops.at(-1) ?? request.socket?.remoteAddress ?? "unknown";
-  return clientIpForRateLimit({ ip, headers: request.headers as never });
+  return clientIpForRateLimit({ ip, headers: request.headers, socket: request.socket });
 }
 
 /**
  * Setup WebSocket endpoint for machine connections: ws://server/daemon/connect
- * Auth prefers Authorization: Bearer <api_key>. The legacy ?key= query form
- * remains accepted for older daemon processes during rollout.
- * Accepts both sk_daemon_ and sk_machine_ API key prefixes.
+ * Auth is Authorization: Bearer <api_key> only (every supported Computer sends
+ * it). Accepts both sk_daemon_ and sk_machine_ API key prefixes.
  */
 /** task #1268: `Raft-Server-Capabilities: <space-separated>` for the WebSocket 101, or null when the server advertises none. */
 export function machineUpgradeCapabilitiesHeader(capabilities: readonly string[] = serverMachineContextCapabilities()): string | null {
@@ -214,12 +245,12 @@ export function setupMachineWebSocket(
       return;
     }
 
-    const apiKey = extractBearerToken(request.headers.authorization) ?? url.searchParams.get("key");
+    const apiKey = extractBearerToken(request.headers.authorization);
     const traceContext = buildMachineConnectTraceContext(request.headers.host);
     const traceAttrs = projectMachineConnectTraceAttrs(traceContext);
     // `apiKeyFingerprint` = sha256(key)[0..15] — an irreversible, offline-
-    // reproducible join key. The raw key / `sk_computer_*` prefix / query
-    // string are NEVER put in the span or the response.
+    // reproducible join key. The raw key and the `sk_computer_*` prefix are
+    // NEVER put in the span or the response.
     const span = (tracer ?? noopTracer).startSpan("server.daemon.connect.auth", {
       surface: "server",
       kind: "server",
@@ -252,6 +283,17 @@ export function setupMachineWebSocket(
       // recently passes it. Then the key's own budget.
       const address = upgradeRequestAddress(request);
       const fingerprint = apiKey ? extractApiKeyFingerprint(apiKey) : null;
+      // This key's Computer was refused on `ready` for being below the version
+      // floor less than a minute ago (agentOrchestrator
+      // refuseUnsupportedComputerAtReady): answer before any budget or
+      // verification, with a handshake refusal, which never opens a socket, so
+      // the daemon's reconnect backoff keeps growing instead of resetting.
+      if (fingerprint && await isMachineConnectVersionRefused(fingerprint)) {
+        socket.write("HTTP/1.1 409 Conflict\r\nSlock-Reason: computer_version_unsupported\r\nConnection: close\r\n\r\n");
+        socket.destroy();
+        span.end("ok", { attrs: { outcome: "refused", reason: "computer_version_unsupported", ...traceAttrs } });
+        return;
+      }
       let addressAdmission = await admitMachineConnectFromAddress(address);
       if (!addressAdmission.admitted && fingerprint && await isMachineConnectVerified(fingerprint)) {
         addressAdmission = { admitted: true };
@@ -277,6 +319,8 @@ export function setupMachineWebSocket(
           principalKind: cachedRejection.principalKind as PrincipalKind,
           reason: cachedRejection.reason as AuthDenyReason,
           stage: cachedRejection.stage as AuthStage,
+          ...(cachedRejection.subject ? { subject: cachedRejection.subject } : {}),
+          ...(cachedRejection.refusalCode === SERVER_DELETED_HANDSHAKE_CODE ? { refusalCode: SERVER_DELETED_HANDSHAKE_CODE } : {}),
         }
         : await resolveUpgradeAuth(apiKey, argon2Stats);
 
@@ -284,7 +328,11 @@ export function setupMachineWebSocket(
         if (!cachedRejection) {
           void recordMachineConnectAuthFailure(address);
           if (fingerprint) {
-            void rememberMachineConnectRejection(fingerprint, { reason: result.reason, stage: result.stage, principalKind: result.principalKind });
+            void rememberMachineConnectRejection(fingerprint, {
+              reason: result.reason, stage: result.stage, principalKind: result.principalKind,
+              ...(result.subject ? { subject: result.subject } : {}),
+              ...(result.refusalCode ? { refusalCode: result.refusalCode } : {}),
+            });
           }
         }
         span.addEvent("auth.rejected", {
@@ -294,7 +342,10 @@ export function setupMachineWebSocket(
           auth_stage: result.stage,
           ...traceAttrs,
         });
-        socket.write(`HTTP/1.1 401 Unauthorized\r\nSlock-Reason: ${result.reason}\r\n\r\n`);
+        // The listed code beside the reason, which older runners read and
+        // which stays as it is (machineDuplicateConnection.ts).
+        const refusalCode = result.refusalCode ? `${HANDSHAKE_REFUSAL_CODE_HEADER}: ${result.refusalCode}\r\n` : "";
+        socket.write(`HTTP/1.1 401 Unauthorized\r\nSlock-Reason: ${result.reason}\r\n${refusalCode}\r\n`);
         socket.destroy();
         // auth_stage lives on the span ROOT (end) attrs, not only the event —
         // ScopeDB aggregates 401s by root attrs and must not have to crack the
@@ -306,6 +357,10 @@ export function setupMachineWebSocket(
             principal_kind: result.principalKind,
             auth_stage: result.stage,
             ...(cachedRejection ? { rejection_cached: true } : {}),
+            // #triage:#602 B2: which Computer a refused key proved to be, so "still retrying with a
+            // revoked key" is tellable from "not running". Ids and the revoke time only; absent when
+            // the key matched no Computer (never guessed).
+            ...rejectedSubjectTraceAttrs(result.subject),
             ...traceAttrs,
             ...argon2VerifyTraceAttrs(argon2Stats),
           },
@@ -314,26 +369,6 @@ export function setupMachineWebSocket(
       }
 
       if (fingerprint) void recordMachineConnectVerified(fingerprint);
-
-      // Task #374: a held duplicate is refused here, before the upgrade, so an
-      // old daemon backs off instead of reconnecting the moment its socket
-      // opens and is closed. Off unless duplicate enforcement is on.
-      if (await orchestrator.refuseHeldDuplicateAtHandshake(result.machine.id)) {
-        socket.write(`HTTP/1.1 409 Conflict\r\nSlock-Reason: ${MACHINE_DUPLICATE_CONNECTION_HELD_CLOSE_REASON}\r\n\r\n`);
-        socket.destroy();
-        span.end("ok", {
-          attrs: {
-            outcome: "refused",
-            reason: MACHINE_DUPLICATE_CONNECTION_HELD_CLOSE_REASON,
-            principal_kind: result.principalKind,
-            machine_id: result.machine.id,
-            server_id: result.machine.serverId,
-            ...traceAttrs,
-            ...argon2VerifyTraceAttrs(argon2Stats),
-          },
-        });
-        return;
-      }
 
       span.addEvent("auth.accepted", {
         outcome: "accepted",
@@ -355,6 +390,7 @@ export function setupMachineWebSocket(
       });
 
       wss.handleUpgrade(request, socket, head, (ws) => {
+        if (fingerprint) bindMachineConnectFingerprint(ws, fingerprint);
         wss.emit("connection", ws, result.machine, traceContext, result.principalKind);
       });
     } catch (err) {

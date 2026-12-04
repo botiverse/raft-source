@@ -1,6 +1,6 @@
 import {
   currentTimeMs,
-  isRuntimeAuthRuntime,
+  runtimeAuthRuntimeFor,
   runtimeAuthSignsInPerProvider,
   safeParseRuntimeModelCatalogEntries,
   type MachineRuntimeModelCatalog,
@@ -160,10 +160,11 @@ export async function applyRuntimeModelCatalogReport(
   report: { runtime: string; models: unknown; authoritative?: unknown },
 ): Promise<"written" | "cleared" | "kept"> {
   const runtime = typeof report.runtime === "string" ? report.runtime.trim() : "";
+  const authRuntime = runtimeAuthRuntimeFor(runtime);
   if (
     report.authoritative === true
     && Array.isArray(report.models) && report.models.length === 0
-    && isRuntimeAuthRuntime(runtime) && runtimeAuthSignsInPerProvider(runtime)
+    && authRuntime !== null && runtimeAuthSignsInPerProvider(authRuntime)
   ) {
     return (await service.clearRuntime(machineId, runtime)) ? "cleared" : "kept";
   }

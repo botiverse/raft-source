@@ -15,7 +15,7 @@
  * Its anchor is `#server-data-export`; a server export's emailed link
  * (`/?data_export=<id>&data_export_server=<server id>`) lands here.
  */
-import { Button, Checkbox, DialogDescription, Field, FieldDescription, FieldItem, FieldLabel, ListRow, ListRowBody, ListRowDescription, ListRowGroup, ListRowTitle, Switch } from "@botiverse/raft-ui";
+import { Button, Checkbox, DialogDescription, Field, FieldDescription, FieldItem, FieldLabel, ListRow, ListRowBody, ListRowDescription, ListRowGroup, ListRowTitle, Switch, helperText } from "@botiverse/raft-ui";
 import type { ServerDataExportScope, ServerDataExportSettings, ServerDataExportSummary } from "@botiverse/raft-shared";
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import { useIntl } from "react-intl";
@@ -187,8 +187,14 @@ function ServerRequestDialog({ mount, closed, onClose, onCreated }: { mount: Dat
 
   const scopeStep = useCallback((busy: boolean) => (
     <>
-      <DialogDescription>{formatMessage({ id: closed ? "serverDataExport.closedDescription" : "serverDataExport.dialogDescription" })}</DialogDescription>
-      <DialogDescription>{formatMessage({ id: "serverDataExport.notIncluded" })}</DialogDescription>
+      {closed ? null : (
+        <DialogDescription>
+          {helperText(formatMessage({ id: "serverDataExport.dialogDescription" }), { why: "audience", about: "server export" })}
+        </DialogDescription>
+      )}
+      <DialogDescription>
+        {helperText(formatMessage({ id: "serverDataExport.notIncluded" }), { why: "consequence", about: "server export" })}
+      </DialogDescription>
       <div className="grid gap-1 text-callout text-foreground" data-testid="server-data-export-summary">
         {summaryLines.map((line) => <p key={line}>{line}</p>)}
       </div>
@@ -197,7 +203,9 @@ function ServerRequestDialog({ mount, closed, onClose, onCreated }: { mount: Dat
           <Checkbox id={filesId} checked={includeFiles} onCheckedChange={toggleFiles} disabled={busy} data-testid="server-data-export-include-files" />
           <div className="min-w-0">
             <FieldLabel htmlFor={filesId}>{formatMessage({ id: "serverDataExport.includeFiles" })}</FieldLabel>
-            <FieldDescription>{formatMessage({ id: "serverDataExport.includeFilesHint" })}</FieldDescription>
+            <FieldDescription>
+              {helperText(formatMessage({ id: "serverDataExport.includeFilesHint" }), { why: "consequence", about: "server export" })}
+            </FieldDescription>
           </div>
         </FieldItem>
       </Field>

@@ -7,6 +7,7 @@ import {
   createTraceDbQueryTracer,
   getCurrentTraceContext,
   recordTraceEvent,
+  runWithTraceAttrs,
   runWithTraceSpan,
   setDefaultTraceTracer,
   startDroppedTraceEventReporter,
@@ -325,5 +326,80 @@ describe("trace records outside a request", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  test("semantic trace helpers drop draft_before/draftBefore/draft_after/draftAfter/contact_hints/contactHints across events, root spans, child spans, and scoped attrs (#wg-call:#9, #wg-call:#19)", async () => {
+    const sink = new MemoryTraceSink();
+    const tracer = new BasicTracer({ sink });
+    setDefaultTraceTracer(tracer);
+
+    await withTraceRoot(
+      tracer,
+      "server.voice.root",
+      {
+        surface: "server",
+        kind: "server",
+        attrs: {
+          outcome: "ok",
+          draft_before: "SECRET_ROOT_DRAFT",
+          draft_after: "SECRET_ROOT_AFTER",
+          contactHints: ["SECRET_ROOT_HINT"],
+        },
+      },
+      async () => {
+        addTraceEvent("voice.dictation.permit", {
+          outcome: "issued",
+          draftBefore: "SECRET_ADD_EVENT_DRAFT",
+          draftAfter: "SECRET_ADD_EVENT_AFTER",
+          contact_hints: ["SECRET_ADD_EVENT_HINT"],
+        });
+        recordTraceEvent("voice.dictation.log", {
+          outcome: "issued",
+          draft_before: "SECRET_LOG_EVENT_DRAFT",
+          draft_after: "SECRET_LOG_EVENT_AFTER",
+          contactHints: ["SECRET_LOG_EVENT_HINT"],
+        });
+        await runWithTraceAttrs(
+          {
+            server_id: "srv-1",
+            draftBefore: "SECRET_SCOPED_DRAFT",
+            draftAfter: "SECRET_SCOPED_AFTER",
+            contact_hints: ["SECRET_SCOPED_HINT"],
+          },
+          () => withTraceChildSpan(
+            "server.voice.child",
+            { surface: "server", kind: "internal", attrs: { draft_before: "SECRET_CHILD_START_DRAFT", draft_after: "SECRET_CHILD_START_AFTER" } },
+            async () => "ok",
+            { onSuccess: () => ({ contactHints: ["SECRET_CHILD_END_HINT"], draftAfter: "SECRET_CHILD_END_AFTER", ok: true }) },
+          ),
+        );
+      },
+    );
+
+    const dumped = JSON.stringify({
+      spans: sink.getAllSpans(),
+      logs: sink.getAllLogEvents(),
+    });
+    for (const secret of [
+      "SECRET_ROOT_DRAFT",
+      "SECRET_ROOT_AFTER",
+      "SECRET_ROOT_HINT",
+      "SECRET_ADD_EVENT_DRAFT",
+      "SECRET_ADD_EVENT_AFTER",
+      "SECRET_ADD_EVENT_HINT",
+      "SECRET_LOG_EVENT_DRAFT",
+      "SECRET_LOG_EVENT_AFTER",
+      "SECRET_LOG_EVENT_HINT",
+      "SECRET_SCOPED_DRAFT",
+      "SECRET_SCOPED_AFTER",
+      "SECRET_SCOPED_HINT",
+      "SECRET_CHILD_START_DRAFT",
+      "SECRET_CHILD_START_AFTER",
+      "SECRET_CHILD_END_HINT",
+      "SECRET_CHILD_END_AFTER",
+    ]) {
+      assert.equal(dumped.includes(secret), false, `secret leaked through semanticTrace: ${dumped}`);
+    }
+    assert.ok(dumped.includes("voice.dictation.permit"));
   });
 });

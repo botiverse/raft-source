@@ -3,6 +3,7 @@ import os from "node:os";
 import { performance } from "node:perf_hooks";
 import type { Tracer } from "@botiverse/raft-shared";
 import { captureTimedCpuProfile, tryAcquireCpuProfiler, type CpuProfile, type TimedCpuProfile } from "../lib/cpuProfileCapture";
+import { isContinuousCpuProfileSelected } from "./continuousCpuProfiler";
 import type { EventLoopDelaySample } from "./eventLoopDelay";
 
 // When a task's event loop stays saturated, on a chosen share of tasks, one
@@ -105,6 +106,7 @@ export function summarizeCpuProfile(profile: CpuProfile, topN: number = CPU_PROF
 
 /** CPU_PROFILE_SUMMARY_PERCENT of tasks, chosen by a stable hash of the task. Unset, invalid or 0: none. */
 export function cpuProfileSummaryEnabled(env: NodeJS.ProcessEnv, instanceKey: string): boolean {
+  if (isContinuousCpuProfileSelected(env, instanceKey)) return false;
   const percent = Number(env.CPU_PROFILE_SUMMARY_PERCENT?.trim());
   if (!Number.isFinite(percent) || percent <= 0) return false;
   return instanceBucket(instanceKey, 100) < percent;

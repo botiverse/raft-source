@@ -140,6 +140,7 @@ export class DeviceCodeLoginError extends Error {
  * CLI presents a final failure to the operator (per PR-B liuliu
  * constraint: "actionable error map, not raw server response dump").
  */
+// refusal-ok: the device flow (RFC 8628) answers `error` as a code by spec (authorization_pending, slow_down, access_denied, expired_token, …), so the client words each.
 const ACTIONABLE_ERROR_MESSAGES: Record<string, string> = {
   device_login_disabled:
     "Device login is not enabled on this Raft server. Ask an admin to set SLOCK_DEVICE_LOGIN_ENABLED=true.",

@@ -30,10 +30,16 @@
 // API with the agent's credential without the CLI's tokens; a request with
 // no header changes nothing. Hosted agents that only use the SDK are never
 // recorded, so they are always woken: safe by design.
+//
+// The same answer carries whether the CLI has the agent's App notification
+// choices (`app-notification-choices@1`: `raft thread unfollow --target
+// app:…`, `raft inbox mute`), RFC 081 §15.10 note 4: the wake text names
+// those commands only for such a CLI (agentCliHasAppChoiceCommands), judged
+// by the same Computer, version and expiry rule.
 
-import { and, eq, sql } from "drizzle-orm";
-import { hasInboxItemsCapability } from "@botiverse/raft-shared";
-import { getDb } from "../db/index";
+import { and, eq, inArray, sql } from "drizzle-orm";
+import { hasAppNotificationChoicesCapability, hasInboxItemsCapability } from "@botiverse/raft-shared";
+import { getDb, type DatabaseExecutor } from "../db/index";
 import { agents, machines } from "../db/schema";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
 
@@ -50,6 +56,11 @@ export type AgentCliInboxItemsObservation = {
    * rows written before it existed: read as seen long ago.
    */
   seenAt?: string;
+  /**
+   * The CLI declared `app-notification-choices@1` too (RFC 081 §15.10 note 4).
+   * Written only when true, so the answers recorded before it read the same.
+   */
+  appChoices?: true;
 };
 
 /** How long an agent on no Computer counts as having said what its CLI last said. */
@@ -90,13 +101,14 @@ export function noteAgentCliInboxItems(input: {
 }): void {
   if (input.client !== "cli" || input.capabilities === undefined) return;
   const declared = hasInboxItemsCapability(input.capabilities);
-  const key = `${declared}|${input.machineId ?? ""}|${input.daemonVersionHeader ?? ""}`;
+  const appChoices = hasAppNotificationChoicesCapability(input.capabilities);
+  const key = `${declared}|${appChoices}|${input.machineId ?? ""}|${input.daemonVersionHeader ?? ""}`;
   const now = input.now ?? Date.now();
   const last = lastRecorded.get(input.agentId);
   if (last && last.key === key && now - last.at < LAST_RECORDED_TTL_MS) return;
   if (lastRecorded.size >= LAST_RECORDED_MAX) lastRecorded.clear();
   lastRecorded.set(input.agentId, { key, at: now });
-  void recordAgentCliInboxItems(input.agentId, input.machineId, declared, new Date(now)).catch((error: unknown) => {
+  void recordAgentCliInboxItems(input.agentId, input.machineId, declared, new Date(now), { appChoices }).catch((error: unknown) => {
     lastRecorded.delete(input.agentId);
     console.warn("[agent-cli-inbox-items] record failed", serializeErrorForLog(error));
   });
@@ -108,6 +120,7 @@ export async function recordAgentCliInboxItems(
   machineId: string | null,
   declared: boolean,
   now: Date = new Date(),
+  options: { appChoices?: boolean } = {},
 ): Promise<void> {
   const db = getDb();
   let daemonVersion: string | null = null;
@@ -115,7 +128,7 @@ export async function recordAgentCliInboxItems(
     const [machine] = await db.select({ daemonVersion: machines.daemonVersion }).from(machines).where(eq(machines.id, machineId)).limit(1);
     daemonVersion = machine?.daemonVersion ?? null;
   }
-  const answer = { declared, machineId, daemonVersion };
+  const answer = { declared, machineId, daemonVersion, ...(options.appChoices === true ? { appChoices: true as const } : {}) };
   const observation: AgentCliInboxItemsObservation = { ...answer, seenAt: now.toISOString() };
   // Only a change, or a `seenAt` due for a refresh (missing, or older than
   // SEEN_AT_REFRESH_MS), is written: an expired cache entry usually finds the
@@ -143,20 +156,52 @@ export async function recordAgentCliInboxItems(
  */
 export type AgentCliInboxItemsState = "lists" | "old_cli" | "unknown";
 
-export async function agentCliInboxItemsState(agentId: string, options: { now?: Date } = {}): Promise<AgentCliInboxItemsState> {
-  const [row] = await getDb()
-    .select({ observation: agents.cliInboxItems, machineId: agents.machineId, daemonVersion: machines.daemonVersion })
+export async function agentCliInboxItemsState(agentId: string, options: { now?: Date; executor?: DatabaseExecutor } = {}): Promise<AgentCliInboxItemsState> {
+  return (await agentCliInboxItemsStates([agentId], options)).get(agentId) ?? "unknown";
+}
+
+/** agentCliInboxItemsState for many agents in one read (`executor`: inside the caller's transaction); every agent asked has an answer. */
+export async function agentCliInboxItemsStates(agentIds: readonly string[], options: { now?: Date; executor?: DatabaseExecutor } = {}): Promise<Map<string, AgentCliInboxItemsState>> {
+  const observations = await currentObservations(agentIds, options.now ?? new Date(), options.executor);
+  return new Map(agentIds.map((agentId) => {
+    const observation = observations.get(agentId);
+    return [agentId, !observation ? "unknown" : observation.declared === true ? "lists" : "old_cli"];
+  }));
+}
+
+/**
+ * Whether the agent's CLI has the App notification choice commands (RFC 081
+ * §15.10 note 4): it declared `app-notification-choices@1` in the answer
+ * that counts now, by agentCliInboxItemsState's rule. Unknown is no.
+ */
+export async function agentCliHasAppChoiceCommands(agentId: string, options: { now?: Date } = {}): Promise<boolean> {
+  return (await currentObservation(agentId, options.now ?? new Date()))?.appChoices === true;
+}
+
+/** The agent's last CLI answer while it still counts (same Computer and version; on none, seen lately); else null. */
+async function currentObservation(agentId: string, now: Date): Promise<AgentCliInboxItemsObservation | null> {
+  return (await currentObservations([agentId], now)).get(agentId) ?? null;
+}
+
+/** currentObservation for many agents, in one read; an agent whose answer doesn't count is absent. */
+async function currentObservations(agentIds: readonly string[], now: Date, executor: DatabaseExecutor = getDb()): Promise<Map<string, AgentCliInboxItemsObservation>> {
+  const found = new Map<string, AgentCliInboxItemsObservation>();
+  if (agentIds.length === 0) return found;
+  const rows = await executor
+    .select({ id: agents.id, observation: agents.cliInboxItems, machineId: agents.machineId, daemonVersion: machines.daemonVersion })
     .from(agents)
     .leftJoin(machines, eq(machines.id, agents.machineId))
-    .where(eq(agents.id, agentId))
-    .limit(1);
-  const observation = row?.observation;
-  if (!row || !observation) return "unknown";
-  const current = observation.machineId === (row.machineId ?? null)
-    && observation.daemonVersion === (row.daemonVersion ?? null);
-  if (!current) return "unknown";
-  if (observation.machineId === null && !seenWithinNoComputerTtl(observation.seenAt, options.now ?? new Date())) return "unknown";
-  return observation.declared === true ? "lists" : "old_cli";
+    .where(inArray(agents.id, [...new Set(agentIds)]));
+  for (const row of rows) {
+    const observation = row.observation;
+    if (!observation) continue;
+    const current = observation.machineId === (row.machineId ?? null)
+      && observation.daemonVersion === (row.daemonVersion ?? null);
+    if (!current) continue;
+    if (observation.machineId === null && !seenWithinNoComputerTtl(observation.seenAt, now)) continue;
+    found.set(row.id, observation);
+  }
+  return found;
 }
 
 /** A `seenAt` missing (written before it existed) or unreadable counts as seen long ago. */

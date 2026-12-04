@@ -3,6 +3,7 @@ import type { Server as SocketServer } from "socket.io";
 import { NOTIFICATION_RETRACT_EVENT, type NotificationRetractPayload } from "@botiverse/raft-shared";
 import { isRedisAvailable } from "../../redis";
 import { socketClientKindRoom } from "../../socket/platformScope";
+import { __resetNotificationBadgesForTests } from "./badge";
 import { __resetHeldPhoneAlertMarkersForTests, markHeldPhoneAlerts } from "./mobileDeferral";
 import {
   RETRACTION_COALESCE_MS,
@@ -11,6 +12,7 @@ import {
   __setRetractionRuntimeForTests,
   flushPendingRetractionsForTests,
   onConversationsRead,
+  phoneBadgeStaleReason,
   recordShownGroups,
   takeShownGroups,
 } from "./retraction";
@@ -43,6 +45,7 @@ let consoleError: { mock: { calls: unknown[][] }; mockRestore(): void };
 
 beforeEach(() => {
   __resetRetractionForTests();
+  __resetNotificationBadgesForTests();
   timers = [];
   cancelled = [];
   __setRetractionRuntimeForTests({
@@ -278,4 +281,23 @@ test("S6: a reader without held phone alerts (mobileDelay inactive / always) cos
   assert.match(String(warn.mock.calls[0]?.[0]), /could not cancel held phone alerts/, "marker: the query runs");
   warn.mockRestore();
   __resetHeldPhoneAlertMarkersForTests();
+});
+
+describe("phoneBadgeStaleReason (notification_phone_badge_stale_total)", () => {
+  test("a read that lowers the badge with no phone push is stale; why is the reason", () => {
+    // No conversation alerted on the phone: the shown-set rule sent nothing.
+    assert.equal(phoneBadgeStaleReason({ shownCount: 0, phonePushSent: false, badgeAfter: 2, reference: 5 }), "not_shown");
+    // A retract push was due and every one failed.
+    assert.equal(phoneBadgeStaleReason({ shownCount: 1, phonePushSent: false, badgeAfter: 2, reference: 5 }), "push_failed");
+    // The badge could not be read (with or without a push).
+    assert.equal(phoneBadgeStaleReason({ shownCount: 0, phonePushSent: false, badgeAfter: undefined, reference: 5 }), "no_badge");
+    assert.equal(phoneBadgeStaleReason({ shownCount: 1, phonePushSent: true, badgeAfter: undefined, reference: undefined }), "no_badge");
+  });
+
+  test("not stale: the push carried the badge, the read did not lower it, or the reference is unknown", () => {
+    assert.equal(phoneBadgeStaleReason({ shownCount: 1, phonePushSent: true, badgeAfter: 2, reference: 5 }), null);
+    assert.equal(phoneBadgeStaleReason({ shownCount: 0, phonePushSent: false, badgeAfter: 5, reference: 5 }), null);
+    assert.equal(phoneBadgeStaleReason({ shownCount: 0, phonePushSent: false, badgeAfter: 6, reference: 5 }), null);
+    assert.equal(phoneBadgeStaleReason({ shownCount: 0, phonePushSent: false, badgeAfter: 0, reference: undefined }), null);
+  });
 });

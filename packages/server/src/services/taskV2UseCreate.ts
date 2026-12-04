@@ -5,19 +5,15 @@ import {
   type TaskV2ClaimByMessageRefusalItem,
 } from "@botiverse/raft-shared";
 
-import { isTaskV2ConversationsEnabledForRequest } from "./taskConversationsGate";
 import * as taskService from "./taskService";
 import { getServerHistoryWindowForRead, isBehindHistoryWindow } from "./historyWindow";
 
 /**
- * Task v2 (spec §5, §7): on a server with `task_v2_conversations_v0` on, a
- * message is never converted into a task. `raft task convert` and
- * `raft task claim --message-id` are kept but do not execute there: they answer
- * 409 `task_v2_use_create` (the status the same routes use for their other
- * business refusals) with the new way in `error`, so CLIs that predate this
- * print it verbatim. Flag off: null, and the caller keeps its pre-v2 behavior.
- *
- * The gate is the server owning the task storage channel, like createTasks.
+ * Task v2 (spec §5, §7): a message is never converted into a task.
+ * `raft task convert` and `raft task claim --message-id` are kept but do not
+ * execute: they answer 409 `task_v2_use_create` (the status the same routes
+ * use for their other business refusals) with the new way in `error`, so CLIs
+ * that predate this print it verbatim.
  */
 export type TaskV2UseCreateRefusal = {
   status: 409;
@@ -41,15 +37,14 @@ async function quotableText(message: { content: string; createdAt: Date }, serve
 /** `raft task convert` (agent API `POST /tasks/convert`). */
 export async function taskV2ConvertRefusal(input: {
   storageChannelId: string;
-  /** The server the request came through (task v2 gate; joint storage is shared). */
+  /** The server the request came through (its history window; joint storage is shared). */
   initiatingServerId?: string | null;
   /** The channel as the agent named it (`#general`). */
   channel: string;
   messageId: string;
   /** The calling agent's handle (for the `--assignee` variant). */
   selfHandle?: string | null;
-}): Promise<TaskV2UseCreateRefusal | null> {
-  if (!await isTaskV2ConversationsEnabledForRequest(input)) return null;
+}): Promise<TaskV2UseCreateRefusal> {
   const message = await taskService.resolveMessageInChannel(input.storageChannelId, input.messageId);
   return refusal(formatTaskV2ConvertRefusal({
     channel: input.channel,
@@ -67,8 +62,7 @@ export async function taskV2ClaimByMessageRefusal(input: {
   messageIds: readonly string[];
   selfHandle?: string | null;
   alsoHadTaskNumbers?: boolean;
-}): Promise<TaskV2UseCreateRefusal | null> {
-  if (!await isTaskV2ConversationsEnabledForRequest(input)) return null;
+}): Promise<TaskV2UseCreateRefusal> {
   const items: TaskV2ClaimByMessageRefusalItem[] = [];
   for (const raw of input.messageIds) {
     const requested = String(raw);
@@ -96,11 +90,7 @@ export async function taskV2ClaimByMessageRefusal(input: {
 }
 
 /** The web message-menu convert route (`POST /api/tasks/convert-message`). */
-export async function taskV2WebConvertRefusal(
-  storageChannelId: string,
-  initiatingServerId?: string | null,
-): Promise<TaskV2UseCreateRefusal | null> {
-  if (!await isTaskV2ConversationsEnabledForRequest({ storageChannelId, initiatingServerId })) return null;
+export function taskV2WebConvertRefusal(): TaskV2UseCreateRefusal {
   return refusal(
     "Converting a message into a task is not available on this server. "
       + "Use \"Create Task from Message\" instead: it creates a new task linked to the message.",

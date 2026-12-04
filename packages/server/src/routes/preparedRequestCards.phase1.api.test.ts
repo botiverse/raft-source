@@ -87,7 +87,7 @@ test("agent:stop: prepared for the owner, confirmed, the real route stops the ag
     assert.deepEqual(events.map((event) => [event.kind, event.actorUserId]), [["stop", w.owner.id]]);
     assert.equal((await cardRow(res.body.messageId)).executedByUserId, w.owner.id);
     const told = await waitFor(() => replies(w, res.body.messageId), (lines) => lines.length > 0);
-    assert.match(told[0]!, /ended success\./);
+    assert.match(told[0]!, /\): done\./);
   } finally {
     reset();
   }

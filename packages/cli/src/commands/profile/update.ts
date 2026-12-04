@@ -6,7 +6,7 @@ import { MAX_PROFILE_AVATAR_BYTES } from "@botiverse/raft-shared/src/agentCliSur
 
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
-import { cliError } from "../../core/errors";
+import { cliError, serverRefusalCode } from "../../core/errors";
 import { writeJson, writeText, NL } from "../../core/renderer";
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { formatProfile, formatProfileDescriptionWarnings } from "./_format";
@@ -64,16 +64,16 @@ function inferImageMimeType(filename: string, buffer: Buffer): string | null {
 
 export function readAvatarFile(avatarFile: string): { filename: string; buffer: Buffer; mimeType: string } {
   if (!existsSync(avatarFile)) {
-    throw cliError("PROFILE_FILE_NOT_FOUND", `Avatar file does not exist: ${avatarFile}`);
+    throw cliError(undefined, `Avatar file does not exist: ${avatarFile}`);
   }
 
   const stat = statSync(avatarFile);
   if (!stat.isFile()) {
-    throw cliError("PROFILE_FILE_NOT_FOUND", `Avatar file is not a regular file: ${avatarFile}`);
+    throw cliError(undefined, `Avatar file is not a regular file: ${avatarFile}`);
   }
   if (stat.size > MAX_PROFILE_AVATAR_BYTES) {
     throw cliError(
-      "PROFILE_AVATAR_TOO_LARGE",
+      undefined,
       `Avatar file is ${stat.size} bytes; max size is ${MAX_PROFILE_AVATAR_BYTES} bytes`,
     );
   }
@@ -83,7 +83,7 @@ export function readAvatarFile(avatarFile: string): { filename: string; buffer: 
   const mimeType = inferImageMimeType(filename, buffer);
   if (!mimeType || !PROFILE_AVATAR_MIME_TYPES.has(mimeType)) {
     throw cliError(
-      "PROFILE_AVATAR_BAD_FORMAT",
+      undefined,
       "Avatar must be a JPEG, PNG, GIF, or WebP image",
     );
   }
@@ -170,7 +170,7 @@ export const profileUpdateCommand = defineCommand(
         }
         const res = await agentApi.profile.update(body);
         if (!res.ok || !res.data) {
-          const code = res.errorCode ?? (res.status >= 500 ? "SERVER_5XX" : "PROFILE_UPDATE_FAILED");
+          const code = serverRefusalCode(res.errorCode) ?? (res.status >= 500 ? "SERVER_5XX" : undefined);
           throw cliError(code, res.error ?? `HTTP ${res.status}`);
         }
         latestProfile = res.data;
@@ -184,14 +184,14 @@ export const profileUpdateCommand = defineCommand(
 
         const res = await agentApi.profile.updateAvatar(form);
         if (!res.ok || !res.data) {
-          const code = res.errorCode ?? (res.status >= 500 ? "SERVER_5XX" : "PROFILE_UPDATE_FAILED");
+          const code = serverRefusalCode(res.errorCode) ?? (res.status >= 500 ? "SERVER_5XX" : undefined);
           throw cliError(code, res.error ?? `HTTP ${res.status}`);
         }
         latestProfile = res.data;
       }
 
       if (!latestProfile) {
-        throw cliError("PROFILE_UPDATE_FAILED", "No profile returned from server");
+        throw cliError(undefined, "No profile returned from server");
       }
 
       if (opts.json) {

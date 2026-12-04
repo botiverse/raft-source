@@ -10,7 +10,7 @@
 
 import { useCallback, useState, useSyncExternalStore } from "react";
 import { useIntl } from "react-intl";
-import { Badge, Banner, BannerAction, BannerDescription, BannerTitle, Button, Spinner } from "@botiverse/raft-ui";
+import { Badge, Banner, BannerAction, BannerDescription, BannerTitle, Button, Spinner, helperText } from "@botiverse/raft-ui";
 import { Info } from "lucide-react";
 import StatusDot from "../components/ui/StatusDot";
 import { useAgentStore } from "../store/agentStore";
@@ -111,11 +111,16 @@ function PausedNotice({ agentId, isOwner, pausedAt, pausedBy, className }: { age
       <Info aria-hidden="true" />
       <BannerTitle>{line}</BannerTitle>
       <BannerDescription>
-        {formatMessage({ id: isOwner ? "assistant.paused.ownerBody" : "assistant.paused.otherBody" })}
-        {failed && (
-          <span className="mt-1 block" role="alert" data-testid="assistant-paused-start-error">
-            {formatMessage({ id: "assistant.paused.startFailed" })}
-          </span>
+        {helperText(
+          <>
+            {formatMessage({ id: isOwner ? "assistant.paused.ownerBody" : "assistant.paused.otherBody" })}
+            {failed && (
+              <span className="mt-1 block" role="alert" data-testid="assistant-paused-start-error">
+                {formatMessage({ id: "assistant.paused.startFailed" })}
+              </span>
+            )}
+          </>,
+          { why: "consequence", about: "assistant" },
         )}
       </BannerDescription>
       {isOwner && (

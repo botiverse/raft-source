@@ -6,7 +6,6 @@ import { servers } from "../db/schema";
 import { prepareJointHumanMembershipMirror } from "../services/jointHumanMembershipMirror";
 import { acceptJointChannelInvite, addHuman, createChannel, createJointChannel } from "../services/channelService";
 import { seedBoundGuest } from "../test/guestFixture";
-import { enableExternalChannelsFlag } from "../test/externalInviteFixture";
 
 type Profile = {
   userId: string;
@@ -108,7 +107,6 @@ apiTest("a profile opened from a channel names the person's servers in that chan
   }
 
   // A Guest bound to #acme-launch: that channel works, any other is the unknown user's 404.
-  await enableExternalChannelsFlag(v.id);
   await seedBoundGuest({ serverId: v.id, userId: guest.id, channelId: launch.channel.id });
   await db.transaction(async (tx) => {
     const mirror = await prepareJointHumanMembershipMirror(tx, { channelIds: [launch.channel.id] }, "join");

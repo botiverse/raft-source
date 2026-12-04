@@ -12,13 +12,17 @@ import type {
   AgentApiOwnedIntegrationApp,
   AgentTokenSigningAlg,
   AgentTokenType,
+  AppAgentAccessMode,
   OAuthClientCategory,
 } from "@botiverse/raft-shared";
 import {
   AGENT_TOKEN_SIGNING_ALGS,
   AGENT_TOKEN_TYPES,
+  APP_AGENT_ACCESS_MODES,
+  isAppAgentAccessMode,
   OAUTH_CLIENT_CATEGORIES,
   canonicalizeOAuthClientCategory,
+  foldAgentOneLineText,
   isAgentTokenSigningAlg,
   isAgentTokenType,
 } from "@botiverse/raft-shared/src/agentCliSurface";
@@ -40,6 +44,7 @@ import {
   projectAppTransferOwnerReceipt,
   projectAppUpdateReceipt,
 } from "./appReceipts";
+import { registerIntegrationAppReleaseNoteCommands } from "./releaseNotes";
 import {
   closePrivateSecretSink,
   preparePrivateSecretSink,
@@ -124,6 +129,16 @@ function optionalAgentTokenType(value: string | undefined): AgentTokenType | und
   return typ;
 }
 
+/** Exactly all or selected (surrounding spaces trimmed). */
+function optionalAgentAccessDefault(value: string | undefined): AppAgentAccessMode | undefined {
+  if (value === undefined) return undefined;
+  const mode = value.trim();
+  if (!isAppAgentAccessMode(mode)) {
+    throw cliError("INVALID_ARG", `--agent-access-default must be one of: ${APP_AGENT_ACCESS_MODES.join(", ")}`);
+  }
+  return mode;
+}
+
 function formatAppPrepare(data: AgentApiIntegrationAppPrepareResponse): string {
   const lines = [
     `Integration app ${data.mode} card prepared`,
@@ -142,7 +157,7 @@ function formatAppPrepare(data: AgentApiIntegrationAppPrepareResponse): string {
   if (data.action.unsafeDemoUrlOverride) lines.push("unsafe demo URL override: requested");
   lines.push("capability: every agent can self-register an app; App Admin is not involved");
   if (data.mode === "register") lines.push("owner: the requesting agent (you) becomes the app owner and can rotate, update, or transfer it after commit");
-  lines.push("next: submit the action card for server commit");
+  lines.push(`next: wait for a person to commit the card in ${data.target}; the result arrives as a reply in the card's thread that @mentions you`);
   if (data.mode === "register") {
     lines.push("secret: after human commit, the requesting owner agent receives the initial secret once through a private transient notice; it is never stored in the card or chat history");
     lines.push("recovery: only if that handoff is lost, use `raft integration app rotate-secret --client <client-key-from-receipt> --output <new-private-path>`; the replacement secret is written only to that new private file and invalidates the previous one");
@@ -184,7 +199,7 @@ async function prepareApp(
   const rateLimited = res.ok ? null : rateLimitedResponseError(res);
   if (rateLimited) throw rateLimited;
   if (!res.ok || !res.data) {
-    const code = res.status >= 500 ? "SERVER_5XX" : "INTEGRATION_APP_PREPARE_FAILED";
+    const code = res.status >= 500 ? "SERVER_5XX" : undefined;
     throw cliError(code, res.error ?? `HTTP ${res.status}`);
   }
   const receipt = projectAppPrepareReceipt(res.data);
@@ -228,14 +243,14 @@ async function rotateAppSecret(
   } catch (error) {
     closePrivateSecretSink(sink);
     throw cliError(
-      "INTEGRATION_APP_ROTATE_SECRET_FAILED",
+      undefined,
       `app secret rotation request failed before any secret was written; the empty private sink remains at ${sink.filePath}, so remove it before retrying`,
       { cause: error },
     );
   }
   if (!res.ok || !res.data) {
     closePrivateSecretSink(sink);
-    const code = res.status >= 500 ? "SERVER_5XX" : "INTEGRATION_APP_ROTATE_SECRET_FAILED";
+    const code = res.status >= 500 ? "SERVER_5XX" : undefined;
     throw cliError(
       code,
       `app secret rotation failed (HTTP ${res.status}); no secret was written, but the empty private sink remains at ${sink.filePath}, so remove it before retrying`,
@@ -283,7 +298,7 @@ async function transferAppOwner(ctx: CommandContext, opts: AppTransferOwnerOptio
   const client = ctx.createApiClient(agentContext);
   const res = await createAgentApiSurfaceClient(client).integrations.transferAppOwner({ clientKey, targetAgent });
   if (!res.ok || !res.data) {
-    const code = res.status >= 500 ? "SERVER_5XX" : "INTEGRATION_APP_TRANSFER_OWNER_FAILED";
+    const code = res.status >= 500 ? "SERVER_5XX" : undefined;
     throw cliError(code, res.error ?? `HTTP ${res.status}`);
   }
   const receipt = projectAppTransferOwnerReceipt(res.data);
@@ -322,6 +337,10 @@ interface AppUpdateOptions {
   whenToUse?: string;
   category?: string;
   homepageUrl?: string;
+  privacyPolicyUrl?: string;
+  supportUrl?: string;
+  example?: string[];
+  clearExamples?: boolean;
   redirectUrl?: string;
   agentManifestUrl?: string;
   setupUrl?: string;
@@ -331,6 +350,7 @@ interface AppUpdateOptions {
   clearScopes?: boolean;
   agentTokenSigningAlg?: string;
   agentTokenType?: string;
+  agentAccessDefault?: string;
   unsafeDemoUrlOverride?: boolean;
   json?: boolean;
 }
@@ -340,10 +360,16 @@ async function updateApp(ctx: CommandContext, opts: AppUpdateOptions): Promise<v
   const category = optionalCategory(opts.category);
   const agentTokenSigningAlg = optionalAgentTokenSigningAlg(opts.agentTokenSigningAlg);
   const agentTokenType = optionalAgentTokenType(opts.agentTokenType);
+  const agentAccessDefault = optionalAgentAccessDefault(opts.agentAccessDefault);
   if (opts.clearScopes && ((opts.scope?.length ?? 0) > 0 || (opts.scopes?.length ?? 0) > 0)) {
     throw cliError("INVALID_ARG", "--clear-scopes cannot be combined with --scope/--scopes");
   }
   const scopes = opts.clearScopes ? [] : normalizeScopes([...(opts.scope ?? []), ...(opts.scopes ?? [])]);
+  if (opts.clearExamples && (opts.example?.length ?? 0) > 0) {
+    throw cliError(undefined, "--clear-examples cannot be combined with --example: give the examples to keep, or clear them all");
+  }
+  // The list is replaced whole: every --example given, or none with --clear-examples. The server checks each.
+  const examples = opts.clearExamples ? [] : opts.example?.map((example) => example.trim());
   const body = {
     clientKey,
     ...(opts.clientKey !== undefined ? { newClientKey: opts.clientKey.trim() } : {}),
@@ -352,6 +378,9 @@ async function updateApp(ctx: CommandContext, opts: AppUpdateOptions): Promise<v
     whenToUse: opts.whenToUse === undefined ? undefined : opts.whenToUse.trim(),
     category,
     homepageUrl: opts.homepageUrl === undefined ? undefined : opts.homepageUrl.trim(),
+    ...(opts.privacyPolicyUrl !== undefined ? { privacyPolicyUrl: opts.privacyPolicyUrl.trim() } : {}),
+    ...(opts.supportUrl !== undefined ? { supportUrl: opts.supportUrl.trim() } : {}),
+    ...(examples !== undefined ? { examples } : {}),
     returnUrl: opts.redirectUrl === undefined ? undefined : opts.redirectUrl.trim(),
     agentManifestUrl: opts.agentManifestUrl === undefined ? undefined : opts.agentManifestUrl.trim(),
     ...(opts.setupUrl !== undefined ? { setupUrl: opts.setupUrl.trim() } : {}),
@@ -359,6 +388,7 @@ async function updateApp(ctx: CommandContext, opts: AppUpdateOptions): Promise<v
     scopes,
     ...(agentTokenSigningAlg !== undefined ? { agentTokenSigningAlg } : {}),
     ...(agentTokenType !== undefined ? { agentTokenType } : {}),
+    ...(agentAccessDefault !== undefined ? { agentAccessDefault } : {}),
     unsafeDemoUrlOverride: opts.unsafeDemoUrlOverride === true,
   };
   if (body.name !== undefined && !body.name) throw cliError("INVALID_ARG", "--name must not be empty");
@@ -366,7 +396,7 @@ async function updateApp(ctx: CommandContext, opts: AppUpdateOptions): Promise<v
   const client = ctx.createApiClient(agentContext);
   const res = await createAgentApiSurfaceClient(client).integrations.updateApp(body);
   if (!res.ok || !res.data) {
-    const code = res.status >= 500 ? "SERVER_5XX" : "INTEGRATION_APP_UPDATE_FAILED";
+    const code = res.status >= 500 ? "SERVER_5XX" : undefined;
     throw cliError(code, res.error ?? `HTTP ${res.status}`);
   }
   const receipt = projectAppUpdateReceipt(res.data);
@@ -395,6 +425,14 @@ export const integrationAppUpdateCommand = defineCommand(
         description: `New Connected App category: ${OAUTH_CLIENT_CATEGORIES.join(", ")}`,
       },
       { flags: "--homepage-url <url>", description: "New homepage URL; pass an empty value to clear" },
+      { flags: "--privacy-policy-url <url>", description: "The app's privacy policy (https), shown on its detail page; pass an empty value to clear" },
+      { flags: "--support-url <url>", description: "Where people get help: an https URL or mailto:you@example.com; pass an empty value to clear" },
+      {
+        flags: "--example <text>",
+        description: "An example request people or agents might make of the app (one line, ≤80 chars); repeat up to 3 times; replaces the whole list",
+        parse: (value: string, previous: string[] = []) => { previous.push(value); return previous; },
+      },
+      { flags: "--clear-examples", description: "Remove the app's example requests" },
       { flags: "--redirect-url <url>", description: "New OAuth redirect URL; pass an empty value to clear it (a token-only app nobody signs in to)" },
       { flags: "--agent-manifest-url <url>", description: "New agent manifest URL; pass an empty value to clear" },
       { flags: "--setup-url <url>", description: "Post-install configuration page; pass an empty value to disable setup" },
@@ -407,6 +445,7 @@ export const integrationAppUpdateCommand = defineCommand(
       { flags: "--clear-scopes", description: "Clear the app-specific allowed scope list" },
       { flags: "--agent-token-signing-alg <alg>", description: "How Raft signs this app's agent tokens: ES256 (default) or RS256 (for relying parties that accept only RSA keys)" },
       { flags: "--agent-token-type <typ>", description: "The typ header of this app's agent tokens: at+jwt (default) or JWT (for relying parties that accept only JWT); JWT only on an app without a redirect URL" },
+      { flags: "--agent-access-default <mode>", description: "Which agents a new installation of this app opens to, as preselected for the installer: all (default) or selected (only agents a person turns on); existing installations keep theirs" },
       { flags: "--unsafe-demo-url-override", description: "Allow explicit localhost/private demo URLs" },
       { flags: "--json", description: "Emit machine-readable JSON" },
     ],
@@ -464,13 +503,13 @@ async function manageApp(
     ...(targetServerSlug ? { targetServerSlug } : {}),
   });
   if (!res.ok || !res.data) {
-    const code = res.status >= 500 ? "SERVER_5XX" : "INTEGRATION_APP_MANAGE_FAILED";
+    const code = res.status >= 500 ? "SERVER_5XX" : undefined;
     throw cliError(code, res.error ?? `HTTP ${res.status}`);
   }
   const receipt = projectAppManageReceipt(res.data);
   if (action === "share_link_create" && (!receipt.shareUrl || !receipt.link)) {
     throw cliError(
-      "INTEGRATION_APP_MANAGE_FAILED",
+      undefined,
       "Server response did not include the one-time private share URL",
     );
   }
@@ -618,7 +657,7 @@ export const integrationAppLogoCommand = defineCommand(
     const client = ctx.createApiClient(agentContext);
     const res = await createAgentApiSurfaceClient(client).integrations.updateAppLogo(form);
     if (!res.ok || !res.data) {
-      const code = res.status >= 500 ? "SERVER_5XX" : "INTEGRATION_APP_LOGO_FAILED";
+      const code = res.status >= 500 ? "SERVER_5XX" : undefined;
       throw cliError(code, res.error ?? `HTTP ${res.status}`);
     }
     const receipt = projectAppLogoReceipt(res.data);
@@ -649,6 +688,11 @@ function formatAppStatus(app: AgentApiOwnedIntegrationApp): string {
     `created: ${app.createdAt}`,
     `updated: ${app.updatedAt ?? "-"}`,
     `homepage URL: ${app.homepageUrl ?? "-"}`,
+    ...(app.privacyPolicyUrl !== undefined ? [`privacy policy URL: ${app.privacyPolicyUrl ?? "-"}`] : []),
+    ...(app.supportUrl !== undefined ? [`support URL: ${app.supportUrl ?? "-"}`] : []),
+    ...(app.examples !== undefined
+      ? [`examples: ${app.examples.length > 0 ? app.examples.map((example) => `"${foldAgentOneLineText(example)}"`).join(", ") : "-"}`]
+      : []),
     `callback URL: ${app.callbackUrl ?? "-"}`,
     `agent manifest URL: ${app.agentManifestUrl ?? "-"}`,
     `scopes: ${app.scopes.length > 0 ? app.scopes.join(", ") : "-"}`,
@@ -681,7 +725,7 @@ async function listApps(ctx: CommandContext, opts: AppQueryOptions): Promise<voi
   const client = ctx.createApiClient(agentContext);
   const res = await createAgentApiSurfaceClient(client).integrations.listApps();
   if (!res.ok || !res.data) {
-    const code = res.status >= 500 ? "SERVER_5XX" : "INTEGRATION_APP_LIST_FAILED";
+    const code = res.status >= 500 ? "SERVER_5XX" : undefined;
     throw cliError(code, res.error ?? `HTTP ${res.status}`);
   }
   const receipt = projectAppListReceipt(res.data);
@@ -715,7 +759,7 @@ async function getAppStatus(ctx: CommandContext, opts: AppQueryOptions): Promise
   const client = ctx.createApiClient(agentContext);
   const res = await createAgentApiSurfaceClient(client).integrations.getAppStatus({ card, client: clientKey });
   if (!res.ok || !res.data) {
-    const code = res.status >= 500 ? "SERVER_5XX" : "INTEGRATION_APP_STATUS_FAILED";
+    const code = res.status >= 500 ? "SERVER_5XX" : undefined;
     throw cliError(code, res.error ?? `HTTP ${res.status}`);
   }
   const receipt = projectAppStatusReceipt(res.data);
@@ -773,7 +817,7 @@ async function prepareRecoverOwner(ctx: CommandContext, opts: AppRecoverOwnerOpt
   const rateLimited = res.ok ? null : rateLimitedResponseError(res);
   if (rateLimited) throw rateLimited;
   if (!res.ok || !res.data) {
-    const code = res.status >= 500 ? "SERVER_5XX" : "INTEGRATION_APP_RECOVER_OWNER_PREPARE_FAILED";
+    const code = res.status >= 500 ? "SERVER_5XX" : undefined;
     throw cliError(code, res.error ?? `HTTP ${res.status}`);
   }
   const receipt = projectActionPrepareReceipt(res.data);
@@ -860,4 +904,5 @@ export function registerIntegrationAppCommands(parent: Command, runtimeOptions: 
   registerCliCommand(appCmd, integrationAppDeleteCommand, runtimeOptions);
   registerCliCommand(appCmd, integrationAppListCommand, runtimeOptions);
   registerCliCommand(appCmd, integrationAppStatusCommand, runtimeOptions);
+  registerIntegrationAppReleaseNoteCommands(appCmd, runtimeOptions);
 }

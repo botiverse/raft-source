@@ -50,7 +50,7 @@ export async function loginWithAgentProof(input: { api: Api; body: Body; context
   let names: string[];
   try { names = fs.readdirSync(dir).filter((name) => name.startsWith(prefix) && name.endsWith(".json")).sort(); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; names = []; }
-  if (names.length > 128) throw cliError("INTEGRATION_HANDOFF_TOO_MANY_REQUESTS", "Too many pending Agent Login requests exist for this App and scope.");
+  if (names.length > 128) throw cliError(undefined, "Too many pending Agent Login requests exist for this App and scope.");
 
   let firstPending: { result: Awaited<ReturnType<Api["integrations"]["login"]>>; pending: Pending; file: string } | undefined;
   for (const name of names) {
@@ -60,7 +60,7 @@ export async function loginWithAgentProof(input: { api: Api; body: Body; context
     const result = await input.api.integrations.login({ ...input.body, target: undefined, agentHandoffChallenge: pending.challenge, resumeRequestId: pending.requestId });
     if (!result.ok && result.errorCode === "INTEGRATION_HANDOFF_REQUEST_UNAVAILABLE") { removePending(file); continue; }
     if (!result.ok || !result.data) return { result, verifier: pending.verifier, clear: () => removePending(file) };
-    if (result.data.agentHandoffProtocol !== "v1") throw cliError("INTEGRATION_AGENT_HANDOFF_FAILED", "The App's stored Agent Login request no longer matches its protocol.");
+    if (result.data.agentHandoffProtocol !== "v1") throw cliError(undefined, "The App's stored Agent Login request no longer matches its protocol.");
     if (result.data.status !== "approval_required") return { result, verifier: pending.verifier, clear: () => removePending(file) };
     if (!pending.requestId && result.data.requestId) { pending.requestId = result.data.requestId; writePending(file, pending); }
     firstPending ??= { result, pending, file };
@@ -86,7 +86,7 @@ export async function loginWithAgentProof(input: { api: Api; body: Body; context
     result = await input.api.integrations.login({ ...input.body, agentHandoffChallenge: challenge });
     if (result.ok && result.data?.agentHandoffProtocol === "v1" && result.data.status === "approval_required") {
       const requestId = result.data.requestId;
-      if (!requestId || !/^[0-9a-f-]{36}$/i.test(requestId)) throw cliError("INTEGRATION_AGENT_HANDOFF_FAILED", "The Agent Login approval request is invalid.");
+      if (!requestId || !/^[0-9a-f-]{36}$/i.test(requestId)) throw cliError(undefined, "The Agent Login approval request is invalid.");
       writePending(file, { verifier, challenge, requestId });
     }
   }

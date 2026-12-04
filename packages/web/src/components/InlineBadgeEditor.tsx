@@ -222,11 +222,26 @@ export default function InlineBadgeEditor({
   // ("In progress") renders as written.
   const defaultButtonClassName = `mt-0.5 inline-flex items-center gap-1 ${badgeClassName} disabled:cursor-not-allowed${capitalize ? " capitalize" : ""}`;
 
+  // A disabled chip with a reason (`buttonTitle`) stays focusable and takes
+  // touches, as a Button with `focusableWhenDisabled` does: a natively
+  // disabled button takes no hover, focus or touch, so its reason was out of
+  // reach (DS Tooltip › Touch screens). aria-disabled, and the click does
+  // nothing; the classes repeat Badge's `disabled:` look for aria-disabled
+  // and cancel its hover and press overlay.
+  const disabledWithReason = !!disabled && !!buttonTitle;
+  const triggerButton = disabledWithReason
+    ? <button ref={triggerRef} type="button" aria-disabled="true" data-disabled="" />
+    : <button ref={triggerRef} type="button" disabled={disabled} />;
+  const onTriggerClick = disabledWithReason ? undefined : onToggle;
+  const disabledWithReasonClassName = disabledWithReason
+    ? " cursor-not-allowed bg-fill-muted text-foreground-disabled inset-ring-0 bg-none! hover:bg-none! active:bg-none!"
+    : "";
+
   const badge = badgeStatus ? (
     <TaskStatusBadge
       status={badgeStatus}
-      render={<button ref={triggerRef} type="button" disabled={disabled} />}
-      onClick={onToggle}
+      render={triggerButton}
+      onClick={onTriggerClick}
       data-testid={buttonTestId}
       // Set as a prop (as the Badge branch does) so a wrapping Tooltip's
       // trigger forwards it instead of stamping `tooltip-trigger`; parents
@@ -235,23 +250,23 @@ export default function InlineBadgeEditor({
       data-task-status={buttonDataTaskStatus}
       aria-label={buttonAriaLabel}
       aria-expanded={open}
-      className={`mt-0.5 ${buttonClassName ?? ""}`.trim()}
+      className={`mt-0.5 ${buttonClassName ?? ""}${disabledWithReason ? " cursor-not-allowed" : ""}`.trim()}
     >
       {displayValue}
       <ChevronDown size={12} aria-hidden="true" />
     </TaskStatusBadge>
   ) : (
     <Badge
-      render={<button ref={triggerRef} type="button" disabled={disabled} />}
+      render={triggerButton}
       appearance="soft"
       variant={badgeVariant}
-      onClick={onToggle}
+      onClick={onTriggerClick}
       data-testid={buttonTestId}
       data-task-status={buttonDataTaskStatus}
       data-slot="badge"
       aria-label={buttonAriaLabel}
       aria-expanded={open}
-      className={buttonClassName ?? defaultButtonClassName}
+      className={`${buttonClassName ?? defaultButtonClassName}${disabledWithReasonClassName}`}
     >
       {buttonChildren ?? (
         <>

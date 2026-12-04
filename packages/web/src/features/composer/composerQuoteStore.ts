@@ -5,6 +5,7 @@ import {
 } from "@botiverse/raft-shared";
 import type { ResolvedInlineQuotesMap } from "@botiverse/raft-shared";
 import type { QuoteReplyAuthorType, SelectedTextQuoteDetail } from "../../components/message/selectedTextQuote";
+import { useMessageStore } from "../../store/messageStore";
 import { registerServerReset } from "../../store/serverResetRegistry";
 
 export interface PendingComposerQuote {
@@ -16,19 +17,45 @@ export interface PendingComposerQuote {
   createdAt: string;
 }
 
+export interface CachedQuoteMeta {
+  messageId: string;
+  authorName: string;
+  authorType: QuoteReplyAuthorType;
+  createdAt: string;
+  isPartial?: boolean;
+}
+
 interface ComposerQuoteState {
+  /** Legacy single-slot map kept for backwards compatibility with older callers. */
   byChannelId: Record<string, PendingComposerQuote>;
+  /** Metadata cache keyed by lowercased 8-char shortId so persisted `drafts[channelId]` hydrate with full UUID + author. */
+  metaByShortId: Record<string, CachedQuoteMeta>;
   setPendingQuote: (channelId: string, quote: PendingComposerQuote) => void;
   clearPendingQuote: (channelId: string) => void;
+  rememberQuoteMeta: (quote: PendingComposerQuote) => void;
   clearAll: () => void;
 }
 
 export const useComposerQuoteStore = create<ComposerQuoteState>((set) => ({
   byChannelId: {},
+  metaByShortId: {},
   setPendingQuote: (channelId, quote) =>
-    set((state) => ({
-      byChannelId: { ...state.byChannelId, [channelId]: quote },
-    })),
+    set((state) => {
+      const shortId = quote.messageId.slice(0, 8).toLowerCase();
+      return {
+        byChannelId: { ...state.byChannelId, [channelId]: quote },
+        metaByShortId: {
+          ...state.metaByShortId,
+          [shortId]: {
+            messageId: quote.messageId,
+            authorName: quote.authorName,
+            authorType: quote.authorType,
+            createdAt: quote.createdAt,
+            isPartial: quote.isPartial,
+          },
+        },
+      };
+    }),
   clearPendingQuote: (channelId) =>
     set((state) => {
       if (!(channelId in state.byChannelId)) return state;
@@ -36,7 +63,23 @@ export const useComposerQuoteStore = create<ComposerQuoteState>((set) => ({
       delete next[channelId];
       return { byChannelId: next };
     }),
-  clearAll: () => set({ byChannelId: {} }),
+  rememberQuoteMeta: (quote) =>
+    set((state) => {
+      const shortId = quote.messageId.slice(0, 8).toLowerCase();
+      return {
+        metaByShortId: {
+          ...state.metaByShortId,
+          [shortId]: {
+            messageId: quote.messageId,
+            authorName: quote.authorName,
+            authorType: quote.authorType,
+            createdAt: quote.createdAt,
+            isPartial: quote.isPartial,
+          },
+        },
+      };
+    }),
+  clearAll: () => set({ byChannelId: {}, metaByShortId: {} }),
 }));
 
 export function usePendingComposerQuote(channelId: string): PendingComposerQuote | null {
@@ -53,6 +96,74 @@ export function clearPendingComposerQuote(channelId: string): void {
 
 export function getPendingComposerQuote(channelId: string): PendingComposerQuote | null {
   return useComposerQuoteStore.getState().byChannelId[channelId] ?? null;
+}
+
+export function rememberComposerQuoteMeta(quote: PendingComposerQuote): void {
+  useComposerQuoteStore.getState().rememberQuoteMeta(quote);
+}
+
+/**
+ * Hydrate a `> msg=<refId>` quote block from persisted `drafts[channelId]`:
+ * 1. Check in-memory `metaByShortId` (exact metadata from the quote action).
+ * 2. Scan loaded `messageStore.channelMessages` (current channel first, then
+ *    other loaded buckets so thread roots and page reloads recover real authors
+ *    and full UUIDs for click-to-jump).
+ * 3. Graceful fallback using `refId` so cold reloads never lose the draft.
+ */
+export function resolveQuoteMetaForDraft(
+  channelId: string,
+  refId: string,
+  excerpt: string,
+  fallbackAuthorName: string,
+): PendingComposerQuote {
+  const shortId = refId.slice(0, 8).toLowerCase();
+  const cached = useComposerQuoteStore.getState().metaByShortId[shortId];
+  if (cached) {
+    return {
+      messageId: cached.messageId,
+      authorName: cached.authorName,
+      authorType: cached.authorType,
+      excerpt,
+      isPartial: cached.isPartial ?? true,
+      createdAt: cached.createdAt,
+    };
+  }
+
+  const buckets = useMessageStore.getState().channelMessages;
+  const searchOrder = [
+    ...(buckets[channelId] ? [buckets[channelId]] : []),
+    ...Object.entries(buckets)
+      .filter(([cid]) => cid !== channelId)
+      .map(([, list]) => list),
+  ];
+  for (const list of searchOrder) {
+    const found = list.find((m) => m.id.toLowerCase().startsWith(shortId));
+    if (found) {
+      const authorType: QuoteReplyAuthorType =
+        found.senderType === "agent" || found.senderType === "external_projection"
+          ? found.senderType
+          : "user";
+      const quote: PendingComposerQuote = {
+        messageId: found.id,
+        authorName: found.senderName || fallbackAuthorName,
+        authorType,
+        excerpt,
+        isPartial: true,
+        createdAt: found.createdAt || "",
+      };
+      rememberComposerQuoteMeta(quote);
+      return quote;
+    }
+  }
+
+  return {
+    messageId: refId,
+    authorName: fallbackAuthorName,
+    authorType: "user",
+    excerpt,
+    isPartial: true,
+    createdAt: "",
+  };
 }
 
 export function buildPendingQuoteFromEvent(

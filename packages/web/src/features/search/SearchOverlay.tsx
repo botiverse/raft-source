@@ -1,8 +1,9 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ComponentProps, RefObject } from "react";
 import { useIntl } from "react-intl";
 import { Dialog, DialogContent, Kbd } from "@botiverse/raft-ui";
 import { MessageSearchPage } from "./MessageSearchPage";
+import { completeComposerHandoff, resetComposerHandoff } from "./searchComposerHandoff";
 import { SEARCH_ANCHOR_FIELD_SELECTOR, searchOverlayCardStyle, searchOverlayColumnFromRect } from "./searchOverlayAnchor";
 import type { SearchOverlayColumn } from "./searchOverlayAnchor";
 import { isFromForeignLayer } from "../../components/ui/useOverlayLayer";
@@ -106,6 +107,11 @@ export function SearchOverlay({ onClose, contentColumnRef }: {
     if (!dismissedRef.current) return false;
     return document.querySelector<HTMLElement>(SEARCH_ANCHOR_FIELD_SELECTOR) ?? true;
   });
+  // A hit opened in chat: the conversation's composer takes focus once the overlay is gone (searchComposerHandoff.ts).
+  useEffect(() => {
+    resetComposerHandoff();
+    return () => { completeComposerHandoff(!dismissedRef.current); };
+  }, []);
 
   return (
     <Dialog open onOpenChange={handleOpenChange}>

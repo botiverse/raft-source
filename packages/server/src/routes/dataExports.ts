@@ -26,10 +26,12 @@
  * session; an agent key (an assistant acting for its owner) has no session
  * family and gets 403 `session_family_required` here: agents, the CLI and the
  * SDK can't ask for or download an export (design §5, §8). Every route:
- * Cache-Control: no-store.
+ * Cache-Control: no-store (but the personal mount with the flag off, which
+ * answers as an unknown route).
  *
  * Order (POST /):
- *   flag data_export_v0 for the person (and server) -> 404 while off (every route, before any other check);
+ *   flag data_export_v0 for the person (and server) -> while off, before any other check: the personal
+ *     mount answers as a path no route takes, the server mount 404 as for a server the caller can't see;
  *   server mount: X-Server-Id is the path's server -> 400 server_scope_required;
  *   web sign-in -> 403 session_family_required;
  *   server mount: a member -> 404; exportServerData (owner only) -> 403 data_export_owner_only;
@@ -53,7 +55,7 @@
  * the lockdown refuses closed servers. It makes the lockdown's checks itself
  * (X-Server-Id matches :id; a member, closed servers included).
  */
-import { Router, type NextFunction, type Request, type Response, type Router as RouterType } from "express";
+import { Router, type NextFunction, type Request, type RequestHandler, type Response, type Router as RouterType } from "express";
 import { eq } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import {
@@ -138,7 +140,7 @@ export const SERVER_NOT_FOUND = { code: "not_found", error: "That server was not
 /**
  * The mount's checks, before every route. A server mount answers who may see
  * it first (id, membership, flag: one 404), then the request's shape
- * (X-Server-Id), then the sign-in; a personal mount checks the flag, then the sign-in.
+ * (X-Server-Id), then the sign-in; a personal mount (its flag checked before) the sign-in.
  */
 function resolveMount(kind: DataExportKind) {
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
@@ -156,9 +158,6 @@ function resolveMount(kind: DataExportKind) {
           refuse(res, 400, { code: "server_scope_required", error: "Send the X-Server-Id header with this server's id." });
           return;
         }
-      } else if (!(await dataExportEnabledFor({ userId, serverId: null }))) {
-        refuse(res, 404, { code: "not_found", error: "Data export is not available here." });
-        return;
       }
       const familyId = webSessionFamilyOf(req);
       if (!familyId) {
@@ -229,6 +228,13 @@ const SCOPE_PARSERS: { [K in DataExportKind]: (raw: unknown) => DataExportScopeP
 /** A server export's scope, or null for a personal one. */
 function serverScopeOf(scope: DataExportScope): ServerDataExportScope | null {
   return "fullHistoryAfterClose" in scope ? scope : null;
+}
+
+/** data_export_v0 off for the person: the personal mount answers as if it weren't there. */
+async function skipPersonalMountWhenOff(req: Request, _res: Response, next: NextFunction): Promise<void> {
+  // dataExportEnabledFor answers false when the flag can't be read.
+  if (await dataExportEnabledFor({ userId: req.userId!, serverId: null })) next();
+  else next("router");
 }
 
 function createRouter<K extends DataExportKind>(kind: K): RouterType {
@@ -451,6 +457,17 @@ function createRouter<K extends DataExportKind>(kind: K): RouterType {
 }
 
 /** /api/me/data-exports (app.ts). */
-export const myDataExportsRouter: RouterType = createRouter("personal");
+const myDataExportsRouter: RouterType = createRouter("personal");
+
+/**
+ * /api/me/data-exports, after sign-in: the flag first, so while it is off the
+ * mount is skipped (next("router")) before its rate limit and no-store header,
+ * and the request is answered as a path no route takes.
+ */
+export function myDataExportsMount(rateLimit: RequestHandler): RouterType {
+  const mount = Router();
+  mount.use(skipPersonalMountWhenOff, rateLimit, myDataExportsRouter);
+  return mount;
+}
 /** /api/servers/:id/data-exports (routes/servers.ts, before the lockdown). */
 export const serverDataExportsRouter: RouterType = createRouter("server");

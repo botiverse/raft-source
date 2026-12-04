@@ -1,7 +1,7 @@
 import { open, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import type { AxSurfaceText } from "@botiverse/raft-shared";
-import { AGENT_BODY_CONTINUATION_PREFIX, foldAgentOneLineText, indentAgentBodyContinuationLines } from "@botiverse/raft-shared";
+import { AGENT_BODY_CONTINUATION_PREFIX, AGENT_BODY_LINE_SEPARATOR, foldAgentOneLineText, formatAgentReplyAffordance, indentAgentBodyContinuationLines, linesInsideRaftBlocks, RAFT_BLOCK_TAG_LINE_RE, RAFT_BLOCK_TAG_NAMES, RAFT_MESSAGE_HEADER_RE, raftMessageHeaderHasFrames, readRaftAttached } from "@botiverse/raft-shared";
 import { axSurface } from "./agentRuntimeInput";
 import type { SessionSummary } from "./agentHost/oarSessionSummary";
 
@@ -127,10 +127,27 @@ function elide(text: string, limit: number): string {
   return `${flat.slice(0, Math.max(0, limit - 1))}…`;
 }
 
-/** The panel's own section tags: a quoted body may not close one. */
-const PANEL_CLOSING_TAG_RE = /<\/(objects-in-play|object|recent-messages|recent-actions|last-notes|last-note|turn-note|open-todos)\b/gi;
-/** A line that opens or closes one of the wake panel's sections (or the memory block's). */
-const PANEL_SECTION_TAG_LINE_RE = /^<\/?(?:objects-in-play|object|recent-messages|recent-actions|last-notes|last-note|turn-note|open-todos|memory-index)\b/;
+// The blocks Raft writes into an agent's input (RAFT_BLOCK_TAG_NAMES, shared
+// with the web's View Context parser): text Raft quotes inside one may not
+// close it, and nothing inside one is read back as a received message (a
+// standing prompt holds example message lines).
+/** A block's closing tag, wherever it stands in quoted text. */
+const PANEL_CLOSING_TAG_RE = new RegExp(`</(${RAFT_BLOCK_TAG_NAMES})(?![\\w-])`, "gi");
+/** A block's opening tag where it would start a line of quoted text, after any whitespace. */
+const PANEL_OPENING_TAG_AT_LINE_START_RE = new RegExp(`(^|${AGENT_BODY_LINE_SEPARATOR.source})(\\s*)<(${RAFT_BLOCK_TAG_NAMES})(?![\\w-])`, "gi");
+/** Quoted text that can't close one of Raft's blocks: `</name` becomes `&lt;/name`. */
+export function escapePanelClosingTags(text: string): string {
+  return text.replace(PANEL_CLOSING_TAG_RE, "&lt;/$1");
+}
+
+/**
+ * Text placed raw between a block's own tags (MEMORY.md's head): it can't
+ * close the block, and none of its lines opens another one. Only those tags
+ * change (`<` becomes `&lt;`); every other line stays as written.
+ */
+export function escapePanelBlockTags(text: string): string {
+  return escapePanelClosingTags(text).replace(PANEL_OPENING_TAG_AT_LINE_START_RE, "$1$2&lt;$3");
+}
 
 /**
  * An object's content as the panel shows it. It may come from anywhere (an
@@ -140,7 +157,7 @@ const PANEL_SECTION_TAG_LINE_RE = /^<\/?(?:objects-in-play|object|recent-message
  * reads as the panel's own, or as a received message's header.
  */
 function quotePanelObjectBody(body: string): string {
-  return `${AGENT_BODY_CONTINUATION_PREFIX}${indentAgentBodyContinuationLines(body.replace(PANEL_CLOSING_TAG_RE, "&lt;/$1"))}`;
+  return `${AGENT_BODY_CONTINUATION_PREFIX}${indentAgentBodyContinuationLines(escapePanelClosingTags(body))}`;
 }
 
 /** An object's name inside an attribute: one line, quotes and ampersands escaped. */
@@ -514,13 +531,6 @@ const RAFT_MESSAGE_READER_COMMAND_RE = /^[ \t]*raft[ \t]+(?:message[ \t]+(?:chec
 export function isRaftMessageReaderCommand(command: string): boolean {
   return RAFT_MESSAGE_READER_COMMAND_RE.test(command);
 }
-/**
- * A received message's header exactly as the CLI and the daemon print it:
- * `[target=… msg=<8 hex> time=YYYY-MM-DD HH:MM:SSZ type=<sender kind>`, then
- * optional attributes, then `] `. A line that starts like a header but isn't
- * one is not a message.
- */
-const MESSAGE_HEADER_RE = /^\[target=\S+ msg=[0-9a-f]{8} time=\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z type=(?:human|agent|system|third_party_app)(?: [^\]\n]*)?\] /;
 const MSG_ATTR_RE = /\bmsg=([\w-]+)/;
 const TIME_ATTR_RE = /\btime=([0-9T:\- ]+Z?)/;
 /** Ephemeral system chrome: reminder firings and catch-up notices describe a
@@ -529,12 +539,88 @@ const TIME_ATTR_RE = /\btime=([0-9T:\- ]+Z?)/;
  * Informative system messages (task assignments etc.) stay. */
 const EPHEMERAL_SYSTEM_RE = /@system[^\n]*(reminder|Next iteration|catch-?up)|^\[system reminder/im;
 
-/** Split a block of text into per-message chunks at `[target=` line starts,
- * keeping each chunk's text verbatim (continuation lines included). */
+/**
+ * How much of a message chunk to keep when it is cut at `max` characters:
+ * `max`, or less when that falls inside an attached frame, which is then left
+ * out whole (its header never stands without its content, nor half a header).
+ * A chunk whose header does not say `frames=1` has none: it is cut at `max`,
+ * as before.
+ */
+export function messageChunkCutLength(raw: string, max: number): number {
+  if (raw.length <= max) return raw.length;
+  const lines = raw.split("\n");
+  if (!raftMessageHeaderHasFrames(lines[0]!)) return max;
+  const starts: number[] = [];
+  let offset = 0;
+  for (const line of lines) {
+    starts.push(offset);
+    offset += line.length + 1;
+  }
+  for (let index = 1; index < lines.length && starts[index]! <= max;) {
+    // Only the lines a frame takes are used here, never what it names: no sender to check `who` against.
+    const run = readRaftAttached(lines, index, { sender: null });
+    if (!run) {
+      index++;
+      continue;
+    }
+    for (const unit of run.units) {
+      const end = unit.end < lines.length ? starts[unit.end]! - 1 : raw.length;
+      if (starts[unit.start]! <= max && max < end) return starts[unit.start]! - 1;
+    }
+    index = run.end;
+  }
+  return max;
+}
+
+const NON_MEMBER_MENTION_GUIDANCE = formatAgentReplyAffordance({ non_member_mention: true });
+/**
+ * The lines Raft itself prints under a received message, besides its body's
+ * `  │ ` lines (formatIncomingMessage, formatAgentMessageLine): the `card:`
+ * label, the edited-task projection, the `  · ` reactions and card-state
+ * lines, the `  (…)` Worker lines, and the non-member mention guidance. The
+ * `payload:` label and its JSON, and attached frames, are followed in
+ * parseMessageChunks. Any other line ends the message: it is not part of it.
+ * (A channel-mute hint line is Server copy with no fixed shape, so it is not
+ * kept.)
+ */
+function isRaftMessageFollowOnLine(line: string): boolean {
+  return line.startsWith(AGENT_BODY_CONTINUATION_PREFIX)
+    || line === "card:"
+    || line.startsWith("  · reactions: ")
+    || line.startsWith("  · card: ")
+    || (line.startsWith("  (") && line.endsWith(")"))
+    || /^\[task (?:#\d+ )?edited[^\]\n]*; the text above is the original\]$/.test(line)
+    || line.startsWith("Current title: ")
+    || line.startsWith("Current description: ")
+    || (NON_MEMBER_MENTION_GUIDANCE.length > 0 && line === NON_MEMBER_MENTION_GUIDANCE);
+}
+
+/** A chunk takes at most this many lines; the line that would pass it ends the chunk. */
+const MESSAGE_CHUNK_MAX_LINES = 80;
+
+/**
+ * Split text into per-message chunks, each kept verbatim. A chunk starts at a
+ * received message's header line and takes only the lines Raft prints under
+ * one (isRaftMessageFollowOnLine, a `payload:` label's JSON, and,
+ * when the header says `frames=1`, attached frames); the first other line
+ * ends it. Under a header without the field a `[raft …]` line is such another
+ * line. An attached frame (shared attachedFrames.ts) goes with its message
+ * whole, its content lines and its `Download:` sentence included, or not at
+ * all: one that would pass the chunk's line cap is left out with every frame
+ * after it. A `│` content line under no frame is not Raft's and ends the
+ * chunk. Nothing inside one of
+ * Raft's blocks (the memory block, a wake panel section) is read: what stands
+ * there is quoted, not delivered.
+ */
 export function parseMessageChunks(text: string): PanelMessage[] {
   const out: PanelMessage[] = [];
   let current: string[] | null = null;
+  // Whether the current chunk's header says `frames=1`: the only thing that lets a line under it be read as a frame.
+  let framed = false;
+  // Inside the pretty-printed JSON under `payload:`: `{`, indented lines, `}`.
+  let payload: "label" | "open" | null = null;
   const finalize = () => {
+    payload = null;
     if (!current) return;
     let raw = current.join("\n").replace(/\s*No more new (?:inbox )?messages\.\s*$/, "").trimEnd();
     if (raw.length > 0
@@ -549,29 +635,58 @@ export function parseMessageChunks(text: string): PanelMessage[] {
     }
     current = null;
   };
-  for (const line of text.split("\n")) {
-    if (MESSAGE_HEADER_RE.test(line)) {
+  const lines = text.split("\n");
+  const insideBlock = linesInsideRaftBlocks(lines);
+  // Lines before this index were read as attached frames of the current chunk.
+  let attachedUntil = 0;
+  lines.forEach((line, index) => {
+    if (index < attachedUntil) return;
+    // Not inside a payload's JSON: a line there that is not the JSON's ends the chunk below.
+    // Only the lines a frame takes are used here, never what it names: no sender to check `who` against.
+    const attached = current && framed && payload !== "open" ? readRaftAttached(lines, index, { sender: null }) : null;
+    if (current && attached) {
+      payload = null;
+      attachedUntil = attached.end;
+      for (const unit of attached.units) {
+        if (current.length + (unit.end - unit.start) > MESSAGE_CHUNK_MAX_LINES) {
+          // The rest of the run is dropped with it: nothing of it is left at column 0 for the next line to follow.
+          finalize();
+          return;
+        }
+        current.push(...lines.slice(unit.start, unit.end));
+      }
+      return;
+    }
+    if (insideBlock[index] || RAFT_BLOCK_TAG_LINE_RE.test(line)) {
+      // A block of Raft's own (a fresh session's first input carries the
+      // memory block and the wake panel): never a source of messages, and it
+      // ends the chunk before it.
+      finalize();
+    } else if (RAFT_MESSAGE_HEADER_RE.test(line)) {
       finalize();
       current = [line];
-    } else if (line.startsWith("[target=")) {
-      // Looks like a header but isn't one: it ends the chunk, and starts none.
+      framed = raftMessageHeaderHasFrames(line);
+    } else if (!current || current.length >= MESSAGE_CHUNK_MAX_LINES) {
       finalize();
-    } else if (PANEL_SECTION_TAG_LINE_RE.test(line)) {
-      // One of the wake panel's own tags (a fresh session's first input
-      // carries the panel, and the OAR session summary reads that input): it
-      // ends the chunk, so a tag never rides along as message text.
-      finalize();
-    } else if (/^No more new (?:inbox )?messages\.?$/.test(line.trim())) {
-      // CLI end-of-listing trailer: closes the chunk so that whatever the
-      // surrounding tool output prints next (progress notes, echo debris)
-      // is never absorbed as message continuation lines.
-      finalize();
-    } else if (current && current.length < 80 && line.trim().length > 0) {
+    } else if (payload === "label" && line === "{") {
+      payload = "open";
       current.push(line);
-    } else if (current) {
+    } else if (payload === "open" && (line === "}" || line.startsWith("} [") || line.startsWith("  "))) {
+      // The JSON ends at `}`; a delivered event's suffixes (` [1 attachment: …]`) follow it on that line.
+      if (line.startsWith("}")) payload = null;
+      current.push(line);
+    } else if (line === "payload:") {
+      payload = "label";
+      current.push(line);
+    } else if (isRaftMessageFollowOnLine(line)) {
+      payload = null;
+      current.push(line);
+    } else {
+      // Not a line Raft prints under a message (a blank line, the listing's
+      // trailer, the next section of the input, another program's output).
       finalize();
     }
-  }
+  });
   finalize();
   return out;
 }
@@ -670,6 +785,9 @@ export async function collectRecentMessages(
     } catch {
       continue;
     }
+    // A sub-agent's records, a compaction summary and the runtime's own notes
+    // are not what Raft delivered: no message is read from them.
+    if (record.isSidechain === true || record.isCompactSummary === true || record.isMeta === true) continue;
     const ts = typeof record.timestamp === "string" ? record.timestamp : null;
     const message = record.message as Record<string, unknown> | undefined;
     const content = message?.content;
@@ -884,9 +1002,9 @@ export interface ConstructedPanelInput {
  * Only a single pathological giant is cut, with an explicit marker. */
 function messageLine(message: PanelMessage): string {
   // A message body may not close a panel section either.
-  const raw = message.raw.replace(PANEL_CLOSING_TAG_RE, "&lt;/$1");
+  const raw = escapePanelClosingTags(message.raw);
   if (tokens(raw) <= MESSAGE_MAX_TOKENS) return raw;
-  return `${raw.slice(0, MESSAGE_MAX_TOKENS * 4)}\n[… truncated — read the channel for the rest]`;
+  return `${raw.slice(0, messageChunkCutLength(raw, MESSAGE_MAX_TOKENS * 4))}\n[… truncated — read the channel for the rest]`;
 }
 
 function messagesSection(lines: readonly string[]): string[] {

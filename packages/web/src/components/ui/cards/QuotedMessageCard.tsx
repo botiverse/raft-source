@@ -25,7 +25,8 @@ import PreviewShell from "../PreviewShell";
 
 export interface QuotedMessageCardProps {
   channelName: string;
-  channelKind?: "channel" | "dm";
+  /** `lounge`: an agent's Lounge, `channelName` its title ("Kirby's Lounge"), shown as it is (no `#`). */
+  channelKind?: "channel" | "dm" | "lounge";
   isThread?: boolean;
   isArchived?: boolean;
   timestamp: string;
@@ -121,7 +122,7 @@ export default function QuotedMessageCard({
         <MessageQuotedPreviewHeader className="mb-1 flex items-start gap-2">
           <div className="min-w-0 flex flex-1 flex-wrap items-center gap-x-1.5 gap-y-1">
             <MessageQuotedPreviewChannel className="inline-flex items-center gap-1">
-              {channelKind === "dm" ? null : <Hash size={14} className="shrink-0" aria-hidden="true" />}
+              {channelKind === "channel" ? <Hash size={14} className="shrink-0" aria-hidden="true" /> : null}
               {channelKind === "dm" ? `@${channelName}` : channelName}
             </MessageQuotedPreviewChannel>
             <span className="text-foreground-hint">·</span>

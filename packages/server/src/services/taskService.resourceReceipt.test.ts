@@ -12,6 +12,7 @@ import { taskResourceExpiryFollowups } from "../registry.manifest";
 import { addAgent, addHuman, createChannel } from "./channelService";
 import { createServer } from "./serverService";
 import * as taskService from "./taskService";
+import { seedPreV2Tasks } from "../test/integration/preV2Task";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -46,7 +47,9 @@ function unwrap(result: taskService.TaskMutationResult): taskService.TaskRow {
 
 test("resource-creating tasks cannot complete until an atomic owner-anchored receipt is recorded", async ({ app }) => {
   const { user, server, channel, agent } = await seed();
-  const { tasks: [marked, ordinary] } = await taskService.createTasks(
+  // Pre-v2 tasks: the follow-up anchors on the host message (the v2 receipt
+  // line in the task conversation is covered by tasks.v2ResourceReceipt).
+  const { tasks: [marked, ordinary] } = await seedPreV2Tasks(
     channel.id,
     "user",
     user.id,

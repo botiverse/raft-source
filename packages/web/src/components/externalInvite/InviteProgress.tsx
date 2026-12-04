@@ -1,5 +1,4 @@
 import { Button, Field, FieldLabel } from "@botiverse/raft-ui";
-import { MAX_JOINT_CHANNEL_SERVERS } from "@botiverse/raft-shared";
 import { ChoiceList } from "@botiverse/raft-ui/wip";
 import type { ChoiceListItem } from "@botiverse/raft-ui/wip";
 import { useCallback, useId, useMemo } from "react";
@@ -8,7 +7,7 @@ import { useIntl } from "react-intl";
 import type { Server } from "../../store/serverStore";
 import ConfirmDialog from "../ConfirmDialog";
 import AvatarSlot from "../ui/AvatarSlot";
-import { inviteeErrorMessage, refusalAsError } from "./externalInviteAccept";
+import { inviteeErrorMessage, refusalAsError, refusalMessageText } from "./externalInviteAccept";
 import type { ConnectableServer, ExternalInviteForInvitee, ServerConnectOutcome } from "./externalInviteAccept";
 import { ServerProgressList } from "./ServerProgressList";
 import type { ServerProgressRow } from "./ServerProgressList";
@@ -66,13 +65,12 @@ function progressRows(chosen: readonly ChosenOutcome[], invite: ExternalInviteFo
 /**
  * The progress list (ServerProgressList) and, under it, Open for the first
  * server in (or being connected) that is theirs: its channel when
- * connect-servers named it, else the server. `values` are the page's
- * {channel}, {server}, {inviter} for a refusal's reason.
+ * connect-servers named it, else the server. A refusal's reason is the
+ * server's sentence.
  */
 export function InviteProgress({
   invite,
   chosen,
-  values,
   myServer,
   busy,
   error,
@@ -81,7 +79,6 @@ export function InviteProgress({
 }: {
   invite: ExternalInviteForInvitee;
   chosen: readonly ChosenOutcome[];
-  values: Record<string, string>;
   myServer: (id: string) => Server | null;
   busy: boolean;
   /** The page's refusal banner, between the list and Open. */
@@ -107,7 +104,7 @@ export function InviteProgress({
       if (row.state === "notConnected" || !row.refusal) return { badge: notConnected, tone: "muted" };
       // Why it was refused, as a refusal of it alone would have said.
       const refusal = inviteeErrorMessage(refusalAsError(row.refusal), "connect", myServer(row.serverId));
-      return { badge: notConnected, tone: "danger", detail: formatMessage({ id: refusal.id }, { ...values, max: MAX_JOINT_CHANNEL_SERVERS, target: row.name }) };
+      return { badge: notConnected, tone: "danger", detail: refusalMessageText(refusal, formatMessage) };
     };
     const shown: ServerProgressRow[] = rows.map((row) => ({
       serverId: row.serverId,
@@ -116,7 +113,7 @@ export function InviteProgress({
       ...(row.state === "awaiting_approval" && row.requestId ? { cancel: { requestId: row.requestId, approverName: row.approverName ?? "" } } : {}),
     }));
     return { listed: shown, opening: rows.find((row) => (row.state === "connected" || row.state === "connecting") && myServer(row.serverId)) ?? null };
-  }, [chosen, invite, myServer, formatMessage, values]);
+  }, [chosen, invite, myServer, formatMessage]);
   const cancelAriaLabel = useCallback((server: string) => formatMessage({ id: "externalInvite.progress.cancelServer" }, { server }), [formatMessage]);
   const handleOpen = useCallback(() => {
     if (opening) onOpen?.(opening.serverId, opening.channelId);
@@ -176,8 +173,8 @@ export function ApproverPicker({ server, value, onPick, disabled }: {
       value: person.id,
       label: person.name,
       media: person.avatarUrl
-        ? <AvatarSlot context="list-row" type="human" humanAvatarUrl={person.avatarUrl} />
-        : <AvatarSlot context="list-row" type="human" humanPlaceholder />,
+        ? <AvatarSlot context="choice-row" type="human" humanAvatarUrl={person.avatarUrl} />
+        : <AvatarSlot context="choice-row" type="human" humanPlaceholder />,
     })),
     [server],
   );

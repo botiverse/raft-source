@@ -9,6 +9,7 @@ import type { Server as SocketServer } from "socket.io";
 import { isSubConversationType } from "@botiverse/raft-shared";
 import * as channelService from "./channelService";
 import { actorHasServerCapabilityInServer, getActorServerRoleInServer } from "../lib/actorPermissions";
+import { AGENT_LOUNGE_HUMAN_JOIN_REFUSAL, isAgentLoungeChannel } from "./agentLoungeService";
 
 export type SelfJoinRefusal = { status: 400 | 403 | 404 | 409; code: string; error: string };
 
@@ -31,6 +32,11 @@ export async function planSelfJoin(serverId: string, userId: string, channel: Jo
   const alreadyMember = (!isGuest && channelService.isEnabledAllChannel(channel))
     || await channelService.isChannelHuman(channel.id, userId);
   if (alreadyMember) return { ok: true, action: "member" };
+  // Agent Lounge: nobody but its agent is a member; people post there without
+  // joining (canUserPostToChannel). A Guest gets the Guest refusal below.
+  if (!isGuest && channel.type === "channel" && await isAgentLoungeChannel(channel.id)) {
+    return { ok: false, status: 403, code: "agent_lounge_not_joinable", error: AGENT_LOUNGE_HUMAN_JOIN_REFUSAL };
+  }
   // A Guest never joins a channel itself: it is bound to one channel by
   // accepting an external invite (#wg-rbac:#15); guest_joinable is retired (#wg-rbac:#47).
   if (isGuest) return { ok: false, status: 403, code: "guest_join_not_allowed", error: "Guests cannot join channels" };

@@ -1,59 +1,104 @@
 /**
  * MCP App Connections signed in with a person's own account
  * (`managed_mcp_credentials.signed_in_by_user_id`: who last completed the OAuth sign-in or saved the
- * API key). When that person leaves the server the Connection keeps acting as them; nothing is
- * revoked then. Instead:
+ * API key).
  *
- * - The manager-only Connection view says so: `signedInBy.departed` is computed on read (no
- *   member row in the Connection's server, or the account retired), so rejoining clears it.
- * - Leaving (serverService.ts finishRemovedMember, after commit): one notice to the server's owners
- *   and admins listing the Connections, and for OAuth ones one email to the person (an API key
- *   need not be personal).
- * - Asking to delete the account (accountDeletion/requests.ts, after commit): the same notice on
- *   every server with such Connections, saying when the OAuth ones stop; their list goes into the
- *   "scheduled for deletion" email.
- * - The deletion itself (accountDeletion/cleanup.ts `revoke_managed_mcp_sign_ins`): every OAuth
- *   Connection the person signed in is disconnected (tokens deleted, `needs_auth`); the row, its
- *   default flag and its pins stay. API-key Connections are left alone.
+ * - Personal Connections (RFC 087 §7.3, `owner_kind = 'personal'`): belong only to that member on
+ *   that Server. Leaving (serverService.ts finishRemovedMember, after commit) revokes them at once
+ *   (`revokePersonalConnectionsOfDepartedMember`): OAuth tokens deleted first (Disconnect's helper),
+ *   then the rows and cascading grants deleted, affected Agents' config revisions bumped, audited
+ *   `mcp_connection.deleted` (`reason: "member_left"`). Agents fall back to their shared account;
+ *   nobody is told.
+ * - Shared Connections (`owner_kind = 'shared'`): when whoever signed one in leaves the server,
+ *   the Connection keeps acting as them; nothing is revoked then. Instead:
+ *   - The manager-only Connection view says so: `signedInBy.departed` is computed on read (no
+ *     member row in the Connection's server, or the account retired), so rejoining clears it.
+ *   - Leaving (serverService.ts finishRemovedMember, after commit): one notice to the server's owners
+ *     and admins listing the shared Connections, and for OAuth ones one email to the person (an API
+ *     key need not be personal).
+ *   - Asking to delete the account (accountDeletion/requests.ts, after commit): the same notice on
+ *     every server with such shared Connections, saying when the OAuth ones stop; their list goes
+ *     into the "scheduled for deletion" email.
+ *   - The deletion itself (accountDeletion/cleanup.ts `revoke_managed_mcp_sign_ins`): every OAuth
+ *     Connection the person signed in (shared and personal alike, before personal rows are deleted)
+ *     is disconnected (tokens deleted, `needs_auth`); shared rows, default flag and pins stay.
+ *     API-key Connections are left alone.
  *
  * Notices are `system_notice` outbox rows, as managedMcpSignInNotice.ts sends; plain English with
  * no copy key, for the same reason. Each is best effort and never throws.
  */
 import { and, asc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { getDb, type DatabaseExecutor } from "../db/index";
-import { managedMcpCredentials, managedMcpServers, serverMembers, servers, users } from "../db/schema";
+import {
+  managedMcpCredentials,
+  managedMcpPersonalGrants,
+  managedMcpServers,
+  serverMembers,
+  servers,
+  users,
+} from "../db/schema";
 import { addTraceEvent } from "../tracing/semanticTrace";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
+import { bumpAgentConfigRevision } from "./agentConfigRevision";
 import { formatAccountDeletionDate, sendMcpConnectionsAfterLeavingEmail } from "./emailService";
-import { disconnectManagedMcpOAuthConnection } from "./managedMcpOAuthService";
+import { recordMcpConnectionAudit } from "./managedMcpConnectionAudit";
+import { disconnectManagedMcpOAuthConnection, ManagedMcpOAuthError } from "./managedMcpOAuthService";
 import { oneLine, rolesThatCanSignIn } from "./managedMcpSignInNotice";
 import { enqueueNotificationRows } from "./notifications/enqueue";
 import type { NotificationNoticePayload } from "./notifications/envelope";
 
-/** On the manager-only Connection view; null when nobody's sign-in is recorded. */
-export type ManagedMcpSignedInBy = { userId: string; departed: boolean } | null;
+/** On the Connection and Account views; null when nobody's sign-in or owner is recorded. */
+export type ManagedMcpSignedInBy = { userId: string; departed: boolean; displayName: string | null } | null;
+
+export type SignedInByLookup = { departed: boolean; displayName: string | null };
+
+/** Trimmed display name (falling back to username) for a live user; `null` when retired or blank. */
+export function liveUserDisplayName(user: {
+  displayName: string | null;
+  name: string | null;
+  retiredAt: Date | null;
+}): string | null {
+  if (user.retiredAt !== null) return null;
+  return user.displayName?.trim() || user.name?.trim() || null;
+}
 
 /**
- * Whether each signer has left the server: no member row there, or a retired account. One read for
- * every Connection of a response. A signer with no users row reads as departed.
+ * Whether each signer/owner has left the server (no member row there, or a retired account) and
+ * their current display name (`null` when retired or missing). One read for every Connection of a
+ * response.
  */
-export async function readSignedInByDeparted(db: DatabaseExecutor, serverId: string, userIds: ReadonlyArray<string | null>): Promise<Map<string, boolean>> {
+export async function readSignedInByDeparted(
+  db: DatabaseExecutor,
+  serverId: string,
+  userIds: ReadonlyArray<string | null>,
+): Promise<Map<string, SignedInByLookup>> {
   const ids = [...new Set(userIds.filter((id): id is string => id !== null))];
   if (ids.length === 0) return new Map();
   const rows = await db
     .select({
       id: users.id,
+      name: users.name,
+      displayName: users.displayName,
+      retiredAt: users.retiredAt,
       departed: sql<boolean>`(${users.retiredAt} is not null or not exists (
         select 1 from ${serverMembers} where ${serverMembers.serverId} = ${serverId} and ${serverMembers.userId} = ${users.id}
       ))`,
     })
     .from(users)
     .where(inArray(users.id, ids));
-  return new Map(rows.map((row) => [row.id, row.departed === true]));
+  return new Map(rows.map((row) => [
+    row.id,
+    {
+      departed: row.departed === true,
+      displayName: liveUserDisplayName(row),
+    },
+  ]));
 }
 
-export function signedInByView(userId: string | null, departed: ReadonlyMap<string, boolean>): ManagedMcpSignedInBy {
-  return userId === null ? null : { userId, departed: departed.get(userId) ?? true };
+export function signedInByView(userId: string | null, info: ReadonlyMap<string, SignedInByLookup>): ManagedMcpSignedInBy {
+  if (userId === null) return null;
+  const entry = info.get(userId);
+  return { userId, departed: entry?.departed ?? true, displayName: entry?.displayName ?? null };
 }
 
 export type SignedInConnection = {
@@ -65,10 +110,16 @@ export type SignedInConnection = {
   connectionName: string | null;
   accountLabel: string | null;
   authKind: "oauth" | "headers";
+  ownerKind: "shared" | "personal";
 };
 
-/** The Connections whose secret acts as this person, on live servers (or one server), oldest first. */
-export async function findConnectionsSignedInBy(db: DatabaseExecutor, userId: string, serverId?: string): Promise<SignedInConnection[]> {
+/** The Connections whose secret acts as this person, on live servers (or one server), oldest first. Defaults to shared Connections only. */
+export async function findConnectionsSignedInBy(
+  db: DatabaseExecutor,
+  userId: string,
+  serverId?: string,
+  options: { includePersonal?: boolean } = {},
+): Promise<SignedInConnection[]> {
   const rows = await db
     .select({
       serverId: managedMcpCredentials.serverId,
@@ -80,12 +131,16 @@ export async function findConnectionsSignedInBy(db: DatabaseExecutor, userId: st
       connectionName: managedMcpCredentials.name,
       accountLabel: managedMcpCredentials.accountLabel,
       authKind: managedMcpCredentials.authKind,
+      ownerKind: managedMcpCredentials.ownerKind,
     })
     .from(managedMcpCredentials)
     .innerJoin(managedMcpServers, eq(managedMcpServers.id, managedMcpCredentials.mcpServerId))
     .innerJoin(servers, eq(servers.id, managedMcpCredentials.serverId))
     .where(and(
       eq(managedMcpCredentials.signedInByUserId, userId),
+      // Personal Connections are revoked on leave and admins can never reconnect them; callers
+      // opt in (`includePersonal`) only for the person's own account-deletion grace-period email.
+      options.includePersonal ? undefined : eq(managedMcpCredentials.ownerKind, "shared"),
       serverId ? eq(managedMcpCredentials.serverId, serverId) : undefined,
       isNull(servers.deletedAt),
     ))
@@ -155,7 +210,7 @@ export function departedSignInNoticeText(input: {
     };
 }
 
-/** One notice per owner and admin of the server who can sign Connections in, never the person themselves. */
+/** One notice per live owner and admin of the server who can sign Connections in, never the person themselves. */
 async function noticeServerManagers(input: {
   serverId: string;
   personUserId: string;
@@ -165,10 +220,12 @@ async function noticeServerManagers(input: {
   const managers = await getDb()
     .select({ userId: serverMembers.userId })
     .from(serverMembers)
+    .innerJoin(users, eq(users.id, serverMembers.userId))
     .where(and(
       eq(serverMembers.serverId, input.serverId),
       inArray(serverMembers.role, rolesThatCanSignIn()),
       ne(serverMembers.userId, input.personUserId),
+      isNull(users.retiredAt),
     ));
   if (managers.length === 0) return 0;
   const payload: NotificationNoticePayload = {
@@ -200,6 +257,155 @@ export type DepartedSignInDeps = {
   /** Overridable for tests; production sends through emailService. */
   sendLeftEmail?: typeof sendMcpConnectionsAfterLeavingEmail;
 };
+
+export type RevokeDepartedPersonalDeps = {
+  /** Overridable for tests; production disconnects through managedMcpOAuthService. */
+  disconnectOAuth?: typeof disconnectManagedMcpOAuthConnection;
+};
+
+/**
+ * RFC 087 §7.3: after a membership ended (finishRemovedMember, after commit), every personal
+ * Connection this person owns on that Server is revoked: OAuth tokens deleted first (Disconnect's
+ * helper, under the credential lease, failing pending attempts), then the row and its cascading
+ * personal grants deleted, affected Agents' config revisions bumped, and audited
+ * `mcp_connection.deleted` (`reason: "member_left"`). Agents fall back to their shared account;
+ * nobody is notified. Best effort per Connection; never throws.
+ */
+export async function revokePersonalConnectionsOfDepartedMember(
+  input: {
+    serverId: string;
+    userId: string;
+    connectionIds?: readonly string[];
+    /** Personal grants already cleared (and configRevision bumped) in-tx during executeMemberRemoval, merged into the deletion audit. */
+    preClearedAgentIds?: Readonly<Record<string, readonly string[]>>;
+    operationId?: string;
+  },
+  deps: RevokeDepartedPersonalDeps = {},
+): Promise<{ revoked: number; failed: number }> {
+  const trace = (outcome: "none" | "revoked" | "partial" | "failed", revoked: number, failed: number) =>
+    addTraceEvent("server.managed_mcp.departed_personal_revoke", { outcome, revoked_count: revoked, failed_count: failed });
+  if (input.connectionIds && input.connectionIds.length === 0) {
+    trace("none", 0, 0);
+    return { revoked: 0, failed: 0 };
+  }
+  try {
+    const rows = await getDb()
+      .select({
+        id: managedMcpCredentials.id,
+        mcpServerId: managedMcpCredentials.mcpServerId,
+        authKind: managedMcpCredentials.authKind,
+        encryptedOAuth: managedMcpCredentials.encryptedOAuth,
+        appAuthMode: managedMcpServers.authMode,
+      })
+      .from(managedMcpCredentials)
+      .innerJoin(managedMcpServers, eq(managedMcpServers.id, managedMcpCredentials.mcpServerId))
+      .where(and(
+        eq(managedMcpCredentials.serverId, input.serverId),
+        eq(managedMcpCredentials.ownerKind, "personal"),
+        eq(managedMcpCredentials.ownerUserId, input.userId),
+        input.connectionIds ? inArray(managedMcpCredentials.id, [...input.connectionIds]) : undefined,
+      ))
+      .orderBy(asc(managedMcpCredentials.createdAt), asc(managedMcpCredentials.id));
+    if (rows.length === 0) {
+      trace("none", 0, 0);
+      return { revoked: 0, failed: 0 };
+    }
+    const disconnectOAuth = deps.disconnectOAuth ?? disconnectManagedMcpOAuthConnection;
+    let revoked = 0;
+    let failed = 0;
+    for (const row of rows) {
+      try {
+        const oauth = (row.authKind ?? (row.appAuthMode === "oauth" ? "oauth" : "headers")) === "oauth";
+        let disconnectedOAuth = false;
+        let oauthModeDropped = false;
+        // Tokens first (Disconnect's helper, under the credential lease). If clearing tokens fails,
+        // keep the row rather than deleting it before its tokens are wiped (executeMemberRemoval
+        // already cleared its grants and marked it needs_auth, and admission refuses departed owners).
+        if (oauth && row.appAuthMode === "oauth" && row.encryptedOAuth !== null) {
+          try {
+            await disconnectOAuth(input.serverId, row.mcpServerId, row.id);
+            disconnectedOAuth = true;
+          } catch (error) {
+            if (error instanceof ManagedMcpOAuthError && error.code === "managed_mcp_oauth_connection_not_found") {
+              continue;
+            }
+            // Concurrent App delete or authMode switch away from oauth: let the delete tx verify.
+            if (error instanceof ManagedMcpOAuthError && error.code === "managed_mcp_oauth_required") {
+              oauthModeDropped = true;
+            } else {
+              throw error;
+            }
+          }
+        }
+        const deleted = await getDb().transaction(async (tx) => {
+          // FOR NO KEY UPDATE serializes App-level writers against each other without conflicting
+          // with FK FOR KEY SHARE locks taken by concurrent managed_mcp_assignments writes.
+          const [lockedApp] = await tx
+            .select({ id: managedMcpServers.id, name: managedMcpServers.name, authMode: managedMcpServers.authMode })
+            .from(managedMcpServers)
+            .where(and(eq(managedMcpServers.id, row.mcpServerId), eq(managedMcpServers.serverId, input.serverId)))
+            .for("no key update");
+          if (!lockedApp) return false;
+          // If disconnect saw non-OAuth, confirm the App really left OAuth (so encryptedOAuth is gone).
+          if (oauthModeDropped && lockedApp.authMode === "oauth") return false;
+          const remainingGranted = (await tx
+            .select({ agentId: managedMcpPersonalGrants.agentId })
+            .from(managedMcpPersonalGrants)
+            .where(eq(managedMcpPersonalGrants.connectionId, row.id)))
+            .map((grant) => grant.agentId);
+          const allGranted = [...new Set([...(input.preClearedAgentIds?.[row.id] ?? []), ...remainingGranted])];
+          // Guard against fast-rejoin TOCTOU: never delete an OAuth row that acquired fresh tokens
+          // between disconnectOAuth (or the initial read) and this delete. (A re-sign-in on the old
+          // row in the commit→disconnect window is still wiped by disconnectOAuth: own data only.)
+          // Pending OAuth attempts cascade via managed_mcp_oauth_attempts.connection_id ON DELETE CASCADE.
+          const tokenGuard = disconnectedOAuth
+            ? and(eq(managedMcpCredentials.authStatus, "needs_auth"), isNull(managedMcpCredentials.signedInByUserId))
+            : oauth && row.appAuthMode === "oauth"
+              ? isNull(managedMcpCredentials.encryptedOAuth)
+              : undefined;
+          const [removed] = await tx
+            .delete(managedMcpCredentials)
+            .where(and(
+              eq(managedMcpCredentials.id, row.id),
+              eq(managedMcpCredentials.serverId, input.serverId),
+              eq(managedMcpCredentials.ownerKind, "personal"),
+              eq(managedMcpCredentials.ownerUserId, input.userId),
+              tokenGuard,
+            ))
+            .returning({ id: managedMcpCredentials.id });
+          if (!removed) return false;
+          // preClearedAgentIds already had configRevision bumped in executeMemberRemoval; bump any
+          // grants that remained on this row (e.g. direct/retry revoke calls).
+          if (remainingGranted.length > 0) await bumpAgentConfigRevision(tx, remainingGranted);
+          await recordMcpConnectionAudit(tx, {
+            eventType: "mcp_connection.deleted",
+            serverId: input.serverId,
+            app: { id: lockedApp.id, name: lockedApp.name },
+            connection: { id: row.id, ownerKind: "personal", ownerUserId: input.userId },
+            actorUserId: null,
+            metadata: {
+              wasServerDefault: false,
+              reason: "member_left",
+              ...(allGranted.length > 0 ? { agentIds: allGranted } : {}),
+              ...(input.operationId ? { operationId: input.operationId } : {}),
+            },
+          });
+          return true;
+        });
+        if (deleted) revoked += 1;
+      } catch (error) {
+        failed += 1;
+        console.error(`[managed-mcp] revoking personal Connection ${row.id} on departure failed:`, serializeErrorForLog(error));
+      }
+    }
+    trace(failed === 0 ? "revoked" : revoked > 0 ? "partial" : "failed", revoked, failed);
+    return { revoked, failed };
+  } catch (error) {
+    trace("failed", 0, 1);
+    console.error("[managed-mcp] departed personal Connection lookup failed:", serializeErrorForLog(error));
+    return { revoked: 0, failed: 1 };
+  }
+}
 
 /**
  * After a membership ended (its commit): the server's Connections signed in by the person. Tells
@@ -258,25 +464,33 @@ export async function noticeConnectionsBeforeAccountDeletion(input: {
   scheduledFor: Date;
 }): Promise<{ serverName: string; connections: string[] }[]> {
   try {
-    const connections = await findConnectionsSignedInBy(getDb(), input.userId);
+    // Shared Connections go into both the server admins' notice and the person's deletion email;
+    // personal Connections stay live during the 7-day grace period, so include their OAuth ones in
+    // the person's own email without telling admins to reconnect someone else's personal account.
+    const connections = await findConnectionsSignedInBy(getDb(), input.userId, undefined, { includePersonal: true });
     const byServer = new Map<string, SignedInConnection[]>();
     for (const connection of connections) byServer.set(connection.serverId, [...byServer.get(connection.serverId) ?? [], connection]);
     const ending: { serverName: string; connections: string[] }[] = [];
+    let notifiedServers = 0;
     for (const [serverId, list] of byServer) {
-      try {
-        await noticeServerManagers({
-          serverId,
-          personUserId: input.userId,
-          eventKey: `mcp_connections_account_deletion:${input.requestId}:${serverId}`,
-          text: departedSignInNoticeText({ personName: input.personName, serverName: list[0]!.serverName, connections: list, stopsOn: input.scheduledFor }),
-        });
-      } catch (error) {
-        console.error("[managed-mcp] account deletion sign-in notice failed:", serializeErrorForLog(error));
+      const shared = list.filter((connection) => connection.ownerKind === "shared");
+      if (shared.length > 0) {
+        notifiedServers += 1;
+        try {
+          await noticeServerManagers({
+            serverId,
+            personUserId: input.userId,
+            eventKey: `mcp_connections_account_deletion:${input.requestId}:${serverId}`,
+            text: departedSignInNoticeText({ personName: input.personName, serverName: shared[0]!.serverName, connections: shared, stopsOn: input.scheduledFor }),
+          });
+        } catch (error) {
+          console.error("[managed-mcp] account deletion sign-in notice failed:", serializeErrorForLog(error));
+        }
       }
       const oauth = list.filter((connection) => connection.authKind === "oauth");
       if (oauth.length > 0) ending.push({ serverName: oneLine(list[0]!.serverName, 80), connections: oauth.map(signedInConnectionLabel) });
     }
-    addTraceEvent("server.managed_mcp.departed_signin_notice", { trigger: "account_deletion_requested", outcome: byServer.size > 0 ? "sent" : "none", server_count: byServer.size });
+    addTraceEvent("server.managed_mcp.departed_signin_notice", { trigger: "account_deletion_requested", outcome: notifiedServers > 0 ? "sent" : "none", server_count: notifiedServers });
     return ending;
   } catch (error) {
     console.error("[managed-mcp] account deletion sign-in lookup failed:", serializeErrorForLog(error));

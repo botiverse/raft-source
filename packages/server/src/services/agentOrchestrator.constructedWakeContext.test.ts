@@ -15,11 +15,11 @@ import { sql } from "drizzle-orm";
 import {
   AGENT_CONTEXT_VIEW_FEATURE_FLAG_KEY,
   AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY,
-  CONTINUATION_TOOL_FEATURE_FLAG_KEY,
+  CONTINUATIONS_PILOT_FEATURE_FLAG_KEY,
   INBOX_NOTICE_SERVER_ROWS_FEATURE_FLAG_KEY,
   DAEMON_CAPABILITY_TURN_END_COMPACTION_V2,
+  DAEMON_CAPABILITY_WAKE_RECYCLE_WARM_V2,
   pickAgentServerFeatures,
-  TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY,
   WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY,
   type RuntimeConfig,
   type ServerToMachineMessage,
@@ -27,8 +27,9 @@ import {
 
 import { getDb } from "../db/index";
 import { agents, featureFlagAudienceMembers, featureFlagAudiences, machines, oauthClientInstalls, oauthClients, reminderAppMigrations, serverMembers, servers, users } from "../db/schema";
+import { FLOOR_READY_CAPABILITIES, seedRunningConnection } from "../test/machineConnectionFixture";
 import { AgentOrchestrator } from "./agentOrchestrator";
-import { createFeatureFlag, createFeatureFlagRule, DM_REPLY_PLACEMENT_FEATURE_FLAG_KEY, PASSIVE_AX_FEATURE_FLAG_KEY, PI_SESSION_ROTATION_FEATURE_FLAG_KEY, REMINDER_APP_FEATURE_FLAG_KEY, SUBAGENT_DELEGATION_FEATURE_FLAG_KEY, VAULT_APP_FEATURE_FLAG_KEY, WAKE_RECYCLE_OAR_FEATURE_FLAG_KEY, WAKE_RECYCLE_TIER_GATE_FEATURE_FLAG_KEY, WAKE_RECYCLE_WARM_FEATURE_FLAG_KEY, TURN_END_COMPACTION_FEATURE_FLAG_KEY } from "./featureFlagService";
+import { createFeatureFlag, createFeatureFlagRule, DM_REPLY_PLACEMENT_FEATURE_FLAG_KEY, PASSIVE_AX_FEATURE_FLAG_KEY, REMINDER_APP_FEATURE_FLAG_KEY, VAULT_APP_FEATURE_FLAG_KEY, WAKE_RECYCLE_ACTIVITY_ENTRY_FEATURE_FLAG_KEY, WAKE_RECYCLE_WARM_FEATURE_FLAG_KEY, TURN_END_COMPACTION_FEATURE_FLAG_KEY } from "./featureFlagService";
 import { __answerFlagForTests } from "../services/deploymentAnsweredFlags";
 
 afterEach(async () => {
@@ -74,24 +75,9 @@ async function seed(slug: string) {
   return { server: server!, machine: machine!, agent: agent! };
 }
 
+/** A Computer at the version floor, plus the post-floor `capabilities` a test is about. */
 function bindMachine(orchestrator: AgentOrchestrator, machineId: string, serverId: string, capabilities: readonly string[] = []): void {
-  (orchestrator as any).machineConnections.set(machineId, {
-    ws: {},
-    machineId,
-    serverId,
-    principalKind: "computer",
-    connectionEpochId: `epoch-${machineId}`,
-    heartbeatTimer: null,
-    runtimeAccountUsageTimer: null,
-    lastPong: Date.now(),
-    lastIngressAt: Date.now(),
-    daemonVersion: "1.0.40",
-    capabilities: new Set<string>(capabilities),
-    runtimes: ["claude"],
-    migrationTransport: null,
-    shutdownIntent: null,
-    computerVersion: "1.0.40",
-  });
+  seedRunningConnection(orchestrator, machineId, serverId, { capabilities: [...FLOOR_READY_CAPABILITIES, ...capabilities], runtimes: ["claude"] });
 }
 
 async function startConfig(slug: string) {
@@ -122,23 +108,18 @@ test("constructed wake context: a leftover retired flag row that evaluates off i
   assert.equal(config.constructedWakeContext, true);
 });
 
-// The sub-agent delegation prompt rides the per-server, default-off path.
-test("sub-agent delegation: no flag means the start config leaves it off", async ({ db: _db }) => {
+// The retired `subagent_delegation_prompt` flag: the sub-agent section is
+// always on, and `subagentDelegation` is always sent for older daemons.
+test("sub-agent delegation: always on in the start config, with no flag row", async ({ db: _db }) => {
   const config = await startConfig("sad-missing");
-  assert.equal(config.subagentDelegation, undefined);
-});
-
-test("sub-agent delegation: a flag that evaluates off leaves it off", async ({ db: _db }) => {
-  await createFeatureFlag({ key: SUBAGENT_DELEGATION_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: false });
-  const config = await startConfig("sad-off");
-  assert.equal(config.subagentDelegation, undefined);
-});
-
-test("sub-agent delegation: a flag that evaluates on for the server turns it on, independently of wake context", async ({ db: _db }) => {
-  await createFeatureFlag({ key: SUBAGENT_DELEGATION_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
-  const config = await startConfig("sad-on");
   assert.equal(config.subagentDelegation, true);
-  assert.equal(config.constructedWakeContext, true);
+});
+
+test("sub-agent delegation: a leftover retired flag row that evaluates off is ignored", async ({ db: _db }) => {
+  // The DB row is deleted later by the flag admin; until then it must not matter.
+  await createFeatureFlag({ key: "subagent_delegation_prompt", randomizationUnit: "server", defaultEnabled: false });
+  const config = await startConfig("sad-leftover-off");
+  assert.equal(config.subagentDelegation, true);
 });
 
 // #triage:#540: the DM reply placement prompt rides the same per-server, default-off path.
@@ -153,8 +134,8 @@ test("DM reply placement: a server rule turns it on for that server only, indepe
   await createFeatureFlagRule({ flagKey: DM_REPLY_PLACEMENT_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [allowed.server.id] });
   const { config, answer } = await startAndAskFeatures(allowed);
   assert.equal(config.dmReplyPlacement, true);
-  assert.equal(config.subagentDelegation, undefined);
-  assert.deepEqual(answer.msg.features, { dmReplyPlacement: true, enabledApps: [] });
+  assert.equal(config.subagentDelegation, true);
+  assert.deepEqual(answer.msg.features, { subagentDelegation: true, piSessionRotation: true, wakeRecycleOar: true, wakeRecycleTierGate: true, dmReplyPlacement: true, taskConversations: true, enabledApps: [] });
 
   const other = await startConfig("drp-other-server");
   assert.equal(other.dmReplyPlacement, undefined);
@@ -177,7 +158,7 @@ test("passive AX: a flag that evaluates on for the server turns it on, independe
   const config = await startConfig("pax-on");
   assert.equal(config.passiveAx, true);
   assert.equal(config.constructedWakeContext, true);
-  assert.equal(config.subagentDelegation, undefined);
+  assert.equal(config.subagentDelegation, true);
 });
 
 // Reminder / Vault app rollout flags ride the same per-server, default-off path.
@@ -233,62 +214,46 @@ test("enabled apps: Artifacts on lists it for every server, off for none, and le
   }
 });
 
-// pi session rotation rides the same default-off path, and is turned on per
-// server (the /raft-first rollout) by a server allow rule.
-test("pi session rotation: no flag means the start config leaves it off", async ({ db: _db }) => {
+// The retired `pi_session_rotation` flag: rotation is always on, and
+// `piSessionRotation` is always sent for older daemons.
+test("pi session rotation: always on in the start config, with no flag row", async ({ db: _db }) => {
   const config = await startConfig("psr-missing");
-  assert.equal(config.piSessionRotation, undefined);
+  assert.equal(config.piSessionRotation, true);
 });
 
-test("pi session rotation: a server rule turns it on for that server only", async ({ db: _db }) => {
-  await createFeatureFlag({ key: PI_SESSION_ROTATION_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: false });
-  const allowed = await seed("psr-allowed");
-  const other = await seed("psr-other");
-  await createFeatureFlagRule({ flagKey: PI_SESSION_ROTATION_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [allowed.server.id] });
-  const allowedConfig = await startSeededConfig(allowed);
-  const otherConfig = await startSeededConfig(other);
-  assert.equal(allowedConfig.piSessionRotation, true);
-  assert.equal(allowedConfig.passiveAx, undefined);
-  assert.equal(otherConfig.piSessionRotation, undefined);
+test("pi session rotation: a leftover retired flag row that evaluates off is ignored", async ({ db: _db }) => {
+  // The DB row is deleted later by the flag admin; until then it must not matter.
+  await createFeatureFlag({ key: "pi_session_rotation", randomizationUnit: "server", defaultEnabled: false });
+  const config = await startConfig("psr-leftover-off");
+  assert.equal(config.piSessionRotation, true);
 });
 
-// Wake recycle on the OAR host (#proj-runtime:#54) rides the same per-server,
-// default-off path: one flag for the OAR host's summary facts and its
-// cold-idle stop, turned on per server (/raft first) by an allow rule.
-test("wake recycle on the OAR host: no flag means the start config leaves it off", async ({ db: _db }) => {
+// The retired `wake_recycle_oar` flag: OAR summary wake recycle is always on,
+// and `wakeRecycleOar` is always sent for older daemons.
+test("wake recycle on the OAR host: always on in the start config, with no flag row", async ({ db: _db }) => {
   const config = await startConfig("wro-missing");
-  assert.equal(config.wakeRecycleOar, undefined);
+  assert.equal(config.wakeRecycleOar, true);
 });
 
-test("wake recycle on the OAR host: a server rule turns it on for that server only", async ({ db: _db }) => {
-  await createFeatureFlag({ key: WAKE_RECYCLE_OAR_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: false });
-  const allowed = await seed("wro-allowed");
-  const other = await seed("wro-other");
-  await createFeatureFlagRule({ flagKey: WAKE_RECYCLE_OAR_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [allowed.server.id] });
-  const allowedConfig = await startSeededConfig(allowed);
-  const otherConfig = await startSeededConfig(other);
-  assert.equal(allowedConfig.wakeRecycleOar, true);
-  assert.equal(allowedConfig.piSessionRotation, undefined);
-  assert.equal(otherConfig.wakeRecycleOar, undefined);
+test("wake recycle on the OAR host: a leftover retired flag row that evaluates off is ignored", async ({ db: _db }) => {
+  // The DB row is deleted later by the flag admin; until then it must not matter.
+  await createFeatureFlag({ key: "wake_recycle_oar", randomizationUnit: "server", defaultEnabled: false });
+  const config = await startConfig("wro-leftover-off");
+  assert.equal(config.wakeRecycleOar, true);
 });
 
-// Wake recycle gated on the cache tier (#proj-runtime:#54 phase 2): the same
-// per-server, default-off path, measured per server before it is a default.
-test("wake recycle tier gate: no flag means the start config leaves it off", async ({ db: _db }) => {
+// The retired `wake_recycle_tier_gate` flag: the cache-tier gate is always on,
+// and `wakeRecycleTierGate` is always sent for older daemons.
+test("wake recycle tier gate: always on in the start config, with no flag row", async ({ db: _db }) => {
   const config = await startConfig("wrt-missing");
-  assert.equal(config.wakeRecycleTierGate, undefined);
+  assert.equal(config.wakeRecycleTierGate, true);
 });
 
-test("wake recycle tier gate: a server rule turns it on for that server only", async ({ db: _db }) => {
-  await createFeatureFlag({ key: WAKE_RECYCLE_TIER_GATE_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: false });
-  const allowed = await seed("wrt-allowed");
-  const other = await seed("wrt-other");
-  await createFeatureFlagRule({ flagKey: WAKE_RECYCLE_TIER_GATE_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [allowed.server.id] });
-  const allowedConfig = await startSeededConfig(allowed);
-  const otherConfig = await startSeededConfig(other);
-  assert.equal(allowedConfig.wakeRecycleTierGate, true);
-  assert.equal(allowedConfig.wakeRecycleOar, undefined, "independent of the OAR recycle flag");
-  assert.equal(otherConfig.wakeRecycleTierGate, undefined);
+test("wake recycle tier gate: a leftover retired flag row that evaluates off is ignored", async ({ db: _db }) => {
+  // The DB row is deleted later by the flag admin; until then it must not matter.
+  await createFeatureFlag({ key: "wake_recycle_tier_gate", randomizationUnit: "server", defaultEnabled: false });
+  const config = await startConfig("wrt-leftover-off");
+  assert.equal(config.wakeRecycleTierGate, true);
 });
 
 // Native compaction at a turn end (#proj-runtime:#54 phase 3): the same
@@ -306,7 +271,7 @@ test("turn end compaction: a server rule turns it on for that server only", asyn
   const allowedConfig = await startSeededConfig(allowed, [DAEMON_CAPABILITY_TURN_END_COMPACTION_V2]);
   const otherConfig = await startSeededConfig(other, [DAEMON_CAPABILITY_TURN_END_COMPACTION_V2]);
   assert.equal(allowedConfig.turnEndCompaction, true);
-  assert.equal(allowedConfig.wakeRecycleTierGate, undefined, "independent of the recycle flags");
+  assert.equal(allowedConfig.wakeRecycleWarm, undefined, "independent of warm recycle");
   assert.equal(otherConfig.turnEndCompaction, undefined);
 });
 
@@ -322,27 +287,72 @@ test("warm wake recycle: a server rule turns it on for that server only", async 
   const allowed = await seed("wrw-allowed");
   const other = await seed("wrw-other");
   await createFeatureFlagRule({ flagKey: WAKE_RECYCLE_WARM_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [allowed.server.id] });
-  const allowedConfig = await startSeededConfig(allowed);
-  const otherConfig = await startSeededConfig(other);
+  const allowedConfig = await startSeededConfig(allowed, [DAEMON_CAPABILITY_WAKE_RECYCLE_WARM_V2]);
+  const otherConfig = await startSeededConfig(other, [DAEMON_CAPABILITY_WAKE_RECYCLE_WARM_V2]);
   assert.equal(allowedConfig.wakeRecycleWarm, true);
-  assert.equal(allowedConfig.wakeRecycleOar, undefined, "independent of the OAR recycle flag");
-  assert.equal(allowedConfig.wakeRecycleTierGate, undefined, "independent of the tier gate");
   assert.equal(allowedConfig.turnEndCompaction, undefined, "independent of turn-end compaction");
   assert.equal(otherConfig.wakeRecycleWarm, undefined);
 });
 
-// The continuation answer tool (#wg-ax:#5): the same per-server, default-off
-// path; the daemon then checks the runtime before it offers the tool.
-test("continuation answer tool: as its migration ships it (default off, no rules), the start config leaves it off", async ({ db: _db }) => {
+// #triage:#657: the wake recycle Activity Log entry rides the same per-server,
+// default-off path, with no capability gate (older daemons ignore the field).
+test("wake recycle activity entry: no flag means the start config leaves it off", async ({ db: _db }) => {
+  const config = await startConfig("wrae-missing");
+  assert.equal(config.wakeRecycleActivityEntry, undefined);
+});
+
+test("wake recycle activity entry: a server rule turns it on for that server only, in agent:start and server:features", async ({ db: _db }) => {
+  await createFeatureFlag({ key: WAKE_RECYCLE_ACTIVITY_ENTRY_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: false });
+  const allowed = await seed("wrae-allowed");
+  await createFeatureFlagRule({ flagKey: WAKE_RECYCLE_ACTIVITY_ENTRY_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [allowed.server.id] });
+  const { config, answer } = await startAndAskFeatures(allowed);
+  assert.equal(config.wakeRecycleActivityEntry, true);
+  assert.equal(config.wakeRecycleWarm, undefined, "independent of warm recycle");
+  assert.equal(answer.msg.features.wakeRecycleActivityEntry, true);
+  const other = await startConfig("wrae-other");
+  assert.equal(other.wakeRecycleActivityEntry, undefined);
+});
+
+// #oar-raft:#58: warm wake recycle is sent only to a daemon that advertised
+// DAEMON_CAPABILITY_WAKE_RECYCLE_WARM_V2 (#16004 guards + antigravity exclusion).
+test("warm wake recycle gate: flag on and capability present turns it on in agent:start and server:features", async ({ db: _db }) => {
+  await createFeatureFlag({ key: WAKE_RECYCLE_WARM_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
+  const { config, answer } = await startAndAskFeatures(await seed("wrwg-capable"), [DAEMON_CAPABILITY_WAKE_RECYCLE_WARM_V2]);
+  assert.equal(config.wakeRecycleWarm, true);
+  assert.equal(answer.msg.features.wakeRecycleWarm, true);
+  assert.deepEqual(answer.msg.features, pickAgentServerFeatures(config));
+});
+
+test("warm wake recycle gate: flag on and capability missing withholds it in agent:start and server:features", async ({ db: _db }) => {
+  await createFeatureFlag({ key: WAKE_RECYCLE_WARM_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
+  const { config, answer } = await startAndAskFeatures(await seed("wrwg-missing"));
+  assert.equal(config.wakeRecycleWarm, undefined);
+  assert.equal("wakeRecycleWarm" in answer.msg.features, false, "never sent, not even as false");
+  assert.equal(config.subagentDelegation, true, "always sent, for older daemons");
+  assert.deepEqual(answer.msg.features, { subagentDelegation: true, piSessionRotation: true, wakeRecycleOar: true, wakeRecycleTierGate: true, taskConversations: true, enabledApps: [] });
+  assert.deepEqual(answer.msg.features, pickAgentServerFeatures(config));
+});
+
+test("warm wake recycle gate: flag off leaves it off even with the capability", async ({ db: _db }) => {
+  await createFeatureFlag({ key: WAKE_RECYCLE_WARM_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: false });
+  const { config, answer } = await startAndAskFeatures(await seed("wrwg-flag-off"), [DAEMON_CAPABILITY_WAKE_RECYCLE_WARM_V2]);
+  assert.equal(config.wakeRecycleWarm, undefined);
+  assert.deepEqual(answer.msg.features, { subagentDelegation: true, piSessionRotation: true, wakeRecycleOar: true, wakeRecycleTierGate: true, taskConversations: true, enabledApps: [] });
+});
+
+// The continuation answer tool (#wg-ax:#5) follows the continuation pilot's
+// flag (one flag, tygg 11-21); the daemon then checks the runtime before it
+// offers the tool.
+test("continuation answer tool: with the pilot flag as its migration ships it (default off, no rules), the start config leaves it off", async ({ db: _db }) => {
   const config = await startConfig("ctool-default");
   assert.equal(config.continuationTool, undefined);
 });
 
-test("continuation answer tool: a server rule turns it on for that server only", async ({ db: _db }) => {
+test("continuation answer tool: a pilot-flag server rule turns it on for that server only", async ({ db: _db }) => {
   // The flag row ships with its migration, default off.
   const allowed = await seed("ctool-allowed");
   const other = await seed("ctool-other");
-  await createFeatureFlagRule({ flagKey: CONTINUATION_TOOL_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [allowed.server.id] });
+  await createFeatureFlagRule({ flagKey: CONTINUATIONS_PILOT_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [allowed.server.id] });
   const allowedConfig = await startSeededConfig(allowed);
   const otherConfig = await startSeededConfig(other);
   assert.equal(allowedConfig.continuationTool, true);
@@ -383,12 +393,11 @@ test("turn end compaction gate: flag on and the capability present turns it on i
 
 test("turn end compaction gate: flag on and the capability missing leaves it off in agent:start and server:features", async ({ db: _db }) => {
   await createFeatureFlag({ key: TURN_END_COMPACTION_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
-  await createFeatureFlag({ key: SUBAGENT_DELEGATION_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
   const { config, answer } = await startAndAskFeatures(await seed("tecg-missing"));
   assert.equal(config.turnEndCompaction, undefined);
   assert.equal("turnEndCompaction" in answer.msg.features, false, "never sent, not even as false");
-  assert.equal(config.subagentDelegation, true, "only turn-end compaction is gated on the machine");
-  assert.deepEqual(answer.msg.features, { subagentDelegation: true, enabledApps: [] });
+  assert.equal(config.subagentDelegation, true, "always sent, for older daemons");
+  assert.deepEqual(answer.msg.features, { subagentDelegation: true, piSessionRotation: true, wakeRecycleOar: true, wakeRecycleTierGate: true, taskConversations: true, enabledApps: [] });
   assert.deepEqual(answer.msg.features, pickAgentServerFeatures(config));
 });
 
@@ -396,7 +405,7 @@ test("turn end compaction gate: flag off leaves it off even with the capability"
   await createFeatureFlag({ key: TURN_END_COMPACTION_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: false });
   const { config, answer } = await startAndAskFeatures(await seed("tecg-flag-off"), [DAEMON_CAPABILITY_TURN_END_COMPACTION_V2]);
   assert.equal(config.turnEndCompaction, undefined);
-  assert.deepEqual(answer.msg.features, { enabledApps: [] });
+  assert.deepEqual(answer.msg.features, { subagentDelegation: true, piSessionRotation: true, wakeRecycleOar: true, wakeRecycleTierGate: true, taskConversations: true, enabledApps: [] });
 });
 
 /** A second Computer with its own agent on an already seeded server. */
@@ -479,7 +488,7 @@ test("agent context view: a server rule turns it on for that server only", async
   const allowedConfig = await startSeededConfig(allowed);
   const otherConfig = await startSeededConfig(other);
   assert.equal(allowedConfig.agentContextView, true);
-  assert.equal(allowedConfig.subagentDelegation, undefined);
+  assert.equal(allowedConfig.subagentDelegation, true);
   assert.equal(otherConfig.agentContextView, undefined);
 });
 
@@ -550,15 +559,10 @@ async function startAndAskFeatures(seeded: Awaited<ReturnType<typeof seed>>, cap
 }
 
 test("server features: the answer to a request carries what agent:start carries, for the connection's server", async ({ db: _db }) => {
-  await createFeatureFlag({ key: SUBAGENT_DELEGATION_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
   await createFeatureFlag({ key: PASSIVE_AX_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: false });
   await createFeatureFlag({ key: VAULT_APP_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
-  await createFeatureFlag({ key: PI_SESSION_ROTATION_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: false });
   const allowed = await seed("sf-allowed");
-  // These two flag rows ship with migrations (off); a server rule turns them on.
-  await createFeatureFlagRule({ flagKey: TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [allowed.server.id] });
   __answerFlagForTests(WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY, true);
-  await createFeatureFlagRule({ flagKey: PI_SESSION_ROTATION_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [allowed.server.id] });
 
   const { config, answer } = await startAndAskFeatures(allowed);
   assert.equal(answer.machineId, allowed.machine.id);
@@ -569,6 +573,8 @@ test("server features: the answer to a request carries what agent:start carries,
     subagentDelegation: true,
     vaultApp: true,
     piSessionRotation: true,
+    wakeRecycleOar: true,
+    wakeRecycleTierGate: true,
     taskConversations: true,
     enabledApps: ["artifacts"],
   });
@@ -577,9 +583,9 @@ test("server features: the answer to a request carries what agent:start carries,
   assert.equal("installedApps" in answer.msg.features, false);
 });
 
-test("server features: with every flag off the answer is an empty app list, as agent:start sends it", async ({ db: _db }) => {
+test("server features: with every flag off the answer is an empty app list (and retired always-true fields kept for older Computers), as agent:start sends it", async ({ db: _db }) => {
   const { config, answer } = await startAndAskFeatures(await seed("sf-off"));
-  assert.deepEqual(answer.msg.features, { enabledApps: [] });
+  assert.deepEqual(answer.msg.features, { subagentDelegation: true, piSessionRotation: true, wakeRecycleOar: true, wakeRecycleTierGate: true, taskConversations: true, enabledApps: [] });
   assert.deepEqual(answer.msg.features, pickAgentServerFeatures(config));
 });
 
@@ -605,7 +611,7 @@ test("server features: an evaluation that fails answers nothing, never \"all off
     // A database blip: every flag read fails from here on.
     await getDb().execute(sql`alter table feature_flags rename to feature_flags_unavailable`);
     // agent:start keeps its lenient reading: there the same failure leaves each flag off.
-    assert.deepEqual(await (orchestrator as any).agentServerFeatures(seeded.server.id), { enabledApps: [] });
+    assert.deepEqual(await (orchestrator as any).agentServerFeatures(seeded.server.id), { subagentDelegation: true, piSessionRotation: true, wakeRecycleOar: true, wakeRecycleTierGate: true, taskConversations: true, enabledApps: [] });
     await orchestrator.handleMachineMessage(seeded.machine.id, { type: "server:features:request", requestId: "req-failing" });
     assert.deepEqual(orchestrator.featureAnswers, [], "no answer: the daemon keeps the values it has");
   } finally {
@@ -616,15 +622,14 @@ test("server features: an evaluation that fails answers nothing, never \"all off
 test("server features: with every key on, the answer and agent:start still agree", async ({ db: _db, onTestFinished }) => {
   vi.stubEnv("RAFT_INBOX_ITEMS_LAUNCH_AT", "2026-01-01T00:00:00Z");
   onTestFinished(() => { vi.unstubAllEnvs(); });
-  for (const key of [SUBAGENT_DELEGATION_FEATURE_FLAG_KEY, PASSIVE_AX_FEATURE_FLAG_KEY, REMINDER_APP_FEATURE_FLAG_KEY, VAULT_APP_FEATURE_FLAG_KEY, PI_SESSION_ROTATION_FEATURE_FLAG_KEY, WAKE_RECYCLE_OAR_FEATURE_FLAG_KEY, WAKE_RECYCLE_TIER_GATE_FEATURE_FLAG_KEY, TURN_END_COMPACTION_FEATURE_FLAG_KEY, WAKE_RECYCLE_WARM_FEATURE_FLAG_KEY, AGENT_CONTEXT_VIEW_FEATURE_FLAG_KEY, AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY]) {
+  for (const key of [PASSIVE_AX_FEATURE_FLAG_KEY, REMINDER_APP_FEATURE_FLAG_KEY, VAULT_APP_FEATURE_FLAG_KEY, TURN_END_COMPACTION_FEATURE_FLAG_KEY, WAKE_RECYCLE_WARM_FEATURE_FLAG_KEY, AGENT_CONTEXT_VIEW_FEATURE_FLAG_KEY, AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY]) {
     await createFeatureFlag({ key, randomizationUnit: "server", defaultEnabled: true });
   }
   const seeded = await seed("sf-all-on");
-  await createFeatureFlagRule({ flagKey: TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [seeded.server.id] });
   await createFeatureFlagRule({ flagKey: DM_REPLY_PLACEMENT_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [seeded.server.id] });
   __answerFlagForTests(WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY, true);
-  // turnEndCompaction also needs the daemon's capability (#proj-runtime:#67).
-  const { config, answer } = await startAndAskFeatures(seeded, [DAEMON_CAPABILITY_TURN_END_COMPACTION_V2]);
+  // turnEndCompaction (#proj-runtime:#67) and wakeRecycleWarm (#oar-raft:#58) also need their daemon capabilities.
+  const { config, answer } = await startAndAskFeatures(seeded, [DAEMON_CAPABILITY_TURN_END_COMPACTION_V2, DAEMON_CAPABILITY_WAKE_RECYCLE_WARM_V2]);
   assert.deepEqual(answer.msg.features, {
     subagentDelegation: true,
     passiveAx: true,
@@ -666,7 +671,7 @@ test("server features: the Reminder app installed and migrated, with its flag of
     await installMigratedReminderApp(seeded, "reminder-sf");
     const { config, answer } = await startAndAskFeatures(seeded);
     assert.equal(config.reminderApp, true, "agent:start: flag or installed + migrated");
-    assert.deepEqual(answer.msg.features, { reminderApp: true, enabledApps: [] });
+    assert.deepEqual(answer.msg.features, { subagentDelegation: true, reminderApp: true, piSessionRotation: true, wakeRecycleOar: true, wakeRecycleTierGate: true, taskConversations: true, enabledApps: [] });
     assert.deepEqual(answer.msg.features, pickAgentServerFeatures(config));
   } finally {
     vi.unstubAllEnvs();
@@ -684,7 +689,7 @@ test("server features: a failing group reads as off at agent:start without turni
     const orchestrator = new CapturingOrchestrator();
     try {
       bindMachine(orchestrator, seeded.machine.id, seeded.server.id);
-      assert.deepEqual(await (orchestrator as any).agentServerFeatures(seeded.server.id), { vaultApp: true, enabledApps: ["artifacts"] });
+      assert.deepEqual(await (orchestrator as any).agentServerFeatures(seeded.server.id), { subagentDelegation: true, vaultApp: true, piSessionRotation: true, wakeRecycleOar: true, wakeRecycleTierGate: true, taskConversations: true, enabledApps: ["artifacts"] });
       await orchestrator.handleMachineMessage(seeded.machine.id, { type: "server:features:request", requestId: "req-group" });
       assert.deepEqual(orchestrator.featureAnswers, []);
     } finally {
@@ -696,11 +701,9 @@ test("server features: a failing group reads as off at agent:start without turni
 });
 
 test("server features: a flag whose own rules fail to evaluate is the only one off at agent:start", async ({ db: _db }) => {
-  await createFeatureFlag({ key: SUBAGENT_DELEGATION_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
   await createFeatureFlag({ key: VAULT_APP_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
   await createFeatureFlag({ key: PASSIVE_AX_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: false });
   const seeded = await seed("sf-one-flag-failing");
-  await createFeatureFlagRule({ flagKey: TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [seeded.server.id] });
   // Passive AX is on through an audience; only its evaluation reads audience members.
   await getDb().insert(featureFlagAudiences).values({ key: "sf-insiders", name: "Insiders", description: "test cohort", enabled: true });
   await getDb().insert(featureFlagAudienceMembers).values({ audienceKey: "sf-insiders", kind: "server", targetId: seeded.server.id });
@@ -708,7 +711,7 @@ test("server features: a flag whose own rules fail to evaluate is the only one o
   const orchestrator = new CapturingOrchestrator();
   try {
     bindMachine(orchestrator, seeded.machine.id, seeded.server.id);
-    const all = { subagentDelegation: true, passiveAx: true, vaultApp: true, taskConversations: true, enabledApps: [] };
+    const all = { subagentDelegation: true, passiveAx: true, vaultApp: true, piSessionRotation: true, wakeRecycleOar: true, wakeRecycleTierGate: true, taskConversations: true, enabledApps: [] };
     assert.deepEqual(await (orchestrator as any).agentServerFeatures(seeded.server.id), all, "precondition: on through its audience");
 
     await getDb().execute(sql`alter table feature_flag_audience_members rename to feature_flag_audience_members_unavailable`);

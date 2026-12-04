@@ -252,6 +252,7 @@ export function useAppSearchGroups({ q, enabled, serverId, surface, limit, isKno
           if (isCanceled(error) || generation !== generationRef.current) return;
           // `q` too long or empty is refused before it is sent; a 400 here is
           // a server that reads the words differently: no groups, no alarm.
+          // refusal-ok: status only.
           if (statusOf(error) === 400) dispatch({ type: "loaded", generation, groups: [] });
           else dispatch({ type: "failed", generation });
         },
@@ -278,6 +279,7 @@ export function useAppSearchGroups({ q, enabled, serverId, surface, limit, isKno
       (error: unknown) => {
         if (isCanceled(error)) return;
         // 404 APP_NOT_FOUND: switched off since; its section goes.
+        // refusal-ok: status only: a 404 is the app gone.
         dispatch({ type: "groupLoaded", generation, app, group: statusOf(error) === 404 ? null : { app, error: "failed" } });
       },
     );

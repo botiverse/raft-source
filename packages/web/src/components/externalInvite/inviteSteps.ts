@@ -93,6 +93,7 @@ export function useInvitePolling({ token, step, invite, pollMs, setView, onAccep
           if (data.status === "accepted" && data.accepted) onAccepted(data.accepted);
         })
         .catch((err: unknown) => {
+          // refusal-ok: the neutral 404 while connecting means the invite was used up: it connected.
           if (cancelled || progressing || waiting || apiErrorStatus(err) !== 404) return;
           setView((current) => ({ ...current, step: { kind: "connected", serverId: connectingServerId, landing: null } }));
         });

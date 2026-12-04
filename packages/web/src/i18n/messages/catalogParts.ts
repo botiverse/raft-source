@@ -1,7 +1,7 @@
 // Each display locale's catalog ships in three parts in a web build
 // (scripts/catalogPartsPlugin.ts), docs/frontend/i18n/README.md "First-screen part":
 // - first: every id the first download's code names, and the FIRST_PART_PAGES'
-//   (the sign-in page); the first render waits for it;
+//   (the sign-in page, the Public Server page); the first render waits for it;
 // - boot: the ids of the pages main.tsx starts at boot from the address (a
 //   landing page, a thread or Artifact link, the server setup steps...: the
 //   chunks BOOT_CHUNK_LOADERS and BOOT_CHUNK_PAGES name), which such a page
@@ -47,23 +47,29 @@ export const CATALOG_GATE = "__raftCatalogGate";
 export const BOOT_CHUNK_LOADERS = [
   "src/pages/landingPages.ts",
   "src/components/onboarding/serverSetupStepChunks.ts",
+  "src/components/task/tasksPage/tasksPageChunk.ts",
   "src/features/thread/threadPanelChunk.ts",
+  "src/features/thread/threadsInboxChunk.ts",
   "src/features/computer/computersRackChunk.ts",
+  "src/features/members/membersPageChunk.ts",
+  "src/components/saved/savedPanelChunk.ts",
+  "src/apps/artifacts/artifactDashboardChunk.ts",
   "src/apps/artifacts/artifactOpenEarly.ts",
 ] as const;
 
 /** Pages the address names that App.tsx loads lazily on its own (not through a loader above). */
-export const BOOT_CHUNK_PAGES = ["src/components/window/ThreadWindowRoute.tsx"] as const;
+export const BOOT_CHUNK_PAGES: readonly string[] = [];
 
 /**
  * Pages outside the first download whose words ship in the first part all the
- * same, so they load with no catalog gate: the sign-in page (and the chunks it
- * imports), the first screen of a signed-out load, which is kept out of the
- * first download only for signed-in loads (docs/frontend/boot-bundle.md). With
- * its words in the first part it waits for no other part, as when it was in
- * the first download. The build fails when one is gone.
+ * same, so they load with no catalog gate: the sign-in page and the Public
+ * Server page (and the chunks they import), each the first screen of a
+ * signed-out load, kept out of the first download only for signed-in loads
+ * (docs/frontend/boot-bundle.md). With its words in the first part such a page
+ * waits for no other part, as when it was in the first download. The build
+ * fails when one is gone.
  */
-export const FIRST_PART_PAGES = ["src/components/auth/SignInPage.tsx"] as const;
+export const FIRST_PART_PAGES = ["src/components/auth/SignInPage.tsx", "src/pages/PublicServerPage.tsx"] as const;
 
 // A string literal in built code that is an id ("common.confirm.cancel"),
 // or the head of one built from it ("push." + x, `agent.status.${s}`).

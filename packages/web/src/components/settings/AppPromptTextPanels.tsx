@@ -10,7 +10,7 @@
 import { useCallback, useEffect, useEffectEvent, useState } from "react";
 import type { ChangeEvent, ReactNode } from "react";
 import { useIntl } from "react-intl";
-import { Badge, Button, Textarea } from "@botiverse/raft-ui";
+import { Badge, Button, Textarea, helperText } from "@botiverse/raft-ui";
 import api from "../../api/client";
 import ConfirmDialog from "../ConfirmDialog";
 import Banner from "../ui/Banner";
@@ -172,7 +172,7 @@ export function MarketplacePromptTextReview({
           message={(
             <FormField
               label={formatMessage({ id: "appPromptText.rejectReasonLabel" })}
-              hint={formatMessage({ id: "appPromptText.rejectReasonHint" })}
+              hint={helperText(formatMessage({ id: "appPromptText.rejectReasonHint" }), { why: "audience", about: "rejection reason" })}
             >
               <Textarea aria-required="true" value={reason} onChange={handleReasonChange} rows={3} maxLength={2000} className="resize-none" data-testid="app-prompt-text-reject-reason" />
             </FormField>

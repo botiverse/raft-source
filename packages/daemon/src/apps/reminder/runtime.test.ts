@@ -812,7 +812,7 @@ test("premature result re-arms by bounded duration and stale results cannot surf
   }
 });
 
-test("stale cancel, missing receipt ACK, and filtered snapshot are error terminals", () => {
+test("stale cancel and filtered snapshot are error terminals", () => {
   const harness = createHarness();
   try {
     const job = makeJob({ ownerAgentId: AGENT_B });
@@ -828,12 +828,6 @@ test("stale cancel, missing receipt ACK, and filtered snapshot are error termina
       agentId: AGENT_A,
       reminderId: job.reminderId,
       version: job.version,
-    });
-    harness.runtime.handleServerMessage({
-      type: "reminder.fire_receipt.ack",
-      agentId: AGENT_A,
-      reminderId: "22222222-2222-4222-8222-222222222222",
-      version: 1,
     });
     harness.runtime.handleServerMessage({
       type: "reminder.snapshot",
@@ -859,7 +853,6 @@ test("stale cancel, missing receipt ACK, and filtered snapshot are error termina
       })),
       [
         { name: "daemon.app_source.receive", outcome: "stale", status: "error" },
-        { name: "daemon.app_source.receipt", outcome: "missing", status: "error" },
         { name: "daemon.app_source.receive", outcome: "stale", status: "error" },
         { name: "daemon.app_source.arm", outcome: "armed", status: "ok" },
         { name: "daemon.app_source.receive", outcome: "rejected", status: "error" },
@@ -1133,28 +1126,6 @@ const ownerEnvelopeCases: Array<{
     },
   },
   {
-    type: "reminder.fire_receipt.ack",
-    name: "fire receipt acknowledgement cannot retire another owner's receipt",
-    async run({ clock, runtime, sent }) {
-      const job = makeJob({ fireAt: new Date(5).toISOString() });
-      runtime.handleServerMessage({ type: "reminder.upsert", agentId: AGENT_B, reminder: job });
-      clock.advanceBy(5);
-      await new Promise((resolve) => setImmediate(resolve));
-      sent.length = 0;
-      runtime.handleServerMessage({
-        type: "reminder.fire_receipt.ack",
-        agentId: AGENT_A,
-        reminderId: job.reminderId,
-        version: job.version,
-      });
-      runtime.replayPendingReceipts();
-      clock.advanceBy(1_000);
-      assert.ok(sent.some((message) =>
-        message.type === "reminder.fire_request" && message.agentId === AGENT_B
-      ), "misrouted acknowledgement leaves the owner's receipt pending");
-    },
-  },
-  {
     type: "reminder.fire_request.result",
     name: "fire request result cannot authorize another owner's pending attempt",
     async run({ clock, runtime, sent, wakes }) {
@@ -1182,6 +1153,36 @@ const ownerEnvelopeCases: Array<{
     },
   },
 ];
+
+test("a v1 fire receipt ack from an older Server is no Reminder frame: passed on, the receipt stays pending", async () => {
+  const harness = createHarness();
+  try {
+    const job = makeJob({ ownerAgentId: AGENT_B, fireAt: new Date(5).toISOString() });
+    harness.runtime.handleServerMessage({ type: "reminder.upsert", agentId: AGENT_B, reminder: job });
+    harness.clock.advanceBy(5);
+    await new Promise((resolve) => setImmediate(resolve));
+    harness.sent.length = 0;
+    harness.traces.length = 0;
+
+    // Dropped from the contract (#148 wave 3); an older self-hosted Server may still send it.
+    const handled = harness.runtime.handleServerMessage({
+      type: "reminder.fire_receipt.ack",
+      agentId: AGENT_B,
+      reminderId: job.reminderId,
+      version: job.version,
+    } as unknown as Parameters<typeof harness.runtime.handleServerMessage>[0]);
+
+    assert.equal(handled, false, "the runtime leaves it to the core, which ignores unknown frames");
+    assert.deepEqual(harness.traces, []);
+    harness.runtime.replayPendingReceipts();
+    harness.clock.advanceBy(1_000);
+    assert.ok(harness.sent.some((message) =>
+      message.type === "reminder.fire_request" && message.agentId === AGENT_B
+    ), "only a fire request result settles the receipt");
+  } finally {
+    harness.cleanup();
+  }
+});
 
 test("owner envelope scenario matrix exhausts the closed stateful Reminder ingress inventory", () => {
   assert.deepEqual(

@@ -3,12 +3,12 @@ import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { channels, jointChannels, jointChannelServers, tasks, threadFollows } from "../db/schema";
+import { currentDate } from "@botiverse/raft-shared";
 import { UUID_RE } from "../lib/messageId";
 import { withChannelWriterFence } from "./channelConversionFenceService";
 import { getActiveJointChannelProjectionsByLocalChannel } from "./channelService";
 import { onlineMoveCanonicalForRoot } from "./channelConversionReadScope";
-import { isTaskV2ConversationsEnabled } from "./taskConversationsGate";
-import { pendingTaskConversationFollowerSql, taskUsesOwnConversation } from "./taskV2Mode";
+import { pendingTaskConversationFollowerSql } from "./taskV2Mode";
 
 /**
  * Task v2 task conversations (#wg-task-v2).
@@ -32,7 +32,7 @@ import { pendingTaskConversationFollowerSql, taskUsesOwnConversation } from "./t
  * task. Its conversation is created by the first action that needs it — a
  * reply, a follow / unfollow, a lifecycle line, a resource-receipt line, the
  * web opening it (ensureTaskConversation) — for task v2 and pre-v2 tasks
- * alike, per initiating server (whose flag must be on).
+ * alike.
  *
  * Who follows (spec §4): when the conversation is created, the task's creator
  * (reason `authored`) and its current assignee (`assigned`), in the creating
@@ -185,15 +185,44 @@ export async function ensureLocalTaskConversationProjection(
     parentMessageId: null,
     parentChannelId: input.localParentProjection.localChannelId,
   });
-  await executor.insert(jointChannelServers).values({
+  const [mapping] = await executor.insert(jointChannelServers).values({
     jointChannelId: input.jointChannelId,
     serverId: input.localParentProjection.serverId,
     localChannelId: localId,
     role: input.localParentProjection.role,
     status: "active",
     joinedByUserId: input.joinedByUserId,
-  }).onConflictDoNothing();
-  return { localChannelId: localId, created: true };
+  }).onConflictDoUpdate({
+    // A server that disconnected (its task faces with it, #wg-rbac:#115) and
+    // rejoined: reuse its old row, as ensureJointThreadProjectionForLocalParent does.
+    target: [jointChannelServers.jointChannelId, jointChannelServers.serverId],
+    set: {
+      localChannelId: localId,
+      role: input.localParentProjection.role,
+      status: "active",
+      joinedByUserId: input.joinedByUserId,
+      joinedAt: currentDate(),
+      disconnectedByUserId: null,
+      disconnectedAt: null,
+    },
+    setWhere: eq(jointChannelServers.status, "disconnected"),
+  }).returning({ localChannelId: jointChannelServers.localChannelId });
+  if (mapping) return { localChannelId: mapping.localChannelId, created: true };
+
+  // A concurrent request mapped this server's face first (an active row, which
+  // the upsert leaves alone): drop ours, which nobody could see, and use theirs.
+  await executor.delete(channels).where(eq(channels.id, localId));
+  const [winner] = await executor
+    .select({ localChannelId: jointChannelServers.localChannelId })
+    .from(jointChannelServers)
+    .where(and(
+      eq(jointChannelServers.jointChannelId, input.jointChannelId),
+      eq(jointChannelServers.serverId, input.localParentProjection.serverId),
+      eq(jointChannelServers.status, "active"),
+    ))
+    .limit(1);
+  if (!winner) throw new Error("Joint task conversation projection not found");
+  return { localChannelId: winner.localChannelId, created: false };
 }
 
 /**
@@ -336,6 +365,87 @@ export async function resolveLocalTaskConversationId(
     .where(eq(channels.id, conversation.canonicalChannelId))
     .limit(1);
   return canonical?.parentChannelId === localParentChannelId ? conversation.canonicalChannelId : null;
+}
+
+/**
+ * The read-only face of a historical joint task's conversation: a task from
+ * before its channel became joint, seen from a participant server
+ * (taskChannelSurface.isHistoricalJointTaskReadOnly). Its earlier discussion
+ * is readable there and never written (humanPostAdmission refuses sends into
+ * it); this never creates the conversation.
+ *
+ * Answers this server's existing local face under `local.parentChannelId`
+ * (the join backfill gives a participant one per conversation:
+ * backfillJointTaskConversationProjectionsForLocalParent). When the
+ * conversation is joint (a `joint_channels` row names its canonical row) but
+ * this server has no face yet, it creates only the face — a `channels` row
+ * and its `joint_channel_servers` mapping, no message is copied — under the
+ * channel writer fence and the task row lock, as ensureTaskConversation does.
+ * `opts.createFace: false` (an archived channel) answers an existing face
+ * only. Null when the task has no conversation, the conversation is not
+ * joint, no face exists and none may be made, or `local.parentChannelId` is
+ * not this server's active projection of the conversation's channel.
+ */
+export async function resolveReadOnlyLocalTaskConversation(
+  taskId: string,
+  local: { serverId: string; parentChannelId: string },
+  opts: { createFace: boolean },
+): Promise<{ conversationChannelId: string; canonicalConversationChannelId: string } | null> {
+  if (!UUID_RE.test(taskId)) return null;
+  const faceOf = (conversation: CreatedTaskConversation) => {
+    const face = conversation.localByServer.get(local.serverId);
+    return face && face.localParentChannelId === local.parentChannelId
+      ? { conversationChannelId: face.localChannelId, canonicalConversationChannelId: conversation.canonicalChannelId }
+      : null;
+  };
+  const existing = await getTaskConversation(taskId);
+  if (!existing) return null;
+  const found = faceOf(existing);
+  if (found) return found;
+  if (!opts.createFace) return null;
+
+  const [observed] = await getDb().select({ channelId: tasks.channelId }).from(tasks).where(eq(tasks.id, taskId)).limit(1);
+  if (!observed) return null;
+  return withChannelWriterFence(observed.channelId, async (tx) => {
+    const [task] = await tx
+      .select({ id: tasks.id, conversationChannelId: tasks.conversationChannelId })
+      .from(tasks)
+      .where(eq(tasks.id, taskId))
+      .for("update");
+    if (!task?.conversationChannelId) return null;
+    const current = await loadTaskConversationProjections(task.conversationChannelId, tx);
+    if (!current) return null;
+    const raced = faceOf(current);
+    if (raced) return raced;
+    const [canonical] = await tx
+      .select({ id: channels.id, parentChannelId: channels.parentChannelId })
+      .from(channels)
+      .where(and(eq(channels.id, task.conversationChannelId), eq(channels.type, "task"), isNull(channels.deletedAt)))
+      .limit(1);
+    if (!canonical?.parentChannelId) return null;
+    const [joint] = await tx
+      .select({ id: jointChannels.id })
+      .from(jointChannels)
+      .where(and(eq(jointChannels.canonicalChannelId, canonical.id), eq(jointChannels.status, "active")))
+      .limit(1);
+    // Not a joint conversation (no link to project from): nothing to read here.
+    if (!joint) return null;
+    const parentProjection = (await getActiveJointChannelProjectionsByLocalChannel(local.parentChannelId, tx))
+      .find((projection) => projection.localChannelId === local.parentChannelId && projection.serverId === local.serverId);
+    // The face hangs under this server's projection of the conversation's own channel only.
+    if (!parentProjection || parentProjection.canonicalChannelId !== canonical.parentChannelId) return null;
+    const face = await ensureLocalTaskConversationProjection(tx, {
+      jointChannelId: joint.id,
+      taskId,
+      localParentProjection: {
+        serverId: parentProjection.serverId,
+        localChannelId: parentProjection.localChannelId,
+        role: parentProjection.role,
+      },
+      joinedByUserId: null,
+    });
+    return { conversationChannelId: face.localChannelId, canonicalConversationChannelId: canonical.id };
+  });
 }
 
 export type TaskConversationIdentity = {
@@ -590,13 +700,10 @@ export async function carryHostThreadFollowsInTransaction(
 /**
  * Lazy conversation (no backfill): the first write (reply, lifecycle line,
  * follow) creates it, and the task's creator and assignee follow it from then
- * on. Per-task mode (./taskV2Mode): a task created the v2 way
- * (`own_conversation`) always gets it, whatever the flag (rollback, the
- * flag-off side of a joint channel); a pre-v2 task only when the flag is on
- * for the INITIATING server (where the request came from). Idempotent and safe
- * under concurrency (task row `FOR UPDATE` inside the channel writer fence).
- * Returns the conversation, or null for a pre-v2 task with the flag off / an
- * unknown task / a task whose channel is gone.
+ * on, a pre-v2 task included (./taskV2Mode). Idempotent and safe under
+ * concurrency (task row `FOR UPDATE` inside the channel writer fence).
+ * Returns the conversation, or null for an unknown task / a task whose
+ * channel is gone.
  */
 export async function ensureTaskConversation(
   taskId: string,
@@ -614,7 +721,6 @@ export async function ensureTaskConversation(
     .limit(1);
   if (!observed || observed.storage.deletedAt) return null;
   const initiatingServerId = opts.initiatingServerId ?? observed.storage.serverId;
-  if (!taskUsesOwnConversation(observed.task, await isTaskV2ConversationsEnabled(initiatingServerId, db))) return null;
 
   const write = async (tx: DatabaseExecutor) => {
     const [task] = await tx.select().from(tasks).where(eq(tasks.id, taskId)).for("update");

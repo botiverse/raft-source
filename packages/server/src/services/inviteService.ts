@@ -99,7 +99,7 @@ async function assertServerCanInviteHuman(serverId: string): Promise<void> {
   const db = getDb();
   await refreshSubscriptionForServerIfStale(serverId);
   const entitlement = await getServerBillingEntitlement(db, serverId);
-  const usage = await getServerBillingUsage(db, serverId);
+  const usage = await getServerBillingUsage(db, serverId, entitlement.pricing);
   assertHumanCapacityAvailable(entitlement, usage);
 }
 
@@ -111,8 +111,8 @@ async function getHumanSeatLimitState(serverId: string): Promise<{
   const db = getDb();
   await refreshSubscriptionForServerIfStale(serverId);
   const entitlement = await getServerBillingEntitlement(db, serverId);
-  const usage = await getServerBillingUsage(db, serverId);
-  const limitState = getBillingCapacityLimitState(entitlement.capacity, usage, "human");
+  const usage = await getServerBillingUsage(db, serverId, entitlement.pricing);
+  const limitState = getBillingCapacityLimitState(entitlement.capacity, usage, "human", entitlement.pricing);
   if (limitState.reached) {
     // Only Pro seats (not a plan's member cap) are what an owner adds and the notice is about.
     const seatNotice = limitState.limitType === "universal"

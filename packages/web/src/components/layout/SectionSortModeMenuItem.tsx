@@ -1,27 +1,20 @@
 import { useCallback } from "react";
 import { useIntl } from "react-intl";
-import { Check } from "lucide-react";
-import MenuItem from "../ui/MenuItem";
+import { ContextMenuItemLabel, ContextMenuRadioItem } from "@botiverse/raft-ui";
 import type { SidebarSortMode } from "./sidebarSort";
 import { SIDEBAR_SORT_LABEL_ID } from "../../features/sidebar/sections/sidebarSortSections";
 
-export function SectionSortModeMenuItem({ mode, checked, onSelect }: {
+/** One sort order in a section's context menu: a radio item of the menu's `ContextMenuRadioGroup` (its value is the current order). */
+export function SectionSortModeMenuItem({ mode, onSelect }: {
   mode: SidebarSortMode;
-  checked: boolean;
   onSelect: (mode: SidebarSortMode) => void;
 }) {
   const { formatMessage } = useIntl();
   const select = useCallback(() => onSelect(mode), [mode, onSelect]);
   return (
-    <MenuItem
-      role="menuitemradio"
-      aria-checked={checked}
-      trailing={checked ? <Check size={16} /> : null}
-      // DS Menu: the current value is a check and bold, never a fill.
-      className={checked ? "font-bold" : ""}
-      onClick={select}
-    >
-      {formatMessage({ id: SIDEBAR_SORT_LABEL_ID[mode] })}
-    </MenuItem>
+    // DS Menu: the current value is a check and bold, never a fill.
+    <ContextMenuRadioItem value={mode} onClick={select}>
+      <ContextMenuItemLabel>{formatMessage({ id: SIDEBAR_SORT_LABEL_ID[mode] })}</ContextMenuItemLabel>
+    </ContextMenuRadioItem>
   );
 }

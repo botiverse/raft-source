@@ -1,20 +1,25 @@
-import { useCallback, useId } from "react";
+import { useCallback, useId, useState } from "react";
 import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
-import { Button, Dialog, DialogBody, DialogClose, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@botiverse/raft-ui";
+import { Button, Dialog, DialogBody, DialogClose, DialogDescription, DialogFooter, DialogHeader, DialogTitle, helperText } from "@botiverse/raft-ui";
 import { effectiveAllowedOAuthScopes } from "@botiverse/raft-shared";
+import type { AppAgentAccessMode } from "@botiverse/raft-shared";
 import { AppPermissionSetList } from "../../components/integrations/AppPermissionSetList";
 import { AppPromptTextSection } from "../../components/integrations/AppPromptText";
 import { ConnectedAppBotInstallOption } from "../../components/settings/ConnectedAppBot";
 import { DialogActions, DialogCommit, NarrowDialogContent } from "../../components/ui/NarrowDialog";
 import type { ConnectedAppListing } from "./connected-apps/connectedAppTypes";
+import { InstallAgentAccessChoice } from "./InstallAgentAccessChoice";
+import { revealAgentListOnOpen } from "./agentListReveal";
 
 /**
  * A Raft App's install confirmation, opened by its card's Add (Discover and
  * its Recommended cards): what installing approves on this Server, exactly
  * as the Marketplace detail's "Installing approves" section lists it and
  * Add sends it (the permissions, "Also add @bot to …" when the App ships a
- * bot, and the agent text with the consent flag on), then Cancel or Add. The
+ * bot, and the agent text with the consent flag on), then which agents can
+ * use it (All agents or Selected agents, preselected as the App suggests;
+ * #proj-apps:#102), then Cancel or Add. The
  * same parts as an install card's dialog (`InstallAppCardDialog`), which
  * installs through the card instead. The caller installs (`onConfirm`) and
  * shows a refusal in `errorBanner`; a 409 updates `listing` in place, so the
@@ -41,9 +46,19 @@ export function MarketplaceInstallConfirm({
   installWithBot: boolean;
   onBotCheckedChange: (checked: boolean) => void;
   onCancel: () => void;
-  onConfirm: () => void;
+  /** Install, opening it to the agents chosen here. */
+  onConfirm: (agentAccess: AppAgentAccessMode) => void;
 }) {
   const { formatMessage } = useIntl();
+  // What the admin picked for this App; until then, what the App suggests.
+  const [picked, setPicked] = useState<{ listingId: string; value: AppAgentAccessMode } | null>(null);
+  const agentAccess = picked?.listingId === listing.id ? picked.value : listing.agentAccessDefault;
+  const handleAgentAccessChange = useCallback((value: AppAgentAccessMode) => setPicked({ listingId: listing.id, value }), [listing.id]);
+  const handleConfirm = useCallback(() => {
+    // Added for selected agents, its details open on the agent list (the caller opens them once it is added).
+    if (agentAccess === "selected") revealAgentListOnOpen(listing.id);
+    onConfirm(agentAccess);
+  }, [agentAccess, listing.id, onConfirm]);
   const titleId = useId();
   const title = formatMessage({ id: "apps.addDialog.title" }, { name: listing.name });
   const handleOpenChange = useCallback((open: boolean) => {
@@ -67,7 +82,7 @@ export function MarketplaceInstallConfirm({
         )}
       >
         <DialogBody className="grid gap-4">
-          <DialogDescription>{formatMessage({ id: "settings.connectedApps.detail.installApprovesDescription" })}</DialogDescription>
+          <DialogDescription>{helperText(formatMessage({ id: "settings.connectedApps.detail.installApprovesDescription" }), { why: "consequence", about: "app install" })}</DialogDescription>
           <AppPermissionSetList scopes={effectiveAllowedOAuthScopes(listing.allowedScopes)} groups={listing.appNotificationGroups} />
           {listing.bot ? (
             <ConnectedAppBotInstallOption
@@ -79,6 +94,13 @@ export function MarketplaceInstallConfirm({
               onCheckedChange={onBotCheckedChange}
             />
           ) : null}
+          <InstallAgentAccessChoice
+            appName={listing.name}
+            value={agentAccess}
+            suggested={listing.agentAccessDefault}
+            disabled={saving}
+            onChange={handleAgentAccessChange}
+          />
           {promptTextConsent && listing.promptTextRevisionId ? (
             <AppPromptTextSection fields={listing.promptTextFields} service={listing.clientId} />
           ) : null}
@@ -96,7 +118,7 @@ export function MarketplaceInstallConfirm({
                 size={inHead ? "md" : "lg"}
                 loading={saving}
                 disabled={saving}
-                onClick={onConfirm}
+                onClick={handleConfirm}
                 data-testid="apps-install-confirm-add"
               >
                 {formatMessage({ id: "apps.card.add" })}

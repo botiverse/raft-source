@@ -21,7 +21,7 @@ const SELF_REVOKE_TIMEOUT_MS = 15_000;
 /**
  * - revoked            — 200 `{ revoked: true }`: the key no longer works.
  * - already_inactive   — 401: the server no longer accepts the key (revoked, expired or its agent deleted).
- * - not_self_revocable — 403 `credential_not_self_revocable`: the system that issued it manages it.
+ * - not_self_revocable — 403 (the route's one 403, `credential_not_self_revocable`): the system that issued it manages it.
  * - unsupported        — 404: a server older than the route.
  * - failed             — network, timeout, 5xx or any other answer: the key may still be active.
  */
@@ -49,8 +49,11 @@ export async function selfRevokeAgentKey(ctx: CommandContext, key: SelfRevokable
       signal: AbortSignal.timeout(SELF_REVOKE_TIMEOUT_MS),
     });
     if (res.ok) return res.data?.revoked === true ? "revoked" : "failed";
+    // refusal-ok: a 401 is the honest "this key is not taken" (agent_credential_revoked or _unknown), so it is no longer active;
+    // a 404 is a Server older than the route; a 403 is the route's one 403 (credential_not_self_revocable: a key the system that issued it manages),
+    // so the key stays active either way and the code (unlisted) is not read. A new 403 gate on this route would read the same.
     if (res.status === 401) return "already_inactive";
-    if (res.status === 403 && res.errorCode === "credential_not_self_revocable") return "not_self_revocable";
+    if (res.status === 403) return "not_self_revocable";
     if (res.status === 404) return "unsupported";
     return "failed";
   } catch {

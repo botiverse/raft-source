@@ -27,6 +27,7 @@ function view(overrides: Partial<AppView> = {}): AppView {
     origin: "marketplace",
     publisherName: "Notion Labs",
     listedByRaft: false,
+    endpointHost: null,
     createdByUserId: null,
     reach: null,
     added: true,
@@ -121,20 +122,23 @@ test("the source line: every combination of its parts", () => {
   assert.equal(line({ ...none, listedByRaft: true, reach: "100_plus" }), "Listed by Raft · 100+ servers");
   assert.equal(line({ ...none, publisherName: "Raft", reach: "1k_plus" }), "By Raft · 1k+ servers");
   // Internal: the creator's name only when the caller has it; never "By".
-  assert.equal(line({ ...none, origin: "internal" }), "Internal");
-  assert.equal(line({ ...none, origin: "internal" }, null), "Internal");
-  assert.equal(line({ ...none, origin: "internal" }, "Alice"), "Internal · made by Alice");
-  assert.equal(line({ ...none, origin: "internal", publisherName: "Someone" }, "Alice"), "Internal · made by Alice");
-  // Shared with you, then who made it.
-  assert.equal(line({ ...none, origin: "shared" }), "Shared with you");
-  assert.equal(line({ ...none, origin: "shared", publisherName: "Acme" }), "Shared with you · By Acme");
+  assert.equal(line({ ...none, origin: "internal" }), "Built in-house");
+  assert.equal(line({ ...none, origin: "internal" }, null), "Built in-house");
+  assert.equal(line({ ...none, origin: "internal" }, "Alice"), "Built in-house · by Alice");
+  assert.equal(line({ ...none, origin: "internal", publisherName: "Someone" }, "Alice"), "Built in-house · by Alice");
+  // Shared, then who made it.
+  assert.equal(line({ ...none, origin: "shared" }), "Shared");
+  assert.equal(line({ ...none, origin: "shared", publisherName: "Acme" }), "Shared · By Acme");
+  // Added by its MCP URL: the server's host after it, when known (R12).
+  assert.equal(line({ ...none, origin: "url" }), "Custom MCP");
+  assert.equal(line({ ...none, origin: "url", endpointHost: "mcp.feishu.cn" }), "Custom MCP · mcp.feishu.cn");
   // Nothing known: an empty line, not a placeholder.
   assert.equal(line(none), "");
 });
 
 test("the creator's name reaches the card's source line", () => {
   const { card } = renderCard(view({ origin: "internal", publisherName: null, createdByUserId: "user-1" }), { creatorName: "Alice" });
-  assert.equal(within(card).getByTestId("app-card-source").textContent, "Internal · made by Alice");
+  assert.equal(within(card).getByTestId("app-card-source").textContent, "Built in-house · by Alice");
 });
 
 const STATES: Array<[AppCardAction, string, string]> = [

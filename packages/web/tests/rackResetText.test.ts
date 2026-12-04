@@ -3,7 +3,7 @@ import { createIntl } from "react-intl";
 import { DEFAULT_LOCALE } from "../src/i18n/locale";
 import type { Locale } from "../src/i18n/locale";
 import { mergedMessages } from "../src/i18n/messages";
-import { rackReset, rackResetText, resetWhen } from "../src/components/machine/rack/rackResetText";
+import { rackReset, rackResetText, resetWhen, usageResetText } from "../src/components/machine/rack/rackResetText";
 
 // A used-up rack cell says when it resets (#triage:#292): minutes under an
 // hour, hours under 48 hours, then days, counted down (floor, at least 1);
@@ -64,4 +64,12 @@ test("the usage-limit notification says when it is back relatively, as the card 
   );
   assert.equal(resetWhen(at(-MINUTE), "en", NOW), null, "past: no reset to name");
   assert.equal(resetWhen(null, "en", NOW), null);
+});
+
+test("cs11: a usage window's epoch reset (an older Computer's Antigravity placeholder) says nothing, not \"20782 days ago\"", () => {
+  assert.equal(usageResetText("1970-01-01T00:00:00.000Z", "en", NOW), null);
+  assert.equal(usageResetText("not a date", "en", NOW), null);
+  assert.equal(usageResetText(at(5 * DAY), "en", NOW), "in 5 days");
+  // formatRelativeTime counts a past reset from the wall clock, not NOW.
+  assert.match(usageResetText(at(-3 * HOUR), "en", NOW) ?? "", / ago$/, "a real reset that passed still says so");
 });

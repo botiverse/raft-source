@@ -49,6 +49,7 @@ import {
   ListRowGroup,
   ListRowTitle,
   TextLink,
+  helperText,
 } from "@botiverse/raft-ui";
 import { Copy, Download, KeyRound, ShieldCheck, Smartphone, Ticket } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
@@ -150,6 +151,7 @@ function TwoStepVerificationCard({ passwordConfigured }: { passwordConfigured: b
       if (cancelled) return;
       // The flag reads on here but the server evaluates it for the person
       // alone: its 404 is the final word, and the section stays away.
+      // refusal-ok: the feature off is the route's codeless 404.
       const off = secondFactorFailureOf(err).status === 404;
       setLoad((current) => (off ? { ...current, status: null } : { ...current, loadFailed: true }));
     });
@@ -469,18 +471,17 @@ export function CommitButton({ label, busy, disabled, variant = "accent", testId
 }
 
 /** A code or password field; its error sits under it (Forms: validation). */
-export function AnswerField({ label, value, onChange, error, hint, kind }: {
+export function AnswerField({ label, value, onChange, error, kind }: {
   label: string;
   value: string;
   onChange: (value: string) => void;
   error?: string;
-  hint?: string;
   kind: AnswerKind;
 }) {
   const id = useId();
   const handleChange = useCallback((event: ChangeEvent<HTMLInputElement>) => onChange(event.target.value), [onChange]);
   return (
-    <FormField label={label} htmlFor={id} error={error} hint={hint}>
+    <FormField label={label} htmlFor={id} error={error}>
       {kind === "password" ? (
         <Input
           id={id}
@@ -860,7 +861,9 @@ function TurnOnDialog({ initialStep, passwordConfigured, onChanged, onClose }: {
         testId="two-step-turn-on-dialog"
         footer={<DoneButton onClose={onClose} />}
       >
-        <DialogDescription>{formatMessage({ id: "settings.twoStep.reauthNoPassword" })}</DialogDescription>
+        <DialogDescription>
+          {helperText(formatMessage({ id: "settings.twoStep.reauthNoPassword" }), { why: "recovery", about: "two-step verification" })}
+        </DialogDescription>
       </StepDialog>
     );
   }
@@ -953,7 +956,7 @@ function TurnOnDialog({ initialStep, passwordConfigured, onChanged, onClose }: {
           />,
         )}
       >
-        <DialogDescription>{formatMessage({ id: "settings.twoStep.reauthDescription" })}</DialogDescription>
+        <DialogDescription>{helperText(formatMessage({ id: "settings.twoStep.reauthDescription" }), { why: "consequence", about: "verification" })}</DialogDescription>
         <AnswerField
           kind="password"
           label={formatMessage({ id: "settings.twoStep.passwordLabel" })}
@@ -1116,7 +1119,9 @@ function RegenerateDialog({ status, onChanged, onClose }: {
         </>
       )}
     >
-      <DialogDescription>{formatMessage({ id: "settings.twoStep.regenerateDescription" })}</DialogDescription>
+      <DialogDescription>
+        {helperText(formatMessage({ id: "settings.twoStep.regenerateDescription" }), { why: "consequence", about: "backup codes" })}
+      </DialogDescription>
       <ConfirmMethodField
         key={method ?? "none"}
         method={method}
@@ -1197,9 +1202,12 @@ function TurnOffDialog({ status, onChanged, onClose }: {
       )}
     >
       <DialogDescription>
-        {formatMessage({
-          id: status.methods.passkeys > 0 ? "settings.twoStep.turnOffDescriptionPasskeys" : "settings.twoStep.turnOffDescription",
-        })}
+        {helperText(
+          formatMessage({
+            id: status.methods.passkeys > 0 ? "settings.twoStep.turnOffDescriptionPasskeys" : "settings.twoStep.turnOffDescription",
+          }),
+          { why: "consequence", about: "two-step verification" },
+        )}
       </DialogDescription>
       <ConfirmMethodField
         key={method ?? "none"}

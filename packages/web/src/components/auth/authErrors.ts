@@ -1,6 +1,5 @@
-import type { IntlShape } from "react-intl";
-
 import type { MessageId } from "../../i18n/messages";
+import { refusalSentenceOf } from "../../utils/apiErrorResponse";
 
 const EMAIL_FORMAT = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -21,39 +20,18 @@ export const AUTH_MESSAGE_IDS = {
   passwordRequired: "auth.error.passwordRequired",
   passwordTooShort: "auth.error.passwordTooShort",
   passwordsDoNotMatch: "auth.error.passwordsDoNotMatch",
-  incorrectCredentials: "auth.error.incorrectCredentials",
 } as const satisfies Record<string, MessageId>;
 
 export function isValidEmailFormat(email: string) {
   return EMAIL_FORMAT.test(email.trim());
 }
 
-type AuthErrorShape = {
-  response?: { data?: { code?: unknown; error?: unknown } };
-};
-
 /**
- * Map a failed auth request to display text.
- *
- * Takes `formatMessage` rather than returning English, matching the shape
- * `formatNameValidationError` already established in this codebase.
- *
- * KNOWN RESIDUE, deliberately unchanged here: when the server sends its own
- * `error` string, that text is shown as-is and is currently English. Fixing it
- * means the server emitting codes instead of sentences — a server-side change
- * and a separate task. It is not papered over by dropping the server's message,
- * because that text is often the only actionable detail the user gets.
+ * A failed auth request as display text: the refusal's own sentence (refusal
+ * P3, #wg-ax:#13; AUTH_INVALID_CREDENTIALS only picked wording, and matching
+ * its English sentence is gone), else `fallback` (a 5xx, no answer, a code
+ * sent as `error`).
  */
-export function authServerErrorMessage(
-  error: unknown,
-  fallback: string,
-  formatMessage: IntlShape["formatMessage"],
-): string {
-  const data = (error as AuthErrorShape)?.response?.data;
-  const code = data?.code;
-  const message = data?.error;
-  if (code === "AUTH_INVALID_CREDENTIALS" || message === "Invalid email or password") {
-    return formatMessage({ id: AUTH_MESSAGE_IDS.incorrectCredentials });
-  }
-  return typeof message === "string" && message ? message : fallback;
+export function authServerErrorMessage(error: unknown, fallback: string): string {
+  return refusalSentenceOf(error) ?? fallback;
 }

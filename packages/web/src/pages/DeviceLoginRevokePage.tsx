@@ -4,6 +4,8 @@ import { Button } from "@botiverse/raft-ui";
 import api from "../api/client";
 import AuthPageFrame, { AuthPageIntro } from "../components/auth/AuthPageFrame";
 import Banner from "../components/ui/Banner";
+import { revokeFailureMessageId } from "../components/auth/loginLinkRefusal";
+import type { RevokeFailureMessageId } from "../components/auth/loginLinkRefusal";
 
 // Where a device login's revoke link lands (`?revoke_device_login=<token>`,
 // mailed after an approval). Signed in or not: the token alone may revoke,
@@ -12,29 +14,15 @@ import Banner from "../components/ui/Banner";
 // Computer's revoke link instead (mailed with "You added X to Y"): the same
 // route revokes that one machine, and the page says so before and after.
 
-type RevokeFailure = { response?: { data?: { code?: string } } };
+type RevokeFailure = { response?: { status?: number } };
 
 type State =
   | { kind: "ready" }
   | { kind: "revoking" }
   /** `sessionFound: false`: exchanged by a server from before sessions were recorded; nothing to sign out here. */
   | { kind: "revoked"; sessionFound: boolean; computer: boolean }
-  | { kind: "failed"; messageId: FailureMessageId };
+  | { kind: "failed"; messageId: RevokeFailureMessageId };
 
-type FailureMessageId =
-  | "pages.deviceLoginRevoke.linkUsed"
-  | "pages.deviceLoginRevoke.computerLinkUsed"
-  | "pages.deviceLoginRevoke.linkExpired"
-  | "pages.deviceLoginRevoke.linkInvalid"
-  | "pages.deviceLoginRevoke.failedFallback"
-  | "pages.deviceLoginRevoke.computerFailedFallback";
-
-function failureMessageId(code: string | undefined, computer: boolean): FailureMessageId {
-  if (code === "revoke_link_used") return computer ? "pages.deviceLoginRevoke.computerLinkUsed" : "pages.deviceLoginRevoke.linkUsed";
-  if (code === "revoke_link_expired") return "pages.deviceLoginRevoke.linkExpired";
-  if (code === "revoke_link_invalid") return "pages.deviceLoginRevoke.linkInvalid";
-  return computer ? "pages.deviceLoginRevoke.computerFailedFallback" : "pages.deviceLoginRevoke.failedFallback";
-}
 
 /** A Computer's revoke link (server: computerKeyRevocation.ts). */
 function isComputerRevokeToken(token: string): boolean {
@@ -60,7 +48,7 @@ export default function DeviceLoginRevokePage({ token }: { token: string }) {
       const { data } = await api.post<{ revoked?: string }>("/auth/device/revoke", { token });
       setState({ kind: "revoked", sessionFound: data?.revoked !== "session_unknown", computer: computer || data?.revoked === "computer" });
     } catch (err) {
-      setState({ kind: "failed", messageId: failureMessageId((err as RevokeFailure).response?.data?.code, computer) });
+      setState({ kind: "failed", messageId: revokeFailureMessageId((err as RevokeFailure).response?.status, computer) });
     }
   }, [token, computer]);
   const handleGoToRaft = useCallback(() => {

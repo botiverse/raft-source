@@ -5,10 +5,12 @@
 import type { SenderMentionDeliveryOutcome, SenderMentionDeliveryReasonCategory } from "../agentApiContract";
 import { formatAgentReplyAffordance } from "../agentInbox";
 import { formatHint, formatHintFlag, formatHintName, RAFT_HINTS, type RaftHintStyle } from "../agentOps/hint";
+import { foldAgentOneLineText } from "../agentMessageText";
+import { formatNotStartedAgentLine, formatNotStartedTaskAssigneeLine, formatRetiredRuntimeAgentLine } from "./server";
 
 export type AgentMentionActionKind = "notify" | "add";
 
-/** Pending-mention reason for an agent mentioned in another agent's lounge: never deliverable. */
+/** Pending-mention reason for an agent mentioned in a top-level message of another agent's lounge: never deliverable. */
 export const AGENT_LOUNGE_EXCLUDED_MENTION_REASON = "lounge_agent_excluded";
 
 export interface AgentPendingMentionAction {
@@ -194,6 +196,70 @@ export function formatAgentDeliveredToAgentsLine(names: readonly string[] | null
   return `Delivered to ${names.length} ${names.length === 1 ? "agent" : "agents"}: ${shown}${more}.`;
 }
 
+/** An agent a write reached that can't start (`notStartedAgents`, `AgentApiNotStartedAgent`). */
+export interface AgentNotStartedAgent {
+  name: string;
+  reason: string;
+  runtime: string;
+}
+
+/**
+ * The agents a response says it reached but that can't start
+ * (`notStartedAgents`), deduplicated by name, in the Server's order; [] when
+ * none or from an older Server.
+ */
+export function normalizeAgentNotStartedAgents(data: unknown): AgentNotStartedAgent[] {
+  const value = data as { notStartedAgents?: unknown } | null;
+  if (!Array.isArray(value?.notStartedAgents)) return [];
+  const byName = new Map<string, AgentNotStartedAgent>();
+  for (const item of value.notStartedAgents) {
+    if (!item || typeof item !== "object") continue;
+    const { name, reason, runtime } = item as Record<string, unknown>;
+    if (typeof name !== "string" || typeof reason !== "string" || typeof runtime !== "string") continue;
+    // Printed at the start of a line: folded, so a line break in it starts none.
+    const handle = foldAgentOneLineText(name);
+    if (!handle || byName.has(handle)) continue;
+    byName.set(handle, { name: handle, reason, runtime: foldAgentOneLineText(runtime) });
+  }
+  return [...byName.values()];
+}
+
+/**
+ * One line per agent a write reached that can't start, so the sender does not
+ * wait on it: for a retired runtime, the same line as server info
+ * (`formatRetiredRuntimeAgentLine`); for a reason this client does not know, a
+ * generic line, never silence. Empty when there is none.
+ */
+export function formatAgentNotStartedAgentsLines(agents: readonly AgentNotStartedAgent[]): string {
+  return agents
+    .map((agent) => agent.reason === "runtime_retired"
+      ? formatRetiredRuntimeAgentLine(agent.name, agent.runtime)
+      : formatNotStartedAgentLine(agent.name))
+    .join("\n");
+}
+
+/**
+ * After task assign / create --assignee: one line per assignee that can't
+ * start, ending with the next step (give the task to someone else) rather than
+ * "what you send waits unread". Empty when there is none.
+ */
+export function formatAgentNotStartedTaskAssigneeLines(agents: readonly AgentNotStartedAgent[], taskRef: string | null): string {
+  return agents
+    .map((agent) => formatNotStartedTaskAssigneeLine(agent.name, agent.reason === "runtime_retired" ? agent.runtime : null, taskRef))
+    .join("\n");
+}
+
+/**
+ * A send receipt's delivery lines: the agents it was delivered to, then one
+ * line per agent it reached that can't start. Empty when there is neither.
+ */
+export function formatAgentSendDeliveryLines(data: unknown): string {
+  return [
+    formatAgentDeliveredToAgentsLine(normalizeAgentDeliveredToAgents(data)),
+    formatAgentNotStartedAgentsLines(normalizeAgentNotStartedAgents(data)),
+  ].filter(Boolean).join("\n");
+}
+
 export function normalizeAgentMentionActionResults(data: unknown): AgentMentionActionResult[] {
   const value = data as { results?: unknown; actionResults?: unknown } | null;
   const raw = Array.isArray(value?.results)
@@ -278,12 +344,12 @@ export function formatAgentPendingMentionActions(
     ];
     for (const rawAction of actions) {
       if (rawAction.reason === AGENT_LOUNGE_EXCLUDED_MENTION_REASON) {
-        // Agent Lounge: other agents never take part there, so nothing can be recovered.
+        // Agent Lounge: a top-level message there reaches only its own agent, so nothing can be recovered.
         lines.push(`- ${formatAuthoredMentionToken(rawAction.targetHandle)} — status=not_queued`);
         lines.push(`  reason: ${AGENT_LOUNGE_EXCLUDED_MENTION_REASON}`);
         lines.push("  consequence: This @mention did not notify anyone.");
-        lines.push("  pending action: none; only this lounge's own agent takes part here, other agents never receive its mentions");
-        lines.push("  recovery: none; to reach that agent, write to it where it takes part (a DM or a channel it is in).");
+        lines.push("  pending action: none; a top-level message in an agent's lounge reaches only that lounge's own agent");
+        lines.push("  recovery: none; to reach them, mention them in a reply in one of the lounge's threads, or write to them in a DM or a channel they are in.");
         continue;
       }
       const action = toAgentSenderPendingMentionAction(rawAction);

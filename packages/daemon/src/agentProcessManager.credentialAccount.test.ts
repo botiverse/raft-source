@@ -13,6 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import { asAxSurfaceText, type AgentConfig, type AgentMessage, type MachineToServerMessage } from "@botiverse/raft-shared";
 import { AgentProcessManager } from "./agentProcessManager";
+import { providerLimitsOf } from "./testing/providerLimitLedgerService";
 import { CredentialDiskWatch } from "./credentialDiskWatch";
 import { createCredentialAccountReader } from "./credentialSource";
 import { setDaemonFetchImplForTests } from "./daemonFetch";
@@ -241,7 +242,7 @@ test("Codex, web login as another account: the held process is stopped and start
     writeCodexAccount(h, "acct-A");
     await heldAgent(h, agentConfig());
     writeCodexAccount(h, "acct-B");
-    h.manager.noteRuntimeCredentialsChanged("codex", "login");
+    providerLimitsOf(h.manager).noteRuntimeCredentialsChanged("codex", "login");
     await expectRestartedOnSession(h, "account_changed");
   });
 }, 20_000);
@@ -250,7 +251,7 @@ test("Codex, terminal login as another account (disk change): the held process i
   await withManager(async (h) => {
     writeCodexAccount(h, "acct-A");
     const watch = new CredentialDiskWatch({
-      ledger: h.manager.providerLimitLedger,
+      ledger: providerLimitsOf(h.manager).ledger,
       recordEvent: () => {},
       baseEnv: () => ({}),
       homeDir: h.home,
@@ -264,7 +265,7 @@ test("Codex, terminal login as another account (disk change): the held process i
       expect(watch.watchedCount).toBe(1);
       writeCodexAccount(h, "acct-B");
       await watch.check();
-      expect(h.manager.providerLimitLedger.hasAnyInvalid()).toBe(false);
+      expect(providerLimitsOf(h.manager).ledger.hasAnyInvalid()).toBe(false);
       await expectRestartedOnSession(h, "account_changed");
     } finally {
       watch.stop();
@@ -278,7 +279,7 @@ test("Codex, the same account signed in again: release only (held deliveries go 
     const ap = await heldAgent(h, agentConfig());
     const held = writes(h);
     writeCodexAccount(h, "acct-A");
-    h.manager.noteRuntimeCredentialsChanged("codex", "login");
+    providerLimitsOf(h.manager).noteRuntimeCredentialsChanged("codex", "login");
     await expectReleasedOnly(h, ap, held, "same_account");
   });
 }, 20_000);
@@ -288,7 +289,7 @@ test("Claude, signed in as another account (.claude.json oauthAccount.accountUui
     writeClaudeAccount(h, "uuid-A");
     await heldAgent(h, agentConfig({ runtime: "claude" }));
     writeClaudeAccount(h, "uuid-B");
-    h.manager.noteRuntimeCredentialsChanged("claude", "login");
+    providerLimitsOf(h.manager).noteRuntimeCredentialsChanged("claude", "login");
     await expectRestartedOnSession(h, "account_changed");
   });
 }, 20_000);
@@ -299,7 +300,7 @@ test("Claude, the same account: release only", async () => {
     const ap = await heldAgent(h, agentConfig({ runtime: "claude" }));
     const held = writes(h);
     writeClaudeAccount(h, "uuid-A");
-    h.manager.noteRuntimeCredentialsChanged("claude", "login");
+    providerLimitsOf(h.manager).noteRuntimeCredentialsChanged("claude", "login");
     await expectReleasedOnly(h, ap, held, "same_account");
   });
 }, 20_000);
@@ -309,7 +310,7 @@ test("the account cannot be read now while it was known at the start: restarted"
     writeCodexAccount(h, "acct-A");
     await heldAgent(h, agentConfig());
     rmSync(codexAuth(h));
-    h.manager.noteRuntimeCredentialsChanged("codex", "login");
+    providerLimitsOf(h.manager).noteRuntimeCredentialsChanged("codex", "login");
     await expectRestartedOnSession(h, "account_unknown");
   });
 }, 20_000);
@@ -319,7 +320,7 @@ test("the account was not known at the start: release only", async () => {
     const ap = await heldAgent(h, agentConfig());
     const held = writes(h);
     writeCodexAccount(h, "acct-B");
-    h.manager.noteRuntimeCredentialsChanged("codex", "login");
+    providerLimitsOf(h.manager).noteRuntimeCredentialsChanged("codex", "login");
     await expectReleasedOnly(h, ap, held, "started_unknown");
   });
 }, 20_000);

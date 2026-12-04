@@ -17,6 +17,7 @@ import type { MachineToServerMessage, ServerToMachineMessage } from "@botiverse/
 import { getDb } from "../db/index";
 import { agents, machines, messages, serverMembers, servers, users } from "../db/schema";
 import { referenceAgentInboxChain } from "../test/agentInboxChainReference";
+import { seedRunningConnection } from "../test/machineConnectionFixture";
 import { AgentOrchestrator } from "./agentOrchestrator";
 import * as channelService from "./channelService";
 import { createMessage, deliverMessageToAgent } from "./messageService";
@@ -79,23 +80,7 @@ async function seed() {
 }
 
 function bindMachine(orchestrator: AgentOrchestrator, machineId: string, serverId: string): void {
-  (orchestrator as any).machineConnections.set(machineId, {
-    ws: {},
-    machineId,
-    serverId,
-    principalKind: "computer",
-    connectionEpochId: `epoch-${machineId}`,
-    heartbeatTimer: null,
-    runtimeAccountUsageTimer: null,
-    lastPong: Date.now(),
-    lastIngressAt: Date.now(),
-    daemonVersion: "1.0.48",
-    capabilities: new Set<string>(),
-    runtimes: ["kimi-sdk"],
-    migrationTransport: null,
-    shutdownIntent: null,
-    computerVersion: "1.0.48",
-  });
+  seedRunningConnection(orchestrator, machineId, serverId, { runtimes: ["kimi-sdk"] });
 }
 
 const AUTH_DETAIL = "Built-in provider authentication failed. Check this agent's provider API key and region/provider selection, then retry starting this agent.";
@@ -351,6 +336,44 @@ test("step 4b: the daemon's credential-restored frame lifts only a block of its 
   } finally {
     await orchestrator.shutdown();
   }
+});
+
+/**
+ * Refused and the owner told; the daemon releases the agent with
+ * `releaseCause`; the next message wakes it and the start refuses the same
+ * way. Returns how many notices the owner's DM then holds.
+ */
+async function noticesAfterReleaseAndSameRefusal(releaseCause: string): Promise<number> {
+  const { owner, server, machine, agent } = await seed();
+  const orchestrator = new CapturingOrchestrator();
+  orchestrator.setIO(fakeIo());
+  try {
+    bindMachine(orchestrator, machine.id, server.id);
+    const breaker = (orchestrator as any).wakeCrashLoopBreaker;
+    await breaker.recordStart(agent.id, "launch-1", Date.now());
+    await orchestrator.handleMachineMessage(machine.id, authErrorActivity(agent.id, "launch-1"));
+    const dm = await channelService.findOrCreateDM(server.id, owner.id, agent.id);
+    assert.equal((await ownerNotices(dm!.id)).length, 1);
+
+    await orchestrator.handleMachineMessage(machine.id, restoredFrame(agent.id, "user_reauth", releaseCause));
+    assert.equal(await breaker.automaticWakeHold(agent.id, Date.now()), null, releaseCause);
+    const message = await createMessage(dm!.id, "user", owner.id, "back?");
+    await deliverMessageToAgent(orchestrator, message.id, agent.id);
+    assert.equal(orchestrator.starts.length, 1, "the server dispatches the start");
+    await orchestrator.handleMachineMessage(machine.id, authErrorActivity(agent.id, orchestrator.starts[0]!.launchId!));
+    assert.deepEqual(await breaker.automaticWakeHold(agent.id, Date.now()), { kind: "blocked", reason: "user_reauth" });
+    return (await ownerNotices(dm!.id)).length;
+  } finally {
+    await orchestrator.shutdown();
+  }
+}
+
+test("a sign-in trial that passed, then the same refusal, sends the owner no second DM (a refuse/trial cycle stays quiet)", async ({ db: _db }) => {
+  assert.equal(await noticesAfterReleaseAndSameRefusal("trial_passed"), 1);
+});
+
+test("model output on the credential, then the same refusal, tells the owner again", async ({ db: _db }) => {
+  assert.equal(await noticesAfterReleaseAndSameRefusal("model_output"), 2);
 });
 
 test("step 4b: a plan-access block lifts on its own reason only; a frame for an agent of another Computer changes nothing", async ({ db: _db }) => {

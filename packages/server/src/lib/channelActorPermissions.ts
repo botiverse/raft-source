@@ -1,7 +1,6 @@
 import { withChannelWriterFence } from "../services/channelConversionFenceService";
 import { assertJointLifecycleUnchanged, lockJointLifecycleOfChannel } from "../services/jointLifecycleLock";
 import {
-  EXTERNAL_CHANNELS_FEATURE_FLAG_KEY,
   canAddChannelMembers,
   channelSupportsRoles,
   getChannelAdminBasis,
@@ -16,9 +15,12 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { agentLounges, agents, appBotBindings, channelAgents, channelHumans, channels, oauthClientInstalls, oauthClients, serverMembers } from "../db/schema";
 import { resolveJointHumanMembershipScopes, filterJointHumanMemberEntries, filterJointActiveEntries, filterJointHostSidesEmpty, filterJointPendingRemovalEntries, acquireJointSourceExitFlagReadLock } from "../services/jointHumanMembershipAccess";
-import { evaluateFeatureFlag } from "../services/featureFlagService";
 import { acquireServerAdmissionLocks } from "../services/planService";
 import { resolveActorContext, type ActorContextType } from "./actorPermissions";
+import { personsOwnFullSessionUserId } from "./personSessionContext";
+import { jointHostAuthority } from "./jointHostAuthority";
+
+export { jointHostAuthority };
 import { JointActorUnavailableError, lockJointUsersFirst, withJointUsersGuessed } from "../services/jointHumanMembershipMirror";
 
 export class JointChannelAccessChangedError extends Error {
@@ -29,8 +31,8 @@ export class JointChannelAccessChangedError extends Error {
 
 export interface ChannelActorContext {
   /**
-   * `hostCannotDisconnect`: the host entry, with external_channels_v1 on for
-   * it (the server is the host's here), may not disconnect (disconnectJointChannel).
+   * `hostCannotDisconnect`: the host entry (the server is the host's here)
+   * may not disconnect (disconnectJointChannel).
    */
   jointAuthority?: {
     isHostEntry: boolean;
@@ -43,6 +45,17 @@ export interface ChannelActorContext {
      * may unarchive it and rejoin. False otherwise.
      */
     recoverableByHostAdmin: boolean;
+    /**
+     * #wg-rbac:#133: host authority follows the person. Set only for a person
+     * entering through another server's copy (not the host's), in the channel,
+     * on their own full session (lib/personSessionContext): their own current
+     * standing on the host, read fresh with the context. `inherited`: an
+     * active non-Guest member of the host whose host role is owner/admin;
+     * `appointed`: holds the channel admin appointment on the host's copy and
+     * is still an active non-Guest member of the host. Undefined otherwise
+     * (the host's own copy uses `inherited`/`appointed` above).
+     */
+    personHost?: { inherited: boolean; appointed: boolean };
   };
   actorType: ActorContextType;
   actorId: string;
@@ -132,11 +145,9 @@ export async function resolveChannelActorContextsMany(
     ? await filterJointHumanMemberEntries(jointScopeList, actorId, db)
     : await filterJointActiveEntries(jointScopeList, db);
   const pendingEntries = await filterJointPendingRemovalEntries([...jointScopes.values()], actorType, actorId, db);
-  // Read once per batch, and only when it holds a host entry.
-  const hostCannotDisconnect = jointScopeList.some((scope) => scope.entryServerId === scope.hostServerId)
-    && (await evaluateFeatureFlag({ key: EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, serverId, userId: actorType === "user" ? actorId : null }, db)).enabled;
+  const hostCannotDisconnect = jointScopeList.some((scope) => scope.entryServerId === scope.hostServerId);
   // P3: a Guest is in a joint channel only through the host projection it is
-  // bound to, with the host's external_channels_v1 on.
+  // bound to.
   const guestChannelId = actorType === "user" && actor.serverRole === "guest" && jointScopes.size > 0
     ? (await db.select({ guestChannelId: serverMembers.guestChannelId }).from(serverMembers)
       .where(and(eq(serverMembers.serverId, serverId), eq(serverMembers.userId, actorId), eq(serverMembers.role, "guest")))
@@ -153,6 +164,13 @@ export async function resolveChannelActorContextsMany(
       && channelRows.some((row) => row.id === scope.localChannelId && row.archivedAt !== null && row.deletedAt === null))
     : [];
   const emptyHostSides = await filterJointHostSidesEmpty(recoveryCandidates.map((scope) => scope.jointId), db);
+  // #wg-rbac:#133: a person in the channel through another server's copy, on
+  // their own full session, carries their standing on the host (one query).
+  const personHostScopes = actorType === "user" && actor.serverRole !== "guest" && personsOwnFullSessionUserId() === actorId
+    ? jointScopeList.filter((scope) => scope.entryServerId !== scope.hostServerId
+      && qualifiedEntries.has(scope.localChannelId) && !pendingEntries.has(scope.localChannelId))
+    : [];
+  const personHostBasis = await readJointPersonHostBasis(personHostScopes, actorId, db);
   const recoverableEntries = new Set<string>(recoveryCandidates.filter((scope) => emptyHostSides.has(scope.jointId)).map((scope) => scope.localChannelId));
   for (const channel of channelRows) {
     const membership = membershipByChannel.get(channel.id);
@@ -161,7 +179,7 @@ export async function resolveChannelActorContextsMany(
     // never this projection's CH row alone.
     const joint = scope !== undefined;
     const guestJointRefused = channel.type === "joint" && actor.serverRole === "guest"
-      && !(scope?.guestEntryEnabled && scope.entryServerId === scope.hostServerId && guestChannelId === channel.id);
+      && !(scope && scope.entryServerId === scope.hostServerId && guestChannelId === channel.id);
     const isChannelMember = !guestJointRefused && (channel.type !== "joint" || activeJointEntries.has(channel.id)) && !pendingEntries.has(channel.id) && (joint
       ? qualifiedEntries.has(channel.id) && (actorType === "user" || Boolean(membership))
       : Boolean(membership));
@@ -178,6 +196,7 @@ export async function resolveChannelActorContextsMany(
       inherited: actor.serverRole === "owner" || actor.serverRole === "admin",
       appointed: membership?.role === "admin",
       recoverableByHostAdmin: recoverableEntries.has(channel.id),
+      ...(personHostBasis.has(channel.id) ? { personHost: personHostBasis.get(channel.id)! } : {}),
     } : undefined;
     const channelRole = (joint && !jointAuthority?.isHostEntry ? null
       : joint && membership?.role === "admin" && !jointAuthority?.appointed ? "member"
@@ -213,6 +232,53 @@ export async function resolveChannelActorContextsMany(
 }
 
 /**
+ * #wg-rbac:#133: for each scope (another server's copy E of a joint, not the
+ * host's), the person's own current standing on the host H, in one query: an
+ * active non-Guest member of H (live server, account not retired) whose H role
+ * is owner/admin (`inherited`), or who holds the channel admin appointment on
+ * H's active copy (`appointed`). Scopes where they are neither are absent.
+ * The same rule as a roster's `isManager` (getComputedJointHumanPublicRowsForScopes).
+ */
+async function readJointPersonHostBasis(
+  scopes: readonly { jointId: string; localChannelId: string; hostServerId: string }[],
+  userId: string,
+  executor: DatabaseExecutor,
+): Promise<Map<string, { inherited: boolean; appointed: boolean }>> {
+  const basis = new Map<string, { inherited: boolean; appointed: boolean }>();
+  if (scopes.length === 0) return basis;
+  const rows = await executor.execute<{ localChannelId: string; role: string; appointed: boolean }>(sql`
+    SELECT v.local_channel_id AS "localChannelId", hsm.role,
+      EXISTS (SELECT 1 FROM joint_channel_servers hp
+        JOIN channels hc ON hc.id=hp.local_channel_id AND hc.server_id=hp.server_id AND hc.deleted_at IS NULL
+        JOIN channel_humans appointment ON appointment.channel_id=hp.local_channel_id
+          AND appointment.user_id=hsm.user_id AND appointment.role='admin'
+        WHERE hp.joint_channel_id=v.joint_id AND hp.server_id=v.host_server_id AND hp.status='active') AS appointed
+    FROM (VALUES ${sql.join(scopes.map((scope) => sql`(${scope.jointId}::uuid,${scope.localChannelId}::uuid,${scope.hostServerId}::uuid)`), sql`, `)})
+      AS v(joint_id,local_channel_id,host_server_id)
+    JOIN server_members hsm ON hsm.server_id=v.host_server_id AND hsm.user_id=${userId}::uuid AND hsm.role<>'guest'
+    JOIN servers hs ON hs.id=hsm.server_id AND hs.deleted_at IS NULL
+    JOIN users hu ON hu.id=hsm.user_id AND hu.retired_at IS NULL`);
+  for (const row of rows.rows) {
+    const inherited = row.role === "owner" || row.role === "admin";
+    if (inherited || row.appointed) basis.set(row.localChannelId, { inherited, appointed: row.appointed === true });
+  }
+  return basis;
+}
+
+/**
+ * Whether the actor, in the joint channel this context resolves, may remove
+ * ANY member (any server's people and Agents): host authority
+ * (jointHostAuthority), from whichever copy. Another server's owner/admin
+ * without it removes only its own server's people and Agents (rule 2,
+ * #wg-rbac:#133); the callers name the target's server for that.
+ */
+export function jointRemovesAnyMember(context: ChannelActorContext): boolean {
+  if (!context.jointAuthority || !channelActorHasCapability(context, "removeChannelMembers", "agent")) return false;
+  const host = jointHostAuthority(context.jointAuthority);
+  return host.inherited || host.appointed;
+}
+
+/**
  * Who manages a joint channel (edits and archives it): a member on the host's
  * entry who is a host owner/admin (`inherited`) or holds a channel admin
  * appointment on the host's copy (`appointed`). A stored admin on another
@@ -221,9 +287,10 @@ export async function resolveChannelActorContextsMany(
  * `isManager` (getComputedJointHumanPublicRowsForScopes, the same in SQL).
  */
 export function jointAuthorityManagesChannel(
-  authority: { isHostEntry: boolean; inherited: boolean; appointed: boolean },
+  authority: { isHostEntry: boolean; inherited: boolean; appointed: boolean; personHost?: { inherited: boolean; appointed: boolean } },
 ): boolean {
-  return authority.isHostEntry && (authority.inherited || authority.appointed);
+  const host = jointHostAuthority(authority);
+  return host.inherited || host.appointed;
 }
 
 /**
@@ -250,7 +317,9 @@ export function channelActorHasCapability(
   if (context.agentLounge) return false;
   if (context.jointAuthority) {
     if (context.serverRole === "guest" || context.channelDeletedAt) return false;
-    const { isHostEntry, inherited, appointed, hostCannotDisconnect, recoverableByHostAdmin } = context.jointAuthority;
+    const { isHostEntry, inherited, hostCannotDisconnect, recoverableByHostAdmin } = context.jointAuthority;
+    // The host's authority, from its copy or following the person (#wg-rbac:#133).
+    const host = jointHostAuthority(context.jointAuthority);
     if (!context.canAccessChannel) {
       // The one exception for someone outside the channel: a host owner/admin
       // (a person) may unarchive the host's archived copy when nobody from the
@@ -259,18 +328,21 @@ export function channelActorHasCapability(
         && isHostEntry && inherited && recoverableByHostAdmin && context.channelArchivedAt !== null;
     }
     if (capability === "addChannelMembers") return context.channelArchivedAt === null;
-    if (capability === "removeChannelMembers") return isHostEntry ? inherited || appointed : memberTargetType === "agent" && inherited;
-    if (capability === "changeChannelMemberRoles") return isHostEntry && inherited;
+    // Host authority removes anyone. Another server's own owner/admin removes
+    // its own server's people and Agents only (#wg-rbac:#133 rule 2): true
+    // here for either target kind, the target's server checked by the caller
+    // (jointRemovesAnyMember; removeHuman, removeAgent).
+    if (capability === "removeChannelMembers") return host.inherited || host.appointed || (!isHostEntry && inherited);
+    if (capability === "changeChannelMemberRoles") return host.inherited;
     if (capability === "editChannelMetadata" || capability === "archiveChannels") {
-      return jointAuthorityManagesChannel({ isHostEntry, inherited, appointed });
+      return host.inherited || host.appointed;
     }
     // A Guest in a joint channel (P3) manages nothing (guard above). External server invites
     // belong to host owner/admin, never an explicit manager or another entry.
-    if (capability === "federateChannels") return isHostEntry && inherited;
+    if (capability === "federateChannels") return host.inherited;
     // A joint channel is never deleted: its "delete" is disconnecting this
     // entry's server (POST /channels/:id/disconnect, disconnectJointChannel),
-    // which each connected server's own owner/admin may do; with
-    // external_channels_v1 on for the host, not the host's
+    // which each connected server's own owner/admin may do; never the host's
     // (JointHostDisconnectError).
     if (capability === "deleteChannels") return !hostCannotDisconnect && inherited;
     return false;
@@ -459,25 +531,48 @@ async function boundJointGuestKeys(tx: DatabaseExecutor, jointId: string): Promi
  * and J membership through commit, so a removed manager cannot finish a queued
  * mutation using a preflight role. Do not acquire CH rows before this lock. */
 export async function lockComputedJointActor(
-  input: { serverId: string; channelId: string; actorType: ActorContextType; actorId: string; humanSubjectIds?: readonly string[]; globalProjectionWrite?: boolean; lockBoundGuests?: boolean },
+  input: {
+    serverId: string; channelId: string; actorType: ActorContextType; actorId: string; humanSubjectIds?: readonly string[]; globalProjectionWrite?: boolean; lockBoundGuests?: boolean;
+    /**
+     * Whether the caller decides by the actor's authority (default) rather
+     * than only their posting access (lockJointPostingAuthority: false): a
+     * person on another server's copy, on their own full session, then also
+     * has their host standing locked (#wg-rbac:#133).
+     */
+    hostStanding?: boolean;
+  },
   tx: DatabaseExecutor,
 ) {
   const scope = (await resolveJointHumanMembershipScopes({ localChannelIds: [input.channelId] }, tx)).get(input.channelId);
   if (!scope) return;
+  // #wg-rbac:#133: a person in through another server's copy may hold the
+  // host's authority (resolveChannelActorContextsMany personHost): their host
+  // server row and member row are locked with the entry's, in server id
+  // order, so a host role change or removal serializes with this write.
+  // Only with some host standing (read unlocked here, re-read under the
+  // locks by the caller): anyone else on this copy is refused as before,
+  // before any further lock.
+  const personHost = input.hostStanding !== false && input.actorType === "user" && scope.entryServerId !== scope.hostServerId
+    && personsOwnFullSessionUserId() === input.actorId
+    && (await readJointPersonHostBasis([scope], input.actorId, tx)).size > 0;
   // The source-exit flag is pinned after every row lock below, right before
   // J; the caller's authority is evaluated after.
   let lockedGuests: string[] | null = null;
   if (input.globalProjectionWrite) {
-    // Only the host may mutate shared metadata.
-    if (scope.entryServerId !== scope.hostServerId) throw new Error("Channel capability required");
+    // Only the host may mutate shared metadata: from its own copy, or a person
+    // whose host authority follows them (checked by the caller under these locks).
+    if (scope.entryServerId !== scope.hostServerId && !personHost) throw new Error("Channel capability required");
     lockedGuests = await lockJointProjectionWrite(tx, scope.jointId, { lockBoundGuests: input.lockBoundGuests === true });
   }
   // Source server/member locks precede J. The current-generation source check
   // runs under J; it needs no fence on an unrelated, absent host identity.
-  const servers = [input.serverId];
+  const servers = [...new Set([input.serverId, ...(personHost ? [scope.hostServerId] : [])])].sort();
   for (const serverId of servers) await tx.execute(sql`SELECT id FROM servers WHERE id=${serverId}::uuid FOR SHARE`);
   for (const serverId of servers) {
-    const ids = [...new Set([...(input.humanSubjectIds ?? []), ...(input.actorType === "user" && serverId === input.serverId ? [input.actorId] : [])])].sort();
+    const ids = [...new Set([
+      ...(serverId === input.serverId ? input.humanSubjectIds ?? [] : []),
+      ...(input.actorType === "user" ? [input.actorId] : []),
+    ])].sort();
     if (ids.length) await tx.execute(sql`SELECT user_id FROM server_members WHERE server_id=${serverId}::uuid
       AND user_id IN (${sql.join(ids.map(id => sql`${id}::uuid`), sql`, `)}) ORDER BY user_id FOR SHARE`);
   }
@@ -516,27 +611,35 @@ export async function assertBoundJointGuestsUnchanged(tx: DatabaseExecutor, join
 }
 
 /** Authorize an App Bot only for its explicitly joined joint entry. This does
- * not create or infer general server membership or grant channel management. */
-async function lockManagedBotJointPosting(input: { serverId: string; channelId: string; agentId: string }, tx: DatabaseExecutor): Promise<boolean> {
+ * not create or infer general server membership or grant channel management.
+ * `lock: false` is the same check without row locks, for read-only listings
+ * (the channel directory): App Bots have no server_agent_members row, so the
+ * ordinary context resolver never admits them to a joint channel. */
+export async function managedBotCanUseJointEntry(
+  input: { serverId: string; channelId: string; agentId: string },
+  tx: DatabaseExecutor,
+  options: { lock: boolean } = { lock: true },
+): Promise<boolean> {
+  const share = <T extends { for: (strength: "share") => unknown }>(query: T): T => (options.lock ? query.for("share") as T : query);
   // Hints are untrusted until revalidated under the lifecycle's client-first
   // locks. Credential issuance also locks the client before the installation.
   const [hint] = await tx.select({ installId: agents.managedByAppInstallId, clientId: oauthClientInstalls.clientId }).from(agents)
     .innerJoin(oauthClientInstalls, eq(oauthClientInstalls.id, agents.managedByAppInstallId))
     .where(eq(agents.id, input.agentId)).limit(1);
   if (!hint?.installId || !hint.clientId) return false;
-  const [client] = await tx.select().from(oauthClients).where(eq(oauthClients.id, hint.clientId)).limit(1).for("share");
+  const [client] = await share(tx.select().from(oauthClients).where(eq(oauthClients.id, hint.clientId)).limit(1));
   if (!client || !client.enabled || !client.enableBot) return false;
-  const [install] = await tx.select().from(oauthClientInstalls).where(and(eq(oauthClientInstalls.id, hint.installId),
-    eq(oauthClientInstalls.clientId, client.id))).limit(1).for("share");
+  const [install] = await share(tx.select().from(oauthClientInstalls).where(and(eq(oauthClientInstalls.id, hint.installId),
+    eq(oauthClientInstalls.clientId, client.id))).limit(1));
   if (!install || install.serverId !== input.serverId || install.status !== "active" || install.botGrant !== "granted") return false;
-  const [binding] = await tx.select().from(appBotBindings).where(and(eq(appBotBindings.installId, install.id),
+  const [binding] = await share(tx.select().from(appBotBindings).where(and(eq(appBotBindings.installId, install.id),
     eq(appBotBindings.agentId, input.agentId), eq(appBotBindings.serverId, input.serverId), eq(appBotBindings.state, "active")))
-    .limit(1).for("share");
+    .limit(1));
   if (!binding) return false;
-  const [agent] = await tx.select().from(agents).where(eq(agents.id, input.agentId)).limit(1).for("share");
+  const [agent] = await share(tx.select().from(agents).where(eq(agents.id, input.agentId)).limit(1));
   if (!agent || agent.serverId !== input.serverId || agent.managedByAppInstallId !== install.id || agent.deletedAt) return false;
-  const [member] = await tx.select().from(channelAgents).where(and(eq(channelAgents.channelId, input.channelId),
-    eq(channelAgents.agentId, input.agentId))).limit(1).for("share");
+  const [member] = await share(tx.select().from(channelAgents).where(and(eq(channelAgents.channelId, input.channelId),
+    eq(channelAgents.agentId, input.agentId))).limit(1));
   if (!member) return false;
   const scope = (await resolveJointHumanMembershipScopes({ localChannelIds: [input.channelId] }, tx)).get(input.channelId);
   if (!scope || scope.entryServerId !== input.serverId) return false;
@@ -583,11 +686,11 @@ export async function lockJointPostingAuthority(
       .for(options.forSend ? "no key update" : "share");
     if (!lockedChannel || lockedChannel.serverId !== row.serverId || lockedChannel.type !== "joint"
       || lockedChannel.deletedAt || lockedChannel.archivedAt) throw new JointChannelAccessChangedError();
-    await lockComputedJointActor({ serverId: row.serverId, channelId: row.id, actorType, actorId }, tx);
+    await lockComputedJointActor({ serverId: row.serverId, channelId: row.id, actorType, actorId, hostStanding: false }, tx);
     if (actorType === "agent") {
       const [identity] = await tx.select({ installId: agents.managedByAppInstallId }).from(agents).where(eq(agents.id, actorId)).limit(1);
       if (identity?.installId) {
-        if (!await lockManagedBotJointPosting({ serverId: row.serverId, channelId: row.id, agentId: actorId }, tx)) {
+        if (!await managedBotCanUseJointEntry({ serverId: row.serverId, channelId: row.id, agentId: actorId }, tx)) {
           throw new JointChannelAccessChangedError();
         }
         return;
@@ -595,7 +698,7 @@ export async function lockJointPostingAuthority(
     }
     const context = await resolveChannelActorContext(row.serverId, row.id, actorType, actorId, tx);
     // A Guest posts only where its context admits it: the host projection it
-    // is bound to, host external_channels_v1 on (P3, resolveChannelActorContextsMany).
+    // is bound to (P3, resolveChannelActorContextsMany).
     if (!context || !context.canAccessChannel || context.channelDeletedAt || context.channelArchivedAt) {
       throw new JointChannelAccessChangedError();
     }

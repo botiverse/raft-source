@@ -7,6 +7,8 @@ import { SavedNavCount } from "./SavedNavCount";
 import { DraftsNavCount } from "./DraftsNavCount";
 import type { SidebarData } from "../hooks/useSidebarData";
 import type { SidebarHomeEntriesState } from "../hooks/useSidebarHomeEntries";
+import { useServerStore } from "../../../store/serverStore";
+import { useRailPlaceUnavailableOn } from "../../../store/railPlacesStore";
 
 // Below md every row is a phone list of places: raft-ui SidebarItem itself
 // grows it to ≥44px in the ListRow title type (16/24 600), also with `wrap`
@@ -27,14 +29,18 @@ export function SidebarHomeEntries({ mobileInline, data, home }: {
 }) {
   const { formatMessage, savedTotal, location } = data;
   const {
-    draftsEnabled, showDraftsEntry, openDrafts, openSaved, showAssistantEntry, openAssistantEntry,
+    openDrafts, openSaved, showAssistantEntry, openAssistantEntry,
   } = home;
+  // Under an App place's empty state the page isn't on screen: no entry is selected (RailPlaceUnavailable).
+  const covered = useRailPlaceUnavailableOn(useServerStore((s) => s.current?.id));
+  const savedActive = !covered && location.pathname.endsWith("/saved");
+  const draftsActive = !covered && location.pathname.endsWith("/drafts");
   return (
     <SidebarCellList>
     <SidebarItem
-      active={!mobileInline && location.pathname.endsWith("/saved")}
+      active={!mobileInline && savedActive}
       onClick={openSaved}
-      className={mobileInline ? SIDEBAR_ENTRY_ROW_CLASS : sidebarItemClass(location.pathname.endsWith("/saved"))}
+      className={mobileInline ? SIDEBAR_ENTRY_ROW_CLASS : sidebarItemClass(savedActive)}
       data-testid="sidebar-saved-entry"
     >
       {mobileInline ? (
@@ -49,11 +55,10 @@ export function SidebarHomeEntries({ mobileInline, data, home }: {
     {/* Drafts — every message started and not sent, in any
         conversation (#triage:#127). Under Saved, the same kind of
         row: a place of your own, with its gray count. */}
-    {showDraftsEntry ? (
     <SidebarItem
-      active={!mobileInline && location.pathname.endsWith("/drafts")}
+      active={!mobileInline && draftsActive}
       onClick={openDrafts}
-      className={mobileInline ? SIDEBAR_ENTRY_ROW_CLASS : sidebarItemClass(location.pathname.endsWith("/drafts"))}
+      className={mobileInline ? SIDEBAR_ENTRY_ROW_CLASS : sidebarItemClass(draftsActive)}
       data-testid="sidebar-drafts-entry"
     >
       {mobileInline ? (
@@ -62,9 +67,8 @@ export function SidebarHomeEntries({ mobileInline, data, home }: {
         <SidebarItemIcon><Pencil /></SidebarItemIcon>
       )}
       {formatMessage({ id: "layout.sidebar.drafts" })}
-      {draftsEnabled ? <DraftsNavCount /> : null}
+      <DraftsNavCount />
     </SidebarItem>
-    ) : null}
 
     {/* Assistant — the rail's Assistant entry, as the second Home
         entry on the phone (a desktop rail destination that is a Home

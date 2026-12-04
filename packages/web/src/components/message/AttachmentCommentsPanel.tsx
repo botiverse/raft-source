@@ -252,13 +252,6 @@ export function AttachmentCommentsPanel({
             className="flex h-full flex-col items-center justify-center px-2"
             icon={<CommentIcon width={36} height={36} />}
             title={formatMessage({ id: "message.attachmentComments.emptyTitle" })}
-            description={formatMessage(
-              { id: "message.attachmentComments.emptyHint" },
-              {
-                filename,
-                strong: (chunks) => <span className="font-semibold" key="attachment-comments-empty-hint-filename">{chunks}</span>,
-              },
-            )}
           />
         ) : (
           <ul className="flex flex-col" data-testid="attachment-comments-list">

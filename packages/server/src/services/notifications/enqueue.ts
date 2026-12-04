@@ -18,18 +18,17 @@
  * collapse to the copy whose own levels let it through. After the
  * transaction settles, exactly the inserted rows are drained.
  */
-import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { DEFAULT_NOTIFICATION_ACCOUNT_SETTINGS, type NotificationCategory } from "@botiverse/raft-shared";
 import { afterAmbientTransaction } from "../../db/ambientTransaction";
 import { chunkForBindParameters, insertParametersPerRow } from "../../db/bindParameterBudget";
 import { getDb, type DatabaseExecutor } from "../../db/index";
-import { channelHumans, channels, messageMentions, messages, notificationOutbox, serverMembers, tasks, threadFollows } from "../../db/schema";
+import { messageMentions, notificationOutbox } from "../../db/schema";
 import { addTraceEvent } from "../../tracing/semanticTrace";
 import type { InboxNotificationFactInput } from "../inboxNotificationService";
 import {
   classifySystemMessageNotification,
   systemEventRecipients,
-  taskStatusPersonalRecipients,
   type SystemEventRecipient,
 } from "../systemEventNotificationService";
 import { scheduleNotificationDrain } from "./dispatcher";
@@ -222,71 +221,6 @@ async function collapseJointCopies(
   });
 }
 
-type TaskRow = Parameters<typeof taskStatusPersonalRecipients>[0];
-
-async function loadTaskNoticeContext(
-  channel: InboxFactNotificationContext["channel"],
-  executor: DatabaseExecutor,
-): Promise<{ task: TaskRow; parent: { id: string; type: ChannelType } } | null> {
-  const taskColumns = {
-    status: tasks.status,
-    createdByType: tasks.createdByType,
-    createdById: tasks.createdById,
-    claimedByType: tasks.claimedByType,
-    claimedById: tasks.claimedById,
-  };
-  if (channel.type === "task") {
-    if (!channel.taskId || !channel.parentChannelId) return null;
-    const [task] = await executor.select(taskColumns).from(tasks).where(eq(tasks.id, channel.taskId)).limit(1);
-    const [parent] = await executor.select({ id: channels.id, type: channels.type }).from(channels).where(eq(channels.id, channel.parentChannelId)).limit(1);
-    return task && parent ? { task, parent } : null;
-  }
-  if (channel.type !== "thread" || !channel.parentMessageId) return null;
-  const [task] = await executor.select(taskColumns).from(tasks).where(eq(tasks.messageId, channel.parentMessageId)).limit(1);
-  const [parent] = await executor
-    .select({ id: channels.id, type: channels.type })
-    .from(messages)
-    .innerJoin(channels, eq(channels.id, messages.channelId))
-    .where(eq(messages.id, channel.parentMessageId))
-    .limit(1);
-  return task && parent ? { task, parent } : null;
-}
-
-/** Task creator / assignee who can see the parent channel and did not unfollow the task conversation. */
-async function taskStatusPersonalUserIds(
-  context: InboxFactNotificationContext,
-  executor: DatabaseExecutor,
-): Promise<string[]> {
-  const notice = await loadTaskNoticeContext(context.channel, executor);
-  if (!notice) return [];
-  const candidates = taskStatusPersonalRecipients(notice.task)
-    .filter((id) => !(context.causalActor?.type === "user" && context.causalActor.id === id));
-  if (candidates.length === 0) return [];
-  const members = await executor
-    .select({ userId: serverMembers.userId })
-    .from(serverMembers)
-    .where(and(eq(serverMembers.serverId, context.channel.serverId), inArray(serverMembers.userId, candidates)));
-  let reachable = new Set(members.map((row) => row.userId));
-  if (notice.parent.type !== "channel" && reachable.size > 0) {
-    const joined = await executor
-      .select({ userId: channelHumans.userId })
-      .from(channelHumans)
-      .where(and(eq(channelHumans.channelId, notice.parent.id), inArray(channelHumans.userId, [...reachable])));
-    reachable = new Set(joined.map((row) => row.userId));
-  }
-  const unfollowed = await executor
-    .select({ userId: threadFollows.followerId })
-    .from(threadFollows)
-    .where(and(
-      eq(threadFollows.threadChannelId, context.channel.id),
-      eq(threadFollows.followerType, "user"),
-      inArray(threadFollows.followerId, candidates),
-      isNotNull(threadFollows.unfollowedAt),
-    ));
-  const unfollowedIds = new Set(unfollowed.map((row) => row.userId));
-  return candidates.filter((id) => reachable.has(id) && !unfollowedIds.has(id));
-}
-
 function systemProducerOf(context: InboxFactNotificationContext): string | null {
   if (context.message.messageType !== "system") return null;
   return context.producer ?? context.message.systemSubtype ?? null;
@@ -371,7 +305,6 @@ export async function enqueueNotificationsForFacts(
       event: classification.event,
       factReceiverIds: [...new Set(userFacts.map((fact) => fact.receiverId))],
       personalAttentionUserIds: context.targetVisibleMentions.filter((target) => target.type === "user").map((target) => target.id),
-      taskPersonalUserIds: classification.event === "task_status" ? await taskStatusPersonalUserIds(context, executor) : [],
       agentDm: context.channel.type === "dm" && context.causalActor?.type === "agent",
       actor: context.causalActor ?? null,
     });

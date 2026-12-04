@@ -32,7 +32,9 @@ import type { Agent } from "../../store/agentStore";
 import type { ServerMember } from "../../store/serverStore";
 import type { ChannelExternalMember } from "../../hooks/useChannelMembers";
 import { findStoredChannel } from "../../store/storedChannel";
-import { loungeAgentDisplayName } from "../agent/agentLounge";
+import { loungeTitleFromAgents, useLoungeRefAgents } from "../agent/agentLounge";
+import { isLoungeRefTarget, loungeRefAgentNameOf } from "../../utils/loungeRef";
+import { LoungeRef } from "./LoungeRefChip";
 
 import type { Task } from "../../store/taskStore";
 import { useRaftPermalinkHostnames } from "../../store/raftAppHosts";
@@ -58,9 +60,10 @@ import {
 } from "./threadSearch";
 import { splitSearchHighlight } from "../../features/search/searchHighlightParts";
 import { findDmByPeer, findJointTaskRefChannel, findTaskRefChannel, taskRefKey } from "../../utils/refTarget";
-import { createMessageRefsPlugin } from "./messageMarkdownRefs";
+import { createMessageRefsPlugin, resolveLoungeRef } from "./messageMarkdownRefs";
 import type { MentionEntry } from "./messageMarkdownRefs";
 import type { MessageMarkdownSlots } from "./messageMarkdownSlots";
+import type { ExternalMentionSpan } from "./externalMentionSpans";
 import { ResolvingTaskRef, TaskRefBadge } from "./MessageTaskRefChips";
 
 // A text hit in a message: thread search's (`thread-search-fragment-highlight`)
@@ -115,7 +118,7 @@ function useRenderMessageMarkdown(
   unavailableQuotedPermalinkUrl?: string | null,
   mentionsDisplayOnly = false,
   searchHitQuery?: string,
-  slots?: MessageMarkdownSlots,
+  slots?: MessageMarkdownSlots, externalMentionSpans?: readonly ExternalMentionSpan[],
 ) {
   // An open thread search owns the marks; the opened search hit's marks show
   // only without one.
@@ -128,6 +131,14 @@ function useRenderMessageMarkdown(
   // screen are read again).
   const permalinkHostnames = useRaftPermalinkHostnames();
   const agents = useAgentStore((s) => s.agents); // a Lounge permalink chip's name
+  // Who a `lounge:@agent` ref may name: a list that changes only with an agent's name (useLoungeRefAgents).
+  const loungeAgents = useLoungeRefAgents();
+  const crossServerRefAuthority = !!refAuthorityServerSlug && !!currentServerSlug && refAuthorityServerSlug !== currentServerSlug;
+  // The Lounge a `lounge:@agent` ref names here; never one for another server's author (names are per server).
+  const resolveLounge = useCallback(
+    (agentName: string) => (crossServerRefAuthority ? null : resolveLoungeRef(loungeAgents, channels, agentName)),
+    [channels, crossServerRefAuthority, loungeAgents],
+  );
   // Inline task refs render rui's inline `TaskChip` when the referenced task is
   // loaded in the client store. The chip is designed for running text —
   // borderless and body-sized — so a mixed line (#mention-mix) keeps its
@@ -171,10 +182,11 @@ function useRenderMessageMarkdown(
     if (crossServerAuthority) return findJointTaskRefChannel(channels, ref, refAuthorityServerSlug) ?? null;
     return findTaskRefChannel(channels, ref) ?? null;
   }, [channels, currentServerSlug, refAuthorityServerSlug, threadRefAuthorityUnavailable]);
-  const resolveTaskRefChannelId = useCallback((ref: { channelName?: string; peerName?: string }): string | null => {
+  const resolveTaskRefChannelId = useCallback((ref: { channelName?: string; peerName?: string; loungeAgentName?: string }): string | null => {
+    if (ref.loungeAgentName !== undefined) return resolveLounge(ref.loungeAgentName)?.channelId ?? null;
     if (ref.channelName === undefined && ref.peerName === undefined) return taskContextChannelId ?? null;
     return resolveQualifiedTaskRefChannel(ref)?.id ?? null;
-  }, [resolveQualifiedTaskRefChannel, taskContextChannelId]);
+  }, [resolveLounge, resolveQualifiedTaskRefChannel, taskContextChannelId]);
   // A ref shows the reader's name for its channel: a joint channel can be
   // named differently on the author's server. Names match case-insensitively,
   // so a ref differing only in case keeps the text as written.
@@ -188,11 +200,11 @@ function useRenderMessageMarkdown(
   const messageRefsPlugin = useMemo(() => createMessageRefsPlugin({
     channels, mentionMap, structuredMentionMap, taskContextChannelId, taskByChannelNumber,
     resolveTaskRefChannelId, localTaskRefLabel, threadRefAuthorityUnavailable,
-    refAuthorityServerSlug, currentServerSlug, threadSearchHighlightQuery, markedSearchHitQuery, slots,
+    refAuthorityServerSlug, currentServerSlug, threadSearchHighlightQuery, markedSearchHitQuery, slots, loungeAgents, externalMentionSpans,
   }), [
     channels, mentionMap, structuredMentionMap, taskContextChannelId, taskByChannelNumber,
     resolveTaskRefChannelId, localTaskRefLabel, threadRefAuthorityUnavailable,
-    refAuthorityServerSlug, currentServerSlug, threadSearchHighlightQuery, markedSearchHitQuery, slots,
+    refAuthorityServerSlug, currentServerSlug, threadSearchHighlightQuery, markedSearchHitQuery, slots, loungeAgents, externalMentionSpans,
   ]);
   const remarkPlugins = useMemo(
     () => messageMarkdownRemarkPlugins(messageRefsPlugin),
@@ -221,6 +233,22 @@ function useRenderMessageMarkdown(
           if (raftRefTarget) {
             const target = parseRaftRefTarget(raftRefTarget);
             if (!target) return <span>{children}</span>;
+
+            // `lounge:@agent` and its thread / message / task: the Lounge of the
+            // agent now called that, or the text written when there is none.
+            if (isLoungeRefTarget(target)) {
+              const lounge = resolveLounge(loungeRefAgentNameOf(target));
+              if (!lounge) return <span>{children}</span>;
+              return (
+                <LoungeRef
+                  target={target} lounge={lounge} labelled={getRaftRefProp(node, "dataRaftRefLabelled") === "true"}
+                  serverSlug={currentServerSlug} threadRefAuthorityUnavailable={threadRefAuthorityUnavailable}
+                  renderTaskBadge={renderTaskBadge} onOpenTaskRef={onOpenTaskRef} onNavigateChannel={onNavigateChannel}
+                  onOpenThread={onOpenThread} onOpenMessageRef={onOpenMessageRef}>
+                  {children}
+                </LoungeRef>
+              );
+            }
 
             if (target.kind === "user") {
               const entry = structuredMentionMap.get(target.name) ?? mentionMap.get(target.name);
@@ -591,7 +619,7 @@ function useRenderMessageMarkdown(
                 ? formatMessage({ id: "message.messageItem.unavailableLinkedMessage" })
                 : "Unavailable linked message")
               : channel?.loungeAgentId && formatMessage
-              ? formatMessage({ id: "agent.lounge.title" }, { name: loungeAgentDisplayName(agents.find((agent) => agent.id === channel.loungeAgentId), channel.name) })
+              ? loungeTitleFromAgents(formatMessage, channel.loungeAgentId, agents)
               : channel
               ? channel.type === "dm"
                 ? `@${channel.peerDisplayName || channel.peerName || channel.name}`
@@ -636,7 +664,7 @@ function useRenderMessageMarkdown(
       channelParticipantAgentsById, channelParticipantMembersById, channelParticipantExternalsById,
       onNavigateAgent, onNavigateHuman, onNavigateExternal, onNavigateChannel,
       onNavigateDm, onOpenThread, onOpenMessageRef, onOpenTaskRef, onOpenPermalink,
-      formatMessage, channels, agents, refAuthorityServerSlug, currentServerSlug,
+      formatMessage, channels, agents, refAuthorityServerSlug, currentServerSlug, resolveLounge,
       threadRefAuthorityUnavailable, resolvingThreadRefKey, renderTaskBadge, resolveTaskRefChannelId, localTaskRefLabel,
       taskContextChannelId,
       unavailableQuotedPermalinkUrl, mentionsDisplayOnly, permalinkHostnames, slots,
@@ -707,6 +735,8 @@ export interface MessageMarkdownBodyProps {
   /** Structured inline parts in `content` the caller draws itself (messageMarkdownSlots: an
    *  Artifact comment's mentions). Referentially stable, as the handlers are. */
   slots?: MessageMarkdownSlots;
+  /** A bridged message's own body only: its picked Slack members' places (externalMentionSpans.ts). */
+  externalMentionSpans?: readonly ExternalMentionSpan[];
 }
 
 /** Everything a message body is drawn with but its text and read receipts: how its
@@ -760,7 +790,7 @@ export const MessageMarkdownBody = memo(function MessageMarkdownBody(props: Mess
     props.unavailableQuotedPermalinkUrl,
     props.mentionsDisplayOnly,
     props.searchHitQuery,
-    props.slots,
+    props.slots, props.externalMentionSpans,
   );
   return (
     <MessageReadReceiptScopeProvider value={readReceiptScope}>

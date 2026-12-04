@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, wr
 import os from "node:os";
 import path from "node:path";
 import type { AgentMigrationUserIgnoreAdditions } from "@botiverse/raft-shared";
-import { listAgentMigrationWorkspace } from "./agentMigrationExport";
+import { listAgentMigrationWorkspace, parseAgentMigrationIgnoreLine } from "./agentMigrationExport";
 import {
   AgentMigrationUserIgnoreWriteError,
   writeAgentMigrationUserIgnoreAdditions,
@@ -110,7 +110,8 @@ test("paths that always move and lines the reader would not apply are rejected, 
       ".raft/activity",
       "../outside",
       path.join(workspace, "logs"),
-      "*.log",
+      "*",
+      "data/[ab]",
       "a/**/b",
       "**/node_modules",
       "# comment",
@@ -120,7 +121,7 @@ test("paths that always move and lines the reader would not apply are rejected, 
     ],
   });
   assert.equal(outcome?.receipt.written, 1);
-  assert.equal(outcome?.rejectedCount, 14);
+  assert.equal(outcome?.rejectedCount, 15);
   assert.deepEqual(outcome?.receipt.rejected, [
     { path: "MEMORY.md", reason: "forced_keep" },
     { path: ".raftbackupignore", reason: "forced_keep" },
@@ -130,7 +131,8 @@ test("paths that always move and lines the reader would not apply are rejected, 
     { path: ".raft/activity", reason: "forced_keep" },
     { path: "../outside", reason: "invalid_line" },
     { path: path.join(workspace, "logs"), reason: "invalid_line" },
-    { path: "*.log", reason: "invalid_line" },
+    { path: "*", reason: "invalid_line" },
+    { path: "data/[ab]", reason: "invalid_line" },
     { path: "a/**/b", reason: "invalid_line" },
     { path: "**/node_modules", reason: "invalid_line" },
     { path: "# comment", reason: "invalid_line" },
@@ -141,7 +143,7 @@ test("paths that always move and lines the reader would not apply are rejected, 
 }));
 
 test("a path that would be written as a comment line is rejected, so the receipt never claims an unapplied rule", withWorkspace(async (workspace) => {
-  const outcome = await write(workspace, { paths: ["./#notes", "a/../#draft", "notes/#1"] });
+  const outcome = await write(workspace, { paths: ["./#notes", "a/../#draft", "docs/#1"] });
   assert.deepEqual(outcome?.receipt, {
     written: 1,
     alreadyPresent: 0,
@@ -150,20 +152,46 @@ test("a path that would be written as a comment line is rejected, so the receipt
       { path: "a/../#draft", reason: "invalid_line" },
     ],
   });
-  assert.equal(readUserFile(workspace), "# added by Alice at 2026-11-04T08:30:00.000Z (Raft)\nnotes/#1\n");
+  assert.equal(readUserFile(workspace), "# added by Alice at 2026-11-04T08:30:00.000Z (Raft)\ndocs/#1\n");
   // Re-sent: nothing new is written.
-  const again = await write(workspace, { paths: ["./#notes", "notes/#1"] });
+  const again = await write(workspace, { paths: ["./#notes", "docs/#1"] });
   assert.deepEqual(again?.receipt, { written: 0, alreadyPresent: 1, rejected: [{ path: "./#notes", reason: "invalid_line" }] });
 }));
 
+test("pattern lines the reader applies are written in its own form, so they read back the same", withWorkspace(async (workspace) => {
+  const outcome = await write(workspace, {
+    paths: ["./wt-*/", "work/x/*", "**/packages/server/drizzle", "logs/**", "**/drizzle", "notes/*", "#tmp*", "./#tmp*"],
+  });
+  assert.equal(outcome?.receipt.written, 5);
+  assert.deepEqual(outcome?.receipt.rejected, [
+    { path: "notes/*", reason: "forced_keep" },
+    { path: "#tmp*", reason: "invalid_line" },
+    { path: "./#tmp*", reason: "invalid_line" },
+  ]);
+  const written = readUserFile(workspace).split("\n").slice(1, -1);
+  assert.deepEqual(written, ["wt-*/", "work/x/*", "**/packages/server/drizzle", "logs", "**/drizzle"]);
+  for (const line of written) {
+    // Each written line parses back to itself: what Raft wrote is what the reader applies.
+    const parsed = parseAgentMigrationIgnoreLine(line, workspace, true);
+    const text = parsed.kind === "pattern" ? parsed.pattern.text
+      : parsed.kind === "path" ? parsed.path
+        : parsed.kind === "directoryName" ? `**/${parsed.name}` : null;
+    assert.equal(text, line, line);
+  }
+  // Written again, every line is already there.
+  const again = await write(workspace, { paths: ["wt-*", "wt-*/", "logs/"] });
+  assert.equal(again?.receipt.written, 1, "wt-* (files too) is another line than wt-*/");
+  assert.equal(again?.receipt.alreadyPresent, 2);
+}));
+
 test("the receipt lists at most 20 rejected paths but counts them all", withWorkspace(async (workspace) => {
-  const outcome = await write(workspace, { paths: [...Array.from({ length: 25 }, (_, i) => `bad-${i}/*`), "ok"] });
+  const outcome = await write(workspace, { paths: [...Array.from({ length: 25 }, (_, i) => `bad-${i}/[ab]`), "ok"] });
   assert.equal(outcome?.receipt.rejected.length, 20);
   assert.equal(outcome?.rejectedCount, 25);
 }));
 
 test("every path rejected fails all_rejected and writes nothing", withWorkspace(async (workspace) => {
-  await rejectsWith(write(workspace, { paths: ["MEMORY.md", "*.log"] }), "all_rejected");
+  await rejectsWith(write(workspace, { paths: ["MEMORY.md", "notes", "notes/domain.md", "*", "notes/**"] }), "all_rejected");
   assert.throws(() => statSync(path.join(workspace, USER_FILE)));
 }));
 

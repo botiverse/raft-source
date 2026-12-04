@@ -1,5 +1,6 @@
 import { asArtifactCommentId } from "@botiverse/raft-shared";
 import type { ArtifactCommentId } from "@botiverse/raft-shared";
+import { hostMenuItems, isChromeless, setHostHash } from "../../embed";
 import type { HostMenuItem } from "../../embed";
 
 /** What the Artifact page's address asks it to open with (#proj-workspace:#127, the App). */
@@ -45,36 +46,63 @@ export function artifactHashForPanel(panel: ArtifactPagePanel): string {
  * `#host=<action>`: the page asks the App for something of its own: `close` (Back in the App's toolbar, `back=host`,
  * embed.ts; Lagoon, #proj-workspace:#264), or an item of the App's menu it declared (`hostMenu`, embed.ts:
  * `desktop-mode`, `open-in-browser`; mobile #4635, which ignores any other name), or `copy-link` (Copy link, done with
- * the system clipboard; mobile #4870). Like `#panel=`, a hashchange the App watches, no bridge. Not a panel: artifactPanelFromHash ignores it, and the page's `#panel=` write-back may
+ * the system clipboard; mobile #4870), or `open&to=<encoded address>` (a message, opened by the App over the page:
+ * `hostOpen=message`, embed.ts; Lagoon, #proj-workspace:#351; see artifactHostOpenHash). Like `#panel=`, a hashchange
+ * the App watches, no bridge. Not a panel: artifactPanelFromHash ignores it, and the page's `#panel=` write-back may
  * replace it.
  */
 export type ArtifactHostAction = "close" | HostMenuItem;
 
 export const ARTIFACT_HOST_CLOSE_HASH = "#host=close";
 
-/** Whether a hash is one of these requests (the page's `#panel=` write-back may replace it). */
+/** Whether a hash is one of these requests, `#host=open&to=` too (the page's `#panel=` write-back may replace it). */
 export function isArtifactHostActionHash(hash: string): boolean {
-  return /^#host=[a-z-]+$/.test(hash);
+  return /^#host=(?:[a-z-]+|open&to=[\w.!~*'()%-]+)$/.test(hash);
 }
 
 /**
- * Sets the hash to `#host=<action>` so that a hashchange fires every time, even when it already is
- * (the App didn't act on the last tap): then it is first taken off without an event
- * (replaceState), and set again. Replaced, never pushed, as the page's `#panel=` writes: a tap leaves
- * no history entry behind if the App stays open.
+ * A message's address in this app, as the message links build it (buildMessagePath): `/s/<slug>/channel/<id>` or
+ * `/s/<slug>/dm/<id>`, its query naming the message (`msg=`) and whatever else the link adds (`thread=`).
  */
+const MESSAGE_ADDRESS = /^\/s\/[^/?#]+\/(?:channel|dm)\/[^/?#]+\?[^#]+$/;
+
+/**
+ * `#host=open&to=<encodeURIComponent(address)>`: the App opens the message natively over the page, which stays as it
+ * is (`hostOpen=message`; Lagoon, #proj-workspace:#351). Only ever a message's address (path and query, no origin);
+ * null for anything else, which is never sent.
+ */
+export function artifactHostOpenHash(address: string): string | null {
+  if (!MESSAGE_ADDRESS.test(address)) return null;
+  if (!new URLSearchParams(address.slice(address.indexOf("?"))).get("msg")) return null;
+  return `#host=open&to=${encodeURIComponent(address)}`;
+}
+
+/**
+ * Asks the App to open a message's address over the page (artifactHostOpenHash), as `requestArtifactHostAction`
+ * asks: false, having asked nothing, for anything that isn't a message's address.
+ */
+export function requestArtifactHostOpen(address: string): boolean {
+  const hash = artifactHostOpenHash(address);
+  if (hash === null) return false;
+  setHostHash(hash);
+  return true;
+}
+
+/** Asks the App for `#host=<action>` (setHostHash: a hashchange every time, replaced, never pushed). */
 export function requestArtifactHostAction(action: ArtifactHostAction): void {
-  const url = new URL(window.location.href);
-  const hash = `#host=${action}`;
-  if (url.hash === hash) {
-    url.hash = "";
-    window.history.replaceState(window.history.state, "", url);
-  }
-  url.hash = hash;
-  window.location.replace(url.href);
+  setHostHash(`#host=${action}`);
 }
 
 /** `#host=close`: Back in the App's toolbar (`back=host`). */
 export function requestArtifactHostClose(): void {
   requestArtifactHostAction("close");
+}
+
+/** Whether the App declared items of its own for the Artifact page's ⋯ (artifactHostMenu's ArtifactHostMenuItems draws any). */
+export function artifactHostMenuShown(): boolean {
+  if (isChromeless()) return false;
+  // `copy-link`, `share-link` and `open-in-browser` (#proj-mobile:#364) have their own controls (useCopyArtifactLink,
+  // ArtifactShareMenu, ArtifactHostOpenInBrowserButton), so ⋯ shows `desktop-mode` and/or `float-window`.
+  const items = hostMenuItems();
+  return items.includes("desktop-mode") || items.includes("float-window");
 }

@@ -64,13 +64,21 @@ function fail(err: Error): Handler {
   };
 }
 
-/** GET /me/sessions answers `list()` each time; writes by "METHOD url", each queue in turn (the last repeats). */
-function stubApi(list: () => unknown, handlers: Record<string, Handler[]>) {
+/**
+ * GET /me/sessions answers `list()` each time; GET /me/sessions/disconnect-preview
+ * answers `preview(params)` (absent: the read fails); writes by "METHOD url",
+ * each queue in turn (the last repeats).
+ */
+function stubApi(list: () => unknown, handlers: Record<string, Handler[]>, preview?: Handler) {
   const calls: Call[] = [];
   const counts = new Map<string, number>();
-  api.get = (async (url: string) => {
-    calls.push({ method: "GET", url, body: undefined });
+  api.get = (async (url: string, config?: { params?: unknown }) => {
+    calls.push({ method: "GET", url, body: config?.params });
     if (url === "/me/sessions") return { data: list() };
+    if (url === "/me/sessions/disconnect-preview") {
+      if (!preview) throw httpError(500, {});
+      return { data: preview(config?.params) };
+    }
     throw new Error(`Unexpected GET ${url}`);
   }) as typeof api.get;
   const answer = (method: string, url: string, body: unknown) => {
@@ -180,7 +188,7 @@ test("I no longer have it says what it disconnects and sends lost_device", async
   const dialog = await openRowSignOut(LAPTOP);
   assert.equal(
     within(dialog).getByTestId("sign-out-device-lost-reach").textContent,
-    "Also disconnects 2 computers and 1 agent key approved from this device.",
+    "Also disconnects 2 computers approved from this device.",
   );
   fireEvent.click(within(dialog).getAllByRole("radio")[1]!);
   await waitFor(() => assert.equal(within(dialog).getByTestId("sign-out-device-confirm").textContent, "Sign out and disconnect"));
@@ -302,7 +310,7 @@ test("Can't verify? (I no longer have it) offers a backup code, Reset your passw
   assert.equal(within(lost).getByTestId("step-up-password-email").textContent, "Reset your password by email");
   assert.equal(
     within(lost).getByTestId("step-up-sign-out-instead-offer").textContent,
-    "You can still sign it out now with your password alone. The computers and agent keys it approved keep working until you disconnect them with your second step."
+    "You can still sign it out now with your password alone. What it approved keeps working until you disconnect it with your second step."
       + "Sign it out now with your password",
   );
   // No passkey among the ways in: no passkey warning.
@@ -451,7 +459,7 @@ test("Sign out of all other devices: Sign out sends sign_out; I no longer have o
   dialog = await screen.findByTestId("sign-out-device-dialog");
   assert.equal(
     within(dialog).getByTestId("sign-out-device-lost-reach").textContent,
-    "Also disconnects 3 computers and 1 agent key approved from any device but this one.",
+    "Also disconnects 3 computers approved from any device but this one.",
   );
   fireEvent.click(within(dialog).getAllByRole("radio")[1]!);
   await waitFor(() => assert.equal(within(dialog).getByTestId("sign-out-device-confirm").textContent, "Sign out and disconnect"));
@@ -474,6 +482,39 @@ test("a failure other than a refusal stays in the dialog", async () => {
   assert.equal(within(dialog).queryByText("boom") === null, true);
 });
 
+// Refusal P3 slice B4 (#wg-ax:#13): the 404 is the honest signal for "gone"
+// (session_not_found only names it); anything else says the server's sentence.
+test("a sign-in gone, in the old shape (the code as error): the same quiet refresh", async () => {
+  let gone = false;
+  stubApi(() => (gone
+    ? { sessions: [session(CURRENT, "browser", true), session(LAPTOP, "desktop_app", false, LAPTOP_REACH)], othersLostDeviceReach: NO_REACH }
+    : twoDevices()), {
+    [`DELETE /me/sessions/${PHONE}`]: [() => {
+      gone = true;
+      throw httpError(404, { error: "session_not_found" });
+    }],
+  });
+  renderSection();
+
+  await confirm(await openRowSignOut(PHONE));
+  await dialogGone();
+  await waitFor(() => assert.equal(screen.queryByTestId(`signed-in-device-${PHONE}`) === null, true));
+});
+
+test("a refusal that isn't 'gone' says the server's sentence in the dialog; without one, the local line", async () => {
+  stubApi(twoDevices, { [`DELETE /me/sessions/${PHONE}`]: [
+    fail(httpError(400, { error: "This is the sign-in you are using. Use Sign out instead.", code: "current_session" })),
+    fail(httpError(400, { error: "current_session" })),
+  ] });
+  renderSection();
+
+  const dialog = await openRowSignOut(PHONE);
+  await confirm(dialog);
+  assert.ok(await within(dialog).findByText("This is the sign-in you are using. Use Sign out instead."));
+  await confirm(dialog);
+  assert.ok(await within(dialog).findByText("Couldn't sign out. Try again."));
+});
+
 test("no other sign-in listed, but earlier signed-out ones still have things working: one red question that only disconnects them", async () => {
   const calls = stubApi(() => ({ sessions: [session(CURRENT, "browser", true)], othersLostDeviceReach: { computers: 1, agentKeys: 2 } }), {
     "POST /me/sessions/revoke-others": [() => ({ revoked: 0, cascade: "done" })],
@@ -487,7 +528,7 @@ test("no other sign-in listed, but earlier signed-out ones still have things wor
   assert.equal(within(dialog).queryAllByRole("radio").length, 0);
   assert.equal(
     within(dialog).getByTestId("sign-out-device-lost-reach").textContent,
-    "Disconnects 1 computer and 2 agent keys that devices you signed out earlier approved.",
+    "Disconnects 1 computer that devices you signed out earlier approved.",
   );
   const commit = within(dialog).getByTestId("sign-out-device-confirm");
   assert.equal(commit.textContent, "Disconnect");
@@ -495,4 +536,159 @@ test("no other sign-in listed, but earlier signed-out ones still have things wor
 
   await dialogGone();
   assert.deepEqual(writes(calls), [{ method: "POST", url: "/me/sessions/revoke-others", body: { reason: "lost_device" } }]);
+});
+
+// --- What I no longer have it disconnects, named (#triage:#605) ---
+
+const SERVER_ID = "44444444-4444-4444-8444-444444444444";
+const LAPTOP_PREVIEW = {
+  computers: [
+    { id: "c1", name: "studio-mac", serverId: SERVER_ID, serverName: "Acme", agentCount: 2 },
+    { id: "c2", name: "build-box", serverId: SERVER_ID, serverName: "Acme", agentCount: 0 },
+  ],
+  agentKeys: 1,
+};
+
+function previewReads(calls: Call[]) {
+  return calls.filter((call) => call.url === "/me/sessions/disconnect-preview").map((call) => call.body);
+}
+
+test("I no longer have it names each Computer, its server and agents, and how to reconnect, never the agent keys; Sign out shows none of it", async () => {
+  const calls = stubApi(twoDevices, {}, () => LAPTOP_PREVIEW);
+  renderSection();
+
+  const dialog = await openRowSignOut(LAPTOP);
+  await waitFor(() => assert.deepEqual(previewReads(calls), [{ action: "lost_device_one", familyId: LAPTOP }]));
+  // Sign out (the default) keeps them working: nothing named.
+  assert.equal(within(dialog).queryByTestId("disconnect-preview") === null, true);
+
+  fireEvent.click(within(dialog).getAllByRole("radio")[1]!);
+  const named = await within(dialog).findByTestId("disconnect-preview");
+  assert.ok(within(named).getByText("This will disconnect:"));
+  const computers = within(named).getAllByTestId("disconnect-preview-computer");
+  assert.deepEqual(computers.map((row) => row.textContent), ["studio-macAcme · 2 agents stop", "build-boxAcme · No agents on it"]);
+  assert.match(within(named).getByTestId("disconnect-preview-reconnect").textContent ?? "", /raft-computer setup --machine/);
+  assert.doesNotMatch(named.textContent ?? "", /agent key|raft CLI/);
+  // The count line stays.
+  assert.ok(within(dialog).getByTestId("sign-out-device-lost-reach"));
+
+  fireEvent.click(within(dialog).getAllByRole("radio")[0]!);
+  await waitFor(() => assert.equal(within(dialog).queryByTestId("disconnect-preview") === null, true));
+});
+
+test("every other sign-in reads lost_device_others; the leftovers dialog names them without a choice", async () => {
+  const others = stubApi(twoDevices, {}, () => LAPTOP_PREVIEW);
+  renderSection();
+  fireEvent.click(await screen.findByTestId("signed-in-devices-sign-out-others"));
+  const dialog = await screen.findByTestId("sign-out-device-dialog");
+  await waitFor(() => assert.deepEqual(previewReads(others), [{ action: "lost_device_others" }]));
+  fireEvent.click(within(dialog).getAllByRole("radio")[1]!);
+  assert.equal((await within(dialog).findAllByTestId("disconnect-preview-computer")).length, 2);
+  cleanup();
+
+  const leftovers = stubApi(() => ({ sessions: [session(CURRENT, "browser", true)], othersLostDeviceReach: { computers: 1, agentKeys: 0 } }), {},
+    () => ({ computers: [LAPTOP_PREVIEW.computers[0]], agentKeys: 0 }));
+  renderSection();
+  fireEvent.click(await screen.findByRole("button", { name: "Disconnect what signed-out devices approved" }));
+  const leftoversDialog = await screen.findByTestId("sign-out-device-dialog");
+  const named = await within(leftoversDialog).findByTestId("disconnect-preview");
+  assert.equal(within(named).getAllByTestId("disconnect-preview-computer")[0]!.textContent, "studio-macAcme · 2 agents stop");
+  assert.doesNotMatch(named.textContent ?? "", /agent key|raft CLI/);
+  assert.deepEqual(previewReads(leftovers), [{ action: "lost_device_others" }]);
+});
+
+test("nothing counted: no preview is read; a failed or empty read leaves the count line alone", async () => {
+  const none = stubApi(twoDevices, {}, () => LAPTOP_PREVIEW);
+  renderSection();
+  await openRowSignOut(PHONE);
+  assert.deepEqual(previewReads(none), []);
+  cleanup();
+
+  // Only agent keys: they are never named, so nothing is read and nothing extra shows.
+  const keysOnly = stubApi(() => ({
+    sessions: [session(CURRENT, "browser", true), session(PHONE, "ios", false, { computers: 0, agentKeys: 2 })],
+    othersLostDeviceReach: { computers: 0, agentKeys: 2 },
+  }), {}, () => ({ computers: [], agentKeys: 2 }));
+  renderSection();
+  const keysDialog = await openRowSignOut(PHONE);
+  // The choice stays (it still disconnects what the device approved); its line names no keys.
+  assert.equal(within(keysDialog).getByTestId("sign-out-device-lost-reach").textContent, "Also disconnects what was approved from this device.");
+  // Sign out says what was approved keeps working, never that only Computers do.
+  assert.ok(within(keysDialog).getByText("It has to sign in again. What was approved from it keeps working."));
+  assert.doesNotMatch(keysDialog.textContent ?? "", /agent key/);
+  fireEvent.click(within(keysDialog).getAllByRole("radio")[1]!);
+  await waitFor(() => assert.equal(within(keysDialog).getByTestId("sign-out-device-confirm").textContent, "Sign out and disconnect"));
+  assert.deepEqual(previewReads(keysOnly), []);
+  assert.equal(within(keysDialog).queryByTestId("disconnect-preview") === null, true);
+  cleanup();
+
+  // Every other sign-in, keys only: the same neutral line.
+  stubApi(() => ({
+    sessions: [session(CURRENT, "browser", true), session(PHONE, "ios", false, { computers: 0, agentKeys: 2 })],
+    othersLostDeviceReach: { computers: 0, agentKeys: 2 },
+  }), {});
+  renderSection();
+  fireEvent.click(await screen.findByTestId("signed-in-devices-sign-out-others"));
+  const othersDialog = await screen.findByTestId("sign-out-device-dialog");
+  assert.equal(within(othersDialog).getByTestId("sign-out-device-lost-reach").textContent, "Also disconnects what was approved from any device but this one.");
+  assert.ok(within(othersDialog).getByText("They have to sign in again. What was approved from them keeps working."));
+  cleanup();
+
+  // Leftovers, keys only: the same.
+  stubApi(() => ({ sessions: [session(CURRENT, "browser", true)], othersLostDeviceReach: { computers: 0, agentKeys: 2 } }), {});
+  renderSection();
+  fireEvent.click(await screen.findByRole("button", { name: "Disconnect what signed-out devices approved" }));
+  const leftoversDialog = await screen.findByTestId("sign-out-device-dialog");
+  assert.equal(within(leftoversDialog).getByTestId("sign-out-device-lost-reach").textContent, "Disconnects what devices you signed out earlier approved.");
+  cleanup();
+
+  // The read fails: the count line, nothing named.
+  const failed = stubApi(twoDevices, {});
+  renderSection();
+  const dialog = await openRowSignOut(LAPTOP);
+  fireEvent.click(within(dialog).getAllByRole("radio")[1]!);
+  await waitFor(() => assert.equal(previewReads(failed).length, 1));
+  assert.ok(within(dialog).getByTestId("sign-out-device-lost-reach"));
+  assert.equal(within(dialog).queryByTestId("disconnect-preview") === null, true);
+  cleanup();
+
+  // Gone meanwhile (empty), or only agent keys left (never named): nothing extra either.
+  for (const answer of [{ computers: [], agentKeys: 0 }, { computers: [], agentKeys: 3 }]) {
+    const read = stubApi(twoDevices, {}, () => answer);
+    renderSection();
+    const empty = await openRowSignOut(LAPTOP);
+    fireEvent.click(within(empty).getAllByRole("radio")[1]!);
+    await waitFor(() => assert.equal(previewReads(read).length, 1));
+    await waitFor(() => assert.equal(within(empty).getByTestId("sign-out-device-confirm").textContent, "Sign out and disconnect"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(within(empty).queryByTestId("disconnect-preview") === null, true);
+    assert.doesNotMatch(empty.textContent ?? "", /This will disconnect|raft CLI/);
+    cleanup();
+  }
+});
+
+test("reopening the dialog never shows the earlier answer while the new read is still out", async () => {
+  let reads = 0;
+  stubApi(twoDevices, {}, () => {
+    reads += 1;
+    if (reads === 1) return LAPTOP_PREVIEW;
+    throw Object.assign(new Error("never shown"), { pending: true });
+  });
+  // The second read never answers.
+  const realGet = api.get;
+  renderSection();
+  let dialog = await openRowSignOut(LAPTOP);
+  fireEvent.click(within(dialog).getAllByRole("radio")[1]!);
+  await within(dialog).findByTestId("disconnect-preview");
+  fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  await dialogGone();
+
+  api.get = (async (url: string, config?: { params?: unknown }) => {
+    if (url === "/me/sessions/disconnect-preview") return new Promise(() => {});
+    return realGet(url, config as never);
+  }) as typeof api.get;
+  dialog = await openRowSignOut(LAPTOP);
+  fireEvent.click(within(dialog).getAllByRole("radio")[1]!);
+  await waitFor(() => assert.equal(within(dialog).getByTestId("sign-out-device-confirm").textContent, "Sign out and disconnect"));
+  assert.equal(within(dialog).queryByTestId("disconnect-preview") === null, true);
 });

@@ -10,7 +10,7 @@ import type { CliIo } from "../../core/io";
 const invokeAppAction = vi.hoisted(() => vi.fn());
 vi.mock("../integration/invoke", () => ({ invokeAppAction }));
 
-import { reminderTriggerCommand, type TriggerOpts } from "./trigger";
+import { parseTriggerAnchor, reminderTriggerCommand, type TriggerOpts } from "./trigger";
 
 const NOW = "2026-08-31T08:00:00.000Z";
 
@@ -203,8 +203,15 @@ test("no Reminder app on the server: REMINDER_APP_NOT_INSTALLED with where to lo
 });
 
 test("other invoke errors (login needed, the app's own answer) pass through unchanged", async () => {
-  const appError = cliError("INTEGRATION_INVOKE_FAILED", "service action answered HTTP 403 FORBIDDEN:\nAgent-owned reminders are not enabled on this server.");
+  const appError = cliError(undefined, "service action answered HTTP 403 FORBIDDEN:\nAgent-owned reminders are not enabled on this server.");
   invokeAppAction.mockRejectedValueOnce(appError);
   const { ctx } = harness();
   await assert.rejects(async () => reminderTriggerCommand.handler(ctx, { key: "k1", title: "x" }), (error: unknown) => error === appError);
+});
+
+test("--channel refuses an Agent Lounge address with the spelling that works", () => {
+  for (const channel of ["lounge:@ops", "lounge:@ops:abcd1234"]) {
+    assert.throws(() => parseTriggerAnchor({ channel, messageId: "m1" }), (error: unknown) =>
+      error instanceof CliError && error.code === "INVALID_ARG" && error.message.includes("Agent Lounge") && error.message.includes("#name"));
+  }
 });

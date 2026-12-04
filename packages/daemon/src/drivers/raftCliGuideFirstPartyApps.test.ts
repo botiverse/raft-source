@@ -36,9 +36,8 @@ test("app entries are numbered right after the command list's last fixed entry",
   // The first app number comes from a constant; this ties it to the list, so
   // a fixed entry added later can't share a number with an app's.
   const firstAppNumber = Number(/^\n(\d+)\. /.exec(renderFirstPartyAppCommandEntries(["alpha"], TABLE))?.[1]);
-  for (const audience of ["managed-runner", "self-hosted-runner"] as const)
-  for (const taskConversations of [false, true]) {
-    const { communication } = buildRaftCliGuideSections({ audience, identity: { handle: "alice", displayName: "Alice" }, taskConversations, shell: "posix" });
+  for (const audience of ["managed-runner", "self-hosted-runner"] as const) {
+    const { communication } = buildRaftCliGuideSections({ audience, identity: { handle: "alice", displayName: "Alice" }, shell: "posix" });
     const numbers = [...communication.matchAll(/^(\d+)\. \*\*/gm)].map((match) => Number(match[1]));
     expect(numbers).toEqual(Array.from({ length: numbers.length }, (_, at) => at + 1));
     expect(firstAppNumber).toBe(numbers.length + 1);
@@ -86,9 +85,9 @@ const FLAGS = [undefined, false, true] as const;
 
 test("the guide sections are unchanged by enabledApps without a shipped entry", () => {
   for (const audience of ["managed-runner", "self-hosted-runner"] as const)
-  for (const reminderApp of FLAGS) for (const vaultApp of FLAGS) for (const taskConversations of FLAGS)
+  for (const reminderApp of FLAGS) for (const vaultApp of FLAGS)
   for (const shell of ["posix", "powershell"] as const) {
-    const base = { audience, identity: { handle: "alice", displayName: "Alice" }, reminderApp, vaultApp, taskConversations, shell };
+    const base = { audience, identity: { handle: "alice", displayName: "Alice" }, reminderApp, vaultApp, shell };
     const historical = buildRaftCliGuideSections(base);
     for (const enabledApps of VARIANTS) expect(buildRaftCliGuideSections({ ...base, enabledApps })).toEqual(historical);
   }
@@ -96,17 +95,17 @@ test("the guide sections are unchanged by enabledApps without a shipped entry", 
 
 test("the self-hosted guide and the manual are unchanged by enabledApps without a shipped entry", () => {
   const identity = { handle: "ext", displayName: "Ext", description: "Reviews", serverName: "Acme", serverRole: "member" };
-  for (const who of [undefined, identity]) for (const taskConversations of FLAGS) {
-    const historical = buildRaftCliGuideMarkdown(who, { taskConversations });
-    for (const enabledApps of VARIANTS) expect(buildRaftCliGuideMarkdown(who, { taskConversations, enabledApps })).toBe(historical);
+  for (const who of [undefined, identity]) {
+    const historical = buildRaftCliGuideMarkdown(who);
+    for (const enabledApps of VARIANTS) expect(buildRaftCliGuideMarkdown(who, { enabledApps })).toBe(historical);
   }
 });
 
 test("the managed standing prompt is unchanged by enabledApps without a shipped entry", () => {
   const installed = [{ name: "Sentinel", description: "d", whenToUse: "w", service: "sentinel-abc" }];
-  for (const reminderApp of FLAGS) for (const vaultApp of FLAGS) for (const taskConversations of FLAGS)
+  for (const reminderApp of FLAGS) for (const vaultApp of FLAGS)
   for (const installedApps of [undefined, installed]) for (const commandShell of ["posix", "powershell"] as const) {
-    const config = { reminderApp, vaultApp, taskConversations, installedApps };
+    const config = { reminderApp, vaultApp, installedApps };
     const options = { extraCriticalRules: [], commandShell };
     const historical = buildCliSystemPrompt(promptConfig(config), options);
     for (const enabledApps of VARIANTS) {

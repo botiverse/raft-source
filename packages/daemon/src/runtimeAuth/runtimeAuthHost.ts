@@ -1,6 +1,6 @@
 import { homedir } from "node:os";
 
-import type { AuthStatus, InstallationSnapshot, LoginAccount, LoginUnsupportedReason, ProviderAuthFacade, ProviderLoginEvent, ProviderLoginInteraction, Runtime, UpdateCheck } from "@botiverse/oar";
+import type { AuthStatus, InstallationSnapshot, LastAccount, LoginAccount, LoginUnsupportedReason, ProviderAuthFacade, ProviderLoginEvent, ProviderLoginInteraction, Runtime, UpdateCheck } from "@botiverse/oar";
 import type { QwenProvider, QwenProviderAuth } from "@botiverse/oar/runtimes/qwen";
 import {
   RUNTIME_AUTH_PROVIDER_LIST_LIMIT,
@@ -14,6 +14,7 @@ import {
   maskRuntimeAccountEmail,
   runtimeAuthRuntimeFor,
   runtimeAuthAccountSchema,
+  runtimeAuthLastAccountSchema,
   runtimeAuthLoginEventSchema,
   runtimeAuthLoginResultSchema,
   runtimeAuthLogoutResultSchema,
@@ -25,6 +26,7 @@ import {
   runtimeAuthStatusOnly,
   runtimeAuthSupports,
   type RuntimeAuthAccount,
+  type RuntimeAuthLastAccount,
   type RuntimeAuthLoginEvent,
   type RuntimeAuthLoginId,
   type RuntimeAuthLoginRegion,
@@ -83,9 +85,11 @@ import { PI_OAUTH_FLOWS, piKeyEntry, piLoginFailureReason, piOAuthFlow, piSigned
  * Grok Build (OAR 0.99): status is `grok models` (signed in names its method,
  * e.g. "grok.com"), login `grok login --device-auth`, whose device code and
  * accounts.x.ai link are relayed as `device_code`: the person confirms the
- * code there and pastes nothing back. On Windows OAR cannot keep grok from
- * opening a browser on the Computer and answers `browser_suppression_unavailable`,
- * shown as unsupported. Its logout is `grok logout`, then `grok models`
+ * code there and pastes nothing back. On Windows OAR cannot suppress local
+ * browser opening for Antigravity or Grok and answers
+ * `browser_suppression_unavailable` to `openBrowser: false`; `runLogin` retries
+ * once with `openBrowser: true` so the web flow still completes there. Its
+ * logout is `grok logout`, then `grok models`
  * decides; `failed {still_logged_in}` means another xAI sign-in (such as an
  * API key in the environment; that Grok Build reads XAI_API_KEY is assumed, not
  * verified) is still active. Both hosts' Grok agents run the same
@@ -159,14 +163,22 @@ export function runtimeAuthRunsOn(runtimeId: RuntimeAuthRuntime, platform: NodeJ
  * so its agents are started without one (drivers/antigravity.ts
  * ANTIGRAVITY_ENV_OVERRIDES), and so are its status, login and logout here,
  * or the person would sign in (or out of) a store the agents never read.
+ * Antigravity also sets `AGY_CLI_DISABLE_AUTO_UPDATE=true` so read-only probes
+ * never spawn `agy.exe --bg-updater` (which flashes a visible console window on
+ * Windows, upstream #942/#1866, #proj-runtime:#120).
  */
-export const RUNTIME_AUTH_OAR_ENV: Readonly<Partial<Record<RuntimeAuthRuntime, Readonly<Record<string, null>>>>> = {
-  antigravity: { SSH_CLIENT: null, SSH_CONNECTION: null, SSH_TTY: null },
+export const RUNTIME_AUTH_OAR_ENV: Readonly<Partial<Record<RuntimeAuthRuntime, Readonly<Record<string, string | null>>>>> = {
+  antigravity: { SSH_CLIENT: null, SSH_CONNECTION: null, SSH_TTY: null, AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
 };
 
-function oarEnvOption(runtimeId: RuntimeAuthRuntime): { env?: Record<string, null> } {
+function oarEnvOption(runtimeId: RuntimeAuthRuntime): { env?: Record<string, string | null> } {
   const env = RUNTIME_AUTH_OAR_ENV[runtimeId];
   return env ? { env: { ...env } } : {};
+}
+
+function probeOarInstallation(runtime: Runtime, runtimeId: RuntimeAuthRuntime): Promise<InstallationSnapshot> {
+  const envOption = oarEnvOption(runtimeId);
+  return envOption.env ? runtime.installation!(envOption) : runtime.installation!();
 }
 
 /**
@@ -242,6 +254,12 @@ export interface RuntimeAuthHostDeps {
    * upgradable runtime (runtimeUpdateCheck.ts). False when absent.
    */
   serverReadsUpdates?(): boolean;
+  /**
+   * Whether the connected server reads `lastAccount` on a `logged_out` status
+   * entry (`SERVER_CAPABILITY_RUNTIME_AUTH_LAST_ACCOUNT_V1`). An older server's
+   * strict `logged_out` schema refuses a report with it. False when absent.
+   */
+  serverReadsLastAccount?(): boolean;
   /**
    * Called once after a login, logout or provider connect that succeeded
    * (never after a failed, cancelled, busy or timed-out one), after its result
@@ -420,7 +438,7 @@ export class RuntimeAuthHost {
       try {
         const runtime = await this.deps.loadRuntime(runtimeId);
         if (!runtimeInstallable(runtimeId, runtime) || !runtime.installation) return null;
-        return (await runtime.installation()).kind === "not_found" ? runtimeId : null;
+        return (await probeOarInstallation(runtime, runtimeId)).kind === "not_found" ? runtimeId : null;
       } catch {
         return null;
       }
@@ -507,6 +525,17 @@ export class RuntimeAuthHost {
     await this.reportStatus(trigger);
     const last = this.lastReport;
     return last && last.run > since ? last.report.runtimes[runtime] ?? null : null;
+  }
+
+  /**
+   * #proj-raft-computer:#135: one runtime's sign-in status, freshly queried
+   * and not reported (the migration preflight, runtimePreflight.ts). The same
+   * read-only query a report makes; a runtime this Computer cannot run reads
+   * `unavailable` without running anything.
+   */
+  async readStatus(runtimeId: RuntimeAuthRuntime): Promise<RuntimeAuthStatus> {
+    if (!this.runsHere(runtimeId)) return { kind: "unavailable", reason: "unsupported_installation" };
+    return this.statusOf(runtimeId);
   }
 
   /**
@@ -673,12 +702,15 @@ export class RuntimeAuthHost {
         return installation.kind === "available" ? { kind: "unknown" } : { kind: "unavailable", reason: unusableInstallationReason(installation) };
       }
       if (!runtime.installation || !runtime.authStatus) return { kind: "unavailable", reason: "unsupported_installation" };
-      const installation = await runtime.installation();
+      const installation = await probeOarInstallation(runtime, runtimeId);
       this.installations.set(runtimeId, installation);
       if (installation.kind !== "available") return { kind: "unavailable", reason: unusableInstallationReason(installation) };
       const status = await runtime.authStatus(installation, { timeoutMs: RUNTIME_AUTH_STATUS_TIMEOUT_MS, ...oarEnvOption(runtimeId) });
       if (runtimeAuthSupports(runtimeId, "connect_provider")) return providerKeyStatus(status);
-      if (status.kind === "logged_out") return { kind: "logged_out" };
+      if (status.kind === "logged_out") {
+        const lastAccount = this.deps.serverReadsLastAccount?.() ? webLastAccount(status.lastAccount) : undefined;
+        return checkedStatus({ kind: "logged_out", ...(lastAccount ? { lastAccount } : {}) });
+      }
       if (status.kind === "unknown") return { kind: "unknown" };
       const account = webAccount(status.account);
       this.signInKinds.set(runtimeId, signInKinds(status.account));
@@ -694,17 +726,21 @@ export class RuntimeAuthHost {
     if (login.runtime === "pi") return this.runPiLogin(loginId, login);
     if (login.runtime === "opencode") return this.runOpencodeLogin(loginId, login);
     const runtime = await this.deps.loadRuntime(login.runtime);
-    if (!runtime.installation || !runtime.login) return { kind: "unsupported", reason: "unsupported_installation" };
-    const installation = await runtime.installation();
+    const runtimeLogin = runtime.login;
+    if (!runtime.installation || !runtimeLogin) return { kind: "unsupported", reason: "unsupported_installation" };
+    const installation = await probeOarInstallation(runtime, login.runtime);
     if (installation.kind !== "available") return { kind: "unsupported", reason: unusableInstallationReason(installation) };
-    // The person signs in from the web, on their own device: no browser opens
-    // on the Computer itself (OAR 0.69 openBrowser; Grok: a `BROWSER` that does
-    // nothing, refused on Windows as browser_suppression_unavailable). Only Kimi's login takes
-    // a region, and it does not run here (runKimiLogin).
-    const options = { openBrowser: false, ...oarEnvOption(login.runtime) };
-    const result = await runtime.login(installation, {
+    // Prefer suppressing a local browser window so a remote sign-in stays on
+    // the person's own device (OAR 0.69 openBrowser). On Windows, CLIs whose
+    // launcher cannot be replaced (Antigravity's rundll32, Grok) refuse
+    // `openBrowser: false` with `browser_suppression_unavailable` while still
+    // relaying the OAuth URL / device code to the web when `openBrowser: true`
+    // is allowed; retry once with `openBrowser: true` if nothing was emitted.
+    let emitted = false;
+    const invokeLogin = (openBrowser: boolean) => runtimeLogin(installation, {
       signal: login.controller.signal,
       onEvent: (event: ProviderLoginEvent) => {
+        emitted = true;
         // A link or code the web cannot show would leave the person waiting
         // for nothing: throwing ends the login as interaction_failed (OAR's contract).
         if (!this.relayEvent(loginId, webEvent(event)) && event.kind !== "info") {
@@ -712,6 +748,7 @@ export class RuntimeAuthHost {
         }
       },
       prompt: (prompt) => {
+        emitted = true;
         if (prompt.kind !== "manual_code") {
           // Only a pasted sign-in code is relayed (Claude's; Antigravity's, or
           // the address its sign-in page landed on); no other prompt reaches the web.
@@ -719,7 +756,16 @@ export class RuntimeAuthHost {
         }
         return this.askForCode(loginId, login, prompt.signal);
       },
-    }, options);
+    }, { openBrowser, ...oarEnvOption(login.runtime) });
+    let result = await invokeLogin(false);
+    if (
+      result.kind === "unsupported"
+      && result.reason === "browser_suppression_unavailable"
+      && !emitted
+    ) {
+      if (login.controller.signal.aborted) return { kind: "cancelled" };
+      result = await invokeLogin(true);
+    }
     switch (result.kind) {
       case "logged_in": {
         const account = webAccount(result.account);
@@ -981,7 +1027,7 @@ export class RuntimeAuthHost {
     if (runtimeId === "kimi") return kimiSdkAuthLogout(await this.deps.loadKimiAuth());
     const runtime = await this.deps.loadRuntime(runtimeId);
     if (!runtime.installation || !runtime.logout) return { kind: "unsupported", reason: "unsupported_installation" };
-    const installation = await runtime.installation();
+    const installation = await probeOarInstallation(runtime, runtimeId);
     if (installation.kind !== "available") return { kind: "unsupported", reason: unusableInstallationReason(installation) };
     const result = await runtime.logout(installation, { timeoutMs: RUNTIME_AUTH_LOGOUT_TIMEOUT_MS, ...oarEnvOption(runtimeId) });
     const mapped: RuntimeAuthLogoutResult = result.kind === "logged_out"
@@ -1237,6 +1283,23 @@ function webAccount(account: LoginAccount | undefined): RuntimeAuthAccount | und
     if (runtimeAuthAccountSchema.safeParse(single).success) Object.assign(kept, single);
   }
   return Object.keys(kept).length > 0 ? kept : undefined;
+}
+
+/**
+ * Remembered identity on a `logged_out` status (OAR's `lastAccount`): masks
+ * the email on the Computer, and falls back to `displayName` only when no
+ * masked email is available. Never includes raw email.
+ */
+function webLastAccount(account: LastAccount | undefined): RuntimeAuthLastAccount | undefined {
+  if (!account) return undefined;
+  const maskedLabel = maskRuntimeAccountEmail(account.email);
+  const displayName = maskedLabel ? undefined : account.displayName?.trim().slice(0, 80);
+  const candidate = {
+    ...(maskedLabel ? { maskedLabel } : {}),
+    ...(displayName ? { displayName } : {}),
+  };
+  const parsed = runtimeAuthLastAccountSchema.safeParse(candidate);
+  return parsed.success ? parsed.data : undefined;
 }
 
 /**

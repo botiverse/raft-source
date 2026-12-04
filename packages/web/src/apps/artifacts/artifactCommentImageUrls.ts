@@ -87,7 +87,7 @@ function read(key: string, artifactId: ArtifactId, fileId: ObjectFileId): Promis
   if (known) return known;
   const answer = turn(() => artifactSource().readCommentImage(artifactId, fileId)).then(
     (bytes): Kept | null => (canMakeUrls() ? { status: "ok", url: URL.createObjectURL(bytes) } : null),
-    // Core's object file route answers one 404 for every reason: gone, for this reader.
+    // refusal-ok: Core's object file route answers one 404 for every reason: gone, for this reader.
     (error: unknown): Kept | null => ((error as Partial<ArtifactApiError> | null)?.status === 404 ? { status: "missing" } : null),
   ).then((value) => {
     if (value) keep(key, value);

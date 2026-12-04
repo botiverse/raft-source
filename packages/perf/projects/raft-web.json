@@ -1,0 +1,102 @@
+{
+  "project": "raft-web",
+  "envs": {
+    "staging": {
+      "origin": "https://raft-app-staging.botiverse.dev",
+      "auth": {
+        "kind": "raft-login",
+        "emailEnv": "RAFT_PERF_EMAIL",
+        "passwordEnv": "RAFT_PERF_PASSWORD",
+        "storageStateEnv": "RAFT_STAGING_STORAGE_STATE"
+      }
+    },
+    "production": {
+      "origin": "https://app.raft.build",
+      "auth": {
+        "kind": "raft-login",
+        "emailEnv": "RAFT_PERF_EMAIL",
+        "passwordEnv": "RAFT_PERF_PASSWORD",
+        "storageStateEnv": "RAFT_PROD_STORAGE_STATE"
+      }
+    }
+  },
+  "pages": [
+    {
+      "name": "tasks",
+      "paths": {
+        "staging": "/s/qa-perf-bench/tasks",
+        "production": "/s/raft/tasks"
+      },
+      "shell": { "selector": "[data-testid=\"tasks-page-toolbar\"]" },
+      "ready": {
+        "selector": "[data-testid=\"tasks-page-list-assigned\"], [data-testid=\"tasks-page-list-assigned-empty\"], [data-testid=\"tasks-page-list-all\"], [data-testid=\"tasks-page-list-all-empty\"], [data-testid=\"tasks-page-empty\"]"
+      }
+    },
+    {
+      "name": "tasks-all",
+      "paths": {
+        "staging": "/s/qa-perf-bench/tasks?tab=all",
+        "production": "/s/raft/tasks?tab=all"
+      },
+      "shell": { "selector": "[data-testid=\"tasks-page-toolbar\"]" },
+      "ready": {
+        "selector": "[data-testid=\"tasks-page-list-all\"], [data-testid=\"tasks-page-list-all-empty\"], [data-testid=\"tasks-page-empty\"]"
+      }
+    },
+    {
+      "name": "activity",
+      "paths": {
+        "staging": "/s/qa-perf-bench/activity",
+        "production": "/s/raft/activity"
+      },
+      "shell": { "selector": "[data-testid=\"inbox-toolbar\"]" },
+      "ready": {
+        "selector": "[data-testid=\"inbox-day-group\"], [data-testid=\"inbox-scroll\"]:not([aria-busy=\"true\"]) [data-slot=\"empty-state\"], [data-testid=\"inbox-load-failed\"]"
+      }
+    },
+    {
+      "name": "artifacts",
+      "paths": {
+        "staging": "/s/qa-perf-bench/artifacts",
+        "production": "/s/raft/artifacts"
+      },
+      "shell": { "selector": "[data-testid=\"artifacts-dashboard-header\"]" },
+      "ready": {
+        "selector": "[data-testid=\"artifacts-dashboard-count\"], [data-testid=\"artifacts-all-rows\"], [data-testid=\"artifacts-dashboard-grid\"], [data-testid=\"artifacts-all-empty\"], [data-testid=\"artifacts-dashboard-off\"], [data-testid=\"artifacts-dashboard\"] [data-slot=\"empty-state\"]"
+      }
+    },
+    {
+      "name": "computers",
+      "paths": {
+        "staging": "/s/qa-perf-bench/computers",
+        "production": "/s/raft/computers"
+      },
+      "shell": { "selector": "[data-testid=\"computers-rack-overview\"]" },
+      "ready": {
+        "selector": "[data-testid=\"computers-rack\"]:not([aria-busy=\"true\"]), [data-testid=\"computers-rack-overview-scroll\"] [data-slot=\"empty-state\"], [data-testid=\"computers-rack-retry\"]"
+      }
+    },
+    {
+      "name": "members",
+      "paths": {
+        "staging": "/s/qa-perf-bench/members",
+        "production": "/s/raft/members"
+      },
+      "shell": { "selector": "[data-testid=\"members-toolbar\"]" },
+      "ready": {
+        "selector": "[data-testid=\"members-counts\"], [data-testid=\"members-tile-grid\"], [data-testid=\"members-empty\"], [data-testid=\"members-body\"] [data-slot=\"empty-state\"]"
+      }
+    },
+    {
+      "name": "saved",
+      "paths": {
+        "staging": "/s/qa-perf-bench/saved",
+        "production": "/s/raft/saved"
+      },
+      "shell": { "selector": "[data-testid=\"saved-list-scroller\"]", "hasText": false },
+      "ready": {
+        "selector": "[data-testid=\"saved-list-scroller\"]:not([aria-busy=\"true\"]) [data-saved-row], [data-testid=\"saved-list-scroller\"]:not([aria-busy=\"true\"]) [data-slot=\"empty-state\"], [data-testid=\"saved-list-scroller\"]:not([aria-busy=\"true\"]) [data-testid=\"saved-history-hidden\"]"
+      }
+    }
+  ]
+}

@@ -39,6 +39,8 @@ export async function finishChannelArchive(
   // Also on an idempotent retry, so a retry repairs a replica where an earlier
   // revocation failed after commit.
   if (updated.archivedAt) await revokeBoundGuestSockets(updated.id);
+  // Worker observability: in an archived channel no one waits on its agents any more (their Workers' waits end).
+  if (updated.archivedAt) orchestrator.endWorkerWaitsForChannelAgentsBestEffort?.(updated.id, "agent_left");
 
   if (updated.type === "joint") {
     await emitJointProjectionUpdates(io, updated.id);

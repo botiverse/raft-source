@@ -37,11 +37,11 @@ test("an agent gets commands with the real id and asks a person to make it publi
   assert.ok(agent.some((fix) => fix.includes("separate version") && fix.includes("raft artifact move <new id> --to server")), "the copy only needs to reach the server");
   assert.ok(agent.some((fix) => fix.includes("pin it where its readers already are")), "no channel: no announcement command");
   const other = descriptionLinkFixTexts("other_server", object, { writer: "agent", subject: "agent", channel: null });
-  assert.ok(other.some((fix) => fix.includes("only a person can do this; ask its author, your owner or a server admin")));
+  assert.ok(other.some((fix) => fix.includes(`only a person can do this; ask its author, your owner or a server admin to set "Who can open" to "Anyone with the link" in its Share menu on the web`)));
   const person = descriptionLinkFixTexts("conversation", object, { writer: "person", subject: "person" });
   assert.ok(person.every((fix) => !fix.includes("raft ")));
-  assert.ok(person.some((fix) => fix.includes(`"Anyone with the link" under "Who can see"`)));
-  assert.ok(person.some((fix) => fix.includes("change who can see it to everyone in the server")), "the server's option is labelled by its name: not quoted");
+  assert.ok(person.some((fix) => fix.includes(`"Anyone with the link" under "Who can open" in its Share menu`)));
+  assert.ok(person.some((fix) => fix.includes("in its Share menu, change who can open it to everyone in the server")), "the server's option is labelled by its name: not quoted");
 });
 
 test("an unavailable link is named by its link only; the warning text is one line per fix after its Warning line", () => {

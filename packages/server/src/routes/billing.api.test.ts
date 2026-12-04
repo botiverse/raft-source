@@ -1,3 +1,4 @@
+import { fetchWithRetiredJointEntry } from "./channels.api.fixtures";
 import { fixturePasswordHash, tokenForHuman } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
 import assert from "node:assert/strict";
@@ -207,6 +208,32 @@ test("billing summary is owner/admin readable and owner-only mutable", async ({ 
   }
 });
 
+test("every member can read the server's Pro pricing; it follows the config; others can't (task #proj-commercial:#35)", async ({ app }) => {
+  const earlyIds = process.env.PRO_PERSON_PRICING_SERVER_IDS;
+  try {
+    const owner = await seedVerifiedUser("pricing-owner@slock.test");
+    const member = await seedVerifiedUser("pricing-member@slock.test");
+    const stranger = await seedVerifiedUser("pricing-stranger@slock.test");
+    const server = await createServer("Pricing Read", `pricing-read-${randomUUID()}`, owner.id);
+    await addMember(server.id, member.id, "member");
+    const read = async (email: string) => {
+      const response = await fetch(`${app.baseUrl}/api/billing/pricing`, { headers: headers(await tokenForHuman(email), server.id) });
+      return { status: response.status, body: response.status === 200 ? await response.json() as { pricing: string } : null };
+    };
+
+    delete process.env.PRO_PERSON_PRICING_SERVER_IDS;
+    assert.deepEqual(await read(member.email), { status: 200, body: { pricing: "seat_v1" } });
+    process.env.PRO_PERSON_PRICING_SERVER_IDS = server.id;
+    assert.deepEqual(await read(member.email), { status: 200, body: { pricing: "person_v2" } });
+    assert.deepEqual(await read(owner.email), { status: 200, body: { pricing: "person_v2" } });
+    assert.equal((await read(stranger.email)).status, 403);
+  } finally {
+    if (earlyIds == null) delete process.env.PRO_PERSON_PRICING_SERVER_IDS;
+    else process.env.PRO_PERSON_PRICING_SERVER_IDS = earlyIds;
+    await app.close();
+  }
+});
+
 test("billing Pro seat quantity update is owner-only and does not grant capacity before webhook", async ({ app }) => {
 
   const billingEnv = snapshotBillingEnv();
@@ -333,6 +360,17 @@ test("billing Pro seat quantity update is owner-only and does not grant capacity
     });
     assert.equal(adminPreview.status, 403);
 
+    // Adding seats, but still fewer than the server uses (3): refused by its code, before Stripe.
+    const ownerBelowFloorPreview = await fetch(`${app.baseUrl}/api/billing/seat-pack-quantity/preview`, {
+      method: "POST",
+      headers: headers(ownerToken, server.id),
+      body: JSON.stringify({ packQuantity: 2 }),
+    });
+    assert.equal(ownerBelowFloorPreview.status, 400);
+    const ownerBelowFloorPreviewBody = await ownerBelowFloorPreview.json() as { error: string; code: string };
+    assert.equal(ownerBelowFloorPreviewBody.code, "seat_quantity_below_usage");
+    assert.equal(ownerBelowFloorPreviewBody.error, "This server uses 3 seats now, so choose at least 3.");
+
     const ownerPreview = await fetch(`${app.baseUrl}/api/billing/seat-pack-quantity/preview`, {
       method: "POST",
       headers: headers(ownerToken, server.id),
@@ -363,8 +401,9 @@ test("billing Pro seat quantity update is owner-only and does not grant capacity
       body: JSON.stringify({ packQuantity: 2 }),
     });
     assert.equal(ownerBelowFloorUpdate.status, 400);
-    const ownerBelowFloorBody = await ownerBelowFloorUpdate.json() as { error: string };
-    assert.match(ownerBelowFloorBody.error, /seatQuantity must be at least 3 to cover current server usage/);
+    const ownerBelowFloorBody = await ownerBelowFloorUpdate.json() as { error: string; code: string };
+    assert.equal(ownerBelowFloorBody.code, "seat_quantity_below_usage");
+    assert.equal(ownerBelowFloorBody.error, "This server uses 3 seats now, so choose at least 3.");
     assert.equal(updateCount, 0);
 
     const ownerUpdate = await fetch(`${app.baseUrl}/api/billing/seat-pack-quantity`, {
@@ -652,7 +691,7 @@ test("joint channel creation allows Free during full-featured trial and Pro afte
     console.log = () => {};
     let trialAllowed: Response;
     try {
-      trialAllowed = await fetch(`${app.baseUrl}/api/channels`, {
+      trialAllowed = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
         method: "POST",
         headers: headers(hostToken, hostServer.id),
         body: JSON.stringify({
@@ -672,7 +711,7 @@ test("joint channel creation allows Free during full-featured trial and Pro afte
     console.log = () => {};
     let allowed: Response;
     try {
-      allowed = await fetch(`${app.baseUrl}/api/channels`, {
+      allowed = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
         method: "POST",
         headers: headers(hostToken, hostServer.id),
         body: JSON.stringify({
@@ -735,8 +774,50 @@ test("first Checkout invalid code is a generic owner-only 400 without Stripe cre
     const denied = await fetch(`${app.baseUrl}/api/billing/checkout`, { method: "POST", headers: headers(await tokenForHuman(member.email), server.id), body });
     assert.equal(denied.status, 403);
     const response = await fetch(`${app.baseUrl}/api/billing/checkout`, { method: "POST", headers: headers(await tokenForHuman(owner.email), server.id), body });
-    assert.equal(response.status, 400); assert.deepEqual(await response.json(), { error: "Promotion code is unavailable", code: "promotion_code_unavailable" }); assert.equal(creates, 0);
+    assert.equal(response.status, 400); assert.deepEqual(await response.json(), { error: "Promotion code is unavailable", code: "promotion_code_unavailable", errorCode: "promotion_code_unavailable" }); assert.equal(creates, 0);
   } finally { __resetStripeForTests(); restoreBillingEnv(env); }
+});
+
+// One of Raft's own apps links to the upgrade (task #30, Tenny): the web goes
+// back to the app's address itself, after Stripe has returned to Raft. The
+// checkout's redirects stay Raft's own; an app's address is refused even
+// where that app frames the app (FRAMED_BY_ORIGINS), and rides only inside a
+// Raft address, as the web's `upgradeAppReturn`.
+test("an app's address is never a checkout redirect: Stripe returns to Raft, which carries it for the web", async ({ app }) => {
+  const env = snapshotBillingEnv(); configureBillingEnv();
+  const framedBy = process.env.FRAMED_BY_ORIGINS;
+  process.env.FRAMED_BY_ORIGINS = "https://deck.raft.build";
+  try {
+    const owner = await seedVerifiedUser(`app-return-${randomUUID()}@slock.test`);
+    const server = await createServer("App return", `app-return-${randomUUID()}`, owner.id);
+    const token = await tokenForHuman(owner.email);
+    const created: Stripe.Checkout.SessionCreateParams[] = [];
+    __setStripeForTests({ checkout: { sessions: { create: async (params: Stripe.Checkout.SessionCreateParams) => {
+      created.push(params);
+      return { id: `cs_test_app_return_${created.length}`, url: "https://checkout.stripe.test/session" };
+    } } } } as unknown as Stripe);
+    const deck = "https://deck.raft.build/servers/s1";
+    const raft = `http://127.0.0.1:4173/s/app-return?upgrade=general&upgradeSource=app%3Adeck&upgradeAppReturn=${encodeURIComponent(deck)}`;
+    const checkout = (successUrl: string, cancelUrl: string) => fetch(`${app.baseUrl}/api/billing/checkout`, {
+      method: "POST", headers: headers(token, server.id),
+      body: JSON.stringify({ targetPlan: "pro", entry: "paywall_panel", openedFrom: "app:deck", successUrl, cancelUrl }),
+    });
+    for (const [successUrl, cancelUrl] of [[deck, raft], [raft, deck], ["https://deck-aws-dev.raft.build/servers/s1", raft]]) {
+      const refused = await checkout(successUrl, cancelUrl);
+      assert.equal(refused.status, 400, successUrl);
+      assert.equal((await refused.json() as { code: string }).code, "invalid_redirect_url");
+    }
+    assert.equal(created.length, 0, "no Stripe session for an app's address");
+    const accepted = await checkout(raft, raft);
+    assert.equal(accepted.status, 200);
+    assert.equal(created[0]?.success_url, raft, "back to Raft, the app's address inside it");
+    assert.equal(created[0]?.metadata?.checkoutOpenedFrom, "app:deck", "the session counts the checkout as the app's");
+  } finally {
+    if (framedBy === undefined) delete process.env.FRAMED_BY_ORIGINS;
+    else process.env.FRAMED_BY_ORIGINS = framedBy;
+    __resetStripeForTests();
+    restoreBillingEnv(env);
+  }
 });
 
 test("ambiguous Stripe checkout returns an actionable error and never silently creates another", async ({ app }) => {
@@ -892,12 +973,14 @@ test("the payment method is the owner's to read: card brand and last four, else 
 
 // C+ step 2 (task #proj-commercial:#24): the owner's summary carries how often
 // agents reached behind the window in the last 7 days, on a plan with one.
-test("billing summary carries the agents' 7-day reaches behind the history window on Free, none on Pro", async ({ app }) => {
+test("billing summary carries the agents' 7-day reaches behind the history window and upload quota refusals on Free, none on internal plans", async ({ app }) => {
   const billingEnv = snapshotBillingEnv();
   configureBillingEnv();
   __setAgentHistoryBlockStoreForTests({
     add: async () => {},
-    sizes: async (keys) => keys.map((_, index) => (index === 0 ? 2 : index === 3 ? 1 : 0)),
+    sizes: async (keys) => keys.map((key, index) => key.startsWith("agent-upload-blocked:")
+      ? (index === 1 ? 4 : 0)
+      : (index === 0 ? 2 : index === 3 ? 1 : 0)),
   });
   try {
     const owner = await seedVerifiedUser("billing-history-blocks@slock.test");
@@ -906,17 +989,22 @@ test("billing summary carries the agents' 7-day reaches behind the history windo
     const summary = async () => {
       const res = await fetch(`${app.baseUrl}/api/billing/subscription`, { headers: headers(token, server.id) });
       assert.equal(res.status, 200);
-      return await res.json() as { plan: string; agentHistoryBlocks7d: number | null };
+      return await res.json() as { plan: string; agentHistoryBlocks7d: number | null; agentUploadQuotaBlocks7d: number | null };
     };
     const free = await summary();
     assert.equal(free.plan, "free");
     assert.equal(free.agentHistoryBlocks7d, 3);
+    assert.equal(free.agentUploadQuotaBlocks7d, 4);
 
     __setAgentHistoryBlockStoreForTests({ add: async () => {}, sizes: async () => { throw new Error("down"); } });
-    assert.equal((await summary()).agentHistoryBlocks7d, null, "unreadable: no number");
+    const down = await summary();
+    assert.equal(down.agentHistoryBlocks7d, null, "unreadable: no number");
+    assert.equal(down.agentUploadQuotaBlocks7d, null, "unreadable: no number");
 
     await getDb().update(serversTable).set({ plan: "partner" }).where(eq(serversTable.id, server.id));
-    assert.equal((await summary()).agentHistoryBlocks7d, null, "no history window: not counted");
+    const partner = await summary();
+    assert.equal(partner.agentHistoryBlocks7d, null, "no history window: not counted");
+    assert.equal(partner.agentUploadQuotaBlocks7d, null, "no monthly upload limit: not counted");
   } finally {
     __setAgentHistoryBlockStoreForTests(null);
     restoreBillingEnv(billingEnv);

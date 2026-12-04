@@ -175,7 +175,7 @@ test("failed readiness attaches a bounded sanitized lifecycle receipt and rethro
         receipt = JSON.parse(attachment.body.toString("utf8"));
       },
     } as never,
-    { consumer: "channel-task-board", channelId: "target-channel" },
+    { consumer: "unread-click-read", channelId: "target-channel" },
     async (startRenderObservation) => {
       page.emit("request", unrelatedRequest);
       page.emit("request", targetRequest);
@@ -188,9 +188,9 @@ test("failed readiness attaches a bounded sanitized lifecycle receipt and rethro
   ).catch(error => error);
 
   assert.equal(caught, original);
-  assert.equal(attachmentName, "message-scroller-readiness-channel-task-board.json");
+  assert.equal(attachmentName, "message-scroller-readiness-unread-click-read.json");
   assert.equal(page.listenerCount, 0);
-  assert.equal(receipt?.consumer, "channel-task-board");
+  assert.equal(receipt?.consumer, "unread-click-read");
   assert.equal((receipt?.requests as unknown[]).length, 8);
   assert.deepEqual((receipt?.requests as unknown[])[0], {
     id: 1,

@@ -67,6 +67,36 @@ export interface ComputerCliDoctorJson {
 }
 
 /**
+ * `raft-computer diagnostics export --json [--desktop-logs <dir>]…`: one JSON
+ * line on stdout after the zip is written (capability `diagnostics-export`).
+ * On failure nothing is printed on stdout; the human error goes to stderr and
+ * the exit code is non-zero.
+ */
+export interface ComputerCliDiagnosticsExportJson {
+  /** Absolute path of the zip just written (mode 0600). */
+  path: string;
+  zipBytes: number;
+  /** The window the logs were filtered to, ISO UTC. */
+  window: { from: string; to: string };
+  /** Files included besides manifest.json and status.json. */
+  files: number;
+  /** Files left out, per reason (symlink, outside_window, size_cap, …); the zip's manifest.json lists each. */
+  skipped: Record<string, number>;
+  /** Older bundles removed from the default directory (the newest 5 are kept). */
+  pruned: number;
+  cliVersion: string;
+}
+
+/**
+ * The repeatable flag that adds Raft Desktop's log directories to a
+ * diagnostics export. In each directory only COMPUTER_CLI_DESKTOP_LOG_NAMES
+ * are read (regular files, no links), with the same redaction and caps;
+ * Desktop passes its logs folder and, on macOS, the ShipIt cache folder.
+ */
+export const COMPUTER_CLI_DESKTOP_LOGS_FLAG = "--desktop-logs";
+export const COMPUTER_CLI_DESKTOP_LOG_NAMES = ["desktop.log", "desktop.1.log", "ShipIt_stderr.log", "ShipIt_stdout.log"] as const;
+
+/**
  * `raft-computer attach <slug> --server-id <id> --server-url <url>
  * --attach-token-stdin --json`: the single-use `dvat_*` token is read from
  * stdin (never argv, so it never shows in a process list).
@@ -97,6 +127,8 @@ export const COMPUTER_CLI_CAPABILITIES = [
   "doctor-json",
   /** `upgrade --yes`: unattended (Update Now). */
   "upgrade-yes",
+  /** `diagnostics export --json [--desktop-logs <dir>]…` (Export Diagnostics). */
+  "diagnostics-export",
 ] as const;
 
 export type ComputerCliCapability = (typeof COMPUTER_CLI_CAPABILITIES)[number];
@@ -114,6 +146,8 @@ export const COMPUTER_FEATURE_NEEDS = {
   stopWhenIdle: ["active-turns"],
   /** Computer's own unattended update; without it Desktop runs its bundled installer (nothing to tell the person). */
   unattendedUpgrade: ["upgrade-yes"],
+  /** Export Diagnostics with the Computer's logs; without it Desktop zips its own logs only. */
+  exportDiagnostics: ["diagnostics-export"],
 } as const satisfies Record<string, readonly ComputerCliCapability[]>;
 
 export type ComputerFeature = keyof typeof COMPUTER_FEATURE_NEEDS;

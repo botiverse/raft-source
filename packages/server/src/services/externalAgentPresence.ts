@@ -24,6 +24,7 @@ import type { Request } from "express";
 import type { Server as SocketServer } from "socket.io";
 import type { AgentSeenEvent } from "@botiverse/raft-shared";
 import { recordAgentCredentialUse } from "./agentCredentialService";
+import { claimFirstUseAndRevoke } from "./resetFirstUseRevoke";
 import { listJointActivityProjectionChannelIdsForAgent } from "./channelService";
 import { agentEventRoom } from "../socket/platformScope";
 
@@ -57,21 +58,37 @@ export function emitAgentSeen(
 
 /**
  * Record that the credential on this (already authenticated) agent-API
- * request was used. Fire-and-forget; never throws.
+ * request was used. Fire-and-forget; never throws. A Computer's key read
+ * with no `last_used_at` (`req.agentCredentialFirstUseUnclaimed`) is claimed
+ * instead, once per request object (a stream's heartbeats reuse it), and the
+ * replica that wins completes the reset revoke the first use may finish
+ * (claimFirstUseAndRevoke). Resolves once the
+ * write is done (callers do not wait for it).
  */
-export function recordAgentApiSeen(req: Request): void {
+export function recordAgentApiSeen(req: Request): Promise<void> {
   const credentialId = req.agentCredentialId;
   const agentId = req.actingAgentId;
   const serverId = req.serverId;
-  if (!credentialId || !agentId || !serverId) return;
+  if (!credentialId || !agentId || !serverId) return Promise.resolve();
   const isExternal = req.actingAgentIsExternal === true;
   const assistantOwnerUserId = req.actingAgentAssistantOwnerUserId ?? null;
   const io = isExternal ? (req.app?.get("io") as SeenEmitter | undefined) : undefined;
-  void recordAgentCredentialUse({
+  const use = {
     credentialId,
     ip: typeof req.ip === "string" ? req.ip : null,
     userAgent: typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : null,
-  }).then((writtenAt) => {
+  };
+  const firstUse = req.agentCredentialFirstUseUnclaimed === true;
+  req.agentCredentialFirstUseUnclaimed = false;
+  // Cleared while the claim runs (a stream's next heartbeat must not claim
+  // twice); set again unless the first use was decided.
+  const written = firstUse
+    ? claimFirstUseAndRevoke(use).then(({ usedAt, settled }) => {
+      if (!settled) req.agentCredentialFirstUseUnclaimed = true;
+      return usedAt;
+    })
+    : recordAgentCredentialUse(use);
+  return written.then((writtenAt) => {
     if (writtenAt && isExternal) emitAgentSeen(io, { agentId, serverId, assistantOwnerUserId, lastSeenAt: writtenAt });
   }, () => {});
 }

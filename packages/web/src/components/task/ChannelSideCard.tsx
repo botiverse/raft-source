@@ -20,6 +20,7 @@ import { HEAD_ACTION_WIDTH, shownOwnActions, useHeadWidth } from "../layout/head
 import { RowExpandAction } from "../layout/RowExpandAction";
 import { RowTabs } from "../layout/RowTabs";
 import { stackFolds, useRowExpand, useRowPlanStore, useRowTabs } from "../layout/rowPlanStore";
+import { useObjectWindow } from "../../features/objectWindows/objectWindowContext";
 
 const STANDALONE: Omit<SideCardState, "card"> = { mode: "beside", collapsible: false, collapsed: false, onCollapsedChange: () => {} };
 const NO_ACTIONS: readonly ColumnMenuItem[] = [];
@@ -104,21 +105,23 @@ export default function ChannelSideCard({
   const asideRef = useRef<HTMLElement | null>(null);
   useCoveringFocus(asideRef, covering && grid.shown !== false);
   const escapeSteps = useSidePanelEscape(asideRef, closeOnEscape, { onClose, returnFocus });
+  const isObjectWindow = useObjectWindow() !== null;
   const card = (grid as Partial<SideCardState>).card ?? null;
+  const rowCard = isObjectWindow ? null : card;
   // A region of its column expanded (#189 rule 5): that one fills the column, the others show their heads alone, and
   // neither folds by its chevron until the row is restored (its own fold kept for then).
-  const stackFold = useRowPlanStore((s) => (card ? stackFolds(s.plan, card) : null));
+  const stackFold = useRowPlanStore((s) => (rowCard ? stackFolds(s.plan, rowCard) : null));
   const foldable = grid.collapsible && stackFold === null;
   const collapsed = stackFold ?? (grid.collapsible && grid.collapsed);
   const collapseLabel = formatMessage({ id: collapsed ? "task.sideCard.expand" : "task.sideCard.collapse" }, { title });
-  const head = useStackEndHead(card, useSideSectionHead(card, grid.mode === "beside"));
+  const head = useStackEndHead(rowCard, useSideSectionHead(rowCard, !isObjectWindow && grid.mode === "beside"));
   // Its column holds the columns the row couldn't give 160 (#189 rule 4): their tabs in place of its title.
-  const rowTabs = useRowTabs(card ?? "");
+  const rowTabs = useRowTabs(rowCard ?? "");
   // The head always fits (rule 6): its own actions fold into ⋯ where they don't.
   const [measure, headWidth] = useHeadWidth();
-  const expand = useRowExpand(card ?? "");
+  const expand = useRowExpand(rowCard ?? "");
   // Its keyboard way to move (#189 rule 7): Move Left / Move Right in ⋯, where it can move.
-  const moves = useColumnMoveItems(grid.mode === "beside" ? card : null);
+  const moves = useColumnMoveItems(!isObjectWindow && grid.mode === "beside" ? rowCard : null);
   const own = collapsed ? NO_ACTIONS : ownActions;
   const shownCount = shownOwnActions({
     width: headWidth,
@@ -165,7 +168,7 @@ export default function ChannelSideCard({
         ) : null}
         {lead && !rowTabs ? lead : null}
         <PanelHeaderContent>
-          {rowTabs ? <RowTabs region={card!} /> : (
+          {rowTabs ? <RowTabs region={rowCard!} /> : (
             <>
               <PanelHeading>
                 <PanelTitle render={<h2>{title}</h2>} />
@@ -185,7 +188,7 @@ export default function ChannelSideCard({
           ))}
           <ColumnOverflowMenu items={menu} testId={`${testId}-overflow`} />
           {/* Its Expand (#189 rule 5), a window control against Close. */}
-          {covering || !card || !expandable ? null : <RowExpandAction region={card} testId={`${testId}-expand`} />}
+          {covering || !rowCard || !expandable ? null : <RowExpandAction region={rowCard} testId={`${testId}-expand`} />}
           {covering ? null : (
             <Tooltip content={closeLabel}>
               <PanelAction aria-label={closeLabel} onClick={onClose} data-testid={`${testId}-close`}>

@@ -41,19 +41,22 @@
 // for the object in this server and can see the object now (404 NOT_FOUND,
 // the same for both); Done and read also that `throughSeq` is not past the
 // row's newest event (409 DONE_FRONTIER_BEYOND_LATEST). After the write the
-// reader's clients get `activity:changed`.
+// reader's clients get `activity:changed`, and for Done and undo also
+// `activity_done:updated` naming the row (shared ActivityDoneUpdatedEvent).
 import { Router, type Response, type Router as RouterType } from "express";
 import {
+  ACTIVITY_CLIENT_REQUEST_ID_HEADER,
   OBJECT_SUMMARIES_MAX_ID_CHARS,
   OBJECT_SUMMARIES_MAX_REFS,
   type ObjectActivityErrorCode,
   type ObjectWebErrorCode,
+  parseActivityClientRequestId,
   type ServerId,
 } from "@botiverse/raft-shared";
 import { firstPartyApps, registeredObjectKind } from "../apps/firstPartyApps";
 import { setRequestTraceErrorCode } from "../middleware/requestObservability";
 import { appEnabled } from "../platform/flags";
-import { announceActivityChanged } from "../services/activityRealtime";
+import { announceActivityChanged, announceActivityDone } from "../services/activityRealtime";
 import {
   activityObjectKinds,
   markObjectActivityDone,
@@ -200,7 +203,7 @@ export function parseActivityInput(body: unknown, opts: { throughSeq: boolean })
   return { kind: registered, objectId, throughSeq: seq };
 }
 
-function activityRoute(name: string, opts: { throughSeq: boolean }, write: (reader: { userId: string; serverId: ServerId; sessionFamilyId: string | null }, input: ActivityInput) => Promise<ObjectActivityWriteOutcome>) {
+function activityRoute(name: "done" | "undone" | "read", opts: { throughSeq: boolean }, write: (reader: { userId: string; serverId: ServerId; sessionFamilyId: string | null }, input: ActivityInput) => Promise<ObjectActivityWriteOutcome>) {
   objectsRouter.post(`/activity/${name}`, async (req, res) => {
     res.setHeader("Cache-Control", "private, no-store");
     try {
@@ -212,7 +215,19 @@ function activityRoute(name: string, opts: { throughSeq: boolean }, write: (read
       const outcome = await write(reader, input);
       if (outcome === "not_found") throw new Refusal(404, "NOT_FOUND", "no Activity row for this object");
       if (outcome === "beyond_latest") throw new Refusal(409, "DONE_FRONTIER_BEYOND_LATEST", "throughSeq is past the row's newest event; refresh and retry");
-      announceActivityChanged(reader.serverId, [reader.userId]);
+      // #triage:#645: the write's own request id, so the tab that sent it can skip this echo.
+      announceActivityChanged(reader.serverId, [reader.userId], { cause: name, object: { objectKind: input.kind.objectKind.kind, objectId: input.objectId }, requestId: parseActivityClientRequestId(req.get(ACTIVITY_CLIENT_REQUEST_ID_HEADER)) });
+      // #triage:#632: the row by name, so other devices drop or re-read it alone.
+      if (name === "done" || name === "undone") {
+        announceActivityDone(reader.userId, {
+          serverId: reader.serverId,
+          rowKind: "object",
+          rowId: input.objectId,
+          objectKind: input.kind.objectKind.kind,
+          done: name === "done",
+          position: name === "done" && input.throughSeq !== undefined ? String(input.throughSeq) : null,
+        });
+      }
       res.json({ ok: true });
     } catch (error) {
       if (error instanceof Refusal) {

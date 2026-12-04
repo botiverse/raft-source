@@ -403,3 +403,32 @@ test("a boot list loaded long ago is read again by the first connect", SERIAL, a
     probe.restore();
   }
 });
+
+test("first rooms:joined skips duplicate inbox reset when inbox was just loaded on boot, while reconnect still reloads", SERIAL, async () => {
+  const { bootListKey, noteFreshLoad } = await import("../src/store/serverStore");
+  const savedServer = useServerStore.getState().current;
+  const savedEpoch = useServerStore.getState().serverEpoch;
+  useServerStore.setState({ current: { id: "srv-inbox-fresh", slug: "if", name: "IF", role: "member", plan: "free" } } as never);
+  const epoch = useServerStore.getState().serverEpoch;
+  noteFreshLoad(bootListKey.inbox("srv-inbox-fresh", epoch));
+  const socket = new FakeSocket();
+  const { connect, roomsJoined } = bind(socket);
+  const probe = countLoaders();
+  vi.useFakeTimers();
+  try {
+    connect();
+    roomsJoined();
+    await Promise.resolve();
+    assert.equal(probe.calls.inbox, 0, "fresh boot inbox load is reused on first rooms:joined");
+
+    // Reconnect always reloads inbox.
+    connect();
+    roomsJoined();
+    await vi.advanceTimersByTimeAsync(25_000);
+    assert.equal(probe.calls.inbox, 1, "reconnect still re-reads inbox");
+  } finally {
+    vi.useRealTimers();
+    probe.restore();
+    useServerStore.setState({ current: savedServer, serverEpoch: savedEpoch } as never);
+  }
+});

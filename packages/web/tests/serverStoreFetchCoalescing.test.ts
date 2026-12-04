@@ -4,7 +4,7 @@
 
 import { strict as assert } from "node:assert";
 import api from "../src/api/client";
-import { useServerStore } from "../src/store/serverStore";
+import { BILLING_REUSE_MS, useServerStore } from "../src/store/serverStore";
 import type { Server } from "../src/store/serverStore";
 import { DEFAULT_SIDEBAR_ORDER } from "../src/store/events/serverEvents";
 
@@ -201,5 +201,53 @@ test("loadServers({ listOnly }) refreshes the list without the members / sidebar
   } finally {
     api.get = original;
     useServerStore.setState({ current: null, servers: [] });
+  }
+});
+
+test("ensureBilling reuses billing already read for this server; loadBilling still re-reads", async () => {
+  const original = api.get;
+  const originalNow = Date.now;
+  let billingCalls = 0;
+  api.get = (async (path: string) => {
+    if (path === "/billing/subscription") {
+      billingCalls += 1;
+      return { data: { plan: billingCalls === 1 ? "free" : "pro" } };
+    }
+    return { data: {} };
+  }) as typeof api.get;
+  const ensureServer = server({ id: "server-ensure-billing" });
+  try {
+    useServerStore.setState({ servers: [ensureServer], current: ensureServer, billing: null });
+    // Each channel open asks for billing once its first page settles.
+    await useServerStore.getState().ensureBilling();
+    await useServerStore.getState().ensureBilling();
+    await useServerStore.getState().ensureBilling();
+    assert.equal(billingCalls, 1, "opening channels must not re-read billing each time");
+
+    // A plan change (server:plan-updated, Stripe return) reads it again.
+    await useServerStore.getState().loadBilling();
+    assert.equal(billingCalls, 2);
+    assert.equal((useServerStore.getState().billing as { plan?: string } | null)?.plan, "pro");
+
+    // Cleared billing (server switch) is read again.
+    useServerStore.setState({ billing: null });
+    await useServerStore.getState().ensureBilling();
+    assert.equal(billingCalls, 3);
+
+    // A read older than the reuse window is refreshed on the next open.
+    const now = originalNow();
+    Date.now = () => now + BILLING_REUSE_MS + 1;
+    await useServerStore.getState().ensureBilling();
+    assert.equal(billingCalls, 4);
+
+    // A member cannot read billing (403, no viewBilling): opening a channel asks nothing.
+    const member = { ...ensureServer, role: "member" as const };
+    useServerStore.setState({ servers: [member], current: member, billing: null });
+    await useServerStore.getState().ensureBilling();
+    assert.equal(billingCalls, 4, "a member's channel open must not request billing");
+  } finally {
+    Date.now = originalNow;
+    api.get = original;
+    useServerStore.setState({ billing: null, current: null, servers: [] });
   }
 });

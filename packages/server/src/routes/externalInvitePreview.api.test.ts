@@ -95,7 +95,6 @@ test("an invite waiting for approval still previews; it says nothing about the p
 test("every invite that can't be accepted now answers the same 404, signed out", async ({ app }) => {
   const world = await seedWorld(app.baseUrl);
   const elsewhere = await seedWorld(app.baseUrl);
-  const flagOff = await seedWorld(app.baseUrl, { flag: false });
   const spare = () => createChannel(world.server.id, `ext-prev-spare-${randomBytes(4).toString("hex")}`, undefined, "private", { type: "user", id: world.owner.id });
   const email = (label: string) => `prev-${label}-${world.tag}@example.com`;
   const doomed = await spare();
@@ -111,7 +110,6 @@ test("every invite that can't be accepted now answers the same 404, signed out",
     ["deleted channel", (await seedInvite(world, { email: email("deleted"), channelId: doomed.id })).token],
     ["archived channel", (await seedInvite(world, { email: email("archived"), channelId: archived.id })).token],
     ["channel of another server", (await seedInvite(world, { email: email("other"), channelId: (await spare()).id, hostServerId: elsewhere.server.id })).token],
-    ["flag off on the host", (await seedInvite(flagOff, { email: email("flag") })).token],
     ["deleted host server", (await seedInvite(goneServer, { email: email("server") })).token],
   ];
   await deleteChannel(doomed.id);

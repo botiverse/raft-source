@@ -1,5 +1,5 @@
 import { useInboxStore } from "./inboxStore";
-import { readLastCounts } from "./lastCounts";
+import { flushLastCounts, readLastCounts } from "./lastCounts";
 import { useMessageStore } from "./messageStore";
 import { getCurrentPrincipalId } from "./principalRuntime";
 import {
@@ -35,6 +35,9 @@ export function seedLastCounts(): void {
   const serverId = useServerStore.getState().current?.id;
   // The store's user first: its subscribers run before the principal runtime is updated.
   const userId = useMessageStore.getState().currentUserId ?? getCurrentPrincipalId();
+  // A save still waiting out its throttle (a read made just before switching
+  // away, #578) is the newest copy: write it before reading.
+  flushLastCounts();
   const saved = readLastCounts(userId, serverId);
   if (!saved) return;
   const surfaces = useRwFreshnessStore.getState().surfaces;
@@ -132,12 +135,12 @@ function refetch(surface: RwSurface): Promise<void> {
     case "unread":
       return useMessageStore.getState().loadUnreadCounts();
     case "followed":
-      return useThreadStore.getState().loadFollowedThreads();
+      return useThreadStore.getState().loadFollowedThreads("rw_overload_retry");
     case "inbox": {
       const inbox = useInboxStore.getState();
       // Not loaded: Activity was never opened, and opening it loads it.
       if (!inbox.loaded || inbox.loading) return Promise.resolve();
-      return inbox.loadInbox({ reset: true, background: true });
+      return inbox.loadInbox({ reset: true, background: true, reason: "rw_overload_retry" });
     }
   }
 }

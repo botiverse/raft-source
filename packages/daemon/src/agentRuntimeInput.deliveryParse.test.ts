@@ -4,7 +4,7 @@
 // inbox notice, a message header or a system notice that the parser does not
 // follow fails in the PR that makes it.
 import assert from "node:assert/strict";
-import { isThirdPartyEventsTarget, parseRaftDelivery, THIRD_PARTY_EVENTS_LABEL, type RaftNoticeSegment } from "@botiverse/raft-shared";
+import { isThirdPartyEventsTarget, orderAgentInboxRows, parseRaftDelivery, THIRD_PARTY_EVENTS_LABEL, type RaftNoticeSegment } from "@botiverse/raft-shared";
 
 import { projectAgentInboxSnapshot } from "./agentInboxProjection";
 import {
@@ -13,6 +13,7 @@ import {
   formatSystemNoticeRuntimeInput,
 } from "./agentRuntimeInput";
 import { formatAgentMessageVisibleTarget } from "./agentVisibleDeliveryLedger";
+import { exampleMessage, exampleStdinDriver } from "./axExampleFixtures";
 
 type Kind = RaftNoticeSegment["kind"];
 function only<K extends Kind>(segments: readonly RaftNoticeSegment[], kind: K): Array<Extract<RaftNoticeSegment, { kind: K }>> {
@@ -34,8 +35,9 @@ for (const [index, example] of formatInboxUpdateRuntimeInput.axExamples.entries(
     const rows = projectAgentInboxSnapshot(messages, undefined, { appInboxItemTargets: options?.inboxItems === true });
     assert.deepEqual(
       inbox.targets.map((target) => [target.target, target.pending, target.mentioned]),
-      // The grouped third-party row is labelled, not addressed by its transport target.
-      rows.map((row) => [isThirdPartyEventsTarget(row.target) ? THIRD_PARTY_EVENTS_LABEL : row.target, row.pendingCount, row.flags.includes("mention")]),
+      // The grouped third-party row is labelled, not addressed by its transport target. Inbox
+      // items on: the rows a person is waiting on come first (shared orderAgentInboxRows).
+      (options?.inboxItems === true ? orderAgentInboxRows(rows) : rows).map((row) => [isThirdPartyEventsTarget(row.target) ? THIRD_PARTY_EVENTS_LABEL : row.target, row.pendingCount, row.flags.includes("mention")]),
     );
   });
 }
@@ -47,7 +49,7 @@ test("the inbox notice with the Server's rows parses back as an inbox notice: re
   const DM = "11111111-aaaa-4bbb-8ccc-000000000002";
   const base = formatInboxUpdateRuntimeInput.axExamples[0]!.args[0][0]!;
   const messages = [
-    { ...base, message_id: "aaaa0000-0000-4000-8000-000000000001", seq: 100, channel_id: GENERAL, channel_type: "channel" as const, channel_name: "general", mentioned: true },
+    { ...base, message_id: "aaaa0000-0000-4000-8000-000000000001", seq: 100, channel_id: GENERAL, channel_type: "channel" as const, channel_name: "general", mentioned: true, personal_mention: true },
     { ...base, message_id: "aaaa0000-0000-4000-8000-000000000002", seq: 101, channel_id: DM, channel_type: "dm" as const, channel_name: "richard", mentioned: false },
   ];
   const text = formatInboxUpdateRuntimeInput(messages, formatInboxUpdateRuntimeInput.axExamples[0]!.args[1], 2, {
@@ -67,7 +69,7 @@ test("the inbox notice with the Server's rows parses back as an inbox notice: re
       previousOlderMessages: null,
     },
   });
-  assert.ok(text.startsWith("[Raft inbox notice: new since your last notice, in 2 targets\n"), text);
+  assert.ok(text.startsWith("[Raft inbox notice: new since your last notice, in 2 targets; people are waiting on you in 2 conversations\n"), text);
   const delivery = parseRaftDelivery(text);
   assert.ok(delivery);
   assert.equal(only(delivery.segments, "generic").length, 0, "never a generic fallback");
@@ -77,9 +79,9 @@ test("the inbox notice with the Server's rows parses back as an inbox notice: re
   assert.equal(inbox.reason, "new");
   assert.equal(inbox.pendingTotal, null, "the new header has no total");
   assert.deepEqual(inbox.targets.map((target) => [target.target, target.pending, target.mentioned]), [
-    // The Computer's order (newest first), whatever order the Server answered in.
-    ["dm:@richard", null, false],
+    // A person waits in both (richard's DM, richard's mention), since the same time: by target.
     ["#general", 5, true],
+    ["dm:@richard", null, false],
   ]);
   assert.deepEqual(inbox.older, { messages: 12, targets: 3 });
 });
@@ -122,8 +124,9 @@ test("the inbox notice adds what the Computer holds to a Server row that is behi
   const [inbox] = only(parseRaftDelivery(text)!.segments, "inbox");
   assert.ok(inbox, text);
   assert.deepEqual(inbox.targets.map((target) => [target.target, target.pending]), [
-    ["#ops", null],
+    // richard's DM has a person waiting on the agent: first.
     ["dm:@richard", 1],
+    ["#ops", null],
     ["#general", 4],
   ]);
   assert.ok(!text.includes("an older message"), "a row that is behind shows the Computer's latest message, not the Server's older one");
@@ -153,3 +156,50 @@ for (const example of formatSystemNoticeRuntimeInput.axExamples) {
     assert.ok(parsed.body.includes(message.content));
   });
 }
+
+// An author that is not a Raft account (a Slack-bridged message): the delivery
+// names it `slack:"<display name>"` from `external_sender`, never `@<name>`,
+// in the message header, the thread context and the inbox notice; and the
+// parser reads that form back.
+test("an external author is delivered quoted, never as a handle, and parses back", () => {
+  const external_sender = { source: "slack" as const, display_name: "richard" };
+  const external = { ...exampleMessage, sender_id: "", sender_type: "third_party_app" as const, sender_name: "+slack:richard", external_sender, content: "hello: can you look?" };
+  const delivered = formatConcreteMessagesRuntimeInput([{
+    ...external,
+    channel_type: "thread",
+    channel_name: "aaaabbbb",
+    parent_channel_name: "general",
+    parent_channel_type: "channel",
+    thread_join_context: {
+      reason: "mentioned",
+      parent_target: "#general",
+      thread_target: "#general:aaaabbbb",
+      suggested_read_history_target: "#general:aaaabbbb",
+      parent_message: { message_id: "aaaabbbb-0000-0000-0000-000000000000", sender_name: "+slack:richard", external_sender, sender_type: "third_party_app", content: "the thread's first message", timestamp: exampleMessage.timestamp },
+      recent_messages: [],
+      history_truncated: false,
+    },
+  }], exampleStdinDriver);
+  assert.match(delivered, /^- \[msg=aaaabbbb [^\]]*type=third_party_app\] slack:"richard": the thread's first message$/m);
+  assert.match(delivered, /^\[target=#general:aaaabbbb [^\]]*type=third_party_app\] slack:"richard": hello: can you look\?/m);
+  assert.equal(/@richard\b/.test(delivered), false, delivered);
+  assert.equal(delivered.includes("@slack"), false, delivered);
+  const [parsed] = only(parseRaftDelivery(delivered)!.segments, "message");
+  assert.ok(parsed);
+  assert.equal(parsed.sender, null);
+  assert.deepEqual(parsed.externalSender, external_sender);
+  assert.equal(parsed.body, external.content);
+
+  const notice = formatInboxUpdateRuntimeInput([external], formatInboxUpdateRuntimeInput.axExamples[0]!.args[1], 1);
+  assert.equal(/@richard\b/.test(notice), false, notice);
+  assert.equal(notice.includes("@slack"), false, notice);
+  assert.ok(notice.includes('slack:"richard"'), notice);
+  const [inbox] = only(parseRaftDelivery(notice)!.segments, "inbox");
+  assert.ok(inbox);
+  assert.equal(inbox.targets[0]!.latestSender, null);
+  assert.deepEqual(inbox.targets[0]!.latestExternalSender, external_sender);
+
+  // A daemon that does not read `external_sender` prints `@` + sender_name, which is no handle.
+  const { external_sender: _unread, ...old } = external;
+  assert.match(formatConcreteMessagesRuntimeInput([old], exampleStdinDriver), /type=third_party_app\] @\+slack:richard: hello/);
+});

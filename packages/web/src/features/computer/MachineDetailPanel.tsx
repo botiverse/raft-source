@@ -1,5 +1,5 @@
 import { Input, Textarea, Card, ScrollArea, Button, CopyableCode, CopyableCodeAction, InlineCode, Separator, Spinner } from "@botiverse/raft-ui";
-import { useCallback, useId, useMemo, useState } from "react";
+import { useCallback, useId, useMemo, useRef, useState } from "react";
 import { useIntl } from "react-intl";
 import { useLocation } from "react-router-dom";
 import { Trash2, Pencil } from "lucide-react";
@@ -17,7 +17,7 @@ import { getServerUrl } from "../../utils/server";
 import { formatRelativeTime } from "../../utils/relativeTime";
 import { getComputerCommands } from "../../utils/computerSetupCommand";
 import { useComputerRestart, useComputerUpgradeCard } from "../../components/machine/useComputerUpgradeCard";
-import { canControlComputer, canManageMachine, isMachineController } from "../../utils/canManageMachine";
+import { canControlComputer, canManageMachine } from "../../utils/canManageMachine";
 import { canViewMachineRuntimeAccountUsage } from "../../utils/machineRuntimeUsageVisibility";
 import { ComputerActionConfirms } from "../../components/machine/ComputerActionConfirms";
 import Tooltip from "../../components/ui/Tooltip";
@@ -26,7 +26,8 @@ import { MachineProfileHead } from "../../components/machine/MachineProfileHead"
 import SectionEyebrow from "../../components/ui/SectionEyebrow";
 import ComputerVersionNotice from "../../components/machine/ComputerVersionNotice";
 import { CommandCopyRoot } from "../../components/machine/CommandCopyRoot";
-import { useRuntimeRescan } from "../../components/machine/useRuntimeRescan";
+import { runtimeDetectionAnswerKey, useRuntimeRescan } from "../../components/machine/useRuntimeRescan";
+import { useCanRescanRuntimes } from "../../hooks/useCanRescanRuntimes";
 import { ComputerDeviceIcon } from "../../components/machine/ComputerDeviceIcon";
 import { useLocalComputerHost } from "../../components/machine/localComputer/useLocalComputerHost";
 import { ThisDeviceSections } from "../../components/machine/localComputer/ThisDeviceSections";
@@ -36,15 +37,21 @@ import { thisDeviceSectionParam } from "../../components/machine/localComputer/t
 import { DETAIL_HELP_CLASS_NAME, DETAIL_PROBLEM_CLASS_NAME, DETAIL_STEP_LABEL_CLASS_NAME, COMMAND_LINE_CLASS_NAME } from "./machineDetailClassNames";
 import type { CommandCopyTarget } from "./machineDetailTypes";
 import { WorkspacesSection } from "./WorkspacesSection";
+import { PagePullToRefreshIndicator } from "../../components/ui/PagePullToRefreshIndicator";
+import { usePagePullToRefresh } from "../../hooks/usePagePullToRefresh";
 import { MachineAgentList } from "./MachineAgentList";
 import { DeleteComputerDialog } from "./DeleteComputerDialog";
 import ConfirmDialog from "../../components/ConfirmDialog";
 import { ComputerMigrationLogLink } from "./ComputerMigrationLogLink";
 import { MachineInfoSection } from "./MachineInfoSection";
+import { MachineResourcesSection } from "./MachineResourcesSection";
+import { MachineWorkerRuntimesSection } from "./MachineWorkerRuntimesSection";
 import { ComputerRecoveryCard } from "./ComputerRecoveryCard";
 import { ComputerServiceActionsCard } from "./ComputerServiceActionsCard";
 import { ComputerRecoveryGuideCard } from "./ComputerRecoveryGuideCard";
+import { ComputerRevokedNotice } from "./ComputerRevokedNotice";
 import { useMachineNameEditor, useMachineDescriptionEditor } from "./useMachineDetailEditors";
+import { noticeComputerVersion } from "../../utils/computerVersionTier";
 
 export function MachineDetailPanel({
   machine,
@@ -169,6 +176,11 @@ export function MachineDetailPanel({
     platform: windowsMachine ? "windows" : "mac-linux",
   });
   const machineComputerCommands = windowsMachine ? windowsComputerCommands : computerCommands;
+  // #603: every Computer of this machine was revoked (the server says when and
+  // why). Not "Offline" and not a legacy row to migrate: its own state, with
+  // the ways back (reattach with the setup command, which carries
+  // --machine <id> for a row with no live Computer, or move the agents).
+  const revocation = !machine.isComputer && !isThisDevice ? machine.revocation ?? null : null;
   const computerSetupCommand = machineComputerCommands?.setup ?? null;
   const computerInstall = machineComputerCommands?.install ?? null;
   const computerFreshInstall = computerFreshInstallCommands?.install ?? null;
@@ -191,11 +203,12 @@ export function MachineDetailPanel({
   const canViewRuntimeAccountUsage = canViewMachineRuntimeAccountUsage(machine, currentUserId, capabilities);
   // task #1268: explicit detection state from the server (never inferred from an empty list).
   const rescanRuntimes = useMachineStore((s) => s.rescanRuntimes);
-  const { state: rescanState, rescan: onRescanRuntimes } = useRuntimeRescan(machine.id, rescanRuntimes);
   const runtimeDetection = machine.runtimeDetection ?? null;
-  // Endpoint-equivalent eligibility (servers.ts rescan route: the machine's
-  // controller or the editMachines capability) — never the broader canManageMachines.
-  const canRescanRuntimes = capabilities.editMachines || isMachineController(machine, currentUserId);
+  const machineId = machine.id;
+  const requestRescan = useCallback(() => rescanRuntimes(machineId), [machineId, rescanRuntimes]);
+  const { state: rescanState, rescan: onRescanRuntimes } = useRuntimeRescan(runtimeDetectionAnswerKey(runtimeDetection), requestRescan);
+  // Endpoint-equivalent eligibility — never the broader canManageMachines.
+  const canRescanRuntimes = useCanRescanRuntimes(machine);
   const openDeleteConfirm = useCallback(() => setShowDeleteConfirm(true), []);
   // This device (product decision 3): "Delete Computer" becomes "Disconnect
   // This Device from <server>" (B4 detach: its key there revoked, its local
@@ -238,6 +251,7 @@ export function MachineDetailPanel({
     upgradeRequest,
     requestOutcomeStillTrue,
     upgradeFailureHint,
+    upgradeDiskFull,
     noResponseMessageId,
     upgradeInFlight,
     upgradeReconnecting,
@@ -275,6 +289,15 @@ export function MachineDetailPanel({
     month: "short",
     day: "numeric",
   });
+  // The rest of this page follows the Computer's own updates; its agent
+  // workspaces don't (a scan is heavy, #587 site 7). On a phone, pulling the
+  // page reads them, as Refresh does beside their title on a desktop.
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const scanMachineWorkspaces = useMachineStore((s) => s.scanMachineWorkspaces);
+  const workspacesPull = usePagePullToRefresh(scrollRef, {
+    onRefresh: () => scanMachineWorkspaces(machine.id),
+    disabled: machine.status !== "online",
+  });
   const lastHeartbeatText = formatRelativeTime(machine.lastHeartbeat, locale);
   const lastHeartbeatParenthetical = lastHeartbeatText
     ? formatMessage({ id: "machine.detail.lastSeenParenthetical" }, { time: lastHeartbeatText })
@@ -286,7 +309,8 @@ export function MachineDetailPanel({
         <MachinePanelHeader machine={machine} />
       )}
 
-      <ScrollArea className="flex-1 bg-layer-canvas">
+      <ScrollArea ref={scrollRef} className="flex-1 bg-layer-canvas">
+        <PagePullToRefreshIndicator pull={workspacesPull} />
         {/* Profile info: the same head as This device's own page (MachineProfileHead). */}
         <MachineProfileHead
           icon={<ComputerDeviceIcon machine={machine} />}
@@ -296,7 +320,9 @@ export function MachineDetailPanel({
             ? formatMessage({ id: "activity.status.online" })
             : upgradeReconnecting
               ? formatMessage({ id: "machine.detail.upgradeV2.inProgress" })
-              : formatMessage({ id: "machine.detail.offline" })}
+              : revocation
+                ? formatMessage({ id: "machine.revoked.status" })
+                : formatMessage({ id: "machine.detail.offline" })}
           hostname={machine.hostname}
           platformLine={platformLine}
         >
@@ -323,7 +349,7 @@ export function MachineDetailPanel({
           <div className="px-(--surface-inset) pt-4">
             <ComputerVersionNotice
               tier={versionTier}
-              computerVersion={machine.computerVersion ?? null}
+              computerVersion={noticeComputerVersion(machine, versionTier)}
               canManage={canManageMachines}
               platform={windowsMachine ? "windows" : "mac-linux"}
               commands={computerFreshInstallCommands}
@@ -347,6 +373,8 @@ export function MachineDetailPanel({
           </div>
         )}
 
+        {/* Resources: the Computers list card's disk and memory meters. */}
+        <MachineResourcesSection machine={machine} offline={machine.status !== "online" || thisDeviceNotRunning} />
         {/* Name */}
         <div className="px-(--surface-inset) py-4">
           <div className="flex items-center gap-2 mb-1">
@@ -493,6 +521,7 @@ export function MachineDetailPanel({
           openProfile={openProfile}
         />
         <Separator />
+        <MachineWorkerRuntimesSection machine={machine} />
 
         <div className="px-(--surface-inset) py-4 stack-y-6">
           {/* Rows connected with the retired standalone daemon: the only
@@ -505,6 +534,15 @@ export function MachineDetailPanel({
               Raft left this machine's key where its agents could read it. The
               server sends the time to the owner only; the way out is the move
               to Raft Computer below, which retires the old key. */}
+          {revocation && (
+            <ComputerRevokedNotice
+              revocation={revocation}
+              agentCount={machineAgents.length}
+              setupCommand={computerSetupCommand}
+              copiedCommand={copiedCommand}
+              onCopy={handleCopy}
+            />
+          )}
           {!machine.isComputer && machine.credentialExposureFoundAt && (
             <Banner
               intent="warning"
@@ -519,7 +557,7 @@ export function MachineDetailPanel({
               )}
             </Banner>
           )}
-          {!machine.isComputer && canManageMachines && !isThisDevice && (
+          {!machine.isComputer && !revocation && canManageMachines && !isThisDevice && (
             <div className="stack-y-6">
               {computerSetupCommand && computerInstall && (
                 <div data-testid="computer-migrate-block">
@@ -566,7 +604,7 @@ export function MachineDetailPanel({
               )}
             </div>
           )}
-          {!machine.isComputer && !canManageMachines && machine.status === "offline" && (
+          {!machine.isComputer && !revocation && !canManageMachines && machine.status === "offline" && (
             <div>
               <SectionEyebrow as="div" className="mb-2">
                 {formatMessage({ id: "machine.detail.connection" })}
@@ -660,6 +698,7 @@ export function MachineDetailPanel({
                   upgradeRequest={upgradeRequest}
                   requestOutcomeStillTrue={requestOutcomeStillTrue}
                   upgradeFailureHint={upgradeFailureHint}
+                  upgradeDiskFull={upgradeDiskFull}
                   handleRemoteUpgradeV2Click={handleRemoteUpgradeV2Click}
                   computerFreshInstallCommands={computerFreshInstallCommands}
                   statusCommand={statusCommand}

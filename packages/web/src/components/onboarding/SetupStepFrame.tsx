@@ -43,7 +43,7 @@ export default function SetupStepFrame({
   const content = (
     <>
       <ScrollArea className="min-h-0 flex-1" contentClassName={`min-h-full ${flushBody ? "" : "px-6 py-6 sm:px-9"} ${bodyClassName}`}>{children}</ScrollArea>
-      <footer className="flex shrink-0 flex-col-reverse gap-3 border-t border-line-seam px-5 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-9">
+      <footer className="flex shrink-0 flex-col-reverse gap-3 border-t border-line-seam px-5 py-3 sm:px-9 md:flex-row md:items-center md:justify-between">
         {footer}
       </footer>
     </>

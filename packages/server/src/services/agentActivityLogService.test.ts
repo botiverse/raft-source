@@ -1,5 +1,4 @@
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import type { ActivityTurnSummary, TrajectoryEntry } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
@@ -7,10 +6,6 @@ import { agents, channels, messages, servers, users } from "../db/schema";
 import { appendAgentActivityEvent, projectAgentActivityHintFromPersistedEvent, listAgentSentMessagesBetween, listAgentTurnSummaries, listRecentAgentTrajectory, upsertAgentTurnSummaries } from "./agentActivityLogService";
 import { rewriteDaemonActivityEntries } from "./agentLifecycleReducer";
 
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 async function seedAgent(agentId: string, suffix: string) {
   const db = getDb();

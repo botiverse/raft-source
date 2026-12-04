@@ -1,12 +1,15 @@
-import { useCallback } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { useIntl } from "react-intl";
 import api from "../../api/client";
+import { trackAgentMigrationCancelDialogClosed, trackAgentMigrationCancelDialogOpened } from "../../analytics/agentMigrationCancelDialog";
+import type { AgentMigrationCancelDialogSession } from "../../analytics/agentMigrationCancelDialog";
 import ConfirmDialog from "../ConfirmDialog";
 import type { Machine } from "../../store/machineStore";
 import { migrationSupportRef, migrationTargetLabel } from "./presentation";
 import type { AgentMigrationNotice, AgentMigrationStatusResponse } from "./realtime";
 import { canCancelMigration, isHostedMigration } from "./state";
 import { MigrationReference } from "./MigrationReference";
+import { refusalSentenceOf } from "../../utils/apiErrorResponse";
 
 // A running migration bumps its revision at every step, so the revision the
 // dialog opened with is often already stale when the user confirms. A stale
@@ -38,6 +41,25 @@ export function AgentMigrationCancelDialog({
   // A move to the cloud is canceled only before the switch, and only the source computer has to confirm.
   const hosted = isHostedMigration(notice);
 
+  // Product events (agent_migration_cancel_dialog_*): the section opens this
+  // by mounting it (a move's Cancel), so being displayed is the opening:
+  // recorded once on mount, the ref keeping a re-run of the effect
+  // (StrictMode) from sending it twice. The close is recorded at most once:
+  // `confirmed` or `failed` by the request, `kept` by a close without one.
+  // When the section stops rendering it (the move can no longer be
+  // canceled), nothing is recorded.
+  const eventSession = useRef<AgentMigrationCancelDialogSession | null>(null);
+  useEffect(() => {
+    if (eventSession.current) return;
+    eventSession.current = trackAgentMigrationCancelDialogOpened(hosted);
+  }, [hosted]);
+  // ConfirmDialog calls onClose for Keep, ×, Escape and after a confirm that
+  // worked; after `confirmed` (or `failed`) this records nothing more.
+  const close = useCallback(() => {
+    trackAgentMigrationCancelDialogClosed(eventSession.current, "kept");
+    onClose();
+  }, [onClose]);
+
   const submit = useCallback(async () => {
     if (!canCancelMigration(notice)) return;
     let expectedRevision = notice.revision;
@@ -47,6 +69,8 @@ export function AgentMigrationCancelDialog({
           migrationRef: ref,
           expectedRevision,
         });
+        // Accepted: recorded before the re-read, which may unmount the dialog.
+        trackAgentMigrationCancelDialogClosed(eventSession.current, "confirmed");
         await onRefresh();
         return;
       } catch (nextError: unknown) {
@@ -60,10 +84,12 @@ export function AgentMigrationCancelDialog({
             continue;
           }
         }
+        // Refused for good (a confirm that worked and then failed to re-read stays `confirmed`):
+        // recorded before the re-read, which may unmount the dialog.
+        trackAgentMigrationCancelDialogClosed(eventSession.current, "failed");
         await onRefresh();
-        const message = code === "MIGRATION_REVISION_STALE" || code === "MIGRATION_CONCURRENT_UPDATE"
-          ? formatMessage({ id: "agent.migration.cancelDialogStaleError" })
-          : formatMessage({ id: "agent.migration.cancelDialogGenericError" });
+        // The server's sentence; without one, MIGRATION_REVISION_STALE (listed) still says "changed meanwhile".
+        const message = refusalSentenceOf(nextError) ?? formatMessage({ id: code === "MIGRATION_REVISION_STALE" ? "agent.migration.cancelDialogStaleError" : "agent.migration.cancelDialogGenericError" });
         const technicalCode = code && /^[A-Za-z][A-Za-z0-9_-]{1,127}$/.test(code) ? code : null;
         throw new Error(technicalCode ? `${message} (${technicalCode})` : message);
       }
@@ -81,7 +107,7 @@ export function AgentMigrationCancelDialog({
       maxWidthClass="max-w-md"
       plainMessage
       chromeLocale="active"
-      onClose={onClose}
+      onClose={close}
       onConfirm={submit}
       message={
         <div className="stack-y-3">

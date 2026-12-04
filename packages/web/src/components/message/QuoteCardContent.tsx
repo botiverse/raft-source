@@ -11,6 +11,7 @@ import { resolveMessageSenderMemberFromList } from "../../utils/messageSenderMem
 import QuotedMessageCard from "../ui/cards/QuotedMessageCard";
 import { delegatedByOf, isRetractedMessage } from "./delegatedMessage";
 import { buildQuotedMessageAttachmentLabel } from "./quotedMessagePermalink";
+import { useLoungeTitleForChannel } from "../agent/agentLounge";
 
 export function QuoteCardContent({
   target,
@@ -72,18 +73,19 @@ export function QuoteCardContent({
   );
   const handleOpenQuote = useCallback(() => onOpen(permalink), [onOpen, permalink]);
 
+  // A quote from an agent's Lounge names the Lounge after its agent, never by its reserved slug.
+  const loungeTitle = useLoungeTitleForChannel(permalink.channelId);
+  const quoteChannelName = loungeTitle ?? (channel
+    ? channel.type === "dm"
+      ? (channel.peerDisplayName || channel.peerName || channel.name)
+      : channel.name
+    : (permalink.routeKind === "dm"
+      ? formatMessage({ id: "message.quote.directMessage" })
+      : formatMessage({ id: "message.quote.channelFallback" })));
   return (
     <QuotedMessageCard
-      channelName={
-        channel
-          ? channel.type === "dm"
-            ? (channel.peerDisplayName || channel.peerName || channel.name)
-            : channel.name
-          : (permalink.routeKind === "dm"
-            ? formatMessage({ id: "message.quote.directMessage" })
-            : formatMessage({ id: "message.quote.channelFallback" }))
-      }
-      channelKind={permalink.routeKind}
+      channelName={quoteChannelName}
+      channelKind={loungeTitle ? "lounge" : permalink.routeKind}
       isThread={Boolean(permalink.threadParentMessageId)}
       isArchived={isArchived}
       timestamp={formatShortDateTime(target.createdAt).replace(",", " ·")}

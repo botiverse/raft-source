@@ -5,7 +5,6 @@ import { and, eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import pg from "pg";
-import { EXTERNAL_CHANNELS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import { test } from "vitest";
 import { parkInviteRowsAfterStarts } from "../test/externalInviteFixture";
 import { getDb } from "../db/index";
@@ -68,12 +67,6 @@ async function seedServer(label: string, owner?: Awaited<ReturnType<typeof seedU
   const owned = owner ?? await seedUser(`${label}-owner`);
   const server = await createServer(label, `${label}-${randomUUID().slice(0, 8)}`, owned.id);
   await getDb().update(servers).set({ plan: "pro" }).where(eq(servers.id, server.id));
-  await getDb().insert(featureFlags)
-    .values({ key: EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, randomizationUnit: "server", salt: "test", defaultEnabled: false })
-    .onConflictDoNothing();
-  await getDb().insert(featureFlagRules).values({
-    id: randomUUID(), flagKey: EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, stage: "server", priority: 0, decision: "allow", values: [server.id],
-  });
   const channel = () => createChannel(server.id, `room-${randomUUID().slice(0, 8)}`, undefined, "private", { type: "user", id: owned.id });
   return { owner: owned, server, channel };
 }

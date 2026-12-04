@@ -7,7 +7,7 @@
  *   - neither (social sign-in only): an emailed 6-digit code, `emailCode`.
  * One field each: a small dialog, centred on a phone too (DS: Dialog).
  */
-import { DialogDescription, TextLink } from "@botiverse/raft-ui";
+import { DialogDescription, TextLink, helperText } from "@botiverse/raft-ui";
 import { useCallback, useState } from "react";
 import { useIntl } from "react-intl";
 
@@ -65,7 +65,7 @@ function SecondFactorStep({ methods, submit, onClose }: {
 
   return (
     <VerifyItsYouDialog
-      description={formatMessage({ id: "accountDeletion.verifySecondFactor" })}
+      description={helperText(formatMessage({ id: "accountDeletion.verifySecondFactor" }), { why: "consequence", about: "verification" })}
       methods={methods}
       onAnswer={handleAnswer}
       onClose={onClose}
@@ -186,7 +186,7 @@ function EmailCodeStep({ submit, moveToReauth, onClose }: {
     void submit({ emailCode: entered }).then((outcome) => {
       if (outcome?.kind === "moved") return;
       setBusy(false);
-      const shown = describe(outcome, "totp");
+      const shown = describe(outcome, "email_code");
       setFailure(shown.failure);
       setSignInAgain(shown.signInAgain);
     });
@@ -222,7 +222,9 @@ function EmailCodeStep({ submit, moveToReauth, onClose }: {
           code field's label names where it went (the address is data, the label what the field takes). The
           expiry is cut: a code that no longer works says so, and Send a new code is beside it (HelperText step 1). */}
       {sent ? null : (
-        <DialogDescription>{formatMessage({ id: "accountDeletion.emailBeforeSend" }, { email })}</DialogDescription>
+        <DialogDescription>
+          {helperText(formatMessage({ id: "accountDeletion.emailBeforeSend" }, { email }), { why: "consequence", about: "email code" })}
+        </DialogDescription>
       )}
       {sent ? (
         <>

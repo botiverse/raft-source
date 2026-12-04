@@ -2,16 +2,13 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import type { ChangeEvent, FormEvent, ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { useNavigate, useParams } from "react-router-dom";
-import { Button, Field, FieldDescription, FieldLabel, Input, TextLink } from "@botiverse/raft-ui";
+import { Button, Field, FieldLabel, Text, TextLink, helperText } from "@botiverse/raft-ui";
 import { ChoiceList } from "@botiverse/raft-ui/wip";
-import { MAX_JOINT_CHANNEL_SERVERS } from "@botiverse/raft-shared";
 import type { ChoiceListItem } from "@botiverse/raft-ui/wip";
 import CenteredCardFrame from "../components/auth/CenteredCardFrame";
 import { AuthPageIntro } from "../components/auth/AuthPageFrame";
 import SignedInAs from "../components/auth/SignedInAs";
 import { useServerNameAndSlug } from "../components/auth/useServerNameAndSlug";
-import FormField from "../components/ui/FormField";
-import SlugInput from "../components/ui/SlugInput";
 import Banner from "../components/ui/Banner";
 import { DeploymentUserLimitText } from "../components/ui/DeploymentUserLimitText";
 import { ServerRow } from "../components/externalInvite/ServerRow";
@@ -20,14 +17,15 @@ import { InviteStepActions } from "../components/externalInvite/InviteStepAction
 import { stepForStatus, useInvitePolling } from "../components/externalInvite/inviteSteps";
 import type { InviteNotice, InviteStep as Step, InviteView as View } from "../components/externalInvite/inviteSteps";
 import { InviteWaysIn } from "../components/externalInvite/InviteWaysIn";
+import { NewServerStepForm } from "../components/externalInvite/NewServerStepForm";
 import { connectServerItem } from "../components/externalInvite/connectServerItem";
 import { ConnectLimitNotes } from "../components/externalInvite/ConnectLimitNotes";
 import { useInviteUpgrade } from "../components/externalInvite/useInviteUpgrade";
 import { useOpenJoinedChannel } from "../components/externalInvite/useOpenJoinedChannel";
+import { enterOrActivateServer, enterServerInState } from "../host/serverViews";
 import { ServerUpgradeDialog } from "../components/billing/DeferredServerUpgradeDialog";
 import {
   acceptExternalInviteAsGuest,
-  apiErrorCode,
   apiErrorServerId,
   apiErrorStatus,
   cancelServerConnectRequest,
@@ -36,9 +34,10 @@ import {
   connectServersWithInvite,
   getExternalInvite,
   inviteeErrorMessage,
-  NEW_SERVER_FIELD_ERROR_VALUES,
+  listedCodeOf,
   newServerFieldErrors,
   newServerInputRefusal,
+  refusalMessageText,
   requestServerConnectApproval,
 } from "../components/externalInvite/externalInviteAccept";
 import type {
@@ -61,7 +60,7 @@ import type { Server } from "../store/serverStore";
  * Signed out, the app shows Sign In at this address and the page opens once
  * signed in; an unverified account verifies first (App.tsx). The server
  * decides everything else: the invite's one neutral 404 (invalid, expired,
- * withdrawn, or external_channels_v1 off for the host) is this page's
+ * or withdrawn) is this page's
  * "not valid"; one not sent to the account signed in opens on "isn't for
  * this account", the address masked (`addressedToYou`, `invitedEmailMasked`).
  *
@@ -83,6 +82,17 @@ import type { Server } from "../store/serverStore";
  * A limit refusal names whose limit it is; Upgrade only for their own server.
  * A server of theirs at its limit is listed with why (ConnectLimitNotes); its
  * owner upgrades it here and comes back to the list (useInviteUpgrade).
+ *
+ * Who the invitee is here decides the ways in (#wg-rbac:#125): someone
+ * outside the Server may join as a Guest (just this channel, its earlier
+ * messages too), connect or create a server; one who can't join as a Guest
+ * is told so under the title; a member of the Server already in the channel
+ * (`alreadyInChannel`) reads "You're in #channel", with "Open #channel"
+ * (`openChannel`) beside connecting or creating a server. On a public channel
+ * (`publicChannel`, a member's invite leaves it public) connecting makes it
+ * private: an owner or admin of the host in the channel is told so on the
+ * step that connects, which then confirms it (`makePrivate`); anyone else is
+ * told to ask one first, and no way in to connect is offered.
  */
 
 const POLL_MS = 4000;
@@ -90,8 +100,8 @@ const POLL_MS = 4000;
 const INITIAL_VIEW: View = { invite: null, step: { kind: "loading" }, notice: null };
 const NO_SERVERS: ConnectableServer[] = [];
 
-/** `target`: the server the text names, when it isn't one of the invite's connectable servers (a new one). */
-type ErrorState = (RefusalMessage & { serverId: string | null; target?: string }) | null;
+/** `serverId`: the server the refusal is about (a kept new server is named beside it). */
+type ErrorState = (RefusalMessage & { serverId: string | null }) | null;
 
 /** A server connect-new-server created and then could not connect: the caller keeps it. */
 type KeptServer = { id: string; name: string; slug: string };
@@ -109,7 +119,6 @@ export default function ExternalInvitePage({ pollMs = POLL_MS }: ExternalInviteP
   const logout = useAuthStore((s) => s.logout);
   const myServers = useServerStore((s) => s.servers);
   const loadServers = useServerStore((s) => s.loadServers);
-  const setCurrent = useServerStore((s) => s.setCurrent);
 
   // The invite as last read, the step it puts the page on, and a line about how it got there: one state, set together.
   const [view, setView] = useState<View>(INITIAL_VIEW);
@@ -147,6 +156,7 @@ export default function ExternalInvitePage({ pollMs = POLL_MS }: ExternalInviteP
       })
       .catch((err: unknown) => {
         if (cancelled) return;
+        // refusal-ok: the one neutral 404 for an invite the caller may not use.
         setStep(apiErrorStatus(err) === 404 ? { kind: "invalid" } : { kind: "loadFailed" });
       });
     return () => {
@@ -172,9 +182,11 @@ export default function ExternalInvitePage({ pollMs = POLL_MS }: ExternalInviteP
     upgrade: formatMessage({ id: "externalInvite.upgrade" }),
     upgradeServer: (server: string) => formatMessage({ id: "externalInvite.connect.upgradeServer" }, { server }),
   }), [formatMessage]);
+  // A public channel takes no request for approval (the server refuses it): those servers can't be chosen.
+  const publicChannel = invite?.publicChannel !== undefined;
   const serverItems = useMemo<ChoiceListItem[]>(
-    () => servers.map((server) => connectServerItem(server, myServers.find((mine) => mine.id === server.id) ?? null, itemLabels, upgradeRow)),
-    [servers, myServers, itemLabels, upgradeRow],
+    () => servers.map((server) => connectServerItem(server, myServers.find((mine) => mine.id === server.id) ?? null, itemLabels, upgradeRow, publicChannel)),
+    [servers, myServers, itemLabels, upgradeRow, publicChannel],
   );
   // The channel's slots (design B1, v4.6#1): said only when there are more
   // servers to check than it can take (null: nothing said), counting down as
@@ -190,7 +202,7 @@ export default function ExternalInvitePage({ pollMs = POLL_MS }: ExternalInviteP
     const picked = new Set(pickedServers.map((server) => server.id));
     const limited = new Set(servers.filter((server) => server.atLimit).map((server) => server.id));
     // A server at its own limit keeps its reason; the others say there's no slot.
-    return serverItems.map((item) => (picked.has(item.value) || limited.has(item.value) ? item : { ...item, disabled: true, description: noSlotLabel }));
+    return serverItems.map((item) => (picked.has(item.value) || limited.has(item.value) ? item : { ...item, disabled: true, meta: noSlotLabel }));
   }, [connectSlotsLeft, pickedServers, servers, serverItems, noSlotLabel]);
   const approvalServers = useMemo(
     () => (step.kind === "approval" ? step.serverIds.flatMap((id) => servers.filter((server) => server.id === id)) : NO_SERVERS),
@@ -204,23 +216,34 @@ export default function ExternalInvitePage({ pollMs = POLL_MS }: ExternalInviteP
     channel: `#${invite?.channelName ?? ""}`,
     server: invite?.serverName ?? "",
     inviter: invite?.inviterName ?? "",
-    target: pickedServers[0]?.name ?? "",
-  }), [invite, pickedServers]);
+  }), [invite]);
 
   /** A refusal: the neutral 404 is the wrong account, a request already waiting re-reads the invite, the rest is a banner. */
-  const handleFailure = useCallback((err: unknown, action: InviteeAction, serverId: string | null, target?: string) => {
-    if (apiErrorStatus(err) === 404) {
+  const handleFailure = useCallback((err: unknown, action: InviteeAction, serverId: string | null) => {
+    const status = apiErrorStatus(err);
+    // refusal-ok: every invite the caller may not use is one neutral 404 (no reason, by design).
+    if (status === 404) {
       setStep({ kind: "wrongAccount" });
       return;
     }
-    const code = apiErrorCode(err);
+    const code = listedCodeOf(err);
     if (code === "approval_in_progress" || (code === "connect_in_progress" && action !== "guest")) {
       setReload((n) => n + 1);
       return;
     }
     const message = inviteeErrorMessage(err, action, myServer(serverId));
-    setError({ ...message, serverId, target });
-  }, [myServer, setStep]);
+    setError({ ...message, serverId });
+    // The channel may have been made public (or the viewer's role changed)
+    // since the page read it: after a 403 or 409, read it again, in place, so
+    // the page says what connecting does now. refusal-ok: by status, the
+    // codes that say so (channel_public_*) only pick wording.
+    if (status === 403 || status === 409) {
+      void getExternalInvite(token).then((fresh) => setView((current) => ({ ...current, invite: fresh }))).catch(() => undefined);
+    }
+  }, [myServer, setStep, token]);
+
+  // A public channel the viewer may make private: connecting confirms it (the step says so first).
+  const makePrivate = invite?.publicChannel?.canMakePrivate === true;
 
   // One action at a time: two clicks in one tick both see `busy` false (the ref doesn't wait for a render).
   const inFlightRef = useRef(false);
@@ -254,7 +277,7 @@ export default function ExternalInvitePage({ pollMs = POLL_MS }: ExternalInviteP
     const names = new Map(pickedServers.map((server) => [server.id, server.name]));
     void run(async () => {
       try {
-        const outcomes = await connectServersWithInvite(token, selections);
+        const outcomes = await connectServersWithInvite(token, selections, makePrivate);
         const fresh = await getExternalInvite(token).catch(() => null);
         const chosen = outcomes.map((outcome) => ({ ...outcome, name: names.get(outcome.serverId) ?? "" }));
         setView((current) => ({ invite: fresh ?? current.invite, step: { kind: "progress", chosen }, notice: null }));
@@ -262,7 +285,7 @@ export default function ExternalInvitePage({ pollMs = POLL_MS }: ExternalInviteP
         handleFailure(err, "connect", null);
       }
     });
-  }, [pickedServers, run, token, handleFailure]);
+  }, [pickedServers, run, token, makePrivate, handleFailure]);
 
   const handleConnect = useCallback(() => {
     if (pickedServers.length === 0) return;
@@ -279,7 +302,7 @@ export default function ExternalInvitePage({ pollMs = POLL_MS }: ExternalInviteP
     const [server] = pickedServers as [ConnectableServer];
     void run(async () => {
       try {
-        const result = await connectServerWithInvite(token, server.id);
+        const result = await connectServerWithInvite(token, server.id, makePrivate);
         if (result.state === "connecting") {
           setStep({ kind: "connecting", serverId: server.id });
           return;
@@ -289,7 +312,7 @@ export default function ExternalInvitePage({ pollMs = POLL_MS }: ExternalInviteP
         handleFailure(err, "connect", server.id);
       }
     });
-  }, [pickedServers, connectMany, run, token, openChannel, handleFailure, setStep]);
+  }, [pickedServers, connectMany, run, token, makePrivate, openChannel, handleFailure, setStep]);
 
   const handleRequestApproval = useCallback(() => {
     if (step.kind !== "approval" || approvalServers.some((server) => !approverFor(server))) return;
@@ -338,7 +361,7 @@ export default function ExternalInvitePage({ pollMs = POLL_MS }: ExternalInviteP
         await cancelServerConnectRequest(token, requestId);
         await reread();
       } catch (err) {
-        if (apiErrorCode(err) === "request_not_pending") {
+        if (listedCodeOf(err) === "request_not_pending") {
           await reread();
           return;
         }
@@ -373,7 +396,7 @@ export default function ExternalInvitePage({ pollMs = POLL_MS }: ExternalInviteP
     setFieldErrors({});
     void run(async () => {
       try {
-        const result = await connectNewServerWithInvite(token, { name, slug });
+        const result = await connectNewServerWithInvite(token, { name, slug }, makePrivate);
         if (result.state === "connecting") {
           await loadServers({ fresh: true, listOnly: true }).catch(() => undefined);
           setStep({ kind: "connecting", serverId: result.serverId });
@@ -388,7 +411,7 @@ export default function ExternalInvitePage({ pollMs = POLL_MS }: ExternalInviteP
           setKeptServer({ id: keptId, name, slug });
           // Any refusal now is a banner (a 404 too: the invite went while the server was made).
           // The kept server is theirs: a limit of its own (the joint's free-server cap) can be lifted by upgrading it.
-          setError({ ...inviteeErrorMessage(err, "newServer", { id: keptId }), serverId: keptId, target: name });
+          setError({ ...inviteeErrorMessage(err, "newServer", { id: keptId }), serverId: keptId });
           return;
         }
         const refused = newServerInputRefusal(err, name, slug);
@@ -396,17 +419,18 @@ export default function ExternalInvitePage({ pollMs = POLL_MS }: ExternalInviteP
           setFieldErrors(refused);
           return;
         }
-        handleFailure(err, "newServer", null, name);
+        handleFailure(err, "newServer", null);
       }
     });
-  }, [keptServer, newServerName, newServerSlug, run, token, loadServers, setStep, openChannel, handleFailure]);
+  }, [keptServer, newServerName, newServerSlug, run, token, makePrivate, loadServers, setStep, openChannel, handleFailure]);
 
   const handleOpenKeptServer = useCallback(() => {
     if (!keptServer) return;
+    const state = useServerStore.getState();
     const server = myServer(keptServer.id);
-    if (server) setCurrent(server);
-    navigate(`/s/${server?.slug ?? keptServer.slug}`, { replace: true });
-  }, [keptServer, myServer, setCurrent, navigate]);
+    if (server) { enterServerInState(state, server, navigate, { replace: true }); return; }
+    enterOrActivateServer({ server: { id: keptServer.id, slug: keptServer.slug }, servers: state.servers, current: state.current, replace: true, onEnterInPlace: () => {}, navigate });
+  }, [keptServer, myServer, navigate]);
 
   const handleUpgrade = useCallback(() => {
     if (error?.upgrade) upgradeServer(error.serverId, error.upgrade);
@@ -439,25 +463,22 @@ export default function ExternalInvitePage({ pollMs = POLL_MS }: ExternalInviteP
       return;
     }
     const server = step.kind === "connected" || step.kind === "connecting" ? myServer(step.serverId) : null;
-    if (!server) {
-      navigate("/", { replace: true });
-      return;
-    }
-    setCurrent(server);
-    navigate(`/s/${server.slug}`, { replace: true });
-  }, [step, myServer, setCurrent, navigate, openChannel]);
+    if (!server) { navigate("/", { replace: true }); return; }
+    enterServerInState(useServerStore.getState(), server, navigate, { replace: true });
+  }, [step, myServer, navigate, openChannel]);
+
+  // A member already in the channel: "Open #channel", on the host Server.
+  const handleOpenInChannel = useCallback(() => {
+    if (invite?.openChannel) void openChannel(invite.openChannel.serverId, invite.openChannel.channelId);
+  }, [invite, openChannel]);
 
   // A row of the progress list: into its channel when connect-servers named it, else its server.
   const handleOpenProgress = useCallback((serverId: string, channelId: string | undefined) => {
     const server = myServer(serverId);
     if (!server) return;
-    if (channelId) {
-      void openChannel(serverId, channelId);
-      return;
-    }
-    setCurrent(server);
-    navigate(`/s/${server.slug}`, { replace: true });
-  }, [myServer, openChannel, setCurrent, navigate]);
+    if (channelId) { void openChannel(serverId, channelId); return; }
+    enterServerInState(useServerStore.getState(), server, navigate, { replace: true });
+  }, [myServer, openChannel, navigate]);
 
   const signedIn = <SignedInAs user={user} />;
   const signOut = (
@@ -481,10 +502,17 @@ export default function ExternalInvitePage({ pollMs = POLL_MS }: ExternalInviteP
         </Button>
       ) : undefined}
     >
-      {error.id === "deploymentUserLimit.refused" ? <DeploymentUserLimitText /> : formatMessage({ id: error.id }, { ...values, max: MAX_JOINT_CHANNEL_SERVERS, target: error.target ?? serverById(error.serverId)?.name ?? values.target })}
+      {error.id === "deploymentUserLimit.refused" ? <DeploymentUserLimitText /> : refusalMessageText(error, formatMessage)}
       {keptInError ? (
         <span className="ml-1">{formatMessage({ id: "externalInvite.newServer.kept" }, { target: keptName })}</span>
       ) : null}
+    </Banner>
+  ) : null;
+
+  // The steps that connect a server, on a public channel the viewer may make private: what Connect does to it.
+  const becomesPrivate = makePrivate ? (
+    <Banner intent="warning" className="mb-4" data-testid="external-invite-becomes-private">
+      {helperText(formatMessage({ id: "externalInvite.publicChannel.becomesPrivate" }, values), { why: "consequence", about: "public channel" })}
     </Banner>
   ) : null;
 
@@ -591,7 +619,6 @@ export default function ExternalInvitePage({ pollMs = POLL_MS }: ExternalInviteP
         <InviteProgress
           invite={invite}
           chosen={step.chosen}
-          values={values}
           myServer={myServer}
           busy={busy}
           error={errorBanner}
@@ -686,11 +713,12 @@ export default function ExternalInvitePage({ pollMs = POLL_MS }: ExternalInviteP
         <Field className="mb-6">
           <FieldLabel id={serverPickerLabelId}>{formatMessage({ id: "externalInvite.connect.pickerLabel" })}</FieldLabel>
           {connectSlotsLeft !== null ? (
-            <FieldDescription data-testid="external-invite-connect-slots-left">
+            // The slots left, counting down as servers are checked: a status, announced as it changes.
+            <Text.Sans size="small" role="status" data-testid="external-invite-connect-slots-left">
               {connectSlotsLeft === 0
                 ? formatMessage({ id: "externalInvite.connect.slotsFull" }, values)
                 : formatMessage({ id: "externalInvite.connect.slotsLeft" }, { count: connectSlotsLeft })}
-            </FieldDescription>
+            </Text.Sans>
           ) : null}
           <ChoiceList
             multiple
@@ -704,8 +732,9 @@ export default function ExternalInvitePage({ pollMs = POLL_MS }: ExternalInviteP
             clearSearchLabel={formatMessage({ id: "search.clearSearch" })}
             noMatchLabel={formatMessage({ id: "ui.selectionPopover.emptyLabel" })}
           />
-          <ConnectLimitNotes servers={servers} myServer={myServer} viewerId={user?.id ?? null} guest={invite.options?.guest === true} />
+          <ConnectLimitNotes servers={servers} myServer={myServer} viewerId={user?.id ?? null} guest={invite.options?.guest === true} publicChannel={publicChannel ? values.channel : null} />
         </Field>
+        {becomesPrivate}
         {errorBanner}
         <InviteStepActions
           label={commitLabel}
@@ -725,75 +754,19 @@ export default function ExternalInvitePage({ pollMs = POLL_MS }: ExternalInviteP
     return frame(
       formatMessage({ id: "externalInvite.newServer.title" }),
       formatMessage({ id: "externalInvite.newServer.description" }, values),
-      <>
-        <form onSubmit={handleCreateServer} noValidate>
-          <div className="mb-6 stack-y-3">
-            <FormField
-              label={formatMessage({ id: "pages.serverSelector.serverNameLabel" })}
-              htmlFor="external-invite-new-server-name"
-              error={fieldErrors.name ? formatMessage({ id: fieldErrors.name }, NEW_SERVER_FIELD_ERROR_VALUES) : undefined}
-            >
-              <Input
-                id="external-invite-new-server-name"
-                type="text"
-                value={newServerName}
-                onChange={handleNewServerNameChange}
-                placeholder={formatMessage({ id: "pages.serverSelector.serverNamePlaceholderTeam" })}
-                aria-invalid={fieldErrors.name ? true : undefined}
-                disabled={busy || keptServer !== null}
-                autoFocus
-              />
-            </FormField>
-            <FormField
-              label={formatMessage({ id: "pages.serverSelector.serverUrlLabel" })}
-              hint={formatMessage({ id: "pages.serverSelector.serverUrlHelp" })}
-              htmlFor="external-invite-new-server-slug"
-              error={fieldErrors.slug ? formatMessage({ id: fieldErrors.slug }, NEW_SERVER_FIELD_ERROR_VALUES) : undefined}
-            >
-              <SlugInput
-                id="external-invite-new-server-slug"
-                type="text"
-                value={newServerSlug}
-                onChange={handleNewServerSlugChange}
-                aria-invalid={fieldErrors.slug ? true : undefined}
-                disabled={busy || keptServer !== null}
-              />
-            </FormField>
-          </div>
-          {errorBanner}
-          <div className="stack-y-3">
-            {keptServer ? (
-              <Button
-                type="button"
-                size="xl"
-                variant="accent"
-                className="w-full"
-                onClick={handleOpenKeptServer}
-                data-testid="external-invite-open-kept-server"
-              >
-                {formatMessage({ id: "externalInvite.openServer" }, { target: keptName })}
-              </Button>
-            ) : (
-              <Button
-                type="submit"
-                size="xl"
-                variant="accent"
-                className="w-full"
-                loading={busy}
-                loadingLabel={formatMessage({ id: "externalInvite.newServer.creating" })}
-                data-testid="external-invite-new-server-commit"
-              >
-                {formatMessage({ id: "externalInvite.newServer.commit" })}
-              </Button>
-            )}
-          </div>
-        </form>
-        <div className="mt-3 text-center">
-          <TextLink className="text-footnote" onClick={showOptions} disabled={busy}>
-            {formatMessage({ id: "externalInvite.back" })}
-          </TextLink>
-        </div>
-      </>,
+      <NewServerStepForm
+        name={newServerName}
+        slug={newServerSlug}
+        onNameChange={handleNewServerNameChange}
+        onSlugChange={handleNewServerSlugChange}
+        fieldErrors={fieldErrors}
+        busy={busy}
+        keptName={keptServer ? keptName : null}
+        notices={<>{becomesPrivate}{errorBanner}</>}
+        onSubmit={handleCreateServer}
+        onOpenKept={handleOpenKeptServer}
+        onBack={showOptions}
+      />,
       "external-invite-new-server",
     );
   }
@@ -852,12 +825,37 @@ export default function ExternalInvitePage({ pollMs = POLL_MS }: ExternalInviteP
 
   // The ways in (B1 / B5): as many rows as the server offers, of equal weight.
   const canGuest = invite.options?.guest === true;
-  const canConnect = servers.length > 0;
-  const canCreateServer = invite.options?.newServer === true;
+  // A public channel only an owner or admin may make private: no way in to connect, the page says whom to ask.
+  const publicRefused = invite.publicChannel !== undefined && !invite.publicChannel.canMakePrivate;
+  const canConnect = servers.length > 0 && !publicRefused;
+  const canCreateServer = invite.options?.newServer === true && !publicRefused;
+  const inChannel = invite.alreadyInChannel === true;
+  // Open, with ways in that leave out the Guest's (and not because the channel
+  // is full or public, or the viewer is in it): say why there's none.
+  const noGuestWay = invite.status === "pending" && !canGuest && !inChannel && !invite.channelFull
+    && invite.publicChannel === undefined && (canConnect || canCreateServer);
+  // Beside the ways in, a quiet link; on a public channel it is the page's one action, so a button (a finger's target).
+  const openLabel = invite.openChannel ? formatMessage({ id: "externalInvite.openServer" }, { target: `#${invite.openChannel.channelName}` }) : "";
+  const openInChannel = inChannel && invite.openChannel ? (
+    <div className="mb-4 text-center">
+      {publicRefused
+        ? <Button size="lg" variant="outline" className="w-full" onClick={handleOpenInChannel} data-testid="external-invite-open-channel">{openLabel}</Button>
+        : <TextLink onClick={handleOpenInChannel} data-testid="external-invite-open-channel">{openLabel}</TextLink>}
+    </div>
+  ) : null;
   return frame(
-    formatMessage({ id: "externalInvite.title" }, values),
-    intro,
+    inChannel ? formatMessage({ id: "externalInvite.inChannel.title" }, values) : formatMessage({ id: "externalInvite.title" }, values),
+    inChannel
+      ? formatMessage({ id: "externalInvite.inChannel.description" }, values)
+      : noGuestWay
+        ? formatMessage({ id: "externalInvite.invitedByNoGuest" }, values)
+        : intro,
     <>
+      {publicRefused ? (
+        <Banner intent="info" className="mb-4" data-testid="external-invite-public-refused">
+          {helperText(formatMessage({ id: "externalInvite.error.channelPublic" }, values), { why: "recovery", about: "public channel" })}
+        </Banner>
+      ) : null}
       {notice ? (
         <Banner intent="info" className="mb-4" data-testid="external-invite-notice">
           {noticeText(notice)}
@@ -872,14 +870,13 @@ export default function ExternalInvitePage({ pollMs = POLL_MS }: ExternalInviteP
         <InviteProgress
           invite={invite}
           chosen={step.chosen}
-          values={values}
           myServer={myServer}
           busy={busy}
           error={errorBanner}
           onCancel={openRowCancelConfirm}
         />
       ) : null}
-      {canGuest || canConnect || canCreateServer ? (
+      {publicRefused ? null : canGuest || canConnect || canCreateServer ? (
         <InviteWaysIn
           channel={values.channel}
           guest={canGuest}
@@ -895,6 +892,7 @@ export default function ExternalInvitePage({ pollMs = POLL_MS }: ExternalInviteP
           {formatMessage({ id: invite.channelFull ? "externalInvite.error.channelFull" : "externalInvite.noOptions" }, values)}
         </Banner>
       )}
+      {openInChannel}
       {signOut}
     </>,
     "external-invite-options-page",

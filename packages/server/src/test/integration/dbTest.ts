@@ -85,3 +85,8 @@ export const dbTest = base.extend<DatabaseFixtures>({
     }));
   },
 });
+
+/** dbTest with the file's reused database opened for every case, for files that used to open one in beforeEach (#proj-dev-trace:#5). */
+export const dbTestEveryCase = dbTest.extend<{ caseDatabase: void }>({
+  caseDatabase: [async ({ db }, use) => { void db; await use(); }, { auto: true }],
+});

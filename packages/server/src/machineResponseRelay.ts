@@ -12,11 +12,13 @@ export type RelayedMachineResponse = Extract<MachineToServerMessage, {
     | "agent:interrupt-turn:result"
     | "agent:interrupt-subagent:result"
     | "machine:proc_job:stop:result"
+    | "agent:worker:stop:result"
     | "agent:side-ask:result"
     | "machine:runtime_auth:logout:result"
     | "machine:runtime:upgrade:result"
     | "machine:runtime:install_plan:result"
     | "machine:runtime:install:result"
+    | "machine:runtime:preflight:result"
     | "machine:runtime_auth:providers:result"
     | "machine:runtime_auth:connect_provider:result";
 }>;

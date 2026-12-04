@@ -13,16 +13,16 @@ import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
 import {
   MessageActionCardActions,
-  MessageActionCardHint,
   MessageActionCardHintLabel,
   MessageActionCardNotice,
   MessageActionCardProperties,
   MessageActionCardProperty,
   MessageActionCardPropertyLabel,
   MessageActionCardPropertyValue,
+  Text,
 } from "@botiverse/raft-ui";
 import { cn } from "@botiverse/raft-ui/cn";
-import { ACTION_CARD_SPEC_LIMITS, renderActionCardMsg } from "@botiverse/raft-shared";
+import { ACTION_CARD_SPEC_LIMITS, renderActionCardMsg } from "@botiverse/raft-shared/src/actionCardSpec";
 import type { ActionCardSpecAction, ActionCardSpecButton, ActionCardSpecEntityRef, ActionCardSpecMsg, ActionCardSpecOpenWebAction, ActionCardSpecTree } from "@botiverse/raft-shared";
 import { AppPermissionSetList } from "../integrations/AppPermissionSetList";
 import { CLAMP_CLASS, CardBadge, CardDuration, CardRelativeTime, CardText } from "../message/CardElements";
@@ -268,9 +268,17 @@ function reasonHint(tree: ActionCardRenderedTree, childIds: readonly string[]): 
   return (
     <>
       {label?.type === "Text" ? <MessageActionCardHintLabel data-action-card-hint-label=""><ActionCardPlainText value={label.props.text} /></MessageActionCardHintLabel> : null}
-      <MessageActionCardHint data-action-card-hint="" className={note.props.clamp ? CLAMP_CLASS[note.props.clamp] : undefined}>
+      {/* The sender's note, not helper text Raft can give a reason for (MessageActionCardHint takes only a
+          HelperText since raft-ui 0.103): the hint's quote rule at the note tier. */}
+      <Text.Sans
+        render={<div />}
+        size="small"
+        variant="note"
+        data-action-card-hint=""
+        className={cn("border-l-2 border-line-seam pl-2.5 text-footnote [[data-slot=message-action-card-hint-label]+&]:-mt-1", note.props.clamp ? CLAMP_CLASS[note.props.clamp] : undefined)}
+      >
         <ActionCardRichText value={note.props.text} />
-      </MessageActionCardHint>
+      </Text.Sans>
     </>
   );
 }

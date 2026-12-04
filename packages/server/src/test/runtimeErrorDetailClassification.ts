@@ -42,6 +42,8 @@ export const RUNTIME_ERROR_DETAIL_CLASSIFICATION: Readonly<Record<string, string
   "services/agentOrchestrator.ts#AgentOrchestrator.handleMachineMessage": "internal: ingest; the detail is scrubbed and capped here (isDaemonRuntimeErrorActivityFrame)",
   "services/agentOrchestrator.ts#AgentOrchestrator.broadcastRaftAction": "internal: server-authored Raft action title, pushed through emitActivity",
   "services/agentOrchestrator.ts#AgentOrchestrator.broadcastRaftActionHere": "internal: server-authored Raft action title, pushed through emitActivity",
+  "services/agentOrchestrator.ts#AgentOrchestrator.recordRaftActionStatusOnOwner": "internal: the owner replica records a routed server-authored Raft action title through broadcastRaftActionHere (emitActivity)",
+  "replicaRouter.ts#RaftActionStatusIntentEvent": "internal: cross-replica intent payload of a server-authored Raft action (title, optional status); the owner pushes it through emitActivity",
   "services/agentOrchestrator.ts#RaftActionEvent": "internal: type of a server-authored Raft action (title, optional status), pushed through emitActivity",
   "services/agentOrchestrator.ts#AgentOrchestrator.recordAgentRaftAction": "internal: server-authored Raft action title, pushed through emitActivity",
   "services/agentOrchestrator.ts#AgentOrchestrator.formatActivity": "internal: builds VisibleActivity for getActivity; callers project it",

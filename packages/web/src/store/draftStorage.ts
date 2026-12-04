@@ -1,5 +1,6 @@
 import { clearClockTimeout, setClockTimeout } from "@botiverse/raft-shared";
 import { accessTokenSubject } from "../utils/hostAccessTokenSync";
+import { forgetUserLocalStore } from "./userLocalStore";
 
 /**
  * Composer drafts on this device, one localStorage entry per signed-in person
@@ -215,6 +216,7 @@ export function forgetDrafts(userId: string | null) {
       // storage unavailable
     }
   }
+  forgetUserLocalStore(userId, { clearUnscopedPlaces: true });
   for (const listener of forgetListeners) listener(userId);
 }
 

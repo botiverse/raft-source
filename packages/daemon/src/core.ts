@@ -1,6 +1,9 @@
 export { verifyBundledPiBedrock, verifyBundledPiOAuth } from "./bundledPiOAuth";
 export { verifyBundledKimiSdk } from "./drivers/index";
 export { verifyBundledOarHost } from "./oarLoader";
+import { isComputerUpgradeTargetVersion } from "./computerUpgradeTarget";
+import { ComputerUpgradePrefetchWaiter } from "./computerUpgradePrefetch";
+import { collectFeedbackDiagnosticsBundle, type ComputerReportIssueDiagnosticsExporter } from "./feedbackDiagnosticsBundle";
 import { applyDaemonConnectAttemptTimeout } from "./connectAttemptTimeout";
 import {
   observeRuntimeCliVersions,
@@ -19,12 +22,22 @@ import { accessSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { Readable } from "node:stream";
+import type { AccountUsageSnapshot } from "@botiverse/oar";
 import {
+  hydrateRuntimeConfig,
+  runtimeConfigCodexAccess,
+  runtimeConfigToLaunchFields,
   type FeedbackTranscriptSessionLookup,
   runtimeSessionHomeEnvVars,
   createTraceScopeTracer,
   COMPUTER_CAPABILITY_SERVICE_IPC_UNREACHABLE,
   COMPUTER_CAPABILITY_SUPERVISOR_MUTATIONS,
+  COMPUTER_CAPABILITY_UPGRADE_PREFETCH_V1,
+  DAEMON_CAPABILITY_FEEDBACK_DIAGNOSTICS_BUNDLE,
+  type FeedbackDiagnosticsBundleOutcome,
+  clearClockTimeout,
+  setClockTimeout,
+  type ComputerUpgradePrefetchResult,
   clampComputerUpgradeDrain,
   DAEMON_CAPABILITY_COMPUTER_UPGRADE_DRAIN_V1,
   type ComputerUpgradeDrainRequest,
@@ -33,6 +46,7 @@ import {
   errorClassOf,
   formatTraceparent,
   getStaticRuntimeModelSourceSet,
+  isRuntimeRetired,
   noopTracer,
   parseTraceparent,
   RUNTIMES,
@@ -71,6 +85,7 @@ import {
   DAEMON_CAPABILITY_RUNTIME_AUTH_ANTIGRAVITY_LOGOUT,
   DAEMON_CAPABILITY_RUNTIME_UPGRADE,
   DAEMON_CAPABILITY_RUNTIME_INSTALL,
+  DAEMON_CAPABILITY_RUNTIME_PREFLIGHT,
   DAEMON_CAPABILITY_RUNTIME_AUTH_PI,
   DAEMON_CAPABILITY_RUNTIME_AUTH_GROK,
   DAEMON_CAPABILITY_RUNTIME_AUTH_OPENCODE,
@@ -104,18 +119,13 @@ import {
   runtimeAuthLoginRegionFits,
   runtimeAuthOAuthMethodFits,
   runtimeAuthProviderIdFits,
+  runtimeAuthSignsInPerProvider,
+  runtimeHasClosedModelCatalog,
   runtimeAuthSupports,
   isValidMachineDiskStatus,
   DAEMON_CAPABILITY_RUNTIME_OUTCOME_V1,
   DAEMON_CAPABILITY_TASK_CREATE_FRESHNESS,
   FORWARDED_RESOLVE_CAPABILITY,
-  DAEMON_CAPABILITY_RUNTIME_HOST_OAR,
-  DAEMON_CAPABILITY_RUNTIME_HOST_OAR_CODEX,
-  DAEMON_CAPABILITY_RUNTIME_HOST_OAR_CURSOR,
-  DAEMON_CAPABILITY_RUNTIME_HOST_OAR_GROK,
-  DAEMON_CAPABILITY_RUNTIME_HOST_OAR_OPENCODE,
-  DAEMON_CAPABILITY_RUNTIME_HOST_OAR_PI,
-  DAEMON_CAPABILITY_RUNTIME_HOST_OAR_CLAUDE,
   DAEMON_CAPABILITY_AGENT_CONTEXT_VIEW_V0,
   DAEMON_CAPABILITY_AGENT_CONTEXT_SEARCH_V0,
   DAEMON_CAPABILITY_AGENT_CONTEXT_VIEW_CODEX_ROOT_V1,
@@ -125,28 +135,51 @@ import {
   DAEMON_CAPABILITY_AGENT_CONFIG_INTERRUPT,
   DAEMON_CAPABILITY_AGENT_FOCUS_V1,
   DAEMON_CAPABILITY_CODEX_SERVICE_TIER_V1,
+  DAEMON_CAPABILITY_CODEX_ACCESS_V1,
+  DAEMON_CAPABILITY_RUNTIME_PI_SDK,
   DAEMON_CAPABILITY_CONTROL_START_CATCHUP_V1,
+  DAEMON_CAPABILITY_CATCHUP_NEWEST_FIRST_V1,
+  DAEMON_CAPABILITY_DELIVERY_HOLD_V1,
+  DAEMON_CAPABILITY_DELIVER_ACK_ON_TAKE_V1,
   DAEMON_CAPABILITY_MODEL_LIMITS_REPORT_V1,
   DAEMON_CAPABILITY_TURN_END_COMPACTION_V2,
+  DAEMON_CAPABILITY_WAKE_RECYCLE_WARM_V2,
   DAEMON_CAPABILITY_CONSTRUCTED_INIT_V1,
   DAEMON_CAPABILITY_PROC_STOP,
   DAEMON_CAPABILITY_COMPUTER_CHECKS,
   isValidProcName,
   type ProcJobStopOutcome,
   PROC_JOBS_SNAPSHOT_PROTOCOL_VERSION,
+  DAEMON_CAPABILITY_WORKER_STOP,
+  WORKER_STOPPED_BY_PATTERN,
+  DAEMON_CAPABILITY_WORKER_EVENTS,
+  DAEMON_CAPABILITY_WORKER_ENDING_NOTE,
+  DAEMON_CAPABILITY_WORKER_END_REPORT,
+  DAEMON_CAPABILITY_WORKER_HOLDINGS,
+  SERVER_CAPABILITY_WORKER_END_REPORT,
+  DAEMON_CAPABILITY_WORKER_WAIT_SIGNALS,
+  SERVER_CAPABILITY_WORKER_EVENTS_V1,
+  safeParseWorkerEventsAck,
+  WORKERS_SNAPSHOT_CHANGE_DELAY_MS,
+  WORKERS_SNAPSHOT_IDLE_INTERVAL_MS,
+  WORKERS_SNAPSHOT_LIVE_INTERVAL_MS,
+  WORKERS_SNAPSHOT_PROTOCOL_VERSION,
   SERVER_CAPABILITY_RUNTIME_OUTCOME_ACK_V1,
   SERVER_CAPABILITY_AGENT_SEND_INTENT_V1,
   SERVER_CAPABILITY_TURN_ENDED_V1,
+  SERVER_CAPABILITY_DELIVERY_HOLD_V1,
   SERVER_CAPABILITY_INBOX_ROWS_V1,
   SERVER_CAPABILITY_STICKY_FAILURE_REASONS_V1,
   SERVER_CAPABILITY_RUNTIME_CREDENTIALS_CHANGED_V1,
   SERVER_CAPABILITY_RUNTIME_UPGRADE_V1,
   SERVER_CAPABILITY_RUNTIME_UPDATE_CHECK_V1,
+  SERVER_CAPABILITY_RUNTIME_AUTH_LAST_ACCOUNT_V1,
   SERVER_CAPABILITY_RUNTIME_INSTALL_V1,
   SERVER_CAPABILITY_RUNTIME_READINESS_V1,
   runtimeAuthRuntimeFor,
   runtimeAuthStatusOnly,
   SERVER_CAPABILITY_TASK_WRITE_LANDING_V1,
+  SERVER_CAPABILITY_NO_SESSION_SEND_V1,
   SERVER_CAPABILITY_IDLE_TASK_REMINDER_V1,
   SERVER_CAPABILITY_RUNTIME_DETECTION_ASYNC_V1,
   type RuntimeDetectionReport,
@@ -155,12 +188,14 @@ import {
   SERVER_CAPABILITY_MIGRATION_BACKUP_IGNORE_SOURCES_V1,
   SERVER_CAPABILITY_MIGRATION_IGNORED_PARTIAL_V1,
   SERVER_CAPABILITY_MIGRATION_SKIPPED_UNREADABLE_V1,
+  SERVER_CAPABILITY_MIGRATION_IGNORE_LINES_NOT_APPLIED_V1,
   SERVER_CAPABILITY_MIGRATION_USER_IGNORE_RECEIPT_V1,
   SERVER_CAPABILITY_MIGRATION_SOURCE_DRAIN_PROGRESS_V1,
   type AgentMigrationSourceDrainWaitingFor,
   MIGRATION_USER_IGNORE_WRITE_FAILED,
   type AgentMigrationUserIgnoreAdditionsReceipt,
   type AgentStartNotSpawnedReason,
+  type AgentMessage,
 } from "@botiverse/raft-shared";
 import {
   RUNTIME_OUTCOME_OUTBOX_DIR_NAME,
@@ -178,7 +213,17 @@ import {
   APP_SOURCE_TRACE_IDENTITY_KEYS,
 } from "@botiverse/raft-shared/src/appRuntimeTrace";
 import { systemCaTrustTraceAttrs } from "@botiverse/raft-shared/src/systemTrust";
-import { setAgentProcJobManager, setAgentProxyServerChecksTaskWriteLanding } from "./agentCredentialProxy";
+import { fetchAgentApiAsAgent, setAgentProcJobManager, setAgentProxyCallerCheck, setAgentProxyServerAcceptsNoSessionSend, setAgentProxyServerChecksTaskWriteLanding, setAgentProxyWorkerScope } from "./agentCredentialProxy";
+import {
+  dormantRunnerCredentialIds,
+  endAgentDormancy,
+  endAllDormancy,
+  endDormancyForRefusedCredential,
+  installDormantLaunches,
+  isDormantRunnerCredential,
+  noteProcJobExited,
+} from "./agentDormantLaunch";
+import { ProxyCallerCheck } from "./agentProxyCallerCheck";
 import {
   expiringRunnerCredentialCount,
   heldRunnerCredentialIdsWithRenewals,
@@ -191,15 +236,30 @@ import { revokeRunnerCredentialById } from "./runnerCredentialRevoke";
 import { daemonRunsProcJobs, ProcJobManager, procStopReasonForAgentStop, readProcMemoryMaxBytes, type ProcStopReason } from "./procJobs";
 import { AgentProcessManager, classifySpawnFailure, StaleDispatchError, type RuntimeProcessGate } from "./agentProcessManager";
 import { AgentEnvVarsNotAllowedError, OarOnlyStartError } from "./spawnFailureErrors";
-import { AgentConfigRevisions } from "./agentConfigRevisions";
-import { AgentHostRouter, runtimeLabel } from "./agentHost/agentHostRouter";
+import type { AgentConfigRevisions } from "./agentConfigRevisions";
+import { AgentSessionState } from "./agentSessionState";
+import { RuntimeProcessLedgerService } from "./runtimeProcessLedgerService";
+import { ProviderLimitLedgerService } from "./providerLimitLedgerService";
+import { ServerStartLedgerService } from "./serverStartLedgerService";
+import { AgentReportsService } from "./agentReportsService";
+import { AgentRuntimeProfileService } from "./agentRuntimeProfileService";
+import { FeedbackUploadService } from "./feedbackUploadService";
+import { AgentContextViewService } from "./agentContextView/agentContextViewService";
+import { AgentTranscriptService } from "./agentTranscriptService";
+import { AgentWorkspaceService } from "./agentWorkspaceService";
+import { AgentHostRouter } from "./agentHost/agentHostRouter";
 import { ComputerUpgradeDrainChannel, type ComputerUpgradeDrainPaths } from "./computerUpgradeDrain";
 import { clampAgentDrainDeadlineMs, type AgentDrainSummary } from "./agentDrain";
 import type { AgentNotIdleReason } from "./agentIdle";
-import type { AgentLifecycleHost } from "./agentHost/agentLifecycleHost";
-import { isOarHostEnabled, isOarRuntimeSupportedOnPlatform, OAR_HOST_DISABLED_ENV, OarAgentHost, type OpenOarSession } from "./agentHost/oarAgentHost";
-import { ExitStreaks } from "./planExit";
-import { getDriver, resolveKimiHome, runtimeIdsShippedWithComputer } from "./drivers/index";
+import type { AgentDeliveryContext, AgentLifecycleHost } from "./agentHost/agentLifecycleHost";
+import { isOarRuntimeSupportedOnPlatform, oarHostSwitchStartupRefusal, OarAgentHost, type OpenOarSession } from "./agentHost/oarAgentHost";
+import { formatAgentMessageVisibleTarget } from "./agentVisibleDeliveryLedger";
+import { WorkerHost } from "./worker/workerHost";
+import { workerProxyScopeProvider } from "./worker/workerProxyScopeProvider";
+import { WorkerItemWake } from "./worker/workerItemWake";
+import { WorkerFocus } from "./worker/workerFocus";
+import { WorkerHandBackRelay } from "./worker/workerHandBackRelay";
+import { getDriver, resolveKimiHome, runtimeIdsShippedWithComputer, tryGetDriver } from "./drivers/index";
 import type { RuntimeDriver, RuntimeProbeResult, RuntimeProbeUnavailableReason } from "./drivers/types";
 import { readCommandVersion, resolveCommandOnPath } from "./drivers/probe";
 import {
@@ -240,6 +300,7 @@ import {
   getActiveTraceContext,
   NO_JITTER,
   runWithActiveSpan,
+  withCanonicalTraceAttributes,
   type TraceJitter,
 } from "@botiverse/raft-trace-client";
 import { DaemonTraceBundleUploader } from "./traceBundleUpload";
@@ -247,22 +308,29 @@ import { flushWithinBound, isStartFailureFrame, StartFailureFlushScheduler, stop
 import { acceptServerTraceUploadUrl, resolveMachineTraceUploadUrl, resolveTraceUploadUrl, type ServerTraceUploadUrlRejection } from "./traceUploadUrl";
 import { ProbeGate } from "./probeGate";
 import { ServerFeaturesRefresh, type ServerFeaturesRefreshOptions } from "./serverFeaturesRefresh";
-import { cursorSdkAvailable, loadOarOpencodeProviderAuth, loadOarPiProviderAuth, loadOarQwenProviderAuth, loadOarRuntime, piRpcAvailable } from "./oarLoader";
+import { oarRuntimeHostCapabilities, runtimeCapabilityReport, type OarHostFacts } from "./runtimeCapabilityReport";
+import { cursorSdkAdvertised, cursorSdkAvailable, loadOarOpencodeProviderAuth, loadOarPiProviderAuth, loadOarQwenProviderAuth, loadOarRuntime, piRpcAvailable } from "./oarLoader";
 import { OPENCODE_LOGIN_TIMEOUT_MS, OPENCODE_SIGN_IN_IDLE_MS, OPENCODE_SIGN_IN_TIMEOUT_MS, OpencodeSignIn } from "./runtimeAuth/opencodeProviderSignIn";
 import { piSignInDeviceId, piSignInPaths } from "./runtimeAuth/piSignInStore";
-import { RuntimeAuthHost, runtimeAuthRunsOn, runtimeAuthRuntimesReadBy } from "./runtimeAuth/runtimeAuthHost";
+import { RuntimeAuthHost, RUNTIME_AUTH_OAR_ENV, runtimeAuthRunsOn, runtimeAuthRuntimesReadBy } from "./runtimeAuth/runtimeAuthHost";
 import { RuntimeUpgradeHost } from "./runtimeUpgrade";
 import { RuntimeInstallHost } from "./runtimeInstall";
+import { RuntimePreflightHost } from "./runtimePreflight";
+import { configureKimiNative, isKimiNativeReady, isKimiNativeSupportedTarget, verifyKimiNativeAtStartup } from "./runtimeNative/kimiNative";
+import { configureCursorSdk, verifyCursorSdkAtStartup } from "./runtimeNative/cursorSdk";
+import { cursorSdkDaemonHooks, type CursorSdkWaitingAgents } from "./runtimeNative/cursorSdkWiring";
+import { singleExecutableHost } from "./oarLoader";
 import { loadKimiSdkAuth, readKimiCodeSignInStatus } from "./runtimeAuth/kimiSdkAuth";
 import { readKimiSdkUsage } from "./runtimeAccountUsage/kimiSdkUsage";
-import { RuntimeModelSourceCache, type RuntimeModelCacheRead } from "./runtimeModels/modelSourceCache";
+import { RUNTIME_MODEL_CACHE_FRESH_MS_BY_RUNTIME, RuntimeModelSourceCache, type RuntimeModelCacheRead } from "./runtimeModels/modelSourceCache";
 import { OarSkillCatalog } from "./runtimeSkills/oarSkills";
 import { RAFT_HOME_ENV, SLOCK_HOME_ENV, listLegacyRaftStatePaths, resolveRaftHome, resolveRaftHomePath } from "./raftHome";
+import { buildRuntimeErrorDiagnosticEnvelope } from "./runtimeErrorDiagnostics";
 import { regenerateExistingOpencliWrappers, removeStaleAgentTokenFiles } from "./drivers/cliTransport";
 import { migrateAllLegacyBridgeArtifacts } from "./legacyBridgeArtifacts";
 import { isLegacyMachineKey, legacyCredentialExposureForReady, recordLegacyCredentialExposure } from "./legacyCredentialExposure";
 import { daemonFetch } from "./daemonFetch";
-import { computerUpgradeInstallerReportOfError, parseComputerUpgradeInstallerReport } from "@botiverse/raft-shared";
+import { COMPUTER_UPGRADE_ALREADY_RUNNING_CODE, computerUpgradeAlreadyRunningOfError, computerUpgradeInstallerReportOfError, parseComputerUpgradeInstallerReport } from "@botiverse/raft-shared";
 import { assertLegacyDaemonKeyNotAdoptedByComputer } from "./computerMigrationGuard";
 import { PROCESS_MEMORY_TRACE_ATTRS, serviceMemoryAttrs, startProcessMemoryReporter } from "./processMemory";
 import { readMachineMemoryStatus } from "./machineMemory";
@@ -282,6 +350,7 @@ import {
   type RaftDiskFootprint,
 } from "./raftDiskJanitor";
 import type { AgentMigrationExportProgress } from "./agentMigrationExport";
+import { AgentMigrationObjectStoreEntryCountLimitError } from "./agentMigrationObjectStoreBundle";
 import { AgentMigrationUserIgnoreWriteError, writeAgentMigrationUserIgnoreAdditions } from "./agentMigrationUserIgnore";
 import {
   AgentMigrationChunkDigestMismatchError,
@@ -292,6 +361,7 @@ import {
   missingAgentMigrationChunks,
   stageAndCommitAgentMigrationResumableBundle,
   streamAgentMigrationResumableBundle,
+  assertAgentMigrationWorkspaceMayFit,
   validateAgentMigrationControlManifest,
   verifyAndStoreAgentMigrationChunk,
   type AgentMigrationControlChunk,
@@ -308,10 +378,15 @@ import { readSecretFileSync } from "./secretFile";
 import { RecentDeliveryIds } from "./recentDeliveryIds";
 import { CredentialDiskWatch, type CredentialDiskWatchDeps } from "./credentialDiskWatch";
 import { RUNTIME_READINESS_FILE, RuntimeReadinessStore } from "./runtimeReadinessStore";
+import { credentialTrialsFor, credentialTrialVerdictOfHealth, type CredentialTrialProbe } from "./credentialTrials";
 import { runSecurityCommand } from "./credentialSource";
 import { ambientProcessEnv } from "./processEnvPatch";
 import { DAEMON_MIGRATION_TRANSPORT_CAPABILITIES } from "./migrationTransportCapabilities";
+import { isAccountUsageQuotaLookupEligible, isKimiManagedQuotaPool, ownProviderLimitCredentialKey, providerLimitPoolForConfig, sharedProviderLimitCredentialKey, type ProviderLimitCredentialKey, type ProviderLimitLedger } from "./providerLimitLedger";
+import { providerLimitBackoffDelayMs } from "./runtimeErrorDeliveryPolicy";
+import { wireAccountQuotaStatus, type AccountUsageQuotaStatus } from "./runtimeAccountUsage/oarAdapter";
 import {
+  KIMI_READ_ONLY_USAGE_ENV,
   createRuntimeAccountUsageCollector,
   type RuntimeAccountUsageCollector,
 } from "./runtimeAccountUsage/collector";
@@ -455,6 +530,68 @@ function logLimitResetAnswer(
 }
 
 /** The most limit resets any account in a usage snapshot reports (Codex); absent when none reports a count. */
+const LEGACY_ACCOUNT_USAGE_RESET_READ_TIMEOUT_MS = 15_000;
+
+/**
+ * #proj-runtime:#95: read live account-usage windows after a legacy runtime
+ * hits `quota_exhausted` without reporting `resetsAt`. Matches the OAR host's
+ * `#proj-runtime:#75` lookup and `collector.ts`'s Kimi SDK fallback.
+ */
+async function readLegacyAccountUsageForQuotaReset(
+  provider: RuntimeAccountUsageProvider,
+  config: AgentConfig,
+): Promise<AccountUsageSnapshot> {
+  if (!isAccountUsageQuotaLookupEligible(provider, config, providerLimitPoolForConfig(config))) {
+    return { kind: "unsupported" };
+  }
+  const agentEnv = runtimeConfigToLaunchFields(hydrateRuntimeConfig(config)).envVars ?? {};
+  const providerEnv = provider === "antigravity"
+    ? RUNTIME_AUTH_OAR_ENV.antigravity
+    : provider === "kimi"
+      ? KIMI_READ_ONLY_USAGE_ENV
+      : undefined;
+  const env: Record<string, string | null> = { ...providerEnv, ...agentEnv };
+
+  const readKimiViaSdk = async (): Promise<AccountUsageSnapshot> => {
+    const home = resolveKimiHome({ ...ambientProcessEnv(), ...agentEnv });
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const timedOut = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Kimi usage read timed out")), LEGACY_ACCOUNT_USAGE_RESET_READ_TIMEOUT_MS);
+        timer.unref?.();
+      });
+      return await Promise.race([
+        readKimiSdkUsage({
+          status: () => readKimiCodeSignInStatus(home),
+          getManagedUsage: async () => (await loadKimiSdkAuth(home)).getManagedUsage(),
+        }),
+        timedOut,
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  if (provider === "kimi" && config.runtime === "kimi-sdk") {
+    return readKimiViaSdk();
+  }
+  const runtime = await loadOarRuntime(provider);
+  if (!runtime.installation || !runtime.accountUsage) {
+    return provider === "kimi" ? readKimiViaSdk() : { kind: "unsupported" };
+  }
+  const installation = provider === "antigravity" && Object.keys(env).length > 0
+    ? await runtime.installation({ env })
+    : await runtime.installation();
+  if (installation.kind !== "available") {
+    return provider === "kimi" ? readKimiViaSdk() : { kind: "unsupported" };
+  }
+  return runtime.accountUsage(installation, {
+    ...(Object.keys(env).length > 0 ? { env } : {}),
+    timeoutMs: LEGACY_ACCOUNT_USAGE_RESET_READ_TIMEOUT_MS,
+    limitResetDetails: false,
+  });
+}
+
 function limitResetsAvailableAttr(snapshot: RuntimeAccountUsageSnapshot): { limit_resets_available?: number } {
   const counts = snapshot.accounts.flatMap((account) => (account.limitResetsAvailable === undefined ? [] : [account.limitResetsAvailable]));
   return counts.length === 0 ? {} : { limit_resets_available: Math.max(...counts) };
@@ -467,6 +604,27 @@ function limitResetsAvailableAttr(snapshot: RuntimeAccountUsageSnapshot): { limi
 const DEVICE_SESSION_RETIRE_LATE_FLUSHES_MS = [60_000, 11 * 60_000] as const;
 
 export const DAEMON_CORE_TRACE_ATTR_CONTRACTS = {
+  // #proj-runtime:#125: Antigravity (`agy acp`) synthetic `⚠` CLI notice on a
+  // zero-usage `end_turn`. Privacy boundary: `warning_text` (<= 256 chars,
+  // redacted via redactDiagnosticText) is populated ONLY when runtime is
+  // `antigravity`, zero model usage (no positive usage on `session/prompt` and
+  // no trailing `usage_update`), zero thought/toApp frames, bounded length, and
+  // text starts with `⚠`. Never carries normal conversation content.
+  "daemon.agent.antigravity.synthetic_warning_turn": {
+    spanAttrs: [
+      "agentId",
+      "worker",
+      "launchId",
+      "runtime",
+      "model",
+      "cli_version",
+      "classification",
+      "text_length",
+      "turn_duration_ms",
+      "warning_text",
+      "status",
+    ],
+  },
   // task #1127. Registering this span is also how "never record argument
   // values" stops being a promise: the contract filter drops anything not
   // listed, so a later attempt to attach the stderr body cannot survive.
@@ -492,6 +650,33 @@ export const DAEMON_CORE_TRACE_ATTR_CONTRACTS = {
       "rejected_count",
       "reason",
       "http_status",
+    ],
+  },
+  // A move's stop on its source: how many of the agent's Workers ended
+  // `parent_moved`, whether the 20 s bound cut the wait, and how long it took.
+  "daemon.migration_transport.source_workers_ended": {
+    spanAttrs: [
+      "migration_ref",
+      "role",
+      "transfer_kind",
+      "stage",
+      "count",
+      "timed_out",
+      "waited_ms",
+    ],
+  },
+  // The early workspace size check on a migration source: outcome, walk time
+  // and totals only; the filter keeps a path from being attached.
+  "daemon.migration_transport.size_check": {
+    spanAttrs: [
+      "migration_ref",
+      "role",
+      "transfer_kind",
+      "stage",
+      "outcome",
+      "duration_ms",
+      "entry_count",
+      "bytes",
     ],
   },
   // task #17: web login / logout. Runtime, outcome and counts only; the
@@ -522,11 +707,40 @@ export const DAEMON_CORE_TRACE_ATTR_CONTRACTS = {
   // the updater output's length only. Never the output, a path or a detail.
   "daemon.runtime.upgrade": { spanAttrs: ["runtime", "outcome", "from_version", "to_version", "version", "exit_code", "reason", "code", "duration_ms", "output_length"] },
   "daemon.runtime.upgrade.message_dropped": { spanAttrs: ["type"] },
-  // Install on the web (runtimeInstall.ts): the plan's kind, reason and step
-  // count, the outcome's kind, version and the installer output's length only.
-  // Never a step, the output, a path or OAR's detail.
-  "daemon.runtime.install.plan": { spanAttrs: ["runtime", "outcome", "reason", "step_count", "duration_ms"] },
-  "daemon.runtime.install": { spanAttrs: ["runtime", "outcome", "version", "exit_code", "reason", "code", "duration_ms", "output_length"] },
+  // Install on the web (runtimeInstall.ts): the Computer's target (platform-arch),
+  // the plan's kind, reason and step count; the outcome's kind, version and the
+  // installer output's length; for a failed install the check that failed
+  // (reason, OAR's probe_code), OAR's own reason as received (oar_reason,
+  // bounded; absent when OAR gave none, #proj-raft-computer:#165) and
+  // output_tail, the output's last 2 KB after
+  // redactDiagnosticText (#proj-raft-computer:#164); an internal error's class.
+  // Never a step, the raw output, a path or OAR's detail.
+  "daemon.runtime.install.plan": { spanAttrs: ["runtime", "target", "outcome", "reason", "step_count", "duration_ms"] },
+  // Migration preflight (runtimePreflight.ts): the runtime and the answer's kind only.
+  "daemon.runtime.preflight": { spanAttrs: ["runtime", "outcome", "duration_ms"] },
+  "daemon.runtime.preflight.message_dropped": { spanAttrs: ["type"] },
+  // The pinned native Kimi build (runtimeNative/kimiNative.ts) records here too,
+  // install_source "native_pinned": why it ran (trigger: oar_launch /
+  // install_button / server_push, or verify), the cause it replaced (previous),
+  // the step that failed (download, verify_zip, unpack, verify_binary, place,
+  // cleanup, start, verify_installed) and a closed reason, the HTTP status,
+  // whether a response came at all, its cf-ray id, bytes received, and the
+  // count of failed installs in a row (consecutive_failures, on
+  // lost_after_install), and how many stale *.part temp files the install
+  // removed first (stale_parts_removed). Never a URL, a path or a header other
+  // than cf-ray.
+  "daemon.runtime.install": {
+    spanAttrs: [
+      "runtime", "outcome", "version", "exit_code", "reason", "code", "duration_ms", "output_length",
+      "install_source", "trigger", "previous", "target", "step", "http_status", "response", "cf_ray", "bytes", "cleanup_errors",
+      "consecutive_failures", "stale_parts_removed",
+      // Install on the web (runtimeInstall.ts), a failed or errored install: see daemon.runtime.install.plan above.
+      "probe_code", "oar_reason", "output_tail", "error_class",
+      // The Cursor SDK (runtimeNative/cursorSdk.ts, install_source "npm_pinned"): the npm package that
+      // failed, and the registry hosts tried before the last one with their closed reasons.
+      "package", "failed_candidates",
+    ],
+  },
   "daemon.runtime.install.message_dropped": { spanAttrs: ["type"] },
   // Qwen Code's provider list and connect: the provider id (Qwen's menu id),
   // the outcome and OAR's error kind. Never the key, an endpoint or a model.
@@ -536,11 +750,12 @@ export const DAEMON_CORE_TRACE_ATTR_CONTRACTS = {
   // released on that runtime's shared credential (invalid records, provider
   // limit and the waits it armed). Counts and closed reasons only.
   "daemon.runtime_auth.credentials_changed.listener_failed": { spanAttrs: ["runtime", "reason"] },
-  // Reconciler step 15: an invalid credential released because its source
-  // changed on disk. The runtime and kinds only: never a path (a home path
-  // can hold a user name), a digest or content.
+  // Reconciler step 15: an invalid credential (and its provider limits)
+  // released because its source changed on disk. The runtime, kinds and
+  // counts only: never a path (a home path can hold a user name), a digest or
+  // content.
   "daemon.credential.disk_change_release": {
-    spanAttrs: ["runtime", "credential_key_kind", "source_kind", "release_cause", "credential_invalid_released", "credential_invalid_reason"],
+    spanAttrs: ["runtime", "credential_key_kind", "source_kind", "release_cause", "credential_invalid_released", "credential_invalid_reason", "provider_limits_released"],
   },
   // Reconciler step 15: a released credential signs in as another account,
   // so the live process restarts. Booleans only: never an account id.
@@ -812,6 +1027,9 @@ export const DAEMON_CORE_TRACE_ATTR_CONTRACTS = {
       "failure_reason",
       "failure_classification",
       "session_id_present",
+      "runtime_error_class",
+      "runtime_error_fingerprint",
+      "runtime_error_http_status",
     ],
   },
   "daemon.runtime.node_host_launch": {
@@ -1088,15 +1306,6 @@ export const DAEMON_CORE_TRACE_ATTR_CONTRACTS = {
   "pi.session.rotation_failed": {
     spanAttrs: ["agentId", "launchId", "runtime", "stage", "outcome", "error_class", "error_code"],
   },
-  // task #triage:#431: Pi continued (or, a second time in the turn, surfaced) an empty
-  // `finish_reason: error` stop after tool results. Closed outcomes and error classes; the
-  // session id is hashed by the sink; never message or error text.
-  "daemon.pi.provider_finish_error.continued": {
-    spanAttrs: [
-      "agentId", "launchId", "runtime", "provider_id", "model_id", "session_id", "session_id_present",
-      "outcome", "error_class",
-    ],
-  },
   // Task #1310: one row per Pi provider call (drivers/piProviderCallTracker.ts).
   // Closed sets and bucketed durations only; never a URL, header, body or error text.
   "daemon.pi.provider_call.ended": {
@@ -1207,6 +1416,8 @@ export const DAEMON_CORE_TRACE_ATTR_CONTRACTS = {
       "error_code",
       "upstream_error_code",
       "http_status",
+      // early|late, on a size failure: before the agent stopped (the estimate) or while/after packing.
+      "size_check",
     ],
   },
   "daemon.migration_transport.resumable": {
@@ -1302,11 +1513,18 @@ export {
   scanWorkspaceDirectories,
 } from "./workspaces";
 
-export const DAEMON_CLI_USAGE = "Usage: slock-daemon --server-url <url> --api-key-file <path>";
+export const DAEMON_CLI_USAGE = "Usage: slock-daemon --server-url <url> --api-key-file <path> [--computer-version <version>]";
 
 export interface ParsedDaemonCliArgs {
   serverUrl: string;
   apiKey: string;
+  /**
+   * `--computer-version`: the Computer version this daemon reports in `ready`,
+   * for a plain daemon run from a workspace (raftdev). The server holds agents
+   * on a machine that reports none (its built-in version floor). A Computer
+   * passes COMPUTER_VERSION to DaemonCore directly instead.
+   */
+  computerVersion?: string;
 }
 
 function runtimeDetectionSignature(detection: { ids: readonly string[]; versions: Readonly<Record<string, string>> }): string {
@@ -1417,6 +1635,13 @@ async function waitForRunnerCredentialRetry(): Promise<void> {
   await waitForAmbientBackoff(RUNNER_CREDENTIAL_MINT_RETRY_DELAY_MS);
 }
 
+// refusal-ok: the target's control poll treats every 404 and 409 as "poll
+// again", bounded by the lease: 409 migration_control_manifest_missing is the
+// one it waits for. The final ones (404 migration_missing, 409
+// migration_resumable_protocol_required / _source_machine_mismatch / _not_active)
+// also poll until the lease ends; any other status (410, 401, 400, 403, ...)
+// stops it at once.
+// Telling them apart needs those codes listed: a follow-up, not this slice.
 function isRetryableMigrationObjectStoreDownloadStatus(status: number): boolean {
   return status === 404
     || status === 408
@@ -1426,6 +1651,8 @@ function isRetryableMigrationObjectStoreDownloadStatus(status: number): boolean 
     || status >= 500;
 }
 
+// refusal-ok: retryNotFound is set only for a chunk GET on the object store's
+// signed URL (not Raft's wire), where a 404 is an object not visible yet.
 function isRetryableResumableMigrationStatus(status: number, retryNotFound: boolean): boolean {
   return (retryNotFound && status === 404)
     || status === 408
@@ -1605,6 +1832,9 @@ function systemErrorCode(value: unknown): string | null {
   return typeof code === "string" && /^E[A-Z0-9_]{1,40}$/.test(code) ? code : null;
 }
 
+// refusal-ok: the daemon's own transfer failure codes, which it reports to the
+// Server. A Server code in this set (migration_lease_expired, ...) is relayed
+// upper-cased as the failure's code; the daemon does not branch on it.
 const RESUMABLE_MIGRATION_SPECIFIC_ERROR_CODES = new Set([
   "MIGRATION_OBJECT_STORE_ENTRY_COUNT_LIMIT_EXCEEDED",
   "MIGRATION_WORKSPACE_ALREADY_EXISTS",
@@ -1629,6 +1859,8 @@ type MigrationTraceStage =
   | "lease"
   | "user_ignore"
   | "source_drain"
+  | "source_workers_ended"
+  | "size_check"
   | "source_quiesce"
   | "control_register"
   | "control_wait"
@@ -1715,6 +1947,22 @@ async function migrationStepResponseError(
   );
 }
 
+/**
+ * A move's stop gives the source agent's Workers this long, all of them
+ * together and their dispose included, to end `parent_moved`: their repos
+ * read, their end items written, their kept `workers-ended/` saved. The pack
+ * walk starts after it whatever is left.
+ */
+export const MIGRATION_SOURCE_WORKERS_END_MAX_MS = 20_000;
+
+/** Size failures thrown by the early check (assertAgentMigrationWorkspaceMayFit), before the source agent stopped. */
+const earlySizeCheckFailures = new WeakSet<object>();
+
+const MIGRATION_SIZE_FAILURE_CODES = new Set([
+  "MIGRATION_OBJECT_STORE_BUNDLE_TOO_LARGE",
+  "MIGRATION_OBJECT_STORE_ENTRY_COUNT_LIMIT_EXCEEDED",
+]);
+
 function migrationObjectStoreFailureTraceAttrs(err: unknown): Record<string, unknown> {
   if (err instanceof MigrationStepResponseError) {
     return {
@@ -1725,9 +1973,14 @@ function migrationObjectStoreFailureTraceAttrs(err: unknown): Record<string, unk
     };
   }
   const message = err instanceof Error ? err.message : String(err);
+  const errorCode = /^(MIGRATION_[A-Z0-9_]+)/.exec(message)?.[1];
   return {
     stage: "transfer",
-    error_code: /^(MIGRATION_[A-Z0-9_]+)/.exec(message)?.[1],
+    error_code: errorCode,
+    // early: before the agent stopped, from the estimate; late: while or after packing.
+    ...(errorCode && MIGRATION_SIZE_FAILURE_CODES.has(errorCode)
+      ? { size_check: typeof err === "object" && err !== null && earlySizeCheckFailures.has(err) ? "early" : "late" }
+      : {}),
   };
 }
 
@@ -1805,6 +2058,14 @@ const MODEL_CATALOG_RECONNECT_MIN_INTERVAL_MS = 30 * 60_000;
  * throttle alone would re-spawn every runtime CLI on every reconnect.
  */
 const MODEL_CATALOG_RECONNECT_MIN_START_INTERVAL_MS = 5 * 60_000;
+/**
+ * #proj-runtime:#121: periodic refresh cadence for runtimes declaring a strict
+ * closed model catalog (`RuntimeInfo.closedModelCatalog`). Catches server-side
+ * model retirement on long-lived Computers before any agent cold-starts.
+ */
+const MODEL_CATALOG_CLOSED_REFRESH_INTERVAL_MS = 6 * 60 * 60_000;
+/** Coalesce back-to-back `model_unsupported` failures from sibling agents on one runtime. */
+const MODEL_UNSUPPORTED_CATALOG_REFRESH_COOLDOWN_MS = 60_000;
 const MODEL_CATALOG_MAX_MODELS = 300;
 const MODEL_CATALOG_MAX_ID_LENGTH = 200;
 const MODEL_CATALOG_MAX_LABEL_LENGTH = 80;
@@ -1832,7 +2093,13 @@ export function runtimeModelCatalogFrame(
 ): Extract<MachineToServerMessage, { type: "machine:runtime_models:catalog" }> | null {
   const models = outcome.kind === "live" ? sanitizeCatalogModels(outcome.value.models) : [];
   if (models.length > 0) return { type: "machine:runtime_models:catalog", runtime, models };
-  if (authoritative && (outcome.kind === "no_models" || outcome.kind === "live")) {
+  const authRuntime = runtimeAuthRuntimeFor(runtime);
+  if (
+    authoritative
+    && authRuntime !== null
+    && runtimeAuthSignsInPerProvider(authRuntime)
+    && (outcome.kind === "no_models" || outcome.kind === "live")
+  ) {
     return { type: "machine:runtime_models:catalog", runtime, models: [], authoritative: true };
   }
   return null;
@@ -1905,16 +2172,31 @@ export interface DaemonCoreOptions {
   runtimeDetectionDeadlineMs?: number;
   connectionOptions?: Partial<Pick<ConnectionOptions, "inboundWatchdogMs" | "minReconnectDelayMs" | "wsFactory" | "proxyEnv" | "clock">>;
   connectionFactory?: (options: ConnectionOptions) => DaemonConnection;
+  /**
+   * Tests: builds the legacy host. Pass the shared services in `options` on
+   * to it: a host that makes its own (e.g. its own `agentContextViewService`)
+   * leaves core's unbound, so core's View Context then knows no agent. The
+   * same holds for `serverStartLedgerService`: core's then sends no start
+   * result or start failure (nothing binds its server channel), and the
+   * host's own never learns the connection epoch core sets. And for
+   * `providerLimitLedgerService`: core's Cleaner then reads no provider
+   * quota reading (the host observes into its own). And for `sessionState`:
+   * core's process memory sample then counts no agent in process, the OAR
+   * host's launches get no spawn config (no host bound its runner
+   * credential mint), and the OAR host's handbacks never reach the host's
+   * refusal.
+   */
   agentManagerFactory?: (
     sendToServer: (msg: MachineToServerMessage) => void,
     daemonApiKey: string,
-    options?: { dataDir?: string; serverUrl: string; defaultAgentEnvVarsProvider?: DefaultAgentEnvVarsProvider; slockCliPath?: string; slockHome?: string; tracer?: Tracer; daemonInstanceId?: string; appInboxForAgent?: (agentId: string) => AgentAppInboxStore; runtimeProcessGate?: RuntimeProcessGate; connectedServerId?: () => string | null; exitStreaks?: ExitStreaks },
+    options?: { dataDir?: string; serverUrl: string; defaultAgentEnvVarsProvider?: DefaultAgentEnvVarsProvider; slockCliPath?: string; slockHome?: string; tracer?: Tracer; daemonInstanceId?: string; appInboxForAgent?: (agentId: string) => AgentAppInboxStore; runtimeProcessGate?: RuntimeProcessGate; connectedServerId?: () => string | null; sessionState?: AgentSessionState; runtimeProcessLedgerService?: RuntimeProcessLedgerService; providerLimitLedgerService?: ProviderLimitLedgerService; serverStartLedgerService?: ServerStartLedgerService; agentWorkspaceService?: AgentWorkspaceService; agentTranscriptService?: AgentTranscriptService; agentReportsService?: AgentReportsService; agentRuntimeProfileService?: AgentRuntimeProfileService; feedbackUploadService?: FeedbackUploadService; agentContextViewService?: AgentContextViewService },
   ) => AgentProcessManager;
   defaultAgentEnvVarsProvider?: DefaultAgentEnvVarsProvider;
   /**
    * RFC 060: run launches the server asks for (`AgentConfig.runtimeHost:
-   * "oar"`) on OAR sessions, and advertise `runtime-host:oar`. Default on
-   * unless `RAFT_DAEMON_OAR_HOST_DISABLED` is set.
+   * "oar"`) on OAR sessions, and advertise `runtime-host:oar`. Default on;
+   * `false` is a test seam only (no router: every start on the legacy host,
+   * where OAR-only runtimes cannot run).
    */
   oarHost?: boolean;
   /** Seam for tests: how the OAR host opens a session (OAR's `scriptedRuntime`). */
@@ -1938,6 +2220,21 @@ export interface DaemonCoreOptions {
    * web upgrade's `drain` to `onComputerControl`.
    */
   computerUpgradeDrainPaths?: ComputerUpgradeDrainPaths | null;
+  /**
+   * #140: download a pushed upgrade ahead of time (computerUpgradePrefetch.ts).
+   * Set only by a Computer runner whose live service can do it; with it the
+   * daemon advertises COMPUTER_CAPABILITY_UPGRADE_PREFETCH_V1, waits for its
+   * agents to be quiet, then calls this. It never runs what it downloads.
+   */
+  onComputerUpgradePrefetch?: (targetVersion: string, io: { readDiskAvailableBytes(path: string): Promise<number | null> }) => Promise<ComputerUpgradePrefetchResult>;
+  /**
+   * #132: the Computer's report-issue diagnostics packer, bound to THIS
+   * runner's server (only `servers/<its id>/` runner logs go in). Present:
+   * the daemon advertises the diagnostics-bundle capability and answers the
+   * server's request with a time window only. Absent (raw daemon, older
+   * Computer): nothing advertised, the server keeps the runner log tail.
+   */
+  exportComputerReportIssueDiagnostics?: ComputerReportIssueDiagnosticsExporter;
   /** The Computer service's memory sample, carried on this process's memory event. */
   serviceMemorySamplePath?: string | null;
   tracer?: Tracer;
@@ -1955,7 +2252,7 @@ export interface DaemonCoreOptions {
   lifecycleHooks?: {
     onConnect?: () => void;
     onDisconnect?: () => void;
-    onHandshakeRejected?: (event: { statusCode: number; reason: string | null }) => void;
+    onHandshakeRejected?: (event: { statusCode: number; reason: string | null; code?: string | null }) => void;
   };
   /** Remote upgrade v2: summary of the last installer receipt, carried on `ready`. */
   getComputerLastUpgradeReceipt?: () => Promise<ComputerLastUpgradeReceipt | null>;
@@ -2068,8 +2365,12 @@ export interface DaemonCoreOptions {
   runtimeUpgradeHost?: RuntimeUpgradeHost;
   /** A runtime's own installer, run when a person presses Install on the web and confirms (injectable for tests). */
   runtimeInstallHost?: RuntimeInstallHost;
+  /** The migration preflight's answers (injectable for tests). */
+  runtimePreflightHost?: RuntimePreflightHost;
   /** Test seam: one runtime's model detection; production asks the runtime's driver or its static list. */
   runtimeModelDetector?: (runtime: string) => Promise<RuntimeModelSourceOutcome>;
+  /** Test seam: override the periodic closed-catalog refresh interval (default 6 h; 0 disables). */
+  closedModelCatalogRefreshIntervalMs?: number;
   /** Test seam: where the credential disk watch reads (a temp home, a fake timer); production uses the user's home. */
   credentialDiskWatch?: Pick<CredentialDiskWatchDeps, "baseEnv" | "homeDir" | "platform" | "cwd" | "setInterval" | "clearInterval" | "now">;
 }
@@ -2083,6 +2384,22 @@ export type ComputerLifecycleOriginReconcileResult =
       code: "computer_offline" | "computer_lifecycle_completion_ready_pending";
     }
   | { status: "not_adopted" };
+
+/** The closed `code` / `error` of a failed `computer:restart|upgrade` control handler, from its message. */
+function computerControlFailureCode(message: string) {
+  return /(?:^|\b)CONTROL_BUSY(?:\b|:)/.test(message)
+    ? "control_busy"
+    : /(?:^|\b)SELF_RELAUNCH_UNAVAILABLE(?:\b|:)/.test(message)
+      ? "self_relaunch_unavailable"
+      : /(?:^|\b)UPGRADE_START_REJECTED(?:\b|:)/.test(message)
+        ? "upgrade_start_rejected"
+        : /(?:^|\b)UPGRADE_INSTALLER_FAILED(?:\b|:)/.test(message)
+          ? "upgrade_installer_failed"
+          // #140: another request's installer is running; the Server joins this one to it.
+          : /^UPGRADE_ALREADY_RUNNING(?:\b|:)/.test(message)
+            ? COMPUTER_UPGRADE_ALREADY_RUNNING_CODE
+            : "computer_control_failed";
+}
 
 const COMPUTER_LIFECYCLE_ORIGIN_RECONCILE_MAX_ATTEMPTS = 3;
 const COMPUTER_LIFECYCLE_ORIGIN_RECONCILE_RETRY_MS = 50;
@@ -2160,9 +2477,21 @@ export interface ComputerUpgradeStepTrace {
   runners?: number;
 }
 
+/** #140: free bytes where `path` lives, as `machine:disk_status` reads a volume; null when it cannot be read. */
+async function readDiskAvailableBytes(path: string): Promise<number | null> {
+  return (await readVolumeCapacity(path))?.availableBytes ?? null;
+}
+
 export interface ComputerControlContext {
   /** Send the Computer's pending upgrade steps now (the launching runner, before it is stopped). */
   flushUpgradeSteps?: () => void;
+  /**
+   * Upgrade only: send this error as `computer:upgrade:done ok:false` now,
+   * while the handler keeps running (an `unresolved` installer receipt, which
+   * a later receipt for the same request may follow). Same shape as a thrown
+   * error; the handler's own throw still reports the final outcome.
+   */
+  reportUpgradeReceipt?: (error: unknown) => void;
   /** Canonical lifecycle operation identifier. */
   operationId?: string;
   /** Remote upgrade v2: exact target the Server resolved; the installer runs against it. */
@@ -2176,6 +2505,8 @@ export interface ComputerControlContext {
    * the drain channel (`computerUpgradeDrainPaths`).
    */
   drain?: ComputerUpgradeDrainRequest;
+  /** #140: free bytes of the volume holding `path` (as `machine:disk_status` reads it), null when unreadable. */
+  readDiskAvailableBytes?: (path: string) => Promise<number | null>;
 }
 
 export interface MigrationTargetImportView {
@@ -2235,11 +2566,13 @@ export function parseDaemonCliArgs(args: string[]): ParsedDaemonCliArgs | null {
   let serverUrl = "";
   let apiKey = "";
   let apiKeyFile = process.env.SLOCK_DAEMON_API_KEY_FILE ?? "";
+  let computerVersion = "";
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--server-url" && args[i + 1]) serverUrl = args[++i];
     if (args[i] === "--api-key" && args[i + 1]) apiKey = args[++i];
     if (args[i] === "--api-key-file" && args[i + 1]) apiKeyFile = args[++i];
+    if (args[i] === "--computer-version" && args[i + 1]) computerVersion = args[++i].trim();
   }
 
   if (!apiKey && apiKeyFile) {
@@ -2251,7 +2584,7 @@ export function parseDaemonCliArgs(args: string[]): ParsedDaemonCliArgs | null {
   }
 
   if (!serverUrl || !apiKey) return null;
-  return { serverUrl, apiKey };
+  return { serverUrl, apiKey, ...(computerVersion ? { computerVersion } : {}) };
 }
 
 function readBakedDaemonVersion(): string | undefined {
@@ -2335,6 +2668,10 @@ export interface RuntimeDetectionHooks {
  * Shared by the synchronous round and the asynchronous one, which differ only
  * in how a driver is probed.
  */
+function activeDetectionRuntimes() {
+  return RUNTIMES.filter((runtime) => !isRuntimeRetired(runtime.id));
+}
+
 function startRuntimeDetection(tracer: Tracer, hooks: RuntimeDetectionHooks) {
   const ids: string[] = [];
   const versions: Record<string, string> = {};
@@ -2344,17 +2681,15 @@ function startRuntimeDetection(tracer: Tracer, hooks: RuntimeDetectionHooks) {
     surface: "daemon",
     kind: "internal",
     attrs: {
-      known_runtime_count: RUNTIMES.length,
+      known_runtime_count: activeDetectionRuntimes().length,
     },
   });
 
   // A runtime that runs only on the OAR host is offered only where that host
-  // runs it: OAR host enabled and supported on this platform (oarAgentHost.ts).
-  const oarHostEnabled = isOarHostEnabled();
-
+  // runs it: supported on this platform (oarAgentHost.ts).
   /** False when the runtime is not probed at all here (an OAR-only runtime the OAR host cannot run). */
   const shouldProbe = (runtimeId: string, driver: RuntimeDriver): boolean => {
-    if (!driver.oarOnly || (oarHostEnabled && isOarRuntimeSupportedOnPlatform(runtimeId))) return true;
+    if (!driver.oarOnly || isOarRuntimeSupportedOnPlatform(runtimeId)) return true;
     hooks.onRuntimeChecked?.({ runtime: runtimeId, available: false });
     span.addEvent("daemon.runtime.detect.checked", { runtime: runtimeId, outcome: "unavailable", reason: "oar_host_unavailable" });
     return false;
@@ -2456,6 +2791,7 @@ function startRuntimeDetection(tracer: Tracer, hooks: RuntimeDetectionHooks) {
 export function detectRuntimes(tracer: Tracer = noopTracer, hooks: RuntimeDetectionHooks = {}): RuntimeDetection {
   const round = startRuntimeDetection(tracer, hooks);
   for (const runtime of RUNTIMES) {
+    if (isRuntimeRetired(runtime.id)) continue;
     const driver = getDriver(runtime.id);
     if (!round.shouldProbe(runtime.id, driver)) continue;
     let probe: RuntimeProbeResult | null = null;
@@ -2479,6 +2815,7 @@ export function detectRuntimes(tracer: Tracer = noopTracer, hooks: RuntimeDetect
 export async function detectRuntimesAsync(tracer: Tracer = noopTracer, hooks: RuntimeDetectionHooks = {}): Promise<RuntimeDetection> {
   const round = startRuntimeDetection(tracer, hooks);
   for (const runtime of RUNTIMES) {
+    if (isRuntimeRetired(runtime.id)) continue;
     const driver = getDriver(runtime.id);
     if (!round.shouldProbe(runtime.id, driver)) continue;
     let probe: RuntimeProbeResult | null = null;
@@ -2503,9 +2840,9 @@ function readPositiveIntegerEnv(name: string, fallback: number): number {
 }
 
 function formatChannelTarget(msg: ServerToMachineMessage & { type: "agent:deliver" }): string {
-  return msg.message.channel_type === "dm"
-    ? `dm:@${msg.message.channel_name}`
-    : `#${msg.message.channel_name}`;
+  if (msg.message.channel_type === "dm") return `dm:@${msg.message.channel_name}`;
+  if (msg.message.lounge_agent_name) return `lounge:@${msg.message.lounge_agent_name}`;
+  return `#${msg.message.channel_name}`;
 }
 
 /** A runtime-auth request id as the server mints it: a short opaque string. */
@@ -2569,6 +2906,7 @@ function summarizeIncomingMessage(msg: ServerToMachineMessage): string {
     case "machine:runtime:upgrade":
     case "machine:runtime:install_plan":
     case "machine:runtime:install":
+    case "machine:runtime:preflight":
       // Type only: the fields are checked after this line.
       return "";
     case "machine:runtime_auth:login:start":
@@ -2599,6 +2937,16 @@ function summarizeIncomingMessage(msg: ServerToMachineMessage): string {
 type AgentStartMessage = Extract<ServerToMachineMessage, { type: "agent:start" }>;
 type AgentDeliverMessage = Extract<ServerToMachineMessage, { type: "agent:deliver" }>;
 type AgentStartAckMessage = Extract<MachineToServerMessage, { type: "agent:start:ack" }>;
+
+/**
+ * Why this daemon must not start with this environment (the message says what
+ * to change), or null. The constructor throws it; the Computer's runner checks
+ * first and exits EX_CONFIG, so the service marks the server degraded instead
+ * of restarting it.
+ */
+export function daemonStartupConfigRefusal(env: NodeJS.ProcessEnv = process.env): string | null {
+  return oarHostSwitchStartupRefusal(env);
+}
 
 /** RFC 071 outbox: the daemon refused this start locally; no process was created. */
 class LocalStartRefusedError extends Error {
@@ -2685,6 +3033,20 @@ export function migrationSummaryMayReportSkippedUnreadable(
 }
 
 /**
+ * Whether a migration source may name the ignore-file lines it did not apply
+ * (`ignoreLinesNotApplied`). Both ends must accept it, as with
+ * migrationSummaryMayReportSkippedUnreadable: the Server (capability
+ * `migration:ignore-lines-not-applied-v1`) and the target (the source lease's
+ * `targetAcceptsIgnoreLinesNotApplied`). The lines are not applied either way.
+ */
+export function migrationSummaryMayReportIgnoreLinesNotApplied(
+  serverAccepts: boolean,
+  lease: Pick<AgentMigrationTransportLeaseMessage, "targetAcceptsIgnoreLinesNotApplied">,
+): boolean {
+  return serverAccepts && lease.targetAcceptsIgnoreLinesNotApplied === true;
+}
+
+/**
  * A feedback request's `sessionLookup`, read as untrusted JSON: null unless
  * it names a runtime and a model; a session id that is not a string, and any
  * env var the runtime's session directory does not depend on, is dropped.
@@ -2744,11 +3106,18 @@ export class DaemonCore {
    * process manager.
    */
   private readonly agentHosts: AgentLifecycleHost;
+  /** Worker v1: the agents' Workers and their delegations, beside the OAR host their parents run on; null without it. */
+  readonly workerHost: WorkerHost | null = null;
   private uninstallRunnerCredentialRenewer: (() => void) | null = null;
+  private uninstallDormantLaunches: (() => void) | null = null;
   /** Reconciler step 13: a Computer runner's half of a drained web upgrade. */
   private readonly upgradeDrain: ComputerUpgradeDrainChannel | null;
+  /** #140: the pushed upgrade this runner waits to prefetch (null without onComputerUpgradePrefetch). */
+  private readonly upgradePrefetch: ComputerUpgradePrefetchWaiter | null;
   /** RFC 060: this daemon runs OAR launches and advertises `runtime-host:oar`. */
   private readonly oarHostEnabled: boolean;
+  /** #116: the OAR host's agents waiting for the SEA's Cursor SDK install (set once the host exists). */
+  private cursorSdkWaitingAgents: CursorSdkWaitingAgents | null = null;
   private readonly connection: DaemonConnection;
   private readonly runtimeOutcomeOutbox: RuntimeOutcomeOutbox;
   /** RFC 071 outbox: whether the current connection's server acknowledges outbox frames. */
@@ -2788,9 +3157,14 @@ export class DaemonCore {
   /** Serializes the runtime CLI version record writes (one detection at a time). */
   private runtimeCliVersionWrite: Promise<void> = Promise.resolve();
   private catalogPublishInFlight = false;
-  private catalogPublishQueued: { force: boolean } | null = null;
+  private catalogPublishQueued: { force: boolean; runtimes: string[] | null } | null = null;
   private lastCatalogPublish: { atMs: number; runtimeSignature: string } | null = null;
   private lastCatalogRoundStartMs: number | null = null;
+  /** Latest configured runtime seen for each agent on this Computer (for failure-triggered catalog refreshes). */
+  private readonly knownAgentRuntimes = new Map<string, string>();
+  /** Per-runtime throttle for `model_unsupported`-triggered catalog refreshes. */
+  private readonly lastModelUnsupportedRefreshAtMs = new Map<string, number>();
+  private closedCatalogRefreshTimer: ReturnType<typeof setInterval> | null = null;
   private lifecycleOriginRetryTimer: unknown = null;
   private readonly localScheduleRuntime: ReturnType<typeof createBuiltInLocalScheduleRuntime>;
   private readonly appInboxes = new Map<string, AgentAppInboxStore>();
@@ -2888,6 +3262,63 @@ export class DaemonCore {
     this.recordDaemonEvent("daemon.proc.snapshot_sent", { job_count: jobs.length, running_count: jobs.filter((job) => job.state === "running").length });
   }
 
+  private workersSnapshotTimer: ReturnType<typeof setTimeout> | null = null;
+  private workersSnapshotDueAtMs = 0;
+
+  /**
+   * Worker v1 (docs/contracts/worker-snapshot.md): send
+   * `machine:workers:snapshot` in `delayMs`, unless one is already due
+   * sooner (changes in a burst send one, within WORKERS_SNAPSHOT_CHANGE_DELAY_MS
+   * of the first); each send schedules the next: every 15 s while any Worker
+   * lives (the panel's heartbeat), else every 5 minutes.
+   */
+  private scheduleWorkersSnapshot(delayMs: number): void {
+    if (!this.machineStatusReportsEnabled || !this.workerHost) return;
+    const dueAtMs = Date.now() + delayMs;
+    if (this.workersSnapshotTimer !== null) {
+      if (this.workersSnapshotDueAtMs <= dueAtMs) return;
+      clearTimeout(this.workersSnapshotTimer);
+    }
+    this.workersSnapshotDueAtMs = dueAtMs;
+    this.workersSnapshotTimer = setTimeout(() => {
+      this.workersSnapshotTimer = null;
+      this.sendWorkersSnapshot();
+      this.scheduleWorkersSnapshot(this.workerHost?.hasLiveWorkers() ? WORKERS_SNAPSHOT_LIVE_INTERVAL_MS : WORKERS_SNAPSHOT_IDLE_INTERVAL_MS);
+    }, delayMs);
+    this.workersSnapshotTimer.unref?.();
+  }
+
+  /** Every live Worker of every agent (WorkerHost.snapshotRows): in privacy mode without rules, progress lines or task titles. */
+  private sendWorkersSnapshot(): void {
+    const host = this.workerHost;
+    if (!host || !this.connection.connected) return;
+    // The observability fields only to a server that accepts them: an older one's strict parse drops the whole snapshot.
+    const observability = this.serverReadsWorkerEvents;
+    const workers = host.snapshotRows(this.privacyModeOn(), observability, this.workerServerCapabilities);
+    const waiting = observability ? host.snapshotWaiting() : null;
+    this.connection.send({
+      type: "machine:workers:snapshot",
+      snapshot: { protocolVersion: WORKERS_SNAPSHOT_PROTOCOL_VERSION, reportedAt: new Date().toISOString(), workers, ...(waiting ? { waiting } : {}) },
+    });
+    this.recordDaemonEvent("daemon.worker.snapshot_sent", { worker_count: workers.length, ...(waiting ? { waiting_count: waiting.length } : {}) });
+  }
+
+  /** A person's Stop of one Worker from its Workers panel (`agent:worker:stop`); never rejects. */
+  private async stopWorkerForPerson(msg: { requestId: string; agentId: string; worker: string; stoppedBy: string | null }): Promise<void> {
+    let outcome: "stopped" | "not_found" = "not_found";
+    try {
+      const stoppedBy = typeof msg.stoppedBy === "string" && WORKER_STOPPED_BY_PATTERN.test(msg.stoppedBy) ? msg.stoppedBy : null;
+      outcome = this.workerHost ? await this.workerHost.stopByPerson(msg.agentId, msg.worker, stoppedBy) : "not_found";
+    } catch (error) {
+      logger.warn(`[Agent ${msg.agentId}] Stopping a Worker for a person failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    this.connection.send({ type: "agent:worker:stop:result", requestId: msg.requestId, agentId: msg.agentId, worker: msg.worker, outcome });
+    this.recordDaemonEvent("daemon.worker.person_stop_answered", { agentId: msg.agentId, outcome });
+    // A fresh snapshot after every answer, not_found too: it resyncs the server's copy (a Worker it still
+    // listed had ended), so the panel reads the Worker's end at once, not at the next heartbeat.
+    this.scheduleWorkersSnapshot(0);
+  }
+
   /** A person's Stop of one job from the Computer page (`machine:proc_job:stop`); never rejects. */
   private async stopProcJobForOwner(msg: { requestId: string; agentId: string; name: string; stoppedBy: string | null }): Promise<void> {
     const manager = this.procJobManager;
@@ -2917,6 +3348,23 @@ export class DaemonCore {
     this.procJobManager = null;
     setAgentProcJobManager(null);
     await manager.close();
+  }
+
+  /**
+   * Task #113: an agent that now runs Codex in Auto or this Computer's Codex
+   * config may not keep `raft proc` jobs it started with full access (they
+   * run unsandboxed, as the daemon's user): they are stopped, logged.
+   */
+  private stopProcJobsOutsideCodexAccess(agentId: string, config: AgentConfig | null | undefined): void {
+    if (!config) return;
+    let access: string | undefined;
+    try {
+      access = runtimeConfigCodexAccess(hydrateRuntimeConfig(config));
+    } catch {
+      return;
+    }
+    if (!access) return;
+    void this.stopProcJobsForAgent(agentId, "codex_access");
   }
 
   /** Stop every running `raft proc` job of the agent; never rejects. */
@@ -2949,6 +3397,23 @@ export class DaemonCore {
   private readonly coreStartingAgentIds = new Set<string>();
   /** Reconciler step 11: the order of the configs the server sends each agent (shared with both hosts). */
   private readonly configRevisions: AgentConfigRevisions;
+  /** The per-agent session state both agent hosts share (agentSessionState.ts). */
+  private readonly sessionState: AgentSessionState;
+  private readonly runtimeProcessLedgerService: RuntimeProcessLedgerService;
+  /** #proj-raft-computer:#46: the provider-limit ledger every agent host shares (providerLimitLedgerService.ts). */
+  private readonly providerLimitLedgerService: ProviderLimitLedgerService;
+  /** RFC 071 / task #1103: the server starts every agent host shares (serverStartLedgerService.ts). */
+  private readonly serverStartLedgerService: ServerStartLedgerService;
+  /** The agent workspaces every agent host shares: scan, delete, reset, files and skills (agentWorkspaceService.ts). */
+  private readonly agentWorkspaceService: AgentWorkspaceService;
+  /** The reads of an agent's session every agent host shares: transcript, feedback transcript, View Context (agentTranscriptService.ts). */
+  private readonly agentTranscriptService: AgentTranscriptService;
+  /** The reports about the agents every agent host shares: idle sessions, runtime profiles, limits re-send, live CLI versions (agentReportsService.ts). */
+  private readonly agentReportsService: AgentReportsService;
+  /** Where feedback attachments are signed and uploaded, for every host (feedbackUploadService.ts). */
+  private readonly feedbackUploadService: FeedbackUploadService;
+  /** View Context v0 for every host (agentContextView/agentContextViewService.ts); the legacy host binds what it knows of the agents. */
+  private readonly agentContextViewService: AgentContextViewService;
   private readonly coreStartPendingDeliveries = new Map<string, AgentDeliverMessage[]>();
   private readonly recentlyAckedDeliveryIds = new RecentDeliveryIds();
   private readonly acceptedStartDispatches = new Map<string, AgentStartAckMessage>();
@@ -2976,6 +3441,8 @@ export class DaemonCore {
   private readonly runtimeUpgrade: RuntimeUpgradeHost;
   /** Install on the web: the runtime's own installer through OAR, one per runtime at a time (runtimeInstall.ts). */
   private readonly runtimeInstall: RuntimeInstallHost;
+  /** #proj-raft-computer:#135: whether an agent moved here could answer, read only (runtimePreflight.ts). */
+  private readonly runtimePreflight: RuntimePreflightHost;
   /**
    * task #17: the runtimes whose auth status the server reads
    * (SERVER_CAPABILITY_RUNTIME_AUTH_V1: Claude Code and Codex; _V2: all), or
@@ -2984,6 +3451,20 @@ export class DaemonCore {
   private serverRuntimeAuthRuntimes: readonly RuntimeAuthRuntime[] | null = null;
   /** The server answers `server:features:request` (SERVER_CAPABILITY_SERVER_FEATURES_V1). */
   private serverFeaturesCapable = false;
+  /** Worker observability: the server reads `agent:worker:events` and the snapshot's new fields (SERVER_CAPABILITY_WORKER_EVENTS_V1). */
+  private serverReadsWorkerEvents = false;
+  /**
+   * #22: the connected server's capabilities, for the Worker holdings gate and the snapshot's rows
+   * (SERVER_CAPABILITY_WORKER_HOLDINGS_V1); null until its `machine:context` (or one for another server):
+   * the gate then refuses, and the snapshot takes back nothing.
+   */
+  private workerServerCapabilities: readonly string[] | null = null;
+  /**
+   * #136: this connection's server reads delivery holds
+   * (SERVER_CAPABILITY_DELIVERY_HOLD_V1): deliveries go to the hosts with
+   * `ackOnTake`, the OAR host states its holds and hands held deliveries back.
+   */
+  private serverReadsDeliveryHolds = false;
   /** Asks the server for its current flag-derived agent config fields (serverFeaturesRefresh.ts). */
   private readonly serverFeaturesRefresh: ServerFeaturesRefresh;
   /** "On this computer" checks for this runner's server (computerChecks/README.md). */
@@ -2998,12 +3479,18 @@ export class DaemonCore {
   private serverReadsRuntimeInstallable = false;
   /** Upgrade on the web: the server reads `updates` in a status report (SERVER_CAPABILITY_RUNTIME_UPDATE_CHECK_V1). */
   private serverReadsRuntimeUpdates = false;
+  /** Remembered last account on `logged_out`: the server reads `lastAccount` in a status report (SERVER_CAPABILITY_RUNTIME_AUTH_LAST_ACCOUNT_V1). */
+  private serverReadsRuntimeLastAccount = false;
   /** Overlapping model / usage probes for the same key join one run instead of each spawning a CLI (probeGate.ts). Uncapped across keys so no probe waits past the server's request budget. */
   private readonly probeGate = new ProbeGate();
   private readonly runtimeModelCache = new RuntimeModelSourceCache(currentTimeMs);
   private static readonly START_DISPATCH_RECEIPT_CACHE_SIZE = 1_024;
 
   constructor(options: DaemonCoreOptions) {
+    // Before anything starts: e.g. a switch that looks like a rollback and is
+    // not one (RAFT_DAEMON_OAR_HOST_DISABLED) stops startup with the reason.
+    const startupRefusal = daemonStartupConfigRefusal();
+    if (startupRefusal) throw new Error(startupRefusal);
     this.runtimeAbsentRedetectDelayMs = options.runtimeAbsentRedetectDelayMs ?? RUNTIME_ABSENT_REDETECT_DELAY_MS;
     this.runtimeVersionRecheckIntervalMs = options.runtimeVersionRecheckIntervalMs ?? RUNTIME_VERSION_RECHECK_INTERVAL_MS;
     this.options = options;
@@ -3116,11 +3603,13 @@ export class DaemonCore {
       serverReadsUpgradable: () => this.serverReadsRuntimeUpgradable,
       serverReadsInstallable: () => this.serverReadsRuntimeInstallable,
       serverReadsUpdates: () => this.serverReadsRuntimeUpdates,
+      serverReadsLastAccount: () => this.serverReadsRuntimeLastAccount,
       // #proj-raft-computer:#46 stop-gap: agents on the machine-shared login
-      // stop waiting on the old account. The legacy host releases the
-      // sign-in's provider limit in the ledger both hosts share, which ends
-      // the OAR host's waits too; the OAR host keeps no auth state.
-      onCredentialsChanged: (runtime, reason) => this.agentManager.noteRuntimeCredentialsChanged(runtime, reason),
+      // stop waiting on the old account. The sign-in's provider limit is
+      // released in the ledger both hosts share (as the legacy host, which
+      // ends its own waits), which ends the OAR host's waits too; the OAR
+      // host keeps no auth state.
+      onCredentialsChanged: (runtime, reason) => this.providerLimitLedgerService.noteRuntimeCredentialsChanged(runtime, reason),
     });
     this.runtimeUpgrade = options.runtimeUpgradeHost ?? new RuntimeUpgradeHost({
       // The same OAR runtimes the sign-ins load; Pi has none (it answers unsupported before loading).
@@ -3144,6 +3633,38 @@ export class DaemonCore {
       now: currentTimeMs,
       runsHere: (id) => runtimeAuthRunsOn(id, this.platform),
     });
+    this.runtimePreflight = options.runtimePreflightHost ?? new RuntimePreflightHost({
+      readStatus: (id) => this.runtimeAuth.readStatus(id),
+      ledger: () => this.providerLimitLedgerService.ledger,
+      send: (message) => this.connection.send(message),
+      recordEvent: (name, attrs) => this.recordDaemonEvent(name, attrs),
+      now: currentTimeMs,
+    });
+    // The pinned native Kimi build: its installs and start failures land in the
+    // same runtime-install diagnostics (daemon.runtime.install) as the web Install.
+    // When readiness flips (after background install, startup verify, or start failure),
+    // re-emit `ready` while connected so `ready.runtimeCapabilities["kimi-sdk"].oar` stays current.
+    configureKimiNative({
+      raftHome: this.slockHome,
+      recordEvent: (name, attrs, status) => this.recordDaemonEvent(name, attrs, status),
+      onReadyChange: () => {
+        if (this.oarHostEnabled) this.emitReadyIfConnected();
+      },
+    });
+    // #116: the single-file Computer's pinned Cursor SDK (Linux): installs and
+    // load failures in the same diagnostics; readiness re-emits `ready` (the
+    // Cursor route's claims wait for it), and a settled install (ready or
+    // failed) wakes agents that failed a start for it with work waiting
+    // (cursorSdkWiring.ts).
+    configureCursorSdk({
+      raftHome: this.slockHome,
+      recordEvent: (name, attrs, status) => this.recordDaemonEvent(name, attrs, status),
+      ...cursorSdkDaemonHooks({
+        oarHostEnabled: () => this.oarHostEnabled,
+        emitReady: () => this.emitReadyIfConnected(),
+        agents: () => this.cursorSdkWaitingAgents,
+      }),
+    });
     this.appScheduleClock = options.reminderClock ?? systemClock;
     this.lifecycleOriginClock = options.connectionOptions?.clock ?? systemClock;
 
@@ -3162,12 +3683,108 @@ export class DaemonCore {
         this.runtimeOutcomeOutbox.startDecision(agentId, launchId, recoveryGrant),
       waitForCapability: () => this.runtimeOutcomeOutbox.waitForCapability(),
     };
-    // Reconciler step 10b: one record of every agent's crash streaks and
-    // resume failures, for both hosts (planExit.ts): an agent's exits on
-    // either host count into the same streaks.
-    const exitStreaks = new ExitStreaks();
+    // One per-agent session state for both hosts (agentSessionState.ts): an
+    // agent's session specs, config revisions, last session, exit and
+    // stalled-replacement streaks and client sequence hold on either host
+    // (reconciler step 10b: its exits on either host count into the same
+    // streaks). The legacy host gives it its clock.
+    const sessionState = new AgentSessionState({ dataDir: this.agentsDataDir });
+    this.sessionState = sessionState;
+    // Reconciler step 5: one runtime process ledger and orphan sweep for
+    // every host (runtimeProcessLedgerService.ts): the legacy host's
+    // runtimes, OAR's and Workers'. Started with the machine lock; the legacy
+    // host gives it its stop grace and trace.
+    const runtimeProcessLedgerService = new RuntimeProcessLedgerService();
+    this.runtimeProcessLedgerService = runtimeProcessLedgerService;
+    // #proj-raft-computer:#46: one provider-limit ledger for every host and
+    // the daemon's credential checks (providerLimitLedgerService.ts), on the
+    // shared sticky records. The legacy host gives it its clock, waits and trace.
+    const providerLimitLedgerService = new ProviderLimitLedgerService({ sticky: sessionState.exitStreaks.sticky });
+    this.providerLimitLedgerService = providerLimitLedgerService;
+    // RFC 071 / task #1103: one record of accepted launches owing a result
+    // and of parked server wakes for every host (serverStartLedgerService.ts),
+    // with the current connection's epoch (task #365, set from
+    // `machine:context`) and the failed start each agent keeps showing.
+    // The legacy host gives it its server channel, frame counter, clock,
+    // trace and status frame.
+    const serverStartLedgerService = new ServerStartLedgerService();
+    this.serverStartLedgerService = serverStartLedgerService;
+    // One view of the agent workspaces for every host (agentWorkspaceService.ts):
+    // scan, delete and full reset, file browsing and skills. The legacy host
+    // gives it what it holds of each agent and its trace.
+    const agentWorkspaceService = new AgentWorkspaceService({
+      dataDir: this.agentsDataDir,
+      slockHome: this.slockHome,
+      connectedServerId: () => this.localServerId(),
+      oarSkills: new OarSkillCatalog(),
+      sessionState,
+    });
+    this.agentWorkspaceService = agentWorkspaceService;
+    // One reader of the agents' sessions for every host (agentTranscriptService.ts):
+    // the diagnostic and feedback transcripts and View Context. The legacy host
+    // gives it the sessions it holds (its own and the OAR host's), its
+    // settings and its context view.
+    const agentTranscriptService = new AgentTranscriptService({ dataDir: this.agentsDataDir, slockHome: this.slockHome });
+    this.agentTranscriptService = agentTranscriptService;
+    // One source of the reports about the agents for every host
+    // (agentReportsService.ts): the ready frame's idle sessions and runtime
+    // profiles, the limits re-send and the live CLI versions. The legacy host
+    // gives it its processes, restart snapshots and the OAR host's sessions it holds.
+    const agentReportsService = new AgentReportsService();
+    this.agentReportsService = agentReportsService;
+    // One runtime profile for every host (agentRuntimeProfileService.ts): how
+    // one is built for an agent, and its pushes, the OAR host's sessions
+    // included. The legacy host gives it the sessions it holds, its runtime
+    // session home, its server connection and its tracer.
+    const agentRuntimeProfileService = new AgentRuntimeProfileService({ dataDir: this.agentsDataDir, slockHome: this.slockHome });
+    // One place feedback attachments are signed and uploaded for every host
+    // (feedbackUploadService.ts): the transcript outcome, the agent event
+    // tail, the diagnostics bundle and the transcript service's target.
+    // Feedback evidence uploads keep env > default (not the server's choice).
+    // Local privacy mode only; a server's arrives later and is refused per request (feedback_transcript).
+    const feedbackWorkerUrl = resolveMachineTraceUploadUrl(process.env, options.serverUrl, options.privacyMode === true) ?? undefined;
+    const feedbackUploadService = new FeedbackUploadService({
+      serverUrl: options.serverUrl,
+      daemonApiKey: options.apiKey,
+      workerUrl: feedbackWorkerUrl,
+      tracer: this.tracer,
+    });
+    this.feedbackUploadService = feedbackUploadService;
+    // One View Context for every host (agentContextView/): the send index,
+    // availability reports and context view requests. Core reports
+    // availability after each ready; the OAR host hands it its sessions and
+    // the sends the Server accepted. The legacy host binds what it knows of
+    // the agents (its processes, restart snapshots and the OAR host's
+    // sessions) and feeds it its own starts, sends and server features.
+    // View Context keeps each server's data apart on a Raft home several
+    // per-server daemons share; fail closed after a context conflict.
+    const agentContextViewService = new AgentContextViewService({
+      raftHome: this.slockHome,
+      connectedServerId: () => this.localServerId(),
+      serverUrl: options.serverUrl,
+      apiKey: options.apiKey,
+      fetchImpl: (url, init) => daemonFetch(url.toString(), init),
+      // The agent manager's frames' path (sendAgentFrame, below).
+      sendToServer: (frame) => this.routeAgentManagerFrame(frame, connection),
+      // As the legacy host's daemon events: `agentId` also as `agent_id`.
+      recordTrace: (name, attrs, status) => this.tracer.emitEvent(name, {
+        parent: getActiveTraceContext(),
+        surface: "daemon",
+        attrs: { ...withCanonicalTraceAttributes(attrs, { keys: ["agentId"] }), status: status ?? "ok" },
+      }),
+    });
+    this.agentContextViewService = agentContextViewService;
     const agentManagerOptions = {
-      exitStreaks,
+      sessionState,
+      runtimeProcessLedgerService,
+      providerLimitLedgerService,
+      serverStartLedgerService,
+      agentWorkspaceService,
+      agentTranscriptService,
+      agentReportsService,
+      agentRuntimeProfileService,
+      feedbackUploadService,
+      agentContextViewService,
       dataDir: this.agentsDataDir,
       serverUrl: options.serverUrl,
       defaultAgentEnvVarsProvider: options.defaultAgentEnvVarsProvider,
@@ -3177,13 +3794,11 @@ export class DaemonCore {
       daemonVersion: this.daemonVersion,
       daemonInstanceId: this.daemonInstanceId,
       computerVersion: this.computerVersion,
-      // Feedback evidence uploads keep env > default (not the server's choice).
-      // Local privacy mode only; a server's arrives later and is refused per request (feedback_transcript).
-      workerUrl: resolveMachineTraceUploadUrl(process.env, options.serverUrl, options.privacyMode === true) ?? undefined,
+      workerUrl: feedbackWorkerUrl,
       serverConnected: () => connection?.connected ?? false,
       // View Context keeps each server's data apart on a Raft home several
       // per-server daemons share; fail closed after a context conflict.
-      connectedServerId: () => (this.machineContextConflict ? null : this.authenticatedMachineContext?.serverId ?? this.observedServerId),
+      connectedServerId: () => this.localServerId(),
       appInboxForAgent: (agentId: string) => this.getAgentAppInbox(agentId),
       // Lazy: the local app runtime is created after the agent manager.
       onAgentWorkingToIdle: (agentId: string) => this.localScheduleRuntime?.onAgentWorkingToIdle(agentId),
@@ -3193,7 +3808,8 @@ export class DaemonCore {
       // RFC 071 outbox: every spawn/rebind first durably records the process as open.
       runtimeProcessGate,
       activitySnapshotPath: options.turnActivitySnapshotPath ?? null,
-      oarSkills: new OarSkillCatalog(),
+      readAccountUsageForQuotaReset: ({ provider, config }: { provider: RuntimeAccountUsageProvider; config: AgentConfig }) =>
+        readLegacyAccountUsageForQuotaReset(provider, config),
     };
 
     this.runtimeOutcomeOutbox = new RuntimeOutcomeOutbox({
@@ -3210,12 +3826,13 @@ export class DaemonCore {
       ? options.agentManagerFactory(sendAgentFrame, options.apiKey, agentManagerOptions)
       : new AgentProcessManager(sendAgentFrame, options.apiKey, agentManagerOptions);
     this.agentManager = agentManager;
-    // A test stand-in for the manager may have none: then one of the core's own.
-    this.configRevisions = agentManager.configRevisions ?? new AgentConfigRevisions();
-    this.oarHostEnabled = options.oarHost ?? isOarHostEnabled();
+    this.configRevisions = sessionState.configRevisions;
+    this.oarHostEnabled = options.oarHost ?? true;
     if (this.oarHostEnabled) {
       const oarHost = new OarAgentHost({
         dataDir: this.agentsDataDir,
+        stopProcJobsForAgent: (agentId, reason) => this.stopProcJobsForAgent(agentId, reason),
+        workspaceOwnerServerId: () => this.localServerId(),
         detectedRuntimeCliVersion: (runtimeId: string) => this.lastReadyRuntimeVersions[runtimeId],
         serverUrl: options.serverUrl,
         daemonApiKey: options.apiKey,
@@ -3224,65 +3841,173 @@ export class DaemonCore {
         daemonVersion: this.daemonVersion,
         computerVersion: this.computerVersion,
         sendToServer: sendAgentFrame,
-        nextClientSeq: (agentId) => agentManager.nextClientSeq(agentId),
+        nextClientSeq: (agentId) => sessionState.nextClientSeq(agentId),
         daemonInstanceId: () => this.daemonInstanceId,
-        buildSpawnConfig: (agentId, config) => agentManager.buildSpawnConfig(agentId, config),
+        // Track A: the spawn config both hosts launch with (agentSessionState.ts; the legacy host binds its runner credential mint).
+        buildSpawnConfig: (agentId, config) => sessionState.buildSpawnConfig(agentId, config),
         // Reconciler step 5: an OAR launch starts after the agent's stopped legacy process has exited.
         legacyRuntimeExited: (agentId, signal) => agentManager.runtimeExited?.(agentId, signal) ?? Promise.resolve(),
         runtimeProcesses: {
-          opened: (agentId, launchId) => agentManager.noteOarRuntimeOpened?.(agentId, launchId),
-          closed: (agentId) => agentManager.noteOarRuntimeClosed?.(agentId),
+          opened: (agentId, launchId) => runtimeProcessLedgerService.noteOarRuntimeOpened(agentId, launchId),
+          closed: (agentId) => runtimeProcessLedgerService.noteOarRuntimeClosed(agentId),
         },
-        isStaleClaim: (claimed) => {
-          const current = agentManager.currentConnectionEpochId;
-          return Boolean(claimed && current && claimed !== current);
-        },
+        isStaleClaim: (claimed) => serverStartLedgerService.isStaleClaim(claimed),
         gate: runtimeProcessGate,
+        // #116: an agent that failed a start while the SEA's Cursor SDK was being set up, started again once it is ready.
+        requestRuntimeInstalledWake: (agentId, runtimeId, version) => { serverStartLedgerService.requestRuntimeInstalledWake(agentId, runtimeId, version); },
         launches: {
-          take: (agentId) => agentManager.takeAcceptedLaunches(agentId),
-          settleNotSpawned: (agentId, launchId, reason) => agentManager.settleServerStartNotSpawned(agentId, launchId, reason),
-          settleRebound: (agentId, launchId, processInstanceId) => agentManager.settleServerStartRebound(agentId, launchId, processInstanceId),
+          take: (agentId) => serverStartLedgerService.takeAcceptedLaunches(agentId),
+          settleNotSpawned: (agentId, launchId, reason) => serverStartLedgerService.settleServerStartNotSpawned(agentId, launchId, reason),
+          settleRebound: (agentId, launchId, processInstanceId) => serverStartLedgerService.settleServerStartRebound(agentId, launchId, processInstanceId),
         },
         appInboxForAgent: (agentId) => this.getAgentAppInbox(agentId),
         // The same idle hook as the legacy host's (built-in apps, created below).
         onAgentWorkingToIdle: (agentId) => this.localScheduleRuntime?.onAgentWorkingToIdle(agentId),
         contextView: {
-          sessionStarted: (agentId, session, enabled) => agentManager.noteHostedContextViewSession?.(agentId, session, enabled),
-          messageCommitted: (agentId, input) => agentManager.noteHostedMessageCommitted?.(agentId, input),
+          sessionStarted: (agentId, session, enabled) => agentContextViewService.onHostedSessionStart(agentId, session, enabled),
+          messageCommitted: (agentId, input) => agentContextViewService.onMessageCommitted(agentId, input.messageId, input.route),
         },
-        sendRuntimeProfileReport: (agentId, session, source) => agentManager.sendHostedRuntimeProfileReport(agentId, session, source),
+        sendRuntimeProfileReport: (agentId, session, source) => agentRuntimeProfileService.sendHosted(agentId, session, source),
         recordEvent: (name, attrs, status, parent) => this.recordDaemonEvent(name, attrs, status, parent),
         // #proj-raft-computer:#46: one provider-limit ledger for both hosts.
-        providerLimits: agentManager.providerLimitLedger,
+        providerLimits: providerLimitLedgerService.ledger,
         // Reconciler step 7: one memory of the runtime each session started on, for both hosts.
-        sessionSpecs: agentManager.sessionSpecs,
+        sessionSpecs: sessionState.sessionSpecs,
         // #wg-ax:#3: one failed-recycle memory across hosts so a fallback or retry resumes the prior session.
-        wakeRecycleFailures: agentManager.wakeRecycleFailures,
+        wakeRecycleFailures: sessionState.wakeRecycleFailures,
         // #proj-runtime:#80: shared last-session hint and interrupted-turn handoff on disk.
-        lastSessions: agentManager.lastSessions,
-        interruptedTurns: agentManager.interruptedTurns,
+        lastSessions: sessionState.lastSessions,
+        interruptedTurns: sessionState.interruptedTurns,
         // Reconciler step 11: one order of pushed configs (and held pushes), for both hosts.
         configRevisions: this.configRevisions,
         // Reconciler step 11c: an OAR spec stop's handback, read by the legacy host's refusal.
-        specHandbacks: agentManager.specHandbacks,
+        specHandbacks: sessionState.specHandbacks,
         // Reconciler step 9: one stalled-replacement streak per agent, for both hosts.
-        stalledReplacements: agentManager.stalledReplacementStreaks,
+        stalledReplacements: sessionState.stalledReplacementStreaks,
         // Reconciler step 10b: the same exit streaks (planExit.ts), for both hosts.
-        exitStreaks: agentManager.exitStreaks,
+        exitStreaks: sessionState.exitStreaks,
+        // Worker v1: a parent's launch given up ends its Workers (they run on its credential).
+        onAgentReleased: (agentId, release) => this.workerHost?.parentReleased(agentId, release),
+        // Worker v1: a parent's new session takes what its Workers handed back, and lets go of
+        // the Focus a crash left behind.
+        onAgentCommitted: (agentId) => {
+          this.workerHandBack.flush(agentId);
+          void this.workerFocus?.flush(agentId);
+        },
+        // Worker v1: a whole message of an object reached the parent's model: a Worker's note for it was seen.
+        onMessagesShownWhole: (agentId, messages) => {
+          for (const message of messages) if (message.worker_note) this.workerHost?.parentInbox.noteSeen(agentId, formatAgentMessageVisibleTarget(message));
+        },
+        // A live Worker keeps its parent from being idle: no recycle or idle stop takes it back.
+        liveWorkerCount: (agentId) => this.workerHost?.liveWorkerCount(agentId) ?? 0,
+        liveCrossRuntimeWorkerCount: (agentId) => this.workerHost?.liveCrossRuntimeWorkerCount(agentId) ?? 0,
+        runningWorkers: (agentId) => this.workerHost?.runningWorkersOf(agentId) ?? [],
+        holdingWorkers: (agentId) => this.workerHost?.holdingWorkersOf(agentId) ?? [],
         ...(options.openOarSession ? { openSession: options.openOarSession } : {}),
       });
+      this.workerItemWake = new WorkerItemWake({
+        inbox: () => this.workerHost?.parentInbox ?? null,
+        running: (agentId) => this.agentHosts.getRunningAgentIds().includes(agentId),
+        deliver: (agentId, text) => oarHost.deliverWorkerItem(agentId, text),
+        recordEvent: (name, attrs) => this.recordDaemonEvent(name, attrs),
+      });
+      this.workerFocus = new WorkerFocus({
+        dataDir: this.agentsDataDir,
+        holds: (agentId, worker, target) => this.workerHost?.holdsObject(agentId, worker, target) ?? false,
+        focusOn: (agentId) => oarHost.workerParent(agentId)?.serverFeatures.agentFocus,
+        post: (agentId, pathname, body) => fetchAgentApiAsAgent(agentId, pathname, { method: "POST", body }),
+        recordEvent: (name, attrs, status) => this.recordDaemonEvent(name, attrs, status),
+      });
+      this.workerHost = new WorkerHost({
+        dataDir: this.agentsDataDir,
+        slockHome: this.slockHome,
+        slockCliPath: this.slockCliPath,
+        daemonApiKey: options.apiKey,
+        daemonVersion: this.daemonVersion,
+        computerVersion: this.computerVersion,
+        parent: (agentId) => oarHost.workerParent(agentId),
+        // Worker v1 step 2 (`--runtime`): what this Computer has installed, its own sign-in for each runtime (the
+        // preflight's one read per runtime at a time, runtimePreflight.ts), and the ledger on the Worker's key.
+        readyRuntimes: () => this.lastReadyRuntimes,
+        signInStatus: async (runtimeId) => {
+          const authRuntime = runtimeAuthRuntimeFor(runtimeId);
+          if (!authRuntime) return "unknown";
+          const status = await this.runtimePreflight.signInStatus(authRuntime);
+          return status.kind === "logged_in" ? "signed_in" : status.kind === "logged_out" ? "not_signed_in" : "unknown";
+        },
+        quotaUsedUp: (agentId, config) => oarHost.workerQuotaUsedUp(agentId, config),
+        credentialInvalid: (agentId, config) => oarHost.workerCredentialInvalid(agentId, config),
+        // A Worker's --model and --effort are checked against the list this Computer last read (none read: taken as given).
+        runtimeModels: (runtimeId) => this.runtimeModelCache.peek(runtimeId),
+        // A --model that list lacks: it is read once more before the refusal (not a runtime whose listing is costly to repeat).
+        refreshRuntimeModels: async (runtimeId) => {
+          if (RUNTIME_MODEL_CACHE_FRESH_MS_BY_RUNTIME[runtimeId] !== undefined) return;
+          const span = this.tracer.startSpan("daemon.runtime_models.refresh", { surface: "daemon", kind: "internal", attrs: { runtime: runtimeId, reason: "worker_model_unlisted" } });
+          try {
+            const { outcome } = await this.readRuntimeModelOutcome(runtimeId, span, true);
+            span.end("ok", { attrs: { outcome: outcome.kind } });
+          } catch (err) {
+            span.end("error", { attrs: { outcome: "error", error_class: errorClassOf(err) } });
+          }
+        },
+        // A Worker's used-up quota or rejected sign-in: the parent's ledger, under its id, in the Worker's own provider's pool.
+        onWorkerTurnFailed: (agentId, outcome, launchConfig, worker) => { oarHost.recordWorkerTurnFailure(agentId, outcome, launchConfig, worker); },
+        onHandBack: (agentId) => this.workerHandBack.flush(agentId),
+        onParentItem: (agentId) => this.workerHandBack.flush(agentId),
+        // Its object is in the parent's Focus while it holds it (workerFocus.ts).
+        onDelegated: (agentId, worker, object) => { void this.workerFocus?.delegated(agentId, worker, object); },
+        onDelegationEnded: (agentId) => { void this.workerFocus?.ended(agentId); },
+        // #22: what the server advertises, for the holdings gate (a Worker with none, or with several).
+        serverCapabilities: () => this.workerServerCapabilities,
+        // The Workers panel's rows changed: one snapshot within 2 s (coalesced).
+        onWorkersChanged: () => this.scheduleWorkersSnapshot(WORKERS_SNAPSHOT_CHANGE_DELAY_MS),
+        parentOnLegacyHost: (agentId) => agentManager.agentHostState(agentId) !== "none",
+        onParentWorkersEnded: (agentId) => oarHost.workersEnded(agentId),
+        onParentWorkersChanged: (agentId) => oarHost.workersChanged(agentId),
+        // Reconciler step 5: the same orphan sweep as the agents' runtimes.
+        runtimeProcesses: {
+          opened: (key, launchId) => runtimeProcessLedgerService.noteOarRuntimeOpened(key, launchId),
+          closed: (key) => runtimeProcessLedgerService.noteOarRuntimeClosed(key),
+        },
+        recordEvent: (name, attrs, status) => this.recordDaemonEvent(name, attrs, status),
+        ...(options.openOarSession ? { openSession: options.openOarSession } : {}),
+      });
+      // Worker v1, phase 1c: the proxy scopes each Worker to its object and keeps parents out of delegated ones.
+      const workerHost = this.workerHost;
+      // Worker observability: the timeline goes to this connection's server once it says it reads it.
+      workerHost.events.setTransport({
+        send: (frame) => {
+          if (!this.connection.connected) return false;
+          this.connection.send({ type: "agent:worker:events", frame });
+          return true;
+        },
+        privacy: () => this.privacyModeOn(),
+      });
+      setAgentProxyWorkerScope(workerProxyScopeProvider(workerHost, () => this.workerFocus));
       agentManager.setHostedSessions?.({
         get: (agentId) => oarHost.hostedSession(agentId),
         agentIds: () => oarHost.hostedAgentIds(),
       });
+      this.cursorSdkWaitingAgents = oarHost;
       this.agentHosts = new AgentHostRouter(agentManager, oarHost, {
+        specHandbacks: sessionState.specHandbacks,
         recordEvent: (name, attrs, status) => this.recordDaemonEvent(name, attrs, status),
-        settleNotSpawned: (agentId, launchId, reason) => agentManager.settleServerStartNotSpawned(agentId, launchId, reason),
+        settleNotSpawned: (agentId, launchId, reason) => serverStartLedgerService.settleServerStartNotSpawned(agentId, launchId, reason),
         releaseUnusedCredential: (agentId, config, launchId) => agentManager.releaseUnheldRunnerCredential(agentId, config, launchId),
+        serverWakes: {
+          take: (agentId) => serverStartLedgerService.takePendingServerWake(agentId),
+          restore: (agentId, pending) => serverStartLedgerService.restorePendingServerWake(agentId, pending),
+        },
       });
     } else {
       this.agentHosts = agentManager;
     }
+    // #154: an idle end keeps the launch's credential for the agent's running
+    // `raft proc` jobs (agentDormantLaunch.ts).
+    this.uninstallDormantLaunches = installDormantLaunches({
+      hasRunningJob: (agentId) => this.procJobManager?.hasRunningJobs(agentId) ?? false,
+      recordEvent: (name, attrs, status) => this.recordDaemonEvent(name, attrs, status),
+    });
     // #wg-rbac:#27: renews the runner credentials both hosts' launches hold
     // (runnerCredentialRenewal.ts); a refused renewal mints as a start does.
     this.uninstallRunnerCredentialRenewer = installRunnerCredentialRenewer({
@@ -3298,23 +4023,29 @@ export class DaemonCore {
         fetchImpl: (url, init) => daemonFetch(url, init),
         recordEvent: (name, attrs, status) => this.recordDaemonEvent(name, attrs, status),
       }, credentialId),
-      isHeld: (rootId) => this.agentHosts.getHeldRunnerCredentialIds().includes(rootId),
+      // #154: a dormant launch's too, renewed only while it lasts (a running job here).
+      isHeld: (rootId) => this.agentHosts.getHeldRunnerCredentialIds().includes(rootId) || isDormantRunnerCredential(rootId),
+      isDormant: isDormantRunnerCredential,
+      retireDormant: (rootId) => endDormancyForRefusedCredential(rootId, "refused_renewal"),
       recordEvent: (name, attrs, status) => this.recordDaemonEvent(name, attrs, status),
+      // #proj-o11y:#47: the owner sees, as the agent's status, that its key is refused.
+      showRefusedNotice: (agentId, launchId, text) => this.agentHosts.showAgentCredentialRefusedNotice?.(agentId, launchId, text) ?? false,
     });
     // Reconciler step 15: a terminal sign-in releases a held credential as a
     // web login does (B7 / B8 / B9). Runs only while a credential is held.
-    if (agentManager.providerLimitLedger) {
-      this.credentialDiskWatch = new CredentialDiskWatch({
-        ledger: agentManager.providerLimitLedger,
-        recordEvent: (name, attrs) => this.recordDaemonEvent(name, attrs),
-        baseEnv: ambientProcessEnv,
-        runSecurity: runSecurityCommand,
-        ...options.credentialDiskWatch,
-        // PR 3: a terminal sign-in lifts the server's sign-in pauses that no
-        // held record here knows of any more (after a daemon restart).
-        onSharedCredentialsChanged: (runtime) => { void this.reportSharedCredentialsChanged(runtime); },
-      });
-    }
+    this.credentialDiskWatch = new CredentialDiskWatch({
+      ledger: providerLimitLedgerService.ledger,
+      recordEvent: (name, attrs) => this.recordDaemonEvent(name, attrs),
+      baseEnv: ambientProcessEnv,
+      runSecurity: runSecurityCommand,
+      ...options.credentialDiskWatch,
+      // PR 3: a terminal sign-in lifts the server's sign-in pauses that no
+      // held record here knows of any more (after a daemon restart).
+      onSharedCredentialsChanged: (runtime) => { void this.reportSharedCredentialsChanged(runtime); },
+    });
+    // A machine login held invalid is tried with the default account's
+    // usage read, before any agent on it runs (credentialTrials.ts).
+    credentialTrialsFor(providerLimitLedgerService.ledger).addProber((key) => this.sharedCredentialTrialProbe(key), 0);
     const upgradeDrainPaths = options.computerUpgradeDrainPaths ?? null;
     this.upgradeDrain = upgradeDrainPaths
       ? new ComputerUpgradeDrainChannel({
@@ -3325,6 +4056,18 @@ export class DaemonCore {
           recordEvent: (name, attrs) => this.recordDaemonEvent(name, attrs),
         })
       : null;
+    const prefetch = options.onComputerUpgradePrefetch;
+    this.upgradePrefetch = prefetch
+      ? new ComputerUpgradePrefetchWaiter({
+          quietNow: () => this.agentHosts.quietNow?.() ?? null,
+          prefetch: (targetVersion) => prefetch(targetVersion, { readDiskAvailableBytes: readDiskAvailableBytes }),
+          recordEvent: (name, attrs) => this.recordDaemonEvent(name, attrs),
+          now: currentTimeMs,
+          setTimeout: (fn, ms) => setClockTimeout(fn, ms),
+          clearTimeout: (timer) => clearClockTimeout(timer as ReturnType<typeof setClockTimeout>),
+          privacyMode: () => this.privacyModeOn(),
+        })
+      : null;
 
     this.localScheduleRuntime = createBuiltInLocalScheduleRuntime({
       agentsDataDir: this.agentsDataDir,
@@ -3333,9 +4076,7 @@ export class DaemonCore {
       notifyInbox: (agentId, item, notice) =>
         this.agentHosts.notifyAgentAppInbox(agentId, item, notice),
       cleanerMeasureRaftDiskFootprint: () => this.measureRaftDiskFootprintCached(),
-      // Quota is read from Claude's rate_limit_event on the legacy host only;
-      // agents on the OAR host have no reading (undefined).
-      cleanerProviderQuota: (agentId) => this.agentManager.providerQuota?.quotaFor(agentId),
+      cleanerProviderQuota: (agentId) => this.cleanerProviderQuota(agentId),
       idleNoticeFacts: (agentId) => this.agentHosts.idleNoticeFacts(agentId),
       deliverIdleNotice: (agentId, text) => this.agentHosts.deliverIdleNotice(agentId, text),
       send: (message) => connection.send(message),
@@ -3350,7 +4091,7 @@ export class DaemonCore {
     });
     // The Cleaner's .raftbackupignore reminder: an agent's own credential hit
     // a provider usage limit (a shared credential's hit is not attributed).
-    agentManager.providerLimitLedger?.subscribe((change) => {
+    providerLimitLedgerService.ledger.subscribe((change) => {
       if (change.kind === "recorded" && change.source.agentId) {
         this.localScheduleRuntime.noteProviderLimitHit(change.source.agentId);
       }
@@ -3426,6 +4167,26 @@ export class DaemonCore {
     return store;
   }
 
+  /**
+   * The Cleaner's read of an agent's provider quota. Quota is read from
+   * Claude's rate_limit_event on the legacy host only, which observes into the
+   * provider-limit ledger core hands it (providerLimitLedgerService.ts);
+   * agents on the OAR host have no reading (undefined).
+   */
+  private cleanerProviderQuota(agentId: string): ReturnType<ProviderLimitLedgerService["quotaFor"]> {
+    return this.providerLimitLedgerService.quotaFor(agentId);
+  }
+
+  /** The process memory sample's running agents (`daemon.process.memory`). */
+  private runningAgentLoad(): { agents_running: number; agents_in_process: number } {
+    return {
+      // RFC 060: agents on the OAR host count too (their runtimes are daemon children).
+      agents_running: this.agentHosts.getRunningAgentIds().length,
+      // Only the legacy host runs a runtime inside this process (SDK transport); it binds the count to the session state.
+      agents_in_process: this.sessionState.inProcessAgentCount(),
+    };
+  }
+
   private resolveMachineStateRoot(): string {
     if (this.options.machineStateDir) return this.options.machineStateDir;
     if (this.options.dataDir) return path.join(path.dirname(this.options.dataDir), "machines");
@@ -3477,6 +4238,9 @@ export class DaemonCore {
     this.agentHosts.setTracer(this.tracer);
     this.agentHosts.setCliTransportTraceDir(path.join(machineDir, "traces"));
     this.agentManager.setMachineDir(machineDir);
+    // Set here, not only through the legacy host (which also passes them on).
+    this.feedbackUploadService.setTracer(this.tracer);
+    this.feedbackUploadService.setMachineDir(machineDir);
   }
 
   private installTraceBundleUploader(machineDir: string): void {
@@ -3627,6 +4391,11 @@ export class DaemonCore {
     // RFC 071: reload un-acked evidence; it is resent with its original identities.
     this.runtimeOutcomeOutbox.load();
     logger.info(`[Slock Daemon] ${SLOCK_HOME_ENV}=${this.slockHome}`);
+    // isKimiNativeReady() reflects a native Kimi build already on disk (hashed off the start path; nothing when none).
+    void verifyKimiNativeAtStartup();
+    // #116: on a single-file Computer, isCursorSdkReady() reflects a pinned Cursor SDK already on disk
+    // (every file hashed, off the start path); stale installs and other versions are removed. Downloads nothing.
+    if (singleExecutableHost() === true) void verifyCursorSdkAtStartup();
     for (const legacy of listLegacyRaftStatePaths(this.slockHome)) {
       logger.warn(
         `[Slock Daemon] Legacy Slock state exists outside ${SLOCK_HOME_ENV}: ${legacy.path}. ` +
@@ -3654,7 +4423,14 @@ export class DaemonCore {
       // start with the lock, never behind the local-trace switch: runtimes
       // spawn detached either way, and nothing else reaps a crashed
       // daemon's runtimes. Starts wait for the sweep.
-      this.agentManager.startRuntimeProcessLedger?.(this.machineLock.machineDir);
+      this.runtimeProcessLedgerService.start(this.machineLock.machineDir);
+      // Log-only (`daemon.proxy.caller_check`): does a proxy caller belong to its token's launch?
+      setAgentProxyCallerCheck(new ProxyCallerCheck({
+        launchRoots: () => this.runtimeProcessLedgerService.proxyCallerLaunchRoots(),
+        procJobs: () => this.procJobManager?.runningJobRoots() ?? [],
+        record: (name, attrs, status) => this.recordDaemonEvent(name, attrs, status),
+        now: () => this.appScheduleClock.now(),
+      }));
       this.openRuntimeReadiness(this.machineLock.machineDir);
       // `raft proc` (#proj-raft-computer:#59): the jobs' ledger sits next to
       // the runtime ledger; jobs a previous daemon left running are adopted
@@ -3663,7 +4439,7 @@ export class DaemonCore {
         this.procJobManager = ProcJobManager.start({
           machineDir: this.machineLock.machineDir,
           trace: (name, attrs, status) => this.recordDaemonEvent(name, attrs, status),
-          runtimeRoots: (agentId) => this.agentManager.runtimeProcessesForAgent?.(agentId) ?? [],
+          runtimeRoots: (agentId) => this.runtimeProcessLedgerService.runtimeProcessesForAgent(agentId),
           // The owner's cap (`<Raft home>/computer/proc.json`), read at each start.
           memoryMaxBytes: () => readProcMemoryMaxBytes(this.slockHome),
           onMemoryLimit: (job) => {
@@ -3672,8 +4448,10 @@ export class DaemonCore {
           onOwnerStop: (job) => this.noticeProcJob({ kind: "owner_stop", agentId: job.agentId, name: job.name, stoppedBy: job.stoppedBy ?? null }),
           // The Computer page's list (machine:proc_jobs:snapshot) follows every change.
           onChange: () => this.scheduleProcJobsSnapshot(PROC_JOBS_SNAPSHOT_DEBOUNCE_MS),
+          // #154: the agent's last job exited: a credential kept for its jobs goes.
+          onJobExited: (agentId) => noteProcJobExited(agentId),
         });
-        this.agentManager.setProcJobPidFilter?.((pid) => this.procJobManager?.ownsPid(pid) ?? false);
+        this.runtimeProcessLedgerService.setProcJobPidFilter((pid) => this.procJobManager?.ownsPid(pid) ?? false);
         setAgentProcJobManager(this.procJobManager);
       }
       this.installLocalTraceSink(this.machineLock.machineDir);
@@ -3684,9 +4462,7 @@ export class DaemonCore {
         trace: (attrs) => this.recordDaemonEvent("daemon.process.memory", attrs),
         context: () => ({
           process_instance_id: this.daemonInstanceId,
-          ...this.agentManager.getRunningAgentLoad(),
-          // RFC 060: agents on the OAR host count too (their runtimes are daemon children).
-          agents_running: this.agentHosts.getRunningAgentIds().length,
+          ...this.runningAgentLoad(),
           ...serviceMemoryAttrs(this.options.serviceMemorySamplePath, this.appScheduleClock.now()),
           ...piSessionMemoryAttrs(this.appScheduleClock.now()),
         }),
@@ -3714,9 +4490,11 @@ export class DaemonCore {
       }
     }
     this.upgradeDrain?.start();
+    this.startClosedModelCatalogRefreshTimer();
     try {
       this.connection.connect();
     } catch (err) {
+      this.stopClosedModelCatalogRefreshTimer();
       this.upgradeDrain?.stop();
       lifecycleSpan?.end("error", { attrs: { error_class: errorClassOf(err) } });
       this.traceBundleUploader?.stop();
@@ -3753,7 +4531,9 @@ export class DaemonCore {
       },
     });
     this.localScheduleRuntime.stop();
+    this.stopClosedModelCatalogRefreshTimer();
     this.upgradeDrain?.stop();
+    this.upgradePrefetch?.stop();
     this.invalidateLifecycleOriginReconcile();
     this.scopedAppStorageObserver?.stop();
     this.scopedAppStorageObserver = null;
@@ -3778,9 +4558,15 @@ export class DaemonCore {
     this.memoryStatusTimer = null;
     if (this.procJobsSnapshotTimer !== null) clearTimeout(this.procJobsSnapshotTimer);
     this.procJobsSnapshotTimer = null;
+    if (this.workersSnapshotTimer !== null) clearTimeout(this.workersSnapshotTimer);
+    this.workersSnapshotTimer = null;
     for (const timer of this.deviceSessionRetireFlushTimers) clearTimeout(timer);
     this.deviceSessionRetireFlushTimers.clear();
     try {
+      // #154: no credential kept for a job outlives the daemon that could revoke it.
+      endAllDormancy("shutdown");
+      // Workers first, so each ends as `daemon_shutdown` rather than with its parent.
+      await this.workerHost?.stopAll();
       // A graceful stop stores every exit (closing the open-launch records) before the outbox stops.
       await this.agentHosts.stopAll();
       span.addEvent("daemon.agents.stopped");
@@ -3809,10 +4595,13 @@ export class DaemonCore {
       span.addEvent("daemon.connection.disconnect_requested");
       // The runtime process ledger is written in the machine dir: its last
       // updates land before the stop resolves and the lock is released.
-      await this.agentManager.settleRuntimeProcessLedger?.();
+      await this.runtimeProcessLedgerService.settle();
       await this.closeProcJobs();
+      setAgentProxyCallerCheck(null);
       this.uninstallRunnerCredentialRenewer?.();
       this.uninstallRunnerCredentialRenewer = null;
+      this.uninstallDormantLaunches?.();
+      this.uninstallDormantLaunches = null;
       // In the machine dir like the ledger: before the lock goes.
       await this.flushTelemetryOnStop(options.source, stopStartedAtMs);
       this.machineLock?.release();
@@ -3992,6 +4781,41 @@ export class DaemonCore {
       ...(event.lastStartExitCode !== undefined ? { last_start_exit_code: event.lastStartExitCode } : {}),
       ...(event.afterReceipt !== undefined ? { after_receipt: event.afterReceipt } : {}),
     }, event.outcome === "failed" ? "error" : "ok");
+  }
+
+  /**
+   * `computer:upgrade:done ok:false` for a remote upgrade the Computer's
+   * control handler reports as failed.
+   *
+   * task #917: an upgrade that never reached the installer (a supervisor that
+   * cannot be upgraded in place, a busy service, an unreachable seam) has no
+   * reconnect to read back from. Settle it now. Only the supervisor refusals
+   * also write a disk receipt (recordRemoteUpgradeRefusal) that the next
+   * `ready` relays if this message is lost; a busy or unreachable seam leaves
+   * no receipt, so a lost message there waits out the request deadline. An
+   * installer that gave up without stopping the service
+   * (UPGRADE_INSTALLER_FAILED) is settled the same way. So is an `unresolved`
+   * receipt the Computer relays while it keeps watching for the final one
+   * (`reportUpgradeReceipt`): the Server records it without settling.
+   */
+  private sendComputerUpgradeFailure(requestId: string, err: unknown): void {
+    const message = err instanceof Error ? err.message : String(err);
+    const sent = this.connection.connected;
+    this.connection.send({
+      type: "computer:upgrade:done",
+      requestId,
+      ok: false,
+      code: computerControlFailureCode(message),
+      reason: message.replace(/[\u0000-\u001f\u007f]+/gu, " ").slice(0, 2048),
+      // An installer receipt relayed by the Computer: its outcome and codes as fixed fields.
+      ...computerUpgradeInstallerReportOfError(err),
+      // #140: with code upgrade_already_running, the request whose installer runs.
+      ...computerUpgradeAlreadyRunningOfError(err),
+    });
+    this.recordComputerUpgradeReported(requestId, "upgrade_done", sent);
+    void this.flushComputerUpgradeSteps(false);
+    // The installer may have just left an operation it could not recover.
+    void this.reportComputerInstallerRepairHintChange();
   }
 
   /** The upgrade's terminal frame reached the socket: the last step this side can see. */
@@ -4385,6 +5209,10 @@ export class DaemonCore {
         }),
         signal,
       }).then((response) => {
+        // refusal-ok: the route's only 404 is migration_missing (final), so any
+        // 404 ends this run's reports. A Server older than the route answers
+        // 401 auth_policy_unregistered_path, which keeps reporting: one
+        // ignored request per interval, harmless.
         if (response.status === 404) disabled = true;
         // Any answer but a 5xx settles it; a Server that refuses the body must
         // not cost the run its progress reports. Network errors and 5xx retry.
@@ -4435,6 +5263,15 @@ export class DaemonCore {
     signal.throwIfAborted();
     const launchId = this.agentHosts.getAgentLaunchId(lease.agentId) ?? "none";
     const sessionId = this.agentHosts.getAgentSessionId(lease.agentId) ?? "none";
+    const workspacePath = path.join(this.agentsDataDir, lease.agentId);
+    // Before the export reads the ignore files (and before the size check
+    // below), so it applies the new lines.
+    const userIgnoreReceipt = await this.writeMigrationUserIgnoreAdditions(lease, workspacePath);
+    signal.throwIfAborted();
+    // A move that cannot fit fails here, while the agent still runs, instead of
+    // after the stop and a long pack. Same error and wire format as the checks
+    // while packing (the largest paths for the "leave out" choice included).
+    await this.checkMigrationWorkspaceMayFit(lease, workspacePath, signal);
     await this.stopMigrationSourceAgent(lease, signal);
     if (this.agentHosts.getRunningAgentIds().includes(lease.agentId)) {
       throw new Error("MIGRATION_SOURCE_QUIESCE_FAILED");
@@ -4472,9 +5309,6 @@ export class DaemonCore {
       );
     }
 
-    const workspacePath = path.join(this.agentsDataDir, lease.agentId);
-    // Before the export reads the ignore files, so it applies the new lines.
-    const userIgnoreReceipt = await this.writeMigrationUserIgnoreAdditions(lease, workspacePath);
     signal.throwIfAborted();
     const streamed = await streamAgentMigrationResumableBundle({
       agentId: lease.agentId,
@@ -4490,12 +5324,21 @@ export class DaemonCore {
       reportIgnoredBySource: () => migrationSummaryMayReportIgnoreSources(this.serverAcceptsMigrationIgnoreSources(), lease),
       reportIgnoredPartial: () => migrationSummaryMayReportIgnoredPartial(this.serverAcceptsMigrationIgnoredPartial(), lease),
       reportSkippedUnreadable: () => migrationSummaryMayReportSkippedUnreadable(this.serverAcceptsMigrationSkippedUnreadable(), lease),
+      reportIgnoreLinesNotApplied: () => migrationSummaryMayReportIgnoreLinesNotApplied(this.serverAcceptsMigrationIgnoreLinesNotApplied(), lease),
       uploadChunk: (chunk, bytes) => this.uploadStreamedMigrationChunk(lease, chunk, bytes, signal),
     });
     if (streamed.resizedEntryCount > 0) {
       logger.warn(
         `[Daemon] Migration ${lease.migrationRef}: ${streamed.resizedEntryCount} file(s) changed size while packing `
         + `and were cut or zero-padded to their listed size: ${streamed.resizedEntries.join(", ")}`,
+      );
+    }
+    if (streamed.ignoreLinesNotApplied.length > 0) {
+      const shown = streamed.ignoreLinesNotApplied.slice(0, 10)
+        .map((entry) => `${entry.source}:${entry.reason}:${JSON.stringify(entry.line)}`);
+      logger.warn(
+        `[Daemon] Migration ${lease.migrationRef}: ${streamed.ignoreLinesNotApplied.length} ignore-file line(s) were not applied: `
+        + `${shown.join(", ")}${streamed.ignoreLinesNotApplied.length > shown.length ? ", ..." : ""}`,
       );
     }
     await this.registerAndCompleteResumableUpload(lease, streamed, signal);
@@ -4531,12 +5374,44 @@ export class DaemonCore {
     await this.stopProcJobsForAgent(lease.agentId, "migrated");
   }
 
+  /**
+   * The move's stop of the source agent. Its Workers end `parent_moved`
+   * there (not the plain stop's silent `stopped`): each reads what it left in
+   * git, writes its end item and keeps a `workers-ended/<name>` that holds
+   * work, all within MIGRATION_SOURCE_WORKERS_END_MAX_MS from the stop's
+   * start (dispose included), and before this returns, so the pack walk that
+   * follows sees the kept directories and no Worker's files change under it.
+   * Traced `daemon.migration_transport.source_workers_ended` when it had any.
+   */
+  private async stopMovingAgent(lease: AgentMigrationTransportLeaseMessage): Promise<void> {
+    const { agentId } = lease;
+    const workerHost = this.workerHost;
+    workerHost?.parentMoving(agentId, MIGRATION_SOURCE_WORKERS_END_MAX_MS);
+    try {
+      await this.agentHosts.stopAgent(agentId, { wait: true, silent: true });
+    } catch (err) {
+      workerHost?.parentMoveCancelled(agentId);
+      throw err;
+    }
+    if (!workerHost) return;
+    const ended = await workerHost.endWorkersForMove(agentId);
+    if (ended.count === 0) return;
+    this.recordDaemonEvent("daemon.migration_transport.source_workers_ended", {
+      ...migrationTraceIdentityAttrs(lease, "source_workers_ended"),
+      count: ended.count,
+      timed_out: ended.timedOut,
+      waited_ms: ended.waitedMs,
+    }, ended.timedOut ? "error" : "ok");
+  }
+
   private async drainAndStopMigrationSourceAgent(lease: AgentMigrationTransportLeaseMessage, signal: AbortSignal): Promise<void> {
     const { agentId } = lease;
     const drainUntilMs = lease.sourceDrainUntil === undefined ? Number.NaN : Date.parse(lease.sourceDrainUntil);
     const beginDrain = this.agentHosts.beginDrain;
     if (!Number.isFinite(drainUntilMs) || !beginDrain) {
-      await this.agentHosts.stopAgent(agentId, { wait: true, silent: true });
+      // #154: any stop (a person's, a delete, a move off this Computer, a lifecycle stop) ends a credential kept for the agent's jobs.
+      endAgentDormancy(agentId, "stop");
+      await this.stopMovingAgent(lease);
       return;
     }
     const drainStartMs = currentTimeMs();
@@ -4551,7 +5426,9 @@ export class DaemonCore {
     };
     if (!this.agentHosts.getRunningAgentIds().includes(agentId)) {
       trace("not_running", { waited_ms: 0 });
-      await this.agentHosts.stopAgent(agentId, { wait: true, silent: true });
+      // #154: any stop (a person's, a delete, a move off this Computer, a lifecycle stop) ends a credential kept for the agent's jobs.
+      endAgentDormancy(agentId, "stop");
+      await this.stopMovingAgent(lease);
       return;
     }
     signal.throwIfAborted();
@@ -4572,7 +5449,9 @@ export class DaemonCore {
       signal.throwIfAborted();
     }
     try {
-      await this.agentHosts.stopAgent(agentId, { wait: true, silent: true });
+      // #154: any stop (a person's, a delete, a move off this Computer, a lifecycle stop) ends a credential kept for the agent's jobs.
+      endAgentDormancy(agentId, "stop");
+      await this.stopMovingAgent(lease);
     } finally {
       release();
     }
@@ -4633,6 +5512,44 @@ export class DaemonCore {
    * with MIGRATION_USER_IGNORE_WRITE_FAILED). Traces counts and the failure
    * reason only, never a path or the name.
    */
+  /**
+   * The early size check (assertAgentMigrationWorkspaceMayFit), traced
+   * `daemon.migration_transport.size_check` with its outcome and how long the
+   * walk took. A size failure it throws is marked early for the failure trace.
+   */
+  private async checkMigrationWorkspaceMayFit(
+    lease: AgentMigrationTransportLeaseMessage,
+    workspacePath: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const startedMs = currentTimeMs();
+    const trace = (outcome: "fits" | "too_large" | "entry_limit" | "unmeasured" | "aborted", attrs: Record<string, unknown> = {}) => {
+      this.recordDaemonEvent("daemon.migration_transport.size_check", {
+        ...migrationTraceIdentityAttrs(lease, "size_check"),
+        outcome,
+        duration_ms: currentTimeMs() - startedMs,
+        ...attrs,
+      }, outcome === "too_large" || outcome === "entry_limit" ? "error" : "ok");
+    };
+    let measured: Awaited<ReturnType<typeof assertAgentMigrationWorkspaceMayFit>>;
+    try {
+      measured = await assertAgentMigrationWorkspaceMayFit({ workspacePath, signal });
+    } catch (err) {
+      if (signal.aborted) {
+        trace("aborted");
+        throw err;
+      }
+      if (typeof err === "object" && err !== null) earlySizeCheckFailures.add(err);
+      trace(err instanceof AgentMigrationObjectStoreEntryCountLimitError ? "entry_limit" : "too_large");
+      throw err;
+    }
+    if (!measured) {
+      trace("unmeasured");
+      return;
+    }
+    trace("fits", { entry_count: measured.entries, bytes: measured.bytes });
+  }
+
   private async writeMigrationUserIgnoreAdditions(
     lease: AgentMigrationTransportLeaseMessage,
     workspacePath: string,
@@ -5445,6 +6362,8 @@ export class DaemonCore {
         migrationStatePathSegment(message.transportGeneration),
       ), { recursive: true, force: true });
       if (message.stopAgent) {
+        // #154: any stop (a person's, a delete, a move off this Computer, a lifecycle stop) ends a credential kept for the agent's jobs.
+        endAgentDormancy(message.agentId, "stop");
         await this.agentHosts.stopAgent(message.agentId, { wait: true });
       }
       if (activeLeaseMatches) {
@@ -5731,6 +6650,24 @@ export class DaemonCore {
     this.recordDaemonEvent("daemon.host_identity.sent", {});
   }
 
+  /**
+   * The server this daemon serves, for what keeps each server's data apart on
+   * a Raft home several per-server daemons share (workspace owner markers,
+   * View Context). A managed Computer's runner knows it from its own login
+   * (`machineOwnerProvenance`), which a server's frames cannot change; a
+   * `machine:context` naming another server is a conflict (null: fail
+   * closed). A raw daemon has only its connection's context to go by.
+   */
+  private localServerId(): string | null {
+    if (this.machineContextConflict) return null;
+    const provenance = this.options.machineOwnerProvenance;
+    if (provenance?.kind === "managed_computer_runner") {
+      const bound = this.authenticatedMachineContext?.serverId ?? null;
+      return bound !== null && bound !== provenance.serverId ? null : provenance.serverId;
+    }
+    return this.authenticatedMachineContext?.serverId ?? this.observedServerId;
+  }
+
   /** The server this connection authenticated as, or null before `machine:context` or after a conflict. */
   private boundServerId(): string | null {
     return this.machineContextConflict ? null : this.authenticatedMachineContext?.serverId ?? null;
@@ -5968,6 +6905,30 @@ export class DaemonCore {
     });
   }
 
+  /** #136: the delivery waits for a busy runtime (renewed every AGENT_DELIVERY_PENDING_RENEW_MS by the host). */
+  private sendDeliveryPending(msg: AgentDeliverMessage, traceparent?: string): void {
+    this.connection.send({
+      type: "agent:delivery:pending",
+      agentId: msg.agentId,
+      seq: msg.seq > 0 ? msg.seq : msg.message.seq ?? 0,
+      ...(msg.deliveryId ? { deliveryId: msg.deliveryId } : {}),
+      ...(traceparent ? { traceparent } : {}),
+    });
+  }
+
+  /** #136: handed back while the agent's deliveries are held; the server keeps it and starts nothing for it. */
+  private sendDeliveryRejectedHeld(msg: AgentDeliverMessage, traceparent?: string): void {
+    this.connection.send({
+      type: "agent:delivery:rejected",
+      agentId: msg.agentId,
+      seq: msg.seq > 0 ? msg.seq : msg.message.seq ?? 0,
+      ...(msg.deliveryId ? { deliveryId: msg.deliveryId } : {}),
+      reason: "held",
+      ...(msg.mentionDelivery ? { mentionDelivery: msg.mentionDelivery } : {}),
+      ...(traceparent ? { traceparent } : {}),
+    });
+  }
+
   private sendMentionDeliveryTerminalError(
     msg: AgentDeliverMessage,
     // task #154: single authoritative union from @botiverse/raft-shared
@@ -6028,6 +6989,12 @@ export class DaemonCore {
     // failure's own trace records: flush them now rather than at the next
     // rotation, which a short session never reaches.
     if (isStartFailureFrame(msg)) this.startFailureFlush.request();
+    // #proj-runtime:#121: when an agent fails because its configured model left
+    // the runtime's catalog, refresh that runtime's catalog immediately so both
+    // the failing agent and sibling agents on this Computer flag at once.
+    if (msg.type === "agent:activity" && msg.spawnFailure?.reason === "model_unsupported") {
+      this.requestModelUnsupportedCatalogRefresh(msg.agentId);
+    }
     if (!isOutboxFrame(msg)) {
       connection.send(msg);
       return;
@@ -6090,7 +7057,7 @@ export class DaemonCore {
     }
     // RFC 071: a launch the process manager did not settle (spawned, rebound,
     // or its own not_spawned) failed here before any process existed.
-    this.agentManager.settleServerStartNotSpawned(
+    this.serverStartLedgerService.settleServerStartNotSpawned(
       msg.agentId,
       msg.launchId,
       err instanceof LocalStartRefusedError || err instanceof OarOnlyStartError
@@ -6098,6 +7065,8 @@ export class DaemonCore {
         : "start_rejected",
     );
     const classification = classifySpawnFailure(err);
+    const spawnDiagText = classification.errorText ?? (err instanceof OarOnlyStartError ? undefined : classification.detail);
+    const spawnDiagnostics = spawnDiagText ? buildRuntimeErrorDiagnosticEnvelope(spawnDiagText) : null;
     logger.error(`[Agent ${msg.agentId}] Start failed (${classification.reason}): ${classification.detail}`);
     this.recordDaemonEvent("daemon.agent.spawn.failed", {
       agentId: msg.agentId,
@@ -6113,6 +7082,17 @@ export class DaemonCore {
       // The shown refusal text (with the way out) where this daemon refused the start itself.
       ...(err instanceof LocalStartRefusedError ? { local_refusal_detail: err.message } : {}),
       ...(err instanceof OarOnlyStartError ? { oar_only_host_reason: err.hostReason } : {}),
+      // Structured classification & fingerprint only (no free-form text or URLs;
+      // scrubbed excerpts travel on daemon.agent.runtime_start.failed / daemon.agent.oar.fallback).
+      ...(spawnDiagnostics
+        ? {
+          runtime_error_class: spawnDiagnostics.spanAttrs.runtime_error_class,
+          runtime_error_fingerprint: spawnDiagnostics.spanAttrs.runtime_error_fingerprint,
+          ...(spawnDiagnostics.spanAttrs.runtime_error_http_status !== undefined
+            ? { runtime_error_http_status: spawnDiagnostics.spanAttrs.runtime_error_http_status }
+            : {}),
+        }
+        : {}),
       // Variable names only, never values.
       ...(err instanceof AgentEnvVarsNotAllowedError
         ? { refused_variable_names: err.names.join(","), refused_invalid_name_count: err.invalidNameCount }
@@ -6120,7 +7100,7 @@ export class DaemonCore {
     }, "error", startSpan);
     // task #1123: the typed reason travels beside the human text so the web
     // picks copy by reason instead of parsing the detail string.
-    this.agentManager.reportStartFailure(msg.agentId, msg.launchId, classification, msg.config.model);
+    this.serverStartLedgerService.reportStartFailure(msg.agentId, msg.launchId, classification, msg.config.model);
   }
 
   /**
@@ -6143,6 +7123,9 @@ export class DaemonCore {
       logger.info(`[Agent ${agentId}] Ignoring config revision ${revision}: revision ${current ?? "?"} already applied`);
       this.recordDaemonEvent("daemon.agent.config_push", { agentId, revision, current_revision: current, outcome: "stale_dropped" });
       return;
+    }
+    if (typeof msg.config.runtime === "string" && msg.config.runtime) {
+      this.knownAgentRuntimes.set(agentId, msg.config.runtime);
     }
     this.agentHosts.applyConfig?.(
       agentId,
@@ -6189,6 +7172,15 @@ export class DaemonCore {
         runtime_cli_version: this.lastReadyRuntimeVersions[msg.config.runtime || "claude"] ?? undefined,
       },
     });
+    // Worker v1: end reports of its Workers it has not taken, wherever they ran (a move took it here): its
+    // worker:<name> items (an item of the same launch here already wins), handed over with the start's flush.
+    if (Array.isArray(msg.workerEndReports) && msg.workerEndReports.length > 0) {
+      try {
+        this.workerHost?.addServerEndReports(msg.agentId, msg.workerEndReports);
+      } catch (err) {
+        logger.warn(`[Agent ${msg.agentId}] Worker end reports not added: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
     const endWithFailure = (err: unknown) => {
       this.reportAgentStartFailure(msg, err, span.context);
       span.end("error", { attrs: { outcome: "failed", error_class: errorClassOf(err) } });
@@ -6252,7 +7244,7 @@ export class DaemonCore {
     // or not_spawned); reportAgentStartFailure settles it if nothing else did.
     this.recordLaunchGeneration(msg);
     // A start refused at admission already has its result (`admission_full`).
-    if (!this.agentManager.noteServerStartAccepted(msg.agentId, msg.launchId)) {
+    if (!this.serverStartLedgerService.noteServerStartAccepted(msg.agentId, msg.launchId)) {
       this.reportAgentStartFailure(msg, new Error("Too many starts are still waiting for a result on this agent"), startSpan);
       return;
     }
@@ -6264,10 +7256,9 @@ export class DaemonCore {
     // re-checks after the credential mint and any start queue wait). Settled
     // `stale_dispatch` (never counted); the agent's status is left as it is,
     // since a current start may own it.
-    const currentEpoch = this.agentManager.currentConnectionEpochId;
     const claimedEpoch = msg.type === "agent:start" ? msg.connectionEpochId : undefined;
-    if (claimedEpoch && currentEpoch && claimedEpoch !== currentEpoch) {
-      this.agentManager.settleServerStartNotSpawned(msg.agentId, msg.launchId, "stale_dispatch");
+    if (this.serverStartLedgerService.isStaleClaim(claimedEpoch)) {
+      this.serverStartLedgerService.settleServerStartNotSpawned(msg.agentId, msg.launchId, "stale_dispatch");
       this.recordDaemonEvent("daemon.agent.start.stale_dispatch", {
         agentId: msg.agentId,
         launchId: msg.launchId,
@@ -6275,11 +7266,6 @@ export class DaemonCore {
       }, "ok", startSpan);
       logger.warn(`[Agent ${msg.agentId}] Refused start ${msg.launchId ?? "(no launch)"}: claimed against an earlier connection`);
       return;
-    }
-    // Before admission, so a start no host here can run takes no recovery grant.
-    if (!this.oarHostEnabled) {
-      const oarOnlyRefusal = oarOnlyStartWithoutOarHost(msg.config.runtime);
-      if (oarOnlyRefusal) throw oarOnlyRefusal;
     }
     // RFC 071 outbox local refusal: before the agent counts as starting, so a
     // refused start leaves no starting state behind.
@@ -6319,18 +7305,33 @@ export class DaemonCore {
 
       const pendingDeliveries = this.coreStartPendingDeliveries.get(msg.agentId) || [];
       this.coreStartPendingDeliveries.delete(msg.agentId);
-      let wakeMessage = msg.wakeMessage;
+      // Worker v1: what the server picked for this start from a conversation
+      // delegated to a Worker (a rebind's wake, catch-up messages, unread
+      // counts) is left out of the agent's input and notice. Only filtered
+      // (read-only, never throws): the Worker gets its own deliveries from the
+      // Server, and nothing here can make the start fail.
+      const delegated = (message: AgentMessage) => this.workerHost?.isDelegated(msg.agentId, message) === true;
+      let wakeMessage = msg.wakeMessage && !delegated(msg.wakeMessage) ? msg.wakeMessage : undefined;
+      const resumeMessages = msg.resumeMessages?.filter((message) => !delegated(message));
+      const unreadSummary = this.workerHost ? this.workerHost.withoutDelegatedTargets(msg.agentId, msg.unreadSummary) : msg.unreadSummary;
       let wakeMessageTransient = msg.wakeMessageTransient ?? false;
       replayDeliveries = [...pendingDeliveries];
-      if (!wakeMessage) {
+      // Worker v1: a message of a conversation whose Worker's hand-back still waits never wakes the start
+      // itself (its first input would put it ahead of what was handed back): it is delivered after them.
+      const behindHandBack = (message: AgentMessage) => this.workerHost?.parentInbox.pendingFor(msg.agentId, formatAgentMessageVisibleTarget(message), new Set()) === true;
+      let wakeBehindHandBack: AgentMessage | undefined;
+      if (wakeMessage && behindHandBack(wakeMessage)) {
+        wakeBehindHandBack = wakeMessage;
+        wakeMessage = undefined;
+      }
+      if (!wakeMessage && !wakeBehindHandBack) {
         const wakeIndex = selectWakeDeliveryIndex(replayDeliveries);
-        if (wakeIndex >= 0) {
-          const [wakeDelivery] = replayDeliveries.splice(wakeIndex, 1);
-          if (wakeDelivery) {
-            wakeDeliveryAck = wakeDelivery;
-            wakeMessage = wakeDelivery.message;
-            wakeMessageTransient = wakeDelivery.transient ?? false;
-          }
+        const wakeDelivery = wakeIndex >= 0 ? replayDeliveries[wakeIndex] : undefined;
+        if (wakeDelivery && !behindHandBack(wakeDelivery.message)) {
+          replayDeliveries.splice(wakeIndex, 1);
+          wakeDeliveryAck = wakeDelivery;
+          wakeMessage = wakeDelivery.message;
+          wakeMessageTransient = wakeDelivery.transient ?? false;
         }
       }
 
@@ -6340,15 +7341,18 @@ export class DaemonCore {
       if (!this.configRevisions.isStaleStart(config)) {
         this.localScheduleRuntime.noteMigrationReadiness(msg.agentId, msg.config.migrationReadiness);
       }
+      if (typeof config.runtime === "string" && config.runtime) {
+        this.knownAgentRuntimes.set(msg.agentId, config.runtime);
+      }
       const startPromise = this.agentHosts.startAgent(
         msg.agentId,
         config,
         wakeMessage,
-        msg.unreadSummary,
+        unreadSummary,
         msg.resumePrompt,
         msg.launchId,
         wakeMessageTransient,
-        msg.resumeMessages,
+        resumeMessages,
         msg.startDispatchId,
         startSpan,
         msg.catchupBatchId,
@@ -6378,10 +7382,22 @@ export class DaemonCore {
       const startOutcome = await startPromise;
 
       this.coreStartingAgentIds.delete(msg.agentId);
+      // Deliveries that landed while startAgent ran were buffered after the
+      // list above was taken; they are routed with the rest, never left in
+      // the buffer unacked (#wg-ax:#41 6c: two held-for-start sends lost).
+      const lateDeliveries = this.coreStartPendingDeliveries.get(msg.agentId) || [];
+      this.coreStartPendingDeliveries.delete(msg.agentId);
+      replayDeliveries.push(...lateDeliveries);
       // A start a stop or the shutdown cancelled (one a drain held, say) never
       // gave its wake to a process: that delivery stays the server's.
       if (wakeDeliveryAck && !wakeDeliveryAck.mentionDelivery && startOutcome !== "cancelled") {
         this.sendDeliveryAck(wakeDeliveryAck);
+      }
+      // Worker v1: what its Workers handed back first (a host that commits a session asks again itself),
+      // then what arrived meanwhile, so nothing newer of a conversation overtakes its hand-back.
+      this.workerHandBack.flush(msg.agentId);
+      if (wakeBehindHandBack && startOutcome !== "cancelled") {
+        this.agentHosts.deliverMessage(msg.agentId, wakeBehindHandBack, { transient: msg.wakeMessageTransient ?? false });
       }
       for (const delivery of replayDeliveries) {
         this.handleMessage(delivery);
@@ -6395,6 +7411,25 @@ export class DaemonCore {
       this.coreStartingAgentIds.delete(msg.agentId);
     }
   }
+
+  /** Worker v1: a Worker's report or end wakes its parent (its `worker:<name>` items, handed over by the OAR host). */
+  private workerItemWake: WorkerItemWake | null = null;
+
+  /** Worker v1: a Worker's object in its parent's Focus while delegated. */
+  private workerFocus: WorkerFocus | null = null;
+
+  /** Worker v1: each unread `worker:<name>` item goes to the running parent (workerItemWake.ts). */
+  private flushWorkerItems(agentId: string): void {
+    this.workerItemWake?.flush(agentId);
+  }
+
+  /** Worker v1, hand-back: what its Workers handed back reaches the parent first, in order (workerHandBackRelay.ts). */
+  private readonly workerHandBack = new WorkerHandBackRelay({
+    inbox: () => this.workerHost?.parentInbox ?? null,
+    runningAgentIds: () => this.agentHosts.getRunningAgentIds(),
+    deliverMessage: (agentId, message, context) => this.agentHosts.deliverMessage(agentId, message, context),
+    flushItems: (agentId) => this.flushWorkerItems(agentId),
+  });
 
   private handleMessage(msg: ServerToMachineMessage) {
     const summary = summarizeIncomingMessage(msg);
@@ -6434,9 +7469,16 @@ export class DaemonCore {
         // Task writes attest by landing only to a server that checks by landing.
         setAgentProxyServerChecksTaskWriteLanding(!this.machineContextConflict
           && (msg.capabilities ?? []).includes(SERVER_CAPABILITY_TASK_WRITE_LANDING_V1));
+        // #154: a job's no-session send only to a server that reads the header.
+        setAgentProxyServerAcceptsNoSessionSend(!this.machineContextConflict
+          && (msg.capabilities ?? []).includes(SERVER_CAPABILITY_NO_SESSION_SEND_V1));
         // First-turn ends (unread the agent owes nothing in): only to a server that reads them.
         this.agentHosts.setServerTurnEndedCapable?.(!this.machineContextConflict
           && (msg.capabilities ?? []).includes(SERVER_CAPABILITY_TURN_ENDED_V1));
+        // #136: ack on take, hold frames, pending renewals and held rejections: only to a server that reads them.
+        this.serverReadsDeliveryHolds = !this.machineContextConflict
+          && (msg.capabilities ?? []).includes(SERVER_CAPABILITY_DELIVERY_HOLD_V1);
+        this.agentHosts.setServerDeliveryHoldCapable?.(this.serverReadsDeliveryHolds);
         // Reconciler step 12: the start-failure reasons of a runtime that failed after it started.
         this.agentHosts.setServerStickyFailureReasonsCapable?.(!this.machineContextConflict
           && (msg.capabilities ?? []).includes(SERVER_CAPABILITY_STICKY_FAILURE_REASONS_V1));
@@ -6454,6 +7496,8 @@ export class DaemonCore {
             && (msg.capabilities ?? []).includes(SERVER_CAPABILITY_RUNTIME_INSTALL_V1);
           this.serverReadsRuntimeUpdates = !this.machineContextConflict
             && (msg.capabilities ?? []).includes(SERVER_CAPABILITY_RUNTIME_UPDATE_CHECK_V1);
+          this.serverReadsRuntimeLastAccount = !this.machineContextConflict
+            && (msg.capabilities ?? []).includes(SERVER_CAPABILITY_RUNTIME_AUTH_LAST_ACCOUNT_V1);
           const newlyReads = reads !== null && reads !== this.serverRuntimeAuthRuntimes;
           this.serverRuntimeAuthRuntimes = reads;
           if (newlyReads && this.runtimeAuthInventory) this.reportRuntimeAuthStatus("context", this.runtimeAuthInventory);
@@ -6461,6 +7505,16 @@ export class DaemonCore {
             && (msg.capabilities ?? []).includes(SERVER_CAPABILITY_RUNTIME_CREDENTIALS_CHANGED_V1);
           this.syncSharedCredentialWatch();
         }
+        // #22: a Worker with no conversation, or several, only with a server that reads holdings; its snapshot rows by what it reads.
+        this.workerServerCapabilities = this.machineContextConflict ? null : [...(msg.capabilities ?? [])];
+        // Worker observability: events (and the snapshot's new fields) only to a server that reads them; what is unacked goes again.
+        this.serverReadsWorkerEvents = !this.machineContextConflict
+          && (msg.capabilities ?? []).includes(SERVER_CAPABILITY_WORKER_EVENTS_V1);
+        // A context that says it does not read them: nothing more is queued (one for another server says nothing).
+        if (!this.machineContextConflict) this.workerHost?.events.setServerAdvertises((msg.capabilities ?? []).includes(SERVER_CAPABILITY_WORKER_EVENTS_V1));
+        // An end report and its end_report_taken go only to a server that keeps them.
+        if (!this.machineContextConflict) this.workerHost?.events.setServerEndReports((msg.capabilities ?? []).includes(SERVER_CAPABILITY_WORKER_END_REPORT));
+        this.workerHost?.events.setServerReads(this.serverReadsWorkerEvents);
         // #proj-raft-computer:#68: the readiness snapshot on every connect to a server that reads it.
         this.serverReadsRuntimeReadiness = !this.machineContextConflict
           && (msg.capabilities ?? []).includes(SERVER_CAPABILITY_RUNTIME_READINESS_V1);
@@ -6474,8 +7528,10 @@ export class DaemonCore {
         this.agentManager.setServerStartContext({
           spawnErrorCapable: this.serverAcksRuntimeOutcomes
             && (msg.capabilities ?? []).includes(SERVER_CAPABILITY_START_SPAWN_ERROR_V1),
-          connectionEpochId: typeof msg.connectionEpochId === "string" && msg.connectionEpochId ? msg.connectionEpochId : null,
         });
+        this.serverStartLedgerService.setConnectionEpochId(
+          typeof msg.connectionEpochId === "string" && msg.connectionEpochId ? msg.connectionEpochId : null,
+        );
         // Flag changes are not replayed after a disconnect, so every
         // (re)connect to a server that answers asks once (after a random delay).
         this.serverFeaturesCapable = !this.machineContextConflict
@@ -6526,10 +7582,12 @@ export class DaemonCore {
       case "agent:start":
         this.observeRuntimeContext(msg.config);
         logger.info(`[Agent ${msg.agentId}] Start requested (runtime=${msg.config.runtime}, model=${msg.config.model}, session=${msg.config.sessionId || "new"}${msg.wakeMessage ? ", wake=true" : ""})`);
+        this.stopProcJobsOutsideCodexAccess(msg.agentId, msg.config);
         this.handleAgentStartMessage(msg);
         break;
 
       case "agent:config":
+        this.stopProcJobsOutsideCodexAccess(msg.agentId, msg.config);
         this.handleAgentConfigMessage(msg);
         break;
 
@@ -6540,11 +7598,14 @@ export class DaemonCore {
         const stopReason = procStopReasonForAgentStop(rawReason);
         logger.info(`[Agent ${msg.agentId}] Stop requested${stopReason ? ` (${stopReason})` : ""}`);
         if (rawReason === "deleted" || rawReason === "migrated") {
-          this.agentManager.wakeRecycleFailures?.clear(msg.agentId);
+          this.sessionState.wakeRecycleFailures.clear(msg.agentId);
         }
         if (rawReason === "owner_stop" || rawReason === "deleted" || rawReason === "migrated") {
-          this.agentManager.interruptedTurns?.delete(msg.agentId);
+          this.sessionState.interruptedTurns.delete(msg.agentId);
         }
+        // #154: any stop (a person's, a delete, a move off this Computer, a lifecycle stop) ends a credential kept for the agent's jobs.
+        endAgentDormancy(msg.agentId, "stop");
+        this.knownAgentRuntimes.delete(msg.agentId);
         this.agentHosts.stopAgent(msg.agentId);
         // `raft proc`: the owner's Stop, a delete or a migration ends the
         // agent's jobs; a lifecycle stop (or no reason) leaves them running.
@@ -6579,6 +7640,11 @@ export class DaemonCore {
         break;
       }
 
+      case "computer:upgrade:prefetch":
+        // #140: download it once the agents are quiet; runs nothing. Ignored without the hook (no capability advertised).
+        this.upgradePrefetch?.request(msg.targetVersion);
+        break;
+
       case "computer:checks:config":
         // This server's switch per check (computerChecks/README.md); runs nothing by itself.
         void this.computerChecks.setConfig(msg.enabled);
@@ -6588,6 +7654,28 @@ export class DaemonCore {
         // One round (shared with this Computer's other runners within 30 s); nothing before a config.
         void this.computerChecks.refresh();
         break;
+
+      case "agent:worker:events:ack": {
+        // Worker observability: what the server kept of the timeline is forgotten here; the next frame goes.
+        const parsed = safeParseWorkerEventsAck((msg as { acks?: unknown }).acks);
+        if (!parsed.success) {
+          this.recordDaemonEvent("daemon.worker.events_ack_dropped", { reason: "malformed" }, "error");
+          break;
+        }
+        this.workerHost?.events.onAck(parsed.data);
+        break;
+      }
+
+      case "agent:worker:stop": {
+        // Worker v1: a person stopped one of an agent's Workers from its Workers panel; the server checked who may.
+        const { requestId, agentId, worker } = msg;
+        if (typeof requestId !== "string" || !requestId || typeof agentId !== "string" || !agentId || typeof worker !== "string" || !worker) {
+          this.recordDaemonEvent("daemon.worker.person_stop_answered", { outcome: "message_dropped" }, "error");
+          break;
+        }
+        void this.stopWorkerForPerson(msg);
+        break;
+      }
 
       case "machine:proc_job:stop": {
         // A person stopped one job from the Computer page; the server checked who may.
@@ -6620,18 +7708,33 @@ export class DaemonCore {
       }
 
       case "agent:wake:outcome":
-        this.agentManager.handleServerWakeOutcome(msg);
+        this.serverStartLedgerService.handleServerWakeOutcome(msg);
         break;
 
       case "agent:reset-workspace":
         logger.info(`[Agent ${msg.agentId}] Workspace reset requested`);
-        this.agentManager.resetWorkspace(msg.agentId);
+        void this.agentWorkspaceService.resetWorkspace(msg.agentId);
         break;
 
       case "agent:inbox:purge":
         logger.info(`[Agent ${msg.agentId}] Inbox purge requested (${msg.channelIds.length} channels, reason=${msg.reason || "server_purge"})`);
         this.agentHosts.purgeInboxMessagesForChannels(msg.agentId, msg.channelIds, msg.reason || "server_purge");
+        // Worker observability: the agent is out of these channels, so nobody there waits on it any more.
+        // The server sends this purge for a non-public channel left or removed from, and for a joint
+        // departure; for a public channel, an archive and a deletion it sends agent:worker:waits:end
+        // (both end in settleFromServer, which is idempotent). A channel or agent deleted sends neither:
+        // those waits end at 24 h (expired_24h).
+        this.workerHost?.events.settleFromServer(msg.agentId, { channelIds: msg.channelIds }, "agent_left");
         break;
+
+      case "agent:worker:waits:end": {
+        // Worker observability: a waiting message deleted, or the agent out of its channel (an archive, a public channel left).
+        if (typeof msg.agentId !== "string" || !msg.agentId || (msg.how !== "deleted" && msg.how !== "agent_left")) break;
+        const ids = (value: unknown) => (Array.isArray(value) ? value.filter((each): each is string => typeof each === "string" && each.length > 0 && each.length <= 128).slice(0, 1_000) : []);
+        const settled = this.workerHost?.events.settleFromServer(msg.agentId, { messageIds: ids(msg.messageIds), channelIds: ids(msg.channelIds) }, msg.how) ?? [];
+        this.recordDaemonEvent("daemon.worker.waits_ended", { agentId: msg.agentId, how: msg.how, settled_count: settled.length });
+        break;
+      }
 
       case "agent:deliver":
       {
@@ -6676,20 +7779,7 @@ export class DaemonCore {
               break;
             }
           }
-          if (this.coreStartingAgentIds.has(msg.agentId)) {
-            const pending = this.coreStartPendingDeliveries.get(msg.agentId) || [];
-            pending.push(msg);
-            this.coreStartPendingDeliveries.set(msg.agentId, pending);
-            span.addEvent("daemon.delivery.buffered_for_start", { pending_count: pending.length });
-            span.end("ok", { attrs: { outcome: "buffered-for-start", pending_count: pending.length } });
-            break;
-          }
-
-          // The routing facts the agent manager records for this delivery
-          // (`daemon.agent.delivery.routed`, consumption, stdin retries) belong
-          // under this span. Work that outlives the delivery, such as an idle
-          // auto-restart spawn, leaves the scope inside the agent manager.
-          const acceptedOrPromise = runWithActiveSpan(span, () => this.agentHosts.deliverMessage(msg.agentId, msg.message, {
+          const context: AgentDeliveryContext = {
             deliveryId: msg.deliveryId,
             transient: msg.transient ?? false,
             mentionDelivery: msg.mentionDelivery,
@@ -6706,7 +7796,72 @@ export class DaemonCore {
             ),
             onMentionAck: () => this.sendDeliveryAck(msg, formatTraceparent(span.context)),
             onRejectedNoProcess: () => this.sendDeliveryRejectedNoProcess(msg, formatTraceparent(span.context)),
-          }));
+            ...(this.serverReadsDeliveryHolds
+              ? {
+                ackOnTake: true,
+                onPending: () => this.sendDeliveryPending(msg, formatTraceparent(span.context)),
+                onRejectedHeld: () => this.sendDeliveryRejectedHeld(msg, formatTraceparent(span.context)),
+              }
+              : {}),
+          };
+          // Worker v1: a conversation delegated to one of the agent's Workers
+          // is that Worker's: the agent's own host never sees the delivery (no
+          // inbox, activity, wake, ledger or notice). Before the start buffer,
+          // so a delegated message is never held for the agent's start either.
+          const delegated = this.workerHost?.deliverDelegated(msg.agentId, msg.message, context) ?? null;
+          if (delegated?.kind === "held_back") {
+            // Neither the Worker's nor the parent's now, and not acked: the Server sends it again
+            // (to the Worker once it runs; to the parent once a missing Worker's delegation ended).
+            span.end("ok", { attrs: { outcome: "held-back-for-worker", worker: delegated.worker, reason: delegated.reason } });
+            break;
+          }
+          const worker = delegated?.worker ?? null;
+          if (worker) span.addEvent("daemon.delivery.diverted_to_worker", { worker });
+          if (!worker && this.workerHost) {
+            // Worker v1, hand-back: what a Worker handed back reaches the parent before anything newer of it;
+            // a re-send of a message handed back already is acked and dropped.
+            this.workerHandBack.flush(msg.agentId);
+            const id = msg.message.message_id;
+            // One issued and not yet settled counts as handed back too.
+            if (this.workerHandBack.isDuplicate(msg.agentId, id)) {
+              span.addEvent("daemon.delivery.worker_handback_duplicate", { messageId: id });
+              const traceparent = formatTraceparent(span.context);
+              // As the hosts answer a re-send of what the runtime already took: a mention is told received and
+              // drained, then acked (the ack carries its mentionDelivery); a plain one acked.
+              if (msg.mentionDelivery) {
+                this.sendMentionDeliveryTransition(msg, "daemon_received", "accepted", traceparent);
+                this.sendMentionDeliveryTransition(msg, "daemon_drained", "accepted", traceparent);
+              }
+              this.sendDeliveryAck(msg, traceparent);
+              span.end("ok", { attrs: { outcome: "worker-handback-duplicate" } });
+              break;
+            }
+            if (this.workerHandBack.holdsBehind(msg.agentId, msg.message)) {
+              // Older messages of this conversation still wait to be handed back to the running parent: this one is
+              // not taken (no ack), so the Server sends it again once they reached it, and it never overtakes them.
+              // Only while it runs: a parent that is not running is woken by it as usual (its start hands back first).
+              span.end("ok", { attrs: { outcome: "held-behind-worker-handback" } });
+              break;
+            }
+            // The note a Worker left for this object, until the parent sees a whole message of it.
+            msg.message = this.workerHost.parentInbox.withNote(msg.agentId, msg.message);
+            // A message of the thread a task was asked in, while the task is with a Worker: the parent's, with a line saying so.
+            msg.message = this.workerHost.withSourceLine(msg.agentId, msg.message);
+          }
+          if (!worker && this.coreStartingAgentIds.has(msg.agentId)) {
+            const pending = this.coreStartPendingDeliveries.get(msg.agentId) || [];
+            pending.push(msg);
+            this.coreStartPendingDeliveries.set(msg.agentId, pending);
+            span.addEvent("daemon.delivery.buffered_for_start", { pending_count: pending.length });
+            span.end("ok", { attrs: { outcome: "buffered-for-start", pending_count: pending.length } });
+            break;
+          }
+
+          // The routing facts the agent manager records for this delivery
+          // (`daemon.agent.delivery.routed`, consumption, stdin retries) belong
+          // under this span. Work that outlives the delivery, such as an idle
+          // auto-restart spawn, leaves the scope inside the agent manager.
+          const acceptedOrPromise = worker ? true : runWithActiveSpan(span, () => this.agentHosts.deliverMessage(msg.agentId, msg.message, context));
           Promise.resolve(acceptedOrPromise).then((accepted) => {
             span.addEvent("daemon.deliver_to_agent_manager", { accepted });
             if (!accepted) {
@@ -6782,13 +7937,13 @@ export class DaemonCore {
       }
 
       case "agent:workspace:list":
-        this.agentManager.getFileTree(msg.agentId, msg.dirPath, Boolean(msg.includeHidden)).then((files) => {
+        this.agentWorkspaceService.getFileTree(msg.agentId, msg.dirPath, Boolean(msg.includeHidden)).then((files) => {
           this.connection.send({ type: "agent:workspace:file_tree", agentId: msg.agentId, files, dirPath: msg.dirPath, includeHidden: Boolean(msg.includeHidden) });
         });
         break;
 
       case "agent:workspace:read":
-        this.agentManager.readFile(msg.agentId, msg.path).then(({ content, binary, size, mimeType, encoding }) => {
+        this.agentWorkspaceService.readFile(msg.agentId, msg.path).then(({ content, binary, size, mimeType, encoding }) => {
           this.connection.send({
             type: "agent:workspace:file_content",
             agentId: msg.agentId,
@@ -6823,7 +7978,7 @@ export class DaemonCore {
             ...(msg.requestId ? { request_id: msg.requestId } : {}),
           },
         });
-        this.agentManager.listSkills(msg.agentId, msg.runtime).then(({ global, workspace, builtin, unavailable }) => {
+        this.agentWorkspaceService.listSkills(msg.agentId, msg.runtime).then(({ global, workspace, builtin, unavailable }) => {
           this.connection.send({ type: "agent:skills:list_result", agentId: msg.agentId, requestId: msg.requestId, global, workspace, ...(builtin ? { builtin } : {}), ...(unavailable ? { unavailable } : {}) });
           span.end(unavailable ? "error" : "ok", {
             attrs: {
@@ -6849,7 +8004,7 @@ export class DaemonCore {
       }
 
       case "agent:diagnostic:session_transcript":
-        this.agentManager.getSessionTranscript(msg.agentId).then((result) => {
+        this.agentTranscriptService.getSessionTranscript(msg.agentId).then((result) => {
           this.connection.send({ type: "agent:diagnostic:session_transcript_result", agentId: msg.agentId, requestId: msg.requestId, ...result });
         }).catch((err: unknown) => {
           logger.error(`[Daemon] Failed to get session transcript for ${msg.agentId}`, err);
@@ -6880,17 +8035,48 @@ export class DaemonCore {
         const privacyMode = this.privacyModeOn();
         const daemonVersion = readBakedDaemonVersion();
         const reportGeneratedAt = msg.feedbackReportGeneratedAt ?? currentDate().toISOString();
-        void runFeedbackTranscriptRequest({
-          collect: privacyMode ? async () => feedbackTranscriptCollectorErrorResult(FEEDBACK_TRANSCRIPT_PRIVACY_MODE_ERROR) : () => this.agentManager.collectFeedbackTranscript(msg.agentId, msg.feedbackReportId, {
-            reportGeneratedAt,
-            reportTimeSource: msg.feedbackReportTimeSource ?? "server_request_received",
-          }, {
-            serverLookup: feedbackTranscriptSessionLookupFromFrame(msg.sessionLookup),
-            includeMachineLogTail: msg.includeMachineLogTail === true,
-            machineLogPaths: this.runnerLogPathCandidates(),
-            daemonVersion,
+        const tag = `report=${msg.feedbackReportId} agent=${msg.agentId} request=${msg.requestId}`;
+        // #132: the Computer diagnostics bundle starts now, beside the
+        // transcript, which never waits for it. Only `{scope, from, to}` is
+        // read. Its final outcome goes in its own frame once it finished; the
+        // transcript result carries it too only if it had already finished.
+        const diagnosticsBundle = msg.diagnosticsBundle === undefined ? null : collectFeedbackDiagnosticsBundle({
+          request: msg.diagnosticsBundle,
+          agentId: msg.agentId,
+          feedbackReportId: msg.feedbackReportId,
+          requestId: msg.requestId,
+          exporter: this.options.exportComputerReportIssueDiagnostics ?? null,
+          privacyMode,
+          ...this.feedbackUploadService.target(),
+        });
+        let diagnosticsBundleOutcome: FeedbackDiagnosticsBundleOutcome | null = null;
+        void diagnosticsBundle?.then((outcome) => {
+          diagnosticsBundleOutcome = outcome;
+          this.connection.send({
+            type: "agent:diagnostic:feedback_diagnostics_bundle_result",
+            agentId: msg.agentId,
+            feedbackReportId: msg.feedbackReportId,
             requestId: msg.requestId,
-          }),
+            diagnosticsBundle: outcome,
+          });
+        }).catch((err: unknown) => {
+          // A send that throws must never become an unhandled rejection in the runner.
+          logger.warn(`[FeedbackDiagnosticsBundle] result frame not sent for ${tag}: ${err instanceof Error ? err.message : String(err)}`);
+        });
+        void runFeedbackTranscriptRequest({
+          collect: async () => {
+            const result = privacyMode ? feedbackTranscriptCollectorErrorResult(FEEDBACK_TRANSCRIPT_PRIVACY_MODE_ERROR) : await this.agentTranscriptService.collectFeedbackTranscript(msg.agentId, msg.feedbackReportId, {
+              reportGeneratedAt,
+              reportTimeSource: msg.feedbackReportTimeSource ?? "server_request_received",
+            }, {
+              serverLookup: feedbackTranscriptSessionLookupFromFrame(msg.sessionLookup),
+              includeMachineLogTail: msg.includeMachineLogTail === true,
+              machineLogPaths: this.runnerLogPathCandidates(),
+              daemonVersion,
+              requestId: msg.requestId,
+            });
+            return result;
+          },
           send: (result) => {
             this.connection.send({
               type: "agent:diagnostic:feedback_transcript_result",
@@ -6898,9 +8084,10 @@ export class DaemonCore {
               feedbackReportId: msg.feedbackReportId,
               requestId: msg.requestId,
               ...result,
+              ...(diagnosticsBundleOutcome ? { diagnosticsBundle: diagnosticsBundleOutcome } : {}),
             });
           },
-          uploadOutcome: (result) => this.agentManager.uploadFeedbackTranscriptOutcome(
+          uploadOutcome: (result) => this.feedbackUploadService.uploadTranscriptOutcome(
             msg.agentId,
             msg.feedbackReportId,
             msg.requestId,
@@ -6908,14 +8095,14 @@ export class DaemonCore {
             daemonVersion ?? null,
           ),
           // task #1230: own budget, after the frame; never awaited here.
-          uploadAgentEventTail: () => this.agentManager.uploadFeedbackAgentEventTail(
+          uploadAgentEventTail: () => this.feedbackUploadService.uploadAgentEventTail(
             msg.agentId,
             msg.feedbackReportId,
             msg.requestId,
             reportGeneratedAt,
           ),
-          workerConfigured: !privacyMode && this.agentManager.feedbackUploadsConfigured,
-          tag: `report=${msg.feedbackReportId} agent=${msg.agentId} request=${msg.requestId}`,
+          workerConfigured: !privacyMode && this.feedbackUploadService.configured,
+          tag,
         });
         break;
       }
@@ -6923,9 +8110,10 @@ export class DaemonCore {
       case "agent:context_view_request":
       case "agent:context_search_request":
         // View Context v0, and an agent's search or read of a context:
-        // answered by at most one result POST (never a frame); the manager
-        // validates the frame and never throws.
-        void this.agentManager.handleAgentContextViewRequest?.(msg);
+        // answered by at most one result POST (never a frame); the legacy
+        // host's context view (through the transcript service) validates the
+        // frame and never throws.
+        void this.agentTranscriptService.handleAgentContextViewRequest(msg);
         break;
 
       case "agent:activity_probe":
@@ -6938,17 +8126,21 @@ export class DaemonCore {
         this.agentHosts.respondToActivityProbe(msg.agentId, msg.probeId);
         break;
 
-      case "machine:workspace:scan":
-        logger.info("[Daemon] Scanning all workspace directories");
-        this.agentManager.scanAllWorkspaces().then((directories) => {
-          this.connection.send({ type: "machine:workspace:scan_result", directories });
+      case "machine:workspace:scan": {
+        const requestId = typeof msg.requestId === "string" ? msg.requestId.slice(0, 128) : undefined;
+        logger.info(`[Daemon] Scanning workspace directories (req=${requestId?.slice(0, 12) ?? "legacy"}, refresh=${msg.refresh === true ? "yes" : "no"})`);
+        this.agentWorkspaceService.scanAllWorkspaces({ refresh: msg.refresh === true }).then((directories) => {
+          this.connection.send({ type: "machine:workspace:scan_result", directories, ...(requestId ? { requestId } : {}) });
+        }, (err) => {
+          logger.error("[Daemon] Workspace scan failed", err);
         });
         break;
+      }
 
       case "machine:workspace:delete":
         logger.info(`[Daemon] Deleting workspace directory: ${msg.directoryName}`);
         // Every agent host of this process: the router's OAR starts and sessions too.
-        this.agentManager.deleteWorkspaceDirectory(
+        this.agentWorkspaceService.deleteWorkspaceDirectory(
           msg.directoryName,
           (agentId) => this.agentHosts.holdsAgentStart(agentId)
             || this.agentHosts.getRunningAgentIds().some((running) => running.toLowerCase() === agentId.toLowerCase()),
@@ -6956,7 +8148,11 @@ export class DaemonCore {
           if (success) {
             this.localScheduleRuntime.onAgentWorkspaceDeleted(msg.directoryName);
             // A workspace directory is named by its agent id: the agent is gone.
+            endAgentDormancy(msg.directoryName, "stop");
             void this.stopProcJobsForAgent(msg.directoryName, "agent_deleted");
+            // Worker v1: nothing is handed back to a deleted agent.
+            this.workerHost?.parentInbox.forgetParent(msg.directoryName);
+            this.workerFocus?.forgetParent(msg.directoryName);
             this.agentHosts.stopSideAsk(msg.directoryName);
           }
           this.connection.send({ type: "machine:workspace:delete_result", directoryName: msg.directoryName, success });
@@ -6997,7 +8193,18 @@ export class DaemonCore {
           this.recordDaemonEvent("daemon.runtime.install.message_dropped", { type: msg.type });
           break;
         }
-        void this.runtimeInstall.install(msg.requestId, msg.runtime);
+        // OAR's failure reason and the output's redacted tail only for a server (and page) that reads them: an older one's strict parse refuses the key.
+        void this.runtimeInstall.install(msg.requestId, msg.runtime, { failureReason: msg.failureReason === true, outputTail: msg.outputTail === true });
+        break;
+
+      // A person is about to move an agent here: could its runtime answer? Read only (runtimePreflight.ts).
+      case "machine:runtime:preflight":
+        if (!isRuntimeAuthRequestId(msg.requestId) || typeof msg.runtime !== "string" || msg.runtime.length > 64
+          || (msg.model !== undefined && (typeof msg.model !== "string" || msg.model.length > 256))) {
+          this.recordDaemonEvent("daemon.runtime.preflight.message_dropped", { type: msg.type });
+          break;
+        }
+        void this.runtimePreflight.answer(msg.requestId, msg.runtime, msg.model);
         break;
 
       case "machine:migration:source_workspace_archive": {
@@ -7028,7 +8235,7 @@ export class DaemonCore {
       }
 
       case "machine:runtime_models:detect": {
-        const driver = getDriver(msg.runtime);
+        const driver = tryGetDriver(msg.runtime);
         const span = this.tracer.startSpan("daemon.runtime_models.detect", {
           surface: "daemon",
           kind: "internal",
@@ -7150,6 +8357,8 @@ export class DaemonCore {
 
       case "machine:runtime_account_usage:refresh": {
         const provider: RuntimeAccountUsageProvider = msg.provider;
+        // #triage:#681: print-mode usage reads (e.g. `agy -p "/usage"`) stay off
+        // for all refresh reasons, manual included, so Raft never spawns them.
         // A server that knows agents' own account folders sends them (Codex, Claude);
         // without them the read is the default account's, exactly as before.
         const accountHomes = parseRuntimeAccountUsageAccountHomes(provider, (msg as { accountHomes?: unknown }).accountHomes);
@@ -7165,11 +8374,10 @@ export class DaemonCore {
             },
           })
           : () => this.runtimeAccountUsageCollector(provider);
-        // A read for other folders never joins one already running for the default account only.
-        const gateKey = accountHomes
-          ? `runtime_account_usage:${provider}:${createHash("sha256").update(JSON.stringify(accountHomes)).digest("hex").slice(0, 16)}`
-          : `runtime_account_usage:${provider}`;
+        // A read for other folders never joins an in-flight default read.
+        const gateKey = `runtime_account_usage:${provider}${accountHomes ? `:${createHash("sha256").update(JSON.stringify(accountHomes)).digest("hex").slice(0, 16)}` : ""}`;
         void this.probeGate.run(gateKey, read).then((snapshot: RuntimeAccountUsageSnapshot) => {
+          this.reconcileQuotaLimitsFromAccountUsage(provider, snapshot, {});
           this.connection.send({
             type: "machine:runtime_account_usage:snapshot",
             requestId: msg.requestId,
@@ -7275,26 +8483,27 @@ export class DaemonCore {
         if (this.options.onComputerControl) {
           const ctx: ComputerControlContext = {
             flushUpgradeSteps: () => { void this.flushComputerUpgradeSteps(false); },
+            ...(action === "upgrade" && requestId
+              ? { reportUpgradeReceipt: (error: unknown) => this.sendComputerUpgradeFailure(requestId, error) }
+              : {}),
             operationId,
             requestId,
             ...(msg.type === "computer:upgrade" && typeof msg.targetVersion === "string" ? { targetVersion: msg.targetVersion } : {}),
             ...(drain ? { drain } : {}),
+            readDiskAvailableBytes,
           };
           // May be async while the runner relays supervisor progress; don't
           // block the message loop — surface failures via logs/trace.
           void Promise.resolve()
-            .then(() => this.options.onComputerControl!(action, ctx))
+            .then(() => {
+              // #proj-raft-computer:#130: the version goes to the installer's command line; only a plain release version is passed on.
+              if (ctx.targetVersion !== undefined && !isComputerUpgradeTargetVersion(ctx.targetVersion)) {
+                throw new Error("UPGRADE_START_REJECTED: the target version is not a release version");
+              }
+              return this.options.onComputerControl!(action, ctx);
+            })
             .catch((err) => {
               const message = err instanceof Error ? err.message : String(err);
-              const failure = /(?:^|\b)CONTROL_BUSY(?:\b|:)/.test(message)
-                ? "control_busy"
-                : /(?:^|\b)SELF_RELAUNCH_UNAVAILABLE(?:\b|:)/.test(message)
-                  ? "self_relaunch_unavailable"
-                  : /(?:^|\b)UPGRADE_START_REJECTED(?:\b|:)/.test(message)
-                    ? "upgrade_start_rejected"
-                    : /(?:^|\b)UPGRADE_INSTALLER_FAILED(?:\b|:)/.test(message)
-                      ? "upgrade_installer_failed"
-                      : "computer_control_failed";
               logger.error(
                 `[Daemon] computer:${action} control handler failed: ${message}`,
               );
@@ -7304,35 +8513,11 @@ export class DaemonCore {
                   type: "computer:restart:done",
                   requestId,
                   ok: false,
-                  error: failure,
+                  error: computerControlFailureCode(message),
                 });
                 return;
               }
-              // task #917: an upgrade that never reached the installer (a
-              // supervisor that cannot be upgraded in place, a busy service,
-              // an unreachable seam) has no reconnect to read back from. Settle
-              // it now. Only the supervisor refusals also write a disk receipt
-              // (recordRemoteUpgradeRefusal) that the next `ready` relays if
-              // this message is lost; a busy or unreachable seam leaves no
-              // receipt, so a lost message there waits out the request deadline.
-              // An installer that gave up without stopping the service
-              // (UPGRADE_INSTALLER_FAILED) is settled the same way.
-              const sent = this.connection.connected;
-              this.connection.send({
-                type: "computer:upgrade:done",
-                requestId,
-                ok: false,
-                code: failure,
-                reason: message.replace(/[\u0000-\u001f\u007f]+/gu, " ").slice(0, 2048),
-                // An installer receipt relayed by the Computer: its outcome and codes as fixed fields.
-                ...computerUpgradeInstallerReportOfError(err),
-              });
-              if (action === "upgrade") {
-                this.recordComputerUpgradeReported(requestId, "upgrade_done", sent);
-                void this.flushComputerUpgradeSteps(false);
-                // The installer may have just left an operation it could not recover.
-                void this.reportComputerInstallerRepairHintChange();
-              }
+              this.sendComputerUpgradeFailure(requestId, err);
             });
         } else {
           logger.info(`[Daemon] Ignoring computer:${action} — not launched by a Computer service.`);
@@ -7370,7 +8555,7 @@ export class DaemonCore {
     span: ActiveSpan,
     force: boolean,
   ): Promise<{ outcome: RuntimeModelSourceOutcome; cache: RuntimeModelCacheRead | "static" }> {
-    if (typeof getDriver(runtime)?.detectModels !== "function") {
+    if (typeof tryGetDriver(runtime)?.detectModels !== "function") {
       return this.detectRuntimeModelOutcome(runtime, span).then((outcome) => ({ outcome, cache: "static" as const }));
     }
     return this.runtimeModelCache.read(runtime, (mode) => {
@@ -7395,7 +8580,7 @@ export class DaemonCore {
 
   private detectRuntimeModelOutcome(runtime: string, span: ActiveSpan): Promise<RuntimeModelSourceOutcome> {
     if (this.runtimeModelDetector) return this.runtimeModelDetector(runtime);
-    const driver = getDriver(runtime);
+    const driver = tryGetDriver(runtime);
     const staticSource = driver ? getStaticRuntimeModelSourceSet(runtime) : undefined;
     if (typeof driver?.detectModels === "function") {
       return this.probeGate.run(`runtime_models:${runtime}`, () => driver.detectModels!({ tracer: this.tracer, span }));
@@ -7428,21 +8613,63 @@ export class DaemonCore {
    */
   private rescanRuntimes(authoritativeFor?: string): void {
     if (!this.connection.connected) return;
-    if (authoritativeFor) this.authoritativeCatalogRuntimes.add(authoritativeFor);
+    if (authoritativeFor) {
+      this.authoritativeCatalogRuntimes.add(authoritativeFor);
+      if (authoritativeFor === "pi") this.authoritativeCatalogRuntimes.add("pi-sdk");
+    }
     void this.emitReady(undefined, { publishCatalogForce: true }).then((readySent) => {
       // task #1268: with async detection the catalog follows the round's inventory, not the pending frame.
       if (readySent && !this.detectionRound) this.requestRuntimeModelCatalogPublish(true);
     });
   }
 
-  private requestRuntimeModelCatalogPublish(force: boolean): void {
+  private startClosedModelCatalogRefreshTimer(): void {
+    this.stopClosedModelCatalogRefreshTimer();
+    const intervalMs = this.options.closedModelCatalogRefreshIntervalMs ?? MODEL_CATALOG_CLOSED_REFRESH_INTERVAL_MS;
+    if (!Number.isFinite(intervalMs) || intervalMs <= 0) return;
+    this.closedCatalogRefreshTimer = setInterval(() => {
+      if (!this.connection.connected) return;
+      const targets = this.lastReadyRuntimes.filter((runtime) => runtimeHasClosedModelCatalog(runtime));
+      if (targets.length === 0) return;
+      this.requestRuntimeModelCatalogPublish(true, targets);
+    }, intervalMs);
+    this.closedCatalogRefreshTimer.unref?.();
+  }
+
+  private stopClosedModelCatalogRefreshTimer(): void {
+    if (this.closedCatalogRefreshTimer) {
+      clearInterval(this.closedCatalogRefreshTimer);
+      this.closedCatalogRefreshTimer = null;
+    }
+  }
+
+  private requestModelUnsupportedCatalogRefresh(agentId: string): void {
+    if (!this.connection.connected) return;
+    const runtime = this.knownAgentRuntimes.get(agentId);
+    if (!runtime) return;
+    const now = currentTimeMs();
+    const last = this.lastModelUnsupportedRefreshAtMs.get(runtime);
+    if (last !== undefined && now - last < MODEL_UNSUPPORTED_CATALOG_REFRESH_COOLDOWN_MS) return;
+    this.lastModelUnsupportedRefreshAtMs.set(runtime, now);
+    this.requestRuntimeModelCatalogPublish(true, [runtime]);
+  }
+
+  private requestRuntimeModelCatalogPublish(force: boolean, onlyRuntimes?: readonly string[]): void {
+    const targeted = onlyRuntimes ? [...new Set(onlyRuntimes.filter((r) => r.length > 0))] : null;
+    if (targeted && targeted.length === 0) return;
     if (this.catalogPublishInFlight) {
-      this.catalogPublishQueued = { force: force || (this.catalogPublishQueued?.force ?? false) };
+      const prev = this.catalogPublishQueued;
+      const mergedRuntimes = !prev
+        ? targeted
+        : prev.runtimes === null || targeted === null
+          ? null
+          : [...new Set([...prev.runtimes, ...targeted])];
+      this.catalogPublishQueued = { force: force || (prev?.force ?? false), runtimes: mergedRuntimes };
       return;
     }
     const runtimeSignature = this.lastReadyRuntimeSignature;
     const now = currentTimeMs();
-    if (!force) {
+    if (!force && targeted === null) {
       if (
         this.lastCatalogPublish?.runtimeSignature === runtimeSignature
         && now - this.lastCatalogPublish.atMs < MODEL_CATALOG_RECONNECT_MIN_INTERVAL_MS
@@ -7453,19 +8680,21 @@ export class DaemonCore {
         return;
       }
     }
-    this.lastCatalogRoundStartMs = now;
+    if (targeted === null) this.lastCatalogRoundStartMs = now;
     this.catalogPublishInFlight = true;
-    void this.publishRuntimeModelCatalogs()
+    void this.publishRuntimeModelCatalogs(targeted)
       .then((completed) => {
-        // Only a round that reached every runtime while connected counts; a
+        // Only a full round that reached every runtime while connected counts; a
         // round cut short by a disconnect must not suppress the next connect.
-        if (completed) this.lastCatalogPublish = { atMs: currentTimeMs(), runtimeSignature };
+        if (completed && targeted === null) this.lastCatalogPublish = { atMs: currentTimeMs(), runtimeSignature };
       })
       .finally(() => {
         this.catalogPublishInFlight = false;
         const queued = this.catalogPublishQueued;
         this.catalogPublishQueued = null;
-        if (queued && this.connection.connected) this.requestRuntimeModelCatalogPublish(queued.force);
+        if (queued && this.connection.connected) {
+          this.requestRuntimeModelCatalogPublish(queued.force, queued.runtimes ?? undefined);
+        }
       });
   }
 
@@ -7475,10 +8704,11 @@ export class DaemonCore {
    * connect, so a flap between two runtimes (even one that reconnects before the
    * next check) marks the round incomplete and the next connect pushes again.
    */
-  private async publishRuntimeModelCatalogs(): Promise<boolean> {
+  private async publishRuntimeModelCatalogs(onlyRuntimes?: readonly string[] | null): Promise<boolean> {
     const generation = this.lifecycleOriginConnectionGeneration;
     const sameConnection = () => this.connection.connected && generation === this.lifecycleOriginConnectionGeneration;
-    for (const runtime of this.lastReadyRuntimes) {
+    const runtimes = onlyRuntimes ?? this.lastReadyRuntimes;
+    for (const runtime of runtimes) {
       if (!sameConnection()) return false;
       const span = this.tracer.startSpan("daemon.runtime_models.catalog", {
         surface: "daemon",
@@ -7541,6 +8771,13 @@ export class DaemonCore {
     const capabilities = this.serverContextCapabilities ?? new Set(this.connection.handshakeServerCapabilities);
     return capabilities.has(SERVER_CAPABILITY_MIGRATION_SKIPPED_UNREADABLE_V1);
   }
+  /** The server's migration summary accepts `ignoreLinesNotApplied`. Context wins over the handshake header. */
+  private serverAcceptsMigrationIgnoreLinesNotApplied(): boolean {
+    if (this.machineContextConflict) return false;
+    const capabilities = this.serverContextCapabilities ?? new Set(this.connection.handshakeServerCapabilities);
+    return capabilities.has(SERVER_CAPABILITY_MIGRATION_IGNORE_LINES_NOT_APPLIED_V1);
+  }
+
 
   /** The server's source-progress report accepts `userIgnoreAdditions`. Context wins over the handshake header. */
   private serverAcceptsMigrationUserIgnoreReceipt(): boolean {
@@ -7625,9 +8862,11 @@ export class DaemonCore {
     // The redeemer never throws (a rejection is `unknown`); this guards a test seam that does.
     const result: RuntimeLimitResetResult = await this.runtimeLimitResetRedeemer(provider, idempotencyKey, input, (seen) => { report = seen; })
       .catch((): RuntimeLimitResetResult => ({ kind: "unknown" }));
+    const redeemedAtMs = currentTimeMs();
     const snapshot = await this.probeGate
       .run(`runtime_account_usage_after_limit_reset:${provider}:${requestId}`, () => this.runtimeAccountUsageCollector(provider))
       .catch(() => null);
+    this.reconcileQuotaLimitsFromAccountUsage(provider, snapshot, { redeemed: result.kind === "reset", ...(result.kind === "reset" ? { evidenceAtMs: redeemedAtMs } : {}) });
     this.connection.send({
       type: "machine:runtime_account_usage:limit_reset:result",
       requestId,
@@ -7650,6 +8889,96 @@ export class DaemonCore {
       duration_ms: durationMs,
     });
     logLimitResetAnswer("redeem", requestId, provider, result, report, durationMs);
+  }
+
+  /**
+   * #proj-runtime:#98: when a limit reset is redeemed or a fresh default-account
+   * usage read shows no full account-level window (or an earlier reset), release
+   * or shorten matching `quota_exhausted` holds on both hosts. Uses a causality
+   * fence (`evidenceAtMs`) so a coalesced/stale read started before a newer
+   * quota hit never releases or shortens the newer hold.
+   */
+  private reconcileQuotaLimitsFromAccountUsage(
+    provider: RuntimeAccountUsageProvider,
+    snapshot: RuntimeAccountUsageSnapshot | null,
+    options: { redeemed?: boolean; evidenceAtMs?: number },
+  ): void {
+    const ledger = this.providerLimitLedgerService.ledger;
+    const key = sharedProviderLimitCredentialKey(provider);
+    const now = currentTimeMs();
+    const matchesPool = (pool: string | undefined) => provider === "kimi"
+      ? isKimiManagedQuotaPool(pool)
+      : pool === undefined;
+    // #proj-runtime:#102: a Claude model's window (`model:fable`) is the same
+    // account's: a redeemed reset or a reading with room ends it too (a window
+    // still full is hit, and recorded, again).
+    const releasesPool = (pool: string | undefined) => matchesPool(pool) || (provider === "claude" && pool !== undefined && pool.startsWith("model:"));
+    if (options.redeemed) {
+      const evidenceAtMs = options.evidenceAtMs ?? now;
+      ledger.releaseMatching(
+        key,
+        "limit_reset_redeemed",
+        { host: "daemon" },
+        (record) => record.providerLimitKind === "quota_exhausted"
+          && record.recordedAtMs <= evidenceAtMs
+          && releasesPool(record.pool),
+        now,
+      );
+      return;
+    }
+    if (!snapshot || provider === "antigravity") return;
+    const collectedMs = Date.parse(snapshot.collectedAt);
+    const evidenceAtMs = options.evidenceAtMs ?? (Number.isFinite(collectedMs) ? Math.min(collectedMs, now) : now);
+    // The default account is the machine login's; an account read from agents'
+    // own folders (`agentIds`) is each of those agents' own credential.
+    for (const account of snapshot.accounts) {
+      const keys: ProviderLimitCredentialKey[] = account.agentIds === undefined
+        ? [key]
+        : account.agentIds.map((agentId) => ownProviderLimitCredentialKey(agentId)).filter((own) => ledger.has(own));
+      if (keys.length === 0) continue;
+      const status = wireAccountQuotaStatus(account, now);
+      for (const each of keys) this.reconcileQuotaLimit(ledger, each, status, { now, evidenceAtMs, matchesPool, releasesPool });
+    }
+  }
+
+  /**
+   * A fresh reading of the account `key` signs in with: room in its windows
+   * releases its `quota_exhausted` holds; a full window with a known reset
+   * moves the hold's end to that reset, so the held deliveries try it then.
+   */
+  private reconcileQuotaLimit(
+    ledger: ProviderLimitLedger,
+    key: ProviderLimitCredentialKey,
+    status: AccountUsageQuotaStatus,
+    at: { now: number; evidenceAtMs: number; matchesPool: (pool: string | undefined) => boolean; releasesPool: (pool: string | undefined) => boolean },
+  ): void {
+    const { now, evidenceAtMs, matchesPool, releasesPool } = at;
+    if (status.kind === "clear") {
+      ledger.releaseMatching(
+        key,
+        "account_usage_available",
+        { host: "daemon" },
+        (record) => record.providerLimitKind === "quota_exhausted"
+          && record.recordedAtMs <= evidenceAtMs
+          && releasesPool(record.pool),
+        now,
+      );
+      return;
+    }
+    if (status.kind === "exhausted" && status.resetsAt) {
+      const newDelayMs = providerLimitBackoffDelayMs({
+        providerLimit: { kind: "quota_exhausted", resetsAt: status.resetsAt },
+        exponentialDelayMs: 0,
+        nowMs: now,
+      });
+      const newUntilMs = now + newDelayMs;
+      ledger.shortenMatchingQuotaResets(
+        key,
+        { untilMs: newUntilMs, resetsAt: status.resetsAt, nowMs: now, maxRecordedAtMs: evidenceAtMs, minShortenMs: 60_000 },
+        { host: "daemon" },
+        (record) => matchesPool(record.pool),
+      );
+    }
   }
 
   /**
@@ -7762,7 +9091,7 @@ export class DaemonCore {
    * counted: it keeps no per-process CLI version.
    */
   private traceRuntimeCliVersionDrift(detected: Record<string, string>): void {
-    const live = this.agentManager.liveRuntimeCliVersions?.() ?? [];
+    const live = this.agentReportsService.liveRuntimeCliVersions();
     for (const drift of runtimeCliVersionDrift(live, detected)) {
       this.recordDaemonEvent("daemon.agent.cli_version_drift", {
         runtime: drift.runtime,
@@ -7858,8 +9187,9 @@ export class DaemonCore {
 
   private startDetectionRound(round: DetectionRoundRecord): void {
     const run = this.options.runtimeDetectionRound ?? runRuntimeDetectionRound;
+    const knownRuntimeIds = activeDetectionRuntimes().map((runtime) => runtime.id);
     const handle = run({
-      knownRuntimeIds: RUNTIMES.map((runtime) => runtime.id),
+      knownRuntimeIds,
       ...(this.options.runtimeDetectionDeadlineMs !== undefined ? { deadlineMs: this.options.runtimeDetectionDeadlineMs } : {}),
     });
     round.handle = handle;
@@ -7870,7 +9200,7 @@ export class DaemonCore {
         status: "incomplete",
         reason: "child_failed",
         detection: { ids: [], versions: {} },
-        unfinishedRuntimes: RUNTIMES.map((runtime) => runtime.id),
+        unfinishedRuntimes: knownRuntimeIds,
         durationMs: 0,
         detail: error instanceof Error ? error.message.slice(0, 200) : "runner rejected",
       }),
@@ -7936,8 +9266,8 @@ export class DaemonCore {
     publicationTicket: number,
   ): Promise<boolean> {
     const runningAgentIds = this.agentHosts.getRunningAgentIds();
-    const idleAgentSessions = this.agentManager.getIdleAgentSessionIds();
-    const runtimeProfileReports = this.agentManager.getAgentRuntimeProfileReports();
+    const idleAgentSessions = this.agentReportsService.getIdleAgentSessionIds();
+    const runtimeProfileReports = this.agentReportsService.getAgentRuntimeProfileReports();
 
     let lifecycleAcks = this.options.getComputerLifecycleAcks?.() ?? [];
     if (this.options.getComputerLifecycleReadyAcks) {
@@ -8001,7 +9331,17 @@ export class DaemonCore {
     // once its process or start holds it. One minted later is not listed.
     // The hosts hold each launch's first id; a renewed launch is reported by
     // its current id (and the replaced one during its overlap).
-    const runnerCredentialIds = heldRunnerCredentialIdsWithRenewals(this.agentHosts.getHeldRunnerCredentialIds());
+    // #154: a dormant launch's credential is held here too (else a reconcile could revoke it).
+    const runnerCredentialIds = heldRunnerCredentialIdsWithRenewals([...this.agentHosts.getHeldRunnerCredentialIds(), ...dormantRunnerCredentialIds()]);
+    const oarHostFacts: OarHostFacts = {
+      oarHostEnabled: this.oarHostEnabled,
+      platform: this.platform,
+      cursorSdkAvailable: this.oarHostEnabled && cursorSdkAvailable(),
+      cursorSdkAdvertised: this.oarHostEnabled && cursorSdkAdvertised(),
+      piRpcAvailable: this.oarHostEnabled && piRpcAvailable({ platform: this.platform }),
+      kimiNativeSupportedTarget: this.oarHostEnabled && isKimiNativeSupportedTarget(),
+      kimiNativeReady: this.oarHostEnabled && isKimiNativeReady(),
+    };
     this.connection.send({
       type: "ready",
       capabilities: [
@@ -8016,6 +9356,15 @@ export class DaemonCore {
         DAEMON_CAPABILITY_AGENT_SIDE_ASK,
         // A person's Stop of one `raft proc` job from the Computer page (machine:proc_job:stop); not on Windows (v1).
         ...(daemonRunsProcJobs() ? [DAEMON_CAPABILITY_PROC_STOP] : []),
+        // Worker v1: a person's Stop of one Worker from its Workers panel (agent:worker:stop); only with the OAR host's Workers.
+        ...(this.workerHost ? [DAEMON_CAPABILITY_WORKER_STOP] : []),
+        // Worker observability: `agent:worker:events` and the snapshot's new fields (sent only to a server that reads them).
+        ...(this.workerHost ? [DAEMON_CAPABILITY_WORKER_EVENTS] : []),
+        // Its Workers are told their ending note is posted in the conversation; it reads agent:worker:waits:end.
+        ...(this.workerHost ? [DAEMON_CAPABILITY_WORKER_ENDING_NOTE, DAEMON_CAPABILITY_WORKER_WAIT_SIGNALS, DAEMON_CAPABILITY_WORKER_END_REPORT] : []),
+        // #22: it answers /worker/delegate and /worker/undelegate, and sends holdings to a server that reads them
+        // (docs/contracts/worker-holdings.md).
+        ...(this.workerHost ? [DAEMON_CAPABILITY_WORKER_HOLDINGS] : []),
         // "On this computer" checks: computer:checks:config / refresh, answered by computer:checks:report.
         DAEMON_CAPABILITY_COMPUTER_CHECKS,
         DAEMON_CAPABILITY_RUNTIME_AUTH,
@@ -8030,6 +9379,8 @@ export class DaemonCore {
         DAEMON_CAPABILITY_RUNTIME_UPGRADE,
         // A runtime's own installer when a person presses Install and confirms its plan (OAR `Runtime.installPlan` / `install`), then a rescan.
         DAEMON_CAPABILITY_RUNTIME_INSTALL,
+        // Migration preflight: whether an agent moved here could answer, read only (runtimePreflight.ts).
+        DAEMON_CAPABILITY_RUNTIME_PREFLIGHT,
         // Pi's sign-ins per provider: status, OAuth login, logout, API key (OAR's createPiProviderAuth).
         DAEMON_CAPABILITY_RUNTIME_AUTH_PI,
         // Grok Build's status, device-code login and logout (OAR 0.99).
@@ -8056,15 +9407,9 @@ export class DaemonCore {
         DAEMON_CAPABILITY_TASK_CREATE_FRESHNESS,
         // RFC 060: reads `AgentConfig.runtimeHost` and can run a launch on an
         // OAR session; the server asks for it only from a daemon offering this.
-        ...(this.oarHostEnabled ? [DAEMON_CAPABILITY_RUNTIME_HOST_OAR, DAEMON_CAPABILITY_RUNTIME_HOST_OAR_CODEX, DAEMON_CAPABILITY_RUNTIME_HOST_OAR_GROK] : []),
-        // #oar-raft:#10: Cursor through the SDK, only on Linux outside the SEA build with the SDK installed.
-        ...(this.oarHostEnabled && cursorSdkAvailable() ? [DAEMON_CAPABILITY_RUNTIME_HOST_OAR_CURSOR] : []),
-        // OpenCode on the OAR host: Linux and macOS (the OAR host runs only Codex on Windows).
-        ...(this.oarHostEnabled && this.platform !== "win32" ? [DAEMON_CAPABILITY_RUNTIME_HOST_OAR_OPENCODE] : []),
-        // #oar-raft:#48: Pi via OAR subprocess RPC, Linux and macOS outside SEA builds.
-        ...(this.oarHostEnabled && piRpcAvailable({ platform: this.platform }) ? [DAEMON_CAPABILITY_RUNTIME_HOST_OAR_PI] : []),
-        // #oar-raft:#48: Claude Code via OAR generic launch path, Linux and macOS.
-        ...(this.oarHostEnabled && this.platform !== "win32" ? [DAEMON_CAPABILITY_RUNTIME_HOST_OAR_CLAUDE] : []),
+        // Per runtime (`runtime-host:oar:<id>`): runtimeCapabilityReport.ts,
+        // which `runtimeCapabilities` below reads too.
+        ...oarRuntimeHostCapabilities(oarHostFacts),
         // View Context v0: answers `agent:context_view_request` with one result
         // POST and sends `agent:context_view_availability` (agentContextView/),
         // for agents whose config has `agentContextView` on.
@@ -8085,10 +9430,27 @@ export class DaemonCore {
         DAEMON_CAPABILITY_AGENT_CONFIG_PUSH,
         // #wg-runtime-form:#27: reads and launches `runtimeConfig.mode.serviceTier`.
         DAEMON_CAPABILITY_CODEX_SERVICE_TIER_V1,
+        // Task #113: reads `runtimeConfig.codexAccess` and runs Codex in that mode
+        // or refuses the start (agentHost/oarCodexAccess.ts), never with full access.
+        DAEMON_CAPABILITY_CODEX_ACCESS_V1,
+        // #proj-runtime:#124: registers the deprecated in-process `pi-sdk` driver directly.
+        DAEMON_CAPABILITY_RUNTIME_PI_SDK,
         // RFC 071 F9: a runtime-profile control start also renders its
         // resume catch-up (startupInput.ts), so the server may count it as
         // the start that carried the owed catch-up.
         DAEMON_CAPABILITY_CONTROL_START_CATCHUP_V1,
+        // #wg-ax:#60: renders `AgentMessage.catchup_skipped_earlier` directly
+        // above a conversation's first catch-up message, so the server may use
+        // newest-first selection on cold-start catch-up.
+        DAEMON_CAPABILITY_CATCHUP_NEWEST_FIRST_V1,
+        // Every agent:activity frame states the agent's delivery hold
+        // (`deliveryHold`, both hosts); a frame without it: not held.
+        DAEMON_CAPABILITY_DELIVERY_HOLD_V1,
+        // #136: to a server that reads delivery holds, both hosts ack a
+        // delivery once the runtime took it, state their holds
+        // (`agent:delivery:hold`, again after every ready), hand held
+        // deliveries back and renew pending ones.
+        DAEMON_CAPABILITY_DELIVER_ACK_ON_TAKE_V1,
         // task #1357 item 1: `agent:model_limits` for every Pi session built,
         // each live session's last one sent again after a reconnect.
         DAEMON_CAPABILITY_MODEL_LIMITS_REPORT_V1,
@@ -8096,6 +9458,10 @@ export class DaemonCore {
         // a compaction boundary and waits for a deferred or held inbox drain,
         // so the server may send `turnEndCompaction` here.
         DAEMON_CAPABILITY_TURN_END_COMPACTION_V2,
+        // #oar-raft:#58: warm wake recycle carries #proj-runtime:#87 guards
+        // (#16004) and excludes `antigravity`, so the server may send
+        // `wakeRecycleWarm` here.
+        DAEMON_CAPABILITY_WAKE_RECYCLE_WARM_V2,
         // #proj-runtime:#80: every non-resume fresh start builds unified
         // constructed initial context from prior session state, so the server
         // may clear the session on model switches across all runtimes.
@@ -8117,6 +9483,14 @@ export class DaemonCore {
           : []),
         // Reconciler step 13: a web upgrade may carry `drain` (computerUpgradeDrain.ts).
         ...(this.upgradeDrain ? [DAEMON_CAPABILITY_COMPUTER_UPGRADE_DRAIN_V1] : []),
+        // #140: the Server may push `computer:upgrade:prefetch` (computerUpgradePrefetch.ts).
+        ...(this.upgradePrefetch ? [COMPUTER_CAPABILITY_UPGRADE_PREFETCH_V1] : []),
+        // #132: a Computer that packs diagnostics bound to this server, and a
+        // feedback upload receiver to send them to (fixed at construction);
+        // the server sends `diagnosticsBundle` only to daemons advertising this.
+        ...(this.options.exportComputerReportIssueDiagnostics && this.feedbackUploadService.configured
+          ? [DAEMON_CAPABILITY_FEEDBACK_DIAGNOSTICS_BUNDLE]
+          : []),
         ...(this.options.computerServiceIpcUnreachable
           ? [COMPUTER_CAPABILITY_SERVICE_IPC_UNREACHABLE]
           : []),
@@ -8127,6 +9501,10 @@ export class DaemonCore {
         : {}),
       // task #1268: a pending ready carries NO inventory fields at all.
       ...(frame.inventory ? { runtimes: frame.inventory.runtimes, runtimeVersions: frame.inventory.runtimeVersions } : {}),
+      // #proj-runtime:#94: the host routes each runtime of this frame can run here (same frame as `runtimes`).
+      ...(frame.inventory
+        ? { runtimeCapabilities: runtimeCapabilityReport({ runtimes: frame.inventory.runtimes, runtimeVersions: frame.inventory.runtimeVersions, oarHost: oarHostFacts }) }
+        : {}),
       ...(frame.runtimeDetection ? { runtimeDetection: frame.runtimeDetection } : {}),
       runningAgents: runningAgentIds,
       runnerCredentialIds,
@@ -8160,12 +9538,17 @@ export class DaemonCore {
       });
     }
     this.lastReadyCarriedUpgradeReceipt = lastUpgradeReceipt !== null;
+    // #136: a ready from a new daemon instance clears this machine's holds on
+    // the server, so every ready is followed by the current ones (the ready
+    // carries `daemonInstanceId`, which the server's hold record names).
+    if (this.serverReadsDeliveryHolds) this.agentHosts.restateDeliveryHolds?.();
     this.reportedInstallerRepairHint = JSON.stringify(installerRepairHint);
     // Fresh disk and memory reports shortly after every (re)connect, then
     // hourly (disk) and every 5 minutes (memory).
     this.scheduleDiskStatusReport(DISK_STATUS_FIRST_REPORT_DELAY_MS);
     this.scheduleMemoryStatusReport(DISK_STATUS_FIRST_REPORT_DELAY_MS);
     this.scheduleProcJobsSnapshot(PROC_JOBS_SNAPSHOT_DEBOUNCE_MS);
+    this.scheduleWorkersSnapshot(WORKERS_SNAPSHOT_CHANGE_DELAY_MS);
     // A ready with an inventory has just detected: the quiet check counts from it.
     if (frame.inventory) this.scheduleRuntimeVersionRecheck();
     this.recordDaemonEvent("daemon.ready.sent", {
@@ -8180,7 +9563,7 @@ export class DaemonCore {
     });
     // View Context: the Server keeps the latest availability per agent; a new
     // connection hears it again for every running agent with the feature on.
-    this.agentManager.reportAgentContextViewAvailability?.("ready");
+    this.agentContextViewService.reportAllRunning("ready");
     // task #17: each web-loginable runtime's auth status follows every ready
     // that carries an inventory (startup, reconnect, rescan).
     if (frame.inventory) {
@@ -8197,12 +9580,15 @@ export class DaemonCore {
    * every change is sent to a server that reads them.
    */
   private openRuntimeReadiness(machineDir: string): void {
-    const ledger = this.agentManager.providerLimitLedger;
-    if (this.runtimeReadiness || !ledger) return;
+    const ledger = this.providerLimitLedgerService.ledger;
+    if (this.runtimeReadiness) return;
     try {
       const store = new RuntimeReadinessStore({ file: path.join(machineDir, RUNTIME_READINESS_FILE) });
       store.load();
       store.attach(ledger);
+      // A hold restored from the file is tried before agents wait on it again.
+      const trials = credentialTrialsFor(ledger);
+      for (const key of ledger.invalidKeys()) trials.trialNow(key, "restored");
       store.onChange(() => this.sendRuntimeReadiness());
       // #proj-raft-computer:#69: the machine logins are shared with the other
       // runners on this Computer; keep reading what they saw.
@@ -8211,6 +9597,21 @@ export class DaemonCore {
     } catch (error) {
       logger.warn(`[Daemon] Runtime readiness store unavailable: ${error instanceof Error ? error.message : String(error)}`);
     }
+  }
+
+  /** A trial of a machine login (`shared:<runtime>`) with the default account's usage read; null for an agent's own credential or a runtime with no reading. */
+  private sharedCredentialTrialProbe(key: ProviderLimitCredentialKey): CredentialTrialProbe | null {
+    if (!key.startsWith("shared:")) return null;
+    const provider = key.slice("shared:".length);
+    if (!isRuntimeAccountUsageProvider(provider)) return null;
+    return {
+      host: "daemon",
+      run: async () => {
+        const snapshot = await this.probeGate.run(`runtime_account_usage:${provider}`, () => this.runtimeAccountUsageCollector(provider));
+        return credentialTrialVerdictOfHealth(snapshot.accounts.find((account) => account.agentIds === undefined)?.health);
+      },
+      trace: (attrs) => this.recordDaemonEvent("daemon.credential.trial", { ...attrs, runtime: provider }),
+    };
   }
 
   /** The full readiness snapshot, to a connected server that reads it (on connect and on change; never on a timer). */
@@ -8340,7 +9741,7 @@ export class DaemonCore {
     const generation = this.lifecycleOriginConnectionGeneration;
     const run = this.options.runtimeDetectionRound ?? runRuntimeDetectionRound;
     const handle = run({
-      knownRuntimeIds: RUNTIMES.map((runtime) => runtime.id),
+      knownRuntimeIds: activeDetectionRuntimes().map((runtime) => runtime.id),
       ...(this.options.runtimeDetectionDeadlineMs !== undefined ? { deadlineMs: this.options.runtimeDetectionDeadlineMs } : {}),
     });
     this.runtimeVersionRecheckHandle = handle;
@@ -8508,6 +9909,10 @@ export class DaemonCore {
     const lifecycleOriginConnectionGeneration = this.invalidateLifecycleOriginReconcile();
     // task #1268: capabilities and detection rounds are per connection.
     this.serverContextCapabilities = null;
+    // Worker observability: per connection too (its machine:context says again).
+    this.serverReadsWorkerEvents = false;
+    this.workerServerCapabilities = null;
+    this.workerHost?.events.setServerReads(false);
     this.abandonDetectionRound("reconnect");
     // Computer readiness tracks the live websocket handshake, not runtime
     // inventory. Publish that lifecycle edge before any synchronous probe can
@@ -8601,8 +10006,8 @@ export class DaemonCore {
       // live Pi session's last limits report again (one sent while
       // disconnected was lost). The same session result, never a new session.
       if (readySent) {
-        // Optional: test doubles of the manager may not implement it.
-        for (const frame of this.agentManager.getModelLimitsReports?.() ?? []) this.connection.send(frame);
+        // A legacy host that never bound core's service (a test double) has none to re-send.
+        for (const frame of this.agentReportsService.getModelLimitsReports()) this.connection.send(frame);
       }
       if (readySent) {
         this.flushComputerDeviceSessionRetire();
@@ -8624,10 +10029,10 @@ export class DaemonCore {
         });
     }
     // task #1103: wake requests parked while offline go out once per connect edge.
-    this.agentManager.resendPendingServerWakes();
+    this.serverStartLedgerService.resendPendingServerWakes();
     const runningAgentIds = this.agentHosts.getRunningAgentIds();
-    const idleAgentSessions = this.agentManager.getIdleAgentSessionIds();
-    const runtimeProfileReports = this.agentManager.getAgentRuntimeProfileReports();
+    const idleAgentSessions = this.agentReportsService.getIdleAgentSessionIds();
+    const runtimeProfileReports = this.agentReportsService.getAgentRuntimeProfileReports();
 
     if (this.options.onComputerRestartReconcile) {
       void Promise.resolve()
@@ -8715,6 +10120,8 @@ export class DaemonCore {
     this.agentManager.setServerInboxRowsCapable?.(false);
     this.agentHosts.setServerTurnEndedCapable?.(false);
     this.agentHosts.setServerStickyFailureReasonsCapable?.(false);
+    this.serverReadsDeliveryHolds = false;
+    this.agentHosts.setServerDeliveryHoldCapable?.(false);
     this.localScheduleRuntime.setServerIdleTaskReminderCapable(false);
     // A request cannot be answered across a dropped connection; the next
     // context asks again.
@@ -8734,6 +10141,11 @@ export class DaemonCore {
     this.serverReadsRuntimeUpgradable = false;
     this.serverReadsRuntimeInstallable = false;
     this.serverReadsRuntimeUpdates = false;
+    this.serverReadsRuntimeLastAccount = false;
+    // Worker observability: nothing goes until the next context says the server reads it.
+    this.serverReadsWorkerEvents = false;
+    this.workerServerCapabilities = null;
+    this.workerHost?.events.setServerReads(false);
     this.credentialDiskWatch?.setSharedHomesActive(false);
     this.serverContextCapabilities = null;
     this.abandonDetectionRound("disconnect");
@@ -8743,36 +10155,14 @@ export class DaemonCore {
     logger.warn("[Daemon] Lost connection — agents continue running locally");
     this.recordDaemonEvent("daemon.connection.local_disconnect_observed", {
       running_agents_count: this.agentHosts.getRunningAgentIds().length,
-      idle_agents_count: this.agentManager.getIdleAgentSessionIds().length,
+      idle_agents_count: this.agentReportsService.getIdleAgentSessionIds().length,
     }, "cancelled");
     this.options.lifecycleHooks?.onDisconnect?.();
   }
 
-  private handleHandshakeRejected(event: { statusCode: number; reason: string | null }) {
+  private handleHandshakeRejected(event: { statusCode: number; reason: string | null; code?: string | null }) {
     this.options.lifecycleHooks?.onHandshakeRejected?.(event);
   }
-}
-
-/**
- * A start of an OAR-only runtime (drivers/oarOnly.ts) on a Computer whose OAR
- * host is turned off (`RAFT_DAEMON_OAR_HOST_DISABLED`): there is no router and
- * the legacy host cannot run it, so it fails before the agent counts as
- * starting. Null for every other runtime, including unknown ones (their start
- * fails as before).
- */
-function oarOnlyStartWithoutOarHost(runtime: string): OarOnlyStartError | null {
-  let driver;
-  try {
-    driver = getDriver(runtime);
-  } catch {
-    return null;
-  }
-  if (!driver.oarOnly) return null;
-  return new OarOnlyStartError({
-    runtimeId: runtime,
-    hostReason: "oar_host_disabled",
-    userMessage: `${runtimeLabel(runtime)} runs only on the OAR host, which is turned off on this Computer (${OAR_HOST_DISABLED_ENV}). Turn it back on, or move the agent to another Computer.`,
-  });
 }
 
 /**
@@ -8783,3 +10173,4 @@ export function withConfigRevision(config: AgentConfig, revision: number | undef
   if (typeof revision !== "number" || !Number.isFinite(revision)) return config;
   return { ...config, configRevision: revision };
 }
+

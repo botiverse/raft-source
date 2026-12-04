@@ -9,6 +9,7 @@ import {
   buildMessageSearchBreadthProbeSql,
   buildMessageSearchOlderHiddenCountSql,
   buildSearchCandidateCtes,
+  buildHumanSearchSnippet,
   buildSnippet,
   classifyMessageSearchBreadth,
   MESSAGE_SEARCH_RELEVANCE_ESTIMATED_CANDIDATE_LIMIT,
@@ -150,6 +151,30 @@ test("snippet edge polish never cuts or hides the hit", () => {
   // A hit in a long word after the hit: the end cut never moves before the hit's end.
   const tailWord = buildSnippet(`remy${"z".repeat(300)}`, ["remy"]);
   assert.equal(tailWord, `remy${"z".repeat(SEARCH_SNIPPET_WIDTH_AFTER_HIT)}…`);
+});
+
+test("buildHumanSearchSnippet cleans Quote Reply > msg=<id> refs while keeping quoted hits matchable and leaving agent buildSnippet verbatim", () => {
+  const quoteReply = "> Status page banner goes live at 9:00 PT\n> msg=c54e1234\n\nCan we move it to 8:30 so it's up before the flags flip?";
+
+  // Hit inside the reply body: leads cleanly with the reply text, no ancestor quote or msg ref.
+  assert.equal(
+    buildHumanSearchSnippet(quoteReply, ["8:30"]),
+    "Can we move it to 8:30 so it's up before the flags flip?",
+  );
+
+  // Empty query (e.g. filter-only search): leads cleanly with the reply text.
+  assert.equal(
+    buildHumanSearchSnippet(quoteReply, []),
+    "Can we move it to 8:30 so it's up before the flags flip?",
+  );
+
+  // Hit ONLY inside the quoted excerpt: keeps the quoted text so the hit highlights, without `> msg=<id>`.
+  const quoteHit = buildHumanSearchSnippet(quoteReply, ["banner"]);
+  assert.ok(quoteHit.includes("banner"), quoteHit);
+  assert.ok(!quoteHit.includes("msg=c54e1234"), quoteHit);
+
+  // Agent search (`buildSnippet`) stays verbatim.
+  assert.ok(buildSnippet(quoteReply, ["Can"]).includes("msg=c54e1234"));
 });
 
 test("search visible set enumerates the visibility entry's roots and their live threads from the root side", () => {
@@ -294,7 +319,7 @@ test("server timeline walk pre-filters on the timeline's vector and still re-che
   assert.doesNotMatch(on, /\bAND t\.search_vector @@/, "IS TRUE keeps it from becoming a GIN index condition");
 });
 
-test("server timeline walk with the joint lane: two budgeted lanes merged newest first, a per-conversation frontier", async () => {
+test("server timeline walk with the joint lane: one budgeted lane per conversation beside the host lane, merged newest first, a per-conversation frontier", async () => {
   const { buildMessageSearchStatement, buildMessageSearchJointWalkFrontierSql } = await import("./searchService");
   const dialect = new PgDialect();
   const conversationIds = ["00000000-0000-4000-8000-000000000014", "00000000-0000-4000-8000-000000000015"];
@@ -311,10 +336,14 @@ test("server timeline walk with the joint lane: two budgeted lanes merged newest
     sql`plainto_tsquery('simple', ${"means"})`,
   )).sql);
 
-  // Each lane walks its own index (server_id / conversation_id) with the same
+  // Each lane walks its own index (server_id / one conversation_id each, never
+  // ANY(), which plans a bitmap scan + sort of the whole window) with the same
   // text pre-filter and message re-check, joined to the visible channels per
-  // message; one ORDER BY merges them in the walk's order.
-  assert.match(rendered, /\bsearch_candidates AS \( SELECT lanes\.\* FROM \( \( SELECT t\.message_id AS "id".*\bJOIN visible_channels vc ON vc\.id = m\.channel_id WHERE t\.server_id = \$\d+\b.*\bORDER BY t\.created_at DESC, t\.message_id DESC LIMIT \$\d+\) UNION ALL \( SELECT t\.message_id AS "id".*\bJOIN visible_channels vc ON vc\.id = m\.channel_id WHERE t\.conversation_id = ANY\(\$\d+::uuid\[\]\).*\bAND \(t\.search_vector @@ \(plainto_tsquery\('simple', \$\d+\)\)\) IS TRUE AND \(m\.search_vector @@ \(plainto_tsquery\('simple', \$\d+\)\)\) IS TRUE ORDER BY t\.created_at DESC, t\.message_id DESC LIMIT \$\d+\) \) lanes ORDER BY lanes\."createdAt" DESC, lanes\."id" DESC LIMIT \$\d+ OFFSET \$\d+ \)/);
+  // message; one ORDER BY merges them in the walk's order (a Merge Append).
+  assert.doesNotMatch(rendered, /\bconversation_id = ANY\(/);
+  const jointLane = /\( SELECT t\.message_id AS "id"(?:(?!UNION ALL).)*\bJOIN visible_channels vc ON vc\.id = m\.channel_id WHERE t\.conversation_id = \$\d+::uuid\b(?:(?!UNION ALL).)*\bAND \(t\.search_vector @@ \(plainto_tsquery\('simple', \$\d+\)\)\) IS TRUE AND \(m\.search_vector @@ \(plainto_tsquery\('simple', \$\d+\)\)\) IS TRUE ORDER BY t\.created_at DESC, t\.message_id DESC LIMIT \$\d+\)/g;
+  assert.equal(rendered.match(jointLane)?.length, 2);
+  assert.match(rendered, /\bsearch_candidates AS \( SELECT lanes\.\* FROM \( \( SELECT t\.message_id AS "id".*\bJOIN visible_channels vc ON vc\.id = m\.channel_id WHERE t\.server_id = \$\d+\b.*\bORDER BY t\.created_at DESC, t\.message_id DESC LIMIT \$\d+\) UNION ALL \( SELECT t\.message_id AS "id".*\bJOIN visible_channels vc ON vc\.id = m\.channel_id WHERE t\.conversation_id = \$\d+::uuid\b.*\bAND \(t\.search_vector @@ \(plainto_tsquery\('simple', \$\d+\)\)\) IS TRUE AND \(m\.search_vector @@ \(plainto_tsquery\('simple', \$\d+\)\)\) IS TRUE ORDER BY t\.created_at DESC, t\.message_id DESC LIMIT \$\d+\) \) lanes ORDER BY lanes\."createdAt" DESC, lanes\."id" DESC LIMIT \$\d+ OFFSET \$\d+ \)/);
   assert.doesNotMatch(rendered, /\bAND [tm]\.search_vector @@/);
 
   // The frontier: one ordered branch per conversation (the partial index in

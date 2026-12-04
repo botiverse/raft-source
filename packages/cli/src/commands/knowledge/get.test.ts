@@ -190,3 +190,81 @@ test("knowledge get reports both missing context fields before loading credentia
   );
   assert.equal(contextLoads, 0);
 });
+
+function failingCtx(request: () => Promise<ApiResponse<unknown>>) {
+  const memory = memoryIo();
+  const ctx = createCommandContext({
+    io: memory.io,
+    loadAgentContext: () => agentContext,
+    createApiClient: () => ({ request }) as any,
+  });
+  return { ctx, ...memory };
+}
+
+const CONTEXT = {
+  intent: "Help the user understand their Raft server.",
+  reason: "Need the server contract to answer accurately.",
+};
+
+for (const [label, request, reason] of [
+  ["the request throws (no connection)", async () => { throw new TypeError("fetch failed"); }, /fetch failed/],
+  ["the server answers 5xx", async () => ({ ok: false, status: 502, error: "Bad Gateway", data: null }), /\(Bad Gateway\)/],
+] as const) {
+  test(`knowledge get prints the offline recovery page when ${label}`, async () => {
+    const { ctx, stdout } = failingCtx(request as () => Promise<ApiResponse<unknown>>);
+    await assert.rejects(
+      async () => { await knowledgeGetCommand.handler(ctx, "task", CONTEXT); },
+      (err: unknown) => {
+        assert.ok(err instanceof CliError);
+        assert.equal(err.code, undefined, "an agent only reads this: no code");
+        assert.match(err.message, /Could not get the Manual topic "task" from the Raft server/);
+        assert.match(err.message, reason);
+        assert.match(err.suggestedNextAction ?? "", /run the same command again/);
+        return true;
+      },
+    );
+    assert.match(stdout.join(""), /^# When Raft can't be reached/);
+  });
+}
+
+test("knowledge get keeps a refusal the server meant: no offline page", async () => {
+  const { ctx, stdout } = failingCtx(async () => ({ ok: false, status: 403, error: "denied", errorCode: "SCOPE_DENIED", data: null }));
+  await assert.rejects(async () => { await knowledgeGetCommand.handler(ctx, "task", CONTEXT); }, (err: unknown) => {
+    assert.ok(err instanceof CliError);
+    assert.equal(err.code, "SCOPE_DENIED");
+    return true;
+  });
+  assert.equal(stdout.join(""), "");
+});
+
+test("knowledge get keeps the proxy's diagnosis and next step on the offline error", async () => {
+  const { ctx, stdout } = failingCtx(async () => ({
+    ok: false,
+    status: 502,
+    error: "failed to proxy local agent request",
+    errorCode: "agent_proxy_failed",
+    data: null,
+    proxy: { layer: "daemon_proxy", correlationId: "corr-1", failureClass: "pre_response_transport" },
+  }) as ApiResponse<unknown>);
+  await assert.rejects(async () => { await knowledgeGetCommand.handler(ctx, "task", CONTEXT); }, (err: unknown) => {
+    assert.ok(err instanceof CliError);
+    assert.equal(err.code, undefined);
+    assert.match(err.message, /\(failed to proxy local agent request\)/);
+    assert.equal(err.correlationId, "corr-1");
+    assert.equal(err.proxyFailureClass, "pre_response_transport");
+    assert.match(err.suggestedNextAction ?? "", /If that does not help, follow the recovery page above/);
+    return true;
+  });
+  assert.match(stdout.join(""), /^# When Raft can't be reached/);
+});
+
+test("knowledge get passes a launch that ended through without the offline page", async () => {
+  const ended = new CliError({ code: "AGENT_NOT_RUNNING", message: "This agent is not running." });
+  const { ctx, stdout } = failingCtx(async () => { throw ended; });
+  await assert.rejects(async () => { await knowledgeGetCommand.handler(ctx, "task", CONTEXT); }, (err: unknown) => {
+    assert.ok(err instanceof CliError);
+    assert.equal(err.code, "AGENT_NOT_RUNNING");
+    return true;
+  });
+  assert.equal(stdout.join(""), "");
+});

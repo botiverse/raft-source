@@ -24,6 +24,7 @@ import {
   type RouteAuthPolicyEntry,
 } from "./routeAuthPolicy";
 import { requireMachineAuth, requireAgentCredentialAuth, requireComputerAuth } from "./auth";
+import { refuse } from "../lib/refusal";
 
 /**
  * The request path as the registry compares it: lower-cased, because Express
@@ -115,7 +116,7 @@ export function authFromRegistry(): RequestHandler {
       // Fail closed — path is under a CLAIMED prefix but the registry has
       // no row for it. Adding a sibling route without registering it stays
       // denied here, not in the handler.
-      res.status(401).json({
+      refuse(res, 401, {
         error: "Unregistered internal route",
         code: "auth_policy_unregistered_path",
       });

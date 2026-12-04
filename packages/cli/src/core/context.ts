@@ -7,7 +7,7 @@ import {
 import type { CliContinuationOptions } from "../commands/continuation/_runtime";
 import type { CliIo } from "./io";
 import { defaultCliIo } from "./io";
-import { CliError, type CliErrorCode } from "./errors";
+import { CliError, listedCliErrorCode } from "./errors";
 
 export interface CommandContext {
   io: CliIo;
@@ -16,6 +16,12 @@ export interface CommandContext {
   continuations?: CliContinuationOptions;
   /** The clock of local records that expire (a held artifact push), when a test sets one; else Date.now. */
   now?: () => number;
+  /**
+   * Set before the handler when the command's guidance was just printed and
+   * it asks whether to run (CommandSpec.guidanceAsk): the handler asks before
+   * it sends anything.
+   */
+  guidanceAsk?: boolean;
   loadAgentContext(): AgentContext;
   createApiClient(agentContext: AgentContext): ApiClient;
 }
@@ -68,7 +74,7 @@ export function createCommandContext(options: CommandRuntimeOptions = {}): Comma
       } catch (err) {
         if (err instanceof AgentBootstrapError) {
           throw new CliError({
-            code: err.code as CliErrorCode,
+            code: listedCliErrorCode(err.code),
             message: err.message,
             cause: err,
             suggestedNextAction: bootstrapSuggestedNextAction(err.code),

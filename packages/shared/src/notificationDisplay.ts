@@ -17,6 +17,7 @@ import { gfm } from "micromark-extension-gfm";
 import { cjkFriendlyExtension } from "micromark-extension-cjk-friendly";
 import type { Nodes } from "mdast";
 import { formatNotificationCopy, type NotificationCopy } from "./notificationCopy";
+import { extractQuoteReplyPreviewText } from "./quoteReply";
 
 export const MAX_NOTIFICATION_BODY_LENGTH = 140;
 // Parse at most this much of a message for a notification: every surface shows
@@ -47,15 +48,21 @@ export function formatTaskSurface(task: { number: number; title: string }): stri
   return `#${task.number} ${task.title}`;
 }
 
+/**
+ * A conversation label. An Agent Lounge is `lounge` (its agent's current
+ * name), and a thread in one carries `parentLoungeAgentName`: a lounge's
+ * channel name is a reserved slug (`_lounge-<agent>-<id>`) never shown.
+ */
 export type NotificationSurface =
   | { kind: "dm" }
   | { kind: "channel"; channelName: string }
-  | { kind: "thread"; parentKind: "dm" | "channel"; parentChannelName?: string | null };
+  | { kind: "lounge"; agentName: string }
+  | { kind: "thread"; parentKind: "dm" | "channel"; parentChannelName?: string | null; parentLoungeAgentName?: string | null };
 
 /**
- * "DM", "#chan", "Thread in #chan" or "Thread in DM": the part before
- * " · Server". A channel thread whose parent name is unknown reads "Thread",
- * as the APNs title does.
+ * "DM", "#chan", "Tenny’s Lounge", "Thread in #chan", "Thread in Tenny’s
+ * Lounge" or "Thread in DM": the part before " · Server". A channel thread
+ * whose parent name is unknown reads "Thread", as the APNs title does.
  */
 export function formatNotificationSurface(surface: NotificationSurface): string {
   if (surface.kind === "channel") return `#${surface.channelName}`;
@@ -67,7 +74,9 @@ export function formatNotificationSurface(surface: NotificationSurface): string 
 export function notificationSurfaceCopy(surface: NotificationSurface): NotificationCopy | null {
   if (surface.kind === "dm") return { key: "push.title.dm", args: [] };
   if (surface.kind === "channel") return null;
+  if (surface.kind === "lounge") return { key: "push.title.lounge", args: [surface.agentName] };
   if (surface.parentKind === "dm") return { key: "push.title.thread_in_dm", args: [] };
+  if (surface.parentLoungeAgentName) return { key: "push.title.thread_in_lounge", args: [surface.parentLoungeAgentName] };
   return surface.parentChannelName
     ? { key: "push.title.thread_in_channel", args: [surface.parentChannelName] }
     : { key: "push.title.thread", args: [] };
@@ -159,7 +168,7 @@ function collectPlainText(node: Nodes, out: string[]): void {
  * fences and HTML never leak into an OS notification. A derived preview only.
  */
 export function notificationPlainText(content: string): string {
-  const source = content.slice(0, MAX_NOTIFICATION_MARKDOWN_SOURCE_LENGTH);
+  const source = extractQuoteReplyPreviewText(content).slice(0, MAX_NOTIFICATION_MARKDOWN_SOURCE_LENGTH);
   try {
     const tree = fromMarkdown(source, { extensions: [gfm(), cjkFriendlyExtension()], mdastExtensions: [gfmFromMarkdown()] });
     const out: string[] = [];

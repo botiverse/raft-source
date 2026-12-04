@@ -51,8 +51,11 @@ import { randomUUID } from "node:crypto";
 import { mkdir, rename } from "node:fs/promises";
 import { dirname } from "node:path";
 import {
+  ComputerSelfClient,
   LegacyMachinesClient,
   ServersClient,
+  type ComputerSelfResult,
+  type PendingComputerHandover,
   type DevicePairingRequest,
   type LegacyMachineManualEntry,
   type LegacyMachineManualRosterResult,
@@ -84,6 +87,7 @@ import {
   type AdoptCredential,
 } from "./services/adoptLegacy";
 import { requestMigrateApproval } from "./services/migrateGrant";
+import { oneLine } from "./detach";
 import type { LoopbackLoginOptions } from "./services/login";
 import {
   diagnosticsPush as diagnosticsPushService,
@@ -94,7 +98,7 @@ import { ComputerServiceError } from "./services/errors";
 import { start as startService, type StartDeps } from "./services/start";
 import { stop as stopService, type StopDeps } from "./services/stop";
 import { runStart, runStop } from "./startStop";
-import { readTerminalUnlinked } from "./health";
+import { isDeletedServerMarker, readTerminalUnlinked } from "./health";
 import { attach as attachService } from "./services/attach";
 import { attachWithApproval as attachWithApprovalService } from "./services/attachGrant";
 import { createComputerApi } from "./lib/api";
@@ -152,7 +156,49 @@ function setupPairing(opts: SetupOptions): { pairing?: DevicePairingRequest } {
   return { pairing };
 }
 
+/**
+ * `setup --machine <id>` on a machine whose saved attachment is that same
+ * machine and whose key the server refuses now (GET /internal/computer/self
+ * answers 401/403): the attachment is archived (archiveUnlinkedRunnerState)
+ * and its path returned, so setup adopts the machine by id. Null, nothing
+ * touched, for another machine's id, an attachment that names no machine id,
+ * a key the server still takes, or no clear answer (network, older server).
+ */
+async function archiveRefusedAttachmentForMachine(
+  slockHome: string,
+  attachment: { serverId: string; serverUrl: string; apiKey: string; machineId?: string },
+  machineId: string,
+  deps: Pick<SetupDeps, "readComputerSelf">,
+): Promise<string | null> {
+  if (!attachment.machineId || attachment.machineId.toLowerCase() !== machineId.toLowerCase()) return null;
+  const read = deps.readComputerSelf
+    ?? ((serverUrl: string, apiKey: string) => new ComputerSelfClient(serverUrl, apiKey).self({ signal: AbortSignal.timeout(PENDING_HANDOVER_READ_TIMEOUT_MS) }));
+  const self = await read(attachment.serverUrl, attachment.apiKey).catch(() => null);
+  if (self?.status !== "unauthorized") return null;
+  return archiveUnlinkedRunnerState(slockHome, attachment.serverId);
+}
+
+/** How long setup waits for its pending-handover read before going on without it. */
+const PENDING_HANDOVER_READ_TIMEOUT_MS = 3_000;
+
+/** This Computer's pending handover on that server, read with its key; null on any failure (best effort). */
+async function readPendingHandover(
+  attachment: { serverUrl: string; apiKey: string },
+  deps: Pick<SetupDeps, "readComputerSelf">,
+): Promise<PendingComputerHandover | null> {
+  const read = deps.readComputerSelf
+    ?? ((serverUrl: string, apiKey: string) => new ComputerSelfClient(serverUrl, apiKey).self({ signal: AbortSignal.timeout(PENDING_HANDOVER_READ_TIMEOUT_MS) }));
+  try {
+    const self = await read(attachment.serverUrl, attachment.apiKey);
+    return self.status === "success" ? self.pendingHandover ?? null : null;
+  } catch {
+    return null;
+  }
+}
+
 export interface SetupDeps {
+  /** Seam: GET /internal/computer/self for an attached server (its pending handover). */
+  readComputerSelf?: (serverUrl: string, apiKey: string) => Promise<ComputerSelfResult>;
   isTty?: boolean;
   /**
    * The terminal's loopback offer for the one-time approvals (runSetup builds
@@ -1151,11 +1197,30 @@ function mentionsComputerMachineUnlinked(err: unknown): boolean {
 async function isComputerMachineUnlinkedStartFailure(
   err: unknown,
   slockHome: string,
-  attachment: { serverId: string; serverMachineId: string } | null,
+  attachment: { serverId: string; serverMachineId: string; apiKey?: string } | null,
 ): Promise<boolean> {
+  // A deleted server (`server_not_found`) has nothing to reconnect to:
+  // archiving its state and returning to the picker would only run an attach
+  // against a server that no longer exists. The start's own error (which
+  // points to `raft-computer detach`) is the answer.
+  if (
+    attachment !== null &&
+    isDeletedServerMarker(await readTerminalUnlinked(slockHome, attachment.serverId, attachment.serverMachineId, attachment.apiKey))
+  ) {
+    return false;
+  }
   if (err instanceof ComputerServiceError || err instanceof ComputerError) {
     if (err.code === "COMPUTER_MACHINE_UNLINKED") return true;
-    if (err.code === "START_DAEMON_TIMEOUT" && mentionsComputerMachineUnlinked(err)) return true;
+    if (err.code === "START_DAEMON_TIMEOUT") {
+      // The runner's terminal record of the handshake's 401 reason (the
+      // listed computer_machine_unlinked) first; the start message's mention
+      // of it only for a runner that wrote no record.
+      if (attachment !== null) {
+        const marker = await readTerminalUnlinked(slockHome, attachment.serverId, attachment.serverMachineId, attachment.apiKey);
+        if (marker?.reason === "computer_machine_unlinked") return true;
+      }
+      if (mentionsComputerMachineUnlinked(err)) return true;
+    }
   }
   // A runner held off by another daemon's machine lock ends start's wait with
   // START_RUNNER_LOCK_CONFLICT where it used to time out, and that message
@@ -1166,12 +1231,12 @@ async function isComputerMachineUnlinkedStartFailure(
     (err instanceof ComputerServiceError || err instanceof ComputerError || err instanceof CliExit) &&
     err.code === "START_RUNNER_LOCK_CONFLICT"
   ) {
-    return attachment !== null && Boolean(await readTerminalUnlinked(slockHome, attachment.serverId, attachment.serverMachineId));
+    return attachment !== null && Boolean(await readTerminalUnlinked(slockHome, attachment.serverId, attachment.serverMachineId, attachment.apiKey));
   }
   if (err instanceof CliExit) {
     if (err.code === "COMPUTER_MACHINE_UNLINKED") return true;
     if (err.code === "START_DAEMON_TIMEOUT" && attachment) {
-      return Boolean(await readTerminalUnlinked(slockHome, attachment.serverId, attachment.serverMachineId));
+      return Boolean(await readTerminalUnlinked(slockHome, attachment.serverId, attachment.serverMachineId, attachment.apiKey));
     }
   }
   return false;
@@ -1542,6 +1607,21 @@ export async function setupCore(
     migratedDuringSetup = false;
     pendingZeroMatchFreshDismissal = null;
     attachment = await resolveAttachedServerSlug(slockHome, opts.serverSlug);
+    // `--machine <this machine's id>` over a saved key the server no longer
+    // takes (#599 PR B: a handover whose answer was lost rotated it; a
+    // rotated key reads computer_key_hash_mismatch, which health.ts does not
+    // treat as terminal, so the unlinked archive never ran): set the dead
+    // state aside, as the unlinked recovery does, and adopt by id below, which
+    // resumes this same Computer with a fresh key.
+    if (attachment && typeof opts.machine === "string" && opts.machine.length > 0) {
+      const archived = await archiveRefusedAttachmentForMachine(slockHome, attachment, opts.machine.trim(), deps);
+      if (archived) {
+        recoveredUnlinkedState = true;
+        emit(`Recovery: the server no longer accepts this machine's saved key for ${label}; archived it to ${archived}.`);
+        emit(`Recovery: reconnecting this Computer (${opts.machine.trim()}) with your approval.`);
+        attachment = null;
+      }
+    }
     if (attachment) {
       assertAttachmentMatchesExplicitServerUrl(attachment, opts.serverUrl, label);
       if (typeof opts.machine === "string" && opts.machine.length > 0) {
@@ -1551,6 +1631,15 @@ export async function setupCore(
         );
       }
       emit(`Attachment: already attached to ${label}.`);
+      // #599 PR B: a handover of this Computer is pending: setup on it never
+      // takes it over; the designee runs the handover command here.
+      const pendingHandover = await readPendingHandover(attachment, deps);
+      if (pendingHandover) {
+        emit(
+          `Handover: this Computer is being handed over to ${oneLine(pendingHandover.toName) || "someone"} on ${label}. ` +
+            `To take it over, they run \`raft-computer handover accept ${label}\` on this machine.`,
+        );
+      }
     } else {
 
     // §X.4 migration decision — RFC v9.9.

@@ -1,6 +1,6 @@
 import { fixturePasswordHash } from "../test/integration/credentials";
+import { seedPreV2Task } from "../test/integration/preV2Task";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 /**
  * Task v2 with daemons and CLIs from BEFORE task v2 (origin/staging today),
  * flag ON. Those clients never invent a task target: they copy the target the
@@ -149,7 +149,6 @@ async function seedScenario(app: { app: { set: (key: string, value: unknown) => 
   const newAgent = await createAgent(server.id, `${slug}-new-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
   const oldAgent = await createAgent(server.id, `${slug}-old-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
   for (const agent of [newAgent, oldAgent]) await addAgent(channel.id, agent.id);
-  await enableTaskV2ConversationsForServer(server.id);
   const deliveries = installRecordingOrchestrator(app.app);
   return {
     server, channel, member, deliveries,
@@ -158,7 +157,7 @@ async function seedScenario(app: { app: { set: (key: string, value: unknown) => 
   };
 }
 
-test("pre-task-v2 clients (flag on): the delivered target is the task ref, and message send / read at it work", async ({ app }) => {
+test("pre-task-v2 clients: the delivered target is the task ref, and message send / read at it work", async ({ app }) => {
   const db = getDb();
   const s = await seedScenario(app, "legacy");
   const board = `#${s.channel.name}`;
@@ -246,7 +245,7 @@ test("pre-task-v2 clients (flag on): the delivered target is the task ref, and m
   assert.equal(stagingDaemonTarget(assignNotice.payload), `${board}:#${secondNumber}`);
 });
 
-test("pre-task-v2 clients (flag on): a task from before task v2 gets its conversation from an old message send at the ref", async ({ app }) => {
+test("pre-task-v2 clients: a task from before task v2 gets its conversation from an old message send at the ref", async ({ app }) => {
   const db = getDb();
   const owner = await seedUser("legacy-lazy-owner");
   const server = await createServer("Legacy lazy", `legacy-lazy-${randomUUID()}`, owner.id);
@@ -256,9 +255,8 @@ test("pre-task-v2 clients (flag on): a task from before task v2 gets its convers
   await addAgent(channel.id, agent.id);
   installRecordingOrchestrator(app.app);
   const key = await agentKey(agent.id);
-  const created = await agentApi(app.baseUrl, key, "POST", "tasks", { channel: `#${channel.name}`, tasks: [{ title: "old" }] });
-  const taskNumber = created.body.tasks[0].taskNumber as number;
-  await enableTaskV2ConversationsForServer(server.id);
+  const { task: seeded } = await seedPreV2Task(channel.id, "agent", agent.id, "old");
+  const taskNumber = seeded.taskNumber;
 
   const ref = `#${channel.name}:#${taskNumber}`;
   const listed = await agentApi(app.baseUrl, key, "GET", `tasks?channel=${encodeURIComponent(`#${channel.name}`)}&status=all`);

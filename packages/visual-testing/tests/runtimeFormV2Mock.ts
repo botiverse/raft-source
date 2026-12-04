@@ -109,10 +109,8 @@ const EDIT_FORM = /\/agents\/[^/]+\/runtime-form$/;
 
 /**
  * The response for one runtime-form request, or null when `pathname` is not one.
- * Exposed for react-provider.spec.ts, whose single catch-all route cannot use
- * `mockRuntimeFormsV2` without being shadowed by it.
  */
-export function runtimeFormV2Response(
+function runtimeFormV2Response(
   pathname: string,
   runtimes: readonly RuntimeFormV2Mock[],
 ): { status: number; body: unknown } | null {

@@ -17,14 +17,19 @@ import fixtureData from "../../visual-testing/shared/fixtureData.json";
 // match nothing; the case's interactions in sharedCases.json type the search
 // and pick the origin, as a person would: the page takes no starting filters.
 // An App built here names its maker when the Server's people have them
-// (Deploy bot: the owner) and says "Internal" alone when they left (Draft tool).
+// (Deploy bot: the owner) and says "Built in-house" alone when they left (Draft tool).
 // `.narrow`: a 360px window, one column. `.dark`: the dark theme.
+// `screens.apps.create-raft-app.dialog`: the owner's page with Create Raft app open from Add app
+// (the case's clicks), the large FormDialog at a desktop size.
 
 const VIEWS = ["admin", "member", "no-match"] as const;
 const SIZES = ["", ".narrow"] as const;
 const THEMES = ["", ".dark"] as const;
 
-export const APPS_YOURS_CASE_IDS: readonly string[] = VIEWS.flatMap((view) => SIZES.flatMap((size) => THEMES.map((theme) => `screens.apps.yours.${view}${size}${theme}`)));
+export const APPS_YOURS_CASE_IDS: readonly string[] = [
+  ...VIEWS.flatMap((view) => SIZES.flatMap((size) => THEMES.map((theme) => `screens.apps.yours.${view}${size}${theme}`))),
+  "screens.apps.create-raft-app.dialog",
+];
 
 const HERE = fixtureData.server.id;
 const AT = "2026-10-01T00:00:00.000Z";

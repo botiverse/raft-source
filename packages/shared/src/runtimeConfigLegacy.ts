@@ -13,6 +13,7 @@ import type {
   RuntimeModelConfig,
   RuntimeModelInfo,
 } from "./index";
+import { isCodexAccess, type CodexAccess } from "./runtimeConfigPrimitives";
 
 interface RuntimeConfigLegacyHydrationDeps {
   runtimeConfigVersion: RuntimeConfig["version"];
@@ -35,6 +36,7 @@ interface RuntimeConfigLegacyHydrationDeps {
     envVars?: Record<string, string> | null;
     command?: string | null;
     loadLocalPlugins?: boolean;
+    codexAccess?: CodexAccess;
   }): RuntimeConfig;
 }
 
@@ -200,7 +202,7 @@ function parseProviderConfig(
     }
     return { kind: "default" };
   }
-  if (runtime === "pi") {
+  if (runtime === "pi" || runtime === "pi-sdk") {
     if (!isPlainRecord(value)) return { kind: "default" };
     if (
       value.kind === "pi-builtin"
@@ -382,6 +384,10 @@ export function hydrateLegacyRuntimeConfigWithTrace(
     command,
     ...(runtime === "builtin" && typeof storedConfig?.loadLocalPlugins === "boolean"
       ? { loadLocalPlugins: storedConfig.loadLocalPlugins } : {}),
+    // Task #113: an unreadable stored value launches as All Access only on a
+    // Computer whose strict parse already refused it; the Server never stores one.
+    ...(runtime === "codex" && isCodexAccess(storedConfig?.codexAccess)
+      ? { codexAccess: storedConfig.codexAccess } : {}),
   });
   return {
     config,

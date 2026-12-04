@@ -6,6 +6,7 @@ import {
   OwnerDocumentContext,
   animationFramesOf,
   docOf,
+  isDomNode,
   isElementNode,
   isHTMLElementNode,
   useOwnerDocument,
@@ -48,6 +49,22 @@ test("isElementNode and isHTMLElementNode hold for an element of another window,
   assert.equal(isElementNode(svg), true);
   assert.equal(isHTMLElementNode(svg), false, "an SVG element is no HTMLElement");
   assert.equal(isHTMLElementNode(document.createElement("div")), true, "the main window's own");
+});
+
+test("isDomNode holds for any node of another window (an element, its text, the document), where instanceof Node does not", () => {
+  const win = child();
+  const paragraph = win.document.getElementById("p");
+  assert.equal(paragraph instanceof Node, false, "the main window's Node is another realm's");
+  assert.equal(isDomNode(paragraph), true);
+  assert.equal(isDomNode(paragraph?.firstChild), true, "a text node");
+  assert.equal(isDomNode(win.document), true, "a document");
+  assert.equal(isDomNode(win.document.createDocumentFragment()), true);
+  assert.equal(isDomNode(document.body), true, "the main window's own");
+  assert.equal(isDomNode(win), false, "a window is an event target, not a node");
+  assert.equal(isDomNode(null), false);
+  assert.equal(isDomNode(undefined), false);
+  assert.equal(isDomNode("p"), false);
+  assert.equal(isDomNode({ nodeType: "1" }), false);
 });
 
 test("docOf and viewOf: a node's own document and window; the globals for nothing", () => {

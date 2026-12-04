@@ -220,6 +220,46 @@ test("read: Linked from counts past the Server's cap with +, cuts long titles, r
   }
 });
 
+test("read: origin and Linked from in task conversations emit canonical task refs and `raft task read` hints (#409)", () => {
+  const taskMsg = "536b48f4-0000-4000-8000-000000000010";
+  const loungeMsg = "99887766-0000-4000-8000-000000000011";
+  const cli = formatArtifactRead(read({
+    origin: { target: "#proj-workspace:#375", messageId: taskMsg, via: "link" },
+    linkedFrom: {
+      documents: { items: [], total: 0, capped: false },
+      discussions: {
+        items: [
+          { target: "#proj-workspace:#375", messageId: taskMsg, author: { type: "agent", name: "Kirby" } },
+          { target: "dm:@richard:#7", messageId: "11223344-0000-4000-8000-000000000012", author: remy },
+          { target: "lounge:@ops:#9", messageId: loungeMsg, author: remy },
+        ],
+        total: 3,
+        capped: false,
+      },
+    },
+  }));
+  assert.ok(cli.includes([
+    `From: linked in a message in #proj-workspace:#375. Read it: raft task read "#proj-workspace:#375" --around 536b48f4`,
+    "Linked from (3):",
+    "  Messages: #proj-workspace:#375 msg=536b48f4 by @Kirby · dm:@richard:#7 msg=11223344 by @Remy · lounge:@ops:#9 msg=99887766 by @Remy",
+    `  Read one: raft task read "#proj-workspace:#375" --around 536b48f4`,
+  ].join("\n")), cli);
+
+  const loungeFirst = formatArtifactRead(read({
+    origin: { target: "lounge:@ops:#9", messageId: loungeMsg, via: "share" },
+    linkedFrom: {
+      documents: { items: [], total: 0, capped: false },
+      discussions: {
+        items: [{ target: "lounge:@ops:#9", messageId: loungeMsg, author: remy }],
+        total: 1,
+        capped: false,
+      },
+    },
+  }));
+  assert.ok(loungeFirst.includes(`From: first shared in a message in lounge:@ops:#9. Read it: raft task read "lounge:@ops:#9" --around 99887766`), loungeFirst);
+  assert.ok(loungeFirst.includes(`  Read one: raft task read "lounge:@ops:#9" --around 99887766`), loungeFirst);
+});
+
 // task #128 (Sage on #12407): another server's artifact (`mayPush` false) is read, not pushed to; the next step pulls a copy.
 test("read: another server's artifact says so, and the next step pulls a copy to make your own", () => {
   const cli = formatArtifactRead(read({ mayPush: false }));
@@ -292,6 +332,16 @@ test("list: rows, homes, more, next; empty with and without a target", () => {
     "Next: raft artifact read <artifact>",
     "",
   ].join("\n"));
+  assert.equal(formatArtifactList(list({ target: { target: "#proj-workspace", conversationId: "c-1", homeFromThread: null, homeFromTask: "#proj-workspace:#7" } })), [
+    "Artifacts you can see with home #proj-workspace (task #proj-workspace:#7 is there; artifacts belong to the channel, not the task), most recently updated first:",
+    `- pt_abc "Workspace prototype" · v12, updated 2026-10-22 14:02:00Z · created by @Remy · home: #proj-workspace`,
+    "Next: raft artifact read <artifact>",
+    "",
+  ].join("\n"));
+  assert.equal(
+    formatArtifactList(list({ artifacts: [], target: { target: "dm:@cody", conversationId: "c-2", homeFromThread: null, homeFromTask: "dm:@cody:#3" } })),
+    "No artifacts you can see with home dm:@cody (task dm:@cody:#3 is there; artifacts belong to the DM, not the task). All of them: raft artifact list\n",
+  );
   const homes = formatArtifactList(list({
     artifacts: [
       { ...summary, home: { kind: "server", serverName: "Botiverse" } },
@@ -460,6 +510,58 @@ test("Where: a selector is as recorded, quoted as the page's words are only when
   assert.equal(whereOf("\u200b"), `  Where: element <h3> · selector "\\u200b"`, "nothing visible: still the selector, escaped");
 });
 
+test("Where: the page the comment was written at (Porthole P155 `place`), its own last part; a name never twice; capped and quoted as a selector is", () => {
+  const element = { type: "annotation", data: { kind: "element", label: "h2#pricing Pricing", selectors: [{ type: "CssSelector", value: "#pricing > h2" }], context: { headings: ["Pricing"] } } };
+  const selection = { type: "annotation", data: { kind: "text", label: "two tiers", selectors: [{ type: "CssSelector", value: "#plans > p" }, { type: "TextQuoteSelector", exact: "two tiers" }] } };
+  // The comments' lines, from the first header (the list's heading line left out).
+  const lines = (...list: AgentApiArtifactComment[]) => {
+    const all = formatArtifactComments(comments({ view: "all", comments: list })).split("\n");
+    return all.slice(all.findIndex((line) => line.startsWith("[comment=")));
+  };
+  const whereOf = (c: AgentApiArtifactComment) => lines(c).find((line) => line.startsWith("  Where: "));
+  // An element with a hash, on another page than the comment's file.
+  assert.equal(whereOf(comment("c_1", { anchor: element, place: { page: "report.html", hash: "#pricing" } })), `  Where: element <h2> · selector #pricing > h2 · in "Pricing" · report.html#pricing`);
+  // Selected text without a hash on another page; on the comment's own file, nothing more.
+  assert.equal(whereOf(comment("c_1", { anchor: selection, place: { page: "report.html" } })), "  Where: selected text in <p> · selector #plans > p · report.html");
+  assert.equal(whereOf(comment("c_1", { anchor: selection, place: { page: "components.html" } })), "  Where: selected text in <p> · selector #plans > p");
+  // On its own file with a hash: the hash alone.
+  assert.equal(whereOf(comment("c_1", { anchor: element, place: { page: "components.html", hash: "#pricing" } })), `  Where: element <h2> · selector #pricing > h2 · in "Pricing" · #pricing`);
+  // On the whole artifact, at a page: a block, no longer one line.
+  assert.deepEqual(lines(comment("c_1", { path: null, place: { page: "appendix.html", hash: "#sources" } })).slice(0, 3), [
+    `[comment=c_1 version=12 ${T}]`,
+    "  Where: the whole artifact · appendix.html#sources",
+    "  @xxchan: full text",
+  ]);
+  // The whole file: its own page with a hash, the hash alone; its own page without one, one line as before.
+  assert.equal(whereOf(comment("c_1", { place: { page: "components.html", hash: "#pricing" } })), "  Where: the whole file · #pricing");
+  assert.equal(lines(comment("c_1", { place: { page: "components.html" } }))[0], `[comment=c_1 version=12 path=components.html ${T}] @xxchan: full text`);
+  assert.equal(whereOf(comment("c_1", { place: { page: "appendix.html" } })), "  Where: the whole file · appendix.html");
+  // None known (older comments, agents'): as before.
+  assert.equal(whereOf(comment("c_1", { anchor: element })), `  Where: element <h2> · selector #pricing > h2 · in "Pricing"`);
+  assert.equal(lines(comment("c_1", { path: null }))[0], `[comment=c_1 version=12 ${T}] @xxchan: full text`);
+  // What Raft wouldn't keep reads as none: a sent address, a path out of the files, a line break.
+  for (const page of ["./report.html", "../secret.html", "report.html\n  Where: x"]) {
+    assert.equal(whereOf(comment("c_1", { anchor: element, place: { page } })), `  Where: element <h2> · selector #pricing > h2 · in "Pricing"`, page);
+  }
+  // At most 200 characters, cut with `…` as a selector is.
+  const long = whereOf(comment("c_1", { path: null, place: { page: `${"p".repeat(150)}.html`, hash: `#${"h".repeat(255)}` } }));
+  assert.equal(long, `  Where: the whole artifact · ${`${"p".repeat(150)}.html#${"h".repeat(255)}`.slice(0, 200)}…`);
+  // A file name that could pass for more than one part, or hide what it holds, is quoted as the page's words are.
+  assert.equal(whereOf(comment("c_1", { path: null, place: { page: "a · in \"b\".html", hash: "#x" } })), `  Where: the whole artifact · "a · in \\"b\\".html#x"`);
+  assert.equal(whereOf(comment("c_1", { path: null, place: { page: "my report.html" } })), "  Where: the whole artifact · my report.html");
+  // A reply at its parent's place and page isn't placed again, on the whole artifact too; at another page it is.
+  const onWhole = lines(
+    comment("c_1", { path: null, place: { page: "appendix.html" } }),
+    comment("c_2", { path: null, place: { page: "appendix.html" }, replyTo: "c_1", body: "ok" }),
+  );
+  assert.equal(onWhole.filter((line) => line.startsWith("  Where: ")).length, 1, onWhole.join("\n"));
+  const moved = lines(
+    comment("c_1", { anchor: element, place: { page: "report.html" } }),
+    comment("c_2", { anchor: element, place: { page: "other.html" }, replyTo: "c_1", body: "ok" }),
+  );
+  assert.equal(moved.filter((line) => line.startsWith("  Where: ")).length, 2, moved.join("\n"));
+});
+
 test("comments: the page's text can't start a line or pass for a header; a body's lines stay prefixed", () => {
   const text = formatArtifactComments(comments({
     comments: [comment("c_1", {
@@ -523,8 +625,10 @@ test("comments (tool) name operations; a path with a space is quoted in the head
 
 test("file content: text inline (and cut), binary as a URL not to post; download receipt", () => {
   const text = (over: object) => agentApiArtifactFileContentResponseSchema.parse({ kind: "text", path: "a.md", version: 3, size: 4, contentType: "text/markdown; charset=utf-8", encoding: "utf8", content: "# Hi", truncated: false, ...over });
-  assert.equal(formatArtifactFileContent(text({})), "a.md (v3):\n# Hi\n");
-  assert.ok(formatArtifactFileContent(text({ truncated: true, size: 900_000 })).endsWith("# Hi\n…⟨cut here: the file is 900000 bytes⟩\n"));
+  // The file's text is its writer's: every line behind the body prefix, the first too; the cut note is Raft's own line.
+  assert.equal(formatArtifactFileContent(text({})), "a.md (v3):\n  │ # Hi\n");
+  assert.equal(formatArtifactFileContent(text({ content: "# Hi\n\nTwo\n" })), "a.md (v3):\n  │ # Hi\n  │ \n  │ Two\n  │ \n");
+  assert.equal(formatArtifactFileContent(text({ truncated: true, size: 900_000 })), "a.md (v3):\n  │ # Hi\n…⟨cut here: the file is 900000 bytes⟩\n");
   const binary = agentApiArtifactFileContentResponseSchema.parse({ kind: "binary", path: "c.png", version: 3, size: 2048, contentType: "image/png", downloadUrl: "https://r2/x", expiresAt: "2026-10-22T14:10:00.000Z" });
   assert.equal(
     formatArtifactFileContent(binary),
@@ -555,7 +659,7 @@ test("errors: what is wrong and what to do; nothing tells an unseen artifact apa
   );
   assert.equal(
     text("INVALID_PATH", { artifact: "pt_abc", path: "../x" }),
-    `"../x" isn't a file path in an artifact: no empty, "." or ".." parts (so no leading, trailing or double slash), no ".git" part (git would run its config), and none of \\ % ? # or control characters. Use a path as listed by raft artifact read pt_abc --files`,
+    `"../x" isn't a file path in an artifact: no empty, "." or ".." parts (so no leading, trailing or double slash), no ".git" part (git would run its config), and none of \\ % ? #, control or format characters, or line/paragraph separators (U+2028, U+2029). Use a path as listed by raft artifact read pt_abc --files`,
   );
   assert.equal(
     text("TARGET_NOT_FOUND", { target: "#nope" }),
@@ -917,25 +1021,46 @@ test("errors in a push point at the push, not at reading", () => {
   };
   assert.equal(
     text("INVALID_PATH", { path: "50%.html", dir: "./report", publishing: true }),
-    `"50%.html" in ./report can't be an artifact file path: no empty, "." or ".." parts (so no leading, trailing or double slash), no ".git" part (git would run its config), and none of \\ % ? # or control characters. Rename or remove that file, then push again.`,
+    `"50%.html" in ./report can't be an artifact file path: no empty, "." or ".." parts (so no leading, trailing or double slash), no ".git" part (git would run its config), and none of \\ % ? #, control or format characters, or line/paragraph separators (U+2028, U+2029). Rename or remove that file, then push again.`,
   );
+  for (const [char, escaped] of [["\u2028", "\\u2028"], ["\u2029", "\\u2029"], ["\u0085", "\\u0085"]] as const) {
+    const line = text("INVALID_PATH", { path: `a${char}b.md`, publishing: true });
+    assert.ok(line.startsWith(`"a${escaped}b.md" can't be an artifact file path:`), line);
+    assert.ok(line.includes("line/paragraph separators (U+2028, U+2029)"), line);
+    assert.equal(/[\r\n\u0085\u2028\u2029]/.test(line), false, line);
+  }
   assert.ok(text("INVALID_PATH", { path: "a?b", publishing: true }, "tool").endsWith("Use a path like assets/app.js and push again."));
   assert.ok(text("INVALID_PATH", { path: "a?b" }).endsWith("Use a path like assets/app.js."), "no artifact: no broken read command");
   assert.equal(text("TARGET_NOT_FOUND", { target: "#nope", publishing: true }), `No conversation "#nope" that you can see. Pick one from raft server info --channels.`);
-  // A task ref is no home (the server answers TARGET_NOT_FOUND for it too): said as that, with the
-  // conversation the ref names as the target to use, never "that you can see" and the channel list.
+  // A task ref is resolved to its parent conversation on the server, so a 404 means the parent
+  // conversation is invisible or absent: uniform TARGET_NOT_FOUND wording.
   assert.equal(
     text("TARGET_NOT_FOUND", { target: "#wg-ax:#26", dir: "./report", publishing: true }),
-    `"#wg-ax:#26" is a task, and a task can't be an artifact's home. Push it into the task's conversation, #wg-ax, or into the thread the task came from (#wg-ax:<message id>): raft artifact push "./report" --target "#wg-ax"`,
+    `No conversation "#wg-ax:#26" that you can see. Pick one from raft server info --channels.`,
   );
   assert.equal(
     text("TARGET_NOT_FOUND", { publishing: true, details: { target: "dm:@cody:#3" } }, "tool"),
-    `"dm:@cody:#3" is a task, and a task can't be an artifact's home. Push it into the task's conversation, dm:@cody, or into the thread the task came from (dm:@cody:<message id>): artifacts_push({ target: "dm:@cody", files: … })`,
+    `No conversation "dm:@cody:#3" that you can see. Pick one from server_info({ view: "channels" }).`,
   );
   assert.equal(
     text("TARGET_NOT_FOUND", { target: "#wg-ax:#26" }),
-    `"#wg-ax:#26" is a task, and no artifact is homed in a task. List the artifacts of the task's conversation instead: raft artifact list --target "#wg-ax"`,
+    `No conversation "#wg-ax:#26" that you can see. Pick one from raft server info --channels, or leave the target out to list every artifact you can see.`,
   );
+});
+
+test("pushed: a task ref target names the parent home, says nothing was posted in the task, and prints raft task reply heredoc (or tasks_reply)", () => {
+  const cli = formatArtifactPublished(published({}, { number: 1, base: null, previous: null }), "cli", { dir: "./proto", target: "#proj-workspace:#7" });
+  assert.ok(cli.includes(
+    `Its home is #proj-workspace, so anyone who can see #proj-workspace can open it. Nothing was posted in task #proj-workspace:#7; post the link there when it's ready:\n`
+    + `raft task reply "#proj-workspace:#7" <<'RAFTMSG'\n`
+    + `<what to look at>: ${summary.url}\n`
+    + `RAFTMSG\n`,
+  ), cli);
+  const tool = formatArtifactPublished(published({}, { number: 1, base: null, previous: null }), "tool", { target: "#proj-workspace:#7" });
+  assert.ok(tool.includes(
+    `Its home is #proj-workspace, so anyone who can see #proj-workspace can open it. Nothing was posted in task #proj-workspace:#7; post the link there when it's ready: `
+    + `tasks_reply({ target: "#proj-workspace", taskNumber: 7, content: "<what to look at>: ${summary.url}" })\n`,
+  ), tool);
 });
 
 test("errors: a code this client has no words for keeps the Server's own sentence and step", () => {
@@ -1071,12 +1196,12 @@ test("move and delete refusals: the Server's own words (who may, already that wi
   const text = (e: { message: string; nextAction: string }) => `${e.message}\n${e.nextAction}`;
   assert.equal(
     text(formatArtifactMoveToPublicRefusal("pt_abc")),
-    `Only a person can turn on link sharing (anyone with the link can then open it).\nAsk a person who manages it to choose "Anyone with the link" under "Who can see" in its ⋯ menu on the web. To let the whole server see it: raft artifact move pt_abc --to server`,
+    `Only a person can turn on link sharing (anyone with the link can then open it).\nAsk a person who manages it to choose "Anyone with the link" under "Who can open" in its Share menu on the web. To let the whole server see it: raft artifact move pt_abc --to server`,
   );
   // The tool style names the operations.
   assert.equal(
     formatArtifactMoveToPublicRefusal("pt_abc", "tool").nextAction,
-    `Ask a person who manages it to choose "Anyone with the link" under "Who can see" in its ⋯ menu on the web. To let the whole server see it: artifacts_move({ artifact: "pt_abc", to: "server" })`,
+    `Ask a person who manages it to choose "Anyone with the link" under "Who can open" in its Share menu on the web. To let the whole server see it: artifacts_move({ artifact: "pt_abc", to: "server" })`,
   );
 });
 

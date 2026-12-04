@@ -5,8 +5,10 @@ import { utcInstantFromDate } from "@botiverse/oar";
 import { RUNTIME_ACCOUNT_USAGE_TEMPORARILY_UNAVAILABLE_CODE, runtimeAccountUsageSnapshotSchema } from "@botiverse/raft-shared";
 
 import {
+  accountUsageQuotaStatus,
   projectOarAccountUsageFailure,
   projectOarAccountUsageSnapshot,
+  wireAccountUsageQuotaStatus,
   type OarAccountUsageSnapshot,
 } from "./oarAdapter";
 
@@ -137,6 +139,24 @@ test("rateLimited maps to rate_limited health and a full window maps to limit_re
   assert.equal(snapshot.accounts[0]?.health, "rate_limited");
   assert.equal(snapshot.accounts[0]?.windows[0]?.status, "limit_reached");
   assert.equal(snapshot.accounts[0]?.windows[0]?.resetsAt, "2026-08-27T00:00:00.000Z");
+  assertOnWire(snapshot);
+});
+
+test("cs11: an epoch reset (Antigravity's unused Claude quota) is not sent as a reset", () => {
+  const snapshot = project({
+    kind: "available",
+    rateLimited: false,
+    windows: [
+      { label: "Claude Models · Weekly", usedRatio: 0, resetsAt: utcInstant("1970-01-01T00:00:00.000Z") },
+      { label: "Gemini Models · Weekly", usedRatio: 0.02, resetsAt: utcInstant("2026-08-27T00:00:00.000Z") },
+    ],
+  } satisfies OarAccountUsageSnapshot);
+
+  const [claude, gemini] = snapshot.accounts[0]?.windows ?? [];
+  assert.equal(claude?.status, "ok");
+  assert.equal(claude?.usedRatio, 0);
+  assert.equal(claude && "resetsAt" in claude, false);
+  assert.equal(gemini?.resetsAt, "2026-08-27T00:00:00.000Z");
   assertOnWire(snapshot);
 });
 
@@ -305,4 +325,100 @@ test("OAR 0.103's models scope (Antigravity's model groups) is forwarded with th
   assert.equal(account.windows[0]!.status, "limit_reached", "one group used up shows on its own window");
   assert.equal(account.health, "ok", "the account is rate limited only as OAR says (every group used up, no credits)");
   assertOnWire(snapshot);
+});
+
+test("reauth_required and unavailable carry masked lastAccount identity when OAR reports one (#oar-raft:#42)", () => {
+  const reauthEmail = projectOarAccountUsageSnapshot({
+    provider: "claude",
+    snapshot: { kind: "reauth_required", reason: "not_authenticated", lastAccount: { email: "someone@example.com", displayName: "Someone" } },
+    ...BASE,
+  });
+  assert.equal(reauthEmail.accounts[0]?.health, "reauth_required");
+  assert.equal(reauthEmail.accounts[0]?.maskedLabel, "s****ne@example.com");
+  assert.equal(reauthEmail.accounts[0]?.displayName, undefined, "displayName omitted when masked email is present");
+  assert.ok(!JSON.stringify(reauthEmail).includes("someone@example.com"));
+  assertOnWire(reauthEmail);
+
+  const reauthNameOnly = projectOarAccountUsageSnapshot({
+    provider: "claude",
+    snapshot: { kind: "reauth_required", reason: "not_authenticated", lastAccount: { displayName: "Ada" } },
+    ...BASE,
+  });
+  assert.equal(reauthNameOnly.accounts[0]?.maskedLabel, undefined);
+  assert.equal(reauthNameOnly.accounts[0]?.displayName, "Ada");
+  assertOnWire(reauthNameOnly);
+
+  const unavailableEmail = projectOarAccountUsageSnapshot({
+    provider: "kimi",
+    snapshot: { kind: "unavailable", reason: "access_token_expired", lastAccount: { email: "ada.lovelace@example.com" } },
+    ...BASE,
+  });
+  assert.equal(unavailableEmail.accounts[0]?.maskedLabel, "ada****elace@example.com");
+  assert.equal(unavailableEmail.accounts[0]?.parseErrorCode, RUNTIME_ACCOUNT_USAGE_TEMPORARILY_UNAVAILABLE_CODE);
+  assertOnWire(unavailableEmail);
+});
+
+test("#proj-runtime:#98: accountUsageQuotaStatus and wireAccountUsageQuotaStatus classify clear, exhausted, and unusable safely", () => {
+  const now = OBSERVED_AT_MS;
+  const reset5h = utcInstantFromDate(new Date(now + 4 * 60 * 60_000))!;
+  const reset7d = utcInstantFromDate(new Date(now + 3 * 24 * 60 * 60_000))!;
+
+  // Clear: account-level windows all < 1 and not rateLimited.
+  const clearSnap: OarAccountUsageSnapshot = {
+    kind: "available",
+    rateLimited: false,
+    windows: [
+      { label: "5-hour", usedRatio: 0.19, resetsAt: reset5h },
+      { label: "Weekly", usedRatio: 0.42, resetsAt: reset7d },
+    ],
+  };
+  assert.deepEqual(accountUsageQuotaStatus(clearSnap, now), { kind: "clear" });
+  assert.deepEqual(wireAccountUsageQuotaStatus(project(clearSnap), now), { kind: "clear" });
+
+  // Exhausted: picks latest full account-level reset.
+  const fullSnap: OarAccountUsageSnapshot = {
+    kind: "available",
+    rateLimited: true,
+    windows: [
+      { label: "5-hour", usedRatio: 1, resetsAt: reset5h },
+      { label: "Weekly", usedRatio: 1, resetsAt: reset7d },
+    ],
+  };
+  assert.deepEqual(accountUsageQuotaStatus(fullSnap, now), { kind: "exhausted", fullWindowCount: 2, resetsAt: reset7d });
+  assert.deepEqual(wireAccountUsageQuotaStatus(project(fullSnap), now), { kind: "exhausted", fullWindowCount: 2, resetsAt: reset7d });
+
+  // rateLimited=true with windows < 1 is still exhausted, never clear.
+  const rlSnap: OarAccountUsageSnapshot = {
+    kind: "available",
+    rateLimited: true,
+    windows: [{ label: "5-hour", usedRatio: 0.5, resetsAt: reset5h }],
+  };
+  assert.deepEqual(accountUsageQuotaStatus(rlSnap, now), { kind: "exhausted", fullWindowCount: 0 });
+  assert.deepEqual(wireAccountUsageQuotaStatus(project(rlSnap), now), { kind: "exhausted", fullWindowCount: 0 });
+
+  // Model-group-only windows (Antigravity) are unusable for whole-account release, never clear.
+  const modelGroupSnap: OarAccountUsageSnapshot = {
+    kind: "available",
+    rateLimited: false,
+    windows: [{ label: "Gemini", usedRatio: 0.1, scope: { kind: "models", name: "gemini" } }],
+  };
+  assert.deepEqual(accountUsageQuotaStatus(modelGroupSnap, now), { kind: "unusable" });
+  assert.deepEqual(wireAccountUsageQuotaStatus(project(modelGroupSnap), now), { kind: "unusable" });
+
+  // Model-scoped window at 100% alongside <1 account windows must NOT return clear (prevents retry thrash on Claude Sonnet / Codex Spark limits).
+  const modelScopedFull: OarAccountUsageSnapshot = {
+    kind: "available",
+    rateLimited: false,
+    windows: [
+      { label: "5-hour", usedRatio: 0.25, resetsAt: reset5h },
+      { label: "Sonnet weekly", usedRatio: 1, resetsAt: reset7d, scope: { kind: "model", name: "claude-sonnet" } },
+    ],
+  };
+  assert.deepEqual(accountUsageQuotaStatus(modelScopedFull, now), { kind: "unusable" });
+  assert.deepEqual(wireAccountUsageQuotaStatus(project(modelScopedFull), now), { kind: "unusable" });
+
+  // Unavailable / reauth / empty snapshots are unusable, never clear.
+  assert.deepEqual(accountUsageQuotaStatus({ kind: "unavailable", reason: "access_token_expired" }, now), { kind: "unusable" });
+  assert.deepEqual(wireAccountUsageQuotaStatus(project({ kind: "unavailable", reason: "access_token_expired" }), now), { kind: "unusable" });
+  assert.deepEqual(wireAccountUsageQuotaStatus(project({ kind: "reauth_required", reason: "not_authenticated" }), now), { kind: "unusable" });
 });

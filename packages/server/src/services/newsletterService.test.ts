@@ -1,6 +1,5 @@
 import { fixturePasswordHash } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { and, eq } from "drizzle-orm";
@@ -52,7 +51,6 @@ async function seedUser(email: string, name: string) {
 afterEach(async () => {
   resetNewsletterTestOverrides();
   resetComputerMobileAppEmailJourneyTestOverrides();
-  await closeTestDatabase().catch(() => {});
 });
 
 test("profile-completion newsletter sync is fail-open and records local sync failure", async () => {

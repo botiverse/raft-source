@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useMemo } from "react";
-import type { KeyboardEvent, ReactNode } from "react";
+import type { ReactNode } from "react";
 
 import { useAutocomplete } from "../../hooks/useAutocomplete";
 import { MENTION_TRIGGER } from "../message/autocompleteTriggers";
@@ -58,7 +58,7 @@ export function useMentionPicker({ source, group, listboxLabel }: UseMentionPick
   // Clamp the highlighted row when the list shrinks.
   useEffect(() => { clampIndex(flat.length); }, [clampIndex, flat.length]);
 
-  const handleKeyDown = useCallback((event: KeyboardEvent, onSelect: (candidate: MentionCandidate) => void): boolean =>
+  const handleKeyDown = useCallback((event: Pick<KeyboardEvent, "key" | "shiftKey" | "preventDefault">, onSelect: (candidate: MentionCandidate) => void): boolean =>
     handleAutocompleteKeyDown(event, flat.length, () => {
       const item = flat[index];
       if (item) onSelect(item);

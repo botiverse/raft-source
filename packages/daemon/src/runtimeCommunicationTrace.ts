@@ -1,4 +1,5 @@
-import type { ActiveSpan } from "@botiverse/raft-shared";
+import type { ActiveSpan, AgentMessage } from "@botiverse/raft-shared";
+import { formatAgentMessageThreadTarget } from "./agentVisibleDeliveryLedger";
 import type { ParsedEvent } from "./drivers/index";
 import { createTurnTokenAccumulator, turnTokenTraceAttrs, type TurnTokenAccumulator } from "./runtimeTurnTokens";
 
@@ -10,6 +11,15 @@ export interface RuntimeTraceCounters {
   /** Sends the daemon's Raft proxy saw the Server accept or hold. Unlike the
    * attempt count, this does not depend on recognizing the runtime's tool names. */
   raftMessagesSent: number;
+  /** Of `raftMessagesSent`, those into a conversation the turn was delivered for (`deliveredConversations`). */
+  raftMessagesSentToDelivered: number;
+  /**
+   * The conversations the turn was delivered for (the messages that started
+   * it). Null when the turn did not start from delivered messages (a wake
+   * hint, an app item, a reminder, a restart): the span then leaves
+   * `runtime_raft_messages_sent_to_delivered_count` off rather than say 0.
+   */
+  deliveredConversations: DeliveredConversations | null;
   raftMessageSendsHeld: number;
   tokens: TurnTokenAccumulator;
   compactionStarts: number;
@@ -35,6 +45,8 @@ export function createRuntimeTraceCounters(): RuntimeTraceCounters {
     toolOutputs: 0,
     raftMessageSendAttempts: 0,
     raftMessagesSent: 0,
+    raftMessagesSentToDelivered: 0,
+    deliveredConversations: null,
     raftMessageSendsHeld: 0,
     tokens: createTurnTokenAccumulator(),
     compactionStarts: 0,
@@ -130,6 +142,7 @@ export function runtimeTraceCounterAttrs(
     runtime_tool_outputs_count: counters.toolOutputs,
     runtime_raft_message_send_attempts_count: counters.raftMessageSendAttempts,
     runtime_raft_messages_sent_count: counters.raftMessagesSent,
+    ...(counters.deliveredConversations ? { runtime_raft_messages_sent_to_delivered_count: counters.raftMessagesSentToDelivered } : {}),
     runtime_raft_message_sends_held_count: counters.raftMessageSendsHeld,
     runtime_compaction_starts_count: counters.compactionStarts,
     runtime_compaction_finishes_count: counters.compactionFinishes,
@@ -173,9 +186,90 @@ export function noteRuntimeTraceCounter(counters: RuntimeTraceCounters, event: {
   }
 }
 
-export function noteRaftMessageSendOutcome(counters: RuntimeTraceCounters, state: "sent" | "held"): void {
-  if (state === "sent") counters.raftMessagesSent++;
-  else counters.raftMessageSendsHeld++;
+/**
+ * The conversations a turn was delivered for, as a send is matched against
+ * them. A thread counts as its parent conversation: a send into any thread of
+ * a delivered conversation, or into the conversation a delivered thread is
+ * under, is a send to it. Never put on a span: only the count is.
+ */
+export interface DeliveredConversations {
+  /** Each delivered message's conversation id and, for a thread or task, its parent's. */
+  readonly conversationIds: ReadonlySet<string>;
+  /** Each delivered message's root target as the agent types it (`#general`, `dm:@peer`, `lounge:@agent`), lowercased. */
+  readonly rootTargets: ReadonlySet<string>;
+}
+
+/**
+ * The root of a target the agent typed or was shown: a thread
+ * (`#general:abcd1234`, `dm:@peer:abcd1234`, `lounge:@agent:abcd1234`) or a
+ * task (`#general:#7`) names its parent conversation. Lowercased.
+ */
+export function rootConversationTarget(target: string): string {
+  const trimmed = target.trim().toLowerCase();
+  const separator = trimmed.startsWith("#")
+    ? trimmed.indexOf(":")
+    : trimmed.startsWith("dm:@")
+      ? trimmed.indexOf(":", "dm:@".length)
+      : trimmed.startsWith("lounge:@")
+        ? trimmed.indexOf(":", "lounge:@".length)
+        : -1;
+  return separator > 0 ? trimmed.slice(0, separator) : trimmed;
+}
+
+/**
+ * The conversations `messages` were delivered in. Null when none of them
+ * names one (no messages, or only third-party events): the turn's delivered
+ * set is then unknown, and its span says nothing about it.
+ */
+export function deliveredConversationsOf(messages: readonly AgentMessage[] | undefined): DeliveredConversations | null {
+  const conversationIds = new Set<string>();
+  const rootTargets = new Set<string>();
+  for (const message of messages ?? []) {
+    if (message.third_party_event) continue;
+    if (typeof message.channel_id === "string" && message.channel_id) conversationIds.add(message.channel_id);
+    if (typeof message.parent_channel_id === "string" && message.parent_channel_id) conversationIds.add(message.parent_channel_id);
+    if (message.channel_type && message.channel_name) rootTargets.add(rootConversationTarget(formatAgentMessageThreadTarget(message)));
+  }
+  return conversationIds.size > 0 || rootTargets.size > 0 ? { conversationIds, rootTargets } : null;
+}
+
+/** Adds more delivered messages to the turn's set (a retry into a turn still open names its messages again). */
+export function noteDeliveredConversations(counters: RuntimeTraceCounters, messages: readonly AgentMessage[] | undefined): void {
+  const more = deliveredConversationsOf(messages);
+  if (!more) return;
+  const current = counters.deliveredConversations;
+  counters.deliveredConversations = current
+    ? {
+      conversationIds: new Set([...current.conversationIds, ...more.conversationIds]),
+      rootTargets: new Set([...current.rootTargets, ...more.rootTargets]),
+    }
+    : more;
+}
+
+/** What the daemon's proxy heard of one message send: the Server's answer, and where the send went when known. */
+export type RaftMessageSendOutcome =
+  | {
+    state: "sent";
+    messageId?: string;
+    /** The conversation the Server wrote it in (`conversationId` of the answer; a thread's own id for a thread). */
+    conversationId?: string;
+    /** The target the agent sent to, as typed. */
+    target?: string;
+  }
+  | { state: "held" };
+
+function sentToDelivered(delivered: DeliveredConversations, outcome: Extract<RaftMessageSendOutcome, { state: "sent" }>): boolean {
+  if (outcome.conversationId && delivered.conversationIds.has(outcome.conversationId)) return true;
+  return Boolean(outcome.target && delivered.rootTargets.has(rootConversationTarget(outcome.target)));
+}
+
+export function noteRaftMessageSendOutcome(counters: RuntimeTraceCounters, outcome: RaftMessageSendOutcome): void {
+  if (outcome.state !== "sent") {
+    counters.raftMessageSendsHeld++;
+    return;
+  }
+  counters.raftMessagesSent++;
+  if (counters.deliveredConversations && sentToDelivered(counters.deliveredConversations, outcome)) counters.raftMessagesSentToDelivered++;
 }
 
 export function noteRaftMessageSendAttempt(counters: RuntimeTraceCounters, toolName: string): void {

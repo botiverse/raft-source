@@ -7,8 +7,7 @@
  *   2. the `authorized_endpoint_url` fence: even if some path moves the endpoint WITHOUT clearing
  *      (an older binary during a deploy), admission and the OAuth refresh path refuse the secret.
  */
-import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
+import { dbTestEveryCase as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
@@ -36,11 +35,9 @@ const originalCredentialKey = process.env.SLOCK_MCP_CREDENTIAL_KEY;
 
 beforeEach(async () => {
   process.env.SLOCK_MCP_CREDENTIAL_KEY = Buffer.alloc(32, 31).toString("base64");
-  await openTestDatabase("pglite://");
 });
 
 afterEach(async () => {
-  await closeTestDatabase();
   if (originalCredentialKey === undefined) delete process.env.SLOCK_MCP_CREDENTIAL_KEY;
   else process.env.SLOCK_MCP_CREDENTIAL_KEY = originalCredentialKey;
 });

@@ -120,8 +120,20 @@ async function post(baseUrl: string, apiKey: string, path: string, body: Record<
 test("real PG: concurrent first task creates with one key create one set of tasks; every racer gets the winner's response", REAL_PG_TEST, async () => {
   await withRealPgApp(async (app) => {
     const world = await seedWorld({ channelHuman: false });
+    // An agent's create names the message that asked for the work (task v2).
+    const [source] = await getDb().insert(messages).values({
+      channelId: world.channelId,
+      senderType: "agent",
+      senderId: world.agentId,
+      messageType: "chat",
+      content: "please do these",
+    }).returning();
     const race = raceAllPastTheLookup(RACERS);
-    const body = { channel: `#${world.channelName}`, tasks: [{ title: "once" }, { title: "twice?" }], idempotencyKey: "same-key" };
+    const body = {
+      channel: `#${world.channelName}`,
+      tasks: [{ title: "once", source_message_id: source!.id }, { title: "twice?", source_message_id: source!.id }],
+      idempotencyKey: "same-key",
+    };
     const replies = await Promise.all(Array.from({ length: RACERS }, () => post(app.baseUrl, world.apiKey, "/tasks", body)));
     __setAgentApiIdempotencyRaceHooksForTests({});
 
@@ -137,11 +149,6 @@ test("real PG: concurrent first task creates with one key create one set of task
       rows.map((row) => row.taskNumber).sort(),
       (replies[0]!.body.tasks as Array<{ taskNumber: number }>).map((task) => task.taskNumber).sort(),
     );
-    const hostMessages = await getDb().select({ id: messages.id }).from(messages).where(and(
-      eq(messages.channelId, world.channelId),
-      eq(messages.senderId, world.agentId),
-    ));
-    assert.equal(hostMessages.length, 2, "the losers' host messages rolled back with their tasks");
     const ledger = await getDb().select().from(agentApiIdempotencyKeys).where(eq(agentApiIdempotencyKeys.agentId, world.agentId));
     assert.equal(ledger.length, 1);
   });
@@ -169,7 +176,15 @@ test("real PG: concurrent first action prepares with one key post one card", REA
 test("real PG: concurrent requests reusing one EXPIRED key replace it once: one new set of tasks", REAL_PG_TEST, async () => {
   await withRealPgApp(async (app) => {
     const world = await seedWorld({ channelHuman: false });
-    const body = { channel: `#${world.channelName}`, tasks: [{ title: "daily" }], idempotencyKey: "expired-key" };
+    // An agent's create names the message that asked for the work (task v2).
+    const [source] = await getDb().insert(messages).values({
+      channelId: world.channelId,
+      senderType: "agent",
+      senderId: world.agentId,
+      messageType: "chat",
+      content: "please do this daily",
+    }).returning();
+    const body = { channel: `#${world.channelName}`, tasks: [{ title: "daily", source_message_id: source!.id }], idempotencyKey: "expired-key" };
     const first = await post(app.baseUrl, world.apiKey, "/tasks", body);
     assert.equal(first.status, 200, JSON.stringify(first.body));
     await getDb().update(agentApiIdempotencyKeys)

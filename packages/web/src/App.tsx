@@ -1,5 +1,5 @@
-import { Button, ScrollArea, EmptyState, EmptyStateActions, EmptyStateContent, EmptyStateDescription, EmptyStateIcon, EmptyStateTitle } from "@botiverse/raft-ui";
-import { lazy, Suspense, useCallback, useEffect, useRef, useState, useMemo } from "react";
+import { Button, ScrollArea, EmptyState, EmptyStateActions, EmptyStateContent, EmptyStateIcon, EmptyStateTitle } from "@botiverse/raft-ui";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, useMemo } from "react";
 import { usePreviewApiTarget } from "./hooks/usePreviewApiTarget";
 import { Routes, Route, Navigate, useParams, useNavigate, useLocation, matchPath } from "react-router-dom";
 import { useAuthStore } from "./store/authStore";
@@ -22,21 +22,21 @@ import { useTranslationStore } from "./store/translationStore";
 import { serverPersistence } from "./store/serverPersistenceRegistry";
 import { EXTERNAL_INVITE_ROUTE, SERVER_CONNECT_REQUEST_ROUTE, externalLinkSignIn } from "./components/externalInvite/externalInviteAccept";
 import { INTEGRATION_INVITE_ROUTE } from "@botiverse/raft-shared";
-import PublicServerPage from "./pages/PublicServerPage";
 import { useChannelStore } from "./store/channelStore";
 import { findStoredChannel } from "./store/storedChannel";
 import { useThreadStore } from "./store/threadStore";
-import api from "./api/client";
-import ServerSetupProjectionGate from "./components/onboarding/ServerSetupProjectionGate";
 import InAppBrowserGuide from "./components/deeplinks/InAppBrowserGuide";
 import { OpenInAppOffers } from "./components/deeplinks/OpenInAppOffers";
 import { startServerFeatureFlagRefreshOnFocus } from "./store/serverFeatureFlags";
+import { startIdleUnreadPrefetch } from "./navigation/idleUnreadPrefetch";
+import { startProactiveAuthRefresh } from "./utils/proactiveAuthRefresh";
+import { startDesktopServerViewsFlagReport } from "./host/serverViewsFlag";
 import { landingAfterVerify } from "./components/auth/verificationLanding";
+import { useDesktopSocialConsentPending } from "./components/auth/desktopSocialConsent";
 import { useSecondFactorSignInPending } from "./components/auth/secondFactorSignIn";
 import { useRememberDesktopPasskeyAccount } from "./utils/desktopPasskeySignIn";
 import { RECOVERY_CANCEL_PARAM, RECOVERY_CONFIRM_PARAM, parseRecoveryLinkToken } from "./components/auth/secondFactorRecovery";
 import { takeAccountDeletionCancelLink } from "./pages/accountDeletionCancelLink";
-import ServerSelector from "./components/auth/ServerSelector";
 import SignedInAs from "./components/auth/SignedInAs";
 import { ImageLightboxHost } from "./components/ImageLightboxHost";
 import DocumentPreviewHost from "./components/message/DocumentPreviewHost";
@@ -45,6 +45,8 @@ import { DesktopBrowserSignInHost } from "./features/desktopBrowserSignIn/Deskto
 import { AccountDeletionGate } from "./pages/AccountDeletionGate";
 import MediaPreviewHost from "./components/message/MediaPreviewHost";
 import { AgentVoiceCallWindow } from "./features/agent/AgentVoiceCallWindow";
+import { useLoungeTitleForChannel } from "./components/agent/agentLounge";
+import { DeferredAppObjectWindows } from "./components/layout/DeferredAppObjectWindows";
 import MainLayout from "./components/layout/MainLayout";
 import MessageSelectionShortcut from "./components/message/MessageSelectionShortcut";
 import DesktopNativeNotifications from "./notifications/desktopNative/DesktopNativeNotifications";
@@ -57,8 +59,8 @@ import {
 import { getRestoreTimeoutAction } from "./utils/restoreTimeoutPolicy";
 import { shouldRecoverAuthOnBrowserSignal } from "./utils/browserRecoveryPolicy";
 import { PENDING_INVITE_STORAGE_KEY, takePendingInviteRedirectPath } from "./utils/socialAuth";
-import { ssoTestLandingPath } from "./utils/ssoSignIn";
-import { dataExportLandingPath } from "./utils/dataExportLink";
+import { resolveConfirmedRootRedirect } from "./boot/rootRedirectTarget";
+import type { ConfirmedRootRedirect } from "./boot/rootRedirectTarget";
 import { requiresAccountProfileSetup } from "./utils/accountProfileSetup";
 import { useEmbedParamsKeeper } from "./hooks/useEmbedParamsKeeper";
 import { placeFor } from "./hooks/placeMemory";
@@ -70,7 +72,7 @@ import { isChangePasswordIntentPath, serverEntryPath } from "./utils/changePassw
 import { NavigationDepthTracker, useAppNavigate, useHasInAppPageBehind } from "./hooks/useAppNavigate";
 import { useJoinCommunityFlow } from "./hooks/useJoinCommunityFlow";
 import { bootRequestsServerListEarly, isAuthHandoffPage, opensServerFrame } from "./boot/serverFrame";
-import { ArtifactLinkLoading, artifactLinkLeaveServer, backPastArtifactFrame, artifactPermalinkTargetOf, artifactShortAddressOf, loadArtifactPermalink, loadPublicArtifactPage } from "./apps/artifacts";
+import { ArtifactLinkLoading, backPastArtifactFrame, artifactPermalinkTargetOf, artifactShortAddressOf, loadArtifactPermalink, loadPublicArtifactPage } from "./apps/artifacts";
 import {
   CHINESE_COMMUNITY_SERVER_SLUG,
   CHINESE_COMMUNITY_PAGE_PATH,
@@ -88,18 +90,23 @@ import {
 } from "./utils/devMode";
 import type { AuthView } from "./utils/devMode";
 import { emitAuthTraceAndFlush } from "./utils/webAuthTrace";
-import { jointInviteAcceptErrorMessage } from "./utils/jointChannelLimit";
-import { showToast } from "./components/toastBridge";
+import {
+  useArtifactPermalinkServerCallbacks,
+  useJointChannelInviteAccept,
+  useOpenSelectedServer,
+  useServerResolverDocumentTitle,
+  useServerResolverSync,
+} from "./boot/useServerResolverEffects";
 import { LazyChunkBoundary } from "./boot/lazyChunk";
-import { lazyPanel } from "./boot/deferredUi";
+import { afterFirstScreen, lazyPanel } from "./boot/deferredUi";
 import { importHandledLocally } from "./utils/dynamicImportRecovery";
 import { HIDE_LOCAL_DEV_TOOLS_EVENT } from "./components/dev/devOverlayEvents";
 import Tooltip from "./components/ui/Tooltip";
 import { ServerOff, Settings, X } from "lucide-react";
 import { PendingServerLayout } from "./components/layout/PendingServerLayout";
+import { APP_UPGRADE_ROUTE } from "./utils/appUpgradeLink";
 import { OfflineServerLayout } from "./components/layout/OfflineServerLayout";
 import { AuthBootstrapStatus, Landing } from "./components/auth/AuthBootstrapStatus";
-import { SecondFactorStepFrame } from "./components/auth/SignInPageFrame";
 import {
   MobileDownloadChooserPage,
   ChineseCommunityPage,
@@ -121,24 +128,30 @@ import {
   InviteAcceptPage,
   SocialAuthCallbackPage,
   SsoAuthCallbackPage,
-  SignInPage, PendingSecondFactorSignInStep,
+  SignInPage, PendingDesktopSocialConsentStep, PendingSecondFactorSignInStep,
   AccountDeletionCancelLinkPage,
   AccountBootstrapPreviewPage,
 } from "./pages/lazyLandingPages";
-import { preloadSignedOutSteps } from "./pages/landingPages";
+import { loadPublicServerPage, loadServerSelector, preloadSignedOutSteps } from "./pages/landingPages";
+import { PublicServerLoading } from "./components/server/PublicServerLoading";
 import { isHostShell } from "./embed";
 import { HostIntegration } from "./host/hostCommands";
+import { authTokenSync } from "./utils/authTokenSync";
+import {
+  clearDesktopServerViewsFlag,
+  getPinnedServerViewId,
+  getServerViewsBridge,
+  notifyRootServerSignedOut,
+  resolveViewOwnServer,
+  shouldActivateServerView,
+  switchOrNavigateServer,
+} from "./host/serverViews";
 import { isNativeOnboardingPath, readNativeOnboardingGeneration } from "./embed/nativeOnboarding";
 import {
-  genericAppDocumentTitle,
-  getServerRouteDocumentTitle,
-  hostShellFallbackDocumentTitle,
   serverRouteChannelId,
   serverRouteDmId,
   serverRouteAgentId,
   serverRouteMachineId,
-  useBrowserDocumentTitle,
-  useServerPageDocumentLabelValue,
   documentTitleChannelLabel,
 } from "./utils/browserDocumentTitle";
 
@@ -146,6 +159,10 @@ import {
 // renders a redirect there).
 const ServerSetupComputerRuntimePreviewPage = lazyPanel(() => import("./pages/ServerSetupComputerRuntimePreviewPage"));
 const DisplayStylePreviewPage = lazyPanel(() => import("./pages/DisplayStylePreviewPage"));
+// Rare / secondary screens: loaded on demand, never on a normal signed-in channel boot.
+const ServerSetupProjectionGate = lazyPanel(() => import("./components/onboarding/ServerSetupProjectionGate"));
+const ServerSelector = lazyPanel(loadServerSelector);
+const AppUpgradeLinkRoute = lazyPanel(() => import("./components/billing/AppUpgradeLinkRoute").then((mod) => ({ default: mod.AppUpgradeLinkRoute })));
 
 // The environment badge's draggable overlay: dev, staging and preview builds
 // only (EnvironmentDevOverlay renders nothing in production), so a production
@@ -196,6 +213,10 @@ function reloadPage() {
 }
 
 function openServerPicker() {
+  if (getServerViewsBridge()) {
+    window.location.assign("/servers");
+    return;
+  }
   requestServerSelection();
   serverPersistence.clearLastServerSlug();
   window.location.assign("/");
@@ -291,6 +312,8 @@ function clearLocalState() {
   forgetDrafts(localTableSession());
   localStorage.removeItem("slock_access_token");
   localStorage.removeItem("slock_refresh_token");
+  authTokenSync.publishCleared();
+  notifyRootServerSignedOut();
   clearAllLastCounts();
   purgeStoredMachineKeys();
   serverPersistence.clearLastServerSlug();
@@ -453,16 +476,6 @@ function EnvironmentDebugPanel(props: EnvironmentDebugPanelProps) {
   );
 }
 
-/** ServerSelector pick → make it current and open its place (placeMemory). */
-function useOpenSelectedServer(replace: boolean) {
-  const setCurrent = useServerStore((s) => s.setCurrent);
-  const navigate = useNavigate();
-  return useCallback((server: Server) => {
-    setCurrent(server);
-    navigate(placeFor(server.slug), { replace });
-  }, [navigate, replace, setCurrent]);
-}
-
 /** `/s/<slug>` absent from the user's server list (#triage:#235). Not-a-member and
  *  no-such-server look the same here, so the copy is neutral. No auto-redirect: the
  *  one button goes to the current or last server, else to the picker at "/". */
@@ -494,7 +507,6 @@ export function ServerAccessDeniedPage() {
             <ServerOff size={36} />
           </EmptyStateIcon>
           <EmptyStateTitle render={<h1>{formatMessage({ id: "pages.serverNotFound.title" })}</h1>} />
-          <EmptyStateDescription>{formatMessage({ id: "pages.serverNotFound.description" })}</EmptyStateDescription>
         </EmptyStateContent>
         <EmptyStateActions>
           <Button variant="default" size="md" type="button" onClick={leave}>
@@ -533,17 +545,22 @@ export function ServerResolver() {
   const routeMachine = useMachineStore((state) =>
     routeMachineId ? state.machines.find((machine) => machine.id === routeMachineId) : undefined
   );
+  // A Lounge is titled after its agent, never by its reserved slug.
+  const routeLoungeTitle = useLoungeTitleForChannel(routeChannelId ?? routeDmId);
+  const threadLoungeTitle = useLoungeTitleForChannel(openThreadParentMessageId ? openThreadParentChannelId : null);
   const routeChannelTitleLabel = useChannelStore((state) => {
     const scopedChannelId = routeChannelId ?? routeDmId;
     if (!scopedChannelId) return null;
     return documentTitleChannelLabel(
       findStoredChannel(state, scopedChannelId),
+      routeLoungeTitle,
     );
   });
   const threadChannelTitleLabel = useChannelStore((state) => {
     if (!openThreadParentMessageId || !openThreadParentChannelId) return null;
     return documentTitleChannelLabel(
       findStoredChannel(state, openThreadParentChannelId),
+      threadLoungeTitle,
     );
   });
   const missingCommunitySlug = routeCommunitySlug(server ? undefined : serverSlug);
@@ -551,50 +568,25 @@ export function ServerResolver() {
   const communityAutoJoinAttemptedRef = useRef<string | null>(null);
   const communityJoinFlow = useJoinCommunityFlow({
     onJoined: (joinedServer) => {
-      setCurrent(joinedServer);
+      if (!shouldActivateServerView(joinedServer.id, useServerStore.getState().current?.id ?? null)) {
+        setCurrent(joinedServer);
+      }
     },
     onError: (error, slug, message) => {
       communityAutoJoinAttemptedRef.current = null;
       console.error(`[Community] Failed to join ${slug} from direct route: ${message}`, error);
     },
   });
-  const jointInviteId = useMemo(() => {
-    const params = new URLSearchParams(location.search);
-    return params.get("jointInvite");
-  }, [location.search]);
-  const jointInviteAcceptingRef = useRef<string | null>(null);
   const [showServerSelector, setShowServerSelector] = useState(false);
-  const routeServerName = server?.name;
-  const routeServerSlug = server?.slug;
-  // The page's own name for itself (the Artifacts home, the Artifact open over it), ahead of the route's.
-  const pageTitleLabel = useServerPageDocumentLabelValue();
-  const hostShell = isHostShell();
-  const titleFallbacks = useMemo(() => ({
-    agent: formatMessage({ id: "title.agentFallback" }),
-    computer: formatMessage({ id: "title.computerFallback" }),
-    computers: formatMessage({ id: "title.computers" }),
-  }), [formatMessage]);
-  const routeDocumentTitle = useMemo(
-    () =>
-      routeServerName !== undefined && routeServerSlug
-        ? getServerRouteDocumentTitle(
-            location.pathname,
-            { name: routeServerName, slug: routeServerSlug },
-            {
-              pageLabel: pageTitleLabel,
-              agentLabel: routeAgent?.displayName || routeAgent?.name,
-              machineLabel: routeMachine?.name,
-              channelLabel: routeChannelTitleLabel,
-              threadChannelLabel: threadChannelTitleLabel,
-            },
-            hostShell,
-            titleFallbacks,
-          )
-        : hostShell
-          ? hostShellFallbackDocumentTitle(titleFallbacks)
-          : genericAppDocumentTitle(),
-    [hostShell, location.pathname, pageTitleLabel, routeAgent?.displayName, routeAgent?.name, routeChannelTitleLabel, routeMachine?.name, routeServerName, routeServerSlug, threadChannelTitleLabel, titleFallbacks],
-  );
+  useServerResolverDocumentTitle({
+    pathname: location.pathname,
+    server,
+    agentLabel: routeAgent?.displayName || routeAgent?.name,
+    machineLabel: routeMachine?.name,
+    channelLabel: routeChannelTitleLabel,
+    threadChannelLabel: threadChannelTitleLabel,
+    formatMessage,
+  });
 
   useEffect(() => {
     if (loading || server) return;
@@ -634,42 +626,27 @@ export function ServerResolver() {
     }
   }, [server]);
 
-  useEffect(() => {
-    if (loading || !serverSlug) return;
-    if (server && server.id !== current?.id) {
-      setCurrent(server);
-      // The conversation this URL opens starts loading now, not after the layout mounts.
-      preloadServerRoute(window.location.pathname, window.location.search, useAuthStore.getState().user?.id ?? null);
-    }
-  }, [serverSlug, server, loading, current?.id, setCurrent]);
+  useServerResolverSync({
+    loading,
+    serverSlug,
+    server,
+    servers,
+    current,
+    location,
+    navigate,
+    setCurrent,
+  });
 
-  useBrowserDocumentTitle(routeDocumentTitle);
-  const openSelectedServer = useOpenSelectedServer(true);
-
-  useEffect(() => {
-    if (!jointInviteId || !server || !current || current.id !== server.id) return;
-    if (jointInviteAcceptingRef.current === jointInviteId) return;
-
-    jointInviteAcceptingRef.current = jointInviteId;
-    api.post(`/channels/joint-invites/${encodeURIComponent(jointInviteId)}/accept`)
-      .then(async ({ data }) => {
-        const channelId = typeof data?.id === "string" ? data.id : null;
-        if (channelId) {
-          await useChannelStore.getState().ensureChannel(channelId);
-          appNav.toChannel(channelId);
-          return;
-        }
-        const params = new URLSearchParams(location.search);
-        params.delete("jointInvite");
-        const query = params.toString();
-        navigate(`${location.pathname}${query ? `?${query}` : ""}`, { replace: true });
-      })
-      .catch((err) => {
-        jointInviteAcceptingRef.current = null;
-        console.error("Failed to accept joint channel invite", err);
-        showToast({ title: jointInviteAcceptErrorMessage(err, formatMessage, server.name), type: "error" });
-      });
-  }, [appNav, current, formatMessage, jointInviteId, location.pathname, location.search, navigate, server]);
+  const { onSelect: openSelectedServer, onDelegatedCreate } = useOpenSelectedServer(true);
+  useJointChannelInviteAccept({
+    search: location.search,
+    pathname: location.pathname,
+    server,
+    current,
+    navigate,
+    toChannel: appNav.toChannel,
+    formatMessage,
+  });
 
   if (loading) {
     return <PendingServerLayout />;
@@ -690,7 +667,9 @@ export function ServerResolver() {
     // The first-server flow IS the right screen here, so render it directly.
     if (showServerSelector || servers.length === 0) {
       return (
-        <ServerSelector onSelect={openSelectedServer} />
+        <Suspense fallback={null}>
+          <ServerSelector onSelect={openSelectedServer} onDelegatedCreate={onDelegatedCreate} />
+        </Suspense>
       );
     }
     return (
@@ -701,7 +680,8 @@ export function ServerResolver() {
     );
   }
 
-  if (!current || current.id !== server.id) {
+  const pinnedViewServerId = getPinnedServerViewId();
+  if (!current || current.id !== server.id || (pinnedViewServerId !== null && server.id !== pinnedViewServerId)) {
     return <PendingServerLayout />;
   }
 
@@ -729,27 +709,17 @@ export function ServerResolver() {
         className="relative flex min-h-0 flex-1 bg-layer-sidebar font-display safe-top safe-bottom"
         data-testid="native-onboarding-web-surface"
       >
-        <ServerSetupProjectionGate
-          key={server.id}
-          serverId={server.id}
-          serverSlug={server.slug}
-          completionWakeGeneration={generation}
-          dedicatedSurface
-        />
+        <Suspense fallback={null}>
+          <ServerSetupProjectionGate
+            key={server.id}
+            serverId={server.id}
+            serverSlug={server.slug}
+            completionWakeGeneration={generation}
+            dedicatedSurface
+          />
+        </Suspense>
       </main>
     );
-  }
-
-  // `/thread-window` is intentionally kept as a first-class route even though
-  // the in-app "open in new tab" entry points (thread header / overflow menu,
-  // task card, message context menu) were removed on 2026-09-10 by product
-  // call. The route, its URL sync and the window components stay so the
-  // standalone window can be re-exposed later without rebuilding the plumbing
-  // — see utils/openPanelInNewTab.ts (builders, no UI callsites today).
-  if (location.pathname === `/s/${server.slug}/thread-window`) {
-    // Remount on a new deep-link identity so an async failure from a previous
-    // popup target cannot bleed into the next thread/task opened in this tab.
-    return <Landing><ThreadWindowRoute key={location.search} /></Landing>;
   }
 
   return <MainLayout key={server.id} />;
@@ -758,7 +728,7 @@ export function ServerResolver() {
 export function ServerSelectionPage() {
   const { formatMessage } = useIntl();
   const loading = useServerStore((s) => s.loading);
-  const openSelectedServer = useOpenSelectedServer(false);
+  const { onSelect: openSelectedServer, onDelegatedCreate } = useOpenSelectedServer(false);
 
   if (loading) {
     return (
@@ -769,28 +739,19 @@ export function ServerSelectionPage() {
   }
 
   return (
-    <ServerSelector onSelect={openSelectedServer} />
+    <Suspense fallback={null}>
+      <ServerSelector onSelect={openSelectedServer} onDelegatedCreate={onDelegatedCreate} />
+    </Suspense>
   );
 }
 
-// The standalone thread window (`/thread-window`, no in-app entry today): loaded only on its route.
-const ThreadWindowRoute = lazyPanel(() => import("./components/window/ThreadWindowRoute"));
+// The Public Server page: a server's address for someone who is not its member. Outside the first download
+// (a signed-in first screen never draws it); appBoot starts it for a signed-out load at such an address.
+const PublicServerPage = lazyPanel(loadPublicServerPage);
 // The canonical Artifact link's page: loaded only on its route.
 const ArtifactPermalink = lazyPanel(loadArtifactPermalink);
 // The same link signed out, when the Artifact is public: loaded only on its route.
 const PublicArtifactPage = lazyPanel(loadPublicArtifactPage);
-
-/** Resolves once the reader's server list is in (or failed): whatever loads it, this only waits. */
-function serverListSettled(): Promise<void> {
-  return new Promise((resolve) => {
-    if (!useServerStore.getState().loading) return resolve();
-    const stop = useServerStore.subscribe((state) => {
-      if (state.loading) return;
-      stop();
-      resolve();
-    });
-  });
-}
 
 /**
  * Route: the canonical Artifact link, `/artifacts/:artifactId` and
@@ -825,12 +786,7 @@ export function ArtifactPermalinkRoute() {
   const go = useCallback((path: string) => navigate(path), [navigate]);
   // Another version is another address, a new history entry (Back returns to the one before).
   const showVersion = useCallback((path: string) => navigate(path), [navigate]);
-  const leave = useCallback(() => {
-    void serverListSettled().then(() => {
-      const slug = artifactLinkLeaveServer(useServerStore.getState().servers, serverPersistence.readLastServerSlug());
-      navigate(slug ? placeFor(slug) : "/", { replace: true });
-    });
-  }, [navigate]);
+  const { leave, enterServer, locateFrom, enterLocated } = useArtifactPermalinkServerCallbacks(navigate);
   const account = useAuthStore((s) => s.user?.email ?? null);
   const logout = useAuthStore((s) => s.logout);
   // Raft's app owns the account (signing out here signs the app out): no Switch Account inside it.
@@ -840,36 +796,6 @@ export function ArtifactPermalinkRoute() {
   // Outside the server layout, so its keeper isn't mounted: a version switch (`/v/<n>`) drops the query, and the
   // App's WebView must find the embed params in the URL after a reload, as the latch keeps them for the session.
   useEmbedParamsKeeper();
-  // The server it opens in becomes the current one, so the page's reads carry it (X-Server-Id). Making it current
-  // needs its entry in the reader's list: already current, nothing to wait for; else the list, once it is in.
-  const enterServer = useCallback(async ({ serverId }: { serverId: string }) => {
-    if (useServerStore.getState().current?.id === serverId) return true;
-    await serverListSettled();
-    const state = useServerStore.getState();
-    const server = state.servers.find((candidate) => candidate.id === serverId);
-    if (!server) return false;
-    if (state.current?.id !== server.id) state.setCurrent(server);
-    return true;
-  }, []);
-  // `open`'s 404 fallback (a joint channel's Artifact seen from the reader's other server): `locate` asked, as the
-  // link used to, from the current server, else the last one, else any, once the list is in.
-  const locateFrom = useCallback(async () => {
-    await serverListSettled();
-    const { servers, current } = useServerStore.getState();
-    const lastSlug = serverPersistence.readLastServerSlug();
-    const from = (current ? servers.find((server) => server.id === current.id) : undefined)
-      ?? (lastSlug ? servers.find((server) => server.slug === lastSlug) : undefined)
-      ?? servers[0];
-    return from ? { id: from.id, slug: from.slug } : null;
-  }, []);
-  // The located server becomes the current one, as `open`'s does.
-  const enterLocated = useCallback((serverSlug: string) => {
-    const state = useServerStore.getState();
-    const server = state.servers.find((candidate) => candidate.slug === serverSlug);
-    if (!server) return null;
-    if (state.current?.id !== server.id) state.setCurrent(server);
-    return { slug: server.slug, name: server.name };
-  }, []);
   // A page of its own, not the server's: no server frame while it loads either. The open-in-app offers as on a
   // workspace page (#proj-mobile:#128): a computer's banner across the top, a phone's row at the bottom, for a share
   // link that landed here from outside (Raft Desktop opens `/artifacts/` since #14481).
@@ -897,6 +823,24 @@ export function ArtifactPermalinkRoute() {
   );
 }
 
+/**
+ * Sets confirmed server + starts route preload synchronously in useLayoutEffect
+ * before React Router's <Navigate> runs its passive navigation effect, so
+ * ServerResolver mounts MainLayout directly without an intermediate
+ * PendingServerLayout #2.
+ */
+function ConfirmedRootNavigate({ target }: { target: ConfirmedRootRedirect }) {
+  const setCurrent = useServerStore((s) => s.setCurrent);
+  useLayoutEffect(() => {
+    if (target.server && useServerStore.getState().current?.id !== target.server.id) {
+      setCurrent(target.server);
+      const parsed = new URL(target.path, "https://raft.invalid");
+      preloadServerRoute(parsed.pathname, parsed.search, useAuthStore.getState().user?.id ?? null);
+    }
+  }, [setCurrent, target]);
+  return <Navigate to={target.path} replace />;
+}
+
 /** Auto-redirect to last server, or show ServerSelector */
 export function ServerRedirect() {
   const servers = useServerStore((s) => s.servers);
@@ -905,7 +849,7 @@ export function ServerRedirect() {
   const navigate = useNavigate();
   const [showServerSelector] = useState(() => consumeServerSelectionRequest());
   const location = useLocation();
-  const openSelectedServer = useOpenSelectedServer(true);
+  const { onSelect: openSelectedServer, onDelegatedCreate } = useOpenSelectedServer(true);
 
   // `/.well-known/change-password` redirects here before auth is known. The
   // pathname survives the signed-out login screen, so once auth + the server
@@ -914,16 +858,27 @@ export function ServerRedirect() {
   const changePasswordIntent = isChangePasswordIntentPath(location.pathname);
 
   const enterSelectedServer = useCallback((server: Server) => {
-    setCurrent(server);
-    // replace, like every other root → server hop: the picker at "/" only
-    // exists while no last server is remembered, so a history Back onto it
-    // would just re-run ServerRedirect and bounce forward again.
-    navigate(serverEntryPath({
+    const entryPath = serverEntryPath({
       serverSlug: server.slug,
       place: placeFor(server.slug),
       changePasswordIntent,
-    }), { replace: true });
-  }, [changePasswordIntent, navigate, setCurrent]);
+    });
+    const { servers: currentServers, current } = useServerStore.getState();
+    const own = resolveViewOwnServer(currentServers, current);
+    switchOrNavigateServer({
+      server,
+      currentServerId: own?.id ?? null,
+      route: changePasswordIntent ? entryPath : undefined,
+      navigateInPlace: () => {
+        setCurrent(server);
+        // replace, like every other root → server hop: the picker at "/" only
+        // exists while no last server is remembered, so a history Back onto it
+        // would just re-run ServerRedirect and bounce forward again.
+        navigate(entryPath, { replace: true });
+      },
+      onDelegated: onDelegatedCreate,
+    });
+  }, [changePasswordIntent, navigate, onDelegatedCreate, setCurrent]);
 
   if (loading) {
     return <PendingServerLayout />;
@@ -932,29 +887,24 @@ export function ServerRedirect() {
   // A deliberate Server Picker action must win over normal last-server and
   // deep-location restoration, including on a cold navigation to "/".
   if (showServerSelector) {
-    return <ServerSelector onSelect={openSelectedServer} />;
-  }
-
-  // Back from an SSO test sign-in (that Server's SSO settings) or the data export email's link (Account); else the last server used.
-  const lastSlug = serverPersistence.readLastServerSlug();
-  const settingsLanding = ssoTestLandingPath(location.search, servers) ?? dataExportLandingPath(location.search, servers, lastSlug);
-  if (settingsLanding) return <Navigate to={settingsLanding} replace />;
-  const lastServer = lastSlug ? servers.find((s) => s.slug === lastSlug) : null;
-  if (lastServer) {
     return (
-      <Navigate
-        to={serverEntryPath({
-          serverSlug: lastServer.slug,
-          place: placeFor(lastServer.slug),
-          changePasswordIntent,
-        })}
-        replace
-      />
+      <Suspense fallback={null}>
+        <ServerSelector onSelect={openSelectedServer} onDelegatedCreate={onDelegatedCreate} />
+      </Suspense>
     );
   }
 
+  const redirectTarget = resolveConfirmedRootRedirect({ loading, showServerSelector, servers, search: location.search, changePasswordIntent });
+  if (redirectTarget) {
+    return <ConfirmedRootNavigate target={redirectTarget} />;
+  }
+
   // No last server — show selector (user picks or creates)
-  return <ServerSelector onSelect={enterSelectedServer} />;
+  return (
+    <Suspense fallback={null}>
+      <ServerSelector onSelect={enterSelectedServer} onDelegatedCreate={onDelegatedCreate} />
+    </Suspense>
+  );
 }
 
 // Standalone palette audit page (#proj-uiux:0e6befb8 task #92).
@@ -975,6 +925,9 @@ export function AppShell() {
   const refreshToken = useAuthStore((s) => s.refreshToken);
   const initialized = useAuthStore((s) => s.initialized);
   const restoreState = useAuthStore((s) => s.restoreState);
+  // A 403 the server explained (authStore restoreRefusal): shown on every route (AuthBootstrapStatus), not retried
+  // every 1.5 s; the person picks Try again or Sign out.
+  const restoreRefused = useAuthStore((s) => s.restoreRefusal !== null);
   // Opened offline: the last session from the device, while /auth/me can't be reached (store/offlineSession.ts).
   const offlineUser = useOfflineSessionStore((s) => s.user);
   const login = useAuthStore((s) => s.login);
@@ -1002,6 +955,7 @@ export function AppShell() {
 
   const appLoginHandoff = !!matchPath("/login/app", location.pathname);
   const secondFactorPending = useSecondFactorSignInPending();
+  const desktopConsentPending = useDesktopSocialConsentPending();
   // Raft Desktop: once a signed-in account has a passkey, its sign-in page offers one (design D8).
   useRememberDesktopPasskeyAccount(user?.id ?? null);
 
@@ -1097,7 +1051,7 @@ export function AppShell() {
   // without clearing the token. Terminal logout is the loadUser /
   // getAuthVerdict path's authority alone.
   useEffect(() => {
-    if (!shouldRetryAuthRestore({ initialized, restoreState, hasStoredSession })) {
+    if (restoreRefused || !shouldRetryAuthRestore({ initialized, restoreState, hasStoredSession })) {
       authRestoreStartedAtRef.current = null;
       return;
     }
@@ -1137,7 +1091,7 @@ export function AppShell() {
       window.clearInterval(retryInterval);
       window.clearTimeout(timeout);
     };
-  }, [initialized, restoreState, hasStoredSession, loadUser, logout]);
+  }, [initialized, restoreState, hasStoredSession, restoreRefused, loadUser, logout]);
 
   useEffect(() => {
     const handleRecoverySignal = () => {
@@ -1245,6 +1199,44 @@ export function AppShell() {
     return startServerFeatureFlagRefreshOnFocus();
   }, [signedIn]);
 
+  // Raft Desktop keeps the signed-in person's desktop_server_views_v0 for its next launch (host/serverViewsFlag.ts).
+  // Settled with nobody signed in (not merely unreachable): forget any kept answer, even one whose sign-out was missed.
+  const restoreUnreachable = useAuthStore((s) => s.restoreUnreachable);
+  useEffect(() => {
+    if (signedIn) return startDesktopServerViewsFlagReport();
+    if (initialized && !restoreUnreachable) clearDesktopServerViewsFlag();
+    return undefined;
+  }, [signedIn, initialized, restoreUnreachable]);
+
+  // Idle prefetch of unread conversations (navigation/idleUnreadPrefetch.ts; flag idle_unread_prefetch_web, default off).
+  useEffect(() => {
+    if (!signedIn) return;
+    return startIdleUnreadPrefetch();
+  }, [signedIn]);
+
+  // Decoupled background refresh by access-token age (utils/proactiveAuthRefresh.ts; #proj-desktop:#54).
+  useEffect(() => {
+    if (!signedIn) return;
+    return startProactiveAuthRefresh({
+      readTokens: () => {
+        const { accessToken, refreshToken } = useAuthStore.getState();
+        return { accessToken, refreshToken };
+      },
+      subscribeTokens: (listener) => {
+        let prevAccess = useAuthStore.getState().accessToken;
+        let prevRefresh = useAuthStore.getState().refreshToken;
+        return useAuthStore.subscribe((state) => {
+          if (state.accessToken === prevAccess && state.refreshToken === prevRefresh) return;
+          prevAccess = state.accessToken;
+          prevRefresh = state.refreshToken;
+          listener({ accessToken: state.accessToken, refreshToken: state.refreshToken });
+        });
+      },
+      refreshAccessToken: () => useAuthStore.getState().refreshAccessToken("proactive_age"),
+      scheduleAfterFirstScreen: (run) => afterFirstScreen(run, "proactive-auth-refresh"),
+    });
+  }, [signedIn]);
+
   // A cold PWA resume lands on `/` (the manifest start_url): ServerRedirect
   // takes it to the last server's place (placeMemory), the one `/` entry.
 
@@ -1346,7 +1338,7 @@ export function AppShell() {
     // Signing in again from a stored session on a server page: the frame now,
     // each region loading in place, instead of a full-screen wait.
     content = <PendingServerLayout />;
-  } else if ((authBootstrapView === "loading" || authBootstrapView === "restoring") && publicArtifactRoute) {
+  } else if ((authBootstrapView === "loading" || authBootstrapView === "restoring") && publicArtifactRoute && !restoreRefused) {
     // A canonical Artifact link says what it is loading from the first frame (the boot shell's) to its answer.
     content = <ArtifactLinkLoading />;
   } else if (authBootstrapView === "loading" || authBootstrapView === "restoring") {
@@ -1378,7 +1370,11 @@ export function AppShell() {
     if (secondFactorPending) {
       // A password or Raft Desktop sign-in waits on its second step, wherever
       // it started (sign-in, sign-up's provider buttons, an invite).
-      content = <Suspense fallback={<SecondFactorStepFrame />}><PendingSecondFactorSignInStep /></Suspense>;
+      content = <Suspense fallback={null}><PendingSecondFactorSignInStep /></Suspense>;
+    } else if (desktopConsentPending) {
+      // A new account's Raft Desktop social sign-in waits for the terms,
+      // wherever it started too.
+      content = <Landing><PendingDesktopSocialConsentStep /></Landing>;
     } else if (urlParams.inviteToken) {
       content = (
         <Landing>
@@ -1392,13 +1388,15 @@ export function AppShell() {
       );
     } else if (publicServerSlug && !publicViewDismissed) {
       content = (
-        <PublicServerPage
-          slug={publicServerSlug}
-          initialChannelId={publicChannelId}
-          onSignIn={publicSignIn}
-          onRegister={publicRegister}
-          onUnavailable={dismissPublicView}
-        />
+        <Suspense fallback={<PublicServerLoading />}>
+          <PublicServerPage
+            slug={publicServerSlug}
+            initialChannelId={publicChannelId}
+            onSignIn={publicSignIn}
+            onRegister={publicRegister}
+            onUnavailable={dismissPublicView}
+          />
+        </Suspense>
       );
     } else if (showPublicArtifact) {
       content = (
@@ -1462,14 +1460,16 @@ export function AppShell() {
     );
   } else if (publicServerSlug && !publicViewDismissed && !servers.some((server) => server.slug === publicServerSlug)) {
     content = (
-      <PublicServerPage
-        slug={publicServerSlug}
-        initialChannelId={publicChannelId}
-        authenticated
-        onSignIn={ignoreAuthEntry}
-        onRegister={ignoreAuthEntry}
-        onUnavailable={dismissPublicView}
-      />
+      <Suspense fallback={<PublicServerLoading />}>
+        <PublicServerPage
+          slug={publicServerSlug}
+          initialChannelId={publicChannelId}
+          authenticated
+          onSignIn={ignoreAuthEntry}
+          onRegister={ignoreAuthEntry}
+          onUnavailable={dismissPublicView}
+        />
+      </Suspense>
     );
   } else {
     // Authenticated + servers loaded → URL-based server routing
@@ -1486,6 +1486,7 @@ export function AppShell() {
         <Route path="/appsumo/redeem/create-server" element={<Landing><AppSumoServerCreationPage /></Landing>} />
         <Route path="/appsumo/redeem" element={<Landing><AppSumoRedemptionPage /></Landing>} />
         <Route path="/servers" element={<ServerSelectionPage />} />
+        <Route path={APP_UPGRADE_ROUTE} element={<Suspense fallback={null}><AppUpgradeLinkRoute /></Suspense>} />
         <Route path="/s/:serverSlug/*" element={<ServerResolver />} />
         <Route path="/artifacts/:artifactId" element={<ArtifactPermalinkRoute />} />
         <Route path="/artifacts/:artifactId/v/:version" element={<ArtifactPermalinkRoute />} />
@@ -1510,7 +1511,8 @@ export function AppShell() {
       <MediaPreviewHost />
       {/* Raft voice calls: the call window, kept across navigation (one call at a time). */}
       {user ? <AgentVoiceCallWindow /> : null}
-      {/* Raft Desktop only: Login with Raft for a page of the built-in browser (desktop_browser_raft_sign_in_v0). */}
+      {user ? <DeferredAppObjectWindows key={user.id} /> : null}
+      {/* Raft Desktop only: Login with Raft for a page of the built-in browser. */}
       <DesktopBrowserSignInHost />
       {/* "Verify it's you" before a sensitive action (secondFactorStepUp.ts). */}
       <SecondFactorStepUpHost />

@@ -1,5 +1,4 @@
-import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
+import { dbTestEveryCase as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
@@ -11,7 +10,8 @@ import { getDb } from "../db/index";
 import { managedMcpCredentials, managedMcpServers, mcpAppTemplates, users } from "../db/schema";
 import { addMember, createServer } from "./serverService";
 import { encryptManagedMcpHeaders } from "./managedMcpCredentialService";
-import { clearMcpAppLogo, createMcpApp, getMcpAppView, listMcpApps, updateMcpApp } from "./managedMcpAppService";
+import { clearMcpAppLogo, createMcpApp, getMcpAppView, listMcpApps, refreshMcpApp, updateMcpApp } from "./managedMcpAppService";
+import { MCP_APP_AUTO_CHECK_FRESH_MS, resetMcpAppCheckClaimsForTests, withMcpAppCheckClaim } from "./managedMcpAppCheckGate";
 import { createManagedMcpServer, listManagedMcpServerCatalog, rethrowIfMcpAppNameTaken, updateManagedMcpServer } from "./managedMcpService";
 import { __resetMcpAppTemplatesForTests, findActiveMcpAppTemplate, findMcpAppTemplate, findMcpAppTemplateRow, listMcpAppTemplates, parseMcpAppTemplates } from "./mcpAppTemplates";
 import * as mcpTemplateCatalog from "./mcpAppTemplates";
@@ -22,11 +22,9 @@ const originalCredentialKey = process.env.SLOCK_MCP_CREDENTIAL_KEY;
 
 beforeEach(async () => {
   process.env.SLOCK_MCP_CREDENTIAL_KEY = Buffer.alloc(32, 29).toString("base64");
-  await openTestDatabase("pglite://");
 });
 
 afterEach(async () => {
-  await closeTestDatabase();
   if (originalCredentialKey === undefined) delete process.env.SLOCK_MCP_CREDENTIAL_KEY;
   else process.env.SLOCK_MCP_CREDENTIAL_KEY = originalCredentialKey;
 });
@@ -50,6 +48,135 @@ const ENDPOINT = "https://apps.example.test/mcp";
 const probeAs = (result: Partial<McpProbeResult>, toolCatalog: Array<{ name: string; inputSchema: { type: "object" } }> | null = null) =>
   async (endpointUrl: string) => ({ result: { endpointUrl, latencyMs: 42, ...result } as McpProbeResult, toolCatalog });
 const appRows = async (serverId: string) => getDb().select().from(managedMcpServers).where(eq(managedMcpServers.serverId, serverId));
+
+/* #587 site 9: the details page's automatic check, deduplicated per App on the server. */
+async function seedCheckedApp(lastCheckedAt: Date | null) {
+  const f = await seed();
+  const view = await createMcpApp({ serverId: f.server.id, userId: f.owner.id, source: { kind: "template", templateKey: "linear" }, profile: { name: `Linear ${randomUUID().slice(0, 4)}` } });
+  await getDb().update(managedMcpServers).set({ lastCheckedAt, lastCheckError: null }).where(eq(managedMcpServers.id, view.id));
+  return { ...f, appId: view.id };
+}
+
+/** A check that stands in for the server: counts its calls, writes what a real one writes, can be held open. */
+function fakeCheck(outcome: { error?: string } = {}) {
+  let calls = 0;
+  let open: (() => void) | null = null;
+  let held: Promise<void> | null = null;
+  return {
+    get calls() { return calls; },
+    hold() { held = new Promise<void>((resolve) => { open = resolve; }); },
+    release() { open?.(); },
+    refresh: async (_serverId: string, appId: string) => {
+      calls += 1;
+      if (held) await held;
+      await getDb().update(managedMcpServers).set({ lastCheckedAt: new Date(), lastCheckError: outcome.error ?? null }).where(eq(managedMcpServers.id, appId));
+      if (outcome.error) throw new Error(outcome.error);
+    },
+  };
+}
+
+test("⭐ an automatic check within the hour answers the last result without contacting the server", async () => {
+  resetMcpAppCheckClaimsForTests();
+  const checkedAt = new Date(Date.now() - 10 * 60 * 1000);
+  const f = await seedCheckedApp(checkedAt);
+  const check = fakeCheck();
+  const view = await refreshMcpApp(f.server.id, f.appId, f.owner.id, { force: false }, { refresh: check.refresh });
+  assert.equal(check.calls, 0);
+  assert.equal(view.server.health.checkedAt, checkedAt.toISOString());
+});
+
+test("⭐ an automatic check over an hour old, or never checked, contacts the server once", async () => {
+  resetMcpAppCheckClaimsForTests();
+  for (const lastCheckedAt of [new Date(Date.now() - MCP_APP_AUTO_CHECK_FRESH_MS - 1000), null]) {
+    const f = await seedCheckedApp(lastCheckedAt);
+    const check = fakeCheck();
+    const view = await refreshMcpApp(f.server.id, f.appId, f.owner.id, { force: false }, { refresh: check.refresh });
+    assert.equal(check.calls, 1);
+    assert.equal(view.server.health.status, "reachable");
+    // The next automatic check is within the hour now.
+    await refreshMcpApp(f.server.id, f.appId, f.owner.id, { force: false }, { refresh: check.refresh });
+    assert.equal(check.calls, 1);
+  }
+});
+
+test("⭐ many automatic checks at once send one request, and each gets its answer; a manual check always runs", async () => {
+  resetMcpAppCheckClaimsForTests();
+  const f = await seedCheckedApp(null);
+  const check = fakeCheck();
+  check.hold();
+  const fast = { refresh: check.refresh, pollMs: 10 };
+  const first = refreshMcpApp(f.server.id, f.appId, f.owner.id, { force: false }, fast);
+  await vi.waitFor(() => assert.equal(check.calls, 1));
+  // While the first runs, the others wait for its answer instead of sending their own.
+  const others = Promise.all([1, 2, 3].map(() => refreshMcpApp(f.server.id, f.appId, f.owner.id, { force: false }, fast)));
+  await new Promise((resolve) => { setTimeout(resolve, 50); });
+  const callsWhileRunning = check.calls;
+  check.release();
+  assert.equal((await first).server.health.status, "reachable");
+  assert.deepEqual((await others).map((view) => view.server.health.status), ["reachable", "reachable", "reachable"]);
+  assert.equal(callsWhileRunning, 1);
+  assert.equal(check.calls, 1);
+  // Manual: within the hour, and with another check holding the claim.
+  await refreshMcpApp(f.server.id, f.appId, f.owner.id, {}, { refresh: check.refresh });
+  assert.equal(check.calls, 2);
+  await withMcpAppCheckClaim(f.appId, { force: false }, async () => {
+    await refreshMcpApp(f.server.id, f.appId, f.owner.id, { force: true }, { refresh: check.refresh });
+  });
+  assert.equal(check.calls, 3);
+});
+
+test("⭐ a manual check holds the claim: an automatic check meanwhile waits for its answer, without its own request", async () => {
+  resetMcpAppCheckClaimsForTests();
+  const f = await seedCheckedApp(null);
+  const check = fakeCheck();
+  check.hold();
+  const manual = refreshMcpApp(f.server.id, f.appId, f.owner.id, { force: true }, { refresh: check.refresh });
+  await vi.waitFor(() => assert.equal(check.calls, 1));
+  const auto = refreshMcpApp(f.server.id, f.appId, f.owner.id, { force: false }, { refresh: check.refresh, pollMs: 10 });
+  await new Promise((resolve) => { setTimeout(resolve, 50); });
+  const callsWhileRunning = check.calls;
+  check.release();
+  await manual;
+  assert.equal((await auto).server.health.status, "reachable");
+  assert.equal(callsWhileRunning, 1);
+});
+
+test("a manual check for an App of another Raft server takes no claim", async () => {
+  resetMcpAppCheckClaimsForTests();
+  const f = await seedCheckedApp(null);
+  const other = await seed();
+  const check = fakeCheck();
+  await assert.rejects(refreshMcpApp(other.server.id, f.appId, other.owner.id, { force: true }, { refresh: check.refresh }), { code: "managed_mcp_server_not_found" });
+  assert.equal(check.calls, 0);
+  const claims = { claim: vi.fn(async () => true), take: vi.fn(async () => undefined), release: vi.fn(async () => undefined) };
+  await assert.rejects(refreshMcpApp(other.server.id, f.appId, other.owner.id, { force: true }, { refresh: check.refresh, claims }), { code: "managed_mcp_server_not_found" });
+  assert.equal(claims.take.mock.calls.length, 0);
+});
+
+test("an automatic check waits a bounded time when the running check never answers", async () => {
+  resetMcpAppCheckClaimsForTests();
+  const f = await seedCheckedApp(null);
+  const check = fakeCheck();
+  const started = Date.now();
+  await withMcpAppCheckClaim(f.appId, { force: false }, async () => {
+    const view = await refreshMcpApp(f.server.id, f.appId, f.owner.id, { force: false }, { refresh: check.refresh, waitMs: 100, pollMs: 10 });
+    assert.equal(view.server.health.status, "unknown", "the last result");
+  });
+  assert.equal(check.calls, 0);
+  assert.ok(Date.now() - started < 5_000);
+});
+
+test("⭐ a failed automatic check is the App's status, not an error; a failed manual check still fails", async () => {
+  resetMcpAppCheckClaimsForTests();
+  const f = await seedCheckedApp(null);
+  const failing = fakeCheck({ error: "connect ECONNREFUSED" });
+  const view = await refreshMcpApp(f.server.id, f.appId, f.owner.id, { force: false }, { refresh: failing.refresh });
+  assert.equal(view.server.health.status, "unreachable");
+  assert.equal(view.server.health.error, "connect ECONNREFUSED");
+  await assert.rejects(refreshMcpApp(f.server.id, f.appId, f.owner.id, { force: true }, { refresh: failing.refresh }), /ECONNREFUSED/);
+  // The claim was given back after each failure.
+  assert.deepEqual(await withMcpAppCheckClaim(f.appId, { force: false }, async () => undefined), { ran: true });
+});
 
 test("⭐ a recommended App takes its endpoint and sign-in from Raft, and the request cannot override them", async () => {
   const f = await seed();
@@ -199,6 +326,16 @@ test("the App list says which MCP Apps are maintained by Raft and who publishes 
     "Old Notion": { kind: "template", templateKey: "notion", maintainedByRaft: true, publisherName: "Notion" },
   });
   await getDb().update(mcpAppTemplates).set({ publisherName: null }).where(eq(mcpAppTemplates.key, "linear"));
+  const hosts = Object.fromEntries((await listMcpApps(f.server.id, f.owner.id)).map((app) => [app.name, app.endpointHost]));
+  assert.deepEqual(hosts, { Gone: "gone.example.test", Keyed: new URL(ENDPOINT).hostname, Linear: "mcp.linear.app", "Old Notion": "mcp.notion.com" });
+  // Only the host: never the path, query or credentials; nothing for an address the App view would not show.
+  await getDb().insert(managedMcpServers).values([
+    { serverId: f.server.id, name: "Creds", provider: "custom", sourceKind: "url", endpointUrl: "https://user:secret@creds.example.test:8443/mcp?token=abc", authMode: "none", createdByUserId: f.owner.id },
+    { serverId: f.server.id, name: "Legacy", provider: "custom", sourceKind: "url", endpointUrl: "not a url", authMode: "none", createdByUserId: f.owner.id },
+  ]);
+  const listedHosts = Object.fromEntries((await listMcpApps(f.server.id, f.member.id)).map((app) => [app.name, app.endpointHost]));
+  assert.equal(listedHosts.Creds, "creds.example.test");
+  assert.equal(listedHosts.Legacy, null);
   const linear = (await listMcpApps(f.server.id, f.owner.id)).find((app) => app.name === "Linear");
   assert.equal(linear?.source.publisherName, null);
   const [row] = await getDb().select({ id: managedMcpServers.id }).from(managedMcpServers).where(eq(managedMcpServers.name, "Old Notion"));
@@ -281,6 +418,17 @@ test("⭐ recommended Apps are server data: validated, and the legacy recommenda
   assert.throws(() => parseMcpAppTemplates({ templates: [valid, valid] }), "unique keys");
   assert.throws(() => parseMcpAppTemplates({ templates: [{ ...valid, category: "Gadgets" }] }), "known categories");
   assert.throws(() => parseMcpAppTemplates({ templates: [{ ...valid, surprise: true }] }), "no unknown fields");
+  const setupOf = (scopes: string[]) => parseMcpAppTemplates({ templates: [{ ...valid, oauthClientSetup: { consoleUrl: "https://x.example.test/apps", scopes } }] })[0]!.oauthClientSetup;
+  const full = [...Array.from({ length: 7 }, (_, i) => String(i).repeat(500)), "z".repeat(493)];
+  assert.equal(full.join(" ").length, 4000);
+  assert.deepEqual(setupOf(full), { consoleUrl: "https://x.example.test/apps", scopes: full }, "scopes that fill the Connection's scope exactly are kept");
+  const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    assert.equal(setupOf([...full.slice(0, 7), "z".repeat(494)]), null, "one more character could not be submitted: no guidance, template kept");
+    assert.equal(setupOf([...full.slice(0, 7), `${"z".repeat(492)}🌱`]), null, "the Connection counts 🌱 as two units: 4001 could not be submitted");
+  } finally {
+    logged.mockRestore();
+  }
   const f = await seed();
   const legacy = await listManagedMcpServerCatalog(f.server.id);
   // The legacy provider union supports only Notion and Linear, even as App templates expand.
@@ -288,6 +436,75 @@ test("⭐ recommended Apps are server data: validated, and the legacy recommenda
     ["notion", "https://mcp.notion.com/mcp"],
     ["linear", "https://mcp.linear.app/mcp"],
   ]);
+});
+
+test("invalid setup guidance is logged once per value, remembering at most 256 values", () => {
+  __resetMcpAppTemplatesForTests();
+  const valid = { key: "x", name: "X", description: "d", homepageUrl: "https://x.example.test", logoUrl: null, category: "Other", endpointUrl: "https://x.example.test/mcp", authKind: "oauth" };
+  const read = (i: number) => parseMcpAppTemplates({ templates: [{ ...valid, oauthClientSetup: { consoleUrl: `http://invalid-${i}.example.test/` } }] });
+  const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+  const warnings = () => logged.mock.calls.filter(([message]) => String(message).includes("oauthClientSetup")).length;
+  try {
+    for (let i = 0; i < 256; i++) read(i);
+    read(0);
+    assert.equal(warnings(), 256, "a value already seen is not logged again");
+    read(256);
+    read(0);
+    assert.equal(warnings(), 258, "the 257th value starts the memory over, so the first is logged again");
+  } finally {
+    logged.mockRestore();
+    __resetMcpAppTemplatesForTests();
+  }
+});
+
+test("a template's client setup guidance reaches its Apps' view; an invalid one reads as none and hides nothing", async () => {
+  const f = await seed();
+  const create = (templateKey: string) => createMcpApp({
+    serverId: f.server.id, userId: f.owner.id, source: { kind: "template", templateKey }, profile: { name: `${templateKey} ${randomUUID().slice(0, 4)}` },
+  });
+  const linear = await create("linear");
+  const docs = await create("docs");
+  const url = await createMcpApp({
+    serverId: f.server.id, userId: f.owner.id, source: { kind: "url", endpointUrl: ENDPOINT }, profile: { name: "By URL" },
+  }, { probe: probeAs({ outcome: "oauth", oauth: { issuer: "https://accounts.example.test", registration: "manual_required", scopes: [] } }) });
+  assert.equal(url.server.authKind, "oauth");
+  assert.equal((await getMcpAppView(f.server.id, linear.id, f.owner.id)).server.oauthClientSetup, null, "no guidance until an admin sets it");
+
+  const setup = { consoleUrl: "https://linear.example.test/settings/api/applications/new", docsUrl: "https://linear.example.test/developers/oauth", scopes: ["default"], tokenEndpointAuthMethod: "client_secret_post" as const, note: "Choose the MCP app type." };
+  await getDb().update(mcpAppTemplates).set({ oauthClientSetup: setup }).where(sql`${mcpAppTemplates.key} IN ('linear', 'docs')`);
+  assert.deepEqual((await getMcpAppView(f.server.id, linear.id, f.owner.id)).server.oauthClientSetup, setup);
+  assert.equal((await getMcpAppView(f.server.id, docs.id, f.owner.id)).server.oauthClientSetup, null, "Google keeps its own steps in code");
+  assert.equal((await getMcpAppView(f.server.id, url.id, f.owner.id)).server.oauthClientSetup, null, "an App added by URL has no template");
+
+  const invalid = { consoleUrl: "http://fixture-private.example.test/console", note: "fixture-private-note" };
+  await getDb().update(mcpAppTemplates).set({ oauthClientSetup: invalid as never }).where(eq(mcpAppTemplates.key, "linear"));
+  const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    assert.ok((await listMcpAppTemplates()).some((template) => template.key === "linear" && template.oauthClientSetup === null), "the template stays offered");
+    const view = await getMcpAppView(f.server.id, linear.id, f.owner.id);
+    assert.deepEqual([view.server.oauthClientSetup, view.server.oauthClientMode], [null, "either"], "its sign-in settings still read");
+    const messages = logged.mock.calls.flat().map((part) => typeof part === "string" ? part : JSON.stringify(part)).join(" ");
+    assert.match(messages, /oauthClientSetup/u);
+    assert.equal(messages.includes("fixture-private"), false, "the logged reason names fields, never values");
+    assert.equal(logged.mock.calls.filter(([message]) => String(message).includes("oauthClientSetup")).length, 1, "the same invalid value is logged once across reads");
+  } finally {
+    logged.mockRestore();
+  }
+});
+
+test("before the setup column is migrated the catalog and its stored OAuth client mode still read; other read failures stay unavailable", async () => {
+  await getDb().update(mcpAppTemplates).set({ oauthClientMode: "automatic" }).where(eq(mcpAppTemplates.key, "linear"));
+  await getDb().execute(sql`ALTER TABLE mcp_app_templates DROP COLUMN oauth_client_setup`);
+  assert.ok((await listMcpAppTemplates()).some((template) => template.key === "linear" && template.oauthClientSetup === null), "the template stays listed");
+  assert.deepEqual(await findMcpAppTemplateRow("linear"), { key: "linear", logoUrl: (await findMcpAppTemplate("linear"))!.logoUrl, oauthClientMode: "automatic", oauthClientSetup: null });
+
+  await getDb().execute(sql`ALTER TABLE mcp_app_templates DROP COLUMN publisher_name`);
+  const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    assert.equal(await findMcpAppTemplateRow("linear"), "unavailable", "any other missing column is still an unreadable catalog");
+  } finally {
+    logged.mockRestore();
+  }
 });
 
 test("the catalog hides unusable endpoints without losing existing App metadata or query compatibility", async () => {
@@ -501,6 +718,7 @@ test("fresh migrated catalog matches the bundled fallback, including the Supabas
     authKind: mcpAppTemplates.authKind,
     oauthClientMode: mcpAppTemplates.oauthClientMode,
     publisherName: mcpAppTemplates.publisherName,
+    oauthClientSetup: mcpAppTemplates.oauthClientSetup,
   }).from(mcpAppTemplates);
   assert.deepEqual(migrated.sort((a, b) => a.key.localeCompare(b.key)), bundled);
   // The marketing URL redirects to documentation; redirect-refusing MCP clients need this resource URL.

@@ -1,18 +1,15 @@
 import { and, asc, desc, eq, gt, gte, inArray, lt, lte, or, sql } from "drizzle-orm";
 import {
-  AGENT_USAGE_FEATURE_FLAG_KEY,
   isAgentActivity,
   normalizeActivityDetailKind,
   readDaemonTurnSummary,
   type AgentActivity,
   type ActivityTurnSummary,
   type AgentActivityDetailKind,
-  type ServerId,
   type TrajectoryEntry,
 } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import { agentActivityEvents, agentActivitySummaryV2, agents, messages } from "../db/schema";
-import { appEnabled } from "../platform/flags";
 import { applyTurnUsage, type TurnTokensState } from "./agentUsageService";
 import { pageTurnSummaries } from "./activityTurnMerge";
 
@@ -173,10 +170,10 @@ export async function getLatestAgentActivityHint(
  * Upsert per-turn summaries (task #17). `turnKey` names the turn for its
  * producer, so a rebuilt turn (late external events) replaces its row.
  *
- * Where agent_usage_v0 is on for the agent's server, the turns' `tokens` are
- * also added into the usage tables in the same transaction: the rows are
- * locked and read first, so only the change against what each row held is
- * added and a replayed or rebuilt turn never counts twice (agentUsageService).
+ * The turns' `tokens` are also added into the usage tables in the same
+ * transaction: the rows are locked and read first, so only the change against
+ * what each row held is added and a replayed or rebuilt turn never counts
+ * twice (agentUsageService).
  */
 export async function upsertAgentTurnSummaries(
   agentId: string,
@@ -225,18 +222,13 @@ export async function upsertAgentTurnSummaries(
   });
 }
 
-/** The agent's server and runtime when usage is on for that server; null otherwise. */
+/** The agent's server and runtime; null when the agent is gone. */
 async function usageAgentFor(agentId: string): Promise<{ id: string; serverId: string; runtime: string | null } | null> {
   const [agent] = await getDb().select({ serverId: agents.serverId, runtime: agents.runtime })
     .from(agents)
     .where(eq(agents.id, agentId))
     .limit(1);
   if (!agent) return null;
-  try {
-    if (!await appEnabled(agent.serverId as ServerId, AGENT_USAGE_FEATURE_FLAG_KEY)) return null;
-  } catch {
-    return null;
-  }
   return { id: agentId, serverId: agent.serverId, runtime: agent.runtime };
 }
 

@@ -3,7 +3,7 @@ import { jointConversationFamilySql } from "./jointHumanMembershipAccess";
 import { getDb } from "../db";
 import { agentActivityEvents, channels } from "../db/schema";
 import type { AgentOrchestrator } from "./agentOrchestrator";
-import { deliverSystemNoticeToAgent } from "./messageService";
+import { deliverJointDepartureNotice } from "./removedAgentNotice";
 import { revokeSocketAccess } from "../socket/accessRevocation";
 import type { JointDepartureEffects } from "./jointMembershipDeparture";
 
@@ -63,12 +63,13 @@ export function jointMembershipDepartureEffects(
           .limit(1);
         if (entry?.kind === "slock_action" && own) {
           // Intrinsic personal notice, no shared chat message and no removed-J
-          // write. The durable Activity Log entry remains if the machine is offline.
-          await deliverSystemNoticeToAgent(orchestrator, removal.agentId, {
+          // write. Kept for the agent's next start when it isn't running
+          // (removedAgentNotice.ts); the Activity Log entry remains either way.
+          await deliverJointDepartureNotice(orchestrator, {
             serverId: batch.departure.serverId,
-            channel_id: own.id,
-            channel_name: own.name,
-            channel_type: own.type === "private" ? "private" : "channel",
+            agentId: removal.agentId,
+            departureId: batch.departure.id,
+            channel: own,
             content: entry.text,
           });
         }

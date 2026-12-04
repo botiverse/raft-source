@@ -7,9 +7,8 @@ import { isSecondFactorStepUpCancelled, withSecondFactorStepUp } from "../../com
 
 /**
  * The App's bot on this Server, added or removed from the installed-app
- * detail (f2/f3) on every Server, the App's own included. The banner's Add
- * and the section's Add are this one action; both read the bot from the
- * App lists, which `onBotChanged` updates, so they change together.
+ * detail's Bot row (App detail v6) on every Server, the App's own included.
+ * The row reads the bot from the App lists, which `onBotChanged` updates.
  */
 export function useInstalledAppBot({
   setError,

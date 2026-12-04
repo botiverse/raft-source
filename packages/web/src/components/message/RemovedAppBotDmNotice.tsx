@@ -15,7 +15,7 @@
 
 import { useCallback } from "react";
 import { useIntl } from "react-intl";
-import { Banner, BannerDescription, TextLink } from "@botiverse/raft-ui";
+import { Banner, BannerDescription, TextLink, helperText } from "@botiverse/raft-ui";
 import { TriangleAlert } from "lucide-react";
 import { useAppNavigate } from "../../hooks/useAppNavigate";
 import { useServerPermissions } from "../../hooks/useServerPermissions";
@@ -32,7 +32,7 @@ export default function RemovedAppBotDmNotice({ handle }: { handle: string }) {
     <Banner status="warning" data-testid="removed-app-bot-dm-notice">
       <TriangleAlert aria-hidden="true" />
       <BannerDescription>
-        {formatMessage(
+        {helperText(formatMessage(
           { id: "message.chatPanel.appBotRemoved" },
           {
             handle,
@@ -42,7 +42,7 @@ export default function RemovedAppBotDmNotice({ handle }: { handle: string }) {
               </TextLink>
             ) : settingsApps,
           },
-        )}
+        ), { why: "recovery", about: "app" })}
       </BannerDescription>
     </Banner>
   );

@@ -10,10 +10,11 @@ import { useAuthStore } from "../src/store/authStore";
 import { resetServerFeatureFlagsForTests } from "../src/store/serverFeatureFlags";
 import { useServerStore } from "../src/store/serverStore";
 import type { Server } from "../src/store/serverStore";
-import { openYours, yoursCard } from "./helpers/appsYours";
+import { openOwnAppTab, openYours, yoursCard } from "./helpers/appsYours";
 import { TestIntlProvider } from "./helpers/intl";
 import { serveMarketplaceListingsFromAppRecords } from "./helpers/marketplaceListings";
 import { chooseRegisterAppMenuItem } from "./helpers/registerAppMenu";
+import { openAppUpdateReview } from "./helpers/appUpdateReview";
 
 // The Apps page's Yours scope (PR 3 of the Apps redesign): the two scopes and
 // the old tab names, Yours' cards in their order, its origin filter, a
@@ -127,6 +128,7 @@ const installState = (approvalRequired: boolean) => ({
   requested_groups: approvalRequired ? ["agent", "server"] : ["server"],
   requested_events: [],
   requested_scopes: ["openid", "profile"],
+  approved_scopes: ["openid", "profile"],
   new_scopes: [],
   approved_groups: ["server"],
   subscribed_events: [],
@@ -188,6 +190,38 @@ function serveApps({ manager = true, draftMaker = "user-1", serviceConnection }:
     return { data: {} };
   }) as typeof api.delete;
   return { gets, deletes };
+}
+
+// A member's view of the Team wiki MCP App while MCP App accounts are on: no account of theirs yet.
+function memberWikiView() {
+  return {
+    id: "wiki",
+    rootAppId: null,
+    kind: "mcp",
+    sections: ["profile", "mcp_server", "connections", "agents", "distribution", "danger"],
+    profile: { name: "Team wiki", description: "Team wiki description.", homepageUrl: null, logoUrl: null, category: null, whenToUse: null },
+    source: { kind: "url", templateKey: null, maintainedByRaft: false },
+    server: {
+      endpointUrl: "https://wiki.example.test/mcp",
+      transport: "streamable_http",
+      authKind: "oauth",
+      requiredHeaderNames: [],
+      serverInfo: null,
+      authProbe: null,
+      health: { status: "reachable", checkedAt: null, error: null, latencyMs: null },
+      toolCount: 3,
+      tools: [],
+      enabled: true,
+    },
+    connections: [],
+    membersCanConnect: true,
+    personalAccounts: true,
+    myAgents: [],
+    defaultConnectionId: null,
+    agentsSummary: { total: 0, usingDefault: 0, pinned: 0, off: 0, actionNeeded: 0 },
+    distribution: { kind: "server_local", publishStatus: "private" },
+    viewer: { canManage: false },
+  };
 }
 
 // The address the page is at: every search it has had since the render, and a way to change it.
@@ -288,20 +322,22 @@ test("Yours lists every App once as a card, those that need someone first, then 
   assert.equal(within(yours).getAllByTestId("app-card-action").length, 1);
   const source = (id: string) => within(within(yours).getByTestId(`connected-app-item-${id}`)).getByTestId("app-card-source").textContent;
   assert.equal(source("tracker"), "By Acme");
-  assert.equal(source("ledger"), "Shared with you · By Acme");
-  assert.equal(source("deploys"), "Internal");
+  assert.equal(source("ledger"), "Shared · By Acme");
+  assert.equal(source("deploys"), "Built in-house");
   assert.equal(source("notion"), "Listed by Raft");
-  assert.equal(source("wiki"), "Internal");
-  assert.equal(source("draft"), "Internal");
-  // No App type, no address, no Edit or Uninstall on a card.
+  assert.equal(source("wiki"), "Custom MCP");
+  assert.equal(source("draft"), "Built in-house");
+  // No App type, no address, no Edit or Uninstall on a card. MCP is named
+  // only on an App someone added by its address, in its source line (R12).
   const collection = within(yours).getByTestId("connected-apps-yours-collection");
-  assert.ok(!/MCP|Raft App|https?:|example\.test/u.test(collection.textContent ?? ""), collection.textContent ?? "");
+  const text = (collection.textContent ?? "").replace("Custom MCP", "");
+  assert.ok(!/MCP|Raft App|https?:|example\.test/u.test(text), collection.textContent ?? "");
   assert.ok(within(collection).queryByRole("link") === null);
   assert.ok(within(collection).queryByTestId("apps-mcp-tag") === null);
-  for (const name of ["Edit", "Uninstall"]) assert.ok(within(collection).queryByRole("button", { name }) === null, name);
+  for (const name of ["Edit", /^Remove /u]) assert.ok(within(collection).queryByRole("button", { name }) === null, String(name));
 });
 
-test("an App built here names its maker from the Server's people; one whose maker left says Internal alone", async () => {
+test("an App built here names its maker from the Server's people; one whose maker left says Built in-house alone", async () => {
   setViewer("owner");
   // The people the page already has: no request is made for them here.
   useServerStore.setState({ members: [
@@ -312,11 +348,11 @@ test("an App built here names its maker from the Server's people; one whose make
   const yours = await loadedYours();
   await within(yours).findByText("Notion");
   const source = (id: string) => within(within(yours).getByTestId(`connected-app-item-${id}`)).getByTestId("app-card-source").textContent;
-  assert.equal(source("deploys"), "Internal · made by Olivia Owner");
+  assert.equal(source("deploys"), "Built in-house · by Olivia Owner");
   // Its maker is no longer among the Server's people.
-  assert.equal(source("draft"), "Internal");
-  // A connected service has no maker.
-  assert.equal(source("wiki"), "Internal");
+  assert.equal(source("draft"), "Built in-house");
+  // A service added by its MCP URL says Custom MCP, and names no maker.
+  assert.equal(source("wiki"), "Custom MCP");
   // Another Server's App names its publisher, never one of this Server's people.
   assert.equal(source("tracker"), "By Acme");
   assert.ok(!gets.some((url) => url.includes("/members")), gets.join(" "));
@@ -332,28 +368,30 @@ test("an App built here names its maker from the Server's people; one whose make
   renderApps();
   const membersYours = await loadedYours();
   await within(membersYours).findByText("Notion");
-  assert.equal(within(within(membersYours).getByTestId("connected-app-item-deploys")).getByTestId("app-card-source").textContent, "Internal · made by olivia");
-  assert.equal(within(within(membersYours).getByTestId("connected-app-item-draft")).getByTestId("app-card-source").textContent, "Internal");
+  assert.equal(within(within(membersYours).getByTestId("connected-app-item-deploys")).getByTestId("app-card-source").textContent, "Built in-house · by olivia");
+  assert.equal(within(within(membersYours).getByTestId("connected-app-item-draft")).getByTestId("app-card-source").textContent, "Built in-house");
 });
 
-test("the origin filter shows its value and keeps the Apps from that origin; nothing left says which filter is on", async () => {
+test("the origin filter shows Source with its value and keeps the Apps from that origin; nothing left says which filter is on", async () => {
   setViewer("owner");
   serveApps();
   renderApps();
   const yours = await loadedYours();
   await within(yours).findByText("Notion");
   // One filter on Yours: its Source, no Category.
-  assert.equal(screen.getByTestId("apps-filter-origin").textContent, "All");
+  assert.equal(screen.getByTestId("apps-filter-origin").textContent, "Source: All");
   assert.ok(screen.queryByTestId("connected-apps-category-filter") === null);
   assert.ok(screen.queryByTestId("apps-filter-clear-all") === null);
 
-  await pickOrigin("All", "Internal");
-  assert.deepEqual(cardIds(yours), ["deploys", "wiki", "draft"]);
-  assert.equal(screen.getByTestId("apps-filter-origin").textContent, "Internal");
+  await pickOrigin("All", "Built in-house");
+  assert.deepEqual(cardIds(yours), ["deploys", "draft"]);
+  assert.equal(screen.getByTestId("apps-filter-origin").textContent, "Source: Built in-house");
   assert.ok(screen.getByTestId("apps-filter-origin").hasAttribute("data-has-value"));
-  await pickOrigin("Internal", "Shared with you");
+  await pickOrigin("Built in-house", "Shared");
   assert.deepEqual(cardIds(yours), ["ledger"]);
-  await pickOrigin("Shared with you", "From marketplace");
+  await pickOrigin("Shared", "Custom MCP");
+  assert.deepEqual(cardIds(yours), ["wiki"]);
+  await pickOrigin("Custom MCP", "Marketplace");
   assert.deepEqual(cardIds(yours), ["figma", "tracker", "notion"]);
   // The scope's count is the whole list, not the filtered one.
   assert.equal(screen.getByTestId("connected-apps-tab-yours-count").textContent, "7");
@@ -362,11 +400,11 @@ test("the origin filter shows its value and keeps the Apps from that origin; not
   fireEvent.change(screen.getByRole("searchbox", { name: "Search connected apps" }), { target: { value: "ledger" } });
   const noMatch = await screen.findByTestId("apps-no-match");
   assert.ok(within(noMatch).getByText("No apps match this view"));
-  assert.ok(noMatch.textContent?.includes("“ledger”") && noMatch.textContent.includes("From marketplace"), noMatch.textContent ?? "");
+  assert.ok(noMatch.textContent?.includes("“ledger”") && noMatch.textContent.includes("Marketplace"), noMatch.textContent ?? "");
   assert.ok(within(yours).queryByTestId("connected-apps-yours-collection") === null);
   fireEvent.click(within(noMatch).getByTestId("apps-no-match-clear-all"));
   await waitFor(() => assert.equal(cardIds(yours).length, 7));
-  assert.equal(screen.getByTestId("apps-filter-origin").textContent, "All");
+  assert.equal(screen.getByTestId("apps-filter-origin").textContent, "Source: All");
 
   // Discover has its own filter, its Category, and not this one.
   fireEvent.click(screen.getByTestId("connected-apps-tab-discover"));
@@ -382,7 +420,6 @@ test("a Server with no Apps says so under the new scope names; its button opens 
   renderApps();
   const empty = await screen.findByTestId("apps-yours-empty");
   assert.ok(within(empty).getByText("No apps yet"));
-  assert.ok(within(empty).getByText("Add one from Discover, or add your own with Add app."));
   fireEvent.click(within(empty).getByRole("button", { name: "Browse apps" }));
   assert.ok(await screen.findByTestId("connected-apps-marketplace-tab"));
 
@@ -416,11 +453,50 @@ test("a member reads Yours: no Add, no state button, and only what a member coul
   const cards = Array.from(yours.querySelectorAll("[data-app-card-open]")).map((card) => card.getAttribute("aria-label"));
   assert.deepEqual(cards, ["Tracker", "Figma", "Ledger", "Deploy bot"]);
   fireEvent.click(yoursCard(yours, "Deploy bot"));
-  await screen.findByText("Login with Raft access");
-  for (const absent of ["connected-app-installed-edit", "connected-app-installed-uninstall", "connected-app-editor", "installed-app-notifications"]) {
+  // Privacy: what the App says it keeps, not what it can see (an owner's or admin's card).
+  await screen.findByTestId("connected-app-privacy-keeps");
+  for (const absent of ["connected-app-installed-edit", "connected-app-installed-uninstall", "connected-app-editor", "installed-app-notifications", "connected-app-privacy-sees"]) {
     assert.ok(screen.queryByTestId(absent) === null, absent);
   }
   assert.deepEqual(gets.filter((url) => url.startsWith("/mcp/apps/") || url.includes("/app-notifications")), []);
+});
+
+test("with MCP App accounts on, a member's connected-service card opens its read-only details with their accounts", async () => {
+  setViewer("member");
+  const { gets } = serveApps({ manager: false });
+  const get = api.get;
+  api.get = (async (url: string, config?: unknown) => {
+    if (url === "/mcp/apps/wiki") {
+      gets.push(url);
+      return { data: memberWikiView() };
+    }
+    return get(url, config as never);
+  }) as typeof api.get;
+  api.post = (async (url: string) => {
+    if (url === "/feature-flags/evaluate") return { data: { evaluations: [{ key: "mcp_personal_accounts", enabled: true }] } };
+    return { data: {} };
+  }) as typeof api.post;
+  renderApps();
+  const yours = await loadedYours();
+  await within(yours).findByText("Team wiki");
+  // The services' cards are buttons now; the built App's editor still isn't, and no card has a state button.
+  await waitFor(() => assert.deepEqual(
+    Array.from(yours.querySelectorAll("[data-app-card-open]")).map((card) => card.getAttribute("aria-label")),
+    ["Tracker", "Figma", "Ledger", "Deploy bot", "Notion", "Team wiki"],
+  ));
+  assert.ok(within(yours).queryByTestId("app-card-action") === null);
+  fireEvent.click(yoursCard(yours, "Team wiki"));
+  // The side panel as every App's (#wg-apps-ux:#21): Overview, their own accounts first (v6), no tab row.
+  const detail = await screen.findByRole("region", { name: "Team wiki" });
+  assert.ok(screen.queryByTestId("mcp-app-editor") === null);
+  assert.ok(await within(detail).findByTestId("mcp-member-accounts"));
+  assert.ok(within(detail).queryByTestId("mcp-app-tabs") === null);
+  assert.ok(within(detail).getByText("Your agents"));
+  // Nothing an admin manages: no Edit, who can use it, Sharing or Remove.
+  for (const absent of ["mcp-app-edit", "mcp-app-save", "agent-access-card", "mcp-app-tab-sharing", "connected-app-publish-request-card", "mcp-accounts", "mcp-members-can-connect", "mcp-app-delete-card"]) {
+    assert.ok(within(detail).queryByTestId(absent) === null, absent);
+  }
+  assert.ok(gets.includes("/mcp/apps/wiki"));
 });
 
 test("a connected service's connection state shows to App managers only, also when the read carries it for a member", async () => {
@@ -455,7 +531,8 @@ test("another Server's App: the card opens its detail, where its homepage, its b
   const yours = await loadedYours();
   fireEvent.click(yoursCard(yours, "Tracker"));
   const uninstall = await screen.findByTestId("connected-app-installed-uninstall");
-  const detail = uninstall.closest('[role="dialog"]') as HTMLElement;
+  const detail = screen.getByRole("region", { name: "Tracker" });
+  assert.ok(detail.contains(uninstall));
   // Open: the homepage the row linked to.
   assert.equal(within(detail).getByRole("link", { name: /tracker\.example\.test/u }).getAttribute("href"), "https://tracker.example.test");
   // Bot add: the pending bot's section, with its Add.
@@ -464,55 +541,55 @@ test("another Server's App: the card opens its detail, where its homepage, its b
   assert.ok(within(detail).queryByTestId("connected-app-installed-edit") === null);
   // Uninstall: asks first, then removes the installation and closes the detail.
   fireEvent.click(uninstall);
-  assert.ok(await screen.findByText("Uninstall Tracker?"));
+  assert.ok(await screen.findByRole("dialog", { name: "Remove Tracker from Launch Server?" }));
   assert.deepEqual(deletes, []);
   fireEvent.click(screen.getByTestId("connected-app-uninstall-confirm-button"));
   await waitFor(() => assert.deepEqual(deletes, ["/integrations/marketplace/tracker/install"]));
   await waitFor(() => assert.ok(screen.queryByTestId("connected-app-installed-uninstall") === null));
 });
 
-test("an update that waits: the card's Review opens today's review, where Approve update is", async () => {
+test("an update that waits: the card's Review opens the detail, whose update banner opens the review with Approve update", async () => {
   setViewer("owner");
   serveApps();
   renderApps();
   const yours = await loadedYours();
   fireEvent.click(within(yours).getByRole("button", { name: "Review Figma" }));
   const review = await screen.findByTestId("installed-app-notifications");
-  const banner = await within(review).findByTestId("app-notifications-approval-required");
-  assert.ok(within(banner).getByRole("button", { name: "Approve update" }));
+  assert.ok(await within(review).findByTestId("app-update-pending"));
+  const dialog = await openAppUpdateReview();
+  assert.ok(within(dialog).getByRole("button", { name: "Approve update" }));
+  fireEvent.click(within(dialog).getByRole("button", { name: "Not now" }));
   // The same detail as the card opens, so Uninstall is there too.
   assert.ok(screen.getByTestId("connected-app-installed-uninstall"));
 });
 
-test("an App built here: Edit is in its installed detail, or the card opens the editor when it isn't installed; share links are in the editor", async () => {
+test("an App built here: its installed detail has its editor on tabs, or the card opens the editor when it isn't installed; share links are in the editor", async () => {
   setViewer("owner");
   serveApps();
   renderApps();
   const yours = await loadedYours();
 
-  // Installed here: the card opens the installed detail (as its name did), which now offers Edit and no Uninstall.
+  // Installed here: the card opens the installed detail (as its name did), whose tabs after Overview are its editor (D22): no Edit, no Uninstall.
   fireEvent.click(yoursCard(yours, "Deploy bot"));
-  const edit = await screen.findByTestId("connected-app-installed-edit");
+  assert.ok(await screen.findByTestId("connected-app-own-tabs"));
+  assert.ok(screen.queryByTestId("connected-app-installed-edit") === null);
   assert.ok(screen.queryByTestId("connected-app-installed-uninstall") === null);
-  fireEvent.click(edit);
-  let editor = await screen.findByTestId("connected-app-editor");
-  assert.ok(within(editor).getByText("Edit Deploy bot"));
-  assert.ok(screen.queryByTestId("connected-app-installed-edit") === null, "the detail closed for the editor");
-  // Share links, the client secret and Delete are where they were: in the editor.
-  assert.ok(await within(editor).findByTestId("connected-app-private-share-card"));
-  assert.ok(within(editor).getByTestId("connected-app-regenerate-secret-button"));
-  assert.ok(within(editor).getByTestId("connected-app-delete-card"));
-  fireEvent.click(within(editor).getByRole("button", { name: "Close app form" }));
-  await waitFor(() => assert.ok(screen.queryByTestId("connected-app-editor") === null));
+  // Share links and Delete are on Sharing, the client secret on Login & permissions; no editor dialog opens.
+  const sharing = await openOwnAppTab("sharing");
+  assert.ok(await within(sharing).findByTestId("connected-app-private-share-card"));
+  assert.ok(within(sharing).getByTestId("connected-app-delete-card"));
+  const access = await openOwnAppTab("access");
+  assert.ok(within(access).getByTestId("connected-app-regenerate-secret-button"));
+  assert.ok(screen.queryByTestId("connected-app-editor") === null);
 
   // Not installed here: the card opens the editor itself, as its row's Edit did.
   fireEvent.click(yoursCard(yours, "Draft tool"));
-  editor = await screen.findByTestId("connected-app-editor");
+  const editor = await screen.findByTestId("connected-app-editor");
   assert.ok(within(editor).getByText("Edit Draft tool"));
   assert.ok(await within(editor).findByTestId("connected-app-private-share-card"));
 });
 
-test("a connected service: the card opens its editor for an App manager, as its row did", async () => {
+test("a connected service: the card opens its details in the side panel for an App manager", async () => {
   setViewer("owner");
   const { gets } = serveApps();
   renderApps();
@@ -521,6 +598,8 @@ test("a connected service: the card opens its editor for an App manager, as its 
   assert.equal(gets.some((url) => url.startsWith("/mcp/apps/")), false);
   fireEvent.click(yoursCard(yours, "Team wiki"));
   await waitFor(() => assert.ok(gets.includes("/mcp/apps/wiki")));
+  assert.ok(await screen.findByRole("region", { name: "Team wiki" }));
+  assert.ok(screen.queryByTestId("mcp-app-editor") === null);
 });
 
 test("Add keeps its menu and its two flows", async () => {
@@ -540,7 +619,7 @@ test("the links that open an installed App's detail still do, on Yours", async (
   // An App bot's profile names its App by the App's id.
   renderApps("/s/launch/apps?installed_app=ledger");
   assert.ok(await screen.findByTestId("connected-app-installed-uninstall"));
-  assert.ok(within(screen.getByTestId("connected-app-detail-body").closest('[role="dialog"]') as HTMLElement).getByText("Ledger"));
+  assert.ok(screen.getByRole("region", { name: "Ledger" }).contains(screen.getByTestId("connected-app-detail-body")));
   assert.ok(screen.getByTestId("connected-apps-yours-tab"));
 
   cleanup();
@@ -550,11 +629,12 @@ test("the links that open an installed App's detail still do, on Yours", async (
   renderApps("/s/launch/apps?tab=marketplace&app_bot=tracker-key");
   assert.ok(await screen.findByTestId("connected-app-bot-section"));
   assert.equal(shownScope(), "yours");
-  // The scope named in the link is not applied again when the address changes later: both left the address.
-  await waitFor(() => assert.ok(!currentSearch().includes("app_bot"), currentSearch()));
+  // The scope named in the link is not applied again when the address changes later: both left the address, in
+  // one replace that names the App the link opened (its own address, so a reload keeps it open).
+  await waitFor(() => assert.equal(currentSearch(), "?installed_app=tracker"));
   await addressGains("profile", "x");
   assert.equal(shownScope(), "yours");
-  assert.equal(currentSearch(), "?profile=x");
+  assert.equal(currentSearch(), "?installed_app=tracker&profile=x");
 });
 
 test("a link's ?tab= is used once and leaves the address: a later address change keeps the scope the person chose", async () => {
@@ -581,11 +661,11 @@ test("?tab= beside ?app_bot= leaves the address with it in one replace, and is n
   await waitFor(() => assert.ok(!currentSearch().includes("app_bot"), currentSearch()));
   await addressGains("profile", "x");
   assert.equal(shownScope(), "yours");
-  assert.deepEqual(address.searches, ["?tab=discover&app_bot=tracker-key&keep=1", "?keep=1", "?keep=1&profile=x"]);
+  assert.deepEqual(address.searches, ["?tab=discover&app_bot=tracker-key&keep=1", "?keep=1&installed_app=tracker", "?keep=1&installed_app=tracker&profile=x"]);
   // A link followed while the page is open is used the same way, once.
   await addressGains("tab", "discover");
   await waitFor(() => assert.equal(shownScope(), "discover"));
-  await waitFor(() => assert.equal(currentSearch(), "?keep=1&profile=x"));
+  await waitFor(() => assert.equal(currentSearch(), "?keep=1&installed_app=tracker&profile=x"));
   await openYours();
   await addressGains("member", "y");
   assert.equal(shownScope(), "yours");

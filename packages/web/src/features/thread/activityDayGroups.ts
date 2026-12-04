@@ -12,13 +12,15 @@ function inboxItemDate(item: InboxItem): Date {
   return new Date(inboxItemTime(item) || Number.NaN);
 }
 
-export interface ActivityDayGroup {
+export interface DayGroup<T> {
   /** "YYYY-MM-DD" in the person's time zone, the group's key: stable when its heading turns from Today to Yesterday, so its rows stay mounted. Empty for rows with no readable time. */
   day: string;
   /** The heading. Empty for rows with no readable time, which have none. */
   label: string;
-  rows: InboxItem[];
+  rows: T[];
 }
+
+export type ActivityDayGroup = DayGroup<InboxItem>;
 
 export interface DayGroupOptions {
   /** Today in `timeZone`, "YYYY-MM-DD" (useCurrentDay). */
@@ -62,11 +64,19 @@ export function sortInboxRowsByTime(items: readonly InboxItem[], sortDirection: 
  * day still to come.
  */
 export function groupInboxRowsByDay(items: readonly InboxItem[], options: DayGroupOptions): ActivityDayGroup[] {
-  const { today, timeZone, sortDirection = "desc" } = options;
-  // In time order, so the days come out in order too.
-  const groups = new Map<string, ActivityDayGroup>();
-  for (const item of sortInboxRowsByTime(items, sortDirection)) {
-    const at = inboxItemDate(item);
+  return groupRowsByDay(sortInboxRowsByTime(items, options.sortDirection ?? "desc"), inboxItemTime, options);
+}
+
+/**
+ * Rows already in the order they show, by day: a group per day that has rows,
+ * in that order; rows with no readable time in a group with no heading. (Also
+ * Activity's "To answer" list, whose rows are cards, not inbox rows.)
+ */
+export function groupRowsByDay<T>(rows: readonly T[], timeOf: (row: T) => string, options: DayGroupOptions): DayGroup<T>[] {
+  const { today, timeZone } = options;
+  const groups = new Map<string, DayGroup<T>>();
+  for (const row of rows) {
+    const at = new Date(timeOf(row) || Number.NaN);
     const valid = !Number.isNaN(at.getTime());
     const rawDay = valid ? calendarDayKey(at, { timeZone }) : "";
     const day = rawDay > today ? today : rawDay;
@@ -79,7 +89,7 @@ export function groupInboxRowsByDay(items: readonly InboxItem[], options: DayGro
       };
       groups.set(day, group);
     }
-    group.rows.push(item);
+    group.rows.push(row);
   }
   return [...groups.values()];
 }

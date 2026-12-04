@@ -230,3 +230,86 @@ test("merge with rows that may be behind: the Server's number plus what the Comp
   // An answer from a Server that does not add (no `withBehind`): a missing row is still "no number".
   assert.deepEqual(mergeAgentInboxNoticeRows([{ channelId: BOB, row: localBob, heldSeqs: [50] }], answer([])), [{ ...localBob, unread: 0, unreadUnknown: true }]);
 });
+
+// The real case (#16352 discussion): an agent woke with 50 unread
+// conversations; agent threads were newer than a person's 70-minute-old DM,
+// which the notice folded into "Older unread". A person waiting comes first.
+test("a backlog lists the people waiting first, the longest wait first, then everything else newest first", () => {
+  const NOW = Date.parse("2026-11-23T12:00:00.000Z");
+  const minutesAgo = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
+  const channelId = (index: number) => `22222222-aaaa-4bbb-8ccc-${String(index).padStart(12, "0")}`;
+  // 48 agent threads, newer than both people.
+  const agentThreads = Array.from({ length: 48 }, (_, index) => ({
+    channelId: channelId(index + 10),
+    row: row({ target: `#raft-airwing-1:${String(index + 1).padStart(8, "a")}`, unread: 4, latestSender: { name: "builder", type: "agent" }, latestAt: minutesAgo(index) }),
+  }));
+  // A person's thread reply @mentioning the agent, 16 minutes ago, held by the Computer.
+  const mention = {
+    channelId: channelId(2),
+    row: row({ target: "#proj-x:3f4b1fd4", unread: 1, mentions: 1, latestSender: { name: "artea", type: "user" }, preview: "@Tenny is #16334 safe to ship?", waitingSince: minutesAgo(16), latestAt: minutesAgo(16) }),
+  };
+  const local = [...agentThreads, mention].map(({ channelId, row }) => ({ channelId, row, asked: true }));
+  const response: AgentApiInboxRowsResponse = {
+    rows: [...agentThreads, mention].map(({ channelId, row }) => ({ ...row, channelId })),
+    behind: 0,
+    // The DM is the oldest activity: not held, not named, still answered.
+    waitingRows: [{ ...row({ target: "dm:@amida", unread: 2, latestSender: { name: "amida", type: "user" }, preview: "can you look at the release note?", waitingSince: minutesAgo(70), latestAt: minutesAgo(70) }), channelId: channelId(1) }],
+    otherUnread: { conversations: 45, messages: 120, mentions: 0, dms: 0, waiting: 0 },
+  };
+  const rows = mergeAgentInboxNoticeRows(local, response);
+  assert.equal(rows.length, 50, "the DM is added, not dropped");
+  const { text } = notice({ rows, older: response.otherUnread, rowOptions: { ...ROW_OPTIONS, waitingNowMs: NOW } });
+  const lines = text.split("\n");
+  assert.deepEqual(lines.slice(0, 12), [
+    "[Raft inbox notice: new since your last notice, in 50 targets; people are waiting on you in 2 conversations",
+    "Waiting on you, longest first:",
+    "dm:@amida · waiting 1h 10m · 2 unread · latest @amida",
+    "  \"can you look at the release note?\" (preview)",
+    "  read: raft inbox read --target \"dm:@amida\"",
+    "#proj-x:3f4b1fd4 · waiting 16m · 1 unread · mentions you · latest @artea",
+    "  \"@Tenny is #16334 safe to ship?\" (preview)",
+    "  read: raft inbox read --target \"#proj-x:3f4b1fd4\"",
+    "Everything else, newest first:",
+    "#raft-airwing-1:aaaaaaa1 · 4 unread · latest @builder (agent)",
+    "  read: raft inbox read --target \"#raft-airwing-1:aaaaaaa1\"",
+    "#raft-airwing-1:aaaaaaa2 · 4 unread · latest @builder (agent)",
+  ]);
+  assert.deepEqual(lines.slice(-2), ["Older unread: 120 messages in 45 targets. List everything: raft inbox check", "]"]);
+  // The View Context parser reads it back: two people first, the labels are not rows.
+  const parsed = parseRaftDelivery(text)?.segments[0];
+  assert.equal(parsed?.kind, "inbox");
+  if (parsed?.kind !== "inbox") return;
+  assert.equal(parsed.targets.length, 50);
+  assert.deepEqual(parsed.targets.slice(0, 3).map((target) => [target.target, target.latestSender]), [["dm:@amida", "amida"], ["#proj-x:3f4b1fd4", "artea"], ["#raft-airwing-1:aaaaaaa1", "builder"]]);
+});
+
+test("waiting conversations past what the answer lists get their own line; a single row keeps its first line", () => {
+  const waitingRow = row({ target: "dm:@amida", latestSender: { name: "amida", type: "user" }, waitingSince: "2026-11-23T11:00:00.000Z" });
+  const many = notice({ rows: [waitingRow], older: { conversations: 7, messages: 9, mentions: 0, dms: 3, waiting: 3 }, previousOlderMessages: 9, rowOptions: { ...ROW_OPTIONS, waitingNowMs: Date.parse("2026-11-23T12:00:00.000Z") } }).text.split("\n");
+  assert.equal(many[0], "[Raft inbox notice: new since your last notice, in 1 target; people are waiting on you in 4 conversations");
+  assert.equal(many[1], "dm:@amida · waiting 1h · 1 unread · latest @amida", "no labels: every row is waiting");
+  assert.ok(many.includes("3 more conversations where people are waiting: raft inbox check"));
+  const parsed = parseRaftDelivery(many.join("\n"))?.segments[0];
+  assert.ok(parsed?.kind === "inbox" && parsed.targets.length === 1, "the waiting line is not a row");
+  const one = notice({ rows: [waitingRow] }).text.split("\n");
+  assert.equal(one[0], "[Raft inbox notice: new since your last notice, in 1 target", "no backlog: the first line as before");
+  assert.equal(one[1], "dm:@amida · waiting · 1 unread · latest @amida", "no clock: the wait has no length");
+});
+
+test("a Server row keeps the earlier of its own wait and the Computer's", () => {
+  const local = [{ channelId: BOB, row: { ...BOB_ROW, waitingSince: "2026-11-23T11:30:00.000Z" } }];
+  const earlier = mergeAgentInboxNoticeRows(local, answer([serverRow(BOB, { ...BOB_ROW, waitingSince: "2026-11-23T10:00:00.000Z" })]));
+  assert.equal(earlier[0]?.waitingSince, "2026-11-23T10:00:00.000Z");
+  const localOnly = mergeAgentInboxNoticeRows(local, answer([serverRow(BOB, BOB_ROW)]));
+  assert.equal(localOnly[0]?.waitingSince, "2026-11-23T11:30:00.000Z", "an older Server tells nothing: the Computer's stands");
+  const duplicate = mergeAgentInboxNoticeRows(local, { ...answer([serverRow(BOB, BOB_ROW)]), waitingRows: [serverRow(BOB, BOB_ROW), serverRow(OPS, row({ target: "dm:@ops", waitingSince: "2026-11-23T09:00:00.000Z" }))] });
+  assert.deepEqual(duplicate.map((entry) => entry.target), ["dm:@bob", "dm:@ops"], "a waiting row of a listed conversation is not added twice");
+});
+
+test("a Server row's task hold (`waiting`) reaches the notice row as the Server sent it", () => {
+  const waiting = { since: "2026-11-23T10:00:00.000Z", via: "assign" as const, assignedBy: { type: "user" as const, id: "u-1", name: "alice" }, reason: "review the retry change" };
+  const task = row({ target: "#proj-x:#7", conversationKind: "task", title: "Fix login", unread: 1 });
+  const merged = mergeAgentInboxNoticeRows([{ channelId: PROJ, row: task }], answer([serverRow(PROJ, { ...task, waiting })]));
+  assert.deepEqual(merged[0]?.waiting, waiting);
+  assert.equal(formatAgentInboxItemRow(merged[0]!, ROW_OPTIONS)[0], "task #proj-x:#7 \"Fix login\" · assigned to you by @alice · reason: \"review the retry change\" · 1 unread");
+});

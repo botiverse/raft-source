@@ -6,6 +6,7 @@
  *
  *   plugins: [buildGraphPlugin({ out: "build-graph.json" })]
  */
+import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
 import { type BuildGraph, type GraphChunk, VIRTUAL, cleanModuleId } from "./buildGraph";
@@ -64,12 +65,14 @@ export function graphFromBundle(bundle: Record<string, OutputFile>, context: Plu
     }
     const modules = Object.entries(file.modules ?? {}).map(([id, m]) => ({ id: graphId(id, root), rendered: m.renderedLength }));
     pending.push(...Object.keys(file.modules ?? {}));
+    const code = file.code ?? "";
     chunks.push({
       file: file.fileName,
       name: file.name ?? file.fileName,
       isEntry: file.isEntry === true,
       isDynamicEntry: file.isDynamicEntry === true,
-      bytes: Buffer.byteLength(file.code ?? ""),
+      bytes: Buffer.byteLength(code),
+      sha256: createHash("sha256").update(code).digest("hex"),
       imports: [...(file.imports ?? [])],
       dynamicImports: [...(file.dynamicImports ?? [])],
       ...(file.viteMetadata?.importedCss ? { css: [...file.viteMetadata.importedCss] } : {}),

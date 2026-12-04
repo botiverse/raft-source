@@ -37,6 +37,7 @@ import {
   formatPushBody,
   formatPushServerLabel,
   formatTaskSurface,
+  isMobileUnsupportedNotificationRoute,
   isNotificationCopyKey,
   legacyNotificationRoute,
   notificationPreviewCopy,
@@ -109,11 +110,16 @@ export function previewSubject(category: NotificationCategory, mentioned: boolea
   }
 }
 
-type ParentChannel = { id: string; type: "channel" | "private" | "joint" | "dm" | "thread" | "task"; name: string };
+/**
+ * `loungeAgentName`: set when the channel is an Agent Lounge (its agent's
+ * current display name). A lounge is labelled "{name}'s Lounge", never by its
+ * channel name, a reserved `_lounge-<agent>-<id>` slug.
+ */
+type ParentChannel = { id: string; type: "channel" | "private" | "joint" | "dm" | "thread" | "task"; name: string; loungeAgentName?: string | null };
 
 /** Where a message event happened. */
 export type NotificationConversation =
-  | { surface: "channel" | "dm"; channelId: string; channelName: string | null }
+  | { surface: "channel" | "dm"; channelId: string; channelName: string | null; loungeAgentName?: string | null }
   | {
     surface: "thread";
     threadChannelId: string;
@@ -248,9 +254,16 @@ function surfacePhrase(surface: NotificationSurface): Phrase {
   return { text: formatNotificationSurface(surface), ...(copy ? { copy } : {}) };
 }
 
-function surfaceLabel(channel: { type: string; name: string } | null): Phrase | null {
+/** The agent name a lounge is labelled by; null for any other channel (and a DM). */
+function loungeNameOf(channel: { type?: string; loungeAgentName?: string | null } | null): string | null {
+  if (!channel || channel.type === "dm") return null;
+  return channel.loungeAgentName?.trim() || null;
+}
+
+function surfaceLabel(channel: ParentChannel | null): Phrase | null {
   if (!channel) return null;
-  return surfacePhrase(channel.type === "dm" ? { kind: "dm" } : { kind: "channel", channelName: channel.name });
+  const lounge = loungeNameOf(channel);
+  return surfacePhrase(channel.type === "dm" ? { kind: "dm" } : lounge ? { kind: "lounge", agentName: lounge } : { kind: "channel", channelName: channel.name });
 }
 
 /** A key stored with a notice payload, kept only while its template still renders the stored English. */
@@ -299,9 +312,13 @@ function messageLocation(serverId: string, messageId: string, conversation: Noti
     case "channel":
     case "dm": {
       const isDm = conversation.surface === "dm";
-      const channelName = isDm ? null : conversation.channelName;
+      const lounge = isDm ? null : loungeNameOf(conversation);
       // "Message" (a channel without a name) has no key: the web catalogs already render that English as a verb.
-      const surface: Phrase = isDm ? phrase("push.title.dm") : { text: channelName ? `#${channelName}` : "Message" };
+      const surface: Phrase = isDm
+        ? phrase("push.title.dm")
+        : lounge ? phrase("push.title.lounge", lounge) : { text: conversation.channelName ? `#${conversation.channelName}` : "Message" };
+      // A lounge's legacy `channelName` is its label, not its slug.
+      const channelName = isDm ? null : lounge ? surface.text : conversation.channelName;
       return {
         route: { type: isDm ? "dm" : "channel", serverId, channelId: conversation.channelId, messageId },
         conversationId: conversation.channelId,
@@ -327,10 +344,12 @@ function messageLocation(serverId: string, messageId: string, conversation: Noti
     case "thread": {
       const parent = conversation.parent;
       const parentKind = parentKindOf(parent);
+      const lounge = loungeNameOf(parent);
       const surface = surfacePhrase({
         kind: "thread",
         parentKind: parentKind === "dm" ? "dm" : "channel",
         parentChannelName: parentKind === "dm" ? null : parent?.name ?? null,
+        parentLoungeAgentName: lounge,
       });
       const route: NotificationRoute = parent && conversation.parentMessageId
         ? {
@@ -351,7 +370,7 @@ function messageLocation(serverId: string, messageId: string, conversation: Noti
         parentMessageId: conversation.parentMessageId,
         surface,
         context: null,
-        channelName: parentKind === "dm" ? null : parent?.name ?? null,
+        channelName: parentKind === "dm" ? null : lounge ? formatNotificationCopy("push.title.lounge", [lounge]) : parent?.name ?? null,
         parentChannelKind: parentKind,
         surfaceKind: "thread",
         mobile: {
@@ -372,11 +391,16 @@ function messageLocation(serverId: string, messageId: string, conversation: Noti
     case "task": {
       const parent = conversation.parent;
       const parentKind = parentKindOf(parent);
-      const scope: Phrase | null = parentKind === "dm" ? phrase("push.title.dm") : parent?.name ? { text: `#${parent.name}` } : null;
+      const lounge = loungeNameOf(parent);
+      const scope: Phrase | null = parentKind === "dm"
+        ? phrase("push.title.dm")
+        : lounge ? phrase("push.title.lounge", lounge) : parent?.name ? { text: `#${parent.name}` } : null;
       // `#12 Fix login` under its parent label; without the task, today's label.
       const fallback = parentKind === "dm"
         ? phrase("push.title.task_in_dm")
-        : parent?.name ? phrase("push.title.task_in_channel", parent.name) : phrase("push.title.task");
+        : lounge
+          ? phrase("push.title.task_in_lounge", lounge)
+          : parent?.name ? phrase("push.title.task_in_channel", parent.name) : phrase("push.title.task");
       const taskSurface: Phrase | null = conversation.task ? { text: formatTaskSurface(conversation.task) } : null;
       const legacyChannelId = parent?.id ?? conversation.conversationChannelId;
       const route: NotificationRoute = parent && conversation.taskId
@@ -399,7 +423,7 @@ function messageLocation(serverId: string, messageId: string, conversation: Noti
         surface: taskSurface ?? fallback,
         context: taskSurface ? scope : null,
         ...(taskSurface ? { redactedSurface: { surface: scope ?? phrase("push.title.task"), context: null } } : {}),
-        channelName: parentKind === "dm" ? null : parent?.name ?? null,
+        channelName: parentKind === "dm" ? null : lounge ? formatNotificationCopy("push.title.lounge", [lounge]) : parent?.name ?? null,
         parentChannelKind: parentKind,
         surfaceKind: parentKind === "dm" ? "dm" : "channel",
         mobile: {
@@ -498,9 +522,15 @@ export function buildNotification(
       : contextLabel?.text;
     if (!value) return undefined;
     const text = boundedTitle(value);
-    // Only a DM context is words; `#general` and the server label are names.
-    if (contextLabel?.copy?.key !== "push.title.dm") return { text };
-    return { text, copy: multiServer ? { key: "push.subtitle.dm_server", args: [serverLabel] } : { key: "push.subtitle.dm", args: [] } };
+    // Only a DM or lounge context is words; `#general` and the server label are names.
+    if (contextLabel?.copy?.key === "push.title.dm") {
+      return { text, copy: multiServer ? { key: "push.subtitle.dm_server", args: [serverLabel] } : { key: "push.subtitle.dm", args: [] } };
+    }
+    if (contextLabel?.copy?.key === "push.title.lounge") {
+      const [agentName = ""] = contextLabel.copy.args;
+      return { text, copy: multiServer ? { key: "push.subtitle.lounge_server", args: [agentName, serverLabel] } : { key: "push.subtitle.lounge", args: [agentName] } };
+    }
+    return { text };
   };
   const personal = isPersonalCategory(receiver.category, receiver.personal);
   // Only an actual @mention of the receiver (in a channel, thread, task
@@ -632,7 +662,11 @@ export function buildNotification(
   const { text: shown, localization } = redact(text, previewMode, previewSubject(receiver.category, mentioned));
   const route = location.route;
   const opensActivity = context.type === "notice" && context.payload.opensActivity === true;
-  const routeUrl = opensActivity ? `/s/${context.server.slug}/activity` : notificationRoutePath(route, context.server.slug);
+  const activityUrl = `/s/${context.server.slug}/activity`;
+  const routeUrl = opensActivity ? activityUrl : notificationRoutePath(route, context.server.slug);
+  // A route mobile payloads do not carry yet (an App's detail) opens Activity
+  // there, as an account notice does; desktop and Web Push open `url`.
+  const mobileOpensActivity = opensActivity || isMobileUnsupportedNotificationRoute(route);
   const legacyRoute = legacyNotificationRoute(route);
   const envelope: BuiltNotification["envelope"] = {
     v: 1,
@@ -684,8 +718,8 @@ export function buildNotification(
       mentioned,
     },
     mobile: location.mobile,
-    route: opensActivity ? null : route,
-    routeUrl,
+    route: mobileOpensActivity ? null : route,
+    routeUrl: mobileOpensActivity ? activityUrl : routeUrl,
   };
 }
 

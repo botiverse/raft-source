@@ -17,6 +17,12 @@ function makeBackend(): RuntimeAccountUsageCacheBackend & { values: Map<string, 
       values.set(key, value);
       return true;
     },
+    async delete(key) { values.delete(key); },
+    async deleteIfValue(key, value) {
+      if (values.get(key) !== value) return false;
+      values.delete(key);
+      return true;
+    },
   };
 }
 
@@ -80,6 +86,19 @@ test("stores and serves a models scope (Antigravity's model groups) as the Compu
   assert.deepEqual((await service.read("machine-1", "antigravity")).snapshot?.accounts[0]?.windows, windows);
 });
 
+test("cs11: an epoch reset an older Computer sent is served as no reset, even from an entry cached before the floor", async () => {
+  const backend = makeBackend();
+  const service = new RuntimeAccountUsageCacheService(backend, () => Date.parse("2026-08-02T02:20:00.000Z"));
+  const epoch = snapshot();
+  epoch.accounts[0]!.windows[0]!.resetsAt = "1970-01-01T00:00:00.000Z";
+  const written = await service.write("machine-1", epoch);
+  assert.equal(written?.accounts[0]?.windows[0]?.resetsAt, undefined, "what attention ingests has no reset");
+  backend.values.set([...backend.values.keys()][0]!, JSON.stringify(epoch));
+  const served = (await service.read("machine-1", "codex")).snapshot?.accounts[0]?.windows[0];
+  assert.equal(served?.usedRatio, 0.4);
+  assert.equal(served && "resetsAt" in served, false);
+});
+
 test("rejects extra/raw fields instead of caching them", async () => {
   const backend = makeBackend();
   const service = new RuntimeAccountUsageCacheService(backend);
@@ -98,10 +117,54 @@ test("treats malformed cache data and unknown providers as missing", async () =>
 test("dedupes refresh requests with one cooldown key per machine and provider", async () => {
   const backend = makeBackend();
   const service = new RuntimeAccountUsageCacheService(backend);
-  assert.equal(await service.tryAcquireRefresh("machine-1", "claude"), true);
-  assert.equal(await service.tryAcquireRefresh("machine-1", "claude"), false);
-  assert.equal(await service.tryAcquireRefresh("machine-1", "kimi"), true);
-  assert.equal(await service.tryAcquireRefresh("machine-1", "unknown"), false);
+  assert.equal(typeof await service.tryAcquireRefresh("machine-1", "claude"), "string");
+  assert.equal(await service.tryAcquireRefresh("machine-1", "claude"), null);
+  assert.equal(typeof await service.tryAcquireRefresh("machine-1", "kimi"), "string");
+  assert.equal(await service.tryAcquireRefresh("machine-1", "unknown"), null);
+});
+
+test("a released refresh cooldown can be acquired again, for that machine and provider only", async () => {
+  const backend = makeBackend();
+  const service = new RuntimeAccountUsageCacheService(backend);
+  const claude = await service.tryAcquireRefresh("machine-1", "claude");
+  const codex = await service.tryAcquireRefresh("machine-1", "codex");
+  assert.ok(claude && codex);
+  await service.releaseRefresh("machine-1", "claude", claude);
+  await service.releaseRefresh("machine-1", "unknown", claude);
+  assert.equal(typeof await service.tryAcquireRefresh("machine-1", "claude"), "string");
+  assert.equal(await service.tryAcquireRefresh("machine-1", "codex"), null, "another provider's cooldown stays");
+});
+
+test("a stale cooldown token does not release a newer cooldown", async () => {
+  const backend = makeBackend();
+  const service = new RuntimeAccountUsageCacheService(backend);
+  const key = "slock:runtime-account-usage-refresh:v2:machine-1:claude";
+  const stale = await service.tryAcquireRefresh("machine-1", "claude");
+  assert.ok(stale);
+  backend.values.delete(key); // the first cooldown expired
+  const newer = await service.tryAcquireRefresh("machine-1", "claude");
+  assert.ok(newer && newer !== stale);
+  await service.releaseRefresh("machine-1", "claude", stale);
+  assert.equal(backend.values.get(key), newer, "the newer holder keeps its cooldown");
+  assert.equal(await service.tryAcquireRefresh("machine-1", "claude"), null);
+  await service.releaseRefresh("machine-1", "claude", newer);
+  assert.equal(backend.values.has(key), false);
+});
+
+test("a cooldown taken before shared storage came up is still given back", async () => {
+  const local = makeBackend();
+  const shared = makeBackend();
+  let sharedAvailable = false;
+  const service = new RuntimeAccountUsageCacheService(createRuntimeAccountUsageRoutingBackend({
+    isSharedAvailable: () => sharedAvailable,
+    local,
+    shared,
+  }));
+  const token = await service.tryAcquireRefresh("machine-1", "claude");
+  assert.ok(token);
+  sharedAvailable = true;
+  await service.releaseRefresh("machine-1", "claude", token);
+  assert.equal(local.values.size, 0);
 });
 
 test("routes each cache and lease operation after shared storage becomes available", async () => {
@@ -115,13 +178,13 @@ test("routes each cache and lease operation after shared storage becomes availab
   }));
 
   assert.ok(await service.write("machine-local", snapshot()));
-  assert.equal(await service.tryAcquireRefresh("machine-local", "codex"), true);
+  assert.ok(await service.tryAcquireRefresh("machine-local", "codex"));
   assert.equal(local.values.size, 2);
   assert.equal(shared.values.size, 0);
 
   sharedAvailable = true;
   assert.ok(await service.write("machine-shared", snapshot()));
-  assert.equal(await service.tryAcquireRefresh("machine-shared", "codex"), true);
+  assert.ok(await service.tryAcquireRefresh("machine-shared", "codex"));
   assert.equal((await service.read("machine-shared", "codex")).state, "stale");
   assert.equal(shared.values.size, 2);
   assert.equal(local.values.size, 2);

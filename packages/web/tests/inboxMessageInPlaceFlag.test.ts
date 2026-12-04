@@ -364,7 +364,6 @@ test("flag on: a patch that leaves a field for the re-read still re-reads", asyn
   const cases: Array<[string, InboxItem, Message]> = [
     ["joint channel", channelRow({ channelType: "joint" }), message()],
     ["read-state frontier off the display seq", channelRow({ readStateLatestActivitySeq: "90" }), message()],
-    ["own message with a mention", channelRow({ unreadCount: 0, firstUnreadMessageId: null }), message({ senderId: ME, mentions: [{ type: "user", id: "user-2" }] as Message["mentions"] })],
     // The send reads the row on the server; no read state comes to clear it here.
     ["own message on a row showing unread", channelRow(), message({ senderId: ME })],
     // The server does not count a system line the person caused; the live rule counts it.

@@ -9,9 +9,7 @@ import { AgentProcessManager } from "./agentProcessManager";
 import { setDaemonFetchImplForTests } from "./daemonFetch";
 import { formatResumeEmptyPrompt, formatResumeOpenTasksPrompt, formatResumeUnreadSummaryPrompt } from "./agentRuntimeInput";
 import type { RuntimeDriver, SpawnContext } from "./drivers/index";
-import { buildCopilotArgs, CopilotDriver } from "./drivers/copilot";
 import { buildCursorArgs, CursorDriver } from "./drivers/cursor";
-import { GeminiDriver } from "./drivers/gemini";
 import { afterFreshSessionStandingPrompt, afterStartupMemoryBlock, promptConfig } from "./testing/promptFixture";
 
 class PromptChild extends EventEmitter {
@@ -145,8 +143,6 @@ test.each(freshStarts)("a native runtime's fresh session started by %s keeps the
 
 test.each([
   ["cursor", () => new CursorDriver(), (ctx: SpawnContext) => buildCursorArgs(ctx).at(-1)],
-  ["gemini", () => new GeminiDriver(), (ctx: SpawnContext) => ctx.prompt],
-  ["copilot", () => new CopilotDriver(), (ctx: SpawnContext) => { const args = buildCopilotArgs(ctx); return args[args.indexOf("-p") + 1]; }],
 ] as const)("%s: a session-less wake sends the full standing prompt ahead of the message", async (runtime, makeDriver, sentInput) => {
   const driver: RuntimeDriver = makeDriver();
   expect(driver.supportsNativeStandingPrompt ?? false).toBe(false);

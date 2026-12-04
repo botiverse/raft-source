@@ -146,9 +146,9 @@ test("the rule: vouched reaches every agent whatever the creator's role now; not
   const plain = await localApp(f, f.admin.id, "plain");
   const all = [f.ownersAgent.id, f.adminsAgent.id, f.membersAgent.id];
 
-  assert.deepEqual((await rowOf(app.baseUrl, f, vouched.client.id)).agentAccess, { allAgents: true, agentIds: all, exceptAgentIds: [] });
+  assert.deepEqual((await rowOf(app.baseUrl, f, vouched.client.id)).agentAccess, { allAgents: true, agentIds: all, exceptAgentIds: [], turnedOff: [], switchableAgentIds: [f.membersAgent.id] });
   assert.deepEqual((await rowOf(app.baseUrl, f, plain.client.id)).agentAccess,
-    { allAgents: false, agentIds: [f.adminsAgent.id], exceptAgentIds: [f.ownersAgent.id, f.membersAgent.id] },
+    { allAgents: false, agentIds: [f.adminsAgent.id], exceptAgentIds: [f.ownersAgent.id, f.membersAgent.id], turnedOff: [], switchableAgentIds: [f.membersAgent.id] },
     "an admin's App nobody vouched for: only the admin's own agents, though the admin has the authority");
   assert.equal((await ask(f, plain.client.id, f.membersAgent.id)).status, "pending");
   assert.equal((await ask(f, plain.client.id, f.adminsAgent.id)).status, "approved");
@@ -157,14 +157,15 @@ test("the rule: vouched reaches every agent whatever the creator's role now; not
   await getDb().update(serverMembers).set({ role: "member" }).where(and(eq(serverMembers.serverId, f.server.id), eq(serverMembers.userId, f.admin.id)));
   assert.equal((await ask(f, vouched.client.id, f.ownersAgent.id)).status, "approved");
   await getDb().delete(serverMembers).where(and(eq(serverMembers.serverId, f.server.id), eq(serverMembers.userId, f.admin.id)));
-  assert.deepEqual((await rowOf(app.baseUrl, f, vouched.client.id)).agentAccess, { allAgents: true, agentIds: all, exceptAgentIds: [] });
+  assert.deepEqual((await rowOf(app.baseUrl, f, vouched.client.id)).agentAccess, { allAgents: true, agentIds: all, exceptAgentIds: [], turnedOff: [], switchableAgentIds: [f.membersAgent.id] });
 
   // A person's revoke leaves a block: that agent is excepted from the vouch.
   const [grant] = await getDb().select({ id: oauthGrants.id }).from(oauthGrants)
     .where(and(eq(oauthGrants.agentId, f.ownersAgent.id), eq(oauthGrants.clientId, vouched.client.id), isNull(oauthGrants.revokedAt)));
-  assert.ok(grant && await revokeGrant({ serverId: f.server.id, grantId: grant.id, revokedByUserId: f.owner.id }));
+  assert.ok(grant && await revokeGrant({ serverId: f.server.id, grantId: grant.id, revokedByUserId: f.owner.id, actingAs: "admin" }));
   assert.deepEqual((await rowOf(app.baseUrl, f, vouched.client.id)).agentAccess,
-    { allAgents: false, agentIds: [f.adminsAgent.id, f.membersAgent.id], exceptAgentIds: [f.ownersAgent.id] });
+    { allAgents: false, agentIds: [f.adminsAgent.id, f.membersAgent.id], exceptAgentIds: [f.ownersAgent.id], turnedOff: [], switchableAgentIds: [f.membersAgent.id] },
+    "a member reads it: who turned off the owner's agent is not theirs to see");
   assert.equal((await ask(f, vouched.client.id, f.ownersAgent.id)).status, "pending");
 });
 
@@ -207,7 +208,7 @@ test("PUT server-vouch: owners and admins in their own session, idempotent and a
   // Future automatic grants stop; the one already made stays.
   assert.equal((await ask(f, id, f.adminsAgent.id)).status, "pending");
   assert.deepEqual((await rowOf(app.baseUrl, f, id)).agentAccess,
-    { allAgents: false, agentIds: [f.ownersAgent.id, f.membersAgent.id], exceptAgentIds: [f.adminsAgent.id] });
+    { allAgents: false, agentIds: [f.ownersAgent.id, f.membersAgent.id], exceptAgentIds: [f.adminsAgent.id], turnedOff: [], switchableAgentIds: [f.membersAgent.id] });
 
   const events = await vouchEvents(id);
   assert.deepEqual(events.map((event) => [event.eventType, event.actorId, (event.metadata as { reason?: string }).reason]), [

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Input, InputGroup, InputGroupAddon, InputGroupInput, Button } from "@botiverse/raft-ui";
 import type { ChangeEvent, FormEvent, ReactNode } from "react";
 import { useIntl } from "react-intl";
-import { validateNameReason } from "@botiverse/raft-shared";
+import { validateHandleReason } from "@botiverse/raft-shared";
 import type { NameValidationReason } from "@botiverse/raft-shared";
 import { Hash } from "lucide-react";
 import { useAuthStore } from "../../store/authStore";
@@ -369,7 +369,7 @@ export default function AccountIdentitySetupPage({
 
   const handleUsernameBlur = useCallback(async () => {
     const candidate = handle.trim();
-    const formatError = nameError(validateNameReason(candidate, 5), "pages.identitySetup.usernameLabel");
+    const formatError = nameError(validateHandleReason(candidate, 5), "pages.identitySetup.usernameLabel");
     if (formatError) {
       setFieldErrors((current) => ({ ...current, handle: formatError }));
       return;
@@ -397,7 +397,7 @@ export default function AccountIdentitySetupPage({
     setFieldErrors({});
 
     const displayNameError = nameError(validateDisplayName(displayName), "pages.identitySetup.displayNameLabel");
-    const handleError = nameError(validateNameReason(handle, 5), "pages.identitySetup.usernameLabel");
+    const handleError = nameError(validateHandleReason(handle, 5), "pages.identitySetup.usernameLabel");
     if (displayNameError || handleError) {
       setFieldErrors({
         displayName: displayNameError ?? undefined,
@@ -415,7 +415,7 @@ export default function AccountIdentitySetupPage({
         setAvatarUploadFailed(true);
         setAvatarError(avatarUploadErrorMessage(error));
       } else {
-        setError(authServerErrorMessage(error, formatMessage({ id: "pages.identitySetup.finishError" }), formatMessage));
+        setError(authServerErrorMessage(error, formatMessage({ id: "pages.identitySetup.finishError" })));
       }
     }
   };

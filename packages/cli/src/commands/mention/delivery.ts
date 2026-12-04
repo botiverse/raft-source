@@ -35,8 +35,9 @@ export const mentionDeliveryCommand = defineCommand(
     if (!res.ok || !res.data) {
       // 404 is deliberately indistinguishable from "not yours": the endpoint
       // must not answer "does that message exist?" for someone else's message.
+      // refusal-ok: the route answers a bare `{ status: "NOT_JOINABLE" }` 404 with no sentence, so the 404 alone is the signal.
       throw cliError(
-        res.status >= 500 ? "SERVER_5XX" : "MENTION_DELIVERY_LOOKUP_FAILED",
+        res.status >= 500 ? "SERVER_5XX" : undefined,
         res.status === 404
           ? "No message you authored matches that id (a message you did not send looks the same here, by design)."
           : res.error ?? `HTTP ${res.status}`,

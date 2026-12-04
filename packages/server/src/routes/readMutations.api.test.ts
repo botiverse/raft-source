@@ -777,7 +777,9 @@ test("sidebar conversation read-all derives the receiver and server from auth an
   ]).returning();
   const server = await createServer("Conversation reads", `conversation-${randomUUID()}`, owner.id);
   await revealAllChannelForTest(server.id);
-  const foreignServer = await createServer("Other conversation server", `conversation-other-${randomUUID()}`, owner.id);
+  // Its owner is in this Server only (a member of the channel's Server is served by it: serverFromResource).
+  const [foreignOwner] = await db.insert(users).values({ email: `conversation-foreign-${randomUUID()}@test.invalid`, name: `conversation-foreign-${randomUUID()}`, passwordHash: await fixturePasswordHash("password123"), emailVerified: true, profileSetupCompletedAt: new Date() }).returning();
+  const foreignServer = await createServer("Other conversation server", `conversation-other-${randomUUID()}`, foreignOwner.id);
   const [parent] = await db.select().from(channels).where(eq(channels.serverId, server.id)).limit(1);
   await db.insert(channelHumans).values({ channelId: parent.id, userId: owner.id }).onConflictDoNothing();
   const [message] = await db.insert(messages).values({ channelId: parent.id, senderType: "user", senderId: other.id, content: "parent", seq: 1 }).returning();
@@ -792,7 +794,7 @@ test("sidebar conversation read-all derives the receiver and server from auth an
   });
   assert.equal(generic.status, 400, "generic admission does not take conversation_read_all; only its own route does");
   assert.equal((await db.select().from(readMutations)).length, 0, "a refused generic admission writes nothing");
-  const crossServer = await fetch(endpoint, { method: "POST", headers: authHeaders(token, foreignServer.id) });
+  const crossServer = await fetch(endpoint, { method: "POST", headers: authHeaders(await login(app.baseUrl, foreignOwner.email), foreignServer.id) });
   assert.equal(crossServer.status, 404, await crossServer.clone().text());
   const response = await fetch(endpoint, {
     method: "POST", headers: authHeaders(token, server.id),

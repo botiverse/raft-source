@@ -13,7 +13,7 @@ import {
 } from "./runtimeFormV2Registry";
 
 test("the v2 registry holds exactly the runtimes that have a v2 form today", () => {
-  assert.deepEqual(runtimeFormV2RuntimeIds().sort(), ["antigravity", "builtin", "claude", "codex", "copilot", "cursor", "dsh", "gemini", "grok", "kimi", "kimi-sdk", "opencode", "pi", "qoder", "qwen"]);
+  assert.deepEqual(runtimeFormV2RuntimeIds().sort(), ["antigravity", "builtin", "claude", "codex", "copilot", "cursor", "dsh", "gemini", "grok", "kimi", "kimi-sdk", "opencode", "pi", "pi-sdk", "qoder", "qwen"]);
 });
 
 test("since batch 4 every runtime in the catalog has a v2 form", () => {
@@ -22,8 +22,8 @@ test("since batch 4 every runtime in the catalog has a v2 form", () => {
 
 test("deprecated runtimes keep a v2 form, labelled edit-only; the rest are create forms", () => {
   const deprecated = RUNTIMES.filter((runtime) => runtime.deprecated).map((runtime) => runtime.id);
-  assert.deepEqual(deprecated, ["kimi", "copilot", "gemini"]);
-  for (const runtimeId of ["kimi", "copilot", "gemini"]) {
+  assert.deepEqual(deprecated, ["kimi", "copilot", "gemini", "pi-sdk"]);
+  for (const runtimeId of ["kimi", "copilot", "gemini", "pi-sdk"]) {
     assert.equal(isRuntimeDeprecated(runtimeId), true, runtimeId);
     assert.equal(buildRuntimeFormV2(runtimeId).schemaVersion, `${runtimeId}.edit.v1`, runtimeId);
   }

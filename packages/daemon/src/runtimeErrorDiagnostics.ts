@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import {
   ANTHROPIC_VERIFICATION_PORTAL_URL,
   MAX_VISIBLE_RUNTIME_ERROR_DETAIL_CHARS,
+  RUNTIMES,
   boundedRuntimeErrorDetail,
   getRuntimeDisplayName,
   runtimeErrorReasonForClass,
@@ -163,7 +164,7 @@ const PROVIDER_ERROR_CODE_CLASSES: Readonly<Record<string, string>> = {
 // trace class only (see `runtimeErrorTraceClassAttrs`).
 const TRACE_TEXT_CLASSES: ReadonlyArray<[RegExp, string]> = [
   [/\bprompt is too long\b|\bconversation too long\b|\b(?:auto-?compact(?:ion)?|compaction)\b[^.\n]{0,60}\bfail/i, "InputTooLargeError"],
-  [/\b(?:usage|weekly|daily|session|hourly|\d+-hour|opus|sonnet) limit\b|\bhit your\b[^.\n]{0,60}\blimit\b|\bquota (?:exceeded|limit)\b/i, "RateLimitError"],
+  [/\b(?:usage|weekly|daily|session|hourly|\d+-hour|opus|sonnet) limit\b|\bhit your\b[^.\n]{0,60}\blimit\b|\bquota (?:exceeded|limit)\b|\bbudget limit exceeded\b/i, "RateLimitError"],
   [/\bconnection error\b|\bsocket hang up\b|\bfetch failed\b|\bECONNABORTED\b/i, "ProviderConnectionError"],
 ];
 
@@ -382,13 +383,209 @@ function normalizeRuntimeErrorReason(value: unknown): RuntimeErrorReason {
   }
 }
 
+export const MAX_RUNTIME_ERROR_STDERR_EXCERPT_CHARS = 1024;
+const MAX_IMMEDIATE_START_FAILURE_STDERR_DETAIL_CHARS = 240;
+
+/**
+ * #triage:#601 (B9): whether a runtime error happened right after starting
+ * before the process ever produced model output (`session_init`), or during a
+ * live turn after model output (`turn`).
+ */
+export type RuntimeErrorPhase = "session_init" | "turn";
+
+export interface RuntimeStderrDiagnostic {
+  /** The stderr line (or joined stderr tail) that produced the classification. */
+  matchedText: string;
+  /** Class from the existing runtime error classifier (with trace-text fallback). */
+  stderrClass: string;
+  /** Normalized closed RuntimeErrorClass for activity/protocol consumers. */
+  errorClass: RuntimeErrorClass;
+  /** Reason matching stderrClass (`classifyRuntimeErrorReason`). */
+  stderrReason: string;
+  /** Action required if stderr classifies as auth or plan access. */
+  requiredAction: RuntimeErrorAction;
+  /** Scrubbed, bounded excerpt of the stderr tail (never raw). */
+  stderrExcerpt: string;
+  stderrExcerptTruncated: boolean;
+  /** Fingerprint of scrubbed matchedText. */
+  fingerprint: string;
+  /** HTTP status extracted from matchedText, if any. */
+  httpStatus?: number;
+  /** Number of non-empty stderr lines examined. */
+  lineCount: number;
+}
+
+/**
+ * #triage:#601 (B9): run the existing runtime-error classifier over buffered
+ * stderr lines at the moment an error arrives, returning a closed class,
+ * reason, required action, and scrubbed bounded excerpt. Returns null when no
+ * non-empty stderr lines were captured.
+ */
+export function classifyRuntimeStderr(stderrLines: readonly string[]): RuntimeStderrDiagnostic | null {
+  const lines = stderrLines.map((line) => String(line ?? "").trim()).filter((line) => line.length > 0);
+  if (lines.length === 0) return null;
+
+  const joinedForClassify = lines.join("\n");
+  const joinedForExcerpt = lines.join(" | ");
+  const scrubbedExcerpt = scrubRuntimeErrorDiagnosticText(joinedForExcerpt);
+  const { value: stderrExcerpt, truncated: stderrExcerptTruncated } = truncateDiagnosticText(
+    scrubbedExcerpt,
+    MAX_RUNTIME_ERROR_STDERR_EXCERPT_CHARS,
+  );
+
+  // Scan newest-to-oldest with strict priority so a later fatal or closed-class
+  // line is never shadowed by an earlier warning or open PascalCase `*Error`:
+  // 1. credential-invalid (auth / billing / plan access)
+  // 2. closed RuntimeErrorClass (network, rate limit, input too large, ...)
+  // 3. any open specific `*Error` / `*Exception` class
+  // 4. joined stderr tail (multi-line signatures).
+  let credentialMatch: string | null = null;
+  let closedMatch: string | null = null;
+  let openMatch: string | null = null;
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i]!;
+    if (!credentialMatch && credentialInvalidReasonOf(line) !== null) {
+      credentialMatch = line;
+      break;
+    }
+    const env = buildRuntimeErrorDiagnosticEnvelope(line);
+    const cls = String(runtimeErrorTraceClassAttrs(env, line).runtime_error_class);
+    if (!closedMatch && normalizeRuntimeErrorClass(cls) !== "RuntimeError") {
+      closedMatch = line;
+    } else if (!openMatch && cls !== "RuntimeError") {
+      openMatch = line;
+    }
+  }
+  const matchedText = credentialMatch ?? closedMatch ?? openMatch ?? joinedForClassify;
+
+  const envelope = buildRuntimeErrorDiagnosticEnvelope(matchedText);
+  const traceClass = runtimeErrorTraceClassAttrs(envelope, matchedText);
+  const stderrClass = String(traceClass.runtime_error_class);
+  const stderrReason = String(traceClass.turn_reason);
+  const errorClass = normalizeRuntimeErrorClass(stderrClass);
+  const requiredAction = classifyRuntimeErrorAction(errorClass, matchedText);
+  const httpStatus = typeof traceClass.runtime_error_http_status === "number"
+    ? traceClass.runtime_error_http_status
+    : undefined;
+
+  return {
+    matchedText,
+    stderrClass,
+    errorClass,
+    stderrReason,
+    requiredAction,
+    stderrExcerpt,
+    stderrExcerptTruncated,
+    fingerprint: String(envelope.spanAttrs.runtime_error_fingerprint),
+    ...(httpStatus !== undefined ? { httpStatus } : {}),
+    lineCount: lines.length,
+  };
+}
+
+/**
+ * #triage:#601 (B9): trace attributes describing buffered stderr at error time.
+ * Span attrs carry counts and closed classification only; event attrs add the
+ * scrubbed, bounded `stderr_excerpt` (allowlisted in `localTraceSink.ts`).
+ */
+export function buildRuntimeStderrTraceAttrs(stderrDiag: RuntimeStderrDiagnostic | null): {
+  spanAttrs: Record<string, unknown>;
+  eventAttrs: Record<string, unknown>;
+} {
+  if (!stderrDiag) {
+    const empty = { stderr_present: false, stderr_lines_count: 0 };
+    return { spanAttrs: empty, eventAttrs: empty };
+  }
+  const spanAttrs: Record<string, unknown> = {
+    stderr_present: true,
+    stderr_lines_count: stderrDiag.lineCount,
+    stderr_class: stderrDiag.stderrClass,
+    stderr_reason: stderrDiag.stderrReason,
+  };
+  const eventAttrs: Record<string, unknown> = {
+    ...spanAttrs,
+    ...(stderrDiag.stderrExcerpt
+      ? {
+          stderr_excerpt: stderrDiag.stderrExcerpt,
+          stderr_excerpt_truncated: stderrDiag.stderrExcerptTruncated,
+        }
+      : {}),
+  };
+  return { spanAttrs, eventAttrs };
+}
+
+const GENERIC_RUNTIME_ERROR_FALLBACK_PATTERNS: readonly RegExp[] = [
+  /^execution failed\.?$/i,
+  /^unknown error\.?$/i,
+  /^runtime error\.?$/i,
+  /^turn failed\.?$/i,
+  /^unknown (?:gemini|kimi) error\.?$/i,
+  /^grok build turn failed\.?$/i,
+];
+
+/**
+ * Whether an error message is empty or a driver's generic "no reason returned"
+ * fallback (such as Claude's `"Execution failed"`), rather than a specific
+ * error from the runtime or provider.
+ */
+export function isGenericRuntimeErrorFallbackMessage(message: string | null | undefined): boolean {
+  const trimmed = String(message ?? "").trim();
+  if (!trimmed) return true;
+  return GENERIC_RUNTIME_ERROR_FALLBACK_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
+function immediateStartFailureNextStep(runtimeId: string, customClaudeProvider: boolean): string {
+  if (runtimeId === "claude" && customClaudeProvider) {
+    return "Check this agent's custom Claude provider API key/API URL, or run `claude` on this machine to inspect the failure, then retry.";
+  }
+  if (runtimeId === "builtin" || runtimeId === "kimi-sdk") {
+    return "Check this agent's provider credentials and usage limits, then retry.";
+  }
+  if (runtimeId === "pi" || runtimeId === "pi-sdk") {
+    return "Check the API key for this agent's provider, or run `pi` on this machine to inspect the failure, then retry.";
+  }
+  if (runtimeId === "qwen") {
+    return "Check this agent's provider environment variables, or run `qwen` on this machine to inspect the failure, then retry.";
+  }
+  if (runtimeId === "dsh") {
+    return "Check the API key configured for `dsh` on this machine, or run `dsh` locally to inspect the failure, then retry.";
+  }
+  const binary = RUNTIMES.find((entry) => entry.id === runtimeId)?.binary?.trim() || "";
+  if (binary) {
+    return `Run \`${binary}\` on this machine to check login and usage limits, then retry.`;
+  }
+  return `Check that ${runtimeDisplayName(runtimeId)} is logged in and has available quota on this machine, then retry.`;
+}
+
+/**
+ * #triage:#601 (A6): actionable message when a runtime fails right after
+ * starting (no model output yet) without returning a classifiable reason.
+ * Tells the operator what happened and which CLI command to run locally to
+ * check login and usage limits.
+ */
+export function formatRuntimeImmediateStartFailureMessage(
+  runtimeId: string,
+  options: { stderrDetail?: string | null; customClaudeProvider?: boolean } = {},
+): string {
+  const runtimeLabel = runtimeDisplayName(runtimeId);
+  const nextStep = immediateStartFailureNextStep(runtimeId, options.customClaudeProvider === true);
+  const rawStderr = typeof options.stderrDetail === "string" ? options.stderrDetail.trim() : "";
+  const scrubbedStderr = rawStderr ? boundedRuntimeErrorDetail(rawStderr).trim() : "";
+  const boundedStderr = scrubbedStderr.length > MAX_IMMEDIATE_START_FAILURE_STDERR_DETAIL_CHARS
+    ? `${scrubbedStderr.slice(0, MAX_IMMEDIATE_START_FAILURE_STDERR_DETAIL_CHARS - 3).trimEnd()}...`
+    : scrubbedStderr;
+  if (boundedStderr) {
+    return `${runtimeLabel} failed immediately after starting (${boundedStderr}). ${nextStep}`;
+  }
+  return `${runtimeLabel} failed immediately after starting without returning a reason. ${nextStep}`;
+}
+
 export function formatRuntimeLoginRequiredMessage(runtimeId: string): string {
   if (runtimeId === "builtin") {
     return "Built-in provider authentication failed. Check this agent's provider API key and region/provider selection, then retry starting this agent.";
   }
   // Pi talks to model providers with API keys (environment or Pi's auth file);
   // a rejected request is almost always a bad or missing key, not a Pi login.
-  if (runtimeId === "pi") {
+  if (runtimeId === "pi" || runtimeId === "pi-sdk") {
     return "Pi's model provider rejected the API key, or no key is set for it on this machine. Check the API key for this agent's provider, then retry starting this agent.";
   }
   // Qwen Code has no login of its own: its provider is set by environment variables.
@@ -447,7 +644,7 @@ export function formatRuntimeStartTimeoutMessage(
 // ("Restart / Reset" → "Reset Session & Restart"; members see "Reset Model").
 // Other runtimes keep the generic text until their recovery paths are verified
 // one by one.
-const RESET_GUIDED_INPUT_TOO_LARGE_RUNTIMES = new Set(["grok", "pi", "builtin"]);
+const RESET_GUIDED_INPUT_TOO_LARGE_RUNTIMES = new Set(["grok", "pi", "pi-sdk", "builtin"]);
 
 /** How to start a new session from the web, for runtimes whose Restart resumes the same session. */
 export function formatRuntimeResetSessionGuidance(): string {

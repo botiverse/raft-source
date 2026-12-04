@@ -14,13 +14,15 @@ import {
   DescriptionTerm,
   Spinner,
   TextLink,
+  helperText,
 } from "@botiverse/raft-ui";
 import { Meter, MeterHeader, MeterIndicator, MeterLabel, MeterTrack, MeterValue } from "@botiverse/raft-ui/wip";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
 import type { IntlShape } from "react-intl";
-import { FREE_MONTHLY_FILE_UPLOAD_LIMIT_BYTES, FREE_SINGLE_FILE_UPLOAD_LIMIT_BYTES, PLAN_CONFIG, PRO_SEAT_ANNUAL_USD, PRO_SEAT_MONTHLY_USD, currentTimeMs, formatProAgentSeatFraction } from "@botiverse/raft-shared";
+import { FREE_MONTHLY_FILE_UPLOAD_LIMIT_BYTES, FREE_SINGLE_FILE_UPLOAD_LIMIT_BYTES, PLAN_CONFIG, PRO_PRICING_RULES, currentTimeMs, formatProAgentSeatFraction } from "@botiverse/raft-shared";
+import { billingPricing, agentsTakeSeats } from "../../store/billingInfo";
 import type { BillingPortalFrom } from "@botiverse/raft-shared";
 import { trackPlanBillingDialogClosed, trackPlanBillingDialogOpened } from "../../analytics/planBilling";
 import type { BillingInfo, Server, ServerUsage } from "../../store/serverStore";
@@ -101,6 +103,7 @@ export function PlanSectionContent({
     appsumoBillingReserved: billing?.appsumoBillingReserved,
     plan,
     subscriptionStatus: billing?.subscription?.status ?? null,
+    stripePortal: billing?.stripePortal,
   });
   const isFree = plan === "free" && !appsumo;
   const isPro = plan === "pro" && !appsumo;
@@ -114,8 +117,10 @@ export function PlanSectionContent({
     : null;
   const annual = (subscription?.billingInterval ?? billing?.price?.billingInterval) === "annual";
   const seats = Math.max(0, billing?.provisioned?.proPackQuantity ?? 0);
+  // Who takes a seat and what one costs, as the server resolved it (task #proj-commercial:#35).
+  const pricing = billingPricing(billing);
   const usedSeats = Math.max(0, billing?.usage?.universalSeats ?? 0);
-  // The fewest seats the server can keep: what its people and agents use (the server checks the same).
+  // The fewest seats the server can keep: what it uses under its pricing (the server checks the same).
   const neededSeats = Math.max(1, Math.ceil(usedSeats));
   const humans = billing?.usage?.humans ?? 0;
   const agents = billing?.usage?.agents ?? usage?.agents ?? 0;
@@ -291,6 +296,7 @@ export function PlanSectionContent({
     billing?.provisioned?.agents ?? 0,
     seats,
     formatProAgentSeatFraction(),
+    pricing,
   );
   const planName = appsumo
     ? formatMessage({ id: "billing.appsumoLifetimePlan" }, { tier: appsumo.tier })
@@ -332,7 +338,7 @@ export function PlanSectionContent({
   // ── Usage ──
   const uploadQuota = billing?.fileUploadQuota?.limited && billing.fileUploadQuota.limitBytes > 0 ? billing.fileUploadQuota : null;
   // What is used is what isn't left (reservations for uploads under way count), as the upload limit counts it.
-  const uploadUsed = uploadQuota ? Math.min(uploadQuota.limitBytes, Math.max(0, uploadQuota.limitBytes - Math.max(0, uploadQuota.remainingBytes ?? 0))) : 0;
+  const uploadUsed = appsumo && uploadQuota ? uploadQuota.usedBytes + (uploadQuota.reservedBytes ?? 0) : uploadQuota ? Math.min(uploadQuota.limitBytes, Math.max(0, uploadQuota.limitBytes - Math.max(0, uploadQuota.remainingBytes ?? 0))) : 0;
   // When the month starts over; left out when billing doesn't say which month it is.
   const uploadResets = uploadQuota && /^\d{4}-\d{2}$/.test(uploadQuota.month ?? "")
     ? formatDate(monthlyUploadResetsAt(uploadQuota), { month: "short", day: "numeric", timeZone: "UTC" })
@@ -440,7 +446,7 @@ export function PlanSectionContent({
           <CardTitle className={BILLING_PLAN_TITLE_CLASS} render={<h2>{planName}</h2>} />
           {status && <CardTrailing>{status}</CardTrailing>}
           {/* AppSumo's line says how to get changes made (recovery); the others are the plan's facts. */}
-          {appsumo ? <CardDescription>{planDescription}</CardDescription> : null}
+          {appsumo ? <CardDescription>{helperText(planDescription, { why: "recovery", about: "AppSumo license" })}</CardDescription> : null}
         </CardHeader>
         {/* The plan's price, seats and renewal (or the Free plan's limits) are data: body ink, not CardDescription. */}
         {appsumo ? null : (
@@ -496,7 +502,7 @@ export function PlanSectionContent({
               </Meter>
               {/* Under "n of m used", outside the meter: a meter's contents aren't controls (role="meter"). */}
               <div className="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-2">
-                <SeatsBreakdown humans={humans} agents={agents} className="min-w-0 flex-1" testId="billing-seats-breakdown" />
+                <SeatsBreakdown humans={humans} agents={agents} pricing={pricing} className="min-w-0 flex-1" testId="billing-seats-breakdown" />
                 {canRemoveSeats && (
                   <TextLink className="text-footnote" onClick={openRemoveSeats} data-testid="billing-manage-seats">
                     {formatMessage({ id: "planBilling.manageSeats" })}
@@ -517,7 +523,7 @@ export function PlanSectionContent({
               <Meter
                 used={uploadUsed}
                 max={uploadQuota.limitBytes}
-                valueText={uploadResets
+                valueText={!appsumo && uploadResets
                   ? formatMessage(
                     { id: uploadQuota.remainingBytes <= 0 ? "planBilling.usage.uploadsUsedUp" : "planBilling.usage.uploadsUsed" },
                     { used: formatBytes(uploadUsed), limit: formatBytes(uploadQuota.limitBytes), date: uploadResets },
@@ -526,7 +532,7 @@ export function PlanSectionContent({
                 data-testid="billing-upload-meter"
               >
                 <MeterHeader>
-                  <MeterLabel>{formatMessage({ id: "planBilling.usage.uploads" })}</MeterLabel>
+                  <MeterLabel>{formatMessage({ id: appsumo ? "appsumo.storage" : "planBilling.usage.uploads" })}</MeterLabel>
                   <MeterValue />
                 </MeterHeader>
                 <MeterTrack>
@@ -570,8 +576,8 @@ export function PlanSectionContent({
             {/* Prices and the seats this server needs: data, in body ink (not CardDescription). */}
             <p className="m-0 text-callout text-foreground" data-testid="billing-upgrade-price">
               {formatMessage(
-                { id: "planBilling.upgrade.description" },
-                { monthly: usd(PRO_SEAT_MONTHLY_USD), annual: usd(Math.round((PRO_SEAT_ANNUAL_USD / 12) * 100) / 100), seats: neededSeats },
+                { id: !agentsTakeSeats(pricing) ? "planBilling.upgrade.description.person" : "planBilling.upgrade.description" },
+                { monthly: usd(PRO_PRICING_RULES[pricing].monthlyUsd), annual: usd(PRO_PRICING_RULES[pricing].annualMonthlyUsd), seats: neededSeats },
               )}
             </p>
             <ProBenefitList />
@@ -628,9 +634,12 @@ export function PlanSectionContent({
               </DescriptionItem>
             </DescriptionList>
           </CardContent>
-          <CardFooter>
-            {formatMessage({ id: owner ? "planBilling.billing.ownerNote" : "planBilling.billing.memberNote" })}
-          </CardFooter>
+          {/* Only a member's line names who can act (audience); the owner's "invoices are in Stripe" named no reason. */}
+          {owner ? null : (
+            <CardFooter>
+              {helperText(formatMessage({ id: "planBilling.billing.memberNote" }), { why: "audience", about: "billing" })}
+            </CardFooter>
+          )}
         </Card>
       )}
 
@@ -640,7 +649,10 @@ export function PlanSectionContent({
           <CardHeader>
             <CardTitle render={<h2>{formatMessage({ id: "planBilling.cancel.title" })}</h2>} />
             <CardDescription>
-              {formatMessage({ id: "planBilling.cancel.body" }, { date: periodEndLabel, days: freeHistoryDays, upload: freeUpload, perFile: freePerFile })}
+              {helperText(
+                formatMessage({ id: "planBilling.cancel.body" }, { date: periodEndLabel, days: freeHistoryDays, upload: freeUpload, perFile: freePerFile }),
+                { why: "consequence", about: "subscription" },
+              )}
             </CardDescription>
           </CardHeader>
           <CardContent className="flex justify-end">
@@ -668,6 +680,7 @@ export function PlanSectionContent({
           minimum={neededSeats}
           priced={price != null}
           annual={annual}
+          pricing={pricing}
           entry={seatEntry}
           onClose={closeSeatDialog}
           onRemoved={handleSeatsRemoved}
@@ -759,6 +772,16 @@ function PaymentMethodItem() {
 /** One AppSumo allowance: what is used of the license's limit. */
 function UsageMeter({ label, used, max }: { label: string; used: number; max: number }) {
   const { formatMessage, formatNumber } = useIntl();
+  if (max === -1) {
+    return (
+      <DescriptionList>
+        <DescriptionItem>
+          <DescriptionTerm>{label}</DescriptionTerm>
+          <DescriptionDetails>{formatMessage({ id: "appsumo.unlimitedUsage" }, { count: used })}</DescriptionDetails>
+        </DescriptionItem>
+      </DescriptionList>
+    );
+  }
   return (
     <Meter used={used} max={Math.max(max, 0.0001)} valueText={formatMessage({ id: "planBilling.usage.used" }, { used: formatNumber(used), total: formatNumber(max) })}>
       <MeterHeader>

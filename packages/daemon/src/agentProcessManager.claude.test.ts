@@ -75,6 +75,8 @@ import type {
   PredicateFixtureResult,
 } from "./apmStateMachineTrace";
 import { AgentProcessManager, providerLimitBackoffDelayMs, QUOTA_RESET_BACKOFF_MAX_MS } from "./agentProcessManager";
+import { workspacesOf } from "./testing/agentWorkspaceService";
+import { providerLimitsOf } from "./testing/providerLimitLedgerService";
 import { PROVIDER_LIMIT_RESET_JITTER_MAX_MS } from "./runtimeErrorDeliveryPolicy";
 import { writeContextGeneration } from "./contextGeneration";
 import { senderLedgerPath } from "./senderLedger";
@@ -1223,6 +1225,38 @@ test("Claude APM delivery: pending injection debt is activity-probe visible", as
     assert.equal(activity.detail, "Message received");
     assert.equal(activity.detailKind, "message_received");
   }, { sessionReadyDeliveryRetryMs: 10_000 });
+});
+
+// #proj-runtime:#85: the inbox keeps a message the agent was told about until
+// it reads it. An agent that ends its turn without reading it is idle, not
+// "working": the probe used to count it as undelivered work for hours.
+test("Claude APM delivery: activity probe reports a told-but-unread message as idle, not pending work", async () => {
+  await withManager(async ({ driver, manager, sent }) => {
+    await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1" }));
+    const ap = getProcess(manager, "agent-1");
+    (manager as any).commitApmIdleState("agent-1", ap, true);
+    await manager.deliverMessage(
+      "agent-1",
+      makeMessage("notice for the task you created", { message_id: "msg-told", seq: 201 }),
+      { deliveryId: "delivery-told" },
+    );
+    await waitFor(() => driver.encodedCalls.length === 1, "idle inbox notice written");
+    assert.match(driver.encodedCalls[0].text, /Raft inbox notice/);
+
+    driver.parsedLines.set("turn-end", [{ kind: "turn_end", sessionId: "session-1" }]);
+    driver.processes[0].stdout.emit("data", Buffer.from("turn-end\n"));
+    await flush();
+    assert.equal(ap.inbox.length, 1, "left unread: it stays in the inbox");
+    assert.equal(driver.encodedCalls.length, 1, "not told again at turn end");
+
+    manager.respondToActivityProbe("agent-1", "probe-told-unread");
+    const activity = sent.find((msg): msg is Extract<MachineToServerMessage, { type: "agent:activity" }> =>
+      msg.type === "agent:activity" && msg.probeId === "probe-told-unread",
+    );
+    assert.ok(activity, "activity probe should receive a response");
+    assert.equal(activity.detailKind, "idle");
+    assert.notEqual(activity.detail, "Message received");
+  });
 });
 
 test("Claude APM delivery: activity probe does not let pending debt mask sticky terminal error", async () => {
@@ -3011,6 +3045,98 @@ test("Claude APM: compaction, then 'Prompt is too long', then turn end, three ti
   }, { tracer });
 });
 
+test("Claude APM (#triage:#484): transient 'Prompt is too long' during compaction keeps compaction open and clears on compact_boundary", async () => {
+  const { sink, tracer } = makeDeterministicTracer();
+  await withManager(async ({ driver, manager, sent }) => {
+    await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1" }));
+    await flush();
+    const normalizer = new ClaudeEventNormalizer();
+    const feed = async (id: string, payload: Record<string, unknown>) => {
+      driver.parsedLines.set(id, normalizer.normalizeLine(JSON.stringify(payload)));
+      driver.processes[0].stdout.emit("data", Buffer.from(`${id}\n`));
+      await flush();
+    };
+
+    await feed("compact-start", { type: "system", subtype: "status", status: "compacting", session_id: "session-1" });
+    assert.equal(getProcess(manager, "agent-1")?.gatedSteering.compacting, true);
+
+    await feed("transient-ptl", {
+      type: "assistant",
+      error: "invalid_request",
+      api_error_status: 400,
+      is_api_error_message: true,
+      session_id: "session-1",
+      message: { content: [{ type: "text", text: "Prompt is too long" }] },
+    });
+    assert.equal(getProcess(manager, "agent-1")?.gatedSteering.compacting, true, "compaction gate must stay open while Claude retries");
+    assert.equal(
+      sent.some((msg) => msg.type === "agent:activity" && (msg as { detailKind?: string }).detailKind === "runtime_error"),
+      false,
+      "transient prompt-too-long during compaction must not broadcast an input-too-large error",
+    );
+
+    await feed("compact-boundary", {
+      type: "system",
+      subtype: "compact_boundary",
+      session_id: "session-1",
+      compact_metadata: { trigger: "auto", pre_tokens: 190_000, post_tokens: 30_000 },
+    });
+    assert.equal(getProcess(manager, "agent-1")?.gatedSteering.compacting, false);
+
+    await feed("reply", { type: "assistant", session_id: "session-1", message: { content: [{ type: "text", text: "Recovered." }] } });
+    await feed("done", { type: "result", subtype: "success", is_error: false, session_id: "session-1" });
+
+    assert.equal(
+      sent.some((msg) => msg.type === "agent:activity" && (msg as { detailKind?: string }).detailKind === "runtime_error"),
+      false,
+      "recovered turn must never emit a runtime_error",
+    );
+    assert.equal(traceRows(sink).filter((row) => row.name === "daemon.agent.runtime_error_fingerprint_fence").length, 0);
+    assert.ok(getProcess(manager, "agent-1"), "agent stays running cleanly");
+  }, { tracer });
+});
+
+test("Claude APM (#triage:#484): unrecovered 'Prompt is too long' during compaction surfaces at error result and ends compaction", async () => {
+  const { sink, tracer } = makeDeterministicTracer();
+  await withManager(async ({ driver, manager, sent }) => {
+    await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1" }));
+    await flush();
+    const normalizer = new ClaudeEventNormalizer();
+    const feed = async (id: string, payload: Record<string, unknown>) => {
+      driver.parsedLines.set(id, normalizer.normalizeLine(JSON.stringify(payload)));
+      driver.processes[0].stdout.emit("data", Buffer.from(`${id}\n`));
+      await flush();
+    };
+
+    await feed("compact-start", { type: "system", subtype: "status", status: "compacting", session_id: "session-1" });
+    await feed("ptl", {
+      type: "assistant",
+      error: "invalid_request",
+      api_error_status: 400,
+      is_api_error_message: true,
+      session_id: "session-1",
+      message: { content: [{ type: "text", text: "Prompt is too long" }] },
+    });
+    await feed("failed-result", {
+      type: "result",
+      subtype: "success",
+      is_error: true,
+      result: "Prompt is too long",
+      session_id: "session-1",
+    });
+
+    assert.equal(getProcess(manager, "agent-1")?.gatedSteering.compacting, false, "failed result must release compaction gate");
+    const runtimeErrors = sent.filter((msg) => msg.type === "agent:activity" && (msg as { detailKind?: string }).detailKind === "runtime_error");
+    const liveErrors = runtimeErrors.filter((msg) => (msg as { runtimeError?: unknown }).runtimeError !== undefined);
+    assert.equal(liveErrors.length, 1, "unrecovered compaction failure must broadcast one live runtime_error");
+    assert.equal((liveErrors[0] as { detail?: string }).detail, "Prompt is too long");
+    const turnSpan = sink.getAllSpans().find((span) => span.name === "daemon.runtime.turn");
+    assert.equal(turnSpan?.attrs?.runtime_error_class, "InputTooLargeError");
+    assert.equal(turnSpan?.attrs?.runtime_error_http_status, 400);
+    assert.equal(traceRows(sink).filter((row) => row.name === "daemon.agent.runtime_error_fingerprint_fence").length, 1);
+  }, { tracer });
+});
+
 // A refusal is shown once per turn as an error, but the runtime did not fail:
 // three in a row never trip the fence, take no delivery backoff, and the agent
 // keeps running. The lines are Claude Code 2.1.322's (an API-error notice with
@@ -4228,6 +4354,53 @@ test("agent-start: a start that lands mid-spawn rebinds the running process to i
   });
 });
 
+// ===========================================================================
+// Messages that arrive while a legacy start is being prepared, after its first
+// input was planned (prod: B, C, D queued_during_start and acked 0.5s after
+// wake A; the first input held only A and B, C, D never reached the model).
+// The start drained the starting inbox and dropped what the plan did not see.
+// Teeth: discard drainOnSpawn's late messages again -> B and C missing -> RED.
+// ===========================================================================
+test("agent-start: messages buffered while the spawn is being prepared reach the started process", async () => {
+  const { sink, tracer } = makeDeterministicTracer();
+  await withManager(async ({ manager, driver }) => {
+    const realBuildSpawnConfig = (manager as any).buildSpawnConfig.bind(manager);
+    let releaseSpawnConfig!: () => void;
+    const spawnConfigGate = new Promise<void>((resolve) => { releaseSpawnConfig = resolve; });
+    let spawnConfigEntered!: () => void;
+    const enteredSpawnConfig = new Promise<void>((resolve) => { spawnConfigEntered = resolve; });
+    (manager as any).buildSpawnConfig = async (agentId: string, config: AgentConfig) => {
+      spawnConfigEntered();
+      await spawnConfigGate;
+      return realBuildSpawnConfig(agentId, config);
+    };
+
+    const wakeA = makeMessage("message A", { message_id: "m-a", seq: 1 });
+    const lateB = makeMessage("message B", { message_id: "m-b", seq: 2 });
+    const lateC = makeMessage("message C", { message_id: "m-c", seq: 3 });
+    const started = manager.startAgent("agent-1", makeConfig(), wakeA);
+    await enteredSpawnConfig;
+    assert.equal(await manager.deliverMessage("agent-1", lateB), true);
+    assert.equal(await manager.deliverMessage("agent-1", lateC), true);
+    assert.deepEqual(deliveryOutcomes(sink), ["queued_during_start", "queued_during_start"]);
+    releaseSpawnConfig();
+    assert.equal(await started, "started");
+    await flush();
+
+    assert.equal(driver.spawnCalls.length, 1);
+    assert.equal((manager as any).startingInboxes.values("agent-1").length, 0, "nothing is left in the starting inbox");
+    const ap = getProcess(manager, "agent-1");
+    // A fresh session takes no input until its first turn ends: B and C wait
+    // in the live process's inbox behind A, as any message arriving during
+    // that turn does (written once the session is ready or at the turn end).
+    assert.deepEqual(ap.inbox.map((message: AgentMessage) => message.content), ["message A", "message B", "message C"]);
+    assert.deepEqual(deliveryOutcomes(sink).slice(2), ["queued_before_session", "queued_before_session"], "delivered to the live process, not into another start");
+    const late = traceRows(sink).filter((row) => row.name === "daemon.agent.start.late_starting_inbox_delivered");
+    assert.equal(late.length, 1);
+    assert.equal(late[0]?.attrs?.late_messages_count, 2);
+  }, { tracer });
+});
+
 test("agent-start entry dedup: already-queued agent → start.ignored{already_queued}, not double-queued", async () => {
   const { sink, tracer } = makeDeterministicTracer();
   await withManager(async ({ manager }) => {
@@ -4988,7 +5161,7 @@ test("runtime rate-limit telemetry remains diagnostic without publishing account
 
 const QUOTA_AGENT_ID = "6b1e2f3a-4c5d-4e6f-8a9b-0c1d2e3f4a5b";
 
-test("a Claude quota reading reaches the manager's provider quota store, traces its change, and goes with the workspace", async () => {
+test("a Claude quota reading reaches the provider quota store the manager holds, traces its change, and goes with the workspace", async () => {
   const { sink, tracer } = makeDeterministicTracer();
   const nowMs = 1_791_800_000_000;
   await withManager(async ({ driver, manager, dataDir }) => {
@@ -5003,8 +5176,8 @@ test("a Claude quota reading reaches the manager's provider quota store, traces 
     }]);
     driver.processes[0].stdout.emit("data", Buffer.from("quota-warning\n"));
     await flush();
-    assert.deepEqual(manager.providerQuota.quotaFor(QUOTA_AGENT_ID), { state: "near_exhausted", utilization: 0.94 });
-    assert.equal(manager.providerQuota.reading(QUOTA_AGENT_ID)?.observedAtMs, nowMs, "read on the manager's clock");
+    assert.deepEqual(providerLimitsOf(manager).providerQuota.quotaFor(QUOTA_AGENT_ID), { state: "near_exhausted", utilization: 0.94 });
+    assert.equal(providerLimitsOf(manager).providerQuota.reading(QUOTA_AGENT_ID)?.observedAtMs, nowMs, "read on the manager's clock");
     const changed = traceRows(sink).filter((row) => row.name === "daemon.provider_quota.changed");
     assert.equal(changed.length, 1);
     assert.equal(changed[0]?.attrs?.state, "near_exhausted");
@@ -5012,10 +5185,10 @@ test("a Claude quota reading reaches the manager's provider quota store, traces 
     assert.equal(changed[0]?.attrs?.rate_limit_type, "seven_day");
 
     await manager.stopAgent(QUOTA_AGENT_ID);
-    assert.deepEqual(manager.providerQuota.quotaFor(QUOTA_AGENT_ID), { state: "near_exhausted", utilization: 0.94 }, "account quota outlives the process");
+    assert.deepEqual(providerLimitsOf(manager).providerQuota.quotaFor(QUOTA_AGENT_ID), { state: "near_exhausted", utilization: 0.94 }, "account quota outlives the process");
     await mkdir(path.join(dataDir, QUOTA_AGENT_ID), { recursive: true });
-    assert.equal(await manager.deleteWorkspaceDirectory(QUOTA_AGENT_ID), true);
-    assert.equal(manager.providerQuota.quotaFor(QUOTA_AGENT_ID), undefined, "forgotten with the agent's workspace");
+    assert.equal(await workspacesOf(manager).deleteWorkspaceDirectory(QUOTA_AGENT_ID), true);
+    assert.equal(providerLimitsOf(manager).providerQuota.quotaFor(QUOTA_AGENT_ID), undefined, "forgotten with the agent's workspace");
   }, { tracer });
 });
 
@@ -5026,12 +5199,12 @@ test("starting an agent records its server as the workspace owner, and the works
     const marker = JSON.parse(await readFile(path.join(dataDir, ".agent-state", agentId, "workspace-owner.json"), "utf8"));
     assert.equal(marker.serverId, "server-a");
 
-    assert.equal(await manager.deleteWorkspaceDirectory(agentId), false, "a running agent's workspace is kept");
-    assert.equal(await manager.deleteWorkspaceDirectory(agentId.toUpperCase()), false, "in any letter case");
+    assert.equal(await workspacesOf(manager).deleteWorkspaceDirectory(agentId), false, "a running agent's workspace is kept");
+    assert.equal(await workspacesOf(manager).deleteWorkspaceDirectory(agentId.toUpperCase()), false, "in any letter case");
     await stat(path.join(dataDir, agentId));
 
     await manager.stopAgent(agentId);
-    assert.equal(await manager.deleteWorkspaceDirectory(agentId), true, "its own server deletes it once it stopped");
+    assert.equal(await workspacesOf(manager).deleteWorkspaceDirectory(agentId), true, "its own server deletes it once it stopped");
     await assert.rejects(stat(path.join(dataDir, agentId)));
   }, { connectedServerId: () => "server-a" });
 });
@@ -5866,6 +6039,68 @@ test("task #353: a cold start after a missing resume session carries the queued 
     assert.equal((manager as any).startingInboxes.count("agent-1"), 2, "both queued deliveries are buffered for the new start");
     assert.deepEqual(droppedOnExit(sink), [], "carried, so nothing is recorded as dropped");
   }, { tracer });
+});
+
+test("#oar-raft:#48: Claude result/error_during_execution [error, telemetry, turn_end] preserves missing-session error across turn_end and cold-starts on attempt 1", async () => {
+  onTestFinished(installManagedRunnerCredentialFetch({ mint: "outstanding" }));
+  const sink = new MemoryTraceSink();
+  const tracer = new BasicTracer({ sink });
+  await withManager(async ({ driver, manager, sent }) => {
+    await manager.startAgent("agent-1", makeConfig({ sessionId: "session-missing-real" }));
+    const normalizer = new ClaudeEventNormalizer();
+    const realClaudeLine = JSON.stringify({
+      type: "result",
+      subtype: "error_during_execution",
+      is_error: true,
+      duration_ms: 120,
+      num_turns: 0,
+      total_cost_usd: 0,
+      errors: ["No conversation found with session ID: session-missing-real"],
+    });
+    const parsed = normalizer.normalizeLine(realClaudeLine);
+    assert.ok(parsed.some((e) => e.kind === "error"), "normalizer emits error");
+    assert.ok(parsed.some((e) => e.kind === "turn_end"), "normalizer emits turn_end after error");
+
+    driver.parsedLines.set("real-missing-result", parsed);
+    driver.processes[0].stdout.emit("data", Buffer.from("real-missing-result\n"));
+    driver.processes[0].emit("exit", 1, null);
+    driver.processes[0].emit("close", 1, null);
+
+    await waitFor(
+      () => sent.some((msg) => msg.type === "agent:session:invalidate" && msg.sessionId === "session-missing-real" && msg.reason === "missing"),
+      "immediate missing-session invalidation on attempt 1",
+    );
+    await flush();
+    const exitPlans = traceRows(sink).filter((row) => row.name === "daemon.agent.exit.planned");
+    assert.equal(exitPlans.length, 1);
+    assert.equal(exitPlans[0]?.attrs?.plan_kind, "resume_failed");
+    assert.equal(exitPlans[0]?.attrs?.plan_session, "new:resume_failed");
+  }, { tracer });
+});
+
+test("#oar-raft:#48: subsequent real progress after an error-ended turn_end still clears DecisionErrorWindow", async () => {
+  await withManager(async ({ driver, manager }) => {
+    await manager.startAgent("agent-1", makeConfig({ sessionId: "session-recover-1" }));
+    const ap = getProcess(manager, "agent-1");
+    const normalizer = new ClaudeEventNormalizer();
+    const failedTurn = normalizer.normalizeLine(JSON.stringify({
+      type: "result",
+      subtype: "error_during_execution",
+      is_error: true,
+      duration_ms: 80,
+      num_turns: 0,
+      errors: ["transient turn error"],
+    }));
+    driver.parsedLines.set("failed-turn", failedTurn);
+    driver.processes[0].stdout.emit("data", Buffer.from("failed-turn\n"));
+    await flush();
+    assert.deepEqual(ap.decisionErrorWindow.currentErrorCandidates(), ["transient turn error"]);
+
+    driver.parsedLines.set("next-turn-text", [{ kind: "text", text: "recovered output" }]);
+    driver.processes[0].stdout.emit("data", Buffer.from("next-turn-text\n"));
+    await flush();
+    assert.deepEqual(ap.decisionErrorWindow.currentErrorCandidates(), []);
+  });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -7765,4 +8000,266 @@ test("app Inbox notice: an item removed and minted again is announced again, als
     await flush();
     assert.equal(notices().length, 3, "and once only");
   }, { tracer, appInboxForAgent: () => store });
+});
+
+test("#triage:#601 A6/B9: immediate Claude start failure without stderr emits phase=session_init and 'run claude' hint (preserved across turn_end)", async () => {
+  const { sink, tracer, traceId } = makeDeterministicTracer();
+  await withManager(async ({ driver, manager, sent }) => {
+    await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1" }));
+    await flush();
+
+    driver.parsedLines.set("init-line", [{ kind: "session_init", sessionId: "session-1" }]);
+    driver.parsedLines.set("empty-fail-line", [
+      { kind: "error", message: "Execution failed", nativeReasonPresent: false, reasonProvenance: "daemon_fallback" },
+      { kind: "turn_end", sessionId: "session-1" },
+    ]);
+    driver.processes[0].stdout.emit("data", Buffer.from("init-line\n"));
+    driver.processes[0].stdout.emit("data", Buffer.from("empty-fail-line\n"));
+    await flush();
+
+    const turnSpan = traceRows(sink, traceId).find((row) => row.name === "daemon.runtime.turn");
+    assert.ok(turnSpan);
+    assert.equal(turnSpan.attrs?.phase, "session_init");
+    assert.equal(turnSpan.attrs?.stderr_present, false);
+    assert.equal(turnSpan.attrs?.stderr_lines_count, 0);
+    assert.equal(turnSpan.attrs?.runtime_error_class, "RuntimeError");
+
+    const spanEvents = turnSpan.events ?? [];
+    const receivedError = spanEvents.find((ev) => ev.name === "runtime.event.received" && ev.attrs?.kind === "error");
+    assert.equal(receivedError?.attrs?.phase, "session_init");
+    assert.equal(receivedError?.attrs?.runtime_error_class, "RuntimeError");
+    assert.equal(receivedError?.attrs?.turn_reason, "unclassified_runtime_error");
+
+    const runtimeErrorEvent = spanEvents.find((ev) => ev.name === "runtime.error");
+    assert.equal(runtimeErrorEvent?.attrs?.phase, "session_init");
+    assert.equal(runtimeErrorEvent?.attrs?.stderr_present, false);
+
+    const errorActivities = sent.filter(
+      (msg): msg is Extract<MachineToServerMessage, { type: "agent:activity" }> =>
+        msg.type === "agent:activity" && msg.detailKind === "runtime_error",
+    );
+    assert.equal(errorActivities.length, 2, "live error frame + turn_end visible frame");
+    for (const activity of errorActivities) {
+      assert.match(
+        activity.detail,
+        /Claude Code failed immediately after starting without returning a reason\. Run `claude` on this machine to check login and usage limits, then retry\./,
+      );
+    }
+  }, { tracer });
+});
+
+test("#triage:#601 A6/B9: immediate Claude 'Execution failed' classifies stderr auth error, upgrades requiredAction, and scrubs stderr_excerpt", async () => {
+  const { sink, tracer, traceId } = makeDeterministicTracer();
+  await withManager(async ({ driver, manager, sent }) => {
+    await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1" }));
+    await flush();
+
+    // Stderr emitted even before session_init must still be classified when the immediate error arrives.
+    driver.processes[0].stderr.emit(
+      "data",
+      Buffer.from("Error: Not logged in at /Users/alice/.claude.json with Bearer sk-ant-secret1234567890\n"),
+    );
+    driver.parsedLines.set("init-line", [{ kind: "session_init", sessionId: "session-1" }]);
+    driver.parsedLines.set("empty-fail-line", [
+      { kind: "error", message: "Execution failed", nativeReasonPresent: false, reasonProvenance: "daemon_fallback" },
+      { kind: "turn_end", sessionId: "session-1" },
+    ]);
+    driver.processes[0].stdout.emit("data", Buffer.from("init-line\n"));
+    driver.processes[0].stdout.emit("data", Buffer.from("empty-fail-line\n"));
+    await flush();
+
+    const turnSpan = traceRows(sink, traceId).find((row) => row.name === "daemon.runtime.turn");
+    assert.ok(turnSpan);
+    assert.equal(turnSpan.attrs?.phase, "session_init");
+    assert.equal(turnSpan.attrs?.runtime_error_class, "AuthError");
+    assert.equal(turnSpan.attrs?.turn_reason, "auth_failed");
+    assert.equal(turnSpan.attrs?.runtime_error_class_source, "stderr");
+    assert.equal(turnSpan.attrs?.credential_invalid_source, "stderr");
+    assert.equal(turnSpan.attrs?.stderr_present, true);
+    assert.equal(turnSpan.attrs?.stderr_lines_count, 1);
+    assert.equal(turnSpan.attrs?.stderr_class, "AuthError");
+    assert.equal(turnSpan.attrs?.stderr_reason, "auth_failed");
+    assert.equal(Object.hasOwn(turnSpan.attrs ?? {}, "stderr_excerpt"), false);
+
+    const spanEvents = turnSpan.events ?? [];
+    const runtimeErrorEvent = spanEvents.find((ev) => ev.name === "runtime.error");
+    assert.equal(runtimeErrorEvent?.attrs?.phase, "session_init");
+    assert.equal(runtimeErrorEvent?.attrs?.stderr_class, "AuthError");
+    assert.equal(runtimeErrorEvent?.attrs?.credential_invalid_source, "stderr");
+    assert.equal(runtimeErrorEvent?.attrs?.runtime_error_fingerprint, turnSpan.attrs?.runtime_error_fingerprint);
+    const recordedCredentialInvalid = traceRows(sink).find((row) => row.name === "daemon.agent.credential_invalid.recorded");
+    assert.equal(recordedCredentialInvalid?.attrs?.credential_invalid_source, "stderr");
+    const excerpt = String(runtimeErrorEvent?.attrs?.stderr_excerpt ?? "");
+    assert.match(excerpt, /Not logged in/);
+    assert.match(excerpt, /\[REDACTED_PATH\]/);
+    assert.match(excerpt, /Bearer \[REDACTED_TOKEN\]/);
+    assert.equal(excerpt.includes("alice"), false);
+    assert.equal(excerpt.includes("sk-ant-secret1234567890"), false);
+
+    const errorActivities = sent.filter(
+      (msg): msg is Extract<MachineToServerMessage, { type: "agent:activity" }> =>
+        msg.type === "agent:activity" && msg.detailKind === "runtime_error",
+    );
+    assert.equal(errorActivities.length, 2, "live credential error + turn_end preserved credential error");
+    for (const activity of errorActivities) {
+      assert.match(activity.detail, /Claude Code is not logged in on this machine/);
+      assert.equal(activity.runtimeError?.errorClass, "AuthError");
+      assert.equal(activity.runtimeError?.errorReason, "auth_failed");
+      assert.equal(activity.runtimeError?.requiredAction, "user_reauth");
+      assert.equal(activity.runtimeError?.fingerprint, turnSpan.attrs?.runtime_error_fingerprint, "span, event, and activity fingerprints match");
+    }
+  }, { tracer });
+});
+
+test("#triage:#601 B9: incidental auth stderr does NOT poison credential hold when runtime returned a specific native error", async () => {
+  const { sink, tracer, traceId } = makeDeterministicTracer();
+  await withManager(async ({ driver, manager, sent }) => {
+    await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1" }));
+    await flush();
+
+    driver.processes[0].stderr.emit("data", Buffer.from("mcp-helper: Error: Not logged in\n"));
+    driver.parsedLines.set("native-err", [
+      { kind: "error", message: "MCP server failed" },
+      { kind: "turn_end", sessionId: "session-1" },
+    ]);
+    driver.processes[0].stdout.emit("data", Buffer.from("native-err\n"));
+    await flush();
+
+    const turnSpan = traceRows(sink, traceId).find((row) => row.name === "daemon.runtime.turn");
+    assert.ok(turnSpan);
+    assert.equal(turnSpan.attrs?.runtime_error_class, "RuntimeError", "specific native error is not overridden by stderr");
+    assert.equal(turnSpan.attrs?.stderr_class, "AuthError", "stderr_class is still recorded for trace visibility");
+    assert.equal(turnSpan.attrs?.runtime_error_class_source, undefined);
+
+    const errorActivity = sent.find(
+      (msg): msg is Extract<MachineToServerMessage, { type: "agent:activity" }> =>
+        msg.type === "agent:activity" && msg.detailKind === "runtime_error",
+    );
+    assert.ok(errorActivity);
+    assert.equal(errorActivity.detail, "MCP server failed");
+    assert.equal(errorActivity.runtimeError?.requiredAction, undefined, "incidental stderr must not trigger credential invalidation");
+  }, { tracer });
+});
+
+test("#triage:#601 B9: after model output (phase=turn), auth-looking stderr with generic error sets trace class and visible message but NOT a credential hold", async () => {
+  const { sink, tracer, traceId } = makeDeterministicTracer();
+  await withManager(async ({ driver, manager, sent }) => {
+    await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1" }));
+    await flush();
+
+    // 1. Model output proves the credential works -> phase transitions to "turn".
+    driver.parsedLines.set("ok-turn", [
+      { kind: "text", text: "Hello from Claude" },
+      { kind: "turn_end", sessionId: "session-1" },
+    ]);
+    driver.processes[0].stdout.emit("data", Buffer.from("ok-turn\n"));
+    await flush();
+
+    // 2. Next turn emits an auth-looking stderr line (e.g. from an MCP server/hook)
+    //    followed by a generic "Execution failed".
+    driver.processes[0].stderr.emit("data", Buffer.from("mcp-helper: HTTP 401 Unauthorized\n"));
+    driver.parsedLines.set("post-output-fail", [
+      { kind: "error", message: "Execution failed", nativeReasonPresent: false, reasonProvenance: "daemon_fallback" },
+      { kind: "turn_end", sessionId: "session-1" },
+    ]);
+    driver.processes[0].stdout.emit("data", Buffer.from("post-output-fail\n"));
+    await flush();
+
+    // No credential hold on the ledger or recorded event.
+    assert.equal(
+      traceRows(sink).some((row) => row.name === "daemon.agent.credential_invalid.recorded"),
+      false,
+      "post-output stderr must not record a credential hold",
+    );
+    const ap = getProcess(manager, "agent-1");
+    assert.equal((manager as any).credentialInvalidHold("agent-1", ap.config), undefined, "credential must not be held");
+
+    // Trace class and visible message still reflect the stderr.
+    const runtimeErrorAttrs: Array<Record<string, unknown> | undefined> = [
+      ...traceRows(sink, traceId)
+        .flatMap((span) => span.events ?? [])
+        .filter((ev) => ev.name === "runtime.error")
+        .map((ev) => ev.attrs),
+      ...traceRows(sink)
+        .filter((row) => row.name === "daemon.runtime.error")
+        .map((row) => row.attrs),
+    ];
+    const latestErr = runtimeErrorAttrs.at(-1)!;
+    assert.equal(latestErr?.phase, "turn");
+    assert.equal(latestErr?.runtime_error_class, "AuthError");
+    assert.equal(latestErr?.stderr_class, "AuthError");
+    assert.equal(latestErr?.credential_invalid_source, undefined);
+
+    const errorActivities = sent.filter(
+      (msg): msg is Extract<MachineToServerMessage, { type: "agent:activity" }> =>
+        msg.type === "agent:activity" && msg.detailKind === "runtime_error",
+    );
+    assert.equal(errorActivities.length, 2, "live error + turn_end visible state");
+    for (const activity of errorActivities) {
+      assert.equal(activity.detail, "mcp-helper: HTTP 401 Unauthorized");
+      assert.equal(activity.runtimeError?.requiredAction, undefined, "no user_reauth action on post-output stderr");
+    }
+  }, { tracer });
+});
+
+test("#triage:#601 A6/B9: immediate failure with unclassified stderr includes scrubbed detail + 'run claude' hint, and clean turn_end clears turnStderr for phase=turn", async () => {
+  const { sink, tracer, traceId } = makeDeterministicTracer();
+  await withManager(async ({ driver, manager, sent }) => {
+    await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1" }));
+    await flush();
+
+    // 1. Immediate start failure with unclassified stderr.
+    driver.processes[0].stderr.emit("data", Buffer.from("Fatal: broken profile at /Users/bob/settings.json\n"));
+    driver.parsedLines.set("fail-1", [
+      { kind: "error", message: "Execution failed", nativeReasonPresent: false, reasonProvenance: "daemon_fallback" },
+      { kind: "turn_end", sessionId: "session-1" },
+    ]);
+    driver.processes[0].stdout.emit("data", Buffer.from("fail-1\n"));
+    await flush();
+
+    const firstError = sent.filter(
+      (msg): msg is Extract<MachineToServerMessage, { type: "agent:activity" }> =>
+        msg.type === "agent:activity" && msg.detailKind === "runtime_error",
+    ).at(-1)!;
+    assert.match(firstError.detail, /Claude Code failed immediately after starting \(Fatal: broken profile at \[REDACTED_PATH\]\)\./);
+    assert.match(firstError.detail, /Run `claude` on this machine to check login and usage limits, then retry\./);
+    assert.equal(firstError.detail.includes("bob"), false);
+
+    // 2. Subsequent turn succeeds with model output (plus noisy stderr) -> turn_end clears turnStderr.
+    driver.processes[0].stderr.emit("data", Buffer.from("Error: Not logged in (transient warning)\n"));
+    driver.parsedLines.set("ok-turn", [
+      { kind: "text", text: "Hello!" },
+      { kind: "turn_end", sessionId: "session-1" },
+    ]);
+    driver.processes[0].stdout.emit("data", Buffer.from("ok-turn\n"));
+    await flush();
+
+    // 3. A later turn fails with no new stderr -> phase="turn", stderr_present=false, and NOT misclassified by turn 2's stderr.
+    driver.parsedLines.set("fail-2", [
+      { kind: "error", message: "Execution failed", nativeReasonPresent: false, reasonProvenance: "daemon_fallback" },
+      { kind: "turn_end", sessionId: "session-1" },
+    ]);
+    driver.processes[0].stdout.emit("data", Buffer.from("fail-2\n"));
+    await flush();
+
+    const runtimeErrorAttrs: Array<Record<string, unknown> | undefined> = [
+      ...traceRows(sink, traceId)
+        .flatMap((span) => span.events ?? [])
+        .filter((ev) => ev.name === "runtime.error")
+        .map((ev) => ev.attrs),
+      ...traceRows(sink)
+        .filter((row) => row.name === "daemon.runtime.error")
+        .map((row) => row.attrs),
+    ];
+    const latestErr = runtimeErrorAttrs.at(-1)!;
+    assert.equal(latestErr?.phase, "turn");
+    assert.equal(latestErr?.stderr_present, false);
+    assert.equal(latestErr?.runtime_error_class, "RuntimeError");
+
+    const latestActivity = sent.filter(
+      (msg): msg is Extract<MachineToServerMessage, { type: "agent:activity" }> =>
+        msg.type === "agent:activity" && msg.detailKind === "runtime_error",
+    ).at(-1)!;
+    assert.equal(latestActivity.detail, "Execution failed", "post-output turn error must not show immediate-start-failure hint");
+  }, { tracer });
 });

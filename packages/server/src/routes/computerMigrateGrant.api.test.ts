@@ -369,6 +369,18 @@ test("a migrate token never takes over a Computer someone else attached: a machi
       const refused = await adopt(app, token, { serverSlug: server.slug, daemonId });
       assert.equal(refused.status, 409, `${daemonId}: ${JSON.stringify(refused.body)}`);
       assert.equal(refused.body.code, "legacy_machine_key_migrated");
+      // The approver is a member: told why, by whom, and never to run attach.
+      assert.equal(refused.body.reason, "attached_by_other");
+      assert.deepEqual(refused.body.detail, {
+        serverName: "Alpha Co",
+        computerName: daemonId === theirs.machine.id ? "their-daemon" : "attached-computer",
+        attachedByName: "Migrate Tester",
+        agentCount: 0,
+        canReattach: false,
+      });
+      assert.match(refused.body.error, /attached by Migrate Tester/);
+      assert.match(refused.body.error, /Don't run attach/);
+      assert.doesNotMatch(refused.body.error, /use .*attach/i);
     }
     assert.equal((await findComputerByApiKeyWithReason(moved.body.apiKey)).ok, true, "the member's Computer key still works");
     assert.equal((await findComputerByApiKeyWithReason(attached.body.apiKey)).ok, true, "the attached Computer's key still works");
@@ -378,6 +390,92 @@ test("a migrate token never takes over a Computer someone else attached: a machi
       .where(and(eq(integrationAuditEvents.serverId, server.id), eq(integrationAuditEvents.eventType, "computer.key_rotated")));
     assert.equal(rotations.length, 0, "no key was rotated");
     assert.equal(mailbox.length, 1, "nobody else was mailed");
+  });
+});
+
+/** The owner moves their own old daemon with a migrate token, then revokes its Computer from the web: migrated, nothing live. */
+async function movedMachineWithRevokedComputer(app: App, bearer: string, serverId: string, serverSlug: string, registrantId: string) {
+  const legacy = await registerMachine(serverId, registrantId, "my-daemon");
+  const own = await migrateToken(app, bearer, serverId);
+  const moved = await adopt(app, own.token, { serverSlug, daemonId: legacy.machine.id });
+  assert.equal(moved.status, 201, JSON.stringify(moved.body));
+  const revoke = await fetch(`${app.baseUrl}/api/servers/${serverId}/machines/${legacy.machine.id}/revoke-computer-key`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${bearer}`, "X-Server-Id": serverId },
+    body: "{}",
+  });
+  assert.equal(revoke.status, 200, await revoke.text());
+  return { legacy, oldComputerId: moved.body.computerId as string };
+}
+
+function reattachAudits(serverId: string) {
+  return getDb().select().from(integrationAuditEvents)
+    .where(and(eq(integrationAuditEvents.serverId, serverId), eq(integrationAuditEvents.eventType, "computer.reattached_after_revoke")));
+}
+
+test("an owner's migrate token re-attaches a moved machine whose Computer was revoked: a new Computer on the same machine, the grant consumed", async () => {
+  await withApp(async (app) => {
+    const { id: ownerId, bearer } = await seedUser();
+    const server = await createServer("Alpha Co", `alpha-${randomUUID()}`, ownerId);
+    const { legacy, oldComputerId } = await movedMachineWithRevokedComputer(app, bearer, server.id, server.slug, ownerId);
+
+    // What `raft-computer setup --machine` in a terminal sends: a migrate token, by the machine's id.
+    const { token, userCode } = await migrateToken(app, bearer, server.id);
+    const reattached = await adopt(app, token, { serverSlug: server.slug, daemonId: legacy.machine.id });
+    assert.equal(reattached.status, 201, JSON.stringify(reattached.body));
+    assert.equal(reattached.body.machineId, legacy.machine.id);
+    assert.equal(reattached.body.resumed, false);
+    assert.notEqual(reattached.body.computerId, oldComputerId);
+    assert.equal((await findComputerByApiKeyWithReason(reattached.body.apiKey)).ok, true);
+
+    const grant = await grantRow(userCode);
+    assert.equal(grant?.status, "consumed");
+    assert.equal(grant?.consumedComputerId, reattached.body.computerId);
+    const [computer] = await getDb()
+      .select({ grantId: computers.keyIssuedByGrantId, family: computers.keyIssuedBySessionFamilyId, by: computers.attachedByUserId, machineId: computers.machineId })
+      .from(computers).where(eq(computers.id, reattached.body.computerId));
+    assert.deepEqual(computer, { grantId: grant!.id, family: null, by: ownerId, machineId: legacy.machine.id });
+
+    const audits = await reattachAudits(server.id);
+    assert.equal(audits.length, 1);
+    assert.equal(audits[0]!.actorId, ownerId);
+    assert.equal(audits[0]!.targetId, reattached.body.computerId);
+    assert.deepEqual(audits[0]!.metadata, {
+      machineId: legacy.machine.id,
+      machineName: "my-daemon",
+      computerId: reattached.body.computerId,
+      computerName: "my-daemon",
+      via: "migrate_grant",
+      grantId: grant!.id,
+      actorRole: "owner",
+    });
+  });
+});
+
+test("a migrate token whose approver is a member does not re-attach a moved machine whose Computer was revoked, even their own", async () => {
+  await withApp(async (app) => {
+    const { id: ownerId, bearer: ownerBearer } = await seedUser();
+    const { id: memberId, bearer: memberBearer } = await seedUser();
+    const server = await createServer("Alpha Co", `alpha-${randomUUID()}`, ownerId);
+    await getDb().insert(serverMembers).values({ serverId: server.id, userId: memberId, role: "admin" });
+    // The member's own old daemon, moved by the owner and then revoked.
+    const { legacy } = await movedMachineWithRevokedComputer(app, ownerBearer, server.id, server.slug, memberId);
+
+    // Approved while admin, a member when the token is used: the role is read at adoption.
+    const { token, userCode } = await migrateToken(app, memberBearer, server.id);
+    await getDb().update(serverMembers).set({ role: "member" }).where(and(eq(serverMembers.serverId, server.id), eq(serverMembers.userId, memberId)));
+    for (const body of [
+      { serverSlug: server.slug, daemonId: legacy.machine.id },
+      { serverSlug: server.slug, legacyMachineId: legacy.machine.id, apiKeyFingerprint: extractApiKeyFingerprint(legacy.apiKey) },
+    ]) {
+      const refused = await adopt(app, token, body);
+      assert.equal(refused.status, 403, JSON.stringify(refused.body));
+      assert.equal(refused.body.code, "requires_admin");
+    }
+    assert.equal((await grantRow(userCode))?.status, "approved", "the refusals leave the grant unused");
+    const rows = await getDb().select({ id: computers.id }).from(computers).where(eq(computers.machineId, legacy.machine.id));
+    assert.equal(rows.length, 1, "no new Computer row");
+    assert.equal((await reattachAudits(server.id)).length, 0);
   });
 });
 

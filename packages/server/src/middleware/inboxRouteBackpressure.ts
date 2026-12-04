@@ -71,6 +71,7 @@ export const inboxRouteBackpressureMiddleware: RequestHandler = async (req, res,
     if (error.reason === "request_aborted") return;
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Retry-After", "1");
+    // refusal-ok: top-level `reason` (queue_full / queue_timeout), which refuse() cannot carry
     res.status(429).json({
       code: error.code,
       error: "Inbox is busy; retry later",

@@ -12,17 +12,22 @@ export type AuthSessionIssuedFlow =
   | "device_auth"
   | "app_login"
   | "mobile_oauth"
-  | "social_oauth";
+  | "social_oauth"
+  | "sso_login";
 
 export function recordAuthSessionIssuedTrace(input: {
   flow: AuthSessionIssuedFlow;
   userId: string;
   sessionId: string;
+  accessTokenTtlSeconds?: number;
 }): void {
   addTraceEvent("auth.session.issued", {
     flow: input.flow,
     user_id: input.userId,
     session_id: input.sessionId,
+    ...(typeof input.accessTokenTtlSeconds === "number" && Number.isFinite(input.accessTokenTtlSeconds)
+      ? { access_token_ttl_seconds: input.accessTokenTtlSeconds }
+      : {}),
   });
 }
 
@@ -82,6 +87,7 @@ export function recordAuthRefreshTrace(
     authRefreshInstallationId?: string;
     refreshToken?: unknown;
     userAgent?: string;
+    accessTokenTtlSeconds?: number;
   } = {},
 ): void {
   const superseded = replayTrace?.superseded;
@@ -95,6 +101,9 @@ export function recordAuthRefreshTrace(
     ...(refreshed ? {
       user_id: refreshed.userId,
       session_id: refreshed.sessionId,
+      ...(typeof opts.accessTokenTtlSeconds === "number" && Number.isFinite(opts.accessTokenTtlSeconds)
+        ? { access_token_ttl_seconds: opts.accessTokenTtlSeconds }
+        : {}),
     } : {
       rejected_refresh_fp: rejectedRefreshFingerprint(opts.refreshToken),
       requester_class: refreshRequesterClass(opts.userAgent),

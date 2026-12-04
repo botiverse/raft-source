@@ -2,11 +2,12 @@ import { useEffect, useRef } from "react";
 import type { ReactNode } from "react";
 import type { DesktopWebPreviewTabsBridge } from "@botiverse/raft-shared";
 
+import { NATIVE_BROWSER_ATTRIBUTE } from "../../utils/externalLeave";
 import { setBrowserShowing } from "./browserViews";
 import { useNativeViewPlaceholder } from "./useNativeViewPlaceholder";
 
 /**
- * Where the built-in browser's pages show (desktop_web_preview_view_v0, a
+ * Where the built-in browser's pages show (a
  * shell with tabs): one placeholder for every tab, over which the shell lays
  * the native view of the tab in front (browserViews.ts decides which exist
  * and which shows; this only says the browser's panel is on screen, where,
@@ -22,7 +23,8 @@ export function DesktopBrowserView({ bridge, conversationId, tabId, title, child
   children?: ReactNode;
 }) {
   const placeholderRef = useRef<HTMLDivElement | null>(null);
-  const { covered, snapshot } = useNativeViewPlaceholder(placeholderRef, bridge, tabId);
+  // An empty tab (`children`) has no view under the placeholder: nothing to cut a hole for while it is covered.
+  const { covered, snapshot } = useNativeViewPlaceholder(placeholderRef, bridge, tabId, children === undefined || children === null);
   // After the box and the visibility above: the view shows where the placeholder is.
   useEffect(() => {
     setBrowserShowing(conversationId, true);
@@ -35,6 +37,7 @@ export function DesktopBrowserView({ bridge, conversationId, tabId, title, child
       aria-label={title}
       role="region"
       data-testid="web-preview-native"
+      {...{ [NATIVE_BROWSER_ATTRIBUTE]: "" }}
       data-tab={tabId}
       data-covered={covered ? "" : undefined}
     >

@@ -15,6 +15,7 @@ import {
   updateChannel,
   updateServer,
 } from "./index";
+import { opError } from "./outcome";
 
 type Call = { method: string; path: string; body: unknown };
 
@@ -187,21 +188,20 @@ test("a 403 with no next action from the Server still says it is a permission pr
   assert.notEqual(conflict.ok ? null : conflict.error.nextAction, ADMIN_PERMISSION_NEXT_ACTION);
 });
 
-test("known non-role 403 codes get their own next action, not the role sentence", async () => {
+test("a coded 403 keeps the Server's sentence and step; only a codeless 403 gets the role step", async () => {
   const serverInfo = { runtimeContext: { agentId: "agent-1", serverId: "server-1" }, channels: [{ id: DESIGN_ID, name: "design", joined: false, type: "channel" }, { id: "44444444-4444-4444-8444-444444444444", name: "all", joined: true, type: "channel" }], agents: [], humans: [] };
-  const refusal = (code: string) => client((path) => path.startsWith("/internal/agent-api/server")
+  const refusal = (code: string, error: string) => client((path) => path.startsWith("/internal/agent-api/server")
     ? Response.json(serverInfo)
-    : Response.json({ error: "refused", code }, { status: 403 }));
+    : Response.json({ error, code }, { status: 403 }));
 
-  const outside = await updateChannel(refusal("channel_membership_required"), { target: "#design", visibility: "private" }, { hints: "tool" });
-  assert.equal(outside.ok ? null : outside.error.nextAction, "Join the channel first (`channels_join`), then retry.");
+  const outside = await updateChannel(refusal("channel_membership_required", "You must be a member of this channel to change its visibility"), { target: "#design", visibility: "private" }, { hints: "tool" });
+  assert.equal(outside.ok ? null : outside.error.message, "You must be a member of this channel to change its visibility");
+  assert.notEqual(outside.ok ? null : outside.error.nextAction, ADMIN_PERMISSION_NEXT_ACTION);
 
-  const all = await updateChannel(refusal("all_channel_visibility_managed_separately"), { target: "#all", visibility: "private" });
-  assert.equal(all.ok ? null : all.error.nextAction, "Only a human can change #all's visibility, from channel settings or server settings.");
-
-  // An unknown code is left as the Server sent it.
-  const other = await updateChannel(refusal("something_else"), { target: "#design", name: "x" });
-  assert.notEqual(other.ok ? null : other.error.nextAction, ADMIN_PERMISSION_NEXT_ACTION);
+  const allSentence = "The #all channel cannot be hidden or restored by changing channel visibility. Only a human can do it, from channel settings or server settings.";
+  const all = await updateChannel(refusal("all_channel_visibility_managed_separately", allSentence), { target: "#all", visibility: "private" });
+  assert.equal(all.ok ? null : all.error.message, allSentence);
+  assert.equal(all.ok ? null : all.error.nextAction, opError("HTTP_ERROR").nextAction);
 });
 
 test("set-role: one request by handle, the CLI's text for changed and unchanged, and nothing sent for bad input", async () => {
@@ -234,9 +234,9 @@ test("set-role: one request by handle, the CLI's text for changed and unchanged,
 });
 
 // The same Server refusals the CLI's set-role test feeds `raft channel set-role`
-// (packages/cli/src/commands/channel/set-role.test.ts): CLI-style text is the
-// CLI's byte for byte, and the tool style names tools and arguments instead.
-test("set-role refusals keep the Server's code and sentence with the CLI's next step, in either hint style", async () => {
+// (packages/cli/src/commands/channel/set-role.test.ts): the Server's sentence and
+// step as sent (their codes are not listed), the step restyled for tools.
+test("set-role refusals are the Server's code, sentence and step as sent, in either hint style", async () => {
   const capability = client(() => Response.json({
     error: "You do not have permission to change channel member roles",
     code: "channel_capability_required",
@@ -246,11 +246,7 @@ test("set-role refusals keep the Server's code and sentence with the CLI's next 
   assert.ok(!cli.ok);
   assert.equal(cli.error.serverCode, "channel_capability_required");
   assert.equal(cli.error.message, "You do not have permission to change channel member roles");
-  assert.equal(cli.error.nextAction, 'Ask a channel admin of #engineering, or a server owner or admin, to change it. `raft channel members "#engineering"` shows who they are: `channel role=admin` marks a channel admin, `(owner)` and `(admin)` a server owner or admin.');
-  const tool = restyleDefaultNextAction(await setChannelMemberRole(capability, { target: "#engineering", agent: "@bot", role: "member" }, { hints: "tool" }), "tool");
-  assert.ok(!tool.ok);
-  assert.equal(tool.error.message, "You do not have permission to change channel member roles");
-  assert.equal(tool.error.nextAction, 'Ask a channel admin of #engineering, or a server owner or admin, to change it. `channels_members({ target: "#engineering" })` shows who they are: `channel role=admin` marks a channel admin, `(owner)` and `(admin)` a server owner or admin.');
+  assert.equal(cli.error.nextAction, "Ask a channel admin of #engineering, or a server owner or admin, to change it.");
 
   const members = RAFT_HINTS.channelMembers("#engineering");
   const notMember = client(() => Response.json({
@@ -262,12 +258,12 @@ test("set-role refusals keep the Server's code and sentence with the CLI's next 
   const user = await setChannelMemberRole(notMember, { target: "#engineering", user: "@scout", role: "admin" });
   assert.ok(!user.ok);
   assert.equal(user.error.serverCode, "channel_member_required");
-  assert.equal(user.error.message, "No person @scout is a member of #engineering (if @scout is an agent, use --agent @scout).");
+  assert.equal(user.error.message, "Target must already be a channel member");
   assert.equal(user.error.nextAction, 'raft channel members "#engineering"');
   assert.equal(user.next?.operation?.name, "channels.members");
   const agent = restyleDefaultNextAction(await setChannelMemberRole(notMember, { target: "#engineering", agent: "@ada", role: "admin" }, { hints: "tool" }), "tool");
   assert.ok(!agent.ok);
-  assert.equal(agent.error.message, 'No agent @ada is a member of #engineering (if @ada is a person, pass user: "@ada").');
+  assert.equal(agent.error.message, "Target must already be a channel member");
   assert.equal(agent.error.nextAction, 'channels_members({ target: "#engineering" })');
   assert.doesNotMatch(agent.text, /raft |--[a-z]/);
 

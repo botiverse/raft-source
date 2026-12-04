@@ -1,8 +1,8 @@
 import { TASK_DESCRIPTION_MAX_LENGTH, TASK_TITLE_MAX_LENGTH } from "@botiverse/raft-shared";
-import { Banner, BannerDescription, Button, Field, FieldError, Input, Textarea } from "@botiverse/raft-ui";
+import { Banner, BannerDescription, BannerTitle, Button, Field, FieldError, Input, Textarea, helperText } from "@botiverse/raft-ui";
 import { Pencil, TriangleAlert } from "lucide-react";
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
-import type { ChangeEvent, FocusEvent, KeyboardEvent, Ref } from "react";
+import type { ChangeEvent, FocusEvent, KeyboardEvent, ReactNode, Ref } from "react";
 import { useIntl } from "react-intl";
 
 import { useTaskStore } from "../../store/taskStore";
@@ -30,11 +30,13 @@ const EDIT_BUTTON_REVEAL_CLASS =
 
 /** The pencil beside the title or the description (an icon button with its name
  *  as tooltip and accessible label). */
-export function TaskHeadEditButton({ label, onClick, buttonRef, testId }: {
+export function TaskHeadEditButton({ label, onClick, buttonRef, testId, icon }: {
   label: string;
   onClick: () => void;
   buttonRef?: Ref<HTMLButtonElement>;
   testId: string;
+  /** The glyph (default: a pencil). Add a description uses its own. */
+  icon?: ReactNode;
 }) {
   return (
     <Tooltip content={label}>
@@ -48,7 +50,7 @@ export function TaskHeadEditButton({ label, onClick, buttonRef, testId }: {
         className={EDIT_BUTTON_REVEAL_CLASS}
         data-testid={testId}
       >
-        <Pencil aria-hidden />
+        {icon ?? <Pencil aria-hidden />}
       </Button>
     </Tooltip>
   );
@@ -62,6 +64,7 @@ type EditProblem =
 /** A 409 for a lost revision race carries `currentRevision` (PATCH
  *  /tasks/:id); any other 409 (a legacy card) does not. */
 function staleRevisionOf(err: unknown): { stale: false } | { stale: true; revision: number | undefined } {
+  // refusal-ok: by status and data: a 409 carrying currentRevision.
   if (getApiErrorResponse(err)?.status !== 409) return { stale: false };
   const data = (err as { response?: { data?: unknown } }).response?.data;
   if (!data || typeof data !== "object" || !("currentRevision" in data)) return { stale: false };
@@ -227,10 +230,11 @@ export function TaskHeadFieldEditor({ task, field, onClose }: {
   }, []);
 
   const titleRequired = problem?.kind === "titleRequired";
+  // Stale: saving again replaces their version (consequence). Failed: a status, the banner's title.
   const notice = problem?.kind === "stale"
-    ? formatMessage({ id: "task.amend.stale" })
+    ? <BannerDescription>{helperText(formatMessage({ id: "task.amend.stale" }), { why: "consequence", about: "task" })}</BannerDescription>
     : problem?.kind === "failed"
-      ? problem.message ?? formatMessage({ id: "task.amend.failed" })
+      ? <BannerTitle>{problem.message ?? formatMessage({ id: "task.amend.failed" })}</BannerTitle>
       : null;
 
   return (
@@ -274,7 +278,7 @@ export function TaskHeadFieldEditor({ task, field, onClose }: {
       {notice ? (
         <Banner status="warning" size="sm" role="alert" data-testid="task-head-edit-notice">
           <TriangleAlert />
-          <BannerDescription>{notice}</BannerDescription>
+          {notice}
         </Banner>
       ) : null}
     </div>

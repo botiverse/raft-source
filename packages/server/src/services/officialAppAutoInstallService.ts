@@ -1,6 +1,6 @@
 import { and, asc, desc, eq, inArray, isNull, ne } from "drizzle-orm";
 import { validate as isUuid } from "uuid";
-import { currentDate, effectiveAllowedOAuthScopes } from "@botiverse/raft-shared";
+import { currentDate, effectiveAllowedOAuthScopes, readAppAgentAccessMode } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import {
   oauthClientInstalls,
@@ -141,8 +141,17 @@ export async function isApprovedOfficialAppClient(
   dbOrTx: DbExecutor = getDb(),
   options: { forShare?: boolean } = {},
 ): Promise<boolean> {
+  return (await approvedOfficialAppClientIds([clientId], dbOrTx, options)).size > 0;
+}
+
+/** isApprovedOfficialAppClient for several Apps in one read: the ids among `clientIds` that are approved official Apps. */
+export async function approvedOfficialAppClientIds(
+  clientIds: readonly string[],
+  dbOrTx: DbExecutor = getDb(),
+  options: { forShare?: boolean } = {},
+): Promise<Set<string>> {
   const publishers = officialPublisherServerIds();
-  if (publishers.size === 0) return false;
+  if (publishers.size === 0 || clientIds.length === 0) return new Set();
   const query = dbOrTx.select({ id: officialAppRegistry.oauthClientId })
     .from(officialAppRegistry)
     .innerJoin(oauthClients, and(
@@ -151,13 +160,12 @@ export async function isApprovedOfficialAppClient(
       eq(oauthClients.serverId, officialAppRegistry.publisherServerId),
     ))
     .where(and(
-      eq(officialAppRegistry.oauthClientId, clientId),
+      inArray(officialAppRegistry.oauthClientId, [...new Set(clientIds)]),
       inArray(officialAppRegistry.publisherServerId, [...publishers]),
       eq(officialAppRegistry.status, "approved"),
-    ))
-    .limit(1);
-  const [entry] = options.forShare ? await query.for("share", { of: officialAppRegistry }) : await query;
-  return Boolean(entry);
+    ));
+  const entries = options.forShare ? await query.for("share", { of: officialAppRegistry }) : await query;
+  return new Set(entries.map((entry) => entry.id));
 }
 
 /**
@@ -284,6 +292,7 @@ async function loadInstallableOfficialClient(tx: DbExecutor, clientKey: string, 
     outboundCurrentRevisionId: oauthClients.outboundCurrentRevisionId,
     outboundCurrentGroups: oauthClients.outboundCurrentGroups,
     allowedScopes: oauthClients.allowedScopes,
+    agentAccessDefault: oauthClients.agentAccessDefault,
     enableBot: oauthClients.enableBot,
     registryRevision: officialAppRegistry.revision,
     registryAutoInstall: officialAppRegistry.autoInstall,
@@ -364,6 +373,8 @@ async function autoInstallOneInTransaction(input: {
     serverId: input.serverId,
     clientId: client.id,
     installedBySystem: true,
+    // The App's suggestion: nobody here chose (#proj-apps:#102).
+    agentAccess: readAppAgentAccessMode(writePointClient.agentAccessDefault),
     approvedRequestRevisionId: writePointClient.outboundCurrentRevisionId,
     approvedGroups: writePointClient.outboundCurrentGroups,
     grantRevision: writePointClient.outboundCurrentRevisionId ? 1 : 0,
@@ -386,6 +397,7 @@ async function autoInstallOneInTransaction(input: {
     // half-installed default. Tombstone any bot binding + agent first so the
     // cascade can't leave a managed agent orphaned.
     const { uninstallManagedAppBot } = await import("./appBotIdentityService");
+    // Nothing to broadcast: a Bot made in this transaction has claimed no task.
     await uninstallManagedAppBot(tx, { installId: installation.id });
     await tx.delete(oauthClientInstalls).where(eq(oauthClientInstalls.id, installation.id));
     return { status: "suppressed", clientId: client.id };

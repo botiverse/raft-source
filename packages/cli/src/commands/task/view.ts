@@ -44,6 +44,7 @@ export const taskViewCommand = defineCommand(
       task_number: address.taskNumber,
       ...(limit ? { limit } : {}),
     });
+    // refusal-ok: a 404 is the honest "not found, or not visible"; the message and step are the Server's.
     if (!res.ok) throw apiFailureError(res, res.status === 404 ? "NOT_FOUND" : "VIEW_FAILED");
     if (!res.data) {
       throw new CliError({ code: "INVALID_JSON_RESPONSE", message: "Agent API taskView returned an empty response body" });

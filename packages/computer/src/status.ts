@@ -26,7 +26,8 @@ import { ComputerSelfClient, type ComputerSelfResult } from "./apiClient";
 import { canonicalizeServerUrl } from "./serverUrl";
 import { readPidfileAt, isProcessAlive, readProcessStartTimeMs } from "./internal/process-primitives";
 import { findLiveServicePidReadOnly, type ServicePidIdentityDeps } from "./internal/service-pid-fallback";
-import { isDegraded, readTerminalUnlinked } from "./health";
+import { deletedServerAdvice, isDegraded, readTerminalUnlinked } from "./health";
+import { describeLocalComputerHistory, readLocalComputerHistory, terminalMarkerFacts, terminalReasonText, type LocalComputerHistory, type TerminalMarkerFacts } from "./localHistory";
 import { info } from "./output";
 import { COMPUTER_VERSION } from "./version";
 import { SHELL_ENV_CAPTURE_TIMEOUT_MS } from "./shellEnvCapture";
@@ -229,7 +230,10 @@ async function processVersionStatus(
  * Derive `health` enum from daemon liveness + recent crash history.
  * Per v6 §11:
  *  - `unlinked` = server rejected this saved runner.state.json with
- *                 computer_machine_unlinked; setup must recreate/link it.
+ *                 computer_machine_unlinked, computer_revoked (an owner's or
+ *                 admin's setup approval reconnects it), or server_not_found
+ *                 (the server was deleted; `detach` removes it). The marker's
+ *                 real reason is shown beside it (readStatusLocalFacts).
  *  - `degraded` = repeated-crash threshold tripped (service stopped
  *                 auto-restart; daemon may have been killed by the
  *                 supervisor and is therefore NOT live, or it may still be
@@ -251,9 +255,10 @@ async function deriveHealth(
   slockHome: string,
   serverId: string,
   serverMachineId: string,
+  apiKey: string,
   daemon: DaemonState,
 ): Promise<ServerHealth> {
-  if (await readTerminalUnlinked(slockHome, serverId, serverMachineId)) return "unlinked";
+  if (await readTerminalUnlinked(slockHome, serverId, serverMachineId, apiKey)) return "unlinked";
   if (await isDegraded(slockHome, serverId)) return "degraded";
   if (!daemon.running) return "offline";
   return "ok";
@@ -368,7 +373,7 @@ export async function buildStatusReport(installRoot: string, deps: StatusReportD
         daemon,
       ),
       daemon,
-      health: await deriveHealth(installRoot, a.serverId, a.serverMachineId, daemon),
+      health: await deriveHealth(installRoot, a.serverId, a.serverMachineId, a.apiKey, daemon),
       serverConnected,
       ...(lockHeldByPid !== undefined ? { lockHeldByPid } : {}),
       ...(deferredOwner !== undefined ? { deferredOwner } : {}),
@@ -448,17 +453,48 @@ export async function readServerComputerNames(
  * `api.getStatus()` then `formatStatusReport(report)`. Writes to stdout via
  * `info()`; never reads env or mutates state.
  */
-export function formatStatusReport(report: ComputerStatusReport, names?: ServerComputerNames): void {
+/**
+ * What `status` reads beside the report (the report is the `status --json`
+ * contract and keeps `health: unlinked`): each `unlinked` row's terminal
+ * marker, for its real reason and time, and, with nothing attached, what this
+ * machine remembers of earlier connections (localHistory.ts).
+ */
+export interface StatusLocalFacts {
+  terminalMarkers: ReadonlyMap<string, TerminalMarkerFacts>;
+  history: LocalComputerHistory | null;
+}
+
+export async function readStatusLocalFacts(report: ComputerStatusReport): Promise<StatusLocalFacts> {
+  const terminalMarkers = new Map<string, TerminalMarkerFacts>();
+  for (const row of report.servers) {
+    if (row.health !== "unlinked") continue;
+    const marker = await readTerminalUnlinked(report.slockHome, row.serverId, row.serverMachineId).catch(() => null);
+    if (marker) terminalMarkers.set(row.serverId, terminalMarkerFacts(marker));
+  }
+  const history = report.servers.length === 0 ? await readLocalComputerHistory(report.slockHome).catch(() => null) : null;
+  return { terminalMarkers, history };
+}
+
+export function formatStatusReport(
+  report: ComputerStatusReport,
+  names?: ServerComputerNames,
+  facts: StatusLocalFacts = { terminalMarkers: new Map(), history: null },
+): void {
+  const { terminalMarkers } = facts;
   info("");
   info(`SLOCK_HOME:   ${report.slockHome}`);
   // A user session is no longer needed: each server is added with a
   // one-time approval (`raft-computer attach`). Only older servers and the
   // legacy-daemon migration in setup still sign in.
+  // No attach hint for a machine that was disconnected: attaching it would strand its agents (notes below).
+  const notNeeded = facts.history || report.servers.some((s) => s.health === "unlinked")
+    ? "not needed"
+    : "not needed: add a server with `raft-computer attach /<server>`";
   const loginDetail = report.userSessionError
-    ? "no — user session file is invalid (not needed: add a server with `raft-computer attach /<server>`)"
+    ? `no — user session file is invalid (${notNeeded})`
     : report.loggedIn
       ? `yes (user ${report.userId ?? "?"})`
-      : "no (not needed: add a server with `raft-computer attach /<server>`)";
+      : `no (${notNeeded})`;
   info(
     `Logged in:    ${loginDetail}`,
   );
@@ -487,7 +523,9 @@ export function formatStatusReport(report: ComputerStatusReport, names?: ServerC
   for (const notice of report.runtimeCliNotices ?? []) info(`  Warning: ${notice}`);
   info(`Service log: ${report.service.logPath}`);
   info("");
-  if (report.servers.length === 0) {
+  if (report.servers.length === 0 && facts.history) {
+    info(`Attachments:  none now. ${describeLocalComputerHistory(facts.history)}`);
+  } else if (report.servers.length === 0) {
     info("Attachments:  none — run `raft-computer attach /<serverSlug>` (e.g. `/myserver`).");
   } else {
     info("Attachments:");
@@ -503,6 +541,8 @@ export function formatStatusReport(report: ComputerStatusReport, names?: ServerC
       if (named) {
         info(`    Name on server: ${"name" in named ? JSON.stringify(named.name) : `could not read (${named.unavailable})`}`);
       }
+      const marker = s.health === "unlinked" ? terminalMarkers.get(s.serverId) : undefined;
+      if (marker) info(`    Disconnected: ${marker.at ?? "time not recorded"} (${terminalReasonText(marker.reason)})`);
       info(`    Runner version: ${formatVersionStatus(s.runnerVersion)}`);
       info(`    Server runner log: ${s.serverRunnerLogPath}`);
     }
@@ -524,13 +564,22 @@ export function formatStatusReport(report: ComputerStatusReport, names?: ServerC
         "  Run `raft-computer doctor` for how to check that process and start the runner again.",
       );
     }
-    if (report.servers.some((s) => s.health === "unlinked")) {
+    for (const s of report.servers) {
+      if (s.health !== "unlinked") continue;
+      const label = formatServerSlugDisplay(s.serverSlug);
+      const marker = terminalMarkers.get(s.serverId);
       info("");
+      if (marker?.reason === "server_not_found") {
+        info(`  Note: ${deletedServerAdvice(label)}`);
+        continue;
+      }
       info(
-        "  Note: one or more servers are `unlinked` (server deleted/unlinked this Computer or machine).",
+        `  Note: ${label} refused this Computer's key${marker ? `${marker.at ? ` on ${marker.at.slice(0, 10)}` : ""} (${marker.reason})` : ""}; its runner stays stopped. ` +
+          "Don't run attach: it creates a new machine, and the agents on this one don't follow.",
       );
       info(
-        "  Run `raft-computer setup /<serverSlug>` to recover/rebind, then verify with `raft-computer status /<serverSlug>`.",
+        `  If an owner or admin has approved \`raft-computer setup ${label}\` again since, run \`raft-computer restart ${label}\`; ` +
+          `otherwise ask one to approve \`raft-computer setup ${label}\` to reconnect it.`,
       );
     }
   }
@@ -546,7 +595,7 @@ export function formatStatusReport(report: ComputerStatusReport, names?: ServerC
 export async function runStatus(deps: Parameters<typeof readServerComputerNames>[1] = {}): Promise<void> {
   const home = resolveRaftHome();
   const [report, names] = await Promise.all([buildStatusReport(home), readServerComputerNames(home, deps)]);
-  formatStatusReport(report, names);
+  formatStatusReport(report, names, await readStatusLocalFacts(report));
   await printProcJobsStatus(home);
 }
 

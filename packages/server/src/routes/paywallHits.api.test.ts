@@ -3,6 +3,7 @@ import { createApiTest } from "../test/integration/apiTest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
+import { PREFETCH_REQUEST_HEADER, PREFETCH_REQUEST_IDLE } from "@botiverse/raft-shared";
 
 import { getDb } from "../db/index";
 import { serverMembers, servers, users } from "../db/schema";
@@ -71,7 +72,7 @@ test("the 30-day history is a paywall hit when it left messages out: channel pag
   // The server predates the cutoff, so a search over it is cut too.
   await getDb().execute(sql`UPDATE servers SET created_at = now() - interval '60 days', plan = 'free' WHERE id = ${server.id}::uuid`);
   const token = await tokenForHuman(member.email);
-  const get = (path: string) => fetch(`${app.baseUrl}${path}`, { headers: { Authorization: `Bearer ${token}`, "X-Server-Id": server.id } });
+  const get = (path: string, extra: Record<string, string> = {}) => fetch(`${app.baseUrl}${path}`, { headers: { Authorization: `Bearer ${token}`, "X-Server-Id": server.id, ...extra } });
   const hits = () => rows.filter((row) => row.event === "paywall_hit").map((row) => row.properties);
   const HIT = { gate: "history_30d", actor: "person", plan: "free", viewer_role: "member" };
 
@@ -79,6 +80,11 @@ test("the 30-day history is a paywall hit when it left messages out: channel pag
   assert.equal((await get(`/api/messages/channel/${fresh.id}`)).status, 200);
   await quiet();
   assert.deepEqual(hits(), []);
+
+  // The web's idle prefetch of the page (X-Raft-Prefetch: idle): nobody saw it, no hit.
+  assert.equal((await get(`/api/messages/channel/${channel.id}`, { [PREFETCH_REQUEST_HEADER]: PREFETCH_REQUEST_IDLE })).status, 200);
+  await quiet();
+  assert.deepEqual(hits(), [], "no hit for a prefetch");
 
   // Each route alone records it (a new day for each: the hit is once a day).
   assert.equal((await get(`/api/messages/channel/${channel.id}`)).status, 200);

@@ -1,4 +1,5 @@
 import { getAppInstallationSetup } from "../services/appSetupService";
+import { installedAppTabs } from "../services/installedAppOrigins";
 import { denyServerGuests } from "../middleware/denyServerGuests";
 import { broadcastAgentUpdated } from "./agentUpdatedBroadcast";
 import { announceRemovedAppBots } from "./appBotRemovalBroadcast";
@@ -8,9 +9,9 @@ import { serializeErrorForLog } from "../tracing/safeErrorLog";
 import { Router, type Request, type Response, type Router as RouterType } from "express";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import multer from "multer";
-import { type ServerCapability } from "@botiverse/raft-shared";
+import { isAppAgentAccessMode, APP_AGENT_ACCESS_MODES, knownAppNotificationGroups, type ServerCapability, type ServerRole } from "@botiverse/raft-shared";
 import { AgentJwtPolicyError, getLegacyAppAgentJwtSettings } from "../services/agentAudienceJwtPolicyService";
-import { actorHasServerCapabilityInServer, getActorServerRoleInServer, roleCanInspectAgentPrivateSurfaces, userCanActOnAgentResource } from "../lib/actorPermissions";
+import { actorHasServerCapabilityInServer, agentAppAccessActingAs, getActorServerRoleInServer, roleCanInspectAgentPrivateSurfaces } from "../lib/actorPermissions";
 import { getDb } from "../db/index";
 import { agents, appBotBindings, oauthClientInstalls, oauthClients, officialAppRegistry } from "../db/schema";
 import { recordIntegrationAuditEvent } from "../services/integrationAuditService";
@@ -31,6 +32,7 @@ import {
 } from "../services/avatarService";
 import { getCdnStorage, getStorage } from "../services/storageService";
 import { streamStorageResponse } from "../services/storageResponseStream";
+import { broadcastTasksUpdated } from "../services/taskMutationBroadcast";
 import {
   AppOutboundPermissionError,
   createAppOutboundPermissionRevision,
@@ -85,6 +87,12 @@ import { refuse, RefusalError } from "../lib/refusal";
 import { serviceMessageRefusal } from "./agentRouteRefusals";
 import { enforceOAuthAppRegistrationRate } from "../services/oauthClientRegistrationLimits";
 import { ownerDispatchRequestId } from "../services/ownerDispatchContext";
+import {
+  createAppReleaseNote,
+  listAppReleaseNotesForDevelopers,
+  listVisibleAppReleaseNotes,
+  withdrawAppReleaseNote,
+} from "../services/appReleaseNotesService";
 
 export const integrationRouter: RouterType = Router();
 export const integrationInviteRouter: RouterType = Router();
@@ -97,6 +105,8 @@ guardUuidPathParams(integrationRouter, {
   eventId: "Event",
   requestId: "Access request",
   grantId: "Grant",
+  installId: "Installation",
+  noteId: "Release note",
 });
 // Another person's personal assistant reads as an unknown agent (agentFindableBy).
 hideUnfindableAgentsByParam(integrationRouter, "agentId");
@@ -136,6 +146,15 @@ async function needsAdminReviewFields(req: Request): Promise<(clientId: string) 
   if (!await currentUserHasServerCapability(req, "manageIntegrations")) return () => ({});
   const ids = await oauthService.appsNeedingAdminReview(req.serverId!);
   return (clientId) => ({ needsAdminReview: ids.has(clientId) });
+}
+
+/**
+ * Who reads an App's `agentAccess` (#proj-apps:#102): its `turnedOff` names who turned an agent
+ * off to an owner or admin, and shows anyone else only the agents they may switch as creator
+ * (oauthService.oauthAppAgentAccess). Role read fresh, as agentAccessAuthority does.
+ */
+async function agentAccessViewer(req: Request): Promise<{ userId: string; role: ServerRole | null }> {
+  return { userId: req.userId!, role: await getActorServerRoleInServer(req.serverId!, "user", req.userId!) };
 }
 
 /** For the App's page under My Apps (#proj-apps:#55): App managers only, like needsAdminReview. */
@@ -213,6 +232,8 @@ integrationLogoPublicRouter.get("/:clientId/:filename", async (req, res) => {
     const stream = await storage.get(storageKey);
     res.setHeader("Content-Type", "image/webp");
     res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+    // Public: an App's logo is also its bot's avatar, shown by Apps on other sites.
+    res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
     await streamStorageResponse(stream, res);
   } catch {
     if (res.destroyed || res.headersSent) return;
@@ -256,12 +277,13 @@ integrationRouter.get("/permission-updates", async (req, res) => {
 
 integrationRouter.get("/marketplace", denyServerGuests, async (req, res) => {
   try {
-    const [clients, adminReview] = await Promise.all([
+    const [clients, adminReview, viewer] = await Promise.all([
       oauthService.listMarketplaceOAuthClients(req.serverId!),
       needsAdminReviewFields(req),
+      agentAccessViewer(req),
     ]);
     // Which agents can use it: for an App installed here (the installed detail), null otherwise.
-    const agentAccess = await oauthService.oauthAppAgentAccess(req.serverId!, clients.filter((client) => client.installationId).map((client) => client.id));
+    const agentAccess = await oauthService.oauthAppAgentAccess(req.serverId!, clients.filter((client) => client.installationId).map((client) => client.id), { viewer });
     res.json(clients.map((client) => ({ ...client, ...adminReview(client.id), agentAccess: agentAccess.get(client.id) ?? null })));
   } catch (err) {
     sendJsonServerError(req, res, { error: "Failed to list marketplace OAuth clients", logPrefix: "List marketplace OAuth clients error:", err });
@@ -305,14 +327,15 @@ integrationRouter.get("/clients/:clientId/setup", denyServerGuests, async (req, 
 integrationRouter.get("/clients", denyServerGuests, async (req, res) => {
   try {
     // This Server's own Apps: the Installed tab lists its server-local ones from here.
-    const [clients, adminReview, linkPreviewReadOnly, official] = await Promise.all([
+    const [clients, adminReview, linkPreviewReadOnly, official, viewer] = await Promise.all([
       oauthService.listOAuthClientsWithInstallState(req.serverId!),
       needsAdminReviewFields(req),
       linkPreviewReadOnlyFields(req),
       officialAppFields(req),
+      agentAccessViewer(req),
     ]);
-    // Which of this Server's agents can use each App (its detail's agent avatars).
-    const agentAccess = await oauthService.oauthAppAgentAccess(req.serverId!, clients.map((client) => client.id));
+    // Which of this Server's agents can use each App (its detail's agent avatars and switches).
+    const agentAccess = await oauthService.oauthAppAgentAccess(req.serverId!, clients.map((client) => client.id), { viewer });
     res.json(clients.map((client) => ({
       ...client, ...adminReview(client.id), ...linkPreviewReadOnly(client.id), ...official(client.id),
       agentAccess: agentAccess.get(client.id) ?? null,
@@ -328,7 +351,7 @@ integrationRouter.post("/clients", async (req, res) => {
       refuse(res, 403, { code: "insufficient_role", error: "Only server owners and admins can manage integrations" });
       return;
     }
-    const { name, description, whenToUse, homepageUrl, returnUrl, agentManifestUrl, setupUrl, setupDescription, clientId, allowedScopes, category, agentTokenSigningAlg, agentTokenType } = req.body ?? {};
+    const { name, description, whenToUse, homepageUrl, privacyPolicyUrl, supportUrl, examples, returnUrl, agentManifestUrl, setupUrl, setupDescription, clientId, allowedScopes, category, notificationCategories, agentTokenSigningAlg, agentTokenType } = req.body ?? {};
     // Creating an app answers with its first client secret: as regenerating one.
     if (await refuseWithoutRecentSecondFactor(res, req.userId!, webSessionFamilyOf(req), "integration_app_register")) return;
     await enforceOAuthAppRegistrationRate(req.serverId!);
@@ -339,11 +362,15 @@ integrationRouter.post("/clients", async (req, res) => {
       description,
       whenToUse,
       homepageUrl,
+      // The App's profile (privacy policy, support, example requests); the service validates and refuses with what to fix.
+      privacyPolicyUrl, supportUrl, examples,
       returnUrl,
       agentManifestUrl, setupUrl, setupDescription,
       clientId,
       allowedScopes,
       category,
+      // #proj-apps:#101: validated by the service (a refusal names the field).
+      notificationCategories,
       agentTokenSigningAlg,
       // The `typ` of its agent tokens (at+jwt | JWT, JWT only without a returnUrl); validated by the service.
       agentTokenType,
@@ -372,7 +399,7 @@ integrationRouter.post("/clients", async (req, res) => {
       message.includes("agentTokenSigningAlg") ||
       message.includes("agentTokenType")
     ) {
-      res.status(400).json({ error: message });
+      refuse(res, 400, { code: "invalid_request", error: message });
       return;
     }
     sendJsonServerError(req, res, { error: "Failed to create OAuth client", logPrefix: "Create OAuth client error:", err });
@@ -421,8 +448,10 @@ async function broadcastManagedBotProfileUpdates(req: Request, clientDbId: strin
 
 /** The fields `PATCH /clients/:clientId` reads; any other field is refused, never dropped. */
 const OAUTH_CLIENT_PATCH_FIELDS = new Set([
-  "name", "description", "whenToUse", "homepageUrl", "returnUrl", "agentManifestUrl", "setupUrl",
-  "setupDescription", "allowedScopes", "category", "enableBot", "agentTokenSigningAlg", "agentTokenType", "clientId",
+  "name", "description", "whenToUse", "homepageUrl", "privacyPolicyUrl", "supportUrl", "examples", "returnUrl",
+  "agentManifestUrl", "setupUrl", "setupDescription", "allowedScopes", "category", "notificationCategories", "enableBot",
+  "agentTokenSigningAlg", "agentTokenType", "clientId",
+  "agentAccessDefault",
 ]);
 
 /**
@@ -455,7 +484,7 @@ integrationRouter.patch("/clients/:clientId", async (req, res) => {
       refuse(res, 400, unknownFields);
       return;
     }
-    const { name, description, whenToUse, homepageUrl, returnUrl, agentManifestUrl, setupUrl, setupDescription, allowedScopes, category, enableBot, agentTokenSigningAlg, agentTokenType, clientId: newClientKey } = req.body ?? {};
+    const { name, description, whenToUse, homepageUrl, privacyPolicyUrl, supportUrl, examples, returnUrl, agentManifestUrl, setupUrl, setupDescription, allowedScopes, category, notificationCategories, enableBot, agentTokenSigningAlg, agentTokenType, agentAccessDefault, clientId: newClientKey } = req.body ?? {};
     const removedBots: Array<{ serverId: string; agentId: string }> = [];
     const updated = await getDb().transaction(async (tx) => {
       const row = await oauthService.updateOAuthClient({
@@ -466,15 +495,21 @@ integrationRouter.patch("/clients/:clientId", async (req, res) => {
         description,
         whenToUse,
         homepageUrl,
+        // The App's profile; validated by the service (APP_PROFILE_INVALID names what to fix).
+        privacyPolicyUrl, supportUrl, examples,
         returnUrl,
         agentManifestUrl, setupUrl, setupDescription,
         allowedScopes,
         category,
+        // #proj-apps:#101: the whole declaration; a declared id can only be deprecated (refused otherwise).
+        notificationCategories,
         enableBot,
         // How Raft signs this App's agent tokens (ES256 | RS256); validated by the service.
         agentTokenSigningAlg,
         // The `typ` of its agent tokens (at+jwt | JWT); the service refuses JWT next to a returnUrl under the row lock.
         agentTokenType,
+        // Which agents it suggests a new installation opens to (all | selected): a preselection, no review.
+        agentAccessDefault,
         // The App's own Server changing its client id (RFC 084); a form sends it unchanged, which is no change.
         ...(typeof newClientKey === "string" ? { newClientKey } : {}),
       }, tx);
@@ -512,8 +547,8 @@ integrationRouter.patch("/clients/:clientId", async (req, res) => {
       return;
     }
     const message = err?.message || "Failed to update OAuth client";
-    if (message.includes("required") || message.includes("agentManifestUrl") || message.includes("setup") || message.includes("scope") || message.includes("category") || message.includes("returnUrl") || message.includes("whenToUse") || message.includes("agentTokenSigningAlg") || message.includes("agentTokenType")) {
-      res.status(400).json({ error: message });
+    if (message.includes("required") || message.includes("agentManifestUrl") || message.includes("setup") || message.includes("scope") || message.includes("category") || message.includes("returnUrl") || message.includes("whenToUse") || message.includes("agentTokenSigningAlg") || message.includes("agentTokenType") || message.includes("agentAccessDefault")) {
+      refuse(res, 400, { code: "invalid_request", error: message });
       return;
     }
     sendJsonServerError(req, res, { error: "Failed to update OAuth client", logPrefix: "Update OAuth client error:", err });
@@ -582,7 +617,7 @@ integrationRouter.get("/clients/:clientId/agent-jwt", async (req, res) => {
 
 integrationRouter.put("/clients/:clientId/agent-jwt", (_req, res) => {
   res.setHeader("Cache-Control", "private, no-store");
-  res.status(410).json({ error: "Agent JWT is built in for every App; there is no setting to change" });
+  refuse(res, 410, { code: "agent_jwt_setting_retired", error: "Agent JWT is built in for every App; there is no setting to change" });
 });
 
 integrationRouter.get("/clients/:clientId/app-notifications", async (req, res) => {
@@ -828,6 +863,8 @@ const OWN_SERVER_ACTIONS_NO_ENDPOINT = "OWN_SERVER_ACTIONS_NO_ENDPOINT";
 const OWN_SERVER_ACTIONS_ENDPOINT_CHANGED = "OWN_SERVER_ACTIONS_ENDPOINT_CHANGED";
 const OWN_SERVER_ACTIONS_PENDING_REVIEW = "OWN_SERVER_ACTIONS_PENDING_REVIEW";
 const OWN_SERVER_ACTIONS_OFFICIAL_APP = "OWN_SERVER_ACTIONS_OFFICIAL_APP";
+const OWN_SERVER_ACTIONS_APPROVE_UPDATE_REQUIRED = "OWN_SERVER_ACTIONS_APPROVE_UPDATE_REQUIRED";
+const OWN_SERVER_ACTIONS_PERSON_APPROVAL_REQUIRED = "OWN_SERVER_ACTIONS_PERSON_APPROVAL_REQUIRED";
 /** The same answer as GET .../action-endpoint for anyone who isn't this Server's admin, or an App not from or installed on it. */
 const OWN_SERVER_APP_NOT_FOUND = { code: "APP_NOT_FOUND", error: "No App with this id belongs to this Server." };
 
@@ -838,8 +875,12 @@ const OWN_SERVER_APP_NOT_FOUND = { code: "APP_NOT_FOUND", error: "No App with th
 // for the endpoint in force. DELETE: switch off, or withdraw the allow. The
 // PUT body names the endpoint exactly as shown: if the App changed it
 // meanwhile, 409 with nothing written (a change still waiting for review:
-// 409 OWN_SERVER_ACTIONS_PENDING_REVIEW). Not this Server's admin, an App not
-// actively installed here, an unknown App: 404, the same as the read above.
+// 409 OWN_SERVER_ACTIONS_PENDING_REVIEW). An allow the App's endpoint change
+// left behind (`endpoint_changed`) is never allowed again here: 409
+// OWN_SERVER_ACTIONS_APPROVE_UPDATE_REQUIRED, nothing written; Approve update
+// (PUT .../install/app-notifications/grant, expected_action_endpoint)
+// re-allows it (RFC 076 §17, #wg-apps-ux:#35). Not this Server's admin, an App
+// not actively installed here, an unknown App: 404, the same as the read above.
 integrationRouter.put("/clients/:clientId/action-endpoint/own-server-actions", async (req, res) => {
   res.setHeader("Cache-Control", "private, no-store");
   try {
@@ -883,7 +924,21 @@ async function sendCardButtonsResult(res: Response, clientId: string, serverId: 
       return;
     case "endpoint_changed":
       // The one in force is in the GET above; the person reads it again before allowing it.
-      refuse(res, 409, { code: OWN_SERVER_ACTIONS_ENDPOINT_CHANGED, error: "The App changed its action endpoint, so check the new one and allow it again." });
+      refuse(res, 409, { code: OWN_SERVER_ACTIONS_ENDPOINT_CHANGED, error: "The App changed its action endpoint, so check the new one before allowing it." });
+      return;
+    case "approve_update_required":
+      refuse(res, 409, {
+        code: OWN_SERVER_ACTIONS_APPROVE_UPDATE_REQUIRED,
+        error: "The App changed the action endpoint allowed here, so it is approved in the App's Approve update, which shows the new one; nothing changed here.",
+        suggestedNextAction: "Open the App's page and approve its update there, or withdraw its card buttons.",
+      });
+      return;
+    case "person_approval_required":
+      // Only an agent's allow gets it (#wg-apps-ux:#36); this router acts for people, so it is here for completeness.
+      refuse(res, 409, {
+        code: OWN_SERVER_ACTIONS_PERSON_APPROVAL_REQUIRED,
+        error: "The App's action endpoint changed since its card buttons were last allowed here, so a server owner or admin allows the new one.",
+      });
       return;
     case "pending_review":
       refuse(res, 409, { code: OWN_SERVER_ACTIONS_PENDING_REVIEW, error: "This action endpoint is waiting for Raft's review. Only the reviewed one in force can be allowed." });
@@ -953,6 +1008,18 @@ integrationRouter.get("/link-preview-consents", async (req, res) => {
   }
 });
 
+// The origins of the Apps the viewer can use here (installedAppOrigins): in Raft Desktop a link to one opens as that
+// App's tab. Any member, a guest too (an account-mode App is left out for a guest, as its link previews are).
+// `icons`: each origin's App's registered icon, the one Raft serves (installedAppTabs), shown on that App's tab.
+integrationRouter.get("/app-origins", async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  try {
+    res.json(await installedAppTabs(req.serverId!, req.userId!));
+  } catch (error) {
+    sendJsonServerError(req, res, { error: "Failed to list App origins", logPrefix: "List App origins error:", err: error });
+  }
+});
+
 // The app's own Server confirms its current text: a server_local app, or the
 // source installation of a shared or published one.
 integrationRouter.put("/clients/:clientId/prompt-text/confirm", async (req, res) => {
@@ -1017,7 +1084,7 @@ integrationRouter.put("/clients/:clientId/app-notifications/webhook", async (req
     });
   } catch (error) {
     if (error instanceof AppWebhookConfigError) {
-      res.status(400).json({ error: error.message });
+      refuse(res, 400, { code: "invalid_request", error: error.message });
       return;
     }
     sendJsonServerError(req, res, { error: "Failed to configure app webhook", logPrefix: "Configure app webhook error:", err: error });
@@ -1050,7 +1117,7 @@ integrationRouter.post("/clients/:clientId/app-notifications/webhook/rotate-secr
     });
   } catch (error) {
     if (error instanceof AppWebhookConfigError) {
-      res.status(400).json({ error: error.message });
+      refuse(res, 400, { code: "invalid_request", error: error.message });
       return;
     }
     sendJsonServerError(req, res, { error: "Failed to rotate app webhook secret", logPrefix: "Rotate app webhook secret error:", err: error });
@@ -1121,7 +1188,7 @@ integrationRouter.post("/clients/:clientId/request-publish", async (req, res) =>
   } catch (err: any) {
     const message = err?.message || "Failed to request marketplace publish";
     if (message.includes("description")) {
-      res.status(400).json({ error: message });
+      refuse(res, 400, { code: "invalid_request", error: message });
       return;
     }
     sendJsonServerError(req, res, { error: "Failed to request marketplace publish", logPrefix: "Request OAuth client publish error:", err });
@@ -1249,6 +1316,96 @@ integrationRouter.delete("/clients/:clientId/share-links/:linkId", async (req, r
   }
 });
 
+// App release notes (#proj-apps:#111, docs/raft-app/release-notes.md), behind
+// app_release_notes_v0. The developers' routes: this Server's own App, by
+// whoever may edit it here (manageIntegrations, as PATCH /clients/:clientId).
+// There is no update: a note's content never changes; withdraw it and write a
+// new one. Off on this Server: writes refuse APP_RELEASE_NOTES_UNAVAILABLE, the
+// list answers `available: false` with no notes.
+const RELEASE_NOTES_ROLE_REFUSAL = { code: "insufficient_role", error: "Only server owners and admins can write an App's release notes." };
+
+function refuseReleaseNoteError(req: Request, res: Response, err: unknown, failure: string) {
+  if (err instanceof RefusalError) {
+    refuse(res, err.status, err.refusal);
+    return;
+  }
+  sendJsonServerError(req, res, { error: failure, logPrefix: `${failure}:`, err });
+}
+
+integrationRouter.get("/clients/:clientId/release-notes", async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  try {
+    if (!await currentUserHasServerCapability(req, "manageIntegrations")) {
+      refuse(res, 403, RELEASE_NOTES_ROLE_REFUSAL);
+      return;
+    }
+    res.json(await listAppReleaseNotesForDevelopers({
+      sourceServerId: req.serverId!,
+      app: { by: "id", id: req.params.clientId },
+      actor: { type: "human", id: req.userId! },
+    }));
+  } catch (err) {
+    refuseReleaseNoteError(req, res, err, "Failed to list the App's release notes");
+  }
+});
+
+integrationRouter.post("/clients/:clientId/release-notes", async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  try {
+    if (!await currentUserHasServerCapability(req, "manageIntegrations")) {
+      refuse(res, 403, RELEASE_NOTES_ROLE_REFUSAL);
+      return;
+    }
+    const created = await createAppReleaseNote({
+      sourceServerId: req.serverId!,
+      app: { by: "id", id: req.params.clientId },
+      actor: { type: "human", id: req.userId! },
+      title: req.body?.title,
+      body: req.body?.body,
+    });
+    res.status(201).json(created);
+  } catch (err) {
+    refuseReleaseNoteError(req, res, err, "Failed to write the release note");
+  }
+});
+
+integrationRouter.post("/clients/:clientId/release-notes/:noteId/withdraw", async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  try {
+    if (!await currentUserHasServerCapability(req, "manageIntegrations")) {
+      refuse(res, 403, RELEASE_NOTES_ROLE_REFUSAL);
+      return;
+    }
+    res.json(await withdrawAppReleaseNote({
+      sourceServerId: req.serverId!,
+      app: { by: "id", id: req.params.clientId },
+      actor: { type: "human", id: req.userId! },
+      noteId: req.params.noteId,
+      reason: req.body?.reason,
+    }));
+  } catch (err) {
+    refuseReleaseNoteError(req, res, err, "Failed to withdraw the release note");
+  }
+});
+
+// The readers' route (the App detail page): any member of this Server but a
+// guest, for an App this Server may see (its own, installed here, or listed
+// in the Marketplace). Its own App: internal and approved notes; another
+// Server's: approved only. Off on this Server: `available: false`, no notes.
+integrationRouter.get("/marketplace/:clientId/release-notes", denyServerGuests, async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  try {
+    const listed = await listVisibleAppReleaseNotes({ readerServerId: req.serverId!, clientId: req.params.clientId });
+    if (!listed) {
+      refuse(res, 404, { code: "APP_NOT_FOUND", error: "No App with this id can be seen from this Server." });
+      return;
+    }
+    res.json(listed);
+  } catch (err) {
+    refuseReleaseNoteError(req, res, err, "Failed to list the App's release notes");
+  }
+});
+
 /**
  * One answer for every invite that can't install for this caller and isn't
  * theirs to ask about: unknown token, revoked, used or expired link, a link to
@@ -1317,6 +1474,12 @@ integrationInviteRouter.post("/:token/install", async (req, res) => {
       refuse(res, 400, { code: "invalid_input", error: "bot must be a boolean" });
       return;
     }
+    // Optional, as the marketplace install: which agents it opens to.
+    const agentAccess: unknown = req.body?.agentAccess;
+    if (agentAccess !== undefined && !isAppAgentAccessMode(agentAccess)) {
+      refuse(res, 400, { code: "invalid_input", error: `agentAccess must be one of: ${APP_AGENT_ACCESS_MODES.join(", ")}` });
+      return;
+    }
     // Installing grants the app access to the server: as the marketplace install.
     if (await refuseUnverifiedApprover(res, req.userId!, webSessionFamilyOf(req), INSTALL_APP_SECOND_FACTOR_ERROR)) return;
     const found = await oauthService.installOAuthClientShareInvite({
@@ -1325,6 +1488,7 @@ integrationInviteRouter.post("/:token/install", async (req, res) => {
       serverId,
       expected,
       bot,
+      agentAccess,
     });
     // The install added the App's bot: member lists show it now (#11295).
     const addedBot = found?.status === "ok" && bot === true ? found.invite.client.bot : undefined;
@@ -1345,7 +1509,7 @@ integrationInviteRouter.post("/:token/install", async (req, res) => {
 function sendExpectedPermissionsRequired(res: Response) {
   refuse(res, 400, {
     code: EXPECTED_PERMISSIONS_REQUIRED,
-    error: "Send expected_scopes, expected_groups and expected_text_revision_id as shown to the admin. Reload the page and try again.",
+    error: "This request didn't say which permissions you were shown, so nothing changed. Reload the page and review them again.",
   });
 }
 
@@ -1354,7 +1518,7 @@ function promptTextBody(text: AppPromptText) {
 }
 
 function sendAppPermissionsChanged(res: Response, error: AppPermissionsChangedError) {
-  // refusal-ok: top-level current_scopes, current_groups, current_text_revision_id and current_text carry the set to review again (web/src/lib/appPermissionExpectation.ts reads them); refuse() writes no top-level fields
+  // refusal-ok: top-level current_scopes, current_groups, current_text_revision_id, current_text (and, from Approve update, current_action_endpoint) carry the set to review again (web/src/lib/appPermissionExpectation.ts reads them); refuse() writes no top-level fields
   res.status(409).json({
     error: error.message,
     code: APP_PERMISSIONS_CHANGED,
@@ -1362,6 +1526,7 @@ function sendAppPermissionsChanged(res: Response, error: AppPermissionsChangedEr
     current_groups: error.current.groups,
     current_text_revision_id: error.current.textRevisionId ?? null,
     current_text: error.current.text ? promptTextBody(error.current.text) : null,
+    ...(error.current.actionEndpoint ? { current_action_endpoint: error.current.actionEndpoint } : {}),
   });
 }
 
@@ -1396,6 +1561,12 @@ integrationRouter.post("/marketplace/:clientId/install", async (req, res) => {
       refuse(res, 400, { code: "invalid_input", error: "bot must be a boolean" });
       return;
     }
+    // Optional: which agents the installation opens to; absent takes the App's suggestion.
+    const agentAccess: unknown = req.body?.agentAccess;
+    if (agentAccess !== undefined && !isAppAgentAccessMode(agentAccess)) {
+      refuse(res, 400, { code: "invalid_input", error: `agentAccess must be one of: ${APP_AGENT_ACCESS_MODES.join(", ")}` });
+      return;
+    }
     // Installing grants the app access to the server, as the install card
     // (services/actionCardSecondFactor.ts integration:install_marketplace_app).
     if (await refuseUnverifiedApprover(res, req.userId!, webSessionFamilyOf(req), INSTALL_APP_SECOND_FACTOR_ERROR)) return;
@@ -1405,6 +1576,7 @@ integrationRouter.post("/marketplace/:clientId/install", async (req, res) => {
       installedByUserId: req.userId!,
       expected,
       bot,
+      agentAccess,
     });
     if (!installed) {
       refuse(res, 404, { code: "APP_NOT_FOUND", error: "Marketplace app not found" });
@@ -1463,6 +1635,10 @@ integrationRouter.get("/marketplace/:clientId/install/app-notifications", async 
         current: state.promptText.current ? promptTextRevisionView(state.promptText.current) : null,
         confirmation_required: state.promptText.confirmationRequired,
       },
+      // RFC 076 §17, #wg-apps-ux:#16: `endpoint_changed` is part of
+      // approval_required; approving with expected_action_endpoint = current
+      // allows it again.
+      action_endpoint: state.actionEndpoint,
     });
   } catch (error) {
     sendJsonServerError(req, res, { error: "Failed to load installed App Notifications settings", logPrefix: "Read installed App Notifications state error:", err: error });
@@ -1491,12 +1667,19 @@ integrationRouter.put("/marketplace/:clientId/install/app-notifications/grant", 
       sendExpectedPermissionsRequired(res);
       return;
     }
+    // The card-button endpoint shown (action_endpoint.current in the GET above).
+    const expectedActionEndpoint: unknown = req.body?.expected_action_endpoint ?? null;
+    if (expectedActionEndpoint !== null && (typeof expectedActionEndpoint !== "string" || expectedActionEndpoint.length === 0)) {
+      refuse(res, 400, { code: "invalid_input", error: "expected_action_endpoint must be the action endpoint exactly as shown" });
+      return;
+    }
     // Approving an installed app's new scopes and data groups grants it more access.
     if (await refuseUnverifiedApprover(res, req.userId!, webSessionFamilyOf(req), "Confirm it's you with your second step before approving this app's new permissions.")) return;
     const updated = await updateAppInstallationGrant({
       installationId: install.id,
       actorUserId: req.userId!,
       expected,
+      expectedActionEndpoint,
     });
     if (!updated) {
       refuse(res, 404, { code: "installation_not_found", error: "Active app installation not found" });
@@ -1505,12 +1688,13 @@ integrationRouter.put("/marketplace/:clientId/install/app-notifications/grant", 
     res.json({
       installation_id: updated.id,
       approved_request_revision_id: updated.approvedRequestRevisionId,
-      approved_groups: updated.approvedGroups,
+      approved_groups: knownAppNotificationGroups(updated.approvedGroups),
       subscribed_events: groupGatedSubscriptions(updated.subscribedEvents),
       grant_revision: updated.grantRevision,
       subscription_revision: updated.subscriptionRevision,
       approved_scopes: updated.approvedScopes,
       confirmed_text_revision_id: updated.confirmedTextRevisionId,
+      allowed_action_endpoint: updated.allowedActionEndpoint,
     });
   } catch (error) {
     if (sendInstallExpectationError(res, error)) return;
@@ -1537,7 +1721,11 @@ integrationRouter.delete("/marketplace/:clientId/install", async (req, res) => {
       refuse(res, 404, { code: "APP_NOT_FOUND", error: "Marketplace app not found" });
       return;
     }
-    res.json(result);
+    const { releasedTaskIds, ...uninstalled } = result;
+    // The tasks its Bot had claimed are unclaimed now. Not awaited: one read
+    // each, and it never throws.
+    void broadcastTasksUpdated(req.app.get("io"), releasedTaskIds, "app bot uninstalled");
+    res.json(uninstalled);
   } catch (err) {
     sendJsonServerError(req, res, { error: "Failed to uninstall marketplace app", logPrefix: "Uninstall marketplace OAuth client error:", err });
   }
@@ -1731,6 +1919,9 @@ integrationRouter.delete("/clients/:clientId", async (req, res) => {
     oauthService.deleteStaleIntegrationLogo(written.staleLogoStorageKey);
     for (const bot of written.bots) broadcastAgentUpdated(req, bot.serverId, bot.agentId);
     await announceRemovedAppBots(req, written.removedBots);
+    // The tasks its Bots had claimed are unclaimed now. Not awaited: one read
+    // each, and it never throws.
+    void broadcastTasksUpdated(req.app.get("io"), written.releasedTaskIds, "app bot uninstalled");
     res.json(written.client);
   } catch (err) {
     sendJsonServerError(req, res, { error: "Failed to delete OAuth client", logPrefix: "Delete OAuth client error:", err });
@@ -1745,16 +1936,39 @@ async function canManageAgentAccess(
   req: Request,
   agent: { creatorType: string | null; creatorId: string | null; assistantOwnerUserId: string | null } | null,
 ): Promise<boolean> {
+  return (await agentAccessAuthority(req, agent)) !== null;
+}
+
+/**
+ * canManageAgentAccess with who the person acts as (#proj-apps:#102): `admin`
+ * with manageExternalAuth here, else `creator` (the agent's creator, or a
+ * personal assistant's owner); null when they may not manage it. A creator
+ * does not reopen an owner/admin's block (oauthService.AgentAccessBlockedByAdminError).
+ * The rule (agentAppAccessActingAs) is the one `agentAccess.switchableAgentIds` reports.
+ */
+async function agentAccessAuthority(
+  req: Request,
+  agent: { creatorType: string | null; creatorId: string | null; assistantOwnerUserId: string | null } | null,
+): Promise<{ actingAs: oauthService.AgentAppActingAs; role: ServerRole } | null> {
   // Role read fresh (not the request's cached one): a removed or demoted member
   // loses this at once, the same as for the capability path.
   const role = await getActorServerRoleInServer(req.serverId!, "user", req.userId!);
-  if (!role) return false;
-  return userCanActOnAgentResource(role, req.userId!, agent ?? { creatorType: null, creatorId: null, assistantOwnerUserId: null }, "manageExternalAuth");
+  if (!role) return null;
+  const actingAs = agentAppAccessActingAs(role, req.userId!, agent ?? { creatorType: null, creatorId: null, assistantOwnerUserId: null });
+  return actingAs ? { actingAs, role } : null;
+}
+
+/** 403 for a creator turning on an agent an owner/admin turned off; false for anything else. */
+function sendAgentAccessBlockedByAdmin(res: Response, err: unknown): boolean {
+  if (!(err instanceof oauthService.AgentAccessBlockedByAdminError)) return false;
+  refuse(res, 403, { code: err.code, error: err.message });
+  return true;
 }
 
 integrationRouter.post("/requests/:requestId/approve", async (req, res) => {
   try {
-    if (!await canManageAgentAccess(req, await oauthService.getAgentForAccessRequest(req.serverId!, req.params.requestId))) {
+    const authority = await agentAccessAuthority(req, await oauthService.getAgentForAccessRequest(req.serverId!, req.params.requestId));
+    if (!authority) {
       refuse(res, 403, { code: "insufficient_role", error: "Only server owners and admins can manage integrations" });
       return;
     }
@@ -1765,9 +1979,12 @@ integrationRouter.post("/requests/:requestId/approve", async (req, res) => {
       requestId: req.params.requestId,
       resolvedByUserId: req.userId!,
       remember,
+      actingAs: authority.actingAs,
+      actorRole: authority.role,
     });
     res.json(result);
   } catch (err: any) {
+    if (sendAgentAccessBlockedByAdmin(res, err)) return;
     if (err instanceof oauthService.AgentScopeNotApprovedError) {
       // refusal-ok: top-level unapprovedScopes lists the scopes the installation has not approved; refuse() writes no top-level fields
       res.status(409).json({ error: err.message, code: "scope_not_approved", unapprovedScopes: err.unapprovedScopes });
@@ -1775,7 +1992,7 @@ integrationRouter.post("/requests/:requestId/approve", async (req, res) => {
     }
     const message = err?.message || "Failed to approve request";
     if (message.includes("not found")) {
-      res.status(404).json({ error: message });
+      refuse(res, 404, { code: "not_found", error: message });
       return;
     }
     sendJsonServerError(req, res, { error: "Failed to approve integration request", logPrefix: "Approve integration request error:", err });
@@ -1805,7 +2022,8 @@ integrationRouter.post("/requests/:requestId/deny", async (req, res) => {
 
 integrationRouter.post("/grants/:grantId/revoke", async (req, res) => {
   try {
-    if (!await canManageAgentAccess(req, await oauthService.getAgentForGrant(req.serverId!, req.params.grantId))) {
+    const authority = await agentAccessAuthority(req, await oauthService.getAgentForGrant(req.serverId!, req.params.grantId));
+    if (!authority) {
       refuse(res, 403, { code: "insufficient_role", error: "Only server owners and admins can manage integrations" });
       return;
     }
@@ -1813,6 +2031,8 @@ integrationRouter.post("/grants/:grantId/revoke", async (req, res) => {
       serverId: req.serverId!,
       grantId: req.params.grantId,
       revokedByUserId: req.userId!,
+      actingAs: authority.actingAs,
+      actorRole: authority.role,
     });
     if (!updated) {
       refuse(res, 404, { code: "not_found", error: "Grant not found" });
@@ -1931,7 +2151,8 @@ integrationRouter.post("/agents/:agentId/grants", async (req, res) => {
   try {
     const agent = await loadAgentInServer(req, res);
     if (!agent) return;
-    if (!await canManageAgentAccess(req, agent)) {
+    const authority = await agentAccessAuthority(req, agent);
+    if (!authority) {
       refuse(res, 403, { code: "insufficient_role", error: "Only the agent's creator and server owners and admins can grant app access" });
       return;
     }
@@ -1946,14 +2167,164 @@ integrationRouter.post("/agents/:agentId/grants", async (req, res) => {
       clientId,
       scopes,
       grantedByUserId: req.userId!,
+      actingAs: authority.actingAs,
+      actorRole: authority.role,
     });
     res.status(result.created ? 201 : 200).json(result);
   } catch (err) {
+    if (sendAgentAccessBlockedByAdmin(res, err)) return;
     if (err instanceof oauthService.AgentAccessGrantError) {
       res.status(err.status).json({ error: err.message });
       return;
     }
     sendJsonServerError(req, res, { error: "Failed to grant app access", logPrefix: "Grant agent app access error:", err });
+  }
+});
+
+// One agent's switch for one App (#proj-apps:#102): on grants it every scope
+// the installation approved, off revokes its grants and tokens and keeps the
+// App from granting itself again. Who may: as for granting and revoking
+// (canManageAgentAccess); the agent's creator does not reopen what an owner or
+// admin turned off.
+integrationRouter.put("/agents/:agentId/apps/:clientId", async (req, res) => {
+  try {
+    const agent = await loadAgentInServer(req, res);
+    if (!agent) return;
+    const authority = await agentAccessAuthority(req, agent);
+    if (!authority) {
+      refuse(res, 403, { code: "insufficient_role", error: "Only the agent's creator and server owners and admins can turn an app on or off for an agent" });
+      return;
+    }
+    const enabled: unknown = req.body?.enabled;
+    if (typeof enabled !== "boolean") {
+      refuse(res, 400, { code: "invalid_input", error: "enabled must be a boolean" });
+      return;
+    }
+    const result = await oauthService.setAgentAppAccess({
+      serverId: req.serverId!,
+      agentId: agent.id,
+      clientId: req.params.clientId,
+      enabled,
+      actorUserId: req.userId!,
+      actingAs: authority.actingAs,
+      actorRole: authority.role,
+    });
+    res.json(result);
+  } catch (err) {
+    if (sendAgentAccessBlockedByAdmin(res, err)) return;
+    if (err instanceof oauthService.AgentAccessGrantError) {
+      refuse(res, err.status, { code: err.status === 404 ? "not_found" : "invalid_input", error: err.message });
+      return;
+    }
+    sendJsonServerError(req, res, { error: "Failed to change the agent's app access", logPrefix: "Set agent app access error:", err });
+  }
+});
+
+/** Changing an installation's range to `all` without the second step (as installing). */
+const AGENT_ACCESS_ALL_SECOND_FACTOR_ERROR = "Confirm it's you with your second step before opening this app to every agent.";
+
+/** The range change's answer: which agents turn off, stay on, turn on, stay off (agent ids). */
+function installAgentAccessPreviewView(preview: oauthService.InstallAgentAccessPreview) {
+  return {
+    installationId: preview.installationId,
+    clientId: preview.clientId,
+    currentMode: preview.currentMode,
+    mode: preview.mode,
+    turningOff: preview.turningOff,
+    stayingOn: preview.stayingOn,
+    turningOn: preview.turningOn,
+    stayingOff: preview.stayingOff,
+  };
+}
+
+function parseAgentIdList(raw: unknown): string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.some((id) => typeof id !== "string" || !UUID_RE.test(id))) return undefined;
+  return (raw as string[]).map((id) => id.toLowerCase());
+}
+
+// Which agents an installation opens to (#proj-apps:#102). The same server
+// permission as installing and uninstalling the App (manageIntegrations).
+// GET previews a change (`?mode=all|selected`); PUT makes it, confirming the
+// agents the preview listed: towards `selected` the ones that turn off and stay
+// on, towards `all` the ones that turn on and stay off. A change in either set
+// since then is a 409 with the fresh preview. A change writes no block.
+integrationRouter.get("/installs/:installId/agent-access", async (req, res) => {
+  try {
+    if (!await currentUserHasServerCapability(req, "manageIntegrations")) {
+      refuse(res, 403, { code: "insufficient_role", error: "Only server owners and admins can change which agents an installed app reaches" });
+      return;
+    }
+    const mode = req.query.mode;
+    if (!isAppAgentAccessMode(mode)) {
+      refuse(res, 400, { code: "invalid_input", error: `mode must be one of: ${APP_AGENT_ACCESS_MODES.join(", ")}` });
+      return;
+    }
+    const preview = await oauthService.previewInstallAgentAccess({ serverId: req.serverId!, installId: req.params.installId, mode });
+    if (!preview) {
+      refuse(res, 404, { code: "installation_not_found", error: "Installation not found" });
+      return;
+    }
+    res.setHeader("Cache-Control", "private, no-store");
+    res.json(installAgentAccessPreviewView(preview));
+  } catch (err) {
+    sendJsonServerError(req, res, { error: "Failed to preview the installation's agent access", logPrefix: "Preview install agent access error:", err });
+  }
+});
+
+integrationRouter.put("/installs/:installId/agent-access", async (req, res) => {
+  try {
+    if (!await currentUserHasServerCapability(req, "manageIntegrations")) {
+      refuse(res, 403, { code: "insufficient_role", error: "Only server owners and admins can change which agents an installed app reaches" });
+      return;
+    }
+    const mode: unknown = req.body?.mode;
+    if (!isAppAgentAccessMode(mode)) {
+      refuse(res, 400, { code: "invalid_input", error: `mode must be one of: ${APP_AGENT_ACCESS_MODES.join(", ")}` });
+      return;
+    }
+    const rawExpected: unknown = req.body?.expected;
+    const expectedBody = rawExpected && typeof rawExpected === "object" && !Array.isArray(rawExpected)
+      ? rawExpected as Record<string, unknown>
+      : null;
+    const keys = mode === "selected" ? ["turningOff", "stayingOn"] as const : ["turningOn", "stayingOff"] as const;
+    const expected: oauthService.InstallAgentAccessExpectation = {};
+    for (const key of keys) {
+      const ids = parseAgentIdList(expectedBody?.[key]);
+      if (!ids) {
+        refuse(res, 400, {
+          code: "invalid_input",
+          error: `expected.${keys[0]} and expected.${keys[1]} must list the agent ids the preview (GET with mode=${mode}) showed`,
+        });
+        return;
+      }
+      expected[key] = ids;
+    }
+    // Opening the App to every agent widens what it reaches, as an install
+    // does: the same second step. Narrowing to selected agents does not.
+    const widening = mode === "all";
+    if (widening && await refuseUnverifiedApprover(res, req.userId!, webSessionFamilyOf(req), AGENT_ACCESS_ALL_SECOND_FACTOR_ERROR)) return;
+    const role = await getActorServerRoleInServer(req.serverId!, "user", req.userId!);
+    const result = await oauthService.setInstallAgentAccess({
+      serverId: req.serverId!,
+      installId: req.params.installId,
+      mode,
+      expected,
+      actorUserId: req.userId!,
+      actorRole: role,
+    });
+    if (!result) {
+      refuse(res, 404, { code: "installation_not_found", error: "Installation not found" });
+      return;
+    }
+    res.json({ ...installAgentAccessPreviewView(result.preview), changed: result.changed });
+  } catch (err) {
+    if (err instanceof oauthService.InstallAgentAccessChangedError) {
+      // refusal-ok: top-level preview is the fresh set to confirm; refuse() writes no top-level fields
+      res.status(409).json({ code: err.code, error: err.message, preview: installAgentAccessPreviewView(err.preview) });
+      return;
+    }
+    sendJsonServerError(req, res, { error: "Failed to change the installation's agent access", logPrefix: "Set install agent access error:", err });
   }
 });
 

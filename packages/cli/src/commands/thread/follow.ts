@@ -1,5 +1,6 @@
 // `raft thread follow --target <thread>` (parity with `raft task follow`)
-// → POST /internal/agent-api/threads/follow
+// → POST /internal/agent-api/threads/follow; an App Topic, `app:<app>/<ref>`,
+//   → POST /internal/agent-api/inbox/app-follow (../inbox/_appChoices.ts)
 
 import type { Command } from "commander";
 
@@ -11,6 +12,7 @@ import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { applyDmPeerKind, PEER_KIND_OPTION } from "../_target";
 import { apiFailureError } from "../_apiFailure";
 import { parseThreadTarget } from "./unfollow";
+import { isAppTarget, runAppTopicFollow } from "../inbox/_appChoices";
 
 interface FollowOpts {
   target?: string;
@@ -33,12 +35,13 @@ export const threadFollowCommand = defineCommand(
     options: [
       {
         flags: "--target <target>",
-        description: "Thread target, e.g. '#engineering:abcd1234' or 'dm:@alice:abcd1234'",
+        description: "Thread target, e.g. '#engineering:abcd1234' or 'dm:@alice:abcd1234', or an App Topic 'app:<app>/<ref>'",
       },
       PEER_KIND_OPTION,
     ],
   },
   async (ctx, opts: FollowOpts) => {
+    if (opts.target && isAppTarget(opts.target)) return runAppTopicFollow(ctx, opts.target, true);
     const thread = parseThreadTarget(applyDmPeerKind(opts.target?.trim() ?? "", opts.peerKind));
     if (!thread) {
       throw new CliError({
@@ -50,6 +53,7 @@ export const threadFollowCommand = defineCommand(
     const agentContext = ctx.loadAgentContext();
     const agentApi = createAgentApiSurfaceClient(ctx.createApiClient(agentContext));
     const res = await agentApi.threads.follow({ thread });
+    // refusal-ok: a 404 is the honest "not found, or not visible"; the message and step are the Server's.
     if (!res.ok) throw apiFailureError(res, res.status === 404 ? "NOT_FOUND" : "FOLLOW_FAILED");
     if (!res.data) {
       throw new CliError({ code: "INVALID_JSON_RESPONSE", message: "Agent API threadFollow returned an empty response body" });

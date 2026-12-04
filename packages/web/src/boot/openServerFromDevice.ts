@@ -7,6 +7,8 @@
  * Nothing is written on its behalf before that.
  */
 import { hasChatSurfaces } from "../embed";
+import { placeFor } from "../hooks/placeMemory";
+import { getPinnedServerViewId } from "../host/serverViews";
 import { isAccessTokenExpired } from "../utils/hostAccessTokenSync";
 import { serverSlugOfPath } from "../utils/serverSlugOfPath";
 import { serversTable } from "../store/localTables";
@@ -20,7 +22,8 @@ export async function openServerFromDevice(
   hydrated: Promise<void>,
 ): Promise<boolean> {
   const slug = serverSlugOfPath(location.pathname);
-  if (!slug || !hasChatSurfaces()) return false;
+  const pinnedId = slug ? null : getPinnedServerViewId();
+  if ((!slug && !(pinnedId && location.pathname === "/")) || !hasChatSurfaces()) return false;
   await hydrated;
   // The person the stored session belongs to: /auth/me has not answered yet.
   const userId = localTableSession();
@@ -32,8 +35,17 @@ export async function openServerFromDevice(
   const scope = { userId };
   // `fresh` means the network's list already arrived: nothing to win.
   if (serversTable.freshness(scope) !== "local") return false;
-  const server = serversTable.list(scope).find((row) => row.slug === slug);
+  const server = serversTable.list(scope).find((row) => (slug ? row.slug === slug : row.id === pinnedId));
   if (!server || !useServerStore.getState().setCurrentFromDevice(server)) return false;
-  preloadServerRoute(location.pathname, location.search, userId);
+  if (slug) {
+    preloadServerRoute(location.pathname, location.search, userId);
+  } else {
+    try {
+      const target = new URL(placeFor(server.slug), "https://raft.invalid");
+      preloadServerRoute(target.pathname, target.search, userId);
+    } catch {
+      preloadServerRoute(`/s/${server.slug}`, "", userId);
+    }
+  }
   return true;
 }

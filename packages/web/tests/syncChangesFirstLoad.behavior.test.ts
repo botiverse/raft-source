@@ -14,7 +14,7 @@ import { useChannelStore } from "../src/store/channelStore";
 import { useInboxStore } from "../src/store/inboxStore";
 import { useMachineStore } from "../src/store/machineStore";
 import { useMessageStore } from "../src/store/messageStore";
-import { useServerStore } from "../src/store/serverStore";
+import { bootListKey, noteFreshLoad, resetInFlightLoadersForTest, useServerStore } from "../src/store/serverStore";
 import { useThreadStore } from "../src/store/threadStore";
 
 /**
@@ -182,6 +182,30 @@ test("a failed start at the first reconnect falls back to the full reloads; the 
     await drain();
     assert.equal(t.cursorRequests(), 2, "the next reconnect takes a cursor");
   } finally {
+    t.restore();
+  }
+});
+
+test("first connect skips machines and agents when the boot route just loaded them, and reconnect still reloads both", SERIAL, async () => {
+  const t = setup(cursorPage);
+  try {
+    const epoch = useServerStore.getState().serverEpoch;
+    noteFreshLoad(bootListKey.machines(SERVER_ID, epoch));
+    noteFreshLoad(bootListKey.agents(SERVER_ID, epoch));
+    const { connect, roomsJoined } = bind();
+    connect();
+    roomsJoined();
+    await drain();
+    assert.equal(t.calls.machines, 0, "fresh boot machines load is not repeated on first connect");
+    assert.equal(t.calls.agents, 0, "fresh boot agents load is not repeated on first connect");
+
+    connect();
+    roomsJoined();
+    await drain();
+    assert.equal(t.calls.machines, 1, "reconnect always reloads machines");
+    assert.equal(t.calls.agents, 1, "reconnect always reloads agents");
+  } finally {
+    resetInFlightLoadersForTest();
     t.restore();
   }
 });

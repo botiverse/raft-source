@@ -5,9 +5,12 @@ import { PanelAction } from "@botiverse/raft-ui";
 import Tooltip from "../../components/ui/Tooltip";
 import PanelHeader from "../../components/ui/PanelHeader";
 import type { Server } from "../../store/serverStore";
+import { useObjectWindow } from "../objectWindows";
+import { ObjectWindowOpenInMainAction } from "../objectWindows/ObjectWindowOpenInMainAction";
 import { ThreadRepliesLoadFailed, ThreadRepliesLoading } from "../../components/message/ThreadRepliesLoading";
 import { ComposerBox } from "../../boot/bootSkeletons";
 import { THREAD_CHROME_CONTAINER_PROPS, THREAD_MOBILE_BACK_PROPS } from "./threadPanelChrome";
+import type { ThreadWindowChrome } from "./threadPanelTypes";
 
 /**
  * The panel while its thread channel is being found (first open): the
@@ -26,6 +29,7 @@ export function ThreadPanelResolvingShell({
   openThreadError,
   currentServer,
   repliesLoadingSince,
+  inWindow,
 }: {
   panelClassName: string;
   showHeader: boolean;
@@ -38,18 +42,22 @@ export function ThreadPanelResolvingShell({
   openThreadError: { unavailable?: boolean; unresolved?: boolean } | null;
   currentServer: Server | null;
   repliesLoadingSince: number;
+  inWindow?: ThreadWindowChrome;
 }) {
   const { formatMessage } = useIntl();
+  const isObjectWindow = useObjectWindow() !== null;
   return (
     <div className={panelClassName}>
       {/* Stryker disable all: header ownership is browser-smoke verified. */}
       {showHeader && <PanelHeader
-        title={formatMessage({ id: "message.threadPanel.thread" })}
-        onMobileBack={mobileBackHandler}
+        title={inWindow ? undefined : formatMessage({ id: "message.threadPanel.thread" })}
+        onMobileBack={isObjectWindow ? undefined : mobileBackHandler}
         mobileBackProps={THREAD_MOBILE_BACK_PROPS}
         containerProps={THREAD_CHROME_CONTAINER_PROPS}
         mobileBreakpoint="lg"
-        actions={
+        actions={inWindow ? (
+          <ObjectWindowOpenInMainAction onClick={inWindow.onOpenInMain} testId="thread-window-open-in-main" />
+        ) : (
           <Tooltip content={formatMessage({ id: "message.threadPanel.closeThread" })}>
           <PanelAction
             onClick={handleClose}
@@ -60,7 +68,7 @@ export function ThreadPanelResolvingShell({
             <X />
           </PanelAction>
           </Tooltip>
-        }
+        )}
       />}
       {/* Stryker restore all */}
       {/* The region that stays while the thread is found: busy from the

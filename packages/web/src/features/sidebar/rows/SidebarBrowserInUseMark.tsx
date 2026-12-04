@@ -3,7 +3,7 @@ import type { DesktopWebPreviewMediaKind } from "@botiverse/raft-shared";
 import { useIntl } from "react-intl";
 import { Volume2, VolumeX } from "lucide-react";
 import Tooltip from "../../../components/ui/Tooltip";
-import { MediaInUseIcon } from "../../webPreview/BrowserSiteSettings";
+import { MediaInUseIcon } from "../../webPreview/mediaInUseIcon";
 import { mediaMessageId } from "../../webPreview/browserSitePermissions";
 
 /**

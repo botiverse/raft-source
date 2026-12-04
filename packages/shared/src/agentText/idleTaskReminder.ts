@@ -1,6 +1,6 @@
 // Idle task reminder (#wg-task-v2:#9): the notice an agent is given when it
-// goes idle and tasks are waiting on it: assigned to it, or with no assignee
-// when it created them. The Server decides what to list and builds the text
+// goes idle with tasks assigned to it (waiting on it) or tasks it created
+// that nobody took (not waiting on it: nobody is on them). The Server decides what to list and builds the text
 // (POST /internal/agent-api/tasks/idle-nudge,
 // services/idleTaskReminderService.ts); a Computer delivers it as it is. The
 // wording is an AX contract: each line says why the task is listed, and the
@@ -23,9 +23,9 @@ export const IDLE_TASK_REMINDER_ITEM_REASONS = ["new_session", "newly_assigned",
 export type IdleTaskReminderItemReason = (typeof IDLE_TASK_REMINDER_ITEM_REASONS)[number];
 
 /**
- * Why nothing is sent: `disabled` (the server's `task_v2_conversations_v0` flag
- * is off and the ask is not `freshSession`: without task v2 only the
- * new-session listing runs), `no_open_tasks` (nothing open is assigned to the agent, and no task
+ * Why nothing is sent: `disabled` (no longer sent: it meant the server's task
+ * v2 flag was off, and task v2 is now the only implementation; kept because
+ * older Computers parse this closed set), `no_open_tasks` (nothing open is assigned to the agent, and no task
  * it created with no assignee has waited past its threshold),
  * `no_change` (open tasks, none with news since the last reminder),
  * `hourly_cap` (the agent was already reminded the most times an hour allows;
@@ -61,11 +61,12 @@ export function formatIdleTaskReminderDuration(ms: number): string {
 
 /**
  * The "why" of one listed task: `newly yours (assigned by @stdrc)`, `@tenny
- * replied`, `untouched for 2h`, `new session`, `no assignee, you created it
+ * replied`, `untouched for 2h`, `new session`, `you created it, nobody took it
  * (untouched for 8h)`.
  */
 export function formatIdleTaskReminderWhy(why: IdleTaskReminderWhy): string {
-  if (why.noAssignee) return `no assignee, you created it (${formatIdleTaskReminderWhy({ ...why, noAssignee: false })})`;
+  // Not "waiting on you": nobody is on it (cindyz, notification step 2).
+  if (why.noAssignee) return `you created it, nobody took it (${formatIdleTaskReminderWhy({ ...why, noAssignee: false })})`;
   const actor = why.actorHandle ? `@${why.actorHandle}` : null;
   switch (why.reason) {
     case "new_session":
@@ -107,20 +108,16 @@ export interface IdleTaskReminderNoticeBacklogItem {
 
 export interface IdleTaskReminderNoticeInput {
   items: readonly IdleTaskReminderNoticeItem[];
-  /** Open tasks assigned to the agent past those listed (a server without task v2 names a few and counts the rest). */
+  /** Open tasks assigned to the agent past those listed. */
   moreAssigned?: number;
-  /**
-   * The server has task conversations (task v2): the rules say to write in
-   * "its conversation". False: in "its thread", where a task is discussed
-   * without them. Default true.
-   */
-  taskConversations?: boolean;
   /** Tasks with no assignee past the limit of one notice: how many, and their boards (`#channel` / `dm:@peer`). */
   moreNoAssignee?: { count: number; boards: readonly string[] };
   /** Parked tasks (status `backlog`), listed compactly at the end; never a reason to send. */
   backlog?: readonly IdleTaskReminderNoticeBacklogItem[];
   /** Background tasks the runtime reports running (Claude Code); 0 or absent: no line. */
   backgroundTasks?: number;
+  /** The agent's running Workers (Worker v1) and what each holds; none or absent: no line. */
+  runningWorkers?: ReadonlyArray<{ name: string; object: string }>;
   /** The server has the `backlog` status: the rules say how to park a task. */
   backlogActive?: boolean;
   /**
@@ -136,6 +133,29 @@ export interface IdleTaskReminderNoticeInput {
 /** The notice carries the rules for held tasks: a held task is listed and `rules` is not false. */
 export function idleTaskReminderNoticeHasRules(input: IdleTaskReminderNoticeInput): boolean {
   return input.rules !== false && input.items.some((item) => !item.noAssignee);
+}
+
+/**
+ * The notice's opening count: `2 tasks are waiting on you` (assigned to the
+ * agent), `1 task you created has no assignee`, or both joined by `; `.
+ * raftDeliveryParse.ts reads each form.
+ */
+export function idleTaskReminderNoticeHeader(items: readonly Pick<IdleTaskReminderNoticeItem, "noAssignee">[]): string {
+  const unowned = items.filter((item) => item.noAssignee).length;
+  const held = items.length - unowned;
+  const parts: string[] = [];
+  if (held > 0 || unowned === 0) parts.push(`${held} ${held === 1 ? "task is" : "tasks are"} waiting on you`);
+  if (unowned > 0) {
+    const noun = unowned === 1 ? "task you created has" : "tasks you created have";
+    parts.push(held > 0 ? `${unowned} you created ${unowned === 1 ? "has" : "have"} no assignee` : `${unowned} ${noun} no assignee`);
+  }
+  return parts.join("; ");
+}
+
+/** `w1 on #eng:#7, w2 on #ops:5be3e1aa`: each folded to one line (the Computer says them), at most 5, then `and N more`. */
+function formatWorkersOnObjects(workers: ReadonlyArray<{ name: string; object: string }>): string {
+  const shown = workers.slice(0, 5).map((worker) => `${foldAgentOneLineText(worker.name)} on ${foldAgentOneLineText(worker.object)}`);
+  return workers.length > 5 ? `${shown.join(", ")}, and ${workers.length - 5} more` : shown.join(", ");
 }
 
 /** One listed task: `#ch:#9 [in_progress] Title — untouched for 2h`. */
@@ -155,26 +175,27 @@ export function formatIdleTaskReminderLine(item: IdleTaskReminderNoticeItem): st
  *   - …
  *   No change → no reply needed.]
  *
- * With a task that has no assignee (`#proj:#7 [todo] Split-off work — no
- * assignee, you created it (untouched for 8h)`), a block of its exits comes
+ * With a task that has no assignee (`#proj:#7 [todo] Split-off work — you
+ * created it, nobody took it (untouched for 8h)`), the header counts it apart
+ * (`1 task you created has no assignee`: it is not waiting on the agent,
+ * nobody is on it), and a block of its exits comes
  * first and the rules above apply to "each other task"; without a held task
  * they are left out, since they speak to whoever holds the task. With
  * `rules: false` the rules for held tasks are left out: the context has them.
  */
 export function formatIdleTaskReminderNotice(input: IdleTaskReminderNoticeInput): string {
-  const count = input.items.length;
   const lines: string[] = [
-    `[Raft task notice: ${count} ${count === 1 ? "task is" : "tasks are"} waiting on you.`,
+    `[Raft task notice: ${idleTaskReminderNoticeHeader(input.items)}.`,
     ...input.items.map(formatIdleTaskReminderLine),
   ];
   const moreAssigned = input.moreAssigned ?? 0;
   if (moreAssigned > 0) {
     lines.push(`…and ${moreAssigned} more assigned to you. To see them: ${formatHint(RAFT_HINTS.taskListMine())}.`);
   }
-  const where = input.taskConversations === false ? "its thread" : "its conversation";
+  const where = "its conversation";
   if (input.moreNoAssignee) {
     const { count, boards } = input.moreNoAssignee;
-    lines.push(`…and ${count} more with no assignee that you created, in later notices. To see them now: ${formatHint(RAFT_HINTS.taskListName())} (${boards.join(", ")}).`);
+    lines.push(`…and ${count} more you created that nobody took, in later notices. To see them now: ${formatHint(RAFT_HINTS.taskListName())} (${boards.join(", ")}).`);
   }
   const backlog = input.backlog ?? [];
   if (backlog.length > 0) {
@@ -182,8 +203,15 @@ export function formatIdleTaskReminderNotice(input: IdleTaskReminderNoticeInput)
     for (const item of backlog) lines.push(`${item.ref} ${foldAgentOneLineText(item.title)}`);
   }
   const background = input.backgroundTasks ?? 0;
-  if (background > 0) {
-    lines.push(`You have ${background} background ${background === 1 ? "task" : "tasks"} running; a task they are moving forward needs nothing now.`);
+  const workers = input.runningWorkers ?? [];
+  if (background > 0 || workers.length > 0) {
+    const parts = [
+      ...(workers.length > 0 ? [`${workers.length} ${workers.length === 1 ? "Worker" : "Workers"} running (${formatWorkersOnObjects(workers)})`] : []),
+      ...(background > 0 ? [`${background} background ${background === 1 ? "task" : "tasks"} running`] : []),
+    ];
+    // Background tasks alone keep their reviewed line ("they"); one Worker alone is "it".
+    const they = workers.length === 1 && background === 0 ? "it is" : "they are";
+    lines.push(`You have ${parts.join(" and ")}; a task ${they} moving forward needs nothing now.`);
   }
   // Every reminder has an exit (tygg, #wg-task-v2:4804a9c2).
   const backlogRule = input.backlogActive
@@ -192,11 +220,11 @@ export function formatIdleTaskReminderNotice(input: IdleTaskReminderNoticeInput)
   const hasNoAssignee = input.items.some((item) => item.noAssignee);
   if (hasNoAssignee) {
     lines.push(
-      "For a task with no assignee that you created, nobody is on it until you do one of these:",
+      "For a task you created that nobody took, do one of these:",
       `- Yours to do: claim it (${formatHint(RAFT_HINTS.taskClaimName())}).`,
       `- For someone else: assign it to them with why as the reason (${formatHint(RAFT_HINTS.taskHandoff())}); they see it in their notification, so no separate message.`,
-      `- Won't be done: set it closed (${formatHint(RAFT_HINTS.taskUpdateName())}) and say why in ${where}.`,
       ...backlogRule,
+      `- Won't be done: set it closed (${formatHint(RAFT_HINTS.taskUpdateName())}) and say why in ${where}.`,
     );
   }
   if (idleTaskReminderNoticeHasRules(input)) {

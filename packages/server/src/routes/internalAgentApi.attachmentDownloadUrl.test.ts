@@ -1,4 +1,5 @@
 import { createApiTest } from "../test/integration/apiTest";
+import { waitForRequestSpans } from "../test/handlerTraceEvents";
 import { insertLinkedAttachmentsWithObjects } from "../test/attachmentObjectFixture";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -220,6 +221,9 @@ test("agent-api attachment download URL: the signed URL never reaches logs or tr
       "the failure is logged",
     );
 
+    // The 500's own request span is the one this checks: wait for it to be recorded.
+    await waitForRequestSpans(() => sink.getAllSpans().filter((span) =>
+      span.name === "server.http.request" && span.attrs?.["http.response.status_code"] === 500));
     const spans = sink.getAllSpans();
     assert.ok(spans.length > 0, "requests were traced");
     assert.doesNotMatch(JSON.stringify(spans), SIGNED_URL_LEAK);

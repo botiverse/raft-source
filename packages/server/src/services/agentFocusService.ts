@@ -8,7 +8,8 @@
 // exactly enough to be back at the limit: entries Raft focused by itself
 // (`auto`) first, least recently active first; an entry the agent focused
 // (`manual`) only when no `auto` one is left. The conversation being focused
-// is never the one let go. Entries the agent can no longer read are dropped
+// is never the one let go. Raft focusing by itself lets go only of an entry
+// quiet long enough (autoFocusMayLetGo: `auto` 5 minutes, `manual` 2 hours). Entries the agent can no longer read are dropped
 // first, under the same lock, so a dead entry never costs a live one its place.
 //
 // A row whose `unfocused_at` is set is not an entry. It is what is left of an
@@ -85,18 +86,43 @@ export function mergeFocusSource(current: AgentFocusSource, requested: AgentFocu
 }
 
 /**
+ * What an auto-focus may let go (#wg-ax:#41 e9c81d6e, from the production
+ * readout 882b869a): an `auto` entry idle at least this long, so a
+ * conversation the agent is working in is not pushed out and pulled back
+ * minutes later (one agent's evictions came back 72% of the time, a median
+ * 3.2 minutes later)...
+ */
+export const AUTO_FOCUS_KEEP_RECENT_MS = 5 * 60_000;
+/**
+ * ...and a `manual` entry idle at least this long: a conversation the agent
+ * focused and then left no longer holds a place against what is happening
+ * now (11 agents had every place held by `manual` entries). The agent is told
+ * it was let go, with the command to focus it again.
+ */
+export const AUTO_FOCUS_MANUAL_IDLE_MS = 2 * 60 * 60_000;
+
+/** Whether an auto-focus may let this entry go at `now` (AUTO_FOCUS_KEEP_RECENT_MS, AUTO_FOCUS_MANUAL_IDLE_MS). */
+export function autoFocusMayLetGo(entry: AgentFocusEntry, now: Date): boolean {
+  const idle = now.getTime() - entry.lastActiveAt.getTime();
+  return idle >= (entry.source === "manual" ? AUTO_FOCUS_MANUAL_IDLE_MS : AUTO_FOCUS_KEEP_RECENT_MS);
+}
+
+/**
  * Which entries to let go so that at most `limit` stay: exactly the excess,
  * `auto` ones first and then `manual` ones, least recently active first
- * within each, and never `keepChannelId`.
+ * within each, and never `keepChannelId`. `mayLetGo`, when given, narrows
+ * the candidates (an auto-focus passes autoFocusMayLetGo); the caller makes
+ * sure enough are left before it writes.
  */
 export function pickFocusEvictions(
   entries: readonly AgentFocusEntry[],
   keepChannelId: ChannelId,
   limit: number = AGENT_FOCUS_LIMIT,
+  mayLetGo?: (entry: AgentFocusEntry) => boolean,
 ): AgentFocusEntry[] {
   const excess = entries.length - limit;
   if (excess <= 0) return [];
-  const candidates = entries.filter((entry) => entry.channelId !== keepChannelId);
+  const candidates = entries.filter((entry) => entry.channelId !== keepChannelId && (mayLetGo?.(entry) ?? true));
   const auto = candidates.filter((entry) => entry.source === "auto").sort(byLeastRecentlyActive);
   const manual = candidates.filter((entry) => entry.source === "manual").sort(byLeastRecentlyActive);
   return [...auto, ...manual].slice(0, excess);
@@ -112,8 +138,14 @@ type FocusOptions = {
   stillReadable?: (channelIds: readonly ChannelId[], executor: DatabaseExecutor) => Promise<boolean[]>;
 };
 
-/** Why an auto-focus focused nothing: another call holds the agent's lock, or the agent unfocused the conversation. */
-export type AutoFocusRefusal = "busy" | "unfocused" | "full";
+/**
+ * Why an auto-focus focused nothing: another call holds the agent's lock, the
+ * agent unfocused the conversation, every place is held by a `manual` entry
+ * used in the last AUTO_FOCUS_MANUAL_IDLE_MS (`full`), or every place it could
+ * take is in use: an `auto` entry active in the last AUTO_FOCUS_KEEP_RECENT_MS,
+ * the rest `manual` ones not idle long enough (`recent`).
+ */
+export type AutoFocusRefusal = "busy" | "unfocused" | "full" | "recent";
 
 /**
  * Focus a conversation, or refresh it when it is focused already. One
@@ -139,9 +171,10 @@ export async function focus(agentId: string, channelId: ChannelId, source: Agent
  * - a conversation the agent unfocused stays unfocused (`unfocused`) unless
  *   `unfocusLifted` says the agent has come back to it since. It gets the
  *   time of the unfocus and this transaction;
- * - it never lets go of an entry the agent focused by hand. When every place
- *   is taken by a `manual` entry the answer is `full` and nothing is written:
- *   what the agent chose holds until the agent acts again, as an unfocus does.
+ * - it lets go only of an `auto` entry idle AUTO_FOCUS_KEEP_RECENT_MS, or a
+ *   `manual` one idle AUTO_FOCUS_MANUAL_IDLE_MS (autoFocusMayLetGo). When
+ *   there is none and no free place, nothing is written: `full` when every
+ *   place is a `manual` entry, `recent` otherwise.
  */
 export async function autoFocus(
   agentId: string,
@@ -184,8 +217,11 @@ async function focusLocked(
     const deadIds = new Set(dead.map((entry) => entry.id));
     const before = stored.filter((entry) => !deadIds.has(entry.id));
     const existing = before.find((entry) => entry.channelId === channelId);
-    // Raft focusing by itself takes a free place or an `auto` entry's place, never a `manual` one's.
-    if (!opts.wait && !existing && before.length >= AGENT_FOCUS_LIMIT && before.every((entry) => entry.source === "manual")) return "full";
+    // Raft focusing by itself takes a free place, or the place of an entry idle long enough (autoFocusMayLetGo).
+    const mayLetGo = opts.wait ? undefined : (entry: AgentFocusEntry) => autoFocusMayLetGo(entry, now);
+    if (mayLetGo && !existing && before.length + 1 - AGENT_FOCUS_LIMIT > before.filter(mayLetGo).length) {
+      return before.every((entry) => entry.source === "manual") ? "full" : "recent";
+    }
     let focused: AgentFocusEntry;
     if (existing) {
       const [row] = await tx.update(agentFocusTargets)
@@ -208,7 +244,7 @@ async function focusLocked(
     }
     const all = [...before.filter((entry) => entry.id !== focused.id), focused];
     // Let go by the limit: the row is deleted, so only a deliberate unfocus is remembered.
-    const evicted = pickFocusEvictions(all, channelId);
+    const evicted = pickFocusEvictions(all, channelId, AGENT_FOCUS_LIMIT, mayLetGo);
     if (evicted.length > 0) {
       await tx.delete(agentFocusTargets).where(inArray(agentFocusTargets.id, evicted.map((entry) => entry.id)));
     }

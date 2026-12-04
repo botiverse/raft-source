@@ -1,5 +1,5 @@
-import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
+import { dbTestEveryCase as test } from "../test/integration/dbTest";
+import { vi } from "vitest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import type Stripe from "stripe";
@@ -13,8 +13,10 @@ import {
   type TraceEvent,
 } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
+import { RefusalError } from "../lib/refusal";
 import { subscriptions, servers, serverMembers, users, webhookEvents } from "../db/schema";
 import { requestAccountDeletion } from "./accountDeletion/requests";
+import { seedPrepaidPurchase } from "../test/prepaidProFixture";
 import { __setEmailDeliveryObserverForTests } from "./emailService";
 import { runWithTraceSpan } from "../tracing/semanticTrace";
 import { createServer } from "./serverService";
@@ -31,6 +33,7 @@ import {
   getBillingSummary,
   handleWebhookEvent,
   previewProPackQuantityUpdate,
+  sweepStaleSubscriptions,
   updateProPackQuantity,
 } from "./billingService";
 import { getServerBillingEntitlement, requireTeamBillingFeature } from "./planService";
@@ -42,6 +45,10 @@ const ENV_KEYS = [
   "STRIPE_WEBHOOK_SECRET",
   "STRIPE_PRO_SEAT_MONTHLY_PRICE_ID",
   "STRIPE_PRO_SEAT_ANNUAL_PRICE_ID",
+  "STRIPE_PRO_PERSON_MONTHLY_PRICE_ID",
+  "STRIPE_PRO_PERSON_ANNUAL_PRICE_ID",
+  "PRO_PERSON_PRICING_AT",
+  "PRO_PERSON_PRICING_SERVER_IDS",
   "JWT_SECRET",
 ] as const;
 
@@ -73,7 +80,6 @@ function configureStripeEnv() {
 afterEach(async () => {
   __resetBillingPreviewClockForTests();
   __resetStripeForTests();
-  await closeTestDatabase();
 });
 
 async function captureBillingTrace<T>(work: () => Promise<T>): Promise<{ result: T; events: readonly TraceEvent[] }> {
@@ -153,11 +159,12 @@ function stripeSub(input: {
   cancelAt?: number | null;
   billingTraceId?: string;
   discounts?: Array<string | Stripe.Discount>;
+  priceId?: string;
 }): Stripe.Subscription {
   const packQuantity = input.packQuantity ?? 1;
   const itemQuantity = input.itemQuantity ?? packQuantity;
   const billingInterval = input.billingInterval ?? "monthly";
-  const priceId = billingInterval === "annual" ? "price_pro_seat_annual" : "price_pro_seat";
+  const priceId = input.priceId ?? (billingInterval === "annual" ? "price_pro_seat_annual" : "price_pro_seat");
   return {
     id: input.id,
     customer: input.customer ?? "cus_test",
@@ -342,9 +349,11 @@ async function seedLocalProSubscription(input: {
   customerId?: string;
   billingInterval?: "monthly" | "annual";
   cancelAtPeriodEnd?: boolean;
+  proPricing?: "seat_v1" | "person_v2";
 }) {
   await getDb().insert(subscriptions).values({
     serverId: input.serverId,
+    ...(input.proPricing ? { proPricing: input.proPricing } : {}),
     stripeCustomerId: input.customerId ?? `cus_${input.subscriptionId}`,
     stripeSubscriptionId: input.subscriptionId,
     stripeProPackItemId: "si_pro_seat",
@@ -377,7 +386,7 @@ function makeEvent(id: string, type: Stripe.Event.Type, object: unknown): Stripe
 }
 
 async function assertCheckoutSeats(humanSeats: number, requestedAgentSeats: number, billingInterval: "monthly" | "annual" = "annual") {
-  const seatQuantity = calculateProPackQuantity(humanSeats, requestedAgentSeats);
+  const seatQuantity = calculateProPackQuantity(humanSeats, requestedAgentSeats, "seat_v1");
   const provisionedAgentSeats = seatQuantity * PRO_AGENT_SEAT_BLOCK_SIZE;
   const owner = await seedUser(`checkout-pro-${billingInterval}-${humanSeats}-${requestedAgentSeats}-owner`);
   const server = await createServer(`Checkout Pro ${billingInterval} ${humanSeats} ${requestedAgentSeats}`, `checkout-pro-${billingInterval}-${humanSeats}-${requestedAgentSeats}-${randomUUID()}`, owner.id);
@@ -451,7 +460,6 @@ async function assertCheckoutSeats(humanSeats: number, requestedAgentSeats: numb
 test("checkout creates paid Pro seat params and no local entitlement", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     await assertCheckoutSeats(1, 10);
     await assertCheckoutSeats(2, 12);
@@ -464,7 +472,6 @@ test("checkout creates paid Pro seat params and no local entitlement", async () 
 test("checkout emits sanitized billing trace events", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("checkout-trace-owner");
     const server = await createServer("Checkout Trace", `checkout-trace-${randomUUID()}`, owner.id);
@@ -499,7 +506,7 @@ test("checkout emits sanitized billing trace events", async () => {
     assert.equal(built.attrs?.billing_trace_id, "billing_test_123");
     assert.equal(built.attrs?.pricing_contract, "raft-pro-seat-v1");
     assert.equal(built.attrs?.billing_interval, "monthly");
-    assert.equal(built.attrs?.seat_quantity, calculateProPackQuantity(2, 12));
+    assert.equal(built.attrs?.seat_quantity, calculateProPackQuantity(2, 12, "seat_v1"));
     assert.equal(built.attrs?.requested_human_seats, 2);
     assert.equal(built.attrs?.requested_agent_seats, 12);
     const sessionCreated = traceEvent(events, "billing.checkout.session.created");
@@ -514,7 +521,6 @@ test("checkout requires canonical Pro Stripe env vars", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
   delete process.env.STRIPE_PRO_SEAT_ANNUAL_PRICE_ID;
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("checkout-env-owner");
     const server = await createServer("Checkout Env", `checkout-env-${randomUUID()}`, owner.id);
@@ -533,7 +539,6 @@ test("checkout requires canonical Pro Stripe env vars", async () => {
 test("checkout configuration failures emit billing failure trace", async () => {
   const env = snapshotEnv();
   delete process.env.STRIPE_BILLING_ENABLED;
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("checkout-trace-failure-owner");
     const server = await createServer("Checkout Trace Failure", `checkout-trace-failure-${randomUUID()}`, owner.id);
@@ -555,7 +560,6 @@ test("checkout configuration failures emit billing failure trace", async () => {
 test("checkout completed webhook reconciles Pro projection and duplicate events are idempotent", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("webhook-pro-owner");
     const server = await createServer("Webhook Pro", `webhook-pro-${randomUUID()}`, owner.id);
@@ -629,7 +633,6 @@ test("checkout completed webhook reconciles Pro projection and duplicate events 
 test("failed webhook claim can be retried and then reconciles projection", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("webhook-retry-owner");
     const server = await createServer("Webhook Retry", `webhook-retry-${randomUUID()}`, owner.id);
@@ -684,7 +687,6 @@ test("failed webhook claim can be retried and then reconciles projection", async
 test("stale webhook processing claim is retried and reconciles projection", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("webhook-stale-owner");
     const server = await createServer("Webhook Stale", `webhook-stale-${randomUUID()}`, owner.id);
@@ -737,7 +739,6 @@ test("stale webhook processing claim is retried and reconciles projection", asyn
 test("failed stale claimant does not delete a newer processing claim", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("webhook-lease-owner");
     const server = await createServer("Webhook Lease", `webhook-lease-${randomUUID()}`, owner.id);
@@ -809,7 +810,6 @@ test("failed stale claimant does not delete a newer processing claim", async () 
 test("increasing existing Pro pack quantity uses pending update proration and waits for webhook entitlement", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("pack-increase-owner");
     const server = await createServer("Pack Increase", `pack-increase-${randomUUID()}`, owner.id);
@@ -879,7 +879,6 @@ test("increasing existing Pro pack quantity uses pending update proration and wa
 test("seat increase preview binds the Stripe promotion and proration date used by confirm", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   const previewNowMs = 1_700_100_000_000;
   __setBillingPreviewClockForTests(() => previewNowMs);
   try {
@@ -996,7 +995,6 @@ test("seat increase preview binds the Stripe promotion and proration date used b
 test("seat update preview rejects promotion codes that are not explicitly allowed for seat updates", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("pack-promo-scope-owner");
     const server = await createServer("Pack Promo Scope", `pack-promo-scope-${randomUUID()}`, owner.id);
@@ -1042,7 +1040,6 @@ test("seat update preview rejects promotion codes that are not explicitly allowe
 test("seat update preview never crosses customer scope or replaces an existing subscription discount", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("pack-promo-customer-owner");
     const server = await createServer("Pack Promo Customer", `pack-promo-customer-${randomUUID()}`, owner.id);
@@ -1110,7 +1107,6 @@ test("seat update preview never crosses customer scope or replaces an existing s
 test("seat update confirm rejects tampered, expired, and stale preview tokens before mutation", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   const previewNowMs = 1_700_100_000_000;
   __setBillingPreviewClockForTests(() => previewNowMs);
   try {
@@ -1215,7 +1211,6 @@ test("seat update confirm rejects tampered, expired, and stale preview tokens be
 test("seat update confirm rejects an existing pending update before any Stripe mutation", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("pack-promo-pending-owner");
     const server = await createServer("Pack Promo Pending", `pack-promo-pending-${randomUUID()}`, owner.id);
@@ -1272,7 +1267,6 @@ test("seat update confirm rejects an existing pending update before any Stripe m
 test("concurrent duplicate seat update confirms share one Stripe idempotency key", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("pack-promo-concurrent-owner");
     const server = await createServer("Pack Promo Concurrent", `pack-promo-concurrent-${randomUUID()}`, owner.id);
@@ -1344,7 +1338,6 @@ test("concurrent duplicate seat update confirms share one Stripe idempotency key
 test("reducing existing Pro pack quantity down to occupied usage floor updates Stripe quantity without payment confirmation", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("pack-reduce-owner");
     const server = await createServer("Pack Reduce", `pack-reduce-${randomUUID()}`, owner.id);
@@ -1410,7 +1403,6 @@ test("reducing existing Pro pack quantity down to occupied usage floor updates S
 test("reducing existing Pro pack quantity below occupied usage is rejected before Stripe mutation", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("pack-reduce-floor-owner");
     const server = await createServer("Pack Reduce Floor", `pack-reduce-floor-${randomUUID()}`, owner.id);
@@ -1460,7 +1452,8 @@ test("reducing existing Pro pack quantity below occupied usage is rejected befor
 
     await assert.rejects(
       () => updateProPackQuantity(server.id, owner.id, { packQuantity: 1 }),
-      /seatQuantity must be at least 3 to cover current server usage/,
+      (err: unknown) => err instanceof RefusalError && err.refusal.code === "seat_quantity_below_usage"
+        && err.refusal.error === "This server uses 3 seats now, so choose at least 3.",
     );
     assert.equal(retrieveCalls, 0);
     assert.equal(updateCalls, 0);
@@ -1476,7 +1469,6 @@ test("reducing existing Pro pack quantity below occupied usage is rejected befor
 test("annual Pro pack quantity update preserves annual Stripe price and projected interval", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("pack-annual-owner");
     const server = await createServer("Pack Annual", `pack-annual-${randomUUID()}`, owner.id);
@@ -1545,7 +1537,6 @@ test("annual Pro pack quantity update preserves annual Stripe price and projecte
 test("pack quantity update reactivates cancel-scheduled subscription while adding seats", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("pack-cancel-scheduled-owner");
     const server = await createServer("Pack Cancel Scheduled", `pack-cancel-scheduled-${randomUUID()}`, owner.id);
@@ -1627,7 +1618,6 @@ test("pack quantity update reactivates cancel-scheduled subscription while addin
 test("seat quantity update reactivates cancel-scheduled subscription before paid seat increase", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("seat-cancel-scheduled-owner");
     const server = await createServer("Seat Cancel Scheduled", `seat-cancel-scheduled-${randomUUID()}`, owner.id);
@@ -1721,7 +1711,6 @@ test("seat quantity update reactivates cancel-scheduled subscription before paid
 test("unchanged pack quantity reactivates cancel-scheduled subscription", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("pack-reactivate-owner");
     const server = await createServer("Pack Reactivate", `pack-reactivate-${randomUUID()}`, owner.id);
@@ -1778,7 +1767,6 @@ test("unchanged pack quantity reactivates cancel-scheduled subscription", async 
 test("same Stripe customer can reactivate one server without changing another server subscription", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("pack-cross-server-owner");
     const serverA = await createServer("Pack Cross Server A", `pack-cross-server-a-${randomUUID()}`, owner.id);
@@ -1861,7 +1849,6 @@ test("same Stripe customer can reactivate one server without changing another se
 test("pending payment pack increase does not grant additional entitlement", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("pack-pending-owner");
     const server = await createServer("Pack Pending", `pack-pending-${randomUUID()}`, owner.id);
@@ -1908,7 +1895,6 @@ test("pending payment pack increase does not grant additional entitlement", asyn
 test("fewer seats, or a held seat payment, while a cancellation is scheduled still withdraws it (billing_cancellation_withdrawn)", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("pack-withdraw-owner");
     for (const { name, from, to, held, status } of [
@@ -1956,7 +1942,6 @@ test("fewer seats, or a held seat payment, while a cancellation is scheduled sti
 test("a held seat payment answers the invoice's page and what it waits for", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("pack-held-owner");
     const server = await createServer("Pack Held", `pack-held-${randomUUID()}`, owner.id);
@@ -2032,7 +2017,6 @@ test("a held seat payment answers the invoice's page and what it waits for", asy
 test("decreasing existing Pro pack quantity can reduce capacity without schedule mutation", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("pack-decrease-owner");
     const server = await createServer("Pack Decrease", `pack-decrease-${randomUUID()}`, owner.id);
@@ -2088,7 +2072,6 @@ test("decreasing existing Pro pack quantity can reduce capacity without schedule
 test("billing summary refresh reconciles missed subscription update webhook", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("summary-refresh-owner");
     const server = await createServer("Summary Refresh", `summary-refresh-${randomUUID()}`, owner.id);
@@ -2141,7 +2124,6 @@ test("billing summary refresh reconciles missed subscription update webhook", as
 test("agent capacity gate passively refreshes missed active subscription update webhook", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("passive-refresh-owner");
     const server = await createServer("Passive Refresh", `passive-refresh-${randomUUID()}`, owner.id);
@@ -2192,10 +2174,188 @@ test("agent capacity gate passively refreshes missed active subscription update 
   }
 });
 
+async function seedStaleSubscription(label: string, input: {
+  subscriptionId: string;
+  status: "active" | "past_due";
+  currentPeriodEnd: Date;
+}) {
+  const owner = await seedUser(`${label}-owner`);
+  const server = await createServer(label, `${label}-${randomUUID()}`, owner.id);
+  await seedLocalProSubscription({ serverId: server.id, userId: owner.id, subscriptionId: input.subscriptionId, packQuantity: 2 });
+  await getDb().update(subscriptions).set({
+    status: input.status,
+    currentPeriodEnd: input.currentPeriodEnd,
+  }).where(eq(subscriptions.serverId, server.id));
+  return { owner, server };
+}
+
+async function subscriptionAndPlan(serverId: string) {
+  const [sub] = await getDb().select().from(subscriptions).where(eq(subscriptions.serverId, serverId));
+  const [server] = await getDb().select({ plan: servers.plan }).from(servers).where(eq(servers.id, serverId));
+  return { status: sub.status, currentPeriodEnd: sub.currentPeriodEnd, plan: server.plan };
+}
+
+test("stale subscription sweep moves a past_due row Stripe canceled to canceled and Free", async () => {
+  const env = snapshotEnv();
+  configureStripeEnv();
+  try {
+    const { owner, server } = await seedStaleSubscription("stale-canceled", {
+      subscriptionId: "sub_stale_canceled",
+      status: "past_due",
+      currentPeriodEnd: new Date("2026-09-15T15:06:34Z"),
+    });
+    const retrieved: string[] = [];
+    __setStripeForTests({
+      subscriptions: {
+        retrieve: async (id: string) => {
+          retrieved.push(id);
+          return stripeSub({ id, serverId: server.id, userId: owner.id, status: "canceled", packQuantity: 2, canceledAt: 1_788_000_000 });
+        },
+      },
+    } as unknown as Stripe);
+
+    const { result, events } = await captureBillingTrace(() => sweepStaleSubscriptions());
+
+    assert.deepEqual(result, { checked: 1, changed: 1, failed: 0 });
+    assert.deepEqual(retrieved, ["sub_stale_canceled"]);
+    const after = await subscriptionAndPlan(server.id);
+    assert.equal(after.status, "canceled");
+    assert.equal(after.plan, "free");
+    const row = traceEvent(events, "billing.stale_subscription_sweep.row");
+    assert.equal(row.attrs?.server_id, server.id);
+    assert.equal(row.attrs?.old_status, "past_due");
+    assert.equal(row.attrs?.new_status, "canceled");
+    assert.deepEqual(traceEvent(events, "billing.stale_subscription_sweep.completed").attrs, { checked: 1, changed: 1, failed: 0 });
+  } finally {
+    restoreEnv(env);
+  }
+});
+
+test("stale subscription sweep keeps a renewed active row on Pro with Stripe's new period", async () => {
+  const env = snapshotEnv();
+  configureStripeEnv();
+  try {
+    const now = new Date();
+    const { owner, server } = await seedStaleSubscription("stale-renewed", {
+      subscriptionId: "sub_stale_renewed",
+      status: "active",
+      currentPeriodEnd: new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000),
+    });
+    const newPeriodEnd = Math.floor(now.getTime() / 1000) + 28 * 24 * 60 * 60;
+    __setStripeForTests({
+      subscriptions: {
+        retrieve: async (id: string) => {
+          const renewed = stripeSub({ id, serverId: server.id, userId: owner.id, status: "active", packQuantity: 2 });
+          const [item] = renewed.items.data;
+          Object.assign(item, { current_period_start: newPeriodEnd - 30 * 24 * 60 * 60, current_period_end: newPeriodEnd });
+          return renewed;
+        },
+      },
+    } as unknown as Stripe);
+
+    const result = await sweepStaleSubscriptions(now);
+
+    assert.deepEqual(result, { checked: 1, changed: 1, failed: 0 });
+    const after = await subscriptionAndPlan(server.id);
+    assert.equal(after.status, "active");
+    assert.equal(after.plan, "pro");
+    assert.equal(after.currentPeriodEnd?.toISOString(), new Date(newPeriodEnd * 1000).toISOString());
+  } finally {
+    restoreEnv(env);
+  }
+});
+
+test("stale subscription sweep skips manual grants and periods that ended within the hour", async () => {
+  const env = snapshotEnv();
+  configureStripeEnv();
+  try {
+    const now = new Date();
+    const manual = await seedStaleSubscription("stale-manual", {
+      subscriptionId: "manual-sub-stale-2026-10-22",
+      status: "active",
+      currentPeriodEnd: new Date("2026-09-01T00:00:00Z"),
+    });
+    const recent = await seedStaleSubscription("stale-recent", {
+      subscriptionId: "sub_stale_recent",
+      status: "active",
+      currentPeriodEnd: new Date(now.getTime() - 30 * 60 * 1000),
+    });
+    let retrieveCount = 0;
+    __setStripeForTests({
+      subscriptions: {
+        retrieve: async () => {
+          retrieveCount += 1;
+          throw new Error("no subscription should be read");
+        },
+      },
+    } as unknown as Stripe);
+
+    const result = await sweepStaleSubscriptions(now);
+
+    assert.deepEqual(result, { checked: 0, changed: 0, failed: 0 });
+    assert.equal(retrieveCount, 0);
+    assert.equal((await subscriptionAndPlan(manual.server.id)).status, "active");
+    assert.equal((await subscriptionAndPlan(recent.server.id)).plan, "pro");
+  } finally {
+    restoreEnv(env);
+  }
+});
+
+test("stale subscription sweep carries on past a row Stripe fails to return", async () => {
+  const env = snapshotEnv();
+  configureStripeEnv();
+  try {
+    const failing = await seedStaleSubscription("stale-failing", {
+      subscriptionId: "sub_stale_failing",
+      status: "past_due",
+      currentPeriodEnd: new Date("2026-08-15T00:00:00Z"),
+    });
+    const canceled = await seedStaleSubscription("stale-after-failure", {
+      subscriptionId: "sub_stale_after_failure",
+      status: "past_due",
+      currentPeriodEnd: new Date("2026-09-16T00:00:00Z"),
+    });
+    const retrieved: string[] = [];
+    __setStripeForTests({
+      subscriptions: {
+        retrieve: async (id: string) => {
+          retrieved.push(id);
+          if (id === "sub_stale_failing") throw new Error("Stripe is unavailable");
+          return stripeSub({ id, serverId: canceled.server.id, userId: canceled.owner.id, status: "canceled", packQuantity: 2 });
+        },
+      },
+    } as unknown as Stripe);
+
+    const result = await sweepStaleSubscriptions();
+
+    assert.deepEqual(result, { checked: 2, changed: 1, failed: 1 });
+    // Oldest period end first.
+    assert.deepEqual(retrieved, ["sub_stale_failing", "sub_stale_after_failure"]);
+    assert.equal((await subscriptionAndPlan(failing.server.id)).status, "past_due");
+    const after = await subscriptionAndPlan(canceled.server.id);
+    assert.equal(after.status, "canceled");
+    assert.equal(after.plan, "free");
+  } finally {
+    restoreEnv(env);
+  }
+});
+
+test("stale subscription sweep records why it skipped when Stripe is not configured", async () => {
+  const env = snapshotEnv();
+  try {
+    delete process.env.STRIPE_BILLING_ENABLED;
+    delete process.env.STRIPE_SECRET_KEY;
+    const { result, events } = await captureBillingTrace(() => sweepStaleSubscriptions());
+    assert.deepEqual(result, { checked: 0, changed: 0, failed: 0, skipped: "stripe_not_configured" });
+    assert.equal(traceEvent(events, "billing.stale_subscription_sweep.skipped").attrs?.reason, "stripe_not_configured");
+  } finally {
+    restoreEnv(env);
+  }
+});
+
 test("canceling Pro subscription schedules whole subscription cancellation at period end", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("cancel-pro-owner");
     const server = await createServer("Cancel Pro", `cancel-pro-${randomUUID()}`, owner.id);
@@ -2254,7 +2414,6 @@ test("canceling Pro subscription schedules whole subscription cancellation at pe
 test("Stripe Dashboard period-end cancellation webhook syncs subscription cancellation state", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("dashboard-cancel-owner");
     const server = await createServer("Dashboard Cancel Pro", `dashboard-cancel-pro-${randomUUID()}`, owner.id);
@@ -2310,7 +2469,6 @@ test("Stripe Dashboard period-end cancellation webhook syncs subscription cancel
 test("Stripe Portal cancellation scheduled by cancel_at syncs subscription cancellation state", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("portal-cancel-owner");
     const server = await createServer("Portal Cancel Pro", `portal-cancel-pro-${randomUUID()}`, owner.id);
@@ -2366,7 +2524,6 @@ test("Stripe Portal cancellation scheduled by cancel_at syncs subscription cance
 test("webhook projection trusts Stripe item quantity over stale higher metadata", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("pack-stale-metadata-owner");
     const server = await createServer("Pack Stale Metadata", `pack-stale-metadata-${randomUUID()}`, owner.id);
@@ -2402,7 +2559,6 @@ test("webhook projection trusts Stripe item quantity over stale higher metadata"
 test("non-live subscription webhook records projection but does not grant Pro entitlement", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("webhook-incomplete-owner");
     const server = await createServer("Webhook Incomplete", `webhook-incomplete-${randomUUID()}`, owner.id);
@@ -2433,7 +2589,6 @@ test("non-live subscription webhook records projection but does not grant Pro en
 test("retired referral input cannot silently create a full-price checkout", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const owner = await seedUser("retired-code-owner");
     const server = await createServer("Retired code", `retired-code-${randomUUID()}`, owner.id);
@@ -2460,7 +2615,7 @@ test("retired referral input cannot silently create a full-price checkout", asyn
 
 // Stripe 20.4.0 / API 2026-02-25.clover wire fixtures. Never call a real Stripe account.
 test("first Checkout promotion uses only explicit discount and canonical price/quantity without persisting raw input", async () => {
-  const env = snapshotEnv(); configureStripeEnv(); await openTestDatabase("pglite://");
+  const env = snapshotEnv(); configureStripeEnv();
   try {
     const owner = await seedUser("native-code"); const server = await createServer("Native", `native-${randomUUID()}`, owner.id);
     const calls: Stripe.Checkout.SessionCreateParams[] = [];
@@ -2487,7 +2642,7 @@ test("first Checkout promotion uses only explicit discount and canonical price/q
 });
 
 test("blank promotion inputs preserve legacy Checkout and never query promotion or price APIs", async () => {
-  const env = snapshotEnv(); configureStripeEnv(); await openTestDatabase("pglite://");
+  const env = snapshotEnv(); configureStripeEnv();
   try {
     const owner = await seedUser("blank-native-code"); const server = await createServer("Blank", `blank-${randomUUID()}`, owner.id);
     const calls: Stripe.Checkout.SessionCreateParams[] = [];
@@ -2498,7 +2653,7 @@ test("blank promotion inputs preserve legacy Checkout and never query promotion 
 });
 
 test("invalid, ambiguous, restricted, expired, exhausted or provider lookup failure never creates full-price Checkout", async () => {
-  const env = snapshotEnv(); configureStripeEnv(); await openTestDatabase("pglite://");
+  const env = snapshotEnv(); configureStripeEnv();
   try {
     const owner = await seedUser("refused-native-code"); const server = await createServer("Refused", `refused-${randomUUID()}`, owner.id);
     const base = seatUpdatePromotionCode({ id: "promo_Native", code: "PRIVATECODE", metadata: {}, couponMetadata: {} });
@@ -2534,7 +2689,7 @@ test("invalid, ambiguous, restricted, expired, exhausted or provider lookup fail
 });
 
 test("Stripe create rejection returns generic error with no fallback or raw code trace", async () => {
-  const env = snapshotEnv(); configureStripeEnv(); await openTestDatabase("pglite://");
+  const env = snapshotEnv(); configureStripeEnv();
   try {
     const owner = await seedUser("stripe-rejected-code"); const server = await createServer("Reject", `reject-${randomUUID()}`, owner.id);
     let attempts = 0;
@@ -2551,7 +2706,7 @@ test("Stripe create rejection returns generic error with no fallback or raw code
 });
 
 test("customer-scoped code on later page uses canonical persisted customer and refuses a later ambiguous match", async () => {
-  const env = snapshotEnv(); configureStripeEnv(); await openTestDatabase("pglite://");
+  const env = snapshotEnv(); configureStripeEnv();
   try {
     const owner = await seedUser("paged-native-code"); const server = await createServer("Paged", `paged-${randomUUID()}`, owner.id);
     await getDb().insert(subscriptions).values({ serverId: server.id, stripeCustomerId: "cus_Canonical", stripeSubscriptionId: "sub_Old", status: "canceled" });
@@ -2576,8 +2731,43 @@ test("customer-scoped code on later page uses canonical persisted customer and r
   } finally { restoreEnv(env); }
 });
 
+test("a server that paid prepaid time first subscribes on that Stripe customer, so its promotion scope and invoices stay on one customer (task #36)", async () => {
+  const env = snapshotEnv(); configureStripeEnv();
+  try {
+    const now = Date.now();
+    const owner = await seedUser("prepaid-then-subscribe");
+    const prepaid = await createServer("Prepaid first", `prepaid-first-${randomUUID()}`, owner.id);
+    await seedPrepaidPurchase(getDb(), { serverId: prepaid.id, startsAt: new Date(now - 60 * 86_400_000), endsAt: new Date(now - 30 * 86_400_000), customerId: "cus_PrepaidAlipay" });
+    // A subscription's customer, current or ended, still comes first.
+    const both = await createServer("Subscribed first", `subscribed-first-${randomUUID()}`, owner.id);
+    await getDb().insert(subscriptions).values({ serverId: both.id, stripeCustomerId: "cus_SubscribedFirst", stripeSubscriptionId: "sub_Ended", status: "canceled" });
+    await seedPrepaidPurchase(getDb(), { serverId: both.id, startsAt: new Date(now - 60 * 86_400_000), endsAt: new Date(now - 30 * 86_400_000), customerId: "cus_OtherPrepaid" });
+    const created: Stripe.Checkout.SessionCreateParams[] = [];
+    let listed = 0;
+    __setStripeForTests({
+      prices: { retrieve: async () => ({ active: true, livemode: false, type: "recurring", product: "prod_pro_seat", currency: "usd", recurring: { interval: "month", interval_count: 1 } }) },
+      // A code scoped to the prepaid customer is that server's to use.
+      promotionCodes: { list: async () => { listed++; return { data: [seatUpdatePromotionCode({ id: "promo_PrepaidOnly", code: "BACK10", customer: "cus_PrepaidAlipay" })], has_more: false }; } },
+      checkout: { sessions: { create: async (p: Stripe.Checkout.SessionCreateParams) => { created.push(p); return { id: `cs_test_${randomUUID()}`, url: "https://checkout.stripe.test/reuse" }; } } },
+    } as unknown as Stripe);
+    const request = { targetPlan: "pro", billingInterval: "monthly" };
+    await createCheckoutSession(prepaid.id, owner.id, "https://raft.test/s", "https://raft.test/c", request);
+    await createCheckoutSession(prepaid.id, owner.id, "https://raft.test/s", "https://raft.test/c", { ...request, promotionCode: "BACK10" });
+    await createCheckoutSession(both.id, owner.id, "https://raft.test/s", "https://raft.test/c", request);
+    assert.deepEqual(created.map((p) => p.customer), ["cus_PrepaidAlipay", "cus_PrepaidAlipay", "cus_SubscribedFirst"]);
+    assert.deepEqual(created.map((p) => p.metadata?.returningCustomer), ["true", "true", "true"]);
+    assert.deepEqual(created[1].discounts, [{ promotion_code: "promo_PrepaidOnly" }]);
+    assert.equal(listed, 1);
+    await assert.rejects(
+      () => createCheckoutSession(both.id, owner.id, "https://raft.test/s", "https://raft.test/c", { ...request, promotionCode: "BACK10" }),
+      /Promotion code is unavailable/,
+    );
+    assert.equal(created.length, 3);
+  } finally { restoreEnv(env); }
+});
+
 test("Stripe owns code characters: underscores, internal spaces and Unicode are queried unchanged except trim", async () => {
-  const env = snapshotEnv(); configureStripeEnv(); await openTestDatabase("pglite://");
+  const env = snapshotEnv(); configureStripeEnv();
   try {
     const owner = await seedUser("provider-code-characters"); const server = await createServer("Characters", `characters-${randomUUID()}`, owner.id);
     for (const raw of [" TEAM_2026 ", " Team Launch 2026 ", " 春季优惠_2026 "]) {
@@ -2635,7 +2825,7 @@ test("a late Stripe cancellation cannot revoke a bound AppSumo grant or its plan
     assert.equal(row.downgradedAt, null);
     const entitlement = await getServerBillingEntitlement(db, server.id);
     assert.equal(entitlement.source, "appsumo");
-    assert.deepEqual(entitlement.capacity, { maxHumans: 6, maxAgents: 30, maxUniversalSeats: -1 });
+    assert.deepEqual(entitlement.capacity, { maxHumans: 3, maxAgents: -1, maxUniversalSeats: -1 });
     const [sub] = await db.select().from(subscriptions).where(eq(subscriptions.serverId, server.id));
     assert.equal(sub.status, "canceled", "the Stripe record still reflects its own cancellation");
     for (const plan of ["partner", "founder"] as const) {
@@ -2870,7 +3060,6 @@ test("paid invoice projection admits a current subscription but never revives or
 test("deletion cancellation undo leaves replacement subscriptions and later cancellation decisions untouched", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     for (const variant of ["replacement", "later_cancel", "former_owner", "past_due", "not_scheduled", "missing_proof", "owner_lost_during_read", "replacement_during_read"] as const) {
       const person = await seedUser(`deletion-resume-${variant}`);
@@ -2902,7 +3091,6 @@ test("deletion cancellation undo leaves replacement subscriptions and later canc
 test("deletion cancellation undo resumes the recorded active cancellation and checks Stripe instead of a stale projection", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const person = await seedUser("deletion-resume-positive");
     const server = await createServer("Deletion resume", `del-${randomUUID()}`, person.id);
@@ -2922,7 +3110,7 @@ test("deletion cancellation undo resumes the recorded active cancellation and ch
 
 
 test("deletion request records Stripe's cancellation response and never takes over an already scheduled cancellation", async () => {
-  const env = snapshotEnv(); configureStripeEnv(); await openTestDatabase("pglite://");
+  const env = snapshotEnv(); configureStripeEnv();
   try {
     const person = await seedUser("deletion-capture");
     const server = await createServer("Capture cancellation", `del-${randomUUID()}`, person.id);
@@ -2958,7 +3146,7 @@ test("deletion request records Stripe's cancellation response and never takes ov
 });
 
 test("legacy deletion records retain live-subscription compatibility but require the current owner", async () => {
-  const env = snapshotEnv(); configureStripeEnv(); await openTestDatabase("pglite://");
+  const env = snapshotEnv(); configureStripeEnv();
   try {
     const person = await seedUser("deletion-legacy");
     const server = await createServer("Legacy resume", `del-${randomUUID()}`, person.id);
@@ -2987,7 +3175,6 @@ test("legacy deletion records retain live-subscription compatibility but require
 test("review: successful provider restoration is not reported as un-restored when projection fails", async () => {
   const env = snapshotEnv();
   configureStripeEnv();
-  await openTestDatabase("pglite://");
   try {
     const person = await seedUser("review-projection-loss");
     const server = await createServer("Review projection", `review-${randomUUID()}`, person.id);
@@ -3016,6 +3203,134 @@ test("review: successful provider restoration is not reported as un-restored whe
     assert.equal(cancelAtPeriodEnd, true, "the next deletion must check the provider even when the local projection still says cancelled");
   } finally {
     __setEmailDeliveryObserverForTests(null);
+    restoreEnv(env);
+  }
+});
+
+test("webhook projection takes person_v2 from the person Price, and agents then take no seat (task #proj-commercial:#35)", async () => {
+  const env = snapshotEnv();
+  configureStripeEnv();
+  process.env.STRIPE_PRO_PERSON_MONTHLY_PRICE_ID = "price_pro_person";
+  process.env.STRIPE_PRO_PERSON_ANNUAL_PRICE_ID = "price_pro_person_annual";
+  try {
+    const owner = await seedUser("person-price-owner");
+    const server = await createServer("Person Price", `person-price-${randomUUID()}`, owner.id);
+    await seedLocalProSubscription({ serverId: server.id, userId: owner.id, subscriptionId: "sub_person_price", packQuantity: 1 });
+    assert.equal((await getServerBillingEntitlement(getDb(), server.id)).pricing, "seat_v1");
+
+    // The cutover script moved it to the person Price.
+    await handleWebhookEvent(makeEvent("evt_person_price", "customer.subscription.updated", stripeSub({
+      id: "sub_person_price",
+      serverId: server.id,
+      userId: owner.id,
+      status: "active",
+      customer: "cus_person_price",
+      packQuantity: 1,
+      priceId: "price_pro_person",
+    })));
+
+    const [sub] = await getDb().select().from(subscriptions).where(eq(subscriptions.serverId, server.id));
+    assert.equal(sub.proPricing, "person_v2");
+    assert.equal(sub.billingInterval, "monthly");
+    const entitlement = await getServerBillingEntitlement(getDb(), server.id);
+    assert.equal(entitlement.pricing, "person_v2");
+    assert.equal(entitlement.capacity.maxUniversalSeats, 1);
+  } finally {
+    restoreEnv(env);
+  }
+});
+
+test("checkout from PRO_PERSON_PRICING_AT buys one seat per person on the person Price", async () => {
+  const env = snapshotEnv();
+  configureStripeEnv();
+  process.env.PRO_PERSON_PRICING_AT = "2020-01-01T00:00:00Z";
+  try {
+    const owner = await seedUser("person-checkout-owner");
+    const server = await createServer("Person Checkout", `person-checkout-${randomUUID()}`, owner.id);
+    const createCalls: Array<{ line_items: Array<{ price: string; quantity: number }>; metadata: Record<string, string> }> = [];
+    __setStripeForTests({
+      checkout: {
+        sessions: {
+          create: async (params: unknown) => {
+            createCalls.push(params as (typeof createCalls)[number]);
+            return { id: `cs_test_${randomUUID()}`, url: "https://checkout.stripe.test/session" };
+          },
+        },
+      },
+    } as unknown as Stripe);
+    const request = { targetPlan: "pro" as const, humanSeatQuantity: 2, agentSeatQuantity: 30, billingInterval: "monthly" as const };
+
+    // Not configured yet: refuse rather than sell the old Price under the new rules.
+    await assert.rejects(
+      createCheckoutSession(server.id, owner.id, "http://localhost:5173/success", "http://localhost:5173/cancel", request),
+      /STRIPE_PRO_PERSON_MONTHLY_PRICE_ID/,
+    );
+    assert.equal(createCalls.length, 0);
+
+    process.env.STRIPE_PRO_PERSON_MONTHLY_PRICE_ID = "price_pro_person";
+    process.env.STRIPE_PRO_PERSON_ANNUAL_PRICE_ID = "price_pro_person_annual";
+    await createCheckoutSession(server.id, owner.id, "http://localhost:5173/success", "http://localhost:5173/cancel", request);
+    assert.equal(createCalls.length, 1);
+    assert.deepEqual(createCalls[0].line_items, [{ price: "price_pro_person", quantity: 2 }]);
+    assert.equal(createCalls[0].metadata.proPricing, "person_v2");
+  } finally {
+    restoreEnv(env);
+  }
+});
+
+test("seat preview counts usage under the subscription's own pricing, as its confirm does", async () => {
+  const env = snapshotEnv();
+  configureStripeEnv();
+  process.env.STRIPE_PRO_PERSON_MONTHLY_PRICE_ID = "price_pro_person";
+  try {
+    const owner = await seedUser("person-preview-owner");
+    const server = await createServer("Person Preview", `person-preview-${randomUUID()}`, owner.id);
+    await seedLocalProSubscription({ serverId: server.id, userId: owner.id, subscriptionId: "sub_person_preview", packQuantity: 1, proPricing: "person_v2" });
+    // 1 person + 15 agents: 1 seat under person_v2 (2.5 under seat_v1, which would refuse 2 seats).
+    for (let i = 0; i < 15; i += 1) {
+      await createAgent(server.id, `person-preview-a${i}`, { creatorType: "user", creatorId: owner.id });
+    }
+    __setStripeForTests({
+      subscriptions: {
+        retrieve: async () => {
+          throw new Error("reached Stripe");
+        },
+      },
+    } as unknown as Stripe);
+
+    await assert.rejects(previewProPackQuantityUpdate(server.id, owner.id, { seatQuantity: 2 }), /reached Stripe/);
+  } finally {
+    restoreEnv(env);
+  }
+});
+
+test("a subscription on an unrecognised Price keeps seat_v1 and is reported", async () => {
+  const env = snapshotEnv();
+  configureStripeEnv();
+  const errors: string[] = [];
+  const spy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+    errors.push(String(args[0]));
+  });
+  try {
+    const owner = await seedUser("unknown-price-owner");
+    const server = await createServer("Unknown Price", `unknown-price-${randomUUID()}`, owner.id);
+    await seedLocalProSubscription({ serverId: server.id, userId: owner.id, subscriptionId: "sub_unknown_price", packQuantity: 1, proPricing: "person_v2" });
+    // The person Price env is gone (unset here); the subscription is still on it in Stripe.
+    await handleWebhookEvent(makeEvent("evt_unknown_price", "customer.subscription.updated", stripeSub({
+      id: "sub_unknown_price",
+      serverId: server.id,
+      userId: owner.id,
+      status: "active",
+      customer: "cus_unknown_price",
+      packQuantity: 1,
+      priceId: "price_pro_person",
+    })));
+
+    const [sub] = await getDb().select().from(subscriptions).where(eq(subscriptions.serverId, server.id));
+    assert.equal(sub.proPricing, "seat_v1");
+    assert.ok(errors.some((line) => line.includes("sub_unknown_price") && line.includes("price_pro_person")), "the unknown Price is reported");
+  } finally {
+    spy.mockRestore();
     restoreEnv(env);
   }
 });

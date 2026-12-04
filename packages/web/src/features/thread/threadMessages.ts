@@ -1,6 +1,7 @@
 import type { Dispatch, SetStateAction } from "react";
 import { compareMessagesForDisplay, isMatchingOptimisticMessage, mergeIncomingMessage } from "../../store/messageStore";
 import type { Message } from "../../store/messageStore";
+import { noteLocalMessagePatchMatched } from "../../store/localMessagePatchTracker";
 import { isCanonicalMessageReaction } from "../../store/normalizedMessageReactions";
 import { coerceWireMessageSeq } from "../../store/wireMessageSeq";
 
@@ -138,6 +139,7 @@ export function mergeThreadMessageUpdates(
   const merged = existing.map((message) => {
     const update = updatesById.get(message.id);
     if (!update) return message;
+    noteLocalMessagePatchMatched(update.id);
     const next = mergeIncomingMessage(message, update);
     if (next !== message) changed = true;
     return next;
@@ -241,8 +243,15 @@ export function applyThreadParentMessagePatch(
   parentMessageId: string | null,
   update: Pick<Message, "id" | "channelId"> & Partial<Message>,
   setParentMessage: Dispatch<SetStateAction<Message | null>>,
-): void {
-  if (!parentMessageId || update.id !== parentMessageId) return;
+): boolean {
+  if (!parentMessageId || update.id !== parentMessageId) return false;
   const coerced = coerceWireMessageSeq(update);
-  setParentMessage((current) => (current ? mergeIncomingMessage(current, coerced) : current));
+  let matched = false;
+  setParentMessage((current) => {
+    if (!current) return current;
+    matched = true;
+    noteLocalMessagePatchMatched(update.id);
+    return mergeIncomingMessage(current, coerced);
+  });
+  return matched;
 }

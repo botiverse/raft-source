@@ -20,6 +20,7 @@ import {
 } from "./serverState";
 import { resolveRaftHome } from "./paths";
 import { fail } from "./output";
+import { describeLocalComputerHistory, readLocalComputerHistory } from "./localHistory";
 
 function attachmentLabel(a: ServerAttachment): string {
   return formatServerSlugDisplay(a.serverSlug);
@@ -49,7 +50,14 @@ export async function resolveTargetServerId(opts: { server?: string | null }): P
   const home = resolveRaftHome();
   let attachments = await listServerAttachments(home);
   if (attachments.length === 0) {
-    fail("NO_ATTACHMENT", "No server attachments yet. Run `raft-computer attach /<serverSlug>` (e.g. `/myserver`) first.");
+    // A machine that was attached before is not new: attach would strand its agents on the old machine.
+    const history = await readLocalComputerHistory(home).catch(() => null);
+    fail(
+      "NO_ATTACHMENT",
+      history
+        ? `No server attachments now. ${describeLocalComputerHistory(history)}`
+        : "No server attachments yet. Run `raft-computer attach /<serverSlug>` (e.g. `/myserver`) first.",
+    );
   }
   // Accept canonical `/<slug>` or shorthand `<slug>`; both normalize to
   // the bare form stored in `runner.state.json#serverSlug`.
@@ -65,9 +73,13 @@ export async function resolveTargetServerId(opts: { server?: string | null }): P
       found = attachments.find((a) => a.serverSlug === requested);
     }
     if (!found) {
+      // The slug was attached before (its archived state names it): say so, so nobody attaches it anew.
+      const prior = (await readLocalComputerHistory(home).catch(() => null))?.servers
+        .find((server) => server.serverLabel === formatServerSlugDisplay(requested));
       fail(
         "NOT_ATTACHED",
-        `Server slug ${formatServerSlugDisplay(requested)} is not attached. Attached server slugs: ${attachments.map(attachmentLabel).join(", ")}.`,
+        `Server slug ${formatServerSlugDisplay(requested)} is not attached. Attached server slugs: ${attachments.map(attachmentLabel).join(", ")}.` +
+          (prior ? ` ${describeLocalComputerHistory({ servers: [prior], adoptionLogPath: null })}` : ""),
       );
     }
     return found.serverId;

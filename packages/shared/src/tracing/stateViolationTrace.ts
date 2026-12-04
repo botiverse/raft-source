@@ -1,5 +1,17 @@
-import { traceFamilyRegistration } from "./traceFamilyRegistry";
+import type { TRACE_FAMILY_REGISTRY } from "./traceFamilyRegistry";
 import type { StateTransitionDomain } from "./stateTransitionTrace";
+
+// Compile-time guard (zero runtime import of the registry runbook table):
+// slock.state.violation must stay present in TRACE_FAMILY_REGISTRY as bisect tier to carry entityId.
+type AssertBisectEntry<E> = [E] extends [never]
+  ? "family missing from TRACE_FAMILY_REGISTRY"
+  : E extends { readonly privacyTier: "bisect" }
+    ? "ok"
+    : "family privacyTier is not bisect";
+type AssertOk<T extends "ok"> = T;
+type _StateViolationPrivacyTierGuard = AssertOk<
+  AssertBisectEntry<Extract<(typeof TRACE_FAMILY_REGISTRY)[number], { readonly family: "slock.state.violation" }>>
+>;
 
 export const STATE_VIOLATION_KINDS = [
   "producer_seq_conflict",
@@ -7,9 +19,19 @@ export const STATE_VIOLATION_KINDS = [
   "stale_flood",
   "version_regression",
   "producer_version_conflict",
+  "local_message_patch_miss",
 ] as const;
 
 export type StateViolationKind = (typeof STATE_VIOLATION_KINDS)[number];
+
+export const LOCAL_MESSAGE_PATCH_SOURCES = [
+  "action_card",
+  "delegated_receipt",
+  "reaction",
+  "other",
+] as const;
+
+export type LocalMessagePatchSource = (typeof LOCAL_MESSAGE_PATCH_SOURCES)[number];
 
 export const STATE_VIOLATION_KEY_FIELDS = [
   "domain",
@@ -91,11 +113,6 @@ export interface StateViolationTraceInput {
 }
 
 export function buildStateViolationTraceAttrs(input: StateViolationTraceInput): StateViolationTraceAttrs {
-  const registration = traceFamilyRegistration("slock.state.violation");
-  if (registration.privacyTier !== "bisect") {
-    throw new Error("slock.state.violation must remain registered as bisect tier to carry entityId");
-  }
-
   const count = Math.max(1, Math.floor(input.count ?? 1));
   return dropUndefined({
     key: {

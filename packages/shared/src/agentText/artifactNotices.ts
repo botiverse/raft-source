@@ -14,7 +14,7 @@ import { formatHint, RAFT_HINTS, type RaftHintStyle } from "../agentOps/hint";
 import { foldAgentOneLineText } from "../agentMessageText";
 import type { AgentApiArtifactActor } from "../agentApiArtifactsContract";
 import type { ArtifactAgentNotice } from "../artifactAgentNotice";
-import { artifactAnchorView, DROPPED_MARK, PART_SEPARATOR } from "./artifactAnchors";
+import { artifactCommentView, DROPPED_MARK, PART_SEPARATOR, WHOLE_ARTIFACT } from "./artifactAnchors";
 
 /** The Server's limit for a notification summary. */
 export const ARTIFACT_NOTICE_MAX_CHARS = 500;
@@ -267,11 +267,13 @@ export function formatArtifactNotice(notice: ArtifactAgentNotice, style: RaftHin
   const latest = comments.latest[comments.latest.length - 1]!;
   // A reply lands on its parent's file and place, so the command needs no --path.
   const answer = formatHint(RAFT_HINTS.artifactComment({ artifact: a.id, replyTo: latest.id }), style);
-  // The file, then the place in it in Raft's words (`a.html · lines 3-5`, `a.html · element <h2>`); its quoted text is the comment list's.
-  const view = latest.path ? artifactAnchorView(latest.anchor, { withSelector: false }) : null;
+  // The file, then the place in it in Raft's words (`a.html · lines 3-5`, `a.html · element <h2>`), then the page its
+  // writer was at where known (`… · report.html#pricing`; `the whole artifact · report.html`); its quoted text is the comment list's.
+  const view = artifactCommentView(latest, { withSelector: false });
   // The place as its parts, then with less of its section (whereSteps), for fitLine to give up before the title.
-  const places = latest.path ? (view?.whereSteps ?? [[]]).map((parts) => [latest.path!, ...parts]) : undefined;
-  const full = { title: a.title, where: places ? places[0]!.join(PART_SEPARATOR) : "the whole artifact", excerpt: latest.excerpt };
+  const steps = view?.whereSteps;
+  const places = latest.path ? (steps ?? [[]]).map((parts) => [latest.path!, ...parts]) : steps;
+  const full = { title: a.title, where: places ? places[0]!.join(PART_SEPARATOR) : WHOLE_ARTIFACT, excerpt: latest.excerpt };
   // Counted from the comment itself, so a text fitLine dropped still reads as text (`(+2 images)`), not as images alone.
   const images = { count: latest.imageCount, withText: oneLine(latest.excerpt).trim() !== "" };
 

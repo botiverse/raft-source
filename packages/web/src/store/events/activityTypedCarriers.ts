@@ -1,10 +1,41 @@
-import { isRuntimeErrorCode } from "@botiverse/raft-shared";
-import type { AgentActivityDetailKind, CredentialHoldActivityDiagnostic, DeliveryConsumptionActivityDiagnostic, RuntimeErrorCode, SpawnFailureActivityDiagnostic, ToolStuckActivityDiagnostic, WakeCrashLoopActivityDiagnostic } from "@botiverse/raft-shared";
+import { isRuntimeErrorCode, sameDeliveryHold } from "@botiverse/raft-shared";
+import type { AgentActivityDetailKind, CredentialHoldActivityDiagnostic, DeliveryConsumptionActivityDiagnostic, DeliveryHoldActivityDiagnostic, RuntimeErrorCode, SpawnFailureActivityDiagnostic, ToolStuckActivityDiagnostic, WakeCrashLoopActivityDiagnostic } from "@botiverse/raft-shared";
 
 import type { AgentActivityState } from "./agentActivityEvents";
 
+/**
+ * The daemon holds the agent's deliveries (credential invalid, provider
+ * limit): it can't respond, whatever the activity. Every frame of a current
+ * daemon states it, and the coarse state carries it; a later activity
+ * without it means "not held". An older daemon never sends it.
+ */
+export interface DeliveryHoldCarrier {
+  deliveryHold?: DeliveryHoldActivityDiagnostic;
+  /** The session's reported live service tier (e.g. `default`, `priority`, `fast`), when known. */
+  serviceTier?: string;
+}
+
+/**
+ * How many of the agent's Workers are working (the server's `runningWorkers`;
+ * a joint channel's peer agent: 1 for some, never the count). Every push and
+ * read states it; one without it means none.
+ */
+export interface RunningWorkersCarrier {
+  runningWorkers?: number;
+}
+
+/** A positive whole count, or nothing. */
+export function runningWorkersOf(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined;
+}
+
+/** Whether two states hold the same delivery hold and live service tier (absent equals absent). */
+export function sameDeliveryHoldCarrier(a: DeliveryHoldCarrier | undefined, b: DeliveryHoldCarrier | undefined): boolean {
+  return sameDeliveryHold(a?.deliveryHold, b?.deliveryHold) && a?.serviceTier === b?.serviceTier;
+}
+
 /** The typed carriers an activity snapshot (socket push or REST read) may bring. */
-export interface ActivityTypedCarriers {
+export interface ActivityTypedCarriers extends DeliveryHoldCarrier, RunningWorkersCarrier {
   deliveryConsumption?: DeliveryConsumptionActivityDiagnostic;
   wakeCrashLoop?: WakeCrashLoopActivityDiagnostic;
   spawnFailure?: SpawnFailureActivityDiagnostic;
@@ -21,6 +52,12 @@ export interface ActivityTypedCarriers {
 export function withTypedCarriers(state: AgentActivityState, carriers: ActivityTypedCarriers): AgentActivityState {
   // task #25: not tied to a detail kind; rides with any activity.
   if (carriers.toolStuck) state = { ...state, toolStuck: carriers.toolStuck };
+  // Not tied to a detail kind either: the daemon holds its deliveries.
+  if (carriers.deliveryHold) state = { ...state, deliveryHold: carriers.deliveryHold };
+  // Not tied to a detail kind either: the session's reported live service tier.
+  if (carriers.serviceTier) state = { ...state, serviceTier: carriers.serviceTier };
+  const runningWorkers = runningWorkersOf(carriers.runningWorkers);
+  if (runningWorkers) state = { ...state, runningWorkers };
   // #wg-rbac:#57: the code rides only an error (a known code; a newer one is none).
   if (state.activity === "error" && isRuntimeErrorCode(carriers.activityErrorCode)) {
     state = { ...state, errorCode: carriers.activityErrorCode };
@@ -67,6 +104,17 @@ export function attachSocketTypedCarriers(nextActivity: AgentActivityState, deta
   if (event.toolStuck) {
     nextActivity.toolStuck = event.toolStuck;
   }
+  // Any frame (and the coarse state) may carry it; one without it means "not held".
+  if (event.deliveryHold) {
+    nextActivity.deliveryHold = event.deliveryHold;
+  }
+  // Any frame (and the coarse state) may carry the session's live service tier.
+  if (event.serviceTier) {
+    nextActivity.serviceTier = event.serviceTier;
+  }
+  // Any frame (and the coarse state) states it; one without it means none.
+  const runningWorkers = runningWorkersOf(event.runningWorkers);
+  if (runningWorkers) nextActivity.runningWorkers = runningWorkers;
   // Reconciler step 4b: the held notice's reason rides only an idle frame.
   if (detailKind === "idle" && event.credentialHold) {
     nextActivity.credentialHold = event.credentialHold;

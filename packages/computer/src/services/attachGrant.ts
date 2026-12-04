@@ -149,6 +149,8 @@ export async function approveMachine(
     throw new ComputerServiceError("ATTACH_APPROVAL_FAILED", lostConnectionMessage(baseUrl, r.cause, retry, "Nothing was changed."), r.cause);
   }
   if (r.status === "error") {
+    // refusal-ok: device_code_consumed only picks the local message (the answer
+    // was lost); the Server's sentence has no step yet.
     if (r.code === "device_code_consumed") {
       // Only this machine holds the device code: the server consumed it for
       // an earlier poll of ours whose answer never arrived.

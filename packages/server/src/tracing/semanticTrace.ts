@@ -5,6 +5,7 @@ import {
   currentTimeMs,
   errorClassOf,
   noopTracer,
+  sanitizeTraceContentSafetyAttrs,
   type ActiveSpan,
   type StartSpanOptions,
   type TraceAttributes,
@@ -104,8 +105,9 @@ export function runWithTraceSpan<T>(span: ActiveSpan, work: () => T, tracer?: Tr
 export function runWithTraceAttrs<T>(attrs: TraceAttributes, work: () => T): T {
   const tracer = activeTracerStore.getStore();
   const span = getCurrentTraceSpan();
-  if (!tracer || !span || !Object.keys(attrs).length) return work();
-  return runWithTraceSpan(span, work, createScopedTracer(tracer, attrs, { attrPrecedence: "caller" }));
+  const safeAttrs = sanitizeTraceContentSafetyAttrs(attrs);
+  if (!tracer || !span || !safeAttrs || !Object.keys(safeAttrs).length) return work();
+  return runWithTraceSpan(span, work, createScopedTracer(tracer, safeAttrs, { attrPrecedence: "caller" }));
 }
 
 export function getCurrentTraceSpan(): ActiveSpan | null {
@@ -125,9 +127,10 @@ export function getCurrentTraceContext(): TraceContext | null {
  */
 export function recordTraceEvent(name: string, attrs?: TraceAttributes, fallbackTracer?: Tracer): void {
   const tracer = tracerForRecord(name, activeTracerStore.getStore() ?? fallbackTracer);
+  const safeAttrs = sanitizeTraceContentSafetyAttrs(attrs);
   tracer.emitEvent(name, {
     surface: "server",
-    attrs,
+    ...(safeAttrs ? { attrs: safeAttrs } : {}),
     parent: getCurrentTraceContext(),
   });
 }
@@ -146,7 +149,11 @@ export async function withTraceRoot<T>(
   errorEventName?: string,
 ): Promise<T> {
   const activeTracer = tracerForRecord(name, tracer);
-  const span = activeTracer.startSpan(name, options);
+  const safeStartAttrs = sanitizeTraceContentSafetyAttrs(options.attrs);
+  const span = activeTracer.startSpan(name, {
+    ...options,
+    ...(safeStartAttrs ? { attrs: safeStartAttrs } : { attrs: undefined }),
+  });
   try {
     const result = await runWithTraceSpan(span, work, activeTracer);
     span.end("ok");
@@ -157,7 +164,7 @@ export async function withTraceRoot<T>(
       activeTracer.emitEvent(errorEventName, {
         surface: options.surface,
         parent: span.context,
-        attrs: { ...options.attrs, outcome: "error", error_class: errorClass },
+        attrs: { ...safeStartAttrs, outcome: "error", error_class: errorClass },
       });
     }
     span.end("error", { attrs: { error_class: errorClass } });
@@ -188,25 +195,29 @@ export async function withTraceChildSpan<T>(
 ): Promise<T> {
   const tracer = activeTracerStore.getStore() ?? noopTracer;
   const startedAt = currentTimeMs();
+  const safeStartAttrs = sanitizeTraceContentSafetyAttrs(options.attrs);
   const span = tracer.startSpan(name, {
     ...options,
+    ...(safeStartAttrs ? { attrs: safeStartAttrs } : { attrs: undefined }),
     parent: getCurrentTraceContext(),
   });
   try {
     const result = await runWithTraceSpan(span, work, tracer);
+    const successAttrs = sanitizeTraceContentSafetyAttrs(outcome.onSuccess?.(result));
     span.end(outcome.statusOf?.(result) ?? "ok", {
       attrs: {
         duration_ms: currentTimeMs() - startedAt,
-        ...outcome.onSuccess?.(result),
+        ...successAttrs,
       },
     });
     return result;
   } catch (error) {
+    const errorAttrs = sanitizeTraceContentSafetyAttrs(outcome.onError?.(error));
     span.end("error", {
       attrs: {
         duration_ms: currentTimeMs() - startedAt,
         error_class: errorClassOf(error),
-        ...outcome.onError?.(error),
+        ...errorAttrs,
       },
     });
     throw error;
@@ -214,7 +225,7 @@ export async function withTraceChildSpan<T>(
 }
 
 export function addTraceEvent(name: string, attrs?: TraceAttributes): void {
-  getCurrentTraceSpan()?.addEvent(name, attrs);
+  getCurrentTraceSpan()?.addEvent(name, sanitizeTraceContentSafetyAttrs(attrs));
 }
 
 export async function tracePhase<T>(

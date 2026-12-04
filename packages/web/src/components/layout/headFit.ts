@@ -1,6 +1,8 @@
 import { useCallback, useLayoutEffect, useState } from "react";
 import type { Ref } from "react";
 
+import { resizeObserverOf } from "../../utils/ownerDocument";
+
 /**
  * #189 rule 6 (#proj-raft-ui:#189, the design lead's prototype `headModel`): a column's head always fits it. The title
  * ellipsizes; where the buttons don't fit, the column's own actions fold into ⋯, the last first, while ⋯, Expand and
@@ -50,6 +52,64 @@ export function shownOwnActions({ width, lead, own, controls, menuItems, tabs = 
   return 0;
 }
 
+/** The icon buttons a phone's pushed page has after its title, at most (raft-design page-structure.md, Phone). */
+const PHONE_HEAD_BUTTONS = 2;
+
+/**
+ * On a phone a conversation's head is a pushed page's: Back, the title, and at most two icon buttons (raft-design
+ * page-structure.md, Phone). Its own actions are 44px there, not the 32 `shownOwnActions` counts, and one layout at
+ * every phone width reads better than one that changes its buttons between 360 and 430px: so one of them (Search, or
+ * the one `mobile_phone_header_action_v0` picks, `phoneHeadPrimary`) and ⋯ show, and every other folds into ⋯, as many
+ * as the head has. A head of two keeps both, with no ⋯. Returns how many of `own` actions fold, the last first.
+ */
+export function phoneHeadFold(own: number): number {
+  return own > PHONE_HEAD_BUTTONS ? own - (PHONE_HEAD_BUTTONS - 1) : 0;
+}
+
+/** An action a phone's conversation head can show beside ⋯, as `mobile_phone_header_action_v0` names it. */
+export type PhoneHeadAction = "search" | "call" | "tasks" | "files" | "details";
+/** What the flag's order can say: an action, or `none` (⋯ alone). */
+export type PhoneHeadChoice = PhoneHeadAction | "none";
+
+/**
+ * What a phone's head shows beside ⋯ (ChannelOverflowMenu `primary`): a choice, or `pending`, the flag still being read
+ * with no variant remembered for the server: the one button's place is kept empty and every action is in ⋯.
+ */
+export type PhoneHeadShown = PhoneHeadChoice | "pending";
+
+const PHONE_HEAD_CHOICES: readonly PhoneHeadChoice[] = ["search", "call", "tasks", "files", "details", "none"];
+
+/**
+ * The order `mobile_phone_header_action_v0`'s variant gives, as the mobile App reads it
+ * (parsePhoneConversationHeaderPrimaryConfig): comma-separated, trimmed, any case; `settings` is `details`; a name it
+ * doesn't know is skipped, a repeat counts once, and nothing after `none` counts. Empty (no variant, or no name it
+ * knows): Search, as before.
+ */
+export function parsePhoneHeadOrder(variant: string | null | undefined): readonly PhoneHeadChoice[] {
+  const order: PhoneHeadChoice[] = [];
+  for (const token of (variant ?? "").split(",")) {
+    const word = token.trim().toLowerCase();
+    const name = PHONE_HEAD_CHOICES.find((choice) => choice === (word === "settings" ? "details" : word));
+    if (!name || order.includes(name)) continue;
+    order.push(name);
+    if (name === "none") break;
+  }
+  return order;
+}
+
+/**
+ * The one action a phone's conversation head shows beside ⋯ (artin, 2026-11-25; the mobile App's
+ * splitPhoneConversationHeaderActions): the first in `order` the head has (`available`), or `none` reached first,
+ * which leaves ⋯ alone with every action in it, on every head, one of two (`fold` 0) too. Everything else is in ⋯, in
+ * the head's order. Null where `fold` decides, as before: Search beside ⋯ (nothing in the order is there, or it names
+ * Search first), or a head of two keeping both.
+ */
+export function phoneHeadPrimary(order: readonly PhoneHeadChoice[], available: readonly PhoneHeadAction[], fold: number): PhoneHeadChoice | null {
+  const chosen = order.find((choice) => choice === "none" || available.includes(choice)) ?? null;
+  if (chosen === "none") return chosen;
+  return fold === 0 || chosen === "search" ? null : chosen;
+}
+
 /** A head's width as it lays out (a ref callback and the width), measured again whenever it changes. */
 export function useHeadWidth(): [(element: HTMLElement | null) => void, number, HTMLElement | null] {
   const [element, setElement] = useState<HTMLElement | null>(null);
@@ -58,7 +118,8 @@ export function useHeadWidth(): [(element: HTMLElement | null) => void, number, 
     if (!element) return;
     const measure = () => setWidth(Math.round(element.getBoundingClientRect().width));
     measure();
-    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
+    const Observer = resizeObserverOf(element);
+    const observer = Observer ? new Observer(measure) : null;
     observer?.observe(element);
     return () => observer?.disconnect();
   }, [element]);

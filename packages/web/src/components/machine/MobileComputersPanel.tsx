@@ -1,4 +1,4 @@
-import { Button, Card, CardDescription, CardHeader, CardLeading, CardTitle, CardTrailing, IconTile, PanelAction, PanelScrollViewport, ListRow, ListRowBody, ListRowDescription, ListRowGroup, ListRowTitle, Skeleton } from "@botiverse/raft-ui";
+import { Button, Card, CardHeader, CardSubtitle, CardLeading, CardTitle, CardTrailing, IconTile, PanelAction, PanelScrollViewport, ListRow, ListRowBody, ListRowDescription, ListRowGroup, ListRowTitle, Skeleton, helperText } from "@botiverse/raft-ui";
 import { EllipsisVertical, Monitor, Plus, RefreshCw } from "lucide-react";
 import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import type { ComponentProps, MouseEvent } from "react";
@@ -31,6 +31,7 @@ import { useComputersRackView } from "../../store/computersRackViewPreference";
 import { useLocalComputerMachineId } from "./localComputer/localComputerStore";
 import { RackCardBodySkeleton } from "./rack/RackRowSkeleton";
 import { DEFAULT_CARD_SHAPE } from "../../features/computer/computersRackRemembered";
+import { usePagePerformance } from "../../observability/usePagePerformance";
 
 /**
  * Mobile-only Computers panel — renders as a regular detail panel (the
@@ -115,9 +116,9 @@ function RackCardSkeleton() {
         <CardTrailing className="invisible">
           <PanelAction disabled tabIndex={-1}><EllipsisVertical /></PanelAction>
         </CardTrailing>
-        <CardDescription className={`col-span-2 flex min-w-0 items-baseline ${RACK_MONO_META_CLASS}`}>
+        <CardSubtitle className={`col-span-2 flex min-w-0 items-baseline ${RACK_MONO_META_CLASS}`}>
           <span className="min-w-0 truncate"><SkeletonTextBar className="w-48" /></span>
-        </CardDescription>
+        </CardSubtitle>
         <span className="col-span-2 min-w-0 text-caption"><SkeletonTextBar className="w-24" /></span>
       </CardHeader>
       <RackCardBodySkeleton shape={DEFAULT_CARD_SHAPE} slots={<div className={RACK_SLOTS_LINE_CLASS} />} />
@@ -193,6 +194,14 @@ export default function MobileComputersPanel() {
   const machinesLoading = useMachineStore((s) => s.loading);
   const machineLoadStatus = useMachineStore((s) => s.loadStatus);
   const machineLoadError = useMachineStore((s) => s.loadError);
+  usePagePerformance(
+    "computers",
+    !machinesLoading && machineLoadStatus === "error" && machines.length === 0
+      ? "error"
+      : (!machinesLoading && machineLoadStatus === "loaded") || machines.length > 0
+        ? "data"
+        : "pending",
+  );
   const loadMachines = useMachineStore((s) => s.loadMachines);
   const setShowAddMachine = useMachineStore((s) => s.setShowAddMachine);
   const serverSlug = useServerStore((s) => s.current?.slug);
@@ -293,7 +302,7 @@ export default function MobileComputersPanel() {
               className="flex flex-col items-center justify-center py-10"
               icon={<Monitor size={36} />}
               title={formatMessage({ id: "machine.mobile.loadErrorTitle" })}
-              description={formatMessage({ id: "machine.mobile.loadErrorDescription" })}
+              description={helperText(formatMessage({ id: "machine.mobile.loadErrorDescription" }), { why: "recovery", about: "computers" })}
               action={
                 <Button size="md" variant="outline" onClick={retryLoadMachines}>
                   <RefreshCw size={16} />
@@ -307,7 +316,6 @@ export default function MobileComputersPanel() {
               className="flex flex-col items-center justify-center py-10"
               icon={<Monitor size={36} />}
               title={formatMessage({ id: "emptyState.noComputersTitle" })}
-              description={formatMessage({ id: "machine.mobile.emptyDescription" })}
             />
           )}
           {!machinesLoading && machineLoadStatus === "loaded" && machines.length > 0 && visibleMachines.length === 0 && (
@@ -315,7 +323,6 @@ export default function MobileComputersPanel() {
               className="flex flex-col items-center justify-center py-10"
               icon={<Monitor size={36} />}
               title={formatMessage({ id: "machine.mobile.noAttentionTitle" })}
-              description={formatMessage({ id: "machine.mobile.noAttentionDescription" })}
             />
           )}
           {/* Every computer as a block with its agents as slots (the rack

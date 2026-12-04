@@ -159,17 +159,15 @@ test("agent socket activity transition carries clientEventId join without persis
   const records = captureStateTransitions();
   const traceJoin = { clientEventId: "client-event-agent-1" };
 
-  useAgentStore.getState().updateActivity(
-    "agent-1",
-    "working",
-    "Running command",
-    10,
-    500,
-    { launchId: "launch-1", clientSeq: 7, probeId: "probe-1" },
-    "working",
-    "running_command",
+  useAgentStore.getState().updateActivity("agent-1", "working", {
+    activityDetail: "Running command",
+    serverSeq: 10,
+    timestamp: 500,
+    joinKeys: { launchId: "launch-1", clientSeq: 7, probeId: "probe-1" },
+    activityKind: "working",
+    detailKind: "running_command",
     traceJoin,
-  );
+  });
 
   __setStateTransitionEmitterForTest(null);
 
@@ -205,28 +203,23 @@ test("agent socket activity transition carries clientEventId join without persis
 test("heartbeat socket activity refreshes current state without appending activity history", () => {
   resetStores();
 
-  useAgentStore.getState().updateActivity(
-    "agent-1",
-    "working",
-    "Message received",
-    1,
-    1_000,
-    { launchId: "launch-1", clientSeq: 1 },
-    "working",
-    "message_received",
-  );
-  useAgentStore.getState().updateActivity(
-    "agent-1",
-    "working",
-    "Message received",
-    2,
-    61_000,
-    { launchId: "launch-1", clientSeq: 2 },
-    "working",
-    "message_received",
-    undefined,
-    true,
-  );
+  useAgentStore.getState().updateActivity("agent-1", "working", {
+    activityDetail: "Message received",
+    serverSeq: 1,
+    timestamp: 1_000,
+    joinKeys: { launchId: "launch-1", clientSeq: 1 },
+    activityKind: "working",
+    detailKind: "message_received",
+  });
+  useAgentStore.getState().updateActivity("agent-1", "working", {
+    activityDetail: "Message received",
+    serverSeq: 2,
+    timestamp: 61_000,
+    joinKeys: { launchId: "launch-1", clientSeq: 2 },
+    activityKind: "working",
+    detailKind: "message_received",
+    isHeartbeat: true,
+  });
 
   const state = useAgentStore.getState();
   assert.equal(state.activityLogs["agent-1"]?.length, 1);
@@ -243,29 +236,24 @@ test("heartbeat socket activity refreshes current state without appending activi
 test("probe socket activity refreshes current state without appending activity history", () => {
   resetStores();
 
-  useAgentStore.getState().updateActivity(
-    "agent-1",
-    "working",
-    "Message received",
-    1,
-    1_000,
-    { launchId: "launch-1", clientSeq: 1 },
-    "working",
-    "message_received",
-  );
-  useAgentStore.getState().updateActivity(
-    "agent-1",
-    "working",
-    "Message received",
-    2,
-    21_000,
-    { launchId: "launch-1", clientSeq: 2, probeId: "probe-1" },
-    "working",
-    "message_received",
-    undefined,
-    false,
-    true,
-  );
+  useAgentStore.getState().updateActivity("agent-1", "working", {
+    activityDetail: "Message received",
+    serverSeq: 1,
+    timestamp: 1_000,
+    joinKeys: { launchId: "launch-1", clientSeq: 1 },
+    activityKind: "working",
+    detailKind: "message_received",
+  });
+  useAgentStore.getState().updateActivity("agent-1", "working", {
+    activityDetail: "Message received",
+    serverSeq: 2,
+    timestamp: 21_000,
+    joinKeys: { launchId: "launch-1", clientSeq: 2, probeId: "probe-1" },
+    activityKind: "working",
+    detailKind: "message_received",
+    isHeartbeat: false,
+    isRefreshOnly: true,
+  });
 
   const state = useAgentStore.getState();
   assert.equal(state.activityLogs["agent-1"]?.length, 1);
@@ -288,7 +276,7 @@ test("agent state transition trace classifies conflict, logged, stale, and inval
     return { data: [{ ...makeAgent(), activity: "working", activityDetail: "Running command" }] };
   }) as typeof api.get;
 
-  useAgentStore.getState().updateActivity("agent-1", "working", "Running command", 10, 500);
+  useAgentStore.getState().updateActivity("agent-1", "working", { activityDetail: "Running command", serverSeq: 10, timestamp: 500 });
   useAgentStore.getState().appendTrajectory(
     "agent-1",
     [{ kind: "status", activity: "online", detail: "Idle" }],
@@ -301,8 +289,8 @@ test("agent state transition trace classifies conflict, logged, stale, and inval
     [{ kind: "status", activity: "thinking", detail: "Legacy frame" }],
     502,
   );
-  useAgentStore.getState().updateActivity("agent-1", "thinking", "Stale event", 9, 503);
-  useAgentStore.getState().updateActivity("agent-1", "bad-activity" as never, "", 11, 504);
+  useAgentStore.getState().updateActivity("agent-1", "thinking", { activityDetail: "Stale event", serverSeq: 9, timestamp: 503 });
+  useAgentStore.getState().updateActivity("agent-1", "bad-activity" as never, { activityDetail: "", serverSeq: 11, timestamp: 504 });
 
   assert.deepEqual(records.map((record) => [record.attrs.key, record.attrs.meta]), [
     [
@@ -397,8 +385,8 @@ test("in-flight REST agent snapshot does not clobber newer socket activity", asy
   // This push represents the daemon moving from idle online to real work
   // while the reconnect snapshot is still in flight.
   const traceJoin = { clientEventId: "client-event-live" };
-  useAgentStore.getState().updateActivity("agent-1", "working", "Compiling prompt", 1, undefined, undefined, undefined, undefined, traceJoin);
-  useAgentStore.getState().updateActivity("agent-2", "thinking", "No join", 1);
+  useAgentStore.getState().updateActivity("agent-1", "working", { activityDetail: "Compiling prompt", serverSeq: 1, traceJoin });
+  useAgentStore.getState().updateActivity("agent-2", "thinking", { activityDetail: "No join", serverSeq: 1 });
 
   response.resolve({
     data: [
@@ -498,7 +486,7 @@ test("invalid partial agent activity push is ignored instead of mapped to offlin
     agentActivityVersions: { "agent-1": 1 },
   });
 
-  useAgentStore.getState().updateActivity("agent-1", undefined as unknown as string, "", 2);
+  useAgentStore.getState().updateActivity("agent-1", undefined as unknown as string, { activityDetail: "", serverSeq: 2 });
 
   assert.deepEqual(useAgentStore.getState().agentActivities["agent-1"], {
     activity: "working",
@@ -522,10 +510,10 @@ test("activity update without detail keeps an empty bounded detail string", () =
 
 test("re-baseline accepts a lower serverSeq from the new epoch", () => {
   resetStores();
-  useAgentStore.getState().updateActivity("agent-1", "working", "Old epoch", 12);
+  useAgentStore.getState().updateActivity("agent-1", "working", { activityDetail: "Old epoch", serverSeq: 12 });
 
   useAgentStore.getState().resetActivitySeq();
-  useAgentStore.getState().updateActivity("agent-1", "thinking", "New epoch", 1);
+  useAgentStore.getState().updateActivity("agent-1", "thinking", { activityDetail: "New epoch", serverSeq: 1 });
 
   assert.deepEqual(useAgentStore.getState().agentActivities["agent-1"], {
     activity: "thinking",
@@ -644,7 +632,7 @@ test("producer seq conflict emits state violation with arrival-sensitive fields 
     };
   }) as typeof api.get;
 
-  useAgentStore.getState().updateActivity("agent-1", "working", "Running command", 10, 500);
+  useAgentStore.getState().updateActivity("agent-1", "working", { activityDetail: "Running command", serverSeq: 10, timestamp: 500 });
   const traceJoin = { clientEventId: "client-event-conflict-1" };
   useAgentStore.getState().appendTrajectory(
     "agent-1",
@@ -733,7 +721,7 @@ test("deterministic reconnect order fuzz keeps final activity at latest valid pu
           data: [{ ...makeAgent(), activity: "online", activityDetail: "" }],
         })) as typeof api.get;
         await useAgentStore.getState().loadAgents();
-        useAgentStore.getState().updateActivity("agent-1", "working", "After snapshot", 1);
+        useAgentStore.getState().updateActivity("agent-1", "working", { activityDetail: "After snapshot", serverSeq: 1 });
       },
     },
     {
@@ -742,7 +730,7 @@ test("deterministic reconnect order fuzz keeps final activity at latest valid pu
         const response = deferred<{ data: Array<Agent & { activity?: string; activityDetail?: string }> }>();
         api.get = (async () => response.promise) as typeof api.get;
         const loadPromise = useAgentStore.getState().loadAgents();
-        useAgentStore.getState().updateActivity("agent-1", "working", "During snapshot", 1);
+        useAgentStore.getState().updateActivity("agent-1", "working", { activityDetail: "During snapshot", serverSeq: 1 });
         response.resolve({ data: [{ ...makeAgent(), activity: "online", activityDetail: "" }] });
         await loadPromise;
       },
@@ -1010,8 +998,8 @@ test("loadAgents keeps another server's agent activity (joint channel) and drops
   }) as typeof api.get;
 
   // A peer server's Computer agent, known only from the joint roster / pushes.
-  useAgentStore.getState().updateActivity("peer-agent", "working", "Running command", 7, 400);
-  useAgentStore.getState().updateActivity("agent-gone", "working", "Thinking", 3, 400);
+  useAgentStore.getState().updateActivity("peer-agent", "working", { activityDetail: "Running command", serverSeq: 7, timestamp: 400 });
+  useAgentStore.getState().updateActivity("agent-gone", "working", { activityDetail: "Thinking", serverSeq: 3, timestamp: 400 });
 
   await useAgentStore.getState().loadAgents();
 
@@ -1023,7 +1011,7 @@ test("loadAgents keeps another server's agent activity (joint channel) and drops
 
   // It finished while the tab was offline: the roster read after the reconnect
   // (useChannelMembers hydrates without a seq) replaces the kept "working".
-  useAgentStore.getState().updateActivity("peer-agent", "online", "");
+  useAgentStore.getState().updateActivity("peer-agent", "online", { activityDetail: "" });
   assert.equal(useAgentStore.getState().agentActivities["peer-agent"]?.activity, "online", "the roster's state wins over the kept one");
 });
 
@@ -1034,7 +1022,7 @@ test("loadAgents keeps the activity of another server's agent whose profile put 
     assert.equal(url, "/agents");
     return { data: [{ ...makeAgent(), activity: "online" }] };
   }) as typeof api.get;
-  useAgentStore.getState().updateActivity("peer-profile", "working", "Running command", 4, 400);
+  useAgentStore.getState().updateActivity("peer-profile", "working", { activityDetail: "Running command", serverSeq: 4, timestamp: 400 });
 
   await useAgentStore.getState().loadAgents();
 

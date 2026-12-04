@@ -1,13 +1,12 @@
 import { fixturePasswordHash, tokenForHuman } from "../test/integration/credentials";
 import { insertAttachmentsWithObjects } from "../test/attachmentObjectFixture";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 /**
  * Task v2 phase 2a (server leftovers): the surfaces that list or act on
  * sub-conversations treat a task conversation (`channels.type = 'task'`) like
  * a thread, with the task in place of the parent message.
  *  - web followed-threads list: followed task conversations, `kind: "task"`
- *    (flag on for the reader's server; joint: the reader's local projection);
+ *    (joint: the reader's local projection);
  *  - channel Files card: attachments posted in the channel's task conversations;
  *  - mention actions (notify / add an outsider) inside a task conversation;
  *  - saved items and forwarding labels name the task;
@@ -18,12 +17,10 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 
 import { and, eq } from "drizzle-orm";
-import { TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 
 import { getDb } from "../db/index";
 import {
   channelHumans,
-  featureFlagRules,
   inboxNotificationFacts,
   jointChannels,
   jointChannelServers,
@@ -60,12 +57,8 @@ function headers(token: string, serverId: string) {
   return { "Content-Type": "application/json", Authorization: `Bearer ${token}`, "X-Server-Id": serverId };
 }
 
-async function disableTaskV2Conversations() {
-  await getDb().delete(featureFlagRules).where(eq(featureFlagRules.flagKey, TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY));
-}
-
 /**
- * A flag-on task with its conversation; returns the task and its conversation
+ * A task with its conversation; returns the task and its conversation
  * faces. Task conversations are lazy: creating the task creates none, so the
  * first use (here: ensureTaskConversation, as a reply / follow / lifecycle
  * line would) creates it, with the creator following (`authored`).
@@ -92,7 +85,6 @@ async function ordinaryFixture(slug: string) {
   const channel = await createChannel(server.id, `${slug}-room`);
   await addHuman(channel.id, owner.id);
   await addHuman(channel.id, member.id);
-  await enableTaskV2ConversationsForServer(server.id);
   return { owner, member, server, channel };
 }
 
@@ -120,8 +112,6 @@ async function jointFixture(slug: string) {
   await addHuman(hostProjection.id, hostOwner.id);
   await addHuman(peerProjection.id, peerOwner.id);
   await addHuman(peerProjection.id, peerMember.id);
-  await enableTaskV2ConversationsForServer(hostServer.id);
-  await enableTaskV2ConversationsForServer(peerServer.id);
   return { hostOwner, peerOwner, peerMember, hostServer, peerServer, storage, hostProjection, peerProjection, parentJointId: joint!.id };
 }
 
@@ -150,7 +140,7 @@ test("unread summary: an unread task conversation keeps its entry but is not cou
   assert.equal(summary.threadUnread[channel.id], undefined, "the channel shows no thread unread for it");
 });
 
-test("followed threads list: a followed task conversation is a kind 'task' row, still listed with the flag off (per-task mode)", async ({ app }) => {
+test("followed threads list: a followed task conversation is a kind 'task' row", async ({ app }) => {
   const { owner, member, server, channel } = await ordinaryFixture("fol");
   const { task, conversation } = await createTaskWithConversation(channel.id, owner.id, "write the launch post", server.id);
   const reply = await createMessage(conversation.canonicalChannelId, "user", member.id, "first draft attached");
@@ -195,13 +185,6 @@ test("followed threads list: a followed task conversation is a kind 'task' row, 
   const threadRow = withThread.find((entry) => entry.threadChannelId === thread.id);
   assert.ok(threadRow, "the thread is listed too");
   assert.equal("kind" in threadRow, false, "thread rows are unchanged");
-
-  // Flag off for the reader's server (rollback): a v2 task keeps its
-  // conversation, so it stays listed beside the thread.
-  await disableTaskV2Conversations();
-  const off = await followed(app.baseUrl, owner.email, server.id);
-  assert.equal(off.find((entry) => entry.threadChannelId === conversation.canonicalChannelId)?.kind, "task");
-  assert.ok(off.some((entry) => entry.threadChannelId === thread.id));
 });
 
 test("followed threads list on a joint channel: the peer reader sees its local task conversation under its local channel", async ({ app }) => {
@@ -232,7 +215,7 @@ test("followed threads list on a joint channel: the peer reader sees its local t
   assert.equal(hostRow?.unreadCount, 0, "the author's own reply is not unread");
 });
 
-test("channel Files card lists attachments posted in the channel's task conversations, whatever the reader's flag", async ({ app }) => {
+test("channel Files card lists attachments posted in the channel's task conversations", async ({ app }) => {
   const db = getDb();
   const { owner, server, channel } = await ordinaryFixture("files");
   const { task, conversation } = await createTaskWithConversation(channel.id, owner.id, "collect screenshots", server.id);
@@ -265,10 +248,6 @@ test("channel Files card lists attachments posted in the channel's task conversa
     taskId: task.id,
     taskNumber: task.taskNumber,
   });
-
-  // Rollback: the task conversation's files stay listed (per-task mode).
-  await disableTaskV2Conversations();
-  assert.deepEqual((await list()).map((file: any) => file.filename), ["task-shot.png"]);
 });
 
 test("mention actions inside a task conversation: notify an outsider (task fact), add an outsider (joins the channel, follows the task)", async ({ app }) => {
@@ -497,15 +476,6 @@ test("follow bell, Done and read accept a task conversation id; the task DTO ser
     method: "POST", headers: headers(peerToken, fx.peerServer.id), body: JSON.stringify({ threadChannelId: joint.conversation.canonicalChannelId }),
   });
   assert.equal(wrongServer.status, 404, "the canonical conversation lives on the storage server, not the reader's");
-
-  // Flag off (per-task mode, ../services/taskV2Mode): a v2 task keeps
-  // `conversationFollowed`; a pre-v2 task's DTO is unchanged.
-  await disableTaskV2Conversations();
-  const preV2 = (await createTasks(channel.id, "user", owner.id, [{ title: "pre-v2" }], { initiatingServerId: server.id })).tasks[0]!;
-  const res = await fetch(`${app.baseUrl}/api/tasks/channel/${channel.id}`, { headers: headers(memberToken, server.id) });
-  const listed = ((await res.json()) as { tasks: Array<{ id: string; conversationFollowed?: boolean }> }).tasks;
-  assert.equal("conversationFollowed" in listed.find((row) => row.id === task.id)!, true, "a v2 task keeps it whatever the flag");
-  assert.equal("conversationFollowed" in listed.find((row) => row.id === preV2.id)!, false, "a pre-v2 task on a flag-off server is unchanged");
 });
 
 test("lazy task conversation: none until first use, the creator reads as following meanwhile, the web open creates it with the creator following", async ({ app }) => {

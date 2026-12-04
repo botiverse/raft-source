@@ -31,6 +31,11 @@ await holdTestSlotForThisRun();
 useDevRunEnv();
 const worktree = fileURLToPath(new URL("../..", import.meta.url));
 const localWorkers = localMaxWorkers(process.env, SHARED_HOST_MAX_WORKERS);
+// Test impact recording (RAFT_TEST_IMPACT=1, scripts/devtrace/testImpact.ts):
+// which source files each test file calls into. V8 call counting costs time,
+// so the recorder is only listed when asked for (CI: staging full runs). Same
+// test as testImpactEnabled(), inline so this config imports nothing more.
+const testImpactSetup = /^(?:1|true|on)$/i.test(process.env.RAFT_TEST_IMPACT?.trim() ?? "") ? [fileURLToPath(new URL("../../scripts/vitest/testImpactRecorder.ts", import.meta.url))] : [];
 
 export default defineConfig({
   plugins: ci
@@ -54,7 +59,7 @@ export default defineConfig({
     // snapshot alike (src/test/setup/edition.ts). Under the shard runner, each
     // file first records its worker process for the per-file time limit
     // (src/test/setup/shardFileWorker.ts).
-    setupFiles: ["src/test/setup/shardFileWorker.ts", "src/test/setup/risingWaveReadReference.ts", "src/test/setup/readPositionSettle.ts", "src/test/setup/artifactsDeployment.ts", "src/test/setup/edition.ts"],
+    setupFiles: [...testImpactSetup, "src/test/setup/shardFileWorker.ts", "src/test/setup/risingWaveReadReference.ts", "src/test/setup/readPositionSettle.ts", "src/test/setup/artifactsDeployment.ts", "src/test/setup/edition.ts"],
     pool: "forks",
     ...(ci ? {} : { maxWorkers: localWorkers, execArgv: forkHeapExecArgv() }),
     // The previous Node runner imposed no per-test or per-hook timeout. Keep

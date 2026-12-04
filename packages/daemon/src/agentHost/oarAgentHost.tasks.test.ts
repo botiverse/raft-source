@@ -161,6 +161,29 @@ test("a sub-agent still running after the turn keeps the agent from idle until i
   }
 });
 
+test("#proj-runtime:#87: a non-agent background task (shell) shows no Sub-agents row and rejects Stop, but still holds backgroundTasks until it ends", async () => {
+  let shell!: ScriptedTask;
+  const h = await withTask((task) => {
+    shell = task({ taskType: "shell", description: "long build", background: true });
+  });
+  try {
+    await h.host.start(request());
+    await until(() => h.framesOf("agent:activity").at(-1)?.detailKind === "idle", "the turn ended");
+    const agentId = request().agentId;
+    await until(() => h.host.idleNoticeFacts(agentId)?.backgroundTasks === 1, "shell task counts toward backgroundTasks");
+    assert.deepEqual(rows(h), [], "non-agent tasks stay out of the Sub-agents view");
+    const asked: string[] = [];
+    stopTaskOn(h, async (taskId) => { asked.push(taskId); return { kind: "accepted" }; });
+    assert.equal(await h.host.interruptSubagent(agentId, shell.taskId), "not_running", "Stop only targets sub-agents");
+    assert.deepEqual(asked, []);
+    shell.end("completed");
+    await until(() => h.host.idleNoticeFacts(agentId)?.backgroundTasks === 0, "released once the shell task ends");
+    assert.deepEqual(rows(h), []);
+  } finally {
+    await h.cleanup();
+  }
+});
+
 // #oar-raft:#18: a running sub-agent's tool calls are its steps (the web counts
 // a sub-agent's `tool_start` rows that carry its lineage); before, every event
 // from its own session was dropped and every OAR sub-agent read "0 steps".
@@ -255,6 +278,42 @@ test("#oar-raft:#18 / #proj-runtime:#58: an attributed child's calls are its tas
     await until(() => lineageRows().filter((row) => row.kind === "tool_start").length === 2, "the second step");
     const kinds = lineageRows().map((row) => row.kind === "system" ? row.subagent?.phase : row.kind);
     assert.deepEqual(kinds, ["started", "tool_start", "notification", "progress", "tool_start"]);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("#oar-raft:#61: child model events publish subagent.model for both child-session and agentPath runtimes without polluting root model", async () => {
+  const h = await withTask(() => {});
+  try {
+    await h.host.start(request());
+    await until(() => h.framesOf("agent:activity").at(-1)?.detailKind === "idle", "the turn ended");
+    const agent = (h.host as unknown as { agents: Map<string, { session: { id: string } }> }).agents.values().next().value!;
+    const host = h.host as unknown as { onEvent(agent: unknown, session: unknown, event: unknown): void };
+    const root = agent.session.id;
+    const rowsFor = (taskId: string) => h.framesOf("agent:activity")
+      .flatMap((frame) => (frame.entries ?? []) as Array<{ kind: string; subagent?: { taskId?: string; phase?: string; model?: string } }>)
+      .filter((row) => row.subagent?.taskId === taskId);
+
+    // 1. Nested child session (e.g. DSH / Codex): model event arrives on child session before task_started.
+    host.onEvent(agent, agent.session, { sessionId: "child-dsh-1", agentPath: [], seq: 1, receivedAt: Date.now(), kind: "model", model: "deepseek-official/deepseek-flash" });
+    host.onEvent(agent, agent.session, { sessionId: root, agentPath: [], seq: 2, receivedAt: Date.now(), kind: "task_started", taskId: "dsh-run-1", taskType: "agent", childSessionId: "child-dsh-1" });
+    await until(() => rowsFor("dsh-run-1").some((r) => r.subagent?.model === "deepseek-official/deepseek-flash"), "dsh child model on start");
+
+    // 2. Same-session agentPath (e.g. Claude / Kimi KAP): model arrives after task_started.
+    host.onEvent(agent, agent.session, { sessionId: root, agentPath: [], seq: 3, receivedAt: Date.now(), kind: "task_started", taskId: "claude-sub-1", taskType: "agent", toolCallId: "toolu_sub_1", nativeType: "Explore" });
+    host.onEvent(agent, agent.session, { sessionId: root, agentPath: ["toolu_sub_1"], seq: 4, receivedAt: Date.now(), kind: "model", model: "claude-haiku-4-5-20251001" });
+    await until(() => rowsFor("claude-sub-1").some((r) => r.subagent?.model === "claude-haiku-4-5-20251001"), "claude agentPath model update");
+
+    // 3. task_started.model (e.g. Grok subagent_spawned / Codex subAgentActivity): shown immediately on start.
+    host.onEvent(agent, agent.session, { sessionId: root, agentPath: [], seq: 5, receivedAt: Date.now(), kind: "task_started", taskId: "grok-sub-1", taskType: "agent", childSessionId: "grok-child-1", nativeType: "explorer", model: "grok-4-fast" });
+    await until(() => rowsFor("grok-sub-1").some((r) => r.subagent?.phase === "started" && r.subagent?.model === "grok-4-fast"), "grok task_started.model on start");
+
+    // Child model reports must never overwrite or trigger a root runtime-profile model report.
+    const profileModels = h.framesOf("agent:runtime_profile").map((f) => (f as { model?: string }).model);
+    assert.ok(!profileModels.includes("deepseek-official/deepseek-flash"));
+    assert.ok(!profileModels.includes("claude-haiku-4-5-20251001"));
+    assert.ok(!profileModels.includes("grok-4-fast"));
   } finally {
     await h.cleanup();
   }

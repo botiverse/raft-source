@@ -8,6 +8,11 @@ import {
   createBatchBroadcastPolicyEvaluator,
   evaluateBroadcastPolicy,
   isQueuedComputerUpgradePolicyCompatible,
+  MACHINE_LIST_RELEASE_FRESH_MS,
+  MACHINE_LIST_RELEASE_MAX_AGE_MS,
+  MACHINE_LIST_RELEASE_RETRY_MS,
+  MachineListReleaseCache,
+  type MachineListReleaseRefreshFailure,
   normalizeComputerPlatform,
   type ComputerHandsResolutionDependencies,
   type EvaluateComputerBroadcastPolicyInput,
@@ -159,6 +164,186 @@ test("queued dispatch preserves exact release identity, rejects old matrix recei
   ]) assert.equal(isQueuedComputerUpgradePolicyCompatible(original, changed), false);
   assert.equal(isQueuedComputerUpgradePolicyCompatible({ ...original, handsRelease: undefined }, next), false);
 });
+
+// Machine list last-good release (2026-11-25: a slow hands.build held every
+// list for the full 5 s deadline). Stale-while-revalidate, display only;
+// dispatch reads fresh. Injected clock and fetch: no real-time waits.
+// testTimeout is 0 in this package: a regression that awaits a never-answered
+// refresh must fail, not hang.
+const CACHE_TEST_TIMEOUT_MS = 10_000;
+function listCache() {
+  let nowMs = 1_000_000;
+  const failures: MachineListReleaseRefreshFailure[] = [];
+  const cache = new MachineListReleaseCache(() => nowMs, (failure) => { failures.push(failure); });
+  return { cache, failures, advance: (ms: number) => { nowMs += ms; } };
+}
+function countingFetch(responses: Array<() => Promise<Response>>) {
+  const calls: Array<RequestInit | undefined> = [];
+  const fetchFn: typeof fetch = async (_url, init) => {
+    calls.push(init);
+    const next = responses.shift();
+    if (!next) assert.fail("unexpected Hands fetch");
+    return next();
+  };
+  return { fetchFn, calls };
+}
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+const withdrawn = () => Promise.resolve(new Response("gone", { status: 404 }));
+function release32() {
+  const body = release(); body.build.version = "1.0.32"; body.scoped.release_id = "release-32";
+  return body;
+}
+
+test("machine list: a release younger than 60 s is used without asking Hands", async () => {
+  const { cache, advance } = listCache();
+  const { fetchFn, calls } = countingFetch([async () => Response.json(release())]);
+  const first = await evaluateUnheld(input(), { fetchFn, releaseCache: cache });
+  assert.equal(first.reasonCode, "eligible");
+  assert.equal(first.handsReleaseSource, "fetched");
+  advance(MACHINE_LIST_RELEASE_FRESH_MS - 1);
+  const second = await evaluateUnheld(input(), { fetchFn, releaseCache: cache });
+  assert.equal(second.handsReleaseSource, "list_cache");
+  assert.deepEqual(second.handsRelease, first.handsRelease);
+  assert.equal(calls.length, 1);
+}, CACHE_TEST_TIMEOUT_MS);
+
+test("machine list: 60 s to 10 min returns the cached release at once and shares one background refresh", async () => {
+  const { cache, advance } = listCache();
+  const refresh = deferred<Response>();
+  const { fetchFn, calls } = countingFetch([async () => Response.json(release()), () => refresh.promise]);
+  await evaluateUnheld(input(), { fetchFn, releaseCache: cache });
+  advance(MACHINE_LIST_RELEASE_FRESH_MS);
+  // The refresh never answers yet: the list does not wait for it.
+  const evaluate = createBatchBroadcastPolicyEvaluator({ isPlatformHeld: () => false, fetchFn, releaseCache: cache });
+  const stale = await Promise.all([evaluate(input()), evaluate(input()), evaluate(input())]);
+  assert.deepEqual(stale.map((r) => [r.reasonCode, r.handsReleaseSource, r.targetVersion]),
+    Array(3).fill(["eligible", "list_cache_stale", "1.0.31"]));
+  assert.equal((await evaluateUnheld(input(), { fetchFn, releaseCache: cache })).handsReleaseSource, "list_cache_stale");
+  assert.equal(calls.length, 2, "exactly one background refresh");
+  refresh.resolve(Response.json(release32()));
+  await flush();
+  const refreshed = await evaluateUnheld(input(), { fetchFn, releaseCache: cache });
+  assert.equal(refreshed.handsReleaseSource, "list_cache");
+  assert.equal(refreshed.targetVersion, "1.0.32");
+  assert.equal(calls.length, 2);
+}, CACHE_TEST_TIMEOUT_MS);
+
+test("machine list: a failed background refresh keeps the cached release, is recorded, and waits 60 s to retry", async () => {
+  const { cache, failures, advance } = listCache();
+  const { fetchFn, calls } = countingFetch([
+    async () => Response.json(release()),
+    async () => new Response("unavailable", { status: 503 }),
+    async () => new Response("not JSON"),
+  ]);
+  await evaluateUnheld(input(), { fetchFn, releaseCache: cache });
+  advance(MACHINE_LIST_RELEASE_FRESH_MS);
+  assert.equal((await evaluateUnheld(input(), { fetchFn, releaseCache: cache })).handsReleaseSource, "list_cache_stale");
+  await flush();
+  assert.deepEqual(failures.map((f) => f.reasonCode), ["hands_unavailable"]);
+  assert.equal(calls.length, 2);
+  advance(MACHINE_LIST_RELEASE_RETRY_MS - 1);
+  const blocked = await evaluateUnheld(input(), { fetchFn, releaseCache: cache });
+  assert.equal(blocked.reasonCode, "eligible");
+  assert.equal(blocked.handsReleaseSource, "list_cache_stale");
+  assert.equal(calls.length, 2, "no retry within 60 s of the failure");
+  advance(1);
+  await evaluateUnheld(input(), { fetchFn, releaseCache: cache });
+  await flush();
+  assert.equal(calls.length, 3, "retried after 60 s");
+  assert.deepEqual(failures.map((f) => f.reasonCode), ["hands_unavailable", "hands_response_invalid"]);
+}, CACHE_TEST_TIMEOUT_MS);
+
+test("machine list: older than 10 min waits for Hands with the normal 5 s deadline, as before", async () => {
+  const { cache, advance } = listCache();
+  let aborted = false;
+  const { fetchFn } = countingFetch([
+    async () => Response.json(release()),
+    () => new Promise<Response>(() => {}),
+  ]);
+  const hanging: typeof fetch = (url, init) => Promise.race([
+    fetchFn(url, init),
+    new Promise<Response>((_resolve, reject) => init?.signal?.addEventListener("abort", () => {
+      aborted = true; reject(new Error("aborted"));
+    }, { once: true })),
+  ]);
+  await evaluateUnheld(input(), { fetchFn: hanging, releaseCache: cache });
+  advance(MACHINE_LIST_RELEASE_MAX_AGE_MS + 1);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const pending = evaluateUnheld(input(), { fetchFn: hanging, releaseCache: cache });
+    await vi.advanceTimersByTimeAsync(4_999);
+    assert.equal(aborted, false);
+    await vi.advanceTimersByTimeAsync(1);
+    const result = await pending;
+    assert.equal(aborted, true);
+    assert.equal(result.reasonCode, "hands_unavailable");
+    assert.equal(result.targetVersion, null);
+    assert.equal(result.handsReleaseSource, undefined);
+  } finally {
+    vi.useRealTimers();
+  }
+}, CACHE_TEST_TIMEOUT_MS);
+
+test("machine list: with no cached release a failure is reported as before; reset forgets it", async () => {
+  const { cache } = listCache();
+  const { fetchFn } = countingFetch([
+    async () => new Response("not JSON"),
+    async () => Response.json(release()),
+    async () => new Response("unavailable", { status: 503 }),
+  ]);
+  assert.equal((await evaluateUnheld(input(), { fetchFn, releaseCache: cache })).reasonCode, "hands_response_invalid");
+  assert.equal((await evaluateUnheld(input(), { fetchFn, releaseCache: cache })).reasonCode, "eligible");
+  cache.reset();
+  assert.equal((await evaluateUnheld(input(), { fetchFn, releaseCache: cache })).reasonCode, "hands_unavailable");
+}, CACHE_TEST_TIMEOUT_MS);
+
+test("machine list: a release's age counts from when its response arrived", async () => {
+  const { cache, advance } = listCache();
+  const response = deferred<Response>();
+  const { fetchFn, calls } = countingFetch([() => response.promise]);
+  const first = evaluateUnheld(input(), { fetchFn, releaseCache: cache });
+  await flush();
+  advance(3_000); // Hands answers 3 s after the request started.
+  response.resolve(Response.json(release()));
+  assert.equal((await first).handsReleaseSource, "fetched");
+  advance(MACHINE_LIST_RELEASE_FRESH_MS - 1);
+  assert.equal((await evaluateUnheld(input(), { fetchFn, releaseCache: cache })).handsReleaseSource, "list_cache");
+  assert.equal(calls.length, 1);
+}, CACHE_TEST_TIMEOUT_MS);
+
+test("dispatch (no releaseCache) never uses the list's cached release: a withdrawn release is not eligible", async () => {
+  const { cache } = listCache();
+  const { fetchFn } = countingFetch([async () => Response.json(release()), withdrawn, withdrawn]);
+  const listed = await evaluateUnheld(input(), { fetchFn, releaseCache: cache });
+  assert.equal(listed.reasonCode, "eligible");
+  // Hands has since withdrawn it. The list may still show it within the TTL...
+  assert.equal((await evaluateUnheld(input(), { fetchFn, releaseCache: cache })).handsReleaseSource, "list_cache");
+  // ...but the default path (control POST, lifecycle operation, orchestrator) reads fresh.
+  const dispatch = await evaluateUnheld(input(), { fetchFn });
+  assert.equal(dispatch.eligibility, "no_broadcast");
+  assert.equal(dispatch.reasonCode, "hands_unavailable");
+  assert.equal(dispatch.handsReleaseSource, undefined);
+}, CACHE_TEST_TIMEOUT_MS);
+
+test("RAFT_PRIVACY_MODE: the machine list's cached release is not used either", async () => {
+  const { cache } = listCache();
+  const { fetchFn } = countingFetch([async () => Response.json(release())]);
+  assert.equal((await evaluateUnheld(input(), { fetchFn, releaseCache: cache })).reasonCode, "eligible");
+  setPrivacyModeForTest(true);
+  try {
+    const result = await evaluateUnheld(input(), { fetchFn, releaseCache: cache });
+    assert.equal(result.reasonCode, "hands_unavailable");
+    assert.equal(result.handsReleaseSource, undefined);
+  } finally {
+    setPrivacyModeForTest(false);
+  }
+}, CACHE_TEST_TIMEOUT_MS);
 
 test("platform normalization understands existing daemon OS strings", () => {
   assert.deepEqual(normalizeComputerPlatform("Darwin arm64"), { os: "macos", architecture: "arm64" });

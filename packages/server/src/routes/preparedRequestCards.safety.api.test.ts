@@ -123,7 +123,7 @@ test("commit re-checks the stored request against the entry's schemas as they ar
     assert.equal((row.result as Body).outcome, "changed_since_prepared");
     assert.equal(calls.length, 0);
     const told = await waitFor(() => replies(w, card.messageId), (lines) => lines.length > 0);
-    assert.match(told[0]!, /ended changed_since_prepared/);
+    assert.match(told[0]!, /\): can't be carried out\./);
 
     // A schema that parses to something else (a default it adds) is not the same request either.
     installList();

@@ -11,7 +11,7 @@
 // - a form whose handler delivers it to another service (feedback:submit to
 //   Hands, F1) holds no lock while that service answers: the card's channel
 //   still takes messages;
-// - a question card's answer, withdraw, expiry, a conversion's freeze and the
+// - a question card's answer, withdraw, close, expiry, a conversion's freeze and the
 //   agent's hourly budget (section below).
 //
 // Default-skipped. Run it with a server you can create tables in:
@@ -26,15 +26,17 @@ import { afterEach } from "vitest";
 import {
   FEEDBACK_SUBMIT_FORM_ID,
   QUESTION_CARD_ERROR_CODES,
+  asServerId,
   type ActionCardMetadata,
   type QuestionAskAction,
 } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
-import { actionCards, channelConversionJobs, messages } from "../db/schema";
+import { actionCards, channelConversionJobs, channels, messages } from "../db/schema";
 import { freezeActionCardsForConversion, setBetweenActionCardFreezeReadAndWriteForTest } from "../services/actionCardConversionService";
 import { setActionCardFormHandlerForTest } from "../services/actionCardForms";
 import {
   ActionCardError,
+  closeQuestionCard,
   expireQuestionCard,
   prepareActionCard,
   QUESTION_CARD_PER_HOUR,
@@ -218,6 +220,11 @@ test("real PG: a feedback form holds no lock while Hands answers: the card's cha
 //   on it and then learns it lost (ALREADY_ANSWERED / QUESTION_WITHDRAWN), and
 //   the card's row and its message say the same; raced at once, exactly one
 //   wins;
+// - a close (the person asked ends the card without answering) takes the same
+//   lock and ends the card by one UPDATE conditional on `state = 'prepared'`,
+//   as the answer claims it: whichever holds the card, the other waits and
+//   then learns it lost (ALREADY_EXECUTED / QUESTION_CLOSED); raced at once,
+//   exactly one wins and the agent gets exactly one reply, the winner's;
 // - a conversion's freeze reads the cards and then writes them under the
 //   conversion's exclusive lock: a withdraw or an expiry arriving between that
 //   read and that write waits for it (the card stays frozen, in its row and in
@@ -403,6 +410,103 @@ test("real PG: an answer and a withdraw at once, five rounds: exactly one wins, 
         assert.equal(a.status, 200, a.text);
         assertRefused(w, QUESTION_CARD_ERROR_CODES.alreadyAnswered);
         assert.deepEqual(states, ["executed", "ready", "executed"]);
+      }
+    }
+  });
+});
+
+/** The person asked closes the card through the route (its reply to the agent goes out as in production). */
+const close = (app: TestApp, f: Fixture, messageId: string) => post(app.baseUrl, f, "alice", `${messageId}/close`, {});
+
+/** The card's replies to its agent, in its thread. */
+async function repliesTo(f: Fixture, messageId: string): Promise<string[]> {
+  const [thread] = await getDb().select().from(channels).where(and(eq(channels.type, "thread"), eq(channels.parentMessageId, messageId)));
+  if (!thread) return [];
+  const rows = await getDb().select().from(messages).where(and(eq(messages.channelId, thread.id), eq(messages.systemSubtype, "action_card.result_reply")));
+  return rows.map((row) => row.content).filter((content) => content.startsWith(`@${f.agent.name} `));
+}
+
+test("real PG: an answer holding the card's lock makes a close wait, which then gets ALREADY_EXECUTED; row and message say executed, and the agent hears only the answer", REAL_PG_TEST, async () => {
+  await withQuestionCardApp(async (app, f, observer) => {
+    const card = await prepareQuestion(f);
+    const answerPid = later<number>();
+    const hold = gate();
+    let entered = 0;
+    // The answer pauses past the card's locks, before its attempt audit, still holding them.
+    setBeforeActionCardAttemptAuditForTest(async () => {
+      entered += 1;
+      if (entered !== 1) return;
+      answerPid.resolve(await ambientPid());
+      await hold.opened;
+    });
+    const answered = answer(app, f, card.messageId);
+    const holder = await answerPid.value;
+    const closed = close(app, f, card.messageId);
+    assert.ok((await waitForBlockedBy(observer, holder)).length > 0, "the close waited on the answer's lock");
+    hold.release();
+    const [a, c] = await Promise.all([answered, closed]);
+    assert.equal(a.status, 200, a.text);
+    assert.equal(c.status, 409, c.text);
+    assert.equal(c.body.errorCode, "ALREADY_EXECUTED");
+    assert.equal(c.body.metadata.state, "executed");
+    assert.deepEqual(await cardStates(card.messageId), ["executed", "ready", "executed"]);
+    const replies = await repliesTo(f, card.messageId);
+    assert.equal(replies.length, 1, "one reply");
+    assert.match(replies[0]!, / was answered by @/);
+  });
+});
+
+test("real PG: a close holding the card's lock makes an answer wait, which then gets QUESTION_CLOSED; row and message say closed, and no answer is recorded or told", REAL_PG_TEST, async () => {
+  await withQuestionCardApp(async (app, f, observer) => {
+    const card = await prepareQuestion(f);
+    const closePid = later<number>();
+    const closeDone = gate();
+    const hold = gate();
+    // The close's own transaction joins this one, so its locks are held until this commits.
+    const closed = getDb().transaction(async () => {
+      closePid.resolve(await ambientPid());
+      const out = await closeQuestionCard({ serverId: asServerId(f.server.id), userId: f.alice.id, messageId: card.messageId });
+      closeDone.release();
+      await hold.opened;
+      return out;
+    });
+    const holder = await closePid.value;
+    // Only once the close holds the lock does the answer start.
+    await closeDone.opened;
+    const answered = answer(app, f, card.messageId);
+    assert.ok((await waitForBlockedBy(observer, holder)).length > 0, "the answer waited on the close's lock");
+    hold.release();
+    const [c, a] = await Promise.all([closed, answered]);
+    assert.equal(c.metadata.state, "closed");
+    assert.equal(a.status, 409, a.text);
+    assert.equal(a.body.errorCode, QUESTION_CARD_ERROR_CODES.closed);
+    assert.deepEqual(await cardStates(card.messageId), ["closed", "ready", "closed"]);
+    const row = await cardRow(card.messageId);
+    assert.equal(row.executedByUserId, null);
+    assert.equal(row.result, null);
+    assert.equal((await repliesTo(f, card.messageId)).some((reply) => / answered by @/.test(reply)), false, "no answered reply");
+  });
+});
+
+test("real PG: an answer and a close at once, five rounds: exactly one wins, the row and the message agree, and the agent gets exactly one reply, the winner's", REAL_PG_TEST, async () => {
+  await withQuestionCardApp(async (app, f) => {
+    for (let round = 0; round < 5; round += 1) {
+      const card = await prepareQuestion(f);
+      const [a, c] = await Promise.all([answer(app, f, card.messageId), close(app, f, card.messageId)]);
+      const states = await cardStates(card.messageId);
+      const replies = await repliesTo(f, card.messageId);
+      assert.equal(replies.length, 1, `one reply (${replies.join(" | ")})`);
+      if (c.status === 200) {
+        assert.equal(a.status, 409, a.text);
+        assert.equal(a.body.errorCode, QUESTION_CARD_ERROR_CODES.closed);
+        assert.deepEqual(states, ["closed", "ready", "closed"]);
+        assert.match(replies[0]!, / closed your question card /);
+      } else {
+        assert.equal(a.status, 200, a.text);
+        assert.equal(c.status, 409, c.text);
+        assert.equal(c.body.errorCode, "ALREADY_EXECUTED");
+        assert.deepEqual(states, ["executed", "ready", "executed"]);
+        assert.match(replies[0]!, / answered by @/);
       }
     }
   });

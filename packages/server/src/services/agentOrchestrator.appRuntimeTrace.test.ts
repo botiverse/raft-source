@@ -12,10 +12,6 @@ import { registerMachine } from "./machineService";
 import { createServer } from "./serverService";
 
 
-afterEach(async () => {
-  await closeTestDatabase();
-});
-
 test("Server built-in App pushes expose content-free identities shared with Computer stages", async ({ db }) => {
 
   const [user] = await getDb()

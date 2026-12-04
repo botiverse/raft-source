@@ -4,6 +4,7 @@ import type { IntlShape } from "react-intl";
 import type { SyncScopeKey } from "@botiverse/raft-shared";
 import { TIMELINE_END_ABOVE_COMPOSER, TIMELINE_START_ABOVE_ROW, TIMELINE_ROW_INSET } from "../../components/message/composerHost";
 import { AgentTypingListEnd } from "../../components/message/AgentTypingLine";
+import type { WorkerConversationTarget } from "../../components/message/conversationWorkerState";
 import type { Agent } from "../../store/agentStore";
 import type { User } from "../../store/authStore";
 import type { Channel } from "../../store/channelStore";
@@ -16,17 +17,18 @@ import HistoryTopState from "../../components/message/HistoryTopState";
 import HistoryPaywall from "../../components/message/HistoryPaywall";
 import MessageItem from "../../components/message/MessageItem";
 import type { MentionEntry } from "../../components/message/MessageItem";
-import { SelectModeListEnd } from "../../components/message/SelectModeToolbar";
+import { SelectModeListEnd } from "../../components/message/DeferredSelectModeToolbar";
 import type { MessageTimelineLeadingRow } from "../../components/message/MessageTimeline";
 import { getHistoryTopState, historyBoundaryVariant } from "../../utils/historyTopState";
 import ThreadPanelSystemMessageGroupDisclosure from "../../components/message/ThreadPanelSystemMessageGroupDisclosure";
 import { buildSystemMessageRenderStates, foldedSystemMessageIds } from "../../components/message/systemMessageGrouping";
-import { taskHandoffReturns } from "../../components/task/taskHandoffNotice";
+import { taskHandoffTimeline } from "../../components/task/taskHandoffNotice";
 import { followedByFor, useStableMessageGrouping } from "../../components/message/messageGrouping";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
 import { resolveMessageSenderMember } from "../../utils/messageSenderMember";
 import { ParentSlotMount } from "./ParentSlotMount";
 import { THREAD_PANEL_PARENT_CLASS_NAME } from "./threadPanelChrome";
+import { threadComposerChannelId } from "./threadComposerChannel";
 
 /** Discriminator for HistoryTopState catalog keys — keep out of JSX string attrs. */
 const THREAD_HISTORY_NOUN = "replies" as const;
@@ -46,6 +48,7 @@ export function useThreadTimelineRows({
   currentUser,
   currentServer,
   threadChannelId,
+  conversationKey,
   parentChannelId,
   parentMessageId,
   parentRouteKind,
@@ -71,6 +74,7 @@ export function useThreadTimelineRows({
   displayedParentThreadSummary,
   showComposer,
   typingChannelId,
+  workerConversation,
   threadSelectScopedHere,
 }: {
   messages: Message[];
@@ -80,6 +84,8 @@ export function useThreadTimelineRows({
   currentUser: User | null;
   currentServer: Server | null;
   threadChannelId: string | null;
+  /** The thread's draft/composer key (parent message id, or `task:<id>`). */
+  conversationKey: string | null;
   parentChannelId: string | null;
   parentMessageId: string | null;
   parentRouteKind: "dm" | "channel" | null;
@@ -105,6 +111,8 @@ export function useThreadTimelineRows({
   displayedParentThreadSummary: ThreadSummary | undefined;
   showComposer: boolean;
   typingChannelId: string | null;
+  /** Worker v1: the conversation's Worker lines take room at the list's end too. */
+  workerConversation?: WorkerConversationTarget | null;
   threadSelectScopedHere: boolean;
 }) {
   const [expandedSystemMessageGroups, setExpandedSystemMessageGroups] = useState<Set<string>>(() => new Set());
@@ -116,8 +124,8 @@ export function useThreadTimelineRows({
     () => buildSystemMessageRenderStates(messages, formatMessage),
     [messages, formatMessage],
   );
-  // Task hand-off cards: when each came back to whoever handed it off.
-  const handoffReturns = useMemo(() => taskHandoffReturns(messages), [messages]);
+  // Task hand-off cards: who held the task before each.
+  const handoffTimeline = useMemo(() => taskHandoffTimeline(messages), [messages]);
   // A system-message group is one row of the timeline (its summary renders
   // the whole group): its hidden messages are not rows.
   const threadFoldedMessageIds = useMemo(
@@ -153,8 +161,9 @@ export function useThreadTimelineRows({
     messages,
     threadTimeFormatOptions.timeZone ?? undefined,
   );
-  // Stryker disable next-line ConditionalExpression,LogicalOperator: thread composer routing is covered through MessageItem behavior; this normalizes the mounted thread id for duplicated render branches.
-  const threadMentionComposerChannelId = threadChannelId || undefined;
+  // Quote / mention-insert target the composer actually mounted below: before
+  // the first reply that is the `pending-thread:` composer, not the channel's.
+  const threadMentionComposerChannelId = threadComposerChannelId(threadChannelId, conversationKey);
   const threadReactionParentScopeKey = useMemo<SyncScopeKey | undefined>(() => (
     currentServer?.id && threadChannelId
       ? { serverId: currentServer.id, scopeKind: "thread", scopeId: threadChannelId }
@@ -246,11 +255,11 @@ export function useThreadTimelineRows({
           threadSearchActive={msg.id === activeThreadSearchMessageId}
           located={msg.id === locatedReplyId}
           showDmReadStatus={msg.id === dmThreadReadStatusMessageId}
-          taskHandoffReturn={handoffReturns.get(msg.id) ?? null}
+          taskHandoffTimeline={handoffTimeline.get(msg.id) ?? null}
         />
       </div>
     );
-  }, [activeThreadSearchMessageId, canReactToThread, channels, dmThreadReadStatusMessageId, expandedSystemMessageGroups, externalById, getPreviewSenderAgent, getPreviewSenderMember, handoffReturns, locatedReplyId, mentionMap, messageGrouping, messages, onOpenProfile, parentChannelId, parentMessageId, systemMessageRenderStates, threadMentionComposerChannelId, threadReactionParentScopeKey, threadSearchQuery, toggleSystemMessageGroup]);
+  }, [activeThreadSearchMessageId, canReactToThread, channels, dmThreadReadStatusMessageId, expandedSystemMessageGroups, externalById, getPreviewSenderAgent, getPreviewSenderMember, handoffTimeline, locatedReplyId, mentionMap, messageGrouping, messages, onOpenProfile, parentChannelId, parentMessageId, systemMessageRenderStates, threadMentionComposerChannelId, threadReactionParentScopeKey, threadSearchQuery, toggleSystemMessageGroup]);
   // Stryker restore all
 
   // Stryker disable all: focused sender-name mention behavior is covered through MessageItem/MessageInput; this memo only duplicates thread parent pass-through and dependency invalidation.
@@ -305,6 +314,7 @@ export function useThreadTimelineRows({
             threadSummary={displayedParentThreadSummary}
             linkedTask={displayedParentTask ?? (parentSourceTasks.length === 1 ? parentSourceTasks[0] : undefined)}
             linkedTasks={parentSourceTasks}
+            foldDoneTasks
             previewSenderAgent={getPreviewSenderAgent(displayedParentMessageWithThreadId)}
             previewSenderMember={getPreviewSenderMember(displayedParentMessageWithThreadId)}
             channelParticipantExternalsById={externalById}
@@ -344,10 +354,10 @@ export function useThreadTimelineRows({
           {formatMessage({ id: "message.threadPanel.loadingNewerReplies" })}
         </div>
       )}
-      {showComposer ? <AgentTypingListEnd channelId={typingChannelId} parentMessageId={parentMessageId ?? null} /> : null}
+      {showComposer ? <AgentTypingListEnd channelId={typingChannelId} parentMessageId={parentMessageId ?? null} workerConversation={workerConversation} /> : null}
       {selectModeListEnd ? <SelectModeListEnd /> : null}
     </div>
-  ), [formatMessage, loadingNewer, showComposer, typingChannelId, parentMessageId, selectModeListEnd]);
+  ), [formatMessage, loadingNewer, showComposer, typingChannelId, workerConversation, parentMessageId, selectModeListEnd]);
 
   return {
     threadPaywallScope,

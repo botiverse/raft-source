@@ -39,6 +39,7 @@ export const BESIDE_VISIBILITY_TIMEOUT_MS = 4_000;
 /** The request's answer is final: this reader can't have it (as the message context route's, messageStore). */
 function isFinalRefusal(error: unknown): boolean {
   const status = (error as { response?: { status?: unknown } } | null)?.response?.status;
+  // refusal-ok: status only: a final answer for this reader.
   return status === 400 || status === 403 || status === 404;
 }
 

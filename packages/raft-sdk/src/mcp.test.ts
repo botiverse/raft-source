@@ -181,3 +181,28 @@ test("Raft's own internal error on a call is outcome_unknown, in Raft's words (a
     }
   }
 });
+
+test("RFC 087 §8: tools() exposes apps[] and adapts reconnect text when membersCanConnect is on; call() forwards account.kind", async () => {
+  const { fetch } = server((url) => url.endsWith("/mcp/tools")
+    ? Response.json({
+        catalogVersion: 1,
+        tools: [tool],
+        unavailable: [{ mcpServerId: "22222222-2222-4222-8222-222222222222", serverName: "Notion", status: "reconnect_required" }],
+        apps: [
+          { mcpServerId: tool.mcpServerId, serverName: "Docs", account: { kind: "personal", authorizedBy: "alice" }, membersCanConnect: false },
+          { mcpServerId: "22222222-2222-4222-8222-222222222222", serverName: "Notion", account: null, membersCanConnect: true },
+        ],
+      })
+    : Response.json({ content: [{ type: "text", text: "ok" }], isError: false, account: { kind: "shared" } }));
+  const raft = createRaft({ serverUrl: "https://raft.example", credential, fetch });
+  const listed = await raft.mcp.tools();
+  assert.equal(listed.ok, true);
+  if (listed.ok) {
+    assert.equal(listed.data.apps.length, 2);
+    assert.deepEqual(listed.data.apps[0]!.account, { kind: "personal", authorizedBy: "alice" });
+    assert.match(listed.text, /a Server owner\/admin can reconnect a shared account, or a member of this Server \(not a guest\) can connect their own in Raft/);
+  }
+  const called = await raft.mcp.call({ tool, arguments: {} });
+  assert.equal(called.ok && called.state, "result");
+  if (called.ok) assert.deepEqual(called.data.account, { kind: "shared" });
+});

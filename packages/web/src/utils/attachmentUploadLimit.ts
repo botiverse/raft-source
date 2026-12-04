@@ -39,6 +39,18 @@ interface UploadCapabilityResponse {
 }
 
 /**
+ * Whether the current server is on Free, read when files are picked. Only the
+ * Free per-file limit is one an upgrade lifts (Pro's is the ceiling). Pro's
+ * 200 MB assumes direct upload is available (ATTACHMENT_DIRECT_UPLOAD_ENABLED
+ * plus direct-upload storage); without it the served limit stays at the 90 MiB
+ * multipart cap.
+ */
+export function currentServerIsFree(): boolean {
+  const { billing, current } = useServerStore.getState();
+  return (billing?.plan || current?.plan || "free") === "free";
+}
+
+/**
  * What a selection is checked against: the single-file ceiling, and what is
  * left of a Free server's monthly quota (null where none applies, or the
  * server didn't say: the upload then finds out, as it did before).

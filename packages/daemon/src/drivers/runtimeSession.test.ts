@@ -6,6 +6,7 @@ import { guardRuntimeChild, spawnRuntimeChild } from "./runtimeChild";
 import { logger } from "../logger";
 import { AGENT_STOP_KILL_CONFIRM_MS, AGENT_STOP_KILL_GRACE_MS } from "./processStop";
 import { CLOSE_AFTER_EXIT_GRACE_MS, ChildProcessRuntimeSession } from "./runtimeSession";
+import { ClaudeDriver } from "./claude";
 import type { ParsedEvent, RuntimeDriver, RuntimeExitInfo, SpawnContext, SpawnResult } from "./types";
 
 class FakeChildProcess extends EventEmitter {
@@ -908,3 +909,44 @@ test(
     assert.ok(results[0]!.killed >= 2 && results[0]!.leftAlone >= 1, JSON.stringify(results));
   },
 );
+
+test("#oar-raft:#67: ChildProcessRuntimeSession writes ClaudeDriver elicitation decline control_response back to stdin", async () => {
+  const writes: string[] = [];
+  const child = new FakeChildProcess();
+  child.stdin = { write: (chunk: string) => { writes.push(chunk); return true; } };
+  const claude = new ClaudeDriver();
+  const driver: RuntimeDriver = {
+    id: claude.id,
+    lifecycle: claude.lifecycle,
+    communication: claude.communication,
+    session: claude.session,
+    model: claude.model,
+    supportsStdinNotification: true,
+    busyDeliveryMode: claude.busyDeliveryMode,
+    spawn: () => ({ process: child as unknown as ChildProcess }),
+    parseLine: (line) => claude.parseLine(line),
+    encodeControlResponse: (line) => claude.encodeControlResponse(line),
+    encodeStdinMessage: (text, sessionId) => claude.encodeStdinMessage(text, sessionId),
+    buildSystemPrompt: () => asAxSurfaceText(""),
+  };
+  const session = new ChildProcessRuntimeSession(driver, spawnContext);
+  await session.start({ text: "hello" });
+
+  const requestLine = JSON.stringify({
+    type: "control_request",
+    request_id: "elicit-req-42",
+    request: { subtype: "elicitation", mcp_server_name: "probe", message: "Confirm?", mode: "form" },
+  });
+  child.stdout.emit("data", Buffer.from(`${requestLine}\n`));
+
+  assert.equal(writes.length, 1);
+  assert.deepEqual(JSON.parse(writes[0]!.trim()), {
+    type: "control_response",
+    response: { subtype: "success", request_id: "elicit-req-42", response: { action: "decline" } },
+  });
+
+  // Once the process is closed, no further control_response is written.
+  child.exitCode = 0;
+  child.stdout.emit("data", Buffer.from(`${requestLine}\n`));
+  assert.equal(writes.length, 1);
+});

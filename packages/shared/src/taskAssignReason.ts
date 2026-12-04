@@ -3,6 +3,9 @@
  * what the task now waits on them for. It goes on the `assignee_changed`
  * event, in the line the assignment writes in the task's conversation and in
  * the assignee's notification, so the hand-off needs no separate message.
+ * It is what they see of the hand-off first (the task's card renders it as
+ * markdown, so links and refs in it are clickable), so it has to stand on its own: what they are
+ * asked for, why it is on them now, and links to what to look at.
  *
  * Optional for people; required from an agent handing a task to someone other
  * than itself (its client sends the key, see `agentApiTaskAssignBodySchema`).
@@ -68,8 +71,22 @@ export function checkTaskAssignReason(reason: unknown, handoff: boolean): TaskAs
  * SDK each render in their own form.
  */
 export const TASK_ASSIGN_REASON_REQUIRED_MESSAGE =
-  "Handing a task to someone else needs a reason: say in one line what you are waiting on them for. "
-  + "They see that sentence in their notification and in the task, so no separate message is needed.";
+  "Handing a task to someone else needs a reason: what it now waits on them for. "
+  + "They see it in their notification and in the task, so make it stand on its own: "
+  + "what you need from them, why it is on them now, and links to what to look at.";
+
+/**
+ * The one line in the receipt of an agent that handed a task to a
+ * person (the assign success's `handoff`, agentApiTaskAssignHandoffSchema): a
+ * nudge, not the rule again (the rule is in the --reason help and the
+ * refusal; Sage, dm:@Sage:0b702068), and not the reason said back (xxchan,
+ * #wg-task-v2:dbcda87e). The assignee
+ * follows the task's conversation ("assigned"), so a reply there reaches them.
+ * Client-neutral and naming no command: the reply step goes in `handoff.next`
+ * (RAFT_HINTS.taskReply), which each client puts after it in its form.
+ */
+export const TASK_HANDOFF_TO_PERSON_NOTE =
+  "Make sure your reason has enough context and is easy for a person to read; if not, add what is missing with a reply in the task's conversation";
 
 /**
  * The refusal for a reason sent with an assignment that changes nothing (the

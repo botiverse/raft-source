@@ -29,6 +29,7 @@ import { cliArgs } from "./args";
 import { fetchAndVerifyFixture } from "./benchCheck";
 import { loadBenchFixture, resolveFixtureTargets } from "./benchFixture";
 import { BrowserError, type OpenedBrowser, openBrowser, planBrowser } from "./browser";
+import { withCdpTimeouts } from "./cdp";
 import { type BrowserDeviceProbe, buildCohort, dominantString, parseConnectRttMs, parseEdgeColo, parseServerTimingMs, probeBrowserDevice } from "./cohort";
 import { type RawCommitCapture, installCommitWaterfallHook, summarizeCommitWaterfall } from "./commitWaterfall";
 import { type CpuProfile, analyzeCpuProfile, attributeForcedReflows, buildCriticalPathSummary } from "./cpuProfile";
@@ -155,7 +156,7 @@ async function startBestEffortTrace(browser: Browser, page: Page): Promise<(() =
   } catch {
     // Remote `connectOverCDP` browsers do not expose Playwright's `browser.startTracing`: fall back to browser-level CDP Tracing when available.
     try {
-      const bcdp = await browser.newBrowserCDPSession();
+      const bcdp = withCdpTimeouts(await browser.newBrowserCDPSession());
       const chunks: TraceEvent[] = [];
       const complete = new Promise<void>((resolve) => {
         bcdp.on("Tracing.dataCollected", (e: { value?: unknown[] }) => {
@@ -463,7 +464,7 @@ async function main(): Promise<number> {
         await installDistRouting(context, page);
         await page.addInitScript(installCommitWaterfallHook);
         await page.addInitScript(installDiagnoseStartupProbe);
-        const cdp: CDPSession = await context.newCDPSession(page);
+        const cdp: CDPSession = withCdpTimeouts(await context.newCDPSession(page));
         await cdp.send("Network.enable");
         if (cpu > 1) await cdp.send("Emulation.setCPUThrottlingRate", { rate: cpu });
         cdp.on("Network.responseReceived", (e) => {
@@ -549,7 +550,7 @@ async function main(): Promise<number> {
         const page = await context.newPage();
         await installDistRouting(context, page);
         await page.addInitScript(installCommitWaterfallHook);
-        const cdp: CDPSession = await context.newCDPSession(page);
+        const cdp: CDPSession = withCdpTimeouts(await context.newCDPSession(page));
         await cdp.send("Network.enable");
         if (cpu > 1) await cdp.send("Emulation.setCPUThrottlingRate", { rate: cpu });
         cdp.on("Network.responseReceived", (e) => {

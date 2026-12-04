@@ -27,6 +27,8 @@
 
 import { readFile, writeFile, unlink, mkdir, appendFile } from "node:fs/promises";
 import { dirname } from "node:path";
+import { createHash } from "node:crypto";
+import type { RefusalCode } from "@botiverse/raft-shared";
 import { serverHealthPath, serviceLogPath, CURRENT_SCHEMA_VERSION } from "./paths";
 import { isValidServerId } from "./paths";
 import type { RunnerState } from "./lib/state";
@@ -58,10 +60,14 @@ export interface FatalConfigMarker {
 // server-side) and `computer_revoked` (key matches a `computers` row whose
 // `revokedAt` is set — set-once, never cleared; re-setup mints a NEW
 // credential row, so this key can never authenticate again). Both must stop
-// the runner instead of retrying forever.
+// the runner instead of retrying forever. `server_not_found` is the server
+// the credential belongs to having been deleted (`servers.deleted_at`): there
+// is no undelete, so this credential can never authenticate again either. Its
+// fix is `raft-computer detach`, not setup (deletedServerAdvice).
 export type TerminalHandshakeRejectionReason =
   | "computer_machine_unlinked"
-  | "computer_revoked";
+  | "computer_revoked"
+  | "server_not_found";
 
 /**
  * Classify a WS handshake rejection as terminal-for-this-credential or not.
@@ -75,10 +81,42 @@ export type TerminalHandshakeRejectionReason =
 export function classifyTerminalHandshakeRejection(
   statusCode: number,
   reason: string | null,
+  code: string | null = null,
 ): TerminalHandshakeRejectionReason | null {
   if (statusCode !== 401) return null;
-  if (reason === "computer_machine_unlinked" || reason === "computer_revoked") return reason;
+  // The listed code for a deleted server (Slock-Refusal-Code). The marker keeps
+  // the reason `server_not_found`, which status and older readers know.
+  if (code === ("server_deleted" satisfies RefusalCode)) return "server_not_found";
+  // Handshake reasons (not 4xx bodies): the first two are listed in REFUSAL_CODES.
+  // refusal-ok: server_not_found is an older Server's only signal for a deleted
+  // server (today's sends server_deleted beside it); it is not listed because
+  // many routes send the same code for "not a member". The reason match can go
+  // once no supported Server version predates server_deleted.
+  if (
+    reason === ("computer_machine_unlinked" satisfies RefusalCode)
+    || reason === ("computer_revoked" satisfies RefusalCode)
+    || reason === "server_not_found"
+  ) {
+    return reason;
+  }
   return null;
+}
+
+/** Whether a terminal marker says the server itself was deleted (fix: detach, not setup). */
+export function isDeletedServerMarker(marker: Pick<TerminalUnlinkedMarker, "reason"> | null | undefined): boolean {
+  return marker?.reason === "server_not_found";
+}
+
+/**
+ * What to tell the user about a server whose terminal marker reason is
+ * `server_not_found`. `label` is the server's `/<slug>`, which is what
+ * `raft-computer detach` takes.
+ */
+export function deletedServerAdvice(label: string): string {
+  return (
+    `The server ${label} was deleted, so this Computer can no longer connect to it. ` +
+    `Run \`raft-computer detach ${label}\` to remove it from this Computer.`
+  );
 }
 
 export interface TerminalUnlinkedMarker {
@@ -91,7 +129,24 @@ export interface TerminalUnlinkedMarker {
    * because there is no safe identity to compare.
    */
   serverMachineId?: string;
+  /**
+   * `apiKeyFingerprint(key)` of the credential the server rejected (a hash,
+   * never the key or a slice of it). A marker whose fingerprint differs from
+   * the current attachment's key is stale: a new key was written after (or
+   * while) the old runner was rejected. Absent on older files and when the
+   * writer did not know the key; those fall back to `serverMachineId`.
+   */
+  apiKeyFingerprint?: string;
   statusCode: number | null;
+}
+
+/**
+ * Non-secret identity of a Computer credential: the first 16 hex chars of
+ * its SHA-256. Every `sk_computer_` key shares its leading characters, so a
+ * raw prefix could not tell two keys apart.
+ */
+export function apiKeyFingerprint(apiKey: string): string {
+  return createHash("sha256").update(apiKey).digest("hex").slice(0, 16);
 }
 
 interface HealthFile {
@@ -251,7 +306,8 @@ export async function readFatalConfig(
  * Persist the server-side terminal unlink/deletion state. This is not
  * crash-budget `degraded`: an explicit `start`/`restart` must not clear it,
  * because retrying the old runner.state.json will only produce another 401.
- * Recovery requires moving the stale state aside and re-running setup.
+ * Recovery requires moving the stale state aside and re-running setup, or,
+ * for a deleted server (`server_not_found`), `raft-computer detach`.
  */
 export async function markTerminalUnlinked(
   slockHome: string,
@@ -260,6 +316,8 @@ export async function markTerminalUnlinked(
   statusCode: number | null = null,
   reason: TerminalHandshakeRejectionReason = "computer_machine_unlinked",
   nowMs: number = Date.now(),
+  /** The key the rejected runner actually used; only its fingerprint is stored. */
+  rejectedApiKey: string | null = null,
 ): Promise<void> {
   if (!isValidServerId(serverId)) return;
   const file = await readHealthFile(slockHome, serverId);
@@ -267,6 +325,7 @@ export async function markTerminalUnlinked(
     at: new Date(nowMs).toISOString(),
     reason,
     serverMachineId,
+    ...(rejectedApiKey ? { apiKeyFingerprint: apiKeyFingerprint(rejectedApiKey) } : {}),
     statusCode,
   };
   await writeHealthFile(slockHome, serverId, file);
@@ -286,21 +345,69 @@ async function clearTerminalUnlinked(slockHome: string, serverId: string, file: 
 }
 
 /**
+ * Drop the server's terminal unlink marker because a new credential for it
+ * was just written (setup / attach / adopt). The marker describes the key the
+ * server rejected; a freshly issued key for the same Computer and machine is
+ * not that key, so the marker is stale even though `serverMachineId` matches.
+ * Crash history and `fatalConfig` are kept. Returns whether a marker was
+ * cleared. Idempotent; a missing health.json is a no-op. Never throws: a
+ * failure is written to the service log and reported as `false`.
+ */
+export async function clearTerminalUnlinkedForNewCredential(
+  slockHome: string,
+  serverId: string,
+): Promise<boolean> {
+  if (!isValidServerId(serverId)) return false;
+  try {
+    const file = await readHealthFile(slockHome, serverId);
+    if (!file.terminalUnlinked) return false;
+    await clearTerminalUnlinked(slockHome, serverId, file);
+    return true;
+  } catch (err) {
+    // Best-effort: the new credential is already on disk, so the attach or
+    // adopt that wrote it must not fail here. A marker left behind is still
+    // recognised as stale once it names the old key's fingerprint.
+    try {
+      const path = serviceLogPath(slockHome);
+      await mkdir(dirname(path), { recursive: true });
+      await appendFile(
+        path,
+        JSON.stringify({
+          at: new Date().toISOString(),
+          event: "terminal_unlinked_clear_failed",
+          serverId,
+          healthPath: serverHealthPath(slockHome, serverId),
+          error: err instanceof Error ? err.message : String(err),
+        }) + "\n",
+      );
+    } catch {
+      /* logging is best-effort too */
+    }
+    return false;
+  }
+}
+
+/**
  * Read the terminal unlink marker, if any. Used by service boot, status,
  * doctor, and start to park the stale runner instead of retrying forever.
+ * A marker for another Computer id, or for another key than `currentApiKey`,
+ * is stale and cleared here.
  */
 export async function readTerminalUnlinked(
   slockHome: string,
   serverId: string,
   currentServerMachineId?: string | null,
+  currentApiKey?: string | null,
 ): Promise<TerminalUnlinkedMarker | null> {
   const file = await readHealthFile(slockHome, serverId);
   const marker = file.terminalUnlinked ?? null;
-  if (
-    marker?.serverMachineId &&
-    currentServerMachineId &&
-    marker.serverMachineId !== currentServerMachineId
-  ) {
+  const otherMachine = Boolean(
+    marker?.serverMachineId && currentServerMachineId && marker.serverMachineId !== currentServerMachineId,
+  );
+  const otherKey = Boolean(
+    marker?.apiKeyFingerprint && currentApiKey && marker.apiKeyFingerprint !== apiKeyFingerprint(currentApiKey),
+  );
+  if (otherMachine || otherKey) {
     await clearTerminalUnlinked(slockHome, serverId, file);
     return null;
   }

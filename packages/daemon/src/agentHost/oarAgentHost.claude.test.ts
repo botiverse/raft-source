@@ -1,4 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdir, readFile } from "node:fs/promises";
+import path from "node:path";
+import { scriptedRuntime } from "@botiverse/oar/testing";
+import { CONTEXT_SESSIONS_FILENAME, rememberSessionContext } from "../contextGeneration";
+import { spawnCliTransportDir } from "../drivers/cliTransport";
 import { harness, makeConfig, message, request, until } from "../testing/oarAgentHostHarness";
 import { oarOpenFailureClass, type OarAgentHostDeps } from "./oarAgentHost";
 import { OarLaunchDeclined } from "./oarLaunch";
@@ -27,14 +32,14 @@ const claudeLaunchDeps = (extra: Partial<OarAgentHostDeps> = {}): Partial<OarAge
   ...extra,
 });
 
-test("OarAgentHost.supports allows Claude on Linux and macOS and declines on Windows", async () => {
+test("OarAgentHost.supports allows Claude on Linux, macOS, and Windows (#oar-raft:#64)", async () => {
   const linux = await harness({ deps: { platform: "linux" } });
   const darwin = await harness({ deps: { platform: "darwin" } });
   const win32 = await harness({ deps: { platform: "win32" } });
   try {
     assert.deepEqual(linux.host.supports(request({ config: claudeConfig() })), { ok: true });
     assert.deepEqual(darwin.host.supports(request({ config: claudeConfig() })), { ok: true });
-    assert.deepEqual(win32.host.supports(request({ config: claudeConfig() })), { ok: false, reason: "platform_unsupported" });
+    assert.deepEqual(win32.host.supports(request({ config: claudeConfig() })), { ok: true });
   } finally {
     await Promise.all([linux.cleanup(), darwin.cleanup(), win32.cleanup()]);
   }
@@ -136,5 +141,142 @@ test("OarAgentHost enforces Claude CLI version floor (2.1.220) on warm-recycle s
     } finally {
       await h.cleanup();
     }
+  }
+});
+
+test("OarAgentHost recovers a missing Claude session (SessionNotFoundError) in place without handing back to legacy", async () => {
+  const opened: Array<string | undefined> = [];
+  const inputs: string[] = [];
+  const steered: string[] = [];
+  const fresh = scriptedRuntime({
+    turn: (turn) => {
+      inputs.push(turn.input);
+      turn.say("fresh claude ok");
+      steered.push(...turn.steered);
+    },
+  });
+  let firstOpenReady!: () => void;
+  const firstOpenStarted = new Promise<void>((resolve) => { firstOpenReady = resolve; });
+  let releaseFirstOpen!: () => void;
+  const firstOpenGate = new Promise<void>((resolve) => { releaseFirstOpen = resolve; });
+  const h = await harness({
+    deps: claudeLaunchDeps({
+      openSession: async (launch) => {
+        opened.push(launch.options.resume);
+        if (launch.options.resume) {
+          firstOpenReady();
+          await firstOpenGate;
+          const error = new Error(`No conversation found with session ID: ${launch.options.resume}`);
+          error.name = "SessionNotFoundError";
+          throw error;
+        }
+        return fresh.session({ kind: "available", via: "bundled" }, launch.options);
+      },
+    }),
+  });
+  try {
+    const transportDir = spawnCliTransportDir({ slockHome: h.dataDir, agentId: "agent-claude-missing", launchId: "launch-missing-session" });
+    await mkdir(transportDir, { recursive: true });
+    rememberSessionContext(transportDir, "missing-claude-sess-1", "ctx-old-claude");
+
+    const startPromise = h.host.start(request({
+      agentId: "agent-claude-missing",
+      launchId: "launch-missing-session",
+      config: claudeConfig({ sessionId: "missing-claude-sess-1" }),
+      wakeMessage: message("m-wake"),
+    }));
+    await firstOpenStarted;
+    // A message arriving while the doomed resume is opening must be carried into the fresh session.
+    const carriedPromise = h.host.deliverMessage("agent-claude-missing", message("m-carried", { content: "carried-during-failed-resume" }));
+    releaseFirstOpen();
+
+    const outcome = await startPromise;
+    assert.deepEqual(outcome, { kind: "started" });
+    assert.equal(await carriedPromise, true, "carried delivery accepted by fresh Claude session");
+    assert.deepEqual(opened, ["missing-claude-sess-1", undefined], "one refused resume, then one fresh open");
+    assert.ok(h.events.some((event) =>
+      event.name === "daemon.agent.oar.resume_failed_new_session"
+      && event.attrs.runtime === "claude"
+      && event.attrs.failure === "SessionNotFoundError"
+    ));
+    assert.equal(h.events.some((event) => event.name === "daemon.agent.oar.fallback"), false, "must not hand back to legacy");
+    assert.deepEqual(
+      h.framesOf("agent:session:invalidate").map((frame) => [frame.sessionId, frame.reason]),
+      [["missing-claude-sess-1", "missing"]],
+    );
+    const sessionsMap = (JSON.parse(await readFile(path.join(path.dirname(transportDir), CONTEXT_SESSIONS_FILENAME), "utf8")) as { sessions: Record<string, { contextId: string }> }).sessions;
+    assert.equal(sessionsMap["missing-claude-sess-1"], undefined, "rememberSessionContext forgot the missing Claude session");
+    await until(() => [...inputs, ...steered].some((text) => text.includes("carried-during-failed-resume") || text.includes("m-carrie")), "carried delivery reached the fresh Claude session");
+    await until(() => h.framesOf("agent:activity").some((frame) =>
+      frame.entries?.some((entry) => entry.kind === "system" && entry.title === "New Claude Code session" && entry.text.includes("missing-claude-sess-1")),
+    ), "Activity Log notice naming the missing session");
+    await h.host.stopAgent("agent-claude-missing", { wait: true });
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("OarAgentHost does not loop if the fresh Claude open after SessionNotFoundError also fails", async () => {
+  const opened: Array<string | undefined> = [];
+  const h = await harness({
+    deps: claudeLaunchDeps({
+      openSession: async (launch) => {
+        opened.push(launch.options.resume);
+        if (launch.options.resume) {
+          const error = new Error("No conversation found with session ID");
+          error.name = "SessionNotFoundError";
+          throw error;
+        }
+        const freshError = new Error("fresh open failed");
+        freshError.name = "TimeoutError";
+        throw freshError;
+      },
+    }),
+  });
+  try {
+    const outcome = await h.host.start(request({
+      agentId: "agent-claude-no-loop",
+      launchId: "launch-no-loop",
+      config: claudeConfig({ sessionId: "missing-claude-sess-2" }),
+      wakeMessage: message("m-no-loop"),
+    }));
+    assert.deepEqual(opened, ["missing-claude-sess-2", undefined]);
+    assert.equal(outcome.kind, "fallback");
+    if (outcome.kind === "fallback") {
+      assert.equal(outcome.reason, "open_failed:TimeoutError");
+      assert.equal(outcome.request.config.sessionId, null);
+    }
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("OarAgentHost still hands back non-SessionNotFoundError Claude resume failures without invalidating the session", async () => {
+  const h = await harness({
+    deps: claudeLaunchDeps({
+      openSession: async () => {
+        const error = new Error("claude initialize timed out");
+        error.name = "TimeoutError";
+        throw error;
+      },
+    }),
+  });
+  try {
+    const outcome = await h.host.start(request({
+      agentId: "agent-claude-timeout",
+      launchId: "launch-timeout",
+      config: claudeConfig({ sessionId: "existing-claude-sess-1" }),
+      wakeMessage: message("m-timeout"),
+    }));
+    assert.equal(outcome.kind, "fallback");
+    if (outcome.kind === "fallback") {
+      assert.equal(outcome.reason, "resume_failed:TimeoutError");
+      assert.equal(outcome.request.config.sessionId, "existing-claude-sess-1");
+    }
+    assert.deepEqual(h.framesOf("agent:session:invalidate"), []);
+    assert.equal(h.events.some((event) => event.name === "daemon.agent.oar.resume_failed_new_session"), false);
+    assert.ok(h.events.some((event) => event.name === "daemon.agent.oar.fallback" && event.attrs.reason === "resume_failed:TimeoutError"));
+  } finally {
+    await h.cleanup();
   }
 });

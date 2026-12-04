@@ -5,17 +5,15 @@ import { TextLink } from "@botiverse/raft-ui";
 import type { ServerPlan } from "@botiverse/raft-shared";
 import Banner from "../../components/ui/Banner";
 import { COMPOSER_EDGE_CLASS } from "../../components/message/composerHost";
-import { PaywallShown, usePaywallShown } from "../../analytics/paywall";
+import { usePaywallShown } from "../../analytics/paywall";
 import { usePaywallUpgrade } from "../../hooks/usePaywallUpgrade";
 import { formatFreezeDeadline } from "../../components/billing/upgradeGateCopy";
 import type { Channel } from "../../store/channelStore";
-import { channelLimitLockedMessageId, externalFreezeUpcomingAt, isExternalFreezeActive } from "../../utils/jointChannelLimit";
+import { externalFreezeUpcomingAt } from "../../utils/jointChannelLimit";
 
 /**
  * The free plan's external channel freeze, before its time: this server is
- * over the limit and will be read-only here from then on. Shown instead of
- * the joint grace notice when both apply (jointChannelGraceEndsAt). Its
- * button, by role as ExternalFrozenBanner's, opens the upgrade dialog for
+ * over the limit and will be read-only here from then on. Its button, by role as ExternalFrozenBanner's, opens the upgrade dialog for
  * `external_channel_frozen` with the deadline (`freeze_upcoming`), so the
  * dialog says from when, not "again". No paywall_shown here: the freeze's
  * paywall is met once it starts (ExternalFrozenBanner).
@@ -87,28 +85,12 @@ export function ExternalFrozenBanner({ plan, onUpgrade, testId }: { plan: Server
 }
 
 /**
- * The composer's place in a channel a plan limit makes read-only
- * (isJointChannelReadOnly): a joint past its over-limit grace, or a channel
- * this server is frozen out of (ExternalFrozenBanner).
+ * The composer's place in a channel this server is frozen out of
+ * (isExternalFreezeActive): ExternalFrozenBanner, whose button opens the
+ * upgrade dialog for `external_channel_frozen`.
  */
-export function ChannelLimitLockedBanner({ channel, plan }: { channel: Channel; plan: ServerPlan }) {
-  const { formatMessage } = useIntl();
+export function ChannelLimitLockedBanner({ plan }: { plan: ServerPlan }) {
   const paywallUpgrade = usePaywallUpgrade();
-  const externalFrozen = isExternalFreezeActive(channel);
-  const openUpgrade = useCallback(
-    () => paywallUpgrade(externalFrozen ? "external_channel_frozen" : "joint_channel_read_only", externalFrozen ? "channel_banner" : undefined),
-    [paywallUpgrade, externalFrozen],
-  );
-  if (externalFrozen) return <ExternalFrozenBanner plan={plan} onUpgrade={openUpgrade} testId="external-freeze-locked-banner" />;
-  return (
-    <div className="bg-layer-canvas p-3">
-      <Banner intent="warning" className="justify-center text-center font-bold" data-testid={externalFrozen ? "external-freeze-locked-banner" : undefined}>
-        <span className="mr-1">{formatMessage({ id: channelLimitLockedMessageId(channel) })}</span>
-        {!externalFrozen && <PaywallShown gate="joint_channel_read_only" />}
-        <TextLink onClick={openUpgrade} variant="strong" data-testid="joint-locked-upgrade">
-          {formatMessage({ id: plan === "free" ? "billing.upgradeToPro" : "message.chatPanel.viewBilling" })}
-        </TextLink>
-      </Banner>
-    </div>
-  );
+  const openUpgrade = useCallback(() => paywallUpgrade("external_channel_frozen", "channel_banner"), [paywallUpgrade]);
+  return <ExternalFrozenBanner plan={plan} onUpgrade={openUpgrade} testId="external-freeze-locked-banner" />;
 }

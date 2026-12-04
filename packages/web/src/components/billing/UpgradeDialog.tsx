@@ -20,14 +20,17 @@ import {
   CHECKOUT_OPENED_FROM,
   PAYWALL_SURFACES,
   PLAN_UPGRADE_REASON_MAX_LENGTH,
+  upgradeLinkAppOf,
 } from "@botiverse/raft-shared";
-import type { AgentUpgradeCardGate, BillingEntry, PaywallSurface, PrepaidOffer, PrepaidOfferPeriod } from "@botiverse/raft-shared";
+import type { AgentUpgradeCardGate, BillingEntry, PaywallSurface, PrepaidOffer, PrepaidOfferPeriod, ProPricing } from "@botiverse/raft-shared";
+import { useServerProPricing } from "./useServerProPricing";
 import { useAppNavigate } from "../../hooks/useAppNavigate";
 import { useServerPermissions } from "../../hooks/useServerPermissions";
 import { useChannelStore } from "../../store/channelStore";
 import { useMessageStore } from "../../store/messageStore";
 import { useServerStore } from "../../store/serverStore";
 import type { BillingInfo } from "../../store/serverStore";
+import { AlipayMark } from "./AlipayMark";
 import BillingWaiting from "./BillingWaiting";
 import { OwnerPicker, ownerName, requestCardOwner, useOwnerRecipient } from "./OwnerPicker";
 import api from "../../api/client";
@@ -36,9 +39,10 @@ import { isUpgradeGate, useUpgradeDialogStore } from "../../store/upgradeDialogS
 import { formatUploadSize } from "../../utils/attachmentLimitPresentation";
 import { monthlyUploadResetsAt, readMonthlyUploadQuota } from "../../utils/monthlyUploadQuota";
 import { MONTHLY_UPLOAD_USED_UP_BELOW_BYTES } from "../../store/monthlyUploadQuotaStore";
-import type { MonthlyUploadQuota } from "../../utils/monthlyUploadQuota";
 import type { ExternalLimitContext, UpgradeDialogSource, UpgradeDialogStage, UpgradeGate, UploadLimitContext } from "../../store/upgradeDialogStore";
-import { shareableWebUrl } from "../../utils/desktopShell";
+import { isElectronDesktopShell, shareableWebUrl } from "../../utils/desktopShell";
+import { appUpgradeExit, appUpgradeReturn } from "../../utils/appUpgradeLink";
+import type { AppReturnUrl } from "../../utils/appUpgradeLink";
 import { useBillingReturnRefresh } from "../../hooks/useBillingReturnRefresh";
 import { readAlipayHintSources, showsAlipayOption } from "../../utils/alipayHint";
 import { checkoutErrorMessage, fetchPrepaidOffer, startPrepaidCheckout, startProCheckout } from "../../utils/proCheckout";
@@ -54,7 +58,7 @@ import { showToast } from "../toastBridge";
 import { emitActionCardEvent } from "../actions/actionCardCommon";
 import { billingServerError } from "./billingServerError";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
-import { askOwnerPrefill, externalContextForGate, upgradeDoneMessageId, externalLimitCopy, gateValues, historyLimitHint, UPGRADE_CANCELED_PARAM as CANCELED_PARAM, UPGRADE_ENTRY_PARAM as ENTRY_PARAM, UPGRADE_RENEW_FROM_PARAM as RENEW_FROM_PARAM, UPGRADE_RETURN_PARAM, UPGRADE_SERVER_PARAM as SERVER_PARAM, UPGRADE_SOURCE_PARAM as SOURCE_PARAM, UPGRADE_SURFACE_PARAM as SURFACE_PARAM, UPGRADE_FREEZE_AT_PARAM as FREEZE_AT_PARAM, upgradeGateCopy } from "./upgradeGateCopy";
+import { appUpgradeCopy, askOwnerPrefill, externalContextForGate, upgradeDoneMessageId, externalLimitCopy, gateValues, historyLimitHint, UPGRADE_APP_RETURN_PARAM as APP_RETURN_PARAM, UPGRADE_CANCELED_PARAM as CANCELED_PARAM, UPGRADE_ENTRY_PARAM as ENTRY_PARAM, UPGRADE_RENEW_FROM_PARAM as RENEW_FROM_PARAM, UPGRADE_RETURN_PARAM, UPGRADE_SERVER_PARAM as SERVER_PARAM, UPGRADE_SOURCE_PARAM as SOURCE_PARAM, UPGRADE_SURFACE_PARAM as SURFACE_PARAM, UPGRADE_FREEZE_AT_PARAM as FREEZE_AT_PARAM, upgradeGateCopy } from "./upgradeGateCopy";
 
 /**
  * The upgrade dialog every Free paywall's Upgrade opens, in place (cindyz, task #7;
@@ -93,13 +97,16 @@ const GATE_HIGHLIGHT: Record<UpgradeGate, ProHighlightKey | undefined> = {
 /**
  * The line under the title when an upload limit opened the dialog: which file
  * and how big, or how much of the month is left and when it resets (cindyz,
- * 2026-10-28). The gate's own line otherwise.
+ * 2026-10-28). The gate's own line otherwise. `agentTries` (task #25, the
+ * billing summary's agentUploadQuotaBlocks7d) adds how often the monthly limit
+ * refused this server's agents' uploads in the past 7 days; 0 adds nothing.
  */
 function uploadLimitHint(
   formatMessage: IntlShape["formatMessage"],
   formatDate: IntlShape["formatDate"],
   context: UploadLimitContext,
   serverName: string,
+  agentTries: number,
 ): string {
   const values = gateValues(serverName);
   const [only] = context.files.length === 1 ? context.files : [];
@@ -114,6 +121,7 @@ function uploadLimitHint(
     remaining: formatUploadSize(context.quota.remainingBytes, formatMessage),
     // The quota counts UTC months, so its reset is a UTC date.
     date: formatDate(monthlyUploadResetsAt(context.quota), { month: "short", day: "numeric", timeZone: "UTC" }),
+    agentTries,
   };
   if (context.files.length === 0) return formatMessage({ id: "upgradeDialog.uploadQuota.hintUsedUp" }, quota);
   return only
@@ -128,13 +136,14 @@ export { serverOwners as upgradeOwners } from "./OwnerPicker";
  * This page with the paywall Stripe should report back, paid or (`canceled`)
  * not, and what the dialog was opened with; `server`, the server paid for when
  * it isn't the current one (a page outside the app); `freezeAt`, the external
- * channel freeze's start when its notice opened it before then (`freeze_upcoming`).
+ * channel freeze's start when its notice opened it before then (`freeze_upcoming`);
+ * `appReturn`, the app's address when an app's link opened it.
  */
 export function upgradeReturnUrl(
   pageUrl: string,
   gate: UpgradeGate,
   canceled: boolean,
-  { source, settingsEntry, renewFrom, surface, server, freezeAt }: { source?: UpgradeDialogSource; settingsEntry?: BillingEntry; renewFrom?: string; surface?: PaywallSurface; server?: string; freezeAt?: string } = {},
+  { source, settingsEntry, renewFrom, surface, server, freezeAt, appReturn }: { source?: UpgradeDialogSource; settingsEntry?: BillingEntry; renewFrom?: string; surface?: PaywallSurface; server?: string; freezeAt?: string; appReturn?: AppReturnUrl } = {},
 ): string {
   const url = new URL(pageUrl);
   if (renewFrom) url.searchParams.set(RENEW_FROM_PARAM, renewFrom);
@@ -152,6 +161,8 @@ export function upgradeReturnUrl(
   else url.searchParams.delete(SERVER_PARAM);
   if (freezeAt) url.searchParams.set(FREEZE_AT_PARAM, freezeAt);
   else url.searchParams.delete(FREEZE_AT_PARAM);
+  if (appReturn) url.searchParams.set(APP_RETURN_PARAM, appReturn);
+  else url.searchParams.delete(APP_RETURN_PARAM);
   return url.toString();
 }
 
@@ -206,6 +217,7 @@ function OwnerPart({
   const billing = target ? target.billing : currentBilling;
   const setStage = useUpgradeDialogStore((state) => state.setStage);
   const markRenewal = useUpgradeDialogStore((state) => state.markRenewal);
+  const appReturn = useUpgradeDialogStore((state) => state.request?.appReturn);
   // The one place that tells a renewal: a prepaid server, however the dialog opened.
   const renewing = billing?.source === "prepaid";
   const renewFrom = renewing ? billing?.prepaid?.endsAt ?? undefined : undefined;
@@ -260,8 +272,8 @@ function OwnerPart({
         months: draft.months,
         seatQuantity: draft.seats,
         defaultSeatQuantity: draft.defaultSeats,
-        returnUrl: upgradeReturnUrl(page, gate, false, { source, settingsEntry, renewFrom, surface, server: returnServer, freezeAt }),
-        cancelUrl: upgradeReturnUrl(page, gate, true, { source, settingsEntry, renewFrom, surface, server: returnServer, freezeAt }),
+        returnUrl: upgradeReturnUrl(page, gate, false, { source, settingsEntry, renewFrom, surface, server: returnServer, freezeAt, appReturn }),
+        cancelUrl: upgradeReturnUrl(page, gate, true, { source, settingsEntry, renewFrom, surface, server: returnServer, freezeAt, appReturn }),
         serverId: prepaidServerId,
         billingEntry: settingsEntry ?? gate,
         openedFrom: source,
@@ -273,8 +285,8 @@ function OwnerPart({
         billingInterval: draft.billingInterval,
         seatQuantity: draft.seats,
         defaultSeatQuantity: draft.minimumSeats,
-        returnUrl: upgradeReturnUrl(page, gate, false, { source, settingsEntry, surface, server: returnServer, freezeAt }),
-        cancelUrl: upgradeReturnUrl(page, gate, true, { source, settingsEntry, surface, server: returnServer, freezeAt }),
+        returnUrl: upgradeReturnUrl(page, gate, false, { source, settingsEntry, surface, server: returnServer, freezeAt, appReturn }),
+        cancelUrl: upgradeReturnUrl(page, gate, true, { source, settingsEntry, surface, server: returnServer, freezeAt, appReturn }),
         serverId,
         openedFrom: source,
         surface,
@@ -297,7 +309,7 @@ function OwnerPart({
     // The server is Pro already: the renewal is paid when its end moves past this.
     if (renewFrom) markRenewal(renewFrom);
     setStage("paying");
-  }, [draft.billingInterval, draft.defaultSeats, draft.minimumSeats, draft.months, draft.payment, draft.ready, draft.seats, formatMessage, freezeAt, gate, markRenewal, noteStripeOpened, renewFrom, serverId, setStage, settingsEntry, source, surface, target?.id]);
+  }, [appReturn, draft.billingInterval, draft.defaultSeats, draft.minimumSeats, draft.months, draft.payment, draft.ready, draft.seats, formatMessage, freezeAt, gate, markRenewal, noteStripeOpened, renewFrom, serverId, setStage, settingsEntry, source, surface, target?.id]);
   const handleCheckout = useCallback(() => {
     void checkout();
   }, [checkout]);
@@ -344,6 +356,7 @@ function OwnerPart({
         loadingLabel={formatMessage({ id: "layout.onboarding.opening" })}
         data-testid={`${TEST_ID}-checkout`}
       >
+        {draft.payment === "alipay" ? <AlipayMark data-icon="inline-start" /> : null}
         {formatMessage({ id: draft.payment === "alipay" ? "prepaidPro.payWithAlipay" : "billing.upgradeToPro" })}
         <LeavingRaftMark data-icon="inline-end" destination="stripe" />
       </Button>
@@ -354,6 +367,7 @@ function OwnerPart({
       gate={gate}
       serverName={serverName}
       billingInterval={draft.billingInterval}
+      pricing={draft.pricing}
       prepaidPeriod={draft.payment === "alipay" ? draft.period : null}
       pricePending={draft.payment === "alipay" && !draft.period}
       renewUntil={renewing ? billing?.prepaid?.endsAt ?? null : null}
@@ -376,6 +390,10 @@ function AskOwnerPart({ gate, serverName, source, surface, settingsEntry, extern
   const openUserDM = useChannelStore((state) => state.openUserDM);
   const sendMessage = useMessageStore((state) => state.sendMessage);
   const close = useUpgradeDialogStore((state) => state.close);
+  // Members can't read billing: the offer is priced from the server's answer (task #proj-commercial:#35).
+  const askServerId = useServerStore((state) => state.current?.id);
+  const askBilling = useServerStore((state) => state.billing);
+  const pricing = useServerProPricing(askServerId, askBilling);
   const ownerState = useOwnerRecipient();
   // With pro_seat_add on, the request is a card the owner acts on (the same
   // plan:upgrade card an agent offers Pro with), not a plain message.
@@ -385,7 +403,7 @@ function AskOwnerPart({ gate, serverName, source, surface, settingsEntry, extern
   const recipient = asCard ? requestCardOwner(ownerState) : ownerState.recipient;
   // Within a request card's limit, so it can be sent as written (a long server
   // name is cut short). Also for a plain message: the flag may resolve after this runs.
-  const [text, setText] = useState(() => askOwnerPrefill(formatMessage, gate, serverName, PLAN_UPGRADE_REASON_MAX_LENGTH, externalContext, formatDate));
+  const [text, setText] = useState(() => askOwnerPrefill(formatMessage, gate, serverName, PLAN_UPGRADE_REASON_MAX_LENGTH, externalContext, formatDate, upgradeLinkAppOf(source)?.name));
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
   // One id per message, so a retry after an unclear failure cannot post it twice.
@@ -466,7 +484,7 @@ function AskOwnerPart({ gate, serverName, source, surface, settingsEntry, extern
   ) : null;
 
   return (
-    <DialogFrame gate={gate} serverName={serverName} action={action}>
+    <DialogFrame gate={gate} serverName={serverName} pricing={pricing} action={action}>
       <div className="flex flex-col gap-3 px-6 py-5 sm:px-7" data-testid={`${TEST_ID}-ask-owner`}>
         {error ? <Banner intent="warning">{error}</Banner> : null}
         <p className="text-callout text-foreground">
@@ -503,6 +521,7 @@ function DialogFrame({
   gate,
   serverName,
   billingInterval = "annual",
+  pricing,
   prepaidPeriod,
   pricePending = false,
   renewUntil,
@@ -513,6 +532,8 @@ function DialogFrame({
   gate: UpgradeGate;
   serverName: string;
   billingInterval?: "annual" | "monthly";
+  /** The server's pricing, for the sticker's price; null until the server says. */
+  pricing: ProPricing | null;
   /** Paying once with Alipay: the offer's sticker quotes this period. */
   prepaidPeriod?: PrepaidOfferPeriod | null;
   /** Paying once before the offer's price is known (a renewal loading, or unavailable). */
@@ -529,11 +550,13 @@ function DialogFrame({
   const uploadContext = useUpgradeDialogStore((state) => state.request?.uploadContext);
   const historyContext = useUpgradeDialogStore((state) => (state.request?.gate === "history_30d" ? state.request.historyContext : undefined));
   const externalContext = useUpgradeDialogStore((state) => (state.request ? externalContextForGate(state.request.gate, state.request.externalContext) : undefined));
-  const copy = { ...upgradeGateCopy(formatMessage, gate, serverName), ...externalLimitCopy(formatMessage, externalContext, serverName, formatDate) };
+  const app = useUpgradeDialogStore((state) => upgradeLinkAppOf(state.request?.source)?.name);
+  const copy = { ...upgradeGateCopy(formatMessage, gate, serverName), ...externalLimitCopy(formatMessage, externalContext, serverName, formatDate), ...appUpgradeCopy(formatMessage, app, serverName) };
   const agentTries = useServerStore((state) => state.billing?.agentHistoryBlocks7d ?? 0);
+  const agentUploadTries = useServerStore((state) => state.billing?.agentUploadQuotaBlocks7d ?? 0);
   const hint = renewUntil
     ? formatMessage({ id: renewInGrace ? "upgradeDialog.renew.hintGrace" : "upgradeDialog.renew.hint" }, { date: formatDate(renewUntil, { dateStyle: "medium" }) })
-    : uploadContext ? uploadLimitHint(formatMessage, formatDate, uploadContext, serverName)
+    : uploadContext ? uploadLimitHint(formatMessage, formatDate, uploadContext, serverName, agentUploadTries)
       : historyContext ? historyLimitHint(formatMessage, formatDate, historyContext, timeOptions.timeZone, agentTries) : copy.hint;
   // Some of the month is left, just not enough for the file: "used up" would be wrong.
   const title = renewUntil
@@ -567,15 +590,15 @@ function DialogFrame({
         </>
       }
     >
-      <ProOfferPanel billingInterval={billingInterval} prepaidPeriod={prepaidPeriod} pricePending={pricePending} first={GATE_HIGHLIGHT[gate]} testIdPrefix={TEST_ID} />
+      <ProOfferPanel billingInterval={billingInterval} pricing={pricing} prepaidPeriod={prepaidPeriod} pricePending={pricePending} first={GATE_HIGHLIGHT[gate]} testIdPrefix={TEST_ID} />
       {children}
     </SetupStepFrame>
   );
 }
 
 /** A finite lifetime allowance is managed through AppSumo, without a new Stripe purchase. */
-function AppSumoUploadLimit({ quota, canManage, onClose }: { quota: MonthlyUploadQuota | null; canManage: boolean; onClose: () => void }) {
-  const { formatMessage, formatNumber, formatDate } = useIntl();
+function AppSumoUploadLimit({ canManage, onClose }: { canManage: boolean; onClose: () => void }) {
+  const { formatMessage } = useIntl();
   const navigate = useNavigate();
   const server = useServerStore((state) => state.current);
   const openBilling = useCallback(() => {
@@ -583,14 +606,10 @@ function AppSumoUploadLimit({ quota, canManage, onClose }: { quota: MonthlyUploa
     onClose();
     navigate(`/s/${encodeURIComponent(server.slug)}/settings/billing`);
   }, [navigate, onClose, server]);
-  const amount = (bytes: number) => formatMessage({ id: bytes >= 1024 ** 3 ? "appsumo.uploadGiB" : "appsumo.uploadMiB" }, {
-    count: formatNumber(bytes / (bytes >= 1024 ** 3 ? 1024 ** 3 : 1024 ** 2), { maximumFractionDigits: 2 }),
-  });
   return <SetupStepFrame testId={TEST_ID} titleId={TITLE_ID}
     title={formatMessage({ id: "appsumo.uploadLimitTitle" })}
     headerAction={<DialogClose aria-label={formatMessage({ id: "common.close" })} data-testid={`${TEST_ID}-close`} />}
     footer={canManage ? <Button onClick={openBilling}>{formatMessage({ id: "appsumo.managePlan" })}</Button> : <Button onClick={onClose}>{formatMessage({ id: "common.close" })}</Button>}>
-    {quota && <p className="text-callout text-foreground">{formatMessage({ id: "appsumo.uploadUsed" }, { used: amount(Math.max(0, quota.limitBytes - quota.remainingBytes)), limit: amount(quota.limitBytes), date: formatDate(monthlyUploadResetsAt(quota), { year: "numeric", month: "short", day: "numeric", timeZone: "UTC" }) })}</p>}
     <p className="mt-3 text-callout text-foreground-muted">{formatMessage({ id: canManage ? "appsumo.uploadManageHelp" : "appsumo.uploadAskOwner" })}</p>
   </SetupStepFrame>;
 }
@@ -689,6 +708,9 @@ export default function UpgradeDialogHost() {
     const externalContext: ExternalLimitContext | undefined = gate === "external_channel_frozen" && freezeAtParam && Number.isFinite(Date.parse(freezeAtParam))
       ? { kind: "freeze_upcoming", deadline: freezeAtParam }
       : undefined;
+    // An app's address, checked again: only the app the dialog names, at one of its origins.
+    const appReturn = appUpgradeReturn(upgradeLinkAppOf(source)?.id, params.get(APP_RETURN_PARAM));
+    params.delete(APP_RETURN_PARAM);
     params.delete(UPGRADE_RETURN_PARAM);
     params.delete(CANCELED_PARAM);
     params.delete(SOURCE_PARAM);
@@ -701,7 +723,7 @@ export default function UpgradeDialogHost() {
       { pathname: location.pathname, search: search ? `?${search}` : "", hash: location.hash },
       { replace: true, state: location.state },
     );
-    open(gate, serverId, { stage: canceled ? "choose" : "confirming", source, surface, settingsEntry, renewFrom, externalContext });
+    open(gate, serverId, { stage: canceled ? "choose" : "confirming", source, surface, settingsEntry, renewFrom, externalContext, appReturn });
   }, [location.hash, location.pathname, location.search, location.state, navigate, open, serverId]);
 
   // A dialog opened for another server never shows here.
@@ -715,7 +737,10 @@ export default function UpgradeDialogHost() {
   const renewFrom = request?.renewFrom;
   const renewedUntil = renewFrom && billing?.prepaid?.endsAt && Date.parse(billing.prepaid.endsAt) > Date.parse(renewFrom) ? billing.prepaid.endsAt : null;
   const paidGate = request && forThisServer && request.stage !== "choose" && (renewFrom ? Boolean(renewedUntil) : !free) ? request.gate : null;
-  const paidDoneId = paidGate ? upgradeDoneMessageId(paidGate, request?.externalContext) : null;
+  const paidApp = upgradeLinkAppOf(request?.source)?.name;
+  const paidDoneId = paidGate ? upgradeDoneMessageId(paidGate, request?.externalContext, paidApp) : null;
+  // An app's link opened it: back to the app once paid (Raft Desktop stays: the app isn't in its window).
+  const paidAppReturn = paidGate && !isElectronDesktopShell() ? request?.appReturn : undefined;
   useEffect(() => {
     if (!paidGate || !paidDoneId) return;
     close();
@@ -726,11 +751,12 @@ export default function UpgradeDialogHost() {
       data: { intent: "success" },
     } : {
       title: formatMessage({ id: "upgradeDialog.paidToast" }, { server: serverName }),
-      description: formatMessage({ id: paidDoneId }, gateValues(serverName)),
+      description: formatMessage({ id: paidDoneId }, { ...gateValues(serverName), app: paidApp }),
       type: "success",
       data: { intent: "success" },
     });
-  }, [close, formatDate, formatMessage, paidDoneId, paidGate, renewedUntil, serverName]);
+    if (paidAppReturn) appUpgradeExit.leave(paidAppReturn);
+  }, [close, formatDate, formatMessage, paidApp, paidAppReturn, paidDoneId, paidGate, renewedUntil, serverName]);
 
   if (!request || !forThisServer || paidGate) return null;
   // raft-ui Dialog: the dialog role and name, the focus trap, Esc, and focus back to the
@@ -753,7 +779,7 @@ export default function UpgradeDialogHost() {
             <p className="text-callout text-foreground-muted">{formatMessage({ id: "billing.appsumoPendingBilling" })}</p>
           </SetupStepFrame>
         ) : managedUpload ? (
-          <AppSumoUploadLimit quota={uploadQuota} canManage={capabilities.manageBilling} onClose={close} />
+          <AppSumoUploadLimit canManage={capabilities.manageBilling} onClose={close} />
         ) : capabilities.manageBilling ? (
           <OwnerPart gate={request.gate} stage={request.stage} serverName={serverName} source={request.source} surface={request.surface} settingsEntry={request.settingsEntry} externalContext={request.externalContext} />
         ) : (

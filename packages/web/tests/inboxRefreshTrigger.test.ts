@@ -244,6 +244,14 @@ test("#244: the refusal is sent only with a realtime_fallback message_new or thr
   assert.equal(listFetchReasonHeaders("realtime_fallback", { trigger: "counted_cap", coalesced: 1, refused: "counted_cap" })?.["X-Raft-Fetch-Refused"], undefined);
   assert.equal(listFetchReasonHeaders("sync_reset", { trigger: "thread_reply", coalesced: 1, refused: "not_listed" })?.["X-Raft-Fetch-Refused"], undefined);
   assert.equal(listFetchReasonHeaders("realtime_fallback", { trigger: "thread_reply", coalesced: 1 })?.["X-Raft-Fetch-Refused"], undefined);
+  // Why a not_listed thread reply was not inserted: with that refusal only, and the first request's.
+  assert.equal(listFetchReasonHeaders("realtime_fallback", { trigger: "thread_reply", coalesced: 1, refused: "not_listed", detail: "not_settled" })?.["X-Raft-Fetch-Refused-Detail"], "not_settled");
+  assert.equal(listFetchReasonHeaders("realtime_fallback", { trigger: "thread_reply", coalesced: 1, refused: "repeat", detail: "not_settled" })?.["X-Raft-Fetch-Refused-Detail"], undefined);
+  assert.equal(listFetchReasonHeaders("sync_reset", { trigger: "thread_reply", coalesced: 1, refused: "not_listed", detail: "not_settled" })?.["X-Raft-Fetch-Refused-Detail"], undefined);
+  assert.deepEqual(
+    foldInboxRefreshTrigger({ trigger: "thread_reply", coalesced: 1, refused: "not_listed", detail: "row_parent_unknown" }, { trigger: "thread_reply", coalesced: 1, refused: "not_listed", detail: "read_pending" }),
+    { trigger: "thread_reply", coalesced: 2, refused: "not_listed", detail: "row_parent_unknown" },
+  );
   assert.deepEqual(
     foldInboxRefreshTrigger({ trigger: "dm_new", coalesced: 1 }, { trigger: "thread_reply", coalesced: 1, refused: "not_listed" }),
     { trigger: "dm_new", coalesced: 2 },

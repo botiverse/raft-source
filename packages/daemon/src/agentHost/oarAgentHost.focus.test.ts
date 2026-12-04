@@ -164,6 +164,53 @@ test("OAR focus, busy: a focused message is steered in full; it is reported when
   }
 });
 
+test("OAR focus, busy: a steer that lands while a tool runs is read by the model's next request: reported at the output after the tool ends, before the turn ends; not while the tool runs", async () => {
+  const toolRunning = deferred();
+  const toolDone = deferred();
+  const afterOutput = deferred();
+  let turns = 0;
+  const h = await harness({
+    turn: async (turn) => {
+      turns += 1;
+      if (turns === 1) {
+        await turn.tool("Bash", JSON.stringify({ command: "sha256sum big" }), async () => { toolRunning.resolve(); await toolDone.promise; return "ok"; });
+        turn.say("hash done");
+        await afterOutput.promise;
+      }
+      turn.say("done");
+    },
+    deps: { prepareLaunch: STEERING_LAUNCH },
+  });
+  try {
+    await h.host.start(request({ config: focusOn() }));
+    await toolRunning.promise;
+    const seenFor = (target: string) => lastLaunchContext!.agentCredentialProxyExactSeenSeqs!(target);
+    await h.host.deliverMessage("agent-1", threadMessage("m-mid", 210), { deliveryId: "d-mid" });
+    await until(() => outcomes(h, "steered").length === 1, "the body steered");
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    // A send the running tool makes was decided before the model read the steer: still held.
+    assert.deepEqual(seen(h), []);
+    assert.deepEqual(seenFor("#general:aaaabbbb"), []);
+
+    toolDone.resolve();
+    await until(() => seen(h).length === 1, "reported at the output after the tool ended");
+    assert.deepEqual(seen(h), [{ channelId: "thread-1", seqs: [210] }]);
+    assert.equal(h.framesOf("agent:runtime:outcome").length, 0, "the turn is still running");
+    assert.equal(h.events.find((event) => event.name === "daemon.agent.model_seen.reported")?.attrs.trigger, "steer_next_request");
+    // So the agent's reply in this same turn is not held for it.
+    assert.deepEqual(seenFor("#general:aaaabbbb"), [210]);
+
+    afterOutput.resolve();
+    await firstTurnOver(h);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(seen(h).length, 1, "not reported again at the turn end");
+  } finally {
+    toolDone.resolve();
+    afterOutput.resolve();
+    await h.cleanup();
+  }
+});
+
 test("OAR focus, busy: a refused steer reports nothing and acks nothing; the body is delivered again in full, then reported and acked once", async () => {
   let refusals = 1;
   const { h, release, cleanup } = await gatedHarness({
@@ -820,7 +867,7 @@ const KB = 1024;
 const sizedMessage = (id: string, seq: number, bytes: number, channel = "thread-1", extra: Partial<AgentMessage> = {}): AgentMessage =>
   threadMessage(id, seq, { channel_id: channel, channel_name: channel === "thread-1" ? "thread-aaaabbbb" : `thread-${channel}`, content: `${id}:`.padEnd(bytes, "x"), ...extra });
 const inFull = (input: string, id: string) => new RegExp(`msg=${id.slice(0, 8)} time=`).test(input);
-const capAttrs = (attrs: Record<string, unknown>) => [attrs.focused_bodies ?? 0, attrs.focused_rows_over_message_cap_count ?? 0, attrs.focused_rows_over_write_cap ?? 0];
+const capAttrs = (attrs: Record<string, unknown>) => [attrs.focused_bodies ?? 0, attrs.focused_rows_over_message_cap_count ?? 0, attrs.focused_rows_over_write_cap_count ?? 0];
 
 test("OAR focus cap: a focused message over 16 KB at the head of its conversation makes it and the later ones rows; with nothing else focused the input is the plain notice and nothing is reported", async () => {
   const { h, release, cleanup } = await gatedHarness({ gated: [1], steers: false });

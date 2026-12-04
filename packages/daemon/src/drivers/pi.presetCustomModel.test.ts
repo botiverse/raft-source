@@ -138,8 +138,8 @@ function qwenConfig(providerId: "qwen-token-plan" | "qwen-token-plan-cn", name: 
 
 test("a typed Qwen Token Plan id (bare or Raft's form) runs as the bare id on the provider's transport, with nothing guessed from a sibling", async () => {
   for (const [providerId, baseUrl] of [
-    ["qwen-token-plan", "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"],
-    ["qwen-token-plan-cn", "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"],
+    ["qwen-token-plan", "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1"],
+    ["qwen-token-plan-cn", "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1"],
   ] as const) {
     for (const typed of ["qwen4-preview", `${providerId}/qwen4-preview`]) {
       const config = qwenConfig(providerId, typed);
@@ -171,7 +171,7 @@ test("a typed Qwen Token Plan id (bare or Raft's form) runs as the bare id on th
       // thinking format, not one model's reasoning-effort support.
       const compat = model.compat as Record<string, unknown> | undefined;
       assert.equal(compat?.thinkingFormat, "qwen");
-      assert.equal(compat?.supportsDeveloperRole, false);
+      assert.equal(compat?.supportsDeveloperRole, undefined, "pi 1.6.0 leaves the developer role to endpoint detection (false off api.openai.com)");
       assert.equal("supportsReasoningEffort" in (compat ?? {}), false);
     }
   }

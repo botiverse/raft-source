@@ -12,18 +12,25 @@
  *    (`drop.<reason>`): the case failed; a transaction is still open or aborted; the case made
  *    temp tables; the catalogs moved (DDL, roles, comments, a case's own TRUNCATE); anything
  *    DISCARD ALL should have reset is still there; a sequence no cleared table owns moved.
- * 3. The clean: the tables the case wrote (`pg_relation_size` > 0; a write rolled back still
- *    leaves pages, so this only over-clears) are truncated with their identities restarted, the
- *    template's seeded tables are restored when their rows changed, owned sequences go back to the
- *    template's values. Our own TRUNCATE moves pg_class, so the catalog mark the next case is
- *    checked against is re-read after it.
+ * 3. The clean, in one transaction with triggers off: the tables the case left rows in are emptied
+ *    with DELETE, the template's seeded tables get the rows that changed back, owned
+ *    sequences go back to the template's values. A table the case could have written has pages
+ *    (`pg_relation_size` > 0); a DELETE leaves them (PGlite never vacuums), so of those only the ones
+ *    holding a row (`EXISTS`, one round trip) are deleted from, and checked empty again after: a row
+ *    left discards the database (`drop.rowsLeft`). DELETE, unlike the TRUNCATE … CASCADE before
+ *    it, touches no catalog row, so the catalog mark the database was handed with stays the one the
+ *    next case is checked against. What a DELETE does leave is dead pages, and the planner sizes a
+ *    table by its pages: a table never vacuumed or analyzed counts as at least 10 pages, so up to
+ *    there (or the template's own size) a cleared table plans like a fresh one. A table past that,
+ *    a case's own rows or a seeded table's restored rows piling up, discards the database
+ *    (`drop.deadPages`).
  * 4. With RAFT_TEST_DB_REUSE_CHECK on (the default), a self-check then requires every table,
- *    sequence and seeded row to match the template; a failure discards the database
- *    (`selfCheckFailed`), never the case.
+ *    sequence and seeded row, the catalogs and the tables' planner sizes to match the template; a
+ *    failure discards the database (`selfCheckFailed`), never the case.
  *
  * Counts go to the case's meta (`integrationReuse`: `restored` / `reused` for what the case got,
  * then `reusable`, `drop.*`, `selfCheckFailed`, ...), timings to its phases (`reuseBaseline`,
- * `reuseCheck`, `reuseDiscard`, and the clean's `reuseTruncate`, `reuseSeeded`, `reuseSequences`,
+ * `reuseCheck`, `reuseDiscard`, and the clean's `reuseDelete`, `reuseSeeded`, `reuseSequences`,
  * `reuseSelfCheck`); scripts/serverShardTimingReporter.ts sums both per file. Reclaiming never fails
  * a case: an error in it is counted as `probeError`, one that outlasts its bound (database.ts) as
  * `probeTimeout`, and either discards the database. RAFT_TEST_DB_REUSE=0 turns all of it off: every
@@ -42,6 +49,9 @@ export const REUSE_CHECK_ENV = "RAFT_TEST_DB_REUSE_CHECK";
  * already skips the reclaim (`drop.closedByCase`). In code, not an env var, so CI and local runs
  * agree and every entry is reviewed with its reason.
  */
+// reuseProbe.contract.test.ts checks every key here names a real test file, but it runs on PRs only
+// when the test harness changes (select-server-touched-tests.ts, HARNESS_CHANGE_PREFIXES): a PR that
+// renames a listed test elsewhere would only fail on staging. Keep this list empty or short.
 export const REUSE_OPT_OUT: Readonly<Record<string, string>> = {};
 
 export function reuseEnabled(): boolean {
@@ -62,22 +72,39 @@ type ProbeClient = Pick<PGlite, "query" | "exec">;
 
 /**
  * Catalogs whose rows DDL adds, changes or removes: a changed count or a newer row means the schema
- * moved. The last row: roles, per-role/database settings, comments, default ACLs, large objects.
+ * moved. The last rows: roles, per-role/database settings, comments, default ACLs, large objects;
+ * the planner's statistics (ANALYZE).
  */
 const CATALOGS = [
   "pg_namespace", "pg_class", "pg_attribute", "pg_attrdef", "pg_constraint", "pg_index", "pg_trigger",
   "pg_proc", "pg_type", "pg_enum", "pg_rewrite", "pg_policy", "pg_extension", "pg_sequence",
   "pg_authid", "pg_auth_members", "pg_db_role_setting", "pg_description", "pg_default_acl", "pg_largeobject_metadata",
+  "pg_statistic", "pg_statistic_ext", "pg_statistic_ext_data",
 ] as const;
 
+// VACUUM and ANALYZE update pg_class's relpages / reltuples / relallvisible in place, keeping xmin.
 const CATALOG_MARK_SQL = `SELECT concat_ws('|', ${CATALOGS.map((name) =>
-  `(SELECT count(*) || ':' || coalesce(max(xmin::text::bigint), 0) FROM ${name})`).join(", ")}) AS mark`;
+  `(SELECT count(*) || ':' || coalesce(max(xmin::text::bigint), 0) FROM ${name})`).join(", ")},
+  (SELECT sum(relpages) || ':' || sum(reltuples) || ':' || sum(relallvisible) FROM pg_class)) AS mark`;
 
+/**
+ * `pages`: its size. `assumedPages`: the fewest pages the planner sizes it at, 10 for a table never
+ * vacuumed or analyzed (`reltuples` < 0) without inheritance children (PostgreSQL's
+ * table_block_relation_estimate_size), else none: a table no bigger than that, or than the
+ * template's, plans as a fresh restore's does.
+ */
+interface UserTable { name: string; written: boolean; pages: number; assumedPages: number }
+
+// One pg_relation_size a table (OFFSET 0 keeps the subquery from being inlined into `written`).
 const USER_TABLES_SQL = `
-  SELECT c.oid::regclass::text AS name, pg_relation_size(c.oid) > 0 AS written
-  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-  WHERE c.relkind = 'r' AND c.relpersistence <> 't'
-    AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\\_toast%'`;
+  SELECT name, pages > 0 AS written, pages, "assumedPages" FROM (
+    SELECT c.oid::regclass::text AS name, (pg_relation_size(c.oid) / b.size)::int AS pages,
+      CASE WHEN c.reltuples < 0 AND NOT c.relhassubclass THEN 10 ELSE 0 END AS "assumedPages"
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    CROSS JOIN (SELECT current_setting('block_size')::int AS size) b
+    WHERE c.relkind = 'r' AND c.relpersistence <> 't'
+      AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\\_toast%'
+    OFFSET 0) t`;
 
 const SEQUENCES_SQL = `
   SELECT format('%I.%I', schemaname, sequencename) AS name, last_value::text AS value
@@ -134,8 +161,8 @@ async function transactionState(client: ProbeClient): Promise<"none" | "open" | 
 export interface ReuseBaseline {
   catalogMark: string;
   session: SessionState;
-  /** Tables the template already holds rows in, with those rows (JSON) and a checksum of them. */
-  seeded: Map<string, { checksum: string; rows: string; columns: string[] }>;
+  /** Tables the template already holds rows in, with those rows (JSON), a checksum of them and their pages. */
+  seeded: Map<string, { checksum: string; rows: string; columns: string[]; pages: number }>;
   sequences: Map<string, string | null>;
   /**
    * Sequence name -> a table that owns it: an identity or serial column, or a column whose default
@@ -157,6 +184,29 @@ async function readChecksums(client: ProbeClient, tables: readonly string[]): Pr
   return tables.map((_, index) => row[`c${index}`]!);
 }
 
+/** Which of these tables hold a row, in one round trip. */
+async function readNonEmpty(client: ProbeClient, tables: readonly string[]): Promise<string[]> {
+  if (!tables.length) return [];
+  const row = (await client.query<Record<string, boolean>>(
+    `SELECT ${tables.map((table, index) => `EXISTS (SELECT FROM ${table}) AS e${index}`).join(", ")}`)).rows[0]!;
+  return tables.filter((_, index) => row[`e${index}`]);
+}
+
+async function readUserTables(client: ProbeClient): Promise<UserTable[]> {
+  return (await client.query<UserTable>(USER_TABLES_SQL)).rows;
+}
+
+/** Tables a case could have written (they have pages) that the template holds no rows in. */
+function unseededWithPages(tables: readonly UserTable[], baseline: ReuseBaseline): string[] {
+  return tables.filter((table) => table.written && !baseline.seeded.has(table.name)).map((table) => table.name);
+}
+
+/** Tables bigger than a fresh restore's planner sees them (see `UserTable`). */
+function pastFreshPages(tables: readonly UserTable[], baseline: ReuseBaseline): string[] {
+  return tables.filter((table) => table.pages > Math.max(table.assumedPages, baseline.seeded.get(table.name)?.pages ?? 0))
+    .map((table) => table.name);
+}
+
 async function readSession(client: ProbeClient): Promise<SessionState> {
   return (await client.query<SessionState>(SESSION_SQL)).rows[0]!;
 }
@@ -172,16 +222,16 @@ async function readSequences(client: ProbeClient): Promise<Map<string, string | 
 
 /** Read from a database fresh from the template, before any case touches it. */
 export async function readReuseBaseline(client: ProbeClient): Promise<ReuseBaseline> {
-  const tables = (await client.query<{ name: string; written: boolean }>(USER_TABLES_SQL)).rows;
-  const seeded = new Map<string, { checksum: string; rows: string; columns: string[] }>();
-  for (const { name, written } of tables) {
+  const tables = await readUserTables(client);
+  const seeded = new Map<string, { checksum: string; rows: string; columns: string[]; pages: number }>();
+  for (const { name, written, pages } of tables) {
     if (!written) continue;
     const { checksum } = (await client.query<{ checksum: string }>(checksumSql(name))).rows[0]!;
     const { rows } = (await client.query<{ rows: string }>(`SELECT coalesce(json_agg(t), '[]')::text AS rows FROM ${name} t`)).rows[0]!;
     const columns = (await client.query<{ column: string }>(
       `SELECT quote_ident(attname) AS column FROM pg_attribute
        WHERE attrelid = $1::regclass AND attnum > 0 AND NOT attisdropped AND attgenerated = '' ORDER BY attnum`, [name])).rows.map((row) => row.column);
-    seeded.set(name, { checksum, rows, columns });
+    seeded.set(name, { checksum, rows, columns, pages });
   }
   const owners = (await client.query<{ sequence: string; owner: string }>(`
     SELECT format('%I.%I', sn.nspname, s.relname) AS sequence, d.refobjid::regclass::text AS owner
@@ -209,13 +259,13 @@ export type ReuseCounts = Record<string, number>;
 
 export interface ReuseVerdict {
   counts: ReuseCounts;
-  /** The catalog mark to check the next case against (see the file comment); null: discard the database. */
+  /** The catalog mark to check the next case against (the one it was handed with); null: discard the database. */
   catalogMark: string | null;
 }
 
 /**
  * Reclaim a database a case is done with for the next case (see the file comment). `catalogMark`
- * is the one it was handed over with: the baseline's for a fresh restore, else the last clean's.
+ * is the one it was handed over with: the baseline's (a clean moves no catalog row).
  */
 export async function reclaimDatabase(
   client: ProbeClient,
@@ -270,13 +320,12 @@ export async function reclaimDatabase(
     if (dropped()) return { counts, catalogMark: null };
 
     if (!await clean(client, baseline, counts, options.measure)) return { counts, catalogMark: null };
-    if (options.selfCheck && !await options.measure("reuseSelfCheck", () => selfCheck(client, baseline))) {
+    if (options.selfCheck && !await options.measure("reuseSelfCheck", () => selfCheck(client, baseline, options.catalogMark))) {
       counts.selfCheckFailed = 1;
       return { counts, catalogMark: null };
     }
-    const catalogMark = await options.measure("reuseCheck", () => readCatalogMark(client));
     counts.reusable = 1;
-    return { counts, catalogMark };
+    return { counts, catalogMark: options.catalogMark };
   } catch {
     counts.probeError = 1;
     return { counts, catalogMark: null };
@@ -284,8 +333,10 @@ export async function reclaimDatabase(
 }
 
 /**
- * Clear what the case wrote (see the file comment), timed in its parts (`reuseTruncate`,
- * `reuseSeeded`, `reuseSequences`; they don't overlap). False: a sequence no table owns moved.
+ * Clear what the case wrote (see the file comment), timed in its parts (`reuseDelete`,
+ * `reuseSeeded`, `reuseSequences`; they don't overlap). False: a sequence no table owns moved, a
+ * DELETE left rows, a seeded table didn't come back, or a table holds more dead pages than a fresh
+ * restore's planner would see.
  */
 async function clean(
   client: ProbeClient,
@@ -293,36 +344,67 @@ async function clean(
   counts: ReuseCounts,
   measure: <T>(phase: string, work: () => Promise<T>) => Promise<T>,
 ): Promise<boolean> {
-  const tables = await measure("reuseTruncate", async () =>
-    (await client.query<{ name: string; written: boolean }>(USER_TABLES_SQL)).rows);
-  const written = tables.filter((table) => table.written && !baseline.seeded.has(table.name)).map((table) => table.name);
+  const deadPages = (names: readonly string[]) => {
+    for (const name of names) {
+      counts["drop.deadPages"] = 1;
+      counts[`deadPages.${name}`] = 1;
+    }
+    return names.length > 0;
+  };
+  const { tables, candidates, written } = await measure("reuseDelete", async () => {
+    const tables = await readUserTables(client);
+    const candidates = unseededWithPages(tables, baseline);
+    return { tables, candidates, written: await readNonEmpty(client, candidates) };
+  });
   counts.writtenTables = written.length;
-  // One transaction with triggers off (session_replication_role, local to it): the schema's own
-  // guards (a TRUNCATE trigger on a seeded table, FK actions) are the case's business, not the clean's.
+  // A DELETE neither grows nor shrinks a table: its pages now are its pages after the clean.
+  if (deadPages(pastFreshPages(tables, baseline))) return false;
+  // One transaction with triggers off (session_replication_role, local to it): no FK check or
+  // action fires, so the DELETEs' order doesn't matter and nothing cascades into a seeded table, and
+  // no change_log or guard trigger writes or refuses. Only a trigger or rule enabled ALWAYS still
+  // fires (the schema has none); rows one kept are caught below.
   await client.exec("BEGIN");
   try {
-    await measure("reuseTruncate", async () => {
+    await measure("reuseDelete", async () => {
       await client.exec("SET LOCAL session_replication_role = replica");
-      if (written.length) await client.exec(`TRUNCATE ${written.join(", ")} RESTART IDENTITY CASCADE`);
+      if (!written.length) return;
+      await client.exec(written.map((table) => `DELETE FROM ${table};`).join("\n"));
+      // Every table the case could have written must be empty now.
+      for (const table of await readNonEmpty(client, candidates)) {
+        counts["drop.rowsLeft"] = 1;
+        counts[`rowsLeft.${table}`] = 1;
+      }
     });
-    // Checked after that TRUNCATE: its CASCADE may have emptied a seeded table that references a written one.
     await measure("reuseSeeded", async () => {
-      let restored = 0;
+      const restored: string[] = [];
       const seededNames = [...baseline.seeded.keys()];
       const checksums = await readChecksums(client, seededNames);
       for (const [index, name] of seededNames.entries()) {
         const seeded = baseline.seeded.get(name)!;
         if (checksums[index] === seeded.checksum) continue;
-        restored += 1;
-        await client.exec(`DELETE FROM ${name}`);
+        restored.push(name);
+        // Only the rows that differ from the template's: each restore leaves that many dead rows
+        // behind, not the whole table's (feature_flags: one row, not its 2 pages).
+        const template = `json_populate_recordset(NULL::${name}, $1::json)`;
+        await client.query(`DELETE FROM ${name} t WHERE t::text NOT IN (SELECT r::text FROM ${template} r)`, [seeded.rows]);
         if (seeded.columns.length) {
           const columns = seeded.columns.join(", ");
           await client.query(
-            `INSERT INTO ${name} (${columns}) OVERRIDING SYSTEM VALUE SELECT ${columns} FROM json_populate_recordset(NULL::${name}, $1::json)`,
+            `INSERT INTO ${name} (${columns}) OVERRIDING SYSTEM VALUE SELECT ${columns} FROM ${template} r WHERE r::text NOT IN (SELECT t::text FROM ${name} t)`,
             [seeded.rows]);
         }
       }
-      counts.seededRestored = restored;
+      counts.seededRestored = restored.length;
+      if (!restored.length) return;
+      // Rows compare as a set: a table without a unique key could keep a duplicate.
+      const after = await readChecksums(client, restored);
+      for (const [index, name] of restored.entries()) {
+        if (after[index] === baseline.seeded.get(name)!.checksum) continue;
+        counts["drop.seededRestore"] = 1;
+        counts[`seededRestore.${name}`] = 1;
+      }
+      // The rows a restore wrote sit behind the ones it deleted.
+      deadPages(pastFreshPages((await readUserTables(client)).filter((table) => restored.includes(table.name)), baseline));
     });
     await measure("reuseSequences", async () => {
       // A table's own sequences go back to the template's values (its rows are the template's again);
@@ -348,13 +430,18 @@ async function clean(
     await client.exec("ROLLBACK").catch(() => {});
     throw error;
   }
-  return !counts["drop.sequence"];
+  return !counts["drop.sequence"] && !counts["drop.rowsLeft"] && !counts["drop.deadPages"] && !counts["drop.seededRestore"];
 }
 
-/** After clearing: nothing but the template's rows, the template's sequences, the template's schema. */
-export async function selfCheck(client: ProbeClient, baseline: ReuseBaseline): Promise<boolean> {
-  const tables = (await client.query<{ name: string; written: boolean }>(USER_TABLES_SQL)).rows;
-  if (tables.some((table) => table.written && !baseline.seeded.has(table.name))) return false;
+/**
+ * After clearing: nothing but the template's rows, the template's sequences, the template's schema
+ * (`catalogMark`: the one the database was handed with), the template's planner sizes. A DELETE
+ * leaves a table's pages, so the tables with pages the template has no rows in must hold none.
+ */
+export async function selfCheck(client: ProbeClient, baseline: ReuseBaseline, catalogMark = baseline.catalogMark): Promise<boolean> {
+  const tables = await readUserTables(client);
+  if (pastFreshPages(tables, baseline).length) return false;
+  if ((await readNonEmpty(client, unseededWithPages(tables, baseline))).length) return false;
   const seededNames = [...baseline.seeded.keys()];
   const checksums = await readChecksums(client, seededNames);
   if (seededNames.some((name, index) => checksums[index] !== baseline.seeded.get(name)!.checksum)) return false;
@@ -362,5 +449,5 @@ export async function selfCheck(client: ProbeClient, baseline: ReuseBaseline): P
   for (const [name, value] of sequences) {
     if (value !== (baseline.sequences.get(name) ?? null)) return false;
   }
-  return sequences.size === baseline.sequences.size;
+  return sequences.size === baseline.sequences.size && await readCatalogMark(client) === catalogMark;
 }

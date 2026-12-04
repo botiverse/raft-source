@@ -727,7 +727,7 @@ test("a stored Guest server invite from before the one-channel model is refused,
       body: JSON.stringify({ token: rawToken }),
     });
     assert.equal(accepted.status, 400, await accepted.clone().text());
-    assert.deepEqual(await accepted.json(), { error: "This invite has been revoked" });
+    assert.deepEqual(await accepted.json(), { code: "invite_accept_invalid", error: "This invite has been revoked", errorCode: "invite_accept_invalid" });
     const memberships = await db.select({ role: serverMembers.role }).from(serverMembers)
       .where(and(eq(serverMembers.serverId, server.id), eq(serverMembers.userId, invitee.id)));
     assert.deepEqual(memberships, [], "no Guest without a channel, and no Member either");

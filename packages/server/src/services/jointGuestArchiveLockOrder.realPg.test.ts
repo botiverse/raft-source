@@ -5,12 +5,12 @@ import { and, eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import pg from "pg";
-import { EXTERNAL_CHANNELS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import { test } from "vitest";
 import { getDb } from "../db/index";
 import * as schema from "../db/schema";
 import { channelAgents, channelExternalInvites, channels, featureFlagRules, featureFlags, jointChannelMembers, jointChannelServers, serverMembers, servers, users } from "../db/schema";
 import { openTestApp as startTestApp } from "../test/integration/app";
+import { createJointRealPgClient, createJointRealPgPool } from "../test/jointRealPgDatabase";
 import { seedBoundGuest } from "../test/guestFixture";
 import { installQueryPauseHook, pauseQuery, uninstallQueryPauseHook } from "../test/pgQueryPause";
 import { withLockedChannelActorCapability } from "../lib/channelActorPermissions";
@@ -82,9 +82,6 @@ async function seedJointWithGuest(label: string) {
   const agent = await createAgent(host.id, `Archiver${randomUUID().slice(0, 4)}`, { runtime: "claude", model: "sonnet" });
   await getDb().update(servers).set({ plan: "pro" }).where(eq(servers.id, host.id));
   await getDb().update(servers).set({ plan: "pro" }).where(eq(servers.id, peer.id));
-  await getDb().insert(featureFlagRules).values({
-    id: randomUUID(), flagKey: EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, stage: "server", priority: 0, decision: "allow", values: [host.id],
-  });
   const made = await createJointChannel({
     hostServerId: host.id, createdByUserId: owner.id, name: `${label}-${randomUUID().slice(0, 6)}`,
     targetServerSlug: peer.slug, invitedPeople: [`@${peerOwner.name}`],
@@ -120,22 +117,19 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
   async () => {
     assert.ok(REAL_PG_URL, `${REAL_PG_URL_ENV} is required`);
     const databaseName = `slock_joint_guest_archive_${process.pid}_${randomBytes(4).toString("hex")}`;
-    const admin = new pg.Client({ connectionString: REAL_PG_URL, application_name: "joint-guest-archive-admin" });
+    const admin = createJointRealPgClient({ connectionString: REAL_PG_URL, application_name: "joint-guest-archive-admin" }, "joint-guest-archive-admin");
     let observer: pg.Pool | undefined;
     let app: Awaited<ReturnType<typeof startTestApp>> | undefined;
     await admin.connect();
     try {
       await admin.query(`CREATE DATABASE "${databaseName}"`);
       const testUrl = databaseUrlFor(REAL_PG_URL, databaseName);
-      const setupPool = new pg.Pool({ connectionString: testUrl, max: 2 });
+      const setupPool = createJointRealPgPool({ connectionString: testUrl, max: 2 }, "joint-guest-archive-setup");
       await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
       await setupPool.end();
       installQueryPauseHook();
       app = await startTestApp(testUrl, 0, { humanActivityMuteFlagDefaultEnabled: true });
-      observer = new pg.Pool({ connectionString: testUrl, application_name: "joint-guest-archive-observer", max: 2 });
-      await getDb().insert(featureFlags)
-        .values({ key: EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, randomizationUnit: "server", salt: "test", defaultEnabled: false })
-        .onConflictDoNothing();
+      observer = createJointRealPgPool({ connectionString: testUrl, application_name: "joint-guest-archive-observer", max: 2 }, "joint-guest-archive-observer");
 
       type F = Awaited<ReturnType<typeof seedJointWithGuest>>;
       type Hold = { reached: () => void; gate: Promise<void> };

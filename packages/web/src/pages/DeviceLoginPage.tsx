@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import type { ChangeEvent, FormEvent } from "react";
 import { useIntl } from "react-intl";
-import { Button, Field, FieldDescription, FieldLabel, Input } from "@botiverse/raft-ui";
+import { Button, Field, FieldLabel, Input } from "@botiverse/raft-ui";
 import { ChoiceList } from "@botiverse/raft-ui/wip";
 import type { ChoiceListItem } from "@botiverse/raft-ui/wip";
 import { useAuthStore } from "../store/authStore";
@@ -13,7 +13,7 @@ import { StepUpBeforeApproval } from "../components/auth/SecondFactorCodeEntry";
 import type { SignInSecondFactorMethod } from "../components/auth/secondFactorSignIn";
 import { stepUpBeforeApproval } from "../components/settings/secondFactorApi";
 import { DeviceLoginRequestDetails } from "../components/auth/DeviceLoginRequestDetails";
-import { deviceLoginApproveLabel, deviceLoginConfirmTitle, grantChoices, normalizeUserCode } from "../components/auth/deviceLoginApproval";
+import { deviceLoginApproveLabel, deviceLoginConfirmTitle, grantChoices, handoverOf, normalizeUserCode } from "../components/auth/deviceLoginApproval";
 import type { GrantChoice } from "../components/auth/deviceLoginApproval";
 import { useDeviceLoginApproval } from "../components/auth/useDeviceLoginApproval";
 import type { DeviceLoginStep } from "../components/auth/useDeviceLoginApproval";
@@ -50,7 +50,8 @@ function choiceListItems(choices: GrantChoice[]): ChoiceListItem[] {
     value: choice.id,
     label: choice.label,
     searchText: `${choice.label} ${choice.detail}`,
-    description: choice.mono ? <span className="font-mono">{choice.detail}</span> : choice.detail,
+    // The server's or agent's slug/id: data about the row (ChoiceList meta), not helper text.
+    meta: choice.mono ? <span className="font-mono">{choice.detail}</span> : choice.detail,
   }));
 }
 
@@ -149,6 +150,12 @@ export default function DeviceLoginPage() {
       description = outcome.requesterName
         ? formatMessage({ id: "pages.deviceLogin.attachApprovedDescription" }, { machine: outcome.requesterName, server: outcome.pickedName })
         : formatMessage({ id: "pages.deviceLogin.attachApprovedDescriptionUnnamed" }, { server: outcome.pickedName });
+    } else if (outcome?.handoverComputerName) {
+      title = formatMessage({ id: "pages.deviceLogin.handoverApprovedTitle" });
+      description = formatMessage(
+        { id: "pages.deviceLogin.handoverApprovedDescription" },
+        { computer: outcome.handoverComputerName, server: outcome.pickedName },
+      );
     } else if (outcome?.kind === "computer_migrate") {
       title = formatMessage({ id: "pages.deviceLogin.migrateApprovedTitle" });
       description = outcome.requesterName
@@ -250,7 +257,9 @@ export default function DeviceLoginPage() {
           {grant && choices.length === 0 ? (
             // Nothing to pick: say why, offer no approve (deny still ends the login).
             <Banner intent="info" withIcon className="mb-4">
-              {formatMessage({ id: attach ? "pages.deviceLogin.noAttachableServers" : "pages.deviceLogin.noKeyableAgents" })}
+              {formatMessage({ id: handoverOf(grant) === null
+                ? "pages.deviceLogin.handoverNotYoursDetail"
+                : attach ? "pages.deviceLogin.noAttachableServers" : "pages.deviceLogin.noKeyableAgents" })}
             </Banner>
           ) : null}
 
@@ -259,11 +268,6 @@ export default function DeviceLoginPage() {
               <FieldLabel id={pickerLabelId}>
                 {formatMessage({ id: attach ? "pages.deviceLogin.serverPickerLabel" : "pages.deviceLogin.agentPickerLabel" })}
               </FieldLabel>
-              {/* Under the label, not the list: with a long list this is what
-                  says why the approve button is still disabled. */}
-              <FieldDescription>
-                {formatMessage({ id: migrate ? "pages.deviceLogin.migrateServerPickerHint" : attach ? "pages.deviceLogin.serverPickerHint" : "pages.deviceLogin.agentPickerHint" })}
-              </FieldDescription>
               {/* An open list at any count (DS › Picking something: choosing is
                   this page's job). No default, even for one choice: the pick
                   is the consent. */}
@@ -343,7 +347,6 @@ export default function DeviceLoginPage() {
         <form onSubmit={describeDeviceLogin} className="stack-y-4 md:pointer-fine:stack-y-3">
           <FormField
             label={formatMessage({ id: "pages.deviceLogin.deviceCodeLabel" })}
-            hint={formatMessage({ id: "pages.deviceLogin.deviceCodeHint" })}
           >
             {/* A device code is machine text: Space Mono, centred, in the
                 standard 44px ink-line field. */}

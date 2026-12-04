@@ -1,14 +1,9 @@
-import { Badge, Button, Card, Checkbox, Separator } from "@botiverse/raft-ui";
-import { DirectMessageIcon } from "@botiverse/ricons";
-import { EyeOff, Hash } from "lucide-react";
+import { Badge, Button, Checkbox, ListRow, ListRowBody, ListRowDescription, ListRowIcon, ListRowTitle, TextLink } from "@botiverse/raft-ui";
+import { Bot } from "lucide-react";
 import { useCallback, useEffect, useId, useRef } from "react";
-import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
-import AppBadge from "../agent/AppBadge";
 import ConfirmDialog from "../ConfirmDialog";
 import Banner from "../ui/Banner";
-import SectionEyebrow from "../ui/SectionEyebrow";
-import { ConnectedAppLogo } from "./ConnectedAppLogo";
 
 /**
  * An App's bot on the current Server, as the App lists carry it
@@ -32,89 +27,39 @@ export function isAppBotHandleConflictError(err: unknown): boolean {
 }
 
 /**
- * f2: the top of an installed App's detail, while its bot hasn't been added or
- * declined. Its Add and the bot section's Add are the same action.
+ * The Bot row of an installed App's "What it does in Raft" (App detail v6):
+ * "Bot · @handle", one line on what the App's own bot account does, and,
+ * for owners and admins, whether it is in this Server with its Add or Remove
+ * on the row (the old "Posts as" section and the pending bot's banner are
+ * this row now). While no one has decided (`pending`), Don't add beside Add
+ * declines it (`revoke`, as the old banner's), so the Marketplace stops
+ * offering it (useMarketplaceBotHint). Members read what the bot is, not
+ * whether it was added (they get no Add, Don't add or Remove either). The
+ * actions are named by the row,
+ * a group labelled with its title. Opened from the App's add link
+ * (`?app_bot=`), the row scrolls into view and takes focus, and a member
+ * reads who can add it, with a way to find them.
  */
-export function ConnectedAppBotPendingBanner({
+export function ConnectedAppBotRow({
   appName,
   bot,
-  serverName,
-  busy,
-  onAdd,
-  onDecline,
-}: {
-  appName: string;
-  bot: AppBotOffer;
-  serverName: string;
-  busy: boolean;
-  onAdd: () => void;
-  onDecline: () => void;
-}) {
-  const { formatMessage } = useIntl();
-  return (
-    <Banner
-      intent="info"
-      withIcon
-      density="sm"
-      live={false}
-      data-testid="connected-app-bot-pending-banner"
-      actions={(
-        <>
-          <Button type="button" variant="ghost" size="md" disabled={busy} onClick={onDecline} data-testid="connected-app-bot-decline">
-            {formatMessage({ id: "settings.connectedApps.appIdentity.decline" })}
-          </Button>
-          <Button type="button" variant="default" size="md" disabled={busy} onClick={onAdd} data-testid="connected-app-bot-banner-add">
-            {formatMessage({ id: "settings.connectedApps.appIdentity.addHandle" }, { handle: bot.handle })}
-          </Button>
-        </>
-      )}
-    >
-      {formatMessage({ id: "settings.connectedApps.appIdentity.pendingBanner" }, { app: appName, handle: bot.handle, server: serverName })}
-    </Banner>
-  );
-}
-
-function BotCapability({ icon, children }: { icon: ReactNode; children: ReactNode }) {
-  return (
-    <li className="flex items-center gap-2">
-      <span className="flex shrink-0 text-foreground-hint" aria-hidden="true">{icon}</span>
-      <span className="min-w-0">{children}</span>
-    </li>
-  );
-}
-
-/**
- * f2/f3: the "Posts as" section (the App's identity) of an installed App's detail, first in the modal,
- * on every Server the App is installed on. Members see it read-only.
- */
-export function ConnectedAppBotSection({
-  appName,
-  logoUrl,
-  logoSeed,
-  bot,
-  serverName,
   canManage,
   busy,
   onAdd,
+  onDecline,
   onRequestRemove,
   onViewProfile,
   addLink,
 }: {
   appName: string;
-  logoUrl: string | null;
-  logoSeed: string;
   bot: AppBotOffer;
-  serverName: string;
   canManage: boolean;
   busy: boolean;
   onAdd: () => void;
+  /** Declines a bot no one decided on yet (`pending`): the Marketplace stops offering it. */
+  onDecline: () => void;
   onRequestRemove: () => void;
   onViewProfile: (agentId: string) => void;
-  /**
-   * Opened from the App's add link (`?app_bot=`): the section scrolls into
-   * view and takes focus, and a member who can't add the bot reads who can,
-   * with a way to find them.
-   */
   addLink?: { onFindAdmin: () => void };
 }) {
   const { formatMessage } = useIntl();
@@ -124,91 +69,107 @@ export function ConnectedAppBotSection({
     if (agentId) onViewProfile(agentId);
   }, [agentId, onViewProfile]);
   const titleId = useId();
-  const sectionRef = useRef<HTMLElement | null>(null);
+  // A display-only ListRow is a div, though its props are typed for a button: the ref takes any element.
+  const rowRef = useRef<HTMLElement | null>(null);
+  const setRow = useCallback((element: HTMLElement | null) => { rowRef.current = element; }, []);
   const fromAddLink = addLink !== undefined;
   useEffect(() => {
     if (!fromAddLink) return;
-    sectionRef.current?.scrollIntoView?.({ block: "center" });
-    sectionRef.current?.focus({ preventScroll: true });
+    rowRef.current?.scrollIntoView?.({ block: "center" });
+    rowRef.current?.focus({ preventScroll: true });
   }, [fromAddLink]);
+  const handle = formatMessage({ id: "common.handle" }, { name: bot.handle });
   return (
-    <section
-      ref={sectionRef}
-      // The focus ring (taken only when the add link opened it) is drawn 8px
-      // outside the section, so it doesn't touch the heading and nothing moves.
-      className="relative stack-y-2 outline-none after:pointer-events-none after:absolute after:-inset-2 after:rounded-container focus-visible:after:shadow-focus"
+    <ListRow
+      ref={setRow}
+      variant="plain"
+      interactive={false}
+      role="group"
       aria-labelledby={titleId}
+      // Focus is taken only when the add link opened it; its ring is the DS focus shadow.
       tabIndex={fromAddLink ? -1 : undefined}
+      className="outline-none focus-visible:shadow-focus"
       data-testid="connected-app-bot-section"
       data-bot-grant={bot.grant}
     >
-      <SectionEyebrow as="div" id={titleId}>{formatMessage({ id: "settings.connectedApps.appIdentity.title" })}</SectionEyebrow>
-      {/* Kept (access): who decides whether the App gets in. "The name this app posts under" stays cut. */}
-      <div className="text-footnote text-foreground-muted" data-testid="connected-app-bot-who-decides">{formatMessage({ id: "settings.connectedApps.appIdentity.description" })}</div>
-      <Card className="block p-3">
-        <div className="flex items-start gap-3">
-          <ConnectedAppLogo name={appName} logoUrl={logoUrl} seed={logoSeed} size="sm" />
-          <div className="min-w-0 flex-1">
-            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-              <span className="min-w-0 break-words text-subhead font-semibold text-foreground">{appName}</span>
-              <AppBadge className="shrink-0" />
-            </div>
-            <div className="mt-0.5 break-all font-mono text-mono-meta text-foreground-muted">{formatMessage({ id: "common.handle" }, { name: bot.handle })}</div>
-          </div>
-          {granted ? (
-            <Badge appearance="soft" variant="success" className="shrink-0">
-              {formatMessage({ id: "settings.connectedApps.appIdentity.joined" })}
+      <ListRowIcon><Bot /></ListRowIcon>
+      <ListRowBody>
+        {/* The state sits beside the title (the title takes only its own width). */}
+        <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <ListRowTitle id={titleId} className="flex-initial">
+            {/* The bot's profile, while it is in the Server: its handle opens it. */}
+            {formatMessage({ id: "apps.detail.inRaft.bot.title" }, {
+              handle: agentId ? (
+                // Named for what it does: the handle alone doesn't say it opens the profile.
+                <TextLink
+                  key="handle"
+                  variant="strong"
+                  onClick={handleViewProfile}
+                  aria-label={formatMessage({ id: "members.page.openProfile" }, { name: handle })}
+                  data-testid="connected-app-bot-profile"
+                >
+                  {handle}
+                </TextLink>
+              ) : handle,
+            })}
+          </ListRowTitle>
+          {canManage ? (
+            <Badge appearance="soft" variant={granted ? "success" : "muted"} className="shrink-0" data-testid="connected-app-bot-state">
+              {formatMessage({ id: granted ? "settings.connectedApps.appIdentity.joined" : "apps.detail.inRaft.bot.notAdded" })}
             </Badge>
           ) : null}
-        </div>
-        {granted ? (
-          // What removing does is said once, in the confirmation, not on the card.
-          agentId || canManage ? (
-            <div className="mt-3 flex flex-wrap items-center gap-2">
-              {agentId ? (
-                <Button type="button" variant="default" size="md" onClick={handleViewProfile}>
-                  {formatMessage({ id: "settings.connectedApps.appIdentity.viewProfile" })}
-                </Button>
-              ) : null}
-              {canManage ? (
-                <Button type="button" variant="ghost" size="md" disabled={busy} onClick={onRequestRemove} data-testid="connected-app-bot-remove">
-                  {formatMessage({ id: "settings.connectedApps.appIdentity.remove" })}
-                </Button>
-              ) : null}
-            </div>
-          ) : null
-        ) : (
-          <>
-            <Separator className="my-3" />
-            <ul className="stack-y-1.5 text-footnote text-foreground-muted">
-              <BotCapability icon={<DirectMessageIcon width={14} height={14} />}>
-                {formatMessage({ id: "settings.connectedApps.appIdentity.capabilityDm" }, { app: appName })}
-              </BotCapability>
-              <BotCapability icon={<Hash size={14} />}>
-                {formatMessage({ id: "settings.connectedApps.appIdentity.capabilityChannels" })}
-              </BotCapability>
-              <BotCapability icon={<EyeOff size={14} />}>
-                {formatMessage({ id: "settings.connectedApps.appIdentity.capabilityPrivacy" })}
-              </BotCapability>
-            </ul>
-            {canManage ? (
-              <Button type="button" variant="default" size="md" className="mt-3" disabled={busy} onClick={onAdd} data-testid="connected-app-bot-add">
-                {formatMessage({ id: "settings.connectedApps.appIdentity.addToServer" }, { handle: bot.handle, server: serverName })}
-              </Button>
-            ) : addLink ? (
-              <div className="mt-3" data-testid="connected-app-bot-admin-only">
-                <div className="text-footnote text-foreground-muted">
-                  {formatMessage({ id: "settings.connectedApps.appIdentity.adminOnlyAdd" }, { handle: bot.handle })}
-                </div>
-                <Button type="button" variant="outline" size="md" className="mt-2" onClick={addLink.onFindAdmin} data-testid="connected-app-bot-find-admin">
-                  {formatMessage({ id: "pages.humanLogin.findServerAdmin" })}
-                </Button>
-              </div>
-            ) : null}
-          </>
-        )}
-      </Card>
-    </section>
+        </span>
+        <ListRowDescription wrap>
+          {formatMessage({ id: "apps.detail.inRaft.bot.description" }, { app: appName, handle: bot.handle })}
+        </ListRowDescription>
+        {!canManage && !granted && addLink ? (
+          <span className="mt-2 flex flex-wrap items-center gap-2" data-testid="connected-app-bot-admin-only">
+            <ListRowDescription wrap>{formatMessage({ id: "settings.connectedApps.appIdentity.adminOnlyAdd" }, { handle: bot.handle })}</ListRowDescription>
+            <Button type="button" variant="outline" size="md" onClick={addLink.onFindAdmin} data-testid="connected-app-bot-find-admin">
+              {formatMessage({ id: "pages.humanLogin.findServerAdmin" })}
+            </Button>
+          </span>
+        ) : null}
+      </ListRowBody>
+      {canManage ? granted ? (
+        // What removing does is said once, in the confirmation.
+        <Button
+          type="button"
+          variant="ghost"
+          size="md"
+          disabled={busy}
+          onClick={onRequestRemove}
+          data-testid="connected-app-bot-remove"
+        >
+          {formatMessage({ id: "settings.connectedApps.appIdentity.remove" })}
+        </Button>
+      ) : (
+        <span className="flex shrink-0 items-center gap-2">
+          {bot.grant === "pending" ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="md"
+              disabled={busy}
+              onClick={onDecline}
+              data-testid="connected-app-bot-decline"
+            >
+              {formatMessage({ id: "settings.connectedApps.appIdentity.decline" })}
+            </Button>
+          ) : null}
+          <Button
+            type="button"
+            variant="default"
+            size="md"
+            disabled={busy}
+            onClick={onAdd}
+            data-testid="connected-app-bot-add"
+          >
+            {formatMessage({ id: "apps.card.add" })}
+          </Button>
+        </span>
+      ) : null}
+    </ListRow>
   );
 }
 

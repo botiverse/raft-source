@@ -33,6 +33,18 @@ export interface AgentDeliveryContext {
   onMentionAck?: () => void;
   /** No process to take it: the server must wake the agent with its config. */
   onRejectedNoProcess?: () => void;
+  /**
+   * #136: the connected server reads delivery holds (SERVER_CAPABILITY_DELIVERY_HOLD_V1):
+   * a host that can acks this delivery only once the runtime took it, never
+   * keeps it through a delivery hold, and reports it pending while it waits
+   * for a busy runtime. Both hosts honor it (the legacy host tracks a plain
+   * delivery as it tracks a mention: acked once the runtime was told it).
+   */
+  ackOnTake?: boolean;
+  /** #136: held for a busy runtime (`agent:delivery:pending`); sent again every AGENT_DELIVERY_PENDING_RENEW_MS. */
+  onPending?: () => void;
+  /** #136: handed back to the server while the agent's deliveries are held (`agent:delivery:rejected`, reason `held`). */
+  onRejectedHeld?: () => void;
 }
 
 export interface AgentTurnInterruptReport {
@@ -61,6 +73,8 @@ export interface AgentIdleNoticeFacts {
   resumed: boolean;
   /** Background tasks the runtime reports running (Claude Code); 0 where the runtime reports none. */
   backgroundTasks: number;
+  /** Worker v1: the agent's running Workers and what each holds (the idle task reminder leaves their tasks out). */
+  runningWorkers?: ReadonlyArray<{ name: string; object: string; since: string }>;
   /** The agent cannot take a turn now (provider-limit backoff). */
   blocked: boolean;
   /** Messages or notices wait to be handed to the session (absent: the host cannot tell). */
@@ -153,6 +167,15 @@ export interface AgentLifecycleHost {
    */
   getHeldRunnerCredentialIds(): string[];
   /**
+   * #proj-o11y:#47: the server refused this agent's Raft credential for good
+   * and the daemon now answers its requests locally: show `text` as the
+   * agent's idle status, so its owner sees why it cannot act. Shown only
+   * while the agent is idle on launch `launchId` (a busy agent's frames would
+   * replace it at once); returns whether it was shown, and the caller tries
+   * again with the agent's next refused request.
+   */
+  showAgentCredentialRefusedNotice?(agentId: string, launchId: string | null, text: string): boolean;
+  /**
    * A start of the agent now would be carried by a process or start this
    * host already holds (a rebind), never spawn one: the core mints no runner
    * credential for it (#wg-rbac:#27).
@@ -170,6 +193,14 @@ export interface AgentLifecycleHost {
    * `runtime_spawn_failed`). Optional for test stand-ins.
    */
   setServerStickyFailureReasonsCapable?(capable: boolean): void;
+  /**
+   * #136: the connected server reads delivery holds
+   * (SERVER_CAPABILITY_DELIVERY_HOLD_V1). Becoming capable states every
+   * current hold again. Optional for test stand-ins.
+   */
+  setServerDeliveryHoldCapable?(capable: boolean): void;
+  /** #136: after every `ready`, every current delivery hold is stated again (the server clears a new daemon instance's). */
+  restateDeliveryHolds?(): void;
   /**
    * The Server's current server features (`server:features`): every agent
    * the host holds should run with them; a running session that started on
@@ -200,6 +231,12 @@ export interface AgentLifecycleHost {
   endDrain?(agentId?: string): void;
   /** Reconciler step 13: the drain's progress now (live processes, the ones not quiet); null when no drain holds. `agentId`: that agent's drain. */
   drainProgress?(agentId?: string): AgentDrainProgress | null;
+  /**
+   * #140: whether every live process is quiet now, judged as a drain would
+   * (computeDrainProgress) but read-only: holds nothing and works with no
+   * drain. An upgrade prefetch waits for it. Optional for test stand-ins.
+   */
+  quietNow?(): AgentDrainProgress;
   /** #wg-runtime-form:#22: status now, or one question to a read-only fork of the agent's Claude session (agentSideAsk.ts). */
   sideAsk(request: AgentSideAskRequest): Promise<{ outcome: AgentSideAskOutcome; text?: string }>;
   /** Kill the agent's side-question fork, if any. */
@@ -210,6 +247,4 @@ export interface AgentLifecycleHost {
 export interface LegacyAgentHost extends AgentLifecycleHost {
   /** "active": a process, a start in progress or queued; "idle": only a cached restart config. */
   agentHostState(agentId: string): "none" | "idle" | "active";
-  /** Reconciler step 11c: any start of the agent ends the handback its refusals report as a start. */
-  forgetSpecHandback(agentId: string): void;
 }

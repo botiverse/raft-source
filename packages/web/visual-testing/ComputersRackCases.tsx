@@ -44,6 +44,11 @@ export const COMPUTERS_RACK_CASE_IDS = [
   "screens.computers.rack.needs-attention.dark",
   "screens.computers.rack.needs-attention.single",
   "screens.computers.rack.needs-attention.member",
+  "screens.computers.rack.detail",
+  "screens.computers.rack.detail.dark",
+  "screens.computers.rack.detail.owner",
+  "screens.computers.rack.description.cards",
+  "screens.computers.rack.description.list",
 ] as const;
 export type ComputersRackCaseId = (typeof COMPUTERS_RACK_CASE_IDS)[number];
 
@@ -55,9 +60,9 @@ export function isComputersRackCase(caseId: string): caseId is ComputersRackCase
 
 const GB = 1024 ** 3;
 const HOUR = 3_600_000;
-// Above the app's version floor (COMPUTER_VERSION_FLOOR, 1.0.47), so only do-runner-1 asks for anything: Upgrade.
-const LATEST = "1.0.53";
-const OLDER = "1.0.49";
+// At or above the app's version floor (COMPUTER_VERSION_FLOOR, 1.0.53), so only do-runner-1 asks for anything: Upgrade.
+const LATEST = "1.0.54";
+const OLDER = "1.0.53";
 
 const me: CreatorSummary = { type: "human", id: fixtureData.humans.owner.id, name: fixtureData.humans.owner.name, displayName: fixtureData.humans.owner.displayName, avatarUrl: null };
 const stdrc: CreatorSummary = { type: "human", id: "visual-human-stdrc", name: "stdrc", displayName: "stdrc", avatarUrl: null };
@@ -69,6 +74,8 @@ type WindowUse = number | "up";
 interface FleetEntry {
   id: string;
   name: string;
+  /** What its owner wrote about it (the Computer page's Description). */
+  description?: string;
   provider: string | null;
   os: "linux" | "darwin";
   osRelease: string | null;
@@ -172,6 +179,14 @@ const ATTENTION_FLEET: FleetEntry[] = [
   },
 ];
 
+// #proj-workspace:#461: a Computer's description on the rack, one provider
+// group: a short one, none, and one too long for the line (cut, whole on hover).
+const DESCRIPTION_FLEET: FleetEntry[] = [
+  { id: "ax42-cedar", name: "hetzner-ax42-cedar", description: "共享构建机，别放长任务", provider: "hetzner", os: "linux", osRelease: "Ubuntu 24.04", deviceClass: "server", online: true, runtimes: ["claude", "codex"], owner: stdrc, agents: 4, disk: 0.46, memory: 0.58, usage: { claude: [0.42, 0.36], codex: [0.2, 0.14] } },
+  { id: "ax42-maple", name: "hetzner-ax42-maple", provider: "hetzner", os: "linux", osRelease: "Ubuntu 24.04", deviceClass: "server", online: true, runtimes: ["claude", "codex"], owner: me, agents: 2, disk: 0.31, memory: 0.4, usage: { claude: [0.18, 0.27], codex: [0.09, 0.05] } },
+  { id: "xxwork", name: "xxwork", description: "xxchan 的个人开发机：跑 slock e2e 和 staging 回放，内存紧张，放新 agent 前先问 xxchan，周五晚上重装系统", provider: "hetzner", os: "linux", osRelease: "Ubuntu 24.04", deviceClass: "server", online: true, runtimes: ["claude"], owner: ricky, agents: 3, disk: 0.62, memory: 0.77, usage: { claude: [0.71, 0.52] } },
+];
+
 // One Computer needing attention (elm-studio), so the line names it, its agents and the way to act.
 const SINGLE_ATTENTION_FLEET: FleetEntry[] = [
   ATTENTION_FLEET[0]!,
@@ -227,7 +242,7 @@ function machineOf(entry: FleetEntry, now: number, viewer: Viewer | null): Machi
   return {
     id: entry.id,
     name: entry.name,
-    description: null,
+    description: entry.description ?? null,
     status: entry.online ? "online" : "offline",
     statusVersion: 1,
     apiKeyPrefix: "slk_vis",
@@ -312,6 +327,8 @@ interface CaseState {
   view: ComputersRackView;
   sort: ComputersRackSort | null;
   filters: Partial<ComputersRackFilters>;
+  /** A fleet of its own (else FLEET), with no #68 summary. */
+  fleet?: FleetEntry[];
   /** #68 cases: their own fleet, with the server's summary as this viewer reads it. */
   attention?: { fleet: FleetEntry[]; viewer: Viewer };
 }
@@ -330,12 +347,20 @@ const CASE_STATES: Record<ComputersRackCaseId, CaseState> = {
   "screens.computers.rack.needs-attention.dark": { view: "list", sort: null, filters: {}, attention: { fleet: ATTENTION_FLEET, viewer: "admin" } },
   "screens.computers.rack.needs-attention.single": { view: "list", sort: null, filters: {}, attention: { fleet: SINGLE_ATTENTION_FLEET, viewer: "admin" } },
   "screens.computers.rack.needs-attention.member": { view: "list", sort: null, filters: {}, attention: { fleet: SINGLE_ATTENTION_FLEET, viewer: "member" } },
+  // A Computer's details in the side panel (the case's click opens oak-linux): its Info facts
+  // (OS, Version, Detected runtimes, Created, Attached by, Owner). `.owner`: then its owner's profile.
+  "screens.computers.rack.detail": { view: "list", sort: null, filters: {}, attention: { fleet: ATTENTION_FLEET, viewer: "admin" } },
+  "screens.computers.rack.detail.dark": { view: "list", sort: null, filters: {}, attention: { fleet: ATTENTION_FLEET, viewer: "admin" } },
+  "screens.computers.rack.detail.owner": { view: "list", sort: null, filters: {}, attention: { fleet: ATTENTION_FLEET, viewer: "admin" } },
+  // #461: the description line on each layout (the phone is the list case at phone width).
+  "screens.computers.rack.description.cards": { view: "cards", sort: null, filters: { groupBy: "provider" }, fleet: DESCRIPTION_FLEET },
+  "screens.computers.rack.description.list": { view: "list", sort: null, filters: { groupBy: "provider" }, fleet: DESCRIPTION_FLEET },
 };
 
 function primeComputersRack(caseId: ComputersRackCaseId, primeShell: () => void) {
   primeShell();
   const state = CASE_STATES[caseId];
-  const fleet = state.attention?.fleet ?? FLEET;
+  const fleet = state.attention?.fleet ?? state.fleet ?? FLEET;
   const now = Date.now();
   const serverId = fixtureData.server.id;
   const machines = fleet.map((entry) => machineOf(entry, now, state.attention?.viewer ?? null));

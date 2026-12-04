@@ -9,8 +9,8 @@
 //    action on it;
 //  - someone acted: someone else changed its status, assignee or card, or
 //    wrote in its conversation, after the agent's last action;
-//  - untouched: the agent has not acted on it for 30m (todo, in_review) / 2h
-//    (in_progress), then 8h, then every day; paused while the agent has
+//  - untouched: the agent has not acted on it for 30m (todo, in_review) / 1h
+//    (in_progress), then 4h, then every day (tygg, #wg-task-v2:#34); paused while the agent has
 //    background tasks running; a task the in_review retirement moved (a system status event) is not
 //    reminded as untouched until its next real status change;
 //  - new session: the first ask of a new session lists every open task once.
@@ -25,8 +25,8 @@
 // A task in todo / in_progress with no assignee is chased with its
 // creator, when that is an agent (tygg, #wg-task-v2:4804a9c2). Only "untouched"
 // applies: first at 8h (todo: agents leave split work on the board to be
-// claimed) or 2h (in_progress) of no action by the creator, from its last action
-// or the task's release (whichever is later), then the same 8h and daily. It
+// claimed) or 1h (in_progress) of no action by the creator, from its last action
+// or the task's release (whichever is later), then the same 4h and daily. It
 // counts as open only once due, so a fresh one sends nothing. A new session does
 // not list it: it comes only when it crosses a threshold it has not been reminded
 // of, and the record of that is per agent and task, whatever the session. Others'
@@ -45,13 +45,6 @@
 // Everything is read from existing facts: task_events, the task rows, and the
 // messages of the task's conversation (its own, or a pre-v2 task's host
 // message thread) and of its source message's thread.
-//
-// Without task v2 (`task_v2_conversations_v0` off) only the new-session listing
-// runs (#wg-task-v2:#26): the first ask of a new session or model context
-// (compaction) lists the agent's todo / in_progress tasks, the few most
-// recently updated by name and the rest counted, as a resumed start does
-// (agentResumeOpenTasks). Nothing is recorded and no other reason applies;
-// the Computer asks with `freshSession` until one is delivered.
 
 import { and, eq, gt, inArray, isNull, lt, sql } from "drizzle-orm";
 import {
@@ -74,11 +67,9 @@ import { getDb, type DatabaseExecutor } from "../db/index";
 import { agents, agentTaskNudges, agentTaskNudgeSends, channels, servers, users } from "../db/schema";
 import { addTraceEvent } from "../tracing/semanticTrace";
 import { resolveAgentTaskSurfaces, type AgentTaskSurface } from "./agentAssignedTaskSurfaces";
-import { AGENT_RESUME_OPEN_TASK_STATUSES, AGENT_RESUME_OPEN_TASKS_LISTED } from "./agentResumeOpenTasks";
 import * as agentService from "./agentService";
 import * as channelService from "./channelService";
 import { getTaskReadOnlyReason } from "./taskChannelSurface";
-import { isTaskV2ConversationsEnabled } from "./taskConversationsGate";
 import { TASK_V2_RETIRED_IN_REVIEW_REASON } from "./taskV2Mode";
 import * as taskService from "./taskService";
 
@@ -94,9 +85,7 @@ export type IdleTaskReminderOpenStatus = (typeof IDLE_TASK_REMINDER_OPEN_STATUSE
  * Parked tasks are listed compactly on a reminder that is sent anyway, never
  * a reason to send one: they are not in IDLE_TASK_REMINDER_OPEN_STATUSES, so
  * they are never decided, never "untouched" and never count as open. The
- * reminder's full rules run only where task v2 is on (isIdleTaskReminderEnabled),
- * which is where the status exists, so they always say how to park a task; the
- * new-session listing without task v2 leaves the backlog out.
+ * reminder's rules always say how to park a task.
  */
 const BACKLOG_STATUS = "backlog" as const satisfies TaskStatus;
 export const IDLE_TASK_REMINDER_BACKLOG_ACTIVE = true;
@@ -110,14 +99,14 @@ const IDLE_TASK_REMINDER_MAX_BACKLOG = 20;
 /** At most this many tasks with no assignee in one notice; the notice counts the rest. */
 export const IDLE_TASK_REMINDER_MAX_UNASSIGNED_PER_NOTICE = 10;
 
-/** The first "untouched" threshold per status; then 8h, then every day. */
+/** The first "untouched" threshold per status; then 4h, then every day. */
 export const IDLE_TASK_REMINDER_FIRST_STALE_MS: Readonly<Record<IdleTaskReminderOpenStatus, number>> = {
   todo: 30 * MINUTE_MS,
   // Someone is waiting on the agent's review or acceptance.
   in_review: 30 * MINUTE_MS,
-  in_progress: 2 * HOUR_MS,
+  in_progress: 1 * HOUR_MS,
 };
-const SECOND_STALE_MS = 8 * HOUR_MS;
+const SECOND_STALE_MS = 4 * HOUR_MS;
 
 /**
  * The first "untouched" threshold of a todo with no assignee, for its creator:
@@ -144,10 +133,10 @@ function firstStaleMs(status: IdleTaskReminderOpenStatus, unassigned: boolean): 
 
 /**
  * How many "untouched" thresholds `elapsedMs` has crossed: 0 before the
- * first (30m / 2h; for a task with no assignee 8h todo / 2h in_progress), 1
- * until 8h, 2 until a day, then one more each day. The later thresholds count
+ * first (30m / 1h; for a task with no assignee 8h todo / 1h in_progress), 1
+ * until 4h, 2 until a day, then one more each day. The later thresholds count
  * from the same start whatever the first was, so a first threshold at or past
- * 8h skips step 1 and one reminder covers both: a todo with no assignee is
+ * 4h skips step 1 and one reminder covers both: a todo with no assignee is
  * reminded at 8h, a day, two days.
  */
 export function idleTaskStaleStep(status: IdleTaskReminderOpenStatus, elapsedMs: number, unassigned = false): number {
@@ -347,6 +336,30 @@ export async function ensureTaskV2OnSince(serverId: string, now: Date): Promise<
 }
 
 /**
+ * Only the surfaces where the agent can still change a task: a reminder has to
+ * have an exit, so not an archived channel, one it has left, or a read-only
+ * historical joint task. Assigned tasks too: archive keeps read access
+ * (listAgentFacingTaskChannelRefs), but its writes are refused, so a task
+ * there could never be moved and would be listed every day. Unarchiving
+ * brings it back. A stopped agent is chased for nothing (a deleted one has no
+ * surfaces).
+ */
+async function writableTaskSurfaces(
+  agentId: string,
+  surfaces: Map<string, AgentTaskSurface>,
+): Promise<Map<string, AgentTaskSurface>> {
+  if (surfaces.size === 0) return surfaces;
+  const writable = await channelService.listAgentTaskWritableChannelIds(agentId, [...new Set([...surfaces.values()].map((surface) => surface.localChannel.id))]);
+  return new Map([...surfaces].filter(([, surface]) => writable.has(surface.localChannel.id)));
+}
+
+/** Not a read-only historical joint task (by when it was made), on a surface writableTaskSurfaces kept. */
+function changeableHere(surfaces: Map<string, AgentTaskSurface>, row: { channelId: string; createdAt?: Date | string }): boolean {
+  const surface = surfaces.get(row.channelId);
+  return !!surface && !getTaskReadOnlyReason(surface.localChannel, row.createdAt);
+}
+
+/**
  * The agent's assigned tasks with activity since task v2 was turned on for
  * this server (`activeSince`), as for the ones with no assignee: the reminder
  * shares the task v2 flag, and turning it on must not chase every open task
@@ -362,15 +375,13 @@ async function listAssignedTasks(
   status?: TaskStatus,
 ): Promise<ReminderTask[]> {
   if (surfaces.size === 0) return [];
-  return toReminderTasks(await taskService.listTasksAssignedToAgent([...surfaces.keys()], agentId, status, { activeSince }), surfaces, false);
+  const rows = await taskService.listTasksAssignedToAgent([...surfaces.keys()], agentId, status, { activeSince });
+  return toReminderTasks(rows.filter((row) => changeableHere(surfaces, row)), surfaces, false);
 }
 
 /**
  * The tasks with no assignee this agent created that may be due, at most
- * `limit`, only where it can still change them: its reminder has to have an
- * exit, so not on an archived channel, one it has left, or a read-only
- * historical joint task. A stopped agent is chased for nothing (a deleted one
- * has no surfaces).
+ * `limit`, from `surfaces` (already only the writable ones: writableTaskSurfaces).
  */
 async function listUnassignedTasks(
   surfaces: Map<string, AgentTaskSurface>,
@@ -380,9 +391,7 @@ async function listUnassignedTasks(
   limit: number,
 ): Promise<ReminderTask[]> {
   if (surfaces.size === 0 || limit <= 0) return [];
-  const writable = await channelService.listAgentTaskWritableChannelIds(agentId, [...new Set([...surfaces.values()].map((surface) => surface.localChannel.id))]);
-  const writableSurfaces = new Map([...surfaces].filter(([, surface]) => writable.has(surface.localChannel.id)));
-  const rows = await taskService.listUnassignedTasksCreatedByAgent([...writableSurfaces.keys()], agentId, {
+  const rows = await taskService.listUnassignedTasksCreatedByAgent([...surfaces.keys()], agentId, {
     createdByStatus: {
       todo: new Date(now.getTime() - IDLE_TASK_REMINDER_UNASSIGNED_FIRST_STALE_MS.todo),
       in_progress: new Date(now.getTime() - IDLE_TASK_REMINDER_UNASSIGNED_FIRST_STALE_MS.in_progress),
@@ -393,14 +402,7 @@ async function listUnassignedTasks(
   if (rows.length === 0) return [];
   const agent = await agentService.getAgent(agentId);
   if (!agent || agent.status === "stopped") return [];
-  return toReminderTasks(
-    rows.filter((row) => {
-      const surface = writableSurfaces.get(row.channelId);
-      return surface && !getTaskReadOnlyReason(surface.localChannel, row.createdAt);
-    }),
-    writableSurfaces,
-    true,
-  );
+  return toReminderTasks(rows.filter((row) => changeableHere(surfaces, row)), surfaces, true);
 }
 
 function isOpenStatus(status: string): status is IdleTaskReminderOpenStatus {
@@ -664,15 +666,6 @@ async function loadActorHandles(keys: readonly ActorKey[], executor: DatabaseExe
 }
 
 /**
- * On wherever task v2 is: the reminder shares the `task_v2_conversations_v0`
- * flag of the agent's server (stdrc, #wg-task-v2:7415abae). Any evaluation
- * failure reads as off.
- */
-export async function isIdleTaskReminderEnabled(serverId: string): Promise<boolean> {
-  return isTaskV2ConversationsEnabled(serverId);
-}
-
-/**
  * What one notice lists: every assigned task, and of the tasks with no assignee
  * the longest untouched up to the limit. The rest are not recorded, so their
  * threshold is still ahead of their record and a later idle lists them.
@@ -694,57 +687,6 @@ function skipped(reason: IdleTaskReminderSkipReason): IdleTaskReminderResult {
 }
 
 /**
- * The new-session listing on a server without task v2: the agent's todo /
- * in_progress tasks read through its task surfaces, the few most recently
- * updated named and the rest counted (`moreAssigned`), as `new session`. No
- * record, cap or backlog (that status needs task v2); the rules point at the
- * task's thread. `no_open_tasks` when it holds none (or none it can see a
- * ref for), which settles the session on the Computer as `disabled` did.
- */
-async function computeNewSessionListingWithoutTaskV2(
-  serverId: string,
-  agentId: string,
-  backgroundTasks: number,
-  rulesShown: boolean,
-): Promise<{ result: IdleTaskReminderResult; openTasks: number; taskIds: string[] }> {
-  const none = { result: skipped("no_open_tasks"), openTasks: 0, taskIds: [] };
-  const surfaces = await resolveAgentTaskSurfaces(serverId, agentId);
-  if (surfaces.size === 0) return none;
-  const { rows, total } = await taskService.listRecentTasksAssignedToAgent(
-    [...surfaces.keys()],
-    agentId,
-    AGENT_RESUME_OPEN_TASKS_LISTED,
-    { statuses: AGENT_RESUME_OPEN_TASK_STATUSES },
-  );
-  const why = formatIdleTaskReminderWhy({ reason: "new_session" });
-  const listed: Array<{ id: string; item: AgentApiTaskIdleNudgeItem }> = [];
-  for (const row of rows) {
-    const surface = surfaces.get(row.channelId);
-    const ref = surface ? formatAgentTaskRef(surface.channelRef, row.taskNumber) : null;
-    if (!surface || !ref) continue;
-    listed.push({
-      id: row.id,
-      item: { ref, taskNumber: row.taskNumber, channel: surface.channelRef, title: row.title, status: row.status, reason: "new_session", why },
-    });
-  }
-  if (listed.length === 0) return { ...none, openTasks: total };
-  const items = listed.map(({ item }) => item);
-  const noticeInput = {
-    items,
-    moreAssigned: Math.max(0, total - items.length),
-    backgroundTasks,
-    backlogActive: false,
-    taskConversations: false,
-    rules: !rulesShown,
-  };
-  return {
-    result: { send: true, items, backlog: [], text: formatIdleTaskReminderNotice(noticeInput), rules: idleTaskReminderNoticeHasRules(noticeInput) },
-    openTasks: total,
-    taskIds: listed.map(({ id }) => id),
-  };
-}
-
-/**
  * Decide, record and word the idle task reminder for one agent (its
  * credential's server). See the module comment for the rules.
  */
@@ -755,11 +697,22 @@ export async function computeIdleTaskReminder(input: {
   backgroundTasks?: number;
   /** The Computer says this model context already got the notice's rule blocks. */
   rulesShown?: boolean;
+  /** Worker v1: the agent's running Workers and what each holds (a task conversation, or a thread). */
+  runningWorkers?: ReadonlyArray<{ name: string; object: string }>;
   now?: Date;
 }): Promise<IdleTaskReminderResult> {
   const freshSession = input.freshSession === true;
   const backgroundTasks = Math.max(0, Math.floor(input.backgroundTasks ?? 0));
-  const staleSuspended = backgroundTasks > 0;
+  const runningWorkers = input.runningWorkers ?? [];
+  // A Worker works on what its parent owns: "untouched" pauses as for background tasks.
+  const staleSuspended = backgroundTasks > 0 || runningWorkers.length > 0;
+  // A task a Worker holds (its conversation, or the thread it was asked in) is the Worker's to move: never listed.
+  const heldObjects = new Set(runningWorkers.map((worker) => worker.object.toLowerCase()));
+  const heldByWorker = (task: ReminderTask): boolean => heldObjects.has(task.ref.toLowerCase())
+    || (task.sourceMessageId !== null && heldObjects.has(`${task.channelRef}:${task.sourceMessageId.slice(0, 8)}`.toLowerCase()));
+  let heldSkipped = 0;
+  // Task surfaces left out because the agent can't change tasks there (archived, left, read-only joint).
+  let unwritableSurfaces = 0;
   const trace = (result: IdleTaskReminderResult, extra: { openTasks: number; taskIds?: readonly string[]; noAssigneeItems?: number; noAssigneeDeferred?: number }) => {
     const reasons: Record<string, number> = {};
     for (const item of result.items) reasons[item.reason] = (reasons[item.reason] ?? 0) + 1;
@@ -768,6 +721,8 @@ export async function computeIdleTaskReminder(input: {
       agent_id: input.agentId,
       fresh_session: freshSession,
       background_tasks: backgroundTasks,
+      running_workers: runningWorkers.length,
+      held_by_worker: heldSkipped,
       rules_shown: input.rulesShown === true,
       stale_suspended: staleSuspended,
       send: result.send,
@@ -782,21 +737,20 @@ export async function computeIdleTaskReminder(input: {
       items_no_assignee: extra.noAssigneeItems ?? 0,
       items_no_assignee_deferred: extra.noAssigneeDeferred ?? 0,
       backlog: result.backlog.length,
+      unwritable_surfaces: unwritableSurfaces,
       // The listed tasks, to read what the agent did with them afterwards.
       task_ids: (extra.taskIds ?? []).join(","),
     });
     return result;
   };
 
-  if (!(await isIdleTaskReminderEnabled(input.serverId))) {
-    if (!freshSession) return trace(skipped("disabled"), { openTasks: 0 });
-    const listing = await computeNewSessionListingWithoutTaskV2(input.serverId, input.agentId, backgroundTasks, input.rulesShown === true);
-    return trace(listing.result, { openTasks: listing.openTasks, taskIds: listing.taskIds });
-  }
-
   const now = input.now ?? currentDate();
   const activeSince = await ensureTaskV2OnSince(input.serverId, now);
-  const surfaces = await resolveAgentTaskSurfaces(input.serverId, input.agentId);
+  const allSurfaces = await resolveAgentTaskSurfaces(input.serverId, input.agentId);
+  const surfaces = await writableTaskSurfaces(input.agentId, allSurfaces);
+  // Counted by channel: a joint surface has two keys (local and storage id).
+  const channelCount = (m: Map<string, AgentTaskSurface>) => new Set([...m.values()].map((surface) => surface.localChannel.id)).size;
+  unwritableSurfaces = channelCount(allSurfaces) - channelCount(surfaces);
   const assigned = (await listAssignedTasks(surfaces, input.agentId, activeSince))
     .filter((task) => isOpenStatus(task.status))
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
@@ -832,6 +786,10 @@ export async function computeIdleTaskReminder(input: {
       .map((row) => [row.taskId, row]));
     const decisions: Array<{ task: ReminderTask; decision: IdleTaskReminderDecision }> = [];
     for (const task of open) {
+      if (heldByWorker(task)) {
+        heldSkipped += 1;
+        continue;
+      }
       const taskFacts = facts.get(task.id);
       if (!taskFacts) continue;
       const decision = decideIdleTaskReminder(taskFacts, records.get(task.id) ?? null, { now, freshSession, staleSuspended });
@@ -895,6 +853,7 @@ export async function computeIdleTaskReminder(input: {
       : undefined,
     backlog,
     backgroundTasks,
+    runningWorkers,
     backlogActive: IDLE_TASK_REMINDER_BACKLOG_ACTIVE,
     rules: input.rulesShown !== true,
   };

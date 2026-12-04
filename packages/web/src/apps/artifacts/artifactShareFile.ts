@@ -4,12 +4,13 @@ import type { ArtifactViewerData } from "@botiverse/raft-shared";
 import { canShareFiles, isShareAbort } from "./webShareFiles";
 import type { FileShareNavigator } from "./webShareFiles";
 
-// ⋯'s Share (#proj-workspace:#346): the version's file itself handed to the
-// system share sheet (navigator.share), so it goes to another app as an
-// attachment does. The file is the one Download names: a version of one file
-// shares that file, of several its entry file, by artifactDownloadFileName.
+// Phone Share sheet's "Send file to other apps" (#proj-workspace:#435): the
+// version's file itself handed to the system share sheet (`navigator.share({ files })`),
+// so a single-file PDF, image, CSV, text or Markdown Artifact goes directly to
+// another app. HTML pages and multi-file Artifacts stay link-only because one
+// file of a page arrives broken without its sibling assets.
 
-/** Larger files are not read ahead for Share, so ⋯ offers none for them. */
+/** Larger files are not read ahead when the Share sheet opens, so file sharing is omitted for them. */
 export const ARTIFACT_SHARE_MAX_BYTES = 50 * 1024 * 1024;
 
 /** The file Share hands over: its path in the version, the name it goes by and its type. */
@@ -20,18 +21,22 @@ export interface ArtifactShareTarget {
 }
 
 /**
- * What Share would hand over for the version shown: its one file, or with
- * several its entry file (the first where none is marked), named as Download
- * names it, typed by its extension (the type Raft serves it with, without
- * parameters). Null with no file, or one above ARTIFACT_SHARE_MAX_BYTES.
+ * What "Send file to other apps" would hand over for the version shown:
+ * only a single-file Artifact that is not an HTML page (PDF, image, CSV, text,
+ * Markdown, etc.), named as Download names it, typed by its extension (the type
+ * Raft serves it with, without parameters). Null for HTML pages, multi-file
+ * Artifacts, empty file lists, or files above ARTIFACT_SHARE_MAX_BYTES.
  */
 export function artifactShareTarget(data: Pick<ArtifactViewerData, "card" | "files">): ArtifactShareTarget | null {
-  const file = data.files.find((candidate) => candidate.entry) ?? data.files[0];
+  if (data.files.length !== 1) return null;
+  const file = data.files[0];
   if (!file || file.sizeBytes > ARTIFACT_SHARE_MAX_BYTES) return null;
+  const fileType = artifactFileType(file.path);
+  if (data.card.kind === "html" || file.kind === "html" || fileType.kind === "html") return null;
   return {
     path: file.path,
     name: artifactDownloadFileName({ title: data.card.title, fileCount: data.files.length, path: file.path }),
-    type: artifactFileType(file.path).contentType.split(";")[0]!.trim(),
+    type: fileType.contentType.split(";")[0]!.trim(),
   };
 }
 

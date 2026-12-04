@@ -17,6 +17,12 @@ import {
 import { AgentActivityStateFanout, SENT_STATE_TRUST_MS } from "./agentActivityStateFanout";
 import { AgentOrchestrator } from "./agentOrchestrator";
 import { parseAgentActivitySubscriptionIds, subscribeSocketToAgentActivity } from "../socket/index";
+import {
+  StartIntentTimeoutError,
+  StartIntentTransportError,
+  startIntentReply,
+  type StartIntentRequest,
+} from "../replicaRouter";
 
 function fakeClock(start = 1_000_000) {
   let now = start;
@@ -72,6 +78,39 @@ test("the coarse state goes out on a change, at most once per agent per 5 s, as 
 
   fanout.observe("s1", "b", "error", 8, 8);
   assert.deepEqual(sent.at(-1), { agentId: "b", state: "error", activity: "error", timestamp: 8, serverSeq: 8 }, "agents are throttled apart");
+});
+
+test("a delivery hold starting or ending on the same coarse state is a change the coarse state carries", () => {
+  const clock = fakeClock();
+  const sent: AgentActivityStatePayload[] = [];
+  const fanout = new AgentActivityStateFanout((_serverId, payload) => sent.push(payload), clock);
+  const hold = { reason: "provider_limit" as const, detail: "quota_exhausted" as const, untilMs: 9_000_000, since: 1 };
+
+  fanout.observe("s1", "a", "working", 1, 1);
+  clock.advance(5_000);
+  fanout.observe("s1", "a", "working", 2, 2, null, { deliveryHold: hold });
+  assert.deepEqual(sent.at(-1)?.deliveryHold, hold, "held while busy: sent with the hold");
+  clock.advance(5_000);
+  fanout.observe("s1", "a", "working", 3, 3, null, { deliveryHold: { ...hold } });
+  assert.equal(sent.length, 2, "the same hold again: nothing");
+  fanout.observe("s1", "a", "working", 4, 4);
+  assert.equal(sent.length, 3, "released: sent");
+  assert.equal(sent.at(-1)?.deliveryHold, undefined);
+});
+
+test("a live serviceTier change on the same coarse state is forwarded on the coarse payload", () => {
+  const clock = fakeClock();
+  const sent: AgentActivityStatePayload[] = [];
+  const fanout = new AgentActivityStateFanout((_serverId, payload) => sent.push(payload), clock);
+
+  fanout.observe("s1", "a", "working", 1, 1, null, { serviceTier: "priority" });
+  assert.equal(sent.at(-1)?.serviceTier, "priority");
+  clock.advance(5_000);
+  fanout.observe("s1", "a", "working", 2, 2, null, { serviceTier: "priority" });
+  assert.equal(sent.length, 1, "same tier: deduped");
+  fanout.observe("s1", "a", "working", 3, 3, null, { serviceTier: "default" });
+  assert.equal(sent.length, 2, "downgraded tier: sent");
+  assert.equal(sent.at(-1)?.serviceTier, "default");
 });
 
 test("a deleted agent's held coarse state is dropped, not sent", () => {
@@ -238,10 +277,10 @@ function sharedReplicaState(computerOwners: Record<string, string>, available = 
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 class ReplicaOrchestrator extends EmitOnlyOrchestrator {
-  readonly persistedRows: Array<{ activity: string; detail: string; entries: unknown[] }> = [];
+  readonly persistedRows: Array<{ activity: string; detail: string; entries: unknown[]; dedupeKey?: string }> = [];
   latestRow: { activity: string; detail: string; detailKind: string; updatedAt: number } | null = null;
-  protected override async persistActivityEvent(_agentId: string, activity: any, detail: string, entries: any[]): Promise<boolean> {
-    this.persistedRows.push({ activity, detail, entries });
+  protected override async persistActivityEvent(_agentId: string, activity: any, detail: string, entries: any[], _createdAt?: Date, dedupeKey?: string): Promise<boolean> {
+    this.persistedRows.push({ activity, detail, entries, ...(dedupeKey ? { dedupeKey } : {}) });
     return true;
   }
   protected override async loadLatestPersistedActivityHint(): Promise<any> {
@@ -423,6 +462,174 @@ test("a Raft action on another replica: a busy shared status older than ACTIVITY
     assert.deepEqual(r.emittedB, [], `${name}: nothing pushed`);
     r.shutdown();
   }
+});
+
+/**
+ * twoReplicas with owner intents wired: B routes to A by calling A's
+ * handleStartIntent, unless `route` says otherwise.
+ */
+function twoReplicasWithIntents(options: Parameters<typeof twoReplicas>[0] & {
+  ownerAcceptsIntents?: boolean;
+  route?: "owner" | "throw" | "unanswered" | "timeout" | "hang";
+} = {}) {
+  const r = twoReplicas(options);
+  const machineId = options.machineId === undefined ? "m1" : options.machineId;
+  const routed: StartIntentRequest[] = [];
+  const routeOptions: unknown[] = [];
+  const events: Array<{ name: string; attrs: any }> = [];
+  for (const [replica, name] of [[r.replicaA, "A"], [r.replicaB, "B"]] as const) {
+    (replica as any).loadAgentForStart = async (agentId: string) => ({ id: agentId, serverId: "s1", machineId });
+    (replica as any).ownerAcceptsIntents = async () => options.ownerAcceptsIntents ?? true;
+    (replica as any).recordEvent = (event: string, attrs: any) => events.push({ name: `${name}:${event}`, attrs });
+  }
+  (r.replicaB as any).routeIntentToOwner = async (owner: string, request: StartIntentRequest, routeOption?: unknown) => {
+    assert.equal(owner, "replica-A");
+    routed.push(request);
+    routeOptions.push(routeOption);
+    switch (options.route ?? "owner") {
+      case "owner": return JSON.parse(JSON.stringify(await r.replicaA.handleStartIntent(JSON.parse(JSON.stringify(request)))));
+      case "throw": throw new StartIntentTransportError("Start intent publish failed: boom");
+      case "timeout": throw new StartIntentTimeoutError();
+      // An owner on an older build: its switch falls through, the reply carries no result.
+      case "unanswered": throw startIntentReply(undefined, undefined);
+      // A dead owner: no answer before the requester gives up.
+      case "hang": return new Promise(() => {});
+    }
+  };
+  const ownerRoutes = () => events.filter((e) => e.name.endsWith("server.agent.owner_route")).map((e) => `${e.name.split(":")[0]}:${e.attrs.intent_kind}:${e.attrs.route}`);
+  return { ...r, routed, routeOptions, events, ownerRoutes };
+}
+
+const heldDraft = { title: "Send draft held", text: "target: #general", producerFactId: "fact-1", activity: "working" as const, activityDetail: "Send draft held" };
+
+test("#200: a status Raft action recorded on a replica without the agent's Computer is written by the owner; the requester writes no status", async () => {
+  const r = twoReplicasWithIntents();
+  r.daemonReports("working", "Editing file");
+  await settle();
+  r.clock.advance(1_000);
+  const sharedWrites: string[] = [];
+  const setShared = r.shared.store.setAgentActivity;
+  r.shared.store.setAgentActivity = async (agentId: string, activity: string, detail: string, ...rest: any[]) => {
+    sharedWrites.push(detail);
+    return setShared(agentId, activity, detail, ...rest);
+  };
+
+  await r.replicaB.recordAgentRaftAction("a", heldDraft);
+
+  const dedupeKey = (r.routed[0]?.intent as any)?.event?.dedupeKey;
+  assert.match(dedupeKey, /^raft_action_status:/, "a key the owner's row and a fallback row share");
+  assert.deepEqual(r.routed.map((request) => request.intent), [{ kind: "raft_action_status", event: { ...heldDraft, dedupeKey } }], "the whole action crosses as plain JSON");
+  assert.deepEqual(r.routeOptions, [{ timeoutMs: 3_000 }], "the route waits a few seconds, not the router's 30 s");
+  assert.deepEqual(r.ownerRoutes(), ["B:raft_action_status:routed"]);
+  assert.equal((r.replicaB as any).agentActivity.get("a"), undefined, "B writes no status of its own");
+  assert.deepEqual(r.replicaB.persistedRows, [], "B stores no row: the owner does");
+  assert.deepEqual(r.emittedB, [], "B pushes nothing");
+  assert.equal((r.replicaA as any).agentActivity.get("a")?.detail, "Send draft held", "A, the owner, writes the status");
+  assert.equal(r.shared.activities.get("a")?.detail, "Send draft held", "and the shared record");
+  assert.ok(sharedWrites.length > 0 && sharedWrites.every((detail) => detail === "Send draft held"));
+  const row = r.replicaA.persistedRows.at(-1)!;
+  assert.deepEqual(row.entries.map((entry: any) => entry.kind), ["status", "slock_action"], "A's row: the status and the history entry");
+  assert.equal(row.dedupeKey, dedupeKey, "A's row carries the key");
+  assert.equal(r.events.some((e) => e.name === "B:activity.coarse_state.other_replica_skip"), false, "no non-owner status write to skip");
+
+  r.shutdown();
+});
+
+test("#200: an owner that cannot take the action (no intents, route failure, timeout, an older build): only the history row is stored, no status, no throw", async () => {
+  const cases: Array<[string, Parameters<typeof twoReplicasWithIntents>[0], string]> = [
+    ["owner without intents", { ownerAcceptsIntents: false }, "owner_without_intents"],
+    ["route failure", { route: "throw" }, "route_failed"],
+    ["route timeout", { route: "timeout" }, "route_failed"],
+    ["older owner build answers nothing", { route: "unanswered" }, "route_failed"],
+  ];
+  for (const [name, options, route] of cases) {
+    const r = twoReplicasWithIntents(options);
+    r.daemonReports("working", "Editing file");
+    await settle();
+    r.clock.advance(1_000);
+    const rowsOnA = r.replicaA.persistedRows.length;
+
+    await r.replicaB.recordAgentRaftAction("a", heldDraft);
+
+    assert.deepEqual(r.ownerRoutes(), [`B:raft_action_status:${route}`], name);
+    assert.equal((r.replicaB as any).agentActivity.get("a"), undefined, `${name}: B writes no status`);
+    assert.equal(r.shared.activities.get("a")?.detail, "Editing file", `${name}: the shared record keeps the owner's status`);
+    assert.equal((r.replicaA as any).agentActivity.get("a")?.detail, "Editing file", `${name}: the owner's status is untouched`);
+    assert.equal(r.replicaA.persistedRows.length, rowsOnA, `${name}: the owner stored nothing`);
+    assert.deepEqual(r.replicaB.persistedRows.map((row) => [row.activity, row.detail, row.entries.map((entry: any) => [entry.kind, entry.title])]), [
+      ["working", "Editing file", [["slock_action", "Send draft held"]]],
+    ], `${name}: the history row only, with the owner's status`);
+    assert.deepEqual(r.emittedB, [], `${name}: nothing pushed`);
+    const append = r.events.find((e) => e.name === "B:activity.raft_action.other_replica_append");
+    assert.equal(append?.attrs.dropped_status_route, route, `${name}: the dropped status is traced`);
+    const routedKey = (r.routed[0]?.intent as any)?.event?.dedupeKey;
+    if (routedKey) assert.equal(r.replicaB.persistedRows[0]?.dedupeKey, routedKey, `${name}: the fallback row shares the routed key (a late owner write dedupes)`);
+    r.shutdown();
+  }
+});
+
+test("#200: a dead owner holds an agent's request only for the route budget, then the history row is stored with the routed key", async () => {
+  const r = twoReplicasWithIntents({ route: "hang" });
+  r.daemonReports("working", "Editing file");
+  await settle();
+  r.clock.advance(1_000);
+
+  let settled = false;
+  const recorded = r.replicaB.recordAgentRaftAction("a", heldDraft).then(() => { settled = true; });
+  for (let i = 0; i < 5 && r.routed.length === 0; i += 1) await settle();
+  assert.equal(r.routed.length, 1, "routed to the owner");
+  r.clock.advance(2_999);
+  await settle();
+  assert.equal(settled, false, "still waiting within the budget");
+  r.clock.advance(1);
+  await recorded;
+
+  assert.deepEqual(r.ownerRoutes(), ["B:raft_action_status:route_failed"]);
+  assert.equal(r.events.find((e) => e.name === "B:server.agent.owner_route")?.attrs.error_class, "budget_exceeded");
+  assert.equal((r.replicaB as any).agentActivity.get("a"), undefined, "B writes no status");
+  assert.deepEqual(r.replicaB.persistedRows.map((row) => [row.entries.map((entry: any) => entry.kind), row.dedupeKey]), [
+    [["slock_action"], (r.routed[0]!.intent as any).event.dedupeKey],
+  ], "the history row only, keyed like the routed action");
+  assert.deepEqual(r.emittedB, []);
+  r.shutdown();
+});
+
+test("#200: a caller's own dedupeKey is kept on the routed action and the fallback row", async () => {
+  const r = twoReplicasWithIntents({ route: "timeout" });
+  await r.replicaB.recordAgentRaftAction("a", { ...heldDraft, dedupeKey: "caller-key" });
+  assert.equal((r.routed[0]!.intent as any).event.dedupeKey, "caller-key");
+  assert.equal(r.replicaB.persistedRows[0]?.dedupeKey, "caller-key");
+  r.shutdown();
+});
+
+test("#200: with no replica holding the agent's Computer, a status Raft action is written where it is recorded, as before", async () => {
+  const r = twoReplicasWithIntents({ computerOwners: {} });
+  await r.replicaB.recordAgentRaftAction("a", heldDraft);
+  assert.deepEqual(r.routed, []);
+  assert.deepEqual(r.ownerRoutes(), ["B:raft_action_status:no_owner"]);
+  assert.equal((r.replicaB as any).agentActivity.get("a")?.detail, "Send draft held");
+  assert.equal(r.shared.activities.get("a")?.detail, "Send draft held");
+  assert.deepEqual(r.replicaB.persistedRows.at(-1)!.entries.map((entry: any) => entry.kind), ["status", "slock_action"]);
+  r.shutdown();
+});
+
+test("#200: on the replica holding the agent's Computer, a status Raft action is written there, without routing", async () => {
+  const r = twoReplicasWithIntents();
+  await r.replicaA.recordAgentRaftAction("a", heldDraft);
+  assert.deepEqual(r.routed, []);
+  assert.deepEqual(r.ownerRoutes(), ["A:raft_action_status:local_machine"]);
+  assert.equal((r.replicaA as any).agentActivity.get("a")?.detail, "Send draft held");
+  assert.equal(r.shared.activities.get("a")?.detail, "Send draft held");
+  assert.deepEqual(r.replicaA.persistedRows.at(-1)!.entries.map((entry: any) => entry.kind), ["status", "slock_action"]);
+  r.shutdown();
+});
+
+test("#200: without shared replica state (one replica), a status Raft action is written locally without an owner lookup", async () => {
+  const r = twoReplicasWithIntents({ redisAvailable: false });
+  await r.replicaB.recordAgentRaftAction("a", heldDraft);
+  assert.deepEqual(r.ownerRoutes(), [], "mayRunOnOwner is false: no lookup");
+  assert.equal((r.replicaB as any).agentActivity.get("a")?.detail, "Send draft held");
+  r.shutdown();
 });
 
 function fakeSocket() {

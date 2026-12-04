@@ -16,6 +16,10 @@
 // region mounted with the form and filled when the answer waits: a region
 // mounted together with its text may not be announced. ("Not sent" is the
 // form's banner, a live region: said once.)
+//
+// Closing the card without answering waits the same way (QuestionCardCloseControl):
+// "Closed · Undo" where the card's × was, the same row with `said: "closed"`;
+// after Undo, focus returns to the × (`returnFocus`).
 
 import { useCallback, useRef } from "react";
 import type { MouseEvent } from "react";
@@ -26,11 +30,18 @@ import { Button } from "@botiverse/raft-ui";
 /** How long after the row appears a press still belongs to the one that submitted. */
 const UNDO_SETTLE_MS = 500;
 
-export function QuestionSubmittedUndo({ onUndo, scope, className }: {
+/** What waits for the Undo: an answer ("Submitted"), or closing the card without one ("Closed"). */
+type UndoableStep = "submitted" | "closed";
+const STEP_LABEL = { submitted: "actionCard.question.submitted", closed: "actionCard.question.status.closed" } as const;
+
+export function QuestionSubmittedUndo({ onUndo, scope, className, said = "submitted", returnFocus }: {
   onUndo: () => void;
-  /** The form: focus comes from it, and goes back to it after Undo. */
+  /** The form (or, closing, the card): focus comes from it, and goes back to it after Undo. */
   scope: { readonly current: HTMLElement | null };
   className?: string;
+  said?: UndoableStep;
+  /** The control that started it, back once undone: focus returns to it rather than into the form. */
+  returnFocus?: { readonly current: HTMLElement | null };
 }) {
   const { formatMessage } = useIntl();
   const shownAt = useRef(0);
@@ -46,12 +57,15 @@ export function QuestionSubmittedUndo({ onUndo, scope, className }: {
     // (detail 2+: the submit's place, under the pointer) is the press that submitted. A single click counts.
     if (event.detail !== 1 && Date.now() - shownAt.current < UNDO_SETTLE_MS) return;
     onUndo();
-    // Once the form is answering again (enabled, its submit back).
-    queueMicrotask(() => focusAfterUndo(scope.current));
-  }, [onUndo, scope]);
+    // Once the form is answering again (enabled, its submit back), or the card's × is back.
+    queueMicrotask(() => {
+      if (returnFocus?.current) returnFocus.current.focus();
+      else focusAfterUndo(scope.current);
+    });
+  }, [onUndo, returnFocus, scope]);
   return (
     <div className={`flex min-w-0 items-center text-callout text-foreground-muted ${className ?? ""}`} data-question-submit-waiting="">
-      <span>{formatMessage({ id: "actionCard.question.submitted" })}</span>
+      <span>{formatMessage({ id: STEP_LABEL[said] })}</span>
       {/* The `·` is drawn (CSS), as CommittedByLine's: punctuation, not copy, and not read aloud. */}
       <span aria-hidden="true" className="mx-1 before:content-['·']" data-question-submit-dot="" />
       <Button ref={buttonRef} type="button" variant="ghost" size="sm" onClick={undo} onKeyDown={ignoreRepeatedKey} data-question-submit-undo="">
@@ -61,10 +75,10 @@ export function QuestionSubmittedUndo({ onUndo, scope, className }: {
   );
 }
 
-/** A polite live region, mounted with the form: says "Submitted" while the answer waits. */
-export function QuestionSubmitStatus({ waiting }: { waiting: boolean }) {
+/** A polite live region, mounted with the form: says "Submitted" while the answer waits (or, with the card, "Closed" while its close does). */
+export function QuestionSubmitStatus({ waiting, said = "submitted" }: { waiting: boolean; said?: UndoableStep }) {
   const { formatMessage } = useIntl();
-  const text = waiting ? formatMessage({ id: "actionCard.question.submitted" }) : "";
+  const text = waiting ? formatMessage({ id: STEP_LABEL[said] }) : "";
   return <span role="status" aria-live="polite" className="sr-only" data-question-submit-status="">{text}</span>;
 }
 

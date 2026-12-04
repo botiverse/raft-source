@@ -4,6 +4,7 @@
 // whole route classification.
 import assert from "node:assert/strict";
 import { delegableBodyBackstopKey, delegableRouteBackstopRule, normaliseDelegablePath } from "./delegableRouteBackstop";
+import { delegableCardEntries } from "./delegableCardRegistry";
 
 const ID = "6f1389e2-5b60-4337-8e0d-e801dd9918f9";
 const OTHER = "fa876988-bb1a-413f-8048-d618873b8588";
@@ -85,5 +86,24 @@ test("body fields that make content public, carry a secret, or set a role or sco
     { name: "ops", visibility: "private" }, { visibility: "channel" }, { note: "joint" },
   ]) {
     assert.equal(delegableBodyBackstopKey(body), null, JSON.stringify(body));
+  }
+});
+
+test("a request card still never invites outside the server: the routes the channel:invite_external card's dialog sends through stay refused, and no listed operation runs one (RFC 085 §5, #wg-rbac:#123)", () => {
+  // The typed card is the one exception (§5): its person sends from the dialog. A request:prepare card can't reach
+  // the same routes, as a pattern or as a concrete path, so the deny list is unchanged by the exception.
+  for (const route of [
+    "POST /api/channels/:id/external-invites",
+    "POST /api/channels/:id/external-invites/preview",
+    "POST /api/channels/:id/external-connect-servers",
+    "POST /api/channels/:id/connect-my-servers",
+    "POST /api/channels/:id/connect-new-server",
+    `POST /api/channels/${ID}/external-invites`,
+    `POST /api/channels/${ID}/connect-my-servers`,
+    "POST /api/channels/external-invites/preview",
+  ]) assert.ok(delegableRouteBackstopRule(route), route);
+  for (const entry of delegableCardEntries()) {
+    assert.equal(delegableRouteBackstopRule(entry.routeKey), null, entry.routeKey);
+    assert.doesNotMatch(entry.routeKey, /external-|connect-my-servers|connect-new-server|joint-invites$/, entry.routeKey);
   }
 });

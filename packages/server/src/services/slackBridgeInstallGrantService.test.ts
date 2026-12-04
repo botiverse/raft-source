@@ -1,5 +1,4 @@
-import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
+import { dbTestEveryCase as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 
@@ -47,12 +46,7 @@ test("legacy core Slack grants keep message sync while Agent mention scopes roll
   ]), true);
 });
 
-afterEach(async () => {
-  await closeTestDatabase();
-});
-
 async function fixture() {
-  await openTestDatabase("pglite://");
   const db = getDb();
   const [owner] = await db.insert(users).values({
     email: `install-grant-${randomUUID()}@test.invalid`,

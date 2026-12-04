@@ -607,3 +607,155 @@ test("⭐ the native proxy passes the Server's refusal and its guidance to the m
     await __resetManagedMcpRuntimeProxyForTest();
   }
 });
+
+test("RFC 087 §8: native proxy surfaces account in tool description, _meta.raftAccount, mid-session fallback notice, and membersCanConnect guidance", async () => {
+  const sharedServerId = "33333333-3333-4333-8333-333333333333";
+  const snapshot: ManagedMcpRuntimeSnapshot = {
+    catalogVersion: 1,
+    apps: [
+      { mcpServerId, serverName: "Notion", account: { kind: "personal", authorizedBy: "alice" }, membersCanConnect: true },
+      { mcpServerId: sharedServerId, serverName: "Linear", account: { kind: "shared" }, membersCanConnect: false },
+    ],
+    tools: [
+      {
+        mcpServerId,
+        serverName: "Notion",
+        toolName: "search",
+        runtimeName: "mcp_notion_search",
+        description: "Search pages",
+        inputSchema: { type: "object" },
+        configVersion: 1,
+        assignmentVersion: 1,
+      },
+      {
+        mcpServerId: sharedServerId,
+        serverName: "Linear",
+        toolName: "issues",
+        runtimeName: "mcp_linear_issues",
+        description: "List issues",
+        inputSchema: { type: "object" },
+        configVersion: 1,
+        assignmentVersion: 1,
+      },
+    ],
+  };
+  let callIndex = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: unknown, init?: unknown) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (!url.startsWith("https://raft.test")) return originalFetch(input as never, init as never);
+    if (url.endsWith("/mcp/tools")) {
+      return new Response(JSON.stringify(snapshot), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    callIndex += 1;
+    if (callIndex === 1) {
+      return new Response(JSON.stringify({ content: [{ type: "text", text: "hit-1" }], isError: false, account: { kind: "personal" } }), {
+        status: 200, headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (callIndex === 2) {
+      return new Response(JSON.stringify({ content: [{ type: "text", text: "hit-2" }], isError: false, account: { kind: "shared" } }), {
+        status: 200, headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({
+      error: "MCP connection is not authorized for this agent",
+      code: "managed_mcp_login_required",
+      connectionRequested: true,
+      membersCanConnect: true,
+    }), { status: 409, headers: { "Content-Type": "application/json" } });
+  }) as typeof fetch;
+
+  const handle = await prepareManagedMcpRuntimeProxy({
+    agentId: "agent-accounts",
+    launchId: "launch-accounts",
+    serverUrl: "https://raft.test",
+    agentCredentialKey: "sk_agent_test",
+  });
+  assert.ok(handle);
+  const client = new Client({ name: "accounts-test", version: "1.0.0" });
+  try {
+    await client.connect(new StreamableHTTPClientTransport(new URL(handle!.url)));
+    const [tool, sharedTool] = (await client.listTools()).tools;
+    assert.match(tool!.description ?? "", /Notion \/ search \(personal account of @alice\)\./);
+    assert.match(sharedTool!.description ?? "", /Linear \/ issues\.$/);
+    assert.doesNotMatch(sharedTool!.description ?? "", /shared account/, "shared account stays unmarked in tool descriptions");
+
+    const first = await client.callTool({ name: tool!.name, arguments: {} });
+    assert.deepEqual(first.content, [{ type: "text", text: "hit-1" }]);
+    assert.deepEqual((first as { _meta?: unknown })._meta, { raftAccount: { kind: "personal" } });
+
+    const second = await client.callTool({ name: tool!.name, arguments: {} });
+    assert.deepEqual((second as { _meta?: unknown })._meta, { raftAccount: { kind: "shared" } });
+    const blocks = second.content as Array<{ type: string; text: string }>;
+    assert.equal(blocks.length, 2);
+    assert.equal(
+      blocks[1]!.text,
+      '[Raft: this call to "Notion" used its shared account, not @alice\'s personal account as before (it was taken back or revoked, or its owner left). Check the shared account still fits the task before anything sensitive.]',
+    );
+
+    const refused = await client.callTool({ name: tool!.name, arguments: {} });
+    assert.equal(refused.isError, true);
+    assert.match(JSON.stringify(refused.content), /a Server owner\/admin can connect a shared account, or a member of this Server \(not a guest\) can connect their own/);
+  } finally {
+    await client.close().catch(() => undefined);
+    globalThis.fetch = originalFetch;
+    await __resetManagedMcpRuntimeProxyForTest();
+  }
+});
+
+test("RFC 087 §8 (O5): native proxy reports personal->shared fallback even when snapshot flips before call #1", async () => {
+  let snapshotAccount: { kind: "personal"; authorizedBy: string } | { kind: "shared" } = { kind: "personal", authorizedBy: "alice" };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: unknown, init?: unknown) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (!url.startsWith("https://raft.test")) return originalFetch(input as never, init as never);
+    if (url.endsWith("/mcp/tools")) {
+      return new Response(JSON.stringify({
+        catalogVersion: 1,
+        apps: [{ mcpServerId, serverName: "Notion", account: snapshotAccount, membersCanConnect: true }],
+        tools: [{
+          mcpServerId,
+          serverName: "Notion",
+          toolName: "search",
+          runtimeName: "mcp_notion_search",
+          description: "Search pages",
+          inputSchema: { type: "object" },
+          configVersion: 1,
+          assignmentVersion: 1,
+        }],
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    return new Response(JSON.stringify({ content: [{ type: "text", text: "shared-after-flip" }], isError: false, account: { kind: "shared" } }), {
+      status: 200, headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof fetch;
+
+  const handle = await prepareManagedMcpRuntimeProxy({
+    agentId: "agent-accounts-flip",
+    launchId: "launch-accounts-flip",
+    serverUrl: "https://raft.test",
+    agentCredentialKey: "sk_agent_test",
+  });
+  assert.ok(handle);
+  const client = new Client({ name: "accounts-flip-test", version: "1.0.0" });
+  try {
+    await client.connect(new StreamableHTTPClientTransport(new URL(handle!.url)));
+    const [tool] = (await client.listTools()).tools;
+    assert.match(tool!.description ?? "", /Notion \/ search \(personal account of @alice\)\./);
+
+    // Personal account expires and falls back to shared BEFORE call #1 (tools/call reloads /mcp/tools first).
+    snapshotAccount = { kind: "shared" };
+    const first = await client.callTool({ name: tool!.name, arguments: {} });
+    const blocks = first.content as Array<{ type: string; text: string }>;
+    assert.equal(blocks.length, 2, "call #1 must still emit the fallback notice");
+    assert.equal(
+      blocks[1]!.text,
+      '[Raft: this call to "Notion" used its shared account, not @alice\'s personal account as before (it was taken back or revoked, or its owner left). Check the shared account still fits the task before anything sensitive.]',
+    );
+  } finally {
+    await client.close().catch(() => undefined);
+    globalThis.fetch = originalFetch;
+    await __resetManagedMcpRuntimeProxyForTest();
+  }
+});

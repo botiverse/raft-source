@@ -14,18 +14,24 @@ import type { AnchorResult, AnnotationRect } from "@botiverse/porthole";
 import type { ArtifactComment, ArtifactCommentDraft } from "@botiverse/raft-shared";
 
 import {
+  COLLAPSED_LIFT_RAMP_PX,
   DRIFT_PX,
   MARGIN_FOOT_PX,
   NO_MARGIN_PLACES,
   UNPLACED_POLL_CAP_MS,
   UNPLACED_POLL_MS,
   chooseRef,
+  collapsedCardsLift,
+  decayMarginWheelOffset,
+  frameOriginOf,
   isRefreshMark,
   knownTop,
   marginAfterAnchored,
   marginAfterTracked,
   marginOffsetOf,
   marginTopOf,
+  marginWheelBounds,
+  marginWheelStep,
   nonePlaced,
   openCardLift,
   openCardRoom,
@@ -355,4 +361,95 @@ test("a long thread's open card is never taller than the margin, and lifted it i
     assert.ok(card.top - lift >= column.top + MARGIN_FOOT_PX, `top at ${top}`);
     assert.ok(card.bottom - lift <= column.bottom - MARGIN_FOOT_PX, `foot at ${top}`);
   }
+});
+
+test("collapsed bottom-clustered cards lift smoothly into view without clipping and without pulling offscreen cards up (#triage:#558)", () => {
+  const H = 900;
+  const foot = H - MARGIN_FOOT_PX;
+  // Passages offscreen below the viewport request zero lift.
+  assert.equal(collapsedCardsLift([
+    { anchorTop: 2_740, cardTop: 2_740, cardBottom: 2_824 },
+    { anchorTop: 2_766, cardTop: 2_832, cardBottom: 2_900 },
+    { anchorTop: 2_792, cardTop: 2_908, cardBottom: 2_976 },
+  ], H), 0);
+
+  // Scrolled to document bottom: 3 consecutive comments on the last lines stack past H,
+  // and lift smoothly upward so card 3 sits MARGIN_FOOT_PX above the foot.
+  const bottomCluster = [
+    { anchorTop: 740, cardTop: 740, cardBottom: 824 },
+    { anchorTop: 766, cardTop: 832, cardBottom: 900 },
+    { anchorTop: 792, cardTop: 908, cardBottom: 976 },
+  ];
+  const lift = collapsedCardsLift(bottomCluster, H);
+  assert.equal(lift, 976 - foot);
+  assert.equal(bottomCluster[2]!.cardBottom - lift, foot);
+  assert.ok(bottomCluster[0]!.cardTop - lift >= MARGIN_FOOT_PX);
+
+  // Continuous ramp across the bottom 40px: 0 at H, half at H - RAMP/2, full at H - RAMP.
+  const entering = (anchorTop: number) => collapsedCardsLift([
+    { anchorTop: H - 100, cardTop: H - 100, cardBottom: H - 16 },
+    { anchorTop, cardTop: H - 8, cardBottom: H + 60 },
+  ], H);
+  assert.equal(entering(H), 0);
+  const half = entering(H - COLLAPSED_LIFT_RAMP_PX / 2);
+  const full = entering(H - COLLAPSED_LIFT_RAMP_PX);
+  assert.ok(half > 0 && half < full, `smooth ramp: half=${half}, full=${full}`);
+  assert.equal(full, (H + 60) - foot);
+
+  // Dense cluster taller than the column: capped so the first visible card stays at MARGIN_FOOT_PX.
+  const dense = [
+    { anchorTop: 200, cardTop: 200, cardBottom: 400 },
+    { anchorTop: 240, cardTop: 408, cardBottom: 1_400 },
+  ];
+  const capped = collapsedCardsLift(dense, H);
+  assert.equal(capped, 200 - MARGIN_FOOT_PX);
+  assert.equal(dense[0]!.cardTop - capped, MARGIN_FOOT_PX);
+});
+
+test("margin wheel bounds and stepping scroll dense clusters and forward remainder to the document (#triage:#558)", () => {
+  const H = 900;
+  const foot = H - MARGIN_FOOT_PX;
+  // When all visible-passage cards fit after baseLift, bounds are [0, 0] and 100% of deltaY forwards.
+  const fitted = [
+    { anchorTop: 740, cardTop: 740, cardBottom: 824 },
+    { anchorTop: 792, cardTop: 908, cardBottom: 976 },
+  ];
+  const fitLift = collapsedCardsLift(fitted, H);
+  const fitBounds = marginWheelBounds(fitted, fitLift, H);
+  assert.deepEqual(fitBounds, { min: 0, max: 0 });
+  assert.deepEqual(marginWheelStep(0, 120, fitBounds), { next: 0, consumed: 0, remainder: 120 });
+
+  // Offscreen bottom cards don't expand wheel bounds while reading the top of the document.
+  assert.deepEqual(marginWheelBounds([
+    { anchorTop: 100, cardTop: 100, cardBottom: 180 },
+    { anchorTop: 3_000, cardTop: 3_000, cardBottom: 3_080 },
+  ], 0, H), { min: 0, max: 0 });
+
+  // Dense cluster taller than the column: wheel consumes overhang, then forwards remainder.
+  const dense = [
+    { anchorTop: 200, cardTop: 200, cardBottom: 400 },
+    { anchorTop: 240, cardTop: 408, cardBottom: 1_292 },
+  ];
+  const denseLift = collapsedCardsLift(dense, H); // 192
+  const bounds = marginWheelBounds(dense, denseLift, H); // bottom after lift = 1100, foot = 892 -> max = 208
+  assert.deepEqual(bounds, { min: 0, max: 1_292 - denseLift - foot });
+  assert.deepEqual(marginWheelStep(0, 120, bounds), { next: 120, consumed: 120, remainder: 0 });
+  assert.deepEqual(marginWheelStep(120, 120, bounds), { next: 208, consumed: 88, remainder: 32 });
+  assert.deepEqual(marginWheelStep(208, -100, bounds), { next: 108, consumed: -100, remainder: 0 });
+  assert.deepEqual(marginWheelStep(108, -150, bounds), { next: 0, consumed: -108, remainder: -42 });
+
+  // Decay smoothly unwinds wheel offset when the document itself scrolls.
+  assert.equal(decayMarginWheelOffset(150, 40), 110);
+  assert.equal(decayMarginWheelOffset(30, 50), 0);
+  assert.equal(decayMarginWheelOffset(-40, 15), -25);
+  assert.equal(decayMarginWheelOffset(-10, 20), 0);
+});
+
+test("frameOriginOf accepts exact http(s) origins only and refuses non-web schemes", () => {
+  assert.equal(frameOriginOf("https://w-123.content.raft.build/_raft/open?ticket=abc"), "https://w-123.content.raft.build");
+  assert.equal(frameOriginOf("http://localhost:8787/doc.html"), "http://localhost:8787");
+  assert.equal(frameOriginOf("about:blank"), null);
+  assert.equal(frameOriginOf("javascript:alert(1)"), null);
+  assert.equal(frameOriginOf(""), null);
+  assert.equal(frameOriginOf(null), null);
 });

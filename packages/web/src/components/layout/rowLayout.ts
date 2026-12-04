@@ -6,6 +6,7 @@ import { commitColumnWidth, getColumnWidth, previewColumnWidth, useColumnWidth }
 import { useUIStore } from "../../store/uiStore";
 import { useThreadStore } from "../../store/threadStore";
 import { markClipped, registerSeamColumn } from "../ui/rowSeams";
+import { getMeasuredRowWidth } from "../task/useSideRoom";
 import { SEAM_COLUMN_MIN_WIDTH } from "../ui/seamCascade";
 import { CONVERSATION, planRow, SHORTCUT_HELP, sideColumnOf, splitPair, TASKS_PAGE_TASK, THREAD, unitWidths } from "./rowPlan";
 import type { PlanColumn, RowPlan } from "./rowPlan";
@@ -169,7 +170,7 @@ export function useRowPlan(source: RowPlanSource, row?: HTMLElement | null): Row
   const wasFolded = useRef(false);
   const { active, available, columns, forceFold } = source;
   const threadOpen = source.thread;
-  const liveWidth = row ? row.getBoundingClientRect().width : 0;
+  const liveWidth = row ? getMeasuredRowWidth(row) : 0;
   const effectiveAvailable = liveWidth > 0 ? liveWidth : available;
   const plan = useMemo(() => {
     if (!active || effectiveAvailable <= 0) return null;

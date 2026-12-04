@@ -10,6 +10,7 @@
 
 import type { AskOption, AskSpec, InvalidAnswerCategory } from "../continuations/index";
 import { CONTINUATION_ANSWER_TOOL_NAME } from "../continuations/tool";
+import { formatHintName, RAFT_HINTS } from "../agentOps/hint";
 
 /** Typed where a heredoc closes; the same delimiter `raft message send` teaches. */
 const HEREDOC_DELIMITER = "RAFTMSG";
@@ -246,6 +247,8 @@ export interface HeldSendAskData {
   /** From renderAgentHoldPreview: what a hold for a card alone is about, or null for unread messages. */
   cardOnlyLead: string | null;
   preview: string;
+  /** From renderAgentHoldPreview: no model-seen boundary, the latest window of a conversation this context has not shown (not "new messages"). */
+  contextFirstTouch?: boolean;
   /** The server suggested sending anyway (the send was held 3 or more times), as `--send-draft --anyway` is offered today. */
   anywayOffered: boolean;
 }
@@ -261,7 +264,9 @@ export function heldSendContinuationAsk(target: string, held: HeldSendAskData): 
   return {
     question: lead
       ? `${lead.charAt(0).toUpperCase()}${lead.slice(1)} is not in your current context yet.`
-      : `New messages arrived in ${target} since you last read it.`,
+      : held.contextFirstTouch
+        ? `Your current context doesn't show the latest messages in ${target}.`
+        : `New messages arrived in ${target} since you last read it.`,
     preview: held.preview,
     options: {
       a: lead
@@ -269,7 +274,196 @@ export function heldSendContinuationAsk(target: string, held: HeldSendAskData): 
         : "Don't send it: what's shown above already says it (for example, someone already answered), or makes it unnecessary",
       b: { label: "Write a new message", input: "stdin" },
       c: "Send your message as it is",
-      ...(held.anywayOffered && !lead ? { d: "Send it anyway, without reading the new messages" } : {}),
+      ...(held.anywayOffered && !lead
+        ? { d: held.contextFirstTouch ? "Send it anyway, without reading the messages shown" : "Send it anyway, without reading the new messages" }
+        : {}),
     },
   };
+}
+
+/**
+ * The question a top-level `raft message send` asks first, in the
+ * continuation pilot, when this context read one of the target's threads
+ * more recently than the target itself (the thread-target check, glimpse
+ * G2-5): send it in that thread, at top level as given, or not at all.
+ * Nothing was sent before it.
+ */
+export function threadTargetContinuationAsk(target: string, threadTarget: string): AskSpec {
+  return {
+    question: `You last read the thread ${threadTarget}, but this message goes to ${target} at top level.`,
+    options: {
+      a: `Send it in the thread you just read (${threadTarget})`,
+      b: `Send it at top level as given (${target})`,
+      c: "Don't send it",
+    },
+  };
+}
+
+/** One target a forward would show the messages to people or agents who can't see them now (from the Server's external-audience hold). */
+export type ForwardAudienceAskTarget = {
+  target: string;
+  outsideSourceHumanCount: number;
+  outsideSourceAgentCount: number;
+  crossServer: boolean;
+};
+
+function countWords(count: number, one: string, many: string): string {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+/**
+ * Who and where, in the words the external-audience hold uses ("3 people and
+ * 1 agent in #general", "#partners, shared with another server"), one target
+ * after another, separated by "; ".
+ */
+function forwardAudienceWhoWhere(targets: readonly ForwardAudienceAskTarget[]): string {
+  return targets.map((entry) => {
+    const who: string[] = [];
+    if (entry.outsideSourceHumanCount > 0) who.push(countWords(entry.outsideSourceHumanCount, "person", "people"));
+    if (entry.outsideSourceAgentCount > 0) who.push(countWords(entry.outsideSourceAgentCount, "agent", "agents"));
+    const count = who.length > 0 ? `${who.join(" and ")} in ${entry.target}` : entry.target;
+    return entry.crossServer ? `${count}, shared with another server` : count;
+  }).join("; ");
+}
+
+/**
+ * The first question a `raft message forward` asks in the continuation pilot
+ * when the Server held it because a target widens who can see the messages
+ * (the external-audience hold): forward it (someone asked you to), or don't.
+ * Asked before the unread question, never merged with it.
+ */
+export function forwardAudienceContinuationAsk(targets: readonly ForwardAudienceAskTarget[]): AskSpec {
+  return {
+    question: `Forwarding this shows it to people who can't see it now: ${forwardAudienceWhoWhere(targets)}.`,
+    options: {
+      a: "Forward it (someone asked you to)",
+      b: "Don't forward it",
+    },
+  };
+}
+
+/** One target a forward was held for, with its held window as a held send's question shows it (renderAgentHoldPreview). */
+export type HeldForwardAskTarget = {
+  target: string;
+  held: { cardOnlyLead: string | null; preview: string; contextFirstTouch?: boolean };
+};
+
+function listTargets(targets: readonly string[]): string {
+  if (targets.length <= 1) return targets[0] ?? "";
+  return `${targets.slice(0, -1).join(", ")} and ${targets[targets.length - 1]}`;
+}
+
+/**
+ * The question a held `raft message forward` asks in the continuation pilot
+ * when targets have messages this context has not read: the same question
+ * and preview as a held send's for each target, then don't forward it (a,
+ * first, as for a send) or forward it as it is (c; the letters are a held
+ * send's). Asked after the audience question, never merged with it.
+ */
+export function heldForwardContinuationAsk(targets: readonly HeldForwardAskTarget[]): AskSpec {
+  const names = listTargets(targets.map((entry) => entry.target));
+  const allNew = targets.every((entry) => !entry.held.cardOnlyLead && !entry.held.contextFirstTouch);
+  const only = targets.length === 1 ? targets[0] : undefined;
+  return {
+    // One target: a held send's question itself.
+    question: only
+      ? heldSendContinuationAsk(only.target, { ...only.held, anywayOffered: false }).question
+      : allNew
+        ? `New messages arrived in ${names} since you last read them.`
+        : `Your current context doesn't show the latest messages in ${names}.`,
+    // One target: its preview as a held send's. Several: each says which target it is.
+    preview: targets.map((entry) => {
+      const preview = entry.held.preview.replace(/\n+$/, "");
+      return targets.length === 1 ? preview : `In ${entry.target}: ${preview}`;
+    }).join("\n"),
+    options: {
+      a: "Don't forward it",
+      c: "Forward it as is",
+    },
+  };
+}
+
+/** The verb a held task write's question names, per command (`unclaim` releases the task). */
+export type HeldTaskWriteVerb = "create" | "claim" | "assign" | "unassign" | "release" | "update" | "amend";
+
+/**
+ * The question a held task write (`raft task create`, `claim`, `assign`,
+ * `unassign`, `unclaim`, `update`, `amend`) asks in the continuation pilot:
+ * a held send's question and preview for the conversation the write lands
+ * in, then don't do it (a, first, as for a send) or do it as it is (c; the
+ * letters are a held send's). Nothing was applied before it.
+ */
+export function heldTaskWriteContinuationAsk(target: string, held: Omit<HeldSendAskData, "anywayOffered">, verb: HeldTaskWriteVerb): AskSpec {
+  const send = heldSendContinuationAsk(target, { ...held, anywayOffered: false });
+  return {
+    question: send.question,
+    preview: send.preview,
+    options: {
+      a: `Don't ${verb} it`,
+      c: `${verb.charAt(0).toUpperCase()}${verb.slice(1)} it as is`,
+    },
+  };
+}
+
+/**
+ * The question `raft task create` and `raft task claim` ask in the
+ * continuation pilot the first time they run in a context, after printing the
+ * command's guidance (ax/commandGuidance.ts), instead of asking the agent to
+ * run the command again: don't run it (a), or run it as it is (c). The first
+ * question of the same continuation as a held write's (`fresh#1` comes after
+ * it). Nothing was sent before it.
+ */
+export function commandGuidanceContinuationAsk(): AskSpec {
+  return {
+    question: "Not run yet: the guidance above is new to this context. Read it first.",
+    options: {
+      a: "Don't run it",
+      c: "Run it as is",
+    },
+  };
+}
+
+/**
+ * The question a `raft artifact push` the Server held asks in the
+ * continuation pilot (409 UNSEEN_CHANGES, all the comments shown in full; or
+ * SETTLED): the hold's first line as the question, the rest of it (the
+ * comments shown, and the line that lists them again) as the preview, then
+ * don't push (a) or push as is (c; a held send's letters). Nothing was pushed
+ * before it.
+ */
+export function heldArtifactPushContinuationAsk(held: { message: string; listAgain?: string | null }): AskSpec {
+  const [question = "", ...rest] = held.message.split("\n");
+  const preview = [...rest, ...(held.listAgain ? [held.listAgain] : [])].join("\n");
+  return {
+    question,
+    ...(preview ? { preview } : {}),
+    options: {
+      a: "Don't push",
+      c: "Push as is",
+    },
+  };
+}
+
+/**
+ * The question a command that holds itself once (a new artifact with no page:
+ * `raft artifact push`; an HTML or Markdown file: `raft attachment upload`)
+ * asks in the continuation pilot instead of asking for the same command
+ * again: the hold's own sentences as the question, then don't do it (a; the
+ * alternative's commands are printed then) or do it anyway (c). Nothing was
+ * sent before it.
+ */
+export function heldOnceContinuationAsk(message: string, verb: "push" | "upload"): AskSpec {
+  return {
+    question: message,
+    options: {
+      a: `Don't ${verb}`,
+      c: `${verb.charAt(0).toUpperCase()}${verb.slice(1)} it anyway`,
+    },
+  };
+}
+
+/** What a command that asked before pushing or uploading says when a file changed after the question: nothing was sent. */
+export function changedAfterQuestionText(file: string, command: "artifact push" | "attachment upload"): string {
+  const name = formatHintName(command === "artifact push" ? RAFT_HINTS.artifactPublishName() : RAFT_HINTS.attachmentUploadName());
+  return `Not ${command === "artifact push" ? "pushed" : "uploaded"}: ${file} changed after the question. Run ${name} again.`;
 }

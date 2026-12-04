@@ -122,6 +122,9 @@ function setChatState(general: Channel, dm: Channel) {
     if (url === "/messages/forward/enabled") return { data: { enabled: false } };
     if (url.endsWith("/members")) return { data: { humans: [], agents: [] } };
     if (url.endsWith("/notification-settings")) return { data: { activityMuted: false } };
+    // A shown channel reads the viewer's authority there (useChannelAuthority): its own row.
+    const row = [general, dm].find((shown) => url === `/channels/${shown.id}`);
+    if (row) return { data: { ...row, channelCapabilities: {} } };
     return { data: {} };
   }) as typeof api.get;
 

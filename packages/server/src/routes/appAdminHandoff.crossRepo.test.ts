@@ -56,7 +56,7 @@ test.skipIf(!process.env.APP_ADMIN_WORKER_ENTRY)('actual CLI, Worker and issuer 
   const files=fs.readdirSync(path.join(root,'integrations')).filter(name=>name.startsWith('.handoff-'));
   assert.equal(files.length,1);
   assert.equal(fs.statSync(path.join(root,'integrations',files[0]!)).mode & 0o777,0o600);
-  await approveAccessRequest({serverId:server.id,requestId:pending.requestId,resolvedByUserId:owner.id,remember:false});
+  await approveAccessRequest({serverId:server.id,requestId:pending.requestId,resolvedByUserId:owner.id,remember:false,actingAs:"admin"});
   output.length=0;
   await integrationLoginCommand.handler(ctx,{service:client.clientId,json:true});
   assert.equal(JSON.parse(output.join('')).data.session.authentication,'verified');

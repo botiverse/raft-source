@@ -4,6 +4,7 @@ import type {
   AgentAgentInfo,
   AgentChannelInfo,
   AgentChannelMembersData,
+  AgentComputerInfo,
   AgentHumanInfo,
   AgentPageInfo,
   AgentServerData,
@@ -13,6 +14,7 @@ import {
   formatAgentChannelMembers,
   formatAgentServerAgents,
   formatAgentServerChannels,
+  formatAgentServerComputers,
   formatAgentServerHumans,
   formatAgentServerInfo,
   formatAgentServerSummary,
@@ -30,6 +32,12 @@ type HumanInfo = AgentHumanInfo;
 type ChannelMembersData = AgentChannelMembersData;
 type ServerData = AgentServerData;
 type PageInfo = AgentPageInfo;
+
+const sampleComputers: AgentComputerInfo[] = [
+  { name: "mac-mini", description: "Browser QA only; no deploys from here.", online: true, agents: ["Alice", "Scout"] },
+  { name: "build-box", description: null, online: false, agents: [] },
+];
+const sampleAgentOnComputer: AgentInfo = { ...sampleAgentInfo, computer: { name: "mac-mini", description: "Browser QA only; no deploys from here.", online: true } };
 
 export const formatServerInfo = axSurface(
   "Server overview: runtime context, channels, agents, humans.",
@@ -51,7 +59,10 @@ export const formatServerSummary = axSurface(
   "Compact server summary.",
   (data: ServerData): string => formatAgentServerSummary(data),
   {
-    examples: [{ args: [{ serverRole: "member", channels: [sampleChannel], agents: [sampleAgentInfo], humans: [sampleHumanInfo] }] }],
+    examples: [
+      { args: [{ serverRole: "member", channels: [sampleChannel], agents: [sampleAgentInfo], humans: [sampleHumanInfo] }] },
+      { args: [{ serverRole: "member", channels: [sampleChannel], agents: [sampleAgentOnComputer], humans: [sampleHumanInfo], computers: sampleComputers }] },
+    ],
   },
 );
 
@@ -79,7 +90,18 @@ export const formatServerAgents = axSurface(
   "Agent listing page.",
   (agents: AgentInfo[], page?: PageInfo): string => formatAgentServerAgents(agents, page),
   {
-    examples: [{ args: [[sampleAgentInfo]] }],
+    examples: [{ args: [[sampleAgentInfo]] }, { args: [[sampleAgentOnComputer, { name: "Scout", status: "idle", role: "admin", description: null, computer: null }]] }],
+  },
+);
+
+export const formatServerComputers = axSurface(
+  "Computer listing page: each Computer's description, whether it is online, and its agents; one line when the caller can't see Computers.",
+  (computers: AgentComputerInfo[] | null, page?: PageInfo): string => formatAgentServerComputers(computers, page),
+  {
+    examples: [
+      { args: [sampleComputers, { total: 2, offset: 0, limit: 50 }] },
+      { args: [null] },
+    ],
   },
 );
 
@@ -95,7 +117,10 @@ export const formatUserInfo = axSurface(
   "Narrow visible facts for one user/agent.",
   (user: { kind: "agent"; value: AgentInfo } | { kind: "human"; value: HumanInfo }, memberships: ChannelInfo[], page?: PageInfo, skippedChannels: number = 0): string => formatAgentUserInfo(user, memberships, page, skippedChannels),
   {
-    examples: [{ args: [{ kind: "agent", value: sampleAgentInfo }, [sampleChannel], undefined, 1] }],
+    examples: [
+      { args: [{ kind: "agent", value: sampleAgentInfo }, [sampleChannel], undefined, 1] },
+      { args: [{ kind: "agent", value: sampleAgentOnComputer }, [sampleChannel]] },
+    ],
   },
 );
 

@@ -211,11 +211,14 @@ export class IdleTaskReminderRuntime {
       ...(facts.launchId ? { launchId: facts.launchId } : {}),
       fresh_session: freshSession,
       background_tasks: backgroundTasks,
+      running_workers: facts.runningWorkers?.length ?? 0,
       rules_shown: rulesShown,
     };
     let response: AgentApiTaskIdleNudgeResponse;
     try {
-      response = await this.options.ask(agentId, { freshSession, backgroundTasks, ...(rulesShown ? { rulesShown: true } : {}) });
+      // Worker v1: its running Workers and what each holds (their tasks are not listed; the notice names them).
+      const runningWorkers = (facts.runningWorkers ?? []).slice(0, 64).map(({ name, object, since }) => ({ name, object, since }));
+      response = await this.options.ask(agentId, { freshSession, backgroundTasks, ...(rulesShown ? { rulesShown: true } : {}), ...(runningWorkers.length > 0 ? { runningWorkers } : {}) });
     } catch (error) {
       const failure = error instanceof IdleTaskReminderAskFailure ? error : null;
       this.trace("daemon.idle_task_reminder.call", {

@@ -8,9 +8,9 @@ import type { BillingInfo } from "../src/store/serverStore";
 import { TestIntlProvider } from "./helpers/intl";
 
 // The checkout's seats row says why the seats start where they do (cindyz,
-// #proj-commercial:83cff16f): the seats the server's people and agents already
-// use, broken down as Plan & billing shows them, or Pro's floor of two. Never
-// "Pro starts at N" for a minimum that is really this server's usage.
+// #proj-commercial:83cff16f): the seats the server already uses, broken down as
+// Plan & billing shows them, or Pro's floor (two under seat_v1, one under
+// person_v2). Never "Pro starts at N" for a minimum that is really this server's usage.
 
 function billingWith(humans: number, agents: number): BillingInfo {
   return { usage: { humans, agents, universalSeats: humans + agents / 10 } } as unknown as BillingInfo;
@@ -83,4 +83,44 @@ test("an Alipay renewal whose minimum is above what this page read says the seat
   assert.equal(screen.getByTestId("t-seats-in-use").textContent, "In use on this server: 8 seats.");
   assert.ok(screen.queryByTestId("t-seats-breakdown") === null, "absent");
   assert.ok(screen.queryByText(/Pro starts at/) === null, "absent");
+});
+
+// Per-person pricing (person_v2, task #proj-commercial:#35): the server says so in
+// `billing.pricing`; agents take no seat, Pro starts at one, and a seat costs $20.
+function personBillingWith(humans: number, agents: number): BillingInfo {
+  return { pricing: "person_v2", usage: { humans, agents, universalSeats: humans } } as unknown as BillingInfo;
+}
+
+test("per person: the seats in use are the people, agents add none, and each seat is priced at $20", () => {
+  renderChoices(personBillingWith(3, 25));
+  assert.equal(screen.getByTestId("t-seats").textContent, "3");
+  assert.equal(screen.getByTestId("t-seats-in-use").textContent, "In use on this server: 3 seats.");
+  assert.equal(detailsFor("3 people"), "3 seats");
+  assert.ok(screen.queryByText(/agents?$/) === null, "no Agents row");
+  assert.ok(screen.getByText("$20 / seat / mo"));
+  assert.ok(screen.getByText("$17.60 / seat / mo"));
+  // What the owner pays: 3 people at $211.20 a year (yearly is the default).
+  assert.equal(screen.getByTestId("t-total").textContent, "$633.60 / year");
+});
+
+test("before the server says which pricing it is on, nothing is priced or counted", () => {
+  render(
+    <TestIntlProvider locale="en">
+      <Choices billing={null as unknown as BillingInfo} />
+    </TestIntlProvider>,
+  );
+  assert.ok(screen.getByTestId("t-pricing-loading"));
+  assert.ok(screen.queryByTestId("t-total") === null, "no total");
+  assert.ok(screen.queryByText(/\$/) === null, "no price");
+});
+
+test("per person: before usage is read, Pro starts at one seat and the note says agents take none", () => {
+  render(
+    <TestIntlProvider locale="en">
+      <Choices billing={{ pricing: "person_v2" } as unknown as BillingInfo} />
+    </TestIntlProvider>,
+  );
+  assert.equal(screen.getByTestId("t-seats").textContent, "1");
+  assert.ok(screen.getByText("Pro starts at 1 seat."));
+  assert.ok(screen.getByText("A seat covers 1 person. Agents don't take seats."));
 });

@@ -43,21 +43,42 @@ test("updates and ends of tasks it has no row for make none", () => {
   assert.equal(rows.isRunning("s"), false);
 });
 
-test("running subagents are counted until they end, and one silent past the bound is presumed ended", () => {
+test("running tasks (sub-agents and non-agent background tasks) are counted until they end, and one silent past the bound is presumed ended", () => {
   let nowMs = 0;
   const rows = new OarTaskRows(() => nowMs);
   rows.onTaskEvent({ kind: "task_started", taskId: "a", taskType: "agent" });
   rows.onTaskEvent({ kind: "task_started", taskId: "b", taskType: "agent" });
-  rows.onTaskEvent({ kind: "task_started", taskId: "s", taskType: "shell" });
-  assert.equal(rows.runningCount(1000), 2, "only subagents");
+  assert.equal(rows.onTaskEvent({ kind: "task_started", taskId: "s", taskType: "shell" }), null, "non-agent tasks emit no Sub-agents row");
+  assert.equal(rows.isRunning("s"), false, "Stop only targets sub-agents");
+  assert.equal(rows.runningCount(1000), 3, "both sub-agents and non-agent background tasks hold idle (#proj-runtime:#87)");
+  assert.equal(rows.runningSubagentCount(1000), 2, "runningSubagentCount counts only agent tasks");
   rows.onTaskEvent({ kind: "task_ended", taskId: "a", status: "completed" });
+  assert.equal(rows.runningCount(1000), 2);
+  assert.equal(rows.runningSubagentCount(1000), 1);
+  assert.equal(rows.onTaskEvent({ kind: "task_ended", taskId: "s", status: "completed" }), null);
   assert.equal(rows.runningCount(1000), 1);
+  assert.equal(rows.runningSubagentCount(1000), 1);
   nowMs = 999;
   rows.onTaskEvent({ kind: "task_updated", taskId: "b", status: "running" });
   nowMs = 1500;
   assert.equal(rows.runningCount(1000), 1, "an event restarts the silence");
   nowMs = 2000;
   assert.equal(rows.runningCount(1000), 0, "silent for the bound: its end was lost");
+});
+
+test("#oar-raft:#67: remote MCP tasks (taskType tool) stay counted in runningCount past silence until task_ended", () => {
+  let nowMs = 0;
+  const rows = new OarTaskRows(() => nowMs);
+  assert.equal(rows.onTaskEvent({ kind: "task_started", taskId: "mcp-1", taskType: "tool", nativeType: "mcp_task" }), null, "non-agent task emits no Sub-agents row");
+  rows.onTaskEvent({ kind: "task_started", taskId: "sh-1", taskType: "shell" });
+  assert.equal(rows.runningCount(), 2);
+  assert.equal(rows.runningSubagentCount(), 0);
+
+  nowMs = 3 * BACKGROUND_TASK_SILENT_MS;
+  assert.equal(rows.runningCount(), 1, "local shell expired after silence, remote MCP task still holds idle/recycle");
+
+  assert.equal(rows.onTaskEvent({ kind: "task_ended", taskId: "mcp-1", status: "completed" }), null);
+  assert.equal(rows.runningCount(), 0, "clears once terminal task_ended arrives");
 });
 
 test("#oar-raft:#18: a child session's steps belong to the running sub-agent it names, by task id or child session", () => {
@@ -101,4 +122,76 @@ test("#proj-runtime:#58: an ended sub-agent whose child calls a tool again is fo
   // A stopped one stays stopped: a late call of its child doesn't revive it.
   rows.onTaskEvent({ kind: "task_ended", taskId: "thread-1", status: "stopped" });
   assert.equal(rows.endedTaskAtWork({ sessionId: "thread-1", agentPath: [] }), null);
+});
+
+test("#oar-raft:#61: child model events attach to nested child-session and agentPath subagents, dedup, buffer pre-start, and never reopen ended tasks", () => {
+  const rows = new OarTaskRows();
+
+  // 1. Pre-start child-session model (e.g. DSH seq=0 descriptor arriving before subagent/start) is applied on task_started.
+  assert.equal(rows.onChildModel({ sessionId: "dsh-child-1", agentPath: [], model: " deepseek-official/deepseek-flash " }), null);
+  assert.deepEqual(
+    rows.onTaskEvent({ kind: "task_started", taskId: "run-1", taskType: "agent", childSessionId: "dsh-child-1", nativeType: "spawn" }),
+    {
+      detail: "Subagent started (spawn)",
+      subagent: { taskId: "run-1", phase: "started", subagentType: "spawn", model: "deepseek-official/deepseek-flash" },
+    },
+  );
+  // Duplicate model report emits no extra row.
+  assert.equal(rows.onChildModel({ sessionId: "dsh-child-1", agentPath: [], model: "deepseek-official/deepseek-flash" }), null);
+  // Model switch on a running subagent emits one progress row with the new model.
+  assert.deepEqual(
+    rows.onChildModel({ sessionId: "dsh-child-1", agentPath: [], model: "deepseek-official/deepseek-reasoner" }),
+    {
+      detail: "Subagent working (spawn)",
+      subagent: { taskId: "run-1", phase: "progress", subagentType: "spawn", model: "deepseek-official/deepseek-reasoner" },
+    },
+  );
+  // Child step lineage carries the latest model.
+  assert.deepEqual(rows.childStepLineage({ sessionId: "dsh-child-1", agentPath: [] }), {
+    taskId: "run-1",
+    subagentType: "spawn",
+    model: "deepseek-official/deepseek-reasoner",
+  });
+
+  // 2. Same-session agentPath subagent matching toolCallId (Claude / Kimi KAP).
+  rows.onTaskEvent({ kind: "task_started", taskId: "claude-t1", taskType: "agent", toolCallId: "toolu_sub_1", nativeType: "Explore", agentPath: [] });
+  assert.deepEqual(
+    rows.onChildModel({ sessionId: "root", agentPath: ["toolu_sub_1"], model: "claude-haiku-4-5-20251001" }),
+    {
+      detail: "Subagent working (Explore)",
+      subagent: { taskId: "claude-t1", phase: "progress", parentToolUseId: "toolu_sub_1", subagentType: "Explore", model: "claude-haiku-4-5-20251001" },
+    },
+  );
+
+  // 3. Same-session agentPath fallback to taskId when toolCallId is absent.
+  rows.onTaskEvent({ kind: "task_started", taskId: "kimi-sub-1", taskType: "agent", agentPath: [] });
+  assert.deepEqual(
+    rows.onChildModel({ sessionId: "root", agentPath: ["kimi-sub-1"], model: "kimi-k2" }),
+    {
+      detail: "Subagent working",
+      subagent: { taskId: "kimi-sub-1", phase: "progress", model: "kimi-k2" },
+    },
+  );
+
+  // 4. Late model event after task_ended does NOT reopen the ended task.
+  rows.onTaskEvent({ kind: "task_ended", taskId: "run-1", status: "completed" });
+  assert.equal(rows.onChildModel({ sessionId: "dsh-child-1", agentPath: [], model: "deepseek-official/deepseek-v4" }), null);
+  assert.equal(rows.isRunning("run-1"), false);
+
+  // 5. task_started.model (Grok subagent_spawned / Codex subAgentActivity): shown immediately, deduped on matching child model, updated on change.
+  assert.deepEqual(
+    rows.onTaskEvent({ kind: "task_started", taskId: "grok-sub-1", taskType: "agent", childSessionId: "grok-child-1", nativeType: "explorer", model: "grok-4-fast" }),
+    {
+      detail: "Subagent started (explorer)",
+      subagent: { taskId: "grok-sub-1", phase: "started", subagentType: "explorer", model: "grok-4-fast" },
+    },
+  );
+  assert.equal(rows.onChildModel({ sessionId: "grok-child-1", agentPath: [], model: "grok-4-fast" }), null, "dedupes against task_started.model");
+  assert.deepEqual(
+    rows.onChildModel({ sessionId: "grok-child-1", agentPath: [], model: "grok-4" }),
+    {
+      detail: "Subagent working (explorer)",
+      subagent: { taskId: "grok-sub-1", phase: "progress", subagentType: "explorer", model: "grok-4" },
+    },
+  );
 });

@@ -19,6 +19,7 @@ import {
   externalReactionCommands,
 } from "../db/schema";
 import { evaluateFeatureFlag } from "./featureFlagService";
+import { slackEmojiByName } from "./slackEmojiCatalog";
 import { resolveExternalInstallServerGrantAuthority } from "./externalInstallServerGrantAuthority";
 import type { SlackBridgeProviderRuntime } from "./slackBridgeProviderRuntime";
 import type { SlackProviderAuthorityFence, SlackWebApiTransportResult } from "./slackProviderAdapter";
@@ -53,10 +54,10 @@ function botPresence(result: SlackWebApiTransportResult, botUserId: string, key:
   }
   const message = record(result.body.message) ? result.body.message : null;
   if (!message || !Array.isArray(message.reactions)) return false;
-  const reaction = message.reactions.find((item) => record(item) && item.name === key);
-  return record(reaction) && Array.isArray(reaction.users)
-    ? reaction.users.includes(botUserId)
-    : false;
+  return message.reactions.some((item) => record(item)
+    && typeof item.name === "string"
+    && (item.name === key || slackEmojiByName(item.name)?.slackName === key)
+    && Array.isArray(item.users) && item.users.includes(botUserId));
 }
 
 export type ExternalReactionWorkerResult =

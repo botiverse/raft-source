@@ -34,7 +34,7 @@ interface Harness {
 }
 
 async function withRunner(
-  opts: { stopHangs?: boolean; deadlineMs?: number },
+  opts: { stopHangs?: boolean; deadlineMs?: number; confirm?: { count?: number; windowMs?: number; nowMs?: () => number } },
   fn: (h: Harness) => Promise<void>,
 ): Promise<void> {
   const home = mkdtempSync(join(tmpdir(), "raft-revoked-stop-"));
@@ -83,6 +83,8 @@ async function withRunner(
       coreFactory: (_creds, h) => { hooks = h; return core; },
       exit: (code) => { order.push(`exit:${code}`); exitCodes.push(code); resolveExit(code); },
       ...(opts.deadlineMs !== undefined ? { machineKeyRevokedStopDeadlineMs: opts.deadlineMs } : {}),
+      // Confirmation is its own test below; the stop tests confirm on the first answer.
+      terminalRejectionConfirm: opts.confirm ?? { count: 1, windowMs: 0 },
     });
     assert.ok(hooks, "the runner hands its hooks to the core");
     await fn({ home, hooks, order, stops, traces, exited, exitCodes, agents, finishStop: () => finishStop() });
@@ -102,7 +104,7 @@ test("the deadline covers one agent stop (10 s grace + 5 s confirm) with margin"
   assert.ok(MACHINE_KEY_REVOKED_STOP_DEADLINE_MS <= 30_000);
 });
 
-for (const reason of ["computer_revoked", "computer_machine_unlinked"] as const) {
+for (const reason of ["computer_revoked", "computer_machine_unlinked", "server_not_found"] as const) {
   test(`a terminal 401 ${reason} stops every agent before exit 77`, async () => {
     await withRunner({}, async (h) => {
       h.hooks.onHandshakeRejected({ statusCode: 401, reason });
@@ -124,6 +126,68 @@ for (const reason of ["computer_revoked", "computer_machine_unlinked"] as const)
     });
   });
 }
+
+for (const reason of ["server_not_found", "computer_machine_unlinked"] as const) {
+  test(`${reason} stops only after 3 identical answers across 5 minutes; a connection in between starts over`, async () => {
+    let now = 0;
+    await withRunner({ confirm: { nowMs: () => now } }, async (h) => {
+      h.hooks.onHandshakeRejected({ statusCode: 401, reason });
+      now = 60_000;
+      h.hooks.onHandshakeRejected({ statusCode: 401, reason });
+      now = 200_000;
+      h.hooks.onHandshakeRejected({ statusCode: 401, reason });
+      await settle();
+      assert.deepEqual(h.order, [], "3 answers inside 5 minutes: still retrying, agents untouched");
+      assert.equal(await readTerminalUnlinked(h.home, SERVER, MACHINE), null, "no terminal marker yet");
+
+      h.hooks.onConnect();
+      now = 301_000;
+      h.hooks.onHandshakeRejected({ statusCode: 401, reason });
+      await settle();
+      assert.deepEqual(h.order, [], "a connection in between started the count over");
+
+      now = 400_000;
+      h.hooks.onHandshakeRejected({ statusCode: 401, reason });
+      now = 601_000;
+      h.hooks.onHandshakeRejected({ statusCode: 401, reason });
+      assert.equal(await h.exited, 77, "3 answers in a row across 5 minutes: stop");
+      assert.equal((await readTerminalUnlinked(h.home, SERVER, MACHINE))?.reason, reason);
+    });
+  });
+}
+
+test("the window alone is not enough: 2 answers 6 minutes apart keep retrying", async () => {
+  let now = 0;
+  await withRunner({ confirm: { nowMs: () => now } }, async (h) => {
+    h.hooks.onHandshakeRejected({ statusCode: 401, reason: "server_not_found" });
+    now = 360_000;
+    h.hooks.onHandshakeRejected({ statusCode: 401, reason: "server_not_found" });
+    await settle();
+    assert.deepEqual(h.order, []);
+  });
+});
+
+test("a different terminal answer starts the count over", async () => {
+  let now = 0;
+  await withRunner({ confirm: { nowMs: () => now } }, async (h) => {
+    h.hooks.onHandshakeRejected({ statusCode: 401, reason: "server_not_found" });
+    now = 100_000;
+    h.hooks.onHandshakeRejected({ statusCode: 401, reason: "server_not_found" });
+    now = 200_000;
+    h.hooks.onHandshakeRejected({ statusCode: 401, reason: "computer_machine_unlinked" });
+    now = 400_000;
+    h.hooks.onHandshakeRejected({ statusCode: 401, reason: "server_not_found" });
+    await settle();
+    assert.deepEqual(h.order, [], "server_not_found restarted at 400k: 1 answer, 0 minutes");
+  });
+});
+
+test("computer_revoked still stops on the first answer, whatever the confirmation", async () => {
+  await withRunner({ confirm: { nowMs: () => 0 } }, async (h) => {
+    h.hooks.onHandshakeRejected({ statusCode: 401, reason: "computer_revoked" });
+    assert.equal(await h.exited, 77);
+  });
+});
 
 test("a stop that outlives the deadline still exits 77 at the deadline", async () => {
   await withRunner({ stopHangs: true, deadlineMs: 100 }, async (h) => {
@@ -164,6 +228,7 @@ test("a socket close (4004/4001, deploy, key rotation) or a non-terminal rejecti
     h.hooks.onHandshakeRejected({ statusCode: 401, reason: null });
     h.hooks.onHandshakeRejected({ statusCode: 403, reason: "computer_revoked" });
     h.hooks.onHandshakeRejected({ statusCode: 503, reason: null });
+    h.hooks.onHandshakeRejected({ statusCode: 503, reason: "server_not_found" });
     await settle();
     assert.deepEqual(h.order, [], "no stop, no exit: the daemon keeps reconnecting");
     assert.equal(h.agents.length, 2, "agents keep running");

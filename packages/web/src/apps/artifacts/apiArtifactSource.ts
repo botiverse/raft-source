@@ -1,6 +1,6 @@
 import axios from "axios";
 import type { AxiosRequestConfig } from "axios";
-import { artifactFileType, artifactPublicPaths, artifactWebPaths, asArtifactCommentDraftId, asFirstPartyAppId, asFirstPartyObjectId, asFirstPartyObjectKind, mentionAudiencePaths, objectWebPaths } from "@botiverse/raft-shared";
+import { artifactFileType, artifactPublicPaths, artifactWebPaths, asArtifactCommentDraftId, asFirstPartyAppId, asFirstPartyObjectId, asFirstPartyObjectKind, mentionAudiencePaths, objectWebPaths, showableRefusalSentence } from "@botiverse/raft-shared";
 import type {
   ArtifactCommentImage,
   ArtifactId,
@@ -10,6 +10,7 @@ import type {
   ArtifactPublicMeta,
   ArtifactPublicView,
   ArtifactPresence,
+  ArtifactReviewDraftSent,
   ArtifactReviewRejected,
   ArtifactReviewSubmitted,
   ArtifactViewerData,
@@ -76,10 +77,13 @@ function route(path: string): string {
 
 function apiErrorOf(error: unknown): unknown {
   if (!axios.isAxiosError(error) || !error.response) return error;
-  const data = error.response.data as { code?: unknown; details?: unknown } | undefined;
+  const data = error.response.data as { code?: unknown; details?: unknown; error?: unknown } | undefined;
   // Core's own limits (the message limit on sending) answer 429 without a code.
   const code = data && typeof data.code === "string" ? data.code : error.response.status === 429 ? "RATE_LIMITED" : "HTTP_ERROR";
   const answer: ArtifactApiError = { status: error.response.status, code };
+  const status = error.response.status;
+  const sentence = status >= 400 && status < 500 ? showableRefusalSentence(data?.error) : null;
+  if (sentence) answer.sentence = sentence;
   if (data && typeof data.details === "object" && data.details !== null) {
     answer.details = data.details as ArtifactApiError["details"];
   }
@@ -145,6 +149,9 @@ function rejectionDetailsOk(code: ArtifactReviewRejected["code"], details: unkno
   }
 }
 
+// refusal-ok: the review submit's 422 rejection is a typed contract (ArtifactReviewRejected,
+// shared artifacts contract); this set only checks a body against it (its code and the shape of
+// that code's details) before the review reads it, and anything else is thrown as any error.
 /** Every code ArtifactReviewRejected can carry (never FORBIDDEN; COMMENT_NOT_FOUND: a reply draft's comment deleted). */
 const REVIEW_REJECT_CODES: Readonly<Record<ArtifactReviewRejected["code"], true>> = {
   INVALID_REQUEST: true,
@@ -287,6 +294,16 @@ export const apiArtifactSource: ArtifactSource = {
   },
   async deleteReviewDraft(id, draftId) {
     await send<void>("DELETE", artifactWebPaths.reviewDraft(id, draftId));
+  },
+  async sendReviewDraft(id, draftId) {
+    try {
+      const { data } = await api.request<ArtifactReviewDraftSent>({ method: "POST", url: route(artifactWebPaths.reviewDraftSend(id, draftId)) });
+      return data;
+    } catch (error) {
+      const rejected = rejectedOf(error);
+      if (rejected) return rejected;
+      throw apiErrorOf(error);
+    }
   },
   async discardReviewDrafts(id) {
     await send<void>("DELETE", artifactWebPaths.reviewDrafts(id));

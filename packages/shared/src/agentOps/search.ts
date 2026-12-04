@@ -10,7 +10,7 @@ import { formatAgentMessages } from "../agentMessageText";
 import { formatArtifactsAlsoMatch } from "../agentText/artifacts";
 import { formatAgentSearchResults } from "../agentText/search";
 import { artifactsMatchQuery, probeWithin } from "./artifacts";
-import { hintStep, RAFT_HINTS, type RaftHintOptions } from "./hint";
+import { formatHint, hintStep, RAFT_HINTS, type RaftHintOptions } from "./hint";
 import { projectRaftMessage, toAgentMessageLike, type RaftMessage } from "./message";
 import { failureFromClientResult, failureOutcome, opError, validateOpRequest, type RaftNextStep, type RaftOutcome } from "./outcome";
 import { requestSchema } from "./requestSchema";
@@ -45,8 +45,22 @@ export const searchMessagesRequestSchema = lazySchema("searchMessagesRequestSche
   cursor: z.string().optional().describe("A previous page's nextCursor, unchanged; continues a recent-sort search exactly (use instead of offset)."),
 })));
 
-export const resolveMessageRequestSchema = lazySchema("resolveMessageRequestSchema", () => requestSchema<{ messageId: string }>()(z.object({
+/** Where a page of a long message body sits (UTF-8 bytes): `next` is where the rest starts, null at the end. */
+export interface RaftMessageBodyPage {
+  from: number;
+  next: number | null;
+  totalBytes: number;
+}
+
+export interface ResolveMessageRequest {
+  messageId: string;
+  /** Where to read the body from: 0, or the `from` a page's next step gave (a long body is read a page at a time). */
+  from?: number;
+}
+
+export const resolveMessageRequestSchema = lazySchema("resolveMessageRequestSchema", () => requestSchema<ResolveMessageRequest>()(z.object({
   messageId: z.string().describe("Full or short message id."),
+  from: z.number().int().nonnegative().optional().describe("Read the body from this point: the `from` of the previous page's next step. Omit for the start."),
 })));
 
 export const reactRequestSchema = lazySchema("reactRequestSchema", () => requestSchema<ReactRequest>()(z.object({
@@ -193,21 +207,43 @@ export async function searchMessages(
   };
 }
 
+/**
+ * One message by id. A body over one page (AGENT_READ_PAGE_MAX_BYTES) is read
+ * a page at a time, as `raft message resolve --from` reads it: `bodyPage`
+ * says where this page sits, and the next step reads the rest. Only the page
+ * that reaches the end counts the message as read (the Server's read
+ * position, the Computer's and the CLI's ledgers).
+ */
 export async function resolveMessage(
   client: Pick<AgentApiClient, "messages">,
-  request: { messageId: string },
+  request: ResolveMessageRequest,
   options: RaftHintOptions = {},
-): Promise<RaftOutcome<RaftMessage, "message">> {
+): Promise<RaftOutcome<RaftMessage & { bodyPage?: RaftMessageBodyPage }, "message" | "continues">> {
   const invalid = validateOpRequest(resolveMessageRequestSchema, request); if (invalid) return invalid;
   if (!request.messageId?.trim()) return failureOutcome(opError("INVALID_REQUEST", { message: "A message id is required." }));
-  const result = await client.messages.resolve({ msgId: request.messageId as never });
+  // `from` is always sent (0 at first), so the Server pages the body for
+  // this caller instead of noting in it that the rest can't be read.
+  const result = await client.messages.resolve({ msgId: request.messageId as never }, { from: String(request.from ?? 0) });
   if (!result.ok) return failureFromClientResult(result);
   const message = projectRaftMessage(result.data.message, options.hints);
   if (!message) return failureOutcome(opError("INVALID_RESPONSE", { message: "The resolved message carries no conversation identity." }));
+  const page = result.data.body_page;
+  const bodyPage: RaftMessageBodyPage | undefined = page ? { from: page.from, next: page.next, totalBytes: page.total_bytes } : undefined;
+  if (bodyPage && bodyPage.next !== null) {
+    const messageId = message.id ?? request.messageId;
+    const rest = RAFT_HINTS.messageResolveFrom({ messageId, from: bodyPage.next });
+    return {
+      ok: true,
+      state: "continues",
+      data: { ...message, bodyPage },
+      next: hintStep("read_rest", rest, "The body goes on past this page; only the page that reaches its end counts the message as read.", options.hints, { messageId, from: bodyPage.next }),
+      text: `${formatAgentMessages([toAgentMessageLike(message.raw)], options.hints)}\nMessage continues. Rest: ${formatHint(rest, options.hints)}`,
+    };
+  }
   return {
     ok: true,
     state: "message",
-    data: message,
+    data: bodyPage ? { ...message, bodyPage } : message,
     next: hintStep(
       "read_target",
       RAFT_HINTS.messageRead({ target: message.target, around: { shown: message.shortId ?? request.messageId, id: message.id ?? request.messageId } }),

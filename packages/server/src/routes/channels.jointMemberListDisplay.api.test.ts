@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { eq, sql } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import { apiTest } from "../test/integration/apiTest";
 import { servers } from "../db/schema";
 import { createAgent } from "../services/agentService";
@@ -21,7 +21,8 @@ apiTest("computed joint member list groups by the viewed server and tags only cu
   const b = await seed.server({ owner: ownerB, name: "Bravo", members: [bob, ebby] });
   const c = await seed.server({ owner: ownerC, name: "Charlie", members: [dana] });
   await seedBoundGuest({ serverId: b.id, userId: gus.id }, db);
-  await db.update(servers).set({ plan: "founder" }).where(eq(servers.id, a.id));
+  // Paid: B's Guest channel is already its one Free external channel.
+  await db.update(servers).set({ plan: "founder" }).where(inArray(servers.id, [a.id, b.id]));
   const made = await createJointChannel({
     hostServerId: a.id,
     createdByUserId: ownerA.id,

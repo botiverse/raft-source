@@ -18,6 +18,7 @@ import {
   __setFcmPushProviderForTests,
   fcmAlertMessage,
   fcmBackgroundMessage,
+  fcmProbeMessage,
   fcmTransport,
   mobilePushConversationKey,
 } from "./fcm";
@@ -265,6 +266,17 @@ test("sync and retract are NORMAL data messages with string values (HIGH only fo
   assertAllStrings(all.data);
 });
 
+test("a reachability probe is a silent NORMAL data message with ttlSeconds=0", () => {
+  const probeId = "11111111-2222-4333-8444-555555555555";
+  const message = fcmProbeMessage(probeId);
+  assert.deepEqual(message, {
+    data: { type: "probe", probeId },
+    priority: "NORMAL",
+    ttlSeconds: 0,
+  });
+  assertAllStrings(message.data);
+});
+
 test("the transport hands the registration and message to the provider and classifies its errors", async () => {
   const inputs: FcmDeliveryInput[] = [];
   let failure: Error | null = null;
@@ -366,6 +378,18 @@ test("configured FCM provider sends an HTTP v1 data message with the message pri
   assert.deepEqual(JSON.parse(requests[1].body).message.android, { priority: "NORMAL", ttl: "3600s" });
   assert.equal("priority" in JSON.parse(requests[1].body).message.data, false, "android.priority is not a data key");
 
+  await provider.send({ ...input, message: fcmProbeMessage("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee") });
+  assert.deepEqual(JSON.parse(requests[2].body), {
+    message: {
+      fid: FCM_TOKEN,
+      data: { type: "probe", probeId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" },
+      android: { priority: "NORMAL", ttl: "0s" },
+    },
+  }, "ttlSeconds=0 sends android.ttl '0s' so expired probes never arrive late");
+
+  await provider.send({ ...input, message: { data: { type: "sync" }, priority: "NORMAL", ttlSeconds: 120 } });
+  assert.deepEqual(JSON.parse(requests[3].body).message.android, { priority: "NORMAL", ttl: "120s" });
+
   nextResponse = {
     statusCode: 404,
     body: JSON.stringify({
@@ -466,6 +490,25 @@ test("a very long notification fits the FCM data limit; the identity keys are ke
   assert.equal(message.data.routeUrl, built.routeUrl);
   assert.ok(message.data.title.length > 0 && message.data.body.length > 0);
   assert.equal(fcmAlertMessage(channelNotification(), 1).data.body, "Alice: hello", "within the budget nothing is cut");
+});
+
+test("sampled deliveryId travels in FCM data, survives truncation, and is absent when unsampled", () => {
+  const deliveryId = "11111111-2222-4333-8444-555555555555";
+  const built = channelNotification();
+  const unsampled = fcmAlertMessage(built, 1);
+  const explicitUndefined = fcmAlertMessage(built, 1, { deliveryId: undefined });
+  assert.equal("deliveryId" in unsampled.data, false, "unsampled FCM data omits deliveryId completely");
+  assert.equal(JSON.stringify(unsampled.data), JSON.stringify(explicitUndefined.data), "byte-for-byte identical when unsampled");
+
+  const sampled = fcmAlertMessage(built, 1, { deliveryId });
+  assert.equal(sampled.data.deliveryId, deliveryId);
+  assertAllStrings(sampled.data);
+
+  const oversized = fcmAlertMessage(oversizedTaskNotification(), 99, { serverBadge: 12, deliveryId });
+  const size = Buffer.byteLength(JSON.stringify(oversized.data), "utf8");
+  assert.ok(size <= FCM_DATA_MAX_BYTES, `oversized FCM data with deliveryId is ${size} bytes`);
+  assert.equal(oversized.data.deliveryId, deliveryId, "shrinkTextToFit preserves deliveryId while shrinking text");
+  assertAllStrings(oversized.data);
 });
 
 test("the boot prefetch runs the token exchange once and the first send reuses it", async () => {

@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import { useIntl } from "react-intl";
 import { useLocation } from "react-router-dom";
 import type { CSSProperties } from "react";
@@ -5,6 +6,10 @@ import { AppShellSidebarSlot } from "@botiverse/raft-ui";
 import { ConversationLoading, ThreadSkeleton } from "../../boot/bootSkeletons";
 import { COLUMN_BOUNDS } from "../../lib/panelBounds";
 import { useColumnWidth } from "../../store/columnWidthStore";
+import { channelsTable, meTable, serversTable, useLocalTableRows } from "../../store/localTables";
+import { localTableSession } from "../../store/localTables/storeWriters";
+import { getPinnedServerViewId } from "../../host/serverViews";
+import { serverPersistence } from "../../store/serverPersistenceRegistry";
 import { useServerStore } from "../../store/serverStore";
 import { LeftRail } from "./LeftRail";
 import { PendingHomeBar, PendingMobileTabBar } from "./PendingMobileChrome";
@@ -17,7 +22,8 @@ import { accessTokenSubject } from "../../utils/hostAccessTokenSync";
 import { SIDEBAR_REGION_ID, useSidebarSlotHidden } from "./sidebarToggle";
 import { OfflineChannelRows, OfflineMessagesNotice, OfflineReasonNotice } from "./OfflineServerParts";
 import type { OfflineFrame } from "./OfflineServerParts";
-import { ShellOfflineContext } from "./shellPending";
+import { ShellOfflineContext, ShellPreviewServerContext } from "./shellPending";
+import { filterSidebarChannelsByMembership, readSidebarJoinedChannelsOnly } from "./sidebarChannelVisibility";
 
 /** The server path prefix of a URL (`/s/<slug>`), or "" off a server page. */
 function pathBaseOf(pathname: string): string {
@@ -84,13 +90,45 @@ export function PendingServerLayout({ prerender = false, offline }: {
     return row?.id ?? null;
   });
   const userId = useAuthStore((s) => s.user?.id ?? accessTokenSubject(s.accessToken));
-  const layout = shellRouteLayout(layoutPath, pathBase, { isDesktop, searchSlotOpen: false, guest });
+  // Display-only local frame while an online boot waits on /auth/me or /servers:
+  // read-only from device tables scoped to the stored session (same boundary as
+  // OfflineServerLayout — zero auth store user, zero socket, zero writes, never message text).
+  const previewUserId = !prerender && !offline ? localTableSession() : null;
+  const previewUserScope = useMemo(() => (previewUserId ? { userId: previewUserId } : null), [previewUserId]);
+  const localMeRows = useLocalTableRows(meTable, previewUserScope);
+  const localMeConfirmed = previewUserId !== null && localMeRows[0]?.id === previewUserId;
+  const localServers = useLocalTableRows(serversTable, localMeConfirmed ? previewUserScope : null);
+  const previewServer = useMemo(() => {
+    if (!localMeConfirmed || localServers.length === 0) return null;
+    if (slug) return localServers.find((row) => row.slug === slug) ?? null;
+    const pinnedId = getPinnedServerViewId();
+    if (pinnedId !== null) return localServers.find((row) => row.id === pinnedId) ?? null;
+    const lastSlug = serverPersistence.readLastServerSlug();
+    return lastSlug ? localServers.find((row) => row.slug === lastSlug) ?? null : null;
+  }, [localMeConfirmed, localServers, slug]);
+  const previewChannelScope = useMemo(
+    () => (localMeConfirmed && previewUserId && previewServer ? { userId: previewUserId, serverId: previewServer.id } : null),
+    [localMeConfirmed, previewServer, previewUserId],
+  );
+  const rawPreviewChannels = useLocalTableRows(channelsTable, previewChannelScope);
+  const previewChannels = useMemo(
+    () => (previewServer
+      ? filterSidebarChannelsByMembership(
+          rawPreviewChannels.filter((channel) => !channel.archivedAt),
+          readSidebarJoinedChannelsOnly(previewServer.id),
+        )
+      : []),
+    [previewServer, rawPreviewChannels],
+  );
+  const effectiveGuest = guest || (Boolean(previewServer) && previewServer?.role === "guest");
+  const layout = shellRouteLayout(layoutPath, pathBase, { isDesktop, searchSlotOpen: false, guest: effectiveGuest });
   const sidebarInline = layout.mobileShowSidebarInline;
   const sidebarHidden = useSidebarSlotHidden(layout.collapseColumn);
   const thread = !offline && (prerender === true || new URLSearchParams(search).has("thread"));
   const threadWidth = useColumnWidth("thread");
   const threadStyle = { "--thread-panel-width": `${threadWidth}px` } as CSSProperties;
   const loading = formatMessage({ id: "common.loading" });
+  const displayChannels = offline ? offline.channels : previewChannels.length > 0 ? previewChannels : null;
 
   const frame = (
     <ShellFrame
@@ -119,10 +157,10 @@ export function PendingServerLayout({ prerender = false, offline }: {
             {offline && showTopBar === false ? <OfflineReasonNotice /> : null}
             {/* The loaded sidebar's entries and sections, so its rows replace
                 these without moving. */}
-            {offline ? (
-              <OfflineChannelRows channels={offline.channels} />
+            {displayChannels ? (
+              <OfflineChannelRows channels={displayChannels} />
             ) : (
-              <PendingSidebarSkeleton userId={userId} serverId={serverId} phone={!isDesktop} />
+              <PendingSidebarSkeleton userId={userId} serverId={serverId ?? previewServer?.id ?? null} phone={!isDesktop} />
             )}
           </ShellSidebarColumn>
         </AppShellSidebarSlot>
@@ -148,5 +186,7 @@ export function PendingServerLayout({ prerender = false, offline }: {
       after={layout.mobileTabRoot ? <PendingMobileTabBar selected={layout.mobileTabRoot} /> : null}
     />
   );
-  return offline ? <ShellOfflineContext.Provider value={offline}>{frame}</ShellOfflineContext.Provider> : frame;
+  if (offline) return <ShellOfflineContext.Provider value={offline}>{frame}</ShellOfflineContext.Provider>;
+  if (previewServer) return <ShellPreviewServerContext.Provider value={previewServer}>{frame}</ShellPreviewServerContext.Provider>;
+  return frame;
 }

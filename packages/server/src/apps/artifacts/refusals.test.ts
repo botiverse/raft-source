@@ -26,7 +26,7 @@ import {
   versionNotFound,
   type ArtifactApiError,
 } from "./apiCommon";
-import { INTERNAL_ROUTE_NOT_FOUND, WORKER_UNAUTHORIZED } from "./checkRoutes";
+import { WORKER_UNAUTHORIZED } from "./checkRoutes";
 import type { ArtifactManageRefusal } from "./manage";
 import { TITLE_REQUIRED_ERROR } from "./publish";
 import { ALREADY_SAVED_ERROR, ATTACHMENT_NOT_FOUND_ERROR, attachmentTooLargeError } from "./save";
@@ -101,8 +101,7 @@ test("access refusals: one body for every reason, the same sentence on the agent
   assertRefusal(fail(400, imageNotClaimable("f1")), "IMAGE_NOT_FOUND (agent)");
   assertWebRefusal(webFail(400, webImageNotClaimable("f1")), "IMAGE_NOT_FOUND (web)");
 
-  // The Workers' routes: one 401 and one 404 for every route and reason.
-  assert.equal(refusalSentenceProblem(INTERNAL_ROUTE_NOT_FOUND.error), null);
+  // The Workers' routes: one 401 for every route and reason (their 404 is core's unknown-route answer).
   assert.equal(refusalSentenceProblem(WORKER_UNAUTHORIZED.error), null);
 });
 

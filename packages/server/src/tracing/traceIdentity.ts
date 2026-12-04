@@ -20,15 +20,19 @@ const ID_HASH_HEX_CHARS = 16;
 // embeds a user id; counted per key, never resolved back.
 // conversation_id_hash: a channel/DM/thread id in the agent-context return
 // event (agentContextReturnTrace.ts), the agent send's message.sent event
-// (routes/internal.ts), message forward's terminal event (messageForwardTrace.ts)
-// and the external agent inbox pull event (messageService.ts);
+// (routes/internal.ts), message forward's terminal event (messageForwardTrace.ts),
+// the external agent inbox pull event (messageService.ts) and the asked
+// `channelId` of a message context not found (message_context.not_found,
+// routes/messages.ts);
 // counted per conversation, never resolved.
 // message_id_hash: the message a link-preview read refused or failed on
 // (routes/messages.ts), and the message an agent send created (message.sent,
-// routes/internal.ts), and a forward's single source message (messageForwardTrace.ts);
+// routes/internal.ts), a forward's single source message (messageForwardTrace.ts),
+// and the asked id of a message context not found (message_context.not_found,
+// routes/messages.ts; a short id hashes as given, id_kind says which);
 // found from a known id with trace:agent-id-hash --kind message.
 // job_id_hash: a channel conversion job, on the conversion worker's per-job
-// event (server.channel_conversion_worker.job, channelConversionWorker.ts);
+// event (server.channel_conversion_worker.job, channelConversionTasks.ts);
 // found from a known id with trace:agent-id-hash --kind job.
 // launch_id_hash: an agent launch (the daemon's launch id), on the wake
 // breaker's events (wake.start_failure, wake.runtime_action_required,
@@ -40,7 +44,9 @@ const ID_HASH_HEX_CHARS = 16;
 // feedback_reporter_hash: the user who submitted product feedback, as the
 // inbox object ref of the triage notice (productFeedbackTriageNotice.ts) so
 // one person's submissions share one inbox row; never the raw user id.
-export type TraceIdentityKind = "agent_id_hash" | "server_id_hash" | "stale_cache_key_hash" | "conversation_id_hash" | "machine_id_hash" | "message_id_hash" | "feedback_reporter_hash" | "job_id_hash" | "launch_id_hash" | "context_id_hash";
+// installation_id_hash: a mobile push installation id on FCM reachability probe
+// trace events (services/notifications/fcmProbe.ts); never the raw installation id.
+export type TraceIdentityKind = "agent_id_hash" | "server_id_hash" | "stale_cache_key_hash" | "conversation_id_hash" | "machine_id_hash" | "message_id_hash" | "feedback_reporter_hash" | "job_id_hash" | "launch_id_hash" | "context_id_hash" | "installation_id_hash";
 
 let cachedRoot: string | null = null;
 const cachedKeys = new Map<TraceIdentityKind, Buffer>();

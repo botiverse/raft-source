@@ -1,3 +1,4 @@
+import { isRuntimeRetired } from "@botiverse/raft-shared";
 import type { AgentActivityDetailKind, AgentBlockedReason, AgentStatus } from "@botiverse/raft-shared";
 
 /**
@@ -16,13 +17,22 @@ import type { AgentActivityDetailKind, AgentBlockedReason, AgentStatus } from "@
  *   agent has not stopped: it starts again by itself when the Computer is back
  *   and its messages wait, so it reads "Computer offline", never "Stopped"
  *   (raft-design identity-and-presence, An agent on an offline computer).
+ * - `runtime_retired`: the server sets `blockedReason` while the agent's
+ *   runtime is retired (old Kimi CLI, Gemini CLI, Copilot CLI) and refuses
+ *   every start; its messages wait unread. Only its owner's runtime switch gets
+ *   it out, so it reads "Change runtime" on the error light, never "Offline". Only
+ *   while the agent's runtime (when known) is still a retired one: a saved
+ *   switch updates the runtime before the list is read again.
  */
-export type AgentBlockedState = "computer_too_old" | "computer_access_revoked" | "computer_offline";
+export type AgentBlockedState = "computer_too_old" | "computer_access_revoked" | "computer_offline" | "runtime_retired";
 
 export function agentBlockedState(
   blockedReason: AgentBlockedReason | null | undefined,
+  runtime?: string | null,
 ): AgentBlockedState | null {
   switch (blockedReason) {
+    case "runtime_retired":
+      return runtime == null || isRuntimeRetired(runtime) ? "runtime_retired" : null;
     case "computer_access_revoked":
       return "computer_access_revoked";
     case "computer_version_unsupported":

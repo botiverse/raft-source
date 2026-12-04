@@ -121,7 +121,8 @@ export type ComputerApiEvent =
   // Under the external installer: some runners were ready, the rest never came (acceptPartialReady).
   | { kind: "start.partial_ready"; ready: Map<string, number>; managedTargets: string[]; notReady: string[] }
   // Unscoped start left out attachments the server has unlinked.
-  | { kind: "start.skipped_unlinked"; serverIds: string[] }
+  // `deletedServerLabels`: those whose server was deleted (`server_not_found`), by server id → `/<slug>`.
+  | { kind: "start.skipped_unlinked"; serverIds: string[]; deletedServerLabels: Record<string, string> }
   | { kind: "start.aborted"; servicePid: number; managedTargets: string[]; ready: Map<string, number> }
 
   // Best-effort host lifecycle (macOS owner record / leftover LaunchAgent

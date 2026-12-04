@@ -52,3 +52,11 @@ export function hasUnlinkedComputerHandshake(logTail: string): boolean {
     logTail.includes('"slock_reason":"computer_machine_unlinked"')
   );
 }
+
+/** The runner's handshake was refused because its server was deleted (401 `server_not_found`). */
+export function hasDeletedServerHandshake(logTail: string): boolean {
+  return (
+    logTail.includes("slock_reason=server_not_found") ||
+    logTail.includes('"slock_reason":"server_not_found"')
+  );
+}

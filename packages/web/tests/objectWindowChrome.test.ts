@@ -121,4 +121,5 @@ test("the window controls stop above the head's seam, so the line runs under the
   assert.equal(titleBarOverlayHeight(headRow(40, "1px")), 39, "a window under 600px tall: every head is 40px");
   assert.equal(titleBarOverlayHeight(headRow(44, "0.5px")), 43, "a hairline is never covered either");
   assert.equal(titleBarOverlayHeight(headRow(44, "0px")), 44, "a head with no seam keeps its full height");
+  assert.equal(titleBarOverlayHeight(headRow(36, "0px")), 36, "the Artifact window's frame bar (no seam): the traffic lights centre at y 11");
 });

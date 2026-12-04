@@ -5,6 +5,7 @@ import { PanelToggleAction } from "@botiverse/raft-ui";
 
 import Tooltip from "../ui/Tooltip";
 import { RowRegionContext, toggleRowExpand, useRowExpand } from "./rowPlanStore";
+import { trackConversationHeaderAction } from "../../analytics/entries";
 
 /**
  * #189 rule 5: a region's Expand, the same in every head (Tasks, Files, the Artifact, the profile, the thread, whose
@@ -17,14 +18,24 @@ import { RowRegionContext, toggleRowExpand, useRowExpand } from "./rowPlanStore"
  * one column, and always on the column expanded, so it can come back (rowPlanStore `useRowExpand`); none where the
  * row isn't planned (a phone: the panel already fills the screen). `region` defaults to the panel's (RowRegionContext).
  */
-export function RowExpandAction({ region, testId, onExpand }: { region?: string; testId?: string; /** Called when it expands (not when it restores): the Artifact's `maximize` event. */ onExpand?: () => void }) {
+export function RowExpandAction({ region, testId, onExpand, conversation, compact = false }: {
+  region?: string;
+  testId?: string;
+  /** Called when it expands (not when it restores): the Artifact's `maximize` event. */
+  onExpand?: () => void;
+  /** A conversation or thread header's: each press records conversation_header_action_selected expand / restore. */
+  conversation?: "channel" | "dm" | "thread";
+  /** That header was folded (its `compact`). */
+  compact?: boolean;
+}) {
   const contextRegion = useContext(RowRegionContext);
   const own = region ?? contextRegion ?? "";
   const { shown, pressed } = useRowExpand(own);
   const toggle = useCallback(() => {
     if (!pressed) onExpand?.();
+    if (conversation) trackConversationHeaderAction(pressed ? "restore" : "expand", "header", conversation, compact);
     toggleRowExpand(own);
-  }, [onExpand, own, pressed]);
+  }, [compact, conversation, onExpand, own, pressed]);
   if (!shown) return null;
   return <ExpandToggleAction pressed={pressed} onPressedChange={toggle} testId={testId ?? `row-expand-${own}`} />;
 }

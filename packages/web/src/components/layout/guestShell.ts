@@ -7,7 +7,6 @@ import { useChannelSideCardStore } from "../../store/channelSideCardStore";
 import { useChannelStore } from "../../store/channelStore";
 import { findStoredChannel } from "../../store/storedChannel";
 import { useServerStore } from "../../store/serverStore";
-import { TASK_V2_CONVERSATIONS_FLAG_KEY, useServerFeatureFlag } from "../../store/serverFeatureFlags";
 import { isGuestHomePath } from "./shellRouteLayout";
 
 /** Whether the caller is a Guest of the current Server. */
@@ -33,7 +32,6 @@ function decodedSegment(segment: string): string | null {
 export function useGuestHome(pathBase: string | null): { guest: boolean; overlayOpen: boolean } {
   const location = useLocation();
   const guest = useIsGuest();
-  const taskV2 = useServerFeatureFlag(TASK_V2_CONVERSATIONS_FLAG_KEY).enabled;
   const sideCardOpen = useChannelSideCardStore((s) => s.open.tasks || s.open.files);
   const artifactsEnabled = useWorkspaceArtifactsEnabled();
   const artifactConversationId = useArtifactViewerStore((s) => s.open?.conversationId ?? null);
@@ -41,7 +39,7 @@ export function useGuestHome(pathBase: string | null): { guest: boolean; overlay
   const trimmedPath = location.pathname.replace(/\/+$/, "");
   const channelId = decodedSegment(trimmedPath.slice(`${pathBase}/channel/`.length));
   const chatTab = new URLSearchParams(location.search).get(CHAT_TAB_QUERY_PARAM);
-  const cardOpen = taskV2 && (sideCardOpen || chatTab === "tasks" || chatTab === "files");
+  const cardOpen = sideCardOpen || chatTab === "tasks" || chatTab === "files";
   const artifactOpen = artifactsEnabled && channelId !== null && artifactConversationId === channelId;
   return { guest, overlayOpen: cardOpen || artifactOpen };
 }

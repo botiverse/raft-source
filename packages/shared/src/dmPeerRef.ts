@@ -15,6 +15,11 @@ export type DmPeerKind = "agent" | "human";
 
 export const DM_PEER_KINDS: readonly DmPeerKind[] = ["agent", "human"];
 export const DM_PEER_KIND_SEPARATOR = "~";
+/**
+ * A thread target's suffix, as the server's parseChannelRef reads it: the
+ * root message's short id (8 hex) or its full id, after the last colon.
+ */
+export const THREAD_TARGET_SUFFIX_RE = /:([0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?)$/i;
 export const DM_PEER_KIND_SUFFIX_PATTERN = String.raw`~(?:agent|human)`;
 
 export type ParsedDmPeerRef =

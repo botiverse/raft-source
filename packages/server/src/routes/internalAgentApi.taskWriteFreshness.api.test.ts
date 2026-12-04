@@ -13,7 +13,6 @@ import { createAgent } from "../services/agentService";
 import { addAgent, addHuman, createChannel, getAgentLegacyReadCursor, getOrCreateThreadForChannel } from "../services/channelService";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import * as attestedSendService from "../services/attestedSendService";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 
 // A task write runs the send's freshness check against the conversation its
 // result lands in (shared agentWriteLanding.ts): the task's own conversation
@@ -66,7 +65,6 @@ async function seedFixture(baseUrl: string): Promise<Fixture> {
     profileSetupCompletedAt: new Date(),
   }).returning();
   const server = await createServer("Task Write Freshness", `task-write-freshness-${suffix}`, owner.id);
-  await enableTaskV2ConversationsForServer(server.id);
   const agent = await createAgent(server.id, "BoardBot", { runtime: "claude", model: "sonnet" });
   const channel = await createChannel(server.id, "board");
   await addHuman(channel.id, owner.id);
@@ -545,6 +543,40 @@ test("create from a reply inside a thread: checked on that thread; the rerun cov
   assertApplied(await createFrom(app.baseUrl, f, seen.id, "backoff note", { seenFor: "source_thread", seenUpToSeq: held.body.seenUpToSeq }));
   const created = await getDb().select().from(tasks).where(and(eq(tasks.channelId, f.channelId), eq(tasks.title, "backoff note")));
   assert.equal(created.length, 1);
+});
+
+// The CLI's continuation pilot sends one idempotency key on every attempt of
+// a create, the held one included: a hold records nothing under the key, so
+// the identical request after it creates the tasks (one transaction for the
+// whole batch), and the key again answers with that first response.
+test("a held create under a key records nothing; the rerun with the same key creates the batch once, and a repeat replays its task refs", async ({ app }) => {
+  const f = await seedFixture(app.baseUrl);
+  const asked = await humanPost(app.baseUrl, f, f.channelId, "could someone split the retry work?");
+  const thread = await getOrCreateThreadForChannel(f.channelId, asked.id, f.ownerId, "user");
+  await humanPost(app.baseUrl, f, thread.id, "yes, two tasks please");
+  const key = randomUUID();
+  const create = (seen: Record<string, unknown>) => postJson(`${app.baseUrl}/internal/agent-api/tasks`, agentHeaders(f), {
+    channel: `#${f.channelName}`,
+    tasks: [{ title: "retry backoff", source_message_id: asked.id }, { title: "retry jitter", source_message_id: asked.id }],
+    idempotencyKey: key,
+    ...seen,
+  });
+  const titled = async () => (await getDb().select().from(tasks).where(eq(tasks.channelId, f.channelId))).filter((row) => row.title.startsWith("retry "));
+
+  const held = await create({ seenFor: "source_thread", seenUpToSeq: 0 });
+  assertHeld(held);
+  assert.equal((await titled()).length, 0, "a held create creates nothing");
+
+  const applied = await create({ seenFor: "source_thread", seenUpToSeq: held.body.seenUpToSeq });
+  assertApplied(applied);
+  const refs = applied.body.tasks.map((task: { taskNumber: number }) => task.taskNumber);
+  assert.equal(refs.length, 2);
+  assert.equal((await titled()).length, 2);
+
+  const again = await create({ seenFor: "source_thread", seenUpToSeq: held.body.seenUpToSeq });
+  assertApplied(again);
+  assert.deepEqual(again.body.tasks.map((task: { taskNumber: number }) => task.taskNumber), refs, "the first response: the same task refs");
+  assert.equal((await titled()).length, 2, "nothing created again");
 });
 
 test("reviewer isolation: a count-only hold, and the rerun passes since it cannot catch up", async ({ app }) => {

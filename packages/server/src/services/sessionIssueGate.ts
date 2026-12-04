@@ -131,6 +131,16 @@ export async function isSecondFactorEnforced(userId: string, executor: DatabaseE
   return Boolean(user?.requiredAt);
 }
 
+/**
+ * Whether sign-in asks this person for a second factor, read without the lock
+ * isSecondFactorEnforced takes: for a display decision outside a transaction
+ * (the reset link's disconnect preview), never a gate.
+ */
+export async function readSecondFactorEnforced(userId: string): Promise<boolean> {
+  const [user] = await getDb().select({ requiredAt: users.secondFactorRequiredAt }).from(users).where(eq(users.id, userId)).limit(1);
+  return Boolean(user?.requiredAt);
+}
+
 async function firstFactorGate(flow: FirstFactorFlow, userId: string, executor?: DatabaseExecutor): Promise<FirstFactorGateResult> {
   if (await isSecondFactorEnforced(userId, executor)) return { secondFactorRequired: true, userId, flow };
   return { secondFactorRequired: false, proof: { flow, userId, secondFactor: "not_required" } as SessionIssueProof };

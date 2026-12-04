@@ -57,6 +57,7 @@ function assertPrepared(row: Awaited<ReturnType<typeof cardRow>>, label: string)
 function assertInvalid(res: Awaited<ReturnType<typeof post>>, issues: Array<{ field: string | null; code: string; params?: Record<string, unknown> }>, label: string) {
   assert.equal(res.status, 422, `${label}: ${res.text}`);
   assert.equal(res.body.errorCode, "FORM_INVALID", label);
+  assert.equal(res.body.code, "FORM_INVALID", label);
   assert.equal(typeof res.body.error, "string", label);
   const got = (res.body.issues as ActionCardFormIssue[]).map((issue) => ({ field: issue.field, code: issue.code, ...(issue.message.params ? { params: issue.message.params } : {}) }));
   assert.deepEqual(got, issues, label);
@@ -202,7 +203,7 @@ test("422 FORM_REQUIRED: a form card refuses execute and mark-executed without i
   const card = await prepareCreate(f);
   const bare = await post(app.baseUrl, f, "alice", `${card.messageId}/execute`, { expectedState: "prepared" });
   assert.equal(bare.status, 422, bare.text);
-  assert.deepEqual(bare.body, { error: bare.body.error, errorCode: "FORM_REQUIRED" });
+  assert.deepEqual(bare.body, { error: bare.body.error, code: "FORM_REQUIRED", errorCode: "FORM_REQUIRED" });
   const marked = await post(app.baseUrl, f, "alice", `${card.messageId}/mark-executed`, { result: { kind: "channel", id: f.hidden.id, name: f.hidden.name } });
   assert.equal(marked.status, 422, marked.text);
   assert.equal(marked.body.errorCode, "FORM_REQUIRED");
@@ -249,6 +250,7 @@ test("409 ALREADY_EXECUTED for a second submitter and for the executor with othe
   const second = await submit(app.baseUrl, f, "owner", card.messageId, values);
   assert.equal(second.status, 409, second.text);
   assert.equal(second.body.errorCode, "ALREADY_EXECUTED");
+  assert.equal(second.body.code, "ALREADY_EXECUTED");
   assert.equal(typeof second.body.error, "string");
   assert.equal(second.body.metadata.state, "executed");
   assert.equal(second.body.metadata.executedByUserId, f.alice.id, "the second submitter learns who did");
@@ -307,11 +309,13 @@ test("versions, frozen and state checks behave as today with a form", async ({ a
   const stale = await submit(app.baseUrl, f, "alice", card.messageId, goodValues(f), { expectedConfirmationVersion: 2 });
   assert.equal(stale.status, 409, stale.text);
   assert.equal(stale.body.errorCode, "CONFIRMATION_VERSION_MISMATCH");
+  assert.equal(stale.body.code, "CONFIRMATION_VERSION_MISMATCH");
 
   await getDb().update(actionCards).set({ freezeState: "frozen" }).where(eq(actionCards.messageId, card.messageId));
   const frozen = await submit(app.baseUrl, f, "alice", card.messageId, goodValues(f));
   assert.equal(frozen.status, 409, frozen.text);
   assert.equal(frozen.body.errorCode, "action_card_conversion_frozen");
+  assert.equal(frozen.body.code, "action_card_conversion_frozen");
   await getDb().update(actionCards).set({ freezeState: "reconfirm_required" }).where(eq(actionCards.messageId, card.messageId));
   const reconfirm = await submit(app.baseUrl, f, "alice", card.messageId, goodValues(f));
   assert.equal(reconfirm.status, 409, reconfirm.text);

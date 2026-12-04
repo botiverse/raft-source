@@ -1,5 +1,5 @@
-import { INBOX_REFRESH_COALESCED_HEADER, INBOX_REFRESH_REFUSED_HEADER, INBOX_REFRESH_TRIGGER_HEADER } from "@botiverse/raft-shared";
-import type { InboxRefreshRefusal, InboxRefreshTrigger } from "@botiverse/raft-shared";
+import { INBOX_REFRESH_COALESCED_HEADER, INBOX_REFRESH_REFUSED_DETAIL_HEADER, INBOX_REFRESH_REFUSED_HEADER, INBOX_REFRESH_TRIGGER_HEADER } from "@botiverse/raft-shared";
+import type { InboxInsertRefusal, InboxRefreshRefusal, InboxRefreshTrigger } from "@botiverse/raft-shared";
 import { CHANNEL_DETAIL_REASON_HEADER } from "./channelDetailReason";
 
 /**
@@ -25,7 +25,13 @@ export type ListFetchReason =
   /** A sync change without the row's state (older server). */
   | "legacy_no_fields"
   /** A sync change with the row's state that the web could not patch in place. */
-  | "sync_unpatchable";
+  | "sync_unpatchable"
+  /** #triage:#618: the backoff re-read after RisingWave answered stale or overloaded (rwStaleCounts). */
+  | "rw_overload_retry"
+  /** #triage:#618: a thread's follow level changed (a notification_prefs frame), so the followed-thread list is read again. */
+  | "sync_scope_change"
+  /** #triage:#618: a page further down (load more): not a whole-list read, but a list read the server counts. */
+  | "page";
 
 /**
  * The realtime event behind a throttled background re-read (#triage:#229): the
@@ -33,10 +39,10 @@ export type ListFetchReason =
  * `refused` (#244): why that first request's live message could not patch its
  * row in place (message_new, thread_reply only).
  */
-export type InboxRefreshTriggerCount = { trigger: InboxRefreshTrigger; coalesced: number; refused?: InboxRefreshRefusal };
+export type InboxRefreshTriggerCount = { trigger: InboxRefreshTrigger; coalesced: number; refused?: InboxRefreshRefusal; detail?: InboxInsertRefusal };
 
-/** Triggers whose read says why the in-place patch was refused (`X-Raft-Fetch-Refused`). */
-const REFUSAL_TRIGGERS: ReadonlySet<InboxRefreshTrigger> = new Set(["message_new", "thread_reply"]);
+/** Triggers whose read says why the in-place patch was refused (`X-Raft-Fetch-Refused`); `dm_new`, `row_undone` (#632): why its row was not inserted; `read_persisted`: why the read was not applied in place (#triage:#618). */
+const REFUSAL_TRIGGERS: ReadonlySet<InboxRefreshTrigger> = new Set(["message_new", "thread_reply", "dm_new", "row_follow_unknown", "read_persisted", "row_undone"]);
 
 /**
  * Fold `next` into `first`: the first trigger and its refusal stay (the refusal
@@ -48,7 +54,7 @@ export function foldInboxRefreshTrigger(
   next: InboxRefreshTriggerCount | undefined,
 ): InboxRefreshTriggerCount | undefined {
   if (!first || !next) return first ?? next;
-  return { trigger: first.trigger, coalesced: first.coalesced + next.coalesced, ...(first.refused ? { refused: first.refused } : {}) };
+  return { trigger: first.trigger, coalesced: first.coalesced + next.coalesced, ...(first.refused ? { refused: first.refused } : {}), ...(first.detail ? { detail: first.detail } : {}) };
 }
 
 export function listFetchReasonHeaders(
@@ -63,6 +69,7 @@ export function listFetchReasonHeaders(
     headers[INBOX_REFRESH_TRIGGER_HEADER] = trigger.trigger;
     headers[INBOX_REFRESH_COALESCED_HEADER] = String(trigger.coalesced);
     if (trigger.refused && REFUSAL_TRIGGERS.has(trigger.trigger)) headers[INBOX_REFRESH_REFUSED_HEADER] = trigger.refused;
+    if (trigger.detail && trigger.refused === "not_listed" && REFUSAL_TRIGGERS.has(trigger.trigger)) headers[INBOX_REFRESH_REFUSED_DETAIL_HEADER] = trigger.detail;
   }
   return Object.keys(headers).length > 0 ? headers : undefined;
 }

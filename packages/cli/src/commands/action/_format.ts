@@ -1,5 +1,5 @@
-import type { AgentApiActionOperationsResponse, RaftQuestionWithdrawal } from "@botiverse/raft-shared";
-import { formatAgentQuestionAnsweredFirst, formatAgentQuestionWithdrawn, formatPreparableOperations } from "@botiverse/raft-shared/src/agentCliSurface";
+import type { AgentApiActionListResponse, AgentApiActionOperationsResponse, AgentApiActionViewResponse, RaftQuestionWithdrawal } from "@botiverse/raft-shared";
+import { formatAgentActionCardList, formatAgentActionCardView, formatAgentQuestionAnsweredFirst, formatAgentQuestionWithdrawn, formatPreparableOperations } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import { axSurface } from "../../core/renderer";
 
@@ -83,6 +83,77 @@ export const formatPreparableOperationsList = axSurface(
     examples: [
       { title: "listed", args: [OPERATIONS] },
       { title: "request cards off", args: [{ enabled: false, operations: [] }] },
+    ],
+  },
+);
+
+const NOW = Date.parse("2026-10-30T12:00:00.000Z");
+const LISTED: AgentApiActionListResponse = {
+  cards: [
+    { messageId: CARD, shortId: "1a2b3c4d", type: "question:ask", conversation: "#general", state: "open", waitsOn: "@tenny", createdAt: "2026-10-30T09:00:00.000Z", withdrawable: true },
+    { messageId: "99990000-1111-4222-8333-444455556666", shortId: "99990000", type: "channel:create", conversation: "#ops:5e6f7a8b", state: "on hold", waitsOn: "the move of its conversation", createdAt: "2026-10-28T09:00:00.000Z", withdrawable: false },
+    { messageId: "abcd0000-1111-4222-8333-444455556666", shortId: "abcd0000", type: "request:prepare", conversation: null, state: "open", createdAt: "2026-10-20T09:00:00.000Z", withdrawable: true },
+  ],
+};
+
+export const formatActionCardList = axSurface(
+  "Output of `raft action list`: one line per open action card of this agent's (short id, type, where, state, whom it waits on, age, and its withdraw command when it has one), then the next page's command or the one that shows a card; or a sentence saying there are none.",
+  (data: AgentApiActionListResponse, request: { target?: string; before?: string }, now: number): string => formatAgentActionCardList(data, request, { now }),
+  {
+    examples: [
+      { title: "listed, last page", args: [LISTED, {}, NOW] },
+      { title: "one conversation's, more on the next page", args: [{ cards: LISTED.cards.slice(0, 1), nextBefore: CARD }, { target: "#general" }, NOW] },
+      { title: "none", args: [{ cards: [] }, {}, NOW] },
+      { title: "an empty page with more after it", args: [{ cards: [], nextBefore: CARD }, {}, NOW] },
+      { title: "none in one conversation", args: [{ cards: [] }, { target: "#general" }, NOW] },
+    ],
+  },
+);
+
+const ANSWERED_VIEW: AgentApiActionViewResponse = {
+  messageId: CARD,
+  shortId: "1a2b3c4d",
+  readable: true,
+  open: false,
+  withdrawable: true,
+  type: "question:ask",
+  conversation: "#general",
+  state: "answered",
+  sentence: "@tenny answered it.",
+  waitsOn: null,
+  createdAt: "2026-10-30T09:00:00.000Z",
+  endedAt: "2026-10-30T09:12:00.000Z",
+  endedBy: "@tenny",
+  result: null,
+  metadata: {
+    kind: "action-card",
+    state: "executed",
+    action: ACTION,
+    result: {
+      kind: "question-answers",
+      ref: "deploy-1",
+      answeredBy: { userId: "00000000-0000-4000-8000-000000000001", handle: "tenny" },
+      answeredAt: "2026-10-30T09:12:00.000Z",
+      answers: { window: { kind: "choice", selected: ["tue_am"] }, notes: { kind: "text", text: "Watch the queue depth." } },
+    },
+  },
+};
+
+export const formatActionCardView = axSurface(
+  "Output of `raft action view <id>`: one of this agent's action cards (type, where, state and one sentence, whom it waits on, when it was made and ended and by whom, its answers or result), ending with its withdraw command while open, else the read of its thread; where the agent can no longer read the card's conversation, its state word only.",
+  (data: AgentApiActionViewResponse): string => formatAgentActionCardView(data),
+  {
+    examples: [
+      { title: "answered question card", args: [ANSWERED_VIEW] },
+      {
+        title: "open question card",
+        args: [{ ...ANSWERED_VIEW, open: true, state: "open", sentence: "It waits for @tenny to answer it.", waitsOn: "@tenny", endedAt: null, endedBy: null, metadata: { kind: "action-card", state: "prepared", action: ACTION } }],
+      },
+      {
+        title: "a card that ran, in a thread",
+        args: [{ messageId: "99990000-1111-4222-8333-444455556666", shortId: "99990000", readable: true, open: false, withdrawable: false, type: "channel:create", conversation: "#ops:5e6f7a8b", state: "done", sentence: "@tenny pressed it, and it ran with their permissions.", waitsOn: null, createdAt: "2026-10-28T09:00:00.000Z", endedAt: "2026-10-28T10:00:00.000Z", endedBy: "@tenny", result: "created channel #launch (id 5f6a7b8c)" }],
+      },
+      { title: "conversation no longer readable, still open", args: [{ messageId: CARD, shortId: "1a2b3c4d", readable: false, open: true, withdrawable: true, state: "open" }] },
     ],
   },
 );

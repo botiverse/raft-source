@@ -9,6 +9,8 @@
  * told apart by the owner's name, which Raft always knows.
  */
 
+import type { AgentExternalSender } from "@botiverse/raft-shared";
+
 export type ContactEffect = "mute" | "always" | "digest";
 export type ContactItemKind = "question" | "review" | "decision" | "task" | "mention" | "decided";
 
@@ -90,6 +92,8 @@ export type CheckRow = {
   hasMention: boolean;
   latestAt: string | null;
   latestSenderName: string | null;
+  /** The latest sender when it is not a Raft account (`OwnerInboxRow.latestExternalSender`). */
+  latestExternalSender?: AgentExternalSender | null;
   latestSenderId: string | null;
   latestSenderType: string | null;
   latestPreview: string | null;

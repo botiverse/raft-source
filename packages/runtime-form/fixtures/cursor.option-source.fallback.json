@@ -7,10 +7,6 @@
   "pointer": "/model",
   "options": [
     {
-      "value": "composer-2-fast",
-      "label": "Composer 2 Fast"
-    },
-    {
       "value": "composer-2",
       "label": "Composer 2"
     },
@@ -19,7 +15,7 @@
       "label": "Auto"
     }
   ],
-  "defaultValue": "composer-2-fast",
+  "defaultValue": "composer-2",
   "customValueAllowed": true,
   "status": "fallback",
   "reason": "missing_config",

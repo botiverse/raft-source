@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import type { Ref } from "react";
 import { useIntl } from "react-intl";
 import { getRuntimeInfo, RECOMMENDED_RUNTIME_IDS, setClockTimeout } from "@botiverse/raft-shared";
 import type { RuntimeInfo, RuntimeSelectionOption } from "@botiverse/raft-shared";
@@ -7,13 +8,13 @@ import type { HostedCindyTestEntryFailureCode, ServerSetupRuntimeStatus } from "
 import { connectionMotionReducer, startConnectionMotion } from "./connectionMotion";
 import { formatRelativeTime } from "../../utils/relativeTime";
 import { compareRuntimeCatalogOrder } from "../../utils/runtimeCatalogOrder";
-import { isLimitedRuntime, runtimeCapabilityHintId } from "../../utils/runtimeCapabilityHint";
+import { isLimitedRuntime, isMachineReportedCapabilities, runtimeCapabilityHintId } from "../../utils/runtimeCapabilityHint";
 import type { MessageId } from "../../i18n/messages/en";
 import ComputerCommandGuide from "../machine/ComputerCommandGuide";
 import type { CopyTarget } from "../machine/ComputerCommandGuide";
 import { ComputerAccessNotice } from "../machine/ComputerAccessNotice";
 import Banner from "../ui/Banner";
-import { Button, Card, CardDescription, CardHeader, CardTitle, DialogSurface, ScrollArea, Separator, Spinner, Status, TextLink } from "@botiverse/raft-ui";
+import { Button, Card, CardDescription, CardHeader, CardTitle, DialogSurface, ScrollArea, Separator, Spinner, Status, TextLink, helperText } from "@botiverse/raft-ui";
 import SetupSessionFooter from "./SetupSessionFooter";
 import { RecoveryCommandRow } from "./RecoveryCommandRow";
 import { useLocalComputerHost } from "../machine/localComputer/useLocalComputerHost";
@@ -23,6 +24,7 @@ import { InstallOnAnotherComputer } from "../machine/localComputer/InstallOnAnot
 import { localComputerOnboardingErrorMessage } from "../machine/localComputer/localComputerCopy";
 import { useServerStore } from "../../store/serverStore";
 import { useMachineStore } from "../../store/machineStore";
+import type { MachineRuntimeDetection } from "../../store/machineStore";
 import { useRuntimeAuthView } from "../machine/useRuntimeAuthView";
 import { runtimeAuthClient as defaultRuntimeAuthClient } from "../../utils/runtimeAuthClient";
 import type { RuntimeAuthClient } from "../../utils/runtimeAuthClient";
@@ -30,6 +32,7 @@ import { pickSignedInRuntime, runtimeSignInState } from "../../utils/runtimeSign
 import type { RuntimeSignInState } from "../../utils/runtimeSignInState";
 import { OwnApiKeyRow, RuntimeGroupLabel, RuntimeRow } from "./ServerSetupRuntimeRows";
 import { RuntimesNotReportedHint } from "./RuntimesNotReportedHint";
+import { runtimeDetectionAnswerKey, useRuntimeRescan } from "../machine/useRuntimeRescan";
 import { SetupDesktopDownload } from "./SetupDesktopDownload";
 import { useDesktopFirstOffer } from "./useDesktopFirstOffer";
 
@@ -40,6 +43,10 @@ export type ServerSetupComputer = {
   runtimeIds: readonly string[];
   /** A managed Computer, not a legacy daemon machine. */
   isComputer?: boolean;
+  /** The Computer's own runtime detection state (task #1268); absent / null from an older Computer that reports none. */
+  runtimeDetection?: Pick<MachineRuntimeDetection, "status" | "updatedAtMs"> | null;
+  /** May ask it to detect again: its creator or the Edit Machines capability (the rescan route's rule). */
+  canRescanRuntimes?: boolean;
 };
 
 export type ServerSetupRuntimeCatalogEntry = RuntimeInfo & {
@@ -120,8 +127,8 @@ export type ServerSetupComputerRuntimeStepProps = {
   serverId?: string | null;
   /** Tests only: the runtime-auth client. */
   runtimeAuthClient?: RuntimeAuthClient;
-  /** Online, runtimes not reported for a while: ask the Computer again (the hint's Check Again). */
-  onRetryRuntimes?: () => void;
+  /** Tests only: the hint's Check again request (default: the store's runtime rescan). */
+  onRetryRuntimes?: () => Promise<unknown>;
 };
 
 /** The server's rows the bundled catalog can name, in the catalog's order. */
@@ -144,10 +151,13 @@ export function getServerSetupRuntimeCatalog(runtimeOptions: readonly RuntimeSel
     ...runtime,
     detected: option.capabilityStatus === "available",
     recommended: RECOMMENDED_RUNTIME_IDS.some((id) => id === runtime.id),
-    capabilityHintId: RECOMMENDED_RUNTIME_IDS.includes(runtime.id) || option.admissionReason === "deprecated"
+    capabilityHintId: option.admissionReason === "deprecated"
+      || (RECOMMENDED_RUNTIME_IDS.includes(runtime.id) && !isMachineReportedCapabilities(option.raftCapabilities))
       ? null
-      : runtimeCapabilityHintId(runtime.id),
-    limited: option.admissionReason !== "deprecated" && !RECOMMENDED_RUNTIME_IDS.includes(runtime.id) && isLimitedRuntime(runtime.id),
+      : runtimeCapabilityHintId(runtime.id, option.raftCapabilities),
+    limited: option.admissionReason !== "deprecated"
+      && !RECOMMENDED_RUNTIME_IDS.includes(runtime.id)
+      && isLimitedRuntime(runtime.id, option.raftCapabilities),
   });
   const recommended = RECOMMENDED_RUNTIME_IDS.flatMap((id) => {
     const entry = visible.find(({ runtime }) => runtime.id === id);
@@ -261,12 +271,31 @@ export default function ServerSetupComputerRuntimeStep({
   const { view: runtimeAuthView } = useRuntimeAuthView(runtimeAuthClient, serverId ?? "", computer?.id ?? "", signInTarget !== null);
   const signInOf = useCallback((runtimeId: string) => runtimeSignInState(runtimeAuthView, runtimeId), [runtimeAuthView]);
   const { preferred: preferredRuntime, firstSelectable } = getPreferredReadyRuntime(runtimeOptions, signInOf);
-  // Check Again: ask the Computer to list its runtimes again; the gate re-reads on the change.
+  // Check again: ask the Computer to detect its runtimes again; the gate re-reads on the change.
   const rescanRuntimes = useMachineStore((state) => state.rescanRuntimes);
   const computerId = computer?.id ?? null;
-  const retryRuntimes = useCallback(() => {
-    if (computerId) void rescanRuntimes(computerId, serverId).catch(() => undefined);
-  }, [computerId, rescanRuntimes, serverId]);
+  const retryRuntimes = useCallback(
+    () => (computerId ? rescanRuntimes(computerId, serverId) : Promise.resolve()),
+    [computerId, rescanRuntimes, serverId],
+  );
+  // The Computer's answer to a Check again: its next detection report (status
+  // and the server's report time), or for an older Computer that reports none,
+  // a different runtime list. By content: a refetch hands over equal copies.
+  const runtimeDetection = computer?.runtimeDetection ?? null;
+  const answerKey = `${runtimeDetectionAnswerKey(runtimeDetection)}|${(computer?.runtimeIds ?? []).join(",")}`;
+  const { state: recheckState, rescan: recheck } = useRuntimeRescan(answerKey, onRetryRuntimes ?? retryRuntimes);
+  // The hint (and its Check again) unmounts on a press: focus goes to the
+  // connect log, which says "Detecting runtime…", and to Check again when it
+  // comes back, if it is still on the log (the person hasn't moved on). Where
+  // none comes back (403), it stays on the log.
+  const connectLogRef = useRef<HTMLOListElement>(null);
+  const checkAgain = useCallback(() => {
+    connectLogRef.current?.focus();
+    recheck();
+  }, [recheck]);
+  const checkAgainRef = useCallback((button: HTMLButtonElement | null) => {
+    if (button && connectLogRef.current && document.activeElement === connectLogRef.current) button.focus();
+  }, []);
   // A detected runtime the Computer reports signed out says so in the log too (Cat): "Kimi Code (not signed in)".
   const detectedRuntimeNames = useMemo(() => getDetectedRuntimes(runtimeOptions).map((runtime) => (signInOf(runtime.id) === "signed_out"
     ? formatMessage({ id: "onboarding.computerRuntime.runtimeNameNotSignedIn" }, { runtime: runtime.displayName })
@@ -307,7 +336,23 @@ export default function ServerSetupComputerRuntimeStep({
   // as opposed to being online but not having reported yet.
   // The computer has ANSWERED the runtime question (whatever the answer was) — per the
   // server, not per whatever the store happens to be holding.
-  const runtimesReported = runtimeAnswered || ready;
+  // No usable list yet and the Computer is detecting (it said pending, or a
+  // Check again waits for its answer): "Detecting runtime…" and nothing else,
+  // whatever the last verdict was (#587: no hint, no failure card meanwhile).
+  const detectingRuntimes = computerOnline && !ready
+    && (runtimeDetection?.status === "pending" || recheckState.status === "running");
+  const runtimesReported = (runtimeAnswered || ready) && !detectingRuntimes;
+  // The hint: an incomplete detection at once. No verdict from the server
+  // while the Computer reports no detection state (an older Computer) or says
+  // it finished (the server's verdict should follow): after a wait. Never
+  // while detecting.
+  const runtimesHintReason = !computerOnline || ready || detectingRuntimes
+    ? null
+    : runtimeDetection?.status === "incomplete"
+      ? "incomplete" as const
+      : !runtimeAnswered
+        ? "quiet" as const
+        : null;
   // Raft Desktop adding this Mac: once the server lists it, the inline card
   // stays, finished, with these lines (no separate log under it).
   const hostOutcome = useMemo(() => connectProgressLines(formatMessage, {
@@ -469,6 +514,7 @@ export default function ServerSetupComputerRuntimeStep({
           )}
           {recovering || (useHost && !anotherMachine) || (desktopFirst && !computerOnline) ? null : (
           <ConnectProgressLog
+            listRef={connectLogRef}
             showApproval={(!useHost || anotherMachine) && !hostPending && !desktopFirst}
             computerName={computer?.name ?? null}
             computerOnline={computerOnline}
@@ -481,15 +527,23 @@ export default function ServerSetupComputerRuntimeStep({
           )}
         </div>
 
-        {/* Online, and the runtime list never came: after a while say so, with a way on.
-            Keyed on the wait, so each new wait (offline -> online again) starts its own 15 s. */}
-        <RuntimesNotReportedHint
-          key={computerOnline && !runtimesReported ? "waiting" : "answered"}
-          waiting={computerOnline && !runtimesReported}
-          computerName={computer?.name ?? formatMessage({ id: "onboarding.computerRuntime.yourComputer" })}
-          onCheckAgain={onRetryRuntimes ?? retryRuntimes}
-          onStartOver={canReset ? onStartOver : undefined}
-        />
+        {/* Online, and no usable runtime list: detection did not finish, or an
+            older Computer stayed quiet. Mounted per wait, so each new quiet wait
+            (offline -> online again, or after an answer) starts its own 15 s; a
+            Check again that came back without an answer shows it at once. */}
+        {runtimesHintReason ? (
+          <RuntimesNotReportedHint
+            // A different Computer is a new wait.
+            key={computer?.id}
+            reason={runtimesHintReason}
+            immediate={recheckState.status === "failed"}
+            computerName={computer?.name ?? formatMessage({ id: "onboarding.computerRuntime.yourComputer" })}
+            canCheckAgain={computer?.canRescanRuntimes === true && !(recheckState.status === "failed" && recheckState.error === "forbidden")}
+            onCheckAgain={checkAgain}
+            checkAgainRef={checkAgainRef}
+            onStartOver={canReset ? onStartOver : undefined}
+          />
+        ) : null}
 
         {/* No separate "Detect Runtime" step. Runtime detection is not something the
             user does, it is something that happens; the log above ticks it off as it
@@ -502,7 +556,7 @@ export default function ServerSetupComputerRuntimeStep({
             not a finding, it is simply an unanswered question — rendering the box there
             made it appear and vanish again the moment the list landed. The log's
             "Detecting runtime…" spinner is the honest thing to show while we wait. */}
-        {runtimeVisible && ((!ready && runtimeAnswered) || signInNeeded) ? (
+        {runtimeVisible && ((!ready && runtimeAnswered && !detectingRuntimes) || signInNeeded) ? (
         <Card
           variant="inset"
           className={connectionMotionPhase === "handoff" ? "onboarding-runtime-reveal" : undefined}
@@ -511,9 +565,9 @@ export default function ServerSetupComputerRuntimeStep({
           <CardHeader>
             <CardTitle render={<h2>{formatMessage({ id: signInNeeded ? "onboarding.computerRuntime.signInTitle" : "onboarding.computerRuntime.noRuntimeTitle" })}</h2>} className="text-subhead font-bold" />
             <CardDescription render={<p />}>
-              {signInNeeded
+              {helperText(signInNeeded
                 ? formatMessage({ id: "onboarding.computerRuntime.signInBody" }, { computer: computer?.name ?? formatMessage({ id: "onboarding.computerRuntime.yourComputer" }), name: formatMessage({ id: "agent.create.cindyName" }) })
-                : formatMessage({ id: "onboarding.computerRuntime.noRuntimeBody" })}
+                : formatMessage({ id: "onboarding.computerRuntime.noRuntimeBody" }), { why: "recovery", about: "runtime" })}
             </CardDescription>
           </CardHeader>
 
@@ -561,7 +615,8 @@ export default function ServerSetupComputerRuntimeStep({
         ) : null}
       </ScrollArea>
 
-      <footer className="flex shrink-0 flex-col-reverse gap-3 border-t border-line-seam px-5 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-9">
+      {/* Stacked below md, the phone breakpoint: the pink button full width, the escape links under it. */}
+      <footer className="flex shrink-0 flex-col-reverse gap-3 border-t border-line-seam px-5 py-3 sm:px-9 md:flex-row md:items-center md:justify-between">
         <div className="flex min-w-0 items-center gap-3">
           <SetupSessionFooter
             disabled={loading}
@@ -577,7 +632,7 @@ export default function ServerSetupComputerRuntimeStep({
           disabled={loading || !ready}
           size="lg"
           variant="accent"
-          className="w-full sm:w-auto"
+          className="w-full md:w-auto"
         >
           {formatMessage({
             id: loading ? "onboarding.computerRuntime.saving" : "onboarding.computerRuntime.next",
@@ -842,12 +897,15 @@ function connectProgressLines(
   return lines;
 }
 
-function ConnectProgressLog(props: ConnectProgressInput) {
+function ConnectProgressLog({ listRef, ...props }: ConnectProgressInput & { listRef?: Ref<HTMLOListElement> }) {
   const { formatMessage } = useIntl();
   const lines = connectProgressLines(formatMessage, props);
   return (
     <ol
-      className="stack-y-1.5 font-mono text-mono-meta"
+      ref={listRef}
+      // Focusable from code only: a pressed Check again hands focus here.
+      tabIndex={-1}
+      className="stack-y-1.5 font-mono text-mono-meta outline-none"
       aria-live="polite"
       data-testid="onboarding-connect-log"
     >

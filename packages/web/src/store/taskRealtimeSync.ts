@@ -3,6 +3,8 @@ import { useTaskStore } from "./taskStore";
 import type { Task } from "./taskStore";
 import { useThreadStore } from "./threadStore";
 import { forgetDeletedTaskRef } from "../components/task/useTaskRefTask";
+import { findKnownTaskById } from "../components/task/useTaskConversationTask";
+import { askTaskWaitingRow } from "./inboxTaskWaiting";
 
 export type TaskRealtimeSocket = {
   on: (event: string, handler: (data: any) => void) => unknown;
@@ -11,6 +13,18 @@ export type TaskRealtimeSocket = {
 
 export function applyTaskRealtimeUpdate(task: Task) {
   useTaskStore.getState().upsertTask(task);
+}
+
+/**
+ * `task:updated`: the task as the client held it before, then the update,
+ * then its Activity row's "Waiting on you" (store/inboxTaskWaiting.ts): a
+ * hand-over to the reader re-reads the row, the only place that says who,
+ * when and why.
+ */
+export function applyTaskRealtimeChange(task: Task) {
+  const previous = findKnownTaskById(useTaskStore.getState(), task.id);
+  applyTaskRealtimeUpdate(task);
+  askTaskWaitingRow(previous, task);
 }
 
 /** `task:deleted`; `conversationChannelId` is the conversation as this surface saw it (task v2). */
@@ -47,7 +61,7 @@ export function registerTaskRealtimeHandlers(socket: TaskRealtimeSocket): () => 
     }
   };
   const handleTaskUpdated = (data: { channelId: string; task: Task }) => {
-    applyTaskRealtimeUpdate(data.task);
+    applyTaskRealtimeChange(data.task);
   };
   const handleTaskDeleted = (data: TaskDeletedEvent) => {
     applyTaskDeleted(data);

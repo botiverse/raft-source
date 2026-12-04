@@ -397,7 +397,7 @@ export async function verifySecondFactorSignIn<T>(
   if (!context || claimed.userId !== userId) throw challengeExpired();
   if ((context.flow === "mobile_social_login" || (context.flow === "sso_login" && context.codeChallenge !== null))
     && (!input.codeVerifier || pkceS256Challenge(input.codeVerifier) !== context.codeChallenge)) {
-    throw new SecondFactorSignInError("pkce_mismatch", "PKCE verifier did not match the OAuth request");
+    throw new SecondFactorSignInError("pkce_mismatch", "This sign-in doesn't match the app that started it. Start signing in again from the app.");
   }
 
   const method: SignInSecondFactorMethod = "totp" in input.answer ? "totp" : "webauthn" in input.answer ? "passkey" : "backup_code";
@@ -501,7 +501,7 @@ export async function completeSecondFactorRecoverySignIn<T>(
   if (!context || claimed.userId !== userId) throw challengeExpired();
   if ((context.flow === "mobile_social_login" || (context.flow === "sso_login" && context.codeChallenge !== null))
     && (!input.codeVerifier || pkceS256Challenge(input.codeVerifier) !== context.codeChallenge)) {
-    throw new SecondFactorSignInError("pkce_mismatch", "PKCE verifier did not match the OAuth request");
+    throw new SecondFactorSignInError("pkce_mismatch", "This sign-in doesn't match the app that started it. Start signing in again from the app.");
   }
 
   const finish = await prepare(context, userId);

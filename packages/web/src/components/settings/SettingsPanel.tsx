@@ -1,7 +1,7 @@
 import { Panel, ScrollArea, Spinner } from "@botiverse/raft-ui";
 import { useEffect, useMemo } from "react";
 import type { ReactNode } from "react";
-import { SLACK_BRIDGE_FEATURE_FLAG_KEYS } from "@botiverse/raft-shared";
+import { MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY, SLACK_BRIDGE_FEATURE_FLAG_KEYS } from "@botiverse/raft-shared";
 import { useServerStore } from "../../store/serverStore";
 import { CurrentServerNotificationsCard } from "./notifications/NotificationSettingsSection";
 import { useMobileBack } from "../../hooks/useAppNavigate";
@@ -15,15 +15,13 @@ import { isSlackBridgeSurfaceEnabled } from "./slackBridgeVisibility";
 import { useChannelStore } from "../../store/channelStore";
 import { hasChatSurfaces } from "../../embed";
 import { useServerFeatureFlag } from "../../store/serverFeatureFlags";
-import { LinkPreviewConsentsRow } from "./LinkPreviewConsents";
 import {
   SETTINGS_TAB_TITLE_ID,
   canOpenSettingsTab,
-  canViewServerApplications,
+  canViewAppAuthorizations,
   normalizeSettingsTab,
 } from "./settingsNavigation";
 import { LazyAboutFeedbackPanel } from "./LazyAboutFeedbackDialog";
-import { IntegrationsSection } from "../../features/apps/IntegrationsSection";
 import { ServerTabContent } from "../../features/settings/server/ServerTabContent";
 import { AdministrationTabContent } from "../../features/settings/administration/AdministrationTabContent";
 import { AccountSection } from "../../features/settings/account/AccountSection";
@@ -38,6 +36,7 @@ import { LabsTabContent } from "../../features/settings/labs/LabsTabContent";
 import { BillingTabContent } from "../../features/settings/billing/BillingTabContent";
 import { AppearanceSection } from "../../features/settings/appearance/AppearanceSection";
 import { AboutSection } from "../../features/settings/about/AboutSection";
+import { AppAuthorizationsTab } from "../../features/settings/appAuthorizations/AppAuthorizationsTab";
 
 export function SettingsPanel({
   tab: tabProp,
@@ -66,12 +65,17 @@ export function SettingsPanel({
   const requestedSettingsTab = normalizeSettingsTab(tabProp);
   const slackBridgeGate = useServerFeatureFlag(SLACK_BRIDGE_FEATURE_FLAG_KEYS.master);
   const slackBridgeEnabled = isSlackBridgeSurfaceEnabled(slackBridgeGate);
+  const personalAccountsGate = useServerFeatureFlag(MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY);
   const { capabilities, role } = useServerPermissions();
   // A gated tab opened directly (a link, the App's embed) waits for its flag
   // instead of showing Account until it arrives and then switching
-  // (#triage:#166). Only a flag that is off falls back to Account.
-  const gatedTabPending = requestedSettingsTab === "im-bridges" && !slackBridgeGate.resolved;
-  const gatedTabClosed = requestedSettingsTab === "im-bridges" && !slackBridgeEnabled;
+  // (#triage:#166). Only a flag that is off falls back to Account. App
+  // authorizations is everyone's (its link previews), but waits for the flag
+  // that adds its Connected accounts, so they don't appear above what's shown.
+  const gatedTabPending = (requestedSettingsTab === "im-bridges" && !slackBridgeGate.resolved)
+    || (requestedSettingsTab === "authorized-accounts" && role !== "guest" && !personalAccountsGate.resolved);
+  const gatedTabClosed = (requestedSettingsTab === "im-bridges" && !slackBridgeEnabled)
+    || (requestedSettingsTab === "authorized-accounts" && !canViewAppAuthorizations(role));
   const settingsTab = gatedTabPending
     ? requestedSettingsTab
     : gatedTabClosed || !canOpenSettingsTab(requestedSettingsTab, capabilities)
@@ -155,11 +159,9 @@ export function SettingsPanel({
         {settingsTab === "billing" && <BillingTabContent />}
         {settingsTab === "administration" && <AdministrationTabContent />}
         {settingsTab === "im-bridges" && !gatedTabPending && <IMBridgesSettingsSection />}
-        {settingsTab === "integrations" && canViewServerApplications(role) && <IntegrationsSection />}
-        {/* Link previews are each person's own answer, so everyone sees them
-            in Applications: one row after the Apps, which stay on top; a
-            guest sees only it. */}
-        {settingsTab === "integrations" && <LinkPreviewConsentsRow guest={!canViewServerApplications(role)} />}
+        {settingsTab === "authorized-accounts" && !gatedTabPending && <AppAuthorizationsTab />}
+        {/* No Applications tab: the server's Apps are on the Apps page and each person's link previews
+            in App authorizations (#wg-apps-ux:#32); SettingsRoute sends its links there. */}
         {settingsTab === "about" && <AboutSection showWorkspace={showAboutWorkspace} />}
         {settingsTab === "feedback" && <LazyAboutFeedbackPanel />}
       </SettingsContentFrame>

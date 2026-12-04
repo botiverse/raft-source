@@ -32,8 +32,11 @@ import {
   __resetAgentCredentialProxyForTest,
   INBOX_READ_PATH,
   registerAgentCredentialProxy,
+  setAgentProxyWorkerScope,
   type AgentProxyVisibleMessage,
 } from "../../../daemon/src/agentCredentialProxy";
+import { parseDelegationObject } from "../../../daemon/src/worker/delegationTable";
+import { parseWorkerName, workerKey } from "../../../daemon/src/worker/workerIdentity";
 import { AgentVisibleDeliveryLedger } from "../../../daemon/src/agentVisibleDeliveryLedger";
 import { setDaemonFetchImplForTests } from "../../../daemon/src/daemonFetch";
 
@@ -46,6 +49,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   setDaemonFetchImplForTests(undefined);
+  setAgentProxyWorkerScope(null);
   await __resetAgentCredentialProxyForTest();
   vi.unstubAllEnvs();
 });
@@ -79,7 +83,7 @@ type Fixture = Awaited<ReturnType<typeof seed>>;
  * delivery ledger as AgentProcessManager.consumeVisibleMessages does.
  * Every upstream request the proxy makes is recorded.
  */
-async function daemonProxy(f: Fixture, baseUrl: string, queued: AgentProxyVisibleMessage[]) {
+async function daemonProxy(f: Fixture, baseUrl: string, queued: AgentProxyVisibleMessage[], options: { workerKey?: ReturnType<typeof workerKey> } = {}) {
   const ledger = new AgentVisibleDeliveryLedger();
   const state = { queue: [...queued], sources: [] as string[], upstream: [] as Array<{ method: string; path: string }> };
   setDaemonFetchImplForTests((async (input: unknown, init?: Record<string, unknown>) => {
@@ -91,6 +95,7 @@ async function daemonProxy(f: Fixture, baseUrl: string, queued: AgentProxyVisibl
   }) as never);
   const handle = await registerAgentCredentialProxy({
     agentId: f.agent.id,
+    ...(options.workerKey ? { workerKey: options.workerKey } : {}),
     launchId: `launch-inbox-read-e2e-${randomUUID().slice(0, 8)}`,
     serverUrl: baseUrl,
     apiKey: f.apiKey,
@@ -263,4 +268,36 @@ test("[D1] a real inbox read of an app item drops its printed events from the da
   assert.deepEqual(daemon.state.upstream, [{ method: "POST", path: INBOX_READ_PATH }], "a destructive read is forwarded once, never retried");
   assert.deepEqual(daemon.state.sources, ["agent_api_inbox_read"]);
   assert.deepEqual(daemon.state.queue.map((message) => message.message_id), [other.id], "the printed events leave the local queue; pr-2's stays");
+});
+
+test("[Worker follow] a Worker that follows a Stamp PR item reads it through the real inbox read (the parent's item, consumed); another item is refused before it reaches the Server", async ({ app }) => {
+  const f = await seed();
+  const stamp = await seedApp(f);
+  const now = Date.now();
+  const ref = "github/botiverse/slock#16909";
+  const e1 = await stamp.insertEvent(ref, "checks failed", new Date(now - 3000));
+  const e2 = await stamp.insertEvent(ref, "review requested", new Date(now - 2000));
+  const other = await stamp.insertEvent("github/botiverse/slock#17000", "merged", new Date(now - 1000));
+  const followed = `app:${stamp.appKey}/${ref}`;
+  const parsed = parseDelegationObject({ target: `#${f.general.name}:abcd1234` });
+  assert.ok(parsed.ok);
+  const key = workerKey(f.agent.id, parseWorkerName("w1")!);
+  // As WorkerHost.scopeFor answers for a Worker that ran `raft worker follow` on the item and was handed e1.
+  setAgentProxyWorkerScope({
+    scopeFor: (owner, agentId) => (owner === key && agentId === f.agent.id
+      ? { worker: { holdings: [{ mode: "full", object: parsed.object }], workerName: "w1", parentHandle: "readbot", sawMessageInScope: () => false, sawArtifact: () => false, sawAttachment: () => false, ownCard: () => false, recordShown: () => {}, recordArtifact: () => {}, recordCard: () => {}, followsAppItem: (target) => target === followed, wasHandedAppEvent: (id) => e1.id.startsWith(id) } }
+      : { parent: { holderOf: () => null, heldByWorker: () => null } }),
+  });
+  const daemon = await daemonProxy(f, app.baseUrl, [e1, e2, other].map(stamp.pushed), { workerKey: key });
+
+  const page = await daemon.inboxRead({ target: followed });
+  assert.equal(page.status, 200, page.text);
+  assert.equal(page.body.target, followed);
+  assert.deepEqual(page.body.entries.map((entry: any) => entry.third_party_event?.id), [e1.id, e2.id], "the parent's item, as the Server lists it");
+  assert.deepEqual([page.body.remaining, page.body.consumed], [0, true], "read: the item's next notice is pushed again, not merged into an unread one");
+
+  const refused = await daemon.inboxRead({ target: `app:${stamp.appKey}/github/botiverse/slock#17000` });
+  assert.equal(refused.status, 403, refused.text);
+  assert.equal(refused.body.code, "worker_scope_refused");
+  assert.deepEqual(daemon.state.upstream, [{ method: "POST", path: INBOX_READ_PATH }], "only the followed item's read reached the Server");
 });

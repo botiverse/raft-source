@@ -207,6 +207,9 @@ for (const how of ["removed", "left"] as const) {
 
     assert.equal((await fetch(machinePath(), { method: "PATCH", headers: staleHeaders, body: JSON.stringify({ description: "before departure" }) })).status, 200);
 
+    // Leaving and being removed refuse while they are the Attached by of a live
+    // Computer (409 member_has_computer): its key is revoked first.
+    await getDb().update(computers).set({ revokedAt: new Date() }).where(eq(computers.machineId, machine.id));
     await depart(app.baseUrl, how, ctx);
 
     for (const [method, suffix, body] of [

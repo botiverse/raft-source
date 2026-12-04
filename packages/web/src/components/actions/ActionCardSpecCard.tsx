@@ -14,8 +14,9 @@
 // `actionMetadata.action`, with the native dialogs' funnel events and
 // mark-executed), and an agent:migrate card's migration dialog (done once the
 // move starts). A question card (question:ask) that ended unanswered says why
-// under its title (QuestionCardLines): it expired, or its agent withdrew it
-// (`withdrawn`, a state only question cards reach). A question card whose form
+// under its title (QuestionCardLines): it expired, its agent withdrew it
+// (`withdrawn`), or a person who could answer it closed it with the header's ×
+// (questionCardClose.ts; served `expired` with who closed it: isClosedActionCard). A question card whose form
 // is `placement: "inline"` is answered in its body (QuestionInlineForm, spec
 // §5.9) rather than in the sheet; either way its answer waits 1.5 s for an Undo
 // before it is sent (spec §5.10). A connect card (integration:connect_mcp) has
@@ -24,6 +25,7 @@
 // Again. An action that grants permissions (an install card) runs from Raft's
 // own dialog, by its action key (useActionCardNativeConfirm); once an App is
 // installed the frame links its setup page (ActionCardContinueSetup).
+// An invite card (channel:invite_external) has its buttons drawn by the frame too (inviteExternalCard.tsx).
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ComponentProps, ComponentType, ReactElement, SVGProps } from "react";
@@ -41,20 +43,18 @@ import {
   MessageActionCardHeaderDescription,
   MessageActionCardHeaderIcon,
   MessageActionCardHeaderTitle,
-  MessageActionCardNotice,
   MessageActionCardStatus,
+  helperText,
+  Text,
 } from "@botiverse/raft-ui";
 import { MessageIcon } from "@botiverse/ricons";
 import { useTruncated } from "@botiverse/raft-ui/wip";
+import { isClosedActionCard } from "@botiverse/raft-shared";
 import type {
   ActionCardFormSubmission, ActionCardMetadata, ActionCardRenderedCard, ActionCardSpecIcon, ActionCardSpecIntent, UpgradeGate,
 } from "@botiverse/raft-shared";
-import { buildMessagePermalink } from "../../hooks/useAppNavigate";
 import { useAgentStore } from "../../store/agentStore";
 import { useAuthStore } from "../../store/authStore";
-import { useChannelStore } from "../../store/channelStore";
-import { useServerStore } from "../../store/serverStore";
-import { useThreadStore } from "../../store/threadStore";
 import { appLinkDomain, appLinkOpenHref } from "../../utils/appLinkAddress";
 import { KEEP_END, KeptEnd } from "../message/CardElements";
 import Banner from "../ui/Banner";
@@ -81,9 +81,12 @@ import { ActionCardPlainText, ActionCardRichText, ActionCardSpecRenderer, useAct
 import { ActionCardSpecConfirmDialog } from "./ActionCardSpecConfirmDialog";
 import { ActionCardContinueSetup } from "./ActionCardContinueSetup";
 import { ActionCardFoldedResult } from "./ActionCardFoldedResult";
+import { QuestionCardCloseControl } from "./QuestionCardCloseControl";
 import { QuestionCardEndedLine } from "./QuestionCardLines";
 import { QuestionInlineForm } from "./QuestionInlineForm";
 import { executeActionCardKeepalive } from "./actionCardKeepaliveExecute";
+import { useQuestionCardClose } from "./questionCardClose";
+import { useMessageWebHref } from "./useMessageWebHref";
 import { inlineQuestionForm, resultHeadline, withoutButtons, withoutElements, withoutInlineQuestions, withResultRows, withTextEntityParamsAsNames } from "./actionCardTreeParts";
 import { actionCardFormDraftKey, clearActionCardFormDrafts } from "../../store/actionCardFormDrafts";
 import type { ActionCardRenderedButton } from "./ActionCardSpecRenderer";
@@ -104,6 +107,7 @@ import {
   useUpgradeCardPastFree,
 } from "./actionCardIntentFlows";
 import { McpConnectCardSlot } from "./McpConnectCardSlot";
+import { useInviteExternalCard } from "./inviteExternalCard";
 import type { ActionCardCreateDialogIntent } from "./actionCardIntentFlows";
 import { deferredDialog } from "../../boot/deferredUi";
 import { actionCardReload, actionCardUnrunnableOpensInWeb } from "./actionCardSpecRead";
@@ -153,7 +157,7 @@ interface Props {
 export function ActionCardSpecCard({ messageId, metadata, channelId, parentChannelId, card }: Props) {
   const { formatMessage } = useIntl();
   const {
-    carrierChannel, canOperateCard, blockedReasonText, blockedReasonId, runsOnTargetServer, targetServerName, currentServerId, currentServerName, sourceReadOnly,
+    carrierChannel, canOperateCard, blockedReasonText, blockedReasonId, targetServerName, currentServerId, currentServerName, sourceReadOnly,
   } = useActionCardAccess({ messageId, metadata, channelId, parentChannelId });
   const emitEvent = useActionCardEvents(messageId, metadata);
   const applyMutation = useApplyActionCardMutation(channelId);
@@ -197,6 +201,7 @@ export function ActionCardSpecCard({ messageId, metadata, channelId, parentChann
   const { intent: createIntent, open: openCreateDialog } = createDialog;
   // An action that grants permissions: its own dialog, by the card's action key (the rule: useActionCardNativeConfirm).
   const nativeConfirm = useActionCardNativeConfirm({ messageId, metadata, dialogFunnel, applyMutation, setError });
+  const inviteCard = useInviteExternalCard({ messageId, metadata, dialogFunnel, markExecuted, applyMutation, setError });
 
   // Render from the `metadata` prop: `message:updated` and every mutation
   // response merge into the message store and flow back down here.
@@ -213,10 +218,12 @@ export function ActionCardSpecCard({ messageId, metadata, channelId, parentChann
   const isPreparedRequest = metadata.action.type === "request:prepare";
   // A form draft is the signed-in person's own (store/actionCardFormDrafts.ts).
   const viewerId = useAuthStore((state) => state.user?.id);
-  // A question card its agent took back: ended, as an unknown state is, but named.
+  // A question card its agent took back, or a person closed without answering: ended, as an unknown state is, but named.
+  // A closed one is served `expired` with who closed it, so it is told apart before the expired line and status.
   const isWithdrawn = isQuestion && metadata.state === "withdrawn";
+  const isClosed = (isQuestion || metadata.action.type === "channel:invite_external") && isClosedActionCard(metadata);
   const unknownState = isUnknownActionCardState(metadata.state);
-  const ended = isExpired || isWithdrawn || unknownState;
+  const ended = isExpired || isWithdrawn || isClosed || unknownState;
   // An upgrade card on a server no longer on Free is done: nothing left to
   // offer, so no button, and a done line from the plan (Pro only on Pro).
   // Nothing is stored: back on Free, the button returns.
@@ -236,10 +243,12 @@ export function ActionCardSpecCard({ messageId, metadata, channelId, parentChann
   // reconfirm cards stay open because they wait on the reader.
   const status = done
     ? { variant: "success" as const, label: formatMessage({ id: "actionCard.done" }) }
+    : isClosed
+      ? { variant: "muted" as const, label: formatMessage({ id: "actionCard.question.status.closed" }) }
     : isExpired
       ? { variant: "muted" as const, label: formatMessage({ id: "actionCard.person.status.expired" }) }
       : isWithdrawn
-        ? { variant: "muted" as const, label: formatMessage({ id: "actionCard.question.status.withdrawn" }) }
+        ? { variant: "muted" as const, label: formatMessage({ id: metadata.handledBy ? "actionCard.question.status.handled" : "actionCard.question.status.withdrawn" }) }
       : unknownState
         ? { variant: "muted" as const, label: formatMessage({ id: "actionCard.status.viewOnly" }) }
         : isFrozen
@@ -268,28 +277,29 @@ export function ActionCardSpecCard({ messageId, metadata, channelId, parentChann
     ? state.agents.find((agent) => agent.id === mcpAction.agentId) ?? null
     : null));
   const shownResult = useMemo(() => {
-    const result = card.result && withoutButtons(card.result, (button) => button.action.kind === "open"
-      && button.action.intent === "feedback_ticket" && !feedbackTicket?.path);
+    const result = card.result && inviteCard.showsResult ? withoutButtons(card.result, (button) => button.action.kind === "open"
+      && button.action.intent === "feedback_ticket" && !feedbackTicket?.path) : null;
     if (!result || !mcpAction) return result;
     return withTextEntityParamsAsNames(result, "agent", (ref) => {
       const known = mcpResultAgent && ref.id === mcpResultAgent.id.toLowerCase() ? mcpResultAgent.displayName || mcpResultAgent.name : "";
       if (known) return known;
       return ref.fallback === ref.id.slice(0, 8) ? formatMessage({ id: "message.author.agentFallback" }) : ref.fallback;
     });
-  }, [card.result, feedbackTicket, formatMessage, mcpAction, mcpResultAgent]);
+  }, [card.result, feedbackTicket, formatMessage, inviteCard.showsResult, mcpAction, mcpResultAgent]);
   // The done header's target, for every type with a result, except a question
   // card's: its result starts with a question, and its header has lines of its
   // own. Not when the title says it already (it would only repeat a name:
   // ActionCardFoldedResult). From the result as shown (a connect card's Agent
   // by name, never a bare id).
   const resultFirst = useMemo(() => (isExecuted && !isQuestion && shownResult ? resultHeadline(shownResult) : null), [isExecuted, isQuestion, shownResult]);
-  // Under the title: who ran it and when (or that the server left Free), why it ended, or why this viewer can't run it.
-  const headerLine = pastFreeLineId !== null ? (
+  // Under the title: that the server left Free (a status), or as helper text who ran/ended it or can run it (audience), or how to get a new request (recovery).
+  const pastFreeLine = pastFreeLineId !== null ? (
     <>
       <Check aria-hidden="true" className="mr-1.5 inline-block size-4 shrink-0 align-[-3px] text-foreground" />
       {formatMessage({ id: pastFreeLineId })}
     </>
-  ) : isExecuted
+  ) : null;
+  const headerLine = pastFreeLineId !== null ? null : isExecuted
     ? metadata.executedByUserName || outcomeText ? (
       <>
         <Check aria-hidden="true" className="mr-1.5 inline-block size-4 shrink-0 align-[-3px] text-foreground" />
@@ -301,9 +311,9 @@ export function ActionCardSpecCard({ messageId, metadata, channelId, parentChann
         {outcomeText ? <span className="block" data-testid="action-card-outcome">{outcomeText}</span> : null}
       </>
     ) : null
-    : isQuestion && (isExpired || isWithdrawn)
-      ? <QuestionCardEndedLine metadata={metadata} card={card} />
-    : isExpired
+    : isQuestion && (isExpired || isWithdrawn || isClosed)
+      ? <QuestionCardEndedLine metadata={metadata} card={card} messageId={messageId} channelId={channelId} parentChannelId={parentChannelId} />
+    : isClosed ? inviteCard.declinedLine : isExpired
       ? expiredLine
       : unknownState ? null : blockedReasonText;
 
@@ -394,6 +404,11 @@ export function ActionCardSpecCard({ messageId, metadata, channelId, parentChann
     }
   }, [applyMutation, formatMessage, messageId, metadata.confirmationVersion]);
 
+  // Who may answer a question card may close it instead; while that close waits for its Undo the card is not answered.
+  const mayAnswer = canOperateCard && metadata.state === "prepared" && !isExpired;
+  const closing = useQuestionCardClose({ messageId, metadata, canAnswer: mayAnswer, latestState: latestStateRef, applyMutation, setError });
+  const canAnswer = mayAnswer && !closing.waiting;
+
   // Raft's own flow for an `open` (feedback_ticket is a link: ActionCardSpecButton).
   const openIntent = useCallback((intent: ActionCardSpecIntent, gate: string | undefined, buttonId: string) => {
     setError(null);
@@ -423,7 +438,7 @@ export function ActionCardSpecCard({ messageId, metadata, channelId, parentChann
   }, [createIntent, currentServerId, emitEvent, messageId, metadata, openCreateDialog, openFeedbackDialog, startAddSeats]);
 
   // Execute, confirm, forms and the native dialogs change the card; navigating and opening the web never do.
-  const canMutate = canOperateCard && !isFrozen && !ended && !busy;
+  const canMutate = canOperateCard && !isFrozen && !ended && !busy && !closing.waiting;
   const describedBy = blockedReasonText ? blockedReasonId : undefined;
   // A connect card's spec has no button: who may grant, and which Connections,
   // is projected for each viewer. So, by its type, the frame mounts the
@@ -477,7 +492,6 @@ export function ActionCardSpecCard({ messageId, metadata, channelId, parentChann
   const executedTrees = useMemo(() => (isExecuted && shownResult
     ? (isQuestion ? { body: bodySpec, result: shownResult } : withResultRows(bodySpec, shownResult))
     : null), [bodySpec, isExecuted, isQuestion, shownResult]);
-  const canAnswer = canOperateCard && metadata.state === "prepared" && !isExpired;
   const Icon = card.icon ? SPEC_ICONS[card.icon] : null;
   const mcpPickerSlot = mcpAction && mcpPicker
     ? <McpConnectCardSlot messageId={messageId} action={mcpAction} onGranted={markExecuted.mcpConnectionGranted} />
@@ -504,9 +518,11 @@ export function ActionCardSpecCard({ messageId, metadata, channelId, parentChann
             <span className="line-clamp-2 break-words" data-action-card-title="">
               <ActionCardRichText value={card.title} />
             </span>
-            {headerLine ? (
+            {pastFreeLine ? (
+              <span className="mt-0.5 block text-footnote" data-action-card-status-line="">{pastFreeLine}</span>
+            ) : headerLine ? (
               <MessageActionCardHeaderDescription id={blockedReasonText && !done && !ended ? blockedReasonId : undefined} data-action-card-status-line="">
-                {headerLine}
+                {helperText(headerLine, { why: !isExecuted && !isQuestion && isExpired ? "recovery" : "audience", about: "action card" })}
               </MessageActionCardHeaderDescription>
             ) : null}
           </MessageActionCardHeaderTitle>
@@ -522,13 +538,9 @@ export function ActionCardSpecCard({ messageId, metadata, channelId, parentChann
               data-select-screenshot-action-control="true"
             />
           ) : null}
+          <QuestionCardCloseControl close={closing} scope={cardRef} />
         </MessageActionCardHeader>
         <MessageActionCardContent data-select-screenshot-action-detail="true">
-          {runsOnTargetServer ? (
-            <MessageActionCardNotice>
-              {formatMessage({ id: "actionCard.targetServer" }, { server: targetServerName ?? "" })}
-            </MessageActionCardNotice>
-          ) : null}
           {/* A done or ended card keeps its body as the record, without its buttons; an executed one then shows the result. */}
           <ActionCardSpecRenderer tree={executedTrees?.body ?? bodySpec} renderButton={done || ended ? null : renderButton} fitLabels={inline !== null} />
           {inline ? (
@@ -567,6 +579,7 @@ export function ActionCardSpecCard({ messageId, metadata, channelId, parentChann
               )}
             </MessageActionCardActions>
           ) : null}
+          {inviteCard.actions({ show: canOperateCard && !done && !ended, canMutate, needsReconfirmation, reconfirm: reconfirmClick, reconfirming: frameReconfirmBusy })}
           {executedTrees ? <ActionCardSpecRenderer tree={executedTrees.result} renderButton={renderButton} /> : null}
           <ActionCardContinueSetup metadata={metadata} />
           {mcpPickerSlot ? null : errorBanner}
@@ -602,6 +615,7 @@ export function ActionCardSpecCard({ messageId, metadata, channelId, parentChann
       {feedbackDialog.dialog}
       {createDialog.dialog}
       {nativeConfirm.dialog}
+      {inviteCard.dialog}
       {seatFlow.dialogs}
       {cardEnded ? <EndedCardFormDrafts messageId={messageId} /> : null}
     </ActionCardServerContext.Provider>
@@ -773,28 +787,14 @@ function ActionCardSpecButton({ id, button, context }: { id: string; button: Act
   return (
     <>
       {button.disabledReason ? (
-        <MessageActionCardActionsNote id={reasonId}><ActionCardPlainText value={button.disabledReason} /></MessageActionCardActionsNote>
+        // The sender's words, not helper text Raft can give a reason for: a note-tier line where the actions note goes.
+        <Text.Sans render={<div />} size="small" variant="note" id={reasonId} className="min-w-0 basis-full text-footnote"><ActionCardPlainText value={button.disabledReason} /></Text.Sans>
       ) : null}
-      {reloadNoteId ? <MessageActionCardActionsNote id={reloadNoteId}>{formatMessage({ id: "actionCard.reloadToRun.note" })}</MessageActionCardActionsNote> : null}
+      {reloadNoteId ? <MessageActionCardActionsNote id={reloadNoteId}>{helperText(formatMessage({ id: "actionCard.reloadToRun.note" }), { why: "recovery", about: "action card" })}</MessageActionCardActionsNote> : null}
       {/* A disabled native button gets no pointer events, so its tooltip hangs on a wrapper. */}
       <Tooltip content={label} disabled={!truncated}>
         {controlDisabled ? <span className="inline-flex max-w-full" data-action-card-button-tooltip="">{control}</span> : control}
       </Tooltip>
     </>
   );
-}
-
-/** This message on the web, for "Open in web": its permalink, in its thread when it is a reply there. */
-function useMessageWebHref(messageId: string, channelId: string): string | null {
-  const serverSlug = useServerStore((state) => state.current?.slug);
-  const inOpenThread = useThreadStore((state) => state.openThreadChannelId === channelId);
-  const parentChannelId = useThreadStore((state) => state.openParentChannelId);
-  const parentMessageId = useThreadStore((state) => state.openParentMessageId);
-  const linkChannelId = inOpenThread && parentChannelId ? parentChannelId : channelId;
-  const isDm = useChannelStore((state) => state.dmChannels.some((channel) => channel.id === linkChannelId));
-  if (!serverSlug) return null;
-  return buildMessagePermalink(serverSlug, linkChannelId, messageId, {
-    routeKind: isDm ? "dm" : "channel",
-    threadParentMessageId: inOpenThread ? parentMessageId : null,
-  });
 }

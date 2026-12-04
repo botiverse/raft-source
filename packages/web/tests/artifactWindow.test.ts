@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 
-import { artifactWindowFeatures, artifactWindowName, artifactWindowRect, opensArtifactWindows } from "../src/apps/artifacts/artifactWindow";
+import { artifactWindowFeatures, artifactWindowName, artifactWindowRect, isStandaloneMobileWebApp, opensArtifactWindows } from "../src/apps/artifacts/artifactWindow";
 
 // #proj-workspace:#253: installed on a computer, Open in new page is a
 // document-sized window beside the app (artifactWindow.ts): at most 1100 wide
@@ -97,4 +97,15 @@ test("opensArtifactWindows: only Raft installed on a computer", () => {
   assert.equal(withWindow({ navigator: { userAgent: MAC_CHROME, maxTouchPoints: 5 }, matchMedia: installed }, () => opensArtifactWindows()), false, "an iPad reporting a Mac");
   assert.equal(withWindow({ navigator: { userAgent: "Mozilla/5.0 (Linux; Android 15; Pixel 9)" }, matchMedia: installed }, () => opensArtifactWindows()), false, "installed on Android");
   assert.equal(withWindow({ navigator: { userAgent: "Mozilla/5.0 (X11; Linux x86_64)", userAgentData: { mobile: true } }, matchMedia: installed }, () => opensArtifactWindows()), false, "a tablet with a desktop UA, client hints say mobile");
+});
+
+test("isStandaloneMobileWebApp: true only for phone/tablet installed PWAs where _blank bounces to system browser (#399)", () => {
+  assert.equal(withWindow(undefined, () => isStandaloneMobileWebApp()), false, "no window");
+  assert.equal(withWindow({ navigator: { userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)" }, matchMedia: () => ({ matches: false }) }, () => isStandaloneMobileWebApp()), false, "a mobile browser tab");
+  assert.equal(withWindow({ navigator: { userAgent: MAC_CHROME, maxTouchPoints: 0 }, matchMedia: installed }, () => isStandaloneMobileWebApp()), false, "installed on a Mac (opens window)");
+  assert.equal(withWindow({ raftDesktop: { isDesktop: true }, navigator: { userAgent: MAC_CHROME }, matchMedia: installed }, () => isStandaloneMobileWebApp()), false, "Raft Desktop");
+  assert.equal(withWindow({ navigator: { standalone: true, userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)" } }, () => isStandaloneMobileWebApp()), true, "iPhone home-screen PWA");
+  assert.equal(withWindow({ navigator: { userAgent: MAC_CHROME, maxTouchPoints: 5 }, matchMedia: installed }, () => isStandaloneMobileWebApp()), true, "iPadOS home-screen PWA reporting touch Mac");
+  assert.equal(withWindow({ navigator: { userAgent: "Mozilla/5.0 (Linux; Android 15; Pixel 9)" }, matchMedia: (query: string) => ({ matches: query === "(display-mode: standalone)" }) }, () => isStandaloneMobileWebApp()), true, "Android installed PWA");
+  assert.equal(withWindow({ navigator: { userAgent: "Mozilla/5.0 (X11; Linux x86_64)", userAgentData: { mobile: true } }, matchMedia: (query: string) => ({ matches: query === "(display-mode: standalone)" }) }, () => isStandaloneMobileWebApp()), true, "tablet installed PWA with mobile client hint");
 });

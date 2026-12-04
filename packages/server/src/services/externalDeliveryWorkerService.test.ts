@@ -1,5 +1,4 @@
-import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
+import { dbTest } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
@@ -51,14 +50,15 @@ import {
 
 const NOW = new Date("2026-08-03T12:00:00.000Z");
 
-beforeEach(async () => {
-  await openTestDatabase("pglite://");
+// Every case takes the file's reused database (dbTest `db`, reuseProbe.ts) instead of restoring a fresh
+// one in beforeEach: one restore per file, cleared between cases (#proj-dev-trace:#5).
+const test = dbTest.extend<{ caseDatabase: void }>({
+  caseDatabase: [async ({ db }, use) => { void db; await use(); }, { auto: true }],
 });
 
 afterEach(async () => {
   __setExternalDeliveryAcceptedTransactionHookForTests(null);
   __setExternalDeliveryAttemptRowLockHookForTests(null);
-  await closeTestDatabase();
 });
 
 function authority(bindingId: string, bindingEpoch: number, raftChannelId: string): ProviderNeutralOutboundBindingAuthority {

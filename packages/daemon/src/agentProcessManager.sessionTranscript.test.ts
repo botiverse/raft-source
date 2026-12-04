@@ -25,8 +25,10 @@ import { allowedTranscriptRootsForRuntime, runtimeTranscriptHomesForConfig } fro
 import { contextViewSessionPath, readContextViewSource } from "./agentContextView/contextViewSource";
 import type { ContextViewAgentFacts } from "./agentContextView/agentContextViewService";
 import { readAndRedactTranscriptDetailed, transcriptZstd, ZSTD_TRANSCRIPT_DECOMPRESSED_LIMIT_FACTOR } from "./sessionTranscriptReader";
+import { transcriptsOf } from "./testing/agentTranscriptService";
 import { releaseAgentManagerForTests } from "./testing/agentManagerTeardown";
 import { withFifos } from "./testing/fifo";
+import { runtimeProfilesOf } from "./testing/agentRuntimeProfileService";
 
 class FakeChildProcess extends EventEmitter {
   stdout = new EventEmitter();
@@ -224,7 +226,7 @@ test("session transcript: reads the agent's own claude session file", async () =
     const sessionFile = path.join(claudeProjectsDir, `${sessionId}.jsonl`);
     await writeFile(sessionFile, "{\"type\":\"test\"}\n");
 
-    const result = await manager.getSessionTranscript("agent-1");
+    const result = await transcriptsOf(manager).getSessionTranscript("agent-1");
 
     assert.equal(result.reachable, true);
     assert.equal(result.sessionId, sessionId);
@@ -246,24 +248,24 @@ test("session transcript: with nothing in this daemon's memory, the server's ses
     await mkdir(claudeProjectsDir, { recursive: true });
     await writeFile(path.join(claudeProjectsDir, `${sessionId}.jsonl`), "{\"type\":\"kept-on-disk\"}\n");
 
-    const without = await manager.getSessionTranscript("agent-1");
+    const without = await transcriptsOf(manager).getSessionTranscript("agent-1");
     assert.equal(without.reachable, false);
     assert.equal(without.reasonCode, "no_config_in_memory");
 
-    const result = await manager.getSessionTranscript("agent-1", { serverLookup: lookupFor(sessionId) });
+    const result = await transcriptsOf(manager).getSessionTranscript("agent-1", { serverLookup: lookupFor(sessionId) });
     assert.equal(result.reachable, true);
     assert.equal(result.runtime, "claude");
     assert.equal(result.sessionId, sessionId);
     assert.equal(result.transcript?.includes('"type":"kept-on-disk"'), true);
 
     // The server's copy without a session id: nothing to read, and it says so.
-    const noSession = await manager.getSessionTranscript("agent-1", { serverLookup: lookupFor(null) });
+    const noSession = await transcriptsOf(manager).getSessionTranscript("agent-1", { serverLookup: lookupFor(null) });
     assert.equal(noSession.reachable, false);
     assert.equal(noSession.reasonCode, "no_session_id");
 
     // A session the server names but this machine does not have: an honest miss,
     // and the report leaves no trace on disk (no workspace, no handoff marker).
-    const missing = await manager.getSessionTranscript("agent-1", { serverLookup: lookupFor("session-not-here") });
+    const missing = await transcriptsOf(manager).getSessionTranscript("agent-1", { serverLookup: lookupFor("session-not-here") });
     assert.equal(missing.reachable, false);
     assert.equal(missing.reasonCode, "native_session_file_not_found");
     assert.equal(missing.transcriptContent, "absent");
@@ -278,9 +280,9 @@ test("session transcript: the server's session-home env var moves the lookup to 
     await mkdir(sessions, { recursive: true });
     await writeFile(path.join(sessions, `rollout-2026-11-01T00-00-00-${CODEX_SESSION_ID}.jsonl`), "{\"type\":\"in-custom-home\"}\n");
     const lookup = { runtime: "codex", model: "gpt-5.6", sessionId: CODEX_SESSION_ID };
-    const missed = await manager.getSessionTranscript("agent-1", { serverLookup: { ...lookup, sessionHomeEnv: null } });
+    const missed = await transcriptsOf(manager).getSessionTranscript("agent-1", { serverLookup: { ...lookup, sessionHomeEnv: null } });
     assert.equal(missed.reachable, false, "not under the default Codex home");
-    const found = await manager.getSessionTranscript("agent-1", { serverLookup: { ...lookup, sessionHomeEnv: { CODEX_HOME: codexHome } } });
+    const found = await transcriptsOf(manager).getSessionTranscript("agent-1", { serverLookup: { ...lookup, sessionHomeEnv: { CODEX_HOME: codexHome } } });
     assert.equal(found.reachable, true);
     assert.equal(found.transcript?.includes('"type":"in-custom-home"'), true);
   });
@@ -294,7 +296,7 @@ test("session transcript: what this daemon holds for the agent wins over the ser
     await writeFile(path.join(claudeProjectsDir, "session-live.jsonl"), "{\"which\":\"live\"}\n");
     await writeFile(path.join(claudeProjectsDir, "session-stale.jsonl"), "{\"which\":\"stale\"}\n");
 
-    const result = await manager.getSessionTranscript("agent-1", { serverLookup: lookupFor("session-stale") });
+    const result = await transcriptsOf(manager).getSessionTranscript("agent-1", { serverLookup: lookupFor("session-stale") });
     assert.equal(result.sessionId, "session-live");
     assert.equal(result.transcript?.includes('"which":"live"'), true);
     assert.ok(!result.transcript?.includes("stale"));
@@ -308,7 +310,7 @@ test("session transcript: a session id from the server's lookup that resolves ou
     await mkdir(path.join(homeDir, ".kimi", "sessions", "wd_agent-1_x"), { recursive: true });
     await mkdir(path.join(homeDir, "outside"), { recursive: true });
     await writeFile(path.join(homeDir, "outside", "state.json"), "{\"secret\":true}\n");
-    const result = await manager.getSessionTranscript("agent-1", {
+    const result = await transcriptsOf(manager).getSessionTranscript("agent-1", {
       serverLookup: { runtime: "kimi", model: "kimi", sessionHomeEnv: null, sessionId: "../../../../../outside" },
     });
     assert.equal(result.reachable, false);
@@ -325,7 +327,7 @@ test("session transcript: does not read a different session's file", async () =>
     await mkdir(claudeProjectsDir, { recursive: true });
     await writeFile(path.join(claudeProjectsDir, "session-b.jsonl"), "{\"stolen\":true}\n");
 
-    const result = await manager.getSessionTranscript("agent-1");
+    const result = await transcriptsOf(manager).getSessionTranscript("agent-1");
 
     assert.equal(result.sessionId, "session-a");
     // The daemon must never read session-b's file. It may fall back to the
@@ -532,7 +534,7 @@ test("rotated pi session: the transcript and the profile ref include the whole c
     const files = await writeChain(sessionDir, 4);
     const current = files.at(-1)!;
 
-    const result = await manager.getSessionTranscript("agent-1");
+    const result = await transcriptsOf(manager).getSessionTranscript("agent-1");
     assert.equal(result.reachable, true);
     assert.equal(result.path, current, "the path is the current file");
     assert.deepEqual(markers(result.transcript), ["m0", "m1", "m2", "m3"]);
@@ -545,7 +547,7 @@ test("rotated pi session: the transcript and the profile ref include the whole c
     for (const file of files) sourceBytes += (await readFile(file)).length;
     assert.equal(result.sourceBytes, sourceBytes);
 
-    const ref = manager.getAgentRuntimeProfileReport("agent-1")?.facts.sessionRef;
+    const ref = runtimeProfilesOf(manager).report("agent-1")?.facts.sessionRef;
     assert.ok(ref && typeof ref === "object");
     assert.equal(ref.path, current);
     assert.equal(ref.reason, `rotated session: continues 3 earlier file(s), oldest first: [${files.slice(0, 3).map((file) => path.basename(file)).join(", ")}]; chain_end=root`);
@@ -587,7 +589,7 @@ test("rotated pi session: an unrotated session keeps the plain ref, and other ru
 test("rotated pi session: the walk stops after 5 earlier files and says so", async () => {
   await withPiAgent(async ({ manager, sessionDir }) => {
     const files = await writeChain(sessionDir, 8);
-    const result = await manager.getSessionTranscript("agent-1");
+    const result = await transcriptsOf(manager).getSessionTranscript("agent-1");
     assert.deepEqual(markers(result.transcript), ["m2", "m3", "m4", "m5", "m6", "m7"]);
     assert.equal(result.truncated, true, "known older history is left out");
     assert.equal(result.truncationDirection, "head");
@@ -599,7 +601,7 @@ test("rotated pi session: the walk stops after 5 earlier files and says so", asy
 test("rotated pi session: a chain of exactly 5 earlier files is whole", async () => {
   await withPiAgent(async ({ manager, sessionDir }) => {
     await writeChain(sessionDir, 6);
-    const result = await manager.getSessionTranscript("agent-1");
+    const result = await transcriptsOf(manager).getSessionTranscript("agent-1");
     assert.deepEqual(markers(result.transcript), ["m0", "m1", "m2", "m3", "m4", "m5"]);
     assert.equal(result.truncated, false);
   });
@@ -614,8 +616,8 @@ async function chainWithParent(parentOf: (ctx: { sessionDir: string; outsideDir:
     await mkdir(outsideDir, { recursive: true });
     const parent = await parentOf({ sessionDir, outsideDir });
     await writeSessionFile(path.join(sessionDir, chainName(20, false)), "current", parent);
-    const result = await manager.getSessionTranscript("agent-1");
-    const ref = manager.getAgentRuntimeProfileReport("agent-1")?.facts.sessionRef;
+    const result = await transcriptsOf(manager).getSessionTranscript("agent-1");
+    const ref = runtimeProfilesOf(manager).report("agent-1")?.facts.sessionRef;
     const resolved = resolveRuntimeSessionRefDetailed("pi", CHAIN_SESSION_ID, sessionDir, undefined, { workingDirectory: path.dirname(sessionDir) });
     outcome = { chain: resolved.sessionChain, markers: markers(result.transcript), reason: typeof ref === "object" ? ref?.reason : undefined };
   });
@@ -699,7 +701,7 @@ test("rotated pi session: a cycle ends the chain; each file is read once", async
     await mkdir(sessionDir, { recursive: true });
     const self = path.join(sessionDir, chainName(20, false));
     await writeSessionFile(self, "self", self);
-    assert.deepEqual(markers((await manager.getSessionTranscript("agent-1")).transcript), ["self"]);
+    assert.deepEqual(markers((await transcriptsOf(manager).getSessionTranscript("agent-1")).transcript), ["self"]);
   });
 });
 
@@ -715,7 +717,7 @@ test("rotated pi session: the total stays within the transcript limit, the oldes
     // Big enough that a parent read with the whole limit would not fit beside it.
     await writeSessionFile(current, "current", big, makeTranscriptLines({ bytesAtLeast: 64 * 1024, marker: "current-tail", timestamp: "2026-01-03T00:00:00.000Z" }));
 
-    const result = await manager.getSessionTranscript("agent-1");
+    const result = await transcriptsOf(manager).getSessionTranscript("agent-1");
     assert.ok(result.sizeBytes <= TRANSCRIPT_READ_LIMIT_BYTES, `${result.sizeBytes} bytes`);
     assert.equal(result.truncated, true);
     assert.equal(result.truncationDirection, "head");
@@ -736,7 +738,7 @@ test("rotated pi session: a current file that lost its head to the limit is retu
     const urlLine = `${JSON.stringify({ type: "message", marker: "cur-body", text: "see https://example.com/".concat("a".repeat(2000)) })}\n`;
     await writeSessionFile(path.join(sessionDir, chainName(2, false)), "cur-head", parent, urlLine.repeat(Math.ceil((11 * 1024 * 1024) / urlLine.length)));
 
-    const result = await manager.getSessionTranscript("agent-1");
+    const result = await transcriptsOf(manager).getSessionTranscript("agent-1");
     assert.equal(result.reachable, true);
     assert.ok(result.sizeBytes < TRANSCRIPT_READ_LIMIT_BYTES, "there would be room for the parent");
     const kept = markers(result.transcript);
@@ -756,7 +758,7 @@ test("rotated pi session: an earlier file that cannot be read is reported as dro
     await writeSessionFile(path.join(sessionDir, chainName(2, false)), "current", parent);
     await chmod(parent, 0o000);
     try {
-      const result = await manager.getSessionTranscript("agent-1");
+      const result = await transcriptsOf(manager).getSessionTranscript("agent-1");
       assert.deepEqual(markers(result.transcript), ["current"]);
       assert.equal(result.truncated, true);
       assert.equal(result.truncationDirection, "head");
@@ -821,7 +823,7 @@ test("session transcript: absolute sessionId is not treated as a file path", asy
     // runtime-specific roots.
     await manager.startAgent("agent-1", makeConfig({ sessionId: evilFile }));
 
-    const result = await manager.getSessionTranscript("agent-1");
+    const result = await transcriptsOf(manager).getSessionTranscript("agent-1");
 
     assert.equal(result.sessionId, evilFile);
     // The evil file outside the approved roots must not be read.
@@ -846,7 +848,7 @@ test("session transcript: rejects symlink escape", async () => {
     const symlinkFile = path.join(claudeProjectsDir, `${sessionId}.jsonl`);
     await symlink(outsideFile, symlinkFile);
 
-    const result = await manager.getSessionTranscript("agent-1");
+    const result = await transcriptsOf(manager).getSessionTranscript("agent-1");
 
     // The symlink inside the approved root must not allow reading the escaped
     // file content. The daemon either ignores the symlink or rejects it.
@@ -867,7 +869,7 @@ test("session transcript: bounds oversized files and marks truncated", async () 
     const big = Buffer.alloc(10 * 1024 * 1024 + 1, "x");
     await writeFile(sessionFile, big);
 
-    const result = await manager.getSessionTranscript("agent-1");
+    const result = await transcriptsOf(manager).getSessionTranscript("agent-1");
 
     // One 10 MB+1 record with no newline: the aligned window keeps nothing.
     // task #1228 ①: that is an observed empty window, not a transcript.
@@ -902,7 +904,7 @@ test("session transcript: bounded read keeps the tail and reports direction head
       JSON.stringify({ id: i, ts: new Date(Date.UTC(2026, 7, 1, 0, 0, 0) + i * 1000).toISOString(), seq: i }),
     );
     await writeFile(sessionFile, lines.join("\n") + "\n");
-    const result = await manager.getSessionTranscript("agent-1", {
+    const result = await transcriptsOf(manager).getSessionTranscript("agent-1", {
       anchorAt: new Date(Date.UTC(2026, 7, 1, 0, 0, 0) + (count - 1) * 1000).toISOString(),
     });
 
@@ -937,7 +939,7 @@ test("feedback transcript: keeps the reported turn near the tail of an oversized
       ].join("");
       await writeFile(sessionFile, transcript);
 
-      const result = await manager.collectFeedbackTranscript("agent-1", "report-tail-turn", {
+      const result = await transcriptsOf(manager).collectFeedbackTranscript("agent-1", "report-tail-turn", {
         reportGeneratedAt: "2026-08-06T21:37:00.000Z",
         reportTimeSource: "web_report_bundle",
       });
@@ -993,7 +995,7 @@ test("feedback transcript: anchors an oversized window instead of blindly readin
       ].join("");
       await writeFile(sessionFile, transcript);
 
-      const result = await manager.collectFeedbackTranscript("agent-1", "report-middle-turn", {
+      const result = await transcriptsOf(manager).collectFeedbackTranscript("agent-1", "report-middle-turn", {
         reportGeneratedAt: "2026-08-06T21:37:00.000Z",
         reportTimeSource: "web_report_bundle",
       });
@@ -1023,7 +1025,7 @@ test("collectFeedbackTranscript returns fallback when worker URL is not configur
     await writeFile(sessionFile, '{"type":"feedback"}\n');
 
     const reportId = "report-no-worker";
-    const result = await manager.collectFeedbackTranscript("agent-1", reportId);
+    const result = await transcriptsOf(manager).collectFeedbackTranscript("agent-1", reportId);
 
     assert.equal(result.reachable, true);
     assert.equal(result.traceBundleId, undefined);
@@ -1093,7 +1095,7 @@ test("collectFeedbackTranscript uploads gzipped transcript linked to feedback re
       await writeFile(sessionFile, transcript);
 
       const reportId = "report-upload-123";
-      const result = await manager.collectFeedbackTranscript("agent-1", reportId, {
+      const result = await transcriptsOf(manager).collectFeedbackTranscript("agent-1", reportId, {
         reportGeneratedAt: "2026-07-20T16:40:04.797Z",
         reportTimeSource: "web_report_bundle",
       });
@@ -1156,7 +1158,7 @@ test("collectFeedbackTranscript returns error when upload fails", async () => {
       const sessionFile = path.join(claudeProjectsDir, `${sessionId}.jsonl`);
       await writeFile(sessionFile, '{"type":"feedback"}\n');
 
-      const result = await manager.collectFeedbackTranscript("agent-1", "report-fail");
+      const result = await transcriptsOf(manager).collectFeedbackTranscript("agent-1", "report-fail");
 
       assert.equal(result.reachable, true);
       assert.equal(result.traceBundleId, undefined);
@@ -1296,7 +1298,7 @@ describe("codex compressed rollouts", () => {
       const text = `${JSON.stringify({ type: "response_item", payload: { text: "compressed rollout marker" } })}\n`;
       await writeCodexRollout(homeDir, `rollout-2026-11-01T00-00-00-${CODEX_SESSION_ID}.jsonl.zst`, zstdCompressSync(Buffer.from(text)));
       await manager.startAgent("agent-1", makeConfig({ runtime: "codex", sessionId: CODEX_SESSION_ID }));
-      const result = await manager.getSessionTranscript("agent-1");
+      const result = await transcriptsOf(manager).getSessionTranscript("agent-1");
       assert.equal(result.reachable, true);
       assert.equal(result.transcriptContent, "native_session_file");
       assert.equal(result.lookupMethod, "codex_jsonl");
@@ -1313,7 +1315,7 @@ describe("codex compressed rollouts", () => {
       await withManager(async ({ manager, homeDir }) => {
         await writeCodexRollout(homeDir, `rollout-2026-11-01T00-00-00-${CODEX_SESSION_ID}.jsonl.zst`, zstdCompressSync(Buffer.from('{"a":1}\n')));
         await manager.startAgent("agent-1", makeConfig({ runtime: "codex", sessionId: CODEX_SESSION_ID }));
-        const result = await manager.getSessionTranscript("agent-1");
+        const result = await transcriptsOf(manager).getSessionTranscript("agent-1");
         assert.equal(result.reachable, false);
         assert.equal(result.transcript, null);
         assert.equal(result.reasonCode, "read_failed");
@@ -1489,7 +1491,7 @@ describe("kimi-sdk session home", () => {
       const wire = `${JSON.stringify({ type: "context.append_message", message: "kimi wire marker" })}\n`;
       await writeKimiSdkSession(kimiHome, sessionId, wire, { index: true });
       await manager.startAgent("agent-1", makeConfig({ runtime: "kimi-sdk", sessionId, envVars: { KIMI_CODE_HOME: kimiHome } }));
-      const result = await manager.getSessionTranscript("agent-1");
+      const result = await transcriptsOf(manager).getSessionTranscript("agent-1");
       assert.equal(result.reachable, true);
       assert.equal(result.transcriptContent, "native_session_file");
       assert.equal(result.lookupMethod, "kimi_sdk_index");
@@ -1510,7 +1512,7 @@ describe("kimi-sdk session home", () => {
         `${JSON.stringify({ sessionId, sessionDir: path.join(outside, "sessions", "wk_0123abcd", sessionId) })}\n`,
       );
       await manager.startAgent("agent-1", makeConfig({ runtime: "kimi-sdk", sessionId, envVars: { KIMI_CODE_HOME: kimiHome } }));
-      const result = await manager.getSessionTranscript("agent-1");
+      const result = await transcriptsOf(manager).getSessionTranscript("agent-1");
       assert.equal(result.reasonCode, "path_rejected");
       assert.equal(result.transcript, null);
     });

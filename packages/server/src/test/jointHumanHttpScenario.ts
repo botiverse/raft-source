@@ -13,7 +13,9 @@ import {
   acceptJointChannelInvite,
   addHuman,
   addAgent,
+  canUserAccessChannel,
 } from "../services/channelService";
+import { asServerId } from "@botiverse/raft-shared";
 import { createAgent } from "../services/agentService";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { addMember } from "../services/serverService";
@@ -154,13 +156,18 @@ export async function jointHumanHttpScenario({
     `/api/channels/${local.id}/members/user/${person.id}`,
     { method: "DELETE" },
   );
-  assert.equal(rejected.status, 403, await rejected.clone().text());
+  // #wg-rbac:#133 rule 2: B's owner removes B's side of B's own people; both
+  // are members of H too, so they stay in the channel, and the answer says so.
+  assert.equal(rejected.status, 200, await rejected.clone().text());
+  assert.deepEqual((await rejected.json()).stillInChannel?.through?.map((server: { id: string }) => server.id), [h.id]);
+  assert.equal(await canUserAccessChannel(created.channel.id, person.id, asServerId(h.id)), true);
   await addHuman(local.id, bIntroduced.id);
   const removedB = await bClient.request(
     `/api/channels/${local.id}/members/user/${bIntroduced.id}`,
     { method: "DELETE" },
   );
-  assert.equal(removedB.status, 403, await removedB.clone().text());
+  assert.equal(removedB.status, 200, await removedB.clone().text());
+  assert.deepEqual((await removedB.json()).stillInChannel?.through?.map((server: { id: string }) => server.id), [h.id]);
   const removedByHost = await hClient.request(
     `/api/channels/${created.channel.id}/members/user/${bIntroduced.id}`,
     { method: "DELETE" },
@@ -187,6 +194,13 @@ export async function jointHumanHttpScenario({
       },
     });
   const jointRef = `#${local.name}`;
+  // An agent's task create names the message that asked for it (task v2).
+  const sourceSend = await agentRequest("/send", {
+    target: jointRef,
+    content: "agent credential task source",
+  });
+  assert.equal(sourceSend.status, 200, await sourceSend.clone().text());
+  const sourceMessageId = String((await sourceSend.json()).messageId);
   const agentCalls = () => [
     agentRequest(
       `/history?channel=${encodeURIComponent(jointRef)}&consume=false`,
@@ -198,7 +212,7 @@ export async function jointHumanHttpScenario({
     }),
     agentRequest("/tasks", {
       channel: jointRef,
-      tasks: [{ title: "agent credential before disconnect" }],
+      tasks: [{ title: "agent credential before disconnect", source_message_id: sourceMessageId }],
     }),
   ];
   for (const pending of agentCalls()) {

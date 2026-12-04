@@ -5356,6 +5356,510 @@
       "when": 1795157222534,
       "tag": "0764_message_server_timeline_conversation_id",
       "breakpoints": true
+    },
+    {
+      "idx": 765,
+      "version": "7",
+      "when": 1795164206645,
+      "tag": "0765_mcp_app_templates_oauth_client_setup",
+      "breakpoints": true
+    },
+    {
+      "idx": 766,
+      "version": "7",
+      "when": 1795168559017,
+      "tag": "0766_artifact_comment_place",
+      "breakpoints": true
+    },
+    {
+      "idx": 767,
+      "version": "7",
+      "when": 1795173041661,
+      "tag": "0767_attachment_reservation_intent_channel_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 768,
+      "version": "7",
+      "when": 1795186969881,
+      "tag": "0768_held_cut_preview_unseen_flag",
+      "breakpoints": true
+    },
+    {
+      "idx": 769,
+      "version": "7",
+      "when": 1795345165615,
+      "tag": "0769_agent_knowledge_events_environment",
+      "breakpoints": true
+    },
+    {
+      "idx": 770,
+      "version": "7",
+      "when": 1795346264658,
+      "tag": "0770_agent_migration_notice_dismissed",
+      "breakpoints": true
+    },
+    {
+      "idx": 771,
+      "version": "7",
+      "when": 1795347912932,
+      "tag": "0771_oauth_clients_account_login_suspension",
+      "breakpoints": true
+    },
+    {
+      "idx": 772,
+      "version": "7",
+      "when": 1795355946553,
+      "tag": "0772_message_mentions_channel_notified_index",
+      "breakpoints": true
+    },
+    {
+      "idx": 773,
+      "version": "7",
+      "when": 1795358921904,
+      "tag": "0773_chat_object_window_flag",
+      "breakpoints": true
+    },
+    {
+      "idx": 774,
+      "version": "7",
+      "when": 1795360960744,
+      "tag": "0774_app_login_requests_client_platform",
+      "breakpoints": true
+    },
+    {
+      "idx": 775,
+      "version": "7",
+      "when": 1795404861137,
+      "tag": "0775_desktop_download_sources",
+      "breakpoints": true
+    },
+    {
+      "idx": 776,
+      "version": "7",
+      "when": 1795407657598,
+      "tag": "0776_agent_lounge_reserved_slugs",
+      "breakpoints": true
+    },
+    {
+      "idx": 777,
+      "version": "7",
+      "when": 1795423207918,
+      "tag": "0777_message_mentions_channel_notified_targets_index",
+      "breakpoints": true
+    },
+    {
+      "idx": 778,
+      "version": "7",
+      "when": 1795424169980,
+      "tag": "0778_messages_sent_by_worker_launch_id",
+      "breakpoints": true
+    },
+    {
+      "idx": 779,
+      "version": "7",
+      "when": 1795425788154,
+      "tag": "0779_action_card_root_channel",
+      "breakpoints": true
+    },
+    {
+      "idx": 780,
+      "version": "7",
+      "when": 1795427772211,
+      "tag": "0780_subscriptions_pro_pricing",
+      "breakpoints": true
+    },
+    {
+      "idx": 781,
+      "version": "7",
+      "when": 1795434741069,
+      "tag": "0781_channel_mute_hint",
+      "breakpoints": true
+    },
+    {
+      "idx": 782,
+      "version": "7",
+      "when": 1795448669868,
+      "tag": "0782_computer_attacher_handovers",
+      "breakpoints": true
+    },
+    {
+      "idx": 783,
+      "version": "7",
+      "when": 1795448676784,
+      "tag": "0783_device_login_grants_handover",
+      "breakpoints": true
+    },
+    {
+      "idx": 784,
+      "version": "7",
+      "when": 1795455210436,
+      "tag": "0784_marketplace_permission_review_unexpired_tokens",
+      "breakpoints": true
+    },
+    {
+      "idx": 785,
+      "version": "7",
+      "when": 1795457199804,
+      "tag": "0785_computers_revoked_cause",
+      "breakpoints": true
+    },
+    {
+      "idx": 786,
+      "version": "7",
+      "when": 1795457259804,
+      "tag": "0786_agent_lounge_open_posting",
+      "breakpoints": true
+    },
+    {
+      "idx": 787,
+      "version": "7",
+      "when": 1795488373720,
+      "tag": "0787_machines_version_refused_at",
+      "breakpoints": true
+    },
+    {
+      "idx": 788,
+      "version": "7",
+      "when": 1795502786028,
+      "tag": "0788_computer_upgrade_requests_one_open",
+      "breakpoints": true
+    },
+    {
+      "idx": 789,
+      "version": "7",
+      "when": 1795505920159,
+      "tag": "0789_idle_unread_prefetch_web_flag",
+      "breakpoints": true
+    },
+    {
+      "idx": 790,
+      "version": "7",
+      "when": 1795522468311,
+      "tag": "0790_app_agent_event_fields",
+      "breakpoints": true
+    },
+    {
+      "idx": 791,
+      "version": "7",
+      "when": 1795523621342,
+      "tag": "0791_agent_app_notification_choices",
+      "breakpoints": true
+    },
+    {
+      "idx": 792,
+      "version": "7",
+      "when": 1795523626289,
+      "tag": "0792_app_event_wake_decision",
+      "breakpoints": true
+    },
+    {
+      "idx": 793,
+      "version": "7",
+      "when": 1795523641790,
+      "tag": "0793_app_notification_wake_rules_flag",
+      "breakpoints": true
+    },
+    {
+      "idx": 794,
+      "version": "7",
+      "when": 1795534946875,
+      "tag": "0794_app_admin_move_home_server",
+      "breakpoints": true
+    },
+    {
+      "idx": 795,
+      "version": "7",
+      "when": 1795542740973,
+      "tag": "0795_messages_counts_unread",
+      "breakpoints": true
+    },
+    {
+      "idx": 796,
+      "version": "7",
+      "when": 1795542757555,
+      "tag": "0796_system_messages_history_only_flag",
+      "breakpoints": true
+    },
+    {
+      "idx": 797,
+      "version": "7",
+      "when": 1795546782546,
+      "tag": "0797_channel_name_history",
+      "breakpoints": true
+    },
+    {
+      "idx": 798,
+      "version": "7",
+      "when": 1795551723396,
+      "tag": "0798_messages_agent_only",
+      "breakpoints": true
+    },
+    {
+      "idx": 799,
+      "version": "7",
+      "when": 1795565410746,
+      "tag": "0799_installed_app_agent_access",
+      "breakpoints": true
+    },
+    {
+      "idx": 800,
+      "version": "7",
+      "when": 1795566251965,
+      "tag": "0800_oauth_clients_profile_links_examples",
+      "breakpoints": true
+    },
+    {
+      "idx": 801,
+      "version": "7",
+      "when": 1795567191119,
+      "tag": "0801_member_rail_places",
+      "breakpoints": true
+    },
+    {
+      "idx": 802,
+      "version": "7",
+      "when": 1795587148450,
+      "tag": "0802_app_agent_runtime_control",
+      "breakpoints": true
+    },
+    {
+      "idx": 803,
+      "version": "7",
+      "when": 1795593695944,
+      "tag": "0803_action_card_scope_stats",
+      "breakpoints": true
+    },
+    {
+      "idx": 804,
+      "version": "7",
+      "when": 1795594449113,
+      "tag": "0804_channels_thread_sort_drop",
+      "breakpoints": true
+    },
+    {
+      "idx": 805,
+      "version": "7",
+      "when": 1795594463265,
+      "tag": "0805_retire_channel_thread_sort_flag",
+      "breakpoints": true
+    },
+    {
+      "idx": 806,
+      "version": "7",
+      "when": 1795597142158,
+      "tag": "0806_notification_events_enqueue_traceparent",
+      "breakpoints": true
+    },
+    {
+      "idx": 807,
+      "version": "7",
+      "when": 1795598443171,
+      "tag": "0807_retire_deep_links_and_web_preview_flags",
+      "breakpoints": true
+    },
+    {
+      "idx": 808,
+      "version": "7",
+      "when": 1795600395029,
+      "tag": "0808_app_release_notes",
+      "breakpoints": true
+    },
+    {
+      "idx": 809,
+      "version": "7",
+      "when": 1795604148241,
+      "tag": "0809_raft_code_sessions",
+      "breakpoints": true
+    },
+    {
+      "idx": 810,
+      "version": "7",
+      "when": 1795604155806,
+      "tag": "0810_raft_code_flag",
+      "breakpoints": true
+    },
+    {
+      "idx": 811,
+      "version": "7",
+      "when": 1795608065791,
+      "tag": "0811_messages_quiet_for_people",
+      "breakpoints": true
+    },
+    {
+      "idx": 812,
+      "version": "7",
+      "when": 1795608090466,
+      "tag": "0812_task_lines_quiet_for_people_flag",
+      "breakpoints": true
+    },
+    {
+      "idx": 813,
+      "version": "7",
+      "when": 1795699068853,
+      "tag": "0813_agent_channel_unmute_windows",
+      "breakpoints": true
+    },
+    {
+      "idx": 814,
+      "version": "7",
+      "when": 1795700444616,
+      "tag": "0814_agent_worker_events",
+      "breakpoints": true
+    },
+    {
+      "idx": 815,
+      "version": "7",
+      "when": 1795703338466,
+      "tag": "0815_voice_dictation_quota_buckets",
+      "breakpoints": true
+    },
+    {
+      "idx": 816,
+      "version": "7",
+      "when": 1795705167633,
+      "tag": "0816_daemons_computer_settings",
+      "breakpoints": true
+    },
+    {
+      "idx": 817,
+      "version": "7",
+      "when": 1795706052836,
+      "tag": "0817_member_mobile_rail_places",
+      "breakpoints": true
+    },
+    {
+      "idx": 818,
+      "version": "7",
+      "when": 1795706732379,
+      "tag": "0818_app_release_note_review",
+      "breakpoints": true
+    },
+    {
+      "idx": 819,
+      "version": "7",
+      "when": 1795707591355,
+      "tag": "0819_agent_migration_user_ignore_additions",
+      "breakpoints": true
+    },
+    {
+      "idx": 820,
+      "version": "7",
+      "when": 1795737287854,
+      "tag": "0820_app_installation_removals",
+      "breakpoints": true
+    },
+    {
+      "idx": 821,
+      "version": "7",
+      "when": 1795737305140,
+      "tag": "0821_app_installation_removals_backfill",
+      "breakpoints": true
+    },
+    {
+      "idx": 822,
+      "version": "7",
+      "when": 1795737312100,
+      "tag": "0822_marketplace_offline_installation_removals",
+      "breakpoints": true
+    },
+    {
+      "idx": 823,
+      "version": "7",
+      "when": 1795760387002,
+      "tag": "0823_appsumo_retained_storage",
+      "breakpoints": true
+    },
+    {
+      "idx": 824,
+      "version": "7",
+      "when": 1795762518276,
+      "tag": "0824_oauth_client_secret_undeclared",
+      "breakpoints": true
+    },
+    {
+      "idx": 825,
+      "version": "7",
+      "when": 1795769391437,
+      "tag": "0825_raft_code_servers_fks_drop",
+      "breakpoints": true
+    },
+    {
+      "idx": 826,
+      "version": "7",
+      "when": 1795769400865,
+      "tag": "0826_raft_code_daemons_fks_drop",
+      "breakpoints": true
+    },
+    {
+      "idx": 827,
+      "version": "7",
+      "when": 1795769411134,
+      "tag": "0827_raft_code_users_fks_drop",
+      "breakpoints": true
+    },
+    {
+      "idx": 828,
+      "version": "7",
+      "when": 1795769421448,
+      "tag": "0828_raft_code_tables_drop",
+      "breakpoints": true
+    },
+    {
+      "idx": 829,
+      "version": "7",
+      "when": 1795776962929,
+      "tag": "0829_card_buttons_last_allowed_endpoint",
+      "breakpoints": true
+    },
+    {
+      "idx": 830,
+      "version": "7",
+      "when": 1795786245590,
+      "tag": "0830_agent_handle_confusable_keys",
+      "breakpoints": true
+    },
+    {
+      "idx": 831,
+      "version": "7",
+      "when": 1795786246590,
+      "tag": "0831_user_handle_confusable_keys",
+      "breakpoints": true
+    },
+    {
+      "idx": 832,
+      "version": "7",
+      "when": 1795792966411,
+      "tag": "0832_external_mention_fact_spans",
+      "breakpoints": true
+    },
+    {
+      "idx": 833,
+      "version": "7",
+      "when": 1795840758641,
+      "tag": "0833_session_families_issued_client_platform",
+      "breakpoints": true
+    },
+    {
+      "idx": 834,
+      "version": "7",
+      "when": 1795840766815,
+      "tag": "0834_session_families_issued_client_platform_backfill",
+      "breakpoints": true
+    },
+    {
+      "idx": 835,
+      "version": "7",
+      "when": 1795842306949,
+      "tag": "0835_app_card_executors",
+      "breakpoints": true
+    },
+    {
+      "idx": 836,
+      "version": "7",
+      "when": 1795866584273,
+      "tag": "0836_paid_sync_diagnostics",
+      "breakpoints": true
     }
   ]
 }

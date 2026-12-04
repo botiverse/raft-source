@@ -247,12 +247,14 @@ test("server task lists issue a statement count independent of the channel count
   const f = await buildFixture();
   const measure = async () => ({
     legacy: await countQueries(() => taskService.listServerTasks(f.host.id, undefined, f.owner.id)),
+    full: await countQueries(() => taskService.listServerTasksPage(f.host.id, "todo", f.owner.id, { limit: 50, cursor: null, detail: "full" })),
     page: await countQueries(() => taskService.listServerTasksPage(f.host.id, "todo", f.owner.id, { limit: 50, cursor: null, detail: "summary" })),
     // The sorted walk merges every channel's top rows in one statement too.
     sorted: await countQueries(() => taskService.listServerTasksPage(f.host.id, "todo", f.owner.id, { limit: 50, cursor: null, detail: "summary", sort: "activity" })),
   });
   const before = await measure();
   assert.ok(before.legacy > 0, "the counting seam must observe queries");
+  assert.ok(before.page < before.full, `summary page (${before.page}) should skip creator membership queries vs full (${before.full})`);
 
   for (let i = 0; i < 12; i++) {
     const channel = await channelService.createChannel(f.host.id, `z-extra-${i}`);

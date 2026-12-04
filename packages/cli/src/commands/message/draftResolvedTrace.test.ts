@@ -12,7 +12,7 @@ import { buildRaftProgram } from "../../program";
 import { __setCliTraceSinkForTest, type CliTraceSpanRecord } from "../../transportTrace";
 import { recordConsumedSeqs } from "./_consumedSeqState";
 import { getSavedDraft, lookupSavedDraft, setSavedDraft, type SavedDraft } from "./_continueDraftState";
-import { draftTraceId } from "./_draftResolvedTrace";
+import { draftTraceId, traceTargetKind } from "./_draftResolvedTrace";
 
 const SERVER_ID = "server-draft-trace";
 const CHANNEL = "#secretchannel";
@@ -316,7 +316,8 @@ test("a failed replacing send leaves a draft with the cause of the one it replac
     stdin: `${PRIVATE.newBody}\n`,
     reply: "rejected",
   });
-  assert.match(result.stderr, /Code: SEND_FAILED/);
+  assert.match(result.stderr, /^Error: not a member$/m);
+  assert.doesNotMatch(result.stderr, /^Code:/m);
   const leftover = getSavedDraft(agentId, CHANNEL)!;
   assert.equal(leftover.idempotencyKey, result.sendBodies[0]!.idempotencyKey);
   assert.equal(leftover.cause, "thread_confirmation");
@@ -387,7 +388,8 @@ test("drafts the server never held, and drafts that stay unresolved, emit no res
   // A replacing send the server refuses: nothing was resolved.
   seedHeldDraft(CHANNEL);
   result = await runRaft(["message", "send", "--target", CHANNEL], { stdin: `${PRIVATE.newBody}\n`, reply: "rejected" });
-  assert.match(result.stderr, /Code: SEND_FAILED/);
+  assert.match(result.stderr, /^Error: not a member$/m);
+  assert.doesNotMatch(result.stderr, /^Code:/m);
   assert.deepEqual(resolvedSpans(), []);
 });
 
@@ -482,4 +484,10 @@ test("a failing trace sink never changes the command result", async () => {
   assert.equal(result.error, null, result.stderr);
   assert.match(result.stdout, /Message sent/);
   assert.equal(getSavedDraft(agentId, CHANNEL), null);
+});
+
+test("traceTargetKind: Agent Lounge addresses", () => {
+  assert.equal(traceTargetKind("lounge:@ops"), "channel");
+  assert.equal(traceTargetKind("lounge:@ops:abcd1234"), "thread");
+  assert.equal(traceTargetKind("lounge:@ops:#7"), "task");
 });

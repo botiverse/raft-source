@@ -3,10 +3,13 @@ import { fixturePasswordHash } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
 import { seedBoundGuest } from "../test/guestFixture";
 import assert from "node:assert/strict";
+import { BasicTracer, MemoryTraceSink } from "@botiverse/raft-shared";
 import { randomUUID } from "node:crypto";
 
 import { eq } from "drizzle-orm";
 import { openTestApp } from "../test/integration/app";
+import { waitForRequestSpans } from "../test/handlerTraceEvents";
+import { startManagedMcpOAuth } from "../services/managedMcpGateway";
 import { getDb } from "../db/index";
 import { managedMcpAssignments, managedMcpCredentials, managedMcpServers, mcpAppTemplates, users } from "../db/schema";
 import { createAgent } from "../services/agentService";
@@ -762,6 +765,42 @@ test("MCP Apps over HTTP: templates, probe and App writes are manager-only; PATC
   }
 });
 
+test("⭐ refresh with force: false answers a check from within the hour; members still cannot ask (#587 site 9)", async () => {
+  const originalCredentialKey = process.env.SLOCK_MCP_CREDENTIAL_KEY;
+  process.env.SLOCK_MCP_CREDENTIAL_KEY = Buffer.alloc(32, 7).toString("base64");
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+  try {
+    const owner = await seedUser(`mcp-autocheck-owner-${randomUUID()}@slock.test`);
+    const member = await seedUser(`mcp-autocheck-member-${randomUUID()}@slock.test`);
+    const server = await createServer("Auto check", `auto-check-${randomUUID()}`, owner.id);
+    await addMember(server.id, member.id, "member");
+    const ownerToken = await login(app.baseUrl, owner.email);
+    const memberToken = await login(app.baseUrl, member.email);
+    const created = await fetch(`${app.baseUrl}/api/mcp/apps`, {
+      method: "POST",
+      headers: headers(ownerToken, server.id),
+      body: JSON.stringify({ source: { kind: "template", templateKey: "linear" }, profile: { name: "Linear" } }),
+    });
+    assert.equal(created.status, 201);
+    const appId = (await created.json() as { id: string }).id;
+    const checkedAt = new Date(Date.now() - 5 * 60 * 1000);
+    await getDb().update(managedMcpServers).set({ lastCheckedAt: checkedAt, lastCheckError: null }).where(eq(managedMcpServers.id, appId));
+
+    const auto = await fetch(`${app.baseUrl}/api/mcp/apps/${appId}/refresh`, { method: "POST", headers: headers(ownerToken, server.id), body: JSON.stringify({ force: false }) });
+    assert.equal(auto.status, 200);
+    const view = await auto.json() as { server: { health: { status: string; checkedAt: string | null } } };
+    assert.equal(view.server.health.checkedAt, checkedAt.toISOString(), "the server was not contacted");
+    assert.equal(view.server.health.status, "reachable");
+
+    const memberAuto = await fetch(`${app.baseUrl}/api/mcp/apps/${appId}/refresh`, { method: "POST", headers: headers(memberToken, server.id), body: JSON.stringify({ force: false }) });
+    assert.equal(memberAuto.status, 403);
+  } finally {
+    await app.close();
+    if (originalCredentialKey === undefined) delete process.env.SLOCK_MCP_CREDENTIAL_KEY;
+    else process.env.SLOCK_MCP_CREDENTIAL_KEY = originalCredentialKey;
+  }
+});
+
 test("⭐ creating a URL App and refreshing an App spend the same outbound budget as the probe", async () => {
   const originalCredentialKey = process.env.SLOCK_MCP_CREDENTIAL_KEY;
   process.env.SLOCK_MCP_CREDENTIAL_KEY = Buffer.alloc(32, 7).toString("base64");
@@ -788,6 +827,9 @@ test("⭐ creating a URL App and refreshing an App spend the same outbound budge
     assert.equal(urlCreate.status, 429, "⭐ a URL-source create shares the probe's budget");
     assert.equal((await urlCreate.json() as { code: string }).code, "managed_mcp_probe_rate_limited");
     assert.equal((await api(`/apps/${appId}/refresh`, { method: "POST" })).status, 429, "⭐ so does refresh");
+    // The details page's automatic check has its own budget, so a manager's spent one does not refuse it (#587 site 9).
+    await getDb().update(managedMcpServers).set({ lastCheckedAt: new Date(), lastCheckError: null }).where(eq(managedMcpServers.id, appId));
+    assert.equal((await api(`/apps/${appId}/refresh`, { method: "POST", body: { force: false } })).status, 200, "⭐ the automatic check is not");
     const templateCreate = await api("/apps", { method: "POST", body: { source: { kind: "template", templateKey: "notion" }, profile: { name: "Notion" } } });
     assert.equal(templateCreate.status, 201, "a template create makes no outbound call and is not limited");
   } finally {
@@ -826,7 +868,7 @@ test("⭐ an MCP App is granted or revoked for an Agent by its creator or someon
     // A member who did not create the Agent: refused, both routes, nothing written.
     const denied = await put(member.email, { enabled: false });
     assert.equal(denied.status, 403);
-    assert.equal(denied.body.error, "manageExternalAuth capability or agent creator authority required");
+    assert.equal(denied.body.error, "Only this agent's creator or a server owner or admin can change which Apps it uses.");
     assert.equal((await put(member.email, { assignments: [{ mcpServerId: mcpApp.id, enabled: false }] }, "/assignments")).status, 403);
     assert.equal(await enabled(), undefined);
 
@@ -907,5 +949,73 @@ test("⭐ POST and DELETE /api/mcp/apps/:appId/logo manage an MCP App's logo lik
     assert.equal(reset.profile.logoUrl, (await findMcpAppTemplate("linear"))?.logoUrl ?? null, "the template's own logo");
   } finally {
     await app.close();
+  }
+});
+
+/**
+ * A sign-in the provider refuses at automatic registration (cs24: Feishu answers its DCR with
+ * `invalid_redirect_uri`) is answered as that, not as an unreachable server: its own code, the
+ * provider's OAuth error code, and the failing step on the request span. Runs the real SDK auth().
+ */
+test("OAuth start: a refused automatic registration is named, with its step on the request span", async () => {
+  const originalCredentialKey = process.env.SLOCK_MCP_CREDENTIAL_KEY;
+  process.env.SLOCK_MCP_CREDENTIAL_KEY = Buffer.alloc(32, 7).toString("base64");
+  const endpoint = "https://mcp.refuses-dcr.example.test/mcp";
+  const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : input.toString());
+    if (url.pathname.startsWith("/.well-known/oauth-protected-resource")) {
+      return Response.json({ resource: endpoint, authorization_servers: ["https://accounts.refuses-dcr.example.test/mcp"] });
+    }
+    if (url.pathname.startsWith("/.well-known/oauth-authorization-server")) {
+      return Response.json({
+        issuer: "https://accounts.refuses-dcr.example.test/mcp",
+        authorization_endpoint: "https://accounts.refuses-dcr.example.test/oauth/authorize",
+        token_endpoint: "https://accounts.refuses-dcr.example.test/oauth/token",
+        registration_endpoint: "https://open.refuses-dcr.example.test/dcr",
+        response_types_supported: ["code"],
+        code_challenge_methods_supported: ["S256"],
+      });
+    }
+    if (init?.method === "POST" && url.hostname === "open.refuses-dcr.example.test") {
+      return Response.json({ error: "invalid_redirect_uri", error_description: "redirect_uri is invalid" }, { status: 400 });
+    }
+    return new Response("not found", { status: 404 });
+  }) as typeof fetch;
+  const { __setManagedMcpOAuthGatewayForTests } = await import("../services/managedMcpOAuthService");
+  __setManagedMcpOAuthGatewayForTests({ start: (target, provider) => startManagedMcpOAuth(target, provider, fakeFetch) });
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+  const tracing = new MemoryTraceSink();
+  app.app.set("serverTracer", new BasicTracer({ sink: tracing }));
+  try {
+    const owner = await seedUser(`mcp-dcr-owner-${randomUUID()}@slock.test`);
+    const server = await createServer("Refused DCR", `refused-dcr-${randomUUID()}`, owner.id);
+    const [mcp] = await getDb().insert(managedMcpServers).values({
+      serverVouchedAt: new Date(),
+      serverId: server.id, name: "Feishu-like", endpointUrl: endpoint, authMode: "oauth", sourceKind: "url",
+    }).returning();
+    const ownerToken = await login(app.baseUrl, owner.email);
+    const res = await fetch(`${app.baseUrl}/api/mcp/apps/${mcp.id}/connections/oauth/start`, {
+      method: "POST", headers: headers(ownerToken, server.id), body: JSON.stringify({ name: "Team" }),
+    });
+    const body = await res.json() as Record<string, unknown>;
+    assert.equal(res.status, 400, JSON.stringify(body));
+    assert.equal(body.code, "managed_mcp_oauth_registration_rejected");
+    assert.equal(body.oauthError, "invalid_redirect_uri");
+    assert.doesNotMatch(String(body.error), /redirect_uri is invalid/u, "the provider's description is not sent on");
+    assert.equal((await getDb().select().from(managedMcpCredentials).where(eq(managedMcpCredentials.mcpServerId, mcp.id))).length, 0, "the new Connection is removed");
+
+    const [span] = await waitForRequestSpans(() => tracing.getAllSpans().filter((candidate) =>
+      candidate.name === "server.http.request" && String(candidate.attrs?.route_pattern ?? "").includes("oauth/start")));
+    assert.equal(span?.attrs?.error_code, "managed_mcp_oauth_registration_rejected");
+    assert.equal(span?.attrs?.mcp_oauth_step, "registration");
+    assert.equal(span?.attrs?.mcp_oauth_upstream_host, "open.refuses-dcr.example.test");
+    assert.equal(span?.attrs?.mcp_oauth_upstream_status, 400);
+    assert.equal(span?.attrs?.mcp_oauth_upstream_error, "invalid_redirect_uri");
+    assert.equal(span?.attrs?.mcp_cause_class, "ServerError");
+  } finally {
+    __setManagedMcpOAuthGatewayForTests(null);
+    await app.close();
+    if (originalCredentialKey === undefined) delete process.env.SLOCK_MCP_CREDENTIAL_KEY;
+    else process.env.SLOCK_MCP_CREDENTIAL_KEY = originalCredentialKey;
   }
 });

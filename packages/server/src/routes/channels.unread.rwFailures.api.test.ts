@@ -10,6 +10,7 @@ import { __testRisingWaveInbox, addHuman, createChannel } from "../services/chan
 import { createServer, headers, seedUser } from "./channels.api.fixtures";
 import { __setStaleReadStoreForTests, STALE_RESPONSE_HEADER } from "./rwStaleRead";
 import { getWebCorsOrigins } from "../config/appUrl";
+import { waitForRequestSpans } from "../test/handlerTraceEvents";
 
 const test = createApiTest();
 
@@ -38,8 +39,8 @@ function useTracer(app: { app: { set(name: string, value: unknown): void } }) {
       return () => String(next++).padStart(16, "0");
     })(),
   }));
-  return () => sink.getAllSpans().find((span) =>
-    span.name === "server.http.request" && span.attrs?.route_pattern === "/api/channels/unread");
+  return async () => (await waitForRequestSpans(() => sink.getAllSpans().filter((span) =>
+    span.name === "server.http.request" && span.attrs?.route_pattern === "/api/channels/unread")))[0];
 }
 
 async function withRisingWave<T>(
@@ -75,7 +76,7 @@ for (const summary of [false, true]) {
     assert.equal(res.headers.get("retry-after"), null);
     assert.deepEqual(await res.json(), { error: "Read failed, retry shortly", code: "rw_read_failed", retryable: true });
     assert.equal(await counterValue("rw_read_failed") - before, 1);
-    assert.equal(requestSpan()?.attrs?.error_code, "rw_read_failed");
+    assert.equal((await requestSpan())?.attrs?.error_code, "rw_read_failed");
   });
 
   test(`GET ${path}: RisingWave not configured answers 503 rw_unconfigured without Retry-After`, async ({ app }) => {
@@ -89,7 +90,7 @@ for (const summary of [false, true]) {
     assert.equal(res.headers.get("retry-after"), null);
     assert.deepEqual(await res.json(), { error: "RisingWave is not configured", code: "rw_unconfigured", retryable: false });
     assert.equal(await counterValue("rw_unconfigured") - before, 1);
-    assert.equal(requestSpan()?.attrs?.error_code, "rw_unconfigured");
+    assert.equal((await requestSpan())?.attrs?.error_code, "rw_unconfigured");
   });
 }
 

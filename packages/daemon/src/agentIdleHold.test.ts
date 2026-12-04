@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { AgentIdleHoldTracker, IDLE_HOLD_LONG_MS } from "./agentIdleHold";
+import { AgentIdleHoldTracker, IDLE_HOLD_CAP_MS, IDLE_HOLD_LONG_MS, idleHoldCapRestarts } from "./agentIdleHold";
 
 const MIN = 60_000;
 
@@ -11,6 +11,7 @@ test("the same reason past the threshold is reported once, with how long it held
     gate: "spec_restart",
     reason: "background_tasks",
     heldMs: IDLE_HOLD_LONG_MS,
+    stage: "long",
   });
   assert.equal(tracker.observe("a", "p1", "spec_restart", "background_tasks", 90 * MIN), null, "once per episode");
 });
@@ -64,4 +65,36 @@ test("gates and agents are measured apart; forget drops one gate or the whole ag
 
   tracker.forget("a");
   assert.deepEqual(tracker.trackedAgentIds(), ["b"]);
+});
+
+test("#108: the same hold past the cap is reported once more (stage cap), and stays capped until it ends", () => {
+  const tracker = new AgentIdleHoldTracker();
+  tracker.observe("a", "p1", "spec_restart", "agent_busy", 0);
+  assert.equal(tracker.observe("a", "p1", "spec_restart", "agent_busy", 30 * MIN)?.stage, "long");
+  assert.equal(tracker.capped("a", "spec_restart"), null);
+  assert.equal(tracker.observe("a", "p1", "spec_restart", "agent_busy", IDLE_HOLD_CAP_MS - 1), null);
+  assert.deepEqual(tracker.observe("a", "p1", "spec_restart", "agent_busy", IDLE_HOLD_CAP_MS), {
+    gate: "spec_restart",
+    reason: "agent_busy",
+    heldMs: IDLE_HOLD_CAP_MS,
+    stage: "cap",
+  });
+  assert.equal(tracker.observe("a", "p1", "spec_restart", "agent_busy", IDLE_HOLD_CAP_MS + 10 * MIN), null, "once per episode");
+  assert.deepEqual(tracker.capped("a", "spec_restart"), { reason: "agent_busy", sinceMs: 0 });
+  tracker.observe("a", "p1", "spec_restart", null, IDLE_HOLD_CAP_MS + 11 * MIN);
+  assert.equal(tracker.capped("a", "spec_restart"), null, "a pass ends it");
+});
+
+test("#108: one observation past both thresholds reports the cap", () => {
+  const tracker = new AgentIdleHoldTracker();
+  tracker.observe("a", "p1", "spec_restart", "delivery_in_flight", 0);
+  assert.equal(tracker.observe("a", "p1", "spec_restart", "delivery_in_flight", 3 * 60 * MIN)?.stage, "cap");
+});
+
+test("#108: only bookkeeping restarts at the cap", () => {
+  assert.equal(idleHoldCapRestarts("delivery_in_flight"), true);
+  assert.equal(idleHoldCapRestarts("mention_in_flight"), true);
+  assert.equal(idleHoldCapRestarts("agent_busy"), false);
+  assert.equal(idleHoldCapRestarts("background_tasks"), false);
+  assert.equal(idleHoldCapRestarts("workers_running"), false);
 });

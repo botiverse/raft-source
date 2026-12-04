@@ -1,5 +1,4 @@
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 /**
  * Announcement versions (task #38, #wg-announcement:f455efa7): a later published
  * version replaces earlier ones once it starts, and whether a dismissal of an
@@ -20,10 +19,6 @@ import {
   listUndismissedForUser,
   publish,
 } from "./announcementService";
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 const FAMILY = "30000000-0000-4000-8000-00000000003a";
 const page = [{ body: "b" }] as never;
@@ -60,9 +55,20 @@ test("a started later version replaces the earlier one; a scheduled one does not
   const v2 = await version("v2", "2026-07-01", { seriesId: v1.id, version: 2, dismissalFloorVersion: 2 });
   assert.deepEqual(await ids(user.id), [v1.id], "v2 is scheduled, so v1 still shows");
   assert.deepEqual(await ids(user.id, new Date("2026-07-02T00:00:00Z")), [v2.id], "never both, never a gap");
-  assert.equal(await dismiss(user.id, v1.id, new Date("2026-07-02T00:00:00Z")), false, "a replaced version cannot be dismissed");
+  assert.equal(await dismiss(user.id, v1.id, new Date("2026-07-02T00:00:00Z")), true, "a stale client can still dismiss the replaced version");
+  assert.deepEqual(await ids(user.id, new Date("2026-07-02T00:00:00Z")), [v2.id], "v2 is show-again, so that v1 dismissal does not hide it");
   await getDb().update(announcements).set({ status: "expired", endsAt: new Date("2026-07-03T00:00:00Z") }).where(eq(announcements.id, v2.id));
   assert.deepEqual(await ids(user.id, new Date("2026-07-04T00:00:00Z")), [], "ending v2 does not bring v1 back");
+});
+
+test("don't show again: dismissing the replaced v1 from a stale client hides v2", async ({ db }) => {
+  const user = await seedUser(db, "versions-stale@example.com");
+  const v1 = await version("v1", "2026-01-01");
+  const v2 = await version("v2", "2026-03-01", { seriesId: v1.id, version: 2, dismissalFloorVersion: 1 });
+  const after = new Date("2026-03-02T00:00:00Z");
+  assert.deepEqual(await ids(user.id, after), [v2.id]);
+  assert.equal(await dismiss(user.id, v1.id, after), true);
+  assert.deepEqual(await ids(user.id, after), [], "the v1 dismissal carries to v2");
 });
 
 test("show again: someone who dismissed v1 sees v2", async ({ db }) => {

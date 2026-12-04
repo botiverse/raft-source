@@ -15,6 +15,8 @@ import {
   maskRuntimeAccountEmail,
   runtimeLimitResetResultSchema,
   safeParseRuntimeAccountUsageSnapshot,
+  parseRuntimeAccountUsageSnapshot,
+  isPlausibleUsageResetAt,
   withoutCredits,
   withoutUnsupportedReasons,
   RUNTIME_ACCOUNT_USAGE_UNSUPPORTED_REASONS,
@@ -89,6 +91,29 @@ test("rejects raw provider fields and unmasked account labels", () => {
   const withEmail = structuredClone(validSnapshot) as any;
   withEmail.accounts[0].maskedLabel = "alice@example.com";
   assert.equal(safeParseRuntimeAccountUsageSnapshot(withEmail).success, false);
+});
+
+test("cs11: an epoch reset (Antigravity's \"nothing to reset\") is dropped on parse, a real one kept", () => {
+  assert.equal(isPlausibleUsageResetAt("1970-01-01T00:00:00.000Z"), false);
+  assert.equal(isPlausibleUsageResetAt("1999-12-31T23:59:59.000Z"), false);
+  assert.equal(isPlausibleUsageResetAt("2000-01-01T00:00:00.000Z"), false, "the floor itself is not a real reset");
+  assert.equal(isPlausibleUsageResetAt("2000-01-01T00:00:00.001Z"), true);
+  assert.equal(isPlausibleUsageResetAt("2026-08-02T04:13:00.000Z"), true);
+  assert.equal(isPlausibleUsageResetAt("not a date"), false);
+  assert.equal(isPlausibleUsageResetAt(undefined), false);
+
+  const epoch = structuredClone(validSnapshot) as any;
+  epoch.accounts[0].windows.push({ id: "claude_weekly", label: "Claude Models · Weekly", status: "ok", usedRatio: 0, resetsAt: "1970-01-01T00:00:00.000Z" });
+  const parsed = safeParseRuntimeAccountUsageSnapshot(epoch);
+  assert.equal(parsed.success, true);
+  if (!parsed.success) return;
+  const [real, placeholder] = parsed.data.accounts[0]!.windows;
+  assert.equal(real?.resetsAt, "2026-08-02T04:13:00.000Z");
+  assert.equal(placeholder?.usedRatio, 0, "the reading itself stays");
+  assert.equal(placeholder && "resetsAt" in placeholder, false, "an epoch reset reads as no reset");
+  assert.equal(parseRuntimeAccountUsageSnapshot(epoch).accounts[0]!.windows[1]!.resetsAt, undefined);
+  const clean = safeParseRuntimeAccountUsageSnapshot(validSnapshot);
+  assert.equal(clean.success && clean.data.accounts[0]!.windows[0]!.resetsAt, "2026-08-02T04:13:00.000Z");
 });
 
 test("keeps percent usable when reset metadata is unavailable", () => {

@@ -20,6 +20,7 @@ import { resetServerFeatureFlagsForTests } from "../src/store/serverFeatureFlags
 import { useServerStore } from "../src/store/serverStore";
 import type { Server } from "../src/store/serverStore";
 import { TestIntlProvider } from "./helpers/intl";
+import { answeringLookupBatches } from "./helpers/clientLookupBatches";
 
 const originalApiGet = api.get;
 
@@ -71,7 +72,7 @@ function seedStores(servers: Server[]) {
 function openLoginPage(search: string, availability: (serverId: string) => string = () => "ready") {
   window.history.pushState({}, "", `/login-with-raft/setup?client_id=orbital-notes&return_to=https%3A%2F%2Forbital.example.com%2Freturn${search}`);
   const lookups: string[] = [];
-  api.get = (async (url: string, config?: { params?: { server_id?: string } }) => {
+  api.get = answeringLookupBatches((async (url: string, config?: { params?: { server_id?: string } }) => {
     if (url !== "/oauth/clients/lookup") throw new Error(`unexpected GET ${url}`);
     lookups.push(config?.params?.server_id ?? "");
     return {
@@ -87,7 +88,7 @@ function openLoginPage(search: string, availability: (serverId: string) => strin
         availability: availability(config?.params?.server_id ?? ""),
       },
     };
-  }) as typeof api.get;
+  }) as typeof api.get);
   render(<TestIntlProvider><HumanLoginSetupPage /></TestIntlProvider>);
   return lookups;
 }

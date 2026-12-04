@@ -46,8 +46,10 @@ export const AGENT_EVENT_TAIL_SCAN_LIMITS = { maxFiles: 16, maxBytes: 32 * 1024 
 /**
  * The exact error an older worker answers (HTTP 400, stage create) for a kind
  * it does not know: trace-upload-worker/src/traces/bundles.ts at the
- * inspected commit b064fce3. The only message ever matched; any other 400 is
- * `failed`. A future worker signals support by echoing the kind instead.
+ * inspected commit b064fce3. Today's worker sends the same sentence with the
+ * listed code `unsupported_capability`, read first; this sentence is the
+ * fallback for an older worker and the only one matched. Any other 400 is
+ * `failed`. A worker signals support by echoing the kind instead.
  */
 export const AGENT_EVENT_TAIL_OLD_WORKER_UNSUPPORTED_ERROR = "attestation.metadata.feedbackAttachmentKind is not supported by this worker";
 
@@ -452,8 +454,15 @@ export function startFeedbackAgentEventTail(input: StartFeedbackAgentEventTailIn
         return { status: "failed", stage: "create", reason: "session_kind_not_acknowledged", error: err.message };
       }
       const http = httpStatusErrorIn(err);
-      if (stageNow() === "create" && http?.status === 400 && http.serverError === AGENT_EVENT_TAIL_OLD_WORKER_UNSUPPORTED_ERROR) {
-        return { status: "unsupported", stage: "create", error: http.serverError };
+      // The worker refuses a kind it doesn't know with the listed
+      // `unsupported_capability` (trace-upload-worker traces/bundles.ts).
+      // refusal-ok: an older worker sends `{ error }` only, and this exact
+      // sentence is then its one signal. Delete this match (and the constant)
+      // once every deployed trace-upload worker, self-hosted ones included,
+      // sends the code.
+      if (stageNow() === "create" && http?.status === 400
+        && (http.serverCode === "unsupported_capability" || http.serverError === AGENT_EVENT_TAIL_OLD_WORKER_UNSUPPORTED_ERROR)) {
+        return { status: "unsupported", stage: "create", error: http.serverError ?? http.message };
       }
       return { status: "failed", stage: stageNow(), error: messageOf(err) };
     }

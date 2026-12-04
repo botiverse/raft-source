@@ -33,6 +33,7 @@ import {
   type ActionCardSpecNames,
   type StoredActionCardAction,
   withActionCardForms,
+  withAgentReadActionCardState,
   withServedActionCardState,
 } from "@botiverse/raft-shared";
 import { ACTION_CARD_FORM_LEGACY_WARNING, actionCardFormHandlerFor } from "./actionCardForms";
@@ -124,11 +125,47 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
  * socket payloads built from them) and the card routes' answers.
  *
  * So it is also where a state some clients don't know is served as one they
- * do (shared ACTION_CARD_STATES_SERVED_AS: a declined request card as
- * `expired`, RFC 085 §4.4); what is stored keeps the real state.
+ * do (shared ACTION_CARD_STATES_SERVED_AS: a declined request card, and a
+ * question card a person closed, as `expired`); what is stored keeps the real
+ * state. The message reads serve people and agents from one payload: an
+ * agent's view of it is withoutAgentHiddenActionCardSpec's.
  */
 export function withStoredActionCardSpec<T>(metadata: T): T {
-  return withServedActionCardState(withStoredActionCardSpecOnly(metadata));
+  return withServedActionCardState(withStoredActionCardSpecOnly(withoutExternalInviteAddresses(metadata)));
+}
+
+/**
+ * A `channel:invite_external` card's metadata without its addresses
+ * (#wg-rbac:#123, Warden ca4a0ab4): its action with `addresses`, their count,
+ * in place of `emails`, and its presentation built again from that action
+ * (the legacy fields and the card of a card stored with `emails` listed
+ * them). Cards prepared since keep the addresses off the message
+ * (externalInviteCard.ts externalInviteCardToStore), so this only changes
+ * cards prepared before, on servers where the card's flag was on: every exit
+ * that serves a card passes here (withStoredActionCardSpec,
+ * withoutAgentHiddenActionCardSpec), and a mark-executed writes the card
+ * back without them. The row itself is not rewritten (no backfill).
+ * Anything else is returned as is.
+ */
+export function withoutExternalInviteAddresses<T>(metadata: T): T {
+  if (!isRecord(metadata) || metadata.kind !== "action-card") return metadata;
+  const action = metadata.action;
+  if (!isRecord(action) || action.type !== "channel:invite_external" || !Object.hasOwn(action, "emails")) return metadata;
+  const { emails, ...rest } = action;
+  const stripped = { ...rest, addresses: Array.isArray(emails) ? emails.length : 0 } as StoredActionCardAction;
+  const { presentation: _listed, ...withoutPresentation } = metadata;
+  let presentation: ActionCardPresentation | null = null;
+  try {
+    presentation = actionCardPresentationFor(stripped, {
+      names: storedActionCardSpecNames(_listed),
+      result: (isRecord(metadata.result) ? metadata.result : null) as ActionCardResult | null,
+      ...(typeof metadata.requesterAgentId === "string" ? { requesterAgentId: metadata.requesterAgentId } : {}),
+      ...(typeof metadata.targetServerName === "string" ? { serverName: metadata.targetServerName } : {}),
+    });
+  } catch {
+    // Served with no presentation rather than the one that lists the addresses.
+  }
+  return { ...withoutPresentation, action: stripped, ...(presentation ? { presentation } : {}) } as T;
 }
 
 function withStoredActionCardSpecOnly<T>(metadata: T): T {
@@ -167,13 +204,21 @@ function wholeActionCardPresentation(action: StoredActionCardAction, ctx: Action
   return isRecord(envelope) && envelope.card ? envelope : null;
 }
 
-/** Action-card metadata as an agent may read it: without `presentation.card`. */
+/**
+ * Action-card metadata as an agent may read it: without `presentation.card`,
+ * without an invite card's addresses (withoutExternalInviteAddresses), and with a closed question card's state as stored (`closed`), whether it
+ * comes from storage or from a read built for people's clients, which has it
+ * as `expired` (shared withAgentReadActionCardState). Every agent-facing
+ * exit of a card passes here: the Agent API's message envelope, an agent's
+ * own mutation answers, prepare and withdraw, the legacy machine-key routes.
+ */
 export function withoutAgentHiddenActionCardSpec<T>(metadata: T): T {
   if (!isRecord(metadata) || metadata.kind !== "action-card") return metadata;
-  const presentation = metadata.presentation;
-  if (!isRecord(presentation) || !Object.hasOwn(presentation, "card")) return metadata;
+  const read = withAgentReadActionCardState(withoutExternalInviteAddresses(metadata));
+  const presentation = read.presentation;
+  if (!isRecord(presentation) || !Object.hasOwn(presentation, "card")) return read;
   const { card: _card, ...legacy } = presentation;
-  return { ...metadata, presentation: legacy };
+  return { ...read, presentation: legacy };
 }
 
 /** A message row as an agent may read it: its action-card metadata without `presentation.card`. */

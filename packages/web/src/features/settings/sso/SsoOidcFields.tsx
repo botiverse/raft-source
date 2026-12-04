@@ -1,4 +1,4 @@
-import { Input } from "@botiverse/raft-ui";
+import { Input, helperText } from "@botiverse/raft-ui";
 import { useCallback } from "react";
 import type { ChangeEvent } from "react";
 import { useIntl } from "react-intl";
@@ -65,9 +65,12 @@ export function SsoOidcFields({ form, disabled, hasClientSecret, onChange }: {
 
       <FormField
         label={formatMessage({ id: "settings.sso.oidcClientSecret" })}
-        hint={hasClientSecret
-          ? formatMessage({ id: "settings.sso.oidcClientSecretStored" })
-          : formatMessage({ id: "settings.sso.oidcClientSecretMissing" })}
+        hint={helperText(
+          hasClientSecret
+            ? formatMessage({ id: "settings.sso.oidcClientSecretStored" })
+            : formatMessage({ id: "settings.sso.oidcClientSecretMissing" }),
+          { why: "consequence", about: "client secret" },
+        )}
         size="compact"
         htmlFor="sso-oidc-client-secret"
       >

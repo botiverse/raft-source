@@ -12,6 +12,11 @@
 // agent API counts; the legacy machine routes (routes/internal.ts) are left
 // out on purpose, so agents on old daemons undercount.
 //
+// The same counter, under its own key prefix, counts an agent's uploads the
+// Free monthly upload quota refused (task #proj-commercial:#25): the upload
+// dialog's "your agents ran into this N times in the past 7 days". One per
+// agent, conversation (or "upload" when the write named none) and UTC day.
+//
 // Kept in Redis (Tenny): a nudge, not billing. A set per server and UTC day,
 // expiring after 8 days; the count is the sum of the last 7 days' set sizes.
 // Writes are fire-and-forget. A read has its own short deadline and gives null
@@ -22,6 +27,7 @@ import type { Redis } from "ioredis";
 import { getBoundedRedis } from "../redis";
 
 const KEY_PREFIX = "agent-history-blocked";
+const UPLOAD_QUOTA_KEY_PREFIX = "agent-upload-blocked";
 const KEY_TTL_SECONDS = 8 * 24 * 60 * 60;
 const WINDOW_DAYS = 7;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -132,28 +138,54 @@ export function agentHistoryBlockKey(serverId: string, day: string): string {
   return `${KEY_PREFIX}:${serverId}:${day}`;
 }
 
-/**
- * Notes one explicit reach behind the window. Fire-and-forget: never awaited
- * on the read path, never throws.
- */
-export function noteAgentHistoryBlock(input: { serverId: string; agentId: string; reach: AgentHistoryReach; now?: number }): void {
-  const where = "search" in input.reach ? "search" : input.reach.conversationId;
-  const key = agentHistoryBlockKey(input.serverId, utcDay(input.now ?? Date.now()));
-  void store.add(key, `${input.agentId}:${where}`, KEY_TTL_SECONDS).catch(() => {
+/** The set of one server's agent uploads the monthly quota refused on one UTC day (`YYYY-MM-DD`). */
+export function agentUploadQuotaBlockKey(serverId: string, day: string): string {
+  return `${UPLOAD_QUOTA_KEY_PREFIX}:${serverId}:${day}`;
+}
+
+function noteBlock(key: string, member: string): void {
+  void store.add(key, member, KEY_TTL_SECONDS).catch(() => {
     // A lost count only lowers a nudge.
   });
 }
 
-/**
- * How many times this server's agents reached behind the window in the last 7
- * UTC days (today included). Null when it can't be read.
- */
-export async function countAgentHistoryBlocks7d(serverId: string, now: number = Date.now()): Promise<number | null> {
-  const keys = Array.from({ length: WINDOW_DAYS }, (_, back) => agentHistoryBlockKey(serverId, utcDay(now - back * DAY_MS)));
+async function countBlocks7d(keyFor: (serverId: string, day: string) => string, serverId: string, now: number): Promise<number | null> {
+  const keys = Array.from({ length: WINDOW_DAYS }, (_, back) => keyFor(serverId, utcDay(now - back * DAY_MS)));
   try {
     const sizes = await store.sizes(keys);
     return sizes.reduce((sum, size) => sum + size, 0);
   } catch {
     return null;
   }
+}
+
+/**
+ * Notes one explicit reach behind the window. Fire-and-forget: never awaited
+ * on the read path, never throws.
+ */
+export function noteAgentHistoryBlock(input: { serverId: string; agentId: string; reach: AgentHistoryReach; now?: number }): void {
+  const where = "search" in input.reach ? "search" : input.reach.conversationId;
+  noteBlock(agentHistoryBlockKey(input.serverId, utcDay(input.now ?? Date.now())), `${input.agentId}:${where}`);
+}
+
+/**
+ * Notes one agent upload the monthly quota refused, in `conversationId` (the
+ * conversation the write was for) or, when it named none, as `upload`.
+ * Fire-and-forget like noteAgentHistoryBlock.
+ */
+export function noteAgentUploadQuotaBlock(input: { serverId: string; agentId: string; conversationId?: string | null; now?: number }): void {
+  noteBlock(agentUploadQuotaBlockKey(input.serverId, utcDay(input.now ?? Date.now())), `${input.agentId}:${input.conversationId || "upload"}`);
+}
+
+/**
+ * How many times this server's agents reached behind the window in the last 7
+ * UTC days (today included). Null when it can't be read.
+ */
+export function countAgentHistoryBlocks7d(serverId: string, now: number = Date.now()): Promise<number | null> {
+  return countBlocks7d(agentHistoryBlockKey, serverId, now);
+}
+
+/** How many times the monthly quota refused this server's agents' uploads in the last 7 UTC days (today included). Null when it can't be read. */
+export function countAgentUploadQuotaBlocks7d(serverId: string, now: number = Date.now()): Promise<number | null> {
+  return countBlocks7d(agentUploadQuotaBlockKey, serverId, now);
 }

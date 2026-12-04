@@ -6,7 +6,7 @@ import {
   listActiveAttachmentUploads,
 } from "../../utils/directAttachmentUpload";
 import type { RecoveryView } from "../../utils/directAttachmentUpload";
-import { FormSection } from "@botiverse/raft-ui";
+import { FormSection, helperText } from "@botiverse/raft-ui";
 import { ActiveUploadRow } from "./ActiveUploadRow";
 import {
   notifyAttachmentUploadChanged,
@@ -135,7 +135,7 @@ export default function JointAttachmentUploadSection({
     <FormSection
       data-testid="channel-settings-joint-uploads-section"
       title={formatMessage({ id: "channel.edit.activeUploadsTitle" })}
-      description={formatMessage({ id: "channel.edit.activeUploadsDescription" })}
+      description={helperText(formatMessage({ id: "channel.edit.activeUploadsDescription" }), { why: "recovery", about: "upload" })}
     >
       {/* The uploads are data (file names and their actions), not a banner's message: a list of their own under
           the section's line, which says what to do (HelperText step 1). */}

@@ -7,13 +7,17 @@
 import { dbTest as test } from "../../test/integration/dbTest";
 import { closeTestDatabase } from "../../test/integration/database";
 import assert from "node:assert/strict";
-import { BasicTracer, MemoryTraceSink } from "@botiverse/raft-shared";
+import { BasicTracer, MemoryTraceSink, PUSH_DELIVERY_TRACE_SAMPLE_FLAG_KEY } from "@botiverse/raft-shared";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Server as SocketServer } from "socket.io";
 import { getDb, isDatabaseInitialized } from "../../db/index";
 import {
+  agentLounges,
+  agents,
   channelHumans,
   channels,
+  featureFlagRules,
+  featureFlags,
   inboxTargetMuteStates,
   messages,
   notificationMobileDeferrals,
@@ -29,6 +33,7 @@ import {
   userNotificationSettings,
   users,
 } from "../../db/schema";
+import { notificationPhoneBadgeStaleTotal } from "../../metrics";
 import { runWithTraceSpan } from "../../tracing/semanticTrace";
 import { FcmDeliveryError, type FcmDeliveryInput, type FcmDeliveryResult } from "../fcmPushProvider";
 import { recordInboxNotificationFacts, type InboxNotificationFactInput } from "../inboxNotificationService";
@@ -53,6 +58,7 @@ import {
 import type { NotificationNoticePayload } from "./envelope";
 import { enqueueNotificationRows, enqueueNotificationsForFacts, type NotificationEnqueueRow } from "./enqueue";
 import { __resetNotificationPresenceForTests, recordPresenceActivity } from "./presence";
+import { clearPushDeliverySampleCache } from "./pushDeliverySampling";
 import { updateAccountNotificationSettings } from "./settings";
 import { pushRecoveryStarted } from "../secondFactor/recovery";
 import { __resetRetractionForTests, __setRetractionRuntimeForTests, flushPendingRetractionsForTests, onConversationsRead } from "./retraction";
@@ -96,6 +102,7 @@ let webSends: WebSend[] = [];
 let webBehavior: (send: WebSend) => Promise<void> = async () => {};
 let webLookups: string[] = [];
 let badgeValue: number | "unavailable" = 3;
+let badgeLoads = 0;
 let badgeServerId: string | null = null;
 let emits: Emit[] = [];
 let previousAppUrl: string | undefined;
@@ -148,6 +155,7 @@ function installHarness(): void {
   });
   // The whole badge is the fixture server's term (else the first server's).
   __setNotificationBadgeLoaderForTests(async (_userId, serverIds) => {
+    badgeLoads += 1;
     if (badgeValue === "unavailable") throw new Error("risingwave unavailable");
     const total = badgeValue;
     const holder = badgeServerId && serverIds.includes(badgeServerId) ? badgeServerId : serverIds[0];
@@ -185,6 +193,7 @@ afterEach(() => {
   __resetNotificationPresenceForTests();
   __resetNotificationBadgesForTests();
   __resetRetractionForTests();
+  clearPushDeliverySampleCache();
   if (previousAppUrl === undefined) delete process.env.APP_URL;
   else process.env.APP_URL = previousAppUrl;
 });
@@ -650,6 +659,45 @@ test("a task assignment notice is titled `#n title`", async ({ db }) => {
   assert.deepEqual(apnsBody(alerts()[0]).aps.alert, { title: "#42 Rotate the keys", subtitle: "#general · Mobile Push", body: "NotifSender assigned #42 to @NotifOwner" });
 });
 
+test("an Agent Lounge is titled by its agent's display name, never its `_lounge-…` slug (#624)", async ({ db }) => {
+  const f = await seedFixture();
+  const [agent] = await db.insert(agents).values({ serverId: f.server.id, name: "tenny", displayName: "Tenny", creatorType: "user", creatorId: f.owner.id }).returning();
+  const [lounge] = await db.insert(channels).values({ serverId: f.server.id, name: "_lounge-tenny-341a", type: "channel" }).returning();
+  await db.insert(agentLounges).values({ channelId: lounge!.id, serverId: f.server.id, agentId: agent!.id });
+  for (const [installationId, previewKeySet] of [["lounge-4", 4], ["lounge-5", 5]] as const) {
+    const registration = await register({ userId: f.owner.id, serverId: f.server.id, familyId: f.family.id, installationId });
+    await db.update(pushRegistrations).set({ previewKeySet }).where(eq(pushRegistrations.id, registration.id));
+  }
+
+  const message = await f.post(lounge!.id, "hi Tenny");
+  await enqueueAndDrain([messageRow(f.owner.id, f.server.id, lounge!.id, message)]);
+  const bodyOf = (installationId: string, from = 0) => apnsBody(alerts().slice(from).find((call) => call.installationId === installationId));
+  // Key set 4 and older: the English text, no key it does not know.
+  assert.deepEqual(bodyOf("lounge-4").aps.alert, { title: "Tenny’s Lounge", subtitle: "Mobile Push", body: "NotifSender: hi Tenny" });
+  assert.deepEqual(bodyOf("lounge-5").aps.alert, {
+    title: "Tenny’s Lounge",
+    subtitle: "Mobile Push",
+    body: "NotifSender: hi Tenny",
+    "title-loc-key": "push.title.lounge",
+    "title-loc-args": ["Tenny"],
+  });
+  assert.equal(JSON.stringify(alerts()).includes("_lounge-"), false);
+
+  // A thread in the lounge.
+  const [thread] = await db.insert(channels).values({ serverId: f.server.id, name: `thread-${message.id}`, type: "thread", parentMessageId: message.id }).returning();
+  const reply = await f.post(thread!.id, "thread reply");
+  const before = alerts().length;
+  await enqueueAndDrain([messageRow(f.owner.id, f.server.id, thread!.id, reply, { kind: "thread", category: "thread" })]);
+  assert.equal(bodyOf("lounge-5", before).aps.alert?.title, "Thread in Tenny’s Lounge");
+
+  // A soft-deleted agent's lounge keeps its last name.
+  await db.update(agents).set({ deletedAt: new Date() }).where(eq(agents.id, agent!.id));
+  const late = await f.post(lounge!.id, "still here");
+  const lateFrom = alerts().length;
+  await enqueueAndDrain([messageRow(f.owner.id, f.server.id, lounge!.id, late)]);
+  assert.equal(bodyOf("lounge-5", lateFrom).aps.alert?.title, "Tenny’s Lounge");
+});
+
 test("a terminal APNs token error (410 BadDeviceToken) revokes the registration and the row records it", async ({ db }) => {
   void db;
   const f = await seedFixture();
@@ -1033,7 +1081,21 @@ test("while paused nothing alerts: the row is quiet and the phone gets one badge
   await db.insert(userNotificationSettings).values({ userId: f.owner.id, pausedUntil: new Date(Date.now() + 60 * MINUTE) });
   badgeValue = 5;
 
-  const [first] = await enqueueAndDrain([messageRow(f.owner.id, f.server.id, f.channel.id, f.mention, { personalMention: true, category: "mention" })]);
+  const sink = new MemoryTraceSink();
+  const tracer = new BasicTracer({ sink });
+  const span = tracer.startSpan("server.notification.outbox.drain", { surface: "server", kind: "internal" });
+  const [first] = await runWithTraceSpan(span, async () => {
+    const ids = await enqueueNotificationRows([messageRow(f.owner.id, f.server.id, f.channel.id, f.mention, { personalMention: true, category: "mention" })]);
+    scheduled = [];
+    await drainNotificationRows(ids);
+    return ids;
+  }, tracer);
+  span.end();
+  const syncAttempt = sink.getAllSpans()[0]!.events.find((event) => event.name === "notification.transport.attempt" && event.attrs?.transport === "apns")?.attrs;
+  assert.equal(syncAttempt?.push_kind, "sync");
+  assert.equal(syncAttempt?.badge, 5);
+  assert.equal(syncAttempt?.badge_unavailable, false);
+  assert.equal(syncAttempt?.badge_prev_sent, undefined, "nothing was sent to this phone before");
   assert.equal(emits.length, 0, "no desktop or mobile socket notification");
   assert.equal(webSends.length, 0);
   assert.equal(alerts().length, 0);
@@ -1290,14 +1352,25 @@ test("reading a conversation that alerted retracts it on every socket and once o
   // the flush it starts is never removed from flushesInFlight.)
   const timers: Array<() => void> = [];
   __setRetractionRuntimeForTests({ setTimer: (fn) => { timers.push(fn); return timers.length; }, clearTimer: () => {} });
-  const read = async (conversationId: string, throughSeq: number | null) => {
+  let traceEvents: Array<{ name: string; attrs?: Record<string, unknown> }> = [];
+  const read = async (conversationId: string, throughSeq: number | null, reader = f.owner.id) => {
     emits = [];
     apnsCalls = [];
-    onConversationsRead(fakeIo, f.owner.id, f.server.id, [{ conversationId, throughSeq }]);
-    assert.equal(timers.length, 1, "one coalescing timer per burst of reads");
-    timers.splice(0)[0]!();
-    await flushPendingRetractionsForTests();
+    const sink = new MemoryTraceSink();
+    const tracer = new BasicTracer({ sink });
+    const span = tracer.startSpan("server.test.retract", { surface: "server", kind: "internal" });
+    await runWithTraceSpan(span, async () => {
+      onConversationsRead(fakeIo, reader, f.server.id, [{ conversationId, throughSeq }]);
+      assert.equal(timers.length, 1, "one coalescing timer per burst of reads");
+      timers.splice(0)[0]!();
+      await flushPendingRetractionsForTests();
+    }, tracer);
+    span.end();
+    traceEvents = sink.getAllSpans().flatMap((entry) => entry.events);
   };
+  const socketRetract = () => traceEvents.find((event) => event.name === "notification.retract" && event.attrs?.transport === "socket")?.attrs;
+  const stale = async (reason: string) => (await notificationPhoneBadgeStaleTotal.get()).values.find((value) => value.labels.reason === reason)?.value ?? 0;
+  const staleBefore = { not_shown: await stale("not_shown"), no_badge: await stale("no_badge"), push_failed: await stale("push_failed") };
 
   badgeValue = 1;
   await read(f.channel.id, f.mention.seq);
@@ -1311,17 +1384,64 @@ test("reading a conversation that alerted retracts it on every socket and once o
   assert.equal(apnsCalls[0]!.request.pushType, "background");
   assert.equal(apnsCalls[0]!.request.priority, "5");
   assert.deepEqual(apnsBody(apnsCalls[0]), { aps: { "content-available": 1 }, type: "retract", badge: 1, serverBadge: 1, ...payload });
+  // Badge telemetry (contract §7): the read lowered 4 -> 1 and the retract push carried it.
+  assert.deepEqual(socketRetract(), { transport: "socket", group_count: 1, shown_count: 1, phone_registrations: 1, phone_push_skipped_not_shown: 0, badge_after: 1 });
+  const retractAttempt = traceEvents.find((event) => event.name === "notification.transport.attempt" && event.attrs?.transport === "apns")?.attrs;
+  assert.equal(retractAttempt?.push_kind, "retract");
+  assert.equal(retractAttempt?.badge, 1);
+  assert.equal(retractAttempt?.badge_unavailable, false);
+  assert.equal(retractAttempt?.badge_floor_applied, false);
+  assert.equal(retractAttempt?.badge_prev_sent, 4, "the alert's badge was the last one sent");
 
   // The group was taken: reading it again only closes the sockets.
   await read(f.channel.id, f.mention.seq);
   assert.equal(emits.length, 3);
   assert.equal(apnsCalls.length, 0);
 
-  // A conversation that never alerted on the phone.
+  assert.equal(socketRetract()?.badge_after, 1);
+  assert.equal(await stale("not_shown"), staleBefore.not_shown, "the badge did not drop below the 1 the retract sent");
+
+  // A conversation that never alerted on the phone: no push (behaviour
+  // unchanged), but the read lowered the badge 1 -> 0, so the phone is stale.
+  badgeValue = 0;
   await read(other!.id, 9);
   assert.equal(emits.length, 3);
   assert.equal((emits[0]!.payload as { conversationId: string }).conversationId, other!.id);
   assert.equal(apnsCalls.length, 0);
+  assert.deepEqual(socketRetract(), { transport: "socket", group_count: 1, shown_count: 0, phone_registrations: 1, phone_push_skipped_not_shown: 1, badge_after: 0 });
+  assert.equal(await stale("not_shown"), staleBefore.not_shown + 1);
+
+  // An unreadable badge for a phone user is counted as no_badge.
+  badgeValue = "unavailable";
+  await read(other!.id, 10);
+  assert.equal(apnsCalls.length, 0);
+  assert.equal(socketRetract()?.badge_after, undefined);
+  assert.equal(await stale("no_badge"), staleBefore.no_badge + 1);
+  assert.equal(await stale("push_failed"), staleBefore.push_failed);
+
+  // One stale episode counts once: another read at the same badge is not a new drop.
+  badgeValue = 0;
+  await read(other!.id, 11);
+  assert.equal(socketRetract()?.badge_after, 0);
+  assert.equal(await stale("not_shown"), staleBefore.not_shown + 1);
+
+  // A reader without a phone push in the last 3 days costs no registration or badge read.
+  const loadsBefore = badgeLoads;
+  await read(f.channel.id, f.mention.seq, f.sender.id);
+  assert.deepEqual(socketRetract(), { transport: "socket", group_count: 1, shown_count: 0 });
+  assert.equal(badgeLoads, loadsBefore, "no RisingWave badge read");
+
+  // A retract push that fails leaves the lowered badge on the phone: push_failed.
+  badgeValue = 3;
+  const again = await f.post(f.channel.id, "@NotifOwner again");
+  await enqueueAndDrain([messageRow(f.owner.id, f.server.id, f.channel.id, again, { personalMention: true, category: "mention" })]);
+  assert.equal(alerts().length, 1, "alerted with badge 3 (the new last sent badge)");
+  apnsBehavior = async () => { throw new ApnsDeliveryError("temporary provider failure", { statusCode: 503, reason: "ServiceUnavailable" }); };
+  badgeValue = 1;
+  await read(f.channel.id, again.seq);
+  assert.ok(apnsCalls.length > 0, "the retract push was tried");
+  assert.equal(await stale("push_failed"), staleBefore.push_failed + 1);
+  assert.equal(await stale("not_shown"), staleBefore.not_shown + 1);
 });
 
 // ---------------------------------------------------------------------------
@@ -2292,6 +2412,292 @@ test("S3: a group of many unacked receivers pays one ack timeout, not one per re
   assert.equal(alerts().length, RECEIVERS, "every unconfirmed receiver's phone alerted");
   assert.ok(elapsed < ACK_TIMEOUT * 3, `one wait for the group (${elapsed} ms), not ${RECEIVERS} × ${ACK_TIMEOUT} ms`);
   assert.ok(bannersAt !== null && bannersAt < ACK_TIMEOUT, `the in-app banners went before the ack wait ended (${bannersAt} ms)`);
+  __resetNotificationDispatchRuntimeForTests();
+  installHarness();
+});
+
+// ---------------------------------------------------------------------------
+// End-to-end push delivery observability (#proj-mobile:#405)
+// ---------------------------------------------------------------------------
+
+test("unsampled dispatch leaves APNs, FCM, and mobile_socket payloads free of deliveryId and records mobile_socket trace events", async ({ db }) => {
+  void db;
+  const f = await seedFixture();
+  await register({ userId: f.owner.id, serverId: f.server.id, familyId: f.family.id, installationId: "obs-apns-unsampled", provider: "apns" });
+  await register({ userId: f.owner.id, serverId: f.server.id, familyId: f.family.id, installationId: "obs-fcm-unsampled", provider: "fcm" });
+
+  const sink = new MemoryTraceSink();
+  const tracer = new BasicTracer({ sink });
+  const span = tracer.startSpan("server.notification.outbox.drain", { surface: "server", kind: "internal" });
+  await runWithTraceSpan(span, async () => {
+    const ids = await enqueueNotificationRows([messageRow(f.owner.id, f.server.id, f.channel.id, f.message)]);
+    scheduled = [];
+    await drainNotificationRows(ids);
+  }, tracer);
+  span.end();
+
+  assert.equal(alerts().length, 1);
+  assert.equal(fcmCalls.length, 1);
+  const mobileEmits = emits.filter((emit) => emit.event === "notification:push");
+  assert.equal(mobileEmits.length, 1);
+  assert.equal("deliveryId" in apnsBody(alerts()[0]), false);
+  assert.equal("deliveryId" in fcmCalls[0]!.message.data, false);
+  assert.equal("deliveryId" in (mobileEmits[0]!.payload as Record<string, unknown>), false);
+
+  const attempts = sink.getAllSpans()[0]!.events.filter((event) => event.name === "notification.transport.attempt");
+  const byTransport = new Map(attempts.map((event) => [String(event.attrs?.transport), event]));
+  for (const transport of ["apns", "fcm", "mobile_socket"]) {
+    const event = byTransport.get(transport);
+    assert.ok(event, `expected notification.transport.attempt for ${transport}`);
+    assert.equal(event.attrs?.sampled, false, `${transport} sampled=false`);
+    assert.equal(event.attrs?.deferred, false, `${transport} deferred=false`);
+    assert.equal(event.attrs?.delivery_id, undefined, `${transport} omits delivery_id`);
+  }
+  assert.equal(byTransport.get("mobile_socket")?.attrs?.phone_alert, true);
+
+  // A throwing mobile_socket emit records notification.transport outcome=failed.
+  registerNotificationSocketServer({
+    ...fakeIo,
+    to: (room: string) => ({
+      emit: (event: string, payload: unknown) => {
+        if (event === "notification:push") throw new Error("socket emit boom");
+        emits.push({ room, event, payload });
+      },
+    }),
+  } as unknown as SocketServer);
+
+  const failSink = new MemoryTraceSink();
+  const failTracer = new BasicTracer({ sink: failSink });
+  const failSpan = failTracer.startSpan("server.notification.outbox.drain", { surface: "server", kind: "internal" });
+  await runWithTraceSpan(failSpan, async () => {
+    const msg = await f.post(f.channel.id, "socket fail");
+    const ids = await enqueueNotificationRows([messageRow(f.owner.id, f.server.id, f.channel.id, msg)]);
+    scheduled = [];
+    await drainNotificationRows(ids);
+  }, failTracer);
+  failSpan.end();
+
+  const failEvent = failSink.getAllSpans()[0]!.events.find(
+    (event) => event.name === "notification.transport" && event.attrs?.transport === "mobile_socket",
+  );
+  assert.ok(failEvent, "expected notification.transport failure event for mobile_socket");
+  assert.equal(failEvent.attrs?.outcome, "failed");
+  assert.equal(failEvent.attrs?.sampled, false);
+  assert.equal(failEvent.attrs?.deferred, false);
+  assert.equal(failEvent.attrs?.phone_alert, true);
+  assert.equal(failEvent.attrs?.delivery_id, undefined);
+});
+
+test("sampled dispatch mints distinct per-send deliveryId across devices and transports, reuses across retries, and respects fractional rates", async ({ db }) => {
+  const f = await seedFixture();
+  await register({ userId: f.owner.id, serverId: f.server.id, familyId: f.family.id, installationId: "obs-apns-1", provider: "apns" });
+  await register({ userId: f.owner.id, serverId: f.server.id, familyId: f.family.id, installationId: "obs-apns-2", provider: "apns" });
+  await register({ userId: f.owner.id, serverId: f.server.id, familyId: f.family.id, installationId: "obs-fcm-1", provider: "fcm" });
+
+  await db.insert(featureFlags).values({
+    key: PUSH_DELIVERY_TRACE_SAMPLE_FLAG_KEY,
+    enabled: true,
+    killSwitch: false,
+    randomizationUnit: "user",
+    defaultEnabled: true,
+    defaultVariant: "0.1",
+    salt: "push-obs-dispatcher",
+  });
+
+  const minted = [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222",
+    "33333333-3333-4333-8333-333333333333",
+    "44444444-4444-4444-8444-444444444444",
+    "55555555-5555-4555-8555-555555555555",
+  ];
+  let uuidIdx = 0;
+  let randomDraw = 0.05; // < 0.1 -> sampled
+  __setNotificationDispatchRuntimeForTests({
+    schedule: (work) => { scheduled.push(work); },
+    sleep: async (ms) => { sleeps.push(ms); },
+    jitterMs: (attempt) => attempt * 10,
+    desktopAckTimeoutMs: 50,
+    random: () => randomDraw,
+    randomUuid: () => minted[uuidIdx++]!,
+  });
+
+  // First APNs call for obs-apns-1 fails transiently, then succeeds on retry -> same deliveryId reused.
+  let firstApnsFailed = false;
+  apnsBehavior = async (input) => {
+    if (input.installationId === "obs-apns-1" && !firstApnsFailed) {
+      firstApnsFailed = true;
+      throw new ApnsDeliveryError("busy", { statusCode: 503, reason: "ServiceUnavailable" });
+    }
+    return { status: "sent" };
+  };
+
+  const sink = new MemoryTraceSink();
+  const tracer = new BasicTracer({ sink });
+  const span = tracer.startSpan("server.notification.outbox.drain", { surface: "server", kind: "internal" });
+  await runWithTraceSpan(span, async () => {
+    const ids = await enqueueNotificationRows([messageRow(f.owner.id, f.server.id, f.channel.id, f.message)]);
+    scheduled = [];
+    await drainNotificationRows(ids);
+  }, tracer);
+  span.end();
+
+  // obs-apns-1 was sent twice (retry) with the exact same deliveryId; obs-apns-2 once; fcm once; mobile_socket once.
+  const apns1Calls = alerts().filter((call) => call.installationId === "obs-apns-1");
+  const apns2Calls = alerts().filter((call) => call.installationId === "obs-apns-2");
+  assert.equal(apns1Calls.length, 2, "transient 503 retried");
+  assert.equal(apns2Calls.length, 1);
+  assert.equal(fcmCalls.length, 1);
+  const mobileSocketPayloads = emits
+    .filter((emit) => emit.event === "notification:push")
+    .map((emit) => emit.payload as Record<string, unknown>);
+  assert.equal(mobileSocketPayloads.length, 1);
+
+  const apns1Id = apnsBody(apns1Calls[0]).deliveryId as string;
+  assert.equal(apnsBody(apns1Calls[1]).deliveryId, apns1Id, "retry reuses the same deliveryId");
+  const apns2Id = apnsBody(apns2Calls[0]).deliveryId as string;
+  const fcmId = fcmCalls[0]!.message.data.deliveryId;
+  const socketId = mobileSocketPayloads[0]!.deliveryId as string;
+
+  assert.equal(new Set([apns1Id, apns2Id, fcmId, socketId]).size, 4, "each device/transport gets its own random UUID");
+  assert.equal(uuidIdx, 4, "retry must not mint an extra UUID");
+
+  const events = sink.getAllSpans()[0]!.events;
+  const retryEvent = events.find((event) => event.name === "notification.transport.retry_scheduled");
+  assert.equal(retryEvent?.attrs?.delivery_id, apns1Id);
+  assert.equal(retryEvent?.attrs?.sampled, true);
+  assert.equal(retryEvent?.attrs?.deferred, false);
+
+  const sentIds = events
+    .filter((event) => event.name === "notification.transport.attempt" && event.attrs?.status === "sent")
+    .map((event) => ({
+      transport: event.attrs?.transport,
+      delivery_id: event.attrs?.delivery_id,
+      sampled: event.attrs?.sampled,
+      deferred: event.attrs?.deferred,
+    }));
+  assert.equal(sentIds.length, 4);
+  assert.ok(sentIds.every((row) => row.sampled === true && row.deferred === false));
+  assert.deepEqual(
+    new Set(sentIds.map((row) => row.delivery_id)),
+    new Set([apns1Id, apns2Id, fcmId, socketId]),
+  );
+
+  // When random draw >= 0.1, the same flag produces an unsampled push with no deliveryId.
+  randomDraw = 0.5;
+  apnsCalls = [];
+  fcmCalls = [];
+  emits = [];
+  apnsBehavior = async () => ({ status: "sent" });
+  const msg2 = await f.post(f.channel.id, "unsampled draw");
+  await enqueueAndDrain([messageRow(f.owner.id, f.server.id, f.channel.id, msg2)]);
+  assert.equal(alerts().length, 2);
+  assert.equal(alerts().every((call) => !("deliveryId" in apnsBody(call))), true);
+  assert.equal("deliveryId" in fcmCalls[0]!.message.data, false);
+  assert.equal(uuidIdx, 4, "unsampled draw mints zero UUIDs");
+});
+
+test("sampled phoneFallbacks and deferred mobile alerts carry deliveryId with deferred=false and deferred=true respectively", async ({ db }) => {
+  const f = await seedFixture();
+  await register({ userId: f.owner.id, serverId: f.server.id, familyId: f.family.id, installationId: "obs-deferred-apns", provider: "apns" });
+
+  await db.insert(featureFlags).values({
+    key: PUSH_DELIVERY_TRACE_SAMPLE_FLAG_KEY,
+    enabled: true,
+    killSwitch: false,
+    randomizationUnit: "user",
+    defaultEnabled: false,
+    defaultVariant: null,
+    salt: "push-obs-deferred",
+  });
+  await db.insert(featureFlagRules).values({
+    flagKey: PUSH_DELIVERY_TRACE_SAMPLE_FLAG_KEY,
+    stage: "user",
+    priority: 1,
+    decision: "allow",
+    values: [f.owner.id],
+    variant: "1",
+  });
+
+  const minted = [
+    "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+    "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+  ];
+  let uuidIdx = 0;
+  let clock = Date.now();
+  __setNotificationDispatchRuntimeForTests({
+    now: () => clock,
+    schedule: (work) => { scheduled.push(work); },
+    sleep: async (ms) => { sleeps.push(ms); },
+    jitterMs: (attempt) => attempt * 10,
+    desktopAckTimeoutMs: 50,
+    random: () => 0,
+    randomUuid: () => minted[uuidIdx++]!,
+  });
+
+  // 1. Unconfirmed desktop triggers phoneFallbacks with deferred=false and a fresh deliveryId.
+  await recordPresenceActivity(f.owner.id, "desktop", { active: true, idleSeconds: 4, locked: false, ackAlerts: true }, clock);
+  desktopAckers = [];
+  const fbSink = new MemoryTraceSink();
+  const fbTracer = new BasicTracer({ sink: fbSink });
+  const fbSpan = fbTracer.startSpan("server.notification.outbox.drain", { surface: "server", kind: "internal" });
+  await runWithTraceSpan(fbSpan, async () => {
+    const msg = await f.post(f.channel.id, "fallback sampled");
+    const ids = await enqueueNotificationRows([messageRow(f.owner.id, f.server.id, f.channel.id, msg)]);
+    scheduled = [];
+    await drainNotificationRows(ids);
+  }, fbTracer);
+  fbSpan.end();
+
+  assert.equal(alerts().length, 1);
+  const fallbackDeliveryId = apnsBody(alerts()[0]).deliveryId as string;
+  assert.ok(fallbackDeliveryId, "phoneFallback carries deliveryId");
+  const fbApnsAttempt = fbSink.getAllSpans()[0]!.events.find(
+    (event) => event.name === "notification.transport.attempt" && event.attrs?.transport === "apns",
+  );
+  assert.equal(fbApnsAttempt?.attrs?.sampled, true);
+  assert.equal(fbApnsAttempt?.attrs?.deferred, false);
+  assert.equal(fbApnsAttempt?.attrs?.delivery_id, fallbackDeliveryId);
+  assert.equal(fbApnsAttempt?.attrs?.push_kind, "alert");
+  assert.equal(fbApnsAttempt?.attrs?.badge, 3);
+  assert.equal(fbApnsAttempt?.attrs?.badge_unavailable, false);
+  assert.equal(fbApnsAttempt?.attrs?.badge_floor_applied, false);
+
+  // 2. mobileDelay holds the phone alert; firing via drainMobileDeferrals emits deliveryId with deferred=true.
+  await updateAccountNotificationSettings(f.owner.id, { mobileDelay: "2m" });
+  __resetNotificationPresenceForTests();
+  await recordPresenceActivity(f.owner.id, "desktop", { active: true, idleSeconds: 5 }, clock);
+  apnsCalls = [];
+  const heldMsg = await f.post(f.channel.id, "held sampled");
+  await enqueueAndDrain([messageRow(f.owner.id, f.server.id, f.channel.id, heldMsg)]);
+  assert.equal(alerts().length, 0, "phone alert held");
+
+  clock += 2 * MINUTE;
+  const deferSink = new MemoryTraceSink();
+  const deferTracer = new BasicTracer({ sink: deferSink });
+  const deferSpan = deferTracer.startSpan("server.notification.outbox.drain", { surface: "server", kind: "internal" });
+  await runWithTraceSpan(deferSpan, async () => {
+    assert.equal(await drainMobileDeferrals(), 1);
+  }, deferTracer);
+  deferSpan.end();
+
+  assert.equal(alerts().length, 1);
+  const deferredDeliveryId = apnsBody(alerts()[0]).deliveryId as string;
+  assert.ok(deferredDeliveryId, "deferred APNs alert carries deliveryId");
+  assert.notEqual(deferredDeliveryId, fallbackDeliveryId);
+  const deferApnsAttempt = deferSink.getAllSpans()[0]!.events.find(
+    (event) => event.name === "notification.transport.attempt" && event.attrs?.transport === "apns",
+  );
+  assert.equal(deferApnsAttempt?.attrs?.sampled, true);
+  assert.equal(deferApnsAttempt?.attrs?.deferred, true);
+  assert.equal(deferApnsAttempt?.attrs?.delivery_id, deferredDeliveryId);
+  // The deferred drain carries the same badge telemetry (it loads the last sent badge itself).
+  assert.equal(deferApnsAttempt?.attrs?.push_kind, "alert");
+  assert.equal(deferApnsAttempt?.attrs?.badge, 3);
+  assert.equal(deferApnsAttempt?.attrs?.badge_prev_sent, 3, "the fallback alert sent 3");
+
   __resetNotificationDispatchRuntimeForTests();
   installHarness();
 });

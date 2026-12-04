@@ -3,12 +3,12 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { MARKDOWN_FONTS_DIR, MARKDOWN_FONT_FACES, pageLangOf, renderMarkdownToHtml } from "../src/markdown";
+import { markdownStaticFontPath, MARKDOWN_FONT_FACES, pageLangOf, renderMarkdownToHtml } from "../src/markdown";
 
 /**
  * A Markdown page sets its text in Raft's fonts, served from its own origin, with raft-ui's CJK
- * fallbacks and a `lang` from its words (#proj-workspace:#262). The page is checked as text; that
- * the files are served beside it, and under which CSP, is test/raft-content.test.ts.
+ * fallbacks and a `lang` from its words (#proj-workspace:#262, #418). The page is checked as text;
+ * that the files are served on the Artifact's origin, and under which CSP, is test/raft-content.test.ts.
  */
 const ROOT = new URL("../../", import.meta.url);
 const WEB_FONTS = new URL("web/src/assets/fonts/", ROOT);
@@ -53,12 +53,13 @@ test("the fonts are the web's files, byte for byte, with their hashes and OFL li
   assert.ok(total < 100_000, `${total} bytes`);
 });
 
-test("the page declares each face from its own origin, as the web does, by a path relative to the page", () => {
+test("the page declares each face from its own origin, as the web does, at its immutable content-hashed static path", () => {
   const css = styleOf(renderMarkdownToHtml("# Notes", "Notes", "notes.md"));
   assert.doesNotMatch(css, /url\(\s*['"]?(?:https?:)?\/\//, "no font from another origin");
   const faces = facesOf(css);
   const web = facesOf(webFontsCss);
-  assert.deepEqual(faces.map(({ src }) => src), MARKDOWN_FONT_FACES.map(({ file }) => `./${MARKDOWN_FONTS_DIR}${file}`));
+  const expectedPaths = MARKDOWN_FONT_FACES.map((face) => markdownStaticFontPath(face));
+  assert.deepEqual(faces.map(({ src }) => src), expectedPaths);
   for (const face of faces) {
     const file = face.src!.slice(face.src!.lastIndexOf("/") + 1);
     const theWeb = web.find((each) => each.src === `./assets/fonts/${file}`);
@@ -66,9 +67,9 @@ test("the page declares each face from its own origin, as the web does, by a pat
     assert.deepEqual({ ...face, src: file }, { ...theWeb, src: file }, file);
     assert.equal(face.display, "swap");
   }
-  // A page in a directory reaches the version's root.
+  // A page in a nested directory shares the exact same origin-scoped static paths.
   const nested = facesOf(styleOf(renderMarkdownToHtml("# Notes", "Notes", "docs/2026/notes.md")));
-  assert.ok(nested.every(({ src }) => src!.startsWith(`./../../${MARKDOWN_FONTS_DIR}`)), JSON.stringify(nested));
+  assert.deepEqual(nested.map(({ src }) => src), expectedPaths);
 });
 
 test("the page carries raft-ui's font variables, the CJK stacks by lang included", () => {

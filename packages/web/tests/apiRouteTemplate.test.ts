@@ -47,5 +47,7 @@ test("ids, slugs, names, queries and fragments never reach the template", () => 
     "/api/actions/:id/execute",
   );
   assert.equal(apiRouteTemplate("/servers/42/seat-join-blocks?cursor=abc"), "/api/servers/:id/seat-join-blocks");
+  assert.equal(apiRouteTemplate("/tasks/server/counts?mine_done_since=2026-11-23T00:00:00.000Z"), "/api/tasks/server/counts");
+  assert.equal(apiRouteTemplate("/artifacts/dashboard/all?sort=opened"), "/api/artifacts/dashboard/all");
   assert.equal(apiRouteTemplate("https://cdn.example.test/file/abc"), ":other");
 });

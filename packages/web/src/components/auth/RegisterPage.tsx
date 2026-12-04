@@ -96,7 +96,7 @@ export default function RegisterPage({ onSwitchToLogin, previewProviders }: Regi
         // The page signed up from (an Artifact link): the verification email's link lands back on it, as third-party sign-up does.
       }, getCurrentReturnTo());
     } catch (err: any) {
-      setError(authServerErrorMessage(err, formatMessage({ id: "pages.register.failed" }), formatMessage));
+      setError(authServerErrorMessage(err, formatMessage({ id: "pages.register.failed" })));
     }
   };
 

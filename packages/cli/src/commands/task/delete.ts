@@ -44,11 +44,13 @@ export const taskDeleteCommand = defineCommand(
       throw new CliError({
         code: res.status >= 500 ? "SERVER_5XX" : "DELETE_FAILED",
         message: res.error ?? `HTTP ${res.status}`,
-        // Deletion is irreversible and a 403 here is an authority fact, not a
-        // retryable race — name who may do it instead of inviting a retry.
-        suggestedNextAction: res.status === 403
+        // The Server's step first. Deletion is irreversible and a 403 here is an
+        // authority fact, not a retryable race: without a step from the Server
+        // (an older one), name who may do it instead of inviting a retry.
+        // refusal-ok: a 403 is the honest signal for "not allowed to delete".
+        suggestedNextAction: res.suggestedNextAction ?? (res.status === 403
           ? "Only the task creator or a server admin can delete a task; ask one of them, or close it instead."
-          : undefined,
+          : undefined),
       });
     }
     if (!res.data) {

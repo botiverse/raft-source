@@ -5,9 +5,10 @@ import { codexInstalledExecutableCandidates } from "@botiverse/oar/runtimes/code
 import { existsSync, readFileSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { CODEX_NON_FAST_SERVICE_TIERS, CODEX_PRIMARY_FAST_SERVICE_TIER, hydrateRuntimeConfig, isRuntimeServiceTierId, runtimeServiceTierText, runtimeConfigToLaunchFields, type RuntimeServiceTierChoice, runtimeModelSourceOutcomeFromSet, type AgentConfig, type RuntimeModelInfo, type RuntimeModelSet, type RuntimeModelSourceOutcome, type AxSurfaceText } from "@botiverse/raft-shared";
+import { CODEX_NON_FAST_SERVICE_TIERS, CODEX_PRIMARY_FAST_SERVICE_TIER, RAFT_ENABLED_APPS_ENV, hydrateRuntimeConfig, isRuntimeServiceTierId, runtimeServiceTierText, runtimeConfigToLaunchFields, type RuntimeServiceTierChoice, runtimeModelSourceOutcomeFromSet, type AgentConfig, type RuntimeModelInfo, type RuntimeModelSet, type RuntimeModelSourceOutcome, type AxSurfaceText } from "@botiverse/raft-shared";
 import type { RuntimeDriver, SpawnContext, SpawnResult, ParsedEvent, RuntimeProbeResult, RuntimeProbeUnavailableReason } from "./types";
-import { buildCliTransportSystemPrompt, prepareCliTransport } from "./cliTransport";
+import { buildCliTransportSystemPrompt, prepareCliTransport, RAFT_CURRENT_RUNTIME_ENV, SLOCK_AGENT_LAUNCH_DIR_ENV, SLOCK_CLI_TRANSPORT_DIR_ENV } from "./cliTransport";
+import { SLOCK_HOME_ENV } from "../raftHome";
 import { codexStateRootCandidates, resolveCodexHomeRootFromEnv } from "./codexHome";
 import { NodeHostUnavailableError, resolveNodeHostLaunch } from "./nodeHostLaunch";
 import {
@@ -267,6 +268,7 @@ function resolveWindowsNpmCodexEntry(deps: ProbeDeps = {}): { entry: string | nu
       stdio: ["ignore", "pipe", "ignore"],
       env,
       timeout: CODEX_NPM_ROOT_TIMEOUT_MS,
+      windowsHide: true,
     })).trim();
     const candidate = winPath.join(globalRoot, "@openai", "codex", "bin", "codex.js");
     // npm's global shims sit in the prefix, one level above `npm root -g`.
@@ -651,6 +653,7 @@ function probeCodexCandidate(
       env,
       timeout: CODEX_PROBE_CHILD_TIMEOUT_MS,
       shell: candidate.shell,
+      windowsHide: true,
     });
   } catch (error) {
     ({ failure, timedOut } = classifyCodexProbeError(error));
@@ -664,6 +667,7 @@ function probeCodexCandidate(
         env,
         timeout: CODEX_PROBE_CHILD_TIMEOUT_MS,
         shell: candidate.shell,
+        windowsHide: true,
       });
       version = (Buffer.isBuffer(output) ? output.toString("utf8") : String(output ?? "")).trim().split(/\r?\n/)[0] || null;
     } catch {
@@ -892,6 +896,62 @@ export function resolveCodexSpawn(commandArgs: string[], deps: ProbeDeps = {}): 
 
 /** Holds the managed MCP token for Codex, so it is not in the app-server's arguments (#proj-runtime:#40). */
 export const CODEX_MANAGED_MCP_TOKEN_ENV = "RAFT_MANAGED_MCP_TOKEN";
+
+/**
+ * Non-secret Raft CLI transport and launch-context variables pinned through
+ * Codex's `shell_environment_policy.set` (`-c` CLI overrides, #proj-runtime:#111).
+ *
+ * When a user configures `shell_environment_policy.inherit = "core"` (or `"none"`
+ * or excludes `SLOCK_*`), Codex strips `SLOCK_*` / `RAFT_*` before spawning shell
+ * tools while keeping its default login shell (`-lc` or login snapshot). On macOS,
+ * login startup (`/etc/zprofile` `path_helper`, Homebrew, fnm/nvm) can move a
+ * host-global `raft` ahead of the per-launch wrapper directory; the global CLI's
+ * managed-transport handoff (`forwardManagedTransportIfNeeded`) recovers only when
+ * `SLOCK_HOME`, `SLOCK_AGENT_ID`, `SLOCK_AGENT_LAUNCH_DIR`, and
+ * `SLOCK_CLI_TRANSPORT_DIR` remain set. Pinning the remaining non-secret CLI
+ * metadata vars keeps non-default home, trace correlation, and enabled-apps
+ * gating working under `inherit = "core"` as well.
+ *
+ * Never add credentials, proxy URLs/token paths, or user-configured agent
+ * `envVars` here: process arguments are visible to other OS users.
+ */
+export const CODEX_SHELL_ENV_POLICY_SET_KEYS = [
+  SLOCK_HOME_ENV,
+  "SLOCK_AGENT_ID",
+  SLOCK_AGENT_LAUNCH_DIR_ENV,
+  SLOCK_CLI_TRANSPORT_DIR_ENV,
+  "SLOCK_AGENT_LAUNCH_ID",
+  "SLOCK_CLI_TRANSPORT_TRACE_DIR",
+  RAFT_CURRENT_RUNTIME_ENV,
+  RAFT_ENABLED_APPS_ENV,
+] as const;
+
+function tomlBasicString(value: string): string {
+  // JSON string encoding matches TOML 1.0 basic-string escapes (\, ", control
+  // chars U+0000..U+001F), except U+007F (DEL) which TOML forbids unescaped.
+  return JSON.stringify(value).replaceAll("\x7f", "\\u007f");
+}
+
+/**
+ * Builds `-c shell_environment_policy.set.<KEY>=<TOML string>` overrides for
+ * the non-secret managed-transport variables present in `env`.
+ *
+ * Codex merges dotted `-c` keys into `[shell_environment_policy.set]` without
+ * touching user-defined `inherit`, `exclude`, `filters`, or other `set` keys,
+ * and replays `set` overrides after shell-snapshot sourcing.
+ */
+export function codexShellEnvPolicyLaunchArgs(env: Readonly<Record<string, string | undefined>>): string[] {
+  const args: string[] = [];
+  for (const key of CODEX_SHELL_ENV_POLICY_SET_KEYS) {
+    const value = env[key];
+    if (typeof value !== "string") continue;
+    // `RAFT_ENABLED_APPS=""` is a meaningful sentinel ("no apps enabled", distinct
+    // from unset = unknown; shared/enabledAppsEnv.ts). Other transport keys are non-empty.
+    if (value.length === 0 && key !== RAFT_ENABLED_APPS_ENV) continue;
+    args.push("-c", `shell_environment_policy.set.${key}=${tomlBasicString(value)}`);
+  }
+  return args;
+}
 
 export function withCodexManagedMcpToken(
   env: NodeJS.ProcessEnv,
@@ -1654,6 +1714,7 @@ export async function detectCodexModelsFromAppServer(
       // task #1277: its own process group, so a cancel can end the whole
       // app-server tree, not only the direct child.
       detached: process.platform !== "win32",
+      windowsHide: true,
     });
     let settled = false;
     const onAbort = () => {

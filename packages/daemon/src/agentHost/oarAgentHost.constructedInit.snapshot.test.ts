@@ -97,7 +97,7 @@ const CONTEXT_USAGE: Record<string, ContextUsageCapability | undefined> = Object
   oarInstalledSessionCapabilities(await loadOarRuntime(runtime as Parameters<typeof loadOarRuntime>[0]), INSTALLATIONS[runtime]!).contextUsage,
 ])));
 /** Runtimes whose resume facts come from the session summary, by that declaration. */
-const RECYCLE_RUNTIMES = new Set(RUNTIMES.filter((runtime) => summarySuppliesResumeFacts({ wakeRecycleOar: true }, runtime, CONTEXT_USAGE[runtime])));
+const RECYCLE_RUNTIMES = new Set(RUNTIMES.filter((runtime) => summarySuppliesResumeFacts(runtime, CONTEXT_USAGE[runtime])));
 
 const NOTES: Record<string, string[]> = {
   antigravity: ["standing prompt only as appendSystemPrompt (the OAR launch carries it natively; D5, a fresh session no longer also gets it in the first input)"],
@@ -213,7 +213,7 @@ const SCENARIOS: Record<string, Scenario> = {
     new StandingPromptLedger(c.h.dataDir, () => CONSTRUCTED_INIT_NOW_MS - HOUR_MS).write("agent-1", sessionIdFor(runtime), "stale-prompt-hash");
     return capture(c, request({ config: config(runtime, { sessionId: sessionIdFor(runtime) }) }));
   },
-  // RFC 070 with `wake_recycle_oar`: a cold gap and a large context in the session summary.
+  // RFC 070 on OAR: a cold gap and a large context in the session summary.
   "recycle-briefing": async (c, runtime) => {
     const at = new Date(CONSTRUCTED_INIT_NOW_MS - 3 * HOUR_MS).toISOString();
     new SessionSummaryStore(path.join(c.h.dataDir, ".daemon-state", "agent-session-summaries")).write("agent-1", {

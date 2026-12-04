@@ -140,6 +140,29 @@ test("a section's steps, as the title grows: the region first, then the middle h
   assert.deepEqual(placesOf({ headings: ["节".repeat(80)] }, `${"d".repeat(30)}.html`).slice(-2), [`${"d".repeat(30)}.html · element <h3> · …`, `${"d".repeat(30)}.html · …`]);
 });
 
+test("a comment with the page it was written at (Porthole P155 `place`): the notice names the page last, never its own file twice; on the whole artifact too", () => {
+  const element = { type: "annotation", data: { kind: "element", label: "h2#pricing Pricing", selectors: [{ type: "CssSelector", value: "#pricing > h2" }], context: { headings: ["Pricing"] } } };
+  const mention = (over: Record<string, unknown>) => formatArtifactNotice(notice({ reason: "mentioned", comments: { count: 1, latest: [excerpt(over)] } }));
+  assert.ok(mention({ anchor: element, place: { page: "report.html", hash: "#pricing" } }).includes(`(components.html · element <h2> · in "Pricing" · report.html#pricing): "Can you`));
+  assert.ok(mention({ anchor: element, place: { page: "components.html", hash: "#pricing" } }).includes(`(components.html · element <h2> · in "Pricing" · #pricing): "Can you`));
+  assert.ok(mention({ anchor: element, place: { page: "components.html" } }).includes(`(components.html · element <h2> · in "Pricing"): "Can you`));
+  assert.ok(mention({ place: { page: "components.html", hash: "#pricing" } }).includes(`(components.html · the whole file · #pricing): "Can you`));
+  assert.ok(mention({ path: null, place: { page: "appendix.html", hash: "#sources" } }).includes(`(the whole artifact · appendix.html#sources): "Can you`));
+  // None known: as before.
+  assert.ok(mention({ path: null }).includes(`(the whole artifact): "Can you`));
+  assert.ok(mention({ anchor: element }).includes(`(components.html · element <h2> · in "Pricing"): "Can you`));
+  // Short of room, the section gives way before the page.
+  const headings = ["一".repeat(80), "二".repeat(80), "三".repeat(80), "Plans"];
+  const long = mention({ path: "docs/pricing.html", excerpt: "y".repeat(300), anchor: { type: "annotation", data: { ...element.data, context: { headings, region: "区".repeat(80) } } }, place: { page: "docs/plans.html", hash: "#plans" } });
+  assert.ok(long.length <= ARTIFACT_NOTICE_MAX_CHARS, long);
+  assert.ok(long.includes(" · docs/plans.html#plans): \"y"), long);
+  assert.ok(!long.includes("区"), long);
+  // The page is capped at 200 (`…`), and the line still fits.
+  const capped = mention({ path: null, excerpt: "y".repeat(300), place: { page: `${"p".repeat(150)}.html`, hash: `#${"h".repeat(255)}` } });
+  assert.ok(capped.length <= ARTIFACT_NOTICE_MAX_CHARS, capped);
+  assert.ok(capped.includes(`(the whole artifact · ${"p".repeat(150)}.html#${"h".repeat(44)}…)`), capped);
+});
+
 test("your file changed: who, which version, which of your files, read it if your work depends on it", () => {
   assert.equal(
     formatArtifactNotice(notice({ reason: "your_file_changed", version: { number: 14, publisher: { type: "agent", name: "Tenny" }, note: "new tech section", yourFiles: ["tech.html"], yourVersion: 12 } })),

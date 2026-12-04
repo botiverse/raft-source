@@ -94,6 +94,7 @@ test("identity setup creates a pending account, gates business writes, and compl
     assert.deepEqual(await blocked.json(), {
       error: "Profile setup required",
       code: "PROFILE_SETUP_REQUIRED",
+      errorCode: "PROFILE_SETUP_REQUIRED",
     });
     assert.equal((await getDb().select().from(servers)).length, 0);
     assert.equal((await getDb().select().from(serverMembers)).length, 0);

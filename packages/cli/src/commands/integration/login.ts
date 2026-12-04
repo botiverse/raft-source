@@ -4,7 +4,7 @@ import type { Command } from "commander";
 
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
-import { cliError } from "../../core/errors";
+import { cliError, serverRefusalCode } from "../../core/errors";
 import { writeJson, writeText, NL } from "../../core/renderer";
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { formatIntegrationLogin, formatIntegrationMcpLoginOutcome, type IntegrationLoginResponse, type IntegrationLoginOutput } from "./_format";
@@ -92,8 +92,8 @@ export const integrationLoginCommand = defineCommand(
         writeText(ctx.io, formatIntegrationMcpLoginOutcome(message), NL);
         return;
       }
-      const code = res.errorCode
-        ?? (res.status >= 500 ? "SERVER_5XX" : "INTEGRATION_LOGIN_FAILED");
+      const code = serverRefusalCode(res.errorCode)
+        ?? (res.status >= 500 ? "SERVER_5XX" : undefined);
       throw cliError(code, res.error ?? `HTTP ${res.status}`);
     }
 

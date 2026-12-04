@@ -10,7 +10,15 @@ export { agentWriteLandingTarget } from "./agentWriteLanding";
 export { formatAgentTaskWriteUnseen } from "./agentText/hold";
 export { agentApiClientResultFromRaw, createAgentApiClient } from "./agentApiClient";
 export { findIntegrationService, findListedIntegrationService } from "./integrations/findService";
-export { appReplyText, formatAppReplyTextBlock, type AppReplyText } from "./integrations/replyText";
+export { stripLeadingBom } from "./messageContentBom";
+export { appReplyText, formatAppReplyTextBlock, formatAppResultLines, type AppReplyText } from "./integrations/replyText";
+export {
+  APP_RELEASE_NOTE_BODY_MAX_CHARS,
+  APP_RELEASE_NOTE_PENDING_REVIEW_MAX,
+  APP_RELEASE_NOTE_REFUSAL_CODES,
+  APP_RELEASE_NOTE_TITLE_MAX_CHARS,
+  APP_RELEASE_NOTE_WRITES_PER_WINDOW,
+} from "./appReleaseNotes";
 export { AGENT_API_RATE_LIMITED_CODE, agentApiRateLimitedSentence, parseAgentApiRateLimitedBody } from "./agentApiRateLimit";
 export { AGENT_API_CLIENT_UPGRADE_REQUIRED_CODE } from "./agentApiClientUpgrade";
 export {
@@ -20,7 +28,9 @@ export {
   AGENT_API_EVENTS_ACK_LEASE,
   AGENT_API_INBOX_VIEWS,
   AGENT_INBOX_DISMISS_BEFORE_NEXT_ACTION,
+  AGENT_INBOX_READ_MAX_BYTES,
   AGENT_INBOX_READ_MAX_ENTRIES,
+  AGENT_READ_PAGE_MAX_BYTES,
   AGENT_INBOX_REMINDER_TARGET_PREFIX,
   AGENT_API_MESSAGE_SEARCH_DEFAULT_LIMIT,
   AGENT_API_MESSAGE_SEARCH_MAX_LIMIT,
@@ -69,6 +79,8 @@ export { artifactLinkId, parseArtifactRef } from "./artifactRef";
 export { isThirdPartyEventsTarget, THIRD_PARTY_EVENTS_LABEL } from "./agentInbox";
 export { formatAgentInboxAppItems } from "./agentInboxApp";
 export { agentInboxItemRowFromPendingTarget, agentInboxReadCommand, formatAgentInboxItemRow, formatAgentInboxItemRows } from "./agentInboxItemRow";
+export { formatAgentInboxPeopleWaitingShort, formatAgentInboxWaitSince, groupAgentInboxRows, isAgentInboxWaitingRow, layoutAgentInboxRowGroups, orderAgentInboxRows } from "./agentInboxWaiting";
+export { formatAgentHistoryMessageLine, formatAgentReadPageCutReason, formatAgentReadWholeCommand, isAgentThreadTargetRef, onlyBodyCut, type AgentHistoryMessageLike } from "./agentReadPage";
 export { formatAgentInboxDismissedText, formatAgentInboxReadText, inboxReadEntriesWithTarget, inboxReadExpiredRefusal, type AgentInboxReadEntry, type AgentInboxReadInput } from "./agentInboxReadText";
 export {
   formatAgentAttachmentSuffix,
@@ -87,14 +99,16 @@ export {
   formatAgentTaskAssigneeSuffix,
   formatAgentTaskCurrentProjection,
   formatSenderHandleText,
+  parseAgentExternalSender,
   foldAgentOneLineText,
   indentAgentBodyContinuationLines,
   parseAgentSenderOrigin,
+  quoteAgentOneLineText,
   replaceAgentLineBreaks,
   AGENT_BODY_CONTINUATION_PREFIX,
   AGENT_BODY_LINE_SEPARATOR,
 } from "./agentMessageText";
-export { formatAgentActionCardPosted, formatAgentQuestionAnsweredFirst, formatAgentQuestionWithdrawn, formatPreparableOperations, listPreparableOperations, prepareActionCard, withdrawQuestionCard } from "./agentOps/actions";
+export { formatAgentActionCardList, formatAgentActionCardPosted, formatAgentActionCardView, formatAgentQuestionAnsweredFirst, formatAgentQuestionWithdrawn, formatPreparableOperations, listActionCards, listPreparableOperations, prepareActionCard, viewActionCard, withdrawQuestionCard } from "./agentOps/actions";
 export { formatAgentAppConfig } from "./agentOps/apps";
 export { CONTEXT_GENERATION_FILENAME, CONTEXT_GENERATION_MAX_BYTES } from "./agentOps/contextGeneration";
 export {
@@ -123,9 +137,10 @@ export {
 } from "./agentOps/passiveRenderCounts";
 export { configuredRaftHome, defaultRaftHomeDirname } from "./agentOps/raftHome";
 export { userInfo } from "./agentOps/server";
-export { opError } from "./agentOps/outcome";
+export { opError, refusalSentence, scopeDeniedSentence } from "./agentOps/outcome";
+export { isRouteMissing } from "./refusalCodes";
 export { artifactsCheck, artifactsCheckShot, artifactsComment, artifactsCommentImage, artifactsCommentImageUpload, artifactsComments, artifactsDelete, artifactsFile, artifactsFileContent, artifactsList, artifactsMatchQuery, artifactsMove, artifactsPublish, ARTIFACT_NOT_A_PAGE_HOLD_MS, ARTIFACTS_PROBE_GRACE_MS, probeWithin, artifactsRead, artifactsReview, artifactsReviewRefusal, artifactsFollow, artifactsReopen, artifactsResolve, artifactsSaveAttachment, artifactsSettle, artifactsUnfollow, artifactsUnsettle, artifactUploadFailure } from "./agentOps/artifacts";
-export { ARTIFACT_PAGE_MANUAL_CONTEXT, artifactPageManualHint, formatArtifactCheck, formatArtifactCheckWaiting, formatArtifactCommented, formatArtifactCommentImageRefusal, formatArtifactCommentImageSaved, formatArtifactComments, formatArtifactDeleted, formatArtifactDownloaded, formatArtifactError, formatArtifactList, formatArtifactMoved, formatArtifactsAlsoMatch, formatArtifactNothingToPublish, formatArtifactPublished, formatArtifactPulled, formatArtifactRead, formatArtifactReviewCommentImageRefusal, formatArtifactReviewed, formatArtifactReviewTooManyImages, formatArtifactReviewTooManyWrites, formatArtifactSaved, formatArtifactSettlement, formatArtifactSubscription, formatArtifactThreadResolution, formatAttachmentPreferArtifactHold } from "./agentText/artifacts";
+export { ARTIFACT_PAGE_MANUAL_CONTEXT, artifactHeldListAgainLine, artifactPageManualHint, formatArtifactCheck, formatArtifactCheckWaiting, formatArtifactCommented, formatArtifactCommentImageRefusal, formatArtifactCommentImageSaved, formatArtifactComments, formatArtifactDeleted, formatArtifactDownloaded, formatArtifactError, formatArtifactList, formatArtifactMoved, formatArtifactsAlsoMatch, formatArtifactNothingToPublish, formatArtifactPublished, formatArtifactPulled, formatArtifactRead, formatArtifactReviewCommentImageRefusal, formatArtifactReviewed, formatArtifactReviewTooManyImages, formatArtifactReviewTooManyWrites, formatArtifactSaved, formatArtifactSettlement, formatArtifactSubscription, formatArtifactThreadResolution, formatAttachmentPreferArtifactHold } from "./agentText/artifacts";
 export { ATTACHMENT_TITLE_SCAN_BYTES, attachmentPrefersArtifact, holdAttachmentForArtifact, type AttachmentArtifactHold } from "./agentOps/attachmentArtifactHold";
 export { messageSearchProbesArtifacts } from "./agentOps/search";
 export {
@@ -161,10 +176,14 @@ export {
   formatAgentPendingMentionActions,
   formatAgentSenderMentionDeliveries,
   formatAgentDeliveredToAgentsLine,
+  formatAgentNotStartedAgentsLines,
+  formatAgentNotStartedTaskAssigneeLines,
+  formatAgentSendDeliveryLines,
   normalizeAgentMentionActionResults,
   normalizeAgentPendingMentionActions,
   normalizeAgentUnresolvedMentionHandles,
   normalizeAgentDeliveredToAgents,
+  normalizeAgentNotStartedAgents,
   toAgentSenderPendingMentionAction,
   toAgentSenderUnresolvedMentionWarning,
 } from "./agentText/mentions";
@@ -180,17 +199,18 @@ export {
   formatAgentChannelUpdated,
   formatAgentServerAgents,
   formatAgentServerChannels,
+  formatAgentServerComputers,
   formatAgentServerHumans,
   formatAgentServerInfo,
+  COMPUTERS_UNSUPPORTED_MESSAGE,
   formatAgentServerSummary,
   formatAgentUserInfo,
   formatChannelDeletedWithLastMember,
-  formatChannelMemberRoleRefusal,
   formatChannelMemberRoleSet,
   formatLastMemberRefusal,
   LAST_MEMBER_DELETES_CHANNEL,
 } from "./agentText/server";
-export { CHANNEL_ANNOUNCEMENT_REF_INVALID, channelAnnouncementArtifactId } from "./channelAnnouncement";
+export { CHANNEL_ANNOUNCEMENT_REF_INVALID, channelAnnouncementArtifactId, parseDmAnnouncementTarget } from "./channelAnnouncement";
 export {
   formatAgentClaimResults,
   formatAgentMyTaskList,
@@ -204,6 +224,9 @@ export {
   formatAgentTasksCreated,
   formatAgentFollowedTasks,
   formatAgentTaskFollowResult,
+  formatAgentTaskHandoff,
+  formatAgentTaskReplyCommitted,
+  formatAgentTaskReplyReceipt,
   formatAgentTaskReplySent,
   formatAgentTaskShow,
   formatAgentTaskStatusUpdated,
@@ -218,7 +241,7 @@ export { AGENT_LOGIN_INTEGRATION_INVENTORY_PROJECTION } from "./capabilityInvent
 export { currentDate, currentTimeMs, setClockTimeout } from "./clock";
 export { createDaemonApiClient } from "./daemonApiClient";
 export { buildDaemonApiRawRoutePath } from "./daemonApiRawClient";
-export { formatDmPeerRef, isDmPeerKind, parseDmPeerRef } from "./dmPeerRef";
+export { formatDmPeerRef, isDmPeerKind, parseDmPeerRef, THREAD_TARGET_SUFFIX_RE } from "./dmPeerRef";
 export {
   EXTERNAL_AGENT_ACTIVITY_DRAIN_SCHEMA,
   EXTERNAL_AGENT_ACTIVITY_EVENT_SCHEMA,
@@ -242,9 +265,15 @@ export {
   PLAN_UPGRADE_CARD_CAPABILITY,
   RAFT_CLIENT_CAPABILITIES_HEADER,
   REMINDER_APP_CLI_CAPABILITY,
+  RESOLVE_BODY_PAGES_CAPABILITY,
   validateKnowledgeContext,
 } from "./knowledgeContext";
-export { formatManagedMcpPromptName } from "./managedMcp";
+export {
+  flattenManagedMcpPromptText,
+  formatManagedMcpAccountLabel,
+  formatManagedMcpPromptName,
+  formatManagedMcpWhoCanConnect,
+} from "./managedMcp";
 export {
   deriveMessageCardFallback,
   formatMessageCardProblem,
@@ -258,6 +287,7 @@ export {
   parseMessageCard,
 } from "./messageCard";
 export { RAFT_CLIENT_VERSION_HEADER } from "./requestOriginHeaders";
+export { WORKER_SCOPE_REFUSED_CODE } from "./workerScopeRefusal";
 export { localProxyLifecycleCliCode, RAFT_CLI_ENTRY_ENV, RAFT_CLI_ENTRY_HEADER, RAFT_CLI_STABLE_ENTRY } from "./cliStableEntry";
 export {
   formatProcMemoryLimitExit,
@@ -273,6 +303,7 @@ export {
 export { canonicalizeOAuthClientCategory, OAUTH_CLIENT_CATEGORIES } from "./oauthClientCategories";
 export { AGENT_TOKEN_SIGNING_ALGS, isAgentTokenSigningAlg } from "./agentTokenSigningAlg";
 export { AGENT_TOKEN_TYPES, isAgentTokenType } from "./agentTokenType";
+export { APP_AGENT_ACCESS_MODES, isAppAgentAccessMode } from "./appAgentAccessMode";
 export { guideAppCapabilities } from "./raftCliGuide";
 export { extractRaftMentionHandles, parseRaftRefTarget, structuredRaftMentionStillAppears } from "./raftRefs";
 export { TASK_CLAIM_REASON_ALREADY_CLAIMED_BY_YOU } from "./taskClaimReason";
@@ -280,6 +311,7 @@ export { errorClassOf } from "./tracing/index";
 export { formatUtcTimestamp } from "./utcTimestamp";
 export { asArtifactId, asArtifactReviewId } from "./workspaceArtifacts";
 export { formatHint, RAFT_HINTS } from "./agentOps/hint";
+export { formatChannelMuteResult } from "./agentOps/channels";
 export { TASK_CREATE_STATUSES, isTaskCreateStatus } from "./taskCreateStatus";
 export { checkTaskStatusReason } from "./taskStatusReason";
 export { checkTaskAssignReason } from "./taskAssignReason";

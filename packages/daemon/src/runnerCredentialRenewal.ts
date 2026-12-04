@@ -16,10 +16,21 @@
 // (`heldRunnerCredentialIdsWithRenewals`, for `ready`) and what a launch end
 // revokes (`runnerCredentialLineageIds`: every id the launch's key became).
 //
+// #proj-o11y:#47: a key the server will not take again (401
+// `agent_credential_revoked` / `agent_credential_unknown`, or 429
+// `agent_credential_refusals_limited` once it was refused too often) is not
+// sent in a loop. A launch's key is re-minted once and the request sent once
+// more; when that cannot help, the key is answered locally with the server's
+// own refusal, and only one request per AGENT_CREDENTIAL_REFUSED_RECHECK_MS
+// (or the server's Retry-After, if longer) goes to the server to check again.
+// A 429 limit is never re-minted. The agent's owner sees it once, as the
+// agent's status (`showRefusedNotice`).
+//
 // Module state, like the credential proxy's registrations: one daemon core per
 // process installs the renewer (`installRunnerCredentialRenewer`).
 
 import { createHash } from "node:crypto";
+import type { RefusalCode } from "@botiverse/raft-shared";
 
 /** 401 code of an expired agent key (server: AGENT_CREDENTIAL_EXPIRED_CODE). */
 export const AGENT_CREDENTIAL_EXPIRED_CODE = "agent_credential_expired";
@@ -50,6 +61,19 @@ const RENEW_REQUEST_TIMEOUT_MS = 30_000;
  * the timer's remaining awake time.
  */
 export const RUNNER_CREDENTIAL_RENEW_SWEEP_MS = 60_000;
+
+/** 401 codes of a key the server will not take again (server: middleware/auth.ts refusedAgentCredential). */
+export const AGENT_CREDENTIAL_REVOKED_CODE = "agent_credential_revoked";
+export const AGENT_CREDENTIAL_UNKNOWN_CODE = "agent_credential_unknown";
+/** 429 code of a key refused so often the server stops checking it for a while (Retry-After). */
+export const AGENT_CREDENTIAL_REFUSALS_LIMITED_CODE = "agent_credential_refusals_limited";
+/**
+ * How long a refused key is answered locally before one request goes to the
+ * server to check it again (the server's own refusal window is 10 minutes).
+ */
+export const AGENT_CREDENTIAL_REFUSED_RECHECK_MS = 10 * 60_000;
+/** The most refused keys remembered (oldest forgotten first): bounds memory, not behavior. */
+const REFUSED_KEYS_MAX = 1000;
 
 export type RunnerCredential = {
   apiKey: string;
@@ -108,7 +132,26 @@ type LineageNode = {
   dueAtMs: number | null;
   /** sha256 of this key once it left the lookup (`droppedKeyNodes`). */
   droppedKeyHash: string | null;
+  /** Root only: the one re-mint after the server refused this launch's key (#proj-o11y:#47) was done or refused. */
+  refusalRemintTried: boolean;
+  /** Root only: that re-mint while it is out (concurrent refusals wait for it). */
+  refusalRemint: Promise<string | null> | null;
 };
+
+/** A key the server refused for good, answered locally until `recheckAtMs` (#proj-o11y:#47). */
+type RefusedKey = {
+  status: number;
+  code: string;
+  bodyText: string;
+  agentId: string | null;
+  launchId: string | null;
+  recheckAtMs: number;
+  /** The owner notice was shown for this key: once, not with every request. */
+  noticeShown: boolean;
+};
+
+/** By sha256 of the key (never the raw key). */
+const refusedKeys = new Map<string, RefusedKey>();
 
 const nodesByKey = new Map<string, LineageNode>();
 const nodesById = new Map<string, LineageNode>();
@@ -130,9 +173,22 @@ export type RunnerCredentialRenewerDeps = {
   freshMint: (agentId: string, runtime: string) => Promise<RunnerCredential>;
   /** Revoke one credential (runnerCredentialRevoke.ts): one issued for a launch that ended meanwhile. */
   revoke: (agentId: string, credentialId: string) => void;
-  /** Whether a live launch or start still holds the launch credential `rootId`. */
+  /** Whether a live launch or start still holds the launch credential `rootId` (a dormant launch's too, #154). */
   isHeld: (rootId: string) => boolean;
+  /**
+   * #154: `rootId` is a dormant launch's (agentDormantLaunch.ts): renewed as
+   * any held key, but never minted afresh or re-minted. A renewal the Server
+   * refuses for good retires it instead (`retireDormant`).
+   */
+  isDormant?: (rootId: string) => boolean;
+  retireDormant?: (rootId: string) => void;
   recordEvent: (name: string, attrs: Record<string, unknown>, status: "ok" | "error") => void;
+  /**
+   * #proj-o11y:#47: show the agent's owner that its key is now answered
+   * locally (AgentLifecycleHost.showAgentCredentialRefusedNotice); whether it
+   * was shown. Asked again with each later refused request until it is.
+   */
+  showRefusedNotice?: (agentId: string, launchId: string | null, text: string) => boolean;
   now?: () => number;
   random?: () => number;
 };
@@ -175,6 +231,7 @@ function resetLineage(): void {
   nodesById.clear();
   droppedKeyNodes.clear();
   launchIdByRootKey.clear();
+  refusedKeys.clear();
 }
 
 function retire(node: LineageNode): void {
@@ -230,6 +287,8 @@ function newNode(credential: RunnerCredential, agentId: string, runtime: string,
     forgotten: false,
     dueAtMs: null,
     droppedKeyHash: null,
+    refusalRemintTried: false,
+    refusalRemint: null,
   };
 }
 
@@ -330,25 +389,258 @@ export function expiringRunnerCredentialCount(): number {
 /**
  * Sends a request with a runner key: the current one for `apiKey`. A 401
  * `agent_credential_expired` renews it (or mints afresh when renewal is
- * refused) and sends the request once more with the new key; any other 401
- * is returned as is. `send` must be callable twice (a replayable body).
+ * refused) and sends the request once more with the new key. A key the
+ * server will not take again (agentCredentialRefusalCode: revoked or unknown)
+ * is re-minted once per launch and the request sent once more (the server
+ * refuses in its auth middleware, before any route reads the body, so a
+ * write is sent again safely); otherwise it is remembered and
+ * answered locally (refusedRunnerCredentialResponse) instead of being sent
+ * again. Any other 401 is returned as is. `send` must be callable twice (a
+ * replayable body).
  */
 export async function fetchWithRunnerCredential(
   apiKey: string,
   send: (key: string) => Promise<Response>,
 ): Promise<Response> {
   const used = currentRunnerCredentialKey(apiKey);
+  const local = refusedRunnerCredentialResponse(used);
+  if (local) return local;
   const response = await send(used);
-  if (response.status !== 401 || !(await isExpiredRefusal(response))) return response;
-  const next = await renewExpiredRunnerCredential(used);
-  if (!next || next === used) return response;
+  const code = await agentCredentialRefusalCode(response);
+  if (code === AGENT_CREDENTIAL_EXPIRED_CODE) {
+    const next = await renewExpiredRunnerCredential(used);
+    if (!next || next === used) return response;
+    await response.body?.cancel().catch(() => undefined);
+    return noteRefusal(next, await send(next));
+  }
+  noteRunnerCredentialAccepted(used, response);
+  if (code === null) return response;
+  // A limit is no verdict on the key: it is never re-minted (that would get
+  // round the server's limit), only answered locally until its Retry-After.
+  const next = code === AGENT_CREDENTIAL_REFUSALS_LIMITED_CODE ? null : await remintRefusedRunnerCredential(used, code);
+  if (!next || next === used) {
+    await rememberRefusedKey(used, response, code);
+    return response;
+  }
   await response.body?.cancel().catch(() => undefined);
-  return send(next);
+  return noteRefusal(next, await send(next));
 }
 
-async function isExpiredRefusal(response: Response): Promise<boolean> {
-  const body = await response.clone().json().catch(() => null) as { code?: unknown } | null;
-  return body?.code === AGENT_CREDENTIAL_EXPIRED_CODE;
+/** The response to a request sent with `key`, remembered when it refuses the key for good. */
+async function noteRefusal(key: string, response: Response): Promise<Response> {
+  const code = await agentCredentialRefusalCode(response);
+  if (code !== null && code !== AGENT_CREDENTIAL_EXPIRED_CODE) await rememberRefusedKey(key, response, code);
+  else noteRunnerCredentialAccepted(key, response);
+  return response;
+}
+
+/**
+ * The code of a response that refuses the agent key itself: expired (renewed),
+ * or revoked, unknown or refused too often (never retried as is); null for any
+ * other response.
+ */
+export async function agentCredentialRefusalCode(response: Response): Promise<string | null> {
+  if (response.status !== 401 && response.status !== 429) return null;
+  const body = await response.clone().json().catch(() => null) as { code?: unknown; errorCode?: unknown } | null;
+  const code = typeof body?.code === "string" ? body.code : typeof body?.errorCode === "string" ? body.errorCode : null;
+  if (response.status === 401 && (
+    code === AGENT_CREDENTIAL_EXPIRED_CODE || code === AGENT_CREDENTIAL_REVOKED_CODE || code === AGENT_CREDENTIAL_UNKNOWN_CODE
+  )) return code;
+  if (response.status === 429 && code === AGENT_CREDENTIAL_REFUSALS_LIMITED_CODE) return code;
+  return null;
+}
+
+/**
+ * A local answer for a key the server refused for good, while it is not yet
+ * time to check it again: the server's own status and body, so every caller
+ * (the agent's CLI first) reads the same refusal. Null when the key is not
+ * refused, or when this request is the one that checks it again (the next
+ * check is then scheduled, so concurrent requests stay local).
+ */
+export function refusedRunnerCredentialResponse(key: string): Response | null {
+  if (refusedKeys.size === 0) return null;
+  const hash = keyHash(key);
+  const refused = refusedKeys.get(hash);
+  if (!refused) return null;
+  if (!refused.noticeShown) showRefusedNotice(refused);
+  if (now() >= refused.recheckAtMs) {
+    refused.recheckAtMs = now() + AGENT_CREDENTIAL_REFUSED_RECHECK_MS;
+    renewer?.recordEvent("daemon.runner_credential.refused", {
+      ...(refused.agentId ? { agentId: refused.agentId } : {}),
+      outcome: "recheck",
+      refusal_code: refused.code,
+    }, "ok");
+    return null;
+  }
+  return new Response(refused.bodyText, {
+    status: refused.status,
+    headers: {
+      "content-type": "application/json",
+      ...(refused.status === 429 ? { "retry-after": String(Math.max(1, Math.ceil((refused.recheckAtMs - now()) / 1000))) } : {}),
+    },
+  });
+}
+
+/** Whether `key` is answered locally as refused right now (a sender that would only retry may wait instead). */
+export function isRunnerCredentialRefused(key: string): boolean {
+  const refused = refusedKeys.size > 0 ? refusedKeys.get(keyHash(key)) : undefined;
+  return refused !== undefined && now() < refused.recheckAtMs;
+}
+
+async function rememberRefusedKey(key: string, response: Response, code: string): Promise<void> {
+  const bodyText = await response.clone().text().catch(() => "");
+  const hash = keyHash(key);
+  const retryAfter = retryAfterMs(response) ?? 0;
+  const known = refusedKeys.get(hash);
+  const agentId = lookupNode(key)?.agentId ?? null;
+  const entry: RefusedKey = {
+    status: response.status,
+    code,
+    bodyText: bodyText || JSON.stringify({ error: "Invalid agent credential", code, errorCode: code }),
+    agentId,
+    launchId: agentId ? launchIdOfKey(key) ?? null : null,
+    recheckAtMs: now() + Math.max(AGENT_CREDENTIAL_REFUSED_RECHECK_MS, retryAfter),
+    noticeShown: known?.noticeShown ?? false,
+  };
+  refusedKeys.delete(hash);
+  refusedKeys.set(hash, entry);
+  while (refusedKeys.size > REFUSED_KEYS_MAX) {
+    const oldest = refusedKeys.keys().next().value;
+    if (oldest === undefined) break;
+    refusedKeys.delete(oldest);
+  }
+  // Said once per key (and again only after a check found it still refused):
+  // the Computer's log and trace name the agent whose key the server refused.
+  renewer?.recordEvent("daemon.runner_credential.refused", {
+    ...(agentId ? { agentId } : {}),
+    ...(agentId ? { launchId: launchIdOfKey(key) } : {}),
+    outcome: known ? "still_refused" : "refused",
+    refusal_code: code,
+    http_status: response.status,
+    recheck_in_ms: Math.max(AGENT_CREDENTIAL_REFUSED_RECHECK_MS, retryAfter),
+  }, "error");
+  if (!entry.noticeShown) showRefusedNotice(entry);
+}
+
+/** The agent's status line while its Raft key is answered locally (English, like the daemon's other status texts). */
+export function agentCredentialRefusedNoticeText(code: string): string {
+  const why = code === AGENT_CREDENTIAL_REVOKED_CODE
+    ? "was revoked"
+    : code === AGENT_CREDENTIAL_UNKNOWN_CODE
+      ? "is not known to the server"
+      : "was refused too many times";
+  return `Can't reach Raft: this agent's Raft credential ${why}, and this Computer could not get it a new one. Restart the agent.`;
+}
+
+function showRefusedNotice(entry: RefusedKey): void {
+  const deps = renewer;
+  if (!deps?.showRefusedNotice || !entry.agentId) return;
+  let shown = false;
+  try {
+    shown = deps.showRefusedNotice(entry.agentId, entry.launchId, agentCredentialRefusedNoticeText(entry.code));
+  } catch {
+    shown = false;
+  }
+  if (!shown) return;
+  entry.noticeShown = true;
+  deps.recordEvent("daemon.runner_credential.refused", {
+    agentId: entry.agentId,
+    ...(entry.launchId ? { launchId: entry.launchId } : {}),
+    outcome: "notice_shown",
+    refusal_code: entry.code,
+  }, "ok");
+}
+
+/** A check (or any request) the server took with `key`: it is no longer refused. */
+function noteRunnerCredentialAccepted(key: string, response: Response): void {
+  if (refusedKeys.size === 0 || response.status === 401 || response.status === 429) return;
+  refusedKeys.delete(keyHash(key));
+}
+
+function launchIdOfKey(key: string): string | undefined {
+  const node = lookupNode(key);
+  return node ? launchIdByRootKey.get(rootOf(node).apiKey) : undefined;
+}
+
+/**
+ * `usedKey` was refused for good (`code`): the key to send once more, or null.
+ * Already replaced: its successor. A launch's key is re-minted once (the server
+ * revoked it while this Machine still runs the agent, e.g. a ready reconcile);
+ * the server refuses the mint when the agent was deleted, now runs elsewhere,
+ * or this Computer's own key was revoked, and then nothing is minted again for
+ * this launch. A mint that failed on the way (network, 5xx, 429) may be tried
+ * again with a later refusal. Concurrent refusals share one re-mint, and a
+ * renewal in flight is waited for first. Never for a key no launch tracks.
+ */
+async function remintRefusedRunnerCredential(usedKey: string, code: string): Promise<string | null> {
+  const deps = renewer;
+  if (!deps) return null;
+  const node = lookupNode(usedKey);
+  if (!node) return null;
+  if (node.inflight) await node.inflight.catch(() => null);
+  if (node.next) return tail(node).apiKey;
+  const root = rootOf(node);
+  if (root.refusalRemint) return root.refusalRemint;
+  if (root.refusalRemintTried) return null;
+  const run = runRefusalRemint(deps, node, root, code).finally(() => {
+    root.refusalRemint = null;
+  });
+  root.refusalRemint = run;
+  return run;
+}
+
+async function runRefusalRemint(deps: RunnerCredentialRenewerDeps, node: LineageNode, root: LineageNode, code: string): Promise<string | null> {
+  const live = (): boolean => renewer === deps && !node.forgotten && deps.isHeld(node.rootId);
+  if (!live()) return null;
+  // #154: a dormant key the Server refused is retired by the proxy (`reset`), never replaced.
+  if (deps.isDormant?.(node.rootId)) return null;
+  const emit = (attrs: Record<string, unknown>, status: "ok" | "error"): void => {
+    deps.recordEvent("daemon.runner_credential.refused", {
+      agentId: node.agentId,
+      launchId: launchIdByRootKey.get(root.apiKey),
+      refusal_code: code,
+      old_credential_id: node.credentialId,
+      ...attrs,
+    }, status);
+  };
+  let minted: RunnerCredential;
+  try {
+    minted = await deps.freshMint(node.agentId, node.runtime);
+    if (!minted.credentialId) throw new Error("mint returned no credential id");
+  } catch (err) {
+    // The server's refusal (a 4xx: agent deleted or elsewhere, Computer key
+    // revoked) ends re-minting for this launch; a failure on the way does not.
+    const failure = err as { status?: unknown; retryable?: unknown } | null;
+    // refusal-ok: the mint's own retryable flag (408/425/429) decides; any
+    // other 4xx is a refusal no retry within this launch can change.
+    const refused = typeof failure?.status === "number" && failure.status >= 400 && failure.status < 500 && failure.retryable !== true;
+    if (refused) root.refusalRemintTried = true;
+    emit({
+      outcome: "remint_failed",
+      reason: errorClass(err),
+      ...(typeof failure?.status === "number" ? { http_status: failure.status } : {}),
+      remint_again: !refused,
+    }, "error");
+    return null;
+  }
+  root.refusalRemintTried = true;
+  if (!live() || node.next) {
+    deps.revoke(node.agentId, minted.credentialId!);
+    // A renewal swapped a key in meanwhile: send with that one instead.
+    const replaced = live() && node.next !== null;
+    emit({ outcome: "remint_failed", reason: replaced ? "replaced_meanwhile" : "launch_ended", revoked_credential_id: minted.credentialId }, "error");
+    return replaced ? tail(node).apiKey : null;
+  }
+  // The refused key no longer authenticates: no overlap to keep it for.
+  const next = swap(node, minted, now());
+  // A key that never expires (the server did not see this daemon's
+  // capability): renew it soon, as a fallback mint does.
+  if (minted.expiresAt === null) {
+    next.failures = node.failures + 1;
+    scheduleAttempt(next, backoffMs(next));
+  }
+  emit({ outcome: "reminted", new_credential_id: minted.credentialId, new_expires: minted.expiresAt !== null }, "ok");
+  return minted.apiKey;
 }
 
 /**
@@ -465,6 +757,14 @@ async function runAttempt(node: LineageNode, trigger: RunnerCredentialRenewTrigg
     return null;
   };
 
+  // A refusal re-mint (#proj-o11y:#47) swapped a key in while this attempt
+  // was out: the key it got is revoked, and the lineage's current one used.
+  const supersededMeanwhile = (issued: RunnerCredential): string => {
+    if (issued.credentialId) deps.revoke(node.agentId, issued.credentialId);
+    emit({ outcome: "failed", reason: "replaced_meanwhile", ...(issued.credentialId ? { revoked_credential_id: issued.credentialId } : {}) });
+    return tail(node).apiKey;
+  };
+
   // A credential no launch holds any more renews nothing.
   if (!live()) {
     forgetFrom(rootOf(node));
@@ -487,6 +787,21 @@ async function runAttempt(node: LineageNode, trigger: RunnerCredentialRenewTrigg
 
   const mintInstead = async (httpStatus: number | undefined, refusalCode: string | undefined): Promise<string | null> => {
     // Every caller checked live() since its last await.
+    // #154: a dormant key is never minted afresh: it is renewed, or it waits
+    // and tries again (it may run past its expiry: the Server still renews it).
+    if (deps.isDormant?.(node.rootId)) {
+      node.failures += 1;
+      const retryIn = backoffMs(node);
+      scheduleAttempt(node, retryIn);
+      emit({
+        outcome: "failed",
+        ...(httpStatus === undefined ? {} : { http_status: httpStatus }),
+        ...(refusalCode ? { refusal_code: refusalCode } : {}),
+        reason: "dormant_no_mint",
+        retry_in_ms: retryIn,
+      });
+      return null;
+    }
     let minted: RunnerCredential;
     try {
       minted = await deps.freshMint(node.agentId, node.runtime);
@@ -509,6 +824,7 @@ async function runAttempt(node: LineageNode, trigger: RunnerCredentialRenewTrigg
       return null;
     }
     if (!live()) return launchEnded(minted);
+    if (node.next) return supersededMeanwhile(minted);
     const next = swap(node, minted, now() + RUNNER_CREDENTIAL_RENEW_OVERLAP_MS);
     // A key that never expires: the server did not see this daemon's
     // capability when it minted. Renew it soon (a renewal issues an expiring
@@ -556,6 +872,7 @@ async function runAttempt(node: LineageNode, trigger: RunnerCredentialRenewTrigg
   // Ended while the request was out: a key it issued is revoked at once.
   if (!live()) return launchEnded(renewed);
   if (response.status === 201) {
+    if (renewed?.credentialId && node.next) return supersededMeanwhile(renewed);
     if (!renewed?.credentialId || renewed.apiKey === node.apiKey) return mintInstead(201, "invalid_renew_payload");
     const replacedUntil = typeof body?.replacedExpiresAt === "string" ? Date.parse(body.replacedExpiresAt) : NaN;
     swap(node, renewed, Number.isFinite(replacedUntil) ? replacedUntil : now() + RUNNER_CREDENTIAL_RENEW_OVERLAP_MS);
@@ -568,7 +885,7 @@ async function runAttempt(node: LineageNode, trigger: RunnerCredentialRenewTrigg
   // The server has not seen this connection's `ready` capability yet (a
   // reconnect, a wake from sleep): wait, also past expiry. A mint now would
   // get a key that never expires.
-  if (code === "runner_credential_renew_not_declared") {
+  if (code === ("runner_credential_renew_not_declared" satisfies RefusalCode)) {
     node.notDeclared += 1;
     const short = RUNNER_CREDENTIAL_NOT_DECLARED_RETRY_MS[node.notDeclared - 1];
     if (short === undefined) node.failures += 1;
@@ -580,6 +897,13 @@ async function runAttempt(node: LineageNode, trigger: RunnerCredentialRenewTrigg
   // 5xx: transient. Wait while there is time.
   if (response.status >= 500) {
     return waitOrMint({ outcome: "failed", http_status: response.status, ...(code ? { refusal_code: code } : {}) }, null);
+  }
+  // #154: a dormant key refused for good (revoked, the agent deleted or
+  // gone from this Computer, ...): retired here, never replaced.
+  if (deps.isDormant?.(node.rootId)) {
+    emit({ outcome: "failed", http_status: response.status, ...(code ? { refusal_code: code } : {}), reason: "dormant_refused" });
+    deps.retireDormant?.(node.rootId);
+    return null;
   }
   // Every other refusal (404 agent/credential missing, 403 not a runner /
   // another Computer's, 409 revoked / window passed / already renewed, and

@@ -5,6 +5,7 @@ import type { AgentOrchestrator } from "../services/agentOrchestrator";
 import { denyServerGuests } from "../middleware/denyServerGuests";
 import { disconnectWeChat } from "../services/wechatBridgeCleanup";
 import { UUID_RE } from "../lib/messageId";
+import { refuse } from "../lib/refusal";
 import {
   clearWeChatAttemptCookie,
   getWeChatBindingView,
@@ -108,7 +109,7 @@ assistantWeChatRouter.post("/attempts/:attemptId/poll", async (req, res) => {
     const body = (req.body ?? {}) as { verifyCode?: unknown };
     if (body.verifyCode !== undefined && body.verifyCode !== null && typeof body.verifyCode !== "string") {
       noStore(res);
-      res.status(400).json({ error: "verifyCode must be text.", code: "invalid_verify_code" });
+      refuse(res, 400, { code: "invalid_verify_code", error: "verifyCode must be text." });
       return;
     }
     const poll = await pollWeChatAttempt({
@@ -137,17 +138,17 @@ assistantWeChatRouter.delete("/binding", async (req, res) => {
   try {
     const raw = req.query.bindingId;
     if (raw !== undefined && (typeof raw !== "string" || !UUID_RE.test(raw))) {
-      res.status(400).json({ error: "bindingId must be a binding's id.", code: "invalid_binding_id" });
+      refuse(res, 400, { code: "invalid_binding_id", error: "bindingId must be a binding's id." });
       return;
     }
     const outcome = await disconnectWeChat({ serverId: req.serverId!, userId: req.userId!, bindingId: raw });
     noStore(res);
     if (outcome === "not_connected") {
-      res.status(404).json({ error: "WeChat is not connected.", code: "wechat_not_connected" });
+      refuse(res, 404, { code: "wechat_not_connected", error: "WeChat is not connected." });
       return;
     }
     if (outcome === "changed") {
-      res.status(409).json({ error: "WeChat was connected again since; that connection has ended.", code: "wechat_binding_changed" });
+      refuse(res, 409, { code: "wechat_binding_changed", error: "WeChat was connected again since; that connection has ended." });
       return;
     }
     res.json({ binding: null });

@@ -4,7 +4,6 @@ import { useIntl } from "react-intl";
 import { TriangleAlert } from "lucide-react";
 import {
   Banner,
-  BannerDescription,
   Button,
   Dialog,
   DialogBody,
@@ -13,6 +12,7 @@ import {
   DialogTitle,
   Field,
   Input,
+  BannerTitle,
 } from "@botiverse/raft-ui";
 import { AGENT_API_ARTIFACT_MAX_TITLE_CHARS } from "@botiverse/raft-shared";
 
@@ -129,7 +129,7 @@ export function ArtifactRenameDialog({ title, rename, finalFocus }: {
           {refusal ? (
             <Banner status="warning" data-testid="artifact-rename-refusal">
               <TriangleAlert />
-              <BannerDescription>{refusal}</BannerDescription>
+              <BannerTitle>{refusal}</BannerTitle>
             </Banner>
           ) : null}
         </DialogBody>

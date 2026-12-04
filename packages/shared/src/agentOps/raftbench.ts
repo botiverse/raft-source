@@ -392,7 +392,6 @@ const STOP_CODES = new Set([
   "raftbench_read_permission_revoked",
   "raftbench_access_revoked",
   "raftbench_server_not_allowed",
-  "raftbench_hosted_required", // servers before the dedicated RaftBench service agent
   "raftbench_service_credential_required",
   "raftbench_run_not_owned",
   "raftbench_run_finished",

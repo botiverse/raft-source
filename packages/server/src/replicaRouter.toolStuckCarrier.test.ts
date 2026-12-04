@@ -18,3 +18,10 @@ test("task #25: the mirrored toolStuck carrier is read back normalized, beside a
 test("task #25: a malformed mirrored toolStuck carrier is dropped", () => {
   assert.equal(decodeActivityTypedCarriers(JSON.stringify({ toolStuck: { ...toolStuck, queuedMessages: -1 } })), undefined);
 });
+
+test("mirrored live serviceTier carrier round-trips valid tier ids and drops invalid values", () => {
+  assert.deepEqual(decodeActivityTypedCarriers(JSON.stringify({ serviceTier: "default" })), { serviceTier: "default" });
+  assert.deepEqual(decodeActivityTypedCarriers(JSON.stringify({ serviceTier: "priority", toolStuck })), { toolStuck, serviceTier: "priority" });
+  assert.equal(decodeActivityTypedCarriers(JSON.stringify({ serviceTier: "INVALID TIER!" })), undefined);
+  assert.equal(decodeActivityTypedCarriers(JSON.stringify({ serviceTier: "" })), undefined);
+});

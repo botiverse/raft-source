@@ -16,7 +16,23 @@ describe("loadSuiteSpec, parseSuiteSpec, and planSuiteSteps", () => {
       "resize",
       "soak",
       "diagnose-reopen",
+      "pages-cold",
+      "tasks-paginate",
     ]);
+
+    const raftPages = loadSuiteSpec("daily-raft-pages");
+    expect(raftPages.suite).toBe("daily-raft-pages");
+    expect(raftPages.steps.map((s) => s.id)).toEqual(["pages-cold", "pages-repeat", "tasks-paginate"]);
+    const plannedRaftPages = planSuiteSteps(raftPages, {
+      outDir: "/tmp/perf-pages",
+      runId: "run-uuid-pages",
+      fixture: "bench-v1",
+      browser: "browser-run",
+    });
+    for (const step of plannedRaftPages) {
+      expect(step.args).toContain("--browser");
+      expect(step.args).toContain("browser-run");
+    }
 
     const stamp = loadSuiteSpec("daily-stamp");
     expect(stamp.suite).toBe("daily-stamp");

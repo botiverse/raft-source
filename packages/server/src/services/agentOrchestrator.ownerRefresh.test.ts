@@ -8,7 +8,7 @@ import { getDb } from "../db/index";
 import { users } from "../db/schema";
 import { machineDuplicateConnectionActionsTotal, machineDuplicateConnectionsTotal, machineOwnerRefreshTotal } from "../metrics";
 import type { MachineReplicaRefreshResult } from "../replicaRouter";
-import { AgentOrchestrator, daemonLacksDuplicateReconnectDelay, reportedHostnameHash } from "./agentOrchestrator";
+import { AgentOrchestrator, reportedHostnameHash } from "./agentOrchestrator";
 import { registerMachine } from "./machineService";
 import type { ReplicaStateStore } from "./replicaStateStore";
 import { createServer } from "./serverService";
@@ -489,39 +489,6 @@ test("task #374: the lease holder publishes its daemon identity after a successf
   await orchestrator.shutdown();
 });
 
-test("task #374: an old daemon that sends no instance id in `ready` still publishes its version and hostname hash as lease holder", async ({ db: _db }) => {
-  const { serverId, machineId } = await seedMachine("publish-old");
-  const { state, clock } = controlledClock();
-  const published: Array<[string, unknown]> = [];
-  const store = {
-    ...makeStore(async () => "refreshed"),
-    setMachineReplicaInstance: async (machine: string, instance: unknown) => { published.push([machine, instance]); },
-  } as ReplicaStateStore;
-  const orchestrator = new AgentOrchestrator(store, clock as never, new BasicTracer({ sink: new MemoryTraceSink() }));
-  const ws = fakeWs();
-  await orchestrator.registerMachine(machineId, serverId, ws as never);
-  // computer-v1.0.4..1.0.2x: `ready` carries the hostname but no daemonInstanceId.
-  await orchestrator.handleMachineMessage(machineId, {
-    type: "ready",
-    runtimes: [],
-    runningAgents: [],
-    hostname: "Old-Box",
-    daemonVersion: "1.0.17",
-  } as never, ws as never);
-  await settle();
-  state.now = 1_000_000 + 30_000;
-  await orchestrator.handleMachineMessage(machineId, { type: "pong" } as never, ws as never);
-  await settle();
-  assert.ok(published.length >= 1, "an old holder publishes too");
-  assert.deepEqual(published[0], [machineId, {
-    generation: "generation-1",
-    daemonInstanceId: null,
-    daemonVersion: "1.0.17",
-    reportedHostnameHash: reportedHostnameHash("old-box"),
-  }]);
-  await orchestrator.shutdown();
-});
-
 test("task #374: a duplicate report names both daemons and whether they are the same instance", async ({ db: _db }) => {
   async function report(
     label: string,
@@ -619,70 +586,14 @@ test("task #374: `ready` records the daemon identity and a hash of its reported 
     runningAgents: [],
     hostname: "Tenant-Laptop",
     daemonInstanceId: "inst-ready",
-    daemonVersion: "1.0.45",
+    daemonVersion: "1.0.53",
+    computerVersion: "1.0.53",
   } as never, ws as never);
   await settle();
   const conn = (orchestrator as unknown as { machineConnections: Map<string, { daemonInstanceId: string | null; reportedHostnameHash?: string | null }> }).machineConnections.get(machineId)!;
   assert.equal(conn.daemonInstanceId, "inst-ready");
   assert.equal(conn.reportedHostnameHash, reportedHostnameHash("tenant-laptop"));
   assert.match(conn.reportedHostnameHash ?? "", /^[0-9a-f]{12}$/);
-  await orchestrator.shutdown();
-});
-
-test("task #374: the handshake check refuses a held duplicate (counted, hold extended) only while enforcement is on", async ({ db: _db }) => {
-  const { machineId } = await seedMachine("handshake");
-  const { state, clock } = controlledClock();
-  const touched: number[] = [];
-  // The winner last renewed 10 s ago; the lease does not move unless it renews.
-  const winnerRenewedAt = state.now - 10_000;
-  const store = holdStore({
-    lease: () => ({ replicaId: "replica-other", generation: "gen-winner", updatedAtMs: winnerRenewedAt }),
-    hold: { replicaId: "replica-other", generation: "gen-winner", closedDaemonVersion: "1.0.19" },
-    registered: [],
-    touched,
-  });
-  const orchestrator = new AgentOrchestrator(store, clock as never, new BasicTracer({ sink: new MemoryTraceSink() }));
-  const enforcement = orchestrator as unknown as { duplicateConnectionEnforcement: boolean };
-
-  enforcement.duplicateConnectionEnforcement = false;
-  assert.equal(await orchestrator.refuseHeldDuplicateAtHandshake(machineId), false, "observe-only never refuses");
-  assert.equal(touched.length, 0);
-
-  enforcement.duplicateConnectionEnforcement = true;
-  const before = await actionCount("refused_held_handshake");
-  assert.equal(await orchestrator.refuseHeldDuplicateAtHandshake(machineId), true);
-  assert.equal((await actionCount("refused_held_handshake")) - before, 1);
-  assert.equal(touched.length, 1, "a refusal extends the hold while the loser keeps trying");
-
-  // The winner stopped renewing: its hold no longer protects it.
-  state.now += 10 * 60_000;
-  assert.equal(await orchestrator.refuseHeldDuplicateAtHandshake(machineId), false);
-  await orchestrator.shutdown();
-});
-
-test("task #374: only daemons without the 5-minute duplicate delay (before 1.0.47, or unknown) are refused at the handshake", () => {
-  assert.equal(daemonLacksDuplicateReconnectDelay("1.0.19"), true);
-  assert.equal(daemonLacksDuplicateReconnectDelay("1.0.46"), true);
-  assert.equal(daemonLacksDuplicateReconnectDelay(null), true, "a version that never reported is treated as old");
-  assert.equal(daemonLacksDuplicateReconnectDelay("not-a-version"), true);
-  assert.equal(daemonLacksDuplicateReconnectDelay("1.0.47"), false);
-  assert.equal(daemonLacksDuplicateReconnectDelay("1.0.51"), false);
-});
-
-test("task #374: a held loser on 1.0.47+ stays on the after-open 4003 path, which keeps its 5-minute delay", async ({ db: _db }) => {
-  const { machineId } = await seedMachine("handshake-new");
-  const { state, clock } = controlledClock();
-  const touched: number[] = [];
-  const store = holdStore({
-    lease: () => ({ replicaId: "replica-other", generation: "gen-winner", updatedAtMs: state.now - 10_000 }),
-    hold: { replicaId: "replica-other", generation: "gen-winner", closedDaemonVersion: "1.0.51" },
-    registered: [],
-    touched,
-  });
-  const orchestrator = new AgentOrchestrator(store, clock as never, new BasicTracer({ sink: new MemoryTraceSink() }));
-  (orchestrator as unknown as { duplicateConnectionEnforcement: boolean }).duplicateConnectionEnforcement = true;
-  assert.equal(await orchestrator.refuseHeldDuplicateAtHandshake(machineId), false);
-  assert.equal(touched.length, 0, "not refused here, so the hold is not extended here");
   await orchestrator.shutdown();
 });
 

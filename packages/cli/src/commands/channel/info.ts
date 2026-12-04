@@ -8,11 +8,12 @@ import type { CommandRuntimeOptions } from "../../core/context";
 import { CliError } from "../../core/errors";
 import { writeText } from "../../core/renderer";
 import { formatChannelInfo } from "../server/_format";
-import { parseRegularChannelTarget } from "./leave";
+import { parseRegularChannelTarget, refuseLoungeChannelTarget } from "./leave";
 import { positionalOrFlagTarget } from "./_targetArg";
 
 function normalizeChannelInfoTarget(target: string | undefined): { input: string; name: string } {
   const input = target?.trim() ?? "";
+  refuseLoungeChannelTarget(input);
   const normalized = input.startsWith("#") ? input : `#${input}`;
   const name = parseRegularChannelTarget(normalized);
   if (!name) {

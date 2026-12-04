@@ -28,11 +28,12 @@ export function hasActiveAppsFilters(filters: AppsFilters, scope: ConnectedAppsT
 }
 
 /** Yours' origin filter, in the order its menu lists them. */
-export const APPS_ORIGIN_FILTERS: readonly AppsOriginFilter[] = ["all", "internal", "shared", "marketplace"];
+export const APPS_ORIGIN_FILTERS: readonly AppsOriginFilter[] = ["all", "internal", "shared", "marketplace", "url"];
 
 export const APPS_ORIGIN_LABEL_ID: Record<AppsOriginFilter, MessageId> = {
   all: "apps.filter.originAll",
   internal: "apps.filter.originInternal",
   shared: "apps.filter.originShared",
   marketplace: "apps.filter.originMarketplace",
+  url: "apps.filter.originUrl",
 };

@@ -9,7 +9,7 @@ import { runChannelConversionJob, startChannelToJointConversion } from "../servi
 import { runChannelConversionWorkerPass } from "../services/channelConversionWorker";
 import { createServer } from "../services/serverService";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableExternalChannelsFlag, login, seedUser, sha256 } from "../test/externalInviteFixture";
+import { login, seedUser, sha256 } from "../test/externalInviteFixture";
 import { assertNoDmNotice, channelSystemLines, storedSystemMessages, workerPublish } from "../test/externalChannelSystemMessages";
 
 /**
@@ -43,7 +43,6 @@ async function seedHost(baseUrl: string) {
   const server = await createServer("Hostco", `sm-host-${randomBytes(4).toString("hex")}`, owner.id);
   await getDb().update(servers).set({ plan: "pro" }).where(eq(servers.id, server.id));
   await getDb().insert(serverMembers).values({ serverId: server.id, userId: member.id, role: "member" });
-  await enableExternalChannelsFlag(server.id);
   const room = await createChannel(server.id, `sm-room-${randomBytes(4).toString("hex")}`, undefined, "private", { type: "user", id: owner.id });
   await addHuman(room.id, member.id);
   return { owner, member, server, room };

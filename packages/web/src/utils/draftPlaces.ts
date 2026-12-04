@@ -36,7 +36,7 @@ export type DraftPlace =
 const PENDING_THREAD_PREFIX = "pending-thread:";
 const PENDING_TASK_PREFIX = "pending-thread:task:";
 /** Keys a composer keeps that name no conversation. */
-const NOT_CONVERSATION_PREFIXES = ["forward-note:", "artifact-share-note:", "artifact-link-send-note:", "attachment-comment:"];
+const NOT_CONVERSATION_PREFIXES = ["forward-note:", "artifact-share-note:", "artifact-link-send-note:", "attachment-comment:", "send-prompt:"];
 
 /** A draft key that names a conversation (not a dialog's note or an attachment's comments). */
 export function isConversationDraftKey(key: string): boolean {
@@ -117,6 +117,7 @@ function httpStatus(error: unknown): number | undefined {
 /** The server's definite "not here": the key's conversation is on another server, gone, or not this person's. */
 function isDefiniteAbsence(error: unknown): boolean {
   const status = httpStatus(error);
+  // refusal-ok: status only: the one definite "not here".
   return status === 404 || status === 403;
 }
 

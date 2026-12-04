@@ -143,9 +143,9 @@ test("a bad or too recent --before keeps the server's sentence and says what is 
 });
 
 test("inbox items off, not implemented yet, and an unknown item", async () => {
-  const off = await dismissError({ before: "2026-11-01" }, refusal(404, "INBOX_ITEMS_DISABLED", "Inbox items are off"));
+  const off = await dismissError({ before: "2026-11-01" }, refusal(404, "INBOX_ITEMS_DISABLED", "Inbox items are not switched on for this server yet: list your inbox and read each conversation's unread messages as before."));
   assert.equal(off.code, "INBOX_ITEMS_DISABLED");
-  assert.equal(off.message, "Inbox items are not on for this server, so there is nothing to dismiss.");
+  assert.equal(off.message, "Inbox items are not switched on for this server yet: list your inbox and read each conversation's unread messages as before.");
   assert.equal(off.suggestedNextAction, "raft inbox check");
 
   const notYet = await dismissError({ target: "#general" }, refusal(501, "NOT_IMPLEMENTED", "Not implemented"));

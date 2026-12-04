@@ -1,4 +1,5 @@
 import type { MessageMention } from "../../store/messageStore";
+import type { OwnerWindow } from "../../utils/ownerDocument";
 
 export const SENDER_MENTION_INSERT_EVENT = "slock:sender-mention-insert";
 
@@ -7,8 +8,11 @@ export interface SenderMentionInsertDetail {
   mention: MessageMention;
 }
 
-export function dispatchSenderMentionInsert(detail: SenderMentionInsertDetail): void {
-  window.dispatchEvent(new window.CustomEvent<SenderMentionInsertDetail>(SENDER_MENTION_INSERT_EVENT, { detail }));
+export function dispatchSenderMentionInsert(
+  detail: SenderMentionInsertDetail,
+  targetWindow: OwnerWindow = window,
+): void {
+  targetWindow.dispatchEvent(new targetWindow.CustomEvent<SenderMentionInsertDetail>(SENDER_MENTION_INSERT_EVENT, { detail }));
 }
 
 export function getSenderMentionInsertDetail(event: Event): SenderMentionInsertDetail | null {

@@ -13,6 +13,7 @@ import {
 } from "../services/linkCardReceiptService";
 import { LINK_CARD_UPDATE_MAX_BODY_BYTES } from "../services/linkCardUpdateService";
 import { readCardActionMessage } from "./messages";
+import { refuse } from "../lib/refusal";
 
 // Interactive link card actions and receipts (RFC 076 §6.2-§6.4;
 // services/linkCardActionService.ts, services/linkCardReceiptService.ts):
@@ -84,7 +85,7 @@ export const linkCardRouter: RouterType = Router();
 linkCardRouter.post("/prepare", async (req, res) => {
   res.setHeader("Cache-Control", "private, no-store");
   const request = parseLinkCardPrepareBody(req.body);
-  if (!request) { res.status(400).json({ error: "Invalid link card request", code: "INVALID_REQUEST" }); return; }
+  if (!request) { refuse(res, 400, { code: "INVALID_REQUEST", error: "Invalid link card request" }); return; }
   try {
     send(res, await prepareLinkCardAction({
       viewerId: req.userId!, serverId: req.serverId!, request, locale: linkCardRequestLocale(req.get("accept-language")), readMessage: messageReader(req),
@@ -120,7 +121,7 @@ linkCardRouter.post("/execute", async (req, res) => {
 linkCardRouter.post("/status", async (req, res) => {
   res.setHeader("Cache-Control", "private, no-store");
   const request = parseLinkCardStatusBody(req.body);
-  if (!request) { res.status(400).json({ error: "Invalid link card request", code: "INVALID_REQUEST" }); return; }
+  if (!request) { refuse(res, 400, { code: "INVALID_REQUEST", error: "Invalid link card request" }); return; }
   try {
     send(res, await readLinkCardOperationStatus({
       viewerId: req.userId!, serverId: req.serverId!, operationId: request.operationId, locale: linkCardRequestLocale(req.get("accept-language")),
@@ -136,7 +137,7 @@ linkCardRouter.post("/status", async (req, res) => {
 linkCardRouter.get("/operations", async (req, res) => {
   res.setHeader("Cache-Control", "private, no-store");
   const query = parseLinkCardOperationsQuery(req.query);
-  if (!query) { res.status(400).json({ error: "Invalid link card request", code: "INVALID_REQUEST" }); return; }
+  if (!query) { refuse(res, 400, { code: "INVALID_REQUEST", error: "Invalid link card request" }); return; }
   try {
     send(res, await lookupLinkCardOperations({ viewerId: req.userId!, serverId: req.serverId!, query, readMessage: messageReader(req) }));
   } catch (error) {

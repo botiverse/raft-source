@@ -198,3 +198,23 @@ test("Built-in loadLocalPlugins is part of runtime_config: toggling drifts, fals
   assert.deepEqual(drift(builtin(true), builtin(false)), ["runtime_config"]);
   assert.deepEqual(drift(builtin(true), builtin(true)), []);
 });
+
+test("task #113: Codex codexAccess is part of runtime_config: a change drifts (the agent restarts into the new mode), All Access keeps the old hash", () => {
+  const codex = (codexAccess?: "auto" | "inherit") => config({
+    runtime: "codex",
+    model: "gpt-5.5",
+    runtimeConfig: {
+      version: RUNTIME_CONFIG_VERSION,
+      runtime: "codex",
+      model: { kind: "preset", id: "gpt-5.5" },
+      mode: { kind: "default" },
+      ...(codexAccess ? { codexAccess } : {}),
+    } as AgentConfig["runtimeConfig"],
+  });
+  const legacy = config({ runtime: "codex", model: "gpt-5.5", runtimeConfig: { version: RUNTIME_CONFIG_VERSION, runtime: "codex", model: { kind: "preset", id: "gpt-5.5" }, mode: { kind: "default" } } as AgentConfig["runtimeConfig"] });
+  assert.equal(runtimeSpecOf(codex()).hashes.runtime_config, runtimeSpecOf(legacy).hashes.runtime_config);
+  assert.deepEqual(drift(codex(), codex("auto")), ["runtime_config"]);
+  assert.deepEqual(drift(codex("auto"), codex("inherit")), ["runtime_config"]);
+  assert.deepEqual(drift(codex("inherit"), codex()), ["runtime_config"]);
+  assert.deepEqual(drift(codex("auto"), codex("auto")), []);
+});

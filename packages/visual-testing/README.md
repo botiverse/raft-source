@@ -313,9 +313,7 @@ Use the built-in KMP visual-page path first for these surfaces:
 | `components.home.saved.results` | `captureHomeSavedResults` | `compose_home_saved_visual` |
 | `components.home.activity.results` | `captureHomeActivityResults` | `compose_home_activity_visual` |
 | `components.home.create-channel.dialog` | `captureHomeCreateChannelDialog` | `compose_home_create_channel_dialog_visual` |
-| `components.members.create-agent.dialog` | `captureMembersCreateAgentCodexDialog` | `compose_create_agent_dialog_visual` |
-| `components.members.create-agent.claude-dialog` | `captureMembersCreateAgentClaudeDialog` | `compose_create_agent_dialog_visual` |
-| `components.members.create-agent.claude-custom-provider-dialog` | `captureMembersCreateAgentClaudeCustomProviderDialog` | `compose_create_agent_dialog_visual` |
+| `components.members.create-agent.dialog` | `captureMembersCreateAgentDialog` | `compose_create_agent_dialog_visual` |
 | `components.members.agent-detail.profile` | `captureMembersAgentDetailProfile` | `compose_members_agent_detail_visual` |
 | `components.channel.settings.panel` | `captureChannelSettingsPanel` | `compose_channel_settings_panel_visual` |
 | `components.channel.members.add-panel` | `captureChannelAddMemberPanel` | `compose_channel_add_member_panel_visual` |

@@ -1,8 +1,11 @@
 import type { ComponentProps, CSSProperties, PropsWithChildren } from "react";
 import { TraceIdNote } from "./errors/TraceIdNote";
-import { CircleCheck, Info, TriangleAlert, X } from "lucide-react";
+import { CircleCheck, Download, Info, TriangleAlert, X } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import {
+  Progress,
+  ProgressIndicator,
+  ProgressTrack,
   ToastAction,
   ToastActions,
   ToastBody,
@@ -15,10 +18,12 @@ import {
   ToastDescription,
   ToastTitle,
   ToastViewport,
+  TextLink,
   useToastManager,
 } from "@botiverse/raft-ui";
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { useIntl } from "react-intl";
+import type { MessageId } from "../i18n/messages/en";
 import { registerObjectWindowToastManager, setToastManager } from "./toastBridge";
 import { takeRecentFailedRequestTraceId } from "../utils/requestTraceId";
 import { useToastViewportBottom } from "./toastViewportBottom";
@@ -39,6 +44,21 @@ export type LocalizedToastData = {
   person?: { avatarUrl?: string | null };
   /** The failed request's trace id: shown with a copy button under the text (#proj-o11y:#18). */
   traceId?: string;
+  /**
+   * A title that names a file the person can open from it (a finished download, #proj-desktop:#55): `messageId`
+   * formatted with `{file}` as a link that calls `open`. `title` stays the plain text, for the announcement.
+   */
+  fileTitle?: { messageId: MessageId; file: string; open?: () => void };
+  /**
+   * A bar under the text for work under way (a running download, #proj-desktop:#58): `value` 0–100, or null when
+   * how far is unknown (an indeterminate bar, no number). `label` names it for assistive tech.
+   */
+  progress?: { value: number | null; label: string };
+  /**
+   * Called when a newer toast replaces this one (the provider shows one at a time), as opposed to its timeout, a
+   * swipe or Esc: a running download's toast comes back once nothing else shows (DesktopDownloadToasts).
+   */
+  onReplaced?: () => void;
 };
 
 
@@ -59,6 +79,8 @@ const TOAST_ICON: Record<string, LucideIcon> = {
   success: CircleCheck,
   warning: TriangleAlert,
   error: TriangleAlert,
+  // Work under way that ends in a file (a running download).
+  download: Download,
 };
 
 function ToastIntentIcon({ intent }: { intent: string | undefined }) {
@@ -99,6 +121,24 @@ function useErrorToastTraceIds(toasts: ReadonlyArray<{ id: string; type?: string
  */
 const CLOSING_TOAST_CLASS = "absolute inset-x-0 bottom-0 z-below pointer-events-none";
 
+/** A toast title with the file's name as a link that opens it (LocalizedToastData.fileTitle). */
+function FileTitle({ messageId, file, open }: NonNullable<LocalizedToastData["fileTitle"]>) {
+  const { formatMessage } = useIntl();
+  const name = open
+    // On the toast's HUD surface (as TraceIdNote's copy link): its text colour, underlined so it reads as a link.
+    ? <TextLink key="file" nativeButton={false} variant="strong" className="!text-foreground-on-hud underline" onClick={open} data-testid="localized-toast-file-link">{file}</TextLink>
+    : file;
+  return <>{formatMessage({ id: messageId }, { file: name })}</>;
+}
+
+/** Tells a toast's `onReplaced` once a newer toast has pushed it past the provider's limit (raft-ui closes it then). */
+function ReplacedNotice({ replaced, onReplaced }: { replaced: boolean; onReplaced: (() => void) | undefined }) {
+  useLayoutEffect(() => {
+    if (replaced) onReplaced?.();
+  }, [replaced, onReplaced]);
+  return null;
+}
+
 function LocalizedToastList() {
   const { formatMessage } = useIntl();
   const { toasts } = useToastManager<LocalizedToastData>();
@@ -120,6 +160,9 @@ function LocalizedToastList() {
         className={toastObject.transitionStatus === "ending" ? CLOSING_TOAST_CLASS : undefined}
         data-testid="localized-toast-row"
       >
+        {toastObject.data?.onReplaced ? (
+          <ReplacedNotice replaced={toastObject.limited === true && toastObject.transitionStatus !== "ending"} onReplaced={toastObject.data.onReplaced} />
+        ) : null}
         <ToastContent
           className={[
             "!grid-cols-[auto_minmax(0,1fr)_auto] !items-center !gap-x-3 !gap-y-0",
@@ -139,8 +182,28 @@ function LocalizedToastList() {
             </ToastIcon>
           ) : null}
           <ToastBody className="min-w-0 text-left" data-testid="localized-toast-content">
-            <ToastTitle className="whitespace-normal break-words font-normal" />
-            {toastObject.description ? <ToastDescription /> : null}
+            {toastObject.data?.fileTitle ? (
+              <ToastTitle className="whitespace-normal break-words font-normal">
+                <FileTitle {...toastObject.data.fileTitle} />
+              </ToastTitle>
+            ) : (
+              <ToastTitle className="whitespace-normal break-words font-normal" />
+            )}
+            {toastObject.description ? <ToastDescription className="tabular-nums" /> : null}
+            {toastObject.data?.progress ? (
+              <Progress
+                value={toastObject.data.progress.value}
+                aria-label={toastObject.data.progress.label}
+                size="sm"
+                // On the toast's HUD surface: its text colour on a faint track of it.
+                className="mt-1.5 [--progress-color:var(--foreground-on-hud)] [--progress-track:color-mix(in_srgb,var(--foreground-on-hud)_22%,transparent)]"
+                data-testid="localized-toast-progress"
+              >
+                <ProgressTrack>
+                  <ProgressIndicator className="inset-ring-0" />
+                </ProgressTrack>
+              </Progress>
+            ) : null}
             {traceId ? <TraceIdNote traceId={traceId} surface="dark" /> : null}
           </ToastBody>
           {showAction || showClose ? (

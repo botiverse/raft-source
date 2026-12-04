@@ -10,6 +10,7 @@
 // `raft-computer stop` reads a dead pid, reports stale_pidfile_cleared, and
 // leaves the service and its runners running.
 import assert from "node:assert/strict";
+import { computerUpgradeAlreadyRunningOfError } from "@botiverse/raft-shared";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -191,4 +192,8 @@ test("step 13: requestServiceUpgradeStartViaIpc relays drain and accepts drainin
   ]);
   answer = { status: "already-running", upgradeId: "req-0" };
   await assert.rejects(() => requestServiceUpgradeStartViaIpc("/unused", { requestId: "req-1", originServerId: "s" }, { connectServiceFn }), /UPGRADE_ALREADY_RUNNING/);
+  // #140: the running request rides on the error, for the daemon's computer:upgrade:done.
+  answer = { status: "already-running", upgradeId: "req-0", targetVersion: "1.0.9" } as typeof answer;
+  const error = await requestServiceUpgradeStartViaIpc("/unused", { requestId: "req-1", originServerId: "s", targetVersion: "1.0.9" }, { connectServiceFn }).then(() => null, (thrown: unknown) => thrown);
+  assert.deepEqual(computerUpgradeAlreadyRunningOfError(error), { runningRequestId: "req-0", runningTargetVersion: "1.0.9" });
 });

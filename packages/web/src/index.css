@@ -117,6 +117,18 @@
     color: var(--foreground);
   }
 
+  /* Raft Desktop raised this page above a built-in browser page while an
+     overlay covers it (features/webPreview/nativeViewHole.ts): #root is cut
+     open over the browser's placeholder and paints its own paper elsewhere,
+     so html and body paint none and the browser page shows through.
+     !important: the desktop frontend's boot skeleton paints the body from an
+     unlayered <style> (apps/desktop/frontend/index.html), which a layered rule
+     loses to. */
+  html[data-native-view-hole],
+  html[data-native-view-hole] body {
+    background: transparent !important;
+  }
+
   /* #root is pinned to the visual viewport by trackVisualViewport() in
      main.tsx, which writes #root's own inline height / top — only while the
      software keyboard is up. Otherwise the rule below applies: 100dvh, the
@@ -183,6 +195,18 @@
 
   .onboarding-runtime-reveal {
     animation: onboarding-runtime-reveal 160ms cubic-bezier(0.2, 0, 0.2, 1);
+  }
+
+  /* Runtime usage card (#587 site 6): a manual Check again's answer flashes
+     the "Updated …" line in info-soft, so a check that changed nothing still
+     shows it happened. A colour change, no motion. */
+  @keyframes usage-check-answer {
+    0% { background-color: var(--info-soft); }
+    100% { background-color: transparent; }
+  }
+
+  .usage-check-answer {
+    animation: usage-check-answer 900ms ease-out;
   }
 
   /* Phone tab bar (Kirby/Jasper 2026-10-20): it hides while the on-screen
@@ -522,18 +546,6 @@
   .safe-bottom-action-bar { padding-bottom: env(safe-area-inset-bottom, 0px); }
   @media (pointer: coarse) {
     .safe-bottom-action-bar { padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 1rem); }
-  }
-
-  /* Stacked overlays (raft-design elevation, stdrc and Jasper 2026-10-21): a
-     raft-ui Dialog, AlertDialog or Drawer opened over the task dialog
-     (TaskDialogShell) from outside its React tree (a dialog host's
-     confirmation, the upgrade dialog) draws the lighter nested scrim, as one
-     rendered inside it does by itself (data-nested). raft-ui keeps its overlay
-     stack private, so this keys on the document: an overlay whose portal comes
-     after the task dialog's. Kept in step with NESTED_OVER_TASK_DIALOG_SELECTOR
-     (components/ui/scrim.ts). */
-  [data-slot="dialog-portal"]:has(> [data-task-dialog]) ~ * :is([data-slot="dialog-overlay"], [data-slot="alert-dialog-overlay"], [data-slot="drawer-overlay"]):not([data-nested]) {
-    background-color: var(--color-layer-backdrop-nested);
   }
 }
 
@@ -1268,6 +1280,57 @@
   }
 }
 
+/* Native split-pane host header (`hostHead=<px>`, #proj-workspace:#383): keep single-line layout,
+   un-gate compact desktop sizing from >=768px media queries inside ~480px panes, and fold status
+   badges before crushing the title. */
+[data-slot="panel-header"][data-host-head] {
+  gap: 0.75rem;
+}
+
+[data-slot="panel-header"][data-host-head] > [data-slot="panel-header-content"] {
+  flex-direction: row;
+  align-items: baseline;
+  justify-content: flex-start;
+  gap: 0.5rem;
+  container-type: inline-size;
+}
+
+[data-slot="panel-header"][data-host-head] [data-slot="panel-header-content"] > [data-slot="panel-meta"] {
+  flex: 1 1000 0%;
+}
+
+[data-slot="panel-header"][data-host-head] [data-slot="panel-title-trigger"] {
+  height: var(--bar-button-size);
+}
+
+[data-slot="panel-header"][data-host-head] [data-slot="panel-title-trigger"]::after {
+  inset: calc(-1 * (var(--control-height) + 2 * var(--control-hit-inset) - var(--bar-button-size)) / 2);
+}
+
+[data-slot="panel-header"][data-host-head-compact] [data-slot="panel-actions"] {
+  gap: 0.25rem;
+}
+
+[data-slot="panel-header"][data-host-head-compact] :is([data-slot="panel-action"], [data-slot="panel-toggle-action"]) {
+  padding-inline: calc((var(--bar-button-size) - var(--bar-icon-size) - 3px) / 2);
+}
+
+[data-slot="panel-header"][data-host-head-compact] [data-slot="panel-title-trigger"] {
+  --title-trigger-inset: var(--icon-inset);
+}
+
+@container (width < 210px) {
+  [data-slot="panel-header"][data-host-head] [data-testid="artifact-backlinks-chip"] {
+    display: none;
+  }
+}
+
+@container (width < 120px) {
+  [data-slot="panel-header"][data-host-head] [data-slot="panel-heading"] > [data-slot="panel-status"] {
+    display: none;
+  }
+}
+
 /* Rule 7 (#189): a new column's drop strip past the row's last column has no
    seam to stand on; that column gives it its width while the hand is there
    (sideSectionDrag `giveWay`), so the strip covers none of its buttons. */
@@ -1488,7 +1551,7 @@
    its box and width, hidden as above, so collapsing brings it back as it was.
    At every width: where the side area expands it at all (never on a phone, nor
    under a thread covering the row) it covers the row. */
-.thread-layout-container[data-artifact-expanded="true"] > :not([data-testid="channel-side-slot"]),
+.thread-layout-container[data-artifact-expanded="true"] > :not([data-testid="channel-side-slot"]):not([data-frame-host-layer]),
 .thread-layout-container[data-artifact-expanded="true"] > [data-testid="channel-side-slot"] > :not([data-expanded="true"]) {
   visibility: hidden;
   pointer-events: none;

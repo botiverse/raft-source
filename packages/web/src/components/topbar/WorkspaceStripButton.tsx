@@ -1,9 +1,8 @@
 import { memo, useCallback } from "react";
 import { useIntl } from "react-intl";
 import type { HTMLAttributes, MouseEvent } from "react";
-import { Button, buttonVariants } from "@botiverse/raft-ui";
+import { Button, buttonVariants, Status } from "@botiverse/raft-ui";
 import type { AvatarBadgeOffset } from "@botiverse/raft-ui";
-import AttentionDot from "../ui/AttentionDot";
 import AvatarSlot from "../ui/AvatarSlot";
 import AppTooltip from "../ui/Tooltip";
 import { labelWithShortcut } from "../ui/LabelWithShortcut";
@@ -75,7 +74,7 @@ export const WorkspaceStripButton = memo(function WorkspaceStripButton({ server,
   // owns the corner, the size for the avatar's size and the stacking, so a
   // neighbouring avatar can no longer paint over it.
   const badge = ownDot || currentDot
-    ? <AttentionDot aria-hidden data-testid={ownDot ? "workspace-strip-unread" : "app-top-bar-workspace-unread"} />
+    ? <Status variant="accent" aria-hidden data-testid={ownDot ? "workspace-strip-unread" : "app-top-bar-workspace-unread"} />
     : undefined;
   const button = (
     <Button

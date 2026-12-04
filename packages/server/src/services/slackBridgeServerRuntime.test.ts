@@ -1,5 +1,4 @@
-import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
+import { dbTestEveryCase as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 
@@ -96,14 +95,6 @@ function createIo() {
     },
   } as any;
 }
-
-beforeEach(async () => {
-  await openTestDatabase("pglite://");
-});
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 async function seedManagedAudience(privacyClass: "public" | "private" = "private") {
   const db = getDb();

@@ -49,7 +49,7 @@ const COMMAND_TIMEOUT_MS = 2_000;
 const TRANSIENT_UNIT = "raft-computer";
 
 const runCommand: CommandRunner = (command, args) => new Promise((resolve) => {
-  const child = spawn(command, args, { stdio: ["ignore", "pipe", "ignore"] });
+  const child = spawn(command, args, { stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
   let stdout = "";
   const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* already gone */ } }, COMMAND_TIMEOUT_MS);
   child.stdout.on("data", (chunk) => { stdout += String(chunk); });

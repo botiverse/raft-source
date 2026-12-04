@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { Navigate } from "react-router-dom";
 
 import type { ArtifactLinkSendDialogProps } from "../../apps/artifacts";
+import { getServerViewsBridge } from "../../host/serverViews";
 import { useChannelStore } from "../../store/channelStore";
 import { serverPersistence } from "../../store/serverPersistenceRegistry";
 import { bootListKey, loadedWithin, useServerStore } from "../../store/serverStore";
@@ -11,8 +12,12 @@ import { ForwardServerSwitch } from "./ForwardServerSwitch";
 import { useArtifactLinkForwardSource } from "./artifactLinkForwardSource";
 import { useCrossServerForwardSearch } from "./crossServerForwardSearch";
 
-/** Where the dialog starts: the server the reader was last in, else the current one, else their first. */
+/** Where the dialog starts: on desktop serverViews, its own server when mounted; otherwise the server the reader was last in, else the current one, else their first. */
 function startingServer(servers: readonly Server[], lastSlug: string | null, currentId: string | null): Server | null {
+  if (getServerViewsBridge() && currentId) {
+    const own = servers.find((server) => server.id === currentId);
+    if (own) return own;
+  }
   return (lastSlug ? servers.find((server) => server.slug === lastSlug) : undefined)
     ?? (currentId ? servers.find((server) => server.id === currentId) : undefined)
     ?? servers[0]
@@ -117,11 +122,14 @@ export function ArtifactLinkSendDialog({ link, preview, onClose }: ArtifactLinkS
 
   const options = useMemo(() => servers.map(({ id, name, slug, avatarUrl }) => ({ id, name, slug, avatarUrl })), [servers]);
   // While a send or a join is out, the server stays: both act on this one.
-  const scope = useMemo(() => (options.length > 1 && currentId
+  // Under desktop serverViews, a page that already owns a server does not mutate
+  // `useServerStore.current` across servers (search already spans all servers).
+  const canBorrowServerStore = !getServerViewsBridge() || before.id === null;
+  const scope = useMemo(() => (canBorrowServerStore && options.length > 1 && currentId
     ? ({ busy }: { busy: boolean }) => (
       <ForwardServerSwitch servers={options} currentId={currentId} onChange={switchServer} disabled={busy} />
     )
-    : undefined), [options, currentId, switchServer]);
+    : undefined), [canBorrowServerStore, options, currentId, switchServer]);
 
   if (serversLoading) return null;
   // No server yet, as a list that loaded says: one that failed to load (GET /servers refused, `loading` false

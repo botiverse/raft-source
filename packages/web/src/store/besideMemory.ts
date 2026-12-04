@@ -1,4 +1,4 @@
-import { onDraftsForgotten } from "./draftStorage";
+import { localStorageOrNull, pruneTimedEntries, removeLocalStorageKeysMatching } from "./userLocalStore";
 
 /**
  * What was open beside each conversation, per person and server, kept on
@@ -168,17 +168,7 @@ export function withoutBesideKinds(state: BesideState, kinds: readonly BesideKin
 
 /** The entries kept: the `max` most recently written. */
 export function pruneBesideEntries<T extends { at: number }>(conversations: Record<string, T>, max = BESIDE_MEMORY_MAX_CONVERSATIONS): Record<string, T> {
-  const entries = Object.entries(conversations);
-  if (entries.length <= max) return conversations;
-  return Object.fromEntries(entries.sort(([, a], [, b]) => b.at - a.at).slice(0, Math.max(0, max)));
-}
-
-function storage(): Storage | null {
-  try {
-    return typeof localStorage === "undefined" ? null : localStorage;
-  } catch {
-    return null;
-  }
+  return pruneTimedEntries(conversations, max);
 }
 
 function storageKey(userId: string, serverId: string): string {
@@ -217,7 +207,7 @@ function readStored(store: Storage, key: string): Stored {
 /** What was open beside `conversationId` for this person on this server; null for nothing (or nothing readable). */
 export function recallBeside(userId: string | null | undefined, serverId: string | null | undefined, conversationId: string): BesideState | null {
   const key = scoped(userId, serverId, conversationId);
-  const store = storage();
+  const store = localStorageOrNull();
   if (!key || !store) return null;
   try {
     const entry = readStored(store, key).conversations[conversationId];
@@ -232,7 +222,7 @@ export function recallBeside(userId: string | null | undefined, serverId: string
 /** Remembers `state` for the conversation (nothing open: forgets it), and keeps the entry within its bound. */
 export function rememberBeside(userId: string | null | undefined, serverId: string | null | undefined, conversationId: string, state: BesideState, now: number = Date.now()): void {
   const key = scoped(userId, serverId, conversationId);
-  const store = storage();
+  const store = localStorageOrNull();
   if (!key || !store) return;
   try {
     const stored = readStored(store, key);
@@ -253,22 +243,7 @@ export function rememberBeside(userId: string | null | undefined, serverId: stri
 
 /** Sign-out: everything remembered for this person on this device, on every server. */
 export function forgetBesideMemory(userId: string | null | undefined): void {
-  const store = storage();
-  if (!userId || !store) return;
-  try {
-    const prefix = `${BESIDE_MEMORY_STORAGE_PREFIX}${userId}:`;
-    const keys: string[] = [];
-    for (let index = 0; index < store.length; index += 1) {
-      const key = store.key(index);
-      if (key?.startsWith(prefix)) keys.push(key);
-    }
-    for (const key of keys) store.removeItem(key);
-  } catch {
-    // Storage unavailable: nothing to remove.
-  }
+  if (!userId) return;
+  const prefix = `${BESIDE_MEMORY_STORAGE_PREFIX}${userId}:`;
+  removeLocalStorageKeysMatching((key) => key.startsWith(prefix));
 }
-
-// authStore forgets a person's device data through forgetDrafts (sign-out, the
-// session's end, another person signing in on another tab); authStore imports
-// this module, so this is registered wherever a session can end.
-onDraftsForgotten(forgetBesideMemory);

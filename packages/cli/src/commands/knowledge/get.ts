@@ -12,7 +12,10 @@
 //   - Requires `knowledge:read` scope on the credential; `DEFAULT_ACTIVE_CAPABILITIES`
 //     in cliTransport.ts already includes `knowledge`.
 //   - Success response: `{ ok: true, docId, topicOrPath, docVersion, docState, contentType, content }`.
-//   - 404: `{ ok: false, code: "knowledge_not_found", error }`.
+//   - 404: the refusal envelope `{ error, code: "knowledge_not_found", errorCode,
+//     suggestedNextAction }`, the step carrying candidates, suggested ids and commands
+//     (docs/contracts/agent-api-refusals.md); this command reads only code,
+//     error and suggestedNextAction.
 //
 // Byte-preserving output: per the agent payload sanitation contract agreed
 // in #engineering:30f5f012 (msg=22d1eea3 + msg=f8aaf7a6), the server is the
@@ -28,6 +31,7 @@ import { CliError, type CliErrorCode } from "../../core/errors";
 import { writeText, adoptCliReplyText } from "../../core/renderer";
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { formatAgentKnowledgeStdout } from "@botiverse/raft-shared/src/agentCliSurface";
+import { withOfflineRecovery } from "./offlineRecovery";
 import { formatManualIndexCommand, requireKnowledgeContexts } from "./context";
 
 export interface KnowledgeGetOptions {
@@ -41,12 +45,11 @@ export function formatKnowledgeStdout(content: string): string {
   return formatAgentKnowledgeStdout(content);
 }
 
-function toKnowledgeErrorCode(errorCode: string | null | undefined, status: number): CliErrorCode {
+function toKnowledgeErrorCode(errorCode: string | null | undefined): CliErrorCode {
   switch (errorCode) {
     case "INVALID_JSON_RESPONSE":
     case "SCOPE_DENIED":
     case "knowledge_agent_missing":
-    case "knowledge_internal_error":
     case "knowledge_intent_invalid":
     case "knowledge_not_found":
     case "knowledge_reason_invalid":
@@ -57,7 +60,8 @@ function toKnowledgeErrorCode(errorCode: string | null | undefined, status: numb
     case "unsupported_capability":
       return errorCode;
     default:
-      return status >= 500 ? "SERVER_5XX" : "KNOWLEDGE_GET_FAILED";
+      // A 5xx never gets here: withOfflineRecovery answers it with the recovery page.
+      return "KNOWLEDGE_GET_FAILED";
   }
 }
 
@@ -95,17 +99,18 @@ export const knowledgeGetCommand = defineCommand(
     const { intent, reason } = requireKnowledgeContexts(opts.intent, opts.reason);
     const agentContext = ctx.loadAgentContext();
     const client = ctx.createApiClient(agentContext);
-    const res = await createAgentApiSurfaceClient(client).knowledge.get({
+    const res = await withOfflineRecovery(ctx, `the Manual topic "${topic}"`, () => createAgentApiSurfaceClient(client).knowledge.get({
       topic,
       intent,
       reason,
       turn_id: opts.turnId,
       trace_id: opts.traceId,
-    });
+    }));
     if (!res.ok) {
       throw new CliError({
-        code: toKnowledgeErrorCode(res.errorCode, res.status),
+        code: toKnowledgeErrorCode(res.errorCode),
         message: res.error ?? `HTTP ${res.status}`,
+        // refusal-ok: the Server's step first; the code picks a step only for an older Server that sent none.
         suggestedNextAction: res.suggestedNextAction ??
           (res.errorCode === "knowledge_not_found"
             ? `No topic matched. Retry with a close topic id, keeping your --intent/--reason. To browse all topics, run:\n${formatManualIndexCommand()}`

@@ -2,12 +2,12 @@ import { useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, us
 import type { FocusEvent, FormEvent, KeyboardEvent, ReactElement, RefObject, SyntheticEvent } from "react";
 import { useIntl } from "react-intl";
 import { matchesShortcut } from "../../features/shortcuts";
-import { ArrowUp, X } from "lucide-react";
+import { ArrowUp, AtSign, X } from "lucide-react";
 import {
-  Badge,
   Button,
   Composer,
   ComposerActions,
+  ComposerIconButton,
   ComposerInput,
   ComposerMeta,
   ComposerRoot,
@@ -16,31 +16,31 @@ import {
 } from "@botiverse/raft-ui";
 import { focusField } from "@botiverse/porthole";
 import { ARTIFACT_COMMENT_MAX_MENTIONS, ARTIFACT_DRAFT_MAX_PER_ARTIFACT } from "@botiverse/raft-shared";
-import type { ArtifactActor, ArtifactCommentImage, ArtifactCommentPart, ArtifactWebCommentInput } from "@botiverse/raft-shared";
+import type { ArtifactActor, ArtifactComment, ArtifactCommentImage, ArtifactCommentPart, ArtifactCommentPlace, ArtifactWebCommentInput } from "@botiverse/raft-shared";
 
 import { asFirstPartyAppId, asFirstPartyObjectId, asFirstPartyObjectKind, COMPOSER_SUGGESTION_MAX_RESULTS, MentionSuggestionList, useMentionPicker } from "../../components/mention";
 import type { MentionCandidate, MentionSource, MentionSuggestionGroup } from "../../components/mention";
 import { useToastViewportFloor } from "../../components/toastViewportBottom";
 import Tooltip from "../../components/ui/Tooltip";
+import { useComposerAutosize } from "../../components/message/useComposerAutosize";
 import { useMediaQuery } from "../../hooks/effectPrimitives";
 import { useArtifactPhoneLayout } from "./artifactPhoneLayout";
 import { ArtifactCardHoldContext } from "./artifactCardHold";
 import { commentAnchorOf, eventServer, trackArtifactCommentPosted } from "./artifactAnalytics";
-import { artifactErrorCode, artifactErrorDetails } from "./artifactApi";
+import { artifactErrorCode, artifactErrorDetails, artifactErrorSentence, refusedMentionActors } from "./artifactApi";
 import { isInputMethodKey } from "./artifactInputMethodKey";
 import {
   actorKey,
   bodyFromDraft,
   draftFromBody,
   mentionedActors,
-  mentionToken,
   mergeWillNotify,
 } from "./artifactComments";
 import { useArtifactComments } from "./ArtifactCommentsContext";
 import { requestFocus, watchFocusIntent } from "../../utils/focusRequest";
 import { TOUCH_QUERY } from "./ArtifactReviewContext";
 import type { SentFrom } from "./ArtifactCommentsContext";
-import { CommentImageChips, KeptCommentImages } from "./ArtifactCommentImageChips";
+import { CommentImageChips, CommentMentionChips, KeptCommentImages } from "./ArtifactCommentImageChips";
 import { CommentImageAttachButton, CommentImageDropOverlay, CommentImageRefusedBanner, CommentImageUnresolvedNote } from "./ArtifactCommentImages";
 import { artifactSource } from "./artifactSource";
 import { useServerWillNotify, willNotifyText } from "./artifactWillNotify";
@@ -52,70 +52,28 @@ import type { CommentBoxImageListeners } from "./useCommentBoxImages";
 import { useCommentBoxArming } from "./useCommentBoxArming";
 import { flushArtifactLocalDrafts } from "./artifactLocalDrafts";
 import { useCommentBoxLocalDraft, useKeptWords } from "./useCommentBoxLocalDraft";
-import { artifactActorName } from "./artifactFacts";
+import { useCommentBoxDictation } from "./useCommentBoxDictation";
+import { ComposerVoiceDictationControls, ComposerVoiceDictationNotice } from "../../features/composer/voiceDictation";
 
 const NO_IMAGES: readonly ArtifactCommentImage[] = [];
+// The box's text buttons (Cancel, Save draft, Send, Save) are controls embedded in the composer's frame, which wear
+// radius-chip as ComposerSubmit does (DS Composer); ComposerSubmit itself takes no variant, and Send is outline while
+// Enter saves a draft.
+const COMPOSER_TEXT_BUTTON = "rounded-chip";
 
 export type { ArtifactCommentBoxBatch, ArtifactCommentBoxDraftOption, ArtifactCommentBoxKeep, ArtifactCommentBoxMode } from "./artifactCommentBoxShapes";
-import { actorOf, mentionOptionTestId } from "./artifactCommentBoxShapes";
+import { actorOf, formatCommentBoxError, mentionOptionTestId } from "./artifactCommentBoxShapes";
 import type { ArtifactCommentBoxBatch, ArtifactCommentBoxDraftOption, ArtifactCommentBoxKeep, ArtifactCommentBoxMode, BoxAction, BoxError } from "./artifactCommentBoxShapes";
 
 /**
- * The comment box (raft-ui Composer): plain text, `@` opens raft-ui's suggestion list (a listbox
- * driven from the textarea with aria-activedescendant; arrows move, Enter or Tab picks, Esc closes
- * it before anything else). A picked name stays plain `@Name` text in the box and becomes a mention
- * part when sent; typing over it makes it text again.
+ * The comment box (raft-ui Composer): plain text, `@` mention picker over Artifact audience
+ * (up to ARTIFACT_COMMENT_MAX_MENTIONS), image attachments, local drafts on this device,
+ * will-notify tooltip on Send, and optional one-line keyboard reply bar (`barClose`, #423 / #366).
  *
- * Who will hear about the comment (I10): the server's will-notify answer and the people and agents
- * the draft @mentions, once each, is the send button's tooltip, and the field's description for
- * assistive tech; nothing is drawn under the box (#proj-workspace:#148).
- *
- * A new comment at a place in the page, or a reply in comment mode (`draftOption`), has two
- * actions: Send and Save Draft (ArtifactCommentBoxDraftOption).
- *
- * At most ARTIFACT_COMMENT_MAX_MENTIONS distinct people and agents per comment (the author
- * included): once the draft has that many, the picker offers only those already mentioned. Send
- * stays on; a mention typed back by hand past the cap gets the server's 400 TOO_MANY_MENTIONS, said
- * inline with the draft kept.
- *
- * In a card held for a press (artifactCardHold, Porthole P134), nothing here writes (`send`, which
- * says so instead), and Tab doesn't stop in the field. Keys alone can't send, a real click comes first.
- *
- * Opened by the page's button (`pageOpen`, Porthole comments.open, P108): the box starts with the
- * page's draft as its plain text (an `@Name` in it is text, never a mention, unless the person picks
- * the name), says it is the page's, and is armed as Porthole's THREAT_MODEL §6 arms a view the content
- * brought: for 500 ms no Enter sends and Send takes no press, and a press or key that began before
- * that never sends after it. It takes no focus (Tenny, #11389; THREAT_MODEL §6): focus stays where
- * the person had it, in the page too, so what they type next (into the page's own field, whose keys
- * are the activation that let the page ask) never lands in the box, and no Enter meant for the page
- * sends it. The person clicks or tabs into the box themselves; it is posted only on their own Enter
- * or Send there. Porthole 0.13 (ADOPTING "A page's draft"): the box says "Suggested by this page"
- * until the person edits the text, and, stricter than 0.13 (which lets Send be a click), Send stays
- * off until the person has clicked or tabbed into the box or edited it, so nothing the page wrote is
- * ever one click from posted.
- *
- * Words Raft puts in it (`insert`: Doesn't display well here's, #243) go after the person's own, an
- * empty line between, as if typed there: the box takes focus with the caret at the end.
- *
- * Opened focused (a selection, Reply), focus moves in with Porthole's `focusField`, never the
- * field's own `focus()`: on Firefox a frame that holds focus with the person's gesture keeps a plain
- * `focus()` from landing.
- *
- * The person's words are kept on this device as they write (artifactLocalDrafts,
- * #proj-workspace:#144): under the signed-in person, the server, the Artifact and
- * the box's place (a new comment's target, the comment replied to or edited, the
- * comment mode draft edited), written ARTIFACT_LOCAL_DRAFT_SAVE_MS after the last
- * change and at once when the box loses focus, goes, or the page is hidden. A box
- * that opens empty (an edit: as the comment reads) starts with them again (the
- * words in the box say so; #250: no note). Sent, emptied, or cancelled (×, Cancel),
- * they are dropped. A page's untouched suggestion is never kept, and a box the page
- * opened never starts with kept words.
- *
- * While it holds words the person typed (`typed`: not an edit as the comment reads) it is marked
- * `data-artifact-typed`, all the dismissal layer reads of it (artifactDismissLayer): a press outside
- * closes only what holds none. Esc in a reply or an edit opened in place follows that rule: nothing
- * typed, it leaves the box; typed words stay in the box, in view (Kirby: never put away to come back
- * at the next Edit, where Save would apply them unseen). Cancel or × is how they are dropped.
+ * Opened by a page's `comments.open` (`pageOpen`, Porthole P108): starts armed for 500 ms without
+ * taking focus (THREAT_MODEL §6) and requires user interaction before Send enables.
+ * While holding typed words, `data-artifact-typed` signals the dismissal layer to keep the box open
+ * on outside presses (or save as a draft on close via `keepRef`).
  */
 export default function ArtifactCommentBox({
   mode,
@@ -132,8 +90,12 @@ export default function ArtifactCommentBox({
   inCard = false,
   adoptKey = null,
   insert = null,
+  pagePlace,
   keepRef,
   discardRef,
+  barClose,
+  placeholder,
+  onPosted,
 }: {
   mode: ArtifactCommentBoxMode;
   /**
@@ -194,6 +156,18 @@ export default function ArtifactCommentBox({
   adoptKey?: string | null;
   /** Words to put in the box once per `key`, after any it holds (a new comment's box); none: just focus it. */
   insert?: { key: number; text: string } | null;
+  /**
+   * Where in the page the reader was (Porthole P155), read when a new comment is posted: a selection's
+   * (`selected.place`), the list foot's (`annotations.place()` as it opened). Null or none: no place. A
+   * reply has its thread's (the server's).
+   */
+  pagePlace?: () => ArtifactCommentPlace | null;
+  /** Touch one-line reply bar (#423, #366): close button before the field, Send after it; closing keeps words as a draft. */
+  barClose?: () => void;
+  /** Optional placeholder override (e.g. phone talk bar naming the author agent). */
+  placeholder?: string;
+  /** Called once a new comment is posted. */
+  onPosted?: (comment: ArtifactComment) => void;
 }) {
   const intl = useIntl();
   const { formatMessage } = intl;
@@ -269,6 +243,14 @@ export default function ArtifactCommentBox({
   // That caret, while the box isn't focused: placed as it is (`focused`), not before. WebKit may focus a text field
   // whose selection is set and open the keyboard over the sheet.
   const caretOnFocus = useRef<number | null>(null);
+  // Grown to raft-ui's 128px (five lines), then scrolled. Without `field-sizing: content` (WebViews before Chrome 123,
+  // as in the Android App, #proj-workspace:#469) it is measured, as the message composer is: once a frame while
+  // typing, at once when emptied.
+  const { autoResize, scheduleAutoResize } = useComposerAutosize(inputRef);
+  useLayoutEffect(() => {
+    if (text) scheduleAutoResize();
+    else autoResize();
+  }, [text, autoResize, scheduleAutoResize]);
 
   const invalidKeys = rawError?.kind === "mentionNotVisible" ? rawError.actors.map(actorKey).join(",") : "";
   const invalid = useMemo(() => (invalidKeys ? new Set(invalidKeys.split(",")) : null), [invalidKeys]);
@@ -287,9 +269,9 @@ export default function ArtifactCommentBox({
     const added = mentioned.filter((a) => !before.has(actorKey(a)) && !invalid?.has(actorKey(a)));
     return mergeWillNotify([], added, comments?.viewer ?? null);
   }, [mode.kind, initial.picked, mentioned, invalid, comments?.viewer]);
-  const body = useMemo(() => bodyFromDraft(text, picked), [text, picked]);
+  const shownBody = useMemo(() => bodyFromDraft(text, picked), [text, picked]);
   // Text, or at least one image (the Server's rule); never while an image uploads or one failed or expired is in the box.
-  const empty = body.length === 0 && images.ready.length === 0 && keptImages.length === 0;
+  const empty = shownBody.length === 0 && images.ready.length === 0 && keptImages.length === 0;
   const waiting = images.uploading || images.unresolved;
 
   // Whether the new-comment box holds the person's own words (a page may not replace or move
@@ -339,17 +321,22 @@ export default function ArtifactCommentBox({
     synced.current = { value: input.value, caret };
     detect(input.value.slice(0, caret), caret);
   }, [detect]);
-  const changed = useCallback((event: SyntheticEvent<HTMLTextAreaElement>) => {
-    setText(event.currentTarget.value);
+  // The person's words, typed or dictated (Raft's dictation writes the field, then tells the box here).
+  const write = useCallback((value: string) => {
+    setText(value);
     setTheirs(true);
     setEdited(true);
     setKeptUntouched(false);
-    setPickerOn(true);
-    tellOwnText(event.currentTarget.value);
-    keepWords(event.currentTarget.value, picked);
-    syncQuery(event);
+    tellOwnText(value);
+    keepWords(value, picked);
     setError((current) => (current?.kind === "mentionNotVisible" ? current : null));
-  }, [syncQuery, tellOwnText, keepWords, picked]);
+  }, [tellOwnText, keepWords, picked]);
+  const changed = useCallback((event: SyntheticEvent<HTMLTextAreaElement>) => {
+    write(event.currentTarget.value);
+    setPickerOn(true);
+    syncQuery(event);
+  }, [write, syncQuery]);
+  const { dictation, settle } = useCommentBoxDictation({ artifactId, inputRef, write, disabled: Boolean(hold) });
   // Leaving the box closes the picker; coming back to the same caret opens it again. Its words are
   // written at once (a phone's keyboard closing may be the last thing before the page goes).
   const blurred = useCallback(() => {
@@ -470,9 +457,11 @@ export default function ArtifactCommentBox({
   const draftSaver = useMemo(() => (batch ? { onSave: batch.onSubmit, blocked: null, busy: batch.busy } : keeps), [batch, keeps]);
   // What Enter does; Cmd/Ctrl+Enter does the other where the box offers both.
   const enterAction: BoxAction = batch || keeps?.enterSaves ? "draft" : "post";
-  const send = useCallback(async (action: BoxAction): Promise<ArtifactCommentBoxKeep> => {
+  // `words`: the field's, read once dictation settled (`send`); this render's `text` may be behind them.
+  const sendNow = useCallback(async (action: BoxAction, words?: string): Promise<ArtifactCommentBoxKeep> => {
+    const body = words === undefined ? shownBody : bodyFromDraft(words, picked);
     if (waiting || sending) return "busy";
-    if (!comments || empty || !mayPost()) return "unavailable";
+    if (!comments || (body.length === 0 && images.ready.length === 0 && keptImages.length === 0) || !mayPost()) return "unavailable";
     if (action === "draft" && (!draftSaver || draftSaver.blocked || draftSaver.busy)) return "unavailable";
     if (hold) {
       hold();
@@ -506,7 +495,8 @@ export default function ArtifactCommentBox({
         // A reply goes where its thread is.
         const target: ArtifactWebCommentInput["target"] = replyTo ? replyTo.target : mode.target;
         const at = eventServer();
-        const created = await artifactSource().postComment(id, { body, version: comments.data.card.version, target, replyTo: replyTo?.id ?? null, ...imagesInput(images.ready) });
+        const place = replyTo ? null : pagePlace?.() ?? null;
+        const created = await artifactSource().postComment(id, { body, version: comments.data.card.version, target, ...(place ? { place } : {}), replyTo: replyTo?.id ?? null, ...imagesInput(images.ready) });
         trackArtifactCommentPosted({
           anchor: commentAnchorOf(target),
           isReply: replyTo !== null,
@@ -514,6 +504,7 @@ export default function ArtifactCommentBox({
         }, at);
         if (revealSent) comments.revealSent(created.comment, revealSent === "list" ? null : revealSent);
         else comments.added(created.comment);
+        onPosted?.(created.comment);
         discardLocal();
         images.clear();
         setKeptUntouched(false);
@@ -527,14 +518,18 @@ export default function ArtifactCommentBox({
     } catch (caught) {
       saved?.();
       const code = artifactErrorCode(caught);
+      const refusedMentions = refusedMentionActors(caught);
       if (code === "DRAFT_LIMIT") {
         setError({ kind: "draftLimit", limit: artifactErrorDetails(caught, "DRAFT_LIMIT")?.limit ?? ARTIFACT_DRAFT_MAX_PER_ARTIFACT });
       } else if (code === "FIELD_TOO_LONG") {
         setError({ kind: "tooLong", limit: artifactErrorDetails(caught, "FIELD_TOO_LONG")?.limit ?? null });
-      } else if (code === "MENTION_NOT_VISIBLE") {
-        setError({ kind: "mentionNotVisible", actors: artifactErrorDetails(caught, "MENTION_NOT_VISIBLE")?.actors ?? [] });
-      } else if (code === "TOO_MANY_MENTIONS") {
-        setError({ kind: "tooManyMentions", limit: artifactErrorDetails(caught, "TOO_MANY_MENTIONS")?.limit ?? ARTIFACT_COMMENT_MAX_MENTIONS });
+      } else if (refusedMentions) {
+        // The mentions the server refused (by its details.actors, not the unlisted MENTION_NOT_VISIBLE):
+        // they are marked and taken out of who is told, until removed.
+        setError({ kind: "mentionNotVisible", actors: refusedMentions });
+      } else if (artifactErrorSentence(caught) && code !== "IMAGE_NOT_FOUND") {
+        // The server's sentence (TOO_MANY_MENTIONS and the rest only picked wording).
+        setError({ kind: "said", text: artifactErrorSentence(caught) ?? "" });
       } else if (!(code === "IMAGE_NOT_FOUND" && images.expireFile(artifactErrorDetails(caught, "IMAGE_NOT_FOUND")?.fileId ?? null))) {
         // An image gone since it was uploaded (an hour unclaimed) shows as expired, to remove.
         setError({ kind: "failed", draft: action === "draft" });
@@ -543,7 +538,12 @@ export default function ArtifactCommentBox({
     } finally {
       setSending(false);
     }
-  }, [comments, empty, waiting, sending, mayPost, hold, mode, body, onDone, tellOwnText, dismiss, draftSaver, picked, revealSent, discardLocal, images]);
+  }, [comments, waiting, sending, mayPost, hold, mode, shownBody, keptImages, onDone, onPosted, tellOwnText, dismiss, draftSaver, picked, revealSent, discardLocal, images, pagePlace]);
+  // Dictation's last words first (useCommentBoxDictation), as the message composer does.
+  const send = useCallback(async (action: BoxAction): Promise<ArtifactCommentBoxKeep> => {
+    const words = await settle();
+    return words === null ? "busy" : sendNow(action, words);
+  }, [settle, sendNow]);
 
   // The form's submit is its submit button's: Send, or the one action of a box that only keeps drafts.
   const submit = useCallback((event: FormEvent<HTMLFormElement>) => {
@@ -560,6 +560,8 @@ export default function ArtifactCommentBox({
 
   const keyDown = useCallback((event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.defaultPrevented || isInputMethodKey(event)) return;
+    // Dictation's keys first (Esc stops listening; undo takes back its cleaned-up words).
+    if (dictation.handleKeyDown(event)) return;
     // An open picker takes Esc, Enter, Tab and the arrows first.
     if (pickerKeyDown(event, pick)) return;
     // The other action on ⌘Enter / Ctrl+Enter, or the person's keys for it (registry "comment-other-action").
@@ -575,11 +577,10 @@ export default function ArtifactCommentBox({
       event.preventDefault();
       if (!typed) onCancel();
     }
-  }, [pickerKeyDown, pick, phone, send, enterAction, keeps, mode, batch, onCancel, typed]);
+  }, [dictation, pickerKeyDown, pick, phone, send, enterAction, keeps, mode, batch, onCancel, typed]);
 
-  // Cancel in the toolbar's start, beside Save Draft and Send: every box that can be left but a reply,
-  // whose "Replying to" line has its ×.
-  const toolbarCancel = onCancel !== undefined && !(mode.kind === "new" && mode.replyTo);
+  // Cancel in the toolbar's start, beside Save Draft and Send, for every box that can be closed.
+  const toolbarCancel = onCancel !== undefined;
   const label = formatMessage({ id: mode.kind === "edit" ? "artifacts.comments.editLabel" : mode.kind === "new" && mode.replyTo ? "artifacts.comments.replyLabel" : "artifacts.comments.boxLabel" });
   // The page wrote the text it started with: said beside it until the person edits it.
   const pageNote = pageDraft !== null && !edited && text.trim() !== "";
@@ -599,7 +600,52 @@ export default function ArtifactCommentBox({
   }, [tellSheet, sheetNotify]);
   const offDraft = !!draftSaver?.blocked || !!draftSaver?.busy;
 
+  const insertAtMention = useCallback(() => {
+    const input = inputRef.current;
+    const pos = input?.selectionStart ?? text.length;
+    const prefix = pos > 0 && !/\s/.test(text[pos - 1] ?? "") ? " @" : "@";
+    const next = `${text.slice(0, pos)}${prefix}${text.slice(pos)}`;
+    const nextPos = pos + prefix.length;
+    pendingCaret.current = nextPos;
+    setPickerOn(true);
+    setText(next);
+    setKeptUntouched(false);
+    tellOwnText(next);
+    keepWords(next, picked);
+    detect(next, nextPos);
+  }, [text, picked, tellOwnText, keepWords, detect]);
   const toastFloor = useToastViewportFloor();
+  // The message composer's mic: after the image button on a desktop's toolbar, before Send in the keyboard's row.
+  const mic = dictation.enabled ? <ComposerVoiceDictationControls {...dictation.controlProps} /> : null;
+  const placeholderText = placeholder ?? formatMessage({ id: !barClose && mode.kind === "new" && mode.replyTo ? "artifacts.comments.replyPlaceholder" : "artifacts.comments.placeholder" });
+  const inputElement = (
+    <ComposerInput
+      {...{
+        ...picker.listbox?.inputProps,
+        ref: inputRef,
+        value: text,
+        onChange: changed,
+        onSelect: selected,
+        onFocus: focused,
+        onBlur: blurred,
+        onKeyDown: keyDown,
+        onPaste: pasted,
+        onCompositionStart: dictation.onCompositionStart,
+        onCompositionEnd: dictation.onCompositionEnd,
+        tabIndex: hold ? -1 : undefined,
+        placeholder: placeholderText,
+        "aria-label": label,
+        "aria-describedby": describedBy,
+        "aria-invalid": error && error.kind !== "failed" && error.kind !== "said" ? true : undefined,
+        rows: 1,
+        // The keyboard's row: the placeholder stays on one line (a 188px field at 360), so the empty field is one line
+        // high; only typed words grow it, to raft-ui's five lines (128px) like every composer. Its words are drawn by
+        // the overlay below, cut with an ellipsis.
+        className: barClose ? "placeholder-shown:truncate placeholder:truncate placeholder:text-transparent" : undefined,
+      }}
+      data-testid="artifact-comment-input"
+    />
+  );
   return (
     <div
       // A floor for the app's toast (toastViewportBottom): a toast sits above the box, never over its Save Draft (wider than a phone, only where the box reaches the page's bottom).
@@ -611,144 +657,135 @@ export default function ArtifactCommentBox({
       onPointerDownCapture={notePress}
       onKeyDownCapture={noteKey}
     >
-      {mode.kind === "new" && mode.replyTo ? (
-        <div className="flex items-center gap-1 text-footnote text-foreground-muted" data-testid="artifact-comment-replying">
-          <span className="min-w-0 truncate">{formatMessage({ id: "artifacts.comments.replyingTo" }, { name: artifactActorName(mode.replyTo.author, formatMessage) })}</span>
-          {onCancel ? (
-            <Button variant="ghost" size="icon-md" aria-label={formatMessage({ id: "artifacts.comments.cancelReply" })} onClick={cancel}>
-              <X />
-            </Button>
-          ) : null}
-        </div>
-      ) : null}
       {pageNote ? (
         <p id={pageNoteId} className="text-footnote text-foreground-muted" data-testid="artifact-comment-page-draft">
           {formatMessage({ id: "artifacts.comments.pageDraft" })}
         </p>
       ) : null}
       <CommentImageRefusedBanner refused={images.refused} onDismiss={images.dismissRefused} size={standing ? "md" : "sm"} />
+      {dictation.enabled ? <ComposerVoiceDictationNotice {...dictation.noticeProps} /> : null}
       <ComposerRoot onSubmit={submit} className="relative" {...drop.handlers}>
         {drop.dragging ? <CommentImageDropOverlay /> : null}
         <MentionSuggestionList picker={picker} onSelect={pick} testId="artifact-mention-picker" optionTestId={mentionOptionTestId} />
         <CommentImageChips artifactId={artifactId} items={images.items} onRemove={images.remove} onRetry={images.retry} />
         <KeptCommentImages artifactId={artifactId} images={keptImages} />
-        <Composer>
-          <ComposerInput
-            {...{
-              ...picker.listbox?.inputProps,
-              ref: inputRef,
-              value: text,
-              onChange: changed,
-              onSelect: selected,
-              onFocus: focused,
-              onBlur: blurred,
-              onKeyDown: keyDown,
-              onPaste: pasted,
-              tabIndex: hold ? -1 : undefined,
-              placeholder: formatMessage({ id: mode.kind === "new" && mode.replyTo ? "artifacts.comments.replyPlaceholder" : "artifacts.comments.placeholder" }),
-              "aria-label": label,
-              "aria-describedby": describedBy,
-              "aria-invalid": error && error.kind !== "failed" ? true : undefined,
-              rows: 1,
-            }}
-            data-testid="artifact-comment-input"
-          />
-          <ComposerToolbar>
-            <ComposerActions className="min-w-0">
-              {attachable ? <CommentImageAttachButton onFiles={images.add} /> : null}
-              {toolbarCancel ? (
-                <Button variant="ghost" size="md" onClick={cancel} data-testid="artifact-comment-cancel">{formatMessage({ id: "artifacts.comments.cancel" })}</Button>
-              ) : null}
-            </ComposerActions>
-            <ComposerMeta className="ms-auto">
-              {batch ? (
-                <Button
-                  type="submit"
-                  variant="outline"
-                  size="md"
-                  disabled={empty || waiting || sending || !theirs || offDraft}
-                  data-testid="artifact-comment-save-edit"
-                >
-                  {batch.label}
-                </Button>
-              ) : keeps ? (
-                <>
-                  {/* What Enter does is the pink one. */}
+        {barClose ? (
+          <div className="flex w-full items-end gap-1.5" data-slot="composer">
+            <ComposerIconButton
+              aria-label={formatMessage({ id: "artifacts.comments.cancel" })}
+              onClick={barClose}
+              data-testid="artifact-review-comment-cancel"
+            >
+              <X />
+            </ComposerIconButton>
+            {/* The placeholder's words, one line ending in "…" while the field is empty: Chromium draws no ellipsis in a
+                focused field, and this one always has the focus (the keyboard is up). The field's own placeholder stays
+                for assistive tech, transparent. Shown and coloured only while the field shows its placeholder: it is
+                the placeholder, as `placeholder:text-foreground-hint` is the field's. */}
+            <div className="group/field relative min-w-0 flex-1 self-center">
+              {inputElement}
+              <span
+                aria-hidden
+                className="pointer-events-none absolute inset-x-0.5 top-0 hidden truncate font-sans text-body font-normal group-has-[textarea:placeholder-shown]/field:block group-has-[textarea:placeholder-shown]/field:text-foreground-hint"
+                data-testid="artifact-comment-placeholder"
+              >
+                {placeholderText}
+              </span>
+            </div>
+            {/* The mic takes @'s place where it shows: the keyboard types @, which opens the same list, and the field keeps its width at 360px. */}
+            {mic ? null : (
+              <ComposerIconButton aria-label={formatMessage({ id: "artifacts.comments.mentionListLabel" })} onClick={insertAtMention} data-testid="artifact-comment-mention-btn">
+                <AtSign />
+              </ComposerIconButton>
+            )}
+            {attachable ? <CommentImageAttachButton onFiles={images.add} /> : null}
+            {mic}
+            {withNotify(
+              <ComposerSubmit
+                size="icon-md"
+                className="shrink-0"
+                aria-label={formatMessage({ id: "artifacts.comments.send" })}
+                disabled={empty || waiting || sending || dictation.awaitingSubmitFinal || arming || !theirs}
+                data-testid="artifact-comment-send"
+              >
+                <ArrowUp />
+              </ComposerSubmit>,
+            )}
+          </div>
+        ) : (
+          <Composer>
+            {inputElement}
+            <ComposerToolbar>
+              <ComposerActions className="min-w-0">
+                {attachable ? <CommentImageAttachButton onFiles={images.add} /> : null}
+                {mic}
+                {toolbarCancel ? (
+                  <Button variant="ghost" size="md" className={COMPOSER_TEXT_BUTTON} onClick={cancel} data-testid="artifact-comment-cancel">{formatMessage({ id: "artifacts.comments.cancel" })}</Button>
+                ) : null}
+              </ComposerActions>
+              <ComposerMeta className="ms-auto">
+                {batch ? (
                   <Button
-                    type="button"
-                    variant={keeps.enterSaves ? "primary" : "outline"}
+                    type="submit"
+                    variant="outline"
                     size="md"
-                    onClick={saveDraft}
-                    disabled={empty || waiting || sending || arming || !theirs || offDraft}
-                    data-testid="artifact-comment-save-draft"
-                    data-enter={keeps.enterSaves ? "" : undefined}
+                    className={COMPOSER_TEXT_BUTTON}
+                    disabled={empty || waiting || sending || !theirs || offDraft}
+                    data-testid="artifact-comment-save-edit"
                   >
-                    {formatMessage({ id: "artifacts.review.saveDraft" })}
+                    {batch.label}
                   </Button>
-                  {withNotify(
+                ) : keeps ? (
+                  <>
+                    {/* What Enter does is the pink one. */}
                     <Button
-                      type="submit"
-                      variant={keeps.enterSaves ? "outline" : "primary"}
+                      type="button"
+                      variant={keeps.enterSaves ? "primary" : "outline"}
                       size="md"
-                      disabled={empty || waiting || sending || arming || !theirs}
-                      data-testid="artifact-comment-send"
-                      data-enter={keeps.enterSaves ? undefined : ""}
+                      className={COMPOSER_TEXT_BUTTON}
+                      onClick={saveDraft}
+                      disabled={empty || waiting || sending || dictation.awaitingSubmitFinal || arming || !theirs || offDraft}
+                      data-testid="artifact-comment-save-draft"
+                      data-enter={keeps.enterSaves ? "" : undefined}
                     >
-                      {formatMessage({ id: "artifacts.comments.send" })}
-                    </Button>,
-                  )}
-                </>
-              ) : withNotify(
-                <ComposerSubmit
-                  size="icon-md"
-                  aria-label={formatMessage({ id: mode.kind === "edit" ? "artifacts.comments.save" : "artifacts.comments.send" })}
-                  disabled={empty || waiting || sending || arming || !theirs}
-                  data-testid="artifact-comment-send"
-                >
-                  <ArrowUp />
-                </ComposerSubmit>,
-              )}
-            </ComposerMeta>
-          </ComposerToolbar>
-        </Composer>
+                      {formatMessage({ id: "artifacts.review.saveDraft" })}
+                    </Button>
+                    {withNotify(
+                      <Button
+                        type="submit"
+                        variant={keeps.enterSaves ? "outline" : "primary"}
+                        size="md"
+                        className={COMPOSER_TEXT_BUTTON}
+                        disabled={empty || waiting || sending || dictation.awaitingSubmitFinal || arming || !theirs}
+                        data-testid="artifact-comment-send"
+                        data-enter={keeps.enterSaves ? undefined : ""}
+                      >
+                        {formatMessage({ id: "artifacts.comments.send" })}
+                      </Button>,
+                    )}
+                  </>
+                ) : withNotify(
+                  <ComposerSubmit
+                    size="icon-md"
+                    aria-label={formatMessage({ id: mode.kind === "edit" ? "artifacts.comments.save" : "artifacts.comments.send" })}
+                    disabled={empty || waiting || sending || dictation.awaitingSubmitFinal || arming || !theirs}
+                    data-testid="artifact-comment-send"
+                  >
+                    <ArrowUp />
+                  </ComposerSubmit>,
+                )}
+              </ComposerMeta>
+            </ComposerToolbar>
+          </Composer>
+        )}
       </ComposerRoot>
-      {mentioned.length > 0 ? (
-        <ul className="flex flex-wrap gap-1" aria-label={formatMessage({ id: "artifacts.comments.mentionsLabel" })} data-testid="artifact-comment-mentions">
-          {mentioned.map((actor) => {
-            const bad = invalid?.has(actorKey(actor)) ?? false;
-            return (
-              <li key={actorKey(actor)}>
-                <Badge
-                  appearance="soft"
-                  variant={bad ? "danger" : "muted"}
-                  aria-invalid={bad || undefined}
-                  data-testid={`artifact-mention-chip-${actor.id}`}
-                  data-invalid={bad || undefined}
-                >
-                  {mentionToken(actor)}
-                </Badge>
-              </li>
-            );
-          })}
-        </ul>
-      ) : null}
+      <CommentMentionChips mentioned={mentioned} invalid={invalid} />
       {error ? (
         <p id={errorId} role="alert" className="text-footnote text-danger-strong" data-testid="artifact-comment-error">
-          {error.kind === "draftLimit"
-            ? formatMessage({ id: "artifacts.review.draftLimit" }, { limit: error.limit })
-            : error.kind === "tooLong"
-            ? error.limit
-              ? formatMessage({ id: "artifacts.comments.errorTooLong" }, { limit: error.limit })
-              : formatMessage({ id: "artifacts.comments.errorTooLongNoLimit" })
-            : error.kind === "mentionNotVisible"
-              ? formatMessage(
-                { id: "artifacts.comments.errorMentionNotVisible" },
-                // Names of the refused who are still mentioned (never ids); the error is gone once none is.
-                { names: formatNameList(intl, invalidMentioned.map((a) => a.displayName)), count: invalidMentioned.length },
-              )
-              : error.kind === "tooManyMentions"
-                ? formatMessage({ id: "artifacts.comments.tooManyMentions" }, { limit: error.limit })
-                : formatMessage({ id: error.draft ? "artifacts.review.draftFailed" : "artifacts.comments.errorFailed" })}
+          {formatCommentBoxError(error, formatMessage, {
+            names: formatNameList(intl, invalidMentioned.map((a) => a.displayName)),
+            count: invalidMentioned.length,
+          })}
         </p>
       ) : null}
       <CommentImageUnresolvedNote items={images.items} refused={images.refused} />

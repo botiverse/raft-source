@@ -97,7 +97,7 @@ test("a coarse state updates an unsubscribed agent's dot and Working-now row; a 
   assert.deepEqual(items.map((item) => [item.agentId, item.heldUntilChange]), [["a", true]]);
 
   acquireAgentActivity(["b"]);
-  useAgentStore.getState().updateActivity("b", "working", "Editing file", 20, 20);
+  useAgentStore.getState().updateActivity("b", "working", { activityDetail: "Editing file", serverSeq: 20, timestamp: 20 });
   coarse({ agentId: "b", state: "online", activity: "online", timestamp: 21, serverSeq: 21 });
   assert.equal(useAgentStore.getState().agentActivities.b?.activity, "working", "the detailed push owns a subscribed agent");
 });

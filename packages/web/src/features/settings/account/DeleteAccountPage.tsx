@@ -168,7 +168,8 @@ export function DeleteAccountPage() {
     void submit({}).then((outcome) => {
       setBusy(false);
       const shown = describe(outcome, "password");
-      setFailure(shown.failure);
+      // This page has no field: whatever was refused shows in its banner.
+      setFailure({ banner: shown.failure.banner ?? shown.failure.field });
       setSignInAgain(shown.signInAgain);
     });
   }, [describe, submit]);

@@ -2,7 +2,7 @@
 // the web build (vite.config.ts) and Raft Desktop's renderer build
 // (apps/desktop/frontend/vite.config.ts): both bundle this app from its own
 // entry. Moved here unchanged from vite.config.ts.
-import type { Rolldown } from "vite";
+import type { Plugin, Rolldown } from "vite";
 
 // Match a module id that belongs to one of the named npm packages (pnpm layout
 // nests them as .../node_modules/<name>/...).
@@ -71,6 +71,7 @@ function barrelStatements(code: string): string[] {
   return code
     .replace(/\/\*[\s\S]*?\*\//g, "")
     .replace(/^\s*\/\/.*$/gm, "")
+    .replace(/\{[^}]*\}/g, (block) => block.replace(/\s+/g, " "))
     .split(/;\s*|\n/)
     .map((statement) => statement.trim())
     .filter(Boolean);
@@ -114,21 +115,124 @@ function importExportBarrel(code: string | null): ImportExportBarrel | null {
   return { sources, sideEffectImports };
 }
 
+/** Side-effect imports in a pure `export ... from` barrel (e.g. raft-ui's `import "./lib/drag-escape.mjs"; export * from "./index-exports.mjs";`), or null if not one. */
+function reexportBarrelSideEffects(code: string | null): string[] | null {
+  if (!code) return null;
+  const statements = barrelStatements(code);
+  if (statements.length === 0) return null;
+  const sideEffectImports: string[] = [];
+  let hasReexport = false;
+  for (const statement of statements) {
+    if (REEXPORT_STATEMENT.test(statement)) {
+      hasReexport = true;
+      continue;
+    }
+    const sideEffect = SIDE_EFFECT_IMPORT_STATEMENT.exec(statement);
+    if (sideEffect) {
+      sideEffectImports.push(sideEffect[1]);
+      continue;
+    }
+    return null;
+  }
+  return hasReexport ? sideEffectImports : null;
+}
+
 function isReexportBarrel(code: string | null): boolean {
   if (!code) return false;
-  const statements = barrelStatements(code);
-  if (statements.length > 0 && statements.every((statement) => REEXPORT_STATEMENT.test(statement))) return true;
+  if (reexportBarrelSideEffects(code) !== null) return true;
   return importExportBarrel(code) !== null;
 }
 
+const MODULE_EXTENSIONS = ["", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", "/index.ts", "/index.tsx", "/index.js", "/index.mjs"];
+
 /** Whether `target` is the module the relative specifier `spec` in module `from` names (ids use forward slashes). */
 function resolvesTo(from: string, spec: string, target: string): boolean {
+  if (!spec.startsWith(".")) return false;
   const parts = from.split("/").slice(0, -1);
   for (const segment of spec.split("/")) {
     if (segment === "..") parts.pop();
     else if (segment !== ".") parts.push(segment);
   }
-  return parts.join("/") === target;
+  const base = parts.join("/");
+  return MODULE_EXTENSIONS.some((ext) => base + ext === target);
+}
+
+type PureReexportEdge =
+  | { kind: "star"; spec: string }
+  | { kind: "namespace"; spec: string; alias: string }
+  | { kind: "named"; spec: string; bindings: Array<[local: string, exported: string]> };
+
+interface WorkspaceReexportInfo {
+  importedSpecs: Set<string>;
+  reexports: PureReexportEdge[];
+}
+
+const HAS_REEXPORT_FROM = /\bexport\s*(?:\*|\{[^}]*\})\s*from\s*["']/;
+const STATIC_IMPORT_SPEC = /\bimport\s+(?!type\b)(?:\*\s*as\s+[\w$]+|\{[^}]*\}|[\w$]+(?:\s*,\s*(?:\*\s*as\s+[\w$]+|\{[^}]*\}))?)\s*from\s*["']([^"']+)["']/g;
+const SIDE_EFFECT_SPEC = /(?:^|[;\n])\s*import\s*["']([^"']+)["']/g;
+const REEXPORT_STAR_SPEC = /\bexport\s*\*\s*from\s*["']([^"']+)["']/g;
+const REEXPORT_NS_SPEC = /\bexport\s*\*\s*as\s+([\w$]+)\s+from\s*["']([^"']+)["']/g;
+const REEXPORT_NAMED_SPEC = /\bexport\s*\{([^}]*)\}\s*from\s*["']([^"']+)["']/g;
+const NO_REEXPORTS: WorkspaceReexportInfo = { importedSpecs: new Set(), reexports: [] };
+
+function parseWorkspaceReexports(code: string): WorkspaceReexportInfo {
+  if (!HAS_REEXPORT_FROM.test(code)) return NO_REEXPORTS;
+  const clean = code.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+  const importedSpecs = new Set<string>();
+  for (const [, spec] of clean.matchAll(STATIC_IMPORT_SPEC)) importedSpecs.add(spec);
+  for (const [, spec] of clean.matchAll(SIDE_EFFECT_SPEC)) importedSpecs.add(spec);
+  const reexports: PureReexportEdge[] = [];
+  for (const [, spec] of clean.matchAll(REEXPORT_STAR_SPEC)) reexports.push({ kind: "star", spec });
+  for (const [, alias, spec] of clean.matchAll(REEXPORT_NS_SPEC)) reexports.push({ kind: "namespace", spec, alias });
+  for (const [, list, spec] of clean.matchAll(REEXPORT_NAMED_SPEC)) {
+    const bindings: Array<[string, string]> = [];
+    for (const part of list.split(",")) {
+      const trimmed = part.trim();
+      if (!trimmed || trimmed.startsWith("type ")) continue;
+      const [local, exported = local] = trimmed.split(/\s+as\s+/);
+      if (local) bindings.push([local, exported]);
+    }
+    if (bindings.length > 0) reexports.push({ kind: "named", spec, bindings });
+  }
+  return reexports.length > 0 ? { importedSpecs, reexports } : NO_REEXPORTS;
+}
+
+function moduleExportsNeededName(
+  id: string,
+  importedNames: Set<string>,
+  ctx: Rolldown.ChunkingContext,
+  seen: Set<string>,
+  reexportsOf: (id: string, code: string) => WorkspaceReexportInfo,
+  declaredOf: (id: string, code: string) => Set<string>,
+): boolean {
+  if (seen.has(id)) return false;
+  seen.add(id);
+  const info = ctx.getModuleInfo(id);
+  const code = info?.code ?? null;
+  if (code === null) return true;
+  for (const name of declaredOf(id, code)) {
+    if (importedNames.has(name)) return true;
+  }
+  const { reexports } = reexportsOf(id, code);
+  for (const edge of reexports) {
+    if (edge.kind === "named") {
+      for (const [local, exported] of edge.bindings) {
+        if (importedNames.has(exported)) {
+          importedNames.add(local);
+          return true;
+        }
+      }
+    } else if (edge.kind === "namespace") {
+      if (importedNames.has(edge.alias)) return true;
+    } else {
+      for (const child of info!.importedIds) {
+        if (resolvesTo(id, edge.spec, child) && moduleExportsNeededName(child, importedNames, ctx, seen, reexportsOf, declaredOf)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 const LOCAL_EXPORT_LIST = /export\s*\{([^}]*)\}\s*(?!\s*from)(?:;|$)/gm;
@@ -161,6 +265,24 @@ function computeStartupClosure(entry: string, ctx: Rolldown.ChunkingContext): Se
   const importedNames = new Set<string>(["default"]);
   // Barrels imported by a module that uses `import * as`: every re-export counts.
   const wholeBarrels = new Set<string>();
+  const reexportCache = new Map<string, WorkspaceReexportInfo>();
+  const reexportsOf = (id: string, code: string) => {
+    let cached = reexportCache.get(id);
+    if (!cached) {
+      cached = parseWorkspaceReexports(code);
+      reexportCache.set(id, cached);
+    }
+    return cached;
+  };
+  const declaredCache = new Map<string, Set<string>>();
+  const declaredOf = (id: string, code: string) => {
+    let cached = declaredCache.get(id);
+    if (!cached) {
+      cached = declaredExports(code);
+      declaredCache.set(id, cached);
+    }
+    return cached;
+  };
   for (;;) {
     const closure = new Set<string>();
     const sizeBefore = importedNames.size + wholeBarrels.size;
@@ -176,17 +298,54 @@ function computeStartupClosure(entry: string, ctx: Rolldown.ChunkingContext): Se
         const namespaceImport = NAMESPACE_IMPORT.test(code);
         for (const [, list] of code.matchAll(NAMED_IMPORT)) {
           for (const part of list.split(",")) {
-            const name = part.trim().split(/\s+as\s+/)[0];
+            const name = part.trim().replace(/^type\s+/, "").split(/\s+as\s+/)[0];
             if (name) importedNames.add(name);
           }
         }
+        // On a workspace mixed module (e.g. packages/shared/src/index.ts, which declares
+        // exports of its own AND has `export ... from` lines), pure `export ... from` targets
+        // that the module never `import`s itself enter startup only when a startup module
+        // imports one of their exported names. node_modules barrels are handled separately
+        // via isReexportBarrel / importExportBarrel above.
+        const workspaceEdges = !NODE_MODULES.test(id) ? reexportsOf(id, code) : NO_REEXPORTS;
         for (const target of info.importedIds) {
-          if (namespaceImport && isReexportBarrel(ctx.getModuleInfo(target)?.code ?? null)) wholeBarrels.add(target);
-          pending.push(target);
+          if (workspaceEdges.reexports.length === 0) {
+            if (namespaceImport && isReexportBarrel(ctx.getModuleInfo(target)?.code ?? null)) wholeBarrels.add(target);
+            pending.push(target);
+            continue;
+          }
+          const targetReexports = workspaceEdges.reexports.filter((edge) => resolvesTo(id, edge.spec, target));
+          const directlyImported = targetReexports.length === 0
+            || [...workspaceEdges.importedSpecs].some((spec) => resolvesTo(id, spec, target));
+          if (directlyImported || wholeBarrels.has(id)) {
+            if (namespaceImport && isReexportBarrel(ctx.getModuleInfo(target)?.code ?? null)) wholeBarrels.add(target);
+            pending.push(target);
+            continue;
+          }
+          let needed = false;
+          for (const edge of targetReexports) {
+            if (edge.kind === "named") {
+              for (const [local, exported] of edge.bindings) {
+                if (importedNames.has(exported)) {
+                  importedNames.add(local);
+                  needed = true;
+                }
+              }
+            } else if (edge.kind === "namespace") {
+              if (importedNames.has(edge.alias)) {
+                wholeBarrels.add(target);
+                needed = true;
+              }
+            } else if (moduleExportsNeededName(target, importedNames, ctx, new Set(), reexportsOf, declaredOf)) {
+              needed = true;
+            }
+          }
+          if (needed) pending.push(target);
         }
         continue;
       }
       const built = importExportBarrel(info.code);
+      const sideEffectImports = built?.sideEffectImports ?? reexportBarrelSideEffects(info.code) ?? [];
       if (built) {
         // A startup import of `X` from it needs the name X's source module exports.
         for (const [name, source] of built.sources) {
@@ -195,7 +354,7 @@ function computeStartupClosure(entry: string, ctx: Rolldown.ChunkingContext): Se
       }
       for (const target of info.importedIds) {
         const code = ctx.getModuleInfo(target)?.code ?? null;
-        if (built?.sideEffectImports.some((spec) => resolvesTo(id, spec, target))) {
+        if (sideEffectImports.some((spec) => resolvesTo(id, spec, target))) {
           pending.push(target);
           continue;
         }
@@ -251,7 +410,8 @@ type CodeSplittingGroup = NonNullable<Exclude<NonNullable<Rolldown.OutputOptions
  * The startup chunk groups for the app whose entry module is `entry` (an
  * absolute path): the stable vendor groups, then the entry's startup closure
  * split into vendor-icons-base-ui, vendor-zod-axios, vendor-startup,
- * vendor-raft-ui, app-stable (`appStable`, the web only) and app-shell. Used by the web
+ * vendor-raft-ui, app-stable (`appStable`, the web only) and app-shell
+ * (`mergeVendor`, Desktop only: one `vendor` in place of the first six). Used by the web
  * (packages/web/vite.config.ts) and Raft Desktop's renderer
  * (apps/desktop/frontend/vite.config.ts), which share the app's source.
  */
@@ -263,44 +423,92 @@ export interface StartupChunkOptions {
    * counts files.
    */
   appStable?: boolean;
+  /**
+   * One `vendor` group (all third-party code in the startup closure, raft-ui
+   * apart) in place of the six vendor groups before vendor-raft-ui. The web
+   * splits them so a deploy leaves most of them in a returning visitor's CDN
+   * cache. Raft Desktop merges them: it loads from app.asar over app://, where
+   * that cache does not exist and each first-screen file is one request the
+   * main process answers. Gated by the startup closure like vendor-startup, so
+   * a package only lazy pages import (where the web's vendor-react,
+   * vendor-markdown and vendor-socketio would still name it) stays in their
+   * lazy chunks.
+   */
+  mergeVendor?: boolean;
 }
 
-export function startupCodeSplittingGroups(entry: string, { appStable = false }: StartupChunkOptions = {}): CodeSplittingGroup[] {
+const WEB_SRC = /[\\/]packages[\\/]web[\\/]src[\\/]/;
+
+/**
+ * Pure `export ... from` barrels in `packages/web/src/` (e.g. `apps/artifacts/index.ts`,
+ * `components/layout/appPanelHead.ts`, `features/objectWindows/index.ts`) execute no
+ * top-level statements of their own. Marking them `moduleSideEffects: false` lets
+ * Rolldown bind lazy consumers straight to the target module rather than emitting a
+ * re-export import in `app-shell.js`.
+ */
+export function pureWebBarrelsWithoutSideEffectsPlugin(): Plugin {
+  return {
+    name: "raft-pure-web-barrels-without-side-effects",
+    transform: {
+      filter: { id: WEB_SRC },
+      handler(code) {
+        const sideEffects = reexportBarrelSideEffects(code);
+        return sideEffects !== null && sideEffects.length === 0 ? { moduleSideEffects: false } : null;
+      },
+    },
+  };
+}
+
+export function startupCodeSplittingGroups(
+  entry: string,
+  { appStable = false, mergeVendor = false }: StartupChunkOptions = {},
+): CodeSplittingGroup[] {
   const inEntryStartupClosure = startupClosureOf(entry);
+  // `mergeVendor` (Desktop): vendor-startup's rule under one name, so it also
+  // takes what the web's first five vendor groups take from the first screen.
+  const vendorGroups: CodeSplittingGroup[] = mergeVendor
+    ? [{
+        name: (moduleId, ctx) =>
+          NODE_MODULES.test(moduleId) && !RAFT_UI.test(moduleId) && inEntryStartupClosure(moduleId, ctx) ? "vendor" : null,
+        debugName: "vendor",
+      }]
+    : [
+      // react-router-dom only re-exports react-router, so name the package that
+      // holds the code.
+      { name: "vendor-react", test: vendorPackages(["react", "react-dom", "react-router", "react-router-dom"]) },
+      {
+        name: "vendor-markdown",
+        test: vendorPackages(["react-markdown", "remark-breaks", "remark-gfm", "rehype-raw", "rehype-sanitize"]),
+      },
+      { name: "vendor-socketio", test: vendorPackages(["socket.io-client"]) },
+      // What changes often: icons (added in many releases) and Base UI (which
+      // parts the first paint uses shift with raft-ui upgrades). Alone, they
+      // rename only this chunk.
+      {
+        name: (moduleId, ctx) =>
+          (ICONS.test(moduleId) || BASE_UI.test(moduleId)) && inEntryStartupClosure(moduleId, ctx) ? "vendor-icons-base-ui" : null,
+        debugName: "vendor-icons-base-ui",
+      },
+      // The two largest libraries that rarely change, apart from vendor-startup
+      // so the app's import order cannot shuffle them against the rest.
+      {
+        name: (moduleId, ctx) =>
+          (ZOD.test(moduleId) || AXIOS.test(moduleId)) && inEntryStartupClosure(moduleId, ctx) ? "vendor-zod-axios" : null,
+        debugName: "vendor-zod-axios",
+      },
+      // Third-party code the first paint needs, apart from the app's own: it
+      // changes only when a dependency does, so a deploy leaves it cached.
+      // raft-ui moves with the app (several releases a day), so it has its
+      // own chunk, after this one: a group also takes the dependencies of
+      // what it captures, and raft-ui's (Base UI...) belong here.
+      {
+        name: (moduleId, ctx) =>
+          NODE_MODULES.test(moduleId) && !RAFT_UI.test(moduleId) && inEntryStartupClosure(moduleId, ctx) ? "vendor-startup" : null,
+        debugName: "vendor-startup",
+      },
+    ];
   return [
-    // react-router-dom only re-exports react-router, so name the package that
-    // holds the code.
-    { name: "vendor-react", test: vendorPackages(["react", "react-dom", "react-router", "react-router-dom"]) },
-    {
-      name: "vendor-markdown",
-      test: vendorPackages(["react-markdown", "remark-breaks", "remark-gfm", "rehype-raw", "rehype-sanitize"]),
-    },
-    { name: "vendor-socketio", test: vendorPackages(["socket.io-client"]) },
-    // What changes often: icons (added in many releases) and Base UI (which
-    // parts the first paint uses shift with raft-ui upgrades). Alone, they
-    // rename only this chunk.
-    {
-      name: (moduleId, ctx) =>
-        (ICONS.test(moduleId) || BASE_UI.test(moduleId)) && inEntryStartupClosure(moduleId, ctx) ? "vendor-icons-base-ui" : null,
-      debugName: "vendor-icons-base-ui",
-    },
-    // The two largest libraries that rarely change, apart from vendor-startup
-    // so the app's import order cannot shuffle them against the rest.
-    {
-      name: (moduleId, ctx) =>
-        (ZOD.test(moduleId) || AXIOS.test(moduleId)) && inEntryStartupClosure(moduleId, ctx) ? "vendor-zod-axios" : null,
-      debugName: "vendor-zod-axios",
-    },
-    // Third-party code the first paint needs, apart from the app's own: it
-    // changes only when a dependency does, so a deploy leaves it cached.
-    // raft-ui moves with the app (several releases a day), so it has its
-    // own chunk, after this one: a group also takes the dependencies of
-    // what it captures, and raft-ui's (Base UI...) belong here.
-    {
-      name: (moduleId, ctx) =>
-        NODE_MODULES.test(moduleId) && !RAFT_UI.test(moduleId) && inEntryStartupClosure(moduleId, ctx) ? "vendor-startup" : null,
-      debugName: "vendor-startup",
-    },
+    ...vendorGroups,
     {
       name: (moduleId, ctx) => (RAFT_UI.test(moduleId) && inEntryStartupClosure(moduleId, ctx) ? "vendor-raft-ui" : null),
       debugName: "vendor-raft-ui",
@@ -313,6 +521,10 @@ export function startupCodeSplittingGroups(entry: string, { appStable = false }:
           debugName: "app-stable",
         }]
       : []),
-    { name: (moduleId, ctx) => (inEntryStartupClosure(moduleId, ctx) ? "app-shell" : null), debugName: "app-shell" },
+    {
+      name: (moduleId, ctx) => (inEntryStartupClosure(moduleId, ctx) ? "app-shell" : null),
+      debugName: "app-shell",
+      includeDependenciesRecursively: false,
+    },
   ];
 }

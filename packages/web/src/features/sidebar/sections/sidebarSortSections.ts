@@ -14,7 +14,7 @@ export type SidebarSortSection = "pinned" | "jointChannels" | "channels" | "dms"
 // Stryker disable all: accessible section labels are asserted by rendered DOM tests; mutating copy inside Sidebar does not exercise a separate domain seam.
 export const SIDEBAR_SORT_SECTION_LABEL_ID: Record<SidebarSortSection, MessageId> = {
   pinned: "layout.sidebar.pinned",
-  jointChannels: "layout.sidebar.jointChannels",
+  jointChannels: "layout.sidebar.external",
   channels: "layout.sidebar.channels",
   dms: "layout.sidebar.directMessages",
 };

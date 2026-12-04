@@ -7,6 +7,8 @@ import path from "node:path";
 import { test } from "vitest";
 import type { AgentConfig, MachineToServerMessage } from "@botiverse/raft-shared";
 import { AgentProcessManager } from "./agentProcessManager";
+import { workspacesOf } from "./testing/agentWorkspaceService";
+import { AgentSessionState } from "./agentSessionState";
 import { LastSessionStore } from "./lastSessionStore";
 import { agentStateFile } from "./agentStateFiles";
 import { emptySessionSummary, SessionSummaryStore, sessionSummaryDir, type SessionSummary } from "./agentHost/oarSessionSummary";
@@ -336,11 +338,13 @@ test("AgentProcessManager: model switch and cross-host switch inject constructed
     parseLine: (line: string): ParsedEvent[] => parsedLines.get(line) ?? [],
   } as unknown as RuntimeDriver;
 
+  const sessionState = new AgentSessionState({ dataDir });
   const manager = new AgentProcessManager(
     (msg) => sent.push(msg),
     "daemon-key",
     {
       dataDir,
+      sessionState,
       slockHome,
       runtimeSessionHomeDir: homeDir,
       serverUrl: "http://127.0.0.1:0",
@@ -359,7 +363,7 @@ test("AgentProcessManager: model switch and cross-host switch inject constructed
   );
 
   try {
-    const agentId = "agent-legacy-1";
+    const agentId = "7c6b5a49-3827-4615-8a4f-3e2d1c0b9a88";
     const ws = path.join(dataDir, agentId);
     mkdirSync(ws, { recursive: true });
     writeFileSync(path.join(ws, "MEMORY.md"), "# Legacy Agent\n- Keep tracking rollout\n", "utf8");
@@ -410,10 +414,10 @@ test("AgentProcessManager: model switch and cross-host switch inject constructed
     await manager.stopAgent(agentId, { silent: true });
 
     // 4. Full Reset (`resetWorkspace`): clears workspace, LastSessionStore, SessionSummaryStore, and SessionSpecMemory!
-    await manager.resetWorkspace(agentId);
-    assert.equal(manager.lastSessions.read(agentId), null);
+    await workspacesOf(manager).resetWorkspace(agentId);
+    assert.equal(sessionState.lastSessions.read(agentId), null);
     assert.equal(summaryStore.read(agentId), null);
-    assert.equal(manager.sessionSpecs.sessionOf(agentId), null);
+    assert.equal(sessionState.sessionSpecs.sessionOf(agentId), null);
 
     await manager.startAgent(agentId, makeAgentConfig({ name: agentId, model: "opus", sessionId: null, agentCredentialKey: "sk_test" }));
     assert.equal(spawnPrompts.length, 4);

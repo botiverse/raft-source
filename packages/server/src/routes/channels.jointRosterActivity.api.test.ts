@@ -40,8 +40,11 @@ apiTest("joint roster: another server's agent shows its activity only, on /membe
   };
   const orchestrator = app.app.get("agentOrchestrator") as {
     getActivities: (rows: ReadonlyArray<{ id: string }>) => Promise<unknown[]>;
+    getRunningWorkersCounts: (rows: ReadonlyArray<{ id: string }>) => Promise<Map<string, number>>;
   };
   orchestrator.getActivities = async (rows) => rows.map(() => ({ ...full }));
+  // Three Workers running: the host's viewer reads the count, another server's only 1 (presence).
+  orchestrator.getRunningWorkersCounts = async (rows) => new Map(rows.map((row) => [row.id, 3]));
 
   const sync = async (viewer: { id: string }, server: { id: string }, since?: string) => {
     const res = await http.as(viewer, server).get(`/api/sync/changes${since ? `?since=${encodeURIComponent(since)}` : ""}`);
@@ -79,6 +82,7 @@ apiTest("joint roster: another server's agent shows its activity only, on /membe
     assert.deepEqual(row.deliveryConsumption, full.deliveryConsumption);
     assert.deepEqual(row.wakeCrashLoop, full.wakeCrashLoop);
     assert.equal(row.activityDetailKind, full.activityDetailKind);
+    assert.equal((row as { runningWorkers?: number }).runningWorkers, 3);
   }
 
   // The agent's row is logged under its own (host) projection; Bravo's pull
@@ -90,5 +94,6 @@ apiTest("joint roster: another server's agent shows its activity only, on /membe
     for (const key of diagnostics) assert.equal(key in row, false, `${key} is not shown to another server`);
     assert.ok(!JSON.stringify(row).includes("secret-model-v9"), "the agent's model is not shown to another server");
     assert.ok(!JSON.stringify(row).includes("private_tool"));
+    assert.equal((row as { runningWorkers?: number }).runningWorkers, 1, "another server: presence only, never the count");
   }
 });

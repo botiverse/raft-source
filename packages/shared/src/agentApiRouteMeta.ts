@@ -64,6 +64,7 @@ const CORE_AGENT_API_ROUTE_META = {
   managedMcpCall: destructive,
   messageSend: keyedWrite,
   messageSendV2: keyedWrite,
+  messageForward: keyedWrite,
   messageResolve: read,
   messageSearch: read,
   messageReactionAdd: naturalWrite,
@@ -100,6 +101,9 @@ const CORE_AGENT_API_ROUTE_META = {
   inboxRead: { sideEffect: "destructive_read", idempotency: "none", destructive: true, audience: "both" },
   // Moves read state forward without showing anything; a repeat converges (nothing left to dismiss).
   inboxDismiss: naturalDestructive,
+  // #proj-apps:#101: the agent's own App follow and mute choices; a repeat converges, the other value undoes it.
+  inboxAppFollow: naturalWrite,
+  inboxAppMute: naturalWrite,
   // POST only for its body: the `inbox check` rows of the named conversations; moves no read position.
   inboxRows: read,
   assistantOwnerInbox: read,
@@ -181,9 +185,16 @@ const CORE_AGENT_API_ROUTE_META = {
   integrationAppList: read,
   integrationAppCardButtons: write,
   integrationAppStatus: read,
+  integrationAppReleaseNoteAdd: write,
+  integrationAppReleaseNoteList: read,
+  // Withdraw twice and it is withdrawn; nothing un-withdraws a note.
+  integrationAppReleaseNoteWithdraw: naturalDestructive,
+  integrationReleaseNotes: read,
   actionPrepare: keyedWrite,
   // Withdraw twice and it is withdrawn; asking again undoes it, so not destructive.
   actionWithdraw: naturalWrite,
+  actionList: read,
+  actionView: read,
   actionOperations: read,
   attachmentUpload: write,
   attachmentUploadCapabilities: read,

@@ -98,6 +98,22 @@ test(
       const [owner] = await db.insert(users).values({ email: `ap-${randomUUID()}@slock.test`, name: `ap-${randomUUID().slice(0, 8)}`, passwordHash: "test" }).returning();
       const [server] = await db.insert(servers).values({ name: "Artifact publish", slug: `ap-${randomBytes(4).toString("hex")}`, ownerId: owner!.id }).returning();
       const serverId = asServerId(server!.id);
+      // Separate month locks alone admit both. A retained-storage reservation
+      // spans the boundary, so exactly one upload gets the last available GiB.
+      const [lifetime] = await db.insert(servers).values({ name: "AppSumo concurrency", slug: `as-${randomUUID()}`, ownerId: owner!.id }).returning();
+      const { parseAppSumoLicenseKey } = await import("../../services/appSumoContracts");
+      const { reserveFileUploadQuota, releaseFileUploadQuotaReservation, FileUploadQuotaExceededError } = await import("../../services/fileUploadQuotaService");
+      const key = parseAppSumoLicenseKey(randomUUID())!;
+      await db.insert(schema.appSumoLicenses).values({ productId: "fixture", licenseKey: key, tier: 1, status: "active", verifiedAt: new Date() });
+      await db.insert(schema.appSumoLicenseBindings).values({ serverId: lifetime!.id, productId: "fixture", originalLicenseKey: key, currentLicenseKey: key, boundByUserId: owner!.id });
+      const reservations = await Promise.allSettled(["2026-10-31T23:59:59Z", "2026-11-01T00:00:00Z"].map(
+        at => reserveFileUploadQuota(lifetime!.id, 1024 ** 3, new Date(at)),
+      ));
+      assert.equal(reservations.filter(result => result.status === "fulfilled").length, 1);
+      for (const result of reservations) {
+        if (result.status === "fulfilled") await releaseFileUploadQuotaReservation(result.value);
+        else assert.ok(result.reason instanceof FileUploadQuotaExceededError);
+      }
       // A public channel: the platform resolves `#artifacts` for any agent of the server.
       await db.insert(channels).values({ serverId, name: "artifacts" });
       const [agentA, agentB] = await db.insert(agents).values([{ serverId, name: "ap-a" }, { serverId, name: "ap-b" }]).returning();
@@ -115,6 +131,7 @@ test(
         push: async () => {},
         withdraw: async () => {},
         withdrawUnread: async () => ({ withdrawn: 0, pushEventId: null }),
+        queueInboxOnly: async () => [],
       };
       const text = (path: string, content: string) => ({ path, content });
       const created = await api.publish(a, { target: "#artifacts", title: "Site", files: [text("index.html", "home"), text("a.html", "a1"), text("b.html", "b1")] }, outbox);

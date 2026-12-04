@@ -22,7 +22,7 @@ import {
 import { actorKey, actorProfiles } from "../platform/actors";
 import { channelAnnouncementObjectKind } from "../apps/firstPartyApps";
 import type { AgentOrchestrator } from "./agentOrchestrator";
-import { channelAnnouncementsInForce } from "./channelAnnouncements";
+import { channelAnnouncementTypeInForce } from "./channelAnnouncements";
 import * as messageService from "./messageService";
 
 /**
@@ -49,7 +49,8 @@ export async function postChannelAnnouncementChange(input: {
   try {
     // A joint one side of which has announcements off has none: clearing what
     // is left of one there posts no line, so its title reaches no side that can't open it.
-    if (!await channelAnnouncementsInForce(channelId)) return;
+    const channelType = await channelAnnouncementTypeInForce(channelId);
+    if (!channelType) return;
     const registered = channelAnnouncementObjectKind();
     const [headlines, profiles] = await Promise.all([
       registered ? registered.objectKind.channelAnnouncement.headlines([artifactId]) : Promise.resolve(new Map()),
@@ -66,13 +67,15 @@ export async function postChannelAnnouncementChange(input: {
     };
     // The record names the actor as the channel's other event lines do (`@handle`).
     const who = profile ? `@${profile.name}` : "Someone";
-    await messageService.broadcastSystemMessage(io, agentOrchestrator, channelId, channelAnnouncementChangeText(change, who, title), {
+    await messageService.broadcastSystemMessage(io, agentOrchestrator, channelId, channelAnnouncementChangeText(change, who, title, channelType), {
       inboxFactPolicy: {
         mode: "record",
         producer: "channel.announcement",
         reason: "a change of the channel's announcement is shared channel activity",
         causalActor: actor,
       },
+      // In a DM, record in the durable inbox without waking the idle peer agent (Sage, #proj-chat:#47).
+      ...(channelType === "dm" ? { targetAgentIds: [] } : {}),
       actionMetadata: notice,
     });
   } catch (err) {

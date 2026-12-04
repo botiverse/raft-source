@@ -21,5 +21,10 @@ export function chatPanelListState(shown: ChatPanelListShown, historyFetched: bo
 /** End hook of `web.view.switch` for a channel's or DM's message list (observability/viewSwitchSpan.ts). */
 export function useChatPanelViewSwitch(channelId: string | null, shown: ChatPanelListShown): void {
   const historyFetched = useMessageStore((s) => (channelId ? Boolean(s.historyFetchedChannels[channelId]) : false));
-  useViewSwitchPaint(channelId ? conversationView(channelId) : null, chatPanelListState(shown, historyFetched));
+  useViewSwitchPaint(
+    channelId ? conversationView(channelId) : null,
+    chatPanelListState(shown, historyFetched),
+    undefined,
+    shown.hasMessages ? "messages" : "empty",
+  );
 }

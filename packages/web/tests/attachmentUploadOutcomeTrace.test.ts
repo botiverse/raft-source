@@ -43,6 +43,10 @@ test("a timed-out upload reports its route, the step that ran out of time and co
     resized: false,
     resize_outcome: null,
     resize_ratio_pct: null,
+    prepare_ms: null,
+    request_body_ms: null,
+    response_wait_ms: null,
+    control_ms: null,
   });
   assert.ok(["app", "https", "http", "other"].includes(clientScheme as string));
 });
@@ -108,4 +112,35 @@ test("a failing emitter never breaks the upload", () => {
     throw new Error("pipeline down");
   });
   assert.doesNotThrow(() => reportAttachmentUploadFinished({ route: "legacy", sizeBytes: 1, durationMs: 1 }));
+});
+
+test("the phase timings go out as whole milliseconds, null where the upload never got", () => {
+  const emitted = capture();
+  reportAttachmentUploadFinished({
+    route: "legacy",
+    sizeBytes: 0.6 * MB,
+    durationMs: 14_100,
+    timings: { prepareMs: 3.4, requestBodyMs: 12_800.6 },
+    error: new AttachmentUploadTimeoutError("response"),
+  });
+  const { prepare_ms: prepare, request_body_ms: body, response_wait_ms: wait } = emitted[0]!.attrs;
+  assert.deepEqual([prepare, body, wait], [3, 12_801, null]);
+});
+
+test("control_ms goes out as whole milliseconds, null when no control call was reached", () => {
+  const emitted = capture();
+  reportAttachmentUploadFinished({
+    route: "direct",
+    sizeBytes: 6 * MB,
+    durationMs: 9_000,
+    timings: { prepareMs: 40, controlMs: 412.6, requestBodyMs: 8_000, responseWaitMs: 300 },
+  });
+  reportAttachmentUploadFinished({
+    route: null,
+    sizeBytes: 6 * MB,
+    durationMs: 60,
+    timings: { prepareMs: 60 },
+    cancelled: true,
+  });
+  assert.deepEqual(emitted.map(({ attrs }) => attrs.control_ms), [413, null]);
 });

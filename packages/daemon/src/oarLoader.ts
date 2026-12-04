@@ -1,9 +1,16 @@
 import type { ExecutableInstallation, ProviderAuthFacade, Runtime } from "@botiverse/oar";
 import { installedSessionCapabilities } from "@botiverse/oar/capabilities";
 import type { OpencodeProviderAuth, OpencodeProviderAuthOptions } from "@botiverse/oar/runtimes/opencode";
+import type { PiDurableRuntimeOptions } from "@botiverse/oar/pi-durable";
 import type { QwenProviderAuth, QwenProviderAuthOptions } from "@botiverse/oar/runtimes/qwen";
 import type { RuntimeAccountUsageProvider } from "@botiverse/raft-shared";
+import { pathToFileURL } from "node:url";
+import { resolveSelfExec } from "@botiverse/raft-shared/src/selfExec";
+import { CURSOR_CHILD_MODE } from "./cursorChildArgv";
 import { seaDetected } from "./drivers/nodeHostLaunch";
+import { currentSelfExecHost } from "./runtimeDetectionRound";
+import { cursorSdkStatus, cursorSdkSupportedTarget, isCursorSdkReady, type CursorSdkResolution } from "./runtimeNative/cursorSdk";
+import { CURSOR_SDK_MIN_NODE } from "./runtimeNative/cursorSdkPins";
 
 /**
  * Loads one OAR runtime on first use, never OAR's root entry: the root loads
@@ -29,9 +36,11 @@ type OarRuntimeId = RuntimeAccountUsageProvider | "antigravity" | "cursor" | "op
  * ship it with its native companion (`@cursor/sdk-<platform>-<arch>`). The
  * daemon never imports it: OAR runs it in a Node child per session
  * (`execution: "subprocess"`), which imports it from the file URL resolved
- * here. tsdown keeps it external, and the Computer's single-file (SEA) build
- * has no node_modules, so a SEA never advertises Cursor on OAR
- * (daemon/src/agentHost/README.md, "cursor").
+ * here. tsdown keeps it external. The Computer's single-file (SEA) build has
+ * no node_modules: on Linux it installs the same pinned SDK from npm into the
+ * Computer home on first use (runtimeNative/cursorSdk.ts) and OAR starts the
+ * child as the binary's own `__cursor-child` (daemon/src/agentHost/README.md,
+ * "cursor").
  */
 const CURSOR_SDK_PACKAGE = "@cursor/sdk";
 
@@ -40,27 +49,73 @@ export function cursorSdkModule(): string {
   return import.meta.resolve(CURSOR_SDK_PACKAGE);
 }
 
-/** The oldest Node the Cursor SDK supports (`@cursor/sdk` 1.4.1 `engines.node`); its child runs on the daemon's own Node. */
-const CURSOR_SDK_MIN_NODE: readonly [number, number] = [22, 13];
+/**
+ * Whether this daemon is the single-executable Computer (SEA): undefined when
+ * it can't tell. The Cursor SDK paths outside this module read it through
+ * here, so they need no edge into the drivers (host shape only).
+ */
+export function singleExecutableHost(): boolean | undefined {
+  return seaDetected();
+}
 
 /**
- * Whether this daemon can run Cursor through the SDK
- * (#oar-raft:#10, `runtime-host:oar:cursor`): Linux only, never the
- * single-file (SEA) build (OAR cannot start its child there), on a Node the
- * SDK supports, and only where `@cursor/sdk` resolves. Resolving loads
- * nothing. Synchronous, for the `ready` frame.
+ * OAR's Cursor runtime options for this host. Outside a SEA: the SDK beside
+ * the daemon, OAR's own `node -e` child. On a SEA: the verified install's
+ * entry and the binary's own `__cursor-child`; throws when that install is
+ * not verified ready, so a caller that skipped the `isCursorSdkReady()` gate
+ * fails loudly rather than caching a runtime with no SDK behind it
+ * (`loadOarRuntime` forgets a failed load).
+ *
+ * The child's command on Linux (the only SEA that runs the SDK) is
+ * `/proc/self/exe`: the kernel resolves it at each exec to the image this
+ * daemon runs, through any rename or replacement of the file since (a
+ * Computer upgrade promotes a new binary under a running daemon). The runtime
+ * is cached for the daemon's life, so a path resolved once would go stale,
+ * and the child must be this build anyway: its `cursor-child.cjs` speaks this
+ * daemon's OAR. Elsewhere the live path, resolved when the runtime loads.
+ */
+export function cursorRuntimeOptions(input: {
+  sea?: boolean | undefined;
+  platform?: NodeJS.Platform;
+  status?: () => CursorSdkResolution;
+} = {}): CursorRuntimeOptions {
+  if (("sea" in input ? input.sea : seaDetected()) !== true) return { execution: "subprocess", sdkModule: cursorSdkModule() };
+  const status = (input.status ?? cursorSdkStatus)();
+  if (status.kind !== "available") throw new Error(`the Cursor SDK is not ready on this Computer (${status.cause})`);
+  return { execution: "subprocess", sdkModule: pathToFileURL(status.entry).href, childProcess: seaCursorChildProcess(input.platform) };
+}
+
+/** The SEA's Cursor child command (see cursorRuntimeOptions); the bundle smoke starts the child the same way. */
+export function seaCursorChildProcess(platform: NodeJS.Platform = process.platform): { command: string; args: string[] } {
+  if (platform === "linux") return { command: "/proc/self/exe", args: [CURSOR_CHILD_MODE] };
+  const { command, args } = resolveSelfExec([CURSOR_CHILD_MODE], currentSelfExecHost());
+  return { command, args };
+}
+
+type CursorRuntimeOptions = { execution: "subprocess"; sdkModule: string; childProcess?: { command: string; args: string[] } };
+
+/**
+ * Whether this daemon can run Cursor through the SDK right now
+ * (#oar-raft:#10): Linux only, on a Node the SDK supports, and
+ * - outside a SEA: where `@cursor/sdk` resolves (resolving loads nothing);
+ * - on a SEA: where the pinned install is verified (`isCursorSdkReady()`).
+ * Synchronous. Every SEA caller of the Cursor runtime is gated on this before
+ * `loadOarRuntime("cursor")` (which caches per id).
  */
 export function cursorSdkAvailable(input: {
   platform?: NodeJS.Platform;
   sea?: boolean | undefined;
   nodeVersion?: string;
   resolve?: (specifier: string) => string;
+  sdkReady?: () => boolean;
 } = {}): boolean {
   if ((input.platform ?? process.platform) !== "linux") return false;
-  // `undefined`: the SEA probe could not answer; never assume it is not one.
-  if (("sea" in input ? input.sea : seaDetected()) !== false) return false;
   const [major = 0, minor = 0] = (input.nodeVersion ?? process.versions.node).split(".").map(Number);
   if (major < CURSOR_SDK_MIN_NODE[0] || (major === CURSOR_SDK_MIN_NODE[0] && minor < CURSOR_SDK_MIN_NODE[1])) return false;
+  const sea = "sea" in input ? input.sea : seaDetected();
+  // `undefined`: the SEA probe could not answer; neither path is assumed.
+  if (sea === undefined) return false;
+  if (sea) return (input.sdkReady ?? isCursorSdkReady)();
   const resolve = input.resolve ?? ((specifier: string) => import.meta.resolve(specifier));
   try {
     return Boolean(resolve(CURSOR_SDK_PACKAGE));
@@ -69,15 +124,28 @@ export function cursorSdkAvailable(input: {
   }
 }
 
+/**
+ * Whether this daemon advertises `runtime-host:oar:cursor`: where the SDK is
+ * available now, and on a SEA wherever the pinned install could be placed
+ * (`cursorSdkSupportedTarget`: Linux x64/arm64, Node), before any download,
+ * so the server flag can route the first start that installs it (as Kimi).
+ * Whether the route is ready is `cursorSdkAvailable`.
+ */
+export function cursorSdkAdvertised(input: { sea?: boolean | undefined; supportedTarget?: () => boolean; available?: () => boolean } = {}): boolean {
+  const sea = "sea" in input ? input.sea : seaDetected();
+  if (sea === true) return (input.supportedTarget ?? cursorSdkSupportedTarget)();
+  return (input.available ?? (() => cursorSdkAvailable({ sea })))();
+}
+
 const PI_RPC_ENTRY = "@earendil-works/pi-coding-agent/rpc-entry";
 
 /**
  * Whether this daemon can run Pi through OAR's subprocess RPC runtime
- * (#oar-raft:#48, `runtime-host:oar:pi`): Linux/macOS only, never the
- * single-file (SEA) build (OAR cannot resolve Pi's rpc-entry without
- * node_modules), never packaged Electron (OAR spawns `process.execPath`
- * without `ELECTRON_RUN_AS_NODE=1`), and where Pi's rpc-entry resolves.
- * Synchronous, for `ready`.
+ * (#oar-raft:#48, #oar-raft:#64, `runtime-host:oar:pi`): Linux, macOS, and
+ * Windows (OAR CI-verified on all three), never the single-file (SEA) build
+ * (OAR cannot resolve Pi's rpc-entry without node_modules), never packaged
+ * Electron (OAR spawns `process.execPath` without `ELECTRON_RUN_AS_NODE=1`),
+ * and where Pi's rpc-entry resolves. Synchronous, for `ready`.
  */
 export function piRpcAvailable(input: {
   platform?: NodeJS.Platform;
@@ -85,7 +153,6 @@ export function piRpcAvailable(input: {
   electron?: boolean;
   resolve?: (specifier: string) => string;
 } = {}): boolean {
-  if ((input.platform ?? process.platform) === "win32") return false;
   if (("sea" in input ? input.sea : seaDetected()) !== false) return false;
   if ("electron" in input ? input.electron : Boolean(process.versions.electron)) return false;
   const resolve = input.resolve ?? ((specifier: string) => import.meta.resolve(specifier));
@@ -104,7 +171,8 @@ const LOADERS = {
   // call), started from an empty environment: the child gets only what a
   // session's `env` gives it (oarCursorLaunch.ts `cursorChildEnv`) plus OAR's
   // native-companion variables. Never in the daemon's process.
-  cursor: async () => (await import("@botiverse/oar/runtimes/cursor")).createCursorRuntime({ execution: "subprocess", sdkModule: cursorSdkModule(), envBase: "clean" }),
+  // On a SEA: the pinned install and the binary's `__cursor-child` (cursorRuntimeOptions).
+  cursor: async () => (await import("@botiverse/oar/runtimes/cursor")).createCursorRuntime({ ...cursorRuntimeOptions(), envBase: "clean" }),
   kimi: async () => (await import("@botiverse/oar/runtimes/kimi")).kimiRuntime,
   grok: async () => (await import("@botiverse/oar/runtimes/grok")).grokRuntime,
   opencode: async () => (await import("@botiverse/oar/runtimes/opencode")).opencodeRuntime,
@@ -120,6 +188,26 @@ const LOADERS = {
   qoder: async () => (await import("@botiverse/oar/runtimes/qoder")).qoderRuntime,
   dsh: async () => (await import("@botiverse/oar/runtimes/dsh")).dshRuntime,
 } as const satisfies Record<OarRuntimeId, () => Promise<Runtime>>;
+
+/**
+ * The runtimes the bundle smoke (verifyBundledOarHost) cannot open a session
+ * for, with why. Every other runtime the OAR host wires (LOADERS) is opened,
+ * so a newly wired runtime is checked without anyone adding it to a list
+ * (opencode was left out of a hand-written one and shipped a SEA that could
+ * not load its session module, #proj-raft-computer:#151).
+ */
+const BUNDLE_SMOKE_SKIPPED: Partial<Record<OarRuntimeId, string>> = {
+  // The SEA's Cursor child path (`__cursor-child`, OAR's spawn, IPC, the SDK
+  // import from a file URL) is smoked against a fake SDK instead
+  // (verifyBundledCursorChild); a session needs the real SDK's Agent.
+  cursor: "a session needs the real @cursor/sdk, which a SEA only installs on a Cursor agent's first start; verifyBundledCursorChild smokes the child path with a fake SDK",
+  pi: "a SEA never runs Pi on OAR (piRpcAvailable): its rpc-entry needs node_modules",
+};
+
+/** The OAR runtimes the bundle smoke opens a session for: every wired one not in BUNDLE_SMOKE_SKIPPED. */
+export function bundledOarSessionRuntimeIds(): OarRuntimeId[] {
+  return (Object.keys(LOADERS) as OarRuntimeId[]).filter((id) => !(id in BUNDLE_SMOKE_SKIPPED));
+}
 
 const loading = new Map<OarRuntimeId, Promise<Runtime>>();
 
@@ -155,6 +243,11 @@ export function loadOarSessionRuntime(id: OarRuntimeId): Promise<Runtime> {
     sessionRuntimes.set(id, runtime);
   }
   return runtime;
+}
+
+/** OAR's Pi Durable adapter over a Harness the caller opened and owns. */
+export async function loadPiDurableRuntime(options: PiDurableRuntimeOptions): Promise<Runtime> {
+  return (await import("@botiverse/oar/pi-durable")).createPiDurableRuntime(options);
 }
 
 /**
@@ -228,14 +321,15 @@ export function loadOarObserve(): Promise<OarObserve> {
 
 /**
  * The OAR host's modules as a launch reaches them, for every runtime the host
- * runs (antigravity, codex, grok, and the OAR-only qwen, qoder and dsh): the runtime entry, the observe
+ * runs (antigravity, claude, codex, grok, kimi, and the OAR-only qwen, qoder and dsh): the runtime entry, the observe
  * entry, and the session path (opened on an executable that does not exist,
  * so it fails at the spawn, after every module it needs was loaded),
  * Grok's sign-in module (OAR 0.99, loaded apart from its session), and
  * OpenCode's provider sign-in facade (OAR 0.100, loaded on creation). The
  * Computer's release smoke (`__verify-bundled-oar`) runs this on the
  * single-file binary, so a module missing from the bundle fails the build
- * rather than a user's first OAR-hosted agent.
+ * rather than a user's first OAR-hosted agent. On the single-file binary it
+ * also starts the binary's own Cursor child (verifyBundledCursorChild).
  */
 export async function verifyBundledOarHost(): Promise<void> {
   if (typeof installedSessionCapabilities !== "function") throw new Error("bundled OAR capabilities entry has no installedSessionCapabilities");
@@ -245,13 +339,24 @@ export async function verifyBundledOarHost(): Promise<void> {
   }
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
-  for (const id of ["antigravity", "claude", "codex", "grok", "qwen", "qoder", "dsh"] as const) {
+  for (const id of bundledOarSessionRuntimeIds()) {
     const runtime = await loadOarSessionRuntime(id);
     if (runtime.id !== id) throw new Error(`bundled OAR ${id} runtime reports id ${runtime.id}`);
     const missing = join(tmpdir(), `raft-oar-verify-${process.pid}-no-such-${id}`);
     // DSH checks its version floor before it spawns: given one at the floor
     // (no `--version` run), the session path goes on to the spawn.
-    const version = id === "dsh" ? { version: runtime.minVersion ?? "0.2.1-rc.5" } : {};
+    // Kimi selects KAP only on a botiverse native build version (`2.7.2-botiverse.1`,
+    // fixed in OAR 0.130.1 to fail cleanly at spawn with zero unhandled rejections).
+    // OpenCode reads its version before it spawns `opencode serve`: given one,
+    // the session path loads every module (jsonc-parser included,
+    // #proj-raft-computer:#151) and fails at the spawn.
+    const version = id === "dsh"
+      ? { version: runtime.minVersion ?? "0.2.1-rc.5" }
+      : id === "kimi"
+        ? { version: "2.7.2-botiverse.1" }
+        : id === "opencode"
+          ? { version: "opencode v2.0.0" }
+          : {};
     try {
       const session = await runtime.session({ kind: "available", via: "executable", command: missing, ...version }, { cwd: tmpdir() });
       await session.dispose();
@@ -285,15 +390,69 @@ export async function verifyBundledOarHost(): Promise<void> {
   } catch (error) {
     if ((error as { name?: unknown } | null)?.name !== "OpencodeProviderAuthError") throw error;
   }
+  // Only a SEA has the `__cursor-child` entry; elsewhere OAR's own `node -e` child runs Cursor.
+  if (seaDetected() === true) await verifyBundledCursorChild(seaCursorChildProcess());
+}
+
+/** What the fake SDK's status answers: the companion directory OAR's child found, so the smoke proves createRequire resolved it. */
+const FAKE_CURSOR_SDK = `import path from "node:path";
+const rg = process.env.CURSOR_RIPGREP_PATH ?? "";
+export const Cursor = {
+  auth: {
+    status: async () => ({ status: "logged-in", backendUrl: "https://raft-smoke.invalid", email: path.basename(path.dirname(path.dirname(rg))) + "@raft-smoke.invalid" }),
+    logout: async () => {},
+  },
+  models: { list: async () => [] },
+};
+`;
+
+/**
+ * One Cursor status read through OAR's real subprocess runtime, with the
+ * child started as `childProcess` and a fake `@cursor/sdk` (plus a companion
+ * `package.json`) staged in a temp dir, no network. It crosses OAR's spawn
+ * and IPC, the child entry, `runCursorChild`, the SDK's native `import()` of a
+ * file URL and the companion lookup. The SEA release smoke runs it on the
+ * built binary's `__cursor-child`, the path a Linux SEA runs the installed SDK on.
+ */
+export async function verifyBundledCursorChild(childProcess: { command: string; args?: string[] }): Promise<void> {
+  const { mkdir, mkdtemp, rm, writeFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { pathToFileURL } = await import("node:url");
+  const root = await mkdtemp(join(tmpdir(), "raft-oar-verify-cursor-"));
+  try {
+    const companion = `sdk-${process.platform}-${process.arch}`;
+    const sdkDir = join(root, "node_modules", "@cursor", "sdk");
+    const companionDir = join(root, "node_modules", "@cursor", companion);
+    await mkdir(sdkDir, { recursive: true });
+    await mkdir(companionDir, { recursive: true });
+    await writeFile(join(sdkDir, "package.json"), JSON.stringify({ name: "@cursor/sdk", version: "0.0.0-raft-smoke", type: "module", main: "index.js" }));
+    await writeFile(join(sdkDir, "index.js"), FAKE_CURSOR_SDK);
+    await writeFile(join(companionDir, "package.json"), JSON.stringify({ name: `@cursor/${companion}`, version: "0.0.0-raft-smoke" }));
+    const { createCursorRuntime } = await import("@botiverse/oar/runtimes/cursor");
+    const runtime = createCursorRuntime({
+      execution: "subprocess",
+      sdkModule: pathToFileURL(join(sdkDir, "index.js")).href,
+      childProcess,
+      envBase: "clean",
+    });
+    const status = await runtime.authStatus({ kind: "available", via: "bundled" }, { timeoutMs: 20_000 });
+    const email = status.kind === "logged_in" ? status.account?.email : undefined;
+    if (email !== `${companion}@raft-smoke.invalid`) {
+      throw new Error(`bundled OAR cursor child answered ${JSON.stringify(status).slice(0, 500)}`);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 }
 
 /**
  * Only a failure at the process proves the session path ran up to it: the
- * spawn's own ENOENT, bare or as the cause of OAR's process failure. On Windows OAR launches runtimes through a shim, so a
- * missing executable surfaces as the launched process ending instead (grok:
- * AcpError `process_exited`, release run 40445551777). The OAR host runs no
- * sessions on Windows (oarAgentHost.ts `platform_unsupported`), so there the
- * smoke only has to prove the bundle: any failure but a missing module.
+ * spawn's own ENOENT, bare or as the cause of OAR's process failure. On Windows
+ * OAR launches runtimes through a shim/wrapper, so a missing executable surfaces
+ * as the launched process ending instead (grok: AcpError `process_exited`,
+ * release run 40445551777); there the bundle smoke accepts any failure other
+ * than a missing module.
  */
 export function isMissingExecutableFailure(error: unknown, platform: NodeJS.Platform = process.platform): boolean {
   const failure = error as { code?: unknown; message?: unknown; cause?: { error?: { code?: unknown } } } | null;

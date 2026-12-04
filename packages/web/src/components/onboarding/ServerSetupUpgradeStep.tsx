@@ -96,7 +96,6 @@ export default function ServerSetupUpgradeStep({
       testId="server-setup-upgrade"
       eyebrow={formatMessage({ id: "layout.onboarding.setupServerEyebrow" })}
       title={formatMessage({ id: "layout.onboarding.proTitle" })}
-      hint={formatMessage({ id: "layout.onboarding.proHint" })}
       flushBody
       bodyClassName="md:grid md:h-full md:grid-cols-[0.95fr_1.05fr] md:overflow-hidden"
       footer={
@@ -117,7 +116,7 @@ export default function ServerSetupUpgradeStep({
             <Button
               type="button"
               onClick={handleCheckoutClick}
-              disabled={busy}
+              disabled={busy || !draft.ready}
               loading={status === "checkout"}
               loadingLabel={formatMessage({ id: "layout.onboarding.opening" })}
               size="lg"
@@ -132,7 +131,7 @@ export default function ServerSetupUpgradeStep({
         </>
       }
     >
-      <ProOfferPanel billingInterval={billingInterval} testIdPrefix="server-setup-upgrade" />
+      <ProOfferPanel billingInterval={billingInterval} pricing={draft.pricing} testIdPrefix="server-setup-upgrade" />
       <ProCheckoutChoices draft={draft} busy={busy} error={error} testIdPrefix="server-setup-upgrade" />
     </SetupStepFrame>
   );

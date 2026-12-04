@@ -1,6 +1,7 @@
 // The type of an Artifact file: decided by its path's extension, never by the
 // uploader's word or by sniffing the bytes (Raft Artifacts' rule, from
 // Porthole's table). Server (Content-Type, kind) and clients share it.
+import { replaceForbiddenArtifactFilePathChars } from "./artifactFilePath";
 import type { ArtifactKind } from "./workspaceArtifacts";
 
 const TYPES: Readonly<Record<string, string>> = {
@@ -91,7 +92,7 @@ const trimFileName = (name: string): string => name.replace(/^[\s.]+|[\s.]+$/gu,
  * several files, the file's own name (its path's last segment).
  */
 export function artifactDownloadFileName(input: { title: string; fileCount: number; path: string }): string {
-  const own = input.path.slice(input.path.lastIndexOf("/") + 1);
+  const own = replaceForbiddenArtifactFilePathChars(input.path.slice(input.path.lastIndexOf("/") + 1));
   if (input.fileCount !== 1) return own;
   const base = artifactSafeFileName(input.title);
   if (base === "") return own;

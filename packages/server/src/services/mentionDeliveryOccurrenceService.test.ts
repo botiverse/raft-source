@@ -1,5 +1,4 @@
-import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
+import { dbTestEveryCase as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
@@ -23,10 +22,6 @@ import {
 
 
 const at = new Date("2026-08-16T00:00:00.000Z");
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 function ackedBusyOccurrence(): MentionDeliveryOccurrenceRow {
   return {
@@ -280,7 +275,6 @@ test("durable busy occurrence survives recovery listing, drains once, and CAS re
 // and cannot mask the guard under test. Acceptance is by mutation: suppressing exactly one guard
 // must redden exactly the arm named for it.
 async function pendingOccurrenceFixture() {
-  await openTestDatabase("pglite://");
   const db = getDb();
   const suffix = randomUUID();
   const [owner] = await db.insert(users).values({

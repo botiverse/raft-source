@@ -131,10 +131,7 @@ export default function EmailVerificationPage({ initialToken, initialReturnTo, o
     return (
       <CenteredCardFrame>
         <div className="w-full">
-          <AuthPageIntro
-            title={formatMessage({ id: "pages.emailVerification.verifiedTitle" })}
-            description={formatMessage({ id: "pages.emailVerification.verifiedDescription" })}
-          />
+          <AuthPageIntro title={formatMessage({ id: "pages.emailVerification.verifiedTitle" })} />
           <Button
             onClick={handleContinue}
             size="xl"

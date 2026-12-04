@@ -34,6 +34,31 @@ export interface SideRoom {
 const MESSAGES_SELECTOR = '[data-testid="message-content-surface"]';
 const TOUCH_PORTRAIT = "(pointer: coarse) and (orientation: portrait) and (max-width: 1279.98px)";
 
+/** Latest measured row width per layout row, updated in useLayoutEffect / ResizeObserver so useRowPlan never forces layout during render. */
+const measuredRowWidths = new WeakMap<HTMLElement, number>();
+
+export function getMeasuredRowWidth(row: HTMLElement): number {
+  return measuredRowWidths.get(row) ?? 0;
+}
+
+function initialSideRoom(): SideRoom {
+  return {
+    room: null,
+    viewportWidth: typeof window === "undefined" ? 1440 : window.innerWidth,
+    panelWidth: 0,
+    panelHeight: 0,
+    composerHeight: 0,
+    threadInRow: false,
+    threadWidth: 0,
+    threadMaximized: false,
+    threadCoversRow: false,
+    rowWidth: 0,
+    threadOpen: false,
+    legacyTask: false,
+    touchPortrait: false,
+  };
+}
+
 /** What the plan reads of the row (#189): its width, the thread and the profile open in it, a legacy panel, a portrait tablet. */
 function measurePlan(row: HTMLElement | null) {
   const thread = row?.querySelector<HTMLElement>(":scope > .thread-side-column") ?? null;
@@ -85,7 +110,7 @@ export function useSideRoom(
   floatSlot: HTMLElement | null,
   onContinuousResize?: { current: LiveRowResizeHandler | null },
 ): SideRoom {
-  const [room, setRoom] = useState<SideRoom>(() => measureRoom(row, floatSlot?.parentElement ?? null));
+  const [room, setRoom] = useState<SideRoom>(initialSideRoom);
   const roomRef = useRef(room);
   useLayoutEffect(() => {
     roomRef.current = room;
@@ -95,6 +120,7 @@ export function useSideRoom(
     const panel = floatSlot?.parentElement ?? null;
     const update = (live: boolean) => {
       const next = measureRoom(row, panel);
+      measuredRowWidths.set(row, next.rowWidth);
       const prev = roomRef.current;
       if (sameRoom(prev, next)) return;
       roomRef.current = next;
@@ -120,6 +146,7 @@ export function useSideRoom(
     mutations?.observe(row, { childList: true, attributes: true, attributeFilter: ["data-thread-maximized"] });
     window.addEventListener("resize", onLive);
     return () => {
+      measuredRowWidths.delete(row);
       resize?.disconnect();
       mutations?.disconnect();
       window.removeEventListener("resize", onLive);

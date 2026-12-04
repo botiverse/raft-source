@@ -110,15 +110,18 @@ async function seedWorld(seed: ReturnType<typeof createSeed>, opts: { enabled?: 
   const peer = await seed.server({ owner: peerUser });
   await addMember(peer.id, author.id);
   __answerFlagForTests(WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY, opts.enabled !== false);
-  const agentA = await createAgent(server.id, `mg-a-${label()}`, { runtime: "claude", model: "sonnet", creatorType: "user", creatorId: manager.id });
+  const agentA = await createAgent(server.id, `mg-a-${label()}`, { runtime: "claude", model: "sonnet", creatorType: "user", creatorId: author.id });
+  await getDb().update(agents).set({ assistantOwnerUserId: manager.id }).where(eq(agents.id, agentA.id));
+  const plainAgent = await createAgent(server.id, `mg-plain-${label()}`, { runtime: "claude", model: "sonnet", creatorType: "user", creatorId: author.id });
   const room = await createChannel(server.id, `mg-room-${label()}`, undefined, "private");
   for (const human of [author, manager, member]) await addHuman(room.id, human.id);
-  await addAgent(room.id, agentA.id);
+  await addAgent(room.id, plainAgent.id);
   const as = async (userId: string, sid: string = server.id) => ({ token: await accessTokenForTest(userId), serverId: sid });
   const byAuthor: Actor = { type: "user", id: author.id };
   const byAgent: Actor = { type: "agent", id: agentA.id };
+  const byPlainAgent: Actor = { type: "agent", id: plainAgent.id };
   return {
-    server, serverId, peer, owner, admin, author, manager, member, peerUser, agentA, room, byAuthor, byAgent,
+    server, serverId, peer, owner, admin, author, manager, member, peerUser, agentA, plainAgent, room, byAuthor, byAgent, byPlainAgent,
     who: { owner: await as(owner.id), admin: await as(admin.id), author: await as(author.id), manager: await as(manager.id), member: await as(member.id), authorInPeer: await as(author.id, peer.id), peerUser: await as(peerUser.id, peer.id) },
     /** A fresh Artifact of the server. */
     make: (input: { author: Actor; homeChannelId?: string; serverHome?: boolean; name?: string; title?: string; originalHomeChannelId?: string }) => artifact({ serverId, ...input }),
@@ -188,8 +191,12 @@ test("widen: the author, the manager of an agent author, and the server's owners
   assert.equal(refused.body.code, "FORBIDDEN");
   await untouched(others, "a member who is neither author nor manager");
   const byAgent = await world.make({ author: world.byAgent, homeChannelId: world.room.id });
-  assert.equal((await widen(app, world.who.author, byAgent, "server")).status, 403, "an agent's Artifact by someone who doesn't manage the agent");
+  assert.equal((await widen(app, world.who.author, byAgent, "server")).status, 403, "a personal assistant's creator who isn't its owner may not");
   await untouched(byAgent, "an agent's Artifact, not its manager");
+  const byPlain = await world.make({ author: world.byPlainAgent, homeChannelId: world.room.id });
+  assert.equal((await widen(app, world.who.author, byPlain, "server")).status, 403, "an ordinary agent's creator does not manage its Artifacts");
+  assert.equal((await remove(app, world.who.author, byPlain)).status, 403);
+  await untouched(byPlain, "an ordinary agent's Artifact, asked by its creator");
 });
 
 test("delete: a Markdown version's excerpt goes with the Artifact, as its files do", async ({ app, seed }) => {
@@ -233,7 +240,6 @@ test("widening needs seeing it now: an admin, an owner or a manager who can't se
   const world = await seedWorld(seed);
   const secret = await createChannel(world.server.id, `mg-secret-${label()}`, undefined, "private");
   await addHuman(secret.id, world.author.id);
-  await addAgent(secret.id, world.agentA.id);
   for (const [who, author] of [["owner", world.byAuthor], ["admin", world.byAuthor], ["manager", world.byAgent]] as const) {
     const item = await world.make({ author, homeChannelId: secret.id });
     const res = await widen(app, world.who[who], item, "server");
@@ -384,7 +390,9 @@ test("widening only to a larger home: the same one is 409 HOME_NOT_WIDER (public
 
 test("public is a person's step: the service refuses an agent, even the author, and lets it widen to the server", async ({ seed }) => {
   const world = await seedWorld(seed);
-  const item = await world.make({ author: world.byAgent, homeChannelId: world.room.id });
+  const pub = await createChannel(world.server.id, `mg-pub-${label()}`);
+  await addHuman(pub.id, world.manager.id);
+  const item = await world.make({ author: world.byAgent, homeChannelId: pub.id });
   const agentActor = { type: "agent" as const, id: world.agentA.id, serverId: world.serverId };
   assert.deepEqual(await widenArtifactHome(agentActor, item.id, "public"), { kind: "forbidden", reason: "Only a person can turn on link sharing for an artifact, since anyone with the link could then open it: ask a person who manages it to choose \"Anyone with the link\" on the web." });
   await untouched(item, "an agent going public");
@@ -462,9 +470,9 @@ test("every move and delete writes an audit row (before, after) and an object ev
 test("a deleted Artifact is gone from every read: viewer, files, comments, frame, dashboard, search, summaries, the agent API; and can't be moved or deleted again", async ({ app, seed }) => {
   const world = await seedWorld(seed);
   const title = `Zephyr ${label()}`;
-  const item = await world.make({ author: world.byAgent, homeChannelId: world.room.id, title });
+  const item = await world.make({ author: world.byPlainAgent, homeChannelId: world.room.id, title });
   const artifactId = asArtifactId(item.id);
-  const { apiKey } = await mintAgentCredential({ agentId: world.agentA.id, scopes: ["read", "send"], name: `mg-${label()}`, issuedVia: "computer", createdByUserId: null });
+  const { apiKey } = await mintAgentCredential({ agentId: world.plainAgent.id, scopes: ["read", "send"], name: `mg-${label()}`, issuedVia: "computer", createdByUserId: null });
   const agentGet = async (path: string) => {
     const res = await fetch(`${app.baseUrl}${path}`, { headers: { Authorization: `Bearer ${apiKey}` } });
     return { status: res.status, body: await res.json() as any };
@@ -489,8 +497,8 @@ test("a deleted Artifact is gone from every read: viewer, files, comments, frame
   };
   // Witness: before, every read has it (the viewer opened it, so it is recent).
   assert.deepEqual(await reads(), { viewer: 200, recent: [item.id], search: [item.id], summary: true, list: [item.id], query: [item.id], read: 200 });
-  assert.equal((await remove(app, world.who.author, { id: item.id })).status, 403, "the author of an agent's Artifact isn't its manager");
-  assert.equal((await remove(app, world.who.manager, item)).status, 204);
+  assert.equal((await remove(app, world.who.author, { id: item.id })).status, 403, "an ordinary agent's creator isn't its manager");
+  assert.equal((await remove(app, world.who.admin, item)).status, 204);
   assert.deepEqual(await reads(), { viewer: 404, recent: [], search: [], summary: false, list: [], query: [], read: 404 });
   for (const [method, path, body] of [
     ["GET", artifactWebPaths.fileContent(artifactId, "index.html")],
@@ -499,7 +507,7 @@ test("a deleted Artifact is gone from every read: viewer, files, comments, frame
     ["POST", artifactWebPaths.home(artifactId), { to: "server" }],
     ["DELETE", artifactWebPaths.artifact(artifactId)],
   ] as Array<[string, string, unknown?]>) {
-    const res = await call(app, method, path, world.who.manager, body);
+    const res = await call(app, method, path, world.who.admin, body);
     assert.deepEqual([res.status, res.body], [404, NOT_VISIBLE], `${method} ${path}`);
   }
   assert.equal((await auditOf(item)).length, 1, "deleted once");
@@ -736,14 +744,19 @@ test("narrow: server → a conversation by an admin and by the author; a member 
   await untouched(others, "a member who is neither author nor manager");
 
   // The service: a smaller home is a person's step, and a delegated actor manages nothing.
-  const agents_ = await world.make({ author: world.byAgent, serverHome: true, originalHomeChannelId: world.room.id });
-  const agentActor = { type: "agent" as const, id: world.agentA.id, serverId: world.serverId };
+  const agents_ = await world.make({ author: world.byPlainAgent, serverHome: true, originalHomeChannelId: world.room.id });
+  const agentActor = { type: "agent" as const, id: world.plainAgent.id, serverId: world.serverId };
   assert.equal((await narrowArtifactHome(agentActor, agents_.id, { kind: "conversation", conversationId: world.room.id })).kind, "forbidden", "the agent author");
   const delegated = { type: "delegated" as const, id: world.manager.id, agentId: world.agentA.id, serverId: world.serverId };
   assert.equal((await narrowArtifactHome(delegated, agents_.id, { kind: "conversation", conversationId: world.room.id })).kind, "forbidden", "a delegated actor");
   await untouched(agents_, "an agent, a delegated actor");
-  // Its manager may.
-  assert.equal((await narrow(app, world.who.manager, agents_, into(world.room))).status, 200);
+  // An admin in #room may narrow it back, and a personal assistant's owner may narrow its DM Artifact back.
+  await addHuman(world.room.id, world.admin.id);
+  assert.equal((await narrow(app, world.who.admin, agents_, into(world.room))).status, 200);
+  const { findOrCreateDM } = await import("../../services/channelService");
+  const paDm = (await findOrCreateDM(world.server.id, world.manager.id, world.agentA.id))!;
+  const paWide = await world.make({ author: world.byAgent, serverHome: true, originalHomeChannelId: paDm.id });
+  assert.equal((await narrow(app, world.who.manager, paWide, into(paDm))).status, 200);
 });
 
 test("narrow: the target is a top-level conversation of the Artifact's server the mover sees, not a thread nor a joint channel, with no guest", async ({ app, seed }) => {
@@ -815,16 +828,16 @@ test("narrow: the target is a top-level conversation of the Artifact's server th
 
 test("narrow: its author keeps it: a person author must see it there, an agent author be in the conversation (409 AUTHOR_LOSES_ACCESS)", async ({ app, seed }) => {
   const world = await seedWorld(seed);
-  // A public channel: every member and agent of the server reads it without joining; agent A hasn't joined.
+  // A public channel: every member and agent of the server reads it without joining; plainAgent hasn't joined.
   const open = await createChannel(world.server.id, `mg-open-${label()}`, undefined, "channel");
-  await addHuman(open.id, world.manager.id);
-  const agents_ = await world.make({ author: world.byAgent, serverHome: true, originalHomeChannelId: open.id });
-  const res = await narrow(app, world.who.manager, agents_, into(open));
+  await addHuman(open.id, world.admin.id);
+  const agents_ = await world.make({ author: world.byPlainAgent, serverHome: true, originalHomeChannelId: open.id });
+  const res = await narrow(app, world.who.admin, agents_, into(open));
   assert.deepEqual([res.status, res.body.code, res.body.details], [409, "AUTHOR_LOSES_ACCESS", { reason: "agent_not_member" }]);
-  assert.deepEqual((await preview(app, world.who.manager, agents_, into(open))).body.details, { reason: "agent_not_member" });
+  assert.deepEqual((await preview(app, world.who.admin, agents_, into(open))).body.details, { reason: "agent_not_member" });
   await untouched(agents_, "the agent author not in the conversation");
-  await addAgent(open.id, world.agentA.id);
-  assert.equal((await narrow(app, world.who.manager, agents_, into(open))).status, 200, "once it is in it");
+  await addAgent(open.id, world.plainAgent.id);
+  assert.equal((await narrow(app, world.who.admin, agents_, into(open))).status, 200, "once it is in it");
 
   // A person author not in a private channel the admin moves it to.
   const adminOnly = await createChannel(world.server.id, `mg-admin-${label()}`, undefined, "private");
@@ -896,7 +909,7 @@ test("after narrowing, who can't see it there loses it: viewer and summaries no 
   assert.deepEqual(await reads(world.who.admin), { viewer: 200, summary: true, search: 1, activity: 1 });
   assert.equal(await rowsOf(world.admin.id), 1);
 
-  // Audited: who, from which home to which, how many lost it (owner, manager and member; agent A), the Activity rows removed.
+  // Audited: who, from which home to which, how many lost it (owner, manager and member; plainAgent — personal assistants aren't server-wide viewers), the Activity rows removed.
   const audit = await auditOf(item);
   assert.deepEqual(audit.map((row) => [row.action, row.actorType, row.actorId, row.before, row.after]), [[
     "narrowed", "user", world.author.id,
@@ -978,12 +991,12 @@ test("without expectedLost a home change only widens (Kirby, #45): public → se
 test("home-change preview: how many of the server's people and agents would lose it, counts only, capped past the budget", async ({ app, seed }) => {
   const world = await seedWorld(seed);
   const ops = await opsChannel(world);
-  // The server: owner, admin, author, manager, member, and agent A. #ops: the author and the admin.
+  // The server: owner, admin, author, manager, member, and plainAgent (personal assistants aren't server-wide viewers). #ops: the author and the admin.
   const serverWide = await world.make({ author: world.byAuthor, serverHome: true, originalHomeChannelId: ops.id });
   const res = await preview(app, world.who.author, serverWide, into(ops));
   assert.equal(res.status, 200, JSON.stringify(res.body));
   assert.deepEqual(res.body, { peopleLosingAccess: 3, agentsLosingAccess: 1, leavesPublic: false });
-  // Into #room (author, manager, member, agent A), had it been made there: the owner and the admin.
+  // Into #room (author, manager, member, plainAgent), had it been made there: the owner and the admin.
   const madeInRoom = await world.make({ author: world.byAuthor, serverHome: true, originalHomeChannelId: world.room.id });
   assert.deepEqual((await preview(app, world.who.author, madeInRoom, into(world.room))).body, { peopleLosingAccess: 2, agentsLosingAccess: 0, leavesPublic: false });
   await untouched(serverWide, "a preview writes nothing");

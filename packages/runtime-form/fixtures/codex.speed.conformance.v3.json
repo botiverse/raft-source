@@ -1,8 +1,9 @@
 {
-  "$comment": "Runtime form v3 conformance cases for Codex mutually-exclusive speed controls (#wg-runtime-form:#31, Lagoon + Cindy). Uses codex.form.v3.json + codex.option-source.speed.v3.json: single-tier model (gpt-6.2-sol) shows only fastMode checkbox; multi-tier model (gpt-6.2-astra) shows only speed select (Standard / Fast / Ultrafast); zero-fast-tier model (gpt-5-mini) hides both. Switching models on edit never submits the hidden field's stale stored value.",
+  "$comment": "Runtime form v3 conformance cases for Codex mutually-exclusive speed controls (#wg-runtime-form:#31, Lagoon + Cindy). Uses codex.form.v3.json + codex.option-source.speed.v3.json (+ codex.option-source.codex-access.v3.json, task #113, default All Access \"full\"): single-tier model (gpt-6.2-sol) shows only fastMode checkbox; multi-tier model (gpt-6.2-astra) shows only speed select (Standard / Fast / Ultrafast); zero-fast-tier model (gpt-5-mini) hides both. Switching models on edit never submits the hidden field's stale stored value.",
   "form": "codex.form.v3.json",
   "sources": {
-    "speed": "codex.option-source.speed.v3.json"
+    "speed": "codex.option-source.speed.v3.json",
+    "codexAccess": "codex.option-source.codex-access.v3.json"
   },
   "cases": [
     {
@@ -17,6 +18,7 @@
       "expectedSubmission": {
         "model": "gpt-6.2-sol",
         "fastMode": true,
+        "codexAccess": "full",
         "envVars": {}
       }
     },
@@ -31,6 +33,7 @@
       "expectedSubmission": {
         "model": "gpt-6.2-astra",
         "speed": "",
+        "codexAccess": "full",
         "envVars": {}
       }
     },
@@ -46,6 +49,7 @@
       "expectedSubmission": {
         "model": "gpt-6.2-astra",
         "speed": "ultrafast",
+        "codexAccess": "full",
         "envVars": {}
       }
     },
@@ -59,6 +63,7 @@
       "expectedHidden": ["fastMode", "speed"],
       "expectedSubmission": {
         "model": "gpt-5-mini",
+        "codexAccess": "full",
         "envVars": {}
       }
     },
@@ -79,6 +84,7 @@
       "expectedSubmission": {
         "model": "gpt-6.2-sol",
         "fastMode": true,
+        "codexAccess": "full",
         "envVars": {}
       }
     },
@@ -98,6 +104,7 @@
       "expectedHidden": ["fastMode", "speed"],
       "expectedSubmission": {
         "model": "gpt-5-mini",
+        "codexAccess": "full",
         "envVars": {}
       }
     },
@@ -118,6 +125,7 @@
       "expectedSubmission": {
         "model": "gpt-6.2-astra",
         "speed": "priority",
+        "codexAccess": "full",
         "envVars": {}
       }
     }

@@ -1,6 +1,6 @@
-import { WorkspaceButton, WorkspaceButtonName, PanelActions, Popover, PopoverTrigger, SidebarHeader, SidebarHeaderTitle } from "@botiverse/raft-ui";
+import { WorkspaceButton, WorkspaceButtonName, PanelActions, Popover, PopoverTrigger, SidebarHeader, SidebarHeaderTitle, Status } from "@botiverse/raft-ui";
 import AppPanelHeader from "../../components/ui/PanelHeader";
-import AttentionDot from "../../components/ui/AttentionDot";
+import Tooltip from "../../components/ui/Tooltip";
 import { PublicPageGlobe } from "../../components/server/PublicPageGlobe";
 import AvatarSlot from "../../components/ui/AvatarSlot";
 import ServerSwitcherMenu from "../../components/ui/ServerSwitcherMenu";
@@ -71,10 +71,13 @@ export function SidebarTopBar({ mobileInline, hideTitle, data, view, sync, home 
                     serverInitial={(serverName ?? "").slice(0, 1).toUpperCase() || "R"}
                     className="shrink-0"
                     badge={hasOtherServerUnread ? (
-                      <AttentionDot
-                        aria-label={formatMessage({ id: "layout.sidebar.otherServersUnread" })}
-                        title={formatMessage({ id: "layout.sidebar.otherServersUnread" })}
-                      />
+                      <Tooltip content={formatMessage({ id: "layout.sidebar.otherServersUnread" })}>
+                        <Status
+                          variant="accent"
+                          role="img"
+                          aria-label={formatMessage({ id: "layout.sidebar.otherServersUnread" })}
+                        />
+                      </Tooltip>
                     ) : undefined}
                   />
                   <WorkspaceButtonName>{serverName || formatMessage({ id: "layout.sidebar.serverFallbackName" })}</WorkspaceButtonName>

@@ -1,5 +1,4 @@
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 
 import { eq } from "drizzle-orm";
@@ -9,10 +8,6 @@ import { AgentOrchestrator } from "./agentOrchestrator";
 import { createAgent } from "./agentService";
 import { registerMachine } from "./machineService";
 import { createServer } from "./serverService";
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 // A freshly started Computer has no running/idle sessions at connect, so the
 // daemon requests no app_config snapshot and system.cleaner never arms its

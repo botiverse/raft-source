@@ -39,9 +39,8 @@ function isBoardDropData(value: TaskDropData | undefined): value is BoardDropDat
  * another column asks for a reason first (`backlogDrop`): the card is back in
  * its own column meanwhile, and stays there unless the person confirms.
  */
-export function useTaskBoardDrag({ tasks, taskV2, currentUserId, canManageServer }: {
+export function useTaskBoardDrag({ tasks, currentUserId, canManageServer }: {
   tasks: Task[];
-  taskV2: boolean;
   currentUserId: string | undefined;
   canManageServer: boolean;
 }) {
@@ -54,11 +53,11 @@ export function useTaskBoardDrag({ tasks, taskV2, currentUserId, canManageServer
   // Each status the dragged card may move to; its own column takes it back.
   const allowedDropStatuses = useCallback((task: Task): Set<TaskStatus> => {
     if (!canEditTaskStatus(task, currentUserId, canManageServer, canWriteChannel(task.channelId))) return new Set();
-    return new Set([task.status, ...getTaskStatusOptions(task, currentUserId, canManageServer, taskV2).map((o) => o.id)]);
-  }, [currentUserId, canManageServer, taskV2, canWriteChannel]);
+    return new Set([task.status, ...getTaskStatusOptions(task, currentUserId, canManageServer).map((o) => o.id)]);
+  }, [currentUserId, canManageServer, canWriteChannel]);
   // A card that can't move somewhere can still be picked up, so each column
   // it won't take can say why: a historical joint task, or a status this task
-  // doesn't have (Backlog on a pre-v2 task).
+  // doesn't have (Backlog on a legacy task).
   const blockedReasons = useMemo<Partial<Record<TaskStatus, string>>>(() => {
     if (!activeTask) return {};
     const allowed = allowedDropStatuses(activeTask);

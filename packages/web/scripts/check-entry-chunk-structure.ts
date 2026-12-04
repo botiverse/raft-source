@@ -63,7 +63,7 @@ export function hasTopLevelAwait(code, file = "chunk.js") {
 }
 
 /**
- * @param {{ manifest: Record<string, { file: string, isEntry?: boolean, imports?: string[] }>, chunks: Map<string, string>, deferred?: string[] }} input
+ * @param {{ manifest: Record<string, { file: string, name?: string, isEntry?: boolean, imports?: string[], dynamicImports?: string[] }>, chunks: Map<string, string>, deferred?: string[] }} input
  */
 export function validateEntryChunkStructure({ manifest, chunks, deferred = [] }) {
   const errors = [];
@@ -99,8 +99,19 @@ export function validateEntryChunkStructure({ manifest, chunks, deferred = [] })
   }
 
   const initialFiles = new Set(initial);
+  const dynamicImportKeys = new Set(
+    Object.values(manifest).flatMap((chunk) => chunk.dynamicImports ?? []),
+  );
   for (const source of deferred) {
-    const chunk = manifest[source];
+    let chunk = manifest[source];
+    if (!chunk) {
+      // A deferred module that another lazy chunk also imports statically is
+      // emitted as a shared chunk (`_<Name>-<hash>.js`, no `src` key in Vite's
+      // manifest) referenced from `dynamicImports` of its callers.
+      const baseName = source.split("/").pop().replace(/\.[^.]+$/, "");
+      const sharedKey = [...dynamicImportKeys].find((key) => manifest[key]?.name === baseName);
+      if (sharedKey) chunk = manifest[sharedKey];
+    }
     if (!chunk) errors.push(`deferred module ${source} has no chunk of its own`);
     else if (initialFiles.has(chunk.file)) errors.push(`deferred module ${source} is in the first download (${chunkName(chunk.file)}): a static import of it reaches the entry`);
   }

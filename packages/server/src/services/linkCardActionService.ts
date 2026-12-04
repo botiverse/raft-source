@@ -17,6 +17,7 @@ import { linkCardOpenOperations } from "../metrics";
 import { recordTraceEvent } from "../tracing/semanticTrace";
 import { PreviewNotSentError } from "./appLinkPreviewHttp";
 import { linkPreviewAudienceKey, previewTransport } from "./appLinkPreviewService";
+import { recordAppCardExecute } from "./appCardExecutors";
 import { admitLinkCardAction, admitLinkCardAppExecute } from "./linkCardActionLimits";
 import { linkCardPreparedDigest, parseLinkCardPreparedDescription, type LinkCardPreparedDescription } from "./linkCardDescription";
 import {
@@ -772,8 +773,14 @@ async function settle(
       lateAnswer ? inArray(linkCardOperations.state, ["sent", "unknown"]) : eq(linkCardOperations.state, "sent"),
       lateAnswer ? sql`EXISTS (SELECT 1 FROM ${linkCardAttempts} a WHERE a.jti = ${jti} AND a.operation_id = ${op.operationId} AND a.phase = 'execute')` : undefined,
     ))
-    .returning({ state: linkCardOperations.state, receiptRevision: linkCardOperations.receiptRevision });
+    .returning({
+      state: linkCardOperations.state, receiptRevision: linkCardOperations.receiptRevision,
+      viewerId: linkCardOperations.viewerId, serverId: linkCardOperations.serverId, providerKind: linkCardOperations.providerKind,
+      providerKey: linkCardOperations.providerKey, installationKey: linkCardOperations.installationKey,
+    });
   if (outcome !== null) await tx.update(linkCardAttempts).set({ outcome }).where(eq(linkCardAttempts.jti, jti));
+  // #proj-apps:#130: the App answered `done` and it is recorded: it knows the person who pressed.
+  if (moved?.state === "done") await recordAppCardExecute(tx, moved);
   if (moved && TERMINAL.includes(next)) {
     // Lazy release already frees the view; clearing it on the expected id keeps
     // free rows in the sweep's index. A later operation's claim is never touched.

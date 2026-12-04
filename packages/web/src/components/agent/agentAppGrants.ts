@@ -66,6 +66,7 @@ const ABILITIES = [
   { key: "signIn", scopes: ["identity", "openid", "profile"], short: "agent.apps.scope.signIn.short", long: "agent.apps.scope.signIn.long" },
   { key: "email", scopes: ["email"], short: "agent.apps.scope.email.short", long: "agent.apps.scope.email.long" },
   { key: "agentDirectory", scopes: ["agent:read"], short: "agent.apps.scope.agentDirectory.short", long: "agent.apps.scope.agentDirectory.long" },
+  { key: "agentComputers", scopes: ["agent_computer:read"], short: "agent.apps.scope.agentComputers.short", long: "agent.apps.scope.agentComputers.long" },
   { key: "events", scopes: ["agent:event:write"], short: "agent.apps.scope.events.short", long: "agent.apps.scope.events.long" },
   { key: "notifications", scopes: ["agent:notification:write"], short: "agent.apps.scope.notifications.short", long: "agent.apps.scope.notifications.long" },
   { key: "actionRequests", scopes: ["agent:action_request:write"], short: "agent.apps.scope.actionRequests.short", long: "agent.apps.scope.actionRequests.long" },

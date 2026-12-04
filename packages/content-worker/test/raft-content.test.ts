@@ -5,8 +5,13 @@ import test from "node:test";
 
 import keyVectors from "@botiverse/raft-shared/src/testVectors/appObjectKeys.vectors.json" with { type: "json" };
 
+import pdfjsPkg from "pdfjs-dist/package.json" with { type: "json" };
+
 import { pdfjsAssetsSource } from "../scripts/pdfjs-assets";
-import { MARKDOWN_FONT_FACES } from "../src/markdown";
+import { MARKDOWN_FONT_FACES, MARKDOWN_STATIC_FONTS_DIR, markdownStaticFontPath } from "../src/markdown";
+
+const PDFJS_VERSION = pdfjsPkg.version;
+const PDFJS_STATIC_DIR = `/_raft/static/pdfjs@${PDFJS_VERSION}/`;
 import {
   ARTIFACTS_PREFIX,
   FAMILY_ID,
@@ -596,41 +601,58 @@ test("Markdown renders with the Worker's renderer, beside its source", async (t)
   assert.equal((await app.contentFetch(`${base}chart.svg`)).status, 200);
 });
 
-test("a Markdown page sets its text in Raft's fonts, served beside it from its own origin under the frame's CSP as it was", async (t) => {
+test("a Markdown page sets its text in Raft's fonts, served at immutable static paths on its own origin under the frame's CSP", async (t) => {
   const app = await setup(t);
   const published = await app.publish({ "docs/notes.md": "# 发布说明\n\n这个版本的字体从 Artifact 自己的源加载。" }, { kind: "markdown", entry: "docs/notes.md", title: "Notes" });
   const { location, served, body, base } = await open(app, published);
   assert.equal(served.status, 200, body);
   const page = body.replace(/\\u003c/gi, "<").replace(/\\u003e/gi, ">").replaceAll('\\"', '"');
   assert.ok(page.includes('<html lang="zh-CN">'), "lang from the words");
-  assert.ok(page.includes("src: url(./../_raft-fonts/space-grotesk-latin.woff2) format('woff2')"), "a face by a path relative to the page");
+  const latinFace = MARKDOWN_FONT_FACES.find((face) => face.file === "space-grotesk-latin.woff2")!;
+  assert.ok(page.includes(`src: url(${markdownStaticFontPath(latinFace)}) format('woff2')`), "a face at its content-hashed static path");
   assert.ok(page.includes("var(--sans-font)"));
-  // font-src as Porthole serves every page with files: its origin's sealed files path (where the
-  // fonts are), never 'self'; the same as an HTML page's, so nothing in it is new for the fonts.
+  // font-src opens the Artifact's sealed files path and its static fonts prefix, never 'self', and matches an HTML page's.
   const fontSrc = directivesOf(served.headers.get("content-security-policy") ?? "")["font-src"]!;
   const sealed = `${location.origin}/__porthole/f/`;
-  assert.ok(fontSrc.includes(sealed) && base!.startsWith(sealed), fontSrc.join(" "));
+  const staticFonts = `${location.origin}${MARKDOWN_STATIC_FONTS_DIR}`;
+  assert.ok(fontSrc.includes(sealed) && fontSrc.includes(staticFonts) && base!.startsWith(sealed), fontSrc.join(" "));
   assert.ok(!fontSrc.includes("'self'"));
   const html = await open(app, await app.publish({ "index.html": HTML }));
   const htmlFontSrc = directivesOf(html.served.headers.get("content-security-policy") ?? "")["font-src"]!;
   assert.deepEqual(fontSrc, htmlFontSrc.map((source) => source.replace(html.location.origin, location.origin)), "an HTML page's font-src");
-  for (const { file, sha256 } of MARKDOWN_FONT_FACES) {
-    const font = await app.contentFetch(`${base}_raft-fonts/${file}`);
+  const authorizeBefore = app.raft.authorizeCalls.length;
+  for (const face of MARKDOWN_FONT_FACES) {
+    const { file, sha256 } = face;
+    const url = `${location.origin}${markdownStaticFontPath(face)}`;
+    const font = await app.contentFetch(url);
     assert.equal(font.status, 200, file);
     assert.equal(font.headers.get("content-type"), "font/woff2", file);
-    assert.equal(font.headers.get("cache-control"), "private, max-age=31536000, immutable", file);
+    assert.equal(font.headers.get("cache-control"), "public, max-age=31536000, immutable", file);
     assert.equal(font.headers.get("etag"), `"${sha256}"`, file);
     assert.equal(font.headers.get("x-content-type-options"), "nosniff", file);
+    assert.equal(font.headers.get("x-robots-tag"), "noindex, nofollow", file);
     assert.equal(font.headers.get("cross-origin-resource-policy"), "same-origin", file);
+    assert.equal(font.headers.get("content-security-policy"), "default-src 'none'; sandbox", file);
     assert.deepEqual(new Uint8Array(await font.arrayBuffer()), new Uint8Array(await readFile(`src/fonts/${file}`)), file);
+    const cached = await app.contentFetch(url, { headers: { "if-none-match": `"${sha256}"` } });
+    assert.equal(cached.status, 304, file);
   }
-  for (const path of ["_raft-fonts/nope.woff2", "_raft-fonts/space-grotesk-vietnamese.woff2", "_raft-fonts/spacegrotesk-OFL.txt", "docs/_raft-fonts/space-grotesk-latin.woff2"])
-    assert.equal((await app.contentFetch(`${base}${path}`)).status, 404, path);
-  // Behind the sealed path like every file of the version: not at the origin's root.
-  assert.notEqual((await app.contentFetch(`${location.origin}/_raft-fonts/space-grotesk-latin.woff2`)).status, 200);
+  assert.equal(app.raft.authorizeCalls.length, authorizeBefore, "static fonts ask neither a ticket nor Raft's authorize");
+  for (const path of [
+    `${MARKDOWN_STATIC_FONTS_DIR}nope.woff2`,
+    `${MARKDOWN_STATIC_FONTS_DIR}0000000000000000/space-grotesk-latin.woff2`,
+    `${MARKDOWN_STATIC_FONTS_DIR}${latinFace.sha256.slice(0, 16)}/spacegrotesk-OFL.txt`,
+    `/_raft-fonts/space-grotesk-latin.woff2`,
+  ]) {
+    const missing = await app.contentFetch(`${location.origin}${path}`);
+    assert.equal(missing.status, 404, path);
+    assert.match(missing.headers.get("x-robots-tag") ?? "", /\bnoindex\b/, path);
+  }
+  // Only valid Artifact labels (`w-<uuid>.<domain>`) serve `/_raft/static/…`.
+  assert.equal((await app.contentFetch(`http://a-x.${app.contentDomain}${markdownStaticFontPath(latinFace)}`)).status, 404);
 });
 
-test("only a Markdown version carries the fonts; an HTML page's paths stay its own", async (t) => {
+test("a version's own files under _raft-fonts/ stay its own and no fonts are duplicated into the version", async (t) => {
   const app = await setup(t);
   const published = await app.publish({ "index.html": HTML, "_raft-fonts/space-grotesk-latin.woff2": "the version's own" });
   const { base } = await open(app, published);
@@ -638,28 +660,61 @@ test("only a Markdown version carries the fonts; an HTML page's paths stay its o
   assert.equal((await app.contentFetch(`${base}_raft-fonts/space-mono-latin-400.woff2`)).status, 404);
 });
 
-test("a PDF opens in the viewer page, with pdf.js served from the version's own path", async (t) => {
+test("a PDF opens in the viewer page, with pdf.js served at an immutable static path reused across reopens while the PDF stays sealed", async (t) => {
   const app = await setup(t);
   const pdf = samplePdf(["One", "Two"]);
   const published = await app.publish({ "reports/q3 summary.pdf": pdf }, { kind: "pdf", entry: "reports/q3 summary.pdf", title: "Q3 <summary>" });
-  const { served, body, base } = await open(app, published);
+  const { location, served, body, base } = await open(app, published);
   assert.equal(served.status, 200);
-  assert.deepEqual(directivesOf(served.headers.get("content-security-policy") ?? "").sandbox, ["allow-scripts", "allow-same-origin"]);
-  assert.ok(body.includes("../_raft-pdf/pdf.min.mjs"), "the library, by a relative path from the entry's directory");
+  const directives = directivesOf(served.headers.get("content-security-policy") ?? "");
+  assert.deepEqual(directives.sandbox, ["allow-scripts", "allow-same-origin"]);
+  const pdfjsOriginPrefix = `${location.origin}${PDFJS_STATIC_DIR}`;
+  for (const name of ["script-src", "worker-src", "connect-src"] as const) {
+    assert.ok(directives[name]!.includes(pdfjsOriginPrefix), `${name} opens ${pdfjsOriginPrefix}`);
+    assert.ok(!directives[name]!.includes("'self'"), `${name} never opens 'self'`);
+  }
+  assert.ok(directives["font-src"]!.includes(`${pdfjsOriginPrefix}standard_fonts/`), "font-src opens pdf.js standard_fonts/");
+  assert.equal(PDFJS_STATIC_DIR, `/_raft/static/pdfjs@${PDFJS_VERSION}/`);
+  assert.ok(body.includes(`${PDFJS_STATIC_DIR}pdf.min.mjs`), "the library at its version-pinned static path");
   assert.ok(body.includes("./q3%20summary.pdf"));
   assert.ok(body.includes("Q3 &lt;summary&gt;") && !body.includes("Q3 <summary>"), "the title escaped");
+
+  // Reopening the same Artifact mints a fresh sealed `/__porthole/f/<sealed>/` prefix for the PDF,
+  // while `pdf.js` keeps the exact same cacheable URL on the Artifact's origin.
+  const reopened = await open(app, published);
+  assert.notEqual(reopened.base, base, "each open gets its own sealed version path");
+  assert.equal(reopened.location.origin, location.origin, "same Artifact origin");
+  assert.ok(reopened.body.includes(`${PDFJS_STATIC_DIR}pdf.min.mjs`));
+
   const file = await app.contentFetch(`${base}reports/q3%20summary.pdf`);
   assert.equal(file.status, 200);
   assert.equal(file.headers.get("content-type"), "application/pdf");
+  assert.match(file.headers.get("cache-control") ?? "", /^private\b/, "the PDF itself stays private behind the sealed path");
   assert.deepEqual(new Uint8Array(await file.arrayBuffer()), pdf);
-  const library = await app.contentFetch(`${base}_raft-pdf/pdf.min.mjs`);
+
+  const authorizeBefore = app.raft.authorizeCalls.length;
+  const library = await app.contentFetch(`${pdfjsOriginPrefix}pdf.min.mjs`);
   assert.equal(library.status, 200);
   assert.equal(library.headers.get("content-type"), "text/javascript; charset=utf-8");
+  assert.equal(library.headers.get("cache-control"), "public, max-age=31536000, immutable");
+  assert.equal(library.headers.get("cross-origin-resource-policy"), "same-origin");
+  assert.equal(library.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(library.headers.get("x-robots-tag"), "noindex, nofollow");
+  assert.equal(library.headers.get("content-security-policy"), null, "worker/module scripts omit sandbox CSP so Web Workers inherit the page's policy");
   assert.equal(await library.text(), await readFile("node_modules/pdfjs-dist/build/pdf.min.mjs", "utf8"));
-  for (const path of ["_raft-pdf/pdf.worker.min.mjs", "_raft-pdf/cmaps/UniGB-UCS2-H.bcmap", "_raft-pdf/standard_fonts/FoxitSerif.pfb", "_raft-pdf/wasm/openjpeg.wasm"])
-    assert.equal((await app.contentFetch(`${base}${path}`)).status, 200, path);
-  // PDF scripting never ships.
-  assert.equal((await app.contentFetch(`${base}_raft-pdf/wasm/quickjs-eval.wasm`)).status, 404);
+  const library304 = await app.contentFetch(`${pdfjsOriginPrefix}pdf.min.mjs`, { headers: { "if-none-match": library.headers.get("etag")! } });
+  assert.equal(library304.status, 304);
+  for (const path of ["pdf.worker.min.mjs", "cmaps/UniGB-UCS2-H.bcmap", "standard_fonts/FoxitSerif.pfb", "wasm/openjpeg.wasm"]) {
+    const asset = await app.contentFetch(`${pdfjsOriginPrefix}${path}`);
+    assert.equal(asset.status, 200, path);
+    assert.equal(asset.headers.get("cache-control"), "public, max-age=31536000, immutable", path);
+    if (!path.endsWith(".mjs")) assert.equal(asset.headers.get("content-security-policy"), "default-src 'none'; sandbox", path);
+  }
+  assert.equal((await app.contentFetch(`${pdfjsOriginPrefix}pdf.min.mjs`, { method: "POST" })).status, 405);
+  assert.equal(app.raft.authorizeCalls.length, authorizeBefore, "static pdf.js files do not call Raft's authorize");
+  // PDF scripting never ships, and pdf.js is no longer duplicated under the version's sealed path.
+  assert.equal((await app.contentFetch(`${pdfjsOriginPrefix}wasm/quickjs-eval.wasm`)).status, 404);
+  assert.equal((await app.contentFetch(`${base}_raft-pdf/pdf.min.mjs`)).status, 404);
 });
 
 test("a PDF's viewer page lays the text over each page itself, under the CSP an HTML page has", async (t) => {
@@ -684,22 +739,24 @@ test("a PDF's viewer page lays the text over each page itself, under the CSP an 
   assert.deepEqual(directivesOf(policy(pdf)), directivesOf(policy(html)), "the viewer page's CSP is an HTML page's");
 });
 
-test("the made pages and pdf.js win over a version's own files at their paths", async (t) => {
+test("the made entry pages win over a version's own files at their paths, and version files cannot shadow static pdf.js or fonts", async (t) => {
   const app = await setup(t);
-  // A PDF version that carries its own viewer page and its own "pdf.js".
+  // A PDF version that carries its own viewer page and its own "_raft-pdf/pdf.min.mjs".
   const pdf = await app.publish(
     { "report.pdf": samplePdf(["One"]), "report.pdf.html": "<!doctype html><p>VERSION OWN VIEWER</p>", "_raft-pdf/pdf.min.mjs": "window.versionOwnPdfjs = 1;" },
     { kind: "pdf", entry: "report.pdf" },
   );
   const opened = await open(app, pdf);
   assert.equal(opened.served.status, 200);
-  assert.ok(opened.body.includes("_raft-pdf/pdf.min.mjs") && !opened.body.includes("VERSION OWN VIEWER"), "the viewer page, not the version's");
+  assert.ok(opened.body.includes(`${PDFJS_STATIC_DIR}pdf.min.mjs`) && !opened.body.includes("VERSION OWN VIEWER"), "the viewer page, not the version's");
   const viewer = await app.contentFetch(`${opened.base}report.pdf.html`);
   assert.ok(!(await viewer.text()).includes("VERSION OWN VIEWER"));
-  const library = await app.contentFetch(`${opened.base}_raft-pdf/pdf.min.mjs`);
+  const library = await app.contentFetch(`${opened.location.origin}${PDFJS_STATIC_DIR}pdf.min.mjs`);
   assert.equal(await library.text(), await readFile("node_modules/pdfjs-dist/build/pdf.min.mjs", "utf8"), "the pinned pdf.js bytes");
+  assert.equal(await (await app.contentFetch(`${opened.base}_raft-pdf/pdf.min.mjs`)).text(), "window.versionOwnPdfjs = 1;", "the version's own file stays at its path");
 
   // A Markdown version that carries its own `<entry>.html`: the entry is still the rendered page.
+  const latinFace = MARKDOWN_FONT_FACES.find((face) => face.file === "space-grotesk-latin.woff2")!;
   const markdown = await app.publish(
     { "notes.md": "# Rendered heading", "notes.md.html": "<!doctype html><p>VERSION OWN PAGE</p>", "_raft-fonts/space-grotesk-latin.woff2": "VERSION OWN FONT" },
     { kind: "markdown", entry: "notes.md" },
@@ -709,8 +766,9 @@ test("the made pages and pdf.js win over a version's own files at their paths", 
   assert.equal(page.served.headers.get("content-type"), "text/html; charset=utf-8", "a page in the shell, never the raw .md");
   assert.ok(page.body.includes("Rendered heading") && !page.body.includes("VERSION OWN PAGE"));
   assert.ok(!(await (await app.contentFetch(`${page.base}notes.md.html`)).text()).includes("VERSION OWN PAGE"));
-  const font = await app.contentFetch(`${page.base}_raft-fonts/space-grotesk-latin.woff2`);
+  const font = await app.contentFetch(`${page.location.origin}${markdownStaticFontPath(latinFace)}`);
   assert.deepEqual(new Uint8Array(await font.arrayBuffer()), new Uint8Array(await readFile("src/fonts/space-grotesk-latin.woff2")), "Raft's font, not the version's");
+  assert.equal(await (await app.contentFetch(`${page.base}_raft-fonts/space-grotesk-latin.woff2`)).text(), "VERSION OWN FONT", "the version's own file stays at its path");
 });
 
 test("pdf.js's served files are the pinned pdfjs-dist's (scripts/pdfjs-assets.ts)", async () => {

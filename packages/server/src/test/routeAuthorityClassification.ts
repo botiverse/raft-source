@@ -69,7 +69,9 @@ export const DELEGABLE_NEVER_ROWS: Readonly<Record<HumanSessionBucket, number>> 
   // +2: POST .../runtimes/:runtime/install-plan and …/install (installs software on the Computer: never delegable).
   // +1: POST .../proc-jobs/stop (stops a process on the Computer: never delegable).
   // +1: POST .../computer-checks/refresh (runs the Computer's checks: never delegable).
-  cat3: 32,
+  // +1: POST /api/agents/:id/workers/:worker/stop (a person stops a Worker on the Computer: never delegable).
+  // +1: POST /api/agents/:id/voice/calls/:callId/feedback (#wg-call:#6: caller rates their own call: never delegable).
+  cat3: 34,
   // -1: PATCH /api/channels/:id/members/:targetType/:memberId/role is `card`, its body held to role member (channel:remove_admin).
   channelLane: 6,
   // +1: PUT /api/integrations/clients/:clientId/server-vouch (every agent may use the App: never delegable).
@@ -77,7 +79,12 @@ export const DELEGABLE_NEVER_ROWS: Readonly<Record<HumanSessionBucket, number>> 
   // +3: PUT /api/mcp/apps/:appId/members-can-connect, PUT /api/mcp/connections/:connectionId/agents,
   // DELETE /api/mcp/connections/:connectionId (RFC 087: whose account an agent acts as; never delegable).
   // +1: PUT /api/mcp/connections/:connectionId/agents/:agentId (RFC 087 §7.1: the Connect card's account choice).
-  integrationLane: 41,
+  // +1: DELETE /api/mcp/connections/:connectionId/agents/:agentId (RFC 087 W6 follow-up #wg-apps-ux:#14: atomic single-agent take-back / unpin).
+  // +2: PUT /api/integrations/agents/:agentId/apps/:clientId and PUT /api/integrations/installs/:installId/agent-access
+  // (#proj-apps:#102: which agents an installed App reaches; never delegable).
+  // +2: POST /api/integrations/clients/:clientId/release-notes and …/release-notes/:noteId/withdraw
+  // (#proj-apps:#111: App-written text others read; never delegable).
+  integrationLane: 46,
   lineG: 5,
   // -4: `assistant`: conversation mute, notification level, sidebar order (move, pin, arrange), save a message.
   // +2: DELETE /api/me/sessions/:familyId, POST /api/me/sessions/revoke-others (signing out one's own sign-ins: never delegable).
@@ -86,9 +93,26 @@ export const DELEGABLE_NEVER_ROWS: Readonly<Record<HumanSessionBucket, number>> 
   // +5: the app step-up routes under /api/auth/app-login/step-up (verifying a sign-in: never delegable).
   // +5: the Add Computer window's computer pairing: create, renew, cancel, status, approve (an approval of one's
   // own: never delegable).
-  notAgentMachine: 302,
+  // +1: POST /api/channels/:id/connect-new-server (a member creates a server and connects it: channel content outside
+  // the server, never delegable).
+  // +1: POST /api/actions/:messageId/close (the person asked closes a question card without answering: their own
+  // decision on a card an agent sent them, never delegable).
+  // +1: POST /api/artifacts/:id/review/drafts/:draftId/send (#421: sending a person's own review draft on its own: never delegable).
+  // +1: POST /api/push/registrations/:installationId/probe (#proj-mobile:#379: caller's own session-bound FCM reachability probe: never delegable).
+  // +1: POST /api/voice/dictation/permits (#raft-feature-flag:#24: mints caller's own dictation permit against their daily quota, never delegable).
+  // +1: POST /api/voice/dictation/feedback (#wg-call:#6: caller submits metrics/feedback for their own dictation session only, never delegable).
+  // +1: POST /api/auth/reset-password/disconnect-preview (read only, by the emailed reset token: never delegable).
+  // +1: a verified member discards their own draft upload on its originating server.
+  notAgentMachine: 310,
   // -1: POST .../revoke-computer-key moved to cat1 (#15305: with `delete: true` it has DELETE's delete + disconnect effect).
-  pure: 13,
+  // +1: POST /api/agents/:id/migration/dismiss (closing a failed migration's card: never delegable).
+  // +2: POST and DELETE /api/servers/:id/machines/:machineId/handover (hand over a Computer, #599 PR B: the
+  // Attached by or revoke-key right designates or cancels, the designee declines; member rows FOR SHARE in user
+  // id order, then the Computer row FOR UPDATE; one handover-row write and its audit row; notices after commit).
+  // +1: PUT /api/servers/:id/machines/:machineId/worker-runtimes (Worker v1 step 2: the Computer's Owner or an owner/admin,
+  // or any non-Guest member on a Public Computer; member rows FOR SHARE in user id order, then the machine row FOR UPDATE;
+  // one computer_settings key write and its audit row; announced after commit).
+  pure: 17,
   readState93: 1,
 };
 
@@ -105,7 +129,15 @@ export const PINNED_BUCKET_COUNTS: Readonly<Record<string, number>> = {
   // +1: PUT /api/agents/:id/voice-settings (Raft voice: editAgents/creator, never guest, under the fence;
   // two columns, whether people may ask or call the agent).
   // -1: POST .../revoke-computer-key moved to cat1 (#15305, Tenny).
-  pure: 13,
+  // +1: POST /api/agents/:id/migration/dismiss (migrateAgents/creator re-checked under the actor fence
+  // inside the dismiss transaction; one display column and the revision on a terminal failed row).
+  // +2: POST and DELETE /api/servers/:id/machines/:machineId/handover (hand over a Computer, #599 PR B: the
+  // Attached by or revoke-key right designates or cancels, the designee declines; member rows FOR SHARE in user
+  // id order, then the Computer row FOR UPDATE; one handover-row write and its audit row; notices after commit).
+  // +1: PUT /api/servers/:id/machines/:machineId/worker-runtimes (Worker v1 step 2: the Computer's Owner or an owner/admin,
+  // or any non-Guest member on a Public Computer; member rows FOR SHARE in user id order, then the machine row FOR UPDATE;
+  // one computer_settings key write and its audit row; announced after commit).
+  pure: 17,
   // +1: POST /api/agents/:id/archive/workspace (agent archive; fenced deleteAgents/creator write on the
   // archived agent).
   // +3: PUT /api/raftbench and the dedicated RaftBench agent create/assignment routes use
@@ -141,17 +173,21 @@ export const PINNED_BUCKET_COUNTS: Readonly<Record<string, number>> = {
   // +3: POST /api/agents/:id/voice/calls, …/:callId/token, …/:callId/hang-up (Raft voice calls: flag, may DM
   // the agent and read its status, voice_callable; token and hang-up the caller only; the effect is a holt-live
   // call, the only write the call's own row).
+  // +1: POST /api/agents/:id/voice/calls/:callId/feedback (#wg-call:#6: caller of the call only; no DB write;
+  // forwards rating/tags/note to holt-live /v1/feedback, blocked under RAFT_PRIVACY_MODE).
   // +1: POST /api/servers/:id/machines/:machineId/runtimes/:runtime/upgrade (behind runtime_upgrade_button;
   // same authority as the sign-in, attaching human or owner/admin; runs the runtime's own updater on the
   // Computer when a person asks, no DB write).
-  // +2: POST .../runtimes/:runtime/install-plan and …/install (behind runtime_install_button; same authority as
-  // Upgrade, attaching human or owner/admin; read the plan, then run the runtime's own installer on the Computer
-  // when a person confirms; the install's only write is its audit row).
+  // +2: POST .../runtimes/:runtime/install-plan and …/install (same authority as Upgrade, attaching human or
+  // owner/admin; read the plan, then run the runtime's own installer on the Computer when a person confirms; the
+  // install's only write is its audit row).
   // +1: POST /api/servers/:id/machines/:machineId/proc-jobs/stop (controlComputers or the live attacher, and an
   // agent the person may find; stops one raft proc job on the Computer, the only write its audit row).
   // +1: POST /api/servers/:id/machines/:machineId/computer-checks/refresh (the attaching human or editMachines, behind
   // computer_checks_v0; asks the Computer for one round of its fixed checks, 30 s per Computer; no DB write).
-  cat3: 33,
+  // +1: POST /api/agents/:id/workers/:worker/stop (same authority as a sub-agent's Stop, behind worker_v1; stops one
+  // of the agent's Workers on its Computer, the only write its audit row; docs/contracts/worker-snapshot.md).
+  cat3: 35,
   // +1: POST /api/servers/:id/assistant (RFC 075 v4; any member creates their own assistant, no
   // capability; the removal race is line G like POST /api/agents).
   // +1: staging-only owner creates hosted Cindy (#10495); same create admission as POST /api/agents.
@@ -196,6 +232,7 @@ export const ROUTE_AUTHORITY_CLASSIFICATION: readonly RouteClassification[] = [
   { route: "DELETE /api/agents/:id/connections/:provider", bucket: "cat3", reason: "editAgents or creator, never guest; no Raft authority write (audit row only); the provider detaches the agent from its connector" },
   { route: "DELETE /api/agents/:id/connections/:provider/connectors/:connectorId", bucket: "cat3", reason: "editAgents or creator of the agent AND creator or owner/admin of the connector, never guest; no Raft authority write (audit row only); the provider disconnects the tenant connector" },
   { route: "DELETE /api/agents/:id/credentials/:credentialId", bucket: "pure", reason: "issueAgentCredentials or creator; agent credential revoke" },
+  { route: "DELETE /api/attachments/:id/draft", bucket: "notAgentMachine", reason: "verified human member discards their own pending attachment reservation on its originating server; the transaction preserves sent attachments" },
   { route: "DELETE /api/attachments/^\\/upload-sessions\\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\\/?$/i", bucket: "notAgentMachine", reason: "attachments / share artifacts" },
   { route: "DELETE /api/auth/identities/:provider", bucket: "notAgentMachine", reason: "caller's own account, session or device login" },
   { route: "DELETE /api/channels/:id", bucket: "notAgentMachine", reason: "channel / thread / inbox state" },
@@ -212,6 +249,7 @@ export const ROUTE_AUTHORITY_CLASSIFICATION: readonly RouteClassification[] = [
   { route: "DELETE /api/mcp/apps/:appId/logo", bucket: "notAgentMachine", reason: "manageIntegrations capability; clears an MCP App's logo (Server-level App profile), no Agent/Machine relationship" },
   { route: "DELETE /api/mcp/apps/:appId/connections/:connectionId", bucket: "notAgentMachine", reason: "same rule as DELETE /api/mcp/connections/:connectionId: a shared MCP Connection by manageIntegrations, a member's own by its owner or manageExternalAuth (revoke, the owner told), authorized under the membership fence before its OAuth tokens go; a person's own session; audited; Agents pinned to a deleted shared one are refused (dead-pin rule), no Agent/Machine authority write" },
   { route: "DELETE /api/mcp/connections/:connectionId", bucket: "integrationLane", reason: "RFC 087 revoke: a member's own MCP Connection by its owner or manageExternalAuth, a shared one by manageIntegrations, re-checked under the caller's membership row lock; a person's own session only (refuses an assistant acting as its owner and a card dispatch); OAuth tokens deleted first (Disconnect's helper), then the row, its personal grants cascade; audited; no Agent-relation authority" },
+  { route: "DELETE /api/mcp/connections/:connectionId/agents/:agentId", bucket: "integrationLane", reason: "RFC 087 W6 follow-up (#wg-apps-ux:#14): atomic single-agent take-back / unpin (setMcpConnectionAgents remove); a member's own MCP Connection by its owner only (flag on, a member not a guest, an agent they can find; keeps all other grants intact), a shared one by manageExternalAuth (unpins only if pinned here; default and enabled untouched), under the caller's membership fence; a person's own session only; audited; no Agent-relation authority" },
   { route: "DELETE /api/mcp/apps/:appId/connections/:connectionId/oauth", bucket: "integrationLane", reason: "Managed MCP per-Connection OAuth disconnect; same lane as DELETE /api/mcp/servers/:mcpServerId/oauth. Predicate, under the membership fence: a shared Connection, server capabilities manageIntegrations and manageExternalAuth (owner/admin); a member's own (RFC 087), its owner or manageExternalAuth (revoke: audited, the owner told), a person's own session; no Agent-relation authority" },
   { route: "DELETE /api/mcp/servers/:mcpServerId", bucket: "notAgentMachine", reason: "manageIntegrations capability; Server-level MCP server config" },
   { route: "DELETE /api/mcp/servers/:mcpServerId/oauth", bucket: "integrationLane", reason: "Managed MCP OAuth disconnect: confirmed removal/demotion race, fix #proj-backend-general task #165, audit task #164. Predicate: server capability manageExternalAuth (owner/admin); no Agent-relation authority" },
@@ -310,6 +348,7 @@ export const ROUTE_AUTHORITY_CLASSIFICATION: readonly RouteClassification[] = [
   { route: "PATCH /internal/agent/:id/reminders/:reminderId", bucket: "nonHuman", reason: "legacy machine-key principal acting for its Agent; no human Server authority" },
   { route: "PATCH /internal/agent/:id/server", bucket: "nonHuman", reason: "legacy machine-key principal acting for its Agent; no human Server authority" },
   { route: "POST /^\\/api\\/message-translations:batch$/", bucket: "notAgentMachine", reason: "message content" },
+  { route: "POST /api/actions/:messageId/close", bucket: "notAgentMachine", reason: "a person who may answer a question card closes it without answering, or a host owner/admin declines a channel:invite_external card (conditional card state update under the card's source lock); no Agent/Machine authority write" },
   { route: "POST /api/actions/:messageId/event", bucket: "notAgentMachine", reason: "action card client telemetry event under channel read access" },
   { route: "POST /api/actions/:messageId/execute", bucket: "integrationLane", reason: "integration:approve_agent_login kind: confirmed race, fix #proj-backend-general task #165 (audit #164), predicate manageExternalAuth. install / register / recover integration kinds: confirmed unlocked in-transaction membership races, fix #proj-backend-general task #168, audit #167. agent:create / channel:add_member need a dialog and write nothing" },
   { route: "POST /api/actions/:messageId/mark-executed", bucket: "notAgentMachine", reason: "records card state; the create itself is POST /api/agents (line G)" },
@@ -320,6 +359,8 @@ export const ROUTE_AUTHORITY_CLASSIFICATION: readonly RouteClassification[] = [
   { route: "POST /api/actions/:messageId/send-create-agent-card", bucket: "notAgentMachine", reason: "task #10: an owner who can see a done agent seat request posts one agent:create card (requester_user_id = the owner, name from the outcome) in that request's DM; the agent itself is created later through POST /api/agents (line G); no Agent/Machine authority write" },
   { route: "POST /api/actions/:messageId/seats-added", bucket: "notAgentMachine", reason: "task #10: an owner completes a seat request once the seats count (conditional state update); its invites go through createInvite and a Guest promotion through transitionMemberRole (the fenced authority transition), as that owner; nothing is done as the asker; no Agent/Machine authority write" },
   { route: "POST /api/actors/resolve", bucket: "notAgentMachine", reason: "read-only batched display identity (name, avatar, home Server) under requireServer; never guest; writes no row" },
+  { route: "POST /api/voice/dictation/permits", bucket: "notAgentMachine", reason: "Composer voice dictation (voice_dictation_v1): authenticated non-guest server member under requireServer; mints a single-use 60s holt-live dictation permit metered against the caller's own daily quota bucket on this server; no Agent/Machine authority write" },
+  { route: "POST /api/voice/dictation/feedback", bucket: "notAgentMachine", reason: "Composer voice dictation quality metrics & feedback (#wg-call:#6): authenticated non-guest server member under requireServer; verifies server-recorded ownership of the caller's own dictation permit sessionId, strips samples off-flag, blocks under RAFT_PRIVACY_MODE, and forwards to holt-live /v1/feedback; no Agent/Machine authority write" },
   { route: "POST /api/agent/login", bucket: "nonHuman", reason: "bootstrap-token exchange (env-gated); caller holds no human session" },
   { route: "POST /api/agents", bucket: "lineG", reason: "createAgents capability only, no creator relation yet; removal/demotion race is #93 line G" },
   { route: "POST /api/agents/:id/connections/:provider", bucket: "cat3", reason: "editAgents or creator, never guest; with connectorId (reconnect in place) also creator or owner/admin of the connector; no Raft authority write (audit row only); starts the provider-owned OAuth flow bound to the caller" },
@@ -332,6 +373,7 @@ export const ROUTE_AUTHORITY_CLASSIFICATION: readonly RouteClassification[] = [
   { route: "PUT /api/agents/:id/external-setup-method", bucket: "pure", reason: "editAgents or creator; which connection instructions an external agent's page shows first (#wg-external-agent-ux:#2); no credential or connection change" },
   { route: "POST /api/agents/:id/archive/workspace", bucket: "cat1", reason: "deleteAgents or creator of the archived agent (plus controlComputers or Computer creator for a named Computer); op request fenced; Computer dispatch effect open in #93" },
   { route: "POST /api/agents/:id/migrate", bucket: "cat2", delegable: "assistant", reason: "migration admission and effect both not linearized; #93 line C" },
+  { route: "POST /api/agents/:id/migration/dismiss", bucket: "pure", reason: "migrateAgents or creator re-checked under the actor membership fence inside the dismiss transaction; one display column (notice_dismissed_at) and the revision on a terminal failed row; no runtime effect" },
   { route: "POST /api/agents/:id/migration/confirm-hosted", bucket: "pure", reason: "migrateAgents or creator re-checked under the actor membership fence inside the hosted switch transaction (runtime -> external, provisioning row); provider call runs later in the provisioning worker" },
   { route: "POST /api/agents/:id/migration/cancel", bucket: "cat2", reason: "migration cancellation admission and effect both not linearized; #93 line C" },
   { route: "POST /api/agents/:id/onboarding-identity-adoption", bucket: "pure", reason: "editAgents or creator; official onboarding identity adoption write" },
@@ -341,7 +383,9 @@ export const ROUTE_AUTHORITY_CLASSIFICATION: readonly RouteClassification[] = [
   { route: "POST /api/agents/:id/voice/calls", bucket: "cat3", reason: "Raft voice calls (agent_voice_v1): a non-guest who may DM the agent and read its status, voice_callable, re-read live; writes only the call's own row; the effect is a holt-live session speaking as the agent" },
   { route: "POST /api/agents/:id/voice/calls/:callId/token", bucket: "cat3", reason: "Raft voice calls: the caller of a running call, with the start rule re-read; no DB write; a new holt-live room token" },
   { route: "POST /api/agents/:id/voice/calls/:callId/hang-up", bucket: "cat3", reason: "Raft voice calls: the caller only; no DB write; asks holt-live to stop the session (its ended callback finishes the call)" },
+  { route: "POST /api/agents/:id/voice/calls/:callId/feedback", bucket: "cat3", reason: "Raft voice calls (#wg-call:#6): the caller of the call only; no DB write; blocked under RAFT_PRIVACY_MODE; forwards rating/tags/note to holt-live /v1/feedback with server-recorded trace_id" },
   { route: "POST /api/agents/:id/interrupt-turn", bucket: "cat3", reason: "controlAgentRuntime or creator (a personal assistant: its owner only, no admin exception); turn interrupt only, agent keeps running; #10411" },
+  { route: "POST /api/agents/:id/workers/:worker/stop", bucket: "cat3", reason: "controlAgentRuntime or creator (a personal assistant: its owner only), behind worker_v1; Computer command dispatch (stop one Worker by agent and name, the stopper's handle from the session; the conversation goes back to the agent), agent.worker_stopped audit row only; docs/contracts/worker-snapshot.md" },
   { route: "POST /api/agents/:id/subagents/:taskId/interrupt", bucket: "cat3", reason: "controlAgentRuntime or creator (a personal assistant: its owner only); stops one sub-agent's turn, the agent keeps running; #proj-runtime:#41" },
   { route: "POST /api/announcements/:id/dismiss", bucket: "notAgentMachine", reason: "product announcements / release notes" },
   { route: "POST /api/app-installation/agent-reminder-messages", bucket: "nonHuman", reason: "App installation credential (official app with agent_reminder_write); no human session, no Agent/Machine relationship authority" },
@@ -394,6 +438,7 @@ export const ROUTE_AUTHORITY_CLASSIFICATION: readonly RouteClassification[] = [
   { route: "POST /api/auth/register", bucket: "notAgentMachine", reason: "caller's own account, session or device login" },
   { route: "POST /api/auth/resend-verification", bucket: "notAgentMachine", reason: "caller's own account, session or device login" },
   { route: "POST /api/auth/reset-password", bucket: "notAgentMachine", reason: "caller's own account, session or device login" },
+  { route: "POST /api/auth/reset-password/disconnect-preview", bucket: "notAgentMachine", reason: "read only, by the emailed reset token: what a reset would disconnect for the token's own person; changes nothing" },
   { route: "POST /api/auth/staging-self-account/retire", bucket: "notAgentMachine", reason: "caller's own account, session or device login" },
   { route: "POST /api/auth/verify-email", bucket: "notAgentMachine", reason: "caller's own account, session or device login" },
   { route: "POST /api/auth/second-factor/backup-codes/regenerate", bucket: "notAgentMachine", reason: "caller's own account: two-step verification of the signed-in person's own web session" },
@@ -430,6 +475,7 @@ export const ROUTE_AUTHORITY_CLASSIFICATION: readonly RouteClassification[] = [
   { route: "POST /api/channels/:id/disconnect", bucket: "notAgentMachine", reason: "channel / thread / inbox state" },
   { route: "POST /api/channels/:id/joint-servers/:serverId/disconnect", bucket: "notAgentMachine", reason: "channel / thread / inbox state" },
   { route: "POST /api/channels/:id/connect-my-servers", bucket: "notAgentMachine", reason: "#wg-rbac:#37 member connect: a current member of the channel (joint member, host private-channel member, or bound host Guest; assertChannelMemberActor, hidden 404 otherwise) connects servers they own or administer, no approval; membership and each server's owner/admin re-checked under the connection's locks (self_connect operation); not Agent/Machine authority" },
+  { route: "POST /api/channels/:id/connect-new-server", bucket: "notAgentMachine", reason: "#wg-rbac:#37 member connect, a new server: a current member of the channel (as connect-my-servers; assertChannelMemberActor, hidden 404 otherwise) with no server of their own creates one they own (POST /api/servers' create, its per-person rate) and connects it, no approval; the Guest Computer refusal and the connection preflighted before creating; membership and the owner role re-checked under the connection's locks (self_connect operation); not Agent/Machine authority" },
   { route: "POST /api/channels/:id/join", bucket: "notAgentMachine", reason: "channel / thread / inbox state" },
   { route: "POST /api/channels/:id/joint-invite/resend", bucket: "notAgentMachine", reason: "channel / thread / inbox state" },
   { route: "POST /api/channels/:id/joint-invites", bucket: "notAgentMachine", reason: "channel / thread / inbox state" },
@@ -485,11 +531,15 @@ export const ROUTE_AUTHORITY_CLASSIFICATION: readonly RouteClassification[] = [
   { route: "POST /api/integrations/clients/:clientId/app-notifications/webhook/rotate-secret", bucket: "integrationLane", reason: "confirmed membership race, fix #proj-backend-general task #168 (owner Ark), audit #167. Predicate: server capability rotateServerSecrets; no Agent-relation authority" },
   { route: "POST /api/integrations/clients/:clientId/logo", bucket: "integrationLane", reason: "confirmed membership race, fix #proj-backend-general task #168 (owner Ark), audit #167. Predicate: server capability manageIntegrations; no Agent-relation authority" },
   { route: "POST /api/integrations/clients/:clientId/regenerate-secret", bucket: "integrationLane", reason: "confirmed membership race, fix #proj-backend-general task #168 (owner Ark), audit #167. Predicate: server capability rotateServerSecrets; no Agent-relation authority" },
+  { route: "POST /api/integrations/clients/:clientId/release-notes", bucket: "integrationLane", reason: "Predicate: server capability manageIntegrations on the App's own Server (as PATCH /api/integrations/clients/:clientId); writes only the App's own release-note row under the App's row lock; no Agent-relation authority (#proj-apps:#111)" },
+  { route: "POST /api/integrations/clients/:clientId/release-notes/:noteId/withdraw", bucket: "integrationLane", reason: "Predicate: server capability manageIntegrations on the App's own Server (as PATCH /api/integrations/clients/:clientId); writes only the App's own release-note row under the App's row lock; no Agent-relation authority (#proj-apps:#111)" },
   { route: "POST /api/integrations/clients/:clientId/request-publish", bucket: "integrationLane", reason: "confirmed membership race, fix #proj-backend-general task #168 (owner Ark), audit #167. Predicate: server capability manageIntegrations; no Agent-relation authority" },
   { route: "POST /api/integrations/clients/:clientId/request-unpublish", bucket: "integrationLane", reason: "confirmed membership race, fix #proj-backend-general task #168 (owner Ark), audit #167. Predicate: server capability manageIntegrations; no Agent-relation authority" },
   { route: "POST /api/integrations/clients/:clientId/withdraw-publish", bucket: "integrationLane", reason: "server capability manageIntegrations; the withdraw re-reads the app under its row lock and only moves a pending publish request on the request's Server back to private; no Agent-relation authority" },
   { route: "POST /api/integrations/clients/:clientId/share-links", bucket: "integrationLane", reason: "confirmed membership race, fix #proj-backend-general task #168 (owner Ark), audit #167. Predicate: server capability manageIntegrations; no Agent-relation authority" },
   { route: "POST /api/integrations/agents/:agentId/grants", bucket: "integrationLane", reason: "Grant an app access to an agent on its behalf. Predicate: server capability manageExternalAuth, or the agent's human creator (fresh role read, member required); app must already be usable on the server" },
+  { route: "PUT /api/integrations/agents/:agentId/apps/:clientId", bucket: "integrationLane", reason: "One agent's switch for one App (#proj-apps:#102): on grants the installation's approved scopes, off revokes the pair's grants and agent tokens and writes the auto-grant block, audited. Predicate: server capability manageExternalAuth, or the agent's human creator / personal assistant's owner (fresh role read, member required); a creator does not reopen a block whose writer holds manageExternalAuth now" },
+  { route: "PUT /api/integrations/installs/:installId/agent-access", bucket: "integrationLane", reason: "Which agents an installed third-party App reaches, all or selected (#proj-apps:#102). Predicate: server capability manageIntegrations (as install and uninstall); the installation row of the request's Server locked FOR UPDATE, the confirmed agent sets compared under it, one column written and audited; writes no grant or block" },
   { route: "POST /api/integrations/grants/:grantId/revoke", bucket: "integrationLane", reason: "confirmed removal/demotion race, fix #proj-backend-general task #165, audit #164. Predicate: server capability manageExternalAuth, or the human creator of the agent the request/grant is about (fresh role read, member required)" },
   { route: "POST /api/integrations/marketplace/:clientId/install", bucket: "integrationLane", reason: "confirmed membership race, fix #proj-backend-general task #168 (owner Ark), audit #167. Predicate: server capability manageIntegrations; no Agent-relation authority" },
   { route: "POST /api/integrations/clients/:clientId/install/bot", bucket: "integrationLane", reason: "App-owned Bot grant/revoke. Predicate: server capability manageIntegrations; writes app_bot_bindings + agents (managed) in one tx; no Agent-relation authority" },
@@ -547,6 +597,7 @@ export const ROUTE_AUTHORITY_CLASSIFICATION: readonly RouteClassification[] = [
   { route: "POST /api/push/family-revoke", bucket: "notAgentMachine", reason: "caller's own push / notification device registration" },
   { route: "POST /api/push/prompt-events", bucket: "notAgentMachine", reason: "caller's own push / notification device registration" },
   { route: "POST /api/push/registrations", bucket: "notAgentMachine", reason: "caller's own push / notification device registration" },
+  { route: "POST /api/push/registrations/:installationId/probe", bucket: "notAgentMachine", reason: "caller's own push / notification device registration" },
   { route: "POST /api/push/subscribe", bucket: "notAgentMachine", reason: "caller's own push / notification device registration" },
   { route: "POST /api/push/test", bucket: "notAgentMachine", reason: "caller's own push / notification device registration" },
   { route: "POST /api/read-mutations", bucket: "notAgentMachine", reason: "caller's own human read state only (principalKind defaults to human)" },
@@ -560,6 +611,9 @@ export const ROUTE_AUTHORITY_CLASSIFICATION: readonly RouteClassification[] = [
   { route: "POST /api/servers/:id/machines/:machineId/agents/:agentId/feedback/:reportId/transcript", bucket: "cat3", reason: "editAgents or creator; daemon transcript request only; #93 runtime command chain" },
   { route: "POST /api/servers/:id/machines/:machineId/computer-lifecycle-operations", bucket: "cat1", reason: "controlComputers or live attacher; operation/target admission fenced; dispatch effect open in #93" },
   { route: "POST /api/servers/:id/machines/:machineId/computer/:action", bucket: "cat1", reason: "controlComputers or live attacher; operation/dispatch admission fenced; send effect open in #93" },
+  { route: "POST /api/servers/:id/machines/:machineId/handover", bucket: "pure", reason: "the Computer's live attacher or removeMachines, re-checked under the actor's and designee's member rows FOR SHARE, then the Computer row FOR UPDATE; designee non-guest with registerMachines; writes one handover row (cancelling the open one) and audit; no key or attacher change (hand over, #599 PR B)" },
+  { route: "DELETE /api/servers/:id/machines/:machineId/handover", bucket: "pure", reason: "the live attacher, the designator, the designee (declining) or removeMachines, under the actor's member row FOR SHARE then the Computer row FOR UPDATE; marks the open handover canceled and audits it (hand over, #599 PR B)" },
+  { route: "PUT /api/servers/:id/machines/:machineId/worker-runtimes", bucket: "pure", reason: "the Computer's Owner (still a member) or an owner/admin, or on a Public Computer any non-Guest member (decideWorkerRuntimesChange); the actor's and the Owner's member rows FOR SHARE in user id order, then the machine row FOR UPDATE; one computer_settings key write (merge by key) and its audit row; cleared on every owner or connector change; announced after commit" },
   { route: "PUT /api/servers/:id/machines/:machineId/owner", bucket: "pure", reason: "editMachines (owner/admin), the current owner, or the connector claiming a Public Computer; actor's and new owner's member rows FOR SHARE, then the machine row FOR UPDATE; owner column write + audit; no rights change (Computer owner v1)" },
   { route: "POST /api/servers/:id/machines/:machineId/rotate-key", bucket: "pure", reason: "rotateMachineKeys only in effect (a raw daemon has no live attacher); machine key rotation" },
   { route: "POST /api/servers/:id/machines/:machineId/revoke-computer-key", bucket: "cat1", reason: "removeMachines or live attacher re-checked under the membership fence; under the machine row lock, refused (409) while other people's agents are on it unless every one is named in forceAgentIds (then unbound and stopped); revokes one Computer key and its machine's runner keys; with `delete: true` also deleteMachine and its computer.removed audit in the same fenced transaction (authorized once, before the revoke), the machine disconnect after commit as DELETE does" },
@@ -575,8 +629,8 @@ export const ROUTE_AUTHORITY_CLASSIFICATION: readonly RouteClassification[] = [
   { route: "POST /api/servers/:id/machines/:machineId/runtime-account-usage/:provider/refresh", bucket: "cat3", reason: "attaching human or editMachines; cooldown cache key + runtime request; #93 runtime command chain" },
   { route: "POST /api/servers/:id/machines/:machineId/computer-checks/refresh", bucket: "cat3", reason: "attaching human or editMachines (canSeeComputerRuntimeAccounts, as runtime account usage), behind computer_checks_v0; Computer dispatch of computer:checks:config and computer:checks:refresh (no parameters), 30 s claim per Computer in the cache, no DB write; #93 runtime command chain" },
   { route: "POST /api/servers/:id/machines/:machineId/proc-jobs/stop", bucket: "cat3", reason: "controlComputers or the live attacher (canManageComputer control), and the agent must be one the person may find (404 otherwise); Computer command dispatch (stop one raft proc job by agent and name, the stopper's handle from the session), computer.proc_job_stopped audit row only; #93 runtime command chain" },
-  { route: "POST /api/servers/:id/machines/:machineId/runtimes/:runtime/install", bucket: "cat3", reason: "attaching human or owner/admin (same as Upgrade and the runtime sign-in), behind runtime_install_button; Computer runtime installer dispatch on a person's confirmation only (the runtime id alone; the command is OAR's on the Computer), computer.runtime_install audit row only; #93 runtime command chain" },
-  { route: "POST /api/servers/:id/machines/:machineId/runtimes/:runtime/install-plan", bucket: "cat3", reason: "attaching human or owner/admin (same as Upgrade), behind runtime_install_button; Computer read of what the runtime's installer would run, nothing run, per-user/Computer rate limit, no DB write; #93 runtime command chain" },
+  { route: "POST /api/servers/:id/machines/:machineId/runtimes/:runtime/install", bucket: "cat3", reason: "attaching human or owner/admin (same as Upgrade and the runtime sign-in); Computer runtime installer dispatch on a person's confirmation only (the runtime id alone; the command is OAR's on the Computer), computer.runtime_install audit row only; #93 runtime command chain" },
+  { route: "POST /api/servers/:id/machines/:machineId/runtimes/:runtime/install-plan", bucket: "cat3", reason: "attaching human or owner/admin (same as Upgrade); Computer read of what the runtime's installer would run, nothing run, per-user/Computer rate limit, no DB write; #93 runtime command chain" },
   { route: "POST /api/servers/:id/machines/:machineId/runtimes/:runtime/upgrade", bucket: "cat3", reason: "attaching human or owner/admin (same as the runtime sign-in), behind runtime_upgrade_button; Computer runtime updater dispatch on a person's request only, no DB write; #93 runtime command chain" },
   { route: "POST /api/servers/:id/machines/:machineId/runtimes/rescan", bucket: "cat3", reason: "orchestrator runtime rescan only; #93 runtime command chain" },
   { route: "POST /api/servers/:id/scope-attestation", bucket: "notAgentMachine", reason: "signs a scope attestation; no DB write" },
@@ -627,6 +681,7 @@ export const ROUTE_AUTHORITY_CLASSIFICATION: readonly RouteClassification[] = [
   { route: "DELETE /api/artifacts/:id/review/drafts", bucket: "notAgentMachine", reason: "Workspace Artifacts discard all review drafts: the reader's own drafts on an Artifact they can see; app_artifacts rows only" },
   { route: "PATCH /api/artifacts/:id/review/drafts/:draftId", bucket: "notAgentMachine", reason: "Workspace Artifacts review draft edit: the reader's own draft (anyone else's is 404); app_artifacts rows only" },
   { route: "DELETE /api/artifacts/:id/review/drafts/:draftId", bucket: "notAgentMachine", reason: "Workspace Artifacts review draft delete: the reader's own draft (anyone else's is 404); app_artifacts rows only" },
+  { route: "POST /api/artifacts/:id/review/drafts/:draftId/send", bucket: "notAgentMachine", reason: "Workspace Artifacts single review draft send (#421): the reader's own draft posted as one comment on an Artifact they still see and take part in (webReviews.ts sendReviewDraft), moving its claimed images and deleting only that draft; app_artifacts rows, object event and notices to agents that can see it; no Server authority" },
   { route: "POST /api/artifacts/:id/review/submit", bucket: "notAgentMachine", reason: "Workspace Artifacts review by a person (S8): the reader's own drafts posted as comments on an Artifact they still see (reviews.ts submitReview), app_artifacts rows and notices to agents that can see it; no Server authority" },
   { route: "PUT /api/artifacts/:id/subscription", bucket: "notAgentMachine", reason: "Workspace Artifacts follow: the reader's own subscription row on an Artifact they can see" },
   { route: "DELETE /api/artifacts/:id/subscription", bucket: "notAgentMachine", reason: "Workspace Artifacts unfollow: the reader's own subscription row" },
@@ -665,11 +720,14 @@ export const ROUTE_AUTHORITY_CLASSIFICATION: readonly RouteClassification[] = [
   { route: "POST /internal/agent-api/integrations/app/rotate-secret", bucket: "nonHuman", reason: "sk_agent principal (routeAuthPolicy registry); no human Server authority" },
   { route: "POST /internal/agent-api/integrations/app/transfer-owner", bucket: "nonHuman", reason: "sk_agent principal (routeAuthPolicy registry); no human Server authority" },
   { route: "POST /internal/agent-api/integrations/app/update", bucket: "nonHuman", reason: "sk_agent principal (routeAuthPolicy registry); no human Server authority" },
+  { route: "POST /internal/agent-api/integrations/app/release-notes", bucket: "nonHuman", reason: "sk_agent principal (routeAuthPolicy registry); the App's owner or a server admin, checked under the App's row lock; no human Server authority" },
+  { route: "POST /internal/agent-api/integrations/app/release-notes/withdraw", bucket: "nonHuman", reason: "sk_agent principal (routeAuthPolicy registry); the App's owner or a server admin, checked under the App's row lock; no human Server authority" },
   { route: "POST /internal/agent-api/integrations/login", bucket: "nonHuman", reason: "sk_agent principal (routeAuthPolicy registry); no human Server authority" },
   { route: "POST /internal/agent-api/integrations/token", bucket: "nonHuman", reason: "sk_agent principal; actor-bound audience JWT issuance rechecks Agent, App and grant authority" },
   { route: "POST /internal/agent-api/mcp/call", bucket: "nonHuman", reason: "sk_agent principal (routeAuthPolicy registry); no human Server authority" },
   { route: "POST /internal/agent-api/mention-actions/execute", bucket: "nonHuman", reason: "sk_agent principal (routeAuthPolicy registry); no human Server authority" },
   { route: "POST /internal/agent-api/messages/:msgId/reactions", bucket: "nonHuman", reason: "sk_agent principal (routeAuthPolicy registry); no human Server authority" },
+  { route: "POST /internal/agent-api/messages/forward", bucket: "nonHuman", reason: "sk_agent principal (routeAuthPolicy registry); ordinary agent forwards visible messages under its own identity (canView + canAgentPostToChannel + tx membership/agent fence); no human Server authority" },
   { route: "POST /internal/agent-api/raftbench/submit", bucket: "nonHuman", reason: "sk_agent read-only service identity; run-bound derived report receipt, live human-admin/source checks" },
   { route: "POST /internal/agent-api/prepare-action", bucket: "nonHuman", reason: "sk_agent principal (routeAuthPolicy registry); no human Server authority" },
   { route: "POST /internal/agent-api/actions/:messageId/withdraw", bucket: "nonHuman", reason: "sk_agent principal (routeAuthPolicy registry): only the question card's own agent (action_cards.requester_agent_id), from prepared only; no human Server authority" },
@@ -699,6 +757,8 @@ export const ROUTE_AUTHORITY_CLASSIFICATION: readonly RouteClassification[] = [
   { route: "POST /internal/agent-api/third-party-events/delivered", bucket: "nonHuman", reason: "sk_agent principal (routeAuthPolicy registry); no human Server authority" },
   { route: "POST /internal/agent-api/inbox/read", bucket: "nonHuman", reason: "sk_agent principal (routeAuthPolicy registry); consumes only the agent's own inbox items; no human Server authority" },
   { route: "POST /internal/agent-api/inbox/dismiss", bucket: "nonHuman", reason: "sk_agent principal (routeAuthPolicy registry); dismisses only the agent's own inbox items; no human Server authority" },
+  { route: "POST /internal/agent-api/inbox/app-follow", bucket: "nonHuman", reason: "sk_agent principal (routeAuthPolicy registry); the agent's own Topic choice, only for an App that sent it notices; no human Server authority" },
+  { route: "POST /internal/agent-api/inbox/app-mute", bucket: "nonHuman", reason: "sk_agent principal (routeAuthPolicy registry); the agent's own mute, only for an App that sent it notices; no human Server authority" },
   { route: "POST /internal/agent-api/inbox/rows", bucket: "nonHuman", reason: "sk_agent principal (routeAuthPolicy registry); reads only the agent's own inbox rows (agent_id-scoped view read), writes nothing; no human Server authority" },
   { route: "POST /internal/agent-api/threads/follow", bucket: "nonHuman", reason: "sk_agent principal (routeAuthPolicy registry); no human Server authority" },
   { route: "POST /internal/agent-api/threads/unfollow", bucket: "nonHuman", reason: "sk_agent principal (routeAuthPolicy registry); no human Server authority" },
@@ -744,6 +804,7 @@ export const ROUTE_AUTHORITY_CLASSIFICATION: readonly RouteClassification[] = [
   { route: "POST /internal/replica/agent-context/:requestId", bucket: "nonHuman", reason: "replica-to-replica hop, replay-signed (machineLocalReplay); hands a View Context result to the viewer waiting on this replica; no Server authority write" },
   { route: "POST /internal/computer/preflight", bucket: "nonHuman", reason: "Computer principal (routeAuthPolicy registry); no human Server authority" },
   { route: "POST /internal/computer/lifecycle-operations", bucket: "nonHuman", reason: "Computer principal: records its own machine's local start/stop/restart (machine from the key's live computers row, FOR SHARE in the write); no human Server authority" },
+  { route: "POST /internal/computer/handover/accept", bucket: "nonHuman", reason: "Computer principal (its current key) plus the designee's handover-bound migrate token; under the parties', Computer, handover and grant row locks rotates the key and makes the designee its Attached by (computerHandoverService acceptComputerHandover)" },
   { route: "POST /internal/computer/detach", bucket: "nonHuman", reason: "Computer principal: revokes its own key and its machine's runner keys (computerKeyRevocation, via detach); no human Server authority" },
   { route: "POST /internal/computer/runners/:agentId/credentials", bucket: "nonHuman", reason: "Computer principal (routeAuthPolicy registry); no human Server authority" },
   { route: "POST /internal/computer/runners/:agentId/credentials/renew", bucket: "nonHuman", reason: "Computer principal renews its own runner key (routeAuthPolicy registry); no human Server authority" },

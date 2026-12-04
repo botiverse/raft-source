@@ -40,6 +40,11 @@ const HELD: Record<AgentGatedTaskWriteAction, { heldAction: string; rerun: strin
   },
 };
 
+/** The hold's first sentence for `action`: what was not applied ("Your task claim was not applied."). */
+export function heldTaskWriteAction(action: AgentGatedTaskWriteAction): string {
+  return HELD[action].heldAction;
+}
+
 const ISOLATED_RERUN = "Retry remains held while reviewer isolation is active. Use a clean review target, or leave the seat and read only with explicit review authority.\n";
 
 /**

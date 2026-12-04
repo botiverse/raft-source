@@ -68,8 +68,11 @@ test.describe.serial("P0 announcement modal contract", () => {
     await page.goto(`/s/${seedState.server.slug}`);
     const modal = page.getByTestId("announcement-modal");
     await expect(modal).toBeVisible();
+    // The modal closes before the write lands; a reload would abort it.
+    const dismissed = page.waitForResponse((response) => response.url().includes("/dismiss") && response.request().method() === "POST" && response.ok());
     await page.keyboard.press("Enter");
     await expect(modal).toHaveCount(0);
+    await dismissed;
     await page.reload();
     await expect(page.getByTestId("announcement-modal")).toHaveCount(0);
   });

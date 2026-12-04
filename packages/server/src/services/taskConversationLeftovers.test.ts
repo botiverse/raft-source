@@ -1,6 +1,5 @@
 import { fixturePasswordHash } from "../test/integration/credentials";
 import { dbTest as test } from "../test/integration/dbTest";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 /**
  * Task v2 phase 2a (server leftovers), service level: the per-sub-conversation
  * rules that held for threads now hold for task conversations.
@@ -33,7 +32,7 @@ import {
   listThreadChannelIdsForParentChannel,
   updateChannel,
 } from "./channelService";
-import { getJointLimitStatesForJoints, resolveGatingParentJointId, resolveParentJointId } from "./jointChannelLimitState";
+import { resolveGatingParentJointId, resolveParentJointId } from "./jointChannelLimitState";
 import { createServer, removeMember } from "./serverService";
 import { createTasks } from "./taskService";
 import { ensureTaskConversation, getTaskConversation, insertTaskConversationFollow } from "./taskConversationService";
@@ -78,7 +77,6 @@ async function ordinary(slug: string) {
   const channel = await createChannel(server.id, `${slug}-room`);
   await addHuman(channel.id, owner.id);
   await addHuman(channel.id, member.id);
-  await enableTaskV2ConversationsForServer(server.id);
   return { owner, member, server, channel };
 }
 
@@ -100,7 +98,6 @@ async function joint(slug: string) {
   await db.insert(serverMembers).values({ serverId: peerServer.id, userId: peerMember.id, role: "member" });
   await addHuman(hostProjection.id, hostOwner.id);
   await addHuman(peerProjection.id, peerMember.id);
-  await enableTaskV2ConversationsForServer(hostServer.id);
   return { hostOwner, peerMember, hostServer, peerServer, storage, hostProjection, peerProjection, parentJointId: parentJoint!.id };
 }
 
@@ -147,9 +144,6 @@ test("joint limits: a joint task conversation's record resolves to its parent jo
   const { conversation } = await taskWithConversation(jx.storage.id, jx.hostOwner.id, "limit me", jx.hostServer.id);
   assert.ok(conversation.jointChannelId, "a joint channel's task conversation has its own joint record");
   assert.equal(await resolveParentJointId(getDb(), conversation.jointChannelId!), jx.parentJointId);
-  const states = await getJointLimitStatesForJoints(getDb(), [conversation.jointChannelId!, jx.parentJointId], new Date());
-  assert.equal(states.get(conversation.jointChannelId!)?.parentJointId, jx.parentJointId);
-  assert.equal(states.get(jx.parentJointId)?.parentJointId, jx.parentJointId);
   const peerLocal = conversation.localByServer.get(jx.peerServer.id)!.localChannelId;
   assert.equal(await resolveGatingParentJointId(getDb(), peerLocal, jx.peerServer.id), jx.parentJointId, "writes to the local task conversation are gated by the parent joint");
   assert.equal(await resolveGatingParentJointId(getDb(), conversation.canonicalChannelId, jx.peerServer.id), jx.parentJointId, "the canonical storage id too");

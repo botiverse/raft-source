@@ -7,7 +7,6 @@ import { createApiTest } from "../test/integration/apiTest";
 import { createSeed } from "../test/integration/seed";
 import { createHttpClient } from "../test/integration/http";
 import { seedBoundGuest } from "../test/guestFixture";
-import { enableExternalChannelsFlag } from "../test/externalInviteFixture";
 import { withChannelDelivery } from "../test/orchestratorStub";
 import { prepareJointHumanMembershipMirror } from "../services/jointHumanMembershipMirror";
 import { acceptJointChannelInvite, addAgent, addHuman, createChannel, createJointChannel, getOrCreateThreadForChannel } from "../services/channelService";
@@ -62,7 +61,6 @@ async function seedJoint() {
     acceptedByUserId: peerAdmin.id,
   });
   await addHuman(peerChannel.id, peerMember.id);
-  await enableExternalChannelsFlag(host.id);
   await seedBoundGuest({ serverId: host.id, userId: guest.id, channelId: made.channel.id });
   await db.transaction(async (tx) => {
     const mirror = await prepareJointHumanMembershipMirror(tx, { channelIds: [made.channel.id] }, "join");

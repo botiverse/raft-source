@@ -14,11 +14,13 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { and, eq, sql } from "drizzle-orm";
-import { ANNOTATION_LIMITS, parseAnchor } from "@botiverse/porthole";
+import { ANNOTATION_LIMITS, parseAnchor, parsePlace } from "@botiverse/porthole";
 import {
   ARTIFACT_ANCHOR_CONTEXT_LIMITS,
+  ARTIFACT_COMMENT_PLACE_LIMITS,
   artifactAnchorContextSchema,
   ARTIFACT_COMMENT_MAX_CHARS,
+  keepArtifactCommentPlace,
   BasicTracer,
   MemoryTraceSink,
   OBJECT_SUMMARIES_MAX_ID_CHARS,
@@ -48,7 +50,6 @@ import { createMessage } from "../../services/messageService";
 import { buildSystemAppAgentMessage } from "../../services/systemAppAgentEvents";
 import { addMember } from "../../services/serverService";
 import { objectSummaries } from "../../services/objectSummaries";
-import { __setFlagReadCacheTtlForTests } from "../../services/featureFlagReadCache";
 import { createApiTest } from "../../test/integration/apiTest";
 import { seedJointChannel } from "../../test/integration/jointFixture";
 import type { createSeed } from "../../test/integration/seed";
@@ -74,6 +75,7 @@ import {
 } from "./schema";
 import { seedBoundGuest } from "../../test/guestFixture";
 import { __answerFlagForTests } from "../../services/deploymentAnsweredFlags";
+import { waitForRequestSpans } from "../../test/handlerTraceEvents";
 
 const test = createApiTest();
 const limitedTest = createApiTest({ appRateLimitMax: { "artifacts.write": 2, "artifacts.mentionCandidates": 2, "artifacts.dashboard": 2, "objects.summaries": 2 } });
@@ -384,6 +386,9 @@ test("viewer: the current version as ArtifactViewerData; opening it moves the re
       updatedAt: item!.updatedAt.toISOString(),
       commentCount: 0,
       home: { kind: "conversation", conversation: { id: world.priv.id, name: world.priv.name, type: "private" } },
+      following: false,
+      settled: null,
+      reopened: null,
     },
     files: [
       { path: "assets/logo.png", kind: "image", sizeBytes: PNG.length, entry: false },
@@ -595,19 +600,13 @@ test("viewer: savedFrom names the attachment's message only for a reader who can
  * its versions once and its flags once (it was 27); 24 with the screenshots
  * (25 while the rename standing was a read of its own, folded back since). A
  * new statement here is a round trip on the Artifact's first screen: make it
- * a parallel or batched read of an existing one before raising this. 22 since
- * the Artifacts key is answered by the deployment: the two flag statements
- * (the flag and its rules) are gone. 23 (measured) while Settled is behind
- * its flag (#334): the cards' `artifact_settled_v0` read (webCards
- * settledServers, platform/flags appEnabledOnCached; two statements, the flag
- * and its rules, against the one statement of room the budget had), run in
- * parallel with the other card reads (no extra round trip) and answered by the
- * 30 s flag cache in production; this test runs with that cache off. Back down
- * when the flag is retired.
+ * make it a parallel or batched read of an existing one before raising this.
+ * 22 since the Artifacts key is answered by the deployment and `artifact_settled_v0`
+ * is retired: no flag statement is read on open.
  */
-const VIEWER_MEMBER_STATEMENTS = 23;
+const VIEWER_MEMBER_STATEMENTS = 22;
 
-test("viewer: a member opens an Artifact in a fixed, small number of statements, however many versions it has; the only flag read is Settled's, through the flag cache", async ({ app, seed }) => {
+test("viewer: a member opens an Artifact in a fixed, small number of statements, however many versions it has, with no flag store reads", async ({ app, seed }) => {
   const world = await seedWorld(seed, app);
   const { page } = world.items;
   const viewer = createViewerOperations();
@@ -627,18 +626,6 @@ test("viewer: a member opens an Artifact in a fixed, small number of statements,
   const pinned = await countQueries(() => viewer.viewer(reader, page.id, { version: "2" }));
   assert.equal(pinned.value.kind === "json" && pinned.value.body.card.version, 2);
   assert.ok(pinned.queries < two.queries, "a pinned version is found among the versions read (and moves no read position)");
-
-  // The Artifacts key is answered by the deployment (deployment.ts), never read from the flag store. The one flag the
-  // cards read is artifact_settled_v0 (appEnabledOnCached): a warm flag cache saves that read and nothing else.
-  __setFlagReadCacheTtlForTests(30_000);
-  try {
-    await open();
-    const warm = await open();
-    assert.ok(warm.queries < two.queries, "a warm flag cache saves Settled's flag read");
-    assert.ok(two.queries - warm.queries <= 2, "and nothing else is a flag read (one batched evaluation: the flag and its rules at most)");
-  } finally {
-    __setFlagReadCacheTtlForTests(0);
-  }
 });
 
 // ---- files -----------------------------------------------------------------------
@@ -1296,6 +1283,94 @@ test("an anchor's section is kept as Porthole's parseAnchor keeps it (0.17.0, P1
   }
 });
 
+test("where in the page the reader was (Porthole P155 `place`): kept on an element, text or whole-Artifact comment, its page only as a file of the comment's version; a reply has its thread's; read back by the web and agents; never refused", async ({ app, seed }) => {
+  const world = await seedWorld(seed, app);
+  const { page } = world.items;
+  const element = { type: "annotation", data: { kind: "element", label: "h2 Pricing", selectors: [{ type: "CssSelector", value: "#pricing > h2" }] } };
+  const text_ = { type: "annotation", data: { kind: "text", label: "two tiers", selectors: [{ type: "TextQuoteSelector", exact: "two tiers" }] } };
+  const at = (anchor: unknown, place: unknown) => commentInput([text("Which source?")], { target: { scope: "file", path: "index.html", anchor }, place });
+
+  // An element with a hash, at another page of the version: kept as that file's path; the scroll Porthole sends is not kept.
+  const picked = await post(app, world, world.who.reader, at(element, { page: "./notes.txt", hash: "#pricing", scroll: { x: 0, y: 840 } }));
+  assert.equal(picked.status, 201, JSON.stringify(picked.body));
+  assert.deepEqual(picked.body.comment.place, { page: "notes.txt", hash: "#pricing" });
+  const [row] = await getDb().select().from(artifactComments).where(eq(artifactComments.id, picked.body.comment.id));
+  assert.deepEqual(row!.place, { page: "notes.txt", hash: "#pricing" });
+  // Text without a hash, on its own file.
+  const selected = await post(app, world, world.who.reader, at(text_, { page: "./index.html" }));
+  assert.deepEqual(selected.body.comment.place, { page: "index.html" });
+  // On the whole Artifact, at the files' root: the version's entry.
+  const whole = await post(app, world, world.who.reader, commentInput([text("Overall fine")], { place: { page: "./", hash: "#sources" } }));
+  assert.equal(whole.status, 201, JSON.stringify(whole.body));
+  assert.deepEqual([whole.body.comment.target, whole.body.comment.place], [{ scope: "artifact" }, { page: "index.html", hash: "#sources" }]);
+  // Percent-encoded as an address is: decoded once to the file's path.
+  assert.deepEqual((await post(app, world, world.who.reader, at(element, { page: "./assets%2Flogo.png" }))).body.comment.place, { page: "assets/logo.png" });
+  // None: no `place` on the comment, a null column.
+  const none = await post(app, world, world.who.reader, commentInput([text("No place")]));
+  assert.equal(none.body.comment.place, undefined);
+  const [noneRow] = await getDb().select().from(artifactComments).where(eq(artifactComments.id, none.body.comment.id));
+  assert.equal(noneRow!.place, null);
+
+  // A reply has its thread's, whatever it sends.
+  const reply = await post(app, world, world.who.reader, commentInput([text("Agreed")], { replyTo: picked.body.comment.id, place: { page: "./data.csv" } }));
+  assert.equal(reply.status, 201, JSON.stringify(reply.body));
+  assert.deepEqual(reply.body.comment.place, { page: "notes.txt", hash: "#pricing" });
+
+  // Read back: the web's list, and agents through the agent API.
+  const listed = await call(app, "GET", artifactWebPaths.comments(id(page)), world.who.reader);
+  const listedPlace = (commentId: string) => listed.body.comments.find((c: { id: string }) => c.id === commentId).place;
+  assert.deepEqual(listedPlace(picked.body.comment.id), { page: "notes.txt", hash: "#pricing" });
+  assert.deepEqual(listedPlace(whole.body.comment.id), { page: "index.html", hash: "#sources" });
+  assert.equal(listedPlace(none.body.comment.id), undefined);
+  const key = (await mintAgentCredential({ agentId: world.agentC.id, scopes: ["read"], name: `wp-${label()}`, issuedVia: "computer", createdByUserId: null })).apiKey;
+  const agentView = await fetch(`${app.baseUrl}/internal/agent-api/artifacts/${page.id}/comments?all=1`, { headers: { Authorization: `Bearer ${key}` } });
+  const agentBody = await agentView.json() as { comments: Array<{ id: string; place?: unknown }> };
+  assert.deepEqual(agentBody.comments.find((c) => c.id === whole.body.comment.id)!.place, { page: "index.html", hash: "#sources" });
+  assert.equal(agentBody.comments.find((c) => c.id === none.body.comment.id)!.place, undefined);
+
+  // A stored one Raft wouldn't keep reads as none.
+  await getDb().update(artifactComments).set({ place: { page: "../notes.txt" } }).where(eq(artifactComments.id, row!.id));
+  const reread = await call(app, "GET", artifactWebPaths.comments(id(page)), world.who.reader);
+  assert.equal(reread.body.comments.find((c: { id: string }) => c.id === row!.id).place, undefined);
+
+  // A page that names no file of the version, or is malformed, is left out (the hash kept); the comment is kept.
+  const cases: Array<[unknown, unknown]> = [
+    [{ page: "./report.html", hash: "#ok" }, { hash: "#ok" }],
+    [{ page: "./assets/", hash: "#ok" }, { hash: "#ok" }],
+    [{ page: "./%2e%2e/index.html" }, undefined],
+    [{ page: "./notes%2Etxt" }, { page: "notes.txt" }],
+    [{ page: "./index.html%3Fx" }, undefined],
+    [{ page: "notes.txt" }, { page: "notes.txt" }],
+    [{ page: "./a b.html" }, undefined],
+    [{ page: "./index.html", hash: "pricing" }, { page: "index.html" }],
+    [{ page: "./index.html", hash: "#<b>" }, { page: "index.html" }],
+    [{ page: `./${"p".repeat(ARTIFACT_COMMENT_PLACE_LIMITS.page)}` }, undefined],
+    [{ hash: `#${"h".repeat(ARTIFACT_COMMENT_PLACE_LIMITS.hash)}` }, undefined],
+    [{ page: 3, hash: ["#x"] }, undefined],
+    ["./index.html", undefined],
+    [null, undefined],
+  ];
+  for (const [sent, kept] of cases) {
+    const res = await post(app, world, world.who.reader, at(element, sent));
+    assert.equal(res.status, 201, JSON.stringify(sent));
+    assert.deepEqual(res.body.comment.place, kept, JSON.stringify(sent));
+  }
+});
+
+test("a place is kept as Porthole's parsePlace keeps its page and hash (0.18.0, P155): the same limits, the same characters", () => {
+  // Shared mirrors Porthole's limits (it doesn't depend on Porthole); they must not drift.
+  assert.deepEqual(ARTIFACT_COMMENT_PLACE_LIMITS, { page: ANNOTATION_LIMITS.page, hash: ANNOTATION_LIMITS.hash });
+  const scroll = { x: 0, y: 0 };
+  const pages = ["./", "./report.html", "./docs/a%20b.html", "./a'b.html", "./a~b!c$d;e=f@g_h", "report.html", "./a b.html", "./a?b", "./a#b", "./a\"b", "./a<b", "./a`b", "./报告.html", `./${"p".repeat(ANNOTATION_LIMITS.page - 2)}`, `./${"p".repeat(ANNOTATION_LIMITS.page - 1)}`, ""];
+  const hashes = ["#pricing", "#a%20b", "#a/b?c#d", "#", "pricing", "#a b", "#a\"b", "#<x>", "#`x`", "#价格", `#${"h".repeat(ANNOTATION_LIMITS.hash - 1)}`, `#${"h".repeat(ANNOTATION_LIMITS.hash)}`];
+  for (const page of pages) {
+    assert.equal(keepArtifactCommentPlace({ page })?.page, parsePlace({ page, scroll })?.page, `page ${JSON.stringify(page)}`);
+  }
+  for (const hash of hashes) {
+    assert.equal(keepArtifactCommentPlace({ hash })?.hash, parsePlace({ hash, scroll })?.hash, `hash ${JSON.stringify(hash)}`);
+  }
+});
+
 test("comment refusals, in order, and nothing written: outside the server, the request, the version, the file, the reply, mentions, the text", async ({ app, seed }) => {
   const world = await seedWorld(seed, app);
   const { page, memo } = world.items;
@@ -1858,7 +1933,8 @@ test("summaries: whatever the reason, an id it can't answer is the same `unavail
   // A span of the request: the kind and counts in buckets, never the references.
   const [span, ...others] = sink.getAllSpans().filter((recorded) => recorded.name === "server.objects.summaries");
   assert.equal(others.length, 0);
-  assert.equal(sink.getAllSpans().find((recorded) => recorded.context.spanId === span?.context.parentSpanId)?.name, "server.http.request");
+  const [parent] = await waitForRequestSpans(() => sink.getAllSpans().filter((recorded) => recorded.context.spanId === span?.context.parentSpanId));
+  assert.equal(parent?.name, "server.http.request");
   const { object_kind, refs_bucket, ok_bucket, unavailable_bucket } = span?.attrs ?? {};
   assert.deepEqual({ object_kind, refs_bucket, ok_bucket, unavailable_bucket }, { object_kind: "artifact", refs_bucket: "6-20", ok_bucket: "2-5", unavailable_bucket: "6-20" });
   assert.equal(typeof span?.attrs?.duration_ms, "number");

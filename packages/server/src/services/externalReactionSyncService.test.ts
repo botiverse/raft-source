@@ -223,6 +223,17 @@ test("external human add/noop/remove/stale/equal-conflict preserves causal prese
   ]);
 });
 
+test("Slack add and alias removal update a single standard reaction", async () => {
+  const state = await fixture();
+  const added = await apply(state, { id: "EvLaugh", operation: "add", sequence: 100, reaction: "laughing" });
+  assert.equal(added.outcome, "applied");
+  const removed = await apply(state, { id: "EvUnlaugh", operation: "remove", sequence: 200, reaction: "satisfied" });
+  assert.equal(removed.outcome, "applied");
+  const rows = await state.db.select().from(externalReactionStates);
+  assert.deepEqual(rows.map(({ canonicalEmoji, providerReactionKey, present }) => ({ canonicalEmoji, providerReactionKey, present })),
+    [{ canonicalEmoji: "😆", providerReactionKey: "laughing", present: false }]);
+});
+
 test("reply reaction targets its own exact link and bot echo creates no external actor state", async () => {
   const state = await fixture();
   const reply = await apply(state, {

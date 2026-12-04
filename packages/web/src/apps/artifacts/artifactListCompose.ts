@@ -1,8 +1,10 @@
-import { createContext, useCallback, useContext, useRef } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef } from "react";
 import type { RefObject } from "react";
+import type { ArtifactCommentPlace } from "@botiverse/raft-shared";
 
 import { useMediaQuery } from "../../hooks/effectPrimitives";
 
+import { useArtifactComments } from "./ArtifactCommentsContext";
 import type { ArtifactCommentTarget } from "./ArtifactCommentsContext";
 import { TOUCH_QUERY } from "./ArtifactReviewContext";
 
@@ -58,4 +60,30 @@ export function useListComposeFocus(): { sheetRef: RefObject<HTMLDivElement | nu
     [composing, writing, coarse],
   );
   return { sheetRef, initialFocus };
+}
+
+/**
+ * Where in the page the reader is, for the list's foot box, a comment on the whole Artifact (Porthole P155): asked of
+ * the frame (`annotations.place()`) as the box opens and again each time it is focused (the header's Comment, the
+ * person coming back to it after reading on), the last answer kept for the post or the draft. `ask` is the box's
+ * focus handler; `place` reads what was last told (null: nothing, no frame, an older shell).
+ */
+export function useWholePagePlace(): { ask: () => void; place: () => ArtifactCommentPlace | null } {
+  const pagePlace = useArtifactComments()?.pagePlace ?? null;
+  const told = useRef<ArtifactCommentPlace | null>(null);
+  // Only the newest ask's answer counts: an older one may come after it.
+  const asks = useRef(0);
+  const ask = useCallback(() => {
+    if (!pagePlace) return;
+    asks.current += 1;
+    const asked = asks.current;
+    void pagePlace().then((place) => {
+      if (asked === asks.current) told.current = place;
+    });
+  }, [pagePlace]);
+  useEffect(() => {
+    ask();
+  }, [ask]);
+  const place = useCallback(() => told.current, []);
+  return { ask, place };
 }

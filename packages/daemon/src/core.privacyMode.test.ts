@@ -40,14 +40,17 @@ async function start(privacyMode?: boolean): Promise<Started> {
   let collected = 0;
   let uploads = 0;
   const collectArgs: unknown[][] = [];
-  const manager = (core as unknown as { agentManager: Record<string, unknown> }).agentManager;
-  manager.collectFeedbackTranscript = async (...args: unknown[]) => {
+  // Uploads go through core's feedback upload service (feedbackUploadService.ts), not the agent host.
+  const uploader = (core as unknown as { feedbackUploadService: Record<string, unknown> }).feedbackUploadService;
+  // The transcript comes from core's transcript service (agentTranscriptService.ts), not the agent host.
+  const transcripts = (core as unknown as { agentTranscriptService: Record<string, unknown> }).agentTranscriptService;
+  transcripts.collectFeedbackTranscript = async (...args: unknown[]) => {
     collected += 1;
     collectArgs.push(args);
     return { reachable: true };
   };
-  manager.uploadFeedbackTranscriptOutcome = async () => { uploads += 1; return "not_attempted"; };
-  manager.uploadFeedbackAgentEventTail = async () => { uploads += 1; return "not_attempted"; };
+  uploader.uploadTranscriptOutcome = async () => { uploads += 1; return "not_attempted"; };
+  uploader.uploadAgentEventTail = async () => { uploads += 1; return "not_attempted"; };
   core.start();
   socket.emitOpen();
   return {

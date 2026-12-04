@@ -122,9 +122,13 @@ test("a person's by-id actions on a message behind the window answer history_lim
   assert.equal((await human(base, fx, `/api/attachments/${fx.oldFile.id}/comments`)).status, 404, "a file in an old message is behind the window too");
   assert.equal((await human(base, fx, `/api/attachments/${fx.recentFile.id}/comments`)).status, 200);
 
+  // The retired convert route checks the window before its task v2 refusal.
   const convert = await human(base, fx, "/api/tasks/convert-message", { method: "POST", body: { messageId: fx.old.id } });
   assert.equal(convert.status, 404);
   assert.equal(((await convert.json()) as { code?: string }).code, "history_limited");
+  const recentConvert = await human(base, fx, "/api/tasks/convert-message", { method: "POST", body: { messageId: fx.recent.id } });
+  assert.equal(recentConvert.status, 409);
+  assert.equal(((await recentConvert.json()) as { code?: string }).code, "task_v2_use_create");
 
   await getDb().insert(featureFlags)
     .values({ key: "message_forwarding_v0", randomizationUnit: "server", salt: "test", defaultEnabled: true, enabled: true })
@@ -163,10 +167,6 @@ test("an agent's by-id actions on a message behind the window answer HISTORY_LIM
   const download = await agentCall(base, fx, `/attachments/${fx.oldFile.id}`);
   assert.equal(download.status, 404);
   assert.equal(((await download.json()) as { errorCode?: string }).errorCode, "HISTORY_LIMITED");
-
-  const convert = await agentCall(base, fx, "/tasks/convert", { method: "POST", body: { channel: `#${fx.channel.name}`, message_id: fx.old.id } });
-  assert.equal(convert.status, 404, await convert.clone().text());
-  assert.equal(((await convert.json()) as { errorCode?: string }).errorCode, "HISTORY_LIMITED");
 });
 
 test("someone who can't read the channel is never told an old message there exists", async ({ app }) => {
@@ -256,18 +256,6 @@ test("a file in a forward inside the window still opens when its source is behin
   const agentSource = await agentCall(base, fx, `/attachments/${sourceFile!.id}/comments`);
   assert.equal(agentSource.status, 404);
   assert.equal(((await agentSource.json()) as { errorCode?: string }).errorCode, "HISTORY_LIMITED");
-});
-
-test("an agent can't turn a message behind the window into a task by claiming it", async ({ app }) => {
-  const fx = await seedFixture();
-  const base = app.baseUrl;
-  const claim = await agentCall(base, fx, "/tasks/claim", { method: "POST", body: { channel: `#${fx.channel.name}`, message_ids: [fx.old.id, fx.recent.id] } });
-  assert.equal(claim.status, 200, await claim.clone().text());
-  const results = ((await claim.json()) as { results: Array<{ messageId: string; success: boolean; reason?: string }> }).results;
-  const byId = new Map(results.map((result) => [result.messageId, result]));
-  assert.equal(byId.get(fx.old.id)?.success, false);
-  assert.equal(byId.get(fx.old.id)?.reason, AGENT);
-  assert.equal(byId.get(fx.recent.id)?.success, true, "a recent message still converts");
 });
 
 test("in a Joint Channel the reading server's plan decides", async ({ app }) => {

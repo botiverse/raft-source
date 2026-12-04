@@ -35,11 +35,24 @@
 // incompatible older Codex fails the open with an error.
 
 import type { RawEvent, Session } from "@botiverse/oar";
-import { CODEX_MANAGED_MCP_TOKEN_ENV, codexCandidateTraceAttrs, codexThreadFields, prepareCodexLaunch, type CodexLaunchPreparation } from "../drivers/index";
+import { hydrateRuntimeConfig, runtimeConfigCodexAccess } from "@botiverse/raft-shared";
+import {
+  CODEX_MANAGED_MCP_TOKEN_ENV,
+  CODEX_SHELL_ENV_POLICY_SET_KEYS,
+  codexCandidateTraceAttrs,
+  codexShellEnvPolicyLaunchArgs,
+  codexThreadFields,
+  prepareCodexLaunch,
+  type CodexLaunchPreparation,
+} from "../drivers/index";
 import type { SpawnContext } from "../drivers/types";
+import { logger } from "../logger";
 import { launchEnvOverlay } from "./oarGrokLaunch";
 import type { FirstInputReadiness, OarLaunch } from "./oarLaunch";
 import { managedMcpSessionOptions } from "./oarManagedMcp";
+import { codexAccessLaunchPlan, codexSandboxHostFacts, type CodexAccessLaunchPlan, type CodexSandboxHostFacts, type PrepareCodexWritableRoot } from "./oarCodexAccess";
+
+export { CODEX_SHELL_ENV_POLICY_SET_KEYS, codexShellEnvPolicyLaunchArgs };
 
 /**
  * How long the first input waits for the managed MCP server. Codex gives an
@@ -114,11 +127,24 @@ export function awaitCodexManagedMcp(
  */
 export const CODEX_OAR_SERVICE_TIER = { fast: "priority", standard: "default" } as const;
 
+/** The launch runs a Node script through a node host (Windows npm installs); see codexOarLaunch. */
+function codexLaunchViaHost(prep: Pick<CodexLaunchPreparation, "args" | "appServerArgs">): boolean {
+  return prep.args.length !== prep.appServerArgs.length || prep.args.some((arg, i) => arg !== prep.appServerArgs[i]);
+}
+
+/** The app-server env before Codex access: the one the launch runs with (a host launch: spawnEnv), without the driver's token variable. */
+function codexLaunchBaseEnv(prep: Pick<CodexLaunchPreparation, "args" | "appServerArgs" | "spawnEnv" | "appServerEnv">): NodeJS.ProcessEnv {
+  const env = { ...(codexLaunchViaHost(prep) ? prep.spawnEnv : prep.appServerEnv) };
+  delete env[CODEX_MANAGED_MCP_TOKEN_ENV];
+  return env;
+}
+
 /** A prepared Codex launch as an OAR launch. */
 export function codexOarLaunch(
   ctx: SpawnContext,
   prep: Pick<CodexLaunchPreparation, "command" | "args" | "appServerArgs" | "spawnEnv" | "appServerEnv" | "windowsShim" | "managedMcp" | "version">,
   inherited: NodeJS.ProcessEnv = process.env,
+  access: { plan?: CodexAccessLaunchPlan; facts?: CodexSandboxHostFacts; nativePermissionsSupported?: boolean; prepareRoot?: PrepareCodexWritableRoot } = {},
 ): OarLaunch {
   // OAR starts `<command> app-server …` itself, so a launch whose command is
   // the Codex executable carries over as it is. On Windows the driver's
@@ -130,14 +156,22 @@ export function codexOarLaunch(
   // oarRunnableShim). With no such shim, the launch fails cleanly.
   // The node host's environment (Electron's Node mode) is not that node's,
   // so the transport env goes instead.
-  const viaHost = prep.args.length !== prep.appServerArgs.length || prep.args.some((arg, i) => arg !== prep.appServerArgs[i]);
+  const viaHost = codexLaunchViaHost(prep);
   const command = viaHost ? prep.windowsShim : prep.command;
   if (!command) throw new Error("OAR host cannot launch a Codex app-server that runs through a host command without its npm shim");
   const fields = codexThreadFields(ctx);
   const { managedMcp } = prep;
   // The driver's token variable stays out: the token travels in the session's MCP entry.
-  const appServerEnv = { ...(viaHost ? prep.spawnEnv : prep.appServerEnv) };
-  delete appServerEnv[CODEX_MANAGED_MCP_TOKEN_ENV];
+  const baseEnv = codexLaunchBaseEnv(prep);
+  // Task #113: how Codex runs (oarCodexAccess.ts); refuses the start rather than run it with full access.
+  const accessPlan = access.plan ?? codexAccessLaunchPlan(ctx, baseEnv, access);
+  const appServerEnv = { ...baseEnv, ...accessPlan.env };
+  const launchArgs = [...codexShellEnvPolicyLaunchArgs(appServerEnv), ...accessPlan.launchArgs];
+  const serviceTier = fields.fast ? fields.serviceTier ?? CODEX_OAR_SERVICE_TIER.fast : CODEX_OAR_SERVICE_TIER.standard;
+  // Primary fast mode (`priority`) degrades to `default` when the account/model
+  // cannot confirm priority (#proj-raft-computer:#151). Named extra tiers
+  // (`ultrafast`) stay strict so serviceTierConfirmationFailure surfaces them.
+  const serviceTierFallback = fields.fast && serviceTier === CODEX_OAR_SERVICE_TIER.fast ? "default" as const : undefined;
   return {
     runtimeId: "codex",
     // The version Raft's candidate probe read: OAR's capability answer depends
@@ -147,6 +181,7 @@ export function codexOarLaunch(
     options: {
       cwd: fields.cwd,
       env: launchEnvOverlay(appServerEnv, inherited),
+      ...(launchArgs.length > 0 ? { launchArgs } : {}),
       // On every open, as the driver re-sends it: OAR applies it to a resumed
       // thread too (after Codex's next compaction when it changed).
       appendSystemPrompt: fields.developerInstructions,
@@ -154,7 +189,8 @@ export function codexOarLaunch(
       ...(fields.reasoningEffort ? { effort: fields.reasoningEffort } : {}),
       // A named tier (#wg-runtime-form:#27) is one the model listed (the server
       // checks it against this Computer's list), passed as Codex names it.
-      serviceTier: fields.fast ? fields.serviceTier ?? CODEX_OAR_SERVICE_TIER.fast : CODEX_OAR_SERVICE_TIER.standard,
+      serviceTier,
+      ...(serviceTierFallback ? { serviceTierFallback } : {}),
       ...(fields.resumeThreadId ? { resume: fields.resumeThreadId } : {}),
       ...managedMcpSessionOptions(managedMcp),
       // A Stop ends what the turn started, as the driver kills the turn's
@@ -165,6 +201,8 @@ export function codexOarLaunch(
       // running. The driver sends no turn/interrupt there; its Stop restarts
       // the app-server.
       endTurnProcessesOnAbort: true,
+      // Task #113: inherit's OAR option, once the bundled OAR has it (codexInheritSessionOptions).
+      ...accessPlan.sessionOptions,
     },
     // Codex steers natively (`turn/steer`), as the driver delivers to a busy session.
     busyDelivery: "now",
@@ -195,7 +233,11 @@ export async function prepareCodexOarLaunch(
     },
   });
   try {
-    const launch = codexOarLaunch(ctx, prep);
+    // The same env the launch runs with, so the writable roots follow the Raft home its CLI sees.
+    const baseEnv = codexLaunchBaseEnv(prep);
+    const facts = await codexSandboxHostFacts(runtimeConfigCodexAccess(hydrateRuntimeConfig(ctx.config)) === "auto");
+    const plan = codexAccessLaunchPlan(ctx, baseEnv, { facts, warn: (line) => logger.warn(`[Agent ${ctx.agentId}] ${line}`) });
+    const launch = codexOarLaunch(ctx, prep, process.env, { plan });
     span?.end("ok");
     return launch;
   } catch (error) {

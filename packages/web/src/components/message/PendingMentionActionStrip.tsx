@@ -4,6 +4,7 @@ import { useIntl } from "react-intl";
 import type { PendingMentionAction } from "../../store/messageStore";
 import { Button, Card, Separator } from "@botiverse/raft-ui";
 import { LOUNGE_AGENT_EXCLUDED_REASON, PendingMentionActionStripRow, pendingMentionCanAdd } from "./PendingMentionActionStripRow";
+import { pendingMentionTargetDisplayName } from "./mentionLabel";
 
 export type PendingMentionActionLocalState = "notified" | "added";
 
@@ -13,6 +14,8 @@ interface PendingMentionActionStripProps {
   actionRemoving: Record<string, boolean>;
   actionExecuting: Record<string, PendingMentionActionLocalState>;
   channelName: string;
+  /** The names the sent message resolves its mentions with (buildMentionMap), to name a target as that message does. */
+  mentionMap?: Parameters<typeof pendingMentionTargetDisplayName>[1];
   onMarkAction: (resolutionId: string, state: PendingMentionActionLocalState) => void;
   onAddAllActions: (resolutionIds: string[]) => void;
   onDismissAction: (resolutionId: string) => void;
@@ -28,6 +31,7 @@ export function PendingMentionActionStrip({
   actionRemoving,
   actionExecuting,
   channelName,
+  mentionMap,
   onMarkAction,
   onAddAllActions,
   onDismissAction,
@@ -62,6 +66,7 @@ export function PendingMentionActionStrip({
             isRemoving={Boolean(actionRemoving[action.resolutionId])}
             executingState={actionExecuting[action.resolutionId]}
             channelLabel={channelLabel}
+            targetDisplayName={mentionMap ? pendingMentionTargetDisplayName(action, mentionMap) : null}
             onMarkAction={onMarkAction}
             onDismissAction={onDismissAction}
           />

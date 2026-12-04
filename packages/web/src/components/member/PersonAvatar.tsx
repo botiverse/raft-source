@@ -27,6 +27,8 @@ export function PersonAvatar({ avatarUrl, iconSize = 16 }: PersonAvatarProps) {
       <img
         src={storedAvatarUrl}
         alt=""
+        loading="lazy"
+        decoding="async"
         className="h-full w-full object-cover"
         onError={() => setFailedUrl(storedAvatarUrl)}
       />

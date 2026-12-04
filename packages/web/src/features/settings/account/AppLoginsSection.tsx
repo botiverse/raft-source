@@ -99,7 +99,10 @@ export function AppLoginsSection({ emptiedFocus }: {
       {pending ? (
         <ConfirmDialog
           title={formatMessage({ id: "settings.account.appLogins.confirmTitle" }, { appName: pending.name })}
-          message={formatMessage({ id: "settings.account.appLogins.confirmBody" }, { appName: pending.name })}
+          message={formatMessage(
+            { id: pending.kind === "card" ? "settings.account.appLogins.confirmBodyCard" : "settings.account.appLogins.confirmBody" },
+            { appName: pending.name },
+          )}
           confirmLabel={formatMessage({ id: "settings.account.appLogins.revoke" })}
           confirmVariant="warning"
           confirmTestId="app-login-revoke-confirm"

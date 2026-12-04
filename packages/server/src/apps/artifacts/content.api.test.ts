@@ -28,6 +28,7 @@ import { r2KeyOf } from "./blobStore";
 import { artifactBlobs, artifactItems, artifactReadPositions, artifactVersionChecks, artifactVersionFiles, artifactVersions } from "./schema";
 import { webNotVisible, webVersionNotFound } from "./webCommon";
 import { __answerFlagForTests } from "../../services/deploymentAnsweredFlags";
+import { waitForRequestSpans } from "../../test/handlerTraceEvents";
 
 const test = createApiTest();
 const limitedTest = createApiTest({ appRateLimitMax: { "artifacts.frame": 2 } });
@@ -51,10 +52,10 @@ function traced(app: { app: { set(key: string, value: unknown): unknown } }): Me
 }
 
 /** The spans named `name`, each checked to be a child of its request's span and timed. */
-function spansOf(sink: MemoryTraceSink, name: string): CompletedTraceSpan[] {
+async function spansOf(sink: MemoryTraceSink, name: string): Promise<CompletedTraceSpan[]> {
   const spans = sink.getAllSpans().filter((span) => span.name === name);
   for (const span of spans) {
-    const parent = sink.getAllSpans().find((candidate) => candidate.context.spanId === span.context.parentSpanId);
+    const [parent] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) => candidate.context.spanId === span.context.parentSpanId));
     assert.equal(parent?.name, "server.http.request", `${name} is a child of its request's span`);
     assert.equal(typeof span.attrs?.duration_ms, "number");
   }
@@ -269,6 +270,16 @@ async function manifest(baseUrl: string, version: string, artifact: string | nul
   return { status: res.status, body: await res.json() as any };
 }
 
+/** A path under /internal no route takes, asked the same way: what the content routes answer while nothing is configured. */
+async function unknownInternal(baseUrl: string, method: "GET" | "POST", token: string | null) {
+  const res = await fetch(`${baseUrl}/internal/no-such-route`, {
+    method,
+    headers: { ...(token === null ? {} : { Authorization: `Bearer ${token}` }), ...(method === "POST" ? { "Content-Type": "application/json" } : {}) },
+    ...(method === "POST" ? { body: "{}" } : {}),
+  });
+  return { status: res.status, body: await res.json() as any };
+}
+
 const subjectOf = (serverId: string, userId: string, familyId: string | null) => `v1:${serverId}:${userId}:${familyId ?? "-"}`;
 
 // ---- the frame route -----------------------------------------------------------
@@ -371,7 +382,7 @@ test("frame: `path` opens the version at another of its pages (an HTML page, or 
       origin: originOf(site.id),
       page: "docs/about%20us.html",
     });
-    const [issued] = spansOf(sink, "server.artifacts.frame.issue");
+    const [issued] = await spansOf(sink, "server.artifacts.frame.issue");
     assert.deepEqual({ kind: issued?.attrs?.kind, outcome: issued?.attrs?.outcome }, { kind: "html", outcome: "issued" });
     assert.ok(!JSON.stringify(issued?.attrs).includes("about"), "never the page in the span");
 
@@ -405,7 +416,7 @@ test("frame: `path` opens the version at another of its pages (an HTML page, or 
       const res = await ask(site.id, { path });
       assert.equal(res.status, 200, `${path}: ${JSON.stringify(res.body)}`);
       assert.equal((await claimsOf(res.body)).page, page, path);
-      assert.equal(spansOf(sink, "server.artifacts.frame.issue").at(-1)?.attrs?.kind, kind, path);
+      assert.equal((await spansOf(sink, "server.artifacts.frame.issue")).at(-1)?.attrs?.kind, kind, path);
     }
     // Any other kind opens in no frame.
     for (const path of ["data.csv", "assets/app.js"]) {
@@ -437,14 +448,14 @@ test("frame: the content origin unconfigured or misconfigured is 503 CONTENT_UNA
   vi.stubEnv("DEPLOYMENT_ENV", "staging");
   const deployedSink = traced(app);
   unavailable(await ask(), "not configured, deployed");
-  const [deployed] = spansOf(deployedSink, "server.artifacts.frame.issue");
+  const [deployed] = await spansOf(deployedSink, "server.artifacts.frame.issue");
   assert.equal(deployed?.status, "error", "a deployment without a content origin is misconfigured");
   assert.equal(deployed?.attrs?.outcome, "not_configured");
   vi.stubEnv("DEPLOYMENT_ENV", "slockdev");
 
   const sink = traced(app);
   unavailable(await ask(), "not configured");
-  const [notConfigured] = spansOf(sink, "server.artifacts.frame.issue");
+  const [notConfigured] = await spansOf(sink, "server.artifacts.frame.issue");
   assert.equal(notConfigured?.status, "ok", "no content origin in local development is not an error");
   assert.equal(notConfigured?.attrs?.outcome, "not_configured");
   const worker = await startWorker();
@@ -486,7 +497,7 @@ test("frame: the content origin unconfigured or misconfigured is 503 CONTENT_UNA
   }
 
   // Each request's span: ok for a frame signed (and for none configured locally), an error for a bad configuration.
-  const outcomes = spansOf(sink, "server.artifacts.frame.issue").map((span) => [span.attrs?.outcome, span.status]);
+  const outcomes = (await spansOf(sink, "server.artifacts.frame.issue")).map((span) => [span.attrs?.outcome, span.status]);
   assert.deepEqual(outcomes, [
     ...Array.from({ length: 5 }, () => ["not_configured", "ok"]),
     ["issued", "ok"],
@@ -518,7 +529,7 @@ test("frame: signs a ticket for the version, the reader's viewer and subject and
     });
     assert.ok(expires >= before + ARTIFACT_CONTENT_TICKET_SECONDS && expires <= Math.floor(Date.now() / 1000) + ARTIFACT_CONTENT_TICKET_SECONDS, "good for 60 seconds");
     assert.match(nonce, /^[A-Za-z0-9_-]{22}$/);
-    const [issued, ...more] = spansOf(sink, "server.artifacts.frame.issue");
+    const [issued, ...more] = await spansOf(sink, "server.artifacts.frame.issue");
     assert.equal(more.length, 0);
     assert.equal(issued?.status, "ok");
     assert.deepEqual({ kind: issued?.attrs?.kind, outcome: issued?.attrs?.outcome }, { kind: "html", outcome: "issued" });
@@ -646,14 +657,15 @@ test("viewer: a reader who can't see the Artifact or the version gets no frame, 
 
 // ---- the Worker's routes: tokens ---------------------------------------------------
 
-test("content routes: 404 without configured tokens, 401 for a missing or wrong token, every listed token accepted", async ({ app, seed }) => {
+test("content routes: not there without configured tokens, 401 for a missing or wrong token, every listed token accepted", async ({ app, seed }) => {
   const world = await seedWorld(seed);
   const body = { artifact: world.items.page.id, version: world.versions.v2.id, subject: subjectOf(world.server.id, world.reader.id, null) };
 
-  assert.equal((await authorize(app.baseUrl, body)).status, 404, "no tokens: not there");
-  assert.equal((await manifest(app.baseUrl, world.versions.v2.id, world.items.page.id)).status, 404);
+  // Not there: the request falls through to core's `/internal`, as a path no route takes.
+  assert.deepEqual(await authorize(app.baseUrl, body), await unknownInternal(app.baseUrl, "POST", RAFT_TOKEN), "no tokens: not there");
+  assert.deepEqual(await manifest(app.baseUrl, world.versions.v2.id, world.items.page.id), await unknownInternal(app.baseUrl, "GET", RAFT_TOKEN));
   vi.stubEnv("ARTIFACTS_CONTENT_RAFT_TOKENS", "short-token");
-  assert.equal((await authorize(app.baseUrl, body, "short-token")).status, 404, "a token under 32 bytes is ignored");
+  assert.deepEqual(await authorize(app.baseUrl, body, "short-token"), await unknownInternal(app.baseUrl, "POST", "short-token"), "a token under 32 bytes is ignored");
 
   vi.stubEnv("ARTIFACTS_CONTENT_RAFT_TOKENS", ` ${RAFT_TOKEN} , ${NEXT_RAFT_TOKEN} ,short-token`);
   const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -677,7 +689,7 @@ test("content routes: 404 without configured tokens, 401 for a missing or wrong 
   assert.deepEqual((await authorize(app.baseUrl, body, NEXT_RAFT_TOKEN)).body, { allow: true }, "the next token while rotating");
 });
 
-test("one token for both directions: both configurations are unusable (frame 503, content routes 404), with a warning", async ({ app, seed }) => {
+test("one token for both directions: both configurations are unusable (frame 503, content routes not there), with a warning", async ({ app, seed }) => {
   const world = await seedWorld(seed);
   const token = await accessTokenForTest(world.reader.id);
   const body = { artifact: world.items.page.id, version: world.versions.v2.id, subject: subjectOf(world.server.id, world.reader.id, null) };
@@ -689,7 +701,7 @@ test("one token for both directions: both configurations are unusable (frame 503
     assert.equal(res.status, 503);
     assert.equal(res.body.code, "CONTENT_UNAVAILABLE");
     assert.equal(worker.calls.length, 0, "the Worker is never asked with a shared token");
-    assert.equal((await authorize(app.baseUrl, body, RAFT_TOKEN)).status, 404, "not even the other, unshared token is accepted");
+    assert.deepEqual(await authorize(app.baseUrl, body, RAFT_TOKEN), await unknownInternal(app.baseUrl, "POST", RAFT_TOKEN), "not even the other, unshared token is accepted");
     const problems = warn.mock.calls.map(([, fields]) => (fields as { problem?: string } | undefined)?.problem).filter(Boolean);
     assert.ok(problems.length >= 2 && problems.every((problem) => problem!.includes("each direction needs its own token")), JSON.stringify(problems));
     // Separate tokens again: both sides work.
@@ -716,7 +728,7 @@ test("authorize: allows a signed-in reader who can see a published version, and 
   assert.deepEqual(await decide({ ...page, subject }), { allow: true });
   assert.deepEqual(await decide({ ...page, subject: "" }), { allow: false, code: "bad-subject" });
   assert.equal((await authorize(app.baseUrl, { ...page })).status, 400);
-  assert.deepEqual(spansOf(sink, "server.artifacts.content.authorize").map((span) => [span.status, span.attrs?.outcome]), [["ok", "allow"], ["ok", "bad-subject"], ["ok", "invalid_body"]]);
+  assert.deepEqual((await spansOf(sink, "server.artifacts.content.authorize")).map((span) => [span.status, span.attrs?.outcome]), [["ok", "allow"], ["ok", "bad-subject"], ["ok", "invalid_body"]]);
   assert.deepEqual(await decide({ artifact: world.items.page.id, version: world.versions.v1.id, subject }), { allow: true }, "an older published version");
 
   // Malformed subjects.
@@ -969,7 +981,7 @@ test("authorize: a check subject reads exactly its version, in any home and not 
   await setStatus(v2.id, "running", new Date(Date.now() - 1000));
   assert.deepEqual(await decide(page.id, v2.id), { allow: false, code: "not-checking" }, "lease expired");
   await setStatus(v2.id, "running");
-  assert.deepEqual(spansOf(sink, "server.artifacts.content.authorize").map((span) => span.attrs?.outcome), ["not-checking", "not-checking", "allow", "not-checking"]);
+  assert.deepEqual((await spansOf(sink, "server.artifacts.content.authorize")).map((span) => span.attrs?.outcome), ["not-checking", "not-checking", "allow", "not-checking"]);
 
   // Any home (a private conversation no reader is asked about), and a version that isn't current.
   await getDb().insert(artifactVersionChecks).values([{ versionId: secretV1.id, status: "running", leaseExpiresAt: new Date(Date.now() + 60_000) }, { versionId: memoV1.id, status: "running", leaseExpiresAt: new Date(Date.now() + 60_000) }, { versionId: v1.id, status: "running", leaseExpiresAt: new Date(Date.now() + 60_000) }]);

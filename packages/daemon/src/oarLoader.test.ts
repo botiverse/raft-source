@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import type { Runtime } from "@botiverse/oar";
 
@@ -32,6 +32,14 @@ const STATIC_OAR_SUBPATHS = new Set([
   "@botiverse/oar/runtimes/codex/installation-candidates",
 ]);
 
+/**
+ * The one module that may import a runtime entry statically: the Cursor child
+ * process's own entry (SEA `__cursor-child`, bundled alone as
+ * cursor-child.cjs). It never runs in the daemon, and no daemon module imports
+ * it (checked below).
+ */
+const CHILD_ENTRY_STATIC_OAR = { file: "cursorChildEntry.ts", specifier: "@botiverse/oar/runtimes/cursor" };
+
 test("source guard: the daemon loads OAR one runtime at a time, never its root entry", () => {
   // OAR's root entry loads every runtime it supports (~49 MB of heap); a
   // runtime entry is 1-2.4 MB. Values go through loadOarRuntime(); types are free.
@@ -40,9 +48,11 @@ test("source guard: the daemon loads OAR one runtime at a time, never its root e
     const source = readFileSync(file, "utf8");
     const rel = path.relative(SRC, file);
     for (const [statement, typeOnly, specifier] of source.matchAll(/^import\s+(type\s+)?[^;]*?from\s+"(@botiverse\/oar[^"]*)";/gms)) {
-      if (!typeOnly && !STATIC_OAR_SUBPATHS.has(specifier!)) offenders.push(`${rel}: static ${statement.split("\n")[0]}`);
+      const childEntry = rel === CHILD_ENTRY_STATIC_OAR.file && specifier === CHILD_ENTRY_STATIC_OAR.specifier;
+      if (!typeOnly && !childEntry && !STATIC_OAR_SUBPATHS.has(specifier!)) offenders.push(`${rel}: static ${statement.split("\n")[0]}`);
     }
     for (const [call] of source.matchAll(/import\("@botiverse\/oar"\)/g)) offenders.push(`${rel}: root ${call}`);
+    if (/from\s+"\.{1,2}\/(?:[^"]*\/)?cursorChildEntry"|import\(\s*"\.{1,2}\/(?:[^"]*\/)?cursorChildEntry"/.test(source)) offenders.push(`${rel}: imports the Cursor child entry`);
     if (rel !== "oarLoader.ts") {
       for (const [call] of source.matchAll(/import\("@botiverse\/oar\/[^"]+"\)/g)) offenders.push(`${rel}: outside oarLoader ${call}`);
     }
@@ -72,7 +82,7 @@ test("each account-usage provider and opencode load their own OAR runtime, once"
 
 test("agent sessions open one process per session; usage and model reads keep OAR's own runtime", async () => {
   // The runtimes the OAR host opens agent sessions on (OarLaunch.runtimeId).
-  for (const id of ["antigravity", "grok", "qwen", "qoder", "dsh"] as const) {
+  for (const id of ["antigravity", "grok", "kimi", "qwen", "qoder", "dsh"] as const) {
     const [first, second] = await Promise.all([loadOarSessionRuntime(id), loadOarSessionRuntime(id)]);
     assert.equal(first, second);
     assert.equal(first.id, id);
@@ -150,7 +160,7 @@ test("OAR 0.123.0's per-installation answers decide turn-end compaction and summ
     // Declared is not enough: only a runtime it has already run on (OpenCode 2 and DSH declare it but are not rolled out).
     const rolledOut = id === "claude" || id === "codex" || id === "grok" || id === "pi";
     assert.equal(turnEndCompactionAllowed(id, caps), compaction && rolledOut, `${label}: turn-end compaction allowed`);
-    assert.equal(summarySuppliesResumeFacts({ wakeRecycleOar: true }, id, caps.contextUsage), facts, `${label}: summary resume facts`);
+    assert.equal(summarySuppliesResumeFacts(id, caps.contextUsage), facts, `${label}: summary resume facts`);
   }
 });
 
@@ -177,12 +187,14 @@ test("OAR 0.124.0 per-installation declarations expose mcpTransports, stopTask, 
   assert.ok(claude.refusedSessionOptions?.nativeMemoryDefault);
 });
 
-test("Pi runs in OAR's subprocess RPC mode on Linux/macOS non-SEA non-Electron builds with one child per session", async () => {
+test("Pi runs in OAR's subprocess RPC mode on Linux/macOS/Windows non-SEA non-Electron builds with one child per session", async () => {
   const { piRpcAvailable } = await import("./oarLoader");
   assert.equal(piRpcAvailable({ platform: "linux", sea: false, electron: false, resolve: () => "file:///pi/rpc-entry.js" }), true);
   assert.equal(piRpcAvailable({ platform: "darwin", sea: false, electron: false, resolve: () => "file:///pi/rpc-entry.js" }), true);
   assert.equal(piRpcAvailable({ platform: "darwin", sea: false, electron: true, resolve: () => "file:///pi/rpc-entry.js" }), false);
-  assert.equal(piRpcAvailable({ platform: "win32", sea: false, electron: false, resolve: () => "file:///pi/rpc-entry.js" }), false);
+  assert.equal(piRpcAvailable({ platform: "win32", sea: false, electron: false, resolve: () => "file:///pi/rpc-entry.js" }), true);
+  assert.equal(piRpcAvailable({ platform: "win32", sea: true, electron: false, resolve: () => "file:///pi/rpc-entry.js" }), false);
+  assert.equal(piRpcAvailable({ platform: "win32", sea: false, electron: true, resolve: () => "file:///pi/rpc-entry.js" }), false);
   assert.equal(piRpcAvailable({ platform: "linux", sea: true, electron: false, resolve: () => "file:///pi/rpc-entry.js" }), false);
   assert.equal(piRpcAvailable({ platform: "linux", sea: undefined, electron: false, resolve: () => "file:///pi/rpc-entry.js" }), false);
   assert.equal(piRpcAvailable({ platform: "linux", sea: false, electron: false, resolve: () => { throw new Error("missing"); } }), false);
@@ -208,11 +220,24 @@ test("pinIsolated leaves in-process runtimes alone (they reject an explicit plac
   }
 });
 
-test("the OAR host's modules load as an antigravity, codex, grok, qwen, qoder or dsh launch reaches them, and Grok's and OpenCode's sign-in modules too (what the SEA release smoke runs)", async () => {
-  const { verifyBundledOarHost } = await import("./oarLoader");
+test("the OAR host's modules load as a launch of every wired runtime (opencode included) reaches them, and Grok's and OpenCode's sign-in modules too (what the SEA release smoke runs)", async () => {
+  const { verifyBundledOarHost, oarInstalledSessionCapabilities } = await import("./oarLoader");
   const started = Date.now();
   await verifyBundledOarHost();
   assert.ok(Date.now() - started < 10_000, "a missing executable fails at the spawn, not at a protocol deadline");
+  const kimi = await loadOarSessionRuntime("kimi");
+  const kapCaps = oarInstalledSessionCapabilities(kimi, { kind: "available", via: "executable", command: "/tmp/kimi", version: "2.7.2-botiverse.1" });
+  assert.equal(kapCaps.refusedSessionOptions?.mcpServers, undefined);
+  assert.equal(kapCaps.refusedSessionOptions?.mcpServerCredentials, undefined);
+  assert.equal(kapCaps.refusedSessionOptions?.appendSystemPrompt, undefined);
+});
+
+test("the bundle smoke opens a session for every runtime the OAR host wires, except Cursor (a session needs the real SDK; its child path is smoked with a fake one) and Pi, which a SEA never runs on OAR (#proj-raft-computer:#151)", async () => {
+  const { bundledOarSessionRuntimeIds } = await import("./oarLoader");
+  assert.deepEqual(
+    [...bundledOarSessionRuntimeIds()].sort(),
+    ["antigravity", "claude", "codex", "dsh", "grok", "kimi", "opencode", "qoder", "qwen"],
+  );
 });
 
 test("OAR 0.99 Grok's sign-in reads a missing grok as unknown, starting nothing (the smoke's Grok sign-in check)", async () => {
@@ -261,4 +286,17 @@ test("the release smoke counts only a failure at the process as the session path
   assert.equal(isMissingExecutableFailure(acpTimeout, "win32"), true);
   assert.equal(isMissingExecutableFailure(new Error("Cannot find module './session.js'"), "win32"), false);
   assert.equal(isMissingExecutableFailure(Object.assign(new Error("x"), { code: "ERR_MODULE_NOT_FOUND" }), "win32"), false);
+});
+
+test("the Cursor child smoke reads a status through OAR's subprocess runtime with a custom child, the child entry and a fake SDK (what the SEA runs as __cursor-child)", async () => {
+  const { verifyBundledCursorChild } = await import("./oarLoader");
+  const entry = fileURLToPath(new URL("./cursorChildEntry.ts", import.meta.url));
+  const register = import.meta.resolve("@oxc-node/core/register");
+  // The SEA spawns `<exe> __cursor-child <spec>`; here Node runs the same entry module.
+  const script = `import(${JSON.stringify(pathToFileURL(entry).href)}).then((m) => m.runCursorChildEntry());`;
+  await verifyBundledCursorChild({ command: process.execPath, args: ["--import", register, "-e", script, "__cursor-child"] });
+  // A child that never answers over IPC fails the smoke instead of passing it.
+  await assert.rejects(
+    verifyBundledCursorChild({ command: process.execPath, args: ["-e", "setTimeout(() => {}, 100)", "__cursor-child"] }),
+  );
 });

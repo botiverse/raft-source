@@ -1,7 +1,7 @@
 import { feedbackTicketPath } from "../../feedback/feedbackPaths";
-import { Card, Checkbox, Textarea, Button } from "@botiverse/raft-ui";
+import { Card, Checkbox, Textarea, Button, Text, helperText } from "@botiverse/raft-ui";
 import { FEEDBACK_REPORT_SESSION_RECORD_EVENT } from "@botiverse/raft-shared";
-import type { FeedbackReportSessionRecordEvent } from "@botiverse/raft-shared";
+import type { FeedbackDiagnosticsBundleRange, FeedbackReportSessionRecordEvent } from "@botiverse/raft-shared";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CircleCheck } from "lucide-react";
 import { useIntl } from "react-intl";
@@ -9,6 +9,7 @@ import { useNavigate } from "react-router-dom";
 import type { IntlShape } from "react-intl";
 import type { MessageId } from "../../i18n/messages";
 import DialogCard from "../ui/DialogCard";
+import { ReportIssueDiagnosticsBundleRange } from "./ReportIssueDiagnosticsBundleRange";
 import Banner from "../ui/Banner";
 import SectionEyebrow from "../ui/SectionEyebrow";
 import FormField from "../ui/FormField";
@@ -210,6 +211,14 @@ export default function ReportIssueDialog({
   // (Jianwei, #7798 review).
   const [machineLogTailChoice, setMachineLogTailChoice] = useState<boolean | null>(null);
   const includeMachineLogTail = machineLogTailChoice ?? isOwnAttachedMachine;
+  // #132: the Computer diagnostics bundle (service log, installer and upgrade
+  // records, this server's runner logs) is machine-wide, so only the person
+  // the machine's Computer is attached by is offered it; the server re-checks
+  // (`diagnostics_bundle_owner_required`). Off until they tick it: it is far
+  // larger than the tail and may hold message or prompt fragments.
+  const canIncludeDiagnosticsBundle = isOwnAttachedMachine;
+  const [includeDiagnosticsBundle, setIncludeDiagnosticsBundle] = useState(false);
+  const [diagnosticsBundleRange, setDiagnosticsBundleRange] = useState<FeedbackDiagnosticsBundleRange>("report_window");
   const [consented, setConsented] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -449,6 +458,7 @@ export default function ReportIssueDialog({
             {
               reportGeneratedAt: bundle.generatedAt,
               ...(canIncludeMachineLog && includeMachineLogTail ? { includeMachineLogTail: true } : {}),
+              ...(canIncludeDiagnosticsBundle && includeDiagnosticsBundle ? { diagnosticsBundleRange } : {}),
             }
           ).catch((err: unknown) => {
             console.warn("[ReportIssueDialog] Session record request failed", describeApiFailure(err, formatMessage));
@@ -486,7 +496,7 @@ export default function ReportIssueDialog({
     } finally {
       setLoading(false);
     }
-  }, [acceptTranscriptRequestState, agent, canIncludeMachineLog, consented, description, dmChannelId, feedbackExportUrl, formatMessage, locale, getActivityLog, getTrajectoryLog, includeActivityLog, includeMachineLogTail, includeRecentMessages, includeSessionTranscript, includeTrajectoryLog, loading, machine, server, user]);
+  }, [acceptTranscriptRequestState, agent, canIncludeMachineLog, consented, description, dmChannelId, feedbackExportUrl, formatMessage, locale, getActivityLog, getTrajectoryLog, canIncludeDiagnosticsBundle, diagnosticsBundleRange, includeActivityLog, includeDiagnosticsBundle, includeMachineLogTail, includeRecentMessages, includeSessionTranscript, includeTrajectoryLog, loading, machine, server, user]);
 
   const handleRetryTicket = useCallback(async () => {
     if (!submittedReport || submittedReport.ticketId) return;
@@ -700,6 +710,31 @@ export default function ReportIssueDialog({
                   </span>
                 </span>
               </label>
+            )}
+            {canIncludeDiagnosticsBundle && (
+              <label className="flex min-h-8 select-none items-start gap-2 py-1.5 has-[[data-disabled]]:text-foreground-disabled">
+                <Checkbox
+                  checked={includeDiagnosticsBundle}
+                  onCheckedChange={setIncludeDiagnosticsBundle}
+                  disabled={loading || !includeSessionTranscript}
+                  data-testid="report-issue-diagnostics-bundle"
+                />
+                <span className="text-callout font-semibold">
+                  {formatMessage({ id: "agent.reportIssue.includeDiagnosticsBundle" })}
+                  <Text.Sans size="caption" variant="muted" render={<span />} className="block font-normal">
+                    {helperText(formatMessage({ id: "agent.reportIssue.diagnosticsBundleDisclosure" }), { why: "consequence", about: "diagnostics bundle" })}
+                  </Text.Sans>
+                </span>
+              </label>
+            )}
+            {canIncludeDiagnosticsBundle && (
+              <ReportIssueDiagnosticsBundleRange
+                checked={includeDiagnosticsBundle}
+                range={diagnosticsBundleRange}
+                onRangeChange={setDiagnosticsBundleRange}
+                loading={loading}
+                transcriptIncluded={includeSessionTranscript}
+              />
             )}
           </div>
         </div>

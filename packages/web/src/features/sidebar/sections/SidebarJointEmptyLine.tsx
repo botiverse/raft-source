@@ -2,8 +2,7 @@ import { useIntl } from "react-intl";
 import { SidebarSectionDescription } from "./SidebarSectionDescription";
 
 /**
- * The Joint Channels (External) section's empty line ("No joint channels
- * yet"): the rows' 8px above and below, in the hint color, as Pinned's and
+ * The External section's empty line: the rows' 8px above and below, in the hint color, as Pinned's and
  * raft-ui's SidebarSectionEmpty (cindyz, #wg-rbac:db936076: the two lines sat
  * differently). `reserved`: its box only, invisible and hidden from assistive
  * technology, for a section that is still loading with no rows to draw (none
@@ -11,7 +10,7 @@ import { SidebarSectionDescription } from "./SidebarSectionDescription";
  * below keep their place instead of moving down by its height once the
  * channels are read (skeleton-vs-layout audit round 2, as SidebarPinnedEmptyHint).
  */
-export function SidebarJointEmptyLine({ external, reserved = false }: { external: boolean; reserved?: boolean }) {
+export function SidebarJointEmptyLine({ reserved = false }: { reserved?: boolean }) {
   const { formatMessage } = useIntl();
   return (
     <SidebarSectionDescription
@@ -20,7 +19,7 @@ export function SidebarJointEmptyLine({ external, reserved = false }: { external
       tone="subtle"
       className={reserved ? "py-2 invisible" : "py-2"}
     >
-      {formatMessage({ id: external ? "layout.sidebar.externalEmpty" : "layout.sidebar.jointChannelsEmpty" })}
+      {formatMessage({ id: "layout.sidebar.externalEmpty" })}
     </SidebarSectionDescription>
   );
 }

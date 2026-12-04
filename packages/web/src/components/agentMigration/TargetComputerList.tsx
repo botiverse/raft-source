@@ -9,12 +9,32 @@ import { RuntimeUsageLineText } from "../machine/RuntimeUsageLineText";
 export interface TargetOption {
   value: string;
   label: string;
+  /** The note the computer's owner wrote about it ("xx's MacBook Air, don't use"). */
+  description?: string;
   /** What is left of the agent's runtime account on that computer. */
   usage?: RuntimeUsageLine;
   /** The computer itself: free disk and how many agents it has, or that it is offline. */
   info?: string;
   /** Can't be chosen: an offline computer (a move needs both computers online; its info line says Offline). */
   disabled?: boolean;
+}
+
+/**
+ * A row draws at most two lines under the name (ChoiceList). The owner's
+ * description, when there is one, comes first: it is what tells people a
+ * computer is not to be used. The usage and the computer's own info then share
+ * the second line, so neither is dropped. ChoiceList cuts each line to one; the
+ * description is shown whole instead (#triage:#620: what matters is often in its
+ * second half), so it is a block that wraps inside its line.
+ */
+function targetMetaLines(option: TargetOption): ReactNode[] {
+  const usage = option.usage ? <RuntimeUsageLineText key="usage" line={option.usage} /> : null;
+  const info = option.info ? <span key="info" data-testid={`agent-migration-target-info-${option.value}`}>{option.info}</span> : null;
+  if (!option.description) return [usage, info];
+  return [
+    <span key="description" className="block whitespace-normal wrap-anywhere" data-testid={`agent-migration-target-description-${option.value}`}>{option.description}</span>,
+    usage && info ? <span key="usage-info">{usage}{" · "}{info}</span> : usage ?? info,
+  ];
 }
 
 /**
@@ -46,10 +66,8 @@ export function TargetComputerList({
   const items = useMemo<ChoiceListItem[]>(() => options.map((option) => ({
     value: option.value,
     label: option.label,
-    description: [
-      option.usage ? <RuntimeUsageLineText key="usage" line={option.usage} /> : null,
-      option.info ? <span key="info" data-testid={`agent-migration-target-info-${option.value}`}>{option.info}</span> : null,
-    ],
+    // Data people compare across computers (usage left, free disk, agents, offline): the rows' meta lines.
+    meta: targetMetaLines(option),
     action: renderDetails(option),
     ...(option.disabled ? { disabled: true } : {}),
   })), [options, renderDetails]);

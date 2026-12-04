@@ -50,6 +50,8 @@ export interface StatusDotProps extends Omit<SpanPassthroughProps, "children"> {
   presence?: StatusDotPresence;
   /** Agent activity state; mapped onto its presence light. */
   activity?: AgentActivity;
+  /** With `activity`: its Workers working (the display state's `runningWorkers`); online reads busy. */
+  runningWorkers?: number;
   /** Explicit Tailwind bg token for non-presence uses. Ignored when
    *  `presence` or `activity` is provided (or `external` is true). */
   tone?: string;
@@ -65,6 +67,7 @@ export interface StatusDotProps extends Omit<SpanPassthroughProps, "children"> {
 export default function StatusDot({
   presence,
   activity,
+  runningWorkers,
   tone,
   external = false,
   size = "md",
@@ -74,7 +77,7 @@ export default function StatusDot({
 }: StatusDotProps) {
   const resolvedPresence: StatusDotPresence | undefined = external
     ? "external"
-    : presence ?? (activity ? activityPresence(activity) : undefined);
+    : presence ?? (activity ? activityPresence(activity, runningWorkers) : undefined);
   const dot = (
     <Status
       {...rest}

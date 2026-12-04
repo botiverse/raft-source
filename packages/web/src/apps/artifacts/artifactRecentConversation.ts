@@ -1,4 +1,3 @@
-import { PANEL_TITLE_TRIGGER_EXTRA_WIDTH } from "@botiverse/raft-ui/wip";
 import { createContext, useCallback, useContext, useMemo, useSyncExternalStore } from "react";
 
 import { onDraftsForgotten } from "../../store/appLocalDrafts";
@@ -39,12 +38,6 @@ export function useRecentArtifactsHere() {
   const place = useContext(ArtifactConversationContext);
   const recent = useRecentArtifacts(place?.conversationId ?? null);
   return { place, ...recent, trigger: place !== null && isRecentTitleTrigger(recent.items) };
-}
-
-/** What the head's fit adds for the title being the recent Artifacts' trigger (headFit's `content`). */
-export function useRecentTitleExtraWidth(): number {
-  const { trigger } = useRecentArtifactsHere();
-  return trigger ? PANEL_TITLE_TRIGGER_EXTRA_WIDTH : 0;
 }
 
 /** The signed-in person's recent Artifacts beside `conversationId` on the server open, and how to add one. */

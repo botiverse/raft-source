@@ -30,7 +30,9 @@ import { findAttachTokenGrant, looksLikeAttachToken, sendDeviceGrantNotice, type
 import { findPendingAccountDeletion } from "../services/accountDeletion/requests";
 import { getDb } from "../db/index";
 import { addTraceEvent } from "../tracing/semanticTrace";
+import { recordComputerConnectAttached } from "../services/computerConnectProgressEvents";
 import { sendJsonServerError } from "./errorResponse";
+import { refuse } from "../lib/refusal";
 import { refuseWithoutRecentSecondFactor } from "./secondFactor";
 
 export const computerAttachRouter: RouterType = Router();
@@ -39,14 +41,15 @@ type AttachGrant = Extract<FindAttachTokenGrantResult, { ok: true }>["grant"];
 const attachGrants = new WeakMap<Request, AttachGrant>();
 
 const ATTACH_TOKEN_FAILURE: Record<Exclude<FindAttachTokenGrantResult, { ok: true }>["error"], { status: number; error: string }> = {
-  attach_token_invalid: { status: 401, error: "Invalid attach token" },
-  attach_token_expired: { status: 410, error: "This attach token has expired: approve the machine again" },
-  attach_token_consumed: { status: 410, error: "This attach token was already used" },
+  attach_token_invalid: { status: 401, error: "This attach token isn't valid." },
+  attach_token_expired: { status: 410, error: "This attach token has expired." },
+  attach_token_consumed: { status: 410, error: "This attach token was already used." },
 };
+const ATTACH_TOKEN_NEXT = "Approve this machine again to get a new attach token.";
 
 function respondAttachTokenFailure(res: Response, error: keyof typeof ATTACH_TOKEN_FAILURE): void {
   const failure = ATTACH_TOKEN_FAILURE[error];
-  res.status(failure.status).json({ error: failure.error, code: error });
+  res.status(failure.status).json({ error: failure.error, code: error, suggestedNextAction: ATTACH_TOKEN_NEXT });
 }
 
 /** A `dvat_*` attach token, or else the person's session (requireAuth). */
@@ -69,14 +72,14 @@ computerAttachRouter.post("/attach", attachTokenOrUserAuth, async (req, res) => 
   // Defense-in-depth: app.ts mounts this behind the same gate, re-check
   // so a misconfigured mount cannot expose the surface.
   if (!isDeviceAuthSurfaceEnabled()) {
-    res.status(404).json({ error: "Computer attach is not enabled", code: "computer_attach_disabled" });
+    refuse(res, 404, { code: "computer_attach_disabled", error: "Computer attach is not enabled on this server.", suggestedNextAction: "Ask whoever runs this Raft server to turn on device login." });
     return;
   }
   try {
     const grant = attachGrants.get(req) ?? null;
     const userId = grant ? grant.approverUserId : req.userId;
     if (!userId) {
-      res.status(401).json({ error: "Authentication required", code: "auth_required" });
+      refuse(res, 401, { code: "auth_required", error: "Authentication required" });
       return;
     }
     // An account scheduled for deletion attaches nothing. A session of such
@@ -86,6 +89,7 @@ computerAttachRouter.post("/attach", attachTokenOrUserAuth, async (req, res) => 
     if (grant) {
       const pending = await findPendingAccountDeletion(getDb(), userId);
       if (pending) {
+        // refusal-ok: top-level `scheduledFor`, the account_deletion_pending shape requireAuth also answers (middleware/auth.ts) and web reads (web/src/store/accountDeletionPending.ts)
         res.status(403).json({
           error: "This account is scheduled for deletion. Cancel the deletion to use it again.",
           code: "account_deletion_pending",
@@ -100,11 +104,11 @@ computerAttachRouter.post("/attach", attachTokenOrUserAuth, async (req, res) => 
     if (grant) {
       if (body.serverSlug !== undefined && body.serverSlug !== null && body.serverSlug !== grant.serverSlug) {
         addTraceEvent("auth.device.grant.attach_rejected", { reason: "attach_token_server_mismatch", grant_id: grant.id });
-        res.status(403).json({ error: "This attach token is for another server", code: "attach_token_server_mismatch" });
+        refuse(res, 403, { code: "attach_token_server_mismatch", error: "This attach token is for another server.", suggestedNextAction: "Approve this machine again for the server you named." });
         return;
       }
     } else if (typeof body.serverSlug !== "string" || body.serverSlug.length === 0) {
-      res.status(400).json({ error: "serverSlug is required", code: "server_slug_required" });
+      refuse(res, 400, { code: "server_slug_required", error: "serverSlug is required" });
       return;
     }
     const serverSlug = grant ? grant.serverSlug : body.serverSlug as string;
@@ -113,7 +117,7 @@ computerAttachRouter.post("/attach", attachTokenOrUserAuth, async (req, res) => 
     let name = grant?.machineName ?? "raft-computer";
     if (!grant && body.name !== undefined && body.name !== null) {
       if (typeof body.name !== "string" || body.name.length === 0 || body.name.length > 200) {
-        res.status(400).json({ error: "name must be a non-empty string up to 200 chars", code: "name_invalid" });
+        refuse(res, 400, { code: "name_invalid", error: "name must be a non-empty string up to 200 chars" });
         return;
       }
       name = body.name;
@@ -140,21 +144,24 @@ computerAttachRouter.post("/attach", attachTokenOrUserAuth, async (req, res) => 
         return;
       }
       if (result.error === "computer_name_collision") {
-        res.status(409).json({
-          error: "A Computer with this display name already exists on this server",
-          code: "COMPUTER_NAME_COLLISION",
-        });
+        refuse(res, 409, { code: "COMPUTER_NAME_COLLISION", error: "A Computer with this display name already exists on this server" });
         return;
       }
       // Uniform 403. `not_authorized` collapses non-member / missing / deleted
       // server (no existence enumeration). `requires_admin` is the distinct
       // member-without-manageMachines case — safe to disclose since the caller
       // already knows they are a member; lets the CLI say "ask an admin".
-      const error =
-        result.error === "requires_admin"
-          ? "Attaching a Computer requires the admin or owner role on this server"
-          : "Not authorized to attach a Computer to this server";
-      res.status(403).json({ error, code: result.error });
+      refuse(res, 403, result.error === "requires_admin"
+        ? {
+          code: result.error,
+          error: "Attaching a Computer requires the admin or owner role on this server.",
+          suggestedNextAction: "Ask a server owner or admin to attach this Computer, or to make you an admin.",
+        }
+        : {
+          code: result.error,
+          error: "Not authorized to attach a Computer to this server.",
+          suggestedNextAction: "Use an account that belongs to this server, then try again.",
+        });
       return;
     }
     if (grant) {
@@ -166,6 +173,7 @@ computerAttachRouter.post("/attach", attachTokenOrUserAuth, async (req, res) => 
         user_id: userId,
       });
       void sendDeviceGrantNotice({ grantId: grant.id, event: "computer_attach", machineName: name, serverId: result.serverId, computerId: result.serverMachineId });
+      recordComputerConnectAttached(req.app, { grantId: grant.id, userId, serverId: result.serverId });
     } else {
       void notifyDeviceSessionAction({
         userId: req.userId,

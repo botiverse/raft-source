@@ -1,4 +1,4 @@
-import { eq, and, inArray, isNotNull, isNull, lt, or, sql, asc } from "drizzle-orm";
+import { eq, and, inArray, isNotNull, isNull, lt, lte, or, sql, asc } from "drizzle-orm";
 import { createHash, randomBytes } from "node:crypto";
 import argon2 from "argon2";
 import { timedArgon2Verify, type Argon2VerifyStats } from "./argon2VerifyStats";
@@ -191,8 +191,10 @@ export async function listMachines(
       computerVersion: machines.computerVersion,
       computerVersionReportedAt: machines.computerVersionReportedAt,
       lastHeartbeat: machines.lastHeartbeat,
+      versionRefusedAt: machines.versionRefusedAt,
       createdAt: machines.createdAt,
       ownerUserId: machines.ownerUserId,
+      computerSettings: machines.computerSettings,
     }).from(machines).where(eq(machines.serverId, serverId)).orderBy(asc(machines.createdAt)),
     (rows) => ({
       row_count: rows.length,
@@ -381,6 +383,62 @@ export async function agentComputerVersion(agentId: string, executor: DatabaseEx
     .where(eq(agents.id, agentId))
     .limit(1);
   return row?.computerVersion?.trim() || null;
+}
+
+/** Refusals closer together than this do not rewrite `version_refused_at` (a refused daemon reconnects about once a minute). */
+export const VERSION_REFUSED_AT_WRITE_INTERVAL_MS = 10 * 60 * 1000;
+
+/**
+ * The server refused this machine on `ready` below the Computer version floor
+ * (see machines.versionRefusedAt). `version_refused_at` is written at most
+ * every VERSION_REFUSED_AT_WRITE_INTERVAL_MS. Not `last_heartbeat`: that one
+ * means online to several readers.
+ *
+ * `reportedNoVersion`: that ready carried no version, so the version stored
+ * from an earlier report is no longer what runs: it is cleared in the same
+ * write, whatever the throttle (only while one is stored, so a refused daemon
+ * reconnecting every minute adds no write). The stored version is then the
+ * one this machine was refused with, or none; the machine list's
+ * refusedComputerVersion relies on that. The hold, machine-key auth (legacy and Computer keys) and the
+ * list treat no version as refused (ComputerVersionFloor.refusesAtConnect).
+ */
+export async function recordMachineVersionRefused(machineId: string, at: Date, opts: { reportedNoVersion?: boolean } = {}): Promise<void> {
+  const due = or(isNull(machines.versionRefusedAt), lt(machines.versionRefusedAt, new Date(at.getTime() - VERSION_REFUSED_AT_WRITE_INTERVAL_MS)));
+  if (!opts.reportedNoVersion) {
+    await getDb().update(machines).set({ versionRefusedAt: at }).where(and(eq(machines.id, machineId), due));
+    return;
+  }
+  await getDb().update(machines).set({
+    versionRefusedAt: sql`CASE WHEN ${due} THEN ${at} ELSE ${machines.versionRefusedAt} END`,
+    computerVersion: null,
+  }).where(and(eq(machines.id, machineId), or(due, isNotNull(machines.computerVersion))));
+}
+
+/**
+ * A supported `ready` was accepted at `acceptedAt`: the refusal is over, so
+ * clear `version_refused_at`. The web reads it as "still refused" for a
+ * Computer it sees offline (the machine list sends no version for an offline
+ * machine), so a stale one would keep the reinstall notice up after the
+ * reinstall. A refusal stamped after `acceptedAt` (another daemon on the same
+ * key, refused meanwhile) is kept. Only when set: an ordinary reconnect adds
+ * no write.
+ */
+export async function clearMachineVersionRefused(machineId: string, acceptedAt: Date): Promise<void> {
+  await getDb().update(machines).set({ versionRefusedAt: null }).where(and(
+    eq(machines.id, machineId),
+    isNotNull(machines.versionRefusedAt),
+    lte(machines.versionRefusedAt, acceptedAt),
+  ));
+}
+
+/** #150: the last version refusal and the recorded Computer version (null when the machine is gone). */
+export async function getMachineVersionRefusal(machineId: string): Promise<{ versionRefusedAt: Date | null; computerVersion: string | null } | null> {
+  const [row] = await getDb()
+    .select({ versionRefusedAt: machines.versionRefusedAt, computerVersion: machines.computerVersion })
+    .from(machines)
+    .where(eq(machines.id, machineId))
+    .limit(1);
+  return row ?? null;
 }
 
 export async function updateHeartbeat(machineId: string) {

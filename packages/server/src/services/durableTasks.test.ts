@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { eq } from "drizzle-orm";
 import { getDb } from "../db/index";
 import { durableTasks } from "../db/schema";
+import { durableTasksNeedsAttentionGauge, durableTasksOpenGauge, durableTasksTotal } from "../metrics";
 import {
   DurableTaskDeferral,
   DurableTaskPermanentError,
@@ -11,9 +12,13 @@ import {
   createDurableTask,
   durableTaskBackoffMs,
   durableTaskKind,
+  enqueueDurableTask,
   finishDurableTask,
+  observeDurableTasks,
+  exportDurableTaskNeedsAttentionAtZero,
   pruneDurableTasks,
   runDurableTask,
+  startDurableTaskRecovery,
   type DurableTaskDefinition,
 } from "./durableTasks";
 
@@ -137,6 +142,46 @@ test("a deferral hands the task back after its delay without spending an attempt
   assert.equal(await runDurableTask(claim, registry, { clock: () => now }), "succeeded");
 });
 
+test("deferrals don't count toward the backoff: a task that deferred many times and then fails waits the first failure's backoff", async ({ db }) => {
+  let deferring = true;
+  const definition = echo(async () => {
+    if (deferring) throw new DurableTaskDeferral(0, "SLICE");
+    throw new Error("transient");
+  }, { maxAttempts: 3 });
+  const registry = new DurableTaskRegistry().register(definition);
+  let now = t0;
+  let claim = await getDb().transaction((tx) => createDurableTask(tx, { definition, payload: { value: "s" }, now }));
+  for (let i = 0; i < 20; i += 1) {
+    assert.equal(await runDurableTask(claim, registry, { clock: () => now }), "deferred");
+    // Due at once: a 0 ms deferral is claimable in the same millisecond.
+    [claim] = (await claimExpiredDurableTasks({ workerId: "r", registry, now })) as [typeof claim];
+    assert.ok(claim, `slice ${i} claimed at once`);
+  }
+  assert.equal(claim.attempt, 21);
+  deferring = false;
+  assert.equal(await runDurableTask(claim, registry, { clock: () => now }), "retry");
+  let task = await row(claim.task.id);
+  assert.equal(task.leaseUntil.getTime(), now.getTime() + durableTaskBackoffMs(1), "the first failure's backoff, not exp(min(21, 10)) s");
+  now = new Date(task.leaseUntil.getTime() + 1);
+  [claim] = (await claimExpiredDurableTasks({ workerId: "r", registry, now })) as [typeof claim];
+  assert.equal(await runDurableTask(claim, registry, { clock: () => now }), "retry");
+  task = await row(claim.task.id);
+  assert.equal(task.leaseUntil.getTime(), now.getTime() + durableTaskBackoffMs(2), "the second failure's");
+});
+
+test("an enqueued task is due at once, unclaimed, and its first claim keeps the whole budget", async ({ db }) => {
+  const seen: string[] = [];
+  const definition = echo(async (payload) => { seen.push(payload.value); });
+  const registry = new DurableTaskRegistry().register(definition);
+  const task = await getDb().transaction((tx) => enqueueDurableTask(tx, { definition, payload: { value: "q" }, now: t0 }));
+  assert.deepEqual([task.state, task.claimedBy, task.leaseUntil.getTime()], ["open", null, t0.getTime()]);
+  const [claim] = await claimExpiredDurableTasks({ workerId: "r", registry, now: t0 });
+  assert.ok(claim);
+  assert.equal(claim.task.maxAttempts - claim.attempt, definition.maxAttempts - 1);
+  assert.equal(await runDurableTask(claim, registry, { clock: () => t0 }), "succeeded");
+  assert.deepEqual(seen, ["q"]);
+});
+
 test("an attempt that crashed on its last try is moved to needs_attention, not retried", async ({ db }) => {
   const definition = echo(async () => undefined, { maxAttempts: 1 });
   const registry = new DurableTaskRegistry().register(definition);
@@ -146,6 +191,51 @@ test("an attempt that crashed on its last try is moved to needs_attention, not r
   const task = await row(claim.task.id);
   assert.equal(task.state, "needs_attention");
   assert.equal(task.lastError, "LEASE_EXPIRED");
+});
+
+/** A metric's value for these labels; 0 when the series doesn't exist. */
+async function metricValue(metric: { get(): Promise<{ values: Array<{ labels: Record<string, unknown>; value: number }> }> }, labels: Record<string, string>) {
+  const { values } = await metric.get();
+  return values.find((entry) => Object.entries(labels).every(([key, value]) => entry.labels[key] === value))?.value ?? 0;
+}
+
+test("a task the recovery claim moves to needs_attention is counted, and observe reports it per kind until handled", async ({ db }) => {
+  const stuck = echo(async () => undefined, { kind: durableTaskKind("test.stuck"), maxAttempts: 1 });
+  const open = echo(async () => undefined, { kind: durableTaskKind("test.open") });
+  const counted = await metricValue(durableTasksTotal, { kind: "test.stuck", outcome: "needs_attention" });
+  const claim = await getDb().transaction((tx) => createDurableTask(tx, { definition: stuck, payload: { value: "x" }, now: t0 }));
+  await getDb().transaction((tx) => createDurableTask(tx, { definition: open, payload: { value: "y" }, now: t0 }));
+  // Its run never recorded a finish; once the lease runs out the budget is spent.
+  const expired = new Date(t0.getTime() + stuck.leaseMs + 1_000);
+  await claimExpiredDurableTasks({ workerId: "r", registry: new DurableTaskRegistry().register(stuck), now: expired });
+  assert.equal((await row(claim.task.id)).state, "needs_attention");
+  assert.equal(await metricValue(durableTasksTotal, { kind: "test.stuck", outcome: "needs_attention" }), counted + 1);
+
+  await observeDurableTasks(expired);
+  assert.equal(await metricValue(durableTasksNeedsAttentionGauge, { kind: "test.stuck" }), 1);
+  assert.equal(await metricValue(durableTasksNeedsAttentionGauge, { kind: "test.open" }), 0, "no series for a kind with none");
+  assert.equal(await metricValue(durableTasksOpenGauge, { kind: "test.open", lease: "overdue" }), 1);
+  assert.ok(!(await durableTasksOpenGauge.get()).values.some((entry) => entry.labels.kind === "test.stuck"), "no open series for a kind with only needs_attention rows");
+
+  // Handled (here: deleted): the series goes at the next observe.
+  await getDb().delete(durableTasks).where(eq(durableTasks.id, claim.task.id));
+  await observeDurableTasks(expired);
+  assert.ok(!(await durableTasksNeedsAttentionGauge.get()).values.some((entry) => entry.labels.kind === "test.stuck"));
+});
+
+test("a kind with a needs_attention alert is exported at 0 when it has none, and at its count when it has some", async ({ db }) => {
+  const alerted = echo(async () => undefined, { kind: durableTaskKind("test.alerted"), maxAttempts: 1 });
+  exportDurableTaskNeedsAttentionAtZero("test.alerted");
+  await observeDurableTasks(t0);
+  const zero = (await durableTasksNeedsAttentionGauge.get()).values.find((entry) => entry.labels.kind === "test.alerted");
+  assert.equal(zero?.value, 0, "the series exists at 0, so a missing series means the exporter stopped");
+
+  const claim = await getDb().transaction((tx) => createDurableTask(tx, { definition: alerted, payload: { value: "x" }, now: t0 }));
+  const expired = new Date(t0.getTime() + alerted.leaseMs + 1_000);
+  await claimExpiredDurableTasks({ workerId: "r", registry: new DurableTaskRegistry().register(alerted), now: expired });
+  assert.equal((await row(claim.task.id)).state, "needs_attention");
+  await observeDurableTasks(expired);
+  assert.equal(await metricValue(durableTasksNeedsAttentionGauge, { kind: "test.alerted" }), 1);
 });
 
 test("tasks of kinds this replica does not know are left for one that does", async ({ db }) => {
@@ -169,4 +259,36 @@ test("succeeded tasks are pruned after retention; tasks needing attention are ke
   assert.equal(await pruneDurableTasks(new Date(t0.getTime() + 8 * 86_400_000)), 1);
   const remaining = await getDb().select().from(durableTasks);
   assert.deepEqual(remaining.map((task) => task.state), ["needs_attention"]);
+});
+
+test("a task that keeps deferring by 0 doesn't starve maintenance: prune runs on its interval inside the busy loop", async ({ db }) => {
+  // An old succeeded task, due for pruning.
+  const done = echo();
+  const doneRegistry = new DurableTaskRegistry().register(done);
+  const old = await getDb().transaction((tx) => createDurableTask(tx, { definition: done, payload: { value: "old" }, now: t0 }));
+  await runDurableTask(old, doneRegistry, { clock: () => t0 });
+  // A task that is always due again at once (a conversion slice): the loop never runs out of claims.
+  let runs = 0;
+  // It yields a timer turn as real I/O would (the in-process test database answers in microtasks only).
+  const busy = echo(async () => {
+    runs += 1;
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    throw new DurableTaskDeferral(0, "SLICE");
+  }, { kind: durableTaskKind("test.busy") });
+  await getDb().transaction((tx) => enqueueDurableTask(tx, { definition: busy, payload: { value: "busy" } }));
+  const lane = startDurableTaskRecovery({
+    registry: new DurableTaskRegistry().register(busy), enabled: true, intervalMs: 60_000, maintenanceIntervalMs: 20,
+  });
+  try {
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline && (await getDb().select().from(durableTasks).where(eq(durableTasks.id, old.task.id))).length > 0) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.deepEqual(await getDb().select().from(durableTasks).where(eq(durableTasks.id, old.task.id)), [], "pruned while the loop was busy");
+    const before = runs;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.ok(runs > before, "the busy task was still being run (the loop never left)");
+  } finally {
+    lane.stop();
+  }
 });

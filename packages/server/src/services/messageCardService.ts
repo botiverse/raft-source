@@ -1,3 +1,4 @@
+import { updateMessageBody } from "./messageBodyWriter";
 // Card messages (RFC 082): what the agent API needs to post a message with a
 // card and to update it. The shared module (packages/shared/src/messageCard.ts)
 // owns the card's rules; this file decides a send (flag, card, fallback,
@@ -563,8 +564,7 @@ export async function applyMessageCardUpdate(input: {
     const updatedAt = new Date(Math.max(now.getTime(), row.updatedAt.getTime() + 1));
     // Compare-and-swap on the stored revision (the row lock already orders
     // writers; this keeps two updates from both winning without it).
-    const swapped = await tx.update(messages)
-      .set({ actionMetadata: next, content: input.content, searchText: buildSearchText(input.content), updatedAt })
+    const swapped = await updateMessageBody(tx, { actionMetadata: next, content: input.content, searchText: buildSearchText(input.content), updatedAt })
       .where(and(eq(messages.id, row.id), sql`(${messages.actionMetadata}->>'revision')::int = ${current.revision}`))
       .returning({ id: messages.id });
     if (swapped.length === 0) throw new Error("message card revision moved under its row lock");

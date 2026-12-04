@@ -28,7 +28,7 @@ export const DEFAULT_TURN_END_COMPACTION_MIN_WINDOW_TOKENS = 400_000;
 export const DEFAULT_TURN_END_COMPACTION_DRIVER_TIMEOUT_MS = 10 * 60_000;
 
 /** Legacy-host runtimes whose native compaction the host can ask for at a turn end in this version. */
-export const TURN_END_COMPACTION_LEGACY_RUNTIMES: ReadonlySet<string> = new Set(["claude", "pi", "builtin", "kimi-sdk"]);
+export const TURN_END_COMPACTION_LEGACY_RUNTIMES: ReadonlySet<string> = new Set(["claude", "pi", "pi-sdk", "builtin", "kimi-sdk"]);
 
 /**
  * Whether the OAR host may compact a session at a turn end, from what OAR

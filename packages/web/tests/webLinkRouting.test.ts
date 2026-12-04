@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
 import { BROWSER_MAX_TABS, browserTabBlocked, useBrowserTabsStore } from "../src/features/webPreview/browserTabsStore";
-import { linkIntentOf, routeShellLink } from "../src/features/webPreview/webLinkRouting";
+import { installedAppFor } from "../src/features/webPreview/installedApps";
+import { linkIntentOf, onCardOrigin, routeShellLink } from "../src/features/webPreview/webLinkRouting";
 import { webPreviewTarget } from "../src/features/webPreview/webPreviewStore";
 
 // Raft's own UI's side of the link router (#proj-workspace:#293): what a pointer event on a content link asks for,
@@ -12,11 +13,13 @@ const event = (type: string, button: number, keys: Partial<Record<"metaKey" | "c
 describe("linkIntentOf", () => {
   it.each([
     ["a plain click", event("click", 0), "plain"],
-    ["Ctrl-click", event("click", 0, { ctrlKey: true }), "new-tab"],
-    ["Cmd-click", event("click", 0, { metaKey: true }), "new-tab"],
+    ["Ctrl-click (the system browser)", event("click", 0, { ctrlKey: true }), "browser"],
+    ["Cmd-click (the system browser)", event("click", 0, { metaKey: true }), "browser"],
+    ["Cmd-click with Shift too", event("click", 0, { metaKey: true, shiftKey: true }), "browser"],
     ["a middle click", event("auxclick", 1), "new-tab"],
+    ["an Alt middle click", event("auxclick", 1, { altKey: true }), "new-tab"],
     ["Shift-click", event("click", 0, { shiftKey: true }), "new-window"],
-    ["Alt-click (the browser's own)", event("click", 0, { altKey: true }), null],
+    ["Alt/Option-click (still the system browser; Chromium would download)", event("click", 0, { altKey: true }), "browser"],
     ["a right click", event("auxclick", 2), null],
     ["another event", event("mousedown", 0), null],
   ])("%s", (_name, input, intent) => {
@@ -36,6 +39,13 @@ describe("routeShellLink", () => {
     expect(kind("https://example.com/", "plain", "browser")).toBe("default");
     expect(kind("https://example.com/", "plain", null)).toBe("ask-first");
     expect(kind("https://example.com/", "new-tab", "beside")).toBe("new-background");
+  });
+
+  it("opens an Alt/Option-click on a page outside Raft in the system browser, whatever the person chose", () => {
+    for (const preference of ["beside", "browser", null] as const) {
+      expect(routeShellLink("https://example.com/", "browser", preference, raft, true).kind, String(preference)).toBe("system-browser");
+    }
+    expect(routeShellLink("https://app.example.test/s/x/channel/y", "browser", "beside", raft, true).kind).toBe("default");
   });
 
   it("leaves Raft's own pages, other applications' links and a host without the browser as they were", () => {
@@ -156,5 +166,55 @@ describe("a tab's refusal notice", () => {
     expect(shown()).toBe(true);
     store().applyState("c1", state(null));
     expect(shown()).toBe(false);
+  });
+});
+
+describe("onCardOrigin (an App card's link that is the App's own: opened as its tab in Raft Desktop)", () => {
+  it("is the card link's origin only: scheme, host and port", () => {
+    expect(onCardOrigin("https://deck.example/item/7?x=1", "https://deck.example/item/1")).toBe(true);
+    expect(onCardOrigin("https://other.example/", "https://deck.example/item/1")).toBe(false);
+    expect(onCardOrigin("https://sub.deck.example/", "https://deck.example/item/1")).toBe(false);
+    expect(onCardOrigin("http://deck.example/", "https://deck.example/item/1")).toBe(false);
+    expect(onCardOrigin("https://deck.example:8443/", "https://deck.example/item/1")).toBe(false);
+    expect(onCardOrigin("not a url", "https://deck.example/item/1")).toBe(false);
+  });
+});
+
+describe("installedAppFor (a link to an App installed on this Server: opened as its tab in Raft Desktop)", () => {
+  const origins = ["https://deck.example", "https://org.github.io"];
+
+  it("matches the App's exact origin, whatever the path, query or fragment", () => {
+    expect(installedAppFor("https://deck.example/", origins)).toEqual({ origin: "https://deck.example", iconUrl: null });
+    expect(installedAppFor("https://deck.example/item/1?x=1#y", origins)).toEqual({ origin: "https://deck.example", iconUrl: null });
+    expect(installedAppFor("https://DECK.example:443/item", origins)).toEqual({ origin: "https://deck.example", iconUrl: null });
+  });
+
+  it("never a subdomain, a parent domain, another port, plain http, credentials or a host that only shares the App's", () => {
+    for (const href of [
+      "https://www.deck.example/", "https://example/", "https://deck.example:8443/", "http://deck.example/",
+      "https://user:pass@deck.example/", "https://github.io/", "https://other.github.io/org.github.io", "https://deck.example.evil.test/",
+      "not a url", "mailto:a@deck.example",
+    ]) expect(installedAppFor(href, origins), href).toBeNull();
+  });
+
+  it("http on loopback only while Raft itself is served on loopback (a local stack)", () => {
+    const local = ["http://localhost:5173"];
+    // jsdom's page is http://localhost:3000 in DOM runs; a node run has no window: either way no other http.
+    expect(installedAppFor("http://127.0.0.2:5173/", ["http://127.0.0.2:5173"])).toBeNull();
+    const served = typeof window !== "undefined" && window.location.hostname === "localhost";
+    expect(installedAppFor("http://localhost:5173/app", local)).toEqual(served ? { origin: "http://localhost:5173", iconUrl: null } : null);
+  });
+
+  it("nothing while no App origins are known (not read yet, another Server, a browser)", () => {
+    expect(installedAppFor("https://deck.example/", [])).toBeNull();
+    expect(installedAppFor("https://deck.example/")).toBeNull();
+  });
+
+  it("carries the App's registered icon where the server gave its origin one (#proj-workspace:#420)", () => {
+    const icons = { "https://deck.example": "/api/integration-logos/deck/a.webp" };
+    expect(installedAppFor("https://deck.example/item", ["https://deck.example", "https://plain.example"], icons))
+      .toEqual({ origin: "https://deck.example", iconUrl: "/api/integration-logos/deck/a.webp" });
+    expect(installedAppFor("https://plain.example/", ["https://deck.example", "https://plain.example"], icons))
+      .toEqual({ origin: "https://plain.example", iconUrl: null });
   });
 });

@@ -90,6 +90,13 @@ function rowNamed(list: HTMLElement, name: string): HTMLElement {
 test("an agent's row opens its profile panel, as a mention does, and closes the list", async () => {
   mount("/s/acme/channel/c1");
   const list = await openList();
+  // Everyone who read it: the rows scroll in raft-ui's PopoverBody (a ScrollArea inside the available-height cap,
+  // #triage:#644), with no scroller of the app's own inside it.
+  const scroller = within(list).getByTestId("artifact-presence-scroll");
+  assert.equal(scroller.dataset.slot, "popover-body", "the DS body is the scroller");
+  assert.ok(scroller.querySelector("[data-slot=scroll-area]") === null, "no second scroller inside it");
+  assert.equal(scroller.getAttribute("role"), "region");
+  assert.equal(scroller.getAttribute("aria-label"), list.getAttribute("aria-label"), "a tab stop once it overflows, so it is named");
   const button = within(rowNamed(list, "Kirby")).getByRole("button");
   await act(async () => { fireEvent.click(button); });
   const profile = useProfileStore.getState();

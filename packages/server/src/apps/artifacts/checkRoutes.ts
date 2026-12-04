@@ -44,13 +44,6 @@ const CALLER = "artifactsCheckCaller";
 const isCaller = (res: Response): boolean => res.locals[CALLER] === true;
 
 /**
- * An internal route asked for with no Worker configured, or one that isn't
- * there: one 404, so nothing tells a caller which routes exist. The content
- * Worker's routes answer it too (mount.ts).
- */
-export const INTERNAL_ROUTE_NOT_FOUND: RefusalInput = { code: "not_found", error: "Nothing is served at this address: check the address and send the request again." };
-
-/**
  * A Worker route asked without the Worker's token (or with a wrong one): one
  * answer for every route and reason, so nothing tells a caller which token
  * would do. The content Worker's routes answer it too (mount.ts).
@@ -221,9 +214,9 @@ export function mountArtifactCheck(mount: InternalMount): void {
     }
   });
 
-  router.use((_req: Request, res: Response) => {
-    refuse(res, 404, INTERNAL_ROUTE_NOT_FOUND);
-  });
+  // A path that isn't one of these falls out of the router to core's
+  // `/internal` (machine auth, then the catch-all), as for any path no route
+  // takes, so nothing tells a caller which routes exist.
 
   mount.use("artifacts-check", router);
 }

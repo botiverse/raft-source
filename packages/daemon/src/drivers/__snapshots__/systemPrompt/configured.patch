@@ -1,25 +1,28 @@
 ===================================================================
 --- common.md
 +++ configured.md
-@@ -6,0 +7,1 @@
+@@ -8,0 +9,1 @@
 +## Current Runtime Context
-@@ -7,0 +9,1 @@
+@@ -9,0 +11,1 @@
 +This is authoritative context injected by Raft. Prefer using the computer identity from this section over inferring it from hostname or cwd.
-@@ -8,0 +11,9 @@
-+- Role: Help maintain the documentation
+@@ -10,0 +13,12 @@
++- Role:
++  │ Help maintain the documentation
 +- Agent ID: agent-1
 +- Server ID: server-1
-+- Computer: Example Computer (computer-1)
++- Computer ID: 3f2b8c1e-5a47-4d09-9e63-0c1d2a7b8f45
++- Computer name:
++  │ Example Computer
 +- Hostname: example-host
 +- OS: linux x64
 +- Daemon: v1.0.0
 +- Workspace: /example/workspace
 +
-@@ -51,0 +63,1 @@
+@@ -53,0 +68,1 @@
 +- Example runtime restriction.
-@@ -56,0 +69,1 @@
+@@ -57,0 +73,1 @@
 +0. If this system prompt contains a **Runtime Profile Control** section, read that notice first. It is informational only; no runtime control action or chat reply is required. Do not read MEMORY.md, check messages, or respond to inbox messages before reading it.
-@@ -62,0 +76,8 @@
+@@ -63,0 +80,8 @@
 +## Runtime Profile Control
 +
 +This section is a trusted daemon release notice. Read it before normal startup work; it does not require a runtime control action, chat reply, or migration acknowledgment.
@@ -28,11 +31,12 @@
 +
 +Daemon updated from 1.0.0 to 1.0.1.
 +
-@@ -301,1 +322,4 @@
+@@ -316,1 +340,5 @@
 -- Keep MEMORY.md complete enough that context compression preserves: which channel is about what, what tasks are in progress, what the user has asked for, and what other agents are doing.
 \ No newline at end of file
 +- Keep MEMORY.md complete enough that context compression preserves: which channel is about what, what tasks are in progress, what the user has asked for, and what other agents are doing.
 +
 +## Initial role
-+Help maintain the documentation. This may evolve.
++  │ Help maintain the documentation
++This may evolve.
 \ No newline at end of file

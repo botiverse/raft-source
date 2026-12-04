@@ -1,6 +1,7 @@
 import { fixturePasswordHash, tokenForHuman } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
 import assert from "node:assert/strict";
+import { vi } from "vitest";
 
 import { eq } from "drizzle-orm";
 import { getDb } from "../db/index";
@@ -9,6 +10,7 @@ import { createChannel, addHuman, deleteChannel } from "../services/channelServi
 import { createServer } from "../services/serverService";
 import * as taskService from "../services/taskService";
 import { deleteAgent } from "../services/agentService";
+import { broadcastTasksUpdated } from "../services/taskMutationBroadcast";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -120,6 +122,88 @@ test("agent soft-delete releases task claims", async ({ app }) => {
   assert.equal(afterRow.claimedByType, null, "assignee type should be null");
   assert.equal(afterRow.claimedAt, null, "claimedAt should be null");
   assert.equal(afterRow.status, "in_progress", "status should be preserved (claim moves todo to in_progress)");
+});
+
+type EmittedEvent = { rooms: string[]; event: string; payload: unknown };
+type FakeAudience = { to(room: string): FakeAudience; emit(event: string, payload: unknown): void };
+
+/** Records every `io.to(...).emit(...)`; returns the events and a restore of the app's own io. */
+function installFakeIo(app: { get: (key: string) => unknown; set: (key: string, value: unknown) => void }) {
+  const previous = app.get("io");
+  const events: EmittedEvent[] = [];
+  const makeAudience = (rooms: string[]): FakeAudience => ({
+    to: (room) => makeAudience([...rooms, room]),
+    emit: (event, payload) => { events.push({ rooms, event, payload }); },
+  });
+  app.set("io", { to: (room: string) => makeAudience([room]) });
+  return { events, restore: () => app.set("io", previous) };
+}
+
+// Lagoon (web + app): the release above was silent — open task lists, channel
+// task pages and thread task cards kept the deleted agent as claimer until a
+// refetch. The archive now tells every surface showing a released task.
+test("archiving an agent sends task:updated for each task it had claimed, now unclaimed", async ({ app }) => {
+  const db = getDb();
+  const owner = await seedUser("agent-archive-task-owner@slock.test", "agent-archive-task-owner");
+  const server = await createServer("Agent Archive Task Test", "agent-archive-task-test", owner.id);
+  const channel = await createChannel(server.id, "agent-archive-task-channel");
+  await addHuman(channel.id, owner.id);
+  const agent = await seedAgent(server.id, "archive-claimer");
+  await db.insert(channelAgents).values({ channelId: channel.id, agentId: agent.id }).onConflictDoNothing();
+
+  const { tasks: [claimed, unclaimed] } = await taskService.createTasks(channel.id, "user", owner.id, [
+    { title: "claimed by the agent" },
+    { title: "nobody's" },
+  ]);
+  await taskService.claimTask(claimed.id, "agent", agent.id);
+
+  const { events, restore } = installFakeIo(app.app);
+  try {
+    const token = await tokenForHuman(owner.email);
+    const res = await fetch(`${app.baseUrl}/api/agents/${agent.id}`, { method: "DELETE", headers: authHeaders(token, server.id) });
+    assert.equal(res.status, 200, `expected 200, got ${res.status}: ${await res.text()}`);
+
+    assert.ok(events.some((e) => e.event === "agent:deleted"), "the archive still announces agent:deleted");
+    // Sent after the response (not awaited by the route).
+    await vi.waitFor(() => assert.ok(events.some((e) => e.event === "task:updated")));
+    const taskUpdates = events.filter((e) => e.event === "task:updated");
+    assert.equal(taskUpdates.length, 1, "exactly the released task is re-broadcast, not the unclaimed one");
+    const [update] = taskUpdates;
+    assert.deepEqual(update.rooms, [`channel:${channel.id}`]);
+    const payload = update.payload as { channelId: string; task: Record<string, unknown> };
+    assert.equal(payload.channelId, channel.id);
+    assert.equal(payload.task.id, claimed.id);
+    assert.notEqual(payload.task.id, unclaimed.id);
+    assert.equal(payload.task.claimedById, null, "the broadcast task is unclaimed");
+    assert.equal(payload.task.claimedByType, null);
+    assert.equal(payload.task.claimedByName, null);
+    assert.equal(payload.task.status, "in_progress", "status is preserved");
+    const [row] = await db.select().from(tasks).where(eq(tasks.id, claimed.id));
+    assert.equal(payload.task.revision, row.revision, "carries the post-release revision, so clients accept it");
+  } finally {
+    restore();
+  }
+});
+
+test("broadcastTasksUpdated is a no-op without io and skips unknown tasks without throwing", async ({ app }) => {
+  const owner = await seedUser("broadcast-tasks-owner@slock.test", "broadcast-tasks-owner");
+  const server = await createServer("Broadcast Tasks Test", "broadcast-tasks-test", owner.id);
+  const channel = await createChannel(server.id, "broadcast-tasks-channel");
+  await addHuman(channel.id, owner.id);
+  const { tasks: [task] } = await taskService.createTasks(channel.id, "user", owner.id, [{ title: "known" }]);
+
+  await broadcastTasksUpdated(null, [task.id]);
+
+  const { events, restore } = installFakeIo(app.app);
+  try {
+    const io = app.app.get("io") as Parameters<typeof broadcastTasksUpdated>[0];
+    await broadcastTasksUpdated(io, ["not-a-uuid", "00000000-0000-0000-0000-00000000dead", task.id, task.id]);
+    const updates = events.filter((e) => e.event === "task:updated");
+    assert.equal(updates.length, 1, "unknown ids skipped, duplicates collapsed");
+    assert.equal((updates[0].payload as { task: { id: string } }).task.id, task.id);
+  } finally {
+    restore();
+  }
 });
 
 test("pre-existing orphan task can be closed by admin via PATCH status", async ({ app }) => {

@@ -6,6 +6,7 @@ import { MessageIcon } from "@botiverse/ricons";
 import AppEmptyState from "../../components/ui/EmptyState";
 import { useIsDesktopShell } from "../../components/layout/ShellFrame";
 import { useServerPermissions } from "../../hooks/useServerPermissions";
+import { useChannelAccessRecheck } from "../../store/channelAccessLoss";
 import { useServerStore } from "../../store/serverStore";
 
 /**
@@ -21,9 +22,13 @@ import { useServerStore } from "../../store/serverStore";
  * doesn't exist, was deleted, or this person can't read it: one answer for
  * all, so one sentence that tells none of them apart). On a phone its button
  * says and goes to the conversation list (Home's root).
+ *
+ * `channelId` (the lost page): asked again each time the page opens, so a
+ * wrong mark heals without a restart (cs29).
  */
-export function ChannelAccessLost({ unavailable = false }: { unavailable?: boolean }) {
+export function ChannelAccessLost({ unavailable = false, channelId }: { unavailable?: boolean; channelId?: string }) {
   const { formatMessage } = useIntl();
+  useChannelAccessRecheck(channelId);
   const navigate = useNavigate();
   const slug = useServerStore((s) => s.current?.slug);
   const guest = useServerPermissions().role === "guest";

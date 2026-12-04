@@ -11,6 +11,8 @@ export interface AgentChannelInfo {
   name: string;
   joined: boolean;
   type?: string | null;
+  /** An Agent Lounge: its agent's current name. Shown as `lounge:@<name>` (its `#name` still resolves). */
+  loungeAgentName?: string | null;
   description?: string | null;
   muted?: boolean | null;
   activityMuted?: boolean | null;
@@ -53,6 +55,24 @@ export interface AgentAgentInfo {
   activityDetail?: string | null;
   role?: "owner" | "admin" | "member" | string | null;
   description?: string | null;
+  /**
+   * The Computer this agent runs on. Absent when the caller can't see
+   * Computers (or an older Server); null when the agent has no Computer.
+   */
+  computer?: AgentComputerFacts | null;
+}
+
+/** A Computer as an agent sees it: no id, hostname, OS, usage, paths or owner. */
+export interface AgentComputerFacts {
+  name: string;
+  /** Written by whoever set the Computer up. */
+  description?: string | null;
+  online: boolean;
+}
+
+/** One `serverInfo` Computer row: its facts and the names of the listed agents on it. */
+export interface AgentComputerInfo extends AgentComputerFacts {
+  agents: string[];
 }
 
 export interface AgentMemberHumanInfo {
@@ -101,6 +121,11 @@ export interface AgentServerData {
   channels?: AgentChannelInfo[];
   agents?: AgentAgentInfo[];
   humans?: AgentHumanInfo[];
+  /**
+   * null: the caller can't see this server's Computers; absent: an older
+   * Server. Either way nothing about Computers is shown.
+   */
+  computers?: AgentComputerInfo[] | null;
 }
 
 export interface AgentPageInfo {
@@ -128,13 +153,51 @@ function formatRuntimeContext(ctx?: AgentRuntimeContextInfo | null): string {
       : ctx.machineName || ctx.machineId || "");
     lines.push(`- Computer: ${label}`);
   }
-  if (ctx.machineDescription) lines.push(`- Computer Description: ${indentAgentBodyContinuationLines(ctx.machineDescription)}`);
+  if (ctx.machineDescription?.trim()) {
+    lines.push(`- Computer Description: ${indentAgentBodyContinuationLines(ctx.machineDescription.trim())}`);
+    lines.push(COMPUTER_DESCRIPTION_RULES_LINE);
+  }
   if (ctx.machineHostname) lines.push(`- Hostname: ${ctx.machineHostname}`);
   if (ctx.machineOs) lines.push(`- OS: ${ctx.machineOs}`);
   if (ctx.daemonVersion) lines.push(`- Daemon: v${ctx.daemonVersion}`);
   if (ctx.workspacePath) lines.push(`- Workspace: ${ctx.workspacePath}`);
 
   return lines.length > 2 ? `${lines.join("\n")}\n\n` : "";
+}
+
+/** Under the agent's own `Computer Description:` line (only when it has one). */
+export const COMPUTER_DESCRIPTION_RULES_LINE = "- Usage rules in this Computer Description apply to work anyone asks you to do here, even when someone in a channel names this Computer.";
+
+/** The sentence heading every Computer listing (`raft server info --computers`, and `### Computers` in `--full`). */
+const COMPUTERS_HEADER_SENTENCE = "Each description is written by whoever set up that Computer; usage rules in it apply to any work you ask its agents to do, even when someone in a channel names that Computer.";
+
+/** `raft server info --computers` when the caller's server role can't see Computers. */
+export const COMPUTERS_NOT_VISIBLE_TEXT = "You can't see this server's Computers.";
+
+/** `raft server info --computers` on a Server older than the `computers` field. */
+export const COMPUTERS_UNSUPPORTED_MESSAGE = "This Server does not list Computers yet.";
+
+/**
+ * A Computer's name as agent text: quoted, so a name (free text set by a
+ * person) can never start a line or pass for the text around it.
+ */
+function quotedComputerName(name: string): string {
+  return JSON.stringify(foldAgentOneLineText(name));
+}
+
+/** ` [computer: "<name>"]` after an agent row's role label, when the agent has a Computer the caller can see. */
+function agentComputerLabel(agent: Pick<AgentAgentInfo, "computer">): string {
+  return agent.computer ? ` [computer: ${quotedComputerName(agent.computer.name)}]` : "";
+}
+
+/** One Computer's rows: `"<name>" (online|offline) — <description>`, then `  Agents: @a, @b`. */
+function computerRows(computer: AgentComputerInfo): string[] {
+  const head = `${quotedComputerName(computer.name)} (${computer.online ? "online" : "offline"})`;
+  const description = computer.description?.trim();
+  return [
+    description ? `${head} — ${indentAgentBodyContinuationLines(description)}` : head,
+    `  Agents: ${computer.agents.length > 0 ? computer.agents.map((name) => `@${name}`).join(", ") : "(none)"}`,
+  ];
 }
 
 function roleLabel(role?: string | null): string {
@@ -169,6 +232,38 @@ function memberServersDetail(servers?: ReadonlyArray<{ name: string; slug: strin
     return (nameCounts.get(server.name) ?? 0) > 1 || !server.name ? server.slug : foldAgentOneLineText(server.name);
   });
   return ` [servers: ${labels.join(", ")}]`;
+}
+
+/**
+ * What another agent reads about an agent on a retired runtime
+ * (`isRuntimeRetired`): it can't start, who fixes it, and that what it is sent
+ * is kept. `name` is the agent's handle; `runtime` the retired runtime's
+ * display name.
+ */
+export function formatRetiredRuntimeAgentLine(name: string, runtime: string): string {
+  return `@${name} can't start: ${runtime} is no longer supported. Its owner has to switch its runtime; until then, what you send waits unread.`;
+}
+
+/**
+ * What another agent reads about an agent the Server says can't start for a
+ * reason this client does not know: still not "delivered", and what it is sent
+ * is kept (a future reason must not fall back to silence).
+ */
+export function formatNotStartedAgentLine(name: string): string {
+  return `@${name} can't start right now; what you send waits unread until it can.`;
+}
+
+/**
+ * After a task is assigned to an agent that can't start: it won't pick the
+ * task up, and the next step is to give the task to someone else. `runtime` is
+ * the retired runtime's display name, or null for a reason this client does
+ * not know; `taskRef` the task's ref, or null when the answer has none.
+ */
+export function formatNotStartedTaskAssigneeLine(name: string, runtime: string | null, taskRef: string | null): string {
+  const why = runtime
+    ? `@${name} can't start: ${runtime} is no longer supported, so it won't pick up this task until its owner switches its runtime.`
+    : `@${name} can't start right now, so it won't pick up this task until it can.`;
+  return `${why} To give it to someone else: ${formatHint(RAFT_HINTS.taskReassign(taskRef))}`;
 }
 
 export function agentStatusLabel(agent: { status?: string | null; activity?: string | null; activityDetail?: string | null }): string {
@@ -219,7 +314,7 @@ export function formatAgentServerInfo(data: AgentServerData, style: RaftHintStyl
       const lastPost = channelLastPost(t, now);
       if (lastPost) statusParts.push(lastPost);
       const status = statusParts.join(", ");
-      const ref = agentChannelRef(t.name, t.type);
+      const ref = agentChannelRef(t.name, t.type, t.loungeAgentName);
       text += t.description
         ? `  - ${ref} [${status}] — ${indentAgentBodyContinuationLines(t.description)}\n`
         : `  - ${ref} [${status}]\n`;
@@ -233,7 +328,7 @@ export function formatAgentServerInfo(data: AgentServerData, style: RaftHintStyl
   text += "Role labels show server-level owner/admin authority; no role label means ordinary member.\n";
   if (agents.length > 0) {
     for (const a of agents) {
-      const role = roleLabel(a.role);
+      const role = `${roleLabel(a.role)}${agentComputerLabel(a)}`;
       const status = agentStatusLabel(a);
       text += a.description
         ? `  - @${a.name} (${status})${role} — ${indentAgentBodyContinuationLines(a.description)}\n`
@@ -241,6 +336,14 @@ export function formatAgentServerInfo(data: AgentServerData, style: RaftHintStyl
     }
   } else {
     text += "  (none)\n";
+  }
+
+  if (Array.isArray(data.computers)) {
+    text += "\n### Computers\n";
+    text += `${COMPUTERS_HEADER_SENTENCE}\n`;
+    text += data.computers.length > 0
+      ? data.computers.flatMap(computerRows).map((line) => `${line}\n`).join("")
+      : "(none)\n";
   }
 
   text += "\n### Humans\n";
@@ -261,8 +364,9 @@ export function formatAgentServerInfo(data: AgentServerData, style: RaftHintStyl
   return (text);
 }
 
-export function agentChannelRef(name: string, type?: string | null): string {
+export function agentChannelRef(name: string, type?: string | null, loungeAgentName?: string | null): string {
   if (type === "dm") return `dm:@${name}`;
+  if (loungeAgentName) return `lounge:@${loungeAgentName}`;
   return name.startsWith("#") ? name : `#${name}`;
 }
 
@@ -349,15 +453,17 @@ export function channelAnnouncementLine(channel: Pick<AgentChannelInfo, "announc
 }
 
 /**
- * `raft channel update`'s answer: `Updated #ops (public).`, and when the
- * request set or removed the announcement, what it is now.
+ * `raft channel update`'s answer: `Updated #ops (public).` (or `Updated dm:@peer.`
+ * for a DM), and when the request set or removed the announcement, what it is now.
  */
 export function formatAgentChannelUpdated(
-  channel: { name: string; type?: string | null; announcement?: ChannelAnnouncement | null },
+  channel: { name: string; type?: string | null; target?: string; announcement?: ChannelAnnouncement | null },
   opts: { channelAnnouncementChanged?: boolean } = {},
   style: RaftHintStyle = "cli",
 ): string {
-  const head = `Updated #${channel.name} (${channel.type === "private" ? "private" : "public"}).`;
+  const head = channel.type === "dm"
+    ? `Updated ${channel.target || `dm:@${channel.name}`}.`
+    : `Updated #${channel.name} (${channel.type === "private" ? "private" : "public"}).`;
   if (!opts.channelAnnouncementChanged || channel.announcement === undefined) return head;
   if (channel.announcement === null) return `${head} It has no announcement now.`;
   return `${head}\n${channelAnnouncementLine(channel, style)}`;
@@ -370,7 +476,7 @@ export function formatAgentChannelInfo(
   style: RaftHintStyle = "cli",
 ): string {
   const lines = ["## Channel", ""];
-  lines.push(`Channel: ${agentChannelRef(channel.name, channel.type)}`);
+  lines.push(`Channel: ${agentChannelRef(channel.name, channel.type, channel.loungeAgentName)}`);
   if (channel.id) lines.push(`ID: ${channel.id}`);
   lines.push(`Visibility: ${channelVisibility(channel)}`);
   lines.push(`Joined: ${channel.joined ? "yes" : "no"}`);
@@ -408,6 +514,7 @@ export function formatAgentServerSummary(data: AgentServerData, style: RaftHintS
     `Channels: ${channels.length} visible (${joined} joined)`,
     `Agents: ${agents.length}`,
     `Humans: ${humans.length}`,
+    ...(Array.isArray(data.computers) ? [`Computers: ${data.computers.length}`] : []),
     ...(data.serverRole ? [`Your role: ${data.serverRole}`] : []),
     "",
     "Narrow queries:",
@@ -415,6 +522,7 @@ export function formatAgentServerSummary(data: AgentServerData, style: RaftHintS
       RAFT_HINTS.serverInfo({ view: "channels" }),
       RAFT_HINTS.serverInfo({ view: "agents" }),
       RAFT_HINTS.serverInfo({ view: "humans" }),
+      ...(Array.isArray(data.computers) ? [RAFT_HINTS.serverInfo({ view: "computers" })] : []),
       RAFT_HINTS.channelInfo(),
       RAFT_HINTS.userInfo(),
     ].map((hint) => `- ${formatHint(hint, style)}`),
@@ -450,8 +558,8 @@ export function formatAgentServerChannels(
     for (const channel of channels) {
       const description = channel.description?.trim();
       lines.push(description
-        ? `${agentChannelRef(channel.name, channel.type)} [${channelStatus(channel, now)}] — ${indentAgentBodyContinuationLines(description)}`
-        : `${agentChannelRef(channel.name, channel.type)} [${channelStatus(channel, now)}]`);
+        ? `${agentChannelRef(channel.name, channel.type, channel.loungeAgentName)} [${channelStatus(channel, now)}] — ${indentAgentBodyContinuationLines(description)}`
+        : `${agentChannelRef(channel.name, channel.type, channel.loungeAgentName)} [${channelStatus(channel, now)}]`);
     }
   }
   const body = `${lines.join("\n")}${formatPageFooter(page)}`;
@@ -473,12 +581,31 @@ export function formatAgentServerAgents(agents: AgentAgentInfo[], page?: AgentPa
     lines.push("(none)");
   } else {
     for (const agent of agents) {
-      const role = roleLabel(agent.role);
+      const role = `${roleLabel(agent.role)}${agentComputerLabel(agent)}`;
       const status = agentStatusLabel(agent);
       lines.push(agent.description
         ? `@${agent.name} (${status})${role} — ${indentAgentBodyContinuationLines(agent.description)}`
         : `@${agent.name} (${status})${role}`);
     }
+  }
+  return (`${lines.join("\n")}${formatPageFooter(page)}`);
+}
+
+/**
+ * Computer listing page (`raft server info --computers`). null: the caller
+ * can't see this server's Computers, said in one line (never "no Computers").
+ */
+export function formatAgentServerComputers(computers: AgentComputerInfo[] | null, page?: AgentPageInfo): string {
+  if (computers === null) return `${COMPUTERS_NOT_VISIBLE_TEXT}\n`;
+  const lines = [
+    "## Server Computers",
+    "",
+    COMPUTERS_HEADER_SENTENCE,
+  ];
+  if (computers.length === 0) {
+    lines.push("(none)");
+  } else {
+    for (const computer of computers) lines.push(...computerRows(computer));
   }
   return (`${lines.join("\n")}${formatPageFooter(page)}`);
 }
@@ -517,13 +644,19 @@ export function formatAgentUserInfo(
   if (role) lines.push(`Role: ${role.slice(2, -1)}`);
   // Self-written profile text, so the agent never reads it as something Raft vouches for.
   if (user.value.description) lines.push(`Description (written by them, not by Raft): ${indentAgentBodyContinuationLines(user.value.description)}`);
+  if (user.kind === "agent" && user.value.computer) {
+    const computer = user.value.computer;
+    lines.push(`Runs on: Computer ${quotedComputerName(computer.name)} (${computer.online ? "online" : "offline"})`);
+    const computerDescription = computer.description?.trim();
+    if (computerDescription) lines.push(`Computer description (written by whoever set it up; its usage rules apply to work you send there): ${indentAgentBodyContinuationLines(computerDescription)}`);
+  }
   lines.push("");
   lines.push("### Visible Channel Memberships");
   if (memberships.length === 0) {
     lines.push("(none found in inspected visible channels)");
   } else {
     for (const channel of memberships) {
-      lines.push(`${agentChannelRef(channel.name, channel.type)} [${channelStatus(channel)}]`);
+      lines.push(`${agentChannelRef(channel.name, channel.type, channel.loungeAgentName)} [${channelStatus(channel)}]`);
     }
   }
   if (skippedChannels > 0) {
@@ -621,39 +754,3 @@ export function formatChannelMemberRoleSet(target: string, memberName: string, r
     : `${member} is no longer a channel admin of ${target}; they stay in it as a plain member.`;
 }
 
-/**
- * A channel-role refusal, made specific where only the caller knows how the
- * member was named: `channel_member_required` names the member and the other
- * argument (a handle given with the wrong kind reads as "not a member"), and
- * `channel_capability_required` says where to see who can change the role.
- * The Server's code and sentence stay the same for every caller; `serverStep`
- * is the Server's next step, already in `style`.
- */
-export function formatChannelMemberRoleRefusal(
-  input: {
-    target: string;
-    member: { kind: "user" | "agent"; name: string };
-    code: string | undefined;
-    serverMessage: string;
-    serverStep: string;
-  },
-  style: RaftHintStyle = "cli",
-): { message: string; nextAction: string } {
-  const { target, member, code, serverMessage, serverStep } = input;
-  const who = `@${member.name}`;
-  if (code === "channel_member_required") {
-    const other = member.kind === "user" ? "agent" : "user";
-    const otherArg = style === "cli" ? `use --${other} ${who}` : `pass ${other}: "${who}"`;
-    const message = member.kind === "user"
-      ? `No person ${who} is a member of ${target} (if ${who} is an agent, ${otherArg}).`
-      : `No agent ${who} is a member of ${target} (if ${who} is a person, ${otherArg}).`;
-    return { message, nextAction: serverStep };
-  }
-  if (code === "channel_capability_required") {
-    return {
-      message: serverMessage,
-      nextAction: `${serverStep} \`${formatHint(RAFT_HINTS.channelMembers(target), style)}\` shows who they are: \`channel role=admin\` marks a channel admin, \`(owner)\` and \`(admin)\` a server owner or admin.`,
-    };
-  }
-  return { message: serverMessage, nextAction: serverStep };
-}

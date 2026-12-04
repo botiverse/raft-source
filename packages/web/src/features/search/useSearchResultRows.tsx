@@ -2,7 +2,7 @@ import { useCallback } from "react";
 import { useIntl } from "react-intl";
 import { useChannelStore } from "../../store/channelStore";
 import { findLoungeAgentId } from "../../store/storedChannel";
-import { loungeAgentDisplayName } from "../../components/agent/agentLounge";
+import { loungeTitleFromAgents } from "../../components/agent/agentLounge";
 import type { MouseEvent as ReactMouseEvent } from "react";
 import { resolveMessageSenderMemberFromList } from "../../utils/messageSenderMember";
 import { EntityResultRow } from "./EntityResultRow";
@@ -52,6 +52,7 @@ export function useSearchResultRows({
 
   const { formatMessage } = useIntl();
   const loungeChannels = useChannelStore((s) => s.loungeChannels);
+  const dmlessLounges = useChannelStore((s) => s.dmlessLounges);
   const getSourceLabel = useCallback((result: MessageSearchResult) => {
     // A thread or task conversation hit names the channel it belongs to.
     const subConversation = result.channelType === "thread" || result.channelType === "task";
@@ -72,13 +73,12 @@ export function useSearchResultRows({
       : rawName;
     if (isDm) return `@${displayName}`;
     // A hit in an agent's Lounge names the Lounge, as its header does.
-    const loungeAgentId = findLoungeAgentId({ channels: [], dmChannels, loungeChannels }, sourceChannelId);
+    const loungeAgentId = findLoungeAgentId({ channels: [], dmChannels, loungeChannels, dmlessLounges }, sourceChannelId);
     if (loungeAgentId) {
-      const name = loungeAgentDisplayName(agents.find((entry) => entry.id === loungeAgentId), rawName);
-      return formatMessage({ id: "agent.lounge.title" }, { name });
+      return loungeTitleFromAgents(formatMessage, loungeAgentId, agents);
     }
     return `#${displayName}`;
-  }, [agents, dmChannels, formatMessage, loungeChannels]);
+  }, [agents, dmChannels, dmlessLounges, formatMessage, loungeChannels]);
 
   const renderMessageHit = useCallback((result: MessageSearchResult, nested = false) => {
     const agent = result.senderType === "agent"

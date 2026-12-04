@@ -77,9 +77,7 @@ function card(upgrade: SurfaceAuth["upgrade"], options: { update?: RuntimeUpdate
         result={null}
         loading={false}
         loadError={false}
-        refreshState="idle"
-        cooldownLeftMs={0}
-        onRefresh={() => {}}
+        check={{ state: "idle", due: true, answerFlash: 0, onCheck: () => {}, onRetryRead: () => {} }}
         auth={auth}
         runtimeName="Claude Code"
         limitReset={null}
@@ -183,43 +181,46 @@ test("the agent form's runtime_outdated line keeps \"Update it there.\" where Up
   assert.deepEqual(posts, []);
 });
 
-test("the agent form's runtime_outdated line offers Upgrade instead, keeps its Retry, runs it once while busy, then says what happened", async () => {
+test("the agent form's runtime_outdated line offers inline Upgrade, runs it once while busy, and refreshes the model list on success", async () => {
   let finish!: (answer: { result: RuntimeUpgradeResult }) => void;
   const { client, posts } = fakeClient(OFFERED, () => new Promise((resolve) => { finish = resolve; }));
   const retried: string[] = [];
   sourceLine(client, (sourceId) => retried.push(sourceId));
   const button = await screen.findByTestId("runtime-upgrade-action");
   const line = screen.getByTestId("model-status").textContent ?? "";
-  assert.match(line, /too old to list the options\./);
-  assert.doesNotMatch(line, /Update it there/, "the button replaces the guidance");
-  fireEvent.click(screen.getByTestId("model-retry"));
-  assert.deepEqual(retried, ["models"], "Retry stays beside Upgrade");
+  assert.match(line, /Claude Code on this Computer is too old to list models\./);
+  assert.doesNotMatch(line, /Update it there/, "the inline Upgrade replaces the guidance");
+  assert.ok(screen.queryByTestId("model-retry") === null, "single inline action in v5 unified message line");
 
   fireEvent.click(button);
-  assert.ok((await screen.findAllByText("Upgrading…")).length > 0);
-  fireEvent.click(screen.getByTestId("runtime-upgrade-action"));
-  assert.deepEqual(posts, ["/servers/s1/machines/m1/runtimes/claude/upgrade"], "a busy button does not run it twice");
+  assert.equal((await screen.findByTestId("runtime-upgrade-running")).textContent, "Upgrading…");
+  assert.ok(screen.queryByTestId("runtime-upgrade-action") === null, "running spinner replaces the action so it cannot be clicked twice");
+  assert.deepEqual(posts, ["/servers/s1/machines/m1/runtimes/claude/upgrade"]);
 
   await act(async () => finish({ result: { kind: "upgraded", from: "2.0.1", to: "2.0.5" } }));
+  assert.deepEqual(retried, ["models"], "succeeding triggers one automatic list refresh");
   assert.equal((await screen.findByTestId("runtime-upgrade-outcome")).textContent, "Upgraded Claude Code from 2.0.1 to 2.0.5.");
 });
 
-test("a request that fails without the server's answer says to try again, never that it may still finish", async () => {
+test("a request that fails without the server's answer says upgrade didn't finish with Retry, never that it may still finish", async () => {
   const { client } = fakeClient(OFFERED, async () => { throw new Error("Network Error"); });
   sourceLine(client);
   fireEvent.click(await screen.findByTestId("runtime-upgrade-action"));
-  assert.equal((await screen.findByTestId("runtime-upgrade-outcome")).textContent, "Couldn't upgrade Claude Code. Try again.");
+  const outcome = await screen.findByTestId("runtime-upgrade-outcome");
+  assert.match(outcome.textContent ?? "", /Upgrade didn't finish\.\s*Retry/);
+  assert.doesNotMatch(outcome.textContent ?? "", /may still finish/);
 });
 
-test("a Computer too old for Upgrade is told to update the Computer first", async () => {
+test("a Computer too old for Upgrade appends the specific reason and omits Retry", async () => {
   const refused = Object.assign(new Error("409"), { response: { status: 409, data: { code: "computer_upgrade_required" } } });
   const { client } = fakeClient(OFFERED, async () => { throw refused; });
   sourceLine(client);
   fireEvent.click(await screen.findByTestId("runtime-upgrade-action"));
   assert.equal(
     (await screen.findByTestId("runtime-upgrade-outcome")).textContent,
-    "This Computer is too old to upgrade runtimes from here. Update the Computer first.",
+    "Upgrade didn't finish: this Computer is too old; update the Computer first.",
   );
+  assert.ok(screen.queryByTestId("runtime-upgrade-action") === null, "updating the Computer cannot be fixed by retrying inline");
 });
 
 test("the picker's too-old notice offers Upgrade for an upgradable runtime in place of its guidance", async () => {

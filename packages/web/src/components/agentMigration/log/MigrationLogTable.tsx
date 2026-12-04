@@ -114,7 +114,8 @@ export function MigrationLogTable({ entries, query, onClearSearch, nodeById, nod
             {rows.map((e, i) => (
               <TableRow key={e.migrationRef} tabIndex={i === focusAt?.index ? -1 : undefined} data-testid="migration-log-table-row">
                 <TableCell className="whitespace-nowrap text-foreground-muted">{formatTime(e.startedAt)}</TableCell>
-                <TableCell>
+                {/* The name stays whole: the table scrolls sideways where it doesn't fit. */}
+                <TableCell className="whitespace-nowrap">
                   <span className="flex items-center gap-1.5"><AvatarSlot context="compact-row" type="agent" agentAvatarUrl={avatarOf(e.agentId)} />{agentLink(e.agentId)}</span>
                 </TableCell>
                 <TableCell data-testid="migration-log-table-route">
@@ -123,7 +124,7 @@ export function MigrationLogTable({ entries, query, onClearSearch, nodeById, nod
                     to: <Place key="to" node={nodeById.get(targetNode(e))} nodeName={nodeName} recorded={e.targetKind === "hosted" ? null : e.targetMachineName} />,
                   })}
                 </TableCell>
-                <TableCell data-testid="migration-log-table-outcome"><OutcomeBadge outcome={e.outcome} all /></TableCell>
+                <TableCell data-testid="migration-log-table-outcome"><OutcomeBadge outcome={e.outcome} cannotRespond={e.cannotRespond} all /></TableCell>
                 <TableCell align="right" className="font-mono">{formatDuration(durationSec(e))}</TableCell>
               </TableRow>
             ))}

@@ -29,9 +29,11 @@ import { openTestApp } from "../test/integration/app";
 import { createSocialAuthCompletion, signSocialAuthState, verifySocialAuthState } from "../services/socialAuthService";
 import { oauthTransactions, passwordResets, userAuthIdentities } from "../db/schema";
 import { findExistingSocialLoginUser, resetPassword } from "../services/userService";
-import { accessTokenForTest } from "../test/integration/credentials";
+import { accessTokenForTest, signInForTest } from "../test/integration/credentials";
+import { signAccessToken } from "../middleware/auth";
 import { MAX_PROFILE_AVATAR_BYTES, PROFILE_AVATAR_TOO_LARGE_MESSAGE } from "../services/avatarService";
 import { PREVIOUS_PRIVACY_VERSION, setPreviousPrivacyVersionAcceptedUntilForTest } from "../services/legalAcceptanceService";
+import { waitForRequestSpans } from "../test/handlerTraceEvents";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -1872,10 +1874,10 @@ for (const scenario of [
         errorCode: "AUTH_INVALID_CREDENTIALS",
       });
 
-      const requestSpan = sink.getAllSpans().find((span) =>
+      const [requestSpan] = await waitForRequestSpans(() => sink.getAllSpans().filter((span) =>
         span.name === "server.http.request"
         && span.attrs?.route_pattern === "/api/auth/login"
-      );
+      ));
       assert.ok(requestSpan);
       assert.equal(requestSpan.context.traceId, res.headers.get("x-slock-trace-id"));
       assert.equal(requestSpan.attrs?.auth_trace_source, "email_login");
@@ -1919,6 +1921,7 @@ test("PATCH /api/auth/me returns a stable code for incorrect current password", 
   assert.equal(res.status, 401);
   assert.deepEqual(await res.json(), {
     code: "AUTH_CURRENT_PASSWORD_INCORRECT",
+    errorCode: "AUTH_CURRENT_PASSWORD_INCORRECT",
     error: "Current password is incorrect",
   });
 });
@@ -2430,7 +2433,7 @@ test("accepting an invite needs a verified email", async ({ app }) => {
   };
   const unverified = await accept(false);
   assert.equal(unverified.status, 403);
-  assert.deepEqual(await unverified.json(), { error: "Email verification required" });
+  assert.deepEqual(await unverified.json(), { error: "Email verification required", code: "email_not_verified", errorCode: "email_not_verified" });
   assert.equal((await accept(true)).status, 400, "a verified account gets past the gate to the token check");
 });
 
@@ -3746,4 +3749,38 @@ test("logout without a body, or with a non-string token, answers 200 and revokes
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ refreshToken: 42 }),
   });
   assert.equal(odd.status, 200);
+});
+
+test("logout without refreshToken revokes the Bearer token's session family immediately", async ({ app, seed }) => {
+  const human = await seed.human();
+  const signedIn = await signInForTest(human.id);
+  const accessToken = signAccessToken(human.id, signedIn.familyId);
+
+  const before = await fetch(`${app.baseUrl}/api/auth/me`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  assert.equal(before.status, 200);
+
+  const logout = await fetch(`${app.baseUrl}/api/auth/logout`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+    },
+    body: "{}",
+  });
+  assert.equal(logout.status, 200);
+
+  const after = await fetch(`${app.baseUrl}/api/auth/me`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  assert.equal(after.status, 401, "Bearer access token must stop working immediately after Bearer-only logout");
+
+  const refresh = await fetch(`${app.baseUrl}/api/auth/refresh`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ refreshToken: signedIn.refreshToken }),
+  });
+  assert.equal(refresh.status, 401);
+  assert.equal((await refresh.json()).code, "session_revoked");
 });

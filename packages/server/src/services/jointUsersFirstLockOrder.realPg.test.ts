@@ -38,7 +38,7 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Database } from "../db";
 import { getDb } from "../db";
 import { isInTransaction } from "../db/ambientTransaction";
-import { channelConversionJobs, channelExternalInvites, channelHumans, channels, channelServerConnectRequests, jointChannelInvites, jointChannelServers, messageMentions, serverMembers, servers } from "../db/schema";
+import { channelConversionJobs, channelExternalInvites, channelHumans, channels, channelServerConnectRequests, featureFlagRules, featureFlags, jointChannelInvites, jointChannelServers, messageMentions, serverMembers, servers } from "../db/schema";
 import { openTestApp } from "../test/integration/app";
 import { createSeed } from "../test/integration/seed";
 import { installRisingWaveReadReferences } from "../test/risingWaveReadReference";
@@ -46,7 +46,6 @@ import { skipJointRealPg, withJointRealPgDatabase } from "../test/jointRealPgDat
 import { installQueryPauseHook, pauseQuery, uninstallQueryPauseHook } from "../test/pgQueryPause";
 import { setJointFlags } from "../test/jointSourceExitScenario";
 import { USERS_FIRST, usersFirstViolation, type Statement } from "../test/jointUsersFirstGuard";
-import { enableExternalChannelsFlag } from "../test/externalInviteFixture";
 import { acceptJointChannelInvite, addHuman, archiveBoundGuestIds, archiveChannel, createChannel, createJointChannel, deleteChannel, disconnectJointChannel, disconnectParticipantServerByHost, getChannel, inviteServerToJointChannel, removeHuman, resendPendingJointChannelInvites, type EndedChannelGuest } from "./channelService";
 import { withLockedChannelActorCapability } from "../lib/channelActorPermissions";
 import {
@@ -56,7 +55,9 @@ import {
 } from "../test/jointUsersFirstEntryPoints";
 import { retireDueAccounts } from "./accountDeletion/cleanup";
 import { requestAccountDeletion } from "./accountDeletion/requests";
-import { runChannelConversionJob } from "./channelConversionService";
+import { finishOnlineMoveSwitch, runChannelConversionJob, runOnlineMoveJob, startChannelToJointConversion } from "./channelConversionService";
+import { CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY } from "./featureFlagService";
+import { PRIVATE_MENTION_ADD_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import { CHANNEL_CONVERSION_LOCK_NAMESPACE } from "./channelConversionFenceService";
 import {
   __setInviteSourcesStartedBarrierForTests,
@@ -108,7 +109,6 @@ async function seedWorld(db: Database, label: string) {
     targetServerSlug: p.slug, invitedPeople: [`@${peerOwner.name}`], userIds: [a.id] });
   const pLocal = (await acceptJointChannelInvite({ inviteId: created.invites[0]!.id, targetServerId: p.id, acceptedByUserId: peerOwner.id })).id;
   for (const person of [m, leaver, x]) await addHuman(pLocal, person.id);
-  await enableExternalChannelsFlag(h.id);
   const hLocal = created.channel.id;
   const emailed = async (person: { email: string }) => {
     const token = randomBytes(32).toString("hex");
@@ -190,6 +190,20 @@ async function pendingMention(w: World) {
   return { channelId: lobby.id, mentionId: mention!.id };
 }
 const pendingMentions = new WeakMap<World, Awaited<ReturnType<typeof pendingMention>>>();
+/**
+ * A mention of H's co-owner (not in the joint), by H's owner, on H's copy of
+ * the joint, pending its add (private_mention_add_v0 on: the add also writes
+ * the notice in canonical storage).
+ */
+async function pendingJointMention(w: World) {
+  await getDb().insert(featureFlags).values({ key: PRIVATE_MENTION_ADD_FEATURE_FLAG_KEY, randomizationUnit: "server", salt: "t626", defaultEnabled: true })
+    .onConflictDoUpdate({ target: featureFlags.key, set: { defaultEnabled: true } });
+  const message = await createMessage(w.hLocal, "user", w.hostOwner.id, `@${w.coOwner.name} pending add`);
+  const [mention] = await getDb().insert(messageMentions).values({ messageId: message.id, messageSeq: message.seq, serverId: w.h.id,
+    channelId: w.hLocal, targetType: "user", targetId: w.coOwner.id, handleAtSendTime: w.coOwner.name, notifiableAtSend: false }).returning();
+  return { channelId: w.hLocal, mentionId: mention!.id };
+}
+const pendingJointMentions = new WeakMap<World, Awaited<ReturnType<typeof pendingJointMention>>>();
 async function mentionAdd(w: World, mention: { mentionId: string }) {
   return executeMentionActionId(mention.mentionId, w.h.id, "user", w.hostOwner.id, "add");
 }
@@ -200,6 +214,19 @@ async function conversionAtCutover(w: World) {
     assert.ok(current.status !== "failed" && current.phase !== "done", `the conversion stopped before its audience cutover: ${current.status} ${current.phase} ${current.error ?? ""}`);
   }
   return job.id;
+}
+/** An online move of the room (channel_conversion_online_move_v1 on for H), moved and parked before its switch. */
+async function onlineMovedRoom(w: World) {
+  await getDb().insert(featureFlags).values({
+    key: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, enabled: true, defaultEnabled: false, randomizationUnit: "server", salt: "users-first",
+  }).onConflictDoNothing();
+  await getDb().insert(featureFlagRules).values({ flagKey: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [w.h.id] });
+  const job = await startChannelToJointConversion({ serverId: w.h.id, sourceChannelId: w.room, createdByUserId: w.hostOwner.id });
+  assert.equal(job.phase, "online_prepare_threads", job.error ?? "");
+  for (let pass = 0; pass < 50; pass += 1) {
+    if ((await runOnlineMoveJob(job.id, { throttleMs: 0, stopBefore: "switch" }))?.phase === "online_moved") return job.id;
+  }
+  throw new Error("the online move did not finish moving");
 }
 async function finishConversion(jobId: string) {
   const job = await runChannelConversionJob(jobId);
@@ -337,6 +364,15 @@ const ENTRY_POINTS: Record<JointUsersFirstEntryPoint, Scenario> = {
       assert.equal(result.status, "delivered", JSON.stringify(result));
     },
   },
+  // The adder and the person added, on a joint channel.
+  mentionAddJoint: {
+    users: (w) => [w.hostOwner.id, w.coOwner.id],
+    prepare: async (w) => { pendingJointMentions.set(w, await pendingJointMention(w)); },
+    run: async (w) => {
+      const result = await mentionAdd(w, pendingJointMentions.get(w)!);
+      assert.equal(result.status, "delivered", JSON.stringify(result));
+    },
+  },
   // No actor: everyone in the room (its creator and A) joins the joint.
   conversionFinalize: {
     users: (w) => [w.hostOwner.id, w.a.id],
@@ -344,6 +380,15 @@ const ENTRY_POINTS: Record<JointUsersFirstEntryPoint, Scenario> = {
     run: async (w) => {
       const [job] = await getDb().select({ id: channelConversionJobs.id }).from(channelConversionJobs).where(eq(channelConversionJobs.sourceChannelId, w.room));
       await finishConversion(job!.id);
+    },
+  },
+  // The online move's switch: the room's people become joint members (no actor).
+  conversionOnlineSwitch: {
+    users: (w) => [w.hostOwner.id, w.a.id],
+    prepare: async (w) => { await onlineMovedRoom(w); },
+    run: async (w) => {
+      const [job] = await getDb().select({ id: channelConversionJobs.id }).from(channelConversionJobs).where(eq(channelConversionJobs.sourceChannelId, w.room));
+      assert.equal(await finishOnlineMoveSwitch(job!.id), "switched");
     },
   },
   // The new row names its inviter.
@@ -881,6 +926,27 @@ test.skipIf(skipJointRealPg)("a mention's add against the adder's account deleti
       person: (w) => w.hostOwner.id,
       prepare: pendingMention,
       // At the channel row's insert (users rows, the channel row held).
+      at: statementAt(/^\s*insert into "channel_humans"/i),
+      entry: mentionAdd,
+      entryFirst: (_w, result) => assert.equal((result as Awaited<ReturnType<typeof mentionAdd>>).status, "delivered", JSON.stringify(result)),
+      deletionFirst: async (w, entry, mention) => {
+        // As one without the authority to add.
+        assert.ok(entry.ok, describeError(!entry.ok && entry.error));
+        assert.equal((entry.value as Awaited<ReturnType<typeof mentionAdd>>).status, "no_permission");
+        const [row] = await getDb().select().from(channelHumans).where(and(eq(channelHumans.channelId, mention.channelId), eq(channelHumans.userId, w.coOwner.id)));
+        assert.equal(row, undefined, "not added");
+      },
+    });
+  });
+}, 180_000);
+
+test.skipIf(skipJointRealPg)("a joint channel mention's add against the adder's account deletion (an owner of the host): either order settles", async () => {
+  await withRealPg("uf_joint_mention_add_deletion", async (observer) => {
+    await eitherOrderAgainstDeletion(observer, {
+      label: "uf-jma",
+      person: (w) => w.hostOwner.id,
+      prepare: pendingJointMention,
+      // At the channel row's insert (users rows, the conversion fence, the channel row and the joint's lock held).
       at: statementAt(/^\s*insert into "channel_humans"/i),
       entry: mentionAdd,
       entryFirst: (_w, result) => assert.equal((result as Awaited<ReturnType<typeof mentionAdd>>).status, "delivered", JSON.stringify(result)),

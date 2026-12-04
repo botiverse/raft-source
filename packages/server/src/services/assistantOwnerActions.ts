@@ -46,6 +46,8 @@ import * as notificationSettings from "./notifications/settings";
 import { arrangeConversations, moveConversation, pinConversation } from "./assistantOwnerSidebarActions";
 import { ASSISTANT_OWNER_READS } from "./assistantOwnerReads";
 import { listOwnerSavedMessages, saveMessage } from "./assistantOwnerSaved";
+import { computerSupportsRuntimeForServer } from "./machineRuntimeAvailability";
+import type { AgentOrchestrator } from "./agentOrchestrator";
 
 /**
  * direct: runs right away, affects only the owner, can be undone.
@@ -123,6 +125,7 @@ export interface AssistantOwnerActionRequestScope {
   ownerUserId: string;
   params: Record<string, string>;
   body: Record<string, unknown>;
+  agentOrchestrator?: Pick<AgentOrchestrator, "resolveMachineRuntimeAvailability">;
 }
 
 export interface AssistantOwnerAction<Before = unknown> {
@@ -422,7 +425,10 @@ const moveAgent: AssistantOwnerAction<MoveAgentBefore> = {
       const seen = target.lastHeartbeat ? ` (last seen ${formatUtcTimestamp(target.lastHeartbeat)})` : "";
       return { ok: false, refusal: { status: 409, code: "assistant_owner_action_target_offline", error: `${target.name} is offline${seen}, so moving @${agent.name} there would fail. ${owner} can try again once it's back.` } };
     }
-    if (Array.isArray(target.runtimes) && !target.runtimes.includes(agent.runtime)) {
+    const availability = typeof scope.agentOrchestrator?.resolveMachineRuntimeAvailability === "function"
+      ? await scope.agentOrchestrator.resolveMachineRuntimeAvailability(scope.serverId, target.id)
+      : undefined;
+    if (Array.isArray(target.runtimes) && !computerSupportsRuntimeForServer(target.runtimes, agent.runtime, availability)) {
       return { ok: false, refusal: { status: 409, code: "assistant_owner_action_runtime_missing", error: `${target.name} doesn't have ${getRuntimeDisplayName(agent.runtime)}, which @${agent.name} runs on, so it can't move there.` } };
     }
     return { ok: true, before: { agentId: agent.id, agentName, agentRef: `@${agent.name}`, fromName: source?.name ?? null, toName: target.name } };

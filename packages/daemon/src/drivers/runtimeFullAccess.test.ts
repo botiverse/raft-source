@@ -28,10 +28,7 @@ test("each listed driver passes the full-access setting the table names", () => 
   const expected: Record<string, [string, string[]]> = {
     claude: ["claudeLaunch.ts", ["\"--dangerously-skip-permissions\"", "\"--permission-mode\", \"bypassPermissions\""]],
     grok: ["grok.ts", ["\"--always-approve\""]],
-    copilot: ["copilot.ts", ["\"--allow-all-tools\"", "\"--allow-all-paths\""]],
     cursor: ["cursor.ts", ["\"--force\""]],
-    gemini: ["gemini.ts", ["\"--yolo\""]],
-    kimi: ["kimi.ts", ["\"--yolo\""]],
     "kimi-sdk": ["kimi-sdk.ts", ["setApprovalHandler(() => ({ decision: \"approved\""]],
     opencode: ["opencode.ts", ["\"--dangerously-skip-permissions\"", "\"--auto\""]],
     antigravity: ["antigravity.ts", ["\"--dangerously-skip-permissions\""]],
@@ -44,7 +41,15 @@ test("each listed driver passes the full-access setting the table names", () => 
   // codex runs exclusively on OAR: pin OAR's own default full-access settings.
   assert.ok(runtimeRunsWithFullAccess("codex"), "codex");
   assert.ok(oarSource("runtimes/codex/open.js").includes("approvalPolicy: \"never\""), "codex: OAR open.js no longer passes approvalPolicy: never");
-  assert.ok(oarSource("runtimes/codex/session.js").includes("?? \"danger-full-access\""), "codex: OAR session.js no longer defaults sandbox_mode to danger-full-access");
+  assert.ok(oarSource("runtimes/codex/options.js").includes("?? \"danger-full-access\""), "codex: OAR options.js no longer defaults sandbox_mode to danger-full-access");
+  // Task #113: only All Access is full access. Auto (workspace-write) and
+  // inherit (the agent's own Codex config) are not, so `raft proc` refuses them.
+  assert.equal(runtimeRunsWithFullAccess("codex", "auto"), false, "codex Auto");
+  assert.equal(runtimeRunsWithFullAccess("codex", "inherit"), false, "codex inherit");
+  // Auto's `-c sandbox_mode="workspace-write"` is a launchArg, which OAR puts
+  // after its own `-c sandbox_mode=...`; Codex keeps the last of a repeated
+  // `-c` key (codex 0.172.0, `config/read`), so Auto wins only in this order.
+  assert.ok(oarSource("runtimes/codex/app-server-client.js").includes("[\"app-server\", ...overrideArgs, ...launchArgs, \"--listen\""), "codex: OAR no longer puts launchArgs after its own -c overrides");
   // pi/builtin: the bash tool runs in-process with no sandbox option at all.
   assert.equal(/sandbox/i.test(source("piCommandTool.ts")), false);
 });

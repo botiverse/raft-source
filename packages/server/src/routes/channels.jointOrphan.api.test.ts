@@ -7,7 +7,7 @@ import { getDb } from "../db/index";
 import { channels as channelsTable, jointChannelServers, jointMembershipDepartures } from "../db/schema";
 import { cleanJointMembershipDepartureBatch, type JointMembershipDepartureId } from "../services/jointMembershipDeparture";
 import { addMember } from "../services/serverService";
-import { createServer, installFakeIo, headers, seedUser } from "./channels.api.fixtures";
+import { createServer, installFakeIo, headers, seedUser, fetchWithRetiredJointEntry } from "./channels.api.fixtures";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -24,7 +24,7 @@ test("a member disconnecting a joint copy they can see still needs the admin cap
   );
   installFakeIo(app.app);
   const call = (path: string, token: string, serverId: string, method = "GET", body?: unknown) =>
-    fetch(`${app.baseUrl}/api${path}`, {
+    fetchWithRetiredJointEntry(`${app.baseUrl}/api${path}`, {
       method,
       headers: headers(token, serverId),
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -48,7 +48,7 @@ test("a server that disconnected and rejoins sees the joint channel's existing t
   const [hostToken, peerToken] = await Promise.all([hostOwner, peerOwner].map((user) => tokenForHuman(user.email)));
   installFakeIo(app.app);
   const call = (path: string, token: string, serverId: string, method = "GET", body?: unknown) =>
-    fetch(`${app.baseUrl}/api${path}`, {
+    fetchWithRetiredJointEntry(`${app.baseUrl}/api${path}`, {
       method,
       headers: headers(token, serverId),
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),

@@ -14,6 +14,8 @@
 // A client without the capability (the current mobile App, an old web tab)
 // keeps receiving every detailed push, unchanged.
 
+import type { DeliveryHoldActivityDiagnostic } from "./index";
+
 export const AGENT_ACTIVITY_SUBSCRIPTIONS_CAPABILITY = "agent_activity_subscriptions_v1";
 
 /** Client -> server: `{ agentIds: string[] }`; answered with AGENT_ACTIVITY_SUBSCRIBED_EVENT. */
@@ -39,6 +41,27 @@ export interface AgentActivityStatePayload {
   timestamp: number;
   /** The server seq of the detailed push it was derived from (same counter as `agent:activity`). */
   serverSeq: number;
+  /**
+   * The daemon holds the agent's deliveries (`agent:activity`'s
+   * `deliveryHold`), so every member sees that it can't respond, not only
+   * tabs subscribed to its detail. A hold starting or ending is sent as a
+   * change. Absent: not held (or an older server).
+   */
+  deliveryHold?: DeliveryHoldActivityDiagnostic;
+  /**
+   * The session's reported live service tier (`agent:activity`'s `serviceTier`,
+   * e.g. `default`, `priority`, `fast`). Carried on the coarse state so an
+   * unsubscribed tab's profile view still reflects a live fallback to default.
+   */
+  serviceTier?: string;
+  /**
+   * How many of the agent's Workers are starting or running
+   * (`agentRunningWorkersCount`): while the agent itself is online, it shows
+   * as busy ("Working through a Worker"). A change of the count is sent as a
+   * change. Absent: none (or unknown, or an older server). A joint channel's
+   * viewers get only 1 (some) or nothing, never the count.
+   */
+  runningWorkers?: number;
 }
 
 /** The coarse state of an activity: what a status dot shows (thinking and working are both busy). */

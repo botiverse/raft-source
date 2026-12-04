@@ -29,6 +29,10 @@ interface RowPlanState {
   threadExpand: ((expanded: boolean) => void) | null;
   /** The Tasks page's task standing in the row beside its list (TasksRoute's), with its Focus Mode; null otherwise. */
   taskColumn: TaskColumn | null;
+  /** The Artifacts home page's open Artifact standing in the row beside its list (ArtifactsRoute's). */
+  artifactsPageOpen: boolean;
+  /** The Apps page's open App standing in the row beside its list (features/apps ConnectedAppDetail's). */
+  appsPageOpen: boolean;
   /** The side layout as the side area places it, and its move (ChannelSideArea's). */
   layout: ChannelSideLayout | null;
   moveSection: ((section: ChannelSideSection, drop: ChannelSideDrop) => void) | null;
@@ -42,7 +46,7 @@ export interface TaskColumn {
   focus: (focused: boolean) => void;
 }
 
-export const useRowPlanStore = create<RowPlanState>(() => ({ plan: null, expanded: null, expandFold: false, active: {}, threadExpand: null, taskColumn: null, layout: null, moveSection: null }));
+export const useRowPlanStore = create<RowPlanState>(() => ({ plan: null, expanded: null, expandFold: false, active: {}, threadExpand: null, taskColumn: null, artifactsPageOpen: false, appsPageOpen: false, layout: null, moveSection: null }));
 
 /** The thread's Focus Mode as the row applies it (MainLayout's `data-thread-maximized`). */
 export function threadExpandedNow(): boolean {
@@ -192,7 +196,7 @@ const isEscape = (event: KeyboardEvent) =>
 
 /** A menu, a dialog or a popover is open: Escape is theirs first. */
 function somethingOver(): boolean {
-  return document.querySelector('[role="menu"], [role="dialog"], [role="alertdialog"], [role="listbox"], [data-slot="popover-popup"]') !== null;
+  return document.querySelector('[role="menu"], [role="dialog"], [role="alertdialog"], [role="listbox"], [data-slot="popover-popup"], [data-head-pull-down]') !== null;
 }
 
 /**

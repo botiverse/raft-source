@@ -1,4 +1,6 @@
-import type { ManagedMcpOAuthClientInput, ManagedMcpOAuthClientMode, ManagedMcpOAuthClientPolicy } from "@botiverse/raft-shared";
+import { managedMcpOAuthClientPolicy } from "@botiverse/raft-shared";
+import type { ManagedMcpOAuthClientInput, ManagedMcpOAuthClientMode, ManagedMcpOAuthClientPolicy, ManagedMcpOAuthClientSetup } from "@botiverse/raft-shared";
+import type { McpAppView } from "./mcpAppApi";
 
 export interface OAuthClientDraft {
   mode: "keep" | "automatic" | "custom";
@@ -40,6 +42,18 @@ export function editOAuthClientDraft(
     ? { ...emptyOAuthClientDraft(), preserveAutomatic: true }
     : emptyOAuthClientDraft(true);
 }
+/**
+ * A new hand-registered client starts from the template's setup guidance: its token endpoint auth
+ * method and scopes. Only a "custom" draft is filled, and the user can still change both.
+ */
+export function withOAuthClientSetup(draft: OAuthClientDraft, setup: ManagedMcpOAuthClientSetup | null): OAuthClientDraft {
+  if (!setup || draft.mode !== "custom") return draft;
+  return {
+    ...draft,
+    ...(setup.tokenEndpointAuthMethod ? { method: setup.tokenEndpointAuthMethod } : {}),
+    ...(setup.scopes?.length ? { scope: setup.scopes.join(" ") } : {}),
+  };
+}
 export function oauthClientPayload(draft: OAuthClientDraft): ManagedMcpOAuthClientInput | null | undefined {
   if (draft.mode === "keep") return undefined;
   if (draft.mode === "automatic") return draft.preserveAutomatic ? undefined : null;
@@ -49,5 +63,30 @@ export function oauthClientPayload(draft: OAuthClientDraft): ManagedMcpOAuthClie
     ...(draft.method !== "none" ? { clientSecret: draft.clientSecret } : {}),
     ...(draft.scope.trim() ? { scope: draft.scope.trim() } : {}),
     ...(draft.offline ? { requestOfflineAccess: true } : {}),
+  };
+}
+/** A hand-registered client needs its Client ID, and its secret unless it is a public client. */
+export function oauthClientDraftComplete(draft: OAuthClientDraft): boolean {
+  return draft.mode !== "custom" || (draft.clientId.trim().length > 0 && (draft.method === "none" || draft.clientSecret.trim().length > 0));
+}
+
+/**
+ * An App's sign-in client settings, as McpConnectionForm takes them: the template's client mode
+ * (`null` while it can't be read; an App added by URL, which has none, is `either`), a provider
+ * policy Raft fixes (Google), whether Raft has its own client for that provider, and the template's
+ * steps for registering one by hand.
+ */
+export interface McpAppOAuthClientSettings {
+  mode: ManagedMcpOAuthClientMode | null;
+  policy: ManagedMcpOAuthClientPolicy | null;
+  raftClient: boolean;
+  setup: ManagedMcpOAuthClientSetup | null;
+}
+export function mcpAppOAuthClientSettings(server: McpAppView["server"]): McpAppOAuthClientSettings {
+  return {
+    mode: server.oauthClientMode === undefined ? "either" : server.oauthClientMode,
+    policy: managedMcpOAuthClientPolicy(server.endpointUrl),
+    raftClient: server.raftOAuthClient === true,
+    setup: server.oauthClientSetup ?? null,
   };
 }

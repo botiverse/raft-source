@@ -48,7 +48,7 @@ export const clientEventBatchSchema = z.object({
   // Ignored: the server derives `platform` (clientPlatform below). Kept so a
   // client that sends it is not refused.
   platform: shortToken.optional(),
-  /** Desktop app: the web build it embeds (its own version is app_version). */
+  /** Embedded web build version (desktop app and in-app mobile WebViews). */
   web_version: z.string().max(64).regex(/^[0-9A-Za-z._+-]+$/).optional(),
   /** Web: running as an installed app (`standalone`) or in a browser tab. */
   display_mode: z.enum(["browser", "standalone"]).optional(),
@@ -143,7 +143,9 @@ export function buildClientEventRows(input: {
   const context: Record<string, string | number> = {
     ...input.context,
     ...(nativeDeviceType ? { $device_type: nativeDeviceType } : {}),
-    ...(input.batch.source === "desktop" && input.batch.web_version ? { $web_version: input.batch.web_version } : {}),
+    ...((input.batch.source === "desktop" || NATIVE_SOURCES.has(input.batch.source)) && input.batch.web_version
+      ? { $web_version: input.batch.web_version }
+      : {}),
   };
   const platform = clientPlatform(input.batch, typeof context.$device_type === "string" ? context.$device_type : undefined);
   for (const event of input.batch.events) {

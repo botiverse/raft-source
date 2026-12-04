@@ -1,13 +1,14 @@
+import type { AccountUsageSnapshot } from "@botiverse/oar";
 import { shellCommandHeadCategory } from "./runtimeTraceCategories";
 import type { AgentApiHistoryConsumptionScope } from "@botiverse/raft-shared";
+import { AGENT_DELIVERY_PENDING_RENEW_MS, type DeliveryHoldReason } from "@botiverse/raft-shared";
 import { finishToolCall, noteToolCallStart } from "./toolCallOutcome";
-import { listWorkspaceDirectory, readWorkspaceFile, type WorkspaceFileRead } from "./agentWorkspaceViewer";
 import { AgentSendIntentTracker } from "./agentSendIntentTracker";
 import { DEFAULT_TOOL_STUCK_THRESHOLD_MS, stuckToolActivityDetail, ToolStuckWatch } from "./toolStuckWatch";
 import { linuxClockTicksPerSecond } from "./drivers/processTree";
 import { AGENT_STOP_KILL_CONFIRM_MS, AGENT_STOP_KILL_GRACE_MS, agentStopTraceAttrs, type AgentStopReason } from "./drivers/processStop";
-import { reapRecordedOrphans, RuntimeProcessLedger, type OrphanReapDeps, type RuntimeProcessLedgerDeps } from "./drivers/runtimeProcessLedger";
-import { filterProcJobsFromRuntimeRecords } from "./procJobs";
+import { credentialTrialsFor, credentialTrialVerdictOfSnapshotKind, type CredentialTrialProbe } from "./credentialTrials";
+import type { OrphanReapDeps, RuntimeProcessLedgerDeps } from "./drivers/runtimeProcessLedger";
 import type { AgentTurnInterruptOutcome } from "@botiverse/raft-shared";
 import type { RuntimeModelSet } from "@botiverse/raft-shared";
 import { hydrateRuntimeConfig as hydrateSideAskRuntimeConfig, runtimeConfigToLaunchFields as sideAskLaunchFields, type AgentSideAskOutcome, type AgentSideAskRequest } from "@botiverse/raft-shared";
@@ -17,8 +18,8 @@ import { agentStateFile, writeAgentStateText } from "./agentStateFiles";
 import { claudeSideQuestionProviderEnv, startClaudeSideQuestion } from "./drivers/index";
 import { TurnSummaryTracker, turnOutcomeForActivity, turnTriggerFromMessages } from "./turnSummaryTracker";
 import { existsSync, readFileSync, rmSync } from "node:fs";
-import { lstat, readFile, readdir, rm, stat } from "node:fs/promises";
-import { createHash, randomInt, randomUUID } from "node:crypto";
+import { readFile, readdir, rm } from "node:fs/promises";
+import { randomInt, randomUUID } from "node:crypto";
 import path from "node:path";
 import os from "node:os";
 import { daemonFetch } from "./daemonFetch";
@@ -42,16 +43,11 @@ import {
   type MentionDeliveryTransitionStage,
   type AgentInboxAppItem,
   type AgentConfig,
-  type FeedbackTranscriptSessionLookup,
-  type AgentRuntimeProfileReport,
-  type RuntimeProfileReportSource,
-  type FileNode,
   type MachineToServerMessage,
   type AgentRuntimeOutcome,
   type AgentStartNotSpawnedReason,
   type AgentStartOpenTasks,
   type ServerToMachineMessage,
-  type WorkspaceDirectoryInfo,
   type TrajectoryEntry,
   type SubagentLineage,
   type SubagentOutcome,
@@ -61,12 +57,16 @@ import {
   type RuntimeErrorActivityDiagnostic,
   type ToolStuckActivityDiagnostic,
   type CredentialHoldActivityDiagnostic,
+  type DeliveryHoldActivityDiagnostic,
+  type AgentDeliveryHoldReleaseCause,
   type RuntimeCompactionInterruption,
   type ToolCallOutcome,
   type SkillInfo,
   type AttentionHint,
   errorClassOf,
   noopTracer,
+  sameDeliveryHold,
+  isStatedDeliveryHold,
   type ActiveSpan,
   formatTraceparent,
   parseTraceparent,
@@ -74,26 +74,20 @@ import {
   type Tracer,
   setClockTimeout,
   clearClockTimeout,
-  type ObservedFailureSummary,
-  type FeedbackMachineState,
-  type FeedbackTraceTail,
-  asFeedbackTranscriptLookupMethod,
-  type FeedbackTranscriptContentKind,
-  type FeedbackTranscriptLookupMethod,
-  type FeedbackTranscriptLookupReason,
-  type FeedbackTranscriptUploadableContentKind,
   MODEL_SEEN_MAX_ITEMS_PER_REPORT,
   AGENT_TURN_ENDED_MAX_SHOWN_TARGETS,
   type AgentTurnEndedOutcome,
   type RuntimeErrorClass,
+  isRuntimeAccountUsageProvider,
   isRuntimeAbsentStartFailure,
+  runtimeAuthRuntimeFor,
+  type RuntimeAccountUsageProvider,
   NON_RETRYABLE_SPAWN_FAILURE_REASONS,
   RETRY_ONCE_SPAWN_FAILURE_REASONS,
   agentServerFeaturesEqual,
   pickAgentServerFeatures,
   withAgentServerFeatures,
   type AgentServerFeatures,
-  type RuntimeAuthRuntime,
 } from "@botiverse/raft-shared";
 import { appInboxItemTraceAttrs } from "@botiverse/raft-shared/src/appRuntimeTrace";
 import { getActiveTraceContext, runWithActiveSpan, runWithoutActiveSpan, withCanonicalTraceAttributes } from "@botiverse/raft-trace-client";
@@ -110,25 +104,12 @@ const DAEMON_EVENT_CANONICAL_ALIAS_KEYS = ["agentId"] as const;
 function fingerprintFenceTraceAttrs(fingerprint: string): { fingerprint: string; runtime_error_fingerprint: string } {
   return { fingerprint, runtime_error_fingerprint: fingerprint };
 }
-import {
-  collectFeedbackTranscriptAttachment,
-  defaultFeedbackTranscriptReportWindow,
-  type FeedbackTranscriptCollectionResult,
-  type FeedbackTranscriptReportWindowInput,
-} from "./feedbackTranscriptCollector";
-import { collectFeedbackMachineLogTailAttachment } from "./feedbackMachineLogTail";
-import { uploadFeedbackTranscriptOutcome, type FeedbackTranscriptOutcomeUploadStatus } from "./feedbackTranscriptOutcomeUpload";
-import { startFeedbackAgentEventTail, type FeedbackAgentEventTailOutcome } from "./feedbackAgentEventTail";
-import { collectFeedbackMachineState, collectFeedbackTraceTail, redactedOrNull } from "./feedbackMachineEvidence";
-import { collectObservedFailureSummary } from "./observedFailureSummary";
 import { AgentContextViewService, type ContextViewAgentFacts } from "./agentContextView/agentContextViewService";
 import { isPiRequestLogRuntime, piRequestLogFile } from "./agentContextView/piRequestLog";
 import { codexContextSessionRoot } from "./agentContextView/contextViewSource";
-import { isPathWithinAllowedRoots, readAndRedactTranscriptDetailed, readSessionTranscriptChain, TranscriptPathRejectedError } from "./sessionTranscriptReader";
 import {
   allowedTranscriptRootsForRuntime,
   createChildProcessRuntimeSession,
-  ensureRuntimeHomeDir,
   getDriver,
   projectCompactionInterruptionTraceAttrs, projectStructuredRuntimeTerminalFailure,
   projectCompactionInterruption, formatCompactionInterruption,
@@ -148,10 +129,8 @@ import { logger } from "./logger";
 import { bindContextGenerationToSession, configPassiveAx, planSpawnContextGeneration, readContextGeneration, rememberSessionContext, writeContextGeneration } from "./contextGeneration";
 import { passiveRenderTraceAttrs, takePassiveRenderCounts } from "./passiveRenderCounts";
 import { elideSeenSendersInMessages, openSenderLedger, senderLedgerPath } from "./senderLedger";
-import { resolvePassiveAx } from "./passiveAxGate";
-import { buildCliTransportDir } from "./drivers/cliTransport";
+import { buildCliTransportDir, findOnPosixSpawnPath, runtimeSpawnBasePath } from "./drivers/cliTransport";
 import { reapOrphanProcesses } from "./daemonOrphanReaper";
-import { deleteWorkspaceDirectory, scanWorkspaceDirectories } from "./workspaces";
 import { initializeLaunchWorkspace, withLocalRuntimeContext } from "./agentLaunchWorkspace";
 import { appInboxItemNoticed, appInboxNoticeText, inboxItemsLaunchAtMs } from "./agentAppInboxNotice";
 import { carryHeldRunnerCredential, revokeManagedRunnerCredential } from "./runnerCredentialRevoke";
@@ -173,12 +152,26 @@ import {
 import {
   credentialInvalidAppliesToModel,
   credentialInvalidNoticeKey,
+  isAccountUsageQuotaLookupEligible,
+  providerLimitAppliesToPool,
+  providerLimitPoolForAgent,
+  providerLimitEvidencePool,
+  providerLimitRecordPool,
+  providerLimitDeliveryHold,
+  ledgerReleaseCause,
   type CredentialInvalidReason,
   type CredentialInvalidRecord,
   type CredentialInvalidVisibility,
   type ProviderLimitChange,
-  type ProviderLimitLedger,
 } from "./providerLimitLedger";
+import {
+  QUOTA_HOLD_RECHECK_INTERVAL_MS,
+  QUOTA_HOLD_RECHECK_ON_DELIVERY_COOLDOWN_MS,
+  accountUsageQuotaStatus,
+  claudeModelScopedReading,
+  fullWindowsResetAt,
+} from "./runtimeAccountUsage/oarAdapter";
+import { claudeQuotaScopeForHold, rescopeClaudeQuotaToModelWindows } from "./claudeModelQuota";
 import {
   AgentLifecycleRecords,
   buildAgentLifecycleRecords,
@@ -208,8 +201,9 @@ import {
   type LaunchReadinessTransitionState,
   type LaunchActivationTransitionState,
 } from "./launchPhaseTransition";
-import { WAKE_LOOP_BACKOFF_MS, WAKE_LOOP_PARK_AT, WakeLoopGuard, wakeMessageKey, type OpenWakeTurn, type WakeLoopVerdict } from "./agentWakeLoopGuard";
-import { AgentVisibleDeliveryLedger, formatAgentMessageVisibleTarget, isThreadVisibleTarget, type AgentVisibleFreshnessView } from "./agentVisibleDeliveryLedger";
+import { WAKE_LOOP_BACKOFF_MS, WAKE_LOOP_PARK_AT, WAKE_LOOP_TRIAL_MAX_MS, WakeLoopGuard, wakeMessageKey, type OpenWakeTurn, type WakeLoopVerdict } from "./agentWakeLoopGuard";
+import type { AgentWaitNoticeDiagnostic } from "@botiverse/raft-shared";
+import { AgentVisibleDeliveryLedger, formatAgentMessageVisibleTarget, formatProxyVisibleMessageTarget, isThreadVisibleTarget, type AgentVisibleFreshnessView } from "./agentVisibleDeliveryLedger";
 import {
   RUNTIME_PROFILE_DAEMON_NOTICE_MESSAGE_PREFIX,
   composeAxSurfaces,
@@ -249,12 +243,16 @@ import {
   runtimeDisplayName,
   buildRuntimeErrorActivityDiagnostic,
   buildRuntimeErrorDiagnosticEnvelope,
+  buildRuntimeStderrTraceAttrs,
+  classifyRuntimeStderr,
   runtimeErrorTraceClassAttrs,
   providerErrorCodeClass,
+  formatRuntimeImmediateStartFailureMessage,
   formatRuntimeInputTooLargeMessage,
   formatRuntimeResetSessionGuidance,
   formatRuntimeLoginRequiredMessage,
   formatRuntimeStartTimeoutMessage,
+  isGenericRuntimeErrorFallbackMessage,
   isRuntimeInputTooLargeErrorText,
   modelRefusalTraceClassAttrs,
   formatRuntimeBillingExhaustedMessage,
@@ -265,17 +263,16 @@ import {
   credentialProblemCodeOf,
   CREDENTIAL_PROBLEM_MESSAGES,
   scrubRuntimeErrorDiagnosticText,
+  type RuntimeErrorPhase,
 } from "./runtimeErrorDiagnostics";
-import { InterruptedTurnStore } from "./interruptedTurnStore";
-import { LastSessionStore } from "./lastSessionStore";
 import { SessionSummaryStore, sessionSummaryDir } from "./agentHost/oarSessionSummary";
+import { DEFAULT_DELIVERY_CUSTODY_TIMINGS, DeliveryTrialBreaker, type DeliveryCustodyTimings, type DeliveryTrialBound } from "./agentHost/oarDeliveryCustody";
 import { chooseSession, RESUME_FAILURE_THRESHOLD, type KnownResumeError } from "./chooseSession";
 import { reportedStickyFailureReason, type SessionResetCause } from "./stickyFailureRecords";
-import { crashStreakBackoffMs, crashStreakExhausted, formatCrashStreakExhaustedMessage, formatZeroEvidenceStreakMessage, planExit, type ExitFacts, type ExitPlan, type ExitStreaks, type RecoverableExitError } from "./planExit";
+import { crashStreakBackoffMs, crashStreakExhausted, formatCrashStreakExhaustedMessage, formatZeroEvidenceStreakMessage, planExit, type ExitFacts, type ExitPlan, type RecoverableExitError } from "./planExit";
 import {
   COLD_IDLE_RUNTIME_VERSION_FLOORS,
   COLD_IDLE_SWEEP_MS,
-  WakeRecycleFailureMemory,
   applyFreshConstructedInit,
   applyInterruptedTurnNote,
   applyWakeRecycleBriefing,
@@ -283,6 +280,7 @@ import {
   coldIdleGate,
   decideColdIdle,
   describeAppliedWakeRecycle,
+  wakeRecycleActivityEntry,
   describeRecycledWakeLogLine,
   planWakeSessionRecycle,
   recycleThresholdTraceAttrs,
@@ -372,13 +370,14 @@ import {
   type AgentRunnableFacts,
   type AgentStopWait,
 } from "./agentIdle";
-import { AgentIdleHoldTracker, type IdleHoldGate } from "./agentIdleHold";
+import { AgentIdleHoldTracker, idleHoldCapRestarts, type IdleHoldGate } from "./agentIdleHold";
 import { backgroundTaskForSubagentRow, defaultRuntimeDescendantReader, readDescendantEvidence, shouldTraceKeptCandidate, silentBackgroundTasks, silentTaskVerdict, type BackgroundTaskHealthRecord, type RuntimeDescendantReader } from "./backgroundTaskHealth";
 import { enforceRuntimeLaunchVersion } from "./runtimeLaunchVersion";
 import {
   addTurnSpanEvent,
   createRuntimeTraceCounters,
   noteRaftMessageSendAttempt,
+  noteDeliveredConversations,
   noteRaftMessageSendOutcome,
   noteRuntimeTraceCounter,
   runtimeToolingObservationAttrs,
@@ -403,12 +402,19 @@ import {
   type StandingPromptSessionBinding,
 } from "./standingPromptRefresh";
 import { changedAgentServerFeatureKeys, formatServerFeaturesNotice, serverFeaturesDrift } from "./serverFeaturesRefresh";
-import { AgentConfigRevisions } from "./agentConfigRevisions";
-import { SpecHandbacks } from "./specHandbacks";
+import { AgentSessionState } from "./agentSessionState";
+import { RuntimeProcessLedgerService } from "./runtimeProcessLedgerService";
+import { ProviderLimitLedgerService } from "./providerLimitLedgerService";
+import { ServerStartLedgerService } from "./serverStartLedgerService";
+import { AgentReportsService, modelLimitsFrame } from "./agentReportsService";
+import { AgentTranscriptService } from "./agentTranscriptService";
+import { AgentRuntimeProfileService } from "./agentRuntimeProfileService";
+import { FeedbackUploadService } from "./feedbackUploadService";
+import { AgentWorkspaceService } from "./agentWorkspaceService";
 import { ambientProcessEnv } from "./processEnvPatch";
 import { credentialAccountCheck, createCredentialAccountReader, type CredentialAccount, type CredentialAccountCheck, type CredentialAccountReader } from "./credentialSource";
-import { runtimeHostSessionDrop, runtimeSpecDrift, runtimeSpecOf, sessionDropReason, sessionDropReasonText, SessionSpecMemory, specChangeNeedsServerStart, type RuntimeSpecDriftKind, type SessionDropReason, type RuntimeSpecReconcileTrigger, type RuntimeSpecSnapshot } from "./runtimeSpec";
-import { STALLED_REPLACEMENT_MAX_STREAK, STALLED_WITH_WORK_THRESHOLDS, type StalledReplacementStreaks, type StalledWithWorkDeliveryHold } from "./stalledWithWork";
+import { runtimeHostSessionDrop, runtimeSpecDrift, runtimeSpecOf, sessionDropReason, sessionDropReasonText, specChangeNeedsServerStart, type RuntimeSpecDriftKind, type SessionDropReason, type RuntimeSpecReconcileTrigger, type RuntimeSpecSnapshot } from "./runtimeSpec";
+import { STALLED_REPLACEMENT_MAX_STREAK, STALLED_WITH_WORK_THRESHOLDS, type StalledWithWorkDeliveryHold } from "./stalledWithWork";
 import { SessionCompactionFailureLedger, SESSION_NEEDS_RESET_THRESHOLD } from "./sessionCompactionFailureLedger";
 import {
   createTurnOutcomeCounters,
@@ -419,17 +425,16 @@ import {
   type TerminalRuntimeFailureEvidence,
   type TurnOutcomeCounters,
 } from "./runtimeOutcome";
-import type { OarSkillCatalog, RuntimeSkillLists } from "./runtimeSkills/oarSkills";
+import type { OarSkillCatalog } from "./runtimeSkills/oarSkills";
 import { isClaudeCustomProviderConfig } from "./drivers/claudeProviderIsolation";
-import type { RuntimeAuthCredentialsChange } from "./runtimeAuth/runtimeAuthHost";
 import { thirdPartyEventIdsFromEvents } from "./thirdPartyEventDeliveryReporter";
 import { INBOX_ROWS_ASK_TIMEOUT_MS, InboxRowsAsk, type InboxRowsCallSite, type InboxRowsFetchAsAgent } from "./inboxRowsAsk";
 import { fetchAgentApiAsAgent, hasStableLocalMessageId, reportThirdPartyEventsDelivered, type AgentProxyFreshnessDecision, type AgentProxyInboxCoordinator, type AgentProxyVisibleMessage } from "./agentCredentialProxy";
 import { buildAgentProxyInboxCoordinator } from "./agentProxyInboxCoordinator";
 import { cleanupLaunchProxies } from "./launchProxyCleanup";
+import { keepLaunchDormantForJobs } from "./agentDormantLaunch";
 import { projectAgentInboxSnapshot, projectAgentInboxWholePreviewMessages, type AgentInboxTargetRow } from "./agentInboxProjection";
 import { runtimeTelemetryVersionAttrs, sanitizeRuntimeTelemetryPayloadAttrs } from "./runtimeTelemetrySanitization";
-import { ProviderQuotaState } from "./providerQuotaState";
 import { bucketBytes, summarizeMessageInputBytes } from "./runtimeInputByteMetrics";
 import { appInboxTurnTriggerAttrs, messageTurnTriggerAttrs } from "./turnTriggerTrace";
 import {
@@ -772,66 +777,16 @@ export function runtimeStartTimeoutMs(runtime: string): number {
   );
 }
 
-const SESSION_TRANSCRIPT_MAX_BYTES = 10 * 1024 * 1024; // 10 MB
-
-/**
- * One feedback/diagnostic transcript lookup. `transcriptContent` is decided
- * HERE, where the bytes are produced: only native_* results ever carry
- * `transcript` bytes; a daemon placeholder never does.
- */
-export interface SessionTranscriptLookup {
-  runtime: string;
-  sessionId: string;
-  reachable: boolean;
-  path: string | null;
-  /** Legacy free text for older servers; `reasonCode` is the typed form. */
-  fallbackReason?: string;
-  transcript: string | null;
-  sizeBytes: number;
-  truncated: boolean;
-  truncationDirection?: "head" | "tail" | "window";
-  redacted: boolean;
-  tier: string;
-  transcriptContent: FeedbackTranscriptContentKind;
-  reasonCode?: FeedbackTranscriptLookupReason;
-  lookupMethod: FeedbackTranscriptLookupMethod | null;
-  /** LOCAL diagnostic only (home folded to `~`, bounded); never in the feedback frame or outcome. */
-  searchedPaths: string[];
-  /** Only for no_config_in_memory: whether `<dataDir>/<agentId>` exists locally. */
-  workspaceDirPresent?: boolean;
-  /** Size of the source file at read time (when one was read); a compressed file's decompressed size. */
-  sourceBytes?: number;
-  /** Uncompressed bytes kept (after windowing/redaction); == sizeBytes. */
-  transcriptBytes: number;
-}
-
-/**
- * Bounds of the searched paths kept in the LOCAL session-transcript lookup
- * diagnostic. Local only: neither the feedback result frame nor the uploaded
- * transcript_outcome carries them.
- */
-const TRANSCRIPT_LOOKUP_SEARCHED_PATHS_MAX = 4;
-const TRANSCRIPT_LOOKUP_SEARCHED_PATH_MAX_CHARS = 160;
-
-function runtimeTier(runtime: string): string {
-  const tier1 = new Set(["claude", "codex", "grok", "kimi-sdk", "kimi", "pi"]);
-  if (tier1.has(runtime)) return "tier1";
-  return "tier2_or_fallback";
-}
-
 export { resolveRuntimeSessionRef };
 export type { ResolveRuntimeSessionRefOptions };
 export { classifySpawnFailure } from "./spawnFailureClassification";
 import {
   classifyRuntimeStartupConfigFailure,
   classifySpawnFailure,
-  startFailureActivity,
+  missingRuntimeCliText,
   startTimeoutClassification,
-  type SpawnFailureClassification,
-  type StartFailureActivity,
 } from "./spawnFailureClassification";
 import { RuntimeExecutableNotFoundError, RuntimeSessionNeedsResetError, spawnFailureCodeOf, type SpawnFailureReason } from "./spawnFailureErrors";
-import { agentEnvVarsRefusal } from "./agentEnvVarPolicy";
 export type { SpawnFailureClassification, SpawnFailureReason } from "./spawnFailureClassification";
 
 /** Max chars for thinking/text content in trajectory entries (sent over WebSocket) */
@@ -855,13 +810,7 @@ const RUNTIME_ERROR_FINGERPRINT_FENCE_THRESHOLD = 3;
  * same-fingerprint fence's 3, not a threshold proven safe by data.
  */
 const RUNTIME_ERROR_CLASS_FENCE_THRESHOLD = 5;
-/** A failed start the owner should keep seeing until the agent starts or is stopped. */
-interface LastStartFailure extends StartFailureActivity {
-  launchId: string | null;
-}
 
-/** RFC 071: accepted launches waiting for a final result, per agent (candidate bound). */
-const ACCEPTED_LAUNCHES_PER_AGENT_MAX = 32;
 
 // SPAWN-FAIL BACKOFF (界③ narrow): when auto_restart_from_idle / runtime_profile_auto_restart
 // fail (startAgent throws — e.g. credential mint failure, runtime spawn error), the current
@@ -1032,6 +981,16 @@ interface AgentProcess {
    * launch that crashes without it counts toward the fresh-session fallback.
    */
   modelOutputObserved?: boolean;
+  /**
+   * `notifications.contributionMark()` when the current turn began: the
+   * process start (so the spawn prompt's notice is in the first turn; a fresh
+   * RuntimeNotificationState starts at 0), then each turn end. Undefined is 0.
+   */
+  turnToldMark?: number;
+  /** Model output (as `modelOutputObserved`) seen since the current turn began. */
+  turnModelOutputObserved?: boolean;
+  /** A model refusal (`error` with `modelRefusal`) was seen since the current turn began. */
+  turnModelRefused?: boolean;
   /** Any event was parsed from this process's output, an empty thinking marker included. */
   runtimeEventObserved?: boolean;
   runtime: RuntimeSession;
@@ -1174,9 +1133,14 @@ interface AgentProcess {
   lastActivity: string;
   lastActivityDetail: string;
   lastActivityDetailKind: AgentActivityDetailKind;
+  lastActivityObservedAtMs: number | null;
   recentStdout: string[];
   recentStderr: string[];
+  /** Stderr lines buffered during startup / the current turn; cleared at turn_end so earlier turns' stderr never misclassifies a later turn's error (#triage:#601). */
+  turnStderr: string[];
   lastRuntimeError: string | null;
+  /** Last user-visible error detail published by `case "error"`, preserved across an immediate `turn_end` (#triage:#601). */
+  lastRuntimeErrorVisibleDetail?: string | null;
   /**
    * Reconciler step 4a: what this process shows of the invalid credential
    * holding it, its own error or the held notice (`credentialInvalidHeldNotice`).
@@ -1204,6 +1168,9 @@ interface AgentProcess {
   spawnError: string | null;
   /** task #365: `syscall` of the runtime's `error`, e.g. "spawn claude"; set only by that event. */
   spawnErrorSyscall: string | null;
+  /** #proj-runtime:#118: `code` and `path` of that `error` (e.g. "ENOENT", "cursor-agent"); set only by that event. */
+  spawnErrorCode?: string | null;
+  spawnErrorPath?: string | null;
   /**
    * task #365: this child was proven never created (no pid and a spawn-syscall
    * error) and its start was settled `not_spawned` / `spawn_error`. Its later
@@ -1299,8 +1266,8 @@ export type ActivityHeartbeatTimerState =
   | { kind: "active"; timer: ReturnType<typeof setInterval> };
 
 export type RuntimeErrorDeliveryBackoffState =
-  | { kind: "idle"; attempts: 0; untilMs: 0; timer: null; reason: null }
-  | { kind: "backing_off"; attempts: number; untilMs: number; timer: ReturnType<typeof setTimeout> | null; reason: string };
+  | { kind: "idle"; attempts: 0; untilMs: 0; timer: null; recheckTimer?: null; reason: null }
+  | { kind: "backing_off"; attempts: number; untilMs: number; timer: ReturnType<typeof setTimeout> | null; recheckTimer?: ReturnType<typeof setTimeout> | null; reason: string };
 
 interface RuntimeErrorFingerprintFenceState {
   fingerprint: string;
@@ -1364,12 +1331,6 @@ interface RuntimeProfileTurnControl {
 
 function createGatedSteeringState(): ApmGatedSteeringDecisionState {
   return createInitialApmGatedSteeringState();
-}
-
-export interface AgentRuntimeProfileWireReport {
-  agentId: string;
-  facts: AgentRuntimeProfileReport;
-  launchId: string | null;
 }
 
 
@@ -1462,6 +1423,33 @@ type ExitActionContext = ExitContext & {
   finalSignal: NodeJS.Signals | null;
   turnBoundarySatisfied: boolean;
 };
+
+/**
+ * #154: whether an APM session that ended for `reason` ended idle (its
+ * credential may be kept for the agent's `raft proc` jobs), as the reason the
+ * trace names; null: not idle, the credential is revoked. Each reason decided
+ * here, none derived from the exit plan's shape.
+ */
+export function apmIdleEndReasonOf(reason: ApmExpectedTerminationReason): "clean_exit_deferred" | "cold_idle_recycle" | "turn_end" | null {
+  switch (reason) {
+    // The runtime ended its turn by itself and nothing asked it to stop: a
+    // clean exit that waits for the next wake.
+    case null: return "clean_exit_deferred";
+    // The daemon's own stop of a long-idle process.
+    case "cold_idle_recycle": return "cold_idle_recycle";
+    // The daemon's own stop at a per-turn runtime's turn end (opencode): the
+    // same natural end between turns, for a runtime whose process lives one
+    // turn. Revoking here would cut its jobs off after every turn.
+    case "turn_end": return "turn_end";
+    // A stall kill (a recovery restart) and a person stopping the turn.
+    case "stalled_recovery":
+    case "turn_interrupt":
+    // A start that failed.
+    case "startup_timeout":
+    case "startup_request_error":
+      return null;
+  }
+}
 
 function closeSatisfiedTurnBoundary(ap: AgentProcess, expectedTermination: boolean): boolean {
   if (expectedTermination) return true;
@@ -1838,15 +1826,8 @@ function resumeSessionRecoveryReason(ap: AgentProcess): KnownResumeError | null 
     return null;
   }
 
-  if (ap.driver.id === "pi") {
+  if (ap.driver.id === "pi" || ap.driver.id === "pi-sdk") {
     return candidates.some(isPiReplayRejectedByProvider) ? "provider_replay_rejected" : null;
-  }
-
-  if (ap.driver.id === "gemini") {
-    return candidates.some((text) =>
-      /Error resuming session:\s*Invalid session identifier/i.test(text) &&
-      text.includes(ap.sessionId!),
-    ) ? "missing" : null;
   }
 
   return null;
@@ -1969,6 +1950,45 @@ interface DeliveryTraceContext {
   onMentionAck?: () => void;
   /** No process and no cached idle/restart config: the Server must wake with config (task #1113). */
   onRejectedNoProcess?: () => void;
+  /** #136: the server reads delivery holds: acked once the runtime was told it, never kept through a stated hold. */
+  ackOnTake?: boolean;
+  /** #136: waits for the runtime (`agent:delivery:pending`); renewed every AGENT_DELIVERY_PENDING_RENEW_MS. */
+  onPending?: () => void;
+  /** #136: handed back while the agent's deliveries are held (`agent:delivery:rejected`, reason `held`). */
+  onRejectedHeld?: () => void;
+  /**
+   * #136: a plain ack-on-take delivery tracked as a mention is
+   * (`trackedMentionDeliveries`, keyed by this id): its "ack" settles the
+   * promise `deliverMessage` returned, so core acks it only then.
+   */
+  custodyId?: string;
+  /** #proj-runtime:#107: a held agent's delivery trial: routed past the hold's gates. */
+  custodyTrial?: boolean;
+}
+
+/** #136: the key a tracked delivery (a mention, or a plain ack-on-take one) is kept under. */
+function trackedDeliveryId(context: DeliveryTraceContext): string | undefined {
+  return context.mentionDelivery?.occurrenceId ?? context.custodyId;
+}
+
+/**
+ * #proj-runtime:#107: a held agent's delivery trial (docs/contracts/agent-delivery-hold.md):
+ * the server's delivery written past the hold, its ack waiting for the verdict.
+ */
+interface CustodyTrial {
+  key: ProviderLimitCredentialKey;
+  custodyId: string;
+  message: AgentMessage;
+  /** The server's callbacks for the delivery (its held rejection). */
+  context: DeliveryTraceContext;
+  /** Settles the promise `deliverMessage` returned: true acks it. */
+  settle: (taken: boolean) => void;
+  /** Before the write: the turn it starts begins at or after this. */
+  beganAtMs: number;
+  writtenAtMs: number | null;
+  processInstanceId: string;
+  /** Taken after this invalid record expired (`credentialProbation`). */
+  expired?: CredentialInvalidRecord;
 }
 
 interface TrackedMentionDelivery {
@@ -1982,26 +2002,6 @@ interface TrackedMentionDelivery {
   toldProcessInstanceId?: string;
 }
 
-interface PendingServerWake {
-  wakeRequestId: string;
-  itemId: string;
-  appId: string;
-  sourceRef: { kind: string; id: string; revision?: string };
-  pendingAppItems: number;
-  requestedAtMs: number;
-  // Captured when the wake is first parked, so an offline resend still joins
-  // the trace of the flow that created it.
-  traceparent?: string;
-}
-
-/**
- * Deterministic per (agent, inbox item): a duplicate fire, a resend after
- * reconnect, or a re-fire after a daemon restart all carry the same id, so the
- * Server can replay its outcome instead of dispatching twice.
- */
-function serverWakeRequestId(agentId: string, itemId: string): string {
-  return createHash("sha256").update(`${agentId}\n${itemId}`).digest("hex").slice(0, 32);
-}
 
 /**
  * Progress kinds that prove the limited model is producing output again
@@ -2021,25 +2021,17 @@ const RATE_LIMIT_BACKOFF_CLEARING_PROGRESS: ReadonlySet<string> = new Set([
 // The provider-limit delay policy is shared with the OAR host (runtimeErrorDeliveryPolicy.ts).
 export { providerLimitBackoffDelayMs, QUOTA_RESET_BACKOFF_MAX_MS } from "./runtimeErrorDeliveryPolicy";
 
-/**
- * The launch fields of a feedback request's `sessionLookup` as the config the
- * session lookup reads (runtime, the env vars its session directory derives
- * from, the session id). Nothing else of a config is used there.
- */
-function agentConfigForSessionLookup(lookup: FeedbackTranscriptSessionLookup): AgentConfig {
-  return {
-    name: "",
-    displayName: null,
-    description: null,
-    serverUrl: "",
-    authToken: "",
-    runtime: lookup.runtime,
-    model: lookup.model,
-    runtimeConfig: null,
-    reasoningEffort: null,
-    envVars: lookup.sessionHomeEnv,
-    sessionId: lookup.sessionId,
-  } as AgentConfig;
+/** The agent's last launch on this daemon run, after its process is gone, and why it is gone. */
+interface LastLaunch {
+  launchId: string;
+  endedAs: "idle" | "stopped" | "crashed";
+}
+
+/** A park's wait in words, for the agent's status ("1 hour", "4 hours", "1 day"). */
+function formatWakeLoopParkWait(ms: number): string {
+  const hours = Math.max(1, Math.round(ms / 3_600_000));
+  if (hours >= 24) return "1 day";
+  return hours === 1 ? "1 hour" : `${hours} hours`;
 }
 
 export class AgentProcessManager {
@@ -2058,14 +2050,66 @@ export class AgentProcessManager {
    */
   private readonly activitySink: ActivitySink = new LegacyActivitySink({
     sendToServer: (msg) => this.sendToServer(msg),
-    nextClientSeq: (agentId) => this.lifecycleRecords.nextActivityClientSeq(agentId),
+    nextClientSeq: (agentId) => this.sessionState.nextClientSeq(agentId),
     daemonInstanceId: () => this.daemonInstanceId,
     recordEvent: (name, attrs, status) => this.recordDaemonEvent(name, attrs, status),
     now: () => Date.now(),
+    deliveryHold: (agentId) => {
+      // #136: every frame reads the hold; the stated hold follows it.
+      this.queueCustodySync(agentId);
+      return this.currentDeliveryHold(agentId);
+    },
+    waitNotice: (agentId) => this.currentWaitNotice(agentId),
   });
   private agentStarts: AgentStartCoordinator;
   private agentStartDispatch: AgentStartDispatchProjection;
   private startingInboxes = new AgentStartPendingDeliveryBuffer();
+  /** #136: this connection's server reads delivery holds (SERVER_CAPABILITY_DELIVERY_HOLD_V1). */
+  private serverReadsDeliveryHolds = false;
+  /** #136: counts capable connections, so a release sent on an earlier one is sent again after the next ready. */
+  private deliveryHoldConnection = 0;
+  private custodyShuttingDown = false;
+  /** #136: the hold each agent has stated to the server (`agent:delivery:hold` held). */
+  private readonly custodyHolds = new Map<string, {
+    reason: DeliveryHoldReason;
+    untilMs: number | null;
+    launchId: string | null;
+    /** #proj-runtime:#107: the sign-in it holds on (its trial breaker's). */
+    key: ProviderLimitCredentialKey;
+    /** #107: the `nextTrialAtMs` last stated (null: not stated yet). */
+    nextTrialAtMs: number | null;
+    /** #107: stated for a post-expiry trial (no ledger record holds it): kept until that trial's verdict. */
+    probation?: boolean;
+    /** #proj-runtime:#106: a ledger release ended it while it could not be synced (disconnected): its `releaseCause`. */
+    ledgerRelease?: AgentDeliveryHoldReleaseCause;
+  }>();
+  /** #proj-runtime:#107: one delivery-trial breaker per sign-in with a stated hold (oarDeliveryCustody.ts). */
+  private readonly trialBreakers = new Map<ProviderLimitCredentialKey, DeliveryTrialBreaker>();
+  private readonly custodyTimings: Omit<DeliveryCustodyTimings, "pendingRenewMs">;
+  /** #107: the delivery each held agent is trying its sign-in with, until the verdict. */
+  private readonly custodyTrials = new Map<string, CustodyTrial>();
+  /**
+   * #107: sign-ins whose invalid record ran out (released `expired`) and that
+   * nothing has proven since: the next delivery to an agent on one is a trial
+   * (Tenny: the first real request that fails is held again, not dropped as
+   * an ordinary error). The record that expired, by key.
+   */
+  private readonly credentialProbation = new Map<ProviderLimitCredentialKey, CredentialInvalidRecord>();
+  /** #136: releases since the last ready (`sentOn`: the connection it was sent on, null while disconnected). */
+  private readonly custodyUnsentReleases = new Map<string, { reason: DeliveryHoldReason; releaseCause: AgentDeliveryHoldReleaseCause; launchId: string | null; sentOn: number | null }>();
+  /**
+   * #proj-runtime:#106: set while a ledger release is applied (`onProviderLimitChange`):
+   * a stated hold that ends meanwhile ended on the ledger's evidence (its `releaseCause`).
+   */
+  private custodyLedgerRelease: AgentDeliveryHoldReleaseCause | null = null;
+  /** #136: what settles the promise `deliverMessage` returned for a plain ack-on-take delivery, by custody id. */
+  private readonly custodyWaiters = new Map<string, (taken: boolean) => void>();
+  private readonly custodyHoldTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private custodyRenewTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly custodySyncQueued = new Set<string>();
+  /** #136: transient deliveries a route dropped (not acked to an ack-on-take server). */
+  private readonly droppedTransients = new WeakSet<AgentMessage>();
+  private readonly custodyPendingRenewMs: number = AGENT_DELIVERY_PENDING_RENEW_MS;
   /**
    * Daemon-local coalescing only. Durable authority is the Server occurrence
    * row; an unacked pending row is replayed with the same occurrence id after
@@ -2075,20 +2119,31 @@ export class AgentProcessManager {
   /** Per-turn Activity overview records (task #17), keyed by agent id so they survive process exit. */
   private readonly turnSummaries = new TurnSummaryTracker();
   /**
-   * Each agent's latest provider quota reading (Claude `rate_limit_event`).
-   * Quota is account state, so it outlives a process and is kept across
-   * launches; it is dropped with the agent's workspace.
-   */
-  readonly providerQuota = new ProviderQuotaState({
-    now: () => this.clockNow(),
-    recordEvent: (name, attrs) => this.recordDaemonEvent(name, attrs),
-  });
-  /**
    * task #9: the identity of an idle agent being restarted for a delivery,
    * between dropping its restart snapshot and its new process existing, so a
    * tracked mention arriving in that window is matched instead of rejected.
    */
   private readonly restartingIdentities = new Map<string, { launchId: string | null; sessionId: string | null }>();
+  /**
+   * The launch id of the agent's last process on this daemon run, kept after
+   * the process record is removed. A server guarding the agent by launch
+   * drops a frame without a launch id, so the frames about a launch that just
+   * ended (its idle status, a probe answer while no process exists) carry it.
+   * Replaced by the next process; dropped when a start for another launch
+   * begins, so no frame of a new launch carries it. `endedAs` is why the
+   * process is gone, recorded where that is decided: "idle" only once the
+   * daemon reports the agent idle after a clean exit (it restarts at its next
+   * message); "stopped" or "crashed" otherwise.
+   */
+  private readonly accountUsageReads = new Set<string>();
+  private readonly lastAccountUsageCheckMs = new Map<string, number>();
+  private readonly quotaHoldRecheck: { intervalMs: number; deliveryCooldownMs: number };
+  /** The prober and quota re-check listener this host registered (credentialTrials.ts; removed at `stopAll`). */
+  private readonly credentialTrialHooks: Array<() => void> = [];
+  private readonly readAccountUsageForQuotaReset:
+    | ((input: { provider: RuntimeAccountUsageProvider; config: AgentConfig }) => Promise<AccountUsageSnapshot>)
+    | null;
+  private readonly lastLaunchByAgent = new Map<string, LastLaunch>();
   /** Monotonic ordering counter for launch phase-5/6 exported rows (audit only, not a pairing key). */
   private launchTransitionSeq = 0;
   private noProcessResidencyTransitions = new AgentNoProcessResidencyTransitions();
@@ -2124,29 +2179,11 @@ export class AgentProcessManager {
   /** serverFeaturesGeneration when each agent's latest start config was taken (startAgent, then its spawn). */
   private readonly startConfigFeaturesGeneration = new Map<string, number>();
   /**
-   * task #1103 — one parked server wake per agent. An app-inbox item that is
-   * due for an agent with no local process and no in-memory restart snapshot
-   * is handed to the Server (which owns the config) instead of being retried
-   * locally. The slot is resent once per connect edge and cleared by the
-   * Server's outcome or by the agent starting for any reason.
-   */
-  private readonly pendingServerWakes = new Map<string, PendingServerWake>();
-  /**
    * task #925: agents whose next start answers a server wake for a due app
    * item. That start carries the item, so a runtime that defers empty starts
    * must still spawn for it.
    */
   private readonly serverWakeStartsOwed = new Map<string, string>();
-  /** See `reportStartFailure`. */
-  private readonly lastStartFailures = new Map<string, LastStartFailure>();
-  /**
-   * Reconciler step 11c: agents released for a config no host restarts
-   * itself (here: another runtime or host, or a new session from an idle
-   * snapshot; the OAR host: every spec stop). Shared with the OAR host. On
-   * this host's clock: its deadline is read by this host's refusal, and its
-   * deadline timer reports here (`reportSpecHandbackDeadline`).
-   */
-  readonly specHandbacks: SpecHandbacks;
   /**
    * Start timeouts in a row per agent. Unlike the spawn-fail backoff, which a
    * successful spawn resets, only startup readiness ends this streak: a start
@@ -2171,24 +2208,54 @@ export class AgentProcessManager {
    */
   private readonly lastSpawnOpenTasks = new Map<string, AgentStartOpenTasks>();
   /**
-   * RFC 071: launches accepted from server starts that have no final result
-   * yet, in acceptance order. A spawn settles every launch waiting here
-   * (folded starts become `supersededLaunchIds`); a spawn that fails or is
-   * cancelled before a process exists settles them all `not_spawned`.
+   * RFC 071 / task #1103: the server starts shared with the OAR host
+   * (serverStartLedgerService.ts): accepted launches that owe a final result,
+   * and the parked server wake per agent.
    */
-  private readonly acceptedLaunches = new Map<string, string[]>();
+  private readonly serverStartLedgerService: ServerStartLedgerService;
   private daemonApiKey: string;
   private serverUrl: string;
   private slockHome: string;
   private dataDir: string;
+  /**
+   * The agent workspaces shared with the OAR host (agentWorkspaceService.ts):
+   * scan, delete and full reset, file browsing and skills.
+   */
+  private readonly agentWorkspaceService: AgentWorkspaceService;
+  /**
+   * The reads of an agent's session shared with the OAR host
+   * (agentTranscriptService.ts): its transcript, a feedback report's
+   * transcript, View Context requests.
+   */
+  private readonly agentTranscriptService: AgentTranscriptService;
+  /**
+   * The reports about the agents shared with the OAR host
+   * (agentReportsService.ts): idle sessions and runtime profiles for the
+   * ready frame, the limits re-send, live CLI versions.
+   */
+  private readonly agentReportsService: AgentReportsService;
+  /**
+   * The runtime profile shared with the OAR host
+   * (agentRuntimeProfileService.ts): how one is built for an agent, and its
+   * pushes (session_init, turn_end, stop, the OAR host's sessions).
+   */
+  private readonly agentRuntimeProfileService: AgentRuntimeProfileService;
+  /**
+   * Where feedback attachments are signed and uploaded, shared with core
+   * (feedbackUploadService.ts); the transcript service's upload target.
+   */
+  private readonly feedbackUploadService: FeedbackUploadService;
   /** task #13: the standing prompt each Codex / Claude / … session runs on, on disk. */
   private standingPromptLedger: StandingPromptLedger;
   /** task #10: consecutive terminal compaction failures per Pi / Built-in session, on disk. */
   private compactionFailureLedger: SessionCompactionFailureLedger;
-  /** #proj-runtime:#80: last committed `(runtime, sessionId)` per agent on disk; shared with OAR host (core.ts). */
-  readonly lastSessions: LastSessionStore;
-  /** #proj-runtime:#80: one-shot note when an explicit config change interrupts an active turn; shared with OAR host (core.ts). */
-  readonly interruptedTurns: InterruptedTurnStore;
+  /**
+   * The per-agent session state both agent hosts share (agentSessionState.ts:
+   * session specs, config revisions, last sessions, interrupted turns, failed
+   * recycles, exit and stalled-replacement streaks, the activity client
+   * sequence). core.ts creates one for both hosts; on its own this host makes one.
+   */
+  private readonly sessionState: AgentSessionState;
   /** #proj-runtime:#80: reads/clears OAR session summaries on fresh starts and full workspace resets. */
   private readonly sessionSummaries: SessionSummaryStore;
   private runtimeSessionHomeDir: string;
@@ -2213,19 +2280,6 @@ export class AgentProcessManager {
    * sees no further Working→Idle edge, so the end of the drain gives it one.
    */
   private readonly drainRefusedIdleNotices = new Set<string>();
-  /**
-   * Reconciler step 7: the runtime and model each agent's last session
-   * started on (memory only); a start that would resume it on another
-   * runtime, or a Codex one on another model, opens a new session. Shared
-   * with the OAR host (core.ts).
-   */
-  readonly sessionSpecs = new SessionSpecMemory();
-  /**
-   * Reconciler step 11: the order of the configs the server sends each agent
-   * (`agent:config` revisions, `agent:start` configRevision). Shared with the
-   * core, which drops a stale push before any host sees it.
-   */
-  readonly configRevisions = new AgentConfigRevisions();
   /** task #1357 item 1: `agent:model_limits` `seq`, per daemon process. */
   private modelLimitsSeq = 0;
   /** Reads a runtime's descendants for the silent background task check (tests fake it). */
@@ -2234,15 +2288,12 @@ export class AgentProcessManager {
   private readonly backgroundTaskChecks = new Set<string>();
   /** RFC 070 §6.5: sessions marked for a warm recycle, and the stops the next start decides on (wakeRecycleWarm.ts). */
   private readonly warmRecycle = new WarmRecycleMarks();
-  /** #wg-ax:#3: prior sessions whose recycled replacement failed before startup readiness (shared with OarAgentHost). */
-  readonly wakeRecycleFailures = new WakeRecycleFailureMemory(() => this.clockNow());
   /** The cold-idle transcript read in flight per agent (reconcileColdIdle): at most one. */
   private readonly coldIdleChecks = new Map<string, Promise<ColdIdleOutcome>>();
   private readonly readSessionResumeFacts: SessionResumeFactsReader;
   private frozenClockMs: number | null = null;
   private driverResolver: (runtimeId: string) => RuntimeDriver;
-  private readonly oarSkills: OarSkillCatalog | null;
-  private defaultAgentEnvVarsProvider: ((config: Pick<AgentConfig, "runtime" | "model" | "envVars">) => Promise<Record<string, string> | null> | Record<string, string> | null) | null;
+  private readonly defaultAgentEnvVarsProvider: ((config: Pick<AgentConfig, "runtime" | "model" | "envVars">) => Promise<Record<string, string> | null> | Record<string, string> | null) | null;
   private tracer: Tracer;
   private stdinNotificationRetryMs: number;
   private readonly queuedInputSettleMs: number;
@@ -2258,17 +2309,16 @@ export class AgentProcessManager {
   private readonly exitingRuntimes = new Map<string, { runtimes: Set<RuntimeSession>; exited: Promise<void> }>();
   /**
    * Reconciler step 5, the orphan sweep: every runtime process this runner
-   * spawns, recorded in its machine dir until its exit is confirmed
-   * (`RuntimeProcessLedger`). Null until the machine dir is known.
+   * spawns, recorded in its machine dir until its exit is confirmed, shared
+   * with the OAR host (runtimeProcessLedgerService.ts).
    */
-  private runtimeProcessLedger: RuntimeProcessLedger | null = null;
-  /** `raft proc` jobs are this daemon's children too: never recorded (nor reaped) as runtimes. */
-  private procJobOwnsPid: ((pid: number) => boolean) | null = null;
-  /** The reap of what the previous daemon left running; every start waits for it. */
-  private orphanSweep: Promise<void> | null = null;
-  private orphanSweepPending = false;
-  private readonly orphanReapDeps: OrphanReapDeps;
-  private readonly runtimeProcessLedgerDeps: RuntimeProcessLedgerDeps;
+  private readonly runtimeProcessLedgerService: RuntimeProcessLedgerService;
+  /**
+   * #proj-raft-computer:#46: the provider-limit ledger shared with the OAR
+   * host (providerLimitLedgerService.ts); the lifecycle records keep their
+   * limits in its ledger.
+   */
+  private readonly providerLimitLedgerService: ProviderLimitLedgerService;
   private sessionReadyDeliveryRetryMs: number;
   private runtimeErrorDeliveryBackoffBaseMs: number;
   private runtimeErrorDeliveryBackoffMaxMs: number;
@@ -2292,6 +2342,8 @@ export class AgentProcessManager {
   private readonly wakeLoopGuard = new WakeLoopGuard();
   /** Messages the wake-loop guard holds for its backoff, by agent and message key. */
   private readonly wakeLoopHeld = new Map<string, Map<string, { message: AgentMessage; traceContext: DeliveryTraceContext; timer: AgentProcessTimer }>>();
+  /** #proj-runtime:#108: each parked message's trial timer, by agent and message key. */
+  private readonly wakeLoopParkTrials = new Map<string, Map<string, AgentProcessTimer>>();
   private readonly serverContext = new ServerContextLedger();
   /**
    * Per-agent lifecycle facts that outlive a single `AgentProcess`.
@@ -2309,26 +2361,26 @@ export class AgentProcessManager {
    * task #365: what the connected server advertised. `spawnErrorCapable`: it
    * counts a proven never-created child (`spawn_error`) in its own bounded
    * backoff; without it a failed spawn keeps today's crash reporting, which
-   * an older server's #1119 breaker relies on. `connectionEpochId`: the
-   * server's id for the current connection; an automatic start claimed
-   * against another one is stale.
+   * an older server's #1119 breaker relies on. The server's id for the
+   * current connection, against which a start's claim is checked, is the
+   * server-start ledger's (`isStaleClaim`).
    */
-  private serverStartContext: { spawnErrorCapable: boolean; connectionEpochId: string | null } = {
+  private serverStartContext: { spawnErrorCapable: boolean } = {
     spawnErrorCapable: false,
-    connectionEpochId: null,
   };
   private readonly runtimeProcessGate: RuntimeProcessGate | null;
   /** RFC 071: per agent, the start held for the server capability (cancelled by a stop). */
   private readonly capabilityHolds = new Map<string, CapabilityWait>();
   private readonly computerVersion: string | null;
-  private readonly workerUrl: string | null;
   private readonly fetchImpl: FetchLike;
-  /** View Context v0: send index, availability reports and context view requests (agentContextView/). */
+  /**
+   * View Context v0: send index, availability reports and context view
+   * requests (agentContextView/), shared with core; this host binds what it
+   * knows of the agents.
+   */
   private readonly contextView: AgentContextViewService;
   /** RFC 060: agents another host (the OAR host) runs; read by the transcript and runtime-profile reports. */
   private hostedSessions: HostedAgentSessions | null = null;
-  /** The last session each agent had on another host, past its end: View Context reads it as it reads a restart snapshot. */
-  private readonly lastHostedSessions = new Map<string, HostedAgentSession>();
   private readonly serverConnected: () => boolean;
   /** The server this daemon serves (core's authenticated machine context), or null when not known. */
   private readonly connectedServerId: () => string | null;
@@ -2414,6 +2466,8 @@ export class AgentProcessManager {
       /** Reconciler step 5: the runtime process ledger's process access (tests). */
       runtimeProcessLedger?: RuntimeProcessLedgerDeps;
       sessionReadyDeliveryRetryMs?: number;
+      /** #proj-runtime:#107: the delivery trials' waits (oarDeliveryCustody.ts); tests shorten them. */
+      deliveryCustody?: Partial<Omit<DeliveryCustodyTimings, "pendingRenewMs">>;
       runtimeErrorDeliveryBackoff?: {
         baseMs?: number;
         maxMs?: number;
@@ -2424,10 +2478,25 @@ export class AgentProcessManager {
       runtimeSessionHomeDir?: string;
       /** The wake-up notice's rows ask as the agent (agentCredentialProxy.fetchAgentApiAsAgent); tests fake it. */
       inboxRowsFetchAsAgent?: InboxRowsFetchAsAgent;
-      /** Skills from OAR's inventory (runtimeSkills/oarSkills.ts); unset: the folder scan only (tests). */
+      /**
+       * Skills from OAR's inventory (runtimeSkills/oarSkills.ts) for this
+       * host's own workspace service (tests); unset: none listed. A handed
+       * `agentWorkspaceService` brings its own.
+       */
       oarSkills?: OarSkillCatalog | null;
       /** Reconciler step 15: reads the account an agent's runtime signs in as; tests fake it. */
       credentialAccountReader?: CredentialAccountReader;
+      /**
+       * #proj-runtime:#95: reads live account usage windows after a used-up
+       * quota error that reported no `resetsAt` (e.g. legacy `kimi-sdk` / `grok`),
+       * mirroring the OAR host's `#proj-runtime:#75` lookup.
+       */
+      readAccountUsageForQuotaReset?: (input: {
+        provider: RuntimeAccountUsageProvider;
+        config: AgentConfig;
+      }) => Promise<AccountUsageSnapshot>;
+      /** #proj-runtime:#98: intervals for re-checking live account usage during a long `quota_exhausted` hold (tests shorten them). */
+      quotaHoldRecheck?: { intervalMs?: number; deliveryCooldownMs?: number };
       runtimeStartScheduler?: {
         maxConcurrentStarts?: number;
         minStartIntervalMs?: number;
@@ -2462,14 +2531,111 @@ export class AgentProcessManager {
       /** The cold-idle check's session facts read (wakeSessionRecycle.ts); tests fake it. */
       readSessionResumeFacts?: SessionResumeFactsReader;
       /**
-       * Reconciler step 10b: the exit streaks (crash and cap streaks, the
-       * early-crash record) both agent hosts share; core.ts creates one for
-       * both. One of this host's own by default.
+       * The per-agent session state both agent hosts share (agentSessionState.ts,
+       * including the exit streaks of reconciler step 10b); core.ts creates one
+       * for both. One of this host's own by default. Read on this host's clock.
        */
-      exitStreaks?: ExitStreaks;
+      sessionState?: AgentSessionState;
+      /**
+       * Reconciler step 5: the runtime process ledger and orphan sweep every
+       * agent host shares (runtimeProcessLedgerService.ts); core.ts creates
+       * one and starts it. One of this host's own by default. Reaps with this
+       * host's stop grace and reports through its trace.
+       */
+      runtimeProcessLedgerService?: RuntimeProcessLedgerService;
+      /**
+       * #proj-raft-computer:#46: the provider-limit ledger every agent host
+       * shares, and the release of the machine-shared sign-in on a
+       * credentials change (providerLimitLedgerService.ts); core.ts creates
+       * one. One of this host's own by default (on this host's sticky
+       * records). Releases on this host's clock, ends this host's waits and
+       * reports through its trace.
+       */
+      providerLimitLedgerService?: ProviderLimitLedgerService;
+      /**
+       * RFC 071 / task #1103: the server starts every agent host shares
+       * (serverStartLedgerService.ts): launches accepted from server starts
+       * that owe a final result, and the parked server wakes; core.ts creates
+       * one. One of this host's own by default. Sends on this host's server
+       * channel, frame counter and clock, and reports through its trace.
+       */
+      serverStartLedgerService?: ServerStartLedgerService;
+      /**
+       * The agent workspaces every agent host shares
+       * (agentWorkspaceService.ts): scan, delete and full reset, file
+       * browsing and skills; core.ts creates one. One of this host's own by
+       * default (on its data directory, server id, session state and
+       * `oarSkills`). Reads what this host holds of each agent and reports
+       * through its trace.
+       */
+      agentWorkspaceService?: AgentWorkspaceService;
+      /**
+       * The reads of an agent's session every agent host shares
+       * (agentTranscriptService.ts): its transcript, a feedback report's
+       * transcript, View Context requests; core.ts creates one. One of this
+       * host's own by default (on its data directory and Raft home). Reads
+       * the sessions this host holds, its settings and its context view.
+       */
+      agentTranscriptService?: AgentTranscriptService;
+      /**
+       * The reports about the agents every agent host shares
+       * (agentReportsService.ts): idle sessions and runtime profiles for the
+       * ready frame, the limits re-send, live CLI versions; core.ts creates
+       * one. One of this host's own by default. Reads this host's processes,
+       * restart snapshots and the other host's sessions it holds.
+       */
+      agentReportsService?: AgentReportsService;
+      /**
+       * The runtime profile every agent host shares
+       * (agentRuntimeProfileService.ts): how one is built, and its pushes;
+       * core.ts creates one. One of this host's own by default (on its data
+       * directory and Raft home). Reads the sessions this host holds, its
+       * runtime session home, its server connection and its tracer.
+       */
+      agentRuntimeProfileService?: AgentRuntimeProfileService;
+      /**
+       * Where feedback attachments are signed and uploaded
+       * (feedbackUploadService.ts); core.ts creates one. One of this host's
+       * own by default (on its server URL, key, `workerUrl`, fetch and
+       * tracer). This host's `setTracer` / `setMachineDir` reach it.
+       */
+      feedbackUploadService?: FeedbackUploadService;
+      /**
+       * View Context v0 (agentContextView/agentContextViewService.ts); core.ts
+       * creates one, reports availability after each `ready` and hands it the
+       * OAR host's sessions and sends. One of this host's own by default (on
+       * its Raft home, server URL, key, fetch and trace). This host binds what
+       * it knows of the agents, and feeds it its own starts, sends and
+       * server features.
+       */
+      agentContextViewService?: AgentContextViewService;
     },
   ) {
-    this.lifecycleRecords = new AgentLifecycleRecords<RuntimeErrorDeliveryBackoffState, RuntimeErrorFingerprintFenceState>(undefined, opts.exitStreaks);
+    this.slockHome = opts.slockHome ? path.resolve(opts.slockHome) : resolveRaftHome();
+    this.dataDir = opts.dataDir || resolveRaftHomePath("agents", this.slockHome);
+    this.sessionState = opts.sessionState ?? new AgentSessionState({ dataDir: this.dataDir });
+    this.sessionState.useClock(() => this.clockNow());
+    this.providerLimitLedgerService = opts.providerLimitLedgerService ?? new ProviderLimitLedgerService({ sticky: this.sessionState.exitStreaks.sticky });
+    this.providerLimitLedgerService.bindHost({
+      source: { host: "legacy" },
+      now: () => this.clockNow(),
+      endWaits: (key, record, cause) => this.endProviderLimitWaits(key, record, cause),
+      recordEvent: (name, attrs) => this.recordDaemonEvent(name, attrs),
+    });
+    this.serverStartLedgerService = opts.serverStartLedgerService ?? new ServerStartLedgerService();
+    this.serverStartLedgerService.bindHost({
+      send: (msg) => this.sendToServer(msg),
+      daemonInstanceId: () => this.daemonInstanceId,
+      nextClientSeq: (agentId) => this.activitySink.nextClientSeq(agentId),
+      now: () => this.clockNow(),
+      serverConnected: () => this.serverConnected(),
+      recordEvent: (name, attrs, status) => this.recordDaemonEvent(name, attrs, status),
+      sendInactiveStatus: (agentId, launchId) => this.sendAgentStatus(agentId, "inactive", launchId),
+    });
+    this.lifecycleRecords = new AgentLifecycleRecords<RuntimeErrorDeliveryBackoffState, RuntimeErrorFingerprintFenceState>(this.providerLimitLedgerService.ledger, this.sessionState.exitStreaks, {
+      stalledReplacementStreaks: this.sessionState.stalledReplacementStreaks,
+      activityClientSeqs: this.sessionState.activityClientSeqs,
+    });
     this.slockCliPath = opts.slockCliPath ?? "";
     // #proj-raft-computer:#46: limits the OAR host records or releases reach this host's agents.
     this.lifecycleRecords.providerLimitLedger.subscribe((change) => this.onProviderLimitChange(change));
@@ -2480,23 +2646,36 @@ export class AgentProcessManager {
     this.sendToServer = sendToServer;
     this.daemonApiKey = daemonApiKey;
     this.serverUrl = opts.serverUrl;
-    this.slockHome = opts.slockHome ? path.resolve(opts.slockHome) : resolveRaftHome();
     this.#appInboxForAgent = opts.appInboxForAgent ?? null;
     this.#onAgentWorkingToIdle = opts.onAgentWorkingToIdle ?? null;
     this.#onRuntimeAbsentLocalStop = opts.onRuntimeAbsentLocalStop ?? null;
     this.#reportThirdPartyEventsDelivered = opts.reportThirdPartyEventsDelivered ?? reportThirdPartyEventsDelivered;
     this.#detectedRuntimeCliVersion = opts.detectedRuntimeCliVersion ?? (() => undefined);
     this.#cachedRuntimeModels = opts.cachedRuntimeModels ?? (() => null);
-    this.dataDir = opts.dataDir || resolveRaftHomePath("agents", this.slockHome);
     this.standingPromptLedger = new StandingPromptLedger(this.dataDir, () => this.clockNow());
     this.compactionFailureLedger = new SessionCompactionFailureLedger(this.dataDir);
-    this.lastSessions = new LastSessionStore(this.dataDir, () => this.clockNow());
-    this.interruptedTurns = new InterruptedTurnStore(this.dataDir, () => this.clockNow());
     this.sessionSummaries = new SessionSummaryStore(sessionSummaryDir(this.slockHome));
     this.runtimeSessionHomeDir = opts.runtimeSessionHomeDir || os.homedir();
     this.readCredentialAccount = opts.credentialAccountReader ?? createCredentialAccountReader(ambientProcessEnv);
+    this.custodyTimings = { ...DEFAULT_DELIVERY_CUSTODY_TIMINGS, ...opts.deliveryCustody };
+    this.readAccountUsageForQuotaReset = opts.readAccountUsageForQuotaReset ?? null;
+    // An invalid sign-in is tried again with a live agent's account-usage read
+    // (credentialTrials.ts); a credential changed on disk to the same account
+    // has its quota hold read again.
+    const trials = credentialTrialsFor(this.lifecycleRecords.providerLimitLedger);
+    this.credentialTrialHooks.push(
+      trials.addProber((key) => this.credentialTrialProbe(key)),
+      trials.onQuotaRecheck((key) => {
+        for (const [agentId, ap] of this.agents) {
+          if (providerLimitCredentialKey(agentId, ap.config) === key) this.scheduleQuotaHoldRecheck(agentId, ap, { immediateOnDelivery: true });
+        }
+      }),
+    );
+    this.quotaHoldRecheck = {
+      intervalMs: Math.max(1, Math.floor(opts.quotaHoldRecheck?.intervalMs ?? QUOTA_HOLD_RECHECK_INTERVAL_MS)),
+      deliveryCooldownMs: Math.max(0, Math.floor(opts.quotaHoldRecheck?.deliveryCooldownMs ?? QUOTA_HOLD_RECHECK_ON_DELIVERY_COOLDOWN_MS)),
+    };
     this.driverResolver = opts.driverResolver || getDriver;
-    this.oarSkills = opts.oarSkills ?? null;
     this.defaultAgentEnvVarsProvider = opts.defaultAgentEnvVarsProvider || null;
     this.tracer = opts.tracer ?? noopTracer;
     this.daemonVersion = opts.daemonVersion?.trim() || null;
@@ -2505,30 +2684,132 @@ export class AgentProcessManager {
     this.readRuntimeDescendants = opts.readRuntimeDescendants ?? defaultRuntimeDescendantReader;
     this.readSessionResumeFacts = opts.readSessionResumeFacts ?? readRuntimeSessionResumeFacts;
     this.computerVersion = opts.computerVersion?.trim() || null;
-    this.workerUrl = opts.workerUrl?.trim() || null;
     this.fetchImpl = opts.fetchImpl ?? (daemonFetch as FetchLike);
+    this.feedbackUploadService = opts.feedbackUploadService ?? new FeedbackUploadService({
+      serverUrl: this.serverUrl,
+      daemonApiKey,
+      workerUrl: opts.workerUrl,
+      fetchImpl: this.fetchImpl,
+      tracer: this.tracer,
+    });
     this.inboxRows = new InboxRowsAsk({
       host: "legacy",
       fetchAsAgent: opts.inboxRowsFetchAsAgent ?? fetchAgentApiAsAgent,
       recordEvent: (name, attrs, status, parentTraceparent) => this.recordDaemonEvent(name, attrs, status, parentTraceparent),
     });
     this.connectedServerId = opts.connectedServerId ?? (() => null);
-    this.contextView = new AgentContextViewService({
+    this.agentWorkspaceService = opts.agentWorkspaceService ?? new AgentWorkspaceService({
+      dataDir: this.dataDir,
+      slockHome: this.slockHome,
+      connectedServerId: () => this.connectedServerId(),
+      oarSkills: opts.oarSkills ?? null,
+      sessionState: this.sessionState,
+    });
+    this.agentWorkspaceService.bindHost({
+      // Another host's (the OAR host's) session it holds counts as running here too.
+      holdsAgent: (agentId) => this.holdsAgentStart(agentId) || this.hostedSessions?.get(agentId) != null,
+      agentConfig: (agentId) => this.agents.get(agentId)?.config ?? this.lifecycleRecords.getRestartSnapshot(agentId)?.config ?? null,
+      forgetDeletedAgent: (agentId) => this.providerLimitLedgerService.providerQuota.forget(agentId),
+      forgetResetAgent: (agentId) => {
+        this.sessionSummaries.delete(agentId);
+        this.lastLaunchByAgent.delete(agentId);
+      },
+      recordEvent: (name, attrs, status) => this.recordDaemonEvent(name, attrs, status),
+    });
+    this.contextView = opts.agentContextViewService ?? new AgentContextViewService({
       raftHome: this.slockHome,
       connectedServerId: () => this.connectedServerId(),
       serverUrl: this.serverUrl,
       apiKey: daemonApiKey,
       fetchImpl: (url, init) => this.fetchImpl(url.toString(), init),
       sendToServer: (frame) => this.sendToServer(frame),
+      recordTrace: (name, attrs, status) => this.recordDaemonEvent(name, attrs, status),
+    });
+    this.contextView.bindHost({
       agentFacts: (agentId) => this.contextViewAgentFacts(agentId),
       runningAgentIds: () => [...this.agents.keys(), ...(this.hostedSessions?.agentIds() ?? [])],
-      recordTrace: (name, attrs, status) => this.recordDaemonEvent(name, attrs, status),
+    });
+    this.agentTranscriptService = opts.agentTranscriptService ?? new AgentTranscriptService({ dataDir: this.dataDir, slockHome: this.slockHome });
+    this.agentTranscriptService.bindHost({
+      heldSession: (agentId) => {
+        const agent = this.agents.get(agentId);
+        const idle = this.lifecycleRecords.getRestartSnapshot(agentId);
+        // RFC 060: an agent another host runs (the OAR host) is read the same way.
+        const hosted = !agent && !idle ? this.hostedSessions?.get(agentId) ?? null : null;
+        if (!agent && !idle && !hosted) return null;
+        return {
+          config: agent?.config ?? idle?.config ?? hosted?.config ?? null,
+          sessionId: agent?.sessionId || idle?.sessionId || hosted?.sessionId || null,
+          runtimeHomeDir: agent?.runtime.currentRuntimeHomeDir || null,
+          launchId: agent?.launchId || null,
+          processInstanceId: agent?.processInstanceId ?? null,
+        };
+      },
+      runtimeSessionHomeDir: () => this.runtimeSessionHomeDir,
+      machineDir: () => this.machineDir,
+      uploadTarget: () => this.feedbackUploadService.target(),
+      handleContextViewRequest: (frame) => this.contextView.handleRequest(frame),
+    });
+    this.agentRuntimeProfileService = opts.agentRuntimeProfileService ?? new AgentRuntimeProfileService({ dataDir: this.dataDir, slockHome: this.slockHome });
+    this.agentRuntimeProfileService.bindHost({
+      heldProfile: (agentId) => {
+        const running = this.agents.get(agentId);
+        if (running) {
+          return {
+            // Reconciler step 7: what is running, not what a rebind asked for
+            // (the process runs that from its next start, reconcileSpec).
+            config: { ...running.config, ...running.startedSpec.reported },
+            sessionId: running.sessionId,
+            launchId: running.launchId,
+            runtimeHomeDir: running.runtime.currentRuntimeHomeDir,
+            processInstanceId: running.processInstanceId,
+          };
+        }
+        const idle = this.lifecycleRecords.getRestartSnapshot(agentId);
+        if (idle) {
+          return { config: idle.config, sessionId: idle.sessionId, launchId: idle.launchId, runtimeHomeDir: null, processInstanceId: idle.processInstanceId };
+        }
+        // RFC 060: a session another host runs (the OAR host) that this host holds.
+        const hosted = this.hostedSessions?.get(agentId);
+        if (hosted) {
+          return { config: hosted.config, sessionId: hosted.sessionId, launchId: hosted.launchId, runtimeHomeDir: null, processInstanceId: hosted.processInstanceId };
+        }
+        return null;
+      },
+      runningProcessInstanceId: (agentId) => this.agents.get(agentId)?.processInstanceId,
+      runtimeSessionHomeDir: () => this.runtimeSessionHomeDir,
+      sendToServer: (frame) => this.sendToServer(frame),
+      tracer: () => this.tracer,
+    });
+    this.agentReportsService = opts.agentReportsService ?? new AgentReportsService();
+    this.agentReportsService.bindHost({
+      processes: () => [...this.agents.entries()].map(([agentId, ap]) => ({
+        agentId,
+        runtime: ap.config.runtime,
+        perTurn: ap.driver.lifecycle.kind === "per_turn",
+        cliVersion: ap.runtimeCliVersion ?? ap.driver.launchedCliVersion ?? null,
+        launchId: ap.launchId,
+        modelLimitsReport: ap.modelLimitsReport,
+      })),
+      isRunning: (agentId) => this.agents.has(agentId),
+      restartSnapshots: () => this.lifecycleRecords.restartSnapshotEntries(),
+      // RFC 060: the OAR host's sessions this host holds.
+      hostedAgentIds: () => this.hostedSessions?.agentIds() ?? [],
+      runtimeProfileReport: (agentId) => this.agentRuntimeProfileService.report(agentId),
     });
     this.serverConnected = opts.serverConnected ?? (() => true);
     this.queuedInputSettleMs = Math.max(0, Math.floor(opts.queuedInputSettleMs ?? QUEUED_INPUT_SETTLE_MS));
-    this.specHandbacks = new SpecHandbacks(() => this.clockNow(), {
-      deadlineMs: opts.specHandbackDeadlineMs,
-      onDeadline: (agentId) => this.reportSpecHandbackDeadline(agentId),
+    // Track A: the spawn config, the spec handbacks (step 11c) and the
+    // in-process count live on the shared session state; this host binds
+    // what in them is its own (agentSessionState.ts).
+    this.sessionState.bindHost({
+      serverUrl: () => this.serverUrl,
+      defaultAgentEnvVars: this.defaultAgentEnvVarsProvider,
+      ensureRunnerCredential: (agentId, config) => this.ensureManagedRunnerCredential(agentId, config),
+      recordEvent: (name, attrs, status) => this.recordDaemonEvent(name, attrs, status),
+      inProcessAgentCount: () => this.inProcessAgentCount(),
+      specHandbackDeadlineMs: opts.specHandbackDeadlineMs,
+      reportSpecHandbackDeadline: (agentId) => this.reportSpecHandbackDeadline(agentId),
     });
     this.stdinNotificationRetryMs = Math.max(
       0,
@@ -2538,8 +2819,12 @@ export class AgentProcessManager {
       graceMs: Math.max(0, Math.floor(opts.stopKill?.graceMs ?? AGENT_STOP_KILL_GRACE_MS)),
       confirmMs: Math.max(0, Math.floor(opts.stopKill?.confirmMs ?? AGENT_STOP_KILL_CONFIRM_MS)),
     };
-    this.orphanReapDeps = { graceMs: this.stopKill.graceMs, confirmMs: this.stopKill.confirmMs, ...opts.orphanReap };
-    this.runtimeProcessLedgerDeps = opts.runtimeProcessLedger ?? {};
+    this.runtimeProcessLedgerService = opts.runtimeProcessLedgerService ?? new RuntimeProcessLedgerService();
+    this.runtimeProcessLedgerService.bindHost({
+      orphanReap: { graceMs: this.stopKill.graceMs, confirmMs: this.stopKill.confirmMs, ...opts.orphanReap },
+      ledger: opts.runtimeProcessLedger ?? {},
+      recordEvent: (name, attrs, status) => this.recordDaemonEvent(name, attrs, status),
+    });
     this.sessionReadyDeliveryRetryMs = Math.max(
       0,
       Math.floor(opts.sessionReadyDeliveryRetryMs ?? SESSION_READY_DELIVERY_RETRY_DELAY_MS),
@@ -2694,6 +2979,7 @@ export class AgentProcessManager {
 
   setTracer(tracer: Tracer): void {
     this.tracer = tracer;
+    this.feedbackUploadService.setTracer(tracer);
   }
 
   setCliTransportTraceDir(traceDir: string | null): void {
@@ -2702,88 +2988,7 @@ export class AgentProcessManager {
 
   setMachineDir(machineDir: string | null): void {
     this.machineDir = machineDir;
-  }
-
-  /**
-   * Reconciler step 5: the runner's machine dir is known (its lock is held):
-   * open the ledger of spawned runtime processes and reap what a previous
-   * daemon left in it. Independent of local tracing: runtimes spawn detached
-   * whether or not traces are written. Once per manager.
-   */
-  startRuntimeProcessLedger(machineDir: string): void {
-    if (!this.runtimeProcessLedger) this.startOrphanSweep(machineDir);
-  }
-
-  /** `raft proc` (procJobs.ts): the agent's recorded runtime processes, as the runtime ledger has them. */
-  runtimeProcessesForAgent(agentId: string): Array<{ pid: number; startIdentity: string; launchId: string | null }> {
-    return (this.runtimeProcessLedger?.recordsForAgent(agentId) ?? [])
-      .map((record) => ({ pid: record.pid, startIdentity: record.startIdentity, launchId: record.launchId }));
-  }
-
-  /** `raft proc` (procJobs.ts): which children of this daemon are jobs, not runtimes. */
-  setProcJobPidFilter(ownsPid: ((pid: number) => boolean) | null): void {
-    this.procJobOwnsPid = ownsPid;
-  }
-
-  /**
-   * Reconciler step 5: reap the runtimes a previous daemon of this runner
-   * left running (a crash, a SIGKILL): their groups outlive it. Runs in the
-   * background from the moment the machine dir is known, before any start;
-   * every start, on either host, waits for it (`runtimeExited`).
-   */
-  private startOrphanSweep(machineDir: string): void {
-    const ledger = RuntimeProcessLedger.inMachineDir(machineDir, {
-      ...this.runtimeProcessLedgerDeps,
-      isForeignChild: (pid) => this.procJobOwnsPid?.(pid) ?? false,
-    });
-    this.runtimeProcessLedger = ledger;
-    // A `raft proc` job an older record names is adopted by the job manager, never reaped here.
-    const leftover = filterProcJobsFromRuntimeRecords(machineDir, ledger.takeLeftover());
-    if (leftover.length === 0) {
-      ledger.keep([]);
-      return;
-    }
-    this.orphanSweepPending = true;
-    this.orphanSweep = reapRecordedOrphans(leftover, this.orphanReapDeps).then((result) => {
-      // What could not be confirmed gone stays recorded for the next daemon.
-      ledger.keep(result.stillAlive);
-      this.recordDaemonEvent("daemon.agent.orphan.reaped", {
-        recorded_count: result.recorded,
-        reaped_count: result.reaped.length,
-        escalated_count: result.escalated.length,
-        still_alive_count: result.stillAlive.length,
-        skipped_count: result.skipped,
-        pids: result.reaped.join(","),
-        still_alive_pids: result.stillAlive.map((record) => record.pid).join(","),
-        agent_count: new Set(leftover.map((record) => record.agentId)).size,
-      }, result.stillAlive.length > 0 ? "error" : "ok");
-      if (result.reaped.length > 0 || result.stillAlive.length > 0) {
-        logger.warn(`[Slock Daemon] Reaped ${result.reaped.length} runtime process(es) a previous daemon left running`
-          + `${result.stillAlive.length > 0 ? `; ${result.stillAlive.length} not seen to exit` : ""}`);
-      }
-    }).finally(() => {
-      this.orphanSweepPending = false;
-    });
-  }
-
-  /**
-   * Daemon stop, after every agent stopped: the orphan sweep and every
-   * ledger update still reading process identities have written the ledger,
-   * so nothing writes into the machine dir once the stop resolves.
-   */
-  async settleRuntimeProcessLedger(): Promise<void> {
-    await this.orphanSweep?.catch(() => {});
-    await this.runtimeProcessLedger?.settled();
-  }
-
-  /** Reconciler step 5: an OAR session of the agent opened; its runtime (whose pid OAR keeps) is recorded. */
-  noteOarRuntimeOpened(agentId: string, launchId: string | null): void {
-    void this.runtimeProcessLedger?.recordUnrecordedChildren({ agentId, launchId });
-  }
-
-  /** Reconciler step 5: an OAR session of the agent was disposed; its runtime's record goes once it is gone. */
-  noteOarRuntimeClosed(agentId: string): void {
-    void this.runtimeProcessLedger?.pruneGone(agentId);
+    this.feedbackUploadService.setMachineDir(machineDir);
   }
 
   private assertStartPendingDeliveryInvariants(context: string): void {
@@ -3237,6 +3442,7 @@ export class AgentProcessManager {
   private resetRuntimeErrorCloseStreakAfterModelOutput(agentId: string, ap: AgentProcess, progressKind: string, fromSubagent: boolean): void {
     if (fromSubagent || !RATE_LIMIT_BACKOFF_CLEARING_PROGRESS.has(progressKind)) return;
     ap.modelOutputObserved = true;
+    ap.turnModelOutputObserved = true;
     // Reconciler step 12: the runtime can use its model after all.
     this.lifecycleRecords.exitStreaks.sticky.forgetUnusableModel(agentId);
     this.lifecycleRecords.deleteResumedEarlyCrashStreak(agentId);
@@ -3333,7 +3539,7 @@ export class AgentProcessManager {
       inbox: { wakes: Boolean(wake), pending: pending.length > 0 },
       credential: {
         invalid: Boolean(this.credentialInvalidHold(agentId, ap.config)),
-        limitUntilMs: this.lifecycleRecords.getProviderLimit(providerLimitCredentialKey(agentId, ap.config), nowMs)?.untilMs ?? null,
+        limitUntilMs: this.lifecycleRecords.getProviderLimit(providerLimitCredentialKey(agentId, ap.config), nowMs, providerLimitPoolForAgent(agentId, ap.config))?.untilMs ?? null,
       },
       nowMs,
       session: {
@@ -3383,13 +3589,38 @@ export class AgentProcessManager {
     return { config: this.buildRestartSafeConfig(ap.config, sessionId), sessionId, launchId: ap.launchId, processInstanceId: ap.processInstanceId };
   }
 
+  /**
+   * #proj-runtime:#118: a process that never started because its runtime's
+   * CLI is not on this Computer reads as that, not "Crashed (exit code -2)":
+   * the spawn of a command by name failed with ENOENT and the name is on no
+   * directory of the PATH the spawn got (the agent's, else the daemon's;
+   * relative entries from the agent's workspace). Anything else that ends in
+   * ENOENT (a missing working directory, a command given by path) keeps the
+   * crash text. Off Windows only: there the launch resolves the CLI before
+   * spawning and fails with its own sentence.
+   */
+  private missingRuntimeCliDetail(agentId: string, ap: AgentProcess): string | null {
+    if (process.platform === "win32" || !isSpawnSyscall(ap.spawnErrorSyscall) || ap.spawnErrorCode !== "ENOENT") return null;
+    const command = ap.spawnErrorPath;
+    if (!command || command.includes("/")) return null;
+    try {
+      if (findOnPosixSpawnPath(command, runtimeSpawnBasePath(ap.config), path.join(this.dataDir, agentId)) !== null) return null;
+    } catch {
+      return null;
+    }
+    return missingRuntimeCliText(ap.config.runtime || "claude", command);
+  }
+
   /** Reconciler step 10a: what the close path does with `planExit`'s plan. */
   private actOnExitPlan(agentId: string, ap: AgentProcess, plan: ExitPlan, exit: ExitActionContext): void {
     if (ap.recycledFromSessionId && plan.kind !== "stopped") {
       this.recordFailedWakeRecycleStart(agentId, ap.recycledFromSessionId, ap.config.runtime ?? "claude", plan.kind, ap.launchId);
     }
     const closeBeforeTurnBoundary = !exit.turnBoundarySatisfied;
-    const crashActivity = buildClaudeStartupCrashActivity(ap, closeBeforeTurnBoundary, summarizeCrash(exit.finalCode, exit.finalSignal), exit.finalCode);
+    const missingCli = this.missingRuntimeCliDetail(agentId, ap);
+    const crashActivity = missingCli !== null
+      ? { detail: missingCli, detailKind: "runtime_crashed" as const }
+      : buildClaudeStartupCrashActivity(ap, closeBeforeTurnBoundary, summarizeCrash(exit.finalCode, exit.finalSignal), exit.finalCode);
     const crashRuntimeError = () => buildClaudeStartupCrashRuntimeError(ap, closeBeforeTurnBoundary, exit.finalCode);
     const reason = exit.crashReason;
 
@@ -3503,9 +3734,12 @@ export class AgentProcessManager {
     if (terminalFailureDetail) {
       if (plan.kind !== "startup_timeout" && plan.kind !== "startup_request_error") {
         const { detail: visibleDetail, entries: visibleEntries } = buildBoundedVisibleCrashProjection(terminalFailureDetail.detail, terminalFailureDetail.entries);
+        // Reported as an error, not idle (a zero-evidence turn's clean exit above marked it idle).
+        this.markLastLaunchEnded(agentId, ap.launchId, "crashed");
         this.broadcastActivity(agentId, "error", visibleDetail, visibleEntries, ap.launchId, "runtime_error", undefined, undefined, crashRuntimeError());
       }
     } else if (plan.kind !== "startup_request_error") {
+      this.markLastLaunchEnded(agentId, ap.launchId, "crashed");
       this.broadcastActivity(agentId, "offline", crashActivity.detail, [], ap.launchId, crashActivity.detailKind, undefined, undefined, crashRuntimeError());
     }
   }
@@ -3532,7 +3766,10 @@ export class AgentProcessManager {
       // #proj-runtime:#66: its queued message waits for a used-up quota: that is the status, not idle.
       const heldLimit = this.providerLimitHeldStatusFor(agentId, ap.config, ap.providerLimitErrorActivity);
       if (heldLimit) this.broadcastProviderLimitHeldStatus(agentId, heldLimit);
-      else this.broadcastActivity(agentId, "online", "Process idle", [], undefined, "idle");
+      else {
+        this.markLastLaunchIdle(agentId, ap.launchId);
+        this.broadcastActivity(agentId, "online", "Process idle", [], ap.launchId, "idle");
+      }
       this.notifyAgentWorkingToIdle(agentId);
       return;
     }
@@ -3575,7 +3812,9 @@ export class AgentProcessManager {
           return;
         }
         this.lifecycleRecords.setRestartSnapshot(agentId, snapshot);
-        this.broadcastActivity(agentId, "online", "Process idle", [], undefined, "idle");
+        const lastLaunchId = this.lastLaunchIdWithoutProcess(agentId);
+        this.markLastLaunchIdle(agentId, lastLaunchId);
+        this.broadcastActivity(agentId, "online", "Process idle", [], lastLaunchId, "idle");
       });
       return;
     }
@@ -3594,7 +3833,7 @@ export class AgentProcessManager {
       // host. No restart state is kept: the next delivery finds no process
       // and the server starts the agent, which the host router places.
       this.lifecycleRecords.deleteRestartSnapshot(agentId);
-      this.specHandbacks.mark(agentId);
+      this.sessionState.specHandbacks.mark(agentId);
       this.recordDaemonEvent("daemon.agent.spec_restart_handed_to_server", { agentId, launchId: ap.launchId || undefined, stage: "close" });
       logger.info(`[Agent ${agentId}] Stopped for a new runtime or host; the server starts it at its next message`);
     } else {
@@ -3742,7 +3981,7 @@ export class AgentProcessManager {
     // count 1 at every hand-off and never pause; the daemon counted them, and
     // `runtime_repeated_failure` pauses at this first report.
     const reason = reportedStickyFailureReason("runtime_repeated_failure", this.serverCountsStickyReasons);
-    this.reportStartFailure(agentId, ap.launchId, { reason, detail, userMessage: detail }, ap.config.model);
+    this.serverStartLedgerService.reportStartFailure(agentId, ap.launchId, { reason, detail, userMessage: detail }, ap.config.model);
     const { requiredAction: _requiredAction, ...runtimeError } = buildRuntimeErrorActivityDiagnostic(ap.lastRuntimeError || detail, { reasonProvenance: "daemon_fallback", nativeReasonPresent: false });
     const lastError = exit.failureDetail?.detail ?? ap.lastRuntimeError;
     this.broadcastActivity(
@@ -3842,7 +4081,7 @@ export class AgentProcessManager {
     }
     const credentialInvalid = credentialInvalidReasonOf(message);
     if (!credentialInvalid) {
-      this.broadcastActivity(agentId, "error", this.formatVisibleRuntimeErrorMessage(ap, message), [], undefined, "runtime_error");
+      this.broadcastActivity(agentId, "error", ap.lastRuntimeErrorVisibleDetail ?? this.formatVisibleRuntimeErrorMessage(ap, message), [], undefined, "runtime_error");
       return;
     }
     const visible = credentialInvalidVisibleError(ap, credentialInvalid, message);
@@ -4260,6 +4499,7 @@ export class AgentProcessManager {
         gate: long.gate,
         reason: long.reason,
         held_ms: long.heldMs,
+        stage: long.stage,
       });
     }
     return reason;
@@ -4293,7 +4533,7 @@ export class AgentProcessManager {
   private agentRunnableFacts(agentId: string, ap: AgentProcess): AgentRunnableFacts {
     const ledger = this.lifecycleRecords.providerLimitLedger;
     const nowMs = Date.now();
-    const limit = ledger.hasAny() ? ledger.get(providerLimitCredentialKey(agentId, ap.config), nowMs) : undefined;
+    const limit = ledger.hasAny() ? ledger.get(providerLimitCredentialKey(agentId, ap.config), nowMs, providerLimitPoolForAgent(agentId, ap.config)) : undefined;
     return {
       // A failed spawn (the `error` of a `spawn` syscall) leaves no process, before its exit is seen.
       processAlive: ap.exit.kind === "live" && !ap.spawnNoProcess && !(ap.spawnError !== null && ap.spawnErrorSyscall?.startsWith("spawn") === true),
@@ -4323,6 +4563,8 @@ export class AgentProcessManager {
       facts: {
         turnEnded: this.isApmIdle(ap),
         backgroundTasks: ap.backgroundTasks.size,
+        // Workers run only beside an OAR-hosted parent (worker/workerHost.ts).
+        liveWorkers: 0,
         unconsumedStdin: ap.deliveryConsumption.snapshot().unconsumedDeliveries,
         queuedInputPending: ap.deliveryConsumption.queuedInputPending(Date.now(), this.queuedInputSettleMs),
         // A sub-agent result no turn has read yet is input too: Claude Code
@@ -4359,6 +4601,11 @@ export class AgentProcessManager {
   /** Reconciler step 13: the drain's progress now (the machine-wide one, or `agentId`'s); null when that drain does not hold. */
   drainProgress(agentId?: string): AgentDrainProgress | null {
     return this.drain.progress(agentId);
+  }
+
+  /** #140: every agent's quiet now, as a drain judges it, without a drain (read-only). */
+  quietNow(): AgentDrainProgress {
+    return this.computeDrainProgress(null);
   }
 
   /**
@@ -4473,29 +4720,8 @@ export class AgentProcessManager {
       ...this.agents.keys(),
       ...[...this.lifecycleRecords.restartSnapshotEntries()].map(([agentId]) => agentId),
       ...this.hostedSessions?.agentIds() ?? [],
-      ...this.lastHostedSessions.keys(),
+      ...this.contextView.lastHostedAgentIds(),
     ]);
-  }
-
-  /** RFC 060: a session of another host opened or took a newer start; View Context reads it as it does this host's agents. */
-  noteHostedContextViewSession(agentId: string, session: HostedAgentSession, enabled: boolean): void {
-    this.lastHostedSessions.set(agentId, session);
-    this.contextView.onAgentStart(agentId, enabled);
-  }
-
-  /** RFC 060: the Server accepted a message an agent of another host sent. */
-  noteHostedMessageCommitted(agentId: string, input: { messageId: string; route: "send" | "task_reply" }): void {
-    this.contextView.onMessageCommitted(agentId, input.messageId, input.route);
-  }
-
-  /** View Context v0: `agent:context_view_request` (answered by one result POST, never a frame). */
-  handleAgentContextViewRequest(frame: unknown): Promise<void> {
-    return this.contextView.handleRequest(frame);
-  }
-
-  /** View Context v0: after every `ready`, each running agent's availability again (the Server keeps only the latest). */
-  reportAgentContextViewAvailability(trigger: string): void {
-    this.contextView.reportAllRunning(trigger);
   }
 
   /** What the context view needs to know of an agent: its runtime, session and where its session files may be read. */
@@ -4505,7 +4731,7 @@ export class AgentProcessManager {
     // RFC 060: running on another host; or it ran there last, and its messages can still be viewed.
     // A snapshot here is newer: a start on the other host removes it (AgentHostRouter), one here removes `lastHosted`.
     const hosted = agent ? null : this.hostedSessions?.get(agentId) ?? null;
-    const lastHosted = agent || hosted || idle ? null : this.lastHostedSessions.get(agentId) ?? null;
+    const lastHosted = agent || hosted || idle ? null : this.contextView.lastHostedSession(agentId);
     // A running process's own runtime and model (a rebind may name others: reconcileSpec).
     const config = agent ? { ...agent.config, ...agent.startedSpec.reported } : hosted?.config ?? idle?.config ?? lastHosted?.config ?? null;
     const runtime = config?.runtime ?? null;
@@ -4612,14 +4838,6 @@ export class AgentProcessManager {
     return this.lastAppliedServerFeatures;
   }
 
-  /** What this process's runtime makes of the server features (serverFeatureChangeNeedsRestart). */
-  private serverFeaturesRuntimeFacts(ap: AgentProcess): { supportsSubagents: boolean; rotatesSessions: boolean } {
-    return {
-      supportsSubagents: ap.driver.supportsSubagents === true,
-      rotatesSessions: typeof ap.runtime.rotateSessionIfDue === "function",
-    };
-  }
-
   /**
    * The one reconcile entry for a live process (reconciler steps 6, 7, 8b
    * and 9): health first, then spec drift, then cold idle. A broken process
@@ -4692,8 +4910,8 @@ export class AgentProcessManager {
     if (runtimeChanged) {
       const effectiveDrift = drift.includes("runtime") ? drift : (["runtime", ...drift] as RuntimeSpecDriftKind[]);
       const foregroundBusy = ap.driver.lifecycle.kind === "per_turn"
-        || this.agentNotIdle(agentId, ap, { ignoreBackgroundTasks: true, ignoreUntoldInbox: true }) !== null;
-      if (foregroundBusy) this.interruptedTurns.write(agentId, effectiveDrift);
+        || this.agentNotIdle(agentId, ap, { ignoreBackgroundTasks: true, ignoreWorkers: true, ignoreUntoldInbox: true }) !== null;
+      if (foregroundBusy) this.sessionState.interruptedTurns.write(agentId, effectiveDrift);
       this.stopForSpecDrift(agentId, ap, effectiveDrift, trigger, undefined, foregroundBusy);
       return true;
     }
@@ -4714,7 +4932,20 @@ export class AgentProcessManager {
       ...(hasAgentConfigDrift ? { ignoreBackgroundTasks: true } : {}),
       ...(nextSessionTakesInbox ? { ignoreUntoldInbox: true } : {}),
     };
-    if (this.observeIdleHold(agentId, ap, "spec_restart", this.agentNotIdle(agentId, ap, idleOptions)) !== null) return true;
+    const notIdle = this.observeIdleHold(agentId, ap, "spec_restart", this.agentNotIdle(agentId, ap, idleOptions));
+    if (notIdle !== null) {
+      // #proj-runtime:#108: past its cap, a hold by bookkeeping alone ends.
+      if (!this.idleHolds.capped(agentId, "spec_restart") || !idleHoldCapRestarts(notIdle)) return true;
+      this.recordDaemonEvent("daemon.agent.idle_hold_cap_restart", {
+        agentId,
+        launchId: ap.launchId || undefined,
+        runtime: ap.config.runtime,
+        gate: "spec_restart",
+        reason: notIdle,
+        trigger,
+      });
+      this.idleHolds.forget(agentId, "spec_restart");
+    }
     this.stopForSpecDrift(agentId, ap, drift, trigger);
     return true;
   }
@@ -4736,7 +4967,7 @@ export class AgentProcessManager {
     if (ap.gatedSteering.expectedTerminationReason !== null) return { kind: "skipped", reason: "stopping" };
     const gate = this.coldIdleGateFor(agentId, ap);
     if (!gate.pass) {
-      if (gate.reason === "prior_recycle_start_failed" && this.wakeRecycleFailures.noteYield(agentId, ap.sessionId ?? ap.config.sessionId, "cold_idle")) {
+      if (gate.reason === "prior_recycle_start_failed" && this.sessionState.wakeRecycleFailures.noteYield(agentId, ap.sessionId ?? ap.config.sessionId, "cold_idle")) {
         this.recordDaemonEvent("daemon.agent.wake_recycle.yielded", {
           agentId,
           runtime: ap.config.runtime ?? "claude",
@@ -4771,7 +5002,7 @@ export class AgentProcessManager {
       // The version this process runs (its launch's, else the last detected,
       // latched), read only for a runtime with a floor.
       runtimeCliVersion: COLD_IDLE_RUNTIME_VERSION_FLOORS[ap.config.runtime ?? "claude"] ? this.runtimeCliVersionOf(ap) : undefined,
-      priorRecycleFailed: this.wakeRecycleFailures.hasFailed(agentId, ap.sessionId ?? ap.config.sessionId),
+      priorRecycleFailed: this.sessionState.wakeRecycleFailures.hasFailed(agentId, ap.sessionId ?? ap.config.sessionId),
       nowMs: this.clockNow(),
     });
   }
@@ -4820,7 +5051,7 @@ export class AgentProcessManager {
   private specDrift(ap: AgentProcess): RuntimeSpecDriftKind[] {
     if (ap.driver.lifecycle.kind === "per_turn") return [];
     const drift: RuntimeSpecDriftKind[] = runtimeSpecDrift(ap.startedSpec, runtimeSpecOf(ap.config));
-    if (serverFeaturesDrift(ap.sessionServerFeatures, pickAgentServerFeatures(ap.config), this.serverFeaturesRuntimeFacts(ap)).length > 0) drift.push("features");
+    if (serverFeaturesDrift(ap.sessionServerFeatures, pickAgentServerFeatures(ap.config)).length > 0) drift.push("features");
     if (ap.credentialAccountChanged) drift.push("credential_account");
     return drift;
   }
@@ -4886,7 +5117,7 @@ export class AgentProcessManager {
       // start waits for this process's exit (`exitingRuntimes`).
       logger.info(`[Agent ${agentId}] Stopping runtime for another runtime or host (${drift.join(", ")}; ${trigger}); the server starts it at its next message`);
       this.recordDaemonEvent("daemon.agent.spec_restart_handed_to_server", { agentId, launchId: ap.launchId || undefined, stage: "stop" });
-      this.specHandbacks.mark(agentId);
+      this.sessionState.specHandbacks.mark(agentId);
       void this.stopAgent(agentId, { silent: true });
       return;
     }
@@ -4993,8 +5224,9 @@ export class AgentProcessManager {
   }
 
   private clearRuntimeErrorDeliveryBackoff(ap: AgentProcess): void {
-    if (ap.runtimeErrorDeliveryBackoff.kind === "backing_off" && ap.runtimeErrorDeliveryBackoff.timer) {
-      clearTimeout(ap.runtimeErrorDeliveryBackoff.timer);
+    if (ap.runtimeErrorDeliveryBackoff.kind === "backing_off") {
+      if (ap.runtimeErrorDeliveryBackoff.timer) clearTimeout(ap.runtimeErrorDeliveryBackoff.timer);
+      if (ap.runtimeErrorDeliveryBackoff.recheckTimer) clearTimeout(ap.runtimeErrorDeliveryBackoff.recheckTimer);
     }
     ap.runtimeErrorDeliveryBackoff = createRuntimeErrorDeliveryBackoffState();
     ap.providerLimitErrorActivity = null;
@@ -5012,7 +5244,8 @@ export class AgentProcessManager {
   private providerLimitHeldStatus(agentId: string, ap: AgentProcess): ProviderLimitErrorActivity | null {
     const backoff = ap.runtimeErrorDeliveryBackoff;
     if (backoff.kind !== "backing_off" || this.runtimeErrorDeliveryBackoffRemainingMs(ap) <= 0 || !this.isApmIdle(ap)) return null;
-    if (!ap.providerLimitErrorActivity && ap.inbox.length === 0) return null;
+    // #proj-runtime:#85: a message it was told about and left unread does not run at the reset.
+    if (!ap.providerLimitErrorActivity && !this.hasUntoldInboxWork(ap)) return null;
     return this.providerLimitHeldStatusFor(agentId, ap.config, ap.providerLimitErrorActivity, backoff.reason);
   }
 
@@ -5033,7 +5266,7 @@ export class AgentProcessManager {
   ): ProviderLimitErrorActivity | null {
     if (!this.lifecycleRecords.hasProviderLimits()) return null;
     const now = this.clockNow();
-    const record = this.lifecycleRecords.getProviderLimit(providerLimitCredentialKey(agentId, config), now);
+    const record = this.lifecycleRecords.getProviderLimit(providerLimitCredentialKey(agentId, config), now, providerLimitPoolForAgent(agentId, config));
     if (!record || record.untilMs <= now || record.providerLimitKind !== "quota_exhausted") return null;
     if (reason !== undefined && record.reason !== reason) return null;
     if (own) return own;
@@ -5041,6 +5274,7 @@ export class AgentProcessManager {
     const detail = formatProviderLimitHeldDetail({
       ...(usableReset ? { resetsAt: record.resetsAt } : {}),
       ...(record.rateLimitType ? { rateLimitType: record.rateLimitType } : {}),
+      ...(record.modelWindow ? { modelWindow: record.modelWindow } : {}),
     });
     return {
       detail,
@@ -5057,7 +5291,7 @@ export class AgentProcessManager {
    * #proj-runtime:#66 (Tenny's condition for waiting until a reported
    * reset): a sign-in to another account on this Computer outside Raft (a
    * terminal `codex login` or `claude login`) ends the wait at once. A
-   * web login already does (`noteRuntimeCredentialsChanged`). Checked when a
+   * web login already does (`ProviderLimitLedgerService.noteRuntimeCredentialsChanged`). Checked when a
    * message arrives for an agent the limit holds: the account its credential
    * signs in as now against the one the limit was hit on. Only a known,
    * different account counts: the same account (a token refresh, a new login
@@ -5074,11 +5308,20 @@ export class AgentProcessManager {
     if (!config) return false;
     const now = this.clockNow();
     const key = providerLimitCredentialKey(agentId, config);
-    const record = this.lifecycleRecords.getProviderLimit(key, now);
+    const pool = providerLimitPoolForAgent(agentId, config);
+    const record = this.lifecycleRecords.getProviderLimit(key, now, pool);
     if (!record?.account || record.untilMs <= now) return false;
     if (credentialAccountCheck(record.account, this.credentialAccountAtStart(config)).check !== "account_changed") return false;
     const processCheck = ap ? this.credentialAccountCheckOf(ap) : null;
-    const released = this.releaseProviderLimit(key, record, "credentials_changed", processCheck?.restart ? { exceptAgentId: agentId } : {});
+    // The signed-in account on disk changed to another account: release every pool on this credential.
+    const releasedRecords = this.lifecycleRecords.providerLimitLedger.releaseMatching(key, "credentials_changed", { host: "legacy" }, () => true, now);
+    let liveBackoffsEnded = 0;
+    let cooldownsEnded = 0;
+    for (const releasedRecord of releasedRecords) {
+      const ended = this.endProviderLimitWaits(key, releasedRecord, "credentials_changed", processCheck?.restart ? { exceptAgentId: agentId } : {});
+      liveBackoffsEnded += ended.liveBackoffsEnded;
+      cooldownsEnded += ended.cooldownsEnded;
+    }
     this.recordDaemonEvent("daemon.agent.runtime_error_delivery_backoff.reset", {
       agentId,
       runtime: config.runtime,
@@ -5089,8 +5332,8 @@ export class AgentProcessManager {
       release_cause: "credentials_changed",
       credential_key_kind: providerLimitCredentialKeyKind(key),
       provider_limit_cleared: true,
-      shared_live_backoffs_ended: released.liveBackoffsEnded,
-      shared_cooldowns_ended: released.cooldownsEnded,
+      shared_live_backoffs_ended: liveBackoffsEnded,
+      shared_cooldowns_ended: cooldownsEnded,
       ...(processCheck ? { account_check: processCheck.check } : {}),
     });
     if (ap && processCheck?.restart) this.restartForCredentialAccount(agentId, ap, processCheck.check);
@@ -5131,15 +5374,18 @@ export class AgentProcessManager {
     ap.activityHeartbeat = { kind: "inactive" };
   }
 
-  /** `turnMessages` when these messages start a new turn (handed to an idle agent or a fresh process). */
-  private broadcastMessageReceivedActivity(agentId: string, turnMessages?: AgentMessage[]): void {
+  /**
+   * `turnMessages` when these messages start a new turn (handed to an idle agent or a fresh process).
+   * `leading`: rows shown at the start of that turn, after the previous turn's summary and before "Message received".
+   */
+  private broadcastMessageReceivedActivity(agentId: string, turnMessages?: AgentMessage[], leading: readonly TrajectoryEntry[] = []): void {
     const trigger = turnMessages
       ? turnTriggerFromMessages(turnMessages.filter((message) => !runtimeProfileNotificationFromMessage(message)))
       : undefined;
     const previousTurn = turnMessages
       ? this.turnSummaries.begin(agentId, Date.now(), trigger, this.agents.get(agentId)?.lastActivityKind === "error" ? "failed" : "unknown")
       : [];
-    this.broadcastActivity(agentId, "working", "Message received", previousTurn, undefined, "model_request_started", undefined, undefined, undefined, undefined, undefined, undefined, trigger);
+    this.broadcastActivity(agentId, "working", "Message received", [...previousTurn, ...leading], undefined, "model_request_started", undefined, undefined, undefined, undefined, undefined, undefined, trigger);
   }
 
   private toolActivityDetailKind(toolName: string): AgentActivityDetailKind {
@@ -5239,14 +5485,36 @@ export class AgentProcessManager {
     if (!liveActive && !(modelOutput && this.lifecycleRecords.hasProviderLimits())) return;
     const key = providerLimitCredentialKey(agentId, ap.config);
     const keyKind = providerLimitCredentialKeyKind(key);
-    const sharedRecord = keyKind === "shared" && modelOutput ? this.lifecycleRecords.getProviderLimit(key, this.clockNow()) : undefined;
-    const sharedLimitCleared = Boolean(sharedRecord && ap.runtimeProgress.currentTurnStartedAt >= sharedRecord.recordedAtMs);
+    const pool = providerLimitPoolForAgent(agentId, ap.config);
+    const nowMs = this.clockNow();
+    const turnStartedAtMs = ap.runtimeProgress.currentTurnStartedAt;
+    const matchingShared = keyKind === "shared" && modelOutput
+      ? this.lifecycleRecords.getProviderLimits(key, nowMs).filter((record) => providerLimitAppliesToPool(record, pool) && turnStartedAtMs >= record.recordedAtMs)
+      : [];
+    const sharedLimitCleared = matchingShared.length > 0;
     if (!liveActive && !sharedLimitCleared) return;
     const attempts = ap.runtimeErrorDeliveryBackoff.attempts;
     const reason = ap.runtimeErrorDeliveryBackoff.reason;
     this.clearRuntimeErrorDeliveryBackoff(ap);
     const providerLimitCleared = keyKind === "agent" ? this.lifecycleRecords.deleteProviderLimit(key) : sharedLimitCleared;
-    const released = sharedRecord && sharedLimitCleared ? this.releaseProviderLimit(key, sharedRecord, "model_output") : null;
+    let released: { liveBackoffsEnded: number; cooldownsEnded: number } | null = null;
+    if (sharedLimitCleared) {
+      const releasedRecords = this.lifecycleRecords.providerLimitLedger.releaseMatching(
+        key,
+        "model_output",
+        { host: "legacy" },
+        (record) => providerLimitAppliesToPool(record, pool) && turnStartedAtMs >= record.recordedAtMs,
+        nowMs,
+      );
+      let liveBackoffsEnded = 0;
+      let cooldownsEnded = 0;
+      for (const releasedRecord of releasedRecords) {
+        const ended = this.endProviderLimitWaits(key, releasedRecord, "model_output");
+        liveBackoffsEnded += ended.liveBackoffsEnded;
+        cooldownsEnded += ended.cooldownsEnded;
+      }
+      released = { liveBackoffsEnded, cooldownsEnded };
+    }
     this.recordDaemonEvent("daemon.agent.runtime_error_delivery_backoff.reset", {
       agentId,
       runtime: ap.config.runtime,
@@ -5263,28 +5531,10 @@ export class AgentProcessManager {
   }
 
   /**
-   * Deletes the credential's provider limit and ends the waits it armed, as
-   * if they had run out, through the same handlers their timers call: a live
-   * process's delivery backoff with the limit's deadline (held deliveries go
-   * to the process), and a closed agent's cooldown a close inside the limit
-   * held it in (`holdDeliveriesForProviderLimitBackoff`; it starts from its
-   * pending inbox). Only agents whose current config maps to `key`. No process
-   * is stopped or restarted.
-   */
-  private releaseProviderLimit(
-    key: ProviderLimitCredentialKey,
-    record: ProviderLimitBackoffRecord,
-    cause: ProviderLimitReleaseCause,
-    { exceptAgentId }: { exceptAgentId?: string } = {},
-  ): { liveBackoffsEnded: number; cooldownsEnded: number } {
-    this.lifecycleRecords.providerLimitLedger.release(key, cause, { host: "legacy" });
-    return this.endProviderLimitWaits(key, record, cause, { exceptAgentId });
-  }
-
-  /**
    * The waits a provider limit on `key` armed on this host end as if they had
-   * run out (`releaseProviderLimit`); the limit is already gone from the
-   * ledger (released here, or by the OAR host: `onProviderLimitChange`).
+   * run out (or shorten to any remaining applicable limit on `(key, pool)`);
+   * the limit is already gone from the ledger (released here, or by the OAR
+   * host: `onProviderLimitChange`).
    */
   private endProviderLimitWaits(
     key: ProviderLimitCredentialKey,
@@ -5294,6 +5544,7 @@ export class AgentProcessManager {
   ): { liveBackoffsEnded: number; cooldownsEnded: number } {
     let liveBackoffsEnded = 0;
     let cooldownsEnded = 0;
+    const nowMs = this.clockNow();
     const traceRelease = (agentId: string, config: AgentConfig, released: "live_backoff" | "cooldown") => {
       this.recordDaemonEvent("daemon.agent.runtime_error_delivery_backoff.reset", {
         agentId,
@@ -5310,7 +5561,24 @@ export class AgentProcessManager {
     for (const [agentId, ap] of [...this.agents]) {
       if (agentId === exceptAgentId) continue;
       if (providerLimitCredentialKey(agentId, ap.config) !== key) continue;
+      const pool = providerLimitPoolForAgent(agentId, ap.config);
+      if (!providerLimitAppliesToPool(record, pool)) continue;
       if (ap.runtimeErrorDeliveryBackoff.kind !== "backing_off" || ap.runtimeErrorDeliveryBackoff.untilMs !== record.untilMs) continue;
+      const remaining = this.lifecycleRecords.getProviderLimit(key, nowMs, pool);
+      if (remaining && remaining.untilMs > nowMs) {
+        if (ap.runtimeErrorDeliveryBackoff.timer) clearTimeout(ap.runtimeErrorDeliveryBackoff.timer);
+        if (ap.runtimeErrorDeliveryBackoff.recheckTimer) clearTimeout(ap.runtimeErrorDeliveryBackoff.recheckTimer);
+        ap.runtimeErrorDeliveryBackoff = {
+          kind: "backing_off",
+          attempts: Math.max(ap.runtimeErrorDeliveryBackoff.attempts, remaining.attempts),
+          reason: remaining.reason,
+          untilMs: remaining.untilMs,
+          timer: null,
+          recheckTimer: null,
+        };
+        if (ap.inbox.length > 0) this.scheduleRuntimeErrorDeliveryBackoffFlush(agentId, ap);
+        continue;
+      }
       this.clearRuntimeErrorDeliveryBackoff(ap);
       traceRelease(agentId, ap.config, "live_backoff");
       this.flushRuntimeErrorDeliveryBackoff(agentId);
@@ -5320,7 +5588,20 @@ export class AgentProcessManager {
       if (agentId === exceptAgentId || this.agents.has(agentId)) continue;
       const config = this.lifecycleRecords.getRestartSnapshot(agentId)?.config;
       if (!config || providerLimitCredentialKey(agentId, config) !== key) continue;
+      const pool = providerLimitPoolForAgent(agentId, config);
+      if (!providerLimitAppliesToPool(record, pool)) continue;
       if (cooldown.untilMs !== record.untilMs || cooldown.reason !== record.reason) continue;
+      const remaining = this.lifecycleRecords.getProviderLimit(key, nowMs, pool);
+      if (remaining && remaining.untilMs > nowMs) {
+        if (cooldown.timer) clearTimeout(cooldown.timer);
+        cooldown.untilMs = remaining.untilMs;
+        cooldown.reason = remaining.reason;
+        cooldown.timer = setTimeout(() => {
+          this.onSpawnFailBackoffExpired(agentId);
+        }, Math.max(0, remaining.untilMs - nowMs));
+        cooldown.timer.unref?.();
+        continue;
+      }
       if (cooldown.timer) clearTimeout(cooldown.timer);
       traceRelease(agentId, config, "cooldown");
       this.onSpawnFailBackoffExpired(agentId);
@@ -5330,9 +5611,12 @@ export class AgentProcessManager {
   }
 
   private clearRuntimeErrorDeliveryBackoffAfterProgress(agentId: string, ap: AgentProcess, eventKind: string, fromSubagent = false): void {
+    const modelOutput = !fromSubagent && RATE_LIMIT_BACKOFF_CLEARING_PROGRESS.has(eventKind);
+    // #proj-runtime:#107: the trial running before the ledger's own release (which may ack it) is judged after it.
+    const trial = modelOutput ? this.custodyTrials.get(agentId) : undefined;
     // Reconciler step 4a: real model output (not a subagent's: it may run on
     // another model) proves the credential works again.
-    if (!fromSubagent && RATE_LIMIT_BACKOFF_CLEARING_PROGRESS.has(eventKind)) this.releaseCredentialInvalidOnModelOutput(agentId, ap, eventKind);
+    if (modelOutput) this.releaseCredentialInvalidOnModelOutput(agentId, ap, eventKind);
     // task #379 (prod readback, 1.0.50): a provider limit backoff must survive
     // the start of the next turn. Claude emits `status: requesting` and stream
     // events as `internal_progress` at the start of EVERY turn, including the
@@ -5355,9 +5639,8 @@ export class AgentProcessManager {
       });
       return;
     }
-    this.clearRuntimeErrorDeliveryBackoffWithTrace(agentId, ap, eventKind, {
-      modelOutput: !fromSubagent && RATE_LIMIT_BACKOFF_CLEARING_PROGRESS.has(eventKind),
-    });
+    this.clearRuntimeErrorDeliveryBackoffWithTrace(agentId, ap, eventKind, { modelOutput });
+    if (modelOutput) this.noteCustodyModelOutput(agentId, ap, trial);
   }
 
   /**
@@ -5370,7 +5653,7 @@ export class AgentProcessManager {
    * (pruned on read): the process starts with no backoff.
    */
   private restoreProviderLimitBackoff(agentId: string, config: AgentConfig, launchId: string | null): RuntimeErrorDeliveryBackoffState {
-    const record = this.lifecycleRecords.getProviderLimit(providerLimitCredentialKey(agentId, config), this.clockNow());
+    const record = this.lifecycleRecords.getProviderLimit(providerLimitCredentialKey(agentId, config), this.clockNow(), providerLimitPoolForAgent(agentId, config));
     if (!record) return createRuntimeErrorDeliveryBackoffState();
     const remainingMs = Math.max(0, record.untilMs - Date.now());
     this.recordProviderLimitBackoffRestored(agentId, config, launchId, record, remainingMs, "process_start");
@@ -5379,48 +5662,36 @@ export class AgentProcessManager {
 
   /**
    * Another agent on the shared sign-in `key` just hit its provider limit:
-   * every other live process on that sign-in enters the same delivery backoff
-   * (same deadline and reason) instead of each running into the limit itself.
-   * Deliveries are held and flushed by the usual backoff timer; nothing is
-   * stopped or restarted. A process already waiting at least as long keeps
-   * its own wait.
+   * every other live process on that sign-in (and matching quota pool, when
+   * scoped) enters the same delivery backoff (same deadline and reason)
+   * instead of each running into the limit itself. Deliveries are held and
+   * flushed by the usual backoff timer; nothing is stopped or restarted. A
+   * process already waiting at least as long keeps its own wait.
    */
   private shareProviderLimitWithLiveAgents(sourceAgentId: string, key: ProviderLimitCredentialKey, record: ProviderLimitBackoffRecord): void {
     for (const [agentId, ap] of this.agents) {
       if (agentId === sourceAgentId) continue;
       if (providerLimitCredentialKey(agentId, ap.config) !== key) continue;
+      if (!providerLimitAppliesToPool(record, providerLimitPoolForAgent(agentId, ap.config))) continue;
       const current = ap.runtimeErrorDeliveryBackoff;
       if (current.kind === "backing_off" && current.untilMs >= record.untilMs) continue;
-      if (current.kind === "backing_off" && current.timer) clearTimeout(current.timer);
+      if (current.kind === "backing_off") {
+        if (current.timer) clearTimeout(current.timer);
+        if (current.recheckTimer) clearTimeout(current.recheckTimer);
+      }
       ap.runtimeErrorDeliveryBackoff = {
         kind: "backing_off",
         attempts: Math.max(current.attempts, record.attempts),
         reason: record.reason,
         untilMs: record.untilMs,
         timer: null,
+        recheckTimer: null,
       };
       if (ap.inbox.length > 0) this.scheduleRuntimeErrorDeliveryBackoffFlush(agentId, ap);
       this.recordProviderLimitBackoffRestored(agentId, ap.config, ap.launchId, record, Math.max(0, record.untilMs - Date.now()), "shared_credential_limit");
+      // Held now without a frame of its own: the server learns it at once.
+      this.restateDeliveryHold(agentId, ap);
     }
-  }
-
-  /**
-   * The provider-limit ledger both agent hosts share (providerLimitLedger.ts):
-   * the OAR host records and releases limits in it, and this host applies the
-   * OAR host's changes to its own agents (`onProviderLimitChange`).
-   */
-  get providerLimitLedger(): ProviderLimitLedger {
-    return this.lifecycleRecords.providerLimitLedger;
-  }
-
-  /** Reconciler step 9: the stalled-replacement streaks both agent hosts share (an agent runs on one at a time). */
-  get stalledReplacementStreaks(): StalledReplacementStreaks {
-    return this.lifecycleRecords.stalledReplacementStreaks;
-  }
-
-  /** Reconciler step 10b: the exit streaks both agent hosts share (core.ts hands one to each). */
-  get exitStreaks(): ExitStreaks {
-    return this.lifecycleRecords.exitStreaks;
   }
 
   /**
@@ -5432,6 +5703,38 @@ export class AgentProcessManager {
    * OAR agent's alone: nothing here waits on it.
    */
   private onProviderLimitChange(change: ProviderLimitChange): void {
+    // #proj-runtime:#106: a stated hold this release ends, ended on the ledger's evidence (or a person's stop).
+    // Set before the change is applied: ending a wait flushes, and the flush may already sync the hold.
+    const ledgerRelease = change.kind === "released" || change.kind === "invalid_released" ? ledgerReleaseCause(change.cause) : null;
+    this.custodyLedgerRelease = ledgerRelease;
+    // #proj-runtime:#107: an invalid record that ran out puts its sign-in in probation (its next delivery is a
+    // trial); any other invalid record or release on it ends that.
+    if (change.kind === "invalid_released" && change.cause === "expired") this.credentialProbation.set(change.key, change.record);
+    else if (change.kind === "invalid_recorded" || change.kind === "invalid_released") this.credentialProbation.delete(change.key);
+    try {
+      this.applyProviderLimitChange(change);
+      for (const [agentId, ap] of [...this.agents]) this.restateDeliveryHold(agentId, ap);
+      // Not synced (disconnected): a stated hold this release ended (its sign-in, and pool) keeps the cause for the
+      // resync after the next ready; one held again forgets it.
+      for (const [agentId, stated] of this.custodyHolds) {
+        if (this.currentDeliveryHold(agentId)) delete stated.ledgerRelease;
+        else if (ledgerRelease && this.ledgerChangeEndsHold(agentId, stated.reason, change)) stated.ledgerRelease = ledgerRelease;
+      }
+    } finally {
+      this.custodyLedgerRelease = null;
+    }
+  }
+
+  /** #proj-runtime:#106: whether a ledger release is on the agent's sign-in (and, for a provider limit, its pool) and of its stated hold's kind. */
+  private ledgerChangeEndsHold(agentId: string, reason: DeliveryHoldReason, change: ProviderLimitChange): boolean {
+    const ap = this.agents.get(agentId);
+    if (!ap || providerLimitCredentialKey(agentId, ap.config) !== change.key) return false;
+    if (change.kind === "invalid_released") return reason === "credential_invalid";
+    if (change.kind !== "released") return false;
+    return reason === "provider_limit" && providerLimitAppliesToPool(change.record, providerLimitPoolForAgent(agentId, ap.config));
+  }
+
+  private applyProviderLimitChange(change: ProviderLimitChange): void {
     if (change.kind === "invalid_recorded" || change.kind === "invalid_released") {
       this.applyCredentialInvalidChange(change);
       return;
@@ -5443,7 +5746,57 @@ export class AgentProcessManager {
       }
       return;
     }
+    if (change.kind === "shortened") {
+      this.shortenProviderLimitWaits(change.key, change.record, change.previousUntilMs);
+      return;
+    }
     this.endProviderLimitWaits(change.key, change.record, change.cause);
+  }
+
+  /** #proj-runtime:#98: re-arm legacy waits when a fresh usage check shortened a `quota_exhausted` hold. */
+  private shortenProviderLimitWaits(
+    key: ProviderLimitCredentialKey,
+    record: ProviderLimitBackoffRecord,
+    previousUntilMs: number,
+  ): void {
+    const nowMs = this.clockNow();
+    for (const [agentId, ap] of [...this.agents]) {
+      if (providerLimitCredentialKey(agentId, ap.config) !== key) continue;
+      const pool = providerLimitPoolForAgent(agentId, ap.config);
+      if (!providerLimitAppliesToPool(record, pool)) continue;
+      if (ap.runtimeErrorDeliveryBackoff.kind !== "backing_off") continue;
+      if (ap.runtimeErrorDeliveryBackoff.untilMs !== previousUntilMs && ap.runtimeErrorDeliveryBackoff.untilMs <= record.untilMs) continue;
+      const remaining = this.lifecycleRecords.getProviderLimit(key, nowMs, pool);
+      if (!remaining || remaining.untilMs >= ap.runtimeErrorDeliveryBackoff.untilMs) continue;
+      if (ap.runtimeErrorDeliveryBackoff.timer) clearTimeout(ap.runtimeErrorDeliveryBackoff.timer);
+      if (ap.runtimeErrorDeliveryBackoff.recheckTimer) clearTimeout(ap.runtimeErrorDeliveryBackoff.recheckTimer);
+      ap.runtimeErrorDeliveryBackoff = {
+        kind: "backing_off",
+        attempts: Math.max(ap.runtimeErrorDeliveryBackoff.attempts, remaining.attempts),
+        reason: remaining.reason,
+        untilMs: remaining.untilMs,
+        timer: null,
+        recheckTimer: null,
+      };
+      if (ap.inbox.length > 0) this.scheduleRuntimeErrorDeliveryBackoffFlush(agentId, ap);
+    }
+    for (const [agentId, cooldown] of [...this.lifecycleRecords.activeSpawnFailBackoffs]) {
+      if (this.agents.has(agentId)) continue;
+      const config = this.lifecycleRecords.getRestartSnapshot(agentId)?.config;
+      if (!config || providerLimitCredentialKey(agentId, config) !== key) continue;
+      const pool = providerLimitPoolForAgent(agentId, config);
+      if (!providerLimitAppliesToPool(record, pool)) continue;
+      if (cooldown.untilMs !== previousUntilMs && cooldown.untilMs <= record.untilMs) continue;
+      const remaining = this.lifecycleRecords.getProviderLimit(key, nowMs, pool);
+      if (!remaining || remaining.untilMs >= cooldown.untilMs) continue;
+      if (cooldown.timer) clearTimeout(cooldown.timer);
+      cooldown.untilMs = remaining.untilMs;
+      cooldown.reason = remaining.reason;
+      cooldown.timer = setTimeout(() => {
+        this.onSpawnFailBackoffExpired(agentId);
+      }, Math.max(0, remaining.untilMs - nowMs));
+      cooldown.timer.unref?.();
+    }
   }
 
   private recordProviderLimitBackoffRestored(
@@ -5479,7 +5832,7 @@ export class AgentProcessManager {
    * starts the agent from that buffer. Returns false when no wait remains.
    */
   private holdDeliveriesForProviderLimitBackoff(agentId: string, ap: AgentProcess, messages: AgentMessage[], source: string): boolean {
-    const record = this.lifecycleRecords.getProviderLimit(providerLimitCredentialKey(agentId, ap.config), this.clockNow());
+    const record = this.lifecycleRecords.getProviderLimit(providerLimitCredentialKey(agentId, ap.config), this.clockNow(), providerLimitPoolForAgent(agentId, ap.config));
     if (!record) return false;
     const untilMs = record.untilMs;
     const remainingMs = untilMs - this.clockNow();
@@ -5535,7 +5888,11 @@ export class AgentProcessManager {
     return ap.runtimeErrorDeliveryBackoff.kind === "backing_off" && ap.runtimeErrorDeliveryBackoff.timer !== null;
   }
 
-  private scheduleRuntimeErrorDeliveryBackoffFlush(agentId: string, ap: AgentProcess): boolean {
+  private scheduleRuntimeErrorDeliveryBackoffFlush(
+    agentId: string,
+    ap: AgentProcess,
+    options: { skipQuotaRecheck?: boolean } = {},
+  ): boolean {
     const state = ap.runtimeErrorDeliveryBackoff;
     if (state.kind === "idle") return false;
     const delayMs = this.runtimeErrorDeliveryBackoffRemainingMs(ap);
@@ -5545,7 +5902,219 @@ export class AgentProcessManager {
       this.flushRuntimeErrorDeliveryBackoff(agentId);
     }, delayMs);
     state.timer.unref?.();
+    if (!options.skipQuotaRecheck && ap.inbox.length > 0) this.scheduleQuotaHoldRecheck(agentId, ap);
     return true;
+  }
+
+  /** Clamped last-check timestamp for `dedupeKey` (immune to backward wall-clock jumps). */
+  private clampedLastAccountUsageCheckMs(dedupeKey: string, recordedAtMs: number, now: number): number {
+    const storedCheck = this.lastAccountUsageCheckMs.get(dedupeKey) ?? 0;
+    const clampedCheck = storedCheck > now ? 0 : storedCheck;
+    const clampedRecorded = recordedAtMs > now ? now : recordedAtMs;
+    return Math.max(clampedCheck, clampedRecorded);
+  }
+
+  /**
+   * #proj-runtime:#98: mirror OAR host's quota-hold re-check on the legacy
+   * host — immediate check (with short per-credential cooldown) when a new
+   * message arrives while held, plus a periodic fallback while messages wait.
+   */
+  private scheduleQuotaHoldRecheck(
+    agentId: string,
+    ap: AgentProcess,
+    options: { immediateOnDelivery?: boolean } = {},
+  ): void {
+    const state = ap.runtimeErrorDeliveryBackoff;
+    if (state.kind !== "backing_off") return;
+    if (state.recheckTimer) {
+      clearTimeout(state.recheckTimer);
+      state.recheckTimer = null;
+    }
+    if (!this.readAccountUsageForQuotaReset || ap.inbox.length === 0 || this.agents.get(agentId) !== ap || ap.exit.kind !== "live" || this.runtimeStopping(ap)) {
+      return;
+    }
+    const credentialKey = providerLimitCredentialKey(agentId, ap.config);
+    const pool = providerLimitPoolForAgent(agentId, ap.config);
+    const now = this.clockNow();
+    const record = this.lifecycleRecords.getProviderLimit(credentialKey, now, pool);
+    if (!record || record.providerLimitKind !== "quota_exhausted") return;
+    const authRuntime = runtimeAuthRuntimeFor(ap.config.runtime || "claude");
+    if (!authRuntime || authRuntime === "antigravity" || !isRuntimeAccountUsageProvider(authRuntime) || !isAccountUsageQuotaLookupEligible(authRuntime, ap.config, pool)) {
+      return;
+    }
+    const remainingMs = record.untilMs - now;
+    const minRemainingMs = Math.min(60_000, this.quotaHoldRecheck.deliveryCooldownMs);
+    if (remainingMs <= minRemainingMs) return;
+    const dedupeKey = `${credentialKey}\u0000${pool ?? ""}`;
+    const lastCheckMs = this.clampedLastAccountUsageCheckMs(dedupeKey, record.recordedAtMs, now);
+    if (options.immediateOnDelivery && !this.accountUsageReads.has(dedupeKey) && now - lastCheckMs >= this.quotaHoldRecheck.deliveryCooldownMs) {
+      void this.recheckQuotaHold(agentId, ap, authRuntime, credentialKey, pool, record.recordedAtMs, "delivery_arrival")
+        .catch((error) => logger.warn(`[Agent ${agentId}] legacy quota hold re-check failed: ${String(error)}`));
+      return;
+    }
+    const dueMs = (this.accountUsageReads.has(dedupeKey) ? now : lastCheckMs) + this.quotaHoldRecheck.intervalMs;
+    if (dueMs >= record.untilMs) return;
+    const delayMs = Math.max(1, dueMs - now);
+    const timer = setTimeout(() => {
+      if (ap.runtimeErrorDeliveryBackoff === state && state.recheckTimer === timer) {
+        state.recheckTimer = null;
+        void this.recheckQuotaHold(agentId, ap, authRuntime, credentialKey, pool, record.recordedAtMs, "periodic")
+          .catch((error) => logger.warn(`[Agent ${agentId}] legacy periodic quota hold re-check failed: ${String(error)}`));
+      }
+    }, delayMs);
+    timer.unref?.();
+    state.recheckTimer = timer;
+  }
+
+  private async recheckQuotaHold(
+    agentId: string,
+    ap: AgentProcess,
+    provider: RuntimeAccountUsageProvider,
+    credentialKey: ProviderLimitCredentialKey,
+    pool: string | undefined,
+    recordedAtMs: number,
+    trigger: "delivery_arrival" | "periodic",
+  ): Promise<void> {
+    const readAccountUsage = this.readAccountUsageForQuotaReset;
+    if (!readAccountUsage || provider === "antigravity" || ap.inbox.length === 0 || this.agents.get(agentId) !== ap || ap.exit.kind !== "live" || this.runtimeStopping(ap)) {
+      return;
+    }
+    const dedupeKey = `${credentialKey}\u0000${pool ?? ""}`;
+    if (this.accountUsageReads.has(dedupeKey)) {
+      this.scheduleQuotaHoldRecheck(agentId, ap);
+      return;
+    }
+    const readStartedAtMs = this.clockNow();
+    const lastCheckMs = this.clampedLastAccountUsageCheckMs(dedupeKey, recordedAtMs, readStartedAtMs);
+    const minGapMs = trigger === "delivery_arrival" ? this.quotaHoldRecheck.deliveryCooldownMs : this.quotaHoldRecheck.intervalMs;
+    if (readStartedAtMs - lastCheckMs < minGapMs) {
+      this.scheduleQuotaHoldRecheck(agentId, ap);
+      return;
+    }
+    this.accountUsageReads.add(dedupeKey);
+    this.lastAccountUsageCheckMs.set(dedupeKey, readStartedAtMs);
+    let snapshot: AccountUsageSnapshot | null;
+    try {
+      snapshot = await readAccountUsage({ provider, config: ap.config });
+    } catch {
+      snapshot = null;
+    } finally {
+      this.accountUsageReads.delete(dedupeKey);
+      this.lastAccountUsageCheckMs.set(dedupeKey, this.clockNow());
+    }
+    const now = this.clockNow();
+    // #proj-runtime:#102: a whole-sign-in limit that was one model's window is
+    // moved to that model's pool first; then the reading is classified for
+    // this agent's model (the account's windows and its model's own).
+    const rescoped = snapshot ? this.rescopeClaudeQuotaHold(agentId, ap.config, credentialKey, snapshot, readStartedAtMs, now) : 0;
+    const current = this.lifecycleRecords.getProviderLimit(credentialKey, now, pool);
+    const status = snapshot ? accountUsageQuotaStatus(snapshot, now, claudeQuotaScopeForHold(ap.config, current)) : { kind: "unusable" as const };
+    // Causality fence: a newer quota_exhausted hit recorded AFTER this read
+    // started must never be released or shortened by a pre-hit usage reading.
+    const stillHeld = current !== undefined
+      && current.providerLimitKind === "quota_exhausted"
+      && current.recordedAtMs <= readStartedAtMs
+      && this.agents.get(agentId) === ap
+      && ap.exit.kind === "live"
+      && !this.runtimeStopping(ap);
+    let recheckOutcome: "released" | "shortened" | "still_exhausted" | "unusable" | undefined = rescoped > 0 && !current ? "released" : undefined;
+    const resetsAt = status.kind === "exhausted" ? status.resetsAt : undefined;
+    if (stillHeld) {
+      if (status.kind === "clear") {
+        recheckOutcome = "released";
+        const released = this.lifecycleRecords.providerLimitLedger.releaseMatching(
+          credentialKey,
+          "account_usage_available",
+          { host: "legacy", agentId },
+          (record) => record.providerLimitKind === "quota_exhausted"
+            && record.recordedAtMs <= readStartedAtMs
+            && providerLimitAppliesToPool(record, pool),
+          now,
+        );
+        for (const releasedRecord of released) {
+          this.endProviderLimitWaits(credentialKey, releasedRecord, "account_usage_available");
+        }
+      } else if (status.kind === "exhausted") {
+        if (resetsAt) {
+          const newDelayMs = providerLimitBackoffDelayMs({
+            providerLimit: { kind: "quota_exhausted", resetsAt },
+            exponentialDelayMs: 0,
+            nowMs: now,
+          });
+          const newUntilMs = now + newDelayMs;
+          const minShortenMs = Math.min(60_000, this.quotaHoldRecheck.deliveryCooldownMs);
+          const shortened = this.lifecycleRecords.providerLimitLedger.shortenMatchingQuotaResets(
+            credentialKey,
+            { untilMs: newUntilMs, resetsAt, nowMs: now, maxRecordedAtMs: readStartedAtMs, minShortenMs },
+            { host: "legacy", agentId },
+            (record) => providerLimitAppliesToPool(record, pool),
+          );
+          for (const entry of shortened) {
+            this.shortenProviderLimitWaits(credentialKey, entry.record, entry.previousUntilMs);
+          }
+          recheckOutcome = shortened.length > 0 ? "shortened" : "still_exhausted";
+        } else {
+          recheckOutcome = "still_exhausted";
+        }
+        this.scheduleQuotaHoldRecheck(agentId, ap);
+      } else {
+        recheckOutcome = "unusable";
+        this.scheduleQuotaHoldRecheck(agentId, ap);
+      }
+    } else if (current && current.providerLimitKind === "quota_exhausted" && this.agents.get(agentId) === ap && ap.exit.kind === "live" && !this.runtimeStopping(ap)) {
+      this.scheduleQuotaHoldRecheck(agentId, ap);
+    }
+    this.recordDaemonEvent("daemon.agent.provider_limit.account_usage_read", {
+      agentId,
+      runtime: ap.config.runtime,
+      trigger: trigger === "delivery_arrival" ? "hold_recheck_delivery" : "hold_recheck_periodic",
+      snapshot_kind: snapshot?.kind ?? "read_failed",
+      reset_found: resetsAt !== undefined,
+      ...(status.kind === "exhausted" ? { full_window_count: status.fullWindowCount } : status.kind === "clear" ? { full_window_count: 0 } : {}),
+      ...(resetsAt ? { resets_at: resetsAt, resets_in_ms_bucket: bucketMs(Math.max(0, Date.parse(resetsAt) - now)) } : {}),
+      host: "legacy",
+      ...(rescoped > 0 ? { rescoped_to_model_windows: true } : {}),
+      ...(recheckOutcome ? { recheck_outcome: recheckOutcome } : { dropped: "limit_changed" }),
+    });
+  }
+
+  /**
+   * #proj-runtime:#102: a Claude reading whose account-level windows have room
+   * while a model's own window is full: the whole-sign-in quota limit on `key`
+   * was that model's (rescopeClaudeQuotaToModelWindows). This host's agents of
+   * that model wait for its pool's limit; the others' waits end. The OAR host
+   * applies the same changes from the ledger. Returns how many whole-sign-in
+   * limits were released.
+   */
+  private rescopeClaudeQuotaHold(
+    agentId: string,
+    config: AgentConfig,
+    key: ProviderLimitCredentialKey,
+    snapshot: AccountUsageSnapshot,
+    readStartedAtMs: number,
+    nowMs: number,
+  ): number {
+    if ((config.runtime || "claude").trim().toLowerCase() !== "claude") return 0;
+    const reading = claudeModelScopedReading(snapshot, nowMs);
+    if (!reading) return 0;
+    const { recorded, released } = rescopeClaudeQuotaToModelWindows(this.lifecycleRecords.providerLimitLedger, key, reading.fullModelWindows, {
+      readStartedAtMs,
+      nowMs,
+      source: { host: "legacy", agentId },
+    });
+    for (const record of recorded) this.shareProviderLimitWithLiveAgents("", key, record);
+    for (const record of released) this.endProviderLimitWaits(key, record, "account_usage_available");
+    if (released.length > 0) {
+      this.recordDaemonEvent("daemon.agent.provider_limit.rescoped_to_model_windows", {
+        agentId,
+        runtime: config.runtime,
+        credential_key_kind: providerLimitCredentialKeyKind(key),
+        model_windows: recorded.map((record) => record.modelWindow ?? "").join(","),
+        released_count: released.length,
+        host: "legacy",
+      });
+    }
+    return released.length;
   }
 
   private recoverableRuntimeDeliveryBackoffReason(
@@ -5580,16 +6149,18 @@ export class AgentProcessManager {
     });
     const credentialKey = providerLimitCredentialKey(agentId, ap.config);
     const credentialKeyKind = providerLimitCredentialKeyKind(credentialKey);
+    const pool = providerLimitPoolForAgent(agentId, ap.config);
     // A non-limit error never shortens the shared sign-in's limit: while the
     // account's wait outlasts this error's own delay, the process keeps
     // waiting for the account (as that limit, so a turn end or turn-start
     // bookkeeping does not end it either) instead of spending a request that
     // would only hit the limit again. Own credentials: unchanged.
-    const sharedLimit = !providerLimit && credentialKeyKind === "shared" ? this.lifecycleRecords.getProviderLimit(credentialKey, this.clockNow()) : undefined;
+    const sharedLimit = !providerLimit && credentialKeyKind === "shared" ? this.lifecycleRecords.getProviderLimit(credentialKey, this.clockNow(), pool) : undefined;
     const heldBySharedLimit = sharedLimit && sharedLimit.untilMs > Date.now() + delayMs ? sharedLimit : undefined;
 
-    if (ap.runtimeErrorDeliveryBackoff.kind === "backing_off" && ap.runtimeErrorDeliveryBackoff.timer) {
-      clearTimeout(ap.runtimeErrorDeliveryBackoff.timer);
+    if (ap.runtimeErrorDeliveryBackoff.kind === "backing_off") {
+      if (ap.runtimeErrorDeliveryBackoff.timer) clearTimeout(ap.runtimeErrorDeliveryBackoff.timer);
+      if (ap.runtimeErrorDeliveryBackoff.recheckTimer) clearTimeout(ap.runtimeErrorDeliveryBackoff.recheckTimer);
     }
     ap.runtimeErrorDeliveryBackoff = {
       kind: "backing_off",
@@ -5597,6 +6168,7 @@ export class AgentProcessManager {
       reason: heldBySharedLimit ? heldBySharedLimit.reason : reason,
       untilMs: heldBySharedLimit ? heldBySharedLimit.untilMs : Date.now() + delayMs,
       timer: null,
+      recheckTimer: null,
     };
     // The live backoff ends with this process; the credential's record keeps
     // a provider-limit one for the process that replaces it (Grace: a weekly
@@ -5604,6 +6176,8 @@ export class AgentProcessManager {
     // every agent on the same shared sign-in (#proj-raft-computer:#46: the
     // limit is the account's).
     let keptLongerLimit = false;
+    // #proj-runtime:#102: a Claude per-model window holds only that model's agents.
+    const recordPool = providerLimit ? providerLimitRecordPool(agentId, ap.config, providerLimit) : undefined;
     if (providerLimit) {
       const record: ProviderLimitBackoffRecord = {
         attempts,
@@ -5612,8 +6186,10 @@ export class AgentProcessManager {
         providerLimitKind: providerLimit.kind,
         ...(providerLimit.resetsAt ? { resetsAt: providerLimit.resetsAt } : {}),
         ...(providerLimit.rateLimitType ? { rateLimitType: providerLimit.rateLimitType } : {}),
+        ...(recordPool && providerLimit.modelWindow ? { modelWindow: providerLimit.modelWindow } : {}),
         // #proj-runtime:#66: a sign-in to another account ends the wait (`releaseProviderLimitOnAccountChange`).
         ...(ap.credentialAccount ? { account: ap.credentialAccount } : {}),
+        ...(recordPool ? { pool: recordPool } : {}),
         recordedAtMs: Date.now(),
       };
       // Announced to the OAR host too: its agents on the same sign-in wait as well.
@@ -5625,6 +6201,27 @@ export class AgentProcessManager {
         ap.runtimeErrorDeliveryBackoff = { ...ap.runtimeErrorDeliveryBackoff, reason: stored.reason, untilMs: stored.untilMs };
       }
       if (credentialKeyKind === "shared") this.shareProviderLimitWithLiveAgents(agentId, credentialKey, stored);
+      // #107: an agent of unknown model hit a window the refusal named: that model's agents wait for it too.
+      const evidencePool = providerLimitEvidencePool(agentId, ap.config, providerLimit);
+      if (evidencePool) {
+        const evidence = this.lifecycleRecords.providerLimitLedger.record(credentialKey, { ...record, modelWindow: providerLimit.modelWindow, pool: evidencePool }, { host: "legacy", agentId });
+        if (credentialKeyKind === "shared") this.shareProviderLimitWithLiveAgents(agentId, credentialKey, evidence);
+      }
+      if (
+        providerLimit.kind === "quota_exhausted"
+        && providerLimitReportedResetInMs(providerLimit, nowMs) === undefined
+        && this.readAccountUsageForQuotaReset
+      ) {
+        const authRuntime = runtimeAuthRuntimeFor(ap.config.runtime || "claude");
+        if (
+          authRuntime
+          && isRuntimeAccountUsageProvider(authRuntime)
+          && isAccountUsageQuotaLookupEligible(authRuntime, ap.config, pool)
+        ) {
+          this.waitForAccountUsageReset(agentId, ap, reason, authRuntime, credentialKey, pool, stored.recordedAtMs)
+            .catch((error) => logger.warn(`[Agent ${agentId}] account usage read after a used-up quota failed: ${String(error)}`));
+        }
+      }
     } else if (credentialKeyKind === "agent") {
       // Own credentials: the latest error is not a provider limit, so the next
       // process need not wait (unchanged). A shared sign-in's limit stays: one
@@ -5650,6 +6247,9 @@ export class AgentProcessManager {
           provider_limit_source: providerLimit.source,
           waits_for_reported_reset: providerLimitReportedResetInMs(providerLimit, nowMs) !== undefined,
           ...(providerLimit.rateLimitType ? { provider_limit_rate_limit_type: providerLimit.rateLimitType } : {}),
+          // #proj-runtime:#106: which pool the limit was recorded in, and the model window it named (a first hit on a model window is visible).
+          ...(recordPool ? { pool: recordPool } : {}),
+          ...(recordPool && providerLimit.modelWindow ? { modelWindow: providerLimit.modelWindow } : {}),
           credential_key_kind: credentialKeyKind,
           ...(keptLongerLimit ? { kept_longer_limit: true } : {}),
         }
@@ -5659,6 +6259,153 @@ export class AgentProcessManager {
       pending_notification_count: ap.notifications.pendingCount,
     });
     return true;
+  }
+
+  /**
+   * #proj-runtime:#95 (mirroring OAR host's `#proj-runtime:#75`): a legacy
+   * runtime hit `quota_exhausted` without reporting `resetsAt` (e.g. `kimi-sdk`
+   * 429 `RateLimitError` or legacy `grok`). Read the account's live usage
+   * windows once per credential+pool, and if a full window reports a usable
+   * reset time while the limit is still held, upgrade the ledger, this process,
+   * and peer agents sharing the pool to wait until the real reset time.
+   */
+  private async waitForAccountUsageReset(
+    agentId: string,
+    ap: AgentProcess,
+    reason: string,
+    provider: RuntimeAccountUsageProvider,
+    credentialKey: ProviderLimitCredentialKey,
+    pool: string | undefined,
+    recordedAtMs: number,
+  ): Promise<void> {
+    const readAccountUsage = this.readAccountUsageForQuotaReset;
+    if (!readAccountUsage) return;
+    const dedupeKey = `${credentialKey}\u0000${pool ?? ""}`;
+    if (this.accountUsageReads.has(dedupeKey)) return;
+    this.accountUsageReads.add(dedupeKey);
+    const readStartedAtMs = this.clockNow();
+    this.lastAccountUsageCheckMs.set(dedupeKey, readStartedAtMs);
+    let snapshot: AccountUsageSnapshot | null;
+    try {
+      snapshot = await readAccountUsage({ provider, config: ap.config });
+    } catch {
+      snapshot = null;
+    } finally {
+      this.accountUsageReads.delete(dedupeKey);
+      this.lastAccountUsageCheckMs.set(dedupeKey, this.clockNow());
+    }
+    const now = this.clockNow();
+    // #proj-runtime:#102: a hit recorded for the whole sign-in that the reading shows was one model's window moves to that model's pool.
+    if (snapshot) this.rescopeClaudeQuotaHold(agentId, ap.config, credentialKey, snapshot, readStartedAtMs, now);
+    const current = this.lifecycleRecords.getProviderLimit(credentialKey, now, pool);
+    // A model's own limit ends at its window's reset (with the account's); a whole-sign-in one at the account's.
+    const quotaScope = current?.pool ? claudeQuotaScopeForHold(ap.config, current) : {};
+    const resetsAt = snapshot ? fullWindowsResetAt(snapshot, now, quotaScope) : undefined;
+    const status = snapshot ? accountUsageQuotaStatus(snapshot, now, quotaScope) : { kind: "unusable" as const };
+    const stillHeld = current !== undefined
+      && current.providerLimitKind === "quota_exhausted"
+      && current.recordedAtMs >= recordedAtMs
+      && this.agents.get(agentId) === ap
+      && ap.exit.kind === "live"
+      && !this.runtimeStopping(ap);
+    this.recordDaemonEvent("daemon.agent.provider_limit.account_usage_read", {
+      agentId,
+      runtime: ap.config.runtime,
+      trigger: "quota_hit",
+      snapshot_kind: snapshot?.kind ?? "read_failed",
+      reset_found: resetsAt !== undefined,
+      ...(status.kind === "exhausted" ? { full_window_count: status.fullWindowCount } : status.kind === "clear" ? { full_window_count: 0 } : {}),
+      ...(resetsAt ? { resets_at: resetsAt, resets_in_ms_bucket: bucketMs(Math.max(0, Date.parse(resetsAt) - now)) } : {}),
+      host: "legacy",
+      ...(resetsAt && !stillHeld ? { dropped: "limit_changed" } : {}),
+    });
+    if (!resetsAt || !stillHeld) return;
+
+    const exponentialDelayMs = this.computeRuntimeErrorDeliveryBackoffDelayMs(current.attempts);
+    const delayMs = providerLimitBackoffDelayMs({
+      providerLimit: { kind: "quota_exhausted", resetsAt },
+      exponentialDelayMs,
+      nowMs: now,
+      resetJitter: { ratio: this.runtimeErrorDeliveryBackoffJitterRatio, random: this.runtimeErrorDeliveryBackoffJitterRandom },
+    });
+    const credentialKeyKind = providerLimitCredentialKeyKind(credentialKey);
+    const account = current.account ?? ap.credentialAccount ?? undefined;
+    const upgradePool = (ap.config.runtime || "claude").trim().toLowerCase() === "claude" ? current.pool : pool;
+    const upgradedRecord: ProviderLimitBackoffRecord = {
+      attempts: current.attempts,
+      reason,
+      untilMs: now + delayMs,
+      providerLimitKind: "quota_exhausted",
+      resetsAt,
+      ...(current.rateLimitType ? { rateLimitType: current.rateLimitType } : {}),
+      ...(current.modelWindow ? { modelWindow: current.modelWindow } : {}),
+      ...(account ? { account } : {}),
+      // #proj-runtime:#102: a Claude limit keeps its own pool (the whole sign-in's unless it was the model's window).
+      ...(upgradePool ? { pool: upgradePool } : {}),
+      recordedAtMs: now,
+    };
+    const stored = this.lifecycleRecords.providerLimitLedger.record(credentialKey, upgradedRecord, { host: "legacy", agentId });
+    if (stored.untilMs > ap.runtimeErrorDeliveryBackoff.untilMs) {
+      if (ap.runtimeErrorDeliveryBackoff.kind === "backing_off") {
+        if (ap.runtimeErrorDeliveryBackoff.timer) clearTimeout(ap.runtimeErrorDeliveryBackoff.timer);
+        if (ap.runtimeErrorDeliveryBackoff.recheckTimer) clearTimeout(ap.runtimeErrorDeliveryBackoff.recheckTimer);
+      }
+      ap.runtimeErrorDeliveryBackoff = {
+        kind: "backing_off",
+        attempts: Math.max(ap.runtimeErrorDeliveryBackoff.attempts, stored.attempts),
+        reason: stored.reason,
+        untilMs: stored.untilMs,
+        timer: null,
+        recheckTimer: null,
+      };
+      if (ap.inbox.length > 0) {
+        this.scheduleRuntimeErrorDeliveryBackoffFlush(agentId, ap);
+      }
+    }
+    const effectiveResetsAt = stored.resetsAt ?? resetsAt;
+    const heldDetail = formatProviderLimitHeldDetail({
+      resetsAt: effectiveResetsAt,
+      ...(stored.rateLimitType ? { rateLimitType: stored.rateLimitType } : {}),
+      ...(stored.modelWindow ? { modelWindow: stored.modelWindow } : {}),
+    });
+    const heldDiagnostic: RuntimeErrorActivityDiagnostic = ap.providerLimitErrorActivity?.runtimeError
+      ?? buildRuntimeErrorActivityDiagnostic(heldDetail, {
+        errorClass: "RateLimitError",
+        reasonProvenance: "daemon_fallback",
+        nativeReasonPresent: false,
+      });
+    ap.providerLimitErrorActivity = { detail: heldDetail, runtimeError: heldDiagnostic };
+    if (ap.lastActivityKind === "error") {
+      const resetsAtMs = Date.parse(effectiveResetsAt);
+      if (Number.isFinite(resetsAtMs)) {
+        this.turnSummaries.noteUsageLimit(agentId, resetsAtMs);
+      }
+      this.broadcastProviderLimitHeldStatus(agentId, ap.providerLimitErrorActivity);
+    }
+    if (credentialKeyKind === "shared") {
+      this.shareProviderLimitWithLiveAgents(agentId, credentialKey, stored);
+    }
+    this.recordDaemonEvent("daemon.agent.runtime_error_delivery_backoff", {
+      agentId,
+      runtime: ap.config.runtime,
+      model: ap.config.model,
+      launchId: ap.launchId || undefined,
+      reason: stored.reason,
+      attempts: stored.attempts,
+      delay_ms: delayMs,
+      until_ms: stored.untilMs,
+      ...(stored.untilMs !== upgradedRecord.untilMs ? { kept_longer_limit: true } : {}),
+      provider_limit_kind: "quota_exhausted",
+      provider_limit_source: "account_usage",
+      waits_for_reported_reset: providerLimitReportedResetInMs({ kind: "quota_exhausted", resetsAt: effectiveResetsAt }, now) !== undefined,
+      ...(stored.rateLimitType ? { provider_limit_rate_limit_type: stored.rateLimitType } : {}),
+      ...(stored.pool ? { pool: stored.pool } : {}),
+      ...(stored.modelWindow ? { modelWindow: stored.modelWindow } : {}),
+      credential_key_kind: credentialKeyKind,
+      host: "legacy",
+      inbox_count: ap.inbox.length,
+      pending_notification_count: ap.notifications.pendingCount,
+    });
   }
 
   private computeRuntimeErrorDeliveryBackoffDelayMs(attempts: number): number {
@@ -5686,7 +6433,8 @@ export class AgentProcessManager {
     if (!queued.duplicate && !isIdle && ap.driver.supportsStdinNotification && ap.sessionId) {
       ap.notifications.add();
     }
-    const scheduled = this.scheduleRuntimeErrorDeliveryBackoffFlush(agentId, ap);
+    const scheduled = this.scheduleRuntimeErrorDeliveryBackoffFlush(agentId, ap, { skipQuotaRecheck: true });
+    this.scheduleQuotaHoldRecheck(agentId, ap, { immediateOnDelivery: true });
     this.recordDaemonEvent("daemon.agent.delivery.routed", this.deliveryTraceAttrs(agentId, message, {
       outcome: "queued_runtime_error_backoff",
       accepted: true,
@@ -5718,7 +6466,10 @@ export class AgentProcessManager {
       this.scheduleRuntimeErrorDeliveryBackoffFlush(agentId, ap);
       return false;
     }
-    if (ap.inbox.length === 0) return false;
+    if (ap.inbox.length === 0) {
+      this.restateDeliveryHold(agentId, ap);
+      return false;
+    }
 
     const reason = ap.runtimeErrorDeliveryBackoff.reason || "runtime_error_backoff";
     if (this.isApmIdle(ap) && ap.driver.supportsStdinNotification && ap.sessionId) {
@@ -5799,10 +6550,13 @@ export class AgentProcessManager {
   private allPendingVisibleMessages(agentId: string): AgentMessage[] {
     const collect = (messages: AgentMessage[] | undefined) =>
       (messages ?? []).filter((message) => !runtimeProfileNotificationFromMessage(message) && hasStableLocalMessageId(message));
-    return [
-      ...collect(this.agents.get(agentId)?.inbox),
-      ...collect(this.startingInboxes.values(agentId)),
-    ];
+    const combined: AgentMessage[] = [];
+    for (const message of [...collect(this.agents.get(agentId)?.inbox), ...collect(this.startingInboxes.values(agentId))]) {
+      if (!combined.some((existing) => samePendingDelivery(existing, message))) {
+        combined.push(message);
+      }
+    }
+    return combined;
   }
 
   private pendingVisibleMessages(agentId: string, target: string): AgentMessage[] {
@@ -5834,7 +6588,7 @@ export class AgentProcessManager {
    */
   private consumeVisibleMessages(
     agentId: string,
-    input: { historyScope?: AgentApiHistoryConsumptionScope; target?: string; messages: AgentProxyVisibleMessage[]; boundarySeq?: number; source: string; responseBytes?: number },
+    input: { historyScope?: AgentApiHistoryConsumptionScope; target?: string; requestedTarget?: string; messages: AgentProxyVisibleMessage[]; boundarySeq?: number; source: string; responseBytes?: number },
   ): void {
     // Model-seen boundary contract: delivery/queue/wake signals are attention
     // signals only. They may populate exact-id suppression for the just-rendered
@@ -5846,8 +6600,20 @@ export class AgentProcessManager {
     // future/unknown strings) as exact-id-only unless the source explicitly
     // represents rendered or contiguous full-body content consumption.
     const { responseBytes, ...consumeInput } = input;
+    if (input.source === "side_effect_preflight_context") {
+      // The freshness preflight passes on a row a hold showed cut short, but
+      // that preview was not the message: its queued copy must stay.
+      consumeInput.messages = input.messages.filter((message) => {
+        const target = formatProxyVisibleMessageTarget(message) || input.target;
+        return !target || !this.agentVisibleDelivery.isCutPreviewOnly(agentId, target, message);
+      });
+    }
     const consumed = this.agentVisibleDelivery.recordConsumed(agentId, { ...consumeInput, contextId: this.freshnessContext(agentId)?.contextId });
     if (!consumed) return;
+    // #proj-runtime:#108: the agent read a parked message itself: its park ends.
+    for (const { key, message } of this.wakeLoopGuard.parkedMessages(agentId)) {
+      if (consumed.shouldSuppress(message)) this.endWakeLoopPark(agentId, key, "read");
+    }
     this.completeTrackedMentionsSeenByModel(agentId);
 
     const suppress = (messages: AgentMessage[] | undefined): number => {
@@ -5949,10 +6715,17 @@ export class AgentProcessManager {
         // echo) ends the outstanding notice; consumed rows are out by now.
         if (input.source !== "agent_api_send_commit") this.releaseNoticeHoldOnRead(agentId);
       },
+      learnConversationId: ({ conversationId, targets, name }) => this.agentVisibleDelivery.learnConversationId(agentId, conversationId, targets, name),
       recordHeldWriteSpan: (input) => this.agentVisibleDelivery.recordHeldWriteSpan(agentId, {
         ...input,
         contextId: this.freshnessContext(agentId)?.contextId,
       }),
+      recordCutPreviewsShown: (input) => this.agentVisibleDelivery.recordCutPreviewShown(agentId, {
+        ...input,
+        contextId: this.freshnessContext(agentId)?.contextId,
+      }),
+      // Read at each held response, so a server:features flip needs no restart.
+      heldCutPreviewUnseen: () => this.agents.get(agentId)?.config.heldCutPreviewUnseen === true,
       getHeldWriteSpan: ({ target, writeKey }) => this.agentVisibleDelivery.getHeldWriteSpan(agentId, this.freshnessContext(agentId), target, writeKey),
       getThreadTargetOfMessage: ({ parentTarget, messageId }) => this.agentVisibleDelivery.threadTargetOfMessage(agentId, parentTarget, messageId),
       recordTrace: (name, attrs, status) => this.recordDaemonEvent(name, attrs, status),
@@ -5962,7 +6735,7 @@ export class AgentProcessManager {
       recordSendOutcome: (outcome) => {
         this.turnSummaries.noteSendOutcome(agentId, outcome, Date.now());
         const ap = this.agents.get(agentId);
-        if (ap?.runtimeTraceSpan) noteRaftMessageSendOutcome(ap.runtimeTraceCounters, outcome.state);
+        if (ap?.runtimeTraceSpan) noteRaftMessageSendOutcome(ap.runtimeTraceCounters, outcome);
       },
       recordMessageCommitted: ({ messageId, route }) => this.contextView.onMessageCommitted(agentId, messageId, route),
     });
@@ -5990,6 +6763,20 @@ export class AgentProcessManager {
       entries: activity.entries,
       launchId: ap?.launchId || undefined,
       clientSeq: ap ? this.activitySink.nextClientSeq(agentId) : undefined,
+      isHeartbeat: false,
+    });
+  }
+
+  /** Rows in the Activity Log on the agent's current activity (no status change). */
+  private publishActivityRows(agentId: string, ap: AgentProcess, entries: TrajectoryEntry[]): void {
+    this.activitySink.send({
+      agentId,
+      activityKind: ap.lastActivityKind || "online",
+      detail: ap.lastActivityDetail || "",
+      detailKind: ap.lastActivityDetailKind,
+      entries,
+      launchId: ap.launchId || undefined,
+      clientSeq: this.activitySink.nextClientSeq(agentId),
       isHeartbeat: false,
     });
   }
@@ -6046,7 +6833,7 @@ export class AgentProcessManager {
     // foreground one that runs a few seconds) is not a sub-agent: no
     // sub-agent row in Activity. A backgrounded one is still work the quiet
     // turn waits for (task #1260), so its start and end re-state that status.
-    if (event.taskKind === "command" || event.taskKind === "other") {
+    if (event.taskKind === "command" || event.taskKind === "mcp_task" || event.taskKind === "other") {
       this.recordDaemonEvent("daemon.runtime.background_task.progress", {
         agentId,
         launchId: ap.launchId || undefined,
@@ -6269,6 +7056,14 @@ export class AgentProcessManager {
   ): AgentNoProcessResidencyTransitionIdentity {
     const runtimeContext = config.runtimeContext;
     const agentLaunchIdPresent = typeof launchId === "string" && launchId.length > 0;
+    let resolvedDriverId = driverId;
+    if (!resolvedDriverId) {
+      try {
+        resolvedDriverId = this.driverResolver(config.runtime || "claude").id;
+      } catch {
+        resolvedDriverId = config.runtime || "unknown_driver";
+      }
+    }
     return {
       agentId,
       agentLaunchId: agentLaunchIdPresent ? launchId : "missing_launch_id",
@@ -6276,7 +7071,7 @@ export class AgentProcessManager {
       serverId: runtimeContext?.serverId || "unknown_server",
       machineId: runtimeContext?.machineId || "unknown_machine",
       runtime: config.runtime || "unknown_runtime",
-      driver: driverId || this.driverResolver(config.runtime || "claude").id,
+      driver: resolvedDriverId,
       launchSource,
     };
   }
@@ -6388,6 +7183,7 @@ export class AgentProcessManager {
   private recordInboxDroppedOnExit(agentId: string, ap: AgentProcess, exitPath: string, messages: AgentMessage[]): void {
     const dropped = messages.filter((message) => !this.isTransientDelivery(message));
     if (dropped.length === 0) return;
+    this.ackCustodyDroppedOnExit(agentId, dropped);
     const expected = EXPECTED_SERVER_CARRIED_EXIT_PATHS.has(exitPath);
     const line = `[Agent ${agentId}] Runtime closed via ${exitPath} with ${dropped.length} unconsumed queued message(s); not carried by the daemon, they stay unread on the server`;
     if (expected) logger.info(line);
@@ -6400,6 +7196,7 @@ export class AgentProcessManager {
       // containing a `path` segment, so `exit_path` never reached disk.
       exit_reason: exitPath,
       dropped_count: dropped.length,
+      app_event_count: new Set(dropped.flatMap((message) => message.third_party_event?.id ? [message.third_party_event.id] : [])).size,
       expected,
     }, expected ? "ok" : "error");
     this.reportDroppedAppEvents(agentId, ap, exitPath, dropped);
@@ -6439,7 +7236,7 @@ export class AgentProcessManager {
    * is waiting (or its deadline passed).
    */
   private respondToHandbackRefusal(agentId: string): boolean {
-    const waiting = this.specHandbacks.awaitingStart(agentId);
+    const waiting = this.sessionState.specHandbacks.awaitingStart(agentId);
     if (!waiting) return false;
     this.sendAgentStatus(agentId, "inactive", null);
     const detail = waiting === "idle_stop" ? "Waking up\u2026" : "Starting with the new runtime config\u2026";
@@ -6535,7 +7332,7 @@ export class AgentProcessManager {
     // #wg-rbac:#27: the queued start keeps the runner credential it holds.
     // Reconciler step 11: and its config, when this start's is older than one already applied.
     const carried = this.carryRunnerCredential(agentId, item.config, start);
-    if (!this.configRevisions.isStaleStart(start.config)) item.config = carried;
+    if (!this.sessionState.configRevisions.isStaleStart(start.config)) item.config = carried;
     item.unreadSummary = start.unreadSummary;
     item.openTasks = start.openTasks;
     item.resumePrompt = start.resumePrompt;
@@ -6630,7 +7427,7 @@ export class AgentProcessManager {
     ap.sessionReadyForDelivery = nextSessionReadyForDelivery;
     // Reconciler step 11: a start older than a config already applied rebinds
     // the launch, session and wake, but the running config stays the newer one.
-    const staleConfig = this.configRevisions.isStaleStart(start.config);
+    const staleConfig = this.sessionState.configRevisions.isStaleStart(start.config);
     if (staleConfig) {
       this.recordDaemonEvent("daemon.agent.config_push", { agentId, outcome: "stale_start_config_kept", launchId: nextLaunchId || undefined });
       logger.info(`[Agent ${agentId}] Start rebound; its config is older than the one applied, which stays`);
@@ -6639,7 +7436,7 @@ export class AgentProcessManager {
 
     this.recordStartRebind(agentId, start, reason, previousLaunchId, nextLaunchId, nextSessionId);
     // RFC 071: this launch is carried by the registered process.
-    if (start.launchId) this.settleLaunches(agentId, [start.launchId], { kind: "rebound", processInstanceId: ap.processInstanceId });
+    if (start.launchId) this.serverStartLedgerService.settleLaunches(agentId, [start.launchId], { kind: "rebound", processInstanceId: ap.processInstanceId });
 
     this.sendAgentStatus(agentId, "active", nextLaunchId);
     // A process that already produced output is ready for the launch it now carries.
@@ -6675,7 +7472,7 @@ export class AgentProcessManager {
    */
   private stopProcessForStartOfAnotherRuntime(agentId: string, config: AgentConfig, launchId: string | undefined): boolean {
     const running = this.agents.get(agentId);
-    if (!running || this.configRevisions.isStaleStart(config) || !this.runtimeProcessBindingFence.refusesRuntime(running, config.runtime)) return false;
+    if (!running || this.sessionState.configRevisions.isStaleStart(config) || !this.runtimeProcessBindingFence.refusesRuntime(running, config.runtime)) return false;
     this.recordDaemonEvent("daemon.agent.start.replaces_process", {
       agentId,
       launchId,
@@ -6756,7 +7553,7 @@ export class AgentProcessManager {
     const ap = this.agents.get(agentId);
     // Kept for the next registration on either host: a start older than it
     // may still register a new process (AgentConfigRevisions).
-    this.configRevisions.holdPush(agentId, { config, revision });
+    this.sessionState.configRevisions.holdPush(agentId, { config, revision });
     if (ap) {
       this.applyConfigToProcess(agentId, ap, config, revision, "running", options);
       return;
@@ -6794,12 +7591,12 @@ export class AgentProcessManager {
         ? ["runtime", ...rawDrift]
         : rawDrift;
       const foregroundBusy = ap.driver.lifecycle.kind === "per_turn"
-        || this.agentNotIdle(agentId, ap, { ignoreBackgroundTasks: true, ignoreUntoldInbox: true }) !== null;
+        || this.agentNotIdle(agentId, ap, { ignoreBackgroundTasks: true, ignoreWorkers: true, ignoreUntoldInbox: true }) !== null;
       // Record the interrupted-turn handoff note whenever `interrupt` is true
       // and a foreground turn is active — even if `explicitDrift` is empty —
       // because the server is about to follow with `resetAgent` regardless.
       if (foregroundBusy) {
-        this.interruptedTurns.write(agentId, explicitDrift);
+        this.sessionState.interruptedTurns.write(agentId, explicitDrift);
       }
       this.replaceRunningConfig(agentId, ap, config, ap.sessionId || ap.config.sessionId || null, { skipReconcile: true });
       this.recordDaemonEvent("daemon.agent.config_push", {
@@ -6824,7 +7621,7 @@ export class AgentProcessManager {
           host: "legacy",
         });
         logger.info(`[Agent ${agentId}] Config revision ${revision} interrupting ${foregroundBusy ? "active" : "idle"} runtime (spec drift: ${explicitDrift.join(", ") || "none"})`);
-        this.specHandbacks.mark(agentId);
+        this.sessionState.specHandbacks.mark(agentId);
         void this.stopAgent(agentId, { silent: true });
       }
       return;
@@ -6859,7 +7656,7 @@ export class AgentProcessManager {
         if (this.lifecycleRecords.getSpawnFailBackoff(agentId)?.reason === "rate_limited") this.resetSpawnFailBackoff(agentId, "suppressed");
       }
       this.lifecycleRecords.deleteRestartSnapshot(agentId);
-      this.specHandbacks.mark(agentId);
+      this.sessionState.specHandbacks.mark(agentId);
       this.recordDaemonEvent("daemon.agent.config_push", { agentId, revision, outcome: "idle_handed_to_server" });
       logger.info(`[Agent ${agentId}] Config revision ${revision} needs a new session or host; the server starts the agent at its next message`);
       return;
@@ -6883,7 +7680,7 @@ export class AgentProcessManager {
    * dropped.
    */
   private applyHeldConfigPush(agentId: string, ap: AgentProcess): void {
-    const held = this.configRevisions.takeHeldPush(agentId);
+    const held = this.sessionState.configRevisions.takeHeldPush(agentId);
     if (!held) return;
     if (!held.applies) {
       this.recordDaemonEvent("daemon.agent.config_push", { agentId, revision: held.push.revision, outcome: "held_dropped_stale" });
@@ -6912,7 +7709,7 @@ export class AgentProcessManager {
   private reportSession(agentId: string, ap: AgentProcess | undefined, sessionId: string | null | undefined): void {
     const reportable = this.reportableSessionId(ap, sessionId);
     if (!reportable) return;
-    if (ap) this.lastSessions.write(agentId, ap.startedSpec.runtime, reportable);
+    if (ap) this.sessionState.lastSessions.write(agentId, ap.startedSpec.runtime, reportable);
     this.sendToServer({ type: "agent:session", agentId, sessionId: reportable, launchId: ap?.launchId || undefined });
   }
 
@@ -6936,7 +7733,7 @@ export class AgentProcessManager {
       reason,
       refusal_detail: detail,
     }, "error");
-    if (start.launchId) this.settleLaunches(agentId, [start.launchId], { kind: "not_spawned", reason });
+    if (start.launchId) this.serverStartLedgerService.settleLaunches(agentId, [start.launchId], { kind: "not_spawned", reason });
     if (start.wakeMessage) this.keepRefusedWakeMessage(agentId, start.wakeMessage, start.wakeMessageTransient === true);
   }
 
@@ -6989,7 +7786,7 @@ export class AgentProcessManager {
     const launchId = pending?.launchId || start.launchId || null;
     // Every accepted server launch still waiting gets its result, with the
     // refusal's own reason (storage_blocked and needs_manual clear differently).
-    this.settleAllAcceptedLaunches(agentId, reason);
+    this.serverStartLedgerService.settleAllAcceptedLaunches(agentId, reason);
     this.cancelRuntimeErrorProcessRestart(agentId);
     this.lifecycleRecords.setTerminalFailure(agentId, { detail, launchId });
     if (kept.length > 0) this.startingInboxes.bufferMessagesDuringStart(agentId, kept);
@@ -7018,39 +7815,8 @@ export class AgentProcessManager {
     this.broadcastActivity(agentId, "error", detail, [], launchId, "runtime_error");
   }
 
-  /**
-   * RFC 071: DaemonCore accepted a server `agent:start` for this launch. The
-   * launch now owes exactly one final result: named in `process_spawned`
-   * (its own launch or `supersededLaunchIds`), `rebound` onto a running
-   * process, or `not_spawned` with a reason. Internal restarts never call this.
-   */
-  noteServerStartAccepted(agentId: string, launchId: string | undefined): boolean {
-    if (!launchId) return true;
-    const pending = this.acceptedLaunches.get(agentId) ?? [];
-    if (pending.includes(launchId)) return true;
-    // Bounded admission: never drop an accepted launch. When the agent already
-    // has the maximum number of launches waiting for a result, this start is
-    // refused before acceptance and gets its own correlated final result.
-    if (pending.length >= ACCEPTED_LAUNCHES_PER_AGENT_MAX) {
-      if (this.daemonInstanceId) {
-        this.sendToServer({
-          type: "agent:start:outcome",
-          agentId,
-          daemonInstanceId: this.daemonInstanceId,
-          launchId,
-          clientSeq: this.activitySink.nextClientSeq(agentId),
-          result: { kind: "not_spawned", reason: "admission_full" },
-        });
-      }
-      return false;
-    }
-    pending.push(launchId);
-    this.acceptedLaunches.set(agentId, pending);
-    return true;
-  }
-
   /** task #365: from `machine:context` (see `serverStartContext`). */
-  setServerStartContext(context: { spawnErrorCapable: boolean; connectionEpochId: string | null }): void {
+  setServerStartContext(context: { spawnErrorCapable: boolean }): void {
     this.serverStartContext = { ...context };
   }
 
@@ -7078,20 +7844,13 @@ export class AgentProcessManager {
     this.serverCountsStickyReasons = capable;
   }
 
-  /** task #365: the current connection's server-side id, null before `machine:context` or from an older server. */
   /**
    * task #365: a start's claimed connection epoch (`claimedConnectionEpochId`,
    * carried with the start itself) names another connection than the current
-   * one. A start without one (older server, human start, daemon-internal
-   * restart) has no claim to check.
+   * one (the server-start ledger's, which core sets from `machine:context`).
    */
   private isStaleClaim(claimedConnectionEpochId: string | null): boolean {
-    const current = this.serverStartContext.connectionEpochId;
-    return Boolean(claimedConnectionEpochId && current && claimedConnectionEpochId !== current);
-  }
-
-  get currentConnectionEpochId(): string | null {
-    return this.serverStartContext.connectionEpochId;
+    return this.serverStartLedgerService.isStaleClaim(claimedConnectionEpochId);
   }
 
   /** task #365: whether a proven never-created child is reported as `not_spawned: spawn_error` (else: today's crash path). */
@@ -7139,7 +7898,7 @@ export class AgentProcessManager {
     runtime.on("error", () => {
       if (!isSpawnSyscall(ap.spawnErrorSyscall) || this.agents.get(agentId) !== ap) return;
       ap.spawnNoProcess = true;
-      this.settleAllAcceptedLaunches(agentId, "spawn_error");
+      this.serverStartLedgerService.settleAllAcceptedLaunches(agentId, "spawn_error");
       if (!ap.spawnReported && this.runtimeProcessGate && this.daemonInstanceId) {
         this.runtimeProcessGate.processNotStarted(agentId, ap.processInstanceId);
       }
@@ -7152,17 +7911,6 @@ export class AgentProcessManager {
       this.recordDaemonEvent("daemon.agent.spawn.late_spawn_error", { agentId, launchId: launchId ?? undefined });
       this.sendAgentStatus(agentId, "inactive", launchId);
     });
-  }
-
-  /**
-   * RFC 071: a start DaemonCore failed on its own (before or around the
-   * process manager). Settles the launch `not_spawned` only if it is still
-   * waiting for a result; a launch the process manager already settled
-   * (spawned, rebound, or failed with its own reason) is left alone.
-   */
-  settleServerStartNotSpawned(agentId: string, launchId: string | undefined, reason: AgentStartNotSpawnedReason): void {
-    if (!launchId || !this.acceptedLaunches.get(agentId)?.includes(launchId)) return;
-    this.settleLaunches(agentId, [launchId], { kind: "not_spawned", reason });
   }
 
   getAgentStartAcceptance(agentId: string): AgentStartAcceptance {
@@ -7339,7 +8087,7 @@ export class AgentProcessManager {
       // No process and no restart snapshot: every idle agent is in this state
       // after a daemon restart or upgrade. The Server owns the config, so the
       // wake is its decision (task #1103); nothing is retried locally.
-      return this.requestServerWake(agentId, item, count, recordNotice);
+      return this.serverStartLedgerService.requestServerWake(agentId, item, count, recordNotice);
     }
     if (lifecycleRecord.kind !== "idle") {
       recordNotice("not_idle", "error");
@@ -7522,99 +8270,6 @@ export class AgentProcessManager {
     }, "error");
   }
 
-  private requestServerWake(
-    agentId: string,
-    item: AgentInboxAppItem,
-    pendingAppItems: number,
-    recordNotice: (outcome: string, status: "ok" | "error") => void,
-  ): boolean {
-    const existing = this.pendingServerWakes.get(agentId);
-    if (existing && existing.itemId === item.itemId) {
-      // Duplicate fire while the Server has not answered yet: the parked
-      // request already carries this exact item and id.
-      recordNotice("server_wake_pending", "ok");
-      return true;
-    }
-    const pending: PendingServerWake = {
-      wakeRequestId: serverWakeRequestId(agentId, item.itemId),
-      itemId: item.itemId,
-      appId: item.appId,
-      sourceRef: {
-        kind: item.sourceRef.kind,
-        id: item.sourceRef.id,
-        ...(item.sourceRef.revision !== undefined ? { revision: item.sourceRef.revision } : {}),
-      },
-      pendingAppItems,
-      requestedAtMs: this.clockNow(),
-    };
-    const activeContext = getActiveTraceContext();
-    if (activeContext) pending.traceparent = formatTraceparent(activeContext);
-    this.pendingServerWakes.set(agentId, pending);
-    if (!this.serverConnected()) {
-      // Parked, not dropped: handleConnect resends it once. No local timer.
-      recordNotice("server_wake_queued_offline", "ok");
-      return true;
-    }
-    this.sendToServer(this.serverWakeRequestMessage(agentId, pending));
-    recordNotice("server_wake_requested", "ok");
-    return true;
-  }
-
-  private serverWakeRequestMessage(
-    agentId: string,
-    pending: PendingServerWake,
-  ): Extract<MachineToServerMessage, { type: "agent:wake:request" }> {
-    return {
-      type: "agent:wake:request",
-      agentId,
-      wakeRequestId: pending.wakeRequestId,
-      reason: "app_inbox_notice",
-      appId: pending.appId,
-      sourceRef: pending.sourceRef,
-      pendingAppItems: pending.pendingAppItems,
-      ...(pending.traceparent ? { traceparent: pending.traceparent } : {}),
-    };
-  }
-
-  /** Resend every parked server wake once; called on each connect edge. */
-  resendPendingServerWakes(): void {
-    for (const [agentId, pending] of this.pendingServerWakes) {
-      this.sendToServer(this.serverWakeRequestMessage(agentId, pending));
-      this.recordDaemonEvent("daemon.agent.server_wake.resent", {
-        agent_id: agentId,
-        wake_request_id: pending.wakeRequestId,
-        item_id: pending.itemId,
-        requested_at_ms: pending.requestedAtMs,
-      }, "ok");
-    }
-  }
-
-  /** The Server's typed answer to a parked wake request. */
-  handleServerWakeOutcome(msg: Extract<ServerToMachineMessage, { type: "agent:wake:outcome" }>): void {
-    const pending = this.pendingServerWakes.get(msg.agentId);
-    const attrs = {
-      agent_id: msg.agentId,
-      wake_request_id: msg.wakeRequestId,
-      outcome: msg.outcome,
-      ...(msg.reason ? { reason: msg.reason } : {}),
-      matched_pending: pending?.wakeRequestId === msg.wakeRequestId,
-    };
-    if (!pending || pending.wakeRequestId !== msg.wakeRequestId) {
-      // Stale or unknown: never apply it to a different live request.
-      this.recordDaemonEvent("daemon.agent.server_wake.outcome", { ...attrs, ignored: true }, "ok");
-      return;
-    }
-    this.pendingServerWakes.delete(msg.agentId);
-    if (msg.outcome === "dispatched") {
-      this.recordDaemonEvent("daemon.agent.server_wake.outcome", attrs, "ok");
-      return;
-    }
-    // Refused is terminal for this request; the inbox item stays visible and
-    // the next fire may ask again (the Server may have changed its answer).
-    logger.error(`[Agent ${msg.agentId}] Server refused wake for due app-inbox item ${pending.itemId}: ${msg.reason ?? "unspecified"}`);
-    this.recordDaemonEvent("daemon.agent.server_wake.outcome", attrs, "error");
-  }
-
   /**
    * `recoveryGrant`: only for the admitted human start `launchId` is (RFC 071
    * outbox); every internal caller (restart, cold start, ...) passes none and
@@ -7651,8 +8306,7 @@ export class AgentProcessManager {
     }
     // Any start settles a parked server wake: the pending app-inbox items are
     // replayed to the new process by the ordinary start path.
-    const answeredServerWake = this.pendingServerWakes.get(agentId);
-    this.pendingServerWakes.delete(agentId);
+    const answeredServerWake = this.serverStartLedgerService.takePendingServerWake(agentId);
     if (answeredServerWake) this.serverWakeStartsOwed.set(agentId, answeredServerWake.itemId);
     if (launchId && catchupBatchId) {
       this.startCatchupBatches.set(agentId, { launchId, batchId: catchupBatchId });
@@ -7662,11 +8316,12 @@ export class AgentProcessManager {
     // Supersede pending stop completions before queuing or awaiting startup.
     // Even a failed replacement owns the newer status.
     this.lifecycleRecords.recordStart(agentId);
-    this.forgetSpecHandback(agentId);
+    this.sessionState.specHandbacks.forget(agentId);
     // Server features: this config is as new as the answers applied so far.
     this.startConfigFeaturesGeneration.set(agentId, this.serverFeaturesGeneration);
     // Back on this host: what it last ran on another host is no longer what it runs.
-    this.lastHostedSessions.delete(agentId);
+    this.contextView.forgetHostedSession(agentId);
+    this.forgetLastLaunchIdUnless(agentId, launchId);
     this.contextView.observeFlag(agentId, config.agentContextView === true, "start");
     this.releaseCredentialInvalidForModelChange(agentId, config);
     // Reconciler step 12: another runtime or model may work.
@@ -7876,7 +8531,7 @@ export class AgentProcessManager {
       reason,
     }, "cancelled");
     logger.info(`[Agent ${agentId}] Queued start cancelled (${reason})`);
-    this.settleAllAcceptedLaunches(agentId, "cancelled");
+    this.serverStartLedgerService.settleAllAcceptedLaunches(agentId, "cancelled");
     this.releaseUnheldRunnerCredential(agentId, item.config, item.launchId || null);
     item.resolve("cancelled");
     return true;
@@ -7890,7 +8545,7 @@ export class AgentProcessManager {
         reason,
       }, "cancelled");
       logger.info(`[Agent ${item.agentId}] Queued start cancelled (${reason})`);
-      this.settleAllAcceptedLaunches(item.agentId, "cancelled");
+      this.serverStartLedgerService.settleAllAcceptedLaunches(item.agentId, "cancelled");
       this.releaseUnheldRunnerCredential(item.agentId, item.config, item.launchId || null);
     });
     for (const item of cancelled) {
@@ -7985,9 +8640,10 @@ export class AgentProcessManager {
     let startStopEpoch = this.lifecycleRecords.stopEpoch(agentId);
     this.agentStarts.markStarting(agentId);
     // Reconciler step 5: what a previous daemon left running is reaped first.
-    if (this.orphanSweepPending && this.orphanSweep) {
+    const orphanSweep = this.runtimeProcessLedgerService.pendingOrphanSweep();
+    if (orphanSweep) {
       this.recordDaemonEvent("daemon.agent.start.waiting_for_orphan_reap", { agentId, launchId }, "ok", spawnTraceparent);
-      await this.orphanSweep;
+      await orphanSweep;
     }
     // Reconciler step 5: a stopped process of this agent that has not been
     // seen to exit yet (at most the stop grace plus the confirmation window)
@@ -8006,7 +8662,7 @@ export class AgentProcessManager {
         this.agentStarts.clearStarting(agentId);
         this.lifecycleRecords.deletePendingStartRebind(agentId);
         this.closeNoProcessResidency(agentId, "suppressed", { negativeEvidenceBucket: "explicit_stop" });
-        this.settleAllAcceptedLaunches(agentId, "cancelled");
+        this.serverStartLedgerService.settleAllAcceptedLaunches(agentId, "cancelled");
         this.recordDaemonEvent("daemon.agent.start.held_cancelled", { agentId, launchId, reason: "stopped_while_previous_exited" });
         return "cancelled";
       }
@@ -8017,6 +8673,8 @@ export class AgentProcessManager {
     let pendingStartRebind: PendingStartRebind | undefined;
     const originalLaunchId = launchId || null;
     let recycledFromSessionId: string | null = null;
+    // #triage:#657: the Activity Log row of a recycled start (flag on), shown with its first "Message received".
+    let wakeRecycleNotice: TrajectoryEntry | null = null;
     let carriedAppNotice: { items: readonly AgentInboxAppItem[]; wakeItemIds: ReadonlySet<string> } | null = null;
     // task #925: a notice this start carried that never reached a process
     // stays owed to the next start (a waking one may start the agent again).
@@ -8033,13 +8691,13 @@ export class AgentProcessManager {
     try {
 
     const agentDataDir = path.join(this.dataDir, agentId);
-    await initializeLaunchWorkspace(agentDataDir, agentId, config);
+    await initializeLaunchWorkspace(agentDataDir, agentId, config, this.connectedServerId());
     // Reconciler step 8a: the session rules whose facts are known here (step
     // 7's spec drop, then task #10's refusal), before the start waits.
     config = this.withStartSessionChoice(agentId, config, launchId, { stuck: true });
     // #wg-ax:#3: an explicit session reset (no prior session to resume) clears
     // any failed-recycle hold recorded for an earlier session.
-    if (!config.sessionId) this.wakeRecycleFailures.clear(agentId);
+    if (!config.sessionId) this.sessionState.wakeRecycleFailures.clear(agentId);
 
     // RFC 071 outbox: the one spawn entry every start goes through (server
     // starts, crash respawn, wake / message cold start, restart on message,
@@ -8064,7 +8722,7 @@ export class AgentProcessManager {
         this.agentStarts.clearStarting(agentId);
         this.lifecycleRecords.deletePendingStartRebind(agentId);
         this.closeNoProcessResidency(agentId, "suppressed", { negativeEvidenceBucket: "explicit_stop" });
-        this.settleAllAcceptedLaunches(agentId, "cancelled");
+        this.serverStartLedgerService.settleAllAcceptedLaunches(agentId, "cancelled");
         this.recordDaemonEvent("daemon.agent.start.held_cancelled", { agentId, launchId, reason: confirmed ? "stopped_after_confirmation" : "wait_cancelled" });
         return "cancelled";
       }
@@ -8082,7 +8740,7 @@ export class AgentProcessManager {
       if (this.lifecycleRecords.stopEpochChanged(agentId, startStopEpoch)) {
         // A stop arrived meanwhile: it wins; no refusal state is left behind.
         this.closeNoProcessResidency(agentId, "suppressed", { negativeEvidenceBucket: "explicit_stop" });
-        this.settleAllAcceptedLaunches(agentId, "cancelled");
+        this.serverStartLedgerService.settleAllAcceptedLaunches(agentId, "cancelled");
         return "cancelled";
       }
       this.refuseUnreliableSpawn(agentId, { config, wakeMessage, wakeMessageTransient, launchId, startDispatchId }, spawnRefusal.detail, spawnTraceparent, spawnRefusal.reason);
@@ -8109,6 +8767,7 @@ export class AgentProcessManager {
       resumePrompt = pendingStartRebind.resumePrompt;
       if (pendingStartRebind.launchId) claimedConnectionEpochId = pendingStartRebind.claimedConnectionEpochId ?? null;
       launchId = pendingStartRebind.launchId || launchId;
+      this.forgetLastLaunchIdUnless(agentId, launchId);
       resumeMessages = pendingStartRebind.resumeMessages;
       startStopEpoch = pendingStartRebind.stopEpochAtRebind ?? startStopEpoch;
       if (pendingStartRebind.wakeMessage) {
@@ -8194,7 +8853,7 @@ export class AgentProcessManager {
       hasResumePrompt: Boolean(resumePrompt),
       homeDir: this.runtimeSessionHomeDir,
       warmStop,
-      priorRecycleFailed: this.wakeRecycleFailures.hasFailed(agentId, runtimeConfig.sessionId),
+      priorRecycleFailed: this.sessionState.wakeRecycleFailures.hasFailed(agentId, runtimeConfig.sessionId),
     });
     // A warm stop this start resumed anyway (a resume prompt, a runtime-profile
     // control, unknown facts): marking that session again would stop it after
@@ -8226,6 +8885,7 @@ export class AgentProcessManager {
       this.recordDaemonEvent("daemon.agent.wake_recycle", { ...applied.traceAttrs, ...wakeRecycleKindTraceAttrs(wakeChoice.recycle, typeof startTriggerKind === "string" ? startTriggerKind : undefined) });
       logger.info(`[Agent ${agentId}] ${applied.logLine}`);
       logger.info(describeRecycledWakeLogLine(agentId, wakeChoice.recycle, "legacy"));
+      wakeRecycleNotice = wakeRecycleActivityEntry(runtimeConfig, wakeChoice.recycle);
     }
     const isResume = !!runtimeConfig.sessionId || wakeRecycle.action === "recycle";
     const standingPrompt = driver.buildSystemPrompt(runtimeConfig, agentId);
@@ -8257,10 +8917,15 @@ export class AgentProcessManager {
     // Read `interruptedTurns` non-destructively here and delete only once the
     // spawn commits (beside `serverFeaturesNoticeBase.delete`), so a pre-spawn
     // failure, credential hold, or cancelled start never loses the handoff note.
-    const interruptedTurn = this.interruptedTurns.read(agentId);
+    const interruptedTurn = this.sessionState.interruptedTurns.read(agentId);
+    // What the first input is planned from. Anything buffered after this
+    // point (during the awaits below) is not in it and is handed to the live
+    // process once the start commits (deliverLateStartingInbox).
+    const plannedStartingInbox = this.startingInboxes.values(agentId);
     const startupInput = planStartupInput({
       driver,
       runtimeConfig,
+      nowMs: this.clockNow(),
       isResume,
       nativeStandingPrompt: Boolean(driver.supportsNativeStandingPrompt),
       standingPromptReachesSession,
@@ -8271,7 +8936,7 @@ export class AgentProcessManager {
       resumeMessages,
       unreadSummary,
       openTasks,
-      startingInboxMessages: this.startingInboxes.values(agentId),
+      startingInboxMessages: plannedStartingInbox,
       ...(interruptedTurn ? { continueAfterCatchup: true } : {}),
       projectThreadJoinContexts: (messages, renderContext) => this.projectThreadJoinContextsForRuntimeInput(agentId, messages, renderContext),
     });
@@ -8307,7 +8972,7 @@ export class AgentProcessManager {
     // start has committed.
     const serverFeaturesNoticeBase = this.serverFeaturesNoticeBase.get(agentId);
     const serverFeaturesNotice = serverFeaturesNoticeBase
-      ? formatServerFeaturesNotice(serverFeaturesNoticeBase, pickAgentServerFeatures(runtimeConfig), { supportsSubagents: driver.supportsSubagents === true })
+      ? formatServerFeaturesNotice(serverFeaturesNoticeBase, pickAgentServerFeatures(runtimeConfig))
       : null;
     if (serverFeaturesNotice) prompt = composeAxSurfaces(serverFeaturesNotice, prompt);
     // Unified constructed initial context (#proj-runtime:#80): every fresh
@@ -8321,7 +8986,7 @@ export class AgentProcessManager {
         config: runtimeConfig,
         workspacePath: agentDataDir,
         homeDir: this.runtimeSessionHomeDir,
-        priorSession: this.lastSessions.read(agentId),
+        priorSession: this.sessionState.lastSessions.read(agentId),
         readSessionSummary: () => this.sessionSummaries.read(agentId),
       });
       if (constructedInit.briefing || constructedInit.memoryBlock || interruptedTurn) {
@@ -8443,10 +9108,10 @@ export class AgentProcessManager {
       this.assertStartPendingDeliveryInvariants("credential-hold-start-drain");
       if (this.lifecycleRecords.stopEpochChanged(agentId, startStopEpoch)) {
         this.closeNoProcessResidency(agentId, "suppressed", { negativeEvidenceBucket: "explicit_stop" });
-        this.settleAllAcceptedLaunches(agentId, "cancelled");
+        this.serverStartLedgerService.settleAllAcceptedLaunches(agentId, "cancelled");
         return "cancelled";
       }
-      this.settleAllAcceptedLaunches(agentId, "deferred");
+      this.serverStartLedgerService.settleAllAcceptedLaunches(agentId, "deferred");
       const heldSessionId = recycledFromSessionId || runtimeConfig.sessionId || null;
       this.lifecycleRecords.setRestartSnapshot(agentId, {
         config: this.buildRestartSafeConfig(runtimeConfig, heldSessionId),
@@ -8493,12 +9158,12 @@ export class AgentProcessManager {
       if (this.lifecycleRecords.stopEpochChanged(agentId, startStopEpoch)) {
         this.closeNoProcessResidency(agentId, "suppressed", { negativeEvidenceBucket: "explicit_stop" });
         logger.info(`[Agent ${agentId}] Deferred ${driver.id} spawn suppressed by stop request`);
-        this.settleAllAcceptedLaunches(agentId, "cancelled");
+        this.serverStartLedgerService.settleAllAcceptedLaunches(agentId, "cancelled");
         return "cancelled";
       }
       // RFC 071: no process exists for these launches; a later message-driven
       // spawn reports itself as a respawn.
-      this.settleAllAcceptedLaunches(agentId, "deferred");
+      this.serverStartLedgerService.settleAllAcceptedLaunches(agentId, "deferred");
       const deferredSessionId = recycledFromSessionId || runtimeConfig.sessionId || null;
       this.lifecycleRecords.setRestartSnapshot(agentId, {
         config: this.buildRestartSafeConfig(runtimeConfig, deferredSessionId),
@@ -8508,7 +9173,9 @@ export class AgentProcessManager {
         // fabricate; the marker's processInstanceId is nullable by contract.
       });
       this.sendAgentStatus(agentId, "active", effectiveLaunchId);
-      this.broadcastActivity(agentId, "online", "Process idle", [], undefined, "idle");
+      // No process exists for this launch, but the status is its own.
+      if (effectiveLaunchId) this.lastLaunchByAgent.set(agentId, { launchId: effectiveLaunchId, endedAs: "idle" });
+      this.broadcastActivity(agentId, "online", "Process idle", [], effectiveLaunchId, "idle");
       this.recordDaemonEvent("daemon.agent.spawn.deferred", {
         ...this.agentStartDispatch.traceAttrs(agentId, config, wakeMessage, unreadSummary, resumePrompt, effectiveLaunchId || undefined, wakeMessageTransient, resumeMessages, startDispatchId),
         pending_messages_count: pendingMessages.length,
@@ -8605,8 +9272,9 @@ export class AgentProcessManager {
       processInstanceId,
     });
 
-    const startupInputMessages = (wakeMessageDeliveredAsInboxUpdate || wakeMessageWithheldByResumePrompt) && wakeMessage
-      ? [wakeMessage, ...startingInboxMessages]
+    const wakeForStartupInput = (wakeMessageDeliveredAsInboxUpdate || wakeMessageWithheldByResumePrompt) ? wakeMessage : undefined;
+    const startupInputMessages = wakeForStartupInput
+      ? [wakeForStartupInput, ...startingInboxMessages.filter((message) => !samePendingDelivery(message, wakeForStartupInput))]
       : resumeCatchupDeliveredAsInput
         ? resumeCatchupInputMessages
         : startingInboxMessages;
@@ -8666,9 +9334,12 @@ export class AgentProcessManager {
       lastActivity: "",
       lastActivityDetail: "",
       lastActivityDetailKind: "runtime_unavailable",
+      lastActivityObservedAtMs: null,
       recentStdout: [],
       recentStderr: [],
+      turnStderr: [],
       lastRuntimeError: null,
+      lastRuntimeErrorVisibleDetail: null,
       decisionErrorWindow: new DecisionErrorWindow(),
       runtimeErrorDeliveryBackoff: this.restoreProviderLimitBackoff(agentId, runtimeConfig, effectiveLaunchId),
       sessionReadyDeliveryRetry: createSessionReadyDeliveryRetryState(),
@@ -8685,14 +9356,25 @@ export class AgentProcessManager {
       pendingIdleInboxHold: null,
       gatedSteering: createGatedSteeringState(),
     };
-    this.startingInboxes.drainOnSpawn(agentId);
+    // Messages accepted (and acked) while the spawn was being prepared, after
+    // the first input was planned: the input does not carry them, so they are
+    // delivered to this process once its start commits (or is held as an
+    // unknown spawn).
+    const plannedStartingInboxSet = new Set(plannedStartingInbox);
+    const lateStartingInbox = this.startingInboxes.drainOnSpawn(agentId)
+      .filter((message) => !plannedStartingInboxSet.has(message));
     this.agents.set(agentId, agentProcess);
+    // A start does not trust the invalid record it finds (an agent that
+    // arrived here, a person's start): its sign-in is tried at once.
+    if (this.credentialInvalidHold(agentId, runtimeConfig)) {
+      credentialTrialsFor(this.lifecycleRecords.providerLimitLedger).trialNow(providerLimitCredentialKey(agentId, runtimeConfig), "agent_start");
+    }
     // View Context: a (re)started agent's availability, now that its process is known.
     this.contextView.onAgentStart(agentId, agentProcess.config.agentContextView === true);
     this.markTrackedMentionsToldAtStart(agentId, processInstanceId, firstInputMessages);
     if (this.lifecycleRecords.stopEpochChanged(agentId, startStopEpoch)) {
       // RFC 071: the runtime has not been started, so no child exists.
-      this.settleAllAcceptedLaunches(agentId, "cancelled");
+      this.serverStartLedgerService.settleAllAcceptedLaunches(agentId, "cancelled");
       keepCarriedAppNoticeOwed();
       await this.cleanupStoppedRuntimeStart(agentId, agentProcess);
       return "cancelled";
@@ -8792,6 +9474,7 @@ export class AgentProcessManager {
       if (!this.runtimeProcessBindingFence.acceptOutput(agentId, boundAgentProcess, runtime, "stderr")) return;
       const current = boundAgentProcess;
       current.recentStderr = pushRecentStderr(current.recentStderr, text);
+      current.turnStderr = pushRecentStderr(current.turnStderr, text);
       current.decisionErrorWindow.recordStderr(text);
       logger.error(`[Agent ${agentId} stderr]: ${text}`);
     });
@@ -8802,6 +9485,9 @@ export class AgentProcessManager {
       current.spawnError = err.message;
       const syscall = (err as NodeJS.ErrnoException).syscall;
       current.spawnErrorSyscall = typeof syscall === "string" ? syscall : null;
+      const { code: errorCode, path: errorPath } = err as NodeJS.ErrnoException;
+      current.spawnErrorCode = typeof errorCode === "string" ? errorCode : null;
+      current.spawnErrorPath = typeof errorPath === "string" ? errorPath : null;
       this.clearRuntimeStartupTimeout(current);
       this.recordDaemonEvent("daemon.agent.process.error", {
         ...this.processLifecycleIdentityAttrs(agentId, current),
@@ -8831,7 +9517,7 @@ export class AgentProcessManager {
       const exitUnconfirmed = exitReason === "kill_unconfirmed";
       // Only a confirmed exit ends its record: an unconfirmed one stays for
       // the next daemon's orphan sweep.
-      if (!exitUnconfirmed) this.runtimeProcessLedger?.forget(runtime.pid);
+      if (!exitUnconfirmed) this.runtimeProcessLedgerService.forget(runtime.pid);
       // RFC 071 §4.3 rule 3: the identity comes from THIS runtime's closure
       // (the process that exited), never from the registry, which may already
       // hold a newer process for the agent or nothing at all.
@@ -8910,6 +9596,9 @@ export class AgentProcessManager {
         // This happens when a process is replaced (e.g. restart on new message),
         // new process is added to the map, then the old process's exit handler fires.
         if (ap.runtime !== runtime) return;
+        // #proj-runtime:#107: a trial written to this process failed with it: handed back now, out of the inbox
+        // before the exit's facts copy it (a restart's first input, a held start's buffer), so never twice.
+        if (this.custodyTrials.get(agentId)?.processInstanceId === ap.processInstanceId) this.custodyTrialFailed(agentId, "process_ended");
         ap.notifications.clearTimer();
         this.inboxRows.reset(agentId);
         this.sendIntents.endAll(agentId);
@@ -8958,10 +9647,33 @@ export class AgentProcessManager {
         });
 
         this.interruptCompactionIfActive(agentId);
+        // #154: an idle end while the agent's `raft proc` jobs run keeps the
+        // launch's credential and proxy registration for them (no session).
+        // Idle is decided by the termination reason (apmIdleEndReasonOf, a
+        // closed set), and the exit must also be a clean one that waits for
+        // the next wake: a restart now, a hold, a hand-back for a new
+        // runtime, a crash or a stop revokes as before.
+        const idleEndReason = apmIdleEndReasonOf(expectedTerminationReason);
+        const idleEnd = idleEndReason !== null && !closeSticky && plan.kind === "clean" && plan.start === "next_wake" && !plan.hold
+          && !(expectedTerminationReason === "cold_idle_recycle" && this.specStopHandsBackToServer(ap));
+        const credentialId = ap.config.agentCredentialId;
+        const dormant = idleEnd && idleEndReason !== null && Boolean(credentialId) && keepLaunchDormantForJobs({
+          agentId,
+          launchId: ap.launchId || null,
+          credentialIds: credentialId ? [credentialId] : [],
+          revoke: () => this.revokeManagedRunnerCredential(agentId, ap.config, ap.launchId),
+          host: "apm",
+          reason: idleEndReason,
+        });
         cleanupLaunchProxies(agentId);
-        this.revokeManagedRunnerCredential(agentId, ap.config, ap.launchId);
+        if (!dormant) this.revokeManagedRunnerCredential(agentId, ap.config, ap.launchId);
         this.rememberSessionSpec(agentId, ap);
+        // Why it exited is settled by the exit plan acted on below: a clean
+        // exit that leaves the agent idle marks it so (`markLastLaunchIdle`).
+        this.rememberLastLaunch(agentId, ap, "crashed");
         this.agents.delete(agentId);
+        // #136: the process is gone: a stated hold is released (a silent stop sends no frame).
+        this.queueCustodySync(agentId);
         this.idleHolds.forget(agentId);
         // RFC 070 §6.5: a mark this process never reached its stop for goes with it (a stop it made is kept).
         this.warmRecycle.dropPending(agentId);
@@ -9013,7 +9725,7 @@ export class AgentProcessManager {
     }
     // Reconciler step 5: recorded until its exit is confirmed, so a daemon
     // that dies first has the next one reap it (the orphan sweep).
-    void this.runtimeProcessLedger?.record(runtime.pid, { agentId, launchId: effectiveLaunchId, host: "legacy" });
+    this.runtimeProcessLedgerService.recordLegacyRuntime(runtime.pid, { agentId, launchId: effectiveLaunchId });
     // task #365: the driver refused a stale launch before creating anything:
     // not a runtime failure, and never a spawn_error.
     if (startFailureCause instanceof StaleDispatchError) throw startFailureCause;
@@ -9054,6 +9766,7 @@ export class AgentProcessManager {
         logger.warn(`[Agent ${agentId}] No pid and no spawn error within ${SPAWN_EVIDENCE_WAIT_MS}ms; start outcome unknown, holding it`);
         keepCarriedAppNoticeOwed();
         this.holdUnknownSpawn(agentId, agentProcess, runtime, effectiveLaunchId);
+        this.deliverLateStartingInbox(agentId, agentProcess, lateStartingInbox);
         return "started";
       }
     }
@@ -9106,14 +9819,14 @@ export class AgentProcessManager {
     }
     // RFC 071 §4.3 rule 2: the identity of the process this launch spawned.
     this.sendProcessSpawned(agentId, agentProcess, effectiveLaunchId);
-    this.lastStartFailures.delete(agentId);
+    this.serverStartLedgerService.forgetStartFailure(agentId);
     // The start committed with the server features notice (or there was
     // nothing to tell): drop its base (a start that failed keeps it). Values
     // that reached this process while it was being started (an answer applied
     // before it was registered, or to it since) still count: the session runs
     // on what it spawned with, so it drifts from them like any other.
     this.serverFeaturesNoticeBase.delete(agentId);
-    if (interruptedTurn) this.interruptedTurns.delete(agentId);
+    if (interruptedTurn) this.sessionState.interruptedTurns.delete(agentId);
     const waitingServerFeatures = this.serverFeaturesGeneration > serverFeaturesGenerationAtSpawn && this.lastAppliedServerFeatures
       ? this.lastAppliedServerFeatures
       : pickAgentServerFeatures(agentProcess.config);
@@ -9148,7 +9861,8 @@ export class AgentProcessManager {
       this.#reportThirdPartyEventsDelivered(agentId, startupThirdPartyEventIds);
     }
     const startupAcceptedMessages = wakeMessage ? [wakeMessage] : resumeCatchupInputMessages.length > 0 ? resumeCatchupInputMessages : startingInboxMessages;
-    if (this.containsOrdinaryInboxMessage(startupAcceptedMessages)) this.broadcastMessageReceivedActivity(agentId, startupAcceptedMessages);
+    if (this.containsOrdinaryInboxMessage(startupAcceptedMessages)) this.broadcastMessageReceivedActivity(agentId, startupAcceptedMessages, wakeRecycleNotice ? [wakeRecycleNotice] : []);
+    else if (wakeRecycleNotice) this.publishActivityRows(agentId, agentProcess, [wakeRecycleNotice]);
     this.closeNoProcessResidency(agentId, "advanced");
     if (this.lifecycleRecords.deleteTerminalFailure(agentId)) {
       this.closeNoProcessResidency(agentId, "advanced", { negativeEvidenceBucket: "terminal_recovery_start_succeeded" });
@@ -9199,6 +9913,7 @@ export class AgentProcessManager {
         this.closeActivationTransition(agentProcess, "advanced", "spawn_prompt");
       }
     }
+    this.deliverLateStartingInbox(agentId, agentProcess, lateStartingInbox);
 
     // A start that arrived while this spawn was being prepared, after the
     // deferred rebind above was taken, is still pending. The server armed its
@@ -9220,7 +9935,7 @@ export class AgentProcessManager {
         // task #365: only the stale launch is refused; the agent's status is
         // left alone (a current start may own it). A start that arrived
         // while this one was being prepared is started on its own.
-        this.settleServerStartNotSpawned(agentId, err.launchId, "stale_dispatch");
+        this.serverStartLedgerService.settleServerStartNotSpawned(agentId, err.launchId, "stale_dispatch");
         if (agentProcess && !agentProcess.spawnReported && this.runtimeProcessGate && this.daemonInstanceId) {
           this.runtimeProcessGate.processNotStarted(agentId, agentProcess.processInstanceId);
         }
@@ -9244,7 +9959,7 @@ export class AgentProcessManager {
       // RFC 071: every launch still waiting has no process: either no child
       // was created, or it was folded after the child was reported (then it
       // was never carried by it).
-      this.settleAllAcceptedLaunches(
+      this.serverStartLedgerService.settleAllAcceptedLaunches(
         agentId,
         err instanceof RuntimeOutcomeStorageBlockedError
           ? "terminal_failure_outcome_storage_blocked"
@@ -9309,7 +10024,7 @@ export class AgentProcessManager {
     if (childCreated) {
       this.sendProcessSpawnedForOwnLaunch(agentId, ap, launchId);
     } else if (launchId) {
-      this.settleLaunches(agentId, [launchId], { kind: "not_spawned", reason: "cancelled" });
+      this.serverStartLedgerService.settleLaunches(agentId, [launchId], { kind: "not_spawned", reason: "cancelled" });
     }
     this.closeRuntimeReadinessTransition(ap, "terminal");
     this.closeActivationTransition(ap, "terminal");
@@ -9339,12 +10054,7 @@ export class AgentProcessManager {
   private sendProcessSpawnedForOwnLaunch(agentId: string, ap: AgentProcess, launchId: string | null): void {
     if (ap.spawnReported) return;
     ap.spawnReported = true;
-    const waiting = this.acceptedLaunches.get(agentId);
-    const owned = Boolean(launchId && waiting?.includes(launchId));
-    if (owned && waiting && launchId) {
-      waiting.splice(waiting.indexOf(launchId), 1);
-      if (waiting.length === 0) this.acceptedLaunches.delete(agentId);
-    }
+    const owned = this.serverStartLedgerService.takeAcceptedLaunch(agentId, launchId);
     if (!launchId || !this.daemonInstanceId) return;
     this.sendToServer({
       type: "agent:process_spawned",
@@ -9375,6 +10085,29 @@ export class AgentProcessManager {
     };
   }
 
+  /**
+   * Messages buffered in the starting inbox after a legacy start planned its
+   * first input (while it awaited the spawn config, the constructed init, ...)
+   * were accepted and acked, so the server never sends them again; the first
+   * input does not carry them. Once the start has committed they are
+   * delivered to the live process like any message arriving during its first
+   * turn, in the order they arrived among themselves. A message that arrives
+   * after the process is registered (during the runtime start) is routed to
+   * it directly and so can land ahead of these.
+   */
+  private deliverLateStartingInbox(agentId: string, ap: AgentProcess, messages: readonly AgentMessage[]): void {
+    if (messages.length === 0) return;
+    this.recordDaemonEvent("daemon.agent.start.late_starting_inbox_delivered", {
+      agentId,
+      launchId: ap.launchId || undefined,
+      late_messages_count: messages.length,
+    });
+    logger.info(`[Agent ${agentId}] Delivering ${messages.length} message(s) that arrived while its start was being prepared`);
+    for (const message of messages) {
+      this.deliverMessage(agentId, message);
+    }
+  }
+
   private async cleanupStoppedRuntimeStart(agentId: string, ap: AgentProcess): Promise<void> {
     if (this.agents.get(agentId) !== ap) return;
     ap.launchAbort?.abort();
@@ -9392,7 +10125,10 @@ export class AgentProcessManager {
     this.closeActivationTransition(ap, "terminal");
     cleanupLaunchProxies(agentId);
     this.revokeManagedRunnerCredential(agentId, ap.config, ap.launchId);
+    this.rememberLastLaunch(agentId, ap, "stopped");
     this.agents.delete(agentId);
+    // #136: the process is gone: a stated hold is released (a silent stop sends no frame).
+    this.queueCustodySync(agentId);
     this.idleHolds.forget(agentId);
     this.noteTurnActivity();
     this.closeNoProcessResidency(agentId, "suppressed", { negativeEvidenceBucket: "explicit_stop" });
@@ -9441,7 +10177,10 @@ export class AgentProcessManager {
     });
     cleanupLaunchProxies(agentId);
     this.revokeManagedRunnerCredential(agentId, ap.config, ap.launchId);
+    this.rememberLastLaunch(agentId, ap, "crashed");
     this.agents.delete(agentId);
+    // #136: the process is gone: a stated hold is released (a silent stop sends no frame).
+    this.queueCustodySync(agentId);
     this.idleHolds.forget(agentId);
     this.noteTurnActivity();
     this.lifecycleRecords.deleteRestartSnapshot(agentId);
@@ -9512,7 +10251,10 @@ export class AgentProcessManager {
     cleanupLaunchProxies(agentId);
     this.revokeManagedRunnerCredential(agentId, ap.config, ap.launchId);
     this.rememberSessionSpec(agentId, ap);
+    this.rememberLastLaunch(agentId, ap, "crashed");
     this.agents.delete(agentId);
+    // #136: the process is gone: a stated hold is released (a silent stop sends no frame).
+    this.queueCustodySync(agentId);
     this.idleHolds.forget(agentId);
     this.warmRecycle.dropPending(agentId);
     this.clearQueuedInputSettle(ap);
@@ -9631,7 +10373,7 @@ export class AgentProcessManager {
       // Nothing waits: the next wake starts the new session.
       this.lifecycleRecords.setRestartSnapshot(agentId, snapshot);
       this.sendAgentStatus(agentId, "active", ap.launchId);
-      this.broadcastActivity(agentId, "online", `${label} session ${what}; the next message starts a new session`, [], undefined, "idle");
+      this.broadcastActivity(agentId, "online", `${label} session ${what}; the next message starts a new session`, [], ap.launchId, "idle");
       return;
     }
     this.broadcastActivity(agentId, "working", `${label} session ${what}; starting a new session…`, [{
@@ -9697,7 +10439,7 @@ export class AgentProcessManager {
     // (idempotent): a sticky failure's own detail is a runtime's text too, and
     // the start-failure report below goes out as `runtime_unavailable`.
     const detail = scrubRuntimeErrorDiagnosticText(handoff.detail);
-    this.reportStartFailure(agentId, ap.launchId, { reason, detail, userMessage: detail }, ap.config.model);
+    this.serverStartLedgerService.reportStartFailure(agentId, ap.launchId, { reason, detail, userMessage: detail }, ap.config.model);
     // The diagnostic carries the class, reason and fingerprint only, never text.
     const { requiredAction: _requiredAction, ...runtimeError } = buildRuntimeErrorActivityDiagnostic(lastError || handoff.detail, { reasonProvenance: "daemon_fallback", nativeReasonPresent: false });
     this.broadcastActivity(
@@ -9739,56 +10481,13 @@ export class AgentProcessManager {
     };
   }
 
-  /** The config a launch runs with (daemon server URL, runner credential, provider, machine env defaults); every agent host launches with it. */
-  async buildSpawnConfig(agentId: string, config: AgentConfig): Promise<AgentConfig> {
-    // Every launch passes here. Env vars that can make this computer run other
-    // code (agentEnvVarPolicy.ts) are recorded, by name only, and the agent
-    // still starts: xxchan chose refusing new writes on the server over
-    // blocking here (#proj-raft-computer:bbea62a0). Local defaults merged
-    // below are not checked.
-    const riskyEnvVars = agentEnvVarsRefusal(config);
-    if (riskyEnvVars) {
-      logger.warn(`[Agent ${agentId}] Settings set env vars that can make this computer run other code: ${riskyEnvVars.names.join(", ") || "(none by name)"}${riskyEnvVars.invalidNameCount > 0 ? `, ${riskyEnvVars.invalidNameCount} invalid name(s)` : ""}; starting anyway`);
-      this.recordDaemonEvent("daemon.agent.spawn.risky_variables", {
-        agentId,
-        runtime: config.runtime,
-        risky_variable_names: riskyEnvVars.names.join(","),
-        invalid_variable_name_count: riskyEnvVars.invalidNameCount,
-      }, "ok");
-    }
-    // The daemon's live connection target is authoritative for agent-side chat
-    // bridge / CLI callbacks even when server config points at another origin.
-    const baseConfig = config.serverUrl === this.serverUrl
-      ? config
-      : { ...config, serverUrl: this.serverUrl };
-    const runnerConfig = await this.ensureManagedRunnerCredential(agentId, baseConfig);
-    let effectiveConfig = runnerConfig;
-    if (this.defaultAgentEnvVarsProvider) {
-      try {
-        const defaultEnvVars = await this.defaultAgentEnvVarsProvider({
-          runtime: runnerConfig.runtime,
-          model: runnerConfig.model,
-          envVars: runnerConfig.envVars,
-        });
-        const mergedEnvVars = { ...(defaultEnvVars ?? {}), ...(runnerConfig.envVars ?? {}) };
-        if (!this.sameEnvVars(mergedEnvVars, runnerConfig.envVars)) {
-          effectiveConfig = { ...runnerConfig, envVars: mergedEnvVars };
-        }
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
-        logger.warn(
-          `[Agent ${agentId}] Failed to resolve default runtime env vars — continuing without machine-level defaults (${reason})`,
-        );
-      }
-    }
-    // task #359: the server's passive_ax flag composed with the local
-    // RAFT_PASSIVE_AX kill switch (agent env_vars over process env). The
-    // context-generation writer reads the effective value from here.
-    const passiveAx = resolvePassiveAx(effectiveConfig.passiveAx, effectiveConfig.envVars);
-    if ((effectiveConfig.passiveAx === true) !== passiveAx) {
-      effectiveConfig = { ...effectiveConfig, passiveAx };
-    }
-    return effectiveConfig;
+  /**
+   * The config this host's launch runs with: the shared session state's
+   * (agentSessionState.ts), which the OAR host's launches use too. A method
+   * here so tests can stand in for it on this host's spawns.
+   */
+  private buildSpawnConfig(agentId: string, config: AgentConfig): Promise<AgentConfig> {
+    return this.sessionState.buildSpawnConfig(agentId, config);
   }
 
   private async requestManagedRunnerCredentialOnce(agentId: string, config: AgentConfig): Promise<RunnerCredential> {
@@ -9924,13 +10623,11 @@ export class AgentProcessManager {
   private reportSpecHandbackDeadline(agentId: string): void {
     if (this.agents.has(agentId) || this.agentStarts.hasQueued(agentId) || this.agentStarts.hasStarting(agentId)) return;
     this.recordDaemonEvent("daemon.agent.spec_handback_deadline", { agentId });
+    // No start came for the handed-back launch: it is not idle any more.
+    const lastLaunch = this.lastLaunchByAgent.get(agentId);
+    if (lastLaunch) this.lastLaunchByAgent.set(agentId, { ...lastLaunch, endedAs: "stopped" });
     this.sendAgentStatus(agentId, "inactive", null);
     this.broadcastActivity(agentId, "offline", "Process unavailable; restart required", [], undefined, "runtime_unavailable");
-  }
-
-  /** Reconciler step 11c: the agent starts (here or on the OAR host), so a later refusal is no longer its handback (`specHandbacks`). */
-  forgetSpecHandback(agentId: string): void {
-    this.specHandbacks.forget(agentId);
   }
 
   agentHostState(agentId: string): "none" | "idle" | "active" {
@@ -9940,31 +10637,6 @@ export class AgentProcessManager {
 
   holdsAgentStart(agentId: string): boolean {
     return this.agentHostState(agentId) === "active";
-  }
-
-  /**
-   * RFC 069 §8: the per-agent client sequence that activity, status and the
-   * RFC 071 frames share. Every agent host draws from this one counter, or the
-   * server drops frames of an agent that moved between hosts as out of order.
-   */
-  nextClientSeq(agentId: string): number {
-    return this.activitySink.nextClientSeq(agentId);
-  }
-
-  /**
-   * RFC 071 for another agent host (RFC 060): take every accepted launch of
-   * this agent still waiting for its result, which that host's
-   * `process_spawned` names (the spawn's own launch and `supersededLaunchIds`).
-   */
-  takeAcceptedLaunches(agentId: string): string[] {
-    const waiting = this.acceptedLaunches.get(agentId) ?? [];
-    this.acceptedLaunches.delete(agentId);
-    return [...waiting];
-  }
-
-  /** RFC 071 for another agent host: this launch is carried by that host's running process. */
-  settleServerStartRebound(agentId: string, launchId: string, processInstanceId: string): void {
-    this.settleLaunches(agentId, [launchId], { kind: "rebound", processInstanceId });
   }
 
   /** RFC 060: agents another host runs, for the transcript and runtime-profile reads. */
@@ -9993,7 +10665,7 @@ export class AgentProcessManager {
    */
   private deferStartRebind(agentId: string, start: PendingStartRebind): void {
     const config = this.carryRunnerCredential(agentId, null, start);
-    this.configRevisions.carryStaleMark(start.config, config);
+    this.sessionState.configRevisions.carryStaleMark(start.config, config);
     this.lifecycleRecords.setPendingStartRebind(agentId, { ...start, config });
   }
 
@@ -10035,15 +10707,6 @@ export class AgentProcessManager {
       fetchImpl: (url, init) => this.fetchImpl(url, init),
       recordEvent: (name, attrs, status) => this.recordDaemonEvent(name, attrs, status),
     });
-  }
-
-  private sameEnvVars(left: Record<string, string> | null | undefined, right: Record<string, string> | null | undefined): boolean {
-    const leftKeys = Object.keys(left ?? {});
-    const rightKeys = Object.keys(right ?? {});
-    if (leftKeys.length !== rightKeys.length) {
-      return false;
-    }
-    return leftKeys.every((key) => left?.[key] === right?.[key]);
   }
 
   private enqueueRuntimeProfileNotification(agentId: string, ap: AgentProcess, message: AgentMessage, kind: "migration" | "daemon_release_notice", key: string): void {
@@ -10100,46 +10763,6 @@ export class AgentProcessManager {
     return messages.some((message) => !runtimeProfileNotificationFromMessage(message));
   }
 
-  /**
-   * #proj-raft-computer:#46: a web login or provider connect for `authRuntime`
-   * succeeded on this Computer (RuntimeAuthHost `onCredentialsChanged`): the
-   * runtime's machine-shared credential (`shared:<runtime>`;
-   * `sharedCredentialsAuthRuntime`) has a new version. What its old version
-   * left ends, for every agent on it on both hosts:
-   * - it is no longer invalid (reconciler step 4a): the agents it held get
-   *   their held deliveries in the same process, with no human message
-   *   (`applyCredentialInvalidChange`);
-   * - its provider limit (the new account may have quota), and the live
-   *   backoffs or closed agents' cooldowns it armed. Those end as if their
-   *   wait had run out, through the same handlers their timers call: held
-   *   deliveries go to the process, or the agent starts from its pending
-   *   inbox (`releaseProviderLimit`).
-   * Own credentials (`agent:<id>`: own credential home or key) stay. No
-   * process is stopped or restarted. A logout clears nothing.
-   */
-  noteRuntimeCredentialsChanged(authRuntime: RuntimeAuthRuntime, reason: RuntimeAuthCredentialsChange): void {
-    if (reason === "logout") return;
-    // Reconciler step 12: a new sign-in or plan may have the model (both hosts' records).
-    const sticky = this.lifecycleRecords.exitStreaks.sticky;
-    for (const [agentId, unusable] of sticky.unusableModelAgents()) {
-      if (unusable.runtime === authRuntime) sticky.forgetUnusableModel(agentId);
-    }
-    const key = sharedProviderLimitCredentialKey(authRuntime);
-    const invalidReleased = this.lifecycleRecords.providerLimitLedger.releaseInvalid(key, "credentials_changed", { host: "legacy" });
-    const record = this.lifecycleRecords.getProviderLimit(key, this.clockNow());
-    const released = record ? this.releaseProviderLimit(key, record, "credentials_changed") : null;
-    this.recordDaemonEvent("daemon.agent.runtime_credentials_changed.cleared", {
-      runtime: authRuntime,
-      reason,
-      ...(record || invalidReleased.length > 0 ? { release_cause: "credentials_changed" } : {}),
-      credential_invalid_released: invalidReleased.length,
-      ...(invalidReleased.length > 0 ? { credential_invalid_reason: invalidReleased.map((each) => each.invalidReason).join(",") } : {}),
-      provider_limit_backoffs_cleared: record ? 1 : 0,
-      live_backoffs_ended: released?.liveBackoffsEnded ?? 0,
-      cooldowns_ended: released?.cooldownsEnded ?? 0,
-    });
-  }
-
   // ----- CREDENTIAL VALIDITY (#proj-raft-computer:#46, reconciler step 4a) ---
 
   /** Reconciler step 15: the account a process starting on `config` signs in as (never throws). */
@@ -10183,6 +10806,29 @@ export class AgentProcessManager {
   }
 
   /**
+   * A trial of the sign-in `key` (credentialTrials.ts): the account-usage
+   * read of a live agent of this host on it, when its runtime has one that
+   * reads the sign-in the agent runs on. Null when none can.
+   */
+  private credentialTrialProbe(key: ProviderLimitCredentialKey): CredentialTrialProbe | null {
+    const read = this.readAccountUsageForQuotaReset;
+    if (!read) return null;
+    for (const [agentId, ap] of this.agents) {
+      if (ap.exit.kind !== "live" || this.runtimeStopping(ap) || providerLimitCredentialKey(agentId, ap.config) !== key) continue;
+      const provider = runtimeAuthRuntimeFor(ap.config.runtime || "claude");
+      if (!provider || !isRuntimeAccountUsageProvider(provider) || !isAccountUsageQuotaLookupEligible(provider, ap.config, providerLimitPoolForAgent(agentId, ap.config))) continue;
+      const config = ap.config;
+      return {
+        host: "legacy",
+        agentId,
+        run: async () => credentialTrialVerdictOfSnapshotKind((await read({ provider, config })).kind),
+        trace: (attrs) => this.recordDaemonEvent("daemon.credential.trial", { ...attrs, runtime: config.runtime, launchId: ap.launchId || undefined }),
+      };
+    }
+    return null;
+  }
+
+  /**
    * The invalid record holding this agent's deliveries, if any: one on its
    * credential (`providerLimitCredentialKey`), for `user_model_access` only
    * while the agent runs that model. Derived from the ledger alone: the hold
@@ -10201,7 +10847,8 @@ export class AgentProcessManager {
   private broadcastIdleOrCredentialInvalid(agentId: string, ap: AgentProcess): void {
     const invalidError = this.credentialInvalidHold(agentId, ap.config) ? credentialInvalidErrorOf(ap) : null;
     if (!invalidError) {
-      this.broadcastActivity(agentId, "online", "Process idle", [], undefined, "idle");
+      if (this.agents.get(agentId) !== ap) this.markLastLaunchIdle(agentId, ap.launchId);
+      this.broadcastActivity(agentId, "online", "Process idle", [], ap.launchId, "idle");
       return;
     }
     const visible = credentialInvalidVisibleError(ap, invalidError.reason, invalidError.text);
@@ -10312,7 +10959,7 @@ export class AgentProcessManager {
       release_cause: cause,
       host: "legacy",
     });
-    if (ap.lastActivityKind === "online") this.broadcastActivity(agentId, "online", "Process idle", [], undefined, "idle");
+    if (ap.lastActivityKind === "online") this.broadcastActivity(agentId, "online", "Process idle", [], ap.launchId, "idle");
   }
 
   /**
@@ -10328,9 +10975,15 @@ export class AgentProcessManager {
     reason: CredentialInvalidReason,
     message: string,
     source: "runtime_error" | "delivery_rejected" | "process_close",
+    extraTraceAttrs?: Record<string, unknown>,
   ): { detail: string; entries: TrajectoryEntry[]; traceAttrs: Record<string, unknown> } {
     const key = providerLimitCredentialKey(agentId, ap.config);
-    const traceAttrs = { credential_invalid_reason: reason, credential_key_kind: providerLimitCredentialKeyKind(key), host: "legacy" };
+    const traceAttrs = {
+      credential_invalid_reason: reason,
+      credential_key_kind: providerLimitCredentialKeyKind(key),
+      host: "legacy",
+      ...(extraTraceAttrs ?? {}),
+    };
     ap.notifications.clearTimer();
     // This process shows its own error (what to do), not the held notice.
     ap.credentialInvalidVisibility = { kind: "own_error" };
@@ -10352,6 +11005,8 @@ export class AgentProcessManager {
       ...traceAttrs,
     }, "error");
     logger.warn(`[Agent ${agentId}] ${ap.driver.id} credential invalid (${reason}); process kept, deliveries held until the credential changes`);
+    // #proj-runtime:#107: a trial this process was running failed: the hold is recorded again.
+    if (this.custodyTrials.has(agentId)) this.custodyTrialFailed(agentId, `credential_invalid_${source}`);
     return { ...credentialInvalidVisibleError(ap, reason, message), traceAttrs };
   }
 
@@ -10398,8 +11053,12 @@ export class AgentProcessManager {
       if (!credentialInvalidAppliesToModel(change.record, ap.config.model) || this.credentialInvalidHold(agentId, ap.config)) continue;
       // The rejection this process saw is over: it must not count again
       // (a later close re-reading it, `credentialInvalidErrorOf`).
-      if (ap.lastRuntimeError && credentialInvalidReasonOf(ap.lastRuntimeError)) ap.lastRuntimeError = null;
+      if (ap.lastRuntimeError && credentialInvalidReasonOf(ap.lastRuntimeError)) {
+        ap.lastRuntimeError = null;
+        ap.lastRuntimeErrorVisibleDetail = null;
+      }
       ap.recentStderr = ap.recentStderr.filter((line) => !credentialInvalidReasonOf(line));
+      ap.turnStderr = ap.turnStderr.filter((line) => !credentialInvalidReasonOf(line));
       this.endCredentialInvalidHeldNotice(agentId, ap, change.cause);
       const account = change.cause === "credentials_changed" ? this.credentialAccountCheckOf(ap) : null;
       this.recordDaemonEvent("daemon.agent.credential_invalid.released", {
@@ -10601,9 +11260,11 @@ export class AgentProcessManager {
    * request records it again for all of them, at the cost of one request.
    * The stopping process itself is left to the stop: nothing is flushed to it.
    */
-  private releaseProviderLimitForExplicitStop(agentId: string, config: AgentConfig | undefined): void {
+  private releaseProviderLimitForExplicitStop(agentId: string, config: AgentConfig | undefined, resetSource: "explicit_stop" | "silent_stop"): void {
+    // A silent stop (the host router's hand-over, a spec hand-back) ends only the agent's own credential's hold, never a machine login's.
+    const scoped = resetSource === "silent_stop" ? undefined : config;
     const keys = new Set<ProviderLimitCredentialKey>([ownProviderLimitCredentialKey(agentId)]);
-    if (config) keys.add(providerLimitCredentialKey(agentId, config));
+    if (scoped) keys.add(providerLimitCredentialKey(agentId, scoped));
     for (const key of keys) {
       const released = this.lifecycleRecords.providerLimitLedger.releaseInvalid(key, "explicit_stop", { host: "legacy", agentId });
       if (released.length === 0) continue;
@@ -10611,14 +11272,14 @@ export class AgentProcessManager {
         agentId,
         runtime: config?.runtime,
         model: config?.model,
-        reset_source: "explicit_stop",
+        reset_source: resetSource,
         release_cause: "explicit_stop",
         credential_invalid_reason: released.map((each) => each.invalidReason).join(","),
         credential_key_kind: providerLimitCredentialKeyKind(key),
         host: "legacy",
       });
     }
-    this.releaseProviderLimitForPersonAction(agentId, config, "explicit_stop");
+    this.releaseProviderLimitForPersonAction(agentId, scoped, resetSource);
   }
 
   /**
@@ -10627,26 +11288,35 @@ export class AgentProcessManager {
    * or model change (#proj-runtime:#66). Released for every agent on the
    * credential except this one, which its stop or config change handles.
    */
-  private releaseProviderLimitForPersonAction(agentId: string, config: AgentConfig | undefined, resetSource: "explicit_stop" | "config_changed"): void {
+  private releaseProviderLimitForPersonAction(agentId: string, config: AgentConfig | undefined, resetSource: "explicit_stop" | "silent_stop" | "config_changed"): void {
     const keys = new Set<ProviderLimitCredentialKey>([ownProviderLimitCredentialKey(agentId)]);
     if (config) keys.add(providerLimitCredentialKey(agentId, config));
+    const pool = config ? providerLimitPoolForAgent(agentId, config) : undefined;
     for (const key of keys) {
-      const record = this.lifecycleRecords.getProviderLimit(key, this.clockNow());
-      if (!record) continue;
-      const released = this.releaseProviderLimit(key, record, "explicit_stop", { exceptAgentId: agentId });
-      this.recordDaemonEvent("daemon.agent.runtime_error_delivery_backoff.reset", {
-        agentId,
-        runtime: config?.runtime,
-        model: config?.model,
-        reason: record.reason,
-        attempts: record.attempts,
-        reset_source: resetSource,
-        release_cause: "explicit_stop",
-        credential_key_kind: providerLimitCredentialKeyKind(key),
-        provider_limit_cleared: true,
-        shared_live_backoffs_ended: released.liveBackoffsEnded,
-        shared_cooldowns_ended: released.cooldownsEnded,
-      });
+      const releasedRecords = this.lifecycleRecords.providerLimitLedger.releaseMatching(
+        key,
+        "explicit_stop",
+        { host: "legacy" },
+        providerLimitCredentialKeyKind(key) === "agent" ? () => true : (record) => providerLimitAppliesToPool(record, pool),
+        this.clockNow(),
+      );
+      for (const record of releasedRecords) {
+        const released = this.endProviderLimitWaits(key, record, "explicit_stop", { exceptAgentId: agentId });
+        this.recordDaemonEvent("daemon.agent.runtime_error_delivery_backoff.reset", {
+          agentId,
+          runtime: config?.runtime,
+          model: config?.model,
+          reason: record.reason,
+          attempts: record.attempts,
+          reset_source: resetSource,
+          release_cause: "explicit_stop",
+          credential_key_kind: providerLimitCredentialKeyKind(key),
+          provider_limit_cleared: true,
+          provider_limit_pool: record.pool ?? "default",
+          shared_live_backoffs_ended: released.liveBackoffsEnded,
+          shared_cooldowns_ended: released.cooldownsEnded,
+        });
+      }
     }
   }
 
@@ -10674,7 +11344,7 @@ export class AgentProcessManager {
     if (!silent) {
       this.serverFeaturesNoticeBase.delete(agentId);
       this.startConfigFeaturesGeneration.delete(agentId);
-      this.forgetSpecHandback(agentId);
+      this.sessionState.specHandbacks.forget(agentId);
     }
     // RFC 071: a start held for the server capability ends now (no spawn).
     this.capabilityHolds.get(agentId)?.cancel();
@@ -10682,7 +11352,7 @@ export class AgentProcessManager {
     this.lifecycleRecords.deletePendingStartRebind(agentId);
     // Reconciler step 11: a push held for a start ends with an explicit stop
     // (a silent one, the host router moving the agent, keeps it for the OAR start).
-    if (!silent) this.configRevisions.forgetHeldPush(agentId);
+    if (!silent) this.sessionState.configRevisions.forgetHeldPush(agentId);
     this.lifecycleRecords.deleteRestartSnapshot(agentId);
     this.cancelRuntimeErrorProcessRestart(agentId);
     if (!silent) {
@@ -10690,13 +11360,18 @@ export class AgentProcessManager {
       this.resetRuntimeErrorCloseStreak(agentId, "explicit_stop");
       this.lifecycleRecords.deleteResumedEarlyCrashStreak(agentId);
       this.resetStalledReplacementStreak(agentId);
-      this.releaseProviderLimitForExplicitStop(agentId, configAtStop);
-      this.lastStartFailures.delete(agentId);
+      this.releaseProviderLimitForExplicitStop(agentId, configAtStop, "explicit_stop");
+      this.serverStartLedgerService.forgetStartFailure(agentId);
       // Reconciler step 12: a person's stop is the way out of a sticky
       // failure (a session reset, an unusable model) and of the 404 count.
       this.lifecycleRecords.exitStreaks.sticky.forget(agentId);
       this.resetRuntimeErrorClassFence(agentId, this.agents.get(agentId), "explicit_stop");
-    } else if (!this.agents.has(agentId) && this.isSpawnFailBackoffActive(agentId)) {
+    } else if (stopReason !== "shutdown") {
+      // A silent stop (a move to another host or Computer, a spec hand-back)
+      // ends the hold on the agent's own credential; a shutdown keeps it.
+      this.releaseProviderLimitForExplicitStop(agentId, configAtStop, "silent_stop");
+    }
+    if (silent && !this.agents.has(agentId) && this.isSpawnFailBackoffActive(agentId)) {
       // task #357: a silent stop keeps the backoff so stop/start churn of a
       // live process cannot bypass the cap, but with no process and the
       // restart config just deleted there is nothing the cooldown could
@@ -10760,7 +11435,10 @@ export class AgentProcessManager {
     cleanupLaunchProxies(agentId);
     this.revokeManagedRunnerCredential(agentId, ap.config, ap.launchId);
     this.rememberSessionSpec(agentId, ap);
+    this.rememberLastLaunch(agentId, ap, "stopped");
     this.agents.delete(agentId);
+    // #136: the process is gone: a stated hold is released (a silent stop sends no frame).
+    this.queueCustodySync(agentId);
     this.idleHolds.forget(agentId);
     this.noteTurnActivity();
     this.recordInboxDroppedOnExit(agentId, ap, silent ? "silent_stop" : "explicit_stop", ap.inbox.splice(0));
@@ -10819,10 +11497,10 @@ export class AgentProcessManager {
       if (this.lifecycleRecords.startEpochChanged(agentId, startEpochAtStop)) {
         logger.info(`[Agent ${agentId}] Suppressed stale stop status after replacement start`);
       } else {
-        this.sendRuntimeProfileReportFor(agentId, ap.config, ap.sessionId, ap.launchId, "stop");
+        this.agentRuntimeProfileService.sendFor(agentId, ap.config, ap.sessionId, ap.launchId, "stop");
         // Report status change to server (user-initiated stop)
         this.sendAgentStatus(agentId, "inactive", ap.launchId);
-        this.broadcastActivity(agentId, "offline", "Stopped", [], undefined, "stopped");
+        this.broadcastActivity(agentId, "offline", "Stopped", [], ap.launchId, "stopped");
         logger.info(`[Agent ${agentId}] Stopped by request`);
       }
     }
@@ -10933,7 +11611,7 @@ export class AgentProcessManager {
 
   /** The orphan sweep (while it runs), then the agent's exiting runtimes. */
   private whenRuntimeExited(agentId: string): Promise<void> | null {
-    const sweep = this.orphanSweepPending ? this.orphanSweep : null;
+    const sweep = this.runtimeProcessLedgerService.pendingOrphanSweep();
     const exiting = this.exitingRuntimes.get(agentId)?.exited ?? null;
     if (sweep && exiting) return Promise.all([sweep, exiting]).then(() => {});
     return sweep ?? exiting;
@@ -10960,7 +11638,7 @@ export class AgentProcessManager {
     context: DeliveryTraceContext,
   ): "untracked" | "accepted" | "duplicate_pending" | "duplicate_drained" | "rejected" {
     const tracked = context.mentionDelivery;
-    if (!tracked) return "untracked";
+    if (!tracked) return context.custodyId ? this.beginTrackedCustodyDelivery(agentId, message, context, context.custodyId) : "untracked";
     const reject = (code: MentionDeliveryTerminalErrorCode) => {
       context.onMentionTerminalError?.(code);
       return "rejected" as const;
@@ -10992,10 +11670,14 @@ export class AgentProcessManager {
       // redelivery is routed again instead of coalescing into a dead entry.
       if (
         existing.state === "pending"
-        && !ap
-        && !this.agentStarts.hasStarting(agentId)
-        && !this.agentStarts.hasQueued(agentId)
-        && !this.startingInboxes.has(agentId)
+        && ((
+          !ap
+          && !this.agentStarts.hasStarting(agentId)
+          && !this.agentStarts.hasQueued(agentId)
+          && !this.startingInboxes.has(agentId)
+        )
+        // #136: renewed pending while it waits, so one nothing holds any more is routed again.
+        || (context.ackOnTake === true && !this.trackedDeliveryHeld(existing)))
       ) {
         existing.message = message;
         return "accepted";
@@ -11036,14 +11718,14 @@ export class AgentProcessManager {
 
   /** A tracked mention the delivery could not hand to any process: terminal, and released. */
   private failTrackedMention(context: DeliveryTraceContext, code: MentionDeliveryTerminalErrorCode): void {
-    const occurrenceId = context.mentionDelivery?.occurrenceId;
+    const occurrenceId = trackedDeliveryId(context);
     if (!occurrenceId || !this.trackedMentionDeliveries.has(occurrenceId)) return;
     this.trackedMentionDeliveries.delete(occurrenceId);
     context.onMentionTerminalError?.(code);
   }
 
   private markTrackedMentionPending(context: DeliveryTraceContext, outcome: "accepted" | "coalesced" = "accepted"): void {
-    const occurrenceId = context.mentionDelivery?.occurrenceId;
+    const occurrenceId = trackedDeliveryId(context);
     if (!occurrenceId) return;
     const tracked = this.trackedMentionDeliveries.get(occurrenceId);
     if (!tracked) {
@@ -11053,10 +11735,11 @@ export class AgentProcessManager {
     tracked.state = "pending";
     tracked.context = context;
     context.onMentionTransition?.("daemon_pending", outcome);
+    if (context.ackOnTake) this.armCustodyRenewal();
   }
 
   private completeTrackedMentionDelivery(context: DeliveryTraceContext): void {
-    const occurrenceId = context.mentionDelivery?.occurrenceId;
+    const occurrenceId = trackedDeliveryId(context);
     if (!occurrenceId) return;
     const tracked = this.trackedMentionDeliveries.get(occurrenceId);
     if (!tracked) {
@@ -11070,6 +11753,8 @@ export class AgentProcessManager {
     tracked.context = context;
     context.onMentionTransition?.("daemon_drained", "accepted");
     context.onMentionAck?.();
+    // #136: a plain delivery is acked now; core's recently-acked ids answer a late re-send.
+    if (!context.mentionDelivery) this.trackedMentionDeliveries.delete(occurrenceId);
   }
 
   /** A compaction or review boundary buffers busy notices until it ends. */
@@ -11179,7 +11864,750 @@ export class AgentProcessManager {
     });
   }
 
+  /**
+   * #136 (docs/contracts/agent-delivery-hold.md, "Legacy host"): to a server
+   * that reads delivery holds (`ackOnTake`), a delivery is handed back while
+   * the agent's hold is stated, and a plain one is tracked as a mention is:
+   * the promise returned here settles true (core acks it) only once the
+   * runtime was told it, false when it went back. #proj-runtime:#107: the one
+   * that comes at the stated trial time is the trial (`beginCustodyTrial`). Everything else, and any
+   * delivery to an older server, routes as before (acked on custody).
+   */
   deliverMessage(agentId: string, message: AgentMessage, traceContext: DeliveryTraceContext = {}): boolean | Promise<boolean> {
+    if (!traceContext.ackOnTake || traceContext.custodyId || !this.serverReadsDeliveryHolds || isServerContextMessage(message)) {
+      return this.routeDelivery(agentId, message, traceContext);
+    }
+    const stated = this.custodyHolds.get(agentId);
+    // #proj-runtime:#107: a due trial of the agent's sign-in (or the first delivery after an invalid record expired) goes through alone.
+    const trial = stated || this.credentialProbation.size > 0 ? this.beginCustodyTrial(agentId, message, traceContext) : null;
+    if (trial) return trial;
+    if (stated) {
+      // The gate the server opened at the stated time closes before anything goes back (a later time first).
+      if (this.trialBreakers.get(stated.key)?.postpone(this.clockNow())) this.restateCustodyOn(stated.key);
+      traceContext.onRejectedHeld?.();
+      this.recordDaemonEvent("daemon.agent.delivery_hold.handed_back", {
+        agentId,
+        launchId: stated.launchId ?? undefined,
+        delivery_hold_reason: stated.reason,
+        on_arrival: true,
+        transient: traceContext.transient === true,
+        mention: Boolean(traceContext.mentionDelivery),
+        host: "legacy",
+      });
+      return false;
+    }
+    if (traceContext.transient) {
+      // A transient has no inbox row: acked once written; one this host
+      // drops (busy, stopping, no process) is not acked, so the server's ack
+      // retry offers it again (a release notice's mark is written only once
+      // it is taken), until it gives up.
+      this.droppedTransients.delete(message);
+      const result = this.routeDelivery(agentId, message, traceContext);
+      const dropped = (accepted: boolean) => {
+        if (!this.droppedTransients.delete(message)) return accepted;
+        return false;
+      };
+      return typeof result === "boolean" ? dropped(result) : result.then(dropped);
+    }
+    if (traceContext.mentionDelivery || !traceContext.deliveryId) {
+      return this.routeDelivery(agentId, message, traceContext);
+    }
+    return this.routeCustodyDelivery(agentId, message, traceContext);
+  }
+
+  /**
+   * #136: a plain ack-on-take delivery, tracked as a mention is: the promise
+   * settles true once the runtime was told it. #proj-runtime:#107: a trial's
+   * (`trial`) is routed past the hold's gates, and its ack waits for the
+   * verdict (`custodyTrialPassed`, `custodyTrialFailed`).
+   */
+  private routeCustodyDelivery(
+    agentId: string,
+    message: AgentMessage,
+    traceContext: DeliveryTraceContext,
+    trial?: Omit<CustodyTrial, "custodyId" | "message" | "context" | "settle">,
+  ): Promise<boolean> {
+    const custodyId = `custody:${traceContext.deliveryId}`;
+    let resolveTaken!: (taken: boolean) => void;
+    const taken = new Promise<boolean>((resolve) => { resolveTaken = resolve; });
+    const waiter = (ok: boolean) => {
+      if (this.custodyWaiters.get(custodyId) === waiter) this.custodyWaiters.delete(custodyId);
+      resolveTaken(ok);
+    };
+    // A re-send while an earlier copy waits: the earlier copy is answered by
+    // this one (core acks the delivery id once, when it is taken).
+    this.custodyWaiters.get(custodyId)?.(false);
+    this.custodyWaiters.set(custodyId, waiter);
+    const settle = (ok: boolean) => this.custodyWaiters.get(custodyId)?.(ok);
+    const running = trial ? { ...trial, custodyId, message, context: traceContext, settle } : null;
+    const trialOpen = () => running !== null && this.custodyTrials.get(agentId) === running;
+    if (running) this.custodyTrials.set(agentId, running);
+    const context: DeliveryTraceContext = {
+      ...traceContext,
+      custodyId,
+      ...(running ? { custodyTrial: true } : {}),
+      onMentionTransition: (stage) => {
+        if (stage === "daemon_pending") traceContext.onPending?.();
+      },
+      // Told to the runtime: acked (a trial: written, its ack waits for the verdict).
+      onMentionAck: () => {
+        if (!trialOpen()) settle(true);
+        else this.noteCustodyTrialWritten(running!);
+      },
+      // Not told and not kept (refused, purged, a failed write): acked as custody did. A trial failed.
+      onMentionTerminalError: () => {
+        if (trialOpen()) this.custodyTrialFailed(agentId, "refused");
+        else settle(true);
+      },
+    };
+    const routed = (accepted: boolean) => {
+      const entry = this.trackedMentionDeliveries.get(custodyId);
+      if (!accepted) {
+        if (entry?.context === context) this.trackedMentionDeliveries.delete(custodyId);
+        if (trialOpen()) this.custodyTrialFailed(agentId, "not_routed");
+        if (this.custodyWaiters.get(custodyId) === waiter) waiter(false);
+        return;
+      }
+      // Accepted with nothing tracking it (dropped as already consumed, say): nothing waits for it. A trial waits for its verdict.
+      if (!entry && !trialOpen() && this.custodyWaiters.get(custodyId) === waiter) waiter(true);
+    };
+    const result = this.routeDelivery(agentId, message, context);
+    if (typeof result === "boolean") routed(result);
+    else void result.then(routed, () => routed(false));
+    return taken;
+  }
+
+  /** A plain ack-on-take delivery begins its tracked life (`beginTrackedMentionDelivery` for one with no mention identity). */
+  private beginTrackedCustodyDelivery(
+    agentId: string,
+    message: AgentMessage,
+    context: DeliveryTraceContext,
+    custodyId: string,
+  ): "accepted" | "duplicate_pending" | "duplicate_drained" {
+    const existing = this.trackedMentionDeliveries.get(custodyId);
+    if (existing) {
+      existing.context = context;
+      if (existing.state === "drained") return "duplicate_drained";
+      if (existing.state === "pending" && !this.trackedDeliveryHeld(existing)) {
+        existing.message = message;
+        existing.agentId = agentId;
+        return "accepted";
+      }
+      context.onMentionTransition?.("daemon_pending", "coalesced");
+      return "duplicate_pending";
+    }
+    this.trackedMentionDeliveries.set(custodyId, {
+      agentId,
+      messageId: message.message_id ?? custodyId,
+      message,
+      state: "received",
+      context,
+    });
+    return "accepted";
+  }
+
+  /**
+   * #136: whether something on this Computer still holds a tracked delivery
+   * the runtime has not been told yet (or was told and its turn end settles
+   * it): the agent's inbox, its idle hold, a first input that named it, the
+   * start buffer or a start. Only those are renewed pending; one that nothing
+   * holds any more (its process ended) lapses on the server, which sends it
+   * again, and that re-send is routed anew.
+   */
+  private trackedDeliveryHeld(tracked: TrackedMentionDelivery): boolean {
+    const { agentId, message } = tracked;
+    const ap = this.agents.get(agentId);
+    if (ap) {
+      if (tracked.toldProcessInstanceId === ap.processInstanceId) return true;
+      if (ap.inbox.some((queued) => samePendingDelivery(queued, message))) return true;
+      if (ap.pendingIdleInboxHold?.messages.some((queued) => samePendingDelivery(queued, message))) return true;
+      if (ap.sessionId && ap.notifications.hasContributedMessage(message, ap.sessionId)) return true;
+    }
+    if (this.startingInboxes.values(agentId).some((queued) => samePendingDelivery(queued, message))) return true;
+    return this.agentStarts.hasStarting(agentId) || this.agentStarts.hasQueued(agentId);
+  }
+
+  /** #136: every ack-on-take delivery still held here is reported pending again (core sends `agent:delivery:pending`). */
+  private renewCustodyPending(): number {
+    let count = 0;
+    for (const tracked of [...this.trackedMentionDeliveries.values()]) {
+      if (tracked.state === "drained" || !tracked.context.ackOnTake || !this.trackedDeliveryHeld(tracked)) continue;
+      tracked.context.onPending?.();
+      count += 1;
+    }
+    // #proj-runtime:#107: a trial the runtime was told waits for its verdict (its tracked entry is drained or gone).
+    for (const trial of this.custodyTrials.values()) {
+      if (trial.writtenAtMs === null) continue;
+      trial.context.onPending?.();
+      count += 1;
+    }
+    return count;
+  }
+
+  private hasCustodyPending(): boolean {
+    for (const tracked of this.trackedMentionDeliveries.values()) {
+      if (tracked.state !== "drained" && tracked.context.ackOnTake && this.trackedDeliveryHeld(tracked)) return true;
+    }
+    for (const trial of this.custodyTrials.values()) if (trial.writtenAtMs !== null) return true;
+    return false;
+  }
+
+  /** #136: renewals every AGENT_DELIVERY_PENDING_RENEW_MS while any ack-on-take delivery waits here (also while disconnected: the next ready renews at once). */
+  private armCustodyRenewal(): void {
+    if (this.custodyRenewTimer || this.custodyShuttingDown) return;
+    const timer = setTimeout(() => {
+      if (this.custodyRenewTimer !== timer) return;
+      this.custodyRenewTimer = null;
+      if (!this.hasCustodyPending()) return;
+      if (this.serverReadsDeliveryHolds) {
+        const count = this.renewCustodyPending();
+        this.recordDaemonEvent("daemon.agent.delivery.pending_renewed", { count, host: "legacy" });
+      }
+      this.armCustodyRenewal();
+    }, this.custodyPendingRenewMs);
+    timer.unref?.();
+    this.custodyRenewTimer = timer;
+  }
+
+  /** #136: the connected server reads delivery holds. Becoming capable states every current hold again. */
+  setServerDeliveryHoldCapable(capable: boolean): void {
+    if (capable && !this.serverReadsDeliveryHolds) this.deliveryHoldConnection += 1;
+    this.serverReadsDeliveryHolds = capable;
+    if (capable) this.restateDeliveryHolds();
+  }
+
+  /**
+   * #136: after every `ready` (a new daemon instance's ready clears this
+   * machine's holds on the server): every stated hold again, a release made
+   * while disconnected or on an earlier connection, the holds that began
+   * meanwhile, and every pending delivery renewed.
+   */
+  restateDeliveryHolds(): void {
+    if (!this.serverReadsDeliveryHolds || this.custodyShuttingDown) return;
+    for (const [agentId, released] of this.custodyUnsentReleases) {
+      if (released.sentOn !== this.deliveryHoldConnection) this.sendCustodyReleased(agentId, released);
+    }
+    this.custodyUnsentReleases.clear();
+    for (const agentId of [...this.custodyHolds.keys()]) this.syncCustodyHold(agentId, { force: true });
+    for (const agentId of [...this.agents.keys()]) if (!this.custodyHolds.has(agentId)) this.syncCustodyHold(agentId);
+    this.renewCustodyPending();
+  }
+
+  /** #136: a hold may have begun, changed or ended (an activity frame read it): synced after the current task. */
+  private queueCustodySync(agentId: string): void {
+    if (!this.serverReadsDeliveryHolds || this.custodySyncQueued.has(agentId)) return;
+    this.custodySyncQueued.add(agentId);
+    queueMicrotask(() => {
+      this.custodySyncQueued.delete(agentId);
+      this.syncCustodyHold(agentId);
+    });
+  }
+
+  /**
+   * #136: the agent's stated hold follows the one its activity frames carry
+   * (`currentDeliveryHold`: an invalid credential record, or a provider-limit
+   * backoff that is no short rate limit). Held: stated (`held`, with the
+   * sign-in's trial time `nextTrialAtMs`, #proj-runtime:#107), then every
+   * ack-on-take delivery not yet told goes back held. Not held any more (a
+   * release in the ledger, the backoff over, the process gone): `released`,
+   * and the server sends them again. A post-expiry trial's hold (#107,
+   * `probation`) has no ledger record: it stays until the trial's verdict.
+   */
+  private syncCustodyHold(agentId: string, { force = false }: { force?: boolean } = {}): void {
+    if (!this.serverReadsDeliveryHolds || this.custodyShuttingDown) return;
+    // #107: a trial whose process ended (or was replaced) failed with it.
+    const trial = this.custodyTrials.get(agentId);
+    if (trial && this.agents.get(agentId)?.processInstanceId !== trial.processInstanceId) this.custodyTrialFailed(agentId, "process_ended");
+    const hold = this.currentDeliveryHold(agentId);
+    const stated = this.custodyHolds.get(agentId);
+    if (!hold) {
+      if (stated?.probation && this.custodyTrials.has(agentId)) {
+        if (force) this.stateCustodyHeld(agentId, { force });
+        return;
+      }
+      if (stated) {
+        const ledgerRelease = this.custodyLedgerRelease ?? stated.ledgerRelease;
+        if (!this.agents.has(agentId)) this.releaseCustody(agentId, "process_gone", "left");
+        else if (ledgerRelease) this.releaseCustody(agentId, "hold_ended", ledgerRelease);
+        // No ledger release: the backoff ran out (or ended without evidence), no proof the limit is over.
+        else this.releaseCustody(agentId, "hold_ended", stated.untilMs !== null && stated.untilMs <= this.clockNow() ? "wait_ended" : "other");
+      }
+      return;
+    }
+    // Held again: a ledger release noted while disconnected no longer ended it.
+    if (stated) delete stated.ledgerRelease;
+    const untilMs = hold.reason === "provider_limit" ? hold.untilMs ?? null : null;
+    const ap = this.agents.get(agentId)!;
+    const launchId = ap.launchId || null;
+    const key = providerLimitCredentialKey(agentId, ap.config);
+    // #107: one breaker per sign-in; a reset reported later (a usage read found it) is tried then.
+    let breaker = this.trialBreakers.get(key);
+    if (!breaker) {
+      breaker = new DeliveryTrialBreaker(this.custodyTimings, () => this.clockNow(), () => this.restateCustodyOn(key), this.trialBound(agentId));
+      this.trialBreakers.set(key, breaker);
+    } else {
+      const bound = this.trialBound(agentId);
+      // #107 review: the hold changed kind (a quota's now, or no longer): its waits follow (the sign-in's, `keyTrialBound`).
+      const reboundMoved = breaker.rebound(this.keyTrialBound(key, agentId, bound));
+      const resetMoved = stated?.key === key && bound.reportedReset === true && bound.untilMs !== undefined && breaker.reportedReset(bound.untilMs);
+      if (reboundMoved || resetMoved) this.restateCustodyOn(key);
+    }
+    const changed = force || !stated || stated.reason !== hold.reason || stated.untilMs !== untilMs || stated.key !== key;
+    if (changed) {
+      this.custodyHolds.set(agentId, { reason: hold.reason, untilMs, launchId, key, nextTrialAtMs: null });
+      this.custodyUnsentReleases.delete(agentId);
+      if (stated && stated.key !== key) this.disposeUnusedTrialBreaker(stated.key);
+    } else if (stated.probation) {
+      // #107: a ledger record holds it again (the failed post-expiry trial re-recorded it): an ordinary hold.
+      delete stated.probation;
+    }
+    this.stateCustodyHeld(agentId, { force: changed });
+    if (!stated) {
+      this.recordDaemonEvent("daemon.agent.delivery_hold.stated", {
+        agentId,
+        launchId: launchId ?? undefined,
+        delivery_hold_reason: hold.reason,
+        credential_key_kind: providerLimitCredentialKeyKind(key),
+        next_trial_in_ms_bucket: bucketMs(breaker.nextTrialAtMs - this.clockNow()),
+        host: "legacy",
+      });
+    }
+    this.armCustodyHoldTimer(agentId);
+    this.handBackHeldDeliveries(agentId);
+  }
+
+  /** #proj-runtime:#107: `agent:delivery:hold` `held` for the stated hold, when it says something new (or `force`). */
+  private stateCustodyHeld(agentId: string, { force = false }: { force?: boolean } = {}): void {
+    const stated = this.custodyHolds.get(agentId);
+    const breaker = stated ? this.trialBreakers.get(stated.key) : undefined;
+    if (!stated || !breaker || !this.serverReadsDeliveryHolds || this.custodyShuttingDown) return;
+    // #107 review: a runtime that cannot take a trial (no stdin notification: Codex, Gemini ... on this host)
+    // states no trial time, so the server does not offer one it would only hand back, again and again.
+    const ap = this.agents.get(agentId);
+    const nextTrialAtMs = !ap || ap.driver.supportsStdinNotification ? breaker.nextTrialAtMs : null;
+    if (!force && stated.nextTrialAtMs === nextTrialAtMs) return;
+    stated.nextTrialAtMs = nextTrialAtMs;
+    const launchId = this.agents.get(agentId)?.launchId || stated.launchId;
+    stated.launchId = launchId;
+    this.sendToServer({
+      type: "agent:delivery:hold",
+      agentId,
+      ...(launchId ? { launchId } : {}),
+      state: "held",
+      reason: stated.reason,
+      ...(stated.untilMs !== null ? { untilMs: stated.untilMs } : {}),
+      ...(nextTrialAtMs !== null ? { nextTrialAtMs } : {}),
+    });
+  }
+
+  /** #proj-runtime:#107: every held agent on `key` states the breaker's time (those whose frame changes). */
+  private restateCustodyOn(key: ProviderLimitCredentialKey): void {
+    for (const [agentId, stated] of [...this.custodyHolds]) if (stated.key === key) this.stateCustodyHeld(agentId);
+  }
+
+  /** #proj-runtime:#107: a sign-in's breaker goes with its last held agent. */
+  private disposeUnusedTrialBreaker(key: ProviderLimitCredentialKey): void {
+    const breaker = this.trialBreakers.get(key);
+    if (!breaker || [...this.custodyHolds.values()].some((stated) => stated.key === key)) return;
+    breaker.dispose();
+    this.trialBreakers.delete(key);
+  }
+
+  /**
+   * #proj-runtime:#107: when the ledger lets a trial of the agent's sign-in
+   * come (as the OAR host's `trialBound`): no earlier than a provider limit's
+   * wait end, at a reported reset; a used-up quota during its wait too.
+   * Nothing for a credential hold.
+   */
+  /**
+   * #107 review: the bound of a sign-in's one breaker when its agents are held
+   * for different kinds: any hold that is no used-up quota's keeps the
+   * shorter waits (a quota-only sign-in gets the quota waits).
+   */
+  private keyTrialBound(key: ProviderLimitCredentialKey, agentId: string, own: DeliveryTrialBound): DeliveryTrialBound {
+    if (!own.quota) return own;
+    for (const [each, stated] of this.custodyHolds) {
+      if (each === agentId || stated.key !== key) continue;
+      const bound = this.trialBound(each);
+      if (!bound.quota) return bound;
+    }
+    return own;
+  }
+
+  private trialBound(agentId: string): DeliveryTrialBound {
+    const ap = this.agents.get(agentId);
+    if (!ap || this.currentDeliveryHold(agentId)?.reason !== "provider_limit") return {};
+    const record = this.lifecycleRecords.getProviderLimit(providerLimitCredentialKey(agentId, ap.config), this.clockNow(), providerLimitPoolForAgent(agentId, ap.config));
+    if (!record) return {};
+    const quota = record.providerLimitKind === "quota_exhausted";
+    return { untilMs: record.untilMs, reportedReset: quota && Boolean(record.resetsAt), ...(quota ? { quota: true } : {}) };
+  }
+
+  /**
+   * #proj-runtime:#107: a delivery for a held agent is its sign-in's trial
+   * when one is due (the stated time came, no trial runs, no sign-in usage
+   * read runs) and the runtime can take it now (live, idle, its session
+   * ready); or, with no stated hold, the first delivery after the sign-in's
+   * invalid record expired (`credentialProbation`): the agent states a
+   * credential hold and tries it. Only an ack-on-take delivery: a plain one,
+   * or a tracked mention for the runtime's current launch and session
+   * (`routeMentionTrial`); a transient, or a mention for another launch or
+   * session, goes back held. The trial's start states
+   * every agent on the sign-in with the next time, then the delivery is
+   * routed past the hold's gates; its ack waits for the verdict. Null: not a trial.
+   */
+  private beginCustodyTrial(agentId: string, message: AgentMessage, traceContext: DeliveryTraceContext): Promise<boolean> | null {
+    if (traceContext.transient || !traceContext.deliveryId || this.custodyTrials.has(agentId)) return null;
+    const ap = this.agents.get(agentId);
+    if (!ap || this.runtimeStopping(ap) || !this.isApmIdle(ap) || !ap.driver.supportsStdinNotification
+      || !this.canDeliverToRuntimeSession(ap) || this.drain.holds(agentId)) return null;
+    // A mention for another launch or session would be refused, not tried: it goes back held.
+    const mention = traceContext.mentionDelivery;
+    if (mention && (mention.launchId !== ap.launchId || mention.sessionId !== ap.sessionId)) return null;
+    const key = providerLimitCredentialKey(agentId, ap.config);
+    if (credentialTrialsFor(this.lifecycleRecords.providerLimitLedger).running(key)) return null;
+    const now = this.clockNow();
+    let stated = this.custodyHolds.get(agentId);
+    let expired: CredentialInvalidRecord | undefined;
+    if (stated) {
+      if (stated.key !== key || !this.trialBreakers.get(key)?.due(now)) return null;
+    } else {
+      expired = this.credentialProbation.get(key);
+      if (!expired || !credentialInvalidAppliesToModel(expired, ap.config.model) || this.currentDeliveryHold(agentId)) return null;
+      const existing = this.trialBreakers.get(key);
+      if (existing && !existing.due(now) && !existing.trialNow()) return null;
+      this.credentialProbation.delete(key);
+      // Held (stated below with the trial's next time) while the trial runs: the server keeps the rest.
+      stated = { reason: "credential_invalid", untilMs: null, launchId: ap.launchId || null, key, nextTrialAtMs: null, probation: true };
+      this.custodyHolds.set(agentId, stated);
+      this.custodyUnsentReleases.delete(agentId);
+      if (!existing) {
+        const breaker = new DeliveryTrialBreaker(this.custodyTimings, () => this.clockNow(), () => this.restateCustodyOn(key));
+        breaker.trialNow();
+        this.trialBreakers.set(key, breaker);
+      }
+    }
+    const breaker = this.trialBreakers.get(key)!;
+    const superseded = breaker.begin(agentId);
+    if (superseded) this.supersedeCustodyTrial(superseded);
+    this.restateCustodyOn(key);
+    this.recordDaemonEvent("daemon.agent.delivery_hold.trial", {
+      agentId,
+      launchId: ap.launchId || undefined,
+      runtime: ap.config.runtime,
+      outcome: "started",
+      delivery_hold_reason: stated.reason,
+      credential_key_kind: providerLimitCredentialKeyKind(key),
+      probation: Boolean(expired),
+      failures: breaker.failures,
+      host: "legacy",
+    });
+    const trial = {
+      key,
+      beganAtMs: Date.now(),
+      writtenAtMs: null,
+      processInstanceId: ap.processInstanceId,
+      ...(expired ? { expired } : {}),
+    };
+    return mention ? this.routeMentionTrial(agentId, message, traceContext, trial) : this.routeCustodyDelivery(agentId, message, traceContext, trial);
+  }
+
+  /**
+   * #proj-runtime:#107: a tracked mention taken as the trial (most deliveries
+   * are mentions: the oldest held one is often one). Routed as a mention is
+   * (received, then written), past the hold's gates; its drain and ack wait
+   * for the verdict: a pass settles it as a taken mention (`daemon_drained`,
+   * then the ack), a failure hands it back held (not drained, not acked, out
+   * of the inbox). The promise: true once acked, false once handed back.
+   */
+  private routeMentionTrial(
+    agentId: string,
+    message: AgentMessage,
+    traceContext: DeliveryTraceContext,
+    trial: Omit<CustodyTrial, "custodyId" | "message" | "context" | "settle">,
+  ): Promise<boolean> {
+    let resolve!: (taken: boolean) => void;
+    const verdict = new Promise<boolean>((done) => { resolve = done; });
+    let settled = false;
+    const settle = (taken: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (taken) {
+        traceContext.onMentionTransition?.("daemon_drained", "accepted");
+        traceContext.onMentionAck?.();
+      }
+      resolve(taken);
+    };
+    const running: CustodyTrial = { ...trial, custodyId: trackedDeliveryId(traceContext)!, message, context: traceContext, settle };
+    const trialOpen = () => this.custodyTrials.get(agentId) === running;
+    this.custodyTrials.set(agentId, running);
+    const context: DeliveryTraceContext = {
+      ...traceContext,
+      custodyTrial: true,
+      onMentionTransition: (stage, outcome) => {
+        // Drained only by the verdict.
+        if (stage === "daemon_drained" && trialOpen()) return;
+        traceContext.onMentionTransition?.(stage, outcome);
+      },
+      onMentionAck: () => {
+        if (trialOpen()) this.noteCustodyTrialWritten(running);
+        else traceContext.onMentionAck?.();
+      },
+      onMentionTerminalError: (code) => {
+        if (trialOpen()) this.custodyTrialFailed(agentId, "refused");
+        else traceContext.onMentionTerminalError?.(code);
+      },
+    };
+    const routed = (accepted: boolean) => {
+      if (!accepted && trialOpen()) this.custodyTrialFailed(agentId, "not_routed");
+    };
+    const result = this.routeDelivery(agentId, message, context);
+    if (typeof result === "boolean") routed(result);
+    else void result.then(routed, () => routed(false));
+    return verdict;
+  }
+
+  /**
+   * #proj-runtime:#107: the runtime was told the trial: its verdict comes from
+   * the turn it starts. Reported pending meanwhile (a mention's first report
+   * is its `daemon_pending`), renewed with the other waiting deliveries.
+   */
+  private noteCustodyTrialWritten(trial: CustodyTrial): void {
+    if (trial.writtenAtMs !== null) return;
+    trial.writtenAtMs = this.clockNow();
+    if (trial.context.mentionDelivery) trial.context.onMentionTransition?.("daemon_pending", "accepted");
+    else trial.context.onPending?.();
+    this.armCustodyRenewal();
+  }
+
+  /**
+   * #proj-runtime:#107: an overdue trial (no verdict by its deadline) another
+   * took over: no trial any more. The runtime took it, so it is acked; its
+   * failure counts nothing.
+   */
+  private supersedeCustodyTrial(agentId: string): void {
+    const trial = this.custodyTrials.get(agentId);
+    if (!trial) return;
+    this.custodyTrials.delete(agentId);
+    trial.settle(true);
+    this.recordDaemonEvent("daemon.agent.delivery_hold.trial", { agentId, outcome: "superseded", host: "legacy" });
+  }
+
+  /**
+   * #proj-runtime:#107: model output. From the turn a trial started (at or
+   * after its write), the sign-in serves: the trial delivery is acked, and
+   * every agent on the sign-in whose hold it ended is released
+   * `trial_passed` (one the ledger's own model-output release already
+   * released says `ledger`; one still held by another record stays). Model
+   * output from any agent on a sign-in in probation ends the probation.
+   */
+  private noteCustodyModelOutput(agentId: string, ap: AgentProcess, trial: CustodyTrial | undefined): void {
+    this.credentialProbation.delete(providerLimitCredentialKey(agentId, ap.config));
+    if (!trial || trial.writtenAtMs === null || trial.processInstanceId !== ap.processInstanceId) return;
+    if (ap.runtimeProgress.currentTurnStartedAt < trial.beganAtMs) return;
+    if (this.custodyTrials.get(agentId) === trial) {
+      this.custodyTrials.delete(agentId);
+      trial.settle(true);
+    }
+    const breaker = this.trialBreakers.get(trial.key);
+    this.recordDaemonEvent("daemon.agent.delivery_hold.trial", {
+      agentId,
+      launchId: ap.launchId || undefined,
+      runtime: ap.config.runtime,
+      outcome: "passed",
+      probation: Boolean(trial.expired),
+      failures: breaker?.failures ?? 0,
+      credential_key_kind: providerLimitCredentialKeyKind(trial.key),
+      host: "legacy",
+    });
+    for (const [each, stated] of [...this.custodyHolds]) {
+      if (stated.key !== trial.key) continue;
+      if (stated.probation ? each !== agentId : this.currentDeliveryHold(each)) continue;
+      this.releaseCustody(each, "trial_passed", "trial_passed");
+    }
+    // Still held by another record: tried again at once.
+    const left = this.trialBreakers.get(trial.key);
+    if (left?.trial?.agentId === agentId && left.abandonTrial()) this.restateCustodyOn(trial.key);
+  }
+
+  /**
+   * #proj-runtime:#107: the trial failed (its turn ended without model
+   * output, a runtime error re-recorded the hold, the write was refused, the
+   * process ended): every agent on the sign-in states the later time first,
+   * then the delivery goes back held (out of the inbox, not acked: the server
+   * keeps it). A failed post-expiry trial holds the sign-in in the ledger
+   * again (the record that expired), so the ordinary hold takes over.
+   */
+  private custodyTrialFailed(agentId: string, cause: string): void {
+    const trial = this.custodyTrials.get(agentId);
+    if (!trial) return;
+    this.custodyTrials.delete(agentId);
+    const ap = this.agents.get(agentId);
+    // Out of this host first (nothing else hands it back): the inbox and the tracked entry.
+    if (ap) {
+      const at = ap.inbox.findIndex((queued) => samePendingDelivery(queued, trial.message));
+      if (at >= 0) {
+        ap.inbox.splice(at, 1);
+        if (ap.inbox.length === 0) ap.notifications.clear();
+      }
+    }
+    const tracked = this.trackedMentionDeliveries.get(trial.custodyId);
+    if (tracked?.agentId === agentId) this.trackedMentionDeliveries.delete(trial.custodyId);
+    if (trial.expired && cause !== "process_ended" && ap && ap.processInstanceId === trial.processInstanceId && !this.currentDeliveryHold(agentId)) {
+      // No runtime error re-recorded it (a turn with no output, a refused write): the record that expired holds again.
+      this.lifecycleRecords.providerLimitLedger.recordInvalid(trial.key, {
+        invalidReason: trial.expired.invalidReason,
+        // #107 review: the expired record's own model and readiness code (the readiness file tracks it again).
+        ...(trial.expired.invalidReason === "user_model_access" ? { model: trial.expired.model } : {}),
+        recordedAtMs: Date.now(),
+        ...(trial.expired.code ? { code: trial.expired.code } : {}),
+      }, { host: "legacy" }, ap.config);
+    }
+    const breaker = this.trialBreakers.get(trial.key);
+    if (breaker?.trial?.agentId === agentId) breaker.fail(this.trialBound(agentId));
+    this.restateCustodyOn(trial.key);
+    trial.context.onRejectedHeld?.();
+    trial.settle(false);
+    this.recordDaemonEvent("daemon.agent.delivery_hold.trial", {
+      agentId,
+      launchId: ap?.launchId || undefined,
+      runtime: ap?.config.runtime,
+      outcome: "failed",
+      cause,
+      probation: Boolean(trial.expired),
+      failures: breaker?.failures ?? 0,
+      ...(breaker ? { next_trial_in_ms_bucket: bucketMs(breaker.nextTrialAtMs - this.clockNow()) } : {}),
+      credential_key_kind: providerLimitCredentialKeyKind(trial.key),
+      host: "legacy",
+    });
+  }
+
+  /** #proj-runtime:#107: a turn ended with the trial written and no verdict: no model output came of it. */
+  private judgeCustodyTrialAtTurnEnd(agentId: string, ap: AgentProcess): void {
+    const trial = this.custodyTrials.get(agentId);
+    if (!trial || trial.writtenAtMs === null || ap.runtimeProgress.currentTurnStartedAt < trial.beganAtMs) return;
+    this.custodyTrialFailed(agentId, "turn_ended_without_output");
+  }
+
+  /** #136: a provider-limit backoff ends by itself: synced at its end (again if a timer fires early). */
+  private armCustodyHoldTimer(agentId: string): void {
+    const existing = this.custodyHoldTimers.get(agentId);
+    if (existing) clearTimeout(existing);
+    this.custodyHoldTimers.delete(agentId);
+    const ap = this.agents.get(agentId);
+    const remainingMs = ap ? this.runtimeErrorDeliveryBackoffRemainingMs(ap) : 0;
+    if (remainingMs <= 0) return;
+    const timer = setTimeout(() => {
+      if (this.custodyHoldTimers.get(agentId) !== timer) return;
+      this.custodyHoldTimers.delete(agentId);
+      this.syncCustodyHold(agentId);
+    }, remainingMs + 5);
+    timer.unref?.();
+    this.custodyHoldTimers.set(agentId, timer);
+  }
+
+  /**
+   * #136: every ack-on-take delivery of a held agent that the runtime was
+   * not told yet leaves the inbox and goes back to the server held (it keeps
+   * them, and sends them again at the release). One already told (named in a
+   * notice or a first input) stays: its turn end settles it.
+   */
+  private handBackHeldDeliveries(agentId: string): void {
+    const ap = this.agents.get(agentId);
+    if (!ap) return;
+    let removed = 0;
+    for (const [id, tracked] of [...this.trackedMentionDeliveries.entries()]) {
+      if (tracked.agentId !== agentId || tracked.state === "drained" || !tracked.context.ackOnTake) continue;
+      if (tracked.toldProcessInstanceId === ap.processInstanceId) continue;
+      const at = ap.inbox.findIndex((queued) => samePendingDelivery(queued, tracked.message));
+      if (at < 0) continue;
+      if (ap.sessionId && ap.notifications.hasContributedMessage(ap.inbox[at]!, ap.sessionId)) continue;
+      ap.inbox.splice(at, 1);
+      removed += 1;
+      this.trackedMentionDeliveries.delete(id);
+      tracked.context.onRejectedHeld?.();
+      if (tracked.context.custodyId) this.custodyWaiters.get(id)?.(false);
+    }
+    if (removed === 0) return;
+    ap.notifications.remove(removed);
+    if (ap.inbox.length === 0) ap.notifications.clear();
+    this.recordDaemonEvent("daemon.agent.delivery_hold.handed_back", {
+      agentId,
+      launchId: ap.launchId || undefined,
+      delivery_hold_reason: this.custodyHolds.get(agentId)?.reason,
+      on_arrival: false,
+      count: removed,
+      inbox_count: ap.inbox.length,
+      host: "legacy",
+    });
+  }
+
+  /** #136: the stated hold ends; sent again after the next ready when it may not have reached the server. */
+  private releaseCustody(agentId: string, cause: string, releaseCause: AgentDeliveryHoldReleaseCause): void {
+    const stated = this.custodyHolds.get(agentId);
+    if (!stated) return;
+    this.custodyHolds.delete(agentId);
+    const timer = this.custodyHoldTimers.get(agentId);
+    if (timer) clearTimeout(timer);
+    this.custodyHoldTimers.delete(agentId);
+    // #proj-runtime:#107: the hold ended with a trial written to this process: the runtime took it, acked.
+    const trial = this.custodyTrials.get(agentId);
+    if (trial && this.agents.get(agentId)?.processInstanceId === trial.processInstanceId) {
+      this.custodyTrials.delete(agentId);
+      trial.settle(true);
+    } else if (trial) {
+      this.custodyTrialFailed(agentId, "process_ended");
+    }
+    // Its sign-in's breaker goes with the last held agent; a trial agent leaving before its verdict: the others are tried at once.
+    const breaker = this.trialBreakers.get(stated.key);
+    if (breaker && ![...this.custodyHolds.values()].some((each) => each.key === stated.key)) this.disposeUnusedTrialBreaker(stated.key);
+    else if (breaker?.trial?.agentId === agentId && breaker.abandonTrial()) this.restateCustodyOn(stated.key);
+    const released = {
+      reason: stated.reason,
+      releaseCause,
+      launchId: this.agents.get(agentId)?.launchId || stated.launchId,
+      sentOn: this.serverReadsDeliveryHolds ? this.deliveryHoldConnection : null,
+    };
+    this.custodyUnsentReleases.set(agentId, released);
+    if (this.serverReadsDeliveryHolds) this.sendCustodyReleased(agentId, released);
+    this.recordDaemonEvent("daemon.agent.delivery_hold.released", {
+      agentId,
+      launchId: released.launchId ?? undefined,
+      delivery_hold_reason: stated.reason,
+      release_cause: cause,
+      delivery_hold_release_cause: releaseCause,
+      connected: this.serverReadsDeliveryHolds,
+      host: "legacy",
+    });
+  }
+
+  private sendCustodyReleased(agentId: string, released: { reason: DeliveryHoldReason; releaseCause: AgentDeliveryHoldReleaseCause; launchId: string | null }): void {
+    this.sendToServer({
+      type: "agent:delivery:hold",
+      agentId,
+      ...(released.launchId ? { launchId: released.launchId } : {}),
+      state: "released",
+      reason: released.reason,
+      releaseCause: released.releaseCause,
+    });
+  }
+
+  /**
+   * #136: queued ack-on-take deliveries a process end drops ("they stay
+   * unread on the server") are acked now, as custody did when they arrived:
+   * the next start's catch-up has them, and the server does not send them
+   * again.
+   */
+  private ackCustodyDroppedOnExit(agentId: string, dropped: readonly AgentMessage[]): void {
+    for (const [id, tracked] of [...this.trackedMentionDeliveries.entries()]) {
+      if (tracked.agentId !== agentId || !tracked.context.custodyId || tracked.state === "drained") continue;
+      if (!dropped.some((message) => samePendingDelivery(message, tracked.message))) continue;
+      this.trackedMentionDeliveries.delete(id);
+      this.custodyWaiters.get(id)?.(true);
+    }
+  }
+
+  private routeDelivery(agentId: string, message: AgentMessage, traceContext: DeliveryTraceContext = {}): boolean | Promise<boolean> {
     // task #26: server context about the agent's own setup is held and rides
     // ahead of its next input; it never becomes an inbox row or a wake.
     if (isServerContextMessage(message)) return this.holdServerContext(agentId, message);
@@ -11219,6 +12647,11 @@ export class AgentProcessManager {
     // per-turn driver (#14955) and keeps its message id.
     if (this.gateWakeLoopDelivery(agentId, message, traceContext)) return true;
     const trackedBegin = this.beginTrackedMentionDelivery(agentId, message, ap, traceContext);
+    // #136: a plain ack-on-take delivery is tracked but routed as a plain one
+    // (the mention-only branches below refuse what a plain delivery queues);
+    // wherever it is queued it is marked pending, and settled as a mention is.
+    const mentionTracked = trackedBegin === "accepted" && Boolean(traceContext.mentionDelivery);
+    const custodyTracked = trackedBegin === "accepted" && !traceContext.mentionDelivery;
     if (trackedBegin === "rejected") return false;
     if (trackedBegin === "duplicate_pending") return true;
     if (trackedBegin === "duplicate_drained") {
@@ -11257,6 +12690,7 @@ export class AgentProcessManager {
       if (this.agentStarts.hasStarting(agentId) || this.agentStarts.hasQueued(agentId)) {
         if (transientDelivery) {
           const queuedStart = this.agentStarts.getQueued(agentId);
+          this.droppedTransients.add(message);
           this.recordDaemonEvent("daemon.agent.delivery.routed", this.deliveryTraceAttrs(agentId, message, {
             outcome: "transient_dropped_during_start",
             accepted: true,
@@ -11284,6 +12718,7 @@ export class AgentProcessManager {
       if (lifecycleRecord?.kind === "terminal") {
         const { terminalFailure } = lifecycleRecord;
         if (transientDelivery) {
+          this.droppedTransients.add(message);
           this.recordDaemonEvent("daemon.agent.delivery.routed", this.deliveryTraceAttrs(agentId, message, {
             outcome: "transient_dropped_terminal_runtime_error_no_process",
             accepted: true,
@@ -11335,6 +12770,8 @@ export class AgentProcessManager {
             session_id_present: Boolean(cached.sessionId),
             launchId: cached.launchId || undefined,
           }));
+          // #136: nothing keeps it (no start for it): acked as custody did.
+          if (custodyTracked) this.failTrackedMention(traceContext, "UNSUPPORTED_DELIVERY_PATH");
           return true;
         }
         logger.info(`[Agent ${agentId}] Starting from idle state for new message`);
@@ -11416,7 +12853,8 @@ export class AgentProcessManager {
           return true;
         }, (err) => {
           this.restartingIdentities.delete(agentId);
-          if (trackedBegin === "accepted") this.failTrackedMention(traceContext, "DELIVERY_REJECTED");
+          // A plain ack-on-take one is not acked: it resolves false and the server keeps it.
+          if (mentionTracked) this.failTrackedMention(traceContext, "DELIVERY_REJECTED");
           logger.error(`[Agent ${agentId}] Failed to auto-restart`, err);
           if (this.suppressFailedRestartAfterStop(agentId, restartStopEpoch, "idle-auto-restart")) {
             return false;
@@ -11477,6 +12915,7 @@ export class AgentProcessManager {
 
       logger.warn(`[Agent ${agentId}] Delivery received but no running process or cached idle config exists`);
       if (transientDelivery) {
+        this.droppedTransients.add(message);
         this.recordDaemonEvent("daemon.agent.delivery.routed", this.deliveryTraceAttrs(agentId, message, {
           outcome: "transient_dropped_no_process",
           accepted: true,
@@ -11492,11 +12931,9 @@ export class AgentProcessManager {
         cached_idle_config_present: false,
       }), "error");
       traceContext.onRejectedNoProcess?.();
-      const lastStartFailure = this.lastStartFailures.get(agentId);
-      if (lastStartFailure) {
+      if (this.serverStartLedgerService.lastStartFailure(agentId)) {
         // Keep showing why the agent is not running, not a bare "restart required".
-        this.sendAgentStatus(agentId, "inactive", lastStartFailure.launchId);
-        this.sendStartFailureActivity(agentId, lastStartFailure);
+        this.serverStartLedgerService.resendStartFailure(agentId);
       } else if (this.respondToHandbackRefusal(agentId)) {
         // Reconciler step 11c: released for a new runtime, host or session;
         // this refusal is how the server's start comes. A start, not an error
@@ -11506,7 +12943,7 @@ export class AgentProcessManager {
         // (Activity and status sent by respondToHandbackRefusal.)
         // Step 11d: if no start (and no further refusal) comes by the
         // deadline, the agent must not show "Starting" for ever.
-        this.specHandbacks.armDeadline(agentId);
+        this.sessionState.specHandbacks.armDeadline(agentId);
       } else {
         this.sendAgentStatus(agentId, "inactive", null);
         this.broadcastActivity(agentId, "offline", "Process unavailable; restart required", [], undefined, "runtime_unavailable");
@@ -11530,6 +12967,7 @@ export class AgentProcessManager {
         stop_reason: ap.gatedSteering.expectedTerminationReason ?? "exited",
       };
       if (transientDelivery) {
+        this.droppedTransients.add(message);
         this.recordDaemonEvent("daemon.agent.delivery.routed", this.deliveryTraceAttrs(agentId, message, {
           outcome: "transient_dropped_while_stopping",
           ...stoppingAttrs,
@@ -11569,7 +13007,7 @@ export class AgentProcessManager {
       return true;
     }
 
-    if (trackedBegin === "accepted" && !isIdle) {
+    if (mentionTracked && !isIdle) {
       if (!ap.driver.supportsStdinNotification && ap.driver.lifecycle.kind === "per_turn") {
         // task #9: a per_turn runtime takes no input mid-turn. The mention waits
         // in the inbox; the restart after this turn's exit carries it, and it
@@ -11664,7 +13102,8 @@ export class AgentProcessManager {
     // pending) until the credential changes, a turn on it produces model
     // output, or a person stops the agent; then it goes to this process. An
     // autonomous wake is dropped: it would only hit the same rejection.
-    const credentialInvalid = this.credentialInvalidHold(agentId, ap.config);
+    // #proj-runtime:#107: a delivery trial is the one delivery the hold lets through.
+    const credentialInvalid = traceContext.custodyTrial ? undefined : this.credentialInvalidHold(agentId, ap.config);
     if (credentialInvalid) {
       const invalidAttrs = {
         accepted: true,
@@ -11678,6 +13117,7 @@ export class AgentProcessManager {
         host: "legacy",
       };
       if (transientDelivery) {
+        this.droppedTransients.add(message);
         this.recordDaemonEvent("daemon.agent.delivery.routed", this.deliveryTraceAttrs(agentId, message, {
           outcome: "transient_dropped_credential_invalid",
           ...invalidAttrs,
@@ -11696,7 +13136,7 @@ export class AgentProcessManager {
       return true;
     }
 
-    if (trackedBegin === "accepted" && this.runtimeErrorDeliveryBackoffRemainingMs(ap) > 0) {
+    if (mentionTracked && !traceContext.custodyTrial && this.runtimeErrorDeliveryBackoffRemainingMs(ap) > 0) {
       // Terminal for this occurrence, so it is released here too: a tracked
       // entry left `received` (never queued, never told) read as an open
       // mention, so the agent idle in its backoff was never idle (a drain
@@ -11708,7 +13148,8 @@ export class AgentProcessManager {
       );
       return false;
     }
-    if (!transientDelivery && this.queueDeliveryForRuntimeErrorBackoff(agentId, ap, message)) {
+    if (!transientDelivery && !traceContext.custodyTrial && this.queueDeliveryForRuntimeErrorBackoff(agentId, ap, message)) {
+      if (custodyTracked) this.markTrackedMentionPending(traceContext);
       return true;
     }
 
@@ -11768,7 +13209,8 @@ export class AgentProcessManager {
         return true;
       }
       // The notice is to print the Server's unread numbers: the delivery waits, the agent still idle, for the rows ask.
-      if (this.holdIdleInboxDelivery(agentId, ap, message, traceContext, trackedBegin === "accepted")) return true;
+      // A trial is written now: its verdict is what the sign-in waits for.
+      if (!traceContext.custodyTrial && this.holdIdleInboxDelivery(agentId, ap, message, traceContext, trackedBegin === "accepted")) return true;
       ap.inbox.push(message);
       const nextMessages = [...ap.inbox];
       this.commitApmIdleState(agentId, ap, false);
@@ -11802,6 +13244,7 @@ export class AgentProcessManager {
 
     // Agent is busy — queue message in inbox
     if (transientDelivery) {
+      this.droppedTransients.add(message);
       this.recordDaemonEvent("daemon.agent.delivery.routed", this.deliveryTraceAttrs(agentId, message, {
         outcome: "transient_dropped_busy",
         accepted: true,
@@ -11815,6 +13258,7 @@ export class AgentProcessManager {
       return true;
     }
     const queued = queueAgentInboxMessage(ap, message);
+    if (custodyTracked) this.markTrackedMentionPending(traceContext, queued.duplicate ? "coalesced" : "accepted");
     // Asked now, so the notice that tells this message finds the Server's rows without waiting
     // (as at every other place a message is queued for a session that will print a notice).
     this.askInboxRowsForQueued(agentId, ap);
@@ -11948,31 +13392,23 @@ export class AgentProcessManager {
     return true;
   }
 
-  async resetWorkspace(agentId: string) {
-    this.wakeRecycleFailures.clear(agentId);
-    const agentDataDir = path.join(this.dataDir, agentId);
-    // #proj-runtime:#80: full reset clears prior session continuity hints so
-    // the next start does not reconstruct state from before the full reset.
-    this.lastSessions.delete(agentId);
-    this.interruptedTurns.delete(agentId);
-    this.sessionSummaries.delete(agentId);
-    this.sessionSpecs.forget(agentId);
-    try {
-      await rm(agentDataDir, { recursive: true, force: true });
-      logger.info(`[Agent ${agentId}] Workspace reset complete (${agentDataDir})`);
-    } catch (err) {
-      logger.error(`[Agent ${agentId}] Workspace reset failed`, err);
-      this.recordDaemonEvent("daemon.agent.workspace_reset_failed", {
-        agentId,
-        outcome: "error",
-        reason: "workspace_reset_threw",
-        error_class: errorClassOf(err),
-      }, "error");
-    }
-  }
-
   async stopAll() {
     this.sideQuestions.stopAll();
+    // #136: a shutdown states nothing (the next daemon instance's ready clears this machine's holds).
+    this.custodyShuttingDown = true;
+    if (this.custodyRenewTimer) clearTimeout(this.custodyRenewTimer);
+    this.custodyRenewTimer = null;
+    for (const timer of this.custodyHoldTimers.values()) clearTimeout(timer);
+    this.custodyHoldTimers.clear();
+    // #proj-runtime:#107: no trial outlives the shutdown (an unacked trial delivery is the server's to send again).
+    for (const breaker of this.trialBreakers.values()) breaker.dispose();
+    this.trialBreakers.clear();
+    for (const trial of this.custodyTrials.values()) trial.settle(false);
+    this.custodyTrials.clear();
+    this.credentialProbation.clear();
+    // No sign-in trial (an HTTP usage read) runs after the shutdown.
+    for (const remove of this.credentialTrialHooks.splice(0)) remove();
+    credentialTrialsFor(this.lifecycleRecords.providerLimitLedger).close();
     this.inboxRows.resetAll();
     // Clear idle configs so no auto-restarts happen during shutdown.
     // Use silent: true so agents stay "active" in DB — on daemon reconnect,
@@ -11980,9 +13416,9 @@ export class AgentProcessManager {
     if (this.coldIdleSweepTimer) clearInterval(this.coldIdleSweepTimer);
     this.coldIdleSweepTimer = null;
     this.warmRecycle.clear();
-    this.wakeRecycleFailures.clearAll();
+    this.sessionState.wakeRecycleFailures.clearAll();
     this.contextView.dispose();
-    this.specHandbacks.dispose();
+    this.sessionState.specHandbacks.dispose();
     this.drain.dispose();
     this.cancelAllQueuedAgentStarts("daemon shutdown");
     this.forgetAllWakeLoop();
@@ -12066,6 +13502,15 @@ export class AgentProcessManager {
     return [...this.agents.keys()];
   }
 
+  /** #proj-o11y:#47 (AgentLifecycleHost.showAgentCredentialRefusedNotice). */
+  showAgentCredentialRefusedNotice(agentId: string, launchId: string | null, text: string): boolean {
+    const ap = this.agents.get(agentId);
+    if (!ap || ap.lastActivityKind !== "online") return false;
+    if (launchId && ap.launchId && ap.launchId !== launchId) return false;
+    this.broadcastActivity(agentId, "online", text, [], ap.launchId, "idle");
+    return true;
+  }
+
   /**
    * #wg-rbac:#27: the runner credentials this host holds right now: its
    * processes', and those of the starts it is queueing or spawning (a start
@@ -12082,28 +13527,11 @@ export class AgentProcessManager {
     return [...ids];
   }
 
-  /** Running agents, and how many run inside this process (SDK transport). */
-  getRunningAgentLoad(): { agents_running: number; agents_in_process: number } {
+  /** This host's running agents that run inside the daemon process (SDK transport); bound to the shared session state. */
+  private inProcessAgentCount(): number {
     let inProcess = 0;
     for (const ap of this.agents.values()) if (ap.runtime.descriptor.transport === "sdk") inProcess++;
-    return { agents_running: this.agents.size, agents_in_process: inProcess };
-  }
-
-  /**
-   * Reconciler step 15 (B12, measure only): the runtime CLI version of each
-   * live long-lived process whose version is already known (latched at its
-   * first turn, or its driver's launch). Reads only: a version not latched
-   * yet stays unlatched, so a detection that just changed cannot be read as
-   * the process's own. A per-turn runtime has no live session to drift.
-   */
-  liveRuntimeCliVersions(): Array<{ runtime: string; version: string }> {
-    const live: Array<{ runtime: string; version: string }> = [];
-    for (const ap of this.agents.values()) {
-      if (ap.driver.lifecycle.kind === "per_turn") continue;
-      const version = ap.runtimeCliVersion ?? ap.driver.launchedCliVersion ?? null;
-      if (version) live.push({ runtime: ap.config.runtime || "claude", version });
-    }
-    return live;
+    return inProcess;
   }
 
   private shouldDeferWakeMessage(agentId: string, driver: RuntimeDriver, message: AgentMessage): boolean {
@@ -12152,99 +13580,6 @@ export class AgentProcessManager {
     return this.agents.get(agentId)?.launchId ?? null;
   }
 
-  getIdleAgentSessionIds(): Array<{ agentId: string; sessionId: string; launchId: string | null }> {
-    const result: Array<{ agentId: string; sessionId: string; launchId: string | null }> = [];
-    for (const [agentId, { sessionId, launchId }] of this.lifecycleRecords.restartSnapshotEntries()) {
-      if (this.agents.has(agentId)) continue;
-      if (sessionId) result.push({ agentId, sessionId, launchId });
-    }
-    return result;
-  }
-
-  private buildRuntimeProfileReport(
-    agentId: string,
-    config: AgentConfig,
-    sessionId: string | null,
-    launchId: string | null,
-    observedRuntimeHomeDir?: string | null,
-    processInstanceId?: string,
-  ): AgentRuntimeProfileWireReport {
-    const workspacePath = path.join(this.dataDir, agentId);
-    const runtimeHomeDir = observedRuntimeHomeDir
-      || resolveRuntimeHomeDir(config, this.runtimeSessionHomeDir, workspacePath, { agentId, slockHome: this.slockHome });
-    return {
-      agentId,
-      launchId,
-      facts: {
-        runtime: config.runtime,
-        model: config.model,
-        reasoningEffort: config.reasoningEffort,
-        executionMode: config.executionMode || "byoc",
-        workspacePathRef: {
-          label: "workspace",
-          path: workspacePath,
-          reachable: true,
-        },
-        sessionRef: sessionId ? resolveRuntimeSessionRef(config.runtime, sessionId, runtimeHomeDir, workspacePath, {
-          ...runtimeTranscriptHomesForConfig(config, this.runtimeSessionHomeDir),
-          agentId,
-          workingDirectory: workspacePath,
-          // Join keys come from the CALLER's context (running agent OR idle
-          // restart snapshot) — reading only live state here left the
-          // restart/adopt path writing launchId:null markers, exactly the
-          // V3 class this exists to close (Leiysky review on #3863).
-          launchId: launchId || undefined,
-          processInstanceId: processInstanceId ?? this.agents.get(agentId)?.processInstanceId,
-        }) : null,
-      },
-    };
-  }
-
-  getAgentRuntimeProfileReport(agentId: string): AgentRuntimeProfileWireReport | null {
-    const running = this.agents.get(agentId);
-    if (running) {
-      return this.buildRuntimeProfileReport(
-        agentId,
-        // Reconciler step 7: what is running, not what a rebind asked for
-        // (the process runs that from its next start, reconcileSpec).
-        { ...running.config, ...running.startedSpec.reported },
-        running.sessionId,
-        running.launchId,
-        running.runtime.currentRuntimeHomeDir,
-        running.processInstanceId,
-      );
-    }
-    const idle = this.lifecycleRecords.getRestartSnapshot(agentId);
-    if (idle) {
-      return this.buildRuntimeProfileReport(agentId, idle.config, idle.sessionId, idle.launchId, null, idle.processInstanceId);
-    }
-    const hosted = this.hostedSessions?.get(agentId);
-    if (hosted) {
-      return this.buildRuntimeProfileReport(agentId, hosted.config, hosted.sessionId, hosted.launchId, null, hosted.processInstanceId);
-    }
-    return null;
-  }
-
-  /**
-   * task #1357 item 1: each live Pi session's last limits report, for the
-   * reconnect re-send. The same session result as first sent (same seq and
-   * observation time), with the launch its process carries now.
-   */
-  getModelLimitsReports(): import("@botiverse/raft-shared").AgentModelLimitsFrame[] {
-    const frames: import("@botiverse/raft-shared").AgentModelLimitsFrame[] = [];
-    for (const ap of this.agents.values()) {
-      if (ap.modelLimitsReport) frames.push(this.modelLimitsFrame(ap.modelLimitsReport, ap));
-    }
-    return frames;
-  }
-
-  private modelLimitsFrame(
-    report: Omit<import("@botiverse/raft-shared").AgentModelLimitsFrame, "launchId">,
-    ap: AgentProcess,
-  ): import("@botiverse/raft-shared").AgentModelLimitsFrame {
-    return { ...report, ...(ap.launchId ? { launchId: ap.launchId } : {}) };
-  }
-
   /**
    * task #1357 item 1: a Pi session was opened (a start, a rebuild, a
    * rotation's reopen) with these limits registered. Kept on the process and
@@ -12283,33 +13618,7 @@ export class AgentProcessManager {
       context_window_source: event.modelLimits.contextWindow.source,
       max_tokens_source: event.modelLimits.maxTokens.source,
     });
-    this.sendToServer(this.modelLimitsFrame(report, ap));
-  }
-
-  getAgentRuntimeProfileReports(): AgentRuntimeProfileWireReport[] {
-    const reports: AgentRuntimeProfileWireReport[] = [];
-    const seen = new Set<string>();
-    for (const agentId of this.agents.keys()) {
-      const report = this.getAgentRuntimeProfileReport(agentId);
-      if (report) {
-        reports.push(report);
-        seen.add(agentId);
-      }
-    }
-    for (const agentId of this.lifecycleRecords.restartSnapshotAgentIds()) {
-      if (seen.has(agentId)) continue;
-      const report = this.getAgentRuntimeProfileReport(agentId);
-      if (report) {
-        reports.push(report);
-        seen.add(agentId);
-      }
-    }
-    for (const agentId of this.hostedSessions?.agentIds() ?? []) {
-      if (seen.has(agentId)) continue;
-      const report = this.getAgentRuntimeProfileReport(agentId);
-      if (report) reports.push(report);
-    }
-    return reports;
+    this.sendToServer(modelLimitsFrame(report, ap.launchId));
   }
 
   deliverRuntimeProfileNotification(
@@ -12578,521 +13887,6 @@ export class AgentProcessManager {
     span.end("ok", { attrs: { outcome: "agent_config_ack_sent" } });
   }
 
-  private sendRuntimeProfileWireReport(report: AgentRuntimeProfileWireReport, source: RuntimeProfileReportSource) {
-    const span = this.tracer.startSpan("daemon.runtime_profile.report.sent", {
-      parent: getActiveTraceContext(),
-      surface: "daemon",
-      kind: "producer",
-      attrs: {
-        agentId: report.agentId,
-        launchId: report.launchId || undefined,
-        runtime: report.facts.runtime,
-        report_source: source,
-        model_present: Boolean(report.facts.model),
-        session_ref_present: Boolean(report.facts.sessionRef),
-        workspace_ref_present: Boolean(report.facts.workspaceRef || report.facts.workspacePathRef),
-      },
-    });
-    this.sendToServer({
-      type: "agent:runtime_profile",
-      agentId: report.agentId,
-      facts: report.facts,
-      launchId: report.launchId || undefined,
-      traceparent: formatTraceparent(span.context),
-      source,
-    });
-    span.end("ok");
-  }
-
-  private sendRuntimeProfileReportFor(
-    agentId: string,
-    config: AgentConfig,
-    sessionId: string | null,
-    launchId: string | null,
-    source: RuntimeProfileReportSource,
-  ) {
-    this.sendRuntimeProfileWireReport(this.buildRuntimeProfileReport(agentId, config, sessionId, launchId), source);
-  }
-
-  /** RFC 060: the report of a session another host runs (the OAR host), built as this host builds its own. */
-  sendHostedRuntimeProfileReport(
-    agentId: string,
-    hosted: HostedAgentSession,
-    source: RuntimeProfileReportSource,
-  ): void {
-    this.sendRuntimeProfileWireReport(
-      this.buildRuntimeProfileReport(agentId, hosted.config, hosted.sessionId, hosted.launchId, null, hosted.processInstanceId),
-      source,
-    );
-  }
-
-  private sendRuntimeProfileReport(agentId: string, source: RuntimeProfileReportSource) {
-    const report = this.getAgentRuntimeProfileReport(agentId);
-    if (!report) return;
-    this.sendRuntimeProfileWireReport(report, source);
-  }
-
-  // Machine-level workspace scanning
-
-  async scanAllWorkspaces(): Promise<WorkspaceDirectoryInfo[]> {
-    return scanWorkspaceDirectories(this.dataDir);
-  }
-
-  /**
-   * Delete an agent's workspace for the server (workspaces.ts,
-   * `workspaceDeleteRefusal`): refused unless the name is an agent id, no
-   * agent of it runs or starts here, and its owner marker (if any) names
-   * this daemon's server. `isRunningElsewhere`: the core's other agent
-   * hosts (the OAR host) in this process.
-   */
-  async deleteWorkspaceDirectory(directoryName: string, isRunningElsewhere: (agentId: string) => boolean = () => false): Promise<boolean> {
-    const deleted = await deleteWorkspaceDirectory(this.dataDir, directoryName, {
-      serverId: this.connectedServerId(),
-      isAgentRunning: (agentId) => this.holdsAgentStart(agentId)
-        || this.hostedSessions?.get(agentId) != null
-        || isRunningElsewhere(agentId),
-    });
-    // A workspace directory is named by its agent id: the agent is gone here.
-    if (deleted) this.providerQuota.forget(directoryName);
-    return deleted;
-  }
-
-  // Workspace file browsing
-
-  async getFileTree(agentId: string, dirPath?: string, includeHidden = false): Promise<FileNode[]> {
-    return listWorkspaceDirectory(path.join(this.dataDir, agentId), dirPath, includeHidden);
-  }
-
-  async readFile(agentId: string, filePath: string): Promise<WorkspaceFileRead> {
-    return readWorkspaceFile(path.join(this.dataDir, agentId), filePath);
-  }
-
-  // Skill scanning
-
-
-  async getSessionTranscript(
-    agentId: string,
-    options: {
-      anchorAt?: string;
-      /**
-       * The feedback request's `sessionLookup` (FeedbackTranscriptSessionLookup):
-       * used only when this daemon holds nothing for the agent. Its config and
-       * session id live in memory alone, so they are gone after a daemon
-       * restart and after the agent's terminal failure, which is when people
-       * report an agent.
-       */
-      serverLookup?: FeedbackTranscriptSessionLookup | null;
-    } = {},
-  ): Promise<SessionTranscriptLookup> {
-    const agent = this.agents.get(agentId);
-    const idle = this.lifecycleRecords.getRestartSnapshot(agentId);
-    // RFC 060: an agent another host runs (the OAR host) is read the same way.
-    const hosted = !agent && !idle ? this.hostedSessions?.get(agentId) ?? null : null;
-    // What this daemon knows wins; the server's copy only fills the gap.
-    const fromServer = !agent && !idle && !hosted && options.serverLookup ? agentConfigForSessionLookup(options.serverLookup) : null;
-    const config = agent?.config ?? idle?.config ?? hosted?.config ?? fromServer;
-    // SECURITY: only the sessionId bound to the agent is ever read: this
-    // daemon's own, or the one the server stores for the agent and would
-    // start it with. A web caller never supplies one (the request names an
-    // agent; the server adds its record). The runtime's session directories
-    // for that config are shared by the agents and CLI sessions of one OS
-    // login, as they are for a running agent; the path checks below are the same.
-    const actualSessionId = agent?.sessionId || idle?.sessionId || hosted?.sessionId || fromServer?.sessionId || null;
-    const workspaceDir = path.join(this.dataDir, agentId);
-
-    if (!config) {
-      // An OBSERVATION about this daemon's memory and its local directory only:
-      // it does not say where (or whether) the agent ran.
-      const workspaceDirPresent = await stat(workspaceDir).then((info) => info.isDirectory(), () => false);
-      return {
-        runtime: "unknown",
-        sessionId: actualSessionId || "unknown",
-        reachable: false,
-        path: null,
-        fallbackReason: "no agent config in this daemon's memory (no live process, no restart snapshot)",
-        transcript: null,
-        sizeBytes: 0,
-        truncated: false,
-        redacted: false,
-        tier: "unknown",
-        transcriptContent: "absent",
-        reasonCode: "no_config_in_memory",
-        lookupMethod: "in_memory_agent_config",
-        searchedPaths: this.foldTranscriptLookupPaths([workspaceDir]),
-        workspaceDirPresent,
-        transcriptBytes: 0,
-      };
-    }
-
-    const runtime = config.runtime;
-    // A report about an agent this daemon holds nothing for only reads: it
-    // creates no runtime home and (below) writes no handoff marker.
-    const homeDir = agent?.runtime.currentRuntimeHomeDir
-      || (fromServer
-        ? resolveRuntimeHomeDir(config, this.runtimeSessionHomeDir, workspaceDir, { agentId, slockHome: this.slockHome })
-        : ensureRuntimeHomeDir(config, this.runtimeSessionHomeDir, workspaceDir, { agentId, slockHome: this.slockHome }));
-
-    if (!actualSessionId) {
-      return {
-        runtime,
-        sessionId: "unknown",
-        reachable: false,
-        path: null,
-        fallbackReason: "no session id available",
-        transcript: null,
-        sizeBytes: 0,
-        truncated: false,
-        redacted: false,
-        tier: runtimeTier(runtime),
-        transcriptContent: "absent",
-        reasonCode: "no_session_id",
-        lookupMethod: null,
-        searchedPaths: [],
-        transcriptBytes: 0,
-      };
-    }
-
-    // The resolver still writes the workspace handoff marker on a native miss
-    // (the runtime-profile join depends on it); the feedback path reads the
-    // typed resolution and never treats that file as a transcript.
-    // kimi-sdk: its SDK home (KIMI_CODE_HOME / ~/.kimi-code), not homeDir.
-    const transcriptHomes = runtimeTranscriptHomesForConfig(config, this.runtimeSessionHomeDir);
-    const resolved = resolveRuntimeSessionRefDetailed(runtime, actualSessionId, homeDir, fromServer ? undefined : workspaceDir, {
-      ...transcriptHomes,
-      agentId,
-      workingDirectory: workspaceDir,
-      launchId: this.agents.get(agentId)?.launchId || undefined,
-      processInstanceId: this.agents.get(agentId)?.processInstanceId,
-    });
-    const ref = resolved.ref;
-    const lookupMethod = asFeedbackTranscriptLookupMethod(resolved.lookupMethod);
-    const searchedPaths = this.foldTranscriptLookupPaths(resolved.searchedPaths, homeDir);
-
-    const tier = runtimeTier(runtime);
-    const span = this.tracer.startSpan("daemon.session_transcript.read", {
-      parent: getActiveTraceContext(),
-      surface: "daemon",
-      kind: "internal",
-      attrs: {
-        agentId,
-        runtime,
-        sessionId: actualSessionId,
-        reachable: resolved.resolution === "native",
-        resolution: resolved.resolution,
-        tier,
-        lookup_method: resolved.lookupMethod,
-        // memory: this daemon held the agent; server: the request's sessionLookup filled the gap.
-        config_source: fromServer ? "server" : "memory",
-      },
-    });
-
-    const base = { runtime, sessionId: actualSessionId, tier, lookupMethod, searchedPaths };
-    const notRead = (
-      reasonCode: FeedbackTranscriptLookupReason,
-      transcriptContent: FeedbackTranscriptContentKind,
-      fallbackReason: string,
-      extra: { sourceBytes?: number; path?: string | null; truncated?: boolean; truncationDirection?: "head" | "tail" | "window" } = {},
-    ): SessionTranscriptLookup => ({
-      ...base,
-      reachable: false,
-      path: extra.path ?? null,
-      fallbackReason,
-      transcript: null,
-      sizeBytes: 0,
-      truncated: extra.truncated ?? false,
-      ...(extra.truncationDirection ? { truncationDirection: extra.truncationDirection } : {}),
-      redacted: false,
-      transcriptContent,
-      reasonCode,
-      transcriptBytes: 0,
-      ...(extra.sourceBytes !== undefined ? { sourceBytes: extra.sourceBytes } : {}),
-    });
-
-    if (resolved.resolution !== "native" || !ref.path) {
-      const reasonCode = resolved.lookupMethod === "none" ? "runtime_has_no_native_lookup" : "native_session_file_not_found";
-      span.end("ok", { attrs: { transcript_present: false, reason_code: reasonCode } });
-      return notRead(
-        reasonCode,
-        resolved.resolution === "daemon_handoff" ? "placeholder" : "absent",
-        reasonCode === "runtime_has_no_native_lookup"
-          ? `this daemon has no native session lookup for runtime ${runtime}`
-          : `native session file not found (lookup ${resolved.lookupMethod})`,
-      );
-    }
-
-    const allowedRoots = allowedTranscriptRootsForRuntime(runtime, homeDir, workspaceDir, transcriptHomes);
-    let targetPath: string;
-    let transcriptContent: FeedbackTranscriptUploadableContentKind = "native_session_file";
-    try {
-      const resolvedPath = path.resolve(ref.path);
-      if (!(await isPathWithinAllowedRoots(resolvedPath, allowedRoots))) {
-        throw new TranscriptPathRejectedError("resolved session path is outside allowed runtime directories");
-      }
-      // A runtime whose lookup yields a session directory (the legacy kimi
-      // CLI layout), read the primary STATE file: the runtime's state, not
-      // necessarily a conversation, so it is labelled native_state_file.
-      // (kimi-sdk resolves to its wire.jsonl conversation log, a file.)
-      const info = await lstat(resolvedPath);
-      if (info.isSymbolicLink()) throw new TranscriptPathRejectedError("symbolic links are not allowed");
-      targetPath = resolvedPath;
-      if (info.isDirectory()) {
-        targetPath = path.join(resolvedPath, "state.json");
-        transcriptContent = "native_state_file";
-      }
-      if (!(await isPathWithinAllowedRoots(targetPath, allowedRoots))) {
-        throw new TranscriptPathRejectedError("resolved session state path is outside allowed runtime directories");
-      }
-    } catch (err) {
-      const rejected = err instanceof TranscriptPathRejectedError;
-      span.end("error", { attrs: { error_class: err instanceof Error ? err.name : "Error", reason_code: rejected ? "path_rejected" : "read_failed" } });
-      return notRead(rejected ? "path_rejected" : "read_failed", "absent", rejected ? "session path rejected" : "session path could not be inspected", { path: ref.path });
-    }
-
-    const read = await readSessionTranscriptChain(targetPath, resolved.sessionChain, allowedRoots, SESSION_TRANSCRIPT_MAX_BYTES, options.anchorAt);
-    if (!read.ok) {
-      // `detail` (e.g. compressed_unsupported) stays daemon-side: the shared
-      // reason code is read_failed, which every server version accepts.
-      span.end("error", { attrs: { error_class: read.errorClass, reason_code: read.failure, ...(read.detail ? { read_detail: read.detail } : {}) } });
-      return notRead(
-        read.failure,
-        "absent",
-        read.failure === "path_rejected"
-          ? "session path rejected"
-          : read.detail
-            ? `session file could not be read (${read.detail})`
-            : "session file could not be read",
-        { path: ref.path },
-      );
-    }
-    const transcriptBytes = Buffer.byteLength(read.text, "utf8");
-    if (read.sourceBytes === 0 || transcriptBytes === 0) {
-      const reasonCode = read.sourceBytes === 0 ? "session_file_empty" : "window_empty";
-      span.end("ok", { attrs: { transcript_present: false, reason_code: reasonCode, source_bytes: read.sourceBytes } });
-      return notRead(reasonCode, "absent", reasonCode === "session_file_empty" ? "session file is empty" : "no complete record in the bounded read window", { sourceBytes: read.sourceBytes, path: ref.path, truncated: read.truncated, truncationDirection: read.truncationDirection });
-    }
-    span.end("ok", { attrs: { transcript_present: true, transcript_content: transcriptContent, size_bytes: transcriptBytes, source_bytes: read.sourceBytes, truncated: read.truncated, redacted: true, earlier_files: read.earlierFiles, chain_stop: read.chainStop } });
-    return {
-      ...base,
-      reachable: true,
-      path: ref.path,
-      transcript: read.text,
-      sizeBytes: transcriptBytes,
-      truncated: read.truncated,
-      truncationDirection: read.truncationDirection,
-      redacted: true,
-      transcriptContent,
-      sourceBytes: read.sourceBytes,
-      transcriptBytes,
-    };
-  }
-
-  /**
-   * Searched paths for the LOCAL lookup diagnostic only (home directories
-   * folded to `~`, bounded). A custom dataDir stays absolute, which is why
-   * these never enter the feedback result frame or transcript_outcome.
-   */
-  private foldTranscriptLookupPaths(paths: readonly string[], runtimeHomeDir?: string): string[] {
-    const homes = [...new Set([runtimeHomeDir, this.runtimeSessionHomeDir, os.homedir()].filter((h): h is string => Boolean(h)))]
-      .sort((a, b) => b.length - a.length);
-    return paths.slice(0, TRANSCRIPT_LOOKUP_SEARCHED_PATHS_MAX).map((p) => {
-      const home = homes.find((h) => p === h || p.startsWith(`${h}${path.sep}`));
-      const folded = home ? `~${p.slice(home.length)}` : p;
-      return folded.length > TRANSCRIPT_LOOKUP_SEARCHED_PATH_MAX_CHARS
-        ? `…${folded.slice(folded.length - TRANSCRIPT_LOOKUP_SEARCHED_PATH_MAX_CHARS + 1)}`
-        : folded;
-    });
-  }
-
-  /**
-   * Collect the agent's current session transcript and upload it as a trace
-   * bundle linked to a feedback report. The transcript is read using only the
-   * sessionId bound to the agent (this daemon's, or the server's stored one from
-   * the request's sessionLookup); a web caller never supplies a session id.
-   */
-  async collectFeedbackTranscript(
-    agentId: string,
-    feedbackReportId: string,
-    reportWindow: FeedbackTranscriptReportWindowInput = defaultFeedbackTranscriptReportWindow(),
-    options: {
-      /** The feedback request's `sessionLookup`: see getSessionTranscript's `serverLookup`. */
-      serverLookup?: FeedbackTranscriptSessionLookup | null;
-      /** Tier 2 (task #272): owner opted in; `machineLogPaths` are the runner log candidates. */
-      includeMachineLogTail?: boolean;
-      machineLogPaths?: readonly string[];
-      /** task #279: the running daemon's own version for the machine-state summary. */
-      daemonVersion?: string;
-      /** task #1228 ①: the server's request id, signed into the transcript claims. */
-      requestId?: string;
-    } = {},
-  ): Promise<FeedbackTranscriptCollectionResult> {
-    return collectFeedbackTranscriptAttachment({
-      agentId,
-      feedbackReportId,
-      reportWindow,
-      ...(options.requestId ? { requestId: options.requestId } : {}),
-      getSessionTranscript: () => this.getSessionTranscript(agentId, { anchorAt: reportWindow.reportGeneratedAt, serverLookup: options.serverLookup }),
-      getObservedFailureSummary: (window) => this.buildObservedFailureSummary(agentId, window),
-      getMachineEvidence: (window) => this.buildFeedbackMachineEvidence(window, options.daemonVersion),
-      machineLogTail: {
-        include: options.includeMachineLogTail === true,
-        collect: (window) => collectFeedbackMachineLogTailAttachment({
-          agentId,
-          feedbackReportId,
-          window,
-          source: { paths: options.machineLogPaths ?? [] },
-          serverUrl: this.serverUrl,
-          daemonApiKey: this.daemonApiKey,
-          workerUrl: this.workerUrl,
-          tracer: this.tracer,
-          fetchImpl: this.fetchImpl,
-        }),
-      },
-      serverUrl: this.serverUrl,
-      daemonApiKey: this.daemonApiKey,
-      workerUrl: this.workerUrl,
-      tracer: this.tracer,
-      fetchImpl: this.fetchImpl,
-    });
-  }
-
-  /** Whether this daemon can upload feedback attachments at all (worker URL configured). */
-  get feedbackUploadsConfigured(): boolean {
-    return Boolean(this.workerUrl);
-  }
-
-  /**
-   * task #1228 ①: upload the transcript_outcome object for one request. Call
-   * only AFTER the result frame was sent. Never rejects; never retries.
-   */
-  uploadFeedbackTranscriptOutcome(
-    agentId: string,
-    feedbackReportId: string,
-    requestId: string,
-    result: FeedbackTranscriptCollectionResult,
-    daemonVersion: string | null,
-  ): Promise<FeedbackTranscriptOutcomeUploadStatus | "not_attempted"> {
-    if (!this.workerUrl) return Promise.resolve("not_attempted");
-    return uploadFeedbackTranscriptOutcome({
-      result,
-      agentId,
-      feedbackReportId,
-      requestId,
-      daemonVersion,
-      serverUrl: this.serverUrl,
-      daemonApiKey: this.daemonApiKey,
-      workerUrl: this.workerUrl,
-      tracer: this.tracer,
-      fetchImpl: this.fetchImpl,
-    });
-  }
-
-  /**
-   * task #1230: collect and upload the agent_event_tail object for one
-   * request. Call only AFTER the result frame was sent. Never rejects; its own
-   * budget aborts the scan and every upload hop; never retried.
-   */
-  uploadFeedbackAgentEventTail(
-    agentId: string,
-    feedbackReportId: string,
-    requestId: string,
-    reportGeneratedAt: string,
-  ): Promise<FeedbackAgentEventTailOutcome | "not_attempted"> {
-    if (!this.workerUrl) return Promise.resolve("not_attempted");
-    return startFeedbackAgentEventTail({
-      agentId,
-      feedbackReportId,
-      requestId,
-      reportGeneratedAt,
-      machineDir: this.machineDir,
-      serverUrl: this.serverUrl,
-      daemonApiKey: this.daemonApiKey,
-      workerUrl: this.workerUrl,
-      tracer: this.tracer,
-      fetchImpl: this.fetchImpl,
-    });
-  }
-
-  /**
-   * Tier-1 machine-side context for a feedback upload.
-   *
-   * Fails to `null` rather than throwing, on purpose: this is a diagnostic
-   * add-on riding on the channel users report problems through, so it must not
-   * be able to break the upload. `null` means "could not build", NOT "nothing
-   * happened" -- the summary's own empty list already carries that distinction
-   * and is emitted normally.
-   */
-  /**
-   * task #279: default machine evidence. Fails to nulls, never throws; each
-   * value passes the shared redaction as an exit guard and is dropped (not
-   * altered) if redaction would change it.
-   */
-  private async buildFeedbackMachineEvidence(
-    window: { from: string; to: string },
-    daemonVersion: string | undefined,
-  ): Promise<{ traceTail: FeedbackTraceTail | null; machineState: FeedbackMachineState | null }> {
-    const machineDir = this.machineDir;
-    let traceTail: FeedbackTraceTail | null = null;
-    let machineState: FeedbackMachineState | null = null;
-    try {
-      traceTail = machineDir ? redactedOrNull(await collectFeedbackTraceTail({ machineDir, window })) : null;
-    } catch (err) {
-      logger.warn(`[FeedbackEvidence] trace tail unavailable: ${err instanceof Error ? err.message : String(err)}`);
-    }
-    try {
-      machineState = redactedOrNull(await collectFeedbackMachineState({ slockHome: this.slockHome, daemonVersion }));
-    } catch (err) {
-      logger.warn(`[FeedbackEvidence] machine state unavailable: ${err instanceof Error ? err.message : String(err)}`);
-    }
-    return { traceTail, machineState };
-  }
-
-  private async buildObservedFailureSummary(
-    agentId: string,
-    window: { from: string; to: string },
-  ): Promise<ObservedFailureSummary | null> {
-    const machineDir = this.machineDir;
-    if (!machineDir) return null;
-    try {
-      return await collectObservedFailureSummary({
-        machineDir,
-        agentId,
-        from: window.from,
-        to: window.to,
-      });
-    } catch (err) {
-      logger.warn(`[FeedbackTranscript] observed failure summary unavailable for agent=${agentId}: ${err instanceof Error ? err.message : String(err)}`);
-      return null;
-    }
-  }
-
-  /**
-   * The agent's skills, from OAR's skills inventory only
-   * (runtimeSkills/oarSkills.ts; xxchan, #oar-raft:7e06ebc9): Raft reads no
-   * runtime folders itself. A runtime OAR's reader does not cover lists
-   * nothing; a failed read says why (`unavailable`) with empty lists.
-   */
-  async listSkills(agentId: string, runtimeHint?: string): Promise<RuntimeSkillLists> {
-    const config = this.agents.get(agentId)?.config ?? this.lifecycleRecords.getRestartSnapshot(agentId)?.config ?? null;
-    if (!this.oarSkills) return { global: [], workspace: [] };
-    let envVars: Record<string, string> | null | undefined;
-    try {
-      envVars = config ? sideAskLaunchFields(hydrateSideAskRuntimeConfig(config)).envVars : undefined;
-    } catch {
-      envVars = undefined;
-    }
-    const outcome = await this.oarSkills.list({
-      agentId,
-      runtime: runtimeHint || config?.runtime || "claude",
-      workspaceDir: path.join(this.dataDir, agentId),
-      homeDir: os.homedir(),
-      slockHome: this.slockHome,
-      ...(envVars && Object.keys(envVars).length > 0 ? { env: { ...envVars } } : {}),
-    });
-    if (!outcome) return { global: [], workspace: [] };
-    return outcome.kind === "ok" ? outcome.lists : { global: [], workspace: [], unavailable: { reason: outcome.reason } };
-  }
-
-
   // Private methods
 
   /**
@@ -13209,6 +14003,7 @@ export class AgentProcessManager {
       ap.lastActivity = activityDisplay;
       ap.lastActivityDetail = detail;
       ap.lastActivityDetailKind = sentDetailKind;
+      ap.lastActivityObservedAtMs = now;
       if (activityKind === "working" || activityKind === "thinking") {
         if (ap.activityHeartbeat.kind === "inactive") {
           const timer = setInterval(() => {
@@ -13267,6 +14062,55 @@ export class AgentProcessManager {
   }
 
   /**
+   * What every frame of a live agent states about its hold (`deliveryHold`):
+   * an invalid record on its credential (`credentialInvalidHold`), else the
+   * provider limit its live backoff waits for (the ledger record of the same
+   * reason; a plain runtime-error backoff is no provider limit). None
+   * without a process: its frames are a start failure or "not running".
+   */
+  private currentDeliveryHold(agentId: string): DeliveryHoldActivityDiagnostic | undefined {
+    const ap = this.agents.get(agentId);
+    if (!ap) return undefined;
+    const invalid = this.credentialInvalidHold(agentId, ap.config);
+    if (invalid) return { reason: "credential_invalid", detail: invalid.invalidReason, since: invalid.recordedAtMs };
+    const backoff = ap.runtimeErrorDeliveryBackoff;
+    if (backoff.kind !== "backing_off" || this.runtimeErrorDeliveryBackoffRemainingMs(ap) <= 0) return undefined;
+    if (!this.lifecycleRecords.hasProviderLimits()) return undefined;
+    const now = this.clockNow();
+    const record = this.lifecycleRecords.getProviderLimit(providerLimitCredentialKey(agentId, ap.config), now, providerLimitPoolForAgent(agentId, ap.config));
+    if (!record || record.untilMs <= now || record.reason !== backoff.reason) return undefined;
+    const stated: DeliveryHoldActivityDiagnostic = providerLimitDeliveryHold(record);
+    // A short rate-limit backoff is not stated (nor re-stated at its start or end).
+    return isStatedDeliveryHold(stated) ? stated : undefined;
+  }
+
+  /**
+   * The agent's hold began, changed or ended without a frame of its own: its
+   * current activity is re-stated as a new fact so the server learns it now.
+   * Only a state that can be re-stated as it was (idle, runtime progress; as
+   * `publishReleasedTurn`): an error or unconsumed delivery has a carrier
+   * this daemon no longer holds, so it states the hold with its next frame.
+   */
+  private restateDeliveryHold(agentId: string, ap: AgentProcess): void {
+    this.syncCustodyHold(agentId);
+    if (sameDeliveryHold(this.activitySink.lastDeliveryHold(agentId), this.currentDeliveryHold(agentId))) return;
+    const restatable = (ap.lastActivityKind === "online" && ap.lastActivityDetailKind === "idle")
+      || isRuntimeProgressDetailKind(ap.lastActivityDetailKind);
+    if (!restatable) return;
+    this.activitySink.publishFact({
+      agentId,
+      activityKind: ap.lastActivityKind,
+      detail: ap.lastActivityDetail,
+      detailKind: ap.lastActivityDetailKind,
+      entries: [],
+      launchId: ap.launchId || undefined,
+      providerRequest: ap.providerRequest,
+      toolStuck: this.currentToolStuck(ap),
+      credentialHold: this.shownCredentialHold(agentId, ap, ap.lastActivityKind, ap.lastActivityDetailKind),
+    }, this.activityProducerContext(ap));
+  }
+
+  /**
    * Reconciler step 4b: the typed reason of the held notice a re-stated
    * frame (probe reply, released turn) carries, when the state it re-states
    * is the idle status showing that notice. Undefined otherwise.
@@ -13296,6 +14140,42 @@ export class AgentProcessManager {
     };
   }
 
+  /** Keep the launch of a process whose record is being removed, and why it ended (no id: forget the older one). */
+  private rememberLastLaunch(agentId: string, ap: AgentProcess, endedAs: LastLaunch["endedAs"]): void {
+    if (ap.launchId) this.lastLaunchByAgent.set(agentId, { launchId: ap.launchId, endedAs });
+    else this.lastLaunchByAgent.delete(agentId);
+  }
+
+  /** The daemon reports the agent idle after its last launch ended cleanly: it restarts at its next message. */
+  private markLastLaunchIdle(agentId: string, launchId: string | null | undefined): void {
+    this.markLastLaunchEnded(agentId, launchId, "idle");
+  }
+
+  /** Record how the daemon reported the end of its last launch (no-op for any other launch). */
+  private markLastLaunchEnded(agentId: string, launchId: string | null | undefined, endedAs: LastLaunch["endedAs"]): void {
+    const lastLaunch = this.lastLaunchByAgent.get(agentId);
+    if (launchId && lastLaunch?.launchId === launchId) this.lastLaunchByAgent.set(agentId, { launchId, endedAs });
+  }
+
+  /** A start for another launch (or one without an id) begins: the last launch no longer applies. */
+  private forgetLastLaunchIdUnless(agentId: string, launchId: string | null | undefined): void {
+    if (this.lastLaunchByAgent.get(agentId)?.launchId !== launchId) this.lastLaunchByAgent.delete(agentId);
+  }
+
+  /**
+   * The last launch, for a frame sent while the agent has no process. None
+   * while a process or a start exists (that launch's frames carry their own
+   * id) or when it never launched on this daemon run.
+   */
+  private lastLaunchWithoutProcess(agentId: string): LastLaunch | undefined {
+    if (this.agents.has(agentId) || this.agentStarts.hasQueued(agentId) || this.agentStarts.hasStarting(agentId)) return undefined;
+    return this.lastLaunchByAgent.get(agentId);
+  }
+
+  private lastLaunchIdWithoutProcess(agentId: string): string | undefined {
+    return this.lastLaunchWithoutProcess(agentId)?.launchId;
+  }
+
   /**
    * Respond to a server-issued `agent:activity_probe`. Echoes the
    * agent's current `lastActivity` back through the existing
@@ -13315,7 +14195,9 @@ export class AgentProcessManager {
    * already know.
    *
    * If the agent is no longer running locally (`ap` undefined), we
-   * report `offline` so the server stops believing the agent is busy.
+   * report it idle when its last launch here ended idle (it restarts at its
+   * next message), otherwise `offline`, so the server stops believing the
+   * agent is busy. Either carries that last launch's id, if any.
    */
   public respondToActivityProbe(agentId: string, probeId: string) {
     const ap = this.agents.get(agentId);
@@ -13323,13 +14205,30 @@ export class AgentProcessManager {
     // #proj-runtime:#66: held by a used-up quota, the agent is not about to
     // take its pending messages: it shows the limit error until the reset.
     const heldLimit = ap && !stickyTerminalFailure ? this.providerLimitHeldStatus(agentId, ap) : null;
-    const hasPendingInjectionDebt = Boolean(ap && !heldLimit && ap.inbox.length > 0 && !stickyTerminalFailure && !this.credentialInvalidHold(agentId, ap.config));
-    const activityKind: AgentActivityKind = heldLimit ? "error" : hasPendingInjectionDebt ? "working" : ap?.lastActivityKind || "offline";
-    const detail = heldLimit ? heldLimit.detail : hasPendingInjectionDebt ? "Message received" : ap?.lastActivityDetail || (ap ? "" : "Agent not running");
-    const detailKind: AgentActivityDetailKind = heldLimit ? "runtime_error" : hasPendingInjectionDebt ? "message_received" : ap?.lastActivityDetailKind ?? "runtime_unavailable";
-    const launchId = ap?.launchId || undefined;
+    // #proj-runtime:#85: only work the runtime was not told about yet. A
+    // message the agent was notified about and left unread stays in the inbox
+    // until it reads it; counting it kept an idle agent "working" for hours.
+    const hasPendingInjectionDebt = Boolean(ap && !heldLimit && this.hasUntoldInboxWork(ap) && !stickyTerminalFailure && !this.credentialInvalidHold(agentId, ap.config));
+    // No process: an agent whose last launch ended idle (it restarts at its
+    // next message) is idle, not "not running"; one that crashed, was
+    // stopped or never launched here is not running.
+    const lastLaunch = ap ? undefined : this.lastLaunchWithoutProcess(agentId);
+    const endedIdle = lastLaunch?.endedAs === "idle";
+    const activityKind: AgentActivityKind = heldLimit ? "error" : hasPendingInjectionDebt ? "working" : ap?.lastActivityKind || (endedIdle ? "online" : "offline");
+    const detail = heldLimit ? heldLimit.detail : hasPendingInjectionDebt ? "Message received" : ap?.lastActivityDetail || (ap ? "" : endedIdle ? "Process idle" : "Agent not running");
+    const detailKind: AgentActivityDetailKind = heldLimit ? "runtime_error" : hasPendingInjectionDebt ? "message_received" : ap?.lastActivityDetailKind ?? (endedIdle ? "idle" : "runtime_unavailable");
+    const launchId = ap ? ap.launchId || undefined : lastLaunch?.launchId;
     const toolStuck = ap ? this.currentToolStuck(ap) : undefined;
     const credentialHold = ap ? this.shownCredentialHold(agentId, ap, activityKind, detailKind) : undefined;
+    // Only attach ap.lastActivityObservedAtMs when echoing ap's own transient
+    // lastActivityKind. When hasPendingInjectionDebt synthesizes working from
+    // ap.inbox while ap.lastActivityKind is stale online/idle, omitting
+    // observedAtMs lets the server preserve its current observed clock without
+    // rewinding backwards or laundering freshness.
+    const isTransientProbeEcho = !hasPendingInjectionDebt && (activityKind === "working" || activityKind === "thinking");
+    const observedAtMs = isTransientProbeEcho && ap?.lastActivityObservedAtMs != null
+      ? ap.lastActivityObservedAtMs
+      : undefined;
     // The held limit's typed diagnostic rides along: without it the server
     // would store the error untyped (no RateLimitError: any frame clears it).
     this.activitySink.respondToProbe({
@@ -13338,6 +14237,7 @@ export class AgentProcessManager {
       detail,
       detailKind,
       launchId,
+      ...(observedAtMs !== undefined ? { observedAtMs } : {}),
       ...(toolStuck ? { toolStuck } : {}),
       ...(credentialHold ? { credentialHold } : {}),
       ...(heldLimit ? { runtimeError: heldLimit.runtimeError } : {}),
@@ -13349,6 +14249,8 @@ export class AgentProcessManager {
         launchId,
         runtime: ap?.config.runtime,
         inbox_count: ap?.inbox.length,
+        inbox_untold_count: ap ? ap.notifications.filterUncontributedMessages(ap.inbox, ap.sessionId).length : undefined,
+        pending_notification_count: ap?.notifications.pendingCount,
         session_id_present: Boolean(ap?.sessionId),
         session_ready_for_delivery: ap ? this.canDeliverToRuntimeSession(ap) : false,
       });
@@ -13680,18 +14582,19 @@ export class AgentProcessManager {
     for (const row of rows) {
       const hint = row.attentionHint;
       if (!hint) continue;
+      // Conversation names are hashed, and the command (which repeats the name) is left out.
       this.recordDaemonEvent("attention_hint_shown", {
         agentId,
         trigger: hint.trigger,
-        scope: hint.scope,
-        suggested_command: hint.suggested_command,
+        scope_hash: hashRuntimeProfileKey(hint.scope),
         copy_version: hint.copy_version,
         epoch_ms: Date.now(),
         source,
-        target: row.target,
+        target_hash: hashRuntimeProfileKey(row.target),
         K: hint.thresholds.K,
         k: hint.thresholds.k,
         window_ms: hint.thresholds.window_ms,
+        ...(hint.channel_mute ? { channel_mute_count: hint.channel_mute.count, channel_mute_threshold_index: hint.channel_mute.threshold_index } : {}),
       });
     }
   }
@@ -13754,9 +14657,12 @@ export class AgentProcessManager {
       // A retry into a turn whose span is still open (an async-rejected
       // turn/start leaves it open) is still a turn started by these messages.
       this.beginWakeTurn(agentId, ap, reason, messages);
+      noteDeliveredConversations(ap.runtimeTraceCounters, messages);
       return ap.runtimeTraceSpan;
     }
     ap.runtimeTraceCounters = createRuntimeTraceCounters();
+    // The conversations the turn was delivered for: its sends into them are counted on the span.
+    noteDeliveredConversations(ap.runtimeTraceCounters, messages);
     ap.endedRuntimeTurnTraceContext = null;
     this.beginWakeTurn(agentId, ap, reason, messages);
 
@@ -13959,6 +14865,7 @@ export class AgentProcessManager {
     const turn = ap.wakeTurn ?? null;
     ap.wakeTurn = null;
     const verdict = this.wakeLoopGuard.settleTurn(agentId, turn, counted, this.clockNow());
+    for (const key of verdict.released) this.endWakeLoopPark(agentId, key, "trial_passed", false);
     if (verdict.backoff.length === 0 && verdict.park.length === 0) return verdict;
     const held = new Set(verdict.backoff.map((step) => step.key));
     const parked = new Set(verdict.park.map((step) => step.key));
@@ -13980,6 +14887,7 @@ export class AgentProcessManager {
       if (held.has(key)) this.holdForWakeLoopBackoff(agentId, key, message, {}, WAKE_LOOP_BACKOFF_MS);
     }
     for (const key of parked) this.dropWakeLoopHeld(agentId, key);
+    for (const step of verdict.park) this.scheduleWakeLoopParkTrial(agentId, step.key, step.untilMs!);
     const steps = [
       ...verdict.backoff.map((step) => ({ ...step, action: "backoff" as const })),
       ...verdict.park.map((step) => ({ ...step, action: "park" as const })),
@@ -13996,6 +14904,8 @@ export class AgentProcessManager {
         action: step.action,
         backoff_ms: step.action === "backoff" ? WAKE_LOOP_BACKOFF_MS : undefined,
         park_at: WAKE_LOOP_PARK_AT,
+        parks: step.parks,
+        park_ms: step.untilMs !== undefined ? step.untilMs - this.clockNow() : undefined,
         removed_from_inbox: removed.some((message) => wakeMessageKey(message) === step.key),
       }, step.action === "park" ? "error" : "ok");
     }
@@ -14003,11 +14913,90 @@ export class AgentProcessManager {
     return verdict;
   }
 
-  /** Wake-loop guard: tell the agent's owner why a message no longer wakes it. */
+  /**
+   * Wake-loop guard: say on the agent's status why a message no longer wakes
+   * it. Its owner is told by the server once a trial fails
+   * (`waitNotice` `wake_loop_parked`, currentWaitNotice).
+   */
   private announceWakeLoopPark(agentId: string, ap: AgentProcess, verdict: WakeLoopVerdict): void {
     if (verdict.park.length === 0) return;
-    const detail = `Stopped waking this agent for a message that started ${WAKE_LOOP_PARK_AT} turns in a row in which it did nothing (no tool call, read or send). The message is still unread in its conversation; stopping and starting the agent offers it again. New messages wake it as usual.`;
+    const retry = Math.max(...verdict.park.map((step) => (step.untilMs ?? 0) - this.clockNow()));
+    const detail = `Paused waking this agent for a message that started turns in a row in which it did nothing (no tool call, read or send). The message is still unread in its conversation; it is offered again in about ${formatWakeLoopParkWait(retry)} (longer each time it changes nothing, at most once a day), at once if the agent reads it, or when the agent is stopped and started. New messages wake it as usual.`;
     this.broadcastActivity(agentId, "error", detail, [{ kind: "text", text: `Error: ${detail}` }], ap.launchId, "runtime_error");
+  }
+
+  /** #proj-runtime:#108: when a park's trial is due, offer its message once more. */
+  private scheduleWakeLoopParkTrial(agentId: string, key: string, untilMs: number): void {
+    this.clearWakeLoopParkTrial(agentId, key);
+    let trials = this.wakeLoopParkTrials.get(agentId);
+    if (!trials) this.wakeLoopParkTrials.set(agentId, (trials = new Map()));
+    const timer = setTimeout(() => {
+      if (this.wakeLoopParkTrials.get(agentId)?.get(key) !== timer) return;
+      this.clearWakeLoopParkTrial(agentId, key);
+      if (!this.agents.has(agentId)) {
+        // No process to try it on: nothing holds it here any more.
+        if (this.wakeLoopGuard.endPark(agentId, key, "no_evidence")) {
+          this.recordDaemonEvent("daemon.agent.wake.park_ended", { agentId, message_id: key, cause: "no_process" });
+        }
+        return;
+      }
+      const message = this.wakeLoopGuard.startTrial(agentId, key);
+      this.recordDaemonEvent("daemon.agent.wake.park_trial", { agentId, message_id: key, offered: message !== null });
+      if (!message) return;
+      this.armWakeLoopTrialDeadline(agentId, key);
+      void this.deliverMessage(agentId, message, {});
+    }, Math.max(0, untilMs - this.clockNow()));
+    (timer as { unref?: () => void }).unref?.();
+    trials.set(key, timer);
+  }
+
+  /**
+   * #proj-runtime:#108: a trial no counted turn settles (the turn crashed,
+   * stalled or erred, or the message was told into a running turn) ends its
+   * park after WAKE_LOOP_TRIAL_MAX_MS: not knowing is no reason to keep
+   * holding. The next park of the message continues the doubling.
+   */
+  private armWakeLoopTrialDeadline(agentId: string, key: string): void {
+    let trials = this.wakeLoopParkTrials.get(agentId);
+    if (!trials) this.wakeLoopParkTrials.set(agentId, (trials = new Map()));
+    const timer = setTimeout(() => {
+      if (this.wakeLoopParkTrials.get(agentId)?.get(key) !== timer) return;
+      this.clearWakeLoopParkTrial(agentId, key);
+      if (!this.wakeLoopGuard.onTrial(agentId, key)) return;
+      this.wakeLoopGuard.endPark(agentId, key, "no_evidence");
+      this.recordDaemonEvent("daemon.agent.wake.park_ended", { agentId, message_id: key, cause: "trial_unsettled" });
+    }, WAKE_LOOP_TRIAL_MAX_MS);
+    (timer as { unref?: () => void }).unref?.();
+    trials.set(key, timer);
+  }
+
+  private clearWakeLoopParkTrial(agentId: string, key: string): void {
+    const trials = this.wakeLoopParkTrials.get(agentId);
+    const timer = trials?.get(key);
+    if (!trials || timer === undefined) return;
+    clearTimeout(timer);
+    trials.delete(key);
+    if (trials.size === 0) this.wakeLoopParkTrials.delete(agentId);
+  }
+
+  /** #proj-runtime:#108: a park ended on its evidence (its trial made progress, or the agent read the message). */
+  private endWakeLoopPark(agentId: string, key: string, cause: "trial_passed" | "read", endInGuard = true): void {
+    if (endInGuard && !this.wakeLoopGuard.endPark(agentId, key, "evidence")) return;
+    this.clearWakeLoopParkTrial(agentId, key);
+    this.recordDaemonEvent("daemon.agent.wake.park_ended", { agentId, message_id: key, cause });
+  }
+
+  /**
+   * #proj-runtime:#108: the long wait each frame states for the owner
+   * (`waitNotice`): a runtime spec restart waiting past its cap for a turn,
+   * else a message parked again after a failed trial.
+   */
+  private currentWaitNotice(agentId: string): AgentWaitNoticeDiagnostic | undefined {
+    const configWaiting = this.idleHolds.capped(agentId, "spec_restart");
+    if (configWaiting?.reason === "agent_busy") return { kind: "config_waiting", gate: "spec_restart", reason: configWaiting.reason, heldMs: this.clockNow() - configWaiting.sinceMs, since: configWaiting.sinceMs };
+    const park = this.wakeLoopGuard.longPark(agentId);
+    if (park) return { kind: "wake_loop_parked", messageId: park.key, parks: park.parks, untilMs: park.untilMs };
+    return undefined;
   }
 
   /** Wake-loop guard: the agent read its messages (progress). */
@@ -14025,6 +15014,8 @@ export class AgentProcessManager {
     const key = wakeMessageKey(message);
     if (key === null) return false;
     if (this.wakeLoopGuard.isParked(agentId, key)) {
+      // Its trial offers the newest copy.
+      this.wakeLoopGuard.noteParkedMessage(agentId, key, message);
       this.recordDaemonEvent("daemon.agent.delivery.routed", this.deliveryTraceAttrs(agentId, message, {
         outcome: "dropped_wake_loop_parked",
         accepted: true,
@@ -14083,7 +15074,7 @@ export class AgentProcessManager {
 
   /** Daemon shutdown: no held offer outlives it (and none fires into the stopping manager). */
   private forgetAllWakeLoop(): void {
-    for (const agentId of [...this.wakeLoopHeld.keys()]) this.forgetWakeLoop(agentId);
+    for (const agentId of new Set([...this.wakeLoopHeld.keys(), ...this.wakeLoopParkTrials.keys()])) this.forgetWakeLoop(agentId);
   }
 
   /** A stop releases what the wake-loop guard parked or holds. */
@@ -14091,6 +15082,8 @@ export class AgentProcessManager {
     this.wakeLoopGuard.forget(agentId);
     for (const entry of this.wakeLoopHeld.get(agentId)?.values() ?? []) clearTimeout(entry.timer);
     this.wakeLoopHeld.delete(agentId);
+    for (const timer of this.wakeLoopParkTrials.get(agentId)?.values() ?? []) clearTimeout(timer);
+    this.wakeLoopParkTrials.delete(agentId);
   }
 
   private restoreRuntimeDeliveryAfterAsyncRejection(
@@ -14175,7 +15168,13 @@ export class AgentProcessManager {
 
   private noteRuntimeProgress(agentId: string, ap: AgentProcess, eventKind?: ParsedEvent["kind"]) {
     ap.runtimeProgress.noteRuntimeEvent(eventKind);
-    this.invalidateRecoveryErrorView(ap);
+    // An error event is not recovery past an earlier error, and a turn_end that
+    // closes a failed turn (e.g. Claude's result/error_during_execution emits
+    // [error, turn_end] from the same line) must not wipe that turn's error
+    // before the exit classifier (`resumeSessionRecoveryReason`) reads it.
+    if (eventKind !== "error" && !(eventKind === "turn_end" && ap.decisionErrorWindow.currentRuntimeError() !== null)) {
+      this.invalidateRecoveryErrorView(ap);
+    }
     this.armStallDeadlineForQueuedWork(agentId, ap);
   }
 
@@ -14249,8 +15248,8 @@ export class AgentProcessManager {
     const sessionId = ap.sessionId || ap.driver.currentSessionId || null;
     const state = ap.turnEndCompaction;
     // The turn-end compaction gate's facts: the last result's context and the model's window.
-    const priorRecycleYielded = Boolean(sessionId && this.wakeRecycleFailures.hasFailed(agentId, sessionId));
-    if (priorRecycleYielded && this.wakeRecycleFailures.noteYield(agentId, sessionId, "warm_recycle")) {
+    const priorRecycleYielded = Boolean(sessionId && this.sessionState.wakeRecycleFailures.hasFailed(agentId, sessionId));
+    if (priorRecycleYielded && this.sessionState.wakeRecycleFailures.noteYield(agentId, sessionId, "warm_recycle")) {
       this.recordDaemonEvent("daemon.agent.wake_recycle.yielded", {
         agentId,
         runtime: ap.config.runtime ?? "claude",
@@ -14301,7 +15300,7 @@ export class AgentProcessManager {
   private warmRecycleStoppable(agentId: string, ap: AgentProcess): boolean {
     const runtime = ap.config.runtime ?? "claude";
     if (this.agents.get(agentId) !== ap || ap.exit.kind !== "live") return false;
-    if (ap.driver.lifecycle.kind === "per_turn" || !warmRecycleCoversRuntime("legacy", runtime, ap.config)) return false;
+    if (ap.driver.lifecycle.kind === "per_turn" || !warmRecycleCoversRuntime("legacy", runtime)) return false;
     if (!runtimeVersionAllowsColdIdle(runtime, COLD_IDLE_RUNTIME_VERSION_FLOORS[runtime] ? this.runtimeCliVersionOf(ap) : undefined)) return false;
     if (ap.gatedSteering.expectedTerminationReason !== null || this.runtimeStopping(ap)) return false;
     if (ap.lastTurnEndInterrupted === true) return false;
@@ -15097,20 +16096,20 @@ export class AgentProcessManager {
       if (
         ap.exit.kind !== "live"
         || ap.gatedSteering.expectedTerminationReason !== null
-        || this.wakeRecycleFailures.hasFailed(agentId, ap.recycledFromSessionId)
+        || this.sessionState.wakeRecycleFailures.hasFailed(agentId, ap.recycledFromSessionId)
       ) {
         return;
       }
       const retiredSessionId = ap.recycledFromSessionId;
       ap.recycledFromSessionId = null;
       rememberSessionContext(ap.cliTransportDir, retiredSessionId, null);
-      this.wakeRecycleFailures.clear(agentId);
+      this.sessionState.wakeRecycleFailures.clear(agentId);
       if (ap.sessionId) {
         this.reportSession(agentId, ap, ap.sessionId);
-        this.sendRuntimeProfileReport(agentId, "session_init");
+        this.agentRuntimeProfileService.send(agentId, "session_init");
       }
-    } else if (ap.sessionId && !this.wakeRecycleFailures.hasFailed(agentId, ap.sessionId)) {
-      this.wakeRecycleFailures.clear(agentId);
+    } else if (ap.sessionId && !this.sessionState.wakeRecycleFailures.hasFailed(agentId, ap.sessionId)) {
+      this.sessionState.wakeRecycleFailures.clear(agentId);
     }
   }
 
@@ -15121,8 +16120,8 @@ export class AgentProcessManager {
     reason: string,
     launchId: string | null,
   ): void {
-    if (this.wakeRecycleFailures.hasFailed(agentId, priorSessionId)) return;
-    this.wakeRecycleFailures.recordFailedRecycle(agentId, priorSessionId);
+    if (this.sessionState.wakeRecycleFailures.hasFailed(agentId, priorSessionId)) return;
+    this.sessionState.wakeRecycleFailures.recordFailedRecycle(agentId, priorSessionId);
     logger.warn(`[Agent ${agentId}] Recycled ${runtime} start failed before readiness (${reason}); next wake will resume prior session ${priorSessionId}`);
     this.recordDaemonEvent("daemon.agent.wake_recycle.start_failed", {
       agentId,
@@ -15200,7 +16199,7 @@ export class AgentProcessManager {
     if (ap.recycledFromSessionId) {
       this.recordFailedWakeRecycleStart(agentId, ap.recycledFromSessionId, ap.config.runtime ?? "claude", "runtime_start_timeout", ap.launchId);
     }
-    this.reportStartFailure(agentId, ap.launchId, startTimeoutClassification(detail), ap.config.model);
+    this.serverStartLedgerService.reportStartFailure(agentId, ap.launchId, startTimeoutClassification(detail), ap.config.model);
     this.cacheStartupTimeoutRetryConfig(agentId, ap);
     this.runtimeExitTraceAttrs.set(ap.runtime, projection.processExitAttrs);
     void this.stopRuntimeProcess(agentId, ap.runtime, "startup_timeout", { reason: projection.runtimeStopReason, launchId: ap.launchId });
@@ -15282,7 +16281,7 @@ export class AgentProcessManager {
       // above keep the raw error fingerprint.
       const userMessage = startupConfigFailure?.userMessage
         ?? `${runtimeDisplayName(ap.driver.id)} failed to start on this Computer. Check the Computer logs for details and retry.`;
-      this.reportStartFailure(
+      this.serverStartLedgerService.reportStartFailure(
         agentId,
         ap.launchId,
         {
@@ -15407,7 +16406,7 @@ export class AgentProcessManager {
       if (ap.config.runtime !== "claude") return { outcome: "unsupported_runtime" };
       if (!ap.sessionId || !transcriptPath) return { outcome: "agent_not_running" };
       if (this.sideQuestions.isRunning(agentId)) return { outcome: "busy" };
-      if (this.lifecycleRecords.getProviderLimit(providerLimitCredentialKey(agentId, ap.config), Date.now())) return { outcome: "usage_limited" };
+      if (this.lifecycleRecords.getProviderLimit(providerLimitCredentialKey(agentId, ap.config), Date.now(), providerLimitPoolForAgent(agentId, ap.config))) return { outcome: "usage_limited" };
       const facts = await readRuntimeSessionResumeFacts("claude", ap.sessionId);
       if ((facts.lastContextTokens ?? 0) > SIDE_ASK_FORK_MAX_CONTEXT_TOKENS) return { outcome: "context_too_large" };
       // The agent's own standing prompt (every rule it follows), in its daemon-owned state, not its workspace.
@@ -15758,7 +16757,7 @@ export class AgentProcessManager {
   private stalledWithWorkDeliveryHold(agentId: string, ap: AgentProcess): StalledWithWorkDeliveryHold | null {
     if (this.drain.holds(agentId)) return "drain";
     if (this.credentialInvalidHold(agentId, ap.config)) return "credential_invalid";
-    const limit = this.lifecycleRecords.getProviderLimit(providerLimitCredentialKey(agentId, ap.config), this.clockNow());
+    const limit = this.lifecycleRecords.getProviderLimit(providerLimitCredentialKey(agentId, ap.config), this.clockNow(), providerLimitPoolForAgent(agentId, ap.config));
     if (limit && limit.untilMs > this.clockNow()) return "provider_limit";
     if (this.runtimeErrorDeliveryBackoffRemainingMs(ap) > 0) return "runtime_error_backoff";
     return null;
@@ -16163,7 +17162,7 @@ export class AgentProcessManager {
     }
     if (event.kind === "telemetry") {
       if (ap) this.recordRuntimeTelemetry(agentId, ap, event);
-      if (event.providerQuota) this.providerQuota.observe(agentId, ap?.config.runtime ?? driver.id, event.providerQuota);
+      if (event.providerQuota) this.providerLimitLedgerService.providerQuota.observe(agentId, ap?.config.runtime ?? driver.id, event.providerQuota);
       return;
     }
     if (event.kind === "send_intent") {
@@ -16229,6 +17228,50 @@ export class AgentProcessManager {
       this.handleRuntimeStartupRequestError(agentId, ap, event);
       return;
     }
+    // #triage:#601 (A6/B9): compute error + stderr classification once per
+    // error event so `runtime.event.received` and `case "error"` stay aligned.
+    const resolvedError = ap && event.kind === "error"
+      ? (() => {
+          const errorPhase: RuntimeErrorPhase = ap.modelOutputObserved ? "turn" : "session_init";
+          const stderrDiag = classifyRuntimeStderr(ap.turnStderr);
+          const stderrTrace = buildRuntimeStderrTraceAttrs(stderrDiag);
+          const runtimeErrorDiagnostics = buildRuntimeErrorDiagnosticEnvelope(event.message);
+          const baseTraceClass = event.modelRefusal
+            ? modelRefusalTraceClassAttrs()
+            : runtimeErrorTraceClassAttrs(runtimeErrorDiagnostics, event.message, event.providerError);
+          const eventMessageUnclassified = baseTraceClass.runtime_error_class === "RuntimeError"
+            && !event.modelRefusal
+            && !event.compaction;
+          // Only let stderr override control flow / classification when the
+          // runtime returned no specific native error (empty/generic fallback
+          // or nativeReasonPresent=false), so incidental MCP/hook stderr
+          // never hijacks a real unclassified runtime error.
+          const canPromoteFromStderr = eventMessageUnclassified
+            && (isGenericRuntimeErrorFallbackMessage(event.message) || event.nativeReasonPresent === false);
+          const stderrClassified = canPromoteFromStderr
+            && stderrDiag !== null
+            && stderrDiag.errorClass !== "RuntimeError";
+          const runtimeErrorTraceClass = stderrClassified
+            ? {
+                runtime_error_class: stderrDiag.stderrClass,
+                turn_reason: stderrDiag.stderrReason,
+                runtime_error_fingerprint: stderrDiag.fingerprint,
+                ...(stderrDiag.httpStatus !== undefined ? { runtime_error_http_status: stderrDiag.httpStatus } : {}),
+                runtime_error_class_source: "stderr",
+              }
+            : baseTraceClass;
+          return {
+            errorPhase,
+            stderrDiag,
+            stderrTrace,
+            runtimeErrorDiagnostics,
+            eventMessageUnclassified,
+            canPromoteFromStderr,
+            stderrClassified,
+            runtimeErrorTraceClass,
+          };
+        })()
+      : null;
     if (ap) {
       const wasStalled = ap.runtimeProgress.isStale;
       if (this.runtimeStartupReadinessSatisfiedByEvent(ap, event)) {
@@ -16280,6 +17323,14 @@ export class AgentProcessManager {
           ? runtimeDiagnosticTraceAttrs(event)
         : event.kind === "runtime_recovery"
           ? runtimeRecoveryTraceAttrs(event)
+        : event.kind === "error" && resolvedError
+          ? {
+              kind: event.kind,
+              phase: resolvedError.errorPhase,
+              runtime_error_class: resolvedError.runtimeErrorTraceClass.runtime_error_class,
+              turn_reason: resolvedError.runtimeErrorTraceClass.turn_reason,
+              ...(resolvedError.stderrDiag ? { stderr_class: resolvedError.stderrDiag.stderrClass } : {}),
+            }
           : runtimeTurnEventTraceAttrs(event);
       // #proj-runtime:#68: only a turn's first `internal_progress` goes on the
       // turn span as events; later ones are counted (runtime_internal_progress_count),
@@ -16409,7 +17460,7 @@ export class AgentProcessManager {
         // and sessionId. This legacy `agent:session` is retained only for the
         // server adapter path.
         this.reportSession(agentId, ap, event.sessionId);
-        if (!ap?.recycledFromSessionId) this.sendRuntimeProfileReport(agentId, "session_init");
+        if (!ap?.recycledFromSessionId) this.agentRuntimeProfileService.send(agentId, "session_init");
         break;
 
       case "thinking": {
@@ -16652,6 +17703,8 @@ export class AgentProcessManager {
 
       case "turn_end":
         this.sendIntents.endAll(agentId);
+        // #proj-runtime:#107: a trial whose turn ends without model output failed (before this turn end's delivery).
+        if (ap) this.judgeCustodyTrialAtTurnEnd(agentId, ap);
         // The turn is over: a later error no longer joins its trace.
         if (ap) ap.endedRuntimeTurnTraceContext = null;
         // Task #triage:#399: the turn is over, so is its outstanding notice;
@@ -16741,6 +17794,7 @@ export class AgentProcessManager {
             ? ap.catchupBatchEcho
             : null;
           turnCompleted = turnCompletedOutcome(ap.turnOutcome, Boolean(stickyTerminalFailure), batchEcho);
+          const turnHadRuntimeError = ap.turnOutcome.runtimeErrors > 0;
           // The first turn end closes the batch turn whatever its outcome
           // (echo at most once), and opens the next turn's counters.
           ap.catchupBatchEcho = null;
@@ -16748,6 +17802,10 @@ export class AgentProcessManager {
           if (!stickyTerminalFailure && ap.runtimeErrorDeliveryBackoff.reason === "runtime_error") {
             this.clearRuntimeErrorDeliveryBackoffWithTrace(agentId, ap, "turn_end_unclassified_runtime_error");
           }
+          // After the backoff bookkeeping just above, before this turn end's delivery.
+          this.untellFailedTurn(agentId, ap, turnHadRuntimeError);
+          // Clear current-turn stderr before any synchronous turn-end delivery starts the next turn.
+          ap.turnStderr = [];
           const reduction = reduceApmGatedTurnEnd(ap.gatedSteering, {
             // A held compaction still runs: what is queued goes when it ends.
             inboxLength: stickyTerminalFailure || holdForCompaction ? 0 : ap.inbox.length,
@@ -16819,7 +17877,7 @@ export class AgentProcessManager {
           // reuse the canonical session_resynced/runtime_ready producer rather
           // than another legacy `agent:session` frame.
           this.reportSession(agentId, ap, turnEndSessionId);
-          this.sendRuntimeProfileReport(agentId, "turn_end");
+          this.agentRuntimeProfileService.send(agentId, "turn_end");
         }
         if (ap && turnCompleted) this.sendRuntimeOutcome(agentId, ap, turnCompleted);
         if (ap) this.reportFirstTurnEnded(agentId, ap, event.interrupted === true ? "interrupted" : turnCompleted ? "completed" : "failed");
@@ -16855,6 +17913,8 @@ export class AgentProcessManager {
         }
         if (ap) {
           ap.lastRuntimeError = event.message;
+          ap.lastRuntimeErrorVisibleDetail = null;
+          if (event.modelRefusal === true) ap.turnModelRefused = true;
           // #proj-runtime:#66: set again below when this error is a used-up quota that holds deliveries.
           ap.providerLimitErrorActivity = null;
           ap.decisionErrorWindow.recordRuntimeError(event.message);
@@ -16869,18 +17929,27 @@ export class AgentProcessManager {
         let holdsForProviderLimit = false;
         // Reconciler step 12: what a sticky failure does next, after its error is shown.
         let afterVisibleError: (() => void) | null = null;
+        // #triage:#601 (A6/B9): reuse the classification computed for `runtime.event.received`.
+        const errorPhase: RuntimeErrorPhase = resolvedError?.errorPhase ?? (ap?.modelOutputObserved ? "turn" : "session_init");
+        const stderrDiag = resolvedError ? resolvedError.stderrDiag : null;
+        const stderrTrace = resolvedError ? resolvedError.stderrTrace : buildRuntimeStderrTraceAttrs(null);
+        let stderrDiagnosticSourceText: string | null = null;
+        let stderrDiagnosticClass: ReturnType<typeof buildRuntimeErrorActivityDiagnostic>["errorClass"] | null = null;
+        let omitStderrRequiredAction = false;
         // The runtime's structured provider limit, or a usage limit known only
         // from the error's wording (C5): one path from here on.
-        const providerLimit = runtimeErrorProviderLimit(event);
-        if (ap) {
-          const runtimeErrorDiagnostics = buildRuntimeErrorDiagnosticEnvelope(event.message);
-          // The class and HTTP status the turn span and its runtime.error
-          // record carry: the runtime's typed API error when it reported one
-          // (a Claude rate_limit, verification_required, ...).
-          // A model refusal (typed marker) has its own trace class.
-          const runtimeErrorTraceClass = event.modelRefusal
-            ? modelRefusalTraceClassAttrs()
-            : runtimeErrorTraceClassAttrs(runtimeErrorDiagnostics, event.message, event.providerError);
+        let providerLimit = runtimeErrorProviderLimit(event);
+        if (ap && resolvedError) {
+          const {
+            runtimeErrorDiagnostics,
+            eventMessageUnclassified,
+            canPromoteFromStderr,
+            stderrClassified,
+            runtimeErrorTraceClass,
+          } = resolvedError;
+          if (!providerLimit && canPromoteFromStderr && stderrDiag) {
+            providerLimit = runtimeErrorProviderLimit({ message: stderrDiag.matchedText });
+          }
           const compactionDiagnosticAttrs = compaction?.failureDiagnostic
             ? {
                 runtime_error_class: compaction.failureDiagnostic.errorClass,
@@ -16888,11 +17957,21 @@ export class AgentProcessManager {
                 runtime_error_fingerprint: compaction.failureDiagnostic.fingerprint,
               }
             : {};
-          const runtimeErrorFingerprint = typeof runtimeErrorDiagnostics.spanAttrs.runtime_error_fingerprint === "string"
-            ? runtimeErrorDiagnostics.spanAttrs.runtime_error_fingerprint
-            : null;
-          if (runtimeErrorDiagnostics.spanAttrs.runtime_error_class === "InputTooLargeError") {
+          const effectiveErrorMessage = stderrClassified && stderrDiag
+            ? stderrDiag.matchedText
+            : event.message;
+          const runtimeErrorFingerprint = stderrClassified && stderrDiag
+            ? stderrDiag.fingerprint
+            : typeof runtimeErrorDiagnostics.spanAttrs.runtime_error_fingerprint === "string"
+              ? runtimeErrorDiagnostics.spanAttrs.runtime_error_fingerprint
+              : null;
+          if (
+            runtimeErrorDiagnostics.spanAttrs.runtime_error_class === "InputTooLargeError"
+            || (stderrClassified && stderrDiag?.errorClass === "InputTooLargeError")
+          ) {
             visibleErrorMessage = formatRuntimeInputTooLargeMessage(ap.driver.id);
+          } else if (stderrClassified && stderrDiag) {
+            visibleErrorMessage = buildBoundedVisibleCrashDetail(stderrDiag.matchedText);
           }
           const backoffFailPoint = this.runtimeErrorDeliveryBackoffFailPointForTesting?.({
             agentId,
@@ -16908,11 +17987,39 @@ export class AgentProcessManager {
           // deliveries wait until the credential changes, a turn on it
           // produces model output, or a person stops the agent (Retry). No
           // stop, no terminal cleanup, no fence, no timed backoff.
-          const credentialInvalidReason = !backoffFailPoint && !structuredCompactionTerminalFailure && !providerLimit
+          const directCredentialInvalid = !backoffFailPoint && !structuredCompactionTerminalFailure && !providerLimit
             ? credentialInvalidReasonOf(event.message)
             : null;
+          // #triage:#601: only let stderr place a credential-invalid hold during
+          // `session_init` (before any model output from this process). Once the
+          // process has produced model output, stderr can come from hooks or MCP
+          // servers talking to unrelated services; it may still inform traces and
+          // visible error text, but must not hold a working credential.
+          const stderrCredentialInvalid = !directCredentialInvalid
+            && !backoffFailPoint
+            && !structuredCompactionTerminalFailure
+            && !providerLimit
+            && errorPhase === "session_init"
+            && canPromoteFromStderr
+            && stderrDiag
+            ? credentialInvalidReasonOf(stderrDiag.matchedText)
+            : null;
+          const credentialInvalidReason = directCredentialInvalid ?? stderrCredentialInvalid;
           if (credentialInvalidReason) {
-            const invalid = this.noteCredentialInvalid(agentId, ap, credentialInvalidReason, event.message, "runtime_error");
+            const credentialErrorText = directCredentialInvalid ? event.message : stderrDiag!.matchedText;
+            if (stderrCredentialInvalid) {
+              ap.lastRuntimeError = credentialErrorText;
+              stderrDiagnosticSourceText = credentialErrorText;
+              stderrDiagnosticClass = stderrDiag!.errorClass;
+            }
+            const invalid = this.noteCredentialInvalid(
+              agentId,
+              ap,
+              credentialInvalidReason,
+              credentialErrorText,
+              "runtime_error",
+              stderrCredentialInvalid ? { credential_invalid_source: "stderr" } : undefined,
+            );
             visibleErrorMessage = invalid.detail;
             visibleErrorEntries = invalid.entries;
             this.commitGatedSteeringDecisionState(agentId, ap, reduceApmGatedError(ap.gatedSteering, {
@@ -16921,6 +18028,8 @@ export class AgentProcessManager {
             this.recordRuntimeTraceEvent(agentId, ap, "runtime.error", {
               ...runtimeErrorDiagnostics.eventAttrs,
               ...runtimeErrorTraceClass,
+              phase: errorPhase,
+              ...stderrTrace.eventAttrs,
               ...invalid.traceAttrs,
               ...runtimeTraceCounterAttrs(ap),
             });
@@ -16928,11 +18037,28 @@ export class AgentProcessManager {
               outcome: "runtime-error",
               ...runtimeErrorDiagnostics.spanAttrs,
               ...runtimeErrorTraceClass,
+              phase: errorPhase,
+              ...stderrTrace.spanAttrs,
               ...invalid.traceAttrs,
               ...runtimeTraceCounterAttrs(ap),
               ...this.finalizeRuntimeProfileTurnControl(agentId, ap, "runtime_error"),
             });
           } else {
+            if (stderrClassified && stderrDiag) {
+              stderrDiagnosticSourceText = stderrDiag.matchedText;
+              stderrDiagnosticClass = stderrDiag.errorClass;
+              // Post-output auth/plan stderr must not trigger a hold via
+              // `broadcastRuntimeErrorAtTurnEnd` or the server's `requiredAction`
+              // pause; keep `ap.lastRuntimeError` on the generic event text while
+              // `lastRuntimeErrorVisibleDetail` preserves the visible message.
+              const suppressPostOutputCredentialHold = errorPhase !== "session_init"
+                && credentialInvalidReasonOf(stderrDiag.matchedText) !== null;
+              if (suppressPostOutputCredentialHold) {
+                omitStderrRequiredAction = true;
+              } else {
+                ap.lastRuntimeError = stderrDiag.matchedText;
+              }
+            }
             const terminalFailure = backoffFailPoint && Object.prototype.hasOwnProperty.call(backoffFailPoint, "terminalFailure")
               ? backoffFailPoint.terminalFailure ?? null
               : structuredCompactionTerminalFailure ?? classifyTerminalFailure(ap);
@@ -16982,7 +18108,7 @@ export class AgentProcessManager {
             const fingerprintFence = this.noteRuntimeErrorFingerprintFence(
               agentId,
               ap,
-              event.message,
+              effectiveErrorMessage,
               providerLimitError || modelRefusal ? null : runtimeErrorFingerprint,
               terminalFailure,
               stickyTerminalFailure,
@@ -16991,18 +18117,33 @@ export class AgentProcessManager {
             const classFence = this.noteRuntimeErrorClassFence(
               agentId,
               ap,
-              event.message,
+              effectiveErrorMessage,
               { ...runtimeErrorDiagnostics.spanAttrs, ...runtimeErrorTraceClass },
               terminalFailure,
               stickyTerminalFailure,
             );
+            const immediateUnclassifiedStartFailure = errorPhase === "session_init"
+              && eventMessageUnclassified
+              && !stderrClassified
+              && !providerLimit
+              && !fingerprintFence
+              && !classFence
+              && !stickyTerminalFailure
+              && !structuredCompactionTerminalFailure
+              && isGenericRuntimeErrorFallbackMessage(event.message);
+            if (immediateUnclassifiedStartFailure) {
+              visibleErrorMessage = formatRuntimeImmediateStartFailureMessage(ap.driver.id, {
+                stderrDetail: stderrDiag?.stderrExcerpt ?? null,
+                customClaudeProvider: ap.driver.id === "claude" && isClaudeCustomProviderConfig(ap.config),
+              });
+            }
             visibleErrorMessage = fingerprintFence?.detail ?? classFence?.detail ?? structuredCompactionTerminalFailure?.detail ?? visibleErrorMessage;
             // task #379: show a reset time only when the runtime reported one.
             if (!fingerprintFence && !classFence && providerLimit?.kind === "quota_exhausted" && providerLimit.resetsAt) {
               visibleErrorMessage = `${visibleErrorMessage} (limit resets at ${providerLimit.resetsAt})`;
             }
             visibleErrorEntries = terminalFailure?.entries;
-            this.noteRuntimeErrorDeliveryBackoff(agentId, ap, event.message, terminalFailure, stickyTerminalFailure, backoffReasonOverride, providerLimit);
+            this.noteRuntimeErrorDeliveryBackoff(agentId, ap, effectiveErrorMessage, terminalFailure, stickyTerminalFailure, backoffReasonOverride, providerLimit);
             holdsForProviderLimit = providerLimit?.kind === "quota_exhausted"
               && !fingerprintFence
               && !classFence
@@ -17017,6 +18158,8 @@ export class AgentProcessManager {
             this.recordRuntimeTraceEvent(agentId, ap, "runtime.error", {
               ...runtimeErrorDiagnostics.eventAttrs,
               ...runtimeErrorTraceClass,
+              phase: errorPhase,
+              ...stderrTrace.eventAttrs,
               ...(providerLimit
                 ? {
                   provider_limit_kind: providerLimit.kind,
@@ -17032,6 +18175,8 @@ export class AgentProcessManager {
               outcome: "runtime-error",
               ...runtimeErrorDiagnostics.spanAttrs,
               ...runtimeErrorTraceClass,
+              phase: errorPhase,
+              ...stderrTrace.spanAttrs,
               ...compactionDiagnosticAttrs,
               ...runtimeTraceCounterAttrs(ap),
               ...this.finalizeRuntimeProfileTurnControl(agentId, ap, "runtime_error"),
@@ -17056,17 +18201,34 @@ export class AgentProcessManager {
             }
           }
         }
-        const activityDiagnostic = compaction?.failureDiagnostic ?? buildRuntimeErrorActivityDiagnostic(event.message, {
-          ...(typeof event.nativeReasonPresent === "boolean"
-            ? { nativeReasonPresent: event.nativeReasonPresent }
-            : {}),
-          ...(event.reasonProvenance ? { reasonProvenance: event.reasonProvenance } : {}),
-          // A provider limit (the runtime's own, e.g. Claude Code's "You've hit
-          // your weekly limit · resets ...", or a usage limit known from its
-          // wording): the carrier says so instead of re-deriving the class from
-          // wording the text classifier does not know.
-          ...(providerLimit ? { errorClass: "RateLimitError" as const } : {}),
-        });
+        const activityDiagnostic = compaction?.failureDiagnostic
+          ?? (stderrDiagnosticSourceText
+            ? (() => {
+                const diag = buildRuntimeErrorActivityDiagnostic(stderrDiagnosticSourceText, {
+                  nativeReasonPresent: false,
+                  reasonProvenance: "daemon_fallback",
+                  ...(providerLimit
+                    ? { errorClass: "RateLimitError" as const }
+                    : stderrDiagnosticClass
+                      ? { errorClass: stderrDiagnosticClass }
+                      : {}),
+                });
+                if (!omitStderrRequiredAction) return diag;
+                const { requiredAction: _omitted, ...withoutRequiredAction } = diag;
+                return withoutRequiredAction;
+              })()
+            : buildRuntimeErrorActivityDiagnostic(event.message, {
+                ...(typeof event.nativeReasonPresent === "boolean"
+                  ? { nativeReasonPresent: event.nativeReasonPresent }
+                  : {}),
+                ...(event.reasonProvenance ? { reasonProvenance: event.reasonProvenance } : {}),
+                // A provider limit (the runtime's own, e.g. Claude Code's "You've hit
+                // your weekly limit · resets ...", or a usage limit known from its
+                // wording): the carrier says so instead of re-deriving the class from
+                // wording the text classifier does not know.
+                ...(providerLimit ? { errorClass: "RateLimitError" as const } : {}),
+              }));
+        if (ap) ap.lastRuntimeErrorVisibleDetail = visibleErrorMessage;
         this.broadcastActivity(
           agentId,
           "error",
@@ -17233,8 +18395,7 @@ export class AgentProcessManager {
   private sendProcessSpawned(agentId: string, ap: AgentProcess, spawnLaunchId: string | null): void {
     if (ap.spawnReported) return;
     ap.spawnReported = true;
-    const waiting = this.acceptedLaunches.get(agentId) ?? [];
-    this.acceptedLaunches.delete(agentId);
+    const waiting = this.serverStartLedgerService.takeAcceptedLaunches(agentId);
     if (!spawnLaunchId || !this.daemonInstanceId) return;
     const supersededLaunchIds = waiting.filter((launchId) => launchId !== spawnLaunchId);
     this.sendToServer({
@@ -17247,42 +18408,6 @@ export class AgentProcessManager {
       ...(supersededLaunchIds.length > 0 ? { supersededLaunchIds } : {}),
       ...(waiting.includes(spawnLaunchId) ? {} : { respawn: true }),
     });
-  }
-
-  /** RFC 071: settle every accepted launch of this agent that is still waiting. */
-  private settleAllAcceptedLaunches(agentId: string, reason: AgentStartNotSpawnedReason): void {
-    const waiting = this.acceptedLaunches.get(agentId);
-    if (!waiting || waiting.length === 0) return;
-    this.settleLaunches(agentId, [...waiting], { kind: "not_spawned", reason });
-  }
-
-  /**
-   * RFC 071 `agent:start:outcome`: the final result of accepted launches that
-   * `process_spawned` does not name. Only launches still waiting are settled,
-   * so each launch gets exactly one result.
-   */
-  private settleLaunches(
-    agentId: string,
-    launchIds: string[],
-    result: Extract<MachineToServerMessage, { type: "agent:start:outcome" }>["result"],
-  ): void {
-    const waiting = this.acceptedLaunches.get(agentId);
-    if (!waiting) return;
-    for (const launchId of launchIds) {
-      const index = waiting.indexOf(launchId);
-      if (index < 0) continue;
-      waiting.splice(index, 1);
-      if (!this.daemonInstanceId) continue;
-      this.sendToServer({
-        type: "agent:start:outcome",
-        agentId,
-        daemonInstanceId: this.daemonInstanceId,
-        launchId,
-        clientSeq: this.activitySink.nextClientSeq(agentId),
-        result,
-      });
-    }
-    if (waiting.length === 0) this.acceptedLaunches.delete(agentId);
   }
 
   /**
@@ -17353,39 +18478,6 @@ export class AgentProcessManager {
   }
 
   /**
-   * A start failed: a server-dispatched one, or a daemon-local restart this
-   * manager stopped retrying. Report `inactive` and the failure's activity, and
-   * remember it until the agent starts or is stopped, so a delivery that later
-   * finds no process shows this failure again instead of a bare "restart
-   * required" (the owner keeps seeing what to fix).
-   */
-  reportStartFailure(
-    agentId: string,
-    launchId: string | null | undefined,
-    classification: SpawnFailureClassification,
-    model: string | null | undefined,
-  ): void {
-    const report: LastStartFailure = { launchId: launchId ?? null, ...startFailureActivity(classification, model) };
-    this.lastStartFailures.set(agentId, report);
-    this.sendAgentStatus(agentId, "inactive", report.launchId);
-    this.sendStartFailureActivity(agentId, report);
-  }
-
-  private sendStartFailureActivity(agentId: string, report: LastStartFailure): void {
-    // Accepted ambient clock: telemetry records the daemon's observed wall-clock time for this failure.
-    this.sendToServer({
-      type: "agent:activity",
-      agentId,
-      detail: report.detail,
-      detailKind: "runtime_unavailable",
-      ...(report.launchId ? { launchId: report.launchId } : {}),
-      observedAtMs: Date.now(),
-      isHeartbeat: false,
-      spawnFailure: report.spawnFailure,
-    });
-  }
-
-  /**
    * task #10: count a terminal compaction failure against the session it
    * happened in (on disk, so restarts do not reset it).
    */
@@ -17424,7 +18516,7 @@ export class AgentProcessManager {
     const choice = chooseSession({
       sessionId: config.sessionId,
       // #oar-raft:#10: a Cursor SDK session (the OAR host's) cannot be resumed by the Cursor CLI.
-      specDrop: this.sessionSpecs.sessionToDrop(agentId, config.sessionId, runtimeSpecOf(config))
+      specDrop: this.sessionState.sessionSpecs.sessionToDrop(agentId, config.sessionId, runtimeSpecOf(config))
         ?? runtimeHostSessionDrop(config.runtime, config.sessionId, "legacy"),
       ...(rules.stuck ? { stuckFailures: this.stuckSessionFailures(agentId, config) } : {}),
     });
@@ -17439,8 +18531,8 @@ export class AgentProcessManager {
       throw new RuntimeSessionNeedsResetError({ runtimeId: config.runtime, failures: choice.failures });
     }
     if (choice.kind === "new" && choice.reason === "spec_drop") {
-      const priorRuntime = this.sessionSpecs.sessionOf(agentId)?.runtime ?? config.runtime ?? "claude";
-      this.lastSessions.write(agentId, priorRuntime, config.sessionId);
+      const priorRuntime = this.sessionState.sessionSpecs.sessionOf(agentId)?.runtime ?? config.runtime ?? "claude";
+      this.sessionState.lastSessions.write(agentId, priorRuntime, config.sessionId);
       this.traceSessionDroppedForSpec(agentId, config.sessionId, choice.dropReason, launchId, config);
       return { ...config, sessionId: null };
     }
@@ -17456,11 +18548,11 @@ export class AgentProcessManager {
     config: Pick<AgentConfig, "envVars">,
   ): string | null {
     if (!sessionId) return null;
-    const choice = chooseSession({ sessionId, specDrop: this.sessionSpecs.sessionToDrop(agentId, sessionId, desired) ?? runtimeHostSessionDrop(desired.runtime, sessionId, "legacy") });
+    const choice = chooseSession({ sessionId, specDrop: this.sessionState.sessionSpecs.sessionToDrop(agentId, sessionId, desired) ?? runtimeHostSessionDrop(desired.runtime, sessionId, "legacy") });
     if (choice.kind === "resume") return choice.sessionId;
     if (choice.kind === "new" && choice.reason === "spec_drop") {
-      const priorRuntime = this.sessionSpecs.sessionOf(agentId)?.runtime ?? desired.runtime;
-      this.lastSessions.write(agentId, priorRuntime, sessionId);
+      const priorRuntime = this.sessionState.sessionSpecs.sessionOf(agentId)?.runtime ?? desired.runtime;
+      this.sessionState.lastSessions.write(agentId, priorRuntime, sessionId);
       this.traceSessionDroppedForSpec(agentId, sessionId, choice.dropReason, launchId, config);
     }
     return null;
@@ -17495,8 +18587,8 @@ export class AgentProcessManager {
   private rememberSessionSpec(agentId: string, ap: AgentProcess): void {
     // #wg-ax:#3: never overwrite sessionSpecs with an unready recycled session.
     if (ap.recycledFromSessionId) return;
-    this.sessionSpecs.remember(agentId, ap.sessionId, ap.startedSpec);
-    this.lastSessions.write(agentId, ap.startedSpec.runtime, ap.sessionId);
+    this.sessionState.sessionSpecs.remember(agentId, ap.sessionId, ap.startedSpec);
+    this.sessionState.lastSessions.write(agentId, ap.startedSpec.runtime, ap.sessionId);
   }
 
   /**
@@ -17577,7 +18669,7 @@ export class AgentProcessManager {
       attempts,
       dropped_count: dropped,
     }, "error");
-    this.reportStartFailure(agentId, cached.launchId, classification, cached.config.model);
+    this.serverStartLedgerService.reportStartFailure(agentId, cached.launchId, classification, cached.config.model);
     if (runtimeAbsent) {
       try {
         this.#onRuntimeAbsentLocalStop?.(cached.config.runtime);
@@ -17690,7 +18782,7 @@ export class AgentProcessManager {
     let composed: { olderMessages: number | null; answerUsed: boolean; listedRows: number; numberlessRows: number } | null = null;
     return {
       options: {
-        ...inboxUpdateRenderOptions(ap.config),
+        ...inboxUpdateRenderOptions(ap.config, this.clockNow()),
         serverRows: {
           reason: "new",
           covered: (rows) => this.inboxRows.covered(agentId, sessionId, rows),
@@ -17825,7 +18917,7 @@ export class AgentProcessManager {
    * turn end coming to do it.
    */
   private settleTrackedMentionGoneFromHold(agentId: string, message: AgentMessage, context: DeliveryTraceContext): void {
-    const occurrenceId = context.mentionDelivery?.occurrenceId;
+    const occurrenceId = trackedDeliveryId(context);
     const tracked = occurrenceId ? this.trackedMentionDeliveries.get(occurrenceId) : undefined;
     if (!occurrenceId || !tracked || tracked.state !== "pending") return;
     if (this.isVisibleMessageModelSeen(agentId, formatAgentMessageVisibleTarget(message), message)) {
@@ -17881,6 +18973,41 @@ export class AgentProcessManager {
       requeued_notification_count: live ? pending : 0,
       inbox_count: ap.inbox.length,
     });
+  }
+
+  /**
+   * At a turn end, after its backoff bookkeeping and before its delivery: a
+   * turn that ended through a runtime error with no model output never showed
+   * the model what was told in it (the spawn prompt's notice, a stdin notice).
+   * When a provider-limit backoff ("rate_limited", which survives the turn
+   * end) now holds deliveries, those messages are forgotten as told, so the
+   * backoff's flush names them again. Not otherwise: a model refusal takes no
+   * backoff and an unclassified error's backoff ends at this turn end, so the
+   * turn end's own delivery would tell them again at once, a paid loop (the
+   * task #524 fixpoint). A turn with any model output keeps all its tellings,
+   * including a notice written after that output. Then the next turn's mark.
+   */
+  private untellFailedTurn(agentId: string, ap: AgentProcess, turnHadRuntimeError: boolean): void {
+    const mark = ap.turnToldMark ?? 0;
+    const heldByProviderLimit = ap.runtimeErrorDeliveryBackoff.kind === "backing_off"
+      && ap.runtimeErrorDeliveryBackoff.reason === "rate_limited"
+      && this.runtimeErrorDeliveryBackoffRemainingMs(ap) > 0;
+    if (turnHadRuntimeError && !ap.turnModelOutputObserved && !ap.turnModelRefused && heldByProviderLimit) {
+      const forgotten = ap.notifications.forgetContributedSince(mark);
+      if (forgotten > 0) {
+        this.recordDaemonEvent("daemon.agent.notice.untold_failed_turn", {
+          agentId,
+          runtime: ap.config.runtime,
+          launchId: ap.launchId || undefined,
+          host: "legacy",
+          messages_count: forgotten,
+          inbox_count: ap.inbox.length,
+        });
+      }
+    }
+    ap.turnToldMark = ap.notifications.contributionMark();
+    ap.turnModelOutputObserved = false;
+    ap.turnModelRefused = false;
   }
 
   /**
@@ -18145,7 +19272,7 @@ export class AgentProcessManager {
     const serverRows = noticeMessages.length > 0 ? this.inboxNoticeServerRows(agentId, ap) : null;
     // A body is in front of the model, so the notice does not count it as waiting to be read.
     const noticeText = noticeMessages.length > 0
-      ? formatInboxUpdateRuntimeInput(noticeMessages, ap.driver, this.inboxCountBesideFocusBodies(ap, focusedBodies), serverRows?.options ?? inboxUpdateRenderOptions(ap.config))
+      ? formatInboxUpdateRuntimeInput(noticeMessages, ap.driver, this.inboxCountBesideFocusBodies(ap, focusedBodies), serverRows?.options ?? inboxUpdateRenderOptions(ap.config, this.clockNow()))
       : undefined;
     // A focused mention in a thread the model has no context of carries that context, as an idle delivery's does.
     const bodyProjection = this.projectThreadJoinContextsForRuntimeInput(agentId, focusedBodies);
@@ -18355,7 +19482,7 @@ export class AgentProcessManager {
     const rows = projectAgentInboxSnapshot(messages);
     const senderElision = this.elideSeenSenders(agentId, ap, bodyInputs);
     const serverRows = this.inboxNoticeServerRows(agentId, ap);
-    const noticeOptions = serverRows?.options ?? inboxUpdateRenderOptions(ap.config);
+    const noticeOptions = serverRows?.options ?? inboxUpdateRenderOptions(ap.config, this.clockNow());
     // A focused body is in front of the model, so the notice does not count it as waiting to be read.
     const pendingAfterBodies = this.inboxCountBesideFocusBodies(ap, focusedBodies);
     const prompt = bodyMessages.length > 0
@@ -18453,7 +19580,9 @@ export class AgentProcessManager {
       `[Agent ${agentId}] Delivering ${mode} inbox update for ${messages.length === 1 ? "message" : `${messages.length} messages`} from ${senders}`,
     );
     if (this.containsOrdinaryInboxMessage(messages)) {
+      if (ap.lastRuntimeError !== null) ap.turnStderr = [];
       ap.lastRuntimeError = null;
+      ap.lastRuntimeErrorVisibleDetail = null;
     }
     // Every caller starts a turn with this write (the `deliver_stdin` effect is idle only), so its
     // bodies are shown at once. A write into a turn in flight is sendStdinNotification's.
@@ -18632,7 +19761,9 @@ export class AgentProcessManager {
       `[Agent ${agentId}] Delivering ${mode} ${messages.length === 1 ? "message" : `${messages.length} messages`} via stdin from ${senders}`,
     );
     if (this.containsOrdinaryInboxMessage(messages)) {
+      if (ap.lastRuntimeError !== null) ap.turnStderr = [];
       ap.lastRuntimeError = null;
+      ap.lastRuntimeErrorVisibleDetail = null;
     }
     this.ackInjectedRuntimeProfileMessages(agentId, messages, ap.launchId);
     this.recordDaemonEvent("daemon.agent.stdin_delivery", {
@@ -18665,6 +19796,6 @@ export const CURSOR_CLI_MIGRATION_TEXT = "This agent runs on the Cursor CLI agai
  * It is read live at each turn end, so it comes from `config`.
  */
 function piTurnFlagTraceAttrs(config: AgentConfig): Record<string, boolean> {
-  if (config.runtime !== "pi" && config.runtime !== "builtin") return {};
+  if (config.runtime !== "pi" && config.runtime !== "pi-sdk" && config.runtime !== "builtin") return {};
   return { wake_recycle_warm: config.wakeRecycleWarm === true };
 }

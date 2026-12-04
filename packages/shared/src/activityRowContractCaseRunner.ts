@@ -23,6 +23,8 @@ type CaseStep =
   | { act: "syncDelete"; position: string | null; reason: "done" | "left" };
 type RowExpectation = Partial<Omit<CaseRow, "readSeq">>;
 type Verdict = { counts: boolean | null; mention: boolean; moves: boolean };
+/** A predicate case's verdict where a read-side flag is on (the README, "Expectations"). */
+type FlagOnExpectations = { people_activity_rows_v0?: { verdict: Verdict } };
 
 export type ActivityRowCase = {
   formatVersion: number;
@@ -33,7 +35,7 @@ export type ActivityRowCase = {
   knownGaps?: { client: string; reason: string; followUp?: string }[];
   steps: CaseStep[];
   checkpoints?: { afterStep: number; row?: RowExpectation; reread?: boolean; removed?: boolean }[];
-  expect?: { row?: RowExpectation; reread?: boolean; removed?: boolean; verdict?: Verdict };
+  expect?: { row?: RowExpectation; reread?: boolean; removed?: boolean; verdict?: Verdict; flagOn?: FlagOnExpectations };
   decision?: { question: string; candidates: { id: string; currentBehaviourOf: string[]; expect: { verdict?: Verdict } }[] };
 };
 
@@ -68,7 +70,13 @@ export function runActivityRowCase(contractCase: ActivityRowCase): void {
   if (contractCase.rule === "predicate") {
     const { viewer, scope, message } = contractCase.given;
     assert.ok(viewer && scope && message);
+    // `verdict` is the flag-off rule; `flagOn` the verdict with that flag on.
     assert.deepEqual(activityLiveUnread(message, viewer, scope), expect.verdict);
+    assert.deepEqual(
+      activityLiveUnread(message, viewer, scope, { peopleActivityRows: true }),
+      expect.flagOn?.people_activity_rows_v0?.verdict ?? expect.verdict,
+      "people_activity_rows_v0 on",
+    );
     return;
   }
   assert.ok(contractCase.given.row);

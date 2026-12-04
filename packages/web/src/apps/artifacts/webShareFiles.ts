@@ -1,7 +1,7 @@
-// Handing an Artifact's file (⋯'s Share) to the system share sheet with the
-// standard Web Share API (`navigator.share({ files })`). One path for every
-// browser and the mobile App's web view, which implements `share` and
-// `canShare` itself; nothing here asks which one it is.
+// Handing an Artifact's file (the phone Share sheet's "Send file to other apps")
+// to the system share sheet with the standard Web Share API (`navigator.share({ files })`).
+// One path for every mobile browser and the mobile App's WebView, which implements
+// `share` and `canShare` itself; nothing here asks which one it is.
 
 /** A navigator as file sharing reads it: either method may be missing. */
 export interface FileShareNavigator {

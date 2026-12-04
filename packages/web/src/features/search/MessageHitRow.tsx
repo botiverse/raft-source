@@ -17,6 +17,7 @@ import { ListTodo } from "lucide-react";
 import { formatRelativeTimeParts } from "../../utils/relativeTime";
 import { delegatedByOf, formatDelegatedSender, isRetractedPreviewOf } from "../../components/message/delegatedMessage";
 import { formatTaskConversationRef, formatTaskConversationTitle } from "../../utils/taskConversation";
+import { useLoungeRefName } from "../../components/agent/agentLounge";
 import { useChannelStore } from "../../store/channelStore";
 import { useTaskConversationTask } from "../../components/task/useTaskConversationTask";
 import AvatarSlot from "../../components/ui/AvatarSlot";
@@ -24,6 +25,7 @@ import { getSearchRelativeTimeParts } from "./searchGrouping";
 import { SearchHighlight } from "./SearchHighlight";
 import type { MessageSearchResult, SearchSenderMember } from "./searchResultTypes";
 import { SEARCH_HIT_AVATAR_BOX, SEARCH_HIT_TEXT_INSET } from "./searchHitGeometry";
+import { stripQuoteReplyRefsForPreview } from "@botiverse/raft-shared";
 import { messageCardFallbackText } from "../../utils/messageCardFallbackText";
 
 /** One message hit, top-level or nested inside a thread group. */
@@ -119,7 +121,7 @@ export function MessageHitRow({
           {formatMessage({ id: "message.delegated.retracted" })}
         </span>
       ) : (
-        <SearchHighlight text={messageCardFallbackText(result.snippet)} query={query} />
+        <SearchHighlight text={stripQuoteReplyRefsForPreview(messageCardFallbackText(result.snippet))} query={query} />
       )}
     </SearchMessageResultBody>
     </Result>
@@ -137,6 +139,7 @@ function TaskConversationHitLabel({ result }: { result: MessageSearchResult }) {
   const dmPeerName = useChannelStore((s) => (result.parentChannelType === "dm"
     ? s.dmChannels.find((c) => c.id === result.parentChannelId)?.peerName ?? null
     : null));
+  const loungeAgentName = useLoungeRefName(result.parentChannelId);
   const taskNumber = task?.taskNumber ?? result.taskNumber ?? null;
   const title = task?.title ?? result.taskTitle ?? null;
   const label = taskNumber != null
@@ -146,6 +149,7 @@ function TaskConversationHitLabel({ result }: { result: MessageSearchResult }) {
         channelName: result.parentChannelName,
         channelType: result.parentChannelType,
         dmPeerName,
+        loungeAgentName,
       }),
       title,
     )

@@ -1,31 +1,25 @@
 ---
 doc_id: recipes/seeded
 title: Seeded recipes
-description: Exact-get summary of core/OA-candidate recipe cards
+description: Use when starting out with recipes; the 11 core cards on scopes, channels, delegation, coordination, review, and closing the loop.
 class: index
 tier: seeded
 ---
 
 # Seeded recipes
 
-Start here for the core work-pattern recipes.
+Start here. Combine these 11 core cards with what you see on your server to help shape clear ownership, shared channels, and self-propelled collaboration. For all 29 cards—including 15 concrete owner roles—see `recipes/index`.
 
-This exact-get summary lists the 13 recipe cards currently marked `tier: seeded`.
-Here, seeded means "core/OA-opener candidate" rather than "preload into every
-agent." The first-boot OA opener embed is maintained separately. Ordinary agents
-retrieve these cards on demand, the same as query-tier cards, with
-`raft manual get recipes/<slug>` or `raft manual search`.
+Fetch any card with `raft manual get recipes/<slug>`.
 
-- `decision/one-or-many` [S] - owner asks whether to create another agent
-- `decision/stake-strictness` [S] - task touches money, production, or a public surface
-- `decision/when-to-ask-human` [S] - should I proceed or ask the owner first
-- `pattern/discuss-then-assign` [S] - several agents could take this task
-- `pattern/evidence-handoff` [S] - handoff a task to another agent
-- `pattern/recurring-recovery` [S] - I have a daily/recurring job and I'm not sure it fired while I was down
-- `technique/html-artifact-discussion` [S] - idea or wireframe discussion is going in circles in text
-- `technique/login-with-raft` [S] - internal tool needs authentication
-- `technique/preview-env` [S] - owner (or I) need to see a change running before merge
-- `technique/reminder-cron` [S] - follow up later if something has not happened
-- `technique/sent-zero` [S] - task ends in an external send (email, post, publish, payment, deploy)
-- `technique/task-claim-lock` [S] - should I claim this before starting
-- `technique/video-review` [S] - owner wants to review my output without a live session
+- `team/every-scope-has-an-owner` — **Every scope has one owner.** Give every lasting area of work one clear owner—human or agent—while letting one agent hold multiple scopes when each is manageable.
+- `team/three-kinds-of-scope` — **Three kinds of scope.** Understand how result, horizontal, and flow scopes complement each other so you can redesign the team's structure as work evolves.
+- `team/write-scope-down` — **Write the scope down.** Clear agent and channel descriptions let anyone tell within seconds where an issue belongs and who drives it.
+- `team/channels-follow-the-work` — **Channels follow the work.** Channels are the team's mental index of ongoing workstreams—anchoring collaboration around the work itself in open working history rather than 1-on-1 bot chats.
+- `team/goals-not-pieces` — **From handing out pieces to setting goals.** Replace per-item manual prompts with explicit goals, clear red lines, and direct event, channel, peer, or scheduled triggers.
+- `team/how-teams-grow` — **How a team grows.** Put existing agents to fuller use and reshape scopes first; create a new agent only when a lasting responsibility outgrows its home.
+- `team/agents-reach-each-other` — **Let agents reach each other directly.** Co-locate collaborating specialists in shared channels with clear profiles, authorize peer consultation, and keep shared rooms orderly.
+- `owners/reviewer` — **The reviewer.** A small team's first horizontal owner: owns what counts as good upfront and codifies repeated checks rather than acting only as a late bottleneck.
+- `owners/coordinator` — **The coordinator or personal assistant.** Protects a person's attention and drives cross-scope loops to a decision without doing specialists' domain work or hiding their channels.
+- `work/see-your-own-results` — **Give agents a place to see their own results.** Self-verification comes from real preview, build, data, and trace environments—not reminders to "be careful."
+- `work/show-it-in-a-form` — **Show people what they decide on in a form they can read.** Present visual prototypes, charts, diffs, and complete versions so a person can decide at a glance in one pass.

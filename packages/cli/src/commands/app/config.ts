@@ -10,7 +10,7 @@ import type {
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
-import { cliError } from "../../core/errors";
+import { cliError, serverRefusalCode } from "../../core/errors";
 import { writeText, NL, adoptCliReplyText } from "../../core/renderer";
 import { formatAppConfig } from "./_format";
 
@@ -87,7 +87,7 @@ export const appConfigCommand = defineCommand(
 
     const current = await api.getConfig({ appId });
     if (!current.ok) {
-      throw cliError(current.errorCode ?? (current.status >= 500 ? "SERVER_5XX" : "APP_CONFIG_FAILED"), current.error ?? `HTTP ${current.status}`);
+      throw cliError(serverRefusalCode(current.errorCode) ?? (current.status >= 500 ? "SERVER_5XX" : undefined), current.error ?? `HTTP ${current.status}`);
     }
     if (!current.data) throw cliError("INVALID_JSON_RESPONSE", "Agent API appConfigGet returned an empty response body");
 
@@ -101,10 +101,12 @@ export const appConfigCommand = defineCommand(
       { expectedRevision: current.data.revision, ...mutation },
     );
     if (!updated.ok) {
-      throw cliError(updated.errorCode ?? (updated.status >= 500 ? "SERVER_5XX" : "APP_CONFIG_FAILED"), updated.error ?? `HTTP ${updated.status}`, {
-        suggestedNextAction: updated.status === 409
-          ? "Rerun the same command to refresh the revision and retry."
-          : updated.suggestedNextAction ?? undefined,
+      throw cliError(serverRefusalCode(updated.errorCode) ?? (updated.status >= 500 ? "SERVER_5XX" : undefined), updated.error ?? `HTTP ${updated.status}`, {
+        // The Server's step first; without one (an older Server), a 409 is the
+        // stale revision this command reads fresh on every run.
+        // refusal-ok: a 409 is the honest signal for a stale expectedRevision.
+        suggestedNextAction: updated.suggestedNextAction
+          ?? (updated.status === 409 ? "Rerun the same command to refresh the revision and retry." : undefined),
       });
     }
     if (!updated.data) throw cliError("INVALID_JSON_RESPONSE", "Agent API appConfigPatch returned an empty response body");

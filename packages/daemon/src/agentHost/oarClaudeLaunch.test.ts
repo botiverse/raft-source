@@ -144,6 +144,7 @@ test("prepareClaudeOarLaunch maps fast mode, effort, model, and resume onto OAR 
     assert.equal(launch.options.model, "opus");
     assert.equal(launch.options.effort, "high");
     assert.equal(launch.options.serviceTier, "fast");
+    assert.equal(launch.options.serviceTierFallback, "default");
     assert.equal(launch.options.resume, "sess-claude-42");
     assert.equal(launch.options.mcpServers, undefined);
     assert.equal(launch.options.env?.[RAFT_CONTINUATION_TOOL_ENV], undefined);
@@ -269,5 +270,129 @@ test("prepareClaudeOarLaunch enforces startup payload budget and declines cleanl
       }),
       /startup/i,
     );
+  });
+});
+
+test("#oar-raft:#64: prepareClaudeOarLaunch against real OAR 0.130.0 Claude runtime admits credentialed managed MCP including Windows", async () => {
+  await withTempDir(async (cwd) => {
+    const realClaudeRuntime = await loadOarSessionRuntime("claude");
+    // OAR 0.130.0 (#1160) hands Claude MCP config via private temp file deleted after initialize on non-FIFO/Windows.
+    assert.equal(realClaudeRuntime.refusedSessionOptions?.mcpServers, undefined);
+    assert.equal(realClaudeRuntime.refusedSessionOptions?.mcpServerCredentials, undefined);
+
+    const inherited: NodeJS.ProcessEnv = { Path: "C:\\Windows\\System32", USERPROFILE: "C:\\Users\\u" };
+    const launch = await prepareClaudeOarLaunch(makeSpawnContext(cwd), {
+      loadRuntime: async () => realClaudeRuntime,
+      resolveCommand: async () => "C:\\Users\\u\\.local\\bin\\claude.exe",
+      prepareTransport: fakeTransport(inherited),
+      prepareManagedMcp: async () => ({
+        endpoint: {
+          name: "raftmcp",
+          url: "http://127.0.0.1:4242/mcp/tok-claude-win",
+          endpointUrl: "http://127.0.0.1:4242/mcp",
+          token: "tok-claude-win",
+        },
+        hasContinuationRunner: false,
+      }),
+      inheritedEnv: inherited,
+      platform: "win32",
+    });
+    assert.equal(launch.runtimeId, "claude");
+    assert.equal(launch.options.mcpServers?.length, 1);
+    assert.equal(launch.options.mcpServers?.[0]?.name, "raftmcp");
+  });
+});
+
+test("#oar-raft:#64: prepareClaudeOarLaunch declines to legacy when OAR refuses mcpServers or mcpServerCredentials (no silent tool drop)", async () => {
+  await withTempDir(async (cwd) => {
+    const baseRuntime = await loadOarSessionRuntime("claude");
+    for (const refusal of [
+      { mcpServerCredentials: "credentialed MCP refused on this installation" },
+      { mcpServers: "MCP servers refused on this installation" },
+    ]) {
+      const refusingRuntime = {
+        ...baseRuntime,
+        sessionCapabilities: () => ({
+          ...(baseRuntime.sessionCapabilities?.({ kind: "available", via: "executable", command: "/usr/local/bin/claude" }) ?? {}),
+          refusedSessionOptions: refusal,
+        }),
+      };
+      let sideEffects = 0;
+      await assert.rejects(
+        prepareClaudeOarLaunch(makeSpawnContext(cwd), {
+          loadRuntime: async () => refusingRuntime,
+          resolveCommand: async () => "/usr/local/bin/claude",
+          prepareTransport: async () => { sideEffects += 1; return { slockDir: cwd, spawnEnv: {} }; },
+          prepareManagedMcp: async () => { sideEffects += 1; return { endpoint: null, hasContinuationRunner: false }; },
+        }),
+        (err: unknown) => err instanceof OarLaunchDeclined && err.reason === "claude_managed_mcp_refused",
+      );
+      assert.equal(sideEffects, 0, "declined launch must not prepare transport or managed MCP");
+    }
+  });
+});
+
+test("#oar-raft:#64: prepareClaudeOarLaunch falls back to OAR installation probe when PATH lookup misses (e.g. Windows native installer) and preserves version", async () => {
+  await withTempDir(async (cwd) => {
+    const claudeRuntime = await loadOarSessionRuntime("claude");
+    const inherited: NodeJS.ProcessEnv = { Path: "C:\\Windows\\System32", USERPROFILE: "C:\\Users\\tester" };
+    const probedEnvs: Array<Record<string, string | null>> = [];
+    const launch = await prepareClaudeOarLaunch(
+      makeSpawnContext(cwd, { envVars: { CUSTOM_HINT: "1" } }),
+      {
+        loadRuntime: async () => claudeRuntime,
+        resolveCommand: async () => null,
+        readInstallation: async (env) => {
+          probedEnvs.push(env);
+          return {
+            kind: "available",
+            via: "executable",
+            command: "C:\\Users\\tester\\.local\\bin\\claude.exe",
+            version: " 2.1.280 ",
+          };
+        },
+        prepareTransport: fakeTransport(inherited),
+        prepareManagedMcp: async () => ({ endpoint: null, hasContinuationRunner: false }),
+        inheritedEnv: inherited,
+        platform: "win32",
+      },
+    );
+    assert.deepEqual(launch.installation, {
+      kind: "available",
+      via: "executable",
+      command: "C:\\Users\\tester\\.local\\bin\\claude.exe",
+      version: "2.1.280",
+    });
+    assert.equal(probedEnvs[0]?.USERPROFILE, "C:\\Users\\tester");
+    assert.equal(probedEnvs[0]?.CUSTOM_HINT, "1");
+
+    // When an explicit command is configured, readInstallation must not be consulted if resolveCommand fails.
+    let probeCalls = 0;
+    await assert.rejects(
+      prepareClaudeOarLaunch(
+        makeSpawnContext(cwd, {
+          runtimeConfig: {
+            version: 1,
+            runtime: "claude",
+            provider: { kind: "default" },
+            model: { kind: "preset", id: "sonnet" },
+            mode: { kind: "default" },
+            command: "C:\\custom\\claude.exe",
+          } as unknown as AgentConfig["runtimeConfig"],
+        }),
+        {
+          loadRuntime: async () => claudeRuntime,
+          resolveCommand: async () => null,
+          readInstallation: async () => {
+            probeCalls += 1;
+            return { kind: "available", via: "executable", command: "C:\\Users\\tester\\.local\\bin\\claude.exe" };
+          },
+          prepareManagedMcp: async () => ({ endpoint: null, hasContinuationRunner: false }),
+          platform: "win32",
+        },
+      ),
+      (err: unknown) => err instanceof OarLaunchDeclined && err.reason === "claude_not_found",
+    );
+    assert.equal(probeCalls, 0);
   });
 });

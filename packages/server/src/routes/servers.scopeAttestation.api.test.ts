@@ -32,6 +32,7 @@ test("POST /api/servers/:id/scope-attestation signs web trace batch capability f
     const { owner, server } = await seedOwner();
     const token = await accessTokenForTest(owner.id);
 
+    const beforeMs = Date.now();
     const res = await fetch(`${app.baseUrl}/api/servers/${server.id}/scope-attestation`, {
       method: "POST",
       headers: {
@@ -41,6 +42,7 @@ test("POST /api/servers/:id/scope-attestation signs web trace batch capability f
       },
       body: JSON.stringify({ scope: "web-trace-batch:create" }),
     });
+    const afterMs = Date.now();
 
     assert.equal(res.status, 200);
     const body = await res.json() as {
@@ -49,11 +51,18 @@ test("POST /api/servers/:id/scope-attestation signs web trace batch capability f
       audience: string;
       resource: string;
       expiresAt: string;
+      serverTime: string;
     };
     assert.equal(body.scope, "web-trace-batch:create");
     assert.equal(body.audience, "trace-ingest-worker");
     assert.equal(body.resource, `servers/${server.id}/web-traces`);
-    assert.ok(Date.parse(body.expiresAt) > Date.now());
+    const serverTimeMs = Date.parse(body.serverTime);
+    const expiresAtMs = Date.parse(body.expiresAt);
+    assert.ok(Number.isFinite(serverTimeMs));
+    assert.equal(new Date(serverTimeMs).toISOString(), body.serverTime);
+    assert.ok(serverTimeMs >= beforeMs && serverTimeMs <= afterMs);
+    assert.equal(expiresAtMs - serverTimeMs, 10 * 60 * 1000);
+    assert.ok(expiresAtMs > Date.now());
 
     const claims = verifyScopeAttestation(body.attestation);
     assert.ok(claims);
@@ -78,6 +87,7 @@ test("POST /api/servers/:id/scope-attestation signs feedback report capability f
     const { owner, server } = await seedOwner();
     const token = await accessTokenForTest(owner.id);
 
+    const beforeMs = Date.now();
     const res = await fetch(`${app.baseUrl}/api/servers/${server.id}/scope-attestation`, {
       method: "POST",
       headers: {
@@ -87,6 +97,7 @@ test("POST /api/servers/:id/scope-attestation signs feedback report capability f
       },
       body: JSON.stringify({ scope: "feedback-report:create" }),
     });
+    const afterMs = Date.now();
 
     assert.equal(res.status, 200);
     const body = await res.json() as {
@@ -95,11 +106,18 @@ test("POST /api/servers/:id/scope-attestation signs feedback report capability f
       audience: string;
       resource: string;
       expiresAt: string;
+      serverTime: string;
     };
     assert.equal(body.scope, "feedback-report:create");
     assert.equal(body.audience, "feedback-worker");
     assert.equal(body.resource, `servers/${server.id}/feedback-reports`);
-    assert.ok(Date.parse(body.expiresAt) > Date.now());
+    const serverTimeMs = Date.parse(body.serverTime);
+    const expiresAtMs = Date.parse(body.expiresAt);
+    assert.ok(Number.isFinite(serverTimeMs));
+    assert.equal(new Date(serverTimeMs).toISOString(), body.serverTime);
+    assert.ok(serverTimeMs >= beforeMs && serverTimeMs <= afterMs);
+    assert.equal(expiresAtMs - serverTimeMs, 10 * 60 * 1000);
+    assert.ok(expiresAtMs > Date.now());
 
     const claims = verifyScopeAttestation(body.attestation);
     assert.ok(claims);

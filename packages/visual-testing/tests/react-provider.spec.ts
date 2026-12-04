@@ -4,13 +4,21 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Page } from "@playwright/test";
 import { homeChannelListFollowedThreads } from "../../web/visual-testing/homeChannelList";
-import { CLAUDE_LIVE, runtimeFormV2Response } from "./runtimeFormV2Mock";
+import {
+  wideShellChannels,
+  wideShellDirectMessages,
+  wideShellMessages,
+  wideShellTask,
+  wideShellTaskCounts,
+  wideShellThreadSummary,
+  wideShellUnread,
+} from "../../web/visual-testing/wideShell";
 
 const require = createRequire(import.meta.url);
 const { test, expect } = require("@playwright/test");
 
 type VisualInteraction = {
-  type: "click" | "contextmenu" | "wait" | "fill";
+  type: "click" | "contextmenu" | "wait" | "fill" | "press";
   target?: string;
   value?: string;
   ms?: number;
@@ -88,7 +96,17 @@ const savedMessagesFixture = JSON.parse(readFileSync(resolve(packageRoot, "share
 const searchResultsFixture = JSON.parse(readFileSync(resolve(packageRoot, "shared/searchResultsFixture.json"), "utf8"));
 const activityResultsFixture = JSON.parse(readFileSync(resolve(packageRoot, "shared/activityResultsFixture.json"), "utf8"));
 const tasksFixture = JSON.parse(readFileSync(resolve(packageRoot, "shared/tasksFixture.json"), "utf8"));
-const HOME_CHANNEL_LIST_CASE_IDS = new Set(["screens.home.channel-list", "screens.home.channel-list.dark"]);
+const HOME_CHANNEL_LIST_CASE_IDS = new Set([
+  "screens.home.channel-list",
+  "screens.home.channel-list.dark",
+  "screens.home.channel-list.row-menu",
+  "screens.home.channel-list.row-menu.dark",
+  "screens.home.channel-list.section-menu",
+  "screens.home.channel-list.section-menu.dark",
+]);
+/** A wide-layout case shows the sidebar of the Home channel list cases. */
+const isWideShellCase = (caseId: string) => caseId.startsWith("screens.wide.");
+const showsHomeChannelList = (caseId: string) => HOME_CHANNEL_LIST_CASE_IDS.has(caseId) || isWideShellCase(caseId);
 const fxOwner = fixtureData.humans.owner;
 const fxDesigner = fixtureData.humans.designer;
 const fxCindy = fixtureData.agents.cindy;
@@ -134,6 +152,49 @@ const manifestPath = process.env.SLOCK_VISUAL_CASE_MANIFEST
   ? resolve(process.env.SLOCK_VISUAL_CASE_MANIFEST)
   : packageManifestPath;
 const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as { cases: VisualCase[] };
+// What each wide case shows last: its lazy chunks and loads may land after the settle wait.
+const WIDE_SHELL_READY_TEXT: Record<string, string> = {
+  "screens.wide.activity-task": fixtureData.wideShell.taskMessages.at(-1).body,
+  "screens.wide.channel": fixtureData.wideShell.messages.at(-1).body,
+  "screens.wide.channel-thread": fixtureData.wideShell.threadMessages.at(-1).body,
+  "screens.wide.tasks-task": fixtureData.wideShell.taskMessages.at(-1).body,
+};
+
+async function waitForWideShell(page: Page, caseId: string) {
+  // The sidebar menu cases (screens.wide.sidebar.*) are screens.wide.channel with a menu open.
+  const text = WIDE_SHELL_READY_TEXT[caseId.startsWith("screens.wide.sidebar.") ? "screens.wide.channel" : caseId];
+  if (text) await expect(page.getByText(text).first()).toBeVisible({ timeout: 15_000 });
+  if (caseId === "screens.wide.settings") await expect(page.getByPlaceholder("Search settings")).toBeVisible({ timeout: 15_000 });
+}
+
+/** The shell's loads on a wide case; undefined for a path the other stubs answer. */
+function wideShellResponse(pathname: string): unknown {
+  const home = fixtureData.homeChannelList;
+  const wide = fixtureData.wideShell;
+  const channels = wideShellChannels(home, wide, fxServer.id, fxTimes.entityCreatedAtIso);
+  if (pathname === "/api/channels") return channels;
+  if (pathname === "/api/channels/dm") return wideShellDirectMessages(home, fxServer.id, fxTimes.entityCreatedAtIso);
+  if (pathname === "/api/channels/unread") return wideShellUnread(home, wide);
+  if (pathname === `/api/channels/${wide.channelId}/threads/${wide.threadRootId}`) return wideShellThreadSummary(wide);
+  const messages = pathname.match(/^\/api\/messages\/channel\/([^/]+)$/);
+  if (messages) {
+    const rows = wideShellMessages(wide, messages[1]);
+    return { messages: rows ?? [], historyLimited: false, threadSummaries: {} };
+  }
+  const task = wideShellTask(wide, tasksFixture.tasks);
+  if (pathname === "/api/channels/threads/followers") return { threads: [] };
+  if (pathname === "/api/tasks/server/counts") return wideShellTaskCounts(tasksFixture.tasks, fxOwner.id);
+  if (task && pathname === `/api/tasks/channel/${task.channelId}/number/${wide.taskNumber}`) return { task };
+  if (/^\/api\/tasks\/channel\/[^/]+$/.test(pathname)) {
+    return { tasks: task && pathname.endsWith(`/${task.channelId}`) ? [task] : [] };
+  }
+  if (pathname.endsWith(`/servers/${fxServer.id}/machines`)) return []; // as primed: no computer's light on the rail or the Bell
+  const channel = pathname.match(/^\/api\/channels\/([^/]+)$/);
+  if (channel?.[1] === fxChannels.design.id) {
+    return { ...fxChannels.design, serverId: fxServer.id, createdAt: fxTimes.entityCreatedAtIso, joined: true };
+  }
+  return channel ? channels.find((item) => item.id === channel[1]) : undefined;
+}
 const requestedIds = (process.env.SLOCK_VISUAL_CASE_IDS || "")
   .split(",")
   .map((item) => item.trim())
@@ -289,6 +350,15 @@ async function quietApi(page: any, caseId: string): Promise<VisualFontRouteState
     // screens.members.agent-detail.profile.loading-state (task #535 batch 2):
     // the machines list must still be in flight so the Computer row's
     // "not loaded yet" frame is what gets captured.
+    if (isWideShellCase(caseId)) {
+      // The wide cases' conversations (fixtureData.json homeChannelList + wideShell): what the
+      // shell refetches after mount is what WideShellCases.tsx primed.
+      const body = wideShellResponse(pathname);
+      if (body !== undefined) {
+        route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+        return;
+      }
+    }
     if (caseId === "screens.members.agent-detail.profile.loading-state" && pathname.endsWith("/servers/visual-server/machines")) {
       setTimeout(() => { void route.fulfill({ status: 200, contentType: "application/json", body: "[]" }); }, 60_000);
       return;
@@ -310,35 +380,12 @@ async function quietApi(page: any, caseId: string): Promise<VisualFontRouteState
       }, 10_000);
       return;
     }
-    // components.members.create-agent.claude-custom-provider-dialog drives
-    // Provider -> Custom, but that field only exists once a runtime is selected
-    // AND its form has loaded. The runtime select is populated from
-    // `…/runtime-options`, not from the case fixture, and the runtime form is
-    // the protocol v2 one (task #8): the admission row must carry the
-    // `runtimeFormV2` marker, then the form and its option sources load from
-    // `…/runtime-forms/v2/claude[/option-sources/:id]`. Without them the dialog
-    // shows "Runtime configuration is unavailable" and the setup's first click
-    // times out. Served from the real Claude fixtures (runtimeFormV2Mock.ts).
-    //
-    // Scoped to this one case on purpose: serving a catalog to every case would
-    // auto-select a runtime everywhere and change unrelated visual baselines.
-    if (caseId === "components.members.create-agent.claude-custom-provider-dialog") {
-      const runtimeForm = runtimeFormV2Response(pathname, [CLAUDE_LIVE]);
-      if (runtimeForm) {
-        route.fulfill({
-          status: runtimeForm.status,
-          contentType: "application/json",
-          body: JSON.stringify(runtimeForm.body),
-        });
-        return;
-      }
-    }
     // components.channel.members.add-panel clicks the add-member entry, but that
     // entry is gated on `showAddEntry = !membersLoading && canAddChannelMembers`
     // and the roster comes from this endpoint (useChannelMembers -> api.get).
     // With no backend the request never settles, `membersLoading` stays true
     // forever, and NEITHER add-member button renders — so the case's second
-    // interaction times out. Same shape as the create-agent catalog above.
+    // interaction times out.
     //
     // The payload deliberately returns fewer members than the seeded server
     // roster: `hasAvailable` is what un-disables the button, and it is true only
@@ -378,6 +425,9 @@ async function quietApi(page: any, caseId: string): Promise<VisualFontRouteState
           identities: [
             { provider: "google", providerEmail: fxOwner.email },
           ],
+          // The fixture owner signs in with a password too (fixtureData `password`), as in the
+          // App's fixture: Account offers Change password, not Set a password.
+          passwordConfigured: true,
         }),
       });
       return;
@@ -603,7 +653,8 @@ async function quietApi(page: any, caseId: string): Promise<VisualFontRouteState
           pinnedOrder: ["agent-product-ux"],
           hiddenDmIds: [],
           channelPanelTabOrder: [],
-          agentPanelTabOrder: ["profile", "permissions", "dms", "reminders", "workspace", "integrations", "activity"],
+          // No saved order, as the primed stores have: one that lands after them moves the tabs mid-capture.
+          agentPanelTabOrder: [],
         }),
       });
       return;
@@ -879,6 +930,24 @@ async function quietApi(page: any, caseId: string): Promise<VisualFontRouteState
       });
       return;
     }
+    // The Activity tab opens on the Overview and reads its page before the raw log is picked;
+    // the catch-all below has no `summaries` array, and the tab crashed on it.
+    if (isAgentDetailSubRoute(pathname, "activity-summaries")) {
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ summaries: [] }),
+      });
+      return;
+    }
+    if (isAgentDetailSubRoute(pathname, "operator-events")) {
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ events: [] }),
+      });
+      return;
+    }
     if (isAgentDetailSubRoute(pathname, "activity-log")) {
       route.fulfill({
         status: 200,
@@ -889,7 +958,10 @@ async function quietApi(page: any, caseId: string): Promise<VisualFontRouteState
             entry: {
               kind: "status",
               activity: "working",
+              // Same fields as the primed entry, or the log lists both.
+              activityKind: "working",
               detail: "Capturing deterministic Activity tab state",
+              detailKind: "other",
             },
           },
           {
@@ -960,7 +1032,7 @@ async function quietApi(page: any, caseId: string): Promise<VisualFontRouteState
       // activityResultsFixture.json) so ThreadsInbox's mount-time loadInbox()
       // cannot swap in rows the Android fixture never shows. Scoped to the
       // activity case: other cases keep an empty inbox (task #351).
-      if (caseId === "components.home.activity.results" || caseId.startsWith("screens.wide.")) {
+      if (caseId.startsWith("components.home.activity.results") || isWideShellCase(caseId)) {
         route.fulfill({
           status: 200,
           contentType: "application/json",
@@ -975,7 +1047,7 @@ async function quietApi(page: any, caseId: string): Promise<VisualFontRouteState
       });
       return;
     }
-    if (pathname === "/api/servers/unread-summary" && HOME_CHANNEL_LIST_CASE_IDS.has(caseId)) {
+    if (pathname === "/api/servers/unread-summary" && showsHomeChannelList(caseId)) {
       // screens.home.channel-list: one server, nothing unread elsewhere, so
       // the workspace pill carries no other-server dot (the Android fixture
       // has a single server too).
@@ -1030,7 +1102,7 @@ async function quietApi(page: any, caseId: string): Promise<VisualFontRouteState
       });
       return;
     }
-    if (pathname === "/api/channels/threads/followed" && HOME_CHANNEL_LIST_CASE_IDS.has(caseId)) {
+    if (pathname === "/api/channels/threads/followed" && showsHomeChannelList(caseId)) {
       // Must mirror the render host's primed useThreadStore.followedThreads
       // (fixtureData.json homeChannelList): the Sidebar's mount-time
       // loadInbox() reloads followed threads, and an empty answer would drop
@@ -1356,6 +1428,36 @@ async function quietApi(page: any, caseId: string): Promise<VisualFontRouteState
       });
       return;
     }
+    if (pathname === "/api/search") {
+      // Global search (webSearchContract): no app answers here, core's channels group has the one
+      // channel the query names and its people group has no one. Unanswered, the page said it
+      // couldn't search all channels and people.
+      const params = new URL(route.request().url()).searchParams;
+      const asked = params.get("app") ?? params.get("include") ?? "";
+      const q = (params.get("q") ?? "").trim().toLowerCase();
+      const channel = fxChannels.androidArtifacts;
+      const groups = asked.split(",").flatMap((app) => {
+        if (app === "people") return [{ app, items: [], nextCursor: null, total: 0 }];
+        if (app !== "channels") return [];
+        const items = channel.name.includes(q)
+          ? [{
+              id: channel.id,
+              name: channel.name,
+              description: channel.description,
+              type: channel.type,
+              archived: false,
+              joined: true,
+              external: false,
+              guest: false,
+              canPost: true,
+              requiredAction: null,
+            }]
+          : [];
+        return [{ app, items, nextCursor: null, total: items.length }];
+      });
+      route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ groups }) });
+      return;
+    }
     if (pathname.endsWith("/messages/search")) {
       // Rows live in shared searchResultsFixture.json (fixtureData-derived
       // channel/sender/times) so the Android provider can render the same
@@ -1479,6 +1581,18 @@ async function quietApi(page: any, caseId: string): Promise<VisualFontRouteState
       });
       return;
     }
+    // Settings › Account shows Two-step verification from its status
+    // (packages/web/src/components/settings/secondFactorApi.ts SecondFactorStatus). The catch-all
+    // below has no `methods`, and the whole page crashed on `methods.backupCodesRemaining`, so
+    // the Account cases captured nothing. Off, as for a fresh account.
+    if (pathname === "/api/auth/second-factor/status") {
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ enabled: false, methods: { totp: false, passkeys: 0, backupCodesRemaining: 0 } }),
+      });
+      return;
+    }
     // Events are paginated; the integrations list below still returns an array.
     if (/^\/api\/integrations\/agents\/[^/]+\/events$/.test(pathname)) {
       route.fulfill({
@@ -1573,11 +1687,47 @@ async function applyInteractions(page: Page, visualCase: VisualCase) {
           clientY: position.clientY,
         }));
       }, { clientX, clientY });
-      await page.getByRole("menu", { name: "Message context menu" }).first().waitFor({ state: "visible" });
+      // `value`: the menu's accessible name (a rail place's menu is named for the place); a message's by default;
+      // `*` for a menu without a name (a sidebar row's).
+      const menu = interaction.value === "*"
+        ? page.getByRole("menu")
+        : page.getByRole("menu", { name: interaction.value || "Message context menu" });
+      await menu.first().waitFor({ state: "visible" });
     } else if (interaction.type === "fill" && interaction.target) {
       await page.locator(interaction.target).first().fill(interaction.value || "");
+    } else if (interaction.type === "press" && interaction.value) {
+      // A key, as a keyboard user presses it (so :focus-visible shows); `target`, if any, is focused first.
+      if (interaction.target) await page.locator(interaction.target).first().focus();
+      await page.keyboard.press(interaction.value);
     }
   }
+}
+
+// Runtime form cases that capture one choice field's list open: `picker` in
+// packages/runtime-form/fixtures/visual-cases.v3.json names the field (its key)
+// and an optional query. The field is opened as a person does (a click) and the
+// query typed into the list's search, which on web is the combobox's own input
+// (focused by the click). Mobile's capture reads the same entry.
+type RuntimeFormPicker = { field: string; query?: string };
+const RUNTIME_FORM_PICKERS = new Map(
+  (JSON.parse(readFileSync(resolve(packageRoot, "../runtime-form/fixtures/visual-cases.v3.json"), "utf8")) as {
+    cases: Array<{ caseId: string; picker?: RuntimeFormPicker }>;
+  }).cases.flatMap((entry) => (entry.picker ? [[entry.caseId, entry.picker] as const] : [])),
+);
+
+async function openRuntimeFormPicker(page: Page, visualCase: VisualCase) {
+  const picker = RUNTIME_FORM_PICKERS.get(visualCase.id);
+  if (!picker) return;
+  const control = page.locator(`[data-visual-case='${visualCase.id}'] [data-testid='runtime-form-v2-${picker.field}']`).first();
+  await control.click();
+  await page.getByRole("listbox").first().waitFor({ state: "visible" });
+  if (picker.query === undefined) return;
+  // Only a list with search takes a query (a plain select would read the keys as typeahead).
+  const searchable = await control.evaluate((element) => element instanceof HTMLInputElement && element === document.activeElement);
+  if (!searchable) throw new Error(`${visualCase.id}: runtime form field ${picker.field} has no search to type "${picker.query}" into`);
+  await page.keyboard.type(picker.query);
+  await expect(control).toHaveValue(picker.query);
+  await page.waitForTimeout(160);
 }
 
 async function applyCaseFixtureState(page: Page, visualCase: VisualCase) {
@@ -1604,20 +1754,6 @@ async function applyCaseFixtureState(page: Page, visualCase: VisualCase) {
     await submit.scrollIntoViewIfNeeded();
     return;
   }
-  if (visualCase.id !== "components.members.create-agent.claude-custom-provider-dialog") return;
-  // The v2 Claude form (packages/runtime-form/fixtures/claude.form.json):
-  // Provider is an option-source field, so a searchable combobox; Custom reveals
-  // API URL / Authentication / API Key; the Claude Command input sits behind the
-  // form's single "Advanced" disclosure. Placeholders are the form's own copy.
-  await page.getByTestId("runtime-form-v2-provider").click();
-  await page.getByRole("option", { name: "Custom", exact: true }).click();
-  await page.getByPlaceholder("https://gateway.example.com").fill("https://gateway.example.com");
-  await page.getByPlaceholder("sk-ant-...").fill("visual-test-key");
-  await page.getByRole("button", { name: "Advanced", exact: true }).click();
-  await page.getByPlaceholder("claude").fill("claude");
-  await page.locator(".fixed.inset-0").evaluate((element) => {
-    element.scrollTop = 0;
-  });
 }
 
 // Full-length capture (opt-in via sharedCases.json `capture.fullLength`).
@@ -1952,7 +2088,9 @@ for (const visualCase of cases) {
       const pointerMedia = await pointerMediaFor(page, visualCase);
       await seedVisualCase(page, visualCase);
       await applyInteractions(page, visualCase);
+      await openRuntimeFormPicker(page, visualCase);
       await applyCaseFixtureState(page, visualCase);
+      await waitForWideShell(page, visualCase.id);
       await page.waitForTimeout(120);
       await settleFiniteAnimations(page);
 
@@ -2039,6 +2177,47 @@ for (const visualCase of cases) {
             height: Math.round(rect.height),
           }
         : null;
+      // Component boxes for the component-level comparison: every element with a
+      // data-testid or a raft-ui data-slot inside the capture, in CSS px (= dp)
+      // relative to the captured image's top-left corner.
+      if (roundedRect) {
+        const components = await page.evaluate(
+          ({ origin, scopeSelector, wholePage }) => {
+            const scope = wholePage ? document.body : document.querySelector(scopeSelector);
+            if (!scope) return [];
+            const px = (value: string) => Math.round(parseFloat(value) * 100) / 100 || 0;
+            const round = (value: number) => Math.round(value * 100) / 100;
+            const nodes = [scope, ...Array.from(scope.querySelectorAll("[data-testid],[data-slot]"))].filter(
+              (node) => node.hasAttribute("data-testid") || node.hasAttribute("data-slot"),
+            );
+            return nodes.flatMap((node) => {
+              const box = node.getBoundingClientRect();
+              if (box.width <= 0 || box.height <= 0) return [];
+              const style = getComputedStyle(node);
+              if (style.visibility === "hidden" || style.display === "none") return [];
+              return [
+                {
+                  name: node.getAttribute("data-testid") || node.getAttribute("data-slot"),
+                  slot: node.getAttribute("data-slot"),
+                  x: round(box.x + (wholePage ? window.scrollX : 0) - origin.x),
+                  y: round(box.y + (wholePage ? window.scrollY : 0) - origin.y),
+                  width: round(box.width),
+                  height: round(box.height),
+                  fontSize: px(style.fontSize),
+                  lineHeight: px(style.lineHeight),
+                  padding: [px(style.paddingTop), px(style.paddingRight), px(style.paddingBottom), px(style.paddingLeft)],
+                  text: (node.textContent || "").replace(/\s+/g, " ").trim().slice(0, 40),
+                },
+              ];
+            });
+          },
+          { origin: roundedRect, scopeSelector: selector, wholePage: isFullHeightCapture || isViewportPortalCapture },
+        );
+        writeFileSync(
+          resolve(outputDir, `${visualCase.id}.components.json`),
+          JSON.stringify({ provider: "react", caseId: visualCase.id, unit: "dp", components }, null, 2),
+        );
+      }
       writeFileSync(
         resolve(outputDir, `${visualCase.id}.metadata.json`),
         JSON.stringify(

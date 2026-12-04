@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { agentMigrationSourceBuildProgressReportSchema } from "./agentMigration";
 import {
+  agentMigrationLeaveOutProblem,
   agentMigrationUserIgnoreAdditionsReceiptSchema,
+  readAgentMigrationLeaveOut,
   readAgentMigrationUserIgnoreAdditions,
 } from "./agentMigrationUserIgnore";
 
@@ -72,4 +74,29 @@ test("a source-progress report takes the receipt as an optional, strict field", 
     ...receipt,
     rejected: Array.from({ length: 21 }, () => ({ path: "x", reason: "invalid_line" })),
   }).success, false);
+});
+
+test("a path to leave out is a plain workspace path or a **/<name> line", () => {
+  for (const path of ["work", "work/", "wt-appshell/", "./work/build", "work//cache", "**/node_modules", "**/drizzle/", "notes.txt", "my notes/", "MEMORY.md.bak"]) {
+    assert.equal(agentMigrationLeaveOutProblem(path), null, path);
+  }
+  for (const path of ["", "  ", "/abs", "C:/x", "../up", "work/../x", "work/*", "wt-*/", "**/a/b", "**/", "#comment", "!negated", "a\nb", "a\\b", "x".repeat(1025)]) {
+    assert.equal(agentMigrationLeaveOutProblem(path), "invalid", JSON.stringify(path));
+  }
+});
+
+test("MEMORY.md, notes/ and what always moves can never be left out", () => {
+  for (const path of ["MEMORY.md", "memory.md", "./MEMORY.md", "notes", "notes/", "Notes/", "notes/old", "**/notes", "**/MEMORY.md", ".raft", ".raft/activity", ".raftbackupignore", ".raftbackupignore.user", ".raftmigrateignore"]) {
+    assert.equal(agentMigrationLeaveOutProblem(path), "always_moved", path);
+  }
+});
+
+test("a start's leaveOut is read, normalized and deduplicated, or refused at the first bad path", () => {
+  assert.deepEqual(readAgentMigrationLeaveOut(undefined), { kind: "absent" });
+  assert.deepEqual(readAgentMigrationLeaveOut([]), { kind: "absent" });
+  assert.deepEqual(readAgentMigrationLeaveOut([" ./work/ ", "work/", "**/drizzle"]), { kind: "present", paths: ["work/", "**/drizzle"] });
+  assert.deepEqual(readAgentMigrationLeaveOut(["work", "notes/"]), { kind: "invalid", path: "notes/", problem: "always_moved" });
+  assert.deepEqual(readAgentMigrationLeaveOut("work"), { kind: "invalid", path: null, problem: "invalid" });
+  assert.deepEqual(readAgentMigrationLeaveOut([1]), { kind: "invalid", path: null, problem: "invalid" });
+  assert.equal(readAgentMigrationLeaveOut(Array.from({ length: 201 }, (_, i) => `p${i}`)).kind, "invalid");
 });

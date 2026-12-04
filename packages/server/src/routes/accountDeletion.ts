@@ -89,7 +89,7 @@ import {
 } from "../services/accountDeletion/requests";
 import { notifyAgentOwners, parseAgentIdList, parseNotifyAgentOwnersBody } from "../services/accountDeletion/ownerNotices";
 import { postAgentActionRequiredNotice } from "../services/agentActionRequiredNoticeService";
-import { announceComputersRevokedWithMembership } from "../services/computerDetachedNotices";
+import { announceComputersRevokedWithMembershipAfterResponse } from "../services/computerDetachedNotices";
 import { SecondFactorError, parseStepUpAnswer, reauthenticateWithPassword, withSecondFactorAnswer } from "../services/secondFactor/management";
 import { isRecentlyReauthenticated } from "../services/secondFactor/reauthentication";
 import { webSessionFamilyOf } from "../services/sessionService";
@@ -97,9 +97,19 @@ import { sendJsonServerError } from "./errorResponse";
 
 export const accountDeletionRouter: RouterType = Router();
 
+/** 403 for a request without a full web session family (a scoped token, an API key). */
+const SESSION_FAMILY_REQUIRED_REFUSAL = { code: "session_family_required", error: "Sign in again to delete your account." } as const;
+/** 401 when the account is no longer active; the auth middleware's own sentence. */
+const AUTH_REQUIRED_REFUSAL = { code: "auth_required", error: "Invalid or expired token" } as const;
+/** 400 for an emailed cancel link that is unknown, used or expired. */
+const DELETION_TOKEN_INVALID_REFUSAL = {
+  code: "account_deletion_token_invalid",
+  error: "This link can't be used. Sign in to see or cancel the deletion.",
+} as const;
+
 function requireWebSessionFamily(req: Request, res: Response, next: NextFunction): void {
   if (!webSessionFamilyOf(req)) {
-    res.status(403).json({ error: "Sign in again to delete your account.", code: "session_family_required" });
+    refuse(res, 403, SESSION_FAMILY_REQUIRED_REFUSAL);
     return;
   }
   next();
@@ -123,16 +133,19 @@ function effectDeps(req: Request): AccountDeletionEffectDeps {
         agentId, ownerUserId, notice: { kind: "computer_detached", computerName },
       }),
       // As when leaving a server revokes the Computers the person attached there.
-      noticeDetachedComputers: (computers, departedUserId) => announceComputersRevokedWithMembership(io, orchestrator, computers, departedUserId, "account_deleted"),
+      // Not awaited: one notice and one email per Computer and per owner or admin, after the response.
+      noticeDetachedComputers: async (computers, departedUserId, departedName) => announceComputersRevokedWithMembershipAfterResponse(io, orchestrator, computers, departedUserId, "account_deleted", { departedName }),
     } : {}),
   };
 }
 
 function sendReauthRequired(res: Response, methods: SensitiveReauthMethod[]): void {
+  // refusal-ok: top-level `methods` (the web's second-step choice, accountDeletionApi.ts); refuse() writes no top-level fields
   res.status(403).json({ error: "Confirm it's you before deleting your account.", code: "reauth_required", methods });
 }
 
 function sendSoleOwner(res: Response, servers: SoleOwnerServer[]): void {
+  // refusal-ok: top-level `servers` (the web lists them, accountDeletionApi.ts); refuse() writes no top-level fields
   res.status(409).json({
     error: "Make someone else an owner of these servers, or delete them, before deleting your account.",
     code: "sole_owner_servers",
@@ -142,6 +155,7 @@ function sendSoleOwner(res: Response, servers: SoleOwnerServer[]): void {
 
 /** `ownerNotifiedAt` is read here, after the request's transaction (it is kept in Redis). */
 async function sendOthersAgents(res: Response, userId: string, agents: OthersAgentOnComputer[]): Promise<void> {
+  // refusal-ok: top-level `agents` (the web lists them, accountDeletionApi.ts); refuse() writes no top-level fields
   res.status(409).json({
     error: "Other people's agents run on your computers. Ask their owners to move them before deleting your account.",
     code: "others_agents_on_computers",
@@ -181,7 +195,7 @@ function sendError(req: Request, res: Response, err: unknown, failure: string): 
     return;
   }
   if (err instanceof AccountDeletionUnavailableError) {
-    res.status(401).json({ error: "Invalid or expired token", code: "auth_required" });
+    refuse(res, 401, AUTH_REQUIRED_REFUSAL);
     return;
   }
   sendJsonServerError(req, res, { error: failure, logPrefix: `[account-deletion] ${failure}:`, err });
@@ -241,13 +255,13 @@ accountDeletionRouter.post("/email-code", async (req, res) => {
     const userId = req.userId!;
     const reauth = await sensitiveReauthFor(userId);
     if (reauth.kind !== "email_code") {
+      // refusal-ok: top-level `methods` to confirm with instead (accountDeletionApi.ts); refuse() writes no top-level fields
       res.status(409).json({ error: "Confirm it's you another way.", code: "email_code_not_available", methods: reauth.methods });
       return;
     }
     const sent = await sendEmailCode(ACCOUNT_DELETION_EMAIL_CODE_FLOW, { userId, familyId: webSessionFamilyOf(req)!, now: currentDate() });
     if (!sent.ok) {
-      res.setHeader("Retry-After", String(sent.retryAfterSeconds));
-      res.status(429).json({ error: "A code was just sent. Wait a minute before asking for another.", code: "email_code_recently_sent", retryAfterSeconds: sent.retryAfterSeconds });
+      refuse(res, 429, { code: "email_code_recently_sent", error: "A code was just sent. Wait a minute before asking for another.", retryAfterSeconds: sent.retryAfterSeconds });
       return;
     }
     res.json({ sent: true, expiresAt: sent.expiresAt.toISOString() });
@@ -261,7 +275,7 @@ accountDeletionRouter.post("/notify-agent-owners", async (req, res) => {
     const userId = req.userId!;
     const agentIds = parseNotifyAgentOwnersBody(req.body);
     if (!agentIds) {
-      res.status(400).json({ error: "agentIds must be a list of 1 to 200 agent ids.", code: "invalid_agent_ids" });
+      refuse(res, 400, { code: "invalid_agent_ids", error: "Raft couldn't read the list of agents (1 to 200). Reload the page and try again." });
       return;
     }
     const io = req.app.get("io") as SocketServer | undefined;
@@ -288,7 +302,7 @@ accountDeletionRouter.post("/", async (req, res) => {
     const body = (req.body && typeof req.body === "object" ? req.body : {}) as { secondFactor?: unknown; emailCode?: unknown; password?: unknown; forceAgentIds?: unknown };
     const forceAgentIds = body.forceAgentIds === undefined ? [] : parseAgentIdList(body.forceAgentIds);
     if (!forceAgentIds) {
-      res.status(400).json({ error: "forceAgentIds must be a list of at most 200 agent ids.", code: "invalid_force_agent_ids" });
+      refuse(res, 400, { code: "invalid_force_agent_ids", error: "Raft couldn't read which agents to remove from your Computers (at most 200). Reload the page and try again." });
       return;
     }
     const input = { userId, source: "self" as const, actorUserId: userId, now, forceAgentIds };
@@ -319,7 +333,7 @@ accountDeletionRouter.post("/", async (req, res) => {
     const emailCode = reauth.kind === "email_code" && !recent ? parseEmailCode(body.emailCode) : null;
     if (!recent && !emailCode) {
       if (reauth.kind === "email_code" && body.emailCode !== undefined) {
-        res.status(400).json({ error: "Enter the 6-digit code from the email.", code: "email_code_invalid" });
+        refuse(res, 400, { code: "email_code_invalid", error: "Enter the 6-digit code from the email." });
         return;
       }
       sendReauthRequired(res, reauth.methods);
@@ -335,10 +349,11 @@ accountDeletionRouter.post("/", async (req, res) => {
     const claimed = await claimEmailCode(ACCOUNT_DELETION_EMAIL_CODE_FLOW, { userId, familyId, code: emailCode!, now });
     if (!claimed.ok) {
       if (claimed.reason === "locked") {
+        // refusal-ok: top-level `lockedUntil` (the web shows the time, secondFactorApi.ts); refuse() writes no top-level fields
         res.status(429).json({ error: "Too many wrong codes. Try again later.", code: "second_factor_locked", lockedUntil: claimed.lockedUntil.toISOString() });
         return;
       }
-      res.status(400).json({ error: "That code didn't work. Check the email or ask for a new code.", code: "email_code_invalid" });
+      refuse(res, 400, { code: "email_code_invalid", error: "That code didn't work. Check the email or ask for a new code." });
       return;
     }
     try {
@@ -350,7 +365,7 @@ accountDeletionRouter.post("/", async (req, res) => {
       }));
     } catch (err) {
       if (!(err instanceof EmailCodeGone)) throw err;
-      res.status(400).json({ error: "That code didn't work. Check the email or ask for a new code.", code: "email_code_invalid" });
+      refuse(res, 400, { code: "email_code_invalid", error: "That code didn't work. Check the email or ask for a new code." });
     }
   } catch (err) {
     sendError(req, res, err, "Failed to request the account deletion");
@@ -364,7 +379,7 @@ export async function accountDeletionCancelLinkHandler(req: Request, res: Respon
     const body = (req.body && typeof req.body === "object" ? req.body : {}) as { token?: unknown };
     const result = await cancelAccountDeletionByLink(body.token, {});
     if (!result.ok) {
-      res.status(400).json({ error: "This link can't be used. Sign in to see or cancel the deletion.", code: "account_deletion_token_invalid" });
+      refuse(res, 400, DELETION_TOKEN_INVALID_REFUSAL);
       return;
     }
     res.json({ status: "none", ...(result.subscriptionNotResumed ? { subscriptionNotResumed: true } : {}), ...(result.subscriptionRestoration ? { subscriptionRestoration: result.subscriptionRestoration } : {}), ...('requestId' in result && result.requestId ? { requestId: result.requestId } : {}) });

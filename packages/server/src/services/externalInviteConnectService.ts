@@ -14,11 +14,16 @@
  * A channel already joint is connected in one transaction that also marks the
  * invite accepted. A private channel first becomes joint through the existing
  * conversion job: connecting reserves the invite (status connecting, phase
- * conversion) in the transaction that starts the job; the job's finalize
- * moves it to phase connection in its own commit; the worker then connects the
- * Server and accepts the invite in one transaction, retrying until it does or
- * the invite ends (revoked, expired). A conversion rolled back returns the
- * invite to pending.
+ * conversion) in the transaction that starts the job; the job's last commit
+ * (a fenced conversion's finalize, an online move's switch) moves it to phase
+ * connection; the worker then connects the Server and accepts the invite in
+ * one transaction, retrying until it does or the invite ends (revoked,
+ * expired). A conversion rolled back (cancelled, or failed and restored)
+ * returns the invite to pending. The conversion is fenced unless both
+ * channel_conversion_online_move_v1 and external_connect_online_move_v1 are
+ * on for the host (read before the reservation's transaction): then it is
+ * the online move, the channel keeps taking writes until the switch, and the
+ * reservation's whole transaction runs under the online start's budget.
  *
  * Statuses: pending -> awaiting_approval (request) -> pending (rejected,
  * cancelled) | connecting / accepted (approved); pending -> connecting /
@@ -64,7 +69,7 @@
  */
 import { and, asc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
-import { EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, MAX_JOINT_CHANNEL_SERVERS, type ServerRole } from "@botiverse/raft-shared";
+import { MAX_JOINT_CHANNEL_SERVERS, type ServerRole } from "@botiverse/raft-shared";
 import type { Server as SocketServer } from "socket.io";
 import { getDb, type DatabaseExecutor, type DatabaseTransaction } from "../db/index";
 import {
@@ -86,9 +91,13 @@ import {
   getChannel,
   JointChannelArchivedError,
   JointInviteAccepterError,
+  revokeChannelAccessAfterUpdate,
 } from "./channelService";
 import {
+  beginCallerOnlineMoveBudget,
   getChannelConversionJob,
+  isExternalConnectOnlineMoveEnabled,
+  onlineMoveStartBusyError,
   retryChannelConversionJob,
   revalidateExternalPrivacyBeforeConversion,
   startChannelToJointConversion,
@@ -96,6 +105,7 @@ import {
   ChannelConversionError,
   type ChannelConversionPrivacyRevalidator,
 } from "./channelConversionService";
+import { ensureChannelConversionTask, wakeChannelConversionTasks } from "./channelConversionTasks";
 import { lockChannelConversionResourceBoundedInTransaction } from "./channelConversionFenceService";
 import { emitJointProjectionUpdates } from "./channelRealtimeEvents";
 import type { AgentOrchestrator } from "./agentOrchestrator";
@@ -107,30 +117,30 @@ import {
   CLEARED_CONNECT_STATE,
   createDirectConnectInvite,
   createSelfConnectInvite,
+  makeChannelPrivateForConnect,
   lapsedInviteState,
   billingOwnersOf,
   listConnectableServers,
   restingInviteState,
   serversAtExternalLimit,
   type ServerBillingOwner,
-  externalChannelsEnabled,
-  boundGuestsBlockJoint,
   hashToken,
   invalidInvite,
   inviteFlow,
   isInvitableChannelOf,
+  isUsableInviteChannel,
+  publicChannelConnectRule,
   isTokenUsable,
   knownInviteOriginSql,
   type InviteFlow,
 } from "./externalInviteService";
 import { isCommunityServerSlug } from "./inviteService";
 import { actorRoleHasServerCapability } from "../lib/actorPermissions";
-import { acquireFeatureFlagReadLock, evaluateFeatureFlag } from "./featureFlagService";
 import {
-  checkFreeHostCanConnectFirstServer,
+  checkHostCanConnectFirstServer,
   checkJointAdmission,
   JointChannelLimitError,
-  preflightFreeHostJointCapacity,
+  preflightHostJointCapacity,
   refreshJointEntitlementsBeforeAdmission,
 } from "./jointChannelLimitService";
 import { resolveParentJointId } from "./jointChannelLimitState";
@@ -167,7 +177,6 @@ export type ExternalConnectErrorCode =
   | "server_membership_required"
   | "approver_lost_role"
   | "request_not_found"
-  | "guests_present"
   | "connect_in_progress"
   | "approval_in_progress"
   | "already_connected"
@@ -178,7 +187,10 @@ export type ExternalConnectErrorCode =
   | "membership_changed"
   | "guest_has_computer"
   | "connect_unavailable"
-  | "channel_name_taken";
+  | "channel_name_taken"
+  // A member's invite on a public channel (isUsableInviteChannel): connecting makes it private.
+  | "channel_public_confirm_required"
+  | "channel_public_admin_required";
 
 export class ExternalConnectError extends Error {
   constructor(readonly code: ExternalConnectErrorCode, message: string) {
@@ -226,8 +238,7 @@ class UnknownInviteOriginError extends StaleInviteError {
 /**
  * A self_connect connection found its own precondition gone under the locks
  * (the channel no longer a projection of the joint): nothing written, refused
- * (connect_unavailable). external_channels_v1 off for the host is
- * ExternalChannelsOffError, answered the same way (selfConnectRefusal).
+ * (connect_unavailable, selfConnectRefusal).
  */
 class SelfConnectUnavailableError extends Error {
   constructor() {
@@ -249,14 +260,6 @@ class InviteLapsedError extends Error {
   constructor() {
     super("The external invite expired while connecting");
     this.name = "InviteLapsedError";
-  }
-}
-
-/** external_channels_v1 is off for the host (kill switch or rule), read under its flag lock. */
-class ExternalChannelsOffError extends Error {
-  constructor() {
-    super("External channels are off for the host server");
-    this.name = "ExternalChannelsOffError";
   }
 }
 
@@ -304,6 +307,8 @@ export interface ExternalConnection {
 
 export interface ExternalConnectDeps {
   revalidateExternalPrivacy?: ChannelConversionPrivacyRevalidator;
+  /** Post-commit, once a reservation made a public channel private (a member's invite, confirmed): for the caller to publish the channel's update. */
+  onMadePrivate?: (channel: Channel) => Promise<void>;
 }
 
 const CONVERSION_POLL_MS = 2_000;
@@ -313,8 +318,10 @@ const MAX_RETRY_DELAY_MS = 10 * 60 * 1000;
 
 /**
  * The invite behind this token as its invitee may use it: open, unexpired,
- * its channel live (private or joint) in a live host with the flag on, and
- * sent to the caller's verified address. Anything else is the neutral 404.
+ * its channel live (private or joint; public for a member's invite:
+ * isUsableInviteChannel, publicChannelPrivacy) in a live host with the flag
+ * on, and sent to the caller's verified address. Anything else is the
+ * neutral 404.
  */
 async function resolveInviteForInvitee(token: string, userId: string): Promise<{ invite: Invite; channel: Channel }> {
   const tokenHash = hashToken(token);
@@ -326,12 +333,53 @@ async function resolveInviteForInvitee(token: string, userId: string): Promise<{
   // A self_connect operation has no link and no invitee; another release's invite is not used here.
   if (!isTokenUsable(invite.origin)) throw invalidInvite();
   const channel = await getChannel(invite.channelId, { executor: db });
-  if (!isInvitableChannelOf(channel, invite.hostServerId)) throw invalidInvite();
+  if (!isUsableInviteChannel(channel, invite)) throw invalidInvite();
   const [host] = await db.select({ deletedAt: servers.deletedAt }).from(servers).where(eq(servers.id, invite.hostServerId));
   if (!host || host.deletedAt) throw invalidInvite();
-  if (!await externalChannelsEnabled(invite.hostServerId, userId)) throw invalidInvite();
   await assertInviteAddressedTo(tokenHash, userId, db);
   return { invite, channel };
+}
+
+const publicAdminRequired = (channel: Channel) =>
+  new ExternalConnectError("channel_public_admin_required", `#${channel.name} is public: ask an admin to make it private first.`);
+
+/**
+ * A member's invite on a public channel (only those reach here:
+ * isUsableInviteChannel): connecting a server makes the channel private,
+ * which only an owner or admin of the host who is in the channel may do
+ * (publicChannelConnectRule), and only when the request says so
+ * (`makePrivate: true`). The reservation makes it private in its own
+ * transaction (makeChannelPrivateForConnect, as a host's direct connect
+ * does), so a refused connect leaves it public. Undefined for a channel that
+ * is not public. Refused before anything is written.
+ */
+async function publicChannelPrivacy(channel: Channel, userId: string, makePrivate: unknown, executor: DatabaseExecutor = getDb()): Promise<MakePrivateOnReservation | undefined> {
+  const rule = await publicChannelConnectRule(executor, channel, userId);
+  if (!rule) return undefined;
+  if (!rule.canMakePrivate) throw publicAdminRequired(channel);
+  if (makePrivate !== true) {
+    throw new ExternalConnectError("channel_public_confirm_required", `#${channel.name} is public: connecting a server makes it private. Confirm to make it private and connect.`);
+  }
+  return { actorUserId: userId, madePrivate: null };
+}
+
+/**
+ * reserveInTransaction without makePrivate: the channel row (FOR UPDATE, where
+ * makeChannelPrivateForConnect would take it) is not public. A public one is
+ * refused as publicChannelPrivacy refuses it, decided under the lock; an
+ * approval never makes a channel private (publicAdminRequired, as
+ * approveAsAvailableApprover answers it before the lock).
+ */
+async function assertStillNotPublic(tx: DatabaseExecutor, channel: Channel, input: ConnectInput): Promise<void> {
+  const [locked] = await tx.select().from(channels).where(eq(channels.id, channel.id)).for("update");
+  if (locked?.type !== "channel") return;
+  if (input.refuseUnavailableAuthorizer) throw publicAdminRequired(locked);
+  await publicChannelPrivacy(locked, input.parties.joinerUserId, undefined, tx);
+}
+
+/** A live public channel of the host other than its all-members one: invitable once private again. */
+function isPublicChannelOf(channel: Channel | null | undefined, hostServerId: string): boolean {
+  return channel?.type === "channel" && isInvitableChannelOf({ ...channel, type: "private" }, hostServerId);
 }
 
 async function rolesOn(executor: DatabaseExecutor, serverId: string, userIds: readonly string[]): Promise<Map<string, ServerRole>> {
@@ -378,7 +426,6 @@ async function isConnectedTo(executor: DatabaseExecutor, jointChannelId: string,
   return !!row;
 }
 
-const guestsPresent = () => new ExternalConnectError("guests_present", "This channel has guests, so a server can't be connected to it yet.");
 const connectInProgress = () => new ExternalConnectError("connect_in_progress", "A server is already being connected to this channel. Try again once it's done.");
 
 /**
@@ -417,24 +464,18 @@ async function lockInviteFrom(tx: DatabaseTransaction, inviteId: string, from: I
  * The final protected boundary of every write this module makes on an invite:
  * called after all locks, the invite row included. A transaction may have
  * queued on any of them for a long time, so nothing read before counts here
- * (Cody): it pins external_channels_v1 with its shared flag lock, so a kill
- * switch or rule write serializes with it, then reads the host channel and
- * server and takes the time. Returns that time for the writes that follow.
- * external_channels_v1 is also what lets a write convert a private channel
- * (#wg-rbac:#50): there is no separate conversion flag.
+ * (Cody): it reads the host channel and server and takes the time. Returns
+ * that time for the writes that follow.
  */
 async function revalidateUnderLocks(tx: DatabaseTransaction, input: {
   invite: Invite;
   joinerUserId: string;
 }): Promise<Date> {
-  await acquireFeatureFlagReadLock(tx, EXTERNAL_CHANNELS_FEATURE_FLAG_KEY);
   const [channel] = await tx.select().from(channels).where(eq(channels.id, input.invite.channelId));
   if (!isInvitableChannelOf(channel, input.invite.hostServerId)) throw new StaleInviteError();
   const [host] = await tx.select({ deletedAt: servers.deletedAt }).from(servers).where(eq(servers.id, input.invite.hostServerId));
   if (!host || host.deletedAt) throw new StaleInviteError();
   if (channel.archivedAt) throw new ExternalConnectError("channel_archived", "This channel is archived.");
-  const flag = { serverId: input.invite.hostServerId, userId: input.joinerUserId };
-  if (!(await evaluateFeatureFlag({ key: EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, ...flag }, tx)).enabled) throw new ExternalChannelsOffError();
   // Time last: after every lock and read above.
   const now = new Date();
   const [current] = await tx.select({ expiresAt: channelExternalInvites.expiresAt }).from(channelExternalInvites)
@@ -599,7 +640,18 @@ interface ConnectInput {
    * host_direct invite's link is usable like any other.
    */
   actingAsHostAdmin?: boolean;
+  /**
+   * A host owner or admin's direct connect of a public channel
+   * (connectOwnServersToChannel with makePrivate): the reservation makes the
+   * channel private in its own transaction (makeChannelPrivateForConnect), so
+   * a refused start leaves the channel as it was. `madePrivate` is set once a
+   * reservation that made it private committed.
+   */
+  makePrivate?: MakePrivateOnReservation;
 }
+
+/** ConnectInput.makePrivate: who makes the channel private, and the row once a reservation did. */
+type MakePrivateOnReservation = { actorUserId: string; madePrivate: Channel | null };
 
 /**
  * The approver of a connect request has an account retired or being deleted
@@ -620,7 +672,7 @@ async function assertAuthorizerAvailable(tx: DatabaseTransaction, input: { parti
 }
 
 async function connectOrReserve(input: ConnectInput): Promise<ExternalConnectResult> {
-  if (input.channel.type === "private") {
+  if (input.channel.type === "private" || (input.channel.type === "channel" && input.makePrivate)) {
     const reserved = await reserveConnection(input);
     if (reserved) return reserved;
   }
@@ -643,88 +695,170 @@ async function reserveConnection(input: ConnectInput): Promise<ExternalConnectRe
   assertConnectableOrigin(invite);
   const flow = inviteFlow(invite.origin)!;
   // Lock-free early answers; the accept that connects is the authoritative
-  // limit check. external_channels_v1, which alone allows the conversion, is
-  // revalidateUnderLocks' in the reservation below.
-  await preflightFreeHostJointCapacity(channel.serverId, new Date(), {
+  // limit check. The external channel rule first (Tenny), then the host's
+  // hosting limit.
+  const early = new Date();
+  await refreshJointEntitlementsBeforeAdmission(null, [channel.serverId, parties.targetServerId], early);
+  await assertCanConnectExternalServer(getDb(), { hostServerId: channel.serverId, hostChannelId: channel.id, targetServerId: parties.targetServerId, now: early });
+  await preflightHostJointCapacity(channel.serverId, early, {
     audience: input.actingAsHostAdmin ? "host" : "outsider",
     resumingConversionOfChannelId: channel.id,
   });
-  await refreshSubscriptionForServerIfStale(parties.targetServerId);
   await revalidateExternalPrivacyBeforeConversion(input.deps.revalidateExternalPrivacy, channel.serverId, channel.id);
   const createdByUserId = await conversionAttributionUserId(invite);
   if (flow === "self_connect") await selfConnectHookForTests?.("before_reservation", { inviteId: invite.id, targetServerId: parties.targetServerId });
   try {
-    const conversionJobId = await getDb().transaction(async (tx) => {
-      // Every users row this reservation names, first (lockJointUsersFirst):
-      // the joiner (the actor, refused when retired or being deleted), the
-      // authorizer, and the conversion job's creator.
-      await lockJointUsersFirst(tx, { actorUserId: parties.joinerUserId, userIds: [parties.authorizerUserId, createdByUserId] });
-      await assertAuthorizerAvailable(tx, input);
-      // ADMISSION_LOCK_ORDER: the conversion lock, then both admission locks, then everything else.
-      // Bounded: a phase of a conversion under way holds it for its whole
-      // transaction; past the wait this is the 409 "in progress" (nothing reserved).
-      await lockChannelConversionResourceBoundedInTransaction(tx, channel.serverId, channel.id, (cause) => new ChannelConversionBusyError({ cause }));
-      await lockConnectionAdmissions(tx, { hostServerId: channel.serverId, targetServerId: parties.targetServerId });
-      // Under the conversion lock: a conversion already under way (another
-      // invite's, or an admin's) is not this connection's to ride on. A
-      // rolled-back one is restarted below, as a new start would.
-      const active = await tx.select({ status: channelConversionJobs.status, progress: channelConversionJobs.progress }).from(channelConversionJobs)
-        .where(and(eq(channelConversionJobs.sourceChannelId, channel.id), inArray(channelConversionJobs.status, ["pending", "running", "failed"])));
-      if (active.some((job) => !(job.status === "failed" && (job.progress as { rollbackState?: unknown }).rollbackState === "restored"))) {
-        throw connectInProgress();
-      }
-      // Fenced: the connection rides the conversion to its end (the worker's
-      // phases), which an online move (channel_conversion_online_move_v1) does not have yet.
-      let job = await startChannelToJointConversion({ serverId: channel.serverId, sourceChannelId: channel.id, createdByUserId, transaction: tx, fencedOnly: true });
-      if (job.status === "failed") job = await retryChannelConversionJob(job.id, tx);
-      const generation = randomUUID();
-      await tx.update(channelConversionJobs).set({ externalConnectGeneration: generation }).where(eq(channelConversionJobs.id, job.id));
-      // The channel row is locked (FOR UPDATE, by the start, which also refused bound Guests) and fenced now.
-      if (await channelHasConnectingInvite(tx, channel.id, invite.id)) throw connectInProgress();
-      // Under the admission locks taken above.
-      await assertCanConnectExternalServer(tx, { hostServerId: channel.serverId, hostChannelId: channel.id, targetServerId: parties.targetServerId, now: new Date() });
-      await lockAndCheckParties(tx, parties);
-      // A self_connect operation binds the actor's membership of the channel
-      // now (design v3 §4): their channel_humans row, under the channel row
-      // (FOR UPDATE, by the start) and the conversion fence the start just
-      // published, which keeps anybody from being added to the channel until
-      // the finalize makes the membership a joint one. Gone already: refused.
-      const self = flow === "self_connect" ? await selfMembershipAtReservation(tx, channel, parties.joinerUserId) : null;
-      // A reservation only starts on an invite nothing is being connected with.
-      const locked = await lockInviteFrom(tx, invite.id, { open: input.from.open.filter((status) => !isReservationStatus(status)) }, parties);
-      if (inviteFlow(locked.origin) !== flow) throw new StaleInviteError();
-      const emailedMember = flow === "external_invite" ? await emailedMemberAtReservation(tx, channel.id, locked, parties.joinerUserId) : null;
-      await lockPendingRequestRow(tx, input.requestId);
-      await lockReferencedRows(tx, { userIds: [parties.joinerUserId, parties.authorizerUserId] });
-      const now = await revalidateUnderLocks(tx, { invite, joinerUserId: parties.joinerUserId });
-      await approveRequestRow(tx, input.requestId, now);
-      await tx.update(channelExternalInvites).set({
-        ...CLEARED_CONNECT_STATE,
-        status: reservationStatusOf(flow),
-        ...(self ? self : {}),
-        ...(emailedMember ? emailedMember : {}),
-        connectPhase: "conversion",
-        connectServerId: parties.targetServerId,
-        connectJoinerUserId: parties.joinerUserId,
-        connectAuthorizerUserId: parties.authorizerUserId,
-        connectConversionJobId: job.id,
-        connectGeneration: generation,
-        // How the invite ends when the worker connects it (completeConnection).
-        connectOutcome: input.outcome,
-        // The rest of the joiner's servers, each in turn once this one is connected.
-        connectQueuedServerIds: [...(input.queue ?? [])],
-      }).where(eq(channelExternalInvites.id, invite.id));
-      return job.id;
-    });
+    const conversionJobId = await reserveInTransaction(input, flow, createdByUserId);
     return { state: "connecting", conversionJobId };
   } catch (err) {
-    if (err instanceof ChannelConversionError && err.code === "guests_present") throw guestsPresent();
     if (err instanceof ChannelConversionError && (err.code === "unsupported_channel_type" || err.code === "channel_conversion_source_changed")) {
       const [current] = await getDb().select({ type: channels.type }).from(channels).where(eq(channels.id, channel.id));
       if (current?.type === "joint") return null;
     }
     throw err;
   }
+}
+
+/**
+ * reserveConnection's transaction and the job it started or restarted; its
+ * durable task's lane is woken after the commit. Returns the job's id.
+ */
+async function reserveInTransaction(input: ConnectInput, flow: InviteFlow, createdByUserId: string): Promise<string> {
+  const { invite, channel, parties } = input;
+  // The conversion's mode, decided before the transaction: the flag reads use
+  // another pooled connection and must never wait under the locks it takes.
+  // Online only with both channel_conversion_online_move_v1 and
+  // external_connect_online_move_v1 on for the host (a failed read is off);
+  // otherwise today's fenced conversion.
+  const mode: "fenced" | "online" = await isExternalConnectOnlineMoveEnabled(channel.serverId) ? "online" : "fenced";
+  let reserved: { jobId: string; madePrivate: Channel | null };
+  try {
+    reserved = await getDb().transaction(async (tx) => {
+      // Online: writers to the channel queue on the exclusive conversion lock
+      // this holds from the start on, so the whole transaction, not just the
+      // start, runs under the online start's budget (5 s; each step's lock
+      // waits and statements capped at what is left, never restored): any
+      // lock wait or statement given up, a deadlock or the budget spent rolls
+      // everything back (nothing reserved) and answers the start's 409 by
+      // cause (onlineMoveStartBusyError): channel_conversion_online_start_busy
+      // for a lock wait or deadlock, channel_conversion_too_large for the
+      // budget or a statement's time spent. Fenced: unbounded, as before.
+      const budget = mode === "online" ? await beginCallerOnlineMoveBudget(tx) : null;
+      const step = <T>(name: string, work: () => Promise<T>): Promise<T> => budget ? budget.step(`reservation_${name}`, work) : work();
+      // Every users row this reservation names, first (lockJointUsersFirst):
+      // the joiner (the actor, refused when retired or being deleted), the
+      // authorizer, and the conversion job's creator.
+      await step("users", async () => {
+        await lockJointUsersFirst(tx, { actorUserId: parties.joinerUserId, userIds: [parties.authorizerUserId, createdByUserId] });
+        await assertAuthorizerAvailable(tx, input);
+      });
+      // ADMISSION_LOCK_ORDER: the conversion lock, then both admission locks, then everything else.
+      // Bounded: a phase of a conversion under way holds it for its whole
+      // transaction; past the wait this is the 409 "in progress" (nothing reserved).
+      await step("conversion_lock", () => lockChannelConversionResourceBoundedInTransaction(tx, channel.serverId, channel.id, (cause) => new ChannelConversionBusyError({ cause })));
+      await step("admission", () => lockConnectionAdmissions(tx, { hostServerId: channel.serverId, targetServerId: parties.targetServerId }));
+      // Under the conversion lock: a conversion already under way (another
+      // invite's, or an admin's) is not this connection's to ride on. A
+      // rolled-back one is restarted below, as a new start would.
+      const active = await step("active_job", () => tx.select({ status: channelConversionJobs.status, progress: channelConversionJobs.progress }).from(channelConversionJobs)
+        .where(and(eq(channelConversionJobs.sourceChannelId, channel.id), inArray(channelConversionJobs.status, ["pending", "running", "failed"]))));
+      if (active.some((job) => !(job.status === "failed" && (job.progress as { rollbackState?: unknown }).rollbackState === "restored"))) {
+        throw connectInProgress();
+      }
+      // A direct connect of a public channel: made private here, so it rolls
+      // back with any refusal below (the start's 409s included). The
+      // channel row after the reservation's users rows, conversion lock and
+      // admission locks, as the start takes it next.
+      const madePrivate = input.makePrivate
+        ? await step("make_private", () => makeChannelPrivateForConnect(tx, channel.id, input.makePrivate!.actorUserId))
+        : null;
+      // No makePrivate: the channel was private when the request was read. An
+      // owner or admin may have made it public since (a member's pending
+      // invite is no external relation): re-read under its row lock, at the
+      // same point, and refuse as a public channel's connect is (#wg-rbac:#126 F5).
+      if (!input.makePrivate) await step("channel_type", () => assertStillNotPublic(tx, channel, input));
+      // The connection rides the conversion to its end: fenced, the worker's
+      // phases (the finalize hands it off); online, the mover's batches (the
+      // switch hands it off, in its commit). A restored failed conversion is
+      // restarted by its retry, which is always fenced (and size-limited),
+      // whatever the mode.
+      let job = await startChannelToJointConversion({
+        serverId: channel.serverId, sourceChannelId: channel.id, createdByUserId, transaction: tx,
+        mode, ...(budget ? { onlineBudget: budget } : {}),
+      });
+      if (job.status === "failed") job = await step("retry", () => retryChannelConversionJob(job.id, tx));
+      const generation = randomUUID();
+      // The channel row is locked (FOR UPDATE, by the start, which also
+      // refused bound Guests). Fenced, writers are refused; online, they
+      // are admitted, but queue on the conversion lock this holds.
+      const checked = await step("checks", async () => {
+        await tx.update(channelConversionJobs).set({ externalConnectGeneration: generation }).where(eq(channelConversionJobs.id, job.id));
+        if (await channelHasConnectingInvite(tx, channel.id, invite.id)) throw connectInProgress();
+        // Under the admission locks taken above.
+        await assertCanConnectExternalServer(tx, { hostServerId: channel.serverId, hostChannelId: channel.id, targetServerId: parties.targetServerId, now: new Date() });
+        await lockAndCheckParties(tx, parties);
+        // A self_connect operation binds the actor's membership of the channel
+        // now (design v3 §4): their channel_humans row, under the channel row
+        // (FOR UPDATE, by the start). Fenced, the conversion fence keeps
+        // anybody from being added or removed until the finalize; online,
+        // people may join and leave during the move, and the switch carries
+        // only this exact membership (resolveSelfConnectCreation compares
+        // joined_at): a leave or rejoin meanwhile is refused membership_changed.
+        // Gone already: refused.
+        const self = flow === "self_connect" ? await selfMembershipAtReservation(tx, channel, parties.joinerUserId) : null;
+        // A reservation only starts on an invite nothing is being connected with.
+        const locked = await lockInviteFrom(tx, invite.id, { open: input.from.open.filter((status) => !isReservationStatus(status)) }, parties);
+        if (inviteFlow(locked.origin) !== flow) throw new StaleInviteError();
+        const emailedMember = flow === "external_invite" ? await emailedMemberAtReservation(tx, channel.id, locked, parties.joinerUserId) : null;
+        await lockPendingRequestRow(tx, input.requestId);
+        await lockReferencedRows(tx, { userIds: [parties.joinerUserId, parties.authorizerUserId] });
+        return { self, emailedMember };
+      });
+      const { self, emailedMember } = checked;
+      await step("write", async () => {
+        const now = await revalidateUnderLocks(tx, { invite, joinerUserId: parties.joinerUserId });
+        await approveRequestRow(tx, input.requestId, now);
+        await tx.update(channelExternalInvites).set({
+          ...CLEARED_CONNECT_STATE,
+          status: reservationStatusOf(flow),
+          ...(self ? self : {}),
+          ...(emailedMember ? emailedMember : {}),
+          connectPhase: "conversion",
+          connectServerId: parties.targetServerId,
+          connectJoinerUserId: parties.joinerUserId,
+          connectAuthorizerUserId: parties.authorizerUserId,
+          connectConversionJobId: job.id,
+          connectGeneration: generation,
+          // How the invite ends when the worker connects it (completeConnection).
+          connectOutcome: input.outcome,
+          // The rest of the joiner's servers, each in turn once this one is connected.
+          connectQueuedServerIds: [...(input.queue ?? [])],
+        }).where(eq(channelExternalInvites.id, invite.id));
+      });
+      // The job's durable task (channelConversionTasks.ts), in this transaction.
+      await step("conversion_task", () => ensureChannelConversionTask(tx, job.id));
+      return { jobId: job.id, madePrivate };
+    });
+  } catch (err) {
+    // Online: a lock wait or statement given up anywhere in the transaction,
+    // or its budget spent, is the start's busy 409 (everything rolled back).
+    throw mode === "online" ? onlineMoveStartBusyError(err, channel.id) : err;
+  }
+  if (reserved.madePrivate && input.makePrivate) {
+    input.makePrivate.madePrivate = reserved.madePrivate;
+    // Post-commit, as updateChannel's own fenced path does: drop the sockets that lost read access.
+    await revokeChannelAccessAfterUpdate({ type: "private" }, reserved.madePrivate);
+    await input.deps.onMadePrivate?.(reserved.madePrivate).catch((err: unknown) => {
+      console.error("[ExternalConnect] failed to publish the channel made private:", { channelId: channel.id, err });
+    });
+  }
+  // Online: the move's batches run on the job's durable task (its lane,
+  // woken here), never in this request: a first online_prepare_threads batch
+  // here held up the connect's answer by its whole batch (seconds at a few
+  // hundred threads). Nothing waits on it: the reservation is committed, and
+  // the job and its task carry the move from here.
+  wakeChannelConversionTasks();
+  return reserved.jobId;
 }
 
 /**
@@ -763,7 +897,8 @@ async function selfMembershipAtReservation(tx: DatabaseTransaction, channel: Cha
  * member_at_start at that generation, so each server the operation connects
  * is a source of it, as a member's self_connect records). Read under the
  * channel row (FOR UPDATE, by the conversion start) and the conversion fence
- * it published, and the invite row: only an operation that started on the
+ * it published (an online move has none: a joiner who left the channel by
+ * its switch is refused there, as at the finalize), and the invite row: only an operation that started on the
  * private channel (awaiting_first_join from a joint that did not exist, 0).
  * Anyone not in the channel: null, the first join as before.
  */
@@ -837,7 +972,6 @@ async function connectJointChannel(input: {
     if (!current || !expects(input.from, current.status)) throw new StaleInviteError();
     // Before any write (the origin never changes once set): never a self_connect operation (connectSelfJointChannel).
     const flow = assertFlowFor(current, "invite");
-    if (await boundGuestsBlockJoint(tx, channel)) throw guestsPresent();
     if (await isConnectedTo(tx, jointChannelId, parties.targetServerId)) {
       throw new ExternalConnectError("already_connected", "This server is already connected to the channel. Ask one of its admins to add you.");
     }
@@ -1050,8 +1184,7 @@ async function selfConnectInTransaction(tx: DatabaseTransaction, input: {
   if (releasing && !removal) throw new SelfConnectRestart();
   const membership = await prepareJointHumanMembershipMirror(tx, { jointIds: [jointChannelId] }, "join");
   await selfConnectHookForTests?.("locked_joints", { inviteId: invite.id, targetServerId: parties.targetServerId });
-  // 5. Final checks, under every lock. The feature's gate, the host's
-  // external_channels_v1, is revalidateUnderLocks' below (its share lock last).
+  // 5. Final checks, under every lock (revalidateUnderLocks' last).
   if (!membership.coversChannel(channel.id)) throw new SelfConnectUnavailableError();
   // The membership the operation started from, still theirs (never a first join).
   const sources = await planInviteSources(tx, { invite: current, jointChannelId, joinerUserId: actorUserId });
@@ -1506,17 +1639,17 @@ async function inviteeRefusal(err: unknown, inviteId: string): Promise<unknown> 
     return invalidInvite();
   }
   // The joiner's account retired or being deleted meanwhile (lockJointUsersFirst): the same neutral answer.
-  if (err instanceof StaleInviteError || err instanceof ExternalChannelsOffError || err instanceof JointActorUnavailableError) return invalidInvite();
+  if (err instanceof StaleInviteError || err instanceof JointActorUnavailableError) return invalidInvite();
   return err;
 }
 
 /**
  * A self_connect's refusal of one server, as its route answers it: the
- * operation itself gone or the feature off under the locks is
+ * operation itself gone under the locks is
  * connect_unavailable (there is no invite link to call invalid).
  */
 function selfConnectRefusal(err: unknown): unknown {
-  if (err instanceof JointActorUnavailableError || err instanceof StaleInviteError || err instanceof ExternalChannelsOffError || err instanceof SelfConnectUnavailableError || err instanceof InviteLapsedError) {
+  if (err instanceof JointActorUnavailableError || err instanceof StaleInviteError || err instanceof SelfConnectUnavailableError || err instanceof InviteLapsedError) {
     return new ExternalConnectError("connect_unavailable", "This server can't be connected to the channel right now.");
   }
   return err;
@@ -1536,14 +1669,22 @@ function partyRefusal(err: JointInviteAccepterError, approving: boolean): Extern
 
 /**
  * POST /api/external-invites/:token/connect: the invitee connects a server
- * they own or administer (re-checked under the locks).
+ * they own or administer (re-checked under the locks). `makePrivate`: a
+ * member's invite on a public channel (publicChannelPrivacy).
  */
-export async function connectServerWithInvite(token: string, userId: string, serverId: unknown, deps: ExternalConnectDeps = {}): Promise<ExternalConnectResult> {
+export async function connectServerWithInvite(
+  token: string,
+  userId: string,
+  serverId: unknown,
+  deps: ExternalConnectDeps = {},
+  options: { makePrivate?: unknown } = {},
+): Promise<ExternalConnectResult> {
   const { invite, channel } = await resolvePendingInvite(token, userId);
   const target = await assertConnectableServer(serverId, invite.hostServerId, userId);
   if (!isAdminRole(target.role)) throw new ExternalConnectError("server_admin_required", "Only an owner or admin of the server can connect it");
+  const makePrivate = await publicChannelPrivacy(channel, userId, options.makePrivate);
   await initializeInviteSources(invite.id, userId, "external");
-  return connectDirectly({ invite, channel, targetServerId: target.id, userId, deps, outcome: "server" });
+  return connectDirectly({ invite, channel, targetServerId: target.id, userId, deps, outcome: "server", makePrivate });
 }
 
 /** The invite as /connect and /connect-new-server start from: open and not held by an approval or a connection, its channel not archived. */
@@ -1558,7 +1699,7 @@ async function resolvePendingInvite(token: string, userId: string): Promise<{ in
 }
 
 /** The caller, an owner or admin of the target (re-checked under the locks), connects it: joiner and authorizer both. */
-async function connectDirectly(input: { invite: Invite; channel: Channel; targetServerId: string; userId: string; deps: ExternalConnectDeps; outcome: ConnectOutcome }): Promise<ExternalConnectResult> {
+async function connectDirectly(input: { invite: Invite; channel: Channel; targetServerId: string; userId: string; deps: ExternalConnectDeps; outcome: ConnectOutcome; makePrivate?: MakePrivateOnReservation }): Promise<ExternalConnectResult> {
   const { invite, userId } = input;
   try {
     return await connectOrReserve({
@@ -1569,6 +1710,7 @@ async function connectDirectly(input: { invite: Invite; channel: Channel; target
       requestId: null,
       deps: input.deps,
       outcome: input.outcome,
+      makePrivate: input.makePrivate,
     });
   } catch (err) {
     if (err instanceof JointInviteAccepterError) throw partyRefusal(err, false);
@@ -1590,19 +1732,26 @@ export class NewServerNotConnectedError extends Error {
  * The refusals a connection of a brand-new server could meet, answered before
  * it is created so the common ones leave no empty server behind. Lock-free
  * reads, the same checks the connect makes under its locks (which stay the
- * authority): no Guest bound to the channel, no other connection or conversion
- * under way, the host's limits, and the joint accept's admission rules (total
+ * authority): no other connection or conversion under way, the host's limits, and the joint accept's admission rules (total
  * and free-server caps,
  * the host's hosting slot) with the new server counted as a free one
  * (newFreeServer, never looked up). The new server's own external-channel limit cannot refuse:
  * a new free server is in no external channel yet, and this is its first.
+ * `channel` is the host's copy (or the host's private channel);
+ * `excludeInviteId` the invite the connection runs on, when it exists already
+ * (the invite page's), not counted as another connection under way. Also
+ * POST /api/channels/:id/connect-new-server's (jointMemberConnectService),
+ * whose operation is made only after the server.
  */
-async function preflightNewServerConnect(invite: Invite, channel: Channel, userId: string): Promise<void> {
+export async function preflightNewServerConnect(channel: Channel, excludeInviteId?: string): Promise<void> {
   const db = getDb();
-  if (await boundGuestsBlockJoint(db, channel)) throw guestsPresent();
-  if (await channelHasConnectingInvite(db, channel.id, invite.id)) throw connectInProgress();
+  if (await channelHasConnectingInvite(db, channel.id, excludeInviteId)) throw connectInProgress();
   const now = new Date();
-  if (channel.type === "private") {
+  // The external channel rule first (Tenny), then the host's hosting limit.
+  await refreshJointEntitlementsBeforeAdmission(null, [channel.serverId], now);
+  await assertHostCanConnectExternalServer(db, { hostServerId: channel.serverId, hostChannelId: channel.id, now });
+  // A public channel (a member's invite, made private by the reservation) converts as a private one.
+  if (channel.type === "private" || channel.type === "channel") {
     // As reserveConnection's check: another conversion under way (a rolled-back one is restarted).
     const active = await db.select({ status: channelConversionJobs.status, progress: channelConversionJobs.progress }).from(channelConversionJobs)
       .where(and(eq(channelConversionJobs.sourceChannelId, channel.id), inArray(channelConversionJobs.status, ["pending", "running", "failed"])));
@@ -1610,7 +1759,7 @@ async function preflightNewServerConnect(invite: Invite, channel: Channel, userI
       throw connectInProgress();
     }
     // The invitee is outside the host: its plan and other channels are not told.
-    await preflightFreeHostJointCapacity(channel.serverId, now, { audience: "outsider", resumingConversionOfChannelId: channel.id });
+    await preflightHostJointCapacity(channel.serverId, now, { audience: "outsider", resumingConversionOfChannelId: channel.id });
     // After the conversion the joint has the host alone; the new server's
     // admission then counts exactly these two.
     await checkJointAdmission(db, null, { kind: "convert", hostServerId: channel.serverId }, now, { newFreeServer: true });
@@ -1621,10 +1770,9 @@ async function preflightNewServerConnect(invite: Invite, channel: Channel, userI
     // read without their locks, for a free server not yet created.
     await refreshJointEntitlementsBeforeAdmission(jointChannelId, [], now);
     const parentJointId = await resolveParentJointId(db, jointChannelId);
-    await checkFreeHostCanConnectFirstServer(db, parentJointId ?? jointChannelId, { newServer: true }, now);
+    await checkHostCanConnectFirstServer(db, parentJointId ?? jointChannelId, { newServer: true }, now);
     await checkJointAdmission(db, parentJointId, { kind: "accept" }, now, { newFreeServer: true });
   }
-  await assertHostCanConnectExternalServer(db, { hostServerId: channel.serverId, hostChannelId: channel.id, now });
 }
 
 /**
@@ -1645,17 +1793,20 @@ export async function connectNewServerWithInvite(
   userId: string,
   create: () => Promise<{ id: string }>,
   deps: ExternalConnectDeps = {},
+  options: { makePrivate?: unknown } = {},
 ): Promise<{ serverId: string; result: ExternalConnectResult }> {
   const { invite, channel } = await resolvePendingInvite(token, userId);
+  // A member's invite on a public channel: decided before anything is created.
+  const makePrivate = await publicChannelPrivacy(channel, userId, options.makePrivate);
   // The server is not created yet: a refusal of its side names no server.
-  await preflightNewServerConnect(invite, channel, userId).catch((err: unknown) => {
+  await preflightNewServerConnect(channel, invite.id).catch((err: unknown) => {
     throw attributeJointLimit(err, { hostServerId: invite.hostServerId, connectingServerId: null });
   });
   // Before the server exists: the joiner's membership as they chose to connect.
   await initializeInviteSources(invite.id, userId, "external");
   const server = await create();
   try {
-    const result = await connectDirectly({ invite, channel, targetServerId: server.id, userId, deps, outcome: "new_server" });
+    const result = await connectDirectly({ invite, channel, targetServerId: server.id, userId, deps, outcome: "new_server", makePrivate });
     return { serverId: server.id, result };
   } catch (err) {
     throw new NewServerNotConnectedError(server.id, err);
@@ -1741,6 +1892,10 @@ async function connectSelectedServers(input: {
   directOnly: boolean;
   /** ConnectInput.actingAsHostAdmin. */
   actingAsHostAdmin?: boolean;
+  /** ConnectInput.makePrivate. */
+  makePrivate?: MakePrivateOnReservation;
+  /** Each server that would need an approval is refused with this instead (a public channel: approvals never make it private). */
+  refuseApprovals?: () => unknown;
 }): Promise<MultiConnectResult> {
   const { invite, userId } = input;
   const offered = new Map((await listConnectableServers(input.channel, userId)).map((server) => [server.id, server]));
@@ -1763,6 +1918,7 @@ async function connectSelectedServers(input: {
       refuse(server.id, new ExternalChannelLimitError("free_external_limit", "This server is already in a channel shared with another server or guests. Upgrade it to connect it to more.", "connecting", server.id), !server.canConnectDirectly && !input.directOnly);
     } else if (server.canConnectDirectly) direct.push(server.id);
     else if (input.directOnly) refuse(server.id, new ExternalConnectError("server_admin_required", "Only an owner or admin of the server can connect it"));
+    else if (input.refuseApprovals) refuse(server.id, input.refuseApprovals(), true);
     else if (!selection.approverUserId || !server.approvers.some((approver) => approver.id === selection.approverUserId)) refuse(server.id, invalidApprover(), true);
     else approvals.push({ serverId: server.id, approverUserId: selection.approverUserId });
   }
@@ -1833,6 +1989,7 @@ async function connectDirectServers(input: {
   deps: ExternalConnectDeps;
   outcomes: Map<string, ServerConnectOutcome>;
   actingAsHostAdmin?: boolean;
+  makePrivate?: MakePrivateOnReservation;
 }): Promise<ExternalConnection[]> {
   const { invite, userId, outcomes } = input;
   const connections: ExternalConnection[] = [];
@@ -1842,15 +1999,15 @@ async function connectDirectServers(input: {
     const [head, ...rest] = remaining as [string, ...string[]];
     const parties = { targetServerId: head, joinerUserId: userId, authorizerUserId: userId };
     try {
-      if (channel.type === "private") {
-        const reserved = await reserveConnection({ invite, channel, parties, from: FROM_CHOOSING, requestId: null, deps: input.deps, outcome: "server", queue: rest, actingAsHostAdmin: input.actingAsHostAdmin });
+      if (channel.type === "private" || (channel.type === "channel" && input.makePrivate)) {
+        const reserved = await reserveConnection({ invite, channel, parties, from: FROM_CHOOSING, requestId: null, deps: input.deps, outcome: "server", queue: rest, actingAsHostAdmin: input.actingAsHostAdmin, makePrivate: input.makePrivate });
         if (reserved) {
           for (const serverId of remaining) outcomes.set(serverId, { serverId, state: "connecting" });
           return connections;
         }
         // It turned joint meanwhile: connect each to the joint instead.
         channel = (await getChannel(channel.id)) ?? channel;
-        if (channel.type === "private") throw new StaleInviteError();
+        if (channel.type !== "joint") throw new StaleInviteError();
         continue;
       }
       const connection = inviteFlow(invite.origin) === "self_connect"
@@ -1891,11 +2048,24 @@ async function settleAfterChoice(inviteId: string): Promise<void> {
  * servers (connectSelectedServers), with the invite open and nothing under
  * way with it (as /connect); its channel not archived.
  */
-export async function connectServersWithInvite(token: string, userId: string, rawSelections: unknown, deps: ExternalConnectDeps = {}): Promise<MultiConnectResult> {
+export async function connectServersWithInvite(
+  token: string,
+  userId: string,
+  rawSelections: unknown,
+  deps: ExternalConnectDeps = {},
+  options: { makePrivate?: unknown } = {},
+): Promise<MultiConnectResult> {
   const selections = parseServerSelections(rawSelections);
   const { invite, channel } = await resolvePendingInvite(token, userId);
+  // A member's invite on a public channel: the whole choice is refused
+  // unless they may (and confirmed to) make it private; a server needing an
+  // approval is refused on its own (an approval never makes it private).
+  const makePrivate = await publicChannelPrivacy(channel, userId, options.makePrivate);
   await initializeInviteSources(invite.id, userId, "external");
-  return connectSelectedServers({ invite, channel, userId, selections, deps, directOnly: false });
+  return connectSelectedServers({
+    invite, channel, userId, selections, deps, directOnly: false, makePrivate,
+    ...(channel.type === "channel" ? { refuseApprovals: () => publicAdminRequired(channel) } : {}),
+  });
 }
 
 /**
@@ -1920,10 +2090,14 @@ export async function connectOwnServersToChannel(
   // Outside the transactions: the refresh may call the billing provider.
   if (unlocked) await refreshSubscriptionForServerIfStale(unlocked.serverId);
   // An open emailed or legacy invite to their own address is revoked here (replacedInviteId), never used.
-  const { invite, channel, madePrivate, replaced } = await createDirectConnectInvite(channelId, actorUserId, options);
+  const { invite, channel, makePrivate, replaced } = await createDirectConnectInvite(channelId, actorUserId, options);
+  // A public channel is made private by the reservation that starts its
+  // conversion, in that transaction: a refused connect leaves it public.
+  const privacy: MakePrivateOnReservation | undefined = makePrivate ? { actorUserId, madePrivate: null } : undefined;
   try {
     await initializeInviteSources(invite.id, actorUserId, "direct");
-    return { ...await connectSelectedServers({ invite, channel, userId: actorUserId, selections, deps, directOnly: true, actingAsHostAdmin: true }), madePrivate, replacedInviteId: replaced };
+    const result = await connectSelectedServers({ invite, channel, userId: actorUserId, selections, deps, directOnly: true, actingAsHostAdmin: true, makePrivate: privacy });
+    return { ...result, madePrivate: privacy?.madePrivate ?? null, replacedInviteId: replaced };
   } finally {
     await withdrawUnusedDirectConnectInvite(invite.id, actorUserId);
   }
@@ -2004,6 +2178,8 @@ export async function requestServerConnectApproval(token: string, userId: string
   }
   if (invite.status === "connecting") throw connectInProgress();
   if (channel.archivedAt) throw new ExternalConnectError("channel_archived", "This channel is archived.");
+  // A member's invite on a public channel: an approval never makes it private.
+  if (channel.type === "channel") throw publicAdminRequired(channel);
   const target = await assertConnectableServer(serverId, invite.hostServerId, userId);
   await initializeInviteSources(invite.id, userId, "external");
   return createApprovalRequest({ invite, channel, userId, targetServerId: target.id, approverUserId, from: FROM_PENDING });
@@ -2087,9 +2263,10 @@ async function createApprovalRequests(input: {
         // being deleted (users, then servers FOR UPDATE) closes no cycle.
         await lockJointUsersFirst(tx, { actorUserId: userId, userIds: asked.map((party) => party.authorizerUserId) });
         const [locked] = await tx.select().from(channels).where(eq(channels.id, channel.id)).for("update");
+        // Made public since it was read (#wg-rbac:#126 F5): an approval never makes it private.
+        if (locked && isPublicChannelOf(locked, invite.hostServerId)) throw publicAdminRequired(locked);
         if (!isInvitableChannelOf(locked, invite.hostServerId)) throw new StaleInviteError();
         if (locked.archivedAt) throw new ExternalConnectError("channel_archived", "This channel is archived.");
-        if (await boundGuestsBlockJoint(tx, locked)) throw guestsPresent();
         if (await channelHasConnectingInvite(tx, locked.id, invite.id)) throw connectInProgress();
         const parties: typeof asked = [];
         for (const party of asked) {
@@ -2195,7 +2372,6 @@ async function loadRequestForApprover(requestId: string, userId: string, observe
   if (!/^[0-9a-f-]{36}$/i.test(requestId)) throw new ExternalConnectError("request_not_found", "Request not found");
   const [request] = await getDb().select().from(channelServerConnectRequests).where(eq(channelServerConnectRequests.id, requestId));
   if (!request || request.approverUserId !== userId) throw new ExternalConnectError("request_not_found", "Request not found");
-  if (!await externalChannelsEnabled(request.hostServerId, userId)) throw new ExternalConnectError("request_not_found", "Request not found");
   // Requests come only from an invitee's link: another release's invite (or a self_connect one, which has none) is not acted on.
   const [invite] = await getDb().select({ origin: channelExternalInvites.origin }).from(channelExternalInvites).where(eq(channelExternalInvites.id, request.inviteId));
   if (!invite || !isTokenUsable(invite.origin)) throw new ExternalConnectError("request_not_found", "Request not found");
@@ -2331,7 +2507,12 @@ async function loadActionableRequest(requestId: string, userId: string, observe?
     throw new ExternalConnectError("request_not_pending", "This request has already been decided");
   }
   const channel = await getChannel(invite.channelId);
-  if (!isInvitableChannelOf(channel, invite.hostServerId)) throw new ExternalConnectError("request_not_found", "Request not found");
+  // Made public since it was asked for (a member's pending invite is no
+  // external relation; #wg-rbac:#126 F5): still the approver's to reject;
+  // an approval is refused (approveAsAvailableApprover) with its own code.
+  if (!isInvitableChannelOf(channel, invite.hostServerId) && !isPublicChannelOf(channel, invite.hostServerId)) {
+    throw new ExternalConnectError("request_not_found", "Request not found");
+  }
   return { request, invite, channel };
 }
 
@@ -2362,6 +2543,8 @@ export async function approveServerConnectRequest(
 async function approveAsAvailableApprover(requestId: string, userId: string, deps: ExternalConnectDeps, observe?: ServerConnectRequestObserver): Promise<ExternalConnectResult> {
   const { request, invite, channel } = await loadActionableRequest(requestId, userId, observe);
   if (channel.archivedAt) throw new ExternalConnectError("channel_archived", "This channel is archived.");
+  // An approval never makes a channel private (Kirby: its own code, so the page can say why).
+  if (channel.type === "channel") throw publicAdminRequired(channel);
   // One transaction: the users rows first (lockApprovalParties, which refuses
   // a deleting approver before anything is written), then the roles and a
   // lost role's cancel; the email after its commit.
@@ -2409,7 +2592,6 @@ async function approveAsAvailableApprover(requestId: string, userId: string, dep
       await markLapsed(invite.id);
       throw new ExternalConnectError("request_expired", "This request has expired");
     }
-    if (err instanceof ExternalChannelsOffError) throw new ExternalConnectError("request_not_found", "Request not found");
     throw attributeJointLimit(err, { hostServerId: invite.hostServerId, connectingServerId: request.targetServerId });
   }
   await emailInvitee(invite.id, request.targetServerId, "approved");
@@ -2555,9 +2737,9 @@ async function completeConnection(invite: Invite): Promise<ExternalConnection | 
     }
     return null;
   }
-  // Flag off or the channel gone: never connect, and wait (until the invite expires).
+  // The channel gone: never connect, and wait (until the invite expires).
   const channel = await getChannel(invite.channelId);
-  if (!await externalChannelsEnabled(invite.hostServerId, joinerUserId) || !isInvitableChannelOf(channel, invite.hostServerId) || channel.type !== "joint") {
+  if (!isInvitableChannelOf(channel, invite.hostServerId) || channel.type !== "joint") {
     await scheduleRetry(invite, MAX_RETRY_DELAY_MS, "external invite or channel not usable");
     return null;
   }
@@ -2581,9 +2763,9 @@ async function completeConnection(invite: Invite): Promise<ExternalConnection | 
       if (await settleConnecting(invite, "expired")) recordSettlement(invite, [targetServerId, ...invite.connectQueuedServerIds], { result: "expired" });
       return null;
     }
-    // The flag went off while this waited: nothing was written; a later pass stops or resumes cleanly.
-    if (err instanceof ExternalChannelsOffError || err instanceof SelfConnectUnavailableError) {
-      await scheduleRetry(invite, MAX_RETRY_DELAY_MS, "external channels off for the host");
+    // The operation's precondition went while this waited: nothing was written; a later pass stops or resumes cleanly.
+    if (err instanceof SelfConnectUnavailableError) {
+      await scheduleRetry(invite, MAX_RETRY_DELAY_MS, "self connect unavailable");
       return null;
     }
     if (err instanceof JointInviteAccepterError || err instanceof JointChannelLimitError || err instanceof ExternalChannelLimitError || err instanceof ExternalConnectError

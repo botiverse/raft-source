@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, gt, isNull, lt, or, sql } from "drizzle-orm";
 import type Stripe from "stripe";
+import { afterAmbientCommit } from "../db/ambientTransaction";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import {
   paidLifecycleJourneys as journeys,
@@ -260,6 +261,99 @@ export async function paidServerCount(
 
 type ProviderContact = { id?: string; email?: string; unsubscribed?: boolean };
 type ProviderEmail = { id?: string; html?: string | null };
+
+// Only this closed vocabulary may be persisted; never arbitrary Error.message.
+export function paidSyncErrorCategory(error: unknown): string {
+  const message = error instanceof Error ? error.message : "";
+  if (message === "PAID_TRIGGER_UNKNOWN") return "first_trigger_unknown";
+  if (message === "PAID_CONTACT_COLLISION") return "contact_collision";
+  if (message === "PAID_CONTACT_INVALID") return "contact_invalid";
+  if (message === "PAID_PROVIDER_HTTP_429") return "provider_rate_limited";
+  if (/^PAID_PROVIDER_HTTP_5\d\d$/.test(message)) return "provider_unavailable";
+  if (/^PAID_PROVIDER_HTTP_4\d\d$/.test(message)) return "provider_rejected";
+  if (message.startsWith("PAID_PROVIDER_RESPONSE")) return "provider_response_invalid";
+  if (error instanceof Error && ["TimeoutError", "AbortError"].includes(error.name)) return "provider_timeout";
+  return "unclassified_failure";
+}
+
+export function paidProviderCount(value: unknown): number | null {
+  if (value && typeof value === "object" && "value" in value) value = value.value;
+  if (typeof value === "string" && /^(0|[1-9]\d*)$/.test(value)) value = Number(value);
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+/** A diagnostic GET only. No contact creation, PATCH, event or dirty-state write.
+ * The Core snapshot and provider observation are explicitly non-atomic.
+ * Callers must keep stable journey identity internal and publish aggregates only.
+ */
+export async function diagnosePaidLifecycleUser(userId: string, readProvider = false) {
+  if (!RESEND_UUID.test(userId)) throw new Error("PAID_DIAGNOSTIC_USER_INVALID");
+  const snapshot = await getDb().transaction(async (tx) => {
+    await tx.execute(sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`);
+    await tx.execute(sql`SET LOCAL statement_timeout = '5s'`);
+    const clock = await tx.execute<{ observedAt: string }>(sql`SELECT transaction_timestamp()::text AS "observedAt"`);
+    const observedAt = new Date(clock.rows[0].observedAt);
+    const [job] = await tx.select().from(journeys).where(eq(journeys.userId, userId));
+    if (!job) return null;
+    const [user] = await tx.select({ email: users.email }).from(users).where(eq(users.id, userId));
+    const contactChanged = Boolean(job.contactId && user && job.contactEmail !== user.email);
+    const currentPaidCount = await paidServerCount(userId, tx, observedAt);
+    return { job, observedAt, contactChanged, expectedCount: contactChanged ? 0 : currentPaidCount };
+  });
+  if (!snapshot) return null;
+  const { job, observedAt, contactChanged, expectedCount } = snapshot;
+  let actualCount: number | null = null;
+  let providerReadAt: Date | null = null;
+  let providerError: string | null = null;
+  if (readProvider && !process.env.RESEND_API_KEY) providerError = "provider_not_configured";
+  else if (readProvider && job.contactId) {
+    try {
+      const contact = await providerRequest<{ id?: string; properties?: Record<string, unknown> }>(
+        `/contacts/${encodeURIComponent(job.contactId)}`,
+      );
+      providerReadAt = new Date();
+      if (contact.id !== job.contactId) providerError = "contact_invalid";
+      else {
+        actualCount = paidProviderCount(contact.properties?.paid_server_count);
+        if (actualCount === null) providerError = "provider_property_unknown";
+      }
+    } catch (error) {
+      providerReadAt = new Date();
+      providerError = paidSyncErrorCategory(error);
+    }
+  }
+  const impact = ["attempted", "unknown"].includes(job.triggerState)
+    ? "first_trigger_unknown"
+    : contactChanged ? "contact_changed"
+    : job.triggerState === "pending" ? "first_enrollment_pending"
+    : job.needsSync ? "attributes_pending" : "no_pending_marker";
+  return {
+    journeyId: paidJourneyId(job.id),
+    observedAt,
+    revision: job.revision,
+    needsSync: job.needsSync,
+    firstPendingAt: job.firstPendingAt,
+    lastDirtyReason: job.lastDirtyReason,
+    lastAttemptAt: job.lastAttemptAt,
+    lastAttemptRevision: job.lastAttemptRevision,
+    lastSuccessAt: job.lastSuccessAt,
+    lastSyncedRevision: job.lastSyncedRevision,
+    lastSyncedCount: job.lastSyncedCount,
+    lastErrorCategory: job.lastErrorCategory,
+    triggerState: job.triggerState,
+    contactMissing: !job.contactId,
+    impact,
+    expectedCount,
+    actualCount,
+    providerReadAt,
+    providerError,
+    valuesMatch: actualCount === null ? null : actualCount === expectedCount,
+    atomicComparison: false as const,
+    nextAction: impact === "first_trigger_unknown" ? "verify_first_trigger_before_any_retry"
+      : job.lastErrorCategory === "contact_collision" ? "resolve_contact_binding"
+      : job.needsSync ? "inspect_event_and_attempt_history" : "observe",
+  };
+}
 async function responseJson(
   response: Response,
   limit = 1_048_576,
@@ -338,7 +432,14 @@ export async function syncPaidLifecycleUser(userId: string): Promise<void> {
     now = new Date();
   const [job] = await db
     .update(journeys)
-    .set({ leaseToken: token, leaseUntil: new Date(now.getTime() + 60_000) })
+    .set({
+      leaseToken: token,
+      leaseUntil: new Date(now.getTime() + 60_000),
+      lastAttemptAt: sql`clock_timestamp()`,
+      lastAttemptRevision: sql`${journeys.revision}`,
+      lastExpectedCount: null,
+      lastErrorCategory: null,
+    })
     .where(
       and(
         eq(journeys.userId, userId),
@@ -348,6 +449,11 @@ export async function syncPaidLifecycleUser(userId: string): Promise<void> {
     )
     .returning();
   if (!job) return;
+  const stopped = async (category: string) => {
+    await db.update(journeys).set({ lastErrorCategory: category }).where(
+      and(eq(journeys.userId, userId), eq(journeys.leaseToken, token)),
+    );
+  };
   const keepLease = async () => {
     const time = new Date();
     const [owned] = await db
@@ -362,6 +468,7 @@ export async function syncPaidLifecycleUser(userId: string): Promise<void> {
         ),
       )
       .returning({ id: journeys.id });
+    if (!owned) await stopped("lease_or_revision_changed");
     return Boolean(owned);
   };
   try {
@@ -369,11 +476,18 @@ export async function syncPaidLifecycleUser(userId: string): Promise<void> {
       .select({ email: users.email })
       .from(users)
       .where(eq(users.id, userId));
-    if (!user) return;
+    if (!user) {
+      await stopped("user_missing");
+      return;
+    }
     if (!(await keepLease())) return;
     const active = await paidServers(userId, db, now),
       count = new Set(active.map((row) => row.serverId)).size;
     let contactId = job.contactId;
+    const expectedCount = contactId && job.contactEmail !== user.email ? 0 : count;
+    await db.update(journeys).set({ lastExpectedCount: expectedCount }).where(
+      and(eq(journeys.userId, userId), eq(journeys.leaseToken, token)),
+    );
     if (contactId && job.contactEmail !== user.email) {
       // Stop the original Contact's delayed follow-up on address changes. Do
       // not enroll a replacement Contact or send a second welcome for this User.
@@ -465,16 +579,28 @@ export async function syncPaidLifecycleUser(userId: string): Promise<void> {
         }
       }
     }
-    await db
+    const [completed] = await db
       .update(journeys)
-      .set({ needsSync: false })
+      .set({
+        needsSync: false,
+        lastSuccessAt: sql`clock_timestamp()`,
+        lastSyncedRevision: job.revision,
+        lastSyncedCount: expectedCount,
+        lastErrorCategory: null,
+      })
       .where(
         and(
           eq(journeys.userId, userId),
           eq(journeys.leaseToken, token),
           eq(journeys.revision, job.revision),
+          gt(journeys.leaseUntil, new Date()),
         ),
-      );
+      )
+      .returning({ id: journeys.id });
+    if (!completed) await stopped("lease_or_revision_changed");
+  } catch (error) {
+    await stopped(paidSyncErrorCategory(error));
+    throw error;
   } finally {
     await db
       .update(journeys)
@@ -653,6 +779,7 @@ export async function syncPaidLifecycleReceipts(): Promise<void> {
 
 export async function syncPaidLifecycleForServer(
   serverId: string,
+  previousUserIds: readonly string[] = [],
 ): Promise<void> {
   if (!paidLifecycleEnabled()) return;
   const related = await getDb()
@@ -672,7 +799,7 @@ export async function syncPaidLifecycleForServer(
         eq(subscriptions.createdByUserId, journeys.userId),
       ),
     );
-  for (const id of new Set(related.map((row) => row.id))) {
+  for (const id of new Set([...previousUserIds, ...related.map((row) => row.id)])) {
     try {
       await syncPaidLifecycleUser(id);
     } catch {
@@ -680,4 +807,21 @@ export async function syncPaidLifecycleForServer(
       // eligible business event may make another attempt for this User.
     }
   }
+}
+
+/** Business-event kick only, after the outer commit. No polling or retry loop.
+ * Removed/previous owners must be named explicitly: they are no longer found
+ * by the current membership query. Registered dirty journeys alone can run.
+ * A crash after commit can still lose the kick; diagnostics expose that gap.
+ */
+export function schedulePaidLifecycleForServer(serverId: string, previousUserIds: readonly string[] = []): void {
+  if (!paidLifecycleEnabled()) return;
+  for (const userId of new Set(previousUserIds)) {
+    afterAmbientCommit(`paid-lifecycle:user:${userId}`, () => {
+      void syncPaidLifecycleUser(userId).catch(() => {});
+    });
+  }
+  afterAmbientCommit(`paid-lifecycle:server:${serverId}`, () => {
+    void syncPaidLifecycleForServer(serverId).catch(() => {});
+  });
 }

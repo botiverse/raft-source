@@ -202,12 +202,10 @@ test("invalid values are refused with the web's own errors and nothing is writte
   const f = await seed();
   await getDb().update(users).set({ displayLanguage: "en", preferredTimezone: "UTC" }).where(eq(users.id, f.owner.id));
   const before = await ownerView(app.baseUrl, f);
-  // The web's status and words, in the refusal envelope with a code; the web's
-  // bare `invalid_theme` is the code, and the agent reads a sentence.
-  const themeSentence = `theme must be one of ${RAFT_THEME_IDS.join(", ")}`;
+  // The web's status, code and sentence, in the refusal envelope.
   const cases: Array<{ body: Record<string, unknown>; web: { path: string }; code: string; error?: string }> = [
-    { body: { theme: "neon" }, web: { path: `/servers/${f.server.id}/appearance-settings` }, code: "invalid_theme", error: themeSentence },
-    { body: { theme: null }, web: { path: `/servers/${f.server.id}/appearance-settings` }, code: "invalid_theme", error: themeSentence },
+    { body: { theme: "neon" }, web: { path: `/servers/${f.server.id}/appearance-settings` }, code: "invalid_theme", error: `Raft doesn't have that theme. Choose one of: ${RAFT_THEME_IDS.join(", ")}.` },
+    { body: { theme: null }, web: { path: `/servers/${f.server.id}/appearance-settings` }, code: "invalid_theme" },
     { body: { themeDecor: "yes" }, web: { path: `/servers/${f.server.id}/appearance-settings` }, code: "theme_decor_invalid" },
     { body: { preferredTimezone: "Mars/Olympus" }, web: { path: "/auth/me" }, code: "preferred_timezone_invalid" },
     { body: { preferredTimezone: 42 }, web: { path: "/auth/me" }, code: "preferred_timezone_invalid" },
@@ -220,12 +218,13 @@ test("invalid values are refused with the web's own errors and nothing is writte
     assert.equal(mine.status, 400, JSON.stringify(body));
     assert.equal(theirs.status, 400, `${JSON.stringify(body)}: the web's status`);
     assert.deepEqual(mine.body, refusalBody({ code, error: error ?? String(theirs.body.error) }), `${JSON.stringify(body)}: the web's refusal`);
+    if (web.path.includes("appearance-settings")) assert.deepEqual(theirs.body, mine.body, `${JSON.stringify(body)}: the web answers the same envelope`);
   }
   // A valid field with an invalid one: nothing of it lands.
   const mixed = await agentCall(app.baseUrl, f.apiKey, "PATCH", { theme: "space", preferredTimezone: "Mars/Olympus" });
   assert.equal(mixed.status, 400);
   const empty = await agentCall(app.baseUrl, f.apiKey, "PATCH", {});
-  assert.deepEqual([empty.status, empty.body.code, empty.body.error], [400, "owner_settings_required", "theme, themeDecor, displayLanguage or preferredTimezone is required"]);
+  assert.deepEqual([empty.status, empty.body.code, empty.body.error], [400, "owner_settings_required", "This request changes nothing. Give a theme, whether to show the frame's pixel art, a display language or a time zone."]);
   assert.deepEqual(await ownerView(app.baseUrl, f), before);
   assert.deepEqual(await auditRowsOf(f.assistant.id), []);
 });

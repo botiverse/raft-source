@@ -22,6 +22,10 @@
 //   `withBehind`, a conversation it answered no row for is not remembered as
 //   asked (its view may not have seen the new message yet): it is asked once
 //   more a moment later, and by any later ask;
+// - the ask says `withWaiting`: the answer also lists the conversations it
+//   was not asked about where a person is waiting on the agent
+//   (`waitingRows`), which the notice puts first; and a conversation a
+//   person waits on is asked about first, so the cap of 50 never drops it;
 // - a row that is not covered, and every row when the ask failed, prints
 //   without a number. A failed request is not retried;
 // - after a 403 or 404 the session is not asked again.
@@ -69,7 +73,7 @@ export type InboxRowsFailureReason =
   | "aborted";
 
 /** The fields of a notice row (AgentInboxTargetRow) the ask reads. */
-export type InboxRowsListedRow = { channelId?: string; latestSeq?: number };
+export type InboxRowsListedRow = { channelId?: string; latestSeq?: number; waitingSince?: string };
 
 export type InboxRowsTarget = AgentApiInboxRowsBody["targets"][number];
 
@@ -120,12 +124,14 @@ export function isInboxRowsConversation(channelId: string | null | undefined): c
 
 /**
  * What to ask for the rows a notice is about to list: one target per
- * conversation, newest first, at most AGENT_API_INBOX_ROWS_MAX_TARGETS. A row
+ * conversation, the ones a person is waiting on first (the longest wait
+ * first), then newest first, at most AGENT_API_INBOX_ROWS_MAX_TARGETS. A row
  * the route would refuse (a third-party events row, a row with no seq) is
  * left out: it prints as the Computer has it.
  */
 export function inboxRowsTargets(rows: readonly InboxRowsListedRow[]): InboxRowsTarget[] {
   const newest = new Map<string, InboxRowsTarget>();
+  const waitingSince = new Map<string, number>();
   for (const row of rows) {
     if (!isInboxRowsConversation(row.channelId) || typeof row.latestSeq !== "number") continue;
     const target = { channelId: row.channelId, newestSeq: row.latestSeq };
@@ -134,8 +140,18 @@ export function inboxRowsTargets(rows: readonly InboxRowsListedRow[]): InboxRows
     const key = target.channelId.toLowerCase();
     const known = newest.get(key);
     if (!known || known.newestSeq < target.newestSeq) newest.set(key, target);
+    const since = typeof row.waitingSince === "string" ? Date.parse(row.waitingSince) : Number.NaN;
+    if (Number.isFinite(since)) waitingSince.set(key, Math.min(since, waitingSince.get(key) ?? Infinity));
   }
-  return [...newest.values()].sort((a, b) => b.newestSeq - a.newestSeq).slice(0, AGENT_API_INBOX_ROWS_MAX_TARGETS);
+  return orderInboxRowsTargets([...newest.values()], waitingSince);
+}
+
+/** Waiting first (the oldest wait first), then newest first; at most the route's cap. */
+function orderInboxRowsTargets(targets: InboxRowsTarget[], waitingSince: ReadonlyMap<string, number>): InboxRowsTarget[] {
+  const since = (target: InboxRowsTarget) => waitingSince.get(target.channelId.toLowerCase()) ?? Infinity;
+  return targets
+    .sort((a, b) => since(a) - since(b) || b.newestSeq - a.newestSeq)
+    .slice(0, AGENT_API_INBOX_ROWS_MAX_TARGETS);
 }
 
 /** Channel id (lower case) to the newest seq asked for it. */
@@ -151,6 +167,8 @@ type Flight = {
 
 type FollowUp = {
   targets: Map<string, InboxRowsTarget>;
+  /** Channel id (lower case) to the oldest wait of a person there (ms), for the order of the follow-up's targets. */
+  waitingSince: Map<string, number>;
   callSite: InboxRowsCallSite;
   done: Promise<void>;
   settle: () => void;
@@ -218,12 +236,18 @@ export class InboxRowsAsk {
     if (!state.followUp) {
       let settle = () => {};
       const done = new Promise<void>((resolve) => { settle = resolve; });
-      state.followUp = { targets: new Map(), callSite, done, settle };
+      state.followUp = { targets: new Map(), waitingSince: new Map(), callSite, done, settle };
     }
     for (const target of targets) {
       const key = target.channelId.toLowerCase();
       const known = state.followUp.targets.get(key);
       if (!known || known.newestSeq < target.newestSeq) state.followUp.targets.set(key, target);
+    }
+    for (const row of rows) {
+      const since = typeof row.waitingSince === "string" ? Date.parse(row.waitingSince) : Number.NaN;
+      if (!isInboxRowsConversation(row.channelId) || !Number.isFinite(since)) continue;
+      const key = row.channelId.toLowerCase();
+      state.followUp.waitingSince.set(key, Math.min(since, state.followUp.waitingSince.get(key) ?? Infinity));
     }
     return state.followUp.done;
   }
@@ -362,7 +386,7 @@ export class InboxRowsAsk {
         return;
       }
       // Everything that folded in, not only what is still uncovered: the new answer replaces the old one whole.
-      const next = all.sort((a, b) => b.newestSeq - a.newestSeq).slice(0, AGENT_API_INBOX_ROWS_MAX_TARGETS);
+      const next = orderInboxRowsTargets(all, followUp.waitingSince);
       void this.start(agentId, state, next, followUp.callSite).done.then(followUp.settle);
     });
     return flight;
@@ -455,7 +479,7 @@ export class InboxRowsAsk {
     const interrupted = (): CallOutcome => ({ ok: false, reason: flight.abortReason ?? "aborted" });
     let res: Response | null;
     try {
-      res = await this.options.fetchAsAgent(agentId, route.fullPath, { method: "POST", body: { targets, withBehind: true }, signal, traceparent });
+      res = await this.options.fetchAsAgent(agentId, route.fullPath, { method: "POST", body: { targets, withBehind: true, withWaiting: true }, signal, traceparent });
     } catch {
       return signal.aborted ? interrupted() : { ok: false, reason: "network" };
     }

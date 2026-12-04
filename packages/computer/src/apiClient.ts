@@ -2,11 +2,12 @@
 // (`/api/auth/device/*`, RFC v0.8 contract v3 §3). undici fetch.
 // Errors are mapped to ACTIONABLE codes — the caller renders guidance,
 // never a raw server body (binding constraint).
+import { isRouteMissing, type RefusalCode } from "@botiverse/raft-shared";
 import { fetch } from "undici";
 import { computerFetch } from "./proxy";
 import { isValidServerId } from "./paths";
 import { COMPUTER_VERSION } from "./version";
-import { classifyAdoptLegacyAccessResponse, type AdoptLegacyAccessResult } from "./lib/adoptLegacyResponse";
+import { classifyAdoptLegacyAccessResponse, parseLegacyMachineMigrated, type AdoptLegacyAccessResult, type LegacyMachineMigrated } from "./lib/adoptLegacyResponse";
 import type { LoginModeFallbackReason } from "./lib/events";
 
 /**
@@ -74,9 +75,8 @@ export type LoopbackAuthorizeOutcome =
   | { kind: "device"; authorization: DeviceAuthorizeResult };
 
 /**
- * The server refused the `loopback` field itself at authorize (400 with a
- * loopback refusal code). Nothing was started there; a device-code request
- * can be made instead.
+ * The server refused a loopback authorize (any 400 that is not the grant's).
+ * Nothing was started there; a device-code request can be made instead.
  */
 export class DeviceLoopbackRejectedError extends Error {
   constructor(readonly code: string) {
@@ -84,14 +84,6 @@ export class DeviceLoopbackRejectedError extends Error {
     this.name = "DeviceLoopbackRejectedError";
   }
 }
-
-const LOOPBACK_REFUSAL_CODES = new Set([
-  "loopback_invalid",
-  "loopback_grant_required",
-  "return_uri_not_allowed",
-  "code_challenge_method_unsupported",
-  "code_challenge_invalid",
-]);
 
 /**
  * A one-time grant asked for at authorize (device-auth design v2 §3.1): "add
@@ -118,6 +110,13 @@ export interface ComputerMigrateGrantRequest {
   machineName: string;
   hostname: string;
   os: string;
+  /**
+   * `raft-computer handover accept` (#599 PR B): bind the grant to this
+   * Computer's pending handover, as GET /internal/computer/self named it.
+   * Such a grant is redeemed only by POST /internal/computer/handover/accept.
+   */
+  handoverId?: string;
+  computerId?: string;
 }
 
 export type DeviceGrantRequest = ComputerAttachGrantRequest | ComputerMigrateGrantRequest;
@@ -221,6 +220,12 @@ export class DeviceAuthClient {
       headers: { "Content-Type": "application/json", "User-Agent": DEVICE_AUTH_USER_AGENT },
       body: JSON.stringify(payload),
     });
+    // refusal-ok: any 404 here is device login unavailable, in every shape: a
+    // Server with it switched off does not mount the route, so the catch-all
+    // answers (`unsupported_capability`, or `not_found` from an older Server);
+    // the in-route check answers `device_login_disabled`; an older Server has
+    // no route. The local sentence names the setting to change; the
+    // catch-all's sentence is the same for every unknown route.
     if (res.status === 404) {
       throw new Error(
         "device login is not enabled on this server (ask an admin to unset SLOCK_DEVICE_LOGIN_ENABLED or set it back to a non-false value; this surface is on by default since PR-G — upgrade the server if you are on an older build)",
@@ -230,10 +235,16 @@ export class DeviceAuthClient {
       const refused = (await res.json().catch(() => null)) as Record<string, unknown> | null;
       const code = refused && typeof refused.code === "string" ? refused.code : null;
       // grant_kind_unsupported: the server does not know this kind (REFUSAL_CODES).
-      // grant_invalid: what Servers from before that code answer for an unknown
-      // kind; drop it once no supported Server answers that way.
-      if (code === "grant_kind_unsupported" || code === "grant_invalid") throw new DeviceGrantRejectedError(code);
-      if (loopback && code && LOOPBACK_REFUSAL_CODES.has(code)) throw new DeviceLoopbackRejectedError(code);
+      if (code === ("grant_kind_unsupported" satisfies RefusalCode)) throw new DeviceGrantRejectedError(code);
+      // grant_invalid (REFUSAL_CODES): the grant refused, e.g. a handover no
+      // longer pending (services/migrateGrant.ts), and what Servers from before
+      // grant_kind_unsupported answer for an unknown kind.
+      if (code === ("grant_invalid" satisfies RefusalCode)) throw new DeviceGrantRejectedError(code);
+      // refusal-ok: with a grant, the authorize's only other 400s are
+      // clientName's (always "raft-computer" here) and the loopback field's,
+      // so any of them on a loopback request falls back to a device-code
+      // request, as an older Server's answer would.
+      if (loopback) throw new DeviceLoopbackRejectedError(code ?? `http_${res.status}`);
     }
     if (res.status !== 201) {
       throw new Error(`device authorize failed (HTTP ${res.status}) — check --server-url / server version`);
@@ -335,6 +346,8 @@ function parseDeviceTokenResponse(status: number, body: Record<string, unknown> 
     };
   }
   const code = body && typeof body.code === "string" ? (body.code as string) : `http_${status}`;
+  // refusal-ok: RFC 8628 device flow: these `error` values are codes by spec
+  // (the Server sends them as `code` too); authorization_pending is listed.
   if (code === "authorization_pending") return { status: "pending" };
   if (code === "access_denied") return { status: "denied" };
   if (code === "expired_token") return { status: "expired" };
@@ -383,7 +396,7 @@ export type AdoptLegacyResult =
       resumed: boolean;
     }
   | { status: "legacy_key_invalid" }
-  | { status: "legacy_machine_key_migrated" }
+  | LegacyMachineMigrated
   | { status: "auth_required" }
   | AdoptLegacyAccessResult
   | { status: "network_failed"; serverUrl: string }
@@ -435,20 +448,30 @@ export class ComputerAttachClient {
     }
     // A one-time attach token the server refused (invalid / expired / used /
     // for another server): its own codes, never "session expired".
+    // refusal-ok: the codes only pick the local message (ATTACH_APPROVAL_REJECTED);
+    // the Server's sentence has no step yet.
     if (code && code.startsWith("attach_token_")) return { status: "error", code };
+    // refusal-ok: a 401 is the session (honest status).
     if (res.status === 401) return { status: "error", code: "session_invalid" };
     // The server distinguishes "you're a member but lack the manageMachines
     // capability" (requires_admin) from the membership/existence collapse
     // (not_authorized). Surface it so the caller can render "ask an admin"
     // instead of a misleading "you're not a member".
+    // refusal-ok: requires_admin vs not_authorized only picks the local message
+    // and its step (ask an admin); the Server's sentence has no step yet.
     if (res.status === 403) return code === "requires_admin" ? { status: "requires_admin" } : { status: "not_authorized" };
     if (res.status === 404) {
       // Older/disabled servers expose the attach route as a plain 404, but
       // some deployments return 404 with a structured auth/not-found code for
       // unknown slugs. Preserve that as a user-actionable slug/membership
       // error instead of mislabeling it as a disabled Computer surface.
+      // refusal-ok: these codes only pick the local message and its step.
       if (code === "not_authorized" || code === "server_not_found") return { status: "server_not_found" };
-      if (!code || code === "computer_attach_disabled") return { status: "disabled" };
+      // Attach off (computer_attach_disabled), or a Server older than the route
+      // (no code, or unsupported_capability, which Raft's catch-all sends,
+      // so a switched-off route that falls through to it reads as off). A Server
+      // whose catch-all still answers `not_found` stays an error (as before).
+      if (isRouteMissing(res.status, code) || code === "computer_attach_disabled") return { status: "disabled" };
     }
     return { status: "error", code: code ?? `http_${res.status}` };
   }
@@ -490,13 +513,14 @@ export class ComputerAttachClient {
     // A migrate token the server no longer takes (expired / used / revoked):
     // the credential needs renewing, like an expired session.
     if (isMigrateTokenRefusal(code)) return { status: "auth_required" };
+    // refusal-ok: legacy_key_invalid only picks the local message; auth_required is listed.
     if (res.status === 401) {
       if (code === "legacy_key_invalid") return { status: "legacy_key_invalid" };
       if (code === "auth_required") return { status: "auth_required" };
       return { status: "unexpected_response", httpStatus: res.status, ...(code ? { code } : {}) };
     }
     if (res.status === 409 && code === "legacy_machine_key_migrated") {
-      return { status: "legacy_machine_key_migrated" };
+      return parseLegacyMachineMigrated(body);
     }
     const accessResult = classifyAdoptLegacyAccessResponse(res.status, code);
     if (accessResult) return accessResult;
@@ -549,13 +573,14 @@ export class ComputerAttachClient {
     // A migrate token the server no longer takes (expired / used / revoked):
     // the credential needs renewing, like an expired session.
     if (isMigrateTokenRefusal(code)) return { status: "auth_required" };
+    // refusal-ok: legacy_key_invalid only picks the local message; auth_required is listed.
     if (res.status === 401) {
       if (code === "legacy_key_invalid") return { status: "legacy_key_invalid" };
       if (code === "auth_required") return { status: "auth_required" };
       return { status: "unexpected_response", httpStatus: res.status, ...(code ? { code } : {}) };
     }
     if (res.status === 409 && code === "legacy_machine_key_migrated") {
-      return { status: "legacy_machine_key_migrated" };
+      return parseLegacyMachineMigrated(body);
     }
     const accessResult = classifyAdoptLegacyAccessResponse(res.status, code);
     if (accessResult) return accessResult;
@@ -606,12 +631,13 @@ export class ComputerAttachClient {
     // A migrate token the server no longer takes (expired / used / revoked):
     // the credential needs renewing, like an expired session.
     if (isMigrateTokenRefusal(code)) return { status: "auth_required" };
+    // refusal-ok: legacy_key_invalid only picks the local message; auth_required is listed.
     if (res.status === 401) {
       if (code === "auth_required") return { status: "auth_required" };
       return { status: "unexpected_response", httpStatus: res.status, ...(code ? { code } : {}) };
     }
     if (res.status === 409 && code === "legacy_machine_key_migrated") {
-      return { status: "legacy_machine_key_migrated" };
+      return parseLegacyMachineMigrated(body);
     }
     const accessResult = classifyAdoptLegacyAccessResponse(res.status, code);
     if (accessResult) return accessResult;
@@ -647,9 +673,18 @@ export class ComputerAttachClient {
   }
 }
 
-/** A migrate token (`dvmt_*`) the server refused as expired, used or unknown. */
+/**
+ * A migrate token (`dvmt_*`) the server refused as expired, used or unknown
+ * (listed: the caller asks for a new approval once and retries).
+ */
+const MIGRATE_TOKEN_REFUSAL_CODES: ReadonlySet<string> = new Set([
+  "migrate_token_invalid",
+  "migrate_token_expired",
+  "migrate_token_consumed",
+] satisfies RefusalCode[]);
+
 function isMigrateTokenRefusal(code: unknown): boolean {
-  return code === "migrate_token_invalid" || code === "migrate_token_expired" || code === "migrate_token_consumed";
+  return typeof code === "string" && MIGRATE_TOKEN_REFUSAL_CODES.has(code);
 }
 
 // --- Legacy machine roster (RFC v9.9 §X.2) ---
@@ -732,6 +767,7 @@ export class ServersClient {
     return new URL(p, this.baseUrl).toString();
   }
 
+  // refusal-ok (list, me): a 401 is the session (honest status).
   async list(): Promise<UserServersResult> {
     let res: Awaited<ReturnType<typeof fetch>>;
     try {
@@ -892,6 +928,9 @@ export class LegacyMachinesClient {
       return { status: "success", entries };
     }
     if (res.status === 401 || isMigrateTokenRefusal(body?.code)) return { status: "auth_required" };
+    // refusal-ok: 401 session, 403 refused (not a member, a migrate token for
+    // another server, account deletion pending: one message), 404 the roster
+    // off or a Server without it.
     if (res.status === 403) return { status: "not_authorized" };
     if (res.status === 404) return { status: "disabled" };
     const code = body && typeof body.code === "string" ? (body.code as string) : `http_${res.status}`;
@@ -936,6 +975,9 @@ export class LegacyMachinesClient {
       return { status: "success", entries };
     }
     if (res.status === 401 || isMigrateTokenRefusal(body?.code)) return { status: "auth_required" };
+    // refusal-ok: 401 session, 403 refused (not a member, a migrate token for
+    // another server, account deletion pending: one message), 404 the roster
+    // off or a Server without it.
     if (res.status === 403) return { status: "not_authorized" };
     if (res.status === 404) return { status: "disabled" };
     const code = body && typeof body.code === "string" ? (body.code as string) : `http_${res.status}`;
@@ -1007,6 +1049,7 @@ export class ServerMachinesClient {
         .filter((entry): entry is ServerMachineEntry => entry !== null);
       return { status: "success", machines };
     }
+    // refusal-ok: 401 session; 403/404 not a member or no such server, collapsed by the Server.
     if (res.status === 401) return { status: "auth_required" };
     if (res.status === 403 || res.status === 404) return { status: "not_authorized" };
     const code = body && typeof body.code === "string" ? (body.code as string) : `http_${res.status}`;
@@ -1055,6 +1098,7 @@ export class RunnersClient {
       headers: { Authorization: `Bearer ${this.computerApiKey}` },
     });
     const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    // refusal-ok (list, stop): 401/403 the Computer key, 404 no such runner (honest statuses).
     if (res.status === 200 && body && Array.isArray(body.runners)) {
       return {
         status: "success",
@@ -1094,6 +1138,9 @@ export class RunnersClient {
  * a plain 401 means the key itself was refused.
  */
 export function isMachineKeyRouteUnavailable(status: number, body: Record<string, unknown> | null): boolean {
+  // refusal-ok: these machine-key routes answer no 404 of their own, so any
+  // 404 (codeless, not_found or unsupported_capability) is a Server without
+  // the route; auth_policy_unregistered_path is listed.
   return status === 404 || (status === 401 && body?.code === "auth_policy_unregistered_path");
 }
 
@@ -1106,8 +1153,18 @@ export interface ComputerSelf {
   agentCount: number;
 }
 
+/** A pending handover of this Computer to someone (#599 PR B), as GET /internal/computer/self names it. */
+export interface PendingComputerHandover {
+  handoverId: string;
+  computerId: string;
+  /** Who takes it over: their display name (server text: print with oneLine). */
+  toName: string;
+  expiresAt: string;
+}
+
 export type ComputerSelfResult =
-  | { status: "success"; computer: ComputerSelf }
+  /** `pendingHandover`: absent or null when none is pending, or the server is older than handovers. */
+  | { status: "success"; computer: ComputerSelf; pendingHandover?: PendingComputerHandover | null }
   /** An older server without GET /internal/computer/self. */
   | { status: "route_unavailable" }
   | { status: "unauthorized"; code: string }
@@ -1177,10 +1234,12 @@ export class ComputerSelfClient {
               ? Math.max(0, Math.trunc(c.agentCount))
               : 0,
           },
+          pendingHandover: parsePendingHandover(body?.pendingHandover),
         };
       }
       return { status: "error", code: "invalid_response" };
     }
+    // refusal-ok: 401/403 the Computer key (honest statuses); the code goes to the caller's log.
     if (res.status === 401 || res.status === 403) return { status: "unauthorized", code: bodyCode(res.status, body) };
     return { status: "error", code: bodyCode(res.status, body) };
   }
@@ -1212,6 +1271,94 @@ export class ComputerSelfClient {
     }
     return { status: "error", code: bodyCode(res.status, body) };
   }
+
+  /**
+   * POST /internal/computer/handover/accept (#599 PR B): with this key (the
+   * machine's proof) and the designee's handover-bound migrate token. On
+   * success the server has rotated this key: the one returned replaces it, and
+   * this client's key no longer works. Neither key nor token is logged.
+   */
+  async acceptHandover(migrateToken: string): Promise<HandoverAcceptResult> {
+    let res: Awaited<ReturnType<typeof fetch>>;
+    try {
+      res = await computerFetch(this.url("/internal/computer/handover/accept"), {
+        method: "POST",
+        headers: { Authorization: `Bearer ${this.computerApiKey}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ migrateToken }),
+      });
+    } catch {
+      return { status: "error", code: "request_failed" };
+    }
+    const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    if (isMachineKeyRouteUnavailable(res.status, body)) return { status: "route_unavailable" };
+    if (res.status === 201 && body && typeof body.apiKey === "string" && body.apiKey.startsWith("sk_computer_")
+      && typeof body.computerId === "string" && typeof body.machineId === "string" && typeof body.serverId === "string") {
+      return {
+        status: "accepted",
+        apiKey: body.apiKey,
+        computerId: body.computerId,
+        machineId: body.machineId,
+        serverId: body.serverId,
+        runnerCredentialGraceSeconds: typeof body.runnerCredentialGraceSeconds === "number" ? body.runnerCredentialGraceSeconds : 300,
+        registrant: parseHandoverRegistrant(body.registrant),
+      };
+    }
+    // The route's only 409 (handover_not_accepted, every reason alike): any
+    // 409 is the refusal, with or without the code; `error` is its sentence.
+    if (res.status === 409) {
+      return { status: "refused", error: typeof body?.error === "string" ? body.error : "" };
+    }
+    // refusal-ok: 401/403 the Computer key (honest statuses); the code goes to the caller's log.
+    if (res.status === 401 || res.status === 403) return { status: "unauthorized", code: bodyCode(res.status, body) };
+    return { status: "error", code: bodyCode(res.status, body) };
+  }
+}
+
+export type HandoverAcceptResult =
+  | {
+      status: "accepted";
+      apiKey: string;
+      computerId: string;
+      machineId: string;
+      serverId: string;
+      runnerCredentialGraceSeconds: number;
+      /**
+       * The machine row: moved to the designee with what that means (server
+       * sentences), or left with whoever registered it (their name when a
+       * third person). Null from a server that does not say.
+       */
+      registrant: { moved: true; consequences: string[] } | { moved: false; registeredBy: string | null } | null;
+    }
+  /** 409 `handover_not_accepted`: the server's one answer for every reason; `error` is its sentence. */
+  | { status: "refused"; error: string }
+  /** An older server without POST /internal/computer/handover/accept. */
+  | { status: "route_unavailable" }
+  | { status: "unauthorized"; code: string }
+  /** No answer, or one that can't be read: the handover may or may not have committed. */
+  | { status: "error"; code: string };
+
+const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function parseHandoverRegistrant(raw: unknown): Extract<HandoverAcceptResult, { status: "accepted" }>["registrant"] {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  if (r.moved === true) {
+    return { moved: true, consequences: Array.isArray(r.consequences) ? r.consequences.filter((line): line is string => typeof line === "string") : [] };
+  }
+  if (r.moved === false) return { moved: false, registeredBy: typeof r.registeredBy === "string" ? r.registeredBy : null };
+  return null;
+}
+
+function parsePendingHandover(raw: unknown): PendingComputerHandover | null {
+  if (!raw || typeof raw !== "object") return null;
+  const h = raw as Record<string, unknown>;
+  if (typeof h.handoverId !== "string" || !UUID_SHAPE.test(h.handoverId) || typeof h.computerId !== "string" || !UUID_SHAPE.test(h.computerId)) return null;
+  return {
+    handoverId: h.handoverId,
+    computerId: h.computerId,
+    toName: typeof h.toName === "string" ? h.toName : "",
+    expiresAt: typeof h.expiresAt === "string" ? h.expiresAt : "",
+  };
 }
 
 function parseDetachBlockingAgents(raw: unknown[]): DetachBlockingAgent[] {

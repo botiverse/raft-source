@@ -4,9 +4,10 @@ import assert from "node:assert/strict";
 import { createElement } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
-import { vi } from "vitest";
+import { beforeAll, vi } from "vitest";
 
 import { requestServerSelection, ServerAccessDeniedPage, ServerRedirect, ServerResolver } from "../src/App";
+import { loadServerSelector } from "../src/pages/landingPages";
 import { en as enMessages } from "../src/i18n/messages/en";
 import { useMachineStore } from "../src/store/machineStore";
 import { useServerStore } from "../src/store/serverStore";
@@ -69,6 +70,10 @@ function renderNotFoundRoutes() {
   ));
 }
 
+beforeAll(async () => {
+  await loadServerSelector();
+});
+
 afterEach(() => {
   vi.useRealTimers();
   cleanup();
@@ -87,7 +92,8 @@ test("mounted no-access page gives neutral feedback and never redirects on its o
   renderAt("/s/missing", createElement(ServerAccessDeniedPage));
 
   assert.ok(screen.getByRole("heading", { level: 1, name: "Server not found" }));
-  assert.ok(screen.getByText("The link may be out of date, or you haven\u2019t joined this server."));
+  // No line under the title: it named no consequence, audience or way out (raft-ui 0.103 helper text).
+  assert.ok(!screen.queryByText(/out of date/));
   // The client cannot tell "not a member" from "does not exist", so no copy may
   // claim one of them.
   for (const [id, value] of Object.entries(enMessages)) {

@@ -160,7 +160,9 @@ function applyLive(row: ActivityRowState, event: Extract<ActivityRowEvent, { typ
   // Past a mute (RisingWave's muted prefix, #triage:#244): the server's row
   // stays at its last message before the mute. A message that does not
   // mention the viewer changes nothing; a mention lights the @, and moves
-  // only a mention-only row (its position is its highest mention).
+  // only a mention-only row (its position is its highest mention). The same
+  // for a quiet line on a person's task row (step 2c): it never mentions them
+  // here, since a mention makes it their activity (moves).
   if (event.moves === false && !event.mentionsViewer) return keep(row);
   const stays = event.moves === false && !row.mentionOnly;
   if (row.position == null) return reread(row, "null_position");

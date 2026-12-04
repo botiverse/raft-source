@@ -16,6 +16,8 @@ import { ChannelConversionStrip } from "../../../components/channel/ChannelConve
 import type { ChannelConversionController } from "../../../components/channel/useChannelConversionController";
 import { EditChannelDialog } from "../EditChannelDialog";
 import { useChannelStore } from "../../../store/channelStore";
+import { useChannelAuthorityStore, writeChannelAuthorityAnswers } from "../../../store/channelAuthorityStore";
+import { nextPatchSeq } from "../../../store/channelDomain";
 import { useServerStore } from "../../../store/serverStore";
 import { useAuthStore } from "../../../store/authStore";
 import { en as enMessages } from "../../../i18n/messages/en";
@@ -40,17 +42,6 @@ vi.mock("../../../hooks/useServerPermissions", async (importOriginal) => {
     },
   };
 });
-vi.mock("../../../store/serverFeatureFlags", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../../../store/serverFeatureFlags")>();
-  const { EXTERNAL_CHANNELS_FEATURE_FLAG_KEY } = await import("@botiverse/raft-shared");
-  return {
-    ...actual,
-    useServerFeatureFlag: (key: Parameters<typeof actual.useServerFeatureFlag>[0]) => (key === EXTERNAL_CHANNELS_FEATURE_FLAG_KEY
-      ? { enabled: true, resolved: true }
-      : actual.useServerFeatureFlag(key)),
-  };
-});
-
 type Job = NonNullable<ChannelConversionController["job"]>;
 
 function job(overrides: Partial<Job> = {}): Job {
@@ -90,6 +81,7 @@ afterEach(() => {
   controller.current = null;
   useServerStore.setState(useServerStore.getInitialState(), true);
   useChannelStore.setState(useChannelStore.getInitialState(), true);
+  useChannelAuthorityStore.setState({ byChannel: {} });
   useAuthStore.setState({ user: null } as never);
 });
 
@@ -120,6 +112,27 @@ test("100%: three digits fit and the bar reads complete", () => {
   renderStrip();
   assert.equal(screen.getByTestId("channel-conversion-strip-percent").textContent, "100%");
   assert.equal(screen.getByRole("progressbar").getAttribute("aria-valuenow"), "100");
+});
+
+test("online-move phases map onto preserve, verify, and access stages", async () => {
+  const cases = [
+    { phase: "online_move", percent: "45%", currentStage: "preserve" },
+    { phase: "online_cancel", percent: "45%", currentStage: "preserve" },
+    { phase: "online_moved", percent: "82%", currentStage: "verify" },
+    { phase: "online_switched", percent: "95%", currentStage: "access" },
+    { phase: "residual_cleanup", percent: "95%", currentStage: "access" },
+  ] as const;
+  for (const entry of cases) {
+    setController({ job: job({ phase: entry.phase, blocksSending: false }) });
+    renderStrip();
+    assert.equal(screen.getByTestId("channel-conversion-strip-percent").textContent, entry.percent, entry.phase);
+    fireEvent.click(screen.getByTestId("channel-conversion-strip-view"));
+    const popover = await screen.findByTestId("channel-conversion-popover");
+    const current = Array.from(within(popover).getByTestId("channel-conversion-stages").querySelectorAll("li"))
+      .find((li) => li.getAttribute("data-stage-state") === "current");
+    assert.equal(current?.getAttribute("data-stage"), entry.currentStage, entry.phase);
+    cleanup();
+  }
 });
 
 test("View opens the five steps and a Cancel button that asks before it cancels", async () => {
@@ -205,7 +218,7 @@ test("zh-CN: the strip and its View are in Chinese, with a long channel name in 
   const popover = await screen.findByTestId("channel-conversion-popover");
   assert.deepEqual(
     Array.from(within(popover).getByTestId("channel-conversion-stages").querySelectorAll("li"), (li) => li.textContent),
-    ["准备频道", "正在保留消息、文件、消息列和任务", "验证历史", "更新服务器权限", "完成"],
+    ["准备频道", "正在保留消息、文件、消息列和任务…", "验证历史", "更新服务器权限", "完成"],
   );
   fireEvent.click(within(popover).getByTestId("channel-conversion-cancel"));
   await screen.findByText(`#${longName} 将恢复到连接前的样子。`);
@@ -220,10 +233,10 @@ test("the channel details no longer carry the conversion", () => {
     channels: [{
       id: "channel-lobby", serverId: "server-1", name: "lobby", description: "", type: "channel",
       archivedAt: null, jointServers: [], joined: true,
-      channelCapabilities: { editChannelMetadata: true, federateChannels: true },
       conversionJob: job(),
     }],
   } as never);
+  writeChannelAuthorityAnswers([{ id: "channel-lobby", channelCapabilities: { editChannelMetadata: true, federateChannels: true } }], nextPatchSeq());
   render(
     <TestIntlProvider locale="en">
       <MemoryRouter>

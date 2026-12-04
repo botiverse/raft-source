@@ -9,14 +9,3 @@
  * of a dialog) uses this class.
  */
 export const SCRIM_CLASS = "bg-layer-backdrop";
-
-/**
- * A raft-ui overlay opened over the task dialog (TaskDialogShell) from outside
- * its React tree: its portal follows the task dialog's in the document.
- * index.css gives it the nested scrim's colour (the same selector, kept in
- * step); raft-ui's own nesting already covers one rendered inside the task
- * dialog (data-nested).
- */
-export const NESTED_OVER_TASK_DIALOG_SELECTOR =
-  '[data-slot="dialog-portal"]:has(> [data-task-dialog]) ~ * '
-  + ':is([data-slot="dialog-overlay"], [data-slot="alert-dialog-overlay"], [data-slot="drawer-overlay"]):not([data-nested])';

@@ -10,8 +10,12 @@ import {
   DM_REF_PEER_PATTERN,
   createChannelTaskRefRegex,
   createDmTaskRefRegex,
+  createLoungeRefRegex,
+  createLoungeTaskRefRegex,
+  createLoungeThreadRefRegex,
 } from "../../utils/messageReferencePatterns";
 import type { MessageId } from "../../i18n/messages";
+import { AgentLoungeIcon, useLoungeTitle } from "./agentLounge";
 
 // ---------------------------------------------------------------------------
 // Activity-local tokenizer.
@@ -26,9 +30,10 @@ import type { MessageId } from "../../i18n/messages";
 // ref regexes (longest form first so `#c:shortid` isn't shadowed by `#c`).
 // ---------------------------------------------------------------------------
 
-// channel-task | dm-task | channel-thread | dm-thread | channel | dm
-// (alternation order = priority, longest form first so `#c/7` and
-// `#c:shortid` aren't shadowed by `#c`).
+// lounge-task | lounge-thread | lounge | channel-task | dm-task |
+// channel-thread | dm-thread | channel | dm (alternation order = priority,
+// longest form first so `#c/7` and `#c:shortid` aren't shadowed by `#c`, and
+// `lounge:@a:#7` isn't read as `lounge:@a` + a channel `#7`).
 //
 // Built from the SAME exported grammar constants the messageReferencePatterns
 // factories use — one grammar source feeding both the message-body renderer
@@ -36,7 +41,10 @@ import type { MessageId } from "../../i18n/messages";
 // reintroduces the chat/activity drift this shared seam exists to kill
 // (@Bugen review 2026-05-18 #proj-uiux:2921feaf).
 const SCAN = new RegExp(
-  `${createChannelTaskRefRegex().source}` +
+  `${createLoungeTaskRefRegex().source}` +
+    `|${createLoungeThreadRefRegex().source}` +
+    `|${createLoungeRefRegex().source}` +
+    `|${createChannelTaskRefRegex().source}` +
     `|${createDmTaskRefRegex().source}` +
     `|#(${CHANNEL_REF_NAME_PATTERN}):(${THREAD_SHORT_ID_PATTERN})` +
     `|dm:@(${DM_REF_PEER_PATTERN}):(${THREAD_SHORT_ID_PATTERN})` +
@@ -46,12 +54,15 @@ const SCAN = new RegExp(
 );
 
 function partsFromMatch(m: RegExpExecArray): RefParts {
-  if (m[1] !== undefined) return { channelName: m[1], taskNumber: Number(m[2]) };
-  if (m[3] !== undefined) return { dmPeer: m[3], taskNumber: Number(m[4]) };
-  if (m[5] !== undefined) return { channelName: m[5], threadShortId: m[6] };
-  if (m[7] !== undefined) return { dmPeer: m[7], threadShortId: m[8] };
-  if (m[9] !== undefined) return { channelName: m[9] };
-  return { dmPeer: m[10] };
+  if (m[1] !== undefined) return { loungeAgent: m[1], taskNumber: Number(m[2]) };
+  if (m[3] !== undefined) return { loungeAgent: m[3], threadShortId: m[4] };
+  if (m[5] !== undefined) return { loungeAgent: m[5] };
+  if (m[6] !== undefined) return { channelName: m[6], taskNumber: Number(m[7]) };
+  if (m[8] !== undefined) return { dmPeer: m[8], taskNumber: Number(m[9]) };
+  if (m[10] !== undefined) return { channelName: m[10], threadShortId: m[11] };
+  if (m[12] !== undefined) return { dmPeer: m[12], threadShortId: m[13] };
+  if (m[14] !== undefined) return { channelName: m[14] };
+  return { dmPeer: m[15] };
 }
 
 /** Surface a thread-unavailable notice up to AgentActivityLog. Default no-op
@@ -70,10 +81,21 @@ export function ThreadRefNoticeProvider({
   );
 }
 
+/** A Lounge ref's text: the Lounge's glyph and title, then what the ref adds (`:shortid`, `:#7`). */
+function LoungeRefLabel({ agentId, suffix }: { agentId: string; suffix: string }) {
+  const title = useLoungeTitle(agentId);
+  return (
+    <>
+      <AgentLoungeIcon width={12} height={12} className="shrink-0" aria-hidden="true" />
+      {title}{suffix}
+    </>
+  );
+}
+
 function RefToken({ resolved }: { resolved: ResolvedRef }) {
   const [busy, setBusy] = useState(false);
-  // Thread and task refs open a conversation in place (link); channel/DM refs navigate (accent).
-  const variant = resolved.kind === "channel" || resolved.kind === "dm" ? "accent" : "link";
+  // Thread and task refs open a conversation in place (link); channel/DM/Lounge refs navigate (accent).
+  const variant = resolved.kind === "channel" || resolved.kind === "dm" || resolved.kind === "lounge" ? "accent" : "link";
 
   // Reuse the exact chat ref affordance recipe — no new link visual language.
   // Thread refs = cyan (matches MessageItem thread refs), channel/DM = pink
@@ -98,7 +120,7 @@ function RefToken({ resolved }: { resolved: ResolvedRef }) {
       variant={variant}
       render={
         <a href="#" >
-          {resolved.label}
+          {resolved.lounge ? <LoungeRefLabel agentId={resolved.lounge.agentId} suffix={resolved.lounge.suffix} /> : resolved.label}
         </a>}
       role="link"
       aria-busy={busy}

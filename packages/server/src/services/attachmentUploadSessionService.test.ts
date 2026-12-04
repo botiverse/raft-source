@@ -1,5 +1,4 @@
-import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
+import { dbTestEveryCase as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
@@ -38,7 +37,6 @@ import { linkAttachmentsToMessageWithExecutor } from "./attachmentLinkingService
 
 
 afterEach(async () => {
-  await closeTestDatabase();
   resetStorageForTests();
 });
 
@@ -68,7 +66,6 @@ class FakeDirectStorage implements StorageBackend {
 }
 
 async function fixture() {
-  await openTestDatabase("pglite://");
   const [owner] = await getDb().insert(users).values({
     email: `direct-${randomUUID()}@slock.test`,
     name: `direct-${randomUUID().slice(0, 8)}`,

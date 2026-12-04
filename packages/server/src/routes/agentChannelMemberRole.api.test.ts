@@ -12,7 +12,7 @@ import { createAgent } from "../services/agentService";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { updateAgentScopes } from "../services/agentScopesService";
 import { addAgent, addHuman, createChannel } from "../services/channelService";
-import { createServer, headers, installFakeIo, seedUser } from "./channels.api.fixtures";
+import { createServer, headers, installFakeIo, seedUser, fetchWithRetiredJointEntry } from "./channels.api.fixtures";
 
 // An agent changes a channel member's channel role on its own authority
 // (POST /internal/agent-api/channels/member-role, `raft channel set-role`;
@@ -217,7 +217,7 @@ test("on a joint channel only the host's admin agent changes roles; another serv
   const hostServer = await createServer("agent-role-joint host", `agent-role-joint-host-${suffix}`, hostOwner.id);
   const targetServer = await createServer("agent-role-joint target", `agent-role-joint-target-${suffix}`, targetOwner.id);
   const channelName = `agent-role-joint-${suffix}`;
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(await tokenForHuman(hostOwner.email), hostServer.id),
     body: JSON.stringify({ name: channelName, visibility: "joint", targetServerSlug: targetServer.slug, invitedPeople: [`@${targetOwner.name}`] }),

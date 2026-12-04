@@ -19,7 +19,9 @@ import {
   DescriptionList,
   DescriptionTerm,
   Text,
+  helperText,
 } from "@botiverse/raft-ui";
+import type { HelperText } from "@botiverse/raft-ui";
 import type { DesktopComputerDiagnosticsReport } from "@botiverse/raft-shared";
 import type { LocalComputerHost } from "./useLocalComputerHost";
 import { TechnicalDetails } from "./thisDeviceParts";
@@ -30,13 +32,13 @@ export interface DiagnosticsState {
   failed: boolean;
 }
 
-/** One troubleshooting step: what it does, and its button. */
-function Step({ title, description, children, testId }: { title: string; description: string; children: ReactNode; testId?: string }) {
+/** One troubleshooting step: its name, a helper line where it has a reason, and its button. */
+function Step({ title, description, children, testId }: { title: string; description?: HelperText; children: ReactNode; testId?: string }) {
   return (
     <div className="flex flex-wrap items-center justify-between gap-3" data-testid={testId}>
       <div className="min-w-0 flex-1">
         <Text.Sans size="body" className="block">{title}</Text.Sans>
-        <Text.Sans size="caption" variant="muted" className="block">{description}</Text.Sans>
+        {description ? <Text.Sans size="caption" variant="muted" className="block">{description}</Text.Sans> : null}
       </div>
       {/* Wraps (and stacks) where the panel is narrow, never runs off its edge. */}
       <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">{children}</div>
@@ -73,7 +75,8 @@ export function DiagnosticsResult({ report }: { report: DesktopComputerDiagnosti
         ) : null}
       </DescriptionList>
       {report.cleaned ? (
-        <Text.Sans size="caption" variant="muted" className="mt-2 block">
+        // What the clean-up did: a result, not helper text.
+        <Text.Sans size="caption" role="status" className="mt-2 block">
           {formatMessage({ id: "computerHost.thisDevice.diagnostics.cleaned" }, { count: report.cleaned.removed })}
         </Text.Sans>
       ) : null}
@@ -113,7 +116,6 @@ export function ThisDeviceTroubleshoot({ host, diagnostics, onRunDiagnostics, mi
       {host.openComputerLogs || host.openDesktopLogs ? (
         <Step
           title={formatMessage({ id: "computerHost.thisDevice.troubleshoot.logsTitle" })}
-          description={formatMessage({ id: "computerHost.thisDevice.troubleshoot.logsBody" })}
         >
           {host.openComputerLogs ? (
             <Button variant="outline" size="md" onClick={host.openComputerLogs} data-computer-op="open-logs">
@@ -132,8 +134,8 @@ export function ThisDeviceTroubleshoot({ host, diagnostics, onRunDiagnostics, mi
           <Step
             title={formatMessage({ id: "computerHost.thisDevice.troubleshoot.diagnosticsTitle" })}
             description={diagnosticsMissing
-              ? formatMessage({ id: "computerHost.thisDevice.notice.updateRequiredTitle" }, { features: missingFeaturesText(["diagnostics"], intl) })
-              : formatMessage({ id: "computerHost.thisDevice.troubleshoot.diagnosticsBody" })}
+              ? helperText(formatMessage({ id: "computerHost.thisDevice.notice.updateRequiredTitle" }, { features: missingFeaturesText(["diagnostics"], intl) }), { why: "recovery", about: "diagnostics" })
+              : helperText(formatMessage({ id: "computerHost.thisDevice.troubleshoot.diagnosticsBody" }), { why: "audience", about: "diagnostics" })}
           >
             {diagnosticsMissing ? null : <Button
               variant="outline"
@@ -154,7 +156,7 @@ export function ThisDeviceTroubleshoot({ host, diagnostics, onRunDiagnostics, mi
           </Step>
           {diagnostics.failed ? (
             <Banner status="warning" size="sm" className="mt-2">
-              <BannerDescription>{formatMessage({ id: "computerHost.thisDevice.diagnostics.couldNotRun" })}</BannerDescription>
+              <BannerDescription>{helperText(formatMessage({ id: "computerHost.thisDevice.diagnostics.couldNotRun" }), { why: "recovery", about: "diagnostics" })}</BannerDescription>
             </Banner>
           ) : null}
           {diagnostics.report ? <DiagnosticsResult report={diagnostics.report} /> : null}

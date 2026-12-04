@@ -6,7 +6,7 @@ import { AgentUsageStates } from "./AgentUsageStates";
 import { MembersUsageStates } from "./MembersUsageStates";
 import "../../src/index.css";
 
-// The agent panel's Usage tab (agent_usage_v0) drawn with the real
+// The agent panel's Usage tab drawn with the real
 // component on the fixture (agentUsageFixture.ts) and no server, for local
 // screenshots: ?agent=codex|mixed|claude&mode=light|dark; Members › Agents ›
 // Usage with ?view=members&width=<px>.

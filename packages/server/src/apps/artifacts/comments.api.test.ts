@@ -16,6 +16,8 @@ import { createAgent } from "../../services/agentService";
 import { AGENT_API_KEY_HMAC_SECRET_ENV, mintAgentCredential } from "../../services/agentCredentialService";
 import { addAgent, addHuman, createChannel, removeAgent } from "../../services/channelService";
 import { WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY } from "../../services/featureFlagService";
+import { INBOX_ITEMS_LAUNCH_AT_ENV, listAgentAppItemGroups } from "../../services/agentInboxItems";
+import { __resetInboxItemsLaunchWarningsForTests, inboxItemsLaunch } from "../../services/inboxItemsLaunch";
 import { OBJECT_EVENT_RETENTION_MS, pruneObjectEvents } from "../../services/objectEventRetention";
 import { createApiTest } from "../../test/integration/apiTest";
 import { seedJointChannel } from "../../test/integration/jointFixture";
@@ -378,6 +380,31 @@ test("an annotation anchor's section (Porthole P152) from an agent: kept cleaned
   const reply = await comment(app, world.keys.b, id, { body: "the 10-K", replyTo: posted.body.comment.id });
   assert.equal(reply.status, 201, JSON.stringify(reply.body));
   assert.deepEqual(reply.body.comment.anchor, kept);
+});
+
+test("where in the page a comment was written (Porthole P155 `place`) to an agent: listed where known; an agent's own has none, a reply has its thread's", async ({ app, seed }) => {
+  const world = await seedWorld(seed, app);
+  const id = await createSite(world, app);
+  await read(app, world.keys.b, id);
+  const element = { type: "annotation", data: { kind: "element", label: "h2 Pricing", selectors: [{ type: "CssSelector", value: "#pricing > h2" }] } };
+  // An agent tells no page: a `place` it sends is not kept.
+  const own = await comment(app, world.keys.b, id, { body: "which source?", path: "a.html", anchor: element, place: { page: "./a.html" } });
+  assert.equal(own.status, 201, JSON.stringify(own.body));
+  assert.equal(own.body.comment.place, undefined);
+  const [row] = await getDb().select().from(artifactComments).where(eq(artifactComments.id, own.body.comment.id));
+  assert.equal(row!.place, null);
+  // A person's comment from the web keeps one (web.api.test.ts); here it is set as kept.
+  await getDb().update(artifactComments).set({ place: { page: "b.html", hash: "#pricing" } }).where(eq(artifactComments.id, row!.id));
+  const listed = await call(app.baseUrl, "GET", `/artifacts/${id}/comments?all=1`, world.keys.a);
+  assert.deepEqual(listed.body.comments.find((c: { id: string }) => c.id === row!.id).place, { page: "b.html", hash: "#pricing" });
+  // A reply without a path is at its parent's place, in the page it was written at.
+  const reply = await comment(app, world.keys.b, id, { body: "the 10-K", replyTo: row!.id });
+  assert.equal(reply.status, 201, JSON.stringify(reply.body));
+  assert.deepEqual([reply.body.comment.anchor, reply.body.comment.place], [element, { page: "b.html", hash: "#pricing" }]);
+  // A reply with a path of its own is somewhere else: no page.
+  const elsewhere = await comment(app, world.keys.b, id, { body: "and here", path: "a.html", replyTo: row!.id });
+  assert.equal(elsewhere.status, 201, JSON.stringify(elsewhere.body));
+  assert.equal(elsewhere.body.comment.place, undefined);
 });
 
 // Only its owner finds a personal assistant (agentFindableBy): another agent
@@ -1351,4 +1378,109 @@ test("acting on the Artifact consumes its notices to the agent once it has seen 
   assert.equal((await comment(app, world.keys.a, id, { body: "thanks" })).status, 201);
   const toB = (await eventsOf(world.agentB.id)).filter((event) => event.objectRef === id);
   assert.ok(toB.length > 0 && toB.every((event) => event.consumedVia === null), "A acting consumes nothing of B's");
+});
+
+// #proj-apps:#101 (RFC 081 §15.10.5): `POST /inbox/app-follow` on `app:system.artifacts/<ref>`
+// and `PUT|DELETE /artifacts/:artifact/subscription` share `app_artifacts.subscriptions`,
+// normalize link short ids to canonical `pt_<uuid>`, and withdraw unread queued notices on unfollow
+// while still letting later @mentions through.
+test("inbox/app-follow on app:system.artifacts/<ref> shares artifact_subscriptions with follow/unfollow and withdraws unread notices on unfollow", async ({ app, seed }) => {
+  __resetInboxItemsLaunchWarningsForTests();
+  vi.stubEnv(INBOX_ITEMS_LAUNCH_AT_ENV, "2026-01-01T00:00:00.000Z");
+  const world = await seedWorld(seed, app);
+  const id = await createSite(world, app);
+  const shortId = artifactLinkId(asArtifactId(id));
+  const inboxFollow = (apiKey: string, target: string, following: boolean) =>
+    call(app.baseUrl, "POST", "/inbox/app-follow", apiKey, { target, following });
+  const inboxMute = (apiKey: string, target: string, muted: boolean) =>
+    call(app.baseUrl, "POST", "/inbox/app-mute", apiKey, { target, muted });
+  const listedFor = async (agentId: string) =>
+    (await listAgentAppItemGroups({ agentId, launch: inboxItemsLaunch()! })).map((group) => group[0]!.event.objectRef);
+
+  await read(app, world.keys.b, id);
+  assert.equal((await comment(app, world.keys.b, id, { body: "first follower notice" })).status, 201);
+  assert.deepEqual(await listedFor(world.agentA.id), [id], "listed before unfollow");
+
+  // Unfollowing via `inbox/app-follow` updates `artifact_subscriptions` and withdraws unread notices.
+  const stopped = await inboxFollow(world.keys.a, `app:system.artifacts/${id}`, false);
+  assert.equal(stopped.status, 200, JSON.stringify(stopped.body));
+  assert.deepEqual(stopped.body, { ok: true, target: `app:system.artifacts/${id}`, following: false, changed: true, applied: true });
+  assert.notEqual((await subscriptionOf(id, world.agentA.id))!.unsubscribedAt, null);
+  assert.deepEqual(await listedFor(world.agentA.id), [], "unfollowed item leaves inbox check");
+  const [withdrawnEvent] = (await eventsOf(world.agentA.id)).filter((event) => event.objectRef === id);
+  assert.equal(withdrawnEvent!.status, "expired");
+
+  // Idempotent repeat answers `changed: false`.
+  const stoppedAgain = await inboxFollow(world.keys.a, `app:system.artifacts/${id}`, false);
+  assert.equal(stoppedAgain.status, 200);
+  assert.equal(stoppedAgain.body.changed, false);
+
+  // Follower comments no longer reach A, while a direct @mention still reaches A and lists in inbox check.
+  assert.deepEqual((await comment(app, world.keys.b, id, { body: "ignored follower comment" })).body.notified, []);
+  assert.deepEqual(await listedFor(world.agentA.id), []);
+  const mentioned = await comment(app, world.keys.b, id, { body: `hey @${world.agentA.name}` });
+  assert.equal(mentioned.status, 201);
+  assert.deepEqual(mentioned.body.notified, [{ actor: { type: "agent", name: world.agentA.name }, reason: "mentioned" }]);
+  assert.deepEqual(await listedFor(world.agentA.id), [id], "a later @mention still lists");
+
+  // Re-following via link short id normalizes `target` to canonical `pt_<uuid>` and clears `unsubscribedAt`.
+  await read(app, world.keys.a, id);
+  const refollowed = await inboxFollow(world.keys.a, `app:system.artifacts/${shortId}`, true);
+  assert.equal(refollowed.status, 200, JSON.stringify(refollowed.body));
+  assert.deepEqual(refollowed.body, { ok: true, target: `app:system.artifacts/${id}`, following: true, changed: true, applied: true });
+  assert.equal((await subscriptionOf(id, world.agentA.id))!.unsubscribedAt, null);
+  assert.equal((await inboxFollow(world.keys.a, `app:system.artifacts/${id}`, true)).body.changed, false);
+
+  // `DELETE /artifacts/:id/subscription` (`raft artifact unfollow`) withdraws unread follower notices too and shares state.
+  await read(app, world.keys.b, id);
+  assert.equal((await comment(app, world.keys.b, id, { body: "welcome back follower" })).status, 201);
+  assert.deepEqual(await listedFor(world.agentA.id), [id]);
+  assert.equal((await unfollow(app, world.keys.a, id)).status, 200);
+  assert.deepEqual(await listedFor(world.agentA.id), [], "artifact unfollow also withdraws unread follower notices");
+  assert.equal((await inboxFollow(world.keys.a, `app:system.artifacts/${id}`, false)).body.changed, false, "already unfollowed via artifact route");
+
+  // Unfollowing when BOTH a follower notice and an unread @mention are waiting withdraws the follower notice
+  // (`status = 'expired'`) while keeping the unread @mention listed in inbox check (rule b parity, #proj-apps:#101).
+  assert.equal((await inboxFollow(world.keys.a, `app:system.artifacts/${id}`, true)).status, 200);
+  await read(app, world.keys.a, id);
+  await read(app, world.keys.b, id);
+  assert.equal((await comment(app, world.keys.b, id, { body: "ordinary follower update" })).status, 201);
+  assert.equal((await comment(app, world.keys.b, id, { body: `need your reply @${world.agentA.name}` })).status, 201);
+  const groupsBefore = await listAgentAppItemGroups({ agentId: world.agentA.id, launch: inboxItemsLaunch()! });
+  assert.equal(groupsBefore.length, 1);
+  assert.equal(groupsBefore[0]!.length, 2, "both follower notice and @mention unread before unfollow");
+
+  assert.equal((await inboxFollow(world.keys.a, `app:system.artifacts/${id}`, false)).status, 200);
+  const groupsAfter = await listAgentAppItemGroups({ agentId: world.agentA.id, launch: inboxItemsLaunch()! });
+  assert.equal(groupsAfter.length, 1, "item stays listed because the unread @mention remains");
+  assert.equal(groupsAfter[0]!.length, 1, "only the unread @mention remains; the follower notice was withdrawn");
+  assert.equal(((groupsAfter[0]![0]!.event.payload as { app_event?: { reason?: string } }).app_event)?.reason, "mentioned");
+  await read(app, world.keys.a, id);
+  assert.deepEqual(await listedFor(world.agentA.id), [], "reading consumes the remaining @mention");
+
+  // Visibility, bare target, title non-lookup, topic mute, and public outsider rules.
+  const invisible = await inboxFollow(world.keys.out, `app:system.artifacts/${id}`, true);
+  assert.equal(invisible.status, 404);
+  assert.equal(invisible.body.code, "NOT_VISIBLE");
+  assert.equal(invisible.body.suggestedNextAction, "raft artifact list");
+  const byTitle = await inboxFollow(world.keys.a, "app:system.artifacts/Site", true);
+  assert.equal(byTitle.status, 404);
+  assert.equal(byTitle.body.code, "NOT_VISIBLE");
+  const bare = await inboxFollow(world.keys.a, "app:system.artifacts", false);
+  assert.equal(bare.status, 400);
+  assert.equal(bare.body.code, "APP_TOPIC_REQUIRED");
+  assert.equal(bare.body.suggestedNextAction, "raft inbox check");
+  const topicMute = await inboxMute(world.keys.a, `app:system.artifacts/${id}`, true);
+  assert.equal(topicMute.status, 400);
+  assert.equal(topicMute.body.code, "APP_MUTE_WHOLE_APP");
+  assert.equal(topicMute.body.suggestedNextAction, `raft thread unfollow --target "app:system.artifacts/${id}"`);
+
+  // Public Artifact seen from another server: follow refuses 403 FORBIDDEN, unfollow is a no-op (`changed: false`).
+  await getDb().update(artifactItems).set({ homeKind: "public", homeChannelId: null }).where(eq(artifactItems.id, id));
+  const outsiderFollow = await inboxFollow(world.keys.peer, `app:system.artifacts/${id}`, true);
+  assert.equal(outsiderFollow.status, 403);
+  assert.equal(outsiderFollow.body.code, "FORBIDDEN");
+  const outsiderUnfollow = await inboxFollow(world.keys.peer, `app:system.artifacts/${id}`, false);
+  assert.equal(outsiderUnfollow.status, 200);
+  assert.deepEqual(outsiderUnfollow.body, { ok: true, target: `app:system.artifacts/${id}`, following: false, changed: false, applied: true });
 });

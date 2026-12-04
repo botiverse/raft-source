@@ -22,7 +22,12 @@
  * Outcomes (§10.13):
  *   201 success                          → { apiKey, computerId, machineId, serverId, resumed }
  *   401 legacy_key_invalid               → unknown / wrong-server / malformed key
- *   409 legacy_machine_key_migrated      → already migrated (canonical concurrent loser)
+ *   409 legacy_machine_key_migrated      → already migrated (canonical concurrent loser). Adds
+ *                                          `reason`: computer_revoked (every Computer of the
+ *                                          machine revoked) / attached_by_other (a live Computer
+ *                                          someone else attached); `detail` (names, revokedAt,
+ *                                          agentCount, canReattach) only for a member's roster /
+ *                                          daemon-id selection, never a raw key replay
  *   403 not_authorized                   → user not a member of machine's server
  *   403 requires_admin                    → member lacks registerMachines (owner/admin)
  *   404 legacy_machine_not_found          → daemon-id row absent from target Server
@@ -57,6 +62,7 @@ import {
   notifyComputerKeyReplacedByOther,
   notifyLegacyMachineMovedByOther,
 } from "../services/computerAdoptionService";
+import { legacyMachineMigratedMessage } from "../services/legacyMachineMigratedRefusal";
 import { isDeviceAuthSurfaceEnabled, notifyDeviceSessionAction } from "../services/deviceAuthService";
 import { sendDeviceGrantNotice } from "../services/deviceLoginGrantService";
 import { addTraceEvent } from "../tracing/semanticTrace";
@@ -68,19 +74,18 @@ import { refuseWithoutRecentSecondFactor } from "./secondFactor";
 
 export const computerAdoptRouter: RouterType = Router();
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 computerAdoptRouter.post("/adopt-legacy", migrateTokenOrUserAuth, async (req, res) => {
   if (!isDeviceAuthSurfaceEnabled()) {
-    res.status(404).json({
-      error: "Computer legacy adoption is not enabled",
-      code: "computer_adopt_disabled",
-    });
+    refuse(res, 404, { code: "computer_adopt_disabled", error: "Adopting legacy machines is not enabled on this server.", suggestedNextAction: "Ask whoever runs this Raft server to turn on device login." });
     return;
   }
   try {
     const grant = migrateGrantOf(req);
     const userId = grant ? grant.approverUserId : req.userId;
     if (!userId) {
-      res.status(401).json({ error: "Authentication required", code: "auth_required" });
+      refuse(res, 401, { code: "auth_required", error: "Authentication required" });
       return;
     }
     const body = (req.body ?? {}) as {
@@ -105,9 +110,9 @@ computerAdoptRouter.post("/adopt-legacy", migrateTokenOrUserAuth, async (req, re
       typeof body.daemonId === "string" &&
       body.daemonId.length > 0;
     if (!hasRawLegacyKey && !hasRosterIdentity && !hasDaemonIdentity) {
-      res.status(400).json({
-        error: "legacyApiKey, fingerprint roster identity, or daemonId identity is required",
+      refuse(res, 400, {
         code: "legacy_api_key_required",
+        error: "legacyApiKey, fingerprint roster identity, or daemonId identity is required",
       });
       return;
     }
@@ -128,7 +133,7 @@ computerAdoptRouter.post("/adopt-legacy", migrateTokenOrUserAuth, async (req, re
     let name: string | undefined;
     if (body.name !== undefined && body.name !== null) {
       if (typeof body.name !== "string" || body.name.length === 0 || body.name.length > 200) {
-        res.status(400).json({ error: "name must be a non-empty string up to 200 chars", code: "name_invalid" });
+        refuse(res, 400, { code: "name_invalid", error: "name must be a non-empty string up to 200 chars" });
         return;
       }
       name = body.name;
@@ -173,6 +178,26 @@ computerAdoptRouter.post("/adopt-legacy", migrateTokenOrUserAuth, async (req, re
         webSessionFamilyId,
       });
 
+    // #triage:#602 B6: one event per adoption the service decided, refused or not, so a refused
+    // `setup --machine` is on record by server and machine instead of only in the user's terminal.
+    // Ids, closed codes and how the approver authenticated; never a key, token or fingerprint.
+    const selection = hasRosterIdentity ? "roster" : hasDaemonIdentity ? "daemon_id" : "raw_key";
+    addTraceEvent("computer.adoption_attempted", {
+      selection,
+      via: grant ? "migrate_grant" : deviceSessionFamilyId ? "device_session" : "web_session",
+      ...(grant ? { grant_id: grant.id } : {}),
+      approver_user_id: userId,
+      outcome: result.ok ? "adopted" : "refused",
+      ...(result.ok
+        ? { resumed: result.resumed, machine_id: result.machineId, computer_id: result.computerId, server_id: result.serverId }
+        : {
+          code: result.code,
+          ...(result.code === "legacy_machine_key_migrated" && result.refusal.reason ? { reason: result.refusal.reason } : {}),
+          // Caller-supplied: only a well-formed id goes on the trace.
+          ...(selection === "daemon_id" && UUID_RE.test(body.daemonId as string) ? { requested_machine_id: body.daemonId as string } : {}),
+        }),
+    });
+
     if (!result.ok) {
       if (isMigrateTokenFailure(result.code)) {
         addTraceEvent("auth.device.grant.migrate_rejected", { reason: result.code, ...(grant ? { grant_id: grant.id } : {}) });
@@ -181,30 +206,33 @@ computerAdoptRouter.post("/adopt-legacy", migrateTokenOrUserAuth, async (req, re
       }
       switch (result.code) {
         case "legacy_key_invalid":
-          res.status(401).json({ error: "Invalid legacy machine key", code: "legacy_key_invalid" });
+          refuse(res, 401, { code: "legacy_key_invalid", error: "Invalid legacy machine key" });
           return;
         case "legacy_machine_key_migrated":
+          // The code stays (older CLIs act on it); `reason` and `detail` are additive.
+          // refusal-ok: top-level `reason` and `detail` are read by raft-computer (computer/src/lib/adoptLegacyResponse.ts parseLegacyMachineMigrated)
           res.status(409).json({
-            error: "This machine has already been migrated to a Computer attachment",
+            error: legacyMachineMigratedMessage(result.refusal),
             code: "legacy_machine_key_migrated",
+            ...(result.refusal.reason ? { reason: result.refusal.reason } : {}),
+            ...(result.refusal.detail ? { detail: result.refusal.detail } : {}),
           });
           return;
         case "legacy_machine_not_found":
-          res.status(404).json({
-            error: "Legacy machine was not found on this server",
+          refuse(res, 404, {
             code: "legacy_machine_not_found",
+            error: "This legacy machine isn't on this server.",
+            suggestedNextAction: "Open the server's Computers page, copy the machine's current Migrate command, and run that.",
           });
           return;
         case "not_authorized":
-          res.status(403).json({
-            error: "Not authorized to adopt this machine",
-            code: "not_authorized",
-          });
+          refuse(res, 403, { code: "not_authorized", error: "Not authorized to adopt this machine.", suggestedNextAction: "Adopt it with an account that belongs to the machine's server." });
           return;
         case "requires_admin":
-          res.status(403).json({
-            error: "Adopting a Computer requires the admin or owner role on this server",
+          refuse(res, 403, {
             code: "requires_admin",
+            error: "Adopting a Computer requires the admin or owner role on this server.",
+            suggestedNextAction: "Ask a server owner or admin to adopt this machine, or to make you an admin.",
           });
           return;
         case "session_revoked":

@@ -15,7 +15,6 @@ import { messages, objectEvents, thirdPartyAgentEvents } from "../../db/schema";
 import { AgentOrchestrator } from "../../services/agentOrchestrator";
 import { createAgent } from "../../services/agentService";
 import { openOrCreateAgentLounge } from "../../services/agentLoungeService";
-import { AGENT_LOUNGE_PLACEMENT_REFUSAL } from "../../platform/conversations";
 import { AGENT_API_KEY_HMAC_SECRET_ENV, mintAgentCredential } from "../../services/agentCredentialService";
 import { addAgent, addHuman, createChannel, findOrCreateDM } from "../../services/channelService";
 import { WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY } from "../../services/featureFlagService";
@@ -24,7 +23,7 @@ import { appOperationsTotal } from "../../metrics";
 import { refusalBody, type RefusalInput } from "../../platform/refusals";
 import { createApiTest } from "../../test/integration/apiTest";
 import type { createSeed } from "../../test/integration/seed";
-import { ARTIFACTS_NOT_ENABLED, notVisible as notVisibleRefusal, notVisibleTitle, storageUnavailable, takePartForbiddenError, TARGET_IS_TASK_ERROR, TARGET_NOT_FOUND_ERROR, targetNotFound, versionNotFound } from "./apiCommon";
+import { ARTIFACTS_NOT_ENABLED, notVisible as notVisibleRefusal, notVisibleTitle, storageUnavailable, takePartForbiddenError, TARGET_NOT_FOUND_ERROR, targetNotFound, versionNotFound } from "./apiCommon";
 import { pruneUnreferencedArtifactBlobs, storeBlob } from "./blobs";
 import { __setArtifactR2StoreForTests, type ArtifactR2Store } from "./blobStore";
 import { TITLE_REQUIRED_ERROR } from "./publish";
@@ -42,6 +41,7 @@ import {
   artifactVersionTexts,
 } from "./schema";
 import { __answerFlagForTests } from "../../services/deploymentAnsweredFlags";
+import { waitForRequestSpans } from "../../test/handlerTraceEvents";
 
 const test = createApiTest();
 
@@ -376,34 +376,53 @@ test("create: a channel or DM thread target homes the artifact in its conversati
   }
 });
 
-// A task ref (`#channel:#7`, `dm:@peer:#7`) is no conversation, so no home: the 404 says that and
-// names the conversation the ref names, not "no conversation you can see" and the channel list
-// (the agent may well see the task). By the ref's shape alone: the same for a task that doesn't exist.
-test("create: a task ref as the target is refused as a task that can't be a home, with its conversation as the target to use", async ({ app, seed }) => {
+// A task ref (`#channel:#7`, `dm:@peer:#7`, `lounge:@agent:#7`) is stripped by syntax alone to its
+// parent conversation (never looking up the task): push homes in the parent conversation and list
+// filters by it (echoing `homeFromTask`), while an invisible parent conversation answers the same
+// uniform 404 TARGET_NOT_FOUND as any other unknown target.
+test("create and list: a task ref as the target homes in and lists its parent conversation without looking up the task", async ({ app, seed }) => {
   const world = await seedWorld(seed);
   try {
     const pub = `#${world.channels.pub.name}`;
-    const items = async () => (await getDb().select().from(artifactItems).where(eq(artifactItems.homeChannelId, world.channels.pub.id))).length;
-    const task = await publish(app, world.keys.a, { target: `${pub}:#26`, title: "Demo", files: [text("x.md", "# x")] });
-    assert.deepEqual(task, {
-      status: 404,
-      body: refusal({ code: "TARGET_NOT_FOUND", error: TARGET_IS_TASK_ERROR, next: RAFT_HINTS.artifactPublish({ target: pub }), details: { target: `${pub}:#26` } }),
-    });
-    assert.equal(task.body.suggestedNextAction, `raft artifact push <dir> --target "${pub}"`);
-    const dmTask = await publish(app, world.keys.a, { target: `dm:@${world.owner.name}:#3`, title: "Demo", files: [text("x.md", "# x")] });
-    assert.equal(dmTask.status, 404);
-    assert.equal(dmTask.body.error, TARGET_IS_TASK_ERROR);
-    assert.equal(dmTask.body.suggestedNextAction, `raft artifact push <dir> --target "dm:@${world.owner.name}"`);
-    // The list's target: the same sentence, the step lists the task's conversation.
+    const priv = `#${world.channels.priv.name}`;
+    // Task #26 does not exist: syntax-only strip still homes in #pub.
+    const pushed = await publish(app, world.keys.a, { target: `${pub}:#26`, title: "From task", files: [text("x.md", "# x")] });
+    assert.equal(pushed.status, 201);
+    assert.equal(pushed.body.artifact.home.kind, "conversation");
+    assert.equal(pushed.body.artifact.home.conversation.id, world.channels.pub.id);
+    assert.equal(pushed.body.artifact.home.conversation.target, pub);
+
+    // DM task ref homes in the DM once the DM exists; before it exists, uniform 404.
+    const dmTarget = `dm:@${world.owner.name}`;
+    const dmMissing = await publish(app, world.keys.a, { target: `${dmTarget}:#3`, title: "From DM task", files: [text("x.md", "# x")] });
+    assert.deepEqual(dmMissing, { status: 404, body: wire(targetNotFound({ target: `${dmTarget}:#3` }).body) });
+    await findOrCreateDM(world.server.id, world.owner.id, world.agentA.id);
+    const dmPushed = await publish(app, world.keys.a, { target: `${dmTarget}:#3`, title: "From DM task", files: [text("x.md", "# x")] });
+    assert.equal(dmPushed.status, 201);
+    assert.equal(dmPushed.body.artifact.home.kind, "conversation");
+    assert.equal(dmPushed.body.artifact.home.conversation.target, dmTarget);
+
+    // List with a task ref returns the parent conversation's artifacts and echoes `homeFromTask`.
     const listed = await call(app.baseUrl, "GET", `/artifacts?target=${encodeURIComponent(`${pub}:#26`)}`, world.keys.a);
-    assert.deepEqual(listed, {
-      status: 404,
-      body: refusal({ code: "TARGET_NOT_FOUND", error: TARGET_IS_TASK_ERROR, next: RAFT_HINTS.artifactList({ target: pub }), details: { target: `${pub}:#26` } }),
+    assert.equal(listed.status, 200);
+    assert.deepEqual(listed.body.artifacts.map((row: { id: string }) => row.id), [pushed.body.artifact.id]);
+    assert.deepEqual(listed.body.target, {
+      target: pub,
+      conversationId: world.channels.pub.id,
+      homeFromThread: null,
+      homeFromTask: `${pub}:#26`,
     });
-    // Anything else that names no conversation reads as before.
-    const none = await publish(app, world.keys.a, { target: "#no-such-channel", title: "Demo", files: [text("x.md", "# x")] });
+
+    // Invisible parent conversation (private channel the agent isn't in, or nonexistent channel):
+    // uniform 404 TARGET_NOT_FOUND, revealing nothing about the channel or task.
+    const hiddenPush = await publish(app, world.keys.out, { target: `${priv}:#26`, title: "Hidden", files: [text("x.md", "# x")] });
+    assert.deepEqual(hiddenPush, { status: 404, body: wire(targetNotFound({ target: `${priv}:#26` }).body) });
+    const hiddenList = await call(app.baseUrl, "GET", `/artifacts?target=${encodeURIComponent(`${priv}:#26`)}`, world.keys.out);
+    assert.deepEqual(hiddenList, { status: 404, body: wire(targetNotFound({ target: `${priv}:#26` }).body) });
+
+    const none = await publish(app, world.keys.a, { target: "#no-such-channel:#9", title: "Demo", files: [text("x.md", "# x")] });
+    assert.equal(none.status, 404);
     assert.equal(none.body.error, TARGET_NOT_FOUND_ERROR);
-    assert.equal(await items(), 0, "nothing was written");
   } finally {
     __setArtifactR2StoreForTests(undefined);
   }
@@ -640,7 +659,7 @@ test("missing bytes: listed by sha256, answered with what is missing, uploaded, 
     assert.deepEqual([spans[2]!.attrs?.entry, spans[2]!.attrs?.target_kind], ["default", "channel"], "the kind of place, never its name");
     assert.equal(spans[2]!.attrs?.check, "none", "the check flag is off here: no publish check recorded");
     for (const span of spans) {
-      const parent = sink.getAllSpans().find((candidate) => candidate.context.spanId === span.context.parentSpanId);
+      const [parent] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) => candidate.context.spanId === span.context.parentSpanId));
       assert.equal(parent?.name, "server.http.request");
       assert.equal(typeof span.attrs?.duration_ms, "number");
       assert.ok(!JSON.stringify(span.attrs).includes(sha(page)) && !JSON.stringify(span.attrs).includes("uploaded"), "never a hash or a title");
@@ -944,16 +963,13 @@ test("acceptance 4–6: comments on other files are counted; on the files change
   }
 });
 
-test("another agent's lounge is no home: 403 FORBIDDEN whose sentence ends in a step", async ({ app, seed }) => {
+test("another agent's lounge is a home like any public channel (a person may home one there too; reverse: 403 FORBIDDEN)", async ({ app, seed }) => {
   const world = await seedWorld(seed);
   try {
     const { channel } = await openOrCreateAgentLounge(world.server.id, world.agentB.id);
     const target = `#${channel.name}`;
-    assert.deepEqual(await publish(app, world.keys.a, { target, title: "t", files: [text("index.html", "x")] }), {
-      status: 403,
-      body: refusal({ code: "FORBIDDEN", error: AGENT_LOUNGE_PLACEMENT_REFUSAL, details: { target } }),
-    });
-    assert.match(AGENT_LOUNGE_PLACEMENT_REFUSAL, /, so give it another home or tell whoever asked you\.$/);
+    const published = await publish(app, world.keys.a, { target, title: "t", files: [text("index.html", "x")] });
+    assert.equal(published.status, 201, JSON.stringify(published.body));
   } finally {
     __setArtifactR2StoreForTests(undefined);
   }
@@ -1008,6 +1024,11 @@ test("limits: each with its code and limit; the JSON body may be large on this r
     assert.deepEqual((await refused({ target, files: [{ path: "big.png", sha256: sha("x"), size: 15 * MiB + 1 }] })).details, { path: "big.png", size: 15 * MiB + 1, limit: 15 * MiB });
     assert.deepEqual((await refused({ target, files: [text("index.html", "x"), text("../up.html", "x")] })).code, "INVALID_PATH");
     assert.deepEqual((await refused({ target, files: [text("a%2e.html", "x")] })).code, "INVALID_PATH");
+    for (const path of ["a\u2028b.html", "a\u2029b.html", "a\u0085b.html"]) {
+      assert.deepEqual((await refused({ target, files: [text("index.html", "x"), text(path, "x")] })).code, "INVALID_PATH", JSON.stringify(path));
+      assert.deepEqual((await refused({ target, entry: path, files: [text("index.html", "x")] })).code, "INVALID_PATH", `entry ${JSON.stringify(path)}`);
+      assert.deepEqual((await refused({ target, files: [text("index.html", "x")], delete: [path] })).code, "INVALID_PATH", `delete ${JSON.stringify(path)}`);
+    }
     // git's own names: a pulled .git/config would run its commands on the next git command there.
     for (const path of [".git/config", "site/.GIT/HEAD", ".git", "git~1/config"]) {
       assert.deepEqual((await refused({ target, files: [text("index.html", "x"), text(path, "[core]")] })).code, "INVALID_PATH", path);

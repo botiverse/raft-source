@@ -19,12 +19,13 @@ import type { NotificationSocket, SocketSource } from "./followSocket";
 import { createNotificationGate, createRecentIds } from "./notificationGate";
 import { createServerNotificationSource } from "./serverNotificationStream";
 import { observeWindowAttention } from "./windowAttention";
+import type { WindowActivityBridge } from "./windowAttention";
 import { markDesktopAlertConsumerRunning } from "./alertAckCapability";
 
 export type DesktopNotificationBridge = Pick<
   RaftDesktopBridge,
   "notifications" | "getWindowActivity" | "onWindowActivity"
->;
+> & WindowActivityBridge;
 
 export interface DesktopNotificationConsumerDeps {
   bridge: DesktopNotificationBridge;

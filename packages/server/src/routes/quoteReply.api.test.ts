@@ -3,15 +3,12 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import {
   buildWholeMessageQuoteExcerpt,
-  QUOTE_REPLY_FEATURE_FLAG_KEY,
   serializeInlineQuoteReply,
   type ResolvedInlineQuotesMap,
 } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import {
   channels,
-  featureFlagRules,
-  featureFlags,
   jointChannels,
   jointChannelServers,
   messages,
@@ -85,30 +82,6 @@ async function seedUser(tag: string, displayName: string) {
   return user!;
 }
 
-async function enableQuoteReplyFlag(serverIds: string[]) {
-  const db = getDb();
-  await db.insert(featureFlags)
-    .values({
-      key: QUOTE_REPLY_FEATURE_FLAG_KEY,
-      randomizationUnit: "server",
-      salt: "quote-reply-v9-test",
-      defaultEnabled: false,
-      enabled: true,
-    })
-    .onConflictDoUpdate({
-      target: featureFlags.key,
-      set: { enabled: true, defaultEnabled: false, killSwitch: false },
-    });
-  await db.insert(featureFlagRules).values({
-    id: randomUUID(),
-    flagKey: QUOTE_REPLY_FEATURE_FLAG_KEY,
-    stage: "server",
-    priority: 0,
-    decision: "allow",
-    values: serverIds,
-  });
-}
-
 function humanHeaders(token: string, serverId: string) {
   return {
     Authorization: `Bearer ${token}`,
@@ -116,46 +89,6 @@ function humanHeaders(token: string, serverId: string) {
     "Content-Type": "application/json",
   };
 }
-
-test("flag off: server omits resolvedQuotes on channel read, send response, and /resolved-quotes", async ({ app }) => {
-  const db = getDb();
-  const alice = await seedUser("flagoff-a", "Alice");
-  const server = await createServer("QR Flag Off", `qr-flagoff-${randomUUID().slice(0, 6)}`, alice.id);
-  await db.insert(serverMembers).values({ serverId: server.id, userId: alice.id, role: "owner" }).onConflictDoNothing();
-  const ch = await createChannel(server.id, "general");
-  await addHuman(ch.id, alice.id);
-  const token = await accessTokenForTest(alice.id);
-
-  const src = await createMessage(ch.id, "user", alice.id, "Original target message.");
-
-  const postRes = await fetch(`${app.baseUrl}/api/messages`, {
-    method: "POST",
-    headers: humanHeaders(token, server.id),
-    body: JSON.stringify({
-      channelId: ch.id,
-      content: serializeInlineQuoteReply("Original target", src.id, "Replying while flag is off."),
-    }),
-  });
-  assert.equal(postRes.status, 200);
-  const posted = await postRes.json() as { id: string; resolvedQuotes?: ResolvedInlineQuotesMap };
-  assert.equal(posted.resolvedQuotes, undefined);
-
-  const listRes = await fetch(`${app.baseUrl}/api/messages/channel/${ch.id}`, {
-    headers: humanHeaders(token, server.id),
-  });
-  assert.equal(listRes.status, 200);
-  const listed = await listRes.json() as { messages: Array<{ id: string; resolvedQuotes?: ResolvedInlineQuotesMap }> };
-  const row = listed.messages.find((m) => m.id === posted.id);
-  assert.ok(row);
-  assert.equal(row.resolvedQuotes, undefined);
-
-  const singleRes = await fetch(`${app.baseUrl}/api/messages/${posted.id}/resolved-quotes`, {
-    headers: humanHeaders(token, server.id),
-  });
-  assert.equal(singleRes.status, 200);
-  const single = await singleRes.json() as { resolvedQuotes: ResolvedInlineQuotesMap };
-  assert.deepEqual(single.resolvedQuotes, {});
-});
 
 test("same-conversation single, multi-point interleaved, whole-message, thread (incl. root), task (incl. source), and DM quotes resolve cleanly", async ({ app }) => {
   const db = getDb();
@@ -166,7 +99,6 @@ test("same-conversation single, multi-point interleaved, whole-message, thread (
     { serverId: server.id, userId: alice.id, role: "owner" },
     { serverId: server.id, userId: bob.id, role: "member" },
   ]).onConflictDoNothing();
-  await enableQuoteReplyFlag([server.id]);
 
   const ch = await createChannel(server.id, "proj-chat");
   await addHuman(ch.id, alice.id);
@@ -331,7 +263,6 @@ test("RBAC & anti-spoofing: mismatch, cross-conv, private, retracted, nonexisten
     { serverId: server.id, userId: alice.id, role: "owner" },
     { serverId: server.id, userId: bob.id, role: "member" },
   ]).onConflictDoNothing();
-  await enableQuoteReplyFlag([server.id]);
 
   const pubCh = await createChannel(server.id, "public-room");
   const otherPubCh = await createChannel(server.id, "other-public");
@@ -429,7 +360,6 @@ test("real-time WS broadcast carries NO resolvedQuotes, and out-of-window viewer
     { serverId: freeServer.id, userId: freeOwner.id, role: "owner" },
     { serverId: proServer.id, userId: outsider.id, role: "member" },
   ]).onConflictDoNothing();
-  await enableQuoteReplyFlag([proServer.id, freeServer.id]);
 
   // Set up a Joint Channel linking Pro Server (full history) and Free Server (30-day window)
   const [proCh] = await db.insert(channels).values({
@@ -533,7 +463,6 @@ test("agent API read preserves `> msg=<id>` verbatim without expanding resolvedQ
   const alice = await seedUser("agent-a", "Alice");
   const server = await createServer("QR Agent", `qr-agent-${randomUUID().slice(0, 6)}`, alice.id);
   await db.insert(serverMembers).values({ serverId: server.id, userId: alice.id, role: "owner" }).onConflictDoNothing();
-  await enableQuoteReplyFlag([server.id]);
 
   const ch = await createChannel(server.id, "agent-room");
   await addHuman(ch.id, alice.id);
@@ -561,4 +490,174 @@ test("agent API read preserves `> msg=<id>` verbatim without expanding resolvedQ
   assert.ok(agentRow);
   assert.equal(agentRow.content, rawQuote);
   assert.equal(Object.hasOwn(agentRow, "resolvedQuotes"), false);
+});
+
+test("server caps resolved quote blocks per message at MAX_INLINE_QUOTES_PER_MESSAGE (10) while keeping send/read intact", async ({ app }) => {
+  const db = getDb();
+  const alice = await seedUser("cap-a", "Alice");
+  const server = await createServer("QR Cap", `qr-cap-${randomUUID().slice(0, 6)}`, alice.id);
+  await db.insert(serverMembers).values({ serverId: server.id, userId: alice.id, role: "owner" }).onConflictDoNothing();
+  const aliceToken = await accessTokenForTest(alice.id);
+
+  const ch = await createChannel(server.id, "cap-room");
+  await addHuman(ch.id, alice.id);
+
+  const sources = [];
+  for (let i = 0; i < 12; i += 1) {
+    sources.push(await createMessage(ch.id, "user", alice.id, `Source point number ${i + 1} with unique token ${i + 100}.`));
+  }
+
+  const twelveQuotesBody = sources
+    .map((m, i) => `> Source point number ${i + 1}\n> msg=${m.id.slice(0, 8)}\n\nAnswer ${i + 1}`)
+    .join("\n\n");
+
+  const postRes = await fetch(`${app.baseUrl}/api/messages`, {
+    method: "POST",
+    headers: humanHeaders(aliceToken, server.id),
+    body: JSON.stringify({ channelId: ch.id, content: twelveQuotesBody }),
+  });
+  assert.equal(postRes.status, 200);
+  const posted = await postRes.json() as { id: string; resolvedQuotes?: ResolvedInlineQuotesMap };
+  assert.ok(posted.resolvedQuotes);
+  assert.equal(Object.keys(posted.resolvedQuotes).length, 10);
+  for (let i = 0; i < 10; i += 1) {
+    assert.equal(posted.resolvedQuotes[String(i)]?.messageId, sources[i]!.id);
+  }
+  assert.equal(posted.resolvedQuotes["10"], undefined);
+  assert.equal(posted.resolvedQuotes["11"], undefined);
+
+  const resolveRes = await fetch(`${app.baseUrl}/api/messages/${posted.id}/resolved-quotes`, {
+    headers: humanHeaders(aliceToken, server.id),
+  });
+  assert.equal(resolveRes.status, 200);
+  const resolved = await resolveRes.json() as { resolvedQuotes: ResolvedInlineQuotesMap };
+  assert.equal(Object.keys(resolved.resolvedQuotes).length, 10);
+  assert.equal(resolved.resolvedQuotes["9"]?.messageId, sources[9]!.id);
+  assert.equal(resolved.resolvedQuotes["10"], undefined);
+});
+
+test("human previews (threadPreviewChars, Activity inbox, human search, DM list) hide Quote Reply > msg=<id> while agent search/history stay verbatim", async ({ app }) => {
+  const db = getDb();
+  const alice = await seedUser("prev-a", "Alice");
+  const bob = await seedUser("prev-b", "Bob");
+  const server = await createServer("QR Preview", `qr-prev-${randomUUID().slice(0, 6)}`, alice.id);
+  await db.insert(serverMembers).values([
+    { serverId: server.id, userId: alice.id, role: "owner" },
+    { serverId: server.id, userId: bob.id, role: "member" },
+  ]).onConflictDoNothing();
+
+  const aliceToken = await accessTokenForTest(alice.id);
+  const bobToken = await accessTokenForTest(bob.id);
+  const ch = await createChannel(server.id, "launch-week");
+  await addHuman(ch.id, alice.id);
+  await addHuman(ch.id, bob.id);
+
+  const agent = await createAgent(server.id, "QRPreviewAgent", { runtime: "claude", model: "sonnet" });
+  await addAgent(ch.id, agent.id);
+  const apiKey = (await mintAgentCredential({
+    agentId: agent.id,
+    scopes: ["send", "read"],
+    name: "qr-preview-test",
+    issuedVia: "human",
+    createdByUserId: alice.id,
+  })).apiKey;
+
+  const parent = await createMessage(ch.id, "user", alice.id, "Launch day plan for 2.0.");
+  const thread = await getOrCreateThread(parent.id, alice.id, "user");
+  const targetRes = await fetch(`${app.baseUrl}/api/messages`, {
+    method: "POST",
+    headers: humanHeaders(bobToken, server.id),
+    body: JSON.stringify({ channelId: thread.id, content: "Status page banner goes live at 9:00 PT" }),
+  });
+  assert.equal(targetRes.status, 200);
+  const target = await targetRes.json() as { id: string };
+
+  const rawQuote = serializeInlineQuoteReply(
+    "Status page banner goes live at 9:00 PT",
+    target.id,
+    "Can we move it to 8:30 so it's up before the flags flip?",
+  );
+  const quoteReplyRes = await fetch(`${app.baseUrl}/api/messages`, {
+    method: "POST",
+    headers: humanHeaders(aliceToken, server.id),
+    body: JSON.stringify({ channelId: thread.id, content: rawQuote }),
+  });
+  assert.equal(quoteReplyRes.status, 200);
+  const quoteReply = await quoteReplyRes.json() as { id: string };
+
+  // Also test DM lastMessagePreview with a Quote Reply.
+  const dm = await findOrCreateUserDM(server.id, alice.id, bob.id);
+  assert.ok(dm, "DM channel must exist");
+  const dmOrig = await createMessage(dm.id, "user", bob.id, "Send the staging checklist");
+  await createMessage(
+    dm.id,
+    "user",
+    alice.id,
+    serializeInlineQuoteReply("Send the staging checklist", dmOrig.id, "Uploaded to #launch-week."),
+  );
+
+  // 1. Channel page with `threadPreviewChars=200` strips quote wrapper & `> msg=<id>` from inline thread preview.
+  const pageRes = await fetch(
+    `${app.baseUrl}/api/messages/channel/${ch.id}?limit=50&threadPreviewChars=200`,
+    { headers: humanHeaders(bobToken, server.id) },
+  );
+  assert.equal(pageRes.status, 200);
+  const pageBody = await pageRes.json() as {
+    threadSummariesByParentMessageId: Record<string, {
+      latestReplies?: Array<{ messageId: string; preview: string; truncated?: boolean }>;
+    }>;
+  };
+  const inlineReply = pageBody.threadSummariesByParentMessageId[parent.id]?.latestReplies?.find(
+    (r) => r.messageId === quoteReply.id,
+  );
+  assert.ok(inlineReply, "quote reply must appear in thread summary latestReplies");
+  assert.equal(inlineReply.preview, "Can we move it to 8:30 so it's up before the flags flip?");
+  assert.equal(inlineReply.truncated, true, "derived preview stays marked truncated so it never masquerades as full body");
+  assert.ok(!inlineReply.preview.includes("msg="), inlineReply.preview);
+
+  // 2. Human Activity inbox (`/api/channels/inbox`) leads with the reply text and never leaks `> msg=<id>`.
+  const inboxRes = await fetch(`${app.baseUrl}/api/channels/inbox?filter=all&limit=30`, {
+    headers: humanHeaders(aliceToken, server.id),
+  });
+  assert.equal(inboxRes.status, 200);
+  const inboxBody = await inboxRes.json() as {
+    items: Array<{ kind: string; channelId?: string; threadChannelId?: string; latestActivityPreview?: string; lastMessagePreview?: string }>;
+  };
+  const threadRow = inboxBody.items.find((item) => item.kind === "thread" && item.threadChannelId === thread.id);
+  assert.ok(threadRow, "thread row must appear in human Activity inbox");
+  assert.equal(threadRow.latestActivityPreview, "Can we move it to 8:30 so it's up before the flags flip?");
+  const dmInboxRow = inboxBody.items.find((item) => item.kind === "dm" && item.channelId === dm.id);
+  assert.ok(dmInboxRow, "DM row must appear in human Activity inbox");
+  assert.equal(dmInboxRow.lastMessagePreview, "Uploaded to #launch-week.");
+
+  // 3. DM list (`/api/channels/dm`) `lastMessagePreview` cleans Quote Reply wrapper instead of SQL-collapsing `> msg=<id>`.
+  const dmListRes = await fetch(`${app.baseUrl}/api/channels/dm`, {
+    headers: humanHeaders(bobToken, server.id),
+  });
+  assert.equal(dmListRes.status, 200);
+  const dmList = await dmListRes.json() as Array<{ id: string; lastMessagePreview: string | null }>;
+  assert.equal(dmList.find((c) => c.id === dm.id)?.lastMessagePreview, "Uploaded to #launch-week.");
+
+  // 4. Human search (`/api/messages/search`) cleans `> msg=<id>` from snippets; agent search keeps it verbatim.
+  const humanSearchRes = await fetch(
+    `${app.baseUrl}/api/messages/search?q=${encodeURIComponent("move")}`,
+    { headers: humanHeaders(aliceToken, server.id) },
+  );
+  assert.equal(humanSearchRes.status, 200);
+  const humanSearchBody = await humanSearchRes.json() as { results: Array<{ id: string; snippet: string }> };
+  const humanHit = humanSearchBody.results.find((r) => r.id === quoteReply.id);
+  assert.ok(humanHit, "quote reply must be searchable by human");
+  assert.equal(humanHit.snippet, "Can we move it to 8:30 so it's up before the flags flip?");
+  assert.ok(!humanHit.snippet.includes("msg="), humanHit.snippet);
+
+  const agentSearchRes = await fetch(
+    `${app.baseUrl}/internal/agent-api/search?q=${encodeURIComponent("move")}`,
+    { headers: { Authorization: `Bearer ${apiKey}` } },
+  );
+  assert.equal(agentSearchRes.status, 200);
+  const agentSearchBody = await agentSearchRes.json() as { results: Array<{ id: string; content: string; snippet: string }> };
+  const agentHit = agentSearchBody.results.find((r) => r.id === quoteReply.id);
+  assert.ok(agentHit, "quote reply must be searchable by agent");
+  assert.equal(agentHit.content, rawQuote, "agent search content stays verbatim");
+  assert.ok(agentHit.snippet.includes(`msg=${target.id.slice(0, 8)}`), "agent search snippet stays verbatim");
 });

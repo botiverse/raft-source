@@ -49,8 +49,8 @@ view (RFC 079 phase 3a, design §4.1).
   (`window.location.search` in, `window.location.assign` out); the page and
   `useAccountAuthorization` never touch `window.location` themselves. Raft
   Desktop's sheet for a page of its built-in browser
-  (`features/desktopBrowserSignIn`, flag `desktop_browser_raft_sign_in_v0`;
-  rules in [apps/desktop/README.md](../../../../../apps/desktop/README.md#sign-in-with-raft-desktop_browser_raft_sign_in_v0))
+  (`features/desktopBrowserSignIn`; rules in
+  [apps/desktop/README.md](../../../../../apps/desktop/README.md#sign-in-with-raft))
   provides another: the query Raft's server answered the authorize request
   with, or, for the setup page opened directly in a tab (any of
   `/login-with-raft/setup`, `/login-with-slock/setup`,
@@ -72,7 +72,8 @@ view (RFC 079 phase 3a, design §4.1).
   the focus).
 - `loginServerSelectItems.tsx`: the Server picker's rows.
 - Tests: `packages/web/tests/desktopBrowserSignIn.behavior.test.tsx` (the
-  sheet: what it shows, the press, cancel, step-up, the answer to the shell);
+  sheet: what it shows, the press, cancel, step-up, the answer to the shell;
+  a consented request approved without it, `confirmSkipped`);
   ~~`tests/humanLoginAccountMode.behavior.test.tsx`~~ (removed in the [web DOM test prune](../../../../../docs/development/README.md#web-dom-test-prune-2026-11)) in this folder (account
   mode and the unchanged server-mode body); in `packages/web/tests/`:
   `humanLoginAppNotAvailable`, `appAccessStepUp`, `connectedAppsIdentity`,

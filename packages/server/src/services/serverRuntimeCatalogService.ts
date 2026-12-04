@@ -2,8 +2,10 @@ import {
   RUNTIMES,
   RUNTIME_MODELS,
   SERVER_RUNTIME_CATALOG_VERSION,
+  getRuntimeCapabilityRecord,
   hasStaticRuntimeModelSource,
   isOarOnlyRuntime,
+  type RuntimeCapabilityHostRoute,
   type RuntimeInfo,
   type ServerRuntimeCatalog,
   type ServerRuntimeCatalogEntry,
@@ -20,16 +22,20 @@ import { runtimeFormV2Entry } from "./runtimeFormV2Registry";
  * keeps off is left out; the policy already fails closed only for flag-gated
  * runtimes, so a flag store error never empties the list.
  */
-export function projectServerRuntimeCatalog(policy: RuntimeAdmissionPolicy): ServerRuntimeCatalog {
+export function projectServerRuntimeCatalog(
+  policy: RuntimeAdmissionPolicy,
+  hostRoutes?: ReadonlyMap<string, RuntimeCapabilityHostRoute>,
+): ServerRuntimeCatalog {
   return {
     catalogVersion: SERVER_RUNTIME_CATALOG_VERSION,
     runtimes: RUNTIMES
       .filter((runtime) => isRuntimeAdmittedForNewUse(runtime.id, policy))
-      .map(projectEntry),
+      .map((runtime) => projectEntry(runtime, hostRoutes?.get(runtime.id))),
   };
 }
 
-function projectEntry(runtime: RuntimeInfo): ServerRuntimeCatalogEntry {
+function projectEntry(runtime: RuntimeInfo, hostRoute?: RuntimeCapabilityHostRoute): ServerRuntimeCatalogEntry {
+  const capabilityRecord = getRuntimeCapabilityRecord(runtime.id, hostRoute);
   return {
     id: runtime.id,
     displayName: runtime.displayName,
@@ -42,6 +48,7 @@ function projectEntry(runtime: RuntimeInfo): ServerRuntimeCatalogEntry {
     models: RUNTIME_MODELS[runtime.id] ?? [],
     modelsSource: hasStaticRuntimeModelSource(runtime.id) ? "static" : "fallback",
     forms: runtimeForms(runtime.id),
+    ...(capabilityRecord ? { raftCapabilities: { ...capabilityRecord, source: "default" as const } } : {}),
   };
 }
 

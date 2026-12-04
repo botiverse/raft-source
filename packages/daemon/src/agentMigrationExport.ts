@@ -6,7 +6,11 @@ import { isPortableAbsolutePath, normalizeAgentMigrationSymlinkTarget } from "@b
 import {
   agentMigrationTransferSummarySchema,
   MAX_AGENT_MIGRATION_EXCLUDED_REGENERABLE_COUNT,
+  MAX_AGENT_MIGRATION_IGNORE_LINE_CHARS,
+  MAX_AGENT_MIGRATION_IGNORE_LINES_NOT_APPLIED_COUNT,
+  MAX_AGENT_MIGRATION_IGNORE_LINES_NOT_APPLIED_LISTED,
   MAX_AGENT_MIGRATION_SKIPPED_UNREADABLE_PATHS,
+  type AgentMigrationIgnoreLineNotAppliedReason,
   type AgentMigrationTransferSummary,
 } from "@botiverse/raft-shared";
 
@@ -60,7 +64,7 @@ export interface AgentMigrationExcludedIgnoredEntry {
   reason: "raftmigrateignore";
   /** The ignore file that listed it. Absent counts as `legacyFile`. */
   source?: AgentMigrationIgnoreSource;
-  /** Matched through a `**\/<name>` line of that file rather than an exact path. */
+  /** Matched through a pattern line of that file (`**\/<name>`, `wt-*`, ...) rather than an exact path. */
   wildcard?: boolean;
   fileCount: number;
   sizeBytes: number;
@@ -162,6 +166,13 @@ export function summarizeAgentMigrationTransfer(input: {
    * strict schema rejects it.
    */
   skippedUnreadable?: { count: number; paths: string[] };
+  /**
+   * Ignore-file lines that were not applied, in source then file order. Added
+   * as `ignoreLinesNotApplied` (the first few and the count) only when both
+   * ends accept it (SERVER_CAPABILITY_MIGRATION_IGNORE_LINES_NOT_APPLIED_V1);
+   * an older Server's strict schema rejects it.
+   */
+  ignoreLinesNotApplied?: AgentMigrationIgnoreLineNotApplied[];
 }): AgentMigrationTransferSummary {
   const excludedRegenerableByCategory = {
     thirdPartyDependencies: 0,
@@ -203,6 +214,16 @@ export function summarizeAgentMigrationTransfer(input: {
         skippedUnreadable: {
           count: Math.min(input.skippedUnreadable.count, MAX_AGENT_MIGRATION_EXCLUDED_REGENERABLE_COUNT),
           paths: input.skippedUnreadable.paths.slice(0, MAX_AGENT_MIGRATION_SKIPPED_UNREADABLE_PATHS),
+        },
+      }
+      : {}),
+    ...(input.ignoreLinesNotApplied && input.ignoreLinesNotApplied.length > 0
+      ? {
+        ignoreLinesNotApplied: {
+          count: Math.min(input.ignoreLinesNotApplied.length, MAX_AGENT_MIGRATION_IGNORE_LINES_NOT_APPLIED_COUNT),
+          lines: input.ignoreLinesNotApplied
+            .slice(0, MAX_AGENT_MIGRATION_IGNORE_LINES_NOT_APPLIED_LISTED)
+            .map(({ source, line, reason }) => ({ source, line, reason })),
         },
       }
       : {}),
@@ -289,16 +310,17 @@ const IGNORE_SOURCE_FILES: Record<AgentMigrationIgnoreSource, string> = {
   agentFile: AGENT_MIGRATION_BACKUP_IGNORE_FILE,
   legacyFile: AGENT_MIGRATION_IGNORE_FILE,
 };
-// `**/<name>` is read only from the new files. Computers before it read
-// `.raftmigrateignore` alone and skip such a line as a pattern, so it keeps
-// meaning the same everywhere: exact paths only.
+// Pattern lines (`**/<name>`, `**/a/b`, `wt-*/`, ...) are read only from the
+// new files. Computers before them read `.raftmigrateignore` alone and skip
+// such a line as a pattern, so it keeps meaning the same everywhere: exact
+// paths only (its pattern lines are reported as not applied).
 const IGNORE_SOURCE_ALLOWS_WILDCARDS: Record<AgentMigrationIgnoreSource, boolean> = {
   userFile: true,
   agentFile: true,
   legacyFile: false,
 };
-// Never excluded by any ignore line (exact or wildcard): the agent's memory,
-// and the ignore files themselves so the next migration applies the same lists
+// Never excluded by any ignore line (exact or wildcard): the agent's memory
+// (MEMORY.md here, notes/ below), and the ignore files themselves so the next migration applies the same lists
 // (and the user's choices travel with the agent). Everything else is the
 // agent's call; the source keeps an archived copy for up to 7 days.
 const ALWAYS_MOVED_ROOT_PATHS = [
@@ -307,12 +329,34 @@ const ALWAYS_MOVED_ROOT_PATHS = [
   AGENT_MIGRATION_IGNORE_FILE,
   AGENT_MIGRATION_USER_IGNORE_FILE,
 ];
-// Daemon-written activity detail (RFC 069 §5.5) moves with the workspace: an
-// entry naming this directory, anything inside it, or any parent is dropped.
-const ALWAYS_MOVED_DIRECTORIES = [".raft/activity"];
+// Directories that always move: the agent's `notes/` (its memory, with
+// MEMORY.md) and daemon-written activity detail (RFC 069 §5.5). An ignore line
+// naming one of these, anything inside it, or any parent is dropped; a
+// `**/<name>` line still matches a same-named directory deeper down.
+const ALWAYS_MOVED_DIRECTORIES = ["notes", ".raft/activity"];
+// Every always-moved path and each of its parents, as segments (what an anchored `?` line is checked against).
+const ALWAYS_MOVED_PATTERN_TARGETS: ReadonlyArray<readonly string[]> = [
+  ...new Set([...ALWAYS_MOVED_ROOT_PATHS, ...ALWAYS_MOVED_DIRECTORIES].flatMap((entry) => {
+    const segments = entry.split("/");
+    return segments.map((_, index) => segments.slice(0, index + 1).join("/"));
+  })),
+].map((entry) => entry.split("/"));
+const ALWAYS_MOVED_DIRECTORY_SEGMENTS = ALWAYS_MOVED_DIRECTORIES.map((directory) => directory.split("/"));
+// Any of these makes a line a pattern rather than an exact path.
 const IGNORE_PATTERN_CHARS = /[*?[\]!]/;
-// The one pattern: `**/<name>`, a directory named <name> at any depth.
+// Pattern syntax the reader does not support: classes, negation, escapes.
+const IGNORE_UNSUPPORTED_PATTERN_CHARS = /[[\]!\\]/;
+const IGNORE_GLOB_CHARS = /[*?]/;
+// A segment that matches nearly any name: wildcards and dots only (`*`, `*.*`, `?*.*`).
+const IGNORE_ONLY_WILDCARDS = /^(?=.*[*?])[*?.]+$/;
+/** Longest pattern segment applied (a file name's usual limit); longer is `pattern`. */
+export const AGENT_MIGRATION_IGNORE_MAX_SEGMENT_CHARS = 255;
+/** Most `*` runs in one pattern segment; more is `pattern`. */
+export const AGENT_MIGRATION_IGNORE_MAX_SEGMENT_STARS = 8;
+// Before a pattern: the rest matches the last segments of a path, at any depth.
 const WILDCARD_DIRECTORY_PREFIX = "**/";
+/** Distinct pattern lines (other than exact paths and `**\/<name>`) applied per ignore file; the rest are not (`limit`). */
+export const AGENT_MIGRATION_IGNORE_MAX_PATTERN_LINES = 256;
 
 const WINDOWS_DRIVE_PATH_PATTERN = /^[A-Za-z]:/;
 
@@ -321,6 +365,8 @@ export interface AgentMigrationWorkspaceListing {
   excludedRegenerable: AgentMigrationExcludedRegenerableEntry[];
   excludedIgnored: AgentMigrationExcludedIgnoredEntry[];
   unreachable: AgentMigrationUnreachableEntry[];
+  /** Lines of the ignore files that were not applied (readAgentMigrationIgnoreFile), in source then file order. */
+  ignoreLinesNotApplied: AgentMigrationIgnoreLineNotApplied[];
 }
 
 /**
@@ -333,6 +379,12 @@ export interface AgentMigrationWorkspaceListing {
 export async function listAgentMigrationWorkspace(input: {
   workspacePath: string;
   onEntry: (workspaceRelativePath: string) => Promise<void> | void;
+  /**
+   * Called for each directory below the root once it has been listed, before
+   * its entries. Ignored, regenerable and unreadable directories are not walked
+   * into, so they are not reported.
+   */
+  onDirectory?: (workspaceRelativePath: string) => Promise<void> | void;
   measureIgnored?: boolean;
   onProgress?: (progress: AgentMigrationExportProgress) => void;
   /** Tests only: a smaller bound than the summary's for measuring ignored files. */
@@ -348,6 +400,7 @@ export async function listAgentMigrationWorkspace(input: {
     progress: { files: 0, bytes: 0 },
     onProgress: input.onProgress,
     onEntry: input.onEntry,
+    onDirectory: input.onDirectory,
     measureIgnored: input.measureIgnored ?? true,
     ignoredMeasure: { measured: 0, limit: ignoredFileMeasureLimit(input.ignoredFileMeasureLimit) },
   };
@@ -356,6 +409,7 @@ export async function listAgentMigrationWorkspace(input: {
     excludedRegenerable: sortByPath(state.excludedRegenerable),
     excludedIgnored: sortByPath(state.excludedIgnored),
     unreachable: sortByPath(state.unreachable),
+    ignoreLinesNotApplied: state.ignoreRules.notApplied,
   };
 }
 
@@ -368,6 +422,7 @@ interface BuildState {
   progress: { files: number; bytes: number };
   onProgress?: (progress: AgentMigrationExportProgress) => void;
   onEntry: (relativePath: string) => Promise<void> | void;
+  onDirectory?: (relativePath: string) => Promise<void> | void;
   /** Count and size ignored paths during the walk; false records them at zero. */
   measureIgnored?: boolean;
   ignoredMeasure: IgnoredMeasureBudget;
@@ -403,6 +458,7 @@ async function walkWorkspace(
     // read it, while a silently dropped directory would not come back.
     throw error;
   }
+  if (relativeDir !== "") await state.onDirectory?.(relativeDir);
 
   entries.sort((a, b) => a.name.localeCompare(b.name));
   for (const entry of entries) {
@@ -440,16 +496,82 @@ interface AgentMigrationIgnoreMatch {
   wildcard: boolean;
 }
 
-/** The united lines of every ignore file, each keyed to the first file listing it. */
+/** An ignore-file line that is not applied, as the transfer summary and the Cleaner name it. */
+export interface AgentMigrationIgnoreLineNotApplied {
+  source: AgentMigrationIgnoreSource;
+  /** The line, trimmed, control characters replaced, at most MAX_AGENT_MIGRATION_IGNORE_LINE_CHARS. */
+  line: string;
+  reason: AgentMigrationIgnoreLineNotAppliedReason;
+}
+
+/**
+ * One glob segment, compiled once: `*` any run of characters (consecutive `*`
+ * collapsed), `?` one character, never across `/`. Matched by
+ * matchSegmentGlob in linear time, no RegExp: a line such as `*a*a*a*b` must
+ * not backtrack for seconds on a long name, as the walk is synchronous.
+ */
+interface SegmentGlob {
+  glob: string;
+  /** The literal text before the first wildcard and after the last one, and its longest literal run (cheap rejects). */
+  head: string;
+  tail: string;
+  longest: string;
+}
+
+type CompiledIgnoreSegment = string | SegmentGlob;
+
+/** A pattern line compiled for the walk: each segment a literal name or a glob for one name. */
+interface CompiledIgnorePattern {
+  source: AgentMigrationIgnoreSource;
+  anchored: boolean;
+  directoryOnly: boolean;
+  segments: CompiledIgnoreSegment[];
+}
+
+/** Patterns sharing one glob segment (first for anchored, last for suffix): the glob is tested once per entry. */
+interface GlobPatternGroup {
+  glob: SegmentGlob;
+  patterns: CompiledIgnorePattern[];
+}
+
+/** Anchored patterns of one depth, by their first segment: literal, or glob. */
+interface AnchoredPatternBucket {
+  byFirstSegment: Map<string, CompiledIgnorePattern[]>;
+  byFirstGlob: Map<string, GlobPatternGroup>;
+}
+
+/**
+ * The united lines of every ignore file, each keyed to the first file listing
+ * it. Patterns are indexed so a walked entry is compared only with those that
+ * can match it: anchored ones by depth (and literal first segment), suffix ones
+ * by literal last segment. Each segment glob is compiled once, here.
+ */
 interface AgentMigrationIgnoreRules {
   /** Exact workspace-relative paths. */
   paths: Map<string, AgentMigrationIgnoreSource>;
   /** `**\/<name>` lines: directory basenames matched at any depth. */
   directoryNames: Map<string, AgentMigrationIgnoreSource>;
+  /** Anchored pattern lines (`wt-*`, `work/x/*`), by depth (segment count). */
+  anchored: Map<number, AnchoredPatternBucket>;
+  /** Suffix pattern lines (`**\/a/b`, `**\/build-*`) whose last segment is a literal, by it. */
+  suffixByLastSegment: Map<string, CompiledIgnorePattern[]>;
+  /** Suffix pattern lines whose last segment is a glob, by that glob. */
+  suffixByLastGlob: Map<string, GlobPatternGroup>;
+  patternCount: number;
+  /** Lines not applied, in source order then file order. */
+  notApplied: AgentMigrationIgnoreLineNotApplied[];
 }
 
 async function readAgentMigrationIgnoreRules(workspace: string, maxBytes?: number): Promise<AgentMigrationIgnoreRules> {
-  const rules: AgentMigrationIgnoreRules = { paths: new Map(), directoryNames: new Map() };
+  const rules: AgentMigrationIgnoreRules = {
+    paths: new Map(),
+    directoryNames: new Map(),
+    anchored: new Map(),
+    suffixByLastSegment: new Map(),
+    suffixByLastGlob: new Map(),
+    patternCount: 0,
+    notApplied: [],
+  };
   for (const source of AGENT_MIGRATION_IGNORE_SOURCE_ORDER) {
     const file = await readAgentMigrationIgnoreFile(
       workspace,
@@ -459,8 +581,118 @@ async function readAgentMigrationIgnoreRules(workspace: string, maxBytes?: numbe
     );
     for (const entry of file.paths) if (!rules.paths.has(entry)) rules.paths.set(entry, source);
     for (const name of file.directoryNames) if (!rules.directoryNames.has(name)) rules.directoryNames.set(name, source);
+    for (const pattern of file.patterns) addIgnorePattern(rules, compileIgnorePattern(pattern, source));
+    for (const notApplied of file.notApplied) rules.notApplied.push({ source, ...notApplied });
   }
   return rules;
+}
+
+function addIgnorePattern(rules: AgentMigrationIgnoreRules, pattern: CompiledIgnorePattern): void {
+  rules.patternCount += 1;
+  if (pattern.anchored) {
+    const depth = pattern.segments.length;
+    let bucket = rules.anchored.get(depth);
+    if (!bucket) {
+      bucket = { byFirstSegment: new Map(), byFirstGlob: new Map() };
+      rules.anchored.set(depth, bucket);
+    }
+    const first = pattern.segments[0]!;
+    if (typeof first === "string") pushToMap(bucket.byFirstSegment, first, pattern);
+    else pushToGlobGroup(bucket.byFirstGlob, first, pattern);
+    return;
+  }
+  const last = pattern.segments[pattern.segments.length - 1]!;
+  if (typeof last === "string") pushToMap(rules.suffixByLastSegment, last, pattern);
+  else pushToGlobGroup(rules.suffixByLastGlob, last, pattern);
+}
+
+function pushToGlobGroup(map: Map<string, GlobPatternGroup>, glob: SegmentGlob, pattern: CompiledIgnorePattern): void {
+  const group = map.get(glob.glob);
+  if (group) group.patterns.push(pattern);
+  else map.set(glob.glob, { glob, patterns: [pattern] });
+}
+
+function pushToMap<V>(map: Map<string, V[]>, key: string, value: V): void {
+  const list = map.get(key);
+  if (list) list.push(value);
+  else map.set(key, [value]);
+}
+
+function compileIgnorePattern(pattern: AgentMigrationIgnorePattern, source: AgentMigrationIgnoreSource): CompiledIgnorePattern {
+  return {
+    source,
+    anchored: pattern.anchored,
+    directoryOnly: pattern.directoryOnly,
+    segments: pattern.segments.map((segment) => (IGNORE_GLOB_CHARS.test(segment) ? compileSegmentGlob(segment) : segment)),
+  };
+}
+
+function compileSegmentGlob(segment: string): SegmentGlob {
+  const glob = segment.replace(/\*{2,}/g, "*");
+  const first = glob.search(/[*?]/);
+  let last = glob.length - 1;
+  while (last >= 0 && glob[last] !== "*" && glob[last] !== "?") last -= 1;
+  const longest = glob.split(/[*?]/).reduce((best, run) => (run.length > best.length ? run : best), "");
+  return { glob, head: first === -1 ? glob : glob.slice(0, first), tail: glob.slice(last + 1), longest };
+}
+
+const GLOB_STAR = 0x2a; // *
+const GLOB_QUESTION = 0x3f; // ?
+
+/**
+ * Whether one name matches a segment glob. The classic two-pointer match:
+ * on a mismatch, retry from the last `*` with it taking one more character.
+ * O(name × glob) at worst, no backtracking past the last `*`. `?` and a `*`
+ * retry step over a whole surrogate pair (one character), as `u` RegExps did.
+ */
+function matchSegmentGlob(segmentGlob: SegmentGlob, name: string): boolean {
+  const { glob, head, tail, longest } = segmentGlob;
+  if (!name.startsWith(head) || !name.endsWith(tail) || !name.includes(longest)) return false;
+  let g = 0;
+  let n = 0;
+  let starG = -1;
+  let starN = 0;
+  while (n < name.length) {
+    if (g < glob.length) {
+      const code = glob.charCodeAt(g);
+      if (code === GLOB_STAR) {
+        starG = g;
+        g += 1;
+        starN = n;
+        continue;
+      }
+      if (code === GLOB_QUESTION) {
+        g += 1;
+        n += characterWidth(name, n);
+        continue;
+      }
+      if (code === name.charCodeAt(n)) {
+        g += 1;
+        n += 1;
+        continue;
+      }
+    }
+    if (starG === -1) return false;
+    g = starG + 1;
+    starN += characterWidth(name, starN);
+    n = starN;
+  }
+  while (g < glob.length && glob.charCodeAt(g) === GLOB_STAR) g += 1;
+  return g === glob.length;
+}
+
+/** UTF-16 units of the character at `index`: 2 for a surrogate pair, else 1. */
+function characterWidth(value: string, index: number): number {
+  const code = value.charCodeAt(index);
+  if (code >= 0xd800 && code <= 0xdbff && index + 1 < value.length) {
+    const next = value.charCodeAt(index + 1);
+    if (next >= 0xdc00 && next <= 0xdfff) return 2;
+  }
+  return 1;
+}
+
+function matchCompiledSegment(segment: CompiledIgnoreSegment, name: string): boolean {
+  return typeof segment === "string" ? segment === name : matchSegmentGlob(segment, name);
 }
 
 /** The Cleaner reads at most this much of each ignore file; past it, the lines read so far. */
@@ -469,15 +701,15 @@ export const AGENT_MIGRATION_TOP_LEVEL_SKIP_MAX_BYTES = 64 * 1024;
 /**
  * Whether a migration already leaves out a top-level workspace directory of
  * this name without the agent adding a line for it: a built-in regenerable
- * name, or a top-level line (exact or `**\/<name>`) of any ignore file. Reads
- * only the ignore files themselves, each up to
- * AGENT_MIGRATION_TOP_LEVEL_SKIP_MAX_BYTES (for the Cleaner's reminder).
+ * name, or a line of any ignore file that matches it there (an exact path,
+ * `**\/<name>`, or a pattern such as `wt-*\/`). Reads only the ignore files
+ * themselves, each up to AGENT_MIGRATION_TOP_LEVEL_SKIP_MAX_BYTES (for the
+ * Cleaner's reminder).
  */
 export async function readAgentMigrationTopLevelSkip(workspacePath: string): Promise<(name: string) => boolean> {
   const rules = await readAgentMigrationIgnoreRules(path.resolve(workspacePath), AGENT_MIGRATION_TOP_LEVEL_SKIP_MAX_BYTES);
   return (name) => REGENERABLE_DIRECTORY_NAME_SET.has(name)
-    || rules.paths.has(name)
-    || rules.directoryNames.has(name);
+    || matchIgnoreRules(rules, name, name, true) !== null;
 }
 
 /**
@@ -499,38 +731,107 @@ export async function readAgentMigrationWalkSkip(
 }
 
 /**
- * Reads one ignore file at the workspace root: one workspace-relative path per
- * line, `#` comments, and (when `wildcards`) `**\/<name>` for a directory
- * named <name> at any depth (<name> without `/` or pattern characters). Any
- * other pattern is skipped, as is an unsafe path. Only regenerable or
- * re-downloadable content belongs there; exact paths that must always move are
- * dropped here (a wildcard match is checked when it matches, in
- * matchIgnoreRules). A wildcard naming a built-in regenerable directory
- * (`**\/node_modules`) is dropped too: those directories are already skipped
- * as regenerable, and stay reported that way rather than as ignored.
+ * The lines of the agent's own ignore files (`.raftbackupignore`,
+ * `.raftmigrateignore`) that a migration does not apply, each file read up to
+ * AGENT_MIGRATION_TOP_LEVEL_SKIP_MAX_BYTES (for the Cleaner's reminder).
+ * `.raftbackupignore.user` is left out: Raft writes it, and checks each line
+ * before it does.
+ */
+export async function readAgentMigrationAgentIgnoreLinesNotApplied(
+  workspacePath: string,
+): Promise<AgentMigrationIgnoreLineNotApplied[]> {
+  const rules = await readAgentMigrationIgnoreRules(path.resolve(workspacePath), AGENT_MIGRATION_TOP_LEVEL_SKIP_MAX_BYTES);
+  return rules.notApplied.filter((entry) => entry.source !== "userFile");
+}
+
+interface AgentMigrationIgnoreFileLines {
+  paths: string[];
+  directoryNames: string[];
+  patterns: AgentMigrationIgnorePattern[];
+  notApplied: Array<Omit<AgentMigrationIgnoreLineNotApplied, "source">>;
+}
+
+/**
+ * Reads one ignore file at the workspace root, line by line as
+ * parseAgentMigrationIgnoreLine reads each: workspace-relative paths, `#`
+ * comments, and (when `wildcards`) pattern lines. Only regenerable or
+ * re-downloadable content belongs there; exact paths that must always move
+ * are not applied here (a pattern match is checked when it matches, in
+ * matchIgnoreRules). A `**\/<name>` line naming a built-in regenerable
+ * directory (`**\/node_modules`) is dropped too: those directories are already
+ * skipped as regenerable, and stay reported that way rather than as ignored.
+ * At most AGENT_MIGRATION_IGNORE_MAX_PATTERN_LINES distinct pattern lines are
+ * applied; the rest are not (`limit`). Every line not applied, blank lines and
+ * comments aside, is returned in `notApplied` once.
  */
 async function readAgentMigrationIgnoreFile(
   workspace: string,
   fileName: string,
   wildcards: boolean,
   maxBytes?: number,
-): Promise<{ paths: string[]; directoryNames: string[] }> {
+): Promise<AgentMigrationIgnoreFileLines> {
+  const result: AgentMigrationIgnoreFileLines = { paths: [], directoryNames: [], patterns: [], notApplied: [] };
   let text: string;
   try {
     const ignorePath = path.join(workspace, fileName);
-    if (!(await lstat(ignorePath)).isFile()) return { paths: [], directoryNames: [] };
+    if (!(await lstat(ignorePath)).isFile()) return result;
     text = maxBytes === undefined ? await readFile(ignorePath, "utf8") : await readFileHead(ignorePath, maxBytes);
   } catch {
-    return { paths: [], directoryNames: [] };
+    return result;
   }
   const paths = new Set<string>();
   const directoryNames = new Set<string>();
+  const patterns = new Map<string, AgentMigrationIgnorePattern>();
+  const notApplied = new Map<string, AgentMigrationIgnoreLineNotAppliedReason>();
   for (const rawLine of text.split(/\r?\n/)) {
     const line = parseAgentMigrationIgnoreLine(rawLine, workspace, wildcards);
-    if (line.kind === "path") paths.add(line.path);
-    else if (line.kind === "directoryName") directoryNames.add(line.name);
+    switch (line.kind) {
+      case "path":
+        paths.add(line.path);
+        break;
+      case "directoryName":
+        directoryNames.add(line.name);
+        break;
+      case "pattern":
+        if (patterns.has(line.pattern.text)) break;
+        if (patterns.size >= AGENT_MIGRATION_IGNORE_MAX_PATTERN_LINES) {
+          noteNotApplied(notApplied, rawLine, "limit");
+          break;
+        }
+        patterns.set(line.pattern.text, line.pattern);
+        break;
+      case "forcedKeep":
+        noteNotApplied(notApplied, rawLine, "always_moved");
+        break;
+      case "unsupported":
+        noteNotApplied(notApplied, rawLine, line.reason);
+        break;
+      case "skipped":
+        break;
+    }
   }
-  return { paths: [...paths], directoryNames: [...directoryNames] };
+  result.paths = [...paths];
+  result.directoryNames = [...directoryNames];
+  result.patterns = [...patterns.values()];
+  result.notApplied = [...notApplied].map(([line, reason]) => ({ line, reason }));
+  return result;
+}
+
+// C0/C1 controls, the Unicode line/paragraph separators and bidi embedding/override/isolate controls: shown as U+FFFD.
+const IGNORE_LINE_UNSAFE_CHARS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g;
+
+function noteNotApplied(
+  notApplied: Map<string, AgentMigrationIgnoreLineNotAppliedReason>,
+  rawLine: string,
+  reason: AgentMigrationIgnoreLineNotAppliedReason,
+): void {
+  let line = "";
+  // Cut by UTF-16 length (the summary's bound) without splitting a surrogate pair.
+  for (const char of rawLine.trim().replace(IGNORE_LINE_UNSAFE_CHARS, "\uFFFD")) {
+    if (line.length + char.length > MAX_AGENT_MIGRATION_IGNORE_LINE_CHARS) break;
+    line += char;
+  }
+  if (line && !notApplied.has(line)) notApplied.set(line, reason);
 }
 
 /** The first `maxBytes` of a file; when cut there, without the line the cut split. */
@@ -553,22 +854,47 @@ export async function readFileHead(filePath: string, maxBytes: number): Promise<
   }
 }
 
+/**
+ * A pattern line as the reader applies it. Each segment is one path segment:
+ * a literal name, or a glob in which `*` matches any run of characters and
+ * `?` one character, never across `/`.
+ */
+export interface AgentMigrationIgnorePattern {
+  /** The line in the form the reader applies (what a writer puts in the file). */
+  text: string;
+  /**
+   * From the workspace root (`wt-*`, `work/x/*`): matches only entries at
+   * exactly this depth. Otherwise (`**\/a/b`, `**\/build-*`) the entry's last
+   * segments match, at any depth.
+   */
+  anchored: boolean;
+  segments: string[];
+  /** Written with a trailing `/` (or as `x/**`): matches directories only. */
+  directoryOnly: boolean;
+}
+
 /** One ignore-file line as readAgentMigrationIgnoreFile applies it. */
 export type AgentMigrationIgnoreLine =
   /** An exact workspace-relative path, normalized. */
   | { kind: "path"; path: string }
-  /** A `**\/<name>` line. */
+  /** A `**\/<name>` line: directories named <name> at any depth. */
   | { kind: "directoryName"; name: string }
-  /** Not applied: blank, a comment, a pattern, an unsafe path, or a wildcard naming a built-in regenerable directory. */
+  /** Any other supported pattern line. */
+  | { kind: "pattern"; pattern: AgentMigrationIgnorePattern }
+  /** Nothing to apply: blank, a comment, or `**\/<name>` naming a built-in regenerable directory (skipped anyway). */
   | { kind: "skipped" }
-  /** Skipped: an exact path that always moves. */
-  | { kind: "forcedKeep" };
+  /** Not applied: a line that can only name what always moves. */
+  | { kind: "forcedKeep" }
+  /** Not applied: a pattern the reader does not support, an unsafe path, or a pattern of wildcards and dots only. */
+  | { kind: "unsupported"; reason: "pattern" | "unsafe" | "too_broad" };
 
 /**
  * The per-line rule of readAgentMigrationIgnoreFile, for one line (no line
  * breaks). Also what Raft checks before it appends a line to
  * `.raftbackupignore.user` (agentMigrationUserIgnore.ts), so a written line
- * means exactly what the reader will apply.
+ * means exactly what the reader will apply. `wildcards` false (the legacy
+ * `.raftmigrateignore`) reads exact paths only; every pattern line is then
+ * `unsupported`.
  */
 export function parseAgentMigrationIgnoreLine(
   rawLine: string,
@@ -578,16 +904,90 @@ export function parseAgentMigrationIgnoreLine(
   const line = rawLine.trim();
   if (!line || line.startsWith("#")) return { kind: "skipped" };
   const entry = line.replace(/^\.\//, "").replace(/\/+$/, "");
-  if (wildcards && entry.startsWith(WILDCARD_DIRECTORY_PREFIX)) {
-    const name = entry.slice(WILDCARD_DIRECTORY_PREFIX.length);
-    return isWildcardDirectoryName(name) && !REGENERABLE_DIRECTORY_NAME_SET.has(name)
-      ? { kind: "directoryName", name }
-      : { kind: "skipped" };
+  if (!entry.startsWith(WILDCARD_DIRECTORY_PREFIX) && !IGNORE_PATTERN_CHARS.test(entry)) {
+    const normalized = normalizeIgnorePath(entry, workspace);
+    if (normalized === null) return { kind: "unsupported", reason: "unsafe" };
+    return isAlwaysMovedPath(normalized) ? { kind: "forcedKeep" } : { kind: "path", path: normalized };
   }
-  if (IGNORE_PATTERN_CHARS.test(line)) return { kind: "skipped" };
-  const normalized = normalizeIgnorePath(entry, workspace);
-  if (normalized === null) return { kind: "skipped" };
-  return isAlwaysMovedPath(normalized) ? { kind: "forcedKeep" } : { kind: "path", path: normalized };
+  if (!wildcards) return { kind: "unsupported", reason: "pattern" };
+  return parseIgnorePatternLine(line, workspace);
+}
+
+function parseIgnorePatternLine(line: string, workspace: string): AgentMigrationIgnoreLine {
+  let body = line.replace(/^\.\//, "");
+  if (IGNORE_UNSUPPORTED_PATTERN_CHARS.test(body)) return { kind: "unsupported", reason: "pattern" };
+  if (body.includes("\0") || body.startsWith("/") || WINDOWS_DRIVE_PATH_PATTERN.test(body)) {
+    return { kind: "unsupported", reason: "unsafe" };
+  }
+  let directoryOnly = /\/$/.test(body);
+  body = body.replace(/\/+$/, "");
+  // `x/**` is everything under x: the same as leaving out the directory x.
+  while (body.endsWith("/**")) {
+    body = body.slice(0, -3).replace(/\/+$/, "");
+    directoryOnly = true;
+  }
+  let anchored = true;
+  if (body.startsWith(WILDCARD_DIRECTORY_PREFIX)) {
+    anchored = false;
+    body = body.slice(WILDCARD_DIRECTORY_PREFIX.length);
+  }
+  const segments = body.split("/").filter((segment) => segment !== "" && segment !== ".");
+  if (segments.length === 0 || body === "**") return { kind: "unsupported", reason: "too_broad" };
+  if (segments.includes("..")) return { kind: "unsupported", reason: "unsafe" };
+  // Every segment matches nearly any name (`*`, `***`, `**\/*.*`, `*\/?*.*`).
+  if (segments.every((segment) => IGNORE_ONLY_WILDCARDS.test(segment))) return { kind: "unsupported", reason: "too_broad" };
+  // `**` anywhere else (`a/**/b`, `a**`) is not supported.
+  if (segments.some((segment) => segment.includes("**"))) return { kind: "unsupported", reason: "pattern" };
+  const hasGlob = segments.some((segment) => IGNORE_GLOB_CHARS.test(segment));
+  if (hasGlob && segments.some((segment) => IGNORE_GLOB_CHARS.test(segment) && (
+    segment.length > AGENT_MIGRATION_IGNORE_MAX_SEGMENT_CHARS
+    || (segment.match(/\*/g)?.length ?? 0) > AGENT_MIGRATION_IGNORE_MAX_SEGMENT_STARS
+  ))) {
+    return { kind: "unsupported", reason: "pattern" };
+  }
+  if (!hasGlob) {
+    // `x/**` alone: the exact path x.
+    if (anchored) return parseAgentMigrationIgnoreLine(segments.join("/"), workspace, false);
+    // `**/<name>`: as before, directories only, never a built-in regenerable name.
+    if (segments.length === 1) {
+      const name = segments[0]!;
+      return isWildcardDirectoryName(name) && !REGENERABLE_DIRECTORY_NAME_SET.has(name)
+        ? { kind: "directoryName", name }
+        : { kind: "skipped" };
+    }
+  }
+  if (anchored && anchoredPatternOnlyNamesAlwaysMoved(segments)) return { kind: "forcedKeep" };
+  const text = `${anchored ? "" : WILDCARD_DIRECTORY_PREFIX}${segments.join("/")}${directoryOnly ? "/" : ""}`;
+  return { kind: "pattern", pattern: { text, anchored, segments, directoryOnly } };
+}
+
+/**
+ * Whether an anchored pattern can only name what always moves, so applying it
+ * would do nothing: its literal leading segments already name an always-moved
+ * directory or a path in it (`notes/*`, `.raft/activity/*`), or it has no `*`
+ * where it is compared and matches an always-moved path, a parent of one, or
+ * a path in an always-moved directory (`MEMORY.m?`, `.raftbackupignor?`,
+ * `.raft/activit?`, `.raf?`, `note?/*`). Its `?` could also match a
+ * name that does not always move; a line that close to a protected name is
+ * reported rather than half applied.
+ */
+function anchoredPatternOnlyNamesAlwaysMoved(segments: readonly string[]): boolean {
+  const literal: string[] = [];
+  for (const segment of segments) {
+    if (IGNORE_GLOB_CHARS.test(segment)) break;
+    literal.push(segment);
+  }
+  const prefix = literal.join("/");
+  if (prefix !== "" && ALWAYS_MOVED_DIRECTORIES.some((directory) =>
+    prefix === directory || prefix.startsWith(`${directory}/`))) {
+    return true;
+  }
+  // The segments compared with a protected name have no `*`, and each matches it.
+  const matchesLeading = (target: readonly string[]) =>
+    target.every((name, index) => !segments[index]!.includes("*")
+      && matchSegmentGlob(compileSegmentGlob(segments[index]!), name));
+  return ALWAYS_MOVED_PATTERN_TARGETS.some((target) => target.length === segments.length && matchesLeading(target))
+    || ALWAYS_MOVED_DIRECTORY_SEGMENTS.some((directory) => directory.length < segments.length && matchesLeading(directory));
 }
 
 function isWildcardDirectoryName(name: string): boolean {
@@ -602,13 +1002,15 @@ function isWildcardDirectoryName(name: string): boolean {
 
 /**
  * The ignore line that excludes this walked entry, if any. An exact path and a
- * wildcard from the same file count as the exact path; otherwise the earlier
- * source wins. Wildcards match directories only (not files or symlinks), and
- * never a path that must always move.
+ * pattern from the same file count as the exact path; otherwise the earlier
+ * source wins. `**\/<name>` matches directories only, as does a pattern
+ * written with a trailing `/`; no pattern matches a path that must always
+ * move, nor a directory with a built-in regenerable name (reported as
+ * regenerable instead).
  *
  * Precedence decides between lines that name the same entry only. The walk
  * stops at the first excluded directory, so a path inside it is never matched
- * on its own: everything under a directory a `.raftbackupignore` wildcard
+ * on its own: everything under a directory a `.raftbackupignore` pattern
  * excludes is attributed to `.raftbackupignore`, even where a
  * `.raftbackupignore.user` line (the earlier source) names a deeper path.
  */
@@ -619,13 +1021,69 @@ function matchIgnoreRules(
   isDirectory: boolean,
 ): AgentMigrationIgnoreMatch | null {
   const exact = rules.paths.get(relativePath);
-  const wildcard = isDirectory && rules.directoryNames.size > 0 && !isAlwaysMovedPath(relativePath)
-    ? rules.directoryNames.get(name)
-    : undefined;
+  let wildcard = isDirectory && rules.directoryNames.size > 0 ? rules.directoryNames.get(name) : undefined;
+  if (rules.patternCount > 0 && !(isDirectory && REGENERABLE_DIRECTORY_NAME_SET.has(name))) {
+    const pattern = matchIgnorePatterns(rules, relativePath, name, isDirectory);
+    if (pattern && (!wildcard || ignoreSourceRank(pattern) < ignoreSourceRank(wildcard))) wildcard = pattern;
+  }
+  // Checked only once something matched: most entries match nothing.
+  if (wildcard && isAlwaysMovedPath(relativePath)) wildcard = undefined;
   if (exact && (!wildcard || ignoreSourceRank(exact) <= ignoreSourceRank(wildcard))) {
     return { source: exact, wildcard: false };
   }
   return wildcard ? { source: wildcard, wildcard: true } : null;
+}
+
+/** The earliest source with a pattern line matching this entry, comparing only the indexed candidates. */
+function matchIgnorePatterns(
+  rules: AgentMigrationIgnoreRules,
+  relativePath: string,
+  name: string,
+  isDirectory: boolean,
+): AgentMigrationIgnoreSource | undefined {
+  const segments = relativePath.split("/");
+  let best: AgentMigrationIgnoreSource | undefined;
+  const consider = (patterns: readonly CompiledIgnorePattern[] | undefined) => {
+    if (!patterns) return;
+    for (const pattern of patterns) {
+      if (best !== undefined && ignoreSourceRank(pattern.source) >= ignoreSourceRank(best)) continue;
+      if (pattern.directoryOnly && !isDirectory) continue;
+      if (patternMatchesSegments(pattern, segments)) best = pattern.source;
+    }
+  };
+  const considerGlobs = (groups: Map<string, GlobPatternGroup> | undefined, segment: string) => {
+    if (!groups) return;
+    for (const group of groups.values()) if (matchSegmentGlob(group.glob, segment)) consider(group.patterns);
+  };
+  const bucket = rules.anchored.get(segments.length);
+  if (bucket) {
+    consider(bucket.byFirstSegment.get(segments[0]!));
+    if (bucket.byFirstGlob.size > 0) considerGlobs(bucket.byFirstGlob, segments[0]!);
+  }
+  consider(rules.suffixByLastSegment.get(name));
+  if (rules.suffixByLastGlob.size > 0) considerGlobs(rules.suffixByLastGlob, name);
+  return best;
+}
+
+/** Whether a parsed pattern line matches this workspace-relative entry, as the walk compares it (for tests). */
+export function agentMigrationIgnorePatternMatches(
+  pattern: AgentMigrationIgnorePattern,
+  relativePath: string,
+  isDirectory: boolean,
+): boolean {
+  const compiled = compileIgnorePattern(pattern, "agentFile");
+  return (isDirectory || !compiled.directoryOnly) && patternMatchesSegments(compiled, relativePath.split("/"));
+}
+
+function patternMatchesSegments(pattern: CompiledIgnorePattern, segments: readonly string[]): boolean {
+  const offset = segments.length - pattern.segments.length;
+  if (offset < 0 || (pattern.anchored && offset !== 0)) return false;
+  for (let index = 0; index < pattern.segments.length; index += 1) {
+    const expected = pattern.segments[index]!;
+    const actual = segments[offset + index]!;
+    if (!matchCompiledSegment(expected, actual)) return false;
+  }
+  return true;
 }
 
 function ignoreSourceRank(source: AgentMigrationIgnoreSource): number {

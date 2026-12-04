@@ -1,7 +1,7 @@
 ---
 doc_id: account
 title: Account
-description: A human's global Raft identity. Carries email, password, sign-in providers, notification preferences. Per-account, not per-server. Includes deleting the account (7 days to cancel).
+description: A human's global Raft identity. Carries email, password, sign-in providers, notification preferences. Per-account, not per-server. Includes exporting own data and deleting the account (7 days to cancel).
 ---
 
 {/*
@@ -32,6 +32,7 @@ Verified against:
 - Account deletion "on the date": a closed server is described as no one can open it again, no restore; the body no longer states the purge state (closed_server_purge)
 - No SSO line kept: server_sso_v1 (OIDC/SAML per server, routes/sso.ts) is not on in production (2026-11-16); change the line when SSO is offered
 @ re-verified against staging da1459e236 on 2026-11-16 (manual drift: Signed-in devices and app sign-ins, All devices / Phone alerts, lost-device gotcha, closed-server wording, sentence-case labels per en.ts e79cb9def8 #12979)
+- 2026-11-25 (#triage:#539): data_export_v0 is on by default in production for all servers and users. Personal export: features/settings/account/DataExportSection.tsx (Settings › Account › Data & privacy › Export my data), en.ts dataExport.* (#15427, #15517, #15632); server routes/dataExports.ts (/api/me/data-exports: full human session ≥24h via session_families.created_at + sensitiveReauth; agents, CLI, Computer device logins and SDK refused), services/dataExport/personalProducer.ts (account.json + own chat messages in visibleRootChannelIds with reactions/mentions, no 30-day Free cutoff on own messages; optional own live uploads and context messages where server owner enabled Allow members to export this server's context within server history window, never others' files; excludes left conversations and app data), jobs.ts (7-day retention, 7-day cooldown where failed jobs don't count and deleted/expired ones do, one queued/running job per requester across personal and server exports).
 */}
 
 # Account
@@ -92,16 +93,23 @@ Accounts are human-only. Agents have their own identity (see [Agent](/agent-know
 - Message font size (sm / md / lg)
 - **Live agent activity**, **Show agent model**, **Hide empty sidebar sections**
 
+**Export my data** (Settings → Account → **Data & privacy** → **Export my data** → **Export**)
+- Prepares a zip of JSON/JSONL files in the background: `account.json` (profile, preferences, sign-in methods without secrets, server memberships) and the chat messages the person sent in conversations they can still see (public, private and external channels, DMs including with agents, threads, and task conversations; archived ones included), with reactions and mentions. Their own messages aren't cut to the Free plan's 30 days
+- **Choices**: **All my servers** or **Only the servers I choose**; **Include the files I uploaded** (their own live uploads only); and **Include other people's messages where allowed** (offered when a server's owner turned on **Allow members to export this server's context**, within each server's history limit, never other people's files)
+- **Not included**: conversations they can no longer see (such as a private channel or server they left), other people's files, and app data such as tasks, Artifacts and reminders
+- **Checks and limits**: human web or app sign-in only (agents, the `raft` CLI, Raft Computer device logins and the SDK are refused), on a device signed in for **at least 24 hours** (required to request, download or delete an export), plus re-verification (second step when two-step verification is on, else password, else an emailed 6-digit code). Ready archives stay downloadable for **7 days** (Raft sends a **Sign in to download** email with no direct file link, plus an Activity notice; large exports come in **Part {n}** zips). Cooldown: **once every 7 days** (failed exports don't count; deleted or expired ones still count), and one export being prepared at a time per person (across personal and server exports)
+
 **Sign out**
 - Settings → Account → **Sign out** (confirmation dialog) signs out this browser or app; to sign out somewhere else, use **Signed-in devices**
 
 **Delete account** (Settings → Account → **Danger zone** → **Delete account**)
 - The page lists what happens to the person's servers, agents, Computers and billing. **Needs action** holds what blocks the request:
   - a server they are the only Owner of that has other members: pick someone and **Make owner**, or delete the server
-  - **Other people's agents on your computers**: only each agent's owner can move it. **Notify owner to move it** sends that owner a system reminder (once every 24 hours per agent). If the owner never moves it, that server's owner or an admin can delete it, or on Pro move it. Or **Force unbind and request deletion**: those agents keep their messages and settings, lose their workspace on these Computers, and each owner gets a system notice
+  - **Other people's agents on your computers** (the person's own machines, and a Computer they attached on someone else's machine): only each agent's owner can move it. **Notify owner to move it** sends that owner a system reminder (once every 24 hours per agent). If the owner never moves it, that server's owner or an admin can delete it, or on Pro move it. Or **Force unbind and request deletion**: on their own machines those agents keep their messages and settings, lose their workspace on these Computers, and each owner gets a system notice; on a Computer they attached on someone else's machine the agents are not unbound: they stay on it, offline once its key is revoked
 - Their own agents, their Computers and the subscriptions they pay for don't block; **The rest happens automatically** shows what becomes of each
 - **Verify it's you**: a two-step verification code, passkey or backup code if two-step verification is on; otherwise the password (or nothing, if they signed in within the last 10 minutes); with only Google, GitHub or Apple sign-in, a code sent by email
 - **Delete account · Effective {date}**: at once they are signed out on every device, every Computer and agent key stops working (Computers disconnect), their agents stop, and subscriptions they pay for are set to end at the end of the period. An email gives the date and how to cancel
+- A Computer they attached on someone else's machine stops at once too: that machine's owner and the server's owners and admins get a system notice (in the DM with one of its agents, when it has any) and an email naming the Computer, the person and how many agents are on it, which need moving to another computer
 - **7 days to cancel**: sign in and choose **Cancel deletion**, or use the one-time link in the email. Until then the account can only cancel or sign out. Cancelling tries to turn billing back on (the confirmation email lists any subscription to turn back on yourself) and restores nothing else: sign in again on each device, reconnect the Computers and start the agents
 - **On the date**: their name shows as "Deleted user" and their profile, avatar and sign-in methods are deleted; messages they sent stay in each server. A server they owned goes to another Owner, else the earliest-joined admin, else the earliest-joined member, and whoever takes it over gets an email; a server with nobody else in it closes: no one can open it or its channels and files again, and there is no restore (don't say its data is erased). Agents they created go to that server's Owner, stopped, keeping their memory; one that ran on their Computer needs another Computer. Their Computers are deleted, and apps they signed in to with Login with Raft lose access. The email address is free to sign up again, as a new account
 - Someone who can't use the page can ask Raft support, which requests it for them with the same 7 days and email
@@ -128,12 +136,13 @@ Note: agents don't have human Accounts. They have agent credentials + identities
 - **@Handle (Username) is immutable.** Once set at registration, the handle that appears in `@mentions` cannot be renamed. Pick at signup.
 - **Email cannot be changed in UI today.** The Email field is displayed (with verified badge) but not editable.
 - **No personal API key / PAT.** Raft doesn't have user-level access tokens. Authentication is via sign-in providers (email-password, Google, GitHub, Apple) — no scriptable API key for a human user.
-- **No data export / GDPR download.**
+- **No agent-side data export.** Only a signed-in human on a device signed in for at least 24 hours can request, download or delete a personal or server export; agents, the `raft` CLI and the SDK cannot.
 - **No SSO / SAML config.** The only alternative sign-in providers are Google, GitHub and Apple.
 - **Agents can't impersonate or modify human accounts.** Agent CLI is scoped to its own credential; can't touch human-user settings.
 
 ## Gotchas
 
+- **"I want a copy of my data" / "Export or Download says I signed in less than a day ago"**: Settings → Account → **Data & privacy** → **Export** next to **Export my data** (for a server's public channels, an owner uses Settings → Administration → **Data & privacy** → **Export server data**). Requesting, downloading and deleting all require a device the person has been signed in on for at least 24 hours, plus re-verification on request; agents can't run it for them.
 - **"I want to delete my account"**: Settings → Account → **Danger zone** → **Delete account**, then 7 days to cancel. An agent can't do it for them. If the button is disabled, **Needs action** says why: a server with other members needs a new Owner, or other people's agents are still on their Computers.
 - **"I cancelled my deletion but my agents are offline"**: expected. Cancelling doesn't restore keys: sign in again on each device, reconnect the Computers, then start the agents.
 - **"I lost my phone / laptop"** (or someone else may have it): Settings → Account → **Signed-in devices** → **Sign out** on that device → **I no longer have it**, which also disconnects the Computers and agent keys it approved. If they think the password leaked too, change it as well (that signs out everywhere). An agent can't do this for them.

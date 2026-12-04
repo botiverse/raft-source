@@ -39,6 +39,7 @@ import * as channelService from "../services/channelService";
 import type { DatabaseExecutor } from "../db/index";
 import { autoAssignMachine, createAgent } from "../services/agentService";
 import { findComputerByApiKeyWithReason } from "../services/computerCredentialService";
+import { __settleComputerRevokedAnnouncementsForTests } from "../services/computerDetachedNotices";
 import { __setEmailDeliveryObserverForTests, type EmailDelivery } from "../services/emailService";
 import { signInForTest } from "../test/integration/credentials";
 import type { createSeed } from "../test/integration/seed";
@@ -607,11 +608,13 @@ test("a request signs out everywhere, revokes keys and Computers, stops the pers
   }
 });
 
-test("a Computer the person attached on someone else's machine: the server's owner is told with the account deletion's own text", async ({ app, seed }) => {
+test("a Computer the person attached on someone else's machine: the server's owners and admins are told, in a notice and by email, naming it, the person and its agents", async ({ app, seed }) => {
   const owner = await seed.human();
-  const human = await seed.human(passwordUser);
-  const server = await seed.server({ owner, members: [human] });
+  const admin = await seed.human();
+  const human = await seed.human({ ...passwordUser, name: "Dana" });
+  const server = await seed.server({ owner, members: [human], name: "Studio" });
   await getDb().update(serverMembers).set({ role: "admin" }).where(and(eq(serverMembers.serverId, server.id), eq(serverMembers.userId, human.id)));
+  await getDb().insert(serverMembers).values({ serverId: server.id, userId: admin.id, role: "admin" });
   const web = await signInForTest(human.id);
   const attached = await call(app.baseUrl, web.token, "POST", "/api/computer/attach", { serverSlug: server.slug, name: "borrowed-desk" });
   assert.equal(attached.status, 201, JSON.stringify(attached.body));
@@ -624,18 +627,87 @@ test("a Computer the person attached on someone else's machine: the server's own
   try {
     const requested = await call(app.baseUrl, web.token, "POST", DELETION);
     assert.equal(requested.status, 200, JSON.stringify(requested.body));
+    // The notices and emails follow the response.
+    await __settleComputerRevokedAnnouncementsForTests();
   } finally {
     emails.stop();
   }
 
-  const dm = await channelService.findOrCreateDM(server.id, owner.id, mine.id);
-  const notices = await getDb().select({ content: messages.content }).from(messages).where(and(eq(messages.channelId, dm!.id), eq(messages.messageType, "system")));
-  assert.equal(notices.length, 1, JSON.stringify(notices));
-  assert.match(
-    notices[0]!.content,
-    /^@desk-agent is offline: the computer "borrowed-desk" it runs on was disconnected because the person who set it up is deleting their account\. It stays disconnected even if they cancel\. Move the agent to another computer to get it running again; it keeps its settings\.\nAgent page: /,
-  );
+  for (const manager of [owner, admin]) {
+    const dm = await channelService.findOrCreateDM(server.id, manager.id, mine.id);
+    const notices = await getDb().select({ content: messages.content }).from(messages).where(and(eq(messages.channelId, dm!.id), eq(messages.messageType, "system")));
+    assert.equal(notices.length, 1, JSON.stringify(notices));
+    assert.match(
+      notices[0]!.content,
+      /^@desk-agent is offline: Dana is deleting their account, so the computer "borrowed-desk" they attached was disconnected\. It stays disconnected even if they cancel\. Move the agent to another computer to get it running again; it keeps its settings\.\nAgent page: /,
+    );
+  }
+  const stopped = emails.deliveries.filter((mail) => mail.subject === "Dana's Computer borrowed-desk stopped");
+  assert.deepEqual(stopped.map((mail) => mail.to).sort(), [owner.email, admin.email].sort());
+  assert.match(stopped[0]!.text!, /Dana is deleting their Raft account, so the Computer borrowed-desk they attached to Studio was disconnected\./);
+  assert.match(stopped[0]!.text!, /1 agent on it is offline until someone moves it to another computer\./);
 });
+
+test("someone else's agent on a Computer the person attached on a third person's machine blocks too and needs the same force, but stays bound: the Computer is revoked and the machine's owner, owners and admins are told", async ({ app, seed }) => {
+  const owner = await seed.human();
+  const human = await seed.human(passwordUser);
+  const colleague = await seed.human({ name: "Colleague" });
+  const keeper = await seed.human();
+  const admin = await seed.human();
+  const server = await seed.server({ owner, members: [human, colleague, keeper], name: "Home" });
+  await getDb().insert(serverMembers).values({ serverId: server.id, userId: admin.id, role: "admin" });
+  const desk = await seedMachine(server.id, keeper.id, "keepers-desk");
+  await getDb().insert(computers).values({
+    serverId: server.id, name: "keepers-desk", machineId: desk.id, apiKeyHash: "h", apiKeyPrefix: `sk_computer_${randomUUID().slice(0, 8)}`, attachedByUserId: human.id,
+  });
+  const theirs = await createAgent(server.id, "colleagues-agent", { runtime: "external", creatorType: "user", creatorId: colleague.id });
+  const own = await createAgent(server.id, "own-agent", { runtime: "external", creatorType: "user", creatorId: human.id });
+  await getDb().update(agents).set({ machineId: desk.id }).where(inArray(agents.id, [theirs.id, own.id]));
+  const session = await signInForTest(human.id);
+  const homeServer = { id: server.id, name: "Home", slug: server.slug };
+
+  const overview = await call(app.baseUrl, session.token, "GET", DELETION);
+  assert.deepEqual((overview.body.computers as Array<{ id: string }>).map((computer) => computer.id), [desk.id], "listed with the person's Computers");
+  const conflict = await call(app.baseUrl, session.token, "POST", DELETION);
+  assert.equal(conflict.status, 409, JSON.stringify(conflict.body));
+  assert.equal(conflict.body.code, "others_agents_on_computers");
+  assert.deepEqual(conflict.body.agents, [
+    { id: theirs.id, name: "colleagues-agent", server: homeServer, computer: { id: desk.id, name: "keepers-desk" }, owner: { id: colleague.id, name: "Colleague" }, personalAssistant: false, ownerNotifiedAt: null, ownerNextNotifyAt: null },
+  ]);
+  assert.deepEqual(await requestRows(human.id), []);
+
+  const forced = await call(app.baseUrl, session.token, "POST", DELETION, { forceAgentIds: [theirs.id] });
+  assert.equal(forced.status, 200, JSON.stringify(forced.body));
+  await __settleComputerRevokedAnnouncementsForTests();
+  // Not the person's machine to clear: both agents stay bound to it, offline with its Computer revoked.
+  const bound = await getDb().select({ id: agents.id, machineId: agents.machineId, releaseReason: agents.machineReleaseReason }).from(agents).where(inArray(agents.id, [theirs.id, own.id]));
+  assert.deepEqual(bound.map((agent) => [agent.machineId, agent.releaseReason]), [[desk.id, null], [desk.id, null]]);
+  const [revoked] = await getDb().select({ revokedAt: computers.revokedAt }).from(computers).where(eq(computers.machineId, desk.id));
+  assert.ok(revoked!.revokedAt, "the Computer is revoked");
+  const unboundAudit = await getDb().select({ id: integrationAuditEvents.id }).from(integrationAuditEvents)
+    .where(and(eq(integrationAuditEvents.serverId, server.id), eq(integrationAuditEvents.eventType, "account.deletion_unbound_others_agents")));
+  assert.deepEqual(unboundAudit, [], "nothing unbound");
+  // The machine's owner, the server's owner and its admin each get the listing naming the Computer; the colleague hears of their agent.
+  for (const person of [keeper, owner, admin]) {
+    const notices = await noticesTo(server.id, person.id, [theirs.id, own.id]);
+    assert.equal(notices.length, 1, `${person.id}: ${JSON.stringify(notices)}`);
+    assert.match(notices[0]!, /2 agents are offline \(@colleagues-agent and @own-agent\): .* is deleting their account, so the computer "keepers-desk" they attached was disconnected\./);
+  }
+  const toColleague = await noticesTo(server.id, colleague.id, [theirs.id]);
+  assert.equal(toColleague.length, 1);
+  assert.match(toColleague[0]!, /^@colleagues-agent is offline: the computer "keepers-desk" it runs on was disconnected because the person who set it up is deleting their account\./);
+});
+
+/** The system notices in the DMs between `userId` and these agents. */
+async function noticesTo(serverId: string, userId: string, agentIds: readonly string[]): Promise<string[]> {
+  const contents: string[] = [];
+  for (const agentId of agentIds) {
+    const dm = await channelService.findOrCreateDM(serverId, userId, agentId);
+    const rows = await getDb().select({ content: messages.content }).from(messages).where(and(eq(messages.channelId, dm!.id), eq(messages.messageType, "system")));
+    contents.push(...rows.map((row) => row.content));
+  }
+  return contents;
+}
 
 // A personal assistant is never on a Computer (agents_assistant_not_on_machine), so a blocker's owner is its creator.
 test("a blocker's owner is null once its creator left the agent's server", async ({ app, seed }) => {

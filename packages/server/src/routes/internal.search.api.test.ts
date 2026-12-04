@@ -15,7 +15,7 @@ import { eq } from "drizzle-orm";
 import { agentApiMessageEnvelopeSchema, agentApiSearchResultSchema, BasicTracer, MemoryTraceSink } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import { traceAgentIdHash, traceServerIdHash } from "../tracing/traceIdentity";
-import { agents, channelAgents, externalActorProjections, externalMessageAuthorFacts, messages, serverMembers, servers, users } from "../db/schema";
+import { agents, channelAgents, externalActorProjections, externalMessageAuthorFacts, messages, serverMembers, servers, tasks, users } from "../db/schema";
 import { createAgent } from "../services/agentService";
 import { placeAgentOnMachine } from "../test/agentMachineFixture";
 import { addHuman, createChannel, getOrCreateThread } from "../services/channelService";
@@ -24,6 +24,7 @@ import { registerMachine } from "../services/machineService";
 import { createServer } from "../services/serverService";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import * as taskService from "../services/taskService";
+import { waitForRequestSpans } from "../test/handlerTraceEvents";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -127,9 +128,9 @@ test("internal agent search resolves sender handle refs and filters by sender", 
   // on the request span and its search spans, never by the raw id.
   const agentHash = traceAgentIdHash(agent.id);
   assert.match(agentHash ?? "", /^[0-9a-f]{16}$/);
-  const requestSpan = sink.getAllSpans().find((span) =>
+  const [requestSpan] = await waitForRequestSpans(() => sink.getAllSpans().filter((span) =>
     span.name === "server.http.request" && span.attrs?.route_pattern === "/internal/agent/:id/search"
-  );
+  ));
   assert.ok(requestSpan, "expected managed agent search request span");
   const childSpans = sink.getAllSpans().filter((span) =>
     span.context.traceId === requestSpan.context.traceId && span.name !== "server.http.request"
@@ -178,7 +179,10 @@ test("both agent search routes keep anonymous Slack readable without an addressa
     assert.equal(response.status, 200);
     const body = await response.json() as { results: Array<Record<string, unknown>> };
     const result = body.results.find(row => row.id === message.id);
-    assert.ok(result); assert.equal(result.senderId, ""); assert.equal(result.senderName, "Slack");
+    // Both agent search routes: an author that is not a Raft account is `+<source>:<name>` with `external_sender`.
+    assert.ok(result); assert.equal(result.senderId, ""); assert.equal(result.senderName, "+slack:Slack");
+    assert.deepEqual(result.external_sender, { source: "slack", display_name: "Slack" });
+    assert.equal("externalSender" in result, false);
     assert.equal("external_message" in result, false);
     assert.equal(agentApiSearchResultSchema.safeParse(result).success, true);
   }
@@ -190,6 +194,8 @@ test("both agent search routes keep anonymous Slack readable without an addressa
     const result = body.messages.find(row => row.id === message.id || row.message_id === message.id);
     assert.ok(result, `anonymous message missing from ${path}`);
     assert.equal(result.senderId ?? result.sender_id, "");
+    assert.equal(result.senderName ?? result.sender_name, "+slack:Slack");
+    assert.deepEqual(result.external_sender, { source: "slack", display_name: "Slack" });
     assert.equal("external_message" in result, false);
     const parsed = agentApiMessageEnvelopeSchema.safeParse(result);
     assert.equal(parsed.success, true, parsed.success ? "" : JSON.stringify(parsed.error.issues));
@@ -224,9 +230,14 @@ test("internal agent search preserves an amended task host hit and attaches its 
     owner.id,
     "supersessionneedle original premise",
   );
-  const task = await taskService.convertMessageToTask(hostMessage.id, "user", owner.id, channel.id);
-  assert.notEqual(typeof task, "string", String(task));
-  if (typeof task === "string") return;
+  // A pre-v2 task: its searchable chat host message is the task (task creation
+  // no longer writes host messages, so the row is pinned to this one, the shape
+  // seedPreV2Tasks writes).
+  const { tasks: [task] } = await taskService.createTasks(channel.id, "user", owner.id, [{ title: hostMessage.content }]);
+  assert.ok(task);
+  await getDb().update(tasks)
+    .set({ messageId: hostMessage.id, sourceMessageId: hostMessage.id, ownConversation: false })
+    .where(eq(tasks.id, task.id));
   assert.notEqual(typeof await taskService.amendTask(task.id, {
     title: "intermediate premise",
     description: "intermediate details",

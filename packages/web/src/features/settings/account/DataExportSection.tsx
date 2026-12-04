@@ -14,7 +14,7 @@
  * (`/?data_export=<id>`, App.tsx) opens this page on the section with that
  * export marked.
  */
-import { Button, Checkbox, DialogDescription, Field, FieldDescription, FieldError, FieldItem, FieldLabel, ListRow, ListRowBody, ListRowDescription, ListRowGroup, ListRowTitle, RadioGroup, RadioGroupItem } from "@botiverse/raft-ui";
+import { Button, Checkbox, DialogDescription, Field, FieldError, FieldItem, FieldLabel, ListRow, ListRowBody, ListRowDescription, ListRowGroup, ListRowTitle, RadioGroup, RadioGroupItem, helperText } from "@botiverse/raft-ui";
 import { ChoiceList } from "@botiverse/raft-ui/wip";
 import type { ChoiceListItem } from "@botiverse/raft-ui/wip";
 import type { PersonalDataExportScope } from "@botiverse/raft-shared";
@@ -137,8 +137,9 @@ function PersonalRequestDialog({ contextServerIds, onClose, onCreated }: { conte
 
   const scopeStep = useCallback((busy: boolean) => (
     <>
-      <DialogDescription>{formatMessage({ id: "dataExport.dialogDescription" })}</DialogDescription>
-      <DialogDescription>{formatMessage({ id: "dataExport.notIncluded" })}</DialogDescription>
+      <DialogDescription>
+        {helperText(formatMessage({ id: "dataExport.notIncluded" }), { why: "consequence", about: "data export" })}
+      </DialogDescription>
       {/* DS RadioGroup: each answer a <label> row (items-start, gap-2) under the group's FieldLabel. */}
       <Field>
         <FieldLabel id={whichLabelId}>{formatMessage({ id: "dataExport.scopeLabel" })}</FieldLabel>
@@ -176,7 +177,6 @@ function PersonalRequestDialog({ contextServerIds, onClose, onCreated }: { conte
           <Checkbox id={filesId} checked={includeFiles} onCheckedChange={toggleFiles} disabled={busy} data-testid="data-export-include-files" />
           <div className="min-w-0">
             <FieldLabel htmlFor={filesId}>{formatMessage({ id: "dataExport.includeFiles" })}</FieldLabel>
-            <FieldDescription>{formatMessage({ id: "dataExport.includeFilesHint" })}</FieldDescription>
           </div>
         </FieldItem>
       </Field>
@@ -186,7 +186,6 @@ function PersonalRequestDialog({ contextServerIds, onClose, onCreated }: { conte
             <Checkbox id={contextId} checked={includeContext} onCheckedChange={toggleContext} disabled={busy} data-testid="data-export-include-context" />
             <div className="min-w-0">
               <FieldLabel htmlFor={contextId}>{formatMessage({ id: "dataExport.includeContext" })}</FieldLabel>
-              <FieldDescription>{formatMessage({ id: "dataExport.includeContextHint" })}</FieldDescription>
             </div>
           </FieldItem>
         </Field>

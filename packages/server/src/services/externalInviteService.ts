@@ -4,9 +4,7 @@
  * module owns the invite record (send, list, resend, revoke; P2a-1) and the
  * invitee's side: the invite page and accepting as a Guest (P2a-2).
  * Accepting by connecting a Server is externalInviteConnectService (P2a-3).
- * Every route is gated on external_channels_v1 for the host Server, except the
- * host's list and revoke, which keep working with the flag off (plan §2a).
- *
+
  * A pending invite past `expires_at` is expired whatever its status says:
  * reads filter on the time, and writers that need the (channel, email) slot
  * mark such rows expired first.
@@ -14,7 +12,7 @@
 import { isAgentLoungeChannel } from "./agentLoungeService";
 import { and, count, eq, gt, inArray, isNotNull, isNull, lte, or, sql, type SQL } from "drizzle-orm";
 import { createHash, randomBytes } from "node:crypto";
-import { asServerId, EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, validateEmailAddress } from "@botiverse/raft-shared";
+import { asServerId, validateEmailAddress } from "@botiverse/raft-shared";
 import { resolveJointHumanMembershipScopes } from "./jointHumanMembershipAccess";
 import { JointActorUnavailableError, lockJointActorFirst } from "./jointHumanMembershipMirror";
 import { getDb, type DatabaseExecutor } from "../db/index";
@@ -24,7 +22,6 @@ import { sendExternalChannelInviteEmail } from "./emailService";
 import { addHuman, canUserAccessChannel, getChannel, isAllSystemChannel, isChannelHuman, revokeChannelAccessAfterUpdate, updateChannel } from "./channelService";
 import { withChannelWriterFence } from "./channelConversionFenceService";
 import { acquireServerAdmissionLocks, acquireServerLock, EXTERNAL_INVITE_DAILY_CAP_LOCK_NAMESPACE } from "./planService";
-import { evaluateFeatureFlag } from "./featureFlagService";
 import { refreshSubscriptionForServerIfStale } from "./billingService";
 import { addMember, lockServerMembershipsAfterChannel } from "./serverService";
 import { isCommunityServerSlug } from "./inviteService";
@@ -77,7 +74,11 @@ export interface ExternalInviteClassification {
   duplicates: string[];
   invalid: string[];
   alreadyPending: string[];
-  /** Members of the host Server (not Guests) who are not in the channel yet: a send adds them to it (design A2). */
+  /**
+   * Members of the host Server (not Guests) who are not in the channel yet: a
+   * send adds them to it (design A2) and also emails each an ordinary invite
+   * (sent_to_host_member), to connect a server of theirs with.
+   */
   alreadyMembers: string[];
   /** People already in the channel (a member, or its own Guest): not added again. */
   alreadyInChannel: string[];
@@ -88,11 +89,22 @@ export interface ExternalInviteClassification {
    */
   alreadyInChannelMembers: string[];
   /**
-   * Guests of another channel of the host Server, who can't be invited (a
-   * Guest belongs to one channel): the channel is named only when the
-   * inviter can see it (matrix §2), else null.
+   * Guests of another channel of the host Server (or legacy Guests bound to
+   * none): a send invites them like `valid` (an ordinary emailed invite, a
+   * slot and the Free allowance), but they can't join as a second Guest (a
+   * Guest seat is one channel: the accept refuses guest_elsewhere and the
+   * invite page offers no guest option), only by connecting a server of
+   * theirs. Listed apart so the review can say so; the channel is named only
+   * when the inviter can see it (matrix §2), else null.
    */
   guestsElsewhere: Array<{ email: string; channelName: string | null }>;
+  /**
+   * The actor's own address, typed among the others: never sent anything (not
+   * an invite, not an add), and listed only here, so the review can say
+   * "That's you" (AppFather, #wg-rbac:#126). In the same normalized form as
+   * the other lists.
+   */
+  self: string[];
 }
 
 export interface ExternalInvitePreview extends ExternalInviteClassification {
@@ -112,7 +124,8 @@ export interface SentExternalInvite {
 
 export interface SendExternalInvitesResult {
   sent: SentExternalInvite[];
-  skipped: Omit<ExternalInviteClassification, "valid">;
+  /** The addresses not sent an outside party's invite (`valid` and `guestsElsewhere` were: they are in `sent`). */
+  skipped: Omit<ExternalInviteClassification, "valid" | "guestsElsewhere">;
   /**
    * The host Server's members among the addresses (`skipped.alreadyMembers`),
    * for the caller to add to the channel as the inviter (the add-member path,
@@ -179,8 +192,12 @@ async function assertInvitableChannel(channel: Channel, executor: DatabaseExecut
   if (channel.archivedAt) throw new ExternalInviteError("channel_archived", "This channel is archived");
 }
 
-/** Whether the channel is its server's host projection of an active joint channel. */
-async function isHostJointProjection(executor: DatabaseExecutor, channel: Pick<Channel, "id" | "serverId">): Promise<boolean> {
+/**
+ * Whether the channel is its server's host projection of an active joint
+ * channel. Also where a `channel:invite_external` card may be prepared
+ * (actionCardsService), so the card and the send agree on the host side.
+ */
+export async function isHostJointProjection(executor: DatabaseExecutor, channel: Pick<Channel, "id" | "serverId">): Promise<boolean> {
   const [projection] = await executor.select({ role: jointChannelServers.role }).from(jointChannelServers)
     .innerJoin(jointChannels, eq(jointChannels.id, jointChannelServers.jointChannelId))
     .where(and(
@@ -254,10 +271,11 @@ async function classifyAgainstState(
 ): Promise<{ preview: ExternalInviteClassification; memberUserIds: Map<string, string> }> {
   const { valid, duplicates, invalid } = classifyEntries(emails);
   const memberUserIds = new Map<string, string>();
-  const empty = { alreadyPending: [], alreadyMembers: [], alreadyInChannel: [], alreadyInChannelMembers: [], guestsElsewhere: [] };
+  const empty = { alreadyPending: [], alreadyMembers: [], alreadyInChannel: [], alreadyInChannelMembers: [], guestsElsewhere: [], self: [] };
   if (valid.length === 0) return { preview: { valid, duplicates, invalid, ...empty }, memberUserIds };
   const { channelId } = target;
-  const [pendingRows, memberRows] = await Promise.all([
+  const [actorRows, pendingRows, memberRows] = await Promise.all([
+    executor.select({ email: users.email }).from(users).where(eq(users.id, actorUserId)).limit(1),
     channelId === null ? Promise.resolve([]) : executor
       .select({ email: channelExternalInvites.email })
       .from(channelExternalInvites)
@@ -296,10 +314,13 @@ async function classifyAgainstState(
       visibleGuestChannels.add(guestChannelId);
     }
   }
-  const preview: ExternalInviteClassification = { valid: [], duplicates, invalid, alreadyPending: [], alreadyMembers: [], alreadyInChannel: [], alreadyInChannelMembers: [], guestsElsewhere: [] };
+  const preview: ExternalInviteClassification = { valid: [], duplicates, invalid, alreadyPending: [], alreadyMembers: [], alreadyInChannel: [], alreadyInChannelMembers: [], guestsElsewhere: [], self: [] };
+  const actorEmail = actorRows[0]?.email ? normalizeEmail(actorRows[0].email) : null;
   for (const email of valid) {
     const person = people.get(email);
-    if (pending.has(email)) {
+    if (email === actorEmail) {
+      preview.self.push(email);
+    } else if (pending.has(email)) {
       preview.alreadyPending.push(email);
     } else if (!person) {
       preview.valid.push(email);
@@ -318,7 +339,11 @@ async function classifyAgainstState(
   return { preview, memberUserIds };
 }
 
-/** Holds the host's cap lock through commit and refuses when `adding` more sends would pass the daily cap. */
+/**
+ * Holds the host's cap lock through commit and refuses when `adding` more
+ * sends would pass the daily cap. Only invites of people outside the host
+ * count, sent and adding: a member's invite (sent_to_host_member) never does.
+ */
 async function assertDailyCap(tx: DatabaseExecutor, hostServerId: string, adding: number, now: Date): Promise<void> {
   if (adding === 0) return;
   await acquireServerLock(tx, hostServerId, EXTERNAL_INVITE_DAILY_CAP_LOCK_NAMESPACE);
@@ -328,6 +353,7 @@ async function assertDailyCap(tx: DatabaseExecutor, hostServerId: string, adding
     .where(and(
       eq(channelExternalInvites.hostServerId, hostServerId),
       gt(channelExternalInvites.createdAt, new Date(now.getTime() - DAY_MS)),
+      eq(channelExternalInvites.sentToHostMember, false),
     ));
   if ((row?.n ?? 0) + adding > EXTERNAL_INVITE_DAILY_CAP) {
     throw new ExternalInviteError("daily_cap", `A server can send at most ${EXTERNAL_INVITE_DAILY_CAP} external invites a day`);
@@ -377,7 +403,7 @@ async function sendInviteEmails(
   channelId: string,
   hostServerId: string,
   inviterUserId: string,
-  invites: readonly { email: string; token: string }[],
+  invites: readonly { email: string; token: string; sentToHostMember: boolean }[],
   onEmails: InviteEmailObserver | undefined,
 ): Promise<void> {
   if (invites.length === 0) return;
@@ -400,6 +426,7 @@ async function sendInviteEmails(
     serverName: context?.serverName ?? "a server",
     token: invite.token,
     expiresInDays: EXTERNAL_INVITE_EXPIRY_DAYS,
+    sentToHostMember: invite.sentToHostMember,
   })));
   let failed = 0;
   for (const result of results) {
@@ -443,7 +470,7 @@ export async function previewExternalInvites(
  * E1: the review comes before the create): what a send right after the create
  * would make of the entries. A host owner or admin only, as for any preview.
  * The same limits as a send to a channel that is not external yet: a free
- * host with another external channel (or open invites to one) is refused,
+ * host with another external channel (open invites do not count) is refused,
  * and the slots are a new channel's (the host only).
  */
 export async function previewExternalInvitesForNewChannel(
@@ -528,9 +555,11 @@ export function knownInviteOriginSql(): SQL {
  * The channel row (FOR UPDATE, under the caller's writer fence) of a channel
  * its host's owner or admin shares outside the server: a channel people
  * outside can be invited to (assertInvitableChannel; not a lounge), and when public, made
- * private only with `makePrivate` and by someone in it.
+ * private only with `makePrivate` and by someone in it (assertMayMakePrivate;
+ * `deferPublic`: the caller checks that itself, once it knows whether it
+ * makes the channel private at all).
  */
-async function lockChannelToShare(tx: DatabaseExecutor, channelId: string, actorUserId: string, options: { makePrivate?: boolean }): Promise<Channel> {
+async function lockChannelToShare(tx: DatabaseExecutor, channelId: string, actorUserId: string, options: { makePrivate?: boolean; deferPublic?: boolean }): Promise<Channel> {
   const [locked] = await tx.select().from(channels).where(eq(channels.id, channelId)).for("update");
   if (!locked) throw new ExternalInviteError("not_found", "Channel not found");
   await assertHostAdmin(locked.serverId, actorUserId, tx);
@@ -538,26 +567,53 @@ async function lockChannelToShare(tx: DatabaseExecutor, channelId: string, actor
   if (await isAgentLoungeChannel(locked.id, tx)) {
     throw new ExternalInviteError("channel_not_invitable", "People outside the server cannot be invited to an agent's lounge");
   }
-  if (locked.type === "channel") {
-    if (!options.makePrivate) {
-      throw new ExternalInviteError("make_private_required", "Make the channel private to invite people outside the server");
-    }
-    // As in PATCH /channels/:id: whoever turns a channel private must be in it,
-    // or the change would lock them out of the channel they just invited to.
-    if (!await isChannelHuman(locked.id, actorUserId, tx)) {
-      throw new ExternalInviteError("channel_membership_required", "You must be a member of this channel to make it private");
-    }
-  }
+  if (!options.deferPublic) await assertMayMakePrivate(tx, locked, actorUserId, options);
   return locked;
+}
+
+/** A public channel is made private only with `makePrivate`, and by someone in it. */
+async function assertMayMakePrivate(tx: DatabaseExecutor, locked: Channel, actorUserId: string, options: { makePrivate?: boolean }): Promise<void> {
+  if (locked.type !== "channel") return;
+  if (!options.makePrivate) {
+    throw new ExternalInviteError("make_private_required", "Make the channel private to invite people outside the server");
+  }
+  // As in PATCH /channels/:id: whoever turns a channel private must be in it,
+  // or the change would lock them out of the channel they just invited to.
+  if (!await isChannelHuman(locked.id, actorUserId, tx)) {
+    throw new ExternalInviteError("channel_membership_required", "You must be a member of this channel to make it private");
+  }
+}
+
+/**
+ * A direct connect's make-private (createDirectConnectInvite's `makePrivate`),
+ * in the reservation's transaction that starts the channel's conversion, so it
+ * commits or rolls back with that reservation: the channel row FOR UPDATE
+ * (after the reservation's users rows, conversion lock and admission locks,
+ * as the start takes it), then as a send makes it private (updateChannel: the
+ * type, and the thread follows and outsider mentions it trims). The actor must
+ * still be in the channel (lockChannelToShare's rule). A channel no longer
+ * public is left as it is (null). The caller revokes access after its commit
+ * (revokeChannelAccessAfterUpdate).
+ */
+export async function makeChannelPrivateForConnect(tx: DatabaseExecutor, channelId: string, actorUserId: string): Promise<Channel | null> {
+  const [locked] = await tx.select().from(channels).where(eq(channels.id, channelId)).for("update");
+  if (!locked || locked.type !== "channel") return null;
+  if (!await isChannelHuman(locked.id, actorUserId, tx)) {
+    throw new ExternalInviteError("channel_membership_required", "You must be a member of this channel to make it private");
+  }
+  return updateChannel(locked.id, { type: "private" }, tx);
 }
 
 /**
  * Before its host's owner or admin connects servers of theirs to a channel
  * (connectOwnServersToChannel, design "Your servers"; a joint channel it
- * hosts takes more servers the same way): the same checks as a send (lockChannelToShare), a public
- * channel made private as a send makes it, and the invite the connection
- * runs on. That invite is addressed to the actor and never emailed (its
- * token is thrown away): it carries the connection through the channel's
+ * hosts takes more servers the same way): the same checks as a send
+ * (lockChannelToShare) and the invite the connection runs on. A public
+ * channel (`makePrivate` in the result) is not made private here: the
+ * reservation that starts its conversion makes it private in its own
+ * transaction (makeChannelPrivateForConnect), so a refused connect leaves it
+ * exactly as it was. That invite is addressed to the actor and never emailed
+ * (its token is thrown away): it carries the connection through the channel's
  * conversion exactly as an invitee's would (reservation, worker, revoke,
  * archive), with the actor as inviter, joiner and authorizer. In the
  * channel's open invites while a server is being connected with it.
@@ -566,8 +622,8 @@ export async function createDirectConnectInvite(
   channelId: string,
   actorUserId: string,
   options: { makePrivate?: boolean },
-): Promise<{ invite: InviteRow; channel: Channel; madePrivate: Channel | null; replaced: string | null }> {
-  const committed = await withChannelWriterFence(channelId, async (tx) => {
+): Promise<{ invite: InviteRow; channel: Channel; makePrivate: boolean; replaced: string | null }> {
+  return withChannelWriterFence(channelId, async (tx) => {
     // The actor's users row first (the row this invite names), before the
     // channel row; retired or being deleted: as an actor who is gone (below).
     await lockActorFirstOrForbidden(tx, actorUserId);
@@ -576,7 +632,7 @@ export async function createDirectConnectInvite(
     await expireLapsedInvites(tx, locked.id, now);
     const [actor] = await tx.select({ email: users.email }).from(users).where(eq(users.id, actorUserId));
     if (!actor) throw new ExternalInviteError("forbidden", "Only server owners and admins can invite people outside the server");
-    const madePrivate = locked.type === "channel" ? await updateChannel(locked.id, { type: "private" }, tx) : null;
+    const makePrivate = locked.type === "channel";
     const { tokenHash, expiresAt } = newInviteToken(now);
     const row = {
       channelId: locked.id,
@@ -588,7 +644,7 @@ export async function createDirectConnectInvite(
       origin: "host_direct" as const,
     };
     const [invite] = await insertExternalInvites(tx, [row]).onConflictDoNothing().returning();
-    if (invite) return { invite, channel: madePrivate ?? locked, madePrivate, replaced: null };
+    if (invite) return { invite, channel: locked, makePrivate, replaced: null };
     // The (channel, email) slot is taken by an open invite to their own
     // address: one with a connection or approval under way is not theirs to
     // use. One left pending (nothing under way) of their own direct connects
@@ -606,7 +662,7 @@ export async function createDirectConnectInvite(
       // The open invite the insert met was ended (revoked, expired) and
       // committed while this waited for its row: the slot is free now.
       const [retried] = await insertExternalInvites(tx, [row]).onConflictDoNothing().returning();
-      if (retried) return { invite: retried, channel: madePrivate ?? locked, madePrivate, replaced: null };
+      if (retried) return { invite: retried, channel: locked, makePrivate, replaced: null };
     }
     // A self_connect operation of theirs (a member connecting their own
     // server) or an origin this release does not know is not theirs to
@@ -614,13 +670,11 @@ export async function createDirectConnectInvite(
     if (open?.status !== "pending" || open.origin === "self_connect" || inviteFlow(open.origin) === null) {
       throw new ExternalInviteError("connecting", "A server is already being connected to this channel. Try again once it's done.");
     }
-    if (open.origin === "host_direct") return { invite: open, channel: madePrivate ?? locked, madePrivate, replaced: null };
+    if (open.origin === "host_direct") return { invite: open, channel: locked, makePrivate, replaced: null };
     await revokeLockedInvite(tx, open, actorUserId, now);
     const [fresh] = await insertExternalInvites(tx, [row]).returning();
-    return { invite: fresh!, channel: madePrivate ?? locked, madePrivate, replaced: open.id };
+    return { invite: fresh!, channel: locked, makePrivate, replaced: open.id };
   });
-  if (committed.madePrivate) await revokeChannelAccessAfterUpdate({ type: "private" }, committed.madePrivate);
-  return committed;
 }
 
 /**
@@ -702,12 +756,16 @@ export async function createSelfConnectInvite(
 }
 
 /**
- * Sends the invites the entries make (classifyAgainstState: `valid`), and
+ * Sends the invites the entries make (classifyAgainstState: `valid`, and
+ * `guestsElsewhere`, invited as people outside the server would be), and
  * names the host's members among them for the caller to add to the channel
- * (`membersToAdd`). `connectMemberEmails`: those of the host's members, to
- * be added or already in the channel (`alreadyInChannelMembers`, not added
- * again), who also get an ordinary emailed invite (the review's "Invite to connect", so
- * they can connect a server of theirs), each marked sent_to_host_member: it
+ * (`membersToAdd`). Each of those members (`alreadyMembers`) also gets an
+ * ordinary emailed invite, always (so they can connect a server of theirs),
+ * and so does each of the host's members already in the channel
+ * (`alreadyInChannelMembers`, not added again; cindyz, #wg-rbac:#126).
+ * `connectMemberEmails` (the old "Invite to connect" checkbox) is accepted
+ * from older clients and changes nothing. Each
+ * member's invite is marked sent_to_host_member: it
  * counts toward the daily cap and turns a public channel private like any
  * invite, but takes none of the channel's slots and no Free external channel
  * allowance (externalChannelLimitService). An address there that is not a
@@ -728,24 +786,33 @@ export async function sendExternalInvites(
     // inviter), before the channel, server and daily-cap locks; retired or
     // being deleted: as an actor who is gone, as createDirectConnectInvite.
     await lockActorFirstOrForbidden(tx, actorUserId);
-    const locked = await lockChannelToShare(tx, channelId, actorUserId, options);
+    // Public: checked below, once it is known whether anyone outside is invited.
+    const locked = await lockChannelToShare(tx, channelId, actorUserId, { ...options, deferPublic: true });
     const now = new Date();
     await expireLapsedInvites(tx, locked.id, now);
     const { preview, memberUserIds } = await classifyAgainstState({ serverId: locked.serverId, channelId: locked.id }, actorUserId, emails, now, tx);
-    const connectMembers = new Set((options.connectMemberEmails ?? []).map((email) => normalizeEmail(email)));
-    const memberInvites = [...preview.alreadyMembers, ...preview.alreadyInChannelMembers].filter((email) => connectMembers.has(email));
-    const sending = preview.valid.length + memberInvites.length;
-    // Only a send that invites someone turns the channel private.
-    const madePrivate = locked.type === "channel" && sending > 0
+    // Every host member named is invited too: those to be added and those
+    // already in the channel alike (cindyz, #wg-rbac:#126 card 37c545c6).
+    const memberInvites = [...preview.alreadyMembers, ...preview.alreadyInChannelMembers];
+    // Guests of another channel are invited as outsiders: they can't take a
+    // second Guest seat, but may connect a server of theirs (the accept).
+    const outsiders = [...preview.valid, ...preview.guestsElsewhere.map((guest) => guest.email)];
+    // Only a send that invites someone outside the host turns the channel
+    // private (and needs makePrivate): members' invites leave a public
+    // channel public; connecting a server with one decides it then
+    // (externalInviteConnectService, a public channel's connect).
+    if (outsiders.length > 0) await assertMayMakePrivate(tx, locked, actorUserId, options);
+    const madePrivate = locked.type === "channel" && outsiders.length > 0
       ? await updateChannel(locked.id, { type: "private" }, tx)
       : null;
-    await assertDailyCap(tx, locked.serverId, sending, now);
-    // Under the host's daily-cap lock (taken when anything is sent), so sends
-    // to two of its channels at once see each other's invites. The members'
-    // invites take no slot and no Free allowance: not counted here.
-    await assertCanSendExternalInvites(tx, { channel: locked, adding: preview.valid.length, now });
+    // Members' invites take no part of the daily cap.
+    await assertDailyCap(tx, locked.serverId, outsiders.length, now);
+    // Under the host's daily-cap lock (taken when an outsider is invited), so
+    // sends to two of its channels at once see each other's invites. The
+    // members' invites take no slot and no Free allowance: not counted here.
+    await assertCanSendExternalInvites(tx, { channel: locked, adding: outsiders.length, now });
     const tokens = [
-      ...preview.valid.map((email) => ({ email, sentToHostMember: false, ...newInviteToken(now) })),
+      ...outsiders.map((email) => ({ email, sentToHostMember: false, ...newInviteToken(now) })),
       ...memberInvites.map((email) => ({ email, sentToHostMember: true, ...newInviteToken(now) })),
     ];
     const rows = tokens.length === 0 ? [] : await insertExternalInvites(tx, tokens.map((invite) => ({
@@ -758,7 +825,7 @@ export async function sendExternalInvites(
       origin: "external_invite",
       sentToHostMember: invite.sentToHostMember,
     }))).returning({ id: channelExternalInvites.id, email: channelExternalInvites.email, expiresAt: channelExternalInvites.expiresAt });
-    const { valid: _valid, ...skipped } = preview;
+    const { valid: _valid, guestsElsewhere: _guestsElsewhere, ...skipped } = preview;
     const membersToAdd = [...memberUserIds].map(([email, userId]) => ({ userId, email }));
     return { rows, tokens, skipped, madePrivate, membersToAdd, hostServerId: locked.serverId };
   });
@@ -872,7 +939,8 @@ export async function resendExternalInvite(
     const invite = await lockOpenInvite(tx, channelId, inviteId, now, ["pending"]);
     // A member's self_connect operation is no invitation to resend.
     if (invite.origin === "self_connect") throw new ExternalInviteError("invite_not_pending", "This invite is no longer pending");
-    await assertDailyCap(tx, channel.serverId, 1, now);
+    // A member's invite takes no part of the daily cap.
+    await assertDailyCap(tx, channel.serverId, invite.sentToHostMember ? 0 : 1, now);
     await tx.update(channelExternalInvites)
       .set({ status: "expired", decidedAt: now })
       .where(eq(channelExternalInvites.id, invite.id));
@@ -889,9 +957,9 @@ export async function resendExternalInvite(
       // As it was sent: a member's invite stays one (it holds no slot).
       sentToHostMember: invite.sentToHostMember,
     }]).returning({ id: channelExternalInvites.id, email: channelExternalInvites.email, expiresAt: channelExternalInvites.expiresAt });
-    return { row: row!, token: fresh.token, hostServerId: channel.serverId };
+    return { row: row!, token: fresh.token, sentToHostMember: invite.sentToHostMember, hostServerId: channel.serverId };
   });
-  await sendInviteEmails(channelId, committed.hostServerId, actorUserId, [{ email: committed.row.email, token: committed.token }], options.onEmails);
+  await sendInviteEmails(channelId, committed.hostServerId, actorUserId, [{ email: committed.row.email, token: committed.token, sentToHostMember: committed.sentToHostMember }], options.onEmails);
   return committed.row;
 }
 
@@ -1212,6 +1280,25 @@ export interface ExternalInviteForInvitee {
    */
   options: { guest: boolean; connect: { servers: ConnectableServer[]; slotsLeft?: number }; newServer: boolean };
   /**
+   * The caller is a member of the host Server (not a Guest) and in the
+   * channel already: the send added them (a member's invite, sent_to_host_member),
+   * or they were in it. The page says so and links to the channel
+   * (`openChannel`); the invite is theirs only to connect a server (or a new
+   * one). False otherwise, and on an accepted invite's receipt.
+   */
+  alreadyInChannel: boolean;
+  /**
+   * The channel is public (a member's invite: a send to the host's members
+   * only leaves it public). Connecting a server makes it private: only with
+   * `canMakePrivate` (an owner or admin of the host, in the channel) and the
+   * request's `makePrivate: true`, else refused (channel_public_confirm_required
+   * without the flag, channel_public_admin_required for anyone else, and for
+   * any approval request). Absent for a channel that is not public.
+   */
+  publicChannel?: { canMakePrivate: boolean };
+  /** With `alreadyInChannel`: the channel to open ("Open #channel"), on the host Server; theirs to see, as a member of it. */
+  openChannel?: { serverId: string; channelId: string; channelName: string };
+  /**
    * The channel has no slot left (EXTERNAL_CHANNEL_MAX_SLOTS outside
    * parties, the host one of them), so every way in would be refused: the
    * options are all off. Says nothing about any server's plan.
@@ -1232,7 +1319,8 @@ export interface ExternalGuestAcceptance {
  * channel with an external relation stays so: updateChannel), or joint once a
  * server has been connected with one of its invites (the host keeps its own
  * channel as its projection). A channel public anyway is refused like any
- * other unusable invite (Tenny).
+ * other unusable invite (Tenny), unless the invite is a member's
+ * (isUsableInviteChannel).
  */
 export function isInvitableChannelOf(channel: Channel | null | undefined, hostServerId: string): channel is Channel {
   return !!channel
@@ -1240,6 +1328,36 @@ export function isInvitableChannelOf(channel: Channel | null | undefined, hostSe
     && channel.serverId === hostServerId
     && (channel.type === "private" || channel.type === "joint")
     && !isAllSystemChannel(channel);
+}
+
+/**
+ * isInvitableChannelOf, and for a member's invite (sent_to_host_member) also
+ * a public channel: a send that invites only the host's members leaves it
+ * public. Such an invite connects a server only once the channel is made
+ * private (externalInviteConnectService: by its holder with the host's
+ * owner/admin role and an explicit confirmation, or by an admin first), and
+ * never takes a Guest (the Guest accept keeps isInvitableChannelOf).
+ */
+export function isUsableInviteChannel(channel: Channel | null | undefined, invite: Pick<InviteRow, "hostServerId" | "sentToHostMember">): channel is Channel {
+  // As a plain boolean: the guard's false branch would narrow `channel` away.
+  const invitable: boolean = isInvitableChannelOf(channel, invite.hostServerId);
+  if (invitable) return true;
+  return invite.sentToHostMember && !!channel && !channel.deletedAt && channel.serverId === invite.hostServerId
+    && channel.type === "channel" && !isAllSystemChannel(channel);
+}
+
+/**
+ * A member's invite on a public channel (isUsableInviteChannel): whether the
+ * person holding it may make the channel private to connect a server (they
+ * are an owner or admin of the host, as sharing a channel outside takes:
+ * assertHostAdmin, and in the channel, as making it private takes). Null for
+ * a channel that is not public.
+ */
+export async function publicChannelConnectRule(executor: DatabaseExecutor, channel: Channel, userId: string): Promise<{ canMakePrivate: boolean } | null> {
+  if (channel.type !== "channel") return null;
+  const seat = await hostSeatOf(executor, channel, userId);
+  const admin = seat?.role === "owner" || seat?.role === "admin";
+  return { canMakePrivate: admin && await isChannelHuman(channel.id, userId, executor) };
 }
 
 /**
@@ -1260,41 +1378,31 @@ export async function channelHasConnectingInvite(executor: DatabaseExecutor, cha
  * Guest bound to none (guest_elsewhere).
  */
 async function hasHostSeatOtherThanGuestHere(executor: DatabaseExecutor, channel: Channel, userId: string): Promise<boolean> {
+  const seat = await hostSeatOf(executor, channel, userId);
+  return !!seat && (seat.role !== "guest" || seat.guestChannelId !== channel.id);
+}
+
+/** The person's seat on the channel's server (null: none). */
+async function hostSeatOf(executor: DatabaseExecutor, channel: Channel, userId: string) {
   const [row] = await executor.select({ role: serverMembers.role, guestChannelId: serverMembers.guestChannelId }).from(serverMembers)
     .where(and(eq(serverMembers.serverId, channel.serverId), eq(serverMembers.userId, userId)));
-  return !!row && (row.role !== "guest" || row.guestChannelId !== channel.id);
+  return row ?? null;
 }
 
-/** Whether a Guest is bound to the channel (with the host flag off one blocks it becoming joint: boundGuestsBlockJoint). */
-export async function hasBoundGuests(executor: DatabaseExecutor, channel: Pick<Channel, "id" | "serverId">): Promise<boolean> {
-  const [row] = await executor.select({ userId: serverMembers.userId }).from(serverMembers)
-    .where(and(eq(serverMembers.serverId, channel.serverId), eq(serverMembers.role, "guest"), eq(serverMembers.guestChannelId, channel.id)))
-    .limit(1);
-  return !!row;
-}
-
-/**
- * Whether bound Guests still keep the channel from becoming joint: only while
- * the host's external_channels_v1 is off. With it on (P3, #wg-rbac:#25) the
- * Guests are carried into the joint channel through the host projection.
- */
-export async function boundGuestsBlockJoint(executor: DatabaseExecutor, channel: Pick<Channel, "id" | "serverId">): Promise<boolean> {
-  if (!await hasBoundGuests(executor, channel)) return false;
-  return !(await evaluateFeatureFlag({ key: EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, serverId: channel.serverId, userId: null }, executor)).enabled;
+/** A member of the channel's server (not a Guest) who is in the channel now: told so on the invite page. */
+async function isHostMemberInChannel(executor: DatabaseExecutor, channel: Channel, userId: string): Promise<boolean> {
+  const seat = await hostSeatOf(executor, channel, userId);
+  return !!seat && seat.role !== "guest" && await isChannelHuman(channel.id, userId, executor);
 }
 
 /**
  * Whether a joint channel refuses Guests (P3): unless it is the HOST's own
- * projection and the host's external_channels_v1 is on, the joint guest
- * rule (jointEntryIdentitySql) would never let one in.
+ * projection, the joint guest rule (jointEntryIdentitySql) would never let
+ * one in.
  */
 async function boundGuestsBlockJointEntry(executor: DatabaseExecutor, channel: Pick<Channel, "id" | "serverId">): Promise<boolean> {
   const scope = (await resolveJointHumanMembershipScopes({ serverId: asServerId(channel.serverId), localChannelIds: [channel.id] }, executor)).get(channel.id);
-  return !scope || scope.entryServerId !== scope.hostServerId || !scope.guestEntryEnabled;
-}
-
-export async function externalChannelsEnabled(hostServerId: string, userId: string | null): Promise<boolean> {
-  return (await evaluateFeatureFlag({ key: EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, serverId: hostServerId, userId })).enabled;
+  return !scope || scope.entryServerId !== scope.hostServerId;
 }
 
 /**
@@ -1342,10 +1450,9 @@ async function inviteePageOf(invite: InviteRow, userId: string, db: ReturnType<t
   }
   if (!invite || !OPEN_INVITE_STATUSES.includes(invite.status) || invite.expiresAt <= new Date()) return null;
   const channel = await getChannel(invite.channelId, { executor: db });
-  if (!isInvitableChannelOf(channel, invite.hostServerId) || channel.archivedAt) return null;
+  if (!isUsableInviteChannel(channel, invite) || channel.archivedAt) return null;
   const [server] = await db.select({ name: servers.name, deletedAt: servers.deletedAt }).from(servers).where(eq(servers.id, invite.hostServerId));
   if (!server || server.deletedAt) return null;
-  if (!await externalChannelsEnabled(invite.hostServerId, userId)) return null;
   // A full channel takes nobody: every way in needs a slot (the accept checks it again).
   const channelFull = invite.status === "pending" && await countChannelParties(db, channel) >= EXTERNAL_CHANNEL_MAX_SLOTS;
   const pending = invite.status === "pending" && !channelFull;
@@ -1362,6 +1469,9 @@ async function inviteePageOf(invite: InviteRow, userId: string, db: ReturnType<t
   // not from the invite: one who left the host since may join as a guest.
   const guestSeatTaken = pending && await hasHostSeatOtherThanGuestHere(db, channel, userId);
   const connectable = pending ? await listConnectableServers(channel, userId) : [];
+  // Read now: a member the send added (or who was in it) may have left the channel since.
+  const alreadyInChannel = await isHostMemberInChannel(db, channel, userId);
+  const publicChannel = await publicChannelConnectRule(db, channel, userId);
   // The invite is open and unexpired here, so externalInviteSlotsLeft counted
   // it (unless it was sent to a member of the host, which holds no slot): its
   // slot is the invitee's to fill.
@@ -1372,6 +1482,9 @@ async function inviteePageOf(invite: InviteRow, userId: string, db: ReturnType<t
     ...await inviteHeader(invite, channel.name, server.name, db),
     status: invite.status as ExternalInviteForInvitee["status"],
     addressedToYou: true,
+    alreadyInChannel,
+    ...(alreadyInChannel ? { openChannel: { serverId: channel.serverId, channelId: channel.id, channelName: channel.name } } : {}),
+    ...(publicChannel ? { publicChannel } : {}),
     ...(invite.status === "connecting" && invite.connectPhase ? { connectPhase: invite.connectPhase } : {}),
     ...(invite.status === "connecting" && invite.connectServerId ? { connectServerId: invite.connectServerId } : {}),
     ...await inviteeProgress(invite, channel, userId, db),
@@ -1381,7 +1494,7 @@ async function inviteePageOf(invite: InviteRow, userId: string, db: ReturnType<t
       guest: pending && (channel.type === "private" || (channel.type === "joint" && !await boundGuestsBlockJointEntry(db, channel)))
         && !connectingHere && !guestSeatTaken,
       connect,
-      newServer: pending && !connectingHere && !await boundGuestsBlockJoint(db, channel),
+      newServer: pending && !connectingHere,
     },
     channelFull,
   };
@@ -1417,10 +1530,9 @@ export async function getExternalInviteLinkPreviewOf(token: string): Promise<{ i
   if (!invite || !isTokenUsable(invite.origin)) return null;
   if (!OPEN_INVITE_STATUSES.includes(invite.status) || invite.expiresAt <= new Date()) return null;
   const channel = await getChannel(invite.channelId, { executor: db });
-  if (!isInvitableChannelOf(channel, invite.hostServerId) || channel.archivedAt) return null;
+  if (!isUsableInviteChannel(channel, invite) || channel.archivedAt) return null;
   const [server] = await db.select({ name: servers.name, deletedAt: servers.deletedAt, productAnalyticsEnabled: servers.productAnalyticsEnabled }).from(servers).where(eq(servers.id, invite.hostServerId));
   if (!server || server.deletedAt) return null;
-  if (!await externalChannelsEnabled(invite.hostServerId, null)) return null;
   return { inviteId: invite.id, hostRecordsInviteEvents: server.productAnalyticsEnabled, preview: { status: "valid", invitedEmailMasked: maskInviteEmail(invite.email) } };
 }
 
@@ -1564,7 +1676,6 @@ async function getAcceptedInviteForInvitee(invite: InviteRow, userId: string): P
   if (!isInvitableChannelOf(channel, invite.hostServerId)) return null;
   const [server] = await db.select({ name: servers.name, deletedAt: servers.deletedAt }).from(servers).where(eq(servers.id, invite.hostServerId));
   if (!server || server.deletedAt) return null;
-  if (!await externalChannelsEnabled(invite.hostServerId, userId)) return null;
   let landing: { serverId: string; channelId: string; channelName: string } | null;
   if (invite.outcome === "guest") {
     landing = { serverId: channel.serverId, channelId: channel.id, channelName: channel.name };
@@ -1613,6 +1724,7 @@ async function getAcceptedInviteForInvitee(invite: InviteRow, userId: string): P
     accepted: { outcome: invite.outcome, ...landing },
     ...(invite.outcome === "guest" ? {} : { servers: (await inviteeProgress(invite, channel, userId, db)).servers }),
     options: { guest: false, connect: { servers: [] }, newServer: false },
+    alreadyInChannel: false,
     channelFull: false,
   };
 }
@@ -1750,7 +1862,6 @@ export async function acceptExternalInviteAsGuest(token: string, userId: string)
     .from(channelExternalInvites)
     .where(eq(channelExternalInvites.tokenHash, tokenHash));
   if (!found || found.status === "revoked" || found.status === "expired") throw invalidInvite();
-  if (!await externalChannelsEnabled(found.hostServerId, userId)) throw invalidInvite();
   // Outside the transaction: the refresh may call the billing provider.
   await refreshSubscriptionForServerIfStale(found.hostServerId);
   // The writer fence answers a conversion under way before any lock: only to
@@ -1816,9 +1927,8 @@ export async function acceptExternalInviteAsGuest(token: string, userId: string)
     if (invite.status !== "pending" || invite.expiresAt <= now) throw invalidInvite();
 
     if (channel.archivedAt) throw new ExternalInviteAcceptError("channel_archived", "This channel is archived.");
-    // P3: a joint channel takes Guests (bound to the host's projection, this
-    // channel) while the host's external_channels_v1 is on, as the joint
-    // guest rule reads it; otherwise as before.
+    // P3: a joint channel takes Guests bound to the host's projection (this
+    // channel), as the joint guest rule reads it.
     if (channel.type === "joint" && await boundGuestsBlockJointEntry(tx, channel)) {
       throw new ExternalInviteAcceptError("guest_unavailable", "This channel is shared with other servers, so it can't take guests yet. Connect a server to join it.");
     }

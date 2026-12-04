@@ -16,6 +16,7 @@ import { setProductFeedbackAppsForTest } from "../services/productFeedbackApps";
 import { setMobileFeedbackAppsForTest } from "../test/handsFeedbackStub";
 import { openTestApp } from "../test/integration/app";
 import { buildProductFeedbackContact } from "./productFeedback";
+import { waitForRequestSpans } from "../test/handlerTraceEvents";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -1077,6 +1078,8 @@ test("the list answers a transient Hands failure with a degraded page only for a
         assert.equal((await list("")).status, 503, "an older client keeps the 503");
         listStatuses.push(401);
         assert.equal((await list("?degraded_ok=1")).status, 503, "an authorization failure is not degraded");
+        await waitForRequestSpans(degradedEvents, 2);
+        await waitForRequestSpans(failedEvents, 2);
         assert.deepEqual(degradedEvents(), [
           { step: "binding", reason: "hands_status_503" },
           { step: "read", reason: "upstream_response" },

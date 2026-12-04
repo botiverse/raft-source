@@ -5,27 +5,26 @@
  * in the same request) and by SecondFactorStepUpHost (POST /step-up, then the
  * refused request again: secondFactorStepUp.ts).
  */
-import { Button, DialogDescription, TextLink } from "@botiverse/raft-ui";
+import { Button, DialogDescription, TextLink, helperText } from "@botiverse/raft-ui";
+import type { HelperText } from "@botiverse/raft-ui";
 import { useCallback, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
 
 import { initialMethod, rememberSecondFactorMethod, usableMethodsOf } from "../auth/secondFactorSignIn";
 import type { SignInSecondFactorMethod } from "../auth/secondFactorSignIn";
-import { requestSecondFactorRecovery } from "../auth/secondFactorRecovery";
+import { recoveryRequestFailure, requestSecondFactorRecovery } from "../auth/secondFactorRecovery";
 import type { LostDeviceStepUp } from "./secondFactorStepUp";
 import { useAuthStore } from "../../store/authStore";
 import { isPasskeyCancel } from "../auth/webauthn";
 import { EarlierPasskeyLink } from "../auth/EarlierPasskey";
 import { useEarlierPasskey } from "../auth/useEarlierPasskey";
 import type { PasskeyRpGroup } from "../auth/passkeyRpGroups";
-import { getApiErrorResponse } from "../../utils/apiErrorResponse";
 import Banner from "../ui/Banner";
 import { normalizeEnteredCode, secondFactorFailureOf, startStepUpPasskeyAssertionIn } from "./secondFactorApi";
 import type { StepUpAnswer } from "./secondFactorApi";
 import { AnswerField, CancelButton, CommitButton, DoneButton, MethodLink, StepDialog, stepUpAnswerFor } from "./TwoStepVerificationSection";
 import { useAnswer, useFailureCopy } from "./secondFactorAnswer";
-import type { FailureCopy } from "./secondFactorAnswer";
 
 /**
  * A code, a backup code or a passkey, among the `methods` the server listed
@@ -53,7 +52,8 @@ import type { FailureCopy } from "./secondFactorAnswer";
  * removed.
  */
 export default function VerifyItsYouDialog({ description, methods: listed, onAnswer, onClose, onSignInAgain, recoveryEmail, lostDevice, onSignOutInstead, testId }: {
-  description: string;
+  /** Which action this step approves (consequence): a `helperText(…)`. */
+  description: HelperText;
   methods: readonly SignInSecondFactorMethod[];
   onAnswer: (answer: StepUpAnswer) => Promise<void>;
   onClose: () => void;
@@ -95,7 +95,7 @@ export default function VerifyItsYouDialog({ description, methods: listed, onAns
       await requestSecondFactorRecovery(recoveryEmail);
       setView("sent");
     } catch (err) {
-      setRecoveryFailure(formatMessage({ id: getApiErrorResponse(err)?.status === 429 ? "auth.recovery.tooManyRequests" : "auth.recovery.requestFailed" }));
+      setRecoveryFailure(recoveryRequestFailure(err, formatMessage));
     } finally {
       setBusy(false);
     }
@@ -114,7 +114,7 @@ export default function VerifyItsYouDialog({ description, methods: listed, onAns
       await useAuthStore.getState().forgotPassword(recoveryEmail);
       setView("passwordSent");
     } catch (err) {
-      setRecoveryFailure(formatMessage({ id: getApiErrorResponse(err)?.status === 429 ? "auth.recovery.tooManyRequests" : "auth.recovery.requestFailed" }));
+      setRecoveryFailure(recoveryRequestFailure(err, formatMessage));
     } finally {
       setBusy(false);
     }
@@ -156,15 +156,7 @@ export default function VerifyItsYouDialog({ description, methods: listed, onAns
         setSignInAgain(true);
         return;
       }
-      let failure: FailureCopy;
-      if (method === "passkey" && (code === "second_factor_code_invalid" || code === "passkey_not_found")) {
-        failure = { banner: formatMessage({ id: "auth.secondFactor.passkeyInvalid" }) };
-      } else if (code === "passkeys_unavailable") {
-        failure = { banner: formatMessage({ id: "settings.passkeys.unavailable" }) };
-      } else {
-        failure = describeFailure(err, method === "backup_code" ? "backup_code" : "totp");
-      }
-      setFailure(failure);
+      setFailure(describeFailure(err, method === "passkey" ? "passkey" : method === "backup_code" ? "backup_code" : "totp"));
     }
   }, [describeFailure, formatMessage, method, onAnswer, onSignInAgain, prompt, setBusy, setFailure, value]);
 
@@ -189,7 +181,8 @@ export default function VerifyItsYouDialog({ description, methods: listed, onAns
         testId={testId}
         footer={<DoneButton onClose={onClose} />}
       >
-        <DialogDescription>{formatMessage({ id: "settings.twoStep.recoverySent" }, { email: recoveryEmail })}</DialogDescription>
+        {/* A status (the link is sent), not helper text: body ink, announced. */}
+        <p role="status">{formatMessage({ id: "settings.twoStep.recoverySent" }, { email: recoveryEmail })}</p>
         <Banner intent="info" density="sm" live={false}>{formatMessage({ id: "auth.recovery.sentNotice" })}</Banner>
         <p className="text-footnote text-foreground-muted">{formatMessage({ id: "settings.twoStep.recoverySignsOutAll" })}</p>
       </StepDialog>
@@ -208,7 +201,9 @@ export default function VerifyItsYouDialog({ description, methods: listed, onAns
         testId={testId}
         footer={<DoneButton onClose={onClose} />}
       >
-        <DialogDescription>{formatMessage({ id: "settings.twoStep.passwordEmailSent" }, { email: recoveryEmail })}</DialogDescription>
+        <DialogDescription>
+          {helperText(formatMessage({ id: "settings.twoStep.passwordEmailSent" }, { email: recoveryEmail }), { why: "consequence", about: "password reset" })}
+        </DialogDescription>
       </StepDialog>
     );
   }
@@ -240,7 +235,7 @@ export default function VerifyItsYouDialog({ description, methods: listed, onAns
       >
         {backupCode ? (
           <div className="grid gap-1">
-            <DialogDescription>{formatMessage({ id: "auth.recovery.backupCodesFirst" })}</DialogDescription>
+            <DialogDescription>{helperText(formatMessage({ id: "auth.recovery.backupCodesFirst" }), { why: "recovery", about: "backup code" })}</DialogDescription>
             <div>
               <MethodLink method="backup_code" onSwitch={switchTo} disabled={answer.busy} />
             </div>
@@ -303,7 +298,7 @@ export default function VerifyItsYouDialog({ description, methods: listed, onAns
       >
         {backupCode ? (
           <div className="grid gap-1">
-            <DialogDescription>{formatMessage({ id: "auth.recovery.backupCodesFirst" })}</DialogDescription>
+            <DialogDescription>{helperText(formatMessage({ id: "auth.recovery.backupCodesFirst" }), { why: "recovery", about: "backup code" })}</DialogDescription>
             <div>
               <MethodLink method="backup_code" onSwitch={switchTo} disabled={answer.busy} />
             </div>
@@ -312,7 +307,7 @@ export default function VerifyItsYouDialog({ description, methods: listed, onAns
         {backupCode ? (
           <p className="text-footnote text-foreground-muted">{formatMessage({ id: "auth.recovery.emailDescription" })}</p>
         ) : (
-          <DialogDescription>{formatMessage({ id: "auth.recovery.emailDescription" })}</DialogDescription>
+          <DialogDescription>{helperText(formatMessage({ id: "auth.recovery.emailDescription" }), { why: "recovery", about: "two-step verification" })}</DialogDescription>
         )}
         {recoveryFailure ? <Banner intent="warning" density="sm">{recoveryFailure}</Banner> : null}
       </StepDialog>

@@ -344,7 +344,7 @@ test("integration env command fails closed for explicit manifest HTML fallback",
       },
       (err: unknown) => {
         assert.ok(err instanceof CliError);
-        assert.equal(err.code, "INTEGRATION_MANIFEST_INVALID");
+        assert.equal(err.code, undefined);
         assert.match(err.message, /application\/json/);
         return true;
       },
@@ -434,7 +434,7 @@ test("integration env command fails closed when per_agent_home omits forbid_user
       },
       (err: unknown) => {
         assert.ok(err instanceof CliError);
-        assert.equal(err.code, "INTEGRATION_MANIFEST_UNSUPPORTED");
+        assert.equal(err.code, undefined);
         assert.match(err.message, /forbid_user_home=true/);
         return true;
       },

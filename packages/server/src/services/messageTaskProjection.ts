@@ -1,10 +1,8 @@
-import { and, asc, desc, eq, inArray, or } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, max, or } from "drizzle-orm";
 import { failpoints, type AgentMessage, type AgentMessageSourceTask } from "@botiverse/raft-shared";
 import { getDb, type DatabaseExecutor } from "../db/index";
-import { agents, channels, messages, taskEvents, tasks, users } from "../db/schema";
+import { agents, taskEvents, tasks, users } from "../db/schema";
 import { UUID_RE } from "../lib/messageId";
-import { isTaskV2ConversationsEnabled } from "./taskConversationsGate";
-import { isV2Task } from "./taskV2Mode";
 
 export const TASK_CURRENT_PROJECTION_SOURCE = "tasks_current_projection" as const;
 
@@ -23,6 +21,14 @@ export interface ProjectedTaskCurrentText {
   amendedAt: Date | null;
   amendedByType: "user" | "agent" | "system" | null;
   amendedByName: string | null;
+  /**
+   * `true` when `amendedByName` is not a live account's own name: a deleted
+   * agent's (its handle may be another agent's now), a retired person's (a
+   * deleted account's tombstone), or the editor has no name at all (no name on
+   * the account, or no row). Such a name is text, never a handle. Absent
+   * otherwise, and for a system edit.
+   */
+  amendedByNoCurrentHandle?: true;
   source: typeof TASK_CURRENT_PROJECTION_SOURCE;
 }
 
@@ -71,13 +77,14 @@ type TaskCurrentProjectionRow = {
 
 type TaskProjectionLoadOptions = {
   failClosed?: boolean;
-  /**
-   * The server the reading agent is on. Task v2 is decided per reader's
-   * server: a joint channel's tasks live on the shared storage server, whose
-   * flag says nothing about the reader's. Without it, the task's own server.
-   */
-  readerServerId?: string;
 };
+
+type SourceTaskLoadOptions = TaskProjectionLoadOptions & {
+  /** Add `status_changed_at`: the task's newest created / status_changed / reopened / closed event. */
+  includeStatusChangedAt?: boolean;
+};
+
+const STATUS_EVENT_TYPES = ["created", "status_changed", "reopened", "closed"] as const;
 
 /**
  * Build the current-text projection for already-authorized canonical task rows.
@@ -155,21 +162,22 @@ export async function loadTaskCurrentProjectionsByTaskId(
   const agentActorIds = [...new Set([...latestAmendmentByTaskId.values()]
     .filter((event) => event.actorType === "agent" && event.actorId)
     .map((event) => event.actorId!))];
-  const actorNames = new Map<string, string>();
+  // `live`: the account exists, is not deleted or retired, and has a name. Only then is the name its own handle now.
+  const actors = new Map<string, { name: string; live: boolean }>();
   try {
     if (userActorIds.length > 0) {
       const actorRows = await executor
-        .select({ id: users.id, name: users.name })
+        .select({ id: users.id, name: users.name, retiredAt: users.retiredAt })
         .from(users)
         .where(inArray(users.id, userActorIds));
-      for (const actor of actorRows) actorNames.set(`user:${actor.id}`, actor.name);
+      for (const actor of actorRows) actors.set(`user:${actor.id}`, { name: actor.name, live: Boolean(actor.name) && !actor.retiredAt });
     }
     if (agentActorIds.length > 0) {
       const actorRows = await executor
-        .select({ id: agents.id, name: agents.name })
+        .select({ id: agents.id, name: agents.name, deletedAt: agents.deletedAt })
         .from(agents)
         .where(inArray(agents.id, agentActorIds));
-      for (const actor of actorRows) actorNames.set(`agent:${actor.id}`, actor.name);
+      for (const actor of actorRows) actors.set(`agent:${actor.id}`, { name: actor.name, live: Boolean(actor.name) && !actor.deletedAt });
     }
   } catch (err) {
     if (options.failClosed) throw err;
@@ -178,12 +186,17 @@ export async function loadTaskCurrentProjectionsByTaskId(
   }
 
   for (const [taskId, amendment] of latestAmendmentByTaskId) {
-    if (!amendment.actorId) continue;
+    // A system edit has no account behind it: it is not marked and reads `editor_kind=system`.
+    if (amendment.actorType === "system") continue;
     const projection = projections.get(taskId);
     if (!projection) continue;
+    const actor = amendment.actorId ? actors.get(`${amendment.actorType}:${amendment.actorId}`) : undefined;
     projections.set(taskId, {
       ...projection,
-      amendedByName: actorNames.get(`${amendment.actorType}:${amendment.actorId}`) ?? null,
+      amendedByName: actor?.name ?? null,
+      // Marked unless the editor is a live account: no reader may write a deleted agent's name (its handle is free
+      // for another agent), a retired person's, or a missing one as a handle.
+      ...(!actor?.live && { amendedByNoCurrentHandle: true as const }),
     });
   }
   return projections;
@@ -280,6 +293,7 @@ export function toAgentTaskCurrentProjection(
     amended_at: projection.amendedAt?.toISOString() ?? null,
     amended_by_type: projection.amendedByType,
     amended_by_name: projection.amendedByName,
+    ...(projection.amendedByNoCurrentHandle && { amended_by_no_current_handle: true }),
     source: projection.source,
   };
 }
@@ -288,63 +302,36 @@ export function toAgentTaskCurrentProjection(
  * Task v2: every task hanging under each given chat message, ascending by
  * number, as the agent-facing `source_tasks` list: the tasks created from it
  * (`tasks.source_message_id`) and a task created before task v2 that was
- * posted as (or converted from) it (`tasks.message_id`), so on a flag-on
- * server every task bracket names tasks by ref (`[tasks #proj:#7 …]`). Only
- * where the reader's server has task v2 conversations on
- * (`task_v2_conversations_v0`), or for a message with a v2 task under it
- * (per-task mode: it keeps its ref after a rollback / on the flag-off side of
- * a joint channel): elsewhere the map has no entry and agents keep the pre-v2
- * single `[task #N status=…]` bracket.
- * Anchors are never source messages, so they never get an entry.
- *
- * The task lookup (`source_message_id IN … OR message_id IN …`) runs only when
- * a reader's server has task v2 conversations on: this is on the agent
- * delivery, history and freshness paths, and a server without task v2 has no
- * source tasks to list. The reader's server is the given one, or else the
- * servers of the messages themselves (primary-key reads). A message with a v2
- * task under it read where the flag is off (after a rollback) keeps the task
- * commands and the conversation, but loses the bracket.
+ * posted as (or converted from) it (`tasks.message_id`), so every task
+ * bracket names tasks by ref (`[tasks #proj:#7 …]`). Anchors are never source
+ * messages, so they never get an entry.
  */
 export async function loadAgentSourceTasksByMessageId(
   messageIds: readonly string[],
   executor: DatabaseExecutor = getDb(),
-  options: TaskProjectionLoadOptions = {},
+  options: SourceTaskLoadOptions = {},
 ): Promise<Map<string, AgentMessageSourceTask[]>> {
   const ids = [...new Set(messageIds.filter((id) => UUID_RE.test(id)))];
   const bySource = new Map<string, AgentMessageSourceTask[]>();
   if (ids.length === 0) return bySource;
   try {
-    const readerServerIds = options.readerServerId
-      ? [options.readerServerId]
-      : [...new Set((await executor
-        .selectDistinct({ serverId: channels.serverId })
-        .from(messages)
-        .innerJoin(channels, eq(channels.id, messages.channelId))
-        .where(inArray(messages.id, ids))).map((row) => row.serverId))];
-    let anyReaderEnabled = false;
-    for (const serverId of readerServerIds) {
-      if (await isTaskV2ConversationsEnabled(serverId, executor)) {
-        anyReaderEnabled = true;
-        break;
-      }
-    }
-    if (!anyReaderEnabled) return bySource;
-    const rows = await executor
+    const loadRows = () => executor
       .select({
+        id: tasks.id,
         sourceMessageId: tasks.sourceMessageId,
         hostMessageId: tasks.messageId,
         taskNumber: tasks.taskNumber,
         status: tasks.status,
         claimedByType: tasks.claimedByType,
         claimedById: tasks.claimedById,
-        ownConversation: tasks.ownConversation,
-        conversationChannelId: tasks.conversationChannelId,
-        serverId: channels.serverId,
       })
       .from(tasks)
-      .innerJoin(channels, eq(channels.id, tasks.channelId))
       .where(or(inArray(tasks.sourceMessageId, ids), inArray(tasks.messageId, ids)))
       .orderBy(asc(tasks.taskNumber));
+    const rows = failpoints.enabled
+      ? await failpoints.hit<Awaited<ReturnType<typeof loadRows>>>("server.message.taskProjection.sourceTasksQuery", { messageIds: ids }, loadRows)
+      : await loadRows();
+    if (!rows) throw new Error("Source task query completed without rows");
     if (rows.length === 0) return bySource;
     const idSet = new Set(ids);
     // A task hangs under its source message, or (pre-v2) its host message.
@@ -354,31 +341,33 @@ export async function loadAgentSourceTasksByMessageId(
         : row.hostMessageId && idSet.has(row.hostMessageId) ? row.hostMessageId : null
     );
 
-    const enabledServers = new Set<string>();
-    const flagServerOf = (row: { serverId: string }) => options.readerServerId ?? row.serverId;
-    for (const serverId of new Set(rows.map(flagServerOf))) {
-      if (await isTaskV2ConversationsEnabled(serverId, executor)) enabledServers.add(serverId);
-    }
-    // Per-task mode (./taskV2Mode): a v2 task is listed whatever the reader's
-    // flag; a message listing one lists every task under it, so its bracket
-    // stays complete.
-    const listedAnchors = new Set(rows
-      .filter((row) => anchorOf(row) && (enabledServers.has(flagServerOf(row)) || isV2Task(row)))
-      .map((row) => anchorOf(row)!));
-    const visible = rows.filter((row) => listedAnchors.has(anchorOf(row) ?? ""));
+    const visible = rows.filter((row) => anchorOf(row) !== null);
     if (visible.length === 0) return bySource;
 
-    const names = new Map<string, string>();
+    // `live`: the account is not deleted or retired and has a name. Only then is the name its own handle now.
+    const names = new Map<string, { name: string; live: boolean }>();
     const userIds = [...new Set(visible.filter((row) => row.claimedByType === "user" && row.claimedById).map((row) => row.claimedById!))];
     const agentIds = [...new Set(visible.filter((row) => row.claimedByType === "agent" && row.claimedById).map((row) => row.claimedById!))];
     if (userIds.length > 0) {
-      for (const row of await executor.select({ id: users.id, name: users.name }).from(users).where(inArray(users.id, userIds))) {
-        names.set(`user:${row.id}`, row.name);
+      for (const row of await executor.select({ id: users.id, name: users.name, retiredAt: users.retiredAt }).from(users).where(inArray(users.id, userIds))) {
+        names.set(`user:${row.id}`, { name: row.name, live: Boolean(row.name) && !row.retiredAt });
       }
     }
     if (agentIds.length > 0) {
-      for (const row of await executor.select({ id: agents.id, name: agents.name }).from(agents).where(inArray(agents.id, agentIds))) {
-        names.set(`agent:${row.id}`, row.name);
+      for (const row of await executor.select({ id: agents.id, name: agents.name, deletedAt: agents.deletedAt }).from(agents).where(inArray(agents.id, agentIds))) {
+        names.set(`agent:${row.id}`, { name: row.name, live: Boolean(row.name) && !row.deletedAt });
+      }
+    }
+
+    const statusChangedAt = new Map<string, string>();
+    if (options.includeStatusChangedAt) {
+      const changed = await executor
+        .select({ taskId: taskEvents.taskId, at: max(taskEvents.createdAt) })
+        .from(taskEvents)
+        .where(and(inArray(taskEvents.taskId, visible.map((row) => row.id)), inArray(taskEvents.eventType, [...STATUS_EVENT_TYPES])))
+        .groupBy(taskEvents.taskId);
+      for (const row of changed) {
+        if (row.at) statusChangedAt.set(row.taskId, new Date(row.at).toISOString());
       }
     }
 
@@ -390,7 +379,11 @@ export async function loadAgentSourceTasksByMessageId(
         status: row.status,
         assignee_type: row.claimedByType === "user" ? "human" : row.claimedByType ?? null,
         assignee_id: row.claimedById ?? null,
-        assignee_name: row.claimedById ? names.get(`${row.claimedByType}:${row.claimedById}`) ?? null : null,
+        assignee_name: row.claimedById ? names.get(`${row.claimedByType}:${row.claimedById}`)?.name ?? null : null,
+        // An assignee who is not a live account (a deleted or retired person, one with no name, a deleted agent whose
+        // claim was not released, or no row): the name is never a handle to write.
+        ...(row.claimedById != null && !names.get(`${row.claimedByType}:${row.claimedById}`)?.live && { assignee_no_current_handle: true as const }),
+        ...(options.includeStatusChangedAt ? { status_changed_at: statusChangedAt.get(row.id) ?? null } : {}),
       });
       bySource.set(anchor, list);
     }
@@ -404,25 +397,63 @@ export async function loadAgentSourceTasksByMessageId(
 
 /**
  * Attach `source_tasks` (task v2, see loadAgentSourceTasksByMessageId) to
- * agent-facing message rows keyed by `id`. Rows without tasks — and every
- * row on a server without task v2 conversations — come back unchanged.
+ * agent-facing message rows keyed by `id`. Rows without tasks come back
+ * unchanged.
  */
 export async function withAgentSourceTasks<T extends { id?: unknown; senderType?: unknown }>(
   rows: T[],
   executor?: DatabaseExecutor,
-  readerServerId?: string,
 ): Promise<Array<T & { source_tasks?: AgentMessageSourceTask[] }>> {
   const ids = rows
     .filter((row) => row.senderType !== "external_projection")
     .map((row) => row.id)
     .filter((id): id is string => typeof id === "string");
   if (ids.length === 0) return rows;
-  const sourceTasks = await loadAgentSourceTasksByMessageId(ids, executor, readerServerId ? { readerServerId } : {});
+  const sourceTasks = await loadAgentSourceTasksByMessageId(ids, executor);
   if (sourceTasks.size === 0) return rows;
   return rows.map((row) => {
     const list = typeof row.id === "string" && row.senderType !== "external_projection" ? sourceTasks.get(row.id) : undefined;
     return list ? { ...row, source_tasks: list } : row;
   });
+}
+
+/**
+ * These message rows, for an agent: one whose own task assignee
+ * (`taskAssigneeId`, a task from before task v2) is not a live account is
+ * marked `taskAssigneeNoCurrentHandle: true`, so its `taskAssigneeName` is
+ * never written as a handle. Not live: a retired (or deleted) person, a
+ * person with no name (the row names them `User`), a deleted agent whose
+ * claim was not released. Agents only: the rows people's clients are served
+ * from do not carry the key. Two queries for the page, none when no row has
+ * an assignee. If the lookup fails, every assignee on the page is marked: a
+ * name that could not be checked is not written as a handle.
+ */
+export async function withAgentTaskAssigneeMarks<T extends { taskAssigneeType?: unknown; taskAssigneeId?: unknown }>(
+  rows: readonly T[],
+  executor: DatabaseExecutor = getDb(),
+): Promise<Array<T & { taskAssigneeNoCurrentHandle?: true }>> {
+  const idsOf = (type: "user" | "agent") => [...new Set(rows
+    .filter((row) => (type === "user" ? row.taskAssigneeType === "user" || row.taskAssigneeType === "human" : row.taskAssigneeType === "agent"))
+    .map((row) => row.taskAssigneeId)
+    .filter((id): id is string => typeof id === "string" && UUID_RE.test(id)))];
+  const userIds = idsOf("user");
+  const agentIds = idsOf("agent");
+  if (userIds.length === 0 && agentIds.length === 0) return [...rows];
+  let notLive: Set<string> | null = new Set();
+  try {
+    const [userRows, agentRows] = await Promise.all([
+      userIds.length === 0 ? [] : executor.select({ id: users.id, name: users.name, retiredAt: users.retiredAt }).from(users).where(inArray(users.id, userIds)),
+      agentIds.length === 0 ? [] : executor.select({ id: agents.id, name: agents.name, deletedAt: agents.deletedAt }).from(agents).where(inArray(agents.id, agentIds)),
+    ]);
+    for (const row of userRows) if (!row.name || row.retiredAt) notLive.add(row.id);
+    for (const row of agentRows) if (!row.name || row.deletedAt) notLive.add(row.id);
+  } catch (err) {
+    console.error("[messageTaskProjection] task assignee account load failed:", err);
+    notLive = null;
+  }
+  return rows.map((row) => (typeof row.taskAssigneeId === "string" && (notLive === null || notLive.has(row.taskAssigneeId))
+    ? { ...row, taskAssigneeNoCurrentHandle: true as const }
+    : row));
 }
 
 function withoutQueuedTaskFields(message: AgentMessage): AgentMessage {
@@ -433,6 +464,7 @@ function withoutQueuedTaskFields(message: AgentMessage): AgentMessage {
     task_assignee_type: _taskAssigneeType,
     task_assignee_id: _taskAssigneeId,
     task_assignee_name: _taskAssigneeName,
+    task_assignee_no_current_handle: _taskAssigneeNoCurrentHandle,
     task_current_projection: _taskCurrentProjection,
     ...plainMessage
   } = message;
@@ -466,7 +498,7 @@ export async function refreshQueuedAgentTaskProjections(
     executor,
     { failClosed: true },
   );
-  // Task v2: the tasks hanging under each message (flag-on servers only).
+  // Task v2: the tasks hanging under each message.
   const sourceTasks = await loadAgentSourceTasksByMessageId(
     persistedMessageIds,
     executor,
@@ -494,6 +526,8 @@ export async function refreshQueuedAgentTaskProjections(
       task_assignee_type: projectedAssigneeType,
       task_assignee_id: fact.taskAssigneeId,
       task_assignee_name: sameAssignee ? queuedMessage.task_assignee_name ?? null : null,
+      // The queued name's mark goes with the name.
+      ...(sameAssignee && queuedMessage.task_assignee_no_current_handle === true && { task_assignee_no_current_handle: true }),
       task_current_projection: toAgentTaskCurrentProjection(fact.taskCurrentProjection),
     };
   });

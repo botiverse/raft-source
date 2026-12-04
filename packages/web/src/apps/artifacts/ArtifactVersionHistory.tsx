@@ -26,7 +26,6 @@ import {
   PanelNotice,
   PanelNoticeActions,
   PanelNoticeContent,
-  ScrollArea,
   TextLink,
 } from "@botiverse/raft-ui";
 import type { ArtifactCard, ArtifactId, ArtifactVersionSummary, ArtifactViewerData } from "@botiverse/raft-shared";
@@ -179,21 +178,11 @@ export function ArtifactVersionHistoryMenuItem({ data, phone, onPick, onOpenShee
         <History />
         {label}
       </DropdownMenuSubmenuTrigger>
-      <DropdownMenuContent side="left" align="start" aria-label={label} className="p-0" data-testid="artifact-version-list">
-        <VersionMenuScroll><VersionRadioItems data={data} onPick={onPick} /></VersionMenuScroll>
+      <DropdownMenuContent side="left" align="start" aria-label={label} data-testid="artifact-version-list">
+        <VersionRadioItems data={data} onPick={onPick} />
       </DropdownMenuContent>
     </DropdownMenuSubmenu>
   );
-}
-
-/**
- * The versions menu's scroller: the popup stays the frame (its available
- * height, rounded clip) and the items scroll in a raft-ui ScrollArea inside
- * it, with the popup's 4px padding on its content. The items take focus
- * themselves (the menu highlights and scrolls them), so it is no tab stop.
- */
-function VersionMenuScroll({ children }: { children: ReactNode }) {
-  return <ScrollArea tabIndex={-1} className="min-h-0 flex-1" contentClassName="flex flex-col p-1">{children}</ScrollArea>;
 }
 
 /** The versions as a menu's radio items, the shown one checked: the ⋯ submenu's and the version tag's menu. */
@@ -296,10 +285,9 @@ export function ArtifactVersionTag({ data, phone, onPick, onOpenSheet }: {
       <DropdownMenuContent
         align="start"
         aria-label={formatMessage({ id: "artifacts.menu.versionHistory" })}
-        className="p-0"
         data-testid="artifact-version-list"
       >
-        <VersionMenuScroll><VersionRadioItems data={data} onPick={onPick} /></VersionMenuScroll>
+        <VersionRadioItems data={data} onPick={onPick} />
       </DropdownMenuContent>
     </DropdownMenu>
   );
@@ -324,8 +312,8 @@ export function ArtifactVersionLine({ data, onPick }: { data: ArtifactViewerData
             {label}
             <ChevronRight aria-hidden className="size-3.5" />
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" aria-label={label} className="p-0" data-testid="artifact-version-list">
-            <VersionMenuScroll><VersionRadioItems data={data} onPick={onPick} /></VersionMenuScroll>
+          <DropdownMenuContent align="end" aria-label={label} data-testid="artifact-version-list">
+            <VersionRadioItems data={data} onPick={onPick} />
           </DropdownMenuContent>
         </DropdownMenu>
       ) : null}

@@ -1,4 +1,4 @@
-import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode, TouchEvent as ReactTouchEvent } from "react";
 import { createPortal } from "react-dom";
 import { useIntl } from "react-intl";
@@ -15,9 +15,11 @@ import type { ChannelSideDrop, ChannelSideLayout, ChannelSideSection } from "@bo
 import Tooltip from "../ui/Tooltip";
 import { useChannelSideLayoutStore } from "../../store/channelSideLayoutStore";
 import { rowTabsOf, useRowPlanStore } from "../layout/rowPlanStore";
+import { suspendFramePointers } from "../layout/frameHost";
 import { ROW_SELECTOR } from "./sideCardsLayout";
 import { useDropGiveWay } from "./dropGiveWay";
-import type { MessageId } from "../../i18n/messages";
+import { LONG_PRESS_OWNER_PROPS } from "../../lib/longPressOwner";
+import { sectionTitleId, useDescribe } from "./sideSectionNames";
 
 /**
  * Moving a section between and within the side columns (task #165), by the
@@ -414,18 +416,6 @@ export function targetAt(targets: SideDropTarget[], x: number, y: number): SideD
   return inColumn.sort((a, b) => Math.abs(y - a.line.y) - Math.abs(y - b.line.y))[0];
 }
 
-const SECTION_TITLE: Record<ChannelSideSection, MessageId> = {
-  thread: "message.threadPanel.thread",
-  tasks: "task.panel.heading",
-  files: "message.chatPanel.tabFiles",
-  artifact: "artifacts.viewer.regionLabel",
-  profile: "agent.detail.tab.profile", context: "agentContextView.title", details: "channel.details.title",
-};
-
-function sectionTitleId(section: ChannelSideSection): MessageId {
-  return SECTION_TITLE[section];
-}
-
 /** The dragged section's box: what stays behind, faded, while it is moved. */
 function boxOf(row: HTMLElement, section: ChannelSideSection): HTMLElement | null {
   if (section === "thread") return row.querySelector<HTMLElement>(':scope > .thread-side-column > [data-slot="thread-panel-root"]');
@@ -571,6 +561,8 @@ export function __resetSideDragForTests() {
 export function SideSectionDnd({ children }: { children: ReactNode }) {
   const { formatMessage } = useIntl();
   const describe = useDescribe();
+  const draggingSection = useSideDrag((s) => s.section);
+  useEffect(() => (draggingSection !== null ? suspendFramePointers() : undefined), [draggingSection]);
   const refused = useSideDrag((s) => s.target?.fit === "none");
   const texts = useRef<DragTexts | null>(null);
   // While the dropped copy glides, its head's predicted place: the reflow hasn't put it there yet when the glide measures.
@@ -812,8 +804,10 @@ const SideSectionGrip = memo(function SideSectionGrip({ section }: { section: Ch
         aria-describedby="side-section-drag-instructions"
         data-testid={`side-section-grip-${section}`}
         data-side-grip=""
+        // A hold on the grip arms the section's drag: its tooltip leaves it alone (DS Tooltip › Touch screens).
+        {...LONG_PRESS_OWNER_PROPS}
         data-dragging={dragging ? "true" : undefined}
-        className={`absolute top-1.5 left-1/2 z-float h-6 w-24 -translate-x-1/2 cursor-grab touch-none select-none outline-none pointer-coarse:top-3 before:pointer-events-none before:absolute before:top-[2px] before:left-1/2 before:h-1 before:w-14 before:-translate-x-1/2 before:rounded-full before:bg-transparent before:transition-colors before:duration-150 before:content-[''] group-hover/head:before:delay-150 group-hover/head:before:bg-line-seam data-[dragging=true]:before:bg-foreground-muted focus-visible:keyboard:before:bg-foreground${section === "thread" ? ` ${THREAD_GRIP_NARROW_CLASS}` : ""}`}
+        className={`absolute top-1.5 left-1/2 z-float h-6 w-24 -translate-x-1/2 cursor-grab touch-none select-none outline-none pointer-coarse:top-3 before:pointer-events-none before:absolute before:top-[2px] before:left-1/2 before:h-1 before:w-14 before:-translate-x-1/2 before:rounded-full before:bg-transparent before:content-[''] group-hover/head:before:delay-150 group-hover/head:before:bg-line-seam data-[dragging=true]:before:bg-foreground-muted focus-visible:keyboard:before:bg-foreground${section === "thread" ?` ${THREAD_GRIP_NARROW_CLASS}` : ""}`}
         onPointerDown={listeners?.onPointerDown as ((event: ReactPointerEvent<HTMLDivElement>) => void) | undefined}
         onTouchStart={listeners?.onTouchStart as ((event: ReactTouchEvent<HTMLDivElement>) => void) | undefined}
         onKeyDown={listeners?.onKeyDown as ((event: ReactKeyboardEvent<HTMLDivElement>) => void) | undefined}
@@ -822,19 +816,6 @@ const SideSectionGrip = memo(function SideSectionGrip({ section }: { section: Ch
     </Tooltip>
   );
 });
-
-/** How a place reads to a screen reader. */
-function useDescribe() {
-  const { formatMessage, formatList } = useIntl();
-  return useCallback((target: SideDropTarget) => {
-    const name = (section: ChannelSideSection) => formatMessage({ id: sectionTitleId(section) });
-    const d = target.description;
-    if (d.kind === "above") return formatMessage({ id: "layout.sideSection.targetAbove" }, { section: name(d.section) });
-    const sections = formatList(d.sections.map(name), { type: "conjunction" });
-    if (d.kind === "bottom") return formatMessage({ id: "layout.sideSection.targetBottom" }, { sections });
-    return formatMessage({ id: d.side === "left" ? "layout.sideSection.targetNewLeft" : "layout.sideSection.targetNewRight" }, { sections });
-  }, [formatList, formatMessage]);
-}
 
 /** What a screen reader hears, and the dashed area where the dragged section will stand. */
 export function SideDragLayer() {

@@ -1,22 +1,45 @@
 import { isAxiosError } from "axios";
+import { withInboxUnreadSource } from "./inboxUnreadFlipTrace";
 import { isAutoReadHeld } from "./autoReadHold";
+import {
+  forgetExplicitAutoReadUserActivity,
+  hasRecentDocumentAutoReadActivity,
+  hasRecentExplicitAutoReadUserActivity,
+  isCompanionDocumentVisibleAndFocused,
+  isCurrentBrowserTabActiveForAutoRead,
+  markCurrentBrowserTabActiveForAutoRead,
+  releaseCurrentBrowserTabForAutoRead,
+  rememberExplicitAutoReadUserActivity,
+} from "./autoReadActivity";
+import type { ReadVisibilityDocument } from "./autoReadActivity";
+import { hasMainChatReadOwnerForChannel, hasMountedChatPanel } from "./chatReadOwnerRegistry";
+import {
+  claimCompanionChannelRequest,
+  findFocusedCompanionChatOwner,
+  ownsCompanionChannelRequest,
+  resetCompanionChannelRequests,
+  resolveCompanionLiveReceive,
+} from "./companionMessageAutoRead";
 import { useProfileStore } from "./profileStore";
 import { create } from "zustand";
 import { isThreadMaximized, useUIStore } from "./uiStore";
 import { clearHiddenHistory, clearHiddenTarget, readHistoryLimitedError, recordHiddenHistory, recordHiddenTarget } from "./hiddenHistoryStore";
 import type { ActionCardMetadata, ArtifactReference, CanonicalReactionFact, ExternalMessageAuthorProjection, LegacyReactionRosterDto, ResolvedInlineQuotesMap } from "@botiverse/raft-shared";
 import { reportMessagesSyncGap } from "../utils/messageDeliveryTrace";
-import { ACTIVE_INPUT_WINDOW_MS, resolveMarkUnreadOutcome } from "@botiverse/raft-shared";
+import { captureMessageNotFoundLocation, isFinalNotFound, isReplayedMessageNotFound, noteMessageOpenIntent, reportMessageNotFound } from "../utils/messageNotFoundTrace";
+import { traceIdFromError } from "../utils/requestTraceId";
+import { resolveMarkUnreadOutcome } from "@botiverse/raft-shared";
 import { isOlderCardRevision, isRegressingActionCardState, messageCardRevision } from "./messageCardRevision";
 import { flushPendingDraftSnapshot, loadDrafts, loadDraftTimes, onDraftsForgotten, persistDraftSnapshotImmediately, scheduleDraftSnapshot } from "./draftStorage";
 import api from "../api/client";
+import { bootWindowRead } from "../boot/bootTiming";
 import { getRwRead } from "../api/overloadRetry";
 import { saveLastCounts } from "./lastCounts";
 import { detectBrowserTimezone } from "../utils/timeFormatting";
 import { emitStateTransitionTrace } from "../utils/stateTransitionTrace";
 import { isCurrentServerConfirmed, onCurrentServerConfirmed, useServerStore } from "./serverStore";
 import { useThreadStore } from "./threadStore";
-import { consumeManualUnread, forgetManualUnread, rememberManualUnread, shouldSkipInitialAutoRead } from "./manualUnreadSkip";
+import { forgetManualUnread, rememberManualUnread } from "./manualUnreadSkip";
 import { forgetSkippedSeenRead, noteSkippedSeenRead, runSeenReadCatchUp } from "./seenReadCatchUp";
 import type { ThreadSummary } from "./threadStore";
 import { setCurrentPrincipalId } from "./principalRuntime";
@@ -34,6 +57,7 @@ import {
 import type { ReceiverPrivateIngressContext } from "./receiverPrivateIngress";
 import { hydrateThreadRepliesSnapshotWithSyncCore } from "./threadRepliesSyncDomain";
 import { latestPageRequest, messageWindowRequest, takeInFlightMessagePage, takeMessagePage, withLiveRowsAfter } from "./messagePagePrefetch";
+import { holdsIdlePrefetchedPage, openIdlePrefetchedPage, takeIdlePrefetchedPage } from "./idlePrefetchedPages";
 import { LATEST_PAGE_LIMIT, latestPagePath, olderPagePath } from "./channelPageQuery";
 import type { ThreadRepliesScope } from "./threadRepliesReadModel";
 import { registerServerReset } from "./serverResetRegistry";
@@ -48,13 +72,16 @@ import {
   notifyChannelReadLocally,
   rememberAcceptedReadStateProjection,
 } from "./readStateSync";
+import { clearAckedReads, forgetAckedRead, readAlreadyAcked, rememberAckedRead } from "./readAckLedger";
 import type { ReadStateProjection } from "./readStateSync";
 import { clearMarkedUnreadForRead } from "./markedUnreadStore";
 import { noteLocalReadAck } from "./inboxListRowLowered";
 import { canProjectCompleteReadState, isSelfAuthoredMessage, projectReadStateFromMessages } from "./loadedReadStateProjection";
-import { isChannelAccessLost, noteChannelReadError } from "./channelAccessLoss";
+import { noteChannelReadRefusal, startChannelRead } from "./channelAccessLoss";
 import { gapSyncWaitsForShow } from "./hiddenOwedReads";
 import { reuseUnchangedMessages } from "./messageReuse";
+import { readPageSyncStart, withPageSyncStart } from "./pageSyncStart";
+import { sendOwedSyncResume } from "./syncResumeOnJoin";
 import { noteLiveHeldMessage, resetLiveHeldIds } from "./syncResumeHeldIds";
 import {
   channelOwesGapFill,
@@ -385,6 +412,12 @@ interface CanonicalThreadTarget {
   threadChannelId?: string | null;
 }
 
+export interface ChannelWindowLoadOptions {
+  /** False when loading into a companion object window without claiming `currentChannelId`. */
+  takeCurrent?: boolean;
+  ownerDocument?: ReadVisibilityDocument;
+}
+
 export interface MessageState {
   channelMessages: Record<string, Message[]>;
   channelWindowMeta: Record<string, ChannelWindowMeta>;
@@ -402,6 +435,8 @@ export interface MessageState {
    * says so is owed once, then taken, so a remount or a language switch does
    * not show it again. */
   pendingNotFoundToast: boolean;
+  /** That jump's failed request's trace id, shown on the toast or the landed link's page (bug #555). */
+  contextNotFoundTraceId: string | null;
   transientFocusRequest: { channelId: string; messageId: string; nonce: number } | null;
   lastSeq: number;
   /** The server's commit horizon (xid8, decimal string) from the last global
@@ -411,7 +446,9 @@ export interface MessageState {
    *
    * Invariant (Tenny): the horizon held here must have been computed before
    * every later read that raises `lastSeq`. The starting horizon guarantees it
-   * by arriving before the first history request (otherwise it is dropped);
+   * by arriving before the first history request (otherwise it is dropped), or
+   * by coming from that request (its latest page, with the seq it starts
+   * `lastSeq` at: pageSyncStart.ts; a later socket one is then not taken);
    * each `sync:resume` response's horizon predates the loads after it. A
    * scoped read (one channel) never replaces it. */
   syncHorizon: string | null;
@@ -438,7 +475,7 @@ export interface MessageState {
   draftUpdatedAt: Record<string, number>;
   historyLimited: boolean;
   isNearBottom: boolean;
-  loadMessages: (channelId: string, requestGeneration?: number) => Promise<void>;
+  loadMessages: (channelId: string, requestGeneration?: number, options?: ChannelWindowLoadOptions) => Promise<void>;
   loadOlderMessages: (channelId?: string) => Promise<void>;
   /** The plan stopped cutting history (an upgrade): the top of a cut channel opens again and its older messages load. */
   reopenHistoryWindow: (channelId: string) => void;
@@ -458,14 +495,14 @@ export interface MessageState {
     randomId?: string,
     mentions?: MessageMention[],
   ) => Promise<SendMessageResult>;
-  loadMessageContext: (channelId: string, messageId: string) => Promise<void>;
+  loadMessageContext: (channelId: string, messageId: string, options?: ChannelWindowLoadOptions) => Promise<void>;
   // Silent variant for resuming a remembered scroll position. Loads the same
   // window as `loadMessageContext` but skips the highlight flash + the
   // attendant scroll-to-center side-effect, so the timeline can land at the
   // anchor itself via persistKey memory.
-  loadMessageWindowSilent: (channelId: string, messageId: string) => Promise<void>;
+  loadMessageWindowSilent: (channelId: string, messageId: string, options?: ChannelWindowLoadOptions) => Promise<void>;
   /** A jump's target is behind the history window: the first messages the window shows after it, under the paywall. */
-  loadWindowAfterHiddenTarget: (channelId: string, targetSeq: number, requestGeneration: number) => Promise<void>;
+  loadWindowAfterHiddenTarget: (channelId: string, targetSeq: number, requestGeneration: number, options?: ChannelWindowLoadOptions) => Promise<void>;
   syncGap: (channelId?: string, options?: { sinceSeq?: number }) => Promise<void>;
   setCurrentChannelId: (channelId: string | null) => void;
   setCurrentUserId: (userId: string | null) => void;
@@ -480,6 +517,7 @@ export interface MessageState {
   markUnread: (channelId: string) => Promise<void>;
   setNearBottom: (val: boolean) => void;
   markCurrentChannelRead: () => void;
+  markChannelReadIfFocused: (channelId: string, doc?: ReadVisibilityDocument) => void;
   setDraft: (channelId: string, content: string) => void;
   adoptDraftChannel: (sourceChannelId: string, destinationChannelId: string, preferSource?: boolean) => string;
   clearDraft: (channelId: string) => void;
@@ -597,12 +635,6 @@ export const CONTEXT_LOAD_FAILED_ERROR = "message.chatPanel.messageContextFailed
  */
 export function isRetryableReadError(error: unknown): boolean {
   return isAxiosError(error) && !isFinalNotFound(error);
-}
-
-/** The server's final answer that a message is not there, or not for this reader (400, 403, 404). */
-function isFinalNotFound(error: unknown): boolean {
-  const status = (error as { response?: { status?: unknown } } | null)?.response?.status;
-  return status === 400 || status === 403 || status === 404;
 }
 
 const DEFAULT_META: ChannelMeta = { hasMore: true, hasNewer: false, historyLimited: false };
@@ -807,12 +839,6 @@ let messageHistoryRequestCount = 0;
 export function noteMessageHistoryRequest() {
   messageHistoryRequestCount += 1;
 }
-/** A sync horizon the server reported in a response header (decimal xid8), or null. */
-function readSyncHorizonHeader(headers: unknown): string | null {
-  const read = headers as { get?: (name: string) => unknown } & Record<string, unknown> | undefined;
-  const value = typeof read?.get === "function" ? read.get("x-sync-horizon") : read?.["x-sync-horizon"];
-  return typeof value === "string" && /^(0|[1-9][0-9]*)$/.test(value) ? value : null;
-}
 export function messageHistoryRequestsSent(): number {
   return messageHistoryRequestCount;
 }
@@ -826,88 +852,7 @@ const pendingReadRequests = new Map<string, Promise<void>>();
 // until that summary proves the same (or a newer) cursor version; no timer.
 const pendingUnreadReceipts = new Map<string, { readStateVersion: number; unreadCount: number; maxReadSeq: number; latestActivitySeq?: number }>();
 const localReadSuppressions = new Map<string, LocalReadSuppression>();
-const AUTO_READ_ACTIVE_TAB_STORAGE_KEY = "slock_auto_read_active_tab_id";
-const AUTO_READ_TAB_ID = (() => {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return crypto.randomUUID();
-  }
-  return `tab-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-})();
-let explicitAutoReadUserActivityAt = 0;
-
-type ReadVisibilityDocument = {
-  visibilityState?: DocumentVisibilityState;
-  hasFocus?: () => boolean;
-};
-
-type ReadVisibilityStorage = {
-  getItem: (key: string) => string | null;
-  setItem: (key: string, value: string) => void;
-  removeItem?: (key: string) => void;
-};
-
-function getReadVisibilityStorage(): ReadVisibilityStorage | undefined {
-  if (typeof window === "undefined") return undefined;
-  try {
-    return window.localStorage;
-  } catch {
-    return undefined;
-  }
-}
-
-export function markCurrentBrowserTabActiveForAutoRead(
-  storage: ReadVisibilityStorage | undefined = getReadVisibilityStorage(),
-) {
-  try {
-    storage?.setItem(AUTO_READ_ACTIVE_TAB_STORAGE_KEY, AUTO_READ_TAB_ID);
-  } catch {
-    // If localStorage is unavailable, fall back to single-tab behavior.
-  }
-}
-
-function isCurrentBrowserTabActiveForAutoRead(
-  storage: ReadVisibilityStorage | undefined = getReadVisibilityStorage(),
-): boolean {
-  if (!storage) return true;
-  try {
-    return storage.getItem(AUTO_READ_ACTIVE_TAB_STORAGE_KEY) === AUTO_READ_TAB_ID;
-  } catch {
-    return true;
-  }
-}
-
-function releaseCurrentBrowserTabForAutoRead(
-  storage: ReadVisibilityStorage | undefined = getReadVisibilityStorage(),
-) {
-  try {
-    if (storage?.getItem(AUTO_READ_ACTIVE_TAB_STORAGE_KEY) !== AUTO_READ_TAB_ID) return;
-    if (typeof storage.removeItem === "function") {
-      storage.removeItem(AUTO_READ_ACTIVE_TAB_STORAGE_KEY);
-    } else {
-      storage?.setItem(AUTO_READ_ACTIVE_TAB_STORAGE_KEY, "");
-    }
-  } catch {
-    // If localStorage is unavailable, fall back to single-tab behavior.
-  }
-}
-
-function rememberExplicitAutoReadUserActivity() {
-  explicitAutoReadUserActivityAt = Date.now();
-}
-
-function forgetExplicitAutoReadUserActivity() {
-  explicitAutoReadUserActivityAt = 0;
-}
-
-/**
- * The person is using this window: input within ACTIVE_INPUT_WINDOW_MS, the server's test for
- * holding the phone's alert (notifications/presenceReport), so a message read in view is read
- * there too (#triage:#157; it used to need input in the last second).
- */
-function hasRecentExplicitAutoReadUserActivity(now = Date.now()) {
-  return explicitAutoReadUserActivityAt > 0
-    && now - explicitAutoReadUserActivityAt < ACTIVE_INPUT_WINDOW_MS;
-}
+export { markCurrentBrowserTabActiveForAutoRead };
 
 export function canAutoMarkCurrentChannelRead(
   doc: ReadVisibilityDocument | undefined = typeof document === "undefined" ? undefined : document,
@@ -917,9 +862,11 @@ export function canAutoMarkCurrentChannelRead(
   if (!doc) return true;
   // A maximized thread hides the current channel even though its mounted
   // timeline and this browser tab remain active. Hidden content is not read.
-  const thread = useThreadStore.getState();
-  if (surface === "channel" && isThreadMaximized(useUIStore.getState().threadMaximized, thread.openParentMessageId,
+  if (surface === "channel") {
+    const thread = useThreadStore.getState();
+    if (isThreadMaximized(useUIStore.getState().threadMaximized, thread.openParentMessageId,
       thread.openParentChannelId, useMessageStore.getState().currentChannelId, !!useProfileStore.getState().profileId)) return false;
+  }
   if (doc.visibilityState && doc.visibilityState !== "visible") return false;
   if (typeof doc.hasFocus === "function" && !doc.hasFocus()) return false;
   return isCurrentBrowserTabActive();
@@ -932,6 +879,26 @@ export function canAutoMarkLiveAppendRead(
   surface: "channel" | "thread" = "channel",
 ): boolean {
   return canAutoMarkCurrentChannelRead(doc, isCurrentBrowserTabActive, surface) && hasExplicitUserActivity();
+}
+
+export function canAutoMarkDocumentRead(
+  doc?: ReadVisibilityDocument,
+  surface: "channel" | "thread" = "channel",
+): boolean {
+  if (!doc || (typeof document !== "undefined" && doc === document)) {
+    return canAutoMarkCurrentChannelRead(doc, undefined, surface);
+  }
+  return isCompanionDocumentVisibleAndFocused(doc);
+}
+
+export function canAutoMarkLiveAppendReadForDocument(
+  doc?: ReadVisibilityDocument,
+  surface: "channel" | "thread" = "channel",
+): boolean {
+  if (!doc || (typeof document !== "undefined" && doc === document)) {
+    return canAutoMarkLiveAppendRead(doc, undefined, undefined, surface);
+  }
+  return isCompanionDocumentVisibleAndFocused(doc) && hasRecentDocumentAutoReadActivity(doc);
 }
 
 if (typeof window !== "undefined" && typeof document !== "undefined") {
@@ -1108,6 +1075,26 @@ function applyUnreadCount(
   return rest;
 }
 
+function clearChannelUnreadKeys(
+  state: Pick<MessageState, "unreadCounts" | "mentionFlags" | "newFlags">,
+  channelId: string,
+): Partial<Pick<MessageState, "unreadCounts" | "mentionFlags" | "newFlags">> {
+  const next: Partial<Pick<MessageState, "unreadCounts" | "mentionFlags" | "newFlags">> = {};
+  if (state.unreadCounts[channelId]) {
+    const { [channelId]: _u, ...rest } = state.unreadCounts;
+    next.unreadCounts = rest;
+  }
+  if (state.mentionFlags[channelId]) {
+    const { [channelId]: _m, ...rest } = state.mentionFlags;
+    next.mentionFlags = rest;
+  }
+  if (state.newFlags[channelId]) {
+    const { [channelId]: _n, ...rest } = state.newFlags;
+    next.newFlags = rest;
+  }
+  return next;
+}
+
 function preserveUnreadSummaryForChannel(
   currentState: Pick<MessageState, "unreadCounts" | "mentionFlags">,
   nextState: Pick<MessageState, "unreadCounts" | "mentionFlags">,
@@ -1140,7 +1127,7 @@ export function loadedProjectionCountsMessage(message: Pick<Message, "id" | "cha
   const readState = getAcceptedReadState(useServerStore.getState().current?.id, message.channelId);
   if (!readState) return false;
   const bucket = state.channelMessages[message.channelId];
-  if (!bucket?.some((known) => known.id === message.id)) return false;
+  if (!bucket?.some((known) => known.id === message.id) || holdsIdlePrefetchedPage(message.channelId)) return false;
   return canProjectCompleteReadState(bucket, selectChannelWindowMeta(state, message.channelId), readState.maxReadSeq);
 }
 
@@ -1150,6 +1137,7 @@ function applyAcceptedReadStateProjection(
   // Stryker disable next-line OptionalChaining: missing-current-server is a defensive direct-call fallback; normal server-scoped behavior is covered by reset/other-server tests.
   readState: { maxReadSeq: number; readStateVersion: number } | null = getAcceptedReadState(useServerStore.getState().current?.id, channelId),
 ): { state: MessageState; projection: ReadStateProjection } {
+  if (holdsIdlePrefetchedPage(channelId)) return { state, projection: incompleteReadStateProjection() }; // an unopened idle-prefetched page is not this scope's window
   const projection = projectReadStateFromMessages(
     state.channelMessages[channelId],
     selectChannelWindowMeta(state, channelId),
@@ -1234,7 +1222,13 @@ function forgetPendingRead(channelId: string, upToSeq?: number) {
   persistPendingReadSeqs(pendingReadSeqs);
 }
 
+/** Who a read was sent as, for its ack (readAckLedger): the server epoch and the user. */
+function readIdentity(): string {
+  return `${useServerStore.getState().serverEpoch}:${useMessageStore.getState().currentUserId ?? ""}`;
+}
+
 function resetPendingReads() {
+  clearAckedReads();
   for (const channelId of Object.keys(pendingReadSeqs)) {
     delete pendingReadSeqs[channelId];
   }
@@ -1253,10 +1247,13 @@ async function flushPendingRead(channelId: string): Promise<void> {
   if (existing) return existing;
 
   clearMarkedUnreadForRead(channelId);
+  const sentAs = readIdentity();
   const request = api.post(`/channels/${channelId}/read`, { seq })
     .then((response) => {
       forgetPendingRead(channelId, seq);
-      noteLocalReadAck(channelId, (response?.data as { maxReadSeq?: unknown } | undefined)?.maxReadSeq ?? seq); // #244
+      const data = response?.data as { maxReadSeq?: unknown; readStateVersion?: unknown } | undefined;
+      rememberAckedRead(channelId, data?.maxReadSeq, data?.readStateVersion, sentAs, readIdentity());
+      noteLocalReadAck(channelId, data?.maxReadSeq ?? seq); // #244
     })
     .catch(() => {
       // Keep the pending seq so the next refresh/reconnect can retry.
@@ -1280,22 +1277,37 @@ async function flushAllPendingReads(): Promise<void> {
 
 function queueReadSync(channelId: string, seq: number) {
   if (seq <= 0) return;
-  // Activity reopened this conversation on its own: shown, not read, until the person acts in it.
+  // Activity reopened this conversation on its own, or the person marked it unread while in it: shown, not read.
   if (isAutoReadHeld(channelId)) return;
+  const acked = readAlreadyAcked(useServerStore.getState().current?.id, channelId, seq);
+  if (acked) {
+    // Read through `seq` already: keep the floor a sent read would set; settle held Activity rows with its ack (#244).
+    rememberLocalReadSuppression(channelId, seq);
+    noteLocalReadAck(channelId, acked.maxReadSeq);
+    // A higher read still pending (an earlier send failed) is retried, as any call used to.
+    if (getPendingReadSeq(channelId) > acked.maxReadSeq) void flushPendingRead(channelId);
+    return;
+  }
   rememberPendingRead(channelId, seq);
   void flushPendingRead(channelId);
 }
 
-function queueAutoReadSync(channelId: string, seq: number): boolean {
-  if (isAutoReadHeld(channelId) || !canAutoMarkCurrentChannelRead()) return false;
+function queueAutoReadSync(channelId: string, seq: number, doc?: ReadVisibilityDocument): boolean {
+  if (isAutoReadHeld(channelId) || !canAutoMarkDocumentRead(doc, "channel")) return false;
   queueReadSync(channelId, seq);
   return true;
 }
 
 /** A live message that landed in view; refused (not in use), `readLater` reads it on return (store/seenReadCatchUp). */
-function queueLiveAppendAutoReadSync(channelId: string, seq: number, surface: "channel" | "thread", readLater: () => boolean): boolean {
+function queueLiveAppendAutoReadSync(
+  channelId: string,
+  seq: number,
+  surface: "channel" | "thread",
+  readLater: () => boolean,
+  doc?: ReadVisibilityDocument,
+): boolean {
   if (isAutoReadHeld(channelId)) return false;
-  if (!canAutoMarkLiveAppendRead(undefined, undefined, undefined, surface)) {
+  if (!canAutoMarkLiveAppendReadForDocument(doc, surface)) {
     noteSkippedSeenRead(channelId, readLater);
     return false;
   }
@@ -1306,12 +1318,57 @@ function queueLiveAppendAutoReadSync(channelId: string, seq: number, surface: "c
 /** The channel view's catch-up: reads it if it is still the one shown, at its bottom. */
 function readCurrentChannelLater(channelId: string): () => boolean {
   return () => {
-    const { currentChannelId, isNearBottom, hasNewer } = useMessageStore.getState();
-    if (currentChannelId !== channelId) return true;
-    if (!isNearBottom || hasNewer || isAutoReadHeld(channelId) || !canAutoMarkCurrentChannelRead()) return false;
-    useMessageStore.getState().markCurrentChannelRead();
-    return true;
+    const store = useMessageStore.getState();
+    const companionOwner = findFocusedCompanionChatOwner(channelId, (doc) => canAutoMarkDocumentRead(doc, "channel"));
+    if (companionOwner) {
+      const meta = selectChannelWindowMeta(store, channelId);
+      if (isAutoReadHeld(channelId) || meta.loading || meta.hasNewer || channelOwesGapFill(channelId)) return false;
+      store.markChannelReadIfFocused(channelId, companionOwner.ownerDocument);
+      return true;
+    }
+    const { currentChannelId, isNearBottom, hasNewer } = store;
+    if (currentChannelId === channelId) {
+      if (!isNearBottom || hasNewer || isAutoReadHeld(channelId) || !canAutoMarkCurrentChannelRead()) return false;
+      store.markCurrentChannelRead();
+      return true;
+    }
+    return !hasMountedChatPanel(channelId, { companionOnly: true });
   };
+}
+
+function settleTailAutoReadForChannel(
+  channelId: string,
+  newestSeq: number,
+  options: { checkMain: boolean; isNearBottom: boolean; hasNewer: boolean; requireExplicitActivity: boolean },
+): void {
+  if (newestSeq <= 0 || isAutoReadHeld(channelId)) return;
+  const store = useMessageStore.getState();
+  const meta = selectChannelWindowMeta(store, channelId);
+  if (options.checkMain && options.isNearBottom && !options.hasNewer) {
+    const mainQueued = options.requireExplicitActivity
+      ? queueLiveAppendAutoReadSync(channelId, newestSeq, "channel", readCurrentChannelLater(channelId))
+      : queueAutoReadSync(channelId, newestSeq);
+    if (mainQueued) {
+      forgetSkippedSeenRead(channelId);
+      store.clearUnread(channelId);
+      return;
+    }
+  }
+  if (!meta.hasNewer && !meta.loading && !channelOwesGapFill(channelId)) {
+    const canReadDoc = options.requireExplicitActivity
+      ? (doc?: ReadVisibilityDocument) => canAutoMarkLiveAppendReadForDocument(doc, "channel")
+      : (doc?: ReadVisibilityDocument) => canAutoMarkDocumentRead(doc, "channel");
+    const companionOwner = findFocusedCompanionChatOwner(channelId, canReadDoc);
+    if (companionOwner) {
+      forgetSkippedSeenRead(channelId);
+      queueReadSync(channelId, newestSeq);
+      store.clearUnread(channelId);
+      return;
+    }
+  }
+  if (hasMountedChatPanel(channelId, { companionOnly: true }) && !meta.hasNewer) {
+    noteSkippedSeenRead(channelId, readCurrentChannelLater(channelId));
+  }
 }
 
 /**
@@ -1320,8 +1377,13 @@ function readCurrentChannelLater(channelId: string): () => boolean {
  * panel keeps its replies in local state, so the channel append path never
  * sees them and the server cursor used to stay behind what the user had read.
  */
-export function queueThreadLiveReplyReadSync(threadChannelId: string, seq: number, readLater: () => boolean): boolean {
-  return queueLiveAppendAutoReadSync(threadChannelId, seq, "thread", readLater);
+export function queueThreadLiveReplyReadSync(
+  threadChannelId: string,
+  seq: number,
+  readLater: () => boolean,
+  doc?: ReadVisibilityDocument,
+): boolean {
+  return queueLiveAppendAutoReadSync(threadChannelId, seq, "thread", readLater, doc);
 }
 
 /** Get messages for a channel from the bucket, or empty array. */
@@ -1574,6 +1636,7 @@ export const useMessageStore = create<MessageState>((set, get) => ({
   highlightedMessageId: null,
   highlightNonce: 0,
   pendingNotFoundToast: false,
+  contextNotFoundTraceId: null,
   transientFocusRequest: null,
   lastSeq: 0,
   syncHorizon: null,
@@ -1733,12 +1796,13 @@ export const useMessageStore = create<MessageState>((set, get) => ({
   markRead: async (channelId) => {
     pendingUnreadReceipts.delete(channelId);
     clearMarkedUnreadForRead(channelId);
+    const [sentAs, ingress] = [readIdentity(), captureHumanActivityIngressContext(get().currentUserId)];
     const { data } = await api.post(`/channels/${channelId}/read-all`);
+    rememberAckedRead(channelId, data?.maxReadSeq ?? data?.seq, data?.readStateVersion, sentAs, readIdentity());
     noteLocalReadAck(channelId, data?.maxReadSeq ?? data?.seq);
+    void import("./applyReadStateUpdate").then(({ applyReadAllAck }) => applyReadAllAck(ingress, channelId, data)); // #triage:#682: the read ledger takes it now
     const seq = Number(data?.seq ?? 0);
-    if (seq > 0) {
-      rememberLocalReadSuppression(channelId, seq);
-    }
+    if (seq > 0) rememberLocalReadSuppression(channelId, seq);
     forgetPendingRead(channelId);
     forgetManualUnread(channelId);
     get().clearUnread(channelId);
@@ -1746,6 +1810,7 @@ export const useMessageStore = create<MessageState>((set, get) => ({
 
   markConversationRead: async (channelId) => {
     pendingUnreadReceipts.delete(channelId);
+    forgetManualUnread(channelId);
     const ingress = captureHumanActivityIngressContext(get().currentUserId);
     clearMarkedUnreadForRead(channelId);
     const { data } = await api.post(`/channels/${channelId}/conversation-read-all`);
@@ -1786,9 +1851,12 @@ export const useMessageStore = create<MessageState>((set, get) => ({
     const isCurrent = () => useServerStore.getState().serverEpoch === epoch
       && useServerStore.getState().current?.id === serverId && get().currentUserId === userId;
     const inFlightRead = pendingReadRequests.get(channelId);
+    forgetAckedRead(channelId);
     forgetPendingRead(channelId);
     forgetLocalReadSuppression(channelId);
-    if (get().currentChannelId === channelId) {
+    // Held unread only while a chat panel shows it: currentChannelId outlives
+    // the panel (a page with no chat, such as settings, keeps it).
+    if (hasMainChatReadOwnerForChannel(channelId)) {
       rememberManualUnread(channelId);
     } else {
       forgetManualUnread(channelId);
@@ -1800,6 +1868,8 @@ export const useMessageStore = create<MessageState>((set, get) => ({
       }
       if (!isCurrent()) return;
       const { data } = await api.post(`/channels/${channelId}/unread`);
+      // A read acknowledged while this waited is undone by this Unread too.
+      forgetAckedRead(channelId);
       if (!isCurrent()) return;
       const unreadCount = Number(data?.unreadCount ?? 0);
       const version = Number(data?.readStateVersion ?? 0);
@@ -1811,13 +1881,13 @@ export const useMessageStore = create<MessageState>((set, get) => ({
       if (markedUnread && serverId && Number.isSafeInteger(version) && version > 0) {
         const { applyReadStateUpdate } = await import("./applyReadStateUpdate");
         if (!isCurrent()) return;
-        applyReadStateUpdate({
+        withInboxUnreadSource("user_action", () => applyReadStateUpdate({ // the person's own mark: not an unread flip (inboxUnreadFlipTrace)
           serverId,
           scopeId: channelId,
           maxReadSeq: Number(data?.maxReadSeq ?? 0),
           readStateVersion: version,
           markedUnread: true,
-        });
+        }));
       }
       pendingUnreadReceipts.delete(channelId);
       if (version > 0) {
@@ -1825,7 +1895,7 @@ export const useMessageStore = create<MessageState>((set, get) => ({
         if (accepted && accepted.readStateVersion > version) return;
         pendingUnreadReceipts.set(channelId, { readStateVersion: version, unreadCount, maxReadSeq: Number(data?.maxReadSeq ?? 0) });
       }
-      if (get().currentChannelId === channelId && outcome !== "nothing") {
+      if (hasMainChatReadOwnerForChannel(channelId) && outcome !== "nothing") {
         rememberManualUnread(channelId);
       } else {
         forgetManualUnread(channelId);
@@ -1905,93 +1975,53 @@ export const useMessageStore = create<MessageState>((set, get) => ({
     });
   },
 
-  loadMessages: async (channelId, ownedRequestGeneration) => {
-    const requestGeneration = ownedRequestGeneration ?? claimMessageWindowRequest();
-    if (requestGeneration !== messageWindowRequestGeneration) return;
+  loadMessages: async (channelId, ownedRequestGeneration, options) => {
+    const takeCurrent = options?.takeCurrent !== false;
+    const ownerDocument = options?.ownerDocument;
+    const requestGeneration = takeCurrent
+      ? (ownedRequestGeneration ?? claimMessageWindowRequest())
+      : (ownedRequestGeneration ?? claimCompanionChannelRequest(channelId));
+    const requestMatches = () => (takeCurrent ? requestGeneration === messageWindowRequestGeneration : ownsCompanionChannelRequest(channelId, requestGeneration));
+    if (!requestMatches()) return;
     clearPendingGapMessages(channelId);
     const previousChannelId = get().currentChannelId;
-    if (previousChannelId && previousChannelId !== channelId) {
-      forgetManualUnread(previousChannelId);
-    }
+    if (takeCurrent && previousChannelId && previousChannelId !== channelId) forgetManualUnread(previousChannelId);
+    if (!isAutoReadHeld(channelId) && canAutoMarkDocumentRead(ownerDocument, "channel")) get().clearUnread(channelId);
+    const idlePage = takeIdlePrefetchedPage(channelId); // a page the idle prefetch kept: shown below as the cached page, refreshed as any
 
-    const skipInitialAutoRead = shouldSkipInitialAutoRead(channelId);
-    if (!skipInitialAutoRead && !isAutoReadHeld(channelId) && canAutoMarkCurrentChannelRead()) {
-      get().clearUnread(channelId);
-    }
-
-    // A fetched list for this channel shows at once while the page refreshes;
-    // a list of only live rows is not the channel, so it waits for the page.
     const opening = get();
     const cached = opening.channelMessages[channelId];
     const meta = getChannelMeta(opening, channelId);
-    const canReuseCachedTail = !!cached && cached.length > 0 && !meta.hasNewer
-      && !!opening.historyFetchedChannels[channelId];
+    const canReuseCachedTail = !!cached && cached.length > 0 && !meta.hasNewer && !!opening.historyFetchedChannels[channelId];
     traceChannelOpen(opening, channelId, "latest", canReuseCachedTail);
     if (canReuseCachedTail) {
+      if (idlePage) openIdlePrefetchedPage(channelId, idlePage, hydrateBundledThreadSummaries);
       set((state) => ({
-        ...getCachedChannelWindowState(channelId, cached, meta),
+        ...(takeCurrent ? getCachedChannelWindowState(channelId, cached, meta) : {}),
         channelWindowMeta: updateWindowMetaRecord(state.channelWindowMeta, channelId, toWindowMeta(meta)),
       }));
     } else {
       set((state) => ({
-        loading: true,
-        loadingOlder: false,
-        loadingNewer: false,
-        loadingGap: false,
-        currentChannelId: channelId,
-        // Stryker disable all: loading-state defaults are legacy channel-open scaffolding; read-state projection tests only require the normalized meta shape after hydration.
-        channelWindowMeta: updateWindowMetaRecord(state.channelWindowMeta, channelId, {
-          loading: true,
-          loadingOlder: false,
-          loadingNewer: false,
-          loadingGap: false,
-          hasGap: false,
-          hasMore: true,
-          hasNewer: false,
-          historyLimited: false,
-          contextLoadError: null,
-        }),
-        historyLimited: false,
-        hasMore: true,
-        hasNewer: false,
-        hasGap: false,
-        contextLoadError: null,
-        highlightedMessageId: null,
-        // Stryker restore all
+        channelWindowMeta: updateWindowMetaRecord(state.channelWindowMeta, channelId, { loading: true, loadingOlder: false, loadingNewer: false, loadingGap: false, hasGap: false, hasMore: true, hasNewer: false, historyLimited: false, contextLoadError: null }),
+        ...(takeCurrent ? { loading: true, loadingOlder: false, loadingNewer: false, loadingGap: false, currentChannelId: channelId, historyLimited: false, hasMore: true, hasNewer: false, hasGap: false, contextLoadError: null, highlightedMessageId: null } : {}),
       }));
     }
 
-    // The click that opened it may have sent this read already (messagePagePrefetch): take it;
-    // over a cached list only while it is in flight (takeInFlightMessagePage).
     const prefetched = (canReuseCachedTail ? takeInFlightMessagePage : takeMessagePage)(latestPageRequest(channelId), get().currentUserId);
     const ingressContext = prefetched?.ingressContext ?? captureReceiverPrivateIngressContext(get().currentUserId);
+    const stillOwned = () => (takeCurrent ? get().currentChannelId === channelId && requestMatches() : requestMatches());
     try {
       const limit = LATEST_PAGE_LIMIT;
-      // The page's own sync horizon (taken before its read) can start the
-      // first sync:resume only if it was the page's only history read: none
-      // went out before it, and none while it was in flight (the server may
-      // run a later request's read before this one's horizon). The socket's
-      // starting horizon follows the same rule (socketBridge).
       const firstHistoryRead = messageHistoryRequestsSent() === 0;
       noteMessageHistoryRequest();
-      const { data, headers } = await (prefetched?.request ?? api.get(latestPagePath(channelId)));
-      // A read sent at the click went out before this count: its horizon is not known to be the first.
+      const { data, headers } = await bootWindowRead(prefetched?.request ?? api.get(latestPagePath(channelId)));
       const onlyHistoryRead = !prefetched && firstHistoryRead && messageHistoryRequestsSent() === 1;
-      const pageHorizon = onlyHistoryRead ? readSyncHorizonHeader(headers) : null;
-      if (
-        get().currentChannelId === channelId &&
-        requestGeneration !== messageWindowRequestGeneration
-      ) return;
-      const coerced = coerceCurrentReceiverPrivateMessages(
-        data.messages ?? data,
-        ingressContext,
-      );
+      const pageSyncStart = onlyHistoryRead ? readPageSyncStart(headers) : null;
+      if (!stillOwned() && (!takeCurrent || get().currentChannelId === channelId)) return;
+      const coerced = coerceCurrentReceiverPrivateMessages(data.messages ?? data, ingressContext);
       if (!coerced) {
-        return settleStaleWindowRead(channelId, ingressContext, get().currentChannelId === channelId ? () => get().loadMessages(channelId, requestGeneration) : null);
+        return settleStaleWindowRead(channelId, ingressContext, stillOwned() ? () => get().loadMessages(channelId, requestGeneration, options) : null);
       }
-      // The server bundles this page's thread summaries with the messages.
-      // Hydrate them first so React never commits a parent-only intermediate
-      // frame whose later inline-reply expansion changes scrollTop.
       hydrateBundledThreadSummaries(data, ingressContext);
       const historyLimited: boolean = data.historyLimited ?? false;
       recordHiddenHistory(channelId, data);
@@ -2002,49 +2032,24 @@ export const useMessageStore = create<MessageState>((set, get) => ({
       set((state) => withAcceptedReadStateProjection(state, {
         channelMessages: { ...state.channelMessages, [channelId]: msgs },
         historyFetchedChannels: markHistoryFetched(state.historyFetchedChannels, channelId),
-        channelWindowMeta: updateWindowMetaRecord(state.channelWindowMeta, channelId, {
-          loading: false,
-          loadingOlder: false,
-          loadingNewer: false,
-          loadingGap: false,
-          hasMore,
-          hasNewer: false,
-          hasGap: false,
-          historyLimited,
-          contextLoadError: null,
-        }),
-        lastSeq: Math.max(state.lastSeq, maxSeq),
-        ...(pageHorizon && state.syncHorizon === null ? { syncHorizon: pageHorizon } : {}),
-        ...(state.currentChannelId === channelId ? {
-          messages: msgs,
-          loading: false,
-          historyLimited,
-          hasMore,
-          hasNewer: false,
-          hasGap: false,
-          contextLoadError: null,
-        } : {}),
+        channelWindowMeta: updateWindowMetaRecord(state.channelWindowMeta, channelId, { loading: false, loadingOlder: false, loadingNewer: false, loadingGap: false, hasMore, hasNewer: false, hasGap: false, historyLimited, contextLoadError: null }),
+        ...withPageSyncStart(state, pageSyncStart, maxSeq),
+        ...(takeCurrent && state.currentChannelId === channelId ? { messages: msgs, loading: false, historyLimited, hasMore, hasNewer: false, hasGap: false, contextLoadError: null } : {}),
       }, [channelId]));
-      latestPageLandedGeneration.set(channelId, requestGeneration);
-      // Mark as read server-side (fire and forget)
-      const autoReadQueued = maxSeq > 0 && !skipInitialAutoRead
-        ? queueAutoReadSync(channelId, maxSeq)
-        : false;
-      if (skipInitialAutoRead) {
-        consumeManualUnread(channelId);
-      } else if (autoReadQueued) {
-        // Clear unread again in case loadUnreadCounts ran between the initial
-        // clearUnread and now (race with socket reconnect)
+      if (takeCurrent) latestPageLandedGeneration.set(channelId, requestGeneration);
+      if (pageSyncStart !== null) sendOwedSyncResume(get());
+      const autoReadQueued = maxSeq > 0 ? queueAutoReadSync(channelId, maxSeq, ownerDocument) : false;
+      if (autoReadQueued) {
+        forgetSkippedSeenRead(channelId);
         get().clearUnread(channelId);
+      } else if (!takeCurrent && maxSeq > 0 && !isAutoReadHeld(channelId)) {
+        noteSkippedSeenRead(channelId, readCurrentChannelLater(channelId));
       }
     } catch {
-      if (
-        get().currentChannelId === channelId &&
-        requestGeneration !== messageWindowRequestGeneration
-      ) return;
+      if (!stillOwned() && (!takeCurrent || get().currentChannelId === channelId)) return;
       set((state) => ({
         channelWindowMeta: updateWindowMetaRecord(state.channelWindowMeta, channelId, { loading: false }),
-        ...(state.currentChannelId === channelId ? { loading: false } : {}),
+        ...(takeCurrent && state.currentChannelId === channelId ? { loading: false } : {}),
       }));
     }
   },
@@ -2186,11 +2191,13 @@ export const useMessageStore = create<MessageState>((set, get) => ({
 
       const newestSeq = Math.max(...(getBucket(get().channelMessages, targetChannelId).map((m) => m.seq || 0)), 0);
       // Stryker disable next-line ConditionalExpression,LogicalOperator,BooleanLiteral,EqualityOperator: auto-read-on-tail pagination is legacy UI behavior outside this read-state socket projection contract.
-      if (!hasNewerResult && newestSeq > 0 && targetChannelId === get().currentChannelId && get().isNearBottom) {
-        const autoReadQueued = queueAutoReadSync(targetChannelId, newestSeq);
-        if (autoReadQueued) {
-          get().clearUnread(targetChannelId);
-        }
+      if (!hasNewerResult && newestSeq > 0) {
+        settleTailAutoReadForChannel(targetChannelId, newestSeq, {
+          checkMain: targetChannelId === get().currentChannelId,
+          isNearBottom: get().isNearBottom,
+          hasNewer: hasNewerResult,
+          requireExplicitActivity: false,
+        });
       }
     } catch {
       set((state) => ({
@@ -2202,22 +2209,20 @@ export const useMessageStore = create<MessageState>((set, get) => ({
 
   exitContextWindow: (channelId) => {
     clearPendingGapMessages(channelId);
-    if (get().currentChannelId !== channelId) return;
-    set((state) => ({
-      hasNewer: false,
-      hasGap: false,
-      loadingNewer: false,
-      loadingGap: false,
-      highlightedMessageId: null,
-      contextLoadError: null,
-      channelWindowMeta: updateWindowMetaRecord(state.channelWindowMeta, channelId, {
+    set((state) => {
+      const patch = {
         hasNewer: false,
         hasGap: false,
         loadingNewer: false,
         loadingGap: false,
         contextLoadError: null,
-      }),
-    }));
+      };
+      return {
+        // Companion object windows read per-channel window metadata directly without taking currentChannelId.
+        channelWindowMeta: updateWindowMetaRecord(state.channelWindowMeta, channelId, patch),
+        ...(state.currentChannelId === channelId ? { ...patch, highlightedMessageId: null } : {}),
+      };
+    });
   },
   addMessage: (incomingMessage, source = "receiver-private") => {
     const message = source === "channel-room"
@@ -2228,6 +2233,7 @@ export const useMessageStore = create<MessageState>((set, get) => ({
         );
     if (!message) return;
     noteOutlineMessage(message);
+    let clearedUnreadByAutoRead = false;
     set((state) => {
       // Stryker disable next-line MethodExpression,ConditionalExpression,LogicalOperator: lastSeq monotonic bookkeeping predates this read-state projection slice; unread behavior is asserted separately.
       const newLastSeq = Math.max(state.lastSeq, message.seq || 0);
@@ -2280,28 +2286,47 @@ export const useMessageStore = create<MessageState>((set, get) => ({
       const updatedBucket = sortBySeq([...bucket, persistedMessage]);
       const newChannelMessages = { ...state.channelMessages, [message.channelId]: updatedBucket };
 
-      // Non-current channel: update bucket + unread count, don't touch `messages`
+      // Non-current channel: update bucket + unread count (or companion object-window auto-read).
       if (message.channelId !== state.currentChannelId) {
-        const historyFetchedChannels = liveRowsLeaveHole(
-          state.channelWindowMeta[message.channelId],
-          bucket,
-          [persistedMessage],
-        )
-          ? forgetHistoryFetched(state.historyFetchedChannels, message.channelId)
-          : state.historyFetchedChannels;
-        if (isSelfAuthoredMessage(message, state.currentUserId)) {
+        const storedMeta = selectChannelWindowMeta(state, message.channelId);
+        const companion = resolveCompanionLiveReceive({
+          message: persistedMessage,
+          metaHasNewer: storedMeta.hasNewer,
+          metaLoadingGap: storedMeta.loadingGap ?? false,
+          metaHasGap: storedMeta.hasGap ?? false,
+          companionMaxSeq: getMaxSeq(bucket),
+          isSelfAuthored: isSelfAuthoredMessage(message, state.currentUserId),
+          queueReadSync,
+          readChannelLater: readCurrentChannelLater(message.channelId),
+          canAutoMarkLiveAppendReadForDocument,
+        });
+        if (!companion.handledByCompanion) {
+          const historyFetchedChannels = liveRowsLeaveHole(state.channelWindowMeta[message.channelId], bucket, [persistedMessage])
+            ? forgetHistoryFetched(state.historyFetchedChannels, message.channelId)
+            : state.historyFetchedChannels;
           return project({
             channelMessages: newChannelMessages,
             historyFetchedChannels,
             lastSeq: newLastSeq,
+            ...(companion.incrementUnread ? { unreadCounts: { ...state.unreadCounts, [message.channelId]: (state.unreadCounts[message.channelId] || 0) + 1 } } : {}),
           });
         }
-        const prev = state.unreadCounts[message.channelId] || 0;
+        if (companion.skipBucketAppend) {
+          return project({
+            lastSeq: newLastSeq,
+            ...(companion.incrementUnread ? { unreadCounts: { ...state.unreadCounts, [message.channelId]: (state.unreadCounts[message.channelId] || 0) + 1 } } : {}),
+          });
+        }
+        if (companion.autoReadQueued) clearedUnreadByAutoRead = true;
         return project({
           channelMessages: newChannelMessages,
-          historyFetchedChannels,
+          channelWindowMeta: updateWindowMetaRecord(state.channelWindowMeta, message.channelId, { hasGap: companion.hasGap }),
           lastSeq: newLastSeq,
-          unreadCounts: { ...state.unreadCounts, [message.channelId]: prev + 1 },
+          ...(companion.autoReadQueued
+            ? clearChannelUnreadKeys(state, message.channelId)
+            : companion.incrementUnread
+              ? { unreadCounts: { ...state.unreadCounts, [message.channelId]: (state.unreadCounts[message.channelId] || 0) + 1 } }
+              : {}),
         });
       }
 
@@ -2337,13 +2362,27 @@ export const useMessageStore = create<MessageState>((set, get) => ({
 
       // Only mark as read if user is near the real latest bottom, not the
       // bottom of an older centered context slice.
-      const autoReadQueued = Boolean(
+      let autoReadQueued = Boolean(
         !holeUnconfirmed &&
         message.seq &&
         state.isNearBottom &&
         !state.hasNewer &&
         queueLiveAppendAutoReadSync(message.channelId, message.seq, "channel", readCurrentChannelLater(message.channelId))
       );
+      const companionHasNewer = state.channelWindowMeta[message.channelId]?.hasNewer ?? state.hasNewer;
+      if (!autoReadQueued && !holeUnconfirmed && !companionHasNewer && message.seq && !isAutoReadHeld(message.channelId)) {
+        const companionOwner = findFocusedCompanionChatOwner(
+          message.channelId,
+          (doc) => canAutoMarkLiveAppendReadForDocument(doc, "channel"),
+        );
+        if (companionOwner) {
+          forgetSkippedSeenRead(message.channelId);
+          queueReadSync(message.channelId, message.seq);
+          autoReadQueued = true;
+        } else if (hasMountedChatPanel(message.channelId, { companionOnly: true })) {
+          noteSkippedSeenRead(message.channelId, readCurrentChannelLater(message.channelId));
+        }
+      }
 
       // If user is scrolled up, or is intentionally viewing an older slice with
       // newer history still unloaded, keep unread state instead of clearing it.
@@ -2363,6 +2402,7 @@ export const useMessageStore = create<MessageState>((set, get) => ({
         ...unreadUpdate,
       });
     });
+    if (clearedUnreadByAutoRead) notifyChannelReadLocally(message.channelId);
     if (source === "channel-room") {
       const stored = get().channelMessages[message.channelId]?.find((m) => m.id === message.id);
       // Held for the next resume only if the page keeps it (not the
@@ -2452,6 +2492,8 @@ export const useMessageStore = create<MessageState>((set, get) => ({
   // Avoids N re-renders when catching up many missed messages.
   batchAddMessages: (wireMsgs: Message[]) => {
     let addedCount = 0;
+    const autoReadTargets: Array<{ channelId: string; seq: number }> = [];
+    const skippedCatchUpTargets: string[] = [];
     set((state) => {
       if (wireMsgs.length === 0) return state;
       const newMsgs = coerceWireMessageSeqs(wireMsgs);
@@ -2469,6 +2511,8 @@ export const useMessageStore = create<MessageState>((set, get) => ({
       // Merge into channel buckets
       const newChannelMessages = { ...state.channelMessages };
       const unreadUpdates = { ...state.unreadCounts };
+      let mentionUpdates = state.mentionFlags;
+      let newFlagUpdates = state.newFlags;
       let historyFetchedChannels = state.historyFetchedChannels;
 
       for (const [channelId, msgs] of byChannel) {
@@ -2491,11 +2535,33 @@ export const useMessageStore = create<MessageState>((set, get) => ({
         }
         const newestDedupedSeq = getMaxSeq(deduped);
         forgetLocalReadSuppressionIfNewerMessage(channelId, newestDedupedSeq);
-        // Update unread for non-current channels
+        // Update unread for non-current channels (or auto-read focused companion object windows).
         if (channelId !== state.currentChannelId) {
           const unreadIncoming = deduped.filter((message) => !isSelfAuthoredMessage(message, state.currentUserId));
-          if (unreadIncoming.length > 0) {
-            unreadUpdates[channelId] = (unreadUpdates[channelId] || 0) + unreadIncoming.length;
+          if (unreadIncoming.length > 0 && newestDedupedSeq > 0) {
+            const storedMeta = selectChannelWindowMeta(state, channelId);
+            const canAutoReadCompanion = !storedMeta.hasNewer
+              && !storedMeta.loading
+              && !isAutoReadHeld(channelId)
+              && !channelOwesGapFill(channelId)
+              && Boolean(findFocusedCompanionChatOwner(channelId, (doc) => canAutoMarkLiveAppendReadForDocument(doc, "channel")));
+            if (canAutoReadCompanion) {
+              delete unreadUpdates[channelId];
+              if (mentionUpdates[channelId]) {
+                const { [channelId]: _m, ...rest } = mentionUpdates;
+                mentionUpdates = rest;
+              }
+              if (newFlagUpdates[channelId]) {
+                const { [channelId]: _n, ...rest } = newFlagUpdates;
+                newFlagUpdates = rest;
+              }
+              autoReadTargets.push({ channelId, seq: newestDedupedSeq });
+            } else {
+              unreadUpdates[channelId] = (unreadUpdates[channelId] || 0) + unreadIncoming.length;
+              if (hasMountedChatPanel(channelId, { companionOnly: true }) && !isAutoReadHeld(channelId) && !storedMeta.hasNewer) {
+                skippedCatchUpTargets.push(channelId);
+              }
+            }
           }
         }
       }
@@ -2510,12 +2576,24 @@ export const useMessageStore = create<MessageState>((set, get) => ({
         historyFetchedChannels,
         lastSeq: maxSeq,
         unreadCounts: unreadUpdates,
+        ...(mentionUpdates !== state.mentionFlags ? { mentionFlags: mentionUpdates } : {}),
+        ...(newFlagUpdates !== state.newFlags ? { newFlags: newFlagUpdates } : {}),
       }, byChannel.keys());
     });
+    for (const { channelId, seq } of autoReadTargets) {
+      forgetSkippedSeenRead(channelId);
+      queueReadSync(channelId, seq);
+      notifyChannelReadLocally(channelId);
+    }
+    for (const channelId of skippedCatchUpTargets) {
+      noteSkippedSeenRead(channelId, readCurrentChannelLater(channelId));
+    }
     return addedCount;
   },
 
   sendMessage: async (channelId, content, attachmentIds, asTask, optimisticId, randomId, mentions) => {
+    // Sending in a channel marked unread while in it ends that hold: their own message reads it.
+    forgetManualUnread(channelId);
     const ingressContext = captureReceiverPrivateIngressContext(get().currentUserId);
     // The reply raises lastSeq to the sent message's seq: a starting sync
     // horizon that arrives after this write is not safe to use either.
@@ -2549,6 +2627,10 @@ export const useMessageStore = create<MessageState>((set, get) => ({
       channelId,
       typeof message.createdAt === "string" ? message.createdAt : null,
     );
+    // Agent Lounge v0: whoever posts follows the thread, and following a thread
+    // in a Lounge lists it (loungeFollowListing). Never in the send's way: the
+    // message is stored whether or not that module loads.
+    void import("./loungeFollowListing").then(({ noteOwnMessage }) => noteOwnMessage(message)).catch(() => {});
     set((state) => {
       // The socket echo usually replaces the optimistic row before the HTTP
       // response resolves. Keep the exact optimistic id as a second cleanup
@@ -2604,189 +2686,133 @@ export const useMessageStore = create<MessageState>((set, get) => ({
     return { messageId: message.id, pendingMentionActions, unresolvedMentionHandles, deliveryWarnings };
   },
 
-  loadMessageContext: async (channelId, messageId) => {
-    const requestGeneration = claimMessageWindowRequest();
+  loadMessageContext: async (channelId, messageId, options) => {
+    const takeCurrent = options?.takeCurrent !== false;
+    const requestGeneration = takeCurrent ? claimMessageWindowRequest() : claimCompanionChannelRequest(channelId);
+    const requestMatches = () => (takeCurrent ? requestGeneration === messageWindowRequestGeneration : ownsCompanionChannelRequest(channelId, requestGeneration));
+    const stillOwned = () => (takeCurrent ? ownsMessageWindowRequest(requestGeneration, channelId, get().currentChannelId) : ownsCompanionChannelRequest(channelId, requestGeneration));
     clearPendingGapMessages(channelId);
+    const idlePage = takeIdlePrefetchedPage(channelId); // a kept idle-prefetch page is never a cache hit here (which reads nothing)
     const state = get();
     const cached = state.channelMessages[channelId];
-    // Only a list a history read filled may stand in for the window around
-    // the target; live rows that arrived while the channel was closed are not
-    // its history, even when the target is one of them.
-    const cacheHit = !!state.historyFetchedChannels[channelId]
-      && !!cached?.some((message) => message.id === messageId);
+    const cacheHit = !idlePage && !!state.historyFetchedChannels[channelId] && !!cached?.some((message) => message.id === messageId);
     traceChannelOpen(state, channelId, "context", cacheHit);
     if (cached && cacheHit) {
-      const meta = state.currentChannelId === channelId
-        ? {
-            hasMore: state.hasMore,
-            hasNewer: state.hasNewer,
-            historyLimited: state.historyLimited,
-          }
-          : getChannelMeta(state, channelId);
+      const meta = state.currentChannelId === channelId ? { hasMore: state.hasMore, hasNewer: state.hasNewer, historyLimited: state.historyLimited } : getChannelMeta(state, channelId);
       set((current) => ({
-        ...getCachedChannelWindowState(channelId, cached, meta, messageId),
-        highlightNonce: current.highlightNonce + 1,
+        ...(takeCurrent ? { ...getCachedChannelWindowState(channelId, cached, meta, messageId), highlightNonce: current.highlightNonce + 1 } : {}),
         channelWindowMeta: updateWindowMetaRecord(current.channelWindowMeta, channelId, toWindowMeta(meta)),
       }));
       return;
     }
     set((current) => ({
-      loading: true,
-      loadingOlder: false,
-      loadingNewer: false,
-      currentChannelId: channelId,
-      channelWindowMeta: updateWindowMetaRecord(current.channelWindowMeta, channelId, {
-        loading: true,
-        loadingOlder: false,
-        loadingNewer: false,
-        contextLoadError: null,
-      }),
-      highlightedMessageId: messageId,
-      highlightNonce: current.highlightNonce + 1,
-      contextLoadError: null,
+      channelWindowMeta: updateWindowMetaRecord(current.channelWindowMeta, channelId, { loading: true, loadingOlder: false, loadingNewer: false, contextLoadError: null }),
+      ...(takeCurrent ? { loading: true, loadingOlder: false, loadingNewer: false, currentChannelId: channelId, highlightedMessageId: messageId, highlightNonce: current.highlightNonce + 1, contextLoadError: null } : {}),
     }));
 
     const prefetched = takeMessagePage(messageWindowRequest(channelId, messageId), get().currentUserId);
     const ingressContext = prefetched?.ingressContext ?? captureReceiverPrivateIngressContext(get().currentUserId);
+    const requestLocation = captureMessageNotFoundLocation();
     try {
       noteMessageHistoryRequest();
-      const { data } = await (prefetched?.request ?? api.get(`/messages/context/${messageId}`, { params: { channelId } }));
-      if (!ownsMessageWindowRequest(requestGeneration, channelId, get().currentChannelId)) return;
+      const { data } = await bootWindowRead(prefetched?.request ?? api.get(`/messages/context/${messageId}`, { params: { channelId } }));
+      if (!stillOwned()) return;
       const canonicalTarget = data.canonicalTarget as CanonicalThreadTarget | undefined;
       if (canonicalTarget?.kind === "thread") {
-        // Stryker disable next-line ObjectLiteral: typed thread payload shape is covered by openThread payload/source contracts.
-        await useThreadStore.getState().openThread({
-          parentChannelId: canonicalTarget.channelId,
-          parentMessageId: canonicalTarget.threadParentMessageId,
-          focusedMessageId: canonicalTarget.messageId,
-        });
-        if (ownsMessageWindowRequest(requestGeneration, channelId, get().currentChannelId)) {
-          await get().loadMessages(channelId);
+        if (takeCurrent) {
+          await useThreadStore.getState().openThread({ parentChannelId: canonicalTarget.channelId, parentMessageId: canonicalTarget.threadParentMessageId, focusedMessageId: canonicalTarget.messageId });
+          if (stillOwned()) await get().loadMessages(channelId, undefined, options);
+        } else {
+          set((s) => ({
+            channelWindowMeta: updateWindowMetaRecord(s.channelWindowMeta, channelId, { loading: false }),
+          }));
         }
         return;
       }
-      const coerced = coerceCurrentReceiverPrivateMessages(
-        data.messages ?? [],
-        ingressContext,
-      );
-      if (!coerced) return settleStaleWindowRead(channelId, ingressContext, () => get().loadMessageContext(channelId, messageId));
+      const coerced = coerceCurrentReceiverPrivateMessages(data.messages ?? [], ingressContext);
+      if (!coerced) return settleStaleWindowRead(channelId, ingressContext, () => get().loadMessageContext(channelId, messageId, options));
       const msgs = prefetched && !data.hasNewer ? withLiveRowsAfter(coerced, get().channelMessages[channelId], prefetched.seqAtSend) : coerced;
       hydrateBundledThreadSummaries(data, ingressContext);
       const targetMessageId = data.targetMessageId ?? messageId;
       const maxSeq = Math.max(...msgs.map((m) => m.seq || 0), 0);
-      // The window can reach the start of what the plan shows: keep the flag
-      // (the history paywall goes there) and what the cutoff hides.
       const historyLimited = !data.hasOlder && data.historyLimited === true;
       recordHiddenHistory(channelId, data);
       clearHiddenTarget(channelId);
 
-      set((state) => withAcceptedReadStateProjection(state, {
-        channelMessages: { ...state.channelMessages, [channelId]: msgs },
-        historyFetchedChannels: markHistoryFetched(state.historyFetchedChannels, channelId),
-        channelWindowMeta: updateWindowMetaRecord(state.channelWindowMeta, channelId, {
-          loading: false,
-          loadingOlder: false,
-          loadingNewer: false,
-          hasMore: !!data.hasOlder,
-          hasNewer: !!data.hasNewer,
-          hasGap: false,
-          historyLimited,
-          contextLoadError: null,
-        }),
-        messages: msgs,
-        lastSeq: Math.max(state.lastSeq, maxSeq),
-        loading: false,
-        hasMore: !!data.hasOlder,
-        hasNewer: !!data.hasNewer,
-        hasGap: false,
-        historyLimited,
-        contextLoadError: null,
-        highlightedMessageId: targetMessageId,
+      set((s) => withAcceptedReadStateProjection(s, {
+        channelMessages: { ...s.channelMessages, [channelId]: msgs },
+        historyFetchedChannels: markHistoryFetched(s.historyFetchedChannels, channelId),
+        channelWindowMeta: updateWindowMetaRecord(s.channelWindowMeta, channelId, { loading: false, loadingOlder: false, loadingNewer: false, hasMore: !!data.hasOlder, hasNewer: !!data.hasNewer, hasGap: false, historyLimited, contextLoadError: null }),
+        ...(takeCurrent ? { messages: msgs, lastSeq: Math.max(s.lastSeq, maxSeq), loading: false, hasMore: !!data.hasOlder, hasNewer: !!data.hasNewer, hasGap: false, historyLimited, contextLoadError: null, highlightedMessageId: targetMessageId } : { lastSeq: Math.max(s.lastSeq, maxSeq) }),
       }, [channelId]));
     } catch (error) {
-      if (!ownsMessageWindowRequest(requestGeneration, channelId, get().currentChannelId)) return;
+      const owned = stillOwned();
       const hidden = readHistoryLimitedError(error);
+      const notFound = isFinalNotFound(error) && !hidden?.hiddenTarget;
+      // An address the app knows it replayed by itself (reload, restored tab,
+      // desktop resume, Back/Forward, server switch): nobody asked for this
+      // message just now, so the channel opens at the latest messages with no
+      // toast (bug #555). An open it can't tell (`other`) keeps the toast; a
+      // landed link is a person's (external_link), never a replay.
+      const replayed = notFound && isReplayedMessageNotFound(messageId, requestLocation);
+      if (notFound) {
+        reportMessageNotFound({ surface: "chat_window", messageId, error, shown: owned && !replayed, superseded: !owned, prefetched: !!prefetched, location: requestLocation });
+      }
+      if (!owned || !requestMatches()) return;
       const hiddenThreadTarget = hidden?.canonicalTarget;
-      if (
-        hiddenThreadTarget?.kind === "thread"
-        && hiddenThreadTarget.channelId
-        && hiddenThreadTarget.messageId
-        && hiddenThreadTarget.threadParentMessageId
-      ) {
-        // A reply behind the plan's history window opens its thread, as a
-        // reply inside it does; the thread's paywall centers on it (task #8).
-        await useThreadStore.getState().openThread({
-          parentChannelId: hiddenThreadTarget.channelId,
-          parentMessageId: hiddenThreadTarget.threadParentMessageId,
-          focusedMessageId: hiddenThreadTarget.messageId,
-        });
-        if (ownsMessageWindowRequest(requestGeneration, channelId, get().currentChannelId)) {
-          await get().loadMessages(channelId);
+      if (hiddenThreadTarget?.kind === "thread" && hiddenThreadTarget.channelId && hiddenThreadTarget.messageId && hiddenThreadTarget.threadParentMessageId) {
+        if (takeCurrent) {
+          await useThreadStore.getState().openThread({ parentChannelId: hiddenThreadTarget.channelId, parentMessageId: hiddenThreadTarget.threadParentMessageId, focusedMessageId: hiddenThreadTarget.messageId });
+          if (stillOwned()) await get().loadMessages(channelId, undefined, options);
+        } else {
+          set((s) => ({
+            channelWindowMeta: updateWindowMetaRecord(s.channelWindowMeta, channelId, { loading: false }),
+          }));
         }
         return;
       }
       if (hidden?.hiddenTarget) {
-        // The target is behind the plan's history window (task #8): the
-        // history paywall centers on it, over the first messages the window
-        // shows after it.
         recordHiddenTarget(channelId, hidden.hiddenTarget);
-        await get().loadWindowAfterHiddenTarget(channelId, hidden.hiddenTarget.target.seq, requestGeneration);
+        await get().loadWindowAfterHiddenTarget(channelId, hidden.hiddenTarget.target.seq, requestGeneration, options);
         return;
       }
-      set((state) => ({
-        // Stryker disable next-line BooleanLiteral: context-load failure spinner reset is legacy UI scaffolding outside read-state projection behavior.
-        loading: false,
-        highlightedMessageId: null,
-        channelWindowMeta: updateWindowMetaRecord(state.channelWindowMeta, channelId, { loading: false }),
+      set((s) => ({
+        channelWindowMeta: updateWindowMetaRecord(s.channelWindowMeta, channelId, { loading: false }),
+        ...(takeCurrent ? { loading: false, highlightedMessageId: null } : {}),
       }));
-      const fallbackGeneration = claimMessageWindowRequest();
-      await get().loadMessages(channelId, fallbackGeneration);
-      if (ownsMessageWindowRequest(fallbackGeneration, channelId, get().currentChannelId)) {
-        // Not behind the window (the route says so with history_limited):
-        // the message is not there, or not for this reader; or the read
-        // failed and nobody knows yet.
+      const fallbackGeneration = takeCurrent ? claimMessageWindowRequest() : claimCompanionChannelRequest(channelId);
+      await get().loadMessages(channelId, fallbackGeneration, options);
+      const fallbackStillOwned = takeCurrent ? ownsMessageWindowRequest(fallbackGeneration, channelId, get().currentChannelId) : ownsCompanionChannelRequest(channelId, fallbackGeneration);
+      if (fallbackStillOwned) {
         const contextLoadError = isFinalNotFound(error) ? CONTEXT_NOT_FOUND_ERROR : CONTEXT_LOAD_FAILED_ERROR;
-        set((state) => ({
-          contextLoadError,
-          pendingNotFoundToast: true,
-          channelWindowMeta: updateWindowMetaRecord(state.channelWindowMeta, channelId, {
-            contextLoadError,
-          }),
+        set((s) => ({
+          channelWindowMeta: updateWindowMetaRecord(s.channelWindowMeta, channelId, { contextLoadError }),
+          ...(takeCurrent ? { contextLoadError, ...(replayed ? {} : { pendingNotFoundToast: true }), contextNotFoundTraceId: traceIdFromError(error) } : {}),
         }));
       }
     }
   },
 
-  loadMessageWindowSilent: async (channelId, messageId) => {
-    const requestGeneration = claimMessageWindowRequest();
+  loadMessageWindowSilent: async (channelId, messageId, options) => {
+    const takeCurrent = options?.takeCurrent !== false;
+    const requestGeneration = takeCurrent ? claimMessageWindowRequest() : claimCompanionChannelRequest(channelId);
+    const stillOwned = () => (takeCurrent ? ownsMessageWindowRequest(requestGeneration, channelId, get().currentChannelId) : ownsCompanionChannelRequest(channelId, requestGeneration));
     clearPendingGapMessages(channelId);
+    takeIdlePrefetchedPage(channelId);
     traceChannelOpen(get(), channelId, "remembered", false);
     set((state) => ({
-      loading: true,
-      loadingOlder: false,
-      // Stryker disable next-line BooleanLiteral: silent-window loader initial flag is legacy UI scaffolding outside read-state projection behavior.
-      loadingNewer: false,
-      currentChannelId: channelId,
-      channelWindowMeta: updateWindowMetaRecord(state.channelWindowMeta, channelId, {
-        loading: true,
-        loadingOlder: false,
-        loadingNewer: false,
-        contextLoadError: null,
-      }),
-      contextLoadError: null,
+      channelWindowMeta: updateWindowMetaRecord(state.channelWindowMeta, channelId, { loading: true, loadingOlder: false, loadingNewer: false, contextLoadError: null }),
+      ...(takeCurrent ? { loading: true, loadingOlder: false, loadingNewer: false, currentChannelId: channelId, contextLoadError: null } : {}),
     }));
 
     const prefetched = takeMessagePage(messageWindowRequest(channelId, messageId), get().currentUserId);
     const ingressContext = prefetched?.ingressContext ?? captureReceiverPrivateIngressContext(get().currentUserId);
     try {
       noteMessageHistoryRequest();
-      const { data } = await (prefetched?.request ?? api.get(`/messages/context/${messageId}`, { params: { channelId } }));
-      if (!ownsMessageWindowRequest(requestGeneration, channelId, get().currentChannelId)) return;
-      const coerced = coerceCurrentReceiverPrivateMessages(
-        data.messages ?? [],
-        ingressContext,
-      );
-      if (!coerced) return settleStaleWindowRead(channelId, ingressContext, () => get().loadMessageWindowSilent(channelId, messageId));
+      const { data } = await bootWindowRead(prefetched?.request ?? api.get(`/messages/context/${messageId}`, { params: { channelId } }));
+      if (!stillOwned()) return;
+      const coerced = coerceCurrentReceiverPrivateMessages(data.messages ?? [], ingressContext);
+      if (!coerced) return settleStaleWindowRead(channelId, ingressContext, () => get().loadMessageWindowSilent(channelId, messageId, options));
       const msgs = reuseUnchangedMessages(get().channelMessages[channelId], prefetched && !data.hasNewer ? withLiveRowsAfter(coerced, get().channelMessages[channelId], prefetched.seqAtSend) : coerced);
       hydrateBundledThreadSummaries(data, ingressContext);
       const maxSeq = Math.max(...msgs.map((m) => m.seq || 0), 0);
@@ -2797,47 +2823,35 @@ export const useMessageStore = create<MessageState>((set, get) => ({
       set((state) => withAcceptedReadStateProjection(state, {
         channelMessages: { ...state.channelMessages, [channelId]: msgs },
         historyFetchedChannels: markHistoryFetched(state.historyFetchedChannels, channelId),
-        channelWindowMeta: updateWindowMetaRecord(state.channelWindowMeta, channelId, {
-          loading: false,
-          loadingOlder: false,
-          loadingNewer: false,
-          hasMore: !!data.hasOlder,
-          hasNewer: !!data.hasNewer,
-          hasGap: false,
-          historyLimited,
-          contextLoadError: null,
-        }),
-        messages: msgs,
-        lastSeq: Math.max(state.lastSeq, maxSeq),
-        loading: false,
-        hasMore: !!data.hasOlder,
-        hasNewer: !!data.hasNewer,
-        hasGap: false,
-        historyLimited,
-        contextLoadError: null,
+        channelWindowMeta: updateWindowMetaRecord(state.channelWindowMeta, channelId, { loading: false, loadingOlder: false, loadingNewer: false, hasMore: !!data.hasOlder, hasNewer: !!data.hasNewer, hasGap: false, historyLimited, contextLoadError: null }),
+        ...(takeCurrent ? { messages: msgs, lastSeq: Math.max(state.lastSeq, maxSeq), loading: false, hasMore: !!data.hasOlder, hasNewer: !!data.hasNewer, hasGap: false, historyLimited, contextLoadError: null } : { lastSeq: Math.max(state.lastSeq, maxSeq) }),
       }, [channelId]));
-    } catch {
-      if (ownsMessageWindowRequest(requestGeneration, channelId, get().currentChannelId)) {
+    } catch (error) {
+      const owned = stillOwned();
+      if (isFinalNotFound(error)) {
+        reportMessageNotFound({ surface: "remembered_window", messageId, error, shown: false, trigger: "remembered_scroll", prefetched: !!prefetched, superseded: !owned });
+      }
+      if (owned) {
         set((state) => ({
-          loading: false,
           channelWindowMeta: updateWindowMetaRecord(state.channelWindowMeta, channelId, { loading: false }),
+          ...(takeCurrent ? { loading: false } : {}),
         }));
-        // The remembered row is gone from the window (it aged past the plan's
-        // history, or it is not there): open at the latest messages instead
-        // of an empty channel (task #8).
-        await get().loadMessages(channelId, claimMessageWindowRequest());
+        const fallbackGeneration = takeCurrent ? claimMessageWindowRequest() : claimCompanionChannelRequest(channelId);
+        await get().loadMessages(channelId, fallbackGeneration, options);
       }
     }
   },
 
-  loadWindowAfterHiddenTarget: async (channelId, targetSeq, requestGeneration) => {
+  loadWindowAfterHiddenTarget: async (channelId, targetSeq, requestGeneration, options) => {
+    const takeCurrent = options?.takeCurrent !== false;
+    const stillOwned = () => (takeCurrent ? ownsMessageWindowRequest(requestGeneration, channelId, get().currentChannelId) : ownsCompanionChannelRequest(channelId, requestGeneration));
     const ingressContext = captureReceiverPrivateIngressContext(get().currentUserId);
     try {
       const limit = 50;
       const { data } = await api.get(`/messages/channel/${channelId}?limit=${limit}&after=${targetSeq}`);
-      if (!ownsMessageWindowRequest(requestGeneration, channelId, get().currentChannelId)) return;
+      if (!stillOwned()) return;
       const msgs = coerceCurrentReceiverPrivateMessages(data.messages ?? data, ingressContext);
-      if (!msgs) return settleStaleWindowRead(channelId, ingressContext, () => get().loadWindowAfterHiddenTarget(channelId, targetSeq, requestGeneration));
+      if (!msgs) return settleStaleWindowRead(channelId, ingressContext, () => get().loadWindowAfterHiddenTarget(channelId, targetSeq, requestGeneration, options));
       hydrateBundledThreadSummaries(data, ingressContext);
       const maxSeq = Math.max(...msgs.map((m) => m.seq || 0), 0);
       // An after page always reports hasNewer; a short page is the end.
@@ -2856,22 +2870,24 @@ export const useMessageStore = create<MessageState>((set, get) => ({
           historyLimited: true,
           contextLoadError: CONTEXT_BEYOND_HISTORY_ERROR,
         }),
-        messages: msgs,
-        lastSeq: Math.max(state.lastSeq, maxSeq),
-        loading: false,
-        hasMore: false,
-        hasNewer,
-        hasGap: false,
-        historyLimited: true,
-        contextLoadError: CONTEXT_BEYOND_HISTORY_ERROR,
-        highlightedMessageId: null,
+        ...(takeCurrent
+          ? {
+            messages: msgs,
+            lastSeq: Math.max(state.lastSeq, maxSeq),
+            loading: false,
+            hasMore: false,
+            hasNewer,
+            hasGap: false,
+            historyLimited: true,
+            contextLoadError: CONTEXT_BEYOND_HISTORY_ERROR,
+            highlightedMessageId: null,
+          }
+          : { lastSeq: Math.max(state.lastSeq, maxSeq) }),
       }, [channelId]));
     } catch {
-      if (ownsMessageWindowRequest(requestGeneration, channelId, get().currentChannelId)) {
+      if (stillOwned()) {
         set((state) => ({
-          loading: false,
-          highlightedMessageId: null,
-          contextLoadError: CONTEXT_BEYOND_HISTORY_ERROR,
+          ...(takeCurrent ? { loading: false, highlightedMessageId: null, contextLoadError: CONTEXT_BEYOND_HISTORY_ERROR } : {}),
           channelWindowMeta: updateWindowMetaRecord(state.channelWindowMeta, channelId, { loading: false, contextLoadError: CONTEXT_BEYOND_HISTORY_ERROR }),
         }));
       }
@@ -2881,8 +2897,8 @@ export const useMessageStore = create<MessageState>((set, get) => ({
   syncGap: async (channelId, options) => {
     const { currentChannelId } = get();
     const targetChannelId = channelId ?? currentChannelId ?? undefined;
-    // A channel this person was removed from: its sync is refused every time.
-    if (isChannelAccessLost(targetChannelId)) return;
+    const channelRead = startChannelRead(targetChannelId); // null: removed from it, or another server's channel (cs29)
+    if (!channelRead) return;
 
     // From the window tail, or lower when a live row shown across a jump
     // still has its hole unconfirmed.
@@ -2899,16 +2915,14 @@ export const useMessageStore = create<MessageState>((set, get) => ({
     if (joinGapReadInFlight(readKey, sinceSeq)) return;
     if (gapSyncWaitsForShow(targetChannelId, sinceSeq, get().syncGap)) return;
     const { read, startEpoch } = startGapRead(readKey);
-    const { isNearBottom, hasNewer, unreadCounts } = get();
+    const { isNearBottom, hasNewer } = get();
 
     const shouldTrackCurrentGap = Boolean(targetChannelId && currentChannelId === targetChannelId);
-    if (shouldTrackCurrentGap) {
+    if (targetChannelId) {
       set((state) => ({
-        hasGap: true,
-        loadingGap: true,
-        channelWindowMeta: targetChannelId
-          ? updateWindowMetaRecord(state.channelWindowMeta, targetChannelId, { hasGap: true, loadingGap: true })
-          : state.channelWindowMeta,
+        ...(shouldTrackCurrentGap ? { hasGap: true, loadingGap: true } : {}),
+        // Companion object windows read per-channel gap state from channelWindowMeta without taking currentChannelId.
+        channelWindowMeta: updateWindowMetaRecord(state.channelWindowMeta, targetChannelId, { hasGap: true, loadingGap: true }),
       }));
     }
 
@@ -2929,7 +2943,7 @@ export const useMessageStore = create<MessageState>((set, get) => ({
         if (targetChannelId) params.set("channel_id", targetChannelId);
 
         noteMessageHistoryRequest();
-        const { data } = await api.get(`/messages/sync?${params}`);
+        const { data } = await api.get(`/messages/sync?${params}`, channelRead.config);
         const page = coerceCurrentReceiverPrivateMessages(
           (data as Message[]) ?? [],
           ingressContext,
@@ -2991,12 +3005,13 @@ export const useMessageStore = create<MessageState>((set, get) => ({
         if (shouldTrackCurrentGap) {
           nextState.hasGap = remainingPending > 0;
           nextState.loadingGap = false;
-          if (targetChannelId) {
-            nextState.channelWindowMeta = updateWindowMetaRecord(state.channelWindowMeta, targetChannelId, {
-              hasGap: nextState.hasGap,
-              loadingGap: false,
-            });
-          }
+        }
+        if (targetChannelId) {
+          // Companion object windows read per-channel gap state from channelWindowMeta without taking currentChannelId.
+          nextState.channelWindowMeta = updateWindowMetaRecord(state.channelWindowMeta, targetChannelId, {
+            hasGap: remainingPending > 0,
+            loadingGap: false,
+          });
         }
         const projectionChannelIds = new Set(byChannel.keys());
         if (targetChannelId) projectionChannelIds.add(targetChannelId);
@@ -3006,31 +3021,28 @@ export const useMessageStore = create<MessageState>((set, get) => ({
 
       // Read the channel through its newest row once no hole is left
       // unconfirmed (a row that landed during the read waits for its own).
-      if (shouldTrackCurrentGap && targetChannelId && remainingPending === 0) {
+      if (targetChannelId && remainingPending === 0) {
         const updatedMessages = get().channelMessages[targetChannelId] ?? [];
         const newestSeq = getMaxSeq(updatedMessages);
-        if (newestSeq > 0 && isNearBottom && !hasNewer) {
-          const autoReadQueued = queueLiveAppendAutoReadSync(targetChannelId, newestSeq, "channel", readCurrentChannelLater(targetChannelId));
-          if (autoReadQueued && unreadCounts[targetChannelId]) {
-            get().clearUnread(targetChannelId);
-          }
-        }
+        settleTailAutoReadForChannel(targetChannelId, newestSeq, {
+          checkMain: shouldTrackCurrentGap,
+          isNearBottom,
+          hasNewer,
+          requireExplicitActivity: true,
+        });
       }
     } catch (error) {
-      noteChannelReadError(targetChannelId, error);
+      noteChannelReadRefusal(channelRead, targetChannelId, error);
       outcome = "failed";
     } finally {
       // Never leave the loading flag up: not on an error, not on a read
       // dropped because the signed-in person changed.
-      if (shouldTrackCurrentGap && outcome !== "read") {
+      if (targetChannelId && outcome !== "read") {
         set((state) => {
-          const stillOwed = targetChannelId ? channelOwesGapFill(targetChannelId) : false;
+          const stillOwed = channelOwesGapFill(targetChannelId);
           return {
-            loadingGap: false,
-            hasGap: stillOwed,
-            channelWindowMeta: targetChannelId
-              ? updateWindowMetaRecord(state.channelWindowMeta, targetChannelId, { loadingGap: false, hasGap: stillOwed })
-              : state.channelWindowMeta,
+            ...(shouldTrackCurrentGap ? { loadingGap: false, hasGap: stillOwed } : {}),
+            channelWindowMeta: updateWindowMetaRecord(state.channelWindowMeta, targetChannelId, { loadingGap: false, hasGap: stillOwed }),
           };
         });
       }
@@ -3051,18 +3063,23 @@ export const useMessageStore = create<MessageState>((set, get) => ({
     const { currentChannelId, messages, hasNewer, isNearBottom } = get();
     if (!currentChannelId) return;
     if (isAutoReadHeld(currentChannelId) || !canAutoMarkCurrentChannelRead()) return;
-    // Only what is in front of the person: not while they read older history
-    // (a window focus used to read the whole channel from up there).
     if (hasNewer || !isNearBottom) return;
-    // A live row is shown past a hole not yet confirmed empty: the gap fill
-    // reads the channel once it answers (syncGap), not past the hole now.
     if (channelOwesGapFill(currentChannelId)) return;
     forgetSkippedSeenRead(currentChannelId);
     const maxSeq = Math.max(...messages.map((m) => m.seq || 0), 0);
-    if (maxSeq > 0) {
-      queueReadSync(currentChannelId, maxSeq);
-    }
+    if (maxSeq > 0) queueReadSync(currentChannelId, maxSeq);
     get().clearUnread(currentChannelId);
+  },
+
+  markChannelReadIfFocused: (channelId, doc) => {
+    if (!channelId || isAutoReadHeld(channelId) || !canAutoMarkDocumentRead(doc, "channel")) return;
+    const state = get();
+    const meta = selectChannelWindowMeta(state, channelId);
+    if (meta.loading || meta.hasNewer || channelOwesGapFill(channelId)) return;
+    forgetSkippedSeenRead(channelId);
+    const maxSeq = getMaxSeq(getBucket(state.channelMessages, channelId));
+    if (maxSeq > 0) queueReadSync(channelId, maxSeq);
+    state.clearUnread(channelId);
   },
 
   setCurrentChannelId: (channelId) => {
@@ -3074,6 +3091,8 @@ export const useMessageStore = create<MessageState>((set, get) => ({
     // The same person again (a token refresh, /auth/me agreeing): nothing
     // changes, so no subscriber is told.
     if (get().currentUserId === userId) return;
+    // Another person's acknowledged reads say nothing about this one's.
+    clearAckedReads();
     set({ currentUserId: userId });
     invalidateReceiverPrivateIngressContexts();
     reactionReadModelStore.getState().activatePrincipal(userId);
@@ -3083,14 +3102,17 @@ export const useMessageStore = create<MessageState>((set, get) => ({
       highlightedMessageId: messageId,
       highlightNonce: messageId ? state.highlightNonce + 1 : state.highlightNonce,
     })),
-  requestTransientFocus: (channelId, messageId) =>
+  requestTransientFocus: (channelId, messageId) => {
+    // A message's own link or source, clicked (MessageItem).
+    noteMessageOpenIntent(messageId, "user_link");
     set({
       transientFocusRequest: {
         channelId,
         messageId,
         nonce: Date.now(),
       },
-    }),
+    });
+  },
   consumeTransientFocusRequest: (nonce) => {
     if (get().transientFocusRequest?.nonce !== nonce) return;
     set({ transientFocusRequest: null });
@@ -3138,6 +3160,7 @@ setGapFillReader((channelId, sinceSeq) => void useMessageStore.getState().syncGa
 registerServerReset(() =>
   {
     claimMessageWindowRequest();
+    resetCompanionChannelRequests();
     invalidateReceiverPrivateIngressContexts();
     triggerMessagesSyncCoreReset();
     resetPendingReads();

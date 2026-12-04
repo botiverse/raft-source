@@ -3,6 +3,8 @@ const CHANNEL_TRACE_STATE_KEYS = [
   "dmChannels",
   // Agent Lounges live in their own list: a change to one (its mute, its display prefs) touches only this.
   "loungeChannels",
+  // The Lounges of agents with no DM, as the DM list gave them.
+  "dmlessLounges",
   "channelActivity",
   "channelLocalMembership",
 ] as const;

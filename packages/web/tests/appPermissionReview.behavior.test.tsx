@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 
 import { TestIntlProvider } from "./helpers/intl";
-import { SettingsPanel } from "../src/components/settings/SettingsPanel";
+import { IntegrationsSection } from "../src/features/apps/IntegrationsSection";
 import { en as enMessages } from "../src/i18n/messages/en";
 import api from "../src/api/client";
 import { useAuthStore } from "../src/store/authStore";
@@ -87,11 +87,12 @@ function seedOwner() {
   } as never);
 }
 
-function renderPanel(tab: "integrations") {
+// The server's Apps, as Settings › Applications rendered them before that tab went (#wg-apps-ux:#32).
+function renderPanel(_tab: "integrations") {
   return render(
     <TestIntlProvider locale="en">
       <MemoryRouter>
-        <SettingsPanel tab={tab} />
+        <IntegrationsSection />
       </MemoryRouter>
     </TestIntlProvider>,
   );

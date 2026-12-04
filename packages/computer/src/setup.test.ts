@@ -14,6 +14,7 @@ import { ComputerError } from "./lib/errors";
 import { markTerminalUnlinked } from "./health";
 import type { LegacyMachineCandidate } from "./lib/types";
 import { migrationDismissalsPath, serverAttachmentPath, userSessionPath } from "./paths";
+import { lostResultRecovery } from "./handover";
 import { ComputerServiceError } from "./services/errors";
 import {
   ACCOUNT_UNAVAILABLE_MESSAGES,
@@ -224,10 +225,15 @@ async function writeLegacyOwner(
   );
 }
 
+// Re-running the install command on a Computer (how an owner of one below
+// the server's 1.0.53 floor recovers) ends in this setup: the saved attachment
+// is resumed as it is, so the Computer keeps its key, the server matches the
+// same Computer and machine by that key, and its agents stay on it.
 test("setup: existing attachment skips sign-in/attach and starts target server", async () => {
   await withHome(async (home) => {
     await writeSession(home);
     await writeAttach(home);
+    const attachmentBefore = await readFile(serverAttachmentPath(home, SERVER_A), "utf8");
     const calls: string[] = [];
     const cap = captureOut();
     try {
@@ -246,6 +252,36 @@ test("setup: existing attachment skips sign-in/attach and starts target server",
     assert.deepEqual(calls, [`start:${SERVER_A}`]);
     assert.doesNotMatch(cap.text(), /Logging in/);
     assert.match(cap.text(), /already attached/);
+    assert.equal(await readFile(serverAttachmentPath(home, SERVER_A), "utf8"), attachmentBefore, "same key and machine: the same Computer");
+  });
+});
+
+test("setup: an attached Computer with a pending handover points at raft-computer handover accept and still only starts", async () => {
+  await withHome(async (home) => {
+    await writeSession(home);
+    await writeAttach(home);
+    const calls: string[] = [];
+    const cap = captureOut();
+    try {
+      await runSetup(
+        { serverSlug: "/alpha", yes: true },
+        {
+          isTty: false,
+          runLogin: async () => { calls.push("login"); },
+          runAttach: async () => { calls.push("attach"); },
+          runStart: async (opts) => { calls.push(`start:${opts?.serverId}`); },
+          readComputerSelf: async () => ({
+            status: "success",
+            computer: { computerId: "c-1", computerName: "studio-mac", serverId: SERVER_A, machineId: "m-1", machineName: "studio-mac", agentCount: 2 },
+            pendingHandover: { handoverId: "h-1", computerId: "c-1", toName: "Dana\u202eDesignee", expiresAt: "2026-11-24T10:00:00Z" },
+          }),
+        },
+      );
+    } finally {
+      cap.restore();
+    }
+    assert.deepEqual(calls, [`start:${SERVER_A}`], "setup never takes the Computer over itself");
+    assert.match(cap.text(), /Handover: this Computer is being handed over to DanaDesignee on \/alpha\. To take it over, they run `raft-computer handover accept \/alpha` on this machine\./);
   });
 });
 
@@ -1664,6 +1700,47 @@ test("setup: unlinked stale runner state is archived and setup re-enters migrati
   });
 });
 
+test("setup: a start timeout archives unlinked state by the runner's computer_machine_unlinked record, whatever its message says", async () => {
+  await withHome(async (home) => {
+    await writeSession(home);
+    await writeAttach(home);
+    await writeLegacyOwner(home, "machine-aaaaaaaaaaaaaaaa", FP_A);
+    // The handshake's listed 401 reason, as the runner recorded it; the
+    // timeout's message does not name it.
+    await markTerminalUnlinked(home, SERVER_A, `cm-${SERVER_A}`, 401, "computer_machine_unlinked");
+    const calls: string[] = [];
+    let startCalls = 0;
+    const cap = captureOut();
+    try {
+      await runSetup(
+        { serverSlug: "/alpha" },
+        {
+          isTty: true,
+          requestMigrateApproval: approvedMigration([]),
+          buildRosterClient: rosterClientStub([{ apiKeyFingerprint: FP_A, machineName: "wenyi-old" }]),
+          pickMigrationCandidate: async () => { calls.push("pick"); return { kind: "candidate", index: 0 }; },
+          adoptLegacyByFingerprint: async () => {
+            calls.push("adopt");
+            await writeAttach(home);
+            return adoptedResult(home);
+          },
+          runAttach: async () => { calls.push("attach"); },
+          runStart: async () => {
+            startCalls += 1;
+            calls.push(`start:${startCalls}`);
+            if (startCalls === 1) throw new ComputerServiceError("START_DAEMON_TIMEOUT", "Timed out waiting for the daemon to become ready.");
+          },
+        },
+      );
+    } finally {
+      cap.restore();
+    }
+    assert.deepEqual(calls, ["start:1", "pick", "adopt", "start:2"]);
+    const names = await readdir(dirname(serverAttachmentPath(home, SERVER_A)));
+    assert.equal(names.filter((name) => /runner\.state\.json\.unlinked-.*\.bak/.test(name)).length, 1);
+  });
+});
+
 test("setup: a start ended by a runner lock conflict archives unlinked state the same way a timeout does", async () => {
   for (const errorKind of ["service", "cli"] as const) {
     await withHome(async (home) => {
@@ -1711,6 +1788,43 @@ test("setup: a start ended by a runner lock conflict archives unlinked state the
       assert.match(cap.text(), /archived stale unlinked runner state/);
     });
   }
+});
+
+test("setup: a deleted server (server_not_found marker) is not archived or re-attached; start's detach error stands", async () => {
+  await withHome(async (home) => {
+    await writeSession(home);
+    await writeAttach(home);
+    await markTerminalUnlinked(home, SERVER_A, `cm-${SERVER_A}`, 401, "server_not_found");
+    const calls: string[] = [];
+    const cap = captureOut();
+    try {
+      await assert.rejects(
+        runSetup(
+          { serverSlug: "/alpha" },
+          {
+            isTty: true,
+            pickMigrationCandidate: async () => { calls.push("pick"); return { kind: "quit" }; },
+            runAttach: async () => { calls.push("attach"); },
+            runStart: async () => {
+              calls.push("start");
+              throw new ComputerServiceError(
+                "COMPUTER_MACHINE_UNLINKED",
+                "Cannot start /alpha: the server rejected the saved Computer runner state as server_not_found. The server /alpha was deleted, so this Computer can no longer connect to it. Run `raft-computer detach /alpha` to remove it from this Computer.",
+              );
+            },
+          },
+        ),
+        (err: unknown) => err instanceof CliExit && err.code === "COMPUTER_MACHINE_UNLINKED",
+      );
+    } finally {
+      cap.restore();
+    }
+    assert.deepEqual(calls, ["start"]);
+    const names = await readdir(dirname(serverAttachmentPath(home, SERVER_A)));
+    assert.equal(names.filter((name) => name.includes(".unlinked-")).length, 0);
+    assert.ok(names.includes("runner.state.json"));
+    assert.doesNotMatch(cap.text(), /archived stale unlinked runner state/);
+  });
 });
 
 test("setup: a runner lock conflict without unlinked state is reported, nothing archived", async () => {
@@ -1916,6 +2030,94 @@ test("setup: leading-slash server slug is normalized to bare form before detecti
     // is the fix.
     assert.equal(rosterListSlug, null);
   });
+});
+
+/** A saved attachment that names its machine id, as attach and adopt write it. */
+async function writeAttachForMachine(home: string, machineId: string, apiKey: string): Promise<void> {
+  const file = serverAttachmentPath(home, SERVER_A);
+  await mkdir(dirname(file), { recursive: true });
+  await writeFile(file, JSON.stringify({
+    kind: "computer-attachment", serverId: SERVER_A, serverSlug: SLUG_A, serverMachineId: `cm-${SERVER_A}`, machineId, apiKey, serverUrl: "https://api.example.test",
+  }), { mode: 0o600 });
+}
+
+test("setup: the recovery a lost handover answer prints runs: --machine over this machine's dead saved key archives it and adopts by id", async () => {
+  const MACHINE = "0f0f0f0f-1111-2222-3333-444444444444";
+  // Exactly what `raft-computer handover accept` prints when its answer is lost.
+  const printed = /`raft-computer setup (\S+) --machine (\S+)`/.exec(lostResultRecovery("/alpha", MACHINE));
+  assert.ok(printed, "the printed recovery names setup --machine");
+  const [, slug, machine] = printed;
+  await withHome(async (home) => {
+    await writeSession(home);
+    await writeAttachForMachine(home, MACHINE, "sk_computer_rotated-away");
+    const calls: string[] = [];
+    const cap = captureOut();
+    try {
+      await runSetup(
+        { serverSlug: slug!, yes: true, machine },
+        {
+          isTty: false,
+          // The server refuses the saved key: the accept rotated it (computer_key_hash_mismatch reads as 401).
+          readComputerSelf: async (_url, apiKey) => {
+            calls.push(`self:${apiKey}`);
+            return apiKey === "sk_computer_rotated-away" ? { status: "unauthorized", code: "http_401" } : { status: "error", code: "unused" };
+          },
+          buildRosterClient: rosterClientStub([]),
+          adoptLegacyByDaemonId: async (input) => {
+            calls.push(`adopt:${input.legacyMachineId}`);
+            await writeAttachForMachine(home, MACHINE, "sk_computer_fresh");
+            return {
+              serverId: SERVER_A,
+              serverMachineId: "computer-a",
+              legacyMachineId: MACHINE,
+              serverSlug: "/alpha",
+              serverUrl: "https://api.example.test",
+              attachmentPath: serverAttachmentPath(home, SERVER_A),
+              resumed: true,
+              apiKeyRedactedPrefix: "12345678",
+              legacyStop: { attempted: false, outcome: "absent" },
+            };
+          },
+          runStart: async (opts) => { calls.push(`start:${opts?.serverId}`); },
+          diagnosticsPush: async () => ({ status: "queued", correlationId: "00000000-0000-4000-8000-000000000002", expectedWindowSec: 300, markerPaths: [], uploadResults: [] }),
+        },
+      );
+    } finally {
+      cap.restore();
+    }
+    assert.ok(calls.includes(`adopt:${MACHINE}`), `adopted by id: ${calls.join(", ")}`);
+    assert.ok(calls.includes(`start:${SERVER_A}`));
+    const saved = JSON.parse(await readFile(serverAttachmentPath(home, SERVER_A), "utf8")) as { apiKey: string };
+    assert.equal(saved.apiKey, "sk_computer_fresh", "the fresh key replaces the dead one");
+    const archived = (await readdir(dirname(serverAttachmentPath(home, SERVER_A)))).filter((name) => name.includes(".unlinked-"));
+    assert.equal(archived.length, 1, "the dead state is archived, not deleted");
+    assert.match(cap.text(), /no longer accepts this machine's saved key for \/alpha; archived it/);
+  });
+});
+
+test("setup: --machine over a saved key the server still takes, or another machine's id, keeps refusing", async () => {
+  const MACHINE = "0f0f0f0f-1111-2222-3333-444444444444";
+  for (const [label, machine, self] of [
+    ["live key", MACHINE, { status: "success", computer: { computerId: "c", computerName: "x", serverId: SERVER_A, machineId: MACHINE, machineName: "x", agentCount: 0 } }],
+    ["another machine", "0f0f0f0f-9999-2222-3333-444444444444", { status: "unauthorized", code: "http_401" }],
+  ] as const) {
+    await withHome(async (home) => {
+      await writeSession(home);
+      await writeAttachForMachine(home, MACHINE, "sk_computer_saved");
+      await assert.rejects(
+        () => runSetup({ serverSlug: "/alpha", yes: true, machine }, {
+          isTty: false,
+          readComputerSelf: async () => self,
+          adoptLegacyByDaemonId: async () => { throw new Error("adopt MUST NOT run"); },
+          runStart: async () => { throw new Error("start MUST NOT run"); },
+        }),
+        (err: unknown) => (err as { code?: string }).code === "SETUP_MACHINE_ALREADY_ATTACHED",
+        label,
+      );
+      const saved = JSON.parse(await readFile(serverAttachmentPath(home, SERVER_A), "utf8")) as { apiKey: string };
+      assert.equal(saved.apiKey, "sk_computer_saved", `${label}: nothing archived`);
+    });
+  }
 });
 
 test("setup: --machine with existing attachment hard-fails instead of starting stale identity", async () => {

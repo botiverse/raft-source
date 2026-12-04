@@ -12,6 +12,7 @@
 
 import { normalizeComposerSendKey } from "@botiverse/raft-shared";
 import type { ComposerSendKey } from "@botiverse/raft-shared";
+import { createContext } from "react";
 import api from "../../api/client";
 import { useAuthStore } from "../../store/authStore";
 import type { ShortcutCombo } from "../../utils/keyboardShortcuts";
@@ -20,6 +21,13 @@ export type { ComposerSendKey };
 
 /** The send shortcut in "mod_enter" mode: ⌘Enter on Apple platforms, Ctrl+Enter elsewhere. */
 export const MOD_ENTER_SEND_SHORTCUT: ShortcutCombo = { mod: true, key: "Enter" };
+
+/**
+ * Whether a composer under it shows "⌘Enter to send" (ComposerSendKeyHint) in
+ * "mod_enter" mode. The send-prompt dialog (features/sendPrompt) turns it off:
+ * its Send button is the action. The keys still send.
+ */
+export const ComposerSendKeyHintShownContext = createContext(true);
 
 export interface ComposerKeyEvent {
   key: string;
@@ -31,6 +39,14 @@ export interface ComposerKeyEvent {
   isComposing?: boolean;
   nativeEvent?: { isComposing?: boolean };
 }
+
+/**
+ * A keydown in the composer's field: React's event from the textarea, or the
+ * DOM's from the live Markdown editor (#triage:#671). What the composer's key
+ * handling reads of either.
+ */
+export type ComposerKeyboardEvent = Pick<KeyboardEvent, "key" | "keyCode" | "shiftKey" | "metaKey" | "ctrlKey" | "altKey" | "type" | "preventDefault">
+  & Pick<ComposerKeyEvent, "isComposing" | "nativeEvent"> & { code?: string };
 
 /** An IME is composing (Chinese, Japanese, Korean input): Enter picks a candidate, never sends. */
 export function isImeComposing(event: ComposerKeyEvent): boolean {

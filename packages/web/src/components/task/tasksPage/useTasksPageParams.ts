@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useState } from "react";
 
 import { useLiveSearchParams } from "../../../hooks/useLiveSearchParams";
+import { beginViewSwitch, pageView } from "../../../observability/viewSwitchSpan";
 import { useAuthStore } from "../../../store/authStore";
 import { useServerStore } from "../../../store/serverStore";
 import { parseTaskViewMode, readStoredTaskViewMode, writeStoredTaskViewMode } from "../tasksViewMode";
@@ -76,6 +77,7 @@ export function useTasksPageParams() {
   }, [setSearchParams]);
 
   const setTab = useCallback((next: TasksPageTab) => {
+    beginViewSwitch({ target: "tasks", view: pageView("tasks", next), matches: ["/tasks/server"], requireInput: true });
     writeStoredTasksPageTab(serverId, userId, next);
     write((params) => params.set("tab", next));
   }, [serverId, userId, write]);

@@ -24,7 +24,6 @@ import {
   setInboxTargetActivityMuteState,
   unfollowThread,
   addHuman,
-  removeHuman,
 } from "../channelService";
 import {
   addHumanWithMembershipSystemMessage,
@@ -36,22 +35,20 @@ import {
 import { executeMentionActionId } from "../mentionActionService";
 import { createAgent } from "../agentService";
 import * as taskService from "../taskService";
-import { ensureTaskConversation } from "../taskConversationService";
-import { postTaskConversationNotice } from "../taskConversationNotice";
+import { ensureTaskConversation, insertTaskConversationFollow } from "../taskConversationService";
+import { buildTaskAssignmentNotice, postTaskConversationNotice } from "../taskConversationNotice";
 import { postAgentActionRequiredNotice } from "../agentActionRequiredNoticeService";
 import { notifyReminderFired } from "../../apps/reminder/firedNotification";
 import { notifyHostedMigrationReviewReady } from "../hostedAgentMigrationImporter";
 import { seedJointChannel } from "../../test/integration/jointFixture";
-import { enableTaskV2ConversationsForServer } from "../../test/integration/taskV2Flag";
 import { withChannelDelivery } from "../../test/orchestratorStub";
 import { setLevel } from "./settings";
-import { DESKTOP_NOTIFICATION_EVENT, type DesktopNotificationV1 } from "@botiverse/raft-shared";
-import type { Server as SocketServer } from "socket.io";
 import {
   __resetNotificationDispatchRuntimeForTests,
   __setNotificationDispatchRuntimeForTests,
   registerNotificationSocketServer,
 } from "./dispatcher";
+import { seedPreV2Tasks } from "../../test/integration/preV2Task";
 
 type Human = { id: string; name: string };
 
@@ -235,7 +232,6 @@ test("task conversation (task v2): its followers get thread rows", async ({ seed
   const bys = await seed.human({ name: "bys" });
   const server = await seed.server({ owner: ann, members: [cre, fol, bys] });
   const channel = await seed.channel({ server, members: [ann, cre, fol, bys], name: "work" });
-  await enableTaskV2ConversationsForServer(server.id);
   const { tasks: [task] } = await taskService.createTasks(channel.id, "user", cre.id, [{ title: "ship" }]);
   const ensured = await ensureTaskConversation(task!.id);
   assert.ok(ensured);
@@ -312,7 +308,7 @@ test("D10: a rename and a member join record facts but no outbox row; a silent n
   assert.deepEqual(await rowsOf(mentioning.id, [ann, bob, cat, dan]), ["bob:mention:true"]);
 });
 
-test("D10: a task status change notifies followers (task_status) and the creator / assignee personally by status, never the actor", async ({ seed }) => {
+test("D10: a task status change is a state-change line: it records its facts but pushes to no human, while an agent follower still receives it (#wg-task-v2:#31)", async ({ seed }) => {
   const own = await seed.human({ name: "own" });
   const cre = await seed.human({ name: "cre" });
   const asg = await seed.human({ name: "asg" });
@@ -320,126 +316,122 @@ test("D10: a task status change notifies followers (task_status) and the creator
   const act = await seed.human({ name: "act" });
   const server = await seed.server({ owner: own, members: [cre, asg, fol, act] });
   const channel = await seed.channel({ server, members: [own, cre, asg, fol, act], name: "work" });
+  const agent = await createAgent(server.id, "ferris", { runtime: "claude", creatorType: "user", creatorId: own.id });
   const people = [own, cre, asg, fol, act];
-  await enableTaskV2ConversationsForServer(server.id);
   const { tasks: [task] } = await taskService.createTasks(channel.id, "user", cre.id, [{ title: "ship" }]);
   await ensureTaskConversation(task!.id);
   const [taskRow] = await getDb().select().from(tasks).where(eq(tasks.id, task!.id));
   const conversationId = taskRow!.conversationChannelId!;
   assert.ok(await followThreadChannelForUser(fol.id, conversationId));
+  assert.ok(await insertTaskConversationFollow(getDb(), {
+    conversationChannelId: conversationId,
+    taskId: task!.id,
+    follower: { type: "agent", id: agent.id },
+    reason: "manual",
+  }));
   // Claimed without the claim path, so the assignee does not follow.
   await getDb().update(tasks).set({ claimedByType: "user", claimedById: asg.id }).where(eq(tasks.id, task!.id));
+  const delivered: string[] = [];
+  const recording = withChannelDelivery({
+    deliverMessage: async (agentId: string) => { delivered.push(agentId); return { status: "queued" }; },
+  }) as any;
 
-  const statusNotice = async (status: string, actor: Human) => {
+  // Every status, including those that pushed to the creator and the
+  // assignee personally (in_review, done, closed, in_progress).
+  for (const status of ["in_review", "done", "closed", "in_progress", "todo"]) {
+    delivered.length = 0;
     await getDb().update(tasks).set({ status: status as never }).where(eq(tasks.id, task!.id));
-    await postTaskConversationNotice(io, orchestrator, {
+    await postTaskConversationNotice(io, recording, {
       taskId: task!.id,
       localChannel: { id: channel.id, serverId: server.id, deletedAt: null },
-      actor: { type: "user", id: actor.id },
-      content: `${actor.name} moved #${task!.taskNumber} to ${status}`,
+      actor: { type: "user", id: act.id },
+      content: `${act.name} moved #${task!.taskNumber} to ${status}`,
     });
     const notice = await latestMessage(conversationId);
     assert.equal(notice.systemSubtype, "task.lifecycle_thread");
-    return rowsOf(notice.id, people);
-  };
-
-  assert.deepEqual(await statusNotice("in_review", act), ["asg:task_status:true", "cre:task_status:true", "fol:task_status:false"]);
-  assert.deepEqual(await statusNotice("done", act), ["asg:task_status:true", "cre:task_status:true", "fol:task_status:false"]);
-  assert.deepEqual(await statusNotice("closed", act), ["asg:task_status:true", "cre:task_status:true", "fol:task_status:false"]);
-  assert.deepEqual(await statusNotice("in_progress", act), ["cre:task_status:true", "fol:task_status:false"]);
-  assert.deepEqual(await statusNotice("todo", act), ["cre:task_status:false", "fol:task_status:false"]);
-  assert.deepEqual(await statusNotice("done", cre), ["asg:task_status:true", "fol:task_status:false"], "the actor (here the creator) is never notified");
-  const rows = await outboxFor(`message:${(await latestMessage(conversationId)).id}`);
-  for (const row of rows) {
-    assert.equal(row.kind, "task");
-    assert.equal(row.sourceChannelId, conversationId);
+    assert.deepEqual(await rowsOf(notice.id, people), [], `${status}: no outbox row for any human`);
+    // The facts are unchanged: the conversation's followers (the creator, who
+    // follows its own task, the follower and the agent) still have the line
+    // as unread; the actor's is born-read.
+    const facts = await getDb().select().from(inboxNotificationFacts).where(eq(inboxNotificationFacts.messageId, notice.id));
+    const unread = facts.filter((fact) => fact.unreadEligible).map((fact) => `${fact.receiverType}:${fact.receiverId}`).sort();
+    assert.deepEqual(unread, [`agent:${agent.id}`, `user:${cre.id}`, `user:${fol.id}`].sort(), `${status}: facts`);
+    assert.deepEqual(delivered, [agent.id], `${status}: the agent follower still receives the line`);
   }
-
-  // The assignee explicitly unfollows the conversation: no personal row any more.
-  assert.ok(await followThreadChannelForUser(asg.id, conversationId));
-  await unfollowThread(asg.id, conversationId);
-  assert.deepEqual(await statusNotice("in_review", act), ["cre:task_status:true", "fol:task_status:false"]);
 });
 
-test("D10: a task status personal recipient who lost access to the private parent channel gets no row", async ({ seed }) => {
-  const cre = await seed.human({ name: "cre" });
-  const asg = await seed.human({ name: "asg" });
-  const act = await seed.human({ name: "act" });
-  const server = await seed.server({ owner: cre, members: [asg, act] });
-  const secret = await seed.channel({ server, members: [cre, asg, act], name: "secret", visibility: "private" });
-  // The assignee leaves the private channel through the real membership path.
-  await removeHuman(secret.id, asg.id, { self: true });
-  await enableTaskV2ConversationsForServer(server.id);
-  const { tasks: [task] } = await taskService.createTasks(secret.id, "user", cre.id, [{ title: "hidden" }]);
-  await ensureTaskConversation(task!.id);
-  const [taskRow] = await getDb().select().from(tasks).where(eq(tasks.id, task!.id));
-  await getDb().update(tasks).set({ claimedByType: "user", claimedById: asg.id, status: "done" }).where(eq(tasks.id, task!.id));
-
-  await postTaskConversationNotice(io, orchestrator, {
-    taskId: task!.id,
-    localChannel: { id: secret.id, serverId: server.id, deletedAt: null },
-    actor: { type: "user", id: act.id },
-    content: "act moved it to done",
-  });
-  const notice = await latestMessage(taskRow!.conversationChannelId!);
-  assert.deepEqual(await rowsOf(notice.id, [cre, asg, act]), ["cre:task_status:true"]);
-});
-
-test("D10: task status (pre-v2 host thread) reaches the creator and assignee, with the task's title, subtitle and link on desktop; an explicit unfollow excludes the creator", async ({ seed }) => {
+test("D10: a task status change on a pre-v2 task lands in its new conversation and pushes to nobody, the host-thread follower included", async ({ seed }) => {
   const creator = await seed.human({ name: "creator" });
   const assignee = await seed.human({ name: "assignee" });
   const follower = await seed.human({ name: "follower" });
-  const server = await seed.server({ owner: creator, members: [assignee, follower], name: "Acme", slug: "acme-desk" });
+  const server = await seed.server({ owner: creator, members: [assignee, follower] });
   const channel = await seed.channel({ server, members: [creator, assignee, follower], name: "eng" });
   const agent = await createAgent(server.id, "ferris", { runtime: "claude", creatorType: "user", creatorId: creator.id });
-  const { tasks: [task], hostMessages: [host] } = await taskService.createTasks(channel.id, "user", creator.id, [{ title: "Fix login" }]);
+  const { tasks: [task], hostMessages: [host] } = await seedPreV2Tasks(channel.id, "user", creator.id, [{ title: "Fix login" }]);
   assert.ok(host);
   await getDb().update(tasks).set({ status: "in_review", claimedByType: "user", claimedById: assignee.id }).where(eq(tasks.id, task!.id));
+  // The follower followed the pre-v2 host thread; the conversation carries that follow.
   const thread = await getOrCreateThread(host.id, creator.id, "user");
   await followThread(follower.id, thread.id, host.id);
   const people = [creator, assignee, follower];
-  const notice = async () => {
-    await postTaskConversationNotice(io, orchestrator, {
-      taskId: task!.id,
-      localChannel: { id: channel.id, serverId: server.id, deletedAt: null },
-      actor: { type: "agent", id: agent.id },
-      content: `ferris moved #${task!.taskNumber} "Fix login" to In Review`,
-    });
-    return latestMessage(thread.id);
-  };
 
-  const first = await notice();
+  await postTaskConversationNotice(io, orchestrator, {
+    taskId: task!.id,
+    localChannel: { id: channel.id, serverId: server.id, deletedAt: null },
+    actor: { type: "agent", id: agent.id },
+    content: `ferris moved #${task!.taskNumber} "Fix login" to In Review`,
+  });
+  const [taskRow] = await getDb().select().from(tasks).where(eq(tasks.id, task!.id));
+  assert.ok(taskRow!.conversationChannelId, "the first write gives the pre-v2 task its conversation");
+  const first = await latestMessage(taskRow!.conversationChannelId!);
   assert.equal(first.systemSubtype, "task.lifecycle_thread");
-  assert.deepEqual(await rowsOf(first.id, people), ["assignee:task_status:true", "creator:task_status:true", "follower:task_status:false"]);
-  for (const row of await outboxFor(`message:${first.id}`)) assert.equal(row.kind, "thread");
+  assert.deepEqual(await rowsOf(first.id, people), []);
+  const facts = await getDb().select().from(inboxNotificationFacts).where(eq(inboxNotificationFacts.messageId, first.id));
+  assert.ok(facts.some((fact) => fact.receiverId === follower.id && fact.unreadEligible), "the carried follow still has the line as unread");
+});
 
-  // Dispatch the captured drain to a desktop recorder.
-  const emits: Array<{ room: string; event: string; payload: unknown }> = [];
-  registerNotificationSocketServer({ to: (room: string) => ({ emit: (event: string, payload: unknown) => { emits.push({ room, event, payload }); } }) } as unknown as SocketServer);
-  try {
-    await Promise.all(scheduled.splice(0).map((work) => work()));
-  } finally {
-    registerNotificationSocketServer(null);
-  }
-  const desktopFor = (userId: string) => emits
-    .filter((emit) => emit.event === DESKTOP_NOTIFICATION_EVENT && emit.room === `user:${userId}:clientKind:desktop`)
-    .map((emit) => emit.payload as DesktopNotificationV1)
-    .filter((payload) => payload.id === `message:${first.id}`);
-  const [forCreator] = desktopFor(creator.id);
-  assert.ok(forCreator, "the creator's desktop is notified");
-  assert.equal(forCreator.kind, "task");
-  assert.equal(forCreator.title, `#${task!.taskNumber} Fix login`);
-  // The creator is in one server: the parent label alone (no server label).
-  assert.equal(forCreator.subtitle, "#eng");
-  assert.equal(forCreator.url, `/s/acme-desk/channel/${channel.id}?thread=${encodeURIComponent(`${channel.id}:${host.id}`)}&msg=${first.id}`);
-  assert.equal(desktopFor(assignee.id).length, 1);
-  assert.equal(desktopFor(follower.id).length, 1);
+test("D10: taking a task from someone else (\"took #N … from @prev\") notifies only the previous assignee, as a mention (#wg-task-v2:#29, #31)", async ({ seed }) => {
+  const cre = await seed.human({ name: "cre" });
+  const prev = await seed.human({ name: "prev" });
+  const tak = await seed.human({ name: "tak" });
+  const fol = await seed.human({ name: "fol" });
+  const server = await seed.server({ owner: cre, members: [prev, tak, fol] });
+  const channel = await seed.channel({ server, members: [cre, prev, tak, fol], name: "work" });
+  const people = [cre, prev, tak, fol];
+  const { tasks: [task] } = await taskService.createTasks(channel.id, "user", cre.id, [{ title: "ship" }]);
+  await ensureTaskConversation(task!.id);
+  const [taskRow] = await getDb().select().from(tasks).where(eq(tasks.id, task!.id));
+  const conversationId = taskRow!.conversationChannelId!;
+  assert.ok(await followThreadChannelForUser(fol.id, conversationId));
+  await getDb().update(tasks).set({ claimedByType: "user", claimedById: prev.id }).where(eq(tasks.id, task!.id));
 
-  // The creator explicitly unfollows the task thread: only the follower and the assignee remain.
-  await followThread(creator.id, thread.id, host.id);
-  await unfollowThread(creator.id, thread.id);
-  const second = await notice();
-  assert.deepEqual(await rowsOf(second.id, people), ["assignee:task_status:true", "follower:task_status:false"]);
+  // The assign path (PATCH /tasks/:id/assignee) with the taker as assignee.
+  const actor = { type: "user" as const, id: tak.id };
+  const notice = await buildTaskAssignmentNotice({
+    actor,
+    assignee: actor,
+    previousAssignee: { type: "user", id: prev.id },
+    taskNumber: task!.taskNumber,
+    title: "ship",
+  });
+  assert.equal(notice.attention, null, "a self-take is not an assignment receipt");
+  assert.equal(notice.previousAttention?.id, prev.id);
+  await postTaskConversationNotice(io, orchestrator, {
+    taskId: task!.id,
+    localChannel: { id: channel.id, serverId: server.id, deletedAt: null },
+    actor,
+    content: notice.content,
+    attention: notice.attention,
+    previousAttention: notice.previousAttention,
+    follower: notice.follower,
+    actionMetadata: notice.actionMetadata,
+  });
+  const line = await latestMessage(conversationId);
+  assert.equal(line.systemSubtype, "task.lifecycle_thread");
+  assert.match(line.content, new RegExp(`took #${task!.taskNumber} .* from @${prev.name}$`));
+  // The only push the lifecycle line makes: the creator and the follower get
+  // none, the taker (the actor) never.
+  assert.deepEqual(await rowsOf(line.id, people), ["prev:mention:true"]);
 });
 
 test("D10: an assignment receipt notifies only the assignee, as task_assigned", async ({ seed }) => {
@@ -448,7 +440,6 @@ test("D10: an assignment receipt notifies only the assignee, as task_assigned", 
   const fol = await seed.human({ name: "fol" });
   const server = await seed.server({ owner: cre, members: [asg, fol] });
   const channel = await seed.channel({ server, members: [cre, asg, fol], name: "work" });
-  await enableTaskV2ConversationsForServer(server.id);
   const { tasks: [task] } = await taskService.createTasks(channel.id, "user", cre.id, [{ title: "ship" }]);
   await ensureTaskConversation(task!.id);
   const [taskRow] = await getDb().select().from(tasks).where(eq(tasks.id, task!.id));
@@ -488,8 +479,8 @@ test("D10: a real-sender producer (pre-v2 task body message) notifies like an or
   const bob = await seed.human({ name: "bob" });
   const server = await seed.server({ owner: cre, members: [bob] });
   const channel = await seed.channel({ server, members: [cre, bob], name: "work" });
-  const { hostMessages: [host] } = await taskService.createTasks(channel.id, "user", cre.id, [{ title: "pre-v2 task" }]);
-  assert.ok(host, "flag off: the task has a visible host message");
+  const { hostMessages: [host] } = await seedPreV2Tasks(channel.id, "user", cre.id, [{ title: "pre-v2 task" }]);
+  assert.ok(host, "a pre-v2 task has a visible host message");
   assert.deepEqual(await rowsOf(host.id, [cre, bob]), ["bob:channel:false"]);
 });
 

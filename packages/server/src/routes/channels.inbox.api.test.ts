@@ -1,4 +1,5 @@
-import { handlerTraceEvents } from "../test/handlerTraceEvents";
+import { setBeforeMentionActionTransactionForTest } from "../services/mentionActionService";
+import { handlerTraceEvents, waitForRequestSpans } from "../test/handlerTraceEvents";
 import { fillJointMembersFromChannelHumans } from "../test/jointMemberFill";
 import { tokenForHuman } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
@@ -405,10 +406,10 @@ test("GET /api/channels/inbox records inbox phases and query shape", async ({ ap
     assert.ok(body.items.some((item) => item.kind === "thread"));
     assert.equal(body.hasMore, false);
 
-    const span = sink.getAllSpans().find((candidate) =>
+    const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
       candidate.name === "server.http.request"
       && candidate.attrs?.route_pattern === "/api/channels/inbox",
-    );
+    ));
     assert.ok(span, "expected GET /api/channels/inbox root span");
 
     const processEventNames = handlerTraceEvents(span.events)
@@ -524,10 +525,10 @@ test("GET /api/channels/inbox records inbox phases and query shape", async ({ ap
       });
       assert.equal(triggered.status, 200);
       await triggered.json();
-      const triggeredSpan = sink.getAllSpans().find((candidate) =>
+      const [triggeredSpan] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
         candidate.name === "server.http.request"
         && candidate.attrs?.route_pattern === "/api/channels/inbox",
-      );
+      ));
       return triggeredSpan?.events.find((event) => event.name === "activity.list.fetch")?.attrs;
     };
     const triggeredAttrs = await fetchAttrsFor({ "X-Raft-Fetch-Trigger": "thread_reply", "X-Raft-Fetch-Coalesced": "4" });
@@ -580,10 +581,10 @@ test("GET /api/channels/inbox rejects overload before any inbox DB work", async 
   });
   blocker.release();
 
-  const span = sink.getAllSpans().find((candidate) =>
+  const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
     candidate.name === "server.http.request"
     && candidate.attrs?.route_pattern === "/api/channels/inbox",
-  );
+  ));
   assert.ok(span);
   assert.ok(span.events.some((event) =>
     event.name === "inbox.backpressure.rejected"
@@ -3537,3 +3538,145 @@ test("Activity All does not double count an unfollowed thread that is also a mai
 function inboxItemIdentityForTest(item: { kind: string; threadChannelId?: string; channelId?: string }): string {
   return `${item.kind}:${item.kind === "thread" || item.kind === "task" ? item.threadChannelId : item.channelId}`;
 }
+
+// A notified outsider @mention is admitted by message_mentions.notified_at,
+// which the RisingWave mention view (rw_inbox_mention_v7) and the sidebar
+// summary trust without re-checking the channel's visibility. Making the
+// channel private must retire that admission (and its inbox fact) for every
+// mentioned principal outside the member set, durably, so the views drop the
+// row through CDC; a member's mention is untouched.
+test("PATCH visibility private retires notified outsider mentions of non-members, keeps members' mentions", async ({ app }) => {
+  const db = getDb();
+  const owner = await seedUser("private-outsider-mention-owner@slock.test", "private-outsider-mention-owner");
+  const outsider = await seedUser("private-outsider-mention-outsider@slock.test", "privateOutsiderMentionOutsider");
+  const retained = await seedUser("private-outsider-mention-retained@slock.test", "privateOutsiderMentionRetained");
+  const server = await createServer("Private Outsider Mention", "private-outsider-mention", owner.id);
+  await addMember(server.id, outsider.id);
+  await addMember(server.id, retained.id);
+  const outsiderAgent = await createAgent(server.id, "private-outsider-mention-agent", { runtime: "codex" });
+  const channel = await createChannel(server.id, "private-outsider-mention-room");
+  await addHuman(channel.id, owner.id);
+  await addHuman(channel.id, retained.id);
+  const ownerToken = await tokenForHuman(owner.email);
+  const outsiderToken = await tokenForHuman(outsider.email);
+  const retainedToken = await tokenForHuman(retained.email);
+
+  const message = await createMessage(channel.id, "user", owner.id, "loop in @privateOutsiderMentionOutsider and @privateOutsiderMentionRetained");
+  const [outsiderMention] = await db.insert(messageMentions).values({
+    messageId: message.id, messageSeq: message.seq, serverId: server.id, channelId: channel.id,
+    targetType: "user", targetId: outsider.id, handleAtSendTime: outsider.name,
+    source: "send_path", notifiableAtSend: false,
+  }).returning({ id: messageMentions.id });
+  await db.insert(messageMentions).values([
+    {
+      messageId: message.id, messageSeq: message.seq, serverId: server.id, channelId: channel.id,
+      // Brought in by the mention's add action: a member whose admission is also notified_at.
+      targetType: "user", targetId: retained.id, handleAtSendTime: retained.name,
+      source: "send_path", notifiableAtSend: false, notifiedAt: new Date(), notifiedByType: "user", notifiedById: owner.id, notifiedAction: "add",
+    },
+    {
+      messageId: message.id, messageSeq: message.seq, serverId: server.id, channelId: channel.id,
+      targetType: "agent", targetId: outsiderAgent.id, handleAtSendTime: outsiderAgent.name,
+      source: "send_path", notifiableAtSend: false, notifiedAt: new Date(), notifiedByType: "user", notifiedById: owner.id, notifiedAction: "notify_only",
+    },
+  ]);
+  await recordInboxNotificationFacts([{
+    receiverType: "agent", receiverId: outsiderAgent.id, serverId: server.id, kind: "channel",
+    sourceChannelId: channel.id, messageId: message.id, messageSeq: message.seq, activityAt: message.createdAt, personalMention: true,
+  }]);
+
+  // The sender notifies the outsider while the channel is public.
+  const notify = await fetch(`${app.baseUrl}/api/messages/mention-actions/execute`, {
+    method: "POST",
+    headers: headers(ownerToken, server.id),
+    body: JSON.stringify({ action: "notify", resolutionIds: [outsiderMention!.id] }),
+  });
+  assert.equal(notify.status, 200);
+  assert.equal(((await notify.json()) as { results: Array<{ status: string }> }).results[0]?.status, "queued");
+
+  const summaryFor = async (token: string) => {
+    const res = await fetch(`${app.baseUrl}/api/channels/unread?summary=1`, { headers: headers(token, server.id) });
+    assert.equal(res.status, 200);
+    return ((await res.json()) as { channels: Record<string, { hasMention: boolean; unreadCount: number }> }).channels;
+  };
+  const inboxNames = async (token: string) => (await fetchInboxAll(app.baseUrl, token, server.id))
+    .some((item) => item.kind === "channel" && item.channelId === channel.id);
+  const factsFor = (receiverId: string) => db.select({ id: inboxNotificationFacts.id }).from(inboxNotificationFacts)
+    .where(and(eq(inboxNotificationFacts.receiverId, receiverId), eq(inboxNotificationFacts.sourceChannelId, channel.id)));
+  const mentionOf = async (targetId: string) => (await db.select().from(messageMentions)
+    .where(and(eq(messageMentions.messageId, message.id), eq(messageMentions.targetId, targetId))))[0];
+
+  // Fixture: while public, the outsider has the mention-only entry.
+  assert.equal((await summaryFor(outsiderToken))[channel.id]?.hasMention, true, "fixture: notified outsider mention while public");
+  assert.equal(await inboxNames(outsiderToken), true, "fixture: mention-only Activity row while public");
+  assert.ok((await factsFor(outsider.id)).length > 0, "fixture: the notify recorded the outsider's inbox fact");
+
+  const res = await fetch(`${app.baseUrl}/api/channels/${channel.id}`, {
+    method: "PATCH",
+    headers: headers(ownerToken, server.id),
+    body: JSON.stringify({ visibility: "private" }),
+  });
+  assert.equal(res.status, 200);
+
+  assert.equal((await summaryFor(outsiderToken))[channel.id], undefined, "the unread summary no longer names the private channel to a non-member");
+  assert.equal(await inboxNames(outsiderToken), false, "Activity no longer lists the private channel to a non-member");
+  const outsiderRow = await mentionOf(outsider.id);
+  assert.equal(outsiderRow?.notifiedAt, null, "the outsider admission (notified_at) is retired");
+  assert.equal(outsiderRow?.notifiedAction, null);
+  assert.deepEqual(await factsFor(outsider.id), [], "the outsider's inbox fact for the channel is gone");
+  const agentRow = await mentionOf(outsiderAgent.id);
+  assert.equal(agentRow?.notifiedAt, null, "a non-member agent's notified mention is retired too");
+  assert.deepEqual(await factsFor(outsiderAgent.id), [], "the non-member agent's inbox fact is gone");
+
+  // The retained member keeps the mention.
+  assert.equal((await summaryFor(retainedToken))[channel.id]?.hasMention, true, "a member keeps the channel's mention");
+  const retainedRow = await mentionOf(retained.id);
+  assert.ok(retainedRow?.notifiedAt, "a member's notified mention is not retired");
+  assert.equal(retainedRow.notifiedAction, "add");
+});
+
+// #wg-rbac:#111 follow-up (Tenny 1fcbd1f0): a notify's read check ran before
+// its transaction, so a PATCH to private committing in between let the notify
+// set notified_at after the retire, re-admitting the outsider's mention. The
+// notify transaction now locks the visibility channel FOR SHARE and checks
+// again: the PATCH lands in the gap here (the seam), and the notify refuses.
+test("a notify racing a PATCH to private is refused under the channel lock, and leaves no admission", async ({ app }) => {
+  const db = getDb();
+  const owner = await seedUser("notify-race-owner@slock.test", "notify-race-owner");
+  const outsider = await seedUser("notify-race-outsider@slock.test", "notifyRaceOutsider");
+  const server = await createServer("Notify Race", "notify-race", owner.id);
+  await addMember(server.id, outsider.id);
+  const channel = await createChannel(server.id, "notify-race-room");
+  await addHuman(channel.id, owner.id);
+  const ownerToken = await tokenForHuman(owner.email);
+  const outsiderToken = await tokenForHuman(outsider.email);
+  const message = await createMessage(channel.id, "user", owner.id, "loop in @notifyRaceOutsider");
+  const [mention] = await db.insert(messageMentions).values({
+    messageId: message.id, messageSeq: message.seq, serverId: server.id, channelId: channel.id,
+    targetType: "user", targetId: outsider.id, handleAtSendTime: outsider.name,
+    source: "send_path", notifiableAtSend: false,
+  }).returning({ id: messageMentions.id });
+
+  setBeforeMentionActionTransactionForTest(async () => {
+    const patched = await fetch(`${app.baseUrl}/api/channels/${channel.id}`, {
+      method: "PATCH", headers: headers(ownerToken, server.id), body: JSON.stringify({ visibility: "private" }),
+    });
+    assert.equal(patched.status, 200);
+  });
+  try {
+    const notify = await fetch(`${app.baseUrl}/api/messages/mention-actions/execute`, {
+      method: "POST", headers: headers(ownerToken, server.id), body: JSON.stringify({ action: "notify", resolutionIds: [mention!.id] }),
+    });
+    assert.equal(notify.status, 200);
+    const result = ((await notify.json()) as { results: Array<{ status: string; reason?: string }> }).results[0];
+    assert.deepEqual({ status: result?.status, reason: result?.reason }, { status: "no_permission", reason: "target_lacks_read_access" });
+  } finally {
+    setBeforeMentionActionTransactionForTest(null);
+  }
+  const [row] = await db.select().from(messageMentions).where(eq(messageMentions.id, mention!.id));
+  assert.equal(row?.notifiedAt, null, "no admission was written after the channel went private");
+  assert.deepEqual(await db.select({ id: inboxNotificationFacts.id }).from(inboxNotificationFacts)
+    .where(and(eq(inboxNotificationFacts.receiverId, outsider.id), eq(inboxNotificationFacts.sourceChannelId, channel.id))), []);
+  const summary = await fetch(`${app.baseUrl}/api/channels/unread?summary=1`, { headers: headers(outsiderToken, server.id) });
+  assert.equal(((await summary.json()) as { channels: Record<string, unknown> }).channels[channel.id], undefined);
+});

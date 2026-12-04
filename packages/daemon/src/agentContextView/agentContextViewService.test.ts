@@ -22,6 +22,7 @@ import { agentContextDir } from "./contextViewStore";
 import { restoreContextViewSource, type ContextViewRestoreRequest } from "./contextViewRestore";
 import type { ContextViewRestoreOptions } from "./contextViewRestoreRunner";
 import type { KimiRequestRebuild } from "./kimiSessionRestore";
+import type { HostedAgentSession } from "../agentHost/agentLifecycleHost";
 import {
   appendContextViewIndexLine,
   contextViewServerDir,
@@ -61,8 +62,23 @@ function makeService(opts: {
   serverId?: () => string | null;
   facts?: Map<string, Partial<ContextViewAgentFacts>>;
   sweepIntervalMs?: number;
+  /** No agents host in the options (core.ts builds it so; the legacy host binds one later). */
+  unbound?: boolean;
 } = {}): AgentContextViewService {
   const agentFacts = opts.facts ?? facts;
+  const agentsHost = {
+    agentFacts: (agentId: string): ContextViewAgentFacts => ({
+      runtime: null,
+      serverId: null,
+      sessionId: null,
+      running: false,
+      sessionRoot: null,
+      allowedRoots: [],
+      resolveSessionFile: () => null,
+      ...agentFacts.get(agentId),
+    }),
+    runningAgentIds: () => [...agentFacts.entries()].filter(([, f]) => f.running).map(([id]) => id),
+  };
   return new AgentContextViewService({
     raftHome,
     connectedServerId: opts.serverId ?? (() => connectedServerId),
@@ -74,17 +90,7 @@ function makeService(opts: {
       return postAnswer();
     },
     sendToServer: (frame) => sent.push(frame),
-    agentFacts: (agentId) => ({
-      runtime: null,
-      serverId: null,
-      sessionId: null,
-      running: false,
-      sessionRoot: null,
-      allowedRoots: [],
-      resolveSessionFile: () => null,
-      ...agentFacts.get(agentId),
-    }),
-    runningAgentIds: () => [...agentFacts.entries()].filter(([, f]) => f.running).map(([id]) => id),
+    ...(opts.unbound ? {} : { agents: agentsHost }),
     recordTrace: (name, attrs, status) => traces.push({ name, attrs, status }),
     restore: (restoreRequest, restoreOptions) => {
       restores.push({ request: restoreRequest, options: restoreOptions });
@@ -796,5 +802,45 @@ describe("availability", () => {
     expect(next).toHaveLength(1);
     service.dispose();
     expect(next[0]!.cleared).toBe(true);
+  });
+});
+
+describe("agents host", () => {
+  it("unbound, knows no agent; once a host is bound, its agents are read at each use", async () => {
+    const service = makeService({ unbound: true });
+    service.observeFlag("a1", true, "start");
+    expect(await service.availability("a1")).toBeNull();
+    service.reportAllRunning("ready");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(sent).toEqual([]);
+
+    service.bindHost({
+      agentFacts: (agentId) => ({ ...(claudeAgent() as ContextViewAgentFacts), ...(agentId === "a1" ? {} : { runtime: null }) }),
+      runningAgentIds: () => ["a1"],
+    });
+    expect((await service.availability("a1"))?.runtime).toBe("claude");
+    service.reportAllRunning("ready");
+    await vi.waitFor(() => expect(sent.map((frame) => frame.agentId)).toEqual(["a1"]));
+  });
+
+  it("keeps the last session another host started for an agent until it is forgotten", async () => {
+    const service = makeService();
+    const session: HostedAgentSession = {
+      config: { runtime: "claude" } as HostedAgentSession["config"],
+      sessionId: "sess-hosted",
+      launchId: null,
+      processInstanceId: "pi-hosted",
+    };
+    expect(service.lastHostedSession("a1")).toBeNull();
+    service.onHostedSessionStart("a1", session, true);
+    expect(service.lastHostedSession("a1")).toBe(session);
+    expect(service.lastHostedAgentIds()).toEqual(["a1"]);
+    // As any start with the gate on: observed and reported.
+    expect(service.isEnabled("a1")).toBe(true);
+    await vi.waitFor(() => expect(sent.map((frame) => frame.agentId)).toEqual(["a1"]));
+
+    service.forgetHostedSession("a1");
+    expect(service.lastHostedSession("a1")).toBeNull();
+    expect(service.lastHostedAgentIds()).toEqual([]);
   });
 });

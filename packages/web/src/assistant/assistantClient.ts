@@ -5,7 +5,7 @@ import { ASSISTANT_OWNER_NOTES_MAX_LENGTH } from "@botiverse/raft-shared";
 //
 //   GET    → { enabled, assistant: null | { id, name, agentId, dmChannelId: string | null } }
 //   POST            → 201, same shape   409 assistant_exists (body carries the existing assistant)
-//          400 with Create Agent's seat-limit error ("… limit reached (n/m on X plan).")
+//          400 with Create Agent's seat-limit refusal (agent_limit_reached, "… limit reached (n/m on X plan).")
 //          Every assistant is named Ottie with the otter avatar: the server
 //          sets both and ignores a `name` (older clients sent one).
 //   PATCH  { name } → 400 assistant_name_fixed (the name can't change)
@@ -40,7 +40,7 @@ import { useLocation } from "react-router-dom";
 import { create } from "zustand";
 import axios from "axios";
 import api from "../api/client";
-import { isCapacityLimitError } from "../utils/capacityLimitError";
+import { isCapacityLimitRefusal } from "../utils/capacityLimitError";
 import { useAuthStore } from "../store/authStore";
 import { useServerStore } from "../store/serverStore";
 import {
@@ -175,6 +175,7 @@ async function fetchInto(serverId: string, key: Key, keepOnError = false): Promi
     if (keepOnError && status !== 403 && status !== 404) return;
     // 403 assistant_not_enabled, or 404 from a server without the endpoints:
     // not available here. Anything else (offline, 5xx) also fails closed.
+    // refusal-ok: status only (403 / 404 both mean "not here").
     if (status !== null && status !== 403 && status !== 404) {
       console.warn("[assistant] failed to load my assistant", { status });
     }
@@ -199,9 +200,11 @@ function refresh(): Promise<void> {
 /** Shared handling of the errors every mutation can return. */
 async function handleMutationError(error: unknown, key: Key): Promise<void> {
   const { status, code, body } = errorOf(error);
-  if (status === 400 && typeof body?.error === "string" && isCapacityLimitError(body.error)) {
+  if (status === 400 && typeof body?.error === "string" && isCapacityLimitRefusal(body)) {
     throw new AssistantCapacityError(body.error, body.capacityLimit ?? null);
   }
+  // refusal-ok: status only: 403 not enabled here, 404/409 the assistant changed (read it again);
+  // assistant_exists (listed) adopts the one there.
   if (status === 403) {
     // assistant_not_enabled: the page closes and redirects.
     store(key, NOT_ENABLED);
@@ -363,6 +366,7 @@ export async function updateAssistantSetting(setting: AssistantOwnerSetting, val
   } catch (error) {
     patchSetting(key, setting, previous);
     const { status } = errorOf(error);
+    // refusal-ok: status only: 403/404 the assistant isn't there as read: read it again.
     if (status === 403 || status === 404) void refresh();
     throw new AssistantSettingSaveError();
   }
@@ -386,7 +390,7 @@ export class AssistantOwnerNotesSaveError extends Error {
  * PATCH { ownerNotes }: the owner's extra instructions, trimmed; empty clears
  * them. Not optimistic: the dialog stays open with the draft until the server
  * answers, then the cache takes the saved value. Throws
- * AssistantOwnerNotesTooLongError on 400 invalid_owner_notes and
+ * AssistantOwnerNotesTooLongError on a 400 (invalid_owner_notes) and
  * AssistantOwnerNotesSaveError on anything else; a 403 or 404 also refetches,
  * which closes the page or returns to Create as the server now says.
  */
@@ -401,8 +405,9 @@ export async function saveAssistantOwnerNotes(notes: string): Promise<void> {
     const saved = normalize(data).settings.ownerNotes;
     store(key, { ...current, settings: { ...current.settings, ownerNotes: saved ?? trimmed } });
   } catch (error) {
-    const { status, code } = errorOf(error);
-    if (status === 400 && code === "invalid_owner_notes") throw new AssistantOwnerNotesTooLongError();
+    const { status } = errorOf(error);
+    // refusal-ok: the one 400 a body of ownerNotes alone can get is the notes refused (invalid_owner_notes only names it).
+    if (status === 400) throw new AssistantOwnerNotesTooLongError();
     if (status === 403 || status === 404) void refresh();
     throw new AssistantOwnerNotesSaveError();
   }

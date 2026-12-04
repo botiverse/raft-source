@@ -168,7 +168,9 @@ export const secondFactorRouter: RouterType = Router();
  * an app (POST /api/integrations/marketplace/:clientId/install, POST
  * /api/integration-invites/:token/install), approving an installed app's new
  * permissions (PUT .../install/app-notifications/grant) or adding its bot
- * (POST /api/integrations/clients/:clientId/install/bot, grant), and executing
+ * (POST /api/integrations/clients/:clientId/install/bot, grant), opening an
+ * installed app to every agent (PUT /api/integrations/installs/:installId/agent-access,
+ * mode all), and executing
  * an `approver` action card (services/actionCardSecondFactor.ts, the same
  * check without this helper): with two-step verification on
  * for the approver, the approving sign-in must have passed it (at sign-in or
@@ -185,6 +187,7 @@ export async function refuseUnverifiedApprover(
   if (await approverSecondFactorCheck(userId, familyId) === "ok") return false;
   // A request:prepare card reads the refusal from here, never from the body's code (Tenny 296b02bc).
   noteOwnerDispatchStepUp(res.req);
+  // refusal-ok: the step-up shape: web (secondFactorStepUp.ts) reads top-level `methods`; actions.ts answers the same
   res.status(403).json({
     error,
     code: "second_factor_step_up_required",
@@ -212,6 +215,7 @@ export async function refuseWithoutRecentSecondFactor(
 ): Promise<boolean> {
   if (await recentSecondFactorCheck(userId, familyId) === "ok") return false;
   noteOwnerDispatchStepUp(res.req);
+  // refusal-ok: the step-up shape: web (secondFactorStepUp.ts) reads top-level `methods`; actions.ts answers the same
   res.status(403).json({
     error: STEP_UP_ACTIONS[action],
     code: "second_factor_step_up_required",
@@ -222,7 +226,7 @@ export async function refuseWithoutRecentSecondFactor(
 
 function requireWebSessionFamily(req: Request, res: Response, next: NextFunction): void {
   if (!webSessionFamilyOf(req)) {
-    res.status(403).json({ error: "Sign in again to manage two-step verification.", code: "session_family_required" });
+    refuse(res, 403, { code: "session_family_required", error: "Sign in again to manage two-step verification." });
     return;
   }
   next();
@@ -290,7 +294,7 @@ function answerSignInPasskeyAssertionOptions(req: Request, res: Response): void 
   const challenge = parseAuthChallengeToken(req.body?.challenge);
   const rp = parsePasskeyRpGroup(req.body?.rp);
   if (!challenge || rp === null) {
-    res.status(400).json({ error: rp === null ? "rp must be \"current\" or \"legacy\"." : "Send the sign-in challenge.", code: "invalid_request" });
+    refuse(res, 400, { code: "invalid_request", error: rp === null ? "rp must be \"current\" or \"legacy\"." : "Send the sign-in challenge." });
     return;
   }
   void startSignInPasskeyAssertion(challenge, currentDate(), rp).then((started) => {
@@ -325,7 +329,7 @@ secondFactorRouter.post("/passkeys/registration/verify", async (req, res) => {
   const name = parsePasskeyName(req.body?.name);
   const challenge = req.body?.challenge;
   if (!response || name === null || (challenge !== undefined && typeof challenge !== "string")) {
-    res.status(400).json({ error: "Send the passkey from your browser (and a name of up to 64 characters).", code: "invalid_request" });
+    refuse(res, 400, { code: "invalid_request", error: "Send the passkey from your browser (and a name of up to 64 characters)." });
     return;
   }
   try {
@@ -350,7 +354,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 function passkeyIdParam(req: Request, res: Response): string | null {
   const id = String(req.params.id ?? "");
   if (UUID_RE.test(id)) return id;
-  res.status(404).json({ error: "That passkey was not found.", code: "passkey_not_found" });
+  refuse(res, 404, { code: "passkey_not_found", error: "That passkey was not found." });
   return null;
 }
 
@@ -359,7 +363,7 @@ secondFactorRouter.patch("/passkeys/:id", async (req, res) => {
   if (!passkeyId) return;
   const name = parsePasskeyName(req.body?.name);
   if (!name) {
-    res.status(400).json({ error: "Enter a name of up to 64 characters.", code: "invalid_request" });
+    refuse(res, 400, { code: "invalid_request", error: "Enter a name of up to 64 characters." });
     return;
   }
   try {
@@ -382,7 +386,7 @@ secondFactorRouter.delete("/passkeys/:id", async (req, res) => {
 secondFactorRouter.post("/reauth/password", async (req, res) => {
   const password = typeof req.body?.password === "string" ? req.body.password : "";
   if (!password) {
-    res.status(400).json({ error: "Enter your current password.", code: "invalid_request" });
+    refuse(res, 400, { code: "invalid_request", error: "Enter your current password." });
     return;
   }
   try {
@@ -442,7 +446,7 @@ function sendRecoveryError(req: Request, res: Response, err: unknown, failure: s
 secondFactorRecoveryRouter.post("/", (req, res) => {
   const email = typeof req.body?.email === "string" ? req.body.email.trim() : "";
   if (!email) {
-    res.status(400).json({ error: "Enter the email address of your account.", code: "invalid_request" });
+    refuse(res, 400, { code: "invalid_request", error: "Enter the email address of your account." });
     return;
   }
   // The same answer for every address, before any lookup (no enumeration,
@@ -456,7 +460,7 @@ secondFactorRecoveryRouter.post("/", (req, res) => {
 secondFactorRecoveryRouter.post("/confirm", async (req, res) => {
   const token = parseRecoveryToken(req.body?.token);
   if (!token) {
-    res.status(400).json({ error: "This link is invalid or has expired.", code: "recovery_token_invalid" });
+    refuse(res, 400, { code: "recovery_token_invalid", error: "This link is invalid or has expired." });
     return;
   }
   try {
@@ -470,7 +474,7 @@ secondFactorRecoveryRouter.post("/confirm", async (req, res) => {
 secondFactorRecoveryRouter.post("/cancel", async (req, res) => {
   const token = parseRecoveryToken(req.body?.token);
   if (!token) {
-    res.status(400).json({ error: "This link is invalid or has expired.", code: "recovery_token_invalid" });
+    refuse(res, 400, { code: "recovery_token_invalid", error: "This link is invalid or has expired." });
     return;
   }
   try {

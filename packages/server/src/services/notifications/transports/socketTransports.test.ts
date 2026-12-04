@@ -111,3 +111,16 @@ test("the mobile socket payload carries every localization key (additive; no key
   assert.equal(payload.title, "Thread in #general · Acme", "the English title still joins the context");
   assert.equal("localization" in mobileSocketPayload(channelNotification(), "https://app.raft.build"), false);
 });
+
+test("sampled deliveryId travels on mobile socket payload and is absent when unsampled", () => {
+  const deliveryId = "11111111-2222-4333-8444-555555555555";
+  const built = channelNotification();
+  const unsampled = mobileSocketPayload(built, "https://app.raft.build", { phoneAlert: true });
+  const explicitUndefined = mobileSocketPayload(built, "https://app.raft.build", { phoneAlert: true, deliveryId: undefined });
+  assert.equal("deliveryId" in unsampled, false, "unsampled mobile socket payload omits deliveryId");
+  assert.equal(JSON.stringify(unsampled), JSON.stringify(explicitUndefined), "byte-for-byte identical when unsampled");
+
+  const sampled = mobileSocketPayload(built, "https://app.raft.build", { phoneAlert: true, deliveryId });
+  assert.equal(sampled.deliveryId, deliveryId);
+  assert.equal(sampled.phoneAlert, true);
+});

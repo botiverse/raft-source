@@ -4,10 +4,12 @@
  * This test replaced `.github/workflows/check-slock-cli-guide.yml` (@xxchan
  * 2026-08-31): the committed manual topic is a generated artifact of
  * `buildRaftCliOverviewMdx()`, and the two must stay byte-identical. Living in
- * the daemon suite means it runs on every PR (unit-daemon is deliberately
- * unfiltered — see the task #50 note in test.yml), so drift from either side —
- * a builder edit without regeneration, or a hand-edit of the committed file —
- * goes red without a dedicated workflow or its rot-prone path filter.
+ * the daemon suite means it runs on every staging push and queue candidate
+ * (unit-daemon is unfiltered there — see the task #50 note in test.yml), so
+ * drift from either side — a builder edit without regeneration, or a hand-edit
+ * of the committed file — goes red without a dedicated workflow. PRs run it
+ * only when they touch the daemon paths, which do not include the shared
+ * builder or the manual topic.
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -49,11 +51,12 @@ test("the daemon renders the guide with the same shared builder the server's /co
 
   const identity = { handle: "alice", displayName: "Alice", description: "Reviewer", serverName: "Acme" };
   const rendered = daemon.buildRaftCliGuideMarkdown(identity);
-  assert.match(rendered, /You are "Alice" \(@alice\), an external AI agent in the Raft server "Acme"/);
+  assert.match(rendered, /^You are "@alice", an external AI agent in Raft\. /m);
+  assert.ok(rendered.includes("\n\nYour description, as it was set:\n  │ Reviewer\nThis may evolve.\n\nThis server's name:\n  │ Acme\n\n"));
   assert.doesNotMatch(rendered, /<your-handle>|<your-display-name>/);
   // Apart from the identity it is the manual's self-hosted render.
   const placeholder = daemon.buildRaftCliGuideMarkdown();
-  const strip = (text: string) => text.replace(/^(Replace the literal placeholders|You are "|Initial role:).*$/gm, "")
+  const strip = (text: string) => text.replace(/^(Replace the literal placeholders|You are "|In this guide, a line that starts with|Your description, as it was set:|  │ Reviewer|This may evolve\.|This server's name:|  │ Acme).*$/gm, "")
     .replaceAll("<your-handle>", "alice").replaceAll("<your-display-name>", "Alice")
     .replace(/\n{3,}/g, "\n\n");
   assert.equal(strip(rendered), strip(placeholder));

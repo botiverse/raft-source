@@ -23,8 +23,12 @@
  * kept on the row while the call runs; when it ends they are posted into the
  * caller's DM with the agent as the call's record, marked as transcribed (not
  * the agent's own words) and escaped so no line can pose as another speaker,
- * and cleared here. The opening status is read as a status ask, so the
- * editors' `voice_askable` switch and the status budget hold for calls too.
+ * and cleared here. Short transcripts stay inline; longer ones (>
+ * VOICE_CALL_INLINE_TRANSCRIPT_MAX_CHARS) attach as a Markdown file so a long
+ * call neither floods the DM nor fills the agent's context window (while
+ * `tell_user` and late `ask_agent` messages still arrive inline). The opening
+ * status is read as a status ask, so the editors' `voice_askable` switch and
+ * the status budget hold for calls too.
  */
 import { randomBytes } from "node:crypto";
 import {
@@ -37,11 +41,14 @@ import {
   isExternalAgentRuntime,
   type AgentVoiceCallRefusalCode,
   type AgentVoiceCallStarted,
+  type VoiceFeedbackRating,
+  type VoiceFeedbackTag,
 } from "@botiverse/raft-shared";
 import { and, eq, inArray, isNull, lt, sql } from "drizzle-orm";
 import type { Server as SocketServer } from "socket.io";
+import { isPrivacyModeOn } from "../config/privacyMode";
 import { getDb } from "../db/index";
-import { agentVoiceCalls } from "../db/schema";
+import { agentVoiceCalls, messages } from "../db/schema";
 import { getActorServerRoleInServer, roleCanReadAgentVoiceStatus } from "../lib/actorPermissions";
 import { verifyStandardWebhook, type StandardWebhookHeaders } from "../lib/standardWebhooks";
 import { getRedis, isRedisAvailable } from "../redis";
@@ -52,12 +59,24 @@ import { getRaftOrigin } from "./agentRuntimeProviderService";
 import * as agentService from "./agentService";
 import { admitVoiceCall, prepareVoiceAsk } from "./agentVoiceService";
 import { AppWebhookConfigError, decryptWebhookSigningSecret, encryptWebhookSigningSecret } from "./appWebhookConfigService";
+import { AttachmentLinkError } from "./attachmentLinkingService";
+import { uploadAttachmentBuffers, type AttachmentPreviewWriter } from "./attachmentUploadWriterService";
 import * as channelService from "./channelService";
 import { checkDirectMessageOpen } from "./directMessageOpenService";
 import { evaluateFeatureFlag } from "./featureFlagService";
+import { FileUploadQuotaExceededError } from "./fileUploadQuotaService";
 import { createHoltLiveClient, HoltLiveError, resolveHoltLiveConfig, type HoltLiveClient, type HoltLiveTool } from "./holtLiveClient";
+import { VOICE_CALL_RECORD_AGENT_PREFIX } from "./inboxUnreadEligibility";
 import * as messageService from "./messageService";
+import { getStorage, type StorageBackend } from "./storageService";
 import * as userService from "./userService";
+import {
+  checkVoiceFeedbackLimits,
+  loadVoiceCallTraceId,
+  normalizeFeedbackNote,
+  normalizeFeedbackTags,
+  recordVoiceCallTraceId,
+} from "./voiceFeedbackService";
 
 /** How long a room token admits (holt-live allows 60-600 s); the browser renews it. */
 const ROOM_TOKEN_TTL_SECONDS = 600;
@@ -66,10 +85,20 @@ const ASK_AGENT_SYNC_MS = 7_000;
 let askAgentSyncMs = ASK_AGENT_SYNC_MS;
 const TRANSCRIPT_MAX_LINES = 500;
 const TRANSCRIPT_LINE_MAX_CHARS = 2_000;
+/** Short transcripts stay inline in the DM; longer ones attach as a Markdown file (#triage:#648). */
+export const VOICE_CALL_INLINE_TRANSCRIPT_MAX_CHARS = 2_000;
 const TELL_USER_MAX_CHARS = 4_000;
 const DEDUPE_TTL_SECONDS = 15 * 60;
 
+const NOOP_ATTACHMENT_PREVIEW: AttachmentPreviewWriter = {
+  canGenerate: () => false,
+  generateThumbnail: async () => Buffer.alloc(0),
+  isSvg: () => false,
+  generateSvgRasterPreview: async () => Buffer.alloc(0),
+};
+
 let clientOverride: HoltLiveClient | null | undefined;
+let recordStorageOverride: StorageBackend | null | undefined;
 
 function holtLive(): HoltLiveClient | null {
   if (clientOverride !== undefined) return clientOverride;
@@ -77,9 +106,19 @@ function holtLive(): HoltLiveClient | null {
   return config ? createHoltLiveClient(config) : null;
 }
 
+function recordStorage(): StorageBackend | null {
+  if (recordStorageOverride !== undefined) return recordStorageOverride;
+  return getStorage();
+}
+
 /** Test seam: the holt-live client calls use (null: not configured); undefined restores the environment's. */
 export function setHoltLiveClientForTests(client: HoltLiveClient | null | undefined): void {
   clientOverride = client;
+}
+
+/** Test seam: the storage backend long call transcripts attach with (null: disabled); undefined restores getStorage(). */
+export function setRecordStorageForTests(storage: StorageBackend | null | undefined): void {
+  recordStorageOverride = storage;
 }
 
 /** Test seam: how long a tool call waits for the agent's answer before `queued`; undefined restores it. */
@@ -213,9 +252,10 @@ export async function startAgentVoiceCall(input: Deps & { serverId: string; user
   const agentName = agent.displayName || agent.name;
   let room: Awaited<ReturnType<HoltLiveClient["issueRoomToken"]>>;
   let sessionId: string;
+  let sessionTraceId: string | undefined;
   try {
     room = await client.issueRoomToken({ room: roomOf(callId), identity: identityOf(userId), name: callerName, ttlSeconds: ROOM_TOKEN_TTL_SECONDS });
-    ({ sessionId } = await client.startSession({
+    ({ sessionId, traceId: sessionTraceId } = await client.startSession({
       room: roomOf(callId),
       agent: { id: `agent:${serverId}:${agent.id}`, name: agentName, ...(agent.avatarUrl?.startsWith("https://") ? { avatar: agent.avatarUrl } : {}) },
       listen: [{ identity: identityOf(userId), name: callerName }],
@@ -239,6 +279,9 @@ export async function startAgentVoiceCall(input: Deps & { serverId: string; user
   if (!bound) {
     trace("ended_before_start");
     return { ok: false, code: "voice_call_unavailable" };
+  }
+  if (sessionTraceId) {
+    await recordVoiceCallTraceId(callId, sessionTraceId);
   }
   trace("started");
   return { ok: true, started: { callId, room: grantOf(room) } };
@@ -290,6 +333,86 @@ export async function hangUpAgentVoiceCall(deps: Deps, input: { serverId: string
   const stopped = call.sessionId && client ? await client.stop(call.sessionId, "caller_hung_up") : "gone";
   if (stopped === "gone") await finishCall(deps, call.id, "ended", "caller_hung_up", null);
   return true;
+}
+
+export type SubmitAgentVoiceCallFeedbackResult =
+  | { ok: true }
+  | { ok: false; code: "not_found" | "voice_feedback_unavailable" }
+  | { ok: false; code: "voice_feedback_rate_limited"; retryAfterSeconds: number };
+
+/**
+ * Caller-owned voice call quality feedback (#wg-call:#6): verifies DB
+ * ownership on `agent_voice_calls`, injects the server-bound `session_id` and
+ * cached `trace_id`, and forwards to holt-live `POST /v1/feedback` using
+ * `HOLT_LIVE_API_TOKEN` (`voice:agents`). Re-submitting overwrites by
+ * `(prj, session_id)` on holt-live. Never logs `note` text.
+ */
+export async function submitAgentVoiceCallFeedback(input: {
+  serverId: string;
+  userId: string;
+  agentId: string;
+  callId: string;
+  rating: VoiceFeedbackRating;
+  tags?: VoiceFeedbackTag[];
+  note?: string;
+}): Promise<SubmitAgentVoiceCallFeedbackResult> {
+  const { serverId, userId, agentId, callId, rating } = input;
+  const trace = (outcome: string, extra: Record<string, string | number | boolean> = {}) =>
+    addTraceEvent("agent.voice_call_feedback", { agent_id: agentId, server_id: serverId, user_id: userId, outcome, ...extra });
+
+  if (isPrivacyModeOn()) {
+    trace("privacy_mode");
+    return { ok: false, code: "voice_feedback_unavailable" };
+  }
+
+  const call = await callersCall({ serverId, userId, agentId, callId }, false);
+  if (!call || !call.sessionId) {
+    trace("not_found");
+    return { ok: false, code: "not_found" };
+  }
+
+  const limitCheck = await checkVoiceFeedbackLimits(serverId, userId, call.sessionId);
+  if (!limitCheck.admitted) {
+    trace("rate_limited");
+    return { ok: false, code: "voice_feedback_rate_limited", retryAfterSeconds: limitCheck.retryAfterSeconds };
+  }
+
+  const client = holtLive();
+  if (!client?.submitFeedback) {
+    trace("unavailable", { reason: "not_configured" });
+    return { ok: false, code: "voice_feedback_unavailable" };
+  }
+
+  const traceId = await loadVoiceCallTraceId(call.id);
+  const tags = normalizeFeedbackTags(input.tags);
+  const note = normalizeFeedbackNote(input.note);
+  try {
+    await client.submitFeedback({
+      kind: "call",
+      session_id: call.sessionId,
+      ...(traceId ? { trace_id: traceId } : {}),
+      rating,
+      ...(tags ? { tags } : {}),
+      ...(note ? { note } : {}),
+    });
+  } catch (error) {
+    if (error instanceof HoltLiveError) {
+      trace("unavailable", {
+        holt_status: error.status,
+        ...(error.code ? { holt_code: error.code } : {}),
+      });
+      return { ok: false, code: "voice_feedback_unavailable" };
+    }
+    throw error;
+  }
+
+  trace("submitted", {
+    rating,
+    tag_count: tags?.length ?? 0,
+    has_note: Boolean(note),
+    has_trace_id: Boolean(traceId),
+  });
+  return { ok: true };
 }
 
 /** A call older than its longest length plus a margin that never heard its end (the stale sweep, run before a new call to the agent). */
@@ -518,13 +641,152 @@ async function finishCall(deps: Deps, callId: AgentVoiceCallId, state: "ended" |
     await getDb().update(agentVoiceCalls).set({ recordPostedAt: new Date() }).where(eq(agentVoiceCalls.id, callId));
     return;
   }
-  const agent = await agentService.getAgent(row.agentId).catch(() => null);
-  const caller = await userService.getUser(row.callerUserId);
-  const names = { user: caller?.displayName || caller?.name || "Caller", agent: agent?.displayName || agent?.name || "Agent" };
-  const heading = `📞 *Voice call record${row.durationS !== null ? ` · ${formatDuration(row.durationS)}` : ""}${row.state === "failed" ? " · ended by an error" : ""}. Transcribed automatically: the caller's words and the voice model's, not written by ${escapeMarkdown(names.agent)}.*`;
-  const lines = row.transcript.map((line) => `> **${escapeMarkdown(names[line.role])}:** ${quoteLine(line.text)}`);
-  await postAsAgent(deps, row, [heading, ...lines].join("\n\n"), `voice-call:${callId}:record`);
+  const recordSendKey = `voice-call:${callId}:record`;
+  const alreadyPosted = await hasPostedRecord(row.agentId, recordSendKey);
+  if (!alreadyPosted) {
+    await postCallRecord(deps, row, recordSendKey);
+  }
   await getDb().update(agentVoiceCalls).set({ recordPostedAt: new Date(), transcript: [] }).where(eq(agentVoiceCalls.id, callId));
+}
+
+async function hasPostedRecord(agentId: string, sendKey: string): Promise<boolean> {
+  const [existing] = await getDb()
+    .select({ id: messages.id })
+    .from(messages)
+    .where(and(
+      eq(messages.senderType, "agent"),
+      eq(messages.senderId, agentId),
+      eq(messages.agentSendKey, sendKey),
+    ))
+    .limit(1);
+  return Boolean(existing);
+}
+
+/**
+ * Posts the call's record into the caller's DM. Short transcripts stay inline;
+ * longer ones attach as a Markdown file so the DM stays scannable and the
+ * agent only reads the full transcript on demand via `raft attachment view`.
+ */
+async function postCallRecord(deps: Deps, row: CallRow, sendKey: string): Promise<void> {
+  const allowed = await checkDirectMessageOpen(row.serverId, row.callerUserId, { agentId: row.agentId });
+  if (!allowed.ok) return;
+  const dm = await channelService.findOrCreateDM(row.serverId, row.callerUserId, row.agentId);
+  const agent = await agentService.getAgent(row.agentId).catch(() => null);
+  if (!dm || !agent) return;
+
+  const caller = await userService.getUser(row.callerUserId);
+  const names = { user: caller?.displayName || caller?.name || "Caller", agent: agent.displayName || agent.name || "Agent" };
+  const durationPart = row.durationS !== null ? ` · ${formatDuration(row.durationS)}` : "";
+  const errorPart = row.state === "failed" ? " · ended by an error" : "";
+  const heading = `📞 *Voice call record${durationPart}${errorPart}. Transcribed automatically: the caller's words and the voice model's, not written by ${escapeMarkdown(names.agent)}.*`;
+  const lines = row.transcript.map((line) => `> **${escapeMarkdown(names[line.role])}:** ${quoteLine(line.text)}`);
+  const inlineBody = lines.join("\n\n");
+
+  if (inlineBody.length <= VOICE_CALL_INLINE_TRANSCRIPT_MAX_CHARS) {
+    await deliverAgentDm(deps, row, dm.id, names.agent, [heading, ...lines].join("\n\n"), sendKey, { deliverToSelf: true });
+    return;
+  }
+
+  const storage = recordStorage();
+  if (!storage) {
+    addTraceEvent("agent.voice_call_record_attachment_fallback", { call_id: row.id, server_id: row.serverId, reason: "no_storage" });
+    await deliverAgentDm(deps, row, dm.id, names.agent, buildTruncatedInlineRecord(heading, lines, "no_storage"), sendKey, { deliverToSelf: true });
+    return;
+  }
+
+  const markdown = buildTranscriptMarkdown({
+    callId: row.id,
+    callerName: names.user,
+    agentName: names.agent,
+    durationS: row.durationS,
+    failed: row.state === "failed",
+    transcript: row.transcript,
+  });
+
+  let uploadedId: string;
+  try {
+    const [uploaded] = await uploadAttachmentBuffers({
+      serverId: row.serverId,
+      channelId: dm.id,
+      uploaderId: row.agentId,
+      uploaderType: "agent",
+      files: [{
+        buffer: Buffer.from(markdown, "utf8"),
+        filename: `voice-call-${row.id.slice(0, 8)}.md`,
+        mimeType: "text/markdown",
+      }],
+      storage,
+      cdnStorage: null,
+      preview: NOOP_ATTACHMENT_PREVIEW,
+    });
+    if (!uploaded) throw new Error("Transcript attachment upload returned no attachment");
+    uploadedId = uploaded.id;
+  } catch (error) {
+    if (error instanceof FileUploadQuotaExceededError) {
+      addTraceEvent("agent.voice_call_record_attachment_fallback", { call_id: row.id, server_id: row.serverId, reason: "quota_exceeded" });
+      await deliverAgentDm(deps, row, dm.id, names.agent, buildTruncatedInlineRecord(heading, lines, "quota_exceeded"), sendKey, { deliverToSelf: true });
+      return;
+    }
+    throw error;
+  }
+
+  const lineCount = row.transcript.length;
+  const lineCountLabel = `${lineCount} ${lineCount === 1 ? "line" : "lines"}`;
+  const summary = `📞 *Voice call record${durationPart} · ${lineCountLabel}${errorPart}. Full transcript attached — transcribed automatically: the caller's words and the voice model's, not written by ${escapeMarkdown(names.agent)}.*`;
+
+  try {
+    await deliverAgentDm(deps, row, dm.id, names.agent, summary, sendKey, { attachmentIds: [uploadedId], deliverToSelf: true });
+  } catch (error) {
+    // Two concurrent finishCall runs each uploaded a fresh attachment id; the
+    // winner already committed this sendKey and the loser's pending reservation
+    // expires on its own.
+    if (error instanceof AttachmentLinkError && error.code === "attachment_replay_conflict" && await hasPostedRecord(row.agentId, sendKey)) {
+      return;
+    }
+    throw error;
+  }
+}
+
+function buildTranscriptMarkdown(input: {
+  callId: AgentVoiceCallId;
+  callerName: string;
+  agentName: string;
+  durationS: number | null;
+  failed: boolean;
+  transcript: CallRow["transcript"];
+}): string {
+  const names = { user: escapeMarkdown(input.callerName), agent: escapeMarkdown(input.agentName) };
+  const meta = [
+    `- **Call:** \`${input.callId}\``,
+    `- **Participants:** ${names.user}, ${names.agent}`,
+    ...(input.durationS !== null ? [`- **Duration:** ${formatDuration(input.durationS)}`] : []),
+    ...(input.failed ? ["- **Status:** Ended by an error"] : []),
+    `- **Lines:** ${input.transcript.length}`,
+    `- **Note:** Transcribed automatically — the caller's words and the voice model's, not written by ${names.agent}.`,
+  ];
+  const body = input.transcript.map((line) => `**${names[line.role]}:** ${quoteLine(line.text)}`);
+  return `# Voice call transcript\n\n${meta.join("\n")}\n\n---\n\n${body.join("\n\n")}\n`;
+}
+
+function buildTruncatedInlineRecord(heading: string, lines: string[], reason: "no_storage" | "quota_exceeded"): string {
+  const kept: string[] = [];
+  let used = 0;
+  for (const line of lines) {
+    const separator = kept.length > 0 ? 2 : 0;
+    if (kept.length > 0 && used + separator + line.length > VOICE_CALL_INLINE_TRANSCRIPT_MAX_CHARS) break;
+    const clipped = line.length > VOICE_CALL_INLINE_TRANSCRIPT_MAX_CHARS
+      ? `${line.slice(0, VOICE_CALL_INLINE_TRANSCRIPT_MAX_CHARS).replace(/\\$/, "")}…`
+      : line;
+    kept.push(clipped);
+    used += separator + clipped.length;
+    if (used >= VOICE_CALL_INLINE_TRANSCRIPT_MAX_CHARS) break;
+  }
+  const omitted = lines.length - kept.length;
+  const omittedText = omitted > 0 ? `${omitted} more ${omitted === 1 ? "line" : "lines"} omitted` : "tail omitted";
+  const note = reason === "quota_exceeded"
+    ? `*(Transcript truncated: ${omittedText} because the server's file upload quota was reached.)*`
+    : `*(Transcript truncated: ${omittedText} because file attachments are not enabled on this server.)*`;
+  return [heading, ...kept, note].join("\n\n");
 }
 
 const MARKDOWN_SPECIAL = /[\\`*_[\]<>#|~]/g;
@@ -557,15 +819,43 @@ async function postAsAgent(deps: Deps, call: Pick<CallRow, "id" | "serverId" | "
   const dm = await channelService.findOrCreateDM(call.serverId, call.callerUserId, call.agentId);
   const agent = await agentService.getAgent(call.agentId).catch(() => null);
   if (!dm || !agent) return;
+  await deliverAgentDm(deps, call, dm.id, agent.displayName || agent.name, content, sendKey);
+}
+
+async function deliverAgentDm(
+  deps: Deps,
+  call: Pick<CallRow, "id" | "agentId">,
+  channelId: string,
+  senderName: string,
+  content: string,
+  sendKey: string,
+  options?: { attachmentIds?: string[]; deliverToSelf?: boolean },
+): Promise<void> {
   // slack-bridge-ordinary-message-producer: agent_voice_call.dm
+  // The voice model — not the agent's main session — writes every call DM, so
+  // `noSession: true` keeps the agent's read position untouched (a late
+  // `ask_agent` DM must not advance the cursor past an unread call record).
+  // Only the call's final `record` (`deliverToSelf`) delivers back to and wakes
+  // the agent's main session (#wg-call:#1).
+  // Known RisingWave gap (#wg-call:#2, post-RW081): if the agent is stopped
+  // mid-call or its Computer drops and misses this live delivery, restart
+  // catch-up (`rw_agent_inbox_v7`) will not surface this DM as unread unless
+  // another unread message from someone else exists in the DM (the record still
+  // stays in DM history).
   await messageService.broadcastAndDeliver(deps.io, deps.orchestrator, {
-    channelId: dm.id,
+    channelId,
     senderType: "agent",
     senderId: call.agentId,
-    senderName: agent.displayName || agent.name,
+    senderName,
     content,
     agentSendKey: sendKey,
     voiceCallId: call.id,
+    noSession: true,
+    ...(options?.deliverToSelf ? {
+      deliverVoiceCallRecordToSelf: true,
+      agentContentPrefix: VOICE_CALL_RECORD_AGENT_PREFIX,
+    } : {}),
+    ...(options?.attachmentIds && options.attachmentIds.length > 0 ? { attachmentIds: options.attachmentIds } : {}),
   });
 }
 

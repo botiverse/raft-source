@@ -24,6 +24,12 @@ export const ANTIGRAVITY_ENV_OVERRIDES = {
   SSH_CLIENT: undefined,
   SSH_CONNECTION: undefined,
   SSH_TTY: undefined,
+  // `agy` spawns a detached `--bg-updater` without CREATE_NO_WINDOW on Windows
+  // when >15 min past `last_check.timestamp`, flashing a visible console window
+  // that steals focus (upstream #942/#1866, #proj-runtime:#120), and
+  // self-updating mid-session can disrupt active turns (#1670). `agy` compares
+  // the literal lowercase string `"true"` (`"1"` is ignored).
+  AGY_CLI_DISABLE_AUTO_UPDATE: "true",
 } as const;
 
 export function resolveAntigravitySpawn(
@@ -285,7 +291,7 @@ export class AntigravityDriver implements RuntimeDriver {
     if (!command) return { available: false, unavailableReason: missReason };
     return {
       available: true,
-      version: readCommandVersion(command) ?? undefined,
+      version: readCommandVersion(command, [], { env: { ...ambientProcessEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "true" } }) ?? undefined,
     };
   }
 

@@ -32,6 +32,7 @@ function page(htmlLang: string, title: string, body: string): string {
 function invalidLink(res: Response): void {
   const copy = mobileAppEmailCopy().unsubscribePage;
   setPrivateHtmlHeaders(res);
+  // refusal-ok: an HTML page for a browser opening an email link
   res.status(400).type("html").send(page(
     copy.htmlLang,
     copy.invalidTitle,

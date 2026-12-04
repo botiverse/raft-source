@@ -2,6 +2,9 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState } f
 import { create } from "zustand";
 import { useIntl } from "react-intl";
 import { toast } from "@botiverse/raft-ui";
+import { showToast } from "../toastBridge";
+import { reportMessageNotFound } from "../../utils/messageNotFoundTrace";
+import { traceIdFromError } from "../../utils/requestTraceId";
 import api from "../../api/client";
 import { useAppNavigate } from "../../hooks/useAppNavigate";
 import { useChannelStore } from "../../store/channelStore";
@@ -223,14 +226,22 @@ export function useJumpToQuotedMessage(): {
         maybeFlashPassage();
         return;
       }
+      reportMessageNotFound({ surface: "quote_jump", messageId, shown: true, trigger: "quote_jump" });
       toast.info(formatMessage({ id: "message.quoteReply.originalUnavailable" }));
     } catch (error) {
       if (useServerStore.getState().serverEpoch !== serverEpoch) return;
       const status = (error as { response?: { status?: number } }).response?.status;
+      // refusal-ok: status only: one uniform 404 (no reason, by design).
       if (status === 404) {
         // Uniform non-leaking feedback across missing / deleted / private / DM /
-        // other-server / Free history-window 404s.
-        toast.info(formatMessage({ id: "message.quoteReply.originalUnavailable" }));
+        // other-server / Free history-window 404s; the request's trace id under it (bug #555).
+        reportMessageNotFound({ surface: "quote_jump", messageId, error, shown: true, trigger: "quote_jump" });
+        const traceId = traceIdFromError(error);
+        showToast({
+          title: formatMessage({ id: "message.quoteReply.originalUnavailable" }),
+          type: "info",
+          ...(traceId ? { data: { traceId } } : {}),
+        });
         return;
       }
       toast.error(formatMessage({ id: "message.messageItem.linkResolutionUnavailable" }));

@@ -99,7 +99,7 @@ test("one request per connection, another per change of this server, and only th
     socket.emitServerMessage(changed("server-test"));
     await tick();
     assert.deepEqual(socket.requests(), ["req-1", "req-2"], "a burst of changes asks once");
-    socket.emitServerMessage(answer("req-1", "server-test", { taskConversations: true }));
+    socket.emitServerMessage(answer("req-1", "server-test", { vaultApp: true }));
     socket.emitServerMessage(answer("req-2", "server-test", { reminderApp: true }));
     await tick();
     assert.deepEqual(applied, [{ enabledApps: ["artifacts"] }, { reminderApp: true }]);

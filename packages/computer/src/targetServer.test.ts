@@ -174,3 +174,50 @@ test("resolveTargetServerId: NOT_ATTACHED error renders canonical `/<slug>` form
     assert.match(cap.text(), /\/alpha/);
   });
 });
+
+// Attached to server B; server A's state was archived after A revoked this Computer. Asking for A must not say
+// "attach it" (output.ts would make that the Next: line): attach makes a new machine and strands A's agents.
+async function archiveRevokedServer(home: string, serverId: string, serverSlug: string): Promise<void> {
+  const dir = join(home, "computer", "servers", serverId);
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "runner.state.json.unlinked-20261121T090000Z-ab12cd34.bak"), JSON.stringify({
+    kind: "computer-attachment",
+    serverId,
+    serverSlug,
+    serverMachineId: `cm-${serverId}`,
+    apiKey: "sk_computer_ARCHIVED-MUST-NOT-PRINT",
+  }));
+}
+
+test("resolveTargetServerId: a slug attached before (archived) says so instead of suggesting attach", async () => {
+  await withHome(async (home) => {
+    await writeAttach(home, SERVER_B, "beta");
+    await archiveRevokedServer(home, SERVER_A, "alpha");
+    const cap = captureOut();
+    try {
+      await assert.rejects(() => resolveTargetServerId({ server: "/alpha" }), (e) => e instanceof CliExit);
+    } finally {
+      cap.restore();
+    }
+    const out = cap.text();
+    assert.match(out, /NOT_ATTACHED/);
+    assert.match(out, new RegExp(`previously attached to /alpha \\(server ${SERVER_A}\\) as Computer cm-${SERVER_A}`));
+    assert.match(out, /Next: raft-computer setup \/alpha/);
+    assert.doesNotMatch(out, /raft-computer attach/);
+    assert.equal(out.includes("sk_computer_ARCHIVED"), false);
+  });
+});
+
+test("resolveTargetServerId: nothing attached but archived history → NO_ATTACHMENT with history, no attach", async () => {
+  await withHome(async (home) => {
+    await archiveRevokedServer(home, SERVER_A, "alpha");
+    const cap = captureOut();
+    try {
+      await assert.rejects(() => resolveTargetServerId({ server: "/alpha" }), (e) => e instanceof CliExit);
+    } finally {
+      cap.restore();
+    }
+    assert.match(cap.text(), /NO_ATTACHMENT.*No server attachments now\. This machine was previously attached to \/alpha/);
+    assert.doesNotMatch(cap.text(), /raft-computer attach/);
+  });
+});

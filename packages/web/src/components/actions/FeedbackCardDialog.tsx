@@ -13,6 +13,7 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  helperText,
 } from "@botiverse/raft-ui";
 import type { ActionCardMetadata, FeedbackSubmitType } from "@botiverse/raft-shared";
 import api from "../../api/client";
@@ -91,7 +92,7 @@ export function FeedbackCardDialog({
         )}
       >
         <DialogBody className="grid gap-4">
-          <DialogDescription>{formatMessage({ id: "actionCard.feedback.dialogDescription" })}</DialogDescription>
+          <DialogDescription>{helperText(formatMessage({ id: "actionCard.feedback.dialogDescription" }), { why: "audience", about: "feedback" })}</DialogDescription>
           <FeedbackCardFields form={form} copy={copy} />
         </DialogBody>
         <DialogActions as={DialogFooter}>

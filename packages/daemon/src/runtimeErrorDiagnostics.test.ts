@@ -2,14 +2,19 @@ import assert from "node:assert/strict";
 import {
   buildRuntimeErrorActivityDiagnostic,
   buildRuntimeErrorDiagnosticEnvelope,
+  buildRuntimeStderrTraceAttrs,
+  classifyRuntimeStderr,
   credentialInvalidReasonOf,
   formatRuntimeBillingExhaustedMessage,
+  formatRuntimeImmediateStartFailureMessage,
   formatRuntimeInputTooLargeMessage,
   formatRuntimeLoginRequiredMessage,
   formatRuntimePlanAccessMessage,
   formatRuntimeStartTimeoutMessage,
+  isGenericRuntimeErrorFallbackMessage,
   isRuntimePlanAccessErrorText,
   buildBoundedVisibleCrashDetail,
+  MAX_RUNTIME_ERROR_STDERR_EXCERPT_CHARS,
   MAX_VISIBLE_CRASH_DETAIL_CHARS,
   scrubRuntimeErrorDiagnosticText,
   runtimeErrorTraceClassAttrs,
@@ -825,4 +830,85 @@ test("Antigravity's model, capacity, network and cut-off-reply wording gets a cl
   // A used-up quota stays with the provider-limit path, and an account Google disabled stays unclassified.
   assert.equal(classOf("Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 160h1m46s."), "RuntimeError");
   assert.equal(classOf("Antigravity error: This service has been disabled in this account for violation of Terms of Service."), "RuntimeError");
+});
+
+test("#triage:#601 classifyRuntimeStderr runs the existing classifier on stderr and scrubs excerpts", () => {
+  assert.equal(classifyRuntimeStderr([]), null);
+  assert.equal(classifyRuntimeStderr(["   ", "\n"]), null);
+
+  const auth = classifyRuntimeStderr([
+    "(node:42) ExperimentalWarning: SQLite is an experimental feature",
+    "Error: Not logged in at /Users/alice/.claude.json with Bearer sk-ant-secret1234567890",
+  ]);
+  assert.ok(auth);
+  assert.equal(auth.stderrClass, "AuthError");
+  assert.equal(auth.errorClass, "AuthError");
+  assert.equal(auth.stderrReason, "auth_failed");
+  assert.equal(auth.requiredAction, "user_reauth");
+  assert.equal(auth.lineCount, 2);
+  assert.equal(auth.stderrExcerpt.includes("[REDACTED_PATH]"), true);
+  assert.equal(auth.stderrExcerpt.includes("Bearer [REDACTED_TOKEN]"), true);
+  assert.equal(auth.stderrExcerpt.includes("alice"), false);
+  assert.equal(auth.stderrExcerpt.includes("sk-ant-secret1234567890"), false);
+
+  const traceAttrs = buildRuntimeStderrTraceAttrs(auth);
+  assert.equal(traceAttrs.spanAttrs.stderr_present, true);
+  assert.equal(traceAttrs.spanAttrs.stderr_class, "AuthError");
+  assert.equal(traceAttrs.spanAttrs.stderr_reason, "auth_failed");
+  assert.equal(Object.hasOwn(traceAttrs.spanAttrs, "stderr_excerpt"), false);
+  assert.equal(traceAttrs.eventAttrs.stderr_excerpt, auth.stderrExcerpt);
+
+  const emptyAttrs = buildRuntimeStderrTraceAttrs(null);
+  assert.deepEqual(emptyAttrs.spanAttrs, { stderr_present: false, stderr_lines_count: 0 });
+  assert.deepEqual(emptyAttrs.eventAttrs, { stderr_present: false, stderr_lines_count: 0 });
+
+  // Truncation boundary.
+  const longStderr = classifyRuntimeStderr(["x".repeat(MAX_RUNTIME_ERROR_STDERR_EXCERPT_CHARS + 500)]);
+  assert.ok(longStderr);
+  assert.equal(longStderr.stderrExcerpt.length, MAX_RUNTIME_ERROR_STDERR_EXCERPT_CHARS);
+  assert.equal(longStderr.stderrExcerptTruncated, true);
+
+  // Priority & recency: closed-class error beats an earlier open PascalCase `*Error`,
+  // and newest matching line wins over older ones.
+  const closedBeatsOpen = classifyRuntimeStderr([
+    "ConfigParseError: ignoring deprecated field",
+    "Error: ECONNRESET while connecting to API",
+  ]);
+  assert.ok(closedBeatsOpen);
+  assert.equal(closedBeatsOpen.stderrClass, "ProviderConnectionError");
+  assert.equal(closedBeatsOpen.errorClass, "ProviderConnectionError");
+
+  // Budget limit exceeded classifies as RateLimitError consistently with isRuntimeUsageLimitText.
+  const budget = classifyRuntimeStderr(["API Error: budget limit exceeded"]);
+  assert.ok(budget);
+  assert.equal(budget.stderrClass, "RateLimitError");
+  assert.equal(budget.stderrReason, "rate_limited");
+});
+
+test("#triage:#601 formatRuntimeImmediateStartFailureMessage and generic fallback detection", () => {
+  assert.equal(isGenericRuntimeErrorFallbackMessage(""), true);
+  assert.equal(isGenericRuntimeErrorFallbackMessage("Execution failed"), true);
+  assert.equal(isGenericRuntimeErrorFallbackMessage("Unknown error"), true);
+  assert.equal(isGenericRuntimeErrorFallbackMessage("MCP server failed"), false);
+
+  const claudeBare = formatRuntimeImmediateStartFailureMessage("claude");
+  assert.equal(
+    claudeBare,
+    "Claude Code failed immediately after starting without returning a reason. Run `claude` on this machine to check login and usage limits, then retry.",
+  );
+
+  const claudeWithStderr = formatRuntimeImmediateStartFailureMessage("claude", {
+    stderrDetail: "Fatal: corrupt config at /Users/alice/.claude/settings.json",
+  });
+  assert.match(claudeWithStderr, /Claude Code failed immediately after starting \(Fatal: corrupt config at \[REDACTED_PATH\]\)\./);
+  assert.match(claudeWithStderr, /Run `claude` on this machine to check login and usage limits, then retry\./);
+  assert.equal(claudeWithStderr.includes("alice"), false);
+
+  const claudeCustom = formatRuntimeImmediateStartFailureMessage("claude", { customClaudeProvider: true });
+  assert.match(claudeCustom, /custom Claude provider API key\/API URL/);
+  assert.match(claudeCustom, /`claude`/);
+
+  assert.match(formatRuntimeImmediateStartFailureMessage("codex"), /Run `codex` on this machine/);
+  assert.match(formatRuntimeImmediateStartFailureMessage("antigravity"), /Run `agy` on this machine/);
+  assert.match(formatRuntimeImmediateStartFailureMessage("builtin"), /provider credentials and usage limits/);
 });

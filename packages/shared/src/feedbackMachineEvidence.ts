@@ -280,7 +280,11 @@ export function parseFeedbackMachineState(raw: unknown): FeedbackMachineState {
  * agent's daemon trace events; see feedbackAgentEventTail.ts. Also filed
  * outside trace-bundles/ and never ingested as traces.
  */
-export const FEEDBACK_ATTACHMENT_KINDS = ["session_transcript", "machine_log_tail", "machine_evidence", "transcript_outcome", "agent_event_tail"] as const;
+/**
+ * `computer_diagnostics_bundle` (#132): the Computer diagnostics zip; see
+ * feedbackDiagnosticsBundle.ts. Filed outside trace-bundles/, never ingested.
+ */
+export const FEEDBACK_ATTACHMENT_KINDS = ["session_transcript", "machine_log_tail", "machine_evidence", "transcript_outcome", "agent_event_tail", "computer_diagnostics_bundle"] as const;
 export type FeedbackAttachmentKind = (typeof FEEDBACK_ATTACHMENT_KINDS)[number];
 
 export function isFeedbackAttachmentKind(value: unknown): value is FeedbackAttachmentKind {

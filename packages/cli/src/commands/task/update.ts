@@ -18,9 +18,10 @@ import {
   reviewerIsolationOption,
   type ReviewerIsolationOpts,
 } from "../reviewerIsolation";
-import { formatTaskStatusUpdated } from "./_format";
+import { formatTaskStatusUpdated, formatWorkerTaskNotice } from "./_format";
 import { NO_TASK_NAMED_MESSAGE, resolveTaskAddress, TASK_REF_ARGUMENT } from "./_taskAddress";
 import { writeAttachedUnseen, exitIfHeldTaskWrite } from "../freshness/_taskHold";
+import { defineTaskWrite, runTaskWrite, taskViewCheck, taskWriteFlags } from "./_taskWriteContinuation";
 
 const STATUSES = ["backlog", "todo", "in_progress", "in_review", "done", "closed"] as const;
 type Status = (typeof STATUSES)[number];
@@ -102,6 +103,62 @@ function checkedReason(status: Status, raw: string | undefined): { reason?: stri
   return reason ? { reason } : {};
 }
 
+/** `raft task update`'s request and what it prints for the response; held in the continuation pilot, a question (_taskWriteContinuation.ts). */
+export const TASK_UPDATE_WRITE = defineTaskWrite({
+  name: "task update",
+  action: "task_update",
+  verb: "update",
+  async send(ctx, agentContext, body: AgentApiTaskUpdateStatusBody) {
+    const agentApi = createAgentApiSurfaceClient(ctx.createApiClient(agentContext));
+    try {
+      return await agentApi.tasks.updateStatus(body);
+    } catch (err) {
+      if (body.freshnessContextMode === "withheld") {
+        throw new CliError({
+          code: "UPDATE_FAILED",
+          message: "Reviewer-isolation task update failed; upstream response detail was withheld.",
+          cause: err,
+        });
+      }
+      throw err;
+    }
+  },
+  finish(ctx, agentId, body, res) {
+    const reviewerIsolation = body.freshnessContextMode === "withheld";
+    const status = body.status;
+    if (!res.ok) {
+      const rateLimited = rateLimitedResponseError(res);
+      if (rateLimited) throw rateLimited;
+      throw new CliError({
+        code: res.status >= 500 ? "SERVER_5XX" : "UPDATE_FAILED",
+        message: reviewerIsolation
+          ? `Reviewer-isolation task update failed (HTTP ${res.status}); upstream error detail was withheld.`
+          : res.error ?? `HTTP ${res.status}`,
+      });
+    }
+    if (!res.data) {
+      throw new CliError({
+        code: "INVALID_JSON_RESPONSE",
+        message: "Agent API taskUpdateStatus returned an empty response body",
+      });
+    }
+    exitIfHeldTaskWrite(ctx, agentId, "task_update", body, res.data, { reviewerIsolation });
+    // What the server stored (older servers omit it: the request). A task v2
+    // task asked for in_review stores in_progress.
+    // Worker v1: a Worker that marked its own task done is told how to end, in place of the usual line (the daemon's text).
+    const workerNotice = "workerNotice" in res.data && typeof res.data.workerNotice === "string" ? res.data.workerNotice : null;
+    writeText(ctx.io, workerNotice !== null ? formatWorkerTaskNotice(workerNotice) : formatTaskStatusUpdated(body.task_number, res.data.status ?? status, res.data.taskRef, status, res.data.resultTo), NL);
+    writeAttachedUnseen(ctx, agentId, res.data);
+  },
+  rerun: (body) => `raft task update ${taskWriteFlags([
+    ["--target", body.channel],
+    ["--number", body.task_number],
+    ["--status", body.status],
+    ["--reason", body.reason],
+  ])}`,
+  check: (body) => taskViewCheck(body),
+});
+
 export const taskUpdateCommand = defineCommand(
   {
     name: "update",
@@ -125,45 +182,9 @@ export const taskUpdateCommand = defineCommand(
   async (ctx, refArg: string | undefined, opts: Partial<UpdateOpts> = {}) => {
     const { channel, taskNumber, status, reason } = validateUpdateOpts(refArg, opts);
     const agentContext = ctx.loadAgentContext();
-    const client = ctx.createApiClient(agentContext);
     const body: AgentApiTaskUpdateStatusBody = { channel, task_number: taskNumber, status, ...(reason ? { reason } : {}) };
-    const reviewerIsolation = reviewerIsolationEnabled(opts, ctx.env);
-    if (reviewerIsolation) body.freshnessContextMode = "withheld";
-    const agentApi = createAgentApiSurfaceClient(client);
-    let res;
-    try {
-      res = await agentApi.tasks.updateStatus(body);
-    } catch (err) {
-      if (reviewerIsolation) {
-        throw new CliError({
-          code: "UPDATE_FAILED",
-          message: "Reviewer-isolation task update failed; upstream response detail was withheld.",
-          cause: err,
-        });
-      }
-      throw err;
-    }
-    if (!res.ok) {
-      const rateLimited = rateLimitedResponseError(res);
-      if (rateLimited) throw rateLimited;
-      throw new CliError({
-        code: res.status >= 500 ? "SERVER_5XX" : "UPDATE_FAILED",
-        message: reviewerIsolation
-          ? `Reviewer-isolation task update failed (HTTP ${res.status}); upstream error detail was withheld.`
-          : res.error ?? `HTTP ${res.status}`,
-      });
-    }
-    if (!res.data) {
-      throw new CliError({
-        code: "INVALID_JSON_RESPONSE",
-        message: "Agent API taskUpdateStatus returned an empty response body",
-      });
-    }
-    exitIfHeldTaskWrite(ctx, agentContext.agentId, "task_update", body, res.data, { reviewerIsolation });
-    // What the server stored (older servers omit it: the request). A task v2
-    // task asked for in_review stores in_progress.
-    writeText(ctx.io, formatTaskStatusUpdated(taskNumber, res.data.status ?? status, res.data.taskRef, status), NL);
-    writeAttachedUnseen(ctx, agentContext.agentId, res.data);
+    if (reviewerIsolationEnabled(opts, ctx.env)) body.freshnessContextMode = "withheld";
+    await runTaskWrite(ctx, agentContext, TASK_UPDATE_WRITE, body);
   },
 );
 

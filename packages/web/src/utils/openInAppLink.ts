@@ -1,4 +1,4 @@
-import { isHostShell } from "../embed";
+import { isRaftNativeWebView } from "../embed/nativeWebView";
 import { isInstalledWebApp } from "./clientPlatformHint";
 import { isElectronDesktopShell } from "./desktopShell";
 import { detectDesktopOs } from "./desktopDownload";
@@ -53,14 +53,14 @@ type NavigatorLike = { userAgent?: string; platform?: string; maxTouchPoints?: n
 
 /**
  * A phone's own browser (Safari, Chrome, ...): not a computer, not a chat
- * app's in-app browser (frame a covers those), not Raft's host shell, Raft
- * Desktop or the web installed as an app.
+ * app's in-app browser (frame a covers those), not Raft's native WebViews,
+ * Raft Desktop or the web installed as an app.
  */
 export function isPhoneBrowser(
   nav: NavigatorLike = typeof navigator === "undefined" ? undefined : navigator,
 ): boolean {
   if (typeof window === "undefined" || !nav) return false;
-  if (isHostShell() || isElectronDesktopShell() || isInstalledWebApp()) return false;
+  if (isRaftNativeWebView() || isElectronDesktopShell() || isInstalledWebApp()) return false;
   if (detectDesktopOs(nav as Parameters<typeof detectDesktopOs>[0]) !== null) return false;
   const userAgent = nav.userAgent ?? "";
   if (isEmbeddedBrowserUserAgent(userAgent)) return false;

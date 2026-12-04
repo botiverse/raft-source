@@ -3,9 +3,16 @@
  * App. Shared by the agents API (PUT /api/mcp/connections/:connectionId/agents) and a personal
  * sign-in's callback (intent.agentIds), so both apply the same checks at the moment of the write.
  *
- * - The Connection is the owner's personal one and the owner may still hold one (the Server flag on,
- *   a member who is not a guest: personalOwnerRefusal). The App's members_can_connect is NOT asked:
- *   turning it off stops new Connections only (Q26), so the owner keeps choosing agents for theirs.
+ * - The Connection is the owner's personal one and the owner may still hold one (a member who is not
+ *   a guest, account not retired). The App's members_can_connect is NOT asked: turning it off stops
+ *   new Connections only (Q26), so the owner keeps choosing agents for theirs.
+ * - ADDING an Agent needs more, since a grant takes the Agent off any shared account (RFC 087 §5:
+ *   an unusable personal account is refused, never replaced):
+ *   - the Server flag `mcp_personal_accounts` on. Off, taking Agents back still works, so the kill
+ *     switch never strands an Agent on an account its owner can no longer manage;
+ *   - the Connection usable now (`ready`, authorized for the App's current endpoint): giving an
+ *     expired or signed-out account would only get the Agent refused
+ *     (`managed_mcp_connection_not_usable`). Taking Agents back is always allowed.
  * - An Agent may be any Agent on the Server the owner can find (agentFindableBy): their own personal
  *   assistant, never someone else's. Deleted Agents are not on the Server.
  * - One personal grant per Agent and App (the table's key): giving an Agent that uses another
@@ -22,8 +29,18 @@ import { agentFindableBy } from "./agentMemberListPolicy";
 import { bumpAgentConfigRevision } from "./agentConfigRevision";
 import { recordMcpConnectionAudit } from "./managedMcpConnectionAudit";
 import type { PersonalGrantNotice } from "./managedMcpAccountNotices";
-import { PERSONAL_ACCOUNT_REFUSAL_MESSAGES, personalOwnerRefusal } from "./managedMcpPersonalAccounts";
+import { connectionAudienceMatches } from "./managedMcpConnectionAudience";
+import {
+  isNonGuestMemberRole,
+  liveServerMemberRole,
+  mcpPersonalAccountsEnabled,
+  PERSONAL_ACCOUNT_REFUSAL_MESSAGES,
+} from "./managedMcpPersonalAccounts";
 import { ManagedMcpServiceError, resolveAdmittedConnectionCardsForApp } from "./managedMcpService";
+
+/** Refusing to give agents a personal Connection that can't be used now (`managed_mcp_connection_not_usable`). */
+export const PERSONAL_UNUSABLE_GRANT_MESSAGE =
+  "This account needs signing in again before agents can use it. Sign in again, then choose its agents.";
 
 /** At most this many Agents in one write. */
 export const MAX_AGENTS_PER_WRITE = 100;
@@ -88,13 +105,15 @@ export interface PersonalGrantsWrite {
    * `replace`: the Connection is given to exactly these Agents (the agents API).
    * `add`: these are added, the others kept; Agents the owner can no longer give it to are skipped,
    * never failing the write (a sign-in's callback: the sign-in itself stands).
+   * `remove`: only these Agents are taken off this Connection, leaving every other grant intact
+   * (DELETE /api/mcp/connections/:connectionId/agents/:agentId).
    */
-  mode: "replace" | "add";
+  mode: "replace" | "add" | "remove";
   /**
    * An Agent the owner can't give it to (unknown, deleted, someone else's personal assistant):
    * `refuse` fails the write with `managed_mcp_agent_not_found`, `skip` leaves it out. Defaults:
-   * `refuse` for `replace`, `skip` for `add` (the sign-in's callback). The Connect card's choice
-   * (PUT /api/mcp/connections/:connectionId/agents/:agentId) is an `add` that refuses.
+   * `refuse` for `replace` and `remove`, `skip` for `add` (the sign-in's callback). The Connect
+   * card's choice (PUT /api/mcp/connections/:connectionId/agents/:agentId) is an `add` that refuses.
    */
   onUnavailable?: "refuse" | "skip";
   via: "agents_api" | "sign_in";
@@ -130,27 +149,33 @@ export async function writePersonalGrants(
   if (connection.ownerKind !== "personal" || connection.ownerUserId !== input.actorUserId) {
     throw new ManagedMcpServiceError("Only the person whose own account this is can choose its agents.", "managed_mcp_connection_forbidden");
   }
-  const refusal = await personalOwnerRefusal(tx, { serverId: input.serverId, userId: input.actorUserId });
-  if (refusal) throw new ManagedMcpServiceError(PERSONAL_ACCOUNT_REFUSAL_MESSAGES[refusal], refusal);
+  if (!isNonGuestMemberRole(await liveServerMemberRole(tx, input.serverId, input.actorUserId))) {
+    throw new ManagedMcpServiceError(PERSONAL_ACCOUNT_REFUSAL_MESSAGES.managed_mcp_personal_not_member, "managed_mcp_personal_not_member");
+  }
 
   const [app] = await tx
-    .select({ id: managedMcpServers.id, name: managedMcpServers.name })
+    .select({ id: managedMcpServers.id, name: managedMcpServers.name, endpointUrl: managedMcpServers.endpointUrl, authMode: managedMcpServers.authMode })
     .from(managedMcpServers)
     .where(and(eq(managedMcpServers.id, connection.mcpServerId), eq(managedMcpServers.serverId, input.serverId)))
-    .for("update");
+    .for("no key update");
   if (!app) throw new ManagedMcpServiceError("MCP App not found", "managed_mcp_server_not_found");
   // Read again under the App's lock, and held: a delete that committed since the first read answers
   // as an unknown Connection here (not a failed insert), and one that starts now waits for this write
   // (deleteMcpConnection locks the App row first too).
   const [held] = await tx
-    .select({ id: managedMcpCredentials.id })
+    .select({
+      id: managedMcpCredentials.id,
+      authStatus: managedMcpCredentials.authStatus,
+      authorizedEndpointUrl: managedMcpCredentials.authorizedEndpointUrl,
+    })
     .from(managedMcpCredentials)
     .where(eq(managedMcpCredentials.id, connection.id))
     .for("share");
   if (!held) throw new ManagedMcpServiceError("MCP connection not found", "managed_mcp_connection_not_found");
 
   const asked = [...new Set(input.agentIds)];
-  const visible = (input.onUnavailable ?? (input.mode === "replace" ? "refuse" : "skip")) === "refuse"
+  const removing = input.mode === "remove";
+  const visible = (input.onUnavailable ?? (input.mode === "add" ? "skip" : "refuse")) === "refuse"
     ? await requireAgentsVisibleTo(tx, input.serverId, input.actorUserId, asked)
     : await loadAgentsVisibleTo(tx, input.serverId, input.actorUserId, asked);
   const wanted = asked.filter((agentId) => visible.has(agentId));
@@ -162,8 +187,22 @@ export async function writePersonalGrants(
     .map((row) => row.agentId);
   const currentSet = new Set(current);
   const wantedSet = new Set(wanted);
-  const added = wanted.filter((agentId) => !currentSet.has(agentId));
-  const removed = input.mode === "replace" ? current.filter((agentId) => !wantedSet.has(agentId)) : [];
+  const added = removing ? [] : wanted.filter((agentId) => !currentSet.has(agentId));
+  const removed = removing
+    ? current.filter((agentId) => wantedSet.has(agentId))
+    : input.mode === "replace"
+      ? current.filter((agentId) => !wantedSet.has(agentId))
+      : [];
+  // Only giving it to more Agents is gated; taking Agents back never is (see the header).
+  if (added.length > 0) {
+    if (!await mcpPersonalAccountsEnabled(input.serverId, tx)) {
+      throw new ManagedMcpServiceError(PERSONAL_ACCOUNT_REFUSAL_MESSAGES.managed_mcp_personal_accounts_off, "managed_mcp_personal_accounts_off");
+    }
+    // Read under the App's lock with the Connection held, as admission would judge it now.
+    if (held.authStatus !== "ready" || !connectionAudienceMatches(held, app)) {
+      throw new ManagedMcpServiceError(PERSONAL_UNUSABLE_GRANT_MESSAGE, "managed_mcp_connection_not_usable");
+    }
+  }
 
   // The grants the added Agents hold on this App now, on another Connection: what a move replaces.
   const replaced = added.length === 0 ? [] : await tx
@@ -224,7 +263,12 @@ export async function writePersonalGrants(
     if (added.length > 0) await resolveAdmittedConnectionCardsForApp(tx, { serverId: input.serverId, mcpServerId: app.id, userId: input.actorUserId }, closedCards);
   }
   const movedBy = new Map(moved.map((move) => [move.agentId, { ownerUserId: move.fromOwnerUserId, connectionId: move.fromConnectionId }]));
-  const after = input.mode === "replace" ? wanted : [...new Set([...current, ...added])];
+  const removedSet = new Set(removed);
+  const after = input.mode === "replace"
+    ? wanted
+    : removing
+      ? current.filter((agentId) => !removedSet.has(agentId))
+      : [...new Set([...current, ...added])];
   return {
     appId: app.id,
     agentIds: after,

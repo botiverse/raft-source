@@ -1,4 +1,4 @@
-import { Button, CopyableCode, CopyableCodeAction, CopyableCodeRoot, Dialog, DialogBody, DialogClose, DialogFooter, DialogHeader, DialogTitle, Field, FieldDescription, FieldError, FieldLabel, Input, Spinner, TextLink, TextLinkExternalIcon } from "@botiverse/raft-ui";
+import { Button, CopyableCode, CopyableCodeAction, CopyableCodeRoot, Dialog, DialogBody, DialogClose, DialogFooter, DialogHeader, DialogTitle, Field, FieldDescription, FieldError, FieldLabel, Input, Spinner, Text, TextLink, TextLinkExternalIcon, helperText } from "@botiverse/raft-ui";
 import { ChoiceList } from "@botiverse/raft-ui/wip";
 import { RUNTIME_AUTH_LOGIN_REGION_CHOICES, getRuntimeDisplayName } from "@botiverse/raft-shared";
 import type { RuntimeAuthAccount, RuntimeAuthLoginEvent, RuntimeAuthLoginId, RuntimeAuthLoginRegion, RuntimeAuthLoginResult, RuntimeAuthRuntime } from "@botiverse/raft-shared";
@@ -9,6 +9,7 @@ import type { ChangeEvent, FormEvent } from "react";
 import { useIntl } from "react-intl";
 import type { MessageId } from "../../i18n/messages/en";
 import { runtimeAuthRequestError } from "../../utils/runtimeAuthClient";
+import { refusalSentenceOf } from "../../utils/apiErrorResponse";
 import type { RuntimeAuthClient, RuntimeAuthLoginEventMessage, RuntimeAuthLoginResultMessage } from "../../utils/runtimeAuthClient";
 import Banner from "../../components/ui/Banner";
 import { DialogActions, DialogCommit, NarrowDialogContent } from "../../components/ui/NarrowDialog";
@@ -36,18 +37,23 @@ const REGION_LABEL: Record<RuntimeAuthLoginRegion, MessageId> = {
 interface SignInFailure {
   messageId: MessageId;
   retryable: boolean;
+  /** A refused request's own sentence, shown instead of `messageId` (refusalSentenceOf). */
+  sentence?: string | null;
 }
 
 /** The start request was refused. */
-function startFailure(status: number | null, code: string | null): SignInFailure {
-  if (code === "computer_offline") return { messageId: "machine.runtimeAuth.error.computerOffline", retryable: true };
-  if (code === "computer_upgrade_required") return { messageId: "machine.runtimeAuth.upgradeRequired", retryable: false };
-  if (code === "computer_not_attached") return { messageId: "machine.runtimeAuth.notAttached", retryable: false };
-  if (code === "login_in_progress") return { messageId: "machine.runtimeAuth.error.busy", retryable: true };
-  if (code === "rate_limited" || status === 429) return { messageId: "machine.runtimeAuth.error.rateLimited", retryable: true };
-  if (status === 403) return { messageId: "machine.runtimeAuth.error.forbidden", retryable: false };
-  if (status === 404) return { messageId: "machine.runtimeAuth.error.notFound", retryable: false };
-  return { messageId: "machine.runtimeAuth.error.startFailed", retryable: true };
+function startFailure(error: unknown): SignInFailure {
+  const { status, code } = runtimeAuthRequestError(error);
+  const sentence = refusalSentenceOf(error);
+  // Listed codes decide whether starting again could help; refusal-ok: else by status (429 again
+  // later, 403/404 not here). login_in_progress / rate_limited only picked wording: the sentence.
+  if (code === "computer_offline") return { messageId: "machine.runtimeAuth.error.computerOffline", retryable: true, sentence };
+  if (code === "computer_upgrade_required") return { messageId: "machine.runtimeAuth.upgradeRequired", retryable: false, sentence };
+  if (code === "computer_not_attached") return { messageId: "machine.runtimeAuth.notAttached", retryable: false, sentence };
+  if (status === 429) return { messageId: "machine.runtimeAuth.error.rateLimited", retryable: true, sentence };
+  if (status === 403) return { messageId: "machine.runtimeAuth.error.forbidden", retryable: false, sentence };
+  if (status === 404) return { messageId: "machine.runtimeAuth.error.notFound", retryable: false, sentence };
+  return { messageId: "machine.runtimeAuth.error.startFailed", retryable: true, sentence };
 }
 
 /** The Computer ended the login without signing in. */
@@ -263,8 +269,7 @@ export function RuntimeSignInDialog({
       if (attemptRef.current !== attempt) return;
       earlyRef.current = null;
       if (!mountedRef.current) return;
-      const { status, code } = runtimeAuthRequestError(error);
-      dispatch({ type: "failed", failure: startFailure(status, code) });
+      dispatch({ type: "failed", failure: startFailure(error) });
     });
   }, [apply, cancelLogin, client, machineId, oauthMethod, providerId, runtime, serverId]);
 
@@ -347,7 +352,8 @@ export function RuntimeSignInDialog({
     }, (error: unknown) => {
       // Only the status and the server's code are read: never the request or the value.
       const { status, code: errorCode } = runtimeAuthRequestError(error);
-      if (errorCode === "invalid_code" || status === 400) {
+      // refusal-ok: a 400 is the code refused (invalid_code only names it), a 404 the login gone.
+      if (status === 400) {
         dispatch({ type: "codeState", state: "invalid" });
       } else if (status === 404) {
         releaseLogin();
@@ -371,6 +377,9 @@ export function RuntimeSignInDialog({
   // Pi's pasted step is ours to word (its prompt's own message is pi's English), and so is
   // OpenCode's (its provider's English); the others keep theirs.
   const pastesAddress = provider?.paste === "address";
+  // Pi's landing page that won't load is a failure the line gets past (helper text,
+  // recovery); every other line is the step itself, what to paste (body text).
+  const addressRecovery = Boolean(provider) && runtime === "pi" && pastesAddress;
   const codeHint = provider
     ? formatMessage({ id: runtime === "pi" ? (pastesAddress ? "machine.runtimeAuth.pi.paste.addressHint" : "machine.runtimeAuth.pi.paste.codeHint") : "machine.runtimeAuth.signIn.codeHint" })
     : state.codePrompt?.message ?? formatMessage({ id: runtime === "antigravity" ? "machine.runtimeAuth.signIn.codeHintAntigravity" : "machine.runtimeAuth.signIn.codeHint" });
@@ -418,7 +427,7 @@ export function RuntimeSignInDialog({
             </Banner>
           ) : state.failure ? (
             <Banner intent="warning" withIcon data-testid="runtime-sign-in-failed">
-              {formatMessage({ id: failureMessageFor(runtime, provider !== undefined, state.failure.messageId) }, { runtime: runtimeName, computer })}
+              {state.failure.sentence ?? formatMessage({ id: failureMessageFor(runtime, provider !== undefined, state.failure.messageId) }, { runtime: runtimeName, computer })}
             </Banner>
           ) : !state.started ? (
             <div className="flex items-center gap-2 text-subhead text-foreground-muted" role="status">
@@ -502,7 +511,9 @@ export function RuntimeSignInDialog({
                         {formatMessage({ id: state.codeState === "invalid" ? "machine.runtimeAuth.signIn.codeInvalid" : "machine.runtimeAuth.signIn.codeRetry" })}
                       </FieldError>
                     ) : (
-                      <FieldDescription data-testid="runtime-sign-in-code-hint">{codeHint}</FieldDescription>
+                      addressRecovery
+                        ? <FieldDescription data-testid="runtime-sign-in-code-hint">{helperText(codeHint, { why: "recovery", about: "runtime sign-in" })}</FieldDescription>
+                        : <Text.Sans size="small" data-testid="runtime-sign-in-code-hint">{codeHint}</Text.Sans>
                     )}
                   </Field>
                   {state.codeState === "sendFailed" ? (

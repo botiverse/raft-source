@@ -413,3 +413,115 @@ test("a delayed manual unread response cannot write into another server", async 
     assert.equal(refreshed, false);
   } finally { restoreApi(); resetStores(); }
 });
+
+const { claimChatReadOwner } = await import("../src/store/chatReadOwner");
+const { forgetManualUnread } = await import("../src/store/manualUnreadSkip");
+
+/** In channel-in (shown by a main chat panel), scrolled up, marked unread: the server answers 1 unread. */
+async function markUnreadWhileIn(postCalls: string[]) {
+  resetStores();
+  api.post = (async (url: string) => {
+    postCalls.push(url);
+    return { data: url.endsWith("/unread") ? { unreadCount: 1, maxReadSeq: 20, readStateVersion: 7 } : {} };
+  }) as typeof api.post;
+  api.get = (async () => ({ data: { channels: {} } })) as typeof api.get;
+  useMessageStore.setState({
+    currentChannelId: "channel-in",
+    messages: [{ id: "message-21", seq: 21, channelId: "channel-in", senderType: "user", senderId: "user-2", content: "hi", createdAt: new Date(0).toISOString() }],
+    hasNewer: false,
+    isNearBottom: false,
+  });
+  const release = claimChatReadOwner("channel-in", { isNearBottom: () => true, reopen: () => {} });
+  await useMessageStore.getState().markUnread("channel-in");
+  assert.equal(useMessageStore.getState().unreadCounts["channel-in"], 1);
+  return release;
+}
+
+test("a channel marked unread while in it stays unread when the person scrolls to its bottom", async () => {
+  const postCalls: string[] = [];
+  let release = () => {};
+  try {
+    release = await markUnreadWhileIn(postCalls);
+    useMessageStore.getState().setNearBottom(true);
+    useMessageStore.getState().markCurrentChannelRead();
+    assert.equal(useMessageStore.getState().unreadCounts["channel-in"], 1, "scrolling does not read it");
+    assert.deepEqual(postCalls, ["/channels/channel-in/unread"]);
+  } finally { release(); forgetManualUnread("channel-in"); restoreApi(); resetStores(); }
+});
+
+test("a channel marked unread while in it reads again once the person leaves it and comes back", async () => {
+  const postCalls: string[] = [];
+  try {
+    const release = await markUnreadWhileIn(postCalls);
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const back = claimChatReadOwner("channel-in", { isNearBottom: () => true, reopen: () => {} });
+    useMessageStore.setState({ currentChannelId: "channel-in", isNearBottom: true });
+    useMessageStore.getState().markCurrentChannelRead();
+    back();
+    assert.equal(useMessageStore.getState().unreadCounts["channel-in"], undefined, "back in it, it reads as usual");
+    assert.deepEqual(postCalls, ["/channels/channel-in/unread", "/channels/channel-in/read"]);
+  } finally { forgetManualUnread("channel-in"); restoreApi(); resetStores(); }
+});
+
+test("a chat panel remounting for the same channel (a layout switch) keeps it unread", async () => {
+  const postCalls: string[] = [];
+  let back = () => {};
+  try {
+    const release = await markUnreadWhileIn(postCalls);
+    release();
+    back = claimChatReadOwner("channel-in", { isNearBottom: () => true, reopen: () => {} });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    useMessageStore.setState({ isNearBottom: true });
+    useMessageStore.getState().markCurrentChannelRead();
+    assert.equal(useMessageStore.getState().unreadCounts["channel-in"], 1);
+  } finally { back(); forgetManualUnread("channel-in"); restoreApi(); resetStores(); }
+});
+
+test("a channel marked unread from the sidebar while on a page with no chat (settings) reads as usual once opened", async () => {
+  const postCalls: string[] = [];
+  let open = () => {};
+  try {
+    resetStores();
+    api.post = (async (url: string) => {
+      postCalls.push(url);
+      return { data: url.endsWith("/unread") ? { unreadCount: 1, maxReadSeq: 20, readStateVersion: 7 } : {} };
+    }) as typeof api.post;
+    api.get = (async () => ({ data: { channels: {} } })) as typeof api.get;
+    // Left channel-in for settings: no chat panel shows it, currentChannelId still names it.
+    useMessageStore.setState({
+      currentChannelId: "channel-in",
+      messages: [{ id: "message-21", seq: 21, channelId: "channel-in", senderType: "user", senderId: "user-2", content: "hi", createdAt: new Date(0).toISOString() }],
+      hasNewer: false,
+      isNearBottom: true,
+    });
+    await useMessageStore.getState().markUnread("channel-in");
+    assert.equal(useMessageStore.getState().unreadCounts["channel-in"], 1);
+    open = claimChatReadOwner("channel-in", { isNearBottom: () => true, reopen: () => {} });
+    useMessageStore.getState().markCurrentChannelRead();
+    assert.equal(useMessageStore.getState().unreadCounts["channel-in"], undefined, "opening it reads it");
+    assert.deepEqual(postCalls, ["/channels/channel-in/unread", "/channels/channel-in/read"]);
+  } finally { open(); forgetManualUnread("channel-in"); restoreApi(); resetStores(); }
+});
+
+test("a mark kept for the tab survives a reload only onto that channel's page", async () => {
+  const previousLocation = Object.getOwnPropertyDescriptor(globalThis, "location");
+  const reloadOn = async (pathname: string) => {
+    sessionStorage.setItem("slock_manual_unread_skip", JSON.stringify(["channel-x", "channel-y"]));
+    Object.defineProperty(globalThis, "location", { value: { pathname }, configurable: true });
+    vi.resetModules();
+    return import("../src/store/manualUnreadSkip");
+  };
+  try {
+    const onChannel = await reloadOn("/s/test/channel/channel-x");
+    assert.equal(onChannel.isManuallyUnread("channel-x"), true);
+    assert.equal(onChannel.isManuallyUnread("channel-y"), false, "a channel the page did not load on is not kept");
+    const onSettings = await reloadOn("/s/test/settings");
+    assert.equal(onSettings.isManuallyUnread("channel-x"), false);
+    assert.equal(sessionStorage.getItem("slock_manual_unread_skip"), null);
+  } finally {
+    sessionStorage.removeItem("slock_manual_unread_skip");
+    if (previousLocation) Object.defineProperty(globalThis, "location", previousLocation);
+    else delete (globalThis as { location?: unknown }).location;
+  }
+});

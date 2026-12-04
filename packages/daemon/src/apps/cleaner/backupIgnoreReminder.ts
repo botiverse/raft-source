@@ -24,6 +24,12 @@
  *   to add. A folder it marked `# keep: <folder>` is no longer named as one
  *   to check; the largest paths of a move that failed for its size are named
  *   whether or not they are marked kept, as they say why it failed.
+ * - Rides along, never a signal of its own (#27, Archer): lines of the
+ *   agent's own ignore files that a migration does not apply are named after
+ *   the names, and a named folder with several same-level siblings sharing a
+ *   prefix (`wt-a`, `wt-b`, ...) gets one pattern line to cover them
+ *   (`wt-*\/`), each only while it fits the preview. Nothing is treated as
+ *   regenerable for it: the agent still checks each folder.
  * - Withdrawal: the reminder's item is taken back at a Working → Idle
  *   transition once what it asked for is measurably done or its reasons are
  *   measurably gone (reminderSignalsCleared, namedFoldersStillMove, the
@@ -48,6 +54,7 @@ import {
   AGENT_MIGRATION_IGNORE_FILE,
   AGENT_MIGRATION_TOP_LEVEL_SKIP_MAX_BYTES,
   isNotesPath,
+  parseAgentMigrationIgnoreLine,
   readAgentMigrationTopLevelSkip,
   readAgentMigrationWalkSkip,
   readFileHead,
@@ -126,9 +133,13 @@ export const CLEANER_BACKUP_IGNORE_REMINDER_GENERIC_SUMMARY =
 const NEVER_NAMED = new Set([".raft"]);
 const PREVIEW_UNSAFE_CHARS = /[\u0000-\u001f\u007f\u0085\u2028\u2029]/g;
 
-/** `directoryNames`: the top-level folders a reminder may name (defaultScanWorkspaceRoot). */
+/**
+ * `directoryNames`: the top-level folders a reminder may name
+ * (defaultScanWorkspaceRoot); `keptDirectoryNames`: those left out of it
+ * because the agent marked them `# keep:`.
+ */
 export type CleanerWorkspaceScan =
-  | { kind: "established"; directoryNames: string[] }
+  | { kind: "established"; directoryNames: string[]; keptDirectoryNames?: string[] }
   | { kind: "not_established"; reason: "entry_limit" | "timeout" | "read_failed" };
 
 /**
@@ -599,41 +610,118 @@ function quotaReason(quota: CleanerProviderQuota): string {
  * The summary: the reasons first (as many as fit the preview cap), then
  * `names.items` in their order after `names.prefix`, at most
  * CLEANER_BACKUP_IGNORE_REMINDER_MAX_NAMED and only while they fit (never a
- * count of the rest), then `trailer` (its room is kept: it always fits after
- * the first reason). The names shown are always the first of the list, which
- * is ranked: one that does not fit, or holds a control character, ends them,
- * so a smaller folder is never shown in place of a larger one. Nothing to
- * say: the generic line.
+ * count of the rest), then each of `extras` that fits (the first of its
+ * alternatives that does, longest first), then `trailer` (its room is kept:
+ * it always fits after the first reason). The names shown are always the
+ * first of the list, which is ranked: one that does not fit, or holds a
+ * control character, ends them, so a smaller folder is never shown in place
+ * of a larger one. Nothing to say: the generic line (and the extras after it).
  */
 export function backupIgnoreReminderSummary(
   reasons: readonly string[],
   names: { prefix: string; items: readonly string[] } | null,
   trailer: string | null = null,
-): { summary: string; namedCount: number } {
+  extras: readonly (readonly string[])[] = [],
+): { summary: string; namedCount: number; extrasShown: number } {
   const maxChars = trailer ? PREVIEW_MAX_CHARS - trailer.length - 1 : PREVIEW_MAX_CHARS;
-  const withTrailer = (text: string) => (trailer ? (text ? `${text} ${trailer}` : trailer) : text);
+  const join = (left: string, right: string) => (left ? `${left} ${right}` : right);
   let head = "";
   for (const reason of reasons) {
-    const next = head ? `${head} ${reason}` : reason;
+    const next = join(head, reason);
     if (next.length > maxChars) break;
     head = next;
   }
-  const headOnly = () => ({
-    summary: (head || trailer) ? withTrailer(head) : CLEANER_BACKUP_IGNORE_REMINDER_GENERIC_SUMMARY,
-    namedCount: 0,
-  });
-  if (!names || names.items.length === 0) return headOnly();
-  const lead = head ? `${head} ${names.prefix}` : names.prefix;
-  const render = (named: readonly string[]) => `${lead}${named.join(", ")}.`;
+  let body = head;
   let named: string[] = [];
-  for (const item of names.items.slice(0, CLEANER_BACKUP_IGNORE_REMINDER_MAX_NAMED)) {
-    if (item.replace(PREVIEW_UNSAFE_CHARS, "") !== item) break;
-    const candidate = [...named, item];
-    if (render(candidate).length > maxChars) break;
-    named = candidate;
+  if (names && names.items.length > 0) {
+    const lead = join(head, names.prefix);
+    const render = (items: readonly string[]) => `${lead}${items.join(", ")}.`;
+    for (const item of names.items.slice(0, CLEANER_BACKUP_IGNORE_REMINDER_MAX_NAMED)) {
+      if (item.replace(PREVIEW_UNSAFE_CHARS, "") !== item) break;
+      const candidate = [...named, item];
+      if (render(candidate).length > maxChars) break;
+      named = candidate;
+    }
+    if (named.length > 0) body = render(named);
   }
-  if (named.length === 0) return headOnly();
-  return { summary: withTrailer(render(named)), namedCount: named.length };
+  if (!body && !trailer) body = CLEANER_BACKUP_IGNORE_REMINDER_GENERIC_SUMMARY;
+  let extrasShown = 0;
+  for (const alternatives of extras) {
+    const fitting = alternatives.find((text) => text.replace(PREVIEW_UNSAFE_CHARS, "") === text && join(body, text).length <= maxChars);
+    if (fitting === undefined) continue;
+    body = join(body, fitting);
+    extrasShown += 1;
+  }
+  return { summary: trailer ? join(body, trailer) : body, namedCount: named.length, extrasShown };
+}
+
+/** Same-level siblings sharing a prefix, at least this many, make a reminder suggest one pattern line for them. */
+export const CLEANER_PREFIX_WILDCARD_MIN_SIBLINGS = 3;
+
+/**
+ * The shared prefix of a folder name that a pattern line could cover its
+ * siblings with: up to and including the first `-`, `_` or `.` after at least
+ * one character (`wt-` of `wt-ignore-glob`), or else the name without its
+ * trailing digits (`run` of `run12`). Null: none.
+ */
+export function folderNamePrefix(name: string): string | null {
+  const separated = /^(.+?[-_.])[^]/u.exec(name);
+  if (separated) return separated[1]!;
+  const numbered = /^(.*\D)\d+$/u.exec(name);
+  return numbered ? numbered[1]! : null;
+}
+
+/**
+ * One pattern line (`wt-*\/`) for the first named top-level folder that has
+ * at least CLEANER_PREFIX_WILDCARD_MIN_SIBLINGS same-prefix folders among
+ * `directoryNames` (itself included), and how many it matches there. None
+ * when a folder with that prefix is marked `# keep:`: the line would leave it
+ * behind. Only top-level names (`name/` or `name`) are considered, and only a
+ * line the migration reader applies as a pattern.
+ */
+export function prefixWildcardSuggestion(
+  named: readonly string[],
+  directoryNames: readonly string[],
+  keptDirectoryNames: readonly string[] = [],
+): { line: string; count: number } | null {
+  for (const item of named) {
+    const name = item.replace(/\/+$/, "");
+    if (!name || name.includes("/")) continue;
+    const prefix = folderNamePrefix(name);
+    if (!prefix) continue;
+    const count = directoryNames.filter((candidate) => candidate.startsWith(prefix)).length;
+    if (count < CLEANER_PREFIX_WILDCARD_MIN_SIBLINGS) continue;
+    if (keptDirectoryNames.some((kept) => kept.startsWith(prefix))) continue;
+    const line = `${prefix}*/`;
+    if (parseAgentMigrationIgnoreLine(line, "/", true).kind !== "pattern") continue;
+    return { line, count };
+  }
+  return null;
+}
+
+/** The reminder's sentence for a prefix wildcard: one line instead of a line per folder. */
+export function prefixWildcardText(suggestion: { line: string; count: number }): string {
+  return `${suggestion.line} matches ${suggestion.count} such folders.`;
+}
+
+/** Each ignore line a not-applied sentence shows is cut to this many characters. */
+const NOT_APPLIED_LINE_MAX_CHARS = 32;
+
+/**
+ * The reminder's sentence naming ignore-file lines that are not applied, as
+ * alternatives for backupIgnoreReminderSummary: up to
+ * CLEANER_BACKUP_IGNORE_REMINDER_MAX_NAMED lines first, then fewer.
+ */
+export function notAppliedLinesTexts(lines: readonly string[]): string[] {
+  const shown = lines.slice(0, CLEANER_BACKUP_IGNORE_REMINDER_MAX_NAMED).map((line) => {
+    const chars = Array.from(line);
+    return chars.length > NOT_APPLIED_LINE_MAX_CHARS ? `${chars.slice(0, NOT_APPLIED_LINE_MAX_CHARS - 1).join("")}…` : line;
+  });
+  const texts: string[] = [];
+  for (let count = shown.length; count >= 1; count -= 1) {
+    texts.push(`Not applied (see the manual): ${shown.slice(0, count).map((line) => JSON.stringify(line)).join(", ")}.`);
+  }
+  return texts;
 }
 
 /**
@@ -666,6 +754,7 @@ export async function defaultScanWorkspaceRoot(input: {
     return {
       kind: "established",
       directoryNames: names.filter((name) => !skip(name) && !kept.has(name) && !isNotesPath(name) && !NEVER_NAMED.has(name)),
+      keptDirectoryNames: names.filter((name) => kept.has(name)),
     };
   } catch {
     return { kind: "not_established", reason: "read_failed" };

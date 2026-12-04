@@ -1,5 +1,4 @@
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { getDb } from "../db/index";
 import { agents, reminders, servers, users } from "../db/schema";
@@ -26,10 +25,6 @@ function firedOk<T extends { ok: boolean }>(result: T): Extract<T, { ok: true }>
   }
   return result as Extract<T, { ok: true }>;
 }
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 const FIXED_NOW = new Date("2026-04-20T12:00:00.000Z");
 const FIXED_CLOCK: TimeProvider = { now: () => FIXED_NOW };

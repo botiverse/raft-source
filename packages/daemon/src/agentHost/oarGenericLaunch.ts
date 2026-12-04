@@ -36,6 +36,7 @@ export interface GenericOarLaunchInput {
   model?: string | null;
   effort?: string | null;
   serviceTier?: string | null;
+  serviceTierFallback?: SessionOptions["serviceTierFallback"];
   resume?: string | null;
 }
 
@@ -65,11 +66,13 @@ export function genericOarLaunch(
     : nonEmpty(ctx.config.sessionId);
 
   let promptOption: Pick<SessionOptions, "systemPrompt" | "appendSystemPrompt"> = {};
+  let standingPromptInFirstInput = false;
   if (ctx.standingPrompt) {
     const preferred = input.standingPromptMode ?? "systemPrompt";
     const fallback = preferred === "systemPrompt" ? "appendSystemPrompt" : "systemPrompt";
     if (!refused[preferred]) promptOption = { [preferred]: ctx.standingPrompt };
     else if (!refused[fallback]) promptOption = { [fallback]: ctx.standingPrompt };
+    else standingPromptInFirstInput = true;
   }
 
   const options: SessionOptions = {
@@ -79,6 +82,7 @@ export function genericOarLaunch(
     ...(model ? { model } : {}),
     ...(effort ? { effort } : {}),
     ...(input.serviceTier && !refused.serviceTier ? { serviceTier: input.serviceTier } : {}),
+    ...(input.serviceTier && input.serviceTierFallback && !refused.serviceTier ? { serviceTierFallback: input.serviceTierFallback } : {}),
     ...(resume ? { resume } : {}),
     ...(input.managedMcp && !refused.mcpServers && !refused.mcpServerCredentials ? managedMcpSessionOptions(input.managedMcp) : {}),
     ...(!refused.endTurnProcessesOnAbort ? { endTurnProcessesOnAbort: true } : {}),
@@ -97,6 +101,7 @@ export function genericOarLaunch(
     installation,
     options,
     busyDelivery: capabilities?.steer === false ? "after_turn" : "now",
+    ...(standingPromptInFirstInput ? { standingPromptInFirstInput: true as const } : {}),
   };
 }
 
@@ -293,6 +298,18 @@ export async function preparePiOarLaunch(
     throw new OarLaunchDeclined("pi_installation_unavailable", `OAR Pi installation is ${installation.kind}`);
   }
 
+  const refused = oarInstalledSessionCapabilities(runtime, installation).refusedSessionOptions ?? {};
+  // Fail-safe until legacy PiDriver is removed: never silently drop managed MCP
+  // if a future OAR build or installation refuses it, and decline BEFORE
+  // migrating legacy `.pi-sessions/` so legacy PiDriver never collides with a
+  // stale snapshot in OAR's session directory.
+  if (refused.mcpServers || refused.mcpServerCredentials) {
+    throw new OarLaunchDeclined(
+      "pi_managed_mcp_refused",
+      `OAR refuses managed MCP for this Pi installation (${refused.mcpServers ?? refused.mcpServerCredentials}); falling back to legacy PiDriver`,
+    );
+  }
+
   const spawnEnv = await (deps.buildEnv ? deps.buildEnv(ctx) : buildPiSpawnEnv(ctx));
   const resume = nonEmpty(ctx.config.sessionId);
   if (resume) {
@@ -306,10 +323,7 @@ export async function preparePiOarLaunch(
     }
   }
 
-  const refused = runtime.refusedSessionOptions ?? {};
-  const managedMcp = !refused.mcpServers && !refused.mcpServerCredentials
-    ? await (deps.prepareManagedMcp ? deps.prepareManagedMcp(ctx) : prepareOarManagedMcp(ctx))
-    : null;
+  const managedMcp = await (deps.prepareManagedMcp ? deps.prepareManagedMcp(ctx) : prepareOarManagedMcp(ctx));
 
   return genericOarLaunch("pi", runtime, installation, ctx, spawnEnv, {
     inherited: deps.inheritedEnv,

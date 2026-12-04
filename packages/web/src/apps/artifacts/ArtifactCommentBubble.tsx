@@ -36,6 +36,7 @@ import { focusArtifactSurface } from "./artifactRestoredFocus";
 import { artifactSource } from "./artifactSource";
 import { useArmed } from "./useArmed";
 import { useDismissable } from "./useArtifactDismiss";
+import { bubbleSurface } from "./artifactDismissSurfaces";
 import { useDraftOption, useReplyDraftOption } from "./useDraftOption";
 import { canTakeFocus } from "./artifactViewerStore";
 
@@ -135,11 +136,10 @@ function backToMark(frame: HTMLIFrameElement | null, focusMark: () => boolean, d
  * shares; BubbleShell is one `useDismissable`): empty, a press outside it closes it, in Raft or on
  * a Markdown margin's ground; holding typed words, it stays. Esc closes it, its words kept on this
  * device, and so, on any Popover, does Tab out past either end (artifactCardTabOut). One card at a
- * time. Its × is its own. A press in the Artifact's page closes a thread's card (while empty),
- * floating or in a Markdown margin: the floating one closed that way before the layer, and the
- * margin's is the same card drawn elsewhere (xxchan's first report: opened, nothing typed, a press
- * on the page's blank left it there). A new comment's is not the page's to close that way
- * (`hearsPagePress`).
+ * time. Its × is its own. A press in the Artifact's page closes it while empty, a thread's card
+ * (floating or in a Markdown margin) or a new comment's, as a press anywhere else outside it does
+ * (xxchan, #proj-workspace:31cc7fb8: cards that wouldn't go away); on a phone the sheet's scrim
+ * takes that tap (artifactDismissSurfaces).
  */
 export default function ArtifactCommentBubble({ boundary }: {
   /** What the card stays within on a desktop (the viewer: never over the app beside it; null, the window). */
@@ -183,10 +183,8 @@ function BubbleShell({ rect, liveAnchor = null, boundary, phone, armed, open, fo
   /** Whether the card takes focus when it opens (only when Raft's own press opened it). */
   focus: boolean;
   /**
-   * A thread's card: the thread, whose marker in the page it is open for. Its floating card
-   * closes on a press in the page (the marker pressed again leaves it closed), and it hands the
-   * focus back from the frame as it opens, in the margin too. A new comment's card (null) does
-   * neither: its focus stays where the person had it (the page's own button, Tenny #11389).
+   * A thread's card: the thread, whose marker in the page it is open for (pressed again, after a
+   * press in the page closed its card, the card stays closed). A new comment's card: null.
    */
   thread?: string | null;
   inline?: boolean;
@@ -214,14 +212,10 @@ function BubbleShell({ rect, liveAnchor = null, boundary, phone, armed, open, fo
   children: React.ReactNode;
 }) {
   const anchor = useMemo(() => anchorAt(rect, liveAnchor), [rect, liveAnchor]);
-  // The frame this card took the focus off as it opened (`useDismissable`, below).
-  const leftFrame = useRef<HTMLIFrameElement | null>(null);
   const inlineRef = useRef<HTMLDivElement | null>(null);
   // What Esc left to do once the card is gone (`onEscaped`).
   const afterEscape = useRef<(() => void) | null>(null);
   const [popup, setPopup] = useState<HTMLElement | null>(null);
-  // The document the card is drawn in: an object window's has its own focus (#337 PR3).
-  const doc = useOwnerDocument();
   // Esc, and Tab out past its end (`tabOut`). `from` is the key's own target: only the person, with the
   // focus really in the card, sends a key from there, and this window's `document.activeElement` can
   // still read the frame then (QA, Firefox). A key from elsewhere moves no keyboard into the page.
@@ -234,31 +228,21 @@ function BubbleShell({ rect, liveAnchor = null, boundary, phone, armed, open, fo
       return;
     }
     if (inCard) afterEscape.current = onKeyedOut;
-    // Esc with the focus still where the opening left it: back in the frame, so the keyboard goes on
-    // in the page (on the marker only if its document is still there: `backToMark`). Never off what
-    // the person moved it to.
-    if (focusLost(null, doc)) leftFrame.current?.focus({ preventScroll: true });
-  }, [onClose, onEscaped, onKeyedOut, keyboard, popup, doc]);
+  }, [onClose, onEscaped, onKeyedOut, keyboard, popup]);
   // The card's own focus falls to the body as it goes; a microtask, after Base UI's cleanup in the commit.
   useEffect(() => () => {
     if (afterEscape.current) queueMicrotask(afterEscape.current);
   }, []);
   // On the dismissal layer (artifactDismissLayer): it says when a press outside or Esc closes this,
-  // and that one card is open at a time. A thread's card opened from the page hands the focus back
-  // to this window (to nothing in the card, which takes no focus), so the next press in the frame
-  // is heard (the floating card's alone); Enter or Space on a marker (Porthole's P133) always comes
-  // with the focus in the frame, where keys never reach Raft, so Esc is heard here and gives the
-  // focus back (`closeByKey`). With `keyboard` the card then takes that focus itself (below),
-  // whichever of this and that runs first. A phone's sheet is modal: a tap outside is its way out,
-  // words or none.
+  // and that one card is open at a time. Opening moves no focus by itself: a card opened from the
+  // page leaves the focus in the frame, whose presses and unhandled Esc the page reports
+  // (artifactPageSignals). Enter or Space on a marker (Porthole's P133) always comes with the focus
+  // in the frame, where keys never reach Raft: with `keyboard` the card takes that focus itself
+  // (below), so Esc is heard here and gives the focus back (`closeByKey`). A phone's sheet is
+  // modal: a tap outside is its way out, words or none.
   const { change, signal } = useDismissable(open, {
-    card: true,
+    surface: bubbleSurface(phone, thread, inline),
     mark: thread,
-    inFlow: inline,
-    pressKeepsWords: phone,
-    hearsPagePress: thread !== null && !phone,
-    handsFocusBack: thread !== null && !phone,
-    leftFrame,
     element: () => (inline ? inlineRef.current : popup),
     close: (by, event) => (by === "escape" ? closeByKey(event?.target ?? null) : onClose()),
   });
@@ -563,14 +547,17 @@ function ThreadInBubble({ thread, editing, canReply, onEdit, onStopEditing, onDe
       {anchor ? (
         <CommentCardMeta data-found={found ? "true" : "false"}>
           {found ? null : <MapPinOff aria-hidden />}
-          <span className="min-w-0 truncate"><AnchorMeta anchor={anchor} found={found} /></span>
+          <span className="min-w-0 truncate"><AnchorMeta anchor={anchor} found={found} place={thread.first.place} onPath={thread.first.target.scope === "file" ? thread.first.target.path : null} /></span>
         </CommentCardMeta>
       ) : null}
       {/* The thread scrolls between its passage and the reply box, which stay in view; out to the
           card's edge (its 12px padding) with the content inset by the scrollbar's 16px strip, so the
-          scrollbar is clear of the comments' ⋯ (raft-ui ScrollArea, inline-end controls); pb-2 holds the last control's extended hit
-          area (Resolve's ::after) so a short thread doesn't overflow and scroll by a few pixels. Its height is the card's share. */}
-      <ScrollArea className="-me-3 min-h-0" contentClassName="flex flex-col gap-2 pe-4 pb-2" data-testid="artifact-comment-bubble-thread">
+          scrollbar is clear of the comments' ⋯ icons (raft-ui ScrollArea, inline-end controls); pb-2 holds the last control's extended hit
+          area (Resolve's ::after) so a short thread doesn't overflow and scroll by a few pixels. -mt-2.5 with pt-2.5 does the same
+          at the top for the first comment's ⋮, a 28px row action reaching at most 3.5px above its author's line
+          (COMMENT_LINE_END_BUTTON), plus its 4px focus ring: out into the card's padding (11.5px) with no anchor line, or the
+          8px gap under the anchor line, so the viewport cuts neither its fill nor its ring. Its height is the card's share. */}
+      <ScrollArea className="-me-3 -mt-2.5 min-h-0" contentClassName="flex flex-col gap-2 pe-4 pt-2.5 pb-2" data-testid="artifact-comment-bubble-thread">
         {thread.root ? (
           <CommentItem comment={thread.root} editing={editing === thread.root.id} onEdit={onEdit} onStopEditing={onStopEditing} onDelete={onDelete} listWay={thread.root.id === topId ? listWay : null} inCard />
         ) : (

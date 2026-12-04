@@ -6,6 +6,7 @@ import * as notificationSettings from "../services/notifications/settings";
 import { getProductEventSink } from "../services/productEventIngest";
 import { recordServerProductEvent } from "../services/serverProductEvents";
 import { sendJsonServerError } from "./errorResponse";
+import { refuse } from "../lib/refusal";
 
 // Notification levels (docs/contracts/notifications.md §2.2): the one write
 // path for the server and channel scopes. A thread has no level, only Follow /
@@ -17,11 +18,11 @@ export const notificationLevelsRouter: RouterType = Router();
 notificationLevelsRouter.put("/", async (req, res) => {
   const parsed = notificationSettings.parseSetLevelBody(req.body);
   if (!parsed.ok) {
-    res.status(400).json({ error: parsed.error });
+    refuse(res, 400, { code: "invalid_request", error: parsed.error });
     return;
   }
   if (parsed.scope === "thread") {
-    res.status(400).json({ error: "A thread has no notification level; follow or unfollow it" });
+    refuse(res, 400, { code: "invalid_request", error: "A thread has no notification level; follow or unfollow it" });
     return;
   }
   try {
@@ -57,7 +58,7 @@ notificationLevelsRouter.get("/", requireServer, async (req, res) => {
   try {
     const snapshot = await notificationSettings.getServerLevels(req.userId!, req.serverId!);
     if (!snapshot) {
-      res.status(404).json({ error: "Server not found" });
+      refuse(res, 404, { code: "server_not_found", error: "Server not found" });
       return;
     }
     res.json({ serverId: snapshot.serverId, server: snapshot.server, channels: snapshot.channels, threads: snapshot.threads });

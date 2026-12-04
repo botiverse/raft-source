@@ -5,7 +5,7 @@
 // Companion: ../attach.test.ts asserts the CLI adapter still emits the
 // pre-extraction info()/fail() lines byte-identically.
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +13,9 @@ import { join } from "node:path";
 import { ComputerServiceError } from "./errors";
 import { attach } from "./attach";
 import type { ComputerApiEvent } from "../lib/events";
+import { markTerminalUnlinked, readTerminalUnlinked, recordCrash } from "../health";
+import { serverHealthPath } from "../paths";
+import { buildStatusReport } from "../status";
 
 const SERVER_ID = "11111111-1111-4111-8111-111111111111";
 
@@ -206,6 +209,48 @@ test("attach service: happy path emits attaching + preflight + attached, writes 
     assert.equal(attached.apiKeyRedactedPrefix, "sk_compu");
     // §7 redaction invariant: raw apiKey MUST NOT appear on the event.
     assert.equal((attached as Record<string, unknown>).apiKey, undefined);
+  });
+});
+
+test("attach service: a new credential for the same Computer clears its terminal unlink marker; other servers keep theirs", async () => {
+  const OTHER = "22222222-2222-4222-8222-222222222222";
+  await withHome(async (home) => {
+    // The revoked key's runner left a marker for the same serverMachineId the
+    // server re-issues (key rotation on the same Computer and machine).
+    await markTerminalUnlinked(home, SERVER_ID, "cm-test", 401);
+    await markTerminalUnlinked(home, OTHER, "cm-other", 401);
+    const ctx = await startAttachServer({});
+    try {
+      await attach({ serverSlug: "/alpha", serverUrl: ctx.baseUrl, slockHome: home });
+    } finally {
+      await stop(ctx.server);
+    }
+    assert.equal(await readTerminalUnlinked(home, SERVER_ID, "cm-test"), null);
+    assert.equal((await readTerminalUnlinked(home, OTHER, "cm-other"))?.serverMachineId, "cm-other");
+    const report = await buildStatusReport(home);
+    const row = report.servers.find((s) => s.serverId === SERVER_ID);
+    assert.ok(row);
+    assert.notEqual(row.health, "unlinked");
+  });
+});
+
+test("attach service: a marker clear that fails does not fail the attach", { skip: process.platform === "win32" || process.getuid?.() === 0 }, async () => {
+  await withHome(async (home) => {
+    await markTerminalUnlinked(home, SERVER_ID, "cm-test", 401);
+    await recordCrash(home, SERVER_ID, 1, null); // forces a rewrite instead of an unlink
+    await chmod(serverHealthPath(home, SERVER_ID), 0o400);
+    const ctx = await startAttachServer({});
+    try {
+      const result = await attach({ serverSlug: "/alpha", serverUrl: ctx.baseUrl, slockHome: home });
+      assert.equal(result.serverId, SERVER_ID);
+      const persisted = JSON.parse(
+        await readFile(join(home, "computer", "servers", SERVER_ID, "runner.state.json"), "utf8"),
+      ) as Record<string, unknown>;
+      assert.equal(persisted.apiKey, "sk_computer_test1234567890abcdef");
+    } finally {
+      await chmod(serverHealthPath(home, SERVER_ID), 0o600);
+      await stop(ctx.server);
+    }
   });
 });
 

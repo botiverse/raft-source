@@ -26,6 +26,7 @@ import {
 import type { DocumentAttachmentPreview } from "./attachmentPreview";
 import { DocumentAttachmentPreviewModal } from "./attachmentPreviewChunk";
 import { showToast } from "../toastBridge";
+import { desktopDownloads, saveUrl } from "../../utils/desktopDownloads";
 
 /**
  * Where a read-only (public) projection's attachment bytes live. The host page
@@ -132,15 +133,9 @@ async function fetchReadOnlyText(
   }
 }
 
+/** A read-only attachment's download: in-app on desktop (#proj-desktop:#55), else `<a download>`. */
 function startDownload(url: string, filename: string) {
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  link.rel = "noopener";
-  link.style.display = "none";
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
+  void saveUrl(url, filename, () => startDownload(url, filename));
 }
 
 interface ReadOnlyPreviewEntry {
@@ -295,6 +290,12 @@ export default function ReadOnlyMessageAttachments({ attachments }: { attachment
                             href={urls.download(attachment.id)}
                             download={attachment.filename}
                             rel="noopener"
+                            onClick={(event) => {
+                              // Raft Desktop: in-app (#proj-desktop:#55); a cross-origin link would be a navigation.
+                              if (!desktopDownloads()) return;
+                              event.preventDefault();
+                              startDownload(urls.download(attachment.id), attachment.filename);
+                            }}
                             aria-label={formatMessage({ id: "message.messageItem.downloadFile" }, { filename: attachment.filename })}
                           />
                         )}

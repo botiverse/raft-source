@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef } from "react";
 import type { RefObject } from "react";
 import { isAutoReadHeld } from "../../store/autoReadHold";
-import { canAutoMarkCurrentChannelRead, queueThreadLiveReplyReadSync } from "../../store/messageStore";
-import { registerOpenThreadPanel } from "../../store/openThreadReadSaved";
+import { canAutoMarkDocumentRead, queueThreadLiveReplyReadSync } from "../../store/messageStore";
+import { hasOpenThreadPanel, hasReadyOpenThreadPanel, registerOpenThreadPanel } from "../../store/openThreadReadSaved";
 import { forgetSkippedSeenRead, hasSkippedSeenRead } from "../../store/seenReadCatchUp";
 import { useThreadStore } from "../../store/threadStore";
 import { isThreadUnreadLocally } from "../../store/threadUnreadLocal";
+import { useOwnerDocument } from "../../utils/ownerDocument";
 
 export interface OpenThreadReadAgain {
   /** Persists the read of replies that landed in view; one the explicit-activity gate refused waits for the next activity. */
@@ -18,15 +19,8 @@ export interface OpenThreadReadAgain {
 
 /**
  * Reading the open thread after its open (#triage:#157): "if I can see it,
- * it's read". The open reads it once, on mount; picking it again reads it in
- * threadStore.openThread. Here: reaching the bottom (nothing newer loaded)
- * reads what arrived while the reader was scrolled up, and a reply that landed
- * in view while the explicit-activity gate refused its read is read on the
- * next click or key press (store/seenReadCatchUp), if the reader is still at
- * the bottom. The open thread's local badge may already be 0 then (thread:
- * updated zeroes a thread shown read) while the server cursor is behind, so
- * those replies are remembered rather than read off the badge. Never while
- * Activity or Mark as Unread holds it, never in a hidden tab.
+ * it's read". Tracks `ownerDocument` (#377) so an object window's thread
+ * panel only marks read when its own window is focused/visible.
  */
 export function useOpenThreadReadAgain({
   threadChannelId,
@@ -39,6 +33,7 @@ export function useOpenThreadReadAgain({
   isNearBottomRef: RefObject<boolean>;
   hasNewerRef: RefObject<boolean>;
 }): OpenThreadReadAgain {
+  const ownerDocument = useOwnerDocument();
   const hasUnread = useThreadStore((state) => isThreadUnreadLocally(state, parentMessageId, threadChannelId));
   const hasUnreadRef = useRef(hasUnread);
   hasUnreadRef.current = hasUnread;
@@ -47,32 +42,40 @@ export function useOpenThreadReadAgain({
   /** Reads the thread if it is seen and not held; false when it can't be read now. */
   const readNow = useCallback(() => {
     if (!threadChannelId) return false;
-    if (isAutoReadHeld(threadChannelId) || !canAutoMarkCurrentChannelRead(undefined, undefined, "thread")) return false;
+    if (isAutoReadHeld(threadChannelId) || !canAutoMarkDocumentRead(ownerDocument, "thread")) return false;
     unseenLiveReplyRef.current = false;
     useThreadStore.getState().clearThreadUnread(threadChannelId);
     return true;
-  }, [threadChannelId]);
+  }, [ownerDocument, threadChannelId]);
 
-  // The panel leaving this thread drops its pending catch-up and what it saw.
+  // #244: the Activity row counts a live reply here as read only while this read will be saved.
+  // Only drop pending catch-up once the last panel showing this thread closes.
   useEffect(() => {
     unseenLiveReplyRef.current = false;
     if (!threadChannelId) return;
-    return () => forgetSkippedSeenRead(threadChannelId);
-  }, [threadChannelId]);
-
-  // #244: the Activity row counts a live reply here as read only while this read will be saved.
-  useEffect(() => {
-    if (!threadChannelId) return;
-    return registerOpenThreadPanel(threadChannelId, () => !!isNearBottomRef.current && !hasNewerRef.current);
-  }, [threadChannelId, isNearBottomRef, hasNewerRef]);
+    const unregister = registerOpenThreadPanel(
+      threadChannelId,
+      () => !!isNearBottomRef.current && !hasNewerRef.current,
+      ownerDocument,
+    );
+    return () => {
+      unregister();
+      if (!hasOpenThreadPanel(threadChannelId)) {
+        forgetSkippedSeenRead(threadChannelId);
+      }
+    };
+  }, [threadChannelId, isNearBottomRef, hasNewerRef, ownerDocument]);
 
   const persistLiveRead = useCallback((seq: number) => {
     if (!threadChannelId) return;
     queueThreadLiveReplyReadSync(threadChannelId, seq, () => {
-      if (!isNearBottomRef.current || hasNewerRef.current) return false;
-      return readNow();
-    });
-  }, [threadChannelId, readNow, isNearBottomRef, hasNewerRef]);
+      if (!hasOpenThreadPanel(threadChannelId)) return true;
+      if (isAutoReadHeld(threadChannelId) || !hasReadyOpenThreadPanel(threadChannelId)) return false;
+      unseenLiveReplyRef.current = false;
+      useThreadStore.getState().clearThreadUnread(threadChannelId);
+      return true;
+    }, ownerDocument);
+  }, [ownerDocument, threadChannelId]);
   const noteUnseenLiveReply = useCallback(() => { unseenLiveReplyRef.current = true; }, []);
   const readAtBottom = useCallback((atBottom: boolean) => {
     if (!atBottom || hasNewerRef.current) return;

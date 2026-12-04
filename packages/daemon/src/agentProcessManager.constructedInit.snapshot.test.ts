@@ -48,7 +48,7 @@ import {
 import { promptConfig } from "./testing/promptFixture";
 
 const HOUR_MS = 3_600_000;
-const RUNTIMES = ["claude", "grok", "cursor", "gemini", "copilot", "kimi", "kimi-sdk", "opencode", "pi", "antigravity"];
+const RUNTIMES = ["claude", "grok", "cursor", "kimi-sdk", "opencode", "pi", "antigravity"];
 /** Claude resumes by its transcript's id, a UUID (it appears in no snapshot). */
 const sessionIdFor = (runtime: string) => (runtime === "claude" ? "11111111-2222-4333-8444-555555555555" : "session-1");
 

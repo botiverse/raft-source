@@ -44,7 +44,7 @@ test("createRaftClient sends through the typed Agent API without CLI state", asy
   assert.equal(headers.get("authorization"), `Bearer ${credential}`);
   assert.equal(headers.get("x-sdk-test"), "rss");
   assert.equal(headers.get("x-raft-client"), "sdk");
-  assert.equal(headers.get("x-raft-client-capabilities"), "manual-context-v1");
+  assert.equal(headers.get("x-raft-client-capabilities"), "manual-context-v1,message-resolve-body-pages@1");
 });
 
 test("createRaftClient resolves and joins a visible public channel by target", async () => {

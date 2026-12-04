@@ -1,5 +1,4 @@
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 
 import { getDb } from "../db/index";
@@ -10,10 +9,6 @@ import { createAgent } from "./agentService";
 import { registerMachine } from "./machineService";
 import { createServer } from "./serverService";
 import { createReminder } from "../apps/reminder/service";
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 // Task #2 (#proj-reminder): after a Computer restart, reminder snapshots were
 // only requested for agents with running/idle sessions, so an owner outside

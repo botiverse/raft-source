@@ -9,7 +9,7 @@ import { applyPwaAppName } from "./scripts/pwaManifestName";
 import { bootShellPlugin } from "./scripts/bootShellPlugin";
 import { catalogPartsPlugin } from "./scripts/catalogPartsPlugin";
 import { reactCompilerPlugins } from "./scripts/reactCompilerSwitch";
-import { startupCodeSplittingGroups } from "./scripts/startupChunkGroups";
+import { pureWebBarrelsWithoutSideEffectsPlugin, startupCodeSplittingGroups } from "./scripts/startupChunkGroups";
 import { registeredVarFallbacksPlugin } from "./scripts/registeredVarFallbacks";
 import { resolveWebProxyTarget } from "./scripts/webProxyTarget";
 import { applyWorkerApiOrigin, workerApiOrigin } from "./scripts/workerApiOrigin";
@@ -147,6 +147,7 @@ export default defineConfig({
     // Each catalog in a first-screen part and the rest (docs/frontend/i18n/README.md).
     catalogPartsPlugin(),
     sharedWithoutSideEffectsPlugin(),
+    pureWebBarrelsWithoutSideEffectsPlugin(),
   ],
   server: {
     host: devHost,

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { asServerId } from "./brandedIds";
-import { asAnnouncementRecipientUserId, matchesAnnouncementAudience, validateAnnouncementAudience } from "../announcement-audience";
+import { asAnnouncementRecipientUserId, matchesAnnouncementAudience, missingAnnouncementAppMinBuilds, validateAnnouncementAudience } from "../announcement-audience";
 
 const serverA = asServerId("00000000-0000-0000-0000-000000000001");
 const serverB = asServerId("00000000-0000-0000-0000-000000000002");
@@ -101,4 +101,33 @@ test("devices: desktop = web + desktop app, mobile = native Apps + phone/tablet 
   assert.equal(matchesAnnouncementDevices(["mobile"], "desktop"), false);
   assert.equal(matchesAnnouncementDevices(undefined, "ios"), true, "absent = both");
   assert.equal(matchesAnnouncementDevices(["mobile"], null), true, "unknown platform is not hidden");
+});
+
+test("appMinBuilds only holds back old builds of the named App; web, desktop and unnamed Apps still match", () => {
+  const audience = validateAnnouncementAudience({ type: "all", appMinBuilds: { ios: 200, android: 11500000 } });
+  assert.deepEqual(audience, { type: "all", appMinBuilds: { android: 11500000, ios: 200 } });
+  assert.equal(matchesAnnouncementAudience(audience, alice, null, false, null), true);
+  assert.equal(matchesAnnouncementAudience(audience, alice, null, false, { platform: "harmonyos", buildNumber: 1 }), true);
+  assert.equal(matchesAnnouncementAudience(audience, alice, null, false, { platform: "android", buildNumber: 11500000 }), true);
+  assert.equal(matchesAnnouncementAudience(audience, alice, null, false, { platform: "android", buildNumber: 11499999 }), false);
+  assert.equal(matchesAnnouncementAudience(audience, alice, null, false, { platform: "ios" }), false);
+  for (const bad of [[], {}, { web: 1 }, { android: -1 }, { android: "1" }, null]) {
+    assert.throws(() => validateAnnouncementAudience({ type: "all", appMinBuilds: bad }));
+  }
+});
+
+test("publishing needs every App floor unless the audience cannot reach an App", () => {
+  assert.deepEqual(missingAnnouncementAppMinBuilds(validateAnnouncementAudience({ type: "all" })), ["android", "ios", "harmonyos"]);
+  assert.deepEqual(missingAnnouncementAppMinBuilds(validateAnnouncementAudience({ type: "all", appMinBuilds: { android: 1 } })), ["ios", "harmonyos"]);
+  assert.deepEqual(missingAnnouncementAppMinBuilds(validateAnnouncementAudience({ type: "all", appMinBuilds: { android: 1, ios: 1, harmonyos: 0 } })), []);
+  assert.deepEqual(missingAnnouncementAppMinBuilds(validateAnnouncementAudience({ type: "all", devices: ["desktop"] })), []);
+  assert.deepEqual(missingAnnouncementAppMinBuilds(validateAnnouncementAudience({ type: "all", clients: [{ platform: "android", maxBuild: 9 }] })), []);
+  const platformRule = (values: string[], extra: Record<string, unknown> = {}) => validateAnnouncementAudience({ type: "all", rules: { match: "all", groups: [{ match: "all", conditions: [{ field: "platform", values, ...extra }] }] } });
+  assert.deepEqual(missingAnnouncementAppMinBuilds(platformRule(["web", "desktop"])), [], "the editor's desktop-only");
+  assert.deepEqual(missingAnnouncementAppMinBuilds(platformRule(["web", "android"])).length, 3, "names an App");
+  assert.deepEqual(missingAnnouncementAppMinBuilds(platformRule(["web", "desktop"], { negate: true })).length, 3, "negated = everything else, Apps included");
+  assert.deepEqual(missingAnnouncementAppMinBuilds(validateAnnouncementAudience({ type: "all", rules: { match: "any", groups: [
+    { match: "all", conditions: [{ field: "platform", values: ["desktop"] }] },
+    { match: "all", conditions: [{ field: "locale", values: ["en"] }] },
+  ] } })).length, 3, "an any-group can pass without the platform condition");
 });

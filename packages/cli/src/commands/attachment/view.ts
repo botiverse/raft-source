@@ -72,6 +72,9 @@ export const attachmentViewCommand = defineCommand(
       if (res.errorCode === "HISTORY_LIMITED") {
         throw new CliError({ code: "HISTORY_LIMITED", message: res.error ?? `HTTP ${res.status}` });
       }
+      // refusal-ok: a 404 is the honest "no file you can download". The Server's
+      // `error` also carries the step, for CLIs that print only `error`
+      // (AGENT_API_ATTACHMENT_DOWNLOAD_UNAVAILABLE_RESPONSE): the same words, split into the sentence and its step here.
       const unavailable = res.status === 404;
       throw new CliError({
         code: res.status >= 500 ? "SERVER_5XX" : "VIEW_FAILED",
@@ -79,7 +82,7 @@ export const attachmentViewCommand = defineCommand(
           ? AGENT_API_ATTACHMENT_DOWNLOAD_UNAVAILABLE_MESSAGE
           : (res.error ?? `HTTP ${res.status}`),
         suggestedNextAction: unavailable
-          ? AGENT_API_ATTACHMENT_DOWNLOAD_UNAVAILABLE_NEXT_ACTION
+          ? res.suggestedNextAction ?? AGENT_API_ATTACHMENT_DOWNLOAD_UNAVAILABLE_NEXT_ACTION
           : undefined,
       });
     }

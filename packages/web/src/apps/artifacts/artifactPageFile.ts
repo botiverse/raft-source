@@ -1,5 +1,6 @@
 import { useCallback, useSyncExternalStore } from "react";
 
+import { isArtifactHostActionHash } from "./artifactPageOpening";
 import { ARTIFACT_PAGE_FILE_PARAM } from "./artifactShownFile";
 
 /**
@@ -26,13 +27,17 @@ function subscribe(listener: () => void): () => void {
 const fileInAddress = (): string | null => new URLSearchParams(window.location.search).get(ARTIFACT_PAGE_FILE_PARAM);
 const noFile = (): null => null;
 
-/** The address with `path` as its file (null: none), the rest of it kept: the path, the other queries, the hash. */
+/**
+ * The address with `path` as its file (null: none), the rest of it kept: the path, the other queries, the hash, but
+ * not a request to the App (`#host=`, artifactPageOpening): Back to the new entry must not ask it again.
+ */
 export function pageAddressWithFile(location: Pick<Location, "pathname" | "search" | "hash">, path: string | null): string {
   const params = new URLSearchParams(location.search);
   if (path === null) params.delete(ARTIFACT_PAGE_FILE_PARAM);
   else params.set(ARTIFACT_PAGE_FILE_PARAM, path);
   const search = params.toString();
-  return `${location.pathname}${search ? `?${search}` : ""}${location.hash}`;
+  const hash = isArtifactHostActionHash(location.hash) ? "" : location.hash;
+  return `${location.pathname}${search ? `?${search}` : ""}${hash}`;
 }
 
 /** The file the page's address names (null: none), and the move to another: a new history entry through `onGo`. */

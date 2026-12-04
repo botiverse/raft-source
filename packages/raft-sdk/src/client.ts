@@ -11,7 +11,7 @@ import {
 import {
   createAgentApiClient,
 } from "@botiverse/raft-shared/src/agentApiClient";
-import { MANUAL_CONTEXT_CAPABILITY, RAFT_CLIENT_CAPABILITIES_HEADER } from "@botiverse/raft-shared";
+import { MANUAL_CONTEXT_CAPABILITY, RAFT_CLIENT_CAPABILITIES_HEADER, RESOLVE_BODY_PAGES_CAPABILITY } from "@botiverse/raft-shared";
 
 import {
   joinRaftChannelByTarget,
@@ -140,11 +140,13 @@ export function requireAgentCredential(value: string): string {
 /**
  * The headers every SDK request carries: the caller's static `headers` over
  * the SDK's own `X-Raft-Client: sdk` (the Server records Manual requests by
- * client) and `X-Raft-Client-Capabilities: manual-context-v1` (manual.get and
- * manual.search always send intent and reason). Names come back lowercase.
+ * client) and `X-Raft-Client-Capabilities`: manual-context-v1 (manual.get and
+ * manual.search always send intent and reason) and message-resolve-body-pages
+ * (messages.resolve reads a long body to its end with `from`). Names come
+ * back lowercase.
  */
 export function sdkRequestHeaders(headers?: Record<string, string>): Record<string, string> {
-  const merged = new Headers({ "X-Raft-Client": "sdk", [RAFT_CLIENT_CAPABILITIES_HEADER]: MANUAL_CONTEXT_CAPABILITY });
+  const merged = new Headers({ "X-Raft-Client": "sdk", [RAFT_CLIENT_CAPABILITIES_HEADER]: `${MANUAL_CONTEXT_CAPABILITY},${RESOLVE_BODY_PAGES_CAPABILITY}` });
   for (const [name, value] of new Headers(headers)) merged.set(name, value);
   return Object.fromEntries(merged);
 }

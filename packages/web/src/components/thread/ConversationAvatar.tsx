@@ -36,8 +36,8 @@ export function ThreadMark({ task = false }: { task?: boolean }) {
 
 /**
  * List-layout leading visual (raft-ui InboxItemLeading). The peer for DMs, the
- * channel's own kind icon for channels (#, lock, joint branch, # with a globe
- * on the public page, as in the sidebar; artin, Jasper). A thread or task in a
+ * channel's own kind icon for channels (ChannelIcon: #, lock, branch, globe,
+ * two people or the Slack mark, as in the sidebar; artin, Jasper). A thread or task in a
  * channel leads with its own mark (thread icon, or list-todo for a task) and
  * the channel's kind icon moves to the corner badge (cindyz, stdrc,
  * #triage:e2821c03; the app's botiverse/mobile#4026). A thread in a DM keeps

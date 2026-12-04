@@ -85,7 +85,7 @@ function addCounts(into: TurnTokenCounts, next: TurnTokenCounts): void {
  */
 export const TURN_TOKEN_USAGE_SOURCE_RUNTIMES = {
   claude_result_usage: ["claude"],
-  pi_message_end_usage: ["pi", "builtin"],
+  pi_message_end_usage: ["pi", "pi-sdk", "builtin"],
   kimi_turn_step_completed_usage: ["kimi-sdk"],
   codex_thread_token_usage_updated: ["codex"],
 } as const satisfies Record<string, readonly string[]>;

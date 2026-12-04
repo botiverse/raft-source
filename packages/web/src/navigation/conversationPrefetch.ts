@@ -24,10 +24,12 @@ import { channelWindowChoice } from "../store/channelWindowOpen";
 import type { ChannelWindowChoice } from "../store/channelWindowOpen";
 import { useChannelStore } from "../store/channelStore";
 import { useMessageStore } from "../store/messageStore";
-import { latestPageRequest, messageWindowRequest, prefetchMessagePage } from "../store/messagePagePrefetch";
+import { heldIntentMessagePage, latestPageRequest, messageWindowRequest, prefetchMessagePage } from "../store/messagePagePrefetch";
 import { prefetchThreadReplies } from "../store/threadRepliesPrefetch";
 import { useThreadStore } from "../store/threadStore";
-import { addViewSwitchMatch, threadView } from "../observability/viewSwitchSpan";
+import { isIdlePrefetchedPage } from "../store/idlePrefetchedPages";
+import { noteIdlePrefetchJoined, pauseIdleUnreadPrefetch } from "./idleUnreadPrefetch";
+import { addViewSwitchMatch, conversationView, joinViewSwitchIntentRead, threadView } from "../observability/viewSwitchSpan";
 
 const CONVERSATION_ROUTE = /\/(channel|dm)\/([^/]+)\/?$/;
 
@@ -51,7 +53,8 @@ function windowReads(channelId: string, choice: ChannelWindowChoice): boolean {
   if (choice.kind !== "message") return true;
   const state = useMessageStore.getState();
   const cached = state.channelMessages[channelId];
-  const fetched = !!state.historyFetchedChannels[channelId] && !!cached && cached.length > 0;
+  // A page the idle prefetch kept is only ever a cached page that its open refreshes.
+  const fetched = !!state.historyFetchedChannels[channelId] && !!cached && cached.length > 0 && !isIdlePrefetchedPage(channelId);
   return !(fetched && cached.some((message) => message.id === choice.messageId));
 }
 
@@ -82,6 +85,12 @@ function prefetchThreadForLink(params: URLSearchParams): void {
 
 /** Called with the app path a navigation is about to commit, and the path on screen, before it renders. */
 export function prefetchConversationForPath(path: string, currentPathname: string): void {
+  prefetchConversation(path, currentPathname, false);
+}
+
+function prefetchConversation(path: string, currentPathname: string, intent: boolean): void {
+  // A navigation or a hover: the idle prefetch waits for the next idle stretch.
+  pauseIdleUnreadPrefetch();
   try {
     const url = new URL(path, "http://raft.invalid");
     const route = CONVERSATION_ROUTE.exec(url.pathname);
@@ -99,12 +108,33 @@ export function prefetchConversationForPath(path: string, currentPathname: strin
     if (!url.searchParams.get("thread") && !focusMessageId && store.transientFocusRequest?.channelId === conversationId) return;
     const choice = channelWindowChoice(conversationId, focusMessageId);
     if (!windowReads(conversationId, choice)) return;
-    prefetchMessagePage(
-      choice.kind === "latest" ? latestPageRequest(conversationId) : messageWindowRequest(conversationId, choice.messageId),
-      store.currentUserId,
-      store.channelMessages[conversationId],
-    );
+    const request = choice.kind === "latest" ? latestPageRequest(conversationId) : messageWindowRequest(conversationId, choice.messageId);
+    // Already in flight from a hover (prefetchConversationOnIntent): the click joins it, and the switch counts it.
+    const joined = intent ? null : heldIntentMessagePage(request, store.currentUserId);
+    if (joined) joinViewSwitchIntentRead(conversationView(conversationId), joined.ageMs, joined.answer, joined.idle ? "idle" : "hover");
+    if (joined?.idle) noteIdlePrefetchJoined(conversationId);
+    prefetchMessagePage(request, store.currentUserId, store.channelMessages[conversationId], intent);
   } catch {
     // The view loads on mount, as before.
   }
+}
+
+/**
+ * Fetch-on-intent from a sidebar row: a mouse that rests on a conversation's
+ * row sends the same first read the click would (prefetchConversationForPath),
+ * so a first visit's wait for the server (about 0.4 s at the median for Raft
+ * Desktop, web.view.switch `ttfb_ms` with `cache=miss`) overlaps the time
+ * between pointing and clicking. Only for a conversation with no page fetched
+ * yet: a visited one shows its cached page at once, and the click's own read
+ * refreshes it. The read is held like the click's (heldRead.ts), but the
+ * click joins it only while it is in flight: an answer that came before the
+ * click may miss edits made since, so the click reads again. A row left
+ * before the dwell sends nothing.
+ */
+export function prefetchConversationOnIntent(kind: "channel" | "dm", conversationId: string, currentPathname: string): void {
+  const state = useMessageStore.getState();
+  if (state.historyFetchedChannels[conversationId]) return;
+  // Not before the socket's starting sync horizon is known: a history read sent first would cost it (startingSyncHorizon).
+  if (state.syncHorizon === null) return;
+  prefetchConversation(`/${kind}/${encodeURIComponent(conversationId)}`, currentPathname, true);
 }

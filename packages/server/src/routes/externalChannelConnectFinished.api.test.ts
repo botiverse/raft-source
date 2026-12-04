@@ -13,8 +13,9 @@ import { PRODUCT_EVENT_SINK_APP_KEY } from "../services/productEventIngest";
 import type { ProductEventRow, ProductEventSink } from "../services/productEventScopeDbWriter";
 import { createServer } from "../services/serverService";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableExternalChannelsFlag, login, seedUser, sha256 } from "../test/externalInviteFixture";
+import { login, seedUser, sha256 } from "../test/externalInviteFixture";
 import { seedBoundGuest } from "../test/guestFixture";
+import { waitForRequestSpans } from "../test/handlerTraceEvents";
 
 // external_channel_connect_finished (cindyz via Warden, 2026-11-12,
 // #wg-rbac:db8d6e83): one row per finished join or connect attempt, through
@@ -68,7 +69,6 @@ async function seedHost(baseUrl: string, plan: "free" | "pro" = "pro") {
   const owner = await person(baseUrl, "cf-host-owner");
   const server = await createServer("Finished Host", `cf-host-${randomBytes(4).toString("hex")}`, owner.id);
   await getDb().update(servers).set({ plan }).where(eq(servers.id, server.id));
-  await enableExternalChannelsFlag(server.id);
   const room = async () => createChannel(server.id, `cf-room-${randomBytes(4).toString("hex")}`, undefined, "private", { type: "user", id: owner.id });
   return { owner, server, room };
 }
@@ -224,7 +224,7 @@ test("connect-servers: one row per chosen server as it resolved (multi), the spa
     [{ path: "request_approval", result: "awaiting_approval", ...multi, host_plan: "paid" }, alsoAsked.id],
     [{ path: "connect", result: "refused", refusal_code: "free_external_limit", limit_side: "connecting", ...multi, host_plan: "paid" }, atLimit.id],
   ]);
-  const span = tracing.getAllSpans().find((candidate) => candidate.name === "server.http.request" && String(candidate.attrs?.route_pattern ?? "").includes("connect-servers"));
+  const [span] = await waitForRequestSpans(() => tracing.getAllSpans().filter((candidate) => candidate.name === "server.http.request" && String(candidate.attrs?.route_pattern ?? "").includes("connect-servers")));
   assert.equal(span?.attrs?.refused_codes, "free_external_limit");
   assert.equal(span?.attrs?.error_code, undefined, "a 200: no error_code");
 
@@ -407,7 +407,6 @@ test("a member's own servers (self_connect): one row per server, under the reque
     targetServerSlug: p.slug, invitedPeople: [`@${peerOwner.name}`], userIds: [] });
   const pLocal = (await acceptJointChannelInvite({ inviteId: created.invites[0]!.id, targetServerId: p.id, acceptedByUserId: peerOwner.id })).id;
   await addHuman(pLocal, member.id);
-  await enableExternalChannelsFlag(h.id);
 
   const body = await expectStatus(await call(app.baseUrl, member, "POST", `channels/${pLocal}/connect-my-servers`, { serverIds: [mine.id, peerOnly.id] }, p.id), 200) as { servers: Array<{ state: string; code?: string }> };
   assert.deepEqual(body.servers.map((server) => [server.state, server.code]), [["connected", undefined], ["refused", "server_admin_required"]]);

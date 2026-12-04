@@ -29,6 +29,9 @@ export function buildAgentProxyInboxCoordinator(input: {
   getAllPendingMessages: NonNullable<AgentProxyInboxCoordinator["getAllPendingMessages"]>;
   consumeVisibleMessages: AgentProxyInboxCoordinator["consumeVisibleMessages"];
   recordHeldWriteSpan?: AgentProxyInboxCoordinator["recordHeldWriteSpan"];
+  learnConversationId?: AgentProxyInboxCoordinator["learnConversationId"];
+  recordCutPreviewsShown?: AgentProxyInboxCoordinator["recordCutPreviewsShown"];
+  heldCutPreviewUnseen?: AgentProxyInboxCoordinator["heldCutPreviewUnseen"];
   getHeldWriteSpan?: AgentProxyInboxCoordinator["getHeldWriteSpan"];
   getThreadTargetOfMessage?: AgentProxyInboxCoordinator["getThreadTargetOfMessage"];
   recordTrace: TraceRecorder;
@@ -45,6 +48,9 @@ export function buildAgentProxyInboxCoordinator(input: {
     getAllPendingMessages: input.getAllPendingMessages,
     consumeVisibleMessages: input.consumeVisibleMessages,
     ...(input.recordHeldWriteSpan ? { recordHeldWriteSpan: input.recordHeldWriteSpan } : {}),
+    ...(input.learnConversationId ? { learnConversationId: input.learnConversationId } : {}),
+    ...(input.recordCutPreviewsShown ? { recordCutPreviewsShown: input.recordCutPreviewsShown } : {}),
+    ...(input.heldCutPreviewUnseen ? { heldCutPreviewUnseen: input.heldCutPreviewUnseen } : {}),
     ...(input.getHeldWriteSpan ? { getHeldWriteSpan: input.getHeldWriteSpan } : {}),
     ...(input.getThreadTargetOfMessage ? { getThreadTargetOfMessage: input.getThreadTargetOfMessage } : {}),
     recordInboxSnapshot: (projection) => input.recordTrace("daemon.agent.inbox_projection.snapshot", {

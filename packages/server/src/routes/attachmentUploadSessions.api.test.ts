@@ -603,46 +603,6 @@ test("enabled fake exercises distinct post, channel quota, Joint entitlement, an
       PLAN_CONFIG.free.limits.maxChannels = originalMaxChannels;
     }
 
-    const canonical = await createChannel(fixture.server.id, `joint-canonical-${randomUUID()}`);
-    const projection = await createChannel(
-      fixture.server.id,
-      `joint-projection-${randomUUID()}`,
-      undefined,
-      "joint",
-    );
-    await addHuman(projection.id, fixture.owner.id);
-    const [joint] = await getDb().insert(jointChannels).values({
-      canonicalChannelId: canonical.id,
-      createdByServerId: fixture.server.id,
-      createdByUserId: fixture.owner.id,
-      // Contract v0.3 §18.8: over the free-server cap for more than 3 days.
-      overLimitSince: new Date(Date.now() - 4 * 24 * 60 * 60 * 1000),
-    }).returning();
-    await getDb().insert(jointChannelServers).values({
-      jointChannelId: joint.id,
-      serverId: fixture.server.id,
-      localChannelId: projection.id,
-      role: "host",
-      joinedByUserId: fixture.owner.id,
-    });
-    await fillJointMembersFromChannelHumans();
-    assert.equal(
-      await canUserAccessChannel(projection.id, fixture.owner.id, fixture.server.id),
-      true,
-      "the Joint projection is visible",
-    );
-    assert.equal(await canUserPostToChannel(projection.id, fixture.owner.id), true, "the member can post to the Joint projection");
-    assert.equal(
-      await isChannelReadOnlyByBillingFeature(
-        projection.id,
-        fixture.server.id,
-        new Date("2040-01-01T00:00:00Z"),
-      ),
-      true,
-      "a Joint projection past its over-limit grace is read-only",
-    );
-    await expectDenied(projection.id, "Joint over-limit read-only is denied");
-
     await getDb().update(servers).set({ plan: "pro" }).where(eq(servers.id, fixture.server.id));
     const proSize = FREE_SINGLE_FILE_UPLOAD_LIMIT_BYTES + 1;
     const proCreate = await fetch(`${app.baseUrl}/api/attachments/upload-sessions`, {
@@ -852,15 +812,15 @@ test("AppSumo upload allowance and refusal identify the managed source for ordin
     const { appSumoLicenses, appSumoLicenseBindings } = await import("../db/schema");
     const { parseAppSumoLicenseKey } = await import("../services/appSumoContracts");
     const key = parseAppSumoLicenseKey(randomUUID())!;
-    await getDb().insert(appSumoLicenses).values({ productId: "fixture", licenseKey: key, tier: 1, status: "active", verifiedAt: new Date() });
+    await getDb().insert(appSumoLicenses).values({ productId: "fixture", licenseKey: key, tier: 2, status: "active", verifiedAt: new Date() });
     await getDb().insert(appSumoLicenseBindings).values({ serverId: fixture.server.id, productId: "fixture", originalLicenseKey: key, currentLicenseKey: key, boundByUserId: fixture.owner.id });
     const member = await seedVerifiedUser("AppSumo member");
     await addMember(fixture.server.id, member.id);
     await addHuman(fixture.channel.id, member.id);
     const headers = { ...fixture.headers, Authorization: `Bearer ${await accessTokenForTest(member.id)}` };
-    await getDb().insert(serverFileUploadUsageMonths).values({ serverId: fixture.server.id, month: billingUsageMonth(), usedBytes: 1024 ** 3, reservedBytes: 0 });
+    await getDb().insert(serverFileUploadUsageMonths).values({ serverId: fixture.server.id, month: billingUsageMonth(), usedBytes: 0, reservedBytes: 5 * 1024 ** 3 });
     const caps = await fetch(`${app.baseUrl}/api/attachments/upload-capabilities`, { headers });
-    const expected = { month: billingUsageMonth(), limitBytes: 1024 ** 3, remainingBytes: 0, source: "appsumo" };
+    const expected = { month: billingUsageMonth(), limitBytes: 5 * 1024 ** 3, remainingBytes: 0, source: "appsumo" };
     assert.equal(caps.status, 200);
     assert.deepEqual((await json(caps) as { monthlyUpload: unknown }).monthlyUpload, expected);
     const refused = await fetch(`${app.baseUrl}/api/attachments/upload-sessions`, { method: "POST", headers, body: JSON.stringify(createInput(fixture.channel.id)) });

@@ -293,7 +293,13 @@ function syncChangesStatement(input: {
       FROM sync_horizon h
     `;
   }
-  const { since, viewer, visibleIds, peerProjectionIds, limit, lateCap } = input;
+  const { since, viewer, limit, lateCap } = input;
+  // The id lists are read from sync_ids, not inlined into each arm: a
+  // literal array lets the planner estimate every element against every
+  // partition of every arm (350-450 ms of planning for a viewer with 4.9k ids on
+  // the production replica), while an InitPlan value costs it nothing.
+  const visibleIds = sql`(SELECT ids.visible FROM sync_ids ids)::uuid[]`;
+  const peerProjectionIds = input.peerProjectionIds ? sql`(SELECT ids.peers FROM sync_ids ids)::uuid[]` : null;
   const sinceSeq = since.seq.toString();
   // Without the capability the inbox_row rows are not there at all: the same pages, cursor and counts as before them.
   const entities = input.inboxRows ? sql`` : sql` AND c.entity <> 'inbox_row'`;
@@ -304,6 +310,14 @@ function syncChangesStatement(input: {
       SELECT pg_snapshot_xmin(s.snap) AS h, pg_snapshot_xmax(s.snap) AS xmax
       FROM (SELECT pg_current_snapshot() AS snap) s
     ),
+    sync_ids AS MATERIALIZED (
+      SELECT ${input.visibleIds} AS visible, ${input.peerProjectionIds ?? sql`NULL::uuid[]`} AS peers
+    ),
+    -- The retention floors, read once: each min() opens every partition
+    -- (about 30 ms on production), and the late arms and the head all use them.
+    sync_floor AS MATERIALIZED (
+      SELECT (SELECT min(m.seq) FROM public.change_log m) AS min_seq, (SELECT min(x.xid) FROM public.change_log x) AS min_xid
+    ),
     sync_page AS (
       SELECT p.*, FALSE AS late FROM (
         ${scopedRows(viewer, visibleIds, peerProjectionIds, sql`c.seq > ${sinceSeq}::bigint AND c.xid < (SELECT h FROM sync_horizon)${entities}`, columns, limit + 1)}
@@ -312,19 +326,22 @@ function syncChangesStatement(input: {
     -- Late rows are few (transactions in flight at the previous read), and
     -- the xid range bounds them: walked in xid order (change_log_xid_idx),
     -- so even a forged horizon reads at most the cap + 1, then resets.
-    -- Per scope arm, so each viewer gets the cheaper of the xid range
-    -- (change_log_xid_idx, dense scopes) and its own scope index (sparse
-    -- scopes): an old or forged horizon stops at the cap either way. A horizon
-    -- below every retained row is too_old (sync_head.min_xid) before this runs.
+    -- Per scope arm, so each arm can take the cheaper of the xid range
+    -- (change_log_xid_idx) and its scope index; the id lists come from
+    -- sync_ids, so the planner chooses without their length (a heavy viewer
+    -- with a 2-hour-old horizon measured 106-116 ms on the production replica,
+    -- against 321-337 ms with them inlined): an old or forged horizon stops at
+    -- the cap either way. A horizon below every retained row is too_old
+    -- (sync_head.min_xid) before this runs.
     sync_late AS (
       SELECT l.*, TRUE AS late FROM (
-        ${scopedRows(viewer, visibleIds, peerProjectionIds, sql`c.xid >= ${since.horizon}::xid8 AND c.xid < (SELECT h FROM sync_horizon) AND c.seq <= ${sinceSeq}::bigint AND ${since.horizon}::xid8 >= (SELECT min(x.xid) FROM public.change_log x)${entities}`, columns, lateCap + 1, "xid")}
+        ${scopedRows(viewer, visibleIds, peerProjectionIds, sql`c.xid >= ${since.horizon}::xid8 AND c.xid < (SELECT h FROM sync_horizon) AND c.seq <= ${sinceSeq}::bigint AND ${since.horizon}::xid8 >= (SELECT min_xid FROM sync_floor)${entities}`, columns, lateCap + 1, "xid")}
       ) l
     ),
     sync_head AS MATERIALIZED (
       SELECT
-        (SELECT min(m.seq) FROM public.change_log m) AS min_seq,
-        (SELECT min(x.xid) FROM public.change_log x)::text AS min_xid,
+        (SELECT min_seq FROM sync_floor) AS min_seq,
+        (SELECT min_xid FROM sync_floor)::text AS min_xid,
         ${highSeq} AS high_seq,
         EXISTS (
           SELECT 1 FROM public.change_log f

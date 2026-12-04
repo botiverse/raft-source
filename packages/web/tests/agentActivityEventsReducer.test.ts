@@ -1171,3 +1171,48 @@ test("#oar-raft:#18: a sub-agent's own tool call says nothing about the main tur
     .dispatch({ kind: "patch:trajectory-append", agentId: "agent-1", entries: [{ ...step, subagent: undefined }], serverSeq: 12, timestamp: 101 });
   assert.equal(main.outcome, "producer_seq_conflict");
 });
+
+test("live serviceTier carrier is stored on AgentActivityState and a tier change counts as a state change", () => {
+  const domain = createAgentActivityDomain({ initialState: emptyState() });
+  const first = domain.store.dispatch({
+    kind: "patch:socket-activity",
+    agentId: "agent-1",
+    activity: "working",
+    activityKind: "working",
+    activityDetail: "Starting…",
+    detailKind: "starting",
+    serverSeq: 1,
+    timestamp: 100,
+    serviceTier: "priority",
+  });
+  assert.equal(first.outcome, "applied");
+  assert.equal(domain.store.getState().agentActivities["agent-1"]?.serviceTier, "priority");
+
+  const second = domain.store.dispatch({
+    kind: "patch:socket-activity",
+    agentId: "agent-1",
+    activity: "working",
+    activityKind: "working",
+    activityDetail: "Starting…",
+    detailKind: "starting",
+    serverSeq: 2,
+    timestamp: 200,
+    serviceTier: "default",
+  });
+  assert.equal(second.outcome, "applied");
+  assert.equal(second.currentTouched, 1, "serviceTier downgrade updates current state even when activity/detail stay the same");
+  assert.equal(domain.store.getState().agentActivities["agent-1"]?.serviceTier, "default");
+
+  const offline = domain.store.dispatch({
+    kind: "patch:socket-activity",
+    agentId: "agent-1",
+    activity: "offline",
+    activityKind: "offline",
+    activityDetail: "",
+    detailKind: "other",
+    serverSeq: 3,
+    timestamp: 300,
+  });
+  assert.equal(offline.outcome, "applied");
+  assert.equal(domain.store.getState().agentActivities["agent-1"]?.serviceTier, undefined);
+});

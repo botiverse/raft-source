@@ -10,12 +10,12 @@ function initialsForApp(name: string) {
 
 /**
  * An App's logo, or its initials. Every App surface uses this one (lists, editors, an Agent's Apps
- * tab). `xs` is a dense row's (the Activity overview's app events), the size of a `sm` IconTile.
+ * tab). `header` is a panel head's icon (the App's details). `xs` is a dense row's (the Activity overview's app events), the size of a `sm` IconTile.
  */
-export function ConnectedAppLogo({ name, logoUrl, seed, size = "md" }: { name: string; logoUrl?: string | null; seed: string; size?: "xs" | "sm" | "md" | "lg" }) {
+export function ConnectedAppLogo({ name, logoUrl, seed, size = "md" }: { name: string; logoUrl?: string | null; seed: string; size?: "xs" | "sm" | "md" | "lg" | "header" }) {
   return (
     <AvatarSlot
-      context={size === "lg" ? "account-tile" : size === "md" ? "mention-card" : size === "sm" ? "list-row" : "compact-row"}
+      context={size === "header" ? "panel-header" : size === "lg" ? "account-tile" : size === "md" ? "mention-card" : size === "sm" ? "list-row" : "compact-row"}
       type="app"
       appAvatarUrl={logoUrl}
       appInitials={initialsForApp(name || seed)}

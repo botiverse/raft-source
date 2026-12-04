@@ -120,3 +120,60 @@ test("no boot refresh for a valid token or no session", async () => {
   assert.equal(await refreshExpiredTokenAtBoot(), false);
   assert.deepEqual(calls, []);
 });
+
+test("refreshExpiredTokenAtBoot marks boot timing and clears the handle when pre-bundle refresh already finished", async () => {
+  const { refreshExpiredTokenAtBoot } = await import("../src/store/authStore");
+  const { BOOT_REFRESH_GLOBAL, clearBootRefreshHandle } = await import("../src/boot/bootRefresh");
+  const { __resetBootTimingForTest, markBootMilestone, startBootTiming } = await import("../src/boot/bootTiming");
+  const fresh = jwt(900);
+  const events: Array<Record<string, unknown>> = [];
+  const prevDocument = (globalThis as Record<string, unknown>).document;
+  const prevWindow = (globalThis as Record<string, unknown>).window;
+  Object.defineProperty(globalThis, "document", {
+    configurable: true,
+    value: {
+      visibilityState: "visible",
+      documentElement: { lang: "en" },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      addEventListener() {},
+      removeEventListener() {},
+      matchMedia: () => ({ matches: false }),
+    },
+  });
+  __resetBootTimingForTest((_name, attrs) => { events.push(attrs); });
+  try {
+    startBootTiming({ pathname: "/s/acme/channel/c1", search: "" });
+    (globalThis as Record<string, unknown>)[BOOT_REFRESH_GLOBAL] = {
+      rt: "refresh-1",
+      p: Promise.resolve({ ok: true, tokens: { accessToken: fresh, refreshToken: "refresh-2" } }),
+      done: true,
+      ok: true,
+      tokens: { accessToken: fresh, refreshToken: "refresh-2" },
+    };
+    localStorage.setItem("slock_access_token", fresh);
+    localStorage.setItem("slock_refresh_token", "refresh-2");
+    useAuthStore.setState({ accessToken: fresh, refreshToken: "refresh-2", user: null, initialized: false });
+    installAdapter(() => [fresh]);
+
+    assert.equal(await refreshExpiredTokenAtBoot(), false);
+    assert.deepEqual(calls, []);
+    assert.equal((globalThis as Record<string, unknown>)[BOOT_REFRESH_GLOBAL], undefined, "consumed pre-bundle handle should be cleared");
+
+    markBootMilestone("content");
+    assert.equal(events.length, 1);
+    assert.equal(events[0].token_refreshed_first, true);
+  } finally {
+    clearBootRefreshHandle();
+    __resetBootTimingForTest();
+    if (prevDocument === undefined) delete (globalThis as Record<string, unknown>).document;
+    else Object.defineProperty(globalThis, "document", { configurable: true, value: prevDocument });
+    if (prevWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else Object.defineProperty(globalThis, "window", { configurable: true, value: prevWindow });
+  }
+});

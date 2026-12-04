@@ -16,6 +16,7 @@ import { assertChannelWritableInTransaction } from "../services/channelConversio
 //   resource reference so the card flips to Done.
 
 import { Router, type Router as RouterType } from "express";
+import { setRequestTraceErrorCode } from "../middleware/requestObservability";
 import { z } from "zod";
 import type { Request, RequestHandler, Response } from "express";
 import type { Server as SocketServer } from "socket.io";
@@ -46,6 +47,9 @@ import { withStoredActionCardSpec } from "../services/actionCardPresentation";
 import { servedActionCardMetadata } from "../services/actionCardExpiry";
 import { sendJsonServerError } from "./errorResponse";
 import { webSessionFamilyOf } from "../services/sessionService";
+import { refuse, sentenceQuoting } from "../lib/refusal";
+import { listToAnswer, toAnswerListEnabled } from "../services/toAnswerList";
+import { requestedPath, unknownRouteBody } from "../lib/unknownRoute";
 
 /**
  * The owner a person's request goes to. Optional: for a member the server
@@ -68,6 +72,12 @@ const upgradeRequestBodySchema = z.strictObject({
 
 export const actionsRouter: RouterType = Router();
 
+/** A seat or upgrade request's body that doesn't parse: the schema's first message (the fallback when there is none, or it can't be a refusal sentence). */
+function refuseInvalidBody(res: Response, message: string | undefined): void {
+  const fallback = "The request is not valid";
+  refuse(res, 400, { code: "INVALID_REQUEST", error: message === undefined ? fallback : sentenceQuoting([message], message, fallback) });
+}
+
 function getIo(req: Request): SocketServer | null {
   return (req.app.get("io") ?? null) as SocketServer | null;
 }
@@ -77,30 +87,42 @@ function getOrchestrator(req: Request): AgentOrchestrator | null {
 }
 
 function handleError(req: Request, res: Response, err: unknown): void {
+  // A historical joint task's conversation, from a participant workspace: refused as a send or a reaction there is.
+  if (err instanceof actionCardsService.ActionCardConversationReadOnlyError) {
+    refuse(res, 403, { code: err.code, error: err.message });
+    return;
+  }
   // The kind's second step (services/actionCardSecondFactor.ts): the same body
   // as every gated route (routes/secondFactor.ts), so the client steps up and retries.
   if (err instanceof actionCardsService.ActionCardSecondFactorRequiredError) {
+    // refusal-ok: top-level `methods`, the step-up body every gated route answers (routes/secondFactor.ts)
     res.status(403).json({ error: err.message, code: "second_factor_step_up_required", methods: err.methods });
     return;
   }
   // form.v1 (spec §3.4): 422 FORM_INVALID carries the issues, 409
   // ALREADY_EXECUTED the card; FORM_REQUIRED (422) is a plain ActionCardError.
   if (err instanceof actionCardsService.ActionCardFormInvalidError) {
-    const body: ActionCardFormInvalidBody = { error: err.message, errorCode: ACTION_CARD_FORM_INVALID_ERROR_CODE, issues: err.issues };
+    const body: ActionCardFormInvalidBody = { error: err.message, code: ACTION_CARD_FORM_INVALID_ERROR_CODE, errorCode: ACTION_CARD_FORM_INVALID_ERROR_CODE, issues: err.issues };
     res.status(err.status).json(body);
     return;
   }
   if (err instanceof actionCardsService.ActionCardAlreadyExecutedError) {
     const body: ActionCardAlreadyExecutedBody = {
       error: err.message,
+      code: ACTION_CARD_ALREADY_EXECUTED_ERROR_CODE,
       errorCode: ACTION_CARD_ALREADY_EXECUTED_ERROR_CODE,
       metadata: withStoredActionCardSpec(err.metadata),
     };
     res.status(err.status).json(body);
     return;
   }
+  // The body's own code on the request span too (a card message's
+  // NOT_FOUND had none there). Every error body here (4xx refusals, and the
+  // typed errors' 5xx) carries the code as both `code` (the refusal
+  // envelope's name) and `errorCode` (older clients').
   if (err instanceof actionCardsService.ActionCardError) {
-    res.status(err.status).json({ error: err.message, errorCode: err.code });
+    setRequestTraceErrorCode(res, err.code);
+    res.status(err.status).json({ error: err.message, code: err.code, errorCode: err.code });
     return;
   }
   if (err && typeof err === "object" && "status" in err && "code" in err && "message" in err) {
@@ -109,7 +131,8 @@ function handleError(req: Request, res: Response, err: unknown): void {
     const details = typed.details && typeof typed.details === "object"
       ? { ...typed.details, ...(typed.details.metadata ? { metadata: withStoredActionCardSpec(typed.details.metadata) } : {}) }
       : {};
-    res.status(typed.status).json({ ...details, error: typed.message, errorCode: typed.code });
+    setRequestTraceErrorCode(res, typed.code);
+    res.status(typed.status).json({ ...details, error: typed.message, code: typed.code, errorCode: typed.code });
     return;
   }
   sendJsonServerError(req, res, { error: "Internal error", logPrefix: "[actions] unexpected error:", err });
@@ -117,10 +140,7 @@ function handleError(req: Request, res: Response, err: unknown): void {
 
 actionsRouter.post("/migration-export", async (req, res) => {
   void req;
-  res.status(410).json({
-    error: "Migration action cards are no longer supported. Use POST /api/agents/:agentId/migrate.",
-    code: "migration_action_card_not_supported",
-  });
+  refuse(res, 410, { code: "migration_action_card_not_supported", error: "Migration action cards are no longer supported. Use POST /api/agents/:agentId/migrate." });
 });
 
 /**
@@ -139,7 +159,7 @@ async function cardInHistoryWindow(req: Request, res: Response): Promise<{ actio
   });
   const historyWindow = await getServerHistoryWindowForRead(req.serverId!);
   if (!isBehindHistoryWindow(createdAt, historyWindow)) return { actionType };
-  res.status(404).json(humanHistoryLimitedError(historyWindow));
+  refuse(res, 404, humanHistoryLimitedError(historyWindow));
   return null;
 }
 
@@ -206,7 +226,7 @@ actionsRouter.post("/:messageId/execute", async (req, res) => {
     // A request an owner-action or request-card Confirm dispatched never confirms one itself (no dispatch inside a dispatch).
     const runsOwnRoute = card.actionType === "assistant:owner_action" || card.actionType === PREPARED_REQUEST_ACTION_TYPE;
     if (runsOwnRoute && isOwnerDispatch(req)) {
-      res.status(403).json({ error: "An action an assistant asked for can't confirm another one", errorCode: "OWNER_ACTION_NESTED_DISPATCH" });
+      refuse(res, 403, { code: "OWNER_ACTION_NESTED_DISPATCH", error: "An action an assistant asked for can't confirm another one" });
       return;
     }
     const form = parseExecuteForm(body);
@@ -258,6 +278,35 @@ actionsRouter.post("/:messageId/execute", async (req, res) => {
       orchestrator: getOrchestrator(req),
     });
     // An idempotent replay answers with the stored card, which may predate presentation.card.
+    res.json({ messageId: out.messageId, metadata: withStoredActionCardSpec(out.metadata) });
+  } catch (err) {
+    handleError(req, res, err);
+  }
+});
+
+// POST /api/actions/:messageId/close
+//
+// A person who may answer a question card closes it without answering
+// (actionCardsService.closeQuestionCard): the card ends `closed`, and its
+// agent is told. No body. A card that already ended is refused by how it
+// ended (409 ALREADY_EXECUTED with the card, QUESTION_WITHDRAWN,
+// QUESTION_EXPIRED, QUESTION_CLOSED). A channel:invite_external card's
+// Decline is the same press (actionCardsService.declineExternalInviteCard):
+// only the host's owner or admin, and nothing is sent.
+actionsRouter.post("/:messageId/close", async (req, res) => {
+  try {
+    const card = await cardInHistoryWindow(req, res);
+    if (!card) return;
+    const close = card.actionType === "channel:invite_external"
+      ? actionCardsService.declineExternalInviteCard
+      : actionCardsService.closeQuestionCard;
+    const out = await close({
+      messageId: req.params.messageId,
+      serverId: req.serverId!,
+      userId: req.userId!,
+      io: getIo(req),
+      orchestrator: getOrchestrator(req),
+    });
     res.json({ messageId: out.messageId, metadata: withStoredActionCardSpec(out.metadata) });
   } catch (err) {
     handleError(req, res, err);
@@ -340,7 +389,8 @@ actionsRouter.post("/:messageId/event", async (req, res) => {
       idempotencyKey?: unknown;
     };
     if (typeof body.eventType !== "string" || !CLIENT_EVENT_TYPES.has(body.eventType)) {
-      res.status(400).json({
+      refuse(res, 400, {
+        code: "invalid_request",
         error:
           "eventType must be one of action_card.open, action_card.dismiss, action_card.execute_attempt, action_card.execute_fail",
       });
@@ -370,7 +420,7 @@ actionsRouter.post("/:messageId/event", async (req, res) => {
     if (!cardRow) {
       // Card row missing for an action-card-typed message is a corruption
       // signal — refuse rather than silently emit with a stale subject id.
-      res.status(404).json({ error: "Action card row not found for message" });
+      refuse(res, 404, { code: "action_card_not_found", error: "Action card row not found for message" });
       return;
     }
 
@@ -399,6 +449,7 @@ actionsRouter.post("/:messageId/event", async (req, res) => {
       meta.action?.type === "channel:create" ||
       meta.action?.type === "agent:create" ||
       meta.action?.type === "channel:add_member" ||
+      meta.action?.type === "channel:invite_external" ||
       meta.action?.type === "integration:approve_agent_login" ||
       meta.action?.type === "integration:install_marketplace_app" ||
       meta.action?.type === "integration:register_app" ||
@@ -459,7 +510,7 @@ actionsRouter.post("/:messageId/mark-executed", async (req, res) => {
     if (!await cardInHistoryWindow(req, res)) return;
     const body = (req.body ?? {}) as { result?: unknown };
     if (!body.result || typeof body.result !== "object") {
-      res.status(400).json({ error: "result is required" });
+      refuse(res, 400, { code: "invalid_request", error: "result is required" });
       return;
     }
     const out = await actionCardsService.markActionCardExecuted({
@@ -480,6 +531,64 @@ actionsRouter.post("/:messageId/mark-executed", async (req, res) => {
   }
 });
 
+/**
+ * The one refusal of GET /:messageId/external-invite-addresses, whatever the
+ * reason (anti-probe): what a card message that doesn't exist answers.
+ */
+const EXTERNAL_INVITE_ADDRESSES_REFUSAL = { code: "NOT_FOUND", error: "Card message not found" } as const;
+
+// GET /api/actions/:messageId/external-invite-addresses
+//
+// An open channel:invite_external card's addresses, `{ emails }`, for the
+// person about to send them from the "Invite people outside" dialog
+// (#wg-rbac:#123; Warden ca4a0ab4, cindyz f9bdbd5b). The card's message
+// carries only their count; this is the one read of the addresses, and only
+// for someone who may send them: a person who can see the card and holds
+// federateChannels on its host server, the check its mark-executed and
+// Decline run (actionCardsService.readExternalInviteCardAddresses), while the
+// card is open. Anyone or anything else (a member without the right, a Guest,
+// another server's reader, a card handled, declined or expired, another card
+// type, no card, the flag off) gets the same 404 a missing card gets; an
+// agent's key is refused before this as on every web route. Never cached.
+actionsRouter.get("/:messageId/external-invite-addresses", async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  try {
+    const emails = await actionCardsService.readExternalInviteCardAddresses({
+      messageId: String(req.params.messageId),
+      serverId: req.serverId!,
+      userId: req.userId!,
+    });
+    if (!emails) {
+      refuse(res, 404, EXTERNAL_INVITE_ADDRESSES_REFUSAL);
+      return;
+    }
+    res.json({ emails });
+  } catch (err) {
+    handleError(req, res, err);
+  }
+});
+
+// "To answer" (待回答, #triage:#654; services/toAnswerList.ts,
+// docs/contracts/to-answer.md): the open question and request cards waiting
+// on the caller in this Server, newest first, and how many. Each card passes
+// canView on the caller's conversation for it, the history window and the
+// card's own authority; never an answer. `to_answer_list` off: the 404 of a
+// route that isn't there. Never cached.
+actionsRouter.get("/to-answer", async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  try {
+    const serverId = asServerId(req.serverId!);
+    if (!await toAnswerListEnabled(serverId)) {
+      // refusal-ok: the catch-all's body, as from a server without the route
+      res.status(404).json(unknownRouteBody(requestedPath(req)));
+      return;
+    }
+    res.json(await listToAnswer({ serverId, userId: req.userId! }));
+  } catch (err) {
+    handleError(req, res, err);
+  }
+});
+
 // Seat requests (task #10 #proj-commercial): a member or admin asks an owner for
 // Pro seats with a card in their DM; the owner adds the seats and completes it.
 // Authority as for every card: whether the caller can see the card first
@@ -488,7 +597,7 @@ actionsRouter.post("/seat-requests", async (req, res) => {
   try {
     const body = seatRequestBodySchema.safeParse(req.body ?? {});
     if (!body.success) {
-      res.status(400).json({ error: body.error.issues[0]?.message ?? "The request is not valid", errorCode: "INVALID_REQUEST" });
+      refuseInvalidBody(res, body.error.issues[0]?.message);
       return;
     }
     const out = await seatRequestService.requestSeats({
@@ -512,7 +621,7 @@ actionsRouter.post("/upgrade-requests", async (req, res) => {
   try {
     const body = upgradeRequestBodySchema.safeParse(req.body ?? {});
     if (!body.success) {
-      res.status(400).json({ error: body.error.issues[0]?.message ?? "The request is not valid", errorCode: "INVALID_REQUEST" });
+      refuseInvalidBody(res, body.error.issues[0]?.message);
       return;
     }
     const out = await seatRequestService.requestUpgrade({
@@ -600,6 +709,8 @@ actionsRouter.post("/:messageId/reconfirm", async (req, res) => {
         return;
       }
     }
+    // Outside the transaction below (its surface reads go through the pool), before anything is written.
+    await actionCardsService.assertActionCardConversationWritable({ messageId: req.params.messageId, serverId: req.serverId! });
     const db = getDb();
     const out = await db.transaction(async (tx) => {
       const [message] = await tx.select({ channelId: messages.channelId }).from(messages).where(eq(messages.id, req.params.messageId));

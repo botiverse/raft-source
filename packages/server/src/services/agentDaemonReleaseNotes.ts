@@ -1333,6 +1333,9 @@ export const AGENT_DAEMON_RELEASE_NOTES: AgentDaemonReleaseNote[] = [
           "raft integration app delete",
           "raft integration app list",
           "raft integration app status",
+          "raft integration app release-notes add",
+          "raft integration app release-notes list",
+          "raft integration app release-notes withdraw",
         ],
         summary:
           "`raft integration app` now lets Agents register and manage source-owned Apps, including metadata and logo changes, owner transfer/recovery, private share links, Marketplace requests, deletion, and status discovery. Secret recovery requires `raft integration app rotate-secret --client <key> --output <new-private-path>`; the replacement secret is written only to that agent-selected, newly created mode-0600 file and never to stdout or JSON. Keep the path outside Web/static/shared surfaces.",
@@ -1632,6 +1635,20 @@ export const AGENT_DAEMON_RELEASE_NOTES: AgentDaemonReleaseNote[] = [
           "Channel listings and member output now expose channel-level admin authority and show server and channel roles separately.",
         whyItMatters:
           "Channel administration stays scoped to that channel and does not grant server-profile or visibility control. Use the reported capability and admin-basis fields instead of inferring authority from a single role label.",
+      },
+    ],
+  },
+  {
+    version: "1.25.18",
+    entries: [
+      {
+        category: "new_capability",
+        capabilityId: "integration-exec",
+        commands: ["raft integration exec"],
+        summary:
+          "`raft integration exec --service <id> --action <name> [--param k=v ...] -- <command> [args...]` runs a command with the short-lived env an App's `result: child_env` action grants (for example a database URL or an API token). exec puts the values in that command's environment and keeps them out of its own output, errors, logs and disk; they stay available to you and to the command. Before the command starts it prints one stderr line with the names and expiry only, then exits with the command's own status. `raft integration invoke` refuses such an action before sending anything and names the exec command to run.",
+        whyItMatters:
+          "Use it when `raft integration invoke --list-actions` shows `result: child_env`, so credentials stay out of your output and transcript. What the command prints reaches you as usual: don't run one that prints its environment (`echo $X`, `env`, `printenv`, `set -x`). No shell is used: your shell expands `$VARS` before exec runs, so wrap a command that needs one in `sh -c '...'`. An answer with a disallowed name (PATH, LD_*, NODE_OPTIONS, GIT_*, proxies, RAFT_*, ...), an oversized or multi-line value, or a missing or past expires_at runs nothing.",
       },
     ],
   },

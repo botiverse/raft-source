@@ -12,6 +12,7 @@ import { FaceStack } from "../layout/FaceStack";
 import AvatarSlot from "../ui/AvatarSlot";
 import Tooltip from "../ui/Tooltip";
 import { ThreadAgentFollowerRow } from "./ThreadAgentFollowerRow";
+import { trackConversationHeaderAction } from "../../analytics/entries";
 
 function stopEventPropagation(event: { stopPropagation: () => void }) {
   event.stopPropagation();
@@ -23,6 +24,7 @@ export default function ThreadAgentFollowers({
   subject = "thread",
   folded,
   onOpenProfile,
+  tracking,
 }: {
   threadChannelId: string;
   variant: "card" | "header";
@@ -37,6 +39,11 @@ export default function ThreadAgentFollowers({
   /** The task dialog: a follower's profile opens beside its conversation
    *  (the app's profile panel is behind the dialog). */
   onOpenProfile?: (kind: "agent" | "human", id: string) => void;
+  /**
+   * The thread header's: its button opening the list (`open_followers`, `header`) and the list's rows (`open_profile`,
+   * `remove_follower`, `followers_popover`) record conversation_header_action_selected. `compact`: the head was folded.
+   */
+  tracking?: { compact: boolean };
 }) {
   const { formatMessage } = useIntl();
   const roster = useThreadAgentFollowerStore((state) => state.rosters[threadChannelId]);
@@ -46,6 +53,14 @@ export default function ThreadAgentFollowers({
   const currentServerId = useServerStore((state) => state.current?.id);
   const [open, setOpen] = useState(false);
   const [removingId, setRemovingId] = useState<string | null>(null);
+  const trackingCompact = tracking?.compact;
+  const handleOpenChange = useCallback((next: boolean) => {
+    if (next && trackingCompact !== undefined) trackConversationHeaderAction("open_followers", "header", "thread", trackingCompact);
+    setOpen(next);
+  }, [trackingCompact]);
+  const trackRowEntry = useCallback((entry: "open_profile" | "remove_follower") => {
+    if (trackingCompact !== undefined) trackConversationHeaderAction(entry, "followers_popover", "thread", trackingCompact);
+  }, [trackingCompact]);
   const openFollowerProfile = useCallback((agentId: string) => {
     if (folded) folded.onOpenChange(false);
     else setOpen(false);
@@ -114,7 +129,7 @@ export default function ThreadAgentFollowers({
   if (roster.loaded && agents.length === 0) return null;
 
   return (
-    <Popover open={folded ? folded.open : open} onOpenChange={folded ? folded.onOpenChange : setOpen}>
+    <Popover open={folded ? folded.open : open} onOpenChange={folded ? folded.onOpenChange : handleOpenChange}>
       {folded ? null : (
       <Tooltip content={label}>
       <PopoverTrigger
@@ -157,10 +172,10 @@ export default function ThreadAgentFollowers({
         className="w-72 p-0"
         data-testid="thread-followers-popover"
       >
-        <div className="flex min-h-11 items-center border-b border-line-seam px-4 text-headline">
+        <div className="flex min-h-11 shrink-0 items-center border-b border-line-seam px-4 text-headline">
           {formatMessage({ id: "thread.followers.title" })}
         </div>
-        <ScrollArea tabIndex={-1} className="max-h-72" contentClassName="p-2">
+        <ScrollArea tabIndex={-1} className="max-h-72 min-h-0" contentClassName="p-2">
           {roster?.loading && !roster.loaded ? (
             <div className="px-2 py-4 text-center text-callout text-foreground-hint" data-testid="thread-followers-loading">
               {formatMessage({ id: "thread.followers.loading" })}
@@ -186,6 +201,7 @@ export default function ThreadAgentFollowers({
               currentServerId={currentServerId}
               onRemove={handleRemove}
               onOpenProfile={onOpenProfile ? openFollowerProfile : undefined}
+              onEntry={tracking ? trackRowEntry : undefined}
             />
           ))}
         </ScrollArea>

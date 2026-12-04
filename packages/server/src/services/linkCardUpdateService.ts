@@ -5,6 +5,7 @@ import { getDb, type DatabaseExecutor } from "../db";
 import { linkCardOperations, linkCardUpdateTokens, linkCardViews, oauthClients, type LinkCardOperationState } from "../db/schema";
 import { canonicalJsonSha256 } from "../lib/canonicalJson";
 import { parseStrictJsonBytes, type StrictJsonValue } from "../lib/strictJson";
+import { recordAppCardExecute } from "./appCardExecutors";
 import { admitLinkCardUpdate } from "./linkCardActionLimits";
 import type { LinkCardActionResponse } from "./linkCardActionService";
 import type { LinkCardReceiptHints } from "./linkCardReceiptHints";
@@ -183,6 +184,8 @@ async function acceptInTransaction(tx: DatabaseExecutor, input: { client: { id: 
     .set({ state: request.outcome, receiptRevision: sql`${linkCardOperations.receiptRevision} + 1`, updatedAt: sql`now()` })
     .where(and(eq(linkCardOperations.operationId, op.operationId), inArray(linkCardOperations.state, [...FROM_STATES])))
     .returning({ state: linkCardOperations.state, receiptRevision: linkCardOperations.receiptRevision });
+  // #proj-apps:#130: the App's own update recorded `done`: it knows the person who pressed.
+  if (moved?.state === "done") await recordAppCardExecute(tx, op);
   if (moved) {
     // Lazy release already frees the view; clearing it on the expected id keeps it in the sweep's index.
     await tx.update(linkCardViews).set({ pendingOperationId: null })

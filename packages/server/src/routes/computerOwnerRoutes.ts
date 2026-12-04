@@ -18,7 +18,7 @@ const REFUSALS = {
   machine_not_found: { status: 404, error: "That Computer is not in this server." },
   computer_owner_forbidden: {
     status: 403,
-    error: "Only the Computer's owner or a server owner or admin can change its owner; whoever connected a Public Computer can make it theirs.",
+    error: "Only the Computer's owner or a server owner or admin can change its owner; the person who attached a Public Computer can make it theirs.",
   },
   computer_owner_ineligible: { status: 400, error: "The new owner has to be a person in this server who is not a Guest." },
 } as const;

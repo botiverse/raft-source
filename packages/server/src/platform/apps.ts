@@ -31,6 +31,7 @@ import type {
   ObjectDeletedOf,
   ObjectSummary,
   PaywallHitVia,
+  RefusalBody,
   SearchCursor,
   ServerId,
   ServerPlan,
@@ -89,6 +90,56 @@ export type AppError = { kind: "error"; status: number; body: { error: string; c
 
 // --- What core hands an app ---
 
+/** Why an inbox-only notice (AppNoticeOutbox.queueInboxOnly) was not queued. */
+export type AppNoticeDropReason =
+  /** The agent's server has no app inbox items (flag off, or before the launch). */
+  | "no_inbox"
+  /** The agent's CLI said it can't list app inbox items. */
+  | "cli_too_old"
+  /** No recent answer from the agent's CLI about listing app inbox items. */
+  | "cli_unknown";
+
+/** What queueing a notice did: queued (or answered an earlier one, `created: false`), or dropped (inbox-only, nowhere the agent would see it). */
+export type AppNoticeQueued =
+  | { eventId: string; created: boolean; dropped?: undefined }
+  | { eventId: null; created: false; dropped: AppNoticeDropReason };
+
+/** A notice to queue (AppNoticeOutbox.queue). */
+export interface AppNoticeQueueInput {
+  serverId: ServerId;
+  agentId: string;
+  summary: string;
+  /** The kind the notice is about: one of the app's object kinds, or of its agentNotice.kinds. */
+  kind: string;
+  /** The notice's own fields (the app's agentNotice schema); never `app` or `kind`, which core sets. */
+  event: Record<string, unknown>;
+  ttlMs: number;
+  now: Date;
+  /**
+   * RFC 081 §4: what the notice is about (the app's object id), the key its
+   * inbox item groups by: `app:system.<id>/<objectRef>`. 1-128 chars of
+   * AGENT_INBOX_OBJECT_REF_PATTERN; absent: the app's fallback item.
+   */
+  objectRef?: string;
+  /** RFC 081 D8: the conversation the notice is about, checked against the agent's access whenever it is listed. */
+  relatedChannelId?: string | null;
+  /**
+   * The app's own name for what this notice reports, within its agent and
+   * `objectRef` (1-200 characters; a reaction notice: who reacted with
+   * which emoji). `withdrawUnread` takes notices back by it, and
+   * `onceWithinMs` reads it. Not unique: two notices may share one.
+   */
+  key?: string;
+  /**
+   * With `key`: when a notice with the same agent, `objectRef` and `key` was
+   * queued less than this long ago, no new one is queued and that one is
+   * answered (`created: false`). If it had been taken back (withdrawUnread)
+   * and has not expired, it is unread again; its wake is not repeated when
+   * it had already been pushed.
+   */
+  onceWithinMs?: number;
+}
+
 /**
  * The app's notices to agents (§六), as `system.<id>` notifications in core's
  * agent event queue. The payload is `{ app_event: { ...event, app, kind } }`:
@@ -98,46 +149,31 @@ export type AppError = { kind: "error"; status: number; body: { error: string; c
  */
 export interface AppNoticeOutbox {
   /** Queue a notification for an agent, inside `executor`'s transaction. */
-  queue(executor: DatabaseExecutor, input: {
-    serverId: ServerId;
-    agentId: string;
-    summary: string;
-    /** The kind the notice is about: one of the app's object kinds, or of its agentNotice.kinds. */
-    kind: string;
-    /** The notice's own fields (the app's agentNotice schema); never `app` or `kind`, which core sets. */
-    event: Record<string, unknown>;
-    ttlMs: number;
-    now: Date;
-    /**
-     * RFC 081 §4: what the notice is about (the app's object id), the key its
-     * inbox item groups by: `app:system.<id>/<objectRef>`. 1-128 chars of
-     * AGENT_INBOX_OBJECT_REF_PATTERN; absent: the app's fallback item.
-     */
-    objectRef?: string;
-    /** RFC 081 D8: the conversation the notice is about, checked against the agent's access whenever it is listed. */
-    relatedChannelId?: string | null;
-    /**
-     * The app's own name for what this notice reports, within its agent and
-     * `objectRef` (1-200 characters; a reaction notice: who reacted with
-     * which emoji). `withdrawUnread` takes notices back by it, and
-     * `onceWithinMs` reads it. Not unique: two notices may share one.
-     */
-    key?: string;
-    /**
-     * With `key`: when a notice with the same agent, `objectRef` and `key` was
-     * queued less than this long ago, no new one is queued and that one is
-     * answered (`created: false`). If it had been taken back (withdrawUnread)
-     * and has not expired, it is unread again; its wake is not repeated when
-     * it had already been pushed.
-     */
-    onceWithinMs?: number;
-  }): Promise<{ eventId: string; created: boolean }>;
+  queue(executor: DatabaseExecutor, input: AppNoticeQueueInput): Promise<{ eventId: string; created: boolean }>;
+  /**
+   * queue with `delivery: "inbox"`, for a batch: each notice is listed in its
+   * agent's inbox and never wakes it (no push, no re-delivery), as an App's
+   * `delivery: "inbox"` event. Only where the agent would see it there (inbox
+   * items on for its server, its CLI lists app items:
+   * inboxOnlyDeliveryUnavailable); elsewhere nothing is queued and the answer
+   * says why (`dropped`), never a wake instead. Every read goes through
+   * `executor`, one per server and one for the batch's agents. One answer per
+   * notice, in order.
+   */
+  queueInboxOnly(executor: DatabaseExecutor, inputs: readonly AppNoticeQueueInput[]): Promise<AppNoticeQueued[]>;
   /**
    * Push a queued notification to its agent; a failed push leaves it queued
    * for the agent's next pull. Nothing is pushed for one that joined an inbox
    * item already unread, or whose wake was already spent (RFC 081 D7).
    */
   push(eventId: string): Promise<void>;
+  /**
+   * Like `push`, but returns `true` only when the push actively dispatched or
+   * woke a live managed agent (`direct_dispatch`, `wake_accepted`, or
+   * `replayable_inbox`), and `false` otherwise (offline, stopped, version-refused,
+   * quota-blocked, delivery-held, control-gated, external inbox, coalesced, or failed).
+   */
+  pushWake?(eventId: string): Promise<boolean>;
   /** Take back a notification that may no longer go out (only while it is still queued). */
   withdraw(eventId: string): Promise<void>;
   /**
@@ -531,6 +567,78 @@ export interface AppMessageReactionWriteContext {
  */
 export type AppMessageReactionWrite = (context: AppMessageReactionWriteContext) => Promise<(() => Promise<void>) | void>;
 
+/**
+ * A person's change to one agent's access to one App (FirstPartyApp.agentAppAccess),
+ * as core made it: an access request of the agent's approved or denied, or its
+ * access turned off (its switch, a revoke, or the installation narrowed to
+ * selected agents). Only real changes: a request that was still pending, an
+ * agent that was on and is off after. Never a request denied by turning
+ * access off (that turn-off is the change), an uninstall, or a change Raft
+ * made itself (a closed server's purge, a home move).
+ */
+export interface AppAgentAccessChange {
+  change: "request_approved" | "request_denied" | "turned_off";
+  agentId: string;
+  /** The agent's own server: where the change was made. */
+  serverId: ServerId;
+  serverSlug: string;
+  /** The App: its id, its client key, its name as its publisher set it. */
+  integration: { id: string; key: string; name: string };
+  /** Whether the person who made it is the agent's own owner (its creator, or a personal assistant's person). Never who they are. */
+  byAgentOwner: boolean;
+  /**
+   * Whether the agent can use the App once the change is made (its switch,
+   * as every access path reads it): false after a turn-off; for a denied
+   * request, whether it keeps the access it already had.
+   */
+  accessOn: boolean;
+  /**
+   * A request's change: the scopes it asked for that the agent's active
+   * grants did not already cover (empty when none or not known). Absent for
+   * a turn-off.
+   */
+  requestedScopes?: readonly string[];
+  /** When core made the change. */
+  at: Date;
+}
+
+/** What core hands an app's agentAppAccess.changed, inside the change's transaction. */
+export interface AppAgentAccessChangeContext {
+  /** A savepoint of the transaction that made the change: what it writes commits with it, or is rolled back alone when it throws. */
+  executor: DatabaseExecutor;
+  /** The app's notice outbox. Nothing pushes after the commit: a notice that should wake no one is never pushed. */
+  noticeOutbox: AppNoticeOutbox;
+}
+
+/**
+ * Raft's App Admin decided one release note an agent wrote
+ * (FirstPartyApp.releaseNoteReviews): approved, rejected with a reason, or an
+ * approved one taken down with a reason. Told once per decision, by the
+ * marketplace review outbox's worker (services/appReleaseNoteReviewNotices.ts).
+ */
+export interface AppReleaseNoteReviewDecision {
+  decision: "approved" | "rejected" | "taken_down";
+  /** The note's writer: an agent of the App's home Server. */
+  agentId: string;
+  /** The App's home Server: where the note was written. */
+  serverId: ServerId;
+  /** The App: its id, its client key, its name as its publisher set it. */
+  integration: { id: string; key: string; name: string };
+  note: { id: string; title: string };
+  /** Raft's reason (rejected, taken down); null for an approval. Never who decided. */
+  reason: string | null;
+  /** When Raft decided. */
+  at: Date;
+}
+
+/** What core hands an app's releaseNoteReviews.decided, inside the delivery's transaction. */
+export interface AppReleaseNoteReviewContext {
+  /** A savepoint of the outbox delivery's transaction: what it writes commits with the row's delivery, or is rolled back alone when it throws. */
+  executor: DatabaseExecutor;
+  /** The app's notice outbox. Nothing pushes after the commit. */
+  noticeOutbox: AppNoticeOutbox;
+}
+
 /** A schema an app's agent event body is checked by (a zod object schema). */
 export interface AppEventSchema {
   safeParse(value: unknown): { success: true; data: Record<string, unknown> } | { success: false };
@@ -919,6 +1027,18 @@ export type AppPublishAsAnswer =
   | { kind: "json"; status: number; body: { itemId: string; version: number; url: string; homeConversationId: string | null; unchanged: boolean } }
   | { kind: "error"; status: number; body: { code: string; error: string; details?: Record<string, unknown> }; retryAfterSeconds?: number; paywallHit?: AppPaywallHit };
 
+/** Follow or unfollow one inbox Topic of a first-party app (`POST /inbox/app-follow`, RFC 081 §15.10.5). */
+export interface AppTopicFollowInput {
+  agent: AppAgentCaller;
+  objectRef: string;
+  following: boolean;
+  noticeOutbox: AppNoticeOutbox;
+}
+
+export type AppTopicFollowAnswer =
+  | { kind: "ok"; objectRef: string; following: boolean; changed: boolean }
+  | { kind: "error"; status: number; body: RefusalBody };
+
 export interface FirstPartyApp {
   /** The app's id: its schema `app_<id>`, its routes `/api/<id>`, its system app `system.<id>`. */
   id: string;
@@ -952,6 +1072,12 @@ export interface FirstPartyApp {
      * `objectKinds` or one of these; naming a kind here registers no object.
      */
     kinds?: readonly string[];
+    /**
+     * Follow or unfollow one of the app's inbox Topics (`app:system.<id>/<ref>`,
+     * RFC 081 §15.10.5): reads and writes the same follow state as the app's own
+     * routes, and answers with the canonical `objectRef` (`inbox check`'s target).
+     */
+    topicFollow?(input: AppTopicFollowInput): Promise<AppTopicFollowAnswer>;
   };
   /**
    * Reactions to messages (core's services/messageReactionService.ts
@@ -973,6 +1099,30 @@ export interface FirstPartyApp {
    */
   messageReactions?: {
     prepare(request: AppMessageReactionRequest, context: AppMessageReactionContext): Promise<AppMessageReactionWrite | void>;
+  };
+  /**
+   * People's changes to agents' access to Apps (AppAgentAccessChange), told
+   * inside the change's transaction, in a savepoint of its own, once per
+   * transaction with every agent it changed (core's
+   * services/agentAppAccessChanges.ts). Core calls it only while the app's
+   * `flag` may be on for the server (its short flag cache): read the flag
+   * again through the executor. A throw is logged and rolled back to its
+   * savepoint; the change commits.
+   */
+  agentAppAccess?: {
+    changed(changes: readonly AppAgentAccessChange[], context: AppAgentAccessChangeContext): Promise<void>;
+  };
+  /**
+   * App Admin's decisions on release notes agents wrote (AppReleaseNoteReviewDecision),
+   * told by the marketplace review outbox's worker inside the row's delivery,
+   * in a savepoint of its own with the root database off limits
+   * (runExecutorOnly; core's services/appReleaseNoteReviewNotices.ts). Read
+   * the app's flag through the executor. A throw is rolled back to its
+   * savepoint and fails the outbox row, which goes again; on the row's third
+   * failure it is logged and the row delivered without the notice.
+   */
+  releaseNoteReviews?: {
+    decided(decision: AppReleaseNoteReviewDecision, context: AppReleaseNoteReviewContext): Promise<void>;
   };
   /**
    * Reads for a caller acting for a person and not their browser: a personal

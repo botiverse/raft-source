@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import {
   emitTaskCreated,
   emitTaskDeleted,
-  projectTaskMessageNew,
   emitTaskMessageUpdated,
   emitTaskUpdated,
   projectTaskMessageUpdated,
@@ -227,7 +226,7 @@ test("assigned todo first realtime state is exact and storage-safe", () => {
     createdAt: now,
     updatedAt: now,
   };
-  const payload = projectTaskMessageNew(source, "Dispatcher");
+  const payload = projectTaskMessageUpdated(source, "Dispatcher");
 
   assert.equal(payload.taskStatus, "todo");
   assert.equal(payload.taskAssigneeType, "agent");

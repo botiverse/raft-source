@@ -6,6 +6,7 @@ import { forgetSkippedSeenRead } from "./seenReadCatchUp";
 import { applyThreadUnreadProjectionToSummaries, isReopenedTaskUnread, isReopenedThreadUnread, keepShownThreadsRead } from "./threadUnreadLocal";
 import api from "../api/client";
 import { getRwRead } from "../api/overloadRetry";
+import { markRwAnswered } from "./rwFreshness";
 import { saveLastCounts } from "./lastCounts";
 import { useServerStore } from "./serverStore";
 import { getCurrentPrincipalId } from "./principalRuntime";
@@ -36,6 +37,20 @@ import type { SubConversationKind } from "../utils/taskConversation";
 import { beginViewSwitch, taskView, threadView } from "../observability/viewSwitchSpan";
 import { prefetchResolvedThreadReplies, prefetchThreadReplies } from "./threadRepliesPrefetch";
 import { withCanonicalThreadIds } from "./threadLinkIds";
+import {
+  ensureThreadChannelForParentFromStore,
+  isServedThreadRowRead,
+  resolveThreadChannelForParentFromStore,
+} from "./threadChannelLookup";
+import type { ThreadLookupError } from "./threadChannelLookup";
+import {
+  buildThreadLookupError,
+  isKnownSubConversationChannel,
+  isNestedThreadUnsupportedError,
+  isThreadAbsentLookupError,
+  isThreadUnavailableLookupError,
+} from "./subConversationGuard";
+export { isNestedThreadUnsupportedError, isThreadAbsentLookupError, isThreadUnavailableLookupError };
 
 // The reply-preview type is owned by the read model (the SDK contract surface),
 // NOT redefined here. One definition, one place — two copies of a contract type
@@ -122,20 +137,11 @@ export interface FollowedThread {
 type ServedFollowedThread = FollowedThread & { maxReadSeq?: number | string | null; readStateVersion?: number | null };
 
 // Stryker disable all: followed-thread hydration projection is covered by read-state behavior tests; surviving mutants here are no-op/reference variants around the same projection result.
-/**
- * A served followed-thread row can be older than what this client knows: the
- * read made by opening a thread reaches the ledger through its ack before
- * RisingWave ingests the cursor, so a reload in that gap brings the old unread
- * back (badge and jump pill stop dropping). Same adjudication as the Activity
- * inbox: a row is read when the ledger's newer cursor covers its latest
- * activity, or when it was cleared here and has no activity since.
- */
+/** A served row can lag our just-acked read cursor before RisingWave ingests it. */
 function applyKnownReadStateProjectionsToFollowedThreads(
   servedThreads: ServedFollowedThread[],
   previous: readonly FollowedThread[] = [],
 ): FollowedThread[] {
-  // Task v2: followed task conversations arrive in the same list; fold them
-  // into the thread shape (no parent message) before anything keys them.
   const threads = servedThreads.some(isTaskConversationRow)
     ? servedThreads.map((thread) => normalizeTaskConversationRow(thread))
     : servedThreads;
@@ -144,13 +150,12 @@ function applyKnownReadStateProjectionsToFollowedThreads(
   const previousById = new Map(previous.map((thread) => [thread.threadChannelId, thread]));
   let changed = false;
   const projected = threads.map((thread) => {
-    if (thread.unreadCount > 0 && isServedThreadRowRead(serverId, thread, previousById.get(thread.threadChannelId))) {
+    if (thread.unreadCount > 0 && isServedThreadRowRead(thread, previousById.get(thread.threadChannelId), getAcceptedReadState(serverId, thread.threadChannelId))) {
       changed = true;
       return { ...thread, unreadCount: 0, firstUnreadMessageId: null, hasMention: false };
     }
     const projection = getAcceptedReadStateProjection(serverId, thread.threadChannelId);
     if (!projection?.complete || thread.unreadCount === projection.unreadCount) return thread;
-    // #triage:#244: a served reply the loaded messages don't have keeps the served count.
     if (!projectionCoversActivity(projection, thread.latestActivitySeq)) return thread;
     changed = true;
     return { ...thread, unreadCount: projection.unreadCount };
@@ -159,47 +164,12 @@ function applyKnownReadStateProjectionsToFollowedThreads(
 }
 // Stryker restore all
 
-function isServedThreadRowRead(serverId: string, thread: ServedFollowedThread, local: FollowedThread | undefined): boolean {
-  const latestSeq = thread.latestActivitySeq;
-  if (latestSeq == null) return false;
-  if (local && local.unreadCount === 0 && local.latestActivitySeq === latestSeq) return true;
-  const ledger = getAcceptedReadState(serverId, thread.threadChannelId);
-  if (!ledger || ledger.readStateVersion <= (thread.readStateVersion ?? 0)) return false;
-  return BigInt(ledger.maxReadSeq) >= BigInt(latestSeq);
-}
-
 /**
- * `GET /channels/:id/threads/:messageId` 404s both when the message genuinely
- * has no thread yet (normal "no replies yet" state) and when the lookup itself
- * failed (channel not visible, server mismatch). Only the former is empty —
- * identified by `code: "THREAD_NOT_FOUND"`, or on servers that predate the code
- * by the exact "No thread found for this message" error text. Every other
- * failure must surface as an error with Retry (task #14).
+ * True when `channelId` is known locally (in channelStore or threadStore) to be
+ * a thread or task sub-conversation, which can never host nested threads.
  */
-const THREAD_ABSENT_LOOKUP_CODE = "THREAD_NOT_FOUND";
-const THREAD_ABSENT_LOOKUP_ERROR = "No thread found for this message";
-
-export function isThreadAbsentLookupError(err: unknown): boolean {
-  if (typeof err !== "object" || err === null || !("response" in err)) return false;
-  const response = (err as { response?: { status?: unknown; data?: unknown } }).response;
-  if (response?.status !== 404) return false;
-  const data = response.data;
-  if (typeof data !== "object" || data === null) return false;
-  const body = data as { code?: unknown; error?: unknown };
-  if (body.code !== undefined) return body.code === THREAD_ABSENT_LOOKUP_CODE;
-  return body.error === THREAD_ABSENT_LOOKUP_ERROR;
-}
-
-/**
- * The lookup's answer that this server can't show the thread to this reader:
- * a 403, which the server sends only to a reader who had access (a joint
- * channel they take part in only through another server). A 404 is the same
- * bytes for missing, other-server and stranger (server channelAccessDenial.ts)
- * and for a malformed id (#503), so it is the generic failure. Retry can still
- * help right after a private→public conversion (#417); only the copy changes.
- */
-export function isThreadUnavailableLookupError(err: unknown): boolean {
-  return (err as { response?: { status?: unknown } } | null)?.response?.status === 403;
+export function isSubConversationChannel(channelId: string | null | undefined): boolean {
+  return isKnownSubConversationChannel(channelId, useThreadStore.getState());
 }
 
 export interface OpenThreadRequest {
@@ -381,7 +351,10 @@ export interface ThreadState {
    * *current* accessibility. Used by ThreadPanel's Retry affordance after an
    * `openThread` failure (see `openThreadError`).
    */
+  // Follow/unfollow overrides (`Map`-free object records).
   retryOpenThread: () => Promise<void>;
+  resolveThreadChannelForParent: (parentChannelId: string, parentMessageId: string) => Promise<{ threadChannelId: string | null; error: ThreadLookupError | null }>;
+  ensureThreadChannelForParent: (parentChannelId: string, parentMessageId: string) => Promise<string>;
   /** Close the thread panel */
   closeThread: () => void;
   /** Focus a reply in the open side thread (a permalink to it): a new jump. */
@@ -551,6 +524,16 @@ export function nextFocusNonce(): number {
 
 let followedThreadsRequestSeq = 0;
 
+/** After a follow the server took, the followed list read again, best effort: a failed GET must not keep Activity's Unfollowed badge on a committed Follow. */
+async function refreshFollowedAfterFollow(): Promise<void> {
+  const epoch = useServerStore.getState().serverEpoch;
+  const data = await fetchFollowedThreads("manual").catch((err: unknown) => console.error("Failed to refresh followed threads:", err));
+  // Failed, or the person is on another server since: not a list to store, nor an answer of that server's read.
+  if (!data || useServerStore.getState().serverEpoch !== epoch) return;
+  useThreadStore.setState((state) => ({ followedThreads: applyKnownReadStateProjectionsToFollowedThreads(data.threads, state.followedThreads) }));
+  markRwAnswered("followed");
+}
+
 export const useThreadStore = create<ThreadState>((set, get) => ({
   openParentMessageId: null,
   openIntent: null,
@@ -598,6 +581,10 @@ export const useThreadStore = create<ThreadState>((set, get) => ({
     const routeServerSlug = serverSlug ?? currentServer?.slug ?? null;
     if (serverSlug && currentServer?.slug !== serverSlug) {
       console.error("Failed to open thread: route server is not active");
+      return;
+    }
+    if (isKnownSubConversationChannel(parentChannelId, get())) {
+      console.error("Refused to open nested thread under sub-conversation:", parentChannelId);
       return;
     }
     const previousParentChannelId = get().openParentChannelId;
@@ -694,10 +681,7 @@ export const useThreadStore = create<ThreadState>((set, get) => ({
         prev.openServerSlug === routeServerSlug
           && prev.openParentMessageId === parentMessageId
           && !prev.openThreadChannelId
-          ? {
-            openThreadError: { parentChannelId, parentMessageId, unavailable: isThreadUnavailableLookupError(err) },
-            openThreadLoading: false,
-          }
+          ? { openThreadError: buildThreadLookupError(parentChannelId, parentMessageId, err), openThreadLoading: false }
           : {},
       );
     }
@@ -713,6 +697,9 @@ export const useThreadStore = create<ThreadState>((set, get) => ({
     if (openThreadChannelId) return openThreadChannelId;
     if (!openParentChannelId || !openParentMessageId) {
       throw new Error("No open thread to resolve");
+    }
+    if (isKnownSubConversationChannel(openParentChannelId, get())) {
+      throw new Error("Cannot create a thread inside a thread or task conversation");
     }
 
     const serverEpoch = useServerStore.getState().serverEpoch;
@@ -738,6 +725,35 @@ export const useThreadStore = create<ThreadState>((set, get) => ({
     }
     return data.threadChannelId;
   },
+
+  resolveThreadChannelForParent: (parentChannelId, parentMessageId) =>
+    resolveThreadChannelForParentFromStore({
+      parentChannelId,
+      parentMessageId,
+      getCachedThreadChannelId: () => get().summaries[parentMessageId]?.threadChannelId ?? null,
+      recordSummary: (summary) =>
+        set((prev) => ({
+          summaries: {
+            ...prev.summaries,
+            [parentMessageId]: keepKnownFollowed(summary, prev.summaries[parentMessageId]),
+          },
+        })),
+    }),
+
+  ensureThreadChannelForParent: (parentChannelId, parentMessageId) =>
+    ensureThreadChannelForParentFromStore({
+      parentChannelId,
+      parentMessageId,
+      getCachedThreadChannelId: () => get().summaries[parentMessageId]?.threadChannelId ?? null,
+      knownSubConversationSnapshot: get(),
+      recordSummary: (summary) =>
+        set((prev) => ({
+          summaries: {
+            ...prev.summaries,
+            [parentMessageId]: keepKnownFollowed(summary, prev.summaries[parentMessageId]),
+          },
+        })),
+    }),
 
   ensureTaskModalThreadChannel: async () => {
     const slot = get().taskModal;
@@ -771,6 +787,9 @@ export const useThreadStore = create<ThreadState>((set, get) => ({
     const { parentChannelId, parentMessageId, serverSlug } = slot;
     if (!parentChannelId || !parentMessageId) {
       throw new Error("No open task modal to resolve");
+    }
+    if (isKnownSubConversationChannel(parentChannelId, get())) {
+      throw new Error("Cannot create a thread inside a thread or task conversation");
     }
 
     const serverEpoch = useServerStore.getState().serverEpoch;
@@ -843,6 +862,10 @@ export const useThreadStore = create<ThreadState>((set, get) => ({
     const routeServerSlug = serverSlug ?? currentServer?.slug ?? null;
     if (serverSlug && currentServer?.slug !== serverSlug) {
       console.error("Failed to open task modal: route server is not active");
+      return;
+    }
+    if (isKnownSubConversationChannel(parentChannelId, get())) {
+      console.error("Refused to open nested task thread under sub-conversation:", parentChannelId);
       return;
     }
     const serverEpoch = useServerStore.getState().serverEpoch;
@@ -929,13 +952,7 @@ export const useThreadStore = create<ThreadState>((set, get) => ({
         prev.taskModal?.serverSlug === routeServerSlug
           && prev.taskModal.parentMessageId === parentMessageId
           && !prev.taskModal.threadChannelId
-          ? {
-            taskModal: {
-              ...prev.taskModal,
-              error: { parentChannelId, parentMessageId, unavailable: isThreadUnavailableLookupError(err) },
-              loading: false,
-            },
-          }
+          ? { taskModal: { ...prev.taskModal, error: buildThreadLookupError(parentChannelId, parentMessageId, err), loading: false } }
           : {},
       );
     }
@@ -989,12 +1006,7 @@ export const useThreadStore = create<ThreadState>((set, get) => ({
       throw err;
     }
     set((state) => ({ taskFollowOverrides: { ...state.taskFollowOverrides, [conversationChannelId]: true } }));
-    try {
-      const data = await fetchFollowedThreads("manual");
-      set({ followedThreads: applyKnownReadStateProjectionsToFollowedThreads(data.threads, get().followedThreads) });
-    } catch (err) {
-      console.error("Failed to refresh followed threads:", err);
-    }
+    await refreshFollowedAfterFollow();
   },
 
   unfollowTaskConversation: async (conversationChannelId) => {
@@ -1151,6 +1163,7 @@ export const useThreadStore = create<ThreadState>((set, get) => ({
       if (request !== followedThreadsRequestSeq) return;
       // Stryker disable next-line ObjectLiteral: followed-thread setter shape is Zustand glue; projection transform behavior is tested by read-state thread tests.
       set({ followedThreads: applyKnownReadStateProjectionsToFollowedThreads(data.threads, get().followedThreads) });
+      markRwAnswered("followed"); // here, where the list is stored: an answer dropped above stores none
       // Task #164: the last clean list is what a later boot shows while RW is unavailable.
       if (!data.stale) saveLastCounts(getCurrentPrincipalId(), serverId, { followed: get().followedThreads });
     } catch {
@@ -1376,15 +1389,7 @@ export const useThreadStore = create<ThreadState>((set, get) => ({
     }
 
     set((state) => ({ followOverrides: { ...state.followOverrides, [parentMessageId]: true } }));
-    // The mutation above is canonical. Refreshing the followed-list projection
-    // is best effort: a transient GET failure must not make Activity preserve
-    // an Unfollowed badge after the server already committed the Follow.
-    try {
-      const data = await fetchFollowedThreads("manual");
-      set({ followedThreads: applyKnownReadStateProjectionsToFollowedThreads(data.threads, get().followedThreads) });
-    } catch (err) {
-      console.error("Failed to refresh followed threads:", err);
-    }
+    await refreshFollowedAfterFollow();
   },
 
   unfollowThread: async (threadChannelId) => {
@@ -1442,18 +1447,14 @@ export const useThreadStore = create<ThreadState>((set, get) => ({
     }
   },
 
+  // Stryker restore all
+
   undoneThread: async (threadChannelId) => {
     try {
-      // Stryker disable next-line StringLiteral,ObjectLiteral: undone RPC endpoint/payload predates this read-state projection slice.
       await api.post("/channels/threads/undone", { threadChannelId });
-      // Reload to get the full thread data
-      // Stryker disable next-line StringLiteral: undone reload endpoint is legacy recovery glue outside read-state projection behavior.
       const data = await fetchFollowedThreads("manual");
-      // Stryker disable next-line ObjectLiteral: undone reload setter is legacy recovery glue outside read-state projection behavior.
       set({ followedThreads: applyKnownReadStateProjectionsToFollowedThreads(data.threads, get().followedThreads) });
-    // Stryker disable next-line BlockStatement: diagnostic-only catch is outside read-state projection behavior.
     } catch (err) {
-      // Stryker disable next-line StringLiteral: diagnostic copy is outside read-state projection behavior.
       console.error("Failed to undone thread:", err);
     }
   },

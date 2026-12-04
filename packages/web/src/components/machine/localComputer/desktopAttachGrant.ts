@@ -74,7 +74,8 @@ export async function obtainDesktopAttachToken(
   });
   // 404 from a server that does not know the device flow: nothing was
   // started. A server that has it but has turned it off (the kill switch,
-  // `device_login_disabled`) is not an older server: say so.
+  // `device_login_disabled`, listed) is not an older server: say so. refusal-ok: any other 404 is
+  // the route missing.
   if (authorized.status === 404) {
     if (codeOf(authorized.data) === "device_login_disabled") throw failure("device_login_disabled");
     return { kind: "legacy_server" };

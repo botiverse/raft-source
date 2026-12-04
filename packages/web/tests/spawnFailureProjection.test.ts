@@ -28,27 +28,16 @@ test("model_not_found has dedicated copy in both catalogs that names the model",
 
 test("the store keeps the spawnFailure carrier next to the activity state and clears it on the next plain activity", () => {
   const store = useAgentStore.getState();
-  store.updateActivity(
-    "agent-sf",
-    "offline",
-    "Runtime start failed",
-    10,
-    500,
-    { launchId: "launch-1", clientSeq: 1 },
-    "offline",
-    "runtime_unavailable",
-    { clientEventId: "evt-sf-1" },
-    false,
-    false,
-    undefined,
-    undefined,
-    { reason: "model_not_found", model: "claude-opus-5" },
-  );
+  store.updateActivity("agent-sf", "offline", {
+    activityDetail: "Runtime start failed", serverSeq: 10, timestamp: 500, joinKeys: { launchId: "launch-1", clientSeq: 1 },
+    activityKind: "offline", detailKind: "runtime_unavailable", traceJoin: { clientEventId: "evt-sf-1" }, isHeartbeat: false, isRefreshOnly: false,
+    spawnFailure: { reason: "model_not_found", model: "claude-opus-5" },
+  });
   const state = useAgentStore.getState().agentActivities["agent-sf"];
   assert.equal(state?.detailKind, "runtime_unavailable");
   assert.deepEqual(state?.spawnFailure, { reason: "model_not_found", model: "claude-opus-5" });
 
-  useAgentStore.getState().updateActivity("agent-sf", "working", "Running command", 11, 600, { launchId: "launch-2", clientSeq: 1 }, "working", "running_command");
+  useAgentStore.getState().updateActivity("agent-sf", "working", { activityDetail: "Running command", serverSeq: 11, timestamp: 600, joinKeys: { launchId: "launch-2", clientSeq: 1 }, activityKind: "working", detailKind: "running_command" });
   assert.equal(useAgentStore.getState().agentActivities["agent-sf"]?.spawnFailure, undefined, "a later plain activity drops the carrier");
 });
 

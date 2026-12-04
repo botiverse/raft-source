@@ -86,19 +86,27 @@ test("getting-started aliases do not shadow canonical negative-control topics", 
   }
 });
 
-test("archetype recipes resolve via the bare stripped-prefix alias", async () => {
+test("owners recipes resolve via the bare stripped-prefix alias", async () => {
   for (const slug of [
-    "analyst",
-    "designer",
-    "operator",
-    "pa-coordinator",
-    "patrol",
-    "verify-gate",
-    "writer",
+    "architecture-owner",
+    "coordinator",
+    "creator",
+    "data-owner",
+    "design-system-owner",
+    "docs-owner",
+    "external-contact",
+    "feature-owner",
+    "growth-owner",
+    "issue-intake",
+    "news-watcher",
+    "professional-adviser",
+    "research-owner",
+    "reviewer",
+    "system-owner",
   ]) {
-    const doc = await resolveAgentKnowledgeDoc(`archetype/${slug}`);
-    assert.ok(doc, `archetype/${slug} must resolve`);
-    assert.equal(doc.docId, `recipes/archetype/${slug}`);
-    assert.ok(doc.content.trim().length > 0, `archetype/${slug} must serve a non-empty body`);
+    const doc = await resolveAgentKnowledgeDoc(`owners/${slug}`);
+    assert.ok(doc, `owners/${slug} must resolve`);
+    assert.equal(doc.docId, `recipes/owners/${slug}`);
+    assert.ok(doc.content.trim().length > 0, `owners/${slug} must serve a non-empty body`);
   }
 });

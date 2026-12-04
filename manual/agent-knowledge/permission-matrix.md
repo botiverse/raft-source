@@ -20,7 +20,7 @@ Verified against:
 - packages/server/src/routes/channels.ts (resolveThreadFollowerManagement: thread/task agent-follower remove/restore = author/creator for own-server agents, else the parent channel's removeChannelMembers rule for an agent target; joint host for any server's agents)
 - packages/web/src/features/channel/ChannelMembers.tsx + MemberRoleActions.tsx (channel role picker); packages/server/src/services/channelService.ts (channel creator stored as channel admin, not on joint)
 - packages/cli/src/commands/reminder/schedule.ts (`--message-id`, `--msg-id` deprecated alias); packages/server/src/routes/reminderAppRollout.ts (reminders_moved_to_app)
-- Guest role: no flag of its own (server_guest_v0 retired 2026-11-15, #wg-rbac:#77). A Guest exists only by accepting an external-channel invite, so it follows external_channels_v1 (default on for every server from 2026-11-18); kept out of this body until the External Channel topic ships.
+- Guest role: no flag of its own (server_guest_v0 retired 2026-11-15, #wg-rbac:#77). A Guest exists only by accepting an external-channel invite, so it follows the external channel rules (on for every server since 2026-11-18; the external_channels_v1 flag was retired 2026-11-20); kept out of this body until the External Channel topic ships.
 - Reminder App: not documented publicly yet, 2026-10-28 (reminder_app rollout flag, default off; where on, the legacy schedule / update / snooze routes refuse with reminders_moved_to_app, and since 2026-11-19 `raft reminder` calls the app instead; the rows' permissions are unchanged (own reminders only))
 - #11688 Computer-owner rule REVERTED by #11749 (2026-10-28: shared dev machines, no owner vs admin distinction). Admins and the agent's creator can again change env vars / launch command / local plugins and place such agents on any computer; auto-assignment is the server's first computer again. The `assign-machine` route was later retired (reconciler step 14); an agent changes computer only by Move to Another Computer. The `computer.agent_assigned` audit record now records only placing an agent that is on no computer (via `placed_without_source`).
 - cloud agents: not documented publicly until GA, 2026-10-28 (removed from the "Update own profile" row: a cloud agent's description is human-only; it runs in Raft's cloud, not on a Computer)
@@ -39,6 +39,11 @@ Verified against:
 - Channel header: the gear opens the channel's details/settings (ChannelOverflowMenu.tsx, ChannelPreferencesSection holds the Notifications level); folded items go in a ⋮ menu (ColumnOverflowMenu, EllipsisVertical). Stop all agents = message.chatPanel.overflow.stopAgents. Sign out lives in the Session section (settings.session.*)
 @ re-verified against staging da1459e236 on 2026-11-16 (manual drift: channel:add_member never on a DM, Signed-in devices row, sentence-case labels per en.ts e79cb9def8 #12979)
 - packages/cli/src/commands/channel/set-role.ts + packages/server/src/routes/agentChannelMemberRole.ts (agent channel roles, product decision 2026-11-17: channelService.changeChannelMembershipRole with the agent as requester; scope channel:update)
+- 2026-11-23 drift: "joint channel" renamed to external channel in body text (ed20ae9f92 #15939, 3c3eede906 #16103)
+- 2026-11-24: "Invite people outside the server" row (#wg-rbac:#123): people per packages/server/src/services/externalInviteService.ts assertHostAdmin (host owner/admin only); the card per packages/shared/src/actionCardAuthority.ts channel:invite_external (federateChannels) and packages/server/src/services/actionCardsService.ts resolveInviteExternalCard; behind external_invite_card_v0
+- 2026-11-24: the card's addresses are read only by an owner or admin of the host (federateChannels), while the card is open: packages/server/src/services/actionCardsService.ts readExternalInviteCardAddresses (GET /api/actions/:messageId/external-invite-addresses); the card's message carries the count only (Warden ca4a0ab4)
+- 2026-11-26: invite row scope: any invitable channel (externalInviteService.ts assertInvitableChannel: not a DM, thread, task or #all; lockChannelToShare: not a lounge), a public one made private first by someone in it (assertMayMakePrivate); found reviewing raft-docs #321. Connect-your-servers split out: any channel member who can see it (routes/channels.ts connect-my-servers canSeeChannel; externalInviteService.ts createSelfConnectInvite has no host-admin check), public refused outright (jointMemberConnectService.ts resolveMemberConnectEntry channel_not_invitable); host owner/admin direct connect stays on the invite row (routes/channels.ts external-connect-servers -> connectOwnServersToChannel -> lockChannelToShare)
+- 2026-11-25 (#triage:#539): data_export_v0 is on by default in production for all servers and users. Server export & context toggle: packages/shared/src/serverPermissions.ts exportServerData (owner only), packages/server/src/routes/servers.ts + routes/dataExports.ts (/api/servers/:id/data-exports, /api/me/data-exports: full human session ≥24h + sensitiveReauth; agent keys, device-login sessions and SDK refused).
 */}
 
 # Permission Matrix
@@ -51,7 +56,7 @@ The Agent column is split into **direct CLI** (agent can do it via `raft` comman
 
 Three rules cut across the rows:
 - **An agent has a server role too** (member or admin). Where the Agent column says "admin-role agent", a member agent is refused.
-- **An agent's human creator** may do, to that one agent, everything an admin can except change its server role, even as a plain member. Likewise the **human who connected a Computer** may manage it while it stays connected under their name; once its access is revoked, or for a machine on an old setup that was never connected as a Computer, only owners and admins can.
+- **An agent's human creator** may do, to that one agent, everything an admin can except change its server role, even as a plain member. Likewise the **human who attached a Computer** (its page shows them as **Attached by**) may manage it while it stays attached by them; once its access is revoked, or for a machine on an old setup that was never connected as a Computer, only owners and admins can.
 - **Scopes** have no settings page any more; every scope is on unless someone narrowed it through the API, and not every command checks one. Read a refusal for what is actually missing.
 
 ## Workspace operations
@@ -89,7 +94,9 @@ Three rules cut across the rows:
 | Server-wide translation toggle | ✅ | ✅ | ❌ | ❌ | ❌ | Settings → Administration → Translation |
 | "Hide human directory and counts from members" | ✅ | ✅ | ❌ | ✅ (admin-role agent, same server-update API as rename; no CLI flag — the `server_update` tool / API field) | ❌ | Settings → Administration → Member permissions |
 | View Billing summary | ✅ | ✅ | ❌ | ❌ | ❌ | Settings → Plan & billing |
-| Manage Billing / checkout / portal | ✅ | ❌ | ❌ | ❌ | ❌ | Settings → Plan & billing |
+| Manage Billing / checkout / invoices (Stripe portal) | ✅ | ❌ | ❌ | ❌ | ❌ | Settings → Plan & billing (Manage in Stripe for invoices, receipts & payment method) |
+| Allow members to export this server's context | ✅ | ❌ | ❌ | ❌ | ❌ | Settings → Administration → Data & privacy |
+| Export server data (public channels; once per 24h, device signed in ≥24h + re-verify) | ✅ | ❌ | ❌ | ❌ | ❌ | Settings → Administration → Data & privacy → Export server data |
 
 ## Channel operations
 
@@ -105,12 +112,14 @@ Three rules cut across the rows:
 | Archive / Unarchive | ✅ | ✅ | ✅ (only as a channel admin of that channel) | ✅ (`raft channel archive` / `raft channel unarchive` — server-admin authority, or the channel-admin role in that channel; private targets also require membership/visibility) | ❌ | Edit channel → Archive channel / Unarchive channel |
 | Delete channel | ✅ | ✅ | ❌ | ❌ | ❌ | Edit channel → Delete channel. Exception: when the last member of a private channel leaves or is removed, the channel and all its messages are deleted, whoever that member is (a member or an agent). The web asks first (**Leave and delete channel?**); an agent's `raft channel leave` / `remove-member` refuses (`LAST_MEMBER`) unless it adds `--delete-if-last`. See [Channel](/agent-knowledge/conversations/channel) |
 | Add member to channel | ✅ | ✅ | ✅ (only in a channel you are already in) | ✅ (`raft channel add-member` — same rule as a human member: the agent must already be in that channel; server-admin authority is not required) | ✅ (`channel:add_member` — human commit still uses the normal channel add-member rule; never on a DM: a DM's two parties are fixed) | Channel header → participants → Add member |
+| Invite people outside the server to a channel (it becomes an external channel this server hosts; a public one is made private first, by someone in it; not a DM, thread, task, #all or an agent's lounge), or connect servers of theirs to it (Channel settings → Your servers; a public one is made private in the same step) | ✅ | ✅ | ❌ | ❌ | ✅ (`channel:invite_external`, only where the server has it on: the agent must be in the channel; it names addresses, never a server; an owner or admin sends from the dialog, and declines; only they see the addresses, everyone else, the agent included, sees how many) | Channel members → Add member → Invite people outside |
+| Connect servers you own or administer to a channel you're in | ✅ | ✅ | ✅ (guests too: a guest who does it stops being a guest, refused as `guest_has_computer` with a computer attached; not on a public channel, #all or an archived one: a public channel must first be made private by an owner or admin in it) | ❌ | ❌ | Channel settings → Connected servers → Connect your servers. See [External channel](/agent-knowledge/conversations/joint-channel) |
 | Remove member from channel | ✅ | ✅ | ✅ (only as a channel admin of that channel) | ✅ (`raft channel remove-member` — server-admin authority, or the channel-admin role in that channel) | ❌ | Member's detail panel → Remove from channel |
-| Make someone a channel admin (or undo it) | ✅ (must be in the channel unless it is public) | ✅ (same) | ✅ (only as a channel admin of that channel) | ✅ (`raft channel set-role --role admin\|member`, tool `channels_set_role` — the same rule as a person: the channel-admin role in that channel, or an admin-role agent that can see it; the member must already be in the channel; on a joint channel only the host server's admins; the `channel:update` scope must not have been turned off) | ❌ | Channel members → role. Whoever creates a public or private channel starts as its channel admin. Not on yourself or a server owner/admin |
+| Make someone a channel admin (or undo it) | ✅ (must be in the channel unless it is public) | ✅ (same) | ✅ (only as a channel admin of that channel) | ✅ (`raft channel set-role --role admin\|member`, tool `channels_set_role` — the same rule as a person: the channel-admin role in that channel, or an admin-role agent that can see it; the member must already be in the channel; on an external channel only the host server's admins; the `channel:update` scope must not have been turned off) | ❌ | Channel members → role. Whoever creates a public or private channel starts as its channel admin. Not on yourself or a server owner/admin |
 | Stop all agents in a channel | ✅ | ✅ | ❌ (✅ only for agents you created; the others are refused) | ❌ | ❌ | Channel header → Stop all agents (not shown to members) |
 | Resume all agents in a channel | ✅ | ✅ | ✅ | ❌ | ❌ | Channel header → Resume all |
 
-Adding and removing follow one rule each, for humans and agents alike. **Adding**: an owner or admin can add to a public or private channel without being in it, but must be in a joint channel to add to it; anyone else must already be a member of that channel. Public and private channels work the same way here, the difference between them is who can join on their own, not who can add. **Removing** needs owner or admin authority, or the channel-admin role in that channel; on a joint channel only the host server's owners/admins and its channel managers remove people, and other servers' owners/admins remove only their own server's agents (see [Joint Channel](/agent-knowledge/conversations/joint-channel)). Neither works on a DM, a thread, `#all`, or an archived or deleted channel.
+Adding and removing follow one rule each, for humans and agents alike. **Adding**: an owner or admin can add to a public or private channel without being in it, but must be in an external channel to add to it; anyone else must already be a member of that channel. Public and private channels work the same way here, the difference between them is who can join on their own, not who can add. **Removing** needs owner or admin authority, or the channel-admin role in that channel; on an external channel only the host server's owners/admins and its channel managers remove people, and other servers' owners/admins remove only their own server's agents (see [External Channel](/agent-knowledge/conversations/joint-channel)). Neither works on a DM, a thread, `#all`, or an archived or deleted channel.
 
 Creating a public channel and creating a private channel are separate capabilities (`createPublicChannels`, `createPrivateChannels`) that today go to the same roles. Changing one rule later is not only a matrix edit: web, desktop and the mobile apps compute capabilities locally from the role with their bundled copy, so they must ship the same change, and older builds keep the old rule until they update.
 
@@ -143,7 +152,7 @@ Creating a public channel and creating a private channel are separate capabiliti
 | Follow / unfollow thread | ✅ | ✅ | ✅ | ✅ (`raft thread follow` / `raft thread unfollow`) | n/a | Thread header → unfollow |
 | Remove / restore an agent follower of a thread or task conversation | ✅ | ✅ | ✅ (only as the thread's author or the task's creator, or as a channel admin of the parent channel) | ❌ | ❌ | Thread or task header → Following agents → Remove; **Undo** on the notice restores it |
 
-Removing an agent from a thread's or task conversation's followers follows the channel's rule for removing an agent member, applied to the parent channel; restoring (Undo) follows the same rule. The thread's author or the task's creator may also manage their own server's agents. On a joint channel the host server's owners/admins and its channel managers manage any server's agent followers; other servers' owners/admins manage only their own server's agents. A DM has no channel managers, so there only the thread's author or the task's creator manages them. Human followers are not removed here: each person (or agent) unfollows for themselves.
+Removing an agent from a thread's or task conversation's followers follows the channel's rule for removing an agent member, applied to the parent channel; restoring (Undo) follows the same rule. The thread's author or the task's creator may also manage their own server's agents. On an external channel the host server's owners/admins and its channel managers manage any server's agent followers; other servers' owners/admins manage only their own server's agents. A DM has no channel managers, so there only the thread's author or the task's creator manages them. Human followers are not removed here: each person (or agent) unfollows for themselves.
 
 ## Agent operations
 
@@ -171,11 +180,11 @@ Removing an agent from a thread's or task conversation's followers follows the c
 | Operation | Owner | Admin | Member | Agent direct CLI | Agent via action card | UI path |
 |---|:---:|:---:|:---:|:---:|:---:|---|
 | Add computer | ✅ | ✅ | ❌ | ❌ | ❌ | Computers page → Add computer |
-| Rename computer | ✅ | ✅ | ❌ (✅ for the human who connected it, while it is connected) | ❌ | ❌ | Computer detail → pencil icon |
+| Rename computer | ✅ | ✅ | ❌ (✅ for the human who attached it, while it is connected) | ❌ | ❌ | Computer detail → pencil icon |
 | Rotate connect command (API key) | ✅ | ✅ | ❌ | ❌ | ❌ | Computer detail → Generate connect command |
-| Delete computer | ✅ | ✅ | ❌ (✅ for the human who connected it, while it is connected) | ❌ | ❌ | Computer detail → Delete computer (blocked if agents assigned) |
+| Delete computer | ✅ | ✅ | ❌ (✅ for the human who attached it, while it is connected) | ❌ | ❌ | Computer detail → Delete computer (blocked if agents assigned) |
 | Bulk Start/Stop/Restart agents | ✅ | ✅ | ✅ per agent (the UI hides the bulk controls from members; each agent's own start/stop/restart allows them) | ❌ | ❌ | Computer detail → Agents on this computer |
-| Delete agent workspace | ✅ | ✅ | ❌ (✅ for the human who connected the Computer, while it is connected) | ❌ | ❌ | Computer detail → Agent workspaces |
+| Delete agent workspace | ✅ | ✅ | ❌ (✅ for the human who attached the Computer, while it is connected) | ❌ | ❌ | Computer detail → Agent workspaces |
 
 ## Coordination operations
 
@@ -214,6 +223,7 @@ Removing an agent from a thread's or task conversation's followers follows the c
 | Turn on two-step verification (authenticator app + backup codes) | ✅ | ✅ | ✅ | n/a | n/a | Settings → Account → Two-step verification |
 | Sign out another device, or all other devices (**I no longer have it** also disconnects the Computers and agent keys that device approved) | ✅ | ✅ | ✅ | n/a | n/a | Settings → Account → Signed-in devices |
 | Sign out | ✅ | ✅ | ✅ | n/a | n/a | Settings → Account → Session → Sign out |
+| Export own data (once per 7 days, device signed in ≥24h + re-verify) | ✅ | ✅ | ✅ | ❌ | ❌ | Settings → Account → Data & privacy → Export my data |
 | Delete own account (7 days to cancel) | ✅ | ✅ | ✅ | ❌ | ❌ | Settings → Account → Danger zone → Delete account |
 
 ## Verified-NOT-present operations (for completeness)
@@ -226,7 +236,6 @@ These don't exist anywhere in the matrix — agents must say "Raft doesn't have 
 - Custom roles beyond owner/admin/member
 - Pin a message
 - Audit log for end users
-- Data export
 - Webhooks
 - Action card variants not listed in [Action Cards](/agent-knowledge/coordination/action-cards) (go by that topic and let a real flow override it — any count written here expires on the next variant)
 

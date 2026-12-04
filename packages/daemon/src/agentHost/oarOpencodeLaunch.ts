@@ -56,7 +56,7 @@ import {
   type OpenCodeSessionResumeDecision,
 } from "../drivers/index";
 import type { SpawnContext } from "../drivers/types";
-import { RuntimeExecutableNotFoundError } from "../spawnFailureErrors";
+import { RuntimeExecutableNotFoundError, RuntimeInstallationSetupError } from "../spawnFailureErrors";
 import { prepareManagedMcpRuntimeProxy, type ManagedMcpRuntimeEndpoint } from "../managedMcpRuntimeProxy";
 import { resolveRaftHome } from "../raftHome";
 import { launchEnvOverlay } from "./oarGrokLaunch";
@@ -189,6 +189,16 @@ async function installedOpencode(read: () => Promise<InstallationSnapshot>): Pro
   if (installation.kind === "not_found") {
     throw new RuntimeExecutableNotFoundError({ runtimeId: "opencode", message: "OpenCode CLI (opencode) was not found on this computer" });
   }
+  // A setup problem (not OpenCode's CLI, a failed readiness check, a host it cannot run on) is no version matter: the start fails saying so.
+  if (installation.kind === "unsupported" && installation.code !== "version_unsupported") {
+    throw new RuntimeInstallationSetupError({
+      runtimeId: "opencode",
+      displayName: "OpenCode",
+      setupCode: installation.code,
+      setupReason: installation.reason,
+      ...("command" in installation ? { command: installation.command } : {}),
+    });
+  }
   if (installation.kind !== "available" || installation.via !== "executable") throw new OarLaunchDeclined("opencode_version_unsupported");
   const version = installation.version;
   if (!version || openCodeMajor(version) === null) throw new OarLaunchDeclined("opencode_version_unknown");
@@ -264,18 +274,26 @@ export async function prepareOpencodeOarLaunch(ctx: SpawnContext, deps: Opencode
   // than an upgrade since.
   const { command, version, release } = await installedOpencode(deps.readInstallation ?? (() => readOpenCodeInstallation()));
 
-  // Never across OpenCode major lines (the driver's rule and record file),
-  // but on 2.x OAR decides whether 2.x knows the session (opencodeResumeOrDecline).
-  const slockHome = ctx.slockHome ? path.resolve(ctx.slockHome) : resolveRaftHome();
-  const recordPath = openCodeSessionRecordPath(slockHome, ctx.agentId);
-  const recordRead = readOpenCodeSessionRecord(recordPath);
-  const sessionId = ctx.config.sessionId?.trim() || null;
-  const choice = opencodeResumeOrDecline(decideOpenCodeSessionResume(sessionId, recordRead, version), release.major);
-  // A session that could not be recorded afterwards would be resumable
-  // without provenance: proved writable before anything starts.
-  ensureOpenCodeSessionRecordWritable(recordPath);
-  const alreadyRecorded = choice === "resume" && recordRead.kind === "record"
-    && recordRead.record.sessionId === sessionId && recordRead.record.opencodeMajor === release.major;
+  // Workers never resume sessions and must not read or overwrite the parent
+  // agent's OpenCode session-provenance file.
+  let resume: string | null = null;
+  let record: { path: string; version: string; alreadyRecorded: boolean } | null = null;
+  if (!ctx.worker) {
+    // Never across OpenCode major lines (the driver's rule and record file),
+    // but on 2.x OAR decides whether 2.x knows the session (opencodeResumeOrDecline).
+    const slockHome = ctx.slockHome ? path.resolve(ctx.slockHome) : resolveRaftHome();
+    const recordPath = openCodeSessionRecordPath(slockHome, ctx.agentId);
+    const recordRead = readOpenCodeSessionRecord(recordPath);
+    const sessionId = ctx.config.sessionId?.trim() || null;
+    const choice = opencodeResumeOrDecline(decideOpenCodeSessionResume(sessionId, recordRead, version), release.major);
+    // A session that could not be recorded afterwards would be resumable
+    // without provenance: proved writable before anything starts.
+    ensureOpenCodeSessionRecordWritable(recordPath);
+    const alreadyRecorded = choice === "resume" && recordRead.kind === "record"
+      && recordRead.record.sessionId === sessionId && recordRead.record.opencodeMajor === release.major;
+    resume = choice === "resume" ? sessionId : null;
+    record = { path: recordPath, version, alreadyRecorded };
+  }
 
   const env = await (deps.prepareEnvironment ?? prepareOpenCodeOarEnvironment)(ctx, version);
   // Attached as the driver attaches it: always, an empty catalog included.
@@ -291,9 +309,9 @@ export async function prepareOpencodeOarLaunch(ctx: SpawnContext, deps: Opencode
     command,
     release,
     env,
-    resume: choice === "resume" ? sessionId : null,
+    resume,
     managedMcp,
-    record: { path: recordPath, version, alreadyRecorded },
+    record,
     openGate: deps.openGate ?? openOpencodeSerially,
   }, deps.inherited);
 }

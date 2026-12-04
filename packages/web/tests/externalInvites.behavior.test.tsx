@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import "./helpers/domSetup";
+import { createIntl } from "react-intl";
+import { en } from "../src/i18n/messages/en";
 
 import { useChannelStore } from "../src/store/channelStore";
 import {
   channelKeepsPrivateForExternal,
   externalInviteDaysLeft,
-  externalInviteErrorMessageId,
+  externalInviteErrorText,
   isExternallyInvitableChannel,
   parseEmailEntries,
 } from "../src/components/channel/externalInvites";
@@ -49,25 +51,26 @@ test("days left round up and never read 0 while the invite is open", () => {
   assert.equal(externalInviteDaysLeft("2026-11-12T13:00:00Z", now), 13);
 });
 
-function apiError(status: number, code?: string) {
-  return { response: { status, data: code ? { error: "server text", code } : { error: "server text" } } };
+function apiError(status: number, data?: Record<string, unknown>) {
+  return { response: { status, data: data ?? {} } };
 }
 
-test("server errors map to friendly messages by code, then by status", () => {
-  assert.equal(externalInviteErrorMessageId(apiError(429, "daily_cap")), "channel.externalInvite.error.dailyCap");
-  assert.equal(externalInviteErrorMessageId(apiError(429)), "channel.externalInvite.error.dailyCap");
-  assert.equal(externalInviteErrorMessageId(apiError(409, "free_external_limit")), "channel.externalInvite.error.freeLimit");
-  assert.equal(externalInviteErrorMessageId(apiError(409, "channel_full")), "channel.externalInvite.error.channelFull");
-  assert.equal(externalInviteErrorMessageId(apiError(409, "external_members_keep_private")), "channel.externalInvite.error.keepPrivate");
-  assert.equal(externalInviteErrorMessageId(apiError(403, "channel_membership_required")), "channel.externalInvite.error.membershipRequired");
-  assert.equal(externalInviteErrorMessageId(apiError(400, "make_private_required")), "channel.externalInvite.error.makePrivateRequired");
-  assert.equal(externalInviteErrorMessageId(apiError(409, "connecting")), "channel.externalInvite.error.connecting");
-  assert.equal(externalInviteErrorMessageId(apiError(409, "invite_not_pending")), "channel.externalInvite.error.notPending");
-  assert.equal(externalInviteErrorMessageId(apiError(403, "forbidden")), "channel.externalInvite.error.forbidden");
-  // The flag-off 404 carries no code.
-  assert.equal(externalInviteErrorMessageId(apiError(404)), "channel.externalInvite.error.notFound");
-  assert.equal(externalInviteErrorMessageId(apiError(500, "internal_server_error")), "channel.externalInvite.error.generic");
-  assert.equal(externalInviteErrorMessageId(new Error("network")), "channel.externalInvite.error.generic");
+// Refusal P3 slice B3 (#wg-ax:#13): the codes only picked wording; the server's sentence is shown.
+test("a refused invite request shows the server's sentence; without one, a short line by status", () => {
+  const intl = createIntl({ locale: "en", messages: en as Record<string, string> });
+  const text = (err: unknown) => externalInviteErrorText(err, intl.formatMessage);
+  const sentence = "This server has sent as many external invites as it can today. Try again tomorrow.";
+  // The new shape, a listed code or not.
+  assert.equal(text(apiError(429, { error: sentence, code: "daily_cap" })), sentence);
+  assert.equal(text(apiError(409, { error: "This channel has no room for more people outside the server.", code: "channel_full" })), "This channel has no room for more people outside the server.");
+  assert.equal(text(apiError(409, { error: "This server can't add people from outside to another channel right now.", code: "free_external_limit" })), "This server can't add people from outside to another channel right now.");
+  // The old shape, the code as `error`: never shown; the line by status.
+  assert.equal(text(apiError(409, { error: "channel_full" })), en["channel.externalInvite.error.generic"]);
+  assert.equal(text(apiError(429, { error: "daily_cap" })), en["externalInvite.error.tooManyAttempts"]);
+  assert.equal(text(apiError(429)), en["externalInvite.error.tooManyAttempts"]);
+  assert.equal(text(apiError(404)), en["channel.externalInvite.error.generic"]);
+  assert.equal(text(apiError(500, { error: "Failed to send external invites" })), en["channel.externalInvite.error.generic"]);
+  assert.equal(text(new Error("network")), en["channel.externalInvite.error.generic"]);
 });
 
 // #12190: `hasExternalRelation` reaches only the channel's own non-guest

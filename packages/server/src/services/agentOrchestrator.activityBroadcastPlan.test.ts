@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { planActivityBroadcastAction } from "./agentOrchestrator";
+import { activityLogPersistSkipReason, planActivityBroadcastAction } from "./agentOrchestrator";
 
 test("planActivityBroadcastAction persists and emits immediately when trajectory entries are present", () => {
   assert.equal(
@@ -103,4 +103,13 @@ test("planActivityBroadcastAction refreshes delivery-ack turn-active without per
     }),
     "delivery-ack-refresh",
   );
+});
+
+test("#triage:#472 (PR #4619): activityLogPersistSkipReason preserves delivery_ack_refresh and all other skip actions", () => {
+  assert.equal(activityLogPersistSkipReason("kernel-preserve"), "kernel_preserve");
+  assert.equal(activityLogPersistSkipReason("heartbeat-refresh"), "heartbeat_refresh");
+  assert.equal(activityLogPersistSkipReason("probe-refresh"), "probe_refresh");
+  assert.equal(activityLogPersistSkipReason("delivery-ack-refresh"), "delivery_ack_refresh");
+  assert.equal(activityLogPersistSkipReason("debounce-only"), "debounce_only");
+  assert.equal(activityLogPersistSkipReason(undefined), "debounce_only");
 });

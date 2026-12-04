@@ -284,7 +284,6 @@ test("slice 11 refusals pass the refusal rules and keep the codes clients and te
     [agentHistoryLimitedRefusal({ plan: "free", cutoff: new Date() }), "HISTORY_LIMITED"],
     [agentHistoryLimitedRefusal({ plan: "free", cutoff: new Date() }, "file"), "HISTORY_LIMITED"],
     [channelBillingReadOnlyRefusal({ reason: "external_limit_frozen", freezeAt: new Date() }), "external_limit_frozen"],
-    [channelBillingReadOnlyRefusal({ reason: "joint_over_limit" }), "channel_read_only"],
     [attachmentTooLargeRefusal(50 * 1024 * 1024), "ATTACHMENT_TOO_LARGE"],
   ];
   for (const [reason, code] of [
@@ -305,6 +304,8 @@ test("slice 11 refusals pass the refusal rules and keep the codes clients and te
     [appRegistrationScopeRefusal("scopes must be an array"), "scopes_invalid"],
     [appRegistrationScopeRefusal("scope list is odd"), "INVALID_APP_METADATA"],
   );
+  // An assignee outside the channel: the fallback is where they are (a DM; a guest has none, so their channel).
+  assert.match(taskAssignRefusal("assignee is not a member of this channel", "#ops", 7).error, /If you can't add them, ask them where they are instead: in a DM, or for a guest in the channel they're a guest in \(if you aren't in it, ask someone who is\)\.$/);
   for (const [refusal, code] of cases) {
     assert.equal(refusal.code, code);
     assert.doesNotThrow(() => refusalBody(refusal), code);

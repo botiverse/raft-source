@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { classifySpawnFailure } from "../spawnFailureClassification";
-import { appendFileSync, chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { createConnection, type AddressInfo, type Socket } from "node:net";
 import os from "node:os";
@@ -14,6 +14,7 @@ import {
   PiSdkRuntimeSession,
   buildBuiltInAgentDir,
   buildPiSessionCreateEnvPatch,
+  buildPiToolSpawnEnv,
   buildBuiltInSessionDir,
   buildPiLegacyRpcArgs,
   buildPiSessionDir,
@@ -23,7 +24,6 @@ import {
   resolveBuiltInThinkingLevel,
   type AnthropicGatewayThinkingContract,
   createPiSdkEventMappingState,
-  PI_PROVIDER_FINISH_ERROR_CONTINUE_MESSAGE,
   detectPiModels,
   detectPiModelsFromRegistry,
   mapPiSdkEventToParsedEvents,
@@ -54,7 +54,7 @@ import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import { streamSimple as streamSimpleAnthropicMessages } from "@earendil-works/pi-ai/api/anthropic-messages";
 import { getGlobalDispatcher } from "undici";
 import net from "node:net";
-import { resolveRuntimeSessionRef, writeRuntimeLifecycleDiagnosticRecord } from "./runtimeArtifacts";
+import { MAX_RUNTIME_SESSION_HANDOFF_AGE_MS, MAX_RUNTIME_SESSION_HANDOFF_FILES, pruneRuntimeSessionHandoffs, resolveRuntimeSessionRef, writeRuntimeLifecycleDiagnosticRecord, writeRuntimeTerminalCauseRecord } from "./runtimeArtifacts";
 import type { ParsedEvent, SpawnContext } from "./types";
 import { traceRows } from "../testing/traceRows";
 import { makeDeterministicTracer } from "../testing/deterministicTracer";
@@ -1200,7 +1200,7 @@ test("Built-in gateway inherits Qwen Token Plan payload compatibility from the P
           provider: {
             kind: "gateway",
             providerId: "openai-compatible",
-            baseUrl: "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/",
+            baseUrl: "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1/",
             apiKey: "sk-qwen-token-plan-test",
             supportsImageInput: true,
           },
@@ -1231,7 +1231,9 @@ test("Built-in gateway inherits Qwen Token Plan payload compatibility from the P
       assert.equal(model.id, "qwen3.8-max");
       assert.equal(model.api, "openai-completions");
       const openAIModel = model as Model<"openai-completions">;
-      assert.equal(openAIModel.compat?.supportsDeveloperRole, false);
+      // pi 1.6.0 dropped the explicit `supportsDeveloperRole: false` from the Qwen entries, and a gateway is
+      // registered as `openai`, so Raft states the role from the endpoint: off api.openai.com, system.
+      assert.equal(openAIModel.compat?.supportsDeveloperRole, false, "stated from the endpoint: a gateway is registered as `openai`, so pi would otherwise pick the developer role");
       assert.equal(openAIModel.compat?.supportsStore, false);
       assert.equal(openAIModel.compat?.thinkingFormat, "qwen");
       assert.equal(model.name, "Qwen3.8 Max");
@@ -1318,10 +1320,12 @@ test("Built-in Qwen Token Plan CN preset resolves without a custom gateway and e
       assert.ok(model);
       assert.equal(model.provider, "qwen-token-plan-cn");
       assert.equal(model.id, "qwen3.8-max");
-      assert.equal(model.baseUrl, "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1");
+      assert.equal(model.baseUrl, "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1");
       assert.equal(model.api, "openai-completions");
       const openAIModel = model as Model<"openai-completions">;
-      assert.equal(openAIModel.compat?.supportsDeveloperRole, false);
+      // The provider is registered under its own id here, so pi's endpoint detection keeps the system role
+      // (pi 1.6.0 dropped the explicit `supportsDeveloperRole: false` from the Qwen entries).
+      assert.equal(openAIModel.compat?.supportsDeveloperRole, undefined, "left to endpoint detection, which keeps the system role off api.openai.com");
       assert.equal(openAIModel.compat?.supportsStore, false);
       assert.equal(openAIModel.compat?.thinkingFormat, "qwen");
 
@@ -1839,8 +1843,10 @@ test("SDK event mapping fails closed when retry terminal sequencing is incomplet
   ]);
 });
 
-// task #triage:#431: pi-ai maps an OpenAI-compatible `finish_reason: "error"` to this
-// non-retryable error; right after committed tool results it used to just stop the turn.
+// pi-ai maps an OpenAI-compatible `finish_reason: "error"` to this message. Since pi-ai 1.6.1 that
+// text is in its RETRYABLE_PROVIDER_ERROR_PATTERN, so Pi's own AgentSession retries the stop
+// (auto_retry_*) inside the run: Raft no longer continues past it, and only holds the error until
+// the turn settles, then surfaces it (see the real-chain test below).
 const PROVIDER_FINISH_ERROR = "Provider finish_reason: error";
 
 function piToolRunThenAssistant(callId: string, final: Record<string, unknown>): AgentSessionEvent[] {
@@ -1867,56 +1873,22 @@ function piToolRunThenFinishError(callId: string): AgentSessionEvent[] {
   return piToolRunThenAssistant(callId, { stopReason: "error", errorMessage: PROVIDER_FINISH_ERROR, content: [] });
 }
 
-function piContinuationRun(): AgentSessionEvent[] {
-  return [
-    { type: "agent_start" },
-    {
-      type: "message_end",
-      message: { role: "custom", customType: "raft_provider_finish_error_continue", content: "continue", display: false },
-    },
-    { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }] } },
-    { type: "agent_end", messages: [], willRetry: false },
-    { type: "agent_settled", aborted: false },
-  ] as unknown as AgentSessionEvent[];
-}
-
-test("⭐ SDK event mapping continues once past an empty finish_reason error after committed tool results (task #triage:#431)", () => {
+test("SDK event mapping holds an empty finish_reason error until the turn settles, then surfaces it", () => {
   const state = createPiSdkEventMappingState("pi-session-finish-error");
-  const first = piToolRunThenFinishError("call-1").flatMap((event) => mapPiSdkEventToParsedEvents(event, state));
+  const events = piToolRunThenFinishError("call-1").flatMap((event) => mapPiSdkEventToParsedEvents(event, state));
 
-  assert.deepEqual(first.filter((event) => event.kind === "error"), [], "the error is held, not surfaced");
-  assert.equal(first.filter((event) => event.kind === "turn_end").length, 0, "the daemon turn stays open");
-  assert.equal(state.providerFinishErrorContinueRequested, true);
-  state.providerFinishErrorContinueRequested = false; // what the driver does when it continues
-
-  const continuation = piContinuationRun().flatMap((event) => mapPiSdkEventToParsedEvents(event, state));
-  assert.deepEqual(continuation.filter((event) => event.kind === "error"), []);
-  assert.equal(continuation.filter((event) => event.kind === "tool_call").length, 0, "no tool is replayed");
-  assert.deepEqual(continuation.filter((event) => event.kind === "turn_end"), [
+  assert.deepEqual(events.filter((event) => event.kind === "error"), [
+    { kind: "error", message: PROVIDER_FINISH_ERROR },
+  ]);
+  assert.deepEqual(events.filter((event) => event.kind === "turn_end"), [
     { kind: "turn_end", sessionId: "pi-session-finish-error" },
   ]);
-  assert.equal(state.providerFinishErrorContinueRequested, false);
+  assert.equal(events.filter((event) => event.kind === "tool_call").length, 1, "the committed tool run is untouched");
 });
 
-test("SDK event mapping surfaces a second finish_reason error in the same turn, and the next turn may continue again", () => {
-  const state = createPiSdkEventMappingState("pi-session-finish-error-twice");
-  piToolRunThenFinishError("call-1").forEach((event) => mapPiSdkEventToParsedEvents(event, state));
-  assert.equal(state.providerFinishErrorContinueRequested, true);
-  state.providerFinishErrorContinueRequested = false;
-
-  const second = piToolRunThenFinishError("call-2").flatMap((event) => mapPiSdkEventToParsedEvents(event, state));
-  assert.deepEqual(second.filter((event) => event.kind === "error"), [{ kind: "error", message: PROVIDER_FINISH_ERROR }]);
-  assert.equal(second.filter((event) => event.kind === "turn_end").length, 1);
-  assert.equal(state.providerFinishErrorContinueRequested, false);
-  assert.equal(state.providerFinishErrorSurfacedSecond, true, "the driver traces the second occurrence");
-  state.providerFinishErrorSurfacedSecond = false;
-
-  // A new daemon turn has its own single continuation.
-  piToolRunThenFinishError("call-3").forEach((event) => mapPiSdkEventToParsedEvents(event, state));
-  assert.equal(state.providerFinishErrorContinueRequested, true);
-});
-
-test("SDK event mapping surfaces finish errors it cannot safely continue past", () => {
+test("SDK event mapping surfaces a provider finish error the same way whatever preceded it", () => {
+  // Pi retries the stop itself, so none of these is Raft's to continue past any more: each is held
+  // to the settle and surfaced there, exactly once, with the turn ending once.
   const cases: Array<{ name: string; sequence: AgentSessionEvent[] }> = [
     {
       name: "no committed tool result before it",
@@ -1964,37 +1936,17 @@ test("SDK event mapping surfaces finish errors it cannot safely continue past", 
     const events = sequence.flatMap((event) => mapPiSdkEventToParsedEvents(event, state));
     assert.equal(events.filter((event) => event.kind === "error").length, 1, name);
     assert.equal(events.filter((event) => event.kind === "turn_end").length, 1, name);
-    assert.equal(state.providerFinishErrorContinueRequested, false, name);
   }
 });
 
-/** Defers what an agent_settled listener starts until the listeners return, as Pi's AgentSession does. */
-function createSettleDeferringFakeSession(
-  sessionId: string,
-  runs: AgentSessionEvent[][],
-  calls: string[],
-  options?: { continuationError?: Error },
-) {
+/** A fake AgentSession that replays one queued run per prompt. */
+function createFakeSession(sessionId: string, runs: AgentSessionEvent[][], calls: string[]) {
   let listener: ((event: AgentSessionEvent) => void) | null = null;
-  let emittingSettled = false;
   let runIndex = 0;
-  const deferred: Array<() => Promise<void>> = [];
   const run = async () => {
-    for (const event of runs[runIndex++] ?? []) {
-      if (event.type !== "agent_settled") {
-        listener?.(event);
-        continue;
-      }
-      emittingSettled = true;
-      try {
-        listener?.(event);
-      } finally {
-        emittingSettled = false;
-      }
-      for (const action of deferred.splice(0)) await action();
-    }
+    for (const event of runs[runIndex++] ?? []) listener?.(event);
   };
-  const fake = {
+  return {
     sessionId,
     isStreaming: false,
     subscribe(cb: (event: AgentSessionEvent) => void) {
@@ -2007,52 +1959,27 @@ function createSettleDeferringFakeSession(
       calls.push(`prompt:${text}`);
       await run();
     },
-    async sendCustomMessage(
-      message: { customType: string; display: boolean },
-      sendOptions?: { triggerTurn?: boolean },
-    ): Promise<void> {
-      if (emittingSettled) {
-        deferred.push(() => fake.sendCustomMessage(message, sendOptions));
-        return;
-      }
-      calls.push(`custom:${message.customType}:display=${message.display}:triggerTurn=${sendOptions?.triggerTurn}`);
-      if (options?.continuationError) throw options.continuationError;
-      await run();
-    },
     async steer() {},
     async abort() {},
     dispose() {
       calls.push("dispose");
     },
   };
-  return fake;
 }
 
-async function runFinishErrorRuntime(
-  runs: AgentSessionEvent[][],
-  options?: { continuationError?: Error; idleSend?: boolean },
-) {
-  const { sink, tracer } = makeDeterministicTracer();
+async function runFinishErrorRuntime(runs: AgentSessionEvent[][]) {
+  const { tracer } = makeDeterministicTracer();
   const calls: string[] = [];
   const events: ParsedEvent[] = [];
-  const fake = createSettleDeferringFakeSession("pi-session-finish-error-runtime", runs, calls, options);
   const workingDirectory = mkdtempSync(path.join(os.tmpdir(), "pi-finish-error-"));
   const runtime = new PiSdkRuntimeSession(
     makeSpawnContext({}, { tracer, launchId: "launch-finish-error", workingDirectory }),
     () => undefined,
-    async () => fake as unknown as AgentSession,
+    async () => createFakeSession("pi-session-finish-error-runtime", runs, calls) as unknown as AgentSession,
   );
   runtime.on("runtime_event", (event) => events.push(event));
   try {
-    if (options?.idleSend) {
-      // The start prompt is a plain wake turn; the delivered (turn/start) idle prompt is the second run.
-      assert.deepEqual(await runtime.start({ text: "wake" }), { ok: true, acceptedAs: "prompt" });
-      await waitForState(() => events.some((event) => event.kind === "turn_end"), "the wake turn ended", { timeoutMs: 1_000, pollIntervalMs: 10 });
-      events.length = 0;
-      assert.deepEqual(runtime.send({ mode: "idle", text: "do the work" }), { ok: true, acceptedAs: "prompt" });
-    } else {
-      assert.deepEqual(await runtime.start({ text: "do the work" }), { ok: true, acceptedAs: "prompt" });
-    }
+    assert.deepEqual(await runtime.start({ text: "do the work" }), { ok: true, acceptedAs: "prompt" });
     await waitForState(
       () => events.some((event) => event.kind === "turn_end"),
       "the daemon turn ended",
@@ -2063,75 +1990,23 @@ async function runFinishErrorRuntime(
   } finally {
     rmSync(workingDirectory, { recursive: true, force: true });
   }
-  const rows = traceRows(sink).filter((row) => row.name === "daemon.pi.provider_finish_error.continued");
-  return { calls, events, continued: rows.map((row) => row.attrs?.outcome), rows };
+  return { calls, events };
 }
 
-test("⭐ PiSdkRuntimeSession continues the session once past a finish_reason error, without re-prompting or replaying tools", async () => {
-  const { calls, events, continued, rows } = await runFinishErrorRuntime([piToolRunThenFinishError("call-1"), piContinuationRun()]);
+test("⭐ PiSdkRuntimeSession ends the turn with Pi's provider error and sends nothing of its own", async () => {
+  const { calls, events } = await runFinishErrorRuntime([piToolRunThenFinishError("call-1")]);
 
-  assert.deepEqual(calls, [
-    "prompt:do the work",
-    "custom:raft_provider_finish_error_continue:display=false:triggerTurn=true",
-  ]);
+  assert.deepEqual(calls, ["prompt:do the work"], "the driver adds no message of its own");
   assert.equal(events.filter((event) => event.kind === "tool_call").length, 1);
-  assert.deepEqual(events.filter((event) => event.kind === "error" || event.kind === "delivery_error"), []);
-  assert.equal(events.filter((event) => event.kind === "turn_end").length, 1);
-  assert.deepEqual(continued, ["requested"]);
-  assert.equal(rows[0]?.attrs?.error_class, "provider_finish_reason_error");
-  assert.equal(rows[0]?.attrs?.session_id, "pi-session-finish-error-runtime");
-  assert.equal(rows[0]?.attrs?.session_id_present, true);
-});
-
-test("PiSdkRuntimeSession surfaces a second finish_reason error in the same turn instead of continuing again", async () => {
-  const { calls, events, continued } = await runFinishErrorRuntime([
-    piToolRunThenFinishError("call-1"),
-    piToolRunThenFinishError("call-2"),
-  ]);
-
-  assert.equal(calls.filter((call) => call.startsWith("custom:")).length, 1);
-  assert.deepEqual(events.filter((event) => event.kind === "error"), [{ kind: "error", message: PROVIDER_FINISH_ERROR }]);
-  assert.equal(events.filter((event) => event.kind === "turn_end").length, 1);
-  assert.deepEqual(continued, ["requested", "surfaced_second"]);
-});
-
-test("PiSdkRuntimeSession surfaces the real reason a continuation could not start, then ends the held turn", async () => {
-  const { events, continued, rows } = await runFinishErrorRuntime([piToolRunThenFinishError("call-1")], {
-    continuationError: new Error("No API key for provider: openai"),
-  });
-
-  // The start failure keeps its own text (and kind), not the provider stop it was continuing past.
   assert.deepEqual(events.filter((event) => event.kind === "error" || event.kind === "delivery_error"), [
-    { kind: "error", message: "No API key for provider: openai" },
-  ]);
-  const kinds = events.map((event) => event.kind);
-  assert.equal(kinds.filter((kind) => kind === "turn_end").length, 1);
-  assert.ok(kinds.lastIndexOf("turn_end") > kinds.indexOf("error"), "the held turn ends after the failure");
-  assert.deepEqual(continued, ["requested", "start_failed"]);
-  assert.equal(rows[1]?.attrs?.error_class, "Error");
-});
-
-test("PiSdkRuntimeSession never turns a delivered prompt's continuation failure into a delivery_error (APM would redeliver it)", async () => {
-  const wake = [
-    { type: "agent_start" },
-    { type: "agent_end", messages: [], willRetry: false },
-    { type: "agent_settled", aborted: false },
-  ] as unknown as AgentSessionEvent[];
-  const { events, continued } = await runFinishErrorRuntime([wake, piToolRunThenFinishError("call-1")], {
-    continuationError: new Error("No API key for provider: openai"),
-    idleSend: true,
-  });
-
-  assert.deepEqual(events.filter((event) => event.kind === "error" || event.kind === "delivery_error"), [
-    { kind: "error", message: "No API key for provider: openai" },
+    { kind: "error", message: PROVIDER_FINISH_ERROR },
   ]);
   assert.equal(events.filter((event) => event.kind === "turn_end").length, 1);
-  assert.deepEqual(continued, ["requested", "start_failed"]);
 });
 
 /**
  * A loopback OpenAI-compatible gateway for the real Pi chain: a bash tool call, then a response
- * that is nothing but `finish_reason: "error"`, then (the continuation) a plain answer.
+ * that is nothing but `finish_reason: "error"`, then (Pi's own retry of it) a plain answer.
  */
 function startFinishErrorGateway(command: string): { server: Server; bodies: Array<Record<string, any>> } {
   const bodies: Array<Record<string, any>> = [];
@@ -2165,7 +2040,7 @@ function startFinishErrorGateway(command: string): { server: Server; bodies: Arr
   return { server, bodies };
 }
 
-test("⭐ real Pi chain: an empty finish_reason error after a tool result continues once inside the same prompt, without re-running the tool", { timeout: 30_000 }, async () => {
+test("⭐ real Pi chain: Pi retries an empty finish_reason error after a tool result itself, without re-running the tool", { timeout: 30_000 }, async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "slock-pi-finish-error-"));
   const workingDirectory = path.join(root, "workspace");
   mkdirSync(workingDirectory, { recursive: true });
@@ -2206,36 +2081,27 @@ test("⭐ real Pi chain: an empty finish_reason error after a tool result contin
   try {
     await runtime.start({ text: "do the work", sessionId: "pi-finish-error-real" });
     await waitForState(() => events.some((event) => event.kind === "turn_end"), "the daemon turn ended", { timeoutMs: 20_000, pollIntervalMs: 10 });
-    await waitForState(() => promptSpans().length === 1, "the original prompt resolved", { timeoutMs: 5_000, pollIntervalMs: 10 });
+    await waitForState(() => promptSpans().length === 1, "the prompt resolved", { timeoutMs: 5_000, pollIntervalMs: 10 });
 
-    // Tool call, the empty error stop, the continuation: and nothing after it.
+    // Tool call, the empty error stop, Pi's own retry of it: and nothing after it.
     assert.equal(gateway.bodies.length, 3, JSON.stringify(gateway.bodies.map((body) => body.messages?.at(-1))));
-    // The tool ran once: neither Pi nor the continuation replayed it.
+    // The tool ran once: neither Pi nor the retry replayed it.
     assert.equal(readFileSync(marker, "utf8"), "ran\n");
     assert.equal(events.filter((event) => event.kind === "tool_call").length, 1);
-    assert.deepEqual(events.filter((event) => event.kind === "error" || event.kind === "delivery_error"), []);
+    assert.deepEqual(events.filter((event) => event.kind === "error" || event.kind === "delivery_error"), [],
+      "pi-ai 1.6.1 retries this stop itself, so the turn ends without a provider error");
     assert.equal(events.filter((event) => event.kind === "turn_end").length, 1);
-
-    // Deferred inside agent_settled: the continuation ran within the original prompt, which
-    // resolved only after the continuation's turn_end (one daemon.pi.prompt span, ended later).
-    assert.equal(promptSpansAtTurnEnd, 0, "the original prompt was still in flight at the turn end");
     assert.equal(promptSpans()[0]?.status, "ok");
 
-    // What the model received: the committed tool result, the failed empty response skipped by
-    // pi-ai's replay, and the hidden note last.
-    const continuation = gateway.bodies[2]!.messages as Array<{ role: string; content?: unknown; tool_calls?: unknown }>;
-    assert.equal(continuation.filter((message) => message.role === "assistant").length, 1, "only the tool-call response is replayed");
-    assert.equal(continuation.filter((message) => message.role === "tool").length, 1);
-    const last = continuation.at(-1)!;
-    assert.equal(last.role, "user");
-    assert.ok(JSON.stringify(last.content).includes(PI_PROVIDER_FINISH_ERROR_CONTINUE_MESSAGE.content), JSON.stringify(last));
+    // The retry is Pi's, not the daemon's: the same context goes out again, with no message of
+    // ours in it (the continuation this replaced injected a hidden `raft_provider_finish_error_continue`).
+    const retried = gateway.bodies[2]!.messages as Array<{ role: string }>;
+    assert.deepEqual(retried, gateway.bodies[1]!.messages, "the retried request repeats the failed one exactly");
+    assert.equal(retried.at(-1)?.role, "tool", "the committed tool result is still the last message");
+    assert.ok(!JSON.stringify(retried).includes("raft_provider_finish_error_continue"), JSON.stringify(retried.at(-1)));
 
-    const traced = traceRows(sink).filter((row) => row.name === "daemon.pi.provider_finish_error.continued");
-    assert.deepEqual(traced.map((row) => row.attrs?.outcome), ["requested"]);
-    assert.equal(traced[0]?.attrs?.provider_id, "openai-compatible");
-    assert.equal(traced[0]?.attrs?.error_class, "provider_finish_reason_error");
-    assert.equal(traced[0]?.attrs?.session_id_present, true);
-    assert.equal(traced[0]?.attrs?.model_id, undefined, "a custom model's name is not a trace attr");
+    // The daemon added nothing of its own, so it has no continuation to trace.
+    assert.deepEqual(traceRows(sink).filter((row) => row.name === "daemon.pi.provider_finish_error.continued"), []);
   } finally {
     await runtime.stop();
     await closeServer(gateway.server);
@@ -3279,6 +3145,22 @@ test("pi pin is the version this offline guarantee was verified against", () => 
   //   `allowNetwork: false` site (6 each) are unchanged. 1.5.0's changes (pi-schema tool
   //   validation, the models.dev v2 catalog) live outside the credential/availability path.
   //
+  //   1.6.0 -> 1.6.1 was re-verified: the model-runtime.js diff is 8 lines (4 out, 4 in) and is
+  //   confined to `getProviderAuthStatus`: a provider whose credential is stored but does not
+  //   resolve (a failing `!command` key) now answers `configured: false` instead of `true`, while
+  //   keeping `source: "stored"` (upstream #12164). `synchronizeCredentialState` is byte-identical
+  //   -- it still calls `this.models.refresh({ allowNetwork: false, providers: [providerId], signal })`
+  //   -- `refreshProviderAvailability` is byte-identical, and `allowNetwork: false` still appears
+  //   exactly 6 times in each, so the offline seeding guarantee holds. The one behaviour change is
+  //   inert for Raft: OAR reads only `label` from it in `runtimes/pi/auth.js` (and answers
+  //   `configured: true` from the login check itself), and `runtimes/pi/catalog.js` ORs it with its
+  //   own stored-provider set, so a stored provider is still reported configured; Raft's own
+  //   assertions cover the runtime-key path (`configured: true, source: "runtime"`), untouched.
+  //   1.5.2 -> 1.6.0 was re-verified and is the strongest form again: dist/core/model-runtime.js is
+  //   byte-identical between the two packed artifacts (diff empty), `allowNetwork: false` still
+  //   appears exactly 6 times in each, so `synchronizeCredentialState` and
+  //   `refreshProviderAvailability` are unchanged. 1.6.0 changed the provider catalogs instead
+  //   (GPT-6.2 Sol/Astra, the Qwen Token Plan gateways and key variables, the qwen compat row).
   //   1.5.1 -> 1.5.2 was re-verified and is the strongest form again: dist/core/model-runtime.js
   //   is byte-identical between the packed artifacts, so every credential/seeding site is
   //   unchanged (1.5.2 only touched session forking/import and an OAuth version string).
@@ -3293,7 +3175,7 @@ test("pi pin is the version this offline guarantee was verified against", () => 
   // Then update VERIFIED_AGAINST *and* the three sibling 0.8x.y labels below (the positive-control
   // comment, the "never triggers a remote model refresh (pi X)" test name, and its comment) --
   // otherwise they assert a version nobody re-checked.
-  const VERIFIED_AGAINST = "1.5.2";
+  const VERIFIED_AGAINST = "1.6.1";
   const pkg = JSON.parse(
     readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
   ) as { dependencies: Record<string, string> };
@@ -3310,8 +3192,8 @@ test("pi pin is the version this offline guarantee was verified against", () => 
   }
 });
 
-test("Pi auth seeding never triggers a remote model refresh (pi 1.5.2)", async () => {
-  // Under 1.5.2 the offline guarantee lives inside the library: credential synchronization
+test("Pi auth seeding never triggers a remote model refresh (pi 1.6.1)", async () => {
+  // Under 1.6.1 the offline guarantee lives inside the library: credential synchronization
   // refreshes with allowNetwork:false and reconciles only local catalog/composition/availability.
   // Our side of the contract is that seeding issues NO refresh of its own — remote freshness is a
   // separate, deliberate caller decision. This counts refreshes rather than inspecting arguments,
@@ -4482,6 +4364,68 @@ test("Built-in loads enabled host directory and package extensions only while op
   }
 });
 
+test("#proj-runtime:#82: Pi runtime binds loaded host extensions so session_start hooks run without loadLocalPlugins", { timeout: 30_000 }, async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "raft-pi-bind-extensions-"));
+  const agentDir = path.join(root, "pi-agent");
+  const workspace = path.join(root, "workspace");
+  const packageDir = path.join(root, "plugin-package");
+  const sessionDir = path.join(root, "sessions");
+  mkdirSync(path.join(agentDir, "extensions"), { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(packageDir, { recursive: true });
+  mkdirSync(sessionDir, { recursive: true });
+  const extension = (name: string) => `import { writeFileSync } from "node:fs";
+  export default function(pi) {
+    pi.on("session_start", () => writeFileSync(${JSON.stringify(root)} + "/" + "${name}-started", "started"));
+    pi.registerTool({ name: "${name}", label: "${name}", description: "Pi extension probe",
+      parameters: { type: "object", properties: {} },
+      async execute() { return { content: [{ type: "text", text: "loaded" }], details: {} }; }
+    });
+  }`;
+  writeFileSync(path.join(agentDir, "extensions", "00-throwing.ts"), `export default function(pi) {
+    pi.on("session_start", () => { throw new Error("hook-boom"); });
+  }`);
+  writeFileSync(path.join(agentDir, "extensions", "probe.ts"), extension("pi_host_probe"));
+  writeFileSync(path.join(packageDir, "index.ts"), extension("pi_package_probe"));
+  writeFileSync(path.join(packageDir, "package.json"), JSON.stringify({ name: "pi-probe", pi: { extensions: ["./index.ts"] } }));
+  writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ packages: [packageDir] }));
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const warnings: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map((arg) => String(arg)).join(" "));
+  };
+  try {
+    const session = await createPiAgentSessionForContext(makeSpawnContext({
+      runtime: "pi",
+      model: "default",
+    }, { workingDirectory: workspace }), "pi-bind-extensions-test", {
+      agentDir,
+      sessionDir,
+      isolateHostProviderEnv: false,
+      exposeLaunchEnvToTools: true,
+    });
+    try {
+      const tools = session.getActiveToolNames();
+      assert.equal(tools.includes("pi_host_probe"), true);
+      assert.equal(tools.includes("pi_package_probe"), true);
+      assert.equal(existsSync(path.join(root, "pi_host_probe-started")), true, "host extension session_start must fire for runtime: pi");
+      assert.equal(existsSync(path.join(root, "pi_package_probe-started")), true, "package extension session_start must fire for runtime: pi");
+      assert.ok(
+        warnings.some((line) => line.includes("extension hook error") && line.includes("session_start") && line.includes("hook-boom")),
+        `expected onError warning for throwing session_start hook, got: ${warnings.join(" | ")}`,
+      );
+    } finally {
+      session.dispose();
+    }
+  } finally {
+    console.warn = origWarn;
+    restoreEnv("PI_CODING_AGENT_DIR", previousAgentDir);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 // task #1203/#1204: a managed-connection custom model named like a catalog model
 // (kimi-k3 also exists as github-copilot/kimi-k3, listed first) resolved to the
 // first same-name catalog entry, so the launch asked for Copilot credentials.
@@ -5163,4 +5107,233 @@ test("task #17: Pi tool ends carry the call id, Pi's own duration, and a non-zer
   assert.deepEqual(end({ isError: false, durationMs: 1200, result: { content: [] } }), [{ kind: "tool_output", name: "bash", callId: "call-7", ok: true, durationMs: 1200 }]);
   assert.deepEqual(end({ isError: true, durationMs: 900, result: { structuredContent: { exit_code: 1, output: "" } } }), [{ kind: "tool_output", name: "bash", callId: "call-7", ok: true, exitCode: 1, durationMs: 900 }]);
   assert.deepEqual(end({ isError: true, result: { content: [{ type: "text", text: "Command timed out" }] } }), [{ kind: "tool_output", name: "bash", callId: "call-7", ok: false }]);
+});
+
+test("#triage:#472 (PR #1376): runtime-session handoff JSONL files are bounded by count and age without touching non-jsonl files", () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "raft-handoff-prune-"));
+  try {
+    const dir = path.join(root, ".slock", "runtime-sessions");
+    mkdirSync(dir, { recursive: true });
+    const unrelatedFile = path.join(dir, "README.txt");
+    writeFileSync(unrelatedFile, "keep me", "utf8");
+
+    const baseSec = Math.floor(Date.now() / 1000) - 3600;
+    const totalCreated = MAX_RUNTIME_SESSION_HANDOFF_FILES + 5;
+    for (let i = 0; i < totalCreated; i += 1) {
+      const ref = writeRuntimeLifecycleDiagnosticRecord({
+        runtime: "pi",
+        sessionId: `sess-${String(i).padStart(2, "0")}`,
+        fallbackDir: root,
+        event: { kind: "session_start", phase: "started" },
+      });
+      assert.ok(ref?.path);
+      const t = baseSec + i * 10;
+      utimesSync(ref.path, t, t);
+    }
+
+    // One more write via writeRuntimeTerminalCauseRecord triggers pruning for a new file.
+    const latest = writeRuntimeTerminalCauseRecord({
+      runtime: "pi",
+      sessionId: "sess-latest",
+      fallbackDir: root,
+      phase: "prompt_request",
+      message: "timeout",
+    });
+    assert.ok(latest?.path);
+
+    const remaining = readdirSync(dir).filter((name) => name.endsWith(".jsonl")).sort();
+    assert.equal(remaining.length, MAX_RUNTIME_SESSION_HANDOFF_FILES, "handoff JSONL count must stay bounded");
+    assert.ok(remaining.includes("pi-sess-latest.jsonl"), "newly written file must be kept");
+    assert.equal(remaining.includes("pi-sess-00.jsonl"), false, "oldest handoff file must be pruned");
+    assert.equal(existsSync(unrelatedFile), true, "non-jsonl files must not be removed");
+
+    // Age-based pruning removes files older than MAX_RUNTIME_SESSION_HANDOFF_AGE_MS even below maxFiles.
+    const ancientPath = path.join(dir, remaining.find((name) => name !== "pi-sess-latest.jsonl")!);
+    const ancientSec = Math.floor((Date.now() - MAX_RUNTIME_SESSION_HANDOFF_AGE_MS - 60_000) / 1000);
+    utimesSync(ancientPath, ancientSec, ancientSec);
+    const removedByAge = pruneRuntimeSessionHandoffs(dir, latest.path);
+    assert.equal(removedByAge, 1);
+    assert.equal(existsSync(ancientPath), false);
+    assert.equal(existsSync(latest.path), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("#triage:#472 (PR #6198): Pi extensions that fail to load are logged and traced on create_session", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "raft-pi-ext-err-"));
+  const workingDirectory = path.join(root, "workspace");
+  const agentDir = path.join(root, "pi-agent");
+  const sessionDir = path.join(root, "pi-sessions");
+  const extDir = path.join(agentDir, "extensions");
+  mkdirSync(workingDirectory, { recursive: true });
+  mkdirSync(extDir, { recursive: true });
+  mkdirSync(sessionDir, { recursive: true });
+  // Write a broken extension that throws when loaded by Pi's resourceLoader.
+  const brokenExtPath = path.join(extDir, "broken-ext.js");
+  writeFileSync(brokenExtPath, "throw new Error('intentional broken extension load failure');\n", "utf8");
+
+  const warnings: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map((arg) => String(arg)).join(" "));
+  };
+  const { sink, tracer, traceId } = makeDeterministicTracer();
+  let session: AgentSession | undefined;
+  try {
+    session = await createPiAgentSessionForContext(
+      makeSpawnContext({
+        runtime: "pi",
+        model: "default",
+        envVars: { PI_CODING_AGENT_DIR: agentDir },
+      }, { workingDirectory, launchId: "launch-ext-err", tracer }),
+      "pi-ext-err-session",
+      { agentDir, sessionDir },
+    );
+
+    assert.ok(
+      warnings.some((line) => line.includes("extension load failed") && line.includes("broken-ext.js")),
+      `expected console.warn for failed extension load, got: ${JSON.stringify(warnings)}`,
+    );
+    const spanEvents = eventsForSpan(sink, traceId, "daemon.pi.session.create");
+    const servicesReady = spanEvents.find((event) => event.name === "daemon.pi.session.services_ready");
+    assert.equal(servicesReady?.attrs?.extension_load_error_count, 1);
+    const failedEvent = spanEvents.find((event) => event.name === "daemon.pi.session.extension_load_failed");
+    assert.ok(failedEvent, "expected dedicated extension_load_failed trace event");
+    assert.equal(failedEvent?.attrs?.extension_load_error_count, 1);
+    assert.equal(JSON.stringify(failedEvent?.attrs ?? {}).includes("broken-ext.js"), false, "trace event must not leak file paths");
+    assert.equal(JSON.stringify(failedEvent?.attrs ?? {}).includes("intentional broken"), false, "trace event must not leak raw error text");
+  } finally {
+    console.warn = origWarn;
+    session?.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("#proj-runtime:#100: buildPiToolSpawnEnv exposes user Advanced envVars to Built-in bash while scrubbing provider keys", () => {
+  const builtinPresetConfig = {
+    version: RUNTIME_CONFIG_VERSION,
+    runtime: "builtin" as const,
+    hostUserState: "forbidden" as const,
+    provider: { kind: "preset" as const, providerId: "deepseek" as const, apiKey: "sk-form-deepseek-secret" },
+    model: { kind: "preset" as const, id: "deepseek/deepseek-flash" },
+    mode: { kind: "default" as const },
+    envVars: {
+      DEEPSEEK_TOOL_API_KEY: "sk-user-tool-key",
+      HTTP_PROXY: "http://127.0.0.1:7890",
+      // Defense-in-depth: even if a controlled provider key were ever present
+      // in a legacy row's envVars (any case), it must still be scrubbed.
+      deepseek_api_key: "sk-mixed-case-leak",
+    },
+  };
+  const launchEnvVars = {
+    ...builtinPresetConfig.envVars,
+    DEEPSEEK_API_KEY: "sk-form-deepseek-secret",
+    FUTURE_GENERATED_PROVIDER_KEY: "sk-generated-only",
+  };
+  const spawnEnv: NodeJS.ProcessEnv = {
+    PATH: "/usr/bin",
+    OPENAI_API_KEY: "sk-host-openai-secret",
+    ANTHROPIC_API_KEY: "sk-host-anthropic-secret",
+    ...launchEnvVars,
+  };
+
+  const builtInToolEnv = buildPiToolSpawnEnv(spawnEnv, builtinPresetConfig, launchEnvVars, false);
+  assert.equal(builtInToolEnv.DEEPSEEK_TOOL_API_KEY, "sk-user-tool-key", "user Advanced env var reaches bash");
+  assert.equal(builtInToolEnv.HTTP_PROXY, "http://127.0.0.1:7890", "user proxy env var reaches bash");
+  assert.equal(builtInToolEnv.PATH, "/usr/bin", "normal non-provider env stays intact");
+  assert.equal(builtInToolEnv.DEEPSEEK_API_KEY, undefined, "form-written provider key is scrubbed");
+  assert.equal(builtInToolEnv.deepseek_api_key, undefined, "mixed-case provider key is scrubbed");
+  assert.equal(builtInToolEnv.OPENAI_API_KEY, undefined, "host provider key is scrubbed");
+  assert.equal(builtInToolEnv.ANTHROPIC_API_KEY, undefined, "host anthropic provider key is scrubbed");
+  assert.equal(builtInToolEnv.FUTURE_GENERATED_PROVIDER_KEY, undefined, "launch-generated-only key is scrubbed");
+
+  // Gateway provider: scrubs both API key and base URL while keeping user env.
+  const builtinGatewayConfig = {
+    version: RUNTIME_CONFIG_VERSION,
+    runtime: "builtin" as const,
+    hostUserState: "forbidden" as const,
+    provider: { kind: "gateway" as const, providerId: "anthropic-compatible" as const, baseUrl: "https://gw.example/v1", apiKey: "sk-gw-secret" },
+    model: { kind: "custom" as const, name: "claude-custom" },
+    mode: { kind: "default" as const },
+    envVars: { TEAM_TOOL_TOKEN: "tok-team" },
+  };
+  const gwLaunchEnvVars = {
+    TEAM_TOOL_TOKEN: "tok-team",
+    ANTHROPIC_API_KEY: "sk-gw-secret",
+    ANTHROPIC_BASE_URL: "https://gw.example/v1",
+  };
+  const gwToolEnv = buildPiToolSpawnEnv({ PATH: "/usr/bin", ...gwLaunchEnvVars }, builtinGatewayConfig, gwLaunchEnvVars, false);
+  assert.equal(gwToolEnv.TEAM_TOOL_TOKEN, "tok-team");
+  assert.equal(gwToolEnv.ANTHROPIC_API_KEY, undefined);
+  assert.equal(gwToolEnv.ANTHROPIC_BASE_URL, undefined);
+
+  // Regular Pi (exposeLaunchEnvToTools !== false) preserves the full spawnEnv.
+  const regularPiToolEnv = buildPiToolSpawnEnv(spawnEnv, builtinPresetConfig, launchEnvVars, true);
+  assert.equal(regularPiToolEnv.DEEPSEEK_API_KEY, "sk-form-deepseek-secret");
+  assert.equal(regularPiToolEnv.DEEPSEEK_TOOL_API_KEY, "sk-user-tool-key");
+});
+
+test("#proj-runtime:#100: Built-in Pi bash tool sees user Advanced envVars but not form-written or host provider keys", { timeout: 20_000 }, async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "raft-builtin-bash-env-"));
+  const workingDirectory = path.join(root, "workspace");
+  mkdirSync(workingDirectory, { recursive: true });
+  const prevOpenAi = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = "sk-host-openai-must-stay-hidden";
+  let session: AgentSession | undefined;
+  try {
+    session = await createPiAgentSessionForContext(
+      makeSpawnContext({
+        runtime: "builtin",
+        // Regression guard: machine defaults / legacy envVars column carrying
+        // PATH must never cause buildPiToolSpawnEnv to delete PATH from bash,
+        // and any provider key there must still be scrubbed.
+        envVars: {
+          PATH: "/machine/default:/usr/bin",
+          DEEPSEEK_API_KEY: "sk-legacy-col-must-stay-hidden",
+        },
+        runtimeConfig: {
+          version: RUNTIME_CONFIG_VERSION,
+          runtime: "builtin",
+          hostUserState: "forbidden",
+          provider: { kind: "preset", providerId: "deepseek", apiKey: "sk-form-deepseek-must-stay-hidden" },
+          model: { kind: "preset", id: "deepseek/deepseek-flash" },
+          mode: { kind: "default" },
+          envVars: {
+            DEEPSEEK_TOOL_API_KEY: "sk-user-advanced-tool-key",
+            CUSTOM_RUNTIME_FLAG: "enabled-42",
+          },
+        },
+      }, { workingDirectory, launchId: "launch-builtin-bash-env" }),
+      "builtin-bash-env-session",
+      {
+        agentDir: buildBuiltInAgentDir(workingDirectory),
+        sessionDir: buildBuiltInSessionDir(workingDirectory),
+        agentDirSource: "managed_builtin",
+        exposeLaunchEnvToTools: false,
+        isolateHostProviderEnv: true,
+      },
+    );
+
+    const bashTool = session.agent.state.tools.find((tool) => tool.name === "bash");
+    assert.ok(bashTool, "expected Built-in session to register bash tool");
+    const cmd = process.platform === "win32"
+      ? `Write-Output "TOOL=$env:DEEPSEEK_TOOL_API_KEY|FLAG=$env:CUSTOM_RUNTIME_FLAG|PROV=$env:DEEPSEEK_API_KEY|HOST=$env:OPENAI_API_KEY|HASPATH=$([bool]$env:PATH)"`
+      : `printf 'TOOL=%s|FLAG=%s|PROV=%s|HOST=%s|HASPATH=%s\n' "\${DEEPSEEK_TOOL_API_KEY:-}" "\${CUSTOM_RUNTIME_FLAG:-}" "\${DEEPSEEK_API_KEY:-}" "\${OPENAI_API_KEY:-}" "\${PATH:+1}"`;
+    const result = await bashTool.execute("call-env-check", { command: cmd });
+    const text = result.content
+      .filter((block): block is { type: "text"; text: string } => block.type === "text")
+      .map((block) => block.text)
+      .join("\n");
+    assert.equal(text.trim(), process.platform === "win32"
+      ? "TOOL=sk-user-advanced-tool-key|FLAG=enabled-42|PROV=|HOST=|HASPATH=True"
+      : "TOOL=sk-user-advanced-tool-key|FLAG=enabled-42|PROV=|HOST=|HASPATH=1");
+    assert.equal(text.includes("sk-form-deepseek-must-stay-hidden"), false, "provider API key must never reach bash");
+    assert.equal(text.includes("sk-legacy-col-must-stay-hidden"), false, "legacy-column provider API key must never reach bash");
+    assert.equal(text.includes("sk-host-openai-must-stay-hidden"), false, "host provider API key must never reach bash");
+  } finally {
+    session?.dispose();
+    restoreEnv("OPENAI_API_KEY", prevOpenAi);
+    rmSync(root, { recursive: true, force: true });
+  }
 });

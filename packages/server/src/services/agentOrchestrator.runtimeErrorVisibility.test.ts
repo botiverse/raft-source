@@ -21,6 +21,7 @@ import {
 
 import { getDb } from "../db/index";
 import { agents, machines, serverMembers, servers, users } from "../db/schema";
+import { seedRunningConnection } from "../test/machineConnectionFixture";
 import { AgentOrchestrator } from "./agentOrchestrator";
 import { getAgentLastRuntimeError, listAgentRuntimeErrorDetailViewerUserIds } from "./agentService";
 import { socketUserServerRoom } from "../socket/platformScope";
@@ -112,12 +113,7 @@ async function seed() {
     creatorId: creator.id,
   }).returning();
   const orchestrator = new VisibilityOrchestrator();
-  (orchestrator as any).machineConnections.set(machine!.id, {
-    ws: {}, machineId: machine!.id, serverId: server!.id, principalKind: "computer",
-    connectionEpochId: `epoch-${machine!.id}`, heartbeatTimer: null, runtimeAccountUsageTimer: null,
-    lastPong: Date.now(), lastIngressAt: Date.now(), daemonVersion: "1.0.48", capabilities: new Set<string>(),
-    runtimes: ["codex"], migrationTransport: null, shutdownIntent: null, computerVersion: "1.0.48",
-  });
+  seedRunningConnection(orchestrator, machine!.id, server!.id, { runtimes: ["codex"] });
   const send = (msg: MachineToServerMessage) => orchestrator.handleMachineMessage(machine!.id, msg);
   return { server: server!, agent: agent!, owner, admin, creator, member, orchestrator, send };
 }

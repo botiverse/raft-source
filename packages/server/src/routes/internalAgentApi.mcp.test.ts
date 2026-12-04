@@ -4,14 +4,15 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 
 import { getDb } from "../db/index";
-import { actionCards, agents, channelAgents, channels, managedMcpAssignments, managedMcpCredentials, managedMcpServers, messages, users } from "../db/schema";
+import { actionCards, agents, channelAgents, channels, featureFlags, integrationAuditEvents, managedMcpAssignments, managedMcpCredentials, managedMcpPersonalGrants, managedMcpServers, messages, users } from "../db/schema";
 import { createAgent } from "../services/agentService";
 import { mintAgentCredential } from "../services/agentCredentialService";
+import { MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY } from "../services/featureFlagService";
 import { __setMcpConnectionCardProducerForTests, ensureMcpConnectionCard, resolveOpenMcpConnectionCard } from "../services/managedMcpConnectionCardService";
 import { sendManagedMcpAgentApiError } from "./internalAgentApi";
 import { ManagedMcpGatewayError } from "../services/managedMcpGateway";
-import { ManagedMcpServiceError } from "../services/managedMcpService";
-import { createServer } from "../services/serverService";
+import { executeManagedMcpCall, ManagedMcpServiceError } from "../services/managedMcpService";
+import { addMember, createServer } from "../services/serverService";
 import { setPrivacyModeForTest } from "../config/privacyMode";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
@@ -681,4 +682,153 @@ test("an MCP refusal names its code on the request span, so a 503 splits by caus
 
   sendManagedMcpAgentApiError(new Error("unexpected"), res, { isCall: true });
   assert.equal(Object.values(locals).includes("managed_mcp_internal_error"), true);
+});
+
+test("RFC 087 §8: runtime snapshot apps[], call account.kind (personal unusable → refused naming its owner, no card; grant gone → shared + audit), and login_required membersCanConnect", async ({ app }) => {
+  const originalCredentialKey = process.env.SLOCK_MCP_CREDENTIAL_KEY;
+  process.env.SLOCK_MCP_CREDENTIAL_KEY = Buffer.alloc(32, 23).toString("base64");
+  try {
+    const f = await registrySeed();
+    const db = getDb();
+    const [member] = await db.insert(users).values({
+      email: `bob-private-${randomUUID()}@acme.test`,
+      name: "bob_handle",
+      displayName: "Bob Private",
+      passwordHash: "hash",
+      emailVerified: true,
+    }).returning();
+    await addMember(f.serverId, member!.id, "member");
+    await db.insert(featureFlags)
+      .values({ key: MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY, randomizationUnit: "server", salt: "test", defaultEnabled: true })
+      .onConflictDoUpdate({ target: featureFlags.key, set: { defaultEnabled: true } });
+
+    const [notion] = await db.insert(managedMcpServers).values({
+      serverVouchedAt: new Date(),
+      serverId: f.serverId,
+      name: "Work Notion",
+      endpointUrl: "https://work-notion.example.test/mcp",
+      enabled: true,
+      authMode: "oauth",
+      oauthStatus: "disconnected",
+      membersCanConnect: true,
+      toolCatalog: [{ name: "search", inputSchema: { type: "object" as const } }],
+      catalogVersion: 1,
+    }).returning();
+
+    const headers = { Authorization: `Bearer ${f.apiKey}`, "X-Slock-Agent-Active-Capabilities": "mcp", "Content-Type": "application/json" };
+    const snap1 = await (await fetch(`${app.baseUrl}/internal/agent-api/mcp/tools`, { headers })).json() as {
+      apps?: Array<{ mcpServerId: string; serverName: string; account: unknown; membersCanConnect: boolean }>;
+    };
+    assert.deepEqual(snap1.apps, [
+      { mcpServerId: f.mcpServerId, serverName: "Registry Docs", account: null, membersCanConnect: false },
+      { mcpServerId: notion!.id, serverName: "Work Notion", account: null, membersCanConnect: true },
+    ]);
+
+    const directRefusal = await callTool(app, f.apiKey, {
+      mcpServerId: notion!.id, toolName: "search", arguments: {}, expectedConfigVersion: 1, expectedAssignmentVersion: 1,
+      origin: { sourceMessageId: f.msgId },
+    });
+    assert.equal(directRefusal.status, 409);
+    const directBody = await directRefusal.json() as { code?: string; connectionRequested?: boolean; membersCanConnect?: boolean };
+    assert.equal(directBody.code, "managed_mcp_login_required");
+    assert.equal(directBody.connectionRequested, true);
+    assert.equal(directBody.membersCanConnect, true);
+
+    const raftRefusal = await callTool(app, f.apiKey, {
+      mcpServerId: "7a17a995-0000-4000-8000-000000000000", toolName: "raft_app_call",
+      arguments: { app: "Work Notion", name: "search", arguments: {} },
+      expectedConfigVersion: 1, expectedAssignmentVersion: 1,
+    });
+    assert.equal(raftRefusal.status, 409);
+    assert.equal((await raftRefusal.json() as { membersCanConnect?: boolean }).membersCanConnect, true, "raft_app_call resolves the real App's membersCanConnect");
+
+    const { encryptManagedMcpSecret } = await import("../services/managedMcpCredentialService");
+    const fakeOAuth = encryptManagedMcpSecret({
+      redirectUrl: "https://raft.test/api/mcp/oauth/callback",
+      tokens: { access_token: "tok", token_type: "Bearer" },
+    });
+    await db.insert(managedMcpCredentials).values({
+      serverId: f.serverId, mcpServerId: notion!.id, name: "Shared Ops", accountLabel: "ops@secret.test",
+      isServerDefault: true, ownerKind: "shared", authKind: "oauth", authStatus: "ready",
+      authorizedEndpointUrl: notion!.endpointUrl, encryptedOAuth: fakeOAuth,
+    });
+    const [personal] = await db.insert(managedMcpCredentials).values({
+      serverId: f.serverId, mcpServerId: notion!.id, name: "Bob Secret", accountLabel: "bob@secret.test",
+      isServerDefault: false, ownerKind: "personal", ownerUserId: member!.id, authKind: "oauth", authStatus: "ready",
+      authorizedEndpointUrl: notion!.endpointUrl, encryptedOAuth: fakeOAuth,
+    }).returning();
+    await db.insert(managedMcpPersonalGrants).values({
+      serverId: f.serverId, agentId: f.agentId, mcpServerId: notion!.id, connectionId: personal!.id, grantedByUserId: member!.id,
+    });
+    await db.update(managedMcpServers).set({ oauthStatus: "connected" }).where(eq(managedMcpServers.id, notion!.id));
+
+    const snap2 = await (await fetch(`${app.baseUrl}/internal/agent-api/mcp/tools`, { headers })).json() as {
+      apps?: Array<{ mcpServerId: string; serverName: string; account: unknown; membersCanConnect: boolean }>;
+    };
+    assert.deepEqual(snap2.apps, [
+      { mcpServerId: f.mcpServerId, serverName: "Registry Docs", account: null, membersCanConnect: false },
+      {
+        mcpServerId: notion!.id, serverName: "Work Notion",
+        account: { kind: "personal", authorizedBy: "bob_handle" },
+        membersCanConnect: true,
+      },
+    ]);
+    assert.equal(JSON.stringify(snap2).includes("bob@secret.test"), false, "no email/label in snapshot");
+
+    const listed = await (await callTool(app, f.apiKey, {
+      mcpServerId: "7a17a995-0000-4000-8000-000000000000", toolName: "raft_apps_list", arguments: {},
+      expectedConfigVersion: 1, expectedAssignmentVersion: 1,
+    })).json() as { content: Array<{ text: string }>; structuredContent?: { apps?: Array<{ id: string; account: unknown; membersCanConnect: boolean }> } };
+    assert.match(listed.content[0]!.text, /ready \(personal account of @bob_handle\)/u);
+    const listedNotion = listed.structuredContent?.apps?.find((row) => row.id === notion!.id);
+    assert.deepEqual(listedNotion?.account, { kind: "personal", authorizedBy: "bob_handle" });
+    assert.equal(listedNotion?.membersCanConnect, true);
+
+    const toolsViaRaft = await (await callTool(app, f.apiKey, {
+      mcpServerId: "7a17a995-0000-4000-8000-000000000000", toolName: "raft_app_tools", arguments: { app: "Work Notion" },
+      expectedConfigVersion: 1, expectedAssignmentVersion: 1,
+    })).json() as { account?: { kind: string } };
+    assert.deepEqual(toolsViaRaft.account, { kind: "personal" });
+
+    const stubOAuthTool = async () => ({ content: [{ type: "text" as const, text: "hit" }], isError: false });
+    const call1 = await executeManagedMcpCall(f.serverId, f.agentId, {
+      mcpServerId: notion!.id, toolName: "search", arguments: {}, expectedConfigVersion: 1, expectedAssignmentVersion: 1,
+    }, undefined, stubOAuthTool);
+    assert.deepEqual(call1.account, { kind: "personal" });
+
+    // ⭐ The personal account expired while its owner is still a member: refused (never the ready
+    // shared default), worded for the agent with whose sign-in it waits on, and no Connect card.
+    await db.update(managedMcpCredentials).set({ authStatus: "expired" }).where(eq(managedMcpCredentials.id, personal!.id));
+    const cardsBefore = (await db.select({ id: actionCards.id }).from(actionCards).where(eq(actionCards.actionType, "integration:connect_mcp"))).length;
+    const personalRefusal = await callTool(app, f.apiKey, {
+      mcpServerId: notion!.id, toolName: "search", arguments: {}, expectedConfigVersion: 1, expectedAssignmentVersion: 1,
+      origin: { sourceMessageId: f.msgId },
+    });
+    assert.equal(personalRefusal.status, 409);
+    const personalBody = await personalRefusal.json() as { code?: string; error?: string; suggestedNextAction?: string; connectionRequested?: boolean };
+    assert.equal(personalBody.code, "managed_mcp_login_required");
+    assert.equal(personalBody.connectionRequested, false, "only its owner can fix it: no Connect card");
+    assert.match(personalBody.suggestedNextAction ?? "", /"Work Notion" uses @bob_handle's personal account, which needs signing in again; only @bob_handle can do that/u);
+    assert.equal(personalBody.error, personalBody.suggestedNextAction);
+    assert.equal(JSON.stringify(personalBody).includes("bob@secret.test"), false, "no email/label in the refusal");
+    assert.equal((await db.select({ id: actionCards.id }).from(actionCards).where(eq(actionCards.actionType, "integration:connect_mcp"))).length, cardsBefore);
+
+    // The grant taken back: nothing is assigned any more, so the shared default applies again.
+    await db.delete(managedMcpPersonalGrants).where(eq(managedMcpPersonalGrants.connectionId, personal!.id));
+    const call2 = await executeManagedMcpCall(f.serverId, f.agentId, {
+      mcpServerId: notion!.id, toolName: "search", arguments: {}, expectedConfigVersion: 1, expectedAssignmentVersion: 1,
+    }, undefined, stubOAuthTool);
+    assert.deepEqual(call2.account, { kind: "shared" }, "personal->shared once the grant is gone, visible on call result");
+
+    const auditRows = await db.select({ metadata: integrationAuditEvents.metadata })
+      .from(integrationAuditEvents)
+      .where(eq(integrationAuditEvents.eventType, "managed_mcp.tool_invocation_admitted"));
+    assert.deepEqual(auditRows.map((row) => row.metadata), [
+      { toolName: "search", accountKind: "personal" },
+      { toolName: "search", accountKind: "shared" },
+    ], "admission audit records accountKind for both calls");
+  } finally {
+    if (originalCredentialKey === undefined) delete process.env.SLOCK_MCP_CREDENTIAL_KEY;
+    else process.env.SLOCK_MCP_CREDENTIAL_KEY = originalCredentialKey;
+  }
 });

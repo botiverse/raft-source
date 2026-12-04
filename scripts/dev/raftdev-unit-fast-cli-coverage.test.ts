@@ -8,6 +8,9 @@ const projectDir = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 // carry; skipped when an exported snapshot's RELEASE_SOURCE marker is present.
 const inSourceSnapshot = existsSync(join(projectDir, "RELEASE_SOURCE"));
 const workflowPath = join(projectDir, ".github", "workflows", "test.yml");
+// unit-fast-packages runs its checks (the package loop included) through this
+// local composite action (#proj-stamp:#168).
+const packagesActionPath = join(projectDir, ".github", "actions", "unit-fast-packages", "action.yml");
 const cliPackagePath = join(projectDir, "packages", "cli", "package.json");
 const cliManifestPath = join(projectDir, "packages", "cli", "test-execution-manifest.json");
 const cliManifestRunnerPath = join(projectDir, "packages", "cli", "scripts", "run-tests-with-manifest.ts");
@@ -29,9 +32,9 @@ type CliExecutionManifest = {
 };
 
 const expectedCliCaseCounts = new Map([
-  ["src/client.test.ts", 29],
-  ["src/commands/action/prepare.test.ts", 35],
-  ["src/commands/message/_format.test.ts", 81],
+  ["src/client.test.ts", 34],
+  ["src/commands/action/prepare.test.ts", 37],
+  ["src/commands/message/_format.test.ts", 82],
   ["src/commands/task/_format.test.ts", 37],
   ["src/parserOutput.test.ts", 3],
 ]);
@@ -46,20 +49,33 @@ function jobBody(workflow: string, name: string): string {
   return following.slice(0, nextJob?.index ?? following.length);
 }
 
+// Test's workflow and the unit-fast-packages lane's local action.
+type UnitFastSources = { workflow: string; action: string };
+
+function readUnitFastSources(): UnitFastSources {
+  return { workflow: readFileSync(workflowPath, "utf8"), action: readFileSync(packagesActionPath, "utf8") };
+}
+
 // The required `unit-fast` check is a fan-in over parallel lanes; the package
-// loop lives in its `unit-fast-packages` lane, which the gate must require.
-function unitFastBody(workflow: string): string {
+// loop lives in its `unit-fast-packages` lane, which the gate must require,
+// and runs in the lane's local action, which the lane must call.
+function unitFastBody({ workflow, action }: UnitFastSources): string {
   const gate = jobBody(workflow, "unit-fast");
   assert.match(
     gate,
     /^    needs: \[[^\]]*\bunit-fast-packages\b[^\]]*\]$/m,
     "the required unit-fast gate must need the unit-fast-packages lane",
   );
-  return jobBody(workflow, "unit-fast-packages");
+  assert.match(
+    jobBody(workflow, "unit-fast-packages"),
+    /^        uses: \.\/\.github\/actions\/unit-fast-packages$/m,
+    "the unit-fast-packages lane must call its local action",
+  );
+  return action;
 }
 
-function assertPackageInUnitFastLoop(workflow: string, pkg: string): void {
-  const body = unitFastBody(workflow);
+function assertPackageInUnitFastLoop(sources: UnitFastSources, pkg: string): void {
+  const body = unitFastBody(sources);
   const loops = [...body.matchAll(/^\s*for pkg in ([^;\n]+); do\s*$/gm)];
   assert.equal(loops.length, 1, "unit-fast must have exactly one package test loop");
   assert.match(
@@ -75,8 +91,8 @@ function assertPackageInUnitFastLoop(workflow: string, pkg: string): void {
   );
 }
 
-function assertCliPackageInUnitFastLoop(workflow: string): void {
-  assertPackageInUnitFastLoop(workflow, "@botiverse/raft");
+function assertCliPackageInUnitFastLoop(sources: UnitFastSources): void {
+  assertPackageInUnitFastLoop(sources, "@botiverse/raft");
 }
 
 /**
@@ -93,8 +109,8 @@ function assertCliPackageInUnitFastLoop(workflow: string): void {
  * pinning the entry are separate guarantees, and only the second survives the
  * next person editing this list.
  */
-function assertTraceClientPackageInUnitFastLoop(workflow: string): void {
-  assertPackageInUnitFastLoop(workflow, "@botiverse/raft-trace-client");
+function assertTraceClientPackageInUnitFastLoop(sources: UnitFastSources): void {
+  assertPackageInUnitFastLoop(sources, "@botiverse/raft-trace-client");
 }
 
 function readCliManifest(): CliExecutionManifest {
@@ -161,13 +177,13 @@ function assertCliManifestContract(manifest: CliExecutionManifest): void {
 }
 
 test("required unit-fast runs the package-owned Raft CLI suite", { skip: inSourceSnapshot }, () => {
-  assertCliPackageInUnitFastLoop(readFileSync(workflowPath, "utf8"));
+  assertCliPackageInUnitFastLoop(readUnitFastSources());
 });
 
 test("removing the Raft CLI package from unit-fast makes the contract fail", { skip: inSourceSnapshot }, () => {
-  const workflow = readFileSync(workflowPath, "utf8");
-  const mutated = workflow.replace(" @botiverse/raft @botiverse/raft-sdk", " @botiverse/raft-sdk");
-  if (mutated === workflow) {
+  const sources = readUnitFastSources();
+  const mutated = { ...sources, action: sources.action.replace(" @botiverse/raft @botiverse/raft-sdk", " @botiverse/raft-sdk") };
+  if (mutated.action === sources.action) {
     throw new Error("directed mutation could not remove the CLI package token");
   }
   assert.throws(
@@ -177,13 +193,13 @@ test("removing the Raft CLI package from unit-fast makes the contract fail", { s
 });
 
 test("required unit-fast runs the package-owned trace-client suite", { skip: inSourceSnapshot }, () => {
-  assertTraceClientPackageInUnitFastLoop(readFileSync(workflowPath, "utf8"));
+  assertTraceClientPackageInUnitFastLoop(readUnitFastSources());
 });
 
 test("removing the trace-client package from unit-fast makes the contract fail", { skip: inSourceSnapshot }, () => {
-  const workflow = readFileSync(workflowPath, "utf8");
-  const mutated = workflow.replace(" @botiverse/raft-trace-client @botiverse/raft-runtime-form", " @botiverse/raft-runtime-form");
-  if (mutated === workflow) {
+  const sources = readUnitFastSources();
+  const mutated = { ...sources, action: sources.action.replace(" @botiverse/raft-trace-client @botiverse/raft-runtime-form", " @botiverse/raft-runtime-form") };
+  if (mutated.action === sources.action) {
     throw new Error("directed mutation could not remove the trace-client package token");
   }
   assert.throws(

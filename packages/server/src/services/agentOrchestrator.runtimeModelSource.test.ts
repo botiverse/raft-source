@@ -1,10 +1,5 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import {
-  RUNTIME_MODELS,
-  STATIC_RUNTIME_MODEL_SOURCE_IDS,
-  STATIC_RUNTIME_MODEL_SOURCE_VERIFICATION,
-} from "@botiverse/raft-shared";
 import { AgentOrchestrator, projectRuntimeModelSourceResult } from "./agentOrchestrator";
 
 test("local model request waits for slow Grok result and preserves the connection fence", async () => {
@@ -54,25 +49,25 @@ test("remote Grok detection gives the relay room for the daemon budget", async (
   assert.ok(budget > 15000, "cross-replica relay must not keep the old 5s budget");
 });
 
-test("new typed daemon outcome wins over rollout compatibility fields", () => {
+test("the typed daemon outcome is the result; the redundant legacy fields are ignored", () => {
   assert.deepEqual(projectRuntimeModelSourceResult({
     type: "machine:runtime_models:result",
     requestId: "typed",
     outcome: { kind: "missing_config", recovery: "kimi_login" },
     models: [{ id: "legacy-fake", label: "Legacy fake" }],
-  }, "kimi-sdk"), { kind: "missing_config", recovery: "kimi_login" });
+  }), { kind: "missing_config", recovery: "kimi_login" });
   assert.deepEqual(
     projectRuntimeModelSourceResult({
       type: "machine:runtime_models:result",
       requestId: "typed-static",
       outcome: { kind: "unsupported" },
       error: "unsupported",
-    }, "claude"),
+    }),
     { kind: "unsupported" },
   );
 });
 
-test("new daemon catalog provenance remains additive to old compatibility fields", () => {
+test("a live outcome with catalog provenance is returned as sent", () => {
   const message = {
     type: "machine:runtime_models:result" as const,
     requestId: "builtin-catalog",
@@ -89,95 +84,19 @@ test("new daemon catalog provenance remains additive to old compatibility fields
     },
     models: [{ id: "openrouter/model-a", label: "Model A" }],
   };
-  assert.deepEqual(
-    projectRuntimeModelSourceResult(message, "builtin"),
-    message.outcome,
-  );
-  const oldServerView = { models: message.models };
-  assert.deepEqual(
-    oldServerView,
-    {
-      models: [{ id: "openrouter/model-a", label: "Model A" }],
-    },
-    "an old Server can ignore the unknown outcome catalog and keep reading legacy fields",
-  );
+  assert.deepEqual(projectRuntimeModelSourceResult(message), message.outcome);
 });
 
-test("old daemon result carriers project into the closed outcome set", () => {
+test("a result without a typed outcome (no supported Computer sends one) is a retryable error", () => {
   assert.deepEqual(projectRuntimeModelSourceResult({
     type: "machine:runtime_models:result",
     requestId: "legacy-live",
     models: [{ id: "machine-model", label: "Machine model" }],
     default: "machine-model",
-  }, "codex"), {
-    kind: "live",
-    value: { models: [{ id: "machine-model", label: "Machine model" }], default: "machine-model" },
-  });
-  assert.deepEqual(projectRuntimeModelSourceResult({
-    type: "machine:runtime_models:result",
-    requestId: "legacy-empty",
-    models: [],
-  }, "codex"), { kind: "no_models" });
+  }), { kind: "error", retryable: true });
   assert.deepEqual(projectRuntimeModelSourceResult({
     type: "machine:runtime_models:result",
     requestId: "legacy-unsupported",
     error: "unsupported",
-  }, "opencode"), { kind: "unsupported" });
-  assert.deepEqual(projectRuntimeModelSourceResult({
-    type: "machine:runtime_models:result",
-    requestId: "legacy-error",
-    error: "free-form read failure",
-  }, "opencode"), { kind: "error", retryable: true });
-});
-
-test("old daemon unsupported maps to live only for declared closed static sources", () => {
-  const legacyUnsupported = {
-    type: "machine:runtime_models:result",
-    requestId: "legacy-static",
-    error: "unsupported",
-  } as const;
-
-  for (const runtime of STATIC_RUNTIME_MODEL_SOURCE_IDS) {
-    const projected = projectRuntimeModelSourceResult(legacyUnsupported, runtime);
-    assert.equal(projected.kind, "live", runtime);
-    if (projected.kind !== "live") assert.fail(`${runtime} must use its declared static source`);
-    assert.equal(projected.value.models.length, RUNTIME_MODELS[runtime].length, runtime);
-    for (const model of projected.value.models) {
-      const declared = RUNTIME_MODELS[runtime].find((candidate) => candidate.id === model.id);
-      assert.equal(
-        model.verified,
-        declared?.verified ?? STATIC_RUNTIME_MODEL_SOURCE_VERIFICATION[runtime],
-        `${runtime}:${model.id}`,
-      );
-    }
-  }
-
-  const rawGeminiModel = RUNTIME_MODELS.gemini.find((model) => model.id === "gemini-3.1-pro-preview");
-  assert.equal(rawGeminiModel?.verified, undefined);
-  const projectedGemini = projectRuntimeModelSourceResult(legacyUnsupported, "gemini");
-  assert.equal(projectedGemini.kind, "live");
-  if (projectedGemini.kind !== "live") assert.fail("Gemini must use its declared static source");
-  assert.equal(
-    projectedGemini.value.models.find((model) => model.id === rawGeminiModel?.id)?.verified,
-    "suggestion_only",
-  );
-
-  assert.deepEqual(
-    projectRuntimeModelSourceResult(legacyUnsupported, "antigravity"),
-    { kind: "unsupported" },
-  );
-});
-
-test("task #1242: the daemon's lookup verdict on a runtime_not_found outcome reaches the server's closed truth unchanged", () => {
-  const outcome = { kind: "error", retryable: true, code: "runtime_not_found", reason: "probe_timeout" } as const;
-  const projected = projectRuntimeModelSourceResult(
-    { type: "machine:runtime_models:result", requestId: "req", outcome, error: "error" },
-    "grok",
-  );
-  assert.deepEqual(projected, outcome);
-  // An old daemon's carrier has no verdict and gets none invented.
-  assert.deepEqual(
-    projectRuntimeModelSourceResult({ type: "machine:runtime_models:result", requestId: "req", error: "runtime_not_found" }, "grok"),
-    { kind: "error", retryable: true },
-  );
+  }), { kind: "error", retryable: true });
 });

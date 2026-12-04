@@ -136,3 +136,52 @@ test("a read's answer without a snapshot holding its accounts is `missing`, neve
   const fresh = new RuntimeAccountUsageClient(async () => ({ state: "fresh", snapshot: validSnapshot() }), async () => ({ accepted: false, state: "cooldown" }));
   assert.deepEqual(await fresh.read("server-1", "machine-1", "codex"), { state: "fresh", snapshot: validSnapshot() });
 });
+
+test("a refresh that brought back no reading gives its two-minute window back, so Retry asks again", async () => {
+  // #587 site 6: the server gives back its cooldown lock on a timeout, an
+  // offline Computer or a refresh it could not send; the client's own window
+  // follows, or Retry would be answered "cooldown" without asking.
+  const replies: Array<() => Promise<{ accepted: boolean; state: "timeout" | "computer_offline" | "requested" }>> = [
+    async () => ({ accepted: true, state: "timeout" }),
+    async () => ({ accepted: false, state: "computer_offline" }),
+    async () => { throw new Error("network"); },
+    async () => ({ accepted: true, state: "requested" }),
+  ];
+  let calls = 0;
+  const client = new RuntimeAccountUsageClient(
+    async () => ({ state: "missing", snapshot: null }),
+    async () => replies[calls++]!(),
+    () => 1_000,
+  );
+  assert.equal((await client.refresh("server", "machine", "claude", "manual")).state, "timeout");
+  assert.equal((await client.refresh("server", "machine", "claude", "manual")).state, "computer_offline");
+  await assert.rejects(client.refresh("server", "machine", "claude", "manual"));
+  assert.equal((await client.refresh("server", "machine", "claude", "stale_or_missing")).state, "requested");
+  assert.equal(calls, 4);
+  // One the Computer took keeps the window.
+  assert.deepEqual(await client.refresh("server", "machine", "claude", "manual"), { accepted: false, state: "cooldown" });
+  assert.equal(calls, 4);
+});
+
+test("peek reads non-expired cache synchronously and subscribe delivers targeted cache change metadata", async () => {
+  let now = 1_000;
+  const fresh = validSnapshot();
+  const client = new RuntimeAccountUsageClient(
+    async () => ({ state: "fresh", snapshot: fresh }),
+    async () => ({ accepted: true, state: "fresh", snapshot: fresh }),
+    () => now,
+  );
+  const events: Array<{ serverId: string; machineId: string; provider: string; state: string }> = [];
+  const unsubscribe = client.subscribe((change) => {
+    events.push({ serverId: change.serverId, machineId: change.machineId, provider: change.provider, state: change.value.state });
+  });
+
+  assert.equal(client.peek("s1", "m1", "codex"), null);
+  await client.read("s1", "m1", "codex");
+  assert.deepEqual(client.peek("s1", "m1", "codex"), { state: "fresh", snapshot: fresh });
+  assert.deepEqual(events, [{ serverId: "s1", machineId: "m1", provider: "codex", state: "fresh" }]);
+
+  now += 60_001;
+  assert.equal(client.peek("s1", "m1", "codex"), null);
+  unsubscribe();
+});

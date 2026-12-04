@@ -20,6 +20,8 @@ export interface SubagentGroup {
   /** What it was asked: the spawn row's summary, without Codex's operation prefix. Absent from older daemons. */
   title?: string;
   subagentType?: string;
+  /** Model reported in effect for this sub-agent; omitted when the runtime does not report it. */
+  model?: string;
   /** Its own id (`SubagentLineage.taskId`; Codex: its thread id), which a stop names. */
   taskId?: string;
   state: SubagentState;
@@ -121,6 +123,7 @@ export function groupSubagents(log: readonly TrajectoryLogEntry[]): SubagentGrou
     }
     if (lineage.parentToolUseId && !group.parentToolUseId) group.parentToolUseId = lineage.parentToolUseId;
     if (lineage.subagentType && !group.subagentType) group.subagentType = lineage.subagentType;
+    if (lineage.model) group.model = lineage.model;
     if (lineage.taskId && !group.taskId) group.taskId = lineage.taskId;
     group.lastAt = item.timestamp;
     const lifecycle = lifecycleOf(item, lineage);

@@ -1,4 +1,4 @@
-import type { MessageId } from "../../i18n/messages";
+import { refusalSentenceOf } from "../../utils/apiErrorResponse";
 import { Button, InlineCode, SegmentedControl, SegmentedControlItem, SegmentedControlLabel, Separator, Spinner, MarkdownLink, ScrollArea, TableScroll } from "@botiverse/raft-ui";
 import { useEffect, useState, useCallback, useRef } from "react";
 import {
@@ -168,7 +168,7 @@ const WORKSPACE_MARKDOWN_COMPONENTS: Components = {
 // File names are machine text (Space Mono 13/20); the open file is the
 // selected item of a content list (cyan-soft). Rows run edge to edge inside a
 // scroller, so focus is drawn inset.
-const TREE_ROW_CLASS ="flex w-full items-center gap-1 py-1 pr-2 text-left font-mono text-mono-code text-foreground transition-colors outline-none focus-visible:shadow-[inset_0_0_0_2px_var(--foreground)]";
+const TREE_ROW_CLASS ="flex w-full items-center gap-1 py-1 pr-2 text-left font-mono text-mono-code text-foreground outline-none focus-visible:shadow-[inset_0_0_0_2px_var(--foreground)]";
 
 function TreeNode({
   node,
@@ -315,27 +315,25 @@ function runtimeProfileRefPath(ref: AgentRuntimeProfileRef | string | null | und
   return ref.path?.trim() || null;
 }
 
+/** A file read refused: the server's sentence, else the local line (never a 5xx's text or a code). */
 function getFileReadErrorMessage(error: unknown, fallback: string) {
-  const response = (error as { response?: { data?: { error?: unknown; message?: unknown } } }).response;
-  const serverMessage = response?.data?.error ?? response?.data?.message;
-  return typeof serverMessage === "string" && serverMessage.trim()
-    ? serverMessage
-    : fallback;
+  return refusalSentenceOf(error) ?? fallback;
+}
+
+/** A root listing refused, as the panel keeps it: its code (for the listed final ones) and its sentence. */
+function loadRefusalOf(error: unknown): LoadRefusal {
+  const code = (error as { response?: { data?: { code?: unknown } } } | null)?.response?.data?.code;
+  return { code: typeof code === "string" ? code : null, sentence: refusalSentenceOf(error) };
 }
 
 // --- Main component ---
 
-/** Archived agents get a reason instead of a generic failure. */
-function loadErrorMessageId(code: string | null): MessageId {
-  if (code === "archive_workspace_unavailable") return "agent.workspace.archivedUnavailable";
-  if (code === "machine_offline" || code === "daemon_offline") return "agent.workspace.computerOffline";
-  if (code === "computer_access_revoked") return "agent.status.computerAccessRevoked";
-  return "agent.workspace.filesLoadFailed";
-}
+/** Why the files didn't load: the server's sentence (an archived agent, an offline or revoked Computer), else the generic line. */
+type LoadRefusal = { code: string | null; sentence: string | null };
 
-/** Load errors that a retry cannot fix and that leave no Computer path to show. */
-function isFinalLoadError(code: string | null): boolean {
-  return code === "archive_workspace_unavailable" || code === "computer_access_revoked";
+/** Load errors that a retry cannot fix and that leave no Computer path to show (listed codes). */
+function isFinalLoadError(refusal: LoadRefusal | null): boolean {
+  return refusal?.code === "archive_workspace_unavailable" || refusal?.code === "computer_access_revoked";
 }
 
 export default function AgentWorkspace({ agentId, compact, hosted }: { agentId: string; compact?: boolean; hosted?: boolean }) {
@@ -353,8 +351,8 @@ export default function AgentWorkspace({ agentId, compact, hosted }: { agentId: 
   const [truncatedDirs, setTruncatedDirs] = useState<Map<string, DirTruncation>>(new Map());
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(false);
-  // Archived agents: why the files cannot be read.
-  const [loadErrorCode, setLoadErrorCode] = useState<string | null>(null);
+  // Why the files cannot be read (an archived agent, an offline or revoked Computer, ...).
+  const [loadRefusal, setLoadRefusal] = useState<LoadRefusal | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(new Set());
   const [fileContent, setFileContent] = useState<FileContent | null>(null);
@@ -387,7 +385,7 @@ export default function AgentWorkspace({ agentId, compact, hosted }: { agentId: 
   const loadRoot = useCallback(async () => {
     setLoading(true);
     setLoadError(false);
-    setLoadErrorCode(null);
+    setLoadRefusal(null);
     setLoadedDirs(new Map());
     setLoadingDirs(new Set());
     setTruncatedDirs(new Map());
@@ -403,8 +401,7 @@ export default function AgentWorkspace({ agentId, compact, hosted }: { agentId: 
     } catch (err) {
       console.error("Failed to load workspace files:", err);
       setRootFiles([]);
-      const code = (err as { response?: { data?: { code?: unknown } } } | null)?.response?.data?.code;
-      setLoadErrorCode(typeof code === "string" ? code : null);
+      setLoadRefusal(loadRefusalOf(err));
       setLoadError(true);
     } finally {
       setLoading(false);
@@ -509,6 +506,7 @@ export default function AgentWorkspace({ agentId, compact, hosted }: { agentId: 
   const handleRefresh = useCallback(async () => {
     setLoading(true);
     setLoadError(false);
+    setLoadRefusal(null);
     setLoadedDirs(new Map());
     setLoadingDirs(new Set());
     setTruncatedDirs(new Map());
@@ -531,6 +529,7 @@ export default function AgentWorkspace({ agentId, compact, hosted }: { agentId: 
     } catch (err) {
       console.error("Failed to refresh workspace:", err);
       setRootFiles([]);
+      setLoadRefusal(loadRefusalOf(err));
       setLoadError(true);
     } finally {
       setLoading(false);
@@ -570,7 +569,7 @@ export default function AgentWorkspace({ agentId, compact, hosted }: { agentId: 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-layer-canvas">
       {/* Workspace path bar; a hosted agent has no local path to copy */}
-      {!hosted && !isFinalLoadError(loadErrorCode) && <div className="flex items-center gap-2 border-b border-line-seam bg-layer-canvas px-3 py-1.5">
+      {!hosted && !isFinalLoadError(loadRefusal) && <div className="flex items-center gap-2 border-b border-line-seam bg-layer-canvas px-3 py-1.5">
         <span className="min-w-0 truncate font-mono text-mono-meta text-foreground-muted">
           {workspacePath}
         </span>
@@ -646,9 +645,9 @@ export default function AgentWorkspace({ agentId, compact, hosted }: { agentId: 
             <div className="px-3 py-4 text-center">
               <AlertTriangle size={20} className="mx-auto mb-1.5 text-warning-strong" />
               <div className="mb-2 text-callout text-foreground-muted" data-testid="agent-workspace-load-error">
-                {formatMessage({ id: loadErrorMessageId(loadErrorCode) })}
+                {loadRefusal?.sentence ?? formatMessage({ id: "agent.workspace.filesLoadFailed" })}
               </div>
-              {!isFinalLoadError(loadErrorCode) && (
+              {!isFinalLoadError(loadRefusal) && (
                 <Button variant="outline" size="md"
                   type="button"
                   onClick={handleRefresh}

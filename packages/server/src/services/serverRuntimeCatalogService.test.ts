@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { RUNTIMES, RUNTIME_MODELS, SERVER_RUNTIME_CATALOG_VERSION } from "@botiverse/raft-shared";
+import { RUNTIMES, RUNTIME_MODELS, SERVER_RUNTIME_CATALOG_VERSION, getRuntimeCapabilityRecord } from "@botiverse/raft-shared";
 import { DEFAULT_RUNTIME_ADMISSION_POLICY, resolveRuntimeAdmissionPolicy } from "./runtimeAdmissionService";
 import { KIMI_SDK_FORM_DEFINITION_REF } from "./runtimeFormDefinitionService";
 import { projectServerRuntimeCatalog } from "./serverRuntimeCatalogService";
@@ -25,8 +25,33 @@ test("lists every shared runtime with its catalog fields, external agents exclud
     models: undefined,
     modelsSource: "static",
     forms: [{ kind: "generic" }, { kind: "v2" }],
+    raftCapabilities: { ...getRuntimeCapabilityRecord("claude")!, source: "default" },
   });
   assert.deepEqual(claude?.models, RUNTIME_MODELS.claude);
+});
+
+test("catalog raftCapabilities reflects server hostRoutes switches (#proj-runtime:#94)", () => {
+  const defaultCatalog = projectServerRuntimeCatalog(ALL_ON);
+  const oarCatalog = projectServerRuntimeCatalog(ALL_ON, new Map([
+    ["grok", "oar"],
+    ["cursor", "oar"],
+    ["opencode", "oar"],
+  ]));
+  const defaultGrok = defaultCatalog.runtimes.find((runtime) => runtime.id === "grok")?.raftCapabilities;
+  const oarGrok = oarCatalog.runtimes.find((runtime) => runtime.id === "grok")?.raftCapabilities;
+  assert.equal(defaultGrok?.subagents, false);
+  assert.equal(oarGrok?.subagents, true);
+  assert.equal(oarGrok?.source, "default");
+
+  const defaultCursor = defaultCatalog.runtimes.find((runtime) => runtime.id === "cursor")?.raftCapabilities;
+  const oarCursor = oarCatalog.runtimes.find((runtime) => runtime.id === "cursor")?.raftCapabilities;
+  assert.equal(defaultCursor?.midTurnSteering, false);
+  assert.equal(oarCursor?.midTurnSteering, true);
+
+  const defaultOpencode = defaultCatalog.runtimes.find((runtime) => runtime.id === "opencode")?.raftCapabilities;
+  const oarOpencode = oarCatalog.runtimes.find((runtime) => runtime.id === "opencode")?.raftCapabilities;
+  assert.equal(defaultOpencode?.midTurnSteering, false);
+  assert.equal(oarOpencode?.midTurnSteering, true);
 });
 
 test("deprecated, experimental and OAR-only runtimes are flagged, not dropped", () => {
@@ -48,6 +73,7 @@ test("DeepSeek Harness is listed (experimental, OAR-only, live models, v2 form),
   assert.equal(dsh?.experimental, true);
   assert.equal(dsh?.oarOnly, true);
   assert.equal(dsh?.modelsSource, "fallback");
+  assert.deepEqual(dsh?.models, RUNTIME_MODELS.dsh);
   assert.deepEqual(dsh?.forms, [{ kind: "generic" }, { kind: "v2" }]);
   // No switch: the fail-closed default (a flag store error) still lists it.
   assert.equal(projectServerRuntimeCatalog(DEFAULT_RUNTIME_ADMISSION_POLICY).runtimes.some((runtime) => runtime.id === "dsh"), true);

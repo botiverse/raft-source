@@ -24,7 +24,8 @@ import { HighlightedPieces } from "./AgentContextViewText";
 import type { PartSearch } from "./AgentContextViewText";
 import { sliceAgentContextViewPieces, splitAgentContextViewHits } from "./agentContextViewMessageFilter";
 import type { AgentContextViewTextPiece } from "./agentContextViewMessageFilter";
-import type { RaftDelivery, RaftNoticeKind, RaftNoticeSegment } from "@botiverse/raft-shared";
+import { formatExternalProviderLabel } from "../message/externalIdentityPresentation";
+import type { RaftAttached, RaftDelivery, RaftNoticeKind, RaftNoticeSegment } from "@botiverse/raft-shared";
 
 type Notice = Exclude<RaftNoticeSegment, { kind: "text" }>;
 
@@ -102,6 +103,53 @@ function Fields({ notice }: { notice: Notice }) {
   ));
 }
 
+/**
+ * What the frames under a message say (`attached`, a header with `frames=1`):
+ * the sender's own description, its files, the tasks under it and the task
+ * conversation it belongs to. A message in the older writing carries the same
+ * in its body text, so these stand right under the body and show as it does,
+ * open or closed: the words that writing put in the body, one per row.
+ *
+ * DISPLAY ONLY (security review, #wg-ax:#93). Nothing here acts on
+ * `attached`: no row is a link or a button, nothing runs a command, nothing is
+ * fetched by an attachment id or a task ref, and nothing read here goes back
+ * into an agent's context. The reader (readRaftAttached) already checked each
+ * handle and ref; they are still shown as text, never made into a URL.
+ * `values` is free text under a free key: its row is labelled "Other (key)",
+ * so a key spelled like one of Raft's own labels is not taken for it. `skipped`
+ * (frames the reader dropped) shows as a count alone, the last row: neither
+ * their kinds nor their lines are shown as something Raft said. The notice's
+ * original text, opened, still holds every line.
+ */
+function AttachedFrames({ attached }: { attached: RaftAttached }) {
+  const { formatMessage } = useIntl();
+  const term = (id: MessageId) => formatMessage({ id });
+  const rows: Array<[string, string]> = [
+    ...(attached.about ? [[term("agentContextView.notice.field.about"), attached.about.description] as [string, string]] : []),
+    ...attached.attachments.map((attachment): [string, string] => [term("agentContextView.notice.field.attachment"), `${attachment.filename} (id:${attachment.id})`]),
+    ...attached.tasks.map((task): [string, string] => [term("agentContextView.notice.field.task"), [task.ref, task.status, task.assignee].filter(Boolean).join(" ")]),
+    ...(attached.replyRef ? [[term("agentContextView.notice.field.taskConversation"), attached.replyRef] as [string, string]] : []),
+    // A value's key is free text: it stands inside "Other (…)", so it never reads as one of the rows above.
+    ...attached.values.map((value): [string, string] => [formatMessage({ id: "agentContextView.notice.field.other" }, { key: value.key }), value.text]),
+    ...(attached.skipped.length > 0
+      ? [[term("agentContextView.notice.field.notShown"), formatMessage({ id: "agentContextView.notice.attachedSkipped" }, { count: attached.skipped.length })] as [string, string]]
+      : []),
+  ];
+  if (rows.length === 0) return null;
+  return (
+    <div className="min-w-0 px-3 pb-2 ps-9" data-testid="agent-context-view-notice-attached">
+      <DescriptionList direction="horizontal">
+        {rows.map(([key, value], item) => (
+          <DescriptionItem key={item}>
+            <DescriptionTerm>{key}</DescriptionTerm>
+            <DescriptionDetails className="min-w-0 whitespace-pre-wrap wrap-break-word">{value}</DescriptionDetails>
+          </DescriptionItem>
+        ))}
+      </DescriptionList>
+    </div>
+  );
+}
+
 /** The one line a notice reads as, and what sits at its right (unread count, task status). */
 function useSummary(notice: Notice): { summary: ReactNode; meta: string | null } {
   const { formatMessage } = useIntl();
@@ -139,9 +187,17 @@ function useSummary(notice: Notice): { summary: ReactNode; meta: string | null }
         summary: (
           <>
             <span className="font-semibold">
-              {notice.sender
-                ? formatMessage({ id: "agentContextView.notice.messageFrom" }, { sender: notice.sender, target })
-                : formatMessage({ id: "agentContextView.notice.messageIn" }, { target })}
+              {notice.externalSender
+                // A bridged author has no Raft handle: its name and where it came from, as the message list shows it.
+                ? formatMessage({ id: "agentContextView.notice.messageFromExternal" }, {
+                  name: notice.externalSender.display_name,
+                  source: formatExternalProviderLabel(notice.externalSender.source === "external" ? null : notice.externalSender.source, formatMessage)
+                    ?? formatMessage({ id: "agentContextView.notice.externalSource" }),
+                  target,
+                })
+                : notice.sender
+                  ? formatMessage({ id: "agentContextView.notice.messageFrom" }, { sender: notice.sender, target })
+                  : formatMessage({ id: "agentContextView.notice.messageIn" }, { target })}
             </span>
             {time ? <span className="ms-1.5 font-mono text-mono-meta text-foreground-hint">{formatMessageTime(time)}</span> : null}
           </>
@@ -207,6 +263,8 @@ const NoticeRow = memo(function NoticeRow({ notice, text, pieces, open, segment,
       {notice.kind === "message" && notice.body ? (
         <p className="whitespace-pre-wrap wrap-break-word px-3 pb-2 ps-9 text-callout" data-testid="agent-context-view-notice-body">{notice.body}</p>
       ) : null}
+      {/* Display only: see AttachedFrames. Nothing may act on `attached`. */}
+      {notice.kind === "message" && notice.attached ? <AttachedFrames attached={notice.attached} /> : null}
       {open ? (
         <div id={bodyId} className="grid min-w-0 grid-cols-1 gap-2 px-3 pb-3 ps-9" data-testid="agent-context-view-notice-details">
           <Fields notice={notice} />

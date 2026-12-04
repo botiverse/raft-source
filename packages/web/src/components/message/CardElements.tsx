@@ -51,10 +51,10 @@ export function CardText({ tone, mono, inRow, clamp, children, ...data }: {
   const className = cn(
     inRow ? "min-w-0 truncate" : "whitespace-pre-wrap break-words [overflow-wrap:anywhere]",
     !inRow && clamp ? CLAMP_CLASS[clamp] : undefined,
-    // Warning text reads in warning-strong, as raft-ui's own warning lines do.
-    tone === "warning" && "text-warning-strong",
   );
-  const variant = tone === "muted" ? "muted" : tone === "default" ? "default" : undefined;
+  // The sender's "muted" is its own text drawn quieter, not helper text (raft-ui's muted tone takes only a
+  // HelperText that names its reason): the notes tier. Warning is raft-ui's warning tone (warning-strong).
+  const variant = tone === "muted" ? "note" : tone;
   // mono is for branch names, SHAs and ids: Space Mono at the ids-and-times size (text-mono-meta).
   return mono
     ? <Text.Mono size="meta" variant={variant} className={className} {...data}>{children}</Text.Mono>
@@ -100,7 +100,7 @@ function useTick(ms: number | null) {
 export function CardRelativeTime({ at, ...data }: { at: string } & DataAttributes) {
   const { locale } = useIntl();
   useTick(30_000);
-  return <Text.Mono size="meta" variant="muted" className="shrink-0" render={<time dateTime={at} />} {...data}>{formatRelativeTime(at, locale)}</Text.Mono>;
+  return <Text.Mono size="meta" variant="note" className="shrink-0" render={<time dateTime={at} />} {...data}>{formatRelativeTime(at, locale)}</Text.Mono>;
 }
 
 /** How long something took: ticking while it runs, frozen once it has an `end`. */
@@ -110,7 +110,7 @@ export function CardDuration({ start, end, ...data }: { start: string; end?: str
   const ms = Math.max(0, (end ? Date.parse(end) : currentTimeMs()) - Date.parse(start));
   const seconds = Math.floor(ms / 1000);
   return (
-    <Text.Mono size="meta" variant="muted" className="shrink-0" render={<time dateTime={`PT${seconds}S`} />} {...data}>
+    <Text.Mono size="meta" variant="note" className="shrink-0" render={<time dateTime={`PT${seconds}S`} />} {...data}>
       {formatCardDuration(formatMessage, seconds)}
     </Text.Mono>
   );

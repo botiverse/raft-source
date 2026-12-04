@@ -8,6 +8,7 @@
 import type { AgentApiInboxRowsResponse } from "../agentApiContract";
 import { formatAgentInboxItemRow, type AgentInboxItemRow, type AgentInboxItemRowOptions } from "../agentInboxItemRow";
 import { formatHint, RAFT_HINTS } from "../agentOps/hint";
+import { formatAgentInboxMoreWaiting, formatAgentInboxPeopleWaiting, groupAgentInboxRows, layoutAgentInboxRowGroups } from "../agentInboxWaiting";
 
 /**
  * One of the Computer's rows: a conversation row with the channel id it asked
@@ -42,12 +43,39 @@ export type AgentInboxNoticeLocalRow = {
  * count of what it holds. Not exact (out-of-order commits, a read the Server
  * has not seen yet); the next notice has it right. A conversation the answer
  * was not asked about (`asked: false`) still prints without a number.
+ *
+ * A person waiting (`waitingSince`): the earlier of the Server's time (it
+ * sees every unread message) and the Computer's (it sees what it holds). The
+ * answer's `waitingRows` (conversations the Computer did not name where a
+ * person is waiting, asked with `withWaiting`) are added after the
+ * Computer's rows, each once; the notice puts them first
+ * (groupAgentInboxRows).
  */
 export function mergeAgentInboxNoticeRows(
   local: readonly AgentInboxNoticeLocalRow[],
   response: AgentApiInboxRowsResponse | null,
 ): AgentInboxItemRow[] {
   const answered = new Map((response?.rows ?? []).map((row) => [row.channelId.toLowerCase(), row]));
+  const listed = new Set(local.flatMap(({ channelId }) => (channelId === null ? [] : [channelId.toLowerCase()])));
+  const waitingRows = (response?.waitingRows ?? [])
+    .filter((row) => !listed.has(row.channelId.toLowerCase()) && !answered.has(row.channelId.toLowerCase()))
+    .filter((row, index, all) => all.findIndex((other) => other.channelId.toLowerCase() === row.channelId.toLowerCase()) === index);
+  return [...mergeListedRows(local, answered, response), ...waitingRows];
+}
+
+function earlierWaitingSince(a: string | null | undefined, b: string | null | undefined): string | null {
+  const at = (value: string | null | undefined) => (typeof value === "string" && Number.isFinite(Date.parse(value)) ? Date.parse(value) : null);
+  const aAt = at(a);
+  const bAt = at(b);
+  if (aAt === null) return bAt === null ? null : b!;
+  return bAt === null || aAt <= bAt ? a! : b!;
+}
+
+function mergeListedRows(
+  local: readonly AgentInboxNoticeLocalRow[],
+  answered: ReadonlyMap<string, AgentApiInboxRowsResponse["rows"][number]>,
+  response: AgentApiInboxRowsResponse | null,
+): AgentInboxItemRow[] {
   return local.map(({ channelId, row, heldSeqs, asked }) => {
     if (channelId === null) return row;
     const server = answered.get(channelId.toLowerCase());
@@ -57,9 +85,11 @@ export function mergeAgentInboxNoticeRows(
       // The Computer's row already counts what it holds (its `unread`).
       return adds && asked !== false ? rest : { ...rest, unread: 0, unreadUnknown: true };
     }
+    const waitingSince = earlierWaitingSince(server.waitingSince, row.waitingSince);
     const own = {
       ...(row.attentionHint ? { attentionHint: row.attentionHint } : {}),
       ...(row.nonMemberMention ? { nonMemberMention: true as const } : {}),
+      ...(waitingSince ? { waitingSince } : {}),
     };
     const after = adds ? heldAfter(heldSeqs, server.activitySeq) : 0;
     if (after === 0) return { ...server, ...own };
@@ -111,19 +141,34 @@ const counted = (count: number, noun: string): string => `${count} ${noun}${coun
  * The "Older unread" line is not printed every time: it would repeat the same
  * number on every notice. It prints when there is older unread and either the
  * number changed since the last notice or a mention or a DM is in it.
+ *
+ * Rows a person is waiting on come first, the longest wait first, under
+ * "Waiting on you, longest first:" when other rows follow (then under
+ * "Everything else, newest first:"); groupAgentInboxRows decides, as for
+ * `inbox check`. Waiting conversations past what the answer could list
+ * (`older.waiting`) get their own line, never only the older total. With a
+ * backlog (more than one row, or a line for what is not listed) the first
+ * line says in how many conversations people are waiting.
  */
 export function formatAgentInboxNotice(input: AgentInboxNoticeInput): { text: string; olderMessages: number | null } {
   const { older, rowOptions = {} } = input;
   const targets = input.rows.length + (input.extraTargets ?? 0);
+  const list = formatHint(RAFT_HINTS.inboxList(), rowOptions.hints ?? "cli");
+  const groups = groupAgentInboxRows(input.rows);
+  const moreWaiting = older?.waiting ?? 0;
+  const tail: string[] = [];
+  if (moreWaiting > 0) tail.push(`${formatAgentInboxMoreWaiting(moreWaiting)}: ${list}`);
+  if (older && older.messages > 0 && (older.messages !== input.previousOlderMessages || older.mentions > 0 || older.dms > 0)) {
+    tail.push(`Older unread: ${counted(older.messages, "message")} in ${counted(older.conversations, "target")}. List everything: ${list}`);
+  }
+  const waiting = groups.waiting.length + moreWaiting;
+  const backlog = input.rows.length > 1 || tail.length > 0;
   const lines = [
-    `[Raft inbox notice: ${HEADERS[input.reason]}, in ${counted(targets, "target")}`,
-    ...input.rows.flatMap((row) => formatAgentInboxItemRow(row, rowOptions)),
+    `[Raft inbox notice: ${HEADERS[input.reason]}, in ${counted(targets, "target")}${waiting > 0 && backlog ? `; ${formatAgentInboxPeopleWaiting(waiting)}` : ""}`,
+    ...layoutAgentInboxRowGroups(groups, (row) => formatAgentInboxItemRow(row, rowOptions)),
   ];
   if (input.localSection) lines.push("", input.localSection);
-  if (older && older.messages > 0 && (older.messages !== input.previousOlderMessages || older.mentions > 0 || older.dms > 0)) {
-    const list = formatHint(RAFT_HINTS.inboxList(), rowOptions.hints ?? "cli");
-    lines.push(`Older unread: ${counted(older.messages, "message")} in ${counted(older.conversations, "target")}. List everything: ${list}`);
-  }
+  lines.push(...tail);
   lines.push("]");
   return { text: lines.join("\n"), olderMessages: older?.messages ?? null };
 }

@@ -248,6 +248,7 @@ export function TasksSelectionBar({ tasks, runBatch, onClear, onGone }: {
                           <UserIcon size={14} aria-hidden />
                           {assigneeLabel}
                         </DropdownMenuSubmenuTrigger>
+                        {/* Every member of the server: it scrolls inside the window. */}
                         <DropdownMenuContent aria-label={formatMessage({ id: "task.page.batch.assignTo" })}>
                           {assigneeMoreItems}
                         </DropdownMenuContent>

@@ -4,7 +4,6 @@
 // older than the interval (no queue on the row lock when many requests from
 // one computer land at once).
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
@@ -20,7 +19,6 @@ import {
 
 afterEach(async () => {
   resetComputerUseWriteCacheForTests();
-  await closeTestDatabase();
 });
 
 async function attach(): Promise<string> {

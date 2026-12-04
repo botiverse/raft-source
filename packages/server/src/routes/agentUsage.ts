@@ -5,17 +5,16 @@
  *
  * Only the agents whose private surfaces (Activity) the caller may inspect
  * (roleCanInspectAgentPrivateSurfaces) are read, so totals over the answer are
- * "the agents you can see". 404 when the caller is not a member or
- * agent_usage_v0 is off for the server. Without `from`/`to` it answers the
- * last 7 UTC days ending today.
+ * "the agents you can see". 404 when the caller is not a member
+ * (requireServerMatchesParam answers that first). Without `from`/`to` it
+ * answers the last 7 UTC days ending today.
  */
 import type { Request, Response } from "express";
 import { and, eq, isNull } from "drizzle-orm";
-import { AGENT_USAGE_FEATURE_FLAG_KEY, AGENT_USAGE_MAX_RANGE_DAYS, asServerId } from "@botiverse/raft-shared";
+import { AGENT_USAGE_MAX_RANGE_DAYS } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import { agents } from "../db/schema";
 import { getActorServerRoleInServer, roleCanInspectAgentPrivateSurfaces } from "../lib/actorPermissions";
-import { appEnabled } from "../platform/flags";
 import { refuse } from "../lib/refusal";
 import { readAgentUsage, utcDay } from "../services/agentUsageService";
 
@@ -33,7 +32,7 @@ export async function getAgentUsageRoute(req: Request, res: Response): Promise<v
   try {
     const serverId = req.params.id as string;
     const callerRole = await getActorServerRoleInServer(serverId, "user", req.userId!);
-    if (!callerRole || !await appEnabled(asServerId(serverId), AGENT_USAGE_FEATURE_FLAG_KEY)) {
+    if (!callerRole) {
       refuse(res, 404, { code: "agent_usage_not_found", error: "This server has no agent usage to read, or you are not a member of it." });
       return;
     }

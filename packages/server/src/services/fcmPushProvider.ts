@@ -33,6 +33,8 @@ export interface FcmMessage {
   data: Record<string, string>;
   /** `android.priority`; absent = HIGH (callers before the unified notifications). */
   priority?: "HIGH" | "NORMAL";
+  /** `android.ttl` in seconds (non-negative integer); absent = 3600s. `0` sends `"0s"` (deliver now or drop). */
+  ttlSeconds?: number;
 }
 
 export interface FcmDeliveryInput {
@@ -287,6 +289,9 @@ export class ConfiguredFcmPushProvider implements FcmPushProvider {
         reason: `credential_exchange_failed:${credentialExchangeCode(err)}`,
       });
     }
+    const ttlSeconds = input.message.ttlSeconds !== undefined && Number.isFinite(input.message.ttlSeconds)
+      ? Math.max(0, Math.floor(input.message.ttlSeconds))
+      : FCM_TTL_SECONDS;
     const response = await this.httpClient()({
       url: `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(source.projectId)}/messages:send`,
       headers: {
@@ -304,7 +309,7 @@ export class ConfiguredFcmPushProvider implements FcmPushProvider {
           data: input.message.data,
           android: {
             priority: input.message.priority ?? "HIGH",
-            ttl: `${FCM_TTL_SECONDS}s`,
+            ttl: `${ttlSeconds}s`,
             // No collapse_key: every message reaches the device, also after it
             // was offline, and the app stacks them per conversation itself
             // (FCM keeps only ~4 collapse keys per device anyway).

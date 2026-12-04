@@ -142,6 +142,19 @@ test("task reply: names the agents the reply was delivered to", async () => {
   assert.equal(h.out(), "Reply sent to #proj:#7. Message ID: 11111111-1111-4111-8111-111111111111\nDelivered to 1 agent: Otter.\n");
 });
 
+test("task reply: an agent on a retired runtime it reached is named apart: it can't start", async () => {
+  const h = harness(() => ok({
+    ok: true, state: "sent", messageId: "11111111-1111-4111-8111-111111111111", messageSeq: 5, deliveredToAgents: [],
+    notStartedAgents: [{ name: "Kimmy", reason: "runtime_retired", runtime: "Kimi CLI" }],
+  }), "on it\n");
+  await taskReplyCommand.handler(h.ctx, "#proj:#7", {});
+  assert.equal(
+    h.out(),
+    "Reply sent to #proj:#7. Message ID: 11111111-1111-4111-8111-111111111111\n"
+      + "@Kimmy can't start: Kimi CLI is no longer supported. Its owner has to switch its runtime; until then, what you send waits unread.\n",
+  );
+});
+
 test("task reply: a lost 5xx is reconciled under the same idempotency key, never sent twice", async () => {
   let call = 0;
   const h = harness((request) => {
@@ -161,12 +174,12 @@ test("task reply: no stdin body names the task reply heredoc, without a request"
   const h = harness(() => ok({}), "   ");
   await assert.rejects(
     async () => taskReplyCommand.handler(h.ctx, "#proj:#7", {}),
-    (err: unknown) => err instanceof CliError && (err.code as string) === "MISSING_CONTENT" && /raft task reply "#proj:#7" <<'RAFTMSG'/.test(err.message),
+    (err: unknown) => err instanceof CliError && err.code === undefined && /^No reply content received on stdin\./.test(err.message) && /raft task reply "#proj:#7" <<'RAFTMSG'/.test(err.message),
   );
   assert.equal(h.requests.length, 0);
 });
 
-test("task reply: the server's refusal (flag off) surfaces its code", async () => {
+test("task reply: an older server's refusal (task conversations off there) surfaces its sentence under REPLY_FAILED", async () => {
   const h = harness(() => ({
     ok: false,
     status: 409,
@@ -176,7 +189,7 @@ test("task reply: the server's refusal (flag off) surfaces its code", async () =
   }), "hello");
   await assert.rejects(
     async () => taskReplyCommand.handler(h.ctx, "#proj:#7", {}),
-    (err: unknown) => err instanceof CliError && (err.code as string) === "task_conversations_not_enabled",
+    (err: unknown) => err instanceof CliError && err.code === "REPLY_FAILED" && err.message === "Task conversations are not enabled on this server. Task #7 is discussed in its message's thread.",
   );
 });
 
@@ -275,4 +288,9 @@ test("inbox check: a task conversation row is labelled by its ref and title and 
   assert.match(out, /^task #proj:#7 "Homepage hero copy" · 2 unread · latest @cody 5m ago\n  read: raft task read "#proj:#7" --unread$/m);
   assert.match(out, /Next: read the first conversation above: raft task read "#proj:#7" --unread/);
   assert.doesNotMatch(out, /raft message read/);
+});
+
+test("resolveTaskAddress takes a task in an Agent Lounge, by ref or by board + number", () => {
+  assert.deepEqual(resolveTaskAddress("lounge:@ops:#7", {}), { channel: "lounge:@ops", taskNumber: 7, ref: "lounge:@ops:#7" });
+  assert.deepEqual(resolveTaskAddress(undefined, { target: "lounge:@ops", number: "7" }), { channel: "lounge:@ops", taskNumber: 7, ref: "lounge:@ops:#7" });
 });

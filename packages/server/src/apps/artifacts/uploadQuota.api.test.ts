@@ -23,6 +23,7 @@ import { FREE_MONTHLY_FILE_UPLOAD_LIMIT_BYTES, asServerId } from "@botiverse/raf
 import { getDb } from "../../db/index";
 import { serverFileUploadUsageMonths, servers } from "../../db/schema";
 import { agentQuotaUpgradeHint } from "../../platform/fileUploadQuota";
+import { __setAgentHistoryBlockStoreForTests } from "../../services/agentHistoryBlocks";
 import { createAgent } from "../../services/agentService";
 import { AGENT_API_KEY_HMAC_SECRET_ENV, mintAgentCredential } from "../../services/agentCredentialService";
 import { addAgent, addHuman, createChannel } from "../../services/channelService";
@@ -36,7 +37,7 @@ import { capturePaywallHits } from "../../test/integration/paywallHits";
 import type { createSeed } from "../../test/integration/seed";
 import { pruneUnreferencedArtifactBlobs, storeBlob, UNREFERENCED_BLOB_TTL_MS } from "./blobs";
 import { __setArtifactR2StoreForTests, type ArtifactR2Store } from "./blobStore";
-import { artifactBlobs, artifactItems } from "./schema";
+import { artifactBlobs, artifactItems, artifactVersionFiles } from "./schema";
 import { __answerFlagForTests } from "../../services/deploymentAnsweredFlags";
 import { useStripeBillingConfigured } from "../../test/stripeBillingEnv";
 
@@ -246,6 +247,25 @@ test("a refusal is a paywall hit (upload_monthly_quota), recorded by the server 
   await captured.expect(2, "the same refusal again");
 });
 
+test("each agent write the quota refuses is counted for the upload dialog (task #25): a push in its home conversation, a raw upload with none", async ({ app, seed }) => {
+  const world = await seedWorld(seed);
+  const added: string[] = [];
+  __setAgentHistoryBlockStoreForTests({
+    add: async (key, member) => { added.push(`${key.split(":")[0]} ${member}`); },
+    sizes: async (keys) => keys.map(() => 0),
+  });
+  try {
+    await setUsage(world, LIMIT - 4);
+    const page = "<h1>new</h1>";
+    assertQuotaRefusal(await publish(app, world, { files: [{ path: "index.html", content: page }] }), world, page.length);
+    const bytes = Buffer.from("five!");
+    assertQuotaRefusal(await upload(app, world, bytes), world, bytes.length);
+    assert.deepEqual(added, [`agent-upload-blocked ${world.agentA.id}:${world.pub.id}`, `agent-upload-blocked ${world.agentA.id}:upload`]);
+  } finally {
+    __setAgentHistoryBlockStoreForTests(null);
+  }
+});
+
 test("Pro and the internal plans: no quota refusal, so no paywall hit", async ({ app, seed }) => {
   for (const plan of ["pro", "founder", "partner"] as const) {
     const world = await seedWorld(seed, { plan });
@@ -258,6 +278,74 @@ test("Pro and the internal plans: no quota refusal, so no paywall hit", async ({
     assert.deepEqual(await publish(app, world, { title: "listed", files: [{ path: "a.txt", sha256: sha(listed), size: listed.length }] }), { status: 200, body: { missing: [sha(listed)] } });
     await captured.expect(0, plan);
   }
+});
+
+test("AppSumo counts shared Artifact bytes once and checks capacity when a deleted blob is reused", async ({ app, seed }) => {
+  const world = await seedWorld(seed);
+  const db = getDb();
+  const { appSumoLicenses, appSumoLicenseBindings } = await import("../../db/schema");
+  const { parseAppSumoLicenseKey } = await import("../../services/appSumoContracts");
+  const { getFileUploadQuotaSummary, reserveFileUploadQuota, releaseFileUploadQuotaReservation } = await import("../../services/fileUploadQuotaService");
+  const key = parseAppSumoLicenseKey(randomUUID())!;
+  await db.insert(appSumoLicenses).values({ productId: "fixture", licenseKey: key, tier: 1, status: "active", verifiedAt: new Date() });
+  await db.insert(appSumoLicenseBindings).values({ serverId: world.server.id, productId: "fixture", originalLicenseKey: key, currentLicenseKey: key, boundByUserId: world.owner.id });
+  const files = [{ path: "index.html", content: "stored bytes" }];
+  const push = (title: string) => publish(app, world, { title, files });
+  const used = async () => (await getFileUploadQuotaSummary(world.server.id)).usedBytes;
+  const first = await push("first");
+  const second = await push("second");
+  assert.equal(first.status, 201);
+  assert.equal(second.status, 201);
+  assert.equal(await used(), 12);
+  for (const [id, expected] of [[first.body.artifact.id, 12], [second.body.artifact.id, 0]] as const) {
+    await db.update(artifactItems).set({ deletedAt: new Date() }).where(eq(artifactItems.id, id));
+    assert.equal(await used(), expected);
+  }
+  __setStorageForTests(memoryAttachmentStorage());
+  const attachment = await uploadAttachment(app, world, Buffer.from("separate file"));
+  assert.equal(attachment.status, 200);
+  const attachmentBytes = Buffer.byteLength("separate file");
+  assert.equal(await used(), attachmentBytes);
+  const almostFull = await reserveFileUploadQuota(world.server.id, 1024 ** 3 - attachmentBytes - 15);
+  const newContent = "abcdef";
+  const before = await blobsOf(world);
+  for (const file of [{ content: newContent }, { sha256: sha(newContent), size: newContent.length }]) {
+    const mixed = await publish(app, world, { title: "mixed", files: [...files, { path: "new.txt", ...file }] });
+    assert.equal(mixed.status, 403);
+    assert.equal(await used(), attachmentBytes);
+    assert.deepEqual(await blobsOf(world), before);
+  }
+  await releaseFileUploadQuotaReservation(almostFull);
+  const exactFit = await reserveFileUploadQuota(world.server.id, 1024 ** 3 - attachmentBytes - 18);
+  const store = memoryR2(world.r2);
+  let competing: Awaited<ReturnType<typeof reserveFileUploadQuota>> | undefined;
+  __setArtifactR2StoreForTests({ ...store, async put(key, bytes) {
+    competing = await reserveFileUploadQuota(world.server.id, 1);
+    await store.put(key, bytes);
+  } });
+  const duplicatePaths = ["new.txt", "copy.txt"].map(path => ({ path, content: newContent }));
+  const raced = await publish(app, world, { title: "capacity changed", files: [...files, ...duplicatePaths] });
+  assert.equal(raced.status, 403);
+  assert.ok(competing, "the new blob reached storage after preflight");
+  assert.deepEqual(await blobsOf(world), before);
+  assert.equal(await used(), attachmentBytes);
+  await releaseFileUploadQuotaReservation(competing);
+  await releaseFileUploadQuotaReservation(exactFit);
+  __setArtifactR2StoreForTests(store);
+  const reserved = await reserveFileUploadQuota(world.server.id, 1024 ** 3 - attachmentBytes);
+  assert.equal((await push("too large")).status, 403);
+  assert.equal(await used(), attachmentBytes);
+  await releaseFileUploadQuotaReservation(reserved);
+  assert.equal((await push("fits")).status, 201);
+  assert.equal(await used(), 12 + attachmentBytes);
+  const retry = await publish(app, world, { title: "fits both paths", files: [...files, ...duplicatePaths] });
+  assert.equal(retry.status, 201);
+  const [blob] = (await blobsOf(world)).filter(row => row.sha256 === sha(newContent));
+  assert.ok(blob);
+  const references = await db.select({ path: artifactVersionFiles.path }).from(artifactVersionFiles)
+    .where(eq(artifactVersionFiles.blobId, blob.id));
+  assert.deepEqual(references.map(row => row.path).sort(), ["copy.txt", "new.txt"]);
+  assert.equal(await used(), 12 + attachmentBytes + newContent.length);
 });
 
 test("new bytes count once, by their size; bytes the server already has cost nothing, even over the quota", async ({ app, seed }) => {

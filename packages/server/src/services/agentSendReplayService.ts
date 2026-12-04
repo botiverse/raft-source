@@ -1,3 +1,4 @@
+import { insertMessageBody } from "./messageBodyWriter";
 import { and, eq } from "drizzle-orm";
 import { getDb, type Database, type DatabaseExecutor } from "../db/index";
 import { attachments, messages } from "../db/schema";
@@ -99,6 +100,8 @@ export async function createOrReplayAgentSend<TInserted = never>(opts: {
   actionMetadata?: unknown | null;
   /** Raft voice calls: the call posting this in the agent's name (`messages.voice_call_id`). */
   voiceCallId?: string | null;
+  /** Worker v1: the Worker launch posting this with its parent's credential (`messages.sent_by_worker_launch_id`). */
+  sentByWorkerLaunchId?: string | null;
   /**
    * Agent-facing sends (`idempotencyKey`): a replay whose target, content,
    * card (RFC 082) or ordered attachment set differs from the committed message is refused with
@@ -137,19 +140,18 @@ export async function createOrReplayAgentSend<TInserted = never>(opts: {
     if (opts.beforeInsert) await opts.beforeInsert(tx);
     const raceScope = { senderId, agentSendKey, actionMetadata: opts.actionMetadata ?? null };
     await raceHooksForTests.beforeInsert?.(raceScope);
-    const [insertedMessage] = await tx
-      .insert(messages)
-      .values({
-        channelId,
-        senderType: "agent",
-        senderId,
-        agentSendKey,
-        content,
-        messageType: "chat",
-        searchText: buildSearchText(content),
-        actionMetadata: opts.actionMetadata ?? null,
-        voiceCallId: opts.voiceCallId ?? null,
-      })
+    const [insertedMessage] = await insertMessageBody(tx, {
+      channelId,
+      senderType: "agent",
+      senderId,
+      agentSendKey,
+      content,
+      messageType: "chat",
+      searchText: buildSearchText(content),
+      actionMetadata: opts.actionMetadata ?? null,
+      voiceCallId: opts.voiceCallId ?? null,
+      sentByWorkerLaunchId: opts.sentByWorkerLaunchId ?? null,
+    })
       .onConflictDoNothing()
       .returning();
 

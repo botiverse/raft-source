@@ -27,10 +27,15 @@ import {
 import * as serverService from "../services/serverService";
 import * as notificationSettings from "../services/notifications/settings";
 import { accountSettingsForClient, isFollowedThreadRepliesSwitchOn } from "../services/notifications/followedThreadRepliesSwitch";
+import { isMobileFcmProbeEnabled, sendFcmReachabilityProbe } from "../services/notifications/fcmProbe";
 import { sendTestNotification } from "../services/notifications/testNotification";
 import { mapWithConcurrency } from "../lib/mapWithConcurrency";
+import { UUID_RE } from "../lib/messageId";
 import { sendJsonServerError } from "./errorResponse";
 import { refuse } from "../lib/refusal";
+
+/** 401 when a route behind requireAuth has no user (or server, or session family): the auth middleware's own answer. */
+const PUSH_SESSION_REQUIRED_REFUSAL = { code: "session_required", error: "Authentication required" } as const;
 import { clientIpForRateLimit } from "../lib/clientIpForRateLimit";
 
 export const pushRouter: RouterType = Router();
@@ -166,7 +171,7 @@ pushRouter.get("/vapid-key", (_req, res) => {
 pushRouter.post("/prompt-events", requireAuth, async (req, res) => {
   const userId = req.userId;
   if (!userId) {
-    res.status(401).json({ error: "Unauthorized" });
+    refuse(res, 401, PUSH_SESSION_REQUIRED_REFUSAL);
     return;
   }
 
@@ -219,7 +224,7 @@ pushRouter.post("/subscribe", requireAuth, requireVerified, async (req, res) => 
 
   const userId = req.userId;
   if (!userId) {
-    res.status(401).json({ error: "Unauthorized" });
+    refuse(res, 401, PUSH_SESSION_REQUIRED_REFUSAL);
     return;
   }
 
@@ -273,7 +278,7 @@ pushRouter.post("/subscribe", requireAuth, requireVerified, async (req, res) => 
 pushRouter.delete("/subscribe", requireAuth, requireVerified, async (req, res) => {
   const userId = req.userId;
   if (!userId) {
-    res.status(401).json({ error: "Unauthorized" });
+    refuse(res, 401, PUSH_SESSION_REQUIRED_REFUSAL);
     return;
   }
 
@@ -317,7 +322,7 @@ pushRouter.post("/family-revoke", familyRevokeLimiter, async (req, res) => {
   try {
     const result = await revokePushFamilyByCapability(capability);
     if (result === "invalid") {
-      res.status(403).json({ error: "Invalid revoke capability" });
+      refuse(res, 403, { code: "push_revoke_capability_invalid", error: "Invalid revoke capability" });
       return;
     }
     res.status(204).end();
@@ -337,7 +342,7 @@ pushRouter.post("/family-revoke", familyRevokeLimiter, async (req, res) => {
 pushRouter.get("/delivery-status", requireAuth, requireVerified, async (req, res) => {
   const userId = req.userId;
   if (!userId) {
-    res.status(401).json({ error: "Unauthorized" });
+    refuse(res, 401, PUSH_SESSION_REQUIRED_REFUSAL);
     return;
   }
   const installationId = cleanBoundedRegistrationField(req.query.installationId, MAX_INSTALLATION_ID_LENGTH, REGISTRATION_ID_PATTERN);
@@ -369,7 +374,7 @@ pushRouter.post("/registrations", requireAuth, requireVerified, requireServer, a
   const serverId = req.serverId;
   const sessionFamilyId = req.sessionFamilyId;
   if (!userId || !serverId || !sessionFamilyId) {
-    res.status(401).json({ error: "Unauthorized" });
+    refuse(res, 401, PUSH_SESSION_REQUIRED_REFUSAL);
     return;
   }
 
@@ -483,7 +488,7 @@ pushRouter.post("/registrations", requireAuth, requireVerified, requireServer, a
       return { registration: registration ?? upserted, revokeCapability, accountUpdate };
     });
     if (!result) {
-      res.status(401).json({ error: "Session family is no longer active" });
+      refuse(res, 401, { code: "session_family_inactive", error: "Session family is no longer active" });
       return;
     }
     const { registration, revokeCapability, accountUpdate } = result;
@@ -513,7 +518,7 @@ pushRouter.post("/registrations", requireAuth, requireVerified, requireServer, a
 pushRouter.patch("/registrations/:installationId", requireAuth, requireVerified, requireServer, async (req, res) => {
   const userId = req.userId;
   if (!userId || !req.serverId) {
-    res.status(401).json({ error: "Unauthorized" });
+    refuse(res, 401, PUSH_SESSION_REQUIRED_REFUSAL);
     return;
   }
   const installationId = cleanBoundedRegistrationField(req.params.installationId, MAX_INSTALLATION_ID_LENGTH, REGISTRATION_ID_PATTERN);
@@ -564,7 +569,7 @@ pushRouter.delete("/registrations/:installationId", requireAuth, requireVerified
   const userId = req.userId;
   const serverId = req.serverId;
   if (!userId || !serverId) {
-    res.status(401).json({ error: "Unauthorized" });
+    refuse(res, 401, PUSH_SESSION_REQUIRED_REFUSAL);
     return;
   }
 
@@ -586,6 +591,59 @@ pushRouter.delete("/registrations/:installationId", requireAuth, requireVerified
   }
 });
 
+// End-to-end Android FCM reachability probe (docs/contracts/notifications.md §3.1, §4.3).
+// Account/installation-scoped (no requireServer); gated behind user-scoped mobile_fcm_probe_v0.
+// When the flag is off, the request goes on (next()) to the unknown-route catch-all,
+// so the client sees the same answer as on an older server.
+pushRouter.post("/registrations/:installationId/probe", requireAuth, requireVerified, async (req, res, next) => {
+  const userId = req.userId;
+  if (userId && !(await isMobileFcmProbeEnabled(userId))) {
+    next();
+    return;
+  }
+  const sessionFamilyId = req.sessionFamilyId;
+  if (!userId || !sessionFamilyId) {
+    refuse(res, 401, PUSH_SESSION_REQUIRED_REFUSAL);
+    return;
+  }
+
+  const installationId = cleanBoundedRegistrationField(
+    req.params.installationId,
+    MAX_INSTALLATION_ID_LENGTH,
+    REGISTRATION_ID_PATTERN,
+  );
+  if (!installationId) {
+    refuse(res, 400, { code: "invalid_input", error: "Invalid installation id" });
+    return;
+  }
+
+  const rawProbeId = (req.body as { probeId?: unknown } | undefined)?.probeId;
+  if (typeof rawProbeId !== "string" || !UUID_RE.test(rawProbeId)) {
+    refuse(res, 400, { code: "invalid_input", error: "probeId must be a valid UUID" });
+    return;
+  }
+
+  try {
+    const outcome = await sendFcmReachabilityProbe({
+      userId,
+      sessionFamilyId,
+      installationId,
+      probeId: rawProbeId,
+    });
+    if (outcome.kind === "not_found") {
+      refuse(res, 404, { code: "push_registration_not_found", error: "Push registration not found" });
+      return;
+    }
+    res.json(outcome.result);
+  } catch (err) {
+    sendJsonServerError(req, res, {
+      error: "Failed to send push reachability probe",
+      logPrefix: "[Push] Failed to send FCM reachability probe:",
+      err,
+    });
+  }
+});
+
 // Deprecated (older apps' "send test notification"): POST /api/notifications/test
 // is the real-transport test to one device. Kept until those apps move: one
 // test notification, through the same test path, to every Web Push
@@ -598,7 +656,7 @@ pushRouter.post("/test", requireAuth, requireVerified, async (req, res) => {
 
   const userId = req.userId;
   if (!userId) {
-    res.status(401).json({ error: "Unauthorized" });
+    refuse(res, 401, PUSH_SESSION_REQUIRED_REFUSAL);
     return;
   }
 

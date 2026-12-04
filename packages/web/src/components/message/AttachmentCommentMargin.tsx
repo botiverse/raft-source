@@ -10,11 +10,11 @@ import {
   DrawerBody,
   DrawerClose,
   DrawerContent,
-  DrawerDescription,
   DrawerFooter,
   DrawerHeader,
   DrawerTitle,
   ScrollArea,
+  Text,
 } from "@botiverse/raft-ui";
 import { CommentIcon, AddCommentIcon } from "@botiverse/ricons";
 import {
@@ -35,7 +35,9 @@ import {
   setCommentHighlights,
   useCommentMarginFits,
 } from "@botiverse/raft-ui/wip";
+import { useMessageStore } from "../../store/messageStore";
 import type { Message, MessageMention } from "../../store/messageStore";
+import { TYPED_ATTRIBUTE, useDismissable } from "../../apps/artifacts";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
 import { useShortcut } from "../../features/shortcuts/useShortcut";
 import { useShortcutBinding } from "../../features/shortcuts/useShortcutBinding";
@@ -157,7 +159,7 @@ function DiscussionEntry({ comment, clamp }: { comment: AttachmentComment; clamp
   );
 }
 
-/** The reply box: the inherited compact composer (task #20), delivering through the margin. */
+/** The reply box: the inherited compact composer (task #20), delivering through the margin. Its words (kept per `draftKey`) are typed words to the dismissal layer. */
 function ReplyBox({
   draftKey,
   filename,
@@ -171,8 +173,9 @@ function ReplyBox({
   placeholder: string;
   onSend: (content: string, mentions: MessageMention[]) => Promise<void>;
 }) {
+  const typed = useMessageStore((state) => (state.drafts[draftKey] ?? "").trim() !== "");
   return (
-    <div data-message-affordance="attachment-comment-composer">
+    <div data-message-affordance="attachment-comment-composer" {...(typed ? { [TYPED_ATTRIBUTE]: "" } : {})}>
       <MessageInput
         channelId={draftKey}
         channelName={filename}
@@ -201,6 +204,7 @@ type FocusTarget = "card" | "input" | "trigger";
  * and the number of replies, the whole card a button that opens it. Open:
  * every comment and the reply box, focus inside (the reply box from the
  * keyboard, the card after a click), Esc closes it and returns focus to it.
+ * On the dismissal layer while open (`attachment-thread-card`).
  */
 function DiscussionCard({
   discussion,
@@ -224,7 +228,8 @@ function DiscussionCard({
   /** Where focus goes when this card opens; read once per opening. */
   focusOnOpen: React.RefObject<{ key: string; target: FocusTarget } | null>;
   onOpen: (key: string, target: FocusTarget) => void;
-  onClose: (key: string, returnFocus: boolean) => void;
+  /** `pressed`: the click that closed it (the layer's press), so that click's own passage doesn't reopen it. */
+  onClose: (key: string, returnFocus: boolean, pressed?: Event | null) => void;
   reply: ReactNode;
 }) {
   const { formatMessage } = useIntl();
@@ -233,6 +238,11 @@ function DiscussionCard({
   const noteId = useId();
   const quoteId = useId();
   const [first, ...replies] = discussion.comments;
+  const { signal } = useDismissable(active && first !== undefined, {
+    surface: "attachment-thread-card",
+    element: () => card.current,
+    close: (by, event) => onClose(discussion.key, by === "escape", by === "press" ? event : null),
+  });
 
   useEffect(() => {
     const request = focusOnOpen.current;
@@ -256,13 +266,10 @@ function DiscussionCard({
 
   const keyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.key !== "Escape") return;
-    // Esc inside an open card is the card's, never the viewer's.
+    // Esc inside an open card is the card's, never the viewer's. One a mention popover in the reply box took stays there (the layer's rule).
     event.stopPropagation();
-    // A mention popover in the reply box took this one.
-    if (event.defaultPrevented) return;
-    event.preventDefault();
-    onClose(discussion.key, true);
-  }, [discussion.key, onClose]);
+    if (signal("escape", event.nativeEvent)) event.preventDefault();
+  }, [signal]);
 
   const where = (
     <>
@@ -612,7 +619,10 @@ export function AttachmentCommentMargin({
     setActiveKey(key);
   }, []);
 
-  const closeDiscussion = useCallback((key: string, returnFocus: boolean) => {
+  // The click the layer closed a card on: React may re-render before that click reaches onDocumentClick (a browser's microtask checkpoint between listeners).
+  const pressClosed = useRef<{ key: string; event: Event } | null>(null);
+  const closeDiscussion = useCallback((key: string, returnFocus: boolean, pressed: Event | null = null) => {
+    if (pressed) pressClosed.current = { key, event: pressed };
     if (returnFocus) focusOnOpen.current = { key, target: "trigger" };
     setActiveKey(null);
   }, []);
@@ -629,6 +639,7 @@ export function AttachmentCommentMargin({
   // anywhere else in the viewer, this capture listener takes it.
   const somethingOpen = activeKey !== null || draft !== null || sheet !== null;
   // A capture-phase layer: it closes the open comment card before the file viewer's own Esc closes the viewer.
+  // This and onColumnKeyDown skip the dismissal layer: Esc always closes and keeps typed words (drafts stay), its rule too.
   useShortcutLayer("commentCard", somethingOpen, {
     phase: "capture",
     stopPropagation: true,
@@ -652,9 +663,9 @@ export function AttachmentCommentMargin({
     else setActiveKey(null);
   }, [activeKey, draft]);
 
-  // Clicking a highlighted passage opens its discussion; clicking elsewhere
-  // in the document closes the open one (a new comment stays until sent or
-  // cancelled).
+  // Clicking a highlighted passage opens its discussion. A press outside the
+  // open card is the dismissal layer's (before this runs): the open card's
+  // own passage pressed again leaves it as the layer left it.
   const onDocumentClick = useCallback((event: ReactMouseEvent<HTMLDivElement>) => {
     if (!shown) return;
     const selection = window.getSelection();
@@ -666,12 +677,10 @@ export function AttachmentCommentMargin({
       const length = placement.range.toString().length;
       if (!hit || length < hit.length) hit = { key, length };
     }
-    if (hit) {
-      if (fits) openDiscussion(hit.key, "card");
-      else setSheet({ kind: "discussion", key: hit.key });
-    } else if (activeKey !== null) {
-      setActiveKey(null);
-    }
+    const closedNow = pressClosed.current?.event === event.nativeEvent && pressClosed.current.key === hit?.key;
+    if (!hit || closedNow || (fits && hit.key === activeKey)) return;
+    if (fits) openDiscussion(hit.key, "card");
+    else setSheet({ kind: "discussion", key: hit.key });
   }, [shown, placements, fits, openDiscussion, activeKey]);
 
   const commentOn = useCallback((target: Selected) => {
@@ -702,7 +711,13 @@ export function AttachmentCommentMargin({
     commentOn(current);
   }, { enabled: canStartComment, ambient: true });
 
-  const cancelDraft = useCallback(() => setDraft(null), []);
+  // A new comment's words are kept (the composer's drafts) but on Cancel.
+  const newDraftKey = `attachment-comment:${attachmentId}:new`;
+  const closeDraft = useCallback(() => setDraft(null), []);
+  const cancelDraft = useCallback(() => {
+    useMessageStore.getState().clearDraft(newDraftKey);
+    setDraft(null);
+  }, [newDraftKey]);
 
   // Replying in a discussion posts a comment with the discussion's anchor
   // (none for the whole file), so it lands back in the same card.
@@ -744,7 +759,7 @@ export function AttachmentCommentMargin({
   ));
   const newCommentBox = (
     <ReplyBox
-      draftKey={`attachment-comment:${attachmentId}:new`}
+      draftKey={newDraftKey}
       filename={filename}
       parentChannelId={parentMessage.channelId}
       placeholder={formatMessage({ id: "message.attachmentComments.newCommentPlaceholder" })}
@@ -828,6 +843,7 @@ export function AttachmentCommentMargin({
       note={draft.anchor ? undefined : noteWholeFile}
       quote={draft.anchor ? passageText(draft.anchor, formatMessage) : undefined}
       focusOnOpen={focusOnOpen}
+      onClose={closeDraft}
       onCancel={cancelDraft}
     >
       {newCommentBox}
@@ -1048,17 +1064,18 @@ export function AttachmentCommentMargin({
     sheetBody = newCommentBox;
   }
 
-  const changeSheetOpen = useCallback((open: boolean) => {
-    if (!open) setSheet(null);
-  }, []);
+  // On the dismissal layer as the comment cards' `sheet` (modal; words kept).
+  const { change: changeSheetOpen, signal: signalSheet } = useDismissable(sheet !== null && !fits && shown, {
+    surface: "sheet",
+    element: () => sheetRef.current,
+    close: () => setSheet(null),
+  });
   const onSheetKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.key !== "Escape") return;
     // The sheet's Esc closes the sheet, never the viewer behind it.
     event.stopPropagation();
-    if (event.defaultPrevented) return;
-    event.preventDefault();
-    setSheet(null);
-  }, []);
+    if (signalSheet("escape", event.nativeEvent)) event.preventDefault();
+  }, [signalSheet]);
 
   return (
     // isolate: an open card lifts above the others (its own z-index), which
@@ -1074,7 +1091,8 @@ export function AttachmentCommentMargin({
           <DrawerContent ref={sheetRef} onKeyDown={onSheetKeyDown} data-testid="attachment-comment-sheet">
             <DrawerHeader>
               <DrawerTitle>{sheetTitle}</DrawerTitle>
-              <DrawerDescription>{sheetDescription}</DrawerDescription>
+              {/* Where the comments sit (the whole file, or a passage): data about them, not helper text. */}
+              <Text.Sans size="small" variant="note">{sheetDescription}</Text.Sans>
             </DrawerHeader>
             <DrawerBody render={<ScrollArea tabIndex={-1} contentClassName="flex flex-col gap-4" />} className="min-h-0">{sheetBody}</DrawerBody>
             <DrawerFooter>
@@ -1091,11 +1109,12 @@ export function AttachmentCommentMargin({
   );
 }
 
-/** The card a new comment is written in, level with the selected text. */
+/** The card a new comment is written in, level with the selected text; on the dismissal layer (`attachment-compose-card`). */
 function NewCommentCard({
   note,
   quote,
   focusOnOpen,
+  onClose,
   onCancel,
   children,
 }: {
@@ -1103,11 +1122,17 @@ function NewCommentCard({
   note?: string;
   quote?: string;
   focusOnOpen: React.RefObject<{ key: string; target: FocusTarget } | null>;
+  onClose: () => void;
   onCancel: () => void;
   children: ReactNode;
 }) {
   const { formatMessage } = useIntl();
   const card = useRef<HTMLDivElement>(null);
+  const { signal } = useDismissable(true, {
+    surface: "attachment-compose-card",
+    element: () => card.current,
+    close: () => onClose(),
+  });
   const describedById = useId();
   useEffect(() => {
     if (focusOnOpen.current?.key !== DRAFT_KEY) return;
@@ -1125,10 +1150,8 @@ function NewCommentCard({
   const keyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.key !== "Escape") return;
     event.stopPropagation();
-    if (event.defaultPrevented) return;
-    event.preventDefault();
-    onCancel();
-  }, [onCancel]);
+    if (signal("escape", event.nativeEvent)) event.preventDefault();
+  }, [signal]);
   return (
     <CommentCard
       active

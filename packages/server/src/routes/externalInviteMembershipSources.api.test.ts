@@ -1,15 +1,14 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { readdirSync, readFileSync } from "node:fs";
-import { join as pathJoin, sep as pathSep } from "node:path";
-import { fileURLToPath } from "node:url";
 import { and, eq, sql } from "drizzle-orm";
 import { vi } from "vitest";
 import { asServerId } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import {
+  channelConversionJobs,
   channelExternalInvites,
   channelHumans,
+  featureFlagRules,
   featureFlags,
   integrationAuditEvents,
   jointMembershipDepartures,
@@ -36,11 +35,12 @@ import {
   removeHuman,
   __setSameAdminAcceptBarrierForTests,
 } from "../services/channelService";
-import { runChannelConversionJob, startChannelToJointConversion } from "../services/channelConversionService";
+import { runChannelConversionJob, runOnlineMoveJob, startChannelToJointConversion } from "../services/channelConversionService";
 import { runChannelConversionWorkerPass } from "../services/channelConversionWorker";
 import { __initializeInviteSourcesForTests, __setInviteSourcesStartedBarrierForTests, advanceExternalConnect } from "../services/externalInviteConnectService";
 import { createDirectConnectInvite } from "../services/externalInviteService";
 import { JOINT_SOURCE_EXIT_FEATURE_FLAG_KEY, jointHumanCurrentSourceSql } from "../services/jointHumanMembershipAccess";
+import { CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, EXTERNAL_CONNECT_ONLINE_MOVE_FEATURE_FLAG_KEY } from "../services/featureFlagService";
 import { executeMentionActionId } from "../services/mentionActionService";
 import { addHumanWithMembershipSystemMessage, createMessage } from "../services/messageService";
 import { cleanJointMembershipDepartureBatch, type JointMembershipDepartureId } from "../services/jointMembershipDeparture";
@@ -48,8 +48,7 @@ import { createServer, removeMember } from "../services/serverService";
 import { ensureTaskConversation } from "../services/taskConversationService";
 import { createTasks } from "../services/taskService";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
-import { captureEmails, enableExternalChannelsFlag, login, seedUser, sha256, tokenOf } from "../test/externalInviteFixture";
+import { captureEmails, login, seedUser, sha256, tokenOf } from "../test/externalInviteFixture";
 
 // Joint membership sources recorded by one external invite (the operation)
 // in computed membership mode (externalInviteConnectService, "Membership
@@ -67,16 +66,10 @@ async function person(baseUrl: string, label: string): Promise<Person> {
   return { ...user, token: await login(baseUrl, user.email) };
 }
 
-/**
- * `legacyJointCreation`: the host keeps external_channels_v1 off, the only
- * state in which the legacy create-joint route still answers (#13038 retires
- * it, 404 joint_creation_retired, once the flag is on for the server).
- */
-async function seedHost(baseUrl: string, options: { legacyJointCreation?: boolean } = {}) {
+async function seedHost(baseUrl: string) {
   const owner = await person(baseUrl, "src-host-owner");
   const server = await createServer("Sources Host", `src-host-${randomBytes(4).toString("hex")}`, owner.id);
   await getDb().update(servers).set({ plan: "pro" }).where(eq(servers.id, server.id));
-  if (!options.legacyJointCreation) await enableExternalChannelsFlag(server.id);
   const room = () => createChannel(server.id, `src-room-${randomBytes(4).toString("hex")}`, undefined, "private", { type: "user", id: owner.id });
   return { owner, server, room };
 }
@@ -315,85 +308,6 @@ test("creation ticks: the creator leaves and rejoins between the conversion and 
   assert.equal(await projectionOn(roomId, s2.id), null);
   const sources = await sourcesOf(jointId, host.owner.id);
   assert.equal(sources.some((row) => row.serverId === s1.id || row.serverId === s2.id), false, "no source of either membership");
-});
-
-test("the legacy create-joint route with two same-admin targets: each target that connects is a source of the creator's membership", async ({ app }) => {
-  const host = await seedHost(app.baseUrl, { legacyJointCreation: true });
-  const t1 = await seedTarget(host.owner);
-  const t2 = await seedTarget(host.owner);
-  const body = await expectStatus(await call(app.baseUrl, host.owner, "POST", "channels", {
-    name: `src-legacy-${randomBytes(4).toString("hex")}`,
-    visibility: "joint",
-    jointInvites: [t1, t2].map((target) => ({ targetServerSlug: target.slug, invitedPeople: [`@${host.owner.name}`], sameAdmin: true })),
-  }, host.server.id), 200);
-  const jointId = await jointOf(body.id as string);
-  assert.equal((await projectionOn(body.id as string, t1.id))?.status, "active");
-  assert.equal((await projectionOn(body.id as string, t2.id))?.status, "active");
-  const generation = (await memberOf(jointId, host.owner.id))!.generation;
-  assert.deepEqual(
-    (await sourcesOf(jointId, host.owner.id)).filter((row) => row.serverId !== host.server.id),
-    byServer([source(t1.id, generation, host.owner.id), source(t2.id, generation, host.owner.id)]),
-  );
-});
-
-/** The legacy create-joint route, with `between` run once after the creation commits and before its first same-admin accept. */
-async function createLegacyJointWith(baseUrl: string, host: Awaited<ReturnType<typeof seedHost>>, targets: Array<{ id: string; slug: string }>, between: (hostChannelId: string) => Promise<void>) {
-  let ran = false;
-  let hostChannelId = "";
-  __setSameAdminAcceptBarrierForTests(async (inviteId) => {
-    if (ran) return;
-    ran = true;
-    const [row] = await getDb().select({ jointChannelId: jointChannelInvites.jointChannelId }).from(jointChannelInvites).where(eq(jointChannelInvites.id, inviteId));
-    const [hostProjection] = await getDb().select({ localChannelId: jointChannelServers.localChannelId }).from(jointChannelServers)
-      .where(and(eq(jointChannelServers.jointChannelId, row!.jointChannelId), eq(jointChannelServers.serverId, host.server.id)));
-    hostChannelId = hostProjection!.localChannelId;
-    await between(hostChannelId);
-  });
-  try {
-    const body = await expectStatus(await quietly(() => call(baseUrl, host.owner, "POST", "channels", {
-      name: `src-legacy-${randomBytes(4).toString("hex")}`,
-      visibility: "joint",
-      jointInvites: targets.map((target) => ({ targetServerSlug: target.slug, invitedPeople: [`@${host.owner.name}`], sameAdmin: true })),
-    }, host.server.id)), 200);
-    assert.ok(ran, "the barrier ran before the same-admin accepts");
-    return body.id as string;
-  } finally {
-    __setSameAdminAcceptBarrierForTests(null);
-  }
-}
-
-test("the legacy create-joint route: a creator who left before the same-admin accepts is not re-added, and no target connects or records a source", async ({ app }) => {
-  const host = await seedHost(app.baseUrl, { legacyJointCreation: true });
-  const t1 = await seedTarget(host.owner);
-  const t2 = await seedTarget(host.owner);
-  const roomId = await createLegacyJointWith(app.baseUrl, host, [t1, t2], async (hostChannelId) => {
-    await removeHuman(hostChannelId, host.owner.id, { self: true });
-  });
-  const jointId = await jointOf(roomId);
-  assert.equal(await memberOf(jointId, host.owner.id), null, "not re-added by the creation's accepts");
-  assert.notEqual((await projectionOn(roomId, t1.id))?.status, "active");
-  assert.notEqual((await projectionOn(roomId, t2.id))?.status, "active");
-  const sources = await sourcesOf(jointId, host.owner.id);
-  assert.equal(sources.some((row) => row.serverId === t1.id || row.serverId === t2.id), false, "no target source");
-});
-
-test("the legacy create-joint route: a creator who left and rejoined another way before the same-admin accepts gets no source of the new membership, and no target connects", async ({ app }) => {
-  const host = await seedHost(app.baseUrl, { legacyJointCreation: true });
-  const t1 = await seedTarget(host.owner);
-  const t2 = await seedTarget(host.owner);
-  let created = 0;
-  const roomId = await createLegacyJointWith(app.baseUrl, host, [t1, t2], async (hostChannelId) => {
-    created = (await memberOf(await jointOf(hostChannelId), host.owner.id))!.generation;
-    await removeHuman(hostChannelId, host.owner.id, { self: true });
-    await addHuman(hostChannelId, host.owner.id);
-  });
-  const jointId = await jointOf(roomId);
-  const rejoined = (await memberOf(jointId, host.owner.id))!.generation;
-  assert.notEqual(rejoined, created, "a new membership");
-  assert.notEqual((await projectionOn(roomId, t1.id))?.status, "active");
-  assert.notEqual((await projectionOn(roomId, t2.id))?.status, "active");
-  const sources = await sourcesOf(jointId, host.owner.id);
-  assert.equal(sources.some((row) => row.serverId === t1.id || row.serverId === t2.id), false, "no target source of either membership");
 });
 
 test("my own servers on a channel already joint when the operation starts: the server connects and is a source of the membership the actor had at the start (host_direct, cindyz c6f0faee)", async ({ app }) => {
@@ -663,7 +577,6 @@ test("a mention add of someone already a joint member writes no channel_humans r
   const sourcesBefore = await sourcesOf(joint.jointChannel.id, peer.id);
 
   // A mention add reaches a joint channel through one of its conversations (a task's).
-  await enableTaskV2ConversationsForServer(a.id);
   const created = await createTasks(joint.jointChannel.canonicalChannelId, "user", owner.id, [{ title: "mention add" }], { initiatingServerId: a.id });
   const discussion = await ensureTaskConversation(created.tasks[0]!.id, { initiatingServerId: a.id, createdByUserId: owner.id });
   const localTask = discussion?.conversation.localByServer.get(a.id);
@@ -950,20 +863,6 @@ test("every creation path writes its origin: an email send and its resend extern
   });
 });
 
-test("insertExternalInvites is the only production insert into channel_external_invites", () => {
-  const root = fileURLToPath(new URL("..", import.meta.url));
-  const offenders: string[] = [];
-  for (const file of readdirSync(root, { recursive: true, encoding: "utf8" })) {
-    if (!/\.ts$/.test(file) || /\.test\.ts$/.test(file) || file.startsWith(`test${pathSep}`)) continue;
-    const text = readFileSync(pathJoin(root, file), "utf8");
-    const inserts = (text.match(/\.insert\(channelExternalInvites\)/g) ?? []).length + (text.match(/INSERT INTO\s+"?channel_external_invites/gi) ?? []).length;
-    if (inserts > 0 && !(file === pathJoin("services", "externalInviteService.ts") && inserts === 1)) offenders.push(`${file}: ${inserts}`);
-  }
-  assert.deepEqual(offenders, []);
-  const helper = readFileSync(pathJoin(root, "services", "externalInviteService.ts"), "utf8");
-  assert.match(helper, /export function insertExternalInvites\([^)]*\) \{\n {2}return executor\.insert\(channelExternalInvites\)/);
-});
-
 // ── Reconnecting one's own server after its source ended (Tenny 627d2ea6) ──
 
 /** The full source row of (J, user, generation, server), or null. */
@@ -1128,6 +1027,107 @@ test("Invite to connect, a private channel: the member (in the channel) connects
   assert.deepEqual((await sourcesOf(jointId, member.id)).filter((entry) => entry.serverId === s.id), [source(s.id, generation, member.id)]);
 
   await leaveHostKeptThrough(app.baseUrl, host, room.id, member, s, generation);
+});
+
+test("Invite to connect, a private channel, the member removed from the host server while the fenced conversion runs: the finalize records no source, the connection is refused, they are never admitted as a first join", async ({ app }) => {
+  const host = await seedHost(app.baseUrl);
+  const member = await hostMember(app.baseUrl, host, "src-mi-removed");
+  const s = await seedTarget(member);
+  const room = await host.room();
+  const invite = await inviteMemberToConnect(app.baseUrl, host, room.id, member);
+
+  await expectStatus(await quietly(() => call(app.baseUrl, member, "POST", `external-invites/${invite.token}/connect`, { serverId: s.id })), 202);
+  assert.equal((await inviteRow(invite.id)).sourceState, "awaiting_joint_creation");
+  // The writer fence refuses a leave of the channel until the finalize; a
+  // removal from the host server is not fenced and deletes their channel_humans row.
+  await removeMember(host.server.id, member.id, { reason: "removed", actorUserId: host.owner.id });
+  const [left] = await getDb().select().from(channelHumans).where(and(eq(channelHumans.channelId, room.id), eq(channelHumans.userId, member.id)));
+  assert.equal(left, undefined, "no longer in the channel");
+
+  await quietly(() => driveWorker(invite.id));
+  const jointId = await jointOf(room.id);
+  const row = await inviteRow(invite.id);
+  assert.equal(row.sourceState, "no_sources", "decided on their own row at the finalize");
+  assert.equal(row.status, "pending", "refused (membership_changed): the invite rests");
+  assert.equal(await memberOf(jointId, member.id), null, "not admitted as a first join");
+  assert.equal(await projectionOn(room.id, s.id), null, "their server is not connected");
+  assert.deepEqual(await sourcesOf(jointId, member.id), []);
+});
+
+/** Both flags for an external connect on the online move, on for the host server. */
+async function onlineConnect(serverId: string) {
+  for (const key of [CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, EXTERNAL_CONNECT_ONLINE_MOVE_FEATURE_FLAG_KEY]) {
+    await getDb().insert(featureFlags).values({ key, enabled: true, defaultEnabled: false, randomizationUnit: "server", salt: key }).onConflictDoNothing();
+    await getDb().insert(featureFlagRules).values({ flagKey: key, stage: "server", decision: "allow", values: [serverId] });
+  }
+}
+
+/** Drives the online move only (no connect step): through the switch and its cleanup. */
+async function moveUntilSwitched(jobId: string) {
+  for (let i = 0; i < 20; i += 1) {
+    const job = await runOnlineMoveJob(jobId);
+    if (job && (job.phase === "online_switched" || job.status === "done")) return;
+  }
+  assert.fail("the online move did not switch");
+}
+
+for (const how of ["leaves the channel", "is removed from the host server"] as const) {
+  test(`Invite to connect, a private channel on the online move, the member ${how} during the move: the switch records no source, the connection is refused, the invite rests and the server is not connected`, async ({ app }) => {
+    const host = await seedHost(app.baseUrl);
+    await onlineConnect(host.server.id);
+    const member = await hostMember(app.baseUrl, host, "src-mi-online-left");
+    const s = await seedTarget(member);
+    const room = await host.room();
+    const invite = await inviteMemberToConnect(app.baseUrl, host, room.id, member);
+
+    await expectStatus(await quietly(() => call(app.baseUrl, member, "POST", `external-invites/${invite.token}/connect`, { serverId: s.id })), 202);
+    const reserved = await inviteRow(invite.id);
+    assert.equal(reserved.sourceState, "awaiting_joint_creation");
+    // The job's lane runs the move's first batch after the connect request.
+    await runOnlineMoveJob(reserved.connectConversionJobId!, { maxBatches: 1 });
+    const [job] = await getDb().select().from(channelConversionJobs).where(eq(channelConversionJobs.id, reserved.connectConversionJobId!));
+    assert.ok(job && ["online_move", "online_moved"].includes(job.phase), "the online move, which admits a leave");
+    if (how === "leaves the channel") await removeHuman(room.id, member.id, { self: true });
+    else await removeMember(host.server.id, member.id, { reason: "removed", actorUserId: host.owner.id });
+    assert.equal((await getDb().select().from(channelHumans).where(and(eq(channelHumans.channelId, room.id), eq(channelHumans.userId, member.id)))).length, 0);
+
+    await quietly(() => driveWorker(invite.id));
+    const jointId = await jointOf(room.id);
+    const row = await inviteRow(invite.id);
+    assert.equal(row.sourceState, "no_sources", "decided on their own row at the switch");
+    assert.equal(row.status, "pending", "refused (membership_changed): the invite rests");
+    assert.equal(await memberOf(jointId, member.id), null, "not admitted as a first join");
+    assert.equal(await projectionOn(room.id, s.id), null, "their server is not connected");
+    assert.deepEqual(await sourcesOf(jointId, member.id), []);
+  });
+}
+
+test("Invite to connect, a private channel on the online move, the member leaves during the move and is a joint member again another way before the worker's turn: the server connects and records no source of that membership", async ({ app }) => {
+  const host = await seedHost(app.baseUrl);
+  await onlineConnect(host.server.id);
+  const member = await hostMember(app.baseUrl, host, "src-mi-online-back");
+  const s = await seedTarget(member);
+  const room = await host.room();
+  const invite = await inviteMemberToConnect(app.baseUrl, host, room.id, member);
+
+  await expectStatus(await quietly(() => call(app.baseUrl, member, "POST", `external-invites/${invite.token}/connect`, { serverId: s.id })), 202);
+  await removeHuman(room.id, member.id, { self: true });
+  await moveUntilSwitched((await inviteRow(invite.id)).connectConversionJobId!);
+  const handedOff = await inviteRow(invite.id);
+  assert.deepEqual({ phase: handedOff.connectPhase, state: handedOff.sourceState }, { phase: "connection", state: "no_sources" }, "handed off in the switch, the leaver recorded");
+  const jointId = await jointOf(room.id);
+  assert.equal(await memberOf(jointId, member.id), null);
+  // Back in the joint through the host (an admin adds them): a membership the operation never made.
+  await addHuman(room.id, member.id);
+  const back = await memberOf(jointId, member.id);
+  assert.ok(back, "a joint member again");
+
+  await quietly(() => driveWorker(invite.id));
+  const row = await inviteRow(invite.id);
+  assert.deepEqual({ status: row.status, state: row.sourceState }, { status: "accepted", state: "no_sources" });
+  assert.equal((await projectionOn(room.id, s.id))?.status, "active", "the server connects");
+  assert.equal((await memberOf(jointId, member.id))?.generation, back.generation, "the membership they came back with");
+  assert.equal((await sourcesOf(jointId, member.id)).some((entry) => entry.serverId === s.id), false, "no source of it on the connected server");
 });
 
 test("Invite to connect, a joint channel: the member connects directly; the server is a source of the membership they had", async ({ app }) => {

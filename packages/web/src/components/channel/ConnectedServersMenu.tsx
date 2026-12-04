@@ -2,7 +2,7 @@ import { Button, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMe
 import { EllipsisVertical, Plug } from "lucide-react";
 import { useCallback, useState } from "react";
 import { useIntl } from "react-intl";
-import { ConnectYourServersDialog } from "./ConnectYourServersDialog";
+import { ConnectYourServersDialog } from "./DeferredConnectYourServersDialog";
 import type { MemberConnectRow } from "./memberConnect";
 
 /**

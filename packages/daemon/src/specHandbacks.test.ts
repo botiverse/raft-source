@@ -34,3 +34,16 @@ test("forget ends a parked handback", () => {
   assert.equal(handbacks.has("a"), false);
   assert.equal(handbacks.awaitingStart("a"), false);
 });
+
+test("a deadline bound later replaces the constructor's", () => {
+  let now = 0;
+  const handbacks = new SpecHandbacks(() => now);
+  handbacks.bindDeadline({ deadlineMs: 10 });
+  handbacks.mark("a");
+  now = 11;
+  assert.equal(handbacks.awaitingStart("a"), false);
+  handbacks.bindDeadline({});
+  handbacks.mark("a");
+  now += SPEC_HANDBACK_START_DEADLINE_MS - 1;
+  assert.equal(handbacks.awaitingStart("a"), "handback", "unset: the default deadline");
+});

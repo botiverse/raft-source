@@ -54,7 +54,11 @@ async function setupComposer(mode: ComposerSendKey | null, { touchPortrait = fal
   // Desktop pointer, or a phone held upright (touch-primary portrait).
   Object.defineProperty(window, "matchMedia", {
     configurable: true,
-    value: (query: string) => ({ matches: touchPortrait && query === "(pointer: coarse) and (orientation: portrait)" }),
+    value: (query: string) => ({
+      matches: touchPortrait && query === "(pointer: coarse) and (orientation: portrait)",
+      addEventListener() {},
+      removeEventListener() {},
+    }),
   });
   HTMLElement.prototype.scrollIntoView = () => undefined;
   useAuthStore.setState({

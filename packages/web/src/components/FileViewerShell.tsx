@@ -11,6 +11,7 @@ import {
   LightboxTitle,
   LightboxToolbar,
   PanelAction,
+  Spinner,
   toast,
 } from "@botiverse/raft-ui";
 import { CommentIcon } from "@botiverse/ricons";
@@ -67,6 +68,7 @@ export function FileViewerHeader({
   copyText,
   onCopyError,
   onDownload,
+  downloading = false,
   onClose,
 }: {
   filename: string;
@@ -84,7 +86,10 @@ export function FileViewerHeader({
   /** Text the body is showing, when it is copyable. */
   copyText?: string;
   onCopyError?: (error: Error) => void;
-  onDownload: () => void;
+  /** Leave it out for no Download (a reader who may not download the file). */
+  onDownload?: () => void;
+  /** The download is running: its button shows its loading state (desktopDownloads.ts). */
+  downloading?: boolean;
   onClose: () => void;
 }) {
   const { formatMessage } = useIntl();
@@ -119,13 +124,13 @@ export function FileViewerHeader({
       </PanelAction>
     </AttachmentTooltip>
   );
-  const downloadAction = (
+  const downloadAction = onDownload ? (
     <AttachmentTooltip content={downloadLabel}>
-      <PanelAction onClick={onDownload} aria-label={downloadLabel}>
-        <Download aria-hidden="true" />
+      <PanelAction onClick={onDownload} aria-label={downloadLabel} aria-busy={downloading ? "true" : undefined}>
+        {downloading ? <Spinner size="xs" aria-hidden="true" /> : <Download aria-hidden="true" />}
       </PanelAction>
     </AttachmentTooltip>
-  );
+  ) : null;
 
   return (
     <LightboxToolbar
@@ -191,10 +196,12 @@ export function FileViewerHeader({
                     {copyLabel}
                   </DropdownMenuItem>
                 ) : null}
-                <DropdownMenuItem onClick={onDownload}>
-                  <Download />
-                  {downloadLabel}
-                </DropdownMenuItem>
+                {onDownload ? (
+                  <DropdownMenuItem onClick={onDownload}>
+                    <Download />
+                    {downloadLabel}
+                  </DropdownMenuItem>
+                ) : null}
               </DropdownMenuContent>
             </DropdownMenu>
           ) : downloadAction

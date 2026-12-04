@@ -15,13 +15,18 @@ import { DEPRECATED_GRAVATAR_HASH,
   replaceAgentLineBreaks, ALL_CHANNEL_TEAM_THRESHOLD, EXTERNAL_AGENT_RUNTIME_ID, PLAN_CONFIG, currentDate, currentTimeMs, getEffectiveLimits, type AgentRuntimeErrorState, type AgentStatus, type ServerPlan, type ReasoningEffort, type LegacyColumnReasoningEffort, type RuntimeConfig, getDefaultModel, isExternalAgentRuntime, validateAgentName, type ServerRole } from "@botiverse/raft-shared";
 import { assertAgentCapacityAvailable, getServerBillingEntitlement, getServerBillingUsage, withAgentCreateLock } from "./planService";
 import { untracedDbQuery, type DbQueryTracer } from "../tracing/dbQueryTrace";
-import { assertAgentHandleAvailableInServer, AssistantReservedHandleError, isAssistantReservedAgentHandle, lockServerPrincipalHandles, PrincipalHandleConflictError } from "./principalHandleService";
+import { assertAgentHandleAvailableInServer, assistantHandleError, AssistantReservedHandleError, handleKeyColumns, HandleConfusableError, isAgentHandleConfusableInServer, isAssistantReservedAgentHandle, lockServerPrincipalHandles, PrincipalHandleConflictError } from "./principalHandleService";
 import { AGENT_KIND_RULES, agentFindableBy, headcountAgent, listedServerAgent, type AgentFinder, type AgentKind } from "./agentMemberListPolicy";
 import { refreshSubscriptionForServerIfStale } from "./billingService";
 import { recordSecondAgentCreatedEvent } from "./productEventsService";
-import { emitAppFacingMemberEvents, emitAppFacingNotificationEvent, kickAppNotificationDelivery } from "./appNotificationDeliveryService";
+import { emitAgentsRemovedFromDirectory, emitAppFacingMemberEvents, emitAppFacingNotificationEvent, kickAppNotificationDelivery } from "./appNotificationDeliveryService";
+import { appAgentDirectoryIdsAmong } from "./appOutboundProjectionService";
 import { assertActionCardWritable, assertActionCardWritableInTransaction } from "./actionCardConversionService";
 import { agentConfigValues, recordAgentConfigChange, type AgentConfigChangeActor, type AgentConfigChangeSource } from "./agentConfigChangeEvents";
+import {
+  normalizeLegacyPiRuntimeConfig,
+  normalizeLegacyPiRuntimeId,
+} from "./piRuntimeWriteNormalizer";
 
 export type CreatorType = "user" | "agent";
 
@@ -102,13 +107,19 @@ export async function createAgent(
     kind?: Exclude<AgentKind, "app_bot">;
     /** Names this create in agent_config_change_events (default `agent_create`). */
     configChangeSource?: AgentConfigChangeSource;
+    /**
+     * The handle is Raft's fixed one (the official onboarding agent's), not chosen by anyone: it is
+     * not refused for resembling a member's or another agent's (rule 2, isAgentHandleConfusableInServer)
+     * and its keys are stored exempt. A personal assistant's derived handle is treated the same way.
+     */
+    raftAssignedHandle?: boolean;
   } = {}
 ) {
-  const nameError = validateAgentName(name, "Agent name");
+  const kind = opts.kind ?? "ordinary";
+  const nameError = kind === "personal_assistant" ? assistantHandleError(name) : validateAgentName(name, "Agent name");
   if (nameError) {
     throw new Error(nameError);
   }
-  const kind = opts.kind ?? "ordinary";
   const rules = AGENT_KIND_RULES[kind];
   if (kind !== "personal_assistant" && isAssistantReservedAgentHandle(name)) {
     throw new AssistantReservedHandleError(name.trim().replace(/^@/, ""));
@@ -164,15 +175,24 @@ export async function createAgent(
 
     if (rules.seat) {
       const entitlement = await getServerBillingEntitlement(tx, serverId);
-      const usage = await getServerBillingUsage(tx, serverId);
+      const usage = await getServerBillingUsage(tx, serverId, entitlement.pricing);
       assertAgentCapacityAvailable(entitlement, usage);
     }
 
     // Prevent new same-server agent handle collisions. Human/agent handle
     // conflicts remain allowed for now and will be handled separately.
     await assertAgentHandleAvailableInServer(tx, serverId, name);
+    // Rule 2 (#wg-rbac:#137): nor one confusable with an agent's or a member's
+    // here. An assistant's `<owner>-assistant` follows its owner's handle,
+    // which was checked when the person chose it (and two assistants of
+    // owners whose handles collided before the rule must both be possible).
+    const derivedHandle = kind === "personal_assistant" || opts.raftAssignedHandle === true;
+    if (!derivedHandle && await isAgentHandleConfusableInServer(tx, serverId, name)) {
+      throw new HandleConfusableError("Agent name");
+    }
 
-    const runtime = opts.runtime || "claude";
+    const runtime = normalizeLegacyPiRuntimeId(opts.runtime || "claude");
+    const normalizedRuntimeConfig = normalizeLegacyPiRuntimeConfig(opts.runtimeConfig || null);
     // Use provided machineId, or auto-assign first available machine for
     // managed runtimes. External agents are supplied by a user-owned process,
     // so `runtime` is the canonical discriminator for skipping assignment.
@@ -201,12 +221,13 @@ export async function createAgent(
         id: agentId,
         serverId,
         name,
+        ...handleKeyColumns(name, { exempt: derivedHandle }),
         displayName: replaceAgentLineBreaks(opts.displayName ?? name, " "),
         description: opts.description === undefined ? undefined : replaceAgentLineBreaks(opts.description, "\n"),
         avatarUrl: opts.avatarUrl || null,
         runtime,
         model: opts.model || getDefaultModel(runtime),
-        runtimeConfig: encryptOnWrite ? sealAgentRuntimeConfig(agentId, opts.runtimeConfig || null) : (opts.runtimeConfig || null),
+        runtimeConfig: encryptOnWrite ? sealAgentRuntimeConfig(agentId, normalizedRuntimeConfig) : normalizedRuntimeConfig,
         reasoningEffort: opts.reasoningEffort || null,
         envVars: encryptOnWrite ? sealAgentEnvVars(agentId, opts.envVars || null) : (opts.envVars || null),
         creatorType: opts.creatorType || null,
@@ -1248,20 +1269,25 @@ export async function updateAgent(
     }
 
     const { reasoningEffort, envVars, runtimeConfig, sessionId, ...rest } = fields;
+    const normalizedRuntime = rest.runtime !== undefined ? normalizeLegacyPiRuntimeId(rest.runtime) : undefined;
+    const normalizedRuntimeConfig = runtimeConfig !== undefined
+      ? normalizeLegacyPiRuntimeConfig(runtimeConfig)
+      : undefined;
     const openedExisting = openAgentRowSecretsIsolated(existing);
-    const encryptOnWrite = (envVars !== undefined || runtimeConfig !== undefined)
+    const encryptOnWrite = (envVars !== undefined || normalizedRuntimeConfig !== undefined)
       ? await isAgentSecretWriteEncryptionEnabled(existing.serverId, tx)
       : false;
     const persistedEnvVars = envVars !== undefined
       ? (encryptOnWrite ? sealAgentEnvVars(agentId, envVars) : envVars)
       : undefined;
-    const persistedRuntimeConfig = runtimeConfig !== undefined
-      ? (encryptOnWrite ? sealAgentRuntimeConfig(agentId, runtimeConfig) : runtimeConfig)
+    const persistedRuntimeConfig = normalizedRuntimeConfig !== undefined
+      ? (encryptOnWrite ? sealAgentRuntimeConfig(agentId, normalizedRuntimeConfig) : normalizedRuntimeConfig)
       : undefined;
     const now = currentDate();
     const [updated] = await tx.update(agents)
       .set({
         ...rest,
+        ...(normalizedRuntime !== undefined ? { runtime: normalizedRuntime } : {}),
         // Free text other agents read: a display name has no line break, a description only `\n`.
         ...(typeof rest.displayName === "string" ? { displayName: replaceAgentLineBreaks(rest.displayName, " ") } : {}),
         ...(typeof rest.description === "string" ? { description: replaceAgentLineBreaks(rest.description, "\n") } : {}),
@@ -1350,10 +1376,15 @@ export async function adoptOfficialOnboardingAgentIdentity(
       }
     }
 
+    const onboardingKeys = handleKeyColumns(identity.name, { exempt: true });
     const [updated] = await tx
       .update(agents)
       .set({
         name: identity.name,
+        // Raft's fixed handle: compared with new ones, held in no unique index.
+        handleKeyA: onboardingKeys.handleKeyA,
+        handleKeyB: onboardingKeys.handleKeyB,
+        handleKeysExempt: onboardingKeys.handleKeysExempt,
         displayName: identity.displayName,
         description: identity.description,
         avatarUrl: identity.avatarUrl,
@@ -1464,15 +1495,27 @@ export async function clearAllChannelIntroSentClaim(agentId: string, claimedAt: 
     ));
 }
 
+/** What a committed deleteAgent still owes its caller's clients. */
+export interface DeletedAgentEffects {
+  /**
+   * Canonical tasks whose claim by this agent was released. After the
+   * caller's commit, every surface showing them is told (`task:updated`,
+   * taskMutationBroadcast.broadcastTasksUpdated). The legacy `messages.task_*`
+   * release below is not included: P3 made that side a frozen snapshot no
+   * client or board reads (taskService.listTasks), so nothing renders it.
+   */
+  releasedTaskIds: string[];
+}
+
 /**
  * `revokedByUserId`: who deleted it (the route's caller, the departing
  * account), recorded on the revoked credentials; null for system deletions.
  */
-export async function deleteAgent(agentId: string, options: { executor?: DatabaseExecutor; revokedByUserId?: string | null } = {}) {
+export async function deleteAgent(agentId: string, options: { executor?: DatabaseExecutor; revokedByUserId?: string | null } = {}): Promise<DeletedAgentEffects> {
   const db = options.executor ?? getDb();
   const deletedAt = new Date();
 
-  await db.transaction(async (tx) => {
+  return db.transaction(async (tx): Promise<DeletedAgentEffects> => {
     const [dedicated] = await tx.select({ serverId: raftbenchServiceAgents.serverId })
       .from(raftbenchServiceAgents).where(eq(raftbenchServiceAgents.agentId, agentId));
     if (dedicated) {
@@ -1486,6 +1529,9 @@ export async function deleteAgent(agentId: string, options: { executor?: Databas
           .where(eq(raftbenchConfigs.serverId, dedicated.serverId));
       }
     }
+    // Read before the delete: an Agent that was in its Server's Agent
+    // directory is announced as gone from it (agent.removed) below.
+    const listedBefore = await appAgentDirectoryIdsAmong([agentId], tx);
     await tx.update(agents)
       .set({
         deletedAt,
@@ -1539,53 +1585,9 @@ export async function deleteAgent(agentId: string, options: { executor?: Databas
         provenance: { source: "agent_service", actor_type: "human", reason: "removed" },
       }, tx);
     }
+    await emitAgentsRemovedFromDirectory({ listedBefore, reason: "deleted", occurredAt: deletedAt }, tx);
 
-    // Tasks reference agents via `taskAssigneeId` (text column, no FK).
-    // Soft-deleting the agent leaves those tasks claimed by a deleted
-    // agent — users can't re-assign or unclaim because the assignee row
-    // is gone. Release the claim while preserving the task's status so
-    // the user can pick it up or close it themselves.
-    await tx.update(messages)
-      .set({
-        taskAssigneeType: null,
-        taskAssigneeId: null,
-        taskClaimedAt: null,
-        updatedAt: deletedAt,
-      })
-      .where(and(
-        eq(messages.taskAssigneeType, "agent"),
-        eq(messages.taskAssigneeId, agentId),
-      ));
-
-    // v1.4: the same release has to run against the canonical `tasks` table —
-    // a task claimed by this agent may live on either side during the mixed
-    // window, and releasing only the legacy side would leave canonical tasks
-    // permanently claimed by a deleted agent.
-    const releasedTasks = await tx.update(tasks)
-      .set({
-        claimedByType: null,
-        claimedById: null,
-        claimedAt: null,
-        revision: sql`${tasks.revision} + 1`,
-        updatedAt: deletedAt,
-        // An assignee change: Tasks-page activity (taskService.TASK_ACTIVITY_NOW).
-        lastActivityAt: sql`now()`,
-      })
-      .where(and(
-        eq(tasks.claimedByType, "agent"),
-        eq(tasks.claimedById, agentId),
-      ))
-      .returning({ id: tasks.id });
-
-    if (releasedTasks.length > 0) {
-      await tx.insert(taskEvents).values(releasedTasks.map((task) => ({
-        taskId: task.id,
-        eventType: "assignee_changed" as const,
-        actorType: "system" as const,
-        actorId: null,
-        payload: { assigneeType: null, assigneeId: null, reason: "assignee_agent_deleted", agentId },
-      })));
-    }
+    const releasedTaskIds = await releaseDeletedAgentTaskClaims(tx, agentId, deletedAt);
 
     // Receipt DMs are identity-immutable (#5983). Tombstoning them or
     // deleting their channel_agents row raises, so a migrated agent cannot
@@ -1658,7 +1660,68 @@ export async function deleteAgent(agentId: string, options: { executor?: Databas
         eq(channelAgents.agentId, agentId),
         notReceiptMembership,
       ));
+
+    return { releasedTaskIds };
   });
+}
+
+/**
+ * A deleted agent's task claims, released in the caller's transaction: every
+ * task it had claimed keeps its status but has no claimant, so a person can
+ * pick it up or close it. Shared by deleteAgent and an App Bot's uninstall
+ * (appBotIdentityService.uninstallManagedAppBot), which deletes its agent
+ * without deleteAgent. Returns the canonical tasks released, for the caller
+ * to broadcast after its commit (taskMutationBroadcast.broadcastTasksUpdated).
+ */
+export async function releaseDeletedAgentTaskClaims(tx: DatabaseExecutor, agentId: string, now: Date): Promise<string[]> {
+  // Tasks reference agents via `taskAssigneeId` (text column, no FK).
+  // Soft-deleting the agent leaves those tasks claimed by a deleted
+  // agent — users can't re-assign or unclaim because the assignee row
+  // is gone. Release the claim while preserving the task's status so
+  // the user can pick it up or close it themselves.
+  await tx.update(messages)
+    .set({
+      taskAssigneeType: null,
+      taskAssigneeId: null,
+      taskClaimedAt: null,
+      updatedAt: now,
+    })
+    .where(and(
+      eq(messages.taskAssigneeType, "agent"),
+      eq(messages.taskAssigneeId, agentId),
+    ));
+
+  // v1.4: the same release has to run against the canonical `tasks` table —
+  // a task claimed by this agent may live on either side during the mixed
+  // window, and releasing only the legacy side would leave canonical tasks
+  // permanently claimed by a deleted agent.
+  const releasedTasks = await tx.update(tasks)
+    .set({
+      claimedByType: null,
+      claimedById: null,
+      claimedAt: null,
+      revision: sql`${tasks.revision} + 1`,
+      updatedAt: now,
+      // An assignee change: Tasks-page activity (taskService.TASK_ACTIVITY_NOW).
+      lastActivityAt: sql`now()`,
+    })
+    .where(and(
+      eq(tasks.claimedByType, "agent"),
+      eq(tasks.claimedById, agentId),
+    ))
+    .returning({ id: tasks.id });
+
+  if (releasedTasks.length > 0) {
+    await tx.insert(taskEvents).values(releasedTasks.map((task) => ({
+      taskId: task.id,
+      eventType: "assignee_changed" as const,
+      actorType: "system" as const,
+      actorId: null,
+      payload: { assigneeType: null, assigneeId: null, reason: "assignee_agent_deleted", agentId },
+    })));
+  }
+
+  return releasedTasks.map((task) => task.id);
 }
 
 export async function resetAgentSession(agentId: string, status: AgentStatus = "inactive") {
@@ -1719,6 +1782,16 @@ export async function getAgentsForMachine(machineId: string) {
     .from(agents)
     .where(and(eq(agents.machineId, machineId), isNull(agents.deletedAt)));
   return rows.map((row) => openAgentRowSecretsIsolated(row));
+}
+
+/** Distinct runtimes of non-deleted agents currently assigned to this Computer. */
+export async function getAgentRuntimesForMachine(machineId: string): Promise<string[]> {
+  const db = getDb();
+  const rows = await db
+    .selectDistinct({ runtime: agents.runtime })
+    .from(agents)
+    .where(and(eq(agents.machineId, machineId), isNull(agents.deletedAt)));
+  return rows.map((row) => row.runtime);
 }
 
 export async function autoAssignMachine(serverId: string, machineId: string) {

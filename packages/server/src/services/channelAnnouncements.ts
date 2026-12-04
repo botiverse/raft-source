@@ -30,22 +30,33 @@
 import { and, eq, inArray, isNotNull, isNull } from "drizzle-orm";
 import {
   CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY,
+  CHANNEL_ANNOUNCEMENT_UNAVAILABLE_JOINT_SERVER_OFF,
   RAFT_HINTS,
   asArtifactId,
+  asServerId,
   channelTypeSupportsAnnouncement,
   type ChannelAnnouncement,
   type ChannelAnnouncementForPerson,
+  type ChannelAnnouncementUnavailableReason,
   type ServerId,
 } from "@botiverse/raft-shared";
 import { getDb, type DatabaseExecutor } from "../db/index";
-import { channelAgents, channels } from "../db/schema";
+import { channelAgents, channelHumans, channels } from "../db/schema";
 import { actorKey, actorNames } from "../platform/actors";
 import { appEnabledOn, appEnabledOnLiveServers } from "../platform/flags";
 import { channelAnnouncementObjectKind } from "../apps/firstPartyApps";
-import type { RefusalInput, RefusalStatus } from "../lib/refusal";
+import { sentenceQuoting, type RefusalInput, type RefusalStatus } from "../lib/refusal";
 import { actorHasChannelCapability } from "../lib/channelActorPermissions";
+import {
+  canAgentPostToChannel,
+  canUserPostToChannel,
+  isAgentMigrationReceiptChannel,
+  resolveAgentFacingDmRefs,
+} from "./channelService";
+import { assertDmHumanPeersAreMembers, DmPeerNotMemberError } from "./dmSendPolicy";
 import { evaluateFeatureFlag, evaluateFeatureFlags } from "./featureFlagService";
 import { visibleObjectsOf } from "./objectSummaries";
+import { isChannelReadOnlyByBillingFeature, isChannelReadOnlyByQuota } from "./planService";
 import { jointHomeProjections, jointHomeRecords, type ServerViewActor } from "./visibilityService";
 
 /** Whether channel announcements are on for this server; an evaluation failure reads as off. */
@@ -106,15 +117,69 @@ async function jointsWithoutAnnouncements(jointChannelIds: readonly string[], ex
 }
 
 /**
+ * The channel's `type` when this channel has announcements now (the flag on for
+ * its server and, for a joint, for every server sharing it), else null.
+ */
+export async function channelAnnouncementTypeInForce(channelId: string, executor: DatabaseExecutor = getDb()): Promise<string | null> {
+  const [channel] = await executor.select({ serverId: channels.serverId, type: channels.type }).from(channels).where(eq(channels.id, channelId)).limit(1);
+  if (!channel || !channelTypeSupportsAnnouncement(channel.type) || !await channelAnnouncementsEnabled(channel.serverId, executor)) return null;
+  if (channel.type === "joint" && (await jointsWithoutAnnouncements([channelId], executor)).has(channelId)) return null;
+  return channel.type;
+}
+
+/**
  * Whether this channel has announcements now: the flag on for its server
  * and, for a joint, for every server sharing it (jointsWithoutAnnouncements).
  * False for a channel that does not exist.
  */
 export async function channelAnnouncementsInForce(channelId: string, executor: DatabaseExecutor = getDb()): Promise<boolean> {
-  const [channel] = await executor.select({ serverId: channels.serverId, type: channels.type }).from(channels).where(eq(channels.id, channelId)).limit(1);
-  if (!channel || !await channelAnnouncementsEnabled(channel.serverId, executor)) return false;
-  return channel.type !== "joint" || !(await jointsWithoutAnnouncements([channelId], executor)).has(channelId);
+  return (await channelAnnouncementTypeInForce(channelId, executor)) !== null;
 }
+
+/**
+ * Why `actor` cannot send a message in DM `row` right now, by the DM send
+ * rules (canUserPostToChannel / canAgentPostToChannel, archive, plan read-only,
+ * and assertDmHumanPeersAreMembers on `executor`); null when `actor` may send.
+ */
+async function dmSendRefusalReason(
+  row: { id: string; serverId: string; archivedAt: Date | null },
+  actor: { type: "user" | "agent"; id: string; serverId: string },
+  executor: DatabaseExecutor = getDb(),
+): Promise<"archived" | "peer_not_member" | "read_only" | "post_forbidden" | null> {
+  if (row.serverId !== actor.serverId) return "post_forbidden";
+  if (row.archivedAt !== null) return "archived";
+  if (actor.type === "user") {
+    if (!await canUserPostToChannel(row.id, actor.id)) return "post_forbidden";
+  } else {
+    if (await isAgentMigrationReceiptChannel(row.id) || !await canAgentPostToChannel(row.id, actor.id)) return "post_forbidden";
+  }
+  const serverId = asServerId(row.serverId);
+  if (await isChannelReadOnlyByBillingFeature(row.id, serverId) || await isChannelReadOnlyByQuota(row.id, serverId)) {
+    return "read_only";
+  }
+  try {
+    await assertDmHumanPeersAreMembers(executor, row.id, actor.type, actor.id);
+  } catch (err) {
+    if (err instanceof DmPeerNotMemberError) return "peer_not_member";
+    throw err;
+  }
+  return null;
+}
+
+/**
+ * The channels' announcements as a viewer sees them (null for none), and the
+ * joints among them that can't have one now (jointsWithoutAnnouncements).
+ */
+export interface ResolvedChannelAnnouncements {
+  announcements: ReadonlyMap<string, ChannelAnnouncement | null>;
+  unavailable: ReadonlyMap<string, ChannelAnnouncementUnavailableReason>;
+}
+
+/** What a channel payload carries about its announcement (withChannelAnnouncement). */
+type ChannelAnnouncementFields = {
+  announcement?: ChannelAnnouncement | null;
+  announcementUnavailable?: ChannelAnnouncementUnavailableReason;
+};
 
 /** A channel row as the announcement reads it. */
 export interface ChannelAnnouncementRow {
@@ -129,27 +194,36 @@ export interface ChannelAnnouncementRow {
  * a map) while the flag is off for the viewer's server: callers then add no
  * `announcement` field at all. A person gets ChannelAnnouncementForPerson
  * (who made the current version and its note, whether they have seen it, and
- * the first line of its text); an agent the plain one. A constant
- * number of queries however many channels.
+ * the first line of its text); an agent the plain one. With
+ * `withUnavailable` (the web's reads), `unavailable` names the joints that
+ * can't have one now because a server sharing them has announcements off
+ * (their announcement reads as null), so the web offers no pin; that checks
+ * every joint row, not only those with a stored id. Without it `unavailable`
+ * is empty and costs nothing (the agent inventory). A constant number of
+ * queries however many channels.
  */
 export async function resolveChannelAnnouncements(
   viewer: ServerViewActor,
   rows: readonly ChannelAnnouncementRow[],
-): Promise<Map<string, ChannelAnnouncement | null> | null> {
+  options: { withUnavailable?: boolean } = {},
+): Promise<ResolvedChannelAnnouncements | null> {
   if (!await channelAnnouncementsEnabled(viewer.serverId)) return null;
   const result = new Map<string, ChannelAnnouncement | null>();
+  const unavailable = new Map<string, ChannelAnnouncementUnavailableReason>();
+  const resolved: ResolvedChannelAnnouncements = { announcements: result, unavailable };
   const candidates: Array<ChannelAnnouncementRow & { announcementArtifactId: string }> = [];
   for (const row of rows) {
     if (!channelTypeSupportsAnnouncement(row.type)) continue;
     result.set(row.id, null);
     if (row.announcementArtifactId) candidates.push(row as ChannelAnnouncementRow & { announcementArtifactId: string });
   }
-  const registered = channelAnnouncementObjectKind();
-  if (candidates.length === 0 || !registered) return result;
-  // A joint another side of which has announcements off has none here either.
-  const withoutOne = await jointsWithoutAnnouncements(candidates.filter((row) => row.type === "joint").map((row) => row.id));
+  // A joint another side of which has announcements off has none here either, and can't be given one.
+  const jointsToCheck = (options.withUnavailable ? rows : candidates).filter((row) => row.type === "joint");
+  const withoutOne = await jointsWithoutAnnouncements(jointsToCheck.map((row) => row.id));
+  if (options.withUnavailable) for (const id of withoutOne) unavailable.set(id, CHANNEL_ANNOUNCEMENT_UNAVAILABLE_JOINT_SERVER_OFF);
   if (withoutOne.size > 0) candidates.splice(0, candidates.length, ...candidates.filter((row) => !withoutOne.has(row.id)));
-  if (candidates.length === 0) return result;
+  const registered = channelAnnouncementObjectKind();
+  if (candidates.length === 0 || !registered) return resolved;
   const ids = [...new Set(candidates.map((row) => row.announcementArtifactId))];
   const [homes, visible] = await Promise.all([registered.objectKind.homes(ids), visibleObjectsOf(viewer, registered, ids)]);
   const canonical = await canonicalOf([
@@ -163,7 +237,7 @@ export async function resolveChannelAnnouncements(
       && home.homeChannelId !== null
       && canonical(home.homeChannelId) === canonical(row.id);
   });
-  if (homedHere.length === 0) return result;
+  if (homedHere.length === 0) return resolved;
   const person = viewer.type === "user" ? { type: "user" as const, id: viewer.id } : undefined;
   const headlines = await registered.objectKind.channelAnnouncement.headlines([...new Set(homedHere.map((row) => row.announcementArtifactId))], person);
   const names = person ? await actorNames([...headlines.values()].map((headline) => headline.updatedBy)) : new Map<string, string>();
@@ -190,7 +264,7 @@ export async function resolveChannelAnnouncements(
     };
     result.set(row.id, forPerson);
   }
-  return result;
+  return resolved;
 }
 
 /**
@@ -201,7 +275,7 @@ export async function resolveChannelAnnouncements(
 export async function resolveChannelAnnouncementsOf(
   viewer: ServerViewActor,
   rows: ReadonlyArray<{ id: string; type: string }>,
-): Promise<Map<string, ChannelAnnouncement | null> | null> {
+): Promise<ResolvedChannelAnnouncements | null> {
   if (!await channelAnnouncementsEnabled(viewer.serverId)) return null;
   const supported = rows.filter((row) => channelTypeSupportsAnnouncement(row.type));
   const stored = supported.length === 0 ? [] : await getDb().select({ id: channels.id, announcementArtifactId: channels.announcementArtifactId }).from(channels)
@@ -212,22 +286,33 @@ export async function resolveChannelAnnouncementsOf(
 
 /**
  * The row as a payload: without the stored id, with `announcement` (as
- * `viewer` sees it) only while the flag is on and the channel can have one.
+ * `viewer` sees it) only while the flag is on and the channel can have one,
+ * and `announcementUnavailable` beside it when it can't have one now.
  */
 export function withChannelAnnouncement<T extends { id: string; announcementArtifactId?: string | null }>(
   row: T,
-  announcements: ReadonlyMap<string, ChannelAnnouncement | null> | null,
-): Omit<T, "announcementArtifactId"> & { announcement?: ChannelAnnouncement | null } {
+  resolved: ResolvedChannelAnnouncements | null,
+): Omit<T, "announcementArtifactId"> & ChannelAnnouncementFields {
   const { announcementArtifactId: _stored, ...rest } = row;
-  return announcements?.has(row.id) ? { ...rest, announcement: announcements.get(row.id) ?? null } : rest;
+  if (!resolved?.announcements.has(row.id)) return rest;
+  const unavailable = resolved.unavailable.get(row.id);
+  return {
+    ...rest,
+    announcement: resolved.announcements.get(row.id) ?? null,
+    ...(unavailable ? { announcementUnavailable: unavailable } : {}),
+  };
 }
 
-/** One channel's payload with its announcement (withChannelAnnouncement). */
+/**
+ * One channel's payload with its announcement (withChannelAnnouncement);
+ * `withUnavailable` for the web's reads (resolveChannelAnnouncements).
+ */
 export async function attachChannelAnnouncement<T extends { id: string; type: string; announcementArtifactId?: string | null }>(
   viewer: ServerViewActor,
   row: T,
-): Promise<Omit<T, "announcementArtifactId"> & { announcement?: ChannelAnnouncement | null }> {
-  const announcements = await resolveChannelAnnouncements(viewer, [{ id: row.id, type: row.type, announcementArtifactId: row.announcementArtifactId ?? null }]);
+  options: { withUnavailable?: boolean } = {},
+): Promise<Omit<T, "announcementArtifactId"> & ChannelAnnouncementFields> {
+  const announcements = await resolveChannelAnnouncements(viewer, [{ id: row.id, type: row.type, announcementArtifactId: row.announcementArtifactId ?? null }], options);
   return withChannelAnnouncement(row, announcements);
 }
 
@@ -248,20 +333,23 @@ const refused = (status: RefusalStatus, refusal: RefusalInput): ChannelAnnouncem
  */
 export async function channelAnnouncementChange(input: {
   actor: ServerViewActor;
-  channel: { id: string; name: string; type: string };
+  channel: { id: string; name: string; type: string; serverId?: string };
+  /** Conversation target as the caller addresses it (`dm:@peer` for an agent's DM); omitted on web human routes. */
+  target?: string;
   raw: unknown;
   canEditChannelMetadata: boolean;
 }): Promise<ChannelAnnouncementChange> {
   const { actor, channel, raw } = input;
-  const target = `#${channel.name}`;
+  const isDm = channel.type === "dm";
+  const target = input.target ?? (isDm ? "this DM" : `#${channel.name}`);
   if (raw !== null && (typeof raw !== "string" || raw.trim() === "")) {
     return refused(400, { code: "channel_announcement_invalid", error: "The announcement must be an Artifact's id, or null to remove it." });
   }
   if (!channelTypeSupportsAnnouncement(channel.type)) {
     return refused(400, {
       code: "channel_announcement_unsupported_channel",
-      error: "Only a public, private or joint channel has an announcement; a DM or a thread has none.",
-      suggestedNextAction: "Post it as a message in that conversation instead, or set it as the announcement of the channel it belongs to.",
+      error: "Only a channel or a DM has an announcement; a thread or a task has none.",
+      suggestedNextAction: "Post it as a message in that conversation instead, or set it as the announcement of the channel or DM it belongs to.",
     });
   }
   if (!await channelAnnouncementsEnabled(actor.serverId)) {
@@ -271,7 +359,8 @@ export async function channelAnnouncementChange(input: {
       suggestedNextAction: `Post the standing rules or links as a message in ${target} instead.`,
     });
   }
-  if (!input.canEditChannelMetadata) {
+  // On a DM, the route's own read/404 and message-send gates already ran before reaching here.
+  if (!isDm && !input.canEditChannelMetadata) {
     return refused(403, {
       code: "channel_announcement_forbidden",
       error: `Only a channel admin of ${target} or a server owner or admin can set or remove its announcement.`,
@@ -296,17 +385,66 @@ export async function channelAnnouncementChange(input: {
   if (!home || !visible.has(id)) {
     return refused(404, {
       code: "channel_announcement_artifact_not_found",
-      error: `No Artifact you can see has that id, so ${target}'s announcement was not changed.`,
-      next: RAFT_HINTS.artifactList({ target }),
+      error: sentenceQuoting(
+        [target],
+        `No Artifact you can see has that id, so ${target}'s announcement was not changed.`,
+        "No Artifact you can see has that id, so the announcement was not changed.",
+      ),
+      ...(isDm && !input.target ? {} : { next: RAFT_HINTS.artifactList({ target }) }),
     });
   }
   const canonical = await canonicalOf(home.homeChannelId ? [channel.id, home.homeChannelId] : [channel.id]);
   if (home.homeKind !== "conversation" || home.homeChannelId === null || canonical(home.homeChannelId) !== canonical(channel.id)) {
-    return refused(400, {
+    return refused(400, isDm ? {
+      code: "channel_announcement_not_in_channel",
+      error: sentenceQuoting(
+        [target],
+        `That Artifact is not homed in ${target}: a DM's pinned content must be an Artifact pushed to that DM.`,
+        "That Artifact is not homed in this DM: a DM's pinned content must be an Artifact pushed to that DM.",
+      ),
+      ...(input.target ? {
+        suggestedNextAction: `Pick one in ${target} (raft artifact list --target "${target}"), or push it there: raft artifact push <dir> --target "${target}" --title "<title>" --announcement`,
+      } : {}),
+    } : {
       code: "channel_announcement_not_in_channel",
       error: `That Artifact is not homed in ${target}: a channel's announcement must be an Artifact that lives in that channel, so its readers are the channel's.`,
       suggestedNextAction: `Pick one homed in ${target} (raft artifact list --target "${target}"), or push a new one there with raft artifact push <dir> --target "${target}" --title "<title>" --announcement.`,
     });
+  }
+  // Pinning gives no access: on a DM, every participant of the DM must already be able to open the Artifact.
+  // Checked only after confirming the Artifact is homed in this DM, so external Artifacts never reveal peer visibility.
+  if (isDm && registered) {
+    const db = getDb();
+    const [dmHumans, dmAgents] = await Promise.all([
+      db.select({ userId: channelHumans.userId }).from(channelHumans).where(eq(channelHumans.channelId, channel.id)),
+      db.select({ agentId: channelAgents.agentId }).from(channelAgents).where(eq(channelAgents.channelId, channel.id)),
+    ]);
+    const serverId = asServerId(channel.serverId ?? actor.serverId);
+    const peers: ServerViewActor[] = [
+      ...dmHumans
+        .filter((human) => !(actor.type === "user" && human.userId === actor.id))
+        .map((human) => ({ type: "user" as const, id: human.userId, serverId })),
+      ...dmAgents
+        .filter((agent) => !(actor.type === "agent" && agent.agentId === actor.id))
+        .map((agent) => ({ type: "agent" as const, id: agent.agentId, serverId })),
+    ];
+    for (const peer of peers) {
+      if (!(await visibleObjectsOf(peer, registered, [id])).has(id)) {
+        return refused(403, {
+          code: "channel_announcement_peer_cannot_open",
+          error: input.target
+            ? sentenceQuoting(
+              [target],
+              `The other participant in ${target} can't open that Artifact, so ${target}'s pinned content was not changed.`,
+              "The other participant in this DM can't open that Artifact, so nothing was changed.",
+            )
+            : "The other participant in this DM can't open that Artifact, so nothing was changed.",
+          ...(input.target ? {
+            suggestedNextAction: `Push it to this DM so both of you can open it: raft artifact push <dir> --target "${target}" --title "<title>" --announcement`,
+          } : {}),
+        });
+      }
+    }
   }
   return { ok: true, artifactId: id };
 }
@@ -350,11 +488,21 @@ export async function channelAnnouncementAudience(
   const withoutOne = await jointsWithoutAnnouncements(supported.filter((row) => row.type === "joint").map((row) => row.id), executor);
   const live = supported.filter((row) => on.has(row.serverId) && !withoutOne.has(row.id));
   if (live.length === 0) return [];
-  const nameOf = new Map(live.map((row) => [row.id, `#${row.name}`]));
+  const byId = new Map(live.map((row) => [row.id, row]));
   const members = await executor.select({ agentId: channelAgents.agentId, channelId: channelAgents.channelId }).from(channelAgents)
     .where(inArray(channelAgents.channelId, live.map((row) => row.id)));
   const audience = new Map<string, string>();
-  for (const member of members) if (!audience.has(member.agentId)) audience.set(member.agentId, nameOf.get(member.channelId)!);
+  for (const member of members) {
+    if (audience.has(member.agentId)) continue;
+    const row = byId.get(member.channelId);
+    if (!row) continue;
+    if (row.type === "dm") {
+      const dmRef = (await resolveAgentFacingDmRefs(row.serverId, member.agentId, [row.id])).get(row.id);
+      if (dmRef) audience.set(member.agentId, dmRef);
+      continue;
+    }
+    audience.set(member.agentId, `#${row.name}`);
+  }
   return [...audience].map(([agentId, channel]) => ({ agentId, channel }));
 }
 
@@ -363,17 +511,18 @@ export async function channelAnnouncementAudience(
  * announcement it is, or `elsewhere` when that is a joint the actor's server
  * has no copy of (no channel the actor could name, so none is named).
  */
-export type ChannelAnnouncementPushRefusal = { channel: string } | { elsewhere: true };
+export type ChannelAnnouncementPushRefusal =
+  | { channel: string; reason?: "archived" | "peer_not_member" | "read_only" | "post_forbidden" }
+  | { elsewhere: true };
 
 /**
  * While an object is a channel's announcement, a new version of it needs the
  * same right as choosing it (Tenny, PR review): editChannelMetadata on that
- * channel, the actor's own server's copy for a joint. Null when the push may
- * go (no live channel has it as its announcement with the flag on there, and
- * for a joint on every side; or
- * the actor may set each such channel's announcement); else the channel (as
- * `#name`) that refuses it, or `elsewhere`. Once it stops being the announcement, the app's
- * own push rule alone applies again.
+ * channel (the actor's own server's copy for a joint), or on a DM the right to
+ * send a message in that DM (covering archive, peer membership, and read-only
+ * DM surfaces). Null when the push may go; else the channel (`#name` or
+ * `dm:@peer`) that refuses it, or `elsewhere`. Once it stops being the
+ * announcement, the app's own push rule alone applies again.
  */
 export async function channelAnnouncementPushRefusal(
   objectId: string,
@@ -383,7 +532,13 @@ export async function channelAnnouncementPushRefusal(
 ): Promise<ChannelAnnouncementPushRefusal | null> {
   if (homeChannelId === null) return null;
   const ids = await channelAnnouncementChannelIdsOf(homeChannelId, executor);
-  const rows = (await executor.select({ id: channels.id, serverId: channels.serverId, name: channels.name, type: channels.type }).from(channels).where(and(
+  const rows = (await executor.select({
+    id: channels.id,
+    serverId: channels.serverId,
+    name: channels.name,
+    type: channels.type,
+    archivedAt: channels.archivedAt,
+  }).from(channels).where(and(
     inArray(channels.id, ids),
     eq(channels.announcementArtifactId, objectId),
     isNull(channels.deletedAt),
@@ -400,11 +555,22 @@ export async function channelAnnouncementPushRefusal(
   // server's copy when it has one, else as `elsewhere`, naming no other server's (#460).
   const own = live.filter((row) => row.serverId === actor.serverId);
   if (own.length === 0) {
-    const [ownCopy] = await executor.select({ name: channels.name }).from(channels)
+    const [ownCopy] = await executor.select({ name: channels.name, type: channels.type }).from(channels)
       .where(and(inArray(channels.id, ids), eq(channels.serverId, actor.serverId), isNull(channels.deletedAt))).limit(1);
-    return ownCopy ? { channel: `#${ownCopy.name}` } : { elsewhere: true };
+    return ownCopy && ownCopy.type !== "dm" ? { channel: `#${ownCopy.name}` } : { elsewhere: true };
   }
   for (const row of own) {
+    if (row.type === "dm") {
+      const dmRefusal = await dmSendRefusalReason(row, actor, executor);
+      if (dmRefusal !== null) {
+        const dmRef = actor.type === "agent" ? (await resolveAgentFacingDmRefs(row.serverId, actor.id, [row.id])).get(row.id) : null;
+        return {
+          channel: dmRef ?? "dm:@peer",
+          reason: dmRefusal,
+        };
+      }
+      continue;
+    }
     if (!await actorHasChannelCapability(row.serverId, row.id, actor.type, actor.id, "editChannelMetadata", executor)) return { channel: `#${row.name}` };
   }
   return null;

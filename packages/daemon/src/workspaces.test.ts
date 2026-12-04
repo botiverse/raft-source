@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { initializeLaunchWorkspace } from "./agentLaunchWorkspace";
+import { initializeLaunchWorkspace, WorkspaceOwnedByOtherServerError } from "./agentLaunchWorkspace";
 import type { AgentConfig } from "@botiverse/raft-shared";
 import {
   deleteWorkspaceDirectory,
@@ -11,9 +11,13 @@ import {
   resolveWorkspaceDirectoryPath,
   scanWorkspaceDirectories,
   WORKSPACE_OWNER_MARKER_FILE,
+  WorkspaceScanCache,
+  createFsCallLimiter,
+  type FsCallLimiter,
   type WorkspaceDeleteGuard,
   workspaceDeleteRefusal,
   workspaceDisplayPath,
+  workspaceResetRefusal,
   writeWorkspaceOwnerMarker,
 } from "./workspaces";
 
@@ -200,22 +204,224 @@ test("workspace delete allows an idle agent workspace whose owner marker names t
   });
 });
 
-test("preparing an agent's launch workspace records the launch's server as its owner", async () => {
+test("preparing an agent's launch workspace records this daemon's server as its owner, never the config's", async () => {
   await withWorkspaces(async (root) => {
     const config = {
       name: "agent",
       description: "test agent",
       runtime: "claude",
-      runtimeContext: { serverId: SERVER_ID },
+      // What the Server sends names another server: the daemon's own login decides.
+      runtimeContext: { serverId: "server-b" },
     } as unknown as AgentConfig;
-    await initializeLaunchWorkspace(path.join(root, AGENT_ID), AGENT_ID, config);
+    await initializeLaunchWorkspace(path.join(root, AGENT_ID), AGENT_ID, config, SERVER_ID);
     // Beside the workspace, in the daemon's per-agent state; never inside the workspace.
     assert.equal(existsSync(path.join(root, ".agent-state", AGENT_ID, WORKSPACE_OWNER_MARKER_FILE)), true);
     assert.equal(readWorkspaceOwnerServerId(root, AGENT_ID), SERVER_ID);
     assert.equal(workspaceDeleteRefusal(root, AGENT_ID, { ...idleGuard, serverId: "server-b" }), "owner_server_mismatch");
-
-    // A later launch for another server takes the workspace over.
-    await initializeLaunchWorkspace(path.join(root, AGENT_ID), AGENT_ID, { ...config, runtimeContext: { serverId: "server-b" } });
-    assert.equal(readWorkspaceOwnerServerId(root, AGENT_ID), "server-b");
+    // Its own next launch is fine.
+    await initializeLaunchWorkspace(path.join(root, AGENT_ID), AGENT_ID, config, SERVER_ID);
+    assert.equal(readWorkspaceOwnerServerId(root, AGENT_ID), SERVER_ID);
   });
+});
+
+test("another server's daemon cannot launch an agent in a workspace this server owns (#proj-raft-computer:#130)", async () => {
+  await withWorkspaces(async (root) => {
+    const config = { name: "agent", description: "test agent", runtime: "claude" } as unknown as AgentConfig;
+    writeWorkspaceOwnerMarker(root, AGENT_ID, SERVER_ID);
+    await writeFile(path.join(root, AGENT_ID, "MEMORY.md"), "secret notes");
+    await assert.rejects(
+      initializeLaunchWorkspace(path.join(root, AGENT_ID), AGENT_ID, config, "server-b"),
+      (err: unknown) => err instanceof WorkspaceOwnedByOtherServerError && err.code === "workspace_owned_by_other_server",
+    );
+    // Nor a daemon that does not know its server.
+    await assert.rejects(initializeLaunchWorkspace(path.join(root, AGENT_ID), AGENT_ID, config, null), WorkspaceOwnedByOtherServerError);
+    // The marker and the workspace are untouched.
+    assert.equal(readWorkspaceOwnerServerId(root, AGENT_ID), SERVER_ID);
+    assert.equal(existsSync(path.join(root, AGENT_ID, "MEMORY.md")), true);
+  });
+});
+
+test("a workspace without an owner marker is claimed by the first launch that knows its server", async () => {
+  await withWorkspaces(async (root) => {
+    const config = { name: "agent", description: "test agent", runtime: "claude" } as unknown as AgentConfig;
+    await initializeLaunchWorkspace(path.join(root, AGENT_ID), AGENT_ID, config, null);
+    assert.equal(readWorkspaceOwnerServerId(root, AGENT_ID), null);
+    await initializeLaunchWorkspace(path.join(root, AGENT_ID), AGENT_ID, config, SERVER_ID);
+    assert.equal(readWorkspaceOwnerServerId(root, AGENT_ID), SERVER_ID);
+  });
+});
+
+test("workspace reset refuses what a delete refuses, except an agent running here (#proj-raft-computer:#130)", async () => {
+  await withWorkspaces(async (root) => {
+    assert.equal(workspaceResetRefusal(root, "projects", SERVER_ID), "not_agent_id");
+    assert.equal(workspaceResetRefusal(root, "../x", SERVER_ID), "not_agent_id");
+    writeWorkspaceOwnerMarker(root, AGENT_ID, "server-b");
+    assert.equal(workspaceResetRefusal(root, AGENT_ID, SERVER_ID), "owner_server_mismatch");
+    assert.equal(workspaceResetRefusal(root, AGENT_ID, null), "owner_server_unknown");
+    // Its own server's, or one without a marker: allowed.
+    writeWorkspaceOwnerMarker(root, OTHER_AGENT_ID, SERVER_ID);
+    assert.equal(workspaceResetRefusal(root, OTHER_AGENT_ID, SERVER_ID), null);
+    assert.equal(workspaceResetRefusal(root, "0f1e2d3c-4b5a-4968-8776-655443322110", SERVER_ID), null);
+  });
+});
+
+// #triage:#592: the scan is bounded, cached and this server's only.
+test("scanWorkspaceDirectories stops a workspace at its file cap and marks it partial", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "daemon-workspaces-cap-"));
+  try {
+    await mkdir(path.join(root, "big", "nested"), { recursive: true });
+    for (let i = 0; i < 6; i++) await writeFile(path.join(root, "big", `f${i}.txt`), "x");
+    for (let i = 0; i < 6; i++) await writeFile(path.join(root, "big", "nested", `g${i}.txt`), "y");
+    await mkdir(path.join(root, "small"));
+    await writeFile(path.join(root, "small", "a.txt"), "z");
+
+    const directories = await scanWorkspaceDirectories(root, { limits: { maxFilesPerWorkspace: 5, maxConcurrentFsCalls: 2 } });
+    const big = directories.find((d) => d.directoryName === "big");
+    const small = directories.find((d) => d.directoryName === "small");
+    assert.equal(big?.fileCount, 5);
+    assert.equal(big?.totalSizeBytes, 5);
+    assert.equal(big?.partial, true);
+    assert.equal(small?.fileCount, 1);
+    assert.equal(small?.partial, undefined);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("scanWorkspaceDirectories answers by its time budget with what it counted, partial", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "daemon-workspaces-budget-"));
+  try {
+    await mkdir(path.join(root, "a"));
+    for (let i = 0; i < 500; i++) await writeFile(path.join(root, "a", `f${i}.txt`), "x");
+    // The budget must run out mid-walk, not before the agents dir is listed: a
+    // 0 ms budget raced the listing itself and sometimes answered with nothing.
+    // So the first file system calls run and every later one hangs.
+    let calls = 0;
+    const slowAfterTen = (<T,>(fn: () => Promise<T>): Promise<T> => (++calls <= 10 ? fn() : new Promise<T>(() => {}))) as FsCallLimiter;
+    const directories = await scanWorkspaceDirectories(root, { limiter: slowAfterTen, limits: { budgetMs: 200 } });
+    assert.deepEqual(directories.map((d) => [d.directoryName, d.partial]), [["a", true]]);
+    assert.ok(directories[0]!.fileCount < 500);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("scanWorkspaceDirectories answers by its budget even when its file system calls never return", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "daemon-workspaces-stuck-"));
+  try {
+    await mkdir(path.join(root, "a"));
+    // Every call through this limiter hangs: the scan must still answer.
+    const stuck = (() => new Promise(() => {})) as unknown as FsCallLimiter;
+    const started = Date.now();
+    const directories = await scanWorkspaceDirectories(root, { limiter: stuck, limits: { budgetMs: 50 } });
+    assert.ok(Date.now() - started < 2_000);
+    assert.deepEqual(directories.map((d) => [d.directoryName, d.partial, d.fileCount]), [["a", true, 0]]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("the scan's file system call limiter never runs more than its cap at once, and runs them all", async () => {
+  const limit = createFsCallLimiter(4);
+  let active = 0;
+  let peak = 0;
+  const results = await Promise.all(Array.from({ length: 40 }, (_, i) => limit(async () => {
+    active += 1;
+    peak = Math.max(peak, active);
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    active -= 1;
+    if (i === 7) throw new Error("boom");
+    return i;
+  }).catch(() => -1)));
+  assert.equal(peak, 4);
+  assert.equal(results.filter((r) => r >= 0).length, 39);
+  // A failed call frees its slot too.
+  assert.equal(await limit(async () => "after"), "after");
+});
+
+test("scanWorkspaceDirectories skips another server's agents by their owner marker", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "daemon-workspaces-owner-"));
+  try {
+    const legacy = "5b1e2c3d-4a5b-4c6d-8e7f-0a1b2c3d4e5f";
+    for (const id of [AGENT_ID, OTHER_AGENT_ID, legacy]) {
+      await mkdir(path.join(root, id));
+      await writeFile(path.join(root, id, "f.txt"), "x");
+    }
+    writeWorkspaceOwnerMarker(root, AGENT_ID, SERVER_ID);
+    writeWorkspaceOwnerMarker(root, OTHER_AGENT_ID, "server-b");
+
+    const names = async (serverId: string | null) =>
+      (await scanWorkspaceDirectories(root, { serverId })).map((d) => d.directoryName).sort();
+    // Unmarked (made before markers) stays: the server keeps only its own agents' anyway.
+    assert.deepEqual(await names(SERVER_ID), [AGENT_ID, legacy].sort());
+    assert.deepEqual(await names("server-b"), [OTHER_AGENT_ID, legacy].sort());
+    assert.deepEqual(await names(null), [AGENT_ID, OTHER_AGENT_ID, legacy].sort());
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("WorkspaceScanCache shares one running scan, reuses its answer for the TTL, and refresh or invalidate rescans", async () => {
+  let now = 0;
+  const calls: Array<string | null | undefined> = [];
+  let release!: () => void;
+  const scan = vi.fn(async (_dir: string, options?: { serverId?: string | null }) => {
+    calls.push(options?.serverId);
+    await new Promise<void>((resolve) => { release = resolve; });
+    return [{ directoryName: `d${calls.length}`, totalSizeBytes: 0, lastModified: new Date(0).toISOString(), fileCount: 0 }];
+  });
+  const cache = new WorkspaceScanCache("/data", scan, () => now, 1_000);
+
+  const first = cache.get(SERVER_ID);
+  const joined = cache.get(SERVER_ID, { refresh: true });
+  assert.equal(scan.mock.calls.length, 1);
+  release();
+  assert.equal(await first, await joined);
+  assert.deepEqual(calls, [SERVER_ID]);
+
+  now = 999;
+  assert.equal((await cache.get(SERVER_ID))[0]!.directoryName, "d1");
+  assert.equal(scan.mock.calls.length, 1);
+
+  const refreshed = cache.get(SERVER_ID, { refresh: true });
+  release();
+  assert.equal((await refreshed)[0]!.directoryName, "d2");
+
+  now = 2_100;
+  const expired = cache.get(SERVER_ID);
+  release();
+  assert.equal((await expired)[0]!.directoryName, "d3");
+
+  cache.invalidate();
+  const afterDelete = cache.get(SERVER_ID);
+  release();
+  assert.equal((await afterDelete)[0]!.directoryName, "d4");
+
+  // Another server's request is its own scan.
+  const other = cache.get("server-b");
+  release();
+  await other;
+  assert.deepEqual(calls.at(-1), "server-b");
+});
+
+test("WorkspaceScanCache does not keep a scan that a delete overtook", async () => {
+  let release!: () => void;
+  let n = 0;
+  const scan = async () => {
+    n += 1;
+    const mine = n;
+    await new Promise<void>((resolve) => { release = resolve; });
+    return [{ directoryName: `d${mine}`, totalSizeBytes: 0, lastModified: new Date(0).toISOString(), fileCount: 0 }];
+  };
+  const cache = new WorkspaceScanCache("/data", scan, () => 0);
+  const stale = cache.get(null);
+  const releaseStale = release;
+  cache.invalidate();
+  const fresh = cache.get(null);
+  assert.equal(n, 2);
+  release();
+  releaseStale();
+  await stale;
+  assert.equal((await fresh)[0]!.directoryName, "d2");
+  assert.equal((await cache.get(null))[0]!.directoryName, "d2");
 });

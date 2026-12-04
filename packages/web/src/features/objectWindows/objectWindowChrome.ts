@@ -8,8 +8,8 @@
 // so the attributes titleBar.css keys the frame insets off are set here from
 // the object window, never mirrored from the main window's <html>
 // (syncStyles leaves data-title-bar*, data-fullscreen and the
-// --raft-frame-inset-* properties alone). An object's head row that marks
-// itself `data-raft-titlebar` (the Artifact window's) is then padded clear of
+// --raft-frame-inset-* properties alone). An object's row that marks
+// itself `data-raft-titlebar` (the Artifact window's frame bar) is then padded clear of
 // the controls and is the window's drag region, as the main top bar is.
 //
 // `data-fullscreen` is that window's own full screen too (macOS hides its
@@ -75,7 +75,7 @@ export function installObjectWindowFullScreen(root: HTMLElement, name: string, f
   };
 }
 
-/** The object's head row that marks itself the window's title bar (artifactWindowTitleBar.ts). */
+/** The object's row that marks itself the window's title bar (objectWindowTitleBar.ts: ObjectWindowFrameBar). */
 const TITLE_BAR_ROW_ATTR = "data-raft-titlebar";
 /** The shell takes a title bar 24 to 96 CSS px tall (apps/desktop main/windowFrame.ts parseTitleBarOverlay). */
 const MIN_TITLE_BAR_HEIGHT = 24;
@@ -85,7 +85,7 @@ const SYNC_FALLBACK_MS = 100;
 
 /**
  * The row that is the object window's title bar now: a full-window overlay's header open in it and not covered
- * (overlayTitleBar.ts), else the object's own head row; null before the object has drawn one.
+ * (overlayTitleBar.ts), else the object's own title-bar row; null before the object has drawn one.
  */
 export function objectWindowTitleBarRow(doc: Document): HTMLElement | null {
   return overlayTitleBarSource(doc) ?? doc.querySelector<HTMLElement>(`[${TITLE_BAR_ROW_ATTR}]`);
@@ -95,7 +95,8 @@ export function objectWindowTitleBarRow(doc: Document): HTMLElement | null {
  * The window controls' height for `row`, in CSS px: down to the top of its bottom border (the head's seam), not
  * over it. The controls' area is painted in the row's colour, and covering the seam there cut the line short under
  * the buttons (Kirby, #proj-workspace:#337); this way the page's own seam runs across the whole width. On macOS the
- * traffic lights centre on it to the same place (centredTrafficLightY: 15 for a 44px head, 13 for 40px).
+ * traffic lights centre on it to the same place (centredTrafficLightY: 11 for a 36px object-window frame bar;
+ * 15 for a 44px head).
  */
 export function titleBarOverlayHeight(row: HTMLElement): number {
   const seam = Number.parseFloat(row.ownerDocument.defaultView?.getComputedStyle(row).borderBottomWidth ?? "") || 0;
@@ -113,7 +114,7 @@ function overlayOf(row: HTMLElement): DesktopTitleBarOverlay | null {
 /**
  * Report the object window's title-bar row (objectWindowTitleBarRow) to `send`: its colours and height, now and
  * whenever they may have changed:
- * - another row becomes the title bar (the placeholder's head replaced by the loaded viewer's, an overlay title bar
+ * - another row becomes the title bar (the placeholder's frame bar replaced by the loaded viewer's, an overlay title bar
  *   opened, closed, covered);
  * - the theme changes in this document (syncStyles mirrors the main window's <html> attributes and stylesheets here,
  *   so the change is read after it reached this window, not on the main window's own change), or the window enters

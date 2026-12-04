@@ -159,13 +159,13 @@ export const messageCardNavigateAction = lazySchema("messageCardNavigateAction",
   url: z.string().max(2000).refine((s) => !!publicPreviewUrl(s), "Expected a public HTTPS URL"),
 }));
 /**
- * Where a navigate button opens its page (web_preview_v0; stdrc in the
+ * Where a navigate button opens its page (stdrc in the
  * proj-workspace channel, message a351cd82; this text ships in the SDK's
  * types, which must not contain the workspace protocol prefix): `tab` (or absent), a new tab, as every button
  * did before; `beside`, the web's preview panel beside the conversation,
- * where the Server's `web_preview_v0` is on and the conversation has a side
- * area, else a new tab. Only how Raft opens it: the address is the same
- * public HTTPS one either way. A client that doesn't know it opens a tab.
+ * where the conversation has a side area, else a new tab. Only how Raft
+ * opens it: the address is the same public HTTPS one either way. A client
+ * that doesn't know it opens a tab.
  */
 export const MESSAGE_CARD_BUTTON_OPEN = ["tab", "beside"] as const;
 export type MessageCardButtonOpen = typeof MESSAGE_CARD_BUTTON_OPEN[number];

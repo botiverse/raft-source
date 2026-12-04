@@ -90,7 +90,7 @@ export async function setChannelArchivedForAgent(input: {
     return {
       ok: false,
       status: 403,
-      refusal: await agentServerRoleRequiredBody({ serverId, agentId: actor.id, capabilities: ["archiveChannels"], action: `${action} channels`, ...(channel.type === "joint" ? { jointChannel: channel.name } : { channelAdminIn: channel.name }) }),
+      refusal: await agentServerRoleRequiredBody({ serverId, agentId: actor.id, capabilities: ["archiveChannels"], action: `${action} this channel`, ...(channel.type === "joint" ? { jointChannel: channel.name } : { channelAdminIn: channel.name }) }),
     };
   }
 
@@ -115,6 +115,8 @@ export async function setChannelArchivedForAgent(input: {
     // After commit: an archived channel's Guests lose their live connections
     // (#wg-rbac:#15), also on an idempotent retry (repairs a failed revocation).
     if (archived && updated.archivedAt) await channelService.revokeBoundGuestSockets(updated.id);
+    // Worker observability: in an archived channel no one waits on its agents any more.
+    if (archived && updated.archivedAt) agentOrchestrator?.endWorkerWaitsForChannelAgentsBestEffort?.(updated.id, "agent_left");
 
     if (changed) {
       if (isJoint) {
@@ -168,7 +170,7 @@ export async function setChannelArchivedForAgent(input: {
     }
     const message = err instanceof Error ? err.message : "";
     if (message === "Channel capability required") {
-      return { ok: false, status: 403, refusal: await agentServerRoleRequiredBody({ serverId, agentId: actor.id, capabilities: ["archiveChannels"], action: `${action} channels`, ...(channel.type === "joint" ? { jointChannel: channel.name } : { channelAdminIn: channel.name }) }) };
+      return { ok: false, status: 403, refusal: await agentServerRoleRequiredBody({ serverId, agentId: actor.id, capabilities: ["archiveChannels"], action: `${action} this channel`, ...(channel.type === "joint" ? { jointChannel: channel.name } : { channelAdminIn: channel.name }) }) };
     }
     if (message.includes("#all") || message.includes("Only regular")) {
       addTraceEvent("agent_channel_lifecycle.request.failed", {

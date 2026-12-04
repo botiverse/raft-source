@@ -191,6 +191,14 @@ function hasControlCharacters(value: string): boolean {
   return false;
 }
 
+/**
+ * The largest top-level paths a bundle-too-large failure names (`topEntries`,
+ * at most three, sizes before compression), as the failure copy lists them.
+ */
+export function migrationLargestEntries(rawMessage: string | null | undefined): Array<{ path: string; sizeBytes: number }> {
+  return parseLargestEntries(rawMessage);
+}
+
 function parseLargestEntries(rawMessage: string | null | undefined): Array<{ path: string; sizeBytes: number }> {
   const encoded = wireString(rawMessage, "topEntries");
   if (!encoded) return [];
@@ -361,6 +369,8 @@ const MIGRATION_ERROR_IDS = {
   not_supported: "migration.error.notSupported",
   AGENT_NOT_FOUND: "migration.error.agentNotFound",
   TARGET_COMPUTER_REQUIRED: "migration.error.targetRequired",
+  MIGRATION_LEAVE_OUT_INVALID: "migration.error.leaveOutInvalid",
+  MIGRATION_LEAVE_OUT_UNSUPPORTED: "migration.error.leaveOutUnsupported",
   AGENT_HAS_NO_SOURCE_MACHINE: "migration.error.noSourceMachine",
   TARGET_COMPUTER_NOT_IN_SERVER: "migration.error.targetNotInServer",
   TARGET_COMPUTER_MATCHES_SOURCE: "migration.error.targetMatchesSource",
@@ -372,6 +382,8 @@ const MIGRATION_ERROR_IDS = {
   HOSTED_REVIEW_NOT_READY: "migration.error.hostedReviewNotReady",
   HOSTED_IMPORT_MEMORY_UNIMPORTABLE: "migration.error.hostedMemoryUnimportable",
   MIGRATION_NOT_CANCELABLE: "migration.error.notCancelable",
+  MIGRATION_SUPERSEDED: "migration.error.superseded",
+  MIGRATION_NOT_DISMISSIBLE: "migration.error.notDismissible",
   MIGRATION_ALREADY_IN_PROGRESS: "migration.error.alreadyInProgress",
   MIGRATION_PRO_PLAN_REQUIRED: "migration.error.proPlanRequired",
   MIGRATION_TRANSPORT_NOT_PROVISIONED: "migration.error.transportNotProvisioned",
@@ -399,6 +411,7 @@ const MIGRATION_ERROR_IDS = {
   MIGRATION_CANCEL_FAILED: "migration.error.cancelFailed",
   MIGRATION_START_FAILED: "migration.error.startFailed",
   MIGRATION_STATUS_FAILED: "migration.error.statusFailed",
+  MIGRATION_DISMISS_FAILED: "migration.error.dismissFailed",
 } as const satisfies Partial<Record<KnownMigrationErrorCode, MessageId>>;
 
 // The four codes whose copy is assembled from wire data.
@@ -445,8 +458,54 @@ function targetRuntimeDetectionMessage(formatMessage: Format, input: MigrationEr
   return formatMessage({ id: "migration.error.targetRuntimeDetectionPending" });
 }
 
+/**
+ * #proj-raft-computer:#135: TARGET_RUNTIME_NOT_READY's details, when they
+ * parse: what the target's preflight answered, for which runtime and computer.
+ */
+export interface MigrationTargetRuntimeNotReady {
+  runtime: string;
+  computerName: string;
+  /** `not_ready`: the person may not see the target's runtime accounts, so the server does not say which. */
+  kind: "needs_login" | "credential_invalid" | "usage_limit" | "not_ready";
+}
+
+export function parseMigrationTargetRuntimeNotReady(value: unknown): MigrationTargetRuntimeNotReady | null {
+  if (!value || typeof value !== "object") return null;
+  const details = value as { runtime?: unknown; computerName?: unknown; preflight?: unknown };
+  const kind = details.preflight && typeof details.preflight === "object" ? (details.preflight as { kind?: unknown }).kind : undefined;
+  if (kind !== "needs_login" && kind !== "credential_invalid" && kind !== "usage_limit" && kind !== "not_ready") return null;
+  if (typeof details.runtime !== "string" || !SAFE_RUNTIME_ID.test(details.runtime)) return null;
+  return { runtime: details.runtime, computerName: typeof details.computerName === "string" ? details.computerName : "", kind };
+}
+
+const TARGET_RUNTIME_NOT_READY_IDS = {
+  needs_login: "migration.error.targetRuntimeNeedsLogin",
+  credential_invalid: "migration.error.targetRuntimeCredentialInvalid",
+  usage_limit: "migration.error.targetRuntimeUsageLimit",
+  not_ready: "migration.error.targetRuntimeNotReady",
+} as const satisfies Record<MigrationTargetRuntimeNotReady["kind"], MessageId>;
+
+function targetRuntimeNotReadyMessage(formatMessage: Format, input: MigrationErrorInput): string {
+  const notReady = parseMigrationTargetRuntimeNotReady(input.details);
+  if (!notReady) return formatMessage({ id: "migration.error.targetRuntimeNotReady" }, { runtime: "", computer: input.targetComputerName ?? "" });
+  return formatMessage({ id: TARGET_RUNTIME_NOT_READY_IDS[notReady.kind] }, {
+    runtime: getRuntimeDisplayName(notReady.runtime),
+    computer: notReady.computerName || input.targetComputerName || "",
+  });
+}
+
+/** The agent's current Computer is offline: name it when the caller knows it. */
+function sourceOfflineMessage(formatMessage: Format, input: MigrationErrorInput): string {
+  const computer = input.sourceComputerName?.trim();
+  return computer
+    ? formatMessage({ id: "migration.error.sourceOfflineNamed" }, { computer })
+    : formatMessage({ id: "migration.error.sourceOffline" });
+}
+
 const MIGRATION_INPUT_BUILDERS = {
+  SOURCE_COMPUTER_OFFLINE: sourceOfflineMessage,
   TARGET_RUNTIME_DETECTION_PENDING: targetRuntimeDetectionMessage,
+  TARGET_RUNTIME_NOT_READY: targetRuntimeNotReadyMessage,
   MIGRATION_TRANSPORT_LOST: transportLostMessage,
   MIGRATION_WORKSPACE_ALREADY_EXISTS: workspaceConflictMessage(
     "migration.error.workspaceAlreadyExistsAt",
@@ -628,6 +687,10 @@ export function migrationFailureCopyCode(
   return hasCopy || !failureReason ? transportErrorCode : failureReason;
 }
 
+// refusal-ok (left): the migration codes still pick local copy here. The builders word each
+// refusal's own data (details, the wire fields in its message); the rest stay local because the
+// start/dismiss/review routes' sentences are written for developers today (field names,
+// capability names, internal enums, SERVER_URL). Needs server: sentences for a person, then show them.
 export function migrationErrorPresentation(
   input: MigrationErrorInput,
   formatMessage: Format,

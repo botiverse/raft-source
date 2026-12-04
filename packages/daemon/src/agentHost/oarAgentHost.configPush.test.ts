@@ -149,12 +149,12 @@ test("OAR: a pushed runtime change before the launch is planned waits for the pl
 
 test("OAR: after a Codex model push the old thread is never reported (rebind, getAgentSessionId)", async () => {
   const release = deferred();
-  const h = await harness({ turn: async (t) => { await release.promise; t.say("done"); } });
+  const h = await harness({ turn: async (t) => { t.say("working"); await release.promise; t.say("done"); } });
   try {
     assert.deepEqual(await h.host.start(startRequest("agent-1", codexShared({ model: "gpt-5.5" }))), { kind: "started" });
-    await until(() => h.sessions[0]?.status().value.kind === "running", "busy");
+    await until(() => h.framesOf("agent:session").length === 1, "reported on first model progress");
     const thread = h.sessions[0]!.id;
-    assert.equal(h.framesOf("agent:session").length, 1, "precondition: reported at its commit");
+    assert.equal(h.framesOf("agent:session").length, 1, "precondition: reported on first model progress");
     assert.equal(h.host.getAgentSessionId("agent-1"), thread);
 
     h.host.applyConfig("agent-1", codexShared({ model: "gpt-5.4" }), 2);
@@ -175,12 +175,12 @@ test("OAR: a start older than the applied push rebinds the launch and delivers i
   let turns = 0;
   const h = await harness({
     deps: { configRevisions: revisions },
-    turn: async (turn) => { turns += 1; if (turns === 1) await gate.promise; turn.say("done"); },
+    turn: async (turn) => { turns += 1; if (turns === 1) { turn.say("working"); await gate.promise; } turn.say("done"); },
   });
   try {
     revisions.noteStart("agent-1", 4, undefined);
     assert.deepEqual(await h.host.start(request()), { kind: "started" });
-    await until(() => h.inputs.length === 1, "first turn running");
+    await until(() => h.inputs.length === 1 && h.framesOf("agent:session").length === 1, "first turn running with session reported");
     const sessionId = h.sessions[0]!.id;
 
     assert.equal(revisions.acceptPush("agent-1", 6), true);

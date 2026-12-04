@@ -438,6 +438,13 @@ What differs from v2 (contract docs carry the details):
   models explicitly declaring zero fast tiers hide both. Stored in
   `runtimeConfig.mode` (`kind: "default"` / `"fast"`, optional `serviceTier`)
   and checked against the Computer's live list.
+- Codex access (`codexAccess`, task #113), v2 and v3: a static select
+  (`codexAccess` source, like Claude's provider) with All Access (`full`,
+  the default), Auto (`auto`) and this Computer's Codex config (`inherit`),
+  each described in `choices`. `full` is never stored:
+  `runtimeConfig.codexAccess` is absent for All Access. An edit that omits
+  the field keeps the stored choice. The Server refuses `auto`/`inherit` for
+  a Computer that does not advertise `codex-access:v1`.
 - Unavailable options only in `OptionSource.unavailableOptions` (never
   `Option.unavailable`); entries may carry `connectionId`,
   `underlyingProviderId`, `group`, `providerKind`, and `reason` as plain text.
@@ -480,7 +487,23 @@ kitchen sink pages (`components.runtime-form.kitchen-sink.<page>`) and each serv
 case starts at its initial values; `REAL_FORM_VISUAL_VALUES` sets values for
 the forms whose fields only appear after a choice (written to
 `<runtime>.visual-state.v3.json`), and a field still not drawn must be listed
-in `REAL_FORM_HIDDEN_FIELDS` with a reason. Web
+in `REAL_FORM_HIDDEN_FIELDS` with a reason. A case may also capture one
+choice field's list open: `REAL_FORM_PICKER_CASES` adds
+`components.runtime-form.picker.<runtime>.<name>` cases (a real form at its
+initial values) with
+
+```json
+"picker": { "field": "providerId", "query": "qwen" }
+```
+
+`field` is the key of the field the capture opens, as a person does (a tap);
+`query` (optional) is typed into the list's search: web's combobox input, or
+mobile's sheet search row (a list of more than ten options). A query must match
+some options but not all (name, id, group or description; every term), and a
+picker case is captured on one screen (no `capture.fullLength`). The capture
+does the opening, not the page: web in
+`packages/visual-testing/tests/react-provider.spec.ts`
+(`openRuntimeFormPicker`), mobile in its emulator capture. Web
 (`packages/web/visual-testing/RuntimeFormCases.tsx`) and mobile render the
 cases from these files with their production field renderers, so a capture
 difference is a renderer difference.

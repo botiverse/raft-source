@@ -49,7 +49,6 @@ export function AppearanceThemePicker({ mode, onModeChange, size = "default" }: 
           mode={option}
           label={formatMessage({ id: MODE_LABEL_IDS[option] })}
           selected={mode === option}
-          savedLabel={formatMessage({ id: "settings.appearance.savedOnDevice" })}
           size={size}
           onSelect={onModeChange}
         />
@@ -63,14 +62,12 @@ function ThemeModeCard({
   mode,
   label,
   selected,
-  savedLabel,
   size,
   onSelect,
 }: {
   mode: AppAppearanceMode;
   label: string;
   selected: boolean;
-  savedLabel: string;
   size: "default" | "large";
   onSelect: (mode: AppAppearanceMode) => void;
 }) {
@@ -102,7 +99,6 @@ function ThemeModeCard({
           <span className="min-w-0 flex-1 truncate text-callout font-semibold text-foreground">{label}</span>
           {selected ? <Check size={16} className="shrink-0 text-foreground" aria-hidden="true" /> : null}
         </div>
-        <span className="min-h-4 px-1 text-caption text-foreground-hint">{selected ? savedLabel : null}</span>
       </Card>
     </div>
   );

@@ -1,6 +1,8 @@
 import { DEPLOYMENT_USER_LIMIT_REACHED_CODE, SERVER_SLUG_MIN_LENGTH, validateNewServerSlugReason } from "@botiverse/raft-shared";
-import type { ServerSlugValidationReason, UpgradeGate } from "@botiverse/raft-shared";
+import type { RefusalCode, ServerSlugValidationReason, UpgradeGate } from "@botiverse/raft-shared";
+import type { IntlShape } from "react-intl";
 import api from "../../api/client";
+import { refusalCodeOf, refusalSentenceOf } from "../../utils/apiErrorResponse";
 import type { MessageId } from "../../i18n/messages";
 
 /**
@@ -8,9 +10,7 @@ import type { MessageId } from "../../i18n/messages";
  * (#wg-rbac:#16, P2b-2, design v5.0 B1–B5). The invite email links
  * /external-invite/:token (emailService externalChannelInviteUrl) and the
  * approval email /server-connect-requests/:id (serverConnectRequestUrl).
- * Every route answers 404 while external_channels_v1 is off for the host
- * Server, and one neutral 404 for any invite the caller may not use, so the
- * pages read the flag through the server's answer rather than a client flag.
+ * Every route answers one neutral 404 for any invite the caller may not use.
  */
 
 /** The web routes the server's emails link to. */
@@ -134,6 +134,22 @@ export interface ExternalInviteForInvitee {
   invitedEmailMasked?: string;
   /** The channel has no slot left: every option is off, and the page says it is full. */
   channelFull?: boolean;
+  /**
+   * The invitee is a member of the host Server (not a Guest) and in the
+   * channel now (read fresh): the page says so, with `openChannel`; the
+   * invite is theirs only to connect a server, or create one. Absent from an
+   * older server.
+   */
+  alreadyInChannel?: boolean;
+  /** With `alreadyInChannel`: the channel to open ("Open #channel"), on the host Server. */
+  openChannel?: { serverId: string; channelId: string; channelName: string };
+  /**
+   * The channel is public (a member's invite leaves it public): connecting a
+   * server makes it private, which only an owner or admin of the host in the
+   * channel may do (`canMakePrivate`, confirmed with `makePrivate`); anyone
+   * else is refused channel_public_admin_required. Absent: not public.
+   */
+  publicChannel?: { canMakePrivate: boolean };
 }
 
 export interface PendingConnectRequest {
@@ -239,20 +255,27 @@ export async function acceptExternalInviteAsGuest(inviteToken: string): Promise<
   return data;
 }
 
-export async function connectServerWithInvite(inviteToken: string, serverId: string): Promise<ConnectResult> {
-  const response = await api.post<ConnectResult>(`/external-invites/${token(inviteToken)}/connect`, { serverId });
+/**
+ * `makePrivate`: the invitee confirmed that connecting makes the public
+ * channel private (`publicChannel.canMakePrivate`); without it a public
+ * channel answers 409 channel_public_confirm_required. Sent only when true.
+ */
+const privacy = (makePrivate: boolean) => (makePrivate ? { makePrivate: true } : {});
+
+export async function connectServerWithInvite(inviteToken: string, serverId: string, makePrivate = false): Promise<ConnectResult> {
+  const response = await api.post<ConnectResult>(`/external-invites/${token(inviteToken)}/connect`, { serverId, ...privacy(makePrivate) });
   return response.status === 202 ? { state: "connecting" } : response.data;
 }
 
 /** Several servers at once: each decided on its own (ServerConnectOutcome), in the order chosen. */
-export async function connectServersWithInvite(inviteToken: string, servers: ServerSelection[]): Promise<ServerConnectOutcome[]> {
-  const { data } = await api.post<{ servers: ServerConnectOutcome[] }>(`/external-invites/${token(inviteToken)}/connect-servers`, { servers });
+export async function connectServersWithInvite(inviteToken: string, servers: ServerSelection[], makePrivate = false): Promise<ServerConnectOutcome[]> {
+  const { data } = await api.post<{ servers: ServerConnectOutcome[] }>(`/external-invites/${token(inviteToken)}/connect-servers`, { servers, ...privacy(makePrivate) });
   return data.servers;
 }
 
 /** Create a server (the caller its owner, as POST /api/servers) and connect it with the invite. */
-export async function connectNewServerWithInvite(inviteToken: string, input: { name: string; slug: string }): Promise<NewServerConnectResult> {
-  const { data } = await api.post<NewServerConnectResult>(`/external-invites/${token(inviteToken)}/connect-new-server`, input);
+export async function connectNewServerWithInvite(inviteToken: string, input: { name: string; slug: string }, makePrivate = false): Promise<NewServerConnectResult> {
+  const { data } = await api.post<NewServerConnectResult>(`/external-invites/${token(inviteToken)}/connect-new-server`, { ...input, ...privacy(makePrivate) });
   return data;
 }
 
@@ -295,6 +318,15 @@ export function apiErrorCode(err: unknown): string | null {
   return typeof code === "string" ? code : null;
 }
 
+/**
+ * A refusal's code in both shapes (refusalCodeOf: `code`, else a code sent as
+ * `error`), for comparing with listed codes only (REFUSAL_CODES). apiErrorCode
+ * stays `code` alone: newServerInputRefusal reads a codeless sentence as none.
+ */
+export function listedCodeOf(err: unknown): string | null {
+  return refusalCodeOf((err as { response?: { data?: unknown } } | null)?.response?.data) ?? null;
+}
+
 /** connect-new-server refused after creating the server: the server the caller keeps. */
 export function apiErrorServerId(err: unknown): string | null {
   const serverId = (err as ApiError | null)?.response?.data?.serverId;
@@ -334,11 +366,21 @@ export function newServerFieldErrors(name: string, slug: string): NewServerField
 }
 
 /**
- * A refusal of the name or slug themselves (POST /api/servers' 400, or 409 for
- * a slug taken; neither has a `code`), on its field; null for any other refusal.
+ * A refusal of the name or slug themselves, on its field; null for any other
+ * refusal. By the listed `server_slug_taken` (409; wg-ax task 66): the slug
+ * field. Any other code is null, so the caller shows the server's sentence:
+ * the callers check the shared name and slug rules before sending, so a coded
+ * name or slug refusal is one those rules don't explain (a name too long, a
+ * reserved slug). Without a code (POST /api/servers today), by status and the
+ * shared rules as before.
  */
 export function newServerInputRefusal(err: unknown, name: string, slug: string): NewServerFieldErrors | null {
-  if (apiErrorCode(err) !== null || apiErrorServerId(err) !== null) return null;
+  if (apiErrorServerId(err) !== null) return null;
+  const code = apiErrorCode(err);
+  if (code === ("server_slug_taken" satisfies RefusalCode)) return { slug: "externalInvite.newServer.slugTaken" };
+  // refusal-ok: a Server that sends no code for these: which field is wrong is
+  // read from the status and the shared slug rules. Any other code is not a field's.
+  if (code !== null) return null;
   const status = apiErrorStatus(err);
   if (status === 409) return { slug: "externalInvite.newServer.slugTaken" };
   if (status !== 400) return null;
@@ -359,7 +401,7 @@ export function isFreePlan(plan: string | null | undefined): boolean {
 
 type LimitTarget = { id: string; plan?: string | null } | null;
 
-/** Whose free_external_limit / joint_free_server_limit this is, for the caller: theirs to upgrade, the host's, or a server not created yet. */
+/** Whose free_external_limit this is, for the caller: theirs to upgrade, the host's, or a server not created yet. */
 function limitOwner(err: unknown, target: LimitTarget): "mine" | "host" | "unborn" {
   const limit = apiErrorLimit(err);
   if (!limit) return target && !isFreePlan(target.plan) ? "host" : "mine";
@@ -368,102 +410,57 @@ function limitOwner(err: unknown, target: LimitTarget): "mine" | "host" | "unbor
   return target?.id === limit.serverId ? "mine" : "host";
 }
 
-/**
- * Friendly text for each refusal the invitee's actions can get. Values take
- * {channel} (with its #), {server} (the host), {target} (the server being
- * connected), {inviter} and {max} (a joint channel's party cap).
- */
-const INVITEE_ERROR_IDS: Record<string, MessageId> = {
-  // accept-as-guest
-  guest_unavailable: "externalInvite.error.guestUnavailable",
-  already_member: "externalInvite.error.alreadyMember",
-  guest_elsewhere: "externalInvite.error.guestElsewhere",
-  channel_full: "externalInvite.error.channelFull",
-  // accept-as-guest (a second Guest seat) or a new server's owner: the Raft License's user limit (source-available)
-  [DEPLOYMENT_USER_LIMIT_REACHED_CODE]: "deploymentUserLimit.refused",
-  // connect / request-approval
-  invalid_server: "externalInvite.error.invalidServer",
-  server_admin_required: "externalInvite.error.serverAdminRequired",
-  server_membership_required: "externalInvite.error.serverMembershipRequired",
-  invalid_approver: "externalInvite.error.invalidApprover",
-  guests_present: "externalInvite.error.guestsPresent",
-  joint_party_limit: "externalInvite.error.jointPartyLimit",
-  already_connected: "externalInvite.error.alreadyConnected",
-  joint_server_limit: "externalInvite.error.jointServerLimit",
-  joint_channel_free_limit_reached: "externalInvite.error.hostLimit",
-  joint_channel_plan_limit_reached: "externalInvite.error.hostLimit",
-  // both
-  connect_in_progress: "externalInvite.error.connectInProgress",
-  channel_archived: "externalInvite.error.archived",
-  channel_name_taken: "externalInvite.error.channelNameTaken",
-  channel_conversion_in_progress: "externalInvite.error.busy",
-  channel_conversion_fence_conflict: "externalInvite.error.busy",
-  channel_conversion_ledger_conflict: "externalInvite.error.busy",
-};
-
 export type InviteeAction = "guest" | "connect" | "request" | "newServer" | "cancel";
 
+/** The upgrade dialog's gate a refusal's Upgrade opens: the Free plan's one external channel. */
+export type RefusalUpgradeGate = Extract<UpgradeGate, "external_channel_free_limit">;
+
 /**
- * The upgrade dialog's gate a refusal's Upgrade opens: the Free plan's one
- * external channel, or, for a joint's free-server cap, the dialog for no
- * specific limit as before (its own gate, `joint_channel_free_cap`, would
- * change what the dialog says).
+ * A refusal as a banner says it: the server's sentence (`text`), else the
+ * local line `id` (no sentence, a 5xx, no answer); and the gate Upgrade opens
+ * where the connecting server's plan can lift it (`false`: no Upgrade).
  */
-export type RefusalUpgradeGate = Extract<UpgradeGate, "external_channel_free_limit" | "general">;
+export type RefusalMessage = { text: string | null; id: MessageId; upgrade: RefusalUpgradeGate | false };
 
-/** A refusal as a banner says it: its text, and the gate Upgrade opens where the connecting server's plan can lift it (`false`: no Upgrade). */
-export type RefusalMessage = { id: MessageId; upgrade: RefusalUpgradeGate | false };
+/** A refusal's banner text: its sentence, else the local line with the page's values. */
+export function refusalMessageText(message: Pick<RefusalMessage, "text" | "id">, formatMessage: IntlShape["formatMessage"], values?: Record<string, string | number>): string {
+  return message.text ?? formatMessage({ id: message.id }, values);
+}
 
-/** An invitee refusal: its text, and whether Upgrade (the connecting server's plan) can lift it. */
+/**
+ * The Free plan's one external channel (free_external_limit, listed): Upgrade
+ * only where it is the connecting server's limit and that server is the
+ * caller's own. Joining as a Guest only ever meets the host's limit, and so
+ * does a new server (it shares no channel yet).
+ */
+function freeLimitUpgrade(err: unknown, action: InviteeAction | "approve", target: LimitTarget): RefusalUpgradeGate | false {
+  if (listedCodeOf(err) !== "free_external_limit") return false;
+  if (action === "guest" || action === "newServer") return false;
+  return limitOwner(err, target) === "mine" ? "external_channel_free_limit" : false;
+}
+
+/**
+ * The local line when the refusal has no sentence: by status only, which
+ * says enough to act on (refusal-ok: 429 is "too many tries", the rest "it
+ * didn't work").
+ */
+function fallbackId(err: unknown, generic: MessageId): MessageId {
+  return apiErrorStatus(err) === 429 ? "externalInvite.error.tooManyAttempts" : generic;
+}
+
+/** An invitee refusal: the server's sentence, and whether Upgrade (the connecting server's plan) can lift it. */
 export function inviteeErrorMessage(
   err: unknown,
   action: InviteeAction,
   target: LimitTarget,
 ): RefusalMessage {
-  const code = apiErrorCode(err);
-  if (code === "free_external_limit") {
-    // Joining as a Guest only ever meets the host's limit, and so does a new
-    // server (it shares no channel yet).
-    if (action === "guest" || action === "newServer" || limitOwner(err, target) !== "mine") return { id: "externalInvite.error.hostLimit", upgrade: false };
-    return { id: "externalInvite.error.targetFreeLimit", upgrade: "external_channel_free_limit" };
-  }
-  if (code === "joint_free_server_limit") {
-    // The free server being added is over the channel's free-server cap: the caller's to upgrade when it is theirs.
-    const owner = limitOwner(err, target);
-    if (owner === "mine" && apiErrorLimit(err)) return { id: "externalInvite.error.jointFreeServerLimit", upgrade: "general" };
-    return { id: owner === "unborn" ? "externalInvite.error.jointServerLimit" : "externalInvite.error.hostLimit", upgrade: false };
-  }
-  if (code && INVITEE_ERROR_IDS[code]) return { id: INVITEE_ERROR_IDS[code], upgrade: false };
-  if (apiErrorStatus(err) === 429) return { id: "externalInvite.error.tooManyAttempts", upgrade: false };
-  return { id: "externalInvite.error.generic", upgrade: false };
+  // refusal-ok (unlisted, left for the copy-map slice): the Raft License's user limit has its own
+  // text with a contact link, as on the 5 other pages that meet it (isDeploymentUserLimitRefusal).
+  if (apiErrorCode(err) === DEPLOYMENT_USER_LIMIT_REACHED_CODE) return { text: null, id: "deploymentUserLimit.refused", upgrade: false };
+  return { text: refusalSentenceOf(err), id: fallbackId(err, "externalInvite.error.generic"), upgrade: freeLimitUpgrade(err, action, target) };
 }
 
 /** The approver's banner refusals (decided states are pages of their own: see ServerConnectRequestPage). */
-const APPROVER_ERROR_IDS: Record<string, MessageId> = {
-  guests_present: "serverConnectRequest.error.guestsPresent",
-  joint_party_limit: "serverConnectRequest.error.jointPartyLimit",
-  connect_in_progress: "serverConnectRequest.error.connectInProgress",
-  channel_name_taken: "externalInvite.error.channelNameTaken",
-  channel_full: "serverConnectRequest.error.channelFull",
-  joint_server_limit: "serverConnectRequest.error.channelFull",
-  joint_channel_free_limit_reached: "serverConnectRequest.error.hostLimit",
-  joint_channel_plan_limit_reached: "serverConnectRequest.error.hostLimit",
-  channel_conversion_in_progress: "serverConnectRequest.error.busy",
-  channel_conversion_fence_conflict: "serverConnectRequest.error.busy",
-  channel_conversion_ledger_conflict: "serverConnectRequest.error.busy",
-};
-
 export function approverErrorMessage(err: unknown, target: LimitTarget): RefusalMessage {
-  const code = apiErrorCode(err);
-  if (code === "free_external_limit") {
-    if (limitOwner(err, target) !== "mine") return { id: "serverConnectRequest.error.hostLimit", upgrade: false };
-    return { id: "serverConnectRequest.error.targetFreeLimit", upgrade: "external_channel_free_limit" };
-  }
-  if (code === "joint_free_server_limit") {
-    if (limitOwner(err, target) === "mine" && apiErrorLimit(err)) return { id: "serverConnectRequest.error.jointFreeServerLimit", upgrade: "general" };
-    return { id: "serverConnectRequest.error.hostLimit", upgrade: false };
-  }
-  if (code && APPROVER_ERROR_IDS[code]) return { id: APPROVER_ERROR_IDS[code], upgrade: false };
-  if (apiErrorStatus(err) === 429) return { id: "externalInvite.error.tooManyAttempts", upgrade: false };
-  return { id: "serverConnectRequest.error.generic", upgrade: false };
+  return { text: refusalSentenceOf(err), id: fallbackId(err, "serverConnectRequest.error.generic"), upgrade: freeLimitUpgrade(err, "approve", target) };
 }

@@ -56,7 +56,7 @@ type ContextScope = {
   boundaries: Map<string, number>;
   ids: Map<string, Set<string>>;
   exactSeqs: Map<string, Set<number>>;
-  /** Whole notice previews (recordWholePreviewSeen): freshness evidence only. */
+  /** Whole notice previews and cut hold previews: freshness evidence only. */
   previews: PreviewFacts;
 };
 
@@ -69,10 +69,16 @@ type ContextScope = {
 type PreviewFacts = {
   ids: Map<string, Set<string>>;
   seqs: Map<string, Set<number>>;
+  /**
+   * Ids of those (in `ids`) shown only as a cut preview, never whole
+   * (recordCutPreviewShown). A cut preview is not the message: freshness may
+   * pass on it, but no preflight consume may suppress its queued copy.
+   */
+  cutIds: Map<string, Set<string>>;
 };
 
 function emptyPreviewFacts(): PreviewFacts {
-  return { ids: new Map(), seqs: new Map() };
+  return { ids: new Map(), seqs: new Map(), cutIds: new Map() };
 }
 
 /**
@@ -87,12 +93,20 @@ function heldWriteSpanKey(target: string, writeKey: string): string {
   return `${canonicalVisibleTarget(target)}\u0000${writeKey}`;
 }
 
-function addPreviewFacts(facts: PreviewFacts, target: string, id: string, seq: number): void {
+function addPreviewFacts(facts: PreviewFacts, target: string, id: string, seq: number, cut = false): void {
   if (id.length > 0) {
     let ids = facts.ids.get(target);
     if (!ids) {
       ids = new Set<string>();
       facts.ids.set(target, ids);
+    }
+    const cutIds = facts.cutIds.get(target);
+    if (!cut) {
+      cutIds?.delete(id);
+    } else if (!ids.has(id) || cutIds?.has(id)) {
+      // Shown whole before: a later cut preview does not undo that.
+      if (cutIds) cutIds.add(id);
+      else facts.cutIds.set(target, new Set([id]));
     }
     ids.add(id);
   }
@@ -104,6 +118,44 @@ function unionSortedSeqs(...sets: Array<ReadonlySet<number> | undefined>): numbe
   for (const set of sets) for (const seq of set ?? []) all.add(seq);
   return sortedSeqs(all);
 }
+
+/** Folds `from`'s entry into `to`'s (both canonical keys); no-op when `from` has none. */
+function moveKey<V>(map: Map<string, V> | undefined, from: string, to: string, merge: (into: V | undefined, moved: V) => V): void {
+  const moved = map?.get(from);
+  if (!map || moved === undefined) return;
+  map.delete(from);
+  map.set(to, merge(map.get(to), moved));
+}
+
+function mergeIds(into: Set<string> | undefined, moved: Set<string>): Set<string> {
+  return into ? new Set([...into, ...moved]) : moved;
+}
+
+function mergeSeqs(into: Set<number> | undefined, moved: Set<number>): Set<number> {
+  const all = new Set([...(into ?? []), ...moved]);
+  return all.size > MAX_EXACT_SEEN_SEQS_PER_TARGET
+    ? new Set([...all].sort((a, b) => a - b).slice(-MAX_EXACT_SEEN_SEQS_PER_TARGET))
+    : all;
+}
+
+function movePreviewFacts(facts: PreviewFacts | undefined, from: string, to: string): void {
+  if (!facts) return;
+  // Through addPreviewFacts, so an id shown whole under either key stays whole.
+  for (const id of facts.ids.get(from) ?? []) addPreviewFacts(facts, to, id, 0, facts.cutIds.get(from)?.has(id) === true);
+  facts.ids.delete(from);
+  facts.cutIds.delete(from);
+  moveKey(facts.seqs, from, to, mergeSeqs);
+}
+
+const CONVERSATION_KEY_PREFIX = "conv:";
+
+/** Per agent: which conversation (`conv:<id>`) each target spelling (canonicalVisibleTarget) names. */
+type ConversationAliases = {
+  keyBySpelling: Map<string, string>;
+  spellingsByKey: Map<string, Set<string>>;
+  /** The conversation's own spelling, as the Server named it (learnConversationId `name`). */
+  nameByKey: Map<string, string>;
+};
 
 const NO_FRESHNESS_EVIDENCE: AgentVisibleFreshnessView = {
   getBoundary: () => undefined,
@@ -131,28 +183,43 @@ export function canonicalVisibleTarget(target: string): string {
 // Single source for the agent-visible target key (project-from-single-source, FM2
 // discipline). Both pending-message suppression and visible-message consumption
 // delegate here so the two sides cannot disagree on the key for the same message.
+// An Agent Lounge (lounge_agent_name, a non-DM conversation) is keyed
+// `lounge:@agent` / `lounge:@agent:short`, as shared formatAgentMessageTarget
+// prints it: the key matches the target the agent sees and types back.
 function computeTarget(
   channelType: string | undefined,
   channelName: string | undefined,
   parentChannelName: string | undefined,
   parentChannelType: string | undefined,
+  loungeAgentName?: string | null,
 ): string {
   if (channelType === "thread" && parentChannelName) {
     const shortId = getMessageShortId(String(channelName ?? ""));
     if (parentChannelType === "dm") {
       return `dm:@${parentChannelName}:${shortId}`;
     }
+    if (loungeAgentName) return `lounge:@${loungeAgentName}:${shortId}`;
     return `#${parentChannelName}:${shortId}`;
   }
   if (channelType === "dm") {
     return `dm:@${channelName}`;
   }
+  if (loungeAgentName) return `lounge:@${loungeAgentName}`;
   return `#${channelName}`;
 }
 
-/** True for a thread key from computeTarget (`#parent:short`, `dm:@peer:short`); task refs (`#ch:#7`) are not threads. */
+/**
+ * True for a thread key from computeTarget (`#parent:short`, `dm:@peer:short`,
+ * `lounge:@agent:short`); task refs (`#ch:#7`, `lounge:@agent:#7`) are not threads.
+ */
 export function isThreadVisibleTarget(target: string): boolean {
-  const separator = target.startsWith("#") ? target.indexOf(":") : target.startsWith("dm:@") ? target.indexOf(":", 3) : -1;
+  const separator = target.startsWith("#")
+    ? target.indexOf(":")
+    : target.startsWith("dm:@")
+      ? target.indexOf(":", "dm:@".length)
+      : target.startsWith("lounge:@")
+        ? target.indexOf(":", "lounge:@".length)
+        : -1;
   return separator > 0 && target[separator + 1] !== "#";
 }
 
@@ -170,7 +237,16 @@ export function formatProxyVisibleMessageTarget(message: AgentProxyVisibleMessag
   // ref (`#channel:#7`), the same key `raft task read` reports as its target.
   const taskRef = formatAgentMessageTaskRef(message);
   if (taskRef) return taskRef;
-  return computeTarget(message.channel_type, message.channel_name, message.parent_channel_name, message.parent_channel_type);
+  return computeTarget(message.channel_type, message.channel_name, message.parent_channel_name, message.parent_channel_type, message.lounge_agent_name);
+}
+
+/**
+ * The message's conversation as a thread (`#eng:abcd1234`), never as a task
+ * ref: a task conversation's other name. The same as the visible target for
+ * anything that is not in a task's conversation.
+ */
+export function formatAgentMessageThreadTarget(message: AgentMessage): string {
+  return computeTarget(message.channel_type, message.channel_name, message.parent_channel_name, message.parent_channel_type, message.lounge_agent_name);
 }
 
 function hasTargetMetadata(message: AgentProxyVisibleMessage): boolean {
@@ -267,8 +343,10 @@ export class AgentVisibleDeliveryLedger {
   private readonly contextScopeByAgent = new Map<string, ContextScope>();
   private readonly previewsByAgent = new Map<string, PreviewFacts>();
   private readonly heldWriteSpansByAgent = new Map<string, HeldWriteSpans>();
+  private readonly aliasesByAgent = new Map<string, ConversationAliases>();
 
   clearAgent(agentId: string): void {
+    this.aliasesByAgent.delete(agentId);
     this.heldWriteSpansByAgent.delete(agentId);
     this.boundaryByAgent.delete(agentId);
     this.messageIdsByAgent.delete(agentId);
@@ -293,27 +371,115 @@ export class AgentVisibleDeliveryLedger {
       return {
         getBoundary: (target) => this.getBoundary(agentId, target),
         isModelSeen: (target, message) => this.isModelSeen(agentId, target, message)
-          || isSeenIn(undefined, previews?.ids.get(canonicalVisibleTarget(target)), message),
+          || isSeenIn(undefined, previews?.ids.get(this.factKey(agentId, target)), message),
         getExactSeenSeqs: (target) => unionSortedSeqs(
-          this.exactSeqsByAgent.get(agentId)?.get(canonicalVisibleTarget(target)),
-          previews?.seqs.get(canonicalVisibleTarget(target)),
+          this.exactSeqsByAgent.get(agentId)?.get(this.factKey(agentId, target)),
+          previews?.seqs.get(this.factKey(agentId, target)),
         ),
       };
     }
     const scope = this.contextScopeByAgent.get(agentId);
     if (!context.contextId || scope?.contextId !== context.contextId) return NO_FRESHNESS_EVIDENCE;
     return {
-      getBoundary: (target) => scope.boundaries.get(canonicalVisibleTarget(target)),
+      getBoundary: (target) => scope.boundaries.get(this.factKey(agentId, target)),
       isModelSeen: (target, message) => {
-        const key = canonicalVisibleTarget(target);
+        const key = this.factKey(agentId, target);
         return isSeenIn(scope.boundaries.get(key), scope.ids.get(key), message)
           || isSeenIn(undefined, scope.previews.ids.get(key), message);
       },
       getExactSeenSeqs: (target) => {
-        const key = canonicalVisibleTarget(target);
+        const key = this.factKey(agentId, target);
         return unionSortedSeqs(scope.exactSeqs.get(key), scope.previews.seqs.get(key));
       },
     };
+  }
+
+  /**
+   * The Server named the conversation these target spellings are in (a read
+   * page's or a send answer's conversation id). From now on every seen fact
+   * for any of them is filed under that conversation, so a send typed one way
+   * finds what a read typed another way booked (case, `~human`, a thread's
+   * full or short id). Facts already filed under a spelling move to the
+   * conversation. A spelling that later names another conversation leaves
+   * them with the first one, which is forgotten once no spelling names it.
+   * `name` is the conversation's own spelling (the Server's, as message
+   * metadata formats it): the one the ledger names it by (threadTargetOfMessage).
+   */
+  learnConversationId(agentId: string, conversationId: string, targets: readonly string[], name?: string): void {
+    const id = conversationId.trim().toLowerCase();
+    if (!id) return;
+    const conversationKey = `${CONVERSATION_KEY_PREFIX}${id}`;
+    let aliases = this.aliasesByAgent.get(agentId);
+    if (!aliases) {
+      aliases = { keyBySpelling: new Map(), spellingsByKey: new Map(), nameByKey: new Map() };
+      this.aliasesByAgent.set(agentId, aliases);
+    }
+    const canonicalName = name ? canonicalVisibleTarget(name) : undefined;
+    for (const target of canonicalName ? [...targets, canonicalName] : targets) {
+      const spelling = canonicalVisibleTarget(target);
+      const previousKey = aliases.keyBySpelling.get(spelling);
+      if (!spelling || previousKey === conversationKey) continue;
+      aliases.keyBySpelling.set(spelling, conversationKey);
+      let spellings = aliases.spellingsByKey.get(conversationKey);
+      if (!spellings) {
+        spellings = new Set();
+        aliases.spellingsByKey.set(conversationKey, spellings);
+      }
+      spellings.add(spelling);
+      if (previousKey === undefined) {
+        this.moveFacts(agentId, spelling, conversationKey);
+        continue;
+      }
+      const left = aliases.spellingsByKey.get(previousKey);
+      left?.delete(spelling);
+      if (aliases.nameByKey.get(previousKey) === spelling) aliases.nameByKey.delete(previousKey);
+      if (!left?.size) {
+        // No spelling reaches that conversation any more: its facts are unreachable.
+        aliases.spellingsByKey.delete(previousKey);
+        aliases.nameByKey.delete(previousKey);
+        this.dropFacts(agentId, previousKey);
+      }
+    }
+    if (canonicalName) aliases.nameByKey.set(conversationKey, canonicalName);
+  }
+
+  /** Where `target`'s seen facts are filed: its conversation once known, else its canonical spelling. */
+  private factKey(agentId: string, target: string): string {
+    const spelling = canonicalVisibleTarget(target);
+    return this.aliasesByAgent.get(agentId)?.keyBySpelling.get(spelling) ?? spelling;
+  }
+
+  /** Spellings known for a fact key, the conversation's own name first: its aliases, or the name key itself. */
+  private spellingsOf(agentId: string, key: string): string[] {
+    if (!key.startsWith(CONVERSATION_KEY_PREFIX)) return [key];
+    const aliases = this.aliasesByAgent.get(agentId);
+    const name = aliases?.nameByKey.get(key);
+    return [...new Set([...name ? [name] : [], ...aliases?.spellingsByKey.get(key) ?? []])];
+  }
+
+  private dropFacts(agentId: string, key: string): void {
+    const scope = this.contextScopeByAgent.get(agentId);
+    for (const facts of [this.previewsByAgent.get(agentId), scope?.previews]) {
+      facts?.ids.delete(key);
+      facts?.seqs.delete(key);
+      facts?.cutIds.delete(key);
+    }
+    for (const map of [this.boundaryByAgent.get(agentId), this.messageIdsByAgent.get(agentId), this.exactSeqsByAgent.get(agentId), scope?.boundaries, scope?.ids, scope?.exactSeqs]) {
+      map?.delete(key);
+    }
+  }
+
+  private moveFacts(agentId: string, from: string, to: string): void {
+    moveKey(this.boundaryByAgent.get(agentId), from, to, (into, moved) => Math.max(into ?? 0, moved));
+    moveKey(this.messageIdsByAgent.get(agentId), from, to, mergeIds);
+    moveKey(this.exactSeqsByAgent.get(agentId), from, to, mergeSeqs);
+    movePreviewFacts(this.previewsByAgent.get(agentId), from, to);
+    const scope = this.contextScopeByAgent.get(agentId);
+    if (!scope) return;
+    moveKey(scope.boundaries, from, to, (into, moved) => Math.max(into ?? 0, moved));
+    moveKey(scope.ids, from, to, mergeIds);
+    moveKey(scope.exactSeqs, from, to, mergeSeqs);
+    movePreviewFacts(scope.previews, from, to);
   }
 
   /**
@@ -323,7 +489,7 @@ export class AgentVisibleDeliveryLedger {
    * the unread count without assuming the gaps were read.
    */
   getExactSeenSeqs(agentId: string, target: string): number[] {
-    return sortedSeqs(this.exactSeqsByAgent.get(agentId)?.get(canonicalVisibleTarget(target)));
+    return sortedSeqs(this.exactSeqsByAgent.get(agentId)?.get(this.factKey(agentId, target)));
   }
 
   hasAgentState(agentId: string): boolean {
@@ -331,11 +497,11 @@ export class AgentVisibleDeliveryLedger {
   }
 
   getBoundary(agentId: string, target: string): number | undefined {
-    return this.boundaryByAgent.get(agentId)?.get(canonicalVisibleTarget(target));
+    return this.boundaryByAgent.get(agentId)?.get(this.factKey(agentId, target));
   }
 
   getMessageIdSet(agentId: string, target: string): Set<string> | undefined {
-    return this.messageIdsByAgent.get(agentId)?.get(canonicalVisibleTarget(target));
+    return this.messageIdsByAgent.get(agentId)?.get(this.factKey(agentId, target));
   }
 
   isModelSeen(agentId: string, target: string, message: SeenMessage): boolean {
@@ -345,14 +511,18 @@ export class AgentVisibleDeliveryLedger {
   /**
    * `contextId` is the RFC 072 context id current when the content reached the
    * model under passive AX (see freshnessView); without one the facts are
-   * process-wide only.
+   * process-wide only. `requestedTarget` is how the agent typed the read when
+   * the Server named no conversation id (an older Server): every message is
+   * also booked under it, exact ids and seqs only, so a send typed the same
+   * way finds them.
    */
   recordConsumed(
     agentId: string,
-    input: { historyScope?: AgentApiHistoryConsumptionScope; target?: string; messages: AgentProxyVisibleMessage[]; boundarySeq?: number; source: AgentVisibleDeliveryConsumeSource; contextId?: string | null },
+    input: { historyScope?: AgentApiHistoryConsumptionScope; target?: string; requestedTarget?: string; messages: AgentProxyVisibleMessage[]; boundarySeq?: number; source: AgentVisibleDeliveryConsumeSource; contextId?: string | null },
   ): AgentVisibleDeliveryConsumption | null {
     if (input.messages.length === 0 && (!input.target || typeof input.boundarySeq !== "number")) return null;
     const explicitTarget = input.target ? canonicalVisibleTarget(input.target) : undefined;
+    const requestedTarget = input.requestedTarget ? canonicalVisibleTarget(input.requestedTarget) : undefined;
     const explicitEventId = input.target ? eventIdFromTarget(input.target) : undefined;
     const scopeResult = agentApiHistoryConsumptionScopeSchema.safeParse(input.historyScope);
     const historyScope = input.source === "agent_api_history" && scopeResult.success
@@ -379,6 +549,9 @@ export class AgentVisibleDeliveryLedger {
       if (target && id.length > 0 && seenIdsBefore(target)?.has(id)) alreadySeenCount += 1;
     }
     const byTarget = new Map<string, VisibleBucket>();
+    // Targets the messages themselves name; the typed `requestedTarget`, when
+    // it is not one of them, gets exact ids and seqs only, never a boundary.
+    const messageTargets = new Set<string>();
     const ensureBucket = (target: string): VisibleBucket => {
       let bucket = byTarget.get(target);
       if (!bucket) {
@@ -397,15 +570,17 @@ export class AgentVisibleDeliveryLedger {
       }
       const target = explicitTarget ?? messageTarget;
       if (!target) continue;
-      const bucket = ensureBucket(target);
-      const seq = Number(message.seq ?? 0);
-      if (Number.isFinite(seq) && seq > 0) {
-        const normalizedSeq = Math.floor(seq);
-        bucket.maxSeq = Math.max(bucket.maxSeq, normalizedSeq);
-        bucket.seqs.add(normalizedSeq);
+      messageTargets.add(target);
+      for (const bucket of new Set([ensureBucket(target), ...requestedTarget ? [ensureBucket(requestedTarget)] : []])) {
+        const seq = Number(message.seq ?? 0);
+        if (Number.isFinite(seq) && seq > 0) {
+          const normalizedSeq = Math.floor(seq);
+          bucket.maxSeq = Math.max(bucket.maxSeq, normalizedSeq);
+          bucket.seqs.add(normalizedSeq);
+        }
+        const id = visibleMessageId(message);
+        if (id.length > 0) bucket.ids.add(id);
       }
-      const id = visibleMessageId(message);
-      if (id.length > 0) bucket.ids.add(id);
     }
 
     if (explicitTarget && typeof input.boundarySeq === "number" && Number.isFinite(input.boundarySeq) && input.boundarySeq > 0) {
@@ -417,18 +592,20 @@ export class AgentVisibleDeliveryLedger {
     const boundaryAdvancingTargets = new Set<string>();
     for (const [target, bucket] of byTarget) {
       const previousBoundary = this.getBoundary(agentId, target);
-      const advancesBoundary = canAdvanceBoundaryForTarget(input.source, target);
+      const exactOnly = target === requestedTarget && target !== explicitTarget && !messageTargets.has(target);
+      const advancesBoundary = !exactOnly && canAdvanceBoundaryForTarget(input.source, target);
+      const key = this.factKey(agentId, target);
       if (advancesBoundary) {
         boundaryAdvancingTargets.add(target);
         const highWaterSeq = Math.max(bucket.maxSeq, bucket.boundarySeq);
         const boundaryMap = this.boundaryMap(agentId);
-        boundaryMap.set(target, Math.max(previousBoundary ?? 0, highWaterSeq));
+        boundaryMap.set(key, Math.max(previousBoundary ?? 0, highWaterSeq));
       }
       if (bucket.ids.size > 0) {
-        const targetIds = this.messageIdSet(agentId, target);
+        const targetIds = this.messageIdSet(agentId, key);
         for (const id of bucket.ids) targetIds.add(id);
       }
-      if (bucket.seqs.size > 0) this.recordExactSeqs(agentId, target, bucket.seqs);
+      if (bucket.seqs.size > 0) this.recordExactSeqs(agentId, key, bucket.seqs);
       this.assertConsumedInvariants("recordConsumed", agentId, target, bucket, {
         advancesBoundary,
         previousBoundary,
@@ -467,21 +644,62 @@ export class AgentVisibleDeliveryLedger {
    * consumption. `contextId` scopes it as in recordConsumed.
    */
   recordWholePreviewSeen(agentId: string, input: { messages: readonly AgentMessage[]; contextId?: string | null }): void {
-    if (input.messages.length === 0) return;
+    this.recordPreviews(agentId, input.messages, input.contextId, undefined, false);
+  }
+
+  /**
+   * A hold (the Server's held context, a task write's attached `unseen`)
+   * showed these messages only as cut previews. A preview cut short is not the
+   * message: not consumed, not a boundary, the queued copy stays and is handed
+   * over in full. It is freshness evidence only, so the identical rerun of the
+   * held call is not held again for what the hold just showed.
+   */
+  recordCutPreviewShown(
+    agentId: string,
+    input: { target?: string; messages: readonly AgentProxyVisibleMessage[]; contextId?: string | null },
+  ): void {
+    this.recordPreviews(agentId, input.messages, input.contextId, input.target, true);
+  }
+
+  /**
+   * Whether `message` is known to this agent's model only through a cut hold
+   * preview: shown, but never in full (not consumed, no whole preview). A
+   * preflight consume must not suppress its queued copy.
+   */
+  isCutPreviewOnly(agentId: string, target: string, message: SeenMessage): boolean {
+    const id = visibleMessageId(message);
+    if (id.length === 0) return false;
+    const key = this.factKey(agentId, target);
+    return this.previewsByAgent.get(agentId)?.cutIds.get(key)?.has(id) === true
+      && !this.isModelSeen(agentId, target, message);
+  }
+
+  private recordPreviews(
+    agentId: string,
+    messages: readonly (AgentMessage | AgentProxyVisibleMessage)[],
+    contextId: string | null | undefined,
+    explicitTarget: string | undefined,
+    cut: boolean,
+  ): void {
+    if (messages.length === 0) return;
     let facts = this.previewsByAgent.get(agentId);
     if (!facts) {
       facts = emptyPreviewFacts();
       this.previewsByAgent.set(agentId, facts);
     }
-    const scope = input.contextId ? this.contextScope(agentId, input.contextId) : undefined;
-    for (const message of input.messages) {
-      const target = formatProxyVisibleMessageTarget(message);
-      if (!target) continue;
+    const scope = contextId ? this.contextScope(agentId, contextId) : undefined;
+    for (const message of messages) {
+      const visible = message as AgentProxyVisibleMessage;
+      const name = explicitTarget && !hasTargetMetadata(visible)
+        ? explicitTarget
+        : formatProxyVisibleMessageTarget(visible);
+      if (!name) continue;
+      const target = this.factKey(agentId, name);
       const seq = Number(message.seq ?? 0);
       const normalizedSeq = Number.isFinite(seq) && seq > 0 ? Math.floor(seq) : 0;
       const id = visibleMessageId(message);
-      addPreviewFacts(facts, target, id, normalizedSeq);
-      if (scope) addPreviewFacts(scope.previews, target, id, normalizedSeq);
+      addPreviewFacts(facts, target, id, normalizedSeq, cut);
+      if (scope) addPreviewFacts(scope.previews, target, id, normalizedSeq, cut);
     }
   }
 
@@ -533,18 +751,23 @@ export class AgentVisibleDeliveryLedger {
     const ownThread = `${prefix}${getMessageShortId(id)}`;
     const shown = [this.messageIdsByAgent.get(agentId), this.previewsByAgent.get(agentId)?.ids];
     // An exact (full) id wins; a short id matches only when one thread has it.
-    const byPrefix = new Set<string>();
+    const byPrefix = new Map<string, string>();
     for (const byTarget of shown) {
-      for (const [target, ids] of byTarget ?? []) {
-        if (!target.startsWith(prefix) || target === ownThread || !isThreadVisibleTarget(target)) continue;
+      for (const [key, ids] of byTarget ?? []) {
+        // A conversation's facts are filed under its id: name it by its own
+        // spelling (the Server's) when that is under the parent, never a typed alias first.
+        const spellings = this.spellingsOf(agentId, key);
+        if (spellings.includes(ownThread)) continue;
+        const target = spellings.find((name) => name.startsWith(prefix) && isThreadVisibleTarget(name));
+        if (!target) continue;
         for (const seen of ids) {
           const normalized = seen.toLowerCase();
           if (normalized === id) return target;
-          if (normalized.startsWith(id)) byPrefix.add(target);
+          if (normalized.startsWith(id) && !byPrefix.has(key)) byPrefix.set(key, target);
         }
       }
     }
-    return byPrefix.size === 1 ? [...byPrefix][0] : undefined;
+    return byPrefix.size === 1 ? [...byPrefix.values()][0] : undefined;
   }
 
   /** The scope for `contextId`; a new context id starts an empty one. */
@@ -562,7 +785,7 @@ export class AgentVisibleDeliveryLedger {
     if (contextId === undefined) return (target) => this.getMessageIdSet(agentId, target);
     const scope = this.contextScopeByAgent.get(agentId);
     if (!contextId || scope?.contextId !== contextId) return () => undefined;
-    return (target) => scope.ids.get(canonicalVisibleTarget(target));
+    return (target) => scope.ids.get(this.factKey(agentId, target));
   }
 
   private boundaryMap(agentId: string): Map<string, number> {
@@ -592,18 +815,19 @@ export class AgentVisibleDeliveryLedger {
   ): void {
     const scope = this.contextScope(agentId, contextId);
     for (const [target, bucket] of byTarget) {
+      const key = this.factKey(agentId, target);
       if (boundaryAdvancingTargets.has(target)) {
-        scope.boundaries.set(target, Math.max(scope.boundaries.get(target) ?? 0, bucket.maxSeq, bucket.boundarySeq));
+        scope.boundaries.set(key, Math.max(scope.boundaries.get(key) ?? 0, bucket.maxSeq, bucket.boundarySeq));
       }
       if (bucket.ids.size > 0) {
-        let ids = scope.ids.get(target);
+        let ids = scope.ids.get(key);
         if (!ids) {
           ids = new Set<string>();
-          scope.ids.set(target, ids);
+          scope.ids.set(key, ids);
         }
         for (const id of bucket.ids) ids.add(id);
       }
-      if (bucket.seqs.size > 0) addCappedExactSeqs(scope.exactSeqs, target, bucket.seqs);
+      if (bucket.seqs.size > 0) addCappedExactSeqs(scope.exactSeqs, key, bucket.seqs);
     }
   }
 

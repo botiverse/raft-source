@@ -1,3 +1,4 @@
+import { schedulePaidLifecycleForServer } from "./paidLifecycleService";
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, isNull, lte, or } from "drizzle-orm";
 import type { Database, DatabaseTransaction } from "../db/index";
@@ -68,6 +69,8 @@ export async function projectPaidSourceServerPlan(tx: DatabaseTransaction, serve
     const sink = planChangeSink;
     if (sink) void sink(serverId).catch(() => console.warn("[AppSumo] plan notification unavailable"));
   });
+  // A lifetime grant can change campaign eligibility while plan stays Pro.
+  schedulePaidLifecycleForServer(serverId);
   if (server.plan === plan) return;
   await tx.update(servers).set({ plan, planDowngradedAt: paid ? null : now, updatedAt: now }).where(eq(servers.id, serverId));
 }

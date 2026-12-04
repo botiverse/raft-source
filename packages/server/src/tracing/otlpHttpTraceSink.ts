@@ -1,4 +1,12 @@
-import type { CompletedTraceSpan, TraceAttributes, TraceLogEvent, TraceSink, TraceSpanKind, TraceStatus } from "@botiverse/raft-shared";
+import {
+  sanitizeTraceContentSafetyAttrs,
+  type CompletedTraceSpan,
+  type TraceAttributes,
+  type TraceLogEvent,
+  type TraceSink,
+  type TraceSpanKind,
+  type TraceStatus,
+} from "@botiverse/raft-shared";
 
 export type OtlpHttpTraceSinkFetch = (
   input: string | URL,
@@ -467,7 +475,9 @@ function toOtlpStatus(status: TraceStatus): OtlpSpan["status"] {
 }
 
 function compactAttributes(attrs: TraceAttributes): OtlpAttribute[] {
-  return Object.entries(attrs)
+  const sanitized = sanitizeTraceContentSafetyAttrs(attrs);
+  if (!sanitized) return [];
+  return Object.entries(sanitized)
     .map(([key, value]) => toOtlpAttribute(key, value))
     .filter((attr): attr is OtlpAttribute => attr !== null);
 }

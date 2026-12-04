@@ -8,7 +8,7 @@ import type { AuthStatus } from "@botiverse/oar";
 import { scriptedRuntime } from "@botiverse/oar/testing";
 import { getDriver } from "../drivers/index";
 import { harness, makeConfig, message, request, until } from "../testing/oarAgentHostHarness";
-import { CURSOR_SESSION_MIGRATED_TEXT, CURSOR_SIGN_IN_UNREADABLE_TEXT, type OarAgentHostDeps } from "./oarAgentHost";
+import { CURSOR_SESSION_MIGRATED_TEXT, CURSOR_SIGN_IN_UNREADABLE_TEXT, CURSOR_SIGNED_OUT_NO_CLI_TEXT, type OarAgentHostDeps } from "./oarAgentHost";
 import { cursorOarLaunch } from "./oarCursorLaunch";
 
 const CHILD_ENV = { HOME: "/home/me", PATH: "/raft-home/cli-transport/agent-1/launch/raft:/usr/bin", SHELL: "/bin/sh", SLOCK_AGENT_ID: "agent-1" };
@@ -22,6 +22,7 @@ const CURSOR_DEPS: Partial<OarAgentHostDeps> = {
   prepareLaunch: async (ctx) => cursorOarLaunch(ctx, { env: CHILD_ENV }),
   cursorSdkAvailable: () => true,
   cursorAuthStatus: signedIn,
+  cursorCliOnPath: () => true,
 };
 
 const cursorConfig = (overrides: Parameters<typeof makeConfig>[0] = {}) => makeConfig({ runtime: "cursor", ...overrides });
@@ -110,7 +111,7 @@ test("an SDK session the SDK will not resume starts a new SDK session here, neve
     // A fresh session's first input: the standing prompt ahead of the wake.
     const standing = String(getDriver("cursor").buildSystemPrompt({ ...cursorConfig(), runtimeContext: { agentId: "agent-1", workspacePath: path.join(h.dataDir, "agent-1") } }, "agent-1"));
     assert.ok(inputs[0]!.includes(standing));
-    await until(() => h.framesOf("agent:activity").some((frame) => frame.entries?.some((entry) => entry.kind === "system" && entry.text.includes(SDK_SESSION))), "the new session's Activity Log row");
+    await until(() => h.framesOf("agent:activity").some((frame) => frame.entries?.some((entry) => entry.kind === "system" && entry.title === "New Cursor session" && entry.text.includes(SDK_SESSION) && !entry.text.includes("Cursor CLI"))), "the new session's Activity Log row");
   } finally {
     await h.cleanup();
   }
@@ -155,6 +156,82 @@ test("an SDK that is not signed in hands the start back silently before anything
     assert.ok(h.events.some((event) => event.name === "daemon.agent.oar.fallback" && event.attrs.reason === "cursor_sdk_signed_out"));
     assert.deepEqual(h.framesOf("agent:session:invalidate"), [], "nothing moved: the CLI session is kept");
     assert.deepEqual(h.framesOf("agent:activity"), [], "silent");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+// #proj-runtime:#118: handing back would spawn a `cursor-agent` that is not
+// there (ENOENT, a crash the server's wake breaker counts). Teeth: drop the
+// `cursorCliPresent` check in `launch` -> RED.
+test("signed out with no Cursor CLI on this Computer: the start fails here, saying how to sign in (uncounted); signing in lets the next start run", async () => {
+  let status: AuthStatus = { kind: "logged_out", source: "no CURSOR_API_KEY and no Cursor SDK auth file" };
+  const looked: Array<{ agentId: string; cwd: string }> = [];
+  const h = await harness({
+    deps: {
+      ...CURSOR_DEPS,
+      cursorAuthStatus: async () => status,
+      cursorCliOnPath: (req, cwd) => { looked.push({ agentId: req.agentId, cwd }); return false; },
+    },
+  });
+  try {
+    const outcome = await h.host.start(request({ config: cursorConfig({ sessionId: CLI_SESSION }), wakeMessage: message("m-1") }));
+    assert.equal(outcome.kind, "fallback");
+    if (outcome.kind !== "fallback") return;
+    assert.equal(outcome.reason, "cursor_sdk_signed_out_no_cli");
+    assert.equal(outcome.failHere, CURSOR_SIGNED_OUT_NO_CLI_TEXT, "the router fails it instead of the legacy host crashing on a missing cursor-agent");
+    assert.equal(outcome.failHereReason, "runtime_signed_out", "not counted by the server's wake breaker");
+    assert.deepEqual(looked, [{ agentId: "agent-1", cwd: path.join(h.dataDir, "agent-1") }], "looked up where the driver would spawn it");
+    assert.equal(h.opened.length, 0);
+    assert.deepEqual(h.framesOf("agent:session:invalidate"), [], "nothing moved: the session is kept");
+
+    // Signed in (CURSOR_API_KEY added, or the SDK's login): the next start runs here, nothing to reset.
+    status = { kind: "logged_in", source: "Cursor.auth.status" };
+    h.waiting.set("agent-1", ["launch-2"]);
+    assert.deepEqual(await h.host.start(request({ launchId: "launch-2", config: cursorConfig({ sessionId: CLI_SESSION }), wakeMessage: message("m-2") })), { kind: "started" });
+    await until(() => h.opened.length === 1, "the SDK session opened");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("signed out with the Cursor CLI present, or a CLI lookup that throws: the start goes back to the driver as before", async () => {
+  for (const cursorCliOnPath of [() => true, () => { throw new Error("EACCES"); }]) {
+    const h = await harness({ deps: { ...CURSOR_DEPS, cursorAuthStatus: async () => ({ kind: "logged_out", source: "Cursor.auth.status" }), cursorCliOnPath } });
+    try {
+      const outcome = await h.host.start(request({ config: cursorConfig({ sessionId: CLI_SESSION }) }));
+      assert.equal(outcome.kind, "fallback");
+      if (outcome.kind !== "fallback") return;
+      assert.equal(outcome.reason, "cursor_sdk_signed_out");
+      assert.equal(outcome.failHere, undefined);
+      assert.equal(outcome.failHereReason, undefined);
+    } finally {
+      await h.cleanup();
+    }
+  }
+});
+
+// The CLI lookup is POSIX-only: a Windows start (should Cursor ever run on
+// the OAR host there) is never failed for a missing CLI and goes back to the
+// driver as before. Teeth: drop the win32 check in `cursorCliPresent` -> RED.
+test("signed out on Windows with no Cursor CLI anywhere on PATH: the start goes back to the driver, not failed", async () => {
+  let looked = 0;
+  const h = await harness({
+    deps: {
+      ...CURSOR_DEPS,
+      platform: "win32",
+      cursorAuthStatus: async () => ({ kind: "logged_out", source: "Cursor.auth.status" }),
+      cursorCliOnPath: () => { looked += 1; return false; },
+    },
+  });
+  try {
+    const outcome = await h.host.start(request({ config: cursorConfig({ sessionId: CLI_SESSION }) }));
+    assert.equal(outcome.kind, "fallback");
+    if (outcome.kind !== "fallback") return;
+    assert.equal(outcome.reason, "cursor_sdk_signed_out");
+    assert.equal(outcome.failHere, undefined);
+    assert.equal(outcome.failHereReason, undefined);
+    assert.equal(looked, 0, "no POSIX lookup on Windows");
   } finally {
     await h.cleanup();
   }
@@ -249,13 +326,16 @@ test("an SDK session that failed to resume for another reason than not-found fai
   }
 });
 
-test("a resumed Cursor session's first input carries no runtime note", async () => {
+test("a resumed Cursor session's first input carries no runtime note and does not repeat the standing prompt", async () => {
   const h = await harness({ deps: CURSOR_DEPS });
   try {
     assert.deepEqual(await h.host.start(request({ config: cursorConfig({ sessionId: SDK_SESSION }), wakeMessage: message("m-1") })), { kind: "started" });
     await until(() => h.inputs.length > 0, "first input");
     assert.equal(h.opened[0]!.options.resume, SDK_SESSION);
     assert.equal(h.inputs[0]!.includes("<raft-runtime-note>"), false);
+    const workspace = path.join(h.dataDir, "agent-1");
+    const standing = String(getDriver("cursor").buildSystemPrompt({ ...cursorConfig({ sessionId: SDK_SESSION }), runtimeContext: { agentId: "agent-1", workspacePath: workspace } }, "agent-1"));
+    assert.equal(h.inputs[0]!.includes(standing), false, "a resumed Cursor session must not get the standing prompt prepended twice");
   } finally {
     await h.cleanup();
   }

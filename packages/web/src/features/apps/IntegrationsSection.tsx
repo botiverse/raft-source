@@ -1,6 +1,5 @@
 import { AppSetupFields, AppSetupPanel } from "../../components/integrations/AppSetup";
 import { AppWhenToUseField } from "../../components/settings/AppWhenToUseField";
-import { ConnectedAppShareLinks } from "../../components/settings/ConnectedAppShareLinks";
 import {
   Checkbox,
   Textarea,
@@ -14,21 +13,19 @@ import {
   SelectTrigger,
   SelectValue,
   Separator,
+  Text,
   TextLink,
+  helperText,
 } from "@botiverse/raft-ui";
-import Tooltip from "../../components/ui/Tooltip";
-import { useCallback, useState, useEffect, useEffectEvent, useMemo, useRef } from "react";
+import { Fragment, useCallback, useState, useEffect, useEffectEvent, useMemo, useRef } from "react";
 import type { ChangeEvent, FormEvent, ReactNode } from "react";
-import { useLocation } from "react-router-dom";
+import { Link as RouterLink, useLocation } from "react-router-dom";
 import { notifyAppPermissionUpdatesChanged } from "../../components/layout/useAppPermissionUpdates";
 import {
-  Check,
-  Copy,
   AlertTriangle,
   Trash2,
   Upload,
   Blocks,
-  Pencil,
   RefreshCw,
   AppWindow,
 } from "lucide-react";
@@ -47,7 +44,6 @@ import { useServerStore } from "../../store/serverStore";
 import { useMobileBack } from "../../hooks/useAppNavigate";
 import { useServerPermissions } from "../../hooks/useServerPermissions";
 import ConfirmDialog from "../../components/ConfirmDialog";
-import { showToast } from "../../components/toastBridge";
 import Banner from "../../components/ui/Banner";
 import { FormDialog } from "../../components/ui/FormDialog";
 import { DialogCommit } from "../../components/ui/NarrowDialog";
@@ -55,16 +51,18 @@ import api from "../../api/client";
 import { appPermissionsChangedCurrentSet, expectedAppPermissionsBody, isAppPermissionsChangedError, isExpectedPermissionsRequiredError } from "../../lib/appPermissionExpectation";
 import { useIntl } from "react-intl";
 import PanelHeader from "../../components/ui/PanelHeader";
-import SectionEyebrow from "../../components/ui/SectionEyebrow";
+import { RowExpandAction } from "../../components/layout/RowExpandAction";
+import { CONVERSATION } from "../../components/layout/rowPlan";
 import SectionHeader from "../../components/ui/SectionHeader";
 import FormField from "../../components/ui/FormField";
 import { ConnectedAppLogo } from "../../components/settings/ConnectedAppLogo";
 import {
   DEFAULT_DECLARED_OAUTH_SCOPES,
+  editorAllowedScopesToSave,
   normalizeDeclaredOAuthScopes,
 } from "../../lib/oauthScopePresentation";
 import type { RaftOAuthScopeId } from "../../lib/oauthScopePresentation";
-import { APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY, useServerFeatureFlag } from "../../store/serverFeatureFlags";
+import { APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY, MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY, useServerFeatureFlag } from "../../store/serverFeatureFlags";
 import {
   appTextChangedCurrent,
   clientPromptTextPath,
@@ -73,7 +71,7 @@ import {
 } from "../../lib/appPromptText";
 import type { AppPromptTextFields } from "../../lib/appPromptText";
 import { readMarketplaceRecords } from "../../lib/marketplaceRecords";
-import { LinkPreviewAppChoice, LinkPreviewConsentsRow } from "../../components/settings/LinkPreviewConsents";
+import { LinkPreviewAppSwitch } from "../../components/settings/LinkPreviewConsents";
 import { DeveloperPromptTextPanel } from "../../components/settings/AppPromptTextPanels";
 import type { ConnectedAppsTab } from "../../components/settings/SettingsSegmentedControls";
 import {
@@ -86,17 +84,13 @@ import {
 import { isSecondFactorStepUpCancelled, withSecondFactorStepUp } from "../../components/settings/secondFactorStepUp";
 import {
   ConnectedAppBotLinkNotInstalledNotice,
-  ConnectedAppBotPendingBanner,
   ConnectedAppBotRemoveDialog,
-  ConnectedAppBotSection,
+  ConnectedAppBotRow,
   APP_BOT_HANDLE_CONFLICT,
 } from "../../components/settings/ConnectedAppBot";
 import type { AppBotOffer } from "../../components/settings/ConnectedAppBot";
 import { useProfileStore } from "../../store/profileStore";
-import { McpAppEditor } from "../../components/settings/mcpApps/McpAppEditor";
 import { RegisterAppMenu } from "../../components/settings/mcpApps/RegisterAppMenu";
-import { mcpAppErrorMessage, profilePayload } from "../../components/settings/mcpApps/mcpAppApi";
-import type { McpAppView } from "../../components/settings/mcpApps/mcpAppApi";
 import { AppsToolbar } from "../../components/apps/AppsToolbar";
 import { AppsNoMatchState } from "../../components/apps/AppsListParts";
 import { AppsRecommendedSection } from "../../components/apps/AppsRecommendedSection";
@@ -115,16 +109,16 @@ import {
 import type {
   AppNotificationSelection,
   AppNotificationsDeveloperState,
+  AppNotificationsInstallationState,
 } from "../../components/settings/AppNotificationsControls";
 import { renderSelectItems } from "../settings/shared/renderSelectItems";
-import type { IntegrationOverviewItem, MarketplaceOAuthClientRecord, OAuthClientRecord } from "./connected-apps/oauthClientRecords";
+import type { MarketplaceOAuthClientRecord, OAuthClientRecord } from "./connected-apps/oauthClientRecords";
 import type { ConnectedAppCategory, ConnectedAppListing, InstalledConnectedApp, ServerRegisteredApp } from "./connected-apps/connectedAppTypes";
 import {
   canDeleteSourceOwnedConnectedApp,
   canEditSourceOwnedConnectedApp,
   canRequestOfflineSourceOwnedConnectedApp,
   connectedAppDistributionStatus,
-  sourceOwnedConnectedAppStatusHint,
 } from "./connected-apps/connectedAppStatus";
 import { CONNECTED_APP_CATEGORY_LABEL_ID, CONNECTED_APP_PUBLISH_CATEGORY_OPTIONS } from "./connected-apps/connectedAppCatalog";
 import { getDomainFromUrl } from "./connected-apps/getDomainFromUrl";
@@ -139,13 +133,21 @@ import { emptyAppNotificationState } from "./connected-apps/emptyAppNotification
 import { AppNotificationsLabel } from "./connected-apps/AppNotificationsLabel";
 import { ConnectedAppEditorSection } from "./connected-apps/ConnectedAppEditorSection";
 import { ConnectedAppLinkPreviewReadOnlyBanner } from "./connected-apps/ConnectedAppLinkPreviewReadOnlyBanner";
-import { ConnectedAppEditorActionRow } from "./connected-apps/ConnectedAppEditorActionRow";
 import { ConnectedAppCardButtonsSection, InstalledAppCardButtons } from "./connected-apps/ConnectedAppCardButtonsSection";
 import { ConnectedAppUrlLink } from "./connected-apps/ConnectedAppUrlLink";
-import { OAuthScopeSummaryPanel } from "./connected-apps/OAuthScopeSummaryPanel";
 import { ConnectedAppDetailSection } from "./connected-apps/ConnectedAppDetailSection";
 import { DeclaredScopesPicker } from "./connected-apps/DeclaredScopesPicker";
-import { ConnectedAppDetailModal } from "./connected-apps/ConnectedAppDetailModal";
+import { ConnectedAppDetail } from "./connected-apps/ConnectedAppDetail";
+import { AppDetailHostContext, useAppDetailPlacement } from "./connected-apps/appDetailHost";
+import { InstalledAppInformation, InstalledAppIntro, InstalledAppPrivacy } from "./InstalledAppPrivacy";
+import { AppProfileFields } from "./AppProfileFields";
+import { AppRemoveDialog } from "./AppRemoveDialog";
+import { AppRemoveSection } from "./AppRemoveSection";
+import { appRemoveLines, cardButtonsRespond } from "./appRemoveLines";
+import { appProfileChanges, appProfileDraft, useAppProfileDraft } from "./appProfileDraft";
+import type { InstalledAppAccess } from "./InstalledAppPrivacy";
+import { ConnectedAppAgentToolsRow, ConnectedAppInRaftGroup, ConnectedAppInRaftSection } from "./connected-apps/ConnectedAppInRaftSection";
+import { InstalledAppAgentAccess } from "./InstalledAppAgentAccess";
 import { useMarketplaceListingsTotal } from "./useMarketplaceListingsTotal";
 import { useAppBotLink } from "./useAppBotLink";
 import { useInstalledAppBot } from "./useInstalledAppBot";
@@ -161,8 +163,23 @@ import { DiscoverAppsList } from "./DiscoverAppsList";
 import { DiscoverServiceDetail } from "./DiscoverServiceDetail";
 import { MarketplaceInstallConfirm } from "./MarketplaceInstallConfirm";
 import { MarketplaceListingDetail } from "./MarketplaceListingDetail";
+import { useMcpAppDetails } from "./useMcpAppDetails";
 import { useDiscoverDetail } from "./useDiscoverDetail";
 import type { ListingDialogKind } from "./useDiscoverDetail";
+import { useAppDetailFromAddress, useOpenAppDetail } from "./useOpenAppDetail";
+import type { OpenAppDetail } from "./useOpenAppDetail";
+import { useAuthStore } from "../../store/authStore";
+import { ClientSecretReveal } from "./ClientSecretReveal";
+import { AppEditorShareRows } from "./AppEditorShareRows";
+import { AppClientSecretRow, AppDeleteRow, AppRequestOfflineRow } from "./AppEditorLifecycleRows";
+import { OwnAppTabsList } from "./OwnAppTabsList";
+import { isOwnAppTab, ownAppNotice, ownAppTabSaves } from "./ownAppTabs";
+import type { OwnAppTab } from "./ownAppTabs";
+
+const NO_MCP_APPS: readonly McpAppListItem[] = [];
+
+/** The form an App built here's tabs edit (D22): its Save sits in the detail's footer, outside the form. */
+const OWN_APP_FORM_ID = "connected-app-own-form";
 
 /**
  * The server's Apps in two scopes: Yours (every App this Server has: Raft
@@ -181,6 +198,10 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
   const canManage = capabilities.manageIntegrations;
   // Off: every Connected Apps surface stays exactly as before.
   const promptTextConsent = useServerFeatureFlag(APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY).enabled;
+  // MCP App accounts (RFC 087, R15): a member opens an MCP App's detail, read-only but for their own
+  // accounts. Off: only App managers open it, as before.
+  const mcpPersonalAccounts = useServerFeatureFlag(MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY);
+  const canOpenMcpApps = mcpPersonalAccounts.enabled || canManage;
   // Self-built apps whose agent prompt text this Server hasn't confirmed, by
   // app row id. Marketplace rows carry their own promptTextConfirmationRequired.
   const [textConfirmationByClientId, setTextConfirmationByClientId] = useState<Record<string, boolean>>({});
@@ -200,25 +221,31 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
   const [marketplaceReloadKey, setMarketplaceReloadKey] = useState(0);
   // The first load of this server's Apps failed: a Retry, not an empty list.
   const [loadFailed, setLoadFailed] = useState(false);
-  // The Raft App listing that is open, and as what: its details, or the
-  // install confirmation a card's Add opened. One state, so every open and
-  // close sets both, and a later open (a link's ?marketplace_app=) is never
-  // shown as an earlier confirmation.
-  const [listingDialog, setListingDialog] = useState<{ kind: ListingDialogKind; listing: ConnectedAppListing } | null>(null);
+  // The App whose details are open (one at a time) and its address on the Apps page (useOpenAppDetail).
+  const {
+    openDetail, setOpenDetail, listingDialog, setListingDialog, openAppKey, addressed,
+    detailTarget, detailKey, openAddress, closeAddress, leaveAddress, closeDetail, leaveDetail,
+  } = useOpenAppDetail(variant);
   const selectedListing = listingDialog?.listing ?? null;
-  // The installed App whose detail is open, and whether the bot add link
-  // (?app_bot=) opened it: one state, so every open and close sets both.
-  const [installedDetail, setInstalledDetail] = useState<{ app: InstalledConnectedApp; fromLink: boolean } | null>(null);
-  const selectedInstalledApp = installedDetail?.app ?? null;
+  const installedDetail = openDetail?.kind === "installed" ? openDetail : null;
+  // The open installed App's installation as Approve update last read it: what its Privacy card lists.
+  const [installedAccess, setInstalledAccess] = useState<{ appId: string; access: InstalledAppAccess } | null>(null);
+  // An App built here, for the people who can change it: the tab its detail shows (D22), for this opening only;
+  // and the opening whose tabs the editor's form was filled for (the first time a tab after Overview opens).
+  const [ownTab, setOwnTab] = useState<{ detail: OpenAppDetail; tab: OwnAppTab } | null>(null);
+  const [inlineFilledFor, setInlineFilledFor] = useState<OpenAppDetail | null>(null);
+  // A changed card-button endpoint is approved in Approve update and shown in
+  // the Card buttons section (RFC 076 §17): an approve that re-allowed it reads
+  // Card buttons again, and an allow or withdraw there reads Approve update
+  // again, each in place.
+  const [installedReads, setInstalledReads] = useState({ permissions: 0, cardButtons: 0 });
   const [marketplaceClients, setMarketplaceClients] = useState<MarketplaceOAuthClientRecord[]>([]);
   const [clients, setClients] = useState<OAuthClientRecord[]>([]);
-  const [integrationOverview, setIntegrationOverview] = useState<IntegrationOverviewItem[]>([]);
   // MCP Apps come from their own list; a failure there must not take the OAuth Apps down with it.
   const [mcpApps, setMcpApps] = useState<McpAppListItem[]>([]);
   const [mcpAppsError, setMcpAppsError] = useState(false);
-  // Add App ▸ Add a Custom MCP App (`appId: null`), an MCP App opened from its
-  // row, or one just installed from the Marketplace (opened on Connections).
-  const [mcpEditor, setMcpEditor] = useState<{ appId: string | null; initialSection?: "connections" } | null>(null);
+  // Read once (or failed): an MCP App's address opens only then.
+  const [mcpAppsLoaded, setMcpAppsLoaded] = useState(false);
   // This server's Apps have been read once: until then the lists show rows
   // that stand in for them, not an empty state.
   const [loaded, setLoaded] = useState(false);
@@ -241,6 +268,7 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
   const [clientDescription, setClientDescription] = useState("");
   const [clientWhenToUse, setClientWhenToUse] = useState("");
   const [clientHomepageUrl, setClientHomepageUrl] = useState("");
+  const { draft: clientProfile, setDraft: setClientProfile, errors: clientProfileErrors, invalid: clientProfileInvalid } = useAppProfileDraft(formatMessage);
   const [clientReturnUrl, setClientReturnUrl] = useState("");
   const [clientAgentManifestUrl, setClientAgentManifestUrl] = useState("");
   const [clientSetupRequired, setClientSetupRequired] = useState(false);
@@ -262,22 +290,13 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
     setError("");
     setLoadFailed(false);
     try {
-      const [clientsRes, nextMarketplaceClients, overviewRes] = await Promise.all([
+      const [clientsRes, nextMarketplaceClients] = await Promise.all([
         api.get("/integrations/clients"),
         // Through the cache the install card's dialog reads too (always a new read here).
         readMarketplaceRecords({ fresh: true }),
-        api.get("/integrations/overview"),
       ]);
       setClients(clientsRes.data);
       setMarketplaceClients(nextMarketplaceClients);
-      const requestedMarketplaceId = new URLSearchParams(window.location.search).get("marketplace_app")?.trim();
-      if (requestedMarketplaceId) {
-        const requestedListing = nextMarketplaceClients
-          .filter((app) => isMarketplaceTabClient(app, serverId))
-          .map((client) => mapClientToMarketplaceApp(client, formatMessage))
-          .find((app) => app.id === requestedMarketplaceId || app.clientId === requestedMarketplaceId);
-        if (requestedListing) setListingDialog({ kind: "detail", listing: requestedListing });
-      }
       // Keep an open detail modal in sync with the reloaded rows — e.g. a
       // permission-update approve must drop the pending badge instead of
       // showing a stale snapshot of the pre-review listing.
@@ -288,14 +307,13 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
           .find((app) => app.id === open.listing.id || app.clientId === open.listing.clientId);
         return fresh ? { ...open, listing: fresh } : null;
       });
-      setIntegrationOverview(overviewRes.data);
       // An install, an uninstall or an approval changes the Marketplace's rows too.
       setMarketplaceReloadKey((key) => key + 1);
       setLoaded(true);
     } catch {
       setLoadFailed(true);
     }
-  }, [formatMessage, serverId]);
+  }, [formatMessage, serverId, setListingDialog]);
 
   const loadMcpApps = useCallback(async () => {
     if (!serverId) return;
@@ -306,6 +324,8 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
     } catch {
       setMcpApps([]);
       setMcpAppsError(true);
+    } finally {
+      setMcpAppsLoaded(true);
     }
   }, [serverId]);
 
@@ -359,6 +379,7 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
     setClientDescription("");
     setClientWhenToUse("");
     setClientHomepageUrl("");
+    setClientProfile(appProfileDraft(null));
     setClientReturnUrl("");
     setClientAgentManifestUrl("");
     setClientSetupRequired(false); setClientSetupUrl(""); setClientSetupDescription("");
@@ -369,7 +390,7 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
     setAppNotificationConfigurationOpen(false);
     setClientCategory("Other");
     setClientEnableBot(false);
-  }, []);
+  }, [setClientProfile]);
 
   const openRegisterDrawer = useCallback(() => {
     setEditingClient(null);
@@ -414,13 +435,15 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
     && !editingClient.official
     && (editingClient.publishStatus === "private" || editingClient.publishStatus === "rejected");
 
-  const beginEditClient = useCallback((client: OAuthClientRecord) => {
+  // The editor's form from the App's record: the editor dialog's, or an App built here's tabs'.
+  const fillEditor = useCallback((client: OAuthClientRecord) => {
     setEditingClient(client);
     setClientName(client.name);
     setClientId(client.clientId);
     setClientDescription(client.description ?? "");
     setClientWhenToUse(client.whenToUse ?? "");
     setClientHomepageUrl(client.homepageUrl ?? "");
+    setClientProfile(appProfileDraft(client));
     setClientReturnUrl(client.returnUrl ?? "");
     setClientAgentManifestUrl(client.agentManifestUrl ?? "");
     setClientSetupRequired(Boolean(client.setupUrl)); setClientSetupUrl(client.setupUrl ?? ""); setClientSetupDescription(client.setupDescription ?? "");
@@ -430,15 +453,18 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
     setAppNotificationConfigurationOpen(false);
     setClientCategory(client.category);
     setClientEnableBot(client.enableBot === true);
+    setSecretCopied(false);
+    void loadAppNotificationState(client.id);
+  }, [loadAppNotificationState, setClientProfile]);
+  const beginEditClient = useCallback((client: OAuthClientRecord) => {
+    fillEditor(client);
     if (createdSecretClientId !== client.id) {
       setCreatedSecret(null);
       setCreatedSecretClientId(null);
     }
-    setSecretCopied(false);
     setError("");
-    void loadAppNotificationState(client.id);
     setShowRegisterDrawer(true);
-  }, [createdSecretClientId, loadAppNotificationState]);
+  }, [createdSecretClientId, fillEditor]);
 
   const closeRegisterDrawer = useCallback(() => {
     setShowRegisterDrawer(false);
@@ -500,7 +526,7 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
 
   const handleSaveClient = useCallback(async (event: FormEvent) => {
     event.preventDefault();
-    if (!serverId) return;
+    if (!serverId || clientProfileInvalid) return; // An invalid profile field says what to change under it.
     if (isAppWhenToUseTooLong(clientWhenToUse)) {
       setError(formatMessage({ id: "settings.connectedApps.whenToUseTooLong" }, { limit: APP_WHEN_TO_USE_MAX_CODE_POINTS }));
       return;
@@ -519,12 +545,12 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
           name: clientName,
           description: clientDescription || null,
           whenToUse: clientWhenToUse || null,
-          homepageUrl: clientHomepageUrl || null,
+          homepageUrl: clientHomepageUrl || null, ...appProfileChanges(clientProfile, editingClient),
           returnUrl: clientReturnUrl || null,
           agentManifestUrl: clientAgentManifestUrl || null,
           setupUrl: clientSetupRequired ? clientSetupUrl : null,
           setupDescription: clientSetupRequired ? clientSetupDescription : null,
-          allowedScopes: clientAllowedScopes,
+          allowedScopes: editorAllowedScopesToSave(clientAllowedScopes, editingClient.allowedScopes),
           category: clientCategory,
           enableBot: clientEnableBot,
           // A new client id for an unpublished App (RFC 084); unchanged it does nothing on the server.
@@ -532,10 +558,11 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
           ...(clientKeyEditable && clientId.trim() ? { clientId: clientId.trim() } : {}),
         });
         applyUpdatedClient(data);
-        if (appNotificationState && appNotificationRequestChanged()) {
-          await saveAppNotificationPermissions(editingClient.id);
-        }
-        closeRegisterDrawer();
+        const notificationsChanged = appNotificationState && appNotificationRequestChanged();
+        if (notificationsChanged) await saveAppNotificationPermissions(editingClient.id);
+        // The dialog closes; an App built here's tab stays, its form now what was saved.
+        if (showRegisterDrawer) closeRegisterDrawer();
+        else if (notificationsChanged) void loadAppNotificationState(editingClient.id);
       } else {
         // Registering creates the app's first client secret: a fresh second step.
         const { data } = await withSecondFactorStepUp(() => api.post("/integrations/clients", {
@@ -543,7 +570,7 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
           clientId: clientId || undefined,
           description: clientDescription || undefined,
           whenToUse: clientWhenToUse || undefined,
-          homepageUrl: clientHomepageUrl || undefined,
+          homepageUrl: clientHomepageUrl || undefined, ...appProfileChanges(clientProfile, null),
           returnUrl: clientReturnUrl || undefined,
           agentManifestUrl: clientAgentManifestUrl || undefined,
           setupUrl: clientSetupRequired ? clientSetupUrl : undefined,
@@ -587,16 +614,16 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
     clientEnableBot,
     clientHomepageUrl,
     clientId,
-    clientName,
+    clientName, clientProfile, clientProfileInvalid,
     clientReturnUrl,
     clientWhenToUse,
     closeRegisterDrawer,
     editingClient,
     formatMessage,
-    load,
+    load, loadAppNotificationState,
     resetForm,
     saveAppNotificationPermissions,
-    serverId,
+    serverId, showRegisterDrawer,
   ]);
 
   const handleCopyCreatedSecret = useCallback(async () => {
@@ -669,16 +696,19 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
   }, [applyUpdatedClient, editingClient, formatMessage]);
 
   const editingClientId = editingClient?.id;
-  // Card buttons (RFC 076 §17, #proj-apps:#73), read while the editor is open; the installed App's page has its own.
-  const cardButtons = useOwnServerCardButtons(showRegisterDrawer && editingClient ? editingClient.id : null);
-  const cardButtonsShown = !!cardButtons.view;
+  const deletedAppDetailOpen = installedDetail?.app.id;
   const handleDeleteClient = useCallback(async (client: ServerRegisteredApp) => {
     await api.delete(`/integrations/clients/${client.id}`);
     setClients((items) => items.filter((item) => item.id !== client.id));
     if (editingClientId === client.id) {
       closeRegisterDrawer();
     }
-  }, [closeRegisterDrawer, editingClientId]);
+    // Deleted from its own detail's Sharing tab: the detail closes with it.
+    if (deletedAppDetailOpen === client.id) {
+      closeDetail();
+      void load();
+    }
+  }, [closeDetail, closeRegisterDrawer, deletedAppDetailOpen, editingClientId, load]);
 
   const handleRequestPublish = useCallback(async (client: ServerRegisteredApp) => {
     if (isAppWhenToUseTooLong(clientWhenToUse)) {
@@ -692,10 +722,10 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
         name: clientName,
         description: clientDescription || null,
         whenToUse: clientWhenToUse || null,
-        homepageUrl: clientHomepageUrl || null,
+        homepageUrl: clientHomepageUrl || null, ...appProfileChanges(clientProfile, client),
         returnUrl: clientReturnUrl || null,
         agentManifestUrl: clientAgentManifestUrl || null,
-        allowedScopes: clientAllowedScopes,
+        allowedScopes: editorAllowedScopesToSave(clientAllowedScopes, client.allowedScopes),
         category: clientCategory,
         enableBot: clientEnableBot,
       });
@@ -714,7 +744,7 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
     clientEnableBot,
     clientDescription,
     clientHomepageUrl,
-    clientName,
+    clientName, clientProfile,
     clientReturnUrl,
     clientWhenToUse,
     formatMessage,
@@ -757,7 +787,7 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
     (listingId: string) => (installBotChoice?.listingId === listingId ? installBotChoice.checked : true),
     [installBotChoice],
   );
-  const handleInstallMarketplaceApp = useCallback(async (listing: ConnectedAppListing) => {
+  const handleInstallMarketplaceApp = useCallback(async (listing: ConnectedAppListing, agentAccess?: ConnectedAppListing["agentAccessDefault"]) => {
     setSavingClientId(listing.id);
     setError("");
     try {
@@ -769,12 +799,18 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
           // Installing also confirms the agent prompt text shown in the detail.
           ...(promptTextConsent ? expectedTextRevisionBody(listing.promptTextRevisionId) : {}),
           // Unchecked declines the bot here ("revoked"), so this Server isn't asked again.
-          ...(listing.bot ? { bot: installWithBot(listing.id) } : {}),
+          ...(listing.bot ? { bot: installWithBot(listing.id) } : {}), ...(agentAccess ? { agentAccess } : {}),
         },
       ), "appAccess");
-      // Its setup step is in its details; with none, it closes.
-      setListingDialog(listing.setupUrl ? { kind: "detail", listing: { ...listing, installed: true } } : null);
+      // Its setup step is in its details (with their address); with none, or added for selected agents (below), it closes.
+      if (listing.setupUrl && agentAccess !== "selected") {
+        setListingDialog({ kind: "detail", listing: { ...listing, installed: true } });
+        if (addressed) openAddress({ kind: "marketplace", id: listing.id });
+      } else {
+        closeDetail();
+      }
       await load();
+      if (agentAccess === "selected") openAddress({ kind: "installed", id: listing.id }); // On its agent list (#proj-apps:#102).
       // The install went through; only the bot didn't join (its handle is taken).
       if (listing.bot && data?.warnings?.includes(APP_BOT_HANDLE_CONFLICT)) {
         setError(formatMessage({ id: "settings.connectedApps.appIdentity.handleConflict" }, { handle: listing.bot.handle }));
@@ -814,16 +850,15 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
     } finally {
       setSavingClientId(null);
     }
-  }, [formatMessage, installWithBot, load, marketplaceClients, promptTextConsent]);
+  }, [addressed, closeDetail, openAddress, formatMessage, installWithBot, load, marketplaceClients, promptTextConsent, setListingDialog]);
 
   const handleUninstallMarketplaceApp = useCallback(async (app: InstalledConnectedApp | ConnectedAppListing) => {
     setSavingClientId(app.id);
     setError("");
     try {
       await api.delete(`/integrations/marketplace/${app.id}/install`);
-      setListingDialog(null);
-      // Asked from the installed detail: it closes with the App gone.
-      setInstalledDetail((open) => (open?.app.id === app.id ? null : open));
+      // Asked from its details (installed, or its listing): they close with the App gone.
+      closeDetail();
       setMarketplaceUninstallTarget(null);
       await load();
     } catch (err: any) {
@@ -831,18 +866,9 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
     } finally {
       setSavingClientId(null);
     }
-  }, [formatMessage, load]);
+  }, [closeDetail, formatMessage, load]);
 
   const registeredApps = clients.map(mapClientToRegisteredApp);
-  const grantedScopesByClientId = integrationOverview
-    .filter((item) => item.type === "active" && !item.revokedAt)
-    .reduce((map, item) => {
-      const current = map.get(item.clientId) ?? new Set<string>();
-      item.scopes.forEach((scope) => current.add(scope));
-      map.set(item.clientId, current);
-      return map;
-    }, new Map<string, Set<string>>());
-  const grantedScopesForClient = (id: string) => Array.from(grantedScopesByClientId.get(id) ?? []);
   const editableSourceOwnedClientIds = new Set(registeredApps
     .filter((app) => app.appType === "server_local" || (app.appType === "third_party_global" && canEditSourceOwnedConnectedApp(app.status)))
     .map((app) => app.id));
@@ -871,17 +897,20 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
       category: app.category,
       publishStatus: app.publishStatus ?? null,
       allowedScopes: app.allowedScopes,
-      grantedScopes: grantedScopesForClient(app.id),
       promptTextConfirmationRequired: promptTextConsent && app.promptTextConfirmationRequired === true,
       permissionApprovalRequired: app.permissionApprovalRequired === true,
       needsAdminReview: app.needsAdminReview === true,
       bot: app.bot,
+      agentAccess: app.agentAccess,
+      whenToUse: app.whenToUse ? renderMarketplaceText("when_to_use", app.whenToUse) : null,
+      dataAccessSummary: app.dataAccessSummary ? renderMarketplaceText("data_access", app.dataAccessSummary) : null, privacyPolicyUrl: app.privacyPolicyUrl, supportUrl: app.supportUrl, examples: app.examples?.map((example) => renderMarketplaceText("example", example)),
+      updatedAt: app.updatedAt,
     })),
     ...registeredApps.filter((app) => editableSourceOwnedClientIds.has(app.id)).map((app) => ({
       id: app.id,
       clientId: app.clientId,
       name: app.name,
-      developer: formatMessage({ id: "settings.connectedApps.thisServer" }),
+      developer: current?.name || formatMessage({ id: "settings.connectedApps.thisServer" }),
       description: app.description,
       homepageUrl: app.homepageUrl,
       setupUrl: app.setupUrl, setupDescription: app.setupDescription,
@@ -896,7 +925,6 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
       category: app.category,
       publishStatus: app.status,
       allowedScopes: app.allowedScopes,
-      grantedScopes: grantedScopesForClient(app.id),
       sourceClientId: app.id,
       promptTextConfirmationRequired: promptTextConsent && textConfirmationByClientId[app.id] === true,
       // This Server's own installation of its App: the same list row (and
@@ -906,12 +934,30 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
       needsAdminReview: app.needsAdminReview === true
         || marketplaceClients.some((client) => client.id === app.id && client.needsAdminReview === true),
       bot: app.bot,
+      agentAccess: app.agentAccess,
+      whenToUse: app.whenToUse,
+      dataAccessSummary: app.dataAccessSummary, privacyPolicyUrl: app.privacyPolicyUrl, supportUrl: app.supportUrl, examples: app.examples,
+      updatedAt: app.updatedAt,
     })),
   ];
   // What is installed here (Apps v4 D3): another Server's App, or one built
   // here once this Server has installed it. These open the installed detail.
   const installedApps = connectedAppEntries.filter((app) => !app.editable || app.installedHere === true);
   const permissionUpdatesCount = installedApps.filter((app) => app.permissionApprovalRequired).length;
+  // The open installed App: as it opened, or, for an App built here, as the list now has it (a save on its tabs shows at once).
+  const openedApp = installedDetail?.app ?? null;
+  const selectedInstalledApp = openedApp?.editable ? connectedAppEntries.find((app) => app.id === openedApp.id) ?? openedApp : openedApp;
+  // An App built here, opened by someone who can change it (as the old Edit): its editor is on its tabs (D22).
+  const ownEditClient = canManage && selectedInstalledApp?.editable
+    ? clients.find((client) => client.id === (selectedInstalledApp.sourceClientId ?? selectedInstalledApp.id)) ?? null
+    : null;
+  // Its form is filled from the App's record when a tab after Overview first opens (Overview reads nothing more), for
+  // this opening; while the editor dialog has the form (a new App), or once it closed, the detail is on Overview.
+  const inlineEditing = ownEditClient !== null && !showRegisterDrawer && inlineFilledFor === installedDetail && editingClient?.id === ownEditClient.id;
+  const shownOwnTab: OwnAppTab = inlineEditing && ownTab && ownTab.detail === installedDetail ? ownTab.tab : "overview";
+  // Card buttons (RFC 076 §17, #proj-apps:#73), read while the editor is open; the installed App's page has its own.
+  const cardButtons = useOwnServerCardButtons((showRegisterDrawer || inlineEditing) && editingClient ? editingClient.id : null);
+  const cardButtonsShown = !!cardButtons.view;
   // Yours: every App this Server has, once each (today's Installed and
   // Developer lists merged), those that need someone first.
   const appViewContext = useMemo(() => ({ serverId, canManage, promptTextConsent }), [canManage, promptTextConsent, serverId]);
@@ -926,7 +972,7 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
     context: appViewContext,
   });
   const filteredYoursApps = filterYoursApps(yoursApps, filters.search, filters.origin);
-  // "Internal · made by": from the Server's people already read, no request of its own.
+  // "Built in-house · by": from the Server's people already read, no request of its own.
   const members = useServerStore((s) => s.members);
   const makerNames = useMemo(() => appMakerNames(members), [members]);
   const yoursCount = yoursApps.length;
@@ -957,32 +1003,7 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
     offlineRequestTarget,
     marketplaceUninstallTarget,
   );
-  const renderClientSecretReveal = () => {
-    if (!createdSecret) return null;
-    return (
-      <div className="stack-y-2 rounded-container bg-success-soft p-3">
-        <SectionEyebrow as="div">{formatMessage({ id: "settings.connectedApps.clientSecret" })}</SectionEyebrow>
-        <div className="text-callout text-foreground">{formatMessage({ id: "settings.connectedApps.secretOnce" })}</div>
-        <div className="flex items-center gap-2">
-          <div className="min-w-0 flex-1 break-all rounded-control border border-line-hairline bg-layer-card px-2.5 py-1.5 font-mono text-mono-meta text-foreground">{createdSecret}</div>
-          <Tooltip content={secretCopied ? formatMessage({ id: "settings.connectedApps.copiedSecret" }) : formatMessage({ id: "settings.connectedApps.copySecret" })}>
-          <Button
-            variant="outline" size="icon-md"
-            type="button"
-            onClick={handleCopyCreatedSecret}
-            className="shrink-0"
-            data-testid="connected-app-secret-copy-button"
-            data-slot="button"
-            aria-live="polite"
-            aria-label={secretCopied ? formatMessage({ id: "settings.connectedApps.copiedSecret" }) : formatMessage({ id: "settings.connectedApps.copySecret" })}
-          >
-            {secretCopied ? <Check size={14} /> : <Copy size={14} />}
-          </Button>
-          </Tooltip>
-        </div>
-      </div>
-    );
-  };
+  const clientSecretReveal = createdSecret ? <ClientSecretReveal secret={createdSecret} copied={secretCopied} onCopy={handleCopyCreatedSecret} /> : null;
 
   const profileStatus = formatMessage({ id: clientName.trim() && clientDescription.trim() && clientHomepageUrl.trim()
     ? "settings.connectedApps.editor.status.complete"
@@ -1021,32 +1042,44 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
   ], [cardButtonsShown, editingClient, formatMessage]);
   const handleFiltersChange = useCallback((patch: Partial<AppsFilters>) => setFilters((current) => ({ ...current, ...patch })), []);
   const clearFilters = useCallback(() => setFilters(DEFAULT_APPS_FILTERS), []);
-  // The bot add link (?app_bot=) opens the same detail, marked as opened from the link.
+  // The bot add link (?app_bot=) opens the same detail, marked as opened from the link, at the App's own address
+  // in place of the link's (useAppBotLink).
   const showAppBotLinkTarget = useCallback((app: InstalledConnectedApp | undefined) => {
     setActiveTab("yours");
     clearFilters();
     setError("");
-    setInstalledDetail(app ? { app, fromLink: true } : null);
-  }, [clearFilters]);
-  const handleCloseInstalledApp = useCallback(() => setInstalledDetail(null), []);
-  const handleOpenInstalledApp = useCallback((app: InstalledConnectedApp) => {
+    if (app) {
+      setOpenDetail({ kind: "installed", app, fromLink: true });
+      if (addressed) openAddress({ kind: "installed", id: app.id }, { replace: true });
+    } else {
+      closeDetail();
+    }
+  }, [addressed, clearFilters, closeDetail, openAddress, setOpenDetail]);
+  // A card (or a step that names an App): its detail, at its address. `replace`: a link opened it. `tab`: an App
+  // built here opens on that tab for someone who can change it (D22).
+  const openInstalledApp = useCallback((app: InstalledConnectedApp, { replace = false, tab }: { replace?: boolean; tab?: OwnAppTab } = {}) => {
     setError("");
-    setInstalledDetail({ app, fromLink: false });
-  }, []);
-  // A bot profile's App name (?installed_app=) opens the same detail as the card, on Yours.
-  const showInstalledAppLinkTarget = useCallback((app: InstalledConnectedApp) => {
-    setActiveTab("yours");
-    clearFilters();
-    handleOpenInstalledApp(app);
-  }, [clearFilters, handleOpenInstalledApp]);
-  const botLink = useAppBotLink({ loaded, installedApps, show: showAppBotLinkTarget, openInstalled: showInstalledAppLinkTarget, closeDetail: handleCloseInstalledApp });
+    const detail: OpenAppDetail = { kind: "installed", app, fromLink: false };
+    setOpenDetail(detail);
+    const client = tab && canManage && app.editable ? clients.find((record) => record.id === (app.sourceClientId ?? app.id)) : undefined;
+    if (tab && client) {
+      fillEditor(client);
+      setInlineFilledFor(detail);
+    }
+    setOwnTab(tab && client ? { detail, tab } : null);
+    if (addressed) openAddress({ kind: "installed", id: app.id }, { replace });
+  }, [addressed, canManage, clients, fillEditor, openAddress, setOpenDetail]);
+  const handleOpenInstalledApp = useCallback((app: InstalledConnectedApp) => openInstalledApp(app), [openInstalledApp]);
+  const botLink = useAppBotLink({ loaded, installedApps, show: showAppBotLinkTarget, addressed, closeDetail: leaveDetail });
   // And the first waiting app's review, as its card's button: switching to the list alone did nothing there (#triage:#156).
-  const handleShowPermissionUpdates = useCallback(() => {
+  // From the notification's link (?permission_updates=1) the App's address takes the link's place.
+  const showPermissionUpdates = useCallback((fromLink: boolean) => {
     setActiveTab("yours");
     clearFilters();
     const waiting = installedApps.find((app) => app.permissionApprovalRequired);
-    if (waiting) handleOpenInstalledApp(waiting);
-  }, [clearFilters, installedApps, handleOpenInstalledApp]);
+    if (waiting) openInstalledApp(waiting, { replace: fromLink });
+  }, [clearFilters, installedApps, openInstalledApp]);
+  const handleShowPermissionUpdates = useCallback(() => showPermissionUpdates(false), [showPermissionUpdates]);
   const handleBrowseMarketplace = useCallback(() => {
     setActiveTab("discover");
     clearFilters();
@@ -1054,31 +1087,81 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
   const handleTabChange = useCallback((value: ConnectedAppsTab) => setActiveTab(value), []);
   const retryLoad = useCallback(() => { void load(); void loadMcpApps(); }, [load, loadMcpApps]);
   // A notification link is a navigation event (again once loaded: the waiting app is known then); later choices stay local.
-  const openPermissionUpdatesFromLocation = useEffectEvent(handleShowPermissionUpdates);
+  const showPermissionUpdatesFromLink = useCallback(() => showPermissionUpdates(true), [showPermissionUpdates]);
+  const openPermissionUpdatesFromLocation = useEffectEvent(showPermissionUpdatesFromLink);
   useEffect(() => {
     if (new URLSearchParams(location.search).get("permission_updates") === "1") openPermissionUpdatesFromLocation();
   }, [location.search, loaded]);
-  const handleInstalledApprovalUpdated = useCallback(async () => {
+  // Back, Forward, a reload or a link: the address's App opens (on Yours for an installed one).
+  const showLinkedApp = useCallback(() => {
+    setActiveTab("yours");
+    clearFilters();
+    setError("");
+  }, [clearFilters]);
+  const linkedListings = useMemo(() => (serverId
+    ? marketplaceClients.filter((app) => isMarketplaceTabClient(app, serverId)).map((client) => mapClientToMarketplaceApp(client, formatMessage))
+    : []), [formatMessage, marketplaceClients, serverId]);
+  useAppDetailFromAddress({
+    state: { openDetail, setOpenDetail, addressed, detailTarget, detailKey, leaveAddress, openAddress },
+    loaded, installedApps, listings: linkedListings, onInstalledShown: showLinkedApp, onListingShown: setError,
+    // A viewer who can't open MCP Apps (a member with the flag off, once that is known) has none: a link leaves.
+    services: canOpenMcpApps ? (mcpAppsLoaded ? mcpApps : null) : mcpPersonalAccounts.resolved ? NO_MCP_APPS : null, canManageServices: canManage,
+  });
+  const handleInstalledAccessState = useCallback((state: AppNotificationsInstallationState, appId: string) => {
+    setInstalledAccess({
+      appId,
+      access: {
+        approvedScopes: state.approved_scopes ?? [],
+        approvedGroups: state.approved_groups ?? [],
+        pendingGroups: state.approval_required ? state.requested_groups ?? [] : null,
+        pendingScopes: state.approval_required ? state.requested_scopes ?? [] : null,
+      },
+    });
+  }, []);
+  const handleInstalledApprovalUpdated = useCallback(async ({ actionEndpoint }: { actionEndpoint: boolean }) => {
+    if (actionEndpoint) setInstalledReads((reads) => ({ ...reads, cardButtons: reads.cardButtons + 1 }));
     notifyAppPermissionUpdatesChanged(serverId);
     await load();
   }, [load, serverId]);
-  const handleEditInstalledApp = useCallback((app: InstalledConnectedApp) => {
-    const match = clients.find((client) => client.id === (app.sourceClientId ?? app.id));
-    if (match) beginEditClient(match);
-  }, [beginEditClient, clients]);
+  // The server's allow and withdraw announce permission-updates:changed themselves (the notice reads on it).
+  const handleInstalledCardButtonsChanged = useCallback(() => {
+    setInstalledReads((reads) => ({ ...reads, permissions: reads.permissions + 1 }));
+    void load();
+  }, [load]);
   // A card's Review: today's review of what waits. A permission update, and
   // another Server's App's agent text, are approved in the installed detail;
-  // the agent text of an App built here is confirmed in its editor.
+  // the agent text of an App built here is confirmed on its detail's Profile tab (its editor's Profile).
   const handleReviewInstalledApp = useCallback((app: InstalledConnectedApp) => {
-    if (app.editable && !app.permissionApprovalRequired && app.promptTextConfirmationRequired) handleEditInstalledApp(app);
-    else handleOpenInstalledApp(app);
-  }, [handleEditInstalledApp, handleOpenInstalledApp]);
-  // Edit left the card: the installed detail of an App built here offers it.
-  const handleEditSelectedInstalledApp = useCallback(() => {
-    if (!selectedInstalledApp) return;
-    setInstalledDetail(null);
-    handleEditInstalledApp(selectedInstalledApp);
-  }, [handleEditInstalledApp, selectedInstalledApp]);
+    openInstalledApp(app, app.editable && !app.permissionApprovalRequired && app.promptTextConfirmationRequired ? { tab: "profile" } : {});
+  }, [openInstalledApp]);
+  // An App built here's tabs (D22): Overview again (its editor's "Open details"), or another tab, for this opening.
+  const handleShowOwnOverview = useCallback(() => setOwnTab(null), []);
+  const handleOwnTabChange = useCallback((tab: string) => {
+    if (!installedDetail || !ownEditClient || !isOwnAppTab(tab)) return;
+    if (tab !== "overview" && !inlineEditing) {
+      fillEditor(ownEditClient);
+      setInlineFilledFor(installedDetail);
+    }
+    setOwnTab({ detail: installedDetail, tab });
+  }, [fillEditor, inlineEditing, installedDetail, ownEditClient]);
+  const ownAppName = ownEditClient ? selectedInstalledApp?.name ?? "" : null;
+  const ownTabs = useMemo(() => (ownAppName === null ? undefined : { value: shownOwnTab, onValueChange: handleOwnTabChange, list: <OwnAppTabsList appName={ownAppName} /> }), [handleOwnTabChange, ownAppName, shownOwnTab]);
+  // Its Cards and links tab turns its buttons on or off: Overview's Card buttons row and Approve update read again.
+  const handleOwnCardButtonsChanged = useCallback(() => {
+    setInstalledReads((reads) => ({ permissions: reads.permissions + 1, cardButtons: reads.cardButtons + 1 }));
+    void load();
+  }, [load]);
+  const { allow: allowCardButtons, withdraw: withdrawCardButtons } = cardButtons;
+  const handleOwnCardButtonsAllow = useCallback(async (actionEndpoint: string) => {
+    const outcome = await allowCardButtons(actionEndpoint);
+    handleOwnCardButtonsChanged();
+    return outcome;
+  }, [allowCardButtons, handleOwnCardButtonsChanged]);
+  const handleOwnCardButtonsWithdraw = useCallback(async () => {
+    await withdrawCardButtons();
+    handleOwnCardButtonsChanged();
+  }, [handleOwnCardButtonsChanged, withdrawCardButtons]);
+  const viewerId = useAuthStore((s) => s.user?.id ?? null);
   const handleRequestMarketplaceUninstall = useCallback((app: InstalledConnectedApp | ConnectedAppListing) => {
     setError("");
     setMarketplaceUninstallTarget(app);
@@ -1087,16 +1170,32 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
   const handleRequestUninstallSelectedInstalledApp = useCallback(() => {
     if (selectedInstalledApp) handleRequestMarketplaceUninstall(selectedInstalledApp);
   }, [handleRequestMarketplaceUninstall, selectedInstalledApp]);
-  // The open installed App's bot, read live from the lists (not the snapshot
-  // taken when the modal opened), so the banner and the section move together.
+  // The open installed App's bot and agent access, read live from the lists
+  // (not the snapshot taken when the modal opened), so an add or a removal shows at once.
   const selectedInstalledAppId = selectedInstalledApp?.id ?? null;
-  const selectedInstalledBot = selectedInstalledAppId
-    ? connectedAppEntries.find((app) => app.id === selectedInstalledAppId)?.bot ?? null
+  const selectedInstalledEntry = selectedInstalledAppId
+    ? connectedAppEntries.find((app) => app.id === selectedInstalledAppId) ?? null
     : null;
+  const selectedInstalledBot = selectedInstalledEntry?.bot ?? null;
+  // The account the open App posts as, while it is added or offered (its Privacy card says what it reads).
+  const selectedSenderHandle = selectedInstalledBot && selectedInstalledBot.grant !== "revoked" ? selectedInstalledBot.handle : null;
+  const selectedSender = useMemo(() => (selectedSenderHandle ? { handle: selectedSenderHandle } : null), [selectedSenderHandle]);
+  // The open App's Card buttons row's read (owners and admins), here so Remove says its cards stop only while its buttons answer.
+  const selectedCardButtons = useOwnServerCardButtons(canManage ? selectedInstalledAppId : null, { installed: true, reloadToken: installedReads.cardButtons });
+  const selectedCardsRespond = cardButtonsRespond(selectedCardButtons.view);
+  // What removing it does (Remove's confirmation), from its live entry: its account while added, its agent text, who can use it.
+  const uninstallLines = (target: InstalledConnectedApp | ConnectedAppListing) => {
+    const entry = connectedAppEntries.find((app) => app.id === target.id);
+    const bot = entry?.bot ?? target.bot;
+    return appRemoveLines({
+      cardsRespond: target.id === selectedInstalledAppId && selectedCardsRespond, botHandle: bot?.grant === "granted" ? bot.handle : null,
+      whenToUse: entry?.whenToUse ?? ("promptTextFields" in target ? target.promptTextFields.whenToUse : null), agentAccess: entry?.agentAccess,
+      official: target.official, privacySection: formatMessage({ id: "apps.detail.privacy.title" }),
+    });
+  };
   const handleAddSelectedBot = useCallback(() => {
     if (selectedInstalledAppId && selectedInstalledBot) void handleInstalledBotAction(selectedInstalledAppId, selectedInstalledBot, "grant");
   }, [handleInstalledBotAction, selectedInstalledAppId, selectedInstalledBot]);
-  // "Don't add": recorded as removed, so the banner goes and the section keeps its Add.
   const handleDeclineSelectedBot = useCallback(() => {
     if (selectedInstalledAppId && selectedInstalledBot) void handleInstalledBotAction(selectedInstalledAppId, selectedInstalledBot, "revoke");
   }, [handleInstalledBotAction, selectedInstalledAppId, selectedInstalledBot]);
@@ -1105,10 +1204,11 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
       setBotRemoveTarget({ clientId: selectedInstalledApp.id, appName: selectedInstalledApp.name, bot: selectedInstalledBot });
     }
   }, [selectedInstalledApp, selectedInstalledBot, setBotRemoveTarget]);
+  // The profile writes its own address next: the App's leaves in place, so the two writes don't race a Back.
   const handleViewBotProfile = useCallback((agentId: string) => {
-    handleCloseInstalledApp();
+    leaveDetail();
     openProfile("agent", agentId);
-  }, [handleCloseInstalledApp, openProfile]);
+  }, [leaveDetail, openProfile]);
   // f5: the editor's hint goes to where every Server adds the bot: this App's
   // installed detail (also for an App built here and not yet installed, which
   // adding the bot installs), or Yours when it has no entry.
@@ -1123,8 +1223,8 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
     closeRegisterDrawer();
     setActiveTab("yours");
     clearFilters();
-    if (entry) setInstalledDetail({ app: entry, fromLink: false });
-  }, [clearFilters, closeRegisterDrawer, editingClientRowId]);
+    if (entry) openInstalledApp(entry);
+  }, [clearFilters, closeRegisterDrawer, editingClientRowId, openInstalledApp]);
   const selectedListingId = selectedListing?.id ?? null;
   const renderUndecidedBotHint = useMarketplaceBotHint({
     installedApps, serverName: current?.name ?? "", canManage, botBusyClientId, onAdd: handleInstalledBotAction,
@@ -1132,86 +1232,50 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
   const handleInstallBotCheckedChange = useCallback((checked: boolean) => {
     if (selectedListingId) setInstallBotChoice({ listingId: selectedListingId, checked });
   }, [selectedListingId]);
-  // Like an ordinary App, an MCP App's editor is for the people who manage Apps; nobody else gets one.
-  const handleOpenMcpApp = useCallback((app: { id: string }) => {
-    if (!canManage) return;
-    setError("");
-    setMcpEditor({ appId: app.id });
-  }, [canManage]);
-  // A card's Sign in or View: the service's accounts, in the same editor.
-  const handleOpenMcpAppAccounts = useCallback((app: { id: string }) => {
-    if (!canManage) return;
-    setError("");
-    setMcpEditor({ appId: app.id, initialSection: "connections" });
-  }, [canManage]);
-  const handleRegisterMcpServer = useCallback(() => {
-    setError("");
-    setMcpEditor({ appId: null });
-  }, []);
-  // A connected service's Add in Discover, in one step: the App is made from
-  // the Raft template (its profile is the listing's), then its editor opens
-  // on Connections, where a template's sign-in is added.
-  // One add at a time, and its failure where its Add was pressed
-  // (`useDiscoverDetail`): null once made, else what failed, never the page's
-  // banner.
-  const handleInstallMcpTemplate = useCallback(async (listing: MarketplaceMcpListing): Promise<string | null> => {
-    try {
-      const { data } = await api.post<McpAppView>("/mcp/apps", {
-        source: { kind: "template", templateKey: listing.templateKey },
-        profile: profilePayload({
-          name: listing.name,
-          description: listing.description ?? "",
-          homepageUrl: listing.homepageUrl,
-          category: listing.category,
-          whenToUse: "",
-        }),
-      });
-      showToast({
-        type: "success",
-        data: { hasIcon: false },
-        title: formatMessage(
-          { id: data.server.authKind === "none" ? "settings.mcpApp.installedReady" : "settings.mcpApp.installedNeedsConnection" },
-          { name: data.profile.name },
-        ),
-      });
-      void loadMcpApps();
-      setMarketplaceReloadKey((key) => key + 1);
-      setMcpEditor({ appId: data.id, initialSection: "connections" });
-      return null;
-    } catch (installError) {
-      return mcpAppErrorMessage(installError, formatMessage);
-    }
-  }, [formatMessage, loadMcpApps]);
+  const handleMarketplaceChanged = useCallback(() => setMarketplaceReloadKey((key) => key + 1), []);
+  const handleShowYours = useCallback(() => setActiveTab("yours"), []);
   // Custom MCP App ▸ Browse Marketplace: Discover, which lists the services Raft keeps among its Apps.
   const handleBrowseMcpMarketplace = useCallback(() => {
-    setMcpEditor(null);
     setActiveTab("discover");
     setFilters(DEFAULT_APPS_FILTERS);
   }, []);
+  const mcp = useMcpAppDetails({
+    canManage, canOpen: canOpenMcpApps, openDetail, setOpenDetail, addressed, openAddress, closeDetail, apps: mcpApps,
+    reloadApps: loadMcpApps, onChanged: handleMarketplaceChanged, onError: setError, onShowYours: handleShowYours, onBrowseMarketplace: handleBrowseMcpMarketplace,
+  });
+  // A listing's details have its address; the install confirmation a card's Add opens is a decision, with none.
   const handleOpenMarketplaceListing = useCallback((listing: ConnectedAppListing, kind: ListingDialogKind) => {
     setError("");
     setListingDialog({ kind, listing });
-  }, []);
+    if (addressed && kind === "detail") openAddress({ kind: "marketplace", id: listing.id });
+  }, [addressed, openAddress, setListingDialog]);
   const toMarketplaceListing = useCallback((record: MarketplaceOAuthClientRecord) => mapClientToMarketplaceApp(record, formatMessage), [formatMessage]);
+  // A connected service's listing: the one open detail too, its entry pushed so Back closes it (no address of its own).
+  const discoverService = openDetail?.kind === "service" ? openDetail.listing : null;
+  const showDiscoverService = useCallback((listing: MarketplaceMcpListing | null) => {
+    if (listing) {
+      setOpenDetail({ kind: "service", listing });
+      if (addressed) openAddress({ kind: "service" });
+      return;
+    }
+    setOpenDetail((current) => (current?.kind === "service" ? null : current));
+    if (addressed) closeAddress();
+  }, [addressed, closeAddress, openAddress, setOpenDetail]);
   const discover = useDiscoverDetail({
     canManage,
+    service: discoverService,
+    showService: showDiscoverService,
     serviceItems: mcpApps,
     toListing: toMarketplaceListing,
     openListing: handleOpenMarketplaceListing,
-    openService: handleOpenMcpApp,
-    addService: handleInstallMcpTemplate,
+    openService: mcp.openApp,
+    addService: mcp.addFromListing,
   });
-  const handleCloseMcpEditor = useCallback(() => setMcpEditor(null), []);
-  const handleMcpAppChanged = useCallback(() => {
-    void loadMcpApps();
-    setMarketplaceReloadKey((key) => key + 1);
-  }, [loadMcpApps]);
-  const handleCloseListing = useCallback(() => setListingDialog(null), []);
   const handleRequestUninstallSelectedListing = useCallback(() => {
     if (selectedListing) handleRequestMarketplaceUninstall(selectedListing);
   }, [handleRequestMarketplaceUninstall, selectedListing]);
-  const handleInstallSelectedListing = useCallback(() => {
-    if (selectedListing) void handleInstallMarketplaceApp(selectedListing);
+  const handleInstallSelectedListing = useCallback((agentAccess?: ConnectedAppListing["agentAccessDefault"]) => {
+    if (selectedListing) void handleInstallMarketplaceApp(selectedListing, typeof agentAccess === "string" ? agentAccess : undefined);
   }, [handleInstallMarketplaceApp, selectedListing]);
   const handlePickLogo = useCallback(() => logoInputRef.current?.click(), []);
   const handleClientNameChange = useCallback((event: ChangeEvent<HTMLInputElement>) => setClientName(event.target.value), []);
@@ -1241,6 +1305,22 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
       {children}
     </ConnectedAppDetailSection>
   ), [formatMessage]);
+  // Under the viewer's own switch: where all their Apps' link previews are (Settings › App authorizations).
+  const appAuthorizationsPath = current?.slug ? `/s/${encodeURIComponent(current.slug)}/settings/app-authorizations` : null;
+  const renderYourLinkPreviewsGroup = useCallback((row: ReactNode) => (
+    <ConnectedAppInRaftGroup
+      who="you"
+      note={appAuthorizationsPath ? (
+        <Text.Sans size="small" variant="note" render={<p />} data-testid="connected-app-link-previews-all">
+          {formatMessage({ id: "apps.detail.inRaft.linkPreviews.allApps" }, {
+            link: (chunks: ReactNode) => <TextLink key="app-authorizations" render={<RouterLink to={appAuthorizationsPath} />}>{chunks}</TextLink>,
+          })}
+        </Text.Sans>
+      ) : undefined}
+    >
+      {row}
+    </ConnectedAppInRaftGroup>
+  ), [appAuthorizationsPath, formatMessage]);
   // A published app's text under Raft review is what the developer last
   // saved: the form edits from it, so saving again doesn't put back the live text.
   const handlePendingPromptText = useCallback((fields: AppPromptTextFields) => {
@@ -1294,6 +1374,19 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
     [formatMessage],
   );
 
+  // The page's details: a column of the row beside its list, or over it where the region is too narrow (App detail
+  // v6; appDetailHost). Closing them gives focus back to what opened them, else to the App's card, else the list.
+  const detailPlacement = useAppDetailPlacement();
+  const appsListRef = useRef<HTMLDivElement>(null);
+  const detailFallbackFocus = useCallback((appKey: string) => {
+    const list = appsListRef.current;
+    const card = list
+      ? Array.from(list.querySelectorAll<HTMLElement>("[data-app-key]")).find((element) => element.dataset.appKey === appKey)
+      : undefined;
+    return [card?.querySelector<HTMLElement>("[data-app-card-open]") ?? null, list];
+  }, []);
+  const detailHost = useMemo(() => ({ placement: detailPlacement, fallbackFocus: detailFallbackFocus }), [detailFallbackFocus, detailPlacement]);
+
   if (!current) return null;
   const selectedListingBotHint = selectedListing ? renderUndecidedBotHint(selectedListing.id) : null;
 
@@ -1301,12 +1394,15 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
   // anyone else), so a member's detail neither shows nor requests them.
   const installedPermissions = selectedInstalledApp && canManage ? (
     <InstalledAppNotifications
-      clientId={selectedInstalledApp.id}
+      clientId={selectedInstalledApp.id} app={selectedInstalledApp}
+      reloadToken={installedReads.permissions}
       service={selectedInstalledApp.clientId}
       canManage={canManage}
       promptTextConsent={promptTextConsent}
       onError={setError}
       onApprovalUpdated={handleInstalledApprovalUpdated}
+      presentation="review"
+      onState={handleInstalledAccessState}
     />
   ) : null;
 
@@ -1315,7 +1411,7 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
     <RegisterAppMenu
       inToolbar={variant === "page"}
       onRegisterOwnService={openRegisterDrawer}
-      onRegisterMcpServer={handleRegisterMcpServer}
+      onRegisterMcpServer={mcp.startCreating}
     />
   ) : undefined;
   const toolbar = (
@@ -1358,7 +1454,8 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
             className="py-10"
             icon={<Blocks size={36} />}
             title={formatMessage({ id: "apps.yours.emptyTitle" })}
-            description={formatMessage({ id: canManage ? "apps.yours.emptyDescription" : "apps.yours.emptyDescriptionMember" })}
+            // A member's line says who adds apps (audience); a manager's restated the action below it.
+            description={canManage ? undefined : helperText(formatMessage({ id: "apps.yours.emptyDescriptionMember" }), { why: "audience", about: "apps" })}
             action={canManage ? (
               <Button type="button" variant="default" size="md" onClick={handleBrowseMarketplace} data-testid="apps-browse-discover">
                 {formatMessage({ id: "apps.yours.browseDiscover" })}
@@ -1373,19 +1470,18 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
           <YoursAppsList
             apps={filteredYoursApps}
             canManage={canManage}
+            canOpenServices={canOpenMcpApps}
             makerNames={makerNames}
+            openAppKey={openAppKey}
             onOpenInstalled={handleOpenInstalledApp}
             onReviewInstalled={handleReviewInstalledApp}
-            onOpenService={handleOpenMcpApp}
-            onOpenServiceAccounts={handleOpenMcpAppAccounts}
+            onOpenService={mcp.openApp}
+            onOpenServiceAccounts={mcp.openAccounts}
             onEditBuilt={beginEditClient}
           />
         )}
       {mcpAppsError ? <Banner intent="warning" density="sm">{formatMessage({ id: "settings.connectedApps.mcp.loadFailed" })}</Banner> : null}
-      {/* Each person's own link-preview answers, one row at the bottom of
-          Yours (#proj-apps task #22), as at the end of Settings ›
-          Applications. */}
-      {variant === "page" ? <div className="pt-4" data-testid="apps-link-previews"><LinkPreviewConsentsRow /></div> : null}
+      {/* Each person's own link previews are in Settings › App authorizations (its toolbar links there), not here (#wg-apps-ux:#32). */}
     </div>
   );
   const body = (
@@ -1415,12 +1511,13 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
 
       {botLink.notInstalled ? <ConnectedAppBotLinkNotInstalledNotice onClose={botLink.dismissNotInstalled} /> : null}
 
-      {canManage && !showRegisterDrawer && renderClientSecretReveal()}
+      {/* An App built here's new secret shows on its Login and permissions tab while that is open. */}
+      {canManage && !showRegisterDrawer && !(inlineEditing && createdSecretClientId === editingClient?.id) && clientSecretReveal}
 
       {activeTab === "yours" ? yoursList : null}
       {activeTab === "discover" ? (
         <div data-testid="connected-apps-marketplace-tab">
-          <AppsRecommendedSection recommendations={recommendations} context={appViewContext} serverName={current.name} onOpen={discover.openRecord} onAdd={discover.addRecord} addDisabled={discover.addingId !== null}>
+          <AppsRecommendedSection recommendations={recommendations} context={appViewContext} serverName={current.name} onOpen={discover.openRecord} onAdd={discover.addRecord} addDisabled={discover.addingId !== null} openAppKey={openAppKey}>
             <DiscoverAppsList
               filters={filters}
               query={marketplaceQuery}
@@ -1430,6 +1527,7 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
               onAdd={canManage ? discover.add : undefined}
               addingId={discover.addingId}
               addError={discover.cardError}
+              openAppKey={openAppKey}
               onClearFilters={clearFilters}
             />
           </AppsRecommendedSection>
@@ -1441,104 +1539,404 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
       ) : null}
     </>
   );
+  // The App editor's sections: in its dialog (a new App, or one built here and not installed here), or, for one
+  // built here and installed here, on its detail's tabs, split by topic (D22, ownAppTabs.ts). Rows of the dialog's
+  // Distribution and Danger zone go to other tabs there.
+  const editorVouchSwitch = editingClient ? (
+    <AppServerVouchSwitch client={editingClient} onUpdated={applyUpdatedClient} onError={setError} onOpenDetails={inlineEditing ? handleShowOwnOverview : handleOpenBotFromEditor} />
+  ) : null;
+  const editorSecretRow = editingClient ? (
+    <AppClientSecretRow disabled={submitting} regenerating={regeneratingClientId === editingClient.id} onRegenerate={handleRequestRegenerateSecret} />
+  ) : null;
+  const editorOfflineRow = editingClient && canRequestOfflineSourceOwnedConnectedApp(editingClient.publishStatus)
+    ? <AppRequestOfflineRow onRequest={handleRequestOfflineEditingClient} /> : null;
+  const editorDeleteRow = editingClient && canDeleteSourceOwnedConnectedApp(editingClient.publishStatus)
+    ? <AppDeleteRow onDelete={handleRequestDeleteEditingClient} /> : null;
+  const editorProfileSection = (
+    <ConnectedAppEditorSection
+      sectionId="profile"
+      title={formatMessage({ id: "settings.connectedApps.section.profile" })}
+      titleHidden={inlineEditing} // On an App built here's App info tab the tab names it: its status alone shows.
+      status={profileStatus}
+    >
+    {promptTextConsent && editingClient ? (
+      <DeveloperPromptTextPanel
+        key={editingClient.id}
+        clientId={editingClient.id}
+        service={editingClient.clientId}
+        published={editingClient.publishStatus === "published" || editingClient.publishStatus === "unpublish_requested"}
+        canManage={canManage}
+        onPendingText={handlePendingPromptText}
+        onConfirmed={handlePromptTextConfirmed}
+      />
+    ) : null}
+    <FormField
+      label={formatMessage({ id: "settings.connectedApps.logoLabel" })}
+      // Only before the app exists, when there is no upload yet: how to get one (as an MCP App's).
+      hint={editingClient ? undefined : helperText(formatMessage({ id: "settings.connectedApps.logoHintNew" }), { why: "recovery", about: "logo" })}
+    >
+      <div className="flex items-center gap-4">
+        <ConnectedAppLogo
+          name={clientName || editingClient?.name || "App"}
+          logoUrl={editingClient?.logoUrl}
+          seed={clientId || editingClient?.clientId || "new-app"}
+          size="lg"
+        />
+        {editingClient && (
+          <div className="flex flex-wrap gap-2">
+            <input
+              ref={logoInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/gif,image/webp"
+              className="hidden"
+              onChange={handleLogoFileChange}
+            />
+            <Button type="button" onClick={handlePickLogo} disabled={logoUploading} size="md">
+              <Upload size={16} />
+              {logoUploading ? formatMessage({ id: "settings.connectedApps.uploading" }) : editingClient.logoUrl ? formatMessage({ id: "settings.connectedApps.change" }) : formatMessage({ id: "settings.connectedApps.upload" })}
+            </Button>
+            {editingClient.logoUrl && (
+              <Button type="button" variant="ghost" onClick={handleClearLogo} disabled={logoUploading} size="md">
+                {formatMessage({ id: "settings.connectedApps.reset" })}
+              </Button>
+            )}
+          </div>
+        )}
+      </div>
+    </FormField>
+    <FormField label={formatMessage({ id: "settings.connectedApps.appNameLabel" })}>
+      <Input
+        type="text"
+        value={clientName}
+        onChange={handleClientNameChange}
+        className="w-full"
+        placeholder={formatMessage({ id: "settings.connectedApps.appNamePlaceholder" })}
+        required
+      />
+    </FormField>
+    <div className="grid gap-3 sm:grid-cols-2">
+      <FormField label={formatMessage({ id: "settings.connectedApps.homepageUrlFieldLabel" })}>
+        <Input
+          type="url"
+          value={clientHomepageUrl}
+          onChange={handleClientHomepageUrlChange}
+          className="w-full"
+          render={<input placeholder="https://example.com" />}
+        />
+      </FormField>
+      <FormField label={formatMessage({ id: "settings.connectedApps.categoryLabel" })}>
+        <Select
+          value={clientCategory}
+          onValueChange={handleClientCategoryChange}
+          items={publishCategoryItems}
+        >
+          <SelectTrigger className="w-full" aria-label={formatMessage({ id: "settings.connectedApps.appCategoryAriaLabel" })}>
+            <SelectValue placeholder={formatMessage({ id: "settings.connectedApps.categoryLabel" })} />
+            <SelectIcon />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectList>{renderSelectItems(publishCategoryItems)}</SelectList>
+          </SelectContent>
+        </Select>
+      </FormField>
+    </div>
+    <FormField label={formatMessage({ id: "settings.connectedApps.descriptionLabel" })}>
+      <Textarea
+        value={clientDescription}
+        onChange={handleClientDescriptionChange}
+        rows={3}
+        placeholder={formatMessage({ id: "settings.connectedApps.descriptionPlaceholder" })}
+        className="resize-none"
+      />
+    </FormField>
+    <FormField
+      label={formatMessage({ id: "settings.connectedApps.clientIdLabel" })}
+      // A new App's "auto-generated if left empty" restated Optional: no line.
+      hint={!editingClient
+        ? undefined
+        : clientKeyEditable
+          ? helperText(formatMessage({ id: "settings.connectedApps.clientIdEditHint" }), { why: "consequence", about: "Client ID" })
+          : helperText(formatMessage({ id: "settings.connectedApps.clientIdLockedHint" }), { why: "recovery", about: "Client ID" })}
+      optional={!editingClient}
+    >
+      <Input
+        type="text"
+        value={clientId}
+        onChange={handleClientIdChange}
+        className="w-full font-mono"
+        placeholder={editingClient ? undefined : formatMessage({ id: "settings.connectedApps.clientIdPlaceholder" })}
+        disabled={!!editingClient && !clientKeyEditable}
+      />
+    </FormField>
+    <AppWhenToUseField value={clientWhenToUse} onChange={handleClientWhenToUseChange} />
+    <AppProfileFields draft={clientProfile} errors={clientProfileErrors} onChange={setClientProfile} />
+    {/* On an App built here's tabs it is under Cards and links. */}
+    {!inlineEditing && editingClient?.linkPreviewReadOnly ? <ConnectedAppLinkPreviewReadOnlyBanner /> : null}
+    </ConnectedAppEditorSection>
+  );
+  const editorLoginSection = (
+    <ConnectedAppEditorSection
+      sectionId="login"
+      title={formatMessage({ id: "settings.connectedApps.section.loginWithRaft" })}
+      description={helperText(formatMessage({ id: "settings.connectedApps.editor.loginDescription" }), { why: "audience", about: "Login with Raft" })}
+      status={loginStatus}
+    >
+    <FormField label={formatMessage({ id: "settings.connectedApps.returnUrlLabel" })}>
+      <Input
+        type="url"
+        value={clientReturnUrl}
+        onChange={handleClientReturnUrlChange}
+        className="w-full"
+        render={<input placeholder="https://example.com/login/callback" />}
+      />
+    </FormField>
+    <FormField label={formatMessage({ id: "settings.connectedApps.agentManifestLabel" })} optional>
+      <Input
+        type="url"
+        value={clientAgentManifestUrl}
+        onChange={handleClientAgentManifestUrlChange}
+        className="w-full"
+        render={<input placeholder="https://example.com/.well-known/raft-agent-manifest.json" />}
+      />
+    </FormField>
+    <DeclaredScopesPicker value={clientAllowedScopes} onChange={setClientAllowedScopes} />
+    {/* An App built here's tabs keep its client secret with its login (the dialog: in the Danger zone). */}
+    {inlineEditing ? editorSecretRow : null}
+    {inlineEditing && createdSecretClientId === editingClient?.id ? clientSecretReveal : null}
+    </ConnectedAppEditorSection>
+  );
+  const editorSetupSection = (
+    <ConnectedAppEditorSection sectionId="setup" title={formatMessage({ id: "appSetup.title" })} description={helperText(formatMessage({ id: "appSetup.editorHint" }), { why: "audience", about: "installation setup" })} status={formatMessage({ id: clientSetupRequired ? "appSetup.requiredAfterInstall" : "appSetup.notRequired" })}>
+      <AppSetupFields required={clientSetupRequired} url={clientSetupUrl} description={clientSetupDescription} onRequiredChange={setClientSetupRequired} onUrlChange={handleClientSetupUrlChange} onDescriptionChange={handleClientSetupDescriptionChange} />
+    </ConnectedAppEditorSection>
+  );
+  const editorPermissionsSection = (
+    <ConnectedAppEditorSection
+      sectionId="permissions"
+      title={formatMessage({ id: "settings.connectedApps.section.appPermissions" })}
+      description={helperText(formatMessage({ id: "settings.connectedApps.appPermissions.description" }), { why: "audience", about: "app permissions" })}
+      status={appPermissionsStatus}
+    >
+      <DeveloperAppPermissions clientId={editingClient?.id ?? null} value={appNotificationSelection} onChange={setAppNotificationSelection} state={appNotificationState} loading={appNotificationLoading} />
+      <Separator className="my-3" />
+      <label className={`flex items-start gap-3 ${submitting ? "opacity-60" : ""}`}>
+        <Checkbox
+          checked={clientEnableBot}
+          disabled={submitting}
+          onCheckedChange={handleEnableBotCheckedChange}
+          className="mt-0.5"
+          data-testid="connected-app-enable-bot"
+        />
+        <span className="min-w-0">
+          <span className="block text-subhead font-semibold text-foreground">{formatMessage({ id: "settings.connectedApps.enableAppIdentityLabel" })}</span>
+          <span className="mt-0.5 block text-caption text-foreground-muted">
+            {formatMessage({ id: "settings.connectedApps.enableAppIdentityDescription" })}
+          </span>
+        </span>
+      </label>
+      {/* The bot joins a Server from that Server's installed-app detail,
+          this one included (f5): the editor only says where. */}
+      {editingClient?.enableBot && clientEnableBot && editingClient.bot ? (
+        <p className="mt-2 pl-8 text-footnote text-foreground-muted" data-testid="connected-app-bot-editor-hint">
+          {formatMessage({ id: "settings.connectedApps.appIdentity.editorHint" }, {
+            handle: editingClient.bot.handle,
+            link: (chunks: ReactNode[]) => (
+              <TextLink key="installed-apps" variant="strong" onClick={inlineEditing ? handleShowOwnOverview : handleOpenBotFromEditor}>{chunks}</TextLink>
+            ),
+          })}
+        </p>
+      ) : null}
+      {/* Which agents may use it (the dialog: in Distribution). */}
+      {inlineEditing ? editorVouchSwitch : null}
+    </ConnectedAppEditorSection>
+  );
+  const editorNotificationsSection = (
+    <ConnectedAppEditorSection
+      sectionId="notifications"
+      title={<AppNotificationsLabel />}
+      status={notificationsStatus}
+    >
+    <DeveloperAppNotifications
+      embedded
+      clientId={editingClient?.id ?? null}
+      value={appNotificationSelection}
+      onChange={setAppNotificationSelection}
+      state={appNotificationState}
+      loading={appNotificationLoading}
+      onConfigurationOpenChange={setAppNotificationConfigurationOpen}
+      onStateChange={handleAppNotificationStateChange}
+      onError={setError}
+    />
+    </ConnectedAppEditorSection>
+  );
+  const editorCardButtonsSection = editingClient && cardButtons.view ? (
+    <ConnectedAppCardButtonsSection
+      read={cardButtons.view}
+      appName={editingClient.name}
+      serverName={current?.name ?? ""}
+      onAllow={inlineEditing ? handleOwnCardButtonsAllow : cardButtons.allow}
+      onWithdraw={inlineEditing ? handleOwnCardButtonsWithdraw : cardButtons.withdraw}
+    />
+  ) : null;
+  // Sharing, publishing and the app's lifecycle act on a saved app; a new app's form stops at what can be filled in
+  // now (the Webhook section says that it waits for the save).
+  const editorDistributionSection = editingClient ? (
+    <ConnectedAppEditorSection
+      sectionId="distribution"
+      title={formatMessage({ id: "settings.connectedApps.section.distribution" })}
+      // On an App built here's Sharing tab the tab names it: no second heading (K5, #wg-apps-ux:#31); its status stays.
+      titleHidden={inlineEditing}
+      status={distributionStatus}
+    >
+      {inlineEditing ? null : editorVouchSwitch}
+      <AppEditorShareRows
+        client={editingClient}
+        saving={savingClientId === editingClient.id}
+        publishDisabled={isAppWhenToUseTooLong(clientWhenToUse) || clientProfileInvalid}
+        onWithdrawPublish={handleWithdrawPublishEditingClient}
+        onRequestPublish={handleRequestPublishEditingClient}
+        onClientUpdated={applyUpdatedClient}
+        onError={setError}
+      />
+    </ConnectedAppEditorSection>
+  ) : null;
+  const editorDangerSection = editingClient && (!inlineEditing || editorOfflineRow || editorDeleteRow) ? (
+    <ConnectedAppEditorSection
+      sectionId="danger"
+      title={formatMessage({ id: "settings.connectedApps.section.dangerZone" })}
+      status={formatMessage({ id: "settings.connectedApps.editor.dangerStatusRestricted" })}
+    >
+      {inlineEditing ? null : editorSecretRow}
+      {editorOfflineRow}
+      {editorDeleteRow}
+    </ConnectedAppEditorSection>
+  ) : null;
+  // An App built here's tabs after Overview: the editor's form (its Save in the detail's footer), as its tab has it.
+  const ownTabBody = inlineEditing && editingClient ? (
+    <form id={OWN_APP_FORM_ID} onSubmit={handleSaveClient} className="flex flex-col gap-5" data-testid="connected-app-own-tab-body" data-tab={shownOwnTab}>
+      {error ? <Banner intent="warning" density="sm">{error}</Banner> : null}
+      {shownOwnTab === "profile" ? editorProfileSection : null}
+      {shownOwnTab === "access" ? <>{editorLoginSection}{editorSetupSection}{editorPermissionsSection}{editorNotificationsSection}</> : null}
+      {shownOwnTab === "cards" ? (
+        <>
+          {editorCardButtonsSection}
+          {editingClient.linkPreviewReadOnly ? <ConnectedAppLinkPreviewReadOnlyBanner /> : null}
+          {cardButtons.settled && !cardButtons.view && !editingClient.linkPreviewReadOnly ? (
+            <Text.Sans size="small" render={<p />} data-testid="connected-app-own-cards-none">{formatMessage({ id: "apps.detail.own.cards.none" })}</Text.Sans>
+          ) : null}
+        </>
+      ) : null}
+      {shownOwnTab === "sharing" ? <>{editorDistributionSection}{editorDangerSection}</> : null}
+    </form>
+  ) : null;
   const dialogs = (
     <>
       {selectedInstalledApp && (
-        <ConnectedAppDetailModal
+        <ConnectedAppDetail
+          appKey={selectedInstalledApp.id}
+          title={selectedInstalledApp.name}
+          logoUrl={selectedInstalledApp.logoUrl}
+          logoSeed={selectedInstalledApp.defaultLogoSeed}
           labelledBy="connected-app-installed-title"
-          onClose={handleCloseInstalledApp}
-          closeLabel={formatMessage({ id: "settings.connectedApps.closeInstalledAppDetail" })}
+          onClose={closeDetail}
+          closeLabel={formatMessage({ id: "settings.connectedApps.closeInstalledAppDetail" })} navigationBarPlace
           identity={(
               <div className="flex min-w-0 items-start gap-3">
                 <ConnectedAppLogo name={selectedInstalledApp.name} logoUrl={selectedInstalledApp.logoUrl} seed={selectedInstalledApp.defaultLogoSeed} size="lg" />
                 <div className="min-w-0">
-                  <SectionEyebrow as="div">{formatMessage({ id: "settings.connectedApps.installedAppEyebrow" })}</SectionEyebrow>
-                  <div id="connected-app-installed-title" className="mt-1 break-words text-headline text-foreground">{selectedInstalledApp.name}</div>
+                  {/* No "Installed app" eyebrow over the name (App detail v6: the head says what it is). */}
+                  <div id="connected-app-installed-title" className="break-words text-headline text-foreground">{selectedInstalledApp.name}</div>
+                  {/* The App's one line on when to use it, as its tagline (App detail v6). */}
+                  {selectedInstalledApp.whenToUse ? (
+                    <div className="mt-0.5 break-words text-callout text-foreground" data-testid="connected-app-installed-tagline">{selectedInstalledApp.whenToUse}</div>
+                  ) : null}
                   <div className="mt-0.5 text-footnote text-foreground-muted">{selectedInstalledApp.developer}</div>
                   {/* The card shows no address: the App's homepage is here. */}
                   <ConnectedAppUrlLink url={selectedInstalledApp.homepageUrl} label={selectedInstalledApp.homepageDomain} className="mt-1" />
                 </div>
               </div>
           )}
-          footer={(
-            <div>
-              <Separator className="mb-4" />
-              <div className="flex items-center justify-end gap-2">
-                {/* An App built here: its editor (share links, publishing, its secret, delete). */}
-                {canManage && selectedInstalledApp.editable ? (
-                  <Button type="button" variant="outline" onClick={handleEditSelectedInstalledApp} size="lg" data-testid="connected-app-installed-edit">
-                    <Pencil size={16} />
-                    {formatMessage({ id: "settings.connectedApps.edit" })}
-                  </Button>
-                ) : null}
-                <Button
-                  type="button" variant="outline" onClick={handleCloseInstalledApp} size="lg">{formatMessage({ id: "settings.common.close" })}</Button>
-              </div>
-            </div>
-          )}
+          // An App built here, for someone who can change it (D22): who made it and who sees the tabs, then the tabs;
+          // a tab that edits it ends with Save.
+          notice={ownEditClient ? ownAppNotice(formatMessage, {
+            you: ownEditClient.createdByUserId === viewerId,
+            name: makerNames.get(ownEditClient.createdByUserId) ?? null,
+          }) : undefined}
+          tabs={ownTabs}
+          footerActions={inlineEditing && ownAppTabSaves(shownOwnTab) ? (
+            <Button
+              type="submit" form={OWN_APP_FORM_ID} variant="accent" size="lg" data-testid="connected-app-own-save"
+              disabled={isAppWhenToUseTooLong(clientWhenToUse) || clientProfileInvalid || submitting || appNotificationLoading || savingClientId === editingClient?.id}
+            >
+              {formatMessage({ id: submitting ? "settings.common.saving" : "settings.common.save" })}
+            </Button>
+          ) : null}
         >
-            {error ? <Banner intent="warning" density="sm">{error}</Banner> : null}
-            {selectedInstalledBot && canManage && selectedInstalledBot.grant === "pending" ? (
-              <ConnectedAppBotPendingBanner
-                appName={selectedInstalledApp.name}
-                bot={selectedInstalledBot}
-                serverName={current.name}
-                busy={botBusyClientId === selectedInstalledApp.id}
-                onAdd={handleAddSelectedBot}
-                onDecline={handleDeclineSelectedBot}
-              />
-            ) : null}
-            {selectedInstalledApp.permissionApprovalRequired ? installedPermissions : null}
-            {selectedInstalledBot ? (
-              <ConnectedAppBotSection
-                appName={selectedInstalledApp.name}
-                logoUrl={selectedInstalledApp.logoUrl}
-                logoSeed={selectedInstalledApp.defaultLogoSeed}
-                bot={selectedInstalledBot}
-                serverName={current.name}
+          {/* Keyed by the App: another App opened in the same panel starts afresh (a row's answer, a read in flight). */}
+          <Fragment key={selectedInstalledApp.id}>
+            {/* Overview: the detail everyone reads; the tabs after it, an App built here's editor (D22). */}
+            {shownOwnTab !== "overview" ? ownTabBody : (
+              <>
+              {error ? <Banner intent="warning" density="sm">{error}</Banner> : null}
+              {/* What waits on an admin first: an update to approve (or agent text to confirm; its banner opens the review), then setup on the App's site (App detail v6). */}
+              {installedPermissions}
+              {selectedInstalledApp.setupUrl && serverId ? <AppSetupPanel clientId={selectedInstalledApp.id} serverId={serverId} presentation="banner" /> : null}
+              {/* The intro and, beside it, the App's example requests ("Try it"). */}
+              <InstalledAppIntro description={selectedInstalledApp.description} examples={selectedInstalledApp.examples} />
+              {/* The page's body: one row per thing the App adds to Raft, grouped by who decides. */}
+              <ConnectedAppInRaftSection>
+                <ConnectedAppInRaftGroup who="server">
+                  {selectedInstalledBot ? (
+                    <ConnectedAppBotRow
+                      appName={selectedInstalledApp.name}
+                      bot={selectedInstalledBot}
+                      canManage={canManage}
+                      busy={botBusyClientId === selectedInstalledApp.id}
+                      onAdd={handleAddSelectedBot}
+                      onDecline={handleDeclineSelectedBot}
+                      onRequestRemove={handleRequestRemoveSelectedBot}
+                      onViewProfile={handleViewBotProfile}
+                      {...(installedDetail?.fromLink ? { addLink: botLink.addLink } : {})}
+                    />
+                  ) : null}
+                  <InstalledAppCardButtons
+                    appId={canManage ? selectedInstalledApp.id : null}
+                    appName={selectedInstalledApp.name}
+                    serverName={current.name}
+                    reloadToken={installedReads.cardButtons}
+                    onChanged={handleInstalledCardButtonsChanged}
+                    read={selectedCardButtons}
+                  />
+                  <ConnectedAppAgentToolsRow appName={selectedInstalledApp.name} />
+                </ConnectedAppInRaftGroup>
+                <LinkPreviewAppSwitch appId={selectedInstalledApp.id} appName={selectedInstalledApp.name} frame={renderYourLinkPreviewsGroup} />
+              </ConnectedAppInRaftSection>
+              <InstalledAppAgentAccess appId={selectedInstalledApp.id} appName={selectedInstalledApp.name} record={[...clients, ...marketplaceClients].find((record) => record.id === selectedInstalledApp.id)} access={selectedInstalledEntry?.agentAccess} serverName={current.name} onChanged={load} />
+              {/* What it can see (from the installation Approve update reads) and what it says it keeps; then the facts. */}
+              <InstalledAppPrivacy
                 canManage={canManage}
-                busy={botBusyClientId === selectedInstalledApp.id}
-                onAdd={handleAddSelectedBot}
-                onRequestRemove={handleRequestRemoveSelectedBot}
-                onViewProfile={handleViewBotProfile}
-                {...(installedDetail?.fromLink ? { addLink: botLink.addLink } : {})}
+                access={installedAccess?.appId === selectedInstalledApp.id ? installedAccess.access : null}
+                developer={selectedInstalledApp.developer}
+                dataAccessSummary={selectedInstalledApp.dataAccessSummary ?? null} privacyPolicyUrl={selectedInstalledApp.privacyPolicyUrl}
+                // The account it posts as reads where it is (its Bot row added, or offered and not yet decided).
+                sender={selectedSender}
               />
-            ) : null}
-            {selectedInstalledApp.setupUrl && serverId ? <AppSetupPanel clientId={selectedInstalledApp.id} serverId={serverId} /> : null}
-            <OAuthScopeSummaryPanel
-              title={formatMessage({ id: "settings.connectedApps.loginAccessTitle" })}
-              description={formatMessage({ id: "settings.connectedApps.loginAccessDescription" })}
-              scopes={selectedInstalledApp.grantedScopes}
-              defaultToDeclared={false}
-            />
-            {/* The viewer's own link-preview answer for this App, as in Link
-                Previews › Manage; nothing when they haven't answered. */}
-            <LinkPreviewAppChoice appId={selectedInstalledApp.id} />
-            <InstalledAppCardButtons appId={canManage ? selectedInstalledApp.id : null} appName={selectedInstalledApp.name} serverName={current.name} />
-            {!selectedInstalledApp.permissionApprovalRequired ? installedPermissions : null}
-            {/* Another Server's App: Uninstall, as its row had it (an App built here is deleted from its editor). */}
-            {canManage && !selectedInstalledApp.editable ? (
-              <ConnectedAppDetailSection title={formatMessage({ id: "settings.connectedApps.section.dangerZone" })}>
-                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                  <div className="text-footnote text-foreground-muted">
-                    {formatMessage({ id: "settings.connectedApps.detail.removeInstalledDescription" })}
-                  </div>
-                  <Button
-                    type="button"
-                    disabled={savingClientId === selectedInstalledApp.id}
-                    onClick={handleRequestUninstallSelectedInstalledApp}
-                    variant="danger"
-                    size="md"
-                    data-testid="connected-app-installed-uninstall"
-                  >
-                    {savingClientId === selectedInstalledApp.id ? formatMessage({ id: "settings.connectedApps.uninstalling" }) : formatMessage({ id: "settings.connectedApps.uninstallFromServer" })}
-                  </Button>
-                </div>
-              </ConnectedAppDetailSection>
-            ) : null}
-        </ConnectedAppDetailModal>
+              <InstalledAppInformation
+                developer={selectedInstalledApp.developer}
+                homepageUrl={selectedInstalledApp.homepageUrl}
+                homepageDomain={selectedInstalledApp.homepageDomain} privacyPolicyUrl={selectedInstalledApp.privacyPolicyUrl} supportUrl={selectedInstalledApp.supportUrl}
+                category={selectedInstalledApp.category}
+                updatedAt={selectedInstalledApp.updatedAt ?? null}
+              />
+              {/* Another Server's App: Remove from this Server (an App built here is deleted on its Sharing tab). */}
+              {canManage && !selectedInstalledApp.editable ? (
+                <AppRemoveSection appName={selectedInstalledApp.name} serverName={current.name} cardsRespond={selectedCardsRespond} busy={savingClientId === selectedInstalledApp.id} testId="connected-app-installed-uninstall" onRemove={handleRequestUninstallSelectedInstalledApp} />
+              ) : null}
+              </>
+            )}
+          </Fragment>
+        </ConnectedAppDetail>
       )}
-
       {selectedListing && listingDialog?.kind === "confirm" && canManage && !selectedListing.installed ? (
         <MarketplaceInstallConfirm
           listing={selectedListing}
@@ -1548,7 +1946,7 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
           errorBanner={<ConnectedAppsErrorBanner surface={connectedAppsErrorSurface} target={CONNECTED_APPS_ERROR_LISTING} error={error} />}
           installWithBot={installWithBot(selectedListing.id)}
           onBotCheckedChange={handleInstallBotCheckedChange}
-          onCancel={handleCloseListing}
+          onCancel={closeDetail}
           onConfirm={handleInstallSelectedListing}
         />
       ) : selectedListing && (
@@ -1562,7 +1960,7 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
           errorBanner={<ConnectedAppsErrorBanner surface={connectedAppsErrorSurface} target={CONNECTED_APPS_ERROR_LISTING} error={error} />}
           botHint={selectedListingBotHint}
           installWithBot={installWithBot(selectedListing.id)}
-          onClose={handleCloseListing}
+          onClose={closeDetail}
           onAdd={handleInstallSelectedListing}
           onRequestUninstall={handleRequestUninstallSelectedListing}
           onBotCheckedChange={handleInstallBotCheckedChange}
@@ -1581,17 +1979,7 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
         />
       ) : null}
 
-      {mcpEditor && canManage ? (
-        <McpAppEditor
-          key={mcpEditor.appId ?? "new"}
-          appId={mcpEditor.appId}
-          initialSection={mcpEditor.initialSection}
-          onBrowseMarketplace={handleBrowseMcpMarketplace}
-          canManage={canManage}
-          onClose={handleCloseMcpEditor}
-          onChanged={handleMcpAppChanged}
-        />
-      ) : null}
+      {mcp.render(current.name)}
 
       {canManage && showRegisterDrawer && (
         <FormDialog
@@ -1608,7 +1996,7 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
           notice={error || createdSecret ? (
             <>
               <ConnectedAppsErrorBanner surface={connectedAppsErrorSurface} target={CONNECTED_APPS_ERROR_FORM} error={error} />
-              {renderClientSecretReveal()}
+              {clientSecretReveal}
             </>
           ) : null}
           footer={(
@@ -1622,7 +2010,7 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
                     type="submit"
                     variant="accent"
                     size={inHead ? "md" : "lg"}
-                    disabled={isAppWhenToUseTooLong(clientWhenToUse) || submitting || appNotificationLoading || savingClientId === editingClient?.id}
+                    disabled={isAppWhenToUseTooLong(clientWhenToUse) || clientProfileInvalid || submitting || appNotificationLoading || savingClientId === editingClient?.id}
                   >
                     {submitting ? formatMessage({ id: "settings.common.saving" }) : editingClient ? formatMessage({ id: "settings.common.save" }) : formatMessage({ id: "settings.connectedApps.registerSubmit" })}
                   </Button>
@@ -1631,335 +2019,14 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
             </>
           )}
         >
-            <ConnectedAppEditorSection
-              sectionId="profile"
-              title={formatMessage({ id: "settings.connectedApps.section.profile" })}
-              description={formatMessage({ id: "settings.connectedApps.editor.profileDescription" })}
-              status={profileStatus}
-            >
-            {promptTextConsent && editingClient ? (
-              <DeveloperPromptTextPanel
-                key={editingClient.id}
-                clientId={editingClient.id}
-                service={editingClient.clientId}
-                published={editingClient.publishStatus === "published" || editingClient.publishStatus === "unpublish_requested"}
-                canManage={canManage}
-                onPendingText={handlePendingPromptText}
-                onConfirmed={handlePromptTextConfirmed}
-              />
-            ) : null}
-            <FormField
-              label={formatMessage({ id: "settings.connectedApps.logoLabel" })}
-              // Only before the app exists, when there is no upload yet: how to get one (as an MCP App's).
-              hint={editingClient ? undefined : formatMessage({ id: "settings.connectedApps.logoHintNew" })}
-            >
-              <div className="flex items-center gap-4">
-                <ConnectedAppLogo
-                  name={clientName || editingClient?.name || "App"}
-                  logoUrl={editingClient?.logoUrl}
-                  seed={clientId || editingClient?.clientId || "new-app"}
-                  size="lg"
-                />
-                {editingClient && (
-                  <div className="flex flex-wrap gap-2">
-                    <input
-                      ref={logoInputRef}
-                      type="file"
-                      accept="image/png,image/jpeg,image/gif,image/webp"
-                      className="hidden"
-                      onChange={handleLogoFileChange}
-                    />
-                    <Button type="button" onClick={handlePickLogo} disabled={logoUploading} size="md">
-                      <Upload size={16} />
-                      {logoUploading ? formatMessage({ id: "settings.connectedApps.uploading" }) : editingClient.logoUrl ? formatMessage({ id: "settings.connectedApps.change" }) : formatMessage({ id: "settings.connectedApps.upload" })}
-                    </Button>
-                    {editingClient.logoUrl && (
-                      <Button type="button" variant="ghost" onClick={handleClearLogo} disabled={logoUploading} size="md">
-                        {formatMessage({ id: "settings.connectedApps.reset" })}
-                      </Button>
-                    )}
-                  </div>
-                )}
-              </div>
-            </FormField>
-            <FormField label={formatMessage({ id: "settings.connectedApps.appNameLabel" })}>
-              <Input
-                type="text"
-                value={clientName}
-                onChange={handleClientNameChange}
-                className="w-full"
-                placeholder={formatMessage({ id: "settings.connectedApps.appNamePlaceholder" })}
-                required
-              />
-            </FormField>
-            <div className="grid gap-3 sm:grid-cols-2">
-              <FormField label={formatMessage({ id: "settings.connectedApps.homepageUrlFieldLabel" })}>
-                <Input
-                  type="url"
-                  value={clientHomepageUrl}
-                  onChange={handleClientHomepageUrlChange}
-                  className="w-full"
-                  render={<input placeholder="https://example.com" />}
-                />
-              </FormField>
-              <FormField label={formatMessage({ id: "settings.connectedApps.categoryLabel" })}>
-                <Select
-                  value={clientCategory}
-                  onValueChange={handleClientCategoryChange}
-                  items={publishCategoryItems}
-                >
-                  <SelectTrigger className="w-full" aria-label={formatMessage({ id: "settings.connectedApps.appCategoryAriaLabel" })}>
-                    <SelectValue placeholder={formatMessage({ id: "settings.connectedApps.categoryLabel" })} />
-                    <SelectIcon />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectList>{renderSelectItems(publishCategoryItems)}</SelectList>
-                  </SelectContent>
-                </Select>
-              </FormField>
-            </div>
-            <FormField label={formatMessage({ id: "settings.connectedApps.descriptionLabel" })}>
-              <Textarea
-                value={clientDescription}
-                onChange={handleClientDescriptionChange}
-                rows={3}
-                placeholder={formatMessage({ id: "settings.connectedApps.descriptionPlaceholder" })}
-                className="resize-none"
-              />
-            </FormField>
-            <FormField
-              label={formatMessage({ id: "settings.connectedApps.clientIdLabel" })}
-              hint={formatMessage({ id: editingClient ? (clientKeyEditable ? "settings.connectedApps.clientIdEditHint" : "settings.connectedApps.clientIdLockedHint") : "settings.connectedApps.clientIdHint" })}
-              optional={!editingClient}
-            >
-              <Input
-                type="text"
-                value={clientId}
-                onChange={handleClientIdChange}
-                className="w-full font-mono"
-                placeholder={editingClient ? undefined : formatMessage({ id: "settings.connectedApps.clientIdPlaceholder" })}
-                disabled={!!editingClient && !clientKeyEditable}
-              />
-            </FormField>
-            <AppWhenToUseField value={clientWhenToUse} onChange={handleClientWhenToUseChange} />
-            {editingClient?.linkPreviewReadOnly ? <ConnectedAppLinkPreviewReadOnlyBanner /> : null}
-            </ConnectedAppEditorSection>
-
-            <ConnectedAppEditorSection
-              sectionId="login"
-              title={formatMessage({ id: "settings.connectedApps.section.loginWithRaft" })}
-              description={formatMessage({ id: "settings.connectedApps.editor.loginDescription" })}
-              status={loginStatus}
-            >
-            <FormField label={formatMessage({ id: "settings.connectedApps.returnUrlLabel" })}>
-              <Input
-                type="url"
-                value={clientReturnUrl}
-                onChange={handleClientReturnUrlChange}
-                className="w-full"
-                render={<input placeholder="https://example.com/login/callback" />}
-              />
-            </FormField>
-            <FormField label={formatMessage({ id: "settings.connectedApps.agentManifestLabel" })} optional>
-              <Input
-                type="url"
-                value={clientAgentManifestUrl}
-                onChange={handleClientAgentManifestUrlChange}
-                className="w-full"
-                render={<input placeholder="https://example.com/.well-known/raft-agent-manifest.json" />}
-              />
-            </FormField>
-            <DeclaredScopesPicker value={clientAllowedScopes} onChange={setClientAllowedScopes} />
-            </ConnectedAppEditorSection>
-            <ConnectedAppEditorSection sectionId="setup" title={formatMessage({ id: "appSetup.title" })} description={formatMessage({ id: "appSetup.editorHint" })} status={formatMessage({ id: clientSetupRequired ? "appSetup.requiredAfterInstall" : "appSetup.notRequired" })}>
-              <AppSetupFields required={clientSetupRequired} url={clientSetupUrl} description={clientSetupDescription} onRequiredChange={setClientSetupRequired} onUrlChange={handleClientSetupUrlChange} onDescriptionChange={handleClientSetupDescriptionChange} />
-            </ConnectedAppEditorSection>
-            <ConnectedAppEditorSection
-              sectionId="permissions"
-              title={formatMessage({ id: "settings.connectedApps.section.appPermissions" })}
-              description={formatMessage({ id: "settings.connectedApps.appPermissions.description" })}
-              status={appPermissionsStatus}
-            >
-              <DeveloperAppPermissions clientId={editingClient?.id ?? null} value={appNotificationSelection} onChange={setAppNotificationSelection} state={appNotificationState} loading={appNotificationLoading} />
-              <Separator className="my-3" />
-              <label className={`flex items-start gap-3 ${submitting ? "opacity-60" : ""}`}>
-                <Checkbox
-                  checked={clientEnableBot}
-                  disabled={submitting}
-                  onCheckedChange={handleEnableBotCheckedChange}
-                  className="mt-0.5"
-                  data-testid="connected-app-enable-bot"
-                />
-                <span className="min-w-0">
-                  <span className="block text-subhead font-semibold text-foreground">{formatMessage({ id: "settings.connectedApps.enableAppIdentityLabel" })}</span>
-                  <span className="mt-0.5 block text-caption text-foreground-muted">
-                    {formatMessage({ id: "settings.connectedApps.enableAppIdentityDescription" })}
-                  </span>
-                </span>
-              </label>
-              {/* The bot joins a Server from that Server's installed-app detail,
-                  this one included (f5): the editor only says where. */}
-              {editingClient?.enableBot && clientEnableBot && editingClient.bot ? (
-                <p className="mt-2 pl-8 text-footnote text-foreground-muted" data-testid="connected-app-bot-editor-hint">
-                  {formatMessage({ id: "settings.connectedApps.appIdentity.editorHint" }, {
-                    handle: editingClient.bot.handle,
-                    link: (chunks: ReactNode[]) => (
-                      <TextLink key="installed-apps" variant="strong" onClick={handleOpenBotFromEditor}>{chunks}</TextLink>
-                    ),
-                  })}
-                </p>
-              ) : null}
-            </ConnectedAppEditorSection>
-            <ConnectedAppEditorSection
-              sectionId="notifications"
-              title={<AppNotificationsLabel />}
-              description={formatMessage({ id: "settings.connectedApps.editor.notificationsDescription" })}
-              status={notificationsStatus}
-            >
-            <DeveloperAppNotifications
-              embedded
-              clientId={editingClient?.id ?? null}
-              value={appNotificationSelection}
-              onChange={setAppNotificationSelection}
-              state={appNotificationState}
-              loading={appNotificationLoading}
-              onConfigurationOpenChange={setAppNotificationConfigurationOpen}
-              onStateChange={handleAppNotificationStateChange}
-              onError={setError}
-            />
-            </ConnectedAppEditorSection>
-            {editingClient && cardButtons.view ? (
-              <ConnectedAppCardButtonsSection
-                read={cardButtons.view}
-                appName={editingClient.name}
-                serverName={current?.name ?? ""}
-                onAllow={cardButtons.allow}
-                onWithdraw={cardButtons.withdraw}
-              />
-            ) : null}
-            {/* Sharing, publishing and the app's lifecycle act on a saved app;
-                a new app's form stops at what can be filled in now (the
-                Webhook section says that it waits for the save). */}
-            {editingClient && (
-            <ConnectedAppEditorSection
-              sectionId="distribution"
-              title={formatMessage({ id: "settings.connectedApps.section.distribution" })}
-              description={formatMessage({ id: "settings.connectedApps.editor.distributionDescription" })}
-              status={distributionStatus}
-            >
-            <AppServerVouchSwitch client={editingClient} onUpdated={applyUpdatedClient} onError={setError} />
-            {sourceOwnedConnectedAppStatusHint(editingClient.publishStatus) ? (
-              <Banner live={false} intent="warning" density="sm">
-                {formatMessage({ id: sourceOwnedConnectedAppStatusHint(editingClient.publishStatus)! })}
-              </Banner>
-            ) : null}
-            {(editingClient.publishStatus === "publish_requested" || editingClient.publishStatus === "in_review") && (
-              <ConnectedAppEditorActionRow
-                testId="connected-app-withdraw-publish-card"
-                title={formatMessage({ id: "settings.connectedApps.editor.withdrawPublishTitle" })}
-                description={formatMessage({ id: "settings.connectedApps.editor.withdrawPublishDescription" })}
-                action={(
-                  <Button
-                    type="button"
-                    size="md"
-                    onClick={handleWithdrawPublishEditingClient}
-                    disabled={savingClientId === editingClient.id}
-                    data-testid="connected-app-withdraw-publish-button"
-                  >
-                    {formatMessage({ id: "settings.connectedApps.editor.withdrawPublish" })}
-                  </Button>
-                )}
-              />
-            )}
-            {(editingClient.publishStatus === "private" || editingClient.publishStatus === "rejected") && (
-              <ConnectedAppEditorActionRow
-                testId="connected-app-private-share-card"
-                title={formatMessage({ id: "settings.connectedApps.privateShareTitle" })}
-                description={formatMessage({ id: "settings.connectedApps.privateShareTargetDesc" })}
-              >
-                <ConnectedAppShareLinks
-                  key={editingClient.id}
-                  clientId={editingClient.id}
-                  onClientUpdated={applyUpdatedClient}
-                  onError={setError}
-                />
-              </ConnectedAppEditorActionRow>
-            )}
-            {(editingClient.publishStatus === "private" || editingClient.publishStatus === "rejected") && (
-              <ConnectedAppEditorActionRow
-                title={formatMessage({ id: "settings.connectedApps.publishRequestTitle" })}
-                description={formatMessage({ id: "settings.connectedApps.distributionMetadataNote" })}
-                action={(
-                  <Button
-                    type="button"
-                    onClick={handleRequestPublishEditingClient}
-                    disabled={isAppWhenToUseTooLong(clientWhenToUse) || savingClientId === editingClient.id}
-                    size="md"
-                  >
-                    {savingClientId === editingClient.id ? formatMessage({ id: "settings.connectedApps.requesting" }) : formatMessage({ id: "settings.connectedApps.requestPublish" })}
-                  </Button>
-                )}
-              />
-            )}
-            {editingClient.publishStatus === "published" ? (
-              <Banner live={false} intent="success" density="sm">
-                {formatMessage({ id: "settings.connectedApps.publishedMarketplaceNote" })}
-              </Banner>
-            ) : null}
-            </ConnectedAppEditorSection>
-            )}
-
-            {editingClient && (
-            <ConnectedAppEditorSection
-              sectionId="danger"
-              title={formatMessage({ id: "settings.connectedApps.section.dangerZone" })}
-              description={formatMessage({ id: "settings.connectedApps.editor.dangerDescription" })}
-              status={formatMessage({ id: "settings.connectedApps.editor.dangerStatusRestricted" })}
-            >
-              <ConnectedAppEditorActionRow
-                title={formatMessage({ id: "settings.connectedApps.editor.clientSecretTitle" })}
-                description={formatMessage({ id: "settings.connectedApps.editor.clientSecretDescription" })}
-                action={(
-                  <Button
-                    type="button"
-                    size="md"
-                    variant="warning"
-                    onClick={handleRequestRegenerateSecret}
-                    disabled={submitting || regeneratingClientId === editingClient.id}
-                    data-testid="connected-app-regenerate-secret-button"
-                  >
-                    {formatMessage({ id: regeneratingClientId === editingClient.id
-                      ? "settings.connectedApps.editor.regeneratingClientSecret"
-                      : "settings.connectedApps.editor.regenerateClientSecret" })}
-                  </Button>
-                )}
-              />
-              {canRequestOfflineSourceOwnedConnectedApp(editingClient.publishStatus) ? (
-                <ConnectedAppEditorActionRow
-                  title={formatMessage({ id: "settings.connectedApps.editor.marketplaceLifecycleTitle" })}
-                  description={formatMessage({ id: "settings.connectedApps.editor.marketplaceLifecycleDescription" })}
-                  action={(
-                    <Button type="button" size="md" onClick={handleRequestOfflineEditingClient}>
-                      {formatMessage({ id: "settings.connectedApps.editor.requestOffline" })}
-                    </Button>
-                  )}
-                />
-              ) : null}
-              {canDeleteSourceOwnedConnectedApp(editingClient.publishStatus) ? (
-                <ConnectedAppEditorActionRow
-                  testId="connected-app-delete-card"
-                  title={formatMessage({ id: "settings.connectedApps.deleteApp" })}
-                  description={formatMessage({ id: "settings.connectedApps.deleteAppDescription" })}
-                  action={(
-                    <Button type="button" size="md" variant="danger" onClick={handleRequestDeleteEditingClient}>
-                      <Trash2 size={16} />
-                      {formatMessage({ id: "settings.connectedApps.delete" })}
-                    </Button>
-                  )}
-                />
-              ) : null}
-            </ConnectedAppEditorSection>
-            )}
+            {editorProfileSection}
+            {editorLoginSection}
+            {editorSetupSection}
+            {editorPermissionsSection}
+            {editorNotificationsSection}
+            {editorCardButtonsSection}
+            {editorDistributionSection}
+            {editorDangerSection}
         </FormDialog>
       )}
 
@@ -1978,7 +2045,7 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
           loadingLabel={formatMessage({ id: "settings.connectedApps.deleting" })}
           confirmIcon={<Trash2 size={14} />}
           confirmTestId="connected-app-delete-confirm-button"
-          layer={showRegisterDrawer ? 1 : undefined}
+          layer={showRegisterDrawer || selectedInstalledApp ? 1 : undefined}
           onClose={handleCloseDeleteClient}
           onConfirm={handleConfirmDeleteClient}
         />
@@ -2025,7 +2092,7 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
           loadingLabel={formatMessage({ id: "settings.connectedApps.editor.requestOfflineConfirmLoading" })}
           confirmIcon={<Upload size={14} className="rotate-180" />}
           confirmVariant="warning"
-          layer={showRegisterDrawer ? 1 : undefined}
+          layer={showRegisterDrawer || selectedInstalledApp ? 1 : undefined}
           onClose={handleCloseOfflineRequest}
           onConfirm={handleConfirmOfflineRequest}
         />
@@ -2040,22 +2107,12 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
         />
       ) : null}
       {canManage && marketplaceUninstallTarget && (
-        <ConfirmDialog
-          chromeLocale="active"
-          title={formatMessage({ id: "settings.connectedApps.uninstallAppTitle" }, { name: marketplaceUninstallTarget.name })}
-          message={(
-            <>
-              {formatMessage({ id: "settings.connectedApps.uninstallMessagePrefix" })}
-              <code className="rounded-sticker bg-fill-muted px-1 font-mono text-mono-code text-foreground">{marketplaceUninstallTarget.clientId}</code>
-              {formatMessage({ id: "settings.connectedApps.uninstallMessageSuffix" })}
-              {marketplaceUninstallTarget.official && (
-                <> {formatMessage({ id: "settings.connectedApps.uninstallOfficialOptOut" })}</>
-              )}
-            </>
-          )}
-          confirmLabel={formatMessage({ id: "settings.connectedApps.uninstallApp" })}
-          loadingLabel={formatMessage({ id: "settings.connectedApps.uninstallingConfirm" })}
-          confirmIcon={<Trash2 size={14} />}
+        <AppRemoveDialog
+          appName={marketplaceUninstallTarget.name}
+          logoUrl={marketplaceUninstallTarget.logoUrl}
+          logoSeed={marketplaceUninstallTarget.defaultLogoSeed}
+          serverName={current.name}
+          lines={uninstallLines(marketplaceUninstallTarget)}
           confirmTestId="connected-app-uninstall-confirm-button"
           layer={selectedListing?.id === marketplaceUninstallTarget.id || selectedInstalledApp?.id === marketplaceUninstallTarget.id ? 1 : undefined}
           onClose={handleCloseMarketplaceUninstall}
@@ -2069,23 +2126,42 @@ export function IntegrationsSection({ variant = "settings" }: { variant?: "page"
     // Raft DS › Page structure: the head (the title alone), the toolbar (the
     // tabs its scope, Add App at its end) drawn at once and pinned; only the
     // list scrolls. On a phone it is a pushed page with Back.
+    // An App's details are a column of the row beside the list (ConnectedAppDetail, rowPlan APPS_PAGE_APP): the list
+    // is the row's conversation, its content kept at 360 and clipped (fading at its edge) when the row narrows it,
+    // down to a 160px strip while the details are expanded; its head has the row's Expand too. Where the region is too
+    // narrow for both, the details cover the list, which stays mounted (its scroll and filters kept) but out of reach.
+    const listingDetailOpen = selectedListing !== null && !(listingDialog?.kind === "confirm" && canManage && !selectedListing.installed);
+    const detailOpen = selectedInstalledApp !== null || listingDetailOpen || discover.service !== null || mcp.shown !== null;
+    const covered = detailOpen && detailPlacement.mode === "cover";
     return (
-      <div className="flex min-h-0 flex-1 flex-col bg-layer-canvas text-foreground" data-testid="apps-page">
-        <PanelHeader
-          title={pageTitle}
-          onMobileBack={onAppsMobileBack}
-          mobileBackProps={appsMobileBackProps}
-        />
-        <div className="shrink-0">
-          {toolbar}
-        </div>
-        <ScrollArea ref={appsScrollRef} className="min-h-0 flex-1" contentClassName="px-4 py-4 safe-bottom md:px-(--surface-inset)" data-testid="apps-page-scroller">
-          <PagePullToRefreshIndicator pull={appsPull} />
-          <div className="stack-y-4" data-testid="connected-apps-v3-section">
-            {body}
+      <div className="relative flex min-h-0 min-w-0 flex-1 bg-layer-canvas text-foreground" data-testid="apps-page">
+        <div
+          ref={appsListRef}
+          className="flex min-h-0 min-w-0 flex-1 flex-col outline-none"
+          // Focus's last place when the details close and nothing else takes it (a link opened them, and the App's card isn't shown).
+          tabIndex={-1}
+          inert={covered}
+          aria-hidden={covered ? true : undefined}
+          data-testid="apps-page-list"
+        >
+          <PanelHeader
+            title={pageTitle}
+            onMobileBack={onAppsMobileBack}
+            mobileBackProps={appsMobileBackProps}
+            // The list's Expand, a column of the row like the details beside it (shown only while they are).
+            actions={<RowExpandAction region={CONVERSATION} testId="apps-page-list-expand" />}
+          />
+          <div className="shrink-0">
+            {toolbar}
           </div>
-        </ScrollArea>
-        {dialogs}
+          <ScrollArea ref={appsScrollRef} className="min-h-0 flex-1" contentClassName="px-4 py-4 safe-bottom md:px-(--surface-inset)" data-testid="apps-page-scroller">
+            <PagePullToRefreshIndicator pull={appsPull} />
+            <div className="stack-y-4" data-testid="connected-apps-v3-section">
+              {body}
+            </div>
+          </ScrollArea>
+        </div>
+        <AppDetailHostContext.Provider value={detailHost}>{dialogs}</AppDetailHostContext.Provider>
       </div>
     );
   }

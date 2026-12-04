@@ -1,11 +1,11 @@
 import {
   Button,
   FieldDescription,
+  helperText,
 } from "@botiverse/raft-ui";
 import { useCallback, useState } from "react";
 import { useIntl } from "react-intl";
 import { Plus } from "lucide-react";
-import { TASK_V2_CONVERSATIONS_FLAG_KEY, useServerFeatureFlag } from "../../store/serverFeatureFlags";
 import { useTaskStore } from "../../store/taskStore";
 import type { Task } from "../../store/taskStore";
 import DialogCard from "../ui/DialogCard";
@@ -43,13 +43,11 @@ interface CreateTaskDialogProps {
 }
 
 /**
- * New task. Task v2 without a source message, a task is a message the person
- * sends (CreateTaskMessageDialog); otherwise titles, one task each, from a
- * message (task v2) or on their own (before task v2).
+ * New task. Without a source message, a task is a message the person sends
+ * (CreateTaskMessageDialog); from a message, titles, one task each.
  */
 export default function CreateTaskDialog({ channelId, defaultChannelId = null, onClose, onCreated, sourceMessage }: CreateTaskDialogProps) {
-  const taskV2 = useServerFeatureFlag(TASK_V2_CONVERSATIONS_FLAG_KEY).enabled;
-  if (taskV2 && !sourceMessage) {
+  if (!sourceMessage) {
     return <CreateTaskMessageDialog channelId={channelId} defaultChannelId={defaultChannelId} onClose={onClose} onCreated={onCreated} />;
   }
   return (
@@ -59,7 +57,6 @@ export default function CreateTaskDialog({ channelId, defaultChannelId = null, o
       onClose={onClose}
       onCreated={onCreated}
       sourceMessage={sourceMessage}
-      taskV2={taskV2}
     />
   );
 }
@@ -70,19 +67,17 @@ function CreateTaskTitlesDialog({
   onClose,
   onCreated,
   sourceMessage,
-  taskV2,
-}: CreateTaskDialogProps & { taskV2: boolean }) {
+}: CreateTaskDialogProps & { sourceMessage: CreateTaskSourceMessage }) {
   const { formatMessage } = useIntl();
   const { channelId, channelOptions, pickedChannelId, handleChannelChange } = useCreateTaskChannel(fixedChannelId, defaultChannelId);
-  const [titles, setTitles] = useState<string[]>(() => [sourceMessage ? titleFromMessage(sourceMessage.text) : ""]);
+  const [titles, setTitles] = useState<string[]>(() => [titleFromMessage(sourceMessage.text)]);
   const [error, setError] = useState("");
   // No channel picked: said under the Channel field, not in the banner.
   const [channelError, setChannelError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const createTasks = useTaskStore((s) => s.createTasks);
-  // Task v2 (from a message): a task can start in Backlog, Todo or In
-  // progress, and creating in Backlog asks nothing. Off, the dialog stays
-  // titles only.
+  // A task can start in Backlog, Todo or In progress, and creating in
+  // Backlog asks nothing.
   const { status, statusItems, handleStatusChange } = useCreateTaskStatus();
 
   const isBatch = titles.length > 1;
@@ -123,7 +118,7 @@ function CreateTaskTitlesDialog({
 
     setSubmitting(true);
     try {
-      const created = await createTasks(channelId, nonEmpty, sourceMessage?.id, taskV2 ? status : undefined, undefined);
+      const created = await createTasks(channelId, nonEmpty, sourceMessage.id, status, undefined);
       onCreated?.(created);
       onClose();
     } catch (err: unknown) {
@@ -135,19 +130,15 @@ function CreateTaskTitlesDialog({
 
   return (
     <DialogCard
-      title={sourceMessage
-        ? formatMessage({ id: "task.create.fromMessageHeading" }, { count: isBatch ? 2 : 1 })
-        : formatMessage({ id: "task.create.heading" }, { count: isBatch ? 2 : 1 })}
+      title={formatMessage({ id: "task.create.fromMessageHeading" }, { count: isBatch ? 2 : 1 })}
       onClose={onClose}
       narrow="sheet"
     >
         <form onSubmit={handleSubmit} className="stack-y-4 md:pointer-fine:stack-y-3">
-          {sourceMessage && (
-            <blockquote className="rounded-control border border-line-hairline bg-layer-card px-3 py-2 text-footnote text-foreground-muted" data-testid="create-task-source-message">
-              <span className="font-semibold text-foreground">{sourceMessage.senderName}</span>
-              <span className="line-clamp-3">{sourceMessage.text}</span>
-            </blockquote>
-          )}
+          <blockquote className="rounded-control border border-line-hairline bg-layer-card px-3 py-2 text-footnote text-foreground-muted" data-testid="create-task-source-message">
+            <span className="font-semibold text-foreground">{sourceMessage.senderName}</span>
+            <span className="line-clamp-3">{sourceMessage.text}</span>
+          </blockquote>
           {error && (
             <Banner intent="warning">
               {error}
@@ -187,18 +178,16 @@ function CreateTaskTitlesDialog({
             </Button>
           </div>
 
-          {taskV2 && (
-            <CreateTaskStatusField
-              status={status}
-              items={statusItems}
-              onValueChange={handleStatusChange}
-              description={titleCount > 1 ? (
-                <FieldDescription data-testid="create-task-status-applies">
-                  {formatMessage({ id: "task.create.statusAppliesToAll" }, { count: titleCount })}
-                </FieldDescription>
-              ) : null}
-            />
-          )}
+          <CreateTaskStatusField
+            status={status}
+            items={statusItems}
+            onValueChange={handleStatusChange}
+            description={titleCount > 1 ? (
+              <FieldDescription data-testid="create-task-status-applies">
+                {helperText(formatMessage({ id: "task.create.statusAppliesToAll" }, { count: titleCount }), { why: "consequence", about: "task status" })}
+              </FieldDescription>
+            ) : null}
+          />
 
           <DialogCardFooter>
             <Button size="lg"

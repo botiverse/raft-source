@@ -4,6 +4,7 @@
   "testFileGlob": "src/**/*.test.ts",
   "files": [
     "src/apiClient.authclient.test.ts",
+    "src/apiClient.refusalShapes.test.ts",
     "src/attach.test.ts",
     "src/browserHandoff.test.ts",
     "src/bundleConfig.test.ts",
@@ -17,13 +18,18 @@
     "src/concurrency.test.ts",
     "src/detach.test.ts",
     "src/deviceSessionRetire.test.ts",
+    "src/diagnosticsExport.keyBackstop.test.ts",
+    "src/diagnosticsExport.test.ts",
+    "src/diagnosticsReportIssueExport.test.ts",
     "src/doctor.test.ts",
     "src/duplicateKeyGuard.test.ts",
     "src/durableFile.test.ts",
     "src/externalInstaller.test.ts",
     "src/externalSupervisor.service.test.ts",
     "src/externalSupervisor.test.ts",
+    "src/handover.test.ts",
     "src/health.test.ts",
+    "src/hostingComputerGuard.test.ts",
     "src/importCycles.test.ts",
     "src/installerRepairHint.test.ts",
     "src/internal/h-family-chaos.test.ts",
@@ -62,6 +68,7 @@
     "src/procJobs.test.ts",
     "src/proxy.test.ts",
     "src/reset.test.ts",
+    "src/residentDaemonStartupRefusal.test.ts",
     "src/residentPrivacyMode.test.ts",
     "src/residentRevokedStop.test.ts",
     "src/residentSpawn.test.ts",
@@ -96,8 +103,11 @@
     "src/systemTrust.test.ts",
     "src/targetServer.test.ts",
     "src/turnActivity.test.ts",
+    "src/upgradeClaim.service.test.ts",
     "src/upgradeDrain.service.test.ts",
+    "src/upgradePrefetch.test.ts",
     "src/upgradeScope.test.ts",
-    "src/version.test.ts"
+    "src/version.test.ts",
+    "src/windowsHide.sourceContract.test.ts"
   ]
 }

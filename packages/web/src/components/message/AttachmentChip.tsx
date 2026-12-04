@@ -15,6 +15,7 @@ import {
 } from "@botiverse/raft-ui";
 import { CommentIcon } from "@botiverse/ricons";
 import { AttachmentTypeBadge } from "./AttachmentTypeBadge";
+import { useAttachmentDownloading } from "./downloadAttachment";
 
 type MessageAttachment = NonNullable<Message["attachments"]>[number];
 
@@ -70,6 +71,11 @@ export function AttachmentChip({
 }: AttachmentChipProps) {
   const { formatMessage } = useIntl();
   const resolvedLoadingLabel = loadingLabel ?? formatMessage({ id: "message.attachment.openingPreview" });
+  // Its download running (downloadAttachment.ts): the download mark is the loading state's spinner meanwhile.
+  const downloading = useAttachmentDownloading(attachment.id);
+  const downloadMark = downloading
+    ? <Spinner size="xs" aria-label={formatMessage({ id: "message.attachment.downloading" })} />
+    : <Download size={16} />;
   const disabled = isOptimistic || loading || !onClick;
   // Per-state overrides on top of the RUI card recipe. Loading is a passive
   // indicator (DS Loading: never the action pink), so the card keeps its
@@ -99,7 +105,7 @@ export function AttachmentChip({
       aria-hidden="true"
       data-message-affordance={affordanceName ?? "file-download"}
     >
-      <Download size={16} />
+      {downloadMark}
     </MessageAttachmentAction>
   ) : affordance === "preview" ? (
     <MessageAttachmentAction
@@ -121,7 +127,7 @@ export function AttachmentChip({
     <MessageAttachmentCard
       render={disabled ? <div /> : <button type="button" />}
       onClick={disabled ? undefined : onClick}
-      aria-busy={loading ? "true" : undefined}
+      aria-busy={loading || (downloading && affordance === "download") ? "true" : undefined}
       aria-label={ariaLabel ?? attachment.filename}
       className={`${COMPACT_CHIP_LAYOUT}${stateClassName ? ` ${stateClassName}` : ""}`}
     >
@@ -182,8 +188,9 @@ export function AttachmentChip({
                   data-message-affordance={secondaryDownload.affordanceName ?? "file-download"}
                   aria-label={secondaryDownload.label}
                   onClick={handleSecondaryDownload}
+                  aria-busy={downloading ? "true" : undefined}
                 >
-                  <Download size={16} />
+                  {downloadMark}
                 </MessageAttachmentAction>
               ) : null}
               {affordanceIcon}

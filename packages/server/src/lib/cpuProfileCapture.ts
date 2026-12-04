@@ -13,6 +13,45 @@ export interface TimedCpuProfile {
   stopMs: number;
 }
 
+type BackgroundCpuProfilerPauseHook = () => () => void;
+
+let backgroundProfilerPauseHook: BackgroundCpuProfilerPauseHook | null = null;
+
+/**
+ * Register a background profiler (such as continuous `@datadog/pprof` time
+ * sampling) that yields V8's single isolate `CpuProfiler` whenever an
+ * exclusive inspector capture runs. Returns an unregister callback.
+ */
+export function registerBackgroundCpuProfiler(pause: BackgroundCpuProfilerPauseHook): () => void {
+  backgroundProfilerPauseHook = pause;
+  return () => {
+    if (backgroundProfilerPauseHook === pause) {
+      backgroundProfilerPauseHook = null;
+    }
+  };
+}
+
+function pauseBackgroundProfilerSafely(): () => void {
+  const hook = backgroundProfilerPauseHook;
+  if (!hook) return () => {};
+  let resume: (() => void) | null = null;
+  try {
+    resume = hook();
+  } catch {
+    return () => {};
+  }
+  let resumed = false;
+  return () => {
+    if (resumed) return;
+    resumed = true;
+    try {
+      resume?.();
+    } catch {
+      // Resuming background sampling must never fail an ops capture response.
+    }
+  };
+}
+
 /**
  * Sample this process's main thread with V8's CPU profiler for `durationMs`
  * (V8 default sampling interval) and return the `.cpuprofile` object. The
@@ -30,22 +69,27 @@ export async function captureTimedCpuProfile(
   durationMs: number,
   options: { samplingIntervalUs?: number } = {},
 ): Promise<TimedCpuProfile> {
-  const startedAt = performance.now();
-  const session = new Session();
-  session.connect();
+  const resumeBackground = pauseBackgroundProfilerSafely();
   try {
-    await session.post("Profiler.enable");
-    if (options.samplingIntervalUs) {
-      await session.post("Profiler.setSamplingInterval", { interval: options.samplingIntervalUs });
+    const startedAt = performance.now();
+    const session = new Session();
+    session.connect();
+    try {
+      await session.post("Profiler.enable");
+      if (options.samplingIntervalUs) {
+        await session.post("Profiler.setSamplingInterval", { interval: options.samplingIntervalUs });
+      }
+      await session.post("Profiler.start");
+      const startMs = performance.now() - startedAt;
+      await delay(durationMs, undefined, { ref: false });
+      const stoppingAt = performance.now();
+      const { profile } = await session.post("Profiler.stop");
+      return { profile, startMs, stopMs: performance.now() - stoppingAt };
+    } finally {
+      session.disconnect();
     }
-    await session.post("Profiler.start");
-    const startMs = performance.now() - startedAt;
-    await delay(durationMs, undefined, { ref: false });
-    const stoppingAt = performance.now();
-    const { profile } = await session.post("Profiler.stop");
-    return { profile, startMs, stopMs: performance.now() - stoppingAt };
   } finally {
-    session.disconnect();
+    resumeBackground();
   }
 }
 
@@ -54,14 +98,20 @@ let profilerReleasedAt = -Infinity;
 
 /**
  * One capture per process: two overlapping captures would each perturb the
- * other's samples. Returns the release function, or null when one is running.
+ * other's samples. Pauses any registered continuous profiler while held.
+ * Returns the release function, or null when an exclusive capture is running.
  */
 export function tryAcquireCpuProfiler(): (() => void) | null {
   if (profilerHeld) return null;
   profilerHeld = true;
+  const resumeBackground = pauseBackgroundProfilerSafely();
+  let released = false;
   return () => {
+    if (released) return;
+    released = true;
     profilerHeld = false;
     profilerReleasedAt = performance.now();
+    resumeBackground();
   };
 }
 

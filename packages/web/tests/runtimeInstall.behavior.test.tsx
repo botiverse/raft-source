@@ -1,7 +1,7 @@
 // DOM nodes never go to node:assert as values (tests/assertionNullCompareGuard.test.ts).
 // Install on the web (docs/contracts/runtime-auth.md §6e). Offered only where the server's runtime-auth read says so
-// for that runtime (`runtimeInstall` and the Computer's `installableRuntimes`: runtime_install_button, a viewer who
-// may act, the same people as Upgrade, a Computer that runs that runtime's installer), on the Computer page's
+// for that runtime (`runtimeInstall` and the Computer's `installableRuntimes`: a viewer who may act, the same people
+// as Upgrade, and a Computer that runs that runtime's installer), on the Computer page's
 // "not installed" chip. A press reads the plan first and shows the exact commands and the vendor's page; only the
 // confirm runs it. Where OAR will not run them (administrator rights, a missing tool, an unknown location) the
 // steps are shown to run by hand, with no Install. Then one plain sentence per outcome.
@@ -86,7 +86,7 @@ async function openGrokCard() {
 test("offered only with the server's say-so, to a viewer who may act, for a runtime the Computer can install", () => {
   assert.equal(runtimeInstallOffered(OFFERED, "grok"), true);
   assert.equal(runtimeInstallOffered(OFFERED, "qwen"), false, "the Computer did not report qwen installable");
-  assert.equal(runtimeInstallOffered(BASE, "grok"), false, "no runtime_install_button, or an older server or Computer");
+  assert.equal(runtimeInstallOffered(BASE, "grok"), false, "an older server or Computer");
   assert.equal(runtimeInstallOffered({ ...OFFERED, canAct: false }, "grok"), false, "a viewer who may not act");
   assert.equal(runtimeInstallOffered(OFFERED, null), false, "a runtime with no sign-in id (Cursor)");
   assert.equal(runtimeInstallOffered(null, "grok"), false);
@@ -125,10 +125,59 @@ test("Install shows the exact commands and the vendor's page first; only the con
     "/servers/s1/machines/m1/runtimes/grok/install-plan",
     "/servers/s1/machines/m1/runtimes/grok/install",
   ]);
-  assert.ok(posts.every((post) => JSON.stringify(post.body) === JSON.stringify({ respondAsync: true })), "no command, URL or line from the web");
+  // No command, URL or line from the web: the plan read sends nothing else, the install only says this page reads OAR's failure reason and the output's tail.
+  assert.deepEqual(posts.map((post) => post.body), [{ respondAsync: true }, { failureReason: true, outputTail: true, respondAsync: true }], "no command, URL or line from the web");
 
   await act(async () => finish({ result: { kind: "installed", version: "0.1.9" } }));
   assert.equal((await screen.findByTestId("runtime-install-outcome")).textContent, "Installed Grok Build 0.1.9.");
+});
+
+test("a failed install says why as far as its exit code tells, then gives the same steps to run by hand, so Install is not pressed again blindly", async () => {
+  const outcomes: Array<[RuntimeInstallResult, RegExp]> = [
+    [{ kind: "failed", exitCode: 0 }, /installer finished, but Grok Build still isn't on this Computer\./],
+    [{ kind: "failed", exitCode: 2 }, /installer stopped with error code 2/],
+    [{ kind: "failed", exitCode: null }, /installer was stopped before it finished \(by the 10-minute limit or by the system\)/],
+  ];
+  for (const [result, sentence] of outcomes) {
+    const { client } = fakeClient(OFFERED, { install: async () => ({ result }) });
+    chips(client);
+    fireEvent.click(await openGrokCard());
+    fireEvent.click(await screen.findByTestId("runtime-install-confirm"));
+    await waitFor(() => assert.match(screen.getByTestId("runtime-install-outcome").textContent ?? "", sentence));
+    assert.match(screen.getByTestId("runtime-install-failed-manual").textContent ?? "", /To install it yourself, run this on/);
+    assert.equal(screen.getByTestId("runtime-install-failed-steps").textContent, STEP);
+    assert.equal(screen.getByTestId("runtime-install-failed-source").getAttribute("href"), "https://docs.x.ai/docs/grok-build");
+    cleanup();
+  }
+
+  // Any other outcome shows no manual steps.
+  const { client } = fakeClient(OFFERED, { install: async () => ({ result: { kind: "installed", version: "0.1.9" } }) });
+  chips(client);
+  fireEvent.click(await openGrokCard());
+  fireEvent.click(await screen.findByTestId("runtime-install-confirm"));
+  await waitFor(() => assert.equal(screen.getByTestId("runtime-install-outcome").textContent, "Installed Grok Build 0.1.9."));
+  assert.ok(screen.queryByTestId("runtime-install-failed-manual") === null);
+});
+
+test("a failed install with the output's last lines shows them under the reason, before the steps to run by hand", async () => {
+  const TAIL = "npm error code E404\nnpm error 404 Not Found - GET https://registry.npmjs.org/@deepseek-ai%2fdsh";
+  const { client } = fakeClient(OFFERED, { install: async () => ({ result: { kind: "failed", exitCode: 1, reason: "installer_failed", outputTail: TAIL } }) });
+  chips(client);
+  fireEvent.click(await openGrokCard());
+  fireEvent.click(await screen.findByTestId("runtime-install-confirm"));
+  await waitFor(() => assert.match(screen.getByTestId("runtime-install-outcome").textContent ?? "", /installer stopped with error code 1/));
+  assert.match(screen.getByTestId("runtime-install-failed-output").textContent ?? "", /Last lines of the install output/);
+  assert.equal(screen.getByTestId("runtime-install-failed-output-tail").textContent, TAIL);
+  assert.equal(screen.getByTestId("runtime-install-failed-steps").textContent, STEP);
+  cleanup();
+
+  // Without a tail (an older Computer, or nothing printed): no block.
+  const without = fakeClient(OFFERED, { install: async () => ({ result: { kind: "failed", exitCode: 1 } }) });
+  chips(without.client);
+  fireEvent.click(await openGrokCard());
+  fireEvent.click(await screen.findByTestId("runtime-install-confirm"));
+  await waitFor(() => assert.match(screen.getByTestId("runtime-install-outcome").textContent ?? "", /installer stopped with error code 1/));
+  assert.ok(screen.queryByTestId("runtime-install-failed-output") === null);
 });
 
 test("Cancel runs nothing", async () => {
@@ -173,7 +222,9 @@ test("one plain sentence per outcome", () => {
     [{ kind: "done", runtime: "grok", result: { kind: "installed", version: "0.1.9" } }, "machine.runtimeInstall.installedVersion", "success"],
     [{ kind: "done", runtime: "grok", result: { kind: "installed" } }, "machine.runtimeInstall.installed", "success"],
     [{ kind: "done", runtime: "grok", result: { kind: "already_installed" } }, "machine.runtimeInstall.alreadyInstalled", "success"],
-    [{ kind: "done", runtime: "grok", result: { kind: "failed", exitCode: 1 } }, "machine.runtimeInstall.failed", "warning"],
+    [{ kind: "done", runtime: "grok", result: { kind: "failed", exitCode: 1 } }, "machine.runtimeInstall.failed.exitCode", "warning"],
+    [{ kind: "done", runtime: "grok", result: { kind: "failed", exitCode: 0 } }, "machine.runtimeInstall.failed.notFound", "warning"],
+    [{ kind: "done", runtime: "grok", result: { kind: "failed", exitCode: null } }, "machine.runtimeInstall.failed.timeout", "warning"],
     [{ kind: "done", runtime: "grok", result: { kind: "unsupported", reason: "platform" } }, "machine.runtimeInstall.unsupported.platform", "warning"],
     [{ kind: "done", runtime: "grok", result: { kind: "unsupported", reason: "line_required" } }, "machine.runtimeInstall.unsupported.other", "warning"],
     [{ kind: "done", runtime: "grok", result: { kind: "error", code: "in_progress" } }, "machine.runtimeInstall.inProgress", "warning"],

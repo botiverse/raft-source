@@ -11,7 +11,7 @@
  * settings; the API helpers and the failure parsing are shared
  * (settings/secondFactorApi.ts).
  */
-import { Button, Input, Separator, TextLink, TextSans } from "@botiverse/raft-ui";
+import { Button, helperText, Input, Separator, TextLink } from "@botiverse/raft-ui";
 import { KeyRound, Smartphone, Ticket } from "lucide-react";
 import { useCallback, useId, useMemo, useState } from "react";
 import type { ChangeEvent, FormEvent, ReactNode } from "react";
@@ -25,6 +25,7 @@ import {
   stepUpThisSignIn,
 } from "../settings/secondFactorApi";
 import type { StepUpAnswer } from "../settings/secondFactorApi";
+import { codeRefusalCopy } from "./codeRefusalCopy";
 import Banner from "../ui/Banner";
 import FormField from "../ui/FormField";
 import { EarlierPasskeyLink } from "./EarlierPasskey";
@@ -65,7 +66,7 @@ export function CodeField({ method, value, onChange, error, disabled }: {
   return (
     <FormField
       label={formatMessage({ id: totp ? "auth.secondFactor.totpLabel" : "auth.secondFactor.backupLabel" })}
-      hint={formatMessage({ id: totp ? "auth.secondFactor.totpHint" : "auth.secondFactor.backupHint" })}
+      hint={totp ? undefined : helperText(formatMessage({ id: "auth.secondFactor.backupHint" }), { why: "consequence", about: "backup code" })}
       error={error || undefined}
       htmlFor={id}
     >
@@ -101,9 +102,6 @@ export function PasskeyPrompt({ busy, onUse, onUseEarlier }: { busy: boolean; on
   const { formatMessage } = useIntl();
   return (
     <div className="stack-y-3">
-      <TextSans size="small" variant="muted" className="text-center">
-        {formatMessage({ id: "auth.secondFactor.passkeyHint" })}
-      </TextSans>
       <Button type="button" size="xl" variant="accent" className="w-full gap-2" onClick={onUse} disabled={busy}>
         {busy ? null : <KeyRound aria-hidden="true" />}
         {formatMessage({ id: busy ? "auth.secondFactor.passkeyWaiting" : "auth.secondFactor.passkeyButton" })}
@@ -203,33 +201,13 @@ export function useCodeFailure() {
   const { formatClock } = useTimeFormatter();
   return useCallback((err: unknown, method: SignInSecondFactorMethod): CodeFailure => {
     const failure = secondFactorFailureOf(err);
-    switch (failure.code) {
-      case "second_factor_code_invalid":
-        if (method === "passkey") return { kind: "banner", message: formatMessage({ id: "auth.secondFactor.passkeyInvalid" }) };
-        return {
-          kind: "field",
-          message: formatMessage({ id: method === "backup_code" ? "auth.secondFactor.backupCodeInvalid" : "auth.secondFactor.codeInvalid" }),
-        };
-      case "backup_code_used":
-        return { kind: "field", message: formatMessage({ id: "auth.secondFactor.backupCodeUsed" }) };
-      case "challenge_expired":
-        return { kind: "terminal", message: formatMessage({ id: "auth.secondFactor.expired" }) };
-      case "challenge_attempts_exhausted":
-        return { kind: "terminal", message: formatMessage({ id: "auth.secondFactor.attemptsExhausted" }) };
-      case "second_factor_locked":
-        return {
-          kind: "terminal",
-          message: formatMessage({ id: "auth.secondFactor.locked" }, { time: failure.lockedUntil ? formatClock(failure.lockedUntil) : "" }),
-        };
-      case "second_factor_unavailable":
-        return { kind: "banner", message: formatMessage({ id: "auth.secondFactor.unavailable" }) };
-      case "passkey_not_found":
-        return { kind: "banner", message: formatMessage({ id: "auth.secondFactor.passkeyInvalid" }) };
-      case "passkeys_unavailable":
-        return { kind: "banner", message: formatMessage({ id: "auth.secondFactor.passkeyUnavailable" }) };
-      default:
-        return { kind: "banner", message: formatMessage({ id: "pages.login.failed" }) };
+    // The sign-in ends on the listed terminal codes: the challenge is gone or locked.
+    if (failure.code === "second_factor_locked") {
+      return { kind: "terminal", message: formatMessage({ id: "auth.secondFactor.locked" }, { time: failure.lockedUntil ? formatClock(failure.lockedUntil) : "" }) };
     }
+    if (failure.code === "challenge_expired") return { kind: "terminal", message: failure.sentence ?? formatMessage({ id: "auth.secondFactor.expired" }) };
+    if (failure.code === "challenge_attempts_exhausted") return { kind: "terminal", message: failure.sentence ?? formatMessage({ id: "auth.secondFactor.attemptsExhausted" }) };
+    return codeRefusalCopy(failure, method, formatMessage, "pages.login.failed");
   }, [formatClock, formatMessage]);
 }
 
@@ -272,23 +250,11 @@ export function StepUpBeforeApproval({ notice, methods: listed, onVerified }: {
       // Turned off meanwhile: nothing to step up, so approving goes through.
       if (failure.code !== "second_factor_not_enabled") {
         setBusy(false);
-        const warn = (message: string) => setBanner({ intent: "warning", message });
-        if (failure.code === "second_factor_code_invalid") {
-          if (used === "passkey") warn(formatMessage({ id: "auth.secondFactor.passkeyInvalid" }));
-          else setFieldError(formatMessage({ id: used === "backup_code" ? "auth.secondFactor.backupCodeInvalid" : "auth.secondFactor.codeInvalid" }));
-        } else if (failure.code === "backup_code_used") {
-          setFieldError(formatMessage({ id: "auth.secondFactor.backupCodeUsed" }));
-        } else if (failure.code === "second_factor_locked") {
-          warn(formatMessage({ id: "auth.secondFactor.stepUpLocked" }, { time: failure.lockedUntil ? formatClock(failure.lockedUntil) : "" }));
-        } else if (failure.code === "second_factor_unavailable") {
-          warn(formatMessage({ id: "auth.secondFactor.unavailable" }));
-        } else if (failure.code === "passkeys_unavailable") {
-          warn(formatMessage({ id: "auth.secondFactor.passkeyUnavailable" }));
-        } else if (failure.code === "passkey_not_found") {
-          warn(formatMessage({ id: "auth.secondFactor.passkeyInvalid" }));
-        } else {
-          warn(formatMessage({ id: "common.confirm.somethingWentWrong" }));
-        }
+        const copy = failure.lockedUntil
+          ? { kind: "banner" as const, message: formatMessage({ id: "auth.secondFactor.stepUpLocked" }, { time: formatClock(failure.lockedUntil) }) }
+          : codeRefusalCopy(failure, used, formatMessage, "common.confirm.somethingWentWrong");
+        if (copy.kind === "field") setFieldError(copy.message);
+        else setBanner({ intent: "warning", message: copy.message });
         return;
       }
     }

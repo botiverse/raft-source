@@ -1,6 +1,6 @@
 // Warm wake recycle on the OAR host (#proj-runtime:#54, RFC 070 §6.5; the rule
-// is wakeRecycleWarm.ts). With the Server's `wake_recycle_warm` on (and
-// `wake_recycle_oar`, which supplies the next start's facts), a Codex or Grok
+// is wakeRecycleWarm.ts). With the Server's `wake_recycle_warm` on (OAR
+// summary facts are on by default since `wake_recycle_oar` retired), a Codex or Grok
 // session past the warm threshold at a clean turn end with nothing running,
 // held or queued is marked, ended the cold-idle way after the quiet period
 // (at once past the ceiling), and the next start gives it a fresh session
@@ -168,11 +168,10 @@ test("§6.5: past the ceiling the session is ended at the first clean turn end, 
   }
 });
 
-test("§6.5: the flag off, wake_recycle_oar off (no facts for the next start) or the local RAFT_WAKE_RECYCLE=0: nothing is marked or ended", async () => {
+test("§6.5: the flag off or the local RAFT_WAKE_RECYCLE=0: nothing is marked or ended", async () => {
   for (const [label, overrides] of [
     ["wake_recycle_warm absent", { wakeRecycleWarm: undefined }],
     ["wake_recycle_warm false", { wakeRecycleWarm: false }],
-    ["wake_recycle_oar off", { wakeRecycleOar: undefined }],
     ["RAFT_WAKE_RECYCLE=0", { envVars: env({ RAFT_WAKE_RECYCLE: "0" }) }],
     ["a window below the floor", { envVars: env({ RAFT_WAKE_RECYCLE_WARM_MIN_WINDOW_TOKENS: "400000" }) }],
   ] as const) {
@@ -183,6 +182,20 @@ test("§6.5: the flag off, wake_recycle_oar off (no facts for the next start) or
       assert.deepEqual(marks(h), [], label);
       assert.deepEqual(stops(h), [], label);
       assert.equal(h.host.owns("agent-1"), true, label);
+    } finally {
+      await h.cleanup();
+    }
+  }
+});
+
+test("§6.5: retired wakeRecycleOar absent or false still marks and stops when wakeRecycleWarm is on", async () => {
+  for (const overrides of [{ wakeRecycleOar: undefined }, { wakeRecycleOar: false }] as const) {
+    const h = await harness();
+    try {
+      await firstTurn(h, { ...overrides, envVars: env({ RAFT_WAKE_RECYCLE_WARM_CEILING_TOKENS: "60" }) });
+      await until(() => stops(h).length > 0, `warm recycle stop with wakeRecycleOar=${String(overrides.wakeRecycleOar)}`);
+      assert.equal(marks(h).length, 1);
+      assert.equal(h.host.owns("agent-1"), false);
     } finally {
       await h.cleanup();
     }
@@ -345,5 +358,216 @@ test("§6.5: a stop inside the quiet period ends the mark and its timer, with no
     assert.deepEqual(stops(h), []);
   } finally {
     await h.cleanup();
+  }
+});
+
+test("#proj-runtime:#87: outside-turn runtime activity inside the quiet period cancels the warm stop instead of killing the session mid-work", async () => {
+  let nowMs = 1_700_000_000_000;
+  const quiet = manualTimers();
+  const h = await harness({ deps: { now: () => nowMs, warmRecycleTimers: quiet.timers } });
+  try {
+    await firstTurn(h);
+    await until(() => marks(h).length === 1, "the mark");
+    assert.equal(quiet.armed(), 1);
+    const agent = (h.host as unknown as { agents: Map<string, { session: Session; openToolCalls: Map<string, unknown> }> }).agents.get("agent-1")!;
+    const host = h.host as unknown as { onEvent(agent: unknown, session: Session, event: unknown): void };
+    // Simulate OAR #953: Antigravity resumes on its own after a background command
+    // finishes and starts a tool call while session.status().kind stays "idle".
+    host.onEvent(agent, agent.session, {
+      sessionId: agent.session.id,
+      agentPath: [],
+      seq: 99,
+      receivedAt: nowMs,
+      kind: "tool_call_started",
+      callId: "spontaneous-1",
+      tool: "run_command",
+      input: JSON.stringify({ command: "pnpm test" }),
+    });
+    assert.deepEqual(cancels(h).map((attrs) => attrs.reason), ["not_idle"]);
+    assert.equal(quiet.armed(), 0, "quiet timer cancelled on outside-turn activity");
+    assert.equal(agent.openToolCalls.size, 0, "outside-turn tool goes to postTurnOpenTools, not active-turn openToolCalls");
+    assert.equal(h.host.idleNoticeFacts("agent-1")?.backgroundTasks, 1, "outside-turn tool holds backgroundTasks while open");
+    quiet.fire();
+    assert.deepEqual(stops(h), []);
+    assert.equal(h.host.owns("agent-1"), true);
+    // If tool_call_ended is dropped, it expires after BACKGROUND_TASK_SILENT_MS instead of leaking forever.
+    nowMs += 60 * 60_000;
+    assert.equal(h.host.idleNoticeFacts("agent-1")?.backgroundTasks, 0, "dropped outside-turn tool expires at silent cap");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("#proj-runtime:#87: idle status.activity (even before coalesced onEvent fires) and open outside-turn tool calls block warm stop", async () => {
+  const quiet = manualTimers();
+  let idleActivity: { since: number; lastEventAt: number } | undefined;
+  const h = await harness({
+    deps: { warmRecycleTimers: quiet.timers },
+    wrapSession: (session) => new Proxy(session, {
+      get(target, prop, receiver) {
+        if (prop === "status") {
+          return () => {
+            const snap = target.status();
+            return snap.value.kind === "idle" && idleActivity
+              ? { ...snap, value: { ...snap.value, activity: idleActivity } }
+              : snap;
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }),
+  });
+  try {
+    await firstTurn(h);
+    await until(() => marks(h).length === 1, "the mark");
+    assert.equal(quiet.armed(), 1);
+    // OAR folded outside-turn activity onto idle status before coalesced text reached onEvent.
+    idleActivity = { since: Date.now(), lastEventAt: Date.now() };
+    quiet.fire();
+    assert.deepEqual(stops(h), [], "must not stop when OAR status.activity proves outside-turn work");
+    assert.deepEqual(cancels(h).map((attrs) => attrs.reason), ["not_idle"]);
+    assert.equal(h.host.owns("agent-1"), true);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("#proj-runtime:#87: a non-agent background shell task still running at turn end prevents marking for warm recycle", async () => {
+  let shell!: ScriptedTask;
+  const quiet = manualTimers();
+  const h = await harness({
+    deps: { warmRecycleTimers: quiet.timers },
+    turn: (turn) => {
+      shell = turn.task({ taskType: "shell", description: "build", background: true });
+    },
+  });
+  try {
+    await firstTurn(h);
+    assert.deepEqual(marks(h), [], "not marked while a non-agent background task is running");
+    assert.equal(quiet.armed(), 0);
+    shell.end("completed");
+    await until(() => h.host.idleNoticeFacts("agent-1")?.backgroundTasks === 0, "shell task ended");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("#proj-runtime:#87: a tool call left open across turn_ended (Antigravity backgrounded run_command) counts in backgroundTasks, blocks warm recycle, and clears on late tool_call_ended or silent cap", async () => {
+  let nowMs = 1_700_000_000_000;
+  const quiet = manualTimers();
+  const h = await harness({ deps: { now: () => nowMs, warmRecycleTimers: quiet.timers } });
+  try {
+    await firstTurn(h);
+    await until(() => marks(h).length === 1, "initial mark from clean turn");
+    const agent = (h.host as unknown as { agents: Map<string, { session: Session }> }).agents.get("agent-1")!;
+    const host = h.host as unknown as { onEvent(agent: unknown, session: Session, event: unknown): void };
+
+    // Turn 2 starts a tool call that is still open when turn_ended arrives (backgrounded run_command).
+    host.onEvent(agent, agent.session, { sessionId: agent.session.id, agentPath: [], seq: 200, receivedAt: nowMs, kind: "turn_started" });
+    host.onEvent(agent, agent.session, { sessionId: agent.session.id, agentPath: [], seq: 201, receivedAt: nowMs, kind: "tool_call_started", callId: "bg-cmd-1", tool: "run_command", input: "{}" });
+    host.onEvent(agent, agent.session, { sessionId: agent.session.id, agentPath: [], seq: 202, receivedAt: nowMs, kind: "turn_ended", outcome: { kind: "completed" } });
+    assert.equal(h.host.idleNoticeFacts("agent-1")?.backgroundTasks, 1, "unclosed tool survives turn_ended as background work");
+    // Attempting to fire the quiet timer must not stop while postTurnOpenTools is non-empty.
+    quiet.fire();
+    assert.deepEqual(stops(h), []);
+    assert.equal(h.host.owns("agent-1"), true);
+
+    // Late tool_call_ended clears it back to 0.
+    host.onEvent(agent, agent.session, { sessionId: agent.session.id, agentPath: [], seq: 203, receivedAt: nowMs, kind: "tool_call_ended", callId: "bg-cmd-1", result: "ok" });
+    assert.equal(h.host.idleNoticeFacts("agent-1")?.backgroundTasks, 0, "cleared once late tool_call_ended arrives");
+
+    // A dropped tool_call_ended (e.g. agy 1.5.9) also transfers on aborted turns, and expires after BACKGROUND_TASK_SILENT_MS (60m).
+    host.onEvent(agent, agent.session, { sessionId: agent.session.id, agentPath: [], seq: 204, receivedAt: nowMs, kind: "turn_started" });
+    host.onEvent(agent, agent.session, { sessionId: agent.session.id, agentPath: [], seq: 205, receivedAt: nowMs, kind: "tool_call_started", callId: "bg-cmd-dropped", tool: "run_command", input: "{}" });
+    host.onEvent(agent, agent.session, { sessionId: agent.session.id, agentPath: [], seq: 206, receivedAt: nowMs, kind: "turn_ended", outcome: { kind: "aborted" } });
+    assert.equal(h.host.idleNoticeFacts("agent-1")?.backgroundTasks, 1, "survives aborted turn when endTurnProcessesOnAbort is off");
+    nowMs += 60 * 60_000;
+    assert.equal(h.host.idleNoticeFacts("agent-1")?.backgroundTasks, 0, "expires after silent cap so a dropped completion never leaks forever");
+
+    // A failed turn drops its dead open tool calls instead of preserving them in postTurnOpenTools.
+    host.onEvent(agent, agent.session, { sessionId: agent.session.id, agentPath: [], seq: 207, receivedAt: nowMs, kind: "turn_started" });
+    host.onEvent(agent, agent.session, { sessionId: agent.session.id, agentPath: [], seq: 208, receivedAt: nowMs, kind: "tool_call_started", callId: "dead-failed-call", tool: "run_command", input: "{}" });
+    host.onEvent(agent, agent.session, { sessionId: agent.session.id, agentPath: [], seq: 209, receivedAt: nowMs, kind: "turn_ended", outcome: { kind: "failed", failure: "unknown", reason: "stream error" } });
+    assert.equal(h.host.idleNoticeFacts("agent-1")?.backgroundTasks, 0, "failed turn does not preserve dead open tool calls");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("#oar-raft:#58: Antigravity on OAR is excluded from warm recycle (quiet and ceiling) even when wakeRecycleWarm and wakeRecycleOar are on", async () => {
+  const quiet = manualTimers();
+  const h = await harness({
+    deps: {
+      warmRecycleTimers: quiet.timers,
+      prepareLaunch: async (ctx) => ({
+        runtimeId: "antigravity",
+        installation: { kind: "available", via: "executable", command: "/usr/local/bin/agy" },
+        options: { cwd: ctx.workingDirectory },
+        busyDelivery: "now",
+      }),
+    },
+  });
+  try {
+    // Context (~140 tokens) exceeds both minContextTokens (50) and ceilingTokens (80).
+    await firstTurn(h, {
+      runtime: "antigravity",
+      envVars: env({ RAFT_WAKE_RECYCLE_WARM_CEILING_TOKENS: "80" }),
+    });
+    assert.equal(marks(h).length, 0, "antigravity must not be marked for warm recycle");
+    assert.equal(stops(h).length, 0, "antigravity must not be stopped by warm recycle");
+    assert.equal(quiet.armed(), 0);
+    assert.equal(h.host.owns("agent-1"), true);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+// Task #triage:#657: with the Server's `wake_recycle_activity_entry` on, the
+// recycled start's first turn opens with one system row naming the warm
+// recycle, ahead of its "Message received"; off (or an older Server: absent),
+// no row; a later turn of the same session shows none. RED proof: drop
+// `leading` from `publishMessageReceived` and the row never reaches the frames.
+async function recycledStartRows(entryFlag: boolean | undefined) {
+  const h = await harness();
+  try {
+    await firstTurn(h);
+    await until(() => stops(h).length > 0, "the warm stop");
+    await h.host.unwound("agent-1");
+    h.waiting.set("agent-1", ["launch-2"]);
+    const overrides: Partial<AgentConfig> = entryFlag === undefined ? {} : { wakeRecycleActivityEntry: entryFlag };
+    assert.deepEqual(await h.host.start(request({ launchId: "launch-2", config: config(overrides), wakeMessage: message("m-2") })), { kind: "started" });
+    assert.equal(named(h, "daemon.agent.wake_recycle").length, 1, "the start recycled");
+    await until(() => h.framesOf("agent:activity").some((frame) => frame.launchId === "launch-2" && frame.detail === "Message received"), "the recycled turn's Message received");
+    // A later turn of the same session: no second row.
+    const receivedCount = () => h.framesOf("agent:activity").filter((frame) => frame.launchId === "launch-2" && frame.detail === "Message received").length;
+    await until(() => h.sessions[1]!.status().value.kind === "idle", "the recycled turn ended");
+    assert.equal(await h.host.deliverMessage("agent-1", message("m-3")), true);
+    await until(() => receivedCount() >= 2, "the next turn's Message received");
+    return h.framesOf("agent:activity").filter((frame) => frame.launchId === "launch-2").flatMap((frame) => frame.entries ?? []);
+  } finally {
+    await h.cleanup();
+  }
+}
+
+test("#triage:#657: wake_recycle_activity_entry on: the recycled turn opens with one warm-recycle system row, before Message received", async () => {
+  const rows = await recycledStartRows(true);
+  const systemRows = rows.filter((entry) => entry.kind === "system" && entry.title.startsWith("Fresh session"));
+  assert.equal(systemRows.length, 1);
+  const row = systemRows[0]!;
+  assert.ok(row.kind === "system");
+  assert.equal(row.title, "Fresh session (warm recycle)");
+  assert.match(row.text, /stopped at a turn end/);
+  assert.match(row.text, /rebuilt from/);
+  assert.doesNotMatch(row.text, new RegExp(SESSION_ID), "no session id");
+  const received = rows.findIndex((entry) => entry.kind === "status" && entry.detail === "Message received");
+  assert.ok(received >= 0, "the turn's Message received row");
+  assert.ok(rows.indexOf(row) < received, "the system row comes first");
+});
+
+test("#triage:#657: wake_recycle_activity_entry off or absent: the same recycled start shows no system row", async () => {
+  for (const flag of [false, undefined]) {
+    const rows = await recycledStartRows(flag);
+    assert.deepEqual(rows.filter((entry) => entry.kind === "system" && entry.title.startsWith("Fresh session")), [], `flag ${String(flag)}`);
   }
 });

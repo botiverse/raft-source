@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { PGlite } from "@electric-sql/pglite";
+import { BasicTracer, type CompletedTraceSpan } from "@botiverse/raft-shared";
 import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/pglite";
 import type { Database } from "../db/index";
@@ -46,6 +47,7 @@ import {
   configureAppWebhook,
   rotateAppWebhookSecret,
 } from "./appWebhookConfigService";
+import { withTraceRoot } from "../tracing/semanticTrace";
 
 const USER_ID = "11111111-1111-4111-8111-111111111111";
 const SERVER_ID = "22222222-2222-4222-8222-222222222222";
@@ -371,6 +373,114 @@ test("canonical fanout signs exact bodies and revalidates authority before retri
   }
 });
 
+test("a sent attempt is a child span of the drain, its traceparent goes with the POST unsigned, and it names the change that wrote the event", async () => {
+  const { client, db } = await createTestDb();
+  __setAppWebhookEncryptionKeyForTests(Buffer.alloc(32, 9));
+  __setOAuthServiceDbForTests(() => db);
+  try {
+    const webhook = await configureAppWebhook({
+      clientId: CLIENT_ID,
+      actorUserId: USER_ID,
+      endpointUrl: "https://hooks.example.com/raft",
+    }, db);
+    assert.ok(webhook?.secret);
+    const spans: CompletedTraceSpan[] = [];
+    const tracer = new BasicTracer({ sink: { record: (span) => { spans.push(span); } } });
+    const spanNamed = (name: string) => {
+      const found = spans.filter((span) => span.name === name);
+      assert.equal(found.length, 1, name);
+      return found[0]!;
+    };
+    const TRACEPARENT = /^00-[0-9a-f]{32}-[0-9a-f]{16}-0[01]$/;
+
+    const eventId = "61616161-6161-4616-8616-616161616161";
+    await withTraceRoot(tracer, "test.member_role_change", { surface: "server", kind: "server" }, () =>
+      emitAppFacingNotificationEvent({
+        id: eventId,
+        serverId: SERVER_ID,
+        eventType: "server.config_updated",
+        subjectType: "server",
+        subjectId: SERVER_ID,
+      }, db));
+    const change = spanNamed("test.member_role_change");
+    const [row] = await db.select({ enqueueTraceparent: notificationEvents.enqueueTraceparent })
+      .from(notificationEvents).where(eq(notificationEvents.id, eventId));
+    assert.equal(row?.enqueueTraceparent, `00-${change.context.traceId}-${change.context.spanId}-${change.context.traceFlags}`);
+
+    const posts: Array<{ body: string; headers: Record<string, string> }> = [];
+    const post = async ({ body, headers }: { body: string; headers: Record<string, string> }) => {
+      posts.push({ body, headers });
+      return { status: 204 };
+    };
+    await withTraceRoot(tracer, "server.app_notification_delivery.drain", { surface: "server", kind: "internal" }, () =>
+      drainAppNotificationDeliveries({ executor: db, post }));
+    const drain = spanNamed("server.app_notification_delivery.drain");
+    const attempt = spanNamed("server.app_notification_delivery.attempt");
+    assert.equal(posts.length, 1);
+    const headers = posts[0]!.headers;
+    assert.match(headers.traceparent ?? "", TRACEPARENT);
+    // Always sampled (01) outbound: Raft records every span.
+    assert.equal(headers.traceparent, `00-${attempt.context.traceId}-${attempt.context.spanId}-01`);
+    assert.equal(headers.tracestate, undefined);
+    assert.equal(headers.baggage, undefined);
+    assert.equal(attempt.context.traceId, drain.context.traceId);
+    assert.equal(attempt.context.parentSpanId, drain.context.spanId);
+    assert.notEqual(attempt.context.traceId, change.context.traceId, "the drain stays its own root");
+    assert.equal(attempt.kind, "client");
+    assert.equal(attempt.status, "ok");
+    assert.deepEqual({
+      delivery_id: attempt.attrs?.delivery_id,
+      event_type: attempt.attrs?.event_type,
+      attempt: attempt.attrs?.attempt,
+      outcome: attempt.attrs?.outcome,
+      http_status: attempt.attrs?.http_status,
+      enqueue_trace_id: attempt.attrs?.enqueue_trace_id,
+      enqueue_span_id: attempt.attrs?.enqueue_span_id,
+    }, {
+      delivery_id: headers["x-raft-delivery"],
+      event_type: "server.config_updated",
+      attempt: 1,
+      outcome: "delivered",
+      http_status: 204,
+      enqueue_trace_id: change.context.traceId,
+      enqueue_span_id: change.context.spanId,
+    });
+    assert.equal(typeof attempt.attrs?.duration_ms, "number");
+    assert.deepEqual(
+      drain.events.filter((event) => event.name === "app_webhook.delivery.attempted").map((event) => event.attrs?.outcome),
+      ["delivered"],
+      "the drain span keeps its attempt event",
+    );
+    assert.equal(
+      headers["x-raft-signature"],
+      `v1=${createHmac("sha256", webhook.secret).update(`${headers["x-raft-timestamp"]}.${posts[0]!.body}`).digest("hex")}`,
+      "the signature is over the timestamp and body only",
+    );
+
+    // An event written outside any span stores no context; its attempt still
+    // sends a well-formed traceparent (no tracer: a fresh, unrecorded trace).
+    const untracedEventId = "62626262-6262-4626-8626-626262626262";
+    await emitAppFacingNotificationEvent({
+      id: untracedEventId,
+      serverId: SERVER_ID,
+      eventType: "server.config_updated",
+      subjectType: "server",
+      subjectId: SERVER_ID,
+    }, db);
+    const [untraced] = await db.select({ enqueueTraceparent: notificationEvents.enqueueTraceparent })
+      .from(notificationEvents).where(eq(notificationEvents.id, untracedEventId));
+    assert.equal(untraced?.enqueueTraceparent, null);
+    await drainAppNotificationDeliveries({ executor: db, post });
+    assert.equal(posts.length, 2);
+    assert.match(posts[1]!.headers.traceparent ?? "", TRACEPARENT);
+    assert.notEqual(posts[1]!.headers.traceparent, headers.traceparent);
+  } finally {
+    __resetOAuthServiceDbForTests();
+    __setAppWebhookEncryptionKeyForTests(null);
+    await client.close();
+  }
+});
+
 test("retired and platform-managed clients cannot receive new App Notifications or drain queued delivery", async () => {
   const { client, db } = await createTestDb();
   __setAppWebhookEncryptionKeyForTests(Buffer.alloc(32, 9));
@@ -559,7 +669,7 @@ const OTHER_INSTALLATION_ID = "56565656-5656-4656-8656-565656565656";
 const UNINSTALLED_SERVER_ID = "57575757-5757-4757-8757-575757575757";
 const MEMBER_EVENT_TYPES = ["server.member_added", "server.member_removed", "server.member_role_changed"];
 
-test("RFC 079 D18: an account-mode App gets the sub of a person who signed in to it in account mode on every Server it is installed on, never with an event that shows them only as a guest nor while the kill switch is off for them; Server-bound logins stay on their Server", async () => {
+test("RFC 079 D18: an account-mode App gets the sub of a person who signed in to it in account mode on every Server it is installed on, never with an event that shows them only as a guest; with the account-login switches off only a removal still names them; Server-bound logins stay on their Server", async () => {
   const { client, db } = await createTestDb();
   __setAppWebhookEncryptionKeyForTests(Buffer.alloc(32, 9));
   __setAppMemberRefKeyForTests(Buffer.alloc(32, 7));
@@ -636,22 +746,64 @@ test("RFC 079 D18: an account-mode App gets the sub of a person who signed in to
       ["never signed in", null],
     ]);
 
-    // The kill switch off: the account-mode login gives no sub, read at send
-    // time; a Server-bound login still does. Back on, it does again.
+    // The switches off (global flag, then the App's suspension), read at send
+    // time: a removal of someone who signed in through this Server still
+    // names them (RFC 079 D24); every other event names them only through a
+    // Server-bound login. Nothing else in the subject changes.
     const drainOne = async () => {
       posts.length = 0;
       await drainAppNotificationDeliveries({ executor: db, post: async ({ body }) => { posts.push(JSON.parse(body)); return { status: 204 }; } });
     };
-    await emit(SERVER_ID, "server.member_removed", ACCOUNT_USER_ID, "member");
-    await emit(SERVER_ID, "server.member_removed", SIGNED_IN_USER_ID, "member");
-    await db.update(featureFlags).set({ killSwitch: true }).where(eq(featureFlags.key, OAUTH_ACCOUNT_LOGIN_FEATURE_FLAG_KEY));
-    await drainOne();
-    assert.deepEqual([subOf(SERVER_ID, "server.member_removed", ACCOUNT_USER_ID, "member"), subOf(SERVER_ID, "server.member_removed", SIGNED_IN_USER_ID, "member")],
-      [null, SIGNED_IN_USER_ID], "kill switch off");
-    await emit(OTHER_SERVER_ID, "server.member_removed", ACCOUNT_USER_ID, "member");
-    await db.update(featureFlags).set({ killSwitch: false }).where(eq(featureFlags.key, OAUTH_ACCOUNT_LOGIN_FEATURE_FLAG_KEY));
-    await drainOne();
-    assert.equal(subOf(OTHER_SERVER_ID, "server.member_removed", ACCOUNT_USER_ID, "member"), ACCOUNT_USER_ID, "back on");
+    const switchOffCases: Array<[label: string, type: "server.member_added" | "server.member_removed" | "server.member_role_changed", principalId: string, role: string, previousRole?: string]> = [
+      ["account login, removed as a member", "server.member_removed", ACCOUNT_USER_ID, "member"],
+      ["account login, demoted to guest", "server.member_role_changed", ACCOUNT_USER_ID, "guest", "member"],
+      ["account login, added", "server.member_added", ACCOUNT_USER_ID, "admin"],
+      ["account login, promoted", "server.member_role_changed", ACCOUNT_USER_ID, "admin", "member"],
+      ["account login, promoted from guest", "server.member_role_changed", ACCOUNT_USER_ID, "member", "guest"],
+      ["account login only, removed as a guest", "server.member_removed", ACCOUNT_USER_ID, "guest"],
+      ["Server-bound login, removed as a guest", "server.member_removed", SIGNED_IN_USER_ID, "guest"],
+      ["Server-bound login, added", "server.member_added", SIGNED_IN_USER_ID, "member"],
+      ["never signed in, removed", "server.member_removed", NEVER_SIGNED_IN_USER_ID, "member"],
+    ];
+    const switchOffExpected = [
+      ["account login, removed as a member", ACCOUNT_USER_ID],
+      ["account login, demoted to guest", ACCOUNT_USER_ID],
+      ["account login, added", null],
+      ["account login, promoted", null],
+      ["account login, promoted from guest", null],
+      ["account login only, removed as a guest", null],
+      ["Server-bound login, removed as a guest", SIGNED_IN_USER_ID],
+      ["Server-bound login, added", SIGNED_IN_USER_ID],
+      ["never signed in, removed", null],
+    ];
+    const accountRef = deriveAppMemberRef({ clientId: CLIENT_ID, installationId: INSTALLATION_ID, principalId: ACCOUNT_USER_ID });
+    for (const [label, turnOff, turnOn] of [
+      ["global flag off",
+        () => db.update(featureFlags).set({ killSwitch: true }).where(eq(featureFlags.key, OAUTH_ACCOUNT_LOGIN_FEATURE_FLAG_KEY)),
+        () => db.update(featureFlags).set({ killSwitch: false }).where(eq(featureFlags.key, OAUTH_ACCOUNT_LOGIN_FEATURE_FLAG_KEY))],
+      // Per-App kill switch (RFC 079 §8.4), with the global flag on.
+      ["App suspended",
+        () => db.update(oauthClients).set({ accountLoginSuspendedAt: new Date(), accountLoginSuspendedReason: "incident pause" }).where(eq(oauthClients.id, CLIENT_ID)),
+        () => db.update(oauthClients).set({ accountLoginSuspendedAt: null, accountLoginSuspendedReason: null }).where(eq(oauthClients.id, CLIENT_ID))],
+    ] as const) {
+      for (const [, type, principalId, role, previousRole] of switchOffCases) await emit(SERVER_ID, type, principalId, role, previousRole);
+      await turnOff();
+      await drainOne();
+      assert.equal(posts.length, switchOffCases.length, label);
+      assert.deepEqual(switchOffCases.map(([caseLabel, type, principalId, role]) => [caseLabel, subOf(SERVER_ID, type, principalId, role)]),
+        switchOffExpected, label);
+      // Only the App's own `sub` is added: no name, email or other field.
+      const removal = posts.find((post) => post.event.type === "server.member_removed" && post.event.subject.member_ref === accountRef.member_ref
+        && post.event.provenance.role === "member");
+      assert.deepEqual(removal?.event.subject, { type: "member", principal_type: "human", ...accountRef, sub: ACCOUNT_USER_ID }, label);
+      assert.deepEqual(removal?.event.provenance, { source: "server_service", actor_type: "human", principal_type: "human", role: "member" }, label);
+
+      // Queued while off, sent once back on: an addition names them again.
+      await emit(OTHER_SERVER_ID, "server.member_added", ACCOUNT_USER_ID, "member");
+      await turnOn();
+      await drainOne();
+      assert.equal(subOf(OTHER_SERVER_ID, "server.member_added", ACCOUNT_USER_ID, "member"), ACCOUNT_USER_ID, `${label}, back on`);
+    }
 
     // A server-local App's audience is its own Server only: an installation
     // row elsewhere gets no account-mode sub.

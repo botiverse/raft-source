@@ -11,13 +11,12 @@ import express from "express";
 import type { RequestHandler } from "express";
 import type { AddressInfo } from "node:net";
 import { eq } from "drizzle-orm";
-import { createApp } from "../../app";
+import { createApp, webCorsOptions } from "../../app";
 import { getDb } from "../../db/index";
 import { findAccessRevokedMachineIds } from "../../services/computerAgents";
 import { closeTestDatabase, openTestDatabase } from "./database";
 import { measureIntegrationPhase, ownIntegrationResource, poisonIntegrationEnvironment } from "./lifecycle";
 import { featureFlags } from "../../db/schema";
-import { TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import { setupSocket } from "../../socket/index";
 import * as agentActivityLogService from "../../services/agentActivityLogService";
 import type { AgentOrchestrator, AgentStartDispatchResult, MachineMigrationTransportState } from "../../services/agentOrchestrator";
@@ -45,6 +44,7 @@ type StubAgentOrchestrator = {
   ) => Promise<{ acceptedCount: number; rejectedCount: number; droppedCount: number }>;
   getActivity: (agentId: string) => Promise<{ activity: string; activityDetail: string }>;
   getActivities: (rows: ReadonlyArray<{ id: string }>) => Promise<Array<{ activity: string; activityDetail: string }>>;
+  getRunningWorkersCounts: (rows: ReadonlyArray<{ id: string }>) => Promise<Map<string, number>>;
   listRecentActivityLog: (agentId: string, limit?: number) => Promise<never[]>;
   listTurnSummaries: (agentId: string, options?: { limit?: number; before?: { endedAt: number; id: string } }) => Promise<{ summaries: never[] }>;
   getRunningTurn: (agentId: string, afterMs: number | null) => Promise<null>;
@@ -70,6 +70,9 @@ type StubAgentOrchestrator = {
   /** No machine is connected to the stub; tests that need a transport replace it. */
   getMachineMigrationTransport: (machineId: string) => Promise<MachineMigrationTransportState | null>;
   disconnectMachineForUnlink: (machineId: string) => Promise<boolean>;
+  /** #154: no agent runs in the stub (a no-session request is honored); tests that need a live launch replace both. */
+  agentHasLiveLaunch: (agentId: string, launchId: string | null) => boolean;
+  cachedAgentHandle: (agentId: string) => string | null;
   getAgentSessionTranscript: (agentId: string) => Promise<{ transcript: string | null; reachable: boolean }>;
   collectFeedbackTranscript: (agentId: string, feedbackReportId: string, reportWindow?: unknown) => Promise<{ reachable: boolean; traceBundleId?: string; error?: string; fallbackReason?: string }>;
   /**
@@ -78,6 +81,8 @@ type StubAgentOrchestrator = {
    * would make the push look "fine" while never running.
    */
   pushAppConfigUpsert: (agentId: string, config: unknown) => Promise<boolean>;
+  /** No per-turn runtime runs in the stub (a kept removal notice's gate, removedAgentNotice.ts). */
+  onboardingWakeRoute: (agentId: string) => Promise<"unchanged">;
   detectMachineRuntimeModels: (machineId: string, runtime: string) => Promise<{
     kind: "missing_config";
     recovery: "kimi_login";
@@ -95,6 +100,7 @@ function createAgentOrchestratorStub(): StubAgentOrchestrator {
   const stub: StubAgentOrchestrator = {
     detectMachineRuntimeModels: async () => ({ kind: "missing_config", recovery: "kimi_login" }),
     pushAppConfigUpsert: async () => false,
+    onboardingWakeRoute: async () => "unchanged",
     deliverMessage: async () => { },
     // Each item through the stub's deliverMessage (looked up at call time, so
     // a test replacing it still observes channel-batch deliveries).
@@ -133,6 +139,8 @@ function createAgentOrchestratorStub(): StubAgentOrchestrator {
     // Per row through getActivity, so a test that replaces getActivity on the
     // stub still drives list endpoints.
     getActivities: async (rows) => Promise.all(rows.map((row) => stub.getActivity(row.id))),
+    // No Workers anywhere unless a test says so.
+    getRunningWorkersCounts: async () => new Map(),
     listRecentActivityLog: async () => [],
     listTurnSummaries: async () => ({ summaries: [] }),
     getRunningTurn: async () => null,
@@ -155,6 +163,8 @@ function createAgentOrchestratorStub(): StubAgentOrchestrator {
     hasMachineLocally: () => true,
     getMachineMigrationTransport: async () => null,
     disconnectMachineForUnlink: async () => false,
+    agentHasLiveLaunch: () => false,
+    cachedAgentHandle: () => null,
     getAgentSessionTranscript: async () => ({ transcript: "stub transcript", reachable: true }),
     collectFeedbackTranscript: async () => ({ reachable: true, traceBundleId: "stub-bundle-id" }),
   };
@@ -166,12 +176,19 @@ export type TestAppOptions = {
   beforeApp?: RequestHandler;
   clock?: { now(): Date };
   humanActivityMuteFlagDefaultEnabled?: boolean;
-  /** task_v2_conversations_v0 default (migration seeds it off): true = every server writes task anchors. */
-  taskV2ConversationsFlagDefaultEnabled?: boolean;
   attachmentUploadSessionService?: AttachmentUploadSessionService;
   slackBridge?: SlackBridgeRouteDependencies;
   slackBridgeFactory?: () => SlackBridgeRouteDependencies | Promise<SlackBridgeRouteDependencies>;
   skipAuthRateLimit?: boolean;
+  /**
+   * Idle keep-alive for the HTTP server; Node's default (5s) when absent. The
+   * Playwright server sets it as server.ts does: with 5s, a test request
+   * context that reuses a socket after an idle gap over 5s gets ECONNRESET
+   * (staging e2e inbox-contract.spec.ts:908, run 44354178484). Not for
+   * vitest apps: close() waits out the keep-alive of a socket whose request
+   * was still running, which would outlast the 30s integration cleanup.
+   */
+  keepAliveTimeoutMs?: number;
   enforceMessageRateLimit?: boolean;
   messageRateLimitMax?: number;
   /** First-party apps' web rate limits to enforce in the harness, by `<app id>.<limit name>`, and core's `objects.summaries` (app.ts). */
@@ -183,6 +200,16 @@ export type TestAppOptions = {
   oauthIdentityTokenRateLimitMax?: number;
   /** ...and this many invalid tokens per IP (default 200). */
   oauthIdentityInvalidTokenRateLimitMax?: number;
+  /** Enforce the `/api/app-installation/*` read limiter per installation (skipped otherwise)... */
+  appInstallationReadRateLimitMax?: number;
+  /** ...and this many invalid installation tokens per IP (default 200). */
+  appInstallationInvalidTokenRateLimitMax?: number;
+  /** Enforce the client-authenticated installation limiter on `/api/oauth/installation-token` and `/installations/lookup`... */
+  oauthInstallationClientRateLimitMax?: number;
+  /** ...and this many invalid client credentials per IP (default 200). */
+  oauthInstallationInvalidClientRateLimitMax?: number;
+  /** Enforce the per-client limit on `GET /api/oauth/account-logins/:sub` at this many a minute (skipped otherwise). */
+  oauthAccountLoginStatusRateLimitMax?: number;
   publicSearchKeySource?: PublicSearchServiceKeySource;
   publicSearchBucketStore?: PublicSearchServiceBucketStore;
   opsCpuProfile?: Partial<OpsCpuProfileDeps>;
@@ -195,11 +222,6 @@ export async function createTestApp(port = 0, opts: TestAppOptions = {}) {
       .update(featureFlags)
       .set({ defaultEnabled: opts.humanActivityMuteFlagDefaultEnabled })
       .where(eq(featureFlags.key, "human_activity_mute_v0"));
-  }
-  if (opts.taskV2ConversationsFlagDefaultEnabled !== undefined) {
-    await getDb().update(featureFlags)
-      .set({ defaultEnabled: opts.taskV2ConversationsFlagDefaultEnabled })
-      .where(eq(featureFlags.key, TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY));
   }
 
   const slackBridge = opts.slackBridgeFactory
@@ -217,13 +239,23 @@ export async function createTestApp(port = 0, opts: TestAppOptions = {}) {
       questionAnswerRateLimitMax: opts.questionAnswerRateLimitMax,
       oauthIdentityTokenRateLimitMax: opts.oauthIdentityTokenRateLimitMax,
       oauthIdentityInvalidTokenRateLimitMax: opts.oauthIdentityInvalidTokenRateLimitMax,
+      appInstallationReadRateLimitMax: opts.appInstallationReadRateLimitMax,
+      appInstallationInvalidTokenRateLimitMax: opts.appInstallationInvalidTokenRateLimitMax,
+      oauthInstallationClientRateLimitMax: opts.oauthInstallationClientRateLimitMax,
+      oauthInstallationInvalidClientRateLimitMax: opts.oauthInstallationInvalidClientRateLimitMax,
+      oauthAccountLoginStatusRateLimitMax: opts.oauthAccountLoginStatusRateLimitMax,
       publicSearchKeySource: opts.publicSearchKeySource,
       publicSearchBucketStore: opts.publicSearchBucketStore,
       opsCpuProfile: opts.opsCpuProfile,
     },
   });
   const server = createServer(opts.beforeApp ? express().use(opts.beforeApp).use(app) : app);
-  const io = setupSocket(server, process.env.CORS_ORIGIN || "http://127.0.0.1:4173");
+  if (opts.keepAliveTimeoutMs !== undefined) {
+    // Out-idle the client as server.ts does (task #261); see the option.
+    server.keepAliveTimeout = opts.keepAliveTimeoutMs;
+    server.headersTimeout = opts.keepAliveTimeoutMs + 10_000;
+  }
+  const io = setupSocket(server, webCorsOptions());
   // TODO: swap this stub for a real orchestrator in agent-flow tests.
   const agentOrchestrator = createAgentOrchestratorStub();
 

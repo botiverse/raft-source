@@ -196,15 +196,78 @@ test("a task ref and a positional assignee name the task and who gets it, with t
   const requests: Array<{ method: string; path: string; body: unknown }> = [];
 
   await taskAssignCommand.handler(recordingCtx(io, requests), "#proj-runtime:#51", "@xxchan", {
-    reason: "  Your call:\nship Friday or Monday?  ",
+    reason: "  Your call: show every recipient address?\nWe recommend all. Options: https://app.raft.build/artifacts/abcd1234  ",
   });
 
   assert.deepEqual(requests, [{
     method: "POST",
     path: "/internal/agent-api/tasks/assign",
-    body: { channel: "#proj-runtime", task_number: 51, assignee: "@xxchan", reason: "Your call: ship Friday or Monday?" },
+    body: { channel: "#proj-runtime", task_number: 51, assignee: "@xxchan", reason: "Your call: show every recipient address? We recommend all. Options: https://app.raft.build/artifacts/abcd1234" },
   }]);
   assert.equal(stdout.join(""), "#51 assigned to @xxchan.\n");
+});
+
+test("a hand-off to a person adds a nudge to fill in what the reason lacks, after the unchanged first line", async () => {
+  const { io, stdout } = memoryIo();
+  const reason = "Your call: show every recipient address? We recommend all. Options: https://app.raft.build/artifacts/abcd1234";
+  const note = "Make sure your reason has enough context and is easy for a person to read; if not, add what is missing with a reply in the task's conversation";
+  const ctx = createCommandContext({
+    io,
+    loadAgentContext: () => agentContext,
+    createApiClient: () => ({
+      request: async (): Promise<ApiResponse<unknown>> => ({
+        ok: true,
+        status: 200,
+        error: null,
+        data: {
+          ok: true,
+          revision: 5,
+          assignee: "@xxchan",
+          taskRef: "#proj-runtime:#51",
+          handoff: { note, next: { cli: ["task", "reply", '"#proj-runtime:#51"'] } },
+        },
+      }),
+    }) as any,
+  });
+
+  await taskAssignCommand.handler(ctx, "#proj-runtime:#51", "@xxchan", { reason });
+
+  assert.equal(stdout.join(""), [
+    "#proj-runtime:#51 assigned to @xxchan.",
+    `${note}:`,
+    'raft task reply "#proj-runtime:#51"',
+    "",
+  ].join("\n"));
+});
+
+test("assigned to an agent on a retired runtime: the line after the confirmation says it can't start", async () => {
+  const { io, stdout } = memoryIo();
+  const ctx = createCommandContext({
+    io,
+    loadAgentContext: () => agentContext,
+    createApiClient: () => ({
+      request: async (): Promise<ApiResponse<unknown>> => ({
+        ok: true,
+        status: 200,
+        error: null,
+        data: {
+          ok: true,
+          revision: 5,
+          assignee: "@kimmy",
+          taskRef: "#proj-runtime:#51",
+          notStartedAgents: [{ name: "kimmy", reason: "runtime_retired", runtime: "Kimi CLI" }],
+        },
+      }),
+    }) as any,
+  });
+
+  await taskAssignCommand.handler(ctx, "#proj-runtime:#51", "@kimmy", { reason: "Review the retry change." });
+
+  assert.equal(stdout.join(""), [
+    "#proj-runtime:#51 assigned to @kimmy.",
+    "@kimmy can't start: Kimi CLI is no longer supported, so it won't pick up this task until its owner switches its runtime. To give it to someone else: raft task assign \"#proj-runtime:#51\" @<other>",
+    "",
+  ].join("\n"));
 });
 
 test("a DM task ref works, and --assignee still names the assignee after a ref", async () => {
@@ -249,7 +312,7 @@ test("a ref and flags that disagree, or two different assignees, are refused bef
 
 test("the server's refusal of a hand-off without a reason is printed as it says it, with its next step", async () => {
   const { io } = memoryIo();
-  const error = "Handing a task to someone else needs a reason: say in one line what you are waiting on them for.";
+  const error = "Handing a task to someone else needs a reason: what it now waits on them for. They see it in their notification and in the task, so make it stand on its own: what you need from them, why it is on them now, and links to what to look at.";
   const step = 'raft task assign "#proj-runtime:#51" @xxchan --reason "…"';
   const ctx = createCommandContext({
     io,
@@ -288,7 +351,9 @@ test("a held task assign prints the hold once, exits 1 and names TASK_WRITE_HELD
     env: {},
     loadAgentContext: () => agentContext,
     createApiClient: () => ({
-      request: async (_method: string, _path: string, body?: unknown): Promise<ApiResponse<unknown>> => {
+      request: async (_method: string, path: string, body?: unknown): Promise<ApiResponse<unknown>> => {
+        // The continuation pilot is read once a write is held: off here, so today's hold.
+        if (path === "/internal/agent-api/context") return { ok: true, status: 200, error: null, data: { features: {} } };
         requests.push(body);
         return {
           ok: true,

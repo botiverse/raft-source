@@ -18,7 +18,7 @@ export const PanelHeadChromeContext = createContext<PanelHeadChrome | null>(null
 
 /**
  * What leads a side window's head, before its title, when the window holds a second thing behind this one
- * (desktop_web_preview_view_v0: the built-in browser parked behind the Artifact; features/webPreview's
+ * (the built-in browser parked behind the Artifact; features/webPreview's
  * useArtifactPlaceCard gives it). `node` is drawn at the very start of the head (after Back, where the panel covers);
  * `width` is the room it takes there, which the head's fit counts (headFit's `leadWidth`). Null everywhere else: the
  * head is exactly what it is without it.

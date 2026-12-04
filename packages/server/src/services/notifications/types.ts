@@ -99,10 +99,15 @@ export interface BuiltNotification {
   };
   /**
    * The exact click target (`envelope.target`) for mobile payloads; null when
-   * the event opens nothing specific (then routeUrl is `/s/<slug>/activity`).
+   * the event opens nothing specific, or opens a route mobile does not carry
+   * yet (an App's detail): then routeUrl is `/s/<slug>/activity`.
    */
   route: NotificationRoute | null;
-  /** Relative app path of `route` (notificationRoutePath). */
+  /**
+   * Mobile payloads' relative app path of `route` (notificationRoutePath).
+   * Desktop and Web Push open `envelope.url`, which differs only for a route
+   * mobile does not carry yet.
+   */
   routeUrl: string;
 }
 

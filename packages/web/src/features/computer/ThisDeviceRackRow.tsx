@@ -2,7 +2,7 @@ import { useCallback } from "react";
 import { useIntl } from "react-intl";
 import { useNavigate } from "react-router-dom";
 import { Monitor } from "lucide-react";
-import { Card, CardContent, CardDescription, CardHeader, CardLeading, CardTitle } from "@botiverse/raft-ui";
+import { Card, CardContent, CardHeader, CardLeading, CardSubtitle, CardTitle } from "@botiverse/raft-ui";
 import type { ComputersRackView } from "../../store/computersRackViewPreference";
 import StatusDot from "../../components/ui/StatusDot";
 import { thisDevicePresence, thisDeviceStatusPhrase } from "../../components/machine/localComputer/thisDeviceCopy";
@@ -62,11 +62,11 @@ export function ThisDeviceRackRow({ entry, view, onOpened }: {
   );
   if (view === "cards") {
     return (
-      <Card className={`${RACK_LINK_SURFACE} h-full transition-colors`} data-testid="rack-this-device" data-layout="card">
+      <Card className={`${RACK_LINK_SURFACE} h-full`} data-testid="rack-this-device" data-layout="card">
         <CardHeader>
           <CardLeading>{deviceIcon}</CardLeading>
           <CardTitle render={<CardHeading />} className="flex min-w-0 items-center gap-2">{nameButton}</CardTitle>
-          <CardDescription className="col-span-2 font-mono text-mono-meta text-foreground-hint">{facts}</CardDescription>
+          <CardSubtitle className="col-span-2 font-mono text-mono-meta text-foreground-hint">{facts}</CardSubtitle>
         </CardHeader>
         <CardContent className="flex flex-1 flex-col gap-3">
           <div className="h-7" aria-hidden />
@@ -75,7 +75,7 @@ export function ThisDeviceRackRow({ entry, view, onOpened }: {
     );
   }
   return (
-    <div role="row" className={`${RACK_LINK_SURFACE} flex min-h-12 items-center gap-3 border-b border-line-hairline px-5 py-1 transition-colors`} data-testid="rack-this-device">
+    <div role="row" className={`${RACK_LINK_SURFACE} flex min-h-12 items-center gap-3 border-b border-line-hairline px-5 py-1`} data-testid="rack-this-device">
       <div role="cell" className={`${RACK_IDENTITY_WIDTH} shrink-0`}>
         <div className="flex min-w-0 items-center gap-2">{deviceIcon}{nameButton}</div>
         <div className="mt-0.5 truncate whitespace-nowrap pl-[28px] font-mono text-mono-meta text-foreground-hint">{facts}</div>

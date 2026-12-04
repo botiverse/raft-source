@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { ACTION_CARD_TYPES_WITHOUT_AUTHORITY, actionCardTypeAuthority } from "./actionCardAuthority";
 import { STORED_ACTION_CARD_ACTION_TYPES } from "./actionCards";
+import { hasServerCapability, MANAGEABLE_SERVER_ROLES } from "./serverPermissions";
 
 test("every stored action card type has an authority row with a reason", () => {
   for (const type of STORED_ACTION_CARD_ACTION_TYPES) {
@@ -37,4 +38,13 @@ test("channel:create takes the capability of the card's visibility (POST /api/ch
   // The schema's default is public.
   assert.equal(capabilityFor({ type: "channel:create", name: "x" }), "createPublicChannels");
   assert.equal(capabilityFor(), "createPublicChannels");
+});
+
+test("channel:invite_external takes what POST /api/channels/:id/external-invites takes: the host's owner or admin, never a member or Guest (#wg-rbac:#123)", () => {
+  const authority = actionCardTypeAuthority("channel:invite_external");
+  assert.equal(authority.kind, "capability");
+  const capability = authority.kind === "capability" ? authority.capability : null;
+  assert.equal(capability, "federateChannels");
+  // The route's assertHostAdmin admits exactly owner and admin; the capability must say the same.
+  assert.deepEqual([...MANAGEABLE_SERVER_ROLES, "guest" as const].filter((role) => hasServerCapability(role, capability!)), ["owner", "admin"]);
 });

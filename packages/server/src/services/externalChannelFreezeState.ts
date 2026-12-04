@@ -1,6 +1,6 @@
 /**
- * Read side of the free plan's external channel freeze (behind
- * external_channels_v1; the writes are externalChannelFreezeService's).
+ * Read side of the free plan's external channel freeze (the writes are
+ * externalChannelFreezeService's).
  *
  * A server's external channels (one definition, shared with the admission
  * checks of externalChannelLimitService):
@@ -18,10 +18,9 @@
  * server is the host). The other servers of a joint keep writing.
  *
  * Imported by planService's write gate, so it imports nothing that imports
- * planService (the flag evaluation is loaded on first use).
+ * planService (freeServerIds is loaded on first use).
  */
 import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
-import { EXTERNAL_CHANNELS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { channels, messages, serverExternalFreezes } from "../db/schema";
 import { resolveGatingParentJointId } from "./jointChannelLimitState";
@@ -85,19 +84,6 @@ export async function countExternalChannelsOfServer(
   return Number(result.rows[0]?.n ?? 0);
 }
 
-/** external_channels_v1 per server, with no user (a property of the server, the same for every caller and the sweep). */
-export async function externalChannelsFlagOnFor(executor: DatabaseExecutor, serverIds: readonly string[]): Promise<Set<string>> {
-  const ids = [...new Set(serverIds)];
-  if (ids.length === 0) return new Set();
-  // Loaded on first use: featureFlagService imports planService, which imports this module.
-  const { evaluateFeatureFlags } = await import("./featureFlagService");
-  const evaluations = await evaluateFeatureFlags(
-    ids.map((serverId) => ({ key: EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, serverId, userId: null })),
-    executor,
-  );
-  return new Set(ids.filter((_, index) => evaluations[index]?.enabled === true));
-}
-
 /** Stored freeze times of these servers (a row = over the limit; its time may still be ahead). */
 export async function getStoredExternalFreezeAt(executor: DatabaseExecutor, serverIds: readonly string[]): Promise<Map<string, Date>> {
   const ids = [...new Set(serverIds)];
@@ -116,13 +102,12 @@ export function isExternalFreezeActiveAt(freezeAt: Date | null | undefined, now:
 /**
  * The one staleness check of a stored freeze row, shared by the write gate
  * and channel metadata: the server's external channels while it is still
- * over (flag on, free, more than one external channel), or null when the row
+ * over (free, more than one external channel), or null when the row
  * is stale. Leaving the limit on any path (an upgrade, a channel gone) thus
  * unfreezes at once, whether or not that path reconciled; deleting the stale
  * row is the reconcile's or the sweep's. Only called for a server with a row.
  */
 async function externalChannelsWhileOver(executor: DatabaseExecutor, serverId: string, now: Date): Promise<ExternalChannelOfServer[] | null> {
-  if (!(await externalChannelsFlagOnFor(executor, [serverId])).has(serverId)) return null;
   const external = await listExternalChannelsOfServer(executor, serverId);
   if (external.length <= 1) return null;
   // freeServerIds lives in jointChannelLimitService, loaded on first use: it imports planService.

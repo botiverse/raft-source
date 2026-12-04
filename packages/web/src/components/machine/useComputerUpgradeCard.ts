@@ -88,9 +88,8 @@ export function useComputerUpgradeCard(machine: Machine) {
     reconnecting: upgradeReconnecting,
     overdue: upgradeReconnectOverdue,
   } = useComputerUpgradeReconnect(machine);
-  // Below the first v2-capable Computer release (or version unknown) the web
-  // cannot drive the upgrade; the same fail-closed shape as the server guard.
-  // The server's answer when it gives one: true → one-click, false → the
+  // Below the built-in version floor (or version unknown) the web does not
+  // drive the upgrade: the owner re-runs the install command. The server's answer when it gives one: true → one-click, false → the
   // manual install command (the server owns platform rules). Null / absent
   // (older servers): the version gate on the client, same fail-closed shape
   // as the server guard.
@@ -222,7 +221,7 @@ export function useComputerUpgradeCard(machine: Machine) {
   // The last web upgrade failed in a way only the install command on the
   // machine gets past, or the installer state needs a repair. Advisory:
   // shown beside an offered Upgrade, which stays.
-  const { upgradeFailureHint, recommendRepair } = computerUpgradeHints({
+  const { upgradeFailureHint, recommendRepair, diskFull: upgradeDiskFull = null } = computerUpgradeHints({
     oneClick: cardState.kind === "oneClick",
     upgradeRequest,
     computerVersion: machine.computerVersion,
@@ -254,6 +253,7 @@ export function useComputerUpgradeCard(machine: Machine) {
     upgradeRequest,
     requestOutcomeStillTrue,
     upgradeFailureHint,
+    upgradeDiskFull,
     noResponseMessageId,
     upgradeInFlight,
     upgradeReconnecting,

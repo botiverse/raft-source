@@ -226,7 +226,7 @@ async function decide(
     if (rule?.effect === "mute") { dropped.push({ channelId: item.channelId, reason: "rule_mute" }); continue; }
     // Held: not sent now and not recorded, so the brief's query finds it again.
     if (!brief && (rule?.effect === "digest" || (quiet && item.why !== "anytime"))) { kept++; continue; }
-    const line = w?.summary || lines.fallback(item.latestSenderName, item.dm ? `dm:@${item.channelName}` : `#${item.channelName}`);
+    const line = w?.summary || lines.fallback(item.latestSenderName, item.dm ? `dm:@${item.channelName}` : `#${item.channelName}`, item.latestExternalSender);
     // The model's kind when it wrote one; else the owner's rule is why it went out.
     const reason: NotifyReason = w?.kind ? REASON_OF_KIND[w.kind] : ownerRule ? "owner_rule" : "unstated";
     ready.push({ item, line: `${line.replace(/[\s.,;:]+$/, "")}: ${itemRef(item)}`, reason });

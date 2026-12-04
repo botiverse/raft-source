@@ -4,6 +4,7 @@ import { expect, test } from "@playwright/test";
 import { loginViaApi } from "../../fixtures/auth";
 import { waitForSeedState } from "../../fixtures/seedState";
 import { dismissOwnerOnboarding } from "../../fixtures/session";
+import { seedJointChannel } from "../../fixtures/scenario";
 
 test.describe("Joint channel member management", () => {
   test("joint channel shows a working Add Member entry", async ({ page, request }) => {
@@ -16,7 +17,7 @@ test.describe("Joint channel member management", () => {
       ...(serverId ? { "X-Server-Id": serverId } : {}),
     });
 
-    // Real peer server + joint channel + accepted invite (same shape as
+    // Real peer server + joint channel with it connected (same shape as
     // joint-permalink-preview.spec.ts).
     const targetServerResponse = await request.post(`${seedState.urls.api}/api/servers`, {
       headers: auth(),
@@ -25,24 +26,7 @@ test.describe("Joint channel member management", () => {
     expect(targetServerResponse.ok(), await targetServerResponse.text()).toBeTruthy();
     const targetServer = await targetServerResponse.json() as { id: string; slug: string };
 
-    const createJointResponse = await request.post(`${seedState.urls.api}/api/channels`, {
-      headers: auth(seedState.server.id),
-      data: {
-        name: `zz-joint-add-${runId}`,
-        visibility: "joint",
-        targetServerSlug: targetServer.slug,
-        invitedPeople: [seedState.user.email],
-      },
-    });
-    expect(createJointResponse.ok(), await createJointResponse.text()).toBeTruthy();
-    const hostProjection = await createJointResponse.json() as {
-      id: string; name: string; type?: string; jointInvite: { id: string };
-    };
-    const acceptResponse = await request.post(
-      `${seedState.urls.api}/api/channels/joint-invites/${hostProjection.jointInvite.id}/accept`,
-      { headers: auth(targetServer.id) },
-    );
-    expect(acceptResponse.ok(), await acceptResponse.text()).toBeTruthy();
+    const hostProjection = await seedJointChannel({ hostServerId: seedState.server.id, targetServerId: targetServer.id, name: `zz-joint-add-${runId}` });
 
     // Guard against a vacuous pass: this must really be a joint channel.
     expect(hostProjection.type).toBe("joint");

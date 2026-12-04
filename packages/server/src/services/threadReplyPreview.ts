@@ -11,6 +11,8 @@
 // sequence or a surrogate pair is never split, and mark the cut with "…".
 // The ellipsis counts toward the limit.
 
+import { extractQuoteReplyPreviewText } from "@botiverse/raft-shared";
+
 export const THREAD_REPLY_PREVIEW_MAX_CHARS = 200;
 export const THREAD_PREVIEW_CHARS_PARAM = "threadPreviewChars";
 const ELLIPSIS = "…";
@@ -35,19 +37,20 @@ let segmenter: Intl.Segmenter | null = null;
 
 /** `content` cut to at most `maxChars` characters, "…" included; unchanged when it fits. */
 export function truncateThreadReplyPreview(content: string, maxChars: number): string {
+  const source = extractQuoteReplyPreviewText(content);
   // Fast path: this many code units can never exceed the grapheme limit.
-  if (content.length <= maxChars) return content;
+  if (source.length <= maxChars) return source;
   segmenter ??= new Intl.Segmenter(undefined, { granularity: "grapheme" });
   const maxCodeUnits = maxChars * CODE_UNITS_PER_CHAR;
   // `end` is where the kept text stops if a cut is needed: after the first
   // maxChars - 1 graphemes, leaving room for the ellipsis.
   let count = 0;
   let end = 0;
-  for (const { segment, index } of segmenter.segment(content)) {
+  for (const { segment, index } of segmenter.segment(source)) {
     count += 1;
     const next = index + segment.length;
-    if (count > maxChars || next > maxCodeUnits) return content.slice(0, end).trimEnd() + ELLIPSIS;
+    if (count > maxChars || next > maxCodeUnits) return source.slice(0, end).trimEnd() + ELLIPSIS;
     if (count < maxChars) end = next;
   }
-  return content;
+  return source;
 }

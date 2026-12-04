@@ -367,7 +367,7 @@ test("delete: true — a member who does not attach it is refused; the server ow
   const { owner, colleague, server, laptop, alpha, token } = await seedMemberLaptop(seed, app);
   const refused = await call(app.baseUrl, await token(colleague.id), "POST", revokePath(server.id, laptop.id), { delete: true });
   assert.equal(refused.status, 403);
-  assert.equal(refused.body.error, "The `removeMachines` capability or machine creator authority is required to revoke a Computer's key");
+  assert.equal(refused.body.error, "Only the person who attached this Computer, or a server owner or admin, can revoke its key.");
   assert.equal(await laptopKeyRevokedAt(laptop.id), null);
   assert.equal(await machineExists(laptop.id), true);
 

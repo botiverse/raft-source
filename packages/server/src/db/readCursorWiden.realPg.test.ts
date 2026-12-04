@@ -15,7 +15,7 @@
 // mid-run phase-flip fail-closed tooth.
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -128,8 +128,7 @@ $widen_test_s8_tick$;${gapSql}`,
 }
 
 function makeS8InstrumentedFolder(gapMs = 0): string {
-  const dir = mkdtempSync(path.join(tmpdir(), "widen-s8-instrumented-"));
-  cpSync(MIGRATIONS_FOLDER, dir, { recursive: true });
+  const dir = makeMigrationsFolder("widen-s8-instrumented-", { through: true });
   const sqlPath = path.join(dir, `${WIDEN_TAG}.sql`);
   const migration = readFileSync(sqlPath, "utf8");
   const instrumented = instrumentS8Migration(migration, gapMs);
@@ -137,24 +136,37 @@ function makeS8InstrumentedFolder(gapMs = 0): string {
   return dir;
 }
 
-/** Copy the migrations folder, trimming the journal to everything before 0215. */
-function makePre0215Folder(): string {
-  const dir = mkdtempSync(path.join(tmpdir(), "widen-pre0215-"));
-  cpSync(MIGRATIONS_FOLDER, dir, { recursive: true });
-  const journalPath = path.join(dir, "meta", "_journal.json");
-  const journal = JSON.parse(readFileSync(journalPath, "utf8")) as {
+/**
+ * A migrations folder whose journal ends before 0215, or with it (`through`),
+ * holding only that journal and its entries' .sql files (the migrator reads
+ * nothing else; the snapshots are most of the folder's ~350 MB). The migrator
+ * applies every pending migration in one transaction, so without the trim
+ * "applying 0215" also applies every later migration while 0215's S8 locks
+ * are held: the queued probes then wait for all of them (about 1.8 s locally
+ * with ~565 later migrations, growing with each one), which once passed the
+ * 10 s probe watchdog on a CI runner.
+ */
+function makeMigrationsFolder(prefix: string, { through }: { through: boolean }): string {
+  const journal = JSON.parse(readFileSync(path.join(MIGRATIONS_FOLDER, "meta", "_journal.json"), "utf8")) as {
     entries: Array<{ tag: string }>;
   };
   const idx = journal.entries.findIndex((e) => e.tag === WIDEN_TAG);
   assert.ok(idx > 0, `journal must contain ${WIDEN_TAG}`);
-  journal.entries = journal.entries.slice(0, idx);
-  writeFileSync(journalPath, JSON.stringify(journal, null, 2));
+  journal.entries = journal.entries.slice(0, through ? idx + 1 : idx);
+  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  mkdirSync(path.join(dir, "meta"));
+  for (const entry of journal.entries) {
+    copyFileSync(path.join(MIGRATIONS_FOLDER, `${entry.tag}.sql`), path.join(dir, `${entry.tag}.sql`));
+  }
+  writeFileSync(path.join(dir, "meta", "_journal.json"), JSON.stringify(journal, null, 2));
   return dir;
 }
 
 interface Scenario {
   databaseName: string;
   pool: pg.Pool;
+  /** Ends with 0215; built here so apply0215's callers time only the migration. */
+  through0215Folder: string;
   cleanup: () => Promise<void>;
 }
 
@@ -176,27 +188,26 @@ async function openScenario(): Promise<Scenario> {
   await admin.query(`CREATE DATABASE ${quoteIdentifier(databaseName)}`);
   const url = databaseUrlFor(REAL_PG_URL, databaseName);
   const pool = quietPool(url, "widen-test", 6);
-  const pre0215Folder = makePre0215Folder();
+  const pre0215Folder = makeMigrationsFolder("widen-pre0215-", { through: false });
   try {
     await migrate(drizzle(pool), { migrationsFolder: pre0215Folder });
   } finally {
     rmSync(pre0215Folder, { recursive: true, force: true });
   }
+  const through0215Folder = makeMigrationsFolder("widen-through0215-", { through: true });
   const cleanup = async () => {
+    rmSync(through0215Folder, { recursive: true, force: true });
     await pool.end().catch(() => {});
     await admin.query(`DROP DATABASE IF EXISTS ${quoteIdentifier(databaseName)} WITH (FORCE)`);
     await admin.end().catch(() => {});
   };
-  return { databaseName, pool, cleanup };
+  return { databaseName, pool, through0215Folder, cleanup };
 }
 
 /** Apply exactly 0215. */
-async function apply0215(
-  sc: Scenario,
-  migrationsFolder = MIGRATIONS_FOLDER,
-): Promise<{ startedAt: number; endedAt: number }> {
+async function apply0215(sc: Scenario): Promise<{ startedAt: number; endedAt: number }> {
   const startedAt = Date.now();
-  await migrate(drizzle(sc.pool), { migrationsFolder });
+  await migrate(drizzle(sc.pool), { migrationsFolder: sc.through0215Folder });
   return { startedAt, endedAt: Date.now() };
 }
 

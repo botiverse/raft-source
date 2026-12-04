@@ -137,7 +137,7 @@ export class ClaudeDriver implements RuntimeDriver {
       );
     }
     const systemPromptPath = writeClaudeSystemPromptFile(ctx.standingPrompt, slockDir);
-    // The answer tool (continuation_tool_v0): it runs this launch's own `raft`
+    // The answer tool (continuations_pilot_v0): it runs this launch's own `raft`
     // wrapper with the environment this runtime gets, both fixed here, before
     // the proxy hands out the launch's token. Null when the launch does not offer it.
     const continuationRunner = continuationAnswerRunnerForLaunch({
@@ -221,6 +221,36 @@ export class ClaudeDriver implements RuntimeDriver {
 
   parseLine(line: string): ParsedEvent[] {
     return this.eventNormalizer.normalizeLine(line);
+  }
+
+  /**
+   * #oar-raft:#67: unattended Claude Code stream-json sessions advertise MCP
+   * `elicitation` capability and block on `control_request { subtype: "elicitation" }`
+   * until answered (verified on claude 2.1.332 for both `form` and `url` modes).
+   * Decline immediately so a user-configured external MCP server cannot hang
+   * the agent turn.
+   */
+  encodeControlResponse(line: string): string | null {
+    if (!line.includes('"control_request"')) return null;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return null;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const msg = parsed as { type?: unknown; request_id?: unknown; request?: unknown };
+    if (msg.type !== "control_request" || typeof msg.request_id !== "string" || msg.request_id.length === 0) return null;
+    if (!msg.request || typeof msg.request !== "object" || Array.isArray(msg.request)) return null;
+    if ((msg.request as { subtype?: unknown }).subtype !== "elicitation") return null;
+    return JSON.stringify({
+      type: "control_response",
+      response: {
+        subtype: "success",
+        request_id: msg.request_id,
+        response: { action: "decline" },
+      },
+    });
   }
 
   get currentSessionId(): string | null {

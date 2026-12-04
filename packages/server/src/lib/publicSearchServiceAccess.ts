@@ -4,6 +4,7 @@ import type { NextFunction, Request, RequestHandler, Response } from "express";
 import { getBoundedAuthDb, getDb } from "../db/index";
 import type Redis from "ioredis";
 import { getBoundedRedis } from "../redis";
+import { refuse } from "./refusal";
 
 /**
  * Public server SEO, task #4 (#proj-public-server-seo, contract frozen by Ark):
@@ -261,7 +262,8 @@ function unavailable(res: Response) {
 function tooMany(res: Response, retryAfter: number) {
   res.set("Cache-Control", "no-store");
   res.set("Retry-After", String(retryAfter));
-  res.status(429).json({ error: "Too many requests" });
+  // The wait stays in the header only (no body retryAfterSeconds), as before.
+  refuse(res, 429, { code: "rate_limited", error: "Too many requests" });
 }
 
 /**
@@ -315,6 +317,7 @@ export function createPublicSearchAccess(options: {
       }
       if (classifyPublicSearchRequest(header, keys, now()) !== "service") {
         res.set("Cache-Control", "no-store");
+        // refusal-ok: the single word "Unauthorized" is not a refusal sentence (refuse() rejects it); the raft.build Pages Function reads only the status
         res.status(401).json({ error: "Unauthorized" });
         return;
       }

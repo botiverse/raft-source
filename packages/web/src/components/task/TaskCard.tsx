@@ -4,7 +4,7 @@ import {
   TaskCard as RuiTaskCard,
   TaskCardBody,
   TaskCardChannel,
-  TaskCardDescription,
+  TaskCardSubtitle,
   TaskCardLegacy,
   TaskCardMeta,
   TaskCardNumber,
@@ -16,7 +16,6 @@ import type { Task, TaskStatus } from "../../store/taskStore";
 import { useTaskStore } from "../../store/taskStore";
 import { useAuthStore } from "../../store/authStore";
 import { useServerPermissions } from "../../hooks/useServerPermissions";
-import { TASK_V2_CONVERSATIONS_FLAG_KEY, useServerFeatureFlag } from "../../store/serverFeatureFlags";
 import InlineBadgeEditor from "../InlineBadgeEditor";
 import { useIntl } from "react-intl";
 import { StatusBadge } from "./StatusBadge";
@@ -66,11 +65,10 @@ function TaskCard({ task, onOpen, showChannelName = true, footerEnd, titleEnd, c
   const canEditStatus = canEditTaskStatus(task, currentUser?.id, canManageServer, useCanWriteTaskChannel(task.channelId));
   const { formatMessage } = useIntl();
   const currentUserId = currentUser?.id;
-  const taskV2 = useServerFeatureFlag(TASK_V2_CONVERSATIONS_FLAG_KEY).enabled;
   const statusOptions = useMemo(
-    () => getTaskStatusOptions(task, currentUserId, canManageServer, taskV2)
+    () => getTaskStatusOptions(task, currentUserId, canManageServer)
       .map((option) => ({ id: option.id, label: formatMessage({ id: option.labelId }) })),
-    [task, currentUserId, canManageServer, taskV2, formatMessage],
+    [task, currentUserId, canManageServer, formatMessage],
   );
   const style = STATUS_STYLES[task.status];
 
@@ -135,9 +133,9 @@ function TaskCard({ task, onOpen, showChannelName = true, footerEnd, titleEnd, c
               {titleEnd ? <span className="ml-1.5 inline-block">{titleEnd}</span> : null}
             </TaskCardTitle>
             {task.description && (
-              <TaskCardDescription>
+              <TaskCardSubtitle>
                 {task.description}
-              </TaskCardDescription>
+              </TaskCardSubtitle>
             )}
           </TaskCardBody>
         </TaskCardRow>

@@ -104,7 +104,7 @@ export const ONBOARDING_EVIDENCE = [
   { id: "handoff-briefs", layer: "dom", file: "packages/web/tests/accountSignupSurvey.test.ts", testName: "the handoff just says Let's Go, and is what briefs Cindy" },
   { id: "owner-complete-normal", layer: "dom", file: "packages/web/src/features/agent/tests/serverSetupPreviewContract.test.ts", testName: "production Screen B consumes the frozen projection contract without client-derived readiness" },
   { id: "offline-brief-retry", layer: "api", file: "packages/server/src/services/onboardingBriefingOnActivation.test.ts", testName: "a computer coming back briefs the onboarding agent — no HTTP route, no wake-up event" },
-  { id: "owner-facts-rehydrate", layer: "api", file: "packages/server/src/services/onboardingBriefingOnActivation.test.ts", testName: "the owner facts go over on EVERY wake — even long after onboarding finished" },
+  { id: "owner-facts-rehydrate", layer: "api", file: "packages/server/src/services/onboardingBriefingOnActivation.test.ts", testName: "the owner facts go over on every wake, at most once per cooldown — even long after onboarding finished" },
   { id: "legacy-deferred", layer: "dom", file: "packages/web/src/features/settings/tests/serverSetupSettingsReopen.behavior.test.tsx", testName: "Finish setup durably starts deferred setup before returning to the server" },
   { id: "grandfathered", layer: "database", file: "packages/server/src/db/onboardingSetupBackfill.test.ts", testName: "0157 backfill: agent-having server → members complete+grandfathered; agentless stays not_started" },
   { id: "last-good-read", layer: "dom", file: "packages/web/tests/serverSetupGateRefetchFailure.behavior.test.tsx", testName: "a revision bump whose refetch FAILS does not erase the server's truth" },

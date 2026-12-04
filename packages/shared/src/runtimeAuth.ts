@@ -142,10 +142,11 @@ const AUTH_RUNTIME_BY_RAFT_RUNTIME = new Map<string, RuntimeAuthRuntime>([
   ["qoder", "qoder"],
   ["qwen", "qwen"],
   ["antigravity", "antigravity"],
-  // The standalone Pi runtime, on the Computer's own Pi sign-ins
-  // (`~/.pi/agent/auth.json`). Never Built-in Pi (`builtin`): its agent dir is
-  // per agent and isolated, its providers Raft's own.
+  // The standalone Pi runtime (and its deprecated `pi-sdk` fallback, #proj-runtime:#124),
+  // on the Computer's own Pi sign-ins (`~/.pi/agent/auth.json`). Never Built-in Pi
+  // (`builtin`): its agent dir is per agent and isolated, its providers Raft's own.
   ["pi", "pi"],
+  ["pi-sdk", "pi"],
   // Grok Build, on either host: the legacy driver and OAR both start the
   // same `grok` CLI on the Computer's own sign-in (`$GROK_HOME/auth.json`,
   // `~/.grok` by default), which the web sign-in writes.
@@ -301,6 +302,44 @@ export const runtimeAuthAccountSchema = lazySchema("runtimeAuthAccountSchema", (
 export type RuntimeAuthAccount = z.infer<typeof runtimeAuthAccountSchema>;
 
 /**
+ * Identity a runtime still remembers after a sign-in expired (OAR's
+ * `LastAccount`): the email masked on the Computer, or a provider-reported
+ * display name when no email is available. Grants no access. Sent only to a
+ * server advertising `SERVER_CAPABILITY_RUNTIME_AUTH_LAST_ACCOUNT_V1`.
+ */
+export const runtimeAuthLastAccountSchema = lazySchema("runtimeAuthLastAccountSchema", () => z.strictObject({
+  maskedLabel: maskedLabelSchema.optional(),
+  displayName: z.string().trim().min(1).max(80).refine(
+    (value) => !/[\u0000-\u001f\u007f]/.test(value),
+    "Text contains control characters",
+  ).optional(),
+}).refine(
+  (value) => value.maskedLabel !== undefined || value.displayName !== undefined,
+  "Last account must carry maskedLabel or displayName",
+));
+export type RuntimeAuthLastAccount = z.infer<typeof runtimeAuthLastAccountSchema>;
+
+/**
+ * Remembered last accounts per runtime, keyed to the status report's
+ * `collectedAt` so the server can store them apart from the strict status
+ * record during rolling deploys and ignore any stale entry written against an
+ * older report. Unknown runtimes or entries that do not parse are dropped.
+ */
+export const runtimeAuthLastAccountsRecordSchema = lazySchema("runtimeAuthLastAccountsRecordSchema", () => z.strictObject({
+  collectedAt: z.string().datetime({ offset: true }),
+  runtimes: z.record(z.string().max(64), z.unknown()).transform((entries) => {
+    const kept: Partial<Record<RuntimeAuthRuntime, RuntimeAuthLastAccount>> = {};
+    for (const [runtime, entry] of Object.entries(entries)) {
+      if (!isRuntimeAuthRuntime(runtime)) continue;
+      const parsed = runtimeAuthLastAccountSchema.safeParse(entry);
+      if (parsed.success) kept[runtime] = parsed.data;
+    }
+    return kept;
+  }),
+}));
+export type RuntimeAuthLastAccountsRecord = z.infer<typeof runtimeAuthLastAccountsRecordSchema>;
+
+/**
  * One provider a per-provider runtime (Pi) holds a stored sign-in for on the
  * Computer: its id and name as the runtime lists them, and how it is signed
  * in (`oauth`: an account, `subscription` when the account is a provider
@@ -339,7 +378,11 @@ export const runtimeAuthStatusSchema = lazySchema("runtimeAuthStatusSchema", () 
     /** A per-provider runtime's stored providers (Pi), and only its. */
     providers: z.array(runtimeAuthSignedInProviderSchema).max(RUNTIME_AUTH_SIGNED_IN_PROVIDER_LIMIT).optional(),
   }),
-  z.strictObject({ kind: z.literal("logged_out") }),
+  z.strictObject({
+    kind: z.literal("logged_out"),
+    /** Identity the runtime still remembers from a previous sign-in (OAR `lastAccount`, e.g. expired session). */
+    lastAccount: runtimeAuthLastAccountSchema.optional(),
+  }),
   z.strictObject({ kind: z.literal("unknown") }),
   /** The runtime is not on this Computer, or too old for OAR's login. */
   z.strictObject({ kind: z.literal("unavailable"), reason: z.enum(["not_installed", "version_unsupported", "unsupported_installation"]) }),
@@ -415,6 +458,55 @@ export const runtimeAuthStatusReportSchema = lazySchema("runtimeAuthStatusReport
   updates: runtimeUpdatesSchema.optional(),
 }));
 export type RuntimeAuthStatusReport = z.infer<typeof runtimeAuthStatusReportSchema>;
+
+/**
+ * Splits `lastAccount` out of a status report's `logged_out` entries so the
+ * main stored status stays readable by older server replicas whose strict
+ * `logged_out` schema refuses `lastAccount`.
+ */
+export function stripRuntimeAuthLastAccounts(report: RuntimeAuthStatusReport): {
+  statusReport: RuntimeAuthStatusReport;
+  lastAccounts: RuntimeAuthLastAccountsRecord;
+} {
+  const strippedRuntimes: RuntimeAuthStatusReport["runtimes"] = {};
+  const lastAccounts: Partial<Record<RuntimeAuthRuntime, RuntimeAuthLastAccount>> = {};
+  for (const runtime of RUNTIME_AUTH_RUNTIMES) {
+    const entry = report.runtimes[runtime];
+    if (!entry) continue;
+    if (entry.kind === "logged_out" && entry.lastAccount) {
+      lastAccounts[runtime] = entry.lastAccount;
+      strippedRuntimes[runtime] = { kind: "logged_out" };
+    } else {
+      strippedRuntimes[runtime] = entry;
+    }
+  }
+  return {
+    statusReport: { ...report, runtimes: strippedRuntimes },
+    lastAccounts: { collectedAt: report.collectedAt, runtimes: lastAccounts },
+  };
+}
+
+/**
+ * Re-attaches stored `lastAccount` entries onto a status report when both
+ * belong to the same `collectedAt` report and the runtime is still `logged_out`.
+ */
+export function mergeRuntimeAuthLastAccounts(
+  status: RuntimeAuthStatusReport | null,
+  record: RuntimeAuthLastAccountsRecord | null,
+): RuntimeAuthStatusReport | null {
+  if (!status || !record || record.collectedAt !== status.collectedAt) return status;
+  let changed = false;
+  const mergedRuntimes: RuntimeAuthStatusReport["runtimes"] = { ...status.runtimes };
+  for (const runtime of RUNTIME_AUTH_RUNTIMES) {
+    const entry = mergedRuntimes[runtime];
+    const lastAccount = record.runtimes[runtime];
+    if (entry?.kind === "logged_out" && lastAccount) {
+      mergedRuntimes[runtime] = { kind: "logged_out", lastAccount };
+      changed = true;
+    }
+  }
+  return changed ? { ...status, runtimes: mergedRuntimes } : status;
+}
 
 /**
  * What the person sees while a login runs. Never a token or a pasted code.

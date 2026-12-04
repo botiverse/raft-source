@@ -341,6 +341,41 @@ test("computer_migrate: says it moves the old connection, picks a server like an
   assert.ok(screen.getByText("“Maria's laptop” can now move its old connection to Alpha Co over. You can close this browser page."));
 });
 
+test("handover: the designee takes it over, and the approved screen says handover, not move", async () => {
+  mockApi({
+    describe: () => ({
+      ...REQUEST,
+      grant: { kind: "computer_migrate", machineName: "studio-mac", hostname: "studio-mac", os: "macOS", handover: { serverId: ALPHA.id, serverName: "Alpha Co", computerName: "studio-mac" } },
+    }),
+    approve: () => ({ ok: true, action: "approved" }),
+  });
+  renderPage();
+  await typeCodeAndContinue();
+
+  assert.ok(await screen.findByRole("heading", { name: "Hand over studio-mac on Alpha Co to you" }));
+  await click(screen.getByRole("radio", { name: /Alpha Co/ }));
+  await click(approveButton("Take it over"));
+  assert.ok(await screen.findByRole("heading", { name: "Handover approved" }));
+  assert.ok(screen.getByText("“studio-mac” on Alpha Co is being handed over to you: the command on that machine finishes it now. You can close this browser page."));
+  assert.ok(screen.queryByText(/move its old connection/) === null);
+});
+
+test("handover for someone else: says only the designee can approve, never that you can't add computers", async () => {
+  mockApi({
+    describe: () => ({
+      ...REQUEST,
+      grant: { kind: "computer_migrate", machineName: "studio-mac", hostname: "studio-mac", os: "macOS", handover: null },
+    }),
+  });
+  renderPage();
+  await typeCodeAndContinue();
+
+  assert.ok(await screen.findByRole("heading", { name: "This Computer isn't being handed over to you" }));
+  assert.ok(screen.getByText("Only the person this Computer is being handed over to can approve this, with their own account. You can still deny it."));
+  assert.ok(screen.queryByText(/You can't add computers/) === null);
+  assert.ok(screen.queryByRole("button", { name: "Take it over" }) === null);
+});
+
 test("computer_attach with one server still waits for the person to pick it", async () => {
   mockApi({ describe: () => ({ ...ATTACH_REQUEST, grant: { ...ATTACH_REQUEST.grant, servers: [ALPHA] } }) });
   renderPage();

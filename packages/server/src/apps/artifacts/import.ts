@@ -165,9 +165,9 @@ import {
   type ServerId,
 } from "@botiverse/raft-shared";
 import { actorKey, actorNames, isPlatformOwnerOrAdmin, principalInServer, serverOwnerIds } from "../../platform/actors";
-import { AGENT_LOUNGE_PLACEMENT_REFUSAL, agentMayPlaceInConversation, conversationGuestAccess, resolveConversationTarget, topLevelConversationOf } from "../../platform/conversations";
+import { conversationGuestAccess, resolveConversationTarget, topLevelConversationOf } from "../../platform/conversations";
 import { getDb, type DatabaseExecutor } from "../../platform/db";
-import { checkFileUploadQuota, FileUploadQuotaExceededError } from "../../platform/fileUploadQuota";
+import { checkArtifactStorageReuse, checkFileUploadQuota, FileUploadQuotaExceededError } from "../../platform/fileUploadQuota";
 import { appHosts, serverIdBySlug } from "../../platform/links";
 import { createSharedSlots } from "../../platform/slots";
 import { byteSizeBucket, countBucket, withAppSpan } from "../../platform/tracing";
@@ -413,10 +413,6 @@ async function homeOf(importer: Importer, target: ImportTarget): Promise<ImportH
   const named = target.kind === "agent" ? { target: target.target } : { conversationId: target.conversationId };
   if (target.kind === "agent") {
     conversationId = (await resolveConversationTarget(target.agent, target.target))?.conversationId ?? null;
-    // Agent Lounge: another agent's lounge is readable, not a place to put things.
-    if (conversationId && !await agentMayPlaceInConversation(conversationId, target.agent.agentId)) {
-      return refuse(403, { code: "FORBIDDEN", error: AGENT_LOUNGE_PLACEMENT_REFUSAL, details: named });
-    }
   } else if (UUID.test(target.conversationId)) {
     conversationId = target.conversationId;
   }
@@ -713,6 +709,7 @@ async function commitImport(input: {
     if (holder) nameTaken(holder);
 
     const files = [...manifest.version.files].sort((a, b) => (a.path < b.path ? -1 : 1));
+    if (!importer.ops) await checkArtifactStorageReuse(tx, importer.serverId, files.map(file => file.sha256));
     const present = await presentBlobs(importer.serverId, files.map((file) => file.sha256), { executor: tx, lock: true });
     for (const file of files) {
       // Stored in step 9 or before; the hourly sweep takes only blobs a day old with no version (and a failed import only its own).
@@ -953,6 +950,7 @@ async function importFromStandaloneApp(importer: Importer, input: { link: { serv
         onSuccess: (done) => ({ created: done.created }),
       });
     } catch (error) {
+      if (error instanceof FileUploadQuotaExceededError) throw new ImportQuotaRefusal(importer.serverId, error);
       // Another Artifact took the name in the home meanwhile.
       if (!isUniqueViolation(error)) throw error;
       const taken = await holderOf(getDb(), importer.serverId, home, parsed.name);

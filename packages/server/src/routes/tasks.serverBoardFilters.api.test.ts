@@ -27,6 +27,7 @@ import { addHuman, createChannel } from "../services/channelService";
 import { createMessage } from "../services/messageService";
 import { createServer } from "../services/serverService";
 import * as taskService from "../services/taskService";
+import { seedPreV2Task } from "../test/integration/preV2Task";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -74,6 +75,12 @@ async function buildBoard() {
     await getDb().update(tasks).set({ createdByType: "user", createdById: other.id, ...fields }).where(eq(tasks.id, task!.id));
     return task!.id;
   };
+  // A pre-v2 task: its chat host message (posted by `other`) is its source.
+  const seedPreV2 = async (channelId: string, title: string, fields: TaskFields) => {
+    const { task } = await seedPreV2Task(channelId, "user", other.id, title);
+    await getDb().update(tasks).set({ createdByType: "user", createdById: other.id, ...fields }).where(eq(tasks.id, task.id));
+    return task.id;
+  };
   const claimedBy = (type: "user" | "agent", id: string): TaskFields => ({ claimedByType: type, claimedById: id, claimedAt: new Date() });
   const byMe: TaskFields = { createdByType: "user", createdById: me.id };
 
@@ -83,7 +90,7 @@ async function buildBoard() {
   const mySecretMessage = await createMessage(secret.id, "user", me.id, "posted before I left");
 
   const ids = {
-    myTodo: await seed(alpha.id, "my todo", { ...byMe }),
+    myTodo: await seedPreV2(alpha.id, "my todo", { ...byMe }),
     myClaimed: await seed(alpha.id, "my claimed", { ...byMe, status: "in_progress", ...claimedBy("user", me.id) }),
     inReview: await seed(alpha.id, "in review", { status: "in_review", ...claimedBy("agent", agent.id) }),
     fromMyMessage: await seed(alpha.id, "from my message", { sourceMessageId: myMessage.id }),
@@ -308,6 +315,68 @@ test("GET /api/tasks/server/counts counts every visible row per column and per r
   const res = await fetch(`${app.baseUrl}/api/tasks/server/counts?channel=${board.secret.id}`, { headers: otherHeaders });
   assert.equal(res.status, 200);
   assert.deepEqual(((await res.json()) as taskService.ServerTaskCounts).counts, { backlog: 0, todo: 1, in_progress: 1, done: 0, closed: 0 });
+});
+
+test("GET /api/tasks/server/counts?mine_done_since= bundles the Tasks page's 我的 section totals into one query", async ({ app }) => {
+  const board = await buildBoard();
+  // Seed a recent done task created by `me` and an old done task created by `me` (and one from `me`'s message).
+  const { tasks: [myDoneRecent] } = await taskService.createTasks(board.alpha.id, "user", board.me.id, [{ title: "my done recent" }]);
+  const { tasks: [myDoneOld] } = await taskService.createTasks(board.alpha.id, "user", board.me.id, [{ title: "my done old" }]);
+  const { tasks: [fromMsgDoneRecent] } = await taskService.createTasks(board.alpha.id, "user", board.other.id, [{ title: "from msg done recent" }]);
+  await getDb().update(tasks).set({ status: "done", completedAt: new Date("2026-11-10T10:00:00.000Z") }).where(eq(tasks.id, myDoneRecent!.id));
+  await getDb().update(tasks).set({ status: "done", completedAt: new Date("2026-01-01T00:00:00.000Z") }).where(eq(tasks.id, myDoneOld!.id));
+  await getDb().update(tasks).set({
+    status: "done",
+    completedAt: new Date("2026-11-10T10:00:00.000Z"),
+    sourceMessageId: board.myMessage.id,
+  }).where(eq(tasks.id, fromMsgDoneRecent!.id));
+  // Also seed a task with multi-byte UTF-8 description and verify `detail=summary` octet_length matches UTF-8 bytes.
+  const utf8Desc = "中文描述-abc";
+  await getDb().update(tasks).set({ description: utf8Desc }).where(eq(tasks.id, board.ids.myClaimed));
+  await getDb().update(tasks).set({ description: "" }).where(eq(tasks.id, board.ids.myTodo));
+
+  const since = "2026-11-09T12:00:00.000Z";
+  const withoutMine = await counts(app.baseUrl, board);
+  assert.equal("mine" in withoutMine, false, "mine is omitted unless mine_done_since is requested");
+
+  const bundled = await counts(app.baseUrl, board, `mine_done_since=${encodeURIComponent(since)}`);
+  const sumCols = (c: taskService.ServerTaskCounts["counts"]) => c.backlog + c.todo + c.in_progress + c.done + c.closed;
+  const expectedAssigned = sumCols((await counts(app.baseUrl, board, "status=backlog,todo,in_progress,in_review&relation=assigned_to_me")).counts);
+  const expectedCreated = sumCols((await counts(app.baseUrl, board, `status=backlog,todo,in_progress,in_review,done&relation=created_by_me&completed_since=${encodeURIComponent(since)}`)).counts);
+  const expectedFromMsg = sumCols((await counts(app.baseUrl, board, `status=backlog,todo,in_progress,in_review,done&relation=from_my_message&completed_since=${encodeURIComponent(since)}`)).counts);
+  assert.deepEqual(bundled.mine, {
+    assigned: expectedAssigned,
+    created: expectedCreated,
+    from_my_message: expectedFromMsg,
+  });
+  assert.deepEqual(bundled.counts, withoutMine.counts);
+  assert.deepEqual(bundled.relations, withoutMine.relations);
+
+  // Respects channel narrowing and returns zero mine counts for an inaccessible channel.
+  const betaBundled = await counts(app.baseUrl, board, `channel=${board.beta.id}&mine_done_since=${encodeURIComponent(since)}`);
+  assert.deepEqual(betaBundled.mine, { assigned: 1, created: 0, from_my_message: 0 });
+  const secretBundled = await counts(app.baseUrl, board, `channel=${board.secret.id}&mine_done_since=${encodeURIComponent(since)}`);
+  assert.deepEqual(secretBundled.mine, { assigned: 0, created: 0, from_my_message: 0 });
+
+  // Rejects malformed mine_done_since with 400 INVALID_TASK_FILTER.
+  const bad = await fetch(`${app.baseUrl}/api/tasks/server/counts?mine_done_since=yesterday`, { headers: board.headers });
+  assert.equal(bad.status, 400);
+  const badBody = await bad.json() as { code: string; error: string };
+  assert.equal(badBody.code, "INVALID_TASK_FILTER");
+  assert.equal(badBody.error, "Invalid mine_done_since value");
+
+  // Verify detail=summary descriptionBytes/hasDescription on both unsorted and sorted walks.
+  for (const query of ["detail=summary&limit=100", "detail=summary&sort=activity&limit=100"]) {
+    const res = await fetch(`${app.baseUrl}/api/tasks/server?${query}`, { headers: board.headers });
+    assert.equal(res.status, 200);
+    const items = new Map(((await res.json()) as { tasks: Array<Record<string, unknown> & { id: string }> }).tasks.map((task) => [task.id, task]));
+    assert.equal(items.get(board.ids.myClaimed)?.hasDescription, true, query);
+    assert.equal(items.get(board.ids.myClaimed)?.descriptionBytes, Buffer.byteLength(utf8Desc, "utf8"), query);
+    assert.equal(items.get(board.ids.myTodo)?.hasDescription, false, query);
+    assert.equal(items.get(board.ids.myTodo)?.descriptionBytes, 0, query);
+    assert.equal(items.get(board.ids.betaClaimed)?.hasDescription, false, query);
+    assert.equal(items.get(board.ids.betaClaimed)?.descriptionBytes, 0, query);
+  }
 });
 
 test("GET /api/tasks/server and /counts reject malformed filter params with 400", async ({ app }) => {

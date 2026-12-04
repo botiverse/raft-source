@@ -1,10 +1,27 @@
 // "Show the model name next to an agent's name" — an appearance option
 // (@WAWQAQ 2026-09-10). On by default on web and desktop (see appearanceStore);
 // once the toggle is stored, the display simply follows the toggle everywhere.
-import { getModelLabel } from "@botiverse/raft-shared";
+import { formatRuntimeProviderModelLabel, getStaticNonBuiltinModelLabel } from "@botiverse/raft-shared";
+import { deferredModule } from "../boot/deferredUi";
+import { loadedModule } from "../boot/sharedModule";
 import { useAppearanceStore } from "../store/appearanceStore";
 import { catalogModelLabel } from "../store/modelLabelCatalogStore";
 import { useServerStore } from "../store/serverStore";
+
+// Pi Built-in's generated catalog (~102 KB) stays out of the first download;
+// prefetched in idle time after the first screen so sync reads pick up exact
+// labels once in, while daemon-reported labels and formatted provider/model
+// names answer immediately before then.
+const loadBuiltinModelLabels = deferredModule(() => import("./builtinModelLabels"));
+
+/** Static fallback label for a runtime + model without pulling the Pi Built-in table into startup. */
+export function staticModelLabel(runtime: string, modelId: string): string {
+  if (runtime === "builtin") {
+    return loadedModule(loadBuiltinModelLabels)?.lookupBuiltinModelLabel(modelId)
+      ?? formatRuntimeProviderModelLabel(modelId);
+  }
+  return getStaticNonBuiltinModelLabel(runtime, modelId) ?? modelId;
+}
 
 /**
  * The model label to render next to an agent's name, or null when there's
@@ -26,7 +43,7 @@ export function agentModelLabel(
     agent.model,
   );
   if (sharedLabel) return sharedLabel;
-  const label = getModelLabel(agent.runtime ?? "", agent.model);
+  const label = staticModelLabel(agent.runtime ?? "", agent.model);
   return label || agent.model || null;
 }
 

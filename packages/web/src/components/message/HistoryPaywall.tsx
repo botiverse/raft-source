@@ -28,7 +28,9 @@ import {
   MessageRepliesItemTime,
   MessageRepliesSummary,
   MessageRepliesSummaryItem,
+  helperText,
 } from "@botiverse/raft-ui";
+import type { HelperText } from "@botiverse/raft-ui";
 import type { MessageId } from "../../i18n/messages";
 import { usePaywallUpgrade } from "../../hooks/usePaywallUpgrade";
 import { usePaywallShown } from "../../analytics/paywall";
@@ -117,23 +119,27 @@ function HiddenMessageRow({ message, className, children }: { message: HiddenHis
 }
 
 /**
- * Hidden messages as a glimpse, not a read: faded out toward the top (the
- * newest hidden, above the card) or toward the bottom (those after a jump's
- * target, under the card). `light`: the neighbors of a target, lighter than
- * it so it reads as the one in focus. Not interactive.
+ * Hidden messages as a glimpse, not a read: dimmed, there but not active
+ * (states.md, Dimmed), and faded out toward the top (the newest hidden, above
+ * the card) or toward the bottom (those after a jump's target, under the
+ * card). `around`: the neighbors of a target fade over their whole height,
+ * away from it, so the target, as dimmed as they are, still reads as the one
+ * in focus without a third opacity. Not interactive.
  */
-function HiddenHistoryPreviewRows({ messages, fade = "up", light = false, testId = "history-paywall-preview" }: {
+function HiddenHistoryPreviewRows({ messages, fade = "up", around = false, testId = "history-paywall-preview" }: {
   messages: readonly HiddenHistoryMessage[];
   fade?: "up" | "down";
-  light?: boolean;
+  around?: boolean;
   testId?: string;
 }) {
   if (messages.length === 0) return null;
   // raft-ui Edges fade (spacing.md): a glimpse of hidden history fades over
-  // the content length, 48px, as a mask.
-  const mask = fade === "up" ? "mask-fade-t" : "mask-fade-b";
+  // the content length, 48px, as a mask; a target's neighbors over all of it.
+  const mask = around
+    ? fade === "up" ? "[mask-image:linear-gradient(to_bottom,transparent,black)]" : "[mask-image:linear-gradient(to_top,transparent,black)]"
+    : fade === "up" ? "mask-fade-t" : "mask-fade-b";
   return (
-    <div aria-hidden className={`pointer-events-none select-none ${light ? "opacity-40" : "opacity-70"} ${mask}`} data-testid={testId}>
+    <div aria-hidden className={`pointer-events-none select-none opacity-dimmed ${mask}`} data-testid={testId}>
       {messages.map((message) => <HiddenMessageRow key={message.id} message={message} />)}
     </div>
   );
@@ -151,7 +157,7 @@ function HiddenTargetRow({ target, onOpenReplies }: { target: HiddenTarget; onOp
   const replies = target.replies;
   return (
     <div data-testid="history-paywall-target">
-      <HiddenMessageRow message={target.target} className="opacity-60">
+      <HiddenMessageRow message={target.target} className="opacity-dimmed">
         {replies && onOpenReplies ? (
           <MessageReplies onClick={onOpenReplies} data-testid="history-paywall-target-replies">
             <MessageRepliesSummary>
@@ -197,7 +203,7 @@ function historyContextFor({ scope, hidden, target, channelName }: {
 function HistoryPaywallCard({ titleId, title, description, context }: {
   titleId: string;
   title: string;
-  description: string;
+  description: HelperText;
   context?: HistoryLimitContext;
 }) {
   const { formatMessage } = useIntl();
@@ -281,12 +287,12 @@ export default function HistoryPaywall({ channelId, scope, channelName, allHidde
     <section aria-labelledby={titleId} className="mb-3 flex flex-col gap-2" data-testid="history-paywall" data-mode={target ? "target" : "start"}>
       {target ? (
         <div>
-          <HiddenHistoryPreviewRows messages={target.before} light />
+          <HiddenHistoryPreviewRows messages={target.before} around />
           <HiddenTargetRow target={target} onOpenReplies={onOpenReplies} />
         </div>
       ) : hidden ? <HiddenHistoryPreviewRows messages={hidden.latest} /> : null}
-      <HistoryPaywallCard titleId={titleId} title={title} description={description} context={context} />
-      {target ? <HiddenHistoryPreviewRows messages={target.after} fade="down" light testId="history-paywall-after" /> : null}
+      <HistoryPaywallCard titleId={titleId} title={title} description={helperText(description, { why: "recovery", about: "message history" })} context={context} />
+      {target ? <HiddenHistoryPreviewRows messages={target.after} fade="down" around testId="history-paywall-after" /> : null}
       {allHidden ? (
         <MessageListNotice tone="muted" className="pt-3" data-testid="history-paywall-none-recent">
           {formatMessage({ id: scope === "thread" ? "message.historyPaywall.noRecentReplies" : "message.historyPaywall.noRecentMessages" }, { days })}

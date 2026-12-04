@@ -252,3 +252,38 @@ test("OAR agent drain (not runnable): an idle session with a handover in flight 
     await h.cleanup();
   }
 });
+
+// #wg-agent-migration:#23 (Kirby, mig_l5eWYziUs3GFcnAS_jRzUQ): a parent out of
+// quota with two Workers on its own runtime waited out the whole 10-minute
+// drain on `workers_running`. Its Workers run on the same credential, so they
+// are not waited for; a Worker on another runtime's sign-in still is.
+test("OAR agent drain (not runnable): Workers on the parent's used-up credential are not waited for; one on another runtime is", async () => {
+  const ledger = new ProviderLimitLedger();
+  let crossRuntime = 0;
+  const h = await harness({ deps: { providerLimits: ledger, liveWorkerCount: () => 2, liveCrossRuntimeWorkerCount: () => crossRuntime } });
+  try {
+    await h.host.start(request());
+    await until(() => h.sessions[0]?.status().value.kind === "idle", "idle");
+    const agent = (h.host as any).agents.get("agent-1");
+    const runnable = await h.host.beginDrain({ deadlineMs: 40, agentId: "agent-1" });
+    assert.equal(runnable.finished, "deadline", "runnable: its Workers are waited for");
+    assert.deepEqual(runnable.notQuiet, [{ agentId: "agent-1", reason: "workers_running" }]);
+    h.host.endDrain("agent-1");
+
+    const now = Date.now();
+    ledger.record((h.host as any).credentialKey(agent), { attempts: 1, reason: "quota", untilMs: now + 4 * 24 * 60 * 60_000, providerLimitKind: "quota_exhausted", rateLimitType: "seven_day", recordedAtMs: now }, { host: "legacy" });
+    const summary = await settledSoon(h.host.beginDrain({ deadlineMs: 60_000, agentId: "agent-1" }));
+    assert.notEqual(summary, "pending", "not waited for");
+    assert.equal(summary !== "pending" && summary.finished, "quiet");
+    assert.deepEqual(summary !== "pending" && summary.notRunnable, [{ agentId: "agent-1", reason: "quota_exhausted", settled: "workers_running" }]);
+    h.host.endDrain("agent-1");
+
+    crossRuntime = 1;
+    const cross = await h.host.beginDrain({ deadlineMs: 40, agentId: "agent-1" });
+    assert.equal(cross.finished, "deadline", "a Worker on another runtime's sign-in may still run");
+    assert.deepEqual(cross.notQuiet, [{ agentId: "agent-1", reason: "workers_running" }]);
+    h.host.endDrain("agent-1");
+  } finally {
+    await h.cleanup();
+  }
+});

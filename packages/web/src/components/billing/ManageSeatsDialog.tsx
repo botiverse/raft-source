@@ -3,9 +3,10 @@ import { useIntl } from "react-intl";
 import { Minus, Plus } from "lucide-react";
 import { Button } from "@botiverse/raft-ui";
 import { calculateProPrice } from "@botiverse/raft-shared";
-import type { BillingEntry } from "@botiverse/raft-shared";
+import type { BillingEntry, ProPricing } from "@botiverse/raft-shared";
 import api from "../../api/client";
 import ConfirmDialog from "../ConfirmDialog";
+import { agentsTakeSeats } from "../../store/billingInfo";
 
 const TEST_ID = "manage-seats-dialog";
 
@@ -23,6 +24,7 @@ export function ManageSeatsDialog({
   minimum,
   priced,
   annual,
+  pricing,
   entry,
   onClose,
   onRemoved,
@@ -30,13 +32,15 @@ export function ManageSeatsDialog({
   serverName: string;
   /** Seats bought now. */
   seats: number;
-  /** Seats its people and agents use (an agent is a tenth). */
+  /** Seats in use, under the subscription's pricing (an agent is a tenth under seat_v1, nothing under person_v2). */
   used: number;
   /** The fewest the server can keep: `used`, rounded up. */
   minimum: number;
   /** Whether the page shows a price for the plan; without one, neither does this. */
   priced: boolean;
   annual: boolean;
+  /** The subscription's pricing, as the server resolved it. */
+  pricing: ProPricing;
   /** The seat update's billing entry: the paywall that opened the page, or `settings`. */
   entry: BillingEntry;
   onClose: () => void;
@@ -49,7 +53,7 @@ export function ManageSeatsDialog({
   const more = useCallback(() => setTotal((value) => Math.min(seats - 1, value + 1)), [seats]);
   const count = seats - total;
   // The list price of the new total, as the plan card will show it after (Stripe applies any discount).
-  const listed = calculateProPrice(total, annual ? "annual" : "monthly");
+  const listed = calculateProPrice(total, annual ? "annual" : "monthly", pricing);
   const price = priced ? Math.round((annual ? listed.annualUsd ?? 0 : listed.monthlyUsd) * 100) / 100 : null;
   const remove = useCallback(async () => {
     await api.post("/billing/seat-pack-quantity", { seatQuantity: total, entry });
@@ -63,7 +67,7 @@ export function ManageSeatsDialog({
         <div className="grid gap-4" data-testid={TEST_ID}>
           <p className="text-callout text-foreground-muted">
             {formatMessage(
-              { id: "planBilling.manageSeats.body" },
+              { id: !agentsTakeSeats(pricing) ? "planBilling.manageSeats.body.person" : "planBilling.manageSeats.body" },
               { server: serverName, seats, used: formatNumber(used, { maximumFractionDigits: 1 }), minimum },
             )}
           </p>

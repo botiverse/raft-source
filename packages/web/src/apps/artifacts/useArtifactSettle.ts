@@ -4,6 +4,7 @@ import type { ArtifactSettled, ArtifactViewerData } from "@botiverse/raft-shared
 
 import { useToast } from "@botiverse/raft-ui";
 import { artifactErrorCode } from "./artifactApi";
+import { reportOwnFollow } from "./artifactOwnFollows";
 import { reportOwnSettle } from "./artifactOwnSettles";
 import { settleRefusal, settledShown, withSettled } from "./artifactSettled";
 import { artifactSource } from "./artifactSource";
@@ -11,7 +12,7 @@ import { POLITE_ERROR } from "./artifactToasts";
 
 /**
  * Settle or Unsettle (#334): ⋯'s first item of the Artifact-itself group and the details' Status section, one button
- * each, for whoever may comment on it, where its server has `artifact_settled_v0` on (the card says `settled`).
+ * each, for whoever may comment on it, where the card says `settled` (non-outsider).
  */
 export interface ArtifactSettle {
   /** Who settled it, when and at which version; null while it is Working. */
@@ -56,7 +57,10 @@ export function useArtifactSettle(data: ArtifactViewerData | null, view: Artifac
         if (!settling || !answer.changed) return;
         // Whether it follows now is the server's to say (not if the reader once unfollowed it): the viewer's read says.
         void source.viewer({ id, version: null }).then((result) => {
-          if (result.status === "ok") onFollowed(result.data.following);
+          if (result.status === "ok") {
+            onFollowed(result.data.following);
+            reportOwnFollow(id, result.data.following);
+          }
         }, () => {});
       },
       (error: unknown) => { toast.error(formatMessage({ id: settleRefusal(artifactErrorCode(error)) }), POLITE_ERROR); },

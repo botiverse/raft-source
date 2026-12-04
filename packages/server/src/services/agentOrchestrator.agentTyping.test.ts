@@ -13,6 +13,7 @@ import { agents, machines, messages, serverMembers, servers, users } from "../db
 import { AgentOrchestrator } from "./agentOrchestrator";
 import { handleReplicaMessage, REPLICA_ID, setAgentTypingPostedHandler } from "../replicaRouter";
 import { addAgent, createChannel, getOrCreateThreadForChannel } from "./channelService";
+import { seedRunningConnection } from "../test/machineConnectionFixture";
 
 afterEach(async () => {
   await closeTestDatabase();
@@ -56,23 +57,7 @@ async function seed(slug: string) {
 }
 
 function bindMachine(orchestrator: AgentOrchestrator, machineId: string, serverId: string): void {
-  (orchestrator as any).machineConnections.set(machineId, {
-    ws: {},
-    machineId,
-    serverId,
-    principalKind: "computer",
-    connectionEpochId: `epoch-${machineId}`,
-    heartbeatTimer: null,
-    runtimeAccountUsageTimer: null,
-    lastPong: Date.now(),
-    lastIngressAt: Date.now(),
-    daemonVersion: "1.0.40",
-    capabilities: new Set<string>(),
-    runtimes: ["claude"],
-    migrationTransport: null,
-    shutdownIntent: null,
-    computerVersion: "1.0.40",
-  });
+  seedRunningConnection(orchestrator, machineId, serverId, { runtimes: ["claude"] });
 }
 
 function intent(agentId: string, fields: Record<string, unknown>): MachineToServerMessage {

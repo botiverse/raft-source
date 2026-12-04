@@ -31,12 +31,19 @@
 // (sessionClient.ts): display only, never read by any check here.
 
 import { currentDate } from "@botiverse/raft-shared";
-import { and, desc, eq, gt, isNull, max, notExists, sql } from "drizzle-orm";
+import { and, desc, eq, gt, isNull, max, sql, type SQL } from "drizzle-orm";
 import { getDb, type DatabaseExecutor } from "../db/index";
-import { agentCredentials, computers, deviceLoginGrants, machines, sessionFamilies, sessions } from "../db/schema";
+import { sessionFamilies, sessions } from "../db/schema";
 import { revokeSocketAccess } from "../socket/accessRevocation";
 import { recordIntegrationAuditEvent } from "./integrationAuditService";
 import { runSecurityRevokeCascade } from "./securityRevokeCascade";
+import {
+  liveGrantAgentCredentials,
+  liveGrantComputers,
+  liveWebSessionIssuedAgentCredentials,
+  liveWebSessionIssuedComputers,
+  liveWebSessionIssuedMachines,
+} from "./securityRevokeSelection";
 import type { SessionClient } from "./sessionClient";
 import {
   lockActiveUser,
@@ -73,6 +80,26 @@ export type MySessionList = { sessions: MySession[]; othersLostDeviceReach: Lost
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+/** Whether `id` can name a sign-in at all (a uuid); anything else is `not_found` without a read. */
+export function looksLikeSignInId(id: string): boolean {
+  return UUID.test(id);
+}
+
+/**
+ * One of the person's own live `full` sign-ins, by id: the one revokeMySession
+ * revokes, and what its preview reads (securityRevokePreview.ts), so the two
+ * can't drift.
+ */
+export function ownLiveWebFamily(userId: string, familyId: string): SQL {
+  return and(
+    eq(sessionFamilies.id, familyId),
+    eq(sessionFamilies.userId, userId),
+    eq(sessionFamilies.scope, "full"),
+    isNull(sessionFamilies.revokedAt),
+    isNull(sessionFamilies.retiredAt),
+  )!;
+}
+
 /**
  * Per family of the person: the live Computers / legacy machines and agent
  * keys it approved (one-time grants) or issued itself, by id, so "every
@@ -81,30 +108,13 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
  */
 async function reachByFamily(db: DatabaseExecutor, userId: string): Promise<{ computers: Array<[string, string]>; keys: Array<[string, string]> }> {
   const own = eq(sessionFamilies.userId, userId);
+  // The revokes' own selection (securityRevokeSelection.ts), over every family of the person.
   const [grantComputers, issuedComputers, issuedMachines, grantKeys, issuedKeys] = await Promise.all([
-    db.select({ familyId: sessionFamilies.id, id: computers.id })
-      .from(deviceLoginGrants)
-      .innerJoin(sessionFamilies, eq(sessionFamilies.id, deviceLoginGrants.approverSessionFamilyId))
-      .innerJoin(computers, and(eq(computers.id, deviceLoginGrants.consumedComputerId), eq(computers.keyIssuedByGrantId, deviceLoginGrants.id)))
-      .where(and(own, isNull(computers.revokedAt))),
-    db.select({ familyId: sessionFamilies.id, id: computers.id })
-      .from(computers)
-      .innerJoin(sessionFamilies, eq(sessionFamilies.id, computers.keyIssuedByWebSessionFamilyId))
-      .where(and(own, isNull(computers.revokedAt))),
-    db.select({ familyId: sessionFamilies.id, id: machines.id })
-      .from(machines)
-      .innerJoin(sessionFamilies, eq(sessionFamilies.id, machines.keyIssuedByWebSessionFamilyId))
-      .where(and(own, isNull(machines.legacyKeyMigratedAt),
-        notExists(db.select({ id: computers.id }).from(computers).where(eq(computers.machineId, machines.id))))),
-    db.select({ familyId: sessionFamilies.id, id: agentCredentials.id })
-      .from(deviceLoginGrants)
-      .innerJoin(sessionFamilies, eq(sessionFamilies.id, deviceLoginGrants.approverSessionFamilyId))
-      .innerJoin(agentCredentials, eq(agentCredentials.id, deviceLoginGrants.consumedAgentCredentialId))
-      .where(and(own, isNull(agentCredentials.revokedAt))),
-    db.select({ familyId: sessionFamilies.id, id: agentCredentials.id })
-      .from(agentCredentials)
-      .innerJoin(sessionFamilies, eq(sessionFamilies.id, agentCredentials.issuedByWebSessionFamilyId))
-      .where(and(own, isNull(agentCredentials.revokedAt))),
+    liveGrantComputers(db, own).then((rows) => rows.map((row) => ({ familyId: row.familyId, id: row.computerId }))),
+    liveWebSessionIssuedComputers(db, own).then((rows) => rows.map((row) => ({ familyId: row.familyId, id: row.computerId }))),
+    liveWebSessionIssuedMachines(db, own).then((rows) => rows.map((row) => ({ familyId: row.familyId, id: row.machineId }))),
+    liveGrantAgentCredentials(db, own).then((rows) => rows.map((row) => ({ familyId: row.familyId, id: row.credentialId }))),
+    liveWebSessionIssuedAgentCredentials(db, own).then((rows) => rows.map((row) => ({ familyId: row.familyId, id: row.credentialId }))),
   ]);
   const pairs = (rows: Array<{ familyId: string; id: string }>) => rows.map((row): [string, string] => [row.familyId, row.id]);
   return {
@@ -256,13 +266,7 @@ export async function revokeMySession(input: {
   const revokedFamilyId = await getDb().transaction(async (tx): Promise<string | null> => {
     if (!(await lockActiveUser(tx, userId))) return null;
     const [family] = await tx.select({ id: sessionFamilies.id }).from(sessionFamilies)
-      .where(and(
-        eq(sessionFamilies.id, familyId),
-        eq(sessionFamilies.userId, userId),
-        eq(sessionFamilies.scope, "full"),
-        isNull(sessionFamilies.revokedAt),
-        isNull(sessionFamilies.retiredAt),
-      ))
+      .where(ownLiveWebFamily(userId, familyId))
       .for("update");
     if (!family) return null;
     await revokeSessionFamilyInTransaction(tx, userId, family.id,

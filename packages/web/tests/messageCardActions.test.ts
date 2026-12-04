@@ -249,21 +249,42 @@ test("the card draws each state: enabled with a handle, Waiting for {name} in vi
   }
 });
 
-test("the prompt a card button opens asks in a button's words, with Not now in place of Don't allow; the link-preview prompt is as it was", () => {
+test("a button with open: beside opens beside the conversation with no server flag read; one without it stays a new-tab link", () => {
+  const parsed = parseMessageCard({
+    version: 1,
+    root: "root",
+    elements: {
+      root: { type: "Stack", props: { direction: "row" }, children: ["preview", "docs"] },
+      preview: { type: "Button", props: { label: "Open preview", action: { kind: "navigate", url: "https://preview.example.test/" }, open: "beside" } },
+      docs: { type: "Button", props: { label: "Read the docs", action: { kind: "navigate", url: "https://docs.example.test/" } } },
+    },
+  });
+  assert.ok(parsed.ok);
+  // No server is current and no flag was evaluated: the web preview does not wait for either.
+  const card = readMessageCard({ kind: "message-card", card: parsed.card, revision: 1, updatedAt: "2026-11-13T08:00:00.000Z" });
+  assert.ok(card);
+  const html = renderToStaticMarkup(createElement(TestIntlProvider, null, createElement(MessageCardBody, { read: card })));
+  // Each link's name says where it opens.
+  assert.ok(/<a [^>]*aria-label="Open preview · preview\.example\.test, opens beside the conversation"[^>]*data-message-card-button="beside"/.test(html), html);
+  assert.ok(/<a [^>]*aria-label="Read the docs · docs\.example\.test[^"]*"[^>]*data-message-card-button="navigate"/.test(html), html);
+});
+
+test("the prompt a card button opens asks in a button's words, with Not now in place of Keep plain links; the link-preview prompt names its steps", () => {
   const noop = () => {};
   const base = { app: APP, state: "idle" as const, onAllow: noop, onDecline: noop };
   const linkPrompt = renderToStaticMarkup(createElement(TestIntlProvider, null, createElement(LinkPreviewConsentPrompt, base)));
   assert.ok(linkPrompt.includes("wants to show link previews here"));
-  assert.ok(linkPrompt.includes("After you allow, Vault will know which of its links you view."));
-  assert.ok(linkPrompt.includes("Don’t allow"));
+  assert.ok(linkPrompt.includes("With previews on, Vault will know which of its links you view."));
+  assert.ok(linkPrompt.includes("Show previews") && linkPrompt.includes("Keep plain links"));
   assert.ok(!linkPrompt.includes("Not now"));
   const cardPrompt = renderToStaticMarkup(createElement(TestIntlProvider, null, createElement(LinkPreviewConsentPrompt, {
-    ...base, title: "Allow Vault?", body: "Vault will know it’s you.", secondaryLabel: "Not now", onSecondary: noop,
+    ...base, title: "Allow Vault?", body: "Vault will know it’s you.", primaryLabel: "Allow", secondaryLabel: "Not now", onSecondary: noop,
   })));
   assert.ok(cardPrompt.includes("Allow Vault?"));
   assert.ok(cardPrompt.includes("Vault will know it’s you."));
   assert.ok(cardPrompt.includes("Not now"));
-  assert.ok(!cardPrompt.includes("Don’t allow") && !cardPrompt.includes("link previews"));
+  assert.ok(!cardPrompt.includes("Keep plain links") && !cardPrompt.includes("link previews"));
+  assert.ok(!cardPrompt.includes("Show previews"), "the card's question has its own answer");
 });
 
 test("Not now leaves consent needed: only a recorded decline turns the App off", () => {

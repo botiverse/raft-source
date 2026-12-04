@@ -1,6 +1,5 @@
 import { fixturePasswordHash } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 /**
  * Task v2 coverage gaps — races on a lazy task conversation (coverage matrix
  * F16 / N2, and "two first replies"): the conversation is created by the first
@@ -113,7 +112,6 @@ async function setup(slug: string) {
   const agentC = await createAgent(server.id, `${slug}-c-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
   await addAgent(channel.id, agentB.id);
   await addAgent(channel.id, agentC.id);
-  await enableTaskV2ConversationsForServer(server.id);
   const { tasks: [task] } = await taskService.createTasks(channel.id, "user", owner.id, [{ title: `${slug} contested` }]);
   const [row] = await db.select().from(tasks).where(eq(tasks.id, task!.id));
   assert.equal(row!.ownConversation, true, "a task v2 task");

@@ -4,6 +4,7 @@ import { useIntl } from "react-intl";
 import { Minus, Plus } from "lucide-react";
 import { Button, ScrollArea, Separator, TextLink, TextLinkExternalIcon } from "@botiverse/raft-ui";
 import { PRO_AGENT_SEAT_BLOCK_SIZE, seatTenths } from "@botiverse/raft-shared";
+import { billingPricing } from "../../store/billingInfo";
 import type { PrepaidSeatsQuote } from "@botiverse/raft-shared";
 import api from "../../api/client";
 import { trackPaywallAction } from "../../analytics/paywall";
@@ -17,7 +18,6 @@ import Banner from "../ui/Banner";
 import LeavingRaftMark from "../ui/LeavingRaftMark";
 import { showToast } from "../toastBridge";
 import BillingWaiting from "./BillingWaiting";
-import { billingServerError } from "./billingServerError";
 import { PriceRow, RoomLine, SeatsFrame } from "./AddSeatsParts";
 import type { AddSeatsNeed } from "./AddSeatsDialog";
 
@@ -60,7 +60,7 @@ export function PrepaidSeatsPart({
   const noteCheckoutOpened = useBillingReturnRefresh();
 
   const seats = Math.max(0, billing?.capacity?.maxUniversalSeats ?? 0);
-  const usedTenths = seatTenths(billing?.usage?.humans ?? 0, billing?.usage?.agents ?? 0);
+  const usedTenths = seatTenths(billing?.usage?.humans ?? 0, billing?.usage?.agents ?? 0, billingPricing(billing));
   const minimumAdd = Math.max(1, Math.ceil((usedTenths + need.tenths) / PRO_AGENT_SEAT_BLOCK_SIZE) - seats);
   const [extra, setExtra] = useState(0);
   const add = minimumAdd + extra;
@@ -85,7 +85,7 @@ export function PrepaidSeatsPart({
           if (!ignore) setQuote({ seats: add, data, error: "" });
         })
         .catch((err: unknown) => {
-          if (!ignore) setQuote({ seats: add, data: null, error: checkoutErrorMessage(err, formatMessage) || billingServerError(err) || formatMessage({ id: "addSeats.previewFailed" }) });
+          if (!ignore) setQuote({ seats: add, data: null, error: checkoutErrorMessage(err, formatMessage) || formatMessage({ id: "addSeats.previewFailed" }) });
         });
     }, QUOTE_SETTLE_MS);
     return () => {
@@ -144,7 +144,7 @@ export function PrepaidSeatsPart({
       setExpired(false);
       setStage({ kind: "paying", url: data.url, expiresAt, target: requested, count: add });
     } catch (err: unknown) {
-      setError(checkoutErrorMessage(err, formatMessage) || billingServerError(err) || formatMessage({ id: "prepaidSeats.failed" }));
+      setError(checkoutErrorMessage(err, formatMessage) || formatMessage({ id: "prepaidSeats.failed" }));
       askPriceAgain();
     } finally {
       setStarting(false);
@@ -303,6 +303,7 @@ export function PrepaidSeatsPart({
       seats={seats}
       humans={billing?.usage?.humans ?? 0}
       agents={billing?.usage?.agents ?? 0}
+      pricing={billingPricing(billing)}
       right={right}
       action={action}
       onOpenChange={handleOpenChange}

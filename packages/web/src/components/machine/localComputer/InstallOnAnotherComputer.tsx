@@ -17,9 +17,8 @@ export function InstallOnAnotherComputer({ onOpen, className = "px-5 py-4" }: {
   if (!canRegisterMachines) return null;
   return (
     <div className={className} data-testid="this-device-install-another">
-      <Text.Sans size="caption" variant="muted" className="block">
-        {formatMessage({ id: "computerHost.thisDevice.installAnotherHint" })}
-        <TextLink onClick={onOpen} className="ml-1" data-testid="this-device-install-another-link">
+      <Text.Sans size="caption" className="block">
+        <TextLink onClick={onOpen} data-testid="this-device-install-another-link">
           {formatMessage({ id: "computerHost.thisDevice.installAnother" })}
         </TextLink>
       </Text.Sans>

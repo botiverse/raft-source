@@ -15,21 +15,34 @@ export function yoursCard(yours: HTMLElement, name?: string): HTMLElement {
   return named[0]!;
 }
 
+/** The tabs of an App built here's installed detail after Overview (D22): its editor's sections, by topic. */
+export type OwnAppEditorTab = "profile" | "access" | "cards" | "sharing";
+
 /**
  * Opens the editor of an App built here from Yours' cards. A card has no
- * Edit button: an App this Server hasn't installed opens its editor from the
- * card itself; one it has installed opens its installed detail, whose Edit
- * opens the editor.
+ * Edit button: an App this Server hasn't installed opens its editor dialog
+ * from the card itself; one it has installed opens its installed detail,
+ * whose tabs after Overview are the editor (D22): `tab` picks one (Profile by
+ * default), and its body (`connected-app-own-tab-body`) is returned.
  */
-export async function openOwnAppEditor(name?: string): Promise<HTMLElement> {
+export async function openOwnAppEditor(name?: string, tab: OwnAppEditorTab = "profile"): Promise<HTMLElement> {
   const yours = await openYours();
   await waitFor(() => assert.ok(yours.querySelector("[data-app-card-open]"), "Yours has no card yet"));
   fireEvent.click(yoursCard(yours, name));
   await waitFor(() => assert.ok(
-    screen.queryByTestId("connected-app-editor") ?? screen.queryByTestId("connected-app-installed-edit"),
-    "the card opened neither the editor nor an installed detail with Edit",
+    screen.queryByTestId("connected-app-editor") ?? screen.queryByTestId("connected-app-own-tabs"),
+    "the card opened neither the editor nor an installed detail with its tabs",
   ));
-  const edit = screen.queryByTestId("connected-app-installed-edit");
-  if (edit) fireEvent.click(edit);
+  if (screen.queryByTestId("connected-app-own-tabs")) return openOwnAppTab(tab);
   return screen.findByTestId("connected-app-editor");
+}
+
+/** In the open detail of an App built here, a tab after Overview: its body, once the editor's form is filled. */
+export async function openOwnAppTab(tab: OwnAppEditorTab): Promise<HTMLElement> {
+  fireEvent.click(screen.getByTestId(`connected-app-own-tab-${tab}`));
+  return waitFor(() => {
+    const body = screen.getByTestId("connected-app-own-tab-body");
+    assert.equal(body.getAttribute("data-tab"), tab);
+    return body;
+  });
 }

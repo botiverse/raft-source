@@ -127,3 +127,18 @@ test("AgentStartPendingDeliveryBuffer suppressConsumed removes matching pending 
   assert.equal(removed, 1);
   assert.deepEqual(buffer.values("agent-1").map((item) => item.content), ["unseen"]);
 });
+
+test("AgentStartPendingDeliveryBuffer deduplicates repeated buffered deliveries by message_id and seq (#triage:#487 / #6344)", () => {
+  const buffer = new AgentStartPendingDeliveryBuffer();
+  const msgA = { ...message("first", "msg-1"), seq: 10 };
+  const msgADup = { ...message("first-redelivered", "msg-1"), seq: 10 };
+  const msgB = { ...message("second", "msg-2"), seq: 11 };
+
+  assert.equal(buffer.bufferDuringStart("agent-1", msgA), 1);
+  assert.equal(buffer.bufferDuringStart("agent-1", msgADup), 1);
+  assert.equal(buffer.bufferMessagesDuringStart("agent-1", [msgADup, msgB, msgB]), 2);
+  assert.deepEqual(
+    buffer.values("agent-1").map((item) => item.message_id),
+    ["msg-1", "msg-2"],
+  );
+});

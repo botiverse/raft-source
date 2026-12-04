@@ -53,6 +53,8 @@ type BillingSeed = {
   fileUploadQuota?: { month?: string; limited: boolean; usedBytes: number; remainingBytes?: number; limitBytes: number };
   serverRole?: "owner" | "admin" | "member";
   planDowngradedAt?: string | null;
+  /** The pricing the server resolved; absent is what an older server sends (seat_v1). */
+  pricing?: "seat_v1" | "person_v2";
 };
 
 function seedBilling(input: BillingSeed) {
@@ -94,6 +96,7 @@ function seedBilling(input: BillingSeed) {
       source: input.appsumo ? "appsumo" : subscription ? "subscription" : "server",
       appsumo: input.appsumo ?? null,
       sourceConflict: input.sourceConflict ?? null,
+      ...(input.pricing ? { pricing: input.pricing } : {}),
       capacity: input.capacity ?? { maxHumans: -1, maxAgents: -1, maxUniversalSeats: -1 },
       usage: input.usage ?? { humans: 1, agents: 2, universalSeats: 0 },
       provisioned: {
@@ -227,7 +230,7 @@ test("Free: the plan, what is used, then what Pro adds, with Upgrade opening the
     within(upgrade).getAllByRole("listitem").map((item) => item.textContent),
     [
       "Unlimited message history",
-      "No monthly upload limit, 200\u00a0MB per file",
+      "No monthly file limit, 200\u00a0MB per file",
       "Unlimited external channels",
       "Move agents between computers",
     ],
@@ -253,6 +256,45 @@ test("Free: the plan, what is used, then what Pro adds, with Upgrade opening the
   assert.equal(request?.gate, "general");
   assert.equal(request?.serverId, "server-1");
   assert.equal(request?.settingsEntry, "settings", "checkout from here says it started in Settings");
+});
+
+test("Free under per-person pricing: Pro quoted per person, agents take no seat (task #proj-commercial:#35)", () => {
+  seedBilling({ plan: "free", pricing: "person_v2", usage: { humans: 3, agents: 14, universalSeats: 3 } });
+  renderPlanSection();
+
+  assert.equal(
+    within(screen.getByTestId("billing-upgrade-card")).getByTestId("billing-upgrade-price").textContent,
+    "$20 per person a month, or $17.60 a month billed yearly. Agents don't take seats; this server needs 3 seats today, one per person.",
+  );
+});
+
+test("Pro under per-person pricing: the plan card, Manage Seats and Add seats count people only", async () => {
+  seedBilling({
+    plan: "pro",
+    pricing: "person_v2",
+    subscription: { status: "active", billingInterval: "monthly" },
+    capacity: { maxHumans: 5, maxAgents: -1, maxUniversalSeats: 5 },
+    usage: { humans: 2, agents: 30, universalSeats: 2 },
+    provisioned: { humans: 5, agents: 0, proPackQuantity: 5 },
+    price: { billingInterval: "monthly", monthlyUsd: 100, annualUsd: 1056 },
+  });
+  renderPlanSection();
+
+  const breakdown = within(screen.getByTestId("billing-usage-card")).getByTestId("billing-seats-breakdown");
+  assert.ok(within(breakdown).queryByText(/agents?$/) === null, "agents are not part of the seats");
+  fireEvent.click(within(screen.getByTestId("billing-usage-card")).getByRole("button", { name: "Manage seats" }));
+  const dialog = screen.getByRole("dialog");
+  assert.ok(within(dialog).getByText("Billing has 5 seats. Its people use 2 of them, so it needs at least 2 seats."));
+  // One fewer to start, priced per person ($20 a seat).
+  assert.equal(within(dialog).getByTestId("manage-seats-dialog-total").textContent, "4");
+  assert.ok(within(dialog).getByText("$80 a month"));
+  fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+
+  // Add seats counts the people only, and says agents take none.
+  fireEvent.click(within(screen.getByTestId("billing-current-plan-card")).getByRole("button", { name: "Add seats" }));
+  const add = await screen.findByTestId("add-seats-dialog");
+  assert.ok(within(add).getByText("Each person takes 1 seat; agents and apps take none."));
+  assert.ok(within(add).queryByText(/agents? × 0\.1/) === null, "no agent row");
 });
 
 test("a page opened from a paywall hands that paywall to the upgrade dialog's checkout", () => {
@@ -323,7 +365,8 @@ test("Pro owner: price, seats and renewal on the plan card; seat meter; billing 
   assert.ok(within(details).getByText("Renews"));
   assert.ok(within(details).getByText("Aug 20, 2026"));
   assert.ok(within(details).getByText("2 seats", { selector: "dd" }));
-  assert.ok(within(details).getByText("Invoices, receipts and the payment method are in Stripe."));
+  // An owner's details card has no footer line ("invoices are in Stripe" named no reason: helper text).
+  assert.ok(details.querySelector('[data-slot="card-footer"]') === null);
 
   const cancel = screen.getByTestId("billing-cancel-card");
   assert.ok(details.compareDocumentPosition(cancel) & Node.DOCUMENT_POSITION_FOLLOWING, "cancelling comes last");
@@ -360,6 +403,28 @@ test("prepaid Pro: the ending-soon reminder appears on a page left open when the
     assert.ok(screen.getByTestId("billing-prepaid-ending"));
   } finally {
     vi.useRealTimers();
+  }
+});
+
+// Task #36 (cindyz): prepaid (Alipay) time has no subscription, but its invoices
+// and billing details are in Stripe, as are those of a subscription that ended.
+test("Manage in Stripe shows for the owner wherever the server paid through Stripe: prepaid time, or Free after paying", () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const prepaid = { source: "prepaid", prepaid: { seatQuantity: 2, endsAt: new Date(Date.now() + 60 * DAY).toISOString(), graceEndsAt: new Date(Date.now() + 63 * DAY).toISOString(), inGrace: false } };
+  const cases = [
+    { name: "prepaid owner", plan: "pro", extra: { ...prepaid, stripePortal: true }, owner: true, shown: true },
+    { name: "prepaid admin", plan: "pro", extra: { ...prepaid, stripePortal: true }, owner: false, shown: false },
+    { name: "Free after paying", plan: "free", extra: { stripePortal: true }, owner: true, shown: true },
+    { name: "Free, never paid", plan: "free", extra: { stripePortal: false }, owner: true, shown: false },
+    { name: "Free, an older server", plan: "free", extra: {}, owner: true, shown: false },
+  ] as const;
+  for (const { name, plan, extra, owner, shown } of cases) {
+    seedBilling({ plan, canManageBilling: owner, serverRole: owner ? "owner" : "admin", capacity: plan === "pro" ? { maxHumans: 2, maxAgents: 20, maxUniversalSeats: 2 } : undefined, provisioned: plan === "pro" ? { humans: 2, agents: 20, proPackQuantity: 2 } : undefined });
+    useServerStore.setState((state) => ({ billing: { ...state.billing!, ...extra } } as never));
+    renderPlanSection();
+    const planCard = screen.getByTestId("billing-current-plan-card");
+    assert.equal(within(planCard).queryByRole("button", { name: /^Manage in Stripe/ }) !== null, shown, name);
+    cleanup();
   }
 });
 
@@ -805,19 +870,19 @@ test("partial billing (no capacity, no permissions) renders without owner contro
 test("AppSumo renders lifetime tier and separate allowances without Stripe controls", () => {
   seedBilling({
     plan: "pro",
-    appsumo: { tier: 1, lifetime: true, maxHumans: 2, maxAgents: 10, maxHostedJointChannels: 2, hostedJointChannels: 1, monthlyUploadBytes: 1024 ** 3 },
-    capacity: { maxHumans: 2, maxAgents: 10, maxUniversalSeats: -1 },
-    usage: { humans: 2, agents: 10, universalSeats: 3 },
-    // Without the month, the reset is left out rather than guessed.
-    fileUploadQuota: { limited: true, usedBytes: 512 * 1024 ** 2, remainingBytes: 512 * 1024 ** 2, limitBytes: 1024 ** 3 },
+    appsumo: { tier: 1, lifetime: true, maxHumans: 1, maxAgents: -1, maxHostedJointChannels: 2, hostedJointChannels: 1, monthlyUploadBytes: 1024 ** 3 },
+    capacity: { maxHumans: 1, maxAgents: -1, maxUniversalSeats: -1 },
+    usage: { humans: 1, agents: 11, universalSeats: 2.1 },
+    fileUploadQuota: { month: "2026-11", limited: true, usedBytes: 512 * 1024 ** 2, remainingBytes: 512 * 1024 ** 2, limitBytes: 1024 ** 3 },
     subscription: { status: "active", billingInterval: "monthly" },
   });
   renderPlanSection();
   assert.ok(screen.getByRole("heading", { name: "AppSumo Lifetime Pro · Tier 1" }));
   assert.ok(screen.getByText("Lifetime"));
-  assert.ok(screen.getByText("2 of 2 used"));
-  assert.ok(screen.getByText("10 of 10 used"));
+  assert.ok(screen.getByText("1 of 1 used"));
+  assert.ok(screen.getByText("11 used · Unlimited"));
   assert.ok(screen.getByText("1 of 2 used"));
+  assert.ok(screen.getByRole("meter", { name: "Storage" }));
   assert.ok(screen.getByText("512 MB of 1 GB used"));
   assert.ok(screen.queryByRole("button", { name: /Manage in Stripe/ }) === null, "absent");
   assert.ok(screen.queryByRole("button", { name: /Cancel subscription/ }) === null, "absent");
@@ -825,7 +890,7 @@ test("AppSumo renders lifetime tier and separate allowances without Stripe contr
 });
 
 test("AppSumo with an active Stripe record shows a manual billing conflict without payment controls", () => {
-  seedBilling({ plan: "pro", appsumo: { tier: 1, lifetime: true, maxHumans: 2, maxAgents: 10, maxHostedJointChannels: 2, hostedJointChannels: 0, monthlyUploadBytes: 1024 ** 3 }, sourceConflict: "appsumo_stripe", subscription: { status: "active", billingInterval: "monthly" } });
+  seedBilling({ plan: "pro", appsumo: { tier: 1, lifetime: true, maxHumans: 1, maxAgents: -1, maxHostedJointChannels: 2, hostedJointChannels: 0, monthlyUploadBytes: 1024 ** 3 }, sourceConflict: "appsumo_stripe", subscription: { status: "active", billingInterval: "monthly" } });
   renderPlanSection();
   assert.ok(screen.getByText(/Stripe subscription also exists/));
   assert.ok(screen.getByText(/Stripe current period ends/));

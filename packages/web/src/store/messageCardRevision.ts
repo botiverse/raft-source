@@ -10,7 +10,8 @@ export function messageCardRevision(actionMetadata: unknown): number | undefined
   return isMessageCardMetadata(actionMetadata) ? actionMetadata.revision : undefined;
 }
 
-const TERMINAL_ACTION_CARD_STATES = new Set(["executed", "withdrawn", "expired"]);
+// `closed` reaches a person's client as `expired` (shared ACTION_CARD_STATES_SERVED_AS); it is listed for the day it is served as itself.
+const TERMINAL_ACTION_CARD_STATES = new Set(["executed", "withdrawn", "expired", "closed"]);
 
 function actionCardState(actionMetadata: unknown): string | undefined {
   if (!actionMetadata || typeof actionMetadata !== "object") return undefined;
@@ -18,7 +19,7 @@ function actionCardState(actionMetadata: unknown): string | undefined {
   return candidate.kind === "action-card" && typeof candidate.state === "string" ? candidate.state : undefined;
 }
 
-/** True when `held` is an action card in a terminal state (`executed`, `withdrawn`, `expired`) and `incoming` would regress it to a non-terminal state. */
+/** True when `held` is an action card in a terminal state (`executed`, `withdrawn`, `expired`, `closed`) and `incoming` would regress it to a non-terminal state. */
 export function isRegressingActionCardState(held: unknown, incoming: unknown): boolean {
   const heldState = actionCardState(held);
   const incomingState = actionCardState(incoming);

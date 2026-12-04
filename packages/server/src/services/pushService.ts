@@ -258,10 +258,10 @@ export async function unbindPushInstallation(
 }
 
 export async function revokePushRegistration(
-  input: { registrationId: string; reason: string },
+  input: { registrationId: string; reason: string; expectedDeviceToken?: string },
   executor: DatabaseExecutor = getDb(),
 ): Promise<void> {
-  await executor
+  const revoked = await executor
     .update(pushRegistrations)
     .set({
       userId: null,
@@ -271,12 +271,18 @@ export async function revokePushRegistration(
       revokedReason: input.reason,
       updatedAt: sql`now()`,
     })
-    .where(eq(pushRegistrations.id, input.registrationId));
+    .where(and(
+      eq(pushRegistrations.id, input.registrationId),
+      ...(input.expectedDeviceToken !== undefined ? [eq(pushRegistrations.deviceToken, input.expectedDeviceToken)] : []),
+    ))
+    .returning({ id: pushRegistrations.id });
 
-  addTraceEvent("push.registration.revoked", {
-    registration_id: input.registrationId,
-    reason: input.reason,
-  });
+  if (revoked.length > 0) {
+    addTraceEvent("push.registration.revoked", {
+      registration_id: input.registrationId,
+      reason: input.reason,
+    });
+  }
 }
 
 export interface MobilePushServerDeliveryStatus {

@@ -63,7 +63,7 @@ test.skipIf(!process.env.APP_ADMIN_WORKER_ENTRY)('CLI recovers a committed reque
   const stored=JSON.parse(fs.readFileSync(path.join(root,'integrations',files[0]!), 'utf8')) as {challenge:string};
   const [pending]=await getDb().select().from(oauthAccessRequests).where(eq(oauthAccessRequests.agentHandoffChallenge,stored.challenge));
   assert.equal(pending!.status,'pending');
-  await approveAccessRequest({serverId:server.id,requestId:pending!.id,resolvedByUserId:owner.id,remember:false});
+  await approveAccessRequest({serverId:server.id,requestId:pending!.id,resolvedByUserId:owner.id,remember:false,actingAs:"admin"});
   output.length=0;
   await integrationLoginCommand.handler(ctx,{service:client.clientId,json:true});
   assert.equal(JSON.parse(output.join('')).data.session.authentication,'verified');

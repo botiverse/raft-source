@@ -197,6 +197,7 @@ export interface ActionsResponseBody {
   messageId: string;
   metadata: ActionCardMetadata;
   error: string;
+  code: string;
   errorCode: string;
   issues: ActionCardFormIssue[];
 }

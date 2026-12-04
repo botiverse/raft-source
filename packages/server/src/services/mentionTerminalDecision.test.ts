@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import { getDb } from "../db/index";
 import { agents, channels, messageMentions, messages, servers, users } from "../db/schema";
 import { AgentOrchestrator } from "./agentOrchestrator";
@@ -9,7 +8,7 @@ import { ensureMentionDeliveryOccurrences, recordMentionDeliveryServerDecision,
   recordMentionDeliveryTerminalError, recordMentionDeliveryIdentityDriftForIdentity,
   getMentionDeliveryOccurrence, evaluateMentionDeliveryOccurrence } from "./mentionDeliveryOccurrenceService";
 
-afterEach(async () => { vi.restoreAllMocks(); await closeTestDatabase(); });
+afterEach(async () => { vi.restoreAllMocks(); });
 
 async function seed() {
   const db = getDb();

@@ -10,7 +10,7 @@ import { createOAuthClient } from "../services/oauthService";
 import { createManagedAppBot } from "../services/appBotIdentityService";
 import { mintAgentCredential, MANAGED_APP_BOT_CAPABILITIES } from "../services/agentCredentialService";
 import { addAgent, canAgentPostToChannel } from "../services/channelService";
-import { createServer, headers, installFakeIo, seedUser } from "./channels.api.fixtures";
+import { createServer, headers, installFakeIo, seedUser, fetchWithRetiredJointEntry } from "./channels.api.fixtures";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -23,7 +23,7 @@ test("a joined App Bot can send in a joint channel without ordinary server membe
   const hostToken = await tokenForHuman(hostOwner.email);
   const targetToken = await tokenForHuman(targetOwner.email);
   const channelName = `bot-joint-${suffix}`;
-  const created = await fetch(`${app.baseUrl}/api/channels`, {
+  const created = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST", headers: headers(hostToken, host.id),
     body: JSON.stringify({ name: channelName, visibility: "joint", targetServerSlug: target.slug,
       invitedPeople: [`@${targetOwner.name}`] }),
@@ -60,7 +60,16 @@ test("a joined App Bot can send in a joint channel without ordinary server membe
   const replay = await send();
   assert.equal(replay.status, 200);
   const check = () => db.transaction(tx => lockJointPostingAuthority(targetChannel.id, "agent", bot.agentId, tx));
+  // The directory (`raft server info`, what an App reads to find a channel by
+  // name) lists the joint channel exactly when the bot may post there.
+  const listed = async () => {
+    const res = await fetch(`${app.baseUrl}/internal/agent-api/server`, { headers: { Authorization: `Bearer ${credential.apiKey}` } });
+    assert.equal(res.status, 200);
+    const body = await res.json() as { channels: Array<{ name: string; type: string; joined: boolean }> };
+    return body.channels.find((channel) => channel.name === channelName);
+  };
   await check();
+  assert.deepEqual(await listed().then((channel) => channel && { type: channel.type, joined: channel.joined }), { type: "joint", joined: true });
   await db.update(oauthClientInstalls).set({ botGrant: "revoked" }).where(eq(oauthClientInstalls.id, install!.id));
   await assert.rejects(check(), JointChannelAccessChangedError);
   await db.update(oauthClientInstalls).set({ botGrant: "granted" }).where(eq(oauthClientInstalls.id, install!.id));
@@ -70,4 +79,5 @@ test("a joined App Bot can send in a joint channel without ordinary server membe
   await check();
   await db.delete(channelAgents).where(and(eq(channelAgents.channelId, targetChannel.id), eq(channelAgents.agentId, bot.agentId)));
   await assert.rejects(check(), JointChannelAccessChangedError);
+  assert.equal(await listed(), undefined);
 });

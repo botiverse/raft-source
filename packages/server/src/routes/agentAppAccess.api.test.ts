@@ -7,7 +7,7 @@ import { and, eq, isNull } from "drizzle-orm";
 
 import { getDb } from "../db/index";
 import { oauthAccessRequests, oauthAgentAutoGrantBlocks, oauthGrants, thirdPartyAgentEvents, users } from "../db/schema";
-import { addMember, createServer } from "../services/serverService";
+import { addMember, createServer, removeMember } from "../services/serverService";
 import { createAgent } from "../services/agentService";
 import { createOAuthClient, requestAgentAccess } from "../services/oauthService";
 import { AGENT_APP_EVENT_RETENTION_AFTER_EXPIRY_MS, pruneExpiredAgentAppEvents } from "../services/agentAppEventsService";
@@ -79,7 +79,7 @@ async function requestAgent(baseUrl: string, input: { clientKey: string; clientS
     }),
   });
   assert.equal(res.status, 200);
-  return await res.json() as { status: string; requestId: string };
+  return await res.json() as { status: string; requestId: string; waitingOn?: unknown };
 }
 
 async function activeGrants(agentId: string, clientId: string) {
@@ -373,4 +373,59 @@ test("requests/agent accepts the agent id instead of its name", async ({ app }) 
   assert.equal((await post({ agentId: s.creatorAgent.id, agentName: "someone-else" })).status, 200);
   assert.equal((await post({ agentId: "not-a-uuid" })).status, 404);
   assert.equal((await post({ agentId: randomUUID() })).status, 404);
+});
+
+test("a pending requests/agent answer says why it waits and who can clear it, as roles", async ({ app }) => {
+  const s = await seedServer();
+  const ask = (client: { client: { clientId: string }; clientSecret: string }, agentName: string) => requestAgent(app.baseUrl, {
+    clientKey: client.client.clientId, clientSecret: client.clientSecret, serverSlug: s.server.slug, agentName,
+  });
+  const creatorApi = api(app.baseUrl, await tokenForHuman(s.creator.email), s.server.id);
+  const ownerApi = api(app.baseUrl, await tokenForHuman(s.owner.email), s.server.id);
+  const bothClear = ["server_admins", "agent_creator"];
+
+  // A plain member's App, not vouched for: an owner/admin or the agent's creator approves.
+  const memberApp = await createApp(s.server.id, s.member.id, `aag-m-${s.suffix.slice(0, 6)}`);
+  const unvouched = await ask(memberApp, s.creatorAgent.name);
+  assert.equal(unvouched.status, "pending");
+  assert.deepEqual(unvouched.waitingOn, { reason: "needs_approval", clearedBy: bothClear });
+  // A creator who is an owner/admin is named too: they may approve.
+  assert.deepEqual((await ask(memberApp, s.ownerAgent.name)).waitingOn, { reason: "needs_approval", clearedBy: bothClear });
+  // An agent no person created has no creator to ask.
+  const orphan = await createAgent(s.server.id, `OrphanBot${s.suffix.slice(0, 4)}`, { runtime: "claude", model: "sonnet" });
+  assert.deepEqual((await ask(memberApp, orphan.name)).waitingOn, { reason: "needs_approval", clearedBy: ["server_admins"] });
+
+  // An approved answer is unchanged: no waitingOn.
+  const creatorApp = await createApp(s.server.id, s.creator.id, `aag-c-${s.suffix.slice(0, 6)}`);
+  const granted = await ask(creatorApp, s.creatorAgent.name);
+  assert.equal(granted.status, "approved");
+  assert.equal("waitingOn" in granted, false);
+
+  // The creator turned it off: they may turn it back on, and approving says so.
+  const [grant] = await activeGrants(s.creatorAgent.id, creatorApp.client.id);
+  assert.equal((await creatorApi.post(`/integrations/grants/${grant!.id}/revoke`)).status, 200);
+  const offByCreator = await ask(creatorApp, s.creatorAgent.name);
+  assert.equal(offByCreator.status, "pending");
+  assert.deepEqual(offByCreator.waitingOn, { reason: "agent_turned_off", clearedBy: bothClear });
+  assert.equal((await creatorApi.post(`/integrations/requests/${offByCreator.requestId}/approve`, { remember: true })).status, 200);
+
+  // An owner turned it off: only owners/admins, and the creator's approval is refused.
+  const [regrant] = await activeGrants(s.creatorAgent.id, creatorApp.client.id);
+  assert.equal((await ownerApi.post(`/integrations/grants/${regrant!.id}/revoke`)).status, 200);
+  const offByOwner = await ask(creatorApp, s.creatorAgent.name);
+  assert.deepEqual(offByOwner.waitingOn, { reason: "agent_turned_off", clearedBy: ["server_admins"] });
+  const refused = await creatorApi.post(`/integrations/requests/${offByOwner.requestId}/approve`, { remember: true });
+  assert.equal(refused.status, 403);
+  assert.equal((await refused.json() as { code: string }).code, "agent_access_blocked_by_admin");
+  // The same request asked again is reused and reads the same.
+  const again = await ask(creatorApp, s.creatorAgent.name);
+  assert.equal(again.requestId, offByOwner.requestId);
+  assert.deepEqual(again.waitingOn, offByOwner.waitingOn);
+  assert.equal((await ownerApi.post(`/integrations/requests/${offByOwner.requestId}/approve`, { remember: true })).status, 200);
+
+  // A creator who left the Server can't approve: the reused pending request now names owners/admins only.
+  await removeMember(s.server.id, s.creator.id);
+  const afterLeaving = await ask(memberApp, s.creatorAgent.name);
+  assert.equal(afterLeaving.requestId, unvouched.requestId);
+  assert.deepEqual(afterLeaving.waitingOn, { reason: "needs_approval", clearedBy: ["server_admins"] });
 });

@@ -1098,14 +1098,9 @@ test.describe("Inbox contract", () => {
       expect(main!.width).toBeGreaterThanOrEqual(360);
       expect(main!.x).toBeGreaterThanOrEqual(list!.x + list!.width - 1);
       if (itemOpen) expect(list!.width).toBeLessThanOrEqual(main!.width);
-      if (itemOpen) {
-        const filters = await listColumn.getByTestId("inbox-toolbar").boundingBox();
-        const tabs = await detail.locator('[data-slot="conversation-panel-tabs"]').boundingBox();
-        expect(filters).not.toBeNull();
-        expect(tabs).not.toBeNull();
-        // Their lower seams must continue across the list/detail divider.
-        expect(Math.abs(filters!.y + filters!.height - tabs!.y - tabs!.height)).toBeLessThanOrEqual(0.5);
-      }
+      // (The seam check against the channel's Chat | Tasks | Files tab bar went
+      // with that bar: a channel has no tab bar since task v2 became the only
+      // implementation, #16109.)
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
       expect(overflow).toBeLessThanOrEqual(0);
     }).toPass();
@@ -1212,8 +1207,11 @@ test.describe("Inbox contract", () => {
     await loaded();
     for (const width of [380, 351, 300, 240]) {
       await page.evaluate((w) => localStorage.setItem("slock:searchPanelWidth", String(w)), width);
+      // The width is read on load, so one load per width; the filters switch in
+      // place. A load per filter (13 in all) took 23s of the 30s budget and ran
+      // over on a slow runner (staging e2e(1), run 44304133735).
+      await gotoInbox(page, seedState);
       for (const choice of ["all", "unread", "pinned"] as const) {
-        await gotoInbox(page, seedState);
         await chooseInboxFilter(page, choice);
         await expect(page.getByTestId("inbox-filter-chip")).toHaveCount(choice === "all" ? 0 : 1);
         const at = await measure();

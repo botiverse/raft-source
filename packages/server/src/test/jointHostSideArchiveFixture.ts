@@ -1,20 +1,19 @@
 // Shared by the joint host-side archive API and real-PostgreSQL tests: a joint
 // hosted by "JHSA Host" with its owner as the only host-side member, accepted by
-// "JHSA Peer" (owner + a member), computed membership on, and the host's
-// external_channels_v1 on unless `externalChannels: false`.
+// "JHSA Peer" (owner + a member), computed membership on.
 import assert from "node:assert/strict";
 import { getDb } from "../db/index";
 import { and, eq } from "drizzle-orm";
 import { jointChannelMembers, serverMembers } from "../db/schema";
 import { prepareJointHumanMembershipMirror } from "../services/jointHumanMembershipMirror";
+import { createJointChannel } from "../services/channelService";
 import { seedBoundGuest } from "./guestFixture";
 import { addMember } from "../services/serverService";
 import { resolveJointHumanMembershipScopes } from "../services/jointHumanMembershipAccess";
 import { tokenForHuman } from "./integration/credentials";
-import { enableExternalChannelsFlag } from "./externalInviteFixture";
 import { createServer, headers, seedUser } from "../routes/channels.api.fixtures";
 
-export async function seedJoint(baseUrl: string, options: { externalChannels?: boolean } = {}) {
+export async function seedJoint(baseUrl: string) {
   const db = getDb();
   const hostOwner = await seedUser("jhsa-host-owner@slock.test", "jhsa-host-owner");
   const hostAdmin = await seedUser("jhsa-host-admin@slock.test", "jhsa-host-admin");
@@ -34,13 +33,9 @@ export async function seedJoint(baseUrl: string, options: { externalChannels?: b
     peerMember: await tokenForHuman(peerMember.email),
   };
 
-  const created = await fetch(`${baseUrl}/api/channels`, {
-    method: "POST",
-    headers: headers(token.hostOwner, hostServer.id),
-    body: JSON.stringify({ name: "jhsa-room", visibility: "joint", targetServerSlug: peerServer.slug, invitedPeople: [`@${peerOwner.name}`] }),
-  });
-  assert.equal(created.status, 200, await created.clone().text());
-  const hostProjection = await created.json() as { id: string; jointInvite: { id: string } };
+  const created = await createJointChannel({ hostServerId: hostServer.id, createdByUserId: hostOwner.id, name: "jhsa-room",
+    targetServerSlug: peerServer.slug, invitedPeople: [`@${peerOwner.name}`] });
+  const hostProjection = { id: created.channel.id, jointInvite: { id: created.invites[0]!.id } };
   const accepted = await fetch(`${baseUrl}/api/channels/joint-invites/${hostProjection.jointInvite.id}/accept`, {
     method: "POST",
     headers: headers(token.peerOwner, peerServer.id),
@@ -55,8 +50,6 @@ export async function seedJoint(baseUrl: string, options: { externalChannels?: b
   assert.equal(added.status, 200, await added.clone().text());
   const scope = (await resolveJointHumanMembershipScopes({ localChannelIds: [peerProjection.id] }, db)).get(peerProjection.id);
   assert.ok(scope, "fixture: a joint projection");
-  // On after creation: external channels retire creating a joint this way.
-  if (options.externalChannels !== false) await enableExternalChannelsFlag(hostServer.id);
   return { hostServer, peerServer, hostProjection, peerProjection, hostOwner, hostAdmin, hostMember, peerOwner, peerMember, token };
 }
 export type JointHostSideFixture = Awaited<ReturnType<typeof seedJoint>>;

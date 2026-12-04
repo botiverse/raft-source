@@ -49,7 +49,6 @@ export function limitResetRequestErrorMessageId(error: unknown): MessageId {
   if (code === "computer_not_attached") return "machine.runtimeAuth.notAttached";
   // The server refused before sending anything to the Computer: nothing was used.
   if (status === 429) return "machine.runtimeUsage.limitReset.rateLimited";
-  if (code === "claude_limit_reset_disabled") return "machine.runtimeUsage.claudeReset.disabled";
   if (status !== null && status >= 400 && status < 500 && status !== 408) return "machine.runtimeUsage.limitReset.refused";
   // A timeout, a server error or a dropped connection: the reset may or may not have been spent.
   return "machine.runtimeUsage.limitReset.unknown";

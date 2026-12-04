@@ -1,3 +1,14 @@
+import { sanitizeVoiceDictationTraceAttrs } from "./contentSafety";
+export {
+  ContentSafetyTraceSink,
+  isDroppedTraceContentSafetyKey,
+  sanitizeTraceContentSafetyAttrs,
+  sanitizeVoiceDictationTraceAttrs,
+  TRACE_CONTENT_SAFETY_DROP_FIELD_KEYS,
+  TRACE_CONTENT_SAFETY_DROP_KEYS,
+  TRACE_VOICE_DICTATION_DROP_FIELD_KEYS,
+} from "./contentSafety";
+
 export type TraceSurface = "server" | "daemon" | "web" | "computer";
 export type TraceSpanKind = "server" | "client" | "internal" | "producer" | "consumer";
 // `unset` is the OpenTelemetry-compatible neutral status used by browser
@@ -609,12 +620,13 @@ export class BasicTracer implements Tracer {
       traceIdGenerator: this.traceIdGenerator,
       spanIdGenerator: this.spanIdGenerator,
     });
+    const sanitizedAttrs = sanitizeVoiceDictationTraceAttrs(options.attrs);
     return new RecordingActiveSpan({
       context,
       name,
       surface: options.surface,
       kind: options.kind ?? "internal",
-      attrs: options.attrs,
+      attrs: sanitizedAttrs,
       startTimeMs,
       clock: this.clock,
       sink: this.sink,
@@ -622,12 +634,13 @@ export class BasicTracer implements Tracer {
   }
 
   emitEvent(name: string, options: EmitEventOptions): void {
+    const sanitizedAttrs = sanitizeVoiceDictationTraceAttrs(options.attrs);
     this.sink.recordLogEvent?.({
       name,
       timeMs: options.timeMs ?? this.clock(),
       surface: options.surface,
       context: options.parent ?? null,
-      ...(options.attrs ? { attrs: options.attrs } : {}),
+      ...(sanitizedAttrs ? { attrs: sanitizedAttrs } : {}),
     });
   }
 }
@@ -675,10 +688,11 @@ class RecordingActiveSpan implements ActiveSpan {
 
   addEvent(name: string, attrs?: TraceAttributes): void {
     if (this.ended) return;
+    const sanitizedAttrs = sanitizeVoiceDictationTraceAttrs(attrs);
     const event: TraceEvent = {
       name,
       timeMs: this.clock(),
-      ...(attrs ? { attrs } : {}),
+      ...(sanitizedAttrs ? { attrs: sanitizedAttrs } : {}),
     };
     const eventIndex = this.events.length;
     this.events.push(event);
@@ -700,7 +714,7 @@ class RecordingActiveSpan implements ActiveSpan {
     if (this.ended) return;
     this.ended = true;
     const endTimeMs = this.clock();
-    const attrs = mergeAttrs(this.attrs, options.attrs);
+    const attrs = mergeAttrs(this.attrs, sanitizeVoiceDictationTraceAttrs(options.attrs));
     const completed: CompletedTraceSpan = {
       context: this.context,
       name: this.name,

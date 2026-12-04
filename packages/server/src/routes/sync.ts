@@ -388,12 +388,12 @@ syncRouter.get("/changes", async (req, res) => {
     const since = rawSince === undefined ? null : parseSyncChangesCursor(rawSince);
     if (rawSince !== undefined && !since) {
       addTraceEvent("sync.changes.rejected", { reason: "invalid_cursor" });
-      res.status(400).json({ error: "since must be a cursor this endpoint returned", code: "invalid_cursor" });
+      refuse(res, 400, { code: "invalid_cursor", error: "since must be a cursor this endpoint returned" });
       return;
     }
     const rawLimit = req.query.limit;
     if (rawLimit !== undefined && (typeof rawLimit !== "string" || !LIMIT_RE.test(rawLimit))) {
-      res.status(400).json({ error: "limit must be a positive integer", code: "invalid_limit" });
+      refuse(res, 400, { code: "invalid_limit", error: "limit must be a positive integer" });
       return;
     }
     const limit = rawLimit === undefined

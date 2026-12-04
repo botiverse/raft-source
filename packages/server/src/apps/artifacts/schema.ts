@@ -8,7 +8,7 @@
 // never a new foreign key from an app table to a hot core table). Actors are polymorphic
 // (type, id) pairs without a foreign key, resolved live.
 import { sql } from "drizzle-orm";
-import type { ArtifactCheckCantScroll, ArtifactCommentImage, ArtifactExcerptBlock, ObjectFileId, ServerId } from "@botiverse/raft-shared";
+import type { ArtifactCheckCantScroll, ArtifactCommentImage, ArtifactCommentPlace, ArtifactExcerptBlock, ObjectFileId, ServerId } from "@botiverse/raft-shared";
 import {
   bigint,
   bigserial,
@@ -139,7 +139,7 @@ export const artifactItems = appArtifacts.table("items", {
   originMessageId: uuid("origin_message_id"),
   originVia: text("origin_via", { enum: ARTIFACT_ORIGIN_VIAS }),
   /**
-   * Settled (#334, settle.ts; behind artifact_settled_v0): who marked it done,
+   * Settled (#334, settle.ts): who marked it done,
    * when, and the version that was current then. All four or none. A new
    * version leaves them as they are and sets `settled_lapsed_version`, so the
    * Artifact reads as Working again with the settle it ended still known
@@ -431,6 +431,13 @@ export const artifactComments = appArtifacts.table("comments", {
   versionId: text("version_id").notNull().references(() => artifactVersions.id, { onDelete: "cascade" }),
   path: text("path"),
   anchor: jsonb("anchor").$type<ArtifactCommentAnchor>(),
+  /**
+   * Where in the page its writer was (Porthole P155, the web's: `{ page?, hash? }`,
+   * `page` the path of a file of its version, shared readArtifactCommentPlace);
+   * null where none is known (agents', older
+   * comments). A reply has its thread's. The page's word, read as text only.
+   */
+  place: jsonb("place").$type<ArtifactCommentPlace>(),
   replyTo: text("reply_to"),
   authorType: text("author_type", { enum: ARTIFACT_ACTOR_TYPES }).notNull(),
   authorId: uuid("author_id").notNull(),
@@ -497,6 +504,8 @@ export const artifactCommentDrafts = appArtifacts.table("comment_drafts", {
   version: integer("version").notNull(),
   path: text("path"),
   anchor: jsonb("anchor").$type<ArtifactCommentAnchor>(),
+  /** Where in the page its writer was, as a comment's (comments.place); null: none. */
+  place: jsonb("place").$type<ArtifactCommentPlace>(),
   body: jsonb("body").$type<ArtifactDraftPart[]>().notNull(),
   /** The comment it replies to (`comments.id`), or null. */
   replyTo: text("reply_to"),

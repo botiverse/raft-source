@@ -5,7 +5,8 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import type { MouseEvent } from "react";
 import { useIntl } from "react-intl";
 import { BellOff, Hash } from "lucide-react";
-import { ChannelIcon } from "../../components/channel/channelKindIcon";
+import { CHANNEL_KIND_ICON_SIZE, ChannelIcon } from "../../components/channel/channelKindIcon";
+import { AgentLoungeIcon } from "../../components/agent/agentLounge";
 import { useAppNavigate } from "../../hooks/useAppNavigate";
 import SectionEyebrow from "../../components/ui/SectionEyebrow";
 import SectionHeader from "../../components/ui/SectionHeader";
@@ -26,6 +27,8 @@ interface AgentChannelMembership {
   archivedAt: string | null;
   activityMuted: boolean;
   muteFromSeq: string | number | null;
+  /** Set when this row is an agent's Lounge (a public channel on the wire). */
+  loungeAgentId: string | null;
 }
 
 interface AgentChatDataState<T> {
@@ -150,12 +153,12 @@ export function AgentChatTab({ agentId }: { agentId: string }) {
               <AgentChatInlineEmpty
                 icon={<Hash size={18} />}
                 title={formatMessage({ id: "emptyState.noChannelsTitle" })}
-                description={formatMessage({ id: "emptyState.noChannelsDesc" })}
               />
             ) : (
               <div className="stack-y-2 px-4 pb-4">
                 {/* DS ListRow › channels in an inset list: raft-ui ListRows
-                    with the neutral channel tile (# or lock), the name and its
+                    with the neutral channel tile (# or lock; the agent's
+                    Lounge draws its sofa), the name and its
                     description; a muted channel is the `muted` tone (ink-2
                     name) with its bell-off mark. */}
                 <ListRowGroup>
@@ -168,11 +171,15 @@ export function AgentChatTab({ agentId }: { agentId: string }) {
                   >
                     <IconTile
                       role="img"
-                      aria-label={item.type === "private"
-                        ? formatMessage({ id: "agent.detail.privateChannel" })
-                        : formatMessage({ id: "agent.detail.channel" })}
+                      aria-label={item.loungeAgentId
+                        ? formatMessage({ id: "agent.lounge.label" })
+                        : item.type === "private"
+                          ? formatMessage({ id: "agent.detail.privateChannel" })
+                          : formatMessage({ id: "agent.detail.channel" })}
                     >
-                      <ChannelIcon channelId={item.id} type={item.type} />
+                      {item.loungeAgentId
+                        ? <AgentLoungeIcon size={CHANNEL_KIND_ICON_SIZE} aria-hidden />
+                        : <ChannelIcon channelId={item.id} type={item.type} />}
                     </IconTile>
                     <ListRowBody>
                       <ListRowTop>
@@ -237,7 +244,6 @@ export function AgentChatTab({ agentId }: { agentId: string }) {
               <AgentChatInlineEmpty
                 icon={<DirectMessageIcon width={18} height={18} />}
                 title={formatMessage({ id: "emptyState.noAgentDmsTitle" })}
-                description={formatMessage({ id: "emptyState.noAgentDmsDesc" })}
               />
             ) : (
               <AgentDMConversationList items={dms.items} />

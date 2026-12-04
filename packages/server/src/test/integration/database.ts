@@ -193,6 +193,8 @@ export async function openTestDatabase(databaseUrl = "pglite://", searchDatabase
       releaseDatabase = ownIntegrationResource(closeTestDatabase);
       if (!processTemplate) {
         try {
+          // As in pgliteTemplate.build.ts: restores then start without replaying the migration WAL.
+          await client.exec("CHECKPOINT");
           processTemplate = await client.dumpDataDir("none");
         } catch (error) {
           await closeTestDatabase();

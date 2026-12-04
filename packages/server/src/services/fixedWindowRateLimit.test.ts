@@ -100,3 +100,28 @@ test("card updates: 10 a minute per message and 300 an hour per sender, counted 
     admitted: false, scope: "sender", limit: 300, windowSeconds: 3600, retryAfterSeconds: 1800,
   });
 });
+
+test("grantWithReset returns partial grant and window reset time in memory and Redis (padding Redis half-up TTL rounding)", async () => {
+  const memory = createFixedWindowCounter();
+  assert.deepEqual(await memory.grantWithReset("g:m1", 10, 60, 7, 1_000_000), { granted: 7, resetInMs: 60_000 });
+  assert.deepEqual(await memory.grantWithReset("g:m1", 10, 60, 5, 1_015_250), { granted: 3, resetInMs: 44_750 });
+  assert.deepEqual(await memory.grantWithReset("g:m1", 10, 60, 2, 1_060_000), { granted: 2, resetInMs: 60_000 });
+
+  let mockedTtl = 0;
+  const spies = [
+    vi.spyOn(redis, "isRedisAvailable").mockReturnValue(true),
+    vi.spyOn(redis, "getRedis").mockReturnValue({
+      async eval(_script: string, _numKeys: number, _key: string, _windowSeconds: string, units = "1") {
+        return [10 + Number(units), mockedTtl];
+      },
+    } as unknown as ReturnType<typeof redis.getRedis>),
+  ];
+  restore = () => spies.forEach((spy) => spy.mockRestore());
+  const replica = createFixedWindowCounter();
+  mockedTtl = 0; // Redis TTL rounds <500ms remaining down to 0.
+  assert.deepEqual(await replica.grantWithReset("g:r1", 10, 60, 3, 1_000_000), { granted: 0, resetInMs: 500 });
+  mockedTtl = 59; // Redis TTL 59 can mean up to 59,499 ms remaining.
+  assert.deepEqual(await replica.grantWithReset("g:r1", 10, 60, 3, 1_000_000), { granted: 0, resetInMs: 59_500 });
+  mockedTtl = 60; // Capped at the full window duration.
+  assert.deepEqual(await replica.grantWithReset("g:r1", 10, 60, 3, 1_000_000), { granted: 0, resetInMs: 60_000 });
+});

@@ -1,4 +1,4 @@
-import type { ReactElement, ReactNode } from "react";
+import type { ReactElement, ReactNode, SyntheticEvent } from "react";
 import { useCallback, useState } from "react";
 import { User } from "lucide-react";
 import { Avatar, AvatarBadge, AvatarFallback } from "@botiverse/raft-ui";
@@ -44,6 +44,11 @@ const CONTEXT_SIZE = {
   "list-row": "md",
   /** A dense row — search results, forward targets, Working now: 27. */
   "compact-row": "sm",
+  /** A row of a raft-ui ChoiceList (a server, a person to pick): 19. The
+   *  row is an option, 34px with a mouse, and its media sits on the name's
+   *  line, so the face is no taller than that line; a ListRow's 35 filled
+   *  the whole row and the tiles touched (stdrc, 2026-11-20). */
+  "choice-row": "2xs",
   "creator-link": "xs",
   "sidebar-list": "2xs",
   "compact-list": "xs",
@@ -146,20 +151,43 @@ export function AvatarImageWithFallback(props: AvatarImageWithFallbackProps) {
   return <AvatarImageContent key={props.src ?? ""} {...props} />;
 }
 
-function AvatarImageContent({
+function AvatarImageContent(props: AvatarImageWithFallbackProps) {
+  return <AvatarImageLayers {...props} load={useAvatarImageLoad()} />;
+}
+
+interface AvatarImageLoad {
+  /** Where its image is: a broken one has `failed`; a missing one never leaves `loading`. */
+  state: "loading" | "loaded" | "failed";
+  imageRef: (image: HTMLImageElement | null) => void;
+  onLoad: () => void;
+  onError: (event: SyntheticEvent<HTMLImageElement>) => void;
+}
+
+/** One image's loading. Its owner keys itself by the image's URL, so a new URL starts unloaded. */
+function useAvatarImageLoad(): AvatarImageLoad {
+  const [state, setState] = useState<AvatarImageLoad["state"]>("loading");
+  const imageRef = useCallback((image: HTMLImageElement | null) => {
+    if (image?.complete && image.naturalWidth > 0) setState("loaded");
+  }, []);
+  const onLoad = useCallback(() => setState("loaded"), []);
+  const onError = useCallback((event: SyntheticEvent<HTMLImageElement>) => {
+    event.currentTarget.hidden = true;
+    setState("failed");
+  }, []);
+  return { state, imageRef, onLoad, onError };
+}
+
+function AvatarImageLayers({
   src,
   fallback,
   alt = "",
   className = "h-full w-full object-cover",
-}: AvatarImageWithFallbackProps) {
-  const [loaded, setLoaded] = useState(false);
-  const imageRef = useCallback((image: HTMLImageElement | null) => {
-    if (image?.complete && image.naturalWidth > 0) setLoaded(true);
-  }, []);
+  load: { state, imageRef, onLoad, onError },
+}: AvatarImageWithFallbackProps & { load: AvatarImageLoad }) {
   return (
     <>
       {/* Transparent logos must not reveal the placeholder through their artwork. */}
-      {!loaded && (
+      {state !== "loaded" && (
         <span className="pointer-events-none absolute inset-0 z-base flex items-center justify-center">
           {fallback}
         </span>
@@ -170,12 +198,11 @@ function AvatarImageContent({
           ref={imageRef}
           src={src}
           alt={alt}
+          loading="lazy"
+          decoding="async"
           className={`relative z-raised ${className}`}
-          onLoad={() => setLoaded(true)}
-          onError={(event) => {
-            event.currentTarget.hidden = true;
-            setLoaded(false);
-          }}
+          onLoad={onLoad}
+          onError={onError}
         />
       ) : null}
     </>
@@ -200,40 +227,60 @@ export default function AvatarSlot(props: AvatarSlotProps) {
     : <AvatarSlotFrame {...props} size={CONTEXT_SIZE[props.context]} />;
 }
 
-function AvatarSlotFrame({
+type AvatarSlotFrameProps = AvatarSlotProps & { size: AvatarSize };
+
+function AvatarSlotFrame(props: AvatarSlotFrameProps) {
+  const { size, type, agentAvatarUrl, humanAvatarUrl, serverAvatarUrl, serverInitial, appAvatarUrl, appInitials, humanPlaceholder, children } = props;
+  if (children !== undefined) return <AvatarFrame {...props} content={children} />;
+  if (type === "agent") return <AvatarFrame {...props} content={<AgentAvatar avatarUrl={agentAvatarUrl ?? null} />} />;
+  if (type === "app") {
+    const fallback = (appInitials || "A").trim().slice(0, 2).toUpperCase() || "A";
+    // Its loading belongs to one address.
+    return <AppLogoFrame key={appAvatarUrl ?? ""} {...props} fallback={fallback} />;
+  }
+  if (type === "server") {
+    const fallback = (serverInitial || "S").trim().slice(0, 1).toUpperCase() || "S";
+    return <AvatarFrame {...props} content={<AvatarImageWithFallback src={serverAvatarUrl} fallback={fallback} />} />;
+  }
+  if (humanPlaceholder) return <AvatarFrame {...props} content={<User />} />;
+  return <AvatarFrame {...props} content={<PersonAvatar avatarUrl={humanAvatarUrl ?? null} iconSize={PERSON_PLACEHOLDER_ICON[size]} />} />;
+}
+
+/**
+ * An App's logo on its sticker. Until the logo has loaded, and where it has none or it does not
+ * load, the App's initials on the identity sticker (lavender). Once it has loaded, the logo alone
+ * inside the sticker's ink edge: no lavender behind it, so a logo with transparent corners shows
+ * the surface it sits on there, never a lavender ring (Jasper and Kirby, 2026-11-25).
+ */
+function AppLogoFrame({ fallback, ...props }: AvatarSlotFrameProps & { fallback: string }) {
+  const load = useAvatarImageLoad();
+  return (
+    <AvatarFrame
+      {...props}
+      surfaceClassName={load.state === "loaded" ? APP_LOGO_LOADED_SURFACE : ""}
+      imageState={props.appAvatarUrl ? load.state : "none"}
+      content={<AvatarImageLayers src={props.appAvatarUrl} fallback={fallback} load={load} />}
+    />
+  );
+}
+
+/** Behind a loaded App logo: nothing (raft-ui's identity sticker is lavender). */
+const APP_LOGO_LOADED_SURFACE = "bg-transparent";
+
+function AvatarFrame({
   size,
   context,
   type,
-  agentAvatarUrl,
-  humanAvatarUrl,
-  serverAvatarUrl,
-  serverInitial,
-  appAvatarUrl,
-  appInitials,
-  humanPlaceholder,
   badge,
   badgeClassName,
   presence,
   badgeOffset,
   corner,
-  children,
   className = "",
-}: AvatarSlotProps & { size: AvatarSize }) {
-  let content: ReactNode;
-  if (children !== undefined) {
-    content = children;
-  } else if (type === "agent") {
-    content = <AgentAvatar avatarUrl={agentAvatarUrl ?? null} />;
-  } else if (type === "server" || type === "app") {
-    const initials = type === "server" ? serverInitial || "S" : appInitials || "A";
-    const fallback = initials.trim().slice(0, type === "server" ? 1 : 2).toUpperCase() || (type === "server" ? "S" : "A");
-    content = <AvatarImageWithFallback src={type === "server" ? serverAvatarUrl : appAvatarUrl} fallback={fallback} />;
-  } else if (humanPlaceholder) {
-    content = <User />;
-  } else {
-    content = <PersonAvatar avatarUrl={humanAvatarUrl ?? null} iconSize={PERSON_PLACEHOLDER_ICON[size]} />;
-  }
-
+  content,
+  surfaceClassName = "",
+  imageState,
+}: AvatarSlotFrameProps & { content: ReactNode; surfaceClassName?: string; imageState?: AvatarImageLoad["state"] | "none" }) {
   // A workspace tile is the ink square with yellow initials ("your
   // workspace", the same tile as the rail and the phone's Home pill); an app
   // without a logo keeps the default identity sticker.
@@ -242,9 +289,10 @@ function AvatarSlotFrame({
     <Avatar
       size={size}
       type={type === "agent" ? "agent" : "human"}
-      className={`${workspaceTile ? "bg-sticker-ink" : ""} ${className}`.trim()}
+      className={[workspaceTile ? "bg-sticker-ink" : "", surfaceClassName, className].filter(Boolean).join(" ")}
       data-avatar-context={context}
       data-avatar-type={type}
+      data-avatar-image={imageState}
     >
       {/* The workspace tile paints its ink + yellow on the fallback layer too,
           so the raft recipe's ink initials do not win inside it. Loaded

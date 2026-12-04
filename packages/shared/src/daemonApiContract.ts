@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { lazySchema } from "./lazySchema";
+import { agentApiExternalSenderSchema } from "./agentApiMessageContract";
 
 import { AGENT_INBOX_FLAGS, type AgentInboxFlag } from "./agentInbox";
 import { ATTENTION_HINT_SCHEMA } from "./attentionDependencyOracle";
@@ -67,7 +68,11 @@ export const daemonApiInboxTargetRowSchema = lazySchema("daemonApiInboxTargetRow
   latestMsgId: optionalStringSchema,
   latestSeq: optionalNonNegativeIntSchema,
   latestSenderName: optionalStringSchema,
+  /** The latest sender is not a Raft account: its source and display name (shared AgentExternalSender). */
+  latestExternalSender: agentApiExternalSenderSchema.optional(),
   latestSenderType: z.enum(["human", "agent", "system", "third_party_app"]).optional(),
+  /** A person is waiting on the agent here: the time of the oldest held message from a person in a DM or @mentioning the agent. */
+  waitingSince: optionalStringSchema,
   flags: z.array(daemonApiInboxFlagSchema),
   attentionHint: daemonApiAttentionHintSchema.optional(),
 }));
@@ -135,6 +140,13 @@ export const daemonApiInboxCheckResponseSchema = lazySchema("daemonApiInboxCheck
   pending_app_items: optionalNonNegativeIntSchema,
   acknowledged_app_sources: z.array(daemonApiInboxAcknowledgedAppSourceSchema).optional(),
   seals: z.array(daemonApiInboxSourceSealSchema).optional(),
+  /** Worker v1: one row per `worker:<name>` target with unread items (a parent's Workers' ends and reports). */
+  workerRows: z.array(passthroughObject({
+    target: z.string().min(1),
+    unread: z.number().int().nonnegative(),
+    object: z.string().min(1),
+    summary: z.string().min(1),
+  })).optional(),
 }));
 
 export const daemonApiInboxAckBodySchema = lazySchema("daemonApiInboxAckBodySchema", () => z.object({
@@ -234,6 +246,370 @@ export const daemonApiProcJobSchema = lazySchema("daemonApiProcJobSchema", () =>
   exitReason: z.string().nullable().optional(),
   /** With `owner_stop`: the handle of the person who stopped it; absent from an older daemon, null: not known. */
   stoppedBy: z.string().nullable().optional(),
+}));
+
+// `raft worker` (Worker v1, phase 2c): answered by the daemon itself
+// (core.ts, worker/workerApi.ts), never forwarded. A refusal is a 4xx with
+// `error` (the lines after `Error: `) and code `worker_scope_refused`.
+export const daemonApiWorkerStartBodySchema = lazySchema("daemonApiWorkerStartBodySchema", () => passthroughObject({
+  /**
+   * The conversation it takes. #22: optional in the contract (a Worker that
+   * starts with none, then is handed conversations with `/worker/delegate`);
+   * a daemon refuses a start without it unless it and its server both read
+   * holdings (`workerHoldingsGate`). Today's CLI always sends it.
+   */
+  target: z.string().trim().min(1).optional(),
+  brief: z.string(),
+  rule: z.string().nullable().optional(),
+  /** Absent: 8h. At most 24h. */
+  expiresInMs: z.number().int().positive().optional(),
+  /** A task target: its record's `sourceMessageId` (null: it has none); the CLI reads it. */
+  taskSourceMessageId: z.string().nullable().optional(),
+  /** A task target: its title, for the Worker's frame. */
+  taskTitle: z.string().nullable().optional(),
+  /**
+   * The caller's id for this start (the CLI: from its target and brief): a
+   * start naming one a live Worker of the caller already has returns that
+   * Worker, so a retry after a timeout is not refused as a second delegation.
+   */
+  workerId: z.string().min(1).max(128).optional(),
+  /**
+   * Another model of the parent's runtime (`--model`): checked against the
+   * model list this Computer last read for it, when it has one. Absent: the
+   * parent's. An older daemon ignores it (its answer has no `runtime`).
+   */
+  model: z.string().trim().min(1).max(256).optional(),
+  /** Another reasoning effort (`--effort`), checked against what the model takes when the Computer knows it. Absent: the parent's. */
+  reasoningEffort: z.string().trim().min(1).max(64).optional(),
+  /**
+   * Worker v1 step 2: another runtime (`--runtime`, a runtime id such as
+   * `codex` or `kimi-sdk`), on this Computer's own sign-in for it. Absent or
+   * the parent's own: the parent's runtime. An older daemon ignores it (its
+   * runtimes answer has no `state`, which the CLI checks first).
+   */
+  runtime: z.string().trim().min(1).max(64).optional(),
+  /**
+   * `--also`: conversations the Worker may post in too (a send or a task
+   * reply; never a read), at most 5. Not delegated: they stay the caller's.
+   * An older daemon ignores it (its answer has no `also`).
+   */
+  also: z.array(z.string().trim().min(1).max(300)).max(16).optional(),
+}));
+
+export const daemonApiWorkerStartResponseSchema = lazySchema("daemonApiWorkerStartResponseSchema", () => passthroughObject({
+  worker: z.string(),
+  /** Its conversation; #22: absent for a start without a target (then `objects: []`). */
+  object: z.string().optional(),
+  /** A task's: the thread it was asked in, which stays the parent's (absent for a thread, or a task without a recorded source). */
+  sourceThread: z.string().optional(),
+  /** A task's: the caller's other Workers on tasks from the same source thread, oldest first (absent from an older daemon, which refused those starts, or when there are none). */
+  sharesSourceWith: z.array(passthroughObject({ worker: z.string(), object: z.string() })).optional(),
+  /** The runtime the Worker runs on (absent from an older daemon, which cannot choose a model or effort). */
+  runtime: z.string().optional(),
+  /** The model it runs on; null: the runtime's own default (the launch names none). */
+  model: z.string().nullable().optional(),
+  /** The reasoning effort it runs with; null: the runtime's default. */
+  reasoningEffort: z.string().nullable().optional(),
+  /** It runs on the caller's own model and effort. */
+  sameAsYours: z.boolean().optional(),
+  /** Where else it may post (`--also`); absent from an older daemon, which ignored it. */
+  also: z.array(z.string()).optional(),
+  /** #22: every conversation it holds now (full ones, in the order it took them), `object` first; absent from an older daemon (read `object`). */
+  objects: z.array(z.string()).optional(),
+}));
+
+/** One model a Worker can run on, and the effort levels it takes (absent: the runtime did not say; empty: none). */
+export const daemonApiWorkerRuntimeModelSchema = lazySchema("daemonApiWorkerRuntimeModelSchema", () => passthroughObject({
+  id: z.string(),
+  efforts: z.array(z.string()).optional(),
+  /** The level it runs at without --effort, when the runtime said (additive). */
+  defaultEffort: z.string().optional(),
+}));
+
+/**
+ * What a Worker of the caller can run on (`raft worker runtimes`): the
+ * caller's own runtime (`yours`) first, then (Worker v1 step 2) every other
+ * runtime installed here or allowed or turned on for Workers, each with its
+ * `state`. Also the CLI's probe that this daemon can choose a Worker's model
+ * or effort at all: an older one has no such route (404, error
+ * `workerVerbUnknownText("runtimes")`), and the CLI refuses --model and
+ * --effort before anything starts; any other 404 is a daemon with no Worker
+ * routes (the Server answers).
+ */
+export const daemonApiWorkerRuntimesResponseSchema = lazySchema("daemonApiWorkerRuntimesResponseSchema", () => passthroughObject({
+  runtimes: z.array(passthroughObject({
+    id: z.string(),
+    yours: z.boolean(),
+    /**
+     * Worker v1 step 2 (additive; absent from a daemon that cannot start a
+     * Worker on another runtime): whether a Worker can run on it here.
+     * `yours` and `ready` can; `not_installed`, `not_allowed` (the Server
+     * does not run it here: the agent cannot change it), `not_turned_on`
+     * (the Computer's owner has not turned it on for Workers), `no_oar_host`
+     * (this Computer cannot host it) cannot.
+     */
+    state: z.enum(["yours", "ready", "not_installed", "not_allowed", "not_turned_on", "no_oar_host"]).optional(),
+    /** Its sign-in on this Computer, as last read (`expired`: reads signed in, but a rejection of it is recorded): absent where it does not apply (not installed, or the caller's own). */
+    signIn: z.enum(["signed_in", "not_signed_in", "unknown", "expired"]).optional(),
+    /** Its quota on this Computer: `used_up` while a hit on this sign-in holds (`resetsAt` ISO, null: not said), else `not_checked`. */
+    quota: z.union([
+      passthroughObject({ kind: z.literal("used_up"), resetsAt: z.string().nullable() }),
+      passthroughObject({ kind: z.literal("not_checked") }),
+    ]).optional(),
+    /** The caller's own model on it (null: the runtime's default). */
+    model: z.string().nullable(),
+    /** The caller's own reasoning effort (null: the runtime's default). Additive: absent from older daemons. */
+    effort: z.string().nullable().optional(),
+    /** The model it runs without one named (`model` null), when its list says (additive). */
+    defaultModel: z.string().optional(),
+    /** The models this Computer last listed for it; null: none listed (or a custom provider's), so any is taken as given. */
+    models: z.array(daemonApiWorkerRuntimeModelSchema).nullable(),
+  })),
+  /**
+   * Worker v1 step 2 (additive): who can turn a runtime on for Workers here:
+   * the Computer's Owner by handle, or null for a Public Computer (any member
+   * of the server). Absent: not known (an older Server).
+   */
+  turnOnBy: passthroughObject({ owner: z.string().nullable() }).optional(),
+}));
+
+export const daemonApiWorkerListQuerySchema = lazySchema("daemonApiWorkerListQuerySchema", () => passthroughObject({
+  /** An object or a Worker's name: only the Worker that holds it, or that one. */
+  filter: z.string().optional(),
+}));
+
+export const daemonApiWorkerListRowSchema = lazySchema("daemonApiWorkerListRowSchema", () => passthroughObject({
+  /** Its first conversation; #22: absent when it holds none (then `objects: []`). */
+  object: z.string().optional(),
+  worker: z.string(),
+  doing: z.string(),
+  forMs: z.number().int().nonnegative(),
+  rule: z.string().nullable().optional(),
+  waitingFor: passthroughObject({ who: z.string(), since: z.string() }).nullable().optional(),
+  /** Its latest progress line (`report --kind progress`) and how long ago it came. */
+  progress: passthroughObject({ text: z.string(), ageMs: z.number().int().nonnegative() }).nullable().optional(),
+  /** The runtime and model it runs on (absent from an older daemon; model null: the runtime's own default). */
+  runtime: z.string().optional(),
+  model: z.string().nullable().optional(),
+  reasoningEffort: z.string().nullable().optional(),
+  /** It runs on the caller's own model and effort. */
+  sameAsYours: z.boolean().optional(),
+  /** The app items it follows (`raft worker follow`), in the order it followed them (absent from an older daemon). */
+  follows: z.array(z.string()).optional(),
+  /** Where else it may post (`--also`). */
+  also: z.array(z.string()).optional(),
+  /** #22: every conversation it holds (full ones, in the order it took them); `object` stays the first for an older CLI. Absent from an older daemon. */
+  objects: z.array(z.string()).optional(),
+}));
+
+export const daemonApiWorkerListResponseSchema = lazySchema("daemonApiWorkerListResponseSchema", () => passthroughObject({
+  workers: z.array(daemonApiWorkerListRowSchema),
+}));
+
+export const daemonApiWorkerSendBodySchema = lazySchema("daemonApiWorkerSendBodySchema", () => passthroughObject({
+  /** An object or a Worker's name. */
+  to: z.string().trim().min(1),
+  text: z.string(),
+  /** `--interrupt`: stop the Worker's current turn; the message starts its next one. */
+  interrupt: z.boolean().optional(),
+}));
+
+export const daemonApiWorkerSendResponseSchema = lazySchema("daemonApiWorkerSendResponseSchema", () => passthroughObject({
+  worker: z.string(),
+  /** Its first conversation; #22: absent when it holds none. */
+  object: z.string().optional(),
+  /** Where it lands: `into_turn` (put into the running turn), `now` (it was idle: its next turn), `after_turn` (its runtime cannot steer: when the turn ends). */
+  landed: z.enum(["into_turn", "now", "after_turn", "interrupted"]).optional(),
+}));
+
+export const daemonApiWorkerStopBodySchema = lazySchema("daemonApiWorkerStopBodySchema", () => passthroughObject({
+  to: z.string().trim().min(1),
+  reason: z.string().nullable().optional(),
+}));
+
+export const daemonApiWorkerHandBackReadSchema = lazySchema("daemonApiWorkerHandBackReadSchema", () => passthroughObject({
+  target: z.string(),
+  kind: z.enum(["task", "thread"]),
+  afterSeq: z.number().int().nonnegative(),
+}));
+
+export const daemonApiWorkerStopResponseSchema = lazySchema("daemonApiWorkerStopResponseSchema", () => passthroughObject({
+  worker: z.string(),
+  /** Its first conversation; #22: absent when it held none (then `objects: []`). */
+  object: z.string().optional(),
+  handedBack: z.number().int().nonnegative(),
+  reads: z.array(daemonApiWorkerHandBackReadSchema),
+  /** Its working directory was kept (it held work): the repos that held it and where it is, lines the CLI prints under the answer. */
+  kept: z.string().optional(),
+  /** #22: every conversation that came back with it, `object` first; absent from an older daemon (read `object`). */
+  objects: z.array(z.string()).optional(),
+}));
+
+// ── #22: delegate / undelegate (docs/contracts/worker-holdings.md) ──
+// In the contract from part 4; a daemon answers them from part 6. Until then
+// (and from an older daemon) they answer 404 `No raft worker <verb>.`, which
+// the CLI reads as a daemon without them (workerVerbUnknownText).
+
+/** A task target's record, as the CLI reads it (`tasks/view`), so the daemon knows its source thread (as `start` takes it). */
+export const daemonApiWorkerDelegateTaskSchema = lazySchema("daemonApiWorkerDelegateTaskSchema", () => passthroughObject({
+  target: z.string().trim().min(1),
+  /** Its record's `sourceMessageId`; null: it has none. */
+  sourceMessageId: z.string().nullable(),
+  /** Its title, for the Worker's notice. */
+  title: z.string().nullable().optional(),
+}));
+
+export const daemonApiWorkerDelegateBodySchema = lazySchema("daemonApiWorkerDelegateBodySchema", () => passthroughObject({
+  /** The Worker, by name (`w1`). */
+  worker: z.string().trim().min(1),
+  /** The conversations to hand it, as the parent names them (a thread, a task conversation; with `postOnly`, any conversation). */
+  targets: z.array(z.string().trim().min(1).max(300)).min(1).max(16),
+  /** `--post-only`: it may only post there; the conversations stay the parent's (today's `--also`). */
+  postOnly: z.boolean().optional(),
+  /** `--note`: what the parent says about these, in the Worker's notice. */
+  note: z.string().optional(),
+  /** The records of the task targets (the CLI reads them first); a task target without one is answered `task_record_needed`. */
+  tasks: z.array(daemonApiWorkerDelegateTaskSchema).max(16).optional(),
+}));
+
+/** Why one target was not handed over (`refused` results). A newer daemon may send another code: a reader shows its `error`. */
+export const WORKER_DELEGATE_REFUSAL_CODES = [
+  /** Another Worker of the caller holds it, or a part of it: `holder` names it. */
+  "held",
+  /** Not a thread or a task conversation (a full delegate), or not a conversation at all. */
+  "not_a_conversation",
+  /** The Worker holds WORKER_HOLDINGS_FULL_MAX (or WORKER_HOLDINGS_POST_MAX) already. */
+  "limit",
+  /** The caller cannot read or write it. */
+  "not_found",
+  /** A task target without its record in `tasks`. */
+  "task_record_needed",
+  /** A second conversation while this Computer or its server cannot read holdings (`workerHoldingsGate`). */
+  "upgrade_required",
+] as const;
+export type WorkerDelegateRefusalCode = (typeof WORKER_DELEGATE_REFUSAL_CODES)[number];
+
+/**
+ * What the parent is told is linked to a conversation it handed over (design
+ * §2, tygg's rule: say it, link nothing): a thread's tasks, a task's source
+ * thread. `holder`: the Worker that holds it; null: nobody (the parent's).
+ */
+export const daemonApiWorkerLinkedSchema = lazySchema("daemonApiWorkerLinkedSchema", () => passthroughObject({
+  target: z.string(),
+  relation: z.enum(["task_of_thread", "source_thread"]),
+  holder: z.string().nullable(),
+}));
+
+export const daemonApiWorkerDelegateResultSchema = lazySchema("daemonApiWorkerDelegateResultSchema", () => passthroughObject({
+  /** As the request named it. */
+  target: z.string(),
+  /** `already`: the Worker held it (a retry); nothing changed. */
+  outcome: z.enum(["delegated", "already", "refused"]),
+  /** The conversation as the Worker holds it (canonical); absent when refused. */
+  object: z.string().optional(),
+  mode: z.enum(["full", "post"]).optional(),
+  /** `refused`: why (WORKER_DELEGATE_REFUSAL_CODES). */
+  code: z.string().optional(),
+  /** `refused`: the text the CLI prints for it. */
+  error: z.string().optional(),
+  /** `held`: the Worker that holds it. */
+  holder: z.string().optional(),
+  /** `delegated`: what links to it, for the parent's answer. */
+  linked: z.array(daemonApiWorkerLinkedSchema).optional(),
+}));
+
+export const daemonApiWorkerDelegateResponseSchema = lazySchema("daemonApiWorkerDelegateResponseSchema", () => passthroughObject({
+  worker: z.string(),
+  /** One per target, in the request's order. */
+  results: z.array(daemonApiWorkerDelegateResultSchema),
+  /** Every conversation it holds now (full ones, in the order it took them). */
+  objects: z.array(z.string()),
+  /** Where it may post too (its post-only holdings). */
+  postOnly: z.array(z.string()).optional(),
+}));
+
+export const daemonApiWorkerUndelegateBodySchema = lazySchema("daemonApiWorkerUndelegateBodySchema", () => passthroughObject({
+  worker: z.string().trim().min(1),
+  /** The conversations to take back (full or post-only); the Worker keeps the rest. */
+  targets: z.array(z.string().trim().min(1).max(300)).min(1).max(16),
+}));
+
+export const daemonApiWorkerUndelegateResultSchema = lazySchema("daemonApiWorkerUndelegateResultSchema", () => passthroughObject({
+  target: z.string(),
+  /**
+   * `not_held`: the Worker did not hold it; nothing changed. `refused` (#22, Tenny): it is the Worker's last
+   * full conversation and the server can't show a Worker holding none (`code: upgrade_required`, `error`);
+   * nothing changed.
+   */
+  outcome: z.enum(["undelegated", "not_held", "refused"]),
+  object: z.string().optional(),
+  mode: z.enum(["full", "post"]).optional(),
+  /** `undelegated`, full: messages it had not handled, handed back to the parent. */
+  handedBack: z.number().int().nonnegative().optional(),
+  /** Where to read them (as `stop` answers). */
+  reads: z.array(daemonApiWorkerHandBackReadSchema).optional(),
+  /** `refused`: why (WORKER_DELEGATE_REFUSAL_CODES) and the text the CLI prints. */
+  code: z.string().optional(),
+  error: z.string().optional(),
+}));
+
+export const daemonApiWorkerUndelegateResponseSchema = lazySchema("daemonApiWorkerUndelegateResponseSchema", () => passthroughObject({
+  worker: z.string(),
+  results: z.array(daemonApiWorkerUndelegateResultSchema),
+  /** What it still holds (it keeps running with none). */
+  objects: z.array(z.string()),
+  postOnly: z.array(z.string()).optional(),
+}));
+
+export const daemonApiWorkerReportBodySchema = lazySchema("daemonApiWorkerReportBodySchema", () => passthroughObject({
+  /** `progress`: the Worker's latest line for its parent (replaces the one before, does not wake it). */
+  kind: z.enum(["out_of_scope", "needs_decision", "needs_parent", "progress"]),
+  text: z.string(),
+}));
+
+export const daemonApiWorkerReportResponseSchema = lazySchema("daemonApiWorkerReportResponseSchema", () => passthroughObject({
+  parentHandle: z.string(),
+}));
+
+export const daemonApiWorkerEndBodySchema = lazySchema("daemonApiWorkerEndBodySchema", () => passthroughObject({
+  how: z.enum(["done", "waiting_on", "stopped_by"]),
+  /** `waiting_on` / `stopped_by`: the person, `@alice` or `alice`. */
+  who: z.string().nullable().optional(),
+  text: z.string(),
+  /**
+   * #22 `--object`: give back only this conversation (`done` / `waiting_on`)
+   * and keep running with the rest. An older daemon ignores it and ends the
+   * Worker (its answer has no `objects`).
+   */
+  object: z.string().trim().min(1).max(300).optional(),
+}));
+
+export const daemonApiWorkerEndResponseSchema = lazySchema("daemonApiWorkerEndResponseSchema", () => passthroughObject({
+  /** What came back (its first, for a whole end); #22: absent when it held none. */
+  object: z.string().optional(),
+  /** #22: a whole end, every conversation that came back (sent when not just `object`); `--object`, what it still holds (sent always). */
+  objects: z.array(z.string()).optional(),
+  /** #22 `--object`: true, it gave back only `object` and keeps running. */
+  kept: z.boolean().optional(),
+  parentHandle: z.string(),
+  /** `waiting_on`: the person, `@alice`. */
+  waitingOn: z.string().nullable().optional(),
+  /** `done` with commits not pushed in a repo it worked in: one line the CLI prints under its answer (it still ended). */
+  warning: z.string().optional(),
+}));
+
+/** `raft worker follow <app item>`, from a Worker: the app item (`app:<app>/<ref>`) whose notices come to it while it holds its conversation. */
+export const daemonApiWorkerFollowBodySchema = lazySchema("daemonApiWorkerFollowBodySchema", () => passthroughObject({
+  target: z.string(),
+}));
+
+export const daemonApiWorkerFollowResponseSchema = lazySchema("daemonApiWorkerFollowResponseSchema", () => passthroughObject({
+  /** The app item, as the Worker follows it. */
+  target: z.string(),
+  /** The Worker's own conversation: it follows the item while it holds this. #22: absent when it holds none (it follows it while it runs). */
+  object: z.string().optional(),
+  /** It followed the item already: nothing changed. */
+  already: z.boolean(),
 }));
 
 export const daemonApiProcListResponseSchema = lazySchema("daemonApiProcListResponseSchema", () => passthroughObject({
@@ -480,6 +856,96 @@ export const daemonApiContract = {
     description: "Read the tail of, or what follows an offset in, one of the calling agent's job logs (proc@1).",
     request: { query: daemonApiProcLogsQuerySchema },
     response: { body: daemonApiProcLogsResponseSchema },
+  }),
+  workerStart: route({
+    key: "workerStart",
+    method: "POST",
+    path: "/worker/start",
+    client: { resource: "worker", method: "start" },
+    description: "Worker v1: hand one thread or task conversation of the calling agent to a new Worker on this Computer; answered by the daemon.",
+    request: { body: daemonApiWorkerStartBodySchema },
+    response: { body: daemonApiWorkerStartResponseSchema },
+  }),
+  workerList: route({
+    key: "workerList",
+    method: "GET",
+    path: "/worker/list",
+    client: { resource: "worker", method: "list" },
+    description: "Worker v1: the calling agent's Workers, one row each; answered by the daemon.",
+    request: { query: daemonApiWorkerListQuerySchema },
+    response: { body: daemonApiWorkerListResponseSchema },
+  }),
+  workerRuntimes: route({
+    key: "workerRuntimes",
+    method: "GET",
+    path: "/worker/runtimes",
+    client: { resource: "worker", method: "runtimes" },
+    description: "Worker v1: what the calling agent's Workers can run on (its own runtime, with the models and efforts this Computer lists); answered by the daemon.",
+    request: {},
+    response: { body: daemonApiWorkerRuntimesResponseSchema },
+  }),
+  workerSend: route({
+    key: "workerSend",
+    method: "POST",
+    path: "/worker/send",
+    client: { resource: "worker", method: "send" },
+    description: "Worker v1: tell one of the calling agent's Workers something (it arrives from worker:parent); answered by the daemon.",
+    request: { body: daemonApiWorkerSendBodySchema },
+    response: { body: daemonApiWorkerSendResponseSchema },
+  }),
+  workerStop: route({
+    key: "workerStop",
+    method: "POST",
+    path: "/worker/stop",
+    client: { resource: "worker", method: "stop" },
+    description: "Worker v1: take an object back from the calling agent's Worker; answered by the daemon.",
+    request: { body: daemonApiWorkerStopBodySchema },
+    response: { body: daemonApiWorkerStopResponseSchema },
+  }),
+  workerDelegate: route({
+    key: "workerDelegate",
+    method: "POST",
+    path: "/worker/delegate",
+    client: { resource: "worker", method: "delegate" },
+    description: "#22: hand conversations of the calling agent to one of its Workers (postOnly: let it post there); answered by the daemon, per target. A daemon without it answers 404.",
+    request: { body: daemonApiWorkerDelegateBodySchema },
+    response: { body: daemonApiWorkerDelegateResponseSchema },
+  }),
+  workerUndelegate: route({
+    key: "workerUndelegate",
+    method: "POST",
+    path: "/worker/undelegate",
+    client: { resource: "worker", method: "undelegate" },
+    description: "#22: take conversations back from one of the calling agent's Workers, which keeps the rest; answered by the daemon, per target. A daemon without it answers 404.",
+    request: { body: daemonApiWorkerUndelegateBodySchema },
+    response: { body: daemonApiWorkerUndelegateResponseSchema },
+  }),
+  workerReport: route({
+    key: "workerReport",
+    method: "POST",
+    path: "/worker/report",
+    client: { resource: "worker", method: "report" },
+    description: "Worker v1, from a Worker: a report to its parent's inbox (worker:<name>); the Worker keeps going. Answered by the daemon.",
+    request: { body: daemonApiWorkerReportBodySchema },
+    response: { body: daemonApiWorkerReportResponseSchema },
+  }),
+  workerEnd: route({
+    key: "workerEnd",
+    method: "POST",
+    path: "/worker/end",
+    client: { resource: "worker", method: "end" },
+    description: "Worker v1, from a Worker: end it and give its object back to its parent, with its end item. Answered by the daemon.",
+    request: { body: daemonApiWorkerEndBodySchema },
+    response: { body: daemonApiWorkerEndResponseSchema },
+  }),
+  workerFollow: route({
+    key: "workerFollow",
+    method: "POST",
+    path: "/worker/follow",
+    client: { resource: "worker", method: "follow" },
+    description: "Worker v1, from a Worker: follow an app item (`app:<app>/<ref>`, e.g. the pull request it opened); its notices come to the Worker instead of its parent while the Worker holds its conversation. Answered by the daemon.",
+    request: { body: daemonApiWorkerFollowBodySchema },
+    response: { body: daemonApiWorkerFollowResponseSchema },
   }),
   wakeHintsFetch: route({
     key: "wakeHintsFetch",

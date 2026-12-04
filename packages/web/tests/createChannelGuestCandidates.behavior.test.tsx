@@ -5,7 +5,6 @@ import type { ReactElement } from "react";
 import { MemoryRouter } from "react-router-dom";
 import api from "../src/api/client";
 import CreateChannelDialog from "../src/components/channel/CreateChannelDialog";
-import CreateJointChannelDialog from "../src/components/channel/CreateJointChannelDialog";
 import { useChannelStore } from "../src/store/channelStore";
 import { resetServerFeatureFlagsForTests } from "../src/store/serverFeatureFlags";
 import { useServerStore } from "../src/store/serverStore";
@@ -14,7 +13,8 @@ import { TestIntlProvider } from "./helpers/intl";
 
 // A new channel is never a Guest's bound channel: the server refuses a Guest
 // among its initial members (403 guest_other_channel, #15358), so the create
-// pickers never offer one. Members are offered as before.
+// pickers never offer one. Members are offered as before, on the dialog's
+// second step (people), after Next on the first (details).
 const human = { email: null, description: null, avatarUrl: null, joinedAt: "2026-08-21T00:00:00.000Z" };
 const MEMBERS = [
   { ...human, userId: "user-mei", name: "mei", displayName: "Mei", role: "member" },
@@ -40,6 +40,12 @@ function renderDialog(dialog: ReactElement) {
   );
 }
 
+/** Next on the details step: the people step, where members are picked and the channel is created. */
+async function toPeopleStep() {
+  fireEvent.submit(await screen.findByTestId("create-channel-details"));
+  return screen.findByTestId("create-channel-people");
+}
+
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
@@ -54,10 +60,11 @@ test("Create Channel offers a member but no Guest, and drops a Guest an action c
     <CreateChannelDialog onClose={() => {}} prefilledName="launch-plan" prefilledHumanIds={["user-mei", "user-gus"]} />,
   );
 
+  const people = await toPeopleStep();
   await screen.findByText("Mei");
   assert.ok(screen.queryByText("Gus") === null, "the Guest is not offered");
 
-  fireEvent.submit(screen.getByTestId("create-channel-details"));
+  fireEvent.submit(people);
   await waitFor(() => assert.equal(createChannel.mock.calls.length, 1));
   const [, , opts] = createChannel.mock.calls[0] as unknown as [string, string | undefined, { userIds: string[] }];
   assert.deepEqual(opts.userIds, ["user-mei"], "the prefilled Guest is not sent");
@@ -74,8 +81,9 @@ test("Create Channel sends no prefilled id it can't resolve to a loaded member, 
     <CreateChannelDialog onClose={() => {}} prefilledName="launch-plan" prefilledHumanIds={["user-mei", "user-gus"]} />,
   );
 
+  const people = await toPeopleStep();
   await screen.findByText("Mei");
-  fireEvent.submit(screen.getByTestId("create-channel-details"));
+  fireEvent.submit(people);
   await waitFor(() => assert.equal(createChannel.mock.calls.length, 1));
   assert.deepEqual(sentUserIds(createChannel), ["user-mei"], "the unresolved Guest is not sent");
 });
@@ -86,17 +94,10 @@ test("Create Channel keeps an action card's prefill until members load, then sen
     <CreateChannelDialog onClose={() => {}} prefilledName="launch-plan" prefilledHumanIds={["user-mei", "user-gus"]} />,
   );
 
+  const people = await toPeopleStep();
   act(() => useServerStore.setState({ members: MEMBERS } as never));
   await screen.findByText("Mei");
-  fireEvent.submit(screen.getByTestId("create-channel-details"));
+  fireEvent.submit(people);
   await waitFor(() => assert.equal(createChannel.mock.calls.length, 1));
   assert.deepEqual(sentUserIds(createChannel), ["user-mei"], "the late-loaded member is sent, the Guest is not");
-});
-
-test("Create Joint Channel offers a member but no Guest", async () => {
-  setup();
-  renderDialog(<CreateJointChannelDialog onClose={() => {}} />);
-
-  await screen.findByText("Mei");
-  assert.ok(screen.queryByText("Gus") === null, "the Guest is not offered");
 });

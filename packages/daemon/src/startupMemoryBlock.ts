@@ -2,6 +2,7 @@ import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { APPROX_PROMPT_BYTES_PER_TOKEN, RECOMMENDED_MEMORY_MD_BYTES, STARTUP_MEMORY_BLOCK_BUDGET_TOKENS, type AxSurfaceText } from "@botiverse/raft-shared";
 import { axSurface, axSurfaceLiteral, composeAxSurfaces } from "./agentRuntimeInput";
+import { escapePanelBlockTags } from "./wakeBriefingPanel";
 
 /**
  * Startup memory block (RFC 070 §6 follow-up): inject the head of the agent's
@@ -99,7 +100,9 @@ export const formatStartupMemoryBlock = axSurface(
     const attrs = truncated
       ? `size="${kb(input.sizeBytes)}" tokens="~${approxTokens(input.content)}" shown="first ${kb(shownBytes)}" note="read the file for the rest"`
       : `size="${kb(input.sizeBytes)}" complete="true" note="no need to re-read MEMORY.md unless you change it"`;
-    return [`<memory-index file="MEMORY.md" ${attrs}>`, head.trimEnd(), "</memory-index>"].join("\n");
+    // The body is the agent's file, shown as written except for Raft's own
+    // block tags: it can't close this block or open another one.
+    return [`<memory-index file="MEMORY.md" ${attrs}>`, escapePanelBlockTags(head.trimEnd()), "</memory-index>"].join("\n");
   },
   {
     examples: [{

@@ -1,5 +1,4 @@
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 /**
  * Selection contract for `listUndismissedForUser` after the 2026-08-07 change:
  * the OLDEST still-live announcement the user has not finished reading wins.
@@ -16,10 +15,6 @@ import { eq } from "drizzle-orm";
 import { announcements, users } from "../db/schema";
 import { createDraft, updateDraft, publishDraft, listAdminAnnouncements, dismiss, listUndismissedForUser, publish } from "./announcementService";
 
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 const FAMILY = "30000000-0000-4000-8000-00000000000a";
 

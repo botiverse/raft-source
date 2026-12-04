@@ -546,6 +546,29 @@ test("a draft's images are its author's alone until the review posts them; submi
   assert.equal((await getDb().select().from(artifactCommentDrafts).where(eq(artifactCommentDrafts.itemId, world.site))).length, 0);
 });
 
+test("sending one draft on its own (#421) moves only that draft's images to the posted comment while other drafts' images stay private on their drafts", async ({ app, seed }) => {
+  const world = await seedWorld(seed, app);
+  const img1 = (await webUpload(app, world.who.reader, world.site, testPng("send-one-1"))).body;
+  const img2 = (await webUpload(app, world.who.reader, world.site, testPng("send-one-2"))).body;
+  const d1 = (await web(app, "POST", artifactWebPaths.reviewDrafts(world.site), world.who.reader, comment([img1.fileId], []))).body.draft;
+  const d2 = (await web(app, "POST", artifactWebPaths.reviewDrafts(world.site), world.who.reader, comment([img2.fileId], [text("keep second")]))).body.draft;
+
+  const sent = await web(app, "POST", artifactWebPaths.reviewDraftSend(world.site, d1.id), world.who.reader);
+  assert.equal(sent.status, 201, JSON.stringify(sent.body));
+  assert.deepEqual(sent.body.comment.images, [img1]);
+
+  const row1 = (await fileRow(img1.fileId))!;
+  const row2 = (await fileRow(img2.fileId))!;
+  assert.deepEqual([row1.state, row1.parent], ["claimed", `comment:${sent.body.comment.id}`]);
+  assert.deepEqual([row2.state, row2.parent], ["claimed", `draft:${d2.id}`]);
+
+  assert.equal((await webRead(app, world.who.owner, world.site, img1.fileId)).status, 200);
+  assert.equal((await agentRead(app, world.keys.a, world.site, img1.fileId)).status, 200);
+  assert.equal((await webRead(app, world.who.owner, world.site, img2.fileId)).status, 404, "remaining draft's image stays private");
+  assert.equal((await agentRead(app, world.keys.a, world.site, img2.fileId)).status, 404);
+  assert.equal((await webRead(app, world.who.reader, world.site, img2.fileId)).status, 200);
+});
+
 test("a draft takes only the author's unused uploads to this Artifact (nothing saved otherwise); deleting it, discarding all and the expiry purge let its images go", async ({ app, seed }) => {
   const world = await seedWorld(seed, app);
   const upload = async (name: string) => (await webUpload(app, world.who.reader, world.site, testPng(name))).body;

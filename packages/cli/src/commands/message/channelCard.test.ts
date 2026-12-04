@@ -1,6 +1,6 @@
-// The channel card on `message read` (passive resource "channel", policy
-// "once"; glimpse G1): first read of a channel in a model context, and the
-// first read after the card changed.
+// The channel card on `message read` and `inbox read` (passive resource
+// "channel", policy "once"; glimpse G1): first read of a channel, or of a
+// thread in it, in a model context, and the first read after the card changed.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -15,6 +15,7 @@ import type { CliIo } from "../../core/io";
 import { recordChannelCardShown } from "../../ax/channelCard";
 import { readObservation } from "../../state/agentLedger";
 import { readPassiveRenderCountsForTest } from "../../state/passiveRenderCountsTestReader";
+import { inboxReadCommand } from "../inbox/read";
 import { messageReadCommand } from "./read";
 
 const AGENT = "agent-channel-card";
@@ -104,6 +105,38 @@ async function read(channelCard: unknown, opts: { failStdout?: boolean; target?:
   return stdout.join("");
 }
 
+async function inboxRead(channelCard: unknown, target = "#ops"): Promise<string> {
+  const stdout: string[] = [];
+  const io: CliIo = {
+    stdout: { write: (chunk: string | Uint8Array) => { stdout.push(String(chunk)); return true; } },
+    stderr: { write: () => true },
+  };
+  const ctx = createCommandContext({
+    io,
+    loadAgentContext: () => agentContext,
+    createApiClient: () => ({
+      request: async (): Promise<ApiResponse<unknown>> => ({
+        ok: true,
+        status: 200,
+        error: null,
+        data: {
+          target,
+          kind: "conversation",
+          entries: [{ seq: 1, message_id: "00000001-1111-4222-8333-444455556666", channel_type: "channel", channel_name: "ops", timestamp: "2026-10-15T00:00:00.000Z", sender_type: "human", sender_name: "ana", content: "hi" }],
+          unreadBefore: 1,
+          remaining: 0,
+          remainingCapped: false,
+          consumed: true,
+          nextCursor: null,
+          ...(channelCard ? { channel_card: channelCard } : {}),
+        },
+      }),
+    }) as never,
+  });
+  await inboxReadCommand.handler(ctx, { target });
+  return stdout.join("");
+}
+
 test("passive AX off, no context signal, or no card from the Server: the read is unchanged", async () => {
   context(null);
   assert.ok(!(await read(card())).includes("Channel #ops"));
@@ -122,6 +155,34 @@ test("the first read in a context carries the card first; later reads do not", a
   assert.ok(!(await read(card(), { target: "#ops:1a2b3c4d" })).includes("Channel #ops"));
   // Keyed by the channel ref, the base of every target in it, so a send can find it.
   assert.equal(readObservation(AGENT, "channel", "#ops")?.contextId, "ctx-A");
+});
+
+test("a thread read first in a context carries its parent channel's card once; the channel read after it does not repeat it", async () => {
+  context("ctx-A");
+  const first = await read(card(), { target: "#ops:1a2b3c4d" });
+  assert.ok(first.startsWith(CARD_LINE), first);
+  assert.ok(!(await read(card(), { target: "#ops:1a2b3c4d" })).includes("Channel #ops"));
+  assert.ok(!(await read(card(), { target: "#ops:5e6f7a8b" })).includes("Channel #ops"));
+  assert.ok(!(await read(card())).includes("Channel #ops"));
+});
+
+test("inbox read carries the card like message read: once per context, shared with message read, for a channel or a thread in it", async () => {
+  context("ctx-A");
+  const first = await inboxRead(card());
+  assert.ok(first.startsWith(CARD_LINE), first);
+  assert.ok(!(await inboxRead(card())).includes("Channel #ops"));
+  assert.ok(!(await inboxRead(card(), "#ops:1a2b3c4d")).includes("Channel #ops"));
+  assert.ok(!(await read(card())).includes("Channel #ops"));
+  assert.equal(readObservation(AGENT, "channel", "#ops")?.contextId, "ctx-A");
+  // A new context starts over, and a thread's inbox read is enough to show it.
+  context("ctx-B");
+  assert.ok((await inboxRead(card(), "#ops:1a2b3c4d")).startsWith(CARD_LINE));
+  assert.ok(!(await read(card(), { target: "#ops:1a2b3c4d" })).includes("Channel #ops"));
+  // Passive AX off or no card from the Server: unchanged.
+  context("ctx-C", { passiveAx: false });
+  assert.ok(!(await inboxRead(card())).includes("Channel #ops"));
+  context("ctx-D");
+  assert.ok(!(await inboxRead(undefined)).includes("Channel #ops"));
 });
 
 test("a changed card comes again, marked as changed; a new context starts over", async () => {

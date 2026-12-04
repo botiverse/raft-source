@@ -3,6 +3,7 @@ import type { KeyboardEvent, MouseEvent as ReactMouseEvent } from "react";
 import { useIntl } from "react-intl";
 import { ImageOff, RefreshCw, TriangleAlert, X } from "lucide-react";
 import {
+  Badge,
   Button,
   ComposerAttachment,
   ComposerAttachmentFailedOverlay,
@@ -11,12 +12,13 @@ import {
   ComposerAttachments,
   ComposerAttachmentUploadProgressBar,
 } from "@botiverse/raft-ui";
-import type { ArtifactCommentImage, ArtifactId, ObjectFileId } from "@botiverse/raft-shared";
+import type { ArtifactActor, ArtifactCommentImage, ArtifactId, ObjectFileId } from "@botiverse/raft-shared";
 
 import Tooltip from "../../components/ui/Tooltip";
 import { useImageLightboxStore } from "../../store/imageLightboxStore";
 import type { LightboxImage } from "../../store/imageLightboxStore";
 import { transparentImageBackgroundClass } from "../../utils/imagePreviewStyles";
+import { actorKey, mentionToken } from "./artifactComments";
 import { commentImageName, commentImageProblem } from "./artifactCommentImageText";
 import { useCommentImageUrls } from "./artifactCommentImageUrls";
 import type { CommentImageItem } from "./useCommentImageAttachments";
@@ -200,5 +202,31 @@ export function KeptCommentImages({ artifactId, images }: { artifactId: Artifact
         })}
       </ComposerAttachments>
     </div>
+  );
+}
+
+/** Selected `@mention` chips under the comment box (`aria-invalid` when refused by `MENTION_NOT_VISIBLE`). */
+export function CommentMentionChips({ mentioned, invalid }: { mentioned: readonly ArtifactActor[]; invalid: ReadonlySet<string> | null }) {
+  const { formatMessage } = useIntl();
+  if (mentioned.length === 0) return null;
+  return (
+    <ul className="flex flex-wrap gap-1" aria-label={formatMessage({ id: "artifacts.comments.mentionsLabel" })} data-testid="artifact-comment-mentions">
+      {mentioned.map((actor) => {
+        const bad = invalid?.has(actorKey(actor)) ?? false;
+        return (
+          <li key={actorKey(actor)}>
+            <Badge
+              appearance="soft"
+              variant={bad ? "danger" : "muted"}
+              aria-invalid={bad || undefined}
+              data-testid={`artifact-mention-chip-${actor.id}`}
+              data-invalid={bad || undefined}
+            >
+              {mentionToken(actor)}
+            </Badge>
+          </li>
+        );
+      })}
+    </ul>
   );
 }

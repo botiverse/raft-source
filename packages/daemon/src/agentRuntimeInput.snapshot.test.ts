@@ -1,6 +1,6 @@
-import { agentInboxItemRowFromPendingTarget, agentInboxReadCommand, ATTENTION_HINT_COPY_VERSION, ATTENTION_HINT_SCHEMA, formatAgentInboxItemRow, type AgentMessage } from "@botiverse/raft-shared";
+import { agentInboxItemRowFromPendingTarget, agentInboxReadCommand, ATTENTION_HINT_COPY_VERSION, ATTENTION_HINT_SCHEMA, formatAgentInboxItemRow, groupAgentInboxRows, layoutAgentInboxRowGroups, type AgentMessage } from "@botiverse/raft-shared";
 import { projectAgentInboxLatestPreviews, projectAgentInboxSnapshot, projectAgentInboxWholePreviewMessages } from "./agentInboxProjection";
-import { exampleMessage } from "./axExampleFixtures";
+import { EXAMPLE_T, exampleMessage } from "./axExampleFixtures";
 import { getDriver } from "./drivers/index";
 import {
   formatBoundedStartupUnreadSuffix,
@@ -173,7 +173,7 @@ test("inbox notice previews the latest message of a target, never an older one",
 // RFC 081 D16: the wake-up notice and `raft inbox check` render rows through
 // one formatter. The flag (`inboxItems`) decides; off or absent, nothing moves.
 const d16Messages = [
-  { ...exampleMessage, mentioned: true, content: "can you review the rollout plan before noon? it is long enough to be cut off in the preview line here" },
+  { ...exampleMessage, mentioned: true, personal_mention: true, content: "can you review the rollout plan before noon? it is long enough to be cut off in the preview line here" },
   { ...exampleMessage, message_id: "55555555-6666-7777-8888-999999999999", seq: 101, channel_type: "dm", channel_name: "richard", content: "hey" },
   { ...exampleMessage, message_id: "aaaabbbb-0000-0000-0000-000000000000", seq: 102, channel_type: "thread", channel_name: "thread-aaaabbbb", parent_channel_name: "general", parent_channel_type: "channel", content: "thread reply" },
   { ...exampleMessage, message_id: "ccccdddd-0000-0000-0000-000000000000", seq: 103, channel_type: "thread", channel_name: "thread-ccccdddd", parent_channel_name: "general", parent_channel_type: "channel", task_conversation_number: 7, content: "task update" },
@@ -204,30 +204,37 @@ test("[D16] inboxItems off or absent: the wake-up notice is byte for byte the no
 });
 
 test("[D16] inboxItems on: wake-up rows come from the shared formatter with `raft inbox read`, as `raft inbox check` prints the same rows", () => {
-  const notice = formatInboxUpdateRuntimeInput(d16Messages, directDriver, 7, inboxUpdateRenderOptions({ inboxItems: true }));
+  // Every message is a person's, at EXAMPLE_T: the DM and the mention have a person waiting, and come first.
+  const waitingNowMs = Date.parse(EXAMPLE_T) + 72 * 60_000;
+  const notice = formatInboxUpdateRuntimeInput(d16Messages, directDriver, 7, inboxUpdateRenderOptions({ inboxItems: true }, waitingNowMs));
   expect(notice).toBe([
     "[Raft inbox notice:",
-    "Inbox update: 7 messages pending your read across all conversations; 4 changed targets",
+    "Inbox update: 7 messages pending your read across all conversations; 4 changed targets; people are waiting on you in 2 conversations",
+    "Waiting on you, longest first:",
+    "#general · waiting 1h 12m · 1 unread · mentions you · latest @richard",
+    "  \"can you review the rollout plan before noon?…\" (truncated preview)",
+    "  read: raft inbox read --target \"#general\"",
+    "dm:@richard · waiting 1h 12m · 1 unread · latest @richard",
+    "  \"hey\" (preview)",
+    "  read: raft inbox read --target \"dm:@richard\"",
+    "Everything else, newest first:",
     "task #general:#7 · 1 unread · latest @richard",
     "  \"task update\" (preview)",
     "  read: raft inbox read --target \"#general:#7\"",
     "#general:aaaabbbb · 1 unread · latest @richard",
     "  \"thread reply\" (preview)",
     "  read: raft inbox read --target \"#general:aaaabbbb\"",
-    "dm:@richard · 1 unread · latest @richard",
-    "  \"hey\" (preview)",
-    "  read: raft inbox read --target \"dm:@richard\"",
-    "#general · 1 unread · mentions you · latest @richard",
-    "  \"can you review the rollout plan before noon?…\" (truncated preview)",
-    "  read: raft inbox read --target \"#general\"",
     "]",
   ].join("\n"));
 
-  // The same row data through the same formatter, as `raft inbox check` builds it for a
-  // daemon-pending target.
+  // The same row data through the same formatter and the same order, as `raft inbox check`
+  // builds it for a daemon-pending target.
   const rows = projectAgentInboxSnapshot(d16Messages);
   const previews = projectAgentInboxLatestPreviews(d16Messages);
-  const checkRows = rows.flatMap((row) => formatAgentInboxItemRow(agentInboxItemRowFromPendingTarget(row, previews.get(row.target), { as: "unread" }), { inboxRead: true }));
+  const checkRows = layoutAgentInboxRowGroups(
+    groupAgentInboxRows(rows.map((row) => agentInboxItemRowFromPendingTarget(row, previews.get(row.target), { as: "unread" }))),
+    (row) => formatAgentInboxItemRow(row, { inboxRead: true, waitingNowMs }),
+  );
   const noticeLines = notice.split("\n");
   expect(noticeLines.slice(2, 2 + checkRows.length)).toEqual(checkRows);
   for (const row of rows) expect(notice).toContain(`  read: ${agentInboxReadCommand(row.target, { inboxRead: true })}`);
@@ -269,6 +276,7 @@ test("[D16] inboxItems off: a wake-up with a first msg, attention hint and non-m
 });
 
 test("[D16] inboxItems on: the wake-up rows keep the non-member guidance and print the attention hint as a sentence and its command", () => {
+  // `mentioned` without `personal_mention` (a task assignment, or an older Server): no wait.
   expect(formatInboxUpdateRuntimeInput(d16DetailMessages, directDriver, 1, inboxUpdateRenderOptions({ inboxItems: true }))).toBe([
     "[Raft inbox notice:",
     "Inbox update: 1 message pending your read across all conversations; 1 changed target",
@@ -378,6 +386,64 @@ test("[RFC 081] an app row's preview is its latest event's summary, only when th
   expect(projectAgentInboxWholePreviewMessages(appItemMessages).map((message) => message.seq)).toEqual([100]);
   const empty = formatInboxUpdateRuntimeInput([appEvent(401, "app:stamp/pr-9", "Third-party notification: \n(The app attached data, not shown.)")], directDriver, 1, { inboxItems: true });
   expect(empty).toContain("app:stamp/pr-9 · 1 unread\n  read: raft inbox read --target \"app:stamp/pr-9\"");
+});
+
+// RFC 081 §15.3 (#proj-apps:#101): where the wake rules are on the Server pushes
+// `third_party_event.inbox_item_row`, and the wake-up draws the Topic row
+// `inbox check` lists, through the one shared formatter (D16).
+function withPushedRow(message: AgentMessage, row: NonNullable<NonNullable<AgentMessage["third_party_event"]>["inbox_item_row"]>): AgentMessage {
+  return { ...message, third_party_event: { ...message.third_party_event!, inbox_item_row: row } };
+}
+
+const topicMessages: AgentMessage[] = [
+  withPushedRow(appEvent(501, "app:stamp/pr-123", "Third-party notification: review requested by Tenny"), { title: "review requested", title_truncated: false, object_title: "PR-123 fix login redirect", object_title_truncated: false, followed_again: true }),
+  withPushedRow(appEvent(502, "app:stamp/pr-123", "Third-party notification: 3 of 120 tests failed"), { title: "checks failed: unit-fast", title_truncated: true }),
+  withPushedRow(appEvent(503, "app:stamp", "Third-party notification: weekly summary generated"), { title: "weekly summary generated", title_truncated: false }),
+];
+
+test("[RFC 081 §15.3] the wake-up's App rows: the Topic's name, the latest title and N unread; the catch-all row is the App's name", () => {
+  expect(formatInboxUpdateRuntimeInput(topicMessages, directDriver, 3, inboxUpdateRenderOptions({ inboxItems: true }))).toBe([
+    "[Raft inbox notice:",
+    "Inbox update: 3 messages pending your read across all conversations; 2 changed targets",
+    "app:stamp · 1 unread · Stamp · \"weekly summary generated\"",
+    "  read: raft inbox read --target \"app:stamp\"",
+    "app:stamp/pr-123 · 2 unread · Stamp · PR-123 fix login redirect · \"checks failed: unit-fast…\"",
+    "  read: raft inbox read --target \"app:stamp/pr-123\"",
+    "]",
+  ].join("\n"));
+  // Without the pushed rows (the flag off, or an older Server): the notice from before, byte for byte.
+  const before = topicMessages.map((message) => {
+    const { inbox_item_row: _dropped, ...event } = message.third_party_event!;
+    return { ...message, third_party_event: event };
+  });
+  expect(formatInboxUpdateRuntimeInput(before, directDriver, 3, inboxUpdateRenderOptions({ inboxItems: true }))).toBe([
+    "[Raft inbox notice:",
+    "Inbox update: 3 messages pending your read across all conversations; 2 changed targets",
+    "app:stamp · 1 unread",
+    "  \"weekly summary generated\" (preview)",
+    "  read: raft inbox read --target \"app:stamp\"",
+    "app:stamp/pr-123 · 2 unread",
+    "  \"3 of 120 tests failed\" (preview)",
+    "  read: raft inbox read --target \"app:stamp/pr-123\"",
+    "]",
+  ].join("\n"));
+});
+
+test("[RFC 081 §15.10 note 4] the wake-up names unfollow / mute and says \"followed again\" only when the Server says the agent's CLI has those commands", () => {
+  const withCommands = topicMessages.map((message) => withPushedRow(message, { ...message.third_party_event!.inbox_item_row!, choice_commands: true }));
+  expect(formatInboxUpdateRuntimeInput(withCommands, directDriver, 3, inboxUpdateRenderOptions({ inboxItems: true }))).toBe([
+    "[Raft inbox notice:",
+    "Inbox update: 3 messages pending your read across all conversations; 2 changed targets",
+    "app:stamp · 1 unread · Stamp · \"weekly summary generated\"",
+    "  read: raft inbox read --target \"app:stamp\"",
+    "  mute: raft inbox mute --target \"app:stamp\"",
+    "app:stamp/pr-123 · 2 unread · Stamp · PR-123 fix login redirect · followed again · \"checks failed: unit-fast…\"",
+    "  read: raft inbox read --target \"app:stamp/pr-123\"",
+    "  unfollow: raft thread unfollow --target \"app:stamp/pr-123\"",
+    "]",
+  ].join("\n"));
+  const closed = withPushedRow(appEvent(601, "app:stamp/pr-9", "Third-party notification: merged"), { title: "merged into staging", title_truncated: false, object_title: "PR-9 bump deps", object_title_truncated: false, object_state: "closed" });
+  expect(formatInboxUpdateRuntimeInput([closed], directDriver, 1, { inboxItems: true })).toContain("app:stamp/pr-9 · 1 unread · Stamp · PR-9 bump deps · closed · \"merged into staging\"\n");
 });
 
 test("#proj-runtime:#80: formatInterruptedTurnNote covers all three continuity modes and unread catch-up drops its unconditional stop", () => {

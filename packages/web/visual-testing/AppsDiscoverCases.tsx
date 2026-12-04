@@ -2,6 +2,7 @@ import { useMemo } from "react";
 import type { MarketplaceListing, MarketplaceListingId, McpAppListItem } from "@botiverse/raft-shared";
 import api from "../src/api/client";
 import { IntegrationsSection } from "../src/features/apps/IntegrationsSection";
+import { AppsRowHarness } from "./AppsRowHarness";
 import { MARKETPLACE_LISTINGS_PATH } from "../src/features/apps/discoverListings";
 import type { MarketplaceOAuthClientRecord } from "../src/features/apps/connected-apps/oauthClientRecords";
 import { forgetMarketplaceRecords } from "../src/lib/marketplaceRecords";
@@ -18,7 +19,8 @@ import fixtureData from "../../visual-testing/shared/fixtureData.json";
 // following the same link: members have no Discover (R15), so the page
 // shows Yours alone, read-only, with no scope switch.
 // `detail`: the owner opened Retro Board, a Raft App not added (A2): its
-// details with Add at the head's top right. `service-detail`: the owner
+// details (the page's side panel) with Add under its name; `detail.expand`:
+// the same with the panel's Expand pressed. `service-detail`: the owner
 // opened Linear, a connected service not added (R40): description, who makes
 // it and Information, no Tools. `install-confirm`: the owner pressed Retro
 // Board's Add on its card: its install confirmation (MarketplaceInstallConfirm),
@@ -34,6 +36,7 @@ export const APPS_DISCOVER_CASE_IDS: readonly string[] = [
   "screens.apps.discover.member-no-discover.narrow",
   "screens.apps.discover.detail",
   "screens.apps.discover.detail.narrow",
+  "screens.apps.discover.detail.expand",
   "screens.apps.discover.service-detail",
   "screens.apps.discover.service-detail.dark",
   "screens.apps.discover.service-detail.narrow",
@@ -200,8 +203,11 @@ export function AppsDiscoverCase({ caseId, primeShell }: { caseId: string; prime
   // The whole window: the page fills it, as it fills the app shell's main column.
   return (
     <main className="h-dvh bg-layer-canvas p-0 font-display text-foreground">
-      <div data-visual-case={caseId} className="flex h-full w-full flex-col overflow-hidden">
-        <IntegrationsSection variant="page" />
+      <div data-visual-case={caseId} className="flex h-full w-full overflow-hidden">
+        {/* In MainLayout's row, where an App's details are a column beside the list. */}
+        <AppsRowHarness>
+          <IntegrationsSection variant="page" />
+        </AppsRowHarness>
       </div>
     </main>
   );

@@ -1,0 +1,79 @@
+{
+  "suite": "daily-raft-pages",
+  "description": "Focused regression collection for Raft Web non-home core pages (Tasks, Activity, Artifacts, Computers, Members, Saved) and Tasks pull-up pagination.",
+  "defaults": {
+    "fixture": "bench-v1",
+    "browser": "local",
+    "origin": "https://raft-app-staging.botiverse.dev"
+  },
+  "steps": [
+    {
+      "id": "pages-cold",
+      "command": "load",
+      "args": [
+        "--project",
+        "raft-web",
+        "--env",
+        "staging",
+        "--origin",
+        "{{origin}}",
+        "--browser",
+        "{{browser}}",
+        "--state",
+        "cold",
+        "--runs",
+        "5",
+        "--out",
+        "{{outDir}}/pages-cold.json"
+      ],
+      "collectJsonl": true
+    },
+    {
+      "id": "pages-repeat",
+      "command": "load",
+      "args": [
+        "--project",
+        "raft-web",
+        "--env",
+        "staging",
+        "--origin",
+        "{{origin}}",
+        "--browser",
+        "{{browser}}",
+        "--state",
+        "repeat",
+        "--runs",
+        "3",
+        "--out",
+        "{{outDir}}/pages-repeat.json"
+      ],
+      "collectJsonl": true
+    },
+    {
+      "id": "tasks-paginate",
+      "command": "paginate",
+      "args": [
+        "--preset",
+        "tasks-all",
+        "--origin",
+        "{{origin}}",
+        "--fixture",
+        "{{fixture}}",
+        "--browser",
+        "{{browser}}",
+        "--runs",
+        "3",
+        "--steps",
+        "3",
+        "--trace",
+        "--project",
+        "raft-web",
+        "--env",
+        "staging",
+        "--out",
+        "{{outDir}}/tasks-paginate.json"
+      ],
+      "collectJsonl": true
+    }
+  ]
+}

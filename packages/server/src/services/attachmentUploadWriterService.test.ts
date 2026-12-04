@@ -1,5 +1,4 @@
-import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
+import { dbTestEveryCase as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
@@ -24,10 +23,6 @@ import {
   resetStorageForTests,
 } from "./storageService";
 
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 class InspectingStorage implements StorageBackend {
   readonly puts: string[] = [];
@@ -55,7 +50,6 @@ function deferred() {
 }
 
 async function fixture() {
-  await openTestDatabase("pglite://");
   const [owner] = await getDb().insert(users).values({
     email: `transfer-writer-${randomUUID()}@slock.test`,
     name: `transfer-writer-${randomUUID().slice(0, 8)}`,

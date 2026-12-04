@@ -24,13 +24,16 @@ import {
   PanelTitle,
   Text,
   ScrollArea,
+  BannerTitle,
+  helperText,
 } from "@botiverse/raft-ui";
 import { CommentCard, CommentCardMeta } from "@botiverse/raft-ui/wip";
 import type { ArtifactActor, ArtifactComment, ArtifactCommentDraft, ArtifactCommentDraftId, ArtifactReviewRejected, ArtifactWillNotify } from "@botiverse/raft-shared";
 
 import ConfirmDialog from "../../components/ConfirmDialog";
 import Tooltip from "../../components/ui/Tooltip";
-import { requestFocus } from "../../utils/focusRequest";
+import { requestFocus, watchFocusIntent } from "../../utils/focusRequest";
+import { animationFramesOf } from "../../utils/ownerDocument";
 import { DraftPlace } from "./ArtifactActorParts";
 import { ArtifactCommentText } from "./ArtifactCommentText";
 import { ArtifactCommentGallery } from "./ArtifactCommentGallery";
@@ -40,48 +43,15 @@ import type { ArtifactCommentBoxBatch } from "./ArtifactCommentBox";
 import { useArtifactComments } from "./ArtifactCommentsContext";
 import { useArtifactReview } from "./ArtifactReviewContext";
 import type { ArtifactReviewProblem } from "./ArtifactReviewContext";
-import { actorKey, draftFromBody, mergeWillNotify, shortQuote } from "./artifactComments";
+import { DRAFT_LINE_END_BUTTON } from "./artifactCommentLineButton";
+import { draftFromBody, mergeWillNotify, shortQuote } from "./artifactComments";
 import { draftExcerpt, useDeleteDraft } from "./artifactDraftDelete";
 import { draftDrawn } from "./artifactRestoredFocus";
 import { artifactSource } from "./artifactSource";
-import { draftDaysLeft, draftExpiresSoon } from "./artifactReviewDrafts";
+import { draftDaysLeft, draftExpiresSoon, draftReason } from "./artifactReviewDrafts";
 import { artifactActorName } from "./artifactFacts";
-import { formatNameList } from "./artifactNameList";
 import { willNotifyText } from "./artifactWillNotify";
-
-/**
- * Why the server refused this draft, as a person reads it: the code, with its typed details
- * (ArtifactReviewRejected). A mention refused names who, by the names the draft shows (never ids),
- * as the single-comment box says it.
- */
-function draftReason(rejection: ArtifactReviewRejected, draft: ArtifactCommentDraft, intl: IntlShape): string {
-  const { formatMessage } = intl;
-  switch (rejection.code) {
-    case "MENTION_NOT_VISIBLE": {
-      const refused = new Set(rejection.details.actors.map(actorKey));
-      const names = [...new Set(draft.body.flatMap((part) => (part.type === "mention" && refused.has(actorKey(part.actor)) ? [part.actor.displayName] : [])))];
-      return names.length > 0
-        ? formatMessage({ id: "artifacts.comments.errorMentionNotVisible" }, { names: formatNameList(intl, names), count: names.length })
-        : formatMessage({ id: "artifacts.review.rejected.mentionNotVisible" });
-    }
-    case "FIELD_TOO_LONG":
-      return rejection.details.field === "body"
-        ? formatMessage({ id: "artifacts.review.rejected.tooLong" }, { limit: rejection.details.limit })
-        : formatMessage({ id: "artifacts.review.rejected.invalid" });
-    case "TOO_MANY_MENTIONS":
-      return formatMessage({ id: "artifacts.review.rejected.tooManyMentions" }, { limit: rejection.details.limit });
-    case "FILE_NOT_FOUND":
-      return formatMessage({ id: "artifacts.review.rejected.fileNotFound" });
-    case "VERSION_NOT_FOUND":
-      return formatMessage({ id: "artifacts.review.rejected.versionNotFound" });
-    case "COMMENT_NOT_FOUND":
-      return formatMessage({ id: "artifacts.review.rejected.replyParentGone" });
-    case "INVALID_PATH":
-    case "INVALID_REQUEST":
-      // What the draft keeps no longer passes as a comment (the rules tightened since it was saved).
-      return formatMessage({ id: "artifacts.review.rejected.invalid" });
-  }
-}
+import { ON_SHEET_SURFACE_CLASS } from "./artifactSheetSurface";
 
 /** C beside the content (desktop), in the comment list's place. */
 export default function ArtifactReviewPanel() {
@@ -157,6 +127,26 @@ function ReviewContent({ sheet = false }: { sheet?: boolean }) {
   }, [focus]);
   const submitReview = review?.submit;
   const submit = useCallback(() => { void submitReview?.(); }, [submitReview]);
+  const sendOne = useCallback((sent: ArtifactCommentDraft) => {
+    const list = review?.drafts ?? [];
+    const at = list.findIndex((d) => d.id === sent.id);
+    const next = list[at + 1] ?? list[at - 1] ?? null;
+    const wanted = watchFocusIntent(() => regionRef.current);
+    void review?.sendDraft?.(sent.id).then((ok) => {
+      if (!ok || !next) {
+        wanted();
+        return;
+      }
+      // Wait a frame for setSubmitting(false) to commit so next's Edit button is no longer disabled when focused.
+      animationFramesOf(regionRef.current?.ownerDocument).requestAnimationFrame(() => {
+        if (!wanted()) return;
+        requestFocus(
+          () => regionRef.current?.querySelector<HTMLElement>(`[data-draft-id="${CSS.escape(next.id)}"] [data-testid='artifact-review-draft-edit']`) ?? regionRef.current,
+          { reason: "async" },
+        );
+      });
+    });
+  }, [review]);
   const discard = useCallback(async () => {
     await review?.discardAll();
   }, [review]);
@@ -175,7 +165,7 @@ function ReviewContent({ sheet = false }: { sheet?: boolean }) {
       aria-labelledby={headingId}
       tabIndex={-1}
       aria-busy={submitting || undefined}
-      className={`flex min-h-0 flex-col bg-layer-card outline-none ${sheet ? "flex-1" : "size-full"}`}
+      className={`flex min-h-0 flex-col bg-layer-card outline-none ${ON_SHEET_SURFACE_CLASS} ${sheet ? "flex-1" : "size-full"}`}
       data-testid="artifact-review-panel"
     >
       <PanelHeader>
@@ -211,7 +201,7 @@ function ReviewContent({ sheet = false }: { sheet?: boolean }) {
       <ScrollArea tabIndex={-1} className="min-h-0 flex-1" contentClassName="flex flex-col gap-2 px-3 py-3" data-testid="artifact-review-list">
         {review.draftsFailed ? (
           <Banner status="warning" size="sm" role="alert" data-testid="artifact-review-drafts-failed">
-            <BannerDescription>{formatMessage({ id: "artifacts.review.draftsLoadFailed" })}</BannerDescription>
+            <BannerTitle>{formatMessage({ id: "artifacts.review.draftsLoadFailed" })}</BannerTitle>
             <BannerAction>
               <Button variant="outline" size="md" onClick={review.reloadDrafts} data-testid="artifact-review-drafts-retry">
                 {formatMessage({ id: "artifacts.review.retry" })}
@@ -227,7 +217,7 @@ function ReviewContent({ sheet = false }: { sheet?: boolean }) {
             data-testid={problem.kind === "draftsChanged" ? "artifact-review-drafts-changed" : "artifact-review-rejected-banner"}
             data-problem={problem.kind === "draftsChanged" ? undefined : problem.kind === "rejected" ? (problem.rejection.draftId === null ? "review" : "draft") : `refused:${problem.code}`}
           >
-            <BannerDescription>{problemText(problem, formatMessage)}</BannerDescription>
+            <BannerDescription>{helperText(problemText(problem, formatMessage), { why: "consequence", about: "review" })}</BannerDescription>
           </Banner>
         ) : null}
         {drafts.map((draft) => (
@@ -237,6 +227,7 @@ function ReviewContent({ sheet = false }: { sheet?: boolean }) {
             editing={editing === draft.id}
             onEdit={setEditing}
             rejection={rejected && rejected.draftId === draft.id ? rejected : null}
+            onSend={sendOne}
           />
         ))}
       </ScrollArea>
@@ -268,18 +259,20 @@ function ReviewContent({ sheet = false }: { sheet?: boolean }) {
 
 /**
  * One draft: where it is (its quote or anchor, the file, or the whole Artifact; whom a reply
- * answers and the start of what it answers), its text, Edit (Save in place) and Delete (at once,
- * undoable from its toast and the bar; one with images after a confirmation: useDeleteDraft). C's card, and the comment list's "Your
- * drafts" (#148: drafts are changed where they are, by keyboard too). Its Edit and Delete are
- * named by the draft ("Edit draft: On the milestones…"), so a list of them can be told apart.
- * `onDelete`: the list's own (it moves focus after); else the draft is deleted here.
+ * answers and the start of what it answers), its text, Edit (Save in place), Send (posts only this
+ * draft, #421), and Delete behind ⋯ (at once, undoable from its toast and the bar; one with images
+ * after a confirmation: useDeleteDraft). C's card, and the comment list's "Your drafts" (#148:
+ * drafts are changed where they are, by keyboard too). Its Edit, Send and Delete are named by the
+ * draft ("Edit draft: On the milestones…"), so a list of them can be told apart. `onDelete`: the
+ * list's own (it moves focus after); `onSend`: C's own (moves focus to the next draft); else here.
  */
-export function DraftCard({ draft, editing, onEdit, rejection, onDelete }: {
+export function DraftCard({ draft, editing, onEdit, rejection, onDelete, onSend }: {
   draft: ArtifactCommentDraft;
   editing: boolean;
   onEdit: (id: ArtifactCommentDraftId | null) => void;
   rejection: ArtifactReviewRejected | null;
   onDelete?: (draft: ArtifactCommentDraft) => void;
+  onSend?: (draft: ArtifactCommentDraft) => void;
 }) {
   const intl = useIntl();
   const { formatMessage } = intl;
@@ -295,8 +288,9 @@ export function DraftCard({ draft, editing, onEdit, rejection, onDelete }: {
     ? <DraftPlace anchor={anchor} />
     : draft.target.scope === "file" ? draft.target.path : formatMessage({ id: "artifacts.comments.groupArtifact" }));
   const excerpt = draftExcerpt(draft, intl, replyPlace);
+  const moreLabel = formatMessage({ id: "artifacts.review.draftMore" });
   const expiresSoon = draftExpiresSoon(draft);
-  const { updateDraft, submitting } = review;
+  const { updateDraft, sendDraft, submitting } = review;
   const [deleteDraft, deleteDraftDialog] = useDeleteDraft();
   const batch = useMemo<ArtifactCommentBoxBatch>(() => ({
     label: formatMessage({ id: "artifacts.review.save" }),
@@ -320,6 +314,10 @@ export function DraftCard({ draft, editing, onEdit, rejection, onDelete }: {
     if (onDelete) onDelete(draft);
     else void deleteDraft(draft);
   }, [onDelete, deleteDraft, draft]);
+  const send = useCallback(() => {
+    if (onSend) onSend(draft);
+    else void sendDraft?.(draft.id);
+  }, [onSend, sendDraft, draft]);
   const code = rejection?.code ?? null;
   const reason = rejection ? draftReason(rejection, draft, intl) : null;
   return (
@@ -336,6 +334,23 @@ export function DraftCard({ draft, editing, onEdit, rejection, onDelete }: {
       >
         <CommentCardMeta>
           <span className="min-w-0 flex-1 truncate" data-testid="artifact-review-draft-place" data-reply-to={draft.replyTo ?? undefined}>{place}</span>
+          {editing ? null : (
+            <DropdownMenu>
+              <DropdownMenuTrigger
+                render={(
+                  <Button variant="ghost" size="icon-sm" className={DRAFT_LINE_END_BUTTON} aria-label={moreLabel} disabled={submitting} data-testid="artifact-review-draft-more">
+                    <EllipsisVertical />
+                  </Button>
+                )}
+              />
+              <DropdownMenuContent side="bottom" align="end" aria-label={moreLabel}>
+                <DropdownMenuItem onClick={remove} aria-label={formatMessage({ id: "artifacts.review.deleteDraftNamed" }, { excerpt })} data-testid="artifact-review-draft-delete">
+                  <Trash2 />
+                  {formatMessage({ id: "artifacts.review.delete" })}
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
         </CommentCardMeta>
         {editing ? (
           <ArtifactDismissableBox onDismiss={stopEditing}>
@@ -358,14 +373,13 @@ export function DraftCard({ draft, editing, onEdit, rejection, onDelete }: {
           </Text.Sans>
         ) : null}
         {editing ? null : (
-          <div className="flex gap-1">
+          <div className="flex flex-wrap gap-1">
             <Button ref={editRef} variant="ghost" size="md" onClick={startEditing} disabled={submitting} aria-label={formatMessage({ id: "artifacts.review.editDraftNamed" }, { excerpt })} data-testid="artifact-review-draft-edit">
-              <Pencil />
+              <Pencil data-icon="inline-start" />
               {formatMessage({ id: "artifacts.review.edit" })}
             </Button>
-            <Button variant="ghost" size="md" onClick={remove} disabled={submitting} aria-label={formatMessage({ id: "artifacts.review.deleteDraftNamed" }, { excerpt })} data-testid="artifact-review-draft-delete">
-              <Trash2 />
-              {formatMessage({ id: "artifacts.review.delete" })}
+            <Button variant="outline" size="md" onClick={send} disabled={submitting} aria-label={formatMessage({ id: "artifacts.review.sendDraftNamed" }, { excerpt })} data-testid="artifact-review-draft-send">
+              {formatMessage({ id: "artifacts.comments.send" })}
             </Button>
           </div>
         )}

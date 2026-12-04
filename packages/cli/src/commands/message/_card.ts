@@ -37,7 +37,7 @@ export interface LoadedCard {
 }
 
 function cardInvalid(problem: MessageCardProblem, file: string): CliError {
-  return cliError("CARD_INVALID", `${formatMessageCardProblem(problem)} Nothing was sent.`, {
+  return cliError(undefined, `${formatMessageCardProblem(problem)} Nothing was sent.`, {
     details: { path: problem.path, limit: problem.limit, ...(problem.node === undefined ? {} : { node: problem.node }) },
     retryable: false,
     suggestedNextAction: `Fix ${problem.path} in ${file}, then run the same command again.`,
@@ -52,7 +52,7 @@ export function loadCardFile(file: string): LoadedCard {
       suggestedNextAction: "Write the card to a file and pass its path: --card card.json",
     });
   }
-  const unreadable = (cause: unknown, reason: string) => cliError("CARD_FILE_UNREADABLE", `Cannot read the card file ${path} (${reason}). Nothing was sent.`, {
+  const unreadable = (cause: unknown, reason: string) => cliError(undefined, `Cannot read the card file ${path} (${reason}). Nothing was sent.`, {
     cause,
     retryable: false,
     suggestedNextAction: "Pass the path of a readable JSON file with the card: --card <file>",
@@ -104,7 +104,7 @@ export function assertCardFallback(loaded: LoadedCard, content: string | undefin
 /** `--mention` binds an @handle in the text; a card sent without text has a derived one, which mentions no one. */
 export function cardMentionsWithoutTextError(): CliError {
   return cliError(
-    "MESSAGE_CARD_MENTIONS_WITHOUT_CONTENT",
+    undefined,
     "--mention needs the message text on stdin: with --card and no text, Raft derives the text from the card, and a derived text mentions no one. Nothing was sent.",
     {
       retryable: false,
@@ -122,7 +122,7 @@ export function cardWithAttachmentsError(
   message = "A card message carries no files: --card cannot be used with --attachment-id. Nothing was sent.",
 ): CliError {
   return cliError(
-    "MESSAGE_CARD_WITH_ATTACHMENTS",
+    undefined,
     message,
     {
       retryable: false,
@@ -153,7 +153,7 @@ export function messageCardRefusal(res: ApiResponse<unknown>, command: "send" | 
       const path = bodyField(res, "path");
       const limit = bodyField(res, "limit");
       const node = bodyField(res, "node");
-      return cliError("CARD_INVALID", message, {
+      return cliError(undefined, message, {
         details: {
           ...(typeof path === "string" ? { path } : {}),
           ...(typeof limit === "string" ? { limit } : {}),
@@ -164,7 +164,7 @@ export function messageCardRefusal(res: ApiResponse<unknown>, command: "send" | 
       });
     }
     case MESSAGE_CARD_ERROR_CODES.disabled:
-      return cliError("MESSAGE_CARDS_DISABLED", message, {
+      return cliError(undefined, message, {
         retryable: false,
         suggestedNextAction: command === "send"
           ? "Send the message as text: the same command without --card, with the text on stdin."
@@ -172,7 +172,7 @@ export function messageCardRefusal(res: ApiResponse<unknown>, command: "send" | 
       });
     // Only an older Server answers it (a joint channel, before RFC 082 v1.8): a current one takes the card there.
     case MESSAGE_CARD_ERROR_CODES.unsupportedTarget:
-      return cliError("MESSAGE_CARD_UNSUPPORTED_TARGET", message, {
+      return cliError(undefined, message, {
         retryable: false,
         suggestedNextAction: "Send the message as text: the same command without --card, with the text on stdin.",
       });

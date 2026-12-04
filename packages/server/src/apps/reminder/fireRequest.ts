@@ -1,10 +1,10 @@
 import type { MachineToServerMessage } from "@botiverse/raft-shared";
 import { appSourceTraceAttrs } from "@botiverse/raft-shared/src/appRuntimeTrace";
+import { REMINDER_FIRE_REQUEST_CAPABILITY } from "@botiverse/raft-shared/src/apps/reminder/protocol";
 import type { BuiltInMachineMessageContext } from "../../registry.manifest";
 import * as reminderService from "./service";
 import { notifyReminderFired } from "./firedNotification";
 import { isReminderCatchup } from "./fireTiming";
-import { selectReminderDueProtocol } from "./protocolTransition";
 import { errorClassOf } from "../../tracing/semanticTrace";
 
 type FireRequest = Extract<MachineToServerMessage, { type: "reminder.fire_request" }>;
@@ -57,18 +57,16 @@ export async function handleReminderFireRequest(
   context: BuiltInMachineMessageContext,
 ): Promise<void> {
   const attrs = traceAttrs(message);
-  const protocol = selectReminderDueProtocol({
-    daemonVersion: context.daemonVersion,
-    capabilities: context.capabilities,
-  });
-  if (protocol !== "fire_request") {
+  // Every supported Computer advertises fire-request-v2 at ready; an empty set
+  // here means this replica holds no ready connection for the frame's machine.
+  if (!context.capabilities.has(REMINDER_FIRE_REQUEST_CAPABILITY)) {
     context.setReceiptOutcome({
       ...attrs,
       machine_id: context.machineId,
       receipt_type: message.type,
       request_id: message.requestId,
       outcome: "rejected",
-      reason: protocol === "unknown" ? "protocol_unknown" : "protocol_mismatch",
+      reason: "protocol_unknown",
     }, "error");
     return;
   }

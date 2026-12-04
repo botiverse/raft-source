@@ -18,7 +18,7 @@ import { createAgent } from "../services/agentService";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { registerMachine } from "../services/machineService";
 import { generateComputerApiKeyMaterial } from "../services/computerCredentialService";
-import { listAppAgentProjections, listAppComputerProjections } from "../services/appOutboundProjectionService";
+import { listAppAgentDirectory, listAppComputerProjections } from "../services/appOutboundProjectionService";
 import type { VerifiedAppInstallationCredential } from "../services/appInstallationCredentialService";
 import { createServer, headers, seedUser } from "./channels.api.fixtures";
 
@@ -107,7 +107,7 @@ test("an installed App's agent and computer reads leave the assistant out", asyn
       tokenId: randomUUID(), installationId: randomUUID(), clientId: randomUUID(), serverId: s.server.id,
       grantRevision: 1, groups: ["agent", "computer"], audience: "test", expiresAt: new Date(Date.now() + 60_000),
     };
-    const listed = (await listAppAgentProjections(credential)).map((agent) => agent.id);
+    const listed = (await listAppAgentDirectory(credential)).agents.map((agent) => agent.id);
     assert.ok(listed.includes(s.ordinary.id));
     assert.equal(listed.includes(s.assistantId), false, "the agent directory leaves the assistant out");
     const box = (await listAppComputerProjections(credential)).find((row) => row.id === computer!.id)!;

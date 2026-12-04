@@ -30,7 +30,7 @@ export function computerVersionNotificationEntries({
   toComputer,
 }: {
   machines: Machine[];
-  /** machinesNeedingReinstall: online, managed, needing a reinstall or migration. */
+  /** machinesNeedingReinstall: managed, needing a reinstall or migration, online or refused at connect recently. */
   reinstallMachines: Machine[];
   /** machinesNeedingUpgradeByDeadline: online, managed, upgradable before a deadline. */
   upgradeByDeadline: Machine[];

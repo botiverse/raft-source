@@ -165,3 +165,14 @@ test("T12 re-ingest never replays an agent_event_tail ledger as traces", async (
   assert.equal(failures, 0);
   assert.equal(outcomes[0]?.action, "skipped_not_trace");
 });
+
+test("an unknown signed kind is refused at create: 400 with the listed unsupported_capability, the sentence older daemons match unchanged", async () => {
+  const { env: e } = env();
+  const body = gz(JSON.stringify(tailObject()));
+  const { createRes } = await createAndPut(e, new Ctx(), metadata(body, { feedbackAttachmentKind: "no_such_kind" }), body);
+  assert.equal(createRes.status, 400);
+  assert.deepEqual(await createRes.json(), {
+    error: "attestation.metadata.feedbackAttachmentKind is not supported by this worker",
+    code: "unsupported_capability",
+  });
+});

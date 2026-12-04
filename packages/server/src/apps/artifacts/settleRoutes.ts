@@ -3,17 +3,14 @@
 // `POST | DELETE /api/artifacts/:id/settle`.
 //
 // Checked in this order: Artifacts on and the Artifact visible and writable
-// (the one 404 NOT_VISIBLE, a closed server's read-only 403), then Settled on
-// for the Artifact's own server (else 404 SETTLED_NOT_AVAILABLE: no route, as
-// far as the caller can tell), then whoever may comment on it (takes part in
-// it: a member or agent of its server or its joint channel; else 403
-// FORBIDDEN), then settle.ts changeSettlement.
+// (the one 404 NOT_VISIBLE, a closed server's read-only 403), then whoever may
+// comment on it (takes part in it: a member or agent of its server or its
+// joint channel; else 403 FORBIDDEN), then settle.ts changeSettlement.
 import { type AgentApiArtifactParams, type AgentApiArtifactSettlement, type ArtifactSettled, type ArtifactWebSettlement } from "@botiverse/raft-shared";
 import {
   agentActor,
   answer,
   ArtifactApiFailure,
-  fail,
   json,
   mayNotTakePart,
   namer,
@@ -25,24 +22,17 @@ import {
   versionNotFound,
   viewActor,
   type ArtifactAgent,
-  type ArtifactApiError,
   type ArtifactApiJson,
   type ArtifactApiResult,
   type ArtifactNoticeOutbox,
 } from "./apiCommon";
 import { changeSettlement } from "./settle";
-import { settledEnabled, settledOf } from "./settledState";
+import { settledOf } from "./settledState";
 import { answerWeb, profiler, readerActor, readerViewActor, refuse, shownActorOf, visibleItemFor, webNotVisible, webVersionNotFound, type ArtifactWebApiError, type ArtifactWebReader } from "./webCommon";
-
-/** Settled is off for the Artifact's server: as if there were no such route. */
-const SETTLED_NOT_AVAILABLE_ERROR = "Settling isn't turned on for this artifact's server, so it can't be marked settled or unsettled here: nothing changed.";
-
-const settledNotAvailable = (): ArtifactApiError => fail(404, { code: "SETTLED_NOT_AVAILABLE", error: SETTLED_NOT_AVAILABLE_ERROR });
 
 async function agentSettlement(agent: ArtifactAgent, params: AgentApiArtifactParams, outbox: ArtifactNoticeOutbox, settle: boolean): Promise<ArtifactApiResult<AgentApiArtifactSettlement>> {
   // resolveVisibleItem checks the caller's flag first.
   const item = await resolveVisibleItem(agent, params.artifact, "write");
-  if (!(await settledEnabled(item.serverId))) return settledNotAvailable();
   if (!(await takesPartIn(viewActor(agent), item))) return mayNotTakePart("settle or unsettle it");
   const outcome = await changeSettlement({ outbox, item, by: agentActor(agent), settle });
   if (outcome.kind === "gone") throw new ArtifactApiFailure(notVisible());
@@ -70,7 +60,6 @@ export function createSettleOperations() {
 
 async function webSettlement(reader: ArtifactWebReader, id: string, outbox: ArtifactNoticeOutbox, settle: boolean): Promise<ArtifactApiJson<ArtifactWebSettlement> | ArtifactWebApiError> {
   const item = await visibleItemFor(reader, id);
-  if (!(await settledEnabled(item.serverId))) refuse(404, { code: "SETTLED_NOT_AVAILABLE", error: SETTLED_NOT_AVAILABLE_ERROR });
   if (!(await takesPartIn(readerViewActor(reader), item))) refuse(403, { code: "FORBIDDEN", error: takePartForbiddenError("settle or unsettle it") });
   const outcome = await changeSettlement({ outbox, item, by: readerActor(reader), settle });
   if (outcome.kind === "gone") return webNotVisible();

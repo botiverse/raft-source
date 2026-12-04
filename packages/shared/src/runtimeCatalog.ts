@@ -35,6 +35,15 @@ export interface RuntimeInfo {
    * loads, for a server too old to serve it, or for a runtime it does not list.
    */
   experimental?: boolean;
+  /**
+   * True when this runtime enforces a strict closed model catalog reported by
+   * the Computer (no arbitrary custom model IDs or unvalidated aliases). When
+   * set, the server can flag an agent whose configured model left the
+   * Computer's fresh reported catalog (`model_unavailable` readiness,
+   * #proj-runtime:#121) and the daemon refreshes that runtime's catalog
+   * periodically.
+   */
+  closedModelCatalog?: boolean;
 }
 
 export const RUNTIMES: RuntimeInfo[] = [
@@ -42,7 +51,7 @@ export const RUNTIMES: RuntimeInfo[] = [
   { id: "codex", displayName: "Codex CLI", abbreviation: "CX", binary: "codex", supported: true },
   { id: "grok", displayName: "Grok Build", abbreviation: "GK", binary: "grok", supported: true },
   { id: "builtin", displayName: "Built-in Pi", abbreviation: "BP", binary: "", supported: true },
-  { id: "antigravity", displayName: "Antigravity CLI", abbreviation: "AG", binary: "agy", supported: true, experimental: true },
+  { id: "antigravity", displayName: "Antigravity CLI", abbreviation: "AG", binary: "agy", supported: true, experimental: true, closedModelCatalog: true },
   // Kimi: prefer the in-process SDK (`kimi-sdk` → "Kimi Code") for new agents.
   // The legacy `kimi` (kimi-cli child-process) entry stays for backward compat
   // with existing `runtime=kimi` agents but is labelled deprecated.
@@ -52,13 +61,17 @@ export const RUNTIMES: RuntimeInfo[] = [
   // existing `runtime=copilot` agents (they keep launching and stay editable)
   // but hidden from create/switch/setup selectors and detection display.
   { id: "copilot", displayName: "Copilot CLI", abbreviation: "CP", binary: "copilot", supported: true, deprecated: true },
-  { id: "cursor", displayName: "Cursor CLI", abbreviation: "CU", binary: "cursor-agent", supported: true },
+  { id: "cursor", displayName: "Cursor", abbreviation: "CU", binary: "cursor-agent", supported: true },
   // Gemini CLI: deprecated — no longer maintained upstream, replaced by
   // Antigravity CLI (`antigravity` → "Antigravity CLI"). Kept for backward
   // compat with existing `runtime=gemini` agents but hidden from selectors.
   { id: "gemini", displayName: "Gemini CLI", abbreviation: "GM", binary: "gemini", supported: true, deprecated: true },
   { id: "opencode", displayName: "OpenCode", abbreviation: "OC", binary: "opencode", supported: true },
   { id: "pi", displayName: "Pi", abbreviation: "PI", binary: "pi", supported: true },
+  // #proj-runtime:#124: deprecated in-process Pi SDK runtime carrying legacy
+  // `runtime=pi` agents while `pi` transitions to the user-installed `pi` CLI.
+  // Hidden from new/switch selectors; kept editable and launchable.
+  { id: "pi-sdk", displayName: "Pi (Legacy SDK)", abbreviation: "PS", binary: "", supported: true, deprecated: true },
   // Run only on the Computer's OAR host (daemon drivers/oarOnly.ts). Creating or
   // switching an agent to them needs a Computer that reports the runtime (no
   // server flag: server runtimeAdmissionService.ts).
@@ -73,12 +86,30 @@ export const RUNTIMES: RuntimeInfo[] = [
 export const OAR_ONLY_RUNTIME_IDS: readonly string[] = ["qwen", "qoder", "dsh"];
 
 /**
+ * True when `runtime` declares a strict closed model catalog (`RuntimeInfo.closedModelCatalog`).
+ * Declared beside the runtime definition so adding the next runtime never touches readiness or daemon refresh logic.
+ */
+export function runtimeHasClosedModelCatalog(runtime: string | null | undefined): boolean {
+  if (typeof runtime !== "string" || !runtime) return false;
+  return RUNTIMES.some((entry) => entry.id === runtime && entry.closedModelCatalog === true);
+}
+
+/**
+ * Match a configured agent model against a Computer's reported catalog entry IDs.
+ * Effort-suffixed IDs (e.g. `gemini-4-hydrogen-xhigh`) match their base catalog entry (`gemini-4-hydrogen`),
+ * mirroring OAR's `modelConfirmationFailure` rule.
+ */
+export function isModelOfferedInClosedCatalog(model: string, offeredIds: readonly string[]): boolean {
+  return offeredIds.some((id) => model === id || model.startsWith(`${id}-`));
+}
+
+/**
  * Runtimes whose own telemetry the daemon folds into per-turn token counts:
  * the `token_usage` sources in packages/daemon/src/runtimeTurnTokens.ts
  * (`noteTurnTokenUsage`'s fold branches, mapped to runtimes in
  * `TURN_TOKEN_USAGE_SOURCE_RUNTIMES`). A daemon test keeps the two equal.
  */
-export const RUNTIMES_REPORTING_TURN_TOKENS_FROM_TELEMETRY: readonly string[] = ["claude", "codex", "pi", "builtin", "kimi-sdk"];
+export const RUNTIMES_REPORTING_TURN_TOKENS_FROM_TELEMETRY: readonly string[] = ["claude", "codex", "pi", "pi-sdk", "builtin", "kimi-sdk"];
 
 /**
  * Runtimes whose turn tokens come from the OAR host's `usage` events
@@ -137,32 +168,491 @@ export interface RuntimeRaftCapabilities {
   compactionReported: boolean;
 }
 
+/** Which daemon host route a runtime's capabilities belong to. */
+export type RuntimeCapabilityHostRoute = "legacy" | "oar";
+
+/** Whether resolved capabilities came from the Computer's own report or the server default table. */
+export type RuntimeCapabilitySource = "machine" | "default";
+
+/** How Raft knows a capability fact (rendered in the generated Manual support matrix). */
+export type RuntimeCapabilityProvenance = "runtime_reported" | "probed" | "manual";
+
+export type RuntimeQuotaDetectionLevel = "structured" | "text_fallback" | "none";
+export type RuntimeQuotaResetTimeSupport = "reported" | "account_usage_lookup" | "provider_dependent" | "none";
+export type RuntimeAuthExpiryDetection = "structured" | "text_fallback" | "none";
+export type RuntimeModelListSyncMode = "live" | "static";
+
 /**
- * Keyed by runtime id; every id in RUNTIMES has an entry. The default host is
- * the legacy driver, except: Qwen Code, Qoder and DeepSeek Harness
- * (OAR-only), Antigravity (on OAR for every server,
- * `agent_runtime_oar_antigravity`). Grok, Cursor and
- * OpenCode can also run on OAR behind per-server flags that are off by
- * default; there OpenCode and Cursor steer and Grok reports sub-agents:
- * revisit them here when one of those routes becomes the default.
+ * Internal operational capabilities carried in the same capability record as
+ * the 3 user-facing picker flags (`RuntimeRaftCapabilities`), for Server ops,
+ * debugging, and the generated Manual runtime support matrix. Never shown as
+ * picker limitation hints.
  */
-export const RUNTIME_RAFT_CAPABILITIES: Readonly<Record<string, RuntimeRaftCapabilities>> = {
-  claude: { midTurnSteering: true, subagents: true, compactionReported: true },
-  codex: { midTurnSteering: true, subagents: true, compactionReported: true },
-  grok: { midTurnSteering: true, subagents: false, compactionReported: false },
-  builtin: { midTurnSteering: true, subagents: false, compactionReported: true },
-  antigravity: { midTurnSteering: true, subagents: false, compactionReported: false },
-  "kimi-sdk": { midTurnSteering: true, subagents: true, compactionReported: true },
-  kimi: { midTurnSteering: true, subagents: false, compactionReported: true },
-  copilot: { midTurnSteering: false, subagents: false, compactionReported: false },
-  cursor: { midTurnSteering: false, subagents: false, compactionReported: true },
-  gemini: { midTurnSteering: false, subagents: false, compactionReported: false },
-  opencode: { midTurnSteering: false, subagents: false, compactionReported: false },
-  pi: { midTurnSteering: true, subagents: false, compactionReported: true },
-  qwen: { midTurnSteering: false, subagents: true, compactionReported: false },
-  qoder: { midTurnSteering: true, subagents: true, compactionReported: false },
-  dsh: { midTurnSteering: true, subagents: false, compactionReported: false },
+export interface RuntimeInternalCapabilities {
+  /** Per-turn / per-agent token totals reported in turn summaries and the Usage tab. */
+  turnTokensReported: boolean;
+  /** Computer can read subscription-level remaining account quota windows. */
+  accountUsageReadable: boolean;
+  /** How Raft distinguishes an exhausted usage quota from a transient 429. */
+  quotaDetection: RuntimeQuotaDetectionLevel;
+  /** How Raft obtains an authoritative quota reset timestamp (`resetsAt`). */
+  quotaResetTime: RuntimeQuotaResetTimeSupport;
+  /** How Raft detects an expired sign-in or rejected credential. */
+  authExpiryDetection: RuntimeAuthExpiryDetection;
+  /** Whether the Computer dynamically detects installed models or uses a static list. */
+  modelListSync: RuntimeModelListSyncMode;
+}
+
+/** Unified runtime capability record: the 3 picker flags plus optional internal capabilities. */
+export interface RuntimeCapabilityRecord extends RuntimeRaftCapabilities {
+  internal?: RuntimeInternalCapabilities;
+}
+
+/** Per-host capability entries reported by a Computer in its `ready.runtimeCapabilities` frame. */
+export interface ReportedRuntimeHostCapabilities {
+  legacy?: RuntimeCapabilityRecord;
+  oar?: RuntimeCapabilityRecord;
+}
+
+/** Resolved capabilities returned by Server in `/runtime-options` and `/servers/:id/runtimes`. */
+export interface ResolvedRuntimeRaftCapabilities extends RuntimeCapabilityRecord {
+  source: RuntimeCapabilitySource;
+}
+
+/**
+ * Default host route for each runtime when no server-level OAR rollout switch
+ * overrides it. Mirrors `OAR_DEFAULT_RUNTIME_IDS` in the daemon lockstep test.
+ */
+export const RUNTIME_DEFAULT_CAPABILITY_HOST: Readonly<Record<string, RuntimeCapabilityHostRoute>> = {
+  claude: "legacy",
+  codex: "oar",
+  grok: "legacy",
+  builtin: "legacy",
+  antigravity: "oar",
+  "kimi-sdk": "legacy",
+  kimi: "legacy",
+  copilot: "legacy",
+  cursor: "legacy",
+  gemini: "legacy",
+  opencode: "legacy",
+  pi: "legacy",
+  "pi-sdk": "legacy",
+  qwen: "oar",
+  qoder: "oar",
+  dsh: "oar",
 };
+
+/**
+ * Authoritative default capabilities by runtime and host route (`legacy` vs
+ * `oar`). Every runtime in `RUNTIMES` has an entry for its default host;
+ * dual-route runtimes also list their alternate host so the Server can merge
+ * server-level OAR route switches accurately and fall back cleanly for older
+ * Computers without over-claiming OAR capabilities.
+ */
+export const RUNTIME_RAFT_CAPABILITIES_BY_HOST: Readonly<Record<string, Partial<Record<RuntimeCapabilityHostRoute, RuntimeCapabilityRecord>>>> = {
+  claude: {
+    legacy: {
+      midTurnSteering: true,
+      subagents: true,
+      compactionReported: true,
+      internal: {
+        turnTokensReported: true,
+        accountUsageReadable: true,
+        quotaDetection: "structured",
+        quotaResetTime: "reported",
+        authExpiryDetection: "structured",
+        modelListSync: "static",
+      },
+    },
+    oar: {
+      midTurnSteering: true,
+      subagents: true,
+      compactionReported: true,
+      internal: {
+        turnTokensReported: true,
+        accountUsageReadable: true,
+        quotaDetection: "structured",
+        quotaResetTime: "reported",
+        authExpiryDetection: "structured",
+        modelListSync: "static",
+      },
+    },
+  },
+  codex: {
+    oar: {
+      midTurnSteering: true,
+      subagents: true,
+      compactionReported: true,
+      internal: {
+        turnTokensReported: true,
+        accountUsageReadable: true,
+        quotaDetection: "structured",
+        quotaResetTime: "account_usage_lookup",
+        authExpiryDetection: "structured",
+        modelListSync: "live",
+      },
+    },
+    legacy: {
+      midTurnSteering: true,
+      subagents: true,
+      compactionReported: true,
+      internal: {
+        turnTokensReported: true,
+        accountUsageReadable: true,
+        quotaDetection: "text_fallback",
+        quotaResetTime: "none",
+        authExpiryDetection: "text_fallback",
+        modelListSync: "live",
+      },
+    },
+  },
+  grok: {
+    legacy: {
+      midTurnSteering: true,
+      subagents: false,
+      compactionReported: false,
+      internal: {
+        turnTokensReported: false,
+        accountUsageReadable: true,
+        quotaDetection: "text_fallback",
+        quotaResetTime: "none",
+        authExpiryDetection: "text_fallback",
+        modelListSync: "live",
+      },
+    },
+    oar: {
+      midTurnSteering: true,
+      subagents: true,
+      compactionReported: false,
+      internal: {
+        turnTokensReported: true,
+        accountUsageReadable: true,
+        quotaDetection: "structured",
+        quotaResetTime: "account_usage_lookup",
+        authExpiryDetection: "structured",
+        modelListSync: "live",
+      },
+    },
+  },
+  builtin: {
+    legacy: {
+      midTurnSteering: true,
+      subagents: false,
+      compactionReported: true,
+      internal: {
+        turnTokensReported: true,
+        accountUsageReadable: false,
+        quotaDetection: "text_fallback",
+        quotaResetTime: "none",
+        authExpiryDetection: "text_fallback",
+        modelListSync: "live",
+      },
+    },
+  },
+  antigravity: {
+    oar: {
+      midTurnSteering: true,
+      subagents: false,
+      compactionReported: false,
+      internal: {
+        turnTokensReported: false,
+        accountUsageReadable: true,
+        quotaDetection: "structured",
+        quotaResetTime: "reported",
+        authExpiryDetection: "structured",
+        modelListSync: "live",
+      },
+    },
+    legacy: {
+      midTurnSteering: true,
+      subagents: false,
+      compactionReported: false,
+      internal: {
+        turnTokensReported: false,
+        accountUsageReadable: true,
+        quotaDetection: "text_fallback",
+        quotaResetTime: "none",
+        authExpiryDetection: "text_fallback",
+        modelListSync: "live",
+      },
+    },
+  },
+  "kimi-sdk": {
+    legacy: {
+      midTurnSteering: true,
+      subagents: true,
+      compactionReported: true,
+      internal: {
+        turnTokensReported: true,
+        accountUsageReadable: true,
+        quotaDetection: "text_fallback",
+        quotaResetTime: "none",
+        authExpiryDetection: "structured",
+        modelListSync: "live",
+      },
+    },
+    oar: {
+      midTurnSteering: true,
+      subagents: true,
+      compactionReported: true,
+      internal: {
+        turnTokensReported: true,
+        accountUsageReadable: true,
+        quotaDetection: "text_fallback",
+        quotaResetTime: "none",
+        authExpiryDetection: "structured",
+        modelListSync: "live",
+      },
+    },
+  },
+  kimi: {
+    legacy: {
+      midTurnSteering: true,
+      subagents: false,
+      compactionReported: true,
+      internal: {
+        turnTokensReported: false,
+        accountUsageReadable: true,
+        quotaDetection: "text_fallback",
+        quotaResetTime: "none",
+        authExpiryDetection: "text_fallback",
+        modelListSync: "live",
+      },
+    },
+  },
+  copilot: {
+    legacy: {
+      midTurnSteering: false,
+      subagents: false,
+      compactionReported: false,
+      internal: {
+        turnTokensReported: false,
+        accountUsageReadable: false,
+        quotaDetection: "text_fallback",
+        quotaResetTime: "none",
+        authExpiryDetection: "text_fallback",
+        modelListSync: "static",
+      },
+    },
+  },
+  cursor: {
+    legacy: {
+      midTurnSteering: false,
+      subagents: false,
+      compactionReported: true,
+      internal: {
+        turnTokensReported: false,
+        accountUsageReadable: false,
+        quotaDetection: "text_fallback",
+        quotaResetTime: "none",
+        authExpiryDetection: "text_fallback",
+        modelListSync: "live",
+      },
+    },
+    oar: {
+      midTurnSteering: true,
+      subagents: false,
+      compactionReported: true,
+      internal: {
+        turnTokensReported: true,
+        accountUsageReadable: false,
+        quotaDetection: "structured",
+        quotaResetTime: "provider_dependent",
+        authExpiryDetection: "structured",
+        modelListSync: "live",
+      },
+    },
+  },
+  gemini: {
+    legacy: {
+      midTurnSteering: false,
+      subagents: false,
+      compactionReported: false,
+      internal: {
+        turnTokensReported: false,
+        accountUsageReadable: false,
+        quotaDetection: "text_fallback",
+        quotaResetTime: "none",
+        authExpiryDetection: "text_fallback",
+        modelListSync: "static",
+      },
+    },
+  },
+  opencode: {
+    legacy: {
+      midTurnSteering: false,
+      subagents: false,
+      compactionReported: false,
+      internal: {
+        turnTokensReported: false,
+        accountUsageReadable: false,
+        quotaDetection: "text_fallback",
+        quotaResetTime: "none",
+        authExpiryDetection: "text_fallback",
+        modelListSync: "live",
+      },
+    },
+    oar: {
+      midTurnSteering: true,
+      subagents: false,
+      compactionReported: false,
+      internal: {
+        turnTokensReported: false,
+        accountUsageReadable: false,
+        quotaDetection: "structured",
+        quotaResetTime: "provider_dependent",
+        authExpiryDetection: "structured",
+        modelListSync: "live",
+      },
+    },
+  },
+  pi: {
+    legacy: {
+      midTurnSteering: true,
+      subagents: false,
+      compactionReported: true,
+      internal: {
+        turnTokensReported: true,
+        accountUsageReadable: false,
+        quotaDetection: "text_fallback",
+        quotaResetTime: "none",
+        authExpiryDetection: "text_fallback",
+        modelListSync: "live",
+      },
+    },
+    oar: {
+      midTurnSteering: true,
+      subagents: false,
+      compactionReported: true,
+      internal: {
+        turnTokensReported: true,
+        accountUsageReadable: false,
+        quotaDetection: "structured",
+        quotaResetTime: "provider_dependent",
+        authExpiryDetection: "structured",
+        modelListSync: "live",
+      },
+    },
+  },
+  "pi-sdk": {
+    legacy: {
+      midTurnSteering: true,
+      subagents: false,
+      compactionReported: true,
+      internal: {
+        turnTokensReported: true,
+        accountUsageReadable: false,
+        quotaDetection: "text_fallback",
+        quotaResetTime: "none",
+        authExpiryDetection: "text_fallback",
+        modelListSync: "live",
+      },
+    },
+  },
+  qwen: {
+    oar: {
+      midTurnSteering: false,
+      subagents: true,
+      compactionReported: false,
+      internal: {
+        turnTokensReported: true,
+        accountUsageReadable: false,
+        quotaDetection: "structured",
+        quotaResetTime: "provider_dependent",
+        authExpiryDetection: "structured",
+        modelListSync: "live",
+      },
+    },
+  },
+  qoder: {
+    oar: {
+      midTurnSteering: true,
+      subagents: true,
+      compactionReported: false,
+      internal: {
+        turnTokensReported: true,
+        accountUsageReadable: false,
+        quotaDetection: "structured",
+        quotaResetTime: "provider_dependent",
+        authExpiryDetection: "structured",
+        modelListSync: "live",
+      },
+    },
+  },
+  dsh: {
+    oar: {
+      midTurnSteering: true,
+      subagents: true,
+      compactionReported: true,
+      internal: {
+        turnTokensReported: true,
+        accountUsageReadable: false,
+        quotaDetection: "structured",
+        quotaResetTime: "provider_dependent",
+        authExpiryDetection: "structured",
+        modelListSync: "live",
+      },
+    },
+  },
+};
+
+/**
+ * How Raft knows each user-facing picker capability dimension across host routes,
+ * used when generating the internal runtime support matrix
+ * (`docs/runtime/support-matrix-internal.md`). Internal capability
+ * provenance is derived per value (e.g., statically unsupported capabilities are
+ * labeled `manual` rather than `runtime-reported`/`probed`).
+ */
+export const RUNTIME_CAPABILITY_PROVENANCE_BY_FIELD: Readonly<
+  Record<keyof RuntimeRaftCapabilities, { legacy: RuntimeCapabilityProvenance; oar: RuntimeCapabilityProvenance }>
+> = {
+  midTurnSteering: { legacy: "manual", oar: "runtime_reported" },
+  subagents: { legacy: "manual", oar: "manual" },
+  compactionReported: { legacy: "manual", oar: "runtime_reported" },
+};
+
+/** Default host route for a runtime (`"legacy"` if unknown). */
+export function getRuntimeDefaultCapabilityHost(runtime: string | null | undefined): RuntimeCapabilityHostRoute {
+  if (typeof runtime === "string" && Object.hasOwn(RUNTIME_DEFAULT_CAPABILITY_HOST, runtime)) {
+    return RUNTIME_DEFAULT_CAPABILITY_HOST[runtime]!;
+  }
+  return "legacy";
+}
+
+/**
+ * Full capability record (3 picker flags + internal operational capabilities)
+ * for `runtime` on `host` (defaulting to the runtime's default host). Falls
+ * back to the runtime's default host if the requested host has no entry.
+ */
+export function getRuntimeCapabilityRecord(
+  runtime: string | null | undefined,
+  host?: RuntimeCapabilityHostRoute,
+): RuntimeCapabilityRecord | undefined {
+  if (typeof runtime !== "string" || !Object.hasOwn(RUNTIME_RAFT_CAPABILITIES_BY_HOST, runtime)) return undefined;
+  const byHost = RUNTIME_RAFT_CAPABILITIES_BY_HOST[runtime]!;
+  const preferredHost = host ?? getRuntimeDefaultCapabilityHost(runtime);
+  const record = byHost[preferredHost] ?? byHost[getRuntimeDefaultCapabilityHost(runtime)];
+  return record;
+}
+
+/**
+ * Keyed by runtime id; every id in RUNTIMES has an entry. Derived directly from
+ * `RUNTIME_RAFT_CAPABILITIES_BY_HOST` on each runtime's default host so the
+ * picker-facing 3-boolean table and the unified capability matrix cannot drift.
+ */
+export const RUNTIME_RAFT_CAPABILITIES: Readonly<Record<string, RuntimeRaftCapabilities>> = Object.fromEntries(
+  RUNTIMES.map((runtime) => {
+    const record = getRuntimeCapabilityRecord(runtime.id)!;
+    return [
+      runtime.id,
+      {
+        midTurnSteering: record.midTurnSteering,
+        subagents: record.subagents,
+        compactionReported: record.compactionReported,
+      },
+    ];
+  }),
+);
 
 export function getRuntimeRaftCapabilities(runtime: string | null | undefined): RuntimeRaftCapabilities | undefined {
   return typeof runtime === "string" && Object.hasOwn(RUNTIME_RAFT_CAPABILITIES, runtime) ? RUNTIME_RAFT_CAPABILITIES[runtime] : undefined;
@@ -183,14 +673,12 @@ export function isRecommendedRuntime(runtime: string | null | undefined): boolea
  * Runtimes whose agents can start sub-agents that Activity lists
  * (RUNTIME_RAFT_CAPABILITIES' `subagents`): Claude Code, Codex and Kimi Code
  * report them from their own events (daemon claudeEventNormalizer,
- * codexEventNormalizer, drivers/kimi-sdk), Qwen Code and Qoder as OAR tasks of
- * type `agent` (agentHost/oarTaskActivity). Grok reports them only on its OAR
- * route, behind a per-server flag that is off by default: mark it there when
- * that route is the default. An agent of one of these shows the Sub-agents
- * view at all times, with 0 when it has none (stdrc, 2026-11-14).
- * DeepSeek Harness is left out on purpose: OAR projects dsh's native child
- * agents (linked sessions and `agent` tasks), but Raft does not read that
- * projection for it yet, so the view would always say 0.
+ * codexEventNormalizer, drivers/kimi-sdk), Qwen Code, Qoder and DeepSeek
+ * Harness as OAR tasks of type `agent` (agentHost/oarTaskActivity). Grok
+ * reports them only on its OAR route, behind a per-server flag that is off by
+ * default: mark it there when that route is the default. An agent of one of
+ * these shows the Sub-agents view at all times, with 0 when it has none
+ * (stdrc, 2026-11-14).
  */
 export const RUNTIMES_WITH_SUBAGENTS: readonly string[] = RUNTIMES
   .filter((runtime) => getRuntimeRaftCapabilities(runtime.id)?.subagents === true)
@@ -234,6 +722,43 @@ export function runtimeAvailabilitySuffix(r: RuntimeInfo, machineRuntimeIds: rea
   if (!r.supported) return { kind: "comingSoon" };
   if (machineRuntimeIds.includes(r.id)) return { kind: "none" };
   return r.binary === "" ? { kind: "updateComputer" } : { kind: "notInstalled" };
+}
+
+/**
+ * Retired runtimes: deprecated, and existing agents on them no longer start.
+ * The server refuses every start (human or automatic) before dispatch with
+ * `runtime_retired`; what is sent to the agent waits unread until its owner
+ * switches its runtime in the agent's settings and it starts. The daemon still
+ * has their drivers. Every id here is also `deprecated` (catalog test).
+ */
+export const RETIRED_RUNTIME_IDS = ["kimi", "gemini", "copilot"] as const;
+export type RetiredRuntimeId = (typeof RETIRED_RUNTIME_IDS)[number];
+
+export function isRuntimeRetired(runtimeId: string | null | undefined): runtimeId is RetiredRuntimeId {
+  return typeof runtimeId === "string" && (RETIRED_RUNTIME_IDS as readonly string[]).includes(runtimeId);
+}
+
+/** The runtime each retired one's words suggest switching to; null: any other runtime. */
+export const RETIRED_RUNTIME_REPLACEMENTS: Readonly<Record<RetiredRuntimeId, string | null>> = {
+  kimi: "kimi-sdk",
+  gemini: "antigravity",
+  copilot: null,
+};
+
+/**
+ * Whether the agent's Computer is too old to offer the retired runtime's
+ * suggested replacement, so updating the Computer has to come first. The same
+ * rule as the runtime pickers' "(update computer)" (`runtimeAvailabilitySuffix`):
+ * an in-process replacement (Kimi Code) the Computer does not report means a
+ * Computer that predates it. A CLI replacement it does not report (Antigravity)
+ * may just not be installed, so it never says update first. No Computer, or
+ * one that never reported its runtimes: not decided, so false.
+ */
+export function retiredRuntimeNeedsComputerUpdate(runtime: RetiredRuntimeId, machineRuntimeIds: readonly string[] | null | undefined): boolean {
+  const replacement = RETIRED_RUNTIME_REPLACEMENTS[runtime];
+  const info = replacement ? RUNTIMES.find((candidate) => candidate.id === replacement) : undefined;
+  if (!info || !machineRuntimeIds) return false;
+  return runtimeAvailabilitySuffix(info, machineRuntimeIds).kind === "updateComputer";
 }
 
 export function isRuntimeDeprecated(runtimeId: string): boolean {

@@ -1056,7 +1056,7 @@ function legacyArtifactLinkResponse(request) {
 }
 
 function applySecurityHeaders(headers) {
-  headers.set("Content-Security-Policy", "base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'self' 'sha256-vCeVb6Oby2chaPjjDa45zxm0QvOzX5eRGPxl4DNYPFs=' 'wasm-unsafe-eval' https://challenges.cloudflare.com https://static.cloudflareinsights.com; worker-src 'self' blob:");
+  headers.set("Content-Security-Policy", "base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'self' 'sha256-BjoWGFqPFtQ0pO46F/s1yA0YJWXE/26gX6uOCsYglFE=' 'wasm-unsafe-eval' https://challenges.cloudflare.com https://static.cloudflareinsights.com; worker-src 'self' blob:");
   headers.set("X-Frame-Options", "DENY");
   headers.set("Referrer-Policy", "no-referrer");
   headers.set("X-Content-Type-Options", "nosniff");

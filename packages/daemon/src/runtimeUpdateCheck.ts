@@ -50,7 +50,10 @@ interface Kept {
   check: RuntimeUpdateCheck;
 }
 
-type Checkable = Extract<InstallationSnapshot, { via: "executable" }>;
+// Only an executable OAR can check: a usable one, or one refused as too old
+// (`version_unsupported`). OAR 0.126's other executable refusals
+// (`unrecognized_executable`, `readiness_failed`) are setup problems, never an update.
+type Checkable = Extract<InstallationSnapshot, { kind: "available"; via: "executable" }> | Extract<InstallationSnapshot, { code: "version_unsupported" }>;
 
 const TIMED_OUT = Symbol("timed out");
 

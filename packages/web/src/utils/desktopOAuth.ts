@@ -16,17 +16,23 @@
 // with fakes; runDesktopSocialSignIn / runDesktopAccountLink wire them to the
 // app (api, authStore, the pending account link, the toast surface).
 
+import { CURRENT_LEGAL_ACCEPTANCE } from "@botiverse/raft-shared";
 import type { DesktopAuthBridge } from "@botiverse/raft-shared";
 import { useSyncExternalStore } from "react";
 import type { IntlShape } from "react-intl";
 import type { MessageId } from "../i18n/messages/en";
+import { signupCampaignBody } from "../analytics/signupCampaign";
 import api from "../api/client";
 import { forwardToast } from "../components/message/forwardToast";
 import { useAuthStore } from "../store/authStore";
 import { getDesktopBridge } from "./desktopBridge";
 import { assertAccountLinkCompleted, clearPendingAccountLink, failPendingAccountLink, pendingAccountLinkFromError, setPendingAccountLink, usePendingAccountLink } from "./pendingAccountLink";
 import type { PendingAccountLink } from "./pendingAccountLink";
+import { clearDesktopSocialConsent, startDesktopSocialConsent, useDesktopSocialConsent } from "../components/auth/desktopSocialConsent";
 import { readSecondFactorChallenge, startSecondFactorSignIn } from "../components/auth/secondFactorSignIn";
+import { PENDING_INVITE_STORAGE_KEY } from "./socialAuth";
+import { legalAcceptanceRefusalOf } from "./legalAcceptanceRefusal";
+import type { LegalAcceptanceRefusalCode } from "./legalAcceptanceRefusal";
 
 /** Raft Desktop's loopback, or null in a browser / the phone app. */
 export function getDesktopAuth(): DesktopAuthBridge | null {
@@ -102,6 +108,14 @@ export interface DesktopSignInTokens {
   refreshToken: string;
 }
 
+/** What the person accepted on the consent step, as the web's callback page sends it. */
+export interface DesktopLegalAcceptance {
+  acceptTerms: true;
+  termsVersion: string;
+  privacyVersion: string;
+  legalAcceptanceSource: "invite" | "oauth";
+}
+
 /**
  * Sign in (or sign up) with `provider`, up to the one-time code: the browser
  * leg. `completeDesktopSignIn` then exchanges it for the session.
@@ -118,11 +132,13 @@ export async function completeDesktopSignIn(
   deps: Pick<DesktopOAuthDeps, "post">,
   leg: { code: string; codeVerifier: string },
   pendingLinkToken?: string,
+  legalAcceptance?: DesktopLegalAcceptance & ReturnType<typeof signupCampaignBody>,
 ): Promise<DesktopSignInTokens> {
   return await deps.post("/auth/mobile/oauth/complete", {
     code: leg.code,
     codeVerifier: leg.codeVerifier,
     ...(pendingLinkToken ? { pendingLinkToken } : {}),
+    ...legalAcceptance,
   }) as DesktopSignInTokens;
 }
 
@@ -190,6 +206,8 @@ const FAILURE_MESSAGE_IDS: Record<string, MessageId> = {
  * happened and what to do; an unknown one keeps the generic line plus the code
  * (to quote to support); anything else is the generic line.
  */
+// refusal-ok: these are the server's reasons relayed in the desktop loopback URL
+// (`oauth_provider_error:<code>`), which carries no sentence.
 export function describeDesktopSignInFailure(err: unknown, providerLabel: string, formatMessage: FormatMessage): string {
   const code = providerErrorCodeFromFailure(err);
   // Own-property lookup: the code is untrusted (`constructor`, `__proto__`).
@@ -324,6 +342,64 @@ async function enterDesktopSignIn(tokens: DesktopSignInTokens, pendingLink: Pend
 }
 
 /**
+ * Two-step verification is on: the code is entered here, in Desktop (design v2
+ * desk-step-code), and its answer carries the session (the same body; the PKCE
+ * verifier goes back with the answer).
+ */
+function deferToSecondFactor(tokens: DesktopSignInTokens, leg: { codeVerifier: string }, pendingLink: PendingAccountLink | null): boolean {
+  const challenge = readSecondFactorChallenge(tokens);
+  if (!challenge) return false;
+  startSecondFactorSignIn({
+    challenge,
+    codeVerifier: leg.codeVerifier,
+    finish: (body) => enterDesktopSignIn(body as DesktopSignInTokens, pendingLink),
+  });
+  return true;
+}
+
+/** The profile has no account, and creating one needs the terms (422) or their current version (409); null for any other failure. */
+function legalAcceptanceReason(err: unknown): LegalAcceptanceRefusalCode | null {
+  return legalAcceptanceRefusalOf((err as { response?: { data?: unknown } } | null)?.response?.data);
+}
+
+/**
+ * Show the consent step (App.tsx). The server spends the code only when it
+ * signs in, so the same code and verifier, with the acceptance, finish the
+ * sign-up. A lost connection or a server fault keeps the step, to try again;
+ * a refusal (the code expired) goes back to sign-in.
+ */
+function askForLegalAcceptance(reason: LegalAcceptanceRefusalCode, leg: { code: string; codeVerifier: string }, label: string, formatMessage: FormatMessage): void {
+  const accept = async () => {
+    const current = useDesktopSocialConsent.getState().pending;
+    if (current?.accept !== accept) return;
+    try {
+      const tokens = await completeDesktopSignIn({ post: appPost }, leg, undefined, {
+        acceptTerms: true,
+        termsVersion: CURRENT_LEGAL_ACCEPTANCE.termsVersion,
+        privacyVersion: CURRENT_LEGAL_ACCEPTANCE.privacyVersion,
+        legalAcceptanceSource: window.localStorage.getItem(PENDING_INVITE_STORAGE_KEY) ? "invite" : "oauth",
+        // Only this post creates an account (the first one carried no acceptance).
+        ...signupCampaignBody(),
+      });
+      if (!deferToSecondFactor(tokens, leg, null)) await enterDesktopSignIn(tokens, null);
+      clearDesktopSocialConsent();
+    } catch (err) {
+      const again = legalAcceptanceReason(err);
+      if (again) {
+        startDesktopSocialConsent({ providerLabel: label, termsChanged: again === "TERMS_CHANGED", accept });
+        return;
+      }
+      console.error("[raft-desktop] desktop sign-up failed", err);
+      const status = httpStatus(err);
+      if (status !== undefined && status < 500) clearDesktopSocialConsent();
+      const message = status === 410 ? formatMessage({ id: "auth.desktopSignIn.expired" }) : describeDesktopSignInFailure(err, label, formatMessage);
+      forwardToast.error(message, { dismissible: true });
+    }
+  };
+  startDesktopSocialConsent({ providerLabel: label, termsChanged: reason === "TERMS_CHANGED", accept });
+}
+
+/**
  * A social sign-in button in Raft Desktop. Ends with the user signed in, or a
  * toast saying why not. A pending account link (the email already had an
  * account) is carried into /complete, as on the web.
@@ -343,18 +419,7 @@ export async function runDesktopSocialSignIn(provider: string, formatMessage: Fo
     let tokens: DesktopSignInTokens;
     try {
       tokens = await completeDesktopSignIn({ post: appPost }, leg, pendingLink?.token);
-      const challenge = readSecondFactorChallenge(tokens);
-      if (challenge) {
-        // Two-step verification is on: the code is entered here, in Desktop
-        // (design v2 desk-step-code), and its answer carries the session
-        // (the same body; the PKCE verifier goes back with the answer).
-        startSecondFactorSignIn({
-          challenge,
-          codeVerifier: leg.codeVerifier,
-          finish: (body) => enterDesktopSignIn(body as DesktopSignInTokens, pendingLink),
-        });
-        return;
-      }
+      if (deferToSecondFactor(tokens, leg, pendingLink)) return;
       if (pendingLink) assertAccountLinkCompleted(tokens, pendingLink);
     } catch (err) {
       const conflict = pendingAccountLinkFromError(err);
@@ -366,13 +431,9 @@ export async function runDesktopSocialSignIn(provider: string, formatMessage: Fo
         failPendingAccountLink(pendingLink.token, err);
         return;
       }
-      // 422 LEGAL_ACCEPTANCE_REQUIRED / 409 TERMS_CHANGED: the social profile
-      // has no account and a new one would be created. There is no desktop
-      // terms-consent step yet, so say how to get there instead of accepting
-      // on the user's behalf.
-      const status = httpStatus(err);
-      if (status === 422 || status === 409) {
-        forwardToast.info(formatMessage({ id: "auth.desktopSignIn.signUpFirst" }, { provider: label }), { dismissible: true });
+      const legalReason = legalAcceptanceReason(err);
+      if (legalReason) {
+        askForLegalAcceptance(legalReason, leg, label, formatMessage);
         return;
       }
       throw err;

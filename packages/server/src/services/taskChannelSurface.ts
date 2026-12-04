@@ -361,6 +361,16 @@ export async function isTaskConversationReadOnly(
   return surface !== null && isHistoricalJointTaskReadOnly(surface, task.createdAt);
 }
 
+/**
+ * isTaskConversationReadOnly for a conversation known by its local id (the
+ * channel a reaction comes through): a historical joint task's conversation
+ * on a participant server takes no reactions either, like its sends.
+ */
+export async function isTaskConversationReadOnlyById(serverId: string, localChannelId: string): Promise<boolean> {
+  const channel = await channelService.getChannel(localChannelId);
+  return channel !== null && channel !== undefined && isTaskConversationReadOnly(serverId, channel);
+}
+
 export function writeTaskSurfaceFields(surface: TaskChannelSurface): Pick<TaskChannelSurface, "isJoint" | "jointRole" | "jointHistoricalCutoffAt"> {
   return {
     isJoint: surface.isJoint,

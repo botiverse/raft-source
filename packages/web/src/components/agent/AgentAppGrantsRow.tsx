@@ -1,9 +1,9 @@
-import { Button, ListRow, ListRowBody, ListRowGroup, TextLink, TextLinkExternalIcon } from "@botiverse/raft-ui";
+import { Button, ListRow, ListRowBody, ListRowGroup } from "@botiverse/raft-ui";
 import { ChevronDown } from "lucide-react";
 import { useCallback, useId, useMemo, useState } from "react";
 import { useIntl } from "react-intl";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
-import { opensInNewTabAriaLabel } from "../ui/LeavingRaftMark";
+import { AgentViewServiceLink } from "./AgentViewServiceLink";
 import { AgentAppRow } from "./AgentAppRow";
 import { AppGrantAbilities } from "./AppGrantAbilities";
 import { appAbilities, grantSourceLabelId, grantsBySource } from "./agentAppGrants";
@@ -137,10 +137,7 @@ export function AgentAppGrantsRow({ app, canManageAgentAccess, onRevoke }: {
             </Button>
           ) : null}
           {app.homepageUrl ? (
-            <TextLink render={<a href={app.homepageUrl} target="_blank" rel="noopener noreferrer" aria-label={opensInNewTabAriaLabel(formatMessage, formatMessage({ id: "agent.detail.viewService" }))} />} className="text-footnote">
-              {formatMessage({ id: "agent.detail.viewService" })}
-              <TextLinkExternalIcon label={formatMessage({ id: "common.opensInNewTab" })} />
-            </TextLink>
+            <AgentViewServiceLink href={app.homepageUrl} />
           ) : null}
         </>
       ) : null}

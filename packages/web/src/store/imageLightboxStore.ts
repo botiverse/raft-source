@@ -16,6 +16,8 @@ export type LightboxImage = MessageAttachment & {
   /** Pre-resolved download URL for a `directUrl` image (e.g. a public page's
    *  `?download=1` route); defaults to `directUrl`. */
   directDownloadUrl?: string;
+  /** No Download in the viewer: a reader who may not download it (an Artifact's image, #proj-workspace:#359). */
+  noDownload?: true;
 };
 
 /**
@@ -47,7 +49,7 @@ interface ImageLightboxState {
     commentContexts?: Record<string, LightboxCommentContext>,
   ) => void;
   /** Open a single image that already has a resolved URL (e.g. an avatar). */
-  openImage: (url: string, filename: string) => void;
+  openImage: (url: string, filename: string, options?: { noDownload?: boolean }) => void;
   close: () => void;
   next: () => void;
   prev: () => void;
@@ -65,7 +67,7 @@ export const useImageLightboxStore = create<ImageLightboxState>((set, get) => ({
   open: (images, startIndex, commentContexts) =>
     set({ isOpen: true, images, currentIndex: startIndex, commentContexts: commentContexts ?? {} }),
 
-  openImage: (url, filename) =>
+  openImage: (url, filename, options) =>
     set({
       isOpen: true,
       currentIndex: 0,
@@ -77,6 +79,7 @@ export const useImageLightboxStore = create<ImageLightboxState>((set, get) => ({
           mimeType: "image/*",
           sizeBytes: 0,
           directUrl: url,
+          ...(options?.noDownload ? { noDownload: true as const } : {}),
         },
       ],
     }),

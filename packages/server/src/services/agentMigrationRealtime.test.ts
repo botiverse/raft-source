@@ -1,5 +1,4 @@
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { and, eq } from "drizzle-orm";
 import type { Server as SocketServer } from "socket.io";
@@ -11,10 +10,6 @@ import { emitAgentMigrationUpdated } from "./agentMigrationRealtime";
 import { registerMachine } from "./machineService";
 import { createServer } from "./serverService";
 
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 test("migration realtime targets only current manageServer rooms and exposes only the support identity", async ({ db: database }) => {
 

@@ -271,6 +271,19 @@ describe("the tab store on a shell that keeps the list", () => {
     expect(store().browsers[conversation]!.tabs[0]).toMatchObject({ title: "Renamed", canGoBack: true });
   });
 
+  it("a Raft App opened from Raft's App entry asks the shell for that App's tab (its origin); an ordinary open carries no App", async () => {
+    const { shell, tabs } = fakeShell();
+    mirrorBrowserTabsList(tabs.list, "user-1");
+    await settle();
+    store().openUrl(conversation, "https://app.example.com/home", { app: { origin: "https://app.example.com" } });
+    store().openUrl(conversation, "https://example.com/a");
+    await settle();
+    expect(shell.intents).toEqual([
+      { type: "open", owner: conversation, url: "https://app.example.com/home", app: { origin: "https://app.example.com" } },
+      { type: "open", owner: conversation, url: "https://example.com/a" },
+    ]);
+  });
+
   it("an address the app would not show is not taken from the shell either; a malformed list is no tabs", async () => {
     const { shell, tabs } = fakeShell({ browsers: [{ owner: conversation, activeId: "gone", tabs: [{ id: "m1", url: "javascript:alert(1)", title: 5 as never, loading: "yes" as never }] }] });
     mirrorBrowserTabsList(tabs.list, "user-1");

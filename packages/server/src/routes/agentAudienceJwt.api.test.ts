@@ -87,10 +87,10 @@ test("Agent JWT issuance is built in, binds the authenticated actor, requires li
     assert.equal((await post()).status, 403);
     await getDb().insert(serverAgentMembers).values({ serverId: server.id, agentId: agent.id });
     const [activeGrant] = await getDb().select().from(oauthGrants).where(eq(oauthGrants.agentId, agent.id));
-    await revokeGrant({ serverId: server.id, grantId: activeGrant.id, revokedByUserId: owner.id });
+    await revokeGrant({ serverId: server.id, grantId: activeGrant.id, revokedByUserId: owner.id, actingAs: "admin" });
     await getDb().delete(oauthGrants).where(eq(oauthGrants.id, activeGrant.id));
     assert.equal((await post()).status, 403, "sticky pair revoke survives grant history cleanup");
-    await grantAgentAccessOnBehalf({ serverId: server.id, agentId: agent.id, clientId: client.id, scopes: ["openid", "profile"], grantedByUserId: owner.id });
+    await grantAgentAccessOnBehalf({ serverId: server.id, agentId: agent.id, clientId: client.id, scopes: ["openid", "profile"], grantedByUserId: owner.id, actingAs: "admin" });
     assert.equal((await post()).status, 200, "a person's explicit regrant restores issuance");
     await getDb().update(oauthGrants).set({ revokedAt: new Date() }).where(eq(oauthGrants.agentId, agent.id));
     assert.equal((await post()).status, 403, "do not silently recreate revoked grant");

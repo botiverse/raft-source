@@ -76,7 +76,7 @@
 // return content to the agent (the read, the comments list, the holds)
 // mark anything as seen (apiCommon shownThrough). So a follower told of a
 // short comment is still held by it until it reads the Artifact.
-import { and, asc, eq, inArray, isNull, lte, max } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, lte, max, sql } from "drizzle-orm";
 import {
   AGENT_API_ARTIFACT_READ_UNSEEN_SHOWN,
   ARTIFACT_NOTICE_MAX_CHARS,
@@ -91,10 +91,13 @@ import {
 import { agentServers } from "../../platform/actors";
 import { channelAnnouncementAudience } from "../../platform/channelAnnouncements";
 import { getDb, type DatabaseExecutor } from "../../platform/db";
+import { liveAssistantOwners } from "../../platform/visibility";
 import {
+  advanceReadPosition,
   artifactsEnabled,
   excerptOf,
   imageCountOf,
+  placeOf,
   liveComment,
   namer,
   readableVersion,
@@ -116,6 +119,7 @@ import {
   type ArtifactVersionRow,
 } from "./schema";
 import { ARTIFACT_OBJECT_KIND } from "./kinds";
+import { cancelArtifactAuthorWorking, confirmArtifactAuthorWorking, prepareArtifactAuthorWorking } from "./live";
 import { canViewArtifacts } from "./visibility";
 
 /**
@@ -133,6 +137,8 @@ export interface QueuedNotice {
   eventId: string;
   agentId: string;
   itemId: string;
+  /** True for comment/review notices that wake the Artifact's author agent (#proj-mobile:#377). */
+  wakesAuthorWorking?: boolean;
 }
 
 export type NotifiedAgent<R extends ArtifactAgentNotice["reason"] = ArtifactAgentNotice["reason"]> = { actor: AgentApiArtifactActor; reason: R };
@@ -155,6 +161,149 @@ export async function autoSubscribe(executor: DatabaseExecutor, itemId: string, 
     .onConflictDoNothing()
     .returning({ actorId: artifactSubscriptions.actorId });
   return inserted.length > 0;
+}
+
+/**
+ * One-time rollout backfill (#proj-workspace:#386, run via CLI per environment):
+ * 1. Backfills `followed` subscriptions for personal assistant owners on existing
+ *    live Artifacts authored by their personal assistant that they can currently view.
+ * 2. Counts (and backfills when `!dryRun`) any human who published a live version
+ *    themselves (`publisher_type = 'user'`) on a live Artifact they can currently
+ *    view without an `artifact_subscriptions` row (`missingHumanPublishersFound`).
+ * `ON CONFLICT DO NOTHING` preserves any prior explicit unfollow; newly subscribed
+ * items advance `read_positions` to `lastPosition` so historical versions/comments
+ * stay read.
+ */
+export async function backfillAssistantOwnerFollows(
+  opts: { serverId?: ServerId; dryRun?: boolean; batchSize?: number } = {},
+): Promise<{
+  scanned: number;
+  subscribed: number;
+  skipped: number;
+  missingHumanPublishersFound: number;
+  humanPublishersSubscribed: number;
+}> {
+  const db = getDb();
+  const batchSize = opts.batchSize ?? 500;
+  const pairs = await liveAssistantOwners(opts.serverId ? { serverId: opts.serverId } : undefined);
+  const ownerByAgent = new Map(pairs.map((pair) => [`${pair.serverId}:${pair.agentId}`, pair.ownerUserId]));
+  const agentIds = [...new Set(pairs.map((pair) => pair.agentId))];
+
+  let cursor: { createdAt: string; id: string } | null = null;
+  let scanned = 0;
+  let subscribed = 0;
+  let skipped = 0;
+
+  if (agentIds.length > 0) {
+    for (;;) {
+      const rows: Array<{ item: ArtifactItemRow; createdAtText: string }> = await db
+        .select({ item: artifactItems, createdAtText: sql<string>`${artifactItems.createdAt}::text` })
+        .from(artifactItems)
+        .where(and(
+          isNull(artifactItems.deletedAt),
+          isNull(artifactItems.revokedAt),
+          eq(artifactItems.createdByType, "agent"),
+          inArray(artifactItems.createdById, agentIds),
+          opts.serverId ? eq(artifactItems.serverId, opts.serverId) : undefined,
+          cursor ? sql`(${artifactItems.createdAt}, ${artifactItems.id}) > (${cursor.createdAt}::timestamptz, ${cursor.id})` : undefined,
+        ))
+        .orderBy(asc(artifactItems.createdAt), asc(artifactItems.id))
+        .limit(batchSize);
+      if (rows.length === 0) break;
+
+      for (const { item } of rows) {
+        scanned += 1;
+        const ownerUserId = ownerByAgent.get(`${item.serverId}:${item.createdById}`);
+        if (!ownerUserId) {
+          skipped += 1;
+          continue;
+        }
+        const [existing] = await db
+          .select({ actorId: artifactSubscriptions.actorId })
+          .from(artifactSubscriptions)
+          .where(and(
+            eq(artifactSubscriptions.itemId, item.id),
+            eq(artifactSubscriptions.actorType, "user"),
+            eq(artifactSubscriptions.actorId, ownerUserId),
+          ))
+          .limit(1);
+        if (existing) continue;
+
+        const [sees] = await canViewArtifacts({ type: "user", id: ownerUserId, serverId: item.serverId }, [item]);
+        if (!sees) {
+          skipped += 1;
+          continue;
+        }
+        if (opts.dryRun) {
+          subscribed += 1;
+          continue;
+        }
+        const owner: ArtifactActorRef = { type: "user", id: ownerUserId };
+        const newlySubscribed = await autoSubscribe(db, item.id, owner, "followed");
+        if (newlySubscribed) {
+          subscribed += 1;
+          if (item.lastPosition > 0) await advanceReadPosition(owner, item.id, item.lastPosition, db);
+        }
+      }
+
+      const last = rows[rows.length - 1]!;
+      cursor = { createdAt: last.createdAtText, id: last.item.id };
+      if (rows.length < batchSize) break;
+    }
+  }
+
+  let pubCursor: { itemId: string; userId: string } | null = null;
+  let missingHumanPublishersFound = 0;
+  let humanPublishersSubscribed = 0;
+  for (;;) {
+    const missingRows: Array<{ item: ArtifactItemRow; userId: string }> = await db
+      .selectDistinctOn([artifactItems.id, artifactVersions.publisherId], {
+        item: artifactItems,
+        userId: artifactVersions.publisherId,
+      })
+      .from(artifactVersions)
+      .innerJoin(artifactItems, eq(artifactItems.id, artifactVersions.itemId))
+      .where(and(
+        isNull(artifactItems.deletedAt),
+        isNull(artifactItems.revokedAt),
+        eq(artifactVersions.status, "published"),
+        isNull(artifactVersions.revokedAt),
+        eq(artifactVersions.publisherType, "user"),
+        opts.serverId ? eq(artifactItems.serverId, opts.serverId) : undefined,
+        pubCursor ? sql`(${artifactItems.id}, ${artifactVersions.publisherId}) > (${pubCursor.itemId}, ${pubCursor.userId})` : undefined,
+        sql`NOT EXISTS (
+          SELECT 1 FROM ${artifactSubscriptions} s
+          WHERE s.item_id = ${artifactItems.id}
+            AND s.actor_type = 'user'
+            AND s.actor_id = ${artifactVersions.publisherId}
+        )`,
+      ))
+      .orderBy(asc(artifactItems.id), asc(artifactVersions.publisherId))
+      .limit(batchSize);
+    if (missingRows.length === 0) break;
+
+    for (const { item, userId } of missingRows) {
+      missingHumanPublishersFound += 1;
+      const [sees] = await canViewArtifacts({ type: "user", id: userId, serverId: item.serverId }, [item]);
+      if (!sees) continue;
+      if (opts.dryRun) {
+        humanPublishersSubscribed += 1;
+        continue;
+      }
+      const publisher: ArtifactActorRef = { type: "user", id: userId };
+      const newlySubscribed = await autoSubscribe(db, item.id, publisher, "published");
+      if (newlySubscribed) {
+        humanPublishersSubscribed += 1;
+        if (item.lastPosition > 0) await advanceReadPosition(publisher, item.id, item.lastPosition, db);
+      }
+    }
+
+    const lastPub = missingRows[missingRows.length - 1]!;
+    pubCursor = { itemId: lastPub.item.id, userId: lastPub.userId };
+    if (missingRows.length < batchSize) break;
+  }
+
+  return { scanned, subscribed, skipped, missingHumanPublishersFound, humanPublishersSubscribed };
 }
 
 /**
@@ -253,9 +402,19 @@ async function excerpts(executor: DatabaseExecutor, comments: readonly ArtifactC
     createdAt: comment.createdAt.toISOString(),
     ...excerptOf(comment.body),
     anchor: comment.anchor ?? null,
+    ...placeOf(comment),
     ...imageCountOf(comment),
   }));
 }
+
+/**
+ * Key carried on `system.artifacts` notices sent because the agent follows the
+ * Artifact (`notice.following !== null`: `subscribed`, `your_file_changed`,
+ * `renamed`, follower `settlement`), so `unfollow` withdraws only follower
+ * notices and keeps unread `@mention` (`mentioned`), `your_comment_resolved`
+ * and channel-announcement notices listed (#proj-apps:#101).
+ */
+export const ARTIFACT_FOLLOWER_NOTICE_KEY = "following";
 
 /** Queue one notice in `executor`'s transaction. */
 async function queueNotice(
@@ -280,6 +439,7 @@ async function queueNotice(
     // about its home conversation (D8; none for a server-wide or orphaned one).
     objectRef: item.id,
     relatedChannelId: item.homeChannelId ?? null,
+    ...(notice.following !== null ? { key: ARTIFACT_FOLLOWER_NOTICE_KEY } : {}),
   });
   return { eventId, agentId, itemId: item.id };
 }
@@ -300,8 +460,35 @@ export async function sendQueued(outbox: ArtifactNoticeOutbox, queued: readonly 
         on ??= await artifactsEnabled(item.serverId);
         send = on && (await agentsWhoSee(getDb(), item, [notice.agentId])).has(notice.agentId);
       }
-      if (send) await outbox.push(notice.eventId);
-      else await outbox.withdraw(notice.eventId);
+      if (send) {
+        const trackWorking = notice.wakesAuthorWorking === true
+          && item !== undefined
+          && item.createdByType === "agent"
+          && item.createdById === notice.agentId;
+        // Mark (pending) BEFORE pushing so a fast reply/publish/turn-end that
+        // clears before push() returns wins cleanly; confirm and ping ONLY if
+        // push actually woke/dispatched the agent, otherwise cancel silently.
+        const prepared = trackWorking
+          ? await prepareArtifactAuthorWorking(item.id, notice.agentId)
+          : null;
+        let woken = false;
+        try {
+          if (outbox.pushWake) {
+            woken = await outbox.pushWake(notice.eventId);
+          } else {
+            await outbox.push(notice.eventId);
+          }
+        } catch (pushError) {
+          if (prepared) await cancelArtifactAuthorWorking(item!.id, prepared);
+          throw pushError;
+        }
+        if (prepared) {
+          if (woken) await confirmArtifactAuthorWorking(item!.id, prepared.token);
+          else await cancelArtifactAuthorWorking(item!.id, prepared);
+        }
+      } else {
+        await outbox.withdraw(notice.eventId);
+      }
     } catch (error) {
       console.error("[artifacts] notice send failed; left queued", { eventId: notice.eventId, error: error instanceof Error ? error.message : String(error) });
     }
@@ -467,7 +654,7 @@ export async function noticeComment(input: {
         comments: { count: 1, latest: [excerpt!] },
         version: null,
       };
-      queued.push(await queueNotice(executor, input.outbox, item, agentId, notice, input.now));
+      queued.push({ ...(await queueNotice(executor, input.outbox, item, agentId, notice, input.now)), wakesAuthorWorking: true });
     }
   }
   const name = await namer(told.map((entry) => agentRef(entry.agentId)), executor);
@@ -544,7 +731,7 @@ export async function noticeReview(input: {
         version: null,
         review: { ...about, mentionsYou: all.filter((entry) => entry.mentioned.includes(agentId)).length },
       };
-      queued.push(await queueNotice(executor, input.outbox, item, agentId, notice, input.now));
+      queued.push({ ...(await queueNotice(executor, input.outbox, item, agentId, notice, input.now)), wakesAuthorWorking: true });
     }
   }
   const name = await namer(recipients.map((entry) => agentRef(entry.agentId)), executor);

@@ -10,9 +10,9 @@ const REACH_ID: Record<MarketplaceInstallBucket, MessageId> = {
 };
 
 /**
- * The source line's parts, in order: where it came from (internal, shared,
- * or its publisher, else Raft's listing), then how widely it is used. Empty
- * when nothing is known.
+ * The source line's parts, in order: where it came from (internal, added
+ * with an MCP URL and its server's host, shared, or its publisher, else
+ * Raft's listing), then how widely it is used. Empty when nothing is known.
  */
 export function appCardSourceParts(app: AppView, creatorName: string | null | undefined, formatMessage: IntlShape["formatMessage"]): string[] {
   const parts: string[] = [];
@@ -20,6 +20,9 @@ export function appCardSourceParts(app: AppView, creatorName: string | null | un
     parts.push(creatorName
       ? formatMessage({ id: "apps.card.sourceInternalMadeBy" }, { name: creatorName })
       : formatMessage({ id: "apps.card.sourceInternal" }));
+  } else if (app.origin === "url") {
+    parts.push(formatMessage({ id: "apps.card.sourceUrl" }));
+    if (app.endpointHost) parts.push(app.endpointHost);
   } else {
     if (app.origin === "shared") parts.push(formatMessage({ id: "apps.card.sourceShared" }));
     // "Listed by Raft" stands in for a publisher only: one of Raft's listings

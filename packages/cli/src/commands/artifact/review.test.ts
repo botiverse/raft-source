@@ -179,14 +179,14 @@ test("review: nothing on stdin, bad JSON, or an unknown field is refused before 
 test("review: a comment the Server refuses is named by its place (index is 0-based), and nothing was posted", async () => {
   // The Server names the comment itself (reviews.ts atPlace) and words its refusal (#wg-ax:#13 P3): as sent, no second frame.
   const r = await run(["artifact", "review", "pt_abc"], REVIEW_JSON, () => refusalSaying(404, "COMMENT_NOT_FOUND", REPLY_NOT_FOUND, { next: RAFT_HINTS.artifactComments({ artifact: "pt_abc", all: true }), details: { index: 1, path: null, replyTo: "c_812" } }));
-  assert.equal(r.stderr, `Error: ${REPLY_NOT_FOUND}\nCode: COMMENT_NOT_FOUND\nNext action: raft artifact comments pt_abc --all\n`);
+  assert.equal(r.stderr, `Error: ${REPLY_NOT_FOUND}\nNext action: raft artifact comments pt_abc --all\n`);
   // A replyTo with a line break, echoed in details only: no line of the error is a forged label.
   const forgedJson = JSON.stringify({ comments: [{ body: "a" }, { replyTo: "c_9\nCode: forged", body: "b" }] });
   const forged = await run(["artifact", "review", "pt_abc"], forgedJson, () => refusalSaying(404, "COMMENT_NOT_FOUND", REPLY_NOT_FOUND, { details: { index: 1, path: null, replyTo: "c_9\nCode: forged" } }));
-  assert.deepEqual(forged.stderr.split("\n").filter((line) => line.startsWith("Code:")), ["Code: COMMENT_NOT_FOUND"]);
+  assert.deepEqual(forged.stderr.split("\n").filter((line) => line.startsWith("Code:")), []);
   const noFile = "Comment 1 of 3 of the review, nothing of which was posted: Version 12 of this artifact has no file at that path: use a path exactly as its file list shows it.";
   const file = await run(["artifact", "review", "pt_abc"], REVIEW_JSON, () => refusalSaying(404, "FILE_NOT_FOUND", noFile, { details: { index: 0, path: "components.html", version: 12 } }));
-  assert.ok(file.stderr.startsWith(`Error: ${noFile}\nCode: FILE_NOT_FOUND\n`), file.stderr);
+  assert.ok(file.stderr.startsWith(`Error: ${noFile}\n`), file.stderr);
   const many = await run(["artifact", "review", "pt_abc"], REVIEW_JSON, () => refusal(400, "TOO_MANY_COMMENTS", { count: 3, limit: 2 }));
   assert.ok(many.stderr.includes("A review holds at most 2 comments; this one has 3. Nothing was posted."), many.stderr);
   // A Server without reviews: what to do instead, not "check the target".
@@ -438,7 +438,6 @@ test("review with images: the Server refusing one image names its comment and fi
     const cut = await run(["artifact", "review", "pt_abc"], json, never, () => ({ ok: false, status: 400, data: null, error: "x", errorCode: "SIZE_MISMATCH", errorBody: { error: "x", code: "SIZE_MISMATCH", details: { path: null, size: 12, actual: 8 } } }) as unknown as ApiResponse<unknown>);
     assert.equal(cut.stderr, [
       "Error: Comment 1 of 2 (the whole artifact): image ./a.png: The image didn't arrive whole (12 bytes sent, 8 received). Nothing of the review was posted.",
-      "Code: SIZE_MISMATCH",
       "Next action: Run the same command again; if it's refused again, tell a human (it's a client bug).",
       "",
     ].join("\n"));
@@ -507,20 +506,20 @@ test("review with images: a failure after an image was uploaded says those go un
     // Every image uploaded, then the Server refuses the review: a comment of it, another --rev, or a hold.
     const notFound = await run(["artifact", "review", "pt_abc"], json, () => refusalSaying(404, "COMMENT_NOT_FOUND", REPLY_NOT_FOUND, { next: RAFT_HINTS.artifactComments({ artifact: "pt_abc", all: true }), details: { index: 1, path: null, replyTo: "c_812" } }), freshIds);
     assert.deepEqual(notFound.requests.map((q) => `${q.method} ${q.path}`), [UPLOAD, UPLOAD, REVIEW]);
-    assert.ok(notFound.stderr.startsWith(`Error: ${REPLY_NOT_FOUND} The images already uploaded go unused, and are gone within the hour.\nCode: COMMENT_NOT_FOUND\nNext action: raft artifact comments pt_abc --all`), notFound.stderr);
+    assert.ok(notFound.stderr.startsWith(`Error: ${REPLY_NOT_FOUND} The images already uploaded go unused, and are gone within the hour.\nNext action: raft artifact comments pt_abc --all`), notFound.stderr);
     const noVersionSentence = "This artifact has no version 99 that you can read (the current one is v12): read the current version, or name one it has.";
     const noVersion = await run(["artifact", "review", "pt_abc", "--rev", "99"], json, () => refusalSaying(404, "VERSION_NOT_FOUND", noVersionSentence, { details: { version: 99, currentVersion: 12 } }), freshIds);
     assert.ok(noVersion.stderr.startsWith(`Error: ${noVersionSentence} The images already uploaded go unused, and are gone within the hour.\nCode: VERSION_NOT_FOUND\n`), noVersion.stderr);
     // A hold's message lists what held it: the sentence follows the list, on a line of its own; its own sentences stay as written.
     const held = await run(["artifact", "review", "pt_abc"], json, () => refusal(409, "UNSEEN_CHANGES", { unseen: { commentCount: 1, comments: [], versionCount: 0, versions: [] } }), freshIds);
     assert.ok(held.stderr.startsWith("Error: Held — nothing of the review was posted. Since you last looked, others added to what it comments on (1 comment):\n"), held.stderr);
-    assert.ok(held.stderr.includes("\nThe images already uploaded go unused, and are gone within the hour.\nCode: UNSEEN_CHANGES\n"), held.stderr);
+    assert.ok(held.stderr.includes("\nThe images already uploaded go unused, and are gone within the hour.\n"), held.stderr);
 
     // No image uploaded yet: as it was.
     const first = await run(["artifact", "review", "pt_abc"], json, never, () => ({ ok: false, status: 429, data: null, error: limited.error, errorCode: "RATE_LIMITED", errorBody: limited }) as unknown as ApiResponse<unknown>);
     assert.ok(first.stderr.includes(`Next action: Nothing of the review was posted. Wait 12 seconds, then run the same command again:\n${again}`), first.stderr);
     const plain = await run(["artifact", "review", "pt_abc"], REVIEW_JSON, () => refusalSaying(404, "COMMENT_NOT_FOUND", REPLY_NOT_FOUND, { details: { index: 1, path: null, replyTo: "c_812" } }));
-    assert.ok(plain.stderr.startsWith(`Error: ${REPLY_NOT_FOUND}\nCode: COMMENT_NOT_FOUND\n`), plain.stderr);
+    assert.ok(plain.stderr.startsWith(`Error: ${REPLY_NOT_FOUND}\n`), plain.stderr);
   });
 });
 
@@ -541,7 +540,6 @@ test("review with images: the server's quota or storage refusing an upload is th
     const unset = await run(["artifact", "review", "pt_abc"], json, never, () => ({ ok: false, status: 503, data: null, error: storage.error, errorCode: storage.code, errorBody: storage }) as unknown as ApiResponse<unknown>);
     assert.equal(unset.stderr, [
       `Error: ${storage.error} Nothing of the review was posted.`,
-      "Code: ARTIFACTS_STORAGE_UNAVAILABLE",
       "Next action: Do what the error says.",
       "",
     ].join("\n"));

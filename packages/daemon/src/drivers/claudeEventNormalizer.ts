@@ -1,6 +1,7 @@
 import type { SubagentLineage } from "@botiverse/raft-shared";
+import { claudeQuotaHitModelWindow } from "../claudeModelQuota";
 import { PROVIDER_LIMIT_RESET_MAX_AHEAD_MS } from "../runtimeErrorDeliveryPolicy";
-import { CREDENTIAL_PROBLEM_MESSAGES, RUNTIME_MODEL_REFUSAL_MESSAGE, type CredentialProblemCode } from "../runtimeErrorDiagnostics";
+import { CREDENTIAL_PROBLEM_MESSAGES, isRuntimeInputTooLargeErrorText, RUNTIME_MODEL_REFUSAL_MESSAGE, type CredentialProblemCode } from "../runtimeErrorDiagnostics";
 import { SendIntentArgumentScanner } from "./sendIntentScanner";
 import type { ParsedEvent, ProviderQuotaObservation, ProviderQuotaRateLimitType } from "./types";
 
@@ -22,9 +23,11 @@ function extractSubagentLineage(event: Record<string, any>): SubagentLineage["su
   const parentToolUseId = finiteString(event.parent_tool_use_id);
   const subagentType = finiteString(event.subagent_type);
   if (!parentToolUseId && !subagentType) return undefined;
+  const model = finiteString(event.message?.model);
   return {
     ...(parentToolUseId ? { parentToolUseId } : {}),
     ...(subagentType ? { subagentType } : {}),
+    ...(model ? { model } : {}),
     phase: "active",
   };
 }
@@ -51,10 +54,11 @@ function taskLifecyclePhase(subtype: string): "started" | "progress" | "notifica
  * named type is "other". Undefined when the envelope names none (older
  * Claude Code, which only sent these for sub-agents).
  */
-function taskKindFromType(value: unknown): "agent" | "command" | "other" | undefined {
+function taskKindFromType(value: unknown): "agent" | "command" | "mcp_task" | "other" | undefined {
   const taskType = finiteString(value);
   if (!taskType) return undefined;
   if (taskType === "local_bash") return "command";
+  if (taskType === "mcp_task") return "mcp_task";
   // Agents and agent-team teammates (`in_process_teammate`) are sub-agents.
   return /agent|teammate/.test(taskType) ? "agent" : "other";
 }
@@ -89,6 +93,32 @@ function isProviderApiFailureText(value: string, hasToolUse: boolean): boolean {
     );
 }
 
+/**
+ * #triage:#484: prompt/context-overflow wording Claude Code can emit on an
+ * assistant error line while compacting, before retrying and emitting
+ * `compact_boundary`. Matches both `isRuntimeInputTooLargeErrorText` and
+ * Claude's own "Prompt is too long" / "Conversation too long" wording (which
+ * `classifyRuntimeError` deliberately leaves as `RuntimeError`).
+ */
+function isClaudeCompactionInputTooLargeError(text: string): boolean {
+  return isRuntimeInputTooLargeErrorText(text)
+    || /\bprompt is too long\b|\bconversation too long\b|\bexceed(?:s)?\s+(?:the\s+)?context\s+limit\b|\bcontext[_\s]+length[_\s]+exceeded\b/i.test(text);
+}
+
+/**
+ * #triage:#484: when an error `result` arrives with a deferred compaction
+ * prompt-too-long error still held, prefer the `result`'s own error if it
+ * carries a distinct non-input-too-large failure (e.g. `usage_limit_reached`,
+ * `overloaded`, or specific non-generic failure text) instead of shadowing it.
+ */
+function shouldPreferResultErrorOverDeferredCompaction(event: Record<string, unknown>): boolean {
+  if (event.is_error === true && claudeApiErrorLimit(event)?.usageLimitReached) return true;
+  const codes = claudeProviderError(event)?.codes;
+  if (codes?.some((code) => code !== "invalid_request" && code !== "invalid_request_error")) return true;
+  const detail = collectResultErrorDetail(event, "");
+  return detail.length > 0 && !/^execution failed$/i.test(detail) && !isClaudeCompactionInputTooLargeError(detail);
+}
+
 // task #379: wording Claude Code uses when an account or budget limit is used
 // up (as opposed to a short throttle). Matched only on assistant messages that
 // already carry the SDK `error` field, never on free model text.
@@ -99,7 +129,8 @@ const CLAUDE_QUOTA_EXHAUSTED_TEXT = [
   /\bused your included\b[^.\n]{0,60}\busage\b/i,
 ];
 
-type ClaudeRateLimitObservation = { status: string; resetsAtSec?: number; rateLimitType?: ProviderQuotaRateLimitType };
+/** `rawRateLimitType`: the window as Claude named it, known to this daemon or not (#proj-runtime:#102: `seven_day_<model>`). */
+type ClaudeRateLimitObservation = { status: string; resetsAtSec?: number; rateLimitType?: ProviderQuotaRateLimitType; rawRateLimitType?: string };
 
 /**
  * #proj-raft-computer:#68: Claude Code's typed API error on an assistant or
@@ -135,7 +166,7 @@ function classifyClaudeAccountProblem(codes: readonly string[]): CredentialProbl
   return codes.includes("verification_required") ? "verification_required" : null;
 }
 
-type ClaudeProviderLimit = { kind: "quota_exhausted" | "transient_rate_limit"; resetsAt?: string; rateLimitType?: ProviderQuotaRateLimitType };
+type ClaudeProviderLimit = { kind: "quota_exhausted" | "transient_rate_limit"; resetsAt?: string; rateLimitType?: ProviderQuotaRateLimitType; modelWindow?: string };
 
 /**
  * #proj-runtime:#66: Claude Code's typed kind for a request its account's
@@ -147,7 +178,7 @@ type ClaudeProviderLimit = { kind: "quota_exhausted" | "transient_rate_limit"; r
 const CLAUDE_USAGE_LIMIT_API_ERROR = "usage_limit_reached";
 
 /** What a Claude API-error line itself says about the account limit that refused it. */
-type ClaudeApiErrorLimit = { usageLimitReached: boolean; resetsAtSec?: number; rateLimitType?: ProviderQuotaRateLimitType };
+type ClaudeApiErrorLimit = { usageLimitReached: boolean; resetsAtSec?: number; rateLimitType?: ProviderQuotaRateLimitType; rawRateLimitType?: string };
 
 function knownRateLimitType(value: unknown): ProviderQuotaRateLimitType | undefined {
   return typeof value === "string" && PROVIDER_QUOTA_RATE_LIMIT_TYPES.has(value) ? value as ProviderQuotaRateLimitType : undefined;
@@ -169,12 +200,14 @@ function claudeApiErrorLimit(event: Record<string, unknown>): ClaudeApiErrorLimi
   const info = paramFields?.rate_limit_info ?? paramFields?.rateLimitInfo;
   const infoFields = info && typeof info === "object" && !Array.isArray(info) ? info as Record<string, unknown> : undefined;
   const resetsAtSec = finiteNumber(infoFields?.resetsAt ?? infoFields?.resets_at);
-  const rateLimitType = knownRateLimitType(infoFields?.rateLimitType ?? infoFields?.rate_limit_type);
-  if (!usageLimitReached && resetsAtSec === undefined && !rateLimitType) return undefined;
+  const rawRateLimitType = finiteString(infoFields?.rateLimitType ?? infoFields?.rate_limit_type);
+  const rateLimitType = knownRateLimitType(rawRateLimitType);
+  if (!usageLimitReached && resetsAtSec === undefined && !rawRateLimitType) return undefined;
   return {
     usageLimitReached,
     ...(resetsAtSec !== undefined ? { resetsAtSec } : {}),
     ...(rateLimitType ? { rateLimitType } : {}),
+    ...(rawRateLimitType ? { rawRateLimitType } : {}),
   };
 }
 
@@ -190,8 +223,17 @@ function plausibleResetIso(resetsAtSec: number | undefined, nowMs: number): stri
   return resetMs > nowMs && resetMs - nowMs <= PROVIDER_LIMIT_RESET_MAX_AHEAD_MS ? new Date(resetMs).toISOString() : undefined;
 }
 
-function quotaExhausted(resetsAt: string | undefined, rateLimitType: ProviderQuotaRateLimitType | undefined): ClaudeProviderLimit {
-  return { kind: "quota_exhausted", ...(resetsAt ? { resetsAt } : {}), ...(rateLimitType ? { rateLimitType } : {}) };
+/**
+ * `modelWindow` (#proj-runtime:#102): the per-model window the refusal names,
+ * by its window type or its text (claudeQuotaHitModelWindow).
+ */
+function quotaExhausted(
+  resetsAt: string | undefined,
+  rateLimitType: ProviderQuotaRateLimitType | undefined,
+  hit: { rawRateLimitType?: string; text: string },
+): ClaudeProviderLimit {
+  const modelWindow = claudeQuotaHitModelWindow({ rateLimitType: hit.rawRateLimitType, text: hit.text });
+  return { kind: "quota_exhausted", ...(resetsAt ? { resetsAt } : {}), ...(rateLimitType ? { rateLimitType } : {}), ...(modelWindow ? { modelWindow } : {}) };
 }
 
 function classifyClaudeProviderLimit(
@@ -214,13 +256,21 @@ function classifyClaudeProviderLimit(
     // refusal (rejected, its window not reset): an allowed or warning reading
     // describes another window than the one that refused.
     const event = lastRateLimit && rejectedWindowCurrent ? lastRateLimit : null;
-    return quotaExhausted(reportedResetsAt ?? plausibleResetIso(event?.resetsAtSec, nowMs), apiErrorLimit.rateLimitType ?? event?.rateLimitType);
+    return quotaExhausted(reportedResetsAt ?? plausibleResetIso(event?.resetsAtSec, nowMs), apiErrorLimit.rateLimitType ?? event?.rateLimitType, {
+      rawRateLimitType: apiErrorLimit.rawRateLimitType ?? event?.rawRateLimitType,
+      text,
+    });
   }
   if (sdkError !== "rate_limit") return undefined;
   if (lastRateLimit && rejectedWindowCurrent) {
-    return quotaExhausted(reportedResetsAt ?? plausibleResetIso(lastRateLimit.resetsAtSec, nowMs), apiErrorLimit?.rateLimitType ?? lastRateLimit.rateLimitType);
+    return quotaExhausted(reportedResetsAt ?? plausibleResetIso(lastRateLimit.resetsAtSec, nowMs), apiErrorLimit?.rateLimitType ?? lastRateLimit.rateLimitType, {
+      rawRateLimitType: apiErrorLimit?.rawRateLimitType ?? lastRateLimit.rawRateLimitType,
+      text,
+    });
   }
-  if (CLAUDE_QUOTA_EXHAUSTED_TEXT.some((pattern) => pattern.test(text))) return quotaExhausted(reportedResetsAt, apiErrorLimit?.rateLimitType);
+  if (CLAUDE_QUOTA_EXHAUSTED_TEXT.some((pattern) => pattern.test(text))) {
+    return quotaExhausted(reportedResetsAt, apiErrorLimit?.rateLimitType, { rawRateLimitType: apiErrorLimit?.rawRateLimitType, text });
+  }
   return { kind: "transient_rate_limit" };
 }
 
@@ -459,6 +509,12 @@ export class ClaudeEventNormalizer {
   // task #379: set when this turn's assistant message already reported a
   // runtime-declared API error, so the turn's `result` does not count it twice.
   private turnApiErrorReported = false;
+  // #triage:#484: Claude Code can emit an input-too-large assistant error line
+  // while compacting and then retry and recover with `compact_boundary`. Hold
+  // that error until either `compact_boundary` / normal output discards it or
+  // an error `result` flushes it.
+  private compacting = false;
+  private deferredCompactionError: Extract<ParsedEvent, { kind: "error" }> | null = null;
   /**
    * #proj-runtime:#54: the context the main agent's last model request carried
    * (input + cache read + cache write of that request's `usage`). The result's
@@ -480,7 +536,7 @@ export class ClaudeEventNormalizer {
    * progress and notification envelopes name no `task_type`. Forgotten at the
    * task's notification.
    */
-  private readonly nonAgentTasks = new Map<string, "command" | "other">();
+  private readonly nonAgentTasks = new Map<string, "command" | "mcp_task" | "other">();
 
   noteInterruptRequested(): void {
     this.interruptRequested = true;
@@ -506,6 +562,8 @@ export class ClaudeEventNormalizer {
         // to one session; another session must not inherit them.
         this.lastRateLimit = null;
         this.turnApiErrorReported = false;
+        this.compacting = false;
+        this.deferredCompactionError = null;
       }
       this.currentSession = eventSessionId;
     }
@@ -516,11 +574,16 @@ export class ClaudeEventNormalizer {
       // with no assistant line before it (the result repeats `api_error`).
       const apiErrorLimit = message.is_error === true ? claudeApiErrorLimit(message) : undefined;
       const providerLimit = apiErrorLimit?.usageLimitReached
-        ? classifyClaudeProviderLimit("rate_limit", "", this.lastRateLimit, this.nowMs(), apiErrorLimit)
+        ? classifyClaudeProviderLimit("rate_limit", collectResultErrorDetail(message, ""), this.lastRateLimit, this.nowMs(), apiErrorLimit)
         : undefined;
+      const rawDetail = collectResultErrorDetail(message, "");
+      const hasNativeReason = rawDetail.length > 0;
       events.push({
         kind: "error",
-        message: collectResultErrorDetail(message, fallback),
+        message: hasNativeReason ? rawDetail : fallback,
+        ...(!hasNativeReason && fallback === "Execution failed" && !providerError && !providerLimit
+          ? { nativeReasonPresent: false, reasonProvenance: "daemon_fallback" as const }
+          : {}),
         ...(providerLimit ? { providerLimit } : {}),
         ...(providerError ? { providerError } : {}),
       });
@@ -532,7 +595,10 @@ export class ClaudeEventNormalizer {
           ? event.rate_limit_info
           : {};
         const status = finiteString(info.status);
-        if (status) this.lastRateLimit = { status, resetsAtSec: finiteNumber(info.resetsAt), rateLimitType: knownRateLimitType(info.rateLimitType) };
+        if (status) {
+          const rawRateLimitType = finiteString(info.rateLimitType);
+          this.lastRateLimit = { status, resetsAtSec: finiteNumber(info.resetsAt), rateLimitType: knownRateLimitType(rawRateLimitType), ...(rawRateLimitType ? { rawRateLimitType } : {}) };
+        }
         const providerQuota = parseClaudeRateLimitInfo(event.rate_limit_info, this.nowMs());
         events.push({
           kind: "telemetry",
@@ -561,6 +627,7 @@ export class ClaudeEventNormalizer {
         // We keep the parser narrow to those live-stream seams to avoid
         // double-emitting finish events from intermediate status updates.
         if (event.subtype === "status" && event.status === "compacting") {
+          if (!extractSubagentLineage(event)) this.compacting = true;
           events.push({ kind: "compaction_started" });
         }
         if (event.subtype === "status" && event.status === "requesting") {
@@ -578,7 +645,11 @@ export class ClaudeEventNormalizer {
           const after = nonNegativeInteger(metadata?.post_tokens);
           // #proj-runtime:#67: the last request's context is gone with the
           // compaction; what it left (when reported) is the context now.
-          if (!extractSubagentLineage(event)) this.lastRequestContextTokens = after ?? null;
+          if (!extractSubagentLineage(event)) {
+            this.lastRequestContextTokens = after ?? null;
+            this.compacting = false;
+            this.deferredCompactionError = null;
+          }
           events.push({
             kind: "compaction_finished",
             ...(before !== undefined ? { contextBeforeTokens: before } : {}),
@@ -596,7 +667,7 @@ export class ClaudeEventNormalizer {
             const taskId = finiteString(event.task_id);
             const namedKind = taskKindFromType(event.task_type);
             const taskKind = namedKind ?? (taskId ? this.nonAgentTasks.get(taskId) : undefined);
-            if (taskId && phase === "started" && (taskKind === "command" || taskKind === "other")) this.nonAgentTasks.set(taskId, taskKind);
+            if (taskId && phase === "started" && (taskKind === "command" || taskKind === "mcp_task" || taskKind === "other")) this.nonAgentTasks.set(taskId, taskKind);
             // Forgotten only at the end the daemon takes as one (a closed status).
             if (taskId && phase === "notification" && taskNotificationStatus(event.status)) this.nonAgentTasks.delete(taskId);
             events.push({
@@ -669,6 +740,8 @@ export class ClaudeEventNormalizer {
               if (refusalNotice) continue;
               if (accountProblem) {
                 if (this.turnApiErrorReported) continue;
+                this.compacting = false;
+                this.deferredCompactionError = null;
                 this.turnApiErrorReported = true;
                 events.push({
                   kind: "error",
@@ -679,21 +752,45 @@ export class ClaudeEventNormalizer {
                 });
               } else if (sdkError) {
                 const providerLimit = classifyClaudeProviderLimit(sdkError, block.text, this.lastRateLimit, this.nowMs(), claudeApiErrorLimit(event));
-                this.turnApiErrorReported = true;
-                events.push({
+                const errorEvent: Extract<ParsedEvent, { kind: "error" }> = {
                   kind: "error",
                   message: block.text,
                   nativeReasonPresent: true,
                   reasonProvenance: "runtime_error_event",
                   ...(providerLimit ? { providerLimit } : {}),
                   ...(providerError ? { providerError } : {}),
-                });
+                };
+                if (this.compacting && !providerLimit && isClaudeCompactionInputTooLargeError(block.text)) {
+                  this.deferredCompactionError = errorEvent;
+                } else {
+                  this.compacting = false;
+                  this.deferredCompactionError = null;
+                  this.turnApiErrorReported = true;
+                  events.push(errorEvent);
+                }
               } else if (isProviderApiFailureText(block.text, hasToolUse)) {
-                events.push({ kind: "error", message: block.text });
+                const errorEvent: Extract<ParsedEvent, { kind: "error" }> = { kind: "error", message: block.text };
+                if (!subagent && this.compacting && isClaudeCompactionInputTooLargeError(block.text)) {
+                  this.deferredCompactionError = errorEvent;
+                } else {
+                  if (!subagent) {
+                    this.compacting = false;
+                    this.deferredCompactionError = null;
+                  }
+                  events.push(errorEvent);
+                }
               } else {
+                if (!subagent) {
+                  this.compacting = false;
+                  this.deferredCompactionError = null;
+                }
                 events.push({ kind: "text", text: block.text, ...withLineage });
               }
             } else if (block.type === "tool_use") {
+              if (!subagent) {
+                this.compacting = false;
+                this.deferredCompactionError = null;
+              }
               events.push({
                 kind: "tool_call",
                 name: block.name || "unknown_tool",
@@ -704,6 +801,8 @@ export class ClaudeEventNormalizer {
             }
           }
           if (refusal && !this.turnApiErrorReported) {
+            this.compacting = false;
+            this.deferredCompactionError = null;
             this.turnApiErrorReported = true;
             events.push(modelRefusalError());
           }
@@ -745,6 +844,9 @@ export class ClaudeEventNormalizer {
         // error; the generic result failure is the same fact, not a second one.
         const apiErrorAlreadyReported = this.turnApiErrorReported;
         this.turnApiErrorReported = false;
+        const deferredCompactionError = this.deferredCompactionError;
+        this.compacting = false;
+        this.deferredCompactionError = null;
         const interrupted = this.interruptRequested && subtype !== "success";
         this.interruptRequested = false;
         if (interrupted) {
@@ -778,14 +880,30 @@ export class ClaudeEventNormalizer {
                   reasonProvenance: "runtime_error_event",
                   ...(resultProviderError ? { providerError: resultProviderError } : {}),
                 });
-              } else if (event.is_error && !apiErrorAlreadyReported) {
-                pushResultError(event, "Execution failed");
+              } else if (event.is_error) {
+                if (deferredCompactionError) {
+                  if (shouldPreferResultErrorOverDeferredCompaction(event)) {
+                    pushResultError(event, "Execution failed");
+                  } else {
+                    events.push(deferredCompactionError);
+                  }
+                } else if (!apiErrorAlreadyReported) {
+                  pushResultError(event, "Execution failed");
+                }
               }
               break;
 
             case "error_during_execution":
-              if ((stopReason !== "max_tokens" || isMaxTokenError) && !apiErrorAlreadyReported) {
-                pushResultError(event, "Execution failed");
+              if (stopReason !== "max_tokens" || isMaxTokenError) {
+                if (deferredCompactionError) {
+                  if (shouldPreferResultErrorOverDeferredCompaction(event)) {
+                    pushResultError(event, "Execution failed");
+                  } else {
+                    events.push(deferredCompactionError);
+                  }
+                } else if (!apiErrorAlreadyReported) {
+                  pushResultError(event, "Execution failed");
+                }
               }
               break;
 

@@ -136,7 +136,6 @@ test("each failure tells the harness whether to read again, stop, or repeat the 
     ["raftbench_read_permission_revoked", 403, "stop"],
     ["raftbench_run_not_owned", 404, "stop"],
     ["raftbench_service_credential_required", 403, "stop"],
-    ["raftbench_hosted_required", 403, "stop"],
     ["raftbench_submission_conflict", 409, "stop"],
     ["raftbench_unavailable", 503, "retry_identical"],
   ];

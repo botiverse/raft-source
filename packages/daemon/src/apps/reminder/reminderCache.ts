@@ -631,23 +631,6 @@ export class ReminderCache {
     }
   }
 
-  ackFireReceipt(identity: ReminderDueIdentity): boolean {
-    const record = this.records.get(identity.reminderId);
-    if (!record) return false;
-    const index = record.receipts.findIndex((receipt) =>
-      sameDueIdentity(receiptIdentity(receipt), identity)
-    );
-    if (index < 0) return false;
-    const receipt = record.receipts[index]!;
-    receipt.serverAcked = true;
-    if (receipt.wakeEnqueued && receipt.itemConsumed) {
-      record.receipts.splice(index, 1);
-      this.clearFireRetry(identity);
-    }
-    this.persist();
-    return true;
-  }
-
   acceptFireRequest(
     identity: ReminderDueIdentity,
     requestId: string,

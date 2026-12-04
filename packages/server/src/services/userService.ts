@@ -13,7 +13,8 @@ import { enqueueOnboardingEmailJourneyForUser } from "./onboardingEmailJourneySe
 import { assertRegistrationEnabled } from "./registrationPolicy";
 import type { SocialAuthProfile, SocialAuthProvider } from "./socialAuthService";
 import * as legalAcceptanceService from "./legalAcceptanceService";
-import { DEPRECATED_GRAVATAR_HASH, currentDate, isReservedAgentName, normalizeRailTabOrder, normalizeShortcutOverrides, validateName } from "@botiverse/raft-shared";
+import { DEPRECATED_GRAVATAR_HASH, currentDate, isReservedHandle, nameValidationSentence, normalizeRailTabOrder, normalizeShortcutOverrides, validateHandle } from "@botiverse/raft-shared";
+import { handleKeyColumns, isConfusableHandleKeyViolation, isPersonHandleConfusable } from "./principalHandleService";
 import type { StoredComposerSendKey, StoredShortcutOverrides } from "@botiverse/raft-shared";
 import { createSession, denyLoginCodesApprovedBy, revokeAllUserSessionsInTransaction } from "./sessionService";
 import { revokeKeysOfRevokedDeviceSessions } from "./deviceSessionKeys";
@@ -124,6 +125,8 @@ export type CompleteProfileErrorCode =
   | "PROFILE_SETUP_ALREADY_COMPLETED"
   | "PROFILE_SETUP_NAME_INVALID"
   | "PROFILE_SETUP_NAME_TAKEN"
+  /** Too similar to another person's handle or an agent's on one of their servers (#wg-rbac:#137 rule 2). */
+  | "PROFILE_SETUP_NAME_CONFUSABLE"
   | "PROFILE_SETUP_USER_NOT_FOUND";
 
 export class CompleteProfileError extends Error {
@@ -206,6 +209,18 @@ export async function isUsernameAvailable(name: string): Promise<boolean> {
   return !existing;
 }
 
+/**
+ * True when `userId` may not choose `name` because it is confusable with
+ * another person's handle or an agent's on one of their servers (rule 2,
+ * isPersonHandleConfusable). Advisory, like isUsernameAvailable.
+ */
+export async function isUsernameConfusable(userId: string, name: string): Promise<boolean> {
+  return isPersonHandleConfusable(getDb(), name.trim(), userId);
+}
+
+/** The refusal sentence for a confusable person handle; names no account. */
+export const USERNAME_CONFUSABLE_ERROR = nameValidationSentence({ code: "confusable" }, "Username");
+
 async function getProfileSetupProvider(
   database: DatabaseExecutor,
   userId: string,
@@ -271,19 +286,23 @@ function slugifyUserName(seed: string): string {
   return fallback.length >= 5 ? fallback : `${fallback}-user`;
 }
 
+/** Free for a new person: not taken, nor confusable with another person's handle (rule 2). */
+async function userNameIsFree(candidate: string, database: DatabaseExecutor): Promise<boolean> {
+  const [existingUser] = await database.select({ id: users.id }).from(users).where(eq(users.name, candidate));
+  return !existingUser && !(await isPersonHandleConfusable(database, candidate));
+}
+
 async function generateAvailableUserName(seed: string, database: DatabaseExecutor): Promise<string> {
   const base = slugifyUserName(seed);
 
   for (let suffix = 0; suffix < 100; suffix++) {
     const candidate = suffix === 0 ? base : `${base}-${suffix + 1}`;
-    const [existingUser] = await database.select({ id: users.id }).from(users).where(eq(users.name, candidate));
-    if (!existingUser) return candidate;
+    if (await userNameIsFree(candidate, database)) return candidate;
   }
 
   for (let attempt = 0; attempt < 10; attempt++) {
     const candidate = `${base}-${randomBytes(2).toString("hex")}`;
-    const [existingUser] = await database.select({ id: users.id }).from(users).where(eq(users.name, candidate));
-    if (!existingUser) return candidate;
+    if (await userNameIsFree(candidate, database)) return candidate;
   }
 
   throw new Error("Failed to allocate a unique username");
@@ -387,6 +406,9 @@ export async function createUser(
     if (existingName) {
       throw new Error("Username is already taken");
     }
+    if (await isPersonHandleConfusable(db, name)) {
+      throw new Error(USERNAME_CONFUSABLE_ERROR);
+    }
   }
 
   const passwordHash = await argon2.hash(password);
@@ -405,6 +427,8 @@ export async function createUser(
       const [user] = await transaction.insert(users).values({
         email: normalizedEmail,
         name: pendingHandle ?? name!,
+        // A pending_* placeholder has no keys: it is no one's chosen handle.
+        ...(pendingHandle ? {} : handleKeyColumns(name!)),
         displayName: options.deferProfileSetup ? null : name,
         // Email sign-up joins no server yet: no avatar (newAccountAvatarUrlFor).
         passwordHash,
@@ -430,6 +454,9 @@ export async function createUser(
   } catch (err) {
     if (isExactUserNameUniqueViolation(err)) {
       throw new Error("Username is already taken");
+    }
+    if (isConfusableHandleKeyViolation(err)) {
+      throw new Error(USERNAME_CONFUSABLE_ERROR);
     }
     throw err;
   }
@@ -606,8 +633,13 @@ export async function finishPasswordSignInAfterSecondFactor(
   return finishPasswordSignInLocked(tx, current, input.proof, input.linkInLock);
 }
 
+/** Whether this deployment has staging self-account retirement at all (staging only). */
+export function isStagingSelfAccountDeployment(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.SLOCK_RELEASE_BRANCH === "staging";
+}
+
 export async function retireStagingSelfAccount(userId: string, actorUserId: string, capability: string) {
-  if (process.env.SLOCK_RELEASE_BRANCH !== "staging") {
+  if (!isStagingSelfAccountDeployment()) {
     throw new Error("STAGING_SELF_ACCOUNT_ONLY");
   }
   if (userId !== actorUserId) throw new Error("RETIREMENT_OWNER_MISMATCH");
@@ -1185,6 +1217,7 @@ export async function createSocialUser(
         const [newUser] = await transaction.insert(users).values({
           email: normalizedEmail,
           name: userName,
+          ...(options.deferProfileSetup ? {} : handleKeyColumns(userName)),
           // A deferred account's `userName` is an internal pending_* reservation,
           // never a person-facing identity default. When a provider such as Apple
           // omits a name, align the editable display name with the already-generated
@@ -1365,11 +1398,11 @@ export async function completeProfile(
   const db = getDb();
   const name = input.name.trim();
   const displayName = input.displayName.trim();
-  const nameError = validateName(name, "Name", 5);
+  const nameError = validateHandle(name, "Name", 5);
   if (
     nameError
     || name.toLowerCase().startsWith(PROFILE_SETUP_PLACEHOLDER_PREFIX)
-    || isReservedAgentName(name)
+    || isReservedHandle(name, "person")
   ) {
     throw new CompleteProfileError(
       "PROFILE_SETUP_NAME_INVALID",
@@ -1387,10 +1420,20 @@ export async function completeProfile(
   let completedNow = false;
   try {
     completed = await db.transaction(async (transaction) => {
+      // Rule 2: not confusable with another person's handle, nor an agent's on
+      // a server this person is already on (an SSO sign-up joins one first).
+      if (await isPersonHandleConfusable(transaction, name, userId)) {
+        const [current] = await transaction.select({ name: users.name }).from(users).where(eq(users.id, userId));
+        // A same-payload replay keeps the handle it already has.
+        if (current?.name !== name) {
+          throw new CompleteProfileError("PROFILE_SETUP_NAME_CONFUSABLE", USERNAME_CONFUSABLE_ERROR);
+        }
+      }
       const [updated] = await transaction
         .update(users)
         .set({
           name,
+          ...handleKeyColumns(name),
           displayName,
           profileSetupCompletedAt: currentDate(),
           profileSetupSuggestedHandle: null,
@@ -1422,6 +1465,9 @@ export async function completeProfile(
   } catch (err) {
     if (isExactUserNameUniqueViolation(err)) {
       throw new CompleteProfileError("PROFILE_SETUP_NAME_TAKEN", "Username is already taken");
+    }
+    if (isConfusableHandleKeyViolation(err)) {
+      throw new CompleteProfileError("PROFILE_SETUP_NAME_CONFUSABLE", USERNAME_CONFUSABLE_ERROR);
     }
     throw err;
   }
@@ -1467,6 +1513,21 @@ export async function requestPasswordReset(email: string): Promise<void> {
   });
 
   await sendPasswordResetEmail(user.email, user.name, token);
+}
+
+/**
+ * The person a reset link is for while it can still be used (what
+ * resetPassword checks before it consumes it: a known, unexpired token of a
+ * person not retired). Nothing is consumed: the reset page's preview of what
+ * the reset disconnects (services/securityRevokePreview.ts).
+ */
+export async function passwordResetTokenUserId(token: string): Promise<string | null> {
+  const [row] = await getDb()
+    .select({ userId: passwordResets.userId })
+    .from(passwordResets)
+    .innerJoin(users, eq(users.id, passwordResets.userId))
+    .where(and(eq(passwordResets.tokenHash, hashToken(token)), gt(passwordResets.expiresAt, currentDate()), isNull(users.retiredAt)));
+  return row?.userId ?? null;
 }
 
 export async function resetPassword(token: string, newPassword: string): Promise<{ success: boolean; userId?: string }> {

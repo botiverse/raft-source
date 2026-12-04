@@ -11,7 +11,6 @@ import { and, desc, eq } from "drizzle-orm";
 import type { Server as SocketServer } from "socket.io";
 import { DESKTOP_NOTIFICATION_EVENT, NOTIFICATION_FOLLOWED_THREAD_REPLIES_SWITCH_FEATURE_FLAG_KEY, type DesktopNotificationV1 } from "@botiverse/raft-shared";
 import { createApiTest } from "../../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../../test/integration/taskV2Flag";
 import { getDb } from "../../db/index";
 import {
   agentMigrations,
@@ -262,8 +261,9 @@ const CATEGORY: Record<EventName, string | null> = {
   unfollowedMention: "mention",
   threadMention: "mention",
   taskConversation: "thread",
-  taskStatusPersonal: "task_status",
-  taskStatusFollower: "task_status",
+  // The task status line is a state-change line (#wg-task-v2:#31): no push.
+  taskStatusPersonal: null,
+  taskStatusFollower: null,
   taskAssigned: "task_assigned",
   agentAttention: "agent_attention",
   reminder: "reminder",
@@ -271,8 +271,6 @@ const CATEGORY: Record<EventName, string | null> = {
   rename: null,
   silentNoticeMention: "mention",
 };
-
-const TASK_EVENTS = new Set<EventName>(["taskConversation", "taskStatusPersonal", "taskStatusFollower", "taskAssigned"]);
 
 async function prepare(w: World, event: EventName): Promise<Prepared> {
   const { http, seed, sender, receiver, other, serverId } = w;
@@ -458,13 +456,12 @@ interface CaseResult {
   eventKey: string;
 }
 
-async function newWorld(ctx: Pick<World, "app" | "http" | "seed">, opts: { taskV2: boolean }): Promise<World> {
+async function newWorld(ctx: Pick<World, "app" | "http" | "seed">): Promise<World> {
   const person = (displayName: string) => ctx.seed.human({ name: `${displayName.toLowerCase()}-${randomUUID().slice(0, 8)}`, displayName });
   const sender = await person("Sam");
   const receiver = await person("Rita");
   const other = await person("Olga");
   const server = await ctx.seed.server({ owner: sender, members: [receiver, other], name: "Acme" });
-  if (opts.taskV2) await enableTaskV2ConversationsForServer(server.id);
   for (const person of [sender, receiver, other]) await seedDevices(person, server.id);
   return { ...ctx, sender, receiver, other, serverId: server.id };
 }
@@ -484,7 +481,7 @@ async function runCase(
   const level = input.level ?? "server:all";
   const activity = input.activity ?? "none";
   const label = `${input.event} @ ${level} / ${activity}`;
-  const world = await newWorld(ctx, { taskV2: TASK_EVENTS.has(input.event) });
+  const world = await newWorld(ctx);
   const prepared = await prepare(world, input.event);
   await applyLevel(world, prepared, level);
   await input.beforeFire?.(world);
@@ -563,8 +560,9 @@ withTransports("every event type at server level all with no device active", asy
     { event: "unfollowedMention", expect: "notify" },
     { event: "threadMention", expect: "notify" },
     { event: "taskConversation", expect: "notify" },
-    { event: "taskStatusPersonal", expect: "notify" },
-    { event: "taskStatusFollower", expect: "notify" },
+    // A state-change line, like a rename: the creator and a follower get no row (#wg-task-v2:#31).
+    { event: "taskStatusPersonal", expect: "no_row" },
+    { event: "taskStatusFollower", expect: "no_row" },
     { event: "taskAssigned", expect: "notify" },
     { event: "agentAttention", expect: "notify" },
     { event: "reminder", expect: "notify" },
@@ -581,8 +579,6 @@ withTransports("server levels: mentions keeps everything about me, none silences
     { event: "dm", level: "server:mentions", expect: "notify" },
     { event: "thread", level: "server:mentions", expect: "notify" },
     { event: "sameSend", level: "server:mentions", expect: "notify" },
-    { event: "taskStatusPersonal", level: "server:mentions", expect: "notify" },
-    { event: "taskStatusFollower", level: "server:mentions", expect: "notify" },
     { event: "taskAssigned", level: "server:mentions", expect: "notify" },
     { event: "agentAttention", level: "server:mentions", expect: "notify" },
     { event: "reminder", level: "server:mentions", expect: "notify" },
@@ -594,7 +590,6 @@ withTransports("server levels: mentions keeps everything about me, none silences
     // None silences a followed thread too, manual or automatic.
     { event: "thread", level: "server:none", expect: "suppressed:server_none" },
     { event: "sameSend", level: "server:none", expect: "suppressed:server_none" },
-    { event: "taskStatusPersonal", level: "server:none", expect: "suppressed:server_none" },
     { event: "taskAssigned", level: "server:none", expect: "suppressed:server_none" },
     { event: "agentAttention", level: "server:none", expect: "suppressed:server_none" },
     { event: "reminder", level: "server:none", expect: "suppressed:server_none" },
@@ -608,7 +603,6 @@ withTransports("channel levels: an explicit channel level beats the server level
     { event: "mention", level: "server:none+channel:all", expect: "notify" },
     { event: "dm", level: "server:none+channel:all", expect: "notify" },
     { event: "sameSend", level: "server:none+channel:all", expect: "notify" },
-    { event: "taskStatusPersonal", level: "server:none+channel:all", expect: "notify" },
     { event: "agentAttention", level: "server:none+channel:all", expect: "notify" },
 
     { event: "channel", level: "server:all+channel:none", expect: "suppressed:channel_level" },
@@ -617,8 +611,6 @@ withTransports("channel levels: an explicit channel level beats the server level
     { event: "sameSend", level: "server:all+channel:none", expect: "suppressed:channel_level" },
     // Nothing on the channel silences its followed threads too (a thread has no level to beat it).
     { event: "thread", level: "server:all+channel:none", expect: "suppressed:channel_level" },
-    { event: "taskStatusPersonal", level: "server:all+channel:none", expect: "suppressed:channel_level" },
-    { event: "taskStatusFollower", level: "server:all+channel:none", expect: "suppressed:channel_level" },
     { event: "agentAttention", level: "server:all+channel:none", expect: "suppressed:channel_level" },
 
     { event: "channel", level: "channel:mentions", expect: "suppressed:channel_level" },
@@ -714,7 +706,7 @@ const followedThreadRepliesOff = async (w: World) => {
   await call(w.http, w.receiver, w.serverId, "PATCH", "/api/me/notification-settings", { followedThreadReplies: false });
 };
 
-withTransports("followed-thread replies off: a followed thread or task conversation alerts nowhere unless it @mentions me; tasks are unchanged", async (ctx, transports) => {
+withTransports("followed-thread replies off: a followed thread or task conversation alerts nowhere unless it @mentions me; assignments are unchanged", async (ctx, transports) => {
   const mismatches: string[] = [];
   const cases: Array<{ event: EventName; level?: LevelCase; activity?: Activity; expect: Outcome }> = [
     { event: "thread", expect: "suppressed:followed_thread_replies_off" },
@@ -734,9 +726,7 @@ withTransports("followed-thread replies off: a followed thread or task conversat
     { event: "unfollowedMention", expect: "notify" },
     // Level none still wins with its own reason.
     { event: "thread", level: "server:none", expect: "suppressed:server_none" },
-    // Task status and assignment are not followed-thread replies.
-    { event: "taskStatusPersonal", expect: "notify" },
-    { event: "taskStatusFollower", expect: "notify" },
+    // An assignment is not a followed-thread reply.
     { event: "taskAssigned", expect: "notify" },
     // Not about threads at all.
     { event: "channel", expect: "notify" },

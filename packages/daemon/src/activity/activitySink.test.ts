@@ -90,7 +90,7 @@ describe("LegacyActivitySink", () => {
     expect(h.events.at(-1)!.attrs).toMatchObject({ is_heartbeat: true, entry_kinds: "" });
   });
 
-  it("answers a probe with the probe id and no observation time", () => {
+  it("answers a probe with the probe id and forwards observedAtMs only when provided", () => {
     const h = harness();
     h.transport.respondToProbe({
       agentId: "a1",
@@ -102,6 +102,16 @@ describe("LegacyActivitySink", () => {
     expect(h.sent[0]).toMatchObject({ probeId: "probe-7", clientSeq: 1, isHeartbeat: false });
     expect(h.sent[0]).not.toHaveProperty("observedAtMs");
     expect(h.events.at(-1)!.attrs).toMatchObject({ ap_present: false });
+
+    h.transport.respondToProbe({
+      agentId: "a1",
+      activityKind: "working",
+      detail: "Message received",
+      detailKind: "message_received",
+      launchId: "l1",
+      observedAtMs: 500,
+    }, "probe-8", producer);
+    expect(h.sent[1]).toMatchObject({ probeId: "probe-8", clientSeq: 2, isHeartbeat: false, observedAtMs: 500 });
   });
 
   it("passes caller-assigned sequences through unchanged on raw sends", () => {

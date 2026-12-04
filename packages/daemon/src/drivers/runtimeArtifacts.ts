@@ -5,6 +5,7 @@ import {
   readFileSync,
   readdirSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { ambientProcessEnv } from "../processEnvPatch";
@@ -82,6 +83,7 @@ export function allowedTranscriptRootsForRuntime(
       roots.push(homes.kimiCodeHome ?? kimiSdkHomeFromEnv(ambientProcessEnv(), homeDir));
       break;
     case "pi":
+    case "pi-sdk":
       roots.push(path.join(homeDir, ".pi"), path.join(homeDir, ".pi", "agent"));
       break;
   }
@@ -337,6 +339,62 @@ function runtimeSessionHandoffPath(fallbackDir: string, runtime: string, session
   return path.join(fallbackDir, ".slock", "runtime-sessions", `${runtime}-${safeSessionFilename(sessionId)}.jsonl`);
 }
 
+export const MAX_RUNTIME_SESSION_HANDOFF_FILES = 20;
+export const MAX_RUNTIME_SESSION_HANDOFF_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+
+/**
+ * #triage:#472 (PR #1376): keep `.slock/runtime-sessions/*.jsonl` bounded so
+ * old session handoff/diagnostic files do not accumulate forever in agent
+ * workspaces. Best-effort: never throws or removes `keepFilePath` or
+ * non-`.jsonl` entries.
+ */
+export function pruneRuntimeSessionHandoffs(
+  dir: string,
+  keepFilePath: string,
+  opts: { maxFiles?: number; maxAgeMs?: number; nowMs?: number } = {},
+): number {
+  const maxFiles = Math.max(1, opts.maxFiles ?? MAX_RUNTIME_SESSION_HANDOFF_FILES);
+  const maxAgeMs = Math.max(0, opts.maxAgeMs ?? MAX_RUNTIME_SESSION_HANDOFF_AGE_MS);
+  const nowMs = opts.nowMs ?? currentDate().getTime();
+  const keepResolved = path.resolve(keepFilePath);
+  let removed = 0;
+  try {
+    const entries = readdirSync(dir, { withFileTypes: true });
+    const candidates: Array<{ fullPath: string; name: string; mtimeMs: number }> = [];
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+      const fullPath = path.resolve(dir, entry.name);
+      if (fullPath === keepResolved) continue;
+      try {
+        const stat = statSync(fullPath);
+        if (nowMs - stat.mtimeMs > maxAgeMs) {
+          unlinkSync(fullPath);
+          removed += 1;
+        } else {
+          candidates.push({ fullPath, name: entry.name, mtimeMs: stat.mtimeMs });
+        }
+      } catch {
+        // Ignore racing deletes or unreadable entries.
+      }
+    }
+    const keepOthers = maxFiles - 1;
+    if (candidates.length > keepOthers) {
+      candidates.sort((a, b) => (b.mtimeMs - a.mtimeMs) || b.name.localeCompare(a.name));
+      for (const stale of candidates.slice(keepOthers)) {
+        try {
+          unlinkSync(stale.fullPath);
+          removed += 1;
+        } catch {
+          // Ignore racing deletes.
+        }
+      }
+    }
+  } catch {
+    // Directory missing or unreadable: nothing to prune.
+  }
+  return removed;
+}
+
 export type RuntimeTerminalCausePhase =
   | "session_start"
   | "prompt_request"
@@ -450,6 +508,7 @@ export function writeRuntimeLifecycleDiagnosticRecord(
 ): AgentRuntimeProfileRef | null {
   try {
     const filePath = runtimeSessionHandoffPath(opts.fallbackDir, opts.runtime, opts.sessionId);
+    const existedBefore = existsSync(filePath);
     mkdirSync(path.dirname(filePath), { recursive: true });
     const joinKey = [
       "runtime_lifecycle",
@@ -471,7 +530,7 @@ export function writeRuntimeLifecycleDiagnosticRecord(
       createdAt: currentDate().toISOString(),
     }) + "\n";
 
-    const currentSize = existsSync(filePath) ? statSync(filePath).size : 0;
+    const currentSize = existedBefore ? statSync(filePath).size : 0;
     if (currentSize + Buffer.byteLength(record, "utf8") > MAX_RUNTIME_LIFECYCLE_DIAGNOSTIC_BYTES) {
       writeFileSync(filePath, JSON.stringify({
         type: "runtime_lifecycle_history_truncated",
@@ -486,6 +545,7 @@ export function writeRuntimeLifecycleDiagnosticRecord(
       }) + "\n", { mode: 0o600 });
     }
     appendFileSync(filePath, record, { mode: 0o600 });
+    if (!existedBefore) pruneRuntimeSessionHandoffs(path.dirname(filePath), filePath);
     return {
       label: opts.sessionId,
       path: filePath,
@@ -500,6 +560,7 @@ export function writeRuntimeLifecycleDiagnosticRecord(
 export function writeRuntimeTerminalCauseRecord(opts: WriteRuntimeTerminalCauseOptions): AgentRuntimeProfileRef | null {
   try {
     const filePath = runtimeSessionHandoffPath(opts.fallbackDir, opts.runtime, opts.sessionId);
+    const existedBefore = existsSync(filePath);
     mkdirSync(path.dirname(filePath), { recursive: true });
     const diagnostics = buildRuntimeErrorDiagnosticEnvelope(opts.message);
     const joinKey = [
@@ -532,6 +593,7 @@ export function writeRuntimeTerminalCauseRecord(opts: WriteRuntimeTerminalCauseO
       errorMessageTruncated: diagnostics.spanAttrs.runtime_error_message_truncated,
       createdAt: currentDate().toISOString(),
     }) + "\n", { mode: 0o600 });
+    if (!existedBefore) pruneRuntimeSessionHandoffs(path.dirname(filePath), filePath);
     return {
       label: opts.sessionId,
       path: filePath,
@@ -553,6 +615,7 @@ function writeRuntimeSessionHandoff(
 ): AgentRuntimeProfileRef | null {
   try {
     const filePath = runtimeSessionHandoffPath(fallbackDir, runtime, sessionId);
+    const existedBefore = existsSync(filePath);
     mkdirSync(path.dirname(filePath), { recursive: true });
     const searchedPaths = resolve?.searchedPaths ?? [];
     const line = JSON.stringify({
@@ -564,10 +627,10 @@ function writeRuntimeSessionHandoff(
       resolveStatus: "transcript_resolve_missing",
       lookupMethod: resolve?.lookupMethod ?? "none",
       searchedPaths,
-      createdAt: new Date().toISOString(),
+      createdAt: currentDate().toISOString(),
       note: "The native runtime transcript file was not found on this machine; this daemon-created handoff records the runtime session identity + the directories checked for diagnostics.",
     }) + "\n";
-    const existing = existsSync(filePath) ? readFileSync(filePath, "utf8") : "";
+    const existing = existedBefore ? readFileSync(filePath, "utf8") : "";
     if (
       existing.includes("\"type\":\"runtime_terminal_cause\"") ||
       existing.includes("\"type\":\"runtime_lifecycle\"") ||
@@ -577,6 +640,7 @@ function writeRuntimeSessionHandoff(
     } else {
       writeFileSync(filePath, line, { mode: 0o600 });
     }
+    if (!existedBefore) pruneRuntimeSessionHandoffs(path.dirname(filePath), filePath);
     return {
       label: sessionId,
       path: filePath,
@@ -710,7 +774,7 @@ export function resolveRuntimeSessionRefDetailed(
   } else if (runtime === "kimi") {
     lookupMethod = "kimi_sdk_index";
     resolvedPath = findKimiSdkSessionDir(sessionId, opts?.agentId, homeDir);
-  } else if (runtime === "pi") {
+  } else if (runtime === "pi" || runtime === "pi-sdk") {
     lookupMethod = "pi_jsonl";
     resolvedPath = findPiSessionFile(sessionId, opts?.workingDirectory, homeDir);
   } else if (runtime === "builtin") {
@@ -756,7 +820,7 @@ export function resolveRuntimeSessionRefDetailed(
     ref.reason = `session file path not found; attempted_lookup=${lookupMethod}; searched=[${searchedPaths.join(", ")}]`;
     return { ref, resolution: "not_found", lookupMethod, searchedPaths };
   }
-  if (runtime !== "pi" && runtime !== "builtin") return { ref, resolution: "native", lookupMethod, searchedPaths };
+  if (runtime !== "pi" && runtime !== "pi-sdk" && runtime !== "builtin") return { ref, resolution: "native", lookupMethod, searchedPaths };
   const sessionChain = piSessionParentChain(resolvedPath, sessionId);
   const reason = sessionChainReason(sessionChain);
   if (reason) ref.reason = reason;

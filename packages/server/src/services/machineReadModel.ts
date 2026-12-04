@@ -27,6 +27,8 @@ type MachineReadModelInput = {
   installKind?: string | null;
   daemonVersion: string | null;
   lastHeartbeat: Date | null;
+  // Last refusal on `ready` below the Computer version floor (machines.versionRefusedAt).
+  versionRefusedAt?: Date | null;
   createdAt: Date;
   // Last Computer version this machine reported, persisted on `ready`.
   computerVersion?: string | null;
@@ -111,7 +113,7 @@ export async function buildMachineReadModel(
   agentOrchestrator: Pick<
     AgentOrchestrator,
     "getMachineStatus" | "getMachineStatusVersion" | "getMachineDaemonVersion"
-  > & Partial<Pick<AgentOrchestrator, "getMachineComputerVersion" | "getMachineComputerVersionFact" | "getMachineRuntimeVersions" | "getMachineDiskStatus" | "getMachineMemoryStatus" | "getMachineRuntimeDetection">>,
+  > & Partial<Pick<AgentOrchestrator, "getMachineComputerVersion" | "getMachineComputerVersionFact" | "getMachineRuntimeVersions" | "getMachineDiskStatus" | "getMachineMemoryStatus" | "getMachineRuntimeDetection" | "resolveEffectiveMachineRuntimes">>,
   opts?: { isComputer?: boolean; computerAttachedByCurrentUser?: boolean; agentCount?: number; viewerUserId?: string | null },
 ): Promise<MachineReadModel> {
   const liveDaemonVersion = agentOrchestrator.getMachineDaemonVersion(machine.id);
@@ -132,6 +134,9 @@ export async function buildMachineReadModel(
   const runtimeVersionsPromise = agentOrchestrator.getMachineRuntimeVersions
     ? agentOrchestrator.getMachineRuntimeVersions(machine.id)
     : Promise.resolve({});
+  const effectiveRuntimesPromise = agentOrchestrator.resolveEffectiveMachineRuntimes
+    ? agentOrchestrator.resolveEffectiveMachineRuntimes(machine.serverId, machine.id, machine.runtimes)
+    : Promise.resolve(machine.runtimes ?? null);
   const runtimeDetectionPromise = agentOrchestrator.getMachineRuntimeDetection
     ? agentOrchestrator.getMachineRuntimeDetection(machine.id)
     : Promise.resolve(null);
@@ -141,11 +146,12 @@ export async function buildMachineReadModel(
   const memoryStatusPromise = agentOrchestrator.getMachineMemoryStatus
     ? agentOrchestrator.getMachineMemoryStatus(machine.id)
     : Promise.resolve(null);
-  const [status, statusVersion, liveComputerFact, runtimeVersions, diskStatus, memoryStatus, runtimeDetection] = await Promise.all([
+  const [status, statusVersion, liveComputerFact, runtimeVersions, effectiveRuntimes, diskStatus, memoryStatus, runtimeDetection] = await Promise.all([
     agentOrchestrator.getMachineStatus(machine.id),
     agentOrchestrator.getMachineStatusVersion(machine.id),
     liveComputerFactPromise,
     runtimeVersionsPromise,
+    effectiveRuntimesPromise,
     diskStatusPromise,
     memoryStatusPromise,
     runtimeDetectionPromise,
@@ -154,7 +160,7 @@ export async function buildMachineReadModel(
     ...withoutMachineKeySecrets(machine),
     status,
     statusVersion,
-    runtimes: machine.runtimes || [],
+    runtimes: effectiveRuntimes || [],
     runtimeVersions,
     runtimeDetection: status === "online" ? (runtimeDetection ?? null) : null,
     hostname: machine.hostname ?? null,
@@ -165,6 +171,7 @@ export async function buildMachineReadModel(
     osId: normalizeOsId(machine.osId),
     osIdLike: normalizeOsIdLike(machine.osIdLike),
     lastHeartbeat: machine.lastHeartbeat ?? null,
+    versionRefusedAt: machine.versionRefusedAt ?? null,
     daemonVersion: liveDaemonVersion ?? machine.daemonVersion ?? null,
     ...computerVersionFields(status, liveComputerFact, machine),
     isComputer: opts?.isComputer ?? false,

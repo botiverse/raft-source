@@ -16,6 +16,8 @@ import { TestIntlProvider } from "../../../../tests/helpers/intl";
 import api from "../../../api/client";
 import { EditChannelDialog } from "../EditChannelDialog";
 import { useChannelStore } from "../../../store/channelStore";
+import { useChannelAuthorityStore, writeChannelAuthorityAnswers } from "../../../store/channelAuthorityStore";
+import { nextPatchSeq } from "../../../store/channelDomain";
 import { useServerStore } from "../../../store/serverStore";
 import { useAuthStore } from "../../../store/authStore";
 import { resetServerFeatureFlagsForTests } from "../../../store/serverFeatureFlags";
@@ -35,6 +37,7 @@ afterEach(() => {
   patches = [];
   useServerStore.setState(useServerStore.getInitialState(), true);
   useChannelStore.setState(useChannelStore.getInitialState(), true);
+  useChannelAuthorityStore.setState({ byChannel: {} });
   useAuthStore.setState({ user: null } as never);
   resetServerFeatureFlagsForTests();
 });
@@ -54,14 +57,18 @@ function seed({ role = "owner", publicPageLive = true, channel = {} }: Seed = {}
       id: CHANNEL_ID, serverId: SERVER_ID, name: "lobby", description: "", type: "channel",
       archivedAt: null, jointServers: [], joined: true,
       visitorVisible: false, guestVisible: false, hasExternalRelation: false,
-      channelCapabilities: {
-        editChannelMetadata: true,
-        changeChannelVisibility: true,
-        manageVisitorAccess: role !== "member",
-      },
       ...channel,
     }],
   } as never);
+  // The viewer's authority, as the per-viewer read answered it.
+  writeChannelAuthorityAnswers([{
+    id: CHANNEL_ID,
+    channelCapabilities: {
+      editChannelMetadata: true,
+      changeChannelVisibility: true,
+      manageVisitorAccess: role !== "member",
+    },
+  }], nextPatchSeq());
 }
 
 function stubPatch(respond: (body: Record<string, unknown>) => Promise<unknown>) {

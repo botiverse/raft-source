@@ -918,7 +918,7 @@ test("attachment-saves: only saved attachments the reader can see, each as a car
   const byId = new Map(saves.map((save) => [save.attachmentId, save.savedAs]));
   const ok = byId.get(savedHere.id)!;
   assert.equal(ok.status, "ok");
-  assert.deepEqual(ok.status === "ok" ? ok.card : null, here.artifact.card);
+  assert.deepEqual(ok.status === "ok" ? ok.card : null, { ...here.artifact.card, following: false });
   assert.deepEqual(byId.get(movedAway.id), { status: "unavailable", url: linkOf({ id: moved.artifact.card.id }) });
 
   // The owner sees every one of them.

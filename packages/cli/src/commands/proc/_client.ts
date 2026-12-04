@@ -39,6 +39,7 @@ export async function openProcApi(ctx: CommandContext): Promise<{ api: ProcApi; 
   }
   if (res.ok && res.data?.capability === PROC_CAPABILITY) return { api, listing: res.data };
   if (!res.ok && res.status === 501 && res.errorCode === "proc_unsupported") throw unsupported(PROC_UNSUPPORTED_PLATFORM);
+  // refusal-ok: the local daemon's API, not the Raft Server (proc_unsupported is the daemon's own code); an older daemon has no code to send, its status is the signal.
   if (res.ok || res.status === 404 || res.status === 405 || res.status === 501) throw unsupported(PROC_UNSUPPORTED_OLDER_DAEMON);
   throw procFailure(res);
 }

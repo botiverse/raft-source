@@ -1225,6 +1225,228 @@ exports[`each type, prepared and executed > channel:create prepared 1`] = `
 }
 `;
 
+exports[`each type, prepared and executed > channel:invite_external executed 1`] = `
+{
+  "catalog": "action-card.v1",
+  "icon": "user_plus",
+  "result": {
+    "elements": {
+      "root": {
+        "children": [
+          "summary",
+        ],
+        "props": {
+          "direction": "column",
+          "wrap": false,
+        },
+        "type": "Stack",
+      },
+      "summary": {
+        "props": {
+          "mono": false,
+          "text": {
+            "$msg": "actionCard.result.externalInvitesHandled.other",
+            "count": 2,
+          },
+          "tone": "muted",
+        },
+        "type": "Text",
+      },
+    },
+    "root": "root",
+  },
+  "spec": {
+    "elements": {
+      "channel": {
+        "props": {
+          "label": {
+            "$msg": "actionCard.field.channel",
+          },
+          "value": [
+            {
+              "fallback": "general",
+              "id": "3e4b0f7b-4a5d-4c9e-8f6a-8b0c1d2e3f4a",
+              "kind": "channel",
+            },
+          ],
+        },
+        "type": "Field",
+      },
+      "properties": {
+        "children": [
+          "channel",
+        ],
+        "props": {
+          "direction": "column",
+          "wrap": false,
+        },
+        "type": "Stack",
+      },
+      "reason": {
+        "children": [
+          "reasonLabel",
+          "reasonText",
+        ],
+        "props": {
+          "direction": "column",
+          "role": "reason",
+          "wrap": false,
+        },
+        "type": "Stack",
+      },
+      "reasonLabel": {
+        "props": {
+          "mono": false,
+          "text": {
+            "$msg": "actionCard.reason",
+          },
+          "tone": "muted",
+        },
+        "type": "Text",
+      },
+      "reasonNotEmailed": {
+        "props": {
+          "mono": false,
+          "text": {
+            "$msg": "actionCard.inviteExternal.reasonNotEmailed",
+          },
+          "tone": "muted",
+        },
+        "type": "Text",
+      },
+      "reasonText": {
+        "props": {
+          "mono": false,
+          "text": "They are the launch contacts Sam named above.",
+          "tone": "default",
+        },
+        "type": "Text",
+      },
+      "root": {
+        "children": [
+          "properties",
+          "reason",
+          "reasonNotEmailed",
+        ],
+        "props": {
+          "direction": "column",
+          "wrap": false,
+        },
+        "type": "Stack",
+      },
+    },
+    "root": "root",
+  },
+  "title": {
+    "$msg": "actionCard.title.inviteExternal.other",
+    "channel": {
+      "fallback": "general",
+      "id": "3e4b0f7b-4a5d-4c9e-8f6a-8b0c1d2e3f4a",
+      "kind": "channel",
+    },
+    "count": 2,
+  },
+}
+`;
+
+exports[`each type, prepared and executed > channel:invite_external prepared 1`] = `
+{
+  "catalog": "action-card.v1",
+  "icon": "user_plus",
+  "spec": {
+    "elements": {
+      "channel": {
+        "props": {
+          "label": {
+            "$msg": "actionCard.field.channel",
+          },
+          "value": [
+            {
+              "fallback": "general",
+              "id": "3e4b0f7b-4a5d-4c9e-8f6a-8b0c1d2e3f4a",
+              "kind": "channel",
+            },
+          ],
+        },
+        "type": "Field",
+      },
+      "properties": {
+        "children": [
+          "channel",
+        ],
+        "props": {
+          "direction": "column",
+          "wrap": false,
+        },
+        "type": "Stack",
+      },
+      "reason": {
+        "children": [
+          "reasonLabel",
+          "reasonText",
+        ],
+        "props": {
+          "direction": "column",
+          "role": "reason",
+          "wrap": false,
+        },
+        "type": "Stack",
+      },
+      "reasonLabel": {
+        "props": {
+          "mono": false,
+          "text": {
+            "$msg": "actionCard.reason",
+          },
+          "tone": "muted",
+        },
+        "type": "Text",
+      },
+      "reasonNotEmailed": {
+        "props": {
+          "mono": false,
+          "text": {
+            "$msg": "actionCard.inviteExternal.reasonNotEmailed",
+          },
+          "tone": "muted",
+        },
+        "type": "Text",
+      },
+      "reasonText": {
+        "props": {
+          "mono": false,
+          "text": "They are the launch contacts Sam named above.",
+          "tone": "default",
+        },
+        "type": "Text",
+      },
+      "root": {
+        "children": [
+          "properties",
+          "reason",
+          "reasonNotEmailed",
+        ],
+        "props": {
+          "direction": "column",
+          "wrap": false,
+        },
+        "type": "Stack",
+      },
+    },
+    "root": "root",
+  },
+  "title": {
+    "$msg": "actionCard.title.inviteExternal.other",
+    "channel": {
+      "fallback": "general",
+      "id": "3e4b0f7b-4a5d-4c9e-8f6a-8b0c1d2e3f4a",
+      "kind": "channel",
+    },
+    "count": 2,
+  },
+}
+`;
+
 exports[`each type, prepared and executed > feedback:submit executed 1`] = `
 {
   "catalog": "action-card.v1",
@@ -3426,6 +3648,44 @@ exports[`the legacy presentation fields are what they were: buildActionCardPrese
   "genericApprovalAllowed": false,
   "riskLevel": "normal",
   "title": "Create channel #launch-plan",
+}
+`;
+
+exports[`the legacy presentation fields are what they were: buildActionCardPresentation does not add a card > channel:invite_external 1`] = `
+{
+  "confirmLabel": "Review and send",
+  "displayItems": [
+    {
+      "key": "channel",
+      "value": "3e4b0f7b-4a5d-4c9e-8f6a-8b0c1d2e3f4a",
+    },
+    {
+      "key": "addresses",
+      "value": "2",
+    },
+  ],
+  "genericApprovalAllowed": false,
+  "riskLevel": "normal",
+  "title": "Invite people outside the server",
+}
+`;
+
+exports[`the legacy presentation fields are what they were: buildActionCardPresentation does not add a card > channel:invite_external 2`] = `
+{
+  "confirmLabel": "Review and send",
+  "displayItems": [
+    {
+      "key": "channel",
+      "value": "3e4b0f7b-4a5d-4c9e-8f6a-8b0c1d2e3f4a",
+    },
+    {
+      "key": "addresses",
+      "value": "2",
+    },
+  ],
+  "genericApprovalAllowed": false,
+  "riskLevel": "normal",
+  "title": "Invite people outside the server",
 }
 `;
 

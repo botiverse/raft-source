@@ -103,6 +103,8 @@ const APPROVAL_GATED_ROUTES: Record<string, { file: string; handler: string }> =
   // `vouched: true` only (every agent of the Server may then use the App); ending the vouch skips the check.
   "PUT /api/integrations/clients/:clientId/server-vouch": { file: "routes/integrations.ts", handler: 'integrationRouter.put("/clients/:clientId/server-vouch"' },
   "PUT /api/mcp/apps/:appId/server-vouch": { file: "routes/managedMcp.ts", handler: 'managedMcpRouter.put("/apps/:appId/server-vouch"' },
+  // `mode: "all"` only (the App then reaches every agent, #proj-apps:#102); narrowing to selected skips the check.
+  "PUT /api/integrations/installs/:installId/agent-access": { file: "routes/integrations.ts", handler: 'integrationRouter.put("/installs/:installId/agent-access"' },
 };
 
 /**
@@ -137,6 +139,8 @@ const SENSITIVE_ROUTE_PATTERNS: Array<{ kind: string; pattern: RegExp }> = [
   { kind: "approval", pattern: /^\w+ \/(?:api|internal|oidc)\/.*(?:approve|deny|reject|consent|authorize)/i },
   // A Server vouching for an App: every agent there may then use it with no one's approval.
   { kind: "approval", pattern: /^PUT \/api\/.*\/server-vouch$/ },
+  // An installation's range: opened to all, the App reaches every agent of the Server (#proj-apps:#102).
+  { kind: "approval", pattern: /^PUT \/api\/integrations\/installs\/:installId\/agent-access$/ },
   // Creating an app (an integration client): it comes with a client secret, though no path word says so.
   { kind: "app registration", pattern: /^POST \/(?:api|internal|oidc)\/(?:.*\/)?(?:clients|apps?)(?:\/register)?$/ },
   // Installing an app (or anything under an install), and what an action card does.
@@ -165,6 +169,7 @@ const EXEMPTIONS: Record<string, string> = {
   "POST /api/auth/pending-link/cancel": "cancels a pending link; links nothing",
   "POST /api/auth/forgot-password": "unauthenticated; only emails a reset link",
   "POST /api/auth/reset-password": "unauthenticated reset by the emailed token; signs out every sign-in, the second step is still asked at the next",
+  "POST /api/auth/reset-password/disconnect-preview": "read only: what a reset by the emailed token would disconnect; changes no password, sign-in or key",
   "POST /api/auth/second-factor/reauth/password": "checks the current password; changes nothing",
   "DELETE /api/agents/:id/credentials/:credentialId": "revokes an agent key; mints nothing",
   "POST /internal/computer/runners/:agentId/credentials": "a Computer with its own key, for an agent on it (machine's own key)",

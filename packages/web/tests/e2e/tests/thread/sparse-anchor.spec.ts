@@ -252,7 +252,7 @@ test.describe("thread sparse-anchor", () => {
     await expect(threadScroller.getByText("Beginning of replies")).toBeVisible();
   });
 
-  test("clicking the thread title once loads every older page before jumping to the parent", async ({
+  test("jumping to the parent from the title pull-down loads every older page first", async ({
     page,
     request,
   }) => {
@@ -322,7 +322,13 @@ test.describe("thread sparse-anchor", () => {
     await expect(threadScroller.getByText(seededReplyContents[124]!)).toBeVisible();
     await expect(threadScroller.getByText(seededReplyContents[0]!)).toHaveCount(0);
 
-    await page.getByTestId("thread-scroll-to-top").click();
+    // The title opens the pull-down (#17200); its Jump to this message link is
+    // the old one-click jump to the parent.
+    // aria-expanded appears once the title has swapped and can pull down.
+    const threadTitle = page.getByTestId("thread-scroll-to-top");
+    await expect(threadTitle).toHaveAttribute("aria-expanded", "false");
+    await threadTitle.click();
+    await page.getByTestId("thread-original-pull-down-jump").click();
 
     await expect(threadScroller.getByText(parentContent)).toBeVisible();
     await expect(threadScroller.getByText(seededReplyContents[0]!)).toBeVisible();

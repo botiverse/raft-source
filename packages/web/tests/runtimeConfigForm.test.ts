@@ -3,7 +3,9 @@ import { REASONING_EFFORT_RUNTIMES } from "@botiverse/raft-shared";
 import {
   buildRuntimeConfig,
   hydrateRuntimeConfigForm,
+  isDisplayedFastModeFallback,
   PI_PROVIDER_CONFIGURED,
+  resolveDisplayedFastMode,
   runtimeConfigApiUrl,
   runtimeConfigCustomModelName,
   runtimeConfigFastMode,
@@ -367,4 +369,33 @@ test("Built-in hydration missing provider does not throw (agent detail route)", 
   // Model string still hydrates; only provider is absent.
   assert.equal(typeof runtimeConfigCustomModelName(config), "string");
   assert.equal(runtimeConfigApiUrl(config), "");
+});
+
+test("resolveDisplayedFastMode shows real live serviceTier when online instead of claiming Fast mode after fallback", () => {
+  const fastCodex = buildRuntimeConfig({ runtime: "codex", model: "gpt-5.5", customModelMode: false, fastMode: true, envVars: null });
+  const defaultCodex = buildRuntimeConfig({ runtime: "codex", model: "gpt-5.5", customModelMode: false, fastMode: false, envVars: null });
+
+  assert.equal(resolveDisplayedFastMode(fastCodex, undefined), true, "no live state yet: falls back to configured mode");
+  assert.equal(resolveDisplayedFastMode(fastCodex, { activity: "working", serviceTier: "" }), true, "empty string tier falls back to configured mode");
+  assert.equal(resolveDisplayedFastMode(fastCodex, { activity: "offline", serviceTier: "default" }), true, "offline: falls back to configured mode");
+  assert.equal(resolveDisplayedFastMode(fastCodex, { activity: "working", serviceTier: "default" }), false, "live fallback to default shows Default");
+  assert.equal(resolveDisplayedFastMode(fastCodex, { activity: "online", serviceTier: "flex" }), false, "live non-fast tier shows Default");
+  assert.equal(resolveDisplayedFastMode(fastCodex, { activity: "online", serviceTier: "priority" }), true, "live priority shows Fast mode");
+  assert.equal(resolveDisplayedFastMode(defaultCodex, { activity: "working", serviceTier: "fast" }), true, "live fast tier shows Fast mode");
+});
+
+test("isDisplayedFastModeFallback is true only when fast mode was configured and the live session fell back to a non-fast tier", () => {
+  const fastClaude = buildRuntimeConfig({ runtime: "claude", model: "claude-opus-5-5", customModelMode: false, fastMode: true, envVars: null });
+  const defaultClaude = buildRuntimeConfig({ runtime: "claude", model: "claude-opus-5-5", customModelMode: false, fastMode: false, envVars: null });
+  const unsupportedFastClaude = { ...fastClaude, model: { kind: "preset" as const, id: "claude-opus-4-8" } };
+
+  assert.equal(isDisplayedFastModeFallback(fastClaude, { activity: "online", serviceTier: "default" }), true);
+  assert.equal(isDisplayedFastModeFallback(fastClaude, { activity: "working", serviceTier: "flex" }), true);
+  assert.equal(isDisplayedFastModeFallback(fastClaude, { activity: "online", serviceTier: "fast" }), false);
+  assert.equal(isDisplayedFastModeFallback(fastClaude, { activity: "online", serviceTier: "priority" }), false);
+  assert.equal(isDisplayedFastModeFallback(fastClaude, { activity: "offline", serviceTier: "default" }), false);
+  assert.equal(isDisplayedFastModeFallback(fastClaude, { activity: "working", serviceTier: "" }), false);
+  assert.equal(isDisplayedFastModeFallback(fastClaude, undefined), false);
+  assert.equal(isDisplayedFastModeFallback(defaultClaude, { activity: "online", serviceTier: "default" }), false);
+  assert.equal(isDisplayedFastModeFallback(unsupportedFastClaude, { activity: "online", serviceTier: "default" }), false);
 });

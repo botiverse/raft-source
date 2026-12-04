@@ -7,6 +7,7 @@ import {
   APP_NOTIFICATION_SUBJECT_TYPES,
   appNotificationEventSpec,
   isAppInstallationNotificationEvent,
+  knownAppNotificationGroups,
   type AppNotificationEventSpec,
 } from "./appNotifications";
 
@@ -45,4 +46,12 @@ test("an unknown or inherited name is no event", () => {
   assert.equal(appNotificationEventSpec("installation.unknown"), undefined);
   assert.equal(appNotificationEventSpec("toString"), undefined);
   assert.equal(isAppInstallationNotificationEvent("constructor"), false);
+});
+
+// agent_runtime_control was removed (2026-11-26, #proj-apps:#105): it is no
+// group any more, and stored data that still names it reads without it.
+test("agent_runtime_control is no group; stored names that aren't groups are dropped in order", () => {
+  assert.equal((APP_NOTIFICATION_GROUPS as readonly string[]).includes("agent_runtime_control"), false);
+  assert.deepEqual(knownAppNotificationGroups(["agent", "agent_runtime_control", "server", "no_such_group"]), ["agent", "server"]);
+  assert.deepEqual(knownAppNotificationGroups(["agent_runtime_control"]), []);
 });

@@ -7,6 +7,7 @@ import {
   RUNTIME_ACCOUNT_USAGE_PROTOCOL_VERSION,
   RUNTIME_ACCOUNT_USAGE_TEMPORARILY_UNAVAILABLE_CODE,
   RUNTIME_LIMIT_RESETS_AVAILABLE_MAX,
+  isPlausibleUsageResetAt,
   isRuntimeAccountUsageUnsupportedReason,
   maskRuntimeAccountEmail,
   type RuntimeAccountUsageAccount,
@@ -15,8 +16,170 @@ import {
   type RuntimeAccountUsageSnapshot,
   type RuntimeAccountUsageWindowScope,
 } from "@botiverse/raft-shared";
+import { claudeModelQuotaPool, claudeStructuredWindowName, claudeWindowAppliesToModel, type ClaudeFullModelWindow } from "../claudeModelQuota";
+import { providerLimitReportedResetInMs } from "../runtimeErrorDeliveryPolicy";
 
 export type OarAccountUsageSnapshot = AccountUsageSnapshot;
+
+/** #proj-runtime:#98: periodic fallback interval for re-checking account usage while messages wait on a long `quota_exhausted` hold. */
+export const QUOTA_HOLD_RECHECK_INTERVAL_MS = 30 * 60_000;
+/** #proj-runtime:#98: per-credential anti-burst cooldown when an incoming delivery triggers an immediate account-usage re-check. */
+export const QUOTA_HOLD_RECHECK_ON_DELIVERY_COOLDOWN_MS = 60_000;
+
+/**
+ * #proj-runtime:#75 / #proj-runtime:#95: the latest reset of the account-level
+ * windows (no scope, or `account`) at 100%, when each full window reports one
+ * in the future within `PROVIDER_LIMIT_RESET_MAX_AHEAD_MS`
+ * (`providerLimitReportedResetInMs`). Undefined otherwise: no full window, a
+ * full window without a usable reset, or no reading.
+ * #proj-runtime:#102: with `scope.modelWindow` (the Claude window the agent's
+ * model draws on, `claudeModelWindowName`), that model's own windows count too.
+ */
+export function fullWindowsResetAt(snapshot: AccountUsageSnapshot, nowMs: number, scope: AccountUsageQuotaScope = {}): string | undefined {
+  if (snapshot.kind !== "available") return undefined;
+  // A model's or a model group's window limits that model, not the sign-in's other agents.
+  const full = snapshot.windows.filter((window) => window.usedRatio >= 1 && windowLimitsAgent(window, scope));
+  if (full.length === 0) return undefined;
+  let latest: { at: string; ms: number } | undefined;
+  for (const window of full) {
+    if (!window.resetsAt || providerLimitReportedResetInMs({ kind: "quota_exhausted", resetsAt: window.resetsAt }, nowMs) === undefined) return undefined;
+    const ms = Date.parse(window.resetsAt);
+    if (!latest || ms > latest.ms) latest = { at: new Date(ms).toISOString(), ms };
+  }
+  return latest?.at;
+}
+
+/**
+ * #proj-runtime:#98: account-level quota state derived from a live usage
+ * snapshot for re-checking long `quota_exhausted` holds.
+ * - `clear`: snapshot is usable, not `rateLimited`, has at least one valid
+ *   account-level window, and none of them is at 100%.
+ * - `exhausted`: `rateLimited` or at least one account-level window is at 100%
+ *   (with `resetsAt` when every full window carries a usable future reset).
+ * - `unusable`: snapshot failed, unavailable, reauth-required, unreadable, or
+ *   carries no account-level windows (e.g., model-group-only runtimes) — never
+ *   release a hold on an unusable reading.
+ */
+/**
+ * #proj-runtime:#102: whose quota a reading is classified for. `modelWindow`:
+ * the Claude per-model window the agent's model draws on ("Fable"); the
+ * windows that limit that agent are then the account-level ones and that
+ * model's. Absent: the account-level ones only, and another full window makes
+ * the reading unusable (the agent's model is not known).
+ */
+export interface AccountUsageQuotaScope {
+  modelWindow?: string;
+}
+
+function windowLimitsAgent(window: AccountUsageWindow, scope: AccountUsageQuotaScope): boolean {
+  if (!window.scope || window.scope.kind === "account") return true;
+  return scope.modelWindow !== undefined && claudeWindowAppliesToModel(window, scope.modelWindow);
+}
+
+export type AccountUsageQuotaStatus =
+  | { kind: "clear" }
+  | { kind: "exhausted"; fullWindowCount: number; resetsAt?: string }
+  | { kind: "unusable" };
+
+export function accountUsageQuotaStatus(snapshot: AccountUsageSnapshot, nowMs: number, scope: AccountUsageQuotaScope = {}): AccountUsageQuotaStatus {
+  if (snapshot.kind !== "available") return { kind: "unusable" };
+  const accountWindows = snapshot.windows.filter((window) => !window.scope || window.scope.kind === "account");
+  if (accountWindows.length === 0) return { kind: "unusable" };
+  for (const window of snapshot.windows) {
+    if (typeof window.usedRatio !== "number" || !Number.isFinite(window.usedRatio) || window.usedRatio < 0) {
+      return { kind: "unusable" };
+    }
+  }
+  const full = snapshot.windows.filter((window) => window.usedRatio >= 1 && windowLimitsAgent(window, scope));
+  if (snapshot.rateLimited === true || full.length > 0) {
+    const resetsAt = full.length > 0 ? fullWindowsResetAt(snapshot, nowMs, scope) : undefined;
+    return { kind: "exhausted", fullWindowCount: full.length, ...(resetsAt ? { resetsAt } : {}) };
+  }
+  // Never declare whole-account quota clear while a model-scoped window (e.g.
+  // Claude `seven_day_sonnet`, Codex model bucket) is still at 100%, unless
+  // the agent's own model is known and that window is another model's
+  // (#proj-runtime:#102: it limits only that model's agents).
+  const nonAccountFull = snapshot.windows.some((window) => window.scope && window.scope.kind !== "account" && window.usedRatio >= 1);
+  if (nonAccountFull && scope.modelWindow === undefined) return { kind: "unusable" };
+  return { kind: "clear" };
+}
+
+/**
+ * A Claude usage reading whose account-level windows have room (usable, not
+ * `rateLimited`, at least one account-level window, none at 100%, every
+ * ratio readable), with the per-model windows that are full (#proj-runtime:#102).
+ * Undefined when the reading cannot say the account has room, or a full
+ * window is not one Claude model's: then nothing is re-scoped.
+ */
+export function claudeModelScopedReading(snapshot: AccountUsageSnapshot, nowMs: number): { fullModelWindows: ClaudeFullModelWindow[] } | undefined {
+  if (snapshot.kind !== "available" || snapshot.rateLimited === true) return undefined;
+  for (const window of snapshot.windows) {
+    if (typeof window.usedRatio !== "number" || !Number.isFinite(window.usedRatio) || window.usedRatio < 0) return undefined;
+  }
+  const accountWindows = snapshot.windows.filter((window) => !window.scope || window.scope.kind === "account");
+  if (accountWindows.length === 0 || accountWindows.some((window) => window.usedRatio >= 1)) return undefined;
+  const byPool = new Map<string, ClaudeFullModelWindow>();
+  for (const window of snapshot.windows) {
+    if (!window.scope || window.scope.kind === "account" || window.usedRatio < 1) continue;
+    // A full window this daemon cannot tie to one model (a group, an unknown name): nothing is re-scoped.
+    // The window's own name, as given (#proj-runtime:#102: no family table, a new model is scoped too).
+    const name = window.scope.kind === "model" ? claudeStructuredWindowName(window.scope.name) : undefined;
+    if (!name) return undefined;
+    const pool = claudeModelQuotaPool(name);
+    const resetsAt = window.resetsAt && providerLimitReportedResetInMs({ kind: "quota_exhausted", resetsAt: window.resetsAt }, nowMs) !== undefined
+      ? new Date(Date.parse(window.resetsAt)).toISOString()
+      : undefined;
+    const previous = byPool.get(pool);
+    // Two windows for one model: the later reset holds it.
+    if (previous && (!resetsAt || (previous.resetsAt !== undefined && Date.parse(previous.resetsAt) >= Date.parse(resetsAt)))) continue;
+    byPool.set(pool, { name, pool, ...(resetsAt ? { resetsAt } : {}) });
+  }
+  return { fullModelWindows: [...byPool.values()] };
+}
+
+/**
+ * Same account-level quota classification on the wire `RuntimeAccountUsageSnapshot`
+ * returned by the daemon's collector (e.g., after a web Usage refresh or limit-reset
+ * redeem). Reads only the default shared account (`account.agentIds === undefined`).
+ */
+export function wireAccountUsageQuotaStatus(snapshot: RuntimeAccountUsageSnapshot, nowMs: number): AccountUsageQuotaStatus {
+  const account = snapshot.accounts.find((entry) => entry.agentIds === undefined);
+  return account ? wireAccountQuotaStatus(account, nowMs) : { kind: "unusable" };
+}
+
+/** The same classification for one account of the snapshot (the default one, or an agents' own account folder). */
+export function wireAccountQuotaStatus(account: RuntimeAccountUsageAccount, nowMs: number): AccountUsageQuotaStatus {
+  if ((account.health !== "ok" && account.health !== "rate_limited") || account.parseErrorCode) {
+    return { kind: "unusable" };
+  }
+  const accountWindows = account.windows.filter((window) => !window.scope || window.scope.kind === "account");
+  if (accountWindows.length === 0) return { kind: "unusable" };
+  for (const window of account.windows) {
+    if (window.status === "parse_unavailable") return { kind: "unusable" };
+    if (typeof window.usedRatio !== "number" || !Number.isFinite(window.usedRatio) || window.usedRatio < 0) {
+      return { kind: "unusable" };
+    }
+  }
+  const full = accountWindows.filter((window) => window.status === "limit_reached" || (typeof window.usedRatio === "number" && window.usedRatio >= 1));
+  if (account.health === "rate_limited" || full.length > 0) {
+    let latest: { at: string; ms: number } | undefined;
+    let allUsable = full.length > 0;
+    for (const window of full) {
+      if (!window.resetsAt || providerLimitReportedResetInMs({ kind: "quota_exhausted", resetsAt: window.resetsAt }, nowMs) === undefined) {
+        allUsable = false;
+        break;
+      }
+      const ms = Date.parse(window.resetsAt);
+      if (!latest || ms > latest.ms) latest = { at: new Date(ms).toISOString(), ms };
+    }
+    return { kind: "exhausted", fullWindowCount: full.length, ...(allUsable && latest ? { resetsAt: latest.at } : {}) };
+  }
+  const nonAccountFull = account.windows.some(
+    (window) => window.scope && window.scope.kind !== "account" && (window.status === "limit_reached" || (typeof window.usedRatio === "number" && window.usedRatio >= 1)),
+  );
+  if (nonAccountFull) return { kind: "unusable" };
+  return { kind: "clear" };
+}
 
 const STALE_AFTER_MS = 30 * 60 * 1_000;
 /**
@@ -33,6 +196,23 @@ function safeLabel(value: unknown): string | undefined {
   const trimmed = value.trim();
   if (trimmed.length === 0 || trimmed.length > 80) return undefined;
   return CONTROL_CHARS.test(trimmed) ? undefined : trimmed;
+}
+
+/**
+ * Remembered identity from OAR's `lastAccount` on `reauth_required` /
+ * `unavailable`: masks email at the boundary and only falls back to
+ * `displayName` when no masked email is present (same rule as `available`).
+ */
+function lastAccountIdentity(
+  lastAccount: { readonly email?: string; readonly displayName?: string } | undefined,
+): { maskedLabel?: string; displayName?: string } {
+  if (!lastAccount) return {};
+  const maskedLabel = maskRuntimeAccountEmail(lastAccount.email);
+  const displayName = maskedLabel ? undefined : safeLabel(lastAccount.displayName);
+  return {
+    ...(maskedLabel ? { maskedLabel } : {}),
+    ...(displayName ? { displayName } : {}),
+  };
 }
 
 function accountKeyFor(provider: RuntimeAccountUsageProvider, localAccountSlot: string): string {
@@ -90,10 +270,10 @@ function scopeOf(window: AccountUsageWindow): RuntimeAccountUsageWindowScope | u
   }
 }
 
-function isoOrUndefined(value: unknown): string | undefined {
-  if (typeof value !== "string" || value.length === 0) return undefined;
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : undefined;
+/** A window's reset as an ISO instant; undefined when absent or not a real one (Antigravity's epoch for "nothing to reset"). */
+function resetOrUndefined(value: unknown): string | undefined {
+  if (typeof value !== "string" || !isPlausibleUsageResetAt(value)) return undefined;
+  return new Date(Date.parse(value)).toISOString();
 }
 
 /** Mask identity and validate OAR measurements at the Computer/server boundary. */
@@ -123,7 +303,7 @@ export function projectOarAccountUsageSnapshot(input: {
 
   if (snapshot.kind === "reauth_required") {
     // An empty list is the only honest reading: we hold no usage measurement at all.
-    return { ...base, accounts: [{ accountKey, health: "reauth_required", windows: [] }] };
+    return { ...base, accounts: [{ accountKey, ...lastAccountIdentity(snapshot.lastAccount), health: "reauth_required", windows: [] }] };
   }
 
   if (snapshot.kind === "unavailable") {
@@ -135,6 +315,7 @@ export function projectOarAccountUsageSnapshot(input: {
       ...base,
       accounts: [{
         accountKey,
+        ...lastAccountIdentity(snapshot.lastAccount),
         health: "ok",
         parseErrorCode: RUNTIME_ACCOUNT_USAGE_TEMPORARILY_UNAVAILABLE_CODE,
         windows: [{ id: windowId("Usage limit", 0), label: "Usage limit", status: "parse_unavailable" }],
@@ -164,7 +345,7 @@ export function projectOarAccountUsageSnapshot(input: {
       sawUnreadableRatio = true;
       return { id, label, status: "parse_unavailable" as const, ...(scope ? { scope } : {}) };
     }
-    const resetsAt = isoOrUndefined(window.resetsAt);
+    const resetsAt = resetOrUndefined(window.resetsAt);
     return {
       id,
       label,

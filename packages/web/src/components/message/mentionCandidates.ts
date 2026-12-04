@@ -4,6 +4,9 @@ import type { ComposerSuggestionSearchEntry } from "../../utils/composerSuggesti
 import type { ChannelAgent, ChannelHuman } from "../../hooks/useChannelMembers";
 import { memberServerBadgeLabels } from "../../utils/channelLocalMembership";
 import { isViewerServerGuest, memberOrigin } from "../../utils/memberOrigin";
+import { canUseChannelMemberAction } from "../../utils/channelMemberPermissions";
+import { authorityAllows } from "../../store/channelAuthorityStore";
+import type { ChannelAuthorityView } from "../../store/channelAuthorityStore";
 import type { KnownServer, MemberOrigin } from "../../utils/memberOrigin";
 
 export interface MentionCandidate {
@@ -67,6 +70,53 @@ interface MentionOriginChannel extends MentionScopeChannel {
 export function isMemberScopedMentionChannel(channel: MentionScopeChannel | null | undefined): boolean {
   if (!channel) return false;
   return channel.type === "private" || channel.type === "joint";
+}
+
+/** The composer's mention scope as the store has it, for Add from a mention (canAddFromPrivateMention). */
+interface PrivateMentionAddChannel extends MentionScopeChannel {
+  serverId?: string | null;
+  archivedAt?: string | null;
+}
+
+/**
+ * Add from a mention in a private or joint channel (private_mention_add_v0):
+ * whether the viewer may add members to this channel by the Add members
+ * button's own rule (canUseChannelMemberAction, which the joint channel's
+ * capabilities already decide), so its @ list also offers this server's
+ * people and agents outside it. Never for a public channel or DM (those
+ * always list everyone), an archived channel, a scope the store does not hold,
+ * or while the viewer's authority there is loading (useChannelAuthority).
+ */
+export function canAddFromPrivateMention({
+  enabled,
+  channel,
+  authority,
+  ...roleInput
+}: {
+  enabled: boolean;
+  channel: PrivateMentionAddChannel | null | undefined;
+  authority: ChannelAuthorityView;
+} & Omit<Parameters<typeof canUseChannelMemberAction>[0], "hasChannelMemberCapability" | "channelServerId" | "isAllChannel">): boolean {
+  return enabled
+    && (channel?.type === "private" || channel?.type === "joint")
+    && !channel.archivedAt
+    && canUseChannelMemberAction({
+      ...roleInput,
+      channelServerId: channel.serverId,
+      hasChannelMemberCapability: authorityAllows(authority, "addChannelMembers"),
+    });
+}
+
+/**
+ * Whether the @ list offers the whole server (members first, the rest as
+ * "not in this channel"): a public channel or DM always; a private or joint
+ * channel only for whoever may add members there (canAddFromPrivateMention),
+ * and then without Guests from outside it, who can join only their own channel.
+ * A joint channel's "server" is the viewer's: the store's people and agents
+ * are this server's, and the roster's other servers' people stay members.
+ */
+export function mentionsServerWide(channel: MentionScopeChannel | null | undefined, addFromPrivateMention: boolean): boolean {
+  return !isMemberScopedMentionChannel(channel) || addFromPrivateMention;
 }
 
 /**

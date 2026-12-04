@@ -4,7 +4,9 @@
 //
 // The rules are Porthole's file path rules (`@botiverse/porthole` files/paths,
 // which every published version is held to): no empty, `.` or `..` segment,
-// and none of `\ % ? #` or a control or format character. Forbidding `%`
+// and none of `\ % ? #`, a control or format character, or a Unicode line or
+// paragraph separator (`Zl` U+2028, `Zp` U+2029; `Cc` already covers C0/C1
+// breaks including U+0085 NEL). Forbidding `%`
 // is what makes encodings harmless: a router decodes a path once, and
 // anything still percent-encoded after that (`%2e%2e`, `%252e`, a stray `%`
 // beside them) is refused as it stands, so no deeper decoding can hide a
@@ -12,7 +14,13 @@
 // version_files.path; storage is reached through the matched row's blob,
 // never through anything built from the path.
 
-const FORBIDDEN = /[\p{Cc}\p{Cf}\\%?#]/u;
+const FORBIDDEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\\%?#]/u;
+const FORBIDDEN_GLOBAL = new RegExp(FORBIDDEN.source, "gu");
+
+/** Replace every character `isWellFormedArtifactFilePath` refuses with `replacement`. */
+export function replaceForbiddenArtifactFilePathChars(value: string, replacement = "_"): string {
+  return value.replace(FORBIDDEN_GLOBAL, replacement);
+}
 
 /**
  * Whether one path segment is a name git treats as its own: `.git` in any
@@ -33,7 +41,7 @@ export function isGitPathSegment(segment: string): boolean {
  * Whether `path` (decoded once by a router) may name a file: not empty; no
  * leading, trailing or doubled slash; no `.` or `..` segment; no `.git`
  * segment (isGitPathSegment); no backslash, `%`, `?`, `#`, control or format
- * character.
+ * character, or Unicode line or paragraph separator (U+2028, U+2029).
  */
 export function isWellFormedArtifactFilePath(path: string): boolean {
   if (path.length === 0 || FORBIDDEN.test(path)) return false;

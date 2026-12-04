@@ -11,6 +11,7 @@ import {
   stripControlledRuntimeEnvVars,
   isControlledRuntimeEnvKey,
   isBuiltInRuntimeConfigMissingProvider,
+  runtimeConfigCodexAccess,
   type ReasoningEffort,
 } from "./index";
 
@@ -1169,6 +1170,29 @@ test("Built-in local plugins opt-in survives writes and launch hydration without
   assert.equal(parseRuntimeConfig({ runtimeConfig: { ...base, runtime: "pi", loadLocalPlugins: true } }).ok, false);
 });
 
+test("task #113: codexAccess is auto or inherit, Codex only, absent or null is All Access, and hydration keeps it", () => {
+  const base = { version: 1, runtime: "codex", model: { kind: "preset", id: "gpt-5.5" }, mode: { kind: "default" } };
+  for (const access of [undefined, null, "auto", "inherit"] as const) {
+    const parsed = parseRuntimeConfig({ runtimeConfig: { ...base, ...(access !== undefined ? { codexAccess: access } : {}) } });
+    assert.equal(parsed.ok, true, JSON.stringify(parsed));
+    if (!parsed.ok || parsed.config.runtime !== "codex") throw new Error("Expected Codex config");
+    const expected = access ?? undefined;
+    assert.equal(parsed.config.codexAccess, expected);
+    assert.equal("codexAccess" in parsed.config, expected !== undefined, "All Access stores no value");
+    const hydrated = hydrateRuntimeConfig({ runtimeConfig: parsed.config });
+    assert.equal(runtimeConfigCodexAccess(hydrated), expected);
+  }
+  for (const bad of ["full", "danger-full-access", "", true, 1, {}]) {
+    assert.equal(parseRuntimeConfig({ runtimeConfig: { ...base, codexAccess: bad } }).ok, false, JSON.stringify(bad));
+  }
+  for (const runtime of ["claude", "builtin", "pi", "kimi"]) {
+    assert.equal(parseRuntimeConfig({ runtimeConfig: { ...base, runtime, codexAccess: "auto" } }).ok, false, runtime);
+  }
+  // A stored value the strict parse would refuse hydrates as All Access.
+  assert.equal(runtimeConfigCodexAccess(hydrateRuntimeConfig({ runtimeConfig: { ...base, codexAccess: "full" } })), undefined);
+  assert.equal(runtimeConfigCodexAccess(hydrateRuntimeConfig({ runtimeConfig: { ...base, runtime: "claude", codexAccess: "auto" } })), undefined);
+});
+
 // artin 2026-09-27: every installed mobile client failed to save a model (PATCH
 // 400 "runtimeConfig.loadLocalPlugins must be a boolean"). The mobile PATCH
 // encoder (kotlinx.serialization, encodeDefaults + explicit nulls) sends every
@@ -1561,4 +1585,57 @@ test("tier copy from a runtime is one bounded line without control, bidi or zero
   assert.equal(runtimeServiceTierText("x".repeat(50), 10), `${"x".repeat(9)}…`);
   assert.equal(runtimeServiceTierText("  \u200b ", 10), undefined);
   assert.equal(runtimeServiceTierText(7, 10), undefined);
+});
+
+test("pi-sdk parses, hydrates, and builds launch plans with the same default and pi-builtin provider contract as pi", () => {
+  const defaultParsed = parseRuntimeConfig({
+    runtimeConfig: {
+      version: 1,
+      runtime: "pi-sdk",
+      provider: { kind: "default" },
+      model: { kind: "preset", id: "default" },
+      mode: { kind: "default" },
+      reasoningEffort: "minimal",
+    },
+  });
+  assert.equal(defaultParsed.ok, true);
+  if (defaultParsed.ok) {
+    assert.equal(defaultParsed.config.runtime, "pi-sdk");
+    assert.equal(defaultParsed.config.reasoningEffort, "minimal");
+    const plan = buildLaunchPlan(defaultParsed.config);
+    assert.equal(plan.runtime, "pi-sdk");
+    assert.equal(plan.configSource, "local_pi_config");
+  }
+
+  const deepseekParsed = parseRuntimeConfig({
+    runtimeConfig: {
+      version: 1,
+      runtime: "pi-sdk",
+      provider: { kind: "pi-builtin", providerId: "deepseek", apiKey: "sk-test-pi-sdk" },
+      model: { kind: "preset", id: "deepseek-chat" },
+      mode: { kind: "default" },
+      reasoningEffort: "high",
+    },
+  });
+  assert.equal(deepseekParsed.ok, true);
+  if (deepseekParsed.ok) {
+    const plan = buildLaunchPlan(deepseekParsed.config);
+    assert.equal(plan.runtime, "pi-sdk");
+    assert.equal(plan.configSource, "agent_config");
+    assert.equal(plan.envVars?.DEEPSEEK_API_KEY, "sk-test-pi-sdk");
+  }
+
+  const hydrated = hydrateRuntimeConfig({
+    runtime: "pi-sdk",
+    model: "deepseek-chat",
+    runtimeConfig: {
+      version: 1,
+      runtime: "pi-sdk",
+      provider: { kind: "pi-builtin", providerId: "deepseek", apiKey: "sk-hydrated" },
+      model: { kind: "preset", id: "deepseek-chat" },
+      mode: { kind: "default" },
+    },
+  } as never);
+  assert.equal(hydrated.runtime, "pi-sdk");
+  assert.equal(hydrated.provider?.kind, "pi-builtin");
 });

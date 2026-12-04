@@ -66,6 +66,7 @@ import {
   recordDeviceLoginSession,
   revokeDeviceLoginByLink,
   revokeDeviceLoginSession,
+  sanitizeClientName,
   sendDeviceLoginNotice,
 } from "../services/deviceAuthService";
 import {
@@ -79,11 +80,13 @@ import {
 import { listAttachableServers, listKeyableAgents } from "../services/deviceLoginGrantChoices";
 import { looksLikeComputerRevokeToken, revokeComputerByLink } from "../services/computerKeyRevocation";
 import { noticeOwnersOfDetachedComputer } from "../services/computerDetachedNotices";
+import { describeHandoverGrant, handoverBindable } from "../services/computerHandoverService";
 import { linkComputerPairing, type ComputerPairingLinkOutcome } from "../services/computerPairingService";
+import { recordComputerConnectRequested, recordComputerConnectResolved } from "../services/computerConnectProgressEvents";
 import type { Server as SocketServer } from "socket.io";
 import type { AgentOrchestrator } from "../services/agentOrchestrator";
 import { addTraceEvent } from "../tracing/semanticTrace";
-import { respondInvalidOrExpiredToken, signAccessToken, requireAuth } from "../middleware/auth";
+import { issueAccessTokenForSessionWithTtl, respondInvalidOrExpiredToken, requireAuth } from "../middleware/auth";
 import { attachAuthTraceIdentity } from "../middleware/requestObservability";
 import { getConfiguredAppUrl } from "../config/appUrl";
 import { trustedViewerIp } from "../lib/clientIpForRateLimit";
@@ -125,14 +128,16 @@ function emitComputerPairingOutcome(io: SocketServer | undefined, outcome: Compu
   }
 }
 
+/** 404 for every device-login route while the surface is off; Raft Computer and the CLI read the 404 and the code. */
+const DEVICE_LOGIN_DISABLED_REFUSAL = { code: "device_login_disabled", error: "Device login is not enabled" } as const;
+/** 401 on the person's describe/approve routes when requireAuth left no user (fail closed). */
+const DEVICE_AUTH_REQUIRED_REFUSAL = { code: "auth_required", error: "Authentication required" } as const;
+
 export function surfaceDisabled(res: import("express").Response): boolean {
   if (isDeviceAuthSurfaceEnabled()) return false;
   // Defense-in-depth: even though app.ts mounts this behind the same gate,
   // re-check so a misconfigured mount cannot expose the surface.
-  res.status(404).json({
-    error: "Device login is not enabled",
-    code: "device_login_disabled",
-  });
+  refuse(res, 404, DEVICE_LOGIN_DISABLED_REFUSAL);
   return true;
 }
 
@@ -145,7 +150,13 @@ deviceAuthRouter.post("/authorize", async (req, res) => {
     if (body.grant !== undefined && body.grant !== null) {
       const parsed = parseDeviceLoginGrantRequest(body.grant);
       if (!parsed.ok) {
-        res.status(400).json({ error: parsed.error, code: parsed.code });
+        refuse(res, 400, { code: parsed.code, error: parsed.error });
+        return;
+      }
+      // A grant for `raft-computer handover accept` (#599 PR B) names the
+      // Computer's open handover, as its key read it: refused unless it is one.
+      if (parsed.grant.handover && !await handoverBindable(parsed.grant.handover)) {
+        refuse(res, 400, { code: "grant_invalid", error: "grant.handoverId does not name a pending handover of that Computer" });
         return;
       }
       grantRequest = parsed.grant;
@@ -153,7 +164,7 @@ deviceAuthRouter.post("/authorize", async (req, res) => {
     let clientName: string | null = null;
     if (body.clientName !== undefined && body.clientName !== null) {
       if (typeof body.clientName !== "string" || body.clientName.length > 200) {
-        res.status(400).json({ error: "clientName must be a string up to 200 chars", code: "client_name_invalid" });
+        refuse(res, 400, { code: "client_name_invalid", error: "clientName must be a string up to 200 chars" });
         return;
       }
       clientName = body.clientName;
@@ -189,6 +200,7 @@ deviceAuthRouter.post("/authorize", async (req, res) => {
         ...(grantRequest ? { grant: grantRequest } : {}),
         loopback,
       });
+      if (grantRequest?.kind === "computer_attach") recordComputerConnectRequested(req.app, sanitizeClientName(clientName));
       res.status(201).json({
         requestId: created.requestId,
         // The approval page for this request; the client opens it in the browser on its own machine.
@@ -205,6 +217,7 @@ deviceAuthRouter.post("/authorize", async (req, res) => {
       loginFallbackReason: parseLoginFallbackReason(body.loginFallbackReason),
       ...(grantRequest ? { grant: grantRequest } : {}),
     });
+    if (grant.grant?.kind === "computer_attach") recordComputerConnectRequested(req.app, sanitizeClientName(clientName));
     // A Computer started from an Add Computer window's command
     // (computerPairingService.ts): link this request to that window. Never
     // fails the request; older Computers never send it.
@@ -240,6 +253,26 @@ function userCodeFailureStatus(error: "user_code_invalid" | "request_invalid" | 
   return error === "expired" ? 410 : error === "already_resolved" ? 409 : 404;
 }
 
+/** The approval page's sentence. The two 404s differ only by what the caller sent (a typed code or a link's id), never by whether the login exists. */
+function userCodeFailureSentence(error: "user_code_invalid" | "request_invalid" | "already_resolved" | "expired"): string {
+  if (error === "expired") return "This login code has expired. Start the login again where you began it.";
+  if (error === "already_resolved") return "This login was already approved or denied. Start the login again if you still need it.";
+  if (error === "request_invalid") return "This approval link isn't valid. Start the login again where you began it.";
+  return "No login matches this code. Check the code shown where you started the login, and type it again.";
+}
+
+/** What the polling device reads (`code` is the RFC 8628 word; this is for the person watching it). */
+function tokenFailureSentence(error: string): string {
+  switch (error) {
+    case "authorization_pending": return "This login hasn't been approved yet. Approve it in the browser; the device keeps checking.";
+    case "expired_token": return "This login code has expired. Start the login again.";
+    case "access_denied": return "This login was denied or revoked, or the account that approved it signed out. Start the login again.";
+    case "device_code_consumed": return "This login code was already used.";
+    case "pkce_mismatch": return "This login's answer doesn't match the device that started it. Start the login again on this device.";
+    default: return "This login code isn't valid. Start the login again.";
+  }
+}
+
 /**
  * describe and approve name the request by exactly one of `userCode` (the code
  * the person typed) or `requestId` (the loopback approval link's id). Without
@@ -258,7 +291,7 @@ function requestLocator(res: Response, body: { userCode?: unknown; requestId?: u
     return { requestId: body.requestId };
   }
   if (typeof body.userCode !== "string" || body.userCode.trim().length === 0) {
-    res.status(400).json({ error: "userCode is required", code: "user_code_required" });
+    refuse(res, 400, { code: "user_code_required", error: "userCode is required" });
     return null;
   }
   return { userCode: body.userCode };
@@ -273,12 +306,12 @@ deviceAuthRouter.post("/describe", requireAuth, async (req, res) => {
     if (!locator) return;
     const userId = req.userId;
     if (!userId) {
-      res.status(401).json({ error: "Authentication required", code: "auth_required" });
+      refuse(res, 401, DEVICE_AUTH_REQUIRED_REFUSAL);
       return;
     }
     const result = await describeDeviceAuthorization({ ...locator, userId });
     if (!result.ok) {
-      res.status(userCodeFailureStatus(result.error)).json({ error: "Device authorization can't be approved", code: result.error });
+      res.status(userCodeFailureStatus(result.error)).json({ error: userCodeFailureSentence(result.error), code: result.error });
       return;
     }
     // A one-time grant: what it asks for and what this person may pick. The
@@ -289,7 +322,12 @@ deviceAuthRouter.post("/describe", requireAuth, async (req, res) => {
           machineName: result.grant.machineName,
           hostname: result.grant.hostname,
           os: result.grant.os,
-          ...(result.grant.kind === "computer_attach" || result.grant.kind === "computer_migrate"
+          ...(result.grant.kind === "computer_migrate" && result.grant.handoverBound
+            // Bound to a handover (#599 PR B): no pick; the page names the
+            // Computer and its server, only to the handover's designee (null
+            // otherwise, or once its handover is gone: nothing to approve).
+            ? { handover: result.grant.handoverId ? await describeHandoverGrant(result.grant.handoverId, userId) : null }
+            : result.grant.kind === "computer_attach" || result.grant.kind === "computer_migrate"
             ? { servers: await listAttachableServers(userId) }
             : result.grant.kind === "agent_key"
               ? { requestedAgentId: result.grant.requestedAgentId, agents: await listKeyableAgents(userId) }
@@ -325,7 +363,7 @@ deviceAuthRouter.post("/approve", requireAuth, async (req, res) => {
     const userId = req.userId;
     if (!userId) {
       // requireAuth should guarantee this; fail closed if not.
-      res.status(401).json({ error: "Authentication required", code: "auth_required" });
+      refuse(res, 401, DEVICE_AUTH_REQUIRED_REFUSAL);
       return;
     }
     // requireAuth admits only a person's own full session here (approve is
@@ -364,16 +402,16 @@ export async function answerApproval(
     const { error } = result;
     if (error === "approval_ticket_required") {
       // Older approval pages show `error` as is.
-      res.status(400).json({ error: "Reload this page and type the code again.", code: error });
+      refuse(res, 400, { code: error, error: "Reload this page and type the code again." });
       return;
     }
     if (error === "grant_selection_required") {
       // An approval page from before one-time grants never sends a pick.
-      res.status(400).json({ error: "Choose where this is for: reload this page and type the code again.", code: error });
+      refuse(res, 400, { code: error, error: "Choose where this is for: reload this page and type the code again." });
       return;
     }
     if (error === "grant_selection_not_allowed") {
-      res.status(403).json({ error: "You can't approve this for that choice.", code: error });
+      refuse(res, 403, { code: error, error: "You can't approve this for that choice." });
       return;
     }
     if (error === "approver_session_revoked") {
@@ -381,14 +419,14 @@ export async function answerApproval(
       return;
     }
     if (error === "grant_kind_unsupported") {
-      res.status(400).json({ error: "This kind of device login isn't supported.", code: error });
+      refuse(res, 400, { code: error, error: "This kind of device login isn't supported." });
       return;
     }
     if (error === "pairing_unavailable") {
       refuse(res, 409, { code: "computer_pairing_unavailable", error: "This request can no longer be approved from this window. Make a new setup command, or enter the code the terminal shows." });
       return;
     }
-    res.status(userCodeFailureStatus(error)).json({ error: "Device authorization could not be updated", code: error });
+    res.status(userCodeFailureStatus(error)).json({ error: userCodeFailureSentence(error), code: error });
     return;
   }
   if (result.oneTime) {
@@ -401,6 +439,15 @@ export async function answerApproval(
       ...(result.oneTime.serverId ? { server_id: result.oneTime.serverId } : {}),
       ...(result.oneTime.agentId ? { agent_id: result.oneTime.agentId } : {}),
     });
+    if (result.oneTime.kind === "computer_attach") {
+      recordComputerConnectResolved(res.app, {
+        approve,
+        userId,
+        serverId: result.oneTime.serverId,
+        clientName: result.grant.clientName,
+        requestedAt: result.grant.requestedAt,
+      });
+    }
   } else if (approve) {
     // A one-time grant mails when it is used (what it added), not here: the
     // device-session notice says the program can act for the person, which
@@ -429,7 +476,7 @@ deviceAuthRouter.post("/token", async (req, res) => {
       // Loopback: the code the redirect carried, with the PKCE verifier.
       result = await consumeLoopbackDeviceAuthorization({ requestId: body.requestId, code: body.code, codeVerifier: body.codeVerifier }, observe);
     } else {
-      res.status(400).json({ error: "deviceCode is required", code: "device_code_required" });
+      refuse(res, 400, { code: "device_code_required", error: "deviceCode is required" });
       return;
     }
     if (!result.ok) {
@@ -440,7 +487,11 @@ deviceAuthRouter.post("/token", async (req, res) => {
         : result.error === "access_denied" ? 403
         : result.error === "device_code_consumed" ? 410
         : 400; // device_code_invalid, code_invalid, pkce_mismatch
-      res.status(status).json({ error: "Device authorization not ready", code: result.error });
+      res.status(status).json({
+        error: tokenFailureSentence(result.error),
+        code: result.error,
+        ...(result.error === "device_code_consumed" ? { suggestedNextAction: "Start the login again on this device to get a new code." } : {}),
+      });
       return;
     }
     // A one-time grant: an attach token or the agent key, once; never a session.
@@ -513,20 +564,38 @@ deviceAuthRouter.post("/token", async (req, res) => {
     // (This grant never mints sk_* itself — contract §5.) No session means the
     // code was a one-time grant's, handled above: fail closed if it wasn't.
     if (!result.session) {
-      res.status(403).json({ error: "Device authorization not ready", code: "access_denied" });
+      // refusal-ok: RFC 8628 device-flow error format
+      res.status(403).json({ error: tokenFailureSentence("access_denied"), code: "access_denied" });
       return;
     }
-    const { sessionId, familyId, refreshToken } = result.session;
+    const { sessionId, familyId, scope, issuedClientPlatform, refreshToken, expiresAt } = result.session;
     const recorded = await recordDeviceLoginSession(result.grantId, { sessionId, familyId });
     if (recorded.revoked) {
       // The person used the revoke link while this poll was being answered.
       await revokeDeviceLoginSession(result.approvedByUserId, familyId);
-      res.status(403).json({ error: "Device authorization not ready", code: "access_denied" });
+      // refusal-ok: RFC 8628 device-flow error format
+      res.status(403).json({ error: tokenFailureSentence("access_denied"), code: "access_denied" });
       return;
     }
-    const accessToken = signAccessToken(result.approvedByUserId, familyId);
-    attachAuthTraceIdentity(req, { userId: result.approvedByUserId, sessionId, source: "device_auth" });
-    recordAuthSessionIssuedTrace({ flow: "device_auth", userId: result.approvedByUserId, sessionId });
+    const { accessToken, ttlSeconds } = await issueAccessTokenForSessionWithTtl({
+      userId: result.approvedByUserId,
+      familyId,
+      scope,
+      issuedClientPlatform,
+      sessionExpiresAt: expiresAt,
+    });
+    attachAuthTraceIdentity(req, {
+      userId: result.approvedByUserId,
+      sessionId,
+      source: "device_auth",
+      accessTokenTtlSeconds: ttlSeconds,
+    });
+    recordAuthSessionIssuedTrace({
+      flow: "device_auth",
+      userId: result.approvedByUserId,
+      sessionId,
+      accessTokenTtlSeconds: ttlSeconds,
+    });
     res.status(200).json({ accessToken, refreshToken, userId: result.approvedByUserId });
   } catch (err) {
     sendJsonServerError(req, res, {
@@ -548,15 +617,29 @@ export async function deviceLoginRevokeHandler(req: Request, res: Response): Pro
       : await revokeDeviceLoginByLink(body.token);
     if (!result.ok) {
       const status = result.error === "revoke_link_invalid" ? 404 : result.error === "revoke_link_used" ? 409 : 410;
-      res.status(status).json({ error: "This revoke link can't be used", code: result.error });
+      const computer = looksLikeComputerRevokeToken(body.token);
+      const error = result.error === "revoke_link_used"
+        ? computer ? "This link was already used, so that Computer is already revoked." : "This link was already used, so that device login is already revoked."
+        : result.error === "revoke_link_expired"
+          ? computer ? "This link has expired. Remove the Computer from the server's Computers page instead." : "This link has expired. To sign out every device, change or reset your password."
+          : computer ? "This link isn't valid. Remove the Computer from the server's Computers page instead." : "This link isn't valid. To sign out every device, change or reset your password.";
+      res.status(status).json({ error, code: result.error });
       return;
     }
     if ("detached" in result) {
+      const io = req.app.get("io") as SocketServer | undefined;
       await noticeOwnersOfDetachedComputer(
-        req.app.get("io") as SocketServer | undefined,
+        io,
         req.app.get("agentOrchestrator") as AgentOrchestrator | undefined,
         result.detached,
       );
+      // An open Computers page refreshes, as after a revoke from that page (servers.ts).
+      if (result.detached) {
+        io?.to(`server:${result.detached.serverId}`).emit("machine:updated", {
+          serverId: result.detached.serverId,
+          machineId: result.detached.machineId,
+        });
+      }
     }
     res.status(200).json({ ok: true, revoked: result.revoked });
   } catch (err) {

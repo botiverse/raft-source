@@ -11,8 +11,10 @@ import {
   getProductEventSink,
 } from "../services/productEventIngest";
 import { accountAgeBucket, productEventContext } from "../services/productEventContext";
+import { requestIngress } from "../lib/requestIngress";
 import * as productEventsService from "../services/productEventsService";
 import { sendJsonServerError } from "./errorResponse";
+import { refuse } from "../lib/refusal";
 
 export const productEventsRouter: RouterType = Router();
 
@@ -67,7 +69,8 @@ productEventsRouter.post("/onboarding-wizard", async (req, res) => {
       typeof body.eventType !== "string" ||
       !ONBOARDING_WIZARD_EVENT_TYPES.has(body.eventType)
     ) {
-      res.status(400).json({
+      refuse(res, 400, {
+        code: "invalid_request",
         error:
           "eventType must be one of onboarding_wizard.step_shown, onboarding_wizard.primary_clicked, onboarding_wizard.skip_clicked, onboarding_wizard.dismissed, onboarding_wizard.completed, onboarding_wizard.error",
       });
@@ -77,7 +80,7 @@ productEventsRouter.post("/onboarding-wizard", async (req, res) => {
     const rawMetadata = (body.metadata ?? {}) as Record<string, unknown>;
     const stepId = shortField(rawMetadata.step_id);
     if (!stepId || !ONBOARDING_WIZARD_STEP_IDS.has(stepId)) {
-      res.status(400).json({ error: "metadata.step_id must be a tracked onboarding wizard step" });
+      refuse(res, 400, { code: "invalid_request", error: "metadata.step_id must be a tracked onboarding wizard step" });
       return;
     }
 
@@ -190,7 +193,7 @@ productEventsRouter.post("/batch", async (req, res) => {
   const parsed = clientEventBatchSchema.safeParse(req.body);
   if (!parsed.success) {
     countIngest("rejected_malformed", 1);
-    res.status(400).json({ error: "Invalid product event batch" });
+    refuse(res, 400, { code: "invalid_request", error: "Invalid product event batch" });
     return;
   }
   const batch = parsed.data;
@@ -224,7 +227,7 @@ productEventsRouter.post("/batch", async (req, res) => {
       serverId: req.serverId!,
       receivedAt,
       context: {
-        ...productEventContext({ userAgent: req.get("user-agent"), country: req.get("cloudfront-viewer-country") }),
+        ...productEventContext({ userAgent: req.get("user-agent"), country: requestIngress(req).country }),
         ...(user ? { $account_age: accountAgeBucket(user.createdAt, receivedAt) } : {}),
       },
     });

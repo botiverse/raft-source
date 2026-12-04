@@ -8,7 +8,7 @@ import { appCardSourceParts } from "./appCardSource";
 import type { AppViewContext } from "./appView";
 import { listingView } from "./appView";
 import { CONNECTED_APP_CATEGORY_LABEL_ID } from "./connected-apps/connectedAppCatalog";
-import { ConnectedAppDetailModal } from "./connected-apps/ConnectedAppDetailModal";
+import { ConnectedAppDetail } from "./connected-apps/ConnectedAppDetail";
 import { ConnectedAppDetailRow } from "./connected-apps/ConnectedAppDetailRow";
 import { ConnectedAppDetailSection } from "./connected-apps/ConnectedAppDetailSection";
 import { ConnectedAppUrlLink } from "./connected-apps/ConnectedAppUrlLink";
@@ -22,7 +22,7 @@ import { getDomainFromUrl } from "./connected-apps/getDomainFromUrl";
  * right (R41); the body its description and its Information.
  *
  * No Tools: the service lists its tools only once someone signs in, and the
- * listing carries none. No "Try asking" either: the listing has no examples.
+ * listing carries none. No "Try it" either: the listing has no examples.
  * Nothing here names an App type.
  */
 export function DiscoverServiceDetail({
@@ -62,7 +62,11 @@ export function DiscoverServiceDetail({
     </Button>
   ) : null;
   return (
-    <ConnectedAppDetailModal
+    <ConnectedAppDetail
+      appKey={listing.id}
+      title={listing.name}
+      logoUrl={listing.logoUrl}
+      logoSeed={listing.templateKey}
       labelledBy={titleId}
       onClose={onClose}
       closeLabel={formatMessage({ id: "settings.connectedApps.closeAppDetail" })}
@@ -76,14 +80,6 @@ export function DiscoverServiceDetail({
         </div>
       )}
       actions={add}
-      footer={(
-        <div>
-          <Separator className="mb-4" />
-          <div className="flex items-center justify-end gap-2">
-            <Button type="button" variant="outline" onClick={onClose} size="lg">{formatMessage({ id: "settings.common.close" })}</Button>
-          </div>
-        </div>
-      )}
     >
       <div className="flex flex-col gap-4" data-testid="apps-discover-service-detail">
         {error ? <Banner intent="warning" density="sm" data-testid="apps-discover-detail-error">{error}</Banner> : null}
@@ -114,6 +110,6 @@ export function DiscoverServiceDetail({
           </div>
         </ConnectedAppDetailSection>
       </div>
-    </ConnectedAppDetailModal>
+    </ConnectedAppDetail>
   );
 }

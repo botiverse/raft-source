@@ -20,8 +20,12 @@ const BANNED: ReadonlyArray<{ word: string; pattern: RegExp }> = [
   { word: "supervisor", pattern: /supervisor/i },
 ];
 
+// 授权人 is the product's name for the person who attached a Computer (its
+// "Attached by", #599, Tenny), not policy wording: only these two labels are exempt.
+const EXEMPT = new Set(["machine.detail.attachedBy", "machine.detail.noAttacher"]);
+
 function machineDetailEntries(catalog: Record<string, string>): Array<[string, string]> {
-  return Object.entries(catalog).filter(([id]) => id.startsWith("machine.detail."));
+  return Object.entries(catalog).filter(([id]) => id.startsWith("machine.detail.") && !EXEMPT.has(id));
 }
 
 for (const [locale, catalog] of [["en", en], ["zh-cn", zhCn]] as const) {

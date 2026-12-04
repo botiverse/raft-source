@@ -1,4 +1,4 @@
-import { currentTimeMs, objectActivityWebPaths, resolveMarkUnreadOutcome } from "@botiverse/raft-shared";
+import { currentTimeMs, resolveMarkUnreadOutcome } from "@botiverse/raft-shared";
 import { foldInboxRefreshTrigger, listFetchReasonHeaders } from "./listFetchReason";
 import { compareActivitySeq, safeSeqToDecimalString } from "./activitySeq";
 import { inboxRefreshWaitsForShow } from "./hiddenOwedReads";
@@ -6,9 +6,12 @@ import { decrementInboxGroupCounts, hasInboxGroup, incrementInboxGroupCounts, pr
 import type { InboxGroupCount } from "./inboxGroups";
 import { keepUnreadOverReadBehind, servedReadBehindScopes } from "./inboxServedReadBehind";
 import { checkInPlaceDrift, inPlaceUnreadOf, LIVE_ROW_SKIPPED, liveMessageRepeatSkipsReread, liveMessageRereadOutcome, liveRereadRefusal, liveRowReceipt, liveRowRefused, liveUnreadFields, noteInPlaceRow, noteInPlaceRowAbsent, noteLiveApplied, skippedRereadFrontiers } from "./inboxInPlaceUnread";
+import { quietLineLeavesRow } from "./quietLine";
 import { catchUpVerdict, keptChannelRowToRevive, keptThreadRowToRevive, NOT_BEHIND, reviveLive } from "./activityUnreadRevive";
 import type { InboxCatchUpTarget } from "./activityUnreadRevive";
-import { markUnreadByPosition, mergeAnswerByPosition, readPersistedSkipsListReread, receiveLiveByPosition, registerInboxRowPositionStore, rowPositionOn } from "./inboxRowPosition";
+import { decideReadPersisted, registerReadPersistedPort, settleReadPersistedWaits } from "./inboxReadPersistedRow";
+import { INBOX_RESET_MIN_GAP_MS, gateInboxReset, inboxViewKey, resetInboxResetGate, runAfterInboxResetGap } from "./inboxResetGate";
+import { markUnreadByPosition, mergeAnswerByPosition, receiveLiveByPosition, registerInboxRowPositionStore, rowPositionOn } from "./inboxRowPosition";
 import { reportListRowsLowered } from "./inboxListRowLowered";
 import { noteServedInboxRows } from "./inboxCountedIds";
 import { inPlaceUnreadTotals, isUnreadInboxFilter, lateLivePatch } from "./inboxLivePatch";
@@ -23,11 +26,13 @@ import api from "../api/client";
 import type { DelegatedByWire } from "../components/message/delegatedMessage";
 import { isRetractedMessage } from "../components/message/delegatedMessage";
 import { getRwRead } from "../api/overloadRetry";
-import { activityRowsToSave, saveLastCounts } from "./lastCounts";
+import { followSavedActivityPage, noteSavedActivityPage } from "./inboxSavedPage";
 import { getCurrentPrincipalId } from "./principalRuntime";
 import { postReadAllCoalesced } from "./transport/inboxTransport";
 import { registerServerReset } from "./serverResetRegistry";
-import { conversationReadInboxItem, getInboxItemKey, inboxItemChannelId, readInboxItem, retractInboxItemPreview, savedThreadRowsOverServed } from "./inboxItem";
+import { conversationReadInboxItem, getInboxItemKey, inboxItemChannelId, inboxRowActivityAt, preserveLoadedInboxTail, readInboxItem, retractInboxItemPreview, savedThreadRowsOverServed, unreadInboxItem } from "./inboxItem";
+import { clearInboxDoneRows, forgetInboxDoneRow, inboxDoneMarkerOnlyCaughtUp, noteInboxDoneCommitted, noteInboxDoneRow, reportInboxDoneFailed } from "./inboxDoneRows";
+import { installInboxUnreadFlipTrace, withInboxUnreadSource } from "./inboxUnreadFlipTrace";
 import { isObjectActivityRow, parseObjectActivityRow } from "./objectActivityRow";
 import {
   activityUnreadSnapshotIndex,
@@ -39,6 +44,7 @@ import {
   takeKeptActivityUnreadRow,
 } from "./activityUnreadSnapshot";
 import { captureHumanActivityIngressContext } from "./receiverPrivateIngress";
+import { forgetAckedRead } from "./readAckLedger";
 import {
   captureReceiverPrivateIngressContext,
   isReceiverPrivateIngressContextCurrent,
@@ -71,13 +77,16 @@ import type {
   ReadStateProjection,
 } from "./readStateSync";
 import { clearAllMarkedUnreadForRead, isScopeMarkedUnread } from "./markedUnreadStore";
-import type { InboxRefreshRefusal, InboxRefreshTrigger, InboxScopeReadFrontier, ObjectActivityDoneInput, ObjectActivityInput, ObjectActivityReadInput, ObjectInboxFields, ObjectInboxItem, SummarizedObjectKind } from "@botiverse/raft-shared";
-import { normalizeTaskConversationRow } from "../utils/taskConversation";
+import type { InboxInsertRefusal, InboxRefreshRefusal, InboxRefreshTrigger, InboxScopeReadFrontier, ObjectInboxFields, ObjectInboxItem, SummarizedObjectKind } from "@botiverse/raft-shared";
+import { isTaskConversationItem, normalizeTaskConversationRow } from "../utils/taskConversation";
 import type { TaskConversationRowFields } from "../utils/taskConversation";
-import { useServerStore } from "./serverStore";
+import { bootListKey, noteFreshLoad, useServerStore } from "./serverStore";
+import { ownActivityRequestHeader } from "./ownActivityRequests";
+import { isChatGoneRefusal, markDoneOnServer, postObjectActivity } from "./inboxActivityWrites";
 import { inboxStateForActivityFilter, readActivityFilterChoice } from "./activityFilterPreference";
 import { registerThreadUnfollowedListener, useThreadStore } from "./threadStore";
 import { applyTaskToInboxItems } from "../utils/taskMetadata";
+import { withServedTaskWaiting } from "../utils/taskWaiting";
 import type { TaskMetadataUpdate } from "../utils/taskMetadata";
 import {
   beginActivityInboxTraceCycle,
@@ -111,7 +120,7 @@ export type InboxFilter = "all" | "unread" | "mentions" | "unread_mentions";
  * conversations and their threads. `saved`: the threads followed through a
  * saved message (saving a message follows its thread).
  */
-export type InboxScope = "pinned" | "saved" | "artifacts";
+export type InboxScope = "pinned" | "saved" | "tasks" | "artifacts";
 export type ActivitySortDirection = "desc" | "asc";
 export type InboxPendingFocusKind = "first-unread";
 
@@ -133,6 +142,8 @@ export type MarkDoneOptions = {
   accepted?: InboxItem;
   /** The server the row is on, when that may no longer be the current one: if it isn't, only that server is told. */
   serverId?: string | null;
+  /** When Done was pressed, if not now (the Activity Done trace). */
+  clickedAtMs?: number;
 };
 
 export type InboxItem =
@@ -447,9 +458,14 @@ const inboxLocalDoneSuppressedUntil = new Map<string, number>();
 // completed.
 let inboxDoneRequestSeq = 0;
 const inboxDoneRequestGeneration = new Map<string, number>();
-let inboxLocalReadSuppressionUntil = 0;
+// By server and row: a read still holds against its server's lagging answers
+// after switching away and back (#578); each lapses on its own deadline, and
+// only a principal change clears all.
 const inboxLocalReadSuppressedMarkers = new Map<string, string>();
 const inboxLocalReadSuppressedUntil = new Map<string, number>();
+const currentInboxServerId = (): string | null => useServerStore.getState().current?.id ?? null;
+/** A local read suppression's key: the row on its server. */
+const readSuppressionKey = (itemKey: string, serverId = currentInboxServerId()): string => `${serverId ?? ""}\u0000${itemKey}`;
 const inboxReadInFlight = new Set<string>();
 let inboxUnfollowedLoadGeneration = 0;
 /**
@@ -474,13 +490,28 @@ const LOCAL_READ_SUPPRESSION_MS = INBOX_LOCAL_MUTATION_HOLD_MS;
 // Task #33: every realtime event used to trigger a full Activity refetch
 // (39 in 37s on a busy server), each one a RisingWave read. Background
 // (realtime-triggered) reloads are throttled leading+trailing to one per
-// window, measured from the last reset fetch of ANY kind. User-initiated loads
-// (opening Activity, filter changes, pull-to-refresh, Done/read reconciles)
-// call loadInbox/refreshInbox directly and are never delayed by this.
-export const INBOX_BACKGROUND_REFRESH_INTERVAL_MS = 2_500;
+// window, measured from the last reset fetch of ANY kind; any background reset of a view too (#triage:#618, inboxResetGate.ts).
+export const INBOX_BACKGROUND_REFRESH_INTERVAL_MS = INBOX_RESET_MIN_GAP_MS;
 let lastInboxResetStartedAt = 0;
+const resetViews: { last: string | null; inFlight: string | null } = { last: null, inFlight: null }; // #triage:#618: the views of the last reset and the one in flight
 let inboxBackgroundRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingInboxBackgroundRefreshTrigger: InboxRefreshTriggerCount | undefined;
+
+/** Take the pending trailing reset (none: null): its reason, trigger, and what settles the callers waiting on it. */
+function takeTrailingInboxReset(): { reason?: ListFetchReason; trigger?: InboxRefreshTriggerCount; settle: () => void } | null {
+  if (!trailingInboxBackgroundReset) return null;
+  const taken = { reason: trailingInboxBackgroundResetReason, trigger: trailingInboxBackgroundResetTrigger, settle: resolveTrailingInboxBackgroundReset ?? (() => {}) };
+  [trailingInboxBackgroundReset, trailingInboxBackgroundResetReason, trailingInboxBackgroundResetTrigger, trailingInboxBackgroundResetPromise, resolveTrailingInboxBackgroundReset] = [false, undefined, undefined, null, null];
+  return taken;
+}
+
+/** The one trailing reset (#triage:#618: at the earliest the reset gap after the last reset started); hidden, it is owed to the show. */
+function runTrailingInboxReset(): void {
+  if (activeInboxRequestInFlightId !== null) return;
+  const taken = takeTrailingInboxReset();
+  if (!taken || inboxRefreshWaitsForShow(loadInboxOnShow)) return taken?.settle();
+  void useInboxStore.getState().loadInbox({ reset: true, background: true, reason: taken.reason, trigger: taken.trigger }).finally(taken.settle);
+}
 
 /**
  * The single entry point for realtime-triggered Activity reloads. The first
@@ -490,9 +521,9 @@ let pendingInboxBackgroundRefreshTrigger: InboxRefreshTriggerCount | undefined;
  * While the page is hidden nothing is read (#243): the read is owed, and showing
  * the page pays it with one `visibility` read (hiddenOwedReads).
  */
-export function requestInboxBackgroundRefresh(trigger: InboxRefreshTrigger, refused?: InboxRefreshRefusal): void {
+export function requestInboxBackgroundRefresh(trigger: InboxRefreshTrigger, refused?: InboxRefreshRefusal, detail?: InboxInsertRefusal): void {
   if (inboxRefreshWaitsForShow(loadInboxOnShow)) return;
-  pendingInboxBackgroundRefreshTrigger = foldInboxRefreshTrigger(pendingInboxBackgroundRefreshTrigger, { trigger, coalesced: 1, ...(refused ? { refused } : {}) });
+  pendingInboxBackgroundRefreshTrigger = foldInboxRefreshTrigger(pendingInboxBackgroundRefreshTrigger, { trigger, coalesced: 1, ...(refused ? { refused } : {}), ...(detail ? { detail } : {}) });
   if (inboxBackgroundRefreshTimer !== null) return;
   const waitMs = lastInboxResetStartedAt + INBOX_BACKGROUND_REFRESH_INTERVAL_MS - currentTimeMs();
   const run = () => {
@@ -514,7 +545,7 @@ export const inboxBackgroundRefreshPending = (): boolean => pendingInboxBackgrou
 
 /** A local Done or read still holds the row of `key` out of, or read in, the next answers. */
 export function hasInboxLocalRowHold(key: string, nowMs = currentTimeMs()): boolean {
-  return nowMs <= (inboxLocalDoneSuppressedUntil.get(key) ?? 0) || nowMs <= (inboxLocalReadSuppressedUntil.get(key) ?? 0);
+  return nowMs <= (inboxLocalDoneSuppressedUntil.get(key) ?? 0) || nowMs <= (inboxLocalReadSuppressedUntil.get(readSuppressionKey(key)) ?? 0);
 }
 
 function loadInboxOnShow(): void {
@@ -544,7 +575,9 @@ export function cancelInboxBackgroundRefresh(): void {
   if (inboxBackgroundRefreshTimer !== null) clearTimeout(inboxBackgroundRefreshTimer);
   inboxBackgroundRefreshTimer = null;
   pendingInboxBackgroundRefreshTrigger = undefined;
-  lastInboxResetStartedAt = 0;
+  [lastInboxResetStartedAt, resetViews.last] = [0, null];
+  resetInboxResetGate();
+  takeTrailingInboxReset()?.settle();
   clearInboxCatchUp();
 }
 
@@ -771,13 +804,21 @@ function clearInboxLocalDoneSuppressions() {
   inboxLocalDoneSuppressionUntil = 0;
   inboxLocalDoneSuppressedMarkers.clear();
   inboxLocalDoneSuppressedUntil.clear();
+  clearInboxDoneRows();
 }
 
 function clearInboxLocalReadSuppressions() {
-  inboxLocalReadSuppressionUntil = 0;
   inboxLocalReadSuppressedMarkers.clear();
   inboxLocalReadSuppressedUntil.clear();
 }
+
+/** TEST-ONLY: a server reset keeps the local read suppressions (#578); forget them between tests. */
+export function resetInboxLocalReadSuppressionsForTests(): void {
+  clearInboxLocalReadSuppressions();
+}
+
+/** TEST-ONLY: how many local read suppressions are kept, any server's. */
+export const inboxLocalReadSuppressionCountForTests = (): number => inboxLocalReadSuppressedUntil.size;
 
 // Mark as Unread here (the row's menu, a phone's right swipe: markUnread) is
 // the read suppression's mirror. The row shows unread at once, and keeps
@@ -794,13 +835,6 @@ const inboxLocalUnreads = new Map<string, InboxLocalUnread>();
 /** A conversation's own row: the rows with a read state (not a direct mention, not an object). */
 function isConversationRow(item: InboxItem): item is ActivityPersistedItem {
   return item.kind === "channel" || item.kind === "dm" || item.kind === "thread";
-}
-
-/** The row as Mark as Unread leaves it: unread from its latest message, as the server marks it. */
-function unreadInboxItem(item: ActivityPersistedItem): ActivityPersistedItem {
-  if (item.unreadCount > 0) return item;
-  const latest = item.kind === "thread" ? item.latestActivityMessageId : item.lastMessageId;
-  return { ...item, unreadCount: 1, firstUnreadMessageId: latest };
 }
 
 function localUnreadOf(scopeId: string, nowMs = currentTimeMs()): InboxLocalUnread | null {
@@ -820,12 +854,6 @@ function localUnreadOf(scopeId: string, nowMs = currentTimeMs()): InboxLocalUnre
 
 function pruneInboxLocalUnreads(nowMs = currentTimeMs()): void {
   for (const scopeId of [...inboxLocalUnreads.keys()]) localUnreadOf(scopeId, nowMs);
-}
-
-/** The latest activity time of a conversation row (its sort key in the list). */
-function inboxRowActivityAt(item: ActivityPersistedItem): number {
-  const at = Date.parse(item.kind === "thread" ? item.lastActivityAt : item.lastMessageAt);
-  return Number.isFinite(at) ? at : Number.NEGATIVE_INFINITY;
 }
 
 /**
@@ -928,7 +956,7 @@ function isCurrentInboxResponse(
     && state.searchQuery === requestSearchQuery;
 }
 
-function rememberInboxLocalDoneSuppression(item: ActivityPersistedItem, nowMs = currentTimeMs()) {
+export function rememberInboxLocalDoneSuppression(item: ActivityPersistedItem, nowMs = currentTimeMs()) {
   const marker = inboxItemLatestMarker(item);
   // No authority frontier -> no suppression. Suppressing on a weaker key is how
   // a row comes back after being marked done.
@@ -942,14 +970,14 @@ function rememberInboxLocalReadSuppression(item: ActivityPersistedItem, nowMs = 
   const marker = inboxItemLatestMarker(item);
   // Same rule as Done: without the authority frontier we do not suppress.
   if (marker === null) return;
-  inboxLocalReadSuppressionUntil = Math.max(inboxLocalReadSuppressionUntil, nowMs + LOCAL_READ_SUPPRESSION_MS);
-  inboxLocalReadSuppressedMarkers.set(getInboxItemKey(item), marker);
-  inboxLocalReadSuppressedUntil.set(getInboxItemKey(item), nowMs + LOCAL_READ_SUPPRESSION_MS);
+  inboxLocalReadSuppressedMarkers.set(readSuppressionKey(getInboxItemKey(item)), marker);
+  inboxLocalReadSuppressedUntil.set(readSuppressionKey(getInboxItemKey(item)), nowMs + LOCAL_READ_SUPPRESSION_MS);
 }
 
-function forgetInboxLocalDoneSuppression(item: ActivityPersistedItem) {
+export function forgetInboxLocalDoneSuppression(item: ActivityPersistedItem) {
   inboxLocalDoneSuppressedMarkers.delete(getInboxItemKey(item));
   inboxLocalDoneSuppressedUntil.delete(getInboxItemKey(item));
+  forgetInboxDoneRow(getInboxItemKey(item));
 }
 
 /** Claim the newest mark-done generation for this row (#5690 fence). */
@@ -977,20 +1005,26 @@ function releaseInboxDoneGeneration(item: ActivityPersistedItem, generation: num
   if (inboxDoneRequestGeneration.get(key) === generation) inboxDoneRequestGeneration.delete(key);
 }
 
-function forgetInboxLocalReadSuppression(item: ActivityPersistedItem) {
-  inboxLocalReadSuppressedMarkers.delete(getInboxItemKey(item));
-  inboxLocalReadSuppressedUntil.delete(getInboxItemKey(item));
+/** `serverId`: the server the read was made on (a failed write may settle after a switch). */
+function forgetInboxLocalReadSuppression(item: ActivityPersistedItem, serverId = currentInboxServerId()) {
+  inboxLocalReadSuppressedMarkers.delete(readSuppressionKey(getInboxItemKey(item), serverId));
+  inboxLocalReadSuppressedUntil.delete(readSuppressionKey(getInboxItemKey(item), serverId));
 }
 
 function applyInboxLocalReadSuppressions(
   items: InboxItem[],
   filter: InboxFilter,
+  serverId: string | null = currentInboxServerId(),
   nowMs = currentTimeMs(),
 ): { items: InboxItem[]; suppressedCount: number; suppressedUnreadCount: number } {
-  if (nowMs > inboxLocalReadSuppressionUntil) {
-    clearInboxLocalReadSuppressions();
-    return { items, suppressedCount: 0, suppressedUnreadCount: 0 };
+  // Each lapses on its own deadline, any server's or row's (in the list or not).
+  for (const [key, until] of inboxLocalReadSuppressedUntil) {
+    if (nowMs > until) {
+      inboxLocalReadSuppressedUntil.delete(key);
+      inboxLocalReadSuppressedMarkers.delete(key);
+    }
   }
+  if (inboxLocalReadSuppressedUntil.size === 0) return { items, suppressedCount: 0, suppressedUnreadCount: 0 };
 
   let suppressedCount = 0;
   let suppressedUnreadCount = 0;
@@ -1002,7 +1036,7 @@ function applyInboxLocalReadSuppressions(
       continue;
     }
 
-    const key = getInboxItemKey(item);
+    const key = readSuppressionKey(getInboxItemKey(item), serverId);
     const suppressedMarker = inboxLocalReadSuppressedMarkers.get(key);
     if (
       suppressedMarker === undefined
@@ -1095,13 +1129,16 @@ function applyInboxLocalDoneSuppressions(
 
     const key = getInboxItemKey(item);
     const suppressedMarker = inboxLocalDoneSuppressedMarkers.get(key);
-    if (
-      suppressedMarker === undefined
-      || inboxMarkerIsNewer(inboxItemLatestMarker(item), suppressedMarker)
-      || nowMs > (inboxLocalDoneSuppressedUntil.get(key) ?? 0)
-    ) {
+    const marker = inboxItemLatestMarker(item);
+    const expired = nowMs > (inboxLocalDoneSuppressedUntil.get(key) ?? 0);
+    const newer = suppressedMarker !== undefined && inboxMarkerIsNewer(marker, suppressedMarker);
+    // #proj-o11y:#53: a newer marker over no newer activity is a frontier catching up (inboxDoneRows).
+    if (newer && !expired && inboxDoneMarkerOnlyCaughtUp(key, item, (row, options) => useInboxStore.getState().markDone(row, options))) {
+      inboxLocalDoneSuppressedMarkers.set(key, marker!);
+    } else if (suppressedMarker === undefined || newer || expired) {
       inboxLocalDoneSuppressedMarkers.delete(key);
       inboxLocalDoneSuppressedUntil.delete(key);
+      forgetInboxDoneRow(key);
       nextItems.push(item);
       continue;
     }
@@ -1163,8 +1200,10 @@ export function preserveNewerThreadActivity(
       }
       if (cmp === 0 && incoming.latestActivityMessageId === localVersion.messageId) return incoming;
       totalUnreadDelta += current.unreadCount - incoming.unreadCount;
-      if (cmp < 0) kept.add(current);
-      return current;
+      // A task's `waiting` is the answer's either way: state, not the row's position (utils/taskWaiting.ts).
+      const shown = withServedTaskWaiting(current, incoming);
+      if (cmp < 0) kept.add(shown);
+      return shown;
     }
     // Fail-closed (task #361 Gate B1-3): latestActivitySeq is now required on every
     // row, so a missing seq on EITHER side is an invalid/pre-activation state. Do NOT
@@ -1173,7 +1212,7 @@ export function preserveNewerThreadActivity(
     // latestActivityMessageId). Keep the current row so the frontier only advances on
     // the authoritative seq axis.
     totalUnreadDelta += current.unreadCount - incoming.unreadCount;
-    return current;
+    return withServedTaskWaiting(current, incoming);
   });
 
   // The served order is the view's, without the live reply: a kept row goes
@@ -1198,35 +1237,17 @@ function keptChannelRow(item: InboxItem): boolean {
   return local !== undefined && local.seq === item.latestActivitySeq;
 }
 
-function preserveLoadedInboxTail(
-  refreshedItems: InboxItem[],
-  currentItems: InboxItem[],
-  hasMore: boolean,
-  canPreserveTail: boolean,
-): InboxItem[] {
-  if (!canPreserveTail || !hasMore || currentItems.length <= refreshedItems.length) return refreshedItems;
-
-  const seen = new Set(refreshedItems.map(getInboxItemKey));
-  const tail = currentItems.filter((item) => {
-    const key = getInboxItemKey(item);
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
-  return [...refreshedItems, ...tail];
-}
-
 // ---- Object rows (shared activityObjectsContract) ------------------------------
 
 /** A Done or read of an object row, still applied to served rows (see applyObjectActivityHolds). */
 type ObjectActivityHold = { action: "done" | "read"; seq: string; until: number };
 const objectActivityHolds = new Map<string, ObjectActivityHold>();
 
-function holdObjectActivity(item: ObjectActivityItem, action: ObjectActivityHold["action"], nowMs = currentTimeMs()): void {
+export function holdObjectActivity(item: ObjectActivityItem, action: ObjectActivityHold["action"], nowMs = currentTimeMs()): void {
   objectActivityHolds.set(getInboxItemKey(item), { action, seq: item.doneFrontierSeq, until: nowMs + INBOX_LOCAL_MUTATION_HOLD_MS });
 }
 
-function forgetObjectActivityHold(item: ObjectActivityItem): void {
+export function forgetObjectActivityHold(item: ObjectActivityItem): void {
   objectActivityHolds.delete(getInboxItemKey(item));
 }
 
@@ -1284,7 +1305,8 @@ function countsInObjectMentionUnread(item: InboxItem, filter: InboxFilter, liste
  * (`objectMentionUnreadCount`); under Unread + Mentions every listed row
  * (`objectCount`: each is unread); otherwise every unread one.
  */
-export function objectUnreadCountForFilter(filter: InboxFilter, counts: Pick<InboxState, "objectUnreadCount" | "objectMentionUnreadCount" | "objectCount">): number {
+export function objectUnreadCountForFilter(filter: InboxFilter, counts: Pick<InboxState, "objectUnreadCount" | "objectMentionUnreadCount" | "objectCount"> & { scope?: InboxScope | null }): number {
+  if (counts.scope && counts.scope !== "artifacts") return 0;
   if (filter === "mentions") return counts.objectMentionUnreadCount;
   if (filter === "unread_mentions") return counts.objectCount;
   return counts.objectUnreadCount;
@@ -1293,19 +1315,6 @@ export function objectUnreadCountForFilter(filter: InboxFilter, counts: Pick<Inb
 /** The rows of conversations, without object rows: what the conversation totals count. */
 function conversationRows(items: readonly InboxItem[]): InboxItem[] {
   return items.filter((item) => item.kind !== "object");
-}
-
-/** `objectActivityWebPaths` are absolute (`/api/…`); the client's base already ends in `/api`. */
-function objectActivityRoute(action: keyof typeof objectActivityWebPaths): string {
-  return objectActivityWebPaths[action]().replace(/^\/api(?=\/)/, "");
-}
-
-/** Done or read (through the row's newest event: what it showed), or undo Done, for an object row; on `serverId` when given. */
-async function postObjectActivity(action: keyof typeof objectActivityWebPaths, item: ObjectActivityItem, serverId?: string | null): Promise<void> {
-  const body: ObjectActivityInput | ObjectActivityDoneInput | ObjectActivityReadInput = action === "undone"
-    ? { kind: item.objectKind, objectId: item.objectId }
-    : { kind: item.objectKind, objectId: item.objectId, throughSeq: item.doneFrontierSeq };
-  await api.post(objectActivityRoute(action), body, serverId ? { headers: { "X-Server-Id": serverId } } : undefined);
 }
 
 /** An object row shown read at once (left out of an unread list), held so against older answers. */
@@ -1371,40 +1380,6 @@ async function markObjectRowDone(item: ObjectActivityItem, listed: boolean, rest
     forgetObjectActivityHold(item);
     restoreKept?.();
     await useInboxStore.getState().refreshInbox();
-  }
-}
-
-/**
- * Writes Done for `item`, a row as it was accepted on `serverId`, to that
- * server alone (`markDone` after a server switch). The same frontier rules
- * as `markDone`: an older server's row (no `doneFrontierSeq`) sends no
- * sequence, an unusable one sends nothing. A failure is only logged: there
- * is no list of that server's here to put the row back in.
- */
-async function markDoneOnServer(item: InboxItem, serverId: string): Promise<void> {
-  if (item.kind === "mention_action") return;
-  if (item.kind === "object") {
-    await postObjectActivity("done", item, serverId).catch((err: unknown) => {
-      console.error("Failed to mark an object's Activity row as done on its server:", err);
-    });
-    return;
-  }
-  const isLegacyServerRow = item.doneFrontierSeq === undefined;
-  const throughActivitySeq = item.doneFrontierSeq;
-  if (!isLegacyServerRow && (typeof throughActivitySeq !== "string" || !/^[1-9][0-9]*$/.test(throughActivitySeq))) return;
-  const config = { headers: { "X-Server-Id": serverId } };
-  try {
-    if (item.kind === "thread") {
-      await api.post("/channels/threads/done", isLegacyServerRow
-        ? { threadChannelId: item.threadChannelId }
-        : { threadChannelId: item.threadChannelId, throughActivitySeq, frontierSpace: "storage" as const }, config);
-    } else {
-      await api.post("/channels/inbox/done", isLegacyServerRow
-        ? { channelId: item.channelId }
-        : { channelId: item.channelId, throughActivitySeq, frontierSpace: "storage" as const }, config);
-    }
-  } catch (err) {
-    console.error("Failed to mark inbox item as done on its server:", err);
   }
 }
 
@@ -1478,12 +1453,15 @@ async function markScopeUnread(
     // The Read before this one may have set its hold since (its ack came
     // back while this waited): this Unread is the later word.
     releaseActivityReadHold(identity, scopeId);
-    markUnreadByPosition(scopeId);
+    withInboxUnreadSource("user_action", () => markUnreadByPosition(scopeId));
   }
   let answer: { unreadCount?: unknown; readStateVersion?: unknown; maxReadSeq?: unknown; markedUnread?: unknown } | null = null;
   let failed = false;
   try {
+    forgetAckedRead(scopeId);
     const { data } = await api.post(`/channels/${scopeId}/unread`);
+    // A read acknowledged while this was out is undone by this Unread too.
+    forgetAckedRead(scopeId);
     answer = data ?? null;
   } catch {
     failed = true;
@@ -1503,11 +1481,11 @@ async function markScopeUnread(
     if (identity.serverId && Number.isSafeInteger(version) && version > 0 && Number.isSafeInteger(maxReadSeq) && maxReadSeq >= 0) {
       const { applyReadStateUpdate } = await import("./applyReadStateUpdate");
       if (!isReceiverPrivateIngressContextCurrent(identity)) return;
-      applyReadStateUpdate({ serverId: identity.serverId, scopeId, maxReadSeq, readStateVersion: version, markedUnread: true });
+      withInboxUnreadSource("user_action", () => applyReadStateUpdate({ serverId: identity.serverId!, scopeId, maxReadSeq, readStateVersion: version, markedUnread: true }));
     }
     if (inboxLocalUnreads.get(scopeId) === local) inboxLocalUnreads.delete(scopeId);
     if (shownUnread.size > 0) {
-      set((state) => {
+      withInboxUnreadSource("user_action", () => set((state) => {
         let restored = 0;
         const items = state.items.map((row) => {
           const before = shownUnread.get(getInboxItemKey(row));
@@ -1521,7 +1499,7 @@ async function markScopeUnread(
           totalUnreadCount: Math.max(0, state.totalUnreadCount - restored),
           activeUnreadCount: Math.max(0, state.activeUnreadCount - restored),
         };
-      });
+      }));
     }
   }
   // Not saved: the reload below shows the row as it is; the caller says why.
@@ -1686,7 +1664,10 @@ export const useInboxStore = create<InboxState>((set, get) => ({
     // has committed, using the then-current loaded window width. Every caller
     // shares its completion promise so `await refreshInbox({ background:
     // true })` still means the trailing network response has committed.
-    if (reset && background && activeInboxRequestInFlightId !== null) {
+    const viewKey = inboxViewKey(state);
+    const gate = reset ? gateInboxReset({ viewKey, background, reason: opts.reason, inFlight: activeInboxRequestInFlightId !== null, inFlightResetView: resetViews.inFlight, lastResetView: resetViews.last, lastResetStartedAt: lastInboxResetStartedAt, now: currentTimeMs() }) : "run";
+    if (gate === "join") return;
+    if (gate === "fold") {
       trailingInboxBackgroundReset = true;
       trailingInboxBackgroundResetReason = opts.reason ?? trailingInboxBackgroundResetReason;
       trailingInboxBackgroundResetTrigger = foldInboxRefreshTrigger(trailingInboxBackgroundResetTrigger, opts.trigger);
@@ -1700,6 +1681,7 @@ export const useInboxStore = create<InboxState>((set, get) => ({
           resolveTrailingInboxBackgroundReset = settle;
         });
       }
+      if (activeInboxRequestInFlightId === null) runAfterInboxResetGap(lastInboxResetStartedAt, currentTimeMs(), runTrailingInboxReset);
       return trailingInboxBackgroundResetPromise;
     }
     if (!reset && (state.loading || state.loadingMore)) return;
@@ -1707,7 +1689,8 @@ export const useInboxStore = create<InboxState>((set, get) => ({
     // Stryker restore all
 
     const requestId = ++inboxLoadRequestSeq;
-    if (reset) lastInboxResetStartedAt = currentTimeMs();
+    if (reset) [lastInboxResetStartedAt, resetViews.last, resetViews.inFlight] = [currentTimeMs(), viewKey, viewKey];
+    const absorbed = reset ? takeTrailingInboxReset() : null; // #triage:#618: this read stands for a trailing reset still waiting
     activeInboxLoadRequestId = requestId;
     activeInboxRequestInFlightId = requestId;
     const requestIdentity = captureInboxLoadIdentity();
@@ -1720,7 +1703,8 @@ export const useInboxStore = create<InboxState>((set, get) => ({
     const requestOpenReadClock = currentInboxOpenReadClock();
     // The server this request belongs to. After an A->B switch a late A response
     // must never fold into B's ledger, so the fold uses THIS, not "current".
-    const requestServerId = useServerStore.getState().current?.id ?? null;
+    const { current: currentServerSnapshot, serverEpoch: requestServerEpoch } = useServerStore.getState();
+    const requestServerId = currentServerSnapshot?.id ?? null;
     if (reset) {
       // A pending reset must not expose the previous accepted window generation.
       set(preserveLoadedWindowOnReset
@@ -1738,14 +1722,7 @@ export const useInboxStore = create<InboxState>((set, get) => ({
       const pendingDoneAtStart = new Map(
         currentTimeMs() <= inboxLocalDoneSuppressionUntil ? inboxLocalDoneSuppressedMarkers : [],
       );
-      // Navigation owns an unfiltered total, separate from the selected window.
-      // Facet changes reuse a known total. Ordinary refreshes still reconcile it.
-      // Reuse an All response; otherwise fetch only one row to obtain its total.
-      const allCountRequest = reset && !allScope && (!opts.reuseAllCount || state.allCount === null)
-        ? api.get("/channels/inbox", { params: { filter: "all", limit: 1, offset: 0 }, headers: listFetchReasonHeaders(opts.reason, opts.trigger) })
-          .then(({ data }) => typeof data.totalCount === "number" ? data.totalCount : null)
-          .catch(() => null)
-        : Promise.resolve(null);
+      // #triage:#618: `allCount` comes from All answers only; no one-row `filter=all` GET per filtered reload (nothing shows it).
       const { data, stale, backend } = await getRwRead<InboxPageResponse>("inbox", "/channels/inbox", {
         params: {
           filter: requestFilter,
@@ -1756,10 +1733,9 @@ export const useInboxStore = create<InboxState>((set, get) => ({
           limit: requestLimit,
           offset: reset ? 0 : state.items.length,
         },
-        // A page further down is not a whole-list read: no reason.
-        headers: reset ? listFetchReasonHeaders(opts.reason, opts.trigger) : undefined,
+        // #triage:#618: a page further down is not a whole-list read; it says so (`page`) rather than going untagged.
+        headers: reset ? listFetchReasonHeaders(opts.reason, opts.trigger) : listFetchReasonHeaders("page"),
       });
-      const unfilteredCount = await allCountRequest;
       // Same active request, but read-state moved under it: collect our own
       // loading flags and return with ZERO data side effects.
       if (requestReadStateRevision !== getActivityReadStateRevision()) {
@@ -1834,7 +1810,7 @@ export const useInboxStore = create<InboxState>((set, get) => ({
       const ledgerAdjudicated = adjudicateServedUnreadAgainstLedger(requestServerId, incomingItems, servedFrontiers, requestFilter);
       // #244: a row whose answer has an older read than the ledger's, with activity past it (inboxServedReadBehind).
       const readBehind = servedReadBehindScopes(requestServerId, incomingItems, servedFrontiers);
-      const readSuppression = applyInboxOpenReadHolds(applyInboxLocalReadSuppressions(ledgerAdjudicated.items, requestFilter), requestFilter === "all", requestOpenReadClock, openReadMarkerOf, (scopeId) => getAcceptedReadState(requestServerId, scopeId)?.maxReadSeq ?? null, currentTimeMs());
+      const readSuppression = applyInboxOpenReadHolds(applyInboxLocalReadSuppressions(ledgerAdjudicated.items, requestFilter, requestServerId), requestFilter === "all", requestOpenReadClock, openReadMarkerOf, (scopeId) => getAcceptedReadState(requestServerId, scopeId)?.maxReadSeq ?? null, currentTimeMs());
       // Capture settlement before this response can retire a marker because
       // newer activity arrived. Expired markers no longer constrain counts.
       const doneSettledDuringRequest = currentTimeMs() <= inboxLocalDoneSuppressionUntil
@@ -1868,7 +1844,7 @@ export const useInboxStore = create<InboxState>((set, get) => ({
         + doneSuppression.suppressedUnreadCount
         + acceptedReadHold.suppressedUnreadCount
         - localUnread.addedUnreadCount;
-      set((current) => {
+      withInboxUnreadSource(background ? "background_reread" : "list_refresh", () => set((current) => {
         // Stryker disable all: requestId changes atomically with every current facet transition; the explicit facet comparisons preserve the complete request-identity contract for future callers.
         if (
           requestId !== activeInboxLoadRequestId
@@ -1886,6 +1862,7 @@ export const useInboxStore = create<InboxState>((set, get) => ({
           return { loading: false, loadingMore: false };
         }
         accepted = true;
+        if (reset && requestServerId) noteFreshLoad(bootListKey.inbox(requestServerId, requestServerEpoch));
         // A revived row this current answer leaves out (catchUpVerdict): the list shows its copy, read, meanwhile.
         if (catchUp.keepShown) noteActivityUnreadRowsRead([catchUp.keepShown]);
         noteServedInboxRows(incomingItems, reset);
@@ -2005,7 +1982,7 @@ export const useInboxStore = create<InboxState>((set, get) => ({
           // the view catches up.
           allCount: doneSettledDuringRequest || hasUnconfirmedInboxDone()
             ? current.allCount
-            : (allScope ? totalCount : (unfilteredCount ?? current.allCount)),
+            : (allScope ? totalCount : current.allCount),
           totalUnreadCount,
           activeUnreadCount,
           // Absent with every object app off for the server: no object rows, none counted.
@@ -2019,23 +1996,13 @@ export const useInboxStore = create<InboxState>((set, get) => ({
           loading: false,
           loadingMore: false,
         };
-      });
+      }));
       if (accepted && reset) settleInboxCatchUp(catchUp.behind, stale);
       // Task #164: a clean first page of the plain All list is what a later
-      // boot shows while RW is unavailable.
-      if (accepted && reset && !stale && allScope && requestSortDirection === "desc") {
-        const saved = get();
-        saveLastCounts(getCurrentPrincipalId(), requestServerId, {
-          activity: {
-            items: activityRowsToSave(saved.items),
-            groups: saved.groups,
-            totalCount: saved.totalCount,
-            totalUnreadCount: saved.totalUnreadCount,
-            activeUnreadCount: saved.activeUnreadCount,
-            hasMore: saved.hasMore || saved.items.length > activityRowsToSave(saved.items).length,
-          },
-        });
-      }
+      // boot (or server switch) shows before the first answer (inboxSavedPage).
+      // A stale answer stops following, so reads after it miss the saved page;
+      // the kept read holds limit that to a flash.
+      if (accepted && reset) noteSavedActivityPage(get(), !stale && allScope && requestSortDirection === "desc" ? requestServerId : null);
     } catch (err) {
       console.error("Failed to load inbox:", err);
       // A failed read ends the catch-up: rwRecovery paces the next one.
@@ -2059,20 +2026,13 @@ export const useInboxStore = create<InboxState>((set, get) => ({
       }
       // Stryker restore all
     } finally {
+      if (absorbed) void (accepted ? Promise.resolve() : get().loadInbox({ reset: true, background: true, reason: absorbed.reason, trigger: absorbed.trigger })).finally(absorbed.settle); // not stood for (discarded): asked again
       if (activeInboxRequestInFlightId === requestId) {
         activeInboxRequestInFlightId = null;
-        if (trailingInboxBackgroundReset) {
-          trailingInboxBackgroundReset = false;
-          const trailingReason = trailingInboxBackgroundResetReason;
-          trailingInboxBackgroundResetReason = undefined;
-          const trailingTrigger = trailingInboxBackgroundResetTrigger;
-          trailingInboxBackgroundResetTrigger = undefined;
-          const settleTrailingReset = resolveTrailingInboxBackgroundReset;
-          trailingInboxBackgroundResetPromise = null;
-          resolveTrailingInboxBackgroundReset = null;
-          void get().loadInbox({ reset: true, background: true, reason: trailingReason, trigger: trailingTrigger })
-            .finally(() => settleTrailingReset?.());
-        }
+        // #triage:#618: a discarded answer read nothing for the view, so the next reset (an `initial` retry) is not inside its gap.
+        [resetViews.inFlight, resetViews.last] = [null, accepted || !reset ? resetViews.last : null];
+        if (trailingInboxBackgroundReset) runAfterInboxResetGap(lastInboxResetStartedAt, currentTimeMs(), runTrailingInboxReset);
+        settleReadPersistedWaits(); // #645: the reads persisted while this read was in flight
       }
     }
   },
@@ -2117,6 +2077,7 @@ export const useInboxStore = create<InboxState>((set, get) => ({
     const readItem = item as ActivityPersistedItem;
     // Read again: an earlier Mark as Unread here no longer holds it unread.
     inboxLocalUnreads.delete(channelId);
+    const readServerId = currentInboxServerId();
     rememberInboxLocalReadSuppression(readItem);
     // Read, so the Unread list keeps it, read (store/activityUnreadSnapshot).
     noteActivityUnreadRowsRead([getInboxItemKey(item)]);
@@ -2152,8 +2113,12 @@ export const useInboxStore = create<InboxState>((set, get) => ({
     try {
       if (options?.after) {
         await options.after;
-        // Another server (or person) now: the write is not theirs to make.
-        if (!isReceiverPrivateIngressContextCurrent(ingressContext)) return;
+        // Another server (or person) now: the write is not theirs to make,
+        // and its hold (kept across the switch, #578) is not a read.
+        if (!isReceiverPrivateIngressContextCurrent(ingressContext)) {
+          forgetInboxLocalReadSuppression(readItem, readServerId);
+          return;
+        }
       }
       try {
         const { data } = await postReadAllCoalesced(channelId, ingressContext);
@@ -2169,8 +2134,9 @@ export const useInboxStore = create<InboxState>((set, get) => ({
         }
       } catch (err) {
         console.error(err);
+        // Its server's hold, whichever server is current now (#578).
+        forgetInboxLocalReadSuppression(readItem, readServerId);
         if (isReceiverPrivateIngressContextCurrent(ingressContext)) {
-          forgetInboxLocalReadSuppression(readItem);
           options?.onFailed?.();
           await get().refreshInbox({ background: true });
         }
@@ -2208,6 +2174,7 @@ export const useInboxStore = create<InboxState>((set, get) => ({
     const unreadItems = get().items.filter((item) => item.unreadCount > 0);
     const locallyReadItems = unreadItems.filter((item): item is ActivityPersistedItem => item.kind !== "object" && item.kind !== "mention_action");
     const locallyReadObjects = unreadItems.filter((item): item is ObjectActivityItem => item.kind === "object");
+    const readServerId = currentInboxServerId();
     locallyReadItems.forEach((item) => rememberInboxLocalReadSuppression(item));
     locallyReadObjects.forEach((item) => holdObjectActivity(item, "read"));
     noteActivityUnreadRowsRead(unreadItems.map(getInboxItemKey));
@@ -2231,7 +2198,7 @@ export const useInboxStore = create<InboxState>((set, get) => ({
     try {
       if (options?.after) await options.after;
       clearAllMarkedUnreadForRead();
-      await api.post("/channels/inbox/read-all");
+      await api.post("/channels/inbox/read-all", undefined, { headers: ownActivityRequestHeader() }); // #645: its activity:changed echo reads nothing
       await Promise.all([
         useMessageStore.getState().loadUnreadCounts(),
         useThreadStore.getState().loadFollowedThreads("manual"),
@@ -2239,7 +2206,7 @@ export const useInboxStore = create<InboxState>((set, get) => ({
       await get().refreshInbox({ background: true });
     } catch (err) {
       console.error(err);
-      locallyReadItems.forEach((item) => forgetInboxLocalReadSuppression(item));
+      locallyReadItems.forEach((item) => forgetInboxLocalReadSuppression(item, readServerId));
       locallyReadObjects.forEach((item) => forgetObjectActivityHold(item));
       await get().refreshInbox({ background: true });
       await useMessageStore.getState().loadUnreadCounts();
@@ -2356,7 +2323,9 @@ export const useInboxStore = create<InboxState>((set, get) => ({
     // (INBOX_LOCAL_MUTATION_HOLD_MS) lapses, so a server that never applied the
     // Done is still observable afterwards.
     const doneGeneration = issueInboxDoneGeneration(item);
+    const [shownItem, clickedAtMs] = [options?.accepted ?? item, options?.clickedAtMs ?? currentTimeMs()];
     rememberInboxLocalDoneSuppression(item);
+    noteInboxDoneRow(itemKey, item, shownItem, clickedAtMs, inboxItemLatestMarker(item) !== null);
     if (listedItem) get().removeItem(item);
 
     useMessageStore.getState().clearUnread(channelId);
@@ -2375,6 +2344,7 @@ export const useInboxStore = create<InboxState>((set, get) => ({
         // POST /read-all for the old thread against it — the generation fence
         // only stopped the later inbox GET. (@赵梓淇)
         if (!isCurrentInboxDoneGeneration(item, doneGeneration)) return;
+        noteInboxDoneCommitted(itemKey, item); // trace only (#triage:#656)
         // markDone owns the single awaited, generation-fenced authoritative
         // refresh below. Without this scope the read-all persisted notification
         // fires a SECOND background refreshInbox that is neither awaited nor
@@ -2392,6 +2362,7 @@ export const useInboxStore = create<InboxState>((set, get) => ({
       } catch (err) {
         console.error("Failed to mark inbox thread as done:", err);
         if (!isCurrentInboxDoneGeneration(item, doneGeneration)) return;
+        reportInboxDoneFailed(item, shownItem, clickedAtMs);
         forgetInboxLocalDoneSuppression(item);
         restoreKept?.();
         await get().refreshInbox();
@@ -2407,12 +2378,23 @@ export const useInboxStore = create<InboxState>((set, get) => ({
           ? { channelId: item.channelId }
           : { channelId: item.channelId, throughActivitySeq, frontierSpace: "storage" as const });
         if (!isCurrentInboxDoneGeneration(item, doneGeneration)) return;
+        noteInboxDoneCommitted(itemKey, item); // trace only (#triage:#656)
         // Refresh while still suppressed and keep it — see the thread branch.
         await get().refreshInbox();
         releaseInboxDoneGeneration(item, doneGeneration);
       } catch (err) {
         console.error("Failed to mark inbox item as done:", err);
         if (!isCurrentInboxDoneGeneration(item, doneGeneration)) return;
+        if (isChatGoneRefusal(err)) {
+          // #triage:#682: the chat is gone for this person (a deleted DM, a
+          // channel they lost): nothing is left to show or to mark Done.
+          // Keep the row off the list and its Done hold armed, so a lagging
+          // list read does not show it again; the next reads drop it.
+          await get().refreshInbox();
+          releaseInboxDoneGeneration(item, doneGeneration);
+          return;
+        }
+        reportInboxDoneFailed(item, shownItem, clickedAtMs);
         forgetInboxLocalDoneSuppression(item);
         restoreKept?.();
         await get().refreshInbox();
@@ -2686,6 +2668,11 @@ export const useInboxStore = create<InboxState>((set, get) => ({
       const existing = listed ?? revived;
       if (!existing && live) noteInPlaceRowAbsent(message, live, "thread");
       if (!existing) return refuse("not_listed");
+      // Step 2c (#1440, #319): a quiet line leaves this person's task or thread row as it is. Nothing to re-read.
+      if (quietLineLeavesRow(message, isTaskConversationItem(existing) ? "task" : "thread")) {
+        skipsReread = true;
+        return state;
+      }
       // #244: a reply the row is already past (late, or applied uncounted) counts once (lateLivePatch).
       const late = (): Partial<InboxState> => {
         const counted = lateLivePatch(state, existing, message, live);
@@ -2697,7 +2684,7 @@ export const useInboxStore = create<InboxState>((set, get) => ({
         const repeatSkips = !!live && liveMessageRepeatSkipsReread(existing, inboxListSettled(state, true));
         const patch = existing.latestActivitySeq == null ? state : late();
         skipsReread = repeatSkips && patch === state;
-        return skipsReread ? patch : refuse("repeat", patch);
+        return skipsReread ? patch : refuse(patch === state ? "repeat" : "repeat_counted", patch);
       }
       // task #361 legacy socket recency guard: only advance the thread row when this
       // reply is strictly newer than the current content frontier. An old/duplicate
@@ -2784,6 +2771,8 @@ export const useInboxStore = create<InboxState>((set, get) => ({
     // Thread and task-conversation replies have their own rows (receiveThreadReply).
     const conversationType = message.conversationContext?.channelType;
     if (conversationType === "thread" || conversationType === "task") return liveRowRefused("not_listed");
+    // #319: a quiet line leaves this person's channel or DM row as it is, a Done one hidden. Nothing to re-read.
+    if (quietLineLeavesRow(message, "channel")) return LIVE_ROW_SKIPPED;
     if (receiveLiveByPosition(message, live, "channel")) return LIVE_ROW_SKIPPED;
     const incomingSeq = safeSeqToDecimalString(message.seq);
     if (incomingSeq == null) return liveRowRefused("no_seq");
@@ -2820,6 +2809,7 @@ export const useInboxStore = create<InboxState>((set, get) => ({
           return state;
         }
         kept = counted.kept;
+        if (refused === "repeat") refused = "repeat_counted";
         // A lagging answer keeps the row's in-place count, this one included.
         const local = inboxChannelActivityHighWater.get(existing.channelId);
         if (local?.seq === existing.latestActivitySeq && counted.next.unreadCount > existing.unreadCount) local.counts = true;
@@ -2916,9 +2906,10 @@ registerPersistedChannelReadListener((read) => {
   // (inbox_read_inplace_v1): on a settled list, a listed row the read left
   // read is already that answer, so no re-read.
   if (!inboxState.loaded && !inboxState.loading) return;
-  if (readPersistedSkipsListReread(inboxState.items, read.channelId, read.serverId, inboxListSettled(inboxState))) return;
-  requestInboxBackgroundRefresh("read_persisted");
+  // #triage:#618: a row not listed reads nothing unless it may be past the window; #645: on a list not settled yet, once it is (inboxReadPersistedRow.ts).
+  decideReadPersisted(read.channelId, read.serverId);
 });
+registerReadPersistedPort({ state: () => useInboxStore.getState(), settled: inboxListSettled, busy: () => activeInboxRequestInFlightId !== null, reread: requestInboxBackgroundRefresh });
 
 // Unfollowed anywhere (the thread's ⋯, a message's menu, Activity): its row
 // keeps its place, read, at once (the server counts no unread for it).
@@ -2930,8 +2921,12 @@ registerThreadUnfollowedListener((threadChannelId) => {
 });
 
 // #244 step 2: a row re-read's rows take the list's read and Done holds.
-registerInboxRowPositionStore({ store: useInboxStore, listReread: requestInboxBackgroundRefresh, openReadClock: currentInboxOpenReadClock, holds: (serverId, items, frontiers, sentAt) => applyActivityReadStateHolds(
-  applyInboxLocalDoneSuppressions(applyInboxOpenReadHolds(applyInboxLocalReadSuppressions(adjudicateServedUnreadAgainstLedger(serverId, items, frontiers, "all").items, "all"), true, sentAt, openReadMarkerOf, (scopeId) => getAcceptedReadState(serverId, scopeId)?.maxReadSeq ?? null, currentTimeMs()).items).items,
+registerInboxRowPositionStore({ store: useInboxStore, listReread: requestInboxBackgroundRefresh, openReadClock: currentInboxOpenReadClock, insertRefusal: (key) => {
+  if (!inboxListSettled(useInboxStore.getState(), true)) return "not_settled";
+  if (inboxBackgroundRefreshPending()) return "read_pending";
+  return hasInboxLocalRowHold(key) ? "row_held" : null;
+}, holds: (serverId, items, frontiers, sentAt) => applyActivityReadStateHolds(
+  applyInboxLocalDoneSuppressions(applyInboxOpenReadHolds(applyInboxLocalReadSuppressions(adjudicateServedUnreadAgainstLedger(serverId, items, frontiers, "all").items, "all", serverId), true, sentAt, openReadMarkerOf, (scopeId) => getAcceptedReadState(serverId, scopeId)?.maxReadSeq ?? null, currentTimeMs()).items).items,
   "all", captureInboxLoadIdentity()).items });
 
 registerReadStateProjectionListener((_serverId, scopeId, projection) => {
@@ -2946,6 +2941,9 @@ let inboxReceiptPrincipalId = useMessageStore.getState().currentUserId;
 useMessageStore.subscribe((state) => {
   if (state.currentUserId === inboxReceiptPrincipalId) return;
   inboxReceiptPrincipalId = state.currentUserId;
+  // Another person (or signed out): no read made here holds for them.
+  clearInboxLocalReadSuppressions();
+  noteSavedActivityPage(null, null);
   pendingInboxWindowGeneration = null;
   inboxUnfollowedLoadGeneration += 1;
   useInboxStore.setState({
@@ -2962,11 +2960,16 @@ useInboxStore.subscribe((state, previous) => {
   if (state.items !== previous.items) forgetActivityUnreadRowsUnreadAgain(state.items);
 });
 
+followSavedActivityPage(useInboxStore, currentInboxServerId);
+
 registerServerReset(() => {
+  noteSavedActivityPage(null, null);
   inboxUnfollowedLoadGeneration += 1;
   pendingInboxWindowGeneration = null;
   activeInboxLoadRequestId = ++inboxLoadRequestSeq;
   activeInboxRequestInFlightId = null;
+  [resetViews.inFlight, resetViews.last] = [null, null];
+  resetInboxResetGate();
   trailingInboxBackgroundReset = false;
   trailingInboxBackgroundResetReason = undefined;
   trailingInboxBackgroundResetTrigger = undefined;
@@ -2975,7 +2978,7 @@ registerServerReset(() => {
   trailingInboxBackgroundResetPromise = null;
   resolveTrailingInboxBackgroundReset = null;
   clearInboxLocalDoneSuppressions();
-  clearInboxLocalReadSuppressions();
+  // Not the local read suppressions: per server, they outlive a switch (#578).
   inboxLocalUnreads.clear();
   clearInboxLocalThreadActivityHighWater();
   inboxChannelActivityHighWater.clear();
@@ -3019,3 +3022,5 @@ registerServerReset(() => {
     focusedItemKey: null,
   });
 });
+
+installInboxUnreadFlipTrace(useInboxStore); // #proj-o11y:#53: rows whose unread state flips on their own

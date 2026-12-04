@@ -5,7 +5,6 @@ import {
   oauthAccessRequests,
   oauthAccessTokens,
   oauthClients,
-  oauthAgentAutoGrantBlocks,
   oauthGrants,
   oauthUserConsents,
 } from "../db/schema";
@@ -224,6 +223,9 @@ const SERVER_LOCAL_INSTALL_AVAILABILITY = { result: [{ appType: "server_local", 
 
 /** exchangeAccessRequest's login-mode read for a person's code (RFC 079 Q3): a server-mode App. */
 const SERVER_MODE_LOGIN = { result: [{ loginMode: "server" }] };
+
+/** exchangeAccessRequest's deleted-Server read for a person's code (#proj-stamp:#174): the Server is live. */
+const LIVE_SERVER = { result: [{ deletedAt: null }] };
 
 function humanOpenIdIdentityRow() {
   return [{
@@ -690,6 +692,7 @@ test("exchangeAccessRequest mints human tokens without requiring an agent grant 
       LIVE_APPROVING_SESSION,
       // The live installation re-check: a server-local app has none.
       SERVER_MODE_LOGIN,
+      LIVE_SERVER,
       SERVER_LOCAL_INSTALL_AVAILABILITY,
       { result: humanOpenIdIdentityRow() },
     ],
@@ -756,6 +759,7 @@ test("exchangeAccessRequest accepts human authorization codes at the TTL boundar
       LIVE_APPROVING_SESSION,
       // The live installation re-check: a server-local app has none.
       SERVER_MODE_LOGIN,
+      LIVE_SERVER,
       SERVER_LOCAL_INSTALL_AVAILABILITY,
       { result: humanOpenIdIdentityRow() },
     ],
@@ -881,6 +885,7 @@ test("exchangeAccessRequest tolerates modest future clock skew for human authori
       LIVE_APPROVING_SESSION,
       // The live installation re-check: a server-local app has none.
       SERVER_MODE_LOGIN,
+      LIVE_SERVER,
       SERVER_LOCAL_INSTALL_AVAILABILITY,
       { result: humanOpenIdIdentityRow() },
     ],
@@ -941,45 +946,6 @@ test("exchangeAccessRequest takes the person's row before the request's and refu
   assert.equal(requestLock.lockMode, "update");
 });
 
-test("revokeGrant also revokes outstanding access tokens and blocks automatic re-grants", async () => {
-  const grantUpdateCapture: UpdateCapture = {};
-  const tokenUpdateCapture: UpdateCapture = {};
-  const blockInsertCapture: InsertCapture = {};
-  const tx = makeTx({
-    selects: [{
-      result: [{
-        id: "grant-1",
-        serverId: "server-1",
-        agentId: "agent-1",
-        clientId: "client-1",
-        revokedAt: null,
-      }],
-    }],
-    inserts: [{ result: undefined, capture: blockInsertCapture }],
-    updates: [
-      { result: [{ id: "grant-1", revokedAt: new Date() }], capture: grantUpdateCapture },
-      { result: undefined, capture: tokenUpdateCapture },
-    ],
-  });
-
-  __setOAuthServiceDbForTests(() => ({
-    transaction: async (fn: (arg: typeof tx) => Promise<unknown>) => fn(tx),
-  }) as any);
-
-  await revokeGrant({ serverId: "server-1", grantId: "grant-1", revokedByUserId: "user-1" });
-
-  assert.equal(grantUpdateCapture.table, oauthGrants);
-  assert.equal(tokenUpdateCapture.table, oauthAccessTokens);
-  assert.ok(tokenUpdateCapture.values?.revokedAt instanceof Date);
-  assert.equal(blockInsertCapture.table, oauthAgentAutoGrantBlocks);
-  assert.deepEqual(blockInsertCapture.values, {
-    agentId: "agent-1",
-    clientId: "client-1",
-    serverId: "server-1",
-    blockedByUserId: "user-1",
-  });
-});
-
 test("revokeGrant ignores grants outside the caller server", async () => {
   const tx = makeTx({
     selects: [{
@@ -995,7 +961,7 @@ test("revokeGrant ignores grants outside the caller server", async () => {
     transaction: async (fn: (arg: typeof tx) => Promise<unknown>) => fn(tx),
   }) as any);
 
-  const result = await revokeGrant({ serverId: "server-1", grantId: "grant-1", revokedByUserId: "user-1" });
+  const result = await revokeGrant({ serverId: "server-1", grantId: "grant-1", revokedByUserId: "user-1", actingAs: "admin" });
   assert.equal(result, null);
 });
 
@@ -1200,7 +1166,8 @@ test("getIdentityByAccessToken rejects tokens for deleted servers and agents", a
 test("approveAccessRequest locks the request row and returns a stable shape for non-pending requests", async () => {
   const selectCapture: SelectCapture = {};
   const tx = makeTx({
-    selects: [{
+    // The pair first (its lock comes before the request row's), then the request locked.
+    selects: [{ result: [{ agentId: "agent-1", clientId: "client-1" }] }, {
       result: [{
         id: "request-1",
         serverId: "server-1",
@@ -1219,6 +1186,7 @@ test("approveAccessRequest locks the request row and returns a stable shape for 
     requestId: "request-1",
     resolvedByUserId: "user-1",
     remember: true,
+    actingAs: "admin",
   });
 
   assert.equal(selectCapture.lockMode, "update");
@@ -1234,7 +1202,7 @@ test("approveAccessRequest locks the request row and returns a stable shape for 
 
 test("approveAccessRequest rejects requests outside the caller server", async () => {
   const tx = makeTx({
-    selects: [{
+    selects: [{ result: [{ agentId: "agent-1", clientId: "client-1" }] }, {
       result: [{
         id: "request-1",
         serverId: "server-2",
@@ -1253,6 +1221,7 @@ test("approveAccessRequest rejects requests outside the caller server", async ()
       requestId: "request-1",
       resolvedByUserId: "user-1",
       remember: true,
+      actingAs: "admin",
     }),
     /Access request not found/,
   );

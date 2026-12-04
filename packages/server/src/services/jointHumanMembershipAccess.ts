@@ -14,7 +14,6 @@ import {
   evaluateFeatureFlags,
   JOINT_SOURCE_EXIT_FEATURE_FLAG_KEY,
 } from "./featureFlagService";
-import { EXTERNAL_CHANNELS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 
 export { JOINT_SOURCE_EXIT_FEATURE_FLAG_KEY };
 
@@ -42,58 +41,19 @@ export interface JointHumanMembershipScope {
   /** The host's joint_source_exit_v1: membership also needs a live source
    * (jointHumanHasLiveSourceSql). */
   sourceExit: boolean;
-  /** P3 (guests in joint channels): the host's external_channels_v1. Only then
-   * may a Guest of the host, bound to the host's projection, enter this J. */
-  guestEntryEnabled: boolean;
 }
 
 /**
  * P3 entry identity at projection `p` for server member row `sm` (SQL aliases):
  * a non-guest member of p's server, or a Guest of the HOST bound to the host's
  * own projection (server_members.guest_channel_id = p.local_channel_id).
- * A Guest never enters from any other server. `guestJoints` gates the guest
- * branch on the host's external_channels_v1: the J ids whose host has it on,
- * or "ungated".
- * Preserving an existing bound guest (conversion, revalidation, departure, cleanup, archive) is ungated; admitting a new guest and every access check are gated by the host's external_channels_v1.
+ * A Guest never enters from any other server.
  */
-export function jointEntryIdentitySql(
-  sm: string,
-  p: string,
-  guestJoints: readonly string[] | "ungated",
-) {
+export function jointEntryIdentitySql(sm: string, p: string) {
   const smRef = sql.raw(sm);
   const pRef = sql.raw(p);
-  const gate = guestJoints === "ungated"
-    ? sql`true`
-    : guestJoints.length
-      ? sql`${pRef}.joint_channel_id IN (${sql.join([...new Set(guestJoints)].map((id) => sql`${id}::uuid`), sql`, `)})`
-      : sql`false`;
   return sql<boolean>`(${smRef}.role<>'guest' OR (${smRef}.role='guest'
-    AND ${smRef}.guest_channel_id=${pRef}.local_channel_id AND ${pRef}.role='host' AND ${gate}))`;
-}
-
-/** The J ids among `scopes` whose host admits its bound guests (P3). */
-export function guestEntryJointIds(scopes: Iterable<JointHumanMembershipScope>): string[] {
-  return [...new Set([...scopes].filter((scope) => scope.guestEntryEnabled).map((scope) => scope.jointId))];
-}
-
-/** The J ids whose host has external_channels_v1 on (P3 guest entry). */
-export async function resolveJointGuestEntryJointIds(
-  jointIds: readonly string[],
-  tx: DatabaseExecutor = getDb(),
-): Promise<string[]> {
-  if (jointIds.length === 0) return [];
-  const joints = await tx
-    .select({ id: jointChannels.id, hostServerId: jointChannels.createdByServerId })
-    .from(jointChannels)
-    .where(inArray(jointChannels.id, [...new Set(jointIds)]));
-  const hosts = [...new Set(joints.map((row) => row.hostServerId))];
-  const flags = await evaluateFeatureFlags(
-    hosts.map((serverId) => ({ key: EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, serverId, userId: null })),
-    tx,
-  );
-  const enabled = new Set(hosts.filter((_, i) => flags[i]?.enabled === true));
-  return joints.filter((row) => enabled.has(row.hostServerId)).map((row) => row.id);
+    AND ${smRef}.guest_channel_id=${pRef}.local_channel_id AND ${pRef}.role='host'))`;
 }
 
 /** The J ids among `jointIds` whose host has joint_source_exit_v1 on.
@@ -150,18 +110,12 @@ export async function resolveJointHumanMembershipScopes(
     );
   const hosts = [...new Set(projections.map((row) => row.hostServerId))];
   const evaluations = await evaluateFeatureFlags(
-    hosts.flatMap((host) => [
-      // No user/client/entry identity: all projections of a J choose one mode.
-      { key: EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, serverId: host, userId: null },
-      { key: JOINT_SOURCE_EXIT_FEATURE_FLAG_KEY, serverId: host },
-    ]),
+    // No user/client/entry identity: all projections of a J choose one mode.
+    hosts.map((host) => ({ key: JOINT_SOURCE_EXIT_FEATURE_FLAG_KEY, serverId: host })),
     tx,
   );
-  const guestsByHost = new Map(
-    hosts.map((host, i) => [host, evaluations[i * 2]?.enabled === true]),
-  );
   const sourceExitByHost = new Map(
-    hosts.map((host, i) => [host, evaluations[i * 2 + 1]?.enabled === true]),
+    hosts.map((host, i) => [host, evaluations[i]?.enabled === true]),
   );
   return new Map(
     projections.map((row) => [
@@ -175,15 +129,13 @@ export async function resolveJointHumanMembershipScopes(
         hostServerId: asServerId(row.hostServerId),
         entryServerId: asServerId(row.entryServerId),
         sourceExit: sourceExitByHost.get(row.hostServerId) === true,
-        guestEntryEnabled: guestsByHost.get(row.hostServerId) === true,
       },
     ]),
   );
 }
 
 /** Current J members entering through each scope's entry. A Guest enters only
- * through the host projection it is bound to, and only while the host has
- * external_channels_v1 on (P3, jointEntryIdentitySql). With source exit on
+ * through the host projection it is bound to (P3, jointEntryIdentitySql). With source exit on
  * (scope.sourceExit) the member also needs a live source, on any server. */
 export async function filterJointHumanMemberEntries(
   scopes: readonly JointHumanMembershipScope[],
@@ -199,7 +151,7 @@ export async function filterJointHumanMemberEntries(
       AND c.type='joint' AND c.deleted_at IS NULL
     JOIN servers s ON s.id=p.server_id AND s.deleted_at IS NULL
     JOIN server_members sm ON sm.server_id=p.server_id AND sm.user_id=${userId}::uuid
-      AND ${jointEntryIdentitySql("sm", "p", guestEntryJointIds(scopes))}
+      AND ${jointEntryIdentitySql("sm", "p")}
     JOIN joint_channel_members m ON m.joint_channel_id=p.joint_channel_id AND m.user_id=sm.user_id
     WHERE NOT (${jointMembershipRemovalPendingSql(sql`p.joint_channel_id`, "user", sql`sm.user_id`)})
       AND p.status='active'${jointSourceExitGateSql(sourceExitJointIds(scopes), sql`p.joint_channel_id`, sql`sm.user_id`)} AND (p.joint_channel_id,p.local_channel_id,p.server_id) IN
@@ -215,20 +167,15 @@ export async function filterJointHumanMemberEntries(
 
 /** Current eligibility for departure/disconnect cleanup. Correlated SQL keeps
  * batch cleanup and single-member departure on the same rule. A Guest bound to
- * the host projection stays eligible (P3); cleanup is ungated by default so a
- * flag rollback never deletes a guest's membership, while access paths gate. */
-export function jointHumanConnectedIdentitySql(
-  jointId: SQLWrapper,
-  userId: SQLWrapper,
-  guestJoints: readonly string[] | "ungated" = "ungated",
-) {
+ * the host projection stays eligible (P3). */
+export function jointHumanConnectedIdentitySql(jointId: SQLWrapper, userId: SQLWrapper) {
   return sql<boolean>`EXISTS (
     SELECT 1 FROM joint_channel_servers jhi_p
     JOIN channels jhi_c ON jhi_c.id=jhi_p.local_channel_id AND jhi_c.server_id=jhi_p.server_id
       AND jhi_c.type='joint' AND jhi_c.deleted_at IS NULL
     JOIN servers jhi_s ON jhi_s.id=jhi_p.server_id AND jhi_s.deleted_at IS NULL
     JOIN server_members jhi_sm ON jhi_sm.server_id=jhi_p.server_id AND jhi_sm.user_id=${userId}
-      AND ${jointEntryIdentitySql("jhi_sm", "jhi_p", guestJoints)}
+      AND ${jointEntryIdentitySql("jhi_sm", "jhi_p")}
     WHERE jhi_p.joint_channel_id=${jointId} AND jhi_p.status='active'
   )`;
 }
@@ -437,7 +384,6 @@ export async function resolveJointHumanEntrySql(
     { localChannelIds: projections.map((row) => row.id) },
     tx,
   );
-  const guestJoints = guestEntryJointIds(scopes.values());
   const sourceExitJoints = sourceExitJointIds(scopes.values());
   return (channelId: SQLWrapper, userId: SQLWrapper) => sql<boolean>`EXISTS (
     SELECT 1 FROM joint_channel_servers jhp
@@ -445,7 +391,7 @@ export async function resolveJointHumanEntrySql(
     JOIN channels jhc ON jhc.id=jhp.local_channel_id AND jhc.server_id=jhp.server_id AND jhc.type='joint' AND jhc.deleted_at IS NULL
     JOIN servers jhs ON jhs.id=jhp.server_id AND jhs.deleted_at IS NULL
     JOIN server_members jhsm ON jhsm.server_id=jhp.server_id AND jhsm.user_id=${userId}
-      AND ${jointEntryIdentitySql("jhsm", "jhp", guestJoints)}
+      AND ${jointEntryIdentitySql("jhsm", "jhp")}
     WHERE jhp.local_channel_id=${channelId} AND jhp.status='active'
       AND NOT (${jointMembershipRemovalPendingSql(sql`jhp.joint_channel_id`, "user", userId)})
       AND EXISTS (SELECT 1 FROM joint_channel_members jhm WHERE jhm.joint_channel_id=jhp.joint_channel_id AND jhm.user_id=${userId})${jointSourceExitGateSql(sourceExitJoints, sql`jhp.joint_channel_id`, userId)}
@@ -525,7 +471,7 @@ function jointHumanSourceSql(
     JOIN servers source_server ON source_server.id=source.server_id AND source_server.deleted_at IS NULL
     JOIN server_members source_identity ON source_identity.server_id=source.server_id
       AND source_identity.user_id=source.user_id
-      AND ${jointEntryIdentitySql("source_identity", "source_projection", "ungated")}
+      AND ${jointEntryIdentitySql("source_identity", "source_projection")}
     WHERE current_member.joint_channel_id=${jointId} AND current_member.user_id=${userId}
       ${serverId === null ? sql`` : sql`AND source.server_id=${serverId}`}
       AND NOT (${jointMembershipRemovalPendingSql(sql`current_member.joint_channel_id`, "user", sql`current_member.user_id`)})
@@ -613,7 +559,7 @@ export async function getComputedJointHumanPublicRowsForScopes(
     JOIN servers es ON es.id=ep.server_id AND es.deleted_at IS NULL
     JOIN joint_channel_members m ON m.joint_channel_id=v.joint_id JOIN users u ON u.id=m.user_id
     WHERE true
-      AND ${jointHumanConnectedIdentitySql(sql`m.joint_channel_id`, sql`m.user_id`, guestEntryJointIds(views))}${jointSourceExitGateSql(sourceExitJointIds(views), sql`m.joint_channel_id`, sql`m.user_id`)}
+      AND ${jointHumanConnectedIdentitySql(sql`m.joint_channel_id`, sql`m.user_id`)}${jointSourceExitGateSql(sourceExitJointIds(views), sql`m.joint_channel_id`, sql`m.user_id`)}
       AND NOT (${jointMembershipRemovalPendingSql(sql`m.joint_channel_id`, "user", sql`m.user_id`)})
       AND ${
         onlyIds

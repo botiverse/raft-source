@@ -10,8 +10,6 @@
 // id is not visible.
 import {
   ARTIFACT_COMMENT_MAX_CHARS,
-  ARTIFACT_DRAFT_MAX_PER_ARTIFACT,
-  ARTIFACT_DRAFT_TTL_DAYS,
   ARTIFACT_DASHBOARD_ALL_PAGE_LIMIT,
   ARTIFACT_DASHBOARD_CONVERSATIONS_LIMIT,
   ARTIFACT_COMMENT_MAX_MENTIONS,
@@ -20,11 +18,9 @@ import {
   ARTIFACT_SHARE_NOTE_MAX_CHARS,
   artifactFileType,
   artifactTitleFromFileName,
-  asArtifactCommentDraftId,
   asArtifactCommentId,
   asArtifactId,
   asChannelId,
-  asArtifactReviewId,
   asMessageId,
   asServerId,
   currentTimeMs,
@@ -35,8 +31,6 @@ import type {
   ArtifactCard,
   ArtifactComment,
   ArtifactCommentAnchor,
-  ArtifactCommentDraft,
-  ArtifactCommentDraftId,
   ArtifactCommentId,
   ArtifactCommentPart,
   ArtifactDashboardAuthor,
@@ -48,12 +42,9 @@ import type {
   ArtifactNoticeReason,
   ArtifactPresence,
   ArtifactReference,
-  ArtifactReviewId,
-  ArtifactReviewRejected,
   ArtifactVersionSummary,
   ArtifactViewerData,
   ArtifactWebCommentInput,
-  ArtifactWebCommentsPage,
   ArtifactWebErrorDetails,
   ArtifactWebFrame,
   ArtifactWebHomeChange,
@@ -68,10 +59,13 @@ import fakeArtifactText from "./fakeArtifactText.json";
 import fakeArtifactComments from "./fakeArtifactComments.json";
 import { FLOW_SVG, SIGNUPS_CSV, WIREFRAME_PNG_BASE64 } from "./fakeArtifactFiles";
 import { claimFakeCommentImages, fakeCommentImageRoutes, fakeFixtureCommentImages, releaseFakeCommentImages, resetFakeCommentImages, withoutFakeImages } from "./fakeArtifactCommentImages";
+import { backdateFakeReviewDraftForTests, createFakeReviewRoutes, fakeReviewPage, resetFakeArtifactReviews } from "./fakeArtifactReviews";
 import { ACTORS, ME, MENTIONABLE, MENTION_CANDIDATES, actorKey, artin, cindy, fakeAuthorCandidates, fakeAuthorKeys, niko, pico, remy, xxchan } from "./fakeArtifactActors";
 import { fakeDashboardAllPage } from "./fakeDashboardAllOrder";
 import { fakeDashboardAllListed } from "./fakeDashboardAllFilter";
 import { changeFakeResolution, reopenFakeThreadOf } from "./fakeArtifactResolutions";
+
+export { backdateFakeReviewDraftForTests };
 import type { ArtifactLinkTarget } from "./artifactLinks";
 import { useServerStore } from "../../store/serverStore";
 import { viewerResultOf } from "./artifactApi";
@@ -140,7 +134,7 @@ function versionsOf(latest: number, publisher: ArtifactActor, path: string): Fak
   }));
 }
 
-const channelHome = (id: string, name: string, type: "channel" | "private" | "dm"): ArtifactHome => ({ kind: "conversation", conversation: { id, name, type } });
+const channelHome = (id: string, name: string, type: "channel" | "private" | "joint" | "dm"): ArtifactHome => ({ kind: "conversation", conversation: { id, name, type } });
 
 const FIXTURES: Record<string, Fixture> = {
   "pt_fake-bundle-report": {
@@ -405,6 +399,7 @@ function cardFor(fixture: Fixture, version: number | null): ArtifactCard {
     url: artifactUrl(fixture.card.id, version),
     version: shown,
     pinned: version !== null,
+    following: overrides.get(fixture.card.id)?.following ?? fixture.following,
   };
 }
 
@@ -596,68 +591,6 @@ function checkedComment(id: ArtifactId, input: ArtifactWebCommentInput): Artifac
   return storedBody(input.body);
 }
 
-// ---- Review drafts (S8), as the server keeps them: the signed-in person's own, per Artifact ----
-
-const DAY_MS = 24 * 60 * 60 * 1000;
-const drafts = new Map<ArtifactId, ArtifactCommentDraft[]>();
-/** Reviews posted under a clientKey: the same key answers them again (200), as the server's do. */
-const reviewsByKey = new Map<string, { digest: string; comments: ArtifactComment[] }>();
-/** Posted reviews, as the server keeps them: whose Artifact, its summary (a comment of its own), who and when. */
-const reviews = new Map<ArtifactReviewId, { artifact: ArtifactId; summary: ArtifactCommentId | null; createdAt: string }>();
-let nextReviewNumber = 1;
-let nextDraftNumber = 1;
-
-function draftUuid(): ArtifactCommentDraftId {
-  // A fixed shape (the server's uuids), numbered so tests can read them.
-  return asArtifactCommentDraftId(`00000000-0000-4000-8000-${String(nextDraftNumber++).padStart(12, "0")}`);
-}
-
-/** The person's live drafts on the Artifact (an expired one is gone, as on the server). */
-function draftsOf(id: ArtifactId): ArtifactCommentDraft[] {
-  const now = currentTimeMs();
-  const live = (drafts.get(id) ?? []).filter((d) => Date.parse(d.expiresAt) > now);
-  drafts.set(id, live);
-  return live;
-}
-
-const draftNotFound = (): ArtifactApiError => ({ status: 404, code: "DRAFT_NOT_FOUND" });
-const draftInput = (draft: ArtifactCommentDraft): ArtifactWebCommentInput => ({
-  body: draft.body.map((part) => (part.type === "text" ? part : { type: "mention", actor: { type: part.actor.type, id: part.actor.id } })),
-  version: draft.version,
-  target: draft.target,
-  replyTo: draft.replyTo,
-});
-const stamped = (at: number) => ({ updatedAt: new Date(at).toISOString(), expiresAt: new Date(at + ARTIFACT_DRAFT_TTL_DAYS * DAY_MS).toISOString() });
-
-/** The codes a submit's 422 carries (ArtifactReviewRejected); any other refusal is thrown as the route's (403 FORBIDDEN). */
-const REJECTED_CODES: ReadonlySet<string> = new Set<ArtifactReviewRejected["code"]>([
-  "MENTION_NOT_VISIBLE", "FILE_NOT_FOUND", "VERSION_NOT_FOUND", "FIELD_TOO_LONG", "TOO_MANY_MENTIONS", "INVALID_REQUEST", "INVALID_PATH", "COMMENT_NOT_FOUND",
-]);
-
-/** A reply draft's comment, live (as the server's drafts check it): none, 404 COMMENT_NOT_FOUND. */
-function liveParent(id: ArtifactId, replyTo: ArtifactCommentId): ArtifactComment {
-  const parent = commentsOf(id).find((c) => c.id === replyTo && !c.deletedAt);
-  if (!parent) throw { status: 404, code: "COMMENT_NOT_FOUND" } satisfies ArtifactApiError;
-  return parent;
-}
-
-/** One review's page (`?review=`) as the server answers it: its comments without the summary, which is `review.body`. */
-function reviewPage(id: ArtifactId, review: ArtifactReviewId, list: ArtifactComment[]): Pick<ArtifactWebCommentsPage, "comments" | "review"> {
-  const kept = reviews.get(review);
-  if (!kept || kept.artifact !== id) return { comments: [], review: null };
-  const summary = kept.summary ? list.find((c) => c.id === kept.summary && !c.deletedAt) : undefined;
-  return {
-    comments: list.filter((c) => c.reviewId === review && c.id !== kept.summary),
-    review: { id: review, author: ME, body: summary ? summary.body : null, createdAt: kept.createdAt },
-  };
-}
-
-/** Tests: a draft as if last changed `daysAgo` days ago (its expiry follows). */
-export function backdateFakeReviewDraftForTests(id: ArtifactId, draftId: ArtifactCommentDraftId, daysAgo: number): void {
-  const at = currentTimeMs() - daysAgo * DAY_MS;
-  drafts.set(id, (drafts.get(id) ?? []).map((d) => (d.id === draftId ? { ...d, createdAt: new Date(at).toISOString(), ...stamped(at) } : d)));
-}
-
 /** The root of the thread a comment is in. */
 function threadRoot(list: ArtifactComment[], id: ArtifactCommentId): ArtifactComment | undefined {
   let comment = list.find((c) => c.id === id);
@@ -707,7 +640,7 @@ export interface FakeAttachment {
   mimeType: string;
   sizeBytes: number;
   messageId: string;
-  conversation: { id: string; name: string; type: "channel" | "private" | "dm" };
+  conversation: { id: string; name: string; type: "channel" | "private" | "joint" | "dm" };
 }
 
 const fakeAttachments = new Map<string, FakeAttachment>();
@@ -1051,7 +984,7 @@ export const fakeArtifactSource: ArtifactSource = {
     const sorted = commentsOf(id)
       .filter((c) => options.path === undefined || (c.target.scope === "file" && c.target.path === options.path))
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-    const reviewed = options.review === undefined ? null : reviewPage(id, options.review, sorted);
+    const reviewed = options.review === undefined ? null : fakeReviewPage(id, options.review, sorted);
     const all = reviewed ? reviewed.comments : sorted;
     const end = options.before ? Number(options.before) : all.length;
     const start = Math.max(0, end - fakeCommentsPageSize);
@@ -1123,93 +1056,12 @@ export const fakeArtifactSource: ArtifactSource = {
   async reopenComment(id, commentId) {
     return changeFakeResolution(commentsOf(id), commentId, capabilitiesAt(fixtureOf(id), homeOf(fixtureOf(id))), false);
   },
-  async reviewDrafts(id) {
-    fixtureOf(id);
-    return { drafts: [...draftsOf(id)] };
-  },
-  async createReviewDraft(id, input) {
-    const replyTo = input.replyTo ?? null;
-    // A reply takes its thread's place: none of its own.
-    if (replyTo && input.target.scope !== "artifact") throw { status: 400, code: "INVALID_REQUEST" } satisfies ArtifactApiError;
-    if (replyTo) liveParent(id, replyTo);
-    const body = checkedComment(id, { ...input, replyTo });
-    const list = draftsOf(id);
-    if (list.length >= ARTIFACT_DRAFT_MAX_PER_ARTIFACT) throw apiError(409, "DRAFT_LIMIT", { limit: ARTIFACT_DRAFT_MAX_PER_ARTIFACT });
-    const now = currentTimeMs();
-    const draft: ArtifactCommentDraft = { id: draftUuid(), version: input.version, target: input.target, body, replyTo, ...claimFakeCommentImages(id, input.images), createdAt: new Date(now).toISOString(), ...stamped(now) };
-    drafts.set(id, [...list, draft]);
-    return { draft };
-  },
-  async editReviewDraft(id, draftId, body) {
-    const list = draftsOf(id);
-    const current = list.find((d) => d.id === draftId);
-    if (!current) throw draftNotFound();
-    const next: ArtifactCommentDraft = { ...current, body: checkedComment(id, { ...draftInput(current), body }), ...stamped(currentTimeMs()) };
-    drafts.set(id, list.map((d) => (d.id === draftId ? next : d)));
-    return { draft: next };
-  },
-  async deleteReviewDraft(id, draftId) {
-    const list = draftsOf(id);
-    if (!list.some((d) => d.id === draftId)) throw draftNotFound();
-    drafts.set(id, list.filter((d) => d.id !== draftId));
-  },
-  async discardReviewDrafts(id) {
-    fixtureOf(id);
-    drafts.delete(id);
-  },
-  async submitReview(id, { version, summary, clientKey }) {
-    fixtureOf(id);
-    const summaryBody = summary?.some((part) => part.type === "mention" || part.text.trim() !== "") ? summary : null;
-    const digest = JSON.stringify({ version, summary: summaryBody });
-    const earlier = clientKey ? reviewsByKey.get(`${id}:${clientKey}`) : undefined;
-    if (earlier) {
-      if (earlier.digest !== digest) throw { status: 409, code: "CLIENT_KEY_REUSED" } satisfies ArtifactApiError;
-      return { status: "ok", comments: earlier.comments };
-    }
-    const list = draftsOf(id);
-    if (list.length === 0) throw { status: 409, code: "NO_DRAFTS" } satisfies ArtifactApiError;
-    // Every draft checked again as a comment now, then the summary; the first refused refuses all.
-    const inputs: Array<{ draftId: ArtifactCommentDraftId | null; input: ArtifactWebCommentInput }> = [
-      ...list.map((draft) => ({ draftId: draft.id, input: draftInput(draft) })),
-      ...(summaryBody ? [{ draftId: null, input: { body: summaryBody, version, target: { scope: "artifact" as const }, replyTo: null } }] : []),
-    ];
-    const bodies: ArtifactCommentPart[][] = [];
-    for (const { draftId, input } of inputs) {
-      try {
-        if (input.replyTo) liveParent(id, input.replyTo);
-        bodies.push(checkedComment(id, input));
-      } catch (error) {
-        const refusal = error as ArtifactApiError;
-        if (!REJECTED_CODES.has(refusal.code)) throw error;
-        // checkedComment refuses with apiError, which gives each code its contract details: ArtifactReviewRejected's.
-        return { status: "rejected", draftId, code: refusal.code, error: refusal.code, ...(refusal.details ? { details: { ...refusal.details } } : {}) } as ArtifactReviewRejected;
-      }
-    }
-    const reviewId = asArtifactReviewId(`fake-review-${nextReviewNumber++}`);
-    const at = new Date(currentTimeMs()).toISOString();
-    const posted = inputs.map(({ input }, index): ArtifactComment => ({
-      id: asArtifactCommentId(`fake-c-new-${nextCommentNumber++}`),
-      author: ME,
-      body: bodies[index]!,
-      createdAt: at,
-      editedAt: null,
-      deletedAt: null,
-      version: input.version,
-      // A reply draft is posted as a reply, where its thread is.
-      target: input.replyTo ? liveParent(id, input.replyTo).target : input.target,
-      replyTo: input.replyTo,
-      reviewId,
-      ...(list[index]?.images ? { images: list[index]!.images } : {}),
-      resolvedAt: null,
-      resolvedBy: null,
-    }));
-    for (const comment of posted) reopenFakeThreadOf(commentsOf(id), comment.replyTo);
-    commentsOf(id).push(...posted);
-    reviews.set(reviewId, { artifact: id, summary: summaryBody ? posted.at(-1)!.id : null, createdAt: at });
-    drafts.delete(id);
-    if (clientKey) reviewsByKey.set(`${id}:${clientKey}`, { digest, comments: posted });
-    return { status: "ok", comments: posted };
-  },
+  ...createFakeReviewRoutes({
+    ensureVisible: (id) => { fixtureOf(id); },
+    commentsOf,
+    checkedComment,
+    nextCommentId: () => asArtifactCommentId(`fake-c-new-${nextCommentNumber++}`),
+  }),
   async mentionCandidates(id, q) {
     fixtureOf(id);
     const query = q.trim().toLowerCase();
@@ -1420,14 +1272,12 @@ function allRow({ id, fixture, card, readAt, unreadComments }: DashboardEntry) {
 }
 
 /**
- * Whether the reader is involved with it, read or not (the server's involvedSql): published a version of it (the
- * creator publishes v1), follows it, or a live comment by someone else mentions it. The fake's agents have no creator,
- * so none of them counts as the reader's.
+ * Whether the reader is involved with it (the server's involvedSql): follows it,
+ * or has an unread mention on it.
  */
-function involved({ id, fixture, card }: DashboardEntry): boolean {
-  if (fixture.versions.some((version) => isMine(version.publisher))) return true;
+function involved({ id, fixture, unreadComments }: DashboardEntry): boolean {
   if (overrides.get(id)?.following ?? fixture.following) return true;
-  return commentsOf(card.id).some((c) => !c.deletedAt && !isMine(c.author) && c.body.some((part) => part.type === "mention" && isMine(part.actor)));
+  return unreadComments.some((comment) => comment.body.some((part) => part.type === "mention" && isMine(part.actor)));
 }
 
 /** Tests: forget the fake's writes. */
@@ -1438,13 +1288,9 @@ export function resetFakeArtifactSourceForTests(): void {
   fakeConversationPageSize = 20;
   comments = null;
   nextCommentNumber = 1;
-  drafts.clear();
-  reviewsByKey.clear();
-  reviews.clear();
+  resetFakeArtifactReviews();
   hiddenMentions.clear();
   hiddenMentions.add(pico.id);
-  nextReviewNumber = 1;
-  nextDraftNumber = 1;
   fakeCommentsPageSize = 50;
   for (const id of savedAttachments.values()) delete FIXTURES[id];
   fakeAttachments.clear();

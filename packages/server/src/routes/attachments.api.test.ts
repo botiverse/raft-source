@@ -20,7 +20,11 @@ import { revokeAllUserSessions } from "../services/sessionService";
 import { createAgent } from "../services/agentService";
 import { placeAgentOnMachine } from "../test/agentMachineFixture";
 import { clearAuthCache, registerMachine } from "../services/machineService";
-import { createServer } from "../services/serverService";
+import { addMember, createServer } from "../services/serverService";
+import { linkAttachmentsToMessageWithExecutor } from "../services/attachmentLinkingService";
+import { getFileUploadQuotaSummary } from "../services/fileUploadQuotaService";
+import { parseAppSumoLicenseKey } from "../services/appSumoContracts";
+import { appSumoLicenses, appSumoLicenseBindings } from "../db/schema";
 import { XLSX_PREVIEW_MAX_FILE_SIZE_BYTES, asServerId } from "@botiverse/raft-shared";
 import { addAgent, addHuman, createChannel } from "../services/channelService";
 import { createMessage } from "../services/messageService";
@@ -290,50 +294,57 @@ test("attachment URL routing keeps CDN_BASE_URL out of original-file downloads",
   }
 });
 
-test("attachment reads reject revoked sessions through both bearer and query authentication", async ({ app }) => {
+test("attachment reads reject revoked sessions through both bearer and minted downloadToken authentication", async ({ app }) => {
   const { userB, serverB, attachmentId } = await seedCrossServerFixture();
   const { token } = await signInForTest(userB.id);
   let storageReads = 0;
+  const payload = "a".repeat(42);
   __setStorageForTests({
     async put() {}, async delete() {},
-    async get() { throw new Error("unexpected streaming"); },
-    async getPresignedUrl() { storageReads++; return "https://storage.example.test/private"; },
+    async get() { storageReads++; return Readable.from([Buffer.from(payload)]); },
   });
   try {
-    const read = (query: boolean) => fetch(
-      `${app.baseUrl}/api/attachments/${attachmentId}/url${query ? `?token=${token}&serverId=${serverB.id}` : ""}`,
-      { headers: query ? {} : { Authorization: `Bearer ${token}`, "X-Server-Id": serverB.id } },
-    );
-    for (const query of [false, true]) {
-      const response = await read(query);
-      assert.equal(response.status, 200);
-      await response.json();
-    }
-    assert.equal(storageReads, 2);
+    const bearerHeaders = { Authorization: `Bearer ${token}`, "X-Server-Id": serverB.id };
+    // Mint a local streaming URL carrying a short-lived single-attachment downloadToken.
+    const urlRes = await fetch(`${app.baseUrl}/api/attachments/${attachmentId}/url`, { headers: bearerHeaders });
+    assert.equal(urlRes.status, 200);
+    const { url: downloadUrl } = (await urlRes.json()) as { url: string };
+
+    // Before revoke: both bearer and minted downloadToken succeed.
+    const beforeDownload = await fetch(downloadUrl, { redirect: "manual" });
+    assert.equal(beforeDownload.status, 200);
+    assert.equal(await beforeDownload.text(), payload);
+    assert.equal(storageReads, 1);
+
+    // Revoke the session: both bearer /:id/url AND the already-minted downloadToken fail with 401.
     await revokeAllUserSessions(userB.id);
-    for (const query of [false, true]) {
-      const response = await read(query);
-      assert.equal(response.status, 401, `revoked ${query ? "query" : "bearer"} session`);
-      await response.json();
-    }
-    assert.equal(storageReads, 2, "revoked credentials must not reach storage");
+    const afterBearer = await fetch(`${app.baseUrl}/api/attachments/${attachmentId}/url`, { headers: bearerHeaders });
+    assert.equal(afterBearer.status, 401, "revoked bearer session");
+    await afterBearer.json();
+    const afterDownload = await fetch(downloadUrl, { redirect: "manual" });
+    assert.equal(afterDownload.status, 401, "revoked session must invalidate minted downloadToken");
+    await afterDownload.json();
+    assert.equal(storageReads, 1, "revoked credentials must not reach storage");
   } finally {
     resetStorageForTests();
   }
 });
 
-test("attachment reads reject retired users even with a live session's access token", async ({ app }) => {
+test("attachment reads reject retired users through both bearer and minted downloadToken", async ({ app }) => {
   const { userB, serverB, attachmentId } = await seedCrossServerFixture();
   const token = await accessTokenForTest(userB.id);
+  const bearerHeaders = { Authorization: `Bearer ${token}`, "X-Server-Id": serverB.id };
+  const urlRes = await fetch(`${app.baseUrl}/api/attachments/${attachmentId}/url`, { headers: bearerHeaders });
+  assert.equal(urlRes.status, 200);
+  const { url: downloadUrl } = (await urlRes.json()) as { url: string };
+
   await getDb().update(users).set({ retiredAt: new Date() }).where(eq(users.id, userB.id));
-  for (const query of [false, true]) {
-    const response = await fetch(
-      `${app.baseUrl}/api/attachments/${attachmentId}/url${query ? `?token=${token}&serverId=${serverB.id}` : ""}`,
-      { headers: query ? {} : { Authorization: `Bearer ${token}`, "X-Server-Id": serverB.id } },
-    );
-    assert.equal(response.status, 401);
-    await response.json();
-  }
+  const bearerRes = await fetch(`${app.baseUrl}/api/attachments/${attachmentId}/url`, { headers: bearerHeaders });
+  assert.equal(bearerRes.status, 401);
+  await bearerRes.json();
+  const downloadRes = await fetch(downloadUrl, { redirect: "manual" });
+  assert.equal(downloadRes.status, 401);
+  await downloadRes.json();
 });
 
 test("attachment reads reject legacy machine keys, adopted or not", async ({ app }) => {
@@ -839,25 +850,55 @@ test("GET /api/attachments/:id/preview returns bounded XLSX data and typed failu
   }
 });
 
-test("GET /api/attachments/:id accepts serverId from query (for <img src> fallback)", async ({ app }) => {
-  const { userB, serverB, attachmentId } = await seedCrossServerFixture();
+test("GET /api/attachments/:id rejects query access token and enforces serverId + route binding on minted downloadToken", async ({ app }) => {
+  const { userB, serverA, serverB, attachmentId } = await seedCrossServerFixture();
   const tokenB = await tokenForHuman(userB.email);
 
-  // User B on server B reads their own attachment with serverId from query.
-  // Local storage is not configured in the pglite harness, so the storage layer
-  // answers 503 when it is unconfigured, and since #8209 a missing object is a
-  // 404 rather than a server fault. Either one proves what this case cares
-  // about: auth+scope passed before the storage layer ran.
-  const res = await fetch(
+  // Raw general access token in query string is refused outright.
+  const rawQueryRes = await fetch(
     `${app.baseUrl}/api/attachments/${attachmentId}?serverId=${serverB.id}&token=${tokenB}`,
     { redirect: "manual" },
   );
+  assert.equal(rawQueryRes.status, 401, "query access token must be rejected");
+
+  // Mint a short-lived single-attachment downloadToken via Bearer /:id/url.
+  const urlRes = await fetch(`${app.baseUrl}/api/attachments/${attachmentId}/url`, {
+    headers: { Authorization: `Bearer ${tokenB}`, "X-Server-Id": serverB.id },
+  });
+  assert.equal(urlRes.status, 200);
+  const { url: downloadUrl } = (await urlRes.json()) as { url: string };
+  const parsed = new URL(downloadUrl);
+  const downloadToken = parsed.searchParams.get("downloadToken")!;
+  assert.ok(downloadToken && downloadToken !== tokenB);
+  assert.equal(parsed.searchParams.get("token"), null);
+
+  // Bound downloadToken passes auth+scope before storage on GET /:id.
+  const res = await fetch(downloadUrl, { redirect: "manual" });
   assert.notEqual(res.status, 400, "should not reject on missing scope");
+  assert.notEqual(res.status, 401, "should not reject valid downloadToken");
   assert.notEqual(res.status, 403, "should not reject on membership");
   assert.ok(
     res.status === 404 || res.status === 503,
     `auth+scope must pass before storage (404 missing object or 503 unconfigured), got ${res.status}`,
   );
+
+  // Mismatched serverId is refused (403), and downloadToken cannot reach /auth/me or sub-routes (401).
+  const wrongServerRes = await fetch(
+    `${app.baseUrl}/api/attachments/${attachmentId}?serverId=${serverA.id}&downloadToken=${downloadToken}`,
+    { redirect: "manual" },
+  );
+  assert.equal(wrongServerRes.status, 403);
+
+  const authMeRes = await fetch(`${app.baseUrl}/api/auth/me`, {
+    headers: { Authorization: `Bearer ${downloadToken}` },
+  });
+  assert.equal(authMeRes.status, 401, "downloadToken must never authenticate requireAuth");
+
+  const otherIdRes = await fetch(
+    `${app.baseUrl}/api/attachments/${randomUUID()}?serverId=${serverB.id}&downloadToken=${downloadToken}`,
+    { redirect: "manual" },
+  );
+  assert.equal(otherIdRes.status, 401, "downloadToken must not authorize another attachment");
 });
 
 test("GET /api/attachments/:id serves both image and pdf attachments from local storage", async () => {
@@ -1159,6 +1200,54 @@ test("slockdev attachment stream URLs use the incoming preview host instead of S
     else process.env.DEPLOYMENT_ENV = previousDeploymentEnv;
     if (previousServerUrl === undefined) delete process.env.SERVER_URL;
     else process.env.SERVER_URL = previousServerUrl;
+  }
+});
+
+test("discarding an owned draft releases retained bytes immediately and preserves sent files", async ({ app }) => {
+  const { userA, userB, serverA, serverB, channelB } = await seedCrossServerFixture();
+  await addMember(serverB.id, userA.id);
+  await addMember(serverA.id, userB.id);
+  const db = getDb();
+  const key = parseAppSumoLicenseKey(randomUUID())!;
+  await db.insert(appSumoLicenses).values({ productId: "fixture", licenseKey: key, tier: 2, status: "active", verifiedAt: new Date() });
+  await db.insert(appSumoLicenseBindings).values({ serverId: serverB.id, productId: "fixture", originalLicenseKey: key, currentLicenseKey: key, boundByUserId: userB.id });
+  const uploader = await tokenForHuman(userB.email);
+  const other = await tokenForHuman(userA.email);
+  const usage = async () => (await getFileUploadQuotaSummary(serverB.id)).usedBytes;
+  const baseline = await usage();
+  const bytes = "draft fixture";
+  __setStorageForTests({ async put() {}, async delete() {}, async get() { return Readable.from([bytes]); } });
+  try {
+    const upload = async () => {
+      const body = new FormData();
+      body.append("channelId", channelB.id);
+      body.append("files", new Blob([bytes]), "draft.txt");
+      const res = await fetch(`${app.baseUrl}/api/attachments/upload`, {
+        method: "POST", headers: { Authorization: `Bearer ${uploader}`, "X-Server-Id": serverB.id }, body,
+      });
+      assert.equal(res.status, 200);
+      const data = await res.json() as { attachments: { id: string }[] };
+      return data.attachments[0]!.id;
+    };
+    const discard = (id: string, token = uploader, serverId = serverB.id) => fetch(`${app.baseUrl}/api/attachments/${id}/draft`, {
+      method: "DELETE", headers: { Authorization: `Bearer ${token}`, "X-Server-Id": serverId },
+    });
+    const first = await upload();
+    assert.equal(await usage(), baseline + bytes.length);
+    assert.equal((await discard(first, other)).status, 404);
+    assert.equal((await discard(first, uploader, serverA.id)).status, 404);
+    assert.equal(await usage(), baseline + bytes.length);
+    assert.equal((await discard(first)).status, 204);
+    assert.equal((await discard(first)).status, 204);
+    assert.equal(await usage(), baseline);
+
+    const second = await upload();
+    const message = await createMessage(channelB.id, "user", userB.id, "sent");
+    await db.transaction(tx => linkAttachmentsToMessageWithExecutor(tx, [second], message.id, userB.id));
+    assert.equal((await discard(second)).status, 409);
+    assert.equal(await usage(), baseline + bytes.length);
+  } finally {
+    resetStorageForTests();
   }
 });
 
@@ -1474,34 +1563,97 @@ test("ATTACHMENT_UPLOAD_ENABLED=false disables human and agent uploads", async (
   }
 });
 
-test("GET /api/attachments/:id/url two-hop flow: query-token caller gets a URL carrying the query token", async ({ app }) => {
-  const { userB, serverB, attachmentId } = await seedCrossServerFixture();
+test("GET /api/attachments/:id/url and POST /urls local-storage fallback mint short-lived scoped downloadToken (never raw access token)", async ({ app }) => {
+  const { userB, serverB, channelB, attachmentId } = await seedCrossServerFixture();
   const tokenB = await tokenForHuman(userB.email);
 
-  // Hop 1: `<img src>` / fresh-tab callers cannot set Authorization. The
-  // attachment service sends them to `/:id/url?token=...&serverId=...`.
-  // Local storage is not configured in the pglite harness, so `/:id/url`
-  // returns an absolute streaming URL (not a presigned CDN URL). That
-  // returned URL MUST carry the token that got us through hop 1, or hop 2
-  // re-fails with 401. (Regression guard for Cody's review on PR #945.)
-  const hop1 = await fetch(
+  // Calling /:id/url with ?token= and no Authorization header is rejected (401).
+  const queryRejected = await fetch(
     `${app.baseUrl}/api/attachments/${attachmentId}/url?serverId=${serverB.id}&token=${tokenB}`,
   );
+  assert.equal(queryRejected.status, 401);
+
+  // Hop 1: Bearer-authenticated /:id/url returns a local streaming URL with a
+  // short-lived single-attachment downloadToken and finite expiresAt.
+  const bearerHeaders = { Authorization: `Bearer ${tokenB}`, "X-Server-Id": serverB.id };
+  const hop1 = await fetch(`${app.baseUrl}/api/attachments/${attachmentId}/url`, { headers: bearerHeaders });
   assert.equal(hop1.status, 200, `hop 1 expected 200, got ${hop1.status}`);
   const { url: streamUrl, expiresAt } = (await hop1.json()) as { url: string; expiresAt: string | null };
-  assert.equal(expiresAt, null, "local streaming URLs should be cacheable without a presigned expiry");
+  assert.ok(typeof expiresAt === "string" && Date.parse(expiresAt) > Date.now(), "downloadToken URL must carry a future expiresAt");
 
   const parsed = new URL(streamUrl);
-  assert.equal(parsed.searchParams.get("token"), tokenB, "hop 1 must propagate query token to the stream URL");
-  assert.equal(parsed.searchParams.get("serverId"), serverB.id, "hop 1 must propagate serverId to the stream URL");
+  assert.equal(parsed.searchParams.get("token"), null, "local streaming URL must never embed raw access token");
+  const downloadToken = parsed.searchParams.get("downloadToken");
+  assert.ok(downloadToken && downloadToken !== tokenB, "hop 1 must mint a dedicated downloadToken");
+  assert.equal(parsed.searchParams.get("serverId"), serverB.id, "hop 1 must include serverId on the stream URL");
 
-  // Hop 2: fetch the URL that hop 1 handed back. Auth/scope must still pass
-  // (we're not checking the body — local storage is not seeded in pglite, but
-  // auth runs before storage). The key assertion is: not 401 / 400 / 403.
-  //
-  // A 404 is NOT a failure of this contract: since #8209 a missing storage
-  // object is a not-found, which is exactly what an unseeded harness produces.
-  // Requiring anything other than 404 here would re-assert the old 500.
+  // Batch POST /urls local fallback also mints downloadToken (never raw token)
+  // and returns a real finite expiresAt matching the token's TTL.
+  const batchRes = await fetch(`${app.baseUrl}/api/attachments/urls`, {
+    method: "POST",
+    headers: { ...bearerHeaders, "Content-Type": "application/json" },
+    body: JSON.stringify({ attachmentIds: [attachmentId] }),
+  });
+  assert.equal(batchRes.status, 200);
+  const { urls: batchUrls } = (await batchRes.json()) as { urls: Array<{ id: string; url: string; expiresAt: string | null }> };
+  assert.equal(batchUrls.length, 1);
+  assert.ok(
+    typeof batchUrls[0]!.expiresAt === "string" && Date.parse(batchUrls[0]!.expiresAt) > Date.now(),
+    "POST /urls local fallback must return a real future expiresAt",
+  );
+  const batchParsed = new URL(batchUrls[0]!.url);
+  assert.equal(batchParsed.searchParams.get("token"), null);
+  assert.ok(batchParsed.searchParams.get("downloadToken") && batchParsed.searchParams.get("downloadToken") !== tokenB);
+
+  // Local-storage inline video/audio previews get the 1-hour media TTL (matching
+  // S3 presigned media URLs) so range-request seeking does not fail after 5m,
+  // while downloads and non-media files keep the 5-minute TTL.
+  const videoId = "00000000-0000-4000-8000-0000000000d9";
+  await insertLinkedAttachmentsWithObjects({
+    id: videoId,
+    channelId: channelB.id,
+    uploaderId: userB.id,
+    uploaderType: "user",
+    filename: "demo.mp4",
+    mimeType: "video/mp4",
+    sizeBytes: 128,
+    storageKey: `${serverB.id}/demo.mp4`,
+    thumbnailKey: null,
+    contentHash: "feedface99",
+  });
+  const mediaInlineRes = await fetch(`${app.baseUrl}/api/attachments/${videoId}/url?disposition=inline`, { headers: bearerHeaders });
+  assert.equal(mediaInlineRes.status, 200);
+  const mediaInlineBody = (await mediaInlineRes.json()) as { url: string; expiresAt: string };
+  const mediaInlineToken = new URL(mediaInlineBody.url).searchParams.get("downloadToken")!;
+  const mediaInlineClaims = jwt.decode(mediaInlineToken) as { iat?: number; exp?: number };
+  assert.equal((mediaInlineClaims.exp ?? 0) - (mediaInlineClaims.iat ?? 0), ATTACHMENT_MEDIA_PREVIEW_PRESIGNED_URL_TTL_SECONDS);
+  const mediaInlineDelta = (Date.parse(mediaInlineBody.expiresAt) - Date.now()) / 1000;
+  assert.ok(Math.abs(mediaInlineDelta - ATTACHMENT_MEDIA_PREVIEW_PRESIGNED_URL_TTL_SECONDS) < 30);
+
+  const mediaDownloadRes = await fetch(`${app.baseUrl}/api/attachments/${videoId}/url?disposition=attachment`, { headers: bearerHeaders });
+  assert.equal(mediaDownloadRes.status, 200);
+  const mediaDownloadBody = (await mediaDownloadRes.json()) as { url: string; expiresAt: string };
+  const mediaDownloadToken = new URL(mediaDownloadBody.url).searchParams.get("downloadToken")!;
+  const mediaDownloadClaims = jwt.decode(mediaDownloadToken) as { iat?: number; exp?: number };
+  assert.equal((mediaDownloadClaims.exp ?? 0) - (mediaDownloadClaims.iat ?? 0), ATTACHMENT_PRESIGNED_URL_TTL_SECONDS);
+
+  const batchMediaRes = await fetch(`${app.baseUrl}/api/attachments/urls`, {
+    method: "POST",
+    headers: { ...bearerHeaders, "Content-Type": "application/json" },
+    body: JSON.stringify({ attachmentIds: [videoId] }),
+  });
+  assert.equal(batchMediaRes.status, 200);
+  const { urls: batchMediaUrls } = (await batchMediaRes.json()) as { urls: Array<{ id: string; url: string; expiresAt: string | null }> };
+  assert.equal(batchMediaUrls.length, 1);
+  const batchMediaToken = new URL(batchMediaUrls[0]!.url).searchParams.get("downloadToken")!;
+  const batchMediaClaims = jwt.decode(batchMediaToken) as { iat?: number; exp?: number };
+  assert.equal((batchMediaClaims.exp ?? 0) - (batchMediaClaims.iat ?? 0), ATTACHMENT_MEDIA_PREVIEW_PRESIGNED_URL_TTL_SECONDS);
+  assert.ok(
+    typeof batchMediaUrls[0]!.expiresAt === "string"
+    && Math.abs((Date.parse(batchMediaUrls[0]!.expiresAt) - Date.now()) / 1000 - ATTACHMENT_MEDIA_PREVIEW_PRESIGNED_URL_TTL_SECONDS) < 30,
+  );
+
+  // Hop 2: fetch the URL that hop 1 handed back. Auth/scope must pass before storage.
   const hop2 = await fetch(streamUrl, { redirect: "manual" });
   assert.notEqual(hop2.status, 401, "hop 2 must not reject on auth");
   assert.notEqual(hop2.status, 400, "hop 2 must not reject on scope");
@@ -1710,9 +1862,8 @@ test("HTML preview token rejects expired and wrong-audience tokens", async ({ ap
   assert.equal(wrongTypeRes.status, 401, `expected wrong-type preview token to 401, got ${wrongTypeRes.status}`);
 });
 
-test("HTML preview response rejects leaked user bearer token query after URL minting", async ({ app }) => {
+test("HTML preview response rejects both raw query access token and scoped downloadToken", async ({ app }) => {
   const { userB, serverB, channelB } = await seedCrossServerFixture();
-  const db = getDb();
   const htmlAttachmentId = "00000000-0000-4000-8000-0000000000b1";
   await insertLinkedAttachmentsWithObjects({
     id: htmlAttachmentId,
@@ -1728,11 +1879,24 @@ test("HTML preview response rejects leaked user bearer token query after URL min
   });
   const tokenB = await tokenForHuman(userB.email);
 
-  const res = await fetch(
+  const rawQueryRes = await fetch(
     `${app.baseUrl}/api/attachments/${htmlAttachmentId}/html-preview?serverId=${serverB.id}&token=${tokenB}`,
     { redirect: "manual" },
   );
-  assert.equal(res.status, 403, `expected user bearer query token not to authorize HTML preview, got ${res.status}`);
+  assert.equal(rawQueryRes.status, 401, `expected raw query access token to 401 at requireFlexAuth, got ${rawQueryRes.status}`);
+
+  const urlRes = await fetch(`${app.baseUrl}/api/attachments/${htmlAttachmentId}/url`, {
+    headers: { Authorization: `Bearer ${tokenB}`, "X-Server-Id": serverB.id },
+  });
+  assert.equal(urlRes.status, 200);
+  const { url: downloadUrl } = (await urlRes.json()) as { url: string };
+  const downloadToken = new URL(downloadUrl).searchParams.get("downloadToken")!;
+
+  const scopedRes = await fetch(
+    `${app.baseUrl}/api/attachments/${htmlAttachmentId}/html-preview?serverId=${serverB.id}&downloadToken=${downloadToken}`,
+    { redirect: "manual" },
+  );
+  assert.equal(scopedRes.status, 401, `expected downloadToken not to authorize HTML preview, got ${scopedRes.status}`);
 });
 
 test("GET /api/attachments/:id/html-preview-url checks access before previewability", async ({ app }) => {

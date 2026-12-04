@@ -31,6 +31,7 @@ import { AgentOrchestrator } from "../services/agentOrchestrator";
 import { recordInboxNotificationFacts } from "../services/inboxNotificationService";
 import { referenceAgentInboxChain } from "../test/agentInboxChainReference";
 import { withChannelDelivery } from "../test/orchestratorStub";
+import { waitForRequestSpans } from "../test/handlerTraceEvents";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -177,11 +178,11 @@ async function fetchWakeHints(baseUrl: string, apiKey: string) {
   return await res.json() as { wake_hints: any[]; has_more: boolean };
 }
 
-function pullEvent(sink: MemoryTraceSink) {
-  const span = sink.getAllSpans().find((candidate) =>
+async function pullEvent(sink: MemoryTraceSink) {
+  const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
     candidate.name === "server.http.request"
     && candidate.attrs?.route_pattern === "/internal/agent-api/events"
-  );
+  ));
   assert.ok(span, "expected GET /internal/agent-api/events root span");
   return span.events.find((candidate) => candidate.name === "external_agent.inbox_pull.finished");
 }
@@ -242,7 +243,7 @@ test("persisted messages are never buffered: a live delivery is served once, fro
 
   const first = await fetchEvents(app.baseUrl, f.apiKey);
   assert.deepEqual(first.events.map((e) => e.seq), [live.seq], "one copy, from the inbox");
-  assert.equal(pullEvent(sink)?.attrs?.message_count, 1);
+  assert.equal((await pullEvent(sink))?.attrs?.message_count, 1);
   assert.deepEqual((await fetchEvents(app.baseUrl, f.apiKey)).events, []);
 });
 
@@ -332,9 +333,9 @@ test("inbox unavailable: no persisted messages and no fallback; buffered items a
   const first = await fetchEvents(app.baseUrl, f.apiKey);
   assert.deepEqual(first.events.map((e) => e.message_id), [event.message_id]);
   assert.equal(first.inbox_hint, null);
-  assert.equal(pullEvent(sink)?.attrs?.outcome, "inbox_unavailable");
+  assert.equal((await pullEvent(sink))?.attrs?.outcome, "inbox_unavailable");
   // Nothing was read, so the pull claims no conversation count (not a misleading 0).
-  assert.equal("conversation_count" in (pullEvent(sink)?.attrs ?? {}), false);
+  assert.equal("conversation_count" in ((await pullEvent(sink))?.attrs ?? {}), false);
   assert.equal(await getAgentLegacyReadCursor(f.agentId, f.channelId), unread.seq - 1, "the unread row stays unread");
 
   chainAvailable = true;
@@ -377,7 +378,7 @@ test("the pull records one aggregate trace event without raw ids", async ({ app 
   const first = await fetchEvents(app.baseUrl, f.apiKey);
   assert.deepEqual(first.events.map((e) => e.seq), [unread1.seq, unread2.seq]);
 
-  const event = pullEvent(sink);
+  const event = await pullEvent(sink);
   assert.ok(event, "expected aggregate inbox pull trace event");
   assert.equal(event.attrs?.route, "events");
   assert.equal(event.attrs?.outcome, "pulled");
@@ -690,7 +691,7 @@ test("events check trace records body_result=empty when nothing is unread", asyn
 
   const first = await fetchEvents(app.baseUrl, f.apiKey);
   assert.deepEqual(first.events, []);
-  assert.equal(pullEvent(sink)?.attrs?.outcome, "nothing_unread");
+  assert.equal((await pullEvent(sink))?.attrs?.outcome, "nothing_unread");
 
   const checkEvent = sink.getAllSpans()
     .find((s) => s.name === "server.http.request" && s.attrs?.route_pattern === "/internal/agent-api/events")

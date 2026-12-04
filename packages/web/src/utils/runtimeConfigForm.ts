@@ -1,19 +1,23 @@
 import {
+  CODEX_NON_FAST_SERVICE_TIERS,
+  RUNTIME_CONFIG_VERSION,
+  RUNTIME_FAST_MODE_RUNTIMES,
+  runtimeModelSupportsFastMode,
+} from "@botiverse/raft-shared";
+import {
   BUILTIN_RUNTIME_GATEWAY_PROVIDER_ENV_KEYS,
   BUILTIN_RUNTIME_PROVIDER_ENV_KEYS,
   getDefaultModel,
   hydrateRuntimeConfig,
   PI_BUILTIN_PROVIDER_ENV_KEYS,
   parseRuntimeConfig,
-  RUNTIME_CONFIG_VERSION,
-  RUNTIME_FAST_MODE_RUNTIMES,
   runtimeConfigModelValue,
-  runtimeModelSupportsFastMode,
-} from "@botiverse/raft-shared";
+} from "@botiverse/raft-shared/src/runtimeConfigEngine";
 import type {
   BuiltInRuntimeAnyProviderId,
   BuiltInRuntimeGatewayProviderId,
   BuiltInRuntimeProviderId,
+  CodexAccess,
   ReasoningEffort,
   RuntimeConfig,
   RuntimeConfigHydrationInput,
@@ -78,7 +82,7 @@ export function supportsRuntimeApiUrl(runtime: string): boolean {
 
 export function runtimeApiUrlUnsupportedCopy(runtime: string): string | null {
   if (runtime === "cursor") {
-    return "Cursor CLI does not expose a per-agent API URL flag or env var. Configure provider routing in Cursor itself.";
+    return "Cursor does not expose a per-agent API URL flag or env var. Configure provider routing in Cursor itself.";
   }
   return null;
 }
@@ -104,6 +108,32 @@ export function runtimeConfigFastMode(config: RuntimeConfig): boolean {
   return config.mode.kind === "fast" && runtimeModelSupportsFastMode(config.runtime, runtimeConfigModelValue(config));
 }
 
+/**
+ * Resolves whether an agent's Mode row should show Fast mode or Default.
+ * When a live session reports its actual `serviceTier` (e.g. `default` after a
+ * fast-mode fallback), show the real tier rather than claiming Fast mode.
+ */
+export function resolveDisplayedFastMode(
+  config: RuntimeConfig,
+  activityState: { activity?: string; serviceTier?: string } | undefined,
+): boolean {
+  if (activityState && activityState.activity !== "offline" && activityState.serviceTier) {
+    return !CODEX_NON_FAST_SERVICE_TIERS.has(activityState.serviceTier);
+  }
+  return runtimeConfigFastMode(config);
+}
+
+/**
+ * True when the agent is configured for fast mode, is live, and the session
+ * reported a non-fast `serviceTier` (such as `default` after a fallback).
+ */
+export function isDisplayedFastModeFallback(
+  config: RuntimeConfig,
+  activityState: { activity?: string; serviceTier?: string } | undefined,
+): boolean {
+  return runtimeConfigFastMode(config) && !resolveDisplayedFastMode(config, activityState);
+}
+
 export function runtimeConfigCommand(config: RuntimeConfig): string {
   return config.command?.trim() ?? "";
 }
@@ -121,6 +151,8 @@ export function buildRuntimeConfig(input: {
   builtInProviderBaseUrl?: string;
   builtInProviderSupportsImageInput?: boolean;
   loadLocalPlugins?: boolean;
+  /** Task #113: a Codex agent's access choice to keep (Codex only; absent is All Access). */
+  codexAccess?: CodexAccess;
   piProviderMode?: PiProviderMode;
   piProviderApiKey?: string;
   fastMode?: boolean;
@@ -142,7 +174,7 @@ export function buildRuntimeConfig(input: {
   const builtInProviderSupportsImageInput = input.builtInProviderSupportsImageInput;
   const isBuiltInGateway = runtime === "builtin" && isBuiltInGatewayProviderMode(builtInProviderMode);
   const isPiBuiltin =
-    runtime === "pi"
+    (runtime === "pi" || runtime === "pi-sdk")
     && piProviderMode !== PI_PROVIDER_CONFIGURED
     && PI_BUILTIN_PROVIDER_IDS.includes(piProviderMode);
   const modelId = isBuiltInGateway || input.customModelMode
@@ -190,7 +222,7 @@ export function buildRuntimeConfig(input: {
           ...(input.loadLocalPlugins !== undefined ? { loadLocalPlugins: input.loadLocalPlugins } : {}),
         }
       : {}),
-    ...(runtime === "pi"
+    ...(runtime === "pi" || runtime === "pi-sdk"
       ? {
           provider: isPiBuiltin
             ? {
@@ -210,6 +242,7 @@ export function buildRuntimeConfig(input: {
     ...(supportsRuntimeCommand(runtime) && input.command?.trim()
       ? { command: input.command.trim() }
       : {}),
+    ...(runtime === "codex" && input.codexAccess ? { codexAccess: input.codexAccess } : {}),
   };
   const parsed = parseRuntimeConfig({ runtimeConfig });
   if (!parsed.ok) throw new RuntimeConfigBuildError(parsed.error);

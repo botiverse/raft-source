@@ -137,7 +137,7 @@ export default function ServerSetupSurveyStep({
             disabled={loading || !role || !source}
             size="lg"
             variant="accent"
-            className="w-full sm:w-auto"
+            className="w-full md:w-auto"
             data-testid="server-setup-survey-continue"
           >
             {loading

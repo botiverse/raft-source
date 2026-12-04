@@ -4,7 +4,7 @@ import { Monitor } from "lucide-react";
 import {
   SearchEntityResult,
   SearchEntityResultContent,
-  SearchEntityResultDescription,
+  SearchEntityResultSubtitle,
   SearchEntityResultHeader,
   SearchEntityResultIcon,
   SearchEntityResultLeading,
@@ -72,9 +72,9 @@ export function SearchHomeEntityRow({
           <SearchEntityResultTitle>{result.title}</SearchEntityResultTitle>
           {appBot ? <AppBadge className="shrink-0" appName={appBot.managedByApp?.name} botName={result.title} /> : null}
         </SearchEntityResultHeader>
-        <SearchEntityResultDescription>
+        <SearchEntityResultSubtitle>
           {formatEntitySubtitle(appBotEntitySubtitle(result.subtitle, appBot), formatMessage)}
-        </SearchEntityResultDescription>
+        </SearchEntityResultSubtitle>
       </SearchEntityResultContent>
     </SearchEntityResult>
   );

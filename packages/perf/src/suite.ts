@@ -48,6 +48,7 @@ const ALLOWED_STEP_COMMANDS = new Set([
   "measure",
   "load",
   "interact",
+  "paginate",
   "input",
   "resize",
   "soak",

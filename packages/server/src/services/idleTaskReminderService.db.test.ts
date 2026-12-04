@@ -1,8 +1,7 @@
 // Idle task reminder (#wg-task-v2:#9) against a database: facts read from
 // task_events, the task rows and the task conversation's messages; what is
 // listed is recorded in agent_task_nudges so the same news is never listed
-// twice; at most three reminders an hour; the server's task v2 flag gates it
-// all.
+// twice; at most three reminders an hour.
 //
 // Times: each task's events and messages are written at explicit times
 // relative to a fixed `now` passed to the service, so the order of actions is
@@ -12,13 +11,11 @@ import { randomUUID } from "node:crypto";
 
 import { and, eq, sql } from "drizzle-orm";
 
-import { TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 
 import { getDb } from "../db/index";
-import { agents, agentTaskNudges, agentTaskNudgeSends, channelAgents, channels, featureFlagRules, messages, servers, tasks, taskEvents } from "../db/schema";
+import { agents, agentTaskNudges, agentTaskNudgeSends, channelAgents, channels, messages, servers, tasks, taskEvents } from "../db/schema";
 import { dbTest as test } from "../test/integration/dbTest";
 import type { createSeed } from "../test/integration/seed";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 import { createAgent } from "./agentService";
 import { addAgent, getOrCreateThread } from "./channelService";
 import { computeIdleTaskReminder, ensureTaskV2OnSince, IDLE_TASK_REMINDER_HOURLY_CAP, IDLE_TASK_REMINDER_MAX_UNASSIGNED_PER_NOTICE } from "./idleTaskReminderService";
@@ -41,7 +38,7 @@ type Actor = { type: "user" | "agent"; id: string };
  * time, before NOW), so only the tests about it see it; `null` leaves it for
  * the reminder to set.
  */
-async function fixture(seed: ReturnType<typeof createSeed>, opts: { flag?: boolean; onSince?: Date | null } = {}) {
+async function fixture(seed: ReturnType<typeof createSeed>, opts: { onSince?: Date | null } = {}) {
   const owner = await seed.human();
   const server = await seed.server({ owner });
   const channel = await seed.channel({ server, members: [owner] });
@@ -49,8 +46,6 @@ async function fixture(seed: ReturnType<typeof createSeed>, opts: { flag?: boole
   const peer = await createAgent(server.id, `peer-${randomUUID().slice(0, 6)}`, { runtime: "claude", creatorType: "user", creatorId: owner.id });
   await addAgent(channel.id, agent.id);
   await addAgent(channel.id, peer.id);
-  // The reminder shares the task v2 flag.
-  if (opts.flag !== false) await enableTaskV2ConversationsForServer(server.id);
   const onSince = opts.onSince === undefined ? ago(30 * 24 * HOUR) : opts.onSince;
   if (onSince) await getDb().update(servers).set({ taskV2OnSince: onSince }).where(eq(servers.id, server.id));
   const ownerActor: Actor = { type: "user", id: owner.id };
@@ -70,8 +65,8 @@ async function recordEvent(taskId: string, eventType: typeof taskEvents.$inferIn
  * at `assignedAt`, in `status`. Its event history is exactly what is written
  * here (the create path's own events are replaced).
  */
-async function openTask(fx: Fixture, opts: { title?: string; status?: "backlog" | "todo" | "in_progress" | "in_review" | "done"; assignedBy: Actor; assignedAt: Date; assignee?: Actor; sourceMessageId?: string }) {
-  const { tasks: [created] } = await taskService.createTasks(fx.channel.id, "user", fx.owner.id, [{
+async function openTask(fx: Fixture, opts: { title?: string; status?: "backlog" | "todo" | "in_progress" | "in_review" | "done"; assignedBy: Actor; assignedAt: Date; assignee?: Actor; sourceMessageId?: string; channelId?: string }) {
+  const { tasks: [created] } = await taskService.createTasks(opts.channelId ?? fx.channel.id, "user", fx.owner.id, [{
     title: opts.title ?? `task ${randomUUID().slice(0, 6)}`,
     ...(opts.sourceMessageId ? { sourceMessageId: opts.sourceMessageId } : {}),
   }]);
@@ -104,68 +99,13 @@ async function sayInThread(parentMessageId: string, sender: Actor, createdAt: Da
   await getDb().update(messages).set({ createdAt }).where(eq(messages.id, message.id));
 }
 
-function remind(fx: Fixture, opts: { freshSession?: boolean; backgroundTasks?: number; now?: Date } = {}) {
-  return computeIdleTaskReminder({ serverId: fx.server.id, agentId: fx.agent.id, now: opts.now ?? NOW, freshSession: opts.freshSession, backgroundTasks: opts.backgroundTasks });
+function remind(fx: Fixture, opts: { freshSession?: boolean; backgroundTasks?: number; runningWorkers?: Array<{ name: string; object: string }>; now?: Date } = {}) {
+  return computeIdleTaskReminder({ serverId: fx.server.id, agentId: fx.agent.id, now: opts.now ?? NOW, freshSession: opts.freshSession, backgroundTasks: opts.backgroundTasks, runningWorkers: opts.runningWorkers });
 }
 
 async function nudgeRows(agentId: string) {
   return getDb().select().from(agentTaskNudges).where(eq(agentTaskNudges.agentId, agentId));
 }
-
-test("flag off: send false, reason disabled, nothing recorded", async ({ seed }) => {
-  const fx = await fixture(seed, { flag: false });
-  await openTask(fx, { assignedBy: fx.ownerActor, assignedAt: ago(HOUR) });
-  assert.deepEqual(await remind(fx), { send: false, reason: "disabled", items: [], backlog: [], text: "" });
-  assert.deepEqual(await nudgeRows(fx.agent.id), []);
-});
-
-test("flag off, new session or compaction: the agent's todo / in_progress tasks listed as new session, rules point at the thread, nothing recorded", async ({ seed }) => {
-  const fx = await fixture(seed, { flag: false, onSince: null });
-  const todo = await openTask(fx, { title: "Rollout checklist", assignedBy: fx.ownerActor, assignedAt: ago(3 * HOUR) });
-  const doing = await openTask(fx, { title: "Fix the probe", status: "in_progress", assignedBy: fx.agentActor, assignedAt: ago(HOUR) });
-  await openTask(fx, { status: "in_review", assignedBy: fx.agentActor, assignedAt: ago(HOUR) });
-  await openTask(fx, { status: "done", assignedBy: fx.agentActor, assignedAt: ago(HOUR) });
-  await openTask(fx, { assignedBy: fx.ownerActor, assignedAt: ago(HOUR), assignee: fx.peerActor });
-
-  const fresh = await remind(fx, { freshSession: true });
-  assert.equal(fresh.send, true);
-  // Most recently updated first, as a resumed start lists them.
-  assert.deepEqual(fresh.items.map((item) => [item.taskNumber, item.status, item.reason, item.why]), [
-    [doing.taskNumber, "in_progress", "new_session", "new session"],
-    [todo.taskNumber, "todo", "new_session", "new session"],
-  ]);
-  assert.deepEqual(fresh.backlog, []);
-  assert.equal(fresh.rules, true);
-  const ref = `#${fx.channel.name}:#${doing.taskNumber}`;
-  assert.ok(fresh.text.startsWith(`[Raft task notice: 2 tasks are waiting on you.\n${ref} [in_progress] Fix the probe — new session\n`), fresh.text);
-  assert.ok(fresh.text.includes("- Won't be done: set it closed and say why in its thread."), fresh.text);
-  assert.ok(!fresh.text.includes("its conversation"), fresh.text);
-  assert.ok(!fresh.text.includes("backlog"), fresh.text);
-  assert.ok(!fresh.text.includes("more assigned to you"), fresh.text);
-
-  // Nothing recorded and no on-since set: the next new session lists them again; any other idle stays off.
-  assert.deepEqual(await nudgeRows(fx.agent.id), []);
-  assert.equal((await getDb().select({ n: sql<number>`count(*)::int` }).from(agentTaskNudgeSends).where(eq(agentTaskNudgeSends.agentId, fx.agent.id)))[0]?.n, 0);
-  const [server] = await getDb().select({ onSince: servers.taskV2OnSince }).from(servers).where(eq(servers.id, fx.server.id));
-  assert.equal(server?.onSince ?? null, null);
-  assert.equal((await remind(fx, { freshSession: true })).items.length, 2);
-  assert.equal((await remind(fx)).reason, "disabled");
-
-  // The Computer says the context already has the rules: the listing leaves them out.
-  const again = await computeIdleTaskReminder({ serverId: fx.server.id, agentId: fx.agent.id, now: NOW, freshSession: true, rulesShown: true });
-  assert.equal(again.rules, false);
-  assert.ok(!again.text.includes("For each task:"), again.text);
-});
-
-test("flag off, new session: five named, the rest counted with where to see them; none open is no_open_tasks", async ({ seed }) => {
-  const fx = await fixture(seed, { flag: false });
-  assert.deepEqual(await remind(fx, { freshSession: true }), { send: false, reason: "no_open_tasks", items: [], backlog: [], text: "" });
-  for (let i = 0; i < 7; i++) await openTask(fx, { assignedBy: fx.ownerActor, assignedAt: ago((i + 1) * HOUR) });
-  const fresh = await remind(fx, { freshSession: true });
-  assert.equal(fresh.items.length, 5);
-  assert.ok(fresh.text.startsWith("[Raft task notice: 5 tasks are waiting on you.\n"), fresh.text);
-  assert.ok(fresh.text.includes("\n…and 2 more assigned to you. To see them: raft task list --mine.\n"), fresh.text);
-});
 
 test("no open task assigned to the agent: no_open_tasks (others' and finished tasks are not listed)", async ({ seed }) => {
   const fx = await fixture(seed);
@@ -256,6 +196,35 @@ test("background tasks: news is still listed, and the notice says how many are r
   assert.ok(result.text.includes("You have 2 background tasks running; a task they are moving forward needs nothing now."));
 });
 
+test("Workers: a task a Worker holds (its conversation or the thread it was asked in) is never listed; untouched pauses; the notice names them; none left, no notice", async ({ seed }) => {
+  const fx = await fixture(seed);
+  const held = await openTask(fx, { title: "With w1", assignedBy: fx.ownerActor, assignedAt: ago(5 * MIN) });
+  const source = await createMessage(fx.channel.id, "user", fx.owner.id, "please look at the rollout");
+  const viaThread = await openTask(fx, { title: "Thread with w2", assignedBy: fx.ownerActor, assignedAt: ago(5 * MIN), sourceMessageId: source.id });
+  const workers = [
+    { name: "w1", object: `#${fx.channel.name}:#${held.taskNumber}` },
+    { name: "w2", object: `#${fx.channel.name}:${source.id.slice(0, 8)}` },
+  ];
+  // Every task with a Worker: nothing to remind of.
+  assert.equal((await remind(fx, { runningWorkers: workers })).reason, "no_change");
+  assert.deepEqual(await nudgeRows(fx.agent.id), [], "nothing recorded for them");
+  // Another task is news: listed, the held ones not, and the notice names the Workers.
+  const other = await openTask(fx, { title: "Other", assignedBy: fx.ownerActor, assignedAt: ago(5 * MIN) });
+  const result = await remind(fx, { runningWorkers: workers });
+  assert.equal(result.send, true);
+  assert.deepEqual(result.items.map((item) => item.taskNumber), [other.taskNumber]);
+  assert.ok(result.text.includes(`You have 2 Workers running (w1 on #${fx.channel.name}:#${held.taskNumber}, w2 on #${fx.channel.name}:${source.id.slice(0, 8)}); a task they are moving forward needs nothing now.`), result.text);
+  assert.ok(viaThread.taskNumber > 0);
+});
+
+test("Workers: untouched reminders pause while one runs, as for background tasks", async ({ seed }) => {
+  const fx = await fixture(seed);
+  const task = await openTask(fx, { title: "Long job", status: "in_progress", assignedBy: fx.agentActor, assignedAt: ago(5 * HOUR) });
+  await recordEvent(task.id, "status_changed", fx.agentActor, ago(3 * HOUR), { from: "todo", to: "in_progress" });
+  assert.equal((await remind(fx, { runningWorkers: [{ name: "w1", object: "#elsewhere:abcd1234" }] })).reason, "no_change");
+  assert.equal((await remind(fx)).items[0]?.reason, "stale", "listed once the Worker is gone");
+});
+
 test("new session: every open task listed once as new session; then back to change-based", async ({ seed }) => {
   const fx = await fixture(seed);
   const quiet = await openTask(fx, { status: "in_progress", assignedBy: fx.agentActor, assignedAt: ago(10 * MIN) });
@@ -274,9 +243,10 @@ test("new session: every open task listed once as new session; then back to chan
 
 test("at most three reminders an hour; a capped idle records nothing and the next hour sends", async ({ seed }) => {
   const fx = await fixture(seed);
-  // in_progress: none of them goes untouched (2h) within the test's hour.
+  // in_progress: none of them goes untouched (1h) within the capped hour.
+  const earlier: { taskNumber: number }[] = [];
   for (let i = 0; i < IDLE_TASK_REMINDER_HOURLY_CAP; i += 1) {
-    await openTask(fx, { status: "in_progress", assignedBy: fx.ownerActor, assignedAt: ago((10 - i) * MIN) });
+    earlier.push(await openTask(fx, { status: "in_progress", assignedBy: fx.ownerActor, assignedAt: ago((10 - i) * MIN) }));
     const sent = await remind(fx, { now: new Date(NOW.getTime() + i * MIN) });
     assert.equal(sent.send, true, `reminder ${i + 1}`);
     assert.equal(sent.items.length, 1, "only the new task");
@@ -289,7 +259,11 @@ test("at most three reminders an hour; a capped idle records nothing and the nex
 
   const later = await remind(fx, { now: new Date(NOW.getTime() + HOUR + 3 * MIN) });
   assert.equal(later.send, true);
-  assert.deepEqual(later.items.map((item) => item.taskNumber), [fourth.taskNumber]);
+  // The fourth is still news; the first three have now gone untouched past 1h.
+  assert.deepEqual(later.items.map((item) => [item.taskNumber, item.reason]).sort(), [
+    [fourth.taskNumber, "newly_assigned"],
+    ...earlier.map((task) => [task.taskNumber, "stale"]),
+  ].sort());
   const sends = await getDb().select().from(agentTaskNudgeSends).where(eq(agentTaskNudgeSends.agentId, fx.agent.id));
   assert.equal(sends.length, 1, "sends older than the hour are pruned");
 });
@@ -379,8 +353,8 @@ test("no assignee: a todo past 8h is listed once with who and why, on the known 
   assert.equal(first.send, true, JSON.stringify(first));
   assert.equal(first.items.length, 1);
   assert.equal(first.items[0]!.reason, "stale");
-  assert.equal(first.items[0]!.why, "no assignee, you created it (untouched for 9h)");
-  assert.ok(first.text.includes(`#${fx.channel.name}:#${task.taskNumber} [todo] Split-off work — no assignee, you created it (untouched for 9h)`));
+  assert.equal(first.items[0]!.why, "you created it, nobody took it (untouched for 9h)");
+  assert.ok(first.text.includes(`#${fx.channel.name}:#${task.taskNumber} [todo] Split-off work — you created it, nobody took it (untouched for 9h)`));
   assert.match(first.text, /^- Yours to do: claim it \(raft task claim\)\.$/m);
   assert.match(first.text, /^- For someone else: assign it to them with why as the reason \(raft task assign "#channel:#N" @who --reason /m);
   assert.match(first.text, /^- Won't be done: set it closed/m);
@@ -395,12 +369,12 @@ test("no assignee: a todo past 8h is listed once with who and why, on the known 
   assert.deepEqual(await remind(fx, { now: new Date(NOW.getTime() + MIN) }), { send: false, reason: "no_change", items: [], backlog: [], text: "" });
   const nextDay = await remind(fx, { now: new Date(NOW.getTime() + 15 * HOUR + MIN) });
   assert.equal(nextDay.send, true, "the next threshold is a day from the clock's start");
-  assert.equal(nextDay.items[0]!.why, "no assignee, you created it (untouched for 24h)");
+  assert.equal(nextDay.items[0]!.why, "you created it, nobody took it (untouched for 24h)");
 });
 
-test("no assignee: in_progress goes at 2h; in_review (a legacy status), parked and finished tasks are left out", async ({ seed }) => {
+test("no assignee: in_progress goes at 1h; in_review (a legacy status), parked and finished tasks are left out", async ({ seed }) => {
   const fx = await fixture(seed);
-  await unassignedTask(fx, { status: "in_progress", createdAt: ago(HOUR) });
+  await unassignedTask(fx, { status: "in_progress", createdAt: ago(50 * MIN) });
   assert.equal((await remind(fx)).reason, "no_open_tasks");
   const due = await unassignedTask(fx, { status: "in_progress", createdAt: ago(3 * HOUR) });
   await unassignedTask(fx, { status: "in_review", createdAt: ago(3 * 24 * HOUR) });
@@ -409,7 +383,7 @@ test("no assignee: in_progress goes at 2h; in_review (a legacy status), parked a
   await unassignedTask(fx, { status: "closed", createdAt: ago(3 * 24 * HOUR) });
   const listed = await remind(fx);
   assert.deepEqual(listed.items.map((item) => item.taskNumber), [due.taskNumber]);
-  assert.equal(listed.items[0]!.why, "no assignee, you created it (untouched for 3h)");
+  assert.equal(listed.items[0]!.why, "you created it, nobody took it (untouched for 3h)");
 });
 
 test("no assignee: only the creator, and only an agent creator: a person's tasks and another agent's are not chased", async ({ seed }) => {
@@ -464,6 +438,20 @@ test("no assignee: not where it has no exit: an archived channel, or one the age
   assert.equal((await remind(fx)).reason, "no_open_tasks");
 });
 
+test("assigned: not on an archived channel either (its writes are refused, so the task could never move); unarchived, it is listed again", async ({ seed }) => {
+  const fx = await fixture(seed);
+  const archived = await seed.channel({ server: fx.server, members: [fx.owner] });
+  await addAgent(archived.id, fx.agent.id);
+  const task = await openTask(fx, { status: "in_progress", assignedBy: fx.ownerActor, assignedAt: ago(3 * 24 * HOUR), channelId: archived.id });
+  await getDb().update(channels).set({ archivedAt: ago(HOUR) }).where(eq(channels.id, archived.id));
+  assert.equal((await remind(fx)).reason, "no_open_tasks");
+
+  await getDb().update(channels).set({ archivedAt: null }).where(eq(channels.id, archived.id));
+  const result = await remind(fx);
+  assert.equal(result.send, true, JSON.stringify(result));
+  assert.deepEqual(result.items.map((item) => item.taskNumber), [task.taskNumber]);
+});
+
 test("no assignee: a stopped or a deleted creator gets nothing", async ({ seed }) => {
   const stopped = await fixture(seed);
   await unassignedTask(stopped, { createdAt: ago(3 * 24 * HOUR) });
@@ -490,7 +478,7 @@ test("no assignee: the creator's own action resets the clock, though it does not
   const later = await remind(fx, { now: new Date(NOW.getTime() + 7 * HOUR) });
   assert.equal(later.send, true, JSON.stringify(later));
   assert.equal(later.items.length, 3);
-  for (const item of later.items) assert.equal(item.why, "no assignee, you created it (untouched for 8h)");
+  for (const item of later.items) assert.equal(item.why, "you created it, nobody took it (untouched for 8h)");
 });
 
 test("no assignee: someone else replying is no reminder by itself and does not reset the clock", async ({ seed }) => {
@@ -500,7 +488,7 @@ test("no assignee: someone else replying is no reminder by itself and does not r
   assert.equal((await remind(fx)).reason, "no_open_tasks");
   const due = await remind(fx, { now: new Date(NOW.getTime() + HOUR) });
   assert.equal(due.items[0]!.reason, "stale");
-  assert.equal(due.items[0]!.why, "no assignee, you created it (untouched for 8h)");
+  assert.equal(due.items[0]!.why, "you created it, nobody took it (untouched for 8h)");
 });
 
 test("no assignee: released by someone after days, its clock starts at the release", async ({ seed }) => {
@@ -510,7 +498,7 @@ test("no assignee: released by someone after days, its clock starts at the relea
   await recordEvent(task.id, "assignee_changed", fx.peerActor, ago(HOUR), { assigneeType: null, assigneeId: null, previousAssigneeType: "agent", previousAssigneeId: fx.peer.id });
   assert.equal((await remind(fx)).reason, "no_open_tasks");
   const due = await remind(fx, { now: new Date(NOW.getTime() + 7 * HOUR) });
-  assert.equal(due.items[0]!.why, "no assignee, you created it (untouched for 8h)");
+  assert.equal(due.items[0]!.why, "you created it, nobody took it (untouched for 8h)");
 });
 
 test("no assignee: a new session lists every assigned task, not a task with no assignee for being one; only an unreminded threshold lists it", async ({ seed }) => {
@@ -525,7 +513,7 @@ test("no assignee: a new session lists every assigned task, not a task with no a
   assert.equal(fresh.items.length, 2);
   assert.equal(byNumber.get(assigned.taskNumber)?.reason, "new_session");
   assert.equal(byNumber.get(old.taskNumber)?.reason, "stale", "its 8h threshold, not the session");
-  assert.equal(byNumber.get(old.taskNumber)?.why, "no assignee, you created it (untouched for 9h)");
+  assert.equal(byNumber.get(old.taskNumber)?.why, "you created it, nobody took it (untouched for 9h)");
   assert.ok(fresh.text.includes("For each other task:"));
   assert.equal((await remind(fx)).reason, "no_change", "the threshold it crossed is not reminded again");
 
@@ -552,8 +540,8 @@ test("no assignee: at most 10 in a notice, longest untouched first, the rest cou
   const first = await remind(fx);
   assert.equal(first.items.length, IDLE_TASK_REMINDER_MAX_UNASSIGNED_PER_NOTICE);
   assert.deepEqual(first.items.map((item) => item.taskNumber).sort((a, b) => a - b), created.slice(0, 10).map((task) => task.taskNumber).sort((a, b) => a - b));
-  assert.ok(first.text.includes(`…and 2 more with no assignee that you created, in later notices. To see them now: raft task list --target <board> (#${fx.channel.name}).`), first.text);
-  assert.ok(first.text.startsWith("[Raft task notice: 10 tasks are waiting on you.\n"));
+  assert.ok(first.text.includes(`…and 2 more you created that nobody took, in later notices. To see them now: raft task list --target <board> (#${fx.channel.name}).`), first.text);
+  assert.ok(first.text.startsWith("[Raft task notice: 10 tasks you created have no assignee.\n"));
   assert.equal((await nudgeRows(fx.agent.id)).length, 10, "only what was listed is recorded");
 
   // The hourly cap holds the rest back, and records nothing.
@@ -563,7 +551,7 @@ test("no assignee: at most 10 in a notice, longest untouched first, the rest cou
 
   const second = await remind(fx, { now: new Date(NOW.getTime() + HOUR) });
   assert.deepEqual(second.items.map((item) => item.taskNumber).sort((a, b) => a - b), created.slice(10).map((task) => task.taskNumber).sort((a, b) => a - b));
-  assert.doesNotMatch(second.text, /more with no assignee/);
+  assert.doesNotMatch(second.text, /more you created that nobody took/);
   assert.equal((await nudgeRows(fx.agent.id)).length, 12);
   assert.equal((await remind(fx, { now: new Date(NOW.getTime() + HOUR + MIN) })).reason, "no_change");
 });
@@ -575,7 +563,7 @@ test("no assignee: the limit does not hold back assigned tasks", async ({ seed }
   const notice = await remind(fx);
   assert.equal(notice.items.length, 11);
   assert.ok(notice.items.some((item) => item.taskNumber === assigned.taskNumber && item.reason === "newly_assigned"));
-  assert.ok(notice.text.includes("…and 1 more with no assignee"));
+  assert.ok(notice.text.includes("…and 1 more you created that nobody took"));
 });
 
 test("no assignee: past its threshold and already reminded, it still counts as open outside a new session: no_change, not no_open_tasks", async ({ seed }) => {
@@ -709,25 +697,13 @@ test("on since: a task created since is chased as before; a task with no assigne
   assert.deepEqual(result.items.map((item) => item.taskNumber), [fresh.taskNumber]);
 });
 
-test("on since: set once, when the reminder first finds task v2 on; off and on again keeps the first value", async ({ seed }) => {
-  const fx = await fixture(seed, { flag: false, onSince: null });
+test("on since: set once, by the reminder's first run; later runs keep the first value", async ({ seed }) => {
+  const fx = await fixture(seed, { onSince: null });
   const readSince = async () => (await getDb().select({ since: servers.taskV2OnSince }).from(servers).where(eq(servers.id, fx.server.id)))[0]!.since;
 
-  assert.equal((await remind(fx)).reason, "disabled");
-  assert.equal(await readSince(), null, "not while the flag is off");
-
-  await enableTaskV2ConversationsForServer(fx.server.id);
   const first = ago(3 * HOUR);
   await remind(fx, { now: first });
   assert.equal(new Date((await readSince())!).toISOString(), first.toISOString());
-
-  // Off for this server only: its allow rule goes.
-  await getDb().delete(featureFlagRules).where(and(
-    eq(featureFlagRules.flagKey, TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY),
-    sql`${featureFlagRules.values} @> ${JSON.stringify([fx.server.id])}::jsonb`,
-  ));
-  assert.equal((await remind(fx)).reason, "disabled");
-  await enableTaskV2ConversationsForServer(fx.server.id);
   await remind(fx, { now: ago(HOUR) });
   assert.equal(new Date((await readSince())!).toISOString(), first.toISOString(), "the first value stays");
 

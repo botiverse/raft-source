@@ -51,6 +51,7 @@ export { SLACK_BRIDGE_REQUIRED_BOT_SCOPES } from "../services/slackBridgeProduct
 
 import { UUID_RE as UUID_PATTERN } from "../lib/messageId";
 import { addTraceEvent } from "../tracing/semanticTrace";
+import { refuse, type RefusalInput } from "../lib/refusal";
 import {
   clearOAuthBrowserBindingCookie,
   oauthBrowserBindingCookie,
@@ -60,6 +61,12 @@ import {
 const OAUTH_CODE_MAX_LENGTH = 4_096;
 const OAUTH_STATE_MAX_LENGTH = 1_024;
 const OAUTH_LEASE_AUDIENCE = "slack-oauth-exchange";
+
+/** Saving and removing pairs refuse a malformed list the same way. */
+const SLACK_BRIDGE_CHANNEL_PAIRS_INVALID_REFUSAL: RefusalInput = {
+  code: "slack_bridge_channel_pairs_invalid",
+  error: "The channel pairs in this request are not valid: send 1 to 500 pairs, each with one Raft channel and one Slack channel (and the pair's binding epoch when removing it), with no channel used twice.",
+};
 
 type SlackIngressDeliveryObservation = "initial" | "retry";
 type SlackIngressOutcome =
@@ -352,9 +359,9 @@ function unavailable(res: Response): void {
 
 function launchDisabled(res: Response): void {
   noStore(res);
-  res.status(403).json({
-    ok: false,
+  refuse(res, 403, {
     code: "slack_bridge_disabled",
+    error: "The Slack bridge is not turned on for this server.",
   });
 }
 
@@ -380,6 +387,26 @@ function sendProvisioningResponse(value: unknown, res: Response): void {
   res.status(200).json(parsed.data);
 }
 
+/**
+ * Raft's own sentence for a provisioning refusal, by code and pairing reason. The
+ * error's message is not sent: it can carry Slack's text.
+ */
+const WORKSPACE_MISMATCH_SENTENCE = "You selected another Slack workspace. Reauthorize the connected workspace, or disconnect it before switching.";
+const CONTROL_PLANE_SENTENCES: Record<ExternalAppControlPlaneError["code"], string> = {
+  external_app_not_authorized: "You no longer have permission to update this Slack connection, or it was disconnected. Refresh to see its current state.",
+  external_app_invalid_state: "The Slack connection isn't ready for this change. Refresh its status and try again.",
+  external_app_install_conflict: "This Slack connection changed while you were editing it. Refresh, then try again.",
+  external_app_workspace_mismatch: WORKSPACE_MISMATCH_SENTENCE,
+  external_app_scope_mismatch: "The Slack app's permissions changed. Reauthorize the connection and try again.",
+  external_app_persist_failed: "Raft couldn't save this Slack bridge change. Try again in a moment.",
+};
+const PAIRING_REASON_SENTENCES: Record<NonNullable<ExternalAppControlPlaneError["reason"]>, string> = {
+  privacy_mismatch: "Pair a public Raft channel with a public Slack channel, or a private channel with a private one.",
+  not_member: "Invite the Raft app to the selected Slack channel, then refresh and try again.",
+  channel_unavailable: "A selected channel is no longer available. Refresh the channel list and choose again.",
+  provider_unavailable: "Slack's channel list couldn't be loaded. Refresh again in a moment.",
+};
+
 function controlPlaneError(error: ExternalAppControlPlaneError, res: Response): void {
   const status = error.code === "external_app_not_authorized"
     ? 403
@@ -395,10 +422,11 @@ function controlPlaneError(error: ExternalAppControlPlaneError, res: Response): 
     ...(error.reason ? { reason: error.reason } : {}),
   });
   noStore(res);
-  res.status(status).json({ ok: false, code: error.code, ...(error.reason ? { reason: error.reason } : {}),
-    ...(error.code === "external_app_workspace_mismatch" ? {
-      message: "You selected another Slack workspace. Reauthorize the connected workspace, or disconnect it before switching.",
-    } : {}),
+  const sentence = (error.code === "external_app_invalid_state" && error.reason ? PAIRING_REASON_SENTENCES[error.reason] : undefined)
+    ?? CONTROL_PLANE_SENTENCES[error.code];
+  // The provisioning body keeps its own fields (`ok`, `reason`, and `message` for older clients), so not refuse().
+  res.status(status).json({ ok: false, code: error.code, error: sentence, ...(error.reason ? { reason: error.reason } : {}),
+    ...(error.code === "external_app_workspace_mismatch" ? { message: WORKSPACE_MISMATCH_SENTENCE } : {}),
   });
 }
 
@@ -423,7 +451,10 @@ async function handleProvisioningOperation(
   }
   if (!req.userId || !req.serverId) {
     noStore(res);
-    res.status(400).json({ ok: false, code: "slack_bridge_provisioning_invalid" });
+    refuse(res, 400, {
+      code: "slack_bridge_provisioning_invalid",
+      error: "This request is not tied to a signed-in user and a server: send it from a server you are signed in to.",
+    });
     return;
   }
   if (
@@ -550,7 +581,10 @@ function redirectOAuthProviderRejection(
 ): void {
   if (!completionRedirectUri) {
     noStore(res);
-    res.status(400).json({ ok: false, code: "slack_oauth_provider_rejected" });
+    refuse(res, 400, {
+      code: "slack_oauth_provider_rejected",
+      error: "Slack did not finish the sign-in. Start connecting Slack again from the server's settings.",
+    });
     return;
   }
   const redirect = new URL(completionRedirectUri);
@@ -610,7 +644,7 @@ export function createSlackBridgeRouteHandlers(
     const parsed = slackBridgeChannelPairsRequestSchema.safeParse(req.body);
     if (!parsed.success) {
       noStore(res);
-      res.status(400).json({ ok: false, code: "slack_bridge_channel_pairs_invalid" });
+      refuse(res, 400, SLACK_BRIDGE_CHANNEL_PAIRS_INVALID_REFUSAL);
       return;
     }
     await handleProvisioningOperation(req, res, dependencies, (controlPlane, authority) =>
@@ -621,7 +655,7 @@ export function createSlackBridgeRouteHandlers(
     const parsed = slackBridgeChannelPairRemovalsRequestSchema.safeParse(req.body);
     if (!parsed.success) {
       noStore(res);
-      res.status(400).json({ ok: false, code: "slack_bridge_channel_pairs_invalid" });
+      refuse(res, 400, SLACK_BRIDGE_CHANNEL_PAIRS_INVALID_REFUSAL);
       return;
     }
     await handleProvisioningOperation(req, res, dependencies, (controlPlane, authority) =>
@@ -634,7 +668,10 @@ export function createSlackBridgeRouteHandlers(
     const parsed = slackBridgeDisconnectRequestSchema.safeParse(req.body);
     if (!parsed.success) {
       noStore(res);
-      res.status(400).json({ ok: false, code: "slack_bridge_disconnect_invalid" });
+      refuse(res, 400, {
+        code: "slack_bridge_disconnect_invalid",
+        error: "The disconnect request is not valid: send only the expected connection epoch, as a positive whole number.",
+      });
       return;
     }
     await handleProvisioningOperation(req, res, dependencies, (controlPlane, authority) =>
@@ -662,7 +699,10 @@ export function createSlackBridgeRouteHandlers(
     const expectedProviderAttempts = positiveInteger(body.expectedProviderAttempts);
     if (!expectedProviderAttempts || !bindingId || !deliveryId || !bindingEpoch || body.duplicateRiskAcknowledged !== true) {
       noStore(res);
-      res.status(400).json({ ok: false, code: "slack_delivery_retry_invalid" });
+      refuse(res, 400, {
+        code: "slack_delivery_retry_invalid",
+        error: "The delivery retry request is not valid: it needs the binding ID and delivery ID as UUIDs, the binding epoch and expected provider attempts as positive whole numbers, and the duplicate risk acknowledged.",
+      });
       return;
     }
     await handleProvisioningOperation(req, res, dependencies, (controlPlane, authority) => {
@@ -680,7 +720,10 @@ export function createSlackBridgeRouteHandlers(
     if (!bindingId || !bindingEpoch || ("eventId" in body && !eventId) || ("reason" in body && !reason)
       || (!!eventId === !!reason)) {
       noStore(res);
-      res.status(400).json({ ok: false, code: "slack_inbound_replay_invalid" });
+      refuse(res, 400, {
+        code: "slack_inbound_replay_invalid",
+        error: "The inbound replay request is not valid: it needs the binding ID as a UUID, the binding epoch as a positive whole number, and exactly one of an event ID (a UUID) or a reason (lowercase letters, digits and underscores, starting with a letter).",
+      });
       return;
     }
     await handleProvisioningOperation(req, res, dependencies, (controlPlane, authority) => {
@@ -706,7 +749,10 @@ export function createSlackBridgeRouteHandlers(
     const grantEpoch = positiveInteger(body.grantEpoch);
     if (!req.userId || !req.serverId || !registrationId || !serverGrantId || !grantEpoch) {
       noStore(res);
-      res.status(400).json({ ok: false, code: "slack_oauth_start_invalid" });
+      refuse(res, 400, {
+        code: "slack_oauth_start_invalid",
+        error: "The Slack sign-in can't start: it needs a signed-in user on a server, the registration and server grant IDs as UUIDs, and the grant epoch as a positive whole number.",
+      });
       return;
     }
     if (!await launchEnabled(dependencies, req.serverId, now)) {
@@ -766,7 +812,10 @@ export function createSlackBridgeRouteHandlers(
     if (state) res.append("Set-Cookie", clearOAuthBrowserBindingCookie(slackOAuthBinding(dependencies), state));
     if (!now || !state) {
       noStore(res);
-      res.status(400).json({ ok: false, code: "slack_oauth_callback_invalid" });
+      refuse(res, 400, {
+        code: "slack_oauth_callback_invalid",
+        error: "This Slack sign-in link is incomplete or has expired. Start connecting Slack again from the server's settings.",
+      });
       return;
     }
 
@@ -792,7 +841,10 @@ export function createSlackBridgeRouteHandlers(
     if (!oauthCallbackIsBound(slackOAuthBinding(dependencies), req.headers.cookie, state)) {
       await fenceUnknown(claimed.attemptId);
       noStore(res);
-      res.status(400).json({ ok: false, code: "slack_oauth_callback_unbound" });
+      refuse(res, 400, {
+        code: "slack_oauth_callback_unbound",
+        error: "This Slack sign-in was started in another browser. Finish it there, or start connecting Slack again from the server's settings.",
+      });
       return;
     }
 

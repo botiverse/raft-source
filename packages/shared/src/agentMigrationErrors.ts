@@ -56,8 +56,27 @@ export const AGENT_MIGRATION_USER_ERROR_CODES = [
   "TARGET_COMPUTER_MATCHES_SOURCE",
   "COMPUTER_CAPABILITY_INSUFFICIENT",
   "TARGET_COMPUTER_OFFLINE",
+  /** The agent's current (source) Computer is offline; checked before its migration transport, so an offline source is not reported as needing an update. */
+  "SOURCE_COMPUTER_OFFLINE",
   /** task #1268: the target is still detecting (or never probed) the agent's runtime; retryable. */
   "TARGET_RUNTIME_DETECTION_PENDING",
+  /**
+   * #proj-raft-computer:#135: the target Computer's preflight says the agent's
+   * runtime could not answer there (needs a sign-in, its login was rejected,
+   * or its usage limit is reached). Only to a client that declared it reads
+   * preflight (`preflight: "v1"`); nothing was written, the agent keeps
+   * running where it is. `details`: MigrationTargetRuntimeNotReadyDetails.
+   * The person may send the start again with `preflightOverride: true`.
+   */
+  "TARGET_RUNTIME_NOT_READY",
+  /**
+   * A start's `leaveOut` (paths the person chose to leave out) is malformed or
+   * names something a migration always brings (MEMORY.md, notes/; see
+   * agentMigrationLeaveOutProblem). `details`: `{ path, problem }`. Nothing was written.
+   */
+  "MIGRATION_LEAVE_OUT_INVALID",
+  /** A start's `leaveOut` for a source Computer too old to apply it (no AGENT_MIGRATION_SOURCE_USER_IGNORE_CAPABILITY), or a move to the cloud. */
+  "MIGRATION_LEAVE_OUT_UNSUPPORTED",
   "MIGRATION_ALREADY_IN_PROGRESS",
   "MIGRATION_PRO_PLAN_REQUIRED",
   "MIGRATION_TRANSPORT_NOT_PROVISIONED",
@@ -75,6 +94,10 @@ export const AGENT_MIGRATION_USER_ERROR_CODES = [
   "HOSTED_IMPORT_MEMORY_UNIMPORTABLE",
   /** A hosted migration that already switched cannot be canceled: the agent runs at the provider. */
   "MIGRATION_NOT_CANCELABLE",
+  /** Dismiss named a migration that is no longer the agent's latest (a newer one started). */
+  "MIGRATION_SUPERSEDED",
+  /** Dismiss named a migration whose card cannot be closed: still running, completed, canceled, a move to the cloud, or a cancel that needs attention. */
+  "MIGRATION_NOT_DISMISSIBLE",
   ...AGENT_MIGRATION_TERMINAL_FAILURE_CODES,
   "MIGRATION_REF_INVALID",
   "MIGRATION_REVISION_INVALID",
@@ -84,6 +107,7 @@ export const AGENT_MIGRATION_USER_ERROR_CODES = [
   "MIGRATION_CANCEL_FAILED",
   "MIGRATION_START_FAILED",
   "MIGRATION_STATUS_FAILED",
+  "MIGRATION_DISMISS_FAILED",
 ] as const;
 
 export type AgentMigrationUserErrorCode = (typeof AGENT_MIGRATION_USER_ERROR_CODES)[number];

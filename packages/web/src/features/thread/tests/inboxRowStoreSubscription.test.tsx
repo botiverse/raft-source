@@ -61,7 +61,7 @@ test("a patch to another channel or agent does not re-render the row; one to its
     <MemoryRouter>
       <TestIntlProvider>
         <Profiler id="row" onRender={() => { renders += 1; }}>
-          <InboxRow item={ITEM} filter="all" searchQuery="" taskV2={false} onOpen={noop} onDone={noop} onContextMenu={noop} onLongPress={noop} />
+          <InboxRow item={ITEM} filter="all" searchQuery="" onOpen={noop} onDone={noop} onContextMenu={noop} onLongPress={noop} />
         </Profiler>
       </TestIntlProvider>
     </MemoryRouter>,

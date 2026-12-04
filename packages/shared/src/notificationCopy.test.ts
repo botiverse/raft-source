@@ -34,6 +34,13 @@ test("notification copy: key sets 1 and 2 are the redacted-preview keys, as befo
   ]);
   assert.deepEqual(inSet(2), KEYS.filter((key) => key.startsWith("push.preview.")).sort());
   assert.deepEqual(inSet(NOTIFICATION_KEY_SET_LATEST), [...KEYS].sort());
+  const lounge = KEYS.filter((key) => key.includes("lounge")).sort();
+  // Set 4 (the App permission update notice) is new: an app that ships set 3 gets those parts as English.
+  assert.deepEqual(KEYS.filter((key) => !notificationCopyKeyInSet(key, 3)).sort(), KEYS.filter((key) => key.includes(".app_permission_update") || lounge.includes(key)).sort());
+  assert.equal(notificationCopyKeyInSet("push.title.app_permission_update", 3), false);
+  // Set 5 (the Agent Lounge labels) is new: an app that ships set 4 gets those parts as English.
+  assert.deepEqual(KEYS.filter((key) => !notificationCopyKeyInSet(key, 4)).sort(), lounge);
+  assert.deepEqual(lounge, ["push.subtitle.lounge", "push.subtitle.lounge_server", "push.title.lounge", "push.title.task_in_lounge", "push.title.thread_in_lounge"]);
   assert.equal(notificationCopyKeyInSet("push.title.unknown", 99), false);
   assert.equal(isNotificationCopyKey("push.title.thread"), true);
   assert.equal(isNotificationCopyKey("toString"), false);

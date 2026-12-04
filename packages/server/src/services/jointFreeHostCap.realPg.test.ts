@@ -11,7 +11,8 @@ import * as schema from "../db/schema";
 import { servers, users } from "../db/schema";
 import { openTestApp as startTestApp } from "../test/integration/app";
 import { acceptJointChannelInvite, createJointChannel } from "./channelService";
-import { countHostedJointChannels, JointChannelLimitError } from "./jointChannelLimitService";
+import { countHostedJointChannels } from "./jointChannelLimitService";
+import { ExternalChannelLimitError } from "./externalChannelLimitService";
 import { createServer as createServerService } from "./serverService";
 
 // A free server may host one joint another server has joined. The check runs
@@ -130,8 +131,12 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
       const [xOutcome, yOutcome] = await Promise.all([xAccept, yAccept]);
       assert.equal(xOutcome.ok, true, `X's accept failed: ${!xOutcome.ok && String(xOutcome.error)}`);
       assert.equal(yOutcome.ok, false, `Y got in too (Y ${yState} while X was uncommitted)`);
+      // Both accepts take the host's admission lock first, so Y decides after X
+      // commits: the host's external channel rule refuses it
+      // (assertJointHostCanConnect; the Free hosting limit is retired).
       assert.ok(
-        !yOutcome.ok && yOutcome.error instanceof JointChannelLimitError && yOutcome.error.code === "joint_channel_free_limit_reached",
+        !yOutcome.ok && yOutcome.error instanceof ExternalChannelLimitError && yOutcome.error.code === "free_external_limit"
+          && yOutcome.error.limitSide === "host",
         `Y was rejected with the wrong error: ${!yOutcome.ok && String(yOutcome.error)}`,
       );
       assert.equal(await countHostedJointChannels(getDb(), host.server.id), 1);

@@ -1,54 +1,85 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { RefObject } from "react";
 
-import { useShortcutLayer } from "../../features/shortcuts";
-import { useOwnerDocument, viewOf } from "../../utils/ownerDocument";
+import { isModalLayerOpen, useShortcutLayer } from "../../features/shortcuts";
+import { onExternalLeave } from "../../utils/externalLeave";
+import { docOf, isElementNode, useOwnerDocument } from "../../utils/ownerDocument";
 import { createDismissLayer } from "./artifactDismissLayer";
-import type { Dismissable, DismissBy } from "./artifactDismissLayer";
-import { guessPagePresses, handFocusBack, onPageSignal } from "./artifactPageSignals";
+import type { Dismissable, DismissBy, DismissLayer } from "./artifactDismissLayer";
+import { dismissPolicy, surfaceEntry } from "./artifactDismissSurfaces";
+import type { DismissableInstance } from "./artifactDismissSurfaces";
+import { dismissalHearsLeave, isArtifactFrame } from "./artifactPageSignals";
 
 /**
- * The dismissal layer (artifactDismissLayer: the rule and who is open) and what it hears, wired while
- * anything is open: a click anywhere in the document a card is open in (for what is drawn in the
- * page's flow), and the Artifact's page (artifactPageSignals). One for the app: cards of Raft's are
- * one at a time across it, and the page's signals are heard once. Each document with a card open is
- * wired on its own: the main window's, or an object window's (#337 PR3), whose clicks and blur never
- * reach the main window's.
+ * The dismissal layers (artifactDismissLayer: the rule and who is open) and what they hear:
+ * - While anything is open in a document: a click anywhere in that document (for what is drawn in
+ *   the page's flow), and external Esc from that window's Artifact page (`onExternalLeave`,
+ *   subscribed per open surface so newest-first closes whichever card or popover opened last).
+ * - Always, once this module is loaded: external presses (`onExternalLeave`, `leave.kind ===
+ *   "press"`), routed by `leave`'s own document to that window's layer whether anything is open on
+ *   it now or not — so after a blank-ground press closes the last card (including when its
+ *   `onPress` arrives after a Popover's `blur` unmount), a subsequent press on that marker within
+ *   `SAME_MARK_MS` still reaches `externalPress()` and clears `closedByExternalPress` before
+ *   `activated` arrives.
+ * No listener here is on a window: a press in the page is the page's own report, and the one blur
+ * that still counts is the one a raft-ui Popover hears itself (`change`, below). One layer per
+ * document: the main window's, or an object window's (#337 PR3), whose clicks and leaves never
+ * reach another window's layer.
  */
-export const artifactDismissLayer = createDismissLayer();
+const layers = new WeakMap<Document, DismissLayer>();
+
+/** The dismissal layer of `doc`'s window, made the first time it is asked for. */
+export function dismissLayerOf(doc: Document): DismissLayer {
+  let layer = layers.get(doc);
+  if (!layer) {
+    layer = createDismissLayer();
+    layers.set(doc, layer);
+  }
+  return layer;
+}
+
+// Persistent across closes: a layer outlives its open surfaces, so every external press in a
+// window's page reaches that window's layer even when nothing is open on it now.
+onExternalLeave((leave) => {
+  if (leave.kind !== "press" || !dismissalHearsLeave(leave)) return false;
+  // The window the page is drawn in: its frame's document, else the window the producer names.
+  const targetDoc = docOf(leave.host ?? leave.view);
+  if (isModalLayerOpen(targetDoc)) return false;
+  layers.get(targetDoc)?.externalPress();
+  return false;
+});
 
 /** The documents wired, each with how many open things are in it. */
 const wiredDocuments = new Map<Document, { count: number; unwire: () => void }>();
-let open = 0;
-let offPage: (() => void) | null = null;
 
-function wireDocument(doc: Document): () => void {
-  const pressed = (event: MouseEvent) => artifactDismissLayer.press(event);
+function wireDocument(doc: Document, layer: DismissLayer): () => void {
+  const pressed = (event: MouseEvent) => layer.press(event);
   // A click, not the pointer going down: closing a card moves what is under the pointer (the
   // margin's cards re-place), and the press would then end on something else and click nothing.
   doc.addEventListener("click", pressed, true);
-  const stopGuessing = guessPagePresses(viewOf(doc));
-  return () => {
-    doc.removeEventListener("click", pressed, true);
-    stopGuessing();
-  };
+  return () => doc.removeEventListener("click", pressed, true);
 }
 
-function addDismissable(entry: DismissableOptions, doc: Document): () => void {
-  // Today's way to hear the next press in the page (artifactPageSignals): the focus back from its frame.
-  const left = entry.handsFocusBack ? handFocusBack(doc) : null;
-  if (left && entry.leftFrame) entry.leftFrame.current = left;
-  const remove = artifactDismissLayer.add(entry);
+/**
+ * Put one open surface's entry on the layer of `doc` (the document it is drawn in), wiring what
+ * that layer hears while anything is open. Returns its removal. What useDismissable does as it
+ * opens (and tests, without React).
+ */
+export function openDismissable(entry: Dismissable, doc: Document): () => void {
+  const layer = dismissLayerOf(doc);
+  const remove = layer.add(entry);
   const wired = wiredDocuments.get(doc);
   if (wired) wired.count += 1;
-  else wiredDocuments.set(doc, { count: 1, unwire: wireDocument(doc) });
-  open += 1;
-  offPage ??= onPageSignal((signal) => {
-    if (signal === "escape") return artifactDismissLayer.pageEscape();
-    artifactDismissLayer.pagePress();
-    return true;
+  else wiredDocuments.set(doc, { count: 1, unwire: wireDocument(doc, layer) });
+  const offEscape = onExternalLeave((leave) => {
+    if (leave.kind !== "escape" || !dismissalHearsLeave(leave)) return false;
+    if (docOf(leave.host ?? leave.view) !== doc || isModalLayerOpen(doc)) return false;
+    return layer.externalEscape();
   });
+  let closed = false;
   return () => {
+    if (closed) return;
+    closed = true;
+    offEscape();
     remove();
     const own = wiredDocuments.get(doc);
     if (own) {
@@ -58,30 +89,17 @@ function addDismissable(entry: DismissableOptions, doc: Document): () => void {
         wiredDocuments.delete(doc);
       }
     }
-    open -= 1;
-    if (open > 0) return;
-    offPage?.();
-    offPage = null;
   };
 }
 
-/** A marker's `activated` that only repeats the press that just closed its card (ArtifactFrame). */
-export const sameMarkAgain = (mark: string) => artifactDismissLayer.sameMarkAgain(mark);
+/**
+ * A marker's `activated` that only repeats the press that just closed its card (ArtifactFrame).
+ * `doc`: the document the Artifact's frame is drawn in.
+ */
+export const sameMarkAgain = (mark: string, doc: Document) => layers.get(doc)?.sameMarkAgain(mark) ?? false;
 
-/** Raft's own Esc, taken by nothing under the focus: closes the card on top (the surface's key handler). */
-export const escapeTopCard = (event: Event) => artifactDismissLayer.escape(event);
-
-export interface DismissableOptions extends Dismissable {
-  /**
-   * Whether the focus is taken back from the Artifact's frame as it opens, so Esc is heard in Raft
-   * and, for what hears one, the next press in the page (artifactPageSignals `handFocusBack`).
-   * Never for a box the page's own button opened: the focus stays where the person had it (Tenny,
-   * #11389).
-   */
-  handsFocusBack?: boolean;
-  /** Set to the frame the focus was handed back from (`handsFocusBack`): where Esc may give it back. */
-  leftFrame?: RefObject<HTMLIFrameElement | null>;
-}
+/** Raft's own Esc, taken by nothing under the focus: closes the card on top of its window's layer (the surface's key handler). */
+export const escapeTopCard = (event: Event) => layers.get(docOf(event.target))?.escape(event) ?? false;
 
 export interface DismissableHandle {
   /** A raft-ui Popover's or Drawer's `onOpenChange`: Esc and a press outside go through the rule, its other ways out close it. */
@@ -91,46 +109,51 @@ export interface DismissableHandle {
 }
 
 /**
- * One card, box or bar on the dismissal layer while `open` (artifactDismissLayer has the rule).
- * The component keeps what it alone knows: how to close (`close`, told what closed it), and where
- * it is drawn (`element`). It never listens for a press outside or reads the page itself.
+ * One card, box or bar on the dismissal layer while `open` (artifactDismissLayer has the rule,
+ * artifactDismissSurfaces each surface's policy). The component names its `surface` and keeps
+ * what it alone knows: how to close (`close`, told what closed it), and where it is drawn
+ * (`element`). It never listens for a press outside or reads the page itself.
  */
-export function useDismissable(isOpen: boolean, options: DismissableOptions): DismissableHandle {
+export function useDismissable(isOpen: boolean, options: DismissableInstance): DismissableHandle {
   const latest = useRef(options);
   useEffect(() => {
     latest.current = options;
   });
-  const [entry] = useState<DismissableOptions>(() => ({
-    element: () => latest.current.element(),
-    close: (by, event) => latest.current.close(by, event),
-    get card() { return latest.current.card; },
-    get mark() { return latest.current.mark; },
-    get presses() { return latest.current.presses; },
-    get inFlow() { return latest.current.inFlow; },
-    get pressKeepsWords() { return latest.current.pressKeepsWords; },
-    get hearsPagePress() { return latest.current.hearsPagePress; },
-    get handsFocusBack() { return latest.current.handsFocusBack; },
-    get leftFrame() { return latest.current.leftFrame; },
-  }));
-  const { card = false, inFlow = false } = options;
+  // The latest options, read only when the layer asks (a press, a key), never while rendering.
+  const [entry] = useState(() => surfaceEntry({ get current() { return latest.current; } }));
+  const { card, inFlow } = dismissPolicy(options.surface);
   const doc = useOwnerDocument();
   // After the effect above (in order), so the entry, and a card the layer closes as this one opens,
   // read the latest options.
   useEffect(() => {
     if (!isOpen) return;
-    return addDismissable(entry, doc);
+    return openDismissable(entry, doc);
   }, [entry, isOpen, doc]);
-  const signal = useCallback((by: DismissBy, event: Event | null = null) => artifactDismissLayer.signal(entry, by, event), [entry]);
+  const signal = useCallback((by: DismissBy, event: Event | null = null) => dismissLayerOf(doc).signal(entry, by, event), [entry, doc]);
   const change = useCallback((next: boolean, details?: { reason?: string; event?: Event }) => {
     if (next) return;
     const event = details?.event ?? null;
     if (details?.reason === "escape-key") signal("escape", event);
-    else if (details?.reason === "outside-press") signal("press", event);
-    else entry.close("closed", event);
-  }, [entry, signal]);
-  // A card in the page's flow has no Popover to hear Esc with the focus nowhere (handed back from
-  // the frame, or dropped by a press on blank ground): Esc closes it then too. With the focus on
-  // something, the key is that thing's, or the surface's (`escapeTopCard`).
+    else if (details?.reason === "outside-press") {
+      // raft-ui closes a non-modal Popover (ArtifactCardShell) as on a press outside when its window blurs
+      // with the focus gone into an <iframe> (raft-design #1405). Into an Artifact's frame, that is the layer's
+      // `externalBlur`, not this card's own press outside: the page reports the same press itself (Porthole's
+      // `onPress`), and the layer takes the two as one, so the card's marker pressed there leaves it closed
+      // (`sameMarkAgain`). The only blur Raft still reads as a press in the page; no listener here is on a window.
+      // Focus the keyboard moved into the page (Tab past the head's last button, raft-ui's `data-input-modality`) is
+      // no press there: the card stays (#proj-workspace:#385: Chrome closed it, Firefox kept it). A press in the page
+      // after keys is still heard: the page reports it itself (`externalPress`).
+      const active = doc.activeElement;
+      if (event?.type === "blur" && isElementNode(active) && active.localName === "iframe" && isArtifactFrame(active)) {
+        if (!isModalLayerOpen(doc) && doc.documentElement.getAttribute("data-input-modality") !== "keyboard") dismissLayerOf(doc).externalBlur(event);
+        return;
+      }
+      signal("press", event);
+    } else entry.close("closed", event);
+  }, [doc, entry, signal]);
+  // A card in the page's flow has no Popover to hear Esc with the focus nowhere (dropped by a press
+  // on blank ground): Esc closes it then too. With the focus on something, the key is that thing's,
+  // or the surface's (`escapeTopCard`).
   useShortcutLayer("commentCard", isOpen && inFlow && card, {
     onEscape: (event) => {
       // The focus in the card's own document (an object window's has its own).

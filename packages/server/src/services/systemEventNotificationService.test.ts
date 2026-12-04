@@ -6,15 +6,11 @@ import {
 import {
   classifySystemMessageNotification,
   systemEventRecipients,
-  taskStatusPersonalRecipients,
-  type SystemEventRecipient,
   type SystemEventRecipientsInput,
-  type TaskStatusRecipientTask,
 } from "./systemEventNotificationService";
 
 describe("classifySystemMessageNotification (D10)", () => {
   test("task and agent event producers are events", () => {
-    assert.deepEqual(classifySystemMessageNotification("task.lifecycle_thread"), { kind: "event", event: "task_status" });
     assert.deepEqual(classifySystemMessageNotification("task.assignment_receipt"), { kind: "event", event: "task_assigned" });
     assert.deepEqual(classifySystemMessageNotification("agent.runtime_action_required"), { kind: "event", event: "agent_action_required" });
   });
@@ -27,6 +23,10 @@ describe("classifySystemMessageNotification (D10)", () => {
     assert.deepEqual(classifySystemMessageNotification("task.body"), { kind: "message" });
     assert.deepEqual(classifySystemMessageNotification("action_card.carrier"), { kind: "message" });
     assert.deepEqual(classifySystemMessageNotification("external_projection.inbound"), { kind: "message" });
+  });
+
+  test("the task status line is a state-change line: silent, like a join or a rename (#wg-task-v2:#31)", () => {
+    assert.deepEqual(classifySystemMessageNotification("task.lifecycle_thread"), { kind: "silent" });
   });
 
   test("other system messages are silent", () => {
@@ -53,88 +53,12 @@ describe("classifySystemMessageNotification (D10)", () => {
   });
 });
 
-describe("taskStatusPersonalRecipients", () => {
-  const task = (overrides: Partial<TaskStatusRecipientTask>): TaskStatusRecipientTask => ({
-    status: "in_review",
-    createdByType: "user",
-    createdById: "creator",
-    claimedByType: "user",
-    claimedById: "assignee",
-    ...overrides,
-  });
-
-  test("review, done and closed reach creator and assignee", () => {
-    for (const status of ["in_review", "done", "closed"]) {
-      assert.deepEqual(taskStatusPersonalRecipients(task({ status })), ["creator", "assignee"], status);
-    }
-  });
-
-  test("in_progress reaches only the creator", () => {
-    assert.deepEqual(taskStatusPersonalRecipients(task({ status: "in_progress" })), ["creator"]);
-    assert.deepEqual(taskStatusPersonalRecipients(task({ status: "in_progress", createdByType: "agent", createdById: "agent-1" })), []);
-  });
-
-  test("todo and unknown statuses are follower-only", () => {
-    assert.deepEqual(taskStatusPersonalRecipients(task({ status: "todo" })), []);
-    assert.deepEqual(taskStatusPersonalRecipients(task({ status: "something_else" })), []);
-  });
-
-  test("agents are never personal recipients; creator == assignee is one recipient", () => {
-    assert.deepEqual(taskStatusPersonalRecipients(task({ createdByType: "agent", createdById: "agent-1" })), ["assignee"]);
-    assert.deepEqual(taskStatusPersonalRecipients(task({ claimedByType: "agent", claimedById: "agent-2" })), ["creator"]);
-    assert.deepEqual(taskStatusPersonalRecipients(task({ claimedByType: null, claimedById: null })), ["creator"]);
-    assert.deepEqual(taskStatusPersonalRecipients(task({ claimedById: "creator" })), ["creator"]);
-  });
-});
-
 describe("systemEventRecipients", () => {
   const base = (overrides: Partial<SystemEventRecipientsInput>): SystemEventRecipientsInput => ({
-    event: "task_status",
+    event: "task_assigned",
     factReceiverIds: [],
     personalAttentionUserIds: [],
     ...overrides,
-  });
-  const byUser = (recipients: SystemEventRecipient[]) => Object.fromEntries(recipients.map((recipient) => [recipient.userId, recipient]));
-
-  test("task_status: followers as non-personal plus personal recipients; personal wins", () => {
-    const recipients = systemEventRecipients(base({
-      factReceiverIds: ["follower", "creator"],
-      taskPersonalUserIds: ["creator", "assignee"],
-    }));
-    assert.deepEqual(byUser(recipients), {
-      follower: { userId: "follower", category: "task_status", personal: false, hasInboxFact: true },
-      creator: { userId: "creator", category: "task_status", personal: true, hasInboxFact: true },
-      assignee: { userId: "assignee", category: "task_status", personal: true, hasInboxFact: false },
-    });
-    assert.equal(recipients.length, 3);
-  });
-
-  test("task_status: personal before follower in the input still yields personal", () => {
-    const recipients = systemEventRecipients(base({
-      factReceiverIds: ["creator", "creator"],
-      taskPersonalUserIds: ["creator"],
-    }));
-    assert.deepEqual(recipients, [{ userId: "creator", category: "task_status", personal: true, hasInboxFact: true }]);
-  });
-
-  test("task_status: a user actor is excluded, an agent actor id is not a user", () => {
-    const userActor = systemEventRecipients(base({
-      factReceiverIds: ["follower", "creator"],
-      taskPersonalUserIds: ["creator", "assignee"],
-      actor: { type: "user", id: "creator" },
-    }));
-    assert.deepEqual(userActor.map((recipient) => recipient.userId).sort(), ["assignee", "follower"]);
-
-    const agentActor = systemEventRecipients(base({
-      factReceiverIds: ["follower"],
-      taskPersonalUserIds: ["creator"],
-      actor: { type: "agent", id: "creator" },
-    }));
-    assert.deepEqual(agentActor.map((recipient) => recipient.userId).sort(), ["creator", "follower"]);
-  });
-
-  test("task_status ignores personal-attention targets", () => {
-    assert.deepEqual(systemEventRecipients(base({ personalAttentionUserIds: ["assignee"] })), []);
   });
 
   test("task_assigned: only the personal-attention users", () => {
@@ -142,7 +66,6 @@ describe("systemEventRecipients", () => {
       event: "task_assigned",
       factReceiverIds: ["assignee", "bystander"],
       personalAttentionUserIds: ["assignee", "newcomer"],
-      taskPersonalUserIds: ["creator"],
     }));
     assert.deepEqual(recipients, [
       { userId: "assignee", category: "task_assigned", personal: true, hasInboxFact: true },

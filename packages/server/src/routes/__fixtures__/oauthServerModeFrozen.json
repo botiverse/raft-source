@@ -1818,10 +1818,10 @@
           "cache-control": "no-store",
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\"}",
+        "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\",\"installation_id\":\"<uuid:2>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:2>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-owner\",\"preferred_username\":\"allowed-owner-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"owner\"}",
+          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:3>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-owner\",\"preferred_username\":\"allowed-owner-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"owner\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -1833,7 +1833,7 @@
           "cache-control": "private, no-store",
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:2>\",\"type\":\"human\",\"server_role\":\"owner\",\"preferred_username\":\"allowed-owner-<name:2>\",\"name\":\"allowed-owner\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:3>\",\"type\":\"human\",\"server_role\":\"owner\",\"preferred_username\":\"allowed-owner-<name:2>\",\"name\":\"allowed-owner\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (root)",
@@ -1857,7 +1857,7 @@
       },
       {
         "step": "serverinfo, another Server (root)",
-        "request": "GET /api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -1897,7 +1897,7 @@
       },
       {
         "step": "membership, another Server (root)",
-        "request": "GET /api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /api/oauth/membership?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -1922,7 +1922,7 @@
         "headers": {
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:2>\",\"type\":\"human\",\"server_role\":\"owner\",\"preferred_username\":\"allowed-owner-<name:2>\",\"name\":\"allowed-owner\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:3>\",\"type\":\"human\",\"server_role\":\"owner\",\"preferred_username\":\"allowed-owner-<name:2>\",\"name\":\"allowed-owner\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (S's issuer by id)",
@@ -1944,7 +1944,7 @@
       },
       {
         "step": "serverinfo, another Server (S's issuer by id)",
-        "request": "GET /oidc/<uuid:1>/api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:1>/api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -1982,7 +1982,7 @@
       },
       {
         "step": "membership, another Server (S's issuer by id)",
-        "request": "GET /oidc/<uuid:1>/api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:1>/api/oauth/membership?server_id=<uuid:4>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -2005,7 +2005,7 @@
         "headers": {
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:2>\",\"type\":\"human\",\"server_role\":\"owner\",\"preferred_username\":\"allowed-owner-<name:2>\",\"name\":\"allowed-owner\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:3>\",\"type\":\"human\",\"server_role\":\"owner\",\"preferred_username\":\"allowed-owner-<name:2>\",\"name\":\"allowed-owner\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (S's issuer by slug)",
@@ -2027,7 +2027,7 @@
       },
       {
         "step": "serverinfo, another Server (S's issuer by slug)",
-        "request": "GET /oidc/allowed-<name:1>/api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /oidc/allowed-<name:1>/api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -2065,7 +2065,7 @@
       },
       {
         "step": "membership, another Server (S's issuer by slug)",
-        "request": "GET /oidc/allowed-<name:1>/api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /oidc/allowed-<name:1>/api/oauth/membership?server_id=<uuid:4>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -2083,7 +2083,7 @@
       },
       {
         "step": "userinfo (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/userinfo",
+        "request": "GET /oidc/<uuid:4>/api/oauth/userinfo",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -2092,7 +2092,7 @@
       },
       {
         "step": "serverinfo, no server_id (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/serverinfo",
+        "request": "GET /oidc/<uuid:4>/api/oauth/serverinfo",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -2101,7 +2101,7 @@
       },
       {
         "step": "serverinfo, S (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/serverinfo?server_id=<uuid:1>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/serverinfo?server_id=<uuid:1>",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -2110,7 +2110,7 @@
       },
       {
         "step": "serverinfo, another Server (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -2119,7 +2119,7 @@
       },
       {
         "step": "agents (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/agents",
+        "request": "GET /oidc/<uuid:4>/api/oauth/agents",
         "status": 401,
         "headers": {
           "cache-control": "no-store",
@@ -2129,7 +2129,7 @@
       },
       {
         "step": "servers (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/servers",
+        "request": "GET /oidc/<uuid:4>/api/oauth/servers",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -2138,7 +2138,7 @@
       },
       {
         "step": "membership, S (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/membership?server_id=<uuid:1>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/membership?server_id=<uuid:1>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -2147,7 +2147,7 @@
       },
       {
         "step": "membership, another Server (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/membership?server_id=<uuid:4>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -2156,7 +2156,7 @@
       },
       {
         "step": "membership, no server_id (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/membership",
+        "request": "GET /oidc/<uuid:4>/api/oauth/membership",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -2205,7 +2205,7 @@
       },
       {
         "step": "token, at another Server's issuer",
-        "request": "POST /oidc/<uuid:3>/api/oauth/token",
+        "request": "POST /oidc/<uuid:4>/api/oauth/token",
         "status": 400,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -2242,10 +2242,10 @@
           "cache-control": "no-store",
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\"}",
+        "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\",\"installation_id\":\"<uuid:2>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:2>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"admin\"}",
+          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:3>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"admin\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -2257,7 +2257,7 @@
           "cache-control": "private, no-store",
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:2>\",\"type\":\"human\",\"server_role\":\"admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"name\":\"allowed-admin\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:3>\",\"type\":\"human\",\"server_role\":\"admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"name\":\"allowed-admin\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (root)",
@@ -2281,7 +2281,7 @@
       },
       {
         "step": "serverinfo, another Server (root)",
-        "request": "GET /api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -2321,7 +2321,7 @@
       },
       {
         "step": "membership, another Server (root)",
-        "request": "GET /api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /api/oauth/membership?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -2346,7 +2346,7 @@
         "headers": {
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:2>\",\"type\":\"human\",\"server_role\":\"admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"name\":\"allowed-admin\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:3>\",\"type\":\"human\",\"server_role\":\"admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"name\":\"allowed-admin\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (S's issuer by id)",
@@ -2368,7 +2368,7 @@
       },
       {
         "step": "serverinfo, another Server (S's issuer by id)",
-        "request": "GET /oidc/<uuid:1>/api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:1>/api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -2406,7 +2406,7 @@
       },
       {
         "step": "membership, another Server (S's issuer by id)",
-        "request": "GET /oidc/<uuid:1>/api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:1>/api/oauth/membership?server_id=<uuid:4>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -2429,7 +2429,7 @@
         "headers": {
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:2>\",\"type\":\"human\",\"server_role\":\"admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"name\":\"allowed-admin\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:3>\",\"type\":\"human\",\"server_role\":\"admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"name\":\"allowed-admin\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (S's issuer by slug)",
@@ -2451,7 +2451,7 @@
       },
       {
         "step": "serverinfo, another Server (S's issuer by slug)",
-        "request": "GET /oidc/allowed-<name:1>/api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /oidc/allowed-<name:1>/api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -2489,7 +2489,7 @@
       },
       {
         "step": "membership, another Server (S's issuer by slug)",
-        "request": "GET /oidc/allowed-<name:1>/api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /oidc/allowed-<name:1>/api/oauth/membership?server_id=<uuid:4>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -2507,7 +2507,7 @@
       },
       {
         "step": "userinfo (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/userinfo",
+        "request": "GET /oidc/<uuid:4>/api/oauth/userinfo",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -2516,7 +2516,7 @@
       },
       {
         "step": "serverinfo, no server_id (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/serverinfo",
+        "request": "GET /oidc/<uuid:4>/api/oauth/serverinfo",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -2525,7 +2525,7 @@
       },
       {
         "step": "serverinfo, S (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/serverinfo?server_id=<uuid:1>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/serverinfo?server_id=<uuid:1>",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -2534,7 +2534,7 @@
       },
       {
         "step": "serverinfo, another Server (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -2543,7 +2543,7 @@
       },
       {
         "step": "agents (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/agents",
+        "request": "GET /oidc/<uuid:4>/api/oauth/agents",
         "status": 401,
         "headers": {
           "cache-control": "no-store",
@@ -2553,7 +2553,7 @@
       },
       {
         "step": "servers (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/servers",
+        "request": "GET /oidc/<uuid:4>/api/oauth/servers",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -2562,7 +2562,7 @@
       },
       {
         "step": "membership, S (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/membership?server_id=<uuid:1>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/membership?server_id=<uuid:1>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -2571,7 +2571,7 @@
       },
       {
         "step": "membership, another Server (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/membership?server_id=<uuid:4>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -2580,7 +2580,7 @@
       },
       {
         "step": "membership, no server_id (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/membership",
+        "request": "GET /oidc/<uuid:4>/api/oauth/membership",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -2629,7 +2629,7 @@
       },
       {
         "step": "token, at another Server's issuer",
-        "request": "POST /oidc/<uuid:3>/api/oauth/token",
+        "request": "POST /oidc/<uuid:4>/api/oauth/token",
         "status": 400,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -2666,10 +2666,10 @@
           "cache-control": "no-store",
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\"}",
+        "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\",\"installation_id\":\"<uuid:2>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:2>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
+          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:3>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -2681,7 +2681,7 @@
           "cache-control": "private, no-store",
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:2>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:3>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (root)",
@@ -2705,7 +2705,7 @@
       },
       {
         "step": "serverinfo, another Server (root)",
-        "request": "GET /api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -2745,7 +2745,7 @@
       },
       {
         "step": "membership, another Server (root)",
-        "request": "GET /api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /api/oauth/membership?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -2770,7 +2770,7 @@
         "headers": {
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:2>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:3>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (S's issuer by id)",
@@ -2792,7 +2792,7 @@
       },
       {
         "step": "serverinfo, another Server (S's issuer by id)",
-        "request": "GET /oidc/<uuid:1>/api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:1>/api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -2830,7 +2830,7 @@
       },
       {
         "step": "membership, another Server (S's issuer by id)",
-        "request": "GET /oidc/<uuid:1>/api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:1>/api/oauth/membership?server_id=<uuid:4>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -2853,7 +2853,7 @@
         "headers": {
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:2>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:3>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (S's issuer by slug)",
@@ -2875,7 +2875,7 @@
       },
       {
         "step": "serverinfo, another Server (S's issuer by slug)",
-        "request": "GET /oidc/allowed-<name:1>/api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /oidc/allowed-<name:1>/api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -2913,7 +2913,7 @@
       },
       {
         "step": "membership, another Server (S's issuer by slug)",
-        "request": "GET /oidc/allowed-<name:1>/api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /oidc/allowed-<name:1>/api/oauth/membership?server_id=<uuid:4>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -2931,7 +2931,7 @@
       },
       {
         "step": "userinfo (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/userinfo",
+        "request": "GET /oidc/<uuid:4>/api/oauth/userinfo",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -2940,7 +2940,7 @@
       },
       {
         "step": "serverinfo, no server_id (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/serverinfo",
+        "request": "GET /oidc/<uuid:4>/api/oauth/serverinfo",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -2949,7 +2949,7 @@
       },
       {
         "step": "serverinfo, S (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/serverinfo?server_id=<uuid:1>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/serverinfo?server_id=<uuid:1>",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -2958,7 +2958,7 @@
       },
       {
         "step": "serverinfo, another Server (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -2967,7 +2967,7 @@
       },
       {
         "step": "agents (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/agents",
+        "request": "GET /oidc/<uuid:4>/api/oauth/agents",
         "status": 401,
         "headers": {
           "cache-control": "no-store",
@@ -2977,7 +2977,7 @@
       },
       {
         "step": "servers (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/servers",
+        "request": "GET /oidc/<uuid:4>/api/oauth/servers",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -2986,7 +2986,7 @@
       },
       {
         "step": "membership, S (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/membership?server_id=<uuid:1>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/membership?server_id=<uuid:1>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -2995,7 +2995,7 @@
       },
       {
         "step": "membership, another Server (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/membership?server_id=<uuid:4>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -3004,7 +3004,7 @@
       },
       {
         "step": "membership, no server_id (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/membership",
+        "request": "GET /oidc/<uuid:4>/api/oauth/membership",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -3053,7 +3053,7 @@
       },
       {
         "step": "token, at another Server's issuer",
-        "request": "POST /oidc/<uuid:3>/api/oauth/token",
+        "request": "POST /oidc/<uuid:4>/api/oauth/token",
         "status": 400,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -3090,10 +3090,10 @@
           "cache-control": "no-store",
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\"}",
+        "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\",\"installation_id\":\"<uuid:2>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:2>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-guest\",\"preferred_username\":\"allowed-guest-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"guest\"}",
+          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:3>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-guest\",\"preferred_username\":\"allowed-guest-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"guest\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -3105,7 +3105,7 @@
           "cache-control": "private, no-store",
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:2>\",\"type\":\"human\",\"server_role\":\"guest\",\"preferred_username\":\"allowed-guest-<name:2>\",\"name\":\"allowed-guest\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:3>\",\"type\":\"human\",\"server_role\":\"guest\",\"preferred_username\":\"allowed-guest-<name:2>\",\"name\":\"allowed-guest\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (root)",
@@ -3129,7 +3129,7 @@
       },
       {
         "step": "serverinfo, another Server (root)",
-        "request": "GET /api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -3169,7 +3169,7 @@
       },
       {
         "step": "membership, another Server (root)",
-        "request": "GET /api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /api/oauth/membership?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -3194,7 +3194,7 @@
         "headers": {
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:2>\",\"type\":\"human\",\"server_role\":\"guest\",\"preferred_username\":\"allowed-guest-<name:2>\",\"name\":\"allowed-guest\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:3>\",\"type\":\"human\",\"server_role\":\"guest\",\"preferred_username\":\"allowed-guest-<name:2>\",\"name\":\"allowed-guest\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (S's issuer by id)",
@@ -3216,7 +3216,7 @@
       },
       {
         "step": "serverinfo, another Server (S's issuer by id)",
-        "request": "GET /oidc/<uuid:1>/api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:1>/api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -3254,7 +3254,7 @@
       },
       {
         "step": "membership, another Server (S's issuer by id)",
-        "request": "GET /oidc/<uuid:1>/api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:1>/api/oauth/membership?server_id=<uuid:4>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -3277,7 +3277,7 @@
         "headers": {
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:2>\",\"type\":\"human\",\"server_role\":\"guest\",\"preferred_username\":\"allowed-guest-<name:2>\",\"name\":\"allowed-guest\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:3>\",\"type\":\"human\",\"server_role\":\"guest\",\"preferred_username\":\"allowed-guest-<name:2>\",\"name\":\"allowed-guest\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (S's issuer by slug)",
@@ -3299,7 +3299,7 @@
       },
       {
         "step": "serverinfo, another Server (S's issuer by slug)",
-        "request": "GET /oidc/allowed-<name:1>/api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /oidc/allowed-<name:1>/api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -3337,7 +3337,7 @@
       },
       {
         "step": "membership, another Server (S's issuer by slug)",
-        "request": "GET /oidc/allowed-<name:1>/api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /oidc/allowed-<name:1>/api/oauth/membership?server_id=<uuid:4>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -3355,7 +3355,7 @@
       },
       {
         "step": "userinfo (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/userinfo",
+        "request": "GET /oidc/<uuid:4>/api/oauth/userinfo",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -3364,7 +3364,7 @@
       },
       {
         "step": "serverinfo, no server_id (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/serverinfo",
+        "request": "GET /oidc/<uuid:4>/api/oauth/serverinfo",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -3373,7 +3373,7 @@
       },
       {
         "step": "serverinfo, S (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/serverinfo?server_id=<uuid:1>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/serverinfo?server_id=<uuid:1>",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -3382,7 +3382,7 @@
       },
       {
         "step": "serverinfo, another Server (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -3391,7 +3391,7 @@
       },
       {
         "step": "agents (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/agents",
+        "request": "GET /oidc/<uuid:4>/api/oauth/agents",
         "status": 401,
         "headers": {
           "cache-control": "no-store",
@@ -3401,7 +3401,7 @@
       },
       {
         "step": "servers (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/servers",
+        "request": "GET /oidc/<uuid:4>/api/oauth/servers",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -3410,7 +3410,7 @@
       },
       {
         "step": "membership, S (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/membership?server_id=<uuid:1>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/membership?server_id=<uuid:1>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -3419,7 +3419,7 @@
       },
       {
         "step": "membership, another Server (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/membership?server_id=<uuid:4>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -3428,7 +3428,7 @@
       },
       {
         "step": "membership, no server_id (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/membership",
+        "request": "GET /oidc/<uuid:4>/api/oauth/membership",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -3477,7 +3477,7 @@
       },
       {
         "step": "token, at another Server's issuer",
-        "request": "POST /oidc/<uuid:3>/api/oauth/token",
+        "request": "POST /oidc/<uuid:4>/api/oauth/token",
         "status": 400,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -3942,10 +3942,10 @@
           "cache-control": "no-store",
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\"}",
+        "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\",\"installation_id\":\"<uuid:2>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:2>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
+          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:3>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -3957,7 +3957,7 @@
           "cache-control": "private, no-store",
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:2>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:3>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (root)",
@@ -3981,7 +3981,7 @@
       },
       {
         "step": "serverinfo, another Server (root)",
-        "request": "GET /api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -4021,7 +4021,7 @@
       },
       {
         "step": "membership, another Server (root)",
-        "request": "GET /api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /api/oauth/membership?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -4046,7 +4046,7 @@
         "headers": {
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:2>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:3>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (S's issuer by id)",
@@ -4068,7 +4068,7 @@
       },
       {
         "step": "serverinfo, another Server (S's issuer by id)",
-        "request": "GET /oidc/<uuid:1>/api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:1>/api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -4106,7 +4106,7 @@
       },
       {
         "step": "membership, another Server (S's issuer by id)",
-        "request": "GET /oidc/<uuid:1>/api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:1>/api/oauth/membership?server_id=<uuid:4>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -4129,7 +4129,7 @@
         "headers": {
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:2>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:3>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (S's issuer by slug)",
@@ -4151,7 +4151,7 @@
       },
       {
         "step": "serverinfo, another Server (S's issuer by slug)",
-        "request": "GET /oidc/allowed-<name:1>/api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /oidc/allowed-<name:1>/api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -4189,7 +4189,7 @@
       },
       {
         "step": "membership, another Server (S's issuer by slug)",
-        "request": "GET /oidc/allowed-<name:1>/api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /oidc/allowed-<name:1>/api/oauth/membership?server_id=<uuid:4>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -4207,7 +4207,7 @@
       },
       {
         "step": "userinfo (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/userinfo",
+        "request": "GET /oidc/<uuid:4>/api/oauth/userinfo",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -4216,7 +4216,7 @@
       },
       {
         "step": "serverinfo, no server_id (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/serverinfo",
+        "request": "GET /oidc/<uuid:4>/api/oauth/serverinfo",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -4225,7 +4225,7 @@
       },
       {
         "step": "serverinfo, S (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/serverinfo?server_id=<uuid:1>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/serverinfo?server_id=<uuid:1>",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -4234,7 +4234,7 @@
       },
       {
         "step": "serverinfo, another Server (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -4243,7 +4243,7 @@
       },
       {
         "step": "agents (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/agents",
+        "request": "GET /oidc/<uuid:4>/api/oauth/agents",
         "status": 401,
         "headers": {
           "cache-control": "no-store",
@@ -4253,7 +4253,7 @@
       },
       {
         "step": "servers (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/servers",
+        "request": "GET /oidc/<uuid:4>/api/oauth/servers",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -4262,7 +4262,7 @@
       },
       {
         "step": "membership, S (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/membership?server_id=<uuid:1>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/membership?server_id=<uuid:1>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -4271,7 +4271,7 @@
       },
       {
         "step": "membership, another Server (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/membership?server_id=<uuid:4>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -4280,7 +4280,7 @@
       },
       {
         "step": "membership, no server_id (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/membership",
+        "request": "GET /oidc/<uuid:4>/api/oauth/membership",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -4329,7 +4329,7 @@
       },
       {
         "step": "token, at another Server's issuer",
-        "request": "POST /oidc/<uuid:3>/api/oauth/token",
+        "request": "POST /oidc/<uuid:4>/api/oauth/token",
         "status": 400,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -4366,10 +4366,10 @@
           "cache-control": "no-store",
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\"}",
+        "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\",\"installation_id\":\"<uuid:2>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:2>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
+          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:3>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -4381,7 +4381,7 @@
           "cache-control": "private, no-store",
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:2>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:3>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (root)",
@@ -4405,7 +4405,7 @@
       },
       {
         "step": "serverinfo, another Server (root)",
-        "request": "GET /api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -4445,7 +4445,7 @@
       },
       {
         "step": "membership, another Server (root)",
-        "request": "GET /api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /api/oauth/membership?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -4470,7 +4470,7 @@
         "headers": {
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:2>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:3>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (S's issuer by id)",
@@ -4492,7 +4492,7 @@
       },
       {
         "step": "serverinfo, another Server (S's issuer by id)",
-        "request": "GET /oidc/<uuid:1>/api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:1>/api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -4530,7 +4530,7 @@
       },
       {
         "step": "membership, another Server (S's issuer by id)",
-        "request": "GET /oidc/<uuid:1>/api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:1>/api/oauth/membership?server_id=<uuid:4>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -4553,7 +4553,7 @@
         "headers": {
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:2>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:3>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (S's issuer by slug)",
@@ -4575,7 +4575,7 @@
       },
       {
         "step": "serverinfo, another Server (S's issuer by slug)",
-        "request": "GET /oidc/allowed-<name:1>/api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /oidc/allowed-<name:1>/api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -4613,7 +4613,7 @@
       },
       {
         "step": "membership, another Server (S's issuer by slug)",
-        "request": "GET /oidc/allowed-<name:1>/api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /oidc/allowed-<name:1>/api/oauth/membership?server_id=<uuid:4>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -4631,7 +4631,7 @@
       },
       {
         "step": "userinfo (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/userinfo",
+        "request": "GET /oidc/<uuid:4>/api/oauth/userinfo",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -4640,7 +4640,7 @@
       },
       {
         "step": "serverinfo, no server_id (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/serverinfo",
+        "request": "GET /oidc/<uuid:4>/api/oauth/serverinfo",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -4649,7 +4649,7 @@
       },
       {
         "step": "serverinfo, S (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/serverinfo?server_id=<uuid:1>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/serverinfo?server_id=<uuid:1>",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -4658,7 +4658,7 @@
       },
       {
         "step": "serverinfo, another Server (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -4667,7 +4667,7 @@
       },
       {
         "step": "agents (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/agents",
+        "request": "GET /oidc/<uuid:4>/api/oauth/agents",
         "status": 401,
         "headers": {
           "cache-control": "no-store",
@@ -4677,7 +4677,7 @@
       },
       {
         "step": "servers (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/servers",
+        "request": "GET /oidc/<uuid:4>/api/oauth/servers",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -4686,7 +4686,7 @@
       },
       {
         "step": "membership, S (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/membership?server_id=<uuid:1>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/membership?server_id=<uuid:1>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -4695,7 +4695,7 @@
       },
       {
         "step": "membership, another Server (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/membership?server_id=<uuid:4>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -4704,7 +4704,7 @@
       },
       {
         "step": "membership, no server_id (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/membership",
+        "request": "GET /oidc/<uuid:4>/api/oauth/membership",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -4753,7 +4753,7 @@
       },
       {
         "step": "token, at another Server's issuer",
-        "request": "POST /oidc/<uuid:3>/api/oauth/token",
+        "request": "POST /oidc/<uuid:4>/api/oauth/token",
         "status": 400,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -4790,10 +4790,10 @@
           "cache-control": "no-store",
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\"}",
+        "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\",\"installation_id\":\"<uuid:2>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:2>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
+          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:3>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -4805,7 +4805,7 @@
           "cache-control": "private, no-store",
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:2>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:3>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (root)",
@@ -4829,7 +4829,7 @@
       },
       {
         "step": "serverinfo, another Server (root)",
-        "request": "GET /api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -4869,7 +4869,7 @@
       },
       {
         "step": "membership, another Server (root)",
-        "request": "GET /api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /api/oauth/membership?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -4894,7 +4894,7 @@
         "headers": {
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:2>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:3>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (S's issuer by id)",
@@ -4916,7 +4916,7 @@
       },
       {
         "step": "serverinfo, another Server (S's issuer by id)",
-        "request": "GET /oidc/<uuid:1>/api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:1>/api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -4954,7 +4954,7 @@
       },
       {
         "step": "membership, another Server (S's issuer by id)",
-        "request": "GET /oidc/<uuid:1>/api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:1>/api/oauth/membership?server_id=<uuid:4>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -4977,7 +4977,7 @@
         "headers": {
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:2>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:3>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (S's issuer by slug)",
@@ -4999,7 +4999,7 @@
       },
       {
         "step": "serverinfo, another Server (S's issuer by slug)",
-        "request": "GET /oidc/allowed-<name:1>/api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /oidc/allowed-<name:1>/api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -5037,7 +5037,7 @@
       },
       {
         "step": "membership, another Server (S's issuer by slug)",
-        "request": "GET /oidc/allowed-<name:1>/api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /oidc/allowed-<name:1>/api/oauth/membership?server_id=<uuid:4>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -5055,7 +5055,7 @@
       },
       {
         "step": "userinfo (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/userinfo",
+        "request": "GET /oidc/<uuid:4>/api/oauth/userinfo",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -5064,7 +5064,7 @@
       },
       {
         "step": "serverinfo, no server_id (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/serverinfo",
+        "request": "GET /oidc/<uuid:4>/api/oauth/serverinfo",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -5073,7 +5073,7 @@
       },
       {
         "step": "serverinfo, S (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/serverinfo?server_id=<uuid:1>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/serverinfo?server_id=<uuid:1>",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -5082,7 +5082,7 @@
       },
       {
         "step": "serverinfo, another Server (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -5091,7 +5091,7 @@
       },
       {
         "step": "agents (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/agents",
+        "request": "GET /oidc/<uuid:4>/api/oauth/agents",
         "status": 401,
         "headers": {
           "cache-control": "no-store",
@@ -5101,7 +5101,7 @@
       },
       {
         "step": "servers (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/servers",
+        "request": "GET /oidc/<uuid:4>/api/oauth/servers",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -5110,7 +5110,7 @@
       },
       {
         "step": "membership, S (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/membership?server_id=<uuid:1>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/membership?server_id=<uuid:1>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -5119,7 +5119,7 @@
       },
       {
         "step": "membership, another Server (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/membership?server_id=<uuid:4>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -5128,7 +5128,7 @@
       },
       {
         "step": "membership, no server_id (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/membership",
+        "request": "GET /oidc/<uuid:4>/api/oauth/membership",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -5177,7 +5177,7 @@
       },
       {
         "step": "token, at another Server's issuer",
-        "request": "POST /oidc/<uuid:3>/api/oauth/token",
+        "request": "POST /oidc/<uuid:4>/api/oauth/token",
         "status": 400,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -5214,10 +5214,10 @@
           "cache-control": "no-store",
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\"}",
+        "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\",\"installation_id\":\"<uuid:2>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:2>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
+          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:3>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -5229,7 +5229,7 @@
           "cache-control": "private, no-store",
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:2>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:3>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (root)",
@@ -5253,7 +5253,7 @@
       },
       {
         "step": "serverinfo, another Server (root)",
-        "request": "GET /api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -5293,7 +5293,7 @@
       },
       {
         "step": "membership, another Server (root)",
-        "request": "GET /api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /api/oauth/membership?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -5318,7 +5318,7 @@
         "headers": {
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:2>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:3>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (S's issuer by id)",
@@ -5340,7 +5340,7 @@
       },
       {
         "step": "serverinfo, another Server (S's issuer by id)",
-        "request": "GET /oidc/<uuid:1>/api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:1>/api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -5378,7 +5378,7 @@
       },
       {
         "step": "membership, another Server (S's issuer by id)",
-        "request": "GET /oidc/<uuid:1>/api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:1>/api/oauth/membership?server_id=<uuid:4>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -5401,7 +5401,7 @@
         "headers": {
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:2>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:3>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (S's issuer by slug)",
@@ -5423,7 +5423,7 @@
       },
       {
         "step": "serverinfo, another Server (S's issuer by slug)",
-        "request": "GET /oidc/allowed-<name:1>/api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /oidc/allowed-<name:1>/api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -5461,7 +5461,7 @@
       },
       {
         "step": "membership, another Server (S's issuer by slug)",
-        "request": "GET /oidc/allowed-<name:1>/api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /oidc/allowed-<name:1>/api/oauth/membership?server_id=<uuid:4>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -5479,7 +5479,7 @@
       },
       {
         "step": "userinfo (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/userinfo",
+        "request": "GET /oidc/<uuid:4>/api/oauth/userinfo",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -5488,7 +5488,7 @@
       },
       {
         "step": "serverinfo, no server_id (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/serverinfo",
+        "request": "GET /oidc/<uuid:4>/api/oauth/serverinfo",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -5497,7 +5497,7 @@
       },
       {
         "step": "serverinfo, S (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/serverinfo?server_id=<uuid:1>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/serverinfo?server_id=<uuid:1>",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -5506,7 +5506,7 @@
       },
       {
         "step": "serverinfo, another Server (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/serverinfo?server_id=<uuid:4>",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -5515,7 +5515,7 @@
       },
       {
         "step": "agents (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/agents",
+        "request": "GET /oidc/<uuid:4>/api/oauth/agents",
         "status": 401,
         "headers": {
           "cache-control": "no-store",
@@ -5525,7 +5525,7 @@
       },
       {
         "step": "servers (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/servers",
+        "request": "GET /oidc/<uuid:4>/api/oauth/servers",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -5534,7 +5534,7 @@
       },
       {
         "step": "membership, S (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/membership?server_id=<uuid:1>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/membership?server_id=<uuid:1>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -5543,7 +5543,7 @@
       },
       {
         "step": "membership, another Server (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:4>/api/oauth/membership?server_id=<uuid:4>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -5552,7 +5552,7 @@
       },
       {
         "step": "membership, no server_id (another Server's issuer)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/membership",
+        "request": "GET /oidc/<uuid:4>/api/oauth/membership",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -5601,7 +5601,7 @@
       },
       {
         "step": "token, at another Server's issuer",
-        "request": "POST /oidc/<uuid:3>/api/oauth/token",
+        "request": "POST /oidc/<uuid:4>/api/oauth/token",
         "status": 400,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -6084,10 +6084,10 @@
           "cache-control": "no-store",
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\"}",
+        "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\",\"installation_id\":\"<uuid:4>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:4>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"nonce\":\"nonce-<uuid:2>\",\"name\":\"allowed-guest\",\"preferred_username\":\"allowed-guest-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:3>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"guest\"}",
+          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:5>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"nonce\":\"nonce-<uuid:2>\",\"name\":\"allowed-guest\",\"preferred_username\":\"allowed-guest-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:3>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"guest\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -6099,7 +6099,7 @@
           "cache-control": "private, no-store",
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:3>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:4>\",\"type\":\"human\",\"server_role\":\"guest\",\"preferred_username\":\"allowed-guest-<name:2>\",\"name\":\"allowed-guest\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:3>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:5>\",\"type\":\"human\",\"server_role\":\"guest\",\"preferred_username\":\"allowed-guest-<name:2>\",\"name\":\"allowed-guest\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (root)",
@@ -6123,7 +6123,7 @@
       },
       {
         "step": "serverinfo, another Server (root)",
-        "request": "GET /api/oauth/serverinfo?server_id=<uuid:5>",
+        "request": "GET /api/oauth/serverinfo?server_id=<uuid:6>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -6163,7 +6163,7 @@
       },
       {
         "step": "membership, another Server (root)",
-        "request": "GET /api/oauth/membership?server_id=<uuid:5>",
+        "request": "GET /api/oauth/membership?server_id=<uuid:6>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -6188,7 +6188,7 @@
         "headers": {
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:3>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:4>\",\"type\":\"human\",\"server_role\":\"guest\",\"preferred_username\":\"allowed-guest-<name:2>\",\"name\":\"allowed-guest\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:3>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:5>\",\"type\":\"human\",\"server_role\":\"guest\",\"preferred_username\":\"allowed-guest-<name:2>\",\"name\":\"allowed-guest\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (S's issuer by id)",
@@ -6210,7 +6210,7 @@
       },
       {
         "step": "serverinfo, another Server (S's issuer by id)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/serverinfo?server_id=<uuid:5>",
+        "request": "GET /oidc/<uuid:3>/api/oauth/serverinfo?server_id=<uuid:6>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -6248,7 +6248,7 @@
       },
       {
         "step": "membership, another Server (S's issuer by id)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/membership?server_id=<uuid:5>",
+        "request": "GET /oidc/<uuid:3>/api/oauth/membership?server_id=<uuid:6>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -6271,7 +6271,7 @@
         "headers": {
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:3>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:4>\",\"type\":\"human\",\"server_role\":\"guest\",\"preferred_username\":\"allowed-guest-<name:2>\",\"name\":\"allowed-guest\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:3>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:5>\",\"type\":\"human\",\"server_role\":\"guest\",\"preferred_username\":\"allowed-guest-<name:2>\",\"name\":\"allowed-guest\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (S's issuer by slug)",
@@ -6293,7 +6293,7 @@
       },
       {
         "step": "serverinfo, another Server (S's issuer by slug)",
-        "request": "GET /oidc/allowed-<name:1>/api/oauth/serverinfo?server_id=<uuid:5>",
+        "request": "GET /oidc/allowed-<name:1>/api/oauth/serverinfo?server_id=<uuid:6>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -6331,7 +6331,7 @@
       },
       {
         "step": "membership, another Server (S's issuer by slug)",
-        "request": "GET /oidc/allowed-<name:1>/api/oauth/membership?server_id=<uuid:5>",
+        "request": "GET /oidc/allowed-<name:1>/api/oauth/membership?server_id=<uuid:6>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -6349,7 +6349,7 @@
       },
       {
         "step": "userinfo (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/userinfo",
+        "request": "GET /oidc/<uuid:6>/api/oauth/userinfo",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -6358,7 +6358,7 @@
       },
       {
         "step": "serverinfo, no server_id (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/serverinfo",
+        "request": "GET /oidc/<uuid:6>/api/oauth/serverinfo",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -6367,7 +6367,7 @@
       },
       {
         "step": "serverinfo, S (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:6>/api/oauth/serverinfo?server_id=<uuid:3>",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -6376,7 +6376,7 @@
       },
       {
         "step": "serverinfo, another Server (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/serverinfo?server_id=<uuid:5>",
+        "request": "GET /oidc/<uuid:6>/api/oauth/serverinfo?server_id=<uuid:6>",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -6385,7 +6385,7 @@
       },
       {
         "step": "agents (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/agents",
+        "request": "GET /oidc/<uuid:6>/api/oauth/agents",
         "status": 401,
         "headers": {
           "cache-control": "no-store",
@@ -6395,7 +6395,7 @@
       },
       {
         "step": "servers (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/servers",
+        "request": "GET /oidc/<uuid:6>/api/oauth/servers",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -6404,7 +6404,7 @@
       },
       {
         "step": "membership, S (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:6>/api/oauth/membership?server_id=<uuid:3>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -6413,7 +6413,7 @@
       },
       {
         "step": "membership, another Server (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/membership?server_id=<uuid:5>",
+        "request": "GET /oidc/<uuid:6>/api/oauth/membership?server_id=<uuid:6>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -6422,7 +6422,7 @@
       },
       {
         "step": "membership, no server_id (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/membership",
+        "request": "GET /oidc/<uuid:6>/api/oauth/membership",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -6471,7 +6471,7 @@
       },
       {
         "step": "token, at another Server's issuer",
-        "request": "POST /oidc/<uuid:5>/api/oauth/token",
+        "request": "POST /oidc/<uuid:6>/api/oauth/token",
         "status": 400,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -6951,10 +6951,10 @@
           "cache-control": "no-store",
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\"}",
+        "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\",\"installation_id\":\"<uuid:4>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test/oidc/allowed-<name:1>\",\"sub\":\"<uuid:4>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"nonce\":\"nonce-<uuid:2>\",\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:3>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
+          "payload": "{\"iss\":\"https://api.raft.test/oidc/allowed-<name:1>\",\"sub\":\"<uuid:5>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"nonce\":\"nonce-<uuid:2>\",\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:3>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -6966,7 +6966,7 @@
           "cache-control": "private, no-store",
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:3>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:4>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:3>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:5>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (root)",
@@ -6990,7 +6990,7 @@
       },
       {
         "step": "serverinfo, another Server (root)",
-        "request": "GET /api/oauth/serverinfo?server_id=<uuid:5>",
+        "request": "GET /api/oauth/serverinfo?server_id=<uuid:6>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -7030,7 +7030,7 @@
       },
       {
         "step": "membership, another Server (root)",
-        "request": "GET /api/oauth/membership?server_id=<uuid:5>",
+        "request": "GET /api/oauth/membership?server_id=<uuid:6>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -7055,7 +7055,7 @@
         "headers": {
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:3>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:4>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:3>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:5>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (S's issuer by id)",
@@ -7077,7 +7077,7 @@
       },
       {
         "step": "serverinfo, another Server (S's issuer by id)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/serverinfo?server_id=<uuid:5>",
+        "request": "GET /oidc/<uuid:3>/api/oauth/serverinfo?server_id=<uuid:6>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -7115,7 +7115,7 @@
       },
       {
         "step": "membership, another Server (S's issuer by id)",
-        "request": "GET /oidc/<uuid:3>/api/oauth/membership?server_id=<uuid:5>",
+        "request": "GET /oidc/<uuid:3>/api/oauth/membership?server_id=<uuid:6>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -7138,7 +7138,7 @@
         "headers": {
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:3>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:4>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:3>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:5>\",\"type\":\"human\",\"server_role\":\"member\",\"preferred_username\":\"allowed-member-<name:2>\",\"name\":\"allowed-member\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (S's issuer by slug)",
@@ -7160,7 +7160,7 @@
       },
       {
         "step": "serverinfo, another Server (S's issuer by slug)",
-        "request": "GET /oidc/allowed-<name:1>/api/oauth/serverinfo?server_id=<uuid:5>",
+        "request": "GET /oidc/allowed-<name:1>/api/oauth/serverinfo?server_id=<uuid:6>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -7198,7 +7198,7 @@
       },
       {
         "step": "membership, another Server (S's issuer by slug)",
-        "request": "GET /oidc/allowed-<name:1>/api/oauth/membership?server_id=<uuid:5>",
+        "request": "GET /oidc/allowed-<name:1>/api/oauth/membership?server_id=<uuid:6>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -7216,7 +7216,7 @@
       },
       {
         "step": "userinfo (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/userinfo",
+        "request": "GET /oidc/<uuid:6>/api/oauth/userinfo",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -7225,7 +7225,7 @@
       },
       {
         "step": "serverinfo, no server_id (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/serverinfo",
+        "request": "GET /oidc/<uuid:6>/api/oauth/serverinfo",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -7234,7 +7234,7 @@
       },
       {
         "step": "serverinfo, S (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/serverinfo?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:6>/api/oauth/serverinfo?server_id=<uuid:3>",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -7243,7 +7243,7 @@
       },
       {
         "step": "serverinfo, another Server (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/serverinfo?server_id=<uuid:5>",
+        "request": "GET /oidc/<uuid:6>/api/oauth/serverinfo?server_id=<uuid:6>",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -7252,7 +7252,7 @@
       },
       {
         "step": "agents (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/agents",
+        "request": "GET /oidc/<uuid:6>/api/oauth/agents",
         "status": 401,
         "headers": {
           "cache-control": "no-store",
@@ -7262,7 +7262,7 @@
       },
       {
         "step": "servers (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/servers",
+        "request": "GET /oidc/<uuid:6>/api/oauth/servers",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -7271,7 +7271,7 @@
       },
       {
         "step": "membership, S (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/membership?server_id=<uuid:3>",
+        "request": "GET /oidc/<uuid:6>/api/oauth/membership?server_id=<uuid:3>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -7280,7 +7280,7 @@
       },
       {
         "step": "membership, another Server (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/membership?server_id=<uuid:5>",
+        "request": "GET /oidc/<uuid:6>/api/oauth/membership?server_id=<uuid:6>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -7289,7 +7289,7 @@
       },
       {
         "step": "membership, no server_id (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/membership",
+        "request": "GET /oidc/<uuid:6>/api/oauth/membership",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -7335,7 +7335,7 @@
       },
       {
         "step": "token, at another Server's issuer",
-        "request": "POST /oidc/<uuid:5>/api/oauth/token",
+        "request": "POST /oidc/<uuid:6>/api/oauth/token",
         "status": 400,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -7383,10 +7383,10 @@
           "cache-control": "no-store",
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\"}",
+        "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\",\"installation_id\":\"<uuid:4>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test/oidc/<uuid:1>\",\"sub\":\"<uuid:4>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"nonce\":\"nonce-<uuid:3>\",\"name\":\"allowed-admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"admin\"}",
+          "payload": "{\"iss\":\"https://api.raft.test/oidc/<uuid:1>\",\"sub\":\"<uuid:5>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"nonce\":\"nonce-<uuid:3>\",\"name\":\"allowed-admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"admin\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -7398,7 +7398,7 @@
           "cache-control": "private, no-store",
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:4>\",\"type\":\"human\",\"server_role\":\"admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"name\":\"allowed-admin\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:5>\",\"type\":\"human\",\"server_role\":\"admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"name\":\"allowed-admin\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (root)",
@@ -7422,7 +7422,7 @@
       },
       {
         "step": "serverinfo, another Server (root)",
-        "request": "GET /api/oauth/serverinfo?server_id=<uuid:5>",
+        "request": "GET /api/oauth/serverinfo?server_id=<uuid:6>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -7462,7 +7462,7 @@
       },
       {
         "step": "membership, another Server (root)",
-        "request": "GET /api/oauth/membership?server_id=<uuid:5>",
+        "request": "GET /api/oauth/membership?server_id=<uuid:6>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -7487,7 +7487,7 @@
         "headers": {
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:4>\",\"type\":\"human\",\"server_role\":\"admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"name\":\"allowed-admin\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:5>\",\"type\":\"human\",\"server_role\":\"admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"name\":\"allowed-admin\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (S's issuer by id)",
@@ -7509,7 +7509,7 @@
       },
       {
         "step": "serverinfo, another Server (S's issuer by id)",
-        "request": "GET /oidc/<uuid:1>/api/oauth/serverinfo?server_id=<uuid:5>",
+        "request": "GET /oidc/<uuid:1>/api/oauth/serverinfo?server_id=<uuid:6>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -7547,7 +7547,7 @@
       },
       {
         "step": "membership, another Server (S's issuer by id)",
-        "request": "GET /oidc/<uuid:1>/api/oauth/membership?server_id=<uuid:5>",
+        "request": "GET /oidc/<uuid:1>/api/oauth/membership?server_id=<uuid:6>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -7570,7 +7570,7 @@
         "headers": {
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:4>\",\"type\":\"human\",\"server_role\":\"admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"name\":\"allowed-admin\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:5>\",\"type\":\"human\",\"server_role\":\"admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"name\":\"allowed-admin\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (S's issuer by slug)",
@@ -7592,7 +7592,7 @@
       },
       {
         "step": "serverinfo, another Server (S's issuer by slug)",
-        "request": "GET /oidc/allowed-<name:1>/api/oauth/serverinfo?server_id=<uuid:5>",
+        "request": "GET /oidc/allowed-<name:1>/api/oauth/serverinfo?server_id=<uuid:6>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -7630,7 +7630,7 @@
       },
       {
         "step": "membership, another Server (S's issuer by slug)",
-        "request": "GET /oidc/allowed-<name:1>/api/oauth/membership?server_id=<uuid:5>",
+        "request": "GET /oidc/allowed-<name:1>/api/oauth/membership?server_id=<uuid:6>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -7648,7 +7648,7 @@
       },
       {
         "step": "userinfo (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/userinfo",
+        "request": "GET /oidc/<uuid:6>/api/oauth/userinfo",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -7657,7 +7657,7 @@
       },
       {
         "step": "serverinfo, no server_id (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/serverinfo",
+        "request": "GET /oidc/<uuid:6>/api/oauth/serverinfo",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -7666,7 +7666,7 @@
       },
       {
         "step": "serverinfo, S (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/serverinfo?server_id=<uuid:1>",
+        "request": "GET /oidc/<uuid:6>/api/oauth/serverinfo?server_id=<uuid:1>",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -7675,7 +7675,7 @@
       },
       {
         "step": "serverinfo, another Server (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/serverinfo?server_id=<uuid:5>",
+        "request": "GET /oidc/<uuid:6>/api/oauth/serverinfo?server_id=<uuid:6>",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -7684,7 +7684,7 @@
       },
       {
         "step": "agents (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/agents",
+        "request": "GET /oidc/<uuid:6>/api/oauth/agents",
         "status": 401,
         "headers": {
           "cache-control": "no-store",
@@ -7694,7 +7694,7 @@
       },
       {
         "step": "servers (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/servers",
+        "request": "GET /oidc/<uuid:6>/api/oauth/servers",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -7703,7 +7703,7 @@
       },
       {
         "step": "membership, S (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/membership?server_id=<uuid:1>",
+        "request": "GET /oidc/<uuid:6>/api/oauth/membership?server_id=<uuid:1>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -7712,7 +7712,7 @@
       },
       {
         "step": "membership, another Server (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/membership?server_id=<uuid:5>",
+        "request": "GET /oidc/<uuid:6>/api/oauth/membership?server_id=<uuid:6>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -7721,7 +7721,7 @@
       },
       {
         "step": "membership, no server_id (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/membership",
+        "request": "GET /oidc/<uuid:6>/api/oauth/membership",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -7767,7 +7767,7 @@
       },
       {
         "step": "token, at another Server's issuer",
-        "request": "POST /oidc/<uuid:5>/api/oauth/token",
+        "request": "POST /oidc/<uuid:6>/api/oauth/token",
         "status": 400,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -7819,10 +7819,10 @@
           "cache-control": "no-store",
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\"}",
+        "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\",\"installation_id\":\"<uuid:4>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:4>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-owner\",\"preferred_username\":\"allowed-owner-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"owner\"}",
+          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:5>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-owner\",\"preferred_username\":\"allowed-owner-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"owner\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -7834,7 +7834,7 @@
           "cache-control": "private, no-store",
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:4>\",\"type\":\"human\",\"server_role\":\"owner\",\"preferred_username\":\"allowed-owner-<name:2>\",\"name\":\"allowed-owner\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:5>\",\"type\":\"human\",\"server_role\":\"owner\",\"preferred_username\":\"allowed-owner-<name:2>\",\"name\":\"allowed-owner\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (root)",
@@ -7858,7 +7858,7 @@
       },
       {
         "step": "serverinfo, another Server (root)",
-        "request": "GET /api/oauth/serverinfo?server_id=<uuid:5>",
+        "request": "GET /api/oauth/serverinfo?server_id=<uuid:6>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -7898,7 +7898,7 @@
       },
       {
         "step": "membership, another Server (root)",
-        "request": "GET /api/oauth/membership?server_id=<uuid:5>",
+        "request": "GET /api/oauth/membership?server_id=<uuid:6>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -7923,7 +7923,7 @@
         "headers": {
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:4>\",\"type\":\"human\",\"server_role\":\"owner\",\"preferred_username\":\"allowed-owner-<name:2>\",\"name\":\"allowed-owner\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:5>\",\"type\":\"human\",\"server_role\":\"owner\",\"preferred_username\":\"allowed-owner-<name:2>\",\"name\":\"allowed-owner\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (S's issuer by id)",
@@ -7945,7 +7945,7 @@
       },
       {
         "step": "serverinfo, another Server (S's issuer by id)",
-        "request": "GET /oidc/<uuid:1>/api/oauth/serverinfo?server_id=<uuid:5>",
+        "request": "GET /oidc/<uuid:1>/api/oauth/serverinfo?server_id=<uuid:6>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -7983,7 +7983,7 @@
       },
       {
         "step": "membership, another Server (S's issuer by id)",
-        "request": "GET /oidc/<uuid:1>/api/oauth/membership?server_id=<uuid:5>",
+        "request": "GET /oidc/<uuid:1>/api/oauth/membership?server_id=<uuid:6>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -8006,7 +8006,7 @@
         "headers": {
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:4>\",\"type\":\"human\",\"server_role\":\"owner\",\"preferred_username\":\"allowed-owner-<name:2>\",\"name\":\"allowed-owner\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:5>\",\"type\":\"human\",\"server_role\":\"owner\",\"preferred_username\":\"allowed-owner-<name:2>\",\"name\":\"allowed-owner\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (S's issuer by slug)",
@@ -8028,7 +8028,7 @@
       },
       {
         "step": "serverinfo, another Server (S's issuer by slug)",
-        "request": "GET /oidc/allowed-<name:1>/api/oauth/serverinfo?server_id=<uuid:5>",
+        "request": "GET /oidc/allowed-<name:1>/api/oauth/serverinfo?server_id=<uuid:6>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -8066,7 +8066,7 @@
       },
       {
         "step": "membership, another Server (S's issuer by slug)",
-        "request": "GET /oidc/allowed-<name:1>/api/oauth/membership?server_id=<uuid:5>",
+        "request": "GET /oidc/allowed-<name:1>/api/oauth/membership?server_id=<uuid:6>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -8084,7 +8084,7 @@
       },
       {
         "step": "userinfo (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/userinfo",
+        "request": "GET /oidc/<uuid:6>/api/oauth/userinfo",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -8093,7 +8093,7 @@
       },
       {
         "step": "serverinfo, no server_id (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/serverinfo",
+        "request": "GET /oidc/<uuid:6>/api/oauth/serverinfo",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -8102,7 +8102,7 @@
       },
       {
         "step": "serverinfo, S (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/serverinfo?server_id=<uuid:1>",
+        "request": "GET /oidc/<uuid:6>/api/oauth/serverinfo?server_id=<uuid:1>",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -8111,7 +8111,7 @@
       },
       {
         "step": "serverinfo, another Server (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/serverinfo?server_id=<uuid:5>",
+        "request": "GET /oidc/<uuid:6>/api/oauth/serverinfo?server_id=<uuid:6>",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -8120,7 +8120,7 @@
       },
       {
         "step": "agents (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/agents",
+        "request": "GET /oidc/<uuid:6>/api/oauth/agents",
         "status": 401,
         "headers": {
           "cache-control": "no-store",
@@ -8130,7 +8130,7 @@
       },
       {
         "step": "servers (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/servers",
+        "request": "GET /oidc/<uuid:6>/api/oauth/servers",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -8139,7 +8139,7 @@
       },
       {
         "step": "membership, S (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/membership?server_id=<uuid:1>",
+        "request": "GET /oidc/<uuid:6>/api/oauth/membership?server_id=<uuid:1>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -8148,7 +8148,7 @@
       },
       {
         "step": "membership, another Server (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/membership?server_id=<uuid:5>",
+        "request": "GET /oidc/<uuid:6>/api/oauth/membership?server_id=<uuid:6>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -8157,7 +8157,7 @@
       },
       {
         "step": "membership, no server_id (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/membership",
+        "request": "GET /oidc/<uuid:6>/api/oauth/membership",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -8206,7 +8206,7 @@
       },
       {
         "step": "token, at another Server's issuer",
-        "request": "POST /oidc/<uuid:5>/api/oauth/token",
+        "request": "POST /oidc/<uuid:6>/api/oauth/token",
         "status": 400,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -8258,10 +8258,10 @@
           "cache-control": "no-store",
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\"}",
+        "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\",\"installation_id\":\"<uuid:4>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:4>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"admin\"}",
+          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:5>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"admin\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -8273,7 +8273,7 @@
           "cache-control": "private, no-store",
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:4>\",\"type\":\"human\",\"server_role\":\"admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"name\":\"allowed-admin\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:5>\",\"type\":\"human\",\"server_role\":\"admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"name\":\"allowed-admin\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (root)",
@@ -8297,7 +8297,7 @@
       },
       {
         "step": "serverinfo, another Server (root)",
-        "request": "GET /api/oauth/serverinfo?server_id=<uuid:5>",
+        "request": "GET /api/oauth/serverinfo?server_id=<uuid:6>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -8337,7 +8337,7 @@
       },
       {
         "step": "membership, another Server (root)",
-        "request": "GET /api/oauth/membership?server_id=<uuid:5>",
+        "request": "GET /api/oauth/membership?server_id=<uuid:6>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -8362,7 +8362,7 @@
         "headers": {
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:4>\",\"type\":\"human\",\"server_role\":\"admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"name\":\"allowed-admin\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:5>\",\"type\":\"human\",\"server_role\":\"admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"name\":\"allowed-admin\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (S's issuer by id)",
@@ -8384,7 +8384,7 @@
       },
       {
         "step": "serverinfo, another Server (S's issuer by id)",
-        "request": "GET /oidc/<uuid:1>/api/oauth/serverinfo?server_id=<uuid:5>",
+        "request": "GET /oidc/<uuid:1>/api/oauth/serverinfo?server_id=<uuid:6>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -8422,7 +8422,7 @@
       },
       {
         "step": "membership, another Server (S's issuer by id)",
-        "request": "GET /oidc/<uuid:1>/api/oauth/membership?server_id=<uuid:5>",
+        "request": "GET /oidc/<uuid:1>/api/oauth/membership?server_id=<uuid:6>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -8445,7 +8445,7 @@
         "headers": {
           "content-type": "application/json; charset=utf-8"
         },
-        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:4>\",\"type\":\"human\",\"server_role\":\"admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"name\":\"allowed-admin\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
+        "body": "{\"scope\":\"openid profile\",\"client_id\":\"allowed-<name:1>\",\"client_name\":\"Allowed App\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"sub\":\"<uuid:5>\",\"type\":\"human\",\"server_role\":\"admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"name\":\"allowed-admin\",\"avatar_url\":null,\"picture\":null,\"description\":null}"
       },
       {
         "step": "serverinfo, no server_id (S's issuer by slug)",
@@ -8467,7 +8467,7 @@
       },
       {
         "step": "serverinfo, another Server (S's issuer by slug)",
-        "request": "GET /oidc/allowed-<name:1>/api/oauth/serverinfo?server_id=<uuid:5>",
+        "request": "GET /oidc/allowed-<name:1>/api/oauth/serverinfo?server_id=<uuid:6>",
         "status": 403,
         "headers": {
           "cache-control": "no-store",
@@ -8505,7 +8505,7 @@
       },
       {
         "step": "membership, another Server (S's issuer by slug)",
-        "request": "GET /oidc/allowed-<name:1>/api/oauth/membership?server_id=<uuid:5>",
+        "request": "GET /oidc/allowed-<name:1>/api/oauth/membership?server_id=<uuid:6>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -8523,7 +8523,7 @@
       },
       {
         "step": "userinfo (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/userinfo",
+        "request": "GET /oidc/<uuid:6>/api/oauth/userinfo",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -8532,7 +8532,7 @@
       },
       {
         "step": "serverinfo, no server_id (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/serverinfo",
+        "request": "GET /oidc/<uuid:6>/api/oauth/serverinfo",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -8541,7 +8541,7 @@
       },
       {
         "step": "serverinfo, S (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/serverinfo?server_id=<uuid:1>",
+        "request": "GET /oidc/<uuid:6>/api/oauth/serverinfo?server_id=<uuid:1>",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -8550,7 +8550,7 @@
       },
       {
         "step": "serverinfo, another Server (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/serverinfo?server_id=<uuid:5>",
+        "request": "GET /oidc/<uuid:6>/api/oauth/serverinfo?server_id=<uuid:6>",
         "status": 401,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -8559,7 +8559,7 @@
       },
       {
         "step": "agents (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/agents",
+        "request": "GET /oidc/<uuid:6>/api/oauth/agents",
         "status": 401,
         "headers": {
           "cache-control": "no-store",
@@ -8569,7 +8569,7 @@
       },
       {
         "step": "servers (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/servers",
+        "request": "GET /oidc/<uuid:6>/api/oauth/servers",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -8578,7 +8578,7 @@
       },
       {
         "step": "membership, S (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/membership?server_id=<uuid:1>",
+        "request": "GET /oidc/<uuid:6>/api/oauth/membership?server_id=<uuid:1>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -8587,7 +8587,7 @@
       },
       {
         "step": "membership, another Server (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/membership?server_id=<uuid:5>",
+        "request": "GET /oidc/<uuid:6>/api/oauth/membership?server_id=<uuid:6>",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -8596,7 +8596,7 @@
       },
       {
         "step": "membership, no server_id (another Server's issuer)",
-        "request": "GET /oidc/<uuid:5>/api/oauth/membership",
+        "request": "GET /oidc/<uuid:6>/api/oauth/membership",
         "status": 404,
         "headers": {
           "content-type": "application/json; charset=utf-8"
@@ -8645,7 +8645,7 @@
       },
       {
         "step": "token, at another Server's issuer",
-        "request": "POST /oidc/<uuid:5>/api/oauth/token",
+        "request": "POST /oidc/<uuid:6>/api/oauth/token",
         "status": 400,
         "headers": {
           "content-type": "application/json; charset=utf-8"

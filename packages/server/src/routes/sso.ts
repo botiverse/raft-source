@@ -14,7 +14,6 @@
  * The source-available edition has no SSO (edition.ts): every route here
  * answers 404 before it reads anything (refuseWithoutEnterpriseSso).
  */
-import { setRequestTraceErrorCode } from "../middleware/requestObservability";
 import { Router, urlencoded, type Request, type Response, type Router as RouterType } from "express";
 import { createHash, hkdfSync } from "node:crypto";
 import { openAesGcmEnvelope, sealAesGcmEnvelope } from "../services/aesGcmEnvelope";
@@ -22,7 +21,9 @@ import { and, eq, isNotNull, isNull } from "drizzle-orm";
 import { currentDate } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import { serverSsoConnections, serverSsoDomains, ssoIdentities } from "../db/schema";
-import { signAccessToken } from "../middleware/auth";
+import { issueAccessTokenForSessionWithTtl } from "../middleware/auth";
+import { attachAuthTraceIdentity } from "../middleware/requestObservability";
+import { recordAuthSessionIssuedTrace } from "./authRefreshTrace";
 import { evaluateFeatureFlag, SERVER_SSO_FEATURE_FLAG_KEY } from "../services/featureFlagService";
 import { recordIntegrationAuditEventBestEffort, recordIntegrationAuditEvent } from "../services/integrationAuditService";
 import type { LegalAcceptanceInput } from "../services/legalAcceptanceService";
@@ -72,8 +73,8 @@ export function enterpriseSsoUnavailableResponse(res: Response, err: unknown): b
 
 /**
  * Middleware ahead of every SSO route, sign-in (here) and settings
- * (serverSso.ts): an edition without SSO refuses before a body, code or
- * assertion is read.
+ * (serverSso.ts, behind only its flag gate): an edition without SSO refuses
+ * before a body, code or assertion is read.
  */
 export function refuseWithoutEnterpriseSso(_req: Request, res: Response, next: () => void): void {
   if (!enterpriseSsoAllowed() && enterpriseSsoUnavailableResponse(res, new EnterpriseSsoUnavailableError())) return;
@@ -423,6 +424,7 @@ ssoRouter.get("/saml/metadata/:connectionId", async (req, res) => {
     : [];
   const config = connection ? (connection.draftConfig?.protocol === "saml" ? connection.draftConfig : connection.config) : null;
   if (!connection || !config || config.protocol !== "saml" || !(await ssoEnabledFor(connection.serverId))) {
+    // refusal-ok: SAML SP metadata is fetched by an IdP importer, not a Raft client; a plain-text 404, never the JSON envelope
     res.status(404).type("text/plain").send("Not found");
     return;
   }
@@ -581,15 +583,13 @@ ssoRouter.post("/complete", async (req, res) => {
     // A web code (no PKCE verifier) from another browser: refused before any
     // lookup, the same whether or not the code exists.
     if (!codeVerifier && !browserBound) {
-      setRequestTraceErrorCode(res, "browser_mismatch");
-      res.status(400).json({ error: "This sign-in could not be finished. Refresh the page and sign in again.", code: "browser_mismatch" });
+      refuse(res, 400, { code: "browser_mismatch", error: "This sign-in could not be finished. Refresh the page and sign in again." });
       return;
     }
     const taken = code ? await takeSsoCompletion(code, { codeVerifier, browserBound }) : { ok: false as const, reason: "invalid_code" as const };
     if (!taken.ok) {
       if (browserBound) res.append("Set-Cookie", clearCompletionBindingCookie(COMPLETION_BINDING, code));
-      setRequestTraceErrorCode(res, taken.reason);
-      res.status(400).json({ error: "This sign-in has expired. Start again.", code: taken.reason });
+      refuse(res, 400, { code: taken.reason, error: "This sign-in has expired. Start again." });
       return;
     }
     const leg = taken.row;
@@ -603,15 +603,13 @@ ssoRouter.post("/complete", async (req, res) => {
     });
     if (result.kind === "refused" && result.reason === "legal_acceptance_required") {
       await releaseSsoCompletion(leg.id);
-      setRequestTraceErrorCode(res, "legal_acceptance_required");
-      res.status(409).json({ error: "Accept the terms to create your account.", code: "legal_acceptance_required" });
+      refuse(res, 409, { code: "legal_acceptance_required", error: "Accept the terms to create your account." });
       return;
     }
     await finishSsoTransaction(leg.id);
     if (leg.kind === "web") res.append("Set-Cookie", clearCompletionBindingCookie(COMPLETION_BINDING, code));
     if (result.kind === "refused") {
-      setRequestTraceErrorCode(res, result.reason);
-      res.status(403).json({ error: "Single sign-on can't sign you in.", code: result.reason });
+      refuse(res, 403, { code: result.reason, error: "Single sign-on can't sign you in." });
       return;
     }
     if (result.kind === "second_factor_required") {
@@ -633,13 +631,31 @@ ssoRouter.post("/complete", async (req, res) => {
 
 /** The success body of an SSO sign-in (first step or second): tokens, then auto-join (RFC 083 §6.1). */
 export async function sendSsoSignIn(
-  _req: Request,
+  req: Request,
   res: Response,
   signedIn: Extract<SsoSignInResult, { kind: "signed_in" }>,
   returnTo: string | null,
   extra: Record<string, unknown> = {},
 ): Promise<void> {
-  const accessToken = signAccessToken(signedIn.userId, signedIn.session.familyId);
+  const { accessToken, ttlSeconds } = await issueAccessTokenForSessionWithTtl({
+    userId: signedIn.userId,
+    familyId: signedIn.session.familyId,
+    scope: signedIn.session.scope,
+    issuedClientPlatform: signedIn.session.issuedClientPlatform,
+    sessionExpiresAt: signedIn.session.expiresAt,
+  });
+  attachAuthTraceIdentity(req, {
+    userId: signedIn.userId,
+    sessionId: signedIn.session.sessionId,
+    source: "sso_login",
+    accessTokenTtlSeconds: ttlSeconds,
+  });
+  recordAuthSessionIssuedTrace({
+    flow: "sso_login",
+    userId: signedIn.userId,
+    sessionId: signedIn.session.sessionId,
+    accessTokenTtlSeconds: ttlSeconds,
+  });
   let joined: string = "off";
   try {
     joined = (await autoJoinAfterSsoSignIn(signedIn)).kind;

@@ -11,6 +11,8 @@ import {
   SIDEBAR_SORT_MODES,
 } from "../../features/sidebar/sections/sidebarSortSections";
 import type { SidebarSortSection } from "../../features/sidebar/sections/sidebarSortSections";
+import { trackSidebarAction } from "../../analytics/entries";
+import { SIDEBAR_SORT_ACTION } from "../../features/sidebar/sidebarActionTracking";
 
 export function SidebarSortMenu({
   section,
@@ -31,13 +33,16 @@ export function SidebarSortMenu({
     checked: mode === value,
     label: formatMessage({ id: SIDEBAR_SORT_LABEL_ID[mode] }),
     onClick: () => {
+      trackSidebarAction(SIDEBAR_SORT_ACTION[mode], "section_header");
       onChange(mode);
       setOpenSortMenu(null);
     },
   })), [formatMessage, onChange, setOpenSortMenu, value]);
   // One sort menu at a time: opening one replaces the other; a close only
   // clears the one that closed.
+  // A section head's sort control (sidebar_action_selected open_sort, then sort_* chosen in it; section_header).
   const handleOpenChange = useCallback((nextOpen: boolean) => {
+    if (nextOpen) trackSidebarAction("open_sort", "section_header");
     setOpenSortMenu((current) => (nextOpen ? section : current === section ? null : current));
   }, [section, setOpenSortMenu]);
   // The button sits in the section header: its press must not also fold the

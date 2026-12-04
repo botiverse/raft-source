@@ -3,7 +3,7 @@ import { test } from "vitest";
 import type { AgentConfig, RuntimeModelSet } from "@botiverse/raft-shared";
 import { buildRuntimeErrorDiagnosticEnvelope } from "../runtimeErrorDiagnostics";
 import { recoverableRuntimeProcessCloseReason } from "../runtimeErrorDeliveryPolicy";
-import { AntigravityDriver, antigravityLegacyEffort, antigravityModelArgs, buildAntigravityArgs } from "./antigravity";
+import { ANTIGRAVITY_ENV_OVERRIDES, AntigravityDriver, antigravityLegacyEffort, antigravityModelArgs, buildAntigravityArgs } from "./antigravity";
 import type { ParsedEvent, RuntimeDriver, SpawnContext } from "./types";
 
 const ctx = (overrides: Partial<AgentConfig> = {}): SpawnContext => ({
@@ -95,6 +95,13 @@ test("agy runs with stream-json output", () => {
   const args = buildAntigravityArgs(ctx());
   assert.equal(flagValue(args, "--output-format"), "stream-json");
   assert.ok(args.includes("--dangerously-skip-permissions"));
+});
+
+test("ANTIGRAVITY_ENV_OVERRIDES strips SSH vars and disables agy auto-updater with literal lowercase true (#proj-runtime:#120)", () => {
+  assert.equal(ANTIGRAVITY_ENV_OVERRIDES.SSH_CLIENT, undefined);
+  assert.equal(ANTIGRAVITY_ENV_OVERRIDES.SSH_CONNECTION, undefined);
+  assert.equal(ANTIGRAVITY_ENV_OVERRIDES.SSH_TTY, undefined);
+  assert.equal(ANTIGRAVITY_ENV_OVERRIDES.AGY_CLI_DISABLE_AUTO_UPDATE, "true");
 });
 
 /** A driver as spawn() leaves it, without starting agy. */

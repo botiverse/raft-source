@@ -68,3 +68,20 @@ test("a sub-agent's row belongs to a task by its own id, else by its call when e
   assert.equal(backgroundTaskForSubagentRow(tasks, { parentToolUseId: "toolu_unknown" }), null);
   assert.equal(backgroundTaskForSubagentRow(tasks, {}), null);
 });
+
+test("#oar-raft:#67: remote mcp_task is excluded from silent-task candidates and never removed by local process-tree checks", () => {
+  const tasks = new Map([
+    ["local_silent", { startedAtMs: 0, lastEventAtMs: 0, taskKind: "command" }],
+    ["remote_mcp", { startedAtMs: 0, lastEventAtMs: 0, taskKind: "mcp_task" }],
+  ]);
+  const now = 2 * BACKGROUND_TASK_SILENT_MS;
+  assert.deepEqual(silentBackgroundTasks(tasks, now).map((entry) => entry.taskId), ["local_silent"]);
+  assert.deepEqual(
+    silentTaskVerdict({ startedAtMs: 0, taskKind: "mcp_task" }, { treeUnreadable: false, descendants: [] }),
+    { remove: false, descendantsAlive: 0, treeUnreadable: false },
+  );
+  assert.deepEqual(
+    silentTaskVerdict({ startedAtMs: 0, taskKind: "mcp_task" }, { treeUnreadable: true }),
+    { remove: false, descendantsAlive: null, treeUnreadable: true },
+  );
+});

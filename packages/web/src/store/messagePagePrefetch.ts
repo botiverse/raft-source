@@ -6,9 +6,10 @@
  * else (opening the channel in the store, unread and read marking, the
  * history-read bookkeeping) still happens at mount.
  */
+import { PREFETCH_REQUEST_HEADER, PREFETCH_REQUEST_IDLE } from "@botiverse/raft-shared";
 import { createHeldRead } from "./heldRead";
 import { latestPagePath } from "./channelPageQuery";
-import type { HeldReadRequest, TakenRead } from "./heldRead";
+import type { HeldIntentRead, HeldReadRequest, TakenRead } from "./heldRead";
 import { noteMessageHistoryRequest } from "./messageStore";
 import type { Message } from "./messageStore";
 
@@ -30,13 +31,36 @@ export function messageWindowRequest(channelId: string, messageId: string): Held
  * it again at mount, which is only stricter. `bucket` is the conversation's
  * list at the click: rows after its newest arrived since (withLiveRowsAfter).
  */
-export function prefetchMessagePage(request: HeldReadRequest, userId: string | null, bucket: readonly Message[] | undefined): void {
+export function prefetchMessagePage(request: HeldReadRequest, userId: string | null, bucket: readonly Message[] | undefined, intent = false): void {
   noteMessageHistoryRequest();
-  slot.send(request, userId, maxSeq(bucket ?? []));
+  slot.send(request, userId, maxSeq(bucket ?? []), intent);
+}
+
+/**
+ * The idle prefetch of an unread conversation (navigation/idleUnreadPrefetch.ts):
+ * the same read, held as an intent read (a click joins it only while in
+ * flight). Returns the read held, for the prefetch to keep its answer as a
+ * cached page (idlePrefetchedPages.ts); null when none was sent.
+ */
+export function prefetchIdleMessagePage(request: HeldReadRequest, userId: string | null, bucket: readonly Message[] | undefined): TakenRead | null {
+  noteMessageHistoryRequest();
+  // Marked as a prefetch (the server records no paywall_hit for it); held under the same key, so the click joins it.
+  const marked: HeldReadRequest = { url: request.url, config: { ...request.config, headers: { ...request.config?.headers, [PREFETCH_REQUEST_HEADER]: PREFETCH_REQUEST_IDLE } } };
+  return slot.send(marked, userId, maxSeq(bucket ?? []), true, true);
+}
+
+/** Any page read (a hover's, a click's) is in flight: an idle prefetch sent now would replace it in the slot. */
+export function messagePageSlotBusy(): boolean {
+  return slot.busy();
 }
 
 function maxSeq(messages: readonly Message[]): number {
   return Math.max(0, ...messages.map((message) => message.seq || 0));
+}
+
+/** The page's read sent on intent (a mouse resting on its sidebar row), while still in flight; null otherwise. */
+export function heldIntentMessagePage(request: HeldReadRequest, userId: string | null): HeldIntentRead | null {
+  return slot.intentInFlight(request, userId);
 }
 
 export function takeMessagePage(request: HeldReadRequest, userId: string | null): TakenRead | null {

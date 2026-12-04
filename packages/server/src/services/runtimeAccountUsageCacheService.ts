@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import {
   currentTimeMs,
   RUNTIME_ACCOUNT_USAGE_PROVIDERS,
@@ -12,6 +14,7 @@ export const RUNTIME_ACCOUNT_USAGE_CACHE_TTL_SECONDS = 24 * 60 * 60;
 export const RUNTIME_ACCOUNT_USAGE_REFRESH_COOLDOWN_SECONDS = 2 * 60;
 const CACHE_KEY_PREFIX = "slock:runtime-account-usage:v2";
 const REFRESH_KEY_PREFIX = "slock:runtime-account-usage-refresh:v2";
+export const DELETE_IF_VALUE_LUA = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
 
 export type RuntimeAccountUsageCacheRead =
   | { state: "missing"; snapshot: null }
@@ -21,6 +24,9 @@ export interface RuntimeAccountUsageCacheBackend {
   get(key: string): Promise<string | null>;
   set(key: string, value: string, ttlSeconds: number): Promise<void>;
   setIfAbsent(key: string, value: string, ttlSeconds: number): Promise<boolean>;
+  delete(key: string): Promise<void>;
+  /** Deletes the key only while it still holds `value` (a lease given back by its holder); true when it did. */
+  deleteIfValue(key: string, value: string): Promise<boolean>;
 }
 
 type LocalEntry = { value: string; expiresAtMs: number };
@@ -44,6 +50,14 @@ const localBackend: RuntimeAccountUsageCacheBackend = {
     await this.set(key, value, ttlSeconds);
     return true;
   },
+  async delete(key) {
+    localEntries.delete(key);
+  },
+  async deleteIfValue(key, value) {
+    if (await this.get(key) !== value) return false;
+    localEntries.delete(key);
+    return true;
+  },
 };
 
 const redisBackend: RuntimeAccountUsageCacheBackend = {
@@ -55,6 +69,12 @@ const redisBackend: RuntimeAccountUsageCacheBackend = {
   },
   async setIfAbsent(key, value, ttlSeconds) {
     return (await getRedis().set(key, value, "EX", ttlSeconds, "NX")) === "OK";
+  },
+  async delete(key) {
+    await getRedis().del(key);
+  },
+  async deleteIfValue(key, value) {
+    return (await getRedis().eval(DELETE_IF_VALUE_LUA, 1, key, value)) === 1;
   },
 };
 
@@ -77,6 +97,17 @@ export function createRuntimeAccountUsageRoutingBackend({
     },
     async setIfAbsent(key, value, ttlSeconds) {
       return current().setIfAbsent(key, value, ttlSeconds);
+    },
+    async delete(key) {
+      await current().delete(key);
+    },
+    // A lease may have been taken on the other storage before availability
+    // changed: try both. The value is the holder's own token, so this never
+    // deletes anyone else's lease.
+    async deleteIfValue(key, value) {
+      const deletedLocal = await local.deleteIfValue(key, value);
+      const deletedShared = isSharedAvailable() ? await shared.deleteIfValue(key, value) : false;
+      return deletedLocal || deletedShared;
     },
   };
 }
@@ -140,13 +171,26 @@ export class RuntimeAccountUsageCacheService {
     };
   }
 
-  async tryAcquireRefresh(machineId: string, providerValue: string): Promise<boolean> {
-    if (!isProvider(providerValue)) return false;
-    return this.backend.setIfAbsent(
+  /** Takes the refresh cooldown; returns its holder's token, or null while another one holds it. */
+  async tryAcquireRefresh(machineId: string, providerValue: string): Promise<string | null> {
+    if (!isProvider(providerValue)) return null;
+    const token = randomUUID();
+    const acquired = await this.backend.setIfAbsent(
       refreshKey(machineId, providerValue),
-      "1",
+      token,
       RUNTIME_ACCOUNT_USAGE_REFRESH_COOLDOWN_SECONDS,
     );
+    return acquired ? token : null;
+  }
+
+  /**
+   * Gives the cooldown back after a refresh that produced no snapshot (timeout,
+   * computer offline), so a retry runs at once. Only the cooldown taken with
+   * `token`: one that expired and was taken again since stays.
+   */
+  async releaseRefresh(machineId: string, providerValue: string, token: string): Promise<void> {
+    if (!isProvider(providerValue)) return;
+    await this.backend.deleteIfValue(refreshKey(machineId, providerValue), token);
   }
 }
 

@@ -8,6 +8,7 @@ import { eq } from "drizzle-orm";
 
 import { getDb } from "../db/index";
 import { featureFlags, users } from "../db/schema";
+import { waitForRequestSpans } from "../test/handlerTraceEvents";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 const ATTACKER_EMAIL = "attacker@slock.test";
@@ -92,8 +93,8 @@ test("web social sign-in: another browser cannot redeem someone's completion cod
       const victim = await complete(app.baseUrl, code, "");
       assert.deepEqual({ status: victim.status, code: victim.body.code }, refused);
       // The switch is judged by this attribute per client version once it is on.
-      const refusedSpan = sink.getAllSpans().find((span) =>
-        span.name === "server.http.request" && span.attrs?.route_pattern === "/api/auth/:provider/complete");
+      const [refusedSpan] = await waitForRequestSpans(() => sink.getAllSpans().filter((span) =>
+        span.name === "server.http.request" && span.attrs?.route_pattern === "/api/auth/:provider/complete"));
       assert.equal(refusedSpan?.attrs?.error_code, "browser_mismatch");
       assert.equal(victim.body.accessToken, undefined, "no session for the victim's browser");
       const forged = await complete(app.baseUrl, code, `${binding.split("=")[0]}=forged`);

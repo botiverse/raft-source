@@ -5,7 +5,7 @@ import * as messageService from "./messageService";
  * Closed registry of every `message:new` / `message:updated` producer surface
  * (slock#4593). Each entry pins event / audience / authority / applyTarget /
  * presence and the post-projection payload key set. The registry test
- * (messageRealtimeEvents.test.ts) enforces marker<->callsite bijection against
+ * (messageRealtimeEvents.contract.test.ts) enforces marker<->callsite bijection against
  * source; the canonical manifest producer test (canonicalMessageManifest.
  * producer.test.ts) enforces G6 reverse closure: every payload key must be
  * canonical or explicitly excluded in the manifest ledger.
@@ -25,7 +25,11 @@ type TypeEqual<A, B> = (<T>() => T extends A ? 1 : 2) extends
 type AssertTrue<T extends true> = T;
 type ArrayKeys<T extends readonly string[]> = T[number];
 type MessageRowKeys = Extract<keyof typeof messages.$inferSelect, string>;
-type StorageOnlyMessageSocketKey = "agentSendKey" | "searchText" | "searchVector" | "senderHandle" | "serverId" | "causalActorType" | "causalActorId" | "systemSubtype" | "senderTimezone" | "senderOrigin";
+// The system-message provenance columns (causal actor, subtype, countsUnread,
+// agentOnly, quietForPeople) ride rich `message:new` rows as additive undeclared fields web's
+// live unread reads (packages/web/src/store/inboxInPlaceUnread.ts); they are
+// not manifest payload keys.
+type StorageOnlyMessageSocketKey = "agentSendKey" | "searchText" | "searchVector" | "senderHandle" | "serverId" | "causalActorType" | "causalActorId" | "systemSubtype" | "countsUnread" | "agentOnly" | "quietForPeople" | "senderTimezone" | "senderOrigin" | "sentByWorkerLaunchId";
 type HydratedMessageContextPayload =
   Omit<NonNullable<Awaited<ReturnType<typeof messageService.getMessageContext>>>["messages"][number], StorageOnlyMessageSocketKey>;
 type HydratedMessageContextKeys = Extract<keyof HydratedMessageContextPayload, string>;
@@ -44,6 +48,9 @@ export const messageServiceBasePayloadKeys = [
   // RFC 077 PR 2b: set when the owner retracted a delegated message.
   "deletedAt",
   "externalAuthor",
+  // People's clients only: where a bridged body names a Slack member picked in
+  // Slack (external_projection rows only; agent projections drop it).
+  "externalMentionSpans",
   "id",
   "mentions",
   "messageType",
@@ -131,24 +138,6 @@ export const MESSAGE_REALTIME_PRODUCER_REGISTRY: ProducerRegistryEntry[] = [
     payloadKeys: hydratedMessageUpdatePayloadKeys,
   },
   {
-    id: "routes/internal.ts#task-route.new.internal-agent#message:new",
-    event: "message:new",
-    audience: "task target channel room",
-    authority: "internal agent task create route after agent scope and channel context checks",
-    applyTarget: "canonical task message row for chat flow; task* fields are task-domain projection; messageFold=excluded",
-    presence: "channel room only",
-    payloadKeys: messageSocketPayloadKeys,
-  },
-  {
-    id: "routes/internalAgentApi.ts#task-route.new.agent-api#message:new",
-    event: "message:new",
-    audience: "task target channel room",
-    authority: "agent API taskCreate after request validation and channel context checks",
-    applyTarget: "canonical task message row for chat flow; task* fields are task-domain projection; messageFold=excluded",
-    presence: "channel room only",
-    payloadKeys: messageSocketPayloadKeys,
-  },
-  {
     id: "routes/messages.ts#route-message.updated.attachment-preview#message:updated",
     event: "message:updated",
     audience: "local channel projection room",
@@ -165,15 +154,6 @@ export const MESSAGE_REALTIME_PRODUCER_REGISTRY: ProducerRegistryEntry[] = [
     applyTarget: "hydrated projected message context update; viewer-scoped attachment comment metadata stripped",
     presence: "channel room only, projected for joint targets",
     payloadKeys: hydratedMessageUpdatePayloadKeys,
-  },
-  {
-    id: "routes/tasks.ts#task-route.new.user#message:new",
-    event: "message:new",
-    audience: "task target channel room",
-    authority: "authenticated channel task create route after channel access checks",
-    applyTarget: "canonical task message row for chat flow; task* fields are task-domain projection; messageFold=excluded",
-    presence: "channel room only",
-    payloadKeys: messageSocketPayloadKeys,
   },
   {
     id: "services/messageService.ts#message-service.external-reaction.updated#message:updated",
@@ -309,15 +289,6 @@ export const MESSAGE_REALTIME_PRODUCER_REGISTRY: ProducerRegistryEntry[] = [
     applyTarget: "canonical persisted message row projected to joint local thread",
     presence: "per-follower user room scoped to the joint thread projection's server",
     payloadKeys: enrichedMessagePayloadKeys,
-  },
-  {
-    id: "services/taskRealtimeEvents.ts#task-message.new.projector#message:new",
-    event: "message:new",
-    audience: "task target channel room",
-    authority: "helper caller owns route-level authorization and task persistence",
-    applyTarget: "allowlisted task message row for chat flow; task* fields are task-domain projection; messageFold=excluded",
-    presence: "channel room only",
-    payloadKeys: messageSocketPayloadKeys,
   },
   {
     id: "services/taskRealtimeEvents.ts#task-message.updated.projector#message:updated",

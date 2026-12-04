@@ -329,7 +329,17 @@ export function mapReadbackInput(input: {
 export function evaluateReadbackAssertions(input: {
   assertions: Extract<AgentManifestActionV1["readback"], { mode: "action" }>["assertions"];
   response: unknown;
-}): { passed: boolean; failedPointer?: string } {
+}): {
+  passed: boolean;
+  failedPointer?: string;
+  /** The first assertion that failed, and what the readback had at its pointer (`missing` when absent). */
+  failed?: {
+    pointer: string;
+    operator: "exists" | "equals" | "not_equals";
+    expected?: JsonValue;
+    actual: { present: true; value: unknown } | { present: false };
+  };
+} {
   for (const assertion of input.assertions) {
     const actual = resolveJsonPointer(input.response, assertion.pointer);
     let passed: boolean;
@@ -341,7 +351,18 @@ export function evaluateReadbackAssertions(input: {
       const equals = canonicalJson(actual) === canonicalJson(assertion.value);
       passed = assertion.operator === "equals" ? equals : !equals;
     }
-    if (!passed) return { passed: false, failedPointer: assertion.pointer };
+    if (!passed) {
+      return {
+        passed: false,
+        failedPointer: assertion.pointer,
+        failed: {
+          pointer: assertion.pointer,
+          operator: assertion.operator,
+          ...(assertion.operator === "exists" ? {} : { expected: assertion.value }),
+          actual: actual === MISSING ? { present: false } : { present: true, value: actual },
+        },
+      };
+    }
   }
   return { passed: true };
 }

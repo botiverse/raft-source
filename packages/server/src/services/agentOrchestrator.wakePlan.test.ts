@@ -53,3 +53,15 @@ test("planWakeAction attempts wake for active agents with no runtime process", (
     "attempt-wake",
   );
 });
+
+test("planWakeAction keeps messages back while the Computer holds the agent's deliveries, whatever its runtime state", () => {
+  for (const dbStatus of ["active", "inactive"] as const) {
+    for (const runtimeState of ["running_idle", "not_running"] as const) {
+      assert.equal(
+        planWakeAction(wakeInput({ controlGate: "delivery_held", dbStatus, resetMode: null, runtimeState })),
+        "suppress-delivery-hold",
+      );
+    }
+  }
+  assert.equal(planWakeAction(wakeInput({ controlGate: "delivery_held", dbStatus: "stopped", resetMode: null })), "suppress-stopped");
+});

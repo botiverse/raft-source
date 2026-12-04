@@ -102,3 +102,17 @@ test("#244: an absent refusal records nothing (older webs); an unlisted one is o
     assert.equal(inboxFetchTriggerTraceAttrs("thread_reply", "1", bad).fetch_refused, "other", bad);
   }
 });
+
+test("#244: a not_listed thread reply's insert refusal is fetch_refused_detail", () => {
+  assert.deepEqual(
+    inboxFetchTriggerTraceAttrs("thread_reply", "1", "not_listed", "read_pending"),
+    { fetch_trigger: "thread_reply", fetch_coalesced: 1, fetch_refused: "not_listed", fetch_refused_detail: "read_pending" },
+  );
+  assert.equal(inboxFetchTriggerTraceAttrs("thread_reply", "1", "not_listed", "row_parent_unknown").fetch_refused_detail, "row_parent_unknown");
+  assert.equal(inboxFetchTriggerTraceAttrs("thread_reply", "1", "not_listed", "made_up").fetch_refused_detail, "other");
+  assert.equal("fetch_refused_detail" in inboxFetchTriggerTraceAttrs("thread_reply", "1", "not_listed"), false, "absent without the header");
+});
+
+test("#triage:#618: the web's load-more page is recorded as itself, not other", () => {
+  assert.deepEqual(activityListFetchTraceAttrs("inbox", "page"), { list: "inbox", fetch_kind: "list", fetch_reason: "page", ids_count: 0 });
+});

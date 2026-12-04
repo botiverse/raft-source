@@ -14,6 +14,13 @@ export interface ChannelConversionJobView {
   status: "pending" | "running" | "failed" | "done" | "canceled";
   phase: string;
   canCancel?: boolean;
+  /**
+   * Whether the server refuses writes to the channel while this job is its
+   * active one (the fenced conversion's phases), by the same rule the server's
+   * writer fence applies. False for an online move (channel_conversion_online_move_v1)
+   * in every phase, its switch's cleanup included. Absent from older servers.
+   */
+  blocksSending?: boolean;
   // Existing phase-specific wire payload, retained for protocol compatibility.
   progress?: Record<string, unknown>;
   error?: string | null;
@@ -61,7 +68,25 @@ export function projectConversionState(
   return { status: "idle", command, job: null };
 }
 
+function isActiveNonBlockingConversionJob(job: ChannelConversionJobView | null | undefined): job is ChannelConversionJobView {
+  return isActiveChannelConversionJob(job) && job?.blocksSending === false;
+}
+
 /** Conversion-specific write block only; callers still enforce archive/RBAC. */
 export function conversionStateBlocksSending(state: ChannelConversionState): boolean {
-  return state.status === "pending" || isActiveChannelConversionJob(state.job);
+  if (state.status === "pending") {
+    // Canceling or retrying an active non-blocking job (e.g. online move or
+    // post-switch cleanup) does not fence writes. Start, unknown jobs, and
+    // compensated failures (rollbackState: "restored") still block during admission.
+    if (
+      (state.command.kind === "cancel" || state.command.kind === "retry")
+      && isActiveNonBlockingConversionJob(state.job)
+      && (!state.command.jobId || state.command.jobId === state.job.id)
+    ) {
+      return false;
+    }
+    return true;
+  }
+  if (typeof state.job?.blocksSending === "boolean") return state.job.blocksSending;
+  return isActiveChannelConversionJob(state.job);
 }

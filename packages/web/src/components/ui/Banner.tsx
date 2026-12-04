@@ -6,7 +6,9 @@ import {
   BannerClose,
   BannerDescription,
   BannerTitle,
+  isHelperText,
 } from "@botiverse/raft-ui";
+import type { HelperText } from "@botiverse/raft-ui";
 import Tooltip from "./Tooltip";
 
 /**
@@ -44,7 +46,7 @@ type BannerCloseProps =
   | { onClose?: () => void; closeLabel: string }
   | { onClose?: undefined; closeLabel?: undefined };
 
-interface BannerBaseProps extends Omit<HTMLAttributes<HTMLDivElement>, "title"> {
+interface BannerBaseProps extends Omit<HTMLAttributes<HTMLDivElement>, "title" | "children"> {
   /** The banner's root element, e.g. to tell whether focus is inside it
    *  before it goes away. */
   ref?: Ref<HTMLDivElement>;
@@ -54,9 +56,12 @@ interface BannerBaseProps extends Omit<HTMLAttributes<HTMLDivElement>, "title"> 
   density?: BannerDensity;
   /** Optional bold heading rendered above the body. */
   title?: ReactNode;
-  /** Banner body. Most callsites pass a `<p>`-worthy string but any
-   *  ReactNode (links, button rows) is fine. */
-  children?: ReactNode;
+  /** Banner body, raft-ui's BannerDescription: a `helperText(…)` that names
+   *  its reason. A plain ReactNode is the banner bodies that predate raft-ui
+   *  0.103 (Writing › Helper text) and are not yet sorted into helper text,
+   *  a BannerTitle (a status) or a Toast; it is passed through with one cast,
+   *  counted by scripts/check-muted-text-debt.ts. New callers pass a HelperText. */
+  children?: HelperText | ReactNode;
   /** Convenience flag — render the conventional intent icon
    *  (OctagonAlert / TriangleAlert / Info / CircleCheck). When
    *  `false` (default), banner renders without an icon — matching
@@ -97,7 +102,11 @@ export default function AppBanner({
     <Banner {...rest} {...(live ? null : NON_LIVE)} status={intent} size={density} className={className}>
       {resolvedIcon}
       {title ? <BannerTitle>{title}</BannerTitle> : null}
-      {children ? <BannerDescription>{children}</BannerDescription> : null}
+      {children ? (
+        <BannerDescription>
+          {isHelperText(children) ? children : (children as never)}
+        </BannerDescription>
+      ) : null}
       {actions ? <BannerAction>{actions}</BannerAction> : null}
       {onClose ? (
         <Tooltip content={closeLabel}>

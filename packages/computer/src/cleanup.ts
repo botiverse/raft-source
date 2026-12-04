@@ -131,6 +131,7 @@ function defaultPsSpawn(): Promise<{ stdout: string; exitCode: number }> {
   return new Promise((resolve) => {
     const child = spawn("ps", ["-o", "pid,ppid,comm", "-A"], {
       stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
     });
     let out = "";
     child.stdout.on("data", (chunk) => {

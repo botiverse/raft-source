@@ -20,9 +20,9 @@ class MemoryStorage {
 Object.defineProperty(globalThis, "localStorage", { value: new MemoryStorage(), configurable: true });
 Object.defineProperty(globalThis, "sessionStorage", { value: new MemoryStorage(), configurable: true });
 
-const { useInboxStore, requestInboxBackgroundRefresh, cancelInboxBackgroundRefresh, INBOX_BACKGROUND_REFRESH_INTERVAL_MS } = await import("../src/store/inboxStore");
+const { useInboxStore, requestInboxBackgroundRefresh, cancelInboxBackgroundRefresh, resetInboxLocalReadSuppressionsForTests, INBOX_BACKGROUND_REFRESH_INTERVAL_MS } = await import("../src/store/inboxStore");
 const { resetInPlaceDriftForTests } = await import("../src/store/inboxInPlaceUnread");
-const { ROW_REREAD_DELAY_MS, resetInboxRowPositionForTests } = await import("../src/store/inboxRowPosition");
+const { ROW_REREAD_DELAY_MS, inboxRowRereadsForTests, resetInboxRowPositionForTests } = await import("../src/store/inboxRowPosition");
 const { buildInsertedThreadRow, insertedRowIndex } = await import("../src/store/inboxInsertedThreadRow");
 const { triggerServerReset } = await import("../src/store/serverResetRegistry");
 const { setScopeMarkedUnread } = await import("../src/store/markedUnreadStore");
@@ -97,6 +97,8 @@ let served: InboxItem[] = [];
 /** A list answer's totals and paging, over the ones computed from `served`. */
 let servedList: Record<string, unknown> = {};
 let reads: Array<{ ids: string | null; reason: unknown; trigger: unknown; refused: unknown }> = [];
+/** Each list read's X-Raft-Fetch-Refused-Detail, in order: why the row was not inserted. */
+let listReadDetails: unknown[] = [];
 type Trace = { event: string; outcome: string; detail: string; attrs: Record<string, unknown> };
 let traces: Trace[] = [];
 
@@ -105,6 +107,7 @@ function serve() {
     if (url !== "/channels/inbox") return { data: {}, headers: {} };
     const ids = config?.params?.ids ?? null;
     reads.push({ ids, reason: config?.headers?.["X-Raft-Fetch-Reason"], trigger: config?.headers?.["X-Raft-Fetch-Trigger"], refused: config?.headers?.["X-Raft-Fetch-Refused"] });
+    if (ids === null) listReadDetails.push(config?.headers?.["X-Raft-Fetch-Refused-Detail"]);
     const wanted = ids ? new Set(ids.split(",")) : null;
     const items = served.filter((item) => !wanted || wanted.has(item.kind === "thread" ? item.threadChannelId : (item as ChannelItem).channelId));
     return {
@@ -132,6 +135,7 @@ function serve() {
 function reset(opts: { flagOn?: boolean; followed?: FollowedThread[]; inbox?: Record<string, unknown>; channels?: unknown[] } = {}) {
   cancelInboxBackgroundRefresh();
   triggerServerReset();
+  resetInboxLocalReadSuppressionsForTests();
   resetInPlaceDriftForTests();
   resetInboxRowPositionForTests();
   resetServerFeatureFlagsForTests();
@@ -150,6 +154,7 @@ function reset(opts: { flagOn?: boolean; followed?: FollowedThread[]; inbox?: Re
   served = [];
   servedList = {};
   reads = [];
+  listReadDetails = [];
   traces = [];
   __setStateTransitionEmitterForTest((name, attrs) => {
     if (name !== "slock.state.transition") return;
@@ -321,8 +326,31 @@ test("more rows follow and its group is listed: the totals already count the thr
   } finally { restore(); }
 });
 
+/** #244: the X-Raft-Fetch-Refused-Detail each fallback's list read carries (the guard that refused). */
+const EXPECTED_DETAIL: Record<string, string> = {
+  // Not followed: the reason the unfollowed-thread skip kept the read. Follow unknown (no entry, no summary) asks for the
+  // thread's row instead of the list: inboxUnfollowedThreadReread.test.ts.
+  "unfollowed in this session": "not_followed_parent_unknown",
+  "the parent channel not known locally": "row_parent_unknown",
+  "the parent channel archived": "row_parent_unknown",
+  "the parent behind the history window": "row_parent_history",
+  "no position on the entry": "row_no_position",
+  "an earlier unread mention (its message unknown)": "row_mention_unknown",
+  "the Unread filter": "not_settled",
+  "a channel facet": "not_settled",
+  "oldest first": "not_settled",
+  "the saved page": "not_settled",
+  "the flag on for another server only": "flag_off",
+  "a row past the loaded window": "below_window",
+  "a joint parent": "row_joint",
+  "no parent channel in the reply": "row_not_thread",
+  "a task conversation": "row_not_thread",
+  "a system line": "row_system",
+  "my own reply with mentions": "row_own_mentions",
+  "a reply not newer than the entry": "row_not_newer",
+};
+
 const fallbacks: Array<[string, () => void, (() => void)?]> = [
-  ["not followed here (no entry)", () => reset({ followed: [] })],
   ["unfollowed in this session", () => reset(), () => useThreadStore.setState({ followOverrides: { "parent-1": false } })],
   ["the parent channel not known locally", () => reset({ channels: [] })],
   ["the parent channel archived", () => reset({ channels: [{ id: "channel-244", name: "general", type: "channel", archivedAt: "2026-11-01T00:00:00.000Z" }] })],
@@ -339,14 +367,33 @@ const fallbacks: Array<[string, () => void, (() => void)?]> = [
   ["a list read already asked for", () => reset(), () => { requestInboxBackgroundRefresh("resume_gap"); reads = []; }],
 ];
 
+/**
+ * #triage:#618: a row the frame cannot build, where a row read can (the list
+ * settled, no hold): the thread's row is asked for alone (`?ids=`), never the
+ * list (inboxUnlistedRow.ts; its answer is tests/inboxUnlistedRow.test.ts).
+ */
+const ROW_ASKED = new Set([
+  "unfollowed in this session", "the parent channel not known locally", "the parent channel archived", "the parent behind the history window",
+  "no position on the entry", "an earlier unread mention (its message unknown)", "no parent channel in the reply", "a task conversation",
+  "a system line", "my own reply with mentions", "a reply not newer than the entry",
+]);
+
+function assertRowAsked() {
+  assert.equal(threadRows().length, 0, "no row inserted from the frame");
+  assert.deepEqual(listReads(), [], "no list re-read");
+  assert.deepEqual(inboxRowRereadsForTests().pending, ["thread-244"], "the thread's row is asked for alone");
+}
+
 for (const [name, setUp, before] of fallbacks) {
-  test(`falls back to the list re-read (not_listed): ${name}`, async () => {
+  test(`${ROW_ASKED.has(name) ? "asks for the row alone" : "falls back to the list re-read"} (not_listed): ${name}`, async () => {
     setUp();
     try {
       before?.();
       threadUpdated(reply());
       await vi.advanceTimersByTimeAsync(0);
+      if (ROW_ASKED.has(name)) return assertRowAsked();
       assert.equal(threadRows().length, 0, "no row inserted");
+      if (EXPECTED_DETAIL[name]) assert.equal(listReadDetails.at(-1), EXPECTED_DETAIL[name], "why the row was not inserted (X-Raft-Fetch-Refused-Detail)");
       assert.equal(traces.filter((trace) => trace.event === "activity:live_row_inserted").length, 0);
       if (name !== "a list read already asked for" && name !== "a read in flight") assert.deepEqual(listReads().slice(0, 1), notListed);
     } finally { restore(); }
@@ -363,24 +410,25 @@ const replyFallbacks: Array<[string, Partial<Message>]> = [
 ];
 
 for (const [name, overrides] of replyFallbacks) {
-  test(`falls back to the list re-read (not_listed): ${name}`, async () => {
+  test(`${ROW_ASKED.has(name) ? "asks for the row alone" : "falls back to the list re-read"} (not_listed): ${name}`, async () => {
     reset();
     try {
       threadUpdated(reply(overrides));
       await vi.advanceTimersByTimeAsync(0);
+      if (ROW_ASKED.has(name)) return assertRowAsked();
       assert.equal(threadRows().length, 0, "no row inserted");
+      assert.deepEqual(listReadDetails, [EXPECTED_DETAIL[name]], "why the row was not inserted (X-Raft-Fetch-Refused-Detail)");
       assert.deepEqual(listReads(), notListed);
     } finally { restore(); }
   });
 }
 
-test("a reply gap (the frame's count past the entry's plus one) re-reads, inserting nothing", async () => {
+test("a reply gap (the frame's count past the entry's plus one) re-reads the row alone, inserting nothing from the frame", async () => {
   reset();
   try {
     threadUpdated(reply(), { replyCount: 5 });
     await vi.advanceTimersByTimeAsync(0);
-    assert.equal(threadRows().length, 0);
-    assert.deepEqual(listReads(), notListed);
+    assertRowAsked();
   } finally { restore(); }
 });
 
@@ -390,6 +438,7 @@ test("flag off: unchanged, the list re-reads with not_listed and no row is inser
     threadUpdated(reply());
     await vi.advanceTimersByTimeAsync(0);
     assert.equal(threadRows().length, 0);
+    assert.deepEqual(listReadDetails, ["flag_off"]);
     assert.deepEqual(listReads(), notListed);
     assert.equal(traces.filter((trace) => trace.event === "activity:live_row_inserted").length, 0);
   } finally { restore(); }
@@ -507,15 +556,17 @@ for (const [name, hold] of holds) {
       await settle();
       useThreadStore.setState({ followedThreads: [followedEntry()], followOverrides: {} } as never);
       reads = [];
+      listReadDetails = [];
       threadUpdated(reply());
       await vi.advanceTimersByTimeAsync(0);
       assert.equal(threadRows().length, 0, "no row inserted");
+      assert.deepEqual(listReadDetails, ["row_held"]);
       assert.deepEqual(listReads(), notListed);
     } finally { setScopeMarkedUnread("thread-244", false); restore(); }
   });
 }
 
-test("falls back to the list re-read (not_listed): the thread's loaded messages already set its unread (live.loaded)", async () => {
+test("asks for the row alone (not_listed): the thread's loaded messages already set its unread (live.loaded)", async () => {
   reset();
   try {
     setCurrentPrincipalId(ME);
@@ -527,8 +578,7 @@ test("falls back to the list re-read (not_listed): the thread's loaded messages 
     assert.equal(liveActivityUnread(reply(), "thread_reply").loaded, true, "the case under test");
     threadUpdated(reply());
     await vi.advanceTimersByTimeAsync(0);
-    assert.equal(threadRows().length, 0, "no row inserted");
-    assert.deepEqual(listReads(), notListed);
+    assertRowAsked();
   } finally { setCurrentPrincipalId(null); restore(); }
 });
 

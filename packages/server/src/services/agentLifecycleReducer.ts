@@ -10,7 +10,6 @@
 // projection writer.
 //
 // Source discussion: #proj-runtime:4dbe9aa7.
-import { legacyActivityStateProjection } from "./legacyActivityStateInference";
 import type { AgentActivityDetailKind, AgentActivityKind, AgentRuntimeErrorState, AgentStatus, DaemonTrajectoryEntry, TrajectoryEntry } from "@botiverse/raft-shared";
 import type {
   AgentLifecycleEvent,
@@ -136,7 +135,12 @@ export type LifecycleRuntimeState =
   | "crashed"
   | "stalled"
   | "unknown";
-export type LifecycleControlGate = "open" | "runtime_profile_migration" | "reset_window" | "zen_migrating";
+/**
+ * `delivery_held`: the agent's Computer holds its deliveries (credential or
+ * provider limit, agentDeliveryHold.ts); the server keeps them in its inbox
+ * and starts nothing until the hold ends.
+ */
+export type LifecycleControlGate = "open" | "runtime_profile_migration" | "reset_window" | "zen_migrating" | "delivery_held";
 export type RuntimeProfileControlGate = Extract<LifecycleControlGate, "open" | "runtime_profile_migration">;
 
 export interface AgentLifecycleStateSnapshot {
@@ -201,7 +205,7 @@ function stateWakeBlockReason(state: AgentLifecycleStateSnapshot): LifecycleWake
   if (state.controlGate === "reset_window" || state.resetMode) {
     return "reset_window";
   }
-  if (state.controlGate === "runtime_profile_migration" || state.controlGate === "zen_migrating") {
+  if (state.controlGate === "runtime_profile_migration" || state.controlGate === "zen_migrating" || state.controlGate === "delivery_held") {
     return "control_gate";
   }
   if (state.machineReachability === "unreachable") {
@@ -217,6 +221,8 @@ export interface WakePlanInput {
 export type WakePlanAction =
   | "attempt-wake"
   | "suppress-control-gate"
+  /** Held by the Computer: a message stays in the server inbox (an ephemeral one is dropped); no start. */
+  | "suppress-delivery-hold"
   | "suppress-stopped"
   | "suppress-reset"
   | "deliver-directly";
@@ -224,6 +230,11 @@ export type WakePlanAction =
 export function planWakeAction(input: WakePlanInput): WakePlanAction {
   if (input.state.controlGate === "runtime_profile_migration" || input.state.controlGate === "zen_migrating") {
     return "suppress-control-gate";
+  }
+  // A stopped agent stays stopped (its own suppression); any other is not
+  // started or delivered to while its Computer holds its deliveries.
+  if (input.state.controlGate === "delivery_held" && input.state.dbStatus !== "stopped") {
+    return "suppress-delivery-hold";
   }
   if (input.state.dbStatus === "inactive") {
     return input.state.controlGate === "reset_window" || input.state.resetMode ? "suppress-reset" : "attempt-wake";
@@ -345,12 +356,6 @@ export function reduceStartLifecycle(input: StartProjectionInput): AgentLifecycl
 }
 
 export interface DaemonActivityProjectionInput {
-  /**
-   * RFC 069 §8: false when the sending daemon reports agent state on its
-   * sequenced `agent:status` channel; activity then never changes state.
-   * Omitted (legacy daemons) means true.
-   */
-  activityDrivesInstanceState?: boolean;
   action: ActivitySignalPlanAction;
   activity: AgentActivityKind;
   detail: string;
@@ -680,13 +685,9 @@ export function reduceDaemonActivityLifecycle(input: DaemonActivityProjectionInp
   }
 
   const apmSourceFactAttrs = apmProducerFactTraceAttrs(input.entries);
-  // RFC 069 §8: a daemon that reports status on its own sequenced channel owns
-  // the agent's state, so its activity only changes what is displayed. Older
-  // daemons still get their state inferred from activity (legacy, #1819).
-  const legacyState = input.activityDrivesInstanceState !== false
-    ? legacyActivityStateProjection({ activity: input.activity, state: input.state })
-    : null;
-  const dbStatus: LifecycleDbStatusProjection = legacyState?.dbStatus ?? {
+  // RFC 069 §8: the daemon reports status on its own sequenced channel and owns
+  // the agent's state, so activity only changes what is displayed.
+  const dbStatus: LifecycleDbStatusProjection = {
     kind: "skip",
     skippedReason: "status_reported_on_sequenced_channel",
     attrs: { activity_status: input.activity },
@@ -694,7 +695,6 @@ export function reduceDaemonActivityLifecycle(input: DaemonActivityProjectionInp
 
   return {
     event: input.event,
-    ...(legacyState ? { sideEffects: legacyState.sideEffects } : {}),
     dbStatus,
     wakeEligibility: { eligible: true },
     liveActivity: {

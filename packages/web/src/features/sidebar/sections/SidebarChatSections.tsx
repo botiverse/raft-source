@@ -1,4 +1,4 @@
-import { SidebarSectionControl, SidebarSectionControls, SidebarSectionCount, SidebarSectionEndChevron, SidebarSectionTitle, SidebarSectionTrailing } from "@botiverse/raft-ui";
+import { SidebarSectionControl, SidebarSectionControls, SidebarSectionCount, SidebarSectionEndChevron, SidebarSectionTitle, SidebarSectionTrailing, SidebarSectionAttention } from "@botiverse/raft-ui";
 import Tooltip from "../../../components/ui/Tooltip";
 import { Plus } from "lucide-react";
 import { DndContext, DragOverlay, MeasuringStrategy } from "@dnd-kit/core";
@@ -6,7 +6,6 @@ import { SidebarDndE2EProbe } from "../../../utils/sidebarDndE2eProbe";
 import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import type { Channel } from "../../../store/channelStore";
 import { touchDragRegion } from "../../../utils/touchDragRegion";
-import AttentionDot from "../../../components/ui/AttentionDot";
 import { getSidebarDmContextTarget } from "../../../components/layout/sidebarDmContext";
 import { resolveAgentDmProfileSource } from "../../../components/layout/agentDmProfileSource";
 import type { SidebarSortMode } from "../../../components/layout/sidebarSort";
@@ -17,7 +16,7 @@ import { isExternalAgentRuntime } from "@botiverse/raft-shared";
 import { sidebarCustomContainerId, SIDEBAR_CHANNELS_CONTAINER_ID, SIDEBAR_DMS_CONTAINER_ID, SIDEBAR_JOINT_CHANNELS_CONTAINER_ID, SIDEBAR_PINNED_CONTAINER_ID } from "../../../components/layout/sidebarDnd";
 import { sidebarHeldSkeletonRows, sidebarSkeletonRows } from "../../../components/layout/sidebarSectionRowCounts";
 import type { SidebarSortSection } from "./sidebarSortSections";
-import type { SidebarDndDisplayItem, SidebarLoungeEntry } from "../sidebarDisplayItems";
+import type { SidebarAgentLounge, SidebarDndDisplayItem, SidebarLoungeEntry } from "../sidebarDisplayItems";
 import { sidebarItemClass } from "../rows/sidebarRowClasses";
 import { SidebarRowsSkeleton } from "../rows/SidebarRowsSkeleton";
 import { ChannelRow } from "../rows/ChannelRow";
@@ -35,6 +34,8 @@ import { SortableSidebarSection } from "./SortableSidebarSection";
 import { SidebarSectionHeader } from "./SidebarSectionHeader";
 import { SidebarSectionChevronIcon } from "./SidebarSectionChevronIcon";
 import { SidebarSectionToggle } from "./SidebarSectionToggle";
+import { SidebarSectionSelectBox } from "./SidebarSectionSelectBox";
+import type { SidebarRowSelectionChecked } from "../rows/sidebarRowSelection";
 import type { SidebarData } from "../hooks/useSidebarData";
 import type { SidebarViewState } from "../hooks/useSidebarViewState";
 import type { SidebarSync } from "../hooks/useSidebarSync";
@@ -45,6 +46,7 @@ import type { SidebarItems } from "../hooks/useSidebarItems";
 import type { SidebarProjection } from "../hooks/useSidebarProjection";
 import type { SidebarDnd } from "../hooks/useSidebarDnd";
 import type { SidebarBrowserInUseMarks } from "../hooks/useSidebarBrowserInUse";
+import type { SidebarSelection } from "../hooks/useSidebarSelection";
 import { stagedRowIds } from "../hooks/useStagedSidebarRows";
 
 const EMPTY_SIDEBAR_ITEM_IDS: string[] = [];
@@ -68,7 +70,7 @@ const SIDEBAR_DND_MEASURING = { droppable: { strategy: MeasuringStrategy.Always 
  * The Chat rail's sections (Pinned, custom sections, Joint Channels, Channels,
  * Direct Messages) in their drag-and-drop context.
  */
-export function SidebarChatSections({ data, view, sync, rowHandlers, route, createActions, items, projection, dnd, browserInUse }: {
+export function SidebarChatSections({ data, view, sync, rowHandlers, route, createActions, items, projection, dnd, browserInUse, selection }: {
   data: SidebarData;
   view: SidebarViewState;
   sync: SidebarSync;
@@ -79,10 +81,11 @@ export function SidebarChatSections({ data, view, sync, rowHandlers, route, crea
   projection: SidebarProjection;
   dnd: SidebarDnd;
   browserInUse: SidebarBrowserInUseMarks;
+  selection: SidebarSelection;
 }) {
   const {
     formatMessage, channelsLoading, agents, serverPublicPageLive, pinnedHeld, channelSectionsHeld, dmsHeld,
-    rememberedRows, customSections, sectionOrder, externalChannelsEnabled, ctxMenu, sidebarDndProjectionStore,
+    rememberedRows, customSections, sectionOrder, ctxMenu, sidebarDndProjectionStore,
     sidebarDndActiveId, sidebarRowLimit,
   } = data;
   const {
@@ -94,13 +97,14 @@ export function SidebarChatSections({ data, view, sync, rowHandlers, route, crea
   const { dndSensors, toggleSection, toggleCustomSection } = sync;
   const {
     makeLongPressHandlers, handleSelectChannel, handleSelectDm, handleSelectAgentDm, handleSelectLounge,
-    openCtxMenu, openSectionCtxMenu,
+    handleSelectAgentLounge, openCtxMenu, openSectionCtxMenu, handleRowSelectionClick,
   } = rowHandlers;
   const { isChannelSelected, isDmSelected } = route;
   const { openCreateChannelFromSectionButton, openCreateJointChannelFromSectionButton } = createActions;
   const {
     jointSectionLabelId, fallbackRegularChannels, channelManualSort, jointChannelManualSort, dmManualSort,
     pinnedManualSort, agentDmChannelId, agentDmChannelByAgentId, agentById, dmContextPeerIds,
+    agentLoungeByAgentId,
   } = items;
   const {
     unreadFlags, customUnreadSectionIdSet, sidebarDndDisplayItems, sidebarDndBaseProjection,
@@ -111,6 +115,19 @@ export function SidebarChatSections({ data, view, sync, rowHandlers, route, crea
   } = dnd;
   // The built-in browser's mark: a row's, and a folded section head's for its hidden rows (Raft Desktop).
   const { rowBrowserInUse, sectionBrowserInUse } = browserInUse;
+  // Multi-select mode (hooks/useSidebarSelection): each row is a checkbox, and each
+  // open section's head has its own box in place of its controls.
+  const { selecting, selectedKeys, toggleSectionSelection, handleSelectionKeyDown } = selection;
+  const sectionSelectLabel = (section: string) => formatMessage({ id: "layout.sidebar.selection.selectAllInSection" }, { section });
+  // A folded section's head says how many of its rows are ticked: they stay ticked out of sight.
+  const renderFoldedSelectionCount = (rows: readonly string[]) => {
+    const count = selecting ? rows.filter((row) => selectedKeys.has(row)).length : 0;
+    return count > 0 ? (
+      <SidebarSectionCount data-testid="sidebar-section-selected-count">
+        {formatMessage({ id: "layout.sidebar.selection.sectionSelected" }, { count })}
+      </SidebarSectionCount>
+    ) : null;
+  };
 
   const renderSortMenu = (
     section: SidebarSortSection,
@@ -130,7 +147,7 @@ export function SidebarChatSections({ data, view, sync, rowHandlers, route, crea
     const isJoint = section === "jointChannels";
     if (isJoint ? !canCreateJointChannel : !canCreateChannel) return null;
     const label = isJoint
-      ? formatMessage({ id: externalChannelsEnabled ? "layout.sidebar.createExternalChannel" : "layout.sidebar.createJointChannel" })
+      ? formatMessage({ id: "layout.sidebar.createExternalChannel" })
       : formatMessage({ id: "layout.sidebar.createChannel" });
 
     return (
@@ -146,7 +163,7 @@ export function SidebarChatSections({ data, view, sync, rowHandlers, route, crea
     );
   };
   // Stryker restore all
-  const renderChannelItem = (channel: Channel) => (
+  const renderChannelItem = (channel: Channel, selectionChecked: SidebarRowSelectionChecked) => (
     <ChannelRow
       key={channel.id}
       channel={channel}
@@ -157,6 +174,7 @@ export function SidebarChatSections({ data, view, sync, rowHandlers, route, crea
       makeLongPress={makeLongPressHandlers}
       serverPublicPageLive={serverPublicPageLive}
       browserInUse={rowBrowserInUse(channel.id)}
+      selectionChecked={selectionChecked}
     />
   );
 
@@ -164,7 +182,41 @@ export function SidebarChatSections({ data, view, sync, rowHandlers, route, crea
    * Agent Lounge v0: a Lounge's own row (Direct Messages or Pinned; the
    * entries exist only while the flag is on and never for a Guest).
    */
-  const renderLoungeItem = (lounge: SidebarLoungeEntry) => {
+  // Agent Lounge v0, default entry: an agent's row that stands for its Lounge
+  // too is selected while either conversation is open.
+  const isAgentConversationSelected = (dmId: string | undefined, agentLounge: SidebarAgentLounge | null) => (
+    (dmId ? isDmSelected(dmId) : false)
+    || (agentLounge?.entry ? isChannelSelected(agentLounge.entry.channelId) : false)
+  );
+  const renderLoungeItem = (lounge: SidebarLoungeEntry, selectionChecked: SidebarRowSelectionChecked) => {
+    const agentLounge = agentLoungeByAgentId.get(lounge.agentId) ?? null;
+    const agent = agentLounge ? agentById.get(lounge.agentId) : undefined;
+    if (agentLounge && agent) {
+      // No DM row stands for this agent: its Lounge is drawn as the agent's
+      // row, with the Lounge's menu (Mark read, Pin, Mute and Close act on it).
+      const dmId = agentDmChannelId[agent.id];
+      const selected = isAgentConversationSelected(dmId, agentLounge);
+      return (
+        <AgentDmRow
+          key={lounge.channelId}
+          agent={agent}
+          dmId={dmId}
+          channelId={lounge.channelId}
+          activityMuted={lounge.channel?.activityMuted === true}
+          selected={selected}
+          menuOpen={ctxMenu?.type === "lounge" && ctxMenu.id === lounge.channelId}
+          onSelect={handleSelectAgentDm}
+          lounge={agentLounge}
+          onSelectLounge={handleSelectAgentLounge}
+          ctxType="lounge"
+          ctxId={lounge.channelId}
+          onContextMenu={openCtxMenu}
+          makeLongPress={makeLongPressHandlers}
+          browserInUse={rowBrowserInUse(lounge.channelId)}
+          selectionChecked={selectionChecked}
+        />
+      );
+    }
     const selected = isChannelSelected(lounge.channelId);
     return (
       <AgentLoungeRow
@@ -172,40 +224,48 @@ export function SidebarChatSections({ data, view, sync, rowHandlers, route, crea
         channelId={lounge.channelId}
         agentId={lounge.agentId}
         title={lounge.title}
+        fallbackAvatarUrl={lounge.peerAvatarUrl}
         summaryUnread={lounge.summaryUnread}
         summaryMentioned={lounge.summaryMentioned}
+        listedByServer={lounge.listedByServer}
+        member={lounge.member}
         activityMuted={lounge.channel?.activityMuted === true}
         selected={selected}
-        className={sidebarItemClass(selected, ctxMenu?.type === "lounge" && ctxMenu.id === lounge.channelId)}
+        className={sidebarItemClass(selected, ctxMenu?.type === "lounge" && ctxMenu.id === lounge.channelId, selectionChecked === true)}
         onSelect={handleSelectLounge}
         onContextMenu={openCtxMenu}
         makeLongPress={makeLongPressHandlers}
         browserInUse={rowBrowserInUse(lounge.channelId)}
+        selectionChecked={selectionChecked}
       />
     );
   };
 
   /** Render agent as a DM conversation item (Chat tab) — navigates to /dm/:dmId */
-  const renderAgentDmItem = (agent: typeof agents[0]) => {
+  const renderAgentDmItem = (agent: typeof agents[0], selectionChecked: SidebarRowSelectionChecked) => {
     const dmId = agentDmChannelId[agent.id];
     const dm = agentDmChannelByAgentId[agent.id];
+    const agentLounge = agentLoungeByAgentId.get(agent.id) ?? null;
     return (
       <AgentDmRow
         key={agent.id}
         agent={agent}
         dmId={dmId}
         activityMuted={dm?.activityMuted === true}
-        selected={dmId ? isDmSelected(dmId) : false}
+        selected={isAgentConversationSelected(dmId, agentLounge)}
         menuOpen={ctxMenu?.type === "agent" && ctxMenu.id === agent.id}
         onSelect={handleSelectAgentDm}
+        lounge={agentLounge}
+        onSelectLounge={handleSelectAgentLounge}
         onContextMenu={openCtxMenu}
         makeLongPress={makeLongPressHandlers}
         browserInUse={rowBrowserInUse(dmId)}
+        selectionChecked={selectionChecked}
       />
     );
   };
 
-  const renderDmItem = (dm: Channel) => {
+  const renderDmItem = (dm: Channel, selectionChecked: SidebarRowSelectionChecked) => {
     const isAgent = dm.peerType === "agent";
     const dmCtxTarget = getSidebarDmContextTarget(dm, dmContextPeerIds);
     const matchingAgent = isAgent && dm.peerId ? agentById.get(dm.peerId) : undefined;
@@ -216,6 +276,8 @@ export function SidebarChatSections({ data, view, sync, rowHandlers, route, crea
     const description = isAgent
       ? agentProfile?.description ?? null
       : dm.peerDescription ?? null;
+    // Only an agent in the directory (`matchingAgent`) can offer a Lounge.
+    const agentLounge = matchingAgent ? agentLoungeByAgentId.get(matchingAgent.id) ?? null : null;
     return (
       <DmRow
         key={dm.id}
@@ -224,8 +286,10 @@ export function SidebarChatSections({ data, view, sync, rowHandlers, route, crea
         peerId={dm.peerId ?? null}
         displayName={displayName}
         description={description}
-        selected={isDmSelected(dm.id)}
+        selected={isAgentConversationSelected(dm.id, agentLounge)}
         menuOpen={ctxMenu?.type === dmCtxTarget.type && ctxMenu.id === dmCtxTarget.id}
+        lounge={agentLounge}
+        onSelectLounge={handleSelectAgentLounge}
         ctxType={dmCtxTarget.type}
         ctxId={dmCtxTarget.id}
         onSelect={handleSelectDm}
@@ -236,6 +300,7 @@ export function SidebarChatSections({ data, view, sync, rowHandlers, route, crea
         appBot={Boolean(matchingAgent?.managedByAppInstallId)}
         appBotAppName={matchingAgent?.managedByApp?.name ?? null}
         browserInUse={rowBrowserInUse(dm.id)}
+        selectionChecked={selectionChecked}
       />
     );
   };
@@ -246,25 +311,26 @@ export function SidebarChatSections({ data, view, sync, rowHandlers, route, crea
 
   // A row looks the same in every section it can be in (its home section,
   // Pinned, a custom section): the section never changes how it is drawn.
-  const renderSidebarDndDisplayItem = (item: SidebarDndDisplayItem) => {
+  const renderSidebarDndDisplayItem = (item: SidebarDndDisplayItem, selectionChecked: SidebarRowSelectionChecked) => {
     switch (item.type) {
       case "channel":
-        return renderChannelItem(item.channel);
+        return renderChannelItem(item.channel, selectionChecked);
       case "dm":
-        return renderDmItem(item.dm);
+        return renderDmItem(item.dm, selectionChecked);
       case "agent":
-        return renderAgentDmItem(item.agent);
+        return renderAgentDmItem(item.agent, selectionChecked);
       case "lounge":
-        return renderLoungeItem(item.lounge);
+        return renderLoungeItem(item.lounge, selectionChecked);
     }
   };
 
   const renderSidebarDndItem = (itemId: string, containerId: string) => {
     const item = sidebarDndDisplayItems.get(itemId);
     if (!item) return null;
+    // While selecting no row is picked up: a click ticks it, and the keys are the checkbox's.
     return (
-      <SortableSidebarItem key={itemId} id={itemId} containerId={containerId} dragDisabled={item.type === "lounge"}>
-        {renderSidebarDndDisplayItem(item)}
+      <SortableSidebarItem key={itemId} id={itemId} containerId={containerId} dragDisabled={item.type === "lounge" || selecting} onRowClick={handleRowSelectionClick}>
+        {renderSidebarDndDisplayItem(item, selecting ? selectedKeys.has(itemId) : null)}
       </SortableSidebarItem>
     );
   };
@@ -285,13 +351,13 @@ export function SidebarChatSections({ data, view, sync, rowHandlers, route, crea
     <SidebarDndProjectionMeasurements store={sidebarDndProjectionStore} />
     {import.meta.env.VITE_E2E === "true" ? <SidebarDndE2EProbe /> : null}
     <SortableContext items={sectionOrder} strategy={verticalListSortingStrategy}>
-    <div ref={touchDragRegion} className="flex flex-col" data-testid="sidebar-section-list">
+    <div ref={touchDragRegion} className="flex flex-col" data-testid="sidebar-section-list" onKeyDown={selecting ? handleSelectionKeyDown : undefined}>
     {/* Pinned. Each section renders from its own container's projection
         (SidebarDndProjectedCount: its visibility and count; SidebarDndProjectedItems:
         its rows), so a drag's move renders only the sections it changes. */}
     <SidebarDndProjectedCount store={sidebarDndProjectionStore} containerId={SIDEBAR_PINNED_CONTAINER_ID} baseItemIds={sidebarDndBaseProjection[SIDEBAR_PINNED_CONTAINER_ID]}>
     {(pinnedCount) => !isEmptySectionHidden(pinnedCount, pinnedHeld, rememberedRows.pinned, SIDEBAR_PINNED_CONTAINER_ID, true) && (
-    <SortableSidebarSection id="system:pinned" testId="sidebar-section-block-pinned" order={sectionOrder.indexOf("system:pinned")}>
+    <SortableSidebarSection id="system:pinned" testId="sidebar-section-block-pinned" order={sectionOrder.indexOf("system:pinned")} groupLabel={selecting ? formatMessage({ id: "layout.sidebar.pinned" }) : undefined}>
         <SidebarSectionHeader section="pinned" onOpenContextMenu={openSectionCtxMenu} sectionKey={"pinned"} open={!collapsed.pinned} onToggleSection={toggleSection}>
           <SidebarSectionToggle
             sectionKey="pinned"
@@ -310,15 +376,24 @@ export function SidebarChatSections({ data, view, sync, rowHandlers, route, crea
               </SidebarSectionCount>
             )}
             {collapsed.pinned && unreadFlags.pinned && (
-              <AttentionDot size="lg" className="ml-1" />
+              <SidebarSectionAttention />
             )}
+            {collapsed.pinned && renderFoldedSelectionCount(sidebarDndBaseProjection[SIDEBAR_PINNED_CONTAINER_ID])}
           </SidebarSectionToggle>
+          {selecting && !collapsed.pinned ? (
+            <SidebarSectionTrailing>
+              <SidebarSectionControls>
+                <SidebarSectionSelectBox rows={sidebarDndBaseProjection[SIDEBAR_PINNED_CONTAINER_ID]} selectedKeys={selectedKeys} label={sectionSelectLabel(formatMessage({ id: "layout.sidebar.pinned" }))} onToggle={toggleSectionSelection} />
+              </SidebarSectionControls>
+            </SidebarSectionTrailing>
+          ) : (
           <SidebarSectionTrailing>
             <SidebarSectionControls>
               {renderSortMenu("pinned", pinnedSortMode, updatePinnedSortMode)}
             <SidebarSectionEndChevron />
           </SidebarSectionControls>
           </SidebarSectionTrailing>
+          )}
         </SidebarSectionHeader>
 
         <div id="sidebar-section-pinned" hidden={collapsed.pinned}>
@@ -368,7 +443,7 @@ export function SidebarChatSections({ data, view, sync, rowHandlers, route, crea
         return (
           <SidebarDndProjectedCount key={section.id} store={sidebarDndProjectionStore} containerId={containerId} baseItemIds={baseItemIds}>
           {(customCount) => (
-          <SortableSidebarSection id={section.id} testId={`sidebar-custom-section-${section.id}`} order={sectionOrder.indexOf(section.id)}>
+          <SortableSidebarSection id={section.id} testId={`sidebar-custom-section-${section.id}`} order={sectionOrder.indexOf(section.id)} groupLabel={selecting ? section.name : undefined}>
             <SidebarSectionHeader section={`custom:${section.id}`} onOpenContextMenu={openSectionCtxMenu} sectionKey={section.id} open={!collapsedCustom} onToggleSection={toggleCustomSection}>
               <SidebarSectionToggle
                 sectionKey={section.id}
@@ -380,10 +455,19 @@ export function SidebarChatSections({ data, view, sync, rowHandlers, route, crea
                 {section.emoji && <span aria-hidden>{section.emoji}</span>}
                 <SidebarSectionTitle>{section.name}</SidebarSectionTitle>
                 <SidebarSectionCount>{customCount}</SidebarSectionCount>
-                {collapsedCustom && customUnreadSectionIdSet.has(section.id) && <AttentionDot size="lg" className="ml-1" />}
+                {collapsedCustom && customUnreadSectionIdSet.has(section.id) && <SidebarSectionAttention />}
+                {collapsedCustom && renderFoldedSelectionCount(baseItemIds)}
               </SidebarSectionToggle>
-            {/* Only the end chevron, mouse only: no empty trailing room on touch, where it would cut the title short. */}
+            {selecting && !collapsedCustom ? (
+              <SidebarSectionTrailing>
+                <SidebarSectionControls>
+                  <SidebarSectionSelectBox rows={baseItemIds} selectedKeys={selectedKeys} label={sectionSelectLabel(section.name)} onToggle={toggleSectionSelection} />
+                </SidebarSectionControls>
+              </SidebarSectionTrailing>
+            ) : (
+            // Only the end chevron, mouse only: no empty trailing room on touch, where it would cut the title short.
             <SidebarSectionTrailing className="hidden md:pointer-fine:flex"><SidebarSectionControls><SidebarSectionEndChevron /></SidebarSectionControls></SidebarSectionTrailing>
+            )}
             </SidebarSectionHeader>
             <div hidden={collapsedCustom}>
               {!collapsedCustom && (
@@ -416,16 +500,14 @@ export function SidebarChatSections({ data, view, sync, rowHandlers, route, crea
 
     {/* Joint Channels */}
     <SidebarDndProjectedCount store={sidebarDndProjectionStore} containerId={SIDEBAR_JOINT_CHANNELS_CONTAINER_ID} baseItemIds={sidebarDndBaseProjection[SIDEBAR_JOINT_CHANNELS_CONTAINER_ID]}>
-    {/* With external channels on, an empty External section is not drawn at all, not even to offer
+    {/* An empty External section is not drawn at all, not even to offer
         its +: a server with no external channel has nothing to show there (cindyz, #wg-rbac:db936076).
         Creating one stays in the sidebar's right-click menu (SidebarSurfaceContextMenu). */}
     {/* Through the same check as every section, so it stays while loading and while a drag that
         started in it is under way (moving its last channel out must not unmount the drag's source);
         it is not revealed as a drop target either: a channel dragged in doesn't become external. */}
-    {(jointCount) => (externalChannelsEnabled
-      ? !isEmptySectionHidden(jointCount, channelSectionsHeld, rememberedRows.jointChannels, SIDEBAR_JOINT_CHANNELS_CONTAINER_ID, false, true)
-      : canCreateJointChannel || !isEmptySectionHidden(jointCount, channelSectionsHeld, rememberedRows.jointChannels, SIDEBAR_JOINT_CHANNELS_CONTAINER_ID, true)) && (
-    <SortableSidebarSection id="system:joint" testId="sidebar-section-block-joint" order={sectionOrder.indexOf("system:joint")}>
+    {(jointCount) => !isEmptySectionHidden(jointCount, channelSectionsHeld, rememberedRows.jointChannels, SIDEBAR_JOINT_CHANNELS_CONTAINER_ID, false, true) && (
+    <SortableSidebarSection id="system:joint" testId="sidebar-section-block-joint" order={sectionOrder.indexOf("system:joint")} groupLabel={selecting ? formatMessage({ id: jointSectionLabelId }) : undefined}>
         <SidebarSectionHeader section="jointChannels" onOpenContextMenu={openSectionCtxMenu} sectionKey={"jointChannels"} open={!collapsed.jointChannels} onToggleSection={toggleSection}>
           <SidebarSectionToggle
             sectionKey="jointChannels"
@@ -441,9 +523,17 @@ export function SidebarChatSections({ data, view, sync, rowHandlers, route, crea
               {jointCount}
             </SidebarSectionCount>
             {collapsed.jointChannels && unreadFlags.joint && (
-              <AttentionDot size="lg" className="ml-1" />
+              <SidebarSectionAttention />
             )}
+            {collapsed.jointChannels && renderFoldedSelectionCount(sidebarDndBaseProjection[SIDEBAR_JOINT_CHANNELS_CONTAINER_ID])}
           </SidebarSectionToggle>
+          {selecting && !collapsed.jointChannels ? (
+            <SidebarSectionTrailing>
+              <SidebarSectionControls>
+                <SidebarSectionSelectBox rows={sidebarDndBaseProjection[SIDEBAR_JOINT_CHANNELS_CONTAINER_ID]} selectedKeys={selectedKeys} label={sectionSelectLabel(formatMessage({ id: jointSectionLabelId }))} onToggle={toggleSectionSelection} />
+              </SidebarSectionControls>
+            </SidebarSectionTrailing>
+          ) : (
           <SidebarSectionTrailing>
             <SidebarSectionControls>
               {renderSortMenu("jointChannels", jointChannelSortMode, updateJointChannelSortMode)}
@@ -451,6 +541,7 @@ export function SidebarChatSections({ data, view, sync, rowHandlers, route, crea
             <SidebarSectionEndChevron />
           </SidebarSectionControls>
           </SidebarSectionTrailing>
+          )}
         </SidebarSectionHeader>
 
         <div id="sidebar-section-joint-channels" hidden={collapsed.jointChannels}>
@@ -473,9 +564,9 @@ export function SidebarChatSections({ data, view, sync, rowHandlers, route, crea
               {loadingRows !== null ? (
                 loadingRows > 0
                   ? <SidebarRowsSkeleton lead="icon" rows={loadingRows} />
-                  : <SidebarJointEmptyLine external={externalChannelsEnabled} reserved />
+                  : <SidebarJointEmptyLine reserved />
               ) : jointIds.length === 0 ? (
-                <SidebarJointEmptyLine external={externalChannelsEnabled} />
+                <SidebarJointEmptyLine />
               ) : (
                 <>{stagedRowIds(jointIds, sidebarRowLimit).map((itemId) => renderSidebarDndItem(itemId, SIDEBAR_JOINT_CHANNELS_CONTAINER_ID))}</>
               )}
@@ -492,7 +583,7 @@ export function SidebarChatSections({ data, view, sync, rowHandlers, route, crea
     {/* Channels */}
     <SidebarDndProjectedCount store={sidebarDndProjectionStore} containerId={SIDEBAR_CHANNELS_CONTAINER_ID} baseItemIds={sidebarDndBaseProjection[SIDEBAR_CHANNELS_CONTAINER_ID]}>
     {(channelCount) => (
-    <SortableSidebarSection id="system:channels" testId="sidebar-section-block-channels" order={sectionOrder.indexOf("system:channels")}>
+    <SortableSidebarSection id="system:channels" testId="sidebar-section-block-channels" order={sectionOrder.indexOf("system:channels")} groupLabel={selecting ? formatMessage({ id: "layout.sidebar.channels" }) : undefined}>
     <SidebarSectionHeader section="channels" onOpenContextMenu={openSectionCtxMenu} sectionKey={"channels"} open={!collapsed.channels} onToggleSection={toggleSection}>
       <SidebarSectionToggle
         sectionKey="channels"
@@ -508,9 +599,17 @@ export function SidebarChatSections({ data, view, sync, rowHandlers, route, crea
           {channelCount}
         </SidebarSectionCount>
         {collapsed.channels && unreadFlags.channels && (
-          <AttentionDot size="lg" className="ml-1" data-testid="sidebar-section-unread-dot-channels" />
+          <SidebarSectionAttention data-testid="sidebar-section-unread-dot-channels" />
         )}
+        {collapsed.channels && renderFoldedSelectionCount(sidebarDndBaseProjection[SIDEBAR_CHANNELS_CONTAINER_ID])}
       </SidebarSectionToggle>
+      {selecting && !collapsed.channels ? (
+        <SidebarSectionTrailing>
+          <SidebarSectionControls>
+            <SidebarSectionSelectBox rows={sidebarDndBaseProjection[SIDEBAR_CHANNELS_CONTAINER_ID]} selectedKeys={selectedKeys} label={sectionSelectLabel(formatMessage({ id: "layout.sidebar.channels" }))} onToggle={toggleSectionSelection} />
+          </SidebarSectionControls>
+        </SidebarSectionTrailing>
+      ) : (
       <SidebarSectionTrailing>
         <SidebarSectionControls>
           {renderSortMenu("channels", channelSortMode, updateChannelSortMode)}
@@ -521,6 +620,7 @@ export function SidebarChatSections({ data, view, sync, rowHandlers, route, crea
         <SidebarSectionEndChevron />
           </SidebarSectionControls>
       </SidebarSectionTrailing>
+      )}
     </SidebarSectionHeader>
 
     <div id="sidebar-section-channels" hidden={collapsed.channels}>
@@ -565,7 +665,7 @@ export function SidebarChatSections({ data, view, sync, rowHandlers, route, crea
     {/* Stryker disable all: pre-existing DM ordering and section chrome are outside the workspace mutation corpus. */}
       <SidebarDndProjectedCount store={sidebarDndProjectionStore} containerId={SIDEBAR_DMS_CONTAINER_ID} baseItemIds={sidebarDndBaseProjection[SIDEBAR_DMS_CONTAINER_ID]}>
       {(dmCount) => !isEmptySectionHidden(dmCount, dmsHeld, rememberedRows.dms, SIDEBAR_DMS_CONTAINER_ID) && (
-      <SortableSidebarSection id="system:dms" testId="sidebar-section-block-dms" order={sectionOrder.indexOf("system:dms")}>
+      <SortableSidebarSection id="system:dms" testId="sidebar-section-block-dms" order={sectionOrder.indexOf("system:dms")} groupLabel={selecting ? formatMessage({ id: "layout.sidebar.directMessages" }) : undefined}>
         <SidebarSectionHeader section="dms" onOpenContextMenu={openSectionCtxMenu} sectionKey={"agents"} open={!collapsed.agents} onToggleSection={toggleSection}>
           <SidebarSectionToggle
             sectionKey="agents"
@@ -584,15 +684,24 @@ export function SidebarChatSections({ data, view, sync, rowHandlers, route, crea
               </SidebarSectionCount>
             )}
             {collapsed.agents && unreadFlags.dms && (
-              <AttentionDot size="lg" className="ml-1" />
+              <SidebarSectionAttention />
             )}
+            {collapsed.agents && renderFoldedSelectionCount(sidebarDndBaseProjection[SIDEBAR_DMS_CONTAINER_ID])}
           </SidebarSectionToggle>
+          {selecting && !collapsed.agents ? (
+            <SidebarSectionTrailing>
+              <SidebarSectionControls>
+                <SidebarSectionSelectBox rows={sidebarDndBaseProjection[SIDEBAR_DMS_CONTAINER_ID]} selectedKeys={selectedKeys} label={sectionSelectLabel(formatMessage({ id: "layout.sidebar.directMessages" }))} onToggle={toggleSectionSelection} />
+              </SidebarSectionControls>
+            </SidebarSectionTrailing>
+          ) : (
           <SidebarSectionTrailing>
             <SidebarSectionControls>
               {renderSortMenu("dms", dmSortMode, updateDmSortMode)}
             <SidebarSectionEndChevron />
           </SidebarSectionControls>
           </SidebarSectionTrailing>
+          )}
         </SidebarSectionHeader>
 
         <div id="sidebar-section-direct-messages" hidden={collapsed.agents}>

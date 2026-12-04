@@ -1,5 +1,4 @@
-import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
+import { dbTestEveryCase as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { PassThrough, Readable } from "node:stream";
@@ -34,7 +33,6 @@ import {
 // Task #57: a direct upload gets its thumbnail from a worker after completion.
 
 afterEach(async () => {
-  await closeTestDatabase();
   resetStorageForTests();
 });
 
@@ -81,7 +79,6 @@ class CdnStorage implements StorageBackend {
 }
 
 async function fixture() {
-  await openTestDatabase("pglite://");
   const [owner] = await getDb().insert(users).values({
     email: `thumb-${randomUUID()}@slock.test`,
     name: `thumb-${randomUUID().slice(0, 8)}`,

@@ -12,3 +12,8 @@ import { artifactSource } from "./artifactSource";
 export function artifactMentionCandidates(objectId: string, q: string): Promise<ArtifactWebMentionCandidates> {
   return artifactSource().mentionCandidates(asArtifactId(objectId), q);
 }
+
+/** True only when Artifact mention candidates read Raft's live API (not the fake dev/test source). */
+export function artifactMentionUsesApi(): boolean {
+  return artifactSource().kind === "api";
+}

@@ -7,6 +7,8 @@ export type DmTargetResolutionErrorCode =
   | "DM_TARGET_AMBIGUOUS"
   | "DM_TARGET_INVALID_PEER_KIND"
   | "DM_TARGET_NOT_SENDABLE"
+  /** A person-agent DM under the DMs-without-threads Lab: no new thread (dmMainTimelineLab.ts). */
+  | "DM_MAIN_TIMELINE_ONLY"
   | "MIGRATION_RECEIPT_READ_ONLY";
 
 /**
@@ -27,7 +29,7 @@ export class DmTargetResolutionError extends Error {
   ) {
     super(message);
     this.name = "DmTargetResolutionError";
-    this.status = code === "DM_TARGET_AMBIGUOUS" || code === "MIGRATION_RECEIPT_READ_ONLY" ? 409 : code === "DM_TARGET_NOT_SENDABLE" ? 403 : 400;
+    this.status = code === "DM_TARGET_AMBIGUOUS" || code === "MIGRATION_RECEIPT_READ_ONLY" ? 409 : code === "DM_TARGET_NOT_SENDABLE" || code === "DM_MAIN_TIMELINE_ONLY" ? 403 : 400;
   }
 
   /** The refusal every route answers with (refuse(res, err.status, err.toRefusal())). */

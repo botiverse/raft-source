@@ -45,10 +45,8 @@ test.describe("detail panel layout contract", () => {
       const login = await loginViaApi(request, seedState);
       await dismissOwnerOnboarding(request, seedState, login.accessToken);
 
-      await page.goto(`/s/${seedState.server.slug}/tasks?view=list`);
-
-      // The seeded legacy task lives in DONE; board/list hides it by default.
-      await page.getByRole("button", { name: /Show Done/i }).click();
+      // The seeded legacy task lives in Done: filter the Tasks page to it.
+      await page.goto(`/s/${seedState.server.slug}/tasks?view=list&status=done`);
       await page.getByText(seedState.legacyTask.title).click();
 
       const panel = page.getByTestId("legacy-task-panel");
@@ -83,10 +81,8 @@ test.describe("detail panel layout contract", () => {
       const login = await loginViaApi(request, seedState);
       await dismissOwnerOnboarding(request, seedState, login.accessToken);
 
-      await page.goto(`/s/${seedState.server.slug}/tasks?view=list`);
-
-      // The seeded legacy task lives in DONE; board/list hides it by default.
-      await page.getByRole("button", { name: /Show Done/i }).click();
+      // The seeded legacy task lives in Done: filter the Tasks page to it.
+      await page.goto(`/s/${seedState.server.slug}/tasks?view=list&status=done`);
       await page.getByText(seedState.legacyTask.title).click();
 
       const panel = page.getByTestId("legacy-task-panel");

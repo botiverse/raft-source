@@ -12,6 +12,7 @@ import {
   buildHtmlPreviewContentSecurityPolicy,
   buildSvgRasterPreviewKey,
   canGenerateImagePreview,
+  generateDirectUploadThumbnail,
   generateSvgRasterPreview,
   generateThumbnail,
   getAttachmentFileSizeLimitBytes,
@@ -397,6 +398,59 @@ test("image thumbnails honor EXIF orientation", async () => {
 
   assert.equal(metadata.width, 20);
   assert.equal(metadata.height, 40);
+});
+
+async function animatedGif(width: number, height: number, frames: number, noise = false): Promise<Buffer> {
+  const frame = (r: number) => (noise
+    ? sharp({ create: { width, height, channels: 3, background: { r, g: 0, b: 0 }, noise: { type: "gaussian", mean: 128, sigma: 60 } } })
+    : sharp({ create: { width, height, channels: 3, background: { r, g: 0, b: 0 } } })
+  ).raw().toBuffer();
+  const pixels = Buffer.concat(await Promise.all(Array.from({ length: frames }, (_, i) => frame(i % 2 ? 255 : 0))));
+  return sharp(pixels, { raw: { width, height: height * frames, channels: 3, pageHeight: height } })
+    .gif({ delay: Array(frames).fill(100), loop: 0 })
+    .toBuffer();
+}
+
+test("GIF thumbnails animate (#triage:#139), both thumbnail paths", async () => {
+  const gif = await animatedGif(640, 200, 3);
+  for (const thumbnail of [await generateThumbnail(gif, "image/gif"), await generateDirectUploadThumbnail(gif, "image/gif")]) {
+    const metadata = await sharp(thumbnail).metadata();
+    assert.equal(metadata.format, "webp");
+    assert.equal(metadata.pages, 3);
+    assert.equal(metadata.width, 320);
+    assert.equal(metadata.height, 100);
+  }
+});
+
+test("GIF thumbnails keep the frame delays and loop (#triage:#139)", async () => {
+  const thumbnail = await generateThumbnail(await animatedGif(64, 32, 3), "image/gif");
+  const metadata = await sharp(thumbnail, { animated: true }).metadata();
+  assert.deepEqual(metadata.delay, [100, 100, 100]);
+  assert.equal(metadata.loop, 0);
+});
+
+test("a GIF over a budget keeps a still thumbnail, both thumbnail paths (#triage:#139)", async () => {
+  const tooManyFrames = await animatedGif(8, 8, 121);
+  // 320 x 320 x 41 frames is just over the 4M output-pixel budget.
+  const tooMuchOutput = await animatedGif(320, 320, 41);
+  for (const gif of [tooManyFrames, tooMuchOutput]) {
+    for (const thumbnail of [await generateThumbnail(gif, "image/gif"), await generateDirectUploadThumbnail(gif, "image/gif")]) {
+      const metadata = await sharp(thumbnail).metadata();
+      assert.equal(metadata.format, "webp");
+      assert.equal(metadata.pages ?? 1, 1);
+    }
+  }
+});
+
+test("a GIF with a frame that fails to decode keeps a still thumbnail (#triage:#139)", async () => {
+  // Noise frames: a later frame is long enough to break while the first still decodes.
+  const gif = Buffer.from(await animatedGif(64, 32, 6, true));
+  for (const at of [0.6, 0.8, 0.9]) gif.fill(0xff, Math.floor(gif.length * at), Math.floor(gif.length * at) + 64);
+  for (const thumbnail of [await generateThumbnail(gif, "image/gif"), await generateDirectUploadThumbnail(gif, "image/gif")]) {
+    const metadata = await sharp(thumbnail).metadata();
+    assert.equal(metadata.format, "webp");
+    assert.equal(metadata.pages ?? 1, 1);
+  }
 });
 
 test("HEIC attachments generate browser-compatible WebP thumbnails", async () => {

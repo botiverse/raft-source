@@ -10,10 +10,11 @@ import type { SlackHumanMentionSnapshot, SlackMentionCapability, SlackMentionWri
 import type { AppCardEncryptionKey, AppLinkPreviewRevision, AppLinkPreviewVersion } from "@botiverse/raft-shared/src/appLinkPreview";
 import type { SsoConnectionConfig } from "../services/sso/ssoConnectionConfig";
 import { DISPLAY_LOCALES } from "@botiverse/raft-shared/src/displayLocales";
+import { APP_AGENT_EVENT_OBJECT_STATES, APP_AGENT_EVENT_RELATIONS, type AppNotificationCategory } from "@botiverse/raft-shared/src/appAgentEventFields";
 import type { DisplayLocale } from "@botiverse/raft-shared/src/displayLocales";
-import type { AgentCallApprovalDecidedBy, AgentContextViewGrantId, AgentVoiceCallId, ChannelSideLayout, ReadinessFact, ServerRole, StoredShortcutOverrides } from "@botiverse/raft-shared";
+import type { AgentCallApprovalDecidedBy, AgentContextViewGrantId, AgentVoiceCallId, ChannelSideLayout, ComputerRevokedVia, ReadinessFact, ServerRole, StoredShortcutOverrides, WorkerEvent, WorkerEventKind } from "@botiverse/raft-shared";
 import type { ActivityTurnSummary, AnnouncementAudience, AnnouncementAudienceSnapshot, AnnouncementContent, MentionDeliveryTerminalDecision } from "@botiverse/raft-shared";
-import type { DataExportScope, JsonValue } from "@botiverse/raft-shared";
+import type { DataExportScope, JsonValue, ManagedMcpOAuthClientSetup } from "@botiverse/raft-shared";
 import { pgTable, pgSequence, text, timestamp, integer, bigint, bigserial, uuid, primaryKey, unique, uniqueIndex, index, json, jsonb, boolean, customType, check, date, foreignKey, smallint, type AnyPgColumn } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
@@ -23,6 +24,7 @@ import type {
   AgentMigrationSourceBuildProgress,
   AgentMigrationSourceDrainRecord,
   AgentMigrationTransferSummary,
+  AgentMigrationLeaveOutRecord,
   AgentMigrationUserIgnoreAdditionsReceipt,
   AgentRuntimeErrorState,
   AgentMessage,
@@ -158,8 +160,27 @@ export const users = pgTable("users", {
   // account rotates this value (never clears it); the old value then matches no
   // one.
   traceUserId: uuid("trace_user_id").notNull().defaultRandom(),
+  // Confusable keys of `name` (#wg-rbac:#137 rule 2, shared handleSkeleton.ts):
+  // A = lower(skeleton(lower(NFKC))), B = skeleton(NFKC). A new or changed
+  // handle is refused when either equals another person's (any person) or an
+  // agent's on a server they share (principalHandleService). NULL: not
+  // computed (a pending_* placeholder; a row not yet backfilled).
+  handleKeyA: text("handle_key_a"),
+  handleKeyB: text("handle_key_b"),
+  // True: the row keeps its handle without holding its keys in the unique
+  // indexes below. Rows that existed before the rule and collide with an
+  // earlier handle (backfill-handle-confusable-keys.ts). Their keys are still
+  // stored, so a NEW handle confusable with them is refused all the same.
+  handleKeysExempt: boolean("handle_keys_exempt").notNull().default(false),
 }, (table) => [
   uniqueIndex("idx_users_name_exact_unique").on(table.name),
+  // Two people may not hold confusable handles (exempt rows aside); the
+  // service checks first, these settle a race between two sign-ups.
+  uniqueIndex("idx_users_handle_key_a").on(table.handleKeyA).where(sql`handle_keys_exempt = false`),
+  uniqueIndex("idx_users_handle_key_b").on(table.handleKeyB).where(sql`handle_keys_exempt = false`),
+  // The service's lookup, which includes exempt rows.
+  index("idx_users_handle_key_a_lookup").on(table.handleKeyA),
+  index("idx_users_handle_key_b_lookup").on(table.handleKeyB),
   // Traces carry only trace_user_id; mapping one back to a user is a lookup on
   // this column. Random, so unique by construction; the index makes duplicates
   // impossible and the reverse lookup one probe.
@@ -345,6 +366,11 @@ export const appLoginRequests = pgTable("app_login_requests", {
   targetFamilyId: uuid("target_family_id").references((): AnyPgColumn => sessionFamilies.id, { onDelete: "set null" }),
   // step_up only: the StepUpAction the app asked for (stepUpGate.ts), shown on the page.
   stepUpAction: text("step_up_action"),
+  // The native app that started the request: `ios`, `android` or `harmonyos`,
+  // from the start request's X-Raft-Client-Platform header (never its body).
+  // Null for any other client, and for rows from before this column. Read
+  // only for `account_created.platform` (appLoginService.appLoginSignupPlatform).
+  clientPlatform: text("client_platform"),
 }, (table) => [
   uniqueIndex("idx_app_login_requests_code_hash").on(table.codeHash),
   index("idx_app_login_requests_approver_family").on(table.approverFamilyId),
@@ -416,11 +442,9 @@ export const servers = pgTable("servers", {
   // (exportServerData) switches it. Members' own messages are theirs either way.
   memberContextExportEnabled: boolean("member_context_export_enabled").notNull().default(false),
   planDowngradedAt: timestamp("plan_downgraded_at", { withTimezone: true }),
-  // Task v2 (#wg-task-v2:#24): when this server was first seen with
-  // task_v2_conversations_v0 on, written once (only while NULL) by the idle
-  // task reminder and never changed after, so turning the flag off and on
-  // again keeps it. Feature flag rules keep no per-server history, so this is
-  // the only record of it. The idle task reminder chases only tasks with
+  // Task v2 (#wg-task-v2:#24): when the idle task reminder first ran for this
+  // server (task v2 on; it is now always on), written once (only while NULL)
+  // and never changed after. The idle task reminder chases only tasks with
   // activity since then: turning task v2 on (or the backfill making every
   // older task a task v2 task) must not chase every open task at once.
   // Seeded for servers already on from their earliest task v2 task (migration
@@ -557,6 +581,19 @@ export const serverMembers = pgTable("server_members", {
   sidebarSectionsVersion: integer("sidebar_sections_version").notNull().default(0),
   serverSwitcherOrder: json("server_switcher_order").$type<string[]>(),
   pinnedVersion: integer("pinned_version").notNull().default(0),
+  // The person's places on this server (task #415, shared railPlaces.ts): the
+  // rail / tab bar keys they picked, in their order. NULL = never saved here:
+  // read as the account's rail order (users.rail_tab_order) without the fixed
+  // tabs. Bumped on every write; a write names the version it read.
+  railPlaces: json("rail_places").$type<string[]>(),
+  railPlacesVersion: integer("rail_places_version").notNull().default(0),
+  // The person's phone-and-tablet list of places on this server (task #415,
+  // shared RAIL_MOBILE_PLACE_IDS; railPlacesService.ts): its own keys, in
+  // their order, independent of rail_places. NULL = never saved here: read as
+  // the default mobile order, then the usable Apps (never copied from
+  // rail_places). Bumped on every write; a write names the version it read.
+  mobileRailPlaces: json("mobile_rail_places").$type<string[]>(),
+  mobileRailPlacesVersion: integer("mobile_rail_places_version").notNull().default(0),
   joinedAt: timestamp("joined_at", { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [
   primaryKey({ columns: [t.serverId, t.userId] }),
@@ -992,6 +1029,16 @@ export const sessionFamilies = pgTable("session_families", {
   // the client sent none (a sign-in finished by a browser redirect).
   clientPlatform: text("client_platform"),
   clientVersion: text("client_version"),
+  // Client platform self-declared at sign-in (`X-Raft-Client-Platform`,
+  // captured once by `sessionService.createSession`) and NEVER updated on
+  // refresh. Not verified/attested client identity — a caller can declare
+  // `desktop_app` when signing in, but an existing session cannot change it
+  // later on refresh (unlike display-only `client_platform`). Used solely to
+  // scope extended full-session access-token TTL
+  // (`full_session_access_token_ttl_v0`, #proj-desktop:#54) to `desktop_app`
+  // sessions; NULL (legacy or unknown client) and all non-desktop values stay
+  // pinned to 15m. NEVER read by any permission or authorization decision.
+  issuedClientPlatform: text("issued_client_platform"),
   // When the family last refreshed (rotateSession and the durable replay
   // path, in the statement that already reads the family), or was created.
   // Null for families from before the column: the list falls back to the
@@ -1310,11 +1357,24 @@ export const agents = pgTable("agents", {
   deletedAt: timestamp("deleted_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  // Confusable keys of `name`, as on users (#wg-rbac:#137 rule 2): a new agent
+  // handle is refused when either equals a live agent's on its server or a
+  // member's of that server. NULL: not backfilled yet.
+  handleKeyA: text("handle_key_a"),
+  handleKeyB: text("handle_key_b"),
+  // True: the keys are stored (compared) but not held in the unique indexes:
+  // a row from before the rule that collides with an earlier one on its
+  // server, and handles Raft derives rather than someone choosing them
+  // (a personal assistant's `<owner>-assistant`, an App Bot's, the official
+  // onboarding agent's).
+  handleKeysExempt: boolean("handle_keys_exempt").notNull().default(false),
 }, (t) => [
   // The closed-server purge deletes the rows this key names (migration
   // closed_server_purge_step_fk_indexes; CONCURRENTLY on a large table).
   index("idx_agents_managed_by_app_install").on(t.managedByAppInstallId).where(sql`managed_by_app_install_id IS NOT NULL`),
   uniqueIndex("idx_agents_server_name").on(t.serverId, t.name).where(sql`deleted_at is null`),
+  uniqueIndex("idx_agents_server_handle_key_a").on(t.serverId, t.handleKeyA).where(sql`deleted_at is null and handle_keys_exempt = false`),
+  uniqueIndex("idx_agents_server_handle_key_b").on(t.serverId, t.handleKeyB).where(sql`deleted_at is null and handle_keys_exempt = false`),
   // One live assistant per person per server.
   uniqueIndex("idx_agents_server_assistant_owner")
     .on(t.serverId, t.assistantOwnerUserId)
@@ -1379,9 +1439,19 @@ export const agentOperatorEvents = pgTable("agent_operator_events", {
   serverId: uuid("server_id").notNull().references(() => servers.id, { onDelete: "cascade" }),
   agentId: uuid("agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
   occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull().defaultNow(),
-  actorKind: text("actor_kind", { enum: ["user", "system"] }).notNull(),
+  actorKind: text("actor_kind", { enum: ["user", "system", "app"] }).notNull(),
   /** The person for `user`; null for `system`, or once that person's account is deleted. */
   actorUserId: uuid("actor_user_id").references(() => users.id, { onDelete: "set null" }),
+  /**
+   * App agent runtime control was removed (2026-11-26, #proj-apps:#105). Its
+   * `app` actor kind and these columns stay (migration 0802 ran in production
+   * with 1.40.0), with the CHECKs below as the database has them, but nothing
+   * writes them and the Activity overview skips `app` rows
+   * (listAgentOperatorEvents); dropping them is a later separate PR.
+   */
+  appClientId: uuid("app_client_id"),
+  appInstallationId: uuid("app_installation_id"),
+  appApprovedByUserId: uuid("app_approved_by_user_id"),
   kind: text("kind").notNull(),
   details: jsonb("details").$type<Record<string, string>>(),
 }, (t) => [
@@ -1390,7 +1460,11 @@ export const agentOperatorEvents = pgTable("agent_operator_events", {
   index("idx_agent_operator_events_server").on(t.serverId),
   // Account deletion sets actor_user_id null; without it that update scans the table.
   index("idx_agent_operator_events_actor").on(t.actorUserId).where(sql`actor_user_id is not null`),
-  check("agent_operator_events_actor_kind_check", sql`${t.actorKind} IN ('user', 'system')`),
+  check("agent_operator_events_actor_kind_check", sql`${t.actorKind} IN ('user', 'system', 'app')`),
+  // Migration 0802's CHECK (App agent runtime control, removed): kept as the database has it.
+  check("agent_operator_events_app_actor_valid", sql`(${t.actorKind} = 'app') = (${t.appInstallationId} IS NOT NULL)
+    AND (${t.actorKind} <> 'app' OR ${t.actorUserId} IS NULL)
+    AND (${t.actorKind} = 'app' OR (${t.appClientId} IS NULL AND ${t.appApprovedByUserId} IS NULL))`),
   check("agent_operator_events_kind_check", sql`${t.kind} IN ('start', 'stop', 'restart', 'reset_session', 'reset_full', 'turn_stopped', 'migration_started', 'migration_cancelled', 'system_restart')`),
 ]);
 
@@ -1558,6 +1632,12 @@ export const agentMigrations = pgTable("agent_migrations", {
   // present / rejected), from its source-progress report. The first receipt
   // stands: a re-sent lease reports its lines as already present.
   userIgnoreReceipt: jsonb("user_ignore_receipt").$type<AgentMigrationUserIgnoreAdditionsReceipt>(),
+  // Paths the starter chose to leave out (POST /api/agents/:id/migrate
+  // `leaveOut`, offered after a migration over the size limit) and when. Sent
+  // on every source lease of this migration as `userIgnoreAdditions`, with the
+  // starter's name read at send time (sourceLeaseUserIgnoreAdditions); the
+  // source writes them to `.raftbackupignore.user`. Null when none were chosen.
+  userIgnoreAdditions: jsonb("user_ignore_additions").$type<AgentMigrationLeaveOutRecord>(),
   // Entry limit fixed at creation from the target's capabilities; null on rows
   // created before streamed bundles, which keep the legacy limit.
   transportMaxArchiveEntries: integer("transport_max_archive_entries"),
@@ -1569,6 +1649,10 @@ export const agentMigrations = pgTable("agent_migrations", {
   // The agent that asked for that retry, acting on behalf of
   // `initiatedByUserId` (the failed migration's starter). Null otherwise.
   triggeredByAgentId: uuid("triggered_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
+  // A person with migrateAgents closed the ended-failed card on the agent's
+  // profile (POST /api/agents/:id/migration/dismiss). Display only: the row and
+  // its evidence stay, and the migration log still lists it. Null otherwise.
+  noticeDismissedAt: timestamp("notice_dismissed_at", { withTimezone: true }),
   completedAt: timestamp("completed_at", { withTimezone: true }),
   abortedAt: timestamp("aborted_at", { withTimezone: true }),
   canceledAt: timestamp("canceled_at", { withTimezone: true }),
@@ -1674,11 +1758,19 @@ export const oauthClients = pgTable("oauth_clients", {
   serverId: uuid("server_id").notNull().references(() => servers.id, { onDelete: "cascade" }),
   clientId: text("client_id").notNull().unique(),
   clientSecretHash: text("client_secret_hash").notNull(),
-  clientSecret: text("client_secret"),
   appType: text("app_type", { enum: ["server_local", "slock_builtin", "third_party_global"] }).default("server_local").notNull(),
   // RFC 079 phase 0: every app, existing or new, is `server` through the
   // database default; no write path sets the column and no auth path reads it.
   loginMode: text("login_mode", { enum: OAUTH_CLIENT_LOGIN_MODES }).default("server").notNull(),
+  // RFC 079 §8.4: per-App emergency kill switch for account-mode Login with Raft.
+  // Set and cleared only through public.app_admin_set_account_login_suspension
+  // (human Botiverse owner/admin, required reason + audit). While non-null,
+  // every account-mode login/token/preview/membership/role read for this App
+  // refuses identically to global oauth_account_login off, without affecting
+  // other account-mode Apps. Only valid while login_mode = 'account'; any mode
+  // change would require resuming first.
+  accountLoginSuspendedAt: timestamp("account_login_suspended_at", { withTimezone: true }),
+  accountLoginSuspendedReason: text("account_login_suspended_reason"),
   // Platform-owned Agent Login handoff contract. Existing and new Apps stay
   // legacy unless a separately reviewed migration opts an App into v1.
   agentHandoffProtocol: text("agent_handoff_protocol", { enum: ["legacy", "v1"] }).default("legacy").notNull(),
@@ -1695,6 +1787,12 @@ export const oauthClients = pgTable("oauth_clients", {
   // an ID token: oauth_clients_agent_token_type_token_only below. Values
   // mirror AGENT_TOKEN_TYPES in @botiverse/raft-shared.
   agentTokenType: text("agent_token_type", { enum: ["at+jwt", "JWT"] }).default("at+jwt").notNull(),
+  // Which agents this App suggests a new installation opens to (#proj-apps:#102):
+  // `all` (default) or `selected`. Only the install page's preselection, never a
+  // permission: no Marketplace review, no permission update, and a change reaches
+  // new installations only. The installation's own `agent_access` is what counts.
+  // Values mirror APP_AGENT_ACCESS_MODES in @botiverse/raft-shared.
+  agentAccessDefault: text("agent_access_default", { enum: ["all", "selected"] }).default("all").notNull(),
   name: text("name").notNull(),
   description: text("description"),
   homepageUrl: text("homepage_url"),
@@ -1716,6 +1814,15 @@ export const oauthClients = pgTable("oauth_clients", {
   logoStorageKey: text("logo_storage_key"),
   category: text("category").default("Other").notNull(),
   dataAccessSummary: text("data_access_summary"),
+  // Developer-declared profile fields people read on the App's detail page
+  // (App detail v6): its privacy policy (https), where to get help (https or
+  // one mailto: address) and up to 3 one-line example requests ("Try
+  // asking"). Not prompt text, so not text revisions: they take effect as
+  // saved, as homepage_url does. The shared validator (appProfile.ts) runs on
+  // every write path; the CHECKs below are the DB-level backstop.
+  privacyPolicyUrl: text("privacy_policy_url"),
+  supportUrl: text("support_url"),
+  examples: text("examples").array().notNull().default(sql`'{}'::text[]`),
   // Unread since Agent JWT became built in; kept one release for rollback, then dropped.
   agentJwtEnabled: boolean("agent_jwt_enabled").default(false),
   enabled: boolean("enabled").default(true).notNull(),
@@ -1746,6 +1853,12 @@ export const oauthClients = pgTable("oauth_clients", {
   outboundPendingRevisionId: uuid("outbound_pending_revision_id"),
   outboundCurrentGroups: jsonb("outbound_current_groups").$type<string[]>().notNull().default([]),
   outboundCurrentEvents: jsonb("outbound_current_events").$type<string[]>().notNull().default([]),
+  // #proj-apps:#101: the kinds of agent events the App sends
+  // (AppNotificationCategory, shared appAgentEventFields.ts), declared with the
+  // App's settings. They can only lower how often an agent is woken, so a
+  // change needs no review. An id once saved is never removed, only marked
+  // deprecated (the update paths refuse otherwise, under the row lock).
+  notificationCategories: jsonb("notification_categories").$type<AppNotificationCategory[]>().notNull().default([]),
   // Prompt text (name, description, whenToUse) is what every agent of an
   // installing Server reads in its system prompt (task #4, #proj-apps). Each
   // edit is an oauth_app_text_revisions row; name/description/whenToUse above
@@ -1788,12 +1901,35 @@ export const oauthClients = pgTable("oauth_clients", {
     sql`${t.publishStatus} IN ('private', 'publish_requested', 'in_review', 'published', 'rejected', 'unpublish_requested')`,
   ),
   check("oauth_clients_login_mode_valid", sql`${t.loginMode} IN ('server', 'account')`),
+  check("oauth_clients_account_login_suspension", sql`(${t.accountLoginSuspendedAt} IS NULL) = (${t.accountLoginSuspendedReason} IS NULL)`),
+  check("oauth_clients_account_login_suspension_account_only", sql`${t.accountLoginSuspendedAt} IS NULL OR ${t.loginMode} = 'account'`),
+  check(
+    "oauth_clients_account_login_suspended_reason_valid",
+    sql`${t.accountLoginSuspendedReason} IS NULL OR (length(${t.accountLoginSuspendedReason}) BETWEEN 1 AND 1000 AND length(btrim(${t.accountLoginSuspendedReason}, E'\\t\\n\\r \\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff')) >= 1 AND ${t.accountLoginSuspendedReason} !~ '[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F\\x7F-\\x9F]')`,
+  ),
   check("oauth_clients_agent_token_signing_alg_valid", sql`${t.agentTokenSigningAlg} IN ('ES256', 'RS256')`),
   check("oauth_clients_agent_token_type_valid", sql`${t.agentTokenType} IN ('at+jwt', 'JWT')`),
   check("oauth_clients_agent_token_type_token_only", sql`${t.agentTokenType} = 'at+jwt' OR ${t.returnUrl} IS NULL`),
+  check("oauth_clients_agent_access_default_valid", sql`${t.agentAccessDefault} IN ('all', 'selected')`),
   check(
     "oauth_clients_when_to_use_valid",
     sql`${t.whenToUse} IS NULL OR (length(${t.whenToUse}) <= 160 AND ${t.whenToUse} !~ '[\\x00-\\x1F\\x7F]')`,
+  ),
+  check(
+    "oauth_clients_privacy_policy_url_valid",
+    sql`${t.privacyPolicyUrl} IS NULL OR (length(${t.privacyPolicyUrl}) <= 2000 AND ${t.privacyPolicyUrl} ~ '^https://[^/?#@]' AND ${t.privacyPolicyUrl} !~ '[\\x00-\\x20\\x7F-\\x9F]')`,
+  ),
+  check(
+    "oauth_clients_support_url_valid",
+    sql`${t.supportUrl} IS NULL OR (length(${t.supportUrl}) <= 2000 AND ${t.supportUrl} ~ '^(https://[^/?#@]|mailto:[^?]+@[^?]+$)' AND ${t.supportUrl} !~ '[\\x00-\\x20\\x7F-\\x9F]')`,
+  ),
+  // At most 3 examples, none NULL or empty, each one line of at most 80
+  // characters. The per-example check joins the list with U+001F, which no
+  // example may contain, so an empty example is two separators in a row and
+  // one too long is a run of 81 characters between two.
+  check(
+    "oauth_clients_examples_valid",
+    sql`cardinality(${t.examples}) <= 3 AND coalesce(array_ndims(${t.examples}), 1) = 1 AND array_position(${t.examples}, NULL) IS NULL AND array_to_string(${t.examples}, '') !~ '[\\x00-\\x1F\\x7F-\\x9F]' AND (cardinality(${t.examples}) = 0 OR (chr(31) || array_to_string(${t.examples}, chr(31)) || chr(31)) !~ '\\x1F(\\x1F|[^\\x1F]{81})')`,
   ),
 ]);
 
@@ -2267,6 +2403,76 @@ export const oauthAppTextRevisions = pgTable("oauth_app_text_revisions", {
   ),
 ]);
 
+// App release notes (#proj-apps:#111, docs/raft-app/release-notes.md): a short
+// note a developer writes per App update, behind app_release_notes_v0. Content
+// (client, title, body) is immutable: a change is a withdraw and a new note.
+// `internal`: a server_local App's note, read on the App's own Server only (it
+// is never promoted when the App is later shared). `pending_review` → App
+// Admin decides `approved` / `rejected` (PR 2); only `approved` is read on
+// other Servers. `withdrawn`: read by nobody but the App's developers. Actor
+// ids carry no foreign key, as the permission and text revisions' do: they
+// outlive the person or agent. App Admin's role has no privilege here.
+export const appReleaseNotes = pgTable("app_release_notes", {
+  id: uuid("id").primaryKey().$defaultFn(() => randomUUID()),
+  clientId: uuid("client_id").notNull().references(() => oauthClients.id, { onDelete: "cascade" }),
+  title: text("title").notNull(),
+  body: text("body").notNull(),
+  // Values mirror APP_RELEASE_NOTE_STATES in @botiverse/raft-shared (appReleaseNotes.ts).
+  state: text("state", { enum: ["internal", "pending_review", "approved", "rejected", "withdrawn"] }).notNull(),
+  rejectReason: text("reject_reason"),
+  createdByType: text("created_by_type", { enum: ["human", "agent", "system"] }).notNull(),
+  createdById: uuid("created_by_id"),
+  reviewedByType: text("reviewed_by_type", { enum: ["human", "agent", "system"] }),
+  reviewedById: uuid("reviewed_by_id"),
+  reviewedAt: timestamp("reviewed_at", { withTimezone: true }),
+  withdrawnAt: timestamp("withdrawn_at", { withTimezone: true }),
+  withdrawnByType: text("withdrawn_by_type", { enum: ["human", "agent", "system"] }),
+  withdrawnById: uuid("withdrawn_by_id"),
+  withdrawReason: text("withdraw_reason"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  index("idx_app_release_notes_client_created").on(t.clientId, t.createdAt.desc(), t.id.desc()),
+  index("idx_app_release_notes_pending_review").on(t.createdAt).where(sql`state = 'pending_review'`),
+  check(
+    "app_release_notes_state_valid",
+    sql`${t.state} IN ('internal', 'pending_review', 'approved', 'rejected', 'withdrawn')`,
+  ),
+  check(
+    "app_release_notes_created_by_valid",
+    sql`${t.createdByType} IN ('human', 'agent', 'system') AND (${t.createdByType} = 'system' OR ${t.createdById} IS NOT NULL)`,
+  ),
+  check(
+    "app_release_notes_reviewed_by_valid",
+    sql`${t.reviewedByType} IS NULL OR ${t.reviewedByType} IN ('human', 'agent', 'system')`,
+  ),
+  check(
+    "app_release_notes_withdrawn_by_valid",
+    sql`${t.withdrawnByType} IS NULL OR ${t.withdrawnByType} IN ('human', 'agent', 'system')`,
+  ),
+  // One line: no control characters.
+  check(
+    "app_release_notes_title_valid",
+    sql`char_length(${t.title}) BETWEEN 1 AND 40 AND ${t.title} !~ '[\\x00-\\x1F\\x7F-\\x9F]'`,
+  ),
+  // Plain text or light Markdown: tabs and line feeds, no other control characters.
+  check(
+    "app_release_notes_body_valid",
+    sql`char_length(${t.body}) BETWEEN 1 AND 2000 AND ${t.body} !~ '[\\x00-\\x08\\x0B-\\x1F\\x7F-\\x9F]'`,
+  ),
+  check(
+    "app_release_notes_reviewed_valid",
+    sql`${t.state} NOT IN ('approved', 'rejected') OR (${t.reviewedByType} IS NOT NULL AND ${t.reviewedById} IS NOT NULL AND ${t.reviewedAt} IS NOT NULL)`,
+  ),
+  check(
+    "app_release_notes_reject_reason_valid",
+    sql`(${t.state} <> 'rejected' OR ${t.rejectReason} IS NOT NULL) AND (${t.rejectReason} IS NULL OR char_length(${t.rejectReason}) BETWEEN 1 AND 500)`,
+  ),
+  check(
+    "app_release_notes_withdrawn_valid",
+    sql`(${t.state} = 'withdrawn') = (${t.withdrawnAt} IS NOT NULL) AND (${t.withdrawReason} IS NULL OR char_length(${t.withdrawReason}) BETWEEN 1 AND 500)`,
+  ),
+]);
+
 export const oauthClientInstalls = pgTable("oauth_client_installs", {
   id: uuid("id").primaryKey().$defaultFn(() => randomUUID()),
   serverId: uuid("server_id").notNull().references(() => servers.id, { onDelete: "cascade" }),
@@ -2298,6 +2504,19 @@ export const oauthClientInstalls = pgTable("oauth_client_installs", {
   // developer adds later waits for the admin (task #2, #proj-apps). Every
   // install path sets it; the empty default fails closed for one that forgets.
   approvedScopes: jsonb("approved_scopes").$type<string[]>().notNull().default([]),
+  // Which of this Server's agents the App may reach (#proj-apps:#102): `all`
+  // (every listed agent unless a person turned the App off for it, an
+  // oauth_agent_auto_grant_blocks row) or `selected` (only agents with an
+  // active oauth_grants row: a person turned them on). No list of its own: the
+  // grants are the selection. Set at install from the App's
+  // agent_access_default unless the installer chose; changed only through
+  // PUT /api/integrations/installs/:installId/agent-access, which never writes
+  // blocks. Readers take anything but exactly `all` as `selected`.
+  agentAccess: text("agent_access", { enum: ["all", "selected"] }).notNull().default("all"),
+  // App agent runtime control was removed (2026-11-26, #proj-apps:#105). This
+  // column stays (migration 0802 ran in production with 1.40.0) but nothing
+  // reads or writes it; dropping it is a later separate PR.
+  agentRuntimeControlApprovedByUserId: uuid("agent_runtime_control_approved_by_user_id"),
   // The prompt-text revision this Server's admin confirmed (task #4,
   // #proj-apps). The agent prompt renders this revision, never the app's live
   // text; null keeps the app out of the prompt (fails closed).
@@ -2316,6 +2535,14 @@ export const oauthClientInstalls = pgTable("oauth_client_installs", {
    */
   allowedActionEndpoint: text("allowed_action_endpoint"),
   actionsAllowedAt: timestamp("actions_allowed_at", { withTimezone: true }),
+  /**
+   * The endpoint the latest allow on this row bound (a first allow on Card
+   * buttons, or Approve update's re-allow), kept when the allow is withdrawn
+   * (#wg-apps-ux:#36). An agent's allow of an endpoint other than this one is
+   * refused (`person_approval_required`): a person approves it. Null: never
+   * allowed on this row. Uninstall deletes it with the row.
+   */
+  lastAllowedActionEndpoint: text("last_allowed_action_endpoint"),
   /**
    * A server_local App's source installation (its own Server's row): its card
    * buttons act there by default while it has an action endpoint; set when
@@ -2341,6 +2568,7 @@ export const oauthClientInstalls = pgTable("oauth_client_installs", {
   index("idx_oauth_client_installs_status").on(t.clientId, t.status),
   check("oauth_client_installs_grant_revision_nonnegative", sql`${t.grantRevision} >= 0`),
   check("oauth_client_installs_subscription_revision_nonnegative", sql`${t.subscriptionRevision} >= 0`),
+  check("oauth_client_installs_agent_access_valid", sql`${t.agentAccess} IN ('all', 'selected')`),
 ]);
 
 // When this Server last uninstalled an App by a person's action (#proj-apps;
@@ -2360,6 +2588,69 @@ export const oauthClientUninstalls = pgTable("oauth_client_uninstalls", {
   primaryKey({ columns: [t.serverId, t.clientId] }),
   // The closed-server purge deletes a never-shared App, which cascades here.
   index("idx_oauth_client_uninstalls_client").on(t.clientId),
+]);
+
+/** Why an App's installation is gone (`installation.removed` `reason`). */
+export const APP_INSTALLATION_REMOVAL_REASONS = ["uninstalled", "server_deleted"] as const;
+export type AppInstallationRemovalReason = (typeof APP_INSTALLATION_REMOVAL_REASONS)[number];
+
+// Every App installation that is gone, one row per installation id
+// (#proj-stamp:#174): what lets the installation lookup, POST
+// /api/oauth/requests/agent and the token exchange tell the App
+// `installation_removed` (services/appInstallationRemovals.ts). Written in the
+// transaction that removes it: an uninstall by a person or by the system (an
+// App's home moved, an offline marketplace approval, the closed-server
+// purge), and a Server's deletion for each installation on it. The first
+// write wins (a Server deleted, then purged, stays `server_deleted`). No key
+// to servers on purpose: the closed-server purge clears every row that names
+// a server, and this one must outlive the Server. Goes with its App (an App
+// deleted can no longer ask).
+export const appInstallationRemovals = pgTable("app_installation_removals", {
+  installationId: uuid("installation_id").primaryKey(),
+  clientId: uuid("client_id").notNull().references(() => oauthClients.id, { onDelete: "cascade" }),
+  serverId: uuid("server_id").notNull(),
+  removedAt: timestamp("removed_at", { withTimezone: true }).notNull(),
+  reason: text("reason", { enum: APP_INSTALLATION_REMOVAL_REASONS }).notNull(),
+}, (t) => [
+  // The App's latest removal on a Server.
+  index("idx_app_installation_removals_client_server").on(t.clientId, t.serverId, t.removedAt),
+  check("app_installation_removals_reason_valid", sql`${t.reason} IN ('uninstalled', 'server_deleted')`),
+]);
+
+// People an App knows through a successful card execute on one of its
+// installations (#proj-apps:#130; services/appCardExecutors.ts): the execute
+// JWT already gave the App their `sub` for this Server, so their membership
+// events carry it and the installation's role read answers for them, as for a
+// Server-bound sign-in. One row per installation and person, written in the
+// transaction that records an App card operation as `done`; never derived
+// from link_card_operations, which are purged. It ends:
+// - when the person leaves the Server: `ended_at`, written with the
+//   `server.member_removed` event (an event created before it still names
+//   them, and a removal always does); a later successful execute starts it again;
+// - when the App is uninstalled: the installation's ON DELETE CASCADE;
+// - when the person ends it from their App logins (`ended_at`; a later
+//   removal still names them, as for a revoked sign-in);
+// - when the installation is suspended: the code that suspends it deletes the
+//   rows in its transaction (endAppCardExecutorsOfInstallation), and a resume
+//   does not bring them back. While an installation is suspended or its App
+//   disabled nothing is read or delivered for it either; a code path that
+//   disables an App (none does today) must delete its rows the same way.
+// No key to users or servers: the rows go with the installation, and a
+// departed or retired person's row is ended and read only with membership.
+export const appCardExecutors = pgTable("app_card_executors", {
+  installationId: uuid("installation_id").notNull().references(() => oauthClientInstalls.id, { onDelete: "cascade" }),
+  clientId: uuid("client_id").notNull().references(() => oauthClients.id, { onDelete: "cascade" }),
+  serverId: uuid("server_id").notNull(),
+  userId: uuid("user_id").notNull(),
+  firstExecutedAt: timestamp("first_executed_at", { withTimezone: true }).notNull(),
+  lastExecutedAt: timestamp("last_executed_at", { withTimezone: true }).notNull(),
+  endedAt: timestamp("ended_at", { withTimezone: true }),
+}, (t) => [
+  primaryKey({ columns: [t.installationId, t.userId] }),
+  // The leave: every row of a person on a Server.
+  index("idx_app_card_executors_server_user").on(t.serverId, t.userId),
+  // The App's rows (the person ending it from their App logins; the suspension).
+  index("idx_app_card_executors_client").on(t.clientId),
 ]);
 
 // App-owned Bot identity binding. One App has at most one active Bot per
@@ -2391,12 +2682,23 @@ export const appBotBindings = pgTable("app_bot_bindings", {
   check("app_bot_handle_nonempty", sql`length(btrim(${t.handle})) > 0`),
 ]);
 
+/**
+ * The kinds this version writes and delivers. A row of another kind (a newer
+ * version's, during a rolling deploy or after a rollback) is left for a
+ * version that knows it (services/marketplaceReviewOutbox.ts).
+ */
+export const MARKETPLACE_REVIEW_OUTBOX_KINDS = ["app_bot_removed", "permission_updates_changed", "old_home_uninstall", "release_note_decided"] as const;
+
 // What follows a marketplace review decision outside the database: written by
 // the decision functions (marketplace_decide_publish_review,
-// marketplace_approve_permission_review) in the decision's own transaction,
+// marketplace_approve_permission_review, App Admin's home move,
+// app_admin_move_home_server, and its release note review,
+// app_admin_decide_release_note_review / app_admin_take_down_release_note) in
+// the decision's own transaction,
 // whoever calls them (App Admin's app_admin_* entries; Raft's own review
 // routes were removed); delivered by the server (services/marketplaceReviewOutbox.ts),
-// each App's rows in `seq` order, then marked delivered. Delivery is at least
+// each App's rows of the kinds it knows in `seq` order, then marked delivered
+// (a kind it does not know is left for a version that does). Delivery is at least
 // once and each kind is harmless to repeat. No foreign keys: a row outlives
 // the App, bot and Server it names (the bot was removed; telling clients so
 // still matters), and the decisions write it as the owner.
@@ -2412,9 +2714,26 @@ export const marketplaceReviewOutbox = pgTable("marketplace_review_outbox", {
   //   the agent's held activity forgotten). Its credentials were revoked by
   //   the decision itself.
   // permission_updates_changed: `permission-updates:changed` to server:<server_id>.
-  kind: text("kind", { enum: ["app_bot_removed", "permission_updates_changed"] }).notNull(),
+  // old_home_uninstall: App Admin moved the App's home away from server_id and
+  //   chose to remove the installation there: Raft's own uninstall runs on it
+  //   (oauthService.uninstallOAuthClientInstallAfterHomeMove), as a system
+  //   uninstall with reason `home_moved`.
+  // release_note_decided: App Admin approved, rejected or took down the
+  //   release note release_note_id of the App whose home is server_id; its
+  //   writer is told (cause: the decision's audit event type).
+  // Typed to this version's kinds for writers; the delivery reads it as any
+  // string (MarketplaceReviewOutboxRow) and skips a kind it does not know.
+  kind: text("kind", { enum: MARKETPLACE_REVIEW_OUTBOX_KINDS }).notNull(),
   serverId: uuid("server_id").notNull(),
   agentId: uuid("agent_id"),
+  // old_home_uninstall only: the installation the move's plan named. The
+  // uninstall does nothing unless it is still the one installed there (an
+  // uninstall and a reinstall meanwhile is someone's new choice). No FK, as
+  // for agent_id: the row outlives it.
+  installId: uuid("install_id"),
+  // release_note_decided only: the note decided. No FK: the row outlives it
+  // (an App's deletion takes its notes; then there is no one to tell).
+  releaseNoteId: uuid("release_note_id"),
   // The decision's audit event type (app.offline_approved, app.outbound_permission_approved, ...).
   cause: text("cause").notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
@@ -2425,8 +2744,10 @@ export const marketplaceReviewOutbox = pgTable("marketplace_review_outbox", {
   uniqueIndex("idx_marketplace_review_outbox_seq").on(t.seq),
   // The drain (an App's undelivered rows in order) and the oldest-age metric.
   index("idx_marketplace_review_outbox_undelivered").on(t.clientId, t.seq).where(sql`delivered_at IS NULL`),
-  check("marketplace_review_outbox_kind_valid", sql`${t.kind} IN ('app_bot_removed', 'permission_updates_changed')`),
+  check("marketplace_review_outbox_kind_valid", sql`${t.kind} IN ('app_bot_removed', 'permission_updates_changed', 'old_home_uninstall', 'release_note_decided')`),
   check("marketplace_review_outbox_agent_for_bot", sql`(${t.kind} = 'app_bot_removed') = (${t.agentId} IS NOT NULL)`),
+  check("marketplace_review_outbox_install_for_old_home", sql`(${t.kind} = 'old_home_uninstall') = (${t.installId} IS NOT NULL)`),
+  check("marketplace_review_outbox_note_for_release_note", sql`(${t.kind} = 'release_note_decided') = (${t.releaseNoteId} IS NOT NULL)`),
   check("marketplace_review_outbox_attempts_nonnegative", sql`${t.attempts} >= 0`),
 ]);
 
@@ -2663,10 +2984,13 @@ export const oauthGrants = pgTable("oauth_grants", {
   index("idx_oauth_grants_client").on(t.clientId),
 ]);
 
-// A person revoked this app's grant for this agent: the app no longer gets an
-// automatic grant for the pair (requests come back pending). Cleared when a
-// person grants again (approval or the on-behalf grant). Uninstall and app
-// deletion revoke grants without writing here.
+// A person revoked this app's grant for this agent, or turned the app off for
+// it (PUT /api/integrations/agents/:agentId/apps/:clientId): the app no longer
+// gets an automatic grant for the pair (requests come back pending). Cleared
+// when a person grants again (approval, the on-behalf grant, turning it on).
+// `blocked_by_user_id`: an owner/admin's block is not reopened by the agent's
+// creator alone. Uninstall deletes the app's rows for that Server's agents (a
+// reinstall starts clean); app deletion cascades.
 export const oauthAgentAutoGrantBlocks = pgTable("oauth_agent_auto_grant_blocks", {
   agentId: uuid("agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
   clientId: uuid("client_id").notNull().references(() => oauthClients.id, { onDelete: "cascade" }),
@@ -2835,9 +3159,12 @@ export type SystemAppKey = `system.${string}`;
  * Core's own system apps; first-party apps add theirs through the app
  * registry. Which of them are inbox items is inboxItemsLaunch.ts
  * NOT_ITEM_SYSTEM_APPS (RaftBench is not; the assistant and the onboarding
- * instructions, services/onboardingInboxItems.ts, are).
+ * instructions, services/onboardingInboxItems.ts, are; so is a removed
+ * agent's kept removal notice, services/removedAgentNotice.ts).
  */
-export const CORE_SYSTEM_APPS = ["system.assistant", "system.raftbench", "system.feedback", "system.onboarding"] as const satisfies readonly SystemAppKey[];
+export const CORE_SYSTEM_APPS = ["system.assistant", "system.raftbench", "system.feedback", "system.onboarding", "system.membership"] as const satisfies readonly SystemAppKey[];
+/** A removed agent's removal notice, kept when it wasn't running (services/removedAgentNotice.ts). */
+export const MEMBERSHIP_SYSTEM_APP = "system.membership" satisfies (typeof CORE_SYSTEM_APPS)[number];
 export const thirdPartyAgentEvents = pgTable("third_party_agent_events", {
   id: uuid("id").primaryKey().$defaultFn(() => randomUUID()),
   serverId: uuid("server_id").notNull().references(() => servers.id, { onDelete: "cascade" }),
@@ -2904,6 +3231,57 @@ export const thirdPartyAgentEvents = pgTable("third_party_agent_events", {
    * (wakeForEventsMergedSinceHandover).
    */
   delivery: text("delivery", { enum: ["wake", "inbox"] }).notNull().default("wake"),
+  /**
+   * #proj-apps:#101 (notification design v8 §2.2): what the App says about
+   * the event, beside `summary` (which holds its details: `body`, or the
+   * `summary` an older App sends). All one line, folded at intake and
+   * rendered inert like `summary`. NULL on rows from before the columns.
+   *
+   * `title`: what happened this time, at most 80 characters. Without one
+   * from the App it is the start of `summary`; `title_truncated` says
+   * something was cut (an over-long title, or a summary longer than it). A
+   * title-only event stores its full text in `summary` too, so summary ==
+   * title with nothing cut means the event has no separate details.
+   */
+  title: text("title"),
+  titleTruncated: boolean("title_truncated").notNull().default(false),
+  /** `object.title`: what the Topic (`object.ref`) is, at most 80 characters; only with a ref. */
+  objectTitle: text("object_title"),
+  objectTitleTruncated: boolean("object_title_truncated").notNull().default(false),
+  /** `object.state`: `closed` or NULL; only with a ref. */
+  objectState: text("object_state", { enum: APP_AGENT_EVENT_OBJECT_STATES }),
+  /**
+   * `relation`: what this one event does to the agent (APP_AGENT_EVENT_RELATIONS),
+   * NULL for none or a value Raft doesn't know (the answer warns).
+   */
+  relation: text("relation", { enum: APP_AGENT_EVENT_RELATIONS }),
+  /**
+   * `category`: one of the App's declared oauth_clients.notification_categories
+   * ids (a deprecated one included). NULL is the App's default category: none
+   * given, or one it never declared (the answer warns).
+   */
+  category: text("category"),
+  /**
+   * #proj-apps:#101 (RFC 081 §15.5): the a-f wake rule that decided this
+   * event where app_notification_wake_rules_v0 is on (NULL where it is off:
+   * `delivery` decided, as before). Never answered to the App.
+   */
+  wakeRule: text("wake_rule", { enum: ["a", "b", "c", "d", "e", "f"] }),
+  /**
+   * The event woke the agent through a path that gets past its own choices or
+   * the App's declaration (rule b, rule a's re-follow, the rule d exception):
+   * what the 20-an-hour cap counts (D25). Set only for an actual wake.
+   */
+  wakePierced: boolean("wake_pierced").notNull().default(false),
+  /** The event followed its Topic: `auto` (its first relation, rule e) or `refollow` (rule a's exception). */
+  wakeFollow: text("wake_follow", { enum: ["auto", "refollow"] }),
+  /**
+   * The shadow result (§15.9 step 3, rule f "no relation, inbox only"),
+   * recorded for every event, flag on or off, so the step-3 date comes from
+   * data: what it would have been and by which rule.
+   */
+  shadowWakeOutcome: text("shadow_wake_outcome", { enum: ["wake", "inbox", "hidden"] }),
+  shadowWakeRule: text("shadow_wake_rule", { enum: ["a", "b", "c", "d", "e", "f"] }),
 }, (t) => [
   index("idx_third_party_agent_events_agent_status").on(t.agentId, t.status),
   // RFC 081 inbox items: one agent's unconsumed events by app and object, oldest first.
@@ -2920,6 +3298,52 @@ export const thirdPartyAgentEvents = pgTable("third_party_agent_events", {
   // ON DELETE SET NULL from oauth_access_tokens.
   index("idx_third_party_agent_events_access_token").on(t.accessTokenId).where(sql`access_token_id is not null`),
   check("third_party_agent_events_one_source", sql`num_nonnulls(${t.clientId}, ${t.systemApp}) = 1`),
+]);
+
+/**
+ * #proj-apps:#101 (RFC 081 §15.6, §15.10.1): an agent's own choices about an
+ * App's notices, the only new store of the design. `topic`: it follows or
+ * unfollowed one Topic (`app:<app>/<object_ref>`), by hand or automatically
+ * (its first event with a relation). `mute`: it muted the whole App
+ * (`category` NULL) or one of its categories. Read when an event comes in
+ * (the wake rules) and when the inbox lists (an unfollowed Topic is not
+ * listed), both only where app_notification_wake_rules_v0 is on.
+ *
+ * A topic row is kept until 30 days after the Topic's last event expires
+ * (`topic_expires_at`, raised by every event about it): after that it reads
+ * as absent and the sweep deletes it, so a reused ref is a new Topic. A mute
+ * stays until the agent unmutes. Deleted with the agent or the App.
+ */
+export const agentAppNotificationChoices = pgTable("agent_app_notification_choices", {
+  id: uuid("id").primaryKey().$defaultFn(() => randomUUID()),
+  agentId: uuid("agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
+  clientId: uuid("client_id").notNull().references(() => oauthClients.id, { onDelete: "cascade" }),
+  kind: text("kind", { enum: ["topic", "mute"] }).notNull(),
+  /** topic: the Topic's `object.ref`. */
+  objectRef: text("object_ref"),
+  /** topic: `followed` or `unfollowed`; mute: `muted`. */
+  state: text("state", { enum: ["followed", "unfollowed", "muted"] }).notNull(),
+  /** mute: one declared category id; NULL mutes the whole App. */
+  category: text("category"),
+  /** topic: the latest expiry of the Topic's events this agent got. */
+  topicExpiresAt: timestamp("topic_expires_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  // The hot lookup (one event: its Topic's row) and one row per Topic.
+  uniqueIndex("idx_agent_app_notification_choices_topic").on(t.agentId, t.clientId, t.objectRef).where(sql`kind = 'topic'`),
+  // One event's mutes: the App's, and its category's. One row each.
+  uniqueIndex("idx_agent_app_notification_choices_app_mute").on(t.agentId, t.clientId).where(sql`kind = 'mute' and category is null`),
+  uniqueIndex("idx_agent_app_notification_choices_category_mute").on(t.agentId, t.clientId, t.category).where(sql`kind = 'mute' and category is not null`),
+  // ON DELETE CASCADE from oauth_clients.
+  index("idx_agent_app_notification_choices_client").on(t.clientId),
+  // The sweep: topic rows past their retention.
+  index("idx_agent_app_notification_choices_topic_expires").on(t.topicExpiresAt).where(sql`kind = 'topic'`),
+  check(
+    "agent_app_notification_choices_shape",
+    sql`(${t.kind} = 'topic' and ${t.objectRef} is not null and ${t.category} is null and ${t.state} in ('followed', 'unfollowed') and ${t.topicExpiresAt} is not null)
+      or (${t.kind} = 'mute' and ${t.objectRef} is null and ${t.state} = 'muted' and ${t.topicExpiresAt} is null)`,
+  ),
 ]);
 
 // What happened to an object that is not a message (technical design §7,
@@ -3215,7 +3639,57 @@ export const assistantDoorbellSources = pgTable("assistant_doorbell_sources", {
 export const channelLastPosts = pgTable("channel_last_posts", {
   channelId: uuid("channel_id").primaryKey().references(() => channels.id, { onDelete: "cascade" }),
   lastPostAt: timestamp("last_post_at", { withTimezone: true }).notNull(),
+  // Channel mute hint (#wg-ax:#51, flag channel_mute_hint_v0): how many
+  // top-level chat messages from people and agents the channel has had since
+  // the flag was on for its server, counted by the Server after each one is
+  // stored (services/channelMuteHint.ts), never by the trigger. An agent's
+  // count since its last post is this minus its agent_channel_mute_hints
+  // post_mark. Null: nothing counted yet (read as 0).
+  topLevelMessages: bigint("top_level_messages", { mode: "number" }),
 });
+
+// Channel mute hint (#wg-ax:#51, flag channel_mute_hint_v0): per agent and
+// regular channel, where its count of top-level messages since its last post
+// starts, and which reminder it was last shown. Written when the agent posts
+// in the channel or one of its threads (post_mark moves to the channel's
+// counter, shown_threshold clears), the first time a hint is evaluated for it
+// (post_mark one below the counter: the count starts at that delivery), and
+// when a hint is shown; deleted when the agent joins, leaves or is removed,
+// or unmutes the channel (services/channelMuteHintState.ts). Its own table, not channel_agents or a read cursor:
+// those are replicated to RisingWave, and #all members have no channel_agents
+// row.
+export const agentChannelMuteHints = pgTable("agent_channel_mute_hints", {
+  agentId: uuid("agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
+  channelId: uuid("channel_id").notNull().references(() => channels.id, { onDelete: "cascade" }),
+  postMark: bigint("post_mark", { mode: "number" }).notNull(),
+  shownThreshold: integer("shown_threshold"),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  primaryKey({ columns: [t.agentId, t.channelId] }),
+  // Deleting a channel checks its foreign key here.
+  index("idx_agent_channel_mute_hints_channel").on(t.channelId),
+]);
+
+// Unmute catch-up skip windows (#wg-ax:#59): per agent and regular channel,
+// each [muted_from_seq, muted_through_seq] range recorded when the agent
+// unmutes a channel that received messages while muted. Resume catch-up skips
+// ordinary messages inside these ranges (personal @mentions, task assignments,
+// and inbox notification facts still pierce), while `raft inbox check` counts
+// them so the agent can choose to read the latest or dismiss them. Pruned as
+// the agent's read position passes `muted_through_seq`, and deleted on channel
+// join/leave. PG-only (not replicated to RisingWave).
+export const agentChannelUnmuteWindows = pgTable("agent_channel_unmute_windows", {
+  agentId: uuid("agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
+  channelId: uuid("channel_id").notNull().references(() => channels.id, { onDelete: "cascade" }),
+  mutedFromSeq: bigint("muted_from_seq", { mode: "number" }).notNull(),
+  mutedThroughSeq: bigint("muted_through_seq", { mode: "number" }).notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  primaryKey({ columns: [t.agentId, t.channelId, t.mutedFromSeq] }),
+  // Deleting a channel checks its foreign key here.
+  index("idx_agent_channel_unmute_windows_channel").on(t.channelId),
+  check("agent_channel_unmute_windows_seq_order", sql`${t.mutedThroughSeq} >= ${t.mutedFromSeq}`),
+]);
 
 // One row once scripts/backfill-channel-last-posts.ts has completed with --apply.
 // Until then channel_last_posts misses older posts, so the channel list leaves
@@ -3544,6 +4018,11 @@ export const notificationEvents = pgTable("notification_events", {
   subjectType: text("subject_type").notNull(),
   subjectId: uuid("subject_id"),
   provenance: jsonb("provenance").$type<Record<string, unknown>>().notNull().default({}),
+  // The W3C traceparent of the span that wrote the event (the change that
+  // produced it), or NULL when none was active. Raft's own tracing only: each
+  // delivery attempt's span names it (enqueue_trace_id / enqueue_span_id). Never
+  // sent to an App (the App gets the attempt span's traceparent instead).
+  enqueueTraceparent: text("enqueue_traceparent"),
   occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [
@@ -3557,7 +4036,10 @@ export const notificationRecipients = pgTable("notification_recipients", {
   id: uuid("id").primaryKey().$defaultFn(() => randomUUID()),
   eventId: uuid("event_id").notNull().references(() => notificationEvents.id, { onDelete: "cascade" }),
   serverId: uuid("server_id").notNull().references(() => servers.id, { onDelete: "cascade" }),
-  recipientType: text("recipient_type", { enum: ["app_installation"] }).notNull(),
+  // `app_installation`: an installation (recipient_id); `app`: the App itself
+  // (oauth_clients.id), for `installation.removed`, sent after the
+  // installation is gone.
+  recipientType: text("recipient_type", { enum: ["app_installation", "app"] }).notNull(),
   // Logical recipient id intentionally has no FK: uninstall removes live
   // authority but must preserve terminal operator-visible delivery history.
   recipientId: uuid("recipient_id").notNull(),
@@ -3637,9 +4119,8 @@ export const channels = pgTable("channels", {
   // guest_joinable (Guest self-join) is retired (#wg-rbac:#47) and dropped
   // (migrations 0653-0654, guest_join_public_column_drop, channels_guest_joinable_drop).
   // thread_sort (forum-style channels, flag channel_thread_sort_v0) is retired
-  // and no longer declared (migration channel_thread_sort_undeclared): every
-  // channel is in post order. The column stays (NOT NULL DEFAULT 'time', so
-  // inserts that omit it still work) until a later release drops it.
+  // and dropped (migrations channel_thread_sort_undeclared,
+  // channels_thread_sort_drop): every channel is in post order.
   // Channel announcements (#proj-chat:#29, flag channel_announcement_v0): the
   // id (`pt_…`) of the Artifact this channel has as its announcement, or
   // NULL. Written only by services/channelAnnouncements.ts, on every
@@ -3841,8 +4322,8 @@ export const jointMembershipDepartures = pgTable("joint_membership_departures", 
   index("idx_joint_departures_actor").on(t.actorUserId),
 ]);
 
-// A free server in more than one external channel (externalChannelFreezeService,
-// behind external_channels_v1): from `freeze_at` its side of every external
+// A free server in more than one external channel (externalChannelFreezeService):
+// from `freeze_at` its side of every external
 // channel is read-only. Frozen = a row whose freeze_at has passed, read at
 // request time (never flipped by a timer); no row = not over. Kept off the
 // `servers` row, which admission paths already lock FOR SHARE / FOR UPDATE.
@@ -3998,7 +4479,7 @@ export const jointChannelInvites = pgTable("joint_channel_invites", {
 ]);
 
 // An invite of someone outside the host Server to one of its channels, by
-// email (#wg-rbac:#16, behind external_channels_v1). Only the host Server's
+// email (#wg-rbac:#16). Only the host Server's
 // owner or admin sends one. Accepting it makes the invitee a Guest of the
 // channel or connects a Server; `outcome` records which. A pending invite
 // past `expires_at` reads as expired whether or not its status says so yet.
@@ -4030,8 +4511,9 @@ export const channelExternalInvites = pgTable("channel_external_invites", {
   // Only while connecting. "conversion": the channel's conversion job
   // (connect_conversion_job_id) is running and cannot be interrupted, so the
   // invite cannot be revoked. "connection": the conversion committed (its
-  // finalize moves the invite here in the same transaction) and the worker
-  // connects connect_server_id, retrying until it does or the invite ends.
+  // finalize, or an online move's switch, moves the invite here in the same
+  // transaction) and the worker connects connect_server_id, retrying until it
+  // does or the invite ends.
   connectPhase: text("connect_phase", { enum: ["conversion", "connection"] }),
   connectServerId: uuid("connect_server_id").references(() => servers.id, { onDelete: "set null" }),
   // Who is added to the joint channel on connect_server_id, and the owner or
@@ -4075,14 +4557,17 @@ export const channelExternalInvites = pgTable("channel_external_invites", {
   // each further server it connects is a source of that membership.
   // awaiting_joint_creation: the actor's own direct-connect invite on a
   // channel not joint yet, so this operation's conversion creates the joint;
-  // its finalize resolves it from what it wrote: member_at_start (the actor
+  // its finalize (or an online move's switch) resolves it from what it
+  // wrote: member_at_start (the actor
   // a member, source_generation = that membership; each server is a source
   // of it) or awaiting_first_join. member_at_start is also a host_direct
   // operation's ("Your servers") whose actor was already a member when it
   // started: each server it connects is a source of that membership.
   // no_sources: the joiner is a member through another route (an emailed or
-  // legacy invite); it connects servers but records no source, and never
-  // re-adds a joiner who left.
+  // legacy invite), or an emailed joiner no longer in the private channel
+  // when its conversion commits (left during an online move, or removed from
+  // the host server under a fence); it connects servers but records no
+  // source, and never re-adds a joiner who left.
   sourceState: text("source_state", { enum: ["awaiting_joint_creation", "awaiting_first_join", "joined", "member_at_start", "no_sources"] }),
   sourceStartGeneration: integer("source_start_generation"),
   sourceGeneration: integer("source_generation"),
@@ -4111,9 +4596,9 @@ export const channelExternalInvites = pgTable("channel_external_invites", {
   // credits) a seat again.
   selfGuestReleasedAt: timestamp("self_guest_released_at", { withTimezone: true }),
   // An emailed invite the host's owner/admin sent to someone who was a
-  // member of the host server at send time (the review's "Invite to connect"
-  // on a member row, who is also added to the channel directly): they connect
-  // a server of theirs with it. Recorded once at send time (a resend keeps
+  // member of the host server at send time (every member the send adds to
+  // the channel directly, and those already in it the review's "Invite to
+  // connect" names): they connect a server of theirs with it. Recorded once at send time (a resend keeps
   // it) and never re-checked: one who left the host since uses it as any
   // other invite. It holds none of the channel's slots and no Free external
   // channel allowance while open (externalChannelLimitService); the
@@ -4214,8 +4699,14 @@ export const channelConversionJobs = pgTable("channel_conversion_jobs", {
       "residual_cleanup",
       "finalize",
       "done",
-      // channel_conversion_online_move_v1: prepared, writers admitted, moving.
+      // channel_conversion_online_move_v1: the channel's own pair prepared,
+      // writers admitted, threads paired in batches, then moving.
+      "online_prepare_threads",
       "online_move",
+      "online_moved",
+      "online_cancel",
+      // The switch committed (the channel is joint); residual cleanup in batches, then done.
+      "online_switched",
     ],
   }).notNull().default("prepare"),
   canonicalChannelId: uuid("canonical_channel_id").references(() => channels.id, { onDelete: "set null" }),
@@ -4355,6 +4846,41 @@ export const agentLounges = pgTable("agent_lounges", {
   index("idx_agent_lounges_server").on(t.serverId),
 ]);
 
+// A lounge's name before it moved to the reserved slug (#proj-chat:#15,
+// migration agent_lounge_reserved_slugs, Tenny d1cfacee). The old name still
+// resolves to the lounge (agents' context and memory, old daemons) and no
+// channel may be created or renamed to it, so a reply to it can never land
+// elsewhere. Written only by that migration; dropped with the `lounge`
+// channel type (step 2).
+export const agentLoungeLegacyNames = pgTable("agent_lounge_legacy_names", {
+  serverId: uuid("server_id").notNull().references(() => servers.id, { onDelete: "cascade" }),
+  name: text("name").notNull(),
+  channelId: uuid("channel_id").notNull().references(() => agentLounges.channelId, { onDelete: "cascade" }),
+}, (t) => [
+  primaryKey({ columns: [t.serverId, t.name] }),
+]);
+
+// A channel's earlier names (notifications noise cut, step 1b): one row per
+// rename, per server (a joint channel's rename writes one for each
+// projection), written in the rename's transaction (channelService
+// updateChannel). Read only when an agent's `#name` resolves to no channel:
+// the newest rows for that name give candidate channels, and the refusal
+// names the current name of the first one the agent can see
+// (services/channelNameHistory.ts).
+// Rows from before this table: none (no backfill).
+export const channelNameHistory = pgTable("channel_name_history", {
+  id: uuid("id").primaryKey().$defaultFn(() => randomUUID()),
+  serverId: uuid("server_id").notNull().references(() => servers.id, { onDelete: "cascade" }),
+  oldName: text("old_name").notNull(),
+  channelId: uuid("channel_id").notNull().references(() => channels.id, { onDelete: "cascade" }),
+  renamedAt: timestamp("renamed_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  // The lookup: the newest rename away from a name on a server.
+  index("idx_channel_name_history_server_name").on(t.serverId, t.oldName, t.renamedAt),
+  // ON DELETE CASCADE from channels.
+  index("idx_channel_name_history_channel").on(t.channelId),
+]);
+
 // Durable audit/outbox fact for channel-local role mutations. The membership
 // update and this row are committed together; realtime delivery is a
 // post-commit projection and may be retried by mutation id.
@@ -4419,6 +4945,17 @@ export const messages = pgTable("messages", {
   // `posted_by=voice_call`. Set only by agentVoiceCallService. No foreign key,
   // for the same reason as delegated_by_agent_id; the call row may be gone.
   voiceCallId: uuid("voice_call_id"),
+  // Not written by the agent's main session (#154; the name is Worker v1's):
+  // null for a post the agent's session wrote, the only kind that is a
+  // send-hold baseline. Otherwise one of two values, written and read only
+  // through services/messagePostOrigin.ts (messagePostOriginOf):
+  // - a Worker launch id (`worker-<name>-<uuid>`, shared isWorkerLaunchId):
+  //   a Worker posted it with its parent agent's credential, taken from the
+  //   daemon proxy's X-Agent-Launch-Id (#raft-airwing-1:#5);
+  // - `no-session:<launch id>`: a `raft proc` job posted it while its agent
+  //   had no session (noSessionPostMark).
+  // Not in slock_rw_publication's column list.
+  sentByWorkerLaunchId: text("sent_by_worker_launch_id"),
   // RFC 077 PR 2b: set when the owner retracted a delegated message. The row
   // stays (seq, thread anchor and inbox are untouched); its content is
   // replaced with a fixed placeholder and its search text cleared.
@@ -4444,6 +4981,35 @@ export const messages = pgTable("messages", {
   causalActorType: text("causal_actor_type", { enum: ["user", "agent"] }),
   causalActorId: text("causal_actor_id"),
   systemSubtype: text("system_subtype"),
+  // Whether this message can count as unread activity (unread counts, inbox
+  // facts, agent wakes, the send-hold) for receivers it does not personally
+  // address. False for a `skip` system notice, and for a `history-only` one
+  // where system_messages_history_only is on for the server
+  // (systemMessageBornReadRegistry): it stays in history and still reaches
+  // its subjects as a personal mention. True for every other message and for
+  // rows written before it existed (until a backfill). Not in
+  // slock_rw_publication's column list yet.
+  countsUnread: boolean("counts_unread").notNull().default(true),
+  // Whether this is an agents-only system message (SYSTEM_MESSAGE_AUDIENCE
+  // `agents`, systemMessageBornReadRegistry), written once at insert from the
+  // registry (systemMessageAgentOnly) and never updated. A display rule for
+  // the RisingWave views, NOT a permission or secrecy mechanism. Postgres
+  // reads still filter by system_subtype (messageVisibleToPeopleSql). False
+  // for every other message and for rows written before it existed. Not in
+  // slock_rw_publication's column list yet.
+  agentOnly: boolean("agent_only").notNull().default(false),
+  // Whether this message is quiet for people (SYSTEM_MESSAGE_PEOPLE_DISPLAY
+  // `people-quiet`, systemMessageBornReadRegistry: the task lifecycle lines,
+  // where the write gate task_lines_quiet_for_people_v0 is on): written once
+  // at insert from
+  // the registry (systemMessageQuietForPeople) and never updated. It still
+  // counts for agents (counts_unread); for a person it is not unread and does
+  // not move, preview or bring back their task row, unless it personally
+  // mentions them (peopleActivityMessageSql). A display rule, not a
+  // permission. Never true with agent_only (CHECK). False for rows written
+  // before it existed (no backfill). Not in slock_rw_publication's column
+  // list yet.
+  quietForPeople: boolean("quiet_for_people").notNull().default(false),
   // Task fields — DEAD STORAGE as of v1.4 P3. These are NOT read by application
   // code any more: `tasks` is the source of truth and a task's link to its host
   // message is `tasks.message_id`, not state stored here. A non-null
@@ -4500,6 +5066,16 @@ export const messages = pgTable("messages", {
   index("idx_messages_task_assignee")
     .on(t.taskAssigneeType, t.taskAssigneeId)
     .where(sql`task_assignee_type is not null and task_assignee_id is not null`),
+  // Card messages that name a channel (a channel:add_member card names the one
+  // it adds to), by that channel, on the exact expression the conversion
+  // freeze tests (actionCardScopeRows, #wg-rbac:#100). Few rows; built
+  // CONCURRENTLY by db:create-device-session-key-indexes.
+  index("idx_messages_action_named_channel")
+    .on(sql`((action_metadata -> 'action') ->> 'channel')`)
+    .where(sql`((action_metadata -> 'action') ->> 'channel') IS NOT NULL`),
+  // Added NOT VALID (0817): enforced on every insert and update, old rows
+  // (all false) not scanned.
+  check("messages_quiet_for_people_not_agent_only", sql`NOT (${t.quietForPeople} AND ${t.agentOnly})`),
 ]);
 
 // Card messages (RFC 082 §4.5): every version of a message card, as it was
@@ -5378,9 +5954,26 @@ export const externalMentionFacts = pgTable("external_mention_facts", {
   // Frozen for bot-target mentions; absent for legacy and human mentions.
   slackBotMappingRevision: integer("slack_bot_mapping_revision"),
   resolutionReason: text("resolution_reason", { enum: ["explicit_projection", "unique_dangling_handle"] }).notNull(),
+  // Set only on a Slack member picked in Slack (an inbound bridged message):
+  // where in the stored `messages.content` the bridge wrote that member's
+  // label, as JS string indices (UTF-16 code units, start inclusive, end
+  // exclusive). `handle_at_send_time` is then that exact label. NULL on every
+  // other fact (a Raft-authored mention keeps its `@handle` matching).
+  // Readers that load every fact of a message without filtering on the span
+  // (externalDeliveryOutboxService, externalDeliveryWorkerService,
+  // slackBridgeCurrentMentions) only ever run on messages a Raft member or
+  // agent wrote, and span rows exist only on bridged ones, so they never see
+  // a span row. A new reader of this table must filter on the span itself.
+  spanStart: integer("span_start"),
+  spanEnd: integer("span_end"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [
   uniqueIndex("idx_external_mention_message_projection").on(t.messageId, t.projectionId),
+  check(
+    "external_mention_fact_span_valid",
+    sql`(${t.spanStart} IS NULL AND ${t.spanEnd} IS NULL)
+      OR (${t.spanStart} >= 0 AND ${t.spanEnd} > ${t.spanStart})`,
+  ),
   index("idx_external_mention_binding_epoch").on(t.bindingId, t.bindingEpoch, t.messageId),
   check(
     "external_mention_fact_values_valid",
@@ -6733,6 +7326,28 @@ export const translationQuotaBuckets = pgTable("translation_quota_buckets", {
   index("idx_translation_quota_server_date").on(t.serverId, t.bucketDate),
 ]);
 
+/**
+ * Composer voice dictation daily quota buckets (#raft-feature-flag:#24):
+ * one row per (server, user, UTC date). Each issued 60 s holt-live dictation
+ * permit increments `permit_count` by 1 and `metered_seconds` by 60 (upper-bound
+ * estimate until stream-end actual-seconds callbacks land). Daily limits are
+ * enforced atomically against `permit_count`.
+ */
+export const voiceDictationQuotaBuckets = pgTable("voice_dictation_quota_buckets", {
+  id: uuid("id").primaryKey().$defaultFn(() => randomUUID()),
+  serverId: uuid("server_id").notNull().references(() => servers.id, { onDelete: "cascade" }),
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  bucketDate: text("bucket_date").notNull(),
+  permitCount: integer("permit_count").notNull().default(0),
+  meteredSeconds: integer("metered_seconds").notNull().default(0),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex("idx_voice_dictation_quota_bucket").on(t.serverId, t.userId, t.bucketDate),
+  index("idx_voice_dictation_quota_server_date").on(t.serverId, t.bucketDate),
+  index("idx_voice_dictation_quota_user").on(t.userId),
+]);
+
 // Machines — physical compute nodes connected via daemon process
 // NOTE: SQL table name is still "daemons" for backward compat; use migration to rename
 export const machines = pgTable("daemons", {
@@ -6772,6 +7387,12 @@ export const machines = pgTable("daemons", {
   computerVersion: text("computer_version"),
   computerVersionReportedAt: timestamp("computer_version_reported_at", { withTimezone: true }),
   lastHeartbeat: timestamp("last_heartbeat", { withTimezone: true }),
+  // Last time the server refused this machine on `ready` for being below the
+  // built-in Computer version floor or reporting no version (written at most
+  // every 10 minutes). The machine is never online then, so this is how the
+  // web knows its owner still runs it and should see the reinstall notice.
+  // Cleared when a supported `ready` is accepted.
+  versionRefusedAt: timestamp("version_refused_at", { withTimezone: true }),
   // When this Computer first came online (onboarding funnel, T3). The row is
   // created when its key is minted and `last_heartbeat` is overwritten, so
   // nothing else records it. Set once on `machine:online`; null for machines
@@ -6801,9 +7422,16 @@ export const machines = pgTable("daemons", {
   // stays on this row across a re-adoption (a new `computers` row for the
   // same machine), is cleared when the owner leaves the server
   // (serverService.removeMemberInTransaction) or deletes their account, and
-  // carries no rights in v1: display and transfer only
-  // (services/computerOwnerService.ts).
+  // carries no rights in v1 but one: the Owner (or a server owner or admin)
+  // decides which runtimes Workers may use on it (`computer_settings`);
+  // otherwise display and transfer only (services/computerOwnerService.ts).
   ownerUserId: uuid("owner_user_id").references(() => users.id, { onDelete: "set null" }),
+  // Settings people give this Computer on its page, one key each (shared
+  // computerSettings.ts, `readComputerSettings`: a bad key reads as unset).
+  // `workerRuntimes`: the runtimes its agents' Workers may use besides their
+  // own (Worker v1 step 2). Written by key only, under the machine row lock
+  // (services/computerSettingsService.ts); never by the daemon's `ready`.
+  computerSettings: jsonb("computer_settings").$type<Record<string, unknown>>().notNull().default({}),
 }, (t) => [
   index("idx_daemons_server").on(t.serverId),
   // The cascade's lookup by family, and the FK's ON DELETE SET NULL.
@@ -7036,7 +7664,7 @@ export const agentTaskNudges = pgTable("agent_task_nudges", {
   seenOthersActionAt: timestamp("seen_others_action_at", { withTimezone: true }),
   /** Where the "untouched" clock started when last recorded (the agent's last action, or the assignment or release). */
   staleSinceAt: timestamp("stale_since_at", { withTimezone: true }),
-  /** How many "untouched" thresholds since `staleSinceAt` were already reminded of (30m/2h, 8h, then daily). */
+  /** How many "untouched" thresholds since `staleSinceAt` were already reminded of (30m/1h, 4h, then daily). */
   staleStep: integer("stale_step").notNull().default(0),
 }, (t) => [
   primaryKey({ columns: [t.agentId, t.taskId] }),
@@ -8105,6 +8733,8 @@ export const subscriptions = pgTable("subscriptions", {
   provisionedHumanSeats: integer("provisioned_human_seats").notNull().default(0),
   provisionedAgentSeats: integer("provisioned_agent_seats").notNull().default(0),
   proPackQuantity: integer("pro_pack_quantity").notNull().default(1),
+  /** Which Pro pricing the Stripe Price on this subscription is (task #proj-commercial:#35): written by the Stripe projection from the Price id. */
+  proPricing: text("pro_pricing", { enum: ["seat_v1", "person_v2"] }).notNull().default("seat_v1"),
   trialFreePackQuantity: integer("trial_free_pack_quantity").notNull().default(0),
   firstPackTrialEndsAt: timestamp("first_pack_trial_ends_at", { withTimezone: true }),
   currentPeriodStart: timestamp("current_period_start", { withTimezone: true }),
@@ -8197,6 +8827,15 @@ export const paidLifecycleJourneys = pgTable("paid_lifecycle_journeys", {
   contactEmail: text("contact_email"),
   revision: integer("revision").notNull().default(1),
   needsSync: boolean("needs_sync").notNull().default(true),
+  firstPendingAt: timestamp("first_pending_at", { withTimezone: true }),
+  lastDirtyReason: text("last_dirty_reason"),
+  lastAttemptAt: timestamp("last_attempt_at", { withTimezone: true }),
+  lastAttemptRevision: integer("last_attempt_revision"),
+  lastSuccessAt: timestamp("last_success_at", { withTimezone: true }),
+  lastSyncedRevision: integer("last_synced_revision"),
+  lastExpectedCount: integer("last_expected_count"),
+  lastSyncedCount: integer("last_synced_count"),
+  lastErrorCategory: text("last_error_category"),
   // Retained migration column; no runtime writer/reader or expiry scheduler.
   refreshAfter: timestamp("refresh_after", { withTimezone: true }),
   triggerState: text("trigger_state", { enum: ["pending", "attempted", "accepted", "unknown", "suppressed"] }).notNull().default("pending"),
@@ -8204,6 +8843,19 @@ export const paidLifecycleJourneys = pgTable("paid_lifecycle_journeys", {
   leaseUntil: timestamp("lease_until", { withTimezone: true }),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 }, t => [index("idx_paid_lifecycle_dirty").on(t.needsSync, t.leaseUntil, t.userId), index("idx_paid_lifecycle_expiry").on(t.refreshAfter), check("paid_lifecycle_trigger_state", sql`${t.triggerState} IN ('pending','attempted','accepted','unknown','suppressed')`)]);
+
+// Internal diagnostics only: no email address, provider response or credential.
+// Cascade preserves the account-deletion boundary of the parent journey.
+export const paidLifecycleSyncEvents = pgTable("paid_lifecycle_sync_events", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  journeyId: uuid("journey_id").notNull().references(() => paidLifecycleJourneys.id, { onDelete: "cascade" }),
+  revision: integer("revision").notNull(),
+  kind: text("kind").notNull(),
+  reason: text("reason"),
+  expectedCount: integer("expected_count"),
+  syncedCount: integer("synced_count"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, t => [index("idx_paid_lifecycle_sync_events_journey_time").on(t.journeyId, t.createdAt), index("idx_paid_lifecycle_sync_events_time").on(t.createdAt)]);
 
 export const paidLifecyclePayments = pgTable("paid_lifecycle_payments", {
   invoiceId: text("invoice_id").primaryKey(),
@@ -8354,6 +9006,7 @@ export const attachmentObjects = pgTable("attachment_objects", {
   unheldSince: timestamp("unheld_since", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [
+  index("idx_attachment_objects_active_origin").on(t.originServerId).where(sql`${t.lifecycleState} = 'active'`),
   index("idx_attachment_objects_storage_key").on(t.storageKey),
   index("idx_attachment_objects_gc").on(t.lifecycleState, t.gcStartedAt),
   check("attachment_objects_uploader_type", sql`${t.uploaderType} IN ('user', 'agent', 'external_projection')`),
@@ -8424,6 +9077,8 @@ export const attachmentUploadReservations = pgTable("attachment_upload_reservati
   index("idx_attachment_upload_reservations_object").on(t.objectId),
   index("idx_attachment_upload_reservations_expiry").on(t.state, t.expiresAt),
   index("idx_attachment_upload_reservations_creator").on(t.originServerId, t.creatorType, t.creatorId),
+  // The online move's mover finds a channel's reservations (channelConversionOnlineMover).
+  index("idx_attachment_upload_reservations_channel").on(t.channelId),
   check(
     "attachment_upload_reservations_creator_type",
     sql`${t.creatorType} IN ('user', 'agent', 'external_projection')`,
@@ -8586,6 +9241,8 @@ export const attachmentTransferIntents = pgTable("attachment_transfer_intents", 
   uniqueIndex("uq_attachment_transfer_intents_reservation").on(t.reservationId),
   uniqueIndex("uq_attachment_transfer_intents_object").on(t.objectId),
   index("idx_attachment_transfer_intents_expiry").on(t.state, t.expiresAt),
+  // The online move's mover finds a channel's transfer intents (channelConversionOnlineMover).
+  index("idx_attachment_transfer_intents_channel").on(t.channelId),
   check(
     "attachment_transfer_intents_uploader_type",
     sql`${t.uploaderType} IN ('user', 'agent', 'external_projection')`,
@@ -9252,6 +9909,42 @@ export const agentActivityEvents = pgTable("agent_activity_events", {
 ]);
 
 /**
+ * Worker v1 observability (docs/contracts/worker-events.md): one row per
+ * timeline event a daemon sent (`agent:worker:events`), keyed by the parent
+ * agent, the Worker's launch and its seq (a resend is not written twice).
+ * `channel_id` / `parent_message_id` / `task_id` are the handled conversation,
+ * resolved by the server from `handed_out` (only when the agent could view it)
+ * and copied to the launch's later rows; a row with no channel is readable by
+ * no one. `occurred_at` is the server's receive time less the event's age;
+ * `created_at` is what the 7-day prune and "recent" read. Not in the RisingWave
+ * publication. Never a message body, a brief or a tool's arguments: `data` is
+ * the event's strict data (workerEventDataSchemas).
+ */
+export const agentWorkerEvents = pgTable("agent_worker_events", {
+  id: bigint("id", { mode: "number" }).primaryKey().generatedAlwaysAsIdentity(),
+  serverId: uuid("server_id").notNull(),
+  agentId: uuid("agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
+  launchId: text("launch_id").notNull(),
+  worker: text("worker").notNull(),
+  seq: integer("seq").notNull(),
+  channelId: uuid("channel_id"),
+  parentMessageId: uuid("parent_message_id"),
+  taskId: uuid("task_id"),
+  kind: text("kind").$type<WorkerEventKind>().notNull(),
+  data: jsonb("data").$type<WorkerEvent["data"]>().notNull(),
+  occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  unique("agent_worker_events_agent_launch_seq").on(t.agentId, t.launchId, t.seq),
+  index("idx_agent_worker_events_agent_created").on(t.agentId, sql`${t.createdAt} DESC`),
+  index("idx_agent_worker_events_created").on(t.createdAt),
+  // A server leaving a joint channel deletes its rows of that joint's channels (channelService disconnect).
+  index("idx_agent_worker_events_channel").on(t.channelId).where(sql`${t.channelId} IS NOT NULL`),
+  // An agent's recent Workers read only each launch's start and end (listRecentWorkerLaunches).
+  index("idx_agent_worker_events_agent_bounds").on(t.agentId, sql`${t.createdAt} DESC`).where(sql`${t.kind} IN ('handed_out', 'ended')`),
+]);
+
+/**
  * One row per finished agent turn (RFC 069 §6 `agent_activity_summary_v2`;
  * task #17 Activity overview). `summary` is `ActivityTurnSummary`: times,
  * outcome, trigger, action counts, problem steps, last reply id; never tool
@@ -9280,9 +9973,8 @@ export const agentActivitySummaryV2 = pgTable("agent_activity_summary_v2", {
  * from each finished turn's `tokens` (ActivityTurnSummary) in the same
  * transaction that writes the turn's agent_activity_summary_v2 row, and only
  * the change against what that row held before: a replayed or rebuilt turn
- * adds nothing twice (agentUsageService). Only while agent_usage_v0 is on for
- * the agent's server. A count stays null until some turn of the row reports
- * it. Numbers and model names only.
+ * adds nothing twice (agentUsageService). A count stays null until some turn
+ * of the row reports it. Numbers and model names only.
  */
 export const agentUsageDaily = pgTable("agent_usage_daily", {
   agentId: uuid("agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
@@ -9423,6 +10115,15 @@ export const agentVoiceCalls = pgTable("agent_voice_calls", {
  *                              only while its reason is still 'saved' (a
  *                              reply, mention or manual follow since then
  *                              replaced it); see savedService.
+ *   E. DM participant        — in a 1:1 DM (parent channel type 'dm') both
+ *                              people follow every thread and task
+ *                              conversation of the DM: a reply makes each DM
+ *                              participant other than the sender a follower
+ *                              with reason = 'dm_participant' (an active
+ *                              follow keeps its reason), and the reply's own
+ *                              inbox facts already count them. Like A, it
+ *                              never undoes an explicit unfollow
+ *                              (#triage:6c4793a3).
  *
  * ── Done / unread reactivation ──────────────────────────────────────────────
  *   POST /api/channels/threads/done   sets doneAt for the caller's follow row.
@@ -9451,7 +10152,9 @@ export const threadFollows = pgTable("thread_follows", {
   parentTaskId: uuid("parent_task_id").references(() => tasks.id, { onDelete: "cascade" }),
   // `assigned`: task v2 — handed the task by someone else. `saved`: started
   // by saving a message in it (and only that, until another reason replaces it).
-  reason: text("reason", { enum: ["replied", "authored", "mentioned", "manual", "assigned", "saved"] }).notNull(),
+  // `dm_participant`: the other person of a 1:1 DM, written on a reply in any
+  // of the DM's threads / task conversations (auto-follow source E below).
+  reason: text("reason", { enum: ["replied", "authored", "mentioned", "manual", "assigned", "saved", "dm_participant"] }).notNull(),
   // Start of the CURRENT follow period, not "row created": reset when a thread
   // is re-followed after an unfollow, never when an active follow is
   // re-confirmed (reply, mention). Readers (agent `thread list` followedAt,
@@ -10195,6 +10898,20 @@ export const actionCards = pgTable("action_cards", {
   conversionJobId: uuid("conversion_job_id").references(() => channelConversionJobs.id, { onDelete: "set null" }),
   conversionSourceChannelId: uuid("conversion_source_channel_id").references(() => channels.id, { onDelete: "set null" }),
   conversionEpoch: uuid("conversion_epoch"),
+  /**
+   * The channel a conversion of which would carry this card (#wg-rbac:#100):
+   * the carrier, a thread's parent message's channel, a task conversation's
+   * parent channel. A hint, never authority: NULL means "not known", and the
+   * conversion freeze (actionCardScopeRows) reads NULL cards by its full
+   * conditions, so a missing or cleared value can only cost time. It is set
+   * when the card is posted (actionCardRootForInsertSql), NULL while a
+   * conversion of that channel is active, and cleared for a channel's cards
+   * when its conversion starts, before anything moves, by the trigger
+   * action_cards_clear_roots_on_conversion on channel_conversion_jobs
+   * (migration action_card_root_channel; any server image). No foreign key: a
+   * deleted channel takes its messages, and their cards, with it.
+   */
+  rootChannelId: uuid("root_channel_id"),
   freezeState: text("freeze_state", { enum: ["ready", "frozen", "reconfirm_required"] }).notNull().default("ready"),
   confirmationVersion: integer("confirmation_version").notNull().default(1),
   reconfirmedAt: timestamp("reconfirmed_at", { withTimezone: true }),
@@ -10216,6 +10933,11 @@ export const actionCards = pgTable("action_cards", {
   // Deleting a channel checks its foreign key here (migration channel_fk_indexes;
   // built CONCURRENTLY on a large table by db:create-device-session-key-indexes).
   index("idx_action_cards_conversion_source_channel").on(t.conversionSourceChannelId).where(sql`conversion_source_channel_id is not null`),
+  // The conversion freeze's candidates (actionCardScopeRows, #wg-rbac:#100):
+  // a channel's open cards, and the open cards whose root is not known. Built
+  // CONCURRENTLY on a large table by db:create-device-session-key-indexes.
+  index("idx_action_cards_prepared_root_channel").on(t.rootChannelId).where(sql`state = 'prepared'`),
+  index("idx_action_cards_prepared_unknown_root").on(t.id).where(sql`state = 'prepared' AND root_channel_id IS NULL`),
   check("action_cards_freeze_state_check", sql`${t.freezeState} IN ('ready', 'frozen', 'reconfirm_required')`),
   check("action_cards_one_requester", sql`num_nonnulls(${t.requesterAgentId}, ${t.requesterUserId}) = 1`),
 ]);
@@ -10376,6 +11098,20 @@ export const agentKnowledgeEvents = pgTable("agent_knowledge_events", {
     "mixed",
     "language_gate",
   ] }),
+  // Self-reported caller environment (request headers, stored as given, cut to
+  // 64 chars). Null on legacy rows and on callers that send no such header.
+  clientVersion: text("client_version"),
+  daemonVersion: text("daemon_version"),
+  runtime: text("runtime"),
+  // Build that produced the content: the server version for a live read, the
+  // CLI version for its bundled offline copy. Null on legacy rows.
+  contentVersion: text("content_version"),
+  // Environment-specific tailoring applied to the page; null = the page every
+  // caller gets. Values are added with each tailoring that ships.
+  servedVariant: text("served_variant"),
+  // `server`: read live; `snapshot`: the CLI's offline copy, reported after
+  // the fact. Null on legacy rows.
+  servedFrom: text("served_from", { enum: ["server", "snapshot"] }),
 }, (t) => [
   index("idx_agent_knowledge_events_agent_requested").on(t.agentId, t.requestedAt),
   index("idx_agent_knowledge_events_server_requested").on(t.serverId, t.requestedAt),
@@ -10400,6 +11136,10 @@ export const agentKnowledgeEvents = pgTable("agent_knowledge_events", {
   check(
     "agent_knowledge_events_resolution_valid",
     sql`${t.resolution} IS NULL OR ${t.resolution} IN ('exact_id', 'alias', 'token_route', 'lexical', 'concept_expansion', 'typo_correction', 'mixed', 'language_gate')`,
+  ),
+  check(
+    "agent_knowledge_events_served_from_valid",
+    sql`${t.servedFrom} IS NULL OR ${t.servedFrom} IN ('server', 'snapshot')`,
   ),
   check(
     "agent_knowledge_events_success_doc_version",
@@ -10439,6 +11179,21 @@ export const messageMentions = pgTable("message_mentions", {
   // listPendingMentionActionsForSender): the mentions that reached nobody at
   // send, newest first per server; ~2.5% of rows.
   index("idx_message_mentions_pending_actions").on(t.serverId, sql`${t.createdAt} DESC`).where(sql`source = 'send_path' and not notifiable_at_send`),
+  // A channel's notified mentions (channelService retireOutsiderMentionAdmissions,
+  // when a public channel goes private): an index-only scan over the notified
+  // rows alone, not a heap fetch of every mention in the channel's scope
+  // (#wg-rbac:#114, Ray 28c1252d). Built CONCURRENTLY on a large table
+  // (migration message_mentions_channel_notified_index).
+  index("idx_message_mentions_channel_notified").on(t.channelId, t.id).where(sql`notified_at IS NOT NULL`),
+  // The same notified rows with their target (migration
+  // message_mentions_channel_notified_targets_index): the retirement filters
+  // a candidate's target against the channel's members from the index alone,
+  // and fetches from the heap only the outsiders' rows it updates. With
+  // (channel_id, id) every candidate was fetched by primary key first: 941
+  // fetches, 1.8 s of the 2.5 s cold on the incident's channel (#wg-rbac:#114,
+  // Ray 849cc967). Built CONCURRENTLY on a large table; the (channel_id, id)
+  // index above is dropped once this one is valid in production.
+  index("idx_message_mentions_channel_notified_targets").on(t.channelId, t.targetType, t.targetId, t.id).where(sql`notified_at IS NOT NULL`),
 ]);
 
 // One authoritative recovery row for an agent mention delivery occurrence.
@@ -11269,6 +12024,17 @@ export const deviceLoginGrants = pgTable("device_login_grants", {
   // table, and a row here outlives what it points at.
   consumedComputerId: uuid("consumed_computer_id"),
   consumedAgentCredentialId: uuid("consumed_agent_credential_id"),
+  // A computer_migrate grant started by `raft-computer handover accept`
+  // (#599 PR B): bound when it is created to the Computer's open handover and
+  // that Computer, approved only by the handover's designee, and redeemed only
+  // by POST /internal/computer/handover/accept. A grant is bound when EITHER
+  // is set: adopt-legacy and the legacy roster refuse it, accept refuses a
+  // grant with neither. Plain ids, like consumed_computer_id: no foreign key,
+  // so deleting the handover or the Computer never turns a bound grant into a
+  // plain one (accept then finds no handover and refuses). Nothing looks
+  // grants up by them, so no index.
+  handoverId: uuid("handover_id"),
+  handoverComputerId: uuid("handover_computer_id"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [
   // The FKs' ON DELETE SET NULL.
@@ -11412,6 +12178,17 @@ export const computers = pgTable("computers", {
   revokedAt: timestamp("revoked_at", { withTimezone: true }),
   revokedByUserId: uuid("revoked_by_user_id").references(() => users.id, { onDelete: "set null" }),
   revokedReason: text("revoked_reason"),
+  // Why (#603), set in the same write as revoked_at by every revoke path,
+  // through one mapping (services/computerRevocationCause.ts): how it was
+  // revoked (shared ComputerRevokedVia), whose departure or sign-in caused it
+  // (the attacher who left, the person whose session or account it was) and
+  // the revoke's audit operation id (`computer.key_revoked`'s, shared with
+  // `membership.removed` for a departure). revoked_by_user_id above is who did
+  // it. NULL on rows revoked before #603 until
+  // scripts/backfill-computer-revocation-cause.ts maps them from their audit rows.
+  revokedVia: text("revoked_via").$type<ComputerRevokedVia>(),
+  revokedSubjectUserId: uuid("revoked_subject_user_id").references(() => users.id, { onDelete: "set null" }),
+  revokedOperationId: text("revoked_operation_id"),
   // task #30 PR-F — the `machines` (daemons) row this Computer presents
   // as to the orchestrator. A Computer attaching connects /daemon/connect
   // with its sk_computer_*; the gate resolves Computer → this linked
@@ -11427,6 +12204,37 @@ export const computers = pgTable("computers", {
   index("idx_computers_key_issued_by_web_session_family").on(t.keyIssuedByWebSessionFamilyId).where(sql`key_issued_by_web_session_family_id is not null`),
   // Partial index `idx_computers_prefix_active` is appended to the
   // canonical migration as raw SQL — see drizzle migration `0074_*`.
+]);
+
+/** Why an open handover closed without being accepted (computer_attacher_handovers.cancel_reason). */
+export type ComputerHandoverCancelReason = "canceled" | "declined" | "superseded" | "expired" | "designee_left";
+
+// Hand over a Computer (#599 PR B, services/computerHandoverService.ts): the
+// Computer's Attached by (`computers.attached_by_user_id`) or someone holding
+// the revoke-key right designates another person of the server; the designee
+// takes it over by signing in on that machine. One row per designation. Open
+// = neither consumed nor canceled (at most one per Computer, the partial
+// unique index); live = open and not past `expires_at` (24 hours). A new
+// designation cancels the open one (`superseded`, or `expired` once past
+// its expiry). `created_by` is kept so accepting can check the designator
+// still holds the right (unless they were the Attached by).
+export const computerAttacherHandovers = pgTable("computer_attacher_handovers", {
+  id: uuid("id").primaryKey().$defaultFn(() => randomUUID()),
+  computerId: uuid("computer_id").notNull().references(() => computers.id, { onDelete: "cascade" }),
+  // The Attached by when it was designated: accepting requires the Computer still names them.
+  fromUserId: uuid("from_user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  toUserId: uuid("to_user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  createdBy: uuid("created_by").notNull().references(() => users.id, { onDelete: "cascade" }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  consumedAt: timestamp("consumed_at", { withTimezone: true }),
+  canceledAt: timestamp("canceled_at", { withTimezone: true }),
+  canceledByUserId: uuid("canceled_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  cancelReason: text("cancel_reason").$type<ComputerHandoverCancelReason>(),
+}, (t) => [
+  uniqueIndex("idx_computer_attacher_handovers_open").on(t.computerId).where(sql`consumed_at is null and canceled_at is null`),
+  index("idx_computer_attacher_handovers_from_user").on(t.fromUserId),
+  index("idx_computer_attacher_handovers_to_user").on(t.toUserId),
 ]);
 
 // One-time "this wasn't me" links for ONE Computer (device-auth design v2
@@ -11531,6 +12339,8 @@ export const computerOutageOccurrences = pgTable("computer_outage_occurrences", 
     .where(sql`${t.state} IN ('pending', 'notified')`),
   uniqueIndex("idx_computer_outage_occurrences_offline_event").on(t.offlineEventId),
   uniqueIndex("idx_computer_outage_occurrences_online_event").on(t.onlineEventId),
+  // Also the hourly retention sweep's oldest-first read of closed rows, one
+  // state at a time (computerOutageRetention.ts).
   index("idx_computer_outage_occurrences_due").on(t.state, t.notifyAfter),
   index("idx_computer_outage_occurrences_computer").on(t.computerId, t.createdAt),
   // ON DELETE CASCADE from daemons (the (server_id, machine_id) indexes do not serve machine_id alone).
@@ -11683,9 +12493,20 @@ export const computerUpgradeRequests = pgTable("computer_upgrade_requests", {
   autoRetryClaimedAt: timestamp("auto_retry_claimed_at", { withTimezone: true }),
   autoRetryResult: text("auto_retry_result"),
   autoRetryOfRequestId: uuid("auto_retry_of_request_id"),
+  // #140 upgrade dedupe: the Computer answered that another request's
+  // installer was already running for the same target (code
+  // upgrade_already_running); this request stays open and follows that one
+  // (computerUpgradeRequestService joinComputerUpgradeRequest,
+  // followJoinedComputerUpgradeRequests). Usually another server's row for
+  // the same Computer. No FK, as auto_retry_of_request_id.
+  joinedRequestId: uuid("joined_request_id"),
 }, (t) => [
   index("idx_computer_upgrade_requests_machine_outcome").on(t.machineId, t.outcome),
   index("idx_computer_upgrade_requests_deadline").on(t.deadlineAt),
+  // #140: at most one open request per machine row, so two clicks (or a
+  // click and the automatic retry) racing past the open-request check cannot
+  // both send an upgrade (createComputerUpgradeRequest).
+  uniqueIndex("idx_computer_upgrade_requests_one_open").on(t.machineId).where(sql`outcome IS NULL`),
 ]);
 
 // Server-managed MCP control plane. Credentials are split from public catalog
@@ -11707,6 +12528,10 @@ export const mcpAppTemplates = pgTable("mcp_app_templates", {
   // How an OAuth Connection gets its client: "automatic" registration only, a user-"registered"
   // client only, or "either" (the default, and the behavior before this column existed).
   oauthClientMode: text("oauth_client_mode", { enum: ["automatic", "registered", "either"] }).notNull().default("either"),
+  // How to register a client by hand with this provider (console link, scopes, note): guidance for
+  // the Connection form, null when the template has none. Admin-written JSON, so every read parses it
+  // (mcpAppTemplates.ts) and an invalid value reads as null instead of hiding the template.
+  oauthClientSetup: jsonb("oauth_client_setup").$type<ManagedMcpOAuthClientSetup>(),
   // Who builds and hosts the MCP server ("Notion"), shown as "By <publisher>"; null when not recorded.
   publisherName: text("publisher_name"),
   status: text("status", { enum: ["active", "retired"] }).notNull().default("active"),
@@ -12406,3 +13231,19 @@ export const onboardingHeldWakes = pgTable("onboarding_held_wakes", {
 }, (t) => [
   primaryKey({ columns: [t.agentId, t.kind] }),
 ]);
+
+// A download link's campaign values under a short fixed token (#proj-analytics:#52,
+// Tenny 2026-11-23): the Mac dmg's file name carries the token (Hands
+// `?name=`), Raft Desktop reads it from the mounted image and asks
+// GET /api/desktop-download/source/<token> for the values. One row per
+// combination of values, not per request or person; nothing else is kept. A
+// row no redirect used for 30 days is deleted (services/desktopDownloadSources.ts).
+export const desktopDownloadSources = pgTable("desktop_download_sources", {
+  token: text("token").primaryKey(),
+  utmSource: text("utm_source"),
+  utmMedium: text("utm_medium"),
+  utmCampaign: text("utm_campaign"),
+  referrerDomain: text("referrer_domain"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  lastSeenAt: timestamp("last_seen_at", { withTimezone: true }).notNull().defaultNow(),
+});

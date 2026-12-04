@@ -17,7 +17,7 @@ import { useInboxStore } from "../../../store/inboxStore";
 import { useSavedStore } from "../../../store/savedStore";
 import { useAppNavigate } from "../../../hooks/useAppNavigate";
 import type { SidebarCustomSection, SidebarSectionPlacement } from "../../../store/sidebarSections";
-import { EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, SERVER_LABS_UI_FEATURE_FLAG_KEY, SLACK_BRIDGE_FEATURE_FLAG_KEYS } from "@botiverse/raft-shared";
+import { SERVER_LABS_UI_FEATURE_FLAG_KEY, SLACK_BRIDGE_FEATURE_FLAG_KEYS } from "@botiverse/raft-shared";
 import { isSlackBridgeSurfaceEnabled } from "../../../components/settings/slackBridgeVisibility";
 import { RAFTBENCH_OVERVIEW_FLAG_KEY, useServerFeatureFlag } from "../../../store/serverFeatureFlags";
 import { readSidebarComputerRowCount, readSidebarSectionRowCounts, writeSidebarComputerRowCount } from "../../../components/layout/sidebarSectionRowCounts";
@@ -27,6 +27,8 @@ import type { ExternalInviteEntry } from "../../../analytics/externalInvites";
 import type { SidebarDndProjection } from "../../../components/layout/sidebarDnd";
 import type { CtxMenu } from "../sidebarContextMenu";
 import { createSidebarDndProjectionStore } from "../dnd/sidebarDndProjectionStore";
+import { isSidebarSelecting, SIDEBAR_SELECTION_OFF, sidebarSelectionForServer } from "../selection/sidebarSelection";
+import type { SidebarSelectionState } from "../selection/sidebarSelection";
 import { DEFAULT_SECTION_ORDER } from "../sections/sidebarSortSections";
 import { useStagedSidebarRows } from "./useStagedSidebarRows";
 
@@ -38,7 +40,7 @@ const EMPTY_SECTION_PLACEMENTS: SidebarSectionPlacement[] = [];
 /**
  * The Sidebar's store reads (channels, DMs, agents, computers, server, sidebar order,
  * unread and saved totals), its feature flags, and the open/closed state of its
- * dialogs, row context menu and drag.
+ * dialogs, row context menu, drag and multi-select mode.
  */
 export function useSidebarData() {
   // Display-language (react-intl) — layout namespace. The 8 settings sub-nav
@@ -192,12 +194,6 @@ export function useSidebarData() {
   const handledSidebarFocusLocationKeyRef = useRef<string | null>(null);
   const raftBenchEnabled = useServerFeatureFlag(RAFTBENCH_OVERVIEW_FLAG_KEY).enabled;
   const labsUiEnabled = useServerFeatureFlag(SERVER_LABS_UI_FEATURE_FLAG_KEY).enabled;
-  // External channels (#wg-rbac:#16): the Joint Channels section holds joint
-  // channels and channels with a Guest or an open external invite, flag or
-  // not (an external channel keeps its group when the flag is off). Its label
-  // is "External" while the flag is on, or while it holds a non-joint
-  // channel; with the flag off and only joint channels it keeps its old name.
-  const externalChannelsEnabled = useServerFeatureFlag(EXTERNAL_CHANNELS_FEATURE_FLAG_KEY).enabled;
   const slackBridgeGate = useServerFeatureFlag(SLACK_BRIDGE_FEATURE_FLAG_KEYS.master);
   const slackBridgeEnabled = isSlackBridgeSurfaceEnabled(slackBridgeGate);
   const [showCreateChannel, setShowCreateChannel] = useState(false);
@@ -208,8 +204,6 @@ export function useSidebarData() {
   const serverUnreadCounts = useServerStore((s) => s.serverUnreadCounts);
   const loadServerUnreadSummary = useServerStore((s) => s.loadServerUnreadSummary);
   const [ctxMenu, setCtxMenu] = useState<CtxMenu | null>(null);
-  const moveToSectionTriggerRef = useRef<HTMLDivElement | null>(null);
-  const [moveToSectionMenuOpen, setMoveToSectionMenuOpen] = useState(false);
   // The live drag projection is a store, not state: each section subscribes to
   // its own container, so a move doesn't re-render the Sidebar.
   const [sidebarDndProjectionStore] = useState(createSidebarDndProjectionStore);
@@ -220,6 +214,19 @@ export function useSidebarData() {
   const [sidebarDndSourceContainerId, setSidebarDndSourceContainerId] = useState<string | null>(null);
   const sidebarDndSnapshotRef = useRef<SidebarDndProjection | null>(null);
   const sidebarDndProjectionRef = useRef<SidebarDndProjection | null>(null);
+  // Multi-select mode (selection/sidebarSelection.ts): the ticked rows, read per
+  // server so a selection made on another server is none. Toggling re-renders the
+  // Sidebar as opening a row's menu does; each memo'd row gets a primitive.
+  const [sidebarSelectionState, setSidebarSelection] = useState<SidebarSelectionState>(SIDEBAR_SELECTION_OFF);
+  const sidebarSelection = sidebarSelectionForServer(sidebarSelectionState, serverId);
+  // For the stable row handlers: whether the mode is on, and the rows on screen
+  // in order (useSidebarSelection writes it), read when a row is pressed.
+  const sidebarSelecting = isSidebarSelecting(sidebarSelection);
+  const sidebarSelectingRef = useRef(false);
+  useEffect(() => {
+    sidebarSelectingRef.current = sidebarSelecting;
+  }, [sidebarSelecting]);
+  const sidebarSelectionOrderRef = useRef<readonly string[]>([]);
   return {
     sidebarRowLimit,
     formatMessage, dmChannels, channelsLoading, dmsLoading, channels, channelRowsDisplayOnlyRef,
@@ -230,13 +237,13 @@ export function useSidebarData() {
     customSections, sectionOrder, sectionPlacements, updateSidebarOrder, setSidebarOpen, hasLocalUnread,
     loadInbox, savedTotal, navigate, nav, location, sidebarScrollRef,
     handledSidebarFocusLocationKeyRef, raftBenchEnabled, labsUiEnabled,
-    externalChannelsEnabled, slackBridgeEnabled, showCreateChannel, setShowCreateChannel,
+    slackBridgeEnabled, showCreateChannel, setShowCreateChannel,
     setShowCreateJointChannel, showCreateJointChannel, serverUnreadCounts, loadServerUnreadSummary,
-    setCtxMenu, ctxMenu, moveToSectionTriggerRef, setMoveToSectionMenuOpen,
-    moveToSectionMenuOpen,
+    setCtxMenu, ctxMenu,
     setSidebarDndProjection, sidebarDndProjectionStore, sidebarDndActiveId, setSidebarDndActiveId,
     sidebarDndSourceContainerId, setSidebarDndSourceContainerId, sidebarDndSnapshotRef,
     sidebarDndProjectionRef,
+    sidebarSelection, setSidebarSelection, sidebarSelectingRef, sidebarSelectionOrderRef,
   };
 }
 

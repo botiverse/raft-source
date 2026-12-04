@@ -7,6 +7,7 @@ import { runWithActiveSpan } from "@botiverse/raft-trace-client";
 import { createAgentAppInboxStore } from "./agentAppInbox";
 import { AgentProcessManager } from "./agentProcessManager";
 import { REMINDER_AGENT_INBOX_REGISTRY } from "./apps/reminder/inboxDefinition";
+import { serverStartsOf } from "./testing/serverStartLedgerService";
 import { traceRows } from "./testing/traceRows";
 
 // task #1103 — a due reminder for an idle agent with no local process and no
@@ -115,8 +116,8 @@ test("server unreachable: the request is parked, never retried locally, and rese
   // Nothing reaches the socket while offline; the pending slot holds it.
   assert.equal(h.wakeRequests().length, 0);
 
-  h.manager.resendPendingServerWakes();
-  h.manager.resendPendingServerWakes();
+  serverStartsOf(h.manager).resendPendingServerWakes();
+  serverStartsOf(h.manager).resendPendingServerWakes();
   assert.equal(h.wakeRequests().length, 2, "one resend per connect edge, no local timer loop");
   assert.equal(h.wakeRequests()[0]!.wakeRequestId, h.wakeRequests()[1]!.wakeRequestId);
 });
@@ -127,7 +128,7 @@ test("a refused outcome is a typed, visible end: pending cleared, item kept, nex
   await h.manager.notifyAgentAppInbox(OWNER, item);
   const { wakeRequestId } = h.wakeRequests()[0]!;
 
-  h.manager.handleServerWakeOutcome({
+  serverStartsOf(h.manager).handleServerWakeOutcome({
     type: "agent:wake:outcome",
     agentId: OWNER,
     wakeRequestId,
@@ -148,7 +149,7 @@ test("a dispatched outcome settles the pending slot without touching the inbox",
   const h = harness();
   const item = h.mint("7");
   await h.manager.notifyAgentAppInbox(OWNER, item);
-  h.manager.handleServerWakeOutcome({
+  serverStartsOf(h.manager).handleServerWakeOutcome({
     type: "agent:wake:outcome",
     agentId: OWNER,
     wakeRequestId: h.wakeRequests()[0]!.wakeRequestId,
@@ -157,7 +158,7 @@ test("a dispatched outcome settles the pending slot without touching the inbox",
   const outcome = traceRows(h.sink).find((span) => span.name === "daemon.agent.server_wake.outcome");
   assert.equal(outcome?.attrs?.outcome, "dispatched");
   assert.equal(outcome?.status, "ok");
-  h.manager.resendPendingServerWakes();
+  serverStartsOf(h.manager).resendPendingServerWakes();
   assert.equal(h.wakeRequests().length, 1, "nothing pending to resend");
 });
 
@@ -165,14 +166,14 @@ test("an outcome for an unknown request id is ignored, not applied to the live p
   const h = harness();
   const item = h.mint("7");
   await h.manager.notifyAgentAppInbox(OWNER, item);
-  h.manager.handleServerWakeOutcome({
+  serverStartsOf(h.manager).handleServerWakeOutcome({
     type: "agent:wake:outcome",
     agentId: OWNER,
     wakeRequestId: "0".repeat(32),
     outcome: "refused",
     reason: "agent_not_found",
   });
-  h.manager.resendPendingServerWakes();
+  serverStartsOf(h.manager).resendPendingServerWakes();
   assert.equal(h.wakeRequests().length, 2, "the real request is still pending and is resent");
 });
 
@@ -220,7 +221,7 @@ test("a wake parked offline keeps the traceparent it was created under and resen
   fire.end("ok");
   assert.equal(h.wakeRequests().length, 0);
 
-  h.manager.resendPendingServerWakes();
+  serverStartsOf(h.manager).resendPendingServerWakes();
 
   assert.equal(h.wakeRequests().length, 1);
   assert.equal(h.wakeRequests()[0]!.traceparent, `00-${fire.context.traceId}-${fire.context.spanId}-${fire.context.traceFlags}`);

@@ -56,6 +56,21 @@ export function refusalSentenceProblem(error: string): string | null {
   return null;
 }
 
+/** Control characters, Unicode line breaks and bidi overrides: none belongs in a one-line sentence a client shows. */
+const UNSHOWABLE = /[\p{Cc}\u2028\u2029\u202a-\u202e\u2066-\u2069]/u;
+
+/**
+ * A refusal's text as a client may show it: a sentence by refusalSentenceProblem's
+ * rule, with no control, line-break or bidi characters, that contains none of
+ * `withheld` (a token, a credential, an id the caller must not echo); trimmed,
+ * else null.
+ */
+export function showableRefusalSentence(value: unknown, withheld: readonly string[] = []): string | null {
+  if (typeof value !== "string" || refusalSentenceProblem(value) !== null || UNSHOWABLE.test(value)) return null;
+  if (withheld.some((secret) => secret !== "" && value.includes(secret))) return null;
+  return value.trim();
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -66,7 +81,7 @@ function positiveSeconds(value: unknown): number | undefined {
 }
 
 /** A `next` as the Server sent it, or undefined when it isn't a hint (a client never trusts a malformed one). */
-function readHint(value: unknown): RaftHint | undefined {
+export function readRaftHint(value: unknown): RaftHint | undefined {
   if (!isRecord(value) || !Array.isArray(value.cli) || value.cli.length === 0 || !value.cli.every((word) => typeof word === "string")) return undefined;
   const op = value.op;
   if (op === undefined) return { cli: value.cli as string[] };
@@ -104,7 +119,7 @@ export function readRefusal(body: unknown): Partial<Refusal> {
     ?? positiveSeconds(body.retry_after)
     ?? (typeof body.retryAfterMs === "number" ? positiveSeconds(body.retryAfterMs / 1000) : undefined);
   if (retryAfterSeconds !== undefined) out.retryAfterSeconds = retryAfterSeconds;
-  const next = readHint(body.next);
+  const next = readRaftHint(body.next);
   if (next) out.next = next;
   const step = [body.suggestedNextAction, body.suggested_next_action, body.next_action]
     .find((value): value is string => typeof value === "string" && value.trim() !== "");

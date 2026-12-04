@@ -11,6 +11,9 @@ import type { MessageId } from "../../i18n/messages";
  * onboarding Pro step and Plan & billing's Upgrade card (cindyz, #proj-commercial:#28).
  * `note` says what the item is where its name alone doesn't: Plan & billing shows it as an
  * info icon's tooltip; the upgrade dialog doesn't show it (cindyz, #proj-commercial:ba39bee1).
+ * Every item fits one line in the dialog's narrowest column (about 259px at desktop width), in
+ * every locale, at the list's regular weight: the files item is worded short for that (cindyz,
+ * #proj-commercial:7f534f4d). A paywall's own item is bold and may still wrap in ru (migration).
  */
 export const PRO_HIGHLIGHTS = [
   { key: "history", pro: "layout.onboarding.proUnlimitedMessageHistory", free: "layout.onboarding.freeMessageHistory" },

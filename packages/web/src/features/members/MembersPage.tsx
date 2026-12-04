@@ -21,7 +21,6 @@ import { FitToolbar, FitToolbarButton, FitToolbarGroup, FitToolbarPicker, FitToo
 import { LIST_TOOLBAR_AIR_CLASS, LIST_TOOLBAR_STEP, LIST_TOOLBAR_MORE_GROUP_CLASS } from "../../components/ui/listToolbar";
 import { ListScope, ListToolbarMore, ListViewSwitch, MoreMenuChoices } from "../../components/ui/ListToolbarParts";
 import type { ListViewOption } from "../../components/ui/ListToolbarParts";
-import { isExternalAgentRuntime } from "@botiverse/raft-shared";
 import { useIsDesktopShell } from "../../components/layout/ShellFrame";
 import { MemberActionsContext } from "./memberActionsContext";
 import { useMemberActions } from "./useMemberActions";
@@ -29,9 +28,11 @@ import { usePinnedHeadRailInset } from "../../hooks/usePinnedHeadRailInset";
 import { InviteHumanDialog } from "../../components/member/DeferredInviteHumanDialog";
 import PanelHeader from "../../components/ui/PanelHeader";
 import { useMobileBack } from "../../hooks/useAppNavigate";
+import { usePagePerformance } from "../../observability/usePagePerformance";
 import { useServerPermissions } from "../../hooks/useServerPermissions";
 import type { MessageId } from "../../i18n/messages/en";
-import { isAgentInMemberLists, resolveAgentDisplayState, useAgentStore } from "../../store/agentStore";
+import { isAgentInMemberLists, useAgentStore } from "../../store/agentStore";
+import { selectWorkingAgentCount } from "./membersWorkingCount";
 import { useAuthStore } from "../../store/authStore";
 import { useMachineStore } from "../../store/machineStore";
 import type { Machine } from "../../store/machineStore";
@@ -78,7 +79,7 @@ const TAB_LABEL: Record<MembersTab, MessageId> = {
   agents: "layout.sidebar.agents",
 };
 
-/** The Agents tab's views: the agents' facts, or their token usage (agent_usage_v0). */
+/** The Agents tab's views: the agents' facts, or their token usage. */
 type AgentsListView = "details" | "usage";
 
 const GROUPING_LABEL: Record<AgentsGrouping, MessageId> = {
@@ -86,18 +87,6 @@ const GROUPING_LABEL: Record<AgentsGrouping, MessageId> = {
   computer: "members.page.group.byComputer",
   none: "members.page.group.none",
 };
-
-/** How many of the listed agents are working or thinking: a number, so a store update that leaves it alone renders nothing. */
-function selectWorkingAgentCount(state: ReturnType<typeof useAgentStore.getState>): number {
-  let working = 0;
-  for (const agent of state.agents) {
-    if (!isAgentInMemberLists(agent)) continue;
-    const external = agent.external === true || isExternalAgentRuntime(agent.runtime);
-    const { activity } = resolveAgentDisplayState(agent, state.agentActivities[agent.id], external);
-    if (activity === "working" || activity === "thinking") working += 1;
-  }
-  return working;
-}
 
 /** "2 agents working · 17 members", in the header's machine type. */
 function MembersCounts({ members }: { members: number }) {
@@ -171,7 +160,7 @@ export function MembersPage() {
   const tab = tabs.includes(tabChoice) ? tabChoice : "all";
   const [query, setQuery] = useState("");
   // The usage view (#proj-o11y:#36): on a desktop's Agents tab, for whoever
-  // may inspect an agent while agent_usage_v0 is on; one read per period.
+  // may inspect an agent; one read per period.
   const usageAccess = useMembersUsageAccess(memberListAgents, userId, capabilities.editAgents);
   const [agentsView, setAgentsView] = useState<AgentsListView>("details");
   const usageOffered = isDesktop && tab === "agents" && usageAccess;
@@ -233,6 +222,7 @@ export function MembersPage() {
   }, []);
   // Members always holds the viewer once it has loaded; agents say so themselves.
   const loading = (members.length === 0 && !membersLoadError) || (agentsLoading && allAgents.length === 0);
+  usePagePerformance("members", membersLoadError && members.length === 0 ? "error" : loading ? "pending" : "data");
   // How many humans and agents were listed last time here, for the tiles'
   // skeleton (membersGroupCounts); remembered once both lists are read.
   const rememberedGroups = useRememberedMembersGroupCounts({

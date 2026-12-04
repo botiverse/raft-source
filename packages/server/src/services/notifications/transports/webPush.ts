@@ -398,7 +398,8 @@ export function webPushPayload(
     tag: envelope.groupKey,
     renotify: true,
     silent: envelope.silent,
-    url: `${appUrl}${built.routeUrl}`,
+    // The envelope's open target (an App's detail too), not the mobile routeUrl.
+    url: `${appUrl}${envelope.url}`,
     groupKey: envelope.groupKey,
     seq: envelope.seq,
     id: envelope.id,

@@ -2,12 +2,13 @@
  * A Server's SSO settings (rfcs/083-server-sso.md §4, §5.5, §7), mounted at
  * /api/servers/:id/sso behind requireServerMatchesParam (which answers a
  * non-member 403 before this router runs). While `server_sso_v1` is off for
- * the Server every route answers 404.
+ * the Server the router is skipped (next("router")): every route answers as a
+ * path no route takes.
  *
  * Who: the connection and the rules need `manageSso` (owner only); domains
  * need `editServerSettings` (owners and admins); reading needs either.
- * The source-available edition has no SSO (edition.ts): every route, reads
- * included, answers 404 (refuseWithoutEnterpriseSso).
+ * The source-available edition has no SSO (edition.ts): with the flag on,
+ * every route, reads included, answers 404 (refuseWithoutEnterpriseSso).
  */
 import { revokeSocketAccess } from "../socket/accessRevocation";
 import { forgetSsoRequirementCache, ssoRequirementReviewed, usersManagedBy } from "../services/sso/ssoEnforcement";
@@ -39,6 +40,7 @@ import {
   serverSsoDomainView,
   SsoDomainError,
 } from "../services/sso/ssoDomains";
+import { refuse } from "../lib/refusal";
 import { guardUuidPathParams } from "../lib/uuidPathParams";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
 import { refuseWithoutEnterpriseSso, ssoStartUrl } from "./sso";
@@ -70,9 +72,39 @@ class SsoRulesRefusedError extends Error {
   }
 }
 
+/**
+ * 404 for a Server the caller isn't a member of (a backstop: requireServerMatchesParam
+ * answers first). Without the SSO flag the router answers as an unknown path.
+ */
+const SERVER_SSO_NOT_FOUND_REFUSAL = { code: "server_sso_not_found", error: "Not found" } as const;
+/** 403 for a member without manageSso changing the connection. */
+const SSO_CONNECTION_OWNER_REQUIRED_REFUSAL = {
+  code: "sso_connection_owner_required",
+  error: "Only the server owner can change the SSO connection",
+} as const;
+/** 403 for a member with neither manageSso nor editServerSettings. */
+const SSO_ADMIN_REQUIRED_REFUSAL = { code: "sso_admin_required", error: "Only server owners and admins can manage SSO" } as const;
+/** 404 for an owner's connection request on a Server without one (only past the owner gate). */
+const SSO_CONNECTION_NOT_FOUND_REFUSAL = { code: "sso_connection_not_found", error: "This Server has no SSO connection" } as const;
+/**
+ * 404 for a domain id not on this Server, past the owner/admin gate; also the
+ * guard's answer for a malformed id, which comes before the gate but says the
+ * same for every Server.
+ */
+const SSO_DOMAIN_NOT_FOUND_REFUSAL = { code: "sso_domain_not_found", error: "Domain not found" } as const;
+
 export const serverSsoRouter: RouterType = Router({ mergeParams: true });
+// The flag first: off, even the edition's own refusal below is not reached.
+serverSsoRouter.use(async (req, _res, next) => {
+  const serverId = routeParam(req, "id");
+  const flag = serverId
+    ? await evaluateFeatureFlag({ key: SERVER_SSO_FEATURE_FLAG_KEY, serverId }).catch(() => ({ enabled: false }))
+    : { enabled: false };
+  if (flag.enabled) next();
+  else next("router");
+});
 serverSsoRouter.use(refuseWithoutEnterpriseSso);
-guardUuidPathParams(serverSsoRouter, { domainId: "Domain" });
+guardUuidPathParams(serverSsoRouter, { domainId: SSO_DOMAIN_NOT_FOUND_REFUSAL });
 
 function logFailure(route: string, error: unknown): void {
   console.error(`[sso] ${route} failed:`, serializeErrorForLog(error));
@@ -85,17 +117,16 @@ function routeParam(req: Request, name: string): string | null {
 
 type Access = { serverId: string; role: ServerRole; canManageConnection: boolean; canManageDomains: boolean };
 
-/** The caller's access, or null after answering: 404 while the flag is off or for a non-member, 403 without a capability. */
+/** The caller's access, or null after answering: 404 for a non-member (requireServerMatchesParam refuses one first), 403 without a capability. */
 async function access(req: Request, res: Response, need: "read" | "connection" | "domains"): Promise<Access | null> {
   const serverId = routeParam(req, "id");
   if (!serverId) {
-    res.status(404).json({ error: "Not found" });
+    refuse(res, 404, SERVER_SSO_NOT_FOUND_REFUSAL);
     return null;
   }
-  const flag = await evaluateFeatureFlag({ key: SERVER_SSO_FEATURE_FLAG_KEY, serverId }).catch(() => ({ enabled: false }));
-  const role = flag.enabled ? await getActorServerRoleInServer(serverId, "user", req.userId!) : null;
+  const role = await getActorServerRoleInServer(serverId, "user", req.userId!);
   if (!role) {
-    res.status(404).json({ error: "Not found" });
+    refuse(res, 404, SERVER_SSO_NOT_FOUND_REFUSAL);
     return null;
   }
   const canManageConnection = actorRoleHasServerCapability(role, "manageSso");
@@ -104,11 +135,7 @@ async function access(req: Request, res: Response, need: "read" | "connection" |
     : need === "domains" ? canManageDomains
     : canManageConnection || canManageDomains;
   if (!allowed) {
-    res.status(403).json({
-      error: need === "connection"
-        ? "Only the server owner can change the SSO connection"
-        : "Only server owners and admins can manage SSO",
-    });
+    refuse(res, 403, need === "connection" ? SSO_CONNECTION_OWNER_REQUIRED_REFUSAL : SSO_ADMIN_REQUIRED_REFUSAL);
     return null;
   }
   return { serverId, role, canManageConnection, canManageDomains };
@@ -116,15 +143,16 @@ async function access(req: Request, res: Response, need: "read" | "connection" |
 
 function answerInputError(res: Response, error: unknown): boolean {
   if (error instanceof SsoConnectionInputError) {
+    // refusal-ok: top-level field names the form input to fix (serverSso.api.test.ts pins body.field); refuse() writes no top-level fields
     res.status(400).json({ error: error.message, field: error.field });
     return true;
   }
   if (error instanceof SsoDomainError) {
-    res.status(400).json({ error: error.message, code: error.code });
+    refuse(res, 400, { code: error.code, error: error.message });
     return true;
   }
   if (error instanceof SsoConnectionConflictError) {
-    res.status(409).json({ error: error.message, code: "sso_connection_conflict" });
+    refuse(res, 409, { code: "sso_connection_conflict", error: error.message });
     return true;
   }
   if (error instanceof SsoSecretUnavailableError) {
@@ -210,7 +238,7 @@ serverSsoRouter.delete("/connection", async (req, res) => {
       return row;
     });
     if (!removed) {
-      res.status(404).json({ error: "This Server has no SSO connection" });
+      refuse(res, 404, SSO_CONNECTION_NOT_FOUND_REFUSAL);
       return;
     }
     res.status(204).end();
@@ -231,7 +259,7 @@ serverSsoRouter.post("/test", async (req, res) => {
     if (!caller) return;
     const connection = await getServerSsoConnection(caller.serverId);
     if (!connection) {
-      res.status(404).json({ error: "This Server has no SSO connection" });
+      refuse(res, 404, SSO_CONNECTION_NOT_FOUND_REFUSAL);
       return;
     }
     const draft = connection.status === "active" && connection.draftConfig !== null;
@@ -275,7 +303,7 @@ serverSsoRouter.patch("/rules", async (req, res) => {
       return row;
     });
     if (!updated) {
-      res.status(404).json({ error: "This Server has no SSO connection" });
+      refuse(res, 404, SSO_CONNECTION_NOT_FOUND_REFUSAL);
       return;
     }
     forgetSsoRequirementCache();
@@ -283,7 +311,7 @@ serverSsoRouter.patch("/rules", async (req, res) => {
     res.json({ connection: serverSsoConnectionView(updated) });
   } catch (error) {
     if (error instanceof SsoRulesRefusedError) {
-      res.status(409).json({ error: error.message, code: error.code });
+      refuse(res, 409, { code: error.code, error: error.message });
       return;
     }
     if (answerInputError(res, error)) return;
@@ -325,11 +353,11 @@ serverSsoRouter.post("/domains/:domainId/verify", async (req, res) => {
     if (!caller) return;
     const current = await getServerSsoDomain(caller.serverId, routeParam(req, "domainId") ?? "");
     if (!current) {
-      res.status(404).json({ error: "Domain not found" });
+      refuse(res, 404, SSO_DOMAIN_NOT_FOUND_REFUSAL);
       return;
     }
     if (current.lastCheckedAt && Date.now() - current.lastCheckedAt.getTime() < SSO_DOMAIN_VERIFY_COOLDOWN_MS) {
-      res.status(429).json({ error: "This domain was just checked; try again in a few seconds", code: "sso_domain_check_cooldown" });
+      refuse(res, 429, { code: "sso_domain_check_cooldown", error: "This domain was just checked; try again in a few seconds" });
       return;
     }
     const checked = await checkServerSsoDomain({
@@ -339,7 +367,7 @@ serverSsoRouter.post("/domains/:domainId/verify", async (req, res) => {
       source: "web",
     });
     if (!checked) {
-      res.status(404).json({ error: "Domain not found" });
+      refuse(res, 404, SSO_DOMAIN_NOT_FOUND_REFUSAL);
       return;
     }
     forgetSsoRequirementCache();
@@ -371,7 +399,7 @@ serverSsoRouter.delete("/domains/:domainId", async (req, res) => {
       return row;
     });
     if (!removed) {
-      res.status(404).json({ error: "Domain not found" });
+      refuse(res, 404, SSO_DOMAIN_NOT_FOUND_REFUSAL);
       return;
     }
     forgetSsoRequirementCache();

@@ -3,7 +3,9 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { createApiTest } from "../test/integration/apiTest";
 import { seedBoundGuest } from "../test/guestFixture";
-import { agents, oauthAccessTokens, oauthAppPermissionRevisions, oauthClientInstalls, oauthClients, oauthUserConsents, serverMembers, users } from "../db/schema";
+import type { Database } from "../db/index";
+import { agents, featureFlags, oauthAccessTokens, oauthAppPermissionRevisions, oauthClientInstalls, oauthClients, oauthUserConsents, serverMembers, users } from "../db/schema";
+import { OAUTH_ACCOUNT_LOGIN_FEATURE_FLAG_KEY } from "../services/featureFlagService";
 import { createOAuthClient } from "../services/oauthService";
 import { mintAppInstallationCredential } from "../services/appInstallationCredentialService";
 
@@ -60,4 +62,67 @@ test("installation checks current Agent edit authority without revealing hidden 
   await db.update(users).set({ retiredAt: null }).where(eq(users.id, owner.id));
   await db.update(agents).set({ deletedAt: new Date() }).where(eq(agents.id, ordinary!.id));
   assert.deepEqual(await result(owner.id, ordinary!.id), no);
+});
+
+/** The kill switch oauth_account_login on for everyone. */
+async function accountLoginOn(db: Database) {
+  const values = { enabled: true, killSwitch: false, defaultEnabled: true };
+  await db.insert(featureFlags).values({ key: OAUTH_ACCOUNT_LOGIN_FEATURE_FLAG_KEY, randomizationUnit: "user", salt: "agent-manage-test", ...values })
+    .onConflictDoUpdate({ target: featureFlags.key, set: values });
+}
+
+// #proj-apps:#98 (Tenny 4b40cf36, Warden ff6cf8dd): an account-mode App with
+// only `agent` may ask whether the person who signed in to it for every
+// Server can manage an Agent it sees; everyone else gets the no-`server` 403.
+test("account mode with only agent: the signed-in person's own manage decision; everyone else gets today's refusal", async ({ app, db, seed }) => {
+  const owner = await seed.human(), person = await seed.human(), stranger = await seed.human(), bound = await seed.human(), guest = await seed.human();
+  const server = await seed.server({ owner, members: [person, stranger, bound, guest] });
+  const suffix = randomUUID().slice(0, 8);
+  const client = await createOAuthClient({ serverId: server.id, createdByUserId: owner.id, appType: "third_party_global", name: "Own manage fixture", clientId: `own-manage-${suffix}` });
+  // This Server approved only `agent` (Stamp's 76 installations on 11-24).
+  const [revision] = await db.insert(oauthAppPermissionRevisions).values({ clientId: client.client.id, revision: 1, requestedGroups: ["agent"], requestedEvents: [], state: "active", createdByType: "human", createdById: owner.id }).returning();
+  await db.update(oauthClients).set({ outboundRequestRevision: 1, outboundCurrentRevisionId: revision!.id, outboundCurrentGroups: ["agent"], outboundCurrentEvents: [] }).where(eq(oauthClients.id, client.client.id));
+  const [install] = await db.insert(oauthClientInstalls).values({ serverId: server.id, clientId: client.client.id, installedByUserId: owner.id, approvedRequestRevisionId: revision!.id, approvedGroups: ["agent"], grantRevision: 1 }).returning();
+  const credential = await mintAppInstallationCredential({ clientId: client.client.id, installationId: install!.id, requestedGroups: ["agent"] });
+  assert.ok(credential);
+  await accountLoginOn(db);
+  const [agent] = await db.insert(agents).values({ serverId: server.id, name: `own-manage-${suffix}`, creatorType: "user", creatorId: owner.id }).returning();
+  const login = async (userId: string, serverId: string | null) => {
+    await db.insert(oauthAccessTokens).values({ clientId: client.client.id, userId, principalType: "human", serverId, tokenHash: randomUUID(), scopes: ["openid"], expiresAt: new Date("2020-01-01T01:00:00Z") });
+    await db.insert(oauthUserConsents).values({ clientId: client.client.id, userId, serverId, scopes: ["openid"], source: "login" });
+  };
+  const manage = async (sub: string, agentId = agent!.id) => {
+    const res = await fetch(`${app.baseUrl}/api/app-installation/members/${sub}/agents/${agentId}/manage`, { headers: { Authorization: `Bearer ${credential.token}` } });
+    return { status: res.status, body: await res.json(), cache: res.headers.get("cache-control") };
+  };
+  const refused = { status: 403, body: { error: "Installation credential lacks server read authority", code: "forbidden", errorCode: "forbidden" }, cache: "private, no-store" };
+  const no = { status: 200, body: { allowed: false }, cache: "private, no-store" };
+  const yes = { status: 200, body: { allowed: true }, cache: "private, no-store" };
+
+  // Server mode: today's answer, signed in or not.
+  await db.update(serverMembers).set({ role: "admin" }).where(and(eq(serverMembers.serverId, server.id), eq(serverMembers.userId, bound.id)));
+  await login(bound.id, server.id);
+  assert.deepEqual(await manage(bound.id), refused, "server mode still needs the group");
+
+  await db.update(oauthClients).set({ loginMode: "account" }).where(eq(oauthClients.id, client.client.id));
+  await login(person.id, null);
+  await login(guest.id, null);
+  await seedBoundGuest({ serverId: server.id, userId: guest.id });
+
+  // The signed-in person: Raft's current editAgents decision, both ways.
+  assert.deepEqual(await manage(person.id), no, "a member who did not create it");
+  await db.update(serverMembers).set({ role: "admin" }).where(and(eq(serverMembers.serverId, server.id), eq(serverMembers.userId, person.id)));
+  assert.deepEqual(await manage(person.id), yes, "an admin, reread live");
+  assert.deepEqual(await manage(person.id, randomUUID()), no, "an Agent the App can't see is still just false");
+
+  // Everyone else: byte for byte the no-`server` refusal.
+  assert.deepEqual(await manage(stranger.id), refused, "a member who never signed in");
+  assert.deepEqual(await manage(bound.id), refused, "a login bound to this Server only");
+  assert.deepEqual(await manage(guest.id), refused, "a guest, even signed in for every Server");
+  assert.deepEqual(await manage(randomUUID()), refused, "not a member at all");
+  assert.deepEqual(await manage("not-a-uuid"), refused);
+
+  // Revoking consent ends it at once.
+  await db.update(oauthUserConsents).set({ revokedAt: new Date() }).where(and(eq(oauthUserConsents.clientId, client.client.id), eq(oauthUserConsents.userId, person.id)));
+  assert.deepEqual(await manage(person.id), refused, "consent revoked");
 });

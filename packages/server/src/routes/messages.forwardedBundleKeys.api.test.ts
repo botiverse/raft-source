@@ -1,7 +1,6 @@
 import { fixturePasswordHash, tokenForHuman } from "../test/integration/credentials";
 import { insertAttachmentsWithObjects } from "../test/attachmentObjectFixture";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 /**
  * Every key of a forward a client is served, at each level, is listed in
  * shared FORWARDED_BUNDLE_*_KEYS with what the mobile App's V2 does with it
@@ -105,7 +104,6 @@ test("every key of a served forward, at each level, is listed in FORWARDED_BUNDL
   const secret = await createChannel(server.id, `fwdkeys-secret-${randomUUID().slice(0, 6)}`, undefined, "private");
   for (const channel of [source, destination, secret]) await addHuman(channel.id, owner.id);
   await addHuman(destination.id, member.id);
-  await enableTaskV2ConversationsForServer(server.id);
 
   const plain = await createMessage(source.id, "user", owner.id, "plain");
   const withFile = await createMessage(source.id, "user", owner.id, "with a file");

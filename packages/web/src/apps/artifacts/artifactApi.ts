@@ -10,6 +10,7 @@ import type {
   ArtifactId,
   ArtifactPresence,
   ArtifactReference,
+  ArtifactReviewDraftSent,
   ArtifactReviewId,
   ArtifactReviewSubmitInput,
   ArtifactReviewSubmitted,
@@ -74,6 +75,8 @@ export interface ArtifactFileTarget {
 export interface ArtifactApiError {
   status: number;
   code: string;
+  /** The refusal's own sentence for a person to read (shared showableRefusalSentence), when it sent one. */
+  sentence?: string;
   details?: ArtifactWebErrorDetails[keyof ArtifactWebErrorDetails];
 }
 
@@ -82,6 +85,25 @@ export function artifactErrorDetails<C extends keyof ArtifactWebErrorDetails>(er
   const e = error as Partial<ArtifactApiError> | null;
   if (!e || e.code !== code || typeof e.details !== "object" || e.details === null) return null;
   return e.details as ArtifactWebErrorDetails[C];
+}
+
+/** The refusal's sentence, for a person to read instead of local copy picked by an unlisted code; null without one. */
+export function artifactErrorSentence(error: unknown): string | null {
+  const e = error as Partial<ArtifactApiError> | null;
+  return e && typeof e.sentence === "string" ? e.sentence : null;
+}
+
+/**
+ * The actors a refusal names in `details.actors` (MENTION_NOT_VISIBLE: mentioned people who
+ * can't see the Artifact), read from the data, whatever the code; null when it names none.
+ */
+export function refusedMentionActors(error: unknown): Array<{ type: string; id: string }> | null {
+  const actors = (error as { details?: { actors?: unknown } } | null)?.details?.actors;
+  if (!Array.isArray(actors) || actors.length === 0) return null;
+  const valid = actors.filter((actor): actor is { type: string; id: string } => (
+    typeof actor === "object" && actor !== null && typeof (actor as { type?: unknown }).type === "string" && typeof (actor as { id?: unknown }).id === "string"
+  ));
+  return valid.length === actors.length ? valid.map(({ type, id }) => ({ type, id })) : null;
 }
 
 export function artifactErrorCode(error: unknown): ArtifactWebErrorCode | null {
@@ -174,7 +196,7 @@ export interface ArtifactSource {
   /**
    * Settled (#334): POST `artifactWebPaths.settle(id)` settles it at its current version, DELETE takes it back to
    * Working → ArtifactWebSettlement (`changed: false` when it already stood so). FORBIDDEN (the reader may not comment
-   * on it), NOT_VISIBLE, SETTLED_NOT_AVAILABLE (its server has `artifact_settled_v0` off), RATE_LIMITED. Optional: a
+   * on it), NOT_VISIBLE, RATE_LIMITED (and SETTLED_NOT_AVAILABLE from an older Server). Optional: a
    * source without it offers no Settle (the fake source, whose cards say nothing of Settled).
    */
   setSettled?(id: ArtifactId, settled: boolean): Promise<ArtifactWebSettlement>;
@@ -263,6 +285,11 @@ export interface ArtifactSource {
   editReviewDraft(id: ArtifactId, draftId: ArtifactCommentDraftId, body: ArtifactCommentDraftInput["body"]): Promise<ArtifactWebReviewDraftSaved>;
   /** DELETE /api/artifacts/:id/review/drafts/:draftId → 204; 404 DRAFT_NOT_FOUND (someone else's, gone or expired). */
   deleteReviewDraft(id: ArtifactId, draftId: ArtifactCommentDraftId): Promise<void>;
+  /**
+   * POST /api/artifacts/:id/review/drafts/:draftId/send → `ok` (201, the comment and who heard) or `rejected` (422,
+   * resolved here: nothing posted, this draft named). Thrown: 404 DRAFT_NOT_FOUND, NOT_VISIBLE; 409 DRAFTS_CHANGED; 403 FORBIDDEN.
+   */
+  sendReviewDraft(id: ArtifactId, draftId: ArtifactCommentDraftId): Promise<ArtifactReviewDraftSent>;
   /** DELETE /api/artifacts/:id/review/drafts → 204: every draft of theirs here, at once. */
   discardReviewDrafts(id: ArtifactId): Promise<void>;
   /**

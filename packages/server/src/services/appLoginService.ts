@@ -16,9 +16,13 @@ import { randomBytes } from "node:crypto";
 import { and, eq, gt, isNull } from "drizzle-orm";
 import { getDb, type DatabaseTransaction } from "../db/index";
 import { appLoginRequests, users } from "../db/schema";
-import { currentDate } from "@botiverse/raft-shared";
+import { currentDate, sanitizeAppLocalReturnPath } from "@botiverse/raft-shared";
 import { isApprovingSessionLive } from "./sessionService";
+import { UUID_RE } from "../lib/messageId";
 import { hashOneTimeCode, isLoopbackReturnUri, isPkceChallenge, loopbackCallbackUrl, pkceVerifierMatches } from "./loopbackRedirect";
+
+/** The web page a native app opens with `?request=<id>` (routes/appLogin.ts builds the URL). */
+export const APP_LOGIN_PATH = "/login/app";
 
 export const APP_LOGIN_REQUEST_TTL_MS = 10 * 60_000;
 /** An approved code is exchangeable for this long after approval, and never
@@ -93,9 +97,21 @@ export type AppLoginStartError = "return_uri_not_allowed" | "code_challenge_inva
 export type AppLoginResolveError = "request_not_found" | "request_expired" | "request_already_resolved";
 export type AppLoginExchangeError = "code_not_found" | "code_expired" | "code_consumed" | "pkce_mismatch" | "return_uri_mismatch";
 
+/** The native apps: the only clients whose platform a request keeps (`client_platform`). */
+export type NativeAppPlatform = "ios" | "android" | "harmonyos";
+
+const NATIVE_APP_PLATFORMS: ReadonlySet<string> = new Set<NativeAppPlatform>(["ios", "android", "harmonyos"]);
+
+/** `platform` when it is a native app's, else null (web, desktop, unknown). */
+export function nativeAppPlatform(platform: string | null | undefined): NativeAppPlatform | null {
+  return platform && NATIVE_APP_PLATFORMS.has(platform) ? platform as NativeAppPlatform : null;
+}
+
 /** `clientId` is optional; when sent it must name the registry client of
- * `returnUri` — it can never pick a client the URI does not belong to. */
-export async function startAppLogin(input: { returnUri: string; codeChallenge: string; clientId?: string }): Promise<
+ * `returnUri` — it can never pick a client the URI does not belong to.
+ * `clientPlatform` is the caller's platform by its own request headers
+ * (requestClientPlatform); only a native app's is stored. */
+export async function startAppLogin(input: { returnUri: string; codeChallenge: string; clientId?: string; clientPlatform?: string }): Promise<
   | { ok: true; requestId: string; expiresAt: Date; client: AppLoginClient }
   | { ok: false; error: AppLoginStartError }
 > {
@@ -108,6 +124,7 @@ export async function startAppLogin(input: { returnUri: string; codeChallenge: s
     codeChallenge: input.codeChallenge,
     returnUri: input.returnUri,
     expiresAt,
+    clientPlatform: nativeAppPlatform(input.clientPlatform),
   }).returning({ id: appLoginRequests.id });
   return { ok: true, requestId: row!.id, expiresAt, client };
 }
@@ -123,6 +140,42 @@ export async function loadPending(requestId: string, purpose: AppLoginPurpose = 
   if (row.status !== "pending") return { ok: false as const, error: "request_already_resolved" as const, row };
   if (row.expiresAt.getTime() <= currentDate().getTime()) return { ok: false as const, error: "request_expired" as const, row };
   return { ok: true as const, row };
+}
+
+/** The request id in a web return path that is an app login page
+ * (`/login/app?request=<id>`), else null. The web sends that path with a
+ * sign-up made on the page (`returnTo`: where to land afterwards). */
+export function appLoginRequestIdInReturnTo(returnTo: unknown): string | null {
+  const path = sanitizeAppLocalReturnPath(returnTo);
+  if (path === "/") return null;
+  try {
+    const url = new URL(path, "http://app.invalid");
+    if (url.pathname.replace(/\/+$/, "").toLowerCase() !== APP_LOGIN_PATH) return null;
+    return url.searchParams.get("request") || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * For `account_created.platform` only: the native app whose login request a
+ * web sign-up was made in. `requestId` is what the signing-up browser says
+ * (its return path), so it decides nothing but which row is read: the answer
+ * is the platform saved at start, and only while that request is an open
+ * login (exists, pending, unexpired) started by a native app. Anything else,
+ * including a failed read, is null, and the caller keeps the request's own
+ * platform. Reads only; never changes the request.
+ */
+export async function appLoginSignupPlatform(requestId: string): Promise<NativeAppPlatform | null> {
+  // Not a request id at all: skip the lookup instead of letting Postgres
+  // reject the uuid cast (which logs a DB error each time).
+  if (!UUID_RE.test(requestId)) return null;
+  try {
+    const pending = await loadPending(requestId);
+    return pending.ok ? nativeAppPlatform(pending.row.clientPlatform) : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Every callback names its request, so an app that retried can ignore a

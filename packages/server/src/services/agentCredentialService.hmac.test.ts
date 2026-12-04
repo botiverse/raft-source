@@ -2,7 +2,6 @@
 // without argon2; legacy rows (or an unset secret) verify by argon2 and the
 // legacy row is backfilled; wrong and revoked keys fail on both paths.
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import argon2 from "argon2";
@@ -24,7 +23,6 @@ const SECRET = "agent-api-key-hmac-test-secret-0123456789";
 afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
-  await closeTestDatabase();
 });
 
 async function seedExternalAgent() {

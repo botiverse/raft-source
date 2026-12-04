@@ -1,4 +1,4 @@
-import { INBOX_REFRESH_COALESCED_HEADER, INBOX_REFRESH_REFUSALS, INBOX_REFRESH_REFUSED_HEADER, INBOX_REFRESH_TRIGGER_HEADER, INBOX_REFRESH_TRIGGERS } from "@botiverse/raft-shared";
+import { INBOX_INSERT_REFUSALS, INBOX_REFRESH_COALESCED_HEADER, INBOX_REFRESH_REFUSALS, INBOX_REFRESH_REFUSED_DETAIL_HEADER, INBOX_REFRESH_REFUSED_HEADER, INBOX_REFRESH_TRIGGER_HEADER, INBOX_REFRESH_TRIGGERS } from "@botiverse/raft-shared";
 import type { TraceAttributes } from "@botiverse/raft-shared";
 
 /**
@@ -65,6 +65,8 @@ export const ACTIVITY_LIST_FETCH_REASONS = [
   "rw_overload_retry",
   "sync_scope_change",
   "inplace_reconcile",
+  // #triage:#618: the web's load-more page (offset > 0), so it is not counted as an untagged whole-list read.
+  "page",
 ] as const;
 // `position_reread`: the web's per-row position rule asked for these rows
 // (#244 step 2, inbox_row_position_v1); the trigger header says why.
@@ -113,6 +115,7 @@ export function activityListFetchTraceAttrs(
 export const INBOX_FETCH_TRIGGER_HEADER = INBOX_REFRESH_TRIGGER_HEADER.toLowerCase();
 export const INBOX_FETCH_COALESCED_HEADER = INBOX_REFRESH_COALESCED_HEADER.toLowerCase();
 export const INBOX_FETCH_REFUSED_HEADER = INBOX_REFRESH_REFUSED_HEADER.toLowerCase();
+export const INBOX_FETCH_REFUSED_DETAIL_HEADER = INBOX_REFRESH_REFUSED_DETAIL_HEADER.toLowerCase();
 
 // A window is 2.5 s; anything above this is recorded as the cap, so a
 // malformed header can't put an arbitrary number on the span.
@@ -130,17 +133,22 @@ function coalescedCount(raw: string | string[] | undefined): number {
  * reply behind a `message_new` / `thread_reply` re-read could not patch its
  * row in place (values in shared `INBOX_REFRESH_REFUSALS`); an unlisted value
  * is `other`. Absent with the header (older webs, every other read), so it is
- * never `unknown`.
+ * never `unknown`. `fetch_refused_detail` is `X-Raft-Fetch-Refused-Detail`, why
+ * a `not_listed` thread reply did not insert its row (shared
+ * `INBOX_INSERT_REFUSALS`), recorded the same way.
  */
 export function inboxFetchTriggerTraceAttrs(
   triggerHeader: string | string[] | undefined,
   coalescedHeader: string | string[] | undefined,
   refusedHeader?: string | string[] | undefined,
+  refusedDetailHeader?: string | string[] | undefined,
 ): TraceAttributes {
   const refused = enumReasonAttr(refusedHeader, INBOX_REFRESH_REFUSALS);
+  const detail = enumReasonAttr(refusedDetailHeader, INBOX_INSERT_REFUSALS);
   return {
     fetch_trigger: enumReasonAttr(triggerHeader, INBOX_REFRESH_TRIGGERS),
     fetch_coalesced: coalescedCount(coalescedHeader),
     ...(refused === "unknown" ? {} : { fetch_refused: refused }),
+    ...(detail === "unknown" ? {} : { fetch_refused_detail: detail }),
   };
 }

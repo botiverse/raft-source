@@ -63,7 +63,7 @@ test("AppSumo identity survives both refusal formats and blocks preselection wit
   assert.deepEqual(uploadQuotaRefusal(new AttachmentUploadClientError("FILE_UPLOAD_QUOTA_EXCEEDED", "limit", false, undefined, managed)), managed);
   useServerStore.setState({ current: { id: "server-1", plan: "pro" } as never, billing: null });
   noteMonthlyUploadQuota("server-1", managed);
-  assert.deepEqual(monthlyUploadUsedUp(OCT_28), managed);
+  assert.equal(monthlyUploadUsedUp(OCT_28), null, "deletion may have freed space since the last response");
   assert.equal(monthlyUploadUsedUp(new Date("2026-11-01T00:00:00Z")), null);
   useServerStore.setState({ current: { id: "server-1", plan: "partner" } as never });
   assert.equal(monthlyUploadUsedUp(OCT_28), null);

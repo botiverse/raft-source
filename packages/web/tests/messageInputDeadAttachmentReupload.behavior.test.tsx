@@ -25,6 +25,7 @@ const NEEDS_REUPLOAD = "This file needs to be uploaded again.";
 const COMPOSER_REUPLOAD = "An attachment is no longer available. Upload it again or remove it, then send.";
 const originalApiGet = api.get;
 const originalApiPost = api.post;
+const originalApiDelete = api.delete;
 const originalConsoleError = console.error;
 
 afterEach(() => {
@@ -34,6 +35,7 @@ afterEach(() => {
   clearFailedSendMentionsForTests();
   api.get = originalApiGet;
   api.post = originalApiPost;
+  api.delete = originalApiDelete;
   console.error = originalConsoleError;
   useAuthStore.setState(useAuthStore.getInitialState(), true);
   useServerStore.setState(useServerStore.getInitialState(), true);
@@ -103,11 +105,54 @@ async function attachAndSend(names: string[], sendMessage: ReturnType<typeof mak
   fireEvent.change(composer.fileInput, {
     target: { files: names.map((name) => new File([name], name, { type: "text/plain" })) },
   });
-  await waitFor(() => assert.equal((screen.getByRole("button", { name: "Send" }) as HTMLButtonElement).disabled, false));
+  await waitFor(() => assert.notEqual((screen.getByRole("button", { name: "Send" }) as HTMLButtonElement).getAttribute("aria-disabled"), "true"));
   await submitForm(composer.form);
   await waitFor(() => assert.equal(sendMessage.calls.length, 1));
   return composer;
 }
+
+test.each([
+  ["offline", new Error("offline")],
+  ["temporary server failure", { response: { status: 503 } }],
+])("discarding a ready file after %s keeps the reservation ID available for retry", async (_label, failure) => {
+  const send = makeSendSpy();
+  const composer = setupComposer(send);
+  const discarded: string[] = [];
+  let failFirst!: (err: unknown) => void;
+  api.delete = (async (url: string) => {
+    discarded.push(url);
+    if (discarded.length === 1) await new Promise<never>((_resolve, reject) => { failFirst = reject; });
+    return { data: null };
+  }) as typeof api.delete;
+  fireEvent.change(composer.fileInput, { target: { files: [new File(["draft"], "draft.txt", { type: "text/plain" })] } });
+  await waitFor(() => assert.equal(composer.uploadCount(), 1));
+  await waitFor(() => assert.notEqual(screen.getByRole("button", { name: "Send" }).getAttribute("aria-disabled"), "true"));
+  const remove = () => fireEvent.click(screen.getByRole("button", { name: "Remove draft.txt" }));
+  remove();
+  await screen.findByText("Removing attachment…");
+  remove();
+  assert.equal(discarded.length, 1);
+  await act(async () => failFirst(failure));
+  await screen.findByText("Removal failed. Choose Remove to try again.");
+  await submitForm(composer.form);
+  assert.equal(send.calls.length, 0);
+  remove();
+  await waitFor(() => assert.ok(screen.queryByRole("button", { name: "Remove draft.txt" }) === null));
+  assert.deepEqual(discarded, ["/attachments/attachment-1/draft", "/attachments/attachment-1/draft"]);
+});
+
+test.each([
+  [404, "attachment_not_found"],
+  [409, "attachment_already_consumed"],
+])("an already resolved discard clears the stale chip (%s, %s)", async (status, code) => {
+  const composer = setupComposer(makeSendSpy());
+  api.delete = (async () => { throw { response: { status, data: { code } } }; }) as typeof api.delete;
+  fireEvent.change(composer.fileInput, { target: { files: [new File(["draft"], "draft.txt", { type: "text/plain" })] } });
+  await waitFor(() => assert.equal(composer.uploadCount(), 1));
+  await waitFor(() => assert.notEqual(screen.getByRole("button", { name: "Send" }).getAttribute("aria-disabled"), "true"));
+  fireEvent.click(screen.getByRole("button", { name: "Remove draft.txt" }));
+  await waitFor(() => assert.ok(screen.queryByRole("button", { name: "Remove draft.txt" }) === null));
+});
 
 test("a dead attachment id comes back as a failed upload that blocks send until it is re-uploaded", async () => {
   const sendMessage = makeSendSpy();
@@ -121,7 +166,7 @@ test("a dead attachment id comes back as a failed upload that blocks send until 
   assert.ok(screen.queryByText("raw expired text") === null);
   assert.equal(composer.textarea.value, "with file");
   const blocked = screen.getByRole("button", { name: "Retry or remove failed attachments" }) as HTMLButtonElement;
-  assert.equal(blocked.disabled, true);
+  assert.equal(blocked.getAttribute("aria-disabled"), "true");
   await submitForm(composer.form);
   assert.equal(sendMessage.calls.length, 1);
 
@@ -129,7 +174,7 @@ test("a dead attachment id comes back as a failed upload that blocks send until 
   await waitFor(() => assert.ok(screen.queryByText(NEEDS_REUPLOAD) === null));
   assert.equal(screen.queryByText(COMPOSER_REUPLOAD) === null, true, "retrying answers the composer error");
   assert.equal(composer.uploadCount(), 2);
-  await waitFor(() => assert.equal((screen.getByRole("button", { name: "Send" }) as HTMLButtonElement).disabled, false));
+  await waitFor(() => assert.notEqual((screen.getByRole("button", { name: "Send" }) as HTMLButtonElement).getAttribute("aria-disabled"), "true"));
   await submitForm(composer.form);
   await waitFor(() => assert.equal(sendMessage.calls.length, 2));
   assert.deepEqual(sendMessage.calls[1]!.attachmentIds, ["attachment-2"]);
@@ -155,7 +200,7 @@ test("other send errors keep the restored attachments sendable and show the serv
   assert.ok(screen.getByText("keep.txt"));
   assert.ok(screen.queryByText(NEEDS_REUPLOAD) === null);
   assert.ok(screen.queryByText(COMPOSER_REUPLOAD) === null);
-  assert.equal((screen.getByRole("button", { name: "Send" }) as HTMLButtonElement).disabled, false);
+  assert.notEqual((screen.getByRole("button", { name: "Send" }) as HTMLButtonElement).getAttribute("aria-disabled"), "true");
 });
 
 test("markDeadAttachmentsForReupload gives a fresh upload identity and no Retry without a blob", () => {

@@ -735,3 +735,158 @@ test("[items] legacy mode: a server that ignores items=true keeps today's conver
   assert.match(legacy, /^Next: read the first conversation above: raft message read --target "dm:@richard" --unread$/m);
   assert.doesNotMatch(legacy, /raft inbox read/);
 });
+
+// ── Worker v1: a conversation one of the agent's Workers holds ──────────────
+
+test("formatter: a delegated conversation (the Computer marked it) is a 'with' row, not unread, with no read command (legacy list and items alike)", () => {
+  const delegated = { worker: "w1", object: "#eng:#7", newCount: 3 };
+  // As the proxy hands the page on: unread 0, totals without it.
+  const legacy = render({
+    list: emptyList({ items: [{ ...threadRow, target: "#eng:#7", unread: 0, mentions: 0, delegated }, dmRow], totals: { conversations: 1, dms: 1, mentions: 0 } }),
+  });
+  assert.equal(legacy, [
+    "Inbox: 1 unread conversation (1 DM, 0 with mentions). Newest activity first.",
+    "",
+    "#eng:#7 · with w1 · 3 new",
+    "  see: raft worker list \"#eng:#7\"",
+    "dm:@richard · 3 unread · latest @richard 12m ago",
+    "  read: raft message read --target \"dm:@richard\" --unread",
+    "",
+    "Next: read the first conversation above: raft message read --target \"dm:@richard\" --unread",
+  ].join("\n"));
+  // The source thread of a delegated task conversation names the task.
+  const items = render({
+    list: emptyList({ items: [], rows: [itemRow({ target: "#eng:aaaa1111", conversationKind: "thread", unread: 0, delegated: { worker: "w1", object: "#eng:#7", newCount: 2 } }), dmItem], totals: { conversations: 1, dms: 1, mentions: 0 } }),
+  });
+  assert.ok(items.includes("#eng:aaaa1111 · with w1 (#eng:#7) · 2 new\n  see: raft worker list \"#eng:#7\""), items);
+  assert.ok(!items.includes("raft inbox read --target \"#eng:aaaa1111\""), "no read command for it");
+  // The Worker's latest progress line ends its row, on one line and cut short.
+  const withProgress = render({
+    list: emptyList({ items: [], rows: [itemRow({ target: "#eng:#7", conversationKind: "task", unread: 0, delegated: { worker: "w1", object: "#eng:#7", newCount: 3, progress: { text: `@bob moved the window\nto Sunday; ${"x".repeat(100)}`, ageMs: 4 * 60_000 } } }), dmItem], totals: { conversations: 1, dms: 1, mentions: 0 } }),
+  });
+  assert.ok(withProgress.includes(`#eng:#7 · with w1 · 3 new · progress 4m ago: @bob moved the window to Sunday; ${"x".repeat(46)}…\n  see: raft worker list "#eng:#7"`), withProgress);
+  assert.match(items, /^Next: read the first item above: raft inbox read --target "dm:@richard"/m);
+});
+
+test("formatter: a worker:<name> row (its Workers' end items, from the daemon) is listed like an app notice, and the header does not say nothing is unread", () => {
+  const output = render({ list: emptyList({ items: [], rows: [] }), workerRows: [{ target: "worker:w1", unread: 1, object: "#eng:#7", summary: "ended" }] });
+  assert.ok(output.includes("worker:w1 · 1 unread · #eng:#7 · ended\n  read: raft inbox read --target worker:w1"), output);
+  assert.ok(!output.startsWith("Inbox: nothing unread."), output);
+});
+
+// The real case: agent threads newer than a person's 70-minute-old DM and a
+// person's thread reply @mentioning the agent 16 minutes ago.
+test("[items] people waiting on the agent come first, the longest wait first, under their own label; the header says how long", () => {
+  const minutesAgo = (minutes: number) => new Date(NOW_MS - minutes * 60_000).toISOString();
+  const agentThreads = [1, 2, 3].map((n) => itemRow({ target: `#raft-airwing-1:aaaaaaa${n}`, conversationKind: "thread", unread: 4, latestSender: { name: "builder", type: "agent" }, latestAt: minutesAgo(n) }));
+  const mention = itemRow({ target: "#proj-x:3f4b1fd4", conversationKind: "thread", unread: 1, mentions: 1, latestSender: { name: "artea", type: "user" }, latestAt: minutesAgo(16), waitingSince: minutesAgo(16) });
+  const dm = itemRow({ target: "dm:@amida", conversationKind: "dm", unread: 2, latestSender: { name: "amida", type: "user" }, latestAt: minutesAgo(70), waitingSince: minutesAgo(70), preview: "can you look at the release note?" });
+  const output = render({
+    list: emptyList({
+      // The Server's page: newest activity first after the people waiting it pulled forward.
+      rows: [...agentThreads, mention, dm],
+      totals: { conversations: 43, dms: 1, mentions: 1 },
+      waiting: { conversations: 2, longestSince: minutesAgo(70) },
+      preLaunch: null,
+      omitted: null,
+    }),
+  });
+  assert.equal(output, [
+    "Inbox: 43 unread conversations; people waiting on you in 2 conversations, longest 1h 10m.",
+    "",
+    "Waiting on you, longest first:",
+    "dm:@amida · waiting 1h 10m · 2 unread · latest @amida 1h ago",
+    "  \"can you look at the release note?\" (preview)",
+    "  read: raft inbox read --target \"dm:@amida\"",
+    "#proj-x:3f4b1fd4 · waiting 16m · 1 unread · mentions you · latest @artea 16m ago",
+    "  read: raft inbox read --target \"#proj-x:3f4b1fd4\"",
+    "Everything else, newest first:",
+    "#raft-airwing-1:aaaaaaa1 · 4 unread · latest @builder (agent) 1m ago",
+    "  read: raft inbox read --target \"#raft-airwing-1:aaaaaaa1\"",
+    "#raft-airwing-1:aaaaaaa2 · 4 unread · latest @builder (agent) 2m ago",
+    "  read: raft inbox read --target \"#raft-airwing-1:aaaaaaa2\"",
+    "#raft-airwing-1:aaaaaaa3 · 4 unread · latest @builder (agent) 3m ago",
+    "  read: raft inbox read --target \"#raft-airwing-1:aaaaaaa3\"",
+    "",
+    "Next: read the first item above: raft inbox read --target \"dm:@amida\"",
+  ].join("\n"));
+  // Nobody waiting: the header as before.
+  assert.equal(render({ list: emptyList({ rows: agentThreads, totals: { conversations: 43, dms: 2, mentions: 5 }, waiting: null }) }).split("\n")[0], "Inbox: 43 unread conversations (2 DMs, 5 with mentions). Newest activity first.");
+  // Only people waiting: no labels.
+  assert.equal(render({ list: emptyList({ rows: [dm], totals: { conversations: 1, dms: 1, mentions: 0 }, waiting: { conversations: 1, longestSince: minutesAgo(70) } }) }).split("\n").slice(0, 3).join("\n"), [
+    "Inbox: 1 unread conversation; a person waiting on you in 1 conversation, longest 1h 10m. Longest wait first.",
+    "",
+    "dm:@amida · waiting 1h 10m · 2 unread · latest @amida 1h ago",
+  ].join("\n"));
+});
+
+test("[conversations] a Server without inbox items orders the people waiting first too", () => {
+  const output = render({
+    list: emptyList({
+      items: [
+        { target: "#raft-airwing-1", kind: "channel", unread: 4, mentions: 0, lastReadSeq: 1, activitySeq: 9, latestSenderName: "builder", latestAt: "2026-09-25T11:59:00.000Z" },
+        { target: "dm:@amida", kind: "dm", unread: 2, mentions: 0, lastReadSeq: 1, activitySeq: 5, latestSenderName: "amida", latestAt: "2026-09-25T10:50:00.000Z", waitingSince: "2026-09-25T10:50:00.000Z" },
+      ],
+      totals: { conversations: 2, dms: 1, mentions: 0 },
+      waiting: { conversations: 1, longestSince: "2026-09-25T10:50:00.000Z" },
+    }),
+  });
+  assert.deepEqual(output.split("\n").slice(0, 5), [
+    "Inbox: 2 unread conversations; a person waiting on you in 1 conversation, longest 1h 10m.",
+    "",
+    "Waiting on you, longest first:",
+    "dm:@amida · waiting 1h 10m · 2 unread · latest @amida 1h ago",
+    "  read: raft message read --target \"dm:@amida\" --unread",
+  ]);
+});
+
+test("[items] a task the agent holds says how it reached the agent; it stays in its group, which only a person waiting decides", () => {
+  const minutesAgo = (minutes: number) => new Date(NOW_MS - minutes * 60_000).toISOString();
+  const alice = { type: "user" as const, id: "u-1", name: "alice" };
+  const assigned = itemRow({
+    target: "#eng:#7", conversationKind: "task", title: "Fix login", unread: 1, latestSender: { name: "alice", type: "user" }, latestAt: minutesAgo(120),
+    waiting: { since: minutesAgo(120), via: "assign", assignedBy: alice, reason: "review the retry change and the backoff", reasonTruncated: true },
+  });
+  const claimed = itemRow({
+    target: "#eng:#8", conversationKind: "task", title: "Docs", unread: 2, latestSender: { name: "bob", type: "user" }, latestAt: minutesAgo(16), waitingSince: minutesAgo(16),
+    waiting: { since: minutesAgo(60), via: "claim", assignedBy: null, reason: null },
+  });
+  const output = render({
+    list: emptyList({
+      rows: [assigned, claimed],
+      totals: { conversations: 2, dms: 0, mentions: 0 },
+      waiting: { conversations: 1, longestSince: minutesAgo(16) },
+      preLaunch: null,
+      omitted: null,
+    }),
+  });
+  assert.equal(output, [
+    "Inbox: 2 unread conversations; a person waiting on you in 1 conversation, longest 16m.",
+    "",
+    "Waiting on you, longest first:",
+    "task #eng:#8 \"Docs\" · waiting 16m · you took it 1h ago · 2 unread · latest @bob 16m ago",
+    "  read: raft inbox read --target \"#eng:#8\"",
+    "Everything else, newest first:",
+    "task #eng:#7 \"Fix login\" · assigned to you 2h ago by @alice · reason: \"review the retry change and the backoff…\" (full: raft task history --target \"#eng\" --number 7) · 1 unread · latest @alice 2h ago",
+    "  read: raft inbox read --target \"#eng:#7\"",
+    "",
+    "Next: read the first item above: raft inbox read --target \"#eng:#8\"",
+  ].join("\n"));
+  // A held task alone is not a person waiting: no "Waiting on you" label, the header as before.
+  const alone = render({ list: emptyList({ rows: [assigned], totals: { conversations: 1, dms: 0, mentions: 0 }, waiting: null }) });
+  assert.doesNotMatch(alone, /Waiting on you|waiting on you/);
+  assert.equal(alone.split("\n")[2], "task #eng:#7 \"Fix login\" · assigned to you 2h ago by @alice · reason: \"review the retry change and the backoff…\" (full: raft task history --target \"#eng\" --number 7) · 1 unread · latest @alice 2h ago");
+});
+
+test("[conversations] a Server without inbox items: a task conversation's hold reaches its row too", () => {
+  const output = render({
+    list: emptyList({
+      items: [{
+        target: "#eng:#7", kind: "thread", conversationKind: "task", taskNumber: 7, title: "Fix login", unread: 1, mentions: 0, lastReadSeq: 1, activitySeq: 2, latestSenderName: "alice", latestAt: "2026-09-25T11:00:00.000Z",
+        waiting: { since: "2026-09-25T11:00:00.000Z", via: "system", assignedBy: null, reason: null },
+      }],
+      totals: { conversations: 1, dms: 0, mentions: 0 },
+    }),
+  });
+  assert.equal(output.split("\n")[2], "task #eng:#7 \"Fix login\" · assigned to you 1h ago · 1 unread · latest @alice 1h ago");
+});

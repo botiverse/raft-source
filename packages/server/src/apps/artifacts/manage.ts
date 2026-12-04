@@ -128,7 +128,7 @@ import { clearChannelAnnouncementsOf } from "../../platform/channelAnnouncements
 import { conversationGuestAccess, isConversationMember, topLevelConversationOf } from "../../platform/conversations";
 import { getDb, type DatabaseExecutor } from "../../platform/db";
 import { deleteObjectFileBytes, deleteObjectFiles } from "../../platform/objectFiles";
-import { agentManagerOf, assertNeverViewActor, canManageObject, canManageObjectActionsWithStanding, type HomedObjectManagement, type ServerViewActor, type ViewActor } from "../../platform/visibility";
+import { agentManagerOf, assertNeverViewActor, canManageObject, canManageObjectActionsWithStanding, homeMatchesServerAudience, homeOf, type HomedObjectManagement, type ServerViewActor, type ViewActor } from "../../platform/visibility";
 import { forgetArtifactActivity, forgetArtifactActivityOfThoseWhoLost } from "./activity";
 import { forgetArtifactWatchers } from "./live";
 import {
@@ -297,13 +297,33 @@ async function widenRefusal(executor: DatabaseExecutor, actor: ServerViewActor, 
   if (to === "public" && kind !== "person") return { kind: "forbidden", reason: "Only a person can turn on link sharing for an artifact, since anyone with the link could then open it: ask a person who manages it to choose \"Anyone with the link\" on the web." };
   if (!isWiderHome(item.homeKind, to)) return { kind: "not_wider", home: item.homeKind, to };
   if (kind === "agent") {
-    const managerId = await agentManagerOf({ id: actor.id, serverId: item.serverId }, { executor });
-    if (!managerId) return { kind: "forbidden", reason: "An agent moves an artifact only for a person who manages it and can see it, and this agent has none: ask a server owner or admin to move it on the web.", agentMove: { code: "no_manager" } };
-    const manager: ViewActor = { type: "user", id: managerId, serverId: item.serverId };
-    const [managerSees] = await canViewArtifacts(manager, [item], { executor });
-    if (!managerSees) return { kind: "forbidden", reason: "The person who manages this agent can't see the artifact where it is, and moving it would show its pages and comments to the whole server: ask a server owner or admin who can see it to make it visible to the whole server on the web.", agentMove: { code: "manager_cannot_see", managerId } };
-    if (!(await mayManageArtifact(manager, item, "widen", { executor }))) {
-      return { kind: "forbidden", reason: "The person who manages this agent may not move the artifact to the whole server either: ask a server owner or admin to make it visible to the whole server on the web.", agentMove: { code: "manager_cannot_move", managerId } };
+    // Runs in the move's transaction without locking `channels`: a public-to-private
+    // conversion landing concurrently is equivalent to moving just before the conversion.
+    // Applies to every agent (personal assistants included) when the audience is unchanged.
+    const sameAudience = await homeMatchesServerAudience(
+      { serverId: item.serverId, home: homeOf(item), author: { type: item.createdByType, id: item.createdById } },
+      { executor },
+    );
+    if (!sameAudience) {
+      const managerId = await agentManagerOf({ id: actor.id, serverId: item.serverId }, { executor });
+      if (!managerId) {
+        const homeConv = item.homeKind === "conversation" && item.homeChannelId !== null
+          ? await topLevelConversationOf(item.serverId, item.homeChannelId)
+          : null;
+        return {
+          kind: "forbidden",
+          reason: homeConv?.type === "dm"
+            ? "Moving this artifact from a direct message to the whole server would show it to everyone: push a new artifact to a channel instead, or if the person in this direct message is a server owner or admin, ask them to move it on the web."
+            : "Moving this artifact to the whole server would change who can see it: ask a server owner or admin who can see it to move it on the web, or push a new artifact to a public channel.",
+          agentMove: { code: "no_manager" },
+        };
+      }
+      const manager: ViewActor = { type: "user", id: managerId, serverId: item.serverId };
+      const [managerSees] = await canViewArtifacts(manager, [item], { executor });
+      if (!managerSees) return { kind: "forbidden", reason: "The person who manages this agent can't see the artifact where it is, and moving it would show its pages and comments to the whole server: ask a server owner or admin who can see it to make it visible to the whole server on the web.", agentMove: { code: "manager_cannot_see", managerId } };
+      if (!(await mayManageArtifact(manager, item, "widen", { executor }))) {
+        return { kind: "forbidden", reason: "The person who manages this agent may not move the artifact to the whole server either: ask a server owner or admin to make it visible to the whole server on the web.", agentMove: { code: "manager_cannot_move", managerId } };
+      }
     }
   }
   // Only an Artifact from before titles has an old name to keep unique.

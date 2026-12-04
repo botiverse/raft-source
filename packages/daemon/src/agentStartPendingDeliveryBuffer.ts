@@ -1,4 +1,5 @@
 import type { AgentMessage } from "@botiverse/raft-shared";
+import { samePendingDelivery } from "./agentInboxDeliveryDebt";
 
 export type AgentStartPendingDeliveryAllowedSnapshot = {
   queuedAgentIds: readonly string[];
@@ -128,9 +129,21 @@ export class AgentStartPendingDeliveryBuffer {
     if (messages.length === 0) return this.count(agentId);
     const existing = this.pending.get(agentId);
     if (existing) {
-      existing.push(...messages);
+      for (const message of messages) {
+        if (!existing.some((pending) => samePendingDelivery(pending, message))) {
+          existing.push(message);
+        }
+      }
     } else {
-      this.pending.set(agentId, [...messages]);
+      const deduped: AgentMessage[] = [];
+      for (const message of messages) {
+        if (!deduped.some((pending) => samePendingDelivery(pending, message))) {
+          deduped.push(message);
+        }
+      }
+      if (deduped.length > 0) {
+        this.pending.set(agentId, deduped);
+      }
     }
     this.assertInternalInvariants(context);
     return this.count(agentId);

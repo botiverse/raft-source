@@ -30,7 +30,7 @@ const known = (id: string): CredentialAccount => ({ kind: "known", digest: `dige
 const eventsNamed = (h: Harness, name: string) => h.events.filter((event) => event.name === name);
 
 async function heldOarAgent(h: Harness, turnInputs: Map<string, string[]>): Promise<void> {
-  await h.host.start(startRequest("agent-1", codexShared({ sessionId: null })));
+  await h.host.start(startRequest("agent-1", codexShared({ sessionId: "sess-existing" })));
   await until(() => eventsNamed(h, "daemon.agent.credential_invalid.recorded").length > 0, "the invalid credential");
   assert.equal(await h.host.deliverMessage("agent-1", message("m-held")), true);
   await sleep(50);

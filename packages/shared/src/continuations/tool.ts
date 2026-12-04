@@ -1,8 +1,8 @@
 // The answer tool: besides typing `cont <id> [choice]` in a shell, an agent
 // whose launch offers it answers a paused command with the daemon's local
 // MCP tool `answer_continuation` (daemon/src/continuationAnswerTool.ts), which
-// runs that same `raft __continue` for it (server flag continuation_tool_v0,
-// CONTINUATION_TOOL_FEATURE_FLAG_KEY). The names both sides agree on.
+// runs that same `raft __continue` for it (server flag continuations_pilot_v0,
+// CONTINUATIONS_PILOT_FEATURE_FLAG_KEY). The names both sides agree on.
 
 /** The tool's name on the launch's managed MCP server, without any catalog prefix. */
 export const CONTINUATION_ANSWER_TOOL_NAME = "answer_continuation";

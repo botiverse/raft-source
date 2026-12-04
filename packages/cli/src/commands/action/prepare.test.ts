@@ -23,7 +23,24 @@ test("raft action prepare sends a card type this CLI does not know to the Server
   assert.equal(run.exitCode, 0, run.stderr);
   assert.equal(run.requests.length, 1);
   assert.deepEqual((run.requests[0]?.body as { action?: unknown }).action, action);
-  assert.equal(run.stdout, "Action card posted to #general as message 99990000-1111-4222-8333-444455556666 (short 99990000). The human can click the action verb to commit.\n");
+  assert.equal(run.stdout, "Action card posted to #general as message 99990000-1111-4222-8333-444455556666 (short 99990000).\nIt waits for a person to press its button; it then runs with their permissions.\nWhen it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.\nIt can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.\n");
+});
+
+test("raft action prepare in a shared channel prints the Server's notice after the receipt: who can use the card", async () => {
+  const notice = "Only members of Acme can use this card; people from other servers in this channel see it view only. Ask them in plain text instead.";
+  const run = await runPinned(
+    ["action", "prepare", "--target", "#partners"],
+    [{ method: "POST", path: /prepare-action/, data: { ...PREPARED, notice } }],
+    JSON.stringify({ type: "channel:create", name: "demo", visibility: "public" }),
+  );
+  assert.equal(run.exitCode, 0, run.stderr);
+  assert.equal(run.stdout, `Action card posted to #partners as message 99990000-1111-4222-8333-444455556666 (short 99990000).\nIt waits for a person to press its button; it then runs with their permissions.\nWhen it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.\nIt can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.\n${notice}\n`);
+});
+
+test("raft action prepare --help says who can use a card in a shared channel, and which cards are refused there", async () => {
+  const help = (await runPinned(["action", "prepare", "--help"], [])).stdout.replace(/\s+/g, " ");
+  assert.match(help, /only members of your server can use it; people from other servers in this channel see it view only\. Ask them in plain text instead\./);
+  assert.match(help, /feedback:submit and plan:upgrade are refused there\./);
 });
 
 test("raft action prepare: a question card says whom it asks, where the answers arrive, when it expires and how to withdraw it", async () => {
@@ -39,23 +56,23 @@ test("raft action prepare: a question card says whom it asks, where the answers 
   assert.equal(asked.exitCode, 0, asked.stderr);
   assert.equal(
     asked.stdout,
-    `Question card posted to #ops as message ${id} (short 1a2b3c4d), asking @tenny. When they answer, the answers arrive as a reply in the card's thread that @mentions you; you do not need to poll. It expires 2026-10-31 16:00 UTC; if nobody answers by then, a reply tells you. If you no longer need the answers, withdraw it with: raft action withdraw --message 1a2b3c4d\n`,
+    `Question card posted to #ops as message ${id} (short 1a2b3c4d), asking @tenny.\nWhen they answer, the answers arrive as a reply in the card's thread that @mentions you; you do not need to poll. It expires 2026-10-31 16:00 UTC; if nobody answers by then, a reply tells you.\nIf you no longer need the answers, withdraw it with: raft action withdraw --message 1a2b3c4d\n`,
   );
 
   const anyone = await runPinned(["action", "prepare", "--target", "#ops"], [{ method: "POST", path: /prepare-action/, data: stored({ kind: "anyone" }) }], JSON.stringify({ ...question, to: "anyone" }));
   assert.equal(anyone.exitCode, 0, anyone.stderr);
   assert.equal(
     anyone.stdout,
-    `Question card posted to #ops as message ${id} (short 1a2b3c4d), asking anyone. When someone answers, the answers arrive as a reply in the card's thread that @mentions you; you do not need to poll. It expires 2026-10-31 16:00 UTC; if nobody answers by then, a reply tells you. If you no longer need the answers, withdraw it with: raft action withdraw --message 1a2b3c4d\n`,
+    `Question card posted to #ops as message ${id} (short 1a2b3c4d), asking anyone.\nWhen someone answers, the answers arrive as a reply in the card's thread that @mentions you; you do not need to poll. It expires 2026-10-31 16:00 UTC; if nobody answers by then, a reply tells you.\nIf you no longer need the answers, withdraw it with: raft action withdraw --message 1a2b3c4d\n`,
   );
 
   // In a DM `to` may be left out: the Server's addressee names the person. A card posted in a thread gets its reply there.
   const inThread = await runPinned(["action", "prepare", "--target", "dm:@tenny:aaaabbbb"], [{ method: "POST", path: /prepare-action/, data: stored(tenny) }], JSON.stringify({ ...question, to: undefined }));
   assert.equal(inThread.exitCode, 0, inThread.stderr);
-  assert.match(inThread.stdout, /, asking @tenny\. When they answer, the answers arrive as a reply in this thread that @mentions you;/);
+  assert.match(inThread.stdout, /, asking @tenny\.\nWhen they answer, the answers arrive as a reply in this thread that @mentions you;/);
 });
 
-test("raft action prepare prints the Server's refusal of a card: its sentence, code, Retryable: no and next action", async () => {
+test("raft action prepare prints the Server's refusal of a card: its sentence, PREPARE_FAILED, Retryable: no and next action", async () => {
   const run = await runPinned(
     ["action", "prepare", "--target", "#general"],
     [{
@@ -76,14 +93,15 @@ test("raft action prepare prints the Server's refusal of a card: its sentence, c
   assert.equal(run.requests.length, 1, "the card reached the Server");
   assert.equal(run.stderr, [
     "Error: The card was refused: channel:add_member must include at least one human or agent.",
-    "Code: INVALID_ACTION",
+    // INVALID_ACTION is not in the Server's closed list: the CLI's own code, and the Server's sentence and step.
+    "Code: PREPARE_FAILED",
     "Retryable: no",
     "Next action: Add humans or agents to the card and prepare it again.",
     "",
   ].join("\n"));
 });
 
-test("raft action prepare shows any code the Server refuses with, as it sent it (an upgrade card's cooldown)", async () => {
+test("raft action prepare shows a refusal whose code is not in the Server's closed list by its sentence and step, under PREPARE_FAILED (an upgrade card's cooldown)", async () => {
   const error = "An upgrade card was already offered in this conversation in the last 14 days: don't offer another; say in the conversation what the limit is and why, without a card.";
   const step = "An upgrade card was already offered here on 2026-10-27. Don't offer another before 2026-11-11; say in the conversation what the limit is and why, without a card.";
   const run = await runPinned(
@@ -96,7 +114,7 @@ test("raft action prepare shows any code the Server refuses with, as it sent it 
     JSON.stringify({ type: "plan:upgrade", gate: "upload_file_size", reason: "You asked for the 80MB recording." }),
   );
   assert.equal(run.exitCode, 1);
-  assert.equal(run.stderr, [`Error: ${error}`, "Code: UPGRADE_CARD_COOLDOWN", "Retryable: no", `Next action: ${step}`, ""].join("\n"));
+  assert.equal(run.stderr, [`Error: ${error}`, "Code: PREPARE_FAILED", "Retryable: no", `Next action: ${step}`, ""].join("\n"));
 
   // No code from the Server: PREPARE_FAILED, and no generic next step.
   const bare = await runPinned(
@@ -120,13 +138,13 @@ test("raft action prepare: a question card's two limits read apart — the hourl
   assert.equal(hourly.exitCode, 1);
   assert.equal(hourly.stderr, [`Error: ${hourlyError}`, "Code: QUESTION_RATE_LIMITED", "Retryable: yes", `Next action: ${hourlyStep}`, ""].join("\n"));
   const openError = "You already have 3 unanswered question cards in this conversation.";
-  const openStep = "Wait for an answer, or withdraw one you no longer need (raft action withdraw), before asking another here.";
+  const openStep = "Wait for an answer, or withdraw one you no longer need before asking another here; list them with raft action list --target \"#general\"";
   const open = await runPinned(
     ["action", "prepare", "--target", "#general"],
     [{ method: "POST", path: /prepare-action/, response: { ok: false, status: 409, error: openError, errorCode: "TOO_MANY_OPEN_QUESTIONS", suggestedNextAction: openStep, data: null } }],
     question,
   );
-  assert.equal(open.stderr, [`Error: ${openError}`, "Code: TOO_MANY_OPEN_QUESTIONS", "Retryable: no", `Next action: ${openStep}`, ""].join("\n"));
+  assert.equal(open.stderr, [`Error: ${openError}`, "Code: PREPARE_FAILED", "Retryable: no", `Next action: ${openStep}`, ""].join("\n"));
 });
 
 test("raft action prepare over the write budget (429 RATE_LIMITED): retryable, how long to wait, the same command again", async () => {
@@ -419,19 +437,18 @@ test("actionCardActionSchema drops an agent-prefilled runtime on agent:create; a
   }
 });
 
-test("raft action prepare --help: its question:ask examples are valid cards, piped through a heredoc; the second is a confirm card (one option)", () => {
+// #triage:#672: no confirm-card example (the Server refuses a card with nothing to choose), and no rule that a card beats a typed question.
+test("raft action prepare --help: its question:ask example is a valid card of two options, piped through a heredoc; no confirm card, no card-over-message rule", () => {
   const help = actionPrepareCommand.spec.helpAfter ?? "";
   const examples = [...help.matchAll(/raft action prepare --target "#ops" <<'RAFTACTION'\n\s*(\{.*\})\n\s*RAFTACTION/g)];
-  assert.equal(examples.length, 2, help);
-  const cards = examples.map((example) => {
-    const parsed = actionCardActionSchema.safeParse(JSON.parse(example[1]!));
-    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
-    assert.equal(parsed.data?.type, "question:ask");
-    return parsed.data as { questions: { options?: unknown[] }[] };
-  });
-  assert.deepEqual(cards.map((card) => card.questions.map((question) => question.options?.length)), [[2], [1]]);
-  assert.match(help, /take 1-4 options/);
-  assert.match(help, /One option makes a confirm card/);
+  assert.equal(examples.length, 1, help);
+  const parsed = actionCardActionSchema.safeParse(JSON.parse(examples[0]![1]!));
+  assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+  assert.equal(parsed.data?.type, "question:ask");
+  assert.deepEqual((parsed.data as { questions: { options?: unknown[] }[] }).questions.map((question) => question.options?.length), [2]);
+  assert.match(help, /take 2-4 options/);
+  assert.match(help, /A card never pauses your work/);
+  assert.doesNotMatch(help, /confirm card|not in a typed message/);
 });
 
 test("question:ask: a question of one option is a valid card; none, or one with Other…, is not", () => {
@@ -513,7 +530,6 @@ test("raft action prepare --list: none to prepare says why and what to do instea
   assert.equal(old.stdout, "");
   assert.equal(old.stderr, [
     "Error: This Raft Server can't list the operations you can prepare as a request card (it is older than this command).",
-    "Code: LIST_UNAVAILABLE",
     "Retryable: no",
     "Next action: Ask the person in a message to do it themselves in Raft: raft message send --target \"dm:@<person>\" <<<'<your reply>'",
     "",
@@ -532,11 +548,12 @@ test("raft action prepare: a request card echoes the summary the person sees, wh
   assert.equal(run.exitCode, 0, run.stderr);
   assert.equal(
     run.stdout,
-    `Request card posted to #ops as message ${id} (short 1a2b3c4d) for @tenny. It shows them: Stop @builder. When they confirm or decline it, the result arrives as a reply in the card's thread that @mentions you; you do not need to poll. If you no longer need it, withdraw it with: raft action withdraw --message 1a2b3c4d\n`,
+    `Request card posted to #ops as message ${id} (short 1a2b3c4d) for @tenny.\nIt shows them: Stop @builder.\nWhen they confirm or decline it, the result arrives as a reply in the card's thread that @mentions you; you do not need to poll.\nIf you no longer need it, withdraw it with: raft action withdraw --message 1a2b3c4d\n`,
   );
   // An older Server that echoes nothing: the generic line.
   const older = await runPinned(["action", "prepare", "--target", "#ops"], [{ method: "POST", path: /prepare-action$/, data: { messageId: id, metadata: { kind: "action-card" } } }], JSON.stringify(action));
   assert.match(older.stdout, /^Action card posted to #ops as message /);
+  assert.match(older.stdout, /\nIf you no longer need it, withdraw it with: raft action withdraw --message 1a2b3c4d\n$/, "a request card can still be withdrawn");
 });
 
 test("raft action prepare --help points at --list for request cards", async () => {

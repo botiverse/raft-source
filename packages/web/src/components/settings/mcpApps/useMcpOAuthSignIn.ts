@@ -3,7 +3,7 @@ import { MANAGED_MCP_OAUTH_RESULT_CHANNEL } from "@botiverse/raft-shared";
 import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import api from "../../../api/client";
 import { McpOAuthUnsafeUrlError } from "./mcpAppApi";
-import type { McpOAuthAttemptStatus, McpOAuthStartResponse } from "./mcpAppApi";
+import type { McpAccountKind, McpConnectionView, McpOAuthAttemptStatus, McpOAuthStartResponse } from "./mcpAppApi";
 
 /** How often the attempt is polled when the result page's BroadcastChannel message does not arrive. */
 export const MCP_OAUTH_POLL_INTERVAL_MS = 2_000;
@@ -15,14 +15,39 @@ export type McpOAuthStartBody =
     name: string;
     makeDefault: boolean;
     oauthClient?: ManagedMcpOAuthClientInput | null;
-    /** Where the sign-in was started for (an Agent's Connect card). Context only: it never grants. */
-    intent?: { agentId: string; actionCardMessageId?: string };
+    /**
+     * RFC 087 §7.1: `personal` signs in the person's own account (members, while the App lets them);
+     * `shared` (the server's default when omitted) is the admins' account.
+     */
+    kind?: McpAccountKind;
+    /**
+     * Where the sign-in was started for (an Agent's Connect card): `agentId` is context only and
+     * never grants. `agentIds` (RFC 087, Server flag on) are given the new account by the callback,
+     * re-checked then.
+     */
+    intent?: { agentId?: string; agentIds?: string[]; actionCardMessageId?: string };
   }
   | {
     connectionId: string;
     oauthClient?: ManagedMcpOAuthClientInput | null;
+    /** Must match the Connection's own kind: the server finds a personal Connection only with `personal`. */
+    kind?: McpAccountKind;
   };
 
+/**
+ * The body that signs an existing Connection in again. A member's own (personal) Connection is
+ * found only under `kind: "personal"`; a shared one keeps today's body (the server's default kind).
+ */
+export function reauthStartBody(
+  connection: Pick<McpConnectionView, "id" | "ownerKind">,
+  oauthClient?: ManagedMcpOAuthClientInput | null,
+): McpOAuthStartBody {
+  return {
+    connectionId: connection.id,
+    ...(oauthClient !== undefined ? { oauthClient } : {}),
+    ...(connection.ownerKind === "personal" ? { kind: "personal" as const } : {}),
+  };
+}
 
 export type McpOAuthOutcome =
   | { kind: "connected"; connectionId: string | null }

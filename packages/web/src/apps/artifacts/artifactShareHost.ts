@@ -1,5 +1,9 @@
-import type { ComponentType, ReactNode } from "react";
-import type { ArtifactHome, ArtifactId, ArtifactViewerData, ChannelId, MessageId } from "@botiverse/raft-shared";
+import { createElement } from "react";
+import type { ComponentType, ReactElement, ReactNode } from "react";
+import { GitBranch, Hash, Lock } from "lucide-react";
+import type { LucideIcon, LucideProps } from "lucide-react";
+import { DirectMessageIcon } from "@botiverse/ricons";
+import type { ArtifactHome, ArtifactId, ArtifactMessageTask, ArtifactViewerData, ChannelId, MessageId } from "@botiverse/raft-shared";
 
 /**
  * A conversation chosen in the Forward dialog to send an Artifact to (F21,
@@ -40,18 +44,26 @@ export interface ArtifactLinkSendDialogProps {
   onClose: () => void;
 }
 
-/** A conversation as the reader's own channel list (the sidebar's) names it: a DM by the other person's display name. */
+/** A conversation as the reader's own channel list (the sidebar's) names it: a DM by the other person's display name, with handle/lounge ref metadata for task refs. */
 export interface ArtifactHostConversation {
   id: string;
   name: string;
-  type: "channel" | "private" | "dm";
+  type: "channel" | "private" | "joint" | "dm";
+  /** For a DM: the peer's handle (`peerName`), for `dm:@handle:#N` task refs. */
+  dmPeerName?: string | null;
+  /** An agent's Lounge: `name` is "{Name}'s Lounge" (its agent's), never its reserved slug. */
+  lounge?: true;
+  /** For an agent's Lounge: the agent's handle (`useLoungeRefName`), for `lounge:@agent:#N` task refs. */
+  loungeAgentName?: string | null;
 }
 
-/** Where a message is: its conversation, and its thread's root when it is a reply in one. */
+/** Where a message is: its conversation, its thread's root when a reply in one, or its task when in a task conversation. */
 export interface ArtifactMessagePlace {
   conversationId: ChannelId;
   /** Set for a reply in a thread: its root message, in `conversationId`. */
   threadRootId: MessageId | null;
+  /** Set for a message in a task conversation: the task in `conversationId`. */
+  task?: ArtifactMessageTask | null;
 }
 
 export interface ArtifactOpenMessageOptions {
@@ -104,6 +116,8 @@ export interface ArtifactShareHost {
    * original message. `replace`: in place of the current history entry.
    * `onOpened`: once the navigation has happened (at once, or after the
    * unsaved channel-settings prompt lets it go; never if that keeps the page).
+   * In an App that opens messages itself (`hostOpen=message`, embed.ts), the App is asked instead
+   * (`#host=open&to=`, artifactPageOpening) and the page stays; `onOpened` runs once asked.
    */
   useOpenMessage: () => (at: ArtifactMessagePlace, messageId: MessageId, options?: ArtifactOpenMessageOptions) => void;
   /**
@@ -125,6 +139,31 @@ export interface ArtifactShareHost {
    * address. Null: people aren't opened here (their rows stay plain text).
    */
   useOpenPerson: () => ((person: ArtifactPerson) => void) | null;
+  /**
+   * A hook: "{Name}'s Lounge" when the conversation is an agent's Lounge (its
+   * agent's current name, the bare "Lounge" while the agent isn't loaded),
+   * else null. A Lounge's own name is a reserved slug the app never shows.
+   * For a place that shows one conversation: it reads that one title (a
+   * string), so nothing else re-renders it. Absent: no conversation is a Lounge.
+   */
+  useLoungeTitle?: (conversationId: string | null) => string | null;
+  /**
+   * A hook: useLoungeTitle for a list's rows at once, a function naming each
+   * (null: not a Lounge); a new one as the Lounges or their agents change.
+   * Absent: none is a Lounge.
+   */
+  useLoungeTitles?: () => (conversationId: string) => string | null;
+  /** The Lounge's glyph (core's), drawn for a Lounge in place of a channel's #. Absent: the #. */
+  LoungeIcon?: LucideIcon;
+  /**
+   * A conversation's own icon as the sidebar draws it (#proj-workspace:#375): a channel's ChannelIcon (always its own
+   * kind, never the public-page globe) or a DM peer's avatar. Absent: the plain kind glyph.
+   */
+  ConversationIcon?: ComponentType<{
+    conversationId: string | null;
+    type: "channel" | "private" | "joint" | "dm";
+    size?: "inline" | "item";
+  }>;
   /** The conversation a message is in, for saving its attachment (the fake names the home from it). */
   conversationOf: (conversationId: string) => ArtifactHostConversation | null;
   /** The upload quota for Save as Artifact; absent: no limit is acted on here (the server still refuses). */
@@ -168,4 +207,35 @@ export function setArtifactShareHost(next: ArtifactShareHost | null): void {
 
 export function artifactShareHost(): ArtifactShareHost {
   return host;
+}
+
+const noLoungeTitle = (_conversationId: string | null): string | null => null;
+const noLoungeTitles = () => noLoungeTitle;
+
+/** The host's useLoungeTitle (a hook; the host is fixed for the app's life, so the same one each render). */
+export function useHostLoungeTitle(conversationId: string | null): string | null {
+  return (host.useLoungeTitle ?? noLoungeTitle)(conversationId);
+}
+
+/** The host's useLoungeTitles (a hook, as useHostLoungeTitle). */
+export function useHostLoungeTitles(): (conversationId: string) => string | null {
+  return (host.useLoungeTitles ?? noLoungeTitles)();
+}
+
+/** The Lounge's glyph from the host, else a channel's #. */
+export function HostLoungeIcon(props: LucideProps): ReactElement {
+  return createElement(host.LoungeIcon ?? Hash, props);
+}
+
+/** A conversation's sidebar icon from the host, else its plain kind glyph. */
+export function renderHostConversationIcon(props: {
+  conversationId: string | null;
+  type: "channel" | "private" | "joint" | "dm";
+  size?: "inline" | "item";
+}): ReactElement {
+  if (host.ConversationIcon) return createElement(host.ConversationIcon, props);
+  if (props.type === "private") return createElement(Lock, { "aria-hidden": true });
+  if (props.type === "joint") return createElement(GitBranch, { "aria-hidden": true });
+  if (props.type === "dm") return createElement(DirectMessageIcon, { "aria-hidden": true });
+  return createElement(Hash, { "aria-hidden": true });
 }

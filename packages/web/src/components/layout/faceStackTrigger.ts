@@ -9,8 +9,8 @@ export function faceStackTriggerClass({ onFrame = false }: { onFrame?: boolean }
   return [
     "relative inline-flex shrink-0 items-center gap-1.5 rounded-control px-1.5",
     onFrame
-      ? "text-foreground-on-frame transition-colors hover:bg-fill-frame-medium active:bg-fill-frame-medium data-popup-open:bg-fill-frame-medium"
-      : "text-foreground transition-colors hover:bg-fill-medium active:bg-fill-medium data-popup-open:bg-fill-medium",
+      ? "text-foreground-on-frame hover:bg-fill-frame-medium active:bg-fill-frame-medium data-popup-open:bg-fill-frame-medium"
+      : "text-foreground hover:bg-fill-medium active:bg-fill-medium data-popup-open:bg-fill-medium",
     "outline-none focus-visible:shadow-focus",
   ].join(" ");
 }

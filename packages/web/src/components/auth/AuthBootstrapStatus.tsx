@@ -11,11 +11,15 @@ import { MAX_AUTH_RESTORE_MS } from "../../utils/authRestoreMachine";
  * a timer never signs anyone out (restoreTimeoutPolicy) and App keeps
  * retrying, so the person gets the way out instead: reload (a fresh page and
  * bundle) or sign out (#triage:#393: the screen used to wait with no end
- * while /auth/me kept failing).
+ * while /auth/me kept failing). A 403 with a sentence (authStore
+ * restoreRefusal) shows that sentence and the same way out at once.
  */
 export function AuthBootstrapStatus({ view, reload = reloadPage }: { view: "loading" | "restoring"; reload?: () => void }) {
   const { formatMessage } = useIntl();
   const logout = useAuthStore((s) => s.logout);
+  // `/auth/me` answered a 403 with its reason: the session is kept and the
+  // server's sentence is the answer, with the way out right away.
+  const refusal = useAuthStore((s) => (view === "restoring" ? s.restoreRefusal : null));
   const [slow, setSlow] = useState(false);
   useEffect(() => {
     if (view !== "restoring") return;
@@ -34,14 +38,14 @@ export function AuthBootstrapStatus({ view, reload = reloadPage }: { view: "load
   }, [logout, reload]);
   return (
     <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 bg-layer-sidebar font-display safe-top">
-      <div className="text-headline text-foreground-muted">
-        {view === "restoring"
+      <div className="text-headline text-foreground-muted" data-testid={refusal ? "auth-restore-refusal" : undefined}>
+        {refusal ?? (view === "restoring"
           ? formatMessage({ id: "auth.bootstrap.restoringSession" })
-          : formatMessage({ id: "common.loading" })}
+          : formatMessage({ id: "common.loading" }))}
       </div>
-      {view === "restoring" && slow && (
+      {view === "restoring" && (slow || refusal) && (
         <>
-          <div className="text-body text-foreground-muted">{formatMessage({ id: "auth.bootstrap.restoreSlow" })}</div>
+          {!refusal && <div className="text-body text-foreground-muted">{formatMessage({ id: "auth.bootstrap.restoreSlow" })}</div>}
           <div className="flex items-center gap-2">
             <Button variant="default" onClick={signOut} data-testid="auth-restore-sign-out">
               {formatMessage({ id: "auth.bootstrap.signOut" })}

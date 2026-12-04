@@ -129,7 +129,7 @@ test("a refusal from a fetch whose body has no cancel() (node-fetch style) is st
   }
 });
 
-test("429 is rate_limited with retryAfterSeconds from Retry-After (seconds or a date, at least 1), and the body is not read", async () => {
+test("429 is rate_limited with retryAfterSeconds from Retry-After (seconds or a date, at least 1); a body that is not Raft's JSON stays out", async () => {
   const limited = (headers: Record<string, string>) => harness(() => new Response("Too many requests, please try again later", { status: 429, headers }));
   const seconds = await rejection(limited({ "retry-after": "23" }).raft.servers());
   assert.equal(seconds.code, "rate_limited");
@@ -226,7 +226,7 @@ const refusals: Array<{ status: number; body: unknown; code: RaftAppErrorCode }>
 ];
 
 for (const { status, body, code } of refusals) {
-  test(`a ${status} ${JSON.stringify(body)} is ${code}, with the SDK's own message`, async () => {
+  test(`a ${status} ${JSON.stringify(body)} is ${code}, with Raft's sentence when it sent one`, async () => {
     const { raft } = harness(() => json(body, status));
     const error = await rejection(raft.forServer(SERVER_A).membership());
     assert.equal(error.code, code);
@@ -235,23 +235,36 @@ for (const { status, body, code } of refusals) {
     const text = `${error.message} ${String(error)} ${JSON.stringify(error)}`;
     assert.equal(text.includes(TOKEN), false, "the token never reaches the error");
     assert.equal(text.includes(SERVER_A), false, "the error never names a Server");
-    if (typeof body === "object" && body !== null && "error_description" in body) {
-      assert.equal(text.includes(String(body.error_description)), false, "the body's description never reaches the error");
-    }
+    // Raft's words: the `error` sentence, or an OAuth body's `error_description`; a bare word or code is not one.
+    const record = body as { error?: string; error_description?: string };
+    // A 5xx body is not read.
+    const sentence = status >= 500 ? undefined : [record.error, record.error_description].find((value) => typeof value === "string" && /\s/.test(value));
+    if (sentence) assert.ok(error.message.startsWith(sentence), `${error.message} starts with Raft's sentence`);
+    else assert.equal(error.message.includes(String(record.error)), false, "a bare code is not shown as the sentence");
   });
 }
 
-test("a 403 body never reaches the message beyond the code", async () => {
-  const leak = "botiverse 95f993fa secret detail";
-  const { raft } = harness(() => json({ error: "server_access_denied", error_description: leak, server: { slug: "botiverse" } }, 403));
+test("a 403 shows Raft's sentence and nothing else of the body, and drops a sentence that names the Server asked about", async () => {
+  const { raft } = harness(() => json({ error: "server_access_denied", error_description: "This token cannot be used for this request on that Server.", server: { slug: "botiverse" } }, 403));
   const error = await rejection(raft.forServer(SERVER_B).serverinfo());
   assert.equal(error.code, "server_access_denied");
-  assert.match(error.message, /cannot be used for \/api\/oauth\/serverinfo on that Server/);
-  assert.match(error.message, /server_access_denied/);
-  for (const piece of ["botiverse", "95f993fa", "secret", SERVER_B]) {
-    assert.equal(error.message.includes(piece), false, `message leaks ${piece}`);
-  }
+  assert.equal(error.message, "This token cannot be used for this request on that Server. (403 server_access_denied for /api/oauth/serverinfo)");
+  assert.equal(error.message.includes("botiverse"), false, "the rest of the body stays out");
   assert.deepEqual(Object.keys(error).sort(), ["code", "name", "status"], "no body is kept on the error");
+
+  const naming = harness(() => json({ error: "server_access_denied", error_description: `No access to ${SERVER_B} for this token.` }, 403));
+  const named = await rejection(naming.raft.forServer(SERVER_B).serverinfo());
+  assert.equal(named.message.includes(SERVER_B), false, "a sentence naming the Server is dropped");
+  assert.match(named.message, /cannot be used for \/api\/oauth\/serverinfo on that Server/);
+});
+
+test("a refusal's sentence is one line of at most 500 characters, else the SDK's own words", async () => {
+  for (const said of ["line one\nline two", `${"word ".repeat(120)}`, "run raft agent login again"]) {
+    const { raft } = harness(() => json({ error: said }, 401));
+    const error = await rejection(raft.userinfo());
+    assert.equal(error.code, "unauthorized");
+    assert.equal(error.message, "Raft refused the access token (401) for /api/oauth/userinfo: log in again");
+  }
 });
 
 test("a 403 or 401 with a non-JSON body still maps by status", async () => {
@@ -413,9 +426,53 @@ test("./app is its own entry: the root and ./agent export none of it, and it exp
     assert.equal(name in root, false, `${name} not on the root`);
     assert.equal(name in agent, false, `${name} not on ./agent`);
   }
-  for (const name of ["openSealedInputs", "sealInputs", "sealedInputsBinding", "createSealedInputsMemory"]) {
+  for (const name of [
+    "openSealedInputs", "sealInputs", "sealedInputsBinding", "createSealedInputsMemory",
+    "createRaftHostAutoSignIn", "parseRaftHost", "isRaftHostCancelledCallback", "appendVaryHeader",
+    "RAFT_HOST_HEADER", "RAFT_HOST_PLATFORMS", "DEFAULT_RAFT_HOST_GUARD_COOKIE", "DEFAULT_RAFT_HOST_GUARD_MAX_AGE_SECONDS",
+  ]) {
     assert.equal(name in root || name in agent, false, `${name} stays off the root and ./agent`);
   }
-  assert.deepEqual(Object.keys(app).sort(), ["RaftAppError", "createRaftAppClient", "createSealedInputsMemory", "openSealedInputs", "sealInputs", "sealedInputsBinding"]);
+  assert.deepEqual(Object.keys(app).sort(), [
+    "DEFAULT_RAFT_HOST_GUARD_COOKIE",
+    "DEFAULT_RAFT_HOST_GUARD_MAX_AGE_SECONDS",
+    "RAFT_HOST_HEADER",
+    "RAFT_HOST_PLATFORMS",
+    "RaftAppError",
+    "appendVaryHeader",
+    "createRaftAppClient",
+    "createRaftHostAutoSignIn",
+    "createSealedInputsMemory",
+    "isRaftHostCancelledCallback",
+    "openSealedInputs",
+    "parseRaftHost",
+    "sealInputs",
+    "sealedInputsBinding",
+  ]);
   assert.equal("asServerId" in app, false, "the unchecked brand cast stays internal");
+});
+
+test("a 429 with Raft's refusal envelope shows its sentence, then the wait", async () => {
+  const { raft } = harness(() => new Response(JSON.stringify({ error: "Too many sign-in checks with this token: wait, then try again.", code: "RATE_LIMITED" }), { status: 429, headers: { "content-type": "application/json", "retry-after": "5" } }));
+  const error = await rejection(raft.servers());
+  assert.equal(error.code, "rate_limited");
+  assert.equal(error.retryAfterSeconds, 5);
+  assert.equal(error.message, "Too many sign-in checks with this token: wait, then try again. (429 for /api/oauth/servers). Retry in 5 seconds");
+});
+
+test("a sentence holding the access token, a control, line-break or bidi character is not shown", async () => {
+  for (const said of [`The token ${TOKEN} was revoked, log in again.`, "Invalid or expired \u009b access token", "Invalid or\u2028expired access token", "Invalid \u202e token, log in again"]) {
+    const { raft } = harness(() => json({ error: said }, 401));
+    const error = await rejection(raft.userinfo());
+    assert.equal(error.message, "Raft refused the access token (401) for /api/oauth/userinfo: log in again", JSON.stringify(said));
+  }
+});
+
+test("a body that is not small JSON, or a 5xx's, is not read: the SDK's own words", async () => {
+  const big = harness(() => new Response(JSON.stringify({ error: `Invalid or expired access token ${"x".repeat(9000)}` }), { status: 401, headers: { "content-type": "application/json" } }));
+  assert.equal((await rejection(big.raft.userinfo())).message, "Raft refused the access token (401) for /api/oauth/userinfo: log in again");
+  const html = harness(() => new Response("<p>Invalid or expired access token</p>", { status: 401, headers: { "content-type": "text/html" } }));
+  assert.equal((await rejection(html.raft.userinfo())).message, "Raft refused the access token (401) for /api/oauth/userinfo: log in again");
+  const server = harness(() => json({ error: "Failed to load membership for this token" }, 500));
+  assert.equal((await rejection(server.raft.servers())).message, "Raft answered HTTP 500 for /api/oauth/servers");
 });

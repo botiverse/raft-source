@@ -12,6 +12,7 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  helperText,
 } from "@botiverse/raft-ui";
 
 /**
@@ -47,10 +48,10 @@ export function WeChatDisconnectConfirm({ open, name, busy, failed, onOpenChange
           {failed ? (
             <Banner status="warning" size="sm" data-testid="wechat-disconnect-error">
               <TriangleAlert />
-              <BannerDescription>{formatMessage({ id: "assistant.wechat.disconnectFailed" })}</BannerDescription>
+              <BannerDescription>{helperText(formatMessage({ id: "assistant.wechat.disconnectFailed" }), { why: "recovery", about: "WeChat connection" })}</BannerDescription>
             </Banner>
           ) : null}
-          <DialogDescription>{formatMessage({ id: "assistant.wechat.disconnectBody" }, { name })}</DialogDescription>
+          <DialogDescription>{helperText(formatMessage({ id: "assistant.wechat.disconnectBody" }, { name }), { why: "consequence", about: "WeChat connection" })}</DialogDescription>
         </DialogBody>
         <DialogFooter>
           <DialogClose render={<Button variant="ghost" size="lg" />} disabled={busy}>

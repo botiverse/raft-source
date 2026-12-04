@@ -1,7 +1,7 @@
-import { useCallback } from "react";
-import type { ReactNode } from "react";
+import { useCallback, useRef, useState } from "react";
+import type { ReactNode, RefCallback } from "react";
 import { useIntl } from "react-intl";
-import { ArrowDownUp, ChevronDown, Inbox, LayoutGrid, List, X } from "lucide-react";
+import { ArrowDownUp, ChevronDown, CircleCheck, Inbox, LayoutGrid, List, X } from "lucide-react";
 import {
   Button,
   PickerTriggerButton,
@@ -19,37 +19,62 @@ import {
   TasksPanelToolbar,
 } from "@botiverse/raft-ui";
 
-import { ICONS_ONLY_GROUP_CLASS, useIconsOnlyWhenWrapped } from "../../hooks/useIconsOnlyWhenWrapped";
-import { ToolbarLabelTooltip } from "../../components/ui/ToolbarLabelTooltip";
 import { FilterStrip } from "../../components/ui/FilterStrip";
+import { ToolbarLabelTooltip } from "../../components/ui/ToolbarLabelTooltip";
+import { ICONS_ONLY_GROUP_CLASS, useIconsOnlyWhenWrapped } from "../../hooks/useIconsOnlyWhenWrapped";
 import { ARTIFACT_HOME_DEFAULT_SORT, ARTIFACT_HOME_SORTS } from "./artifactDashboardPrefs";
 import type { ArtifactDashboardView, ArtifactHomeSort } from "./artifactDashboardPrefs";
+import { ARTIFACT_HOME_STATUS_FILTERS } from "./artifactHomeDateGroups";
+import type { ArtifactHomeStatusFilter } from "./artifactHomeDateGroups";
 
 const SORT_LABEL_IDS = {
   opened: "artifacts.dashboard.sort.opened",
   updated: "artifacts.dashboard.sort.updated",
 } as const satisfies Record<ArtifactHomeSort, string>;
 
-/**
- * The filter bar (#proj-workspace:#210, the row Tasks draws under its head): the
- * title search, the filters, a ghost Clear after them (Raft DS › Select ›
- * Filters), then the sort and grid/list at the end of the first row (Kirby). A phone
- * has two rows: the search, the sort and the view, then the filters, which scroll
- * sideways when they don't fit (FilterStrip), their text whole, and Clear
- * is its ✕, as its words have no room there. Wider, the sort and grid/list keep the
- * end of the first row and the rest wraps beside them (#proj-workspace:dc3c9fc9,
- * xxchan): the search gives way first, from 260px down to 160px, and in a row
- * narrower than 56rem the sort is its icon, as on a phone. Where the filters would
- * still run onto a second line, they give up their words before their line, and
- * only then grid/list (Raft DS › Responsive layout › When a row runs out of room;
- * useIconsOnlyWhenWrapped, xxchan): a filter not set is its icon, 和我有关 its icon
- * and number, Clear its ×, each with its name in a tooltip; a set filter keeps its value. The order is the DOM's,
- * not CSS's, so focus moves as the eye does at either width.
- *
- * Clear only with both filters set (#proj-workspace:#221, Kirby's draft): each
- * filter has its own ×, so beside one value it would say the same thing twice.
- */
+const STATUS_LABEL_IDS = {
+  unsettled: "artifacts.dashboard.status.unsettled",
+  all: "artifacts.dashboard.status.all",
+  settled: "artifacts.dashboard.status.settled",
+} as const satisfies Record<ArtifactHomeStatusFilter, string>;
 
+/**
+ * Below 560px toolbar width (e.g. a 360px `contentMin` column beside a split viewer or clipped in Focus Mode,
+ * `#394` / `patterns/responsive.md` "The toolbar over a list" step 3), even all-icon controls exceed one row:
+ * the filters move onto a second horizontal scrolling `FilterStrip` line with their labels restored, instead of
+ * stacking into 3-4 rows. Wide desktop (1440px) and 820px (`771px` toolbar) stay on the single 44px row.
+ */
+const COMPACT_TOOLBAR_MAX_WIDTH = 560;
+
+function useCompactToolbar(phone: boolean): [boolean, RefCallback<HTMLDivElement>] {
+  const [narrowContainer, setNarrowContainer] = useState(false);
+  const cleanup = useRef<(() => void) | undefined>(undefined);
+  const ref = useCallback<RefCallback<HTMLDivElement>>((node) => {
+    cleanup.current?.();
+    cleanup.current = undefined;
+    const view = node?.ownerDocument.defaultView;
+    if (!node || !view) return;
+    const update = () => {
+      const width = node.getBoundingClientRect().width;
+      if (width > 0) setNarrowContainer(width < COMPACT_TOOLBAR_MAX_WIDTH);
+    };
+    update();
+    if ("ResizeObserver" in view) {
+      const observer = new view.ResizeObserver(update);
+      observer.observe(node);
+      cleanup.current = () => observer.disconnect();
+    }
+  }, []);
+  return [phone || narrowContainer, ref];
+}
+
+/**
+ * The Artifacts home toolbar (#362), rendered as row 2 directly under `PanelHeader`:
+ * - When wide (`>= 560px` and `!phone`), one `TasksPanelToolbar` row (44px with its 1px seam
+ *   when unwrapped) holding Search, filters, Clear filters, Sort, and Grid/List.
+ * - On phone or a narrow split/clipped column (`< 560px`, e.g. 360px `contentMin`), the compact
+ *   2-row toolbar (`FilterStrip`) under `PanelHeader` (never 3-4 stacked lines).
+ */
 export function DashboardToolbar({ search, filters, clear, sort, view, phone }: {
   search: ReactNode;
   filters: ReactNode;
@@ -62,9 +87,16 @@ export function DashboardToolbar({ search, filters, clear, sort, view, phone }: 
   const { formatMessage } = useIntl();
   const clearLabel = formatMessage({ id: "artifacts.dashboard.clearFilters" });
   const iconsOnlyWhenWrapped = useIconsOnlyWhenWrapped<HTMLDivElement>();
-  return phone ? (
-    <TasksPanelToolbar className="flex flex-col items-stretch gap-2" data-testid="artifacts-all-toolbar">
-      <div className="flex min-w-0 items-center gap-2">{search}<div className="flex shrink-0 items-center gap-2">{sort}{view}</div></div>
+  const [compact, toolbarRef] = useCompactToolbar(phone);
+  return compact ? (
+    <TasksPanelToolbar ref={toolbarRef} className="@container/artifacts-bar flex flex-col items-stretch gap-2 px-(--column-margin) @max-md/tasks:px-(--column-margin)" data-testid="artifacts-all-toolbar">
+      <div className="flex min-w-0 items-center gap-2 [&>[role=search]]:max-w-none">
+        {search}
+        <div className="flex shrink-0 items-center gap-2">
+          {sort}
+          <div className="md:pointer-fine:-my-[3px]">{view}</div>
+        </div>
+      </div>
       <FilterStrip testId="artifacts-all-filter-strip">
         {filters}
         {clear ? (
@@ -75,11 +107,8 @@ export function DashboardToolbar({ search, filters, clear, sort, view, phone }: 
       </FilterStrip>
     </TasksPanelToolbar>
   ) : (
-    // Tasks' bar (TasksPanel draws the same): with a fine pointer, one row of controls makes the header height,
-    // 44px with its 1px seam: the header's air above a control, and that less the seam below, on whole pixels.
-    // Top-aligned so that, wrapped, the sort and grid/list stay at the end of the first line; with any other
-    // pointer the group gets the 3px the switch's track has around its segments, so the two line up there too.
-    <TasksPanelToolbar className="@container/artifacts-bar flex items-start gap-2 md:pointer-fine:pt-(--header-air) md:pointer-fine:pb-[calc(var(--header-air)-1px)]" data-testid="artifacts-all-toolbar">
+    // With a fine pointer, one row of controls makes the header height, 44px with its 1px seam.
+    <TasksPanelToolbar ref={toolbarRef} className="@container/artifacts-bar flex items-start gap-2 px-(--column-margin) @max-md/tasks:px-(--column-margin) md:pointer-fine:pt-(--header-air) md:pointer-fine:pb-[calc(var(--header-air)-1px)]" data-testid="artifacts-all-toolbar">
       <div ref={iconsOnlyWhenWrapped} className={`flex min-w-40 flex-1 flex-wrap items-center gap-2 pt-[3px] md:pointer-fine:pt-0 ${ICONS_ONLY_GROUP_CLASS}`} data-testid="artifacts-all-toolbar-filters">
         {search}
         {filters}
@@ -94,9 +123,6 @@ export function DashboardToolbar({ search, filters, clear, sort, view, phone }: 
       </div>
       <div className="flex shrink-0 items-center gap-2">
         {sort}
-        {/* With a fine pointer raft-ui's SegmentedControl is its segments (a control's height) in a 3px track:
-            the track spills into the padding, so the segments line up with the buttons of the first line, as in
-            Tasks. */}
         <div className="md:pointer-fine:-my-[3px]">{view}</div>
       </div>
     </TasksPanelToolbar>
@@ -104,8 +130,7 @@ export function DashboardToolbar({ search, filters, clear, sort, view, phone }: 
 }
 
 /**
- * Grid or list (design D10): a SegmentedControl at the toolbar's end, grid first; icons only in a narrow bar (a phone),
- * and wider the filters give up their words first (Raft DS › Responsive layout › When a row runs out of room).
+ * Grid or list: a SegmentedControl at the toolbar's end, grid first.
  */
 export function ViewToggle({ view, onChange }: { view: ArtifactDashboardView; onChange: (view: ArtifactDashboardView) => void }) {
   const { formatMessage } = useIntl();
@@ -113,21 +138,61 @@ export function ViewToggle({ view, onChange }: { view: ArtifactDashboardView; on
     <SegmentedControl<ArtifactDashboardView> value={view} onValueChange={onChange} iconsOnlyBelow="md" aria-label={formatMessage({ id: "artifacts.dashboard.view.label" })} data-testid="artifacts-dashboard-view">
       <SegmentedControlItem value="grid" aria-label={formatMessage({ id: "artifacts.dashboard.view.grid" })} data-testid="artifacts-dashboard-view-grid">
         <LayoutGrid aria-hidden />
-        <SegmentedControlLabel>{formatMessage({ id: "artifacts.dashboard.view.grid" })}</SegmentedControlLabel>
+        <SegmentedControlLabel className="@max-[40rem]/artifacts-bar:sr-only">{formatMessage({ id: "artifacts.dashboard.view.grid" })}</SegmentedControlLabel>
       </SegmentedControlItem>
       <SegmentedControlItem value="list" aria-label={formatMessage({ id: "artifacts.dashboard.view.list" })} data-testid="artifacts-dashboard-view-list">
         <List aria-hidden />
-        <SegmentedControlLabel>{formatMessage({ id: "artifacts.dashboard.view.list" })}</SegmentedControlLabel>
+        <SegmentedControlLabel className="@max-[40rem]/artifacts-bar:sr-only">{formatMessage({ id: "artifacts.dashboard.view.list" })}</SegmentedControlLabel>
       </SegmentedControlItem>
     </SegmentedControl>
   );
 }
 
 /**
- * The list's sort, the only control that orders it: a filter that shows its value (Raft DS › Select › Which filter
- * button), filled once it differs from the default. On a phone, and in a wide bar narrower than 56rem, it is the icon
- * and the chevron, so the search and the filters have the row: the value is in its name and its menu, and the fill
- * still says it isn't the default. Its value is what the reader chose, kept while 和我有关 hides it (the page draws none then).
+ * Settled status filter: Unsettled (default) / All / Settled.
+ * Shown only when the settled feature is active.
+ */
+export function StatusPicker({ status, onChange }: {
+  status: ArtifactHomeStatusFilter;
+  onChange: (status: ArtifactHomeStatusFilter) => void;
+}) {
+  const { formatMessage } = useIntl();
+  const change = useCallback((next: ArtifactHomeStatusFilter | null) => {
+    if (next !== null) onChange(next);
+  }, [onChange]);
+  const valueLabel = formatMessage({ id: STATUS_LABEL_IDS[status] });
+  const name = formatMessage({ id: "artifacts.dashboard.status.label" }, { status: valueLabel });
+  return (
+    <Select<ArtifactHomeStatusFilter> value={status} onValueChange={change}>
+      <ToolbarLabelTooltip label={name}>
+        <SelectTrigger
+          aria-label={name}
+          data-testid="artifacts-all-status"
+          render={<PickerTriggerButton data-has-value={status === "all" ? undefined : ""} className="shrink-0" />}
+        >
+          <CircleCheck aria-hidden size={14} />
+          <span data-toolbar-label={status === "all" ? "" : undefined}>{name}</span>
+          <SelectIcon>
+            <ChevronDown aria-hidden size={12} />
+          </SelectIcon>
+        </SelectTrigger>
+      </ToolbarLabelTooltip>
+      <SelectContent align="start">
+        <SelectList>
+          {ARTIFACT_HOME_STATUS_FILTERS.map((option) => (
+            <SelectItem key={option} value={option} data-testid={`artifacts-all-status-${option}`}>
+              <SelectItemText>{formatMessage({ id: STATUS_LABEL_IDS[option] })}</SelectItemText>
+              <SelectItemIndicator />
+            </SelectItem>
+          ))}
+        </SelectList>
+      </SelectContent>
+    </Select>
+  );
+}
+
+/**
+ * The list's sort, the only control that orders it.
  */
 export function SortPicker({ sort, onChange }: { sort: ArtifactHomeSort; onChange: (sort: ArtifactHomeSort) => void }) {
   const { formatMessage } = useIntl();
@@ -166,9 +231,8 @@ export function SortPicker({ sort, onChange }: { sort: ArtifactHomeSort; onChang
 }
 
 /**
- * 和我有关 (design: a switch, not a list): one press and it is on, another and it is off, with an applied filter's
- * look while on. It lists everything the reader is involved with, read or not; its number is only what has something new
- * for them (`counts.relevant`), so it still reads "new for you", and isn't there when that's none (or an older Server sends none).
+ * 和我有关: one press and it is on, another and it is off, with an applied filter's
+ * look while on.
  */
 export function RelevantToggle({ on, count, onChange }: { on: boolean; count: number | null; onChange: (on: boolean) => void }) {
   const { formatMessage } = useIntl();

@@ -2,7 +2,7 @@ import { useCallback } from "react";
 import { useIntl } from "react-intl";
 import { Camera, Mic } from "lucide-react";
 import type { DesktopWebPreviewPermissionPrompt, DesktopWebPreviewTabsBridge } from "@botiverse/raft-shared";
-import { Banner, BannerAction, BannerDescription, Button } from "@botiverse/raft-ui";
+import { Banner, BannerAction, BannerTitle, Button } from "@botiverse/raft-ui";
 
 import { mediaMessageId, siteName } from "./browserSitePermissions";
 
@@ -23,11 +23,12 @@ export function BrowserPermissionPrompt({ bridge, tabId, prompt }: { bridge: Des
     <div className="shrink-0 border-b border-line-seam bg-layer-canvas px-(--column-margin) py-2">
       <Banner status="info" size="sm" role="status" data-testid="web-preview-permission-prompt" data-kinds={prompt.kinds.join(" ")}>
         <Icon aria-hidden />
-        <BannerDescription>
+        {/* The site's question is the banner's title (a status, not helper text); the buttons answer it. */}
+        <BannerTitle>
           <span data-testid="web-preview-permission-text">
             {formatMessage({ id: mediaMessageId("webPreview.permission.ask", prompt.kinds) }, { site: siteName(prompt.origin) })}
           </span>
-        </BannerDescription>
+        </BannerTitle>
         {/* A banner with buttons is closed by a ghost Dismiss among them (raft-ui: never BannerClose beside BannerAction). */}
         <BannerAction>
           <Button type="button" variant="ghost" size="md" onClick={dismiss} data-testid="web-preview-permission-dismiss">

@@ -1,8 +1,6 @@
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { afterEach } from "vitest";
 import { eq, sql } from "drizzle-orm";
 
 import { getDb } from "../db/index";
@@ -18,10 +16,6 @@ import { resolveMessageResourceAccess } from "./messageResourceAccess";
 // access before the history window, so someone who can't read a message is
 // never told it is old; and the window is the reading server's, so in a Joint
 // Channel each side's plan decides.
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 async function seedUser(label: string) {
   const suffix = randomUUID().slice(0, 8);

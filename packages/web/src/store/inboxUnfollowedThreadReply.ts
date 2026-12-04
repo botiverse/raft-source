@@ -24,11 +24,12 @@
  * summary does not know yet) re-reads then (`activity:unfollowed_reread_recovered`).
  */
 import { currentTimeMs } from "@botiverse/raft-shared";
+import type { InboxInsertRefusal } from "@botiverse/raft-shared";
 import { emitStateTransitionTrace } from "../utils/stateTransitionTrace";
 import { noteAbsentRereadSkipped } from "./inboxInPlaceUnread";
 import type { LiveRowReceipt } from "./inboxInPlaceUnread";
 import type { ThreadUpdatedFrame } from "./inboxInsertedThreadRow";
-import { rowPositionOn } from "./inboxRowPosition";
+import { ROW_INSERT_RETRIES, requestRowInsert, rowPositionOn } from "./inboxRowPosition";
 import { hasInboxLocalRowHold, inboxListSettled, requestInboxBackgroundRefresh, useInboxStore } from "./inboxStore";
 import type { InboxFilter } from "./inboxStore";
 import { isScopeMarkedUnread } from "./markedUnreadStore";
@@ -53,7 +54,7 @@ export type KnownThreadFollow = "followed" | "unfollowed_here" | "not_followed" 
 
 /** Why the thread may be listed, so the list re-reads; null: it cannot be, no re-read. */
 export type UnfollowedListingCause =
-  | "follow_unknown" | "followed" | "joint" | "system" | "own_reply" | "mentioned" | "parent_unknown" | "authored" | "overlay";
+  | "follow_unknown" | "followed" | "joint" | "system" | "own_reply" | "mentioned" | "dm_participant" | "parent_unknown" | "authored" | "overlay";
 
 export type UnfollowedReplyFacts = {
   viewerId: string | null;
@@ -93,6 +94,10 @@ const PLAIN_PARENT_TYPES: ReadonlySet<string> = new Set(["channel", "private", "
  *   public thread for an outsider (the notified outsider-mention arm,
  *   channelService.ts:16236-16290). Its own event also updates Activity; the
  *   re-read stays for the follow.
+ * - `dm_participant`: in a 1:1 DM both people follow every thread on another's
+ *   reply (`dm_participant`, before the emit, #triage:6c4793a3), unless they
+ *   explicitly unfollowed it, which a served `followed: false` does not tell
+ *   apart from never having followed: a DM parent always re-reads.
  * - `parent_unknown` / `authored`: the parent's author follows on another's
  *   reply (`authored`, no row needed, before the emit: messageService.ts:3655-3671,
  *   isFollowableThreadAuthor 1008-1013; joint 1358-1394, 3536-3560). Only the
@@ -115,7 +120,7 @@ const PLAIN_PARENT_TYPES: ReadonlySet<string> = new Set(["channel", "private", "
  *   and an outsider-mention row is anchored to its mention (16254), not to
  *   later replies.
  *
- * A private or DM parent needs nothing more: its frame goes to every member
+ * A private parent needs nothing more: its frame goes to every member
  * (messageService.ts:3216-3221), and the Activity query lists a thread there
  * only for a following member (channelService.ts:16112-16117). Task
  * conversations have no `thread:updated` (messageService.ts:3765, thread
@@ -130,6 +135,7 @@ export function threadReplyMayListUnfollowed(facts: UnfollowedReplyFacts): Unfol
   if (reply.messageType === "system" || reply.senderId === "system") return "system";
   if (reply.senderType === "user" && reply.senderId === viewerId) return "own_reply";
   if ((reply.mentions ?? []).some((mention) => mention.type === "user" && mention.id === viewerId)) return "mentioned";
+  if (parentType === "dm" && follow === "not_followed") return "dm_participant";
   if (!parent) return "parent_unknown";
   if (parent.messageType !== "system" && parent.senderType === "user" && parent.senderId === viewerId) return "authored";
   if (filter === "all" && (follow === "unfollowed_here" || !listComplete)) return "overlay";
@@ -200,12 +206,7 @@ export function skipUnfollowedThreadReread(frame: ThreadUpdatedFrame, receipt: L
   const inbox = useInboxStore.getState();
   if (!inboxListSettled(inbox)) return false;
   if (hasInboxLocalRowHold(`thread:${frame.threadChannelId}`) || isScopeMarkedUnread(frame.threadChannelId)) return false;
-  const follow = knownThreadFollow(useThreadStore.getState(), frame.parentMessageId, frame.threadChannelId);
-  const messages = useMessageStore.getState();
-  const parentChannelId = reply.conversationContext?.parentChannelId;
-  const parent = parentChannelId ? messages.channelMessages[parentChannelId]?.find((message) => message.id === frame.parentMessageId) : undefined;
-  const listComplete = !inbox.hasMore;
-  const cause = threadReplyMayListUnfollowed({ viewerId: messages.currentUserId, reply, follow, parent, filter: inbox.filter, listComplete });
+  const { cause, follow, listComplete } = unfollowedListing(frame, reply);
   if (cause !== null) return false;
   noteAbsentRereadSkipped(frame.threadChannelId);
   rememberSkipped(frame.threadChannelId, serverId);
@@ -215,6 +216,59 @@ export function skipUnfollowedThreadReread(frame: ThreadUpdatedFrame, receipt: L
     touched: 1, timestamp: currentTimeMs(),
   }, { "inbox.inplace.trigger": "thread_reply", "inbox.inplace.reread": "unfollowed" });
   return true;
+}
+
+/**
+ * After skipUnfollowedThreadReread kept the re-read: true when the cause was
+ * only that this client does not know whether the person follows the thread
+ * (`follow_unknown`: no follow this session, not in the unread-only followed
+ * list, its channel's summaries not loaded here). Then the thread's own row is
+ * asked for (`row_follow_unknown`, batched `?ids=`) instead of the list: an
+ * answer with the row inserts it (#triage:#618, inboxRowInsert.ts; one that
+ * cannot be inserted re-reads the list), an empty one means it is not this
+ * person's row. The
+ * row read waits ROW_REREAD_DELAY_MS, so the read model has longer to list a
+ * follow the reply made than the list read it replaces had. All filter only
+ * (the route answers for All); the conditions are skipUnfollowedThreadReread's.
+ */
+export function askFollowUnknownRow(frame: ThreadUpdatedFrame, receipt: LiveRowReceipt, serverId: string | null): boolean {
+  const reply = frame.latestReply;
+  if (receipt.skipped || receipt.refused !== "not_listed" || !reply || reply.channelId !== frame.threadChannelId) return false;
+  if (!serverId || serverId !== (useServerStore.getState().current?.id ?? null) || !rowPositionOn(serverId)) return false;
+  const inbox = useInboxStore.getState();
+  if (inbox.filter !== "all" || !inboxListSettled(inbox)) return false;
+  if (hasInboxLocalRowHold(`thread:${frame.threadChannelId}`) || isScopeMarkedUnread(frame.threadChannelId)) return false;
+  if (unfollowedListing(frame, reply).cause !== "follow_unknown") return false;
+  // #triage:#618: an answer with the row inserts it (no retry: an empty answer is the usual one).
+  requestRowInsert(frame.threadChannelId, "row_follow_unknown", ROW_INSERT_RETRIES);
+  emitStateTransitionTrace({
+    domain: "inbox", event: "activity:follow_unknown_row_asked", entityId: `thread:${frame.threadChannelId}`, outcome: "noop",
+    outcomeDetail: `trigger=thread_reply;parent_type=${reply.conversationContext?.parentChannelType ?? "-"};sender_type=${reply.senderType}`,
+    touched: 1, timestamp: currentTimeMs(),
+  }, { "inbox.inplace.trigger": "thread_reply", "inbox.inplace.reread": "follow_unknown" });
+  return true;
+}
+
+function unfollowedListing(frame: ThreadUpdatedFrame, reply: NonNullable<ThreadUpdatedFrame["latestReply"]>) {
+  const inbox = useInboxStore.getState();
+  const follow = knownThreadFollow(useThreadStore.getState(), frame.parentMessageId, frame.threadChannelId);
+  const messages = useMessageStore.getState();
+  const parentChannelId = reply.conversationContext?.parentChannelId;
+  const parent = parentChannelId ? messages.channelMessages[parentChannelId]?.find((message) => message.id === frame.parentMessageId) : undefined;
+  const listComplete = !inbox.hasMore;
+  const cause = threadReplyMayListUnfollowed({ viewerId: messages.currentUserId, reply, follow, parent, filter: inbox.filter, listComplete });
+  return { cause, follow, listComplete };
+}
+
+/**
+ * The fetch-refused detail for a not-followed thread's re-read: which cause
+ * kept it (skipUnfollowedThreadReread decides the same way), or plain
+ * `not_followed` when none would, as the skip then drops the read.
+ */
+export function notFollowedRefusal(frame: ThreadUpdatedFrame): InboxInsertRefusal {
+  const reply = frame.latestReply;
+  const cause = reply ? unfollowedListing(frame, reply).cause : null;
+  return cause === null ? "not_followed" : `not_followed_${cause}`;
 }
 
 /** Test seam: forget skipped threads and stop watching the followed-thread list. */

@@ -1,15 +1,24 @@
+import { writeWorkspaceOwnerMarker } from "./workspaces";
 import { AgentMigrationKeyPathUnreadableError } from "./agentMigrationExport";
 import { AgentProxyBindError, RuntimeExecutableNotFoundError, RuntimeModelNotFoundError } from "./spawnFailureErrors";
 import { RuntimeAuthHost } from "./runtimeAuth/runtimeAuthHost";
 import type { CredentialDiskWatch } from "./credentialDiskWatch";
 import type { RuntimeLimitResetRedeemer, RuntimeLimitResetsReader } from "./runtimeAccountUsage/limitReset";
+import type { RuntimeInstallHost } from "./runtimeInstall";
 import { cursorSdkAvailable, piRpcAvailable } from "./oarLoader";
-import { type RuntimeModelSourceOutcome, SERVER_CAPABILITY_RUNTIME_AUTH_V1, SERVER_CAPABILITY_RUNTIME_AUTH_V2, SERVER_CAPABILITY_RUNTIME_CREDENTIALS_CHANGED_V1, runtimeAuthLogoutRuntimesOfComputer, runtimeAuthRuntimesOfComputer, type RuntimeAuthRuntime, type RuntimeAuthStatus, type RuntimeAuthLoginId, type RuntimeAuthProviderConnectInput, type AgentMigrationTransportLeaseMessage } from "@botiverse/raft-shared";
+import {
+  configureKimiNative,
+  isKimiNativeSupportedTarget,
+  reportKimiNativeStartFailure,
+  resetKimiNativeForTests,
+  resolveKimiNative,
+} from "./runtimeNative/kimiNative";
+import { DAEMON_CAPABILITY_FEEDBACK_DIAGNOSTICS_BUNDLE, type RuntimeModelSourceOutcome, SERVER_CAPABILITY_RUNTIME_AUTH_V1, SERVER_CAPABILITY_RUNTIME_AUTH_V2, SERVER_CAPABILITY_RUNTIME_CREDENTIALS_CHANGED_V1, runtimeAuthLogoutRuntimesOfComputer, runtimeAuthRuntimesOfComputer, type RuntimeAuthRuntime, type RuntimeAuthStatus, type RuntimeAuthLoginId, type RuntimeAuthProviderConnectInput, type AgentMigrationTransportLeaseMessage } from "@botiverse/raft-shared";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { EventEmitter } from "node:events";
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -19,6 +28,7 @@ import { asAxSurfaceText, type AxSurfaceText,
   AGENT_MIGRATION_TARGET_IGNORE_SOURCES_CAPABILITY,
   AGENT_MIGRATION_TARGET_IGNORED_PARTIAL_CAPABILITY,
   AGENT_MIGRATION_TARGET_SKIPPED_UNREADABLE_CAPABILITY,
+  AGENT_MIGRATION_TARGET_IGNORE_LINES_NOT_APPLIED_CAPABILITY,
   AGENT_MIGRATION_SOURCE_USER_IGNORE_CAPABILITY,
   AGENT_MIGRATION_SOURCE_DRAIN_CAPABILITY,
   AGENT_MIGRATION_AGENT_RETRY_CAPABILITY,
@@ -27,6 +37,7 @@ import { asAxSurfaceText, type AxSurfaceText,
   COMPUTER_CAPABILITY_SUPERVISOR_MUTATIONS,
   COMPUTER_UPGRADE_DRAIN_MAX_DEADLINE_MS,
   DAEMON_CAPABILITY_COMPUTER_UPGRADE_DRAIN_V1,
+  COMPUTER_CAPABILITY_UPGRADE_PREFETCH_V1,
   DAEMON_CAPABILITY_RUNTIME_OUTCOME_V1,
   DAEMON_CAPABILITY_AGENT_CONTEXT_VIEW_V0,
   DAEMON_CAPABILITY_AGENT_CONTEXT_SEARCH_V0,
@@ -35,18 +46,24 @@ import { asAxSurfaceText, type AxSurfaceText,
   DAEMON_CAPABILITY_RUNTIME_HOST_OAR,
   DAEMON_CAPABILITY_RUNTIME_HOST_OAR_CODEX,
   DAEMON_CAPABILITY_RUNTIME_HOST_OAR_CURSOR,
+  DAEMON_CAPABILITY_RUNTIME_HOST_OAR_GROK,
+  DAEMON_CAPABILITY_RUNTIME_HOST_OAR_GROK_WIN32,
   DAEMON_CAPABILITY_RUNTIME_HOST_OAR_OPENCODE,
+  DAEMON_CAPABILITY_RUNTIME_HOST_OAR_OPENCODE_WIN32,
   DAEMON_CAPABILITY_RUNTIME_HOST_OAR_PI,
   DAEMON_CAPABILITY_RUNTIME_HOST_OAR_CLAUDE,
+  DAEMON_CAPABILITY_RUNTIME_HOST_OAR_KIMI,
   DAEMON_CAPABILITY_RUNNER_CREDENTIAL_RECONCILE_V1,
   DAEMON_CAPABILITY_RUNNER_CREDENTIAL_RENEW_V1,
   DAEMON_CAPABILITY_AGENT_CONFIG_PUSH,
   DAEMON_CAPABILITY_AGENT_CONFIG_INTERRUPT,
   DAEMON_CAPABILITY_AGENT_FOCUS_V1,
+  DAEMON_CAPABILITY_CATCHUP_NEWEST_FIRST_V1,
   DAEMON_CAPABILITY_PROC_STOP,
   DAEMON_CAPABILITY_COMPUTER_CHECKS,
   DAEMON_CAPABILITY_MODEL_LIMITS_REPORT_V1,
   DAEMON_CAPABILITY_TURN_END_COMPACTION_V2,
+  DAEMON_CAPABILITY_WAKE_RECYCLE_WARM_V2,
   DAEMON_CAPABILITY_CONSTRUCTED_INIT_V1,
   FORWARDED_RESOLVE_CAPABILITY,
   SERVER_CAPABILITY_RUNTIME_OUTCOME_ACK_V1,
@@ -89,7 +106,7 @@ import { spawn as spawnProcess } from "node:child_process";
 import { RuntimeProcessLedger, RUNTIME_PROCESS_LEDGER_FILE } from "./drivers/runtimeProcessLedger";
 import { lookupCommandOnPath } from "./drivers/probe";
 import { OpenCodeDriver } from "./drivers/opencode";
-import { isRuntimeModelDetectionLookupReason, withComputerUpgradeInstallerReport } from "@botiverse/raft-shared";
+import { isRuntimeModelDetectionLookupReason, withComputerUpgradeAlreadyRunning, withComputerUpgradeInstallerReport } from "@botiverse/raft-shared";
 import { OUTBOX_NORMAL_CAP, RuntimeOutcomeOutbox, nodeOutboxFs, type OutboxFrame } from "./runtimeOutcomeOutbox";
 import { installDaemonFetchMockForTests } from "./daemonFetch";
 import { currentRunnerCredentialKey, renewExpiredRunnerCredential } from "./runnerCredentialRenewal";
@@ -102,6 +119,7 @@ import {
   type ComputerUpgradeStepTrace,
   type DaemonCoreOptions,
   selectWakeDeliveryIndex,
+  daemonStartupConfigRefusal,
   detectRuntimes,
   detectRuntimesAsync,
   migrationTransferFailureCode,
@@ -117,6 +135,7 @@ import {
   runtimeModelCatalogFrame,
   sanitizeCatalogModels,
   subscribeDaemonLogs,
+  MIGRATION_SOURCE_WORKERS_END_MAX_MS,
 } from "./core";
 import { streamAgentMigrationResumableBundle, validateAgentMigrationControlManifest } from "./agentMigrationResumableBundle";
 import { getDaemonMachineLockId } from "./machineLock";
@@ -125,6 +144,22 @@ import type { RuntimeDriver, ParsedEvent, SpawnContext, SpawnResult } from "./dr
 import type { ConnectionOptions, WebSocketLike } from "./connection";
 import { FakeClock } from "./testing/fakeClock";
 import { traceRows } from "./testing/traceRows";
+import { bindNoAgentsReportsHost, reportsOf } from "./testing/agentReportsService";
+import { feedbackUploadsOf } from "./testing/feedbackUploadService";
+import { FeedbackUploadService } from "./feedbackUploadService";
+import { contextViewOf } from "./testing/agentContextViewService";
+import { serverStartsOf } from "./testing/serverStartLedgerService";
+import { classifySpawnFailure } from "./spawnFailureClassification";
+import { ServerStartLedgerService } from "./serverStartLedgerService";
+import { AgentSessionState, type AgentSessionHost } from "./agentSessionState";
+import { sessionStateOf } from "./testing/agentSessionState";
+import type { SpecHandbacks } from "./specHandbacks";
+import { ProviderLimitLedgerService } from "./providerLimitLedgerService";
+import { providerLimitsOf } from "./testing/providerLimitLedgerService";
+import { StickyFailureRecords } from "./stickyFailureRecords";
+import { AgentContextViewService } from "./agentContextView/agentContextViewService";
+import type { HostedAgentSession } from "./agentHost/agentLifecycleHost";
+import { resolveMachineTraceUploadUrl } from "./traceUploadUrl";
 import { hostIdHashForServer, readHardwareId } from "./hostIdentity";
 import { makeDeterministicTracer } from "./testing/deterministicTracer";
 
@@ -378,6 +413,21 @@ test("daemon CLI accepts machine API key from a file instead of argv", async () 
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
+});
+
+test("parseDaemonCliArgs reads --computer-version for a plain daemon (raftdev) and omits it when absent or blank", () => {
+  assert.deepEqual(
+    parseDaemonCliArgs(["--server-url", "http://localhost:3000", "--api-key", "sk_machine_x", "--computer-version", " 1.25.12 "]),
+    { serverUrl: "http://localhost:3000", apiKey: "sk_machine_x", computerVersion: "1.25.12" },
+  );
+  assert.deepEqual(
+    parseDaemonCliArgs(["--server-url", "http://localhost:3000", "--api-key", "sk_machine_x", "--computer-version", " "]),
+    { serverUrl: "http://localhost:3000", apiKey: "sk_machine_x" },
+  );
+  assert.deepEqual(
+    parseDaemonCliArgs(["--server-url", "http://localhost:3000", "--api-key", "sk_machine_x"]),
+    { serverUrl: "http://localhost:3000", apiKey: "sk_machine_x" },
+  );
 });
 
 test("readDaemonVersion accepts a Computer SEA build constant and ignores runtime env", () => {
@@ -654,10 +704,991 @@ test("DaemonCore refreshes one runtime usage provider and emits only the sanitiz
   }
 });
 
+test("#proj-raft-computer:#46: DaemonCore hands one provider-limit ledger service to the legacy host and its ledger to the OAR host", async () => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "slock-daemon-provider-limit-ledger-test-"));
+  const core = new DaemonCore({
+    serverUrl: "https://daemon.example.com",
+    apiKey: "sk_machine_test",
+    dataDir,
+    runtimeDetector: () => ({ ids: [], versions: {} }),
+    connectionOptions: { wsFactory: () => new FakeWebSocket() },
+  });
+  try {
+    type Service = import("./providerLimitLedgerService").ProviderLimitLedgerService;
+    const internal = core as unknown as {
+      providerLimitLedgerService: Service;
+      agentManager: { providerLimitLedgerService: Service };
+      agentHosts: { oar: { providerLimits: unknown } };
+    };
+    const service = internal.providerLimitLedgerService;
+    assert.equal(internal.agentManager.providerLimitLedgerService, service, "the legacy host's");
+    assert.equal(internal.agentHosts.oar.providerLimits, service.ledger, "the OAR host's");
+  } finally {
+    await core.stop();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("RFC 071 / task #1103: DaemonCore hands one server-start ledger service to the legacy host and the OAR host's launches", async () => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "slock-daemon-server-start-ledger-test-"));
+  const core = new DaemonCore({
+    serverUrl: "https://daemon.example.com",
+    apiKey: "sk_machine_test",
+    dataDir,
+    runtimeDetector: () => ({ ids: [], versions: {} }),
+    connectionOptions: { wsFactory: () => new FakeWebSocket() },
+  });
+  try {
+    type Service = import("./serverStartLedgerService").ServerStartLedgerService;
+    const internal = core as unknown as {
+      serverStartLedgerService: Service;
+      agentManager: { serverStartLedgerService: Service };
+      agentHosts: {
+        oar: { deps: { launches: { take(agentId: string): string[] } } };
+        deps: { serverWakes?: { take(agentId: string): { itemId: string } | undefined; restore(agentId: string, pending: { itemId: string }): void } };
+      };
+    };
+    const service = internal.serverStartLedgerService;
+    assert.equal(internal.agentManager.serverStartLedgerService, service, "the legacy host's");
+    // A launch core accepted is the one the OAR host's spawn takes.
+    assert.equal(service.noteServerStartAccepted("agent-1", "launch-1"), true);
+    assert.deepEqual(internal.agentHosts.oar.deps.launches.take("agent-1"), ["launch-1"], "the OAR host's");
+    assert.deepEqual(service.takeAcceptedLaunches("agent-1"), []);
+    // A server wake parked here is the one a start the router sends to the OAR host takes (and puts back on a hand-back).
+    service.requestRuntimeInstalledWake("agent-1", "cursor", "1.4.1");
+    const wakes = internal.agentHosts.deps.serverWakes!;
+    const taken = wakes.take("agent-1");
+    assert.match(taken?.itemId ?? "", /^runtime_installed:cursor:1\.4\.1:/, "the router's");
+    assert.equal(service.takePendingServerWake("agent-1"), undefined);
+    wakes.restore("agent-1", taken!);
+    assert.equal(service.takePendingServerWake("agent-1")?.itemId, taken!.itemId);
+  } finally {
+    await core.stop();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("DaemonCore hands one workspace service to the legacy host; a workspace either host holds is kept", async () => {
+  const rootDir = await mkdtemp(path.join(os.tmpdir(), "slock-daemon-agent-workspace-test-"));
+  const dataDir = path.join(rootDir, "agents");
+  const sockets: FakeWebSocket[] = [];
+  const agentId = "7c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f";
+  const core = new DaemonCore({
+    serverUrl: "https://daemon.example.com",
+    apiKey: "sk_machine_test",
+    dataDir,
+    runtimeDetector: () => ({ ids: [], versions: {} }),
+    connectionOptions: {
+      wsFactory: () => {
+        const socket = new FakeWebSocket();
+        sockets.push(socket);
+        return socket;
+      },
+    },
+  });
+  try {
+    type Service = import("./agentWorkspaceService").AgentWorkspaceService;
+    const internal = core as unknown as {
+      agentWorkspaceService: Service;
+      agentManager: { agentWorkspaceService: Service; holdsAgentStart(agentId: string): boolean };
+      agentHosts: { oar: { getRunningAgentIds(): string[] } };
+    };
+    const service = internal.agentWorkspaceService;
+    assert.equal(internal.agentManager.agentWorkspaceService, service, "the legacy host's");
+    const { OarSkillCatalog } = await import("./runtimeSkills/oarSkills");
+    assert.ok((service as unknown as { oarSkills: unknown }).oarSkills instanceof OarSkillCatalog, "skills from OAR's inventory");
+    await mkdir(path.join(dataDir, agentId), { recursive: true });
+    await writeFile(path.join(dataDir, agentId, "MEMORY.md"), "memory\n");
+    assert.deepEqual((await service.getFileTree(agentId)).map((file) => file.name), ["MEMORY.md"], "on core's agents directory");
+
+    core.start();
+    const socket = sockets[0]!;
+    socket.emitOpen();
+    const deleteResults = () => socket.sent.filter((msg): msg is Extract<MachineToServerMessage, { type: "machine:workspace:delete_result" }> =>
+      typeof msg === "object" && msg !== null && (msg as MachineToServerMessage).type === "machine:workspace:delete_result");
+
+    // The OAR host runs the agent: core's request keeps its workspace.
+    internal.agentHosts.oar.getRunningAgentIds = () => [agentId];
+    socket.emitServerMessage({ type: "machine:workspace:delete", directoryName: agentId } as ServerToMachineMessage);
+    await waitFor(() => deleteResults().length === 1, "the refused delete");
+    assert.equal(deleteResults()[0]?.success, false);
+    internal.agentHosts.oar.getRunningAgentIds = () => [];
+
+    // The legacy host holds the agent: the service asks it (bindHost).
+    const holdsAgentStart = internal.agentManager.holdsAgentStart;
+    internal.agentManager.holdsAgentStart = () => true;
+    assert.equal(await service.deleteWorkspaceDirectory(agentId), false, "the legacy host's agent");
+    internal.agentManager.holdsAgentStart = holdsAgentStart;
+
+    socket.emitServerMessage({ type: "machine:workspace:delete", directoryName: agentId } as ServerToMachineMessage);
+    await waitFor(() => deleteResults().length === 2, "the delete");
+    assert.equal(deleteResults()[1]?.success, true);
+    await assert.rejects(stat(path.join(dataDir, agentId)));
+  } finally {
+    await core.stop();
+    await rm(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("DaemonCore hands one transcript service to the legacy host; a session either host holds is read", async () => {
+  const rootDir = await mkdtemp(path.join(os.tmpdir(), "slock-daemon-agent-transcript-test-"));
+  const dataDir = path.join(rootDir, "agents");
+  const sockets: FakeWebSocket[] = [];
+  const legacyAgent = "7c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f";
+  const oarAgent = "8d3e4f5a-6b7c-4d8e-9f0a-1b2c3d4e5f6a";
+  const core = new DaemonCore({
+    serverUrl: "https://daemon.example.com",
+    apiKey: "sk_machine_test",
+    dataDir,
+    slockHome: rootDir,
+    runtimeDetector: () => ({ ids: [], versions: {} }),
+    connectionOptions: {
+      wsFactory: () => {
+        const socket = new FakeWebSocket();
+        sockets.push(socket);
+        return socket;
+      },
+    },
+  });
+  try {
+    type Service = import("./agentTranscriptService").AgentTranscriptService;
+    const internal = core as unknown as {
+      agentTranscriptService: Service;
+      agentManager: {
+        agentTranscriptService: Service;
+        lifecycleRecords: { setRestartSnapshot(agentId: string, snapshot: unknown): boolean };
+      };
+      agentHosts: { oar: { hostedSession(agentId: string): unknown } };
+    };
+    assert.equal(internal.agentManager.agentTranscriptService, internal.agentTranscriptService, "the legacy host's");
+
+    core.start();
+    const socket = sockets[0]!;
+    socket.emitOpen();
+    const results = () => socket.sent.filter((msg): msg is Extract<MachineToServerMessage, { type: "agent:diagnostic:session_transcript_result" }> =>
+      typeof msg === "object" && msg !== null && (msg as MachineToServerMessage).type === "agent:diagnostic:session_transcript_result");
+    const ask = async (agentId: string, requestId: string) => {
+      socket.emitServerMessage({ type: "agent:diagnostic:session_transcript", agentId, requestId } as ServerToMachineMessage);
+      await waitFor(() => results().some((result) => result.requestId === requestId), requestId);
+      return results().find((result) => result.requestId === requestId)!;
+    };
+
+    // The OAR host runs the agent: its session, through the legacy host's view of it (bindHost).
+    internal.agentHosts.oar.hostedSession = (agentId: string) => (agentId === oarAgent
+      ? { config: { name: "o", runtime: "claude", model: "sonnet" }, sessionId: "oar-session", launchId: "launch-1", processInstanceId: "pi-1" }
+      : null);
+    const oar = await ask(oarAgent, "req-oar");
+    assert.equal(oar.runtime, "claude");
+    assert.equal(oar.sessionId, "oar-session");
+
+    // The legacy host holds the agent (a restart snapshot).
+    internal.agentManager.lifecycleRecords.setRestartSnapshot(legacyAgent, { config: { name: "l", runtime: "claude", model: "sonnet" }, sessionId: "legacy-session" });
+    const legacy = await ask(legacyAgent, "req-legacy");
+    assert.equal(legacy.sessionId, "legacy-session");
+
+    // Neither holds it.
+    const none = await ask("9e4f5a6b-7c8d-4e9f-0a1b-2c3d4e5f6a7b", "req-none");
+    assert.equal(none.runtime, "unknown");
+    assert.equal((none as { reasonCode?: string }).reasonCode, "no_config_in_memory");
+  } finally {
+    await core.stop();
+    await rm(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("DaemonCore hands one reports service to the legacy host; a connect reports what either host holds", async () => {
+  const rootDir = await mkdtemp(path.join(os.tmpdir(), "slock-daemon-agent-reports-test-"));
+  const dataDir = path.join(rootDir, "agents");
+  const sockets: FakeWebSocket[] = [];
+  const legacyAgent = "7c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f";
+  const oarAgent = "8d3e4f5a-6b7c-4d8e-9f0a-1b2c3d4e5f6a";
+  const core = new DaemonCore({
+    serverUrl: "https://daemon.example.com",
+    apiKey: "sk_machine_test",
+    dataDir,
+    slockHome: rootDir,
+    runtimeDetector: () => ({ ids: [], versions: {} }),
+    connectionOptions: {
+      wsFactory: () => {
+        const socket = new FakeWebSocket();
+        sockets.push(socket);
+        return socket;
+      },
+    },
+  });
+  try {
+    type Service = import("./agentReportsService").AgentReportsService;
+    const internal = core as unknown as {
+      agentReportsService: Service;
+      agentManager: {
+        agentReportsService: Service;
+        lifecycleRecords: { setRestartSnapshot(agentId: string, snapshot: unknown): boolean };
+      };
+      agentHosts: { oar: { hostedSession(agentId: string): unknown; hostedAgentIds(): string[] } };
+    };
+    assert.equal(internal.agentManager.agentReportsService, internal.agentReportsService, "the legacy host's");
+
+    // The legacy host holds an idle agent (a restart snapshot); the OAR host runs another.
+    internal.agentManager.lifecycleRecords.setRestartSnapshot(legacyAgent, { config: { name: "l", runtime: "codex", model: "gpt-5" }, sessionId: "legacy-session", launchId: "launch-legacy" });
+    internal.agentHosts.oar.hostedSession = (agentId: string) => (agentId === oarAgent
+      ? { config: { name: "o", runtime: "claude", model: "sonnet" }, sessionId: "oar-session", launchId: "launch-oar", processInstanceId: "pi-oar" }
+      : null);
+    internal.agentHosts.oar.hostedAgentIds = () => [oarAgent];
+
+    core.start();
+    const socket = sockets[0]!;
+    socket.emitOpen();
+    type Sent = { type?: string; agentId?: string; sessionId?: string; launchId?: string; source?: string; facts?: { runtime?: string; model?: string } };
+    const sent = () => socket.sent as Sent[];
+    const profiles = () => sent().filter((msg) => msg.type === "agent:runtime_profile" && msg.source === "connect");
+    await waitFor(() => profiles().length === 2, "the connect's runtime profiles");
+    assert.deepEqual(profiles().map((msg) => [msg.agentId, msg.launchId, msg.facts?.runtime, msg.facts?.model]), [
+      [legacyAgent, "launch-legacy", "codex", "gpt-5"],
+      [oarAgent, "launch-oar", "claude", "sonnet"],
+    ], "the legacy host's idle agent, then the OAR host's session");
+    assert.deepEqual(
+      sent().filter((msg) => msg.type === "agent:session").map((msg) => [msg.agentId, msg.sessionId, msg.launchId]),
+      [[legacyAgent, "legacy-session", "launch-legacy"]],
+      "the legacy host's idle session is resynced",
+    );
+  } finally {
+    await core.stop();
+    await rm(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("DaemonCore hands one runtime profile service to the legacy host; both hosts' session pushes go out through it", async () => {
+  const rootDir = await mkdtemp(path.join(os.tmpdir(), "slock-daemon-runtime-profile-test-"));
+  const dataDir = path.join(rootDir, "agents");
+  const sockets: FakeWebSocket[] = [];
+  const legacyAgent = "7c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f";
+  const oarAgent = "8d3e4f5a-6b7c-4d8e-9f0a-1b2c3d4e5f6a";
+  const core = new DaemonCore({
+    serverUrl: "https://daemon.example.com",
+    apiKey: "sk_machine_test",
+    dataDir,
+    slockHome: rootDir,
+    runtimeDetector: () => ({ ids: [], versions: {} }),
+    connectionOptions: {
+      wsFactory: () => {
+        const socket = new FakeWebSocket();
+        sockets.push(socket);
+        return socket;
+      },
+    },
+  });
+  try {
+    type Service = import("./agentRuntimeProfileService").AgentRuntimeProfileService;
+    const internal = core as unknown as {
+      agentManager: {
+        agentRuntimeProfileService: Service;
+        lifecycleRecords: { setRestartSnapshot(agentId: string, snapshot: unknown): boolean };
+      };
+      agentHosts: { oar: { deps: { sendRuntimeProfileReport(agentId: string, session: unknown, source: "session_init" | "stop"): void } } };
+    };
+    const service = internal.agentManager.agentRuntimeProfileService;
+
+    core.start();
+    const socket = sockets[0]!;
+    socket.emitOpen();
+    type Sent = { type?: string; agentId?: string; launchId?: string; source?: string; facts?: { runtime?: string; model?: string; workspacePathRef?: { path?: string } } };
+    const pushes = () => (socket.sent as Sent[]).filter((msg) => msg.type === "agent:runtime_profile" && msg.source !== "connect");
+
+    // The OAR host's session start and stop: its dep is core's service.
+    const hosted = { config: { name: "o", runtime: "claude", model: "sonnet" }, sessionId: null, launchId: "launch-oar", processInstanceId: "pi-oar" };
+    internal.agentHosts.oar.deps.sendRuntimeProfileReport(oarAgent, hosted, "session_init");
+    internal.agentHosts.oar.deps.sendRuntimeProfileReport(oarAgent, hosted, "stop");
+    // The legacy host's agent (a restart snapshot), pushed by the legacy host through the same service.
+    internal.agentManager.lifecycleRecords.setRestartSnapshot(legacyAgent, { config: { name: "l", runtime: "codex", model: "gpt-5" }, sessionId: null, launchId: "launch-legacy" });
+    service.send(legacyAgent, "turn_end");
+
+    assert.deepEqual(pushes().map((msg) => [msg.agentId, msg.launchId, msg.facts?.runtime, msg.facts?.model, msg.source, msg.facts?.workspacePathRef?.path]), [
+      [oarAgent, "launch-oar", "claude", "sonnet", "session_init", path.join(dataDir, oarAgent)],
+      [oarAgent, "launch-oar", "claude", "sonnet", "stop", path.join(dataDir, oarAgent)],
+      [legacyAgent, "launch-legacy", "codex", "gpt-5", "turn_end", path.join(dataDir, legacyAgent)],
+    ]);
+  } finally {
+    await core.stop();
+    await rm(rootDir, { recursive: true, force: true });
+  }
+});
+
+// Feedback uploads from core's side (feedbackUploadService.ts): core creates
+// the service, hands it to the legacy host, and uses it itself for the
+// diagnostics bundle capability and target, the transcript outcome and the
+// agent event tail. Where the legacy host holds a different uploader that
+// throws, nothing goes through it.
+//
+// RED proof: read `configured` from the legacy host and the capability
+// assertion fails (it throws); take the diagnostics bundle's target, the
+// transcript outcome or the event tail from the legacy host and the request
+// gets no result or the upload records stay empty; stop handing core's
+// service to the legacy host and the identity assertion fails; set the
+// tracer or machine directory only through the legacy host and the
+// local-trace assertions fail.
+const FEEDBACK_SERVER_URL = "https://api.raft.build";
+
+/** The legacy host's own uploader: any upload through it throws. */
+function throwingFeedbackUploader(): FeedbackUploadService {
+  const uploader = new FeedbackUploadService({ serverUrl: "https://legacy.invalid", daemonApiKey: "sk_legacy", workerUrl: "https://legacy-worker.invalid" });
+  const refuse = () => { throw new Error("feedback upload went through the legacy host"); };
+  Object.defineProperty(uploader, "configured", { get: refuse });
+  uploader.target = refuse;
+  uploader.uploadTranscriptOutcome = refuse;
+  uploader.uploadAgentEventTail = refuse;
+  return uploader;
+}
+
+type FeedbackCoreInternal = {
+  feedbackUploadService: FeedbackUploadService;
+  agentManager: AgentProcessManager;
+  agentTranscriptService: Record<string, unknown>;
+  tracer: unknown;
+  machineLock: { machineDir: string } | null;
+};
+
+/** A legacy host built as core builds it, but holding its own uploader instead of core's. */
+function legacyHostWithFeedbackUploader(uploader: FeedbackUploadService): NonNullable<DaemonCoreOptions["agentManagerFactory"]> {
+  return (sendToServer, daemonApiKey, options) => new AgentProcessManager(sendToServer, daemonApiKey, {
+    ...options,
+    serverUrl: options?.serverUrl ?? FEEDBACK_SERVER_URL,
+    feedbackUploadService: uploader,
+  });
+}
+
+async function withFeedbackCore(
+  opts: { legacyUploader?: FeedbackUploadService; serverUrl?: string; localTrace?: boolean; exporter?: () => Promise<{ ok: false; code: "diagnostics_busy" }> },
+  fn: (ctx: { core: DaemonCore; internal: FeedbackCoreInternal; socket: () => FakeWebSocket }) => Promise<void>,
+): Promise<void> {
+  const root = await mkdtemp(path.join(os.tmpdir(), "raft-daemon-feedback-uploads-"));
+  let socket!: FakeWebSocket;
+  const legacyUploader = opts.legacyUploader;
+  const core = new DaemonCore({
+    serverUrl: opts.serverUrl ?? FEEDBACK_SERVER_URL,
+    apiKey: `sk_machine_feedback_${process.pid}`,
+    slockHome: root,
+    dataDir: path.join(root, "agents"),
+    machineStateDir: path.join(root, "machines"),
+    ...(opts.localTrace ? { localTrace: true } : {}),
+    ...(opts.exporter ? { exportComputerReportIssueDiagnostics: opts.exporter } : {}),
+    runtimeDetector: () => ({ ids: [], versions: {} }),
+    connectionOptions: { wsFactory: () => { socket = new FakeWebSocket(); return socket; } },
+    ...(legacyUploader ? { agentManagerFactory: legacyHostWithFeedbackUploader(legacyUploader) } : {}),
+  });
+  try {
+    await fn({ core, internal: core as unknown as FeedbackCoreInternal, socket: () => socket });
+  } finally {
+    await core.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+test("DaemonCore hands its feedback upload service to the legacy host; it signs with the server URL and the daemon key", async () => {
+  await withFeedbackCore({}, async ({ core, internal, socket }) => {
+    core.start();
+    socket().emitOpen();
+    const service = internal.feedbackUploadService;
+    assert.ok(service instanceof FeedbackUploadService);
+    assert.equal(feedbackUploadsOf(internal.agentManager), service, "one service for both");
+    const target = service.target();
+    assert.equal(target.serverUrl, FEEDBACK_SERVER_URL);
+    assert.equal(target.daemonApiKey, `sk_machine_feedback_${process.pid}`);
+    assert.equal(target.workerUrl, resolveMachineTraceUploadUrl(process.env, FEEDBACK_SERVER_URL, false));
+  });
+});
+
+test("DaemonCore feedback uploads without the legacy host's uploader: the capability, the diagnostics bundle, the transcript outcome and the event tail go through core's service", async () => {
+  const expectedWorkerUrl = resolveMachineTraceUploadUrl(process.env, FEEDBACK_SERVER_URL, false);
+  assert.ok(expectedWorkerUrl, "a Raft server has a default feedback upload receiver");
+  let packs = 0;
+  await withFeedbackCore({ legacyUploader: throwingFeedbackUploader(), exporter: async () => { packs += 1; return { ok: false, code: "diagnostics_busy" }; } }, async ({ core, internal, socket }) => {
+    assert.notEqual(feedbackUploadsOf(internal.agentManager), internal.feedbackUploadService);
+    internal.agentTranscriptService.collectFeedbackTranscript = async () => ({ reachable: true });
+    const outcomes: unknown[][] = [];
+    const tails: unknown[][] = [];
+    let resultSentBeforeUpload: boolean | null = null;
+    const results = () => (socket().sent as Array<Record<string, unknown>>).filter((frame) => frame.type === "agent:diagnostic:feedback_transcript_result");
+    internal.feedbackUploadService.uploadTranscriptOutcome = async (...args) => {
+      resultSentBeforeUpload = results().length === 1;
+      outcomes.push(args);
+      return "stored";
+    };
+    internal.feedbackUploadService.uploadAgentEventTail = async (...args) => {
+      tails.push(args);
+      return "not_attempted";
+    };
+
+    core.start();
+    socket().emitOpen();
+    await waitFor(() => (socket().sent as Array<Record<string, unknown>>).some((frame) => frame.type === "ready"), "ready");
+    const ready = (socket().sent as Array<Record<string, unknown>>).find((frame) => frame.type === "ready") as { capabilities?: string[] };
+    assert.equal(ready.capabilities?.includes(DAEMON_CAPABILITY_FEEDBACK_DIAGNOSTICS_BUNDLE), true, "core's service is configured");
+
+    socket().emitServerMessage({
+      type: "agent:diagnostic:feedback_transcript",
+      agentId: "agent-1",
+      feedbackReportId: "report-1",
+      requestId: "request-1",
+      feedbackReportGeneratedAt: "2026-11-27T08:00:00.000Z",
+      diagnosticsBundle: { scope: "full_bundle", from: "2026-11-27T07:00:00.000Z", to: "2026-11-27T08:01:00.000Z" },
+    } as ServerToMachineMessage);
+    await waitFor(() => results().length === 1 && outcomes.length === 1 && tails.length === 1, "result and uploads");
+
+    assert.equal(packs, 1, "the diagnostics bundle got core's target");
+    assert.equal(resultSentBeforeUpload, true, "the outcome is uploaded after the result frame");
+    assert.equal(outcomes[0]![0], "agent-1");
+    assert.equal(outcomes[0]![1], "report-1");
+    assert.equal(outcomes[0]![2], "request-1");
+    // The transcript request marks what will happen to the outcome object before it is uploaded.
+    assert.deepEqual(outcomes[0]![3], { reachable: true, outcomeObject: "attempt_after_result" });
+    assert.deepEqual(tails, [["agent-1", "report-1", "request-1", "2026-11-27T08:00:00.000Z"]]);
+  });
+});
+
+test("DaemonCore sets its feedback upload service's tracer and machine directory itself when the local trace starts", async () => {
+  // The local trace on, and no trace bundle uploader (nothing leaves the test).
+  const previous = { localTrace: process.env.SLOCK_DAEMON_LOCAL_TRACE, uploadDisabled: process.env.SLOCK_DAEMON_TRACE_UPLOAD_DISABLED };
+  delete process.env.SLOCK_DAEMON_LOCAL_TRACE;
+  process.env.SLOCK_DAEMON_TRACE_UPLOAD_DISABLED = "1";
+  try {
+    await withFeedbackCore({ legacyUploader: throwingFeedbackUploader(), serverUrl: "https://daemon.example.com", localTrace: true }, async ({ core, internal, socket }) => {
+      const service = internal.feedbackUploadService as unknown as { machineDir: string | null };
+      assert.equal(service.machineDir, null);
+      core.start();
+      socket().emitOpen();
+      await waitFor(() => internal.machineLock != null && service.machineDir != null, "machine lock and machine directory");
+      assert.equal(service.machineDir, internal.machineLock!.machineDir);
+      assert.equal(internal.feedbackUploadService.target().tracer, internal.tracer);
+    });
+  } finally {
+    if (previous.localTrace === undefined) delete process.env.SLOCK_DAEMON_LOCAL_TRACE;
+    else process.env.SLOCK_DAEMON_LOCAL_TRACE = previous.localTrace;
+    if (previous.uploadDisabled === undefined) delete process.env.SLOCK_DAEMON_TRACE_UPLOAD_DISABLED;
+    else process.env.SLOCK_DAEMON_TRACE_UPLOAD_DISABLED = previous.uploadDisabled;
+  }
+});
+
+// View Context from core's side (agentContextView/agentContextViewService.ts):
+// core creates the service and hands it to the legacy host, which binds what
+// it knows of the agents; core reports availability after each ready and
+// hands it the OAR host's sessions and sends itself. Where the legacy host
+// holds a different context view whose every entry point throws, nothing
+// goes through it.
+//
+// RED proof: report the ready's availability through the legacy host's
+// context view and the ready trigger never reaches core's service (the
+// stand-in throws); send the OAR host's session start or send through it and
+// the calls throw and core's service records none; stop handing core's
+// service to the legacy host and the identity and binding assertions fail.
+const CONTEXT_VIEW_SERVER_URL = "https://daemon.example.com";
+
+/** The legacy host's own context view: every entry point core or the OAR host might use throws. */
+function throwingContextView(raftHome: string): AgentContextViewService {
+  const refuse = () => { throw new Error("View Context went through the legacy host"); };
+  const contextView = new AgentContextViewService({
+    raftHome,
+    connectedServerId: () => null,
+    serverUrl: "https://legacy.invalid",
+    apiKey: "sk_legacy",
+    fetchImpl: refuse,
+    sendToServer: refuse,
+    recordTrace: () => {},
+  });
+  contextView.reportAllRunning = refuse;
+  contextView.onHostedSessionStart = refuse;
+  contextView.onMessageCommitted = refuse;
+  return contextView;
+}
+
+type ContextViewCoreInternal = {
+  agentContextViewService: AgentContextViewService;
+  agentManager: AgentProcessManager;
+  agentHosts: {
+    oar: {
+      deps: {
+        contextView?: {
+          sessionStarted(agentId: string, session: HostedAgentSession, enabled: boolean): void;
+          messageCommitted(agentId: string, input: { messageId: string; route: "send" | "task_reply" }): void;
+        };
+      };
+    };
+  };
+};
+
+async function withContextViewCore(
+  opts: { legacyContextView?: (raftHome: string) => AgentContextViewService },
+  fn: (ctx: { core: DaemonCore; internal: ContextViewCoreInternal; socket: () => FakeWebSocket }) => Promise<void>,
+): Promise<void> {
+  const root = await mkdtemp(path.join(os.tmpdir(), "raft-daemon-context-view-"));
+  let socket!: FakeWebSocket;
+  const legacyContextView = opts.legacyContextView?.(root);
+  const core = new DaemonCore({
+    serverUrl: CONTEXT_VIEW_SERVER_URL,
+    apiKey: "sk_machine_test",
+    slockHome: root,
+    dataDir: path.join(root, "agents"),
+    machineStateDir: path.join(root, "machines"),
+    runtimeDetector: () => ({ ids: [], versions: {} }),
+    connectionOptions: { wsFactory: () => { socket = new FakeWebSocket(); return socket; } },
+    ...(legacyContextView
+      ? {
+          agentManagerFactory: (sendToServer, daemonApiKey, options) => new AgentProcessManager(sendToServer, daemonApiKey, {
+            ...options,
+            serverUrl: options?.serverUrl ?? CONTEXT_VIEW_SERVER_URL,
+            agentContextViewService: legacyContextView,
+          }),
+        } satisfies Pick<DaemonCoreOptions, "agentManagerFactory">
+      : {}),
+  });
+  try {
+    await fn({ core, internal: core as unknown as ContextViewCoreInternal, socket: () => socket });
+  } finally {
+    await core.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+const contextViewSession = (): HostedAgentSession => ({
+  config: { ...makeConfig({ sessionId: "session-vc", runtimeContext: { serverId: "srv_vc" } as AgentConfig["runtimeContext"] }), runtimeHost: "oar" as const },
+  sessionId: "session-vc",
+  launchId: "launch-vc",
+  processInstanceId: "pi-vc",
+});
+
+test("DaemonCore hands its View Context service to the legacy host, which binds what it knows of the agents", async () => {
+  await withContextViewCore({}, async ({ internal }) => {
+    const service = internal.agentContextViewService;
+    assert.ok(service instanceof AgentContextViewService);
+    assert.equal(contextViewOf(internal.agentManager), service, "one service for both");
+    // An OAR session reaches core's service, and the legacy host's facts (bound to it) read it once it ended.
+    const session = contextViewSession();
+    internal.agentHosts.oar.deps.contextView!.sessionStarted("agent-vc", session, false);
+    assert.equal(service.lastHostedSession("agent-vc"), session);
+    assert.deepEqual(service.lastHostedAgentIds(), ["agent-vc"]);
+    const facts = (internal.agentManager as unknown as { contextViewAgentFacts(agentId: string): { runtime: string | null; serverId: string | null; sessionId: string | null; running: boolean } })
+      .contextViewAgentFacts("agent-vc");
+    assert.deepEqual([facts.runtime, facts.serverId, facts.sessionId, facts.running], ["claude", "srv_vc", "session-vc", false]);
+  });
+});
+
+test("DaemonCore View Context without the legacy host's: the ready's availability, the OAR host's session starts and sends go through core's service", async () => {
+  await withContextViewCore({ legacyContextView: throwingContextView }, async ({ core, internal, socket }) => {
+    const service = internal.agentContextViewService;
+    assert.notEqual(contextViewOf(internal.agentManager), service);
+    const triggers: string[] = [];
+    const starts: unknown[][] = [];
+    const commits: unknown[][] = [];
+    service.reportAllRunning = (trigger) => { triggers.push(trigger); };
+    service.onHostedSessionStart = (...args) => { starts.push(args); };
+    service.onMessageCommitted = (...args) => { commits.push(args); };
+
+    core.start();
+    socket().emitOpen();
+    // A pending ready may come before the one with the inventory: each is followed by the report.
+    await waitFor(() => triggers.length > 0, "availability after the ready");
+    assert.ok((socket().sent as Array<Record<string, unknown>>).some((frame) => frame.type === "ready"));
+    assert.ok(triggers.every((trigger) => trigger === "ready"), "availability after the ready, through core's service");
+
+    const session = contextViewSession();
+    const oarContextView = internal.agentHosts.oar.deps.contextView!;
+    oarContextView.sessionStarted("agent-vc", session, true);
+    oarContextView.messageCommitted("agent-vc", { messageId: "m-vc", route: "task_reply" });
+    assert.deepEqual(starts, [["agent-vc", session, true]]);
+    assert.deepEqual(commits, [["agent-vc", "m-vc", "task_reply"]]);
+  });
+});
+
+// Start acceptance from core's side (serverStartLedgerService.ts): core sets
+// the connection epoch from `machine:context` on its server-start ledger,
+// checks a start's claim against it, and reports the failures of starts it
+// refused itself through it. The legacy host checks its own starts' claims
+// and shows a remembered failure again through the same ledger, which core
+// hands it. Where the legacy host holds a different ledger whose epoch and
+// failure entry points throw, nothing goes through it.
+//
+// RED proof: set the epoch on the legacy host (or its ledger) instead of
+// core's and core's ledger stays on null, so the claimed start is not
+// refused; check the claim through the legacy host's ledger and the stand-in
+// throws (the start then fails `start_rejected`, not `stale_dispatch`);
+// report the admission refusal's failure through it and no status or
+// activity reaches core's ledger's channel; stop handing core's ledger to the
+// legacy host and the identity and legacy claim assertions fail.
+const START_LEDGER_SERVER_URL = "https://daemon.example.com";
+
+/** The legacy host's own server-start ledger: the epoch and failure entry points core or the OAR host might use throw. */
+function throwingServerStartLedger(): ServerStartLedgerService {
+  const refuse = () => { throw new Error("start acceptance went through the legacy host"); };
+  const ledger = new ServerStartLedgerService();
+  ledger.setConnectionEpochId = refuse;
+  ledger.isStaleClaim = refuse;
+  ledger.reportStartFailure = refuse;
+  ledger.resendStartFailure = refuse;
+  Object.defineProperty(ledger, "currentConnectionEpochId", { get: refuse });
+  return ledger;
+}
+
+type StartLedgerCoreInternal = {
+  serverStartLedgerService: ServerStartLedgerService;
+  agentManager: AgentProcessManager;
+  agentHosts: { oar: { deps: { isStaleClaim(claimed: string | null): boolean } } };
+};
+
+async function withStartLedgerCore(
+  opts: { legacyLedger?: () => ServerStartLedgerService },
+  fn: (ctx: { core: DaemonCore; internal: StartLedgerCoreInternal; socket: () => FakeWebSocket }) => Promise<void>,
+): Promise<void> {
+  const root = await mkdtemp(path.join(os.tmpdir(), "raft-daemon-start-ledger-"));
+  let socket!: FakeWebSocket;
+  const legacyLedger = opts.legacyLedger?.();
+  const core = new DaemonCore({
+    serverUrl: START_LEDGER_SERVER_URL,
+    apiKey: "sk_machine_test",
+    slockHome: root,
+    dataDir: path.join(root, "agents"),
+    machineStateDir: path.join(root, "machines"),
+    runtimeDetector: () => ({ ids: [], versions: {} }),
+    connectionOptions: { wsFactory: () => { socket = new FakeWebSocket(); return socket; } },
+    ...(legacyLedger
+      ? {
+          // Deliberately not core's ledger: core's is then unbound (see agentManagerFactory), and the test binds it.
+          agentManagerFactory: (sendToServer, daemonApiKey, options) => new AgentProcessManager(sendToServer, daemonApiKey, {
+            ...options,
+            serverUrl: options?.serverUrl ?? START_LEDGER_SERVER_URL,
+            serverStartLedgerService: legacyLedger,
+          }),
+        } satisfies Pick<DaemonCoreOptions, "agentManagerFactory">
+      : {}),
+  });
+  try {
+    await fn({ core, internal: core as unknown as StartLedgerCoreInternal, socket: () => socket });
+  } finally {
+    await core.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+/** Opens an acking server and sends a `machine:context` naming `connectionEpochId`; resolves once `ready` went out. */
+async function connectWithEpoch(core: DaemonCore, socket: () => FakeWebSocket, connectionEpochId: string): Promise<void> {
+  core.start();
+  openAckingServer(socket());
+  socket().emitServerMessage({
+    type: "machine:context",
+    machineId: "machine-test",
+    serverId: "server-test",
+    capabilities: [SERVER_CAPABILITY_RUNTIME_OUTCOME_ACK_V1, SERVER_CAPABILITY_START_SPAWN_ERROR_V1],
+    connectionEpochId,
+  });
+  await waitFor(() => socket().sent.some((msg) => (msg as { type?: string }).type === "ready"), "ready");
+}
+
+test("DaemonCore sets the connection epoch on the server-start ledger it hands the legacy host; both hosts check claims against it", async () => {
+  await withStartLedgerCore({}, async ({ core, internal, socket }) => {
+    const service = internal.serverStartLedgerService;
+    assert.ok(service instanceof ServerStartLedgerService);
+    assert.equal(serverStartsOf(internal.agentManager), service, "one ledger for both");
+    await connectWithEpoch(core, socket, "epoch-B");
+    assert.equal(service.currentConnectionEpochId, "epoch-B");
+    const legacy = internal.agentManager as unknown as { isStaleClaim(claimed: string | null): boolean };
+    assert.equal(legacy.isStaleClaim("epoch-A"), true, "the legacy host's claim check");
+    assert.equal(legacy.isStaleClaim("epoch-B"), false);
+    assert.equal(internal.agentHosts.oar.deps.isStaleClaim("epoch-A"), true, "the OAR host's claim check");
+    assert.equal(internal.agentHosts.oar.deps.isStaleClaim(null), false);
+  });
+});
+
+test("DaemonCore start acceptance without the legacy host's ledger: the epoch, a stale claim and a refused start's failure go through core's", async () => {
+  await withStartLedgerCore({ legacyLedger: throwingServerStartLedger }, async ({ core, internal, socket }) => {
+    const service = internal.serverStartLedgerService;
+    assert.notEqual(serverStartsOf(internal.agentManager), service);
+    // Nothing binds core's ledger here (the legacy host bound its own): record its channel.
+    const sent: MachineToServerMessage[] = [];
+    const statuses: Array<[string, string | null]> = [];
+    service.bindHost({
+      send: (msg) => { sent.push(msg); },
+      daemonInstanceId: () => "daemon-core",
+      nextClientSeq: () => 1,
+      now: () => 0,
+      serverConnected: () => true,
+      recordEvent: () => {},
+      sendInactiveStatus: (agentId, launchId) => { statuses.push([agentId, launchId]); },
+    });
+    const outcomes = () => sent
+      .filter((msg): msg is Extract<MachineToServerMessage, { type: "agent:start:outcome" }> => msg.type === "agent:start:outcome")
+      .map((msg) => [msg.agentId, msg.launchId, msg.result]);
+    const activities = () => sent.filter((msg): msg is Extract<MachineToServerMessage, { type: "agent:activity" }> => msg.type === "agent:activity");
+
+    await connectWithEpoch(core, socket, "epoch-B");
+    assert.equal(service.currentConnectionEpochId, "epoch-B", "set on core's ledger");
+    assert.equal(internal.agentHosts.oar.deps.isStaleClaim("epoch-A"), true, "the OAR host checks against core's ledger");
+
+    // An automatic start claimed against an earlier connection: refused by core at once.
+    socket().emitServerMessage({
+      type: "agent:start",
+      agentId: "agent-stale",
+      launchId: "launch-stale",
+      config: makeConfig(),
+      connectionEpochId: "epoch-A",
+    });
+    await waitFor(() => outcomes().length === 1, "the stale start's result");
+    assert.deepEqual(outcomes(), [["agent-stale", "launch-stale", { kind: "not_spawned", reason: "stale_dispatch" }]]);
+    assert.deepEqual(statuses, [], "a stale start is not a start failure");
+
+    // A start core refuses itself (admission full: 32 launches of the agent still wait for a result).
+    for (let i = 0; i < 32; i += 1) assert.equal(service.noteServerStartAccepted("agent-full", `launch-${i}`), true);
+    socket().emitServerMessage({
+      type: "agent:start",
+      agentId: "agent-full",
+      launchId: "launch-full",
+      config: makeConfig({ model: "m-full" }),
+    });
+    await waitFor(() => activities().length === 1, "the refused start's failure activity");
+    assert.deepEqual(outcomes()[1], ["agent-full", "launch-full", { kind: "not_spawned", reason: "admission_full" }]);
+    assert.deepEqual(statuses, [["agent-full", "launch-full"]]);
+    const [activity] = activities();
+    assert.equal(activity!.agentId, "agent-full");
+    assert.equal(activity!.launchId, "launch-full");
+    assert.equal(activity!.detailKind, "runtime_unavailable");
+    const expected = classifySpawnFailure(new Error("Too many starts are still waiting for a result on this agent"));
+    assert.equal(activity!.spawnFailure?.reason, expected.reason);
+    assert.equal(activity!.detail, expected.userMessage);
+    assert.equal(service.lastStartFailure("agent-full")?.launchId, "launch-full", "remembered on core's ledger");
+  });
+});
+
+// Load and quota from core's side: the process memory sample's running agents
+// (`runningAgentLoad`) and the Cleaner's provider quota read
+// (`cleanerProviderQuota`) go through what core creates and hands the legacy
+// host: the session state, which the legacy host binds its count of agents
+// running in process to (Track A, session-state step; it was on the runtime
+// process ledger service before), and the provider-limit ledger service,
+// whose quota store the legacy host observes Claude's rate_limit_event into.
+// Where the legacy host holds a different session state and service whose
+// load and quota reads throw, nothing goes through them.
+//
+// RED proof: read the in-process count or the quota through the legacy host
+// (or what it holds) and the stand-ins throw; stop handing core's session
+// state or service to the legacy host and the identity assertions fail, and
+// the legacy host's count and reading never reach core's reads.
+const LOAD_QUOTA_SERVER_URL = "https://daemon.example.com";
+
+type LoadQuotaCoreInternal = {
+  sessionState: AgentSessionState;
+  providerLimitLedgerService: ProviderLimitLedgerService;
+  agentManager: AgentProcessManager;
+  cleanerProviderQuota(agentId: string): { state: string; utilization?: number } | undefined;
+  runningAgentLoad(): { agents_running: number; agents_in_process: number };
+};
+
+/** Puts stand-in running agents (only what the in-process count reads) on the legacy host; returns their removal. */
+function putLegacyAgents(manager: AgentProcessManager, transports: Record<string, "sdk" | "child_process">): () => void {
+  const agents = (manager as unknown as { agents: Map<string, unknown> }).agents;
+  for (const [agentId, transport] of Object.entries(transports)) agents.set(agentId, { runtime: { descriptor: { transport } } });
+  return () => { for (const agentId of Object.keys(transports)) agents.delete(agentId); };
+}
+
+async function withLoadQuotaCore(
+  opts: {
+    legacyServices?: (dataDir: string) => { sessionState: AgentSessionState; providerLimitLedgerService: ProviderLimitLedgerService };
+    defaultAgentEnvVarsProvider?: DaemonCoreOptions["defaultAgentEnvVarsProvider"];
+  },
+  fn: (ctx: { internal: LoadQuotaCoreInternal }) => Promise<void>,
+): Promise<void> {
+  const root = await mkdtemp(path.join(os.tmpdir(), "raft-daemon-load-quota-"));
+  const legacyServices = opts.legacyServices?.(path.join(root, "legacy-agents"));
+  const core = new DaemonCore({
+    serverUrl: LOAD_QUOTA_SERVER_URL,
+    apiKey: "sk_machine_test",
+    slockHome: root,
+    dataDir: path.join(root, "agents"),
+    machineStateDir: path.join(root, "machines"),
+    runtimeDetector: () => ({ ids: [], versions: {} }),
+    connectionOptions: { wsFactory: () => new FakeWebSocket() },
+    ...(opts.defaultAgentEnvVarsProvider ? { defaultAgentEnvVarsProvider: opts.defaultAgentEnvVarsProvider } : {}),
+    ...(legacyServices
+      ? {
+          // Deliberately not core's: core's are then unbound (see agentManagerFactory), and the test binds them.
+          agentManagerFactory: (sendToServer, daemonApiKey, options) => new AgentProcessManager(sendToServer, daemonApiKey, {
+            ...options,
+            serverUrl: options?.serverUrl ?? LOAD_QUOTA_SERVER_URL,
+            ...legacyServices,
+          }),
+        } satisfies Pick<DaemonCoreOptions, "agentManagerFactory">
+      : {}),
+  });
+  try {
+    await fn({ internal: core as unknown as LoadQuotaCoreInternal });
+  } finally {
+    await core.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+test("DaemonCore reads running load and provider quota through what it hands the legacy host", async () => {
+  await withLoadQuotaCore({}, async ({ internal }) => {
+    const manager = internal.agentManager;
+    assert.equal(providerLimitsOf(manager), internal.providerLimitLedgerService, "one provider-limit ledger service for both");
+    assert.equal(sessionStateOf(manager), internal.sessionState, "one session state for both");
+    assert.deepEqual(internal.runningAgentLoad(), { agents_running: 0, agents_in_process: 0 });
+    const removeAgents = putLegacyAgents(manager, { "agent-sdk": "sdk", "agent-child": "child_process" });
+    try {
+      assert.deepEqual(internal.runningAgentLoad(), { agents_running: 2, agents_in_process: 1 }, "the legacy host's count, bound to core's session state");
+    } finally {
+      removeAgents();
+    }
+
+    assert.equal(internal.cleanerProviderQuota("agent-q"), undefined, "no reading");
+    // What the legacy host does with Claude's rate_limit_event.
+    providerLimitsOf(manager).providerQuota.observe("agent-q", "claude", { status: "allowed_warning", utilization: 0.94, rateLimitType: "seven_day" });
+    assert.deepEqual(internal.cleanerProviderQuota("agent-q"), { state: "near_exhausted", utilization: 0.94 });
+  });
+});
+
+test("DaemonCore running load and provider quota without the legacy host's: both go through core's", async () => {
+  const refuse = () => { throw new Error("load or quota went through the legacy host"); };
+  await withLoadQuotaCore({
+    legacyServices: (dataDir) => {
+      const sessionState = new AgentSessionState({ dataDir });
+      sessionState.inProcessAgentCount = refuse;
+      const providerLimitLedgerService = new ProviderLimitLedgerService({ sticky: new StickyFailureRecords() });
+      providerLimitLedgerService.quotaFor = refuse;
+      providerLimitLedgerService.providerQuota.quotaFor = refuse;
+      providerLimitLedgerService.providerQuota.reading = refuse;
+      return { sessionState, providerLimitLedgerService };
+    },
+  }, async ({ internal }) => {
+    const manager = internal.agentManager;
+    assert.notEqual(providerLimitsOf(manager), internal.providerLimitLedgerService);
+    assert.notEqual(sessionStateOf(manager), internal.sessionState);
+    // Nothing binds core's session state here (the legacy host bound its own): bind a count.
+    internal.sessionState.bindHost(standInSessionHost({ inProcessAgentCount: () => 3 }));
+    assert.deepEqual(internal.runningAgentLoad(), { agents_running: 0, agents_in_process: 3 });
+
+    internal.providerLimitLedgerService.providerQuota.observe("agent-q", "claude", { status: "rejected", rateLimitType: "five_hour" });
+    assert.deepEqual(internal.cleanerProviderQuota("agent-q"), { state: "exhausted" });
+  });
+});
+
+/** A host for a session state nothing else binds (tests): unused parts throw. */
+function standInSessionHost(overrides: Partial<AgentSessionHost>): AgentSessionHost {
+  const unused = (part: string) => () => { throw new Error(`stand-in session host: ${part} not expected`); };
+  return {
+    serverUrl: unused("serverUrl"),
+    defaultAgentEnvVars: null,
+    ensureRunnerCredential: unused("ensureRunnerCredential"),
+    recordEvent: unused("recordEvent"),
+    inProcessAgentCount: unused("inProcessAgentCount"),
+    reportSpecHandbackDeadline: unused("reportSpecHandbackDeadline"),
+    ...overrides,
+  };
+}
+
+// Session state from core's side (Track A, session-state step): the spawn
+// config the OAR host launches with (`buildSpawnConfig`) and the spec
+// handbacks it marks (`specHandbacks`) are the session state's core creates
+// and hands the legacy host, which binds its own part (the server URL and env
+// defaults it was built with, its runner credential mint, its events, its
+// deadline report). Where the legacy host holds a different session state
+// whose spawn config and handbacks throw, nothing goes through it.
+//
+// RED proof: wire the OAR host's `buildSpawnConfig` or `specHandbacks`
+// through the legacy host (or what it holds) and the stand-ins throw or the
+// identity assertions fail; stop handing core's session state to the legacy
+// host and the shared test's server URL and env defaults are not applied
+// (the host bound its own); drop the deadline binding and no report comes.
+type SessionStateOarHost = {
+  specHandbacks: SpecHandbacks;
+  deps: { buildSpawnConfig(agentId: string, config: AgentConfig): Promise<AgentConfig> };
+};
+
+function oarHostOf(internal: LoadQuotaCoreInternal): SessionStateOarHost {
+  const oar = (internal as unknown as { agentHosts: { oar?: SessionStateOarHost } }).agentHosts.oar;
+  assert.ok(oar, "the OAR host is wired");
+  return oar;
+}
+
+test("DaemonCore hands one session state to both hosts: the OAR host's spawn config and handbacks are its, bound to the legacy host", async () => {
+  await withLoadQuotaCore({
+    defaultAgentEnvVarsProvider: async () => ({ MACHINE_DEFAULT: "1", AGENT_VAR: "machine" }),
+  }, async ({ internal }) => {
+    const manager = internal.agentManager;
+    const oarHost = oarHostOf(internal);
+    assert.equal(sessionStateOf(manager), internal.sessionState, "one session state for both");
+    assert.equal(oarHost.specHandbacks, internal.sessionState.specHandbacks, "the OAR host marks its handbacks in core's");
+
+    // A config that carries its credential: no mint. The legacy host's bound
+    // server URL and env defaults apply (the agent's own env vars win).
+    const built = await oarHost.deps.buildSpawnConfig("agent-1", makeConfig({
+      serverUrl: "https://elsewhere.example.com",
+      envVars: { AGENT_VAR: "agent" },
+    }));
+    assert.equal(built.serverUrl, LOAD_QUOTA_SERVER_URL);
+    assert.equal(built.agentCredentialKey, "sk_agent_existing");
+    assert.deepEqual(built.envVars, { MACHINE_DEFAULT: "1", AGENT_VAR: "agent" });
+  });
+});
+
+test("DaemonCore session state without the legacy host's: the OAR host's spawn config and handbacks go through core's", async () => {
+  const refuse = () => { throw new Error("session state went through the legacy host"); };
+  let legacyHandbacks: SpecHandbacks | null = null;
+  await withLoadQuotaCore({
+    legacyServices: (dataDir) => {
+      const sessionState = new AgentSessionState({ dataDir });
+      sessionState.buildSpawnConfig = refuse;
+      for (const method of ["mark", "park", "has", "awaitingStart", "armDeadline", "forget"] as const) {
+        (sessionState.specHandbacks as unknown as Record<string, unknown>)[method] = refuse;
+      }
+      legacyHandbacks = sessionState.specHandbacks;
+      return { sessionState, providerLimitLedgerService: new ProviderLimitLedgerService({ sticky: new StickyFailureRecords() }) };
+    },
+  }, async ({ internal }) => {
+    const oarHost = oarHostOf(internal);
+    assert.notEqual(sessionStateOf(internal.agentManager), internal.sessionState);
+    assert.equal(oarHost.specHandbacks, internal.sessionState.specHandbacks);
+    assert.notEqual(oarHost.specHandbacks, legacyHandbacks);
+
+    // Nothing binds core's session state here (the legacy host bound its own): bind a host.
+    const events: Array<{ name: string; attrs: Record<string, unknown>; status: string }> = [];
+    const mints: string[] = [];
+    const deadlines: string[] = [];
+    internal.sessionState.bindHost(standInSessionHost({
+      serverUrl: () => "https://bound.example.com",
+      ensureRunnerCredential: async (agentId, config) => {
+        mints.push(agentId);
+        return { ...config, agentCredentialKey: "sk_agent_minted", agentCredentialId: "cred-minted" };
+      },
+      recordEvent: (name, attrs, status) => { events.push({ name, attrs, status }); },
+      specHandbackDeadlineMs: 1,
+      reportSpecHandbackDeadline: (agentId) => { deadlines.push(agentId); },
+    }));
+
+    const built = await oarHost.deps.buildSpawnConfig("agent-1", makeConfig({
+      agentCredentialKey: null,
+      envVars: { RUBYOPT: "-rsomething" },
+    }));
+    assert.deepEqual(mints, ["agent-1"]);
+    assert.equal(built.serverUrl, "https://bound.example.com");
+    assert.equal(built.agentCredentialKey, "sk_agent_minted");
+    assert.equal(built.agentCredentialId, "cred-minted");
+    assert.deepEqual(events, [{
+      name: "daemon.agent.spawn.risky_variables",
+      attrs: { agentId: "agent-1", runtime: "claude", risky_variable_names: "RUBYOPT", invalid_variable_name_count: 0 },
+      status: "ok",
+    }]);
+
+    // A handback the OAR host marks: its deadline is reported through the bound host.
+    oarHost.specHandbacks.mark("agent-h");
+    assert.equal(internal.sessionState.specHandbacks.has("agent-h"), true);
+    oarHost.specHandbacks.armDeadline("agent-h");
+    await waitFor(() => deadlines.length > 0, "the handback deadline report");
+    assert.deepEqual(deadlines, ["agent-h"]);
+    assert.equal(internal.sessionState.specHandbacks.has("agent-h"), false, "the deadline ends the handback");
+  });
+});
+
 test("DaemonCore passes a refresh's accountHomes to the collector (allowed env only) and traces folder counts; without them, the provider alone", async () => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "slock-daemon-runtime-usage-folders-test-"));
   const sockets: FakeWebSocket[] = [];
-  const calls: Array<{ provider: RuntimeAccountUsageProvider; args: number; accountHomes?: unknown }> = [];
+  const calls: Array<{ provider: RuntimeAccountUsageProvider; args: number; accountHomes?: unknown; allowPrintMode?: boolean }> = [];
   const { sink, tracer, traceId } = makeDeterministicTracer();
   const snapshot: RuntimeAccountUsageSnapshot = {
     protocolVersion: 2,
@@ -678,7 +1709,12 @@ test("DaemonCore passes a refresh's accountHomes to the collector (allowed env o
     runtimeDetector: () => ({ ids: [], versions: {} }),
     runtimeAccountUsageCollector: async (...args) => {
       const [provider, request] = args;
-      calls.push({ provider, args: args.length, ...(request ? { accountHomes: request.accountHomes } : {}) });
+      calls.push({
+        provider,
+        args: args.length,
+        ...(request?.accountHomes !== undefined ? { accountHomes: request.accountHomes } : {}),
+        ...(request?.allowPrintMode !== undefined ? { allowPrintMode: request.allowPrintMode } : {}),
+      });
       request?.onFolders?.({ folders: 1, dropped: 2 });
       return snapshot;
     },
@@ -705,12 +1741,15 @@ test("DaemonCore passes a refresh's accountHomes to the collector (allowed env o
       accountHomes: [{ agentIds: ["agent-1"], env: { CODEX_HOME: "/srv/a", PATH: "/evil" } }],
     });
     await waitFor(() => snapshots(socket).length === 1, "folder snapshot");
-    socket.emitServerMessage({ type: "machine:runtime_account_usage:refresh", requestId: "usage-folders-2", provider: "codex", reason: "manual" });
+    socket.emitServerMessage({ type: "machine:runtime_account_usage:refresh", requestId: "usage-folders-2", provider: "codex", reason: "stale_or_missing" });
     await waitFor(() => snapshots(socket).length === 2, "plain snapshot");
+    socket.emitServerMessage({ type: "machine:runtime_account_usage:refresh", requestId: "usage-folders-3", provider: "antigravity", reason: "manual" });
+    await waitFor(() => snapshots(socket).length === 3, "manual snapshot");
 
     assert.deepEqual(calls, [
       { provider: "codex", args: 2, accountHomes: [{ agentIds: ["agent-1"], env: { CODEX_HOME: "/srv/a" } }] },
       { provider: "codex", args: 1 },
+      { provider: "antigravity", args: 1 },
     ]);
     const traces = traceRows(sink, traceId).filter((candidate) => candidate.name === "daemon.runtime_account_usage.refresh");
     assert.equal(traces[0]?.attrs?.account_folder_count, 1);
@@ -741,8 +1780,9 @@ describe("DaemonCore limit reset", () => {
       redeemer?: RuntimeLimitResetRedeemer;
       reader?: RuntimeLimitResetsReader;
       platform?: NodeJS.Platform;
+      runtimeInstallHost?: RuntimeInstallHost;
     },
-    run: (input: { socket: FakeWebSocket; events: string[]; traceRows: () => Array<{ name: string; attrs?: Record<string, unknown> }> }) => Promise<void>,
+    run: (input: { core: DaemonCore; socket: FakeWebSocket; events: string[]; traceRows: () => Array<{ name: string; attrs?: Record<string, unknown> }> }) => Promise<void>,
   ) {
     const dataDir = await mkdtemp(path.join(os.tmpdir(), "slock-daemon-limit-reset-test-"));
     const sockets: FakeWebSocket[] = [];
@@ -767,6 +1807,7 @@ describe("DaemonCore limit reset", () => {
       ...(options.redeemer ? { runtimeLimitResetRedeemer: options.redeemer } : {}),
       ...(options.reader ? { runtimeLimitResetsReader: options.reader } : {}),
       ...(options.platform ? { platform: options.platform } : {}),
+      ...(options.runtimeInstallHost ? { runtimeInstallHost: options.runtimeInstallHost } : {}),
       connectionOptions: { wsFactory: () => { const socket = new FakeWebSocket(); sockets.push(socket); return socket; } },
     });
     try {
@@ -774,7 +1815,7 @@ describe("DaemonCore limit reset", () => {
       const socket = sockets[0]!;
       socket.emitOpen({ machineContext: false });
       socket.emitServerMessage({ type: "machine:context", machineId: "machine-test", serverId: "server-test", capabilities: options.serverCapabilities });
-      await run({ socket, events, traceRows: () => traceRows(sink, traceId) as Array<{ name: string; attrs?: Record<string, unknown> }> });
+      await run({ core, socket, events, traceRows: () => traceRows(sink, traceId) as Array<{ name: string; attrs?: Record<string, unknown> }> });
     } finally {
       await core.stop();
       await rm(dataDir, { recursive: true, force: true });
@@ -800,6 +1841,118 @@ describe("DaemonCore limit reset", () => {
       assert.equal(trace?.attrs?.snapshot_sent, true);
       assert.ok(!JSON.stringify(traceRows()).includes(KEY), "the key is never traced");
     });
+  });
+
+  test("#proj-runtime:#102: a redeemed Claude limit reset releases its model windows' holds (model:fable) as well as the sign-in's", async () => {
+    await withCore({ serverCapabilities: [SERVER_CAPABILITY_RUNTIME_ACCOUNT_USAGE_LIMIT_RESETS_V1], redeem: async () => ({ kind: "reset" }) }, async ({ core, socket }) => {
+      await waitFor(() => socket.sent.some((message) => (message as { type?: string }).type === "ready"), "ready");
+      const ledger = (core as unknown as { providerLimitLedgerService: import("./providerLimitLedgerService").ProviderLimitLedgerService }).providerLimitLedgerService.ledger;
+      const now = Date.now();
+      ledger.record("shared:claude", { attempts: 1, reason: "rate_limited", untilMs: now + 20 * 60 * 60_000, providerLimitKind: "quota_exhausted", modelWindow: "Fable", pool: "model:fable", recordedAtMs: now - 1000 }, { host: "oar", agentId: "kirby" });
+      socket.emitServerMessage({ type: "machine:runtime_account_usage:limit_reset:redeem", requestId: "redeem-fable", provider: "claude", idempotencyKey: KEY });
+      await waitFor(() => results(socket).length === 1, "redeem result");
+      assert.equal(ledger.has("shared:claude"), false);
+    });
+  });
+
+  test("#proj-runtime:#98: limit-reset redeem and clear usage refresh release shared & managed-Kimi holds while respecting causality fence", async () => {
+    let snapshotCollectedAt = () => new Date().toISOString();
+    let snapshotProvider: RuntimeAccountUsageProvider = "codex";
+    let extraAccounts: RuntimeAccountUsageSnapshot["accounts"] = [];
+    let defaultUsedRatio = 0.19;
+    let defaultHealth: RuntimeAccountUsageSnapshot["accounts"][number]["health"] = "ok";
+    const clearSnapshot = (): RuntimeAccountUsageSnapshot => {
+      const collected = snapshotCollectedAt();
+      return {
+        protocolVersion: 2,
+        provider: snapshotProvider,
+        collectedAt: collected,
+        staleAfter: new Date(Date.parse(collected) + 30 * 60_000).toISOString(),
+        collectorVersion: "1.25.11",
+        accounts: [{
+          accountKey: "a".repeat(64),
+          maskedLabel: "tea****r@example.com",
+          health: defaultHealth,
+          windows: [{ id: "5h", label: "5-hour", status: defaultUsedRatio >= 1 ? "limit_reached" : "ok", usedRatio: defaultUsedRatio }],
+        }, ...extraAccounts],
+      };
+    };
+    await withCore(
+      { serverCapabilities: [SERVER_CAPABILITY_RUNTIME_ACCOUNT_USAGE_LIMIT_RESETS_V1], redeem: async () => ({ kind: "reset" }), read: async () => clearSnapshot() },
+      async ({ core, socket }) => {
+        await waitFor(() => socket.sent.some((message) => (message as { type?: string }).type === "ready"), "ready");
+        const ledger = (core as unknown as { providerLimitLedgerService: import("./providerLimitLedgerService").ProviderLimitLedgerService }).providerLimitLedgerService.ledger;
+        const causes: string[] = [];
+        ledger.subscribe((change) => {
+          if (change.kind === "released") causes.push(`${change.source.host}:${change.cause}`);
+        });
+
+        // 1. Limit reset redeem releases shared:codex quota_exhausted hold immediately.
+        const now = Date.now();
+        ledger.record("shared:codex", { attempts: 1, reason: "rate_limited", untilMs: now + 24 * 60 * 60_000, providerLimitKind: "quota_exhausted", recordedAtMs: now - 1000 }, { host: "oar", agentId: "a1" });
+        socket.emitServerMessage({ type: "machine:runtime_account_usage:limit_reset:redeem", requestId: "redeem-release", provider: "codex", idempotencyKey: KEY });
+        await waitFor(() => results(socket).length === 1, "redeem result");
+        assert.equal(ledger.has("shared:codex"), false);
+        assert.deepEqual(causes, ["daemon:limit_reset_redeemed"]);
+
+        // 2. Manual usage refresh seeing clear account-level windows with fresh collectedAt releases shared:codex.
+        const t2 = Date.now();
+        ledger.record("shared:codex", { attempts: 1, reason: "rate_limited", untilMs: t2 + 24 * 60 * 60_000, providerLimitKind: "quota_exhausted", recordedAtMs: t2 - 1000 }, { host: "oar", agentId: "a1" });
+        snapshotCollectedAt = () => new Date(Date.now()).toISOString();
+        socket.emitServerMessage({ type: "machine:runtime_account_usage:refresh", requestId: "usage-release", provider: "codex", reason: "manual" });
+        await waitFor(() => socket.sent.some((m) => (m as { type?: string; requestId?: string }).requestId === "usage-release"), "usage snapshot");
+        assert.equal(ledger.has("shared:codex"), false);
+        assert.deepEqual(causes, ["daemon:limit_reset_redeemed", "daemon:account_usage_available"]);
+
+        // 3. Stale refresh collected BEFORE a newer quota hit must NOT release the newer hold.
+        const t3 = Date.now();
+        ledger.record("shared:codex", { attempts: 1, reason: "rate_limited", untilMs: t3 + 24 * 60 * 60_000, providerLimitKind: "quota_exhausted", recordedAtMs: t3 }, { host: "oar", agentId: "a1" });
+        snapshotCollectedAt = () => new Date(t3 - 5_000).toISOString();
+        socket.emitServerMessage({ type: "machine:runtime_account_usage:refresh", requestId: "usage-stale", provider: "codex", reason: "manual" });
+        await waitFor(() => socket.sent.some((m) => (m as { type?: string; requestId?: string }).requestId === "usage-stale"), "stale usage snapshot");
+        assert.equal(ledger.has("shared:codex"), true, "stale snapshot before hit must not clear newer hold");
+
+        // 4. Managed Kimi pool hold is released on Kimi refresh, while custom non-managed Kimi pool stays held.
+        const t4 = Date.now();
+        ledger.record("shared:kimi", { attempts: 1, reason: "rate_limited", untilMs: t4 + 24 * 60 * 60_000, providerLimitKind: "quota_exhausted", pool: "provider:managed:kimi-code", recordedAtMs: t4 - 1000 }, { host: "legacy", agentId: "k1" });
+        ledger.record("shared:kimi", { attempts: 1, reason: "rate_limited", untilMs: t4 + 24 * 60 * 60_000, providerLimitKind: "quota_exhausted", pool: "provider:kimi-code-custom", recordedAtMs: t4 - 1000 }, { host: "legacy", agentId: "k2" });
+        snapshotProvider = "kimi";
+        snapshotCollectedAt = () => new Date(Date.now()).toISOString();
+        socket.emitServerMessage({ type: "machine:runtime_account_usage:refresh", requestId: "usage-kimi", provider: "kimi", reason: "manual" });
+        await waitFor(() => socket.sent.some((m) => (m as { type?: string; requestId?: string }).requestId === "usage-kimi"), "kimi usage snapshot");
+        assert.equal(ledger.get("shared:kimi", Date.now(), "provider:managed:kimi-code"), undefined, "managed Kimi pool released");
+        assert.ok(ledger.get("shared:kimi", Date.now(), "provider:kimi-code-custom"), "custom Kimi pool untouched");
+
+        // 5. An agent's own account folder read with room releases that agent's own quota hold
+        //    (a restored weekly limit); the machine login, still full, keeps its hold.
+        const t5 = Date.now();
+        snapshotProvider = "codex";
+        defaultUsedRatio = 1;
+        extraAccounts = [{
+          accountKey: "b".repeat(64),
+          maskedLabel: "own****t@example.com",
+          health: "ok",
+          windows: [{ id: "7d", label: "Weekly", status: "ok", usedRatio: 0.4 }],
+          agentIds: ["agent-own"],
+        }];
+        ledger.record("shared:codex", { attempts: 1, reason: "rate_limited", untilMs: t5 + 24 * 60 * 60_000, providerLimitKind: "quota_exhausted", recordedAtMs: t5 - 1000 }, { host: "oar", agentId: "a1" });
+        ledger.record("agent:agent-own", { attempts: 3, reason: "rate_limited", untilMs: t5 + 5 * 24 * 60 * 60_000, providerLimitKind: "quota_exhausted", rateLimitType: "seven_day", recordedAtMs: t5 - 1000 }, { host: "oar", agentId: "agent-own" });
+        socket.emitServerMessage({ type: "machine:runtime_account_usage:refresh", requestId: "usage-own", provider: "codex", reason: "manual" });
+        await waitFor(() => socket.sent.some((m) => (m as { type?: string; requestId?: string }).requestId === "usage-own"), "own-folder usage snapshot");
+        assert.equal(ledger.has("agent:agent-own"), false, "the agent's own account has room: its hold is released");
+        assert.equal(ledger.has("shared:codex"), true, "the machine login reads full: kept");
+
+        // 6. Only an explicit ok releases: an account reading `unsupported` (or any other health) keeps the hold.
+        const t6 = Date.now();
+        defaultUsedRatio = 0.1;
+        extraAccounts = [];
+        defaultHealth = "unsupported";
+        ledger.record("shared:codex", { attempts: 1, reason: "rate_limited", untilMs: t6 + 60 * 60_000, providerLimitKind: "quota_exhausted", recordedAtMs: t6 - 1000 }, { host: "oar", agentId: "a1" });
+        socket.emitServerMessage({ type: "machine:runtime_account_usage:refresh", requestId: "usage-unsupported", provider: "codex", reason: "manual" });
+        await waitFor(() => socket.sent.some((m) => (m as { type?: string; requestId?: string }).requestId === "usage-unsupported"), "unsupported usage snapshot");
+        assert.equal(ledger.has("shared:codex"), true, "an unsupported reading is no evidence of room");
+      },
+    );
   });
 
   test("a Claude redeem carries the kind clicked to the redeemer; a bad kind is dropped; the Claude capability is advertised on Linux", async () => {
@@ -872,6 +2025,23 @@ describe("DaemonCore limit reset", () => {
       socket.emitServerMessage({ type: "machine:runtime_account_usage:limit_resets:read", requestId: "read-3", provider: "codex", atFiveHourLimit: false });
       await waitFor(() => reads(socket).length === 3, "third read result");
       assert.deepEqual(reads(socket)[2]?.result, { kind: "unsupported", reason: "capability_unavailable" });
+    });
+  });
+
+  test("the server's failureReason and outputTail reach the install host; an older server's request asks for neither", async () => {
+    const asked: Array<{ requestId: string; runtime: string; options: unknown }> = [];
+    const runtimeInstallHost = {
+      plan: async () => {},
+      install: async (requestId: string, runtime: string, options: unknown) => { asked.push({ requestId, runtime, options }); },
+    } as unknown as RuntimeInstallHost;
+    await withCore({ serverCapabilities: [], runtimeInstallHost }, async ({ socket }) => {
+      socket.emitServerMessage({ type: "machine:runtime:install", requestId: "install-r1", runtime: "claude", failureReason: true, outputTail: true });
+      socket.emitServerMessage({ type: "machine:runtime:install", requestId: "install-r2", runtime: "claude" });
+      await waitFor(() => asked.length === 2, "both installs");
+      assert.deepEqual(asked, [
+        { requestId: "install-r1", runtime: "claude", options: { failureReason: true, outputTail: true } },
+        { requestId: "install-r2", runtime: "claude", options: { failureReason: false, outputTail: false } },
+      ]);
     });
   });
 
@@ -1089,10 +2259,15 @@ test("DaemonCore pushes each ready runtime's model catalog after ready, and agai
     serverUrl: "https://daemon.example.com",
     apiKey: "sk_machine_test",
     dataDir,
-    // copilot has a static model source (claude now asks Claude Code, so it
-    // would spawn a real claude on a dev box); the unknown runtime has neither a
-    // driver nor a static list, so it must produce no catalog frame.
-    runtimeDetector: () => ({ ids: ["copilot", "no-such-runtime"], versions: {} }),
+    // Inject a deterministic detector for claude so the test never spawns a
+    // real CLI on a dev box; the unknown runtime has neither a driver nor a
+    // live list, so it must produce no catalog frame.
+    runtimeDetector: () => ({ ids: ["claude", "no-such-runtime"], versions: {} }),
+    runtimeModelDetector: async (runtime) => (
+      runtime === "claude"
+        ? { kind: "live", value: { models: [{ id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", verified: "launchable" }] } }
+        : { kind: "unsupported" }
+    ),
     connectionOptions: {
       wsFactory: () => {
         const socket = new FakeWebSocket();
@@ -1109,21 +2284,21 @@ test("DaemonCore pushes each ready runtime's model catalog after ready, and agai
     socket.emitOpen();
     const catalogs = () => socket.sent.filter((message): message is Extract<MachineToServerMessage, { type: "machine:runtime_models:catalog" }> =>
       typeof message === "object" && message !== null && (message as { type?: string }).type === "machine:runtime_models:catalog");
-    await waitFor(() => catalogs().length === 1, "copilot catalog after ready");
+    await waitFor(() => catalogs().length === 1, "claude catalog after ready");
 
     const readyIndex = socket.sent.findIndex((message) => (message as { type?: string }).type === "ready");
     const catalogIndex = socket.sent.indexOf(catalogs()[0]!);
     assert.ok(readyIndex >= 0 && readyIndex < catalogIndex, "the catalog follows ready");
-    const [copilot] = catalogs();
-    assert.equal(copilot!.runtime, "copilot");
-    assert.ok(copilot!.models.length > 0);
-    for (const model of copilot!.models) {
+    const [claude] = catalogs();
+    assert.equal(claude!.runtime, "claude");
+    assert.ok(claude!.models.length > 0);
+    for (const model of claude!.models) {
       assert.deepEqual(Object.keys(model).sort(), ["id", "label"], "only id and label cross the wire");
     }
 
     socket.emitServerMessage({ type: "machine:runtimes:rescan" });
-    await waitFor(() => catalogs().length === 2, "copilot catalog after rescan");
-    assert.deepEqual(catalogs().map((message) => message.runtime), ["copilot", "copilot"]);
+    await waitFor(() => catalogs().length === 2, "claude catalog after rescan");
+    assert.deepEqual(catalogs().map((message) => message.runtime), ["claude", "claude"]);
   } finally {
     await core.stop();
     await rm(dataDir, { recursive: true, force: true });
@@ -1251,6 +2426,45 @@ test("task #1242: a runtime_models:detect for a runtime this computer does not h
       `the probe's lookup verdict rides beside the code (got ${JSON.stringify(wire.outcome.reason)})`,
     );
     assert.equal(wire.error, "error", "the legacy field is unchanged");
+  } finally {
+    await core.stop();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("machine:runtime_models:detect answers unsupported for retired runtimes instead of throwing", async () => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "slock-daemon-retired-models-test-"));
+  const sockets: FakeWebSocket[] = [];
+  const core = new DaemonCore({
+    serverUrl: "http://localhost:3001",
+    apiKey: "sk_machine_test",
+    slockHome: dataDir,
+    dataDir: path.join(dataDir, "agents"),
+    machineStateDir: path.join(dataDir, "machines"),
+    runtimeDetector: () => ({ ids: [], versions: {} }),
+    connectionOptions: {
+      wsFactory: () => {
+        const socket = new FakeWebSocket();
+        sockets.push(socket);
+        return socket;
+      },
+    },
+  });
+  try {
+    core.start();
+    const socket = sockets[0];
+    assert.ok(socket);
+    socket.emitOpen();
+    for (const runtime of ["kimi", "gemini", "copilot"]) {
+      const requestId = `req-retired-${runtime}`;
+      socket.emitServerMessage({ type: "machine:runtime_models:detect", requestId, runtime });
+      const result = () => socket.sent.find((message): message is Extract<MachineToServerMessage, { type: "machine:runtime_models:result" }> =>
+        typeof message === "object" && message !== null
+        && (message as { type?: string }).type === "machine:runtime_models:result"
+        && (message as { requestId?: string }).requestId === requestId);
+      await waitFor(() => result() !== undefined, `runtime_models:result for ${runtime}`, 5_000);
+      assert.equal(result()!.outcome?.kind, "unsupported", runtime);
+    }
   } finally {
     await core.stop();
     await rm(dataDir, { recursive: true, force: true });
@@ -1520,6 +2734,14 @@ test("reconciler step 15 (B12): a detection that differs from live processes' ow
     agentManagerFactory: (sendToServer, daemonApiKey, options) => {
       manager = new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: (runtimeId) => (runtimeId === "cursor" ? perTurn : persistent),
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -1542,7 +2764,7 @@ test("reconciler step 15 (B12): a detection that differs from live processes' ow
     // Each process's own version, as its first turn latches it from the detection then.
     const ap = (agentId: string) => (manager as any).agents.get(agentId);
     for (const agentId of ["agent-1", "agent-2", "agent-3"]) ap(agentId).runtimeCliVersion = versions[ap(agentId).config.runtime];
-    assert.deepEqual(manager!.liveRuntimeCliVersions(), [
+    assert.deepEqual(reportsOf(manager!).liveRuntimeCliVersions(), [
       { runtime: "claude", version: "2.1.100" },
       { runtime: "claude", version: "2.1.100" },
     ], "a per-turn process has no live session to drift");
@@ -1590,7 +2812,7 @@ test("DaemonCore starts at most one connect-triggered catalog round per interval
       dataDir,
       // Two runtimes: the connection drops right after the first frame, so no
       // round ever completes and the completion-based throttle never engages.
-      runtimeDetector: () => ({ ids: ["claude", "gemini"], versions: {} }),
+      runtimeDetector: () => ({ ids: ["claude", "cursor"], versions: {} }),
       connectionOptions: {
         minReconnectDelayMs: 1,
         wsFactory: () => {
@@ -1637,6 +2859,150 @@ test("a catalog frame clears a runtime's list only after a sign-in change says i
   // A failed detection says nothing about the models, sign-in change or not.
   assert.equal(runtimeModelCatalogFrame("pi", { kind: "error", retryable: true }, true), null);
   assert.equal(runtimeModelCatalogFrame("pi", { kind: "unsupported" }, true), null);
+  // #proj-runtime:#121: Antigravity never clears its catalog on error, timeout, or empty list.
+  assert.equal(runtimeModelCatalogFrame("antigravity", { kind: "error", retryable: true }, true), null);
+  assert.equal(runtimeModelCatalogFrame("antigravity", { kind: "no_models" }, false), null);
+  assert.equal(runtimeModelCatalogFrame("antigravity", { kind: "no_models" }, true), null);
+  assert.equal(runtimeModelCatalogFrame("antigravity", { kind: "unsupported" }, true), null);
+});
+
+test("#proj-runtime:#121: DaemonCore refreshes catalog on model_unsupported (coalescing siblings), refreshes closedModelCatalog periodically, and publishes nothing on error/empty", async () => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "slock-daemon-closed-catalog-refresh-test-"));
+  const sockets: FakeWebSocket[] = [];
+  let core: DaemonCore | null = null;
+  const detectCalls: string[] = [];
+  let agyOutcome: RuntimeModelSourceOutcome = {
+    kind: "live",
+    value: { models: [{ id: "gemini-4-neon", label: "Gemini 4 Neon" }] },
+  };
+  const catalogsOn = (socket: FakeWebSocket | undefined) =>
+    (socket?.sent ?? []).filter((message): message is { type: "machine:runtime_models:catalog"; runtime: string; models: Array<{ id: string; label: string }> } =>
+      (message as { type?: string }).type === "machine:runtime_models:catalog");
+
+  try {
+    core = new DaemonCore({
+      serverUrl: "https://daemon.example.com",
+      apiKey: "sk_machine_test",
+      dataDir,
+      runtimeDetector: () => ({ ids: ["antigravity", "claude"], versions: {} }),
+      closedModelCatalogRefreshIntervalMs: 80,
+      runtimeModelDetector: async (runtime) => {
+        detectCalls.push(runtime);
+        if (runtime === "antigravity") return agyOutcome;
+        return { kind: "live", value: { models: [{ id: "sonnet", label: "Sonnet" }] } };
+      },
+      connectionOptions: {
+        minReconnectDelayMs: 1,
+        wsFactory: () => {
+          const socket = new FakeWebSocket();
+          sockets.push(socket);
+          return socket;
+        },
+      },
+    });
+    core.start();
+    sockets[0]?.emitOpen();
+    await waitFor(() => catalogsOn(sockets[0]).length >= 2, "initial connect catalog round");
+
+    // Periodic timer refreshes only closedModelCatalog runtimes (antigravity), never claude.
+    agyOutcome = { kind: "live", value: { models: [{ id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen" }] } };
+    await waitFor(
+      () => catalogsOn(sockets[0]).some((frame) => frame.runtime === "antigravity" && frame.models[0]?.id === "gemini-4-hydrogen"),
+      "periodic closed-catalog refresh publishes updated antigravity catalog",
+    );
+    const claudeCallsAfterPeriodic = detectCalls.filter((r) => r === "claude").length;
+    assert.equal(claudeCallsAfterPeriodic, 1, "open-catalog claude is not probed by the periodic closed-catalog timer");
+
+    // Failed or empty refresh publishes nothing (keeps the last good catalog on the server).
+    const countBeforeError = catalogsOn(sockets[0]).length;
+    const agyCallsBeforeError = detectCalls.filter((r) => r === "antigravity").length;
+    agyOutcome = { kind: "error", retryable: true, code: "detect_failed" };
+    await waitFor(() => detectCalls.filter((r) => r === "antigravity").length > agyCallsBeforeError, "error refresh ran");
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(catalogsOn(sockets[0]).length, countBeforeError, "failed refresh emits no catalog frame");
+
+    const agyCallsBeforeEmpty = detectCalls.filter((r) => r === "antigravity").length;
+    agyOutcome = { kind: "no_models" };
+    await waitFor(() => detectCalls.filter((r) => r === "antigravity").length > agyCallsBeforeEmpty, "empty refresh ran");
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(catalogsOn(sockets[0]).length, countBeforeError, "empty refresh emits no catalog frame");
+
+    await core.stop();
+    core = null;
+  } finally {
+    if (core) await core.stop();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("#proj-runtime:#121: DaemonCore triggers a targeted catalog refresh on model_unsupported and coalesces back-to-back sibling failures", async () => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "slock-daemon-model-unsupported-refresh-test-"));
+  const sockets: FakeWebSocket[] = [];
+  let core: DaemonCore | null = null;
+  const detectCalls: string[] = [];
+  let agyOutcome: RuntimeModelSourceOutcome = {
+    kind: "live",
+    value: { models: [{ id: "gemini-4-neon", label: "Gemini 4 Neon" }] },
+  };
+  const catalogsOn = (socket: FakeWebSocket | undefined) =>
+    (socket?.sent ?? []).filter((message): message is { type: "machine:runtime_models:catalog"; runtime: string; models: Array<{ id: string; label: string }> } =>
+      (message as { type?: string }).type === "machine:runtime_models:catalog");
+
+  try {
+    core = new DaemonCore({
+      serverUrl: "https://daemon.example.com",
+      apiKey: "sk_machine_test",
+      dataDir,
+      runtimeDetector: () => ({ ids: ["antigravity", "claude"], versions: {} }),
+      closedModelCatalogRefreshIntervalMs: 0,
+      runtimeModelDetector: async (runtime) => {
+        detectCalls.push(runtime);
+        if (runtime === "antigravity") return agyOutcome;
+        return { kind: "live", value: { models: [{ id: "sonnet", label: "Sonnet" }] } };
+      },
+      connectionOptions: {
+        minReconnectDelayMs: 1,
+        wsFactory: () => {
+          const socket = new FakeWebSocket();
+          sockets.push(socket);
+          return socket;
+        },
+      },
+    });
+    core.start();
+    sockets[0]?.emitOpen();
+    await waitFor(() => catalogsOn(sockets[0]).length === 2, "initial connect catalog round");
+
+    // Register two Antigravity sibling agents via knownAgentRuntimes, then route back-to-back model_unsupported frames.
+    (core as unknown as { knownAgentRuntimes: Map<string, string> }).knownAgentRuntimes.set("agent-muse", "antigravity");
+    (core as unknown as { knownAgentRuntimes: Map<string, string> }).knownAgentRuntimes.set("agent-scout", "antigravity");
+    agyOutcome = { kind: "live", value: { models: [{ id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen" }] } };
+
+    const route = (core as unknown as { routeAgentManagerFrame: (msg: MachineToServerMessage, conn: unknown) => void }).routeAgentManagerFrame.bind(core);
+    const conn = (core as unknown as { connection: unknown }).connection;
+    route({ type: "agent:activity", agentId: "agent-muse", activity: "error", detail: "model gone", spawnFailure: { reason: "model_unsupported", model: "gemini-4-neon" } }, conn);
+    route({ type: "agent:activity", agentId: "agent-scout", activity: "error", detail: "model gone", spawnFailure: { reason: "model_unsupported", model: "gemini-4-neon" } }, conn);
+
+    await waitFor(
+      () => catalogsOn(sockets[0]).some((frame) => frame.runtime === "antigravity" && frame.models[0]?.id === "gemini-4-hydrogen"),
+      "model_unsupported triggers targeted antigravity catalog refresh",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(detectCalls.filter((r) => r === "antigravity").length, 2, "initial + 1 coalesced failure refresh (not 2 back-to-back)");
+    assert.equal(detectCalls.filter((r) => r === "claude").length, 1, "unrelated runtime is not re-probed");
+
+    // Stopping or removing an agent prunes its entry from knownAgentRuntimes.
+    const known = (core as unknown as { knownAgentRuntimes: Map<string, string> }).knownAgentRuntimes;
+    sockets[0]?.emitServerMessage({ type: "agent:stop", agentId: "agent-muse", reason: "owner_stop" });
+    await waitFor(() => !known.has("agent-muse"), "agent:stop prunes knownAgentRuntimes");
+    assert.equal(known.has("agent-scout"), true, "other agents remain tracked until stopped");
+
+    await core.stop();
+    core = null;
+  } finally {
+    if (core) await core.stop();
+    await rm(dataDir, { recursive: true, force: true });
+  }
 });
 
 test("sanitizeCatalogModels caps entries, strips control characters and never rewrites ids", () => {
@@ -1931,6 +3297,14 @@ test("snapshot-authorized scoped Reminder holds item and wake until Server accep
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -2054,6 +3428,14 @@ test("DaemonCore dispatches generic app-config into the built-in local App runti
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -2817,7 +4199,7 @@ test("DaemonCore traces an upload-complete conflict with a safe exact join and t
 
   assert.equal(failedAttrs.error_code, "MIGRATION_UPLOAD_COMPLETE_FAILED");
   assert.equal(failedAttrs.upstream_error_code, "http_409");
-  assert.equal(traceFamilyAttrs.length, 4, "transfer, lease, failure, and loss-report rows must all be covered");
+  assert.equal(traceFamilyAttrs.length, 5, "transfer, lease, size check, failure, and loss-report rows must all be covered");
   for (const attrs of traceFamilyAttrs) {
     assert.equal(attrs.migration_ref, "mig_TRACEUPLOADCOMPLETEAAA");
     assert.equal(attrs.role, "source");
@@ -3158,6 +4540,46 @@ test("a source lease's user ignore additions are written before packing, and the
   assert.deepEqual(older.progressReports, []);
 });
 
+test("the early size check applies the lease's user ignore additions, and a too-large failure keeps them in the file for the next retry", async () => {
+  // Sparse files: sizes by lstat, nothing written.
+  const sparse = async (filePath: string, bytes: number) => {
+    await mkdir(path.dirname(filePath), { recursive: true });
+    const handle = await open(filePath, "w");
+    await handle.truncate(bytes);
+    await handle.close();
+  };
+  const elevenGiB = 11 * 1024 * 1024 * 1024;
+
+  // The left-out path holds the bulk: the estimate leaves it out, so the move goes on and packs.
+  const fits = await runUserIgnoreSourceMigration({
+    name: "fits",
+    serverCapabilities: [SERVER_CAPABILITY_MIGRATION_USER_IGNORE_RECEIPT_V1],
+    prepare: (workspace) => sparse(path.join(workspace, "data", "big.bin"), elevenGiB),
+    paths: ["data"],
+  });
+  assert.deepEqual(fits.transportLost, []);
+  assert.ok(fits.requested.some((request) => request.endsWith("/source-quiesced")));
+  assert.equal(fits.control?.archive.entryCount, 2);
+
+  // Still too large without the left-out path: fails before the stop, and the line stays.
+  const tooLarge = await runUserIgnoreSourceMigration({
+    name: "too-large",
+    serverCapabilities: [SERVER_CAPABILITY_MIGRATION_USER_IGNORE_RECEIPT_V1],
+    prepare: async (workspace) => {
+      await sparse(path.join(workspace, "data", "big.bin"), 1024);
+      await sparse(path.join(workspace, "repos", "big.bin"), elevenGiB);
+    },
+    paths: ["data"],
+  });
+  assert.equal(tooLarge.transportLost.length, 1);
+  // As the failure while packing reports it (the Server reads the size failure from detailCode and message).
+  assert.equal(tooLarge.transportLost[0]!.detailCode, "MIGRATION_OBJECT_STORE_BUNDLE_TOO_LARGE");
+  assert.match(String(tooLarge.transportLost[0]!.message), /:maxBytes=10737418240:topEntries=repos%2F,11811160064;/);
+  assert.equal(tooLarge.requested.some((request) => request.endsWith("/source-quiesced")), false, "not quiesced");
+  assert.equal(tooLarge.control, null);
+  assert.equal(tooLarge.userFile, "# added by Alice at 2026-11-04T08:30:00.000Z (Raft)\ndata\n");
+});
+
 test("a source that cannot write the user ignore additions fails the migration with the reason before it packs", async () => {
   const outside = await mkdtemp(path.join(os.tmpdir(), "raft-daemon-migration-user-ignore-outside-"));
   try {
@@ -3300,6 +4722,57 @@ test("unsafeAgentIdOf accepts one path segment and refuses anything that leaves 
   assert.equal(unsafeAgentIdOf({ type: "agent:start", agentId: 7 }), "7");
 });
 
+test("DaemonCore resets only workspaces its own login's server owns, whatever machine:context claims (#proj-raft-computer:#130)", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "raft-daemon-owner-reset-test-"));
+  const dataDir = path.join(root, "agents");
+  const mine = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
+  const theirs = "2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e";
+  const sockets: FakeWebSocket[] = [];
+  let core: DaemonCore | null = null;
+  try {
+    for (const id of [mine, theirs]) await mkdir(path.join(dataDir, id), { recursive: true });
+    writeWorkspaceOwnerMarker(dataDir, mine, "server-test");
+    writeWorkspaceOwnerMarker(dataDir, theirs, "server-b");
+    core = new DaemonCore({
+      serverUrl: "http://127.0.0.1:9",
+      apiKey: "sk_machine_test",
+      dataDir,
+      slockHome: root,
+      machineOwnerProvenance: { kind: "managed_computer_runner", serverId: "server-test", serverMachineId: "machine-test" },
+      runtimeDetector: () => ({ ids: [], versions: {} }),
+      connectionOptions: {
+        wsFactory: () => {
+          const socket = new FakeWebSocket();
+          sockets.push(socket);
+          return socket;
+        },
+      },
+    });
+    core.start();
+    const socket = sockets[0];
+    assert.ok(socket);
+    // The fake connection binds `server-test` (this login's server) on open.
+    socket.emitOpen();
+    // Another server's agent: refused even though nothing claims otherwise.
+    socket.emitServerMessage({ type: "agent:reset-workspace", agentId: theirs });
+    socket.emitServerMessage({ type: "agent:reset-workspace", agentId: mine });
+    await waitFor(() => !existsSync(path.join(dataDir, mine)), "this server's own workspace is reset");
+    assert.ok(existsSync(path.join(dataDir, theirs)), "another server's workspace is kept");
+
+    // A machine:context naming the other server does not make its workspaces this daemon's: it fails closed.
+    await mkdir(path.join(dataDir, mine), { recursive: true });
+    socket.emitServerMessage({ type: "machine:context", machineId: "machine-test", serverId: "server-b" });
+    socket.emitServerMessage({ type: "agent:reset-workspace", agentId: theirs });
+    socket.emitServerMessage({ type: "agent:reset-workspace", agentId: mine });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.ok(existsSync(path.join(dataDir, theirs)), "still kept after a context naming its server");
+    assert.ok(existsSync(path.join(dataDir, mine)), "a conflicting context resets nothing");
+  } finally {
+    if (core) await core.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("DaemonCore refuses a workspace reset whose agentId would reach outside its data directory", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "raft-daemon-unsafe-agent-id-test-"));
   const dataDir = path.join(root, "agents");
@@ -3311,7 +4784,7 @@ test("DaemonCore refuses a workspace reset whose agentId would reach outside its
     await mkdir(dataDir, { recursive: true });
     await mkdir(victim, { recursive: true });
     await writeFile(path.join(victim, "keep.txt"), "not an agent workspace\n");
-    await mkdir(path.join(dataDir, "agent-ok"), { recursive: true });
+    await mkdir(path.join(dataDir, "4d3c2b1a-0f9e-4d8c-b7a6-958473625140"), { recursive: true });
     core = new DaemonCore({
       tracer,
       serverUrl: "http://127.0.0.1:9",
@@ -3332,9 +4805,9 @@ test("DaemonCore refuses a workspace reset whose agentId would reach outside its
     assert.ok(socket);
     socket.emitOpen();
     socket.emitServerMessage({ type: "agent:reset-workspace", agentId: "../victim" });
-    socket.emitServerMessage({ type: "agent:reset-workspace", agentId: "agent-ok" });
+    socket.emitServerMessage({ type: "agent:reset-workspace", agentId: "4d3c2b1a-0f9e-4d8c-b7a6-958473625140" });
 
-    await waitFor(() => !existsSync(path.join(dataDir, "agent-ok")), "a well-formed reset still runs");
+    await waitFor(() => !existsSync(path.join(dataDir, "4d3c2b1a-0f9e-4d8c-b7a6-958473625140")), "a well-formed reset still runs");
     assert.ok(existsSync(path.join(victim, "keep.txt")), "the directory outside dataDir is untouched");
     const refused = traceRows(sink).filter((row) => row.name === "daemon.server_message.unsafe_agent_id");
     assert.equal(refused.length, 1);
@@ -4280,7 +5753,7 @@ test("detectRuntimes treats driver probe unavailable as authoritative", async ()
     assert.equal(detection.ids.includes("opencode"), false);
     assert.match(detection.versions.opencode ?? "", /requires >= 1\.14\.30/);
     const span = traceRows(sink, traceId).find((candidate) => candidate.name === "daemon.runtime.detect");
-    assert.equal(span?.attrs?.known_runtime_count, 15);
+    assert.equal(span?.attrs?.known_runtime_count, 13);
     assert.equal(span?.attrs?.detected_runtime_count, detection.ids.length);
     const opencodeEvent = eventsForSpan(sink, traceId, "daemon.runtime.detect")
       .find((event) => event.attrs?.runtime === "opencode");
@@ -4307,7 +5780,9 @@ test("detectRuntimesAsync (the detection child's round) reports OpenCode from OA
     const opencodeBin = path.join(binDir, "opencode");
     process.env.PATH = `${binDir}${path.delimiter}${oldPath ?? ""}`;
 
-    await writeFile(opencodeBin, "#!/bin/sh\necho 'opencode v2.3.0'\n", "utf8");
+    // OAR 0.126 accepts an opencode only when its --help names OpenCode.
+    const fakeOpencode = (version: string) => `#!/bin/sh\nif [ "$1" = "--help" ]; then echo '  opencode acp  start ACP server'; else echo '${version}'; fi\n`;
+    await writeFile(opencodeBin, fakeOpencode("opencode v2.3.0"), "utf8");
     await chmod(opencodeBin, 0o755);
     const checked: string[] = [];
     const detection = await detectRuntimesAsync(tracer, { onRuntimeChecked: (runtime) => checked.push(runtime.runtime) });
@@ -4317,7 +5792,7 @@ test("detectRuntimesAsync (the detection child's round) reports OpenCode from OA
     const opencodeEvent = eventsForSpan(sink, traceId, "daemon.runtime.detect").find((event) => event.attrs?.runtime === "opencode");
     assert.equal(opencodeEvent?.attrs?.outcome, "available");
 
-    await writeFile(opencodeBin, "#!/bin/sh\necho '1.14.20'\n", "utf8");
+    await writeFile(opencodeBin, fakeOpencode("1.14.20"), "utf8");
     const tooOld = await detectRuntimesAsync();
     assert.equal(tooOld.ids.includes("opencode"), false);
     assert.equal(tooOld.unavailableReasons?.opencode, "unsupported_version");
@@ -4353,11 +5828,10 @@ test("detectRuntimes carries the structured not_installed reason for runtimes mi
   }
 });
 
-test("detectRuntimes reports an OAR-only runtime (Qwen Code, Qoder, DeepSeek Harness) only where the OAR host runs", async () => {
+test("detectRuntimes reports an OAR-only runtime (Qwen Code, Qoder, DeepSeek Harness) found on PATH", async () => {
   const tmp = await mkdtemp(path.join(os.tmpdir(), "slock-runtime-detect-oar-only-"));
   const binDir = path.join(tmp, "bin");
   const oldPath = process.env.PATH;
-  const oldDisabled = process.env.RAFT_DAEMON_OAR_HOST_DISABLED;
   try {
     await mkdir(binDir, { recursive: true });
     for (const binary of ["qwen", "qodercli", "dsh"]) {
@@ -4365,43 +5839,75 @@ test("detectRuntimes reports an OAR-only runtime (Qwen Code, Qoder, DeepSeek Har
       await chmod(path.join(binDir, binary), 0o755);
     }
     process.env.PATH = `${binDir}${path.delimiter}${oldPath ?? ""}`;
-    delete process.env.RAFT_DAEMON_OAR_HOST_DISABLED;
-    const enabled = detectRuntimes();
-    assert.equal(enabled.ids.includes("qwen"), true);
-    assert.equal(enabled.ids.includes("qoder"), true);
-    assert.equal(enabled.ids.includes("dsh"), true, "found as `dsh` on PATH");
-    assert.equal(enabled.versions.qwen, "0.4.0");
-    process.env.RAFT_DAEMON_OAR_HOST_DISABLED = "1";
-    const disabled = detectRuntimes();
-    assert.equal(disabled.ids.includes("qwen"), false, "nothing could run it");
-    assert.equal(disabled.ids.includes("qoder"), false);
-    assert.equal(disabled.ids.includes("dsh"), false);
+    const detected = detectRuntimes();
+    assert.equal(detected.ids.includes("qwen"), true);
+    assert.equal(detected.ids.includes("qoder"), true);
+    assert.equal(detected.ids.includes("dsh"), true, "found as `dsh` on PATH");
+    assert.equal(detected.versions.qwen, "0.4.0");
   } finally {
     if (oldPath === undefined) delete process.env.PATH;
     else process.env.PATH = oldPath;
-    if (oldDisabled === undefined) delete process.env.RAFT_DAEMON_OAR_HOST_DISABLED;
-    else process.env.RAFT_DAEMON_OAR_HOST_DISABLED = oldDisabled;
     await rm(tmp, { recursive: true, force: true });
   }
 });
 
-// Deprecation hides Copilot from new-agent / setup / detection-display surfaces
-// (shared catalog helpers), but the daemon must keep REPORTING it: the server's
-// existing-agent admission needs capabilityStatus "available" for a current
-// copilot agent to stay editable and launchable.
-test("detectRuntimes still reports deprecated Copilot when its CLI is on PATH", async () => {
-  const tmp = await mkdtemp(path.join(os.tmpdir(), "slock-runtime-detect-copilot-"));
+test("a daemon whose environment sets the retired RAFT_DAEMON_OAR_HOST_DISABLED refuses to start and says why", async () => {
+  for (const off of [undefined, "", "0", "false", "OFF"]) {
+    assert.equal(daemonStartupConfigRefusal(off === undefined ? {} : { RAFT_DAEMON_OAR_HOST_DISABLED: off }), null, `value ${String(off)}`);
+  }
+  for (const on of ["1", "true", "yes"]) {
+    assert.match(
+      daemonStartupConfigRefusal({ RAFT_DAEMON_OAR_HOST_DISABLED: on }) ?? "",
+      /RAFT_DAEMON_OAR_HOST_DISABLED is set, but it is no longer supported.*Codex.*Remove RAFT_DAEMON_OAR_HOST_DISABLED/,
+      `value ${on}`,
+    );
+  }
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "slock-daemon-core-test-"));
+  const previous = process.env.RAFT_DAEMON_OAR_HOST_DISABLED;
+  const sockets: FakeWebSocket[] = [];
+  process.env.RAFT_DAEMON_OAR_HOST_DISABLED = "1";
+  try {
+    assert.throws(() => new DaemonCore({
+      serverUrl: "https://daemon.example.com",
+      apiKey: "sk_machine_test",
+      dataDir,
+      connectionOptions: {
+        wsFactory: () => {
+          const socket = new FakeWebSocket();
+          sockets.push(socket);
+          return socket;
+        },
+      },
+    }), /RAFT_DAEMON_OAR_HOST_DISABLED is set, but it is no longer supported/);
+    assert.equal(sockets.length, 0, "never connects");
+  } finally {
+    if (previous === undefined) delete process.env.RAFT_DAEMON_OAR_HOST_DISABLED;
+    else process.env.RAFT_DAEMON_OAR_HOST_DISABLED = previous;
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+// Retired runtimes (old Kimi CLI, Gemini CLI, Copilot CLI) are refused by the
+// server (#16830) and no longer have daemon drivers; detectRuntimes skips them
+// even when their CLIs are still on PATH.
+test("detectRuntimes skips retired runtimes (copilot, gemini, old kimi) even when their CLIs are on PATH", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "slock-runtime-detect-retired-"));
   const binDir = path.join(tmp, "bin");
   const oldPath = process.env.PATH;
   try {
     await mkdir(binDir, { recursive: true });
-    const copilotBin = path.join(binDir, "copilot");
-    await writeFile(copilotBin, "#!/bin/sh\necho '1.0.0'\n", "utf8");
-    await chmod(copilotBin, 0o755);
+    for (const binary of ["copilot", "gemini", "kimi"]) {
+      const binPath = path.join(binDir, binary);
+      await writeFile(binPath, "#!/bin/sh\necho '1.0.0'\n", "utf8");
+      await chmod(binPath, 0o755);
+    }
 
     process.env.PATH = `${binDir}${path.delimiter}${oldPath ?? ""}`;
     assert.equal(isRuntimeDeprecated("copilot"), true);
-    assert.equal(detectRuntimes().ids.includes("copilot"), true);
+    const detected = detectRuntimes();
+    for (const id of ["copilot", "gemini", "kimi"]) {
+      assert.equal(detected.ids.includes(id), false, `retired runtime ${id} should not be reported`);
+    }
   } finally {
     if (oldPath === undefined) {
       delete process.env.PATH;
@@ -5148,6 +6654,70 @@ test("task #917: every upgrade control failure settles the request, not only the
   }
 });
 
+// An installer's `unresolved` receipt is not its last word: its supervisor's
+// recovery worker may still roll back or finish. The Computer relays it
+// through `reportUpgradeReceipt` while it keeps watching, then throws the
+// final receipt; both reach the Server, in that order.
+test("an unresolved receipt reported mid-watch and the final rolled-back one are both sent, in order", async () => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "slock-daemon-upgrade-unresolved-test-"));
+  const sockets: FakeWebSocket[] = [];
+  let core: DaemonCore | null = null;
+  try {
+    core = new DaemonCore({
+      serverUrl: "https://daemon.example.com",
+      apiKey: "sk_machine_test",
+      dataDir,
+      runtimeDetector: () => ({ ids: [], versions: {} }),
+      onComputerControl: async (_action, ctx) => {
+        ctx.reportUpgradeReceipt?.(withComputerUpgradeInstallerReport(
+          new Error("UPGRADE_INSTALLER_FAILED: HOST_EFFECT_UNRESOLVED: stop"),
+          { installerOutcome: "unresolved", installerCode: "recovery_unresolved" },
+        ));
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        throw withComputerUpgradeInstallerReport(
+          new Error("UPGRADE_INSTALLER_FAILED: Raft Computer 1.25.10 didn't start correctly."),
+          { installerOutcome: "rolled_back" },
+        );
+      },
+      connectionOptions: {
+        wsFactory: () => {
+          const socket = new FakeWebSocket();
+          sockets.push(socket);
+          return socket;
+        },
+      },
+    });
+    core.start();
+    const socket = sockets[0]!;
+    socket.emitOpen();
+    socket.emitServerMessage({ type: "computer:upgrade", requestId: "up-u", operationId: "up-u", targetVersion: "1.25.10" });
+    const doneFrames = () => socket.sent.filter((message) => (message as { type?: string }).type === "computer:upgrade:done");
+    for (let i = 0; i < 20 && doneFrames().length < 2; i += 1) await new Promise<void>((resolve) => setTimeout(resolve, 5));
+    assert.deepEqual(doneFrames(), [
+      {
+        type: "computer:upgrade:done",
+        requestId: "up-u",
+        ok: false,
+        code: "upgrade_installer_failed",
+        reason: "UPGRADE_INSTALLER_FAILED: HOST_EFFECT_UNRESOLVED: stop",
+        installerOutcome: "unresolved",
+        installerCode: "recovery_unresolved",
+      },
+      {
+        type: "computer:upgrade:done",
+        requestId: "up-u",
+        ok: false,
+        code: "upgrade_installer_failed",
+        reason: "UPGRADE_INSTALLER_FAILED: Raft Computer 1.25.10 didn't start correctly.",
+        installerOutcome: "rolled_back",
+      },
+    ]);
+  } finally {
+    if (core) await core.stop();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
 // Reconciler step 13 (PR 3): the Server's `drain` reaches the Computer's
 // upgrade relay clamped, only on a runner with the drain channel; without it
 // (an old Server) the relay sees exactly what it saw before.
@@ -5202,6 +6772,52 @@ test("step 13: a computer:upgrade with drain hands the clamped drain to the rela
     ]);
     assert.equal(raw.capabilities.includes(DAEMON_CAPABILITY_COMPUTER_UPGRADE_DRAIN_V1), false);
     assert.equal(raw.contexts[0]!.drain, undefined);
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+// #140: a runner given the prefetch hook advertises the capability and takes
+// the push into its wait for quiet agents; without the hook (an older service)
+// neither, and the frame is ignored.
+// RED proof: drop the capability line and the managed runner's ready lacks it.
+test("#140: computer:upgrade:prefetch is advertised and taken only with the prefetch hook", async () => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "slock-daemon-upgrade-prefetch-test-"));
+  const run = async (withHook: boolean) => {
+    const sockets: FakeWebSocket[] = [];
+    const core = new DaemonCore({
+      serverUrl: "https://daemon.example.com",
+      apiKey: "sk_machine_test",
+      dataDir,
+      runtimeDetector: () => ({ ids: [], versions: {} }),
+      ...(withHook ? { onComputerUpgradePrefetch: async (targetVersion: string) => ({ outcome: "ok" as const, bytes: 0, durationMs: 0, targetVersion }) } : {}),
+      connectionOptions: {
+        wsFactory: () => {
+          const socket = new FakeWebSocket();
+          sockets.push(socket);
+          return socket;
+        },
+      },
+    });
+    try {
+      core.start();
+      sockets[0]!.emitOpen();
+      const ready = () => sockets[0]!.sent.find((message) => (message as { type?: string }).type === "ready") as { capabilities?: string[] } | undefined;
+      await waitFor(() => ready() !== undefined, "ready");
+      sockets[0]!.emitServerMessage({ type: "computer:upgrade:prefetch", targetVersion: "9.9.9" });
+      const waiter = (core as unknown as { upgradePrefetch: { state(): { waitingFor: string | null; running: string | null } } | null }).upgradePrefetch;
+      return { capabilities: ready()!.capabilities ?? [], waitingFor: waiter?.state().waitingFor ?? null };
+    } finally {
+      await core.stop();
+    }
+  };
+  try {
+    const managed = await run(true);
+    assert.ok(managed.capabilities.includes(COMPUTER_CAPABILITY_UPGRADE_PREFETCH_V1));
+    assert.equal(managed.waitingFor, "9.9.9", "waiting for two minutes of quiet before asking the service");
+    const older = await run(false);
+    assert.equal(older.capabilities.includes(COMPUTER_CAPABILITY_UPGRADE_PREFETCH_V1), false);
+    assert.equal(older.waitingFor, null);
   } finally {
     await rm(dataDir, { recursive: true, force: true });
   }
@@ -5644,6 +7260,11 @@ test("remote upgrade: computer:upgrade:done carries the installer receipt's outc
       ),
       // Not an installer receipt: no fields.
       new Error("CONTROL_BUSY: upgrade req-a is already in flight"),
+      // #140: another request's installer runs; its request goes along.
+      withComputerUpgradeAlreadyRunning(
+        new Error("UPGRADE_ALREADY_RUNNING: upgrade req-a is already running"),
+        { runningRequestId: "req-a", runningTargetVersion: "1.0.60" },
+      ),
     ];
     core = new DaemonCore({
       serverUrl: "https://daemon.example.com",
@@ -5683,7 +7304,7 @@ test("remote upgrade: computer:upgrade:done carries the installer receipt's outc
       installerOutcome: "failed",
       installerCode: "install_failed",
     });
-    for (const requestId of ["up-lookup", "up-invalid", "up-busy"]) {
+    for (const requestId of ["up-lookup", "up-invalid", "up-busy", "up-joined"]) {
       socket.emitServerMessage({ type: "computer:upgrade", requestId, operationId: requestId });
       await new Promise<void>((resolve) => setImmediate(resolve));
     }
@@ -5699,6 +7320,15 @@ test("remote upgrade: computer:upgrade:done carries the installer receipt's outc
       },
       { type: "computer:upgrade:done", requestId: "up-invalid", ok: false, code: "upgrade_installer_failed", reason: "UPGRADE_INSTALLER_FAILED: x" },
       { type: "computer:upgrade:done", requestId: "up-busy", ok: false, code: "control_busy", reason: "CONTROL_BUSY: upgrade req-a is already in flight" },
+      {
+        type: "computer:upgrade:done",
+        requestId: "up-joined",
+        ok: false,
+        code: "upgrade_already_running",
+        reason: "UPGRADE_ALREADY_RUNNING: upgrade req-a is already running",
+        runningRequestId: "req-a",
+        runningTargetVersion: "1.0.60",
+      },
     ]);
   } finally {
     if (core) await core.stop();
@@ -5852,7 +7482,7 @@ test("DaemonCore ready reports migration transport as not provisioned when no tr
       provisioned: false,
       endpoint: null,
       leaseSource: null,
-      capabilities: [AGENT_MIGRATION_CAPABILITY, AGENT_MIGRATION_TARGET_IGNORE_SOURCES_CAPABILITY, AGENT_MIGRATION_TARGET_IGNORED_PARTIAL_CAPABILITY, AGENT_MIGRATION_TARGET_SKIPPED_UNREADABLE_CAPABILITY, AGENT_MIGRATION_SOURCE_USER_IGNORE_CAPABILITY, AGENT_MIGRATION_SOURCE_DRAIN_CAPABILITY, AGENT_MIGRATION_AGENT_RETRY_CAPABILITY],
+      capabilities: [AGENT_MIGRATION_CAPABILITY, AGENT_MIGRATION_TARGET_IGNORE_SOURCES_CAPABILITY, AGENT_MIGRATION_TARGET_IGNORED_PARTIAL_CAPABILITY, AGENT_MIGRATION_TARGET_SKIPPED_UNREADABLE_CAPABILITY, AGENT_MIGRATION_TARGET_IGNORE_LINES_NOT_APPLIED_CAPABILITY, AGENT_MIGRATION_SOURCE_USER_IGNORE_CAPABILITY, AGENT_MIGRATION_SOURCE_DRAIN_CAPABILITY, AGENT_MIGRATION_AGENT_RETRY_CAPABILITY],
       // No live transfer run in a fresh process: the server may re-provision.
       activeLeases: [],
       observedAt: ready.migrationTransport?.observedAt,
@@ -6074,7 +7704,7 @@ test("DaemonCore applies object-store migration transfer lease and re-emits prov
     const serverReady = readyMessages().find((msg) => msg.migrationTransport?.leaseSource === "server");
     assert.equal(serverReady?.migrationTransport?.provisioned, true);
     assert.equal(serverReady?.migrationTransport?.endpoint, null);
-    assert.deepEqual(serverReady?.migrationTransport?.capabilities, [AGENT_MIGRATION_CAPABILITY, AGENT_MIGRATION_TARGET_IGNORE_SOURCES_CAPABILITY, AGENT_MIGRATION_TARGET_IGNORED_PARTIAL_CAPABILITY, AGENT_MIGRATION_TARGET_SKIPPED_UNREADABLE_CAPABILITY, AGENT_MIGRATION_SOURCE_USER_IGNORE_CAPABILITY, AGENT_MIGRATION_SOURCE_DRAIN_CAPABILITY, AGENT_MIGRATION_AGENT_RETRY_CAPABILITY]);
+    assert.deepEqual(serverReady?.migrationTransport?.capabilities, [AGENT_MIGRATION_CAPABILITY, AGENT_MIGRATION_TARGET_IGNORE_SOURCES_CAPABILITY, AGENT_MIGRATION_TARGET_IGNORED_PARTIAL_CAPABILITY, AGENT_MIGRATION_TARGET_SKIPPED_UNREADABLE_CAPABILITY, AGENT_MIGRATION_TARGET_IGNORE_LINES_NOT_APPLIED_CAPABILITY, AGENT_MIGRATION_SOURCE_USER_IGNORE_CAPABILITY, AGENT_MIGRATION_SOURCE_DRAIN_CAPABILITY, AGENT_MIGRATION_AGENT_RETRY_CAPABILITY]);
     assert.equal(serverReady?.migrationTransport?.provider, "object_store");
     assert.equal(serverReady?.migrationTransport?.role, "source");
     assert.equal(serverReady?.migrationTransport?.transferKind, "upload");
@@ -6563,23 +8193,18 @@ test("DaemonCore derives default agent dataDir from SLOCK_HOME", async () => {
       agentManagerFactory: (_sendToServer, _daemonApiKey, options) => {
         capturedDataDir = options?.dataDir;
         capturedDaemonInstanceId = options?.daemonInstanceId;
+        bindNoAgentsReportsHost(options?.agentReportsService);
         return {
           setTracer: () => {},
           stopAll: async () => {},
           getRunningAgentIds: () => [],
           getHeldRunnerCredentialIds: () => [],
-          resendPendingServerWakes: () => {},
           startAgent: async () => {},
           stopAgent: () => {},
-          resetWorkspace: () => {},
           deliverMessage: () => {},
           listWorkspace: async () => [],
           readWorkspaceFile: async () => null,
-          deleteWorkspaceDirectory: async () => false,
-          scanAllWorkspaces: async () => [],
-          getAgentRuntimeProfileReports: () => [],
           handleRuntimeProfileNotification: () => {},
-          listSkills: async () => ({ global: [], workspace: [] }),
           detectRuntimeModels: () => null,
         } as unknown as AgentProcessManager;
       },
@@ -6617,38 +8242,36 @@ test("DaemonCore echoes skills list requestId on success and fallback replies", 
           return socket;
         },
       },
-      agentManagerFactory: () => ({
-        setTracer: () => {},
-        stopAll: async () => {},
-        getRunningAgentIds: () => [],
-        getHeldRunnerCredentialIds: () => [],
-        resendPendingServerWakes: () => {},
-        getAgentSessionId: () => null,
-        getAgentLaunchId: () => null,
-        getIdleAgentSessionIds: () => [],
-        startAgent: async () => {},
-        stopAgent: () => {},
-        resetWorkspace: () => {},
-        deliverMessage: () => {},
-        listWorkspace: async () => [],
-        readWorkspaceFile: async () => null,
-        deleteWorkspaceDirectory: async () => false,
-        scanAllWorkspaces: async () => [],
-        getAgentRuntimeProfileReports: () => [],
-        handleRuntimeProfileNotification: () => {},
-        listSkills: async () => {
-          if (failNext) {
-            failNext = false;
-            throw new Error("skill scan failed");
-          }
-          return {
-            global: [{ name: "global", displayName: "Global", description: "global", userInvocable: true }],
-            workspace: [],
-          };
-        },
-        detectRuntimeModels: () => null,
-      }) as unknown as AgentProcessManager,
+      agentManagerFactory: (_sendToServer, _daemonApiKey, options) => {
+        bindNoAgentsReportsHost(options?.agentReportsService);
+        return {
+          setTracer: () => {},
+          stopAll: async () => {},
+          getRunningAgentIds: () => [],
+          getHeldRunnerCredentialIds: () => [],
+          getAgentSessionId: () => null,
+          getAgentLaunchId: () => null,
+          startAgent: async () => {},
+          stopAgent: () => {},
+          deliverMessage: () => {},
+          listWorkspace: async () => [],
+          readWorkspaceFile: async () => null,
+          handleRuntimeProfileNotification: () => {},
+          detectRuntimeModels: () => null,
+        } as unknown as AgentProcessManager;
+      },
     });
+    // The skills come from core's workspace service (agentWorkspaceService.ts), not the agent host.
+    (core as unknown as { agentWorkspaceService: { listSkills: () => Promise<unknown> } }).agentWorkspaceService.listSkills = async () => {
+      if (failNext) {
+        failNext = false;
+        throw new Error("skill scan failed");
+      }
+      return {
+        global: [{ name: "global", displayName: "Global", description: "global", userInvocable: true }],
+        workspace: [],
+      };
+    };
     core.start();
 
     const socket = sockets[0]!;
@@ -6856,16 +8479,16 @@ test("DaemonCore releases machine lock even when agent shutdown fails", async ()
         return socket;
       },
     },
-    agentManagerFactory: () => ({
-      stopAll: () => Promise.reject(shutdownError),
-      getRunningAgentIds: () => [],
-      getHeldRunnerCredentialIds: () => [],
-      resendPendingServerWakes: () => {},
-      getAgentSessionId: () => null,
-      getAgentLaunchId: () => null,
-      getIdleAgentSessionIds: () => [],
-      getAgentRuntimeProfileReports: () => [],
-    }) as unknown as AgentProcessManager,
+    agentManagerFactory: (_sendToServer, _daemonApiKey, options) => {
+      bindNoAgentsReportsHost(options?.agentReportsService);
+      return {
+        stopAll: () => Promise.reject(shutdownError),
+        getRunningAgentIds: () => [],
+        getHeldRunnerCredentialIds: () => [],
+        getAgentSessionId: () => null,
+        getAgentLaunchId: () => null,
+      } as unknown as AgentProcessManager;
+    },
   });
 
   const replacement = new DaemonCore({
@@ -6915,6 +8538,14 @@ test("DaemonCore overrides server-provided agent serverUrl with the live daemon 
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -6962,6 +8593,14 @@ test("DaemonCore ACKs an accepted start dispatch and never spawns its replay twi
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -7051,18 +8690,29 @@ test("View Context: DaemonCore advertises agent-context-view:v0, hands a request
       connectedServerId = options?.connectedServerId;
       const manager = new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
+        agentContextViewService: options?.agentContextViewService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => new FakeDriver(),
       });
-      manager.handleAgentContextViewRequest = async (frame) => {
+      // The request reaches the context view (core's, which the legacy host binds) through core's transcript service (agentTranscriptService.ts).
+      (manager as unknown as { contextView: { handleRequest: (frame: unknown) => Promise<void> } }).contextView.handleRequest = async (frame) => {
         requests.push(frame);
-      };
-      manager.reportAgentContextViewAvailability = (trigger) => {
-        availabilityTriggers.push(trigger);
       };
       return manager;
     },
   });
+  // Core reports availability after the ready through its own context view.
+  (core as unknown as { agentContextViewService: AgentContextViewService }).agentContextViewService.reportAllRunning = (trigger) => {
+    availabilityTriggers.push(trigger);
+  };
   try {
     // The agent manager learns which server this daemon serves (its View Context data is kept per server).
     assert.equal(connectedServerId?.(), null);
@@ -7105,6 +8755,14 @@ test("RFC 071: DaemonCore advertises runtime outcomes, acks processInstanceId on
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -7185,61 +8843,6 @@ test("RFC 071: DaemonCore advertises runtime outcomes, acks processInstanceId on
   }
 });
 
-test("an OAR-only runtime on a Computer with the OAR host turned off fails its start with the reason, never reaching the legacy host", async () => {
-  const dataDir = await mkdtemp(path.join(os.tmpdir(), "slock-daemon-core-test-"));
-  const driver = new FakeDriver({ supportsStdinNotification: true });
-  const sockets: FakeWebSocket[] = [];
-  const previousDisabled = process.env.SLOCK_AGENT_RUNNER_CREDENTIALS_DISABLED;
-  process.env.SLOCK_AGENT_RUNNER_CREDENTIALS_DISABLED = "1";
-  const core = new DaemonCore({
-    serverUrl: "https://daemon.example.com",
-    apiKey: "sk_machine_test",
-    dataDir,
-    oarHost: false,
-    connectionOptions: {
-      wsFactory: () => {
-        const socket = new FakeWebSocket();
-        sockets.push(socket);
-        return socket;
-      },
-    },
-    agentManagerFactory: (sendToServer, daemonApiKey, options) =>
-      new AgentProcessManager(sendToServer, daemonApiKey, {
-        dataDir: options?.dataDir,
-        serverUrl: options?.serverUrl ?? "https://daemon.example.com",
-        driverResolver: () => driver,
-        tracer: options?.tracer,
-        daemonInstanceId: options?.daemonInstanceId,
-      }),
-  });
-  type Outcome = Extract<MachineToServerMessage, { type: "agent:start:outcome" }>;
-  type Activity = Extract<MachineToServerMessage, { type: "agent:activity" }>;
-  try {
-    core.start();
-    const socket = sockets[0]!;
-    openAckingServer(socket);
-    socket.emitServerMessage({
-      type: "agent:start",
-      agentId: "agent-1",
-      startDispatchId: "dispatch-1",
-      launchId: "launch-1",
-      config: makeConfig({ runtime: "qwen", agentCredentialKey: "sk_agent_test" }),
-    });
-    const outcomes = () => socket.sent.filter((msg): msg is Outcome => (msg as { type?: string }).type === "agent:start:outcome");
-    await waitFor(() => outcomes().length >= 1, "start outcome");
-    assert.equal(driver.spawnCalls.length, 0);
-    assert.deepEqual(outcomes().map((frame) => frame.result), [{ kind: "not_spawned", reason: "start_rejected" }]);
-    const failure = socket.sent.find((msg): msg is Activity =>
-      (msg as { type?: string }).type === "agent:activity" && (msg as Activity).detailKind === "runtime_unavailable");
-    assert.match(failure?.detail ?? "", /Qwen Code runs only on the OAR host, which is turned off on this Computer \(RAFT_DAEMON_OAR_HOST_DISABLED\)/);
-  } finally {
-    if (previousDisabled === undefined) delete process.env.SLOCK_AGENT_RUNNER_CREDENTIALS_DISABLED;
-    else process.env.SLOCK_AGENT_RUNNER_CREDENTIALS_DISABLED = previousDisabled;
-    await core.stop();
-    await rm(dataDir, { recursive: true, force: true });
-  }
-});
-
 test("a start whose env vars set PATH or NODE_OPTIONS still starts: the Computer records the names and does not refuse", async () => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "slock-daemon-core-test-"));
   const driver = new FakeDriver({ supportsStdinNotification: true });
@@ -7260,6 +8863,14 @@ test("a start whose env vars set PATH or NODE_OPTIONS still starts: the Computer
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         tracer: options?.tracer,
@@ -7320,6 +8931,14 @@ test("RFC 071: DaemonCore settles a start it rejects before any process as not_s
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         tracer: options?.tracer,
@@ -7396,6 +9015,14 @@ test("RFC 071 outbox through DaemonCore: an old server gets nothing; a supportin
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         tracer: options?.tracer,
@@ -7522,6 +9149,14 @@ test("RFC 071 outbox through DaemonCore: a durable unreliable marker survives a 
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         tracer: options?.tracer,
@@ -7605,6 +9240,14 @@ async function withGatedCore(
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         tracer: options?.tracer,
@@ -8102,6 +9745,14 @@ test("DaemonCore mints a runner credential before starting an agent", async () =
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? serverUrl,
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -8191,6 +9842,14 @@ test("DaemonCore mints no runner credential for a start that rebinds the running
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? serverUrl,
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -8309,6 +9968,14 @@ test("DaemonCore ready lists the runner credentials its live processes hold, wit
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? serverUrl,
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -8415,6 +10082,14 @@ test("DaemonCore declares runner credential renewal and reports a renewed creden
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? serverUrl,
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -8487,6 +10162,14 @@ test("DaemonCore hard-fails start when runner credential mint is disabled by kil
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -8579,6 +10262,14 @@ test("DaemonCore retries transient runner credential mint failure before spawn",
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? serverUrl,
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -8630,6 +10321,14 @@ test("DaemonCore acknowledges direct delivery using the embedded message seq whe
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -8681,6 +10380,95 @@ test("DaemonCore acknowledges direct delivery using the embedded message seq whe
 });
 
 
+test("a delivery that lands while the start is inside startAgent is replayed once the start settles, not left buffered (#wg-ax:#41 6c)", async () => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "slock-daemon-core-test-"));
+  const driver = new FakeDriver();
+  const sockets: FakeWebSocket[] = [];
+  let socketRef: FakeWebSocket | undefined;
+  const lateDelivery = (seq: number) => ({
+    type: "agent:deliver" as const,
+    agentId: "agent-1",
+    seq,
+    deliveryId: `delivery-${seq}`,
+    message: {
+      channel_id: "dm-1",
+      channel_name: "dm",
+      channel_type: "dm" as const,
+      sender_id: "user-1",
+      sender_name: "qa",
+      sender_type: "human" as const,
+      content: `arrived during the start ${seq}`,
+      timestamp: new Date(0).toISOString(),
+      seq,
+      message_id: `msg-${seq}`,
+    },
+  });
+
+  const core = new DaemonCore({
+    serverUrl: "https://daemon.example.com",
+    apiKey: "sk_machine_test",
+    dataDir,
+    connectionOptions: {
+      wsFactory: (_url: string, _options?: Parameters<NonNullable<ConnectionOptions["wsFactory"]>>[1]) => {
+        const socket = new FakeWebSocket();
+        sockets.push(socket);
+        return socket;
+      },
+    },
+    agentManagerFactory: (sendToServer, daemonApiKey, options) => {
+      const manager = new AgentProcessManager(sendToServer, daemonApiKey, {
+        dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
+        serverUrl: options?.serverUrl ?? "https://daemon.example.com",
+        driverResolver: () => driver,
+        defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
+        tracer: options?.tracer,
+      });
+      const startAgent = manager.startAgent.bind(manager);
+      // The server's held-for-start sends land after the core took its
+      // buffered deliveries and while startAgent is still running.
+      manager.startAgent = ((...args: Parameters<typeof startAgent>) => {
+        const result = startAgent(...args);
+        socketRef!.emitServerMessage(lateDelivery(43));
+        socketRef!.emitServerMessage(lateDelivery(44));
+        return result;
+      }) as typeof startAgent;
+      return manager;
+    },
+  });
+
+  try {
+    core.start();
+    const socket = sockets[0];
+    assert.ok(socket, "wsFactory should create a websocket");
+    socketRef = socket;
+    socket.emitOpen();
+
+    socket.emitServerMessage({
+      type: "agent:start",
+      agentId: "agent-1",
+      config: makeConfig(),
+      wakeMessage: lateDelivery(42).message,
+    });
+    await waitFor(() => driver.spawnCalls.length === 1, "agent spawn");
+    await waitFor(
+      () => [43, 44].every((seq) => socket.sent.some((msg: any) => msg.type === "agent:deliver:ack" && msg.agentId === "agent-1" && msg.seq === seq)),
+      "both deliveries that landed during startAgent are routed and acked",
+    );
+  } finally {
+    await core.stop();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+
 test("DaemonCore answers a re-send of an already-acked plain delivery with the ack alone (task #1295)", async () => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "slock-daemon-core-test-"));
   const driver = new FakeDriver();
@@ -8701,6 +10489,14 @@ test("DaemonCore answers a re-send of an already-acked plain delivery with the a
     agentManagerFactory: (sendToServer, daemonApiKey, options) => {
       const manager = new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -8777,6 +10573,14 @@ test("DaemonCore exposes tracked busy transition receipts and ACKs only after tu
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -8875,6 +10679,14 @@ async function withIdleAgentDelivery(
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -8991,6 +10803,14 @@ test("DaemonCore does not acknowledge delivery when no process or idle cache can
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -9060,6 +10880,14 @@ test("DaemonCore queues delivery that races with a freshly queued start", async 
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -9129,6 +10957,14 @@ test("DaemonCore completes legacy runtime profile migration without injection pa
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -9187,6 +11023,14 @@ test("DaemonCore treats legacy runtime profile wake messages as reset no-ops", a
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -9263,6 +11107,14 @@ test("DaemonCore acknowledges runtime profile control mounted in agent config", 
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -9338,6 +11190,14 @@ test("DaemonCore completes runtime profile migration immediately for idle runtim
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -9444,6 +11304,14 @@ test("DaemonCore logs runtime profile daemon release notices to activity after i
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -9548,6 +11416,14 @@ test("DaemonCore preserves delivery trace context on ack", async () => {
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -9652,6 +11528,14 @@ test("DaemonCore keeps an idle auto-restart outside the delivery span", async ()
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -9742,6 +11626,14 @@ test("DaemonCore puts the runtime CLI's own version on each start", async () => 
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -9795,6 +11687,14 @@ test("DaemonCore records a path-free launch_unresolved event when a runtime laun
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -9941,6 +11841,14 @@ async function assertDaemonSpawnFailureProjection(options: {
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -9994,6 +11902,9 @@ async function assertDaemonSpawnFailureProjection(options: {
     assert.equal(failureSpan.attrs?.agentId, "agent-1");
     assert.equal(failureSpan.attrs?.launchId, "launch-1");
     assert.equal(failureSpan.attrs?.failure_detail, undefined);
+    assert.equal(typeof failureSpan.attrs?.runtime_error_class, "string");
+    assert.equal(typeof failureSpan.attrs?.runtime_error_fingerprint, "string");
+    assert.equal(failureSpan.attrs?.runtime_error_message_excerpt, undefined);
     assert.doesNotMatch(JSON.stringify(failureSpan.attrs), options.sensitivePattern);
   } finally {
     unsubscribeLogs();
@@ -10038,6 +11949,14 @@ test("after a failed start, a delivery that finds no process shows that failure 
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -10173,6 +12092,14 @@ test("DaemonCore answers an agent:deliver for an agent with no process and no sn
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -10554,6 +12481,14 @@ test("task #365: the spawn_error report needs BOTH server capabilities (ack and 
     agentManagerFactory: (sendToServer, daemonApiKey, options) => {
       manager = new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => new FakeDriver({ supportsStdinNotification: true }),
         tracer: options?.tracer,
@@ -10616,6 +12551,14 @@ test("task #365: an automatic start claimed against an earlier connection is ref
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -10712,6 +12655,14 @@ test("task #365: a start claimed on connection A that is still preparing (creden
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -10792,6 +12743,14 @@ async function epochHarness(driver: RuntimeDriver) {
     agentManagerFactory: (sendToServer, daemonApiKey, options) =>
       new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -11329,16 +13288,92 @@ test("RFC 060: ready offers runtime-host:oar unless the daemon's OAR host is off
       // #oar-raft:#10: with the OAR host, where this daemon can run the Cursor SDK's child (a daemon
       // dependency; the platform, SEA, Node and resolve rules: oarCursorLaunch.test.ts).
       assert.equal(ready.capabilities?.includes(DAEMON_CAPABILITY_RUNTIME_HOST_OAR_CURSOR), expected && cursorSdkAvailable());
-      // OpenCode on the OAR host: with the OAR host, off Windows (where it runs only Codex).
+      // Grok on the OAR host: Linux/macOS advertise runtime-host:oar:grok, Windows advertises runtime-host:oar:grok:win32 (#proj-raft-computer:#152).
+      assert.equal(ready.capabilities?.includes(DAEMON_CAPABILITY_RUNTIME_HOST_OAR_GROK), expected && process.platform !== "win32");
+      assert.equal(ready.capabilities?.includes(DAEMON_CAPABILITY_RUNTIME_HOST_OAR_GROK_WIN32), expected && process.platform === "win32");
+      // OpenCode on the OAR host: default-on capability off Windows, win32-flagged capability on Windows (#oar-raft:#64).
       assert.equal(ready.capabilities?.includes(DAEMON_CAPABILITY_RUNTIME_HOST_OAR_OPENCODE), expected && process.platform !== "win32");
-      // #oar-raft:#48: Pi on OAR subprocess RPC (Linux/macOS, non-SEA, Pi rpc-entry resolvable).
+      assert.equal(ready.capabilities?.includes(DAEMON_CAPABILITY_RUNTIME_HOST_OAR_OPENCODE_WIN32), expected && process.platform === "win32");
+      // #oar-raft:#48, #oar-raft:#64: Pi on OAR subprocess RPC (Linux/macOS/Windows, non-SEA, non-Electron).
       assert.equal(ready.capabilities?.includes(DAEMON_CAPABILITY_RUNTIME_HOST_OAR_PI), expected && piRpcAvailable());
-      // #oar-raft:#48: Claude on OAR generic launch path (Linux/macOS).
-      assert.equal(ready.capabilities?.includes(DAEMON_CAPABILITY_RUNTIME_HOST_OAR_CLAUDE), expected && process.platform !== "win32");
+      // #oar-raft:#48, #oar-raft:#64: Claude on OAR generic launch path (Linux/macOS/Windows).
+      assert.equal(ready.capabilities?.includes(DAEMON_CAPABILITY_RUNTIME_HOST_OAR_CLAUDE), expected);
+      // #oar-raft:#65, #oar-raft:#66: Kimi Code on OAR KAP (pinned native targets).
+      assert.equal(ready.capabilities?.includes(DAEMON_CAPABILITY_RUNTIME_HOST_OAR_KIMI), expected && isKimiNativeSupportedTarget());
     } finally {
       await core.stop();
       await rm(dataDir, { recursive: true, force: true });
     }
+  }
+});
+
+test("#oar-raft:#66: ready re-emits runtimeCapabilities['kimi-sdk'].oar when pinned native kimi readiness changes while connected", async () => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "slock-daemon-kimi-ready-refresh-"));
+  const sockets: FakeWebSocket[] = [];
+  const binary = Buffer.from("#!/bin/sh\necho 2.7.2-botiverse.1\n");
+  const binarySha = createHash("sha256").update(binary).digest("hex");
+  const pin = {
+    target: "linux-x64" as const,
+    version: "2.7.2-botiverse.1",
+    url: "https://example.invalid/kimi.zip",
+    zipSize: 1,
+    zipSha256: "0".repeat(64),
+    binaryName: "kimi" as const,
+    binarySize: binary.length,
+    binarySha256: binarySha,
+  };
+  resetKimiNativeForTests();
+  const core = new DaemonCore({
+    serverUrl: "https://daemon.example.com",
+    apiKey: "sk_machine_test",
+    dataDir,
+    slockHome: dataDir,
+    runtimeDetector: () => ({ ids: ["kimi-sdk"], versions: {} }),
+    connectionOptions: {
+      wsFactory: () => {
+        const socket = new FakeWebSocket();
+        sockets.push(socket);
+        return socket;
+      },
+    },
+  });
+  const readyFrames = () => sockets[0]!.sent.filter(
+    (msg): msg is Extract<MachineToServerMessage, { type: "ready" }> => (msg as { type?: string }).type === "ready",
+  );
+  try {
+    configureKimiNative({
+      platform: "linux",
+      arch: "x64",
+      pins: { "linux-x64": pin },
+    });
+    core.start();
+    sockets[0]!.emitOpen();
+    await waitFor(() => readyFrames().length >= 1, "initial ready");
+    assert.ok(readyFrames()[0]!.capabilities?.includes(DAEMON_CAPABILITY_RUNTIME_HOST_OAR_KIMI));
+    assert.ok(readyFrames()[0]!.runtimeCapabilities?.["kimi-sdk"]?.legacy);
+    assert.equal(readyFrames()[0]!.runtimeCapabilities?.["kimi-sdk"]?.oar, undefined);
+
+    // Pinned binary lands and verifies -> ready transitions false -> true -> new ready carries .oar.
+    const binDir = path.join(dataDir, "computer", "runtimes", "kimi", pin.version);
+    await mkdir(binDir, { recursive: true });
+    await writeFile(path.join(binDir, pin.binaryName), binary);
+    const resolved = await resolveKimiNative();
+    assert.equal(resolved.kind, "available");
+    await waitFor(() => readyFrames().length >= 2, "post-install ready");
+    assert.ok(readyFrames().at(-1)!.runtimeCapabilities?.["kimi-sdk"]?.oar);
+
+    // Start failure transitions true -> false -> new ready drops .oar; repeat failure emits nothing extra.
+    reportKimiNativeStartFailure("EACCES");
+    await waitFor(() => readyFrames().length >= 3, "post-start-failure ready");
+    assert.equal(readyFrames().at(-1)!.runtimeCapabilities?.["kimi-sdk"]?.oar, undefined);
+    const countAfterDrop = readyFrames().length;
+    reportKimiNativeStartFailure("EACCES");
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(readyFrames().length, countAfterDrop);
+  } finally {
+    await core.stop();
+    resetKimiNativeForTests();
+    await rm(dataDir, { recursive: true, force: true });
   }
 });
 
@@ -11372,6 +13407,8 @@ test("#proj-runtime:#67: ready declares turn-end-compaction:v2, with the OAR hos
       const ready = sockets[0]!.sent.find((msg): msg is Extract<MachineToServerMessage, { type: "ready" }> =>
         (msg as { type?: string }).type === "ready")!;
       assert.equal(ready.capabilities?.includes(DAEMON_CAPABILITY_TURN_END_COMPACTION_V2), true, `oarHost: ${String(oarHost)}`);
+      assert.equal(DAEMON_CAPABILITY_WAKE_RECYCLE_WARM_V2, "wake-recycle-warm:v2", "the wire value the server matches");
+      assert.equal(ready.capabilities?.includes(DAEMON_CAPABILITY_WAKE_RECYCLE_WARM_V2), true, `oarHost: ${String(oarHost)}`);
       assert.equal(DAEMON_CAPABILITY_CONSTRUCTED_INIT_V1, "constructed-init:v1", "the wire value the server matches");
       assert.equal(ready.capabilities?.includes(DAEMON_CAPABILITY_CONSTRUCTED_INIT_V1), true, `oarHost: ${String(oarHost)}`);
       assert.equal(DAEMON_CAPABILITY_AGENT_CONFIG_INTERRUPT, "agent:config-interrupt-v1", "the wire value the server matches");
@@ -11413,6 +13450,7 @@ test("Focus: ready declares agent:focus-v1, with the OAR host on or off", async 
       const ready = sockets[0]!.sent.find((msg): msg is Extract<MachineToServerMessage, { type: "ready" }> =>
         (msg as { type?: string }).type === "ready")!;
       assert.equal(ready.capabilities?.filter((capability) => capability === DAEMON_CAPABILITY_AGENT_FOCUS_V1).length, 1, `oarHost: ${String(oarHost)}`);
+      assert.equal(ready.capabilities?.filter((capability) => capability === DAEMON_CAPABILITY_CATCHUP_NEWEST_FIRST_V1).length, 1, `oarHost: ${String(oarHost)}`);
     } finally {
       await core.stop();
       await rm(dataDir, { recursive: true, force: true });
@@ -11464,7 +13502,7 @@ test("reconciler step 11c: the OAR host marks its spec-stop handbacks in the leg
   try {
     const oarHost = (core as any).agentHosts.oar;
     assert.ok(oarHost, "the OAR host is wired");
-    assert.equal(oarHost.specHandbacks, (core as any).agentManager.specHandbacks);
+    assert.equal(oarHost.specHandbacks, sessionStateOf((core as any).agentManager).specHandbacks);
   } finally {
     await core.stop();
     await rm(dataDir, { recursive: true, force: true });
@@ -11849,6 +13887,14 @@ test("DaemonCore orders agent:config by revision: older than the start or the la
     agentManagerFactory: (sendToServer, daemonApiKey, options) => {
       manager = new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         tracer: options?.tracer,
@@ -11921,6 +13967,14 @@ test("DaemonCore ready reports each running agent's applied config revision: a r
     agentManagerFactory: (sendToServer, daemonApiKey, options) => {
       manager = new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         tracer: options?.tracer,
@@ -12009,6 +14063,14 @@ test("DaemonCore reports a session's model limits with its build revision and re
     agentManagerFactory: (sendToServer, daemonApiKey, options) => {
       manager = new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         tracer: options?.tracer,
@@ -12094,6 +14156,12 @@ async function withMigrationSourceAgent(
     sourceDrainEvents: () => Array<Record<string, unknown>>;
     /** The bodies posted to source-progress, in order. */
     progressReports: Array<Record<string, unknown>>;
+    /** The bodies posted to transport-lost, in order. */
+    transportLost: Array<Record<string, unknown>>;
+    /** The agent's workspace on this Computer. */
+    workspacePath: string;
+    /** Attributes of the trace events with this name, in order. */
+    traceEvents: (name: string) => Array<Record<string, unknown>>;
   }) => Promise<void>,
   options: {
     /** Capabilities the Server's machine:context advertises (default: none). */
@@ -12112,8 +14180,10 @@ async function withMigrationSourceAgent(
   const steps: string[] = [];
   const cancelAcks: Array<Record<string, unknown>> = [];
   const progressReports: Array<Record<string, unknown>> = [];
+  const transportLost: Array<Record<string, unknown>> = [];
   const transferServer = await withHttpServer(async (req, res) => {
     await readRequestBody(req).then((body) => {
+      if (req.url === `${base}/transport-lost`) transportLost.push(JSON.parse(body.toString("utf8")) as Record<string, unknown>);
       if (req.url === `${base}/cancel-ack`) cancelAcks.push(JSON.parse(body.toString("utf8")) as Record<string, unknown>);
       if (req.url === `${base}/resumable/source-progress`) progressReports.push(JSON.parse(body.toString("utf8")) as Record<string, unknown>);
     });
@@ -12159,6 +14229,14 @@ async function withMigrationSourceAgent(
     agentManagerFactory: (sendToServer, daemonApiKey, options) => {
       manager = new AgentProcessManager(sendToServer, daemonApiKey, {
         dataDir: options?.dataDir,
+        sessionState: options?.sessionState,
+        runtimeProcessLedgerService: options?.runtimeProcessLedgerService,
+        providerLimitLedgerService: options?.providerLimitLedgerService,
+        serverStartLedgerService: options?.serverStartLedgerService,
+        agentWorkspaceService: options?.agentWorkspaceService,
+        agentTranscriptService: options?.agentTranscriptService,
+        agentReportsService: options?.agentReportsService,
+        agentRuntimeProfileService: options?.agentRuntimeProfileService,
         serverUrl: options?.serverUrl ?? "https://daemon.example.com",
         driverResolver: () => driver,
         defaultAgentEnvVarsProvider: options?.defaultAgentEnvVarsProvider,
@@ -12244,6 +14322,9 @@ async function withMigrationSourceAgent(
         .filter((row) => row.name === "daemon.migration_transport.source_drain")
         .map((row) => row.attrs ?? {}),
       progressReports,
+      transportLost,
+      workspacePath: path.join(dataDir, agentId),
+      traceEvents: (name) => traceRows(sink).filter((row) => row.name === name).map((row) => row.attrs ?? {}),
     });
   } finally {
     await core.stop();
@@ -12276,6 +14357,31 @@ test("migration source: a busy agent is stopped only after its turn end; a deliv
   });
 });
 
+test("migration source: a workspace over the uncompressed cap fails as too large before the agent is stopped, naming the largest paths", async () => {
+  await withMigrationSourceAgent(async (ctx) => {
+    // Sparse: 11 GiB by lstat, nothing written. Over the 10 GiB cap and its margin.
+    await mkdir(path.join(ctx.workspacePath, "wt-old"), { recursive: true });
+    const big = await open(path.join(ctx.workspacePath, "wt-old", "big.bin"), "w");
+    await big.truncate(11 * 1024 * 1024 * 1024);
+    await big.close();
+    ctx.sendLease({ sourceDrainUntil: FAR_DRAIN_UNTIL });
+    await waitFor(() => ctx.transportLost.length > 0, "the too-large failure");
+    assert.match(
+      String(ctx.transportLost[0]!.message),
+      /^MIGRATION_OBJECT_STORE_BUNDLE_TOO_LARGE:actualBytes=\d+:maxBytes=10737418240:topEntries=wt-old%2F,11811160064;/,
+    );
+    assert.deepEqual(ctx.steps, [], "not stopped, not quiesced, nothing packed");
+    assert.deepEqual(ctx.sourceDrainEvents(), [], "no drain began");
+    assert.equal(ctx.driver.spawnCalls.length, 1);
+    const [sizeCheck] = ctx.traceEvents("daemon.migration_transport.size_check");
+    assert.equal(sizeCheck?.outcome, "too_large");
+    assert.equal(typeof sizeCheck?.duration_ms, "number");
+    const failed = ctx.traceEvents("daemon.migration_transport.object_store").find((attrs) => attrs.outcome === "failed");
+    assert.equal(failed?.size_check, "early");
+    assert.equal(failed?.error_code, "MIGRATION_OBJECT_STORE_BUNDLE_TOO_LARGE");
+  });
+});
+
 test("migration source: an agent that never gets quiet is stopped at the deadline", async () => {
   await withMigrationSourceAgent(async (ctx) => {
     ctx.sendLease({ sourceDrainUntil: new Date(Date.now() + 300).toISOString() });
@@ -12298,6 +14404,37 @@ test("migration source: an idle agent is stopped at once", async () => {
     const [event] = ctx.sourceDrainEvents();
     assert.equal(event?.outcome, "quiet");
     assert.ok(Number(event?.waited_ms) < 1_000);
+  });
+});
+
+test("migration source: at the stop the agent's Workers end parent_moved, bounded, and before the quiesce and the pack", async () => {
+  await withMigrationSourceAgent(async (ctx) => {
+    const calls: Array<{ call: string; maxMs?: number }> = [];
+    // The Worker host's two calls of the move's stop (WorkerHost.parentMoving / endWorkersForMove).
+    const real = (ctx.core as unknown as { workerHost: unknown }).workerHost;
+    (ctx.core as unknown as { workerHost: unknown }).workerHost = {
+      parentMoving: (agentId: string, maxMs: number) => { calls.push({ call: `moving:${agentId}`, maxMs }); ctx.steps.push("workers:moving"); },
+      parentMoveCancelled: () => { calls.push({ call: "cancelled" }); },
+      endWorkersForMove: async () => {
+        ctx.steps.push("workers:ending");
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        ctx.steps.push("workers:ended");
+        return { count: 2, timedOut: false, waitedMs: 100 };
+      },
+    };
+    try {
+      ctx.child.stdout.emit("data", Buffer.from("turn_end\n"));
+      await flush();
+      ctx.sendLease({ sourceDrainUntil: FAR_DRAIN_UNTIL });
+      await waitFor(() => ctx.steps.includes("source-quiesced"), "the quiesce");
+      assert.deepEqual(ctx.steps.slice(0, 5), ["workers:moving", "kill", "workers:ending", "workers:ended", "source-quiesced"], "marked moving before the stop; ended after it, before the quiesce");
+      assert.deepEqual(calls, [{ call: "moving:agent-source-drain", maxMs: MIGRATION_SOURCE_WORKERS_END_MAX_MS }], "not cancelled: the stop went through");
+      assert.equal(MIGRATION_SOURCE_WORKERS_END_MAX_MS, 20_000);
+      const [ended] = ctx.traceEvents("daemon.migration_transport.source_workers_ended");
+      assert.deepEqual({ count: ended?.count, timed_out: ended?.timed_out, waited_ms: ended?.waited_ms, stage: ended?.stage }, { count: 2, timed_out: false, waited_ms: 100, stage: "source_workers_ended" });
+    } finally {
+      (ctx.core as unknown as { workerHost: unknown }).workerHost = real;
+    }
   });
 });
 
@@ -12551,6 +14688,26 @@ test.skipIf(!procPosix)("raft proc: the owner's Stop ends the agent's jobs; a li
     await new Promise((resolve) => setTimeout(resolve, 500));
     for (const pid of [lifecycle, bare, odd, other]) assert.equal(procGroupAlive(pid), true, `job ${pid} still running`);
     assert.equal((await manager.list("agent-lifecycle"))[0]?.state, "running");
+  });
+});
+
+test.skipIf(!procPosix)("task #113: an agent that now runs Codex in Auto or this Computer's Codex config has its full-access raft proc jobs stopped; All Access keeps them", async () => {
+  await withProcJobsCore(async ({ socket, manager, pids }) => {
+    const auto = await startProcSleep(manager, "agent-auto", "web");
+    const inherit = await startProcSleep(manager, "agent-inherit", "web");
+    const full = await startProcSleep(manager, "agent-full", "web");
+    pids.push(auto, inherit, full);
+    const codex = (codexAccess?: "auto" | "inherit") => ({
+      name: "c", displayName: null, description: null, model: "gpt-5.5", runtime: "codex", reasoningEffort: null, envVars: null,
+      sessionId: null, serverUrl: "https://daemon.example.com", authToken: "",
+      runtimeConfig: { version: 1, runtime: "codex", model: { kind: "preset", id: "gpt-5.5" }, mode: { kind: "default" }, ...(codexAccess ? { codexAccess } : {}) },
+    });
+    socket.emitServerMessage({ type: "agent:config", agentId: "agent-full", config: codex(), revision: 2 } as unknown as ServerToMachineMessage);
+    socket.emitServerMessage({ type: "agent:config", agentId: "agent-auto", config: codex("auto"), revision: 2 } as unknown as ServerToMachineMessage);
+    socket.emitServerMessage({ type: "agent:config", agentId: "agent-inherit", config: codex("inherit"), revision: 2 } as unknown as ServerToMachineMessage);
+    await waitFor(() => !procGroupAlive(auto) && !procGroupAlive(inherit), "the Auto and Inherit agents' jobs gone");
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.equal(procGroupAlive(full), true, "an All Access agent's job keeps running");
   });
 });
 

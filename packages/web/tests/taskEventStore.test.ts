@@ -414,20 +414,6 @@ test("local task intents patch task metadata before any socket echo", async () =
     assert.equal(url, "/tasks/task-1");
     return { data: {} };
   });
-  vi.spyOn(api, "post").mockImplementation(async (url: string, body?: unknown) => {
-    assert.equal(url, "/tasks/convert-message");
-    assert.deepEqual(body, { messageId: "message-convert" });
-    return {
-      data: {
-        task: fullTask({
-          id: "task-convert",
-          messageId: "message-convert",
-          taskNumber: 10,
-          title: "Converted message",
-        }),
-      },
-    };
-  });
 
   await useTaskStore.getState().updateTaskStatus("channel-1", "task-1", "done");
   assert.equal(useTaskStore.getState().taskMetadataByMessageId["message-1"]?.status, "done");
@@ -447,11 +433,6 @@ test("local task intents patch task metadata before any socket echo", async () =
   assert.equal(useTaskStore.getState().taskMetadataByMessageId["message-1"], undefined);
   assert.deepEqual(useTaskStore.getState().tasks, []);
   assert.deepEqual(useTaskStore.getState().serverTasks, []);
-
-  const converted = await useTaskStore.getState().convertMessage("message-convert");
-  assert.equal(converted.id, "task-convert");
-  assert.equal(useTaskStore.getState().taskMetadataByMessageId["message-convert"]?.taskNumber, 10);
-  assert.deepEqual(useTaskStore.getState().tasks.map((task) => task.id), ["task-convert"]);
 });
 
 test("unassigned todo -> in_progress uses the authoritative claim/start transition", async () => {

@@ -31,27 +31,34 @@ export class HttpStatusError extends Error {
   readonly toolName: string;
   /** The `error` string of a JSON error body, when there was one. */
   readonly serverError: string | null;
+  /** The `code` string of a JSON error body, when there was one. */
+  readonly serverCode: string | null;
 
-  constructor(toolName: string, status: number, serverError: string | null) {
+  constructor(toolName: string, status: number, serverError: string | null, serverCode: string | null = null) {
     super(`${toolName} failed with HTTP ${status}${serverError ? `: ${serverError}` : ""}`);
     this.name = "HttpStatusError";
     this.status = status;
     this.toolName = toolName;
     this.serverError = serverError;
+    this.serverCode = serverCode;
   }
 }
 
-async function readErrorBodyMessage(response: Response): Promise<string | null> {
+async function readErrorBody(response: Response): Promise<{ error: string | null; code: string | null }> {
   try {
     const text = await response.text();
     const parsed: unknown = JSON.parse(text);
-    if (parsed && typeof parsed === "object" && typeof (parsed as { error?: unknown }).error === "string") {
-      return (parsed as { error: string }).error.slice(0, 300);
+    if (parsed && typeof parsed === "object") {
+      const body = parsed as { error?: unknown; code?: unknown };
+      return {
+        error: typeof body.error === "string" ? body.error.slice(0, 300) : null,
+        code: typeof body.code === "string" ? body.code.slice(0, 100) : null,
+      };
     }
   } catch {
     // Not JSON (an HTML error page, an empty body): the status says it all.
   }
-  return null;
+  return { error: null, code: null };
 }
 
 type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
@@ -97,7 +104,8 @@ export async function executeJsonRequest<T>(
   try {
     const response = await fetchImpl(url, { ...init, signal });
     if (!response.ok) {
-      throw new HttpStatusError(toolName, response.status, await readErrorBodyMessage(response));
+      const body = await readErrorBody(response);
+      throw new HttpStatusError(toolName, response.status, body.error, body.code);
     }
     const data = await response.json() as T;
     return { response, data, durationMs: now() - startedAt };

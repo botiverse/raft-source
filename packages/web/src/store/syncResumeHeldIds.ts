@@ -32,11 +32,14 @@ export function liveHeldIdsForResume(): string[] | null {
   return [...liveHeldIds];
 }
 
+/** Telemetry on `sync:resume` (syncResumeOnJoin.ts says which). */
+export type SyncResumeCause = "load" | "reconnect";
+
 /** The `sync:resume` payload for this page, or null when it has nothing to resume from. */
-export function syncResumePayload({ lastSeq, syncHorizon }: { lastSeq: number; syncHorizon: string | null }) {
+export function syncResumePayload({ lastSeq, syncHorizon }: { lastSeq: number; syncHorizon: string | null }, cause: SyncResumeCause) {
   if (lastSeq <= 0) return null;
-  if (syncHorizon === null) return { lastSeq };
+  if (syncHorizon === null) return { lastSeq, cause };
   // heldIds only with sinceHorizon: they are relative to it.
   const heldIds = liveHeldIdsForResume();
-  return { lastSeq, sinceHorizon: syncHorizon, ...(heldIds ? { heldIds } : {}) };
+  return { lastSeq, sinceHorizon: syncHorizon, ...(heldIds ? { heldIds } : {}), cause };
 }

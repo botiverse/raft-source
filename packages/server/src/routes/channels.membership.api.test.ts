@@ -1,4 +1,4 @@
-import { handlerTraceEvents } from "../test/handlerTraceEvents";
+import { handlerTraceEvents, waitForRequestSpans } from "../test/handlerTraceEvents";
 import { tokenForHuman } from "../test/integration/credentials";
 import { fixturePasswordHash } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
@@ -134,10 +134,10 @@ test("GET /api/channels/dm records DM list phases and constant query shape", asy
   assert.equal(body.find((channel) => channel.id === selfDm.id)?.lastMessagePreview, null);
   assert.equal(body.find((channel) => channel.id === selfDm.id)?.lastMessageSenderName, null);
 
-  const span = sink.getAllSpans().find((candidate) =>
+  const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
     candidate.name === "server.http.request"
     && candidate.attrs?.route_pattern === "/api/channels/dm",
-  );
+  ));
   assert.ok(span, "expected GET /api/channels/dm root span");
 
   const processEventNames = handlerTraceEvents(span.events)

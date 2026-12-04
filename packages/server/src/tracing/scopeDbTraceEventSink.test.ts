@@ -1170,3 +1170,98 @@ test("ScopeDbTraceEventSink treats a failing catalog (503) as a skipped check, n
   assert.deepEqual(exported, [1]);
   assert.deepEqual(skipped, ["catalog_error"]);
 });
+
+test("ScopeDbTraceEventSink drops draft_before/draftBefore/draft_after/draftAfter/contact_hints/contactHints from event and span-fact Append rows (#wg-call:#9, #wg-call:#19)", async () => {
+  const sent: Array<Record<string, unknown>> = [];
+  const client = {
+    table: () => ({
+      catalog: () => ({ get: async () => ({ definition: { columns: [] } }) }),
+      appendStream: () => ({
+        flushIntervalMs() { return this; },
+        channelCapacity() { return this; },
+        maxConcurrentBatches() { return this; },
+        attemptTimeoutMs() { return this; },
+        maxRetries() { return this; },
+        maxElapsedTimeMs() { return this; },
+        build: () => ({
+          send: async (record: Record<string, unknown>) => { sent.push(record); },
+          flush: async () => undefined,
+          shutdown: async () => undefined,
+        }),
+      }),
+    }),
+  } as unknown as NonNullable<ConstructorParameters<typeof ScopeDbTraceEventSink>[0]["client"]>;
+
+  const sink = new ScopeDbTraceEventSink({
+    endpoint: "https://scopedb.example",
+    token: "test-token",
+    serviceName: "slock-server-test",
+    validateLiveSchema: false,
+    batchSize: 10,
+    flushIntervalMs: 60_000,
+    client,
+  });
+
+  const base = makeEventRecord();
+  sink.recordEvent({
+    ...base,
+    span: {
+      ...base.span,
+      attrs: {
+        ...base.span.attrs,
+        draft_before: "SECRET_SCOPEDB_SPAN_DRAFT",
+        draft_after: "SECRET_SCOPEDB_SPAN_AFTER",
+        contact_hints: ["SECRET_SCOPEDB_SPAN_HINT"],
+      },
+    },
+    event: {
+      ...base.event,
+      attrs: {
+        ...base.event.attrs,
+        draftBefore: "SECRET_SCOPEDB_EVENT_DRAFT",
+        draftAfter: "SECRET_SCOPEDB_EVENT_AFTER",
+        contactHints: ["SECRET_SCOPEDB_EVENT_HINT"],
+      },
+    },
+  });
+  sink.recordSpanFact({
+    span: {
+      ...base.span,
+      status: "ok",
+      endTimeMs: base.span.startTimeMs + 10,
+      durationMs: 10,
+      attrs: {
+        ...base.span.attrs,
+        draft_before: "SECRET_SCOPEDB_FACT_DRAFT",
+        draft_after: "SECRET_SCOPEDB_FACT_AFTER",
+        contactHints: ["SECRET_SCOPEDB_FACT_HINT"],
+      },
+      events: [],
+    },
+  });
+  await sink.shutdown();
+
+  assert.equal(sent.length, 2);
+  const serialized = JSON.stringify(sent);
+  for (const secret of [
+    "SECRET_SCOPEDB_SPAN_DRAFT",
+    "SECRET_SCOPEDB_SPAN_AFTER",
+    "SECRET_SCOPEDB_SPAN_HINT",
+    "SECRET_SCOPEDB_EVENT_DRAFT",
+    "SECRET_SCOPEDB_EVENT_AFTER",
+    "SECRET_SCOPEDB_EVENT_HINT",
+    "SECRET_SCOPEDB_FACT_DRAFT",
+    "SECRET_SCOPEDB_FACT_AFTER",
+    "SECRET_SCOPEDB_FACT_HINT",
+  ]) {
+    assert.equal(serialized.includes(secret), false, `secret leaked into ScopeDB row: ${serialized}`);
+  }
+  for (const row of sent) {
+    assert.equal("draft_before" in row, false);
+    assert.equal("draftBefore" in row, false);
+    assert.equal("draft_after" in row, false);
+    assert.equal("draftAfter" in row, false);
+    assert.equal("contact_hints" in row, false);
+    assert.equal("contactHints" in row, false);
+  }
+});

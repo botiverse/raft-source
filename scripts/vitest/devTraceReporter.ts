@@ -22,6 +22,8 @@ import {
   type DevRunResult,
   type DevRunRow,
 } from "../devtrace/devTrace";
+import { addJunitReporter } from "./junitReport";
+import { TEST_IMPACT_META_KEY, impactRow, isTestImpactMeta, testImpactEnabled, type DevImpactRow } from "../devtrace/testImpact";
 
 // Records every Vitest run (local and CI) into the development-process trace:
 // one dev.runs row and one dev.cases row per test case, appended to the local
@@ -58,6 +60,10 @@ export interface DevTraceReporterOptions {
   /** Test seam: spool path and whether to start the uploader. */
   spool?: string;
   upload?: boolean;
+  /** Write dev.runs / dev.cases rows (default true). */
+  trace?: boolean;
+  /** Write one `impact` row per test file that recorded one (RAFT_TEST_IMPACT, scripts/devtrace/testImpact.ts). */
+  impact?: boolean;
 }
 
 export class DevTraceReporter implements Reporter {
@@ -87,9 +93,11 @@ export class DevTraceReporter implements Reporter {
     try {
       const identity = await this.identity;
       if (!identity) return;
-      const rows = this.buildRows(testModules, unhandledErrors, reason, Date.now(), identity);
+      const rows: Array<DevRunRow | DevCaseRow | DevImpactRow> = [];
+      if (this.options.trace ?? true) rows.push(...this.buildRows(testModules, unhandledErrors, reason, Date.now(), identity));
+      if (this.options.impact) rows.push(...this.buildImpactRows(testModules, identity));
       const path = this.options.spool ?? spoolPath(this.env);
-      if (appendRows(rows, path) > 0 && (this.options.upload ?? !isCiEnv(this.env))) startUploader(path, this.env);
+      if (appendRows(rows, path) > 0 && (this.options.trace ?? true) && (this.options.upload ?? !isCiEnv(this.env))) startUploader(path, this.env);
     } catch {
       // Telemetry must never affect the run.
     }
@@ -129,6 +137,22 @@ export class DevTraceReporter implements Reporter {
       ...identity,
     };
     return [run, ...cases];
+  }
+
+  buildImpactRows(testModules: readonly TestModule[], identity: DevRunIdentity): DevImpactRow[] {
+    const startedAt = new Date(this.startedAt).toISOString();
+    const rows: DevImpactRow[] = [];
+    for (const module of testModules) {
+      try {
+        const meta = (module.meta() as Record<string, unknown>)[TEST_IMPACT_META_KEY];
+        if (!isTestImpactMeta(meta)) continue;
+        const file = relative(this.options.worktree, module.moduleId);
+        rows.push(impactRow({ runId: this.runId, startedAt, packageName: this.options.packageName, file, meta, identity }));
+      } catch {
+        // Skip this file's row.
+      }
+    }
+    return rows;
   }
 
   private caseRow(test: TestCase, file: string, startedAt: string, identity: DevRunIdentity): DevCaseRow {
@@ -193,15 +217,21 @@ export const DEV_TRACE_WORKTREE = fileURLToPath(new URL("../..", import.meta.url
 
 // Added through configureVitest so it survives a CLI --reporter override.
 // Every Vitest config in the repo adds it, local and CI alike; watch mode and
-// RAFT_DEV_TRACE=0 skip it.
+// RAFT_DEV_TRACE=0 skip it. RAFT_TEST_IMPACT=1 (its own opt-in, also with the
+// trace off) adds the `impact` rows that the config's recorder setup file collects.
+// Because every config loads this plugin, it also adds the JUnit file reporter
+// when CI sets RAFT_VITEST_JUNIT_DIR (scripts/vitest/junitReport.ts), whatever
+// RAFT_DEV_TRACE says.
 export function devTracePlugin(packageName: string, worktree = DEV_TRACE_WORKTREE) {
-  const options = { packageName, worktree };
   return {
     name: "raft-dev-trace",
     configureVitest({ vitest }: { vitest: { config: { reporters: unknown[]; watch?: boolean } } }) {
-      if (!devTraceEnabled(LOAD_ENV) || vitest.config.watch) return;
+      addJunitReporter(vitest.config, packageName, LOAD_ENV);
+      const trace = devTraceEnabled(LOAD_ENV);
+      const impact = testImpactEnabled(LOAD_ENV) && !LOAD_ENV.VITEST_WORKER_ID && !LOAD_ENV.VITEST_POOL_ID;
+      if ((!trace && !impact) || vitest.config.watch) return;
       if (vitest.config.reporters.some((entry) => entry instanceof DevTraceReporter)) return;
-      vitest.config.reporters.push(new DevTraceReporter(options));
+      vitest.config.reporters.push(new DevTraceReporter({ packageName, worktree, trace, impact }));
     },
   };
 }

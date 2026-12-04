@@ -2,6 +2,7 @@ import { create } from "zustand";
 import type { ServerModelLabelCatalog } from "@botiverse/raft-shared";
 
 import api from "../api/client";
+import { afterFirstScreen } from "../boot/deferredUi";
 import { useServerStore } from "./serverStore";
 
 /**
@@ -166,9 +167,20 @@ function syncCatalogForServer(serverId: string | null | undefined): void {
  * rate bounded. Returns the unsubscribe.
  */
 export function watchModelLabelCatalog(): () => void {
-  syncCatalogForServer(useServerStore.getState().current?.id);
-  return useServerStore.subscribe((state, previous) => {
-    const nextId = state.current?.id;
-    if (nextId !== previous.current?.id) syncCatalogForServer(nextId);
+  let active = true;
+  const scheduleSync = () => {
+    // Model labels are display polish (~110 KB JSON); defer boot fetches until
+    // after first screen (server switches after boot run immediately).
+    afterFirstScreen(() => {
+      if (active) syncCatalogForServer(useServerStore.getState().current?.id);
+    }, "boot:model-label-catalog");
+  };
+  scheduleSync();
+  const unsubscribe = useServerStore.subscribe((state, previous) => {
+    if (state.current?.id !== previous.current?.id) scheduleSync();
   });
+  return () => {
+    active = false;
+    unsubscribe();
+  };
 }

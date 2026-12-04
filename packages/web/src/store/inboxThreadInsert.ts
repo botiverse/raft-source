@@ -28,17 +28,21 @@
  * once (`activity:live_row_inserted`), since it sends no read.
  */
 import { currentTimeMs } from "@botiverse/raft-shared";
+import type { InboxInsertRefusal } from "@botiverse/raft-shared";
 import { emitStateTransitionTrace } from "../utils/stateTransitionTrace";
 import { incrementInboxGroupCounts, hasInboxGroup, touchInboxGroupActivity } from "./inboxGroups";
 import { LIVE_ROW_SKIPPED, noteInPlaceRow, noteInsertedRow } from "./inboxInPlaceUnread";
 import type { InboxLiveUnread, LiveRowReceipt } from "./inboxInPlaceUnread";
 import { buildInsertedThreadRow, insertedRowIndex } from "./inboxInsertedThreadRow";
+import { noteUncertainFacet } from "./inboxRowInsert";
 import type { ThreadUpdatedFrame } from "./inboxInsertedThreadRow";
 import { auditLiveApplied, keepRowState, rowPositionOn } from "./inboxRowPosition";
 import { hasInboxLocalRowHold, inboxBackgroundRefreshPending, inboxListSettled, useInboxStore } from "./inboxStore";
+import { notFollowedRefusal } from "./inboxUnfollowedThreadReply";
 import { isScopeMarkedUnread } from "./markedUnreadStore";
 import { useChannelStore } from "./channelStore";
 import { useMessageStore } from "./messageStore";
+import { peopleActivityRowsOn } from "./quietLine";
 import { useServerStore } from "./serverStore";
 import { isThreadFollowed, useThreadStore } from "./threadStore";
 import type { FollowedThread } from "./threadStore";
@@ -57,21 +61,27 @@ export function receiveUnlistedThreadReply(
   receipt: LiveRowReceipt,
   serverId: string | null,
 ): LiveRowReceipt {
-  if (receipt.skipped || receipt.refused !== "not_listed" || !live || replyGap) return receipt;
-  if (!serverId || serverId !== (useServerStore.getState().current?.id ?? null) || !rowPositionOn(serverId)) return receipt;
+  if (receipt.skipped || receipt.refused !== "not_listed") return receipt;
+  // Each fallback says which guard refused (X-Raft-Fetch-Refused-Detail), so the main one can be fixed.
+  const refuse = (detail: InboxInsertRefusal): LiveRowReceipt => ({ ...receipt, detail });
+  if (!live) return refuse("no_live");
+  if (replyGap) return refuse("reply_gap");
+  if (!serverId || serverId !== (useServerStore.getState().current?.id ?? null)) return refuse("other_server");
+  if (!rowPositionOn(serverId)) return refuse("flag_off");
   const state = useInboxStore.getState();
-  if (!inboxListSettled(state, true) || inboxBackgroundRefreshPending()) return receipt;
+  if (!inboxListSettled(state, true)) return refuse("not_settled");
+  if (inboxBackgroundRefreshPending()) return refuse("read_pending");
   const key = `thread:${frame.threadChannelId}`;
-  if (hasInboxLocalRowHold(key) || isScopeMarkedUnread(frame.threadChannelId)) return receipt;
-  if (!isThreadFollowed(useThreadStore.getState(), frame.parentMessageId)) return receipt;
+  if (hasInboxLocalRowHold(key) || isScopeMarkedUnread(frame.threadChannelId)) return refuse("row_held");
+  if (!isThreadFollowed(useThreadStore.getState(), frame.parentMessageId)) return refuse(notFollowedRefusal(frame));
   const parentChannelId = frame.latestReply?.conversationContext?.parentChannelId;
   const channels = useChannelStore.getState();
   const parent = channels.channels.find((channel) => channel.id === parentChannelId) ?? channels.dmChannels.find((channel) => channel.id === parentChannelId);
-  const built = buildInsertedThreadRow({ frame, live, followed, parent, viewerId: useMessageStore.getState().currentUserId });
-  if ("refused" in built) return receipt;
+  const built = buildInsertedThreadRow({ frame, live, followed, parent, viewerId: useMessageStore.getState().currentUserId, peopleActivityRows: peopleActivityRowsOn() });
+  if ("refused" in built) return refuse(`row_${built.refused}`);
   const { row } = built;
   const index = insertedRowIndex(state.items, row, state.hasMore);
-  if (index === null) return receipt;
+  if (index === null) return refuse("below_window");
   const message = frame.latestReply!;
   keepRowState(frame.threadChannelId, built.state);
   // New to the list unless more rows follow and its channel's group is listed: then it may be one past
@@ -80,6 +90,7 @@ export function receiveUnlistedThreadReply(
   const baseline = known ? followed?.unreadCount ?? 0 : 0;
   const unreadDelta = row.unreadCount - baseline;
   noteInsertedRow(frame.threadChannelId, row.latestActivitySeq!, baseline);
+  if (known) noteUncertainFacet(row.parentChannelId); // #triage:#618: its facet's count may be short by it
   noteInPlaceRow(row, live, message, "inserted");
   useInboxStore.setState((current) => ({
     items: [...current.items.slice(0, index), row, ...current.items.slice(index)],

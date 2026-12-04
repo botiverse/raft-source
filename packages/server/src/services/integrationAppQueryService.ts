@@ -28,6 +28,9 @@ function committedProjection(row: {
   createdAt: Date;
   updatedAt: Date;
   homepageUrl: string | null;
+  privacyPolicyUrl: string | null;
+  supportUrl: string | null;
+  examples: string[];
   callbackUrl: string | null;
   agentManifestUrl: string | null;
   setupUrl: string | null;
@@ -56,6 +59,9 @@ function committedProjection(row: {
     updatedAt: row.updatedAt.toISOString(),
     description: row.description,
     homepageUrl: row.homepageUrl,
+    privacyPolicyUrl: row.privacyPolicyUrl,
+    supportUrl: row.supportUrl,
+    examples: row.examples,
     callbackUrl: row.callbackUrl,
     agentManifestUrl: row.agentManifestUrl,
     ...(row.setupUrl ? {
@@ -132,6 +138,9 @@ const MANAGEABLE_APP_COLUMNS = {
   createdAt: oauthClients.createdAt,
   updatedAt: oauthClients.updatedAt,
   homepageUrl: oauthClients.homepageUrl,
+  privacyPolicyUrl: oauthClients.privacyPolicyUrl,
+  supportUrl: oauthClients.supportUrl,
+  examples: oauthClients.examples,
   callbackUrl: oauthClients.returnUrl,
   agentManifestUrl: oauthClients.agentManifestUrl,
   setupUrl: oauthClients.setupUrl,

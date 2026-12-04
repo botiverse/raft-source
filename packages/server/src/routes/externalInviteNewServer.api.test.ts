@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, APPSUMO_PLAN_LIMITS, MAX_JOINT_CHANNEL_SERVERS } from "@botiverse/raft-shared";
+import { APPSUMO_PLAN_LIMITS, MAX_JOINT_CHANNEL_SERVERS } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import { appSumoLicenseBindings, appSumoLicenses, channelConversionJobs, channelExternalInvites, channelHumans, channels, featureFlagRules, featureFlags, jointChannelServers, serverMembers, servers } from "../db/schema";
 import { parseAppSumoLicenseKey } from "../services/appSumoContracts";
@@ -13,7 +13,7 @@ import { createServerAsOwner } from "../services/serverCreateService";
 import { __setServerCreateRateLimitForTests } from "../services/serverCreateLimits";
 import { createServer } from "../services/serverService";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableExternalChannelsFlag, login, seedUser, sha256 } from "../test/externalInviteFixture";
+import { login, seedUser, sha256 } from "../test/externalInviteFixture";
 import { seedBoundGuest } from "../test/guestFixture";
 import { capturePaywallHits, captureRefusalSpans } from "../test/integration/paywallHits";
 
@@ -34,11 +34,10 @@ async function person(baseUrl: string, label: string): Promise<Person> {
   return { ...user, token: await login(baseUrl, user.email) };
 }
 
-async function seedHost(baseUrl: string, options: { plan?: "free" | "pro"; flag?: boolean } = {}) {
+async function seedHost(baseUrl: string, options: { plan?: "free" | "pro" } = {}) {
   const owner = await person(baseUrl, "ns-host-owner");
   const server = await createServer("New Server Host", `ns-host-${randomBytes(4).toString("hex")}`, owner.id);
   if (options.plan) await getDb().update(servers).set({ plan: options.plan }).where(eq(servers.id, server.id));
-  if (options.flag !== false) await enableExternalChannelsFlag(server.id);
   const room = () => createChannel(server.id, `ns-room-${randomBytes(4).toString("hex")}`, undefined, "private", { type: "user", id: owner.id });
   return { owner, server, room };
 }
@@ -223,7 +222,7 @@ test("refusals the preflight sees create no server, and the invite stays pending
   const invitee = await person(app.baseUrl, "ns-refused");
 
   // A Guest bound to the channel no longer keeps a new server out (P3: the
-  // host's external_channels_v1 is on; the Guest is carried into the joint).
+  // Guest is carried into the joint).
   const withGuest = await host.room();
   await seedBoundGuest({ serverId: host.server.id, userId: (await seedUser(`ns-bound-${randomBytes(4).toString("hex")}`)).id, channelId: withGuest.id });
   const guestInvite = await seedInvite(host, withGuest.id, invitee.email);
@@ -263,21 +262,11 @@ test("refusals the preflight sees create no server, and the invite stays pending
   const elsewhere = await seedInvite(host, (await host.room()).id, invitee.email);
   await refused("another address", stranger, elsewhere.token, 404, NEUTRAL);
   await refused("unknown token", invitee, randomBytes(32).toString("hex"), 404, NEUTRAL);
-  const flagOff = await seedHost(app.baseUrl, { flag: false });
-  const offInvite = await seedInvite(flagOff, (await flagOff.room()).id, invitee.email);
-  await refused("flag off on the host", invitee, offInvite.token, 404, NEUTRAL);
-  assert.equal((await call(app.baseUrl, invitee, "GET", `external-invites/${offInvite.token}`)).status, 404);
-  // The flag turned off on a host that had it: the same.
-  const turnedOff = await host.room();
-  const turnedOffInvite = await seedInvite(host, turnedOff.id, invitee.email);
-  await getDb().delete(featureFlagRules).where(eq(featureFlagRules.flagKey, EXTERNAL_CHANNELS_FEATURE_FLAG_KEY));
-  await refused("flag turned off", invitee, turnedOffInvite.token, 404, NEUTRAL);
-  assert.equal((await inviteRow(turnedOffInvite.id)).status, "pending");
 });
 
-test("a private channel with external_channels_v1 on and no conversion flag: the conversion starts (#wg-rbac:#50)", async ({ app }) => {
+test("a private channel with no conversion flag: the conversion starts (#wg-rbac:#50)", async ({ app }) => {
   // The retired channel_to_joint_conversion_v0 row absent altogether, as after
-  // its prod deletion: external_channels_v1 alone lets the invite convert.
+  // its prod deletion: the invite converts the channel.
   await getDb().delete(featureFlagRules).where(eq(featureFlagRules.flagKey, RETIRED_CONVERSION_FLAG_KEY));
   await getDb().delete(featureFlags).where(eq(featureFlags.key, RETIRED_CONVERSION_FLAG_KEY));
   const host = await seedHost(app.baseUrl);
@@ -302,23 +291,6 @@ async function jointWithOneParticipant(baseUrl: string, host: Host) {
   return room;
 }
 
-/**
- * A joint whose host (`created_by_server_id`) has external channels off, so
- * the per-joint free-server cap still applies (#12580), with `participant`
- * (external channels on, free) connected: its projection is the channel the
- * participant's external invites name.
- */
-async function flagOffJointWithParticipant(baseUrl: string, options: { hostPlan: "free" | "pro" }) {
-  const jointHost = await seedHost(baseUrl, { plan: options.hostPlan, flag: false });
-  const room = await jointHost.room();
-  await convertToJoint(jointHost, room.id);
-  const [hostProjection] = await getDb().select().from(jointChannelServers).where(eq(jointChannelServers.localChannelId, room.id));
-  const participant = await seedHost(baseUrl);
-  const [local] = await getDb().insert(channels).values({ serverId: participant.server.id, name: room.name, type: "joint" }).returning();
-  await getDb().insert(jointChannelServers).values({ jointChannelId: hostProjection!.jointChannelId, serverId: participant.server.id, localChannelId: local!.id });
-  return { jointHost, participant, local: local! };
-}
-
 test("no per-joint free-server cap when the joint's host has external channels on: a third free server is created and connected", async ({ app }) => {
   // #12580: external channels on for the joint's host replaces the 2-free-server
   // cap; a new free server is in no other external channel, so it connects.
@@ -330,42 +302,6 @@ test("no per-joint free-server cap when the joint's host has external channels o
   assert.equal(body.state, "connected");
   assert.equal((await projectionOn(room.id, body.serverId))?.status, "active");
   assert.equal((await inviteRow(invite.id)).status, "accepted");
-});
-
-test("a joint at its free-server cap (its host has external channels off; a free host and a free participant): joint_free_server_limit before creating", async ({ app }) => {
-  const { participant, local } = await flagOffJointWithParticipant(app.baseUrl, { hostPlan: "free" });
-  const invitee = await person(app.baseUrl, "ns-free-cap");
-  const invite = await seedInvite(participant, local.id, invitee.email);
-  const refused = await expectStatus(await connectNew(app.baseUrl, invitee, invite.token), 409, "joint_free_server_limit");
-  // The new server's side (adding a free server), which does not exist yet.
-  assert.deepEqual({ side: refused.limitSide, server: refused.limitServerId }, { side: "connecting", server: null });
-  assert.equal((await ownedServers(invitee.id)).length, 0);
-  assert.equal((await inviteRow(invite.id)).status, "pending");
-});
-
-test("a joint's free-server cap on the invite routes is a paywall hit (joint_channel_free_cap) for the connecting server's own member; not for a server that does not exist yet (#wg-rbac:#60)", async ({ app }) => {
-  const { jointHost, participant, local } = await flagOffJointWithParticipant(app.baseUrl, { hostPlan: "free" });
-  const paywall = capturePaywallHits(app);
-  const spans = captureRefusalSpans(app);
-  const CAP = { status: 409, errorCode: "joint_free_server_limit", limitSide: "connecting" };
-
-  // Before any server is created the refusal names no server: nothing to count it for.
-  const newcomer = await person(app.baseUrl, "ns-cap-newcomer");
-  await expectStatus(await connectNew(app.baseUrl, newcomer, (await seedInvite(participant, local.id, newcomer.email)).token), 409, "joint_free_server_limit");
-  assert.deepEqual(await spans.expect(1, "the preflight's span"), [CAP]);
-  await paywall.expect(0, "no server, no row");
-
-  // A free server the invitee owns: its row, without limit_side (that gate has none).
-  const invitee = await person(app.baseUrl, "ns-cap-owner");
-  const own = await createServer("Own", slug(), invitee.id);
-  const refused = await expectStatus(await connect(app.baseUrl, invitee, (await seedInvite(participant, local.id, invitee.email)).token, own.id), 409, "joint_free_server_limit");
-  assert.deepEqual({ side: refused.limitSide, server: refused.limitServerId }, { side: "connecting", server: own.id });
-  await paywall.expect(1, "the connecting server's owner");
-  assert.deepEqual(paywall.hits().map((hit) => ({ properties: hit.properties, serverId: hit.serverId })), [
-    { properties: { gate: "joint_channel_free_cap", actor: "person", plan: "free", viewer_role: "owner" }, serverId: own.id },
-  ]);
-  assert.deepEqual(await spans.expect(2, "the connect's span"), [CAP, CAP]);
-  assert.ok(![jointHost.server.id, participant.server.id].includes(String(paywall.hits()[0]!.serverId)), "never the other side's server");
 });
 
 test("a joint already at its total server cap: joint_server_limit before creating", async ({ app }) => {
@@ -407,32 +343,6 @@ test("an AppSumo host at its hosted-joint limit, on a joint no other server has 
   assert.deepEqual({ side: refused.limitSide, server: refused.limitServerId }, { side: "host", server: host.server.id });
   assert.equal((await ownedServers(invitee.id)).length, 0);
   assert.equal((await inviteRow(invite.id)).status, "pending");
-});
-
-test("a limit the preflight could not see, after creating: the refusal names the server the caller keeps", async ({ app }) => {
-  // A paid joint host with external channels off (the free-server cap applies,
-  // #12580) and a free participant: a new free server fits (two free servers).
-  const { jointHost: host, participant, local } = await flagOffJointWithParticipant(app.baseUrl, { hostPlan: "pro" });
-  const db = getDb();
-  // Creating "Downgrade" turns the host free after the preflight: three free servers then.
-  await db.execute(sql.raw(`CREATE FUNCTION ns_test_downgrade() RETURNS trigger LANGUAGE plpgsql AS $$
-    BEGIN UPDATE servers SET plan = 'free' WHERE id = '${host.server.id}'; RETURN NEW; END $$`));
-  await db.execute(sql.raw("CREATE TRIGGER ns_test_downgrade AFTER INSERT ON servers FOR EACH ROW WHEN (NEW.name = 'Downgrade') EXECUTE FUNCTION ns_test_downgrade()"));
-  try {
-    const invitee = await person(app.baseUrl, "ns-after-limit");
-    const invite = await seedInvite(participant, local.id, invitee.email);
-    const refused = await expectStatus(await connectNew(app.baseUrl, invitee, invite.token, { name: "Downgrade", slug: slug() }), 409, "joint_free_server_limit");
-    const [kept] = await ownedServers(invitee.id);
-    assert.ok(kept);
-    assert.equal(refused.serverId, kept.id);
-    // The new server's own side now that it exists: upgrading it would let it in.
-    assert.deepEqual({ side: refused.limitSide, server: refused.limitServerId }, { side: "connecting", server: kept.id });
-    assert.equal(await projectionOn(local.id, kept.id), null);
-    assert.equal((await inviteRow(invite.id)).status, "pending");
-  } finally {
-    await db.execute(sql.raw("DROP TRIGGER ns_test_downgrade ON servers"));
-    await db.execute(sql.raw("DROP FUNCTION ns_test_downgrade()"));
-  }
 });
 
 test("an unexpected error after creating (the privacy revalidation times out): the 500 names the server too (Cody)", async ({ app }) => {
@@ -559,11 +469,11 @@ test("a host at its hosting limit, a private channel: connect-new-server is refu
     assert.equal((await inviteRow(invite.id)).status, "pending");
   };
 
-  // A free host: its one slot used.
+  // A free host: its one slot used, which is also its one external channel (the external rule refuses first).
   const free = await seedHost(app.baseUrl, { plan: "free" });
   const used = await free.room();
   await fill(free, used.id);
-  await refusedOn(free, "joint_channel_free_limit_reached", [used.name]);
+  await refusedOn(free, "free_external_limit", [used.name]);
 
   // An AppSumo host: its tier's slots used. The sentence does not tell the limit either.
   const appsumo = await seedHost(app.baseUrl);

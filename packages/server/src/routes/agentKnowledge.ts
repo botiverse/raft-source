@@ -4,10 +4,15 @@ import {
   hasManualContextCapability,
   MANUAL_CONTEXT_CAPABILITY,
   RAFT_CLIENT_CAPABILITIES_HEADER,
+  RAFT_CLIENT_VERSION_HEADER,
+  RAFT_COMPUTER_VERSION_HEADER,
+  RAFT_DAEMON_VERSION_HEADER,
+  RAFT_RUNTIME_HEADER,
   type KnowledgeContextField,
 } from "@botiverse/raft-shared";
 import {
   agentBelongsToServer,
+  agentKnowledgeAudienceForAgent,
   buildAgentKnowledgeIndexCommand,
   buildAgentKnowledgeNotFoundGuidanceWithCandidates,
   normalizeKnowledgeSearchScope,
@@ -23,6 +28,20 @@ import {
   type AgentKnowledgeSearchResult,
   type AgentKnowledgeSource,
 } from "../services/agentKnowledgeService";
+import { refuse, type RefusalInput } from "../lib/refusal";
+import { SERVER_VERSION } from "../version";
+import { getLatestComputerVersion } from "../services/computerVersionService";
+import { COMPUTER_UPGRADE_HINT_VARIANT, manualComputerUpgradeHint } from "../services/agentKnowledgeUpgradeHint";
+
+const KNOWLEDGE_SOURCE_INVALID_REFUSAL: RefusalInput = {
+  code: "knowledge_source_invalid",
+  error: "Knowledge requests must come from an implemented source",
+};
+
+const KNOWLEDGE_AGENT_MISSING_REFUSAL: RefusalInput = {
+  code: "knowledge_agent_missing",
+  error: "Agent no longer exists",
+};
 
 export interface AgentKnowledgeActor {
   agentId: string;
@@ -37,22 +56,15 @@ export async function handleAgentKnowledgeGet(
 ): Promise<void> {
   const startedAt = Date.now();
   const source = resolveKnowledgeSource(req);
+  const requestEnvironment = resolveKnowledgeRequestEnvironment(req);
   if (!source) {
-    res.status(400).json({
-      ok: false,
-      code: "knowledge_source_invalid",
-      error: "Knowledge requests must come from an implemented source",
-    });
+    refuse(res, 400, KNOWLEDGE_SOURCE_INVALID_REFUSAL);
     return;
   }
 
   const topic = normalizeKnowledgeTopic(req.query.topic);
   if (!topic) {
-    res.status(400).json({
-      ok: false,
-      code: "knowledge_topic_invalid",
-      error: "topic query parameter is required",
-    });
+    refuse(res, 400, { code: "knowledge_topic_invalid", error: "topic query parameter is required" });
     return;
   }
 
@@ -64,11 +76,7 @@ export async function handleAgentKnowledgeGet(
     contextRequired,
   );
   if (!intent.ok) {
-    res.status(400).json({
-      ok: false,
-      code: "knowledge_intent_invalid",
-      error: intent.error ?? "intent is invalid",
-    });
+    refuse(res, 400, { code: "knowledge_intent_invalid", error: intent.error ?? "intent is invalid" });
     return;
   }
 
@@ -78,46 +86,37 @@ export async function handleAgentKnowledgeGet(
     contextRequired,
   );
   if (!reason.ok) {
-    res.status(400).json({
-      ok: false,
-      code: "knowledge_reason_invalid",
-      error: reason.error ?? "reason is invalid",
-    });
+    refuse(res, 400, { code: "knowledge_reason_invalid", error: reason.error ?? "reason is invalid" });
     return;
   }
 
   const turnId = resolveCorrelationField(req.query.turn_id, req.header("X-Slock-Turn-Id"));
   if (!turnId.ok) {
-    res.status(400).json({
-      ok: false,
-      code: "knowledge_turn_id_invalid",
-      error: turnId.error,
-    });
+    refuse(res, 400, { code: "knowledge_turn_id_invalid", error: turnId.error });
     return;
   }
 
   const traceId = resolveCorrelationField(req.query.trace_id, req.header("X-Slock-Trace-Id"));
   if (!traceId.ok) {
-    res.status(400).json({
-      ok: false,
-      code: "knowledge_trace_id_invalid",
-      error: traceId.error,
-    });
+    refuse(res, 400, { code: "knowledge_trace_id_invalid", error: traceId.error });
     return;
   }
 
   try {
     const belongs = await agentBelongsToServer(actor.agentId, actor.serverId);
     if (!belongs) {
-      res.status(401).json({ ok: false, code: "knowledge_agent_missing", error: "Agent no longer exists" });
+      refuse(res, 401, KNOWLEDGE_AGENT_MISSING_REFUSAL);
       return;
     }
 
-    const resolved = await resolveAgentKnowledgeDocWithDiscovery(topic);
+    // One audience per request: App-gated pages are visible only where their App is installed.
+    const audience = agentKnowledgeAudienceForAgent(actor.serverId, actor.agentId);
+    const resolved = await resolveAgentKnowledgeDocWithDiscovery(topic, audience);
     if (!resolved) {
       const guidance = await buildAgentKnowledgeNotFoundGuidanceWithCandidates(
         topic,
         contextRequired,
+        audience,
       );
       await recordAgentKnowledgeEvent({
         serverId: actor.serverId,
@@ -125,6 +124,7 @@ export async function handleAgentKnowledgeGet(
         computerId: actor.computerId ?? null,
         topicOrPath: topic,
         source,
+        ...requestEnvironment,
         status: "not_found",
         operation: "get",
         latencyMs: Date.now() - startedAt,
@@ -134,19 +134,20 @@ export async function handleAgentKnowledgeGet(
         reason: reason.value,
         contextContractVersion,
       });
-      res.status(404).json({
-        ok: false,
+      // The step carries the candidates, the suggested ids and the commands.
+      refuse(res, 404, {
         code: "knowledge_not_found",
-        error: guidance.error,
-        indexTopic: guidance.indexTopic,
-        suggestedTopicIds: guidance.suggestedTopicIds,
-        suggested_next_action: guidance.suggestedNextAction,
-        candidates: guidance.candidates,
+        error: "Manual topic not found.",
+        suggestedNextAction: guidance.suggestedNextAction,
       });
       return;
     }
 
-    const doc = resolved.doc;
+    // Only a caller on a Computer can get the line, so only then look up the latest release.
+    const computerVersion = reportedEnvironmentValue(req.header(RAFT_COMPUTER_VERSION_HEADER));
+    const hint = computerVersion ? manualComputerUpgradeHint(computerVersion, await getLatestComputerVersion()) : null;
+    // docVersion stays the page's own: the hint is a line about the caller, not the page.
+    const doc = hint ? { ...resolved.doc, content: `${hint}\n\n${resolved.doc.content}` } : resolved.doc;
     const responseBytes = Buffer.byteLength(doc.content, "utf8");
     await recordAgentKnowledgeEvent({
       serverId: actor.serverId,
@@ -157,8 +158,10 @@ export async function handleAgentKnowledgeGet(
       docVersion: doc.docVersion,
       docState: doc.docState,
       source,
+      ...requestEnvironment,
       status: "success",
       operation: "get",
+      servedVariant: hint ? COMPUTER_UPGRADE_HINT_VARIANT : null,
       resolution: resolved.resolution,
       latencyMs: Date.now() - startedAt,
       responseBytes,
@@ -179,6 +182,7 @@ export async function handleAgentKnowledgeGet(
         computerId: actor.computerId ?? null,
         topicOrPath: topic,
         source,
+        ...requestEnvironment,
         status: "error",
         operation: "get",
         latencyMs: Date.now() - startedAt,
@@ -206,32 +210,21 @@ export async function handleAgentKnowledgeSearch(
 ): Promise<void> {
   const startedAt = Date.now();
   const source = resolveKnowledgeSource(req);
+  const requestEnvironment = resolveKnowledgeRequestEnvironment(req);
   if (!source) {
-    res.status(400).json({
-      ok: false,
-      code: "knowledge_source_invalid",
-      error: "Knowledge requests must come from an implemented source",
-    });
+    refuse(res, 400, KNOWLEDGE_SOURCE_INVALID_REFUSAL);
     return;
   }
 
   const query = normalizeKnowledgeTopic(req.query.query);
   if (!query) {
-    res.status(400).json({
-      ok: false,
-      code: "knowledge_query_invalid",
-      error: "query parameter is required",
-    });
+    refuse(res, 400, { code: "knowledge_query_invalid", error: "query parameter is required" });
     return;
   }
 
   const scope = normalizeKnowledgeSearchScope(req.query.scope);
   if (scope === undefined) {
-    res.status(400).json({
-      ok: false,
-      code: "knowledge_scope_invalid",
-      error: "scope must be omitted or set to recipes",
-    });
+    refuse(res, 400, { code: "knowledge_scope_invalid", error: "scope must be omitted or set to recipes" });
     return;
   }
 
@@ -243,11 +236,7 @@ export async function handleAgentKnowledgeSearch(
     contextRequired,
   );
   if (!intent.ok) {
-    res.status(400).json({
-      ok: false,
-      code: "knowledge_intent_invalid",
-      error: intent.error ?? "intent is invalid",
-    });
+    refuse(res, 400, { code: "knowledge_intent_invalid", error: intent.error ?? "intent is invalid" });
     return;
   }
 
@@ -257,38 +246,26 @@ export async function handleAgentKnowledgeSearch(
     contextRequired,
   );
   if (!reason.ok) {
-    res.status(400).json({
-      ok: false,
-      code: "knowledge_reason_invalid",
-      error: reason.error ?? "reason is invalid",
-    });
+    refuse(res, 400, { code: "knowledge_reason_invalid", error: reason.error ?? "reason is invalid" });
     return;
   }
 
   const turnId = resolveCorrelationField(req.query.turn_id, req.header("X-Slock-Turn-Id"));
   if (!turnId.ok) {
-    res.status(400).json({
-      ok: false,
-      code: "knowledge_turn_id_invalid",
-      error: turnId.error,
-    });
+    refuse(res, 400, { code: "knowledge_turn_id_invalid", error: turnId.error });
     return;
   }
 
   const traceId = resolveCorrelationField(req.query.trace_id, req.header("X-Slock-Trace-Id"));
   if (!traceId.ok) {
-    res.status(400).json({
-      ok: false,
-      code: "knowledge_trace_id_invalid",
-      error: traceId.error,
-    });
+    refuse(res, 400, { code: "knowledge_trace_id_invalid", error: traceId.error });
     return;
   }
 
   try {
     const belongs = await agentBelongsToServer(actor.agentId, actor.serverId);
     if (!belongs) {
-      res.status(401).json({ ok: false, code: "knowledge_agent_missing", error: "Agent no longer exists" });
+      refuse(res, 401, KNOWLEDGE_AGENT_MISSING_REFUSAL);
       return;
     }
 
@@ -299,6 +276,7 @@ export async function handleAgentKnowledgeSearch(
         computerId: actor.computerId ?? null,
         topicOrPath: query,
         source,
+        ...requestEnvironment,
         status: "not_found",
         operation: "search",
         // This is a deliberate language-policy rejection, not an ordinary
@@ -313,16 +291,19 @@ export async function handleAgentKnowledgeSearch(
         contextContractVersion,
       });
       const retryContext = contextRequired ? ", keeping your --intent/--reason" : "";
-      res.status(404).json({
-        ok: false,
+      refuse(res, 404, {
         code: "knowledge_language_unsupported",
         error: "The Manual is written in English and is not translated. Search in English.",
-        suggested_next_action: `Retry the same question using English keywords${retryContext}. To browse all topics, run:\n${buildAgentKnowledgeIndexCommand(contextRequired)}`,
+        suggestedNextAction: `Retry the same question using English keywords${retryContext}. To browse all topics, run:\n${buildAgentKnowledgeIndexCommand(contextRequired)}`,
       });
       return;
     }
 
-    const searchOutcome = await searchAgentKnowledgeDocsWithResolution(query, scope);
+    const searchOutcome = await searchAgentKnowledgeDocsWithResolution(
+      query,
+      scope,
+      agentKnowledgeAudienceForAgent(actor.serverId, actor.agentId),
+    );
     const { results } = searchOutcome;
     const responseBytes = Buffer.byteLength(JSON.stringify({ query, scope, results }), "utf8");
     if (results.length === 0) {
@@ -332,6 +313,7 @@ export async function handleAgentKnowledgeSearch(
         computerId: actor.computerId ?? null,
         topicOrPath: query,
         source,
+        ...requestEnvironment,
         status: "not_found",
         operation: "search",
         latencyMs: Date.now() - startedAt,
@@ -344,11 +326,12 @@ export async function handleAgentKnowledgeSearch(
       const scopeHint = scope ? ` in ${scope}` : "";
       const indexCommand = buildAgentKnowledgeIndexCommand(contextRequired);
       const retryContext = contextRequired ? ", keeping your --intent/--reason" : "";
-      res.status(404).json({
-        ok: false,
+      // The sentence names no flag; the step keeps the --intent/--reason wording.
+      const sentenceContext = contextRequired ? ", keeping your intent and reason" : "";
+      refuse(res, 404, {
         code: "knowledge_not_found",
-        error: `Manual search found no matching topics${scopeHint}. Retry with different keywords${retryContext}.`,
-        suggested_next_action: `Retry with different keywords${retryContext}. To browse all topics, run:\n${indexCommand}`,
+        error: `Manual search found no matching topics${scopeHint}. Retry with different keywords${sentenceContext}.`,
+        suggestedNextAction: `Retry with different keywords${retryContext}. To browse all topics, run:\n${indexCommand}`,
       });
       return;
     }
@@ -362,6 +345,7 @@ export async function handleAgentKnowledgeSearch(
       docVersion: results[0]?.docVersion ?? null,
       docState: results[0]?.docState ?? null,
       source,
+      ...requestEnvironment,
       status: "success",
       operation: "search",
       resolution: searchOutcome.resolution,
@@ -384,6 +368,7 @@ export async function handleAgentKnowledgeSearch(
         computerId: actor.computerId ?? null,
         topicOrPath: query,
         source,
+        ...requestEnvironment,
         status: "error",
         operation: "search",
         latencyMs: Date.now() - startedAt,
@@ -452,6 +437,31 @@ function resolveKnowledgeSource(req: Request): AgentKnowledgeSource | null {
   const client = req.header("X-Raft-Client") ?? req.header("X-Slock-Client");
   if (client === undefined || client === "sdk") return "sdk";
   return client === "cli" ? "cli" : null;
+}
+
+const MAX_REPORTED_ENVIRONMENT_LENGTH = 64;
+
+/**
+ * What the caller reported about itself, and which server build served the
+ * page, so a Manual read can be told apart by environment when mining where
+ * agents get stuck. Versions and runtime are self-reported headers (the CLI
+ * sends its version; a Computer's agent proxy adds daemon version and
+ * runtime), stored as given and cut to a short length; they carry no
+ * authority. Every row written here was served by the server.
+ */
+function resolveKnowledgeRequestEnvironment(req: Request) {
+  return {
+    clientVersion: reportedEnvironmentValue(req.header(RAFT_CLIENT_VERSION_HEADER)),
+    daemonVersion: reportedEnvironmentValue(req.header(RAFT_DAEMON_VERSION_HEADER)),
+    runtime: reportedEnvironmentValue(req.header(RAFT_RUNTIME_HEADER)),
+    contentVersion: SERVER_VERSION,
+    servedFrom: "server" as const,
+  };
+}
+
+function reportedEnvironmentValue(raw: string | undefined): string | null {
+  const value = raw?.trim();
+  return value ? value.slice(0, MAX_REPORTED_ENVIRONMENT_LENGTH) : null;
 }
 
 /**

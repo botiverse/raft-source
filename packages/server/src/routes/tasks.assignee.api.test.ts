@@ -602,7 +602,8 @@ test("in_review deadlock: a third party can unassign, and a different actor can 
 
   const afterRelease = await readTask(task.id);
   assert.equal(afterRelease.claimedById, null, "the reservation must actually be gone");
-  assert.equal(afterRelease.status, "in_review", "releasing must NOT roll the work backwards");
+  // in_review is retired for task v2 tasks: the write above stored in_progress.
+  assert.equal(afterRelease.status, "in_progress", "releasing must NOT roll the work backwards");
 
   // ⭐ And the point of the whole exercise: a different actor can now take it.
   const claimed = await fetch(`${app.baseUrl}/api/tasks/${task.id}/claim`, {

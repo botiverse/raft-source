@@ -1,5 +1,4 @@
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { eq, gt } from "drizzle-orm";
 import { getDb } from "../db/index";
@@ -9,10 +8,6 @@ import { requestPasswordReset, resendVerificationEmail } from "./userService";
 // The hourly limits count the token rows created in the last hour. Each new
 // email used to delete the older rows first, so the count never passed 1 and
 // only the 60-second resend cooldown ever applied.
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 const USER_ID = "22222222-2222-2222-2222-222222222222";
 

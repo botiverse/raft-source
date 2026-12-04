@@ -12,14 +12,13 @@ import { QuoteReplyPreview } from "./QuoteReplyPreview";
 
 export interface QuoteReplyBlocksProps extends MessageMarkdownBodyProps {
   messageId: string;
-  quoteReplyEnabled: boolean;
   resolvedQuotes?: ResolvedInlineQuotesMap;
   readOnly?: boolean;
 }
 
 /**
  * Renders a message's Markdown content with same-conversation inline Quote
- * Reply (`> <excerpt>\n> msg=<id>`) support when `quote_reply_v0` is enabled:
+ * Reply (`> <excerpt>\n> msg=<id>`) support:
  * - Verified blocks (present in per-viewer `resolvedQuotes`) render as
  *   interactive `QuoteReplyPreview` bars with author, timestamp, and jump.
  * - Unresolved / degraded blocks (retracted, cross-conversation, behind history
@@ -27,17 +26,16 @@ export interface QuoteReplyBlocksProps extends MessageMarkdownBodyProps {
  *   in Web display and render as clean plain Markdown blockquotes while
  *   `messages.content` and agent reads stay verbatim.
  * - Supports interleaved multi-point quotes in one message with zero overhead
- *   when `content` has no `msg=<id>` quote line or the flag is off.
+ *   when `content` has no `msg=<id>` quote line.
  */
 export const QuoteReplyBlocks = memo(function QuoteReplyBlocks({
   messageId,
-  quoteReplyEnabled,
   resolvedQuotes,
   readOnly = false,
   content,
   ...markdownProps
 }: QuoteReplyBlocksProps) {
-  const mightHaveInlineQuote = quoteReplyEnabled && hasSameConversationQuoteRef(content);
+  const mightHaveInlineQuote = hasSameConversationQuoteRef(content);
   const hydratedQuotes = useHydratedResolvedQuotes(messageId);
   const effectiveResolvedQuotes = resolvedQuotes ?? hydratedQuotes;
 

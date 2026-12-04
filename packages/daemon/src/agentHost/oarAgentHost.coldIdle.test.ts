@@ -1,8 +1,9 @@
-// Wake recycle on the OAR host (#proj-runtime:#54, RFC 070 step 8b): while
-// the Server's `wake_recycle_oar` is on, a Codex or Grok session that turned
-// cold idle (idle past the gap, context past the threshold, nothing open) is
-// ended keeping its session, and the next start's recycle decision, from the
-// same session summary, starts it fresh with a briefing. Off, nothing changes.
+// Wake recycle on the OAR host (#proj-runtime:#54, RFC 070 step 8b): on by
+// default (`wake_recycle_oar` retired on 2026-11-27), a Codex or Grok session
+// that turned cold idle (idle past the gap, context past the threshold,
+// nothing open) is ended keeping its session, and the next start's recycle
+// decision, from the same session summary, starts it fresh with a briefing.
+// Only RAFT_WAKE_RECYCLE=0 turns it off locally.
 // RED proof: drop `reconcileColdIdle` from `reconcile` (or the sweep's
 // `coldIdleCandidate`) and no cold session is ended; drop its `agentNotIdle`
 // check and a session with a running background task is ended; drop
@@ -45,10 +46,10 @@ async function startIdle(h: Harness, overrides: Partial<AgentConfig> = {}): Prom
   assert.equal(h.sessions[0]!.id, SESSION_ID, "the start resumed the session");
 }
 
-test("#54: wake_recycle_oar on: a cold idle OAR session is ended keeping its session, and the next start recycles it", async () => {
+test("#54: by default (without wakeRecycleOar), a cold idle OAR session is ended keeping its session, and the next start recycles it", async () => {
   const { h, offset } = await coldIdleHarness();
   try {
-    await startIdle(h, { wakeRecycleOar: true });
+    await startIdle(h);
     assert.deepEqual(coldStops(h), [], "just ran: not cold");
 
     offset.ms = 2 * HOUR_MS;
@@ -66,7 +67,7 @@ test("#54: wake_recycle_oar on: a cold idle OAR session is ended keeping its ses
 
     // The Server's next start, on the same session: the summary's facts say cold, so it starts fresh.
     h.waiting.set("agent-1", ["launch-2"]);
-    assert.deepEqual(await h.host.start(request({ launchId: "launch-2", config: config({ wakeRecycleOar: true }), wakeMessage: message("m-2") })), { kind: "started" });
+    assert.deepEqual(await h.host.start(request({ launchId: "launch-2", config: config(), wakeMessage: message("m-2") })), { kind: "started" });
     const recycle = h.events.find((event) => event.name === "daemon.agent.wake_recycle");
     assert.ok(recycle, "recycled at the start");
     assert.equal(recycle.attrs.host, "oar");
@@ -79,18 +80,21 @@ test("#54: wake_recycle_oar on: a cold idle OAR session is ended keeping its ses
   }
 });
 
-test("#54: wake_recycle_oar off (absent or false): nothing is ended, and the next start resumes", async () => {
-  for (const flag of [undefined, false] as const) {
-    const { h, offset } = await coldIdleHarness();
-    try {
-        await startIdle(h, flag === undefined ? {} : { wakeRecycleOar: flag });
-      offset.ms = 2 * HOUR_MS;
-      await sleep(60);
-      assert.deepEqual(coldStops(h), [], `flag ${String(flag)}: no cold-idle stop`);
-      assert.equal(h.host.owns("agent-1"), true);
-    } finally {
-      await h.cleanup();
-    }
+test("#54: retired wakeRecycleOar=false is ignored: cold idle OAR session is still stopped and recycled", async () => {
+  const { h, offset } = await coldIdleHarness();
+  try {
+    await startIdle(h, { wakeRecycleOar: false });
+    offset.ms = 2 * HOUR_MS;
+    await until(() => coldStops(h).length > 0, "retired wakeRecycleOar=false does not disable cold-idle stop");
+    assert.equal(h.host.owns("agent-1"), false);
+    await h.host.unwound("agent-1");
+    h.waiting.set("agent-1", ["launch-2"]);
+    assert.deepEqual(await h.host.start(request({ launchId: "launch-2", config: config({ wakeRecycleOar: false }), wakeMessage: message("m-2") })), { kind: "started" });
+    const recycle = h.events.find((event) => event.name === "daemon.agent.wake_recycle");
+    assert.ok(recycle, "retired wakeRecycleOar=false does not disable recycle at wake");
+    assert.equal(h.opened[1]!.options.resume, undefined, "a fresh session, not a resume");
+  } finally {
+    await h.cleanup();
   }
 });
 
@@ -182,10 +186,10 @@ test("#54: a recent session, or one below the context threshold, is not cold", a
   }
 });
 
-test("#54: the local RAFT_WAKE_RECYCLE=0 still turns the stop off with the flag on", async () => {
+test("#54: the local RAFT_WAKE_RECYCLE=0 still turns the stop off", async () => {
   const { h, offset } = await coldIdleHarness();
   try {
-    await startIdle(h, { wakeRecycleOar: true, envVars: { ...SMALL_THRESHOLD, RAFT_WAKE_RECYCLE: "0" } });
+    await startIdle(h, { envVars: { ...SMALL_THRESHOLD, RAFT_WAKE_RECYCLE: "0" } });
     offset.ms = 2 * HOUR_MS;
     await sleep(60);
     assert.deepEqual(coldStops(h), []);
@@ -246,26 +250,26 @@ test("#63: RAFT_IDLE_PROCESS_STOP_MS=0 keeps an idle Codex process; other runtim
   }
 });
 
-test("#63: with wake_recycle_oar on and a small context, the idle stop (not a recycle) ends it and the next start resumes", async () => {
+test("#63: with a small context, the idle stop (not a recycle) ends it and the next start resumes", async () => {
   const { h, offset } = await coldIdleHarness();
   try {
-    await startIdle(h, { runtime: "codex", envVars: null, wakeRecycleOar: true });
+    await startIdle(h, { runtime: "codex", envVars: null });
     offset.ms = 2 * HOUR_MS;
     await until(() => idleStops(h).length > 0, "the idle process stop");
     assert.deepEqual(coldStops(h), [], "below the recycle threshold: no recycle stop");
     await h.host.unwound("agent-1");
     h.waiting.set("agent-1", ["launch-2"]);
-    assert.deepEqual(await h.host.start(request({ launchId: "launch-2", config: config({ runtime: "codex", envVars: null, wakeRecycleOar: true }), wakeMessage: message("m-2") })), { kind: "started" });
+    assert.deepEqual(await h.host.start(request({ launchId: "launch-2", config: config({ runtime: "codex", envVars: null }), wakeMessage: message("m-2") })), { kind: "started" });
     assert.equal(h.opened[1]!.options.resume, SESSION_ID, "the start's recycle decision read the summary and resumed");
   } finally {
     await h.cleanup();
   }
 });
 
-test("#63: a large-context Codex session with wake_recycle_oar on is recycled, not idle-stopped", async () => {
+test("#63: a large-context Codex session is recycled, not idle-stopped", async () => {
   const { h, offset } = await coldIdleHarness();
   try {
-    await startIdle(h, { runtime: "codex", wakeRecycleOar: true });
+    await startIdle(h, { runtime: "codex" });
     offset.ms = 2 * HOUR_MS;
     await until(() => coldStops(h).length > 0, "the cold-idle recycle stop");
     assert.deepEqual(idleStops(h), [], "the recycle wins");

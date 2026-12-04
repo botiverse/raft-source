@@ -235,7 +235,7 @@ describe("appBotIdentityService", () => {
     assert.ok(agent[0]?.deletedAt, "bot agent is soft-deleted");
 
     const { getServerBillingUsage } = await import("./planService");
-    const usage = await getServerBillingUsage(db, installServer.id);
+    const usage = await getServerBillingUsage(db, installServer.id, "seat_v1");
     assert.equal(usage.agents, 0, "deleted bot not billed");
   });
 
@@ -261,13 +261,13 @@ describe("appBotIdentityService", () => {
     }).returning();
 
     const { getServerBillingUsage } = await import("./planService");
-    const before = await getServerBillingUsage(db, server.id);
+    const before = await getServerBillingUsage(db, server.id, "seat_v1");
     assert.equal(before.agents, 1, "ordinary agent counts");
 
     await db.transaction((tx) =>
       createManagedAppBot(tx, { installId: install.id, serverId: server.id, now: NOW }),
     );
-    const after = await getServerBillingUsage(db, server.id);
+    const after = await getServerBillingUsage(db, server.id, "seat_v1");
     assert.equal(after.agents, 1, "managed bot is not billed");
     assert.equal(after.universalSeats, before.universalSeats);
   });

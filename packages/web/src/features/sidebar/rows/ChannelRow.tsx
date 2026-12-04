@@ -1,10 +1,10 @@
-import { Badge, SidebarItem, SidebarItemChannelIcon, SidebarItemContent, SidebarItemCount, SidebarItemIndicator, SidebarItemMeta, SidebarItemMetaIcon, SidebarItemTitle } from "@botiverse/raft-ui";
+import { SidebarItem, SidebarItemChannelIcon, SidebarItemContent, SidebarItemCount, SidebarItemIndicator, SidebarItemMeta, SidebarItemMetaIcon, SidebarItemTitle } from "@botiverse/raft-ui";
 import Tooltip from "../../../components/ui/Tooltip";
 import { useCallback, memo } from "react";
 import { useIntl } from "react-intl";
 import { Pencil, AtSign } from "lucide-react";
 import type { Channel } from "../../../store/channelStore";
-import { slackSyncHeaderState } from "../../../components/channel/slackSyncHeaderState";
+import { ChannelSlackSyncBadge } from "../../channel/ChannelSlackSyncBadge";
 import { useMessageStore } from "../../../store/messageStore";
 import { ChannelIcon } from "../../../components/channel/channelKindIcon";
 import { getChannelUnreadIndicatorState, shouldShowActivityMutedIcon } from "../../../utils/channelUnreadIndicator";
@@ -12,7 +12,11 @@ import { useScopeMarkedUnread } from "../../../store/markedUnreadStore";
 import { QuietUnreadDot } from "../../../components/layout/QuietUnreadDot";
 import { useParentThreadUnread } from "../../../hooks/useParentThreadUnread";
 import type { SidebarCtxKind, SidebarLongPress } from "../sidebarContextMenu";
+import { SidebarRowCheckbox } from "./SidebarRowCheckbox";
+import { sidebarRowSelectionProps } from "./sidebarRowSelection";
+import type { SidebarRowSelectionChecked } from "./sidebarRowSelection";
 import { sidebarItemClass } from "./sidebarRowClasses";
+import { useRowIntentPrefetch } from "./useRowIntentPrefetch";
 import { ChannelUnreadSegments } from "./ChannelUnreadSegments";
 import { SidebarActivityMutedMark } from "./SidebarActivityMutedMark";
 import { SidebarBrowserInUseMark } from "./SidebarBrowserInUseMark";
@@ -47,15 +51,18 @@ export const ChannelRow = memo(function ChannelRow({
   makeLongPress,
   serverPublicPageLive = false,
   browserInUse = null,
+  selectionChecked = null,
 }: {
   channel: Channel;
   /** The current server's public page is live; with a Guest-visible channel, anyone can read it there. */
   serverPublicPageLive?: boolean;
   /** The built-in browser's kept pages of this conversation use a device or play sound; never for the one on screen. */
   browserInUse?: SidebarBrowserInUse | null;
+  /** Multi-select mode: ticked or not while the sidebar is selecting; null otherwise. */
+  selectionChecked?: SidebarRowSelectionChecked;
   selected: boolean;
   menuOpen: boolean;
-  onSelect: (channel: Channel, clickCount: number) => void;
+  onSelect: (channel: Channel, clickCount: number, event?: React.MouseEvent<HTMLButtonElement>) => void;
   onContextMenu: (e: React.MouseEvent, type: SidebarCtxKind, id: string) => void;
   makeLongPress: (type: SidebarCtxKind, id: string) => SidebarLongPress;
 }) {
@@ -89,7 +96,7 @@ export const ChannelRow = memo(function ChannelRow({
     />
   );
   const handleClick = useCallback(
-    (event: React.MouseEvent<HTMLButtonElement>) => onSelect(channel, event.detail),
+    (event: React.MouseEvent<HTMLButtonElement>) => onSelect(channel, event.detail, event),
     [channel, onSelect],
   );
   const handleContextMenu = useCallback(
@@ -102,6 +109,8 @@ export const ChannelRow = memo(function ChannelRow({
   // needs a joined, unmuted channel, and an unjoined row is dimmed only while
   // it is not selected.
   const tone = dimmed ? "away" : activityMuted ? "muted" : unreadTone ? "unread" : "default";
+  // A first visit's read goes out while the mouse rests on the row (useRowIntentPrefetch).
+  const intentPrefetch = useRowIntentPrefetch("channel", channel.id);
   return (
     <SidebarItem
       data-sidebar-channel-id={channel.id}
@@ -110,9 +119,12 @@ export const ChannelRow = memo(function ChannelRow({
       tone={tone}
       onClick={handleClick}
       onContextMenu={handleContextMenu}
+      {...intentPrefetch}
       {...makeLongPress("channel", channel.id)}
-      className={sidebarItemClass(selected, menuOpen)}
+      className={sidebarItemClass(selected, menuOpen, selectionChecked === true)}
+      {...sidebarRowSelectionProps(selectionChecked)}
     >
+      <SidebarRowCheckbox checked={selectionChecked} />
       {/* `.rf-srow__icon`: a bare # (private: lock) in the 19px ink-3 box —
           never a coloured tile; the recipe turns it sticker-ink when selected. */}
       <SidebarItemChannelIcon>
@@ -122,11 +134,9 @@ export const ChannelRow = memo(function ChannelRow({
         {/* One line with an ellipsis, as every sidebar row (DS `rf-srow__name`).
             The row's tone sets its ink and weight (raft-ui SidebarItem `tone`). */}
         <SidebarItemTitle>{channel.name}</SidebarItemTitle>
-        {channel.bridge?.provider === "slack" && (
-          <Badge appearance="soft" variant={slackSyncHeaderState(channel) ? "warning" : "accent"}>
-            {formatMessage({ id: "settings.slackBridge.providerBadge" })}
-          </Badge>
-        )}
+        {/* The icon says Slack (the mark in its corner); the row shows only a
+            stopped sync, with the header's warning Badge (raft-design channel.md). */}
+        <ChannelSlackSyncBadge channel={channel} />
         {showMutedIcon && <SidebarActivityMutedMark />}
       </SidebarItemContent>
       {/* @you is the yellow @ sticker (Badge `rf-badge--mention`), drawn by raft-ui. */}

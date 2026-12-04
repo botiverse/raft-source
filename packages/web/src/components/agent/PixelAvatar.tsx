@@ -152,6 +152,7 @@ const PixelAvatar = memo(function PixelAvatar({
     <img
       src={src}
       alt=""
+      decoding="async"
       draggable={false}
       className={`size-full shrink-0 ${className}`.trim()}
       style={{ imageRendering: "pixelated" }}
@@ -187,6 +188,7 @@ export const AgentAvatar = memo(function AgentAvatar({
       <img
         src={ottieUrl}
         alt={avatarAlt}
+        decoding="async"
         draggable={false}
         className="size-full shrink-0 object-cover"
         data-agent-ottie-avatar="true"
@@ -198,6 +200,8 @@ export const AgentAvatar = memo(function AgentAvatar({
       <img
         src={avatarUrl!}
         alt={avatarAlt}
+        loading="lazy"
+        decoding="async"
         className="size-full shrink-0 object-cover"
         onError={() => setFailedCustomUrl(avatarUrl)}
       />

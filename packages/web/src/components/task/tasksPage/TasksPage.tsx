@@ -10,6 +10,8 @@ import {
 } from "@botiverse/raft-ui";
 import { SelectionToolbarDock } from "@botiverse/raft-ui/wip";
 
+import { usePagePerformance } from "../../../observability/usePagePerformance";
+import { pageView, useViewSwitchPaint } from "../../../observability/viewSwitchSpan";
 import { useMediaQuery } from "../../../hooks/effectPrimitives";
 import { useFocusRestore } from "../../../hooks/useFocusRestore";
 import { usePinnedHeadRailInset } from "../../../hooks/usePinnedHeadRailInset";
@@ -22,7 +24,6 @@ import { TabRootBar } from "../../layout/TabRootBar";
 import EmptyState from "../../ui/EmptyState";
 import { showToast } from "../../toastBridge";
 import { CreateTaskDialog } from "../DeferredCreateTaskDialog";
-import { TaskCardSkeleton } from "../TasksPanel";
 import { TASK_STATUS_UI } from "../taskStatusUi";
 import { PHONE_ROOT_TOOLBAR_CLASS, TASKS_PAGE_TOOLBAR_CLASS, PHONE_ROOT_VIEWPORT_CLASS, VIEWPORT_CLASS, VIEWPORT_CONTENT_CLASS } from "../tasksPanelViewport";
 import { runTaskBatch } from "./tasksBatch";
@@ -32,7 +33,7 @@ import { useKeepOpenedRowInPlace, useOpenTaskOnTasksPage, useTasksPageOpenTaskId
 import { CountsFailed } from "./TasksPageRowParts";
 import { TasksPageToolbar } from "./TasksPageToolbar";
 import { TasksBoardView } from "./TasksBoardView";
-import { TasksListSkeleton, TasksListView } from "./TasksListView";
+import { TasksListView } from "./TasksListView";
 import { TasksSelectionBar } from "./TasksSelectionBar";
 import { useBatchViewer } from "./useBatchViewer";
 import { useTasksPageCounts } from "./useTasksPageCounts";
@@ -42,6 +43,12 @@ import { readAllLaneTaskIds, shownTaskIds, useTaskSelection } from "./useTaskSel
 
 /** What takes focus in a row (its own box or button). */
 const FOCUSABLE = "button, a[href], input, [tabindex]:not([tabindex='-1'])";
+const EMPTY_TASKS: readonly Task[] = [];
+
+/** Keyed helper so `useMemo` refreshes `doneSince` exactly when the `我的` sort/filters scope changes. */
+function recentDoneSinceForScope(_scope: string): string {
+  return recentDoneSince();
+}
 
 /** An Esc or ⌘A the page leaves alone: a field's, an input method's, or one a menu, popover or dialog takes. */
 function isOthersKey(event: KeyboardEvent): boolean {
@@ -80,16 +87,11 @@ export function TasksPage() {
   const [creating, setCreating] = useState(false);
   const shown = useContext(TasksPageShownContext);
   const scope = useMemo(() => JSON.stringify([tab, view, sort, filters]), [filters, sort, tab, view]);
-  // 你发起的 keeps what was done in the last day: from when its lanes are read afresh (the tab, view, sort, filters or
-  // search change), not from when the page came up. The reads made under the instant before are dropped. (Not when
-  // the page shows again from under a task: its lists are kept as they were.)
-  // Set while rendering the new scope (React's state from a prop change), so its lanes are keyed once.
-  const [since, setSince] = useState(() => ({ scope, doneSince: recentDoneSince() }));
-  let doneSince = since.doneSince;
-  if (since.scope !== scope) {
-    doneSince = recentDoneSince();
-    setSince({ scope, doneSince });
-  }
+  // 你发起的 keeps what was done in the last day: refreshed when its own sort or
+  // filters change, not when merely switching to 全部 or board (which would bust
+  // mineUnfiltered counts and evict cached 我的 lanes).
+  const mineScope = useMemo(() => JSON.stringify([sort, filters]), [filters, sort]);
+  const doneSince = useMemo(() => recentDoneSinceForScope(mineScope), [mineScope]);
   const doneSinceBefore = useRef(doneSince);
   useEffect(() => {
     if (doneSinceBefore.current === doneSince) return;
@@ -125,7 +127,11 @@ export function TasksPage() {
   useEffect(() => {
     scopeRef.current = scope;
   }, [scope]);
-  const known = useTaskStore((s) => s.serverTasks);
+  const hasSelection = selection.selected.size > 0;
+  // Subscribe to serverTasks only while rows are selected so scrolling/loading
+  // pages never re-renders TasksPage + FitToolbar (which triggers a synchronous
+  // layout read across every rendered task row).
+  const known = useTaskStore((s) => (hasSelection ? s.serverTasks : EMPTY_TASKS));
   const viewerId = useAuthStore((s) => s.user?.id ?? null);
   // The lanes the view shows (a folded board column's are not shown).
   const collapsed = useTasksPageStore((s) => s.collapsed);
@@ -164,7 +170,7 @@ export function TasksPage() {
         clearSelection();
         return;
       }
-      if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "a") {
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key?.toLowerCase() === "a") {
         const target = event.target;
         // The list's ⌘A, not the open task's: only from the list or from nowhere.
         if (target instanceof Node && target !== document.body && !root.contains(target)) return;
@@ -217,18 +223,27 @@ export function TasksPage() {
     return target ?? scrollContainerRef.current ?? root;
   }, (target) => ({ preventScroll: !target.closest("[data-task-id]") }));
 
+  // Direct landing on /tasks never hits the conversation content milestone;
+  // report page content settled for boot_timing, web.view.switch, and
+  // openFirstScreenGate as soon as initial Tasks data settles.
+  // Project to booleans/numbers in the selector so subsequent load-more pages do
+  // not re-render TasksPage (and FitToolbarSearch's layout measurement).
+  const anyLaneLoaded = useTasksPageStore((s) => lanes.some((lane) => Boolean(s.lanes[lane.key]?.loaded)));
+  const tasksPageState = counts.failed ? "error" : counts.shown !== null || anyLaneLoaded ? "data" : "pending";
+  const tasksTabState = counts.failed ? "error" : anyLaneLoaded || counts.shown === 0 ? "data" : "pending";
+  usePagePerformance("tasks", tasksPageState);
+  useViewSwitchPaint(pageView("tasks", tab), tasksTabState);
   // A search's hits as the list has read them: every lane of the view read to its end, else null (not known yet).
-  const laneReads = useTasksPageStore((s) => s.lanes);
-  const searchHits = useMemo(() => {
+  const searchHits = useTasksPageStore((s) => {
     if (!counts.searching || view !== "list") return null;
     const ids = new Set<string>();
     for (const lane of lanes) {
-      const read = laneReads[lane.key];
+      const read = s.lanes[lane.key];
       if (!read?.loaded || read.nextCursor !== null) return null;
       for (const id of read.ids) ids.add(id);
     }
     return ids.size;
-  }, [counts.searching, laneReads, lanes, view]);
+  });
 
   const onCreated = useCallback((created: Task[]) => {
     if (created.length === 1) openTask(created[0]!);
@@ -272,14 +287,6 @@ export function TasksPage() {
   let body;
   if (counts.failed) {
     body = <CountsFailed onRetry={counts.retry} testId="tasks-page-failed" />;
-  } else if (counts.shown === null && !counts.searching) {
-    body = (
-      <div aria-busy="true" data-testid="tasks-page-loading">
-        {view === "board"
-          ? <div className="flex flex-col gap-2">{Array.from({ length: 4 }, (_, index) => <TaskCardSkeleton key={index} />)}</div>
-          : <TasksListSkeleton tab={tab} headingLevel={isPhone ? 2 : 3} />}
-      </div>
-    );
   } else if ((counts.searching ? searchHits === 0 : counts.shown === 0) && (narrowed || tab === "all")) {
     body = narrowed ? (
       <EmptyState
@@ -300,8 +307,9 @@ export function TasksPage() {
       />
     );
   } else if (view === "board") {
-    // Searching, the columns are not counted: each shows what it has read.
-    body = counts.columns || counts.searching ? (
+    // Mount immediately even while counts are in flight so open columns fetch their
+    // first page in parallel with counts instead of serializing behind them.
+    body = (
       <TasksBoardView
         tab={tab}
         filters={filters}
@@ -314,8 +322,10 @@ export function TasksPage() {
         selection={selection}
         onMoveSelected={moveSelected}
       />
-    ) : null;
+    );
   } else {
+    // Mount immediately even while counts are in flight so list rows fetch in
+    // parallel with counts instead of serializing behind them.
     body = (
       <TasksListView
         tab={tab}
@@ -325,6 +335,7 @@ export function TasksPage() {
         doneSince={doneSince}
         total={counts.shown}
         countCurrent={counts.current}
+        scrollElementRef={scrollContainerRef}
         headingLevel={isPhone ? 2 : 3}
         openTask={openRow}
         currentTaskId={currentTaskId}

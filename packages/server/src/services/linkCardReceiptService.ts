@@ -3,6 +3,7 @@ import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { currentDate } from "@botiverse/raft-shared";
 import { getDb, type DatabaseExecutor } from "../db";
 import { linkCardAttempts, linkCardClientRequests, linkCardOperations, linkCardViews, type LinkCardOperationState } from "../db/schema";
+import { recordAppCardExecute } from "./appCardExecutors";
 import { admitLinkCardAction } from "./linkCardActionLimits";
 import {
   callLinkCardActionEndpoint, LINK_CARD_STATE_HINTS, linkCardRateLimited, parseLinkCardAppAnswer,
@@ -301,6 +302,8 @@ async function applyStatusAnswer(tx: DatabaseExecutor, op: OperationRow, jti: st
       .where(and(eq(linkCardOperations.operationId, op.operationId), inArray(linkCardOperations.state, from)))
       .returning();
     if (moved) {
+      // #proj-apps:#130: the App's status answer recorded `done`: it knows the person who pressed.
+      if (moved.state === "done") await recordAppCardExecute(tx, moved);
       if ((TERMINAL_STATES as readonly string[]).includes(moved.state)) {
         await tx.update(linkCardViews).set({ pendingOperationId: null })
           .where(and(eq(linkCardViews.viewNonce, op.viewNonce), eq(linkCardViews.pendingOperationId, op.operationId)));

@@ -16,7 +16,9 @@
 // was hidden, not closed) is sent once more through the api client, which
 // refreshes the token. The execute route itself is not keyed: one send per
 // answer is the caller's (the undo hook takes the waiting answer before
-// sending it, so it goes once).
+// sending it, so it goes once). Closing a question card without answering
+// waits for the same Undo and leaves the same way (questionCardClose.ts, through
+// postActionCardKeepalive).
 
 import type { ActionCardFormSubmission } from "@botiverse/raft-shared";
 import { RUNTIME_API_BASE } from "../../runtimeEndpoints";
@@ -29,10 +31,22 @@ import type { WebHttpClientSpan } from "../../utils/webHttpClientTrace";
 import { executeActionCard } from "./actionCardCommon";
 import type { ActionCardMutationResponse } from "./actionCardCommon";
 
-export async function executeActionCardKeepalive(
+export function executeActionCardKeepalive(
   messageId: string,
   confirmationVersion: number | undefined,
   form: ActionCardFormSubmission,
+): Promise<ActionCardMutationResponse> {
+  // As axios writes it: an undefined version is left out.
+  return postActionCardKeepalive(messageId, "execute", { expectedState: "prepared", expectedConfirmationVersion: confirmationVersion, form },
+    () => executeActionCard(messageId, confirmationVersion, form));
+}
+
+/** `POST /actions/:messageId/<action>` with `keepalive`; `throughApiClient` sends it again after a 401 on a page still shown. */
+export async function postActionCardKeepalive(
+  messageId: string,
+  action: "execute" | "close",
+  body: object,
+  throughApiClient: () => Promise<ActionCardMutationResponse>,
 ): Promise<ActionCardMutationResponse> {
   const headers: Record<string, string> = { "Content-Type": "application/json", ...clientRequestHeaders() };
   const token = localStorage.getItem("slock_access_token");
@@ -41,12 +55,12 @@ export async function executeActionCardKeepalive(
   if (serverId) headers["X-Server-Id"] = serverId;
   let span: WebHttpClientSpan | null = null;
   try {
-    span = startWebHttpClientSpan("POST", `/actions/${messageId}/execute`, undefined, RUNTIME_API_BASE);
+    span = startWebHttpClientSpan("POST", `/actions/${messageId}/${action}`, undefined, RUNTIME_API_BASE);
     headers.traceparent = span.traceparent;
   } catch {
     // Tracing is diagnostic only: the answer goes without it.
   }
-  const url = `${RUNTIME_API_BASE.replace(/\/$/, "")}/actions/${messageId}/execute`;
+  const url = `${RUNTIME_API_BASE.replace(/\/$/, "")}/actions/${messageId}/${action}`;
   let response: Response;
   try {
     response = await fetch(url, {
@@ -54,8 +68,7 @@ export async function executeActionCardKeepalive(
       keepalive: true,
       credentials: "same-origin",
       headers,
-      // As axios writes it: an undefined version is left out.
-      body: JSON.stringify({ expectedState: "prepared", expectedConfirmationVersion: confirmationVersion, form }),
+      body: JSON.stringify(body),
     });
   } catch (err) {
     endSpan(span, { requestUrl: url, failure: err });
@@ -70,7 +83,7 @@ export async function executeActionCardKeepalive(
     config: { headers },
   });
   noteAccountDeletionPendingFrom(error);
-  if (response.status === 401 && document.visibilityState === "visible") return executeActionCard(messageId, confirmationVersion, form);
+  if (response.status === 401 && document.visibilityState === "visible") return throughApiClient();
   if (response.status !== 401) recordFailedRequestTraceId(error);
   throw error;
 }

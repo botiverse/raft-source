@@ -2,7 +2,6 @@ import { useCallback, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { ArrowDown, ArrowUp, X } from "lucide-react";
-import { Spinner } from "@botiverse/raft-ui";
 import {
   MessageListJumpControls,
   MessageListJumpPill,
@@ -14,7 +13,7 @@ import { useMessagePlacement } from "../../hooks/useMessagePlacement";
 import type { MessagePlacement } from "../../hooks/useMessagePlacement";
 import { useParentUnreadThreadsForJump } from "../../hooks/useParentThreadUnread";
 import { useThreadStore } from "../../store/threadStore";
-import type { FollowedThread } from "../../store/threadStore";
+import type { FollowedThread, OpenThreadRequest } from "../../store/threadStore";
 import { BottomJumpControls } from "./BottomJumpControls";
 import type { SelectToHere } from "./useSelectToHere";
 
@@ -55,10 +54,11 @@ function placeUnrendered(parentAt: string | undefined, range: LoadedMessageRange
  * once the jump says so the thread is read (as opening it would). Either way
  * the count drops and the next click goes on to the next one.
  * Nothing is remembered between clicks. A parent outside the loaded
- * messages needs its context window first: until it arrives the pill is busy (DS States › Busy: the pixel
- * spinner in place of its arrow and a label that says what is happening,
- * "Loading Thread…"; disabled, but it keeps focus), so the click shows at
- * once. A polite status line says the same to screen readers.
+ * messages needs its context window first: until it arrives the pill is busy (the
+ * pill's `loading`, as a Button's: the pixel spinner in place of its label,
+ * same width and colors, ignores presses but keeps focus), so the click shows
+ * at once. The spinner and a polite status line say "Loading Thread…" to
+ * screen readers.
  *
  * raft-ui's jump controls (message-list.md, "Jump controls"): a
  * MessageListJumpPill with its MessageListJumpPillDismiss joined on one edge,
@@ -67,6 +67,7 @@ function placeUnrendered(parentAt: string | undefined, range: LoadedMessageRange
 export function ThreadUnreadJumpPill({
   channelId,
   onJumpToMessage,
+  onOpenThread,
   bottomButton,
   selectToHere,
   loadedRange,
@@ -76,6 +77,8 @@ export function ThreadUnreadJumpPill({
   channelId: string;
   /** Scroll the channel's chat to this parent message and flash it; a promise when it has to load first. */
   onJumpToMessage: (messageId: string) => void | Promise<ParentJumpResult>;
+  /** Optional override to open an off-window unread thread inside a companion object window. */
+  onOpenThread?: (request: OpenThreadRequest) => void;
   /** The chat's "back to bottom" button, laid out beside the bottom pill. */
   bottomButton?: ReactNode;
   /** Select to here's pill, first on the bottom controls' line (BottomJumpControls). */
@@ -128,11 +131,13 @@ export function ThreadUnreadJumpPill({
   const jump = useCallback(() => {
     if (!target || busy) return;
     if (target.parentInHistory === false && target.repliesInHistory === true) {
-      void useThreadStore.getState().openThread({
+      const request = {
         parentChannelId: channelId,
         parentMessageId: target.parentMessageId,
         threadChannelId: target.threadChannelId,
-      });
+      };
+      if (onOpenThread) onOpenThread(request);
+      else void useThreadStore.getState().openThread(request);
       return;
     }
     const loading = onJumpToMessage(target.parentMessageId);
@@ -150,7 +155,7 @@ export function ThreadUnreadJumpPill({
       if (result.historyLimited) useThreadStore.getState().clearThreadUnread(threadChannelId);
       settle();
     }, settle);
-  }, [busy, channelId, onJumpToMessage, target]);
+  }, [busy, channelId, onJumpToMessage, onOpenThread, target]);
 
   const busyLabel = formatMessage({ id: "message.chatPanel.threadUnreadJumpLoading" });
   const renderPill = (direction: "up" | "down") => {
@@ -160,10 +165,9 @@ export function ThreadUnreadJumpPill({
         data-testid="thread-unread-jump-pill"
         data-placement={direction === "up" ? "top" : "bottom"}
       >
-        <MessageListJumpPill onClick={jump} disabled={busy} focusableWhenDisabled aria-busy={busy || undefined}>
-          {/* DS Spinner › Size: in place of a 16px icon, `sm`. */}
-          {busy ? <Spinner size="sm" aria-hidden="true" /> : <Arrow aria-hidden />}
-          {busy ? busyLabel : formatMessage(
+        <MessageListJumpPill onClick={jump} loading={busy} loadingLabel={busyLabel} aria-busy={busy || undefined}>
+          <Arrow aria-hidden />
+          {formatMessage(
             { id: direction === "up" ? "message.chatPanel.threadUnreadJumpEarliest" : "message.chatPanel.threadUnreadJumpNext" },
             { count: total },
           )}

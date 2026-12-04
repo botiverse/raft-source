@@ -29,6 +29,7 @@ const POSITIONAL_SLUG_COMMANDS = [
   "logs",
   "runners list",
   "runners stop",
+  "diagnostics export",
 ];
 
 /** Resolve a (possibly nested) command by its space-separated path. */

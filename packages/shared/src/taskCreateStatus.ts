@@ -37,20 +37,8 @@ function formatChoices(statuses: readonly string[]): string {
  * `resolveTaskCreateStatus`). No status needs an assignee: statuses have no
  * limits anywhere else (an unassigned task can already be moved to
  * in_progress), so creation adds none (#926 design review).
- *
- * `taskV2`: whether this create makes a task v2 task, once that is known (the
- * `task_v2_conversations_v0` flag of the server the request came through; the
- * same read that sets the new row's `own_conversation`). `false` refuses
- * `backlog` as any other status a task can't start in. Omitted: the list alone,
- * for callers that have not read the flag yet.
  */
-export function checkTaskCreateStatus(requested: unknown, opts: { taskV2?: boolean } = {}): TaskCreateStatusRefusal | null {
-  if (requested === "backlog" && opts.taskV2 === false) {
-    return {
-      code: TASK_CREATE_STATUS_NOT_ALLOWED,
-      message: `A task can't be created as backlog on a server without task conversations: choose ${formatChoices(TASK_CREATE_STATUSES.filter((status) => status !== "backlog"))}.`,
-    };
-  }
+export function checkTaskCreateStatus(requested: unknown): TaskCreateStatusRefusal | null {
   if (requested === undefined || isTaskCreateStatus(requested)) return null;
   const named = typeof requested === "string" ? requested : JSON.stringify(requested);
   return {

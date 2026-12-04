@@ -13,6 +13,7 @@ import {
   externalAppRegistrations,
   messages,
   oauthAccessRequests,
+  oauthAppTextRevisions,
   oauthClientInstalls,
   oauthClientMaintainers,
   oauthClients,
@@ -35,6 +36,7 @@ import {
   mintAgentKey,
   seedAuthFixture,
 } from "./internalAgentApi.auth.testkit";
+import { waitForRequestSpans } from "../test/handlerTraceEvents";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -292,10 +294,10 @@ test("agent-api integration login uses service-aware defaults and closes invalid
   assert.equal(invalidBody.errorCode, "INVALID_SCOPE");
   assert.match(invalidBody.error ?? "", /doesn't offer one of the scopes you asked for/);
 
-  const routeSpans = sink.getAllSpans().filter((span) =>
+  const routeSpans = await waitForRequestSpans(() => sink.getAllSpans().filter((span) =>
     span.name === "server.http.request"
     && span.attrs?.route_pattern === "/internal/agent-api/integrations/login"
-  );
+  ), 2);
   assert.equal(routeSpans.length, 2);
 
   const successClosed = routeSpans[0]?.events.find((event) =>
@@ -334,7 +336,6 @@ test("agent-api inventory and login fail closed for retired built-in rows", asyn
     clientId: "slock-survey",
     appType: "slock_builtin",
     clientSecretHash: createHash("sha256").update(clientSecret).digest("hex"),
-    clientSecret,
     enabled: true,
     publishStatus: "published",
     name: "Slock Survey",
@@ -412,12 +413,16 @@ test("agent-api public uninstalled app returns typed install guidance and an own
     createdByUserId: fixture.ownerId,
     clientId: "public-uninstalled-demo",
     appType: "third_party_global",
-    name: rawClientName,
+    name: "Trusted App",
     description: "Public app awaiting a Server-scoped install",
     homepageUrl: "https://public-uninstalled.example.test",
     returnUrl: "https://public-uninstalled.example.test/login/callback",
   });
+  // A name with a line break is refused on write now; this one is stored as
+  // if written before that rule, so its rendering is still what is checked.
+  await getDb().update(oauthAppTextRevisions).set({ name: rawClientName }).where(eq(oauthAppTextRevisions.clientId, client.id));
   await getDb().update(oauthClients).set({
+    name: rawClientName,
     enabled: true,
     publishStatus: "published",
     humanMarketplaceVisible: true,
@@ -593,7 +598,7 @@ test("agent-api public uninstalled app returns typed install guidance and an own
     eq(oauthClientInstalls.serverId, fixture.serverId),
     eq(oauthClientInstalls.clientId, client.id),
   ))).length, 0, "hostile rename after prepare must reject with zero installation writes");
-  await getDb().update(oauthClients).set({ name: client.name }).where(eq(oauthClients.id, client.id));
+  await getDb().update(oauthClients).set({ name: rawClientName }).where(eq(oauthClients.id, client.id));
 
   await getDb().update(oauthClients).set({ humanMarketplaceVisible: false }).where(eq(oauthClients.id, client.id));
   const hiddenAfterPrepare = await fetch(`${app.baseUrl}/api/actions/${cardMessageId}/execute`, {

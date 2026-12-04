@@ -5,6 +5,7 @@ import {
   buildAgentApiRoutePath,
   buildContractAgentPathForRoute,
   createAgentApiClient,
+  createAgentApiContractSurfaceClient,
   createAgentApiSurfaceClient,
   requestContractAgentRoute,
 } from "./agentApiPath";
@@ -954,4 +955,25 @@ test("requestContractAgentRoute preserves a typed known-response proxy failure",
       return true;
     },
   );
+});
+
+test("contract surface client rethrows a CliError the HTTP client threw (a Worker scope refusal), not a transport failure", async () => {
+  const { artifactsRead } = await import("@botiverse/raft-shared/src/agentCliSurface");
+  const refusal = new CliError({ message: "A Worker can't read that artifact.\nNext: raft worker report --kind needs_parent \"...\"" });
+  const api = createAgentApiContractSurfaceClient({
+    request: async () => { throw refusal; },
+  });
+  await assert.rejects(artifactsRead(api, { artifact: "a1b2c3d4" }), (error) => error === refusal);
+});
+
+test("contract surface client keeps a network error as the operation's retryable transport failure", async () => {
+  const { artifactsRead } = await import("@botiverse/raft-shared/src/agentCliSurface");
+  const api = createAgentApiContractSurfaceClient({
+    request: async () => { throw new TypeError("fetch failed"); },
+  });
+  const outcome = await artifactsRead(api, { artifact: "a1b2c3d4" });
+  assert.equal(outcome.ok, false);
+  if (outcome.ok) return;
+  assert.equal(outcome.error.code, "TRANSPORT_ERROR");
+  assert.equal(outcome.error.retryable, true);
 });

@@ -1,6 +1,7 @@
 import type { Request, Response } from "express";
 import { handleNewsletterWebhookPayload, verifyResendWebhookSignature } from "../services/newsletterService";
 import { handlePaidLifecycleWebhookPayload } from "../services/paidLifecycleService";
+import { refuse } from "../lib/refusal";
 
 // POST /api/webhooks/resend — Resend webhook (registered in app.ts with raw body)
 export async function resendNewsletterWebhookHandler(req: Request, res: Response): Promise<void> {
@@ -8,7 +9,7 @@ export async function resendNewsletterWebhookHandler(req: Request, res: Response
   const timestamp = req.headers["svix-timestamp"];
   const id = req.headers["svix-id"];
   if (!signature || !timestamp || !id) {
-    res.status(400).json({ error: "Missing Resend webhook signature headers" });
+    refuse(res, 400, { code: "invalid_request", error: "Missing Resend webhook signature headers" });
     return;
   }
 
@@ -36,6 +37,6 @@ export async function resendNewsletterWebhookHandler(req: Request, res: Response
     res.json({ received: true, ...result });
   } catch (err: any) {
     console.error("[Newsletter] Resend webhook error:", err?.message ?? err);
-    res.status(400).json({ error: "Resend webhook verification failed" });
+    refuse(res, 400, { code: "invalid_request", error: "Resend webhook verification failed" });
   }
 }

@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { noteMessageOpenIntent } from "../../utils/messageNotFoundTrace";
 import { useIntl } from "react-intl";
 import { Bookmark, BookmarkMinus, Copy, Link } from "lucide-react";
 import {
@@ -13,14 +14,16 @@ import {
   ScrollArea,
 } from "@botiverse/raft-ui";
 import { ThreadIcon } from "@botiverse/ricons";
-import { PLAN_CONFIG } from "@botiverse/raft-shared";
+import { extractQuoteReplyPreviewText, PLAN_CONFIG } from "@botiverse/raft-shared";
 import { useSavedStore } from "../../store/savedStore";
 import type { SavedEntry } from "../../store/savedStore";
 import { useAgentStore } from "../../store/agentStore";
+import { useLoungeTitleForChannel } from "../agent/agentLounge";
 import { useAuthStore } from "../../store/authStore";
 import { useServerStore } from "../../store/serverStore";
 import { useThreadStore } from "../../store/threadStore";
 import { useAppNavigate, useMobileBack, buildMessagePermalink } from "../../hooks/useAppNavigate";
+import { usePagePerformance } from "../../observability/usePagePerformance";
 import { resolveMessageSenderMemberFromList } from "../../utils/messageSenderMember";
 import { openMessagePlace, savedTaskMessagePlace } from "../../utils/messagePlace";
 import { formatRelativeTime } from "../../utils/relativeTime";
@@ -76,9 +79,11 @@ const SavedItem = memo(function SavedItem({ entry, onOpenEntry, onRemoveMessage,
   const sourceChannelName = inParent
     ? entry.parentChannelName
     : entry.channelName;
+  // An agent's Lounge is named after its agent; the server's name for it is a reserved slug.
+  const loungeTitle = useLoungeTitleForChannel(isDm ? null : inParent ? entry.parentChannelId : entry.channelId);
   const channelLabel = isDm
     ? `@${entry.senderName || entry.senderId}`
-    : `#${sourceChannelName}`;
+    : loungeTitle ?? `#${sourceChannelName}`;
 
   const senderAgent = entry.senderType === "agent"
     ? agents.find((a) => a.id === entry.senderId)
@@ -169,7 +174,7 @@ const SavedItem = memo(function SavedItem({ entry, onOpenEntry, onRemoveMessage,
             </span>
           </div>
           <p className={SAVED_ROW_BODY_CLASS}>
-            {messageCardFallbackText(entry.content)}
+            {extractQuoteReplyPreviewText(messageCardFallbackText(entry.content))}
           </p>
         </div>
         <div className={SAVED_ROW_TOGGLE_SLOT_CLASS}>
@@ -192,16 +197,16 @@ const SavedItem = memo(function SavedItem({ entry, onOpenEntry, onRemoveMessage,
 
       <ContextMenuContent>
         <ContextMenuItem onClick={handleCopyLink}>
-          <Link size={14} />
+          <Link />
           <span>{formatMessage({ id: "saved.copyLink" })}</span>
         </ContextMenuItem>
         <ContextMenuItem onClick={handleCopyMarkdown}>
-          <Copy size={14} />
+          <Copy />
           <span>{formatMessage({ id: "saved.copyMarkdown" })}</span>
         </ContextMenuItem>
         <ContextMenuSeparator />
         <ContextMenuItem onClick={handleRemove}>
-          <BookmarkMinus size={14} />
+          <BookmarkMinus />
           <span>{formatMessage({ id: "saved.remove" })}</span>
         </ContextMenuItem>
       </ContextMenuContent>
@@ -264,6 +269,9 @@ export default function SavedPanel({ embedded = false }: {
   const loadMore = useSavedStore((s) => s.loadMore);
   const hasMore = useSavedStore((s) => s.hasMore);
   const loading = useSavedStore((s) => s.loading);
+  const loaded = useSavedStore((s) => s.loaded);
+  const loadFailed = useSavedStore((s) => s.loadFailed);
+  usePagePerformance("saved", loadFailed && !loaded ? "error" : loaded ? "data" : "pending", { enabled: !embedded });
   const unsaveMessage = useSavedStore((s) => s.unsaveMessage);
   // Saved messages behind the plan's 30-day window are not listed; a card
   // counts them (cindyz, task #8, frame 16). A plan change reloads the list
@@ -284,7 +292,8 @@ export default function SavedPanel({ embedded = false }: {
     if (taskPlace) {
       openMessagePlace(taskPlace, nav);
     } else if (entry.channelType === "thread" && entry.parentChannelId && entry.parentMessageId) {
-      nav.toMessage(entry.parentChannelId, entry.parentMessageId);
+      nav.toMessage(entry.parentChannelId, entry.parentMessageId, { via: "saved" });
+      noteMessageOpenIntent(entry.messageId, "saved");
       // Stryker disable all: typed thread payload shape is covered by openThread payload/source contracts.
       void openThread({
         parentChannelId: entry.parentChannelId,
@@ -293,7 +302,7 @@ export default function SavedPanel({ embedded = false }: {
       });
       // Stryker restore all
     } else {
-      nav.toMessage(entry.channelId, entry.messageId);
+      nav.toMessage(entry.channelId, entry.messageId, { via: "saved" });
     }
   }, [nav, openThread]);
 
@@ -305,9 +314,11 @@ export default function SavedPanel({ embedded = false }: {
     // The route can mount one render before ServerResolver selects the URL's
     // server.  An early request has no X-Server-Id and is rejected/empty;
     // retry when the authoritative server context arrives so a refresh cannot
-    // make an existing Saved row appear to disappear permanently.
+    // make an existing Saved row appear to disappear permanently. Joining an
+    // in-flight load (or skipping one that just landed from preloadServerRoute)
+    // avoids discarding the <head> boot prefetch on direct /saved opens.
     if (!serverId) return;
-    void loadSaved({ query: "", sortDirection: "desc" });
+    void loadSaved({ query: "", sortDirection: "desc", skipIfFreshMs: 5_000 });
   }, [loadSaved, serverId]);
 
   useEffect(() => {
@@ -340,7 +351,7 @@ export default function SavedPanel({ embedded = false }: {
   const firstLoad = loading && saved.length === 0 && historyHiddenCount === 0 && !refreshing;
   const refreshSaved = useCallback(async () => {
     setRefreshing(true);
-    const loaded = await loadSaved({ query: "", sortDirection: "desc" });
+    const loaded = await loadSaved({ query: "", sortDirection: "desc", force: true });
     setRefreshing(false);
     if (loaded === false) {
       showToast({ title: formatMessage({ id: "saved.loadError" }), type: "warning" });
@@ -398,7 +409,6 @@ export default function SavedPanel({ embedded = false }: {
             className="flex flex-1 flex-col items-center justify-center"
             icon={<Bookmark size={36} />}
             title={formatMessage({ id: "emptyState.noSavedTitle" })}
-            description={formatMessage({ id: "saved.emptyDescription" })}
           />
         ) : (
           // A list of cells: 2px between rows, 8px at its ends with the

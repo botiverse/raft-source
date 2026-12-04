@@ -1,7 +1,7 @@
 // `raft artifact settle` / `unsettle` (#334) through the real parser: the
 // artifact reaches the request, the answers are the shared text (settled,
 // already settled, Working again), and a server without Settled (the flag
-// off, or no route at all) says so with Code: SETTLED_NOT_AVAILABLE.
+// off, or no route at all) says so in its sentence, without a Code line.
 import assert from "node:assert/strict";
 
 import type { ApiResponse } from "../../client";
@@ -91,11 +91,11 @@ test("unsettle: Working again, or already", async () => {
   assert.equal(already.stdout, `"Proto" is Working already: nothing changed.\n`);
 });
 
-test("a server without Settled: the flag off, or no route at all, both say so with its code", async () => {
+test("a server without Settled: the flag off, or no route at all, both say so", async () => {
   const off = await run(["artifact", "settle", "pt_abc"], () => refusedSaying(404, "SETTLED_NOT_AVAILABLE", "Settling isn't turned on for this artifact's server, so it can't be marked settled or unsettled here: nothing changed."));
-  assert.ok(off.stderr.startsWith(`Error: Settling artifacts isn't turned on for "pt_abc"'s server. Nothing changed.\nCode: SETTLED_NOT_AVAILABLE\n`), off.stderr);
+  assert.ok(off.stderr.startsWith(`Error: Settling artifacts isn't turned on for "pt_abc"'s server. Nothing changed.\n`), off.stderr);
   const older = await run(["artifact", "unsettle", "pt_abc"], () => refusedSaying(404, null, "Not found"));
-  assert.ok(older.stderr.startsWith(`Error: Settling artifacts isn't turned on for "pt_abc"'s server, so there is nothing to unsettle. Nothing changed.\nCode: SETTLED_NOT_AVAILABLE\n`), older.stderr);
+  assert.ok(older.stderr.startsWith(`Error: Settling artifacts isn't turned on for "pt_abc"'s server, so there is nothing to unsettle. Nothing changed.\n`), older.stderr);
 });
 
 test("one artifact only: no request for a missing or an extra argument", async () => {

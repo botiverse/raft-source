@@ -11,6 +11,7 @@ import { mintAgentCredential } from "../services/agentCredentialService";
 import { seedGrantUser, seedGrantWorld, type GrantWorld } from "../test/agentContextViewGrantFixture";
 import { createApiTest } from "../test/integration/apiTest";
 import { tokenForHuman } from "../test/integration/credentials";
+import { unknownRouteBody } from "../lib/unknownRoute";
 
 const test = createApiTest();
 
@@ -194,7 +195,7 @@ test("a grant id of another server, or none at all, is not found", async ({ app 
   assert.ok(still, "the other server's grant is untouched");
 });
 
-test("with agent_context_view_v0 off every route is the same 404, for an owner too", async ({ app }) => {
+test("with agent_context_view_v0 off every route answers as a path no route takes, for an owner too", async ({ app }) => {
   const f = await seedGrantWorld({ flag: false });
   const [row] = await getDb().insert(agentContextViewGrants).values({ id: mintAgentContextViewGrantId(), serverId: f.server.id, granteeAgentId: f.viewer.id, granterUserId: f.owner.id }).returning();
   const answers = [
@@ -202,10 +203,12 @@ test("with agent_context_view_v0 off every route is the same 404, for an owner t
     await grant(app, f, f.owner.email, f.target.id),
     await revoke(app, f, f.owner.email, row!.id),
   ];
+  const { path: _path, ...unknownRoute } = unknownRouteBody("/");
   for (const res of answers) {
     assert.equal(res.status, 404);
-    assert.deepEqual(res.body, answers[0]!.body);
-    assert.equal(res.body.code, "context_view_grants_unavailable");
+    const { path, ...rest } = res.body as Record<string, unknown>;
+    assert.equal(typeof path, "string");
+    assert.deepEqual(rest, unknownRoute);
   }
   const rows = await grantRows(f.server.id);
   assert.equal(rows.length, 1);

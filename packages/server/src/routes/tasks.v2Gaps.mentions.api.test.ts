@@ -1,6 +1,5 @@
 import { fixturePasswordHash } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 /**
  * Task v2 coverage gaps — who an @mention or a source message reaches in a
  * task conversation (RFC 078 "Following and notifications"; coverage matrix
@@ -118,7 +117,6 @@ test("@mention of a non-member in a task conversation: nobody outside the channe
   const agentA = await createAgent(server.id, `mention-a-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
   const outsiderAgent = await createAgent(server.id, `mention-x-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
   await addAgent(channel.id, agentA.id);
-  await enableTaskV2ConversationsForServer(server.id);
   const deliveries = installRecordingOrchestrator(app.app);
   const keyA = await agentKey(agentA.id);
   const board = `#${channel.name}`;
@@ -196,7 +194,6 @@ test("G14 the source message's author neither follows nor hears the task convers
   const agentB = await createAgent(server.id, `source-b-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
   const sourceAgent = await createAgent(server.id, `source-agent-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
   for (const agent of [agentA, agentB, sourceAgent]) await addAgent(channel.id, agent.id);
-  await enableTaskV2ConversationsForServer(server.id);
   const deliveries = installRecordingOrchestrator(app.app);
   const keyA = await agentKey(agentA.id);
   const keyB = await agentKey(agentB.id);

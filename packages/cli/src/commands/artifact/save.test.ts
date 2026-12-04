@@ -92,7 +92,7 @@ test("save: no id, or more than one, is refused before any request", async () =>
   assert.ok(two.stderr.includes("Unexpected argument: other") && two.stderr.includes("Save one attachment at a time."), two.stderr);
 });
 
-test("save: the Server's refusals in the shared words, with their codes", async () => {
+test("save: the Server's refusals in the shared words, with a code only when the Server's closed list has it", async () => {
   const missing = await run(["artifact", "save", ATT], refusal(404, "ATTACHMENT_NOT_FOUND", { attachmentId: ATT }));
   assert.ok(missing.stderr.includes(`No attachment "${ATT}" that you can see.`) && missing.stderr.includes(`raft message read --target "<conversation>"`), missing.stderr);
   assert.ok(missing.stderr.includes(`If the id is right, raft attachment view ${ATT} --output <path> answers HISTORY_LIMITED`), missing.stderr);
@@ -107,5 +107,5 @@ test("save: the Server's refusals in the shared words, with their codes", async 
   // Storage that can't take it (a deliberate 503): the Server's sentence, which says whether to try again, not "Retry in a moment".
   const unset = "Nothing was saved: this server's file storage for Artifacts isn't set up, so tell an admin of this server, since retrying won't help.";
   const down = await run(["artifact", "save", ATT], () => ({ ok: false, status: 503, data: null, error: unset, errorCode: "CONTENT_UNAVAILABLE", errorBody: { error: unset, code: "CONTENT_UNAVAILABLE" } }) as unknown as ApiResponse<unknown>);
-  assert.equal(down.stderr, `Error: ${unset}\nCode: CONTENT_UNAVAILABLE\nNext action: Do what the error says.\n`);
+  assert.equal(down.stderr, `Error: ${unset}\nNext action: Do what the error says.\n`);
 });

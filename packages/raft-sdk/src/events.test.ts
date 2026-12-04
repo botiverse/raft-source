@@ -55,6 +55,27 @@ test("receive projects typed snake/camel message fields and preserves batch curs
   assert.equal(second.channelId, "channel");
 });
 
+test("an author that is not a Raft account: senderName is +<source>:<name>, externalSender is the structured author", async () => {
+  const sdk = client(async () => Response.json(batch([
+    { message_id: "bridged", seq: 20, sender_type: "third_party_app", sender_name: "+slack:Ada", mentioned: false,
+      external_sender: { source: "slack", display_name: "Ada" }, content: "hello" },
+    { message_id: "raft", seq: 21, sender_type: "human", sender_name: "Ada", content: "hello" },
+    // A source this SDK does not know: no structured author, and the name is still no handle.
+    { message_id: "later", seq: 22, sender_type: "third_party_app", sender_name: "+discord:Ada", mentioned: false,
+      external_sender: { source: "discord", display_name: "Ada" }, content: "hello" },
+  ])));
+  const result = await sdk.events.receive();
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  const [bridged, raft, later] = result.data.events;
+  assert.equal(bridged.senderName, "+slack:Ada");
+  assert.deepEqual(bridged.externalSender, { source: "slack", display_name: "Ada" });
+  assert.equal(raft.senderName, "Ada");
+  assert.equal("externalSender" in raft, false);
+  assert.equal(later.senderName, "+discord:Ada");
+  assert.equal("externalSender" in later, false);
+});
+
 test("empty receive and latest preserve nullable cursor without inventing events", async () => {
   const sdk = client(async (input) => {
     assert.equal(new URL(String(input)).searchParams.get("since"), "latest");

@@ -455,3 +455,37 @@ test("--peer-kind applies to a DM task ref; a channel ref refuses it, naming the
   );
   assert.equal(requests.length, 1);
 });
+
+test("task update done: the server's resultTo prints the send to the source message's thread, its writer @mentioned", async () => {
+  const { io, stdout } = memoryIo();
+  const ctx = createCommandContext({
+    io,
+    loadAgentContext: () => agentContext,
+    createApiClient: () => ({
+      request: async (): Promise<ApiResponse<unknown>> => ({
+        ok: true,
+        status: 200,
+        error: null,
+        data: { ok: true, status: "done", taskRef: "#proj-runtime:#7", resultTo: { target: "#proj-runtime:abcd1234", requester: "alice" } },
+      }),
+    }) as any,
+  });
+
+  await taskUpdateCommand.handler(ctx, "#proj-runtime:#7", { status: "done" });
+
+  assert.equal(stdout.join(""), "#proj-runtime:#7 moved to done.\n\nNot sent the result yet? Send it to @alice, in the thread of the message the task came from:\nraft message send --target \"#proj-runtime:abcd1234\" <<<'@alice <the result>'\n");
+});
+
+test("task update: a Worker's own done prints the Computer's line in place of the usual one", async () => {
+  const { io, stdout } = memoryIo();
+  const notice = "Marked #eng:#7 done. Now run raft worker end --done; until then, #eng:#7 stays with you.";
+  const ctx = createCommandContext({
+    io,
+    loadAgentContext: () => agentContext,
+    createApiClient: () => ({
+      request: async (): Promise<ApiResponse<unknown>> => ({ ok: true, status: 200, error: null, data: { ok: true, status: "done", taskRef: "#eng:#7", workerNotice: notice } }),
+    }) as any,
+  });
+  await taskUpdateCommand.handler(ctx, "#eng:#7", { status: "done" });
+  assert.equal(stdout.join(""), `${notice}\n`);
+});

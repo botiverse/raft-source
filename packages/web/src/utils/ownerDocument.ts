@@ -19,6 +19,11 @@ export function isElementNode(value: unknown): value is Element {
   return typeof value === "object" && value !== null && (value as { nodeType?: unknown }).nodeType === ELEMENT_NODE;
 }
 
+/** A Node of any window (an element, a text node, a document): what `instanceof Node` means, across windows. */
+export function isDomNode(value: unknown): value is Node {
+  return typeof value === "object" && value !== null && typeof (value as { nodeType?: unknown }).nodeType === "number";
+}
+
 function isDocumentNode(value: unknown): value is Document {
   return typeof value === "object" && value !== null && (value as { nodeType?: unknown }).nodeType === DOCUMENT_NODE;
 }

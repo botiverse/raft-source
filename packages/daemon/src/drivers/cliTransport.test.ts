@@ -6,7 +6,8 @@ import { spawnSync } from "node:child_process";
 import { readFileSync, readdirSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { buildCliTransportDir, spawnCliTransportDir, POWERSHELL_WRAPPER_ENV_NAMES, deriveCliFallbackCandidates, deriveOpencliFallbackCandidates, prepareCliTransport, RAFT_CURRENT_RUNTIME_ENV, setProcSelfExeReaderForTests, regenerateExistingOpencliWrappers, removeStaleAgentTokenFiles, SLOCK_AGENT_LAUNCH_DIR_ENV, upgradeExistingAgentWrappers, resolveOpencliBinPath, writeOpencliWrapper } from "./cliTransport";
+import { parseWorkerName, workerKey } from "../worker/workerIdentity";
+import { buildCliTransportDir, spawnCliTransportDir, POWERSHELL_WRAPPER_ENV_NAMES, deriveCliFallbackCandidates, deriveOpencliFallbackCandidates, prepareCliTransport, RAFT_CONVERSATION_ENV, RAFT_CURRENT_RUNTIME_ENV, setProcSelfExeReaderForTests, regenerateExistingOpencliWrappers, removeStaleAgentTokenFiles, SLOCK_AGENT_LAUNCH_DIR_ENV, upgradeExistingAgentWrappers, resolveOpencliBinPath, writeOpencliWrapper } from "./cliTransport";
 import { CONTEXT_GENERATION_FILENAME } from "@botiverse/raft-shared";
 import { applyLoopbackNoProxyEnv } from "../loopbackNoProxy";
 import type { SpawnContext } from "./types";
@@ -88,8 +89,8 @@ test("prepareCliTransport: unix writes bash wrapper only", { skip: process.platf
 test("prepareCliTransport publishes the spawn context generation it was planned with", async () => {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "slock-cli-test-"));
   try {
-    const base = { ...makeCtx(tmp, { runtime: "gemini" }), slockHome: testSlockHome };
-    const plan = (contextId: string) => ({ contextId, reason: "spawn" as const, compaction: getDriver("gemini").session.compaction });
+    const base = { ...makeCtx(tmp, { runtime: "opencode" }), slockHome: testSlockHome };
+    const plan = (contextId: string) => ({ contextId, reason: "spawn" as const, compaction: getDriver("opencode").session.compaction });
     const ctx = { ...base, contextGeneration: plan("ctx-1") };
     const first = await prepareCliTransport(ctx, {}, "linux");
     assert.equal(first.spawnEnv.SLOCK_CLI_TRANSPORT_DIR, first.slockDir);
@@ -99,8 +100,8 @@ test("prepareCliTransport publishes the spawn context generation it was planned 
     const file = path.join(first.slockDir, CONTEXT_GENERATION_FILENAME);
     const firstRecord = JSON.parse(readFileSync(file, "utf8"));
     assert.equal(firstRecord.reason, "spawn");
-    assert.equal(firstRecord.runtime, "gemini");
-    assert.equal(firstRecord.compactionReported, false, "gemini's driver declares it does not report compaction");
+    assert.equal(firstRecord.runtime, "opencode");
+    assert.equal(firstRecord.compactionReported, false, "opencode's legacy driver declares it does not report compaction");
     assert.equal(firstRecord.passiveAx, false, "no gate on the config ⇒ published off");
     assert.equal(firstRecord.contextId, "ctx-1");
 
@@ -1302,6 +1303,28 @@ test("prepareCliTransport: exposes the agent's runtime id as RAFT_CURRENT_RUNTIM
     assert.equal(configured.spawnEnv.TEAM_FLAG, "enabled");
     assert.equal(configured.spawnEnv.RAFT_CURRENT_RUNTIME, "claude");
   } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("prepareCliTransport: a Worker's launch has its conversation as RAFT_CONVERSATION (Stamp records it on the PR it opens); the agent's own launch never has one", async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "slock-cli-test-"));
+  const before = process.env.RAFT_CONVERSATION;
+  process.env.RAFT_CONVERSATION = "#from-the-daemons-env:#1";
+  try {
+    const worker = { key: workerKey("test-agent-id", parseWorkerName("w1")!), cliStateDir: path.join(tmp, "w1") };
+    const held = await prepareCliTransport({ ...makeCtx(tmp), worker: { ...worker, conversation: "#general:#7" } }, {}, "linux");
+    assert.equal(held.spawnEnv[RAFT_CONVERSATION_ENV], "#general:#7");
+    assert.equal(RAFT_CONVERSATION_ENV, "RAFT_CONVERSATION");
+    const none = await prepareCliTransport({ ...makeCtx(tmp), worker }, {}, "linux");
+    assert.equal(RAFT_CONVERSATION_ENV in none.spawnEnv, false);
+    const own = await prepareCliTransport(makeCtx(tmp, {
+      runtimeConfig: { version: 1, runtime: "claude", provider: { kind: "default" }, model: { kind: "default" }, mode: { kind: "default" }, envVars: { RAFT_CONVERSATION: "#configured:#2" } },
+    }), {}, "linux");
+    assert.equal(RAFT_CONVERSATION_ENV in own.spawnEnv, false, "neither the daemon's env nor the agent's env vars give the agent one");
+  } finally {
+    if (before === undefined) delete process.env.RAFT_CONVERSATION;
+    else process.env.RAFT_CONVERSATION = before;
     rmSync(tmp, { recursive: true, force: true });
   }
 });

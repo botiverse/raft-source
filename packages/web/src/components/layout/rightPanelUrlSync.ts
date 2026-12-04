@@ -5,7 +5,7 @@ import type { Message } from "../../store/messageStore";
 import { useMessageStore } from "../../store/messageStore";
 import { useProfileStore } from "../../store/profileStore";
 import { useServerStore } from "../../store/serverStore";
-import { useThreadStore } from "../../store/threadStore";
+import { isSubConversationChannel, useThreadStore } from "../../store/threadStore";
 import { parseSearchOpenParam } from "../../store/searchContentStore";
 import { useLegacyTaskPanelStore } from "../../store/legacyTaskPanelStore";
 import { useTaskStore } from "../../store/taskStore";
@@ -16,6 +16,7 @@ import {
   shouldDeleteAgentTabDuringProfileSync,
 } from "../../utils/profilePanelUrl";
 import { recordProfileOpenE2eUrl } from "../../utils/profileOpenE2eTimeline";
+import { getThreadParentMessageIdFromParam } from "../../features/channel/chatPanelHelpers";
 
 // Stryker disable all: this file is an extracted copy of the right-panel URL
 // sync behavior. The focused rightPanelUrlSyncContract DOM tests cover the
@@ -316,6 +317,54 @@ export function subscribeRightPanelThreadAnchor(
   });
 }
 
+/**
+ * The open side thread's focus on one of its replies retired (located, or
+ * given up on: ThreadPanel's consumeFocusedMessage clears it) while the thread
+ * stays open. Not on a retarget or close: the anchor sync handles those.
+ */
+export function subscribeRightPanelThreadFocusRetired(
+  onRetired: (messageId: string) => void,
+): () => void {
+  return useThreadStore.subscribe((state, previous) => {
+    const retired = previous.focusedMessageId;
+    if (!retired || state.focusedMessageId) return;
+    if (!state.openParentMessageId || state.openParentMessageId !== previous.openParentMessageId) return;
+    if (state.openParentChannelId !== previous.openParentChannelId || retired === state.openParentMessageId) return;
+    onRetired(retired);
+  });
+}
+
+/**
+ * A retired thread focus takes its `msg` out of the URL (replace): left there,
+ * closing or switching the thread later, or a refresh, would ask for that
+ * reply as the channel's or another thread's message (context
+ * `wrong_channel`, #triage:#555).
+ */
+export function dropRetiredThreadFocusFromUrl({
+  messageId,
+  navigate,
+  fallback,
+  updateFallback,
+}: {
+  messageId: string;
+  navigate: NavigateLike;
+  fallback: RightPanelLocationSnapshot;
+  updateFallback?: (next: RightPanelLocationSnapshot) => void;
+}): boolean {
+  const { pathname, search } = getRightPanelLocationSnapshot(fallback);
+  const params = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
+  const { openParentChannelId, openParentMessageId } = useThreadStore.getState();
+  // A Search/Activity thread slot's `msg` is its row's (MainLayout's slot sync owns it): left alone.
+  if (params.has("open")) return false;
+  if (params.get("msg") !== messageId || params.get("thread") !== `${openParentChannelId}:${openParentMessageId}`) return false;
+  params.delete("msg");
+  const nextSearch = params.toString() ? `?${params.toString()}` : "";
+  navigate({ pathname, search: nextSearch }, { replace: true });
+  recordSynchronousMobileBackNavigation("REPLACE", `${pathname}${nextSearch}`);
+  updateFallback?.({ pathname, search: nextSearch });
+  return true;
+}
+
 export function isCurrentRightPanelSearchSnapshot(search: string): boolean {
   if (typeof window === "undefined") return true;
   if (pendingRightPanelSearch !== null) {
@@ -396,50 +445,61 @@ function applySearchToRightPanelStores(search: string): void {
       const channelId = threadParam.slice(0, idx);
       const messageId = threadParam.slice(idx + 1);
       if (channelId && messageId) {
-        // `msg=` on a thread permalink can mean either:
-        // 1. the parent message itself (for "view in channel" / parent focus), or
-        // 2. a specific reply inside the thread.
-        // Only the latter should seed threadStore.focusedMessageId. If we
-        // pass the parent message id through as a thread focus target,
-        // ThreadPanel will fetch `/messages/context/:id` against the parent
-        // channel message and merge channel context into thread replies.
-        const threadFocusedMessageId =
-          focusedMessageId && focusedMessageId !== messageId
-            ? focusedMessageId
-            : null;
-        const {
-          openParentChannelId,
-          openParentMessageId,
-          focusedMessageId: currentFocus,
-        } = useThreadStore.getState();
-        if (channelId !== openParentChannelId || messageId !== openParentMessageId) {
-          // A `?open=thread:<id>` content slot (search / activity col 3)
-          // already names the thread channel itself — load it directly rather
-          // than re-resolving it through the parent-message lookup (task #14).
-          const openSlot = parseSearchOpenParam(params.get("open"));
-          const knownThreadChannelId = openSlot?.kind === "thread" ? openSlot.id : null;
-          // Stryker disable next-line ObjectLiteral: typed thread payload shape is covered by openThread payload/source contracts.
-          void useThreadStore.getState().openThread({
-            parentChannelId: channelId,
-            parentMessageId: messageId,
-            threadChannelId: knownThreadChannelId,
-            focusedMessageId: threadFocusedMessageId,
-            intent: taskIntent ? "task" : "thread",
-          });
-        } else if (taskIntent) {
-          // Same parent as the side thread, but the URL asks for the task modal
-          // — open the independent slot over it (task #699), focus included.
-          void useThreadStore.getState().openTaskModal({
-            parentChannelId: channelId,
-            parentMessageId: messageId,
-            threadChannelId: useThreadStore.getState().openThreadChannelId,
-            focusedMessageId: threadFocusedMessageId,
-          });
-        } else if (threadFocusedMessageId && threadFocusedMessageId !== currentFocus) {
-          // Same thread already open — just update focus so the scroll/highlight
-          // effect re-runs. Without this, clicking a permalink to another message
-          // in the currently-open thread does nothing until the page is refreshed.
-          useThreadStore.getState().focusMessage(threadFocusedMessageId);
+        if (isSubConversationChannel(channelId)) {
+          if (useThreadStore.getState().openParentMessageId) {
+            useThreadStore.getState().closeThread();
+          }
+        } else {
+          // `msg=` on a thread permalink can mean either:
+          // 1. the parent message itself (for "view in channel" / parent focus), or
+          // 2. a specific reply inside the thread.
+          // Only the latter should seed threadStore.focusedMessageId. If we
+          // pass the parent message id through as a thread focus target,
+          // ThreadPanel will fetch `/messages/context/:id` against the parent
+          // channel message and merge channel context into thread replies.
+          // Nor a message of the parent channel's own window: a thread
+          // opened over `?msg=M` keeps M for the channel (closing it brings
+          // M back), and as the thread's focus it would ask the thread for a
+          // message that isn't there: a "Message not found" (context
+          // `wrong_channel`) right as the person opens a thread (#triage:#555).
+          const threadFocusedMessageId =
+            focusedMessageId && focusedMessageId !== messageId && !isChannelWindowMessage(channelId, focusedMessageId)
+              ? focusedMessageId
+              : null;
+          const {
+            openParentChannelId,
+            openParentMessageId,
+            focusedMessageId: currentFocus,
+          } = useThreadStore.getState();
+          if (channelId !== openParentChannelId || messageId !== openParentMessageId) {
+            // A `?open=thread:<id>` content slot (search / activity col 3)
+            // already names the thread channel itself — load it directly rather
+            // than re-resolving it through the parent-message lookup (task #14).
+            const openSlot = parseSearchOpenParam(params.get("open"));
+            const knownThreadChannelId = openSlot?.kind === "thread" ? openSlot.id : null;
+            // Stryker disable next-line ObjectLiteral: typed thread payload shape is covered by openThread payload/source contracts.
+            void useThreadStore.getState().openThread({
+              parentChannelId: channelId,
+              parentMessageId: messageId,
+              threadChannelId: knownThreadChannelId,
+              focusedMessageId: threadFocusedMessageId,
+              intent: taskIntent ? "task" : "thread",
+            });
+          } else if (taskIntent) {
+            // Same parent as the side thread, but the URL asks for the task modal
+            // — open the independent slot over it (task #699), focus included.
+            void useThreadStore.getState().openTaskModal({
+              parentChannelId: channelId,
+              parentMessageId: messageId,
+              threadChannelId: useThreadStore.getState().openThreadChannelId,
+              focusedMessageId: threadFocusedMessageId,
+            });
+          } else if (threadFocusedMessageId && threadFocusedMessageId !== currentFocus) {
+            // Same thread already open — just update focus so the scroll/highlight
+            // effect re-runs. Without this, clicking a permalink to another message
+            // in the currently-open thread does nothing until the page is refreshed.
+            useThreadStore.getState().focusMessage(threadFocusedMessageId);
+          }
         }
       }
     }
@@ -459,13 +519,12 @@ function applySearchToRightPanelStores(search: string): void {
     // conversation, keyed by the task (it has no parent message).
     const taskConversation = parseTaskConversationParam(taskParam);
     if (taskConversation) {
-      if (useThreadStore.getState().taskModal?.taskId !== taskConversation.taskId) {
-        useThreadStore.getState().openTaskConversation({
-          taskId: taskConversation.taskId,
-          parentChannelId: taskConversation.channelId,
-        });
+      const current = useThreadStore.getState().taskModal;
+      if (current?.taskId !== taskConversation.taskId || (focusedMessageId && focusedMessageId !== current.focusedMessageId)) {
+        useThreadStore.getState().openTaskConversation({ taskId: taskConversation.taskId, parentChannelId: taskConversation.channelId, focusedMessageId });
       }
     } else if (channelId && messageId
+        && !isSubConversationChannel(channelId)
         && useThreadStore.getState().taskModal?.parentMessageId !== messageId) {
       void useThreadStore.getState().openTaskModal({
         parentChannelId: channelId,
@@ -571,6 +630,11 @@ function applySearchToRightPanelStores(search: string): void {
   }
 }
 
+/** `messageId` is in the loaded window of `channelId` (a thread's replies never are: ThreadPanel holds them). */
+function isChannelWindowMessage(channelId: string, messageId: string): boolean {
+  return !!useMessageStore.getState().channelMessages[channelId]?.some((message) => message.id === messageId);
+}
+
 export function syncRightPanelUrlFromStores({
   mode = "auto",
   navigate,
@@ -595,7 +659,8 @@ export function syncRightPanelUrlFromStores({
     defaultAgentTabIntent,
   } = useProfileStore.getState();
 
-  const prevHadThread = params.has("thread");
+  const previousThreadParam = params.get("thread");
+  const prevHadThread = previousThreadParam !== null;
   const prevHadProfile = params.has("profile");
   const previousLegacyTaskParam = params.get("legacyTask");
   const previousTaskParam = params.get("task");
@@ -662,6 +727,22 @@ export function syncRightPanelUrlFromStores({
       const applied = applyingSearch.get(name);
       if (applied !== null && !params.has(name)) params.set(name, applied);
     }
+  }
+
+  // The thread changed (#triage:#555). A retarget keeps only the new thread's
+  // parent or focus: anything else beside it would read, after a refresh, as
+  // its focused reply (and the channel ignores a non-parent `msg` beside a
+  // thread anyway). A close keeps a channel message (the old parent, or one in
+  // the channel's window) and drops the thread's reply, whose focus may not
+  // have retired yet (subscribeRightPanelThreadFocusRetired drops it then).
+  const finalThreadParam = params.get("thread");
+  const urlMsg = params.get("msg");
+  if (previousThreadParam !== null && finalThreadParam !== previousThreadParam && urlMsg) {
+    const keep = finalThreadParam
+      ? urlMsg === getThreadParentMessageIdFromParam(finalThreadParam) || urlMsg === useThreadStore.getState().focusedMessageId
+      : urlMsg === getThreadParentMessageIdFromParam(previousThreadParam)
+        || isChannelWindowMessage(previousThreadParam.slice(0, previousThreadParam.indexOf(":")), urlMsg);
+    if (!keep) params.delete("msg");
   }
 
   const newSearch = params.toString();

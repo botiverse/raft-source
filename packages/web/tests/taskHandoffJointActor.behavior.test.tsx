@@ -15,9 +15,9 @@ import { useServerStore } from "../src/store/serverStore";
 import type { Server } from "../src/store/serverStore";
 import { TestIntlProvider } from "./helpers/intl";
 
-// A joint channel's hand-off card (#wg-deck:#286): another server's agent is on
-// none of this server's lists, so its face comes from the actors table, as the
-// same agent's message rows do, not the default avatar.
+// A joint channel's hand-off (#wg-deck:#286): another server's agent is on none
+// of this server's lists, so its face and name come from the actors table, as
+// the same agent's message rows do, not the default avatar.
 
 afterEach(() => cleanup());
 
@@ -69,17 +69,18 @@ function renderHandoff(channels: Channel[]) {
   );
 }
 
-test("another server's agent who handed a task off in a joint channel shows its own avatar", () => {
+test("another server's agent who handed a task off in a joint channel heads the row with its own avatar and name", () => {
   const view = renderHandoff([joint]);
-  const title = view.getByTestId("task-handoff-title");
-  assert.ok(title.textContent?.includes("@gogo"), "the hand-off names Gogo");
-  const srcs = Array.from(title.querySelectorAll("img")).map((img) => img.getAttribute("src"));
+  // The hand-off is Gogo's message: its name heads the row, by display name, not @handle (#wg-task-v2:#29).
+  assert.equal(view.getByTestId("task-handoff-actor-name").textContent, "Gogo");
+  const avatar = view.getByTestId("task-handoff-actor-avatar");
+  const srcs = Array.from(avatar.querySelectorAll("img")).map((img) => img.getAttribute("src"));
   assert.ok(srcs.includes(GOGO_AVATAR), `Gogo's avatar comes from the actors table (got ${JSON.stringify(srcs)})`);
 });
 
-test("outside a joint channel the card does not take the actors table's row", () => {
+test("outside a joint channel the row does not take the actors table's row", () => {
   const view = renderHandoff([{ ...joint, type: "channel" } as Channel]);
-  const title = view.getByTestId("task-handoff-title");
-  const srcs = Array.from(title.querySelectorAll("img")).map((img) => img.getAttribute("src"));
+  const avatar = view.getByTestId("task-handoff-actor-avatar");
+  const srcs = Array.from(avatar.querySelectorAll("img")).map((img) => img.getAttribute("src"));
   assert.ok(!srcs.includes(GOGO_AVATAR), "a non-joint channel's parties are this server's");
 });

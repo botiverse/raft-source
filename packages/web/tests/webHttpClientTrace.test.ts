@@ -7,7 +7,9 @@ import type { CompletedTraceSpan } from "@botiverse/raft-shared";
 import {
   __setWebHttpClientTraceSinkForTest,
   attachWebHttpClientTrace,
+  continueWebHttpClientTrace,
   finishWebHttpClientTrace,
+  markWebHttpBootVia,
   forwardHttpDiagnosticAttrs,
   startWebHttpClientSpan,
   webHttpNetworkErrorCode,
@@ -584,6 +586,7 @@ test("401 refresh retry creates two distinct attempt spans and completes each on
   });
   const requests: Array<{ body: unknown }> = [];
   const traceparents: string[] = [];
+  const refreshTraceparents: string[] = [];
   const originalAdapter = axios.defaults.adapter;
   let attempts = 0;
   let refreshCalls = 0;
@@ -599,6 +602,7 @@ test("401 refresh retry creates two distinct attempt spans and completes each on
     axios.defaults.adapter = async (config) => {
       refreshCalls += 1;
       assert.equal(config.url, "/api/auth/refresh");
+      refreshTraceparents.push(String(config.headers.traceparent));
       return {
         data: { accessToken: "new-access", refreshToken: "new-refresh" },
         status: 200,
@@ -629,16 +633,22 @@ test("401 refresh retry creates two distinct attempt spans and completes each on
     assert.equal(attempts, 2);
     assert.equal(refreshCalls, 1);
     assert.equal(traceparents.length, 2);
+    assert.equal(refreshTraceparents.length, 1);
     assert.notEqual(traceparents[0], traceparents[1]);
     assert.ok(parseTraceparent(traceparents[0]));
     assert.ok(parseTraceparent(traceparents[1]));
+    assert.ok(parseTraceparent(refreshTraceparents[0]));
     const records = webHttpRecords(requests);
-    assert.equal(records.length, 2, "401 and retry must each end exactly one client span");
-    assert.deepEqual(records.map((record) => record.attrs.status_code), [401, 200]);
-    assert.deepEqual(records.map((record) => record.status), ["error", "ok"]);
-    assert.deepEqual(records.map((record) => record.attrs.outcome), ["error", "success"]);
-    assert.deepEqual(records.map((record) => record.attrs.status_bucket), ["4xx", "2xx"]);
-    assert.deepEqual(records.map((record) => record.trace_id), traceparents.map((value) => parseTraceparent(value)!.traceId));
+    assert.equal(records.length, 3, "401, POST /auth/refresh, and retry must each end exactly one client span");
+    assert.deepEqual(records.map((record) => record.attrs["http.route"]), ["/api/agents", "/api/auth/refresh", "/api/agents"]);
+    assert.deepEqual(records.map((record) => record.attrs.status_code), [401, 200, 200]);
+    assert.deepEqual(records.map((record) => record.status), ["error", "ok", "ok"]);
+    assert.deepEqual(records.map((record) => record.attrs.outcome), ["error", "success", "success"]);
+    assert.deepEqual(records.map((record) => record.attrs.status_bucket), ["4xx", "2xx", "2xx"]);
+    assert.deepEqual(
+      records.map((record) => record.trace_id),
+      [traceparents[0], refreshTraceparents[0], traceparents[1]].map((value) => parseTraceparent(value)!.traceId),
+    );
   } finally {
     axios.defaults.adapter = originalAdapter;
     storage.restore();
@@ -728,6 +738,46 @@ test("the polled reads' HTTP spans carry tab.visibility from the page's state at
   } finally {
     if (original) Object.defineProperty(globalThis, "document", original);
     else Reflect.deleteProperty(globalThis, "document");
+    __setWebHttpClientTraceSinkForTest(null);
+  }
+});
+
+test("a boot read Raft Desktop's main sent on says so, with main's numbers from its header, and no Resource Timing segments", () => {
+  const spans: CompletedTraceSpan[] = [];
+  __setWebHttpClientTraceSinkForTest({ record: (span) => void spans.push(span) });
+  const traceparent = "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01";
+  const adopt = (via: "desktop_main" | "direct" | undefined, header: string | undefined) => {
+    const config = { method: "get", url: "/auth/me", headers: {} as Record<string, unknown> };
+    attachWebHttpClientTrace(config);
+    continueWebHttpClientTrace(config, traceparent, Date.now() - 50, via);
+    finishWebHttpClientTrace(config, { statusCode: 200, responseHeaders: header === undefined ? {} : { "x-raft-boot-proxy": header } });
+  };
+  try {
+    adopt("desktop_main", "upstream_ms=231;warm=settled");
+    adopt("desktop_main", "upstream_ms=abc;warm=settled");
+    adopt(undefined, "upstream_ms=231;warm=settled");
+    // Proxy on, sent by the boot script itself: marked, never reads main's header.
+    adopt("direct", "upstream_ms=231;warm=settled");
+    // Proxy on, main's answer not taken: the network request's own span says so.
+    const fallback = { method: "get", url: "/auth/me", headers: {} as Record<string, unknown> };
+    attachWebHttpClientTrace(fallback);
+    markWebHttpBootVia(fallback, "direct_fallback");
+    finishWebHttpClientTrace(fallback, { statusCode: 200, responseHeaders: { "x-raft-boot-proxy": "upstream_ms=231;warm=settled" } });
+    const attrs = spans.map((span) => span.attrs ?? {});
+    assert.equal(attrs[0]!.boot_via, "desktop_main");
+    assert.equal(attrs[0]!.proxy_upstream_ms, 231);
+    assert.equal(attrs[0]!.proxy_warm, "settled");
+    assert.equal(attrs[0]!.connect_ms, undefined, "no segments: app:// has no Resource Timing entry");
+    // A malformed header adds nothing; a direct read neither marks nor reads it.
+    assert.equal(attrs[1]!.boot_via, "desktop_main");
+    assert.equal(attrs[1]!.proxy_upstream_ms, undefined);
+    assert.equal(attrs[2]!.boot_via, undefined);
+    assert.equal(attrs[2]!.proxy_upstream_ms, undefined);
+    assert.equal(attrs[3]!.boot_via, "direct");
+    assert.equal(attrs[3]!.proxy_upstream_ms, undefined);
+    assert.equal(attrs[4]!.boot_via, "direct_fallback");
+    assert.equal(attrs[4]!.proxy_upstream_ms, undefined);
+  } finally {
     __setWebHttpClientTraceSinkForTest(null);
   }
 });

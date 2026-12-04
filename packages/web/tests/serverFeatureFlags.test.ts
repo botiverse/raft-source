@@ -6,7 +6,6 @@ import {
   SLACK_BRIDGE_FEATURE_FLAG_KEYS,
   WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY,
   CLAUDE_LIMIT_RESET_FEATURE_FLAG_KEY,
-  AGENT_USAGE_FEATURE_FLAG_KEY,
 } from "@botiverse/raft-shared";
 import api from "../src/api/client";
 import { connectSocket, getSocket, resetSocket } from "../src/api/socket";
@@ -24,17 +23,13 @@ import {
   setServerFeatureFlagForTests,
   setServerFeatureFlagRetryBackoffForTests,
   INTERACTIVE_LINK_CARDS_FEATURE_FLAG_KEY,
-  WEB_PREVIEW_FLAG_KEY,
-  DESKTOP_WEB_PREVIEW_VIEW_FLAG_KEY,
-  ARTIFACT_MINI_WINDOW_FLAG_KEY,
-  DESKTOP_BROWSER_RAFT_SIGN_IN_FLAG_KEY,
+  CHAT_OBJECT_WINDOW_FLAG_KEY,
   INBOX_READ_INPLACE_FLAG_KEY,
   INBOX_MESSAGE_INPLACE_FLAG_KEY,
   INBOX_ROW_POSITION_FLAG_KEY,
-  DEEP_LINKS_FLAG_KEY,
-  DRAFTS_SECTION_FLAG_KEY,
   HUMAN_AVATAR_BUILDER_FEATURE_FLAG_KEY,
   REFERRAL_SOURCE_PROMPT_FEATURE_FLAG_KEY,
+  MOBILE_PHONE_HEADER_ACTION_FLAG_KEY,
 } from "../src/store/serverFeatureFlags";
 
 const originalPost = api.post.bind(api);
@@ -68,7 +63,7 @@ test("Slack Bridge master gate is registered and fail-closed before server evalu
 });
 
 test("retired flags are not registered: the web never asks for them (#raft-architecture:#32)", () => {
-  for (const key of ["activity_overview_web_v0", "app_bot_ui_v0", "bulk_change_model_web_v0", "thread_unread_badge_v0", "sidebar_mark_all_read_v0", "computers_rack_overview_v0", "agent_upgrade_card", "server_guest_v0"]) {
+  for (const key of ["activity_overview_web_v0", "app_bot_ui_v0", "bulk_change_model_web_v0", "thread_unread_badge_v0", "sidebar_mark_all_read_v0", "computers_rack_overview_v0", "agent_upgrade_card", "server_guest_v0", "external_channels_v1", "artifact_mini_window_v0", "deep_links_v1", "web_preview_v0", "desktop_web_preview_view_v0", "agent_usage_v0", "drafts_section_v0"]) {
     assert.equal((REGISTERED_SERVER_FEATURE_FLAG_KEYS as readonly string[]).includes(key), false, key);
   }
 });
@@ -88,18 +83,6 @@ test("workspace artifacts is registered and fail closed before server evaluation
   assert.equal(readServerFeatureFlag("server-a", WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY), false);
 });
 
-test("deep links v1 is registered under the migration's key and fail closed before server evaluation", () => {
-  assert.equal(DEEP_LINKS_FLAG_KEY, "deep_links_v1");
-  assert.ok(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes(DEEP_LINKS_FLAG_KEY));
-  assert.equal(readServerFeatureFlag("server-a", DEEP_LINKS_FLAG_KEY), false);
-});
-
-test("drafts section is registered under the migration's key and fail closed before server evaluation", () => {
-  assert.equal(DRAFTS_SECTION_FLAG_KEY, "drafts_section_v0");
-  assert.ok(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes(DRAFTS_SECTION_FLAG_KEY));
-  assert.equal(readServerFeatureFlag("server-a", DRAFTS_SECTION_FLAG_KEY), false);
-});
-
 test("auth_second_factor_v1 is retired: the web no longer registers or reads it", () => {
   assert.ok(!REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes("auth_second_factor_v1"));
 });
@@ -112,28 +95,14 @@ test("agent read progress is removed: the web no longer registers agent_read_pro
   assert.equal(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes("agent_read_progress_v0" as never), false);
 });
 
-test("web preview is registered under the migration's key and fail closed before server evaluation", () => {
-  assert.equal(WEB_PREVIEW_FLAG_KEY, "web_preview_v0");
-  assert.ok(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes(WEB_PREVIEW_FLAG_KEY));
-  assert.equal(readServerFeatureFlag("server-a", WEB_PREVIEW_FLAG_KEY), false);
+test("Chat object windows are registered under the migration's key and fail closed before server evaluation", () => {
+  assert.equal(CHAT_OBJECT_WINDOW_FLAG_KEY, "chat_object_window_v0");
+  assert.ok(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes(CHAT_OBJECT_WINDOW_FLAG_KEY));
+  assert.equal(readServerFeatureFlag("server-a", CHAT_OBJECT_WINDOW_FLAG_KEY), false);
 });
 
-test("desktop web preview view is registered under the migration's key and fail closed before server evaluation", () => {
-  assert.equal(DESKTOP_WEB_PREVIEW_VIEW_FLAG_KEY, "desktop_web_preview_view_v0");
-  assert.ok(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes(DESKTOP_WEB_PREVIEW_VIEW_FLAG_KEY));
-  assert.equal(readServerFeatureFlag("server-a", DESKTOP_WEB_PREVIEW_VIEW_FLAG_KEY), false);
-});
-
-test("Artifact mini window is registered under the migration's key and fail closed before server evaluation", () => {
-  assert.equal(ARTIFACT_MINI_WINDOW_FLAG_KEY, "artifact_mini_window_v0");
-  assert.ok(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes(ARTIFACT_MINI_WINDOW_FLAG_KEY));
-  assert.equal(readServerFeatureFlag("server-a", ARTIFACT_MINI_WINDOW_FLAG_KEY), false);
-});
-
-test("desktop browser Raft sign-in is registered under the migration's key and fail closed before server evaluation", () => {
-  assert.equal(DESKTOP_BROWSER_RAFT_SIGN_IN_FLAG_KEY, "desktop_browser_raft_sign_in_v0");
-  assert.ok(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes(DESKTOP_BROWSER_RAFT_SIGN_IN_FLAG_KEY));
-  assert.equal(readServerFeatureFlag("server-a", DESKTOP_BROWSER_RAFT_SIGN_IN_FLAG_KEY), false);
+test("desktop browser Raft sign-in is no longer read: the web does not register desktop_browser_raft_sign_in_v0 (#raft-feature-flag:#22)", () => {
+  assert.equal(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes("desktop_browser_raft_sign_in_v0" as never), false);
 });
 
 test("inbox read in place is registered under the migration's key and fail closed before server evaluation", () => {
@@ -158,12 +127,6 @@ test("Claude limit resets are registered under the shared key and fail closed be
   assert.equal(CLAUDE_LIMIT_RESET_FEATURE_FLAG_KEY, "claude_limit_reset_v2");
   assert.ok(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes(CLAUDE_LIMIT_RESET_FEATURE_FLAG_KEY));
   assert.equal(readServerFeatureFlag("server-a", CLAUDE_LIMIT_RESET_FEATURE_FLAG_KEY), false);
-});
-
-test("agent usage is registered under the shared key and fail closed before server evaluation", () => {
-  assert.equal(AGENT_USAGE_FEATURE_FLAG_KEY, "agent_usage_v0");
-  assert.ok(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes(AGENT_USAGE_FEATURE_FLAG_KEY));
-  assert.equal(readServerFeatureFlag("server-a", AGENT_USAGE_FEATURE_FLAG_KEY), false);
 });
 
 test("the referral source prompt is registered under the shared key and fail closed before server evaluation", () => {
@@ -243,6 +206,24 @@ test("registered server flags evaluate once as one batch and repeated consumers 
     );
   }
   assert.equal(postCalls, 1);
+});
+
+test("the phone head's action flag is the App's key, and a flag on keeps its variant (trimmed); one off has none", async () => {
+  assert.equal(MOBILE_PHONE_HEADER_ACTION_FLAG_KEY, "mobile_phone_header_action_v0");
+  assert.ok(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes(MOBILE_PHONE_HEADER_ACTION_FLAG_KEY));
+  assert.ok(REGISTERED_SERVER_FEATURE_FLAG_KEYS.length <= 50, "one evaluate takes at most 50 keys");
+  api.post = (async () => ({
+    data: {
+      evaluations: [
+        { key: MOBILE_PHONE_HEADER_ACTION_FLAG_KEY, enabled: true, variant: " tasks,details " },
+        { key: CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY, enabled: false, variant: "tasks" },
+      ],
+    },
+  })) as typeof api.post;
+  const snapshot = await prefetchServerFeatureFlags("server-a");
+  assert.equal(snapshot.values[MOBILE_PHONE_HEADER_ACTION_FLAG_KEY], true);
+  assert.deepEqual(snapshot.variants, { [MOBILE_PHONE_HEADER_ACTION_FLAG_KEY]: "tasks,details" });
+  assert.deepEqual(getServerFeatureFlagSnapshot("server-b").variants, {}, "nothing before an answer");
 });
 
 test("transient batch evaluate failures retry once before resolving the server cache", async () => {

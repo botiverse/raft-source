@@ -3,9 +3,9 @@
 // text is selected to comment either way), so there the button opens the comment list's box for a comment
 // on the whole Artifact (artifactListCompose `writeInList`, via `useCommentWritesOnArtifact`).
 // On an HTML page, and while comment mode or a refused send's review is on, it stays the comment-mode toggle.
-// The one-line head (M3): on such a page it is one Comments button (the comment icon, the count, no ▾: Show All
-// would be the same press), pressed while the list is open; on an HTML page the split button, its main half drawn
-// with the drafts bar's Pick Element icon, its ▾ (the count, Show All, Doesn't display well here) as before.
+// The one-line head (M3): on such a page it is one Comments toggle (the comment icon, the count), pressed while the
+// list is open; on an HTML page the Comment toggle (the drafts bar's Pick Element icon) and then the same Comments
+// toggle, which shows and hides the list (the list's own head has no hide button: one toggle, in one place).
 import assert from "node:assert/strict";
 import "./helpers/domSetup";
 import type { ReactNode } from "react";
@@ -79,8 +79,7 @@ describe("the header's Comment button", () => {
   it("opens the comment list's box on a Markdown page, which has no block to pick", () => {
     const calls = renderHeader("browsing", "markdown");
     assert.ok(screen.queryByTestId("artifact-review-toggle") === null, "no comment-mode toggle");
-    assert.ok(screen.queryByTestId("artifact-review-comment-menu") === null, "one Comments button: no ▾");
-    const button = screen.getByTestId("artifact-review-write");
+    const button = screen.getByTestId("artifact-review-comments");
     assert.equal(button.getAttribute("aria-pressed"), "false", "pressed only while the list is open");
     fireEvent.click(button);
     assert.deepEqual(calls, ["writeInList"]);
@@ -88,18 +87,34 @@ describe("the header's Comment button", () => {
 
   it("closes the list again on a Markdown page, pressed while it is open", () => {
     const calls = renderHeader("browsing", "markdown", { panelOpen: true });
-    const button = screen.getByTestId("artifact-review-write");
+    const button = screen.getByTestId("artifact-review-comments");
     assert.equal(button.getAttribute("aria-pressed"), "true");
     fireEvent.click(button);
     assert.deepEqual(calls, ["setPanelOpen:false"]);
   });
 
-  it("stays the comment-mode split button on an HTML page, its ▾ beside it", () => {
+  it("stays the comment-mode toggle on an HTML page, the Comments toggle beside it", () => {
     const calls = renderHeader("browsing", "html");
-    assert.ok(screen.queryByTestId("artifact-review-write") === null, "no write button");
-    assert.ok(screen.queryByTestId("artifact-review-comment-menu") !== null, "the ▾ with the count and Show All");
     fireEvent.click(screen.getByTestId("artifact-review-toggle"));
     assert.deepEqual(calls, ["enter"]);
+  });
+
+  it("shows the list on an HTML page from the Comments toggle, without writing", () => {
+    const calls = renderHeader("browsing", "html");
+    const button = screen.getByTestId("artifact-review-comments");
+    assert.equal(button.getAttribute("aria-pressed"), "false");
+    fireEvent.click(button);
+    assert.deepEqual(calls, ["setPanelOpen:true"]);
+  });
+
+  it("hides the list on an HTML page from the same toggle, pressed while it is open, the focus kept on it", () => {
+    const calls = renderHeader("browsing", "html", { panelOpen: true });
+    const button = screen.getByTestId("artifact-review-comments");
+    assert.equal(button.getAttribute("aria-pressed"), "true");
+    button.focus();
+    fireEvent.click(button);
+    assert.deepEqual(calls, ["setPanelOpen:false"]);
+    assert.ok(document.activeElement === button, "the focus stays on the toggle");
   });
 
   it("stays the toggle while comment mode is on, so it can be left", () => {

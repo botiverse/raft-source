@@ -4,6 +4,7 @@ import { create } from "zustand";
 import { useServerStore } from "./serverStore";
 import { isPaywallGate, trackPaywallAction } from "../analytics/paywall";
 import type { MonthlyUploadQuota } from "../utils/monthlyUploadQuota";
+import type { AppReturnUrl } from "../utils/appUpgradeLink";
 
 /**
  * The Free limits whose Upgrade opens the upgrade dialog. Each one names what the person
@@ -15,9 +16,10 @@ export { isUpgradeGate, UPGRADE_GATES };
 export type { UpgradeGate };
 
 /**
- * What opened the dialog when not a paywall (an agent's upgrade card, or a
- * member's request for Pro), carried to `checkout_started` as `opened_from`.
- * A paywall sends none.
+ * What opened the dialog when not a paywall (an agent's upgrade card, a
+ * member's request for Pro, or a link from one of Raft's own apps:
+ * `app:<id>`), carried to `checkout_started` as `opened_from`. A paywall
+ * sends none.
  */
 export type UpgradeDialogSource = CheckoutOpenedFrom;
 
@@ -51,9 +53,8 @@ export type HistoryLimitContext =
 /**
  * Where the Free plan's one external channel was met, so the dialog's title
  * and the line under it say it (cindyz, Warden). `slot`: this server's one
- * external channel is in use, by `channel` (formatted, like "#launch"), or
- * held by an `openInvite` to it no one has accepted yet; without a channel,
- * the gate's own words. `connect`: upgrading this server so it can connect to
+ * external channel is in use, by `channel` (formatted, like "#launch");
+ * without a channel, the gate's own words. `connect`: upgrading this server so it can connect to
  * another server's `channel` (the invitee's page, the approver's page).
  * Those two are for `external_channel_free_limit`. `freeze_upcoming`, for
  * `external_channel_frozen` before the freeze (ExternalFreezeNotice): the
@@ -63,7 +64,7 @@ export type HistoryLimitContext =
  * says it won't from then.
  */
 export type ExternalLimitContext =
-  | { kind: "slot"; channel?: string; openInvite?: boolean }
+  | { kind: "slot"; channel?: string }
   | { kind: "connect"; channel: string }
   | { kind: "freeze_upcoming"; deadline: string };
 
@@ -103,6 +104,12 @@ export type UpgradeDialogRequest = {
    * server is Pro already, so the renewal is paid when the end moves past it.
    */
   renewFrom?: string;
+  /**
+   * A link from one of Raft's own apps opened it (`source` `app:<id>`, task
+   * #30): the app's address to go back to once the server is on Pro, checked
+   * against the app's origins (appUpgradeReturn). Stripe's return carries it.
+   */
+  appReturn?: AppReturnUrl;
 };
 
 /** What `open` takes besides the gate and server: the request's other fields, all optional (stage defaults to `choose`). */
@@ -154,14 +161,16 @@ export type OpenUpgradeDialogOptions = {
   onPage?: boolean;
   /** Plan & Billing's Upgrade to Pro: the billing entry its checkout carries (see the request's). */
   settingsEntry?: BillingEntry;
+  /** An app's link: where to go back to once the server is on Pro (see the request's). */
+  appReturn?: AppReturnUrl;
 };
 
 /** Opens the upgrade dialog, from anywhere (system notifications and agent cards too). */
 export function openUpgradeDialog(gate: UpgradeGate, opts: OpenUpgradeDialogOptions = {}): void {
   const serverId = opts.serverId ?? useServerStore.getState().current?.id;
   if (!serverId) return;
-  const { source, cardMessageId, uploadContext, historyContext, externalContext, surface, onPage, settingsEntry } = opts;
-  useUpgradeDialogStore.getState().open(gate, serverId, { source, cardMessageId, uploadContext, historyContext, externalContext, surface, onPage, settingsEntry });
+  const { source, cardMessageId, uploadContext, historyContext, externalContext, surface, onPage, settingsEntry, appReturn } = opts;
+  useUpgradeDialogStore.getState().open(gate, serverId, { source, cardMessageId, uploadContext, historyContext, externalContext, surface, onPage, settingsEntry, appReturn });
   // A click on a paywall's Upgrade (not an agent card's, not `general`), counted on the server it upgrades.
   if (!opts.source && !opts.unprompted && isPaywallGate(gate)) trackPaywallAction(gate, "upgrade", opts.surface, serverId);
 }

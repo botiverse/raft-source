@@ -54,6 +54,8 @@ const NAME_PAIRS: Array<[string, string]> = [
   ["mentions.delivery", "mentions_delivery"],
   ["actions.prepare", "actions_prepare"],
   ["actions.withdraw", "actions_withdraw"],
+  ["actions.list", "actions_list"],
+  ["actions.view", "actions_view"],
   ["manual.get", "manual_get"],
   ["manual.search", "manual_search"],
   ["tasks.claim", "tasks_claim"],
@@ -66,6 +68,8 @@ const NAME_PAIRS: Array<[string, string]> = [
   ["tasks.amend", "tasks_amend"],
   ["tasks.history", "tasks_history"],
   ["tasks.show", "tasks_show"],
+  ["tasks.reply", "tasks_reply"],
+  ["tasks.read", "tasks_read"],
   ["tasks.convert", "tasks_convert"],
   ["tasks.delete", "tasks_delete"],
   ["channels.join", "channels_join"],
@@ -164,6 +168,8 @@ const DERIVED: Record<string, [string, string, string, string]> = {
   "mentions.delivery": ["read", "natural", "mentions", "senderMentionDeliveries"],
   "actions.prepare": ["write", "key:idempotencyKey", "tasks", "actionPrepare"],
   "actions.withdraw": ["write", "natural", "tasks", "actionWithdraw"],
+  "actions.list": ["read", "natural", "tasks", "actionList"],
+  "actions.view": ["read", "natural", "tasks", "actionView"],
   "manual.get": ["read", "natural", "knowledge", "knowledgeGet"],
   "raftbench.findings": ["read", "natural", "read", "raftbenchFindings"],
   "manual.search": ["read", "natural", "knowledge", "knowledgeSearch"],
@@ -177,6 +183,8 @@ const DERIVED: Record<string, [string, string, string, string]> = {
   "tasks.amend": ["write", "none", "tasks", "taskAmend"],
   "tasks.history": ["read", "natural", "tasks", "taskHistory"],
   "tasks.show": ["read", "natural", "tasks", "taskList"],
+  "tasks.reply": ["write", "key:idempotencyKey", "send", "taskReply"],
+  "tasks.read": ["read", "natural", "read", "taskRead"],
   "tasks.convert": ["write", "none", "tasks", "taskConvert"],
   "tasks.delete": ["write", "none", "tasks", "taskDelete"],
   "channels.join": ["write", "natural", "channels+read", "serverInfo+channelJoin"],
@@ -226,7 +234,7 @@ test("modelOnly is exactly consumes.code === \"refused\"; interrupts and consump
   assert.deepEqual(RAFT_OPERATIONS.filter((op) => op.modelOnly).map((op) => op.name), ["inbox.check", "inbox.drain", "inbox.commit", "inbox.read"]);
   assert.deepEqual(
     RAFT_OPERATIONS.filter((op) => op.mayInterrupt).map((op) => op.name),
-    ["messages.send", "messages.reply", "tasks.claim", "tasks.updateStatus", "tasks.amend"],
+    ["messages.send", "messages.reply", "tasks.claim", "tasks.create", "tasks.assign", "tasks.updateStatus", "tasks.amend"],
   );
   const read = RAFT_OPERATIONS.find((op) => op.name === "messages.read")!;
   assert.deepEqual(read.consumes, { model: ["read_cursor", "seen"], code: [] });

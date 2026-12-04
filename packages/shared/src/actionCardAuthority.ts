@@ -40,6 +40,11 @@ export function actionCardTypeAuthority(type: StoredActionCardActionType, payloa
       return { kind: "capability", capability: "createAgents", why: "creates an Agent, as the Create Agent dialog" };
     case "channel:add_member":
       return { kind: "capability", capability: "addChannelMembers", why: "adds people; the target channel's own add rule is checked at commit" };
+    case "channel:invite_external":
+      // federateChannels is the host's owners' and admins' alone, the people
+      // POST /api/channels/:id/external-invites lets send (its assertHostAdmin).
+      // Checked for every press, a Decline included: a member's is refused.
+      return { kind: "capability", capability: "federateChannels", why: "invites people outside the server to a joint channel it hosts, as POST /api/channels/:id/external-invites (the host's owner or admin)" };
     case "integration:approve_agent_login":
       return { kind: "capability", capability: "manageExternalAuth", why: "grants an Agent an app login" };
     case "integration:install_marketplace_app":

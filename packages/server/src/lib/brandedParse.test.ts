@@ -25,7 +25,7 @@ test("parseBrandedUuidFromBody rejects non-UUID / non-string with a 400", () => 
     const id = parseBrandedUuidFromBody(bad, asMachineId, "machineId", res);
     assert.equal(id, null, `expected null for ${JSON.stringify(bad)}`);
     assert.equal(calls.status, 400);
-    assert.deepEqual(calls.json, { error: "Invalid machineId: must be a UUID" });
+    assert.deepEqual(calls.json, { error: "Invalid machineId: must be a UUID", code: "invalid_request", errorCode: "invalid_request" });
   }
 });
 

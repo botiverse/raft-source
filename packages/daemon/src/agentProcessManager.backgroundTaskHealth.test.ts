@@ -331,11 +331,146 @@ test("a features restart held by the same reason for 30 minutes is traced once, 
       gate: "spec_restart",
       reason: "background_tasks",
       held_ms: 30 * MIN,
+      stage: "long",
     }]);
 
     ctx.setNow(t0 + 50 * MIN);
     await sweep(ctx);
     assert.equal(holds().length, 1, "once per hold episode");
     assert.equal(ctx.driver.processes[0]!.killed, false);
+  });
+});
+
+// #proj-runtime:#108: a spec restart has an end. Past IDLE_HOLD_CAP_MS (2 h,
+// checked by the sweep) a hold by bookkeeping alone restarts; a running turn
+// keeps it and every frame tells the owner (`waitNotice` `config_waiting`);
+// background tasks keep it, traced.
+const capEvents = (ctx: Ctx) => ctx.events.filter((event) => event.name === "daemon.agent.idle_hold_cap_restart").map((event) => event.attrs);
+const lastWaitNotice = (ctx: Ctx) => (ctx.sent.filter((msg) => msg.type === "agent:activity").at(-1) as { waitNotice?: unknown } | undefined)?.waitNotice;
+
+test("a spec restart held by a delivery in flight past its cap restarts anyway, traced", async () => {
+  await withManager(async (ctx) => {
+    const t0 = Date.now();
+    ctx.setNow(t0);
+    const ap = await startIdle(ctx, "agent-1", { enabledApps: [] });
+    // A delivery hold that never settles: the agent counts as not idle (delivery_in_flight).
+    ap.pendingIdleInboxHold = { sessionId: ap.sessionId, messages: [], tracked: [], waiting: null, timer: undefined };
+    ctx.manager.applyServerFeatures({ enabledApps: ["artifacts"] });
+    assert.equal(ctx.driver.processes[0]!.killed, false, "held by the delivery in flight");
+
+    ctx.setNow(t0 + 119 * MIN);
+    await sweep(ctx);
+    assert.equal(ctx.driver.processes[0]!.killed, false, "not yet at its cap");
+    assert.deepEqual(capEvents(ctx), []);
+
+    ctx.setNow(t0 + 120 * MIN);
+    await sweep(ctx);
+    assert.equal(ctx.driver.processes[0]!.killed, true, "the restart went ahead at its cap");
+    assert.deepEqual(capEvents(ctx), [{
+      agentId: "agent-1",
+      launchId: ap.launchId || undefined,
+      runtime: "claude",
+      gate: "spec_restart",
+      reason: "delivery_in_flight",
+      trigger: "sweep",
+    }]);
+  });
+});
+
+test("a spec restart held by a running turn past its cap keeps waiting, and every frame then tells the owner", async () => {
+  await withManager(async (ctx) => {
+    const t0 = Date.now();
+    ctx.setNow(t0);
+    const ap = await startIdle(ctx, "agent-1", { enabledApps: [] });
+    (ctx.manager as any).commitApmIdleState("agent-1", ap, false);
+    ctx.manager.applyServerFeatures({ enabledApps: ["artifacts"] });
+
+    ctx.setNow(t0 + 60 * MIN);
+    await sweep(ctx);
+    (ctx.manager as any).broadcastActivity("agent-1", "thinking", "", [], undefined, "thinking_started");
+    assert.equal(lastWaitNotice(ctx), undefined, "under its cap: nothing to tell");
+
+    ctx.setNow(t0 + 125 * MIN);
+    await sweep(ctx);
+    assert.equal(ctx.driver.processes[0]!.killed, false, "a running turn is never cut short");
+    assert.deepEqual(capEvents(ctx), []);
+    (ctx.manager as any).broadcastActivity("agent-1", "thinking", "", [], undefined, "thinking_started");
+    assert.deepEqual(lastWaitNotice(ctx), { kind: "config_waiting", gate: "spec_restart", reason: "agent_busy", heldMs: 125 * MIN, since: t0 });
+    const longs = ctx.events.filter((event) => event.name === "daemon.agent.idle_hold_long").map((event) => event.attrs.stage);
+    assert.deepEqual(longs, ["long", "cap"]);
+
+    // The turn ends: the restart applies, and the notice is no longer stated.
+    (ctx.manager as any).commitApmIdleState("agent-1", ap, true);
+    await sweep(ctx);
+    assert.equal(ctx.driver.processes[0]!.killed, true);
+    assert.equal((ctx.manager as any).currentWaitNotice("agent-1"), undefined);
+  });
+});
+
+test("a features restart held by a background task past its cap keeps waiting (the task's own health check ends it)", async () => {
+  await withManager(async (ctx) => {
+    const t0 = Date.now();
+    ctx.setNow(t0);
+    await startIdle(ctx, "agent-1", { enabledApps: [] });
+    emitTask(ctx, "started", "task_a");
+    await flush();
+    ctx.manager.applyServerFeatures({ enabledApps: ["artifacts"] });
+    // A live descendant started since the task: never presumed ended.
+    ctx.tree.answer = [{ pid: 8, pgid: 8, startedAtMs: t0 + MIN }];
+    ctx.setNow(t0 + 50 * MIN);
+    emitTask(ctx, "progress", "task_a");
+    await flush();
+    ctx.setNow(t0 + 100 * MIN);
+    emitTask(ctx, "progress", "task_a");
+    await flush();
+    ctx.setNow(t0 + 121 * MIN);
+    await sweep(ctx);
+    assert.equal(ctx.driver.processes[0]!.killed, false);
+    assert.deepEqual(capEvents(ctx), []);
+    assert.equal((ctx.manager as any).currentWaitNotice("agent-1"), undefined, "the owner is told only of a running turn");
+  });
+});
+
+test("#oar-raft:#67: a silent remote mcp_task is never presumed ended from local process-tree checks and clears on terminal notification", async () => {
+  await withManager(async (ctx) => {
+    const t0 = Date.now();
+    ctx.setNow(t0);
+    const ap = await startIdle(ctx, "agent-1");
+    ctx.driver.parsedLines.set("mcp-start", [{
+      kind: "subagent_progress",
+      source: "claude_task_lifecycle",
+      phase: "started",
+      taskId: "mcp_1",
+      taskKind: "mcp_task",
+      payloadBytes: 64,
+    } as ParsedEvent]);
+    ctx.driver.processes[0]!.stdout.emit("data", Buffer.from("mcp-start\n"));
+    ctx.driver.parsedLines.set("turn-end", [{ kind: "turn_end", sessionId: "session-agent-1" }]);
+    ctx.driver.processes[0]!.stdout.emit("data", Buffer.from("turn-end\n"));
+    await flush();
+    assert.equal(ap.backgroundTasks.size, 1);
+    assert.equal(lastActivityDetail(ctx), "Waiting for 1 background task");
+
+    // 2 hours of silence with zero local descendants: remote MCP task still runs and skips tree scan.
+    ctx.tree.answer = [];
+    ctx.setNow(t0 + 120 * MIN);
+    await sweep(ctx);
+    assert.equal(ap.backgroundTasks.size, 1, "remote mcp_task stays active until terminal notification");
+    assert.deepEqual(ctx.tree.reads, [], "no pointless process-tree read when only remote mcp_task is silent");
+    assert.deepEqual(presumed(ctx), []);
+
+    ctx.driver.parsedLines.set("mcp-done", [{
+      kind: "subagent_progress",
+      source: "claude_task_lifecycle",
+      phase: "notification",
+      taskId: "mcp_1",
+      taskKind: "mcp_task",
+      taskStatus: "completed",
+      payloadBytes: 64,
+    } as ParsedEvent]);
+    ctx.driver.processes[0]!.stdout.emit("data", Buffer.from("mcp-done\n"));
+    await flush();
+    assert.equal(ap.backgroundTasks.size, 0);
+    assert.equal(lastActivityDetail(ctx), "Idle");
   });
 });

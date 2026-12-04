@@ -1,5 +1,4 @@
-import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
+import { dbTestEveryCase as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
@@ -34,7 +33,9 @@ import {
 } from "./managedMcpOAuthService";
 import {
   ManagedMcpGatewayError,
+  managedMcpRequestFailure,
   normalizeManagedMcpClientError,
+  observeOAuthRefresh,
 } from "./managedMcpGateway";
 import type { ManagedMcpOAuthStorage } from "./managedMcpOAuthProvider";
 
@@ -45,11 +46,9 @@ beforeEach(async () => {
   process.env.SLOCK_MCP_CREDENTIAL_KEY = Buffer.alloc(32, 13).toString(
     "base64",
   );
-  await openTestDatabase("pglite://");
 });
 
 afterEach(async () => {
-  await closeTestDatabase();
   if (originalCredentialKey === undefined)
     delete process.env.SLOCK_MCP_CREDENTIAL_KEY;
   else process.env.SLOCK_MCP_CREDENTIAL_KEY = originalCredentialKey;
@@ -616,6 +615,194 @@ test("a reconnect verdict from stale credentials does not overwrite a newer gran
     .where(eq(managedMcpServers.id, connection.id));
   assert.equal(storedConnection.oauthStatus, "connected");
   assert.equal(storedConnection.lastCheckError, null);
+});
+
+/**
+ * Runs the SDK's auth flow as a tool call's client does (managedMcpGateway.ts withClient): the token
+ * endpoint is reached through the refresh observer, and a failure carries the refresh's outcome.
+ */
+async function authAsToolCall(provider: Parameters<typeof auth>[0], fetchFn: typeof fetch) {
+  const refresh = observeOAuthRefresh(fetchFn);
+  try {
+    return await auth(provider, { serverUrl: new URL("https://mcp.linear.app/mcp"), fetchFn: refresh.fetch });
+  } catch (error) {
+    throw managedMcpRequestFailure(error, false, {}, provider, "none", refresh.outcome());
+  }
+}
+
+function tokenEndpointAnswer(response: () => Response): typeof fetch {
+  return (async (input: string | URL | Request) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url === "https://auth.example.test/token") return response();
+    return new Response("not found", { status: 404 });
+  }) as typeof fetch;
+}
+
+test("a refresh refused with a 4xx the SDK cannot parse marks the connection expired and keeps its tokens", async () => {
+  // Production (#triage:#637): the provider answers the refresh with 400 and a body that is not a
+  // standard OAuth error, which the SDK swallows; the Connection used to stay ready for good.
+  const bodies: Array<{ body: string; type: string }> = [
+    { body: `<html>Bad Request for ${SYNTHETIC_PRIVATE_TEXT}</html>`, type: "text/html" },
+    { body: JSON.stringify({ error: "token_revoked_upstream", error_description: SYNTHETIC_PRIVATE_TEXT }), type: "application/json" },
+  ];
+  for (const { body, type } of bodies) {
+    const { server, connection } = await seedRefreshableOAuthConnection();
+    const [before] = await getDb()
+      .select()
+      .from(managedMcpCredentials)
+      .where(eq(managedMcpCredentials.mcpServerId, connection.id));
+    const warnings = captureReconnectWarnings();
+    await assert.rejects(
+      () => withManagedMcpOAuth(server.id, connection.id, async (_managedServer, provider) =>
+        authAsToolCall(provider, tokenEndpointAnswer(() => new Response(body, { status: 400, headers: { "Content-Type": type } })))),
+      (error: unknown) => error instanceof ManagedMcpGatewayError && error.code === "managed_mcp_oauth_required",
+    );
+    warnings.restore();
+    const [storedConnection] = await getDb()
+      .select()
+      .from(managedMcpServers)
+      .where(eq(managedMcpServers.id, connection.id));
+    assert.equal(storedConnection.oauthStatus, "error");
+    assert.equal(storedConnection.lastCheckError, "OAuth renewal refused by the provider (HTTP 400); reconnect required");
+    const [credential] = await getDb()
+      .select()
+      .from(managedMcpCredentials)
+      .where(eq(managedMcpCredentials.mcpServerId, connection.id));
+    assert.equal(credential.authStatus, "expired");
+    assert.equal(credential.lastError, "OAuth renewal refused by the provider (HTTP 400); reconnect required");
+    // Expiring does not delete the stored grant.
+    assert.equal(credential.encryptedOAuth, before.encryptedOAuth);
+    assert.deepEqual(warnings.entries.map(({ cause, category, hadRefreshToken }) => ({ cause, category, hadRefreshToken })), [
+      { cause: "refresh_refused", category: "HTTP 400", hadRefreshToken: true },
+    ]);
+    assert.ok(!JSON.stringify(warnings.entries).includes(SYNTHETIC_PRIVATE_TEXT));
+    assert.ok(!storedConnection.lastCheckError?.includes(SYNTHETIC_PRIVATE_TEXT));
+  }
+});
+
+test("a refresh answered with 5xx, 408, 425, 429 or a 400 that says try again keeps the connection ready to retry", async () => {
+  const answers: Array<{ status: number; body: string }> = [
+    ...[503, 500, 408, 425, 429].map((status) => ({ status, body: "upstream busy" })),
+    // RFC 6749 §5.2 answers every token error with 400, including the "try again later" ones.
+    { status: 400, body: JSON.stringify({ error: "temporarily_unavailable" }) },
+    { status: 400, body: JSON.stringify({ error: "server_error" }) },
+  ];
+  for (const { status, body } of answers) {
+    const { server, connection } = await seedRefreshableOAuthConnection();
+    await assert.rejects(
+      () => withManagedMcpOAuth(server.id, connection.id, async (_managedServer, provider) =>
+        authAsToolCall(provider, tokenEndpointAnswer(() => new Response(body, { status, headers: { "Content-Type": "application/json" } })))),
+      (error: unknown) => error instanceof ManagedMcpGatewayError && error.code === "managed_mcp_unreachable",
+      `HTTP ${status} ${body}`,
+    );
+    const [credential] = await getDb()
+      .select()
+      .from(managedMcpCredentials)
+      .where(eq(managedMcpCredentials.mcpServerId, connection.id));
+    assert.equal(credential.authStatus, "ready", `HTTP ${status}`);
+    assert.equal(credential.lastError, "MCP request failed; retry without reconnecting", `HTTP ${status}`);
+  }
+});
+
+test("a 4xx refresh refused with a standard OAuth error is still named by its code", async () => {
+  const { server, connection } = await seedRefreshableOAuthConnection();
+  const warnings = captureReconnectWarnings();
+  await assert.rejects(
+    () => withManagedMcpOAuth(server.id, connection.id, async (_managedServer, provider) =>
+      authAsToolCall(provider, tokenEndpointAnswer(() => new Response(JSON.stringify({ error: "invalid_scope" }), {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
+      })))),
+    (error: unknown) => error instanceof ManagedMcpGatewayError && error.code === "managed_mcp_oauth_required",
+  );
+  warnings.restore();
+  const [credential] = await getDb()
+    .select()
+    .from(managedMcpCredentials)
+    .where(eq(managedMcpCredentials.mcpServerId, connection.id));
+  assert.equal(credential.authStatus, "expired");
+  assert.equal(credential.lastError, "OAuth authorization rejected (invalid_scope); reconnect required");
+  assert.deepEqual(warnings.entries.map(({ cause, category }) => ({ cause, category })), [{ cause: "rejected", category: "invalid_scope" }]);
+});
+
+test("a 4xx refresh refusal does not expire a connection another call saved a newer grant on meanwhile", async () => {
+  const { server, connection } = await seedRefreshableOAuthConnection();
+  let saves = 0;
+  const saveNewerGrant = () => withManagedMcpOAuth(server.id, connection.id, async (_managed, provider) => {
+    saves += 1;
+    await provider.saveTokens({ access_token: `newer-access-${saves}`, refresh_token: `newer-refresh-${saves}`, token_type: "Bearer", expires_in: 0 });
+  });
+  const refused = tokenEndpointAnswer(() => new Response("Bad Request", { status: 400, headers: { "Content-Type": "text/plain" } }));
+  let attempts = 0;
+  // Each attempt's refresh is refused after another call stored a newer grant: the first is run
+  // again, the second's verdict came from a refresh token that is no longer the stored one, so
+  // the Connection stays ready and keeps the newer grant.
+  await assert.rejects(
+    () => withManagedMcpOAuth(server.id, connection.id, async (_managed, provider) => {
+      attempts += 1;
+      await saveNewerGrant();
+      return authAsToolCall(provider, refused);
+    }),
+    (error: unknown) => error instanceof ManagedMcpGatewayError && error.code === "managed_mcp_oauth_required",
+  );
+  assert.equal(attempts, 2);
+  const [credential] = await getDb()
+    .select()
+    .from(managedMcpCredentials)
+    .where(eq(managedMcpCredentials.mcpServerId, connection.id));
+  assert.equal(credential.authStatus, "ready");
+  const stored = decryptManagedMcpSecret(credential.encryptedOAuth!) as ManagedMcpOAuthStorage;
+  assert.equal(stored.tokens?.refresh_token, "newer-refresh-2");
+});
+
+test("a 4xx refresh refused only because a concurrent call rotated the refresh token retries on the newer grant", async () => {
+  const { server, connection } = await seedRefreshableOAuthConnection();
+  let issued = 0;
+  // Rotating refresh tokens; a stale one is refused with a body the SDK cannot parse.
+  const fetchFn = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url !== "https://auth.example.test/token") return new Response("not found", { status: 404 });
+    const params = new URLSearchParams(String(init?.body));
+    if (params.get("refresh_token") !== (issued === 0 ? "durable-refresh-token" : `rotated-refresh-${issued}`)) {
+      return new Response("Bad Request", { status: 400, headers: { "Content-Type": "text/plain" } });
+    }
+    issued += 1;
+    return new Response(JSON.stringify({
+      access_token: `rotated-access-${issued}`,
+      refresh_token: `rotated-refresh-${issued}`,
+      token_type: "Bearer",
+      expires_in: 3600,
+    }), { status: 200, headers: { "Content-Type": "application/json" } });
+  }) as typeof fetch;
+  const loserRead = gate();
+  const winnerDone = gate();
+  const seen: Array<string | undefined> = [];
+  // The loser read the stored credentials, the winner then rotated the refresh token, and the
+  // loser's refresh with the old one is refused with a 400: it runs once more on the winner's
+  // grant instead of expiring the Connection.
+  const loser = withManagedMcpOAuth(server.id, connection.id, async (_managed, provider) => {
+    seen.push(provider.tokens()?.refresh_token);
+    if (seen.length === 1) {
+      loserRead.open();
+      await winnerDone.opened;
+    }
+    return authAsToolCall(provider, fetchFn);
+  });
+  await loserRead.opened;
+  await withManagedMcpOAuth(server.id, connection.id, async (_managed, provider) => {
+    assert.equal(await authAsToolCall(provider, fetchFn), "AUTHORIZED");
+  });
+  winnerDone.open();
+
+  assert.equal(await loser, "AUTHORIZED");
+  assert.deepEqual(seen, ["durable-refresh-token", "rotated-refresh-1"]);
+  const [credential] = await getDb()
+    .select()
+    .from(managedMcpCredentials)
+    .where(eq(managedMcpCredentials.mcpServerId, connection.id));
+  assert.equal(credential.authStatus, "ready");
+  const stored = decryptManagedMcpSecret(credential.encryptedOAuth!) as ManagedMcpOAuthStorage;
+  assert.equal(stored.tokens?.refresh_token, `rotated-refresh-${issued}`);
 });
 
 test("a refresh that the provider refuses as invalid_client is recorded as a refused client, without the provider's text", async () => {

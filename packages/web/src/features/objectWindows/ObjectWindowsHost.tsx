@@ -2,6 +2,7 @@ import { createElement, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { createToastManager, PortalContainerProvider } from "@botiverse/raft-ui";
 import LocalizedToastProvider from "../../components/LocalizedToastProvider";
+import { attachAutoReadDocument } from "../../store/autoReadActivity";
 import { attachShortcutDocument } from "../shortcuts/dispatcher";
 import { OwnerDocumentContext } from "../../utils/ownerDocument";
 import type { OwnerWindow } from "../../utils/ownerDocument";
@@ -26,7 +27,7 @@ import { raiseMainWindow } from "./raiseMainWindow";
  * the main window.
  */
 function ObjectWindowPortal({ entry }: { entry: ObjectWindowEntry }) {
-  const { name, doc, win, root, kind, payload, revision } = entry;
+  const { name, doc, win, root, kind, payload, revision, server } = entry;
   const render = useObjectWindowStore((state) => state.kinds.get(kind)?.render);
   const [toastManager] = useState(() => createToastManager());
   const close = useMemo(() => () => closeObjectWindow(name), [name]);
@@ -34,6 +35,7 @@ function ObjectWindowPortal({ entry }: { entry: ObjectWindowEntry }) {
   const context = useMemo(() => ({ name, doc, win, close }), [name, doc, win, close]);
 
   useEffect(() => attachShortcutDocument(doc, { onGlobalCommand: () => { void raiseMainWindow(); } }), [doc]);
+  useEffect(() => attachAutoReadDocument(win, doc), [win, doc]);
 
   return createPortal(
     <OwnerDocumentContext value={owner}>
@@ -44,7 +46,7 @@ function ObjectWindowPortal({ entry }: { entry: ObjectWindowEntry }) {
             <ObjectWindowNavigation doc={doc} />
             {/* The kind's render as a component of its own (its hooks are its own), remounted when the object is
                 replaced or the window reloaded. */}
-            {render ? createElement(render, { key: revision, name, payload, close }) : null}
+            {render ? createElement(render, { key: revision, name, payload, server, close }) : null}
           </LocalizedToastProvider>
         </PortalContainerProvider>
       </ObjectWindowContext>
@@ -55,10 +57,10 @@ function ObjectWindowPortal({ entry }: { entry: ObjectWindowEntry }) {
 }
 
 /**
- * Every open object window's portal (features/objectWindows). Mounted once by
- * the layout, beside the WebLinkRouter, inside the router; the layout
- * unmounting (a server switch, a sign-out) closes them all, as their objects
- * belong to the server they were opened in.
+ * Every open object window's portal (features/objectWindows). Mounted once at
+ * the signed-in app shell (above `MainLayout`, inside `BrowserRouter`): windows
+ * stay alive across server switches and close together on sign-out or account
+ * change.
  */
 export function ObjectWindowsHost() {
   const windows = useObjectWindowStore((state) => state.windows);

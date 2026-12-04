@@ -191,6 +191,11 @@ test("the app extends raft-ui's installed recommended config", () => {
   assert.ok(extended.includes(recommended), `.oxlintrc.json extends ${JSON.stringify(extended)}, not ${recommended}`);
 });
 
+/** Recommended rules this app holds off while a ratchet counts their debt down. */
+const HELD_OFF_WITH_RATCHET: Record<string, string> = {
+  "raft-ui/no-muted-text": "scripts/check-muted-text-debt.ts",
+};
+
 test("every rule in raft-ui's recommended config is an error here", () => {
   const { rules } = resolveOxlintConfig(CONFIG, CONFIG_PATH);
   for (const [rule, level] of Object.entries(recommendedRules)) {
@@ -198,6 +203,12 @@ test("every rule in raft-ui's recommended config is an error here", () => {
     // 0.85.0) is opt-in: an app turns it on in its own config when it is ready.
     if (level === "off") continue;
     assert.equal(level, "error", `${rule} in raft-ui's recommended config`);
+    // Held off here while its own only-decrease ratchet counts the debt
+    // (scripts/check-muted-text-debt.ts): raft-ui/no-muted-text, raft-ui 0.103.
+    if (rule in HELD_OFF_WITH_RATCHET) {
+      assert.equal(rules[rule], "off", `${rule} is held off with a ratchet (${HELD_OFF_WITH_RATCHET[rule]}); turn it on and drop it from the list when the debt is gone`);
+      continue;
+    }
     assert.equal(rules[rule], "error", `${rule} is not "error" in .oxlintrc.json with its extends applied; turn on what raft-ui's recommended config lists`);
   }
 });

@@ -3,8 +3,8 @@
  * assigned #51 "…" to @xxchan: <reason>", "📌 Otter took #51 …", "🔓 Otter
  * unassigned #51 …"), carried as the system message's `actionMetadata`. The
  * text stays the record (agents, notifications and older clients read it);
- * web reads this to draw a hand-off with a reason as a card, and to see when
- * the task later comes back to whoever handed it off.
+ * web reads this to draw every hand-off to someone else (with or without a
+ * reason) as its actor's message with a card.
  */
 
 /** `actionMetadata.kind` of an assignment line (the stored spelling; never rename it). */
@@ -26,6 +26,13 @@ export interface TaskAssignmentNoticeMetadata {
   actor: TaskAssignmentNoticeParty;
   /** The new assignee; null when the assignee was cleared. */
   assignee: TaskAssignmentNoticeParty | null;
+  /**
+   * Who held the task before, when someone held it and it changed hands
+   * (#wg-task-v2:#29): with the actor and the new assignee, the three people
+   * a reassignment involves. Null when nobody held it; absent on lines
+   * written before it was recorded.
+   */
+  previousAssignee?: TaskAssignmentNoticeParty | null;
   /** A hand-off to someone else: what the task waits on them for (`checkTaskAssignReason`). */
   reason?: string;
 }
@@ -53,20 +60,14 @@ export function readTaskAssignmentNotice(actionMetadata: unknown): TaskAssignmen
   const assignee = metadata.assignee === null ? null : readParty(metadata.assignee);
   if (metadata.assignee !== null && !assignee) return null;
   const reason = typeof metadata.reason === "string" && metadata.reason.trim() ? metadata.reason : undefined;
+  // Null (nobody held it) stays apart from absent (an older line).
+  const previousAssignee = metadata.previousAssignee === null ? null : readParty(metadata.previousAssignee) ?? undefined;
   return {
     kind: TASK_ASSIGNMENT_NOTICE_KIND,
     taskNumber: metadata.taskNumber,
     actor,
     assignee,
+    ...(previousAssignee !== undefined && { previousAssignee }),
     ...(reason !== undefined && { reason }),
   };
-}
-
-/** A hand-off with a reason: the task went to someone other than the actor, saying why. */
-export function isTaskHandoffWithReason(notice: TaskAssignmentNoticeMetadata | null): notice is TaskAssignmentNoticeMetadata & { assignee: TaskAssignmentNoticeParty; reason: string } {
-  return Boolean(
-    notice?.reason
-    && notice.assignee
-    && !(notice.assignee.type === notice.actor.type && notice.assignee.id === notice.actor.id),
-  );
 }

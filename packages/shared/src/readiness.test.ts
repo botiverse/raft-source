@@ -9,12 +9,14 @@ import {
   composeReadinessAttention,
   parseRuntimeReadinessReport,
   readinessActionOf,
+  readinessMemberActionOf,
   trimReadinessAttentionForViewer,
   readinessLoginKey,
   runtimeReadinessChain,
   trimReadinessForViewer,
   type ReadinessFact,
 } from "./readiness";
+import { isModelOfferedInClosedCatalog, runtimeHasClosedModelCatalog } from "./runtimeCatalog";
 
 const NOW = 1_000_000;
 const fact = (resource: ReadinessFact["resource"], code: string, behaviour: ReadinessFact["behaviour"] = "blocked", extra: Partial<ReadinessFact> = {}): ReadinessFact => ({
@@ -92,6 +94,35 @@ test("an unknown code acts on its carried behaviour", () => {
   const readiness = composeReadiness([unknown], onMachineLogin, NOW);
   assert.equal(readiness.state, "blocked");
   assert.equal(readiness.primary?.code, "a_code_from_the_future");
+});
+
+test("#proj-runtime:#121: model_unavailable uses the model link, agent_owner actor, change_model action (trimmed to fix for members), and runtime-declared closed catalog", () => {
+  assert.equal(READINESS_CODE_SPEC.model_unavailable.resource, "model");
+  assert.equal(READINESS_CODE_SPEC.model_unavailable.behaviour, "blocked");
+  assert.ok(READINESS_CODE_SPEC.model_unavailable.exits.includes("model_changed"));
+  assert.equal(readinessActionOf("model_unavailable"), "change_model");
+  assert.equal(readinessMemberActionOf("change_model"), "fix", "non-privileged members do not learn the private model reason via action");
+
+  assert.equal(runtimeHasClosedModelCatalog("antigravity"), true);
+  for (const open of ["claude", "codex", "opencode", "pi", "cursor", "grok", "builtin", "unknown"]) {
+    assert.equal(runtimeHasClosedModelCatalog(open), false, open);
+  }
+  assert.equal(isModelOfferedInClosedCatalog("gemini-4-hydrogen", ["gemini-4-hydrogen", "gemini-3.8-flash"]), true);
+  assert.equal(isModelOfferedInClosedCatalog("gemini-4-hydrogen-xhigh", ["gemini-4-hydrogen"]), true);
+  assert.equal(isModelOfferedInClosedCatalog("gemini-4-neon", ["gemini-4-hydrogen", "gemini-3.8-flash"]), false);
+
+  const onAgy = agentReadinessChain({ agentId: "a1", runtime: "antigravity", loginKey: "shared:antigravity", model: "gemini-4-neon" });
+  const otherModel = agentReadinessChain({ agentId: "a2", runtime: "antigravity", loginKey: "shared:antigravity", model: "gemini-4-hydrogen" });
+  const modelGone = fact({ kind: "model", key: "shared:antigravity", model: "gemini-4-neon" }, "model_unavailable", "blocked", { params: { model: "gemini-4-neon" } });
+  const readiness = composeReadiness([modelGone], onAgy, NOW);
+  assert.equal(readiness.state, "blocked");
+  assert.equal(readiness.scope, "agent");
+  assert.equal(readiness.actor, "agent_owner");
+  assert.equal(readiness.primary?.code, "model_unavailable");
+  assert.deepEqual(composeReadiness([modelGone], otherModel, NOW), READY);
+  assert.deepEqual(trimReadinessForViewer({ ...readiness, actorName: "Agnes" }, false), {
+    state: "blocked", primary: null, scope: null, actor: "agent_owner", actorName: "Agnes", action: "fix", also: [],
+  });
 });
 
 test("a runtime's chain on a Computer includes its machine login", () => {

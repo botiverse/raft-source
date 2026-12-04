@@ -44,9 +44,6 @@ export const FEATURE_FLAG_DEFAULT_ON_PREFIX_WILDCARD = "*";
  * have (an external service or credential, a data prerequisite, a peer that is
  * not ready). Anything else is on by default on staging.
  */
-// Not an exception, but note: external_channels_v1 stays on under default-on because staging has no launch-backfill
-// marker and no freeze rows. Running that backfill on staging would start the 14-day freeze clock for its Free test
-// servers that sit in two or more shared channels.
 export const FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS: Record<string, string> = {
   // Inverted or emergency switches: ON means "stop" or "restrict".
   legacy_mobile_oauth_upgrade_required_v0: "inverted: on forces old mobile clients to upgrade",
@@ -57,7 +54,8 @@ export const FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS: Record<string, string> = {
   remote_computer_upgrade_hold_linux: "inverted: on holds Linux Computer upgrades",
   remote_computer_upgrade_hold_macos: "inverted: on holds macOS Computer upgrades",
   remote_computer_upgrade_hold_windows: "inverted: on holds Windows Computer upgrades",
-  computer_version_enforcement: "emergency: on holds agents on Computers below the version floor",
+  dm_main_timeline_lab_v0: "restrict: on refuses agents' new threads in every person-agent DM of the server; a Lab, on only for servers enrolled in it (#proj-chat:#49)",
+  computer_version_enforcement: "restrict: on holds agents on Computers below a raised version floor (the built-in floor holds regardless)",
   runner_credential_reconcile_count_only: "emergency: evidence mode for runner credential reconcile, toggled by hand",
   sync_inbox_staging_held_v0: "restrict, staging testing aid: on holds every inbox_row of a capable sync pull, then resets held_too_long",
   // Destructive, or can lock people out.
@@ -71,8 +69,10 @@ export const FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS: Record<string, string> = {
   // Billing or paid calls.
   pro_seat_add: "billing: adds paid Pro seats",
   llm_translation_v0: "billing: paid LLM translation calls",
+  voice_dictation_v1: "billing: paid streaming speech-to-text calls through holt-live; needs HOLT_LIVE_DICTATION_API_TOKEN and Origin allowlist",
   pro_prepaid: "billing: starts prepaid Pro checkouts through Alipay",
   // External services, credentials or public indexing.
+  dictation_via_raft_edge_v0: "external: routes dictation WebSocket through Raft's production CloudFront /live/* origin (HOLT_LIVE_PUBLIC_STREAM_URL); staging API has no CloudFront distribution, and production rolls out per server via allow rules (#wg-call:#3)",
   mobile_push_fcm_v0: "external: sends through FCM and needs its credentials",
   slack_bridge_v0: "external: Slack bridge needs Slack app credentials",
   slack_attachment_transfer: "external: works only through the Slack bridge (an exception above)",
@@ -90,17 +90,37 @@ export const FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS: Record<string, string> = {
   public_visitor_id_v0: "legal: cookie banner and visitor id only once the privacy policy and banner copy are published",
   // Under staged acceptance: stays off until its acceptance is read.
   inbox_row_position_v1: "acceptance: Activity list path; on only after its staging drift audit is accepted (#triage:#244)",
+  composer_live_markdown_v0: "acceptance: the expanded composer's live Markdown editor; on only after the real-device input method and dictation tests pass, a human's call (#triage:#671)",
+  to_answer_list: "acceptance: Activity's \"To answer\" list (#triage:#654); on per server only when a human turns it on after trying it on staging",
   // Both halves exist (Computers advertise agent:focus-v1) and the focused-body size limits are in the code
   // (16 KB a message, 32 KB a write, set from production message sizes; docs/contracts/agent-focus.md, "Size limits").
   // Stays off for every production server, our own included, until the scripted staging test passes on both agent
   // hosts and the limits' telemetry is confirmed arriving from staging ("Not done"). On staging it is turned on per
   // server through the flag admin for that test; lift this once both hold.
+  // Staged rollout: on first only for three servers, widened after a day of shadow data (Tenny f7d59744).
+  // Notifications noise cut step 1a: the RisingWave inbox views do not read messages.counts_unread yet.
+  system_messages_history_only: "data: do not enable on any server until the RisingWave counts_unread migration lands (the inbox views still count history-only notices as unread); then on per server through allow rules",
+  // Notifications noise cut step 2c: the RisingWave people views do not read messages.quiet_for_people yet.
+  // Remove once Ray's staging rebuild is read back (Tenny ad0a8670).
+  task_lines_quiet_for_people_v0: "data: do not enable on any server until the RisingWave people views read messages.quiet_for_people (Ray's rebuild readback); then a person turns it on per server through allow rules",
+  // Kirby's rule on thread, channel and DM rows (#proj-raft-ui:#321): a read-side flag whose peers are not ready.
+  people_activity_rows_v0: "needs a peer that is not ready: the RisingWave people views carry the full-rule latest/preview/Done variants only after Ray's pass after RW081, and web's live path follows it only after Kirby's change; then on per server through allow rules",
+  app_notification_wake_rules_v0: "rollout: on only through allow rules, first /raft, /botiverse and /open-agent-runtime, widened from the shadow wake data (RFC 081 §15.9)",
+  desktop_server_views_v0: "rollout: Raft Desktop one page per server, per person through allow rules, internal accounts first; default-on waits for the desktop.memory numbers (Tenny, #proj-desktop:#56)",
   agent_focus_v0: "acceptance: off for every production server, our own included, until the scripted staging test passes on both agent hosts and the size-limit telemetry is confirmed arriving from staging (docs/contracts/agent-focus.md, Not done)",
-  // Half built: the start and the route exist; the mover and the switch do not, so an on job never finishes.
-  channel_conversion_online_move_v1: "peer not ready: an online move's job waits in online_move until the mover and switch land",
+  // Worker v1 lands in phases (host, routing, scope checks, CLI, hand-back): a Worker started before the
+  // proxy's scope checks would act as its parent everywhere. On per server through the flag admin until done.
+  worker_v1: "half built: off for every server under default-on until Worker v1's scope checks and hand-back land; turned on per server through the flag admin",
   // Under security review: stays off until the review closes.
   prepared_request_card_v0: "security: runs a request with the presser's authority; staged review (RFC 085)",
+  external_invite_card_v0: "security: an agent prepares an invite of people outside the server; on per server after Tenny/Warden review and a real staging invite (#wg-rbac:#123)",
   data_export_v0: "security: copies personal and server data out of Raft; under Tenny/Warden review; on only through allow rules",
+  // Rolled out per server: a new agent-facing notice whose text is under AX review (#proj-apps:#110).
+  app_access_notices_v0: "rollout: agent-facing App access notices; on per server through allow rules once their text is reviewed (#proj-apps:#110)",
+  app_release_notes_v0: "security: App-written text shown to people and agents of other servers; on per server through allow rules once App Admin review (PR 2) ships and Tenny/Warden reviewed it (#proj-apps:#111)",
+  app_admin_review_digest_v0: "external: emails Botiverse's owners and admins about App Admin's review queues; on through an allow rule for Botiverse once Tenny/Warden reviewed it (#proj-apps:#111)",
+  full_session_access_token_ttl_v0: "security: extends full-session access token lifetime beyond 15m; stays off until the attachment query-token channel is closed and human approval is recorded (#proj-desktop:#54)",
+  voice_feedback_sample_v0: "privacy: lets internal servers attach explicit opt-in raw/refined/sent bad-case dictation samples (7-day TTL) on negative feedback; on per server through allow rules only (#wg-call:#6)",
   // Protocol or worker-version gates: on before the other side is ready breaks old peers.
   interactive_link_cards: "protocol: on sends link-preview v2 with no v1 fallback; only for servers whose Apps answer v2",
   sidebar_mark_all_read_v0: "protocol: only after every read worker supports the mark-all-read mutation",

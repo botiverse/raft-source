@@ -13,10 +13,6 @@ import {
 } from "./agentPermalinkRenderService";
 
 
-afterEach(async () => {
-  await closeTestDatabase();
-});
-
 test("formatCanonicalAgentMessageRef uses target+msg for regular channels", () => {
   assert.equal(
     formatCanonicalAgentMessageRef({

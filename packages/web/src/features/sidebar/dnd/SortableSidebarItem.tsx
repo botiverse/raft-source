@@ -1,9 +1,10 @@
-import { useMemo } from "react";
+import { useCallback, useMemo } from "react";
 import type { ReactNode } from "react";
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import type { SidebarDndItemData } from "../../../components/layout/sidebarDnd";
 import { getSidebarDragItemTransform } from "./sidebarDragTransform";
+import { longPressOwnerProps } from "../../../lib/longPressOwner";
 
 const SORTABLE_DRAG_DISABLED = { draggable: true, droppable: false };
 
@@ -12,6 +13,7 @@ export function SortableSidebarItem({
   id,
   containerId,
   dragDisabled = false,
+  onRowClick,
   children,
 }: {
   id: string;
@@ -21,6 +23,12 @@ export function SortableSidebarItem({
    * beside; no drag handle semantics (role, tab stop) either.
    */
   dragDisabled?: boolean;
+  /**
+   * Multi-select mode: every click on the row, before the row's own handler
+   * hears it (capture). It stops the ones it takes (useSidebarRowHandlers
+   * `handleRowSelectionClick`), so the row then neither opens nor navigates.
+   */
+  onRowClick?: (rowKey: string, event: React.MouseEvent) => void;
   children: ReactNode;
 }) {
   const data = useMemo<SidebarDndItemData>(
@@ -28,6 +36,7 @@ export function SortableSidebarItem({
     [containerId, id],
   );
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id, data, disabled: dragDisabled ? SORTABLE_DRAG_DISABLED : false });
+  const handleClickCapture = useCallback((event: React.MouseEvent) => onRowClick?.(id, event), [id, onRowClick]);
   const style = {
     transform: CSS.Transform.toString(getSidebarDragItemTransform(transform, true)),
     transition,
@@ -42,6 +51,9 @@ export function SortableSidebarItem({
       {...(dragDisabled ? undefined : attributes)}
       {...(dragDisabled ? undefined : listeners)}
       data-sidebar-drag-item={id}
+      // A hold arms the row's drag (and its menu): the tooltips inside leave it alone (DS Tooltip › Touch screens).
+      {...longPressOwnerProps(!dragDisabled)}
+      onClickCapture={onRowClick ? handleClickCapture : undefined}
       className={dragDisabled ? "relative" : "relative cursor-grab active:cursor-grabbing"}
     >
       {children}

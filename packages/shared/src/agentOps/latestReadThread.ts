@@ -61,9 +61,9 @@ function positiveFinite(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
-/** `#channel:thread` → `#channel`, `dm:@peer:thread` → `dm:@peer`; null for a channel or DM root. */
+/** `#channel:thread` → `#channel`, `dm:@peer:thread` → `dm:@peer`, `lounge:@a:thread` → `lounge:@a`; null for a channel, DM or lounge root. */
 export function parentTargetOfThread(target: string): string | null {
-  const from = target.startsWith("dm:@") ? "dm:@".length : target.startsWith("#") ? 1 : -1;
+  const from = target.startsWith("dm:@") ? "dm:@".length : target.startsWith("lounge:@") ? "lounge:@".length : target.startsWith("#") ? 1 : -1;
   if (from < 0) return null;
   const separator = target.indexOf(":", from);
   return separator > 0 && separator < target.length - 1 ? target.slice(0, separator) : null;

@@ -26,15 +26,19 @@ test("integration audit metadata keeps only event allowlist fields and drops cre
   });
 });
 
-test("managed MCP usage audit keeps only the invoked tool identity", () => {
+test("managed MCP usage audit keeps only the invoked tool identity and accountKind", () => {
   const sanitized = sanitizeIntegrationAuditMetadata("managed_mcp.tool_invocation_admitted", {
     toolName: "search",
+    accountKind: "personal",
+    accountLabel: "alice@secret.test",
+    email: "alice@secret.test",
+    ownerUserId: "user-123",
     arguments: { query: "private prompt" },
     result: "private response",
     authorization: "Bearer abc.def.ghi",
   });
 
-  assert.deepEqual(sanitized, { toolName: "search" });
+  assert.deepEqual(sanitized, { toolName: "search", accountKind: "personal" });
 });
 
 test("OAuth lifecycle metadata persists only typed credential-free stages and outcomes", () => {
@@ -190,8 +194,12 @@ test("every server-wide audit type keeps actorRole and operationId; integration 
   const serverWide = new Set(["server.profile_updated", "channel.visitor_visibility_changed", "membership.role_changed", "membership.agent_role_changed", "membership.removed",
     "channel.member_left", "channel.member_removed", "channel.server_disconnected", "channel.server_connected", "channel.source_readmitted",
     "agent.context_view_granted", "agent.context_view_grant_revoked",
-    "agent_credential.issued", "agent_credential.revoked", "agent_credential.bootstrap_token_issued",
-    "computer.removed", "computer.agent_assigned", "computer.key_rotated", "computer.key_revoked", "computer.revoke_unbound_others_agents", "computer.owner_changed", "computer.legacy_adopted_by_other", "computer.limit_reset_used_by_other", "computer.runtime_install", "computer.proc_job_stopped",
+    "agent.app_access_switched", "installation.agent_access_changed",
+    "agent_credential.issued", "agent_credential.revoked", "agent_credential.bootstrap_token_issued", "agent_credential.expiry_shortened",
+    // Hand over a Computer (#599 PR B): server-wide like the other computer.* events (expired is closed
+    // by a later designation, in its transaction).
+    "computer.handover_requested", "computer.handover_canceled", "computer.handover_expired", "computer.attacher_changed",
+    "computer.removed", "computer.agent_assigned", "computer.key_rotated", "computer.key_revoked", "computer.revoke_unbound_others_agents", "computer.owner_changed", "computer.worker_runtimes_changed", "computer.legacy_adopted_by_other", "computer.reattached_after_revoke", "computer.limit_reset_used_by_other", "computer.runtime_install", "computer.proc_job_stopped",
     "sso.connection_saved", "sso.connection_deleted", "sso.rules_updated",
     "sso.domain_added", "sso.domain_verified", "sso.domain_unverified", "sso.domain_removed",
     "sso.identity_linked", "sso.signed_in", "sso.sign_in_refused", "sso.connection_tested",

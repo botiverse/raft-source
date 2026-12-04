@@ -1,14 +1,18 @@
-import { useMemo } from "react";
+import { Suspense, useMemo } from "react";
 import type { ArtifactCard, ArtifactReference } from "@botiverse/raft-shared";
 
+import { lazyDeferred } from "../../boot/appChunkLoading";
 import type { ObjectSummaryResult } from "../../objects/objectSummaryLoader";
 
 import { artifactDeletedOf } from "./artifactFacts";
 import type { ArtifactDeletedShown } from "./artifactFacts";
 import { artifactLinkTarget, useArtifactAppHosts } from "./artifactLinks";
 import type { ArtifactLinkTarget } from "./artifactLinks";
-import ArtifactMessageCard, { ArtifactDeletedCard, ArtifactMessageCardLoading } from "./ArtifactMessageCard";
+import { ArtifactMessageCardLoading } from "./ArtifactMessageCardSkeleton";
 import { useWorkspaceArtifactsEnabled } from "./useWorkspaceArtifactsEnabled";
+
+const ArtifactMessageCard = lazyDeferred(() => import("./ArtifactMessageCard"));
+const ArtifactDeletedCard = lazyDeferred(() => import("./ArtifactMessageCard").then((mod) => ({ default: mod.ArtifactDeletedCard })));
 
 const NO_TARGETS: ReadonlyMap<string, ArtifactLinkTarget> = new Map();
 
@@ -98,9 +102,11 @@ export default function ArtifactMessageRefs({ links }: { links: readonly Artifac
   if (drawn.length === 0) return null;
   return (
     <div className="mt-2 flex min-w-0 flex-col gap-2" data-testid="artifact-message-refs" data-select-screenshot-viewer-only="true">
-      {drawn.map(({ key, reference, deleted }) => (
-        reference ? <ArtifactMessageCard key={key} reference={reference} /> : <ArtifactDeletedCard key={key} deleted={deleted} />
-      ))}
+      <Suspense fallback={<ArtifactMessageCardLoading />}>
+        {drawn.map(({ key, reference, deleted }) => (
+          reference ? <ArtifactMessageCard key={key} reference={reference} /> : <ArtifactDeletedCard key={key} deleted={deleted} />
+        ))}
+      </Suspense>
     </div>
   );
 }

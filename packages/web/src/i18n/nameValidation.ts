@@ -1,5 +1,5 @@
 import type { IntlShape } from "react-intl";
-import type { AgentNameValidationReason, NameValidationReason } from "@botiverse/raft-shared";
+import type { NameValidationReason } from "@botiverse/raft-shared";
 
 import type { MessageId } from "./messages";
 
@@ -32,25 +32,15 @@ export function formatNameValidationError(
       return formatMessage({ id: "validation.name.tooLong" }, { label: labelText, max: reason.maxLength });
     case "pattern":
       return formatMessage({ id: "validation.name.pattern" }, { label: labelText });
+    case "mixedScript":
+      return formatMessage({ id: "validation.name.mixedScript" }, { label: labelText });
+    case "reserved":
+      return formatMessage({ id: "validation.name.reserved" }, { label: labelText, handle: reason.handle });
+    case "confusable":
+      return formatMessage({ id: "validation.name.confusable" }, { label: labelText });
     default: {
       const _exhaustive: never = reason;
       return _exhaustive;
     }
   }
-}
-
-export function formatAgentNameValidationError(
-  reason: AgentNameValidationReason | null,
-  label: MessageId,
-  formatMessage: IntlShape["formatMessage"],
-): string | null {
-  if (!reason) return null;
-  if (reason.code === "reserved") {
-    const labelText = formatMessage({ id: label });
-    return formatMessage(
-      { id: "validation.name.reserved" },
-      { label: labelText, handle: reason.handle },
-    );
-  }
-  return formatNameValidationError(reason, label, formatMessage);
 }

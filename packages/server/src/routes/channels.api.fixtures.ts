@@ -14,7 +14,8 @@ import {
 } from "../db/schema";
 import { createServer as createServerService } from "../services/serverService";
 import { createAgent } from "../services/agentService";
-import { createChannel, getOrCreateThread, addHuman, addAgent } from "../services/channelService";
+import { createChannel, getOrCreateThread, addHuman, addAgent, attachJointChannelMetadata, createJointChannel, inviteServerToJointChannel, JointChannelInviteValidationError, type JointInviteRequest } from "../services/channelService";
+import { JointChannelLimitError } from "../services/jointChannelLimitService";
 import {
   createMessage
 } from "../services/messageService";
@@ -49,6 +50,8 @@ export interface EmittedEvent {
   room: string;
   event: string;
   payload: unknown;
+  /** Every room of the one emit this event came from, when it named several (socket.io delivers their union once). */
+  rooms?: string[];
 }
 
 
@@ -128,10 +131,14 @@ export function installFakeIo(app: { set: (key: string, value: unknown) => void 
         } };
       },
     },
-    to(room: string) {
+    to(target: string | string[]) {
       return {
         emit(event: string, payload: unknown) {
-          events.push({ room, event, payload });
+          if (!Array.isArray(target)) {
+            events.push({ room: target, event, payload });
+            return;
+          }
+          for (const room of target) events.push({ room, event, payload, rooms: target });
         },
       };
     },
@@ -285,6 +292,62 @@ export function headers(token: string, serverId: string) {
     Authorization: `Bearer ${token}`,
     "X-Server-Id": serverId,
   };
+}
+
+/**
+ * The retired HTTP ways of making a joint channel (POST /api/channels with
+ * visibility "joint", POST /api/channels/:id/joint-invites) answer 404 now
+ * (joint_creation_retired, joint_server_invite_retired). Tests of joint
+ * mechanics that set their joint up that way call this in place of fetch: the
+ * same request is answered by the services the routes used
+ * (createJointChannel, inviteServerToJointChannel), with the body the routes
+ * sent (the host's channel with its joint metadata, `jointInvites`,
+ * `jointInvite`). No socket event is emitted. Any other request is fetch's.
+ */
+export async function fetchWithRetiredJointEntry(url: string, init: RequestInit = {}): Promise<Response> {
+  const { pathname, origin } = new URL(url);
+  const invite = /^\/api\/channels\/([^/]+)\/joint-invites$/.exec(pathname);
+  const body = typeof init.body === "string" ? JSON.parse(init.body) as Record<string, unknown> : {};
+  const create = pathname === "/api/channels" && body.visibility === "joint";
+  if ((init.method ?? "GET") !== "POST" || (!create && !invite)) return fetch(url, init);
+  const requestHeaders = new Headers(init.headers);
+  const me = await fetch(`${origin}/api/auth/me`, { headers: { Authorization: requestHeaders.get("Authorization") ?? "" } });
+  assert.equal(me.status, 200, "fetchWithRetiredJointEntry: the caller is signed in");
+  const userId = ((await me.json()) as { id?: string }).id;
+  assert.ok(userId, "fetchWithRetiredJointEntry: the caller's id");
+  const serverId = requestHeaders.get("X-Server-Id")!;
+  const strings = (value: unknown) => Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : undefined;
+  try {
+    if (create) {
+      const jointInvites = Array.isArray(body.jointInvites) && body.jointInvites.length > 0
+        ? (body.jointInvites as Array<Record<string, unknown>>).map((request): JointInviteRequest => ({
+          targetServerSlug: String(request.targetServerSlug ?? ""), invitedPeople: strings(request.invitedPeople) ?? [], sameAdmin: request.sameAdmin === true,
+        }))
+        : [{ targetServerSlug: String(body.targetServerSlug ?? ""), invitedPeople: strings(body.invitedPeople) ?? [], sameAdmin: body.sameAdmin === true }];
+      const result = await createJointChannel({
+        hostServerId: serverId, createdByUserId: userId, name: String(body.name ?? "").trim(),
+        description: typeof body.description === "string" ? body.description : undefined,
+        userIds: strings(body.userIds), agentIds: strings(body.agentIds), jointInvites,
+      });
+      const [channel] = await attachJointChannelMetadata([{ ...result.channel, joined: true }]);
+      return Response.json({ ...channel, jointInvites: result.invites, jointInvite: result.invites[0] ?? null });
+    }
+    const localChannelId = invite![1]!;
+    const result = await inviteServerToJointChannel({
+      localChannelId, fromServerId: serverId, invitedByUserId: userId,
+      targetServerSlug: String(body.targetServerSlug ?? ""), invitedPeople: strings(body.invitedPeople) ?? [], sameAdmin: body.sameAdmin === true,
+    });
+    const [channel] = await attachJointChannelMetadata([{ id: localChannelId, type: "joint", serverId, joined: true }]);
+    return Response.json({ ...channel, jointInvites: result.invites, jointInvite: result.invites[0] ?? null });
+  } catch (err) {
+    if (err instanceof JointChannelLimitError) {
+      return Response.json({ error: err.message, code: err.code }, { status: 403 });
+    }
+    if (err instanceof JointChannelInviteValidationError) {
+      return Response.json({ error: err.message, code: err.code, ...(err.targetServerSlug ? { targetServerSlug: err.targetServerSlug } : {}), ...(err.invitee !== undefined ? { invitee: err.invitee } : {}), ...(err.inviteeIndex !== undefined ? { inviteeIndex: err.inviteeIndex } : {}) }, { status: 400 });
+    }
+    throw err;
+  }
 }
 
 

@@ -18,11 +18,17 @@ import {
   resetPublicVisitCountsForTest,
 } from "../services/publicVisitCounts";
 import { addMember } from "../services/serverService";
+import { ORIGIN_VERIFY_HEADER_VALUES_ENV } from "../lib/requestIngress";
 import { createServer, headers, seedUser } from "./channels.api.fixtures";
 
 // Public Server visit counts (design reviewed in #proj-analytics, Tenny
 // 2026-10-14): count-only, unauthenticated, always 204.
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
+const ORIGIN_SECRET = "0123456789abcdef0123456789abcdef";
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 /** Registry properties only: the `$` request context is covered on its own. */
 function withoutContext(properties: ProductEventRow["properties"]) {
@@ -239,19 +245,29 @@ test("public visits: a visit carries the browser, OS, device type and country de
   await seedPublicServer("visits-context");
   const store = memorySink();
   app.app.set(PRODUCT_EVENT_SINK_APP_KEY, store.sink);
+  // The country only through our CloudFront (its origin secret: lib/requestIngress.ts).
+  vi.stubEnv(ORIGIN_VERIFY_HEADER_VALUES_ENV, ORIGIN_SECRET);
+  const iPhone = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1";
   await visit(app.baseUrl, "visits-context", { uuid: randomUUID(), event: "public_page_viewed" }, {
-    "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1",
+    "User-Agent": iPhone,
     "CloudFront-Viewer-Country": "JP",
+    "X-Origin-Verify": ORIGIN_SECRET,
   });
-  assert.deepEqual(store.rows.map((row) => row.properties), [{
-    $browser: "safari",
-    $browser_version: 17,
-    $os: "ios",
-    $device_type: "mobile",
-    $country: "JP",
-    visitor: "anonymous",
-  }]);
+  const context = { $browser: "safari", $browser_version: 17, $os: "ios", $device_type: "mobile", visitor: "anonymous" };
+  assert.deepEqual(store.rows.map((row) => row.properties), [{ ...context, $country: "JP" }]);
   assert.equal(JSON.stringify(store.rows).includes("iPhone OS"), false, "the raw user agent is never stored");
+  assert.equal(JSON.stringify(store.rows).includes(ORIGIN_SECRET), false, "the origin secret is never stored");
+
+  // A forged country without the secret (or with a wrong one) is not read.
+  for (const secret of [undefined, "not-the-secret"]) {
+    store.rows.length = 0;
+    await visit(app.baseUrl, "visits-context", { uuid: randomUUID(), event: "public_page_viewed" }, {
+      "User-Agent": iPhone,
+      "CloudFront-Viewer-Country": "JP",
+      ...(secret ? { "X-Origin-Verify": secret } : {}),
+    });
+    assert.deepEqual(store.rows.map((row) => row.properties), [context], String(secret));
+  }
 });
 
 test("public visits: every refusal is an indistinguishable 204 that records nothing", async ({ app }) => {
@@ -371,8 +387,10 @@ test("public visits: a consenting logged-out visitor's id is kept only in produc
   const visitors = memoryVisitorSink();
   app.app.set(PRODUCT_EVENT_SINK_APP_KEY, store.sink);
   app.app.set(PUBLIC_VISITOR_SINK_APP_KEY, visitors.sink);
-  const offered = async (headers: Record<string, string> = {}) => {
-    const res = await fetch(`${app.baseUrl}/api/public/servers/visits-visitor-id`, { headers });
+  vi.stubEnv(ORIGIN_VERIFY_HEADER_VALUES_ENV, ORIGIN_SECRET);
+  // Through our CloudFront unless a test says otherwise (lib/requestIngress.ts).
+  const offered = async (headers: Record<string, string> = {}, origin: Record<string, string> = { "X-Origin-Verify": ORIGIN_SECRET }) => {
+    const res = await fetch(`${app.baseUrl}/api/public/servers/visits-visitor-id`, { headers: { ...origin, ...headers } });
     assert.equal(res.headers.get("cache-control"), "no-store", "a cache must never hand one visitor's answer to another");
     return ((await res.json()) as { visitorIdMode?: string }).visitorIdMode;
   };
@@ -385,6 +403,9 @@ test("public visits: a consenting logged-out visitor's id is kept only in produc
   assert.equal(await offered({ "CloudFront-Viewer-Country": "CA", "CloudFront-Viewer-Country-Region": "QC" }), "ask");
   assert.equal(await offered({ "CloudFront-Viewer-Country": "CA", "CloudFront-Viewer-Country-Region": "ON" }), "default_on");
   assert.equal(await offered({ "CloudFront-Viewer-Country": "US", "Sec-GPC": "1" }), "default_off", "Global Privacy Control");
+  // Not through our CloudFront: the country header is not read, so it asks.
+  assert.equal(await offered({ "CloudFront-Viewer-Country": "US" }, {}), "ask", "no origin secret");
+  assert.equal(await offered({ "CloudFront-Viewer-Country": "US" }, { "X-Origin-Verify": "not-the-secret" }), "ask", "a wrong origin secret");
 
   const anonymousId = randomUUID();
   const uuid = randomUUID();

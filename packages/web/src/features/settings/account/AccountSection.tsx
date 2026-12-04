@@ -36,6 +36,9 @@ import { AppLoginsSection } from "./AppLoginsSection";
 import { DeleteAccountSection } from "./DeleteAccountSection";
 import { SignedInDevicesSection } from "./SignedInDevicesSection";
 import { DataPrivacySection } from "./DataExportSection";
+import { PasswordDisconnectNotice } from "../../../components/auth/DisconnectPreview";
+import { useDisconnectPreview } from "../../../components/auth/useDisconnectPreview";
+import { fetchSignedInDisconnectPreview } from "../../../components/auth/disconnectPreviewApi";
 
 // Exported for the sub-batch-A i18n DOM smoke test: renders the Account section
 // in isolation.
@@ -134,6 +137,13 @@ export function AccountSection({
     .join(", ");
   const linkedIdentityCount = Object.keys(linkedIdentities).length;
   const passwordFormOpen = passwordChangeIntent || showPasswordChange;
+  // Read each time the form opens, and again after a change: what changing the password would disconnect, named.
+  const [passwordChanges, setPasswordChanges] = useState(0);
+  const loadPasswordDisconnectPreview = useCallback(() => fetchSignedInDisconnectPreview({ action: "password_change" }), []);
+  const passwordDisconnectPreview = useDisconnectPreview(
+    passwordFormOpen && passwordConfigured === true ? `password_change:${passwordChanges}` : null,
+    loadPasswordDisconnectPreview,
+  );
   const passwordFormId = useId();
   const togglePasswordChange = useCallback(() => setShowPasswordChange((open) => !open), []);
   const pendingDisconnectRequiresPassword = !!pendingDisconnectProvider
@@ -317,6 +327,7 @@ export function AccountSection({
     try {
       await withSecondFactorStepUp(() => updateProfile({ currentPassword, newPassword }), "signInMethod");
       setPasswordSaved(true);
+      setPasswordChanges((n) => n + 1);
       setCurrentPassword("");
       setNewPassword("");
       setConfirmPassword("");
@@ -535,7 +546,12 @@ export function AccountSection({
                     />
                   </FormField>
 
-                  <Banner intent="info" density="sm">{formatMessage({ id: "settings.account.deviceLoginNotice" })}</Banner>
+                  <PasswordDisconnectNotice
+                    preview={passwordDisconnectPreview}
+                    generalId="settings.account.deviceLoginNotice"
+                    everywhereId="settings.account.passwordSignsOutEverywhere"
+                    density="sm"
+                  />
 
                   {passwordError && (
                     <Banner intent="warning" density="sm">{passwordError}</Banner>

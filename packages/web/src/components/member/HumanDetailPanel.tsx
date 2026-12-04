@@ -1,4 +1,4 @@
-import { Badge, ProfilePanelBody, Button, ScrollArea, PanelAction, PanelTitle, Separator, Textarea, ListRowGroup } from "@botiverse/raft-ui";
+import { Badge, DescriptionDetails, DescriptionItem, DescriptionList, DescriptionTerm, ProfilePanelBody, Button, ScrollArea, PanelAction, PanelTitle, Separator, Textarea, ListRowGroup } from "@botiverse/raft-ui";
 import { DirectMessageIcon } from "@botiverse/ricons";
 import type { BadgeProps } from "@botiverse/raft-ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -9,6 +9,7 @@ import {
   Pencil,
 } from "lucide-react";
 import { HUMAN_SEAT_LIMIT_REACHED_CODE, PRO_AGENT_SEAT_BLOCK_SIZE, PROFILE_DESCRIPTION_MAX_LENGTH, profileDescriptionTooLong, seatTenths, seatsFromTenths } from "@botiverse/raft-shared";
+import { billingPricing } from "../../store/billingInfo";
 import type {
   CapacityLimitDetail,
   DescriptionLinkWarning,
@@ -35,7 +36,6 @@ import { isRaftUploadedHumanAvatarUrl } from "../../utils/humanAvatar";
 import PanelHeader, { PROFILE_HANDLE_FONT_CLASS } from "../ui/PanelHeader";
 import SectionEyebrow from "../ui/SectionEyebrow";
 import SectionHeader from "../ui/SectionHeader";
-import KeyValueRow from "../ui/KeyValueRow";
 import {
   computeAgentDisplayState,
   selectAgentActivitiesSlice,
@@ -494,7 +494,7 @@ export default function HumanDetailPanel({
       const addsSeat = seatAddEnabled && refusal?.code === HUMAN_SEAT_LIMIT_REACHED_CODE && limit?.limitType === "universal";
       if (addsSeat) await loadBilling().catch(() => undefined);
       if (addsSeat && useServerStore.getState().billing) {
-        const usedTenths = seatTenths(limit.humans, limit.agents);
+        const usedTenths = seatTenths(limit.humans, limit.agents, billingPricing(useServerStore.getState().billing));
         const roomTenths = Math.max(0, limit.limit * PRO_AGENT_SEAT_BLOCK_SIZE - usedTenths);
         const count = Math.max(1, Math.ceil((usedTenths + PRO_AGENT_SEAT_BLOCK_SIZE) / PRO_AGENT_SEAT_BLOCK_SIZE) - limit.limit);
         setSeatRole(nextRole);
@@ -573,7 +573,10 @@ export default function HumanDetailPanel({
   // No Undo: a member is never made a Guest again. At the seat limit applyRole
   // opens the same Add Seats flow as the Role picker.
   const promoteGuest = useCallback(() => applyRole("member", null), [applyRole]);
-  const removeThisMember = useCallback(() => removeMember(human.userId), [removeMember, human.userId]);
+  const removeThisMember = useCallback(
+    (options?: { revokeComputerIds?: readonly string[] }) => removeMember(human.userId, options),
+    [removeMember, human.userId],
+  );
 
   const closeRoleHelp = useCallback(() => setShowRoleHelp(false), []);
 
@@ -820,7 +823,8 @@ export default function HumanDetailPanel({
             <SectionEyebrow as="div" className="mb-3">
               {formatMessage({ id: "member.detail.info" })}
             </SectionEyebrow>
-            <div className="stack-y-3">
+            {/* A gap, not stack-y: a DescriptionList sets its own margin to 0. */}
+            <div className="flex flex-col gap-3">
               {/* Role */}
               <div>
                 <div className="mb-1 flex items-center gap-2">
@@ -905,20 +909,22 @@ export default function HumanDetailPanel({
               </div>
               {/* Email */}
               {human.email && (
-                <KeyValueRow
-                  label={formatMessage({ id: "member.detail.email" })}
-                  value={human.email}
-                  breakAll
-                />
+                <DescriptionList>
+                  <DescriptionItem>
+                    <DescriptionTerm>{formatMessage({ id: "member.detail.email" })}</DescriptionTerm>
+                    <DescriptionDetails className="break-all">{human.email}</DescriptionDetails>
+                  </DescriptionItem>
+                </DescriptionList>
               )}
               <GuestChannelRow human={human} />
               {/* Joined */}
               {joinedDate && (
-                <KeyValueRow
-                  label={formatMessage({ id: "member.detail.joined" })}
-                  value={joinedDate}
-                  mono
-                />
+                <DescriptionList>
+                  <DescriptionItem>
+                    <DescriptionTerm>{formatMessage({ id: "member.detail.joined" })}</DescriptionTerm>
+                    <DescriptionDetails className="font-mono text-mono-meta">{joinedDate}</DescriptionDetails>
+                  </DescriptionItem>
+                </DescriptionList>
               )}
             </div>
           </div>

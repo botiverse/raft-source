@@ -8,14 +8,18 @@ import type { DesktopWebPreviewTabsBridge } from "@botiverse/raft-shared";
 import Tooltip from "../../components/ui/Tooltip";
 import { useRaftPermalinkHostnames } from "../../store/raftAppHosts";
 import { BrowserSiteSettings } from "./BrowserSiteSettings";
+import { SiteDomain } from "./SiteDomain";
 import { useBrowserTabsStore } from "./browserTabsStore";
 import type { BrowserTab } from "./browserTabsStore";
+import { useInstalledAppFor } from "./installedApps";
 import { typedWebAddress, webPreviewUrl } from "./webPreviewAddress";
 import { openWebPreviewInNewTab, webPreviewTarget } from "./webPreviewStore";
+import { trackWebPreviewAction } from "../../analytics/webPreview";
 
 /**
  * The built-in browser's address row, for the tab in front. Its anatomy:
  * [Back][Forward][Reload] [field: (Site settings) (Not secure) address (Open in browser)].
+ * (Open in browser: not on an installed App's page, below.)
  * What moves through the tab's history stands before the field; what acts on
  * the address shown stands inside it, at its trailing edge; nothing follows
  * the field.
@@ -24,8 +28,18 @@ import { openWebPreviewInNewTab, webPreviewTarget } from "./webPreviewStore";
  * secure site, and the indicator while the page uses one) lead the field, where
  * Chrome keeps them and where sites tell people to look.
  *
- * The address reads as before (host bold, the rest muted; a plain-http page
- * marked Not secure). Pressing it, or an empty tab, turns it into a field:
+ * The address reads as the site's domain (its host, bold), with no path: the
+ * row says where the person is, not the whole address (DS navigation.md,
+ * Where Raft isn't signed in: another site's head shows its domain); the
+ * whole address is the tooltip, the field and Copy link's. The same on a
+ * page of a Raft App installed on this Server (Kirby, task #419). A
+ * plain-http page is marked Not secure.
+ *
+ * Open in browser, at the field's end, is not offered on an installed App's
+ * page, as in the tab's menu (BrowserTabStrip): that App opens in Raft, where it
+ * signs the person in, and the system browser isn't signed in (Copy link stays).
+ *
+ * Pressing the address, or an empty tab, turns it into a field:
  * Enter loads what was typed in this tab (typedWebAddress; only what the
  * view may show: http(s), not Raft's own hosts, no credentials), Escape or
  * leaving the field puts the address back. Mounted per tab (keyed by the
@@ -36,7 +50,9 @@ export function BrowserAddressBar({ bridge, conversationId, tab }: { bridge: Des
   const { formatMessage } = useIntl();
   const navigate = useBrowserTabsStore((s) => s.navigate);
   const raftHostnames = useRaftPermalinkHostnames();
-  const empty = tab.url === null;
+  // Keep askedUrl actionable for Refresh and Open in browser when a first navigation is refused before commit.
+  const addressUrl = tab.url ?? tab.askedUrl;
+  const empty = addressUrl === null;
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState("");
   const [invalid, setInvalid] = useState(false);
@@ -47,7 +63,7 @@ export function BrowserAddressBar({ bridge, conversationId, tab }: { bridge: Des
   const [addressFocusSeen, setAddressFocusSeen] = useState(addressFocus);
   if (addressFocusSeen !== addressFocus) {
     setAddressFocusSeen(addressFocus);
-    setText(tab.url ?? "");
+    setText(addressUrl ?? "");
     setInvalid(false);
     setEditing(true);
   }
@@ -59,17 +75,15 @@ export function BrowserAddressBar({ bridge, conversationId, tab }: { bridge: Des
     inputRef.current?.focus();
     inputRef.current?.select();
   }, [field, addressFocus]);
-  const insecure = tab.url?.startsWith("http:") ?? false;
-  const { host, rest } = useMemo(() => {
-    const parsed = webPreviewUrl(tab.url);
-    if (!parsed) return { host: tab.url ?? "", rest: "" };
-    return { host: parsed.host, rest: `${parsed.pathname === "/" ? "" : parsed.pathname}${parsed.search}${parsed.hash}` };
-  }, [tab.url]);
+  const insecure = addressUrl?.startsWith("http:") ?? false;
+  const appPage = useInstalledAppFor(addressUrl) !== null;
+  // The site's domain only, an App's page as another site's.
+  const host = useMemo(() => webPreviewUrl(addressUrl)?.host ?? addressUrl ?? "", [addressUrl]);
   const edit = useCallback(() => {
-    setText(tab.url ?? "");
+    setText(addressUrl ?? "");
     setInvalid(false);
     setEditing(true);
-  }, [tab.url]);
+  }, [addressUrl]);
   const leave = useCallback(() => {
     setEditing(false);
     setInvalid(false);
@@ -83,6 +97,7 @@ export function BrowserAddressBar({ bridge, conversationId, tab }: { bridge: Des
       return;
     }
     setEditing(false);
+    trackWebPreviewAction("navigate", "address_bar");
     navigate(conversationId, tab.id, target.href);
   }, [conversationId, navigate, raftHostnames, tab.id, text]);
   const type = useCallback((event: ChangeEvent<HTMLInputElement>) => {
@@ -102,10 +117,15 @@ export function BrowserAddressBar({ bridge, conversationId, tab }: { bridge: Des
   }, [edit]);
   const back = useCallback(() => bridge.back(tab.id), [bridge, tab.id]);
   const forward = useCallback(() => bridge.forward(tab.id), [bridge, tab.id]);
-  const reload = useCallback(() => bridge.reload(tab.id), [bridge, tab.id]);
+  const reload = useCallback(() => {
+    trackWebPreviewAction("reload", "address_bar");
+    bridge.reload(tab.id);
+  }, [bridge, tab.id]);
   const openInBrowser = useCallback(() => {
-    if (tab.url) openWebPreviewInNewTab(tab.url);
-  }, [tab.url]);
+    if (!addressUrl) return;
+    trackWebPreviewAction("open_in_browser", "address_bar");
+    openWebPreviewInNewTab(addressUrl);
+  }, [addressUrl]);
   const backLabel = formatMessage({ id: "webPreview.back" });
   const forwardLabel = formatMessage({ id: "webPreview.forward" });
   const refreshLabel = formatMessage({ id: "webPreview.refresh" });
@@ -162,30 +182,31 @@ export function BrowserAddressBar({ bridge, conversationId, tab }: { bridge: Des
                   {formatMessage({ id: "webPreview.notSecure" })}
                 </Badge>
               ) : null}
-              {/* The address as text, host bold (raft-ui has no read-only address field); pressing it makes it the field. After the site settings addon or the Not secure badge it starts 8px on, the gap a start addon leaves before an input. */}
+              {/* The address as text, its host alone and bold (raft-ui has no read-only address field); pressing it makes it the field. After the site settings addon or the Not secure badge it starts 8px on, the gap a start addon leaves before an input. */}
               <div
                 role="button"
                 tabIndex={0}
                 aria-label={addressLabel}
-                title={tab.url ?? undefined}
+                title={addressUrl ?? undefined}
                 onClick={edit}
                 onKeyDown={handleAddressKey}
-                className={`min-w-0 flex-1 cursor-text truncate pr-3 ${insecure ? "pl-2" : tab.site ? "pl-0" : "pl-3"} font-sans text-callout outline-none keyboard:focus-visible:shadow-focus`}
+                className={`min-w-0 flex-1 cursor-text pr-3 ${insecure ? "pl-2" : tab.site ? "pl-0" : "pl-3"} font-sans text-callout outline-none keyboard:focus-visible:shadow-focus`}
                 data-testid="web-preview-address"
               >
-                <span className="font-bold text-foreground" data-testid="web-preview-host">{host}</span>
-                <span className="text-foreground-muted" data-testid="web-preview-path">{rest}</span>
+                <span data-testid="web-preview-host"><SiteDomain host={host} className="font-bold text-foreground" /></span>
               </div>
             </>
           )}
           {/* What acts on this address lives in the field, at its trailing edge (the address never runs under it). */}
-          <InputGroupAddon align="inline-end">
-            <Tooltip content={openLabel}>
-              <Button type="button" size="icon-md" variant="ghost" aria-label={openLabel} onClick={openInBrowser} disabled={empty} data-testid="web-preview-open-tab">
-                <ArrowUpRight />
-              </Button>
-            </Tooltip>
-          </InputGroupAddon>
+          {appPage ? null : (
+            <InputGroupAddon align="inline-end">
+              <Tooltip content={openLabel}>
+                <Button type="button" size="icon-md" variant="ghost" aria-label={openLabel} onClick={openInBrowser} disabled={empty} data-testid="web-preview-open-tab">
+                  <ArrowUpRight />
+                </Button>
+              </Tooltip>
+            </InputGroupAddon>
+          )}
         </InputGroup>
       </form>
     </div>

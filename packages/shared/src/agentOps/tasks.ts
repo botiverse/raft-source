@@ -27,24 +27,36 @@ import {
   formatAgentTaskAssigned,
   formatAgentTaskConverted,
   formatAgentTaskDeleted,
+  formatAgentTaskEarlierDiscussion,
+  formatAgentTaskHandoff,
   formatAgentTaskHistory,
   formatAgentTaskList,
   formatAgentTaskShow,
   formatAgentTasksCreated,
+  formatAgentTaskReplyCommitted,
+  formatAgentTaskReplyReceipt,
   formatAgentTaskStatusUpdated,
   formatAgentTaskUnclaimed,
   type AgentClaimResult,
 } from "../agentText/tasks";
-import type { AgentApiHeldFreshnessResponse } from "../agentApiMessageContract";
+import {
+  agentApiStructuredMentionSchema,
+  type AgentApiHeldFreshnessResponse,
+  type AgentApiSendSentResponse,
+  type AgentApiStructuredMention,
+} from "../agentApiMessageContract";
+import { formatAgentNotStartedTaskAssigneeLines, normalizeAgentDeliveredToAgents, normalizeAgentNotStartedAgents, normalizeAgentPendingMentionActions, normalizeAgentUnresolvedMentionHandles, type AgentPendingMentionAction } from "../agentText/mentions";
+import { structuredRaftMentionStillAppears } from "../raftRefs";
 import { formatAgentTaskWriteUnseen, renderAgentHold } from "../agentText/hold";
-import { formatAgentTaskRef } from "../agentText/taskRef";
+import { formatAgentTaskRef, parseAgentTaskRef } from "../agentText/taskRef";
 import { heldNextStep, taskClaimArgv, taskUpdateArgv, unreadMessagesInterrupt, type RaftInterrupt, type RaftInterrupted } from "./interrupt";
 import { formatHint, hintStep, RAFT_HINTS, type RaftHintOptions, type RaftHintStyle } from "./hint";
-import { isHeldResponse } from "./messages";
+import { isHeldResponse, readConversationWindow, readWindowFields, type RaftCardOptions, type RaftHistoryPage, type ReadWindowRequest } from "./messages";
 import { AGENT_GATED_WRITES, agentWriteLandingTarget, type AgentGatedTaskWriteAction, type AgentWriteLanding } from "../agentWriteLanding";
 import type { SeenFrontier } from "./frontier";
 import { failureFromClientResult, failureOutcome, keyedWriteFailure, opError, validateOpRequest, type RaftNextStep, type RaftOutcome } from "./outcome";
 import { requestSchema } from "./requestSchema";
+import { readRaftHint } from "../refusal";
 import { TASK_CREATE_STATUSES, type TaskCreateStatus } from "../taskCreateStatus";
 
 const taskChannelSchema = lazySchema("taskChannelSchema", () => z.string().describe("The channel the task board belongs to, for example `#proj-sdk`."));
@@ -171,7 +183,8 @@ function claimNext(claim: RaftClaimResult, style: RaftHintStyle): RaftNextStep |
     // Task v2: the task is discussed in its own conversation, by its ref.
     const taskRef = typeof first.raw.taskRef === "string" ? first.raw.taskRef : null;
     if (taskRef) {
-      return hintStep("start_work", RAFT_HINTS.taskReply(taskRef), "The claim is yours; post progress in the task's conversation.", style);
+      const reply = RAFT_HINTS.taskReply(taskRef);
+      return hintStep("start_work", reply, "The claim is yours; post progress in the task's conversation.", style, reply.op?.args);
     }
     const thread = first.messageId ? agentTaskThreadTarget(claim.target, first.messageId) : null;
     const why = "The claim is yours; post progress in the task's thread.";
@@ -318,9 +331,8 @@ export interface CreateTasksRequest {
   /**
    * The task's source: the id (full or 8-char short) of the channel message
    * that asked for this work. Every task in the request hangs under it; sent
-   * only when given. Servers with task conversations require it (a create
-   * without one is refused, `task_source_required`); servers without them
-   * refuse it (`task_v2_not_enabled`). A reply in one of the channel's threads
+   * only when given. The Server requires it (a create without one is
+   * refused, `task_source_required`). A reply in one of the channel's threads
    * resolves to that thread's root message (`data.tasks[].sourceThreadReplyId`
    * then names the reply given). For work you thought of yourself, first post
    * a message in the channel saying what and why, then create from it.
@@ -369,11 +381,28 @@ export type RaftTasksCreated = AgentApiTaskCreateSuccessResponse & {
   idempotencyKey: string;
 };
 
+export type CreateTasksOutcome =
+  | RaftOutcome<RaftTasksCreated, "created">
+  | RaftInterrupted;
+
+/** `raft task create` argv (resume of a held create; the SDK resumes with the same request and `interrupt.resume.idempotencyKey`). */
+function taskCreateArgv(request: CreateTasksRequest, sourceMessageId: string | undefined): string[] {
+  return [
+    "task", "create", "--target", request.target,
+    ...(sourceMessageId ? ["--message-id", sourceMessageId] : []),
+    ...request.tasks.flatMap((task) => ["--title", task.title]),
+    ...(request.assignee ? ["--assignee", request.assignee] : []),
+    ...(request.status ? ["--status", request.status] : []),
+    ...(request.tasks.some((task) => task.createsResource) ? ["--creates-resource"] : []),
+  ];
+}
+
 export async function createTasks(
   client: Pick<AgentApiClient, "tasks">,
   request: CreateTasksRequest,
+  frontier?: SeenFrontier,
   options: RaftHintOptions = {},
-): Promise<RaftOutcome<RaftTasksCreated, "created">> {
+): Promise<CreateTasksOutcome> {
   const invalid = validateOpRequest(createTasksRequestSchema, request); if (invalid) return invalid;
   if (!request.target?.trim() || !request.tasks?.length) {
     return failureOutcome(opError("INVALID_REQUEST", { message: "A channel target and at least one task title are required." }));
@@ -382,7 +411,7 @@ export async function createTasks(
   // or refused (off); an empty one is no source.
   const sourceMessageId = request.sourceMessageId?.trim() || undefined;
   const idempotencyKey = request.idempotencyKey?.trim() || globalThis.crypto.randomUUID();
-  const result = await client.tasks.create({
+  const body = {
     channel: request.target,
     tasks: request.tasks.map((t) => ({
       title: t.title,
@@ -391,10 +420,15 @@ export async function createTasks(
     })),
     ...(request.assignee ? { assignee: request.assignee } : {}),
     ...(request.status ? { status: request.status } : {}),
-    idempotencyKey,
-  });
+  };
+  const result = await client.tasks.create({ ...body, idempotencyKey, ...taskAttestation("task_create", body, frontier) });
   if (!result.ok) return keyedWriteFailure(failureFromClientResult(result), idempotencyKey);
-  // Never held: this create attests nothing seen, and only an attested create is checked.
+  if (isHeldResponse(result.data)) {
+    // Nothing was created: resuming is the same create under the same key, so a retried resume creates the tasks once.
+    const interrupted = heldTaskWrite(heldTaskTarget("task_create", body), result.data, "Nothing was created.", "retry_create", taskCreateArgv(request, sourceMessageId), options.hints ?? "cli", frontier);
+    return { ...interrupted, interrupt: { ...interrupted.interrupt, resume: { ...interrupted.interrupt.resume, idempotencyKey } } };
+  }
+  // Unattested (nothing seen in this context yet), it is never held.
   const data = result.data as AgentApiTaskCreateSuccessResponse;
   const first = data.tasks[0];
   return {
@@ -410,10 +444,12 @@ export async function createTasks(
   };
 }
 
-/** Task v2: reply in the task's own conversation, by its ref (CLI only: no operation yet). */
+/** Task v2: reply in the task's own conversation, by its ref (`tasks.reply`). */
 function taskConversationStep(target: string, taskNumber: number, style: RaftHintStyle = "cli"): RaftNextStep | null {
   const ref = formatAgentTaskRef(target, taskNumber);
-  return ref ? hintStep("post_in_task_conversation", RAFT_HINTS.taskReply(ref), "Follow up in each task's own conversation.", style) : null;
+  if (!ref) return null;
+  const reply = RAFT_HINTS.taskReply(ref);
+  return hintStep("post_in_task_conversation", reply, "Follow up in each task's own conversation.", style, reply.op?.args);
 }
 
 /** Post in a task's thread (a send: `content` is the caller's). */
@@ -454,9 +490,11 @@ export interface AssignTaskRequest extends TaskRef {
   /** Optimistic-concurrency token from a task you just read; lose rather than clobber. */
   expectedRevision?: number;
   /**
-   * Handing it to someone else: one line on what it waits on them for. They
-   * see it in their notification and in the task (`checkTaskAssignReason`).
-   * Required when the assignee is someone other than you.
+   * Handing it to someone else: what it now waits on them for. They see it in
+   * their notification and in the task, so it stands on its own: what you
+   * need from them, why it is on them now, and links to what to look at (at
+   * most 500 characters, `checkTaskAssignReason`). Required when the assignee
+   * is someone other than you.
    */
   reason?: string;
 }
@@ -466,15 +504,30 @@ export const assignTaskRequestSchema = lazySchema("assignTaskRequestSchema", () 
   // Required: an omitted argument is an error, never a silent clear (Tenny, 2026-10-04). Clear with tasks.unassign.
   assignee: z.string().trim().min(1).describe("`@handle` to assign (yourself, or someone else if you are an owner/admin). To clear an assignment use tasks.unassign."),
   expectedRevision: z.number().int().nonnegative().optional().describe("Revision of the task you just read; the change is refused if it moved."),
-  reason: z.string().optional().describe("Handing it to someone else (required then): one line on what it waits on them for. They see it in their notification and in the task, so no separate message is needed."),
+  reason: z.string().optional().describe("Handing it to someone else (required then): what it now waits on them for. They see it in their notification and in the task, so make it stand on its own: what you need from them, why it is on them now, and links to what to look at. Not for assigning yourself."),
 })));
+
+export type AssignTaskOutcome =
+  | RaftOutcome<{ target: string; taskNumber: number; assignee: string | null; revision: number }, "assigned" | "unassigned">
+  | RaftInterrupted;
+
+/** `raft task assign` argv (resume of a held assignment). */
+function taskAssignArgv(request: AssignTaskRequest): string[] {
+  return [
+    "task", "assign", "--target", request.target, "--number", String(request.taskNumber), "--assignee", request.assignee,
+    ...(request.reason ? ["--reason", request.reason] : []),
+    ...(request.expectedRevision === undefined ? [] : ["--expected-revision", String(request.expectedRevision)]),
+  ];
+}
 
 export async function assignTask(
   client: Pick<AgentApiClient, "tasks">,
   request: AssignTaskRequest,
-): Promise<RaftOutcome<{ target: string; taskNumber: number; assignee: string | null; revision: number }, "assigned" | "unassigned">> {
+  frontier?: SeenFrontier,
+  options: RaftHintOptions = {},
+): Promise<AssignTaskOutcome> {
   const invalid = requireTaskRef(request, assignTaskRequestSchema); if (invalid) return invalid;
-  const result = await client.tasks.assign({
+  const body = {
     channel: request.target,
     task_number: request.taskNumber,
     assignee: request.assignee,
@@ -482,17 +535,33 @@ export async function assignTask(
     // Always sent (empty when none was given): the server then holds an agent
     // handing the task to someone else to give one, as it does the CLI.
     reason: request.reason ?? "",
-  });
+  };
+  const result = await client.tasks.assign({ ...body, ...taskAttestation("task_assign", body, frontier) });
   if (!result.ok) return failureFromClientResult(result);
-  // Never held: this assignment attests nothing seen, and only an attested write is checked.
+  if (isHeldResponse(result.data)) {
+    return heldTaskWrite(heldTaskTarget("task_assign", body), result.data, "The assignment was not applied.", "retry_assign", taskAssignArgv(request), options.hints ?? "cli", frontier);
+  }
+  // Unattested (nothing seen in this context yet), it is never held.
   const data = result.data as AgentApiTaskAssignSuccessResponse;
   const assignee = data.assignee;
+  // Handed to a person: the Server's conditional line and the reply that
+  // adds what the reason lacks.
+  const style = options.hints ?? "cli";
+  const handoff = formatAgentTaskHandoff(data.handoff, style);
+  const replyHint = handoff ? readRaftHint(data.handoff?.next) : undefined;
   return {
     ok: true,
     state: assignee ? "assigned" : "unassigned",
     data: { target: request.target, taskNumber: request.taskNumber, assignee, revision: data.revision },
-    next: null,
-    text: formatAgentTaskAssigned(request.taskNumber, assignee, data.taskRef),
+    next: replyHint && data.handoff && (style === "cli" || replyHint.op)
+      ? hintStep("add_handoff_context", replyHint, data.handoff.note, style)
+      : null,
+    // The assignee can't start: it will not pick the task up until that is fixed.
+    text: [
+      formatAgentTaskAssigned(request.taskNumber, assignee, data.taskRef),
+      formatAgentNotStartedTaskAssigneeLines(normalizeAgentNotStartedAgents(data), data.taskRef ?? null),
+      handoff,
+    ].filter(Boolean).join("\n"),
   };
 }
 
@@ -595,7 +664,7 @@ export async function updateTaskStatus(
     next: done
       ? { kind: "await_review", why: result.data.taskRef ? "in_review is no longer used with task conversations: set done when the work is finished and send the result to the person who asked; if it waits on someone's decision or input, set in_progress and assign it to them." : "A human validates the work; set done after approval." }
       : null,
-    text: withAttachedUnseen(formatAgentTaskStatusUpdated(request.taskNumber, stored, result.data.taskRef, options.hints ?? "cli", request.status), result.data.unseen, options.hints ?? "cli"),
+    text: withAttachedUnseen(formatAgentTaskStatusUpdated(request.taskNumber, stored, result.data.taskRef, options.hints ?? "cli", request.status, result.data.resultTo), result.data.unseen, options.hints ?? "cli"),
   };
 }
 
@@ -726,4 +795,219 @@ export async function deleteTask(client: Pick<AgentApiClient, "tasks">, request:
   const result = await client.tasks.delete({ channel: request.target, task_number: request.taskNumber });
   if (!result.ok) return failureFromClientResult(result);
   return { ok: true, state: "deleted", data: request, next: null, text: formatAgentTaskDeleted(request.taskNumber, result.data.taskRef) };
+}
+
+// ── a task's own conversation (task v2) ─────────────────────────────────
+
+const taskBoardSchema = lazySchema("taskBoardSchema", () => z.string().describe("The task's board: `#channel`, or `dm:@peer` for a task in a DM. For the task ref `#proj:#7` that is `#proj` (with taskNumber 7); the ref itself is accepted too."));
+
+const taskConversationFields = () => ({ target: taskBoardSchema, taskNumber: taskNumberSchema });
+
+/**
+ * The task a conversation op names: the board and number, or (forgiving) the
+ * ref itself as `target` when it names the same number. Null with a failure
+ * when they disagree or the board is no channel, DM or lounge.
+ */
+function resolveTaskConversation(request: TaskRef): { board: string; taskNumber: number; ref: string } | { failure: ReturnType<typeof failureOutcome> } {
+  const fromRef = parseAgentTaskRef(request.target);
+  if (fromRef && fromRef.taskNumber !== request.taskNumber) {
+    return { failure: failureOutcome(opError("INVALID_REQUEST", { message: `The task ref ${fromRef.ref} and taskNumber ${request.taskNumber} name different tasks; give the board (${fromRef.target}) and its number.` })) };
+  }
+  const board = fromRef ? fromRef.target : request.target.trim();
+  const ref = formatAgentTaskRef(board, request.taskNumber);
+  if (!ref) {
+    return { failure: failureOutcome(opError("INVALID_REQUEST", { message: `target must be the task's board: a channel (\`#channel\`), a DM (\`dm:@peer\`) or an Agent Lounge (\`lounge:@agent\`); got ${request.target}.` })) };
+  }
+  return { board, taskNumber: request.taskNumber, ref };
+}
+
+export interface ReplyToTaskRequest extends TaskRef {
+  /** Reply text (Markdown); required. */
+  content: string;
+  /** Attachment ids from an upload into the task's board, posted with the reply. */
+  attachmentIds?: string[];
+  /** Structured @mentions (user or agent id and name); each must appear in `content` as `@name`. */
+  mentions?: AgentApiStructuredMention[];
+  /**
+   * One key per logical reply. Generated with `crypto.randomUUID()` when
+   * omitted and returned as `data.idempotencyKey` (and, on a retryable
+   * failure, as `next.args.idempotencyKey`): repeating the same request with
+   * the same key never posts twice.
+   */
+  idempotencyKey?: string;
+}
+
+export const replyToTaskRequestSchema = lazySchema("replyToTaskRequestSchema", () => requestSchema<ReplyToTaskRequest>()(z.object({
+  ...taskConversationFields(),
+  content: z.string().describe("Reply text (Markdown)."),
+  attachmentIds: z.array(z.string()).optional().describe("Attachment ids from an upload, posted with this reply."),
+  mentions: z.array(agentApiStructuredMentionSchema).optional().describe("Structured @mentions (user or agent id and name), in addition to @handles in the text; each must appear in content as @name."),
+  idempotencyKey: z.string().optional().describe("One key per logical reply; generated when omitted and returned. Reuse it to retry without posting twice."),
+})));
+
+export interface RaftTaskReplySent {
+  /** The task ref the reply went to, `#channel:#7`. */
+  taskRef: string;
+  messageId: string;
+  messageSeq: number | null;
+  /** The key this reply was sent with (the caller's, or the generated one). */
+  idempotencyKey: string;
+  /**
+   * @mentions in the reply that reached no one (not in the conversation),
+   * each with the `mentions.notify` / `mentions.add` resolution id that
+   * delivers it. The reply itself was sent: do not send it again.
+   */
+  pendingMentionActions: AgentPendingMentionAction[];
+  /** @handles in the content that resolved to nobody (Server warning, sender-only). */
+  unresolvedMentionHandles: string[];
+  /** Agents this reply was delivered to ([] when none); null when the Server did not count, or the answer was lost (`committed`). */
+  deliveredToAgents: string[] | null;
+}
+
+/** A transport failure, or a 5xx: the reply may or may not have been committed. */
+function replyMayHaveCommitted(result: { ok: boolean; status?: number; error?: { kind: string } }): boolean {
+  return !result.ok && (result.error?.kind === "transport" || (typeof result.status === "number" && result.status >= 500));
+}
+
+/**
+ * `raft task reply <ref>`: reply in a task's own conversation (task v2; the
+ * first reply to a task from before task v2 creates it), and follow it.
+ * Same rules as the CLI: the reply route never holds; after a transport
+ * failure or a 5xx it asks the Server (same idempotency key) whether the
+ * reply was committed, and sends again only when it was not. `committed`:
+ * the reply was sent once, but its delivery details were lost with the
+ * first answer.
+ */
+export async function replyToTask(
+  client: Pick<AgentApiClient, "tasks">,
+  request: ReplyToTaskRequest,
+  options: RaftHintOptions = {},
+): Promise<RaftOutcome<RaftTaskReplySent, "sent" | "committed">> {
+  const style = options.hints ?? "cli";
+  const invalid = requireTaskRef(request, replyToTaskRequestSchema); if (invalid) return invalid;
+  const task = resolveTaskConversation(request);
+  if ("failure" in task) return task.failure;
+  const content = request.content;
+  if (!content.trim()) return failureOutcome(opError("INVALID_REQUEST", { message: "Reply content is required; nothing was sent." }));
+  for (const mention of request.mentions ?? []) {
+    if (!structuredRaftMentionStillAppears(content, mention.name)) {
+      return failureOutcome(opError("INVALID_REQUEST", { message: `Structured mention @${mention.name} is not present in the reply content; nothing was sent.` }));
+    }
+  }
+  const attachmentIds = (request.attachmentIds ?? []).map((id) => id.trim()).filter(Boolean);
+  const idempotencyKey = request.idempotencyKey?.trim() || globalThis.crypto.randomUUID();
+  const body = {
+    channel: task.board,
+    task_number: task.taskNumber,
+    content,
+    idempotencyKey,
+    ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
+    ...(request.mentions?.length ? { mentions: request.mentions } : {}),
+  };
+  let result = await client.tasks.reply(body);
+  if (replyMayHaveCommitted(result)) {
+    // One reconciliation, safe under the key: resend only when the Server says the first never committed.
+    const reconciliation = await client.tasks.reply({ channel: task.board, task_number: task.taskNumber, idempotencyKey, reconcileOnly: true }).catch(() => null);
+    const state = reconciliation?.ok ? (reconciliation.data as { state?: unknown } | null)?.state : undefined;
+    if (state === "committed") result = reconciliation!;
+    else if (state === "not_found") result = await client.tasks.reply(body);
+  }
+  if (!result.ok) return keyedWriteFailure(failureFromClientResult(result), idempotencyKey);
+  const data = result.data;
+  if (data.state === "committed") {
+    return {
+      ok: true,
+      state: "committed",
+      data: {
+        taskRef: task.ref,
+        messageId: data.messageId,
+        messageSeq: typeof data.messageSeq === "number" ? data.messageSeq : null,
+        idempotencyKey,
+        pendingMentionActions: [],
+        unresolvedMentionHandles: [],
+        deliveredToAgents: null,
+      },
+      next: null,
+      text: formatAgentTaskReplyCommitted(task.ref, data.messageId),
+    };
+  }
+  if (data.state !== "sent") {
+    // The reply route has no freshness hold (and `not_found` only answers a reconcile-only request): a server bug.
+    return failureOutcome(opError("INVALID_RESPONSE", {
+      message: data.state === "held"
+        ? "The server held the reply instead of sending it; nothing was sent."
+        : `Unexpected reply state "${(data as { state: string }).state}"; nothing is known to have been sent.`,
+    }));
+  }
+  const sent = data as AgentApiSendSentResponse;
+  return {
+    ok: true,
+    state: "sent",
+    data: {
+      taskRef: task.ref,
+      messageId: sent.messageId,
+      messageSeq: typeof sent.messageSeq === "number" ? sent.messageSeq : null,
+      idempotencyKey,
+      pendingMentionActions: normalizeAgentPendingMentionActions(sent),
+      unresolvedMentionHandles: normalizeAgentUnresolvedMentionHandles(sent),
+      deliveredToAgents: normalizeAgentDeliveredToAgents(sent),
+    },
+    next: null,
+    text: formatAgentTaskReplyReceipt(task.ref, sent, style),
+  };
+}
+
+export interface ReadTaskConversationRequest extends TaskRef, ReadWindowRequest {}
+
+export const readTaskConversationRequestSchema = lazySchema("readTaskConversationRequestSchema", () => requestSchema<ReadTaskConversationRequest>()(z.object({
+  ...taskConversationFields(),
+  ...readWindowFields(),
+})));
+
+export type RaftTaskConversationPage = RaftHistoryPage & {
+  /** The task ref, `#channel:#7`. */
+  taskRef: string;
+  /**
+   * A task from before task v2: its old discussion (the thread of the message
+   * it was posted as), which `messages.read` reads; new messages go in the
+   * task's conversation. Absent otherwise and on older Servers.
+   */
+  earlierDiscussion?: { target: string; replyCount: number };
+};
+
+/**
+ * `raft task read <ref>`: read a task's own conversation with `messages.read`'s
+ * window (newest, after / before / around, or unread), text, next step and
+ * seen-frontier record, keyed by the task ref.
+ */
+export async function readTaskConversation(
+  client: Pick<AgentApiClient, "tasks">,
+  request: ReadTaskConversationRequest,
+  frontier?: SeenFrontier,
+  options: RaftCardOptions = {},
+): Promise<RaftOutcome<RaftTaskConversationPage, "page" | "empty">> {
+  const invalid = requireTaskRef(request, readTaskConversationRequestSchema); if (invalid) return invalid;
+  const task = resolveTaskConversation(request);
+  if ("failure" in task) return task.failure;
+  let earlierDiscussion: { target: string; replyCount: number } | undefined;
+  const outcome = await readConversationWindow(
+    async (query) => {
+      const result = await client.tasks.read({ channel: task.board, task_number: task.taskNumber, ...query });
+      const earlier = result.ok ? result.data.earlierDiscussion : null;
+      if (earlier && typeof earlier.target === "string") earlierDiscussion = { target: earlier.target, replyCount: earlier.replyCount };
+      return result;
+    },
+    // The window as asked, keyed by the task ref (what the Server answers as its target).
+    { ...request, target: task.ref },
+    frontier,
+    options,
+    "tasks.read",
+  );
+  if (!outcome.ok) return outcome;
+  const earlierLine = earlierDiscussion ? formatAgentTaskEarlierDiscussion(earlierDiscussion, options.hints ?? "cli") : null;
+  return {
+    ...outcome,
+    data: { ...outcome.data, taskRef: task.ref, ...(earlierDiscussion ? { earlierDiscussion } : {}) },
+    text: earlierLine ? `${earlierLine}\n\n${outcome.text}` : outcome.text,
+  };
 }

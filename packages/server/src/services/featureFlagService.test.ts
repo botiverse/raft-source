@@ -7,7 +7,7 @@ import argon2 from "argon2";
 import { PGlite } from "@electric-sql/pglite";
 import { drizzle as drizzlePglite } from "drizzle-orm/pglite";
 import { and, eq, sql } from "drizzle-orm";
-import { MOBILE_INBOX_INPLACE_FEATURE_FLAG_KEY, WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
+import { DESKTOP_SERVER_VIEWS_FEATURE_FLAG_KEY, DESKTOP_SERVER_VIEWS_LAB_KEY, FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS, MOBILE_INBOX_INPLACE_FEATURE_FLAG_KEY, WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import { openTestApp } from "../test/integration/app";
 import { openTestApp as startTestApp } from "../test/integration/app";
 import { getDb, type DatabaseExecutor } from "../db/index";
@@ -22,7 +22,9 @@ import {
   serverLabAccess,
   serverLabAuditEvents,
   serverLabEnrollments,
+  serverMembers,
   servers,
+  channels,
   users,
 } from "../db/schema";
 import { createServer } from "./serverService";
@@ -384,6 +386,53 @@ test("feature flags: the continuation answer tool is default-off, server-scoped,
   assert.doesNotMatch(migration, /INSERT INTO "feature_flag_rules"/);
 });
 
+test("feature flags: App notification wake rules are default-off, server-scoped, without allow rules", () => {
+  const migration = readFileSync(
+    resolve(import.meta.dirname, "../../drizzle/0793_app_notification_wake_rules_flag.sql"),
+    "utf8",
+  );
+
+  const mapped = parseChannelJointMigration(migration);
+  assert.equal(mapped.key, "'app_notification_wake_rules_v0'");
+  assert.equal(mapped.enabled, "true");
+  assert.equal(mapped.kill_switch, "false");
+  assert.equal(mapped.default_enabled, "false", "an event's own delivery decides until FFA allows a server");
+  assert.equal(mapped.randomization_unit, "'server'");
+  assert.doesNotMatch(migration, /INSERT INTO "feature_flag_rules"/);
+});
+
+test("feature flags: history-only system messages are default-off, server-scoped, without allow rules", () => {
+  const migration = readFileSync(
+    resolve(import.meta.dirname, "../../drizzle/0796_system_messages_history_only_flag.sql"),
+    "utf8",
+  );
+
+  const mapped = parseChannelJointMigration(migration);
+  assert.equal(mapped.key, "'system_messages_history_only'");
+  assert.equal(mapped.enabled, "true");
+  assert.equal(mapped.kill_switch, "false");
+  assert.equal(mapped.default_enabled, "false", "admin notices count as unread as before until FFA allows a server");
+  assert.equal(mapped.randomization_unit, "'server'");
+  assert.doesNotMatch(migration, /INSERT INTO "feature_flag_rules"/);
+});
+
+test("feature flags: the quiet-for-people write gate is default-off, server-scoped, without allow rules", () => {
+  const migration = readFileSync(
+    resolve(import.meta.dirname, "../../drizzle/0812_task_lines_quiet_for_people_flag.sql"),
+    "utf8",
+  );
+
+  const mapped = parseChannelJointMigration(migration);
+  assert.equal(mapped.key, "'task_lines_quiet_for_people_v0'");
+  assert.equal(mapped.enabled, "true");
+  assert.equal(mapped.kill_switch, "false");
+  assert.equal(mapped.default_enabled, "false", "task lines are written false until FFA allows a server, after the RisingWave rebuild");
+  assert.equal(mapped.randomization_unit, "'server'");
+  assert.doesNotMatch(migration, /INSERT INTO "feature_flag_rules"/);
+  // Staging answers default-off flags as on (FEATURE_FLAGS_DEFAULT_ON) unless excepted: it would write true before its rebuild.
+  assert.ok(Object.prototype.hasOwnProperty.call(FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS, "task_lines_quiet_for_people_v0"), "kept off under default-on (staging)");
+});
+
 test("feature flags: Focus is default-off, server-scoped, without allow rules", () => {
   const migration = readFileSync(
     resolve(import.meta.dirname, "../../drizzle/0753_agent_focus_flag.sql"),
@@ -462,22 +511,6 @@ test("feature flags: computers rack overview is default-off without allow rules"
   assert.doesNotMatch(migration, /INSERT INTO "feature_flag_rules"/);
 });
 
-test("feature flags: web preview is default-off, server-scoped and without rules", () => {
-  const migration = readFileSync(
-    resolve(import.meta.dirname, "../../drizzle/0677_web_preview_flag.sql"),
-    "utf8",
-  );
-
-  const mapped = parseChannelJointMigration(migration);
-  assert.equal(mapped.key, "'web_preview_v0'");
-  assert.equal(mapped.enabled, "true");
-  assert.equal(mapped.kill_switch, "false");
-  assert.equal(mapped.default_enabled, "false", "web preview must be disabled by default");
-  assert.equal(mapped.randomization_unit, "'server'");
-  assert.equal(mapped.pre_auth_evaluable, "false");
-  assert.doesNotMatch(migration, /INSERT INTO "feature_flag_rules"/);
-});
-
 test("feature flags: inbox read in place (#244 step 3a) is default-off, server-scoped and without rules", () => {
   const migration = readFileSync(
     resolve(import.meta.dirname, "../../drizzle/0678_inbox_read_inplace_flag.sql"),
@@ -511,20 +544,28 @@ test("feature flags: mobile inbox in place (#245) is default-off, user-scoped an
   assert.doesNotMatch(migration, /INSERT INTO "feature_flag_rules"/);
 });
 
-test("feature flags: desktop web preview view is default-off, server-scoped and without rules", () => {
-  const migration = readFileSync(
-    resolve(import.meta.dirname, "../../drizzle/0686_desktop_web_preview_view_flag.sql"),
-    "utf8",
-  );
+test("feature flags: desktop server views (#proj-desktop:#56) has no migration, reads off while its row is absent and stays off under staging default-on", async () => {
+  // The row is registered through Feature Flag Admin (user-scoped, default off, no rules), not a migration.
+  const drizzleDir = resolve(import.meta.dirname, "../../drizzle");
+  for (const entry of readdirSync(drizzleDir).filter((name) => name.endsWith(".sql"))) {
+    assert.doesNotMatch(readFileSync(resolve(drizzleDir, entry), "utf8"), new RegExp(`'${DESKTOP_SERVER_VIEWS_FEATURE_FLAG_KEY}'`), entry);
+  }
+  assert.ok(FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS[DESKTOP_SERVER_VIEWS_FEATURE_FLAG_KEY], "on only through allow rules, staging included");
 
-  const mapped = parseChannelJointMigration(migration);
-  assert.equal(mapped.key, "'desktop_web_preview_view_v0'");
-  assert.equal(mapped.enabled, "true");
-  assert.equal(mapped.kill_switch, "false");
-  assert.equal(mapped.default_enabled, "false", "the desktop web preview view must be disabled by default");
-  assert.equal(mapped.randomization_unit, "'server'");
-  assert.equal(mapped.pre_auth_evaluable, "false");
-  assert.doesNotMatch(migration, /INSERT INTO "feature_flag_rules"/);
+  const { close } = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+  try {
+    // The web asks with no server: until FFA registers the row, the answer is off with missing_flag.
+    assert.deepEqual(await evaluateFeatureFlag({
+      key: DESKTOP_SERVER_VIEWS_FEATURE_FLAG_KEY,
+      userId: "00000000-0000-4000-8000-00000000aa56",
+    }), {
+      key: DESKTOP_SERVER_VIEWS_FEATURE_FLAG_KEY,
+      enabled: false,
+      reason: "missing_flag",
+    });
+  } finally {
+    await close();
+  }
 });
 
 test("feature flags: desktop browser Raft sign-in is default-off, server-scoped and without rules", () => {
@@ -554,6 +595,38 @@ test("feature flags: Artifact mini window (#337) is default-off, server-scoped a
   assert.equal(mapped.enabled, "true");
   assert.equal(mapped.kill_switch, "false");
   assert.equal(mapped.default_enabled, "false", "the Artifact mini window must be disabled by default");
+  assert.equal(mapped.randomization_unit, "'server'");
+  assert.equal(mapped.pre_auth_evaluable, "false");
+  assert.doesNotMatch(migration, /INSERT INTO "feature_flag_rules"/);
+});
+
+test("feature flags: Chat object windows (#proj-workspace:#377) is default-off, server-scoped and without rules", () => {
+  const migration = readFileSync(
+    resolve(import.meta.dirname, "../../drizzle/0773_chat_object_window_flag.sql"),
+    "utf8",
+  );
+
+  const mapped = parseChannelJointMigration(migration);
+  assert.equal(mapped.key, "'chat_object_window_v0'");
+  assert.equal(mapped.enabled, "true");
+  assert.equal(mapped.kill_switch, "false");
+  assert.equal(mapped.default_enabled, "false", "Chat object windows must be disabled by default");
+  assert.equal(mapped.randomization_unit, "'server'");
+  assert.equal(mapped.pre_auth_evaluable, "false");
+  assert.doesNotMatch(migration, /INSERT INTO "feature_flag_rules"/);
+});
+
+test("feature flags: idle unread prefetch (web) is default-off, server-scoped and without rules", () => {
+  const migration = readFileSync(
+    resolve(import.meta.dirname, "../../drizzle/0789_idle_unread_prefetch_web_flag.sql"),
+    "utf8",
+  );
+
+  const mapped = parseChannelJointMigration(migration);
+  assert.equal(mapped.key, "'idle_unread_prefetch_web'");
+  assert.equal(mapped.enabled, "true");
+  assert.equal(mapped.kill_switch, "false");
+  assert.equal(mapped.default_enabled, "false", "idle unread prefetch must be disabled by default");
   assert.equal(mapped.randomization_unit, "'server'");
   assert.equal(mapped.pre_auth_evaluable, "false");
   assert.doesNotMatch(migration, /INSERT INTO "feature_flag_rules"/);
@@ -604,24 +677,6 @@ test("feature flags: Raft voice (agent_voice_v1) is default-off, server-scoped a
   assert.equal(mapped.default_enabled, "false", "Raft voice must be disabled by default");
   assert.equal(mapped.randomization_unit, "'server'");
   assert.equal(mapped.pre_auth_evaluable, "false");
-  assert.doesNotMatch(migration, /INSERT INTO "feature_flag_rules"/);
-});
-
-test("feature flags: deep links v1 is default-off, server-scoped and answerable before login", () => {
-  const migration = readFileSync(
-    resolve(import.meta.dirname, "../../drizzle/0436_deep_links_flag.sql"),
-    "utf8",
-  );
-
-  const mapped = parseChannelJointMigration(migration);
-  assert.equal(mapped.key, "'deep_links_v1'");
-  assert.equal(mapped.enabled, "true");
-  assert.equal(mapped.kill_switch, "false");
-  assert.equal(mapped.default_enabled, "false", "deep links must be disabled by default");
-  assert.equal(mapped.randomization_unit, "'server'");
-  // The in-app browser guide also shows signed out, which only the pre-auth
-  // endpoint can answer; it still answers false until FFA turns it on.
-  assert.equal(mapped.pre_auth_evaluable, "true");
   assert.doesNotMatch(migration, /INSERT INTO "feature_flag_rules"/);
 });
 
@@ -1286,6 +1341,98 @@ test("feature flags: lab stage is effective only for master-on open enrolled ser
       enabled: false,
       reason: "plan_rule",
     }, "an unavailable Lab preload fails closed to no-match instead of fabricating enrollment");
+  } finally {
+    await close();
+  }
+});
+
+test("feature flags: desktop server views Lab is on for a person when any server they fully belong to has it on; earlier stages still decide", async () => {
+  const { close } = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+  try {
+    const db = getDb();
+    const key = DESKTOP_SERVER_VIEWS_FEATURE_FLAG_KEY;
+    const labKey = DESKTOP_SERVER_VIEWS_LAB_KEY;
+    const newUser = async (name: string) => (await db.insert(users).values({
+      email: `${name}@slock.test`, name, passwordHash: "unused-test-hash", emailVerified: true,
+    }).returning())[0]!;
+    const member = await newUser("sv-lab-member");
+    const guest = await newUser("sv-lab-guest");
+    const elsewhere = await newUser("sv-lab-elsewhere");
+    const newServer = async (slug: string) => (await db.insert(servers).values({
+      name: slug, slug, ownerId: member.id,
+    }).returning())[0]!;
+    const enrolled = await newServer("sv-lab-enrolled");
+    const quiet = await newServer("sv-lab-quiet");
+    const [guestChannel] = await db.insert(channels).values({ serverId: enrolled.id, name: "guests", type: "channel" }).returning();
+    await db.insert(serverMembers).values([
+      { serverId: enrolled.id, userId: member.id, role: "member" },
+      { serverId: quiet.id, userId: member.id, role: "owner" },
+      { serverId: enrolled.id, userId: guest.id, role: "guest", guestChannelId: guestChannel!.id },
+      { serverId: quiet.id, userId: guest.id, role: "member" },
+      { serverId: quiet.id, userId: elsewhere.id, role: "admin" },
+    ]);
+    await db.insert(labDefinitions).values({ key: labKey, name: "One page per server", description: "Desktop.", state: "open" });
+    await db.insert(serverLabAccess).values({
+      serverId: enrolled.id, enabled: true, version: 1, updatedByActorType: "human", updatedByActorId: member.id,
+    });
+    await db.insert(serverLabEnrollments).values({
+      serverId: enrolled.id, labKey, enabled: true, version: 1, updatedByActorType: "human", updatedByActorId: member.id,
+    });
+    // The row is made in FFA (no migration): absent or present, start from a known one.
+    await db.delete(featureFlags).where(eq(featureFlags.key, key));
+    await db.insert(featureFlags).values({ key, randomizationUnit: "user", defaultEnabled: false, salt: "sv-lab" });
+    await db.insert(featureFlagRules).values({ flagKey: key, stage: "lab", priority: 0, decision: "allow", values: [labKey] });
+
+    // As the web asks it: the person, no server.
+    const ask = (userId: string, serverId?: string) => evaluateFeatureFlag({ key, userId, serverId, platform: "web" });
+    assert.deepEqual(await ask(member.id), { key, enabled: true, reason: "lab_rule" }, "a full member of an enrolled server");
+    assert.deepEqual(await ask(member.id, quiet.id), { key, enabled: true, reason: "lab_rule" }, "one answer whichever server is named");
+    assert.deepEqual(await ask(guest.id), { key, enabled: false, reason: "default" }, "a guest's server never counts");
+    assert.deepEqual(await ask(guest.id, enrolled.id), { key, enabled: false, reason: "default" }, "not even when it is the named server");
+    assert.deepEqual(await ask(elsewhere.id), { key, enabled: false, reason: "default" }, "no server of theirs has it on");
+    assert.deepEqual(
+      await evaluateFeatureFlags([member.id, guest.id, elsewhere.id].map((userId) => ({ key, userId }))),
+      [
+        { key, enabled: true, reason: "lab_rule" },
+        { key, enabled: false, reason: "default" },
+        { key, enabled: false, reason: "default" },
+      ],
+      "a batch answers each person for themselves",
+    );
+
+    // Kill switches: a user rule (off for one person), then the flag's own.
+    await db.insert(featureFlagRules).values({ flagKey: key, stage: "user", priority: 0, decision: "deny", values: [member.id] });
+    assert.deepEqual(await ask(member.id), { key, enabled: false, reason: "user_rule" }, "a user rule's off wins over the Lab");
+    await db.insert(featureFlagRules).values({ flagKey: key, stage: "user", priority: 1, decision: "allow", values: [elsewhere.id] });
+    assert.deepEqual(await ask(elsewhere.id), { key, enabled: true, reason: "user_rule" }, "a user rule still turns it on without the Lab");
+    await db.delete(featureFlagRules).where(and(eq(featureFlagRules.flagKey, key), eq(featureFlagRules.stage, "user")));
+    await db.update(featureFlags).set({ killSwitch: true }).where(eq(featureFlags.key, key));
+    assert.deepEqual(await ask(member.id), { key, enabled: false, reason: "kill_switch" });
+    await db.update(featureFlags).set({ killSwitch: false }).where(eq(featureFlags.key, key));
+
+    // On means what it means for a server: Labs access on, the lab open, the server live.
+    await db.update(serverLabAccess).set({ enabled: false }).where(eq(serverLabAccess.serverId, enrolled.id));
+    assert.deepEqual(await ask(member.id), { key, enabled: false, reason: "default" }, "Labs access off");
+    await db.update(serverLabAccess).set({ enabled: true }).where(eq(serverLabAccess.serverId, enrolled.id));
+    await db.update(labDefinitions).set({ state: "paused" }).where(eq(labDefinitions.key, labKey));
+    assert.deepEqual(await ask(member.id), { key, enabled: false, reason: "default" }, "lab paused");
+    await db.update(labDefinitions).set({ state: "open" }).where(eq(labDefinitions.key, labKey));
+    await db.update(servers).set({ deletedAt: new Date() }).where(eq(servers.id, enrolled.id));
+    assert.deepEqual(await ask(member.id), { key, enabled: false, reason: "default" }, "a deleted server");
+    await db.update(servers).set({ deletedAt: null }).where(eq(servers.id, enrolled.id));
+    assert.deepEqual(await ask(member.id), { key, enabled: true, reason: "lab_rule" });
+
+    // Any other flag reads `lab` rules for the named server only, as before.
+    const plainKey = "plain_user_lab_v0";
+    await db.insert(featureFlags).values({ key: plainKey, randomizationUnit: "user", defaultEnabled: false, salt: "plain-lab" });
+    await db.insert(featureFlagRules).values({ flagKey: plainKey, stage: "lab", priority: 0, decision: "allow", values: [labKey] });
+    assert.deepEqual(await evaluateFeatureFlag({ key: plainKey, userId: member.id }), { key: plainKey, enabled: false, reason: "default" });
+    assert.deepEqual(await evaluateFeatureFlag({ key: plainKey, userId: guest.id, serverId: enrolled.id }), { key: plainKey, enabled: true, reason: "lab_rule" });
+
+    // A failed read is no answer, not a definite off (the desktop would apply an off at its next launch).
+    await db.execute(sql`DROP TABLE server_lab_enrollments`);
+    await assert.rejects(ask(member.id));
+    assert.deepEqual(await evaluateFeatureFlag({ key: plainKey, userId: guest.id, serverId: enrolled.id }), { key: plainKey, enabled: false, reason: "default" }, "other flags still fail closed as before");
   } finally {
     await close();
   }

@@ -1,6 +1,6 @@
 import { useIntl } from "react-intl";
 import { Search } from "lucide-react";
-import { Button } from "@botiverse/raft-ui";
+import { Button, helperText } from "@botiverse/raft-ui";
 import AppEmptyState from "../../components/ui/EmptyState";
 
 /**
@@ -37,10 +37,13 @@ export function SearchNoResultsState({
           ? formatMessage({ id: "search.coreGroups.noLoadedMatches" })
           : query.trim() ? formatMessage({ id: "search.noResultsForQuery" }, { query: query.trim() }) : formatMessage({ id: "search.noMatchingMessages" })}
       description={searchIncomplete
-        ? incompleteSearchNote
-        : tooBroad
-          ? formatMessage({ id: "search.tooBroadHint" })
-          : query.trim() ? formatMessage({ id: "search.tryDifferentKeywords" }) : formatMessage({ id: "search.tryDifferentFilters" })}
+        ? helperText(incompleteSearchNote, { why: "consequence", about: "search" })
+        : helperText(
+          tooBroad
+            ? formatMessage({ id: "search.tooBroadHint" })
+            : query.trim() ? formatMessage({ id: "search.tryDifferentKeywords" }) : formatMessage({ id: "search.tryDifferentFilters" }),
+          { why: "recovery", about: "search" },
+        )}
       action={searchIncomplete ? (
         <Button
           type="button"

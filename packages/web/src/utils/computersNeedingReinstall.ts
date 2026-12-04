@@ -1,16 +1,18 @@
+import { currentTimeMs } from "@botiverse/raft-shared";
 import type { ServerCapabilities } from "@botiverse/raft-shared";
 
 import type { Machine } from "../store/machineStore";
 import { canManageMachine } from "./canManageMachine";
-import { computerVersionTier } from "./computerVersionTier";
+import { computerVersionTier, refusedRecently } from "./computerVersionTier";
 
-type ReinstallMachine = Pick<Machine, "id" | "isComputer" | "status" | "computerVersion" | "versionGate" | "computerAttachedByCurrentUser" | "controlledByCurrentUser" | "creator">;
+type ReinstallMachine = Pick<Machine, "id" | "isComputer" | "status" | "computerVersion" | "versionGate" | "computerAttachedByCurrentUser" | "controlledByCurrentUser" | "creator" | "versionRefusedAt" | "refusedComputerVersion">;
 
 /**
  * The Notification Center's `computer-reinstall` entry: machines in the
  * current server that the user manages and that cannot be brought up to date
  * from the web, so each needs a one-time step on the machine itself:
- * - a managed Computer whose version tier is `reinstall`. A Computer that has
+ * - a managed Computer whose version tier is `reinstall` (offline with no
+ *   version: refused at `ready` within COMPUTER_VERSION_REFUSED_RECENTLY_MS). A Computer that has
  *   not reported a version yet (`unreported`) does not count: the cards wait
  *   UNREPORTED_VERSION_GRACE_MS before calling it a reinstall, and a notice
  *   that flashes on every reconnect is worse than one that misses those;
@@ -19,26 +21,31 @@ type ReinstallMachine = Pick<Machine, "id" | "isComputer" | "status" | "computer
  *
  * Any status: the dismissal fingerprint is built from this set, so a machine
  * going offline and back does not bring a dismissed entry back. The entry
- * itself lists only the online ones (machinesNeedingReinstall).
+ * itself lists the ones online now or refused at connect within
+ * COMPUTER_VERSION_REFUSED_RECENTLY_MS (machinesNeedingReinstall): the server refuses
+ * a Computer below the version floor and a legacy daemon on every reconnect,
+ * so they are never online, yet their owner still runs them.
  */
 export function machinesNeedingReinstallAnyStatus<T extends ReinstallMachine>(
   machines: readonly T[],
   currentUserId: string | null,
   capabilities: ServerCapabilities,
+  nowMs: number = currentTimeMs(),
 ): T[] {
   return machines.filter((machine) =>
     canManageMachine(machine, currentUserId, capabilities)
-    && (machine.isComputer !== true || computerVersionTier(machine).kind === "reinstall"));
+    && (machine.isComputer !== true || computerVersionTier(machine, nowMs).kind === "reinstall"));
 }
 
-/** The machines the entry lists: the ones above that are online now. */
+/** The machines the entry lists: the ones above that are online now, or were refused at connect recently. */
 export function machinesNeedingReinstall<T extends ReinstallMachine>(
   machines: readonly T[],
   currentUserId: string | null,
   capabilities: ServerCapabilities,
+  nowMs: number = currentTimeMs(),
 ): T[] {
-  return machinesNeedingReinstallAnyStatus(machines, currentUserId, capabilities)
-    .filter((machine) => machine.status === "online");
+  return machinesNeedingReinstallAnyStatus(machines, currentUserId, capabilities, nowMs)
+    .filter((machine) => machine.status === "online" || refusedRecently(machine.versionRefusedAt, nowMs));
 }
 
 /**
@@ -75,7 +82,7 @@ export function machinesNeedingUpgradeByDeadline<T extends ReinstallMachine>(
  * The earliest deadline among these machines that has not taken effect yet,
  * or null: what a notice about them says "by {date}" with.
  */
-export function earliestVersionDeadline(machines: readonly Pick<Machine, "isComputer" | "status" | "computerVersion" | "versionGate">[]): string | null {
+export function earliestVersionDeadline(machines: readonly Pick<Machine, "isComputer" | "status" | "computerVersion" | "versionGate" | "versionRefusedAt" | "refusedComputerVersion">[]): string | null {
   let earliest: string | null = null;
   for (const machine of machines) {
     const tier = computerVersionTier(machine);
@@ -93,7 +100,8 @@ export const UPGRADE_DEADLINE_DISMISSAL_PREFIX = "computer-upgrade-deadline:";
  * Dismissal fingerprint: the sorted ids of every machine that needs it,
  * online or not, so a connectivity flap does not change it. An offline
  * Computer counts only while the store still knows its version (the server
- * sends none for an offline Computer on a fresh load).
+ * sends none for an offline Computer on a fresh load) or, without one, while
+ * it was refused at `ready` recently.
  *
  * The Notification Center hides an entry whose key is in the dismissed set
  * (exact match). So that fixing one machine does not bring the entry back for

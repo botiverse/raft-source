@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { currentTimeMs } from "@botiverse/raft-shared";
 import { useIntl } from "react-intl";
 import { Badge, Button, Separator, TextLink } from "@botiverse/raft-ui";
@@ -26,7 +26,11 @@ import { useAgentMigrationStatus } from "./useAgentMigrationStatus";
 import { useHostedMigrationAvailable } from "./useHostedMigrationAvailable";
 import { AgentMigrationCancelDialog } from "./AgentMigrationCancelDialog";
 import { AgentMigrationDialog } from "./AgentMigrationDialog";
+import { migrationLeaveOutCandidates } from "./leaveOut";
 import type { MigrationStartResponse } from "./AgentMigrationDialog";
+import type { AgentMigrationDialogEntry } from "../../analytics/agentMigrationDialog";
+import { trackAgentMigrationLogOpened } from "../../analytics/agentMigrationCancelDialog";
+import type { AgentMigrationLogEntry } from "../../analytics/agentMigrationCancelDialog";
 import { MigrationErrorContent } from "./MigrationErrorContent";
 import { LastMigration } from "./LastMigration";
 import { MigrationProgressPanel } from "./MigrationProgressPanel";
@@ -58,7 +62,13 @@ export function AgentMigrationSection({ agent, arrivalOnly = false }: { agent: A
   const billing = useServerStore((s) => s.billing);
   const serverRole = useServerStore((s) => s.current?.role);
   const appNav = useAppNavigate();
-  const openMigrationLog = useCallback(() => appNav.toMigrationLog({ agent: agent.id }), [appNav, agent.id]);
+  // agent_migration_log_opened: the profile's link, or the same link under the Free upgrade banner.
+  const openMigrationLog = useCallback((entry: AgentMigrationLogEntry) => {
+    trackAgentMigrationLogOpened(entry);
+    appNav.toMigrationLog({ agent: agent.id });
+  }, [appNav, agent.id]);
+  const openMigrationLogFromPanel = useCallback(() => openMigrationLog("agent_panel"), [openMigrationLog]);
+  const openMigrationLogFromBanner = useCallback(() => openMigrationLog("upgrade_banner"), [openMigrationLog]);
   const loadingBilling = useServerStore((s) => s.loadingBilling);
   const loadBilling = useServerStore((s) => s.loadBilling);
   const canSeeMigrationLog = serverRole === "owner" || serverRole === "admin";
@@ -72,7 +82,13 @@ export function AgentMigrationSection({ agent, arrivalOnly = false }: { agent: A
   const [showDialog, setShowDialog] = useState(false);
   // Try Again reopens the dialog on the computer that failed; another migration starts fresh.
   const [retryTarget, setRetryTarget] = useState<string | null>(null);
-  const [showCancel, setShowCancel] = useState(false);
+  // Which button opened the dialog (agent_migration_dialog_*): Move, or a Try Again.
+  const [dialogEntry, setDialogEntry] = useState<AgentMigrationDialogEntry>("agent_panel");
+  // The move whose Cancel opened the confirm. Tied to the move, not a flag: when
+  // that move stops being cancellable the confirm goes away, and a later move
+  // (or another agent's, the section is not keyed by agent) never reopens it
+  // without a click (nor records agent_migration_cancel_dialog_opened).
+  const [cancelFor, setCancelFor] = useState<string | null>(null);
 
   const presentStatusError = useCallback(
     (error: { code?: string; message?: string }) => migrationStatusErrorPresentation(error, formatMessage),
@@ -83,7 +99,9 @@ export function AgentMigrationSection({ agent, arrivalOnly = false }: { agent: A
     enabled,
     presentError: presentStatusError,
   });
-  const notice = model.migration?.agentId === agent.id ? model.migration : null;
+  const latest = model.migration?.agentId === agent.id ? model.migration : null;
+  // A failed move someone closed reads as no last migration (the log keeps it).
+  const notice = latest && latest.dismissedAt && endedComputerMigration(latest) === "failed" ? null : latest;
   const agentName = agent.displayName || agent.name;
   const active = notice ? isActiveMigrationState(notice.state) : false;
   const canRetry = notice ? isFailedMigrationState(notice.state) : false;
@@ -91,6 +109,11 @@ export function AgentMigrationSection({ agent, arrivalOnly = false }: { agent: A
   // Try Again on the same computer only makes sense if the agent never left the
   // source; after the switch it is already there. A move to the cloud keeps one button.
   const retryOnTarget = ended === "failed" && !notice?.flippedAt;
+  // The last move from where the agent is was over the size limit: the dialog offers leaving paths out.
+  const leaveOutCandidates = useMemo(
+    () => migrationLeaveOutCandidates(notice, agent.machineId ?? null),
+    [notice, agent.machineId],
+  );
   const requiresUpgrade = !placesWithoutSource && agentMigrationRequiresUpgrade(billing?.plan);
   // On Free, a server with two or more computers (offline ones count) could
   // move agents today: the section says so in a banner with the upgrade, in
@@ -136,21 +159,28 @@ export function AgentMigrationSection({ agent, arrivalOnly = false }: { agent: A
     }
   }, [notice, arrivalOnly, loadAgents]);
 
-  const openMigrationTo = useCallback((target: string | null) => {
+  const openMigrationTo = useCallback((target: string | null, entry: AgentMigrationDialogEntry) => {
     if (requiresUpgrade) {
       openUpgradeDialog("agent_migration");
       return;
     }
     setRetryTarget(target);
+    setDialogEntry(entry);
     setShowDialog(true);
   }, [requiresUpgrade]);
-  const openMigration = useCallback(() => openMigrationTo(null), [openMigrationTo]);
+  // The main button reads Try Again after a failed move it starts over (see its label below).
+  const mainButtonRetries = !retryOnTarget && canRetry && ended !== "failed";
+  const openMigration = useCallback(
+    () => openMigrationTo(null, mainButtonRetries ? "retry" : "agent_panel"),
+    [openMigrationTo, mainButtonRetries],
+  );
   const retryMigration = useCallback(
-    () => openMigrationTo(notice?.targetMachineId ?? null),
+    () => openMigrationTo(notice?.targetMachineId ?? null, "retry"),
     [openMigrationTo, notice?.targetMachineId],
   );
-  const showCancelDialog = useCallback(() => setShowCancel(true), []);
-  const closeCancelDialog = useCallback(() => setShowCancel(false), []);
+  const noticeRef = notice?.migrationRef ?? null;
+  const showCancelDialog = useCallback(() => setCancelFor(noticeRef), [noticeRef]);
+  const closeCancelDialog = useCallback(() => setCancelFor(null), []);
   const closeMigrationDialog = useCallback(() => setShowDialog(false), []);
   // The server says Pro is required even if the plan we hold is stale: offer the upgrade.
   // Nobody clicked Upgrade, so it is no `upgrade` action; the section records
@@ -254,7 +284,7 @@ export function AgentMigrationSection({ agent, arrivalOnly = false }: { agent: A
         {/* The log keeps past moves readable on Free (owners and admins). */}
         {canSeeMigrationLog ? (
           <div className="mt-3">
-            <TextLink className="text-caption" onClick={openMigrationLog} data-testid="agent-migration-log-link">
+            <TextLink className="text-caption" onClick={openMigrationLogFromBanner} data-testid="agent-migration-log-link">
               {formatMessage({ id: "agent.migrationLog.viewLog" })}
             </TextLink>
           </div>
@@ -264,7 +294,7 @@ export function AgentMigrationSection({ agent, arrivalOnly = false }: { agent: A
         <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
           {/* The server's migration log, opened on this agent (owners and admins). */}
           {canSeeMigrationLog ? (
-            <TextLink className="mr-auto text-caption" onClick={openMigrationLog} data-testid="agent-migration-log-link">
+            <TextLink className="mr-auto text-caption" onClick={openMigrationLogFromPanel} data-testid="agent-migration-log-link">
               {formatMessage({ id: "agent.migrationLog.viewLog" })}
             </TextLink>
           ) : null}
@@ -299,19 +329,21 @@ export function AgentMigrationSection({ agent, arrivalOnly = false }: { agent: A
 
       {showDialog && (
         <AgentMigrationDialog
+          entry={dialogEntry}
           agent={agent}
           machines={machines}
           sourceMachineId={agent.machineId ?? null}
           placesWithoutSource={placesWithoutSource}
           hostedAvailable={hostedAvailable}
           initialTarget={retryTarget}
+          leaveOutCandidates={leaveOutCandidates}
           onClose={closeMigrationDialog}
           onProRequired={handleProRequired}
           onStarted={handleMigrationStarted}
         />
       )}
 
-      {showCancel && notice && canCancelMigration(notice) && (
+      {notice && cancelFor === notice.migrationRef && canCancelMigration(notice) && (
         <AgentMigrationCancelDialog
           agentId={agent.id}
           notice={notice}

@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
-import type { AgentConfig, AgentMessage } from "@botiverse/raft-shared";
+import os from "node:os";
+import path from "node:path";
+import type { AgentConfig, AgentInboxAppItem, AgentMessage, MachineToServerMessage } from "@botiverse/raft-shared";
 import { exampleMessage } from "../axExampleFixtures";
 import type { AgentStartAcceptance } from "../agentStartDispatchProjection";
 import { getDriver, registeredRuntimeIds } from "../drivers/index";
-import { OarOnlyStartError, RuntimeExecutableNotFoundError } from "../spawnFailureErrors";
+import { NON_RETRYABLE_SPAWN_FAILURE_REASONS, UNCOUNTED_SPAWN_FAILURE_REASONS } from "@botiverse/raft-shared";
+import { installationSetupUserMessage, OarOnlyStartError, RuntimeExecutableNotFoundError, RuntimeInstallationSetupError } from "../spawnFailureErrors";
 import { classifySpawnFailure, startFailureActivity } from "../spawnFailureClassification";
+import { SpecHandbacks } from "../specHandbacks";
+import { ServerStartLedgerService } from "../serverStartLedgerService";
 import { AgentHostRouter, oarOpenFailureDetail } from "./agentHostRouter";
 import type { AgentStartRequest, LegacyAgentHost } from "./agentLifecycleHost";
 import { OAR_HOSTED_RUNTIMES, type HeldDelivery, type OarAgentHost, type OarHostSupport, type OarStartOutcome } from "./oarAgentHost";
@@ -23,8 +28,6 @@ class FakeLegacy {
   readonly starts: unknown[][] = [];
   readonly delivered: AgentMessage[] = [];
   agentHostState(): "none" | "idle" | "active" { return this.state; }
-  readonly forgottenHandbacks: string[] = [];
-  forgetSpecHandback(agentId: string): void { this.forgottenHandbacks.push(agentId); }
   startOutcome: "started" | "cancelled" = "started";
   async startAgent(...args: unknown[]): Promise<"started" | "cancelled"> { this.calls.push("start"); this.starts.push(args); this.state = "active"; return this.startOutcome; }
   getAgentStartAcceptance(): AgentStartAcceptance { return { queueState: "queued", queueDepth: 1, queueAgeMs: 0 }; }
@@ -62,8 +65,11 @@ class FakeOar {
   isUnwinding(): boolean { return false; }
   async unwound(): Promise<void> {}
   supports(): OarHostSupport { return this.support; }
+  /** Runs inside `start`, before it returns (a wake parked mid-start, say). */
+  onStart?: (request: AgentStartRequest) => void;
   start(request: AgentStartRequest): Promise<OarStartOutcome> {
     this.started.push(request);
+    this.onStart?.(request);
     this.owned.add(request.agentId);
     const outcome = this.outcome;
     if (outcome.kind === "fallback") this.owned.delete(request.agentId);
@@ -96,12 +102,15 @@ function router() {
   const oar = new FakeOar();
   const traces: Array<Record<string, unknown>> = [];
   const released: string[] = [];
+  // The shared store the router ends a handback in (core.ts passes the session state's).
+  const specHandbacks = new SpecHandbacks(() => 0);
   const hosts = new AgentHostRouter(legacy as unknown as LegacyAgentHost, oar as unknown as OarAgentHost, {
+    specHandbacks,
     recordEvent: (name, attrs) => { if (name === "daemon.agent.host.selected") traces.push(attrs); },
     settleNotSpawned: () => {},
     releaseUnusedCredential: (agentId, config) => { released.push(`${agentId}:${config.agentCredentialId ?? ""}`); },
   });
-  return { legacy, oar, traces, hosts, released };
+  return { legacy, oar, traces, hosts, released, specHandbacks };
 }
 
 test("no OAR request: the legacy host runs the start as before", async () => {
@@ -125,11 +134,14 @@ test("an OAR request the OAR host supports runs there; an idle legacy restart co
 });
 
 test("step 11c: a start on the OAR host ends a legacy handback too (it never reaches the legacy host)", async () => {
-  const { legacy, oar, hosts } = router();
+  const { legacy, oar, hosts, specHandbacks } = router();
+  specHandbacks.mark("agent-1");
+  specHandbacks.mark("agent-2");
   await hosts.startAgent("agent-1", config(), undefined, undefined, undefined, "launch-1");
   assert.equal(oar.started.length, 1);
   assert.deepEqual(legacy.calls, []);
-  assert.deepEqual(legacy.forgottenHandbacks, ["agent-1"]);
+  assert.equal(specHandbacks.has("agent-1"), false, "the start ended its agent's handback in the shared store");
+  assert.equal(specHandbacks.has("agent-2"), true, "another agent's handback is kept");
 });
 
 test("an unsupported OAR request falls back to the legacy host with the reason traced", async () => {
@@ -280,6 +292,13 @@ test("an OAR-only runtime runs on the OAR host even when the start did not ask f
   assert.deepEqual(traces.map((trace) => [trace.requested, trace.host]), [["oar", "oar"]]);
 });
 
+test("a retired runtime start reaches legacy cleanup instead of throwing before credential/wake release", async () => {
+  const { legacy, oar, hosts } = router();
+  await hosts.startAgent("agent-1", { ...oarOnlyConfig(), runtime: "gemini", runtimeHost: undefined }, undefined, undefined, undefined, "launch-1");
+  assert.equal(legacy.calls.length, 1);
+  assert.equal(oar.started.length, 0);
+});
+
 test("an OAR-only start the OAR host does not support fails instead of reaching the legacy host", async () => {
   const { legacy, oar, traces, hosts } = router();
   oar.support = { ok: false, reason: "platform_unsupported" };
@@ -318,6 +337,72 @@ test("an OAR-only start the OAR host hands back fails with the launch's own erro
     agentId: "agent-1", launchId: "launch-1", runtime: "qwen", requested: "oar", host: "none", stage: "oar_only_failed",
     session_id_present: true, fallback_reason: "error:RuntimeExecutableNotFoundError",
   });
+});
+
+test("task #113: a launch preparation's own refusal (a Codex access mode this Computer can't run) fails the start in its words, not retried", async () => {
+  const { legacy, oar, hosts } = router();
+  const text = "This computer can't run Codex's sandbox. On Ubuntu 24.04 or newer, install the bubblewrap package.";
+  const refused = oarOnlyFallback("error:OarOnlyStartError", {
+    cause: new OarOnlyStartError({ runtimeId: "codex", hostReason: "codex_sandbox_unavailable", userMessage: text, spawnFailureCode: "runtime_config_invalid" }),
+  });
+  oar.outcome = refused.outcome;
+  const error = await rejectsOarOnly(hosts.startAgent("agent-1", oarOnlyConfig(), undefined, undefined, undefined, "launch-1"));
+  assert.deepEqual(legacy.calls, []);
+  assert.equal(refused.settled(), false);
+  const classified = classifySpawnFailure(error);
+  assert.equal(classified.reason, "runtime_config_invalid");
+  assert.equal(classified.userMessage, text);
+});
+
+test("OAR's installation setup refusals fail the start as runtime_config_invalid (not retried), in words per code; held deliveries are not taken", async () => {
+  // Every viewer of the agent reads the sentence: a command under the Computer user's home reads `~/…`, anywhere else only its file name.
+  const homeCommand = path.join(os.homedir(), ".local", "bin", "qwen");
+  const cases = [
+    { setupCode: "unrecognized_executable", command: homeCommand, wording: /^Qwen Code at ~\/\.local\/bin\/qwen isn't Qwen Code's own CLI \(another program with the same name\?\)\. Install Qwen Code's CLI on this Computer or put it first on PATH, then restart the agent\.$/ },
+    { setupCode: "readiness_failed", command: "/usr/bin/qwen", wording: /^Qwen Code's readiness check failed on this Computer \(`qwen`\): it said no\. Fix or reinstall it, then restart the agent\.$/ },
+    { setupCode: "unsupported_node_version", wording: /^Qwen Code can't run on this Computer: it said no\. Fix that, then restart the agent\.$/ },
+  ];
+  for (const { setupCode, command, wording } of cases) {
+    const { legacy, oar, traces, hosts } = router();
+    const refused = oarOnlyFallback("error:RuntimeInstallationSetupError", {
+      cause: new RuntimeInstallationSetupError({ runtimeId: "qwen", displayName: "Qwen Code", setupCode, setupReason: "it said no", ...(command ? { command } : {}) }),
+    });
+    oar.outcome = refused.outcome;
+    const error = await rejectsOarOnly(hosts.startAgent("agent-1", oarOnlyConfig(), undefined, undefined, undefined, "launch-1"));
+    assert.deepEqual(legacy.calls, [], setupCode);
+    assert.equal(refused.settled(), false, "held deliveries stay for the next start");
+    assert.deepEqual(oar.droppedReports, [{ agentId: "agent-1", launchId: "launch-1", reason: "oar_installation_setup", eventIds: ["evt-1"] }]);
+    const classified = classifySpawnFailure(error);
+    assert.equal(classified.reason, "runtime_config_invalid", setupCode);
+    assert.ok(NON_RETRYABLE_SPAWN_FAILURE_REASONS.includes(classified.reason), "the server stops automatic relaunches");
+    assert.match(classified.userMessage, wording);
+    if (command) {
+      assert.equal(classified.userMessage.includes(command), false, "never the raw path in the sentence");
+      assert.equal(error.startErrorText, `${setupCode} ${command}: it said no`, "the raw path only in the manager-only error text");
+    }
+    assert.equal(error.hostReason, `installation_${setupCode}`);
+    assert.equal(traces.at(-1)?.stage, "oar_installation_setup");
+  }
+});
+
+test("installationSetupUserMessage never names the Computer user: /Users/alice/... reads ~/..., elsewhere only the file name", () => {
+  const problem = (command: string) => ({ setupCode: "unrecognized_executable", setupReason: "x", command });
+  assert.match(installationSetupUserMessage("OpenCode", problem("/Users/alice/.opencode/bin/opencode"), "/Users/alice"), /^OpenCode at ~\/\.opencode\/bin\/opencode isn't/);
+  assert.match(installationSetupUserMessage("OpenCode", problem("/opt/alice/opencode"), "/Users/alice"), /^OpenCode at `opencode` isn't/);
+});
+
+test("an OpenCode setup refusal fails the start too, instead of handing it to the legacy host's same executable", async () => {
+  const { legacy, oar, hosts } = router();
+  const opencode = config({ runtime: "opencode", sessionId: null });
+  const refused = oarOnlyFallback("error:RuntimeInstallationSetupError", {
+    cause: new RuntimeInstallationSetupError({ runtimeId: "opencode", displayName: "OpenCode", setupCode: "unrecognized_executable", setupReason: "not OpenCode", command: "/usr/local/bin/opencode" }),
+  });
+  oar.outcome = { ...refused.outcome, request: { ...(refused.outcome as Extract<OarStartOutcome, { kind: "fallback" }>).request, config: opencode } } as OarStartOutcome;
+  const error = await rejectsOarOnly(hosts.startAgent("agent-1", opencode, undefined, undefined, undefined, "launch-1"));
+  assert.deepEqual(legacy.calls, [], "never handed to the legacy host");
+  const classified = classifySpawnFailure(error);
+  assert.equal(classified.reason, "runtime_config_invalid");
+  assert.match(classified.userMessage, /^OpenCode at `opencode` isn't OpenCode's own CLI/);
 });
 
 test("an OAR-only start refused by the RFC 071 gate fails with the gate's own reason and sentence", async () => {
@@ -377,6 +462,7 @@ test("an OAR-only transient resume error stays retryable instead of demanding a 
   const error = await rejectsOarOnly(hosts.startAgent("agent-1", oarOnlyConfig({ runtime: "codex" }), undefined, undefined, undefined, "launch-1"));
   const classified = classifySpawnFailure(error);
   assert.equal(classified.reason, "runtime_spawn_failed");
+  assert.equal(classified.errorText, "thread/resume timed out after 30000ms");
   assert.match(classified.userMessage, /thread\/resume timed out/);
   assert.doesNotMatch(classified.userMessage, /Reset the agent's session/);
 });
@@ -400,6 +486,22 @@ test("an OAR-only fallback carrying failHere preserves its message and spawnFail
   const modelClassified = classifySpawnFailure(modelError);
   assert.equal(modelClassified.reason, "model_unsupported");
   assert.equal(modelClassified.userMessage, "Codex rejected model gpt-9.");
+});
+
+// #proj-runtime:#118: Cursor signed out with no Cursor CLI: the legacy host
+// would spawn a missing `cursor-agent`; the start fails with the OAR host's
+// sentence and an uncounted reason instead.
+test("a Cursor start the OAR host fails here (signed out, no Cursor CLI) never reaches the legacy host and stays uncounted", async () => {
+  const { oar, hosts, legacy, traces } = router();
+  const text = "The agent didn't start because Cursor isn't signed in on this Computer.";
+  oar.outcome = { ...oarOnlyFallback("cursor_sdk_signed_out_no_cli", { failHere: text, failHereReason: "runtime_signed_out" }).outcome };
+  const error = await rejectsOarOnly(hosts.startAgent("agent-1", config({ runtime: "cursor", sessionId: null }), undefined, undefined, undefined, "launch-1"));
+  assert.deepEqual(legacy.calls, []);
+  assert.equal(traces.at(-1)?.stage, "oar_kept_failed");
+  const classified = classifySpawnFailure(error);
+  assert.equal(classified.reason, "runtime_signed_out");
+  assert.equal(classified.userMessage, text);
+  assert.ok(UNCOUNTED_SPAWN_FAILURE_REASONS.includes(classified.reason));
 });
 
 test("an OAR-only undecided runtime_not_found verdict (probe_timeout) preserves lookupReason and timeout copy", async () => {
@@ -581,4 +683,197 @@ test("OAR-only Codex startup config failures map managed preferences to runtime_
   assert.match(tomlActivity.spawnFailure.message ?? "", /TOML parse error in \[REDACTED_PATH\] at line 2, column 1/);
   assert.doesNotMatch(tomlActivity.spawnFailure.message ?? "", /alice|runs only on the OAR host/);
   assert.deepEqual(legacy.calls, []);
+});
+
+// Task #1103 / #151: any start settles a parked server wake. The legacy host
+// takes it in its own startAgent; a start the OAR host carries or fails takes
+// it in the router; a start the OAR host hands back gets it back first.
+function routerWithServerWakes() {
+  const legacy = new FakeLegacy();
+  const oar = new FakeOar();
+  const sent: MachineToServerMessage[] = [];
+  const ledger = new ServerStartLedgerService();
+  ledger.bindHost({ send: (msg) => { sent.push(msg); }, daemonInstanceId: () => "d-1", nextClientSeq: () => 1, now: () => 1_000, serverConnected: () => true, recordEvent: () => {}, sendInactiveStatus: () => {} });
+  // What the legacy host's startAgent does first (agentProcessManager.ts): take the parked wake.
+  const legacyTook: Array<string | undefined> = [];
+  const legacyStart = legacy.startAgent.bind(legacy);
+  legacy.startAgent = async (...args: unknown[]) => { legacyTook.push(ledger.takePendingServerWake(args[0] as string)?.itemId); return legacyStart(...args); };
+  const hosts = new AgentHostRouter(legacy as unknown as LegacyAgentHost, oar as unknown as OarAgentHost, {
+    specHandbacks: { forget: () => {} },
+    recordEvent: () => {},
+    settleNotSpawned: () => {},
+    releaseUnusedCredential: () => {},
+    serverWakes: {
+      take: (agentId) => ledger.takePendingServerWake(agentId),
+      restore: (agentId, pending) => ledger.restorePendingServerWake(agentId, pending),
+    },
+  });
+  const park = (agentId: string, itemId: string) => {
+    ledger.requestServerWake(agentId, { itemId, appId: "system.reminder", sourceRef: { kind: "reminder", id: "r-1" } } as AgentInboxAppItem, 1, () => {});
+  };
+  const wakeRequests = () => sent.filter((msg): msg is Extract<MachineToServerMessage, { type: "agent:wake:request" }> => msg.type === "agent:wake:request");
+  return { legacy, oar, ledger, hosts, park, wakeRequests, legacyTook };
+}
+
+test("server wake: a start the OAR host runs takes the parked wake, so the next connect does not resend it", async () => {
+  const { ledger, hosts, park, wakeRequests, legacyTook } = routerWithServerWakes();
+  park("agent-1", "item-1");
+  assert.equal(wakeRequests().length, 1);
+  await hosts.startAgent("agent-1", config(), undefined, undefined, undefined, "launch-1");
+  ledger.resendPendingServerWakes();
+  assert.equal(wakeRequests().length, 1, "no resend after the OAR start");
+  assert.deepEqual(legacyTook, []);
+  // #116: a runtime_installed wake can be parked (and requested) again.
+  ledger.requestRuntimeInstalledWake("agent-1", "cursor", "1.4.1");
+  assert.deepEqual(wakeRequests().map((msg) => msg.reason), ["app_inbox_notice", "runtime_installed"]);
+});
+
+test("server wake: a start carried by an OAR session the agent already has takes it too", async () => {
+  const { oar, ledger, hosts, park } = routerWithServerWakes();
+  oar.owned.add("agent-1");
+  oar.outcome = { kind: "rebound" };
+  park("agent-1", "item-1");
+  await hosts.startAgent("agent-1", config(), undefined, undefined, undefined, "launch-2");
+  assert.equal(ledger.takePendingServerWake("agent-1"), undefined);
+});
+
+test("server wake: a start kept on OAR and failed (#116 Cursor SDK installing) takes it, so the install wake is not blocked", async () => {
+  const { oar, ledger, hosts, park, wakeRequests } = routerWithServerWakes();
+  park("agent-1", "item-1");
+  oar.outcome = {
+    kind: "fallback",
+    reason: "cursor_sdk_installing",
+    request: { agentId: "agent-1", config: config(), launchId: "launch-1", wakeMessageTransient: false, recoveryGrant: null, claimedConnectionEpochId: null },
+    held: [],
+    failHere: "Cursor is being set up on this Computer (first time only).",
+  };
+  await rejectsOarOnly(hosts.startAgent("agent-1", config(), undefined, undefined, undefined, "launch-1"));
+  ledger.requestRuntimeInstalledWake("agent-1", "cursor", "1.4.1");
+  assert.deepEqual(wakeRequests().map((msg) => msg.reason), ["app_inbox_notice", "runtime_installed"]);
+});
+
+test("server wake: a start the OAR host hands back reaches the legacy host with the wake still parked", async () => {
+  const { oar, ledger, hosts, park, legacyTook } = routerWithServerWakes();
+  park("agent-1", "item-1");
+  oar.outcome = {
+    kind: "fallback",
+    reason: "resume_failed:SessionNotFoundError",
+    request: { agentId: "agent-1", config: config(), launchId: "launch-1", wakeMessageTransient: false, recoveryGrant: null, claimedConnectionEpochId: null },
+    held: [],
+  };
+  await hosts.startAgent("agent-1", config(), undefined, undefined, undefined, "launch-1");
+  assert.deepEqual(legacyTook, ["item-1"], "the legacy start takes it itself (task #925)");
+  assert.equal(ledger.takePendingServerWake("agent-1"), undefined);
+});
+
+test("server wake: a legacy start is unchanged (the router leaves the wake for the legacy host)", async () => {
+  const { hosts, park, legacyTook } = routerWithServerWakes();
+  park("agent-1", "item-1");
+  await hosts.startAgent("agent-1", config({ runtimeHost: undefined }), undefined, undefined, undefined, "launch-1");
+  assert.deepEqual(legacyTook, ["item-1"]);
+});
+
+test("server wake: restoring never replaces a wake parked since it was taken", () => {
+  const ledger = new ServerStartLedgerService();
+  ledger.requestServerWake("a", { itemId: "old", appId: "x", sourceRef: { kind: "reminder", id: "r" } } as AgentInboxAppItem, 1, () => {});
+  const taken = ledger.takePendingServerWake("a")!;
+  ledger.requestServerWake("a", { itemId: "new", appId: "x", sourceRef: { kind: "reminder", id: "r" } } as AgentInboxAppItem, 1, () => {});
+  ledger.restorePendingServerWake("a", taken);
+  assert.equal(ledger.takePendingServerWake("a")?.itemId, "new");
+  ledger.restorePendingServerWake("a", taken);
+  assert.equal(ledger.takePendingServerWake("a")?.itemId, "old");
+});
+
+test("server wake: an OAR-only start the OAR host refuses settles it too, as a failed legacy start does", async () => {
+  const { oar, ledger, hosts, park, legacyTook } = routerWithServerWakes();
+  oar.support = { ok: false, reason: "platform_unsupported" };
+  park("agent-1", "item-1");
+  await rejectsOarOnly(hosts.startAgent("agent-1", oarOnlyConfig(), undefined, undefined, undefined, "launch-1"));
+  assert.deepEqual(legacyTook, []);
+  assert.equal(ledger.takePendingServerWake("agent-1"), undefined);
+});
+
+test("server wake: a wake parked while the OAR start runs is a new one and survives it", async () => {
+  const { oar, ledger, hosts, park } = routerWithServerWakes();
+  park("agent-1", "item-old");
+  oar.onStart = () => park("agent-1", "item-new");
+  await hosts.startAgent("agent-1", config(), undefined, undefined, undefined, "launch-1");
+  assert.equal(ledger.takePendingServerWake("agent-1")?.itemId, "item-new", "taken before the start ran, not after");
+});
+
+test("server wake: a hand-back never puts the old wake over one parked during the OAR start", async () => {
+  const { oar, ledger, hosts, park, legacyTook } = routerWithServerWakes();
+  park("agent-1", "item-old");
+  oar.onStart = () => park("agent-1", "item-new");
+  oar.outcome = {
+    kind: "fallback",
+    reason: "resume_failed:SessionNotFoundError",
+    request: { agentId: "agent-1", config: config(), launchId: "launch-1", wakeMessageTransient: false, recoveryGrant: null, claimedConnectionEpochId: null },
+    held: [],
+  };
+  await hosts.startAgent("agent-1", config(), undefined, undefined, undefined, "launch-1");
+  assert.deepEqual(legacyTook, ["item-new"]);
+  assert.equal(ledger.takePendingServerWake("agent-1"), undefined);
+});
+
+test("server wake: a hand-back whose legacy start is cancelled while it waits for the OAR unwind leaves no wake to resend", async () => {
+  const { oar, ledger, hosts, park, wakeRequests, legacyTook } = routerWithServerWakes();
+  park("agent-1", "item-1");
+  oar.isUnwinding = () => true;
+  oar.unwound = (_agentId?: string, signal?: AbortSignal) => new Promise<void>((resolve) => { signal?.addEventListener("abort", () => resolve(), { once: true }); });
+  oar.outcome = {
+    kind: "fallback",
+    reason: "resume_failed:SessionNotFoundError",
+    request: { agentId: "agent-1", config: config(), launchId: "launch-1", wakeMessageTransient: false, recoveryGrant: null, claimedConnectionEpochId: null },
+    held: [],
+  };
+  const started = hosts.startAgent("agent-1", config(), undefined, undefined, undefined, "launch-1");
+  await new Promise((resolve) => setImmediate(resolve));
+  // The person stops the agent while the legacy start waits.
+  await hosts.stopAgent("agent-1");
+  assert.equal(await started, "cancelled");
+  assert.deepEqual(legacyTook, [], "the legacy start never ran");
+  ledger.resendPendingServerWakes();
+  assert.equal(wakeRequests().length, 1, "only the original request; nothing resent");
+  assert.equal(ledger.takePendingServerWake("agent-1"), undefined);
+});
+
+test("server wake: a hand-back whose legacy start waits for the OAR unwind gets the wake back when it runs", async () => {
+  const { oar, hosts, park, legacyTook } = routerWithServerWakes();
+  park("agent-1", "item-1");
+  let unwound!: () => void;
+  oar.isUnwinding = () => true;
+  oar.unwound = () => new Promise<void>((resolve) => { unwound = resolve; });
+  oar.outcome = {
+    kind: "fallback",
+    reason: "resume_failed:SessionNotFoundError",
+    request: { agentId: "agent-1", config: config(), launchId: "launch-1", wakeMessageTransient: false, recoveryGrant: null, claimedConnectionEpochId: null },
+    held: [],
+  };
+  const started = hosts.startAgent("agent-1", config(), undefined, undefined, undefined, "launch-1");
+  await new Promise((resolve) => setImmediate(resolve));
+  unwound();
+  await started;
+  assert.deepEqual(legacyTook, ["item-1"]);
+});
+
+test("server wake: OAR failures that never reach the legacy host keep it taken (installation setup, OAR-only failure)", async () => {
+  for (const extra of [
+    { cause: new RuntimeInstallationSetupError({ runtimeId: "grok", displayName: "Grok", setupCode: "binary_missing", setupReason: "missing" }) },
+    {},
+  ]) {
+    const { oar, ledger, hosts, park, legacyTook } = routerWithServerWakes();
+    park("agent-1", "item-1");
+    const cfg = "cause" in extra ? config() : oarOnlyConfig();
+    oar.outcome = {
+      kind: "fallback",
+      reason: "open_failed:Error",
+      request: { agentId: "agent-1", config: cfg, launchId: "launch-1", wakeMessageTransient: false, recoveryGrant: null, claimedConnectionEpochId: null },
+      held: [],
+      ...extra,
+    } as OarStartOutcome;
+    await assert.rejects(hosts.startAgent("agent-1", cfg, undefined, undefined, undefined, "launch-1"));
+    assert.deepEqual(legacyTook, []);
+    assert.equal(ledger.takePendingServerWake("agent-1"), undefined);
+  }
 });

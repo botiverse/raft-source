@@ -308,6 +308,8 @@ test("an attach token attaches once, to its server only, as the approver; the ke
     assert.match(mailbox[0]!.html, /\?revoke_device_login=dvcr_/);
     assert.equal(mailbox[0]!.html.includes("revoke_device_login=dvr_"), false);
     assert.ok(mailbox[0]!.html.includes("Revoke This Machine"));
+    // What the revoke does to its agents, before the click.
+    assert.ok(mailbox[0]!.html.includes("Its agents go offline until they're moved to another computer or the machine is added again."));
     assert.equal(mailbox[0]!.html.includes("Not what you approved"), false);
   });
 });
@@ -629,6 +631,27 @@ test("a Computer's revoke link revokes its key and its agents' keys and closes t
   });
 });
 
+test("a Computer's revoke link tells an open Computers page to refresh (machine:updated), once", async () => {
+  await withApp(async (app, mailbox) => {
+    const { id: userId, bearer } = await seedUser();
+    const server = await createServer("Alpha Co", `alpha-${randomUUID()}`, userId);
+    const laptop = await attachByGrant(app, mailbox, bearer, server.id, "laptop");
+    const events: Array<{ room: string; event: string; payload: unknown }> = [];
+    const room = (name: string) => ({
+      to: (next: string) => room(`${name} ${next}`),
+      emit: (event: string, payload: unknown) => { events.push({ room: name, event, payload }); },
+    });
+    app.app.set("io", { to: room, in: room });
+
+    assert.equal((await revokeLink(app, laptop.revokeToken)).status, 200);
+    // A used link's repair revokes nothing new, so it emits nothing.
+    assert.equal((await revokeLink(app, laptop.revokeToken)).status, 409);
+    assert.deepEqual(events.filter((entry) => entry.event === "machine:updated"), [
+      { room: `server:${server.id}`, event: "machine:updated", payload: { serverId: server.id, machineId: laptop.machineId } },
+    ]);
+  });
+});
+
 test("a Computer's revoke link works once and expires after 24 hours", async () => {
   await withApp(async (app, mailbox) => {
     const { id: userId, bearer } = await seedUser();
@@ -644,13 +667,13 @@ test("a Computer's revoke link works once and expires after 24 hours", async () 
     assert.ok(Math.abs(link!.expiresAt.getTime() - link!.createdAt.getTime() - 24 * 60 * 60 * 1000) < 5_000);
 
     // Unknown and malformed links revoke nothing.
-    assert.deepEqual(await revokeLink(app, `dvcr_${randomUUID()}`), { status: 404, body: { error: "This revoke link can't be used", code: "revoke_link_invalid" } });
+    assert.deepEqual(await revokeLink(app, `dvcr_${randomUUID()}`), { status: 404, body: { error: "This link isn't valid. Remove the Computer from the server's Computers page instead.", code: "revoke_link_invalid" } });
     assert.equal((await revokeLink(app, `dvcr_${"x".repeat(200)}`)).status, 404);
 
     // Expired: refused, and the Computer stays live.
     await getDb().update(computerRevokeTokens).set({ expiresAt: new Date(Date.now() - 1000) })
       .where(eq(computerRevokeTokens.tokenLookupHash, computeTokenLookupHash(second.revokeToken)));
-    assert.deepEqual(await revokeLink(app, second.revokeToken), { status: 410, body: { error: "This revoke link can't be used", code: "revoke_link_expired" } });
+    assert.deepEqual(await revokeLink(app, second.revokeToken), { status: 410, body: { error: "This link has expired. Remove the Computer from the server's Computers page instead.", code: "revoke_link_expired" } });
     assert.deepEqual(await keyState(app, second, secondRunner), LIVE);
 
     // Once: a second click is told it was used (two at once: one revokes).

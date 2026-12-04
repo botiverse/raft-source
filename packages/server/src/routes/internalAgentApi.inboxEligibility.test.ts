@@ -15,7 +15,7 @@ import { createApiTest } from "../test/integration/apiTest";
 //      on every transport;
 //   4. the chain SQL's noise-subtype list is the registry's skip producers.
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 
 import { BasicTracer, MemoryTraceSink, type AgentMessage } from "@botiverse/raft-shared";
@@ -242,23 +242,66 @@ test("the rule: born-read for the causal actor only, noise for everyone, a perso
   assert.equal(isMessageUnreadEligibleForReceiver({ ...joined, causalActorType: null, causalActorId: null }, { type: "agent", id: "a1" }), true, "NULL causal actor: no exclusion");
   assert.equal(isMessageUnreadEligibleForReceiver({ ...joined, systemSubtype: "task.deleted_summary" }, { type: "agent", id: "a2" }), false);
   assert.equal(isMessageUnreadEligibleForReceiver({ senderType: "agent", senderId: "a1" }, { type: "agent", id: "a1" }, { personallyMentioned: true }), false, "own message never");
+  // #wg-call:#1: a completed voice call record (`voice-call:<id>:record`) is written by
+  // the voice model in the agent's name and counts unread for that agent; mid-call
+  // `tell_user` and late `ask_agent` posts do not.
+  assert.equal(
+    isMessageUnreadEligibleForReceiver(
+      { senderType: "agent", senderId: "a1", voiceCallId: "call-1", agentSendKey: "voice-call:call-1:record" },
+      { type: "agent", id: "a1" },
+    ),
+    true,
+    "completed voice call record is unread for the agent",
+  );
+  assert.equal(
+    isMessageUnreadEligibleForReceiver(
+      { senderType: "agent", senderId: "a1", voiceCallId: "call-1", agentSendKey: "voice-call:call-1:tell:tc1" },
+      { type: "agent", id: "a1" },
+    ),
+    false,
+    "mid-call tell_user is not unread for the agent",
+  );
+  assert.equal(
+    isMessageUnreadEligibleForReceiver(
+      { senderType: "agent", senderId: "a1", voiceCallId: "call-1", agentSendKey: "voice-call:call-1:late:tc2" },
+      { type: "agent", id: "a1" },
+    ),
+    false,
+    "late ask_agent DM is not unread for the agent",
+  );
+  assert.equal(
+    isMessageUnreadEligibleForReceiver(
+      { senderType: "user", senderId: "u1", voiceCallId: "call-1", agentSendKey: "voice-call:call-1:record" },
+      { type: "user", id: "u1" },
+    ),
+    false,
+    "voice call record self-unread exception applies only to agents",
+  );
 });
 
 // Reads private infra SQL that the source-available snapshot does not carry;
 // skipped when an exported snapshot's RELEASE_SOURCE marker is present.
 const inSourceSnapshot = existsSync(new URL("../../../../RELEASE_SOURCE", import.meta.url));
-const chainSql = (file: string) => readFileSync(new URL(`../../../../infra/risingwave/sql/${file}`, import.meta.url), "utf8");
+const chainSqlDir = new URL("../../../../infra/risingwave/sql/", import.meta.url);
+const chainSql = (file: string) => readFileSync(new URL(file, chainSqlDir), "utf8");
 
 test.skipIf(inSourceSnapshot)("the chain SQL's noise subtypes are exactly the registry's skip producers", () => {
-  // 063 (the v4 arms) and 075 (the cursor-decoupled arms the server's views
-  // read; 078 builds on them): every literal list in each.
+  // RisingWave cannot import the shared ACTIVITY_UNCOUNTED_SYSTEM_SUBTYPES, so
+  // each view carries its own literal copy. Every literal list in every file
+  // must equal it (#wg-task-v2:#31): 063 (the v4 arms), 075 (the
+  // cursor-decoupled arms the server's views read; 078 builds on them),
+  // 063-chain-v5, 066, 074, the 081 generation, and the superseded 070 / 072.
+  const files = (readdirSync(chainSqlDir, { recursive: true }) as string[])
+    .filter((file) => file.endsWith(".sql"))
+    .sort();
+  const lists = files.flatMap((file) => [...chainSql(file).matchAll(/system_subtype\s+NOT\s+IN\s*\(([^)]*)\)/gi)].map((match) => ({
+    file,
+    list: match[1]!.split(",").map((item) => item.trim().replace(/^'|'$/g, "")).sort(),
+  })));
   for (const file of ["063-unified-inbox-chain.sql", "075-inbox-cursor-decouple.sql"]) {
-    const lists = [...chainSql(file).matchAll(/system_subtype NOT IN \(([^)]*)\)/g)].map((match) => (
-      match[1]!.split(",").map((item) => item.trim().replace(/^'|'$/g, "")).sort()
-    ));
-    assert.ok(lists.length > 0, file);
-    for (const list of lists) assert.deepEqual(list, [...INBOX_NOISE_SYSTEM_SUBTYPES], file);
+    assert.ok(lists.some((entry) => entry.file === file), `${file} still carries the list`);
   }
+  for (const { file, list } of lists) assert.deepEqual(list, [...INBOX_NOISE_SYSTEM_SUBTYPES], file);
 });
 
 test("a task conversation's unread is on the reply basis; the transport rule is unchanged", () => {

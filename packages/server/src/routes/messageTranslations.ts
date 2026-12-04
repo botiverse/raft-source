@@ -3,6 +3,7 @@ import { normalizeTranslationLanguageCode } from "@botiverse/raft-shared";
 import { translateMessagesBatch, type TranslationMode } from "../services/messageTranslationService";
 import { getServerTranslationSettings } from "../services/serverService";
 import { addTraceEvent } from "../tracing/semanticTrace";
+import { refuse } from "../lib/refusal";
 import { sendJsonServerError } from "./errorResponse";
 
 const MAX_BATCH_SIZE = 200;
@@ -27,19 +28,19 @@ export async function messageTranslationBatchHandler(req: Request, res: Response
         mode: mode ?? "unknown",
         requested_count: messageIds?.length ?? 0,
       });
-      res.status(400).json({ error: "targetLanguage must be a supported language tag" });
+      refuse(res, 400, { code: "invalid_request", error: "targetLanguage must be a supported language tag" });
       return;
     }
     if (!mode) {
-      res.status(400).json({ error: "mode must be auto or manual" });
+      refuse(res, 400, { code: "invalid_request", error: "mode must be auto or manual" });
       return;
     }
     if (!messageIds) {
-      res.status(400).json({ error: "messageIds must be an array" });
+      refuse(res, 400, { code: "invalid_request", error: "messageIds must be an array" });
       return;
     }
     if (messageIds.length > MAX_BATCH_SIZE) {
-      res.status(400).json({ error: `messageIds exceeds maximum batch size of ${MAX_BATCH_SIZE}` });
+      refuse(res, 400, { code: "invalid_request", error: `messageIds exceeds maximum batch size of ${MAX_BATCH_SIZE}` });
       return;
     }
 
@@ -51,7 +52,7 @@ export async function messageTranslationBatchHandler(req: Request, res: Response
         mode,
         requested_count: messageIds.length,
       });
-      res.status(403).json({ error: "Translation is disabled for this server" });
+      refuse(res, 403, { code: "translation_disabled", error: "Translation is disabled for this server" });
       return;
     }
 

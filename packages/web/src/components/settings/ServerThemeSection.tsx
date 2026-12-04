@@ -33,9 +33,11 @@ import AssistantSettingChanges from "./AssistantSettingChanges";
 
 export { RAFT_THEME_NAME_ID } from "./raftThemeNames";
 
-/** What a personal assistant may change here, listed under the picker. */
-// The sidebar order and pins the assistant changed show here too (#proj-assistant:#19 owner actions).
-const THEME_SETTINGS = ["theme", "themeDecor", "sidebarMove", "sidebarPin", "sidebarArrange"] as const;
+/**
+ * What a personal assistant may change on this page, listed under the picker: the theme and its border art,
+ * nothing else. Its sidebar changes are in the assistant's Recent changes (ASSISTANT_ACTION_SETTINGS).
+ */
+const THEME_SETTINGS = ["theme", "themeDecor"] as const;
 
 const BASIC_THEMES: RaftThemeId[] = ["raft", "boring"];
 const AVATAR_THEMES: RaftThemeId[] = ["bots", "critters", "space", "desk", "food", "quest", "weather", "plants", "spooky"];
@@ -172,7 +174,7 @@ export default function ServerThemeSection() {
         aria-label={formatMessage({ id: "settings.tabs.theme" })}
         data-testid="server-theme-picker"
       >
-        {renderGroup("settings.theme.groupBasics", <Palette size={16} />, BASIC_THEMES, formatMessage({ id: "settings.theme.description" }, { serverName: server.name }))}
+        {renderGroup("settings.theme.groupBasics", <Palette size={16} />, BASIC_THEMES, formatMessage({ id: "settings.theme.description" }))}
         {renderGroup("settings.theme.groupAvatars", <Smile size={16} />, AVATAR_THEMES)}
       </RadioGroup>
       <ListRowGroup>

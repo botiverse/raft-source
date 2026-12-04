@@ -69,9 +69,8 @@ export function SetupDesktopDownload({ offer }: { offer: DesktopFirstOffer }) {
           {formatMessage({ id: "onboarding.computerRuntime.desktopWaiting" })}
         </p>
       ) : null}
-      <Text.Sans size="caption" variant="muted" className="block">
-        {formatMessage({ id: "onboarding.computerRuntime.commandHint" })}
-        <TextLink onClick={offer.useCommand} className="ml-1" data-testid="onboarding-desktop-download-use-command">
+      <Text.Sans size="caption" className="block">
+        <TextLink onClick={offer.useCommand} data-testid="onboarding-desktop-download-use-command">
           {formatMessage({ id: "onboarding.computerRuntime.commandOpen" })}
         </TextLink>
       </Text.Sans>

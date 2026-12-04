@@ -45,15 +45,17 @@ import { loadOarRuntime } from "../oarLoader";
  * HOME. Where the SDK is absent (a single-file build) the load throws: folder
  * scan.
  *
- * Antigravity's (OAR 0.113+) runs `agy models` to check the sign-in, then
- * `agy --print=/skills` in the workspace: agy's own list, built-in skills and
- * its `disable-slash-command` filter included. It gets the launch's
- * environment (drivers/antigravity.ts ANTIGRAVITY_ENV_OVERRIDES, as
- * the model listing does): no SSH variables, so agy reads the sign-in its
- * agents run on, plus the agent's env vars; and the same workspace, whose
- * `.agents` config the agent's sessions read too. OAR refuses a HOME that is
- * not agy's default (`scope_unavailable`): then nothing is listed. Raft has
- * no other source for it: OAR's list is the list.
+ * Antigravity's (OAR 0.137.0+, #oar-raft:#71) reads local skill files directly
+ * on Linux/macOS (`>= 1.5.10`, including `~/.agents/skills` for `>= 1.5.16`)
+ * with zero subprocesses or model requests; unsupported installations/versions
+ * return `print_mode_disabled` because Raft does not pass `allowPrintMode: true`
+ * for background skills inventory reads. It gets the launch's environment
+ * (drivers/antigravity.ts ANTIGRAVITY_ENV_OVERRIDES, as the model listing does):
+ * no SSH variables, so agy reads the sign-in its agents run on, plus the
+ * agent's env vars; and the same workspace, whose `.agents` config the agent's
+ * sessions read too. OAR refuses a HOME that is not agy's default
+ * (`scope_unavailable`): then nothing is listed. Raft has no other source for
+ * it: OAR's list is the list.
  * The other readers OAR 0.113 added (Devin, DSH, Factory) start a native
  * process in the workspace, so they join only with their launch's isolation
  * here.
@@ -111,8 +113,12 @@ export type OarSkillsLaunchEnv = (
 
 export const defaultLaunchEnv: OarSkillsLaunchEnv = (runtime, installation, slockHome, agentEnv) => {
   if (runtime === "antigravity") {
-    // As a launch: agy keeps a separate sign-in under SSH, which its agents never read.
-    return { NO_COLOR: "1", ...Object.fromEntries(Object.keys(ANTIGRAVITY_ENV_OVERRIDES).map((name) => [name, null])) };
+    // As a launch: agy keeps a separate sign-in under SSH, which its agents never read,
+    // and AGY_CLI_DISABLE_AUTO_UPDATE=true suppresses Windows --bg-updater console flashes.
+    return {
+      NO_COLOR: "1",
+      ...Object.fromEntries(Object.entries(ANTIGRAVITY_ENV_OVERRIDES).map(([name, value]) => [name, value ?? null])),
+    };
   }
   if (runtime === "cursor") {
     const env = cursorAuthEnv(agentEnv);

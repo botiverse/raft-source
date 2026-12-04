@@ -9,6 +9,7 @@ import type { Channel } from "../src/store/channelStore";
 import { useServerStore } from "../src/store/serverStore";
 import { useThreadStore } from "../src/store/threadStore";
 import { notePageLocation, pageLandingAt, resetPageLandingForTests } from "../src/utils/pageLanding";
+import { __resetMessageNotFoundTraceForTest, __setMessageNotFoundEmitterForTest, reportMessageNotFound } from "../src/utils/messageNotFoundTrace";
 
 // A task message's Copy link (the mobile app's, Saved's) is
 // `/channel/<task conversation>?msg=…`. Opened, it showed the bare `#task-…`
@@ -33,11 +34,25 @@ function LocationProbe() {
 /** ChannelRoute's shape: the redirect, else the channel page. */
 function ChannelRouteHarness() {
   const { channelId } = useParams<{ channelId: string }>();
-  const toTask = useTaskConversationRedirect(channelId);
-  if (toTask) return null;
+  const toSubConversation = useTaskConversationRedirect(channelId);
+  if (toSubConversation) return null;
   // ChannelById: with the row in the store, it would show the conversation's page.
-  if (channelId === "ch-task-7" && useChannelStore.getState().channels.some((c) => c.id === channelId)) pageRendered = true;
+  if ((channelId === "ch-task-7" || channelId === "ch-thread-9") && useChannelStore.getState().channels.some((c) => c.id === channelId)) {
+    pageRendered = true;
+  }
   return null;
+}
+
+function threadConversationRow(parentChannelId: string, parentMessageId: string): Channel {
+  return {
+    id: "ch-thread-9",
+    name: "thread-fc8d488f",
+    description: null,
+    type: "thread",
+    createdAt: "2026-11-14T03:00:00.000Z",
+    parentChannelId,
+    parentMessageId,
+  } as unknown as Channel;
 }
 
 function taskConversationRow(parentChannelId: string): Channel {
@@ -138,4 +153,66 @@ test("an ordinary channel's link stays on its page", async () => {
   );
   assert.equal(shown, "/s/raft/channel/ch-general?msg=msg-1");
   assert.equal(useThreadStore.getState().taskModal == null, true);
+});
+
+async function openThreadLink(url: string, parentChannelId: string, parentMessageId: string) {
+  render(
+    <MemoryRouter initialEntries={["/s/raft/saved", url]} initialIndex={1}>
+      <Routes>
+        <Route path="/s/raft/channel/:channelId" element={<ChannelRouteHarness />} />
+        <Route path="/s/raft/dm/:dmId" element={null} />
+        <Route path="*" element={null} />
+      </Routes>
+      <LocationProbe />
+    </MemoryRouter>,
+  );
+  await act(async () => {
+    useChannelStore.setState((s) => ({ channels: [...s.channels, threadConversationRow(parentChannelId, parentMessageId)] }));
+  });
+}
+
+test("a thread channel opened as /channel/<threadId>?msg= redirects to its parent channel with thread panel open (replace)", async () => {
+  await openThreadLink("/s/raft/channel/ch-thread-9?msg=reply-5", "ch-general", "parent-1");
+  assert.equal(shown.startsWith("/s/raft/channel/ch-general?"), true, `ended on ${shown}`);
+  const params = new URLSearchParams(shown.split("?")[1]);
+  assert.equal(params.get("thread"), "ch-general:parent-1");
+  assert.equal(params.get("msg"), "reply-5");
+  assert.equal(navigationType, "REPLACE");
+  assert.equal(pageRendered, false, "the bare thread sub-conversation page is never rendered");
+});
+
+test("a thread channel opened without ?msg= redirects anchored to its parent message", async () => {
+  await openThreadLink("/s/raft/channel/ch-thread-9", "ch-general", "parent-1");
+  assert.equal(shown.startsWith("/s/raft/channel/ch-general?"), true, `ended on ${shown}`);
+  const params = new URLSearchParams(shown.split("?")[1]);
+  assert.equal(params.get("thread"), "ch-general:parent-1");
+  assert.equal(params.get("msg"), "parent-1");
+  assert.equal(navigationType, "REPLACE");
+  assert.equal(pageRendered, false);
+});
+
+test("a DM thread channel redirects over its parent DM", async () => {
+  await openThreadLink("/s/raft/channel/ch-thread-9?msg=reply-8", "dm-1", "dm-parent-1");
+  assert.equal(shown.startsWith("/s/raft/dm/dm-1?"), true, `ended on ${shown}`);
+  const params = new URLSearchParams(shown.split("?")[1]);
+  assert.equal(params.get("thread"), "dm-1:dm-parent-1");
+  assert.equal(params.get("msg"), "reply-8");
+  assert.equal(navigationType, "REPLACE");
+  assert.equal(pageRendered, false);
+});
+
+test("the redirect is no person's ask: a not-found after it is not counted as one (bug #555)", async () => {
+  __resetMessageNotFoundTraceForTest();
+  const triggers: unknown[] = [];
+  __setMessageNotFoundEmitterForTest((_name, attrs) => triggers.push(attrs.trigger));
+  try {
+    await openThreadLink("/s/raft/channel/ch-thread-9?msg=reply-5", "ch-general", "parent-1");
+    reportMessageNotFound({ surface: "thread_focus", messageId: "reply-5", shown: true });
+    assert.equal(triggers.length, 1);
+    assert.notEqual(triggers[0], "thread_focus", "the redirect noted no open intent");
+    assert.notEqual(triggers[0], "user_link");
+  } finally {
+    __setMessageNotFoundEmitterForTest(null);
+    __resetMessageNotFoundTraceForTest();
+  }
 });

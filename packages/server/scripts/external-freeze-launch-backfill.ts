@@ -2,10 +2,10 @@
 /**
  * One-off launch backfill for the free plan's external channel freeze
  * (services/externalChannelFreezeService.ts). Run by a person, once, at the
- * launch of external_channels_v1 freezing.
+ * launch of external channel freezing.
  *
  * Every free server that is in more than one external channel now, counted
- * exactly as the reconcile counts but with the flag ignored, gets a
+ * exactly as the reconcile counts, gets a
  * server_external_freezes row with freeze_at = launch-at + 14 days (a server
  * that already has a row keeps it). Then it writes the
  * external_freeze_launch_backfill marker: until that row exists, no

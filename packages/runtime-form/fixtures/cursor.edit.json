@@ -41,7 +41,7 @@
     "localization": {
       "model": {
         "label": "Model",
-        "hint": "Models available from this computer's Cursor CLI. You can also type a model ID."
+        "hint": "Models Cursor can use on this computer. You can also type a model ID."
       },
       "envVars": {
         "label": "Environment Variables",

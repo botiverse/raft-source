@@ -64,6 +64,8 @@ export interface ServerTaskBoardFilters {
   completedSince?: string;
   /** An instant (ISO with offset). */
   createdSince?: string;
+  /** Optional: ask `/tasks/server/counts` to include `我的` section totals in the same response. */
+  mineDoneSince?: string;
   /** The search field's words (trimmed; empty is no search). */
   query?: string;
 }
@@ -82,9 +84,17 @@ export interface ServerTaskPage {
   nextCursor: string | null;
 }
 
+export interface ServerTaskMineCounts {
+  assigned: number;
+  created: number;
+  from_my_message: number;
+}
+
 export interface ServerTaskCounts {
   statuses: Record<BoardStatus, number>;
   relations: Record<ServerTaskRelation, number>;
+  /** Present when the counts request passed `mine_done_since` and the server supports it. */
+  mine?: ServerTaskMineCounts;
 }
 
 /** The query string of the filters, in a stable order (it doubles as a cache key). */
@@ -103,6 +113,7 @@ export function serverTaskFilterParams(filters: ServerTaskBoardFilters): URLSear
   if (filters.relation) params.set("relation", filters.relation);
   if (filters.completedSince) params.set("completed_since", filters.completedSince);
   if (filters.createdSince) params.set("created_since", filters.createdSince);
+  if (filters.mineDoneSince) params.set("mine_done_since", filters.mineDoneSince);
   if (filters.query) params.set("q", filters.query);
   return params;
 }
@@ -128,9 +139,20 @@ function count(value: unknown): number {
 
 /** The counts response, read field by field (a missing number is 0). */
 export function readServerTaskCounts(data: unknown): ServerTaskCounts {
-  const body = (data ?? {}) as { counts?: Record<string, unknown>; relations?: Record<string, unknown> };
+  const body = (data ?? {}) as {
+    counts?: Record<string, unknown>;
+    relations?: Record<string, unknown>;
+    mine?: Record<string, unknown>;
+  };
   const statuses = body.counts ?? {};
   const relations = body.relations ?? {};
+  const mine = body.mine && typeof body.mine === "object"
+    ? {
+        assigned: count(body.mine.assigned),
+        created: count(body.mine.created),
+        from_my_message: count(body.mine.from_my_message),
+      }
+    : undefined;
   return {
     statuses: {
       backlog: count(statuses.backlog),
@@ -144,6 +166,7 @@ export function readServerTaskCounts(data: unknown): ServerTaskCounts {
       created_by_me: count(relations.created_by_me),
       from_my_message: count(relations.from_my_message),
     },
+    ...(mine ? { mine } : {}),
   };
 }
 

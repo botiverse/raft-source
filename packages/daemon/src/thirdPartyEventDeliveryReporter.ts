@@ -25,6 +25,7 @@ const RETRY_MAX_MS = 5 * 60_000;
 
 export type ThirdPartyEventDeliveryReportTarget = {
   serverUrl: string;
+  /** The launch's key (the fetch sends its current one: runnerCredentialRenewal.ts). */
   apiKey: string;
 };
 
@@ -41,6 +42,8 @@ type AgentReportState = {
   inFlight: boolean;
   timer: ReturnType<typeof setTimeout> | null;
   failures: number;
+  /** Until when a 429's Retry-After holds: a new report waits for the scheduled retry instead of flushing at once. */
+  blockedUntilMs: number;
 };
 
 export type ThirdPartyEventDeliveryReporter = {
@@ -52,7 +55,8 @@ export type ThirdPartyEventDeliveryReporter = {
 export function createThirdPartyEventDeliveryReporter(deps: {
   /** The agent's current server credential; null while it has no live registration. */
   resolveTarget(agentId: string): ThirdPartyEventDeliveryReportTarget | null;
-  fetch(url: URL, init: RequestInit): Promise<Response>;
+  /** Sends with `apiKey`'s current key; a key the server refused for good is answered locally (fetchWithRunnerCredential). */
+  fetch(url: URL, init: RequestInit, apiKey: string): Promise<Response>;
   retryBaseMs: () => number;
   onOutcome?(outcome: ThirdPartyEventDeliveryReportOutcome): void;
 }): ThirdPartyEventDeliveryReporter {
@@ -61,16 +65,17 @@ export function createThirdPartyEventDeliveryReporter(deps: {
   const stateFor = (agentId: string): AgentReportState => {
     let state = states.get(agentId);
     if (!state) {
-      state = { pending: new Set(), inFlight: false, timer: null, failures: 0 };
+      state = { pending: new Set(), inFlight: false, timer: null, failures: 0, blockedUntilMs: 0 };
       states.set(agentId, state);
     }
     return state;
   };
 
-  const scheduleRetry = (agentId: string, state: AgentReportState): void => {
+  const scheduleRetry = (agentId: string, state: AgentReportState, minDelayMs = 0): void => {
     if (state.timer) return;
     state.failures += 1;
-    const delay = Math.min(deps.retryBaseMs() * 2 ** (state.failures - 1), RETRY_MAX_MS);
+    // A 429's Retry-After is waited out even past the backoff's ceiling (#proj-o11y:#47).
+    const delay = Math.max(Math.min(deps.retryBaseMs() * 2 ** (state.failures - 1), RETRY_MAX_MS), minDelayMs);
     state.timer = setTimeout(() => {
       state.timer = null;
       void flush(agentId);
@@ -90,6 +95,7 @@ export function createThirdPartyEventDeliveryReporter(deps: {
     const batch = [...state.pending].slice(0, THIRD_PARTY_EVENT_DELIVERED_REPORT_MAX_IDS);
     state.inFlight = true;
     let httpStatus: number | undefined;
+    let retryAfterMs = 0;
     try {
       const res = await deps.fetch(new URL(REPORT_PATH, target.serverUrl), {
         method: "POST",
@@ -100,8 +106,9 @@ export function createThirdPartyEventDeliveryReporter(deps: {
           "X-Raft-Client": "daemon",
         },
         body: JSON.stringify({ eventIds: batch }),
-      });
+      }, target.apiKey);
       httpStatus = res.status;
+      if (res.status === 429) retryAfterMs = retryAfterHeaderMs(res.headers.get("retry-after"));
       await res.arrayBuffer().catch(() => undefined);
     } catch {
       httpStatus = undefined;
@@ -113,16 +120,18 @@ export function createThirdPartyEventDeliveryReporter(deps: {
       for (const id of batch) state.pending.delete(id);
       state.failures = 0;
       deps.onOutcome?.({ agentId, outcome: "reported", eventCount: batch.length, httpStatus, pendingCount: state.pending.size });
-    } else if (httpStatus === 400) {
+    } else if (httpStatus === 400) { // refusal-ok: a 400 is the batch itself (malformed ids); no code makes it retryable
       // The server will never accept this batch; retrying it would pin the
       // queue. Its events stay `delivering` and are re-delivered once.
       for (const id of batch) state.pending.delete(id);
       deps.onOutcome?.({ agentId, outcome: "rejected", eventCount: batch.length, httpStatus, pendingCount: state.pending.size });
     } else {
-      scheduleRetry(agentId, state);
+      scheduleRetry(agentId, state, retryAfterMs);
+      state.blockedUntilMs = retryAfterMs > 0 ? Date.now() + retryAfterMs : 0;
       deps.onOutcome?.({ agentId, outcome: "retry_scheduled", eventCount: batch.length, httpStatus, pendingCount: state.pending.size });
       return;
     }
+    state.blockedUntilMs = 0;
     if (state.pending.size > 0 && !state.timer) void flush(agentId);
   };
 
@@ -141,7 +150,9 @@ export function createThirdPartyEventDeliveryReporter(deps: {
       if (dropped > 0) {
         deps.onOutcome?.({ agentId, outcome: "pending_overflow", eventCount: dropped, pendingCount: state.pending.size });
       }
-      // A new report is also the retry trigger for anything still pending.
+      // A new report is also the retry trigger for anything still pending,
+      // except while the server asked to wait (429 Retry-After).
+      if (state.timer && Date.now() < state.blockedUntilMs) return;
       if (state.timer) {
         clearTimeout(state.timer);
         state.timer = null;
@@ -158,6 +169,13 @@ export function createThirdPartyEventDeliveryReporter(deps: {
       states.clear();
     },
   };
+}
+
+/** A Retry-After in seconds as ms (0 when absent or not a number of seconds). */
+function retryAfterHeaderMs(header: string | null): number {
+  if (!header) return 0;
+  const seconds = Number(header);
+  return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 0;
 }
 
 /** Third-party event ids carried by an `/events` response body's `events`. */

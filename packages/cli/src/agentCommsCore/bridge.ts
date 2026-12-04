@@ -26,6 +26,7 @@ import {
 
 import type { AgentContext } from "../auth/env";
 import { resolveProfileDir } from "../auth/env";
+import { isAgentCredentialRefusal } from "../core/apiFailure";
 
 export const AGENT_COMMS_PROTOCOL_VERSION = "agent-comms-core.v1";
 export const AGENT_PROOF_SCHEMA_VERSION = "agent-proof.v1";
@@ -550,6 +551,9 @@ async function drainAndForwardActivity(input: {
       dropped: normalizeNonNegativeInteger(drained.dropped),
     });
   } catch (err) {
+    // A refused agent key: every later request would be refused the same
+    // way, so stop the bridge (exit 77) instead of reporting and going on.
+    if (isAgentCredentialRefusal(err)) throw err;
     return activityDrainEvent(input.identity, input.now, {
       outcome: "failed",
       drainedCount: drained.events.length,

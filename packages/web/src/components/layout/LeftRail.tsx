@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isHostShell } from "../../embed";
 import { useIntl } from "react-intl";
 import {
@@ -14,6 +14,11 @@ import {
   Users,
   ListTodo,
 } from "lucide-react";
+import { loadArtifactsDashboard } from "../../apps/artifacts";
+import { loadTasksPage } from "../task/tasksPage/tasksPageChunk";
+import { loadComputersRack } from "../../features/computer/computersRackChunk";
+import { loadMembersPage } from "../../features/members/membersPageChunk";
+import { loadThreadsInbox } from "../../features/thread/threadsInboxChunk";
 import { useFeedbackUnread } from "../../feedback/useFeedbackUnread";
 import { useAuthStore } from "../../store/authStore";
 import { useServerStore } from "../../store/serverStore";
@@ -51,19 +56,27 @@ import {
   AppRailNav,
   AppRailRoot,
   AppShellSidebarTrigger,
+  DropdownMenu,
+  DropdownMenuTrigger,
   Popover,
   PopoverTrigger,
 } from "@botiverse/raft-ui";
 import { MessageIcon, ArtifactIcon } from "@botiverse/ricons";
 import Tooltip from "../ui/Tooltip";
 import { labelWithShortcut } from "../ui/LabelWithShortcut";
-import { HelpMenu } from "./HelpMenu";
 import { HELP_MENU_TRIGGER_ID } from "../../features/keyboard-shortcuts/shortcutHelpStore";
-import { useFirstScreenDone } from "../../boot/deferredUi";
+import { lazyDeferred, useFirstScreenDone } from "../../boot/deferredUi";
+
+const HelpMenu = lazyDeferred(() => import("./HelpMenu").then((mod) => ({ default: mod.HelpMenu })));
 import NotificationTrigger, { PendingNotificationTrigger } from "./NotificationTrigger";
 import { useShellPending } from "./shellPending";
+import { RailPlacesNav } from "./RailPlacesNav";
 import { SortableRailTabs } from "./SortableRailTabs";
-import type { RailTab, RailTabDrag } from "./SortableRailTabs";
+import { useRailPlacesOn } from "./railPlaces";
+import { useRailDragging } from "./railDrag";
+import { useRailPlaceUnavailableOn } from "../../store/railPlacesStore";
+import type { RailBuiltInTab } from "./RailPlacesNav";
+import type { RailBuiltInPlaceId } from "@botiverse/raft-shared";
 import { hasChatAttentionUnread, selectChatAttentionChannelIds } from "../../utils/chatAttentionUnread";
 import { useShallow } from "zustand/react/shallow";
 import { useShortcutBinding } from "../../features/shortcuts/useShortcutBinding";
@@ -124,6 +137,8 @@ export function LeftRail({ hidden, topBar = false, sidebarToggle = null, publicP
   const { formatMessage } = useIntl();
   // A server still being resolved: the rail draws, but asks for and marks nothing.
   const pending = useShellPending();
+  // While a place is dragged no rail tooltip shows (railDrag).
+  const railDragging = useRailDragging();
   // Read once the first screen is done (boot/deferredUi).
   const firstScreenDone = useFirstScreenDone();
   const feedbackUnread = useFeedbackUnread(!hidden && !publicProjection && !pending && firstScreenDone);
@@ -174,8 +189,13 @@ export function LeftRail({ hidden, topBar = false, sidebarToggle = null, publicP
   // A Guest has no sidebar, so no Saved row in it (shellRouteLayout): its
   // Saved list has a rail entry of its own, selected on the Saved page in
   // place of Chat. A member's Saved stays the Chat sidebar's row.
-  const guestSavedActive = isGuest && savedPage;
-  const chatActive = railMode === "chat" && !guestSavedActive;
+  // An App's place that isn't usable any more covers the main area with its
+  // empty state (RailPlaceUnavailable): the page under it isn't what is on
+  // screen, so no rail item is selected while it shows.
+  const unavailableShown = useRailPlaceUnavailableOn(server?.id);
+  const selectedMode: RailMode | null = unavailableShown ? null : railMode;
+  const guestSavedActive = isGuest && savedPage && !unavailableShown;
+  const chatActive = selectedMode === "chat" && !guestSavedActive;
   const openGuestSaved = useCallback(() => {
     trackNavEntrySelected("saved", "rail", guestSavedActive);
     nav.toSaved();
@@ -190,9 +210,17 @@ export function LeftRail({ hidden, topBar = false, sidebarToggle = null, publicP
   // the assistant API answers, as last time here, so the icon does not land late.
   const showAssistant = useRememberedAssistantShown({ ask: !pending });
   const showArtifacts = useArtifactsRailShown(pending);
+  // The person's places (rail_places_v0): off, or while the flag loads, the
+  // rail of v1.38.3 (SortableRailTabs: every tab in the account's order).
+  const railPlacesOn = useRailPlacesOn({ pending, prefetch: false });
 
   const [showServerMenu, setShowServerMenu] = useState(false);
   const [showHelpMenu, setShowHelpMenu] = useState(false);
+  const [helpMenuMounted, setHelpMenuMounted] = useState(false);
+  const handleHelpMenuOpenChange = useCallback((nextOpen: boolean) => {
+    if (nextOpen) setHelpMenuMounted(true);
+    setShowHelpMenu(nextOpen);
+  }, []);
   // Single source of truth: the store owns the cross-server unread summary.
   const serverUnreadCounts = useServerStore((s) => s.serverUnreadCounts);
   const loadServerUnreadSummary = useServerStore((s) => s.loadServerUnreadSummary);
@@ -272,7 +300,7 @@ export function LeftRail({ hidden, topBar = false, sidebarToggle = null, publicP
   const railHeaderRef = useRef<HTMLDivElement | null>(null);
   const closeHelpMenu = useCallback(() => setShowHelpMenu(false), []);
   const railModeSelectors = useMemo(() => {
-    const select = (mode: Exclude<RailMode, "activity">) => () => {
+    const select = (mode: Exclude<RailMode, "activity" | "app">) => () => {
       trackNavEntrySelected(mode === "chat" ? "home" : mode, "rail", currentMode === mode);
       selectRailMode(mode);
     };
@@ -294,88 +322,67 @@ export function LeftRail({ hidden, topBar = false, sidebarToggle = null, publicP
     trackNavEntrySelected("activity", "rail", currentMode === "activity");
     selectRailMode("activity");
   }, [currentMode, selectRailMode]);
-  // The navigation tabs this person can see, in no particular order:
-  // SortableRailTabs lays them out in the person's saved order.
-  const railTabs = useMemo<RailTab[]>(() => {
-    const tab = (id: RailTab["id"], label: string, button: (drag: RailTabDrag) => React.ReactNode): RailTab => ({ id, label, render: button });
-    const tabs: RailTab[] = [];
+  // The fixed tab (Search, without the top bar), and the built-in places this
+  // person can see (flags, a guest's; Chat and Activity always): RailPlacesNav
+  // lays the places out in the person's own order on this server, the rest in
+  // More.
+  const { fixedTabs, builtInPlaces, accountOrderTabs } = useMemo(() => {
+    const fixed: RailBuiltInTab[] = [];
     if (!topBar) {
-      const label = formatMessage({ id: "layout.leftRail.tabSearch" });
-      tabs.push(tab("search", label, ({ dragProps, guardClick }) => (
-        <RailTabButton {...dragProps} icon={<Search size={18} />} label={label} active={railMode === "search"} onClick={guardClick(railModeSelectors.search)} testId="left-rail-tab-search" />
-      )));
+      fixed.push({ id: "search", label: formatMessage({ id: "layout.leftRail.tabSearch" }), icon: <Search size={18} />, active: selectedMode === "search", onSelect: railModeSelectors.search, testId: "left-rail-tab-search" });
     }
-    const chatLabel = formatMessage({ id: "layout.leftRail.tabChat" });
-    tabs.push(tab("chat", chatLabel, ({ dragProps, guardClick }) => (
-      <RailTabButton {...dragProps} icon={<MessageIcon width={18} height={18} />} label={chatLabel} active={chatActive} onClick={guardClick(railModeSelectors.chat)} showDot={hasChatUnread} dotInactiveOnly testId="left-rail-tab-chat" />
-    )));
-    const activityLabel = formatMessage({ id: "layout.leftRail.tabActivity" });
-    tabs.push(tab("activity", activityLabel, ({ dragProps, guardClick }) => (
-      <RailTabButton
-        {...dragProps}
-        icon={<Activity size={18} />}
-        label={activityLabel}
-        active={railMode === "activity"}
-        showDot={hasActivityUnread}
-        dotInactiveOnly
-        onClick={guardClick(handleClassicActivityClick)}
-        onDoubleClick={focusFirstUnreadActivity}
-        testId="left-rail-tab-activity"
-      />
-    )));
-    const tasksLabel = formatMessage({ id: "layout.leftRail.tabTasks" });
-    tabs.push(tab("tasks", tasksLabel, ({ dragProps, guardClick }) => (
-      <RailTabButton {...dragProps} icon={<ListTodo size={18} />} label={tasksLabel} active={railMode === "tasks"} onClick={guardClick(railModeSelectors.tasks)} testId="left-rail-tab-tasks" />
-    )));
+    const places: Partial<Record<RailBuiltInPlaceId, RailBuiltInTab>> = {};
+    places.chat = { id: "chat", label: formatMessage({ id: "layout.leftRail.tabChat" }), icon: <MessageIcon width={18} height={18} />, active: chatActive, showDot: hasChatUnread, onSelect: railModeSelectors.chat, testId: "left-rail-tab-chat" };
+    places.activity = {
+      id: "activity",
+      label: formatMessage({ id: "layout.leftRail.tabActivity" }),
+      icon: <Activity size={18} />,
+      active: selectedMode === "activity",
+      showDot: hasActivityUnread,
+      onSelect: handleClassicActivityClick,
+      onDoubleClick: focusFirstUnreadActivity,
+      warm: loadThreadsInbox,
+      testId: "left-rail-tab-activity",
+    };
+    places.tasks = { id: "tasks", label: formatMessage({ id: "layout.leftRail.tabTasks" }), icon: <ListTodo size={18} />, active: selectedMode === "tasks", onSelect: railModeSelectors.tasks, warm: loadTasksPage, testId: "left-rail-tab-tasks" };
     if (showArtifacts) {
-      const artifactsLabel = formatMessage({ id: "layout.leftRail.tabArtifacts" });
-      tabs.push(tab("artifacts", artifactsLabel, ({ dragProps, guardClick }) => (
-        <RailTabButton {...dragProps} icon={<ArtifactIcon width={18} height={18} />} label={artifactsLabel} active={railMode === "artifacts"} onClick={guardClick(railModeSelectors.artifacts)} testId="left-rail-tab-artifacts" />
-      )));
+      places.artifacts = { id: "artifacts", label: formatMessage({ id: "layout.leftRail.tabArtifacts" }), icon: <ArtifactIcon width={18} height={18} />, active: selectedMode === "artifacts", onSelect: railModeSelectors.artifacts, warm: loadArtifactsDashboard, testId: "left-rail-tab-artifacts" };
     }
     if (!isGuest) {
-      const membersLabel = formatMessage({ id: "layout.leftRail.tabMembers" });
-      tabs.push(tab("members", membersLabel, ({ dragProps, guardClick }) => (
-        <RailTabButton {...dragProps} icon={<Users size={18} />} label={membersLabel} active={railMode === "members"} onClick={guardClick(railModeSelectors.members)} testId="left-rail-tab-members" />
-      )));
-      const computersLabel = formatMessage({ id: "layout.leftRail.tabComputers" });
-      tabs.push(tab("computers", computersLabel, ({ dragProps, guardClick }) => (
-        <RailTabButton
-          {...dragProps}
-          icon={<Monitor size={18} />}
-          label={computersLabel}
-          active={railMode === "computers"}
-          showDot={showComputerAttentionDot}
-          dotInactiveOnly
-          dotTooltip={computerAttentionTooltip}
-          onClick={guardClick(railModeSelectors.computers)}
-          testId="left-rail-tab-computers"
-        />
-      )));
-      // The server's Apps, after Computers; guests have none (#proj-apps task #22).
-      const appsLabel = formatMessage({ id: "apps.page.title" });
-      tabs.push(tab("apps", appsLabel, ({ dragProps, guardClick }) => (
-        <RailTabButton
-          {...dragProps}
-          icon={<Blocks size={18} />}
-          label={appsLabel}
-          active={railMode === "apps"}
-          showDot={appsAttention.lit}
-          dotInactiveOnly
-          dotTooltip={appsAttention.lit ? formatMessage({ id: "apps.page.needsReviewSummary" }) : undefined}
-          onClick={guardClick(railModeSelectors.apps)}
-          testId="left-rail-tab-apps"
-        />
-      )));
+      places.members = { id: "members", label: formatMessage({ id: "layout.leftRail.tabMembers" }), icon: <Users size={18} />, active: selectedMode === "members", onSelect: railModeSelectors.members, warm: loadMembersPage, testId: "left-rail-tab-members" };
+      places.computers = {
+        id: "computers",
+        label: formatMessage({ id: "layout.leftRail.tabComputers" }),
+        icon: <Monitor size={18} />,
+        active: selectedMode === "computers",
+        showDot: showComputerAttentionDot,
+        dotTooltip: computerAttentionTooltip,
+        onSelect: railModeSelectors.computers,
+        warm: loadComputersRack,
+        testId: "left-rail-tab-computers",
+      };
+      // The server's Apps page; guests have none (#proj-apps task #22).
+      places.apps = {
+        id: "apps",
+        label: formatMessage({ id: "apps.page.title" }),
+        icon: <Blocks size={18} />,
+        active: selectedMode === "apps",
+        showDot: appsAttention.lit,
+        dotTooltip: appsAttention.lit ? formatMessage({ id: "apps.page.needsReviewSummary" }) : undefined,
+        onSelect: railModeSelectors.apps,
+        testId: "left-rail-tab-apps",
+      };
     }
     if (showAssistant) {
-      const assistantLabel = formatMessage({ id: "layout.leftRail.tabAssistant" });
-      tabs.push(tab("assistant", assistantLabel, ({ dragProps, guardClick }) => (
-        <RailTabButton {...dragProps} icon={<OttieRailAvatar />} label={assistantLabel} active={railMode === "assistant"} onClick={guardClick(railModeSelectors.assistant)} testId="left-rail-tab-assistant" />
-      )));
+      places.assistant = { id: "assistant", label: formatMessage({ id: "layout.leftRail.tabAssistant" }), icon: <OttieRailAvatar />, active: selectedMode === "assistant", onSelect: railModeSelectors.assistant, testId: "left-rail-tab-assistant" };
     }
-    return tabs;
-  }, [appsAttention.lit, chatActive, computerAttentionTooltip, formatMessage, handleClassicActivityClick, hasActivityUnread, hasChatUnread, isGuest, railMode, railModeSelectors, showArtifacts, showAssistant, showComputerAttentionDot, topBar]);
+    return { fixedTabs: fixed, builtInPlaces: places, accountOrderTabs: [...fixed, ...Object.values(places)] };
+  }, [appsAttention.lit, chatActive, computerAttentionTooltip, formatMessage, handleClassicActivityClick, hasActivityUnread, hasChatUnread, isGuest, railModeSelectors, selectedMode, showArtifacts, showAssistant, showComputerAttentionDot, topBar]);
+  const guestSaved = isGuest ? (
+    <div className="relative flex justify-center">
+      <RailTabButton icon={<Bookmark size={18} />} label={formatMessage({ id: "layout.sidebar.saved" })} active={guestSavedActive} onClick={openGuestSaved} testId="left-rail-tab-saved" />
+    </div>
+  ) : null;
   const selectPublicChatMode = useCallback(() => publicProjection?.onSelectMode("chat"), [publicProjection]);
   const selectPublicSettingsMode = useCallback(() => publicProjection?.onSelectMode("settings"), [publicProjection]);
   const openPublicFeedback = useCallback(() => publicProjection?.onSelectSettingsTab("feedback"), [publicProjection]);
@@ -453,9 +460,9 @@ export function LeftRail({ hidden, topBar = false, sidebarToggle = null, publicP
         </AppRailNav>
         <AppRailFooter>
           {publicProjection.showHelp ? (
-            <Popover open={showHelpMenu} onOpenChange={setShowHelpMenu}>
+            <DropdownMenu open={showHelpMenu} onOpenChange={handleHelpMenuOpenChange}>
               <div className="relative flex h-11 w-full items-center justify-center">
-                <PopoverTrigger
+                <DropdownMenuTrigger
                   openOnHover
                   delay={0}
                   closeDelay={120}
@@ -473,17 +480,21 @@ export function LeftRail({ hidden, topBar = false, sidebarToggle = null, publicP
                     />
                   )}
                 />
-                <HelpMenu
-                  servers={servers}
-                  serverSlugOverride={publicProjection.server.slug}
-                  onClose={closeHelpMenu}
-                  showMobileAppBadge={showMobileAppBadge}
-                  onMobileAppOpened={dismissMobileAppBadge}
-                  onOpenFeedback={openPublicFeedback}
-                  onOpenMobileApp={openPublicMobileApp}
-                />
+                {helpMenuMounted ? (
+                  <Suspense fallback={null}>
+                    <HelpMenu
+                      servers={servers}
+                      serverSlugOverride={publicProjection.server.slug}
+                      onClose={closeHelpMenu}
+                      showMobileAppBadge={showMobileAppBadge}
+                      onMobileAppOpened={dismissMobileAppBadge}
+                      onOpenFeedback={openPublicFeedback}
+                      onOpenMobileApp={openPublicMobileApp}
+                    />
+                  </Suspense>
+                ) : null}
               </div>
-            </Popover>
+            </DropdownMenu>
           ) : null}
           <div className="flex h-11 w-full items-center justify-center">
             <RailTabButton
@@ -522,6 +533,7 @@ export function LeftRail({ hidden, topBar = false, sidebarToggle = null, publicP
       <AppRailHeader ref={railHeaderRef}>
         <Popover open={showServerMenu} onOpenChange={handleServerMenuOpenChange}>
           <Tooltip
+            disabled={railDragging}
             content={server?.name || formatMessage({ id: "layout.leftRail.serverFallbackName" })}
             contentProps={TOOLTIP_CONTENT_PROPS.right}
           >
@@ -575,17 +587,24 @@ export function LeftRail({ hidden, topBar = false, sidebarToggle = null, publicP
 
       {/* Rail buttons (middle). Mutually-exclusive — at most one is
           highlighted at a time. */}
-      <AppRailNav className="relative w-full">
-        <SortableRailTabs tabs={railTabs} />
-        {/* A Guest's Saved list (#triage:#551). Not one of the sortable tabs:
-            only a Guest has it, so it follows them rather than taking a place
-            in the account's one saved order (raft-shared RAIL_TAB_IDS). */}
-        {isGuest ? (
-          <div className="relative flex justify-center">
-            <RailTabButton icon={<Bookmark size={18} />} label={formatMessage({ id: "layout.sidebar.saved" })} active={guestSavedActive} onClick={openGuestSaved} testId="left-rail-tab-saved" />
-          </div>
-        ) : null}
+      {railPlacesOn ? (
+      <AppRailNav className="relative min-h-0 w-full overflow-hidden">
+        {/* A Guest's Saved list (#triage:#551) follows the places: not one of
+            them, since only a Guest has it (raft-shared RAIL_TAB_IDS). */}
+        <RailPlacesNav
+          fixed={fixedTabs}
+          builtIns={builtInPlaces}
+          trailingCount={isGuest ? 1 : 0}
+          trailing={guestSaved}
+        />
       </AppRailNav>
+      ) : (
+      // rail_places_v0 off: v1.38.3's tabs, all sortable, then a Guest's Saved.
+      <AppRailNav className="relative w-full">
+        <SortableRailTabs tabs={accountOrderTabs} />
+        {guestSaved}
+      </AppRailNav>
+      )}
 
       {/* Notification Center trigger — the permanent Bell sits above Help.
           Its pink dot is conditional, but the entry point and empty-state
@@ -604,10 +623,11 @@ export function LeftRail({ hidden, topBar = false, sidebarToggle = null, publicP
 
       {/* Each footer item is the bare 40px rail button: the footer's 6px gap
           spaces them like the items above (Raft DS › Rail). */}
-      <Popover open={showHelpMenu} onOpenChange={setShowHelpMenu}>
+      <DropdownMenu open={showHelpMenu} onOpenChange={handleHelpMenuOpenChange}>
         <div className="relative flex w-full justify-center">
-          <PopoverTrigger
-            openOnHover
+          <DropdownMenuTrigger
+            // Nothing opens on hover while a place is dragged (railDrag).
+            openOnHover={!railDragging}
             delay={0}
             closeDelay={120}
             render={(
@@ -625,19 +645,23 @@ export function LeftRail({ hidden, topBar = false, sidebarToggle = null, publicP
               />
             )}
           />
-          <HelpMenu
-            servers={servers}
-            onClose={closeHelpMenu}
-            showMobileAppBadge={showMobileAppBadge}
-            onMobileAppOpened={dismissMobileAppBadge}
-            keyboardShortcuts={!pending}
-          />
+          {helpMenuMounted ? (
+            <Suspense fallback={null}>
+              <HelpMenu
+                servers={servers}
+                onClose={closeHelpMenu}
+                showMobileAppBadge={showMobileAppBadge}
+                onMobileAppOpened={dismissMobileAppBadge}
+                keyboardShortcuts={!pending}
+              />
+            </Suspense>
+          ) : null}
         </div>
-      </Popover>
+      </DropdownMenu>
 
 
       <div className="flex w-full justify-center">
-        <RailTabButton icon={<Settings size={18} />} label={formatMessage({ id: "layout.leftRail.tabSettings" })} active={railMode === "settings"} onClick={railModeSelectors.settings} showDot={feedbackUnread > 0} dotTooltip={formatMessage({ id: "layout.systemNotifications.feedbackRepliesTitle" })} testId="left-rail-settings" />
+        <RailTabButton icon={<Settings size={18} />} label={formatMessage({ id: "layout.leftRail.tabSettings" })} active={selectedMode === "settings"} onClick={railModeSelectors.settings} showDot={feedbackUnread > 0} dotTooltip={formatMessage({ id: "layout.systemNotifications.feedbackRepliesTitle" })} testId="left-rail-settings" />
       </div>
       </AppRailFooter>
       </AppRailRoot>
@@ -653,11 +677,13 @@ export function LeftRail({ hidden, topBar = false, sidebarToggle = null, publicP
 function SidebarToggleRailItem({ column }: { column: SidebarSlotColumn }) {
   const { formatMessage } = useIntl();
   const sidebarHidden = useSidebarSlotHidden(column);
+  const dragging = useRailDragging();
   const label = formatMessage({ id: sidebarHidden ? "layout.leftRail.expandSidebar" : "layout.leftRail.collapseSidebar" });
   // The person's keys (the shortcuts panel); none set, the tooltip is the label alone.
   const shortcut = useShortcutBinding("sidebar");
   return (
     <Tooltip
+      disabled={dragging}
       content={shortcut.combos[0] ? labelWithShortcut(label, shortcut.combos[0], formatMessage) : label}
       contentProps={TOOLTIP_CONTENT_PROPS.right}
     >

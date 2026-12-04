@@ -23,15 +23,24 @@ import {
   raftOAuthScopeRequiresResource,
   APP_WHEN_TO_USE_MAX_CODE_POINTS,
   countAppWhenToUseCharacters,
+  AppProfileValidationError,
+  normalizeAppExamples,
+  normalizeAppPrivacyPolicyUrl,
+  normalizeAppSupportUrl,
   renderThirdPartyInertJson,
   renderThirdPartyInertText,
   type AgentAppEvent,
   validateServerSlugReferenceReason,
   type AgentInstalledAppCatalogEntry,
   type AppAgentAccess,
+  type AppAgentTurnedOff,
   marketplaceInstallBucket,
   type MarketplaceInstallBadge,
   APP_NAME_RESERVED_CODE,
+  APP_NAME_INVALID_CODE,
+  APP_NAME_NOT_ONE_LINE_MESSAGE,
+  AGENT_BODY_LINE_SEPARATOR,
+  replaceAgentLineBreaks,
   appNameReservedMessage,
   reservedAppNameBrand,
   AGENT_TOKEN_SIGNING_ALGS,
@@ -40,10 +49,28 @@ import {
   AGENT_TOKEN_TYPES,
   isAgentTokenType,
   type AgentTokenType,
+  APP_AGENT_EVENT_BODY_MAX_CHARS,
+  APP_AGENT_EVENT_OBJECT_TITLE_MAX_CHARS,
+  APP_AGENT_EVENT_TITLE_MAX_CHARS,
+  AppNotificationCategoriesInvalidError,
+  cutAppAgentEventLine,
+  isAppAgentEventRelation,
+  normalizeAppNotificationCategories,
+  removedAppNotificationCategoryIds,
+  type AppAgentEventObjectState,
+  type AppAgentEventRelation,
+  type AppNotificationCategory,
+  APP_AGENT_ACCESS_MODES,
+  isAppAgentAccessMode,
+  readAppAgentAccessMode,
+  knownAppNotificationGroups,
+  type AppAgentAccessMode,
+  type ServerRole,
 } from "@botiverse/raft-shared";
 import { appNoticeKinds, firstPartyAppOfSystemApp } from "../apps/firstPartyApps";
 import { getDb, type DatabaseExecutor, type DatabaseTransaction } from "../db/index";
 import { findAgentOwner } from "./computerAgents";
+import { tellAppsOfAgentAppAccessChange } from "./agentAppAccessChanges";
 import {
   agents,
   appBotBindings,
@@ -69,7 +96,8 @@ import {
   thirdPartyAgentEvents,
   users,
 } from "../db/schema";
-import { actorHasServerCapabilityInServer } from "../lib/actorPermissions";
+import { actorHasServerCapabilityInServer, actorRoleHasServerCapability, agentAppAccessActingAs, getActorServerRoleInServer } from "../lib/actorPermissions";
+import { mapWithConcurrency } from "../lib/mapWithConcurrency";
 import { RefusalError } from "../lib/refusal";
 import { getThumbnailUrl } from "../routes/attachments";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
@@ -78,6 +106,8 @@ import {
   type AppReviewRequestEmailInput,
 } from "./emailService";
 import { listedServerAgent } from "./agentMemberListPolicy";
+import { installationAgentAccessMode, lockAgentAppPair, rangeReachesAgent } from "./installAgentAccess";
+import { computeEffectiveAppOutboundAuthority } from "./appOutboundPermissionService";
 import { getCdnStorage, getStorage } from "./storageService";
 import { assertAppPermissionsMatch, currentAppPermissionSet, type ExpectedAppPermissions } from "./appPermissionExpectation";
 import { appPermissionUpdateInstallRows } from "./appNotificationManagementService";
@@ -91,6 +121,7 @@ import {
 } from "./appPromptTextService";
 import * as integrationAuditService from "./integrationAuditService";
 import { recordPersonOAuthClientUninstall } from "./oauthClientUninstalls";
+import { findAppInstallationRemoval, recordAppInstallationRemoval, type AppInstallationRemoval } from "./appInstallationRemovals";
 import { AppBotHandleConflictError, setInstallationBotGrant, withAppBotOffers, type AppBotOffer } from "./appBotIdentityService";
 import { filterReadableSystemAppEvents, partitionDeliverableSystemAppEvents } from "./systemAppDeliveryGuards";
 import {
@@ -168,6 +199,20 @@ export function __setOAuthServiceCreateClientObserverForTests(observer: (() => v
   createOAuthClientObserverForService = observer;
 }
 
+let beforeAgentAutoGrantForTests: (() => Promise<void>) | null = null;
+
+/**
+ * Runs between requestAgentAccess's unlocked decision to grant without a
+ * person and its locked re-check: a switch, revoke or range change committing
+ * there is the race the re-check closes (installedAppAgentAccess.api.test.ts).
+ */
+export function __setBeforeAgentAutoGrantForTests(hook: (() => Promise<void>) | null): void {
+  if (process.env.NODE_ENV !== "test") {
+    throw new Error("OAuth service observers are test-only");
+  }
+  beforeAgentAutoGrantForTests = hook;
+}
+
 export function __setOAuthServiceReviewEmailSenderForTests(
   sender: typeof sendAppReviewRequestEmail,
 ) {
@@ -215,6 +260,12 @@ export type OAuthClientRecord = {
   description: string | null;
   whenToUse: string | null;
   homepageUrl: string | null;
+  /** The App's privacy policy (https), or null. Developer-declared profile, written as saved. */
+  privacyPolicyUrl: string | null;
+  /** Where people get help: https or one mailto: address, or null. */
+  supportUrl: string | null;
+  /** Up to 3 one-line example requests ("Try asking"); empty when it gave none. */
+  examples: string[];
   returnUrl: string | null;
   agentManifestUrl: string | null;
   setupUrl: string | null;
@@ -234,6 +285,12 @@ export type OAuthClientRecord = {
   promptTextRevisionId: string | null;
   /** An edit waiting for marketplace review; its text is not live anywhere. */
   promptTextPendingRevisionId: string | null;
+  /**
+   * #proj-apps:#101: the kinds of agent events the App sends, deprecated ones
+   * included (an App detail lists listedAppNotificationCategories). Read-only
+   * everywhere but the App's own update paths.
+   */
+  notificationCategories: AppNotificationCategory[];
 };
 
 export type MarketplaceOAuthClientRecord = OAuthClientRecord & {
@@ -293,6 +350,8 @@ export type OAuthClientShareInvite = {
     appNotificationGroups: string[];
     /** The App's bot on the link's target Server, as the App lists show it; absent when the App ships none. */
     bot?: AppBotOffer;
+    /** Which agents the App suggests the installation opens to: the invite page's preselection. */
+    agentAccessDefault: AppAgentAccessMode;
   };
   link: OAuthClientShareLinkRecord;
   manageableServers: Array<{
@@ -378,6 +437,31 @@ export class OAuthInstallationSuspendedError extends Error {
   }
 }
 
+/**
+ * The App's own installation on that Server is gone (appInstallationRemovals.ts).
+ * Its message is the refusal's message before this existed (`Agent not
+ * found`, `access_denied`), so everything that reads the message (the
+ * lifecycle record, the audit's error code) is unchanged; the route adds
+ * `reason: installation_removed`.
+ */
+export class OAuthInstallationRemovedError extends Error {
+  constructor(readonly removal: AppInstallationRemoval, legacyMessage: string) {
+    super(legacyMessage);
+    this.name = "OAuthInstallationRemovedError";
+  }
+}
+
+/**
+ * The agent asked for by `agentId` is deleted, and the App once held a grant
+ * for it. Message as for an unknown agent (see OAuthInstallationRemovedError).
+ */
+export class OAuthAgentDeletedError extends Error {
+  constructor() {
+    super("Agent not found");
+    this.name = "OAuthAgentDeletedError";
+  }
+}
+
 /** Where a person approved a Login with Raft, when the approving client says so. */
 export const OAUTH_AUTHORIZATION_APPROVAL_SOURCES = ["desktop_browser"] as const;
 export type OAuthAuthorizationApprovalSource = (typeof OAUTH_AUTHORIZATION_APPROVAL_SOURCES)[number];
@@ -400,6 +484,21 @@ export function authorizationApprovalSource(value: unknown): OAuthAuthorizationA
  * One refusal for all three, with no reason, so it names no Server (RFC 079
  * §5.6, D4).
  */
+/**
+ * An App asked for an agent its installation does not reach: the installation
+ * is open to selected agents only and nobody turned this one on
+ * (#proj-apps:#102). `appSeesAgents`: the installation holds the `agent` group,
+ * so the App can list this Server's agents anyway and is told why (403
+ * `agent_not_selected`); any other App gets exactly the "Agent not found"
+ * answer, which tells it nothing about whether the agent exists.
+ */
+export class AgentNotSelectedError extends Error {
+  constructor(readonly appSeesAgents: boolean) {
+    super("Agent not selected for this App");
+    this.name = "AgentNotSelectedError";
+  }
+}
+
 export class OAuthAppNotAvailableError extends Error {
   constructor() {
     super("app_not_available");
@@ -554,6 +653,11 @@ const OAUTH_CLIENT_PUBLIC_COLUMNS = {
   updatedAt: oauthClients.updatedAt,
   promptTextRevisionId: oauthClients.textCurrentRevisionId,
   promptTextPendingRevisionId: oauthClients.textPendingRevisionId,
+  notificationCategories: oauthClients.notificationCategories,
+  // The App's profile (App detail v6), after the keys older Web builds read, so their order is unchanged.
+  privacyPolicyUrl: oauthClients.privacyPolicyUrl,
+  supportUrl: oauthClients.supportUrl,
+  examples: oauthClients.examples,
 };
 
 /**
@@ -565,6 +669,7 @@ const OAUTH_CLIENT_OWNER_COLUMNS = {
   ...OAUTH_CLIENT_PUBLIC_COLUMNS,
   agentTokenSigningAlg: oauthClients.agentTokenSigningAlg,
   agentTokenType: oauthClients.agentTokenType,
+  agentAccessDefault: oauthClients.agentAccessDefault,
 };
 
 const OAUTH_CLIENT_REVIEW_REQUEST_COLUMNS = {
@@ -778,7 +883,7 @@ export function accessTokenHasScope(token: { scopes: string[] | null | undefined
 export class ThirdPartyAgentEventValidationError extends Error {
   override readonly name = "ThirdPartyAgentEventValidationError";
 
-  constructor(readonly field: "kind" | "summary" | "externalEventId" | "payload" | "ttlSeconds" | "object" | "object.ref" | "object.conversation" | "delivery", message: string) {
+  constructor(readonly field: "kind" | "summary" | "body" | "title" | "relation" | "category" | "externalEventId" | "payload" | "ttlSeconds" | "object" | "object.ref" | "object.conversation" | "object.title" | "object.state" | "delivery", message: string) {
     super(message);
   }
 }
@@ -833,12 +938,24 @@ const THIRD_PARTY_EVENT_MAX_CONVERSATION_CHARS = 200;
  * receiving agent (and drops, with a warning, when that agent can't open it).
  * Absent or null: neither. Anything else malformed is refused.
  */
-export function normalizeThirdPartyEventObject(value: unknown): { objectRef: string | null; conversation: string | null } {
-  if (value === undefined || value === null) return { objectRef: null, conversation: null };
+export type NormalizedThirdPartyEventObject = {
+  objectRef: string | null;
+  conversation: string | null;
+  /** `object.title`, cut to APP_AGENT_EVENT_OBJECT_TITLE_MAX_CHARS; only with a ref (D7: the catch-all item is no Topic). */
+  title: string | null;
+  titleTruncated: boolean;
+  /** `object.state`: `closed` or null; only with a ref. */
+  state: AppAgentEventObjectState | null;
+  /** What the answer tells the App about title and state (never a refusal). */
+  warnings: string[];
+};
+
+export function normalizeThirdPartyEventObject(value: unknown): NormalizedThirdPartyEventObject {
+  if (value === undefined || value === null) return { objectRef: null, conversation: null, title: null, titleTruncated: false, state: null, warnings: [] };
   if (typeof value !== "object" || Array.isArray(value)) {
     throw new ThirdPartyAgentEventValidationError("object", "object must be an object with ref and/or conversation");
   }
-  const { ref, conversation } = value as Record<string, unknown>;
+  const { ref, conversation, title: rawTitle, state: rawState } = value as Record<string, unknown>;
   let objectRef: string | null = null;
   if (ref !== undefined && ref !== null) {
     const trimmed = typeof ref === "string" ? ref.trim() : null;
@@ -859,7 +976,149 @@ export function normalizeThirdPartyEventObject(value: unknown): { objectRef: str
     }
     target = trimmed || null;
   }
-  return { objectRef, conversation: target };
+  // #proj-apps:#101 (design v8 §2.2, §2.6): the Topic's name and state.
+  // Wrong types are refused; a long title is cut, an unknown state ignored,
+  // and both are ignored without a ref (Remy c6876836), each with a warning.
+  const warnings: string[] = [];
+  let title: string | null = null;
+  let titleTruncated = false;
+  if (rawTitle !== undefined && rawTitle !== null) {
+    if (typeof rawTitle !== "string") throw new ThirdPartyAgentEventValidationError("object.title", "object.title must be a string");
+    const cut = cutAppAgentEventLine(rawTitle, APP_AGENT_EVENT_OBJECT_TITLE_MAX_CHARS);
+    if (cut.text) {
+      title = cut.text;
+      titleTruncated = cut.truncated;
+    }
+  }
+  let state: AppAgentEventObjectState | null = null;
+  if (rawState !== undefined && rawState !== null) {
+    if (typeof rawState !== "string") throw new ThirdPartyAgentEventValidationError("object.state", "object.state must be a string");
+    if (rawState === "closed") state = "closed";
+    else warnings.push(thirdPartyEventObjectStateUnknownWarning(rawState));
+  }
+  if (!objectRef && (title !== null || state !== null)) {
+    warnings.push(thirdPartyEventObjectFieldsWithoutRefWarning([...(title !== null ? ["object.title"] : []), ...(state !== null ? ["object.state"] : [])]));
+    return { objectRef, conversation: target, title: null, titleTruncated: false, state: null, warnings };
+  }
+  if (titleTruncated) warnings.push(THIRD_PARTY_EVENT_OBJECT_TITLE_TRUNCATED_WARNING);
+  return { objectRef, conversation: target, title, titleTruncated, state, warnings };
+}
+
+const THIRD_PARTY_EVENT_TITLE_TRUNCATED_WARNING = `title is longer than ${APP_AGENT_EVENT_TITLE_MAX_CHARS} characters: it was cut to ${APP_AGENT_EVENT_TITLE_MAX_CHARS} and marked as cut. Keep the title to what happened; put the details in body.`;
+const THIRD_PARTY_EVENT_OBJECT_TITLE_TRUNCATED_WARNING = `object.title is longer than ${APP_AGENT_EVENT_OBJECT_TITLE_MAX_CHARS} characters: it was cut to ${APP_AGENT_EVENT_OBJECT_TITLE_MAX_CHARS} and marked as cut.`;
+const THIRD_PARTY_EVENT_BODY_AND_SUMMARY_WARNING = "body and summary were both sent: body was kept and summary ignored. Send body (summary is its older name).";
+
+function thirdPartyEventObjectStateUnknownWarning(state: string): string {
+  return `object.state ${JSON.stringify(state.slice(0, 40))} is not one Raft knows (only closed): it was ignored.`;
+}
+
+function thirdPartyEventObjectFieldsWithoutRefWarning(fields: string[]): string {
+  return `${fields.join(" and ")} ${fields.length > 1 ? "need" : "needs"} object.ref: without one the notice goes into the app's catch-all item, which is not a Topic, so ${fields.length > 1 ? "they were" : "it was"} ignored.`;
+}
+
+function thirdPartyEventCategoryUnknownWarning(category: string, declared: readonly AppNotificationCategory[]): string {
+  const ids = declared.map((entry) => entry.id);
+  return `category ${JSON.stringify(category.slice(0, 40))} is not one this app declares: the event went into its default category. ${ids.length > 0 ? `Declared: ${ids.join(", ")}.` : "This app declares no notificationCategories."}`;
+}
+
+export type NormalizedThirdPartyEventContent = {
+  /** The stored text (`summary` column): `body`, else `summary`, else the full title. */
+  summary: string;
+  title: string;
+  titleTruncated: boolean;
+  relation: AppAgentEventRelation | null;
+  /** A `relation` sent that Raft doesn't know (so `relation` is null): the route words its warning, which depends on the wake. */
+  unknownRelation: string | null;
+  /** A declared id, or null for the App's default category. */
+  category: string | null;
+  warnings: string[];
+};
+
+/**
+ * #proj-apps:#101 (design v8 §2.2, §2.4, §2.7): the event's text and facts.
+ * `body` is the details (`summary` is its older name and still taken; `body`
+ * wins when both come). `title` is what happened this time; without one it
+ * is the start of the text, marked as cut when the text is longer. Title
+ * only: the text is the title. All plain one-line text, as `summary` always
+ * was. Wrong types and an over-long body are refused (400); an over-long
+ * title is cut, an unknown relation is no relation and an undeclared
+ * category the default one, each with a warning, never refused (the unknown
+ * relation's is the route's: `unknownRelation`).
+ */
+export async function normalizeThirdPartyEventContent(input: {
+  title: unknown;
+  body: unknown;
+  summary: unknown;
+  relation: unknown;
+  category: unknown;
+  /** The App's declared categories; only read when `category` is sent. */
+  declaredCategories: () => Promise<readonly AppNotificationCategory[]>;
+}): Promise<NormalizedThirdPartyEventContent> {
+  const warnings: string[] = [];
+  const text = (field: "body" | "summary", value: unknown): string | null => {
+    if (value === undefined || value === null) return null;
+    if (typeof value !== "string") throw new ThirdPartyAgentEventValidationError(field, `${field} must be a string`);
+    const folded = foldAgentOneLineText(value);
+    if (folded.length > APP_AGENT_EVENT_BODY_MAX_CHARS) {
+      // `summary is too long` is the message apps already match on (docs/raft-app/agent-events.md).
+      throw new ThirdPartyAgentEventValidationError(field, `${field} is too long`);
+    }
+    return folded || null;
+  };
+  const body = text("body", input.body);
+  const summary = text("summary", input.summary);
+  if (body !== null && summary !== null && body !== summary) warnings.push(THIRD_PARTY_EVENT_BODY_AND_SUMMARY_WARNING);
+  if (input.title !== undefined && input.title !== null && typeof input.title !== "string") {
+    throw new ThirdPartyAgentEventValidationError("title", "title must be a string");
+  }
+  const sentTitle = typeof input.title === "string" ? foldAgentOneLineText(input.title) : "";
+  const details = body ?? summary;
+  if (!details && !sentTitle) {
+    throw new ThirdPartyAgentEventValidationError("summary", "summary is required (or title and body)");
+  }
+  const cut = cutAppAgentEventLine(sentTitle || details!, APP_AGENT_EVENT_TITLE_MAX_CHARS);
+  if (sentTitle && cut.truncated) warnings.push(THIRD_PARTY_EVENT_TITLE_TRUNCATED_WARNING);
+
+  let relation: AppAgentEventRelation | null = null;
+  let unknownRelation: string | null = null;
+  if (input.relation !== undefined && input.relation !== null) {
+    if (typeof input.relation !== "string") throw new ThirdPartyAgentEventValidationError("relation", "relation must be a string");
+    if (isAppAgentEventRelation(input.relation)) relation = input.relation;
+    else unknownRelation = input.relation;
+  }
+
+  let category: string | null = null;
+  if (input.category !== undefined && input.category !== null) {
+    if (typeof input.category !== "string") throw new ThirdPartyAgentEventValidationError("category", "category must be a string");
+    const wanted = input.category.trim();
+    if (wanted) {
+      const declared = await input.declaredCategories();
+      // A deprecated id still matches: agents' mutes of it keep working (Tenny).
+      if (declared.some((entry) => entry.id === wanted)) category = wanted;
+      else warnings.push(thirdPartyEventCategoryUnknownWarning(wanted, declared));
+    }
+  }
+
+  return {
+    // Title only: its full text, so nothing is lost when the title was cut.
+    summary: details ?? sentTitle.slice(0, APP_AGENT_EVENT_BODY_MAX_CHARS),
+    title: cut.text,
+    titleTruncated: cut.truncated,
+    relation,
+    unknownRelation,
+    category,
+    warnings,
+  };
+}
+
+/** The App's declared notification categories (oauth_clients.notification_categories), deprecated ones included. */
+export async function getOAuthClientNotificationCategories(clientId: string): Promise<AppNotificationCategory[]> {
+  const [row] = await getDbForService()
+    .select({ notificationCategories: oauthClients.notificationCategories })
+    .from(oauthClients)
+    .where(eq(oauthClients.id, clientId))
+    .limit(1);
+  return row?.notificationCategories ?? [];
 }
 
 const THIRD_PARTY_EVENT_MAX_PAYLOAD_BYTES = 32 * 1024;
@@ -925,7 +1184,8 @@ function hashStableSourceId(value: string | null): string | null {
  * confirmed by @Tenny to cover id-addressed routes).
  */
 export type ThirdPartyAgentEventRead =
-  | { kind: "found"; message: AgentMessage }
+  /** `event`: its row, for what `inbox read` shows of its title (RFC 081 §15.3). */
+  | { kind: "found"; message: AgentMessage; event: typeof thirdPartyAgentEvents.$inferSelect }
   | { kind: "expired" }
   /** The caller's own events behind one short address, newest first (at most 5). */
   | { kind: "ambiguous"; candidates: Array<{ id: string; createdAt: string }> }
@@ -1004,6 +1264,7 @@ export async function readThirdPartyAgentEventForAgent(input: {
   }
   return {
     kind: "found",
+    event: row.event,
     message: buildThirdPartyAgentMessage({
       event: row.event,
       clientKey: row.clientKey,
@@ -1158,6 +1419,12 @@ function canAutoGrantAgentClient(appType: OAuthClientAppType, installed: boolean
  * An installed third-party app is covered only for the scopes its installer
  * approved: a scope the developer added later waits for a person, whoever
  * asked (task #2, #proj-apps).
+ *
+ * An installation open to `selected` agents only (#proj-apps:#102): only an
+ * agent a person turned on, which has an active grant, is granted without a
+ * person again (its grant extended to scopes the App added, within what the
+ * installation approved). Every other agent waits for a person, even when it
+ * asked itself: approving that request is what selects it.
  */
 type AutoGrantClient = {
   id: string;
@@ -1167,24 +1434,54 @@ type AutoGrantClient = {
   approvedScopes: string[] | null;
   /** `server_vouched_at` is set; read only for a server_local app. */
   serverVouched: boolean;
+  /** The installation's range (readAppAgentAccessMode); `all` where the App has no installation here. */
+  agentAccess: AppAgentAccessMode;
 };
 
-/** mayAutoGrantAgentClient's rule over facts already read (`blocked`: null when not read yet). */
+/**
+ * Why autoGrantAgentClientRule grants nothing, so a person has to act:
+ * `scope_not_approved` (`scopes`: the requested ones the installation has not
+ * approved), `agent_turned_off` (a person's block), or `needs_approval`
+ * (anything else: an App no person vouched for here, an agent the range doesn't
+ * reach). The first that holds, in the rule's order.
+ */
+type AutoGrantRefusal =
+  | { reason: "scope_not_approved"; scopes: string[] }
+  | { reason: "agent_turned_off" | "needs_approval" };
+
+const NEEDS_APPROVAL: AutoGrantRefusal = { reason: "needs_approval" };
+
+/**
+ * mayAutoGrantAgentClient's rule over facts already read (`blocked`: null when
+ * not read yet; `granted`: the agent has an active grant for the App): `true`,
+ * or why not.
+ */
 function autoGrantAgentClientRule(
   client: AutoGrantClient,
   agent: { creatorType: string | null; creatorId: string | null },
-  facts: { blocked: boolean | null; initiatedByAgent: boolean; requestedScopes: string[] },
-): boolean | "read_block" {
-  if (!canAutoGrantAgentClient(client.appType, client.installed)) return false;
-  if (client.appType === "third_party_global" && !scopesCover(client.approvedScopes ?? [], facts.requestedScopes)) {
-    return false;
-  }
+  facts: { blocked: boolean | null; granted: boolean; initiatedByAgent: boolean; requestedScopes: string[] },
+): true | "read_block" | AutoGrantRefusal {
+  if (!canAutoGrantAgentClient(client.appType, client.installed)) return NEEDS_APPROVAL;
+  const unapproved = scopesOutsideInstallApproval(client.appType, facts.requestedScopes, client.approvedScopes);
+  if (unapproved.length > 0) return { reason: "scope_not_approved", scopes: unapproved };
+  if (!rangeReachesAgent(client.agentAccess, facts.granted)) return NEEDS_APPROVAL;
   if (facts.blocked === null) return "read_block";
-  if (facts.blocked) return false;
+  if (facts.blocked) return { reason: "agent_turned_off" };
+  // A person turned this agent on for the App (the grant): that is the selection.
+  if (client.agentAccess === "selected") return true;
   if (facts.initiatedByAgent || client.appType === "third_party_global") return true;
   if (agent.creatorType === "user" && agent.creatorId === client.createdByUserId) return true;
-  return client.serverVouched;
+  return client.serverVouched ? true : NEEDS_APPROVAL;
 }
+
+/**
+ * mayAutoGrantAgentClient's answer: grant, or why not with the block it read
+ * (`block`: undefined when the rule refused before reading it, null when there
+ * is none), so explaining the refusal reads nothing twice.
+ */
+type AutoGrantDecision =
+  | { grant: true }
+  | { grant: false; refusal: AutoGrantRefusal; block: { blockedByUserId: string | null } | null | undefined };
 
 async function mayAutoGrantAgentClient(
   executor: DatabaseExecutor,
@@ -1192,20 +1489,86 @@ async function mayAutoGrantAgentClient(
   agent: { agentId: string; serverId: string; creatorType: string | null; creatorId: string | null },
   initiatedByAgent: boolean,
   requestedScopes: string[],
-): Promise<boolean> {
-  const facts = { initiatedByAgent, requestedScopes };
+  granted: boolean,
+): Promise<AutoGrantDecision> {
+  const facts = { initiatedByAgent, requestedScopes, granted };
   let rule = autoGrantAgentClientRule(client, agent, { ...facts, blocked: null });
+  let block: { blockedByUserId: string | null } | null | undefined;
   if (rule === "read_block") {
-    const [blocked] = await executor.select({ agentId: oauthAgentAutoGrantBlocks.agentId })
+    const [row] = await executor.select({ blockedByUserId: oauthAgentAutoGrantBlocks.blockedByUserId })
       .from(oauthAgentAutoGrantBlocks)
       .where(and(
         eq(oauthAgentAutoGrantBlocks.agentId, agent.agentId),
         eq(oauthAgentAutoGrantBlocks.clientId, client.id),
       ))
       .limit(1);
-    rule = autoGrantAgentClientRule(client, agent, { ...facts, blocked: blocked !== undefined });
+    block = row ?? null;
+    rule = autoGrantAgentClientRule(client, agent, { ...facts, blocked: row !== undefined });
   }
-  return rule === true;
+  if (rule === true) return { grant: true };
+  // The block was read: the rule doesn't ask again.
+  return { grant: false, refusal: rule === "read_block" ? NEEDS_APPROVAL : rule, block };
+}
+
+/**
+ * Why an App's own pending request for an agent (POST /oauth/requests/agent)
+ * waits for a person, and who can clear it: roles, never people. Additive on
+ * the pending answer only. `server_admins`: this Server's owners and admins
+ * (manageExternalAuth). `agent_creator`: the agent's creator, listed only when
+ * they may approve the request now. `scopes`: the request's scopes the
+ * installation has not approved.
+ */
+export type AgentAccessWaitingOn =
+  | { reason: "scope_not_approved"; clearedBy: ["server_admins"]; scopes: string[] }
+  | {
+    reason: "agent_turned_off" | "needs_approval";
+    clearedBy: ["server_admins"] | ["server_admins", "agent_creator"];
+  };
+
+/**
+ * The App's `waitingOn` for the pending request it is answered with
+ * (`requestScopes`: that request's, which may be wider than this ask when an
+ * existing request is reused), from the refusal the decision returned, with
+ * who may clear it read through the checks approving it runs
+ * (approveAccessRequest): first a scope outside the installation's approval,
+ * refused to everyone until an owner or admin approves the App's update; past
+ * that, the agent's creator approves as agentAccessAuthority lets them
+ * (agentAppAccessActingAs, role read live) unless an owner/admin's block stops
+ * them (blockStopsCreator). An owner or admin always may (a listed agent: an
+ * App never addresses a personal assistant).
+ */
+async function agentAccessWaitingOn(
+  executor: DatabaseExecutor,
+  agent: { agentId: string; serverId: string; creatorType: string | null; creatorId: string | null },
+  client: { id: string; appType: OAuthClientAppType; installApprovedScopes: string[] | null },
+  requestScopes: string[],
+  decision: Extract<AutoGrantDecision, { grant: false }>,
+): Promise<AgentAccessWaitingOn> {
+  const unapproved = scopesOutsideInstallApproval(client.appType, requestScopes, client.installApprovedScopes);
+  if (unapproved.length > 0) return { reason: "scope_not_approved", clearedBy: ["server_admins"], scopes: unapproved };
+  const { refusal } = decision;
+  // The request's scopes cover the ask, so this is already caught above.
+  if (refusal.reason === "scope_not_approved") return { reason: refusal.reason, clearedBy: ["server_admins"], scopes: refusal.scopes };
+  return {
+    reason: refusal.reason,
+    clearedBy: await agentCreatorMayApprove(executor, agent, client.id, decision.block)
+      ? ["server_admins", "agent_creator"]
+      : ["server_admins"],
+  };
+}
+
+async function agentCreatorMayApprove(
+  executor: DatabaseExecutor,
+  agent: { agentId: string; serverId: string; creatorType: string | null; creatorId: string | null },
+  clientId: string,
+  knownBlock: { blockedByUserId: string | null } | null | undefined,
+): Promise<boolean> {
+  if (agent.creatorType !== "user" || !agent.creatorId) return false;
+  const role = await getActorServerRoleInServer(agent.serverId, "user", agent.creatorId);
+  const actingAs = agentAppAccessActingAs(role, agent.creatorId, { ...agent, assistantOwnerUserId: null });
+  if (actingAs !== "creator") return actingAs === "admin";
+  const block = knownBlock !== undefined ? knownBlock : await readAgentAppBlock(executor, agent.agentId, clientId);
+  return !await blockStopsCreator(executor, agent.serverId, block?.blockedByUserId ?? null, agent.creatorId);
 }
 
 /**
@@ -1215,11 +1578,33 @@ async function mayAutoGrantAgentClient(
  * offered here as requestAgentAccess finds it: this Server's server_local App, or an installed
  * third-party App. A person's revoke leaves an auto-grant block, so that agent is excepted.
  * Four reads for all the Apps together.
+ *
+ * This is also each agent's switch for the App (#proj-apps:#102), the one place it is read: on an
+ * installation open to `all` an agent is on unless a person turned it off (the block); on one open
+ * to `selected` only with an active grant, and the answer is an explicit list (`allAgents` false,
+ * `mode: "selected"`). `modeOverride` reads it as if an installation had another range: the range
+ * change's preview.
+ *
+ * `viewer` adds `switchableAgentIds`, the agents whose switch that viewer may flip: the rule the
+ * switch's route authorizes with (agentAppAccessActingAs), so the two cannot differ. And
+ * `turnedOff`, the agents a person turned off, as that viewer may see them: only their
+ * switchable agents, which for an owner or admin is every listed agent (listedServerAgent never
+ * lists a personal assistant); an owner or admin (manageExternalAuth) with who did it, anyone
+ * else without who. `byAdmin` is agentAppBlockedByAdmin, the rule that keeps a creator from turning it
+ * back on.
  */
-export async function oauthAppAgentAccess(serverId: string, clientIds: string[]): Promise<Map<string, AppAgentAccess>> {
+export async function oauthAppAgentAccess(
+  serverId: string,
+  clientIds: string[],
+  options: {
+    executor?: DatabaseExecutor;
+    modeOverride?: ReadonlyMap<string, AppAgentAccessMode>;
+    viewer?: { userId: string; role: ServerRole | null | undefined };
+  } = {},
+): Promise<Map<string, AppAgentAccess>> {
   const access = new Map<string, AppAgentAccess>();
   if (clientIds.length === 0) return access;
-  const db = getDbForService();
+  const db = options.executor ?? getDbForService();
   const [clients, serverAgents, grants, blocks] = await Promise.all([
     db.select({
       id: oauthClients.id,
@@ -1228,18 +1613,25 @@ export async function oauthAppAgentAccess(serverId: string, clientIds: string[])
       enabled: oauthClients.enabled,
       createdByUserId: oauthClients.createdByUserId,
       serverVouchedAt: oauthClients.serverVouchedAt,
+      installId: oauthClientInstalls.id,
       installStatus: oauthClientInstalls.status,
+      installAgentAccess: oauthClientInstalls.agentAccess,
     }).from(oauthClients)
       .leftJoin(oauthClientInstalls, and(eq(oauthClientInstalls.clientId, oauthClients.id), eq(oauthClientInstalls.serverId, serverId)))
       .where(inArray(oauthClients.id, clientIds)),
-    db.select({ id: agents.id, creatorType: agents.creatorType, creatorId: agents.creatorId })
+    db.select({ id: agents.id, creatorType: agents.creatorType, creatorId: agents.creatorId, assistantOwnerUserId: agents.assistantOwnerUserId })
       .from(agents)
       .where(and(eq(agents.serverId, serverId), isNull(agents.deletedAt), listedServerAgent()))
       .orderBy(asc(agents.createdAt), asc(agents.id)),
     db.select({ agentId: oauthGrants.agentId, clientId: oauthGrants.clientId })
       .from(oauthGrants)
       .where(and(eq(oauthGrants.serverId, serverId), inArray(oauthGrants.clientId, clientIds), isNull(oauthGrants.revokedAt))),
-    db.select({ agentId: oauthAgentAutoGrantBlocks.agentId, clientId: oauthAgentAutoGrantBlocks.clientId })
+    db.select({
+      agentId: oauthAgentAutoGrantBlocks.agentId,
+      clientId: oauthAgentAutoGrantBlocks.clientId,
+      blockedByUserId: oauthAgentAutoGrantBlocks.blockedByUserId,
+      createdAt: oauthAgentAutoGrantBlocks.createdAt,
+    })
       .from(oauthAgentAutoGrantBlocks)
       .innerJoin(agents, eq(agents.id, oauthAgentAutoGrantBlocks.agentId))
       .where(and(eq(agents.serverId, serverId), inArray(oauthAgentAutoGrantBlocks.clientId, clientIds))),
@@ -1247,25 +1639,90 @@ export async function oauthAppAgentAccess(serverId: string, clientIds: string[])
   const pair = (agentId: string, clientId: string) => `${agentId}:${clientId}`;
   const granted = new Set(grants.map((row) => pair(row.agentId, row.clientId)));
   const blocked = new Set(blocks.map((row) => pair(row.agentId, row.clientId)));
+  const { viewer } = options;
+  // The same for every App: who may switch an agent depends on the agent, not the App.
+  const switchableAgentIds = viewer
+    ? serverAgents.filter((agent) => agentAppAccessActingAs(viewer.role, viewer.userId, agent) !== null).map((agent) => agent.id)
+    : null;
+  const turnedOffOf = viewer && switchableAgentIds
+    ? await agentAppTurnedOffForViewer(db, serverId, viewer, new Set(switchableAgentIds), serverAgents, blocks)
+    : null;
   for (const client of clients) {
     const installed = client.appType === "third_party_global" && client.enabled && client.installStatus === "active";
     const offered = installed || (client.appType === "server_local" && client.serverId === serverId);
+    // The installation's range: a third-party App's installation only.
+    const mode = installationAgentAccessMode({
+      appType: client.appType,
+      installId: client.installId,
+      agentAccess: options.modeOverride?.get(client.id) ?? client.installAgentAccess,
+    });
     // The installation's approved scopes, requested: they always cover themselves.
-    const rule: AutoGrantClient = { ...client, installed, approvedScopes: [], serverVouched: client.serverVouchedAt !== null };
+    const rule: AutoGrantClient = {
+      ...client, installed, approvedScopes: [], serverVouched: client.serverVouchedAt !== null, agentAccess: mode ?? "all",
+    };
     const agentIds: string[] = [];
     const exceptAgentIds: string[] = [];
     for (const agent of serverAgents) {
       let canUse = granted.has(pair(agent.id, client.id));
       if (!canUse && offered) {
         canUse = autoGrantAgentClientRule(rule, agent, {
-          blocked: blocked.has(pair(agent.id, client.id)), initiatedByAgent: false, requestedScopes: [],
+          blocked: blocked.has(pair(agent.id, client.id)), granted: false, initiatedByAgent: false, requestedScopes: [],
         }) === true;
       }
       (canUse ? agentIds : exceptAgentIds).push(agent.id);
     }
-    access.set(client.id, { allAgents: exceptAgentIds.length === 0, agentIds, exceptAgentIds });
+    const except = new Set(exceptAgentIds);
+    access.set(client.id, {
+      allAgents: mode !== "selected" && exceptAgentIds.length === 0,
+      agentIds,
+      exceptAgentIds,
+      ...(mode ? { mode } : {}),
+      // Only agents that are off: an active grant (a person turned it on) wins over a stale block.
+      ...(turnedOffOf ? { turnedOff: (turnedOffOf.get(client.id) ?? []).filter((entry) => except.has(entry.agentId)) } : {}),
+      ...(switchableAgentIds ? { switchableAgentIds } : {}),
+    });
   }
   return access;
+}
+
+/**
+ * oauthAppAgentAccess's `turnedOff` for one viewer, per App, in agent order: the agents the viewer
+ * may switch (`switchable`; every listed agent for an owner or admin). Who turned each off
+ * is read live for `byAdmin` (agentAppBlockedByAdmin, once per person), so it flips when that
+ * person loses or gains manageExternalAuth here.
+ */
+async function agentAppTurnedOffForViewer(
+  executor: DatabaseExecutor,
+  serverId: string,
+  viewer: { userId: string; role: ServerRole | null | undefined },
+  switchable: ReadonlySet<string>,
+  serverAgents: ReadonlyArray<{ id: string }>,
+  blocks: ReadonlyArray<{ agentId: string; clientId: string; blockedByUserId: string | null; createdAt: Date }>,
+): Promise<Map<string, AppAgentTurnedOff[]>> {
+  const viewerIsAdmin = actorRoleHasServerCapability(viewer.role, "manageExternalAuth");
+  const shown = blocks.filter((block) => switchable.has(block.agentId));
+  const blockers = [...new Set(shown.map((block) => block.blockedByUserId).filter((id): id is string => id !== null))];
+  // One role read per distinct person who turned an agent off, a few at a time (server-fanout-ratchet).
+  const blockerIsAdmin = await mapWithConcurrency(blockers, 4, (userId) => agentAppBlockedByAdmin(executor, serverId, userId));
+  const adminBlockers = new Set(blockers.filter((_, index) => blockerIsAdmin[index]));
+  const blockOf = new Map(shown.map((block) => [`${block.agentId}:${block.clientId}`, block]));
+  const clientIds = [...new Set(shown.map((block) => block.clientId))];
+  const byClient = new Map<string, AppAgentTurnedOff[]>();
+  for (const clientId of clientIds) {
+    const entries: AppAgentTurnedOff[] = [];
+    for (const agent of serverAgents) {
+      const block = blockOf.get(`${agent.id}:${clientId}`);
+      if (!block) continue;
+      entries.push({
+        agentId: agent.id,
+        at: block.createdAt.toISOString(),
+        byAdmin: block.blockedByUserId !== null && adminBlockers.has(block.blockedByUserId),
+        ...(viewerIsAdmin ? { byUserId: block.blockedByUserId } : {}),
+      });
+    }
+    byClient.set(clientId, entries);
+  }
+  return byClient;
 }
 
 /** A person granted this app access to this agent again: automatic grants may resume. */
@@ -1455,7 +1912,8 @@ export function normalizeWhenToUse(raw: string | null | undefined): string | nul
   if (codePoints > WHEN_TO_USE_MAX_CODE_POINTS) {
     throw new Error(`whenToUse must be at most ${WHEN_TO_USE_MAX_CODE_POINTS} characters`);
   }
-  if (/[\u0000-\u001F\u007F]/.test(value)) {
+  // AGENT_BODY_LINE_SEPARATOR as well: NEL and U+2028/U+2029 are line breaks outside \u0000-\u001F.
+  if (/[\u0000-\u001F\u007F]/.test(value) || AGENT_BODY_LINE_SEPARATOR.test(value)) {
     throw new Error("whenToUse must be a single line without control characters");
   }
   const bare = WHEN_TO_USE_BARE_SCOPED_PACKAGE;
@@ -1464,6 +1922,37 @@ export function normalizeWhenToUse(raw: string | null | undefined): string | nul
     throw new Error("whenToUse must not contain a bare scoped package name like @scope/pkg; wrap it in backticks like `@scope/pkg`");
   }
   return value;
+}
+
+/** Refused App profile value (appProfile.ts): a 400 that says what to fix. */
+export const APP_PROFILE_INVALID_CODE = "APP_PROFILE_INVALID";
+
+function refuseInvalidAppProfile<T>(normalize: () => T): T {
+  try {
+    return normalize();
+  } catch (error) {
+    if (error instanceof AppProfileValidationError) {
+      throw new RefusalError(400, { code: APP_PROFILE_INVALID_CODE, error: error.message });
+    }
+    throw error;
+  }
+}
+
+/**
+ * The App profile fields a write sets (privacy policy, support, examples),
+ * validated with the shared rules; a field the input leaves undefined is not
+ * written. Throws RefusalError(400, APP_PROFILE_INVALID) naming what to fix.
+ */
+export function appProfileUpdates(input: {
+  privacyPolicyUrl?: unknown;
+  supportUrl?: unknown;
+  examples?: unknown;
+}): Partial<Pick<typeof oauthClients.$inferInsert, "privacyPolicyUrl" | "supportUrl" | "examples">> {
+  const updates: Partial<Pick<typeof oauthClients.$inferInsert, "privacyPolicyUrl" | "supportUrl" | "examples">> = {};
+  if (input.privacyPolicyUrl !== undefined) updates.privacyPolicyUrl = refuseInvalidAppProfile(() => normalizeAppPrivacyPolicyUrl(input.privacyPolicyUrl));
+  if (input.supportUrl !== undefined) updates.supportUrl = refuseInvalidAppProfile(() => normalizeAppSupportUrl(input.supportUrl));
+  if (input.examples !== undefined) updates.examples = refuseInvalidAppProfile(() => normalizeAppExamples(input.examples));
+  return updates;
 }
 
 /**
@@ -1484,6 +1973,17 @@ export function normalizeAgentTokenSigningAlg(raw: unknown): AgentTokenSigningAl
 export function normalizeAgentTokenType(raw: unknown): AgentTokenType {
   if (!isAgentTokenType(raw)) {
     throw new Error(`agentTokenType must be exactly one of ${AGENT_TOKEN_TYPES.join(", ")}`);
+  }
+  return raw;
+}
+
+/**
+ * The mode an App suggests for a new installation (agent_access_default):
+ * exactly "all" or "selected".
+ */
+export function normalizeAgentAccessDefault(raw: unknown): AppAgentAccessMode {
+  if (!isAppAgentAccessMode(raw)) {
+    throw new Error(`agentAccessDefault must be exactly one of ${APP_AGENT_ACCESS_MODES.join(", ")}`);
   }
   return raw;
 }
@@ -1526,15 +2026,28 @@ function auditBoolean(value: unknown): boolean {
   return typeof value === "string" && value.trim().length > 0;
 }
 
-function auditClientDiff(
-  before: Partial<OAuthClientRecord> & { agentTokenSigningAlg?: AgentTokenSigningAlg; agentTokenType?: AgentTokenType },
-  after: Partial<OAuthClientRecord> & { agentTokenSigningAlg?: AgentTokenSigningAlg; agentTokenType?: AgentTokenType },
-) {
+type AuditedClientFields = Partial<OAuthClientRecord> & {
+  agentTokenSigningAlg?: AgentTokenSigningAlg;
+  agentTokenType?: AgentTokenType;
+  agentAccessDefault?: AppAgentAccessMode;
+};
+
+function auditClientDiff(before: AuditedClientFields, after: AuditedClientFields) {
   const diff: Record<string, { before: unknown; after: unknown }> = {};
-  for (const key of ["name", "description", "whenToUse", "homepageUrl", "returnUrl", "agentManifestUrl", "allowedScopes", "category", "logoUrl"] as const) {
+  for (const key of ["name", "description", "whenToUse", "homepageUrl", "privacyPolicyUrl", "supportUrl", "returnUrl", "agentManifestUrl", "allowedScopes", "category", "logoUrl"] as const) {
     if (before[key] !== after[key]) {
       diff[key] = { before: before[key] ?? null, after: after[key] ?? null };
     }
+  }
+  if (
+    before.notificationCategories !== undefined && after.notificationCategories !== undefined
+    && JSON.stringify(before.notificationCategories) !== JSON.stringify(after.notificationCategories)
+  ) {
+    diff.notificationCategories = { before: before.notificationCategories, after: after.notificationCategories };
+  }
+  // A list: compared by value, so an unchanged list read back is no change.
+  if (before.examples !== undefined && after.examples !== undefined && JSON.stringify(before.examples) !== JSON.stringify(after.examples)) {
+    diff.examples = { before: before.examples, after: after.examples };
   }
   if (before.setupUrl !== after.setupUrl) diff.setupUrl = { before: Boolean(before.setupUrl), after: Boolean(after.setupUrl) };
   if (before.setupDescription !== after.setupDescription) diff.setupDescription = { before: Boolean(before.setupDescription), after: Boolean(after.setupDescription) };
@@ -1544,6 +2057,9 @@ function auditClientDiff(
   }
   if (before.agentTokenType !== after.agentTokenType) {
     diff.agentTokenType = { before: before.agentTokenType ?? null, after: after.agentTokenType ?? null };
+  }
+  if (before.agentAccessDefault !== after.agentAccessDefault) {
+    diff.agentAccessDefault = { before: before.agentAccessDefault ?? null, after: after.agentAccessDefault ?? null };
   }
   return diff;
 }
@@ -1562,12 +2078,31 @@ function applyAppSetupUpdate(
 }
 
 /**
+ * An App's name is one line: refused with any line separator in it
+ * (AGENT_BODY_LINE_SEPARATOR: \n, \r, NEL, U+2028, ...). Checked on every
+ * path that sets the name, after trim and before the reservation check, and
+ * also when the name is unchanged.
+ */
+export function assertAppNameOneLine(name: string): void {
+  if (AGENT_BODY_LINE_SEPARATOR.test(name)) throw new RefusalError(400, { code: APP_NAME_INVALID_CODE, error: APP_NAME_NOT_ONE_LINE_MESSAGE });
+}
+
+/**
+ * An App's description as stored: trimmed, null when empty, and every line
+ * separator written as `\n`, the one break agent-facing renderers quote.
+ */
+export function normalizeAppDescription(raw: string | null | undefined): string | null {
+  return raw?.trim() ? replaceAgentLineBreaks(raw.trim(), "\n") : null;
+}
+
+/**
  * Refuses a name that reads as Raft (appNameReservation.ts) for an App whose
  * own Server is not an official publisher. Checked only when the name changes
  * (`previousName`), so an App that already had such a name before this rule
  * still saves its other fields; renaming it must pick an allowed name.
  */
 export function assertAppNameAllowed(input: { serverId: string; name: string; previousName?: string | null }): void {
+  assertAppNameOneLine(input.name);
   const brand = reservedAppNameRefusal(input);
   if (brand) throw new RefusalError(400, { code: APP_NAME_RESERVED_CODE, error: appNameReservedMessage(brand) });
 }
@@ -1590,9 +2125,41 @@ async function assertAppRenameAllowed(
   input: { serverId: string; clientId: string; name: string; previousName: string | null },
   tx: Parameters<typeof hasApprovedOfficialAppRegistryEntry>[1],
 ): Promise<void> {
+  assertAppNameOneLine(input.name);
   const brand = reservedAppNameRefusal(input);
   if (!brand || await hasApprovedOfficialAppRegistryEntry(input.clientId, tx)) return;
   throw new RefusalError(400, { code: APP_NAME_RESERVED_CODE, error: appNameReservedMessage(brand) });
+}
+
+/**
+ * #proj-apps:#101 (design v8 §2.7): an App's `notificationCategories`,
+ * validated (shared normalizeAppNotificationCategories). An id the App has
+ * already declared is never removed, only marked `deprecated: true` (Tenny):
+ * agents' mutes of it must keep matching the events that carry it. The
+ * declaration in force is the previous one; the caller holds the App's row
+ * lock. No review: a category can only lower how often agents are woken.
+ */
+function normalizeNotificationCategoriesUpdate(
+  value: unknown,
+  inForce: readonly AppNotificationCategory[],
+): AppNotificationCategory[] {
+  let categories: AppNotificationCategory[];
+  try {
+    categories = normalizeAppNotificationCategories(value);
+  } catch (error) {
+    if (error instanceof AppNotificationCategoriesInvalidError) {
+      throw new RefusalError(400, { code: "APP_NOTIFICATION_CATEGORIES_INVALID", error: error.message });
+    }
+    throw error;
+  }
+  const removed = removedAppNotificationCategoryIds(inForce, categories);
+  if (removed.length > 0) {
+    throw new RefusalError(400, {
+      code: "APP_NOTIFICATION_CATEGORY_REMOVED",
+      error: `A declared notification category can't be removed, only marked deprecated: keep ${removed.map((id) => JSON.stringify(id)).join(", ")} in notificationCategories with "deprecated": true. Agents' mutes of it must keep matching the events that carry it.`,
+    });
+  }
+  return categories;
 }
 
 export async function createOAuthClient(input: {
@@ -1603,6 +2170,12 @@ export async function createOAuthClient(input: {
   description?: string | null;
   whenToUse?: string | null;
   homepageUrl?: string | null;
+  /** App profile (appProfile.ts): https, or empty for none. */
+  privacyPolicyUrl?: unknown;
+  /** App profile: https or one mailto: address, or empty for none. */
+  supportUrl?: unknown;
+  /** App profile: up to 3 one-line example requests. */
+  examples?: unknown;
   returnUrl?: string | null;
   agentManifestUrl?: string | null;
   setupUrl?: string | null;
@@ -1610,6 +2183,8 @@ export async function createOAuthClient(input: {
   clientId?: string;
   allowedScopes?: unknown;
   category?: unknown;
+  /** #proj-apps:#101: the App's notification categories; none when omitted. */
+  notificationCategories?: unknown;
   enableBot?: boolean;
   /** How Raft signs the App's agent tokens; ES256 when omitted. */
   agentTokenSigningAlg?: unknown;
@@ -1637,12 +2212,16 @@ export async function createOAuthClient(input: {
     throw new Error("slock_builtin OAuth clients are retired");
   }
   const allowedScopes = normalizeAllowedScopes(input.allowedScopes);
+  const notificationCategories = input.notificationCategories === undefined
+    ? []
+    : normalizeNotificationCategoriesUpdate(input.notificationCategories, []);
   const setupUrl = normalizeAppSetupUrl(input.setupUrl);
   const setupDescription = normalizeAppSetupDescription(input.setupDescription);
   const agentTokenSigningAlg = input.agentTokenSigningAlg === undefined ? undefined : normalizeAgentTokenSigningAlg(input.agentTokenSigningAlg);
   const agentTokenType = input.agentTokenType === undefined ? undefined : normalizeAgentTokenType(input.agentTokenType);
   const returnUrl = normalizeReturnUrl(input.returnUrl);
   if (agentTokenType) assertAgentTokenTypeTokenOnly({ agentTokenType, returnUrl }, true);
+  const profile = appProfileUpdates(input);
   createOAuthClientObserverForService?.();
 
   return db.transaction(async (tx) => {
@@ -1653,19 +2232,20 @@ export async function createOAuthClient(input: {
       serverId: input.serverId,
       clientId: normalizedClientId,
       clientSecretHash: hashSecret(rawSecret),
-      clientSecret: null,
       appType,
       publishStatus: "private",
       name: trimmedName,
-      description: input.description?.trim() || null,
+      description: normalizeAppDescription(input.description),
       whenToUse: normalizeWhenToUse(input.whenToUse),
       homepageUrl: input.homepageUrl?.trim() || null,
+      ...profile,
       returnUrl,
       agentManifestUrl: normalizeAgentManifestUrl(input.agentManifestUrl),
       setupUrl,
       setupDescription: setupUrl ? setupDescription : null,
       allowedScopes,
       category: normalizeCategory(input.category),
+      notificationCategories,
       logoUrl: null,
       createdByUserId: input.createdByUserId,
       enableBot: Boolean(input.enableBot),
@@ -1726,7 +2306,7 @@ function resolveMutationActor(input: {
   throw new Error("exactly one integration mutation actor is required");
 }
 
-async function getAgentAppAuthority(
+export async function getAgentAppAuthority(
   dbOrTx: ReturnType<typeof getDb>,
   input: {
     serverId: string;
@@ -1838,9 +2418,6 @@ export async function rotateClientSecretForAgent(input: {
       .update(oauthClients)
       .set({
         clientSecretHash: hashSecret(rawSecret),
-        // server_local apps never persist the plaintext column (only built-ins
-        // do); keep it null so no plaintext sits at rest after rotation.
-        clientSecret: null,
         updatedAt: new Date(),
       })
       .where(eq(oauthClients.id, client.id));
@@ -1900,10 +2477,14 @@ export async function transferClientOwnershipForAgent(input: {
       .for("update");
     if (!client) return { status: "not_found" };
 
+    // An agent, or a person: App Admin's home move replaces an owner who can't
+    // follow the App with the target Server's owner (a human owner row).
     const [currentOwner] = await tx
       .select({
         id: oauthClientMaintainers.id,
+        principalType: oauthClientMaintainers.principalType,
         agentId: oauthClientMaintainers.agentId,
+        userId: oauthClientMaintainers.userId,
         assignedByType: oauthClientMaintainers.assignedByType,
         assignedById: oauthClientMaintainers.assignedById,
         assignedByAuthority: oauthClientMaintainers.assignedByAuthority,
@@ -1964,8 +2545,8 @@ export async function transferClientOwnershipForAgent(input: {
         target: { type: "agent", id: target.id },
         metadata: {
           clientKey: client.clientId,
-          previousOwnerType: "agent",
-          previousOwnerId: currentOwner.agentId,
+          previousOwnerType: currentOwner.principalType,
+          previousOwnerId: currentOwner.agentId ?? currentOwner.userId,
           nextOwnerType: "agent",
           nextOwnerId: target.id,
           recovery: false,
@@ -2018,8 +2599,8 @@ export async function transferClientOwnershipForAgent(input: {
       target: { type: "agent", id: target.id },
       metadata: {
         clientKey: client.clientId,
-        previousOwnerType: "agent",
-        previousOwnerId: currentOwner.agentId,
+        previousOwnerType: currentOwner.principalType,
+        previousOwnerId: currentOwner.agentId ?? currentOwner.userId,
         nextOwnerType: "agent",
         nextOwnerId: target.id,
         recovery: false,
@@ -2140,6 +2721,10 @@ export async function updateOAuthClientForAgent(input: {
   whenToUse?: string | null;
   category?: unknown;
   homepageUrl?: string | null;
+  /** App profile (appProfile.ts); undefined leaves each as it is. */
+  privacyPolicyUrl?: unknown;
+  supportUrl?: unknown;
+  examples?: unknown;
   returnUrl?: string | null;
   agentManifestUrl?: string | null;
   setupUrl?: string | null;
@@ -2151,7 +2736,11 @@ export async function updateOAuthClientForAgent(input: {
   agentTokenType?: unknown;
   /** A new client id, for an unpublished App (RFC 084); the App is named by `clientKey`. */
   newClientKey?: string;
-}): Promise<AgentAppMutationResult<OAuthClientRecord & { agentTokenSigningAlg: AgentTokenSigningAlg; agentTokenType: AgentTokenType }> | { status: "invalid_return_url" }> {
+  /** #proj-apps:#101: the whole declaration; a declared id can only be deprecated, never dropped. */
+  notificationCategories?: unknown;
+  /** The mode the App suggests for new installations: all or selected (not a permission). */
+  agentAccessDefault?: unknown;
+}): Promise<AgentAppMutationResult<OAuthClientRecord & { agentTokenSigningAlg: AgentTokenSigningAlg; agentTokenType: AgentTokenType; agentAccessDefault: AppAgentAccessMode }> | { status: "invalid_return_url" }> {
   // null or "" clears the redirect URL (a token-only App); anything else must be a safe URL.
   if (input.returnUrl !== undefined && input.returnUrl !== null && input.returnUrl.trim() && !isSafeOAuthReturnUrl(input.returnUrl.trim())) {
     return { status: "invalid_return_url" };
@@ -2188,16 +2777,21 @@ export async function updateOAuthClientForAgent(input: {
       await assertAppRenameAllowed({ serverId: before.serverId, clientId: before.id, name, previousName: before.name }, tx);
       updates.name = name;
     }
-    if (input.description !== undefined) updates.description = input.description?.trim() || null;
+    if (input.description !== undefined) updates.description = normalizeAppDescription(input.description);
     if (input.whenToUse !== undefined) updates.whenToUse = normalizeWhenToUse(input.whenToUse);
     if (input.category !== undefined) updates.category = normalizeCategory(input.category);
     if (input.homepageUrl !== undefined) updates.homepageUrl = input.homepageUrl?.trim() || null;
+    Object.assign(updates, appProfileUpdates(input));
     if (input.returnUrl !== undefined) updates.returnUrl = normalizeReturnUrl(input.returnUrl);
     if (input.agentManifestUrl !== undefined) updates.agentManifestUrl = normalizeAgentManifestUrl(input.agentManifestUrl);
+    if (input.notificationCategories !== undefined) {
+      updates.notificationCategories = normalizeNotificationCategoriesUpdate(input.notificationCategories, before.notificationCategories);
+    }
     applyAppSetupUpdate(before, input, updates);
     if (input.allowedScopes !== undefined) updates.allowedScopes = normalizeAllowedScopes(input.allowedScopes);
     if (input.agentTokenSigningAlg !== undefined) updates.agentTokenSigningAlg = normalizeAgentTokenSigningAlg(input.agentTokenSigningAlg);
     if (input.agentTokenType !== undefined) updates.agentTokenType = normalizeAgentTokenType(input.agentTokenType);
+    if (input.agentAccessDefault !== undefined) updates.agentAccessDefault = normalizeAgentAccessDefault(input.agentAccessDefault);
     // Under the row lock taken above.
     assertAgentTokenTypeTokenOnly({
       agentTokenType: updates.agentTokenType ?? before.agentTokenType,
@@ -2272,7 +2866,6 @@ export async function regenerateClientSecretForUser(input: {
       .update(oauthClients)
       .set({
         clientSecretHash: hashSecret(rawSecret),
-        clientSecret: null,
         updatedAt: sql`now()`,
       })
       .where(eq(oauthClients.id, before.id))
@@ -2494,6 +3087,7 @@ export async function listMarketplaceOAuthClientEntries(serverId: string) {
     appNotificationPendingEvents: oauthAppPermissionRevisions.requestedEvents,
     installConfirmedTextRevisionId: oauthClientInstalls.confirmedTextRevisionId,
     uninstalledHereAt: oauthClientUninstalls.uninstalledAt,
+    agentAccessDefault: oauthClients.agentAccessDefault,
   })
     .from(oauthClients)
     .innerJoin(servers, eq(servers.id, oauthClients.serverId))
@@ -2545,10 +3139,14 @@ export async function listMarketplaceOAuthClientEntries(serverId: string) {
   // `bot` for this Server: an App not installed here reads "pending", so the
   // listing and the install dialog can name the bot before the install.
   const clientsWithBot = await withAppBotOffers(db, clients);
-  return clientsWithBot.map(({ effectiveInstallCount, publishedAt, installConfirmedTextRevisionId, uninstalledHereAt, ...client }) => ({
+  return clientsWithBot.map(({ effectiveInstallCount, publishedAt, installConfirmedTextRevisionId, uninstalledHereAt, agentAccessDefault, ...client }) => ({
     client: {
       ...client,
       ...discovery.get(client.id)!,
+      // A stored group name that is no group any more is left out (knownAppNotificationGroups):
+      // what the listing shows is what an install confirms (currentAppPermissionSet).
+      appNotificationGroups: knownAppNotificationGroups(client.appNotificationGroups),
+      appNotificationPendingGroups: client.appNotificationPendingGroups ? knownAppNotificationGroups(client.appNotificationPendingGroups) : null,
       permissionApprovalRequired: permissionUpdates.get(client.id) ?? false,
       // Task #4: this Server's agents read an older text than the app's current
       // one, and an admin here should confirm it. Installed apps only.
@@ -2562,6 +3160,10 @@ export async function listMarketplaceOAuthClientEntries(serverId: string) {
       // When a person here last uninstalled this App (oauthClientUninstalls.ts),
       // or null. Kept across a reinstall: compare with installationId.
       uninstalledHereAt: uninstalledHereAt?.toISOString() ?? null,
+      // Which agents the App suggests an installation opens to: what the
+      // install confirmation preselects (#proj-apps:#102). Appended last: the
+      // keys older Web builds read keep their order.
+      agentAccessDefault: readAppAgentAccessMode(agentAccessDefault),
     },
     publishedAt,
   }));
@@ -2656,7 +3258,7 @@ export async function searchPublicMarketplaceOAuthClients(input: {
  */
 export async function listPublicMarketplaceOAuthClients() {
   const db = getDbForService();
-  return db.select({ ...OAUTH_CLIENT_PUBLIC_COLUMNS, agentHandoffProtocol: oauthClients.agentHandoffProtocol, appNotificationGroups: oauthClients.outboundCurrentGroups })
+  const clients = await db.select({ ...OAUTH_CLIENT_PUBLIC_COLUMNS, agentHandoffProtocol: oauthClients.agentHandoffProtocol, appNotificationGroups: oauthClients.outboundCurrentGroups })
     .from(oauthClients)
     .where(and(
       eq(oauthClients.appType, "third_party_global"),
@@ -2669,6 +3271,8 @@ export async function listPublicMarketplaceOAuthClients() {
       eq(oauthClients.humanMarketplaceVisible, true),
     ))
     .orderBy(asc(oauthClients.name));
+  // A stored group name that is no group any more is left out (knownAppNotificationGroups).
+  return clients.map((client) => ({ ...client, appNotificationGroups: knownAppNotificationGroups(client.appNotificationGroups) }));
 }
 
 export async function requestOAuthClientPublish(input: {
@@ -3145,7 +3749,7 @@ export async function createOAuthClientShareLink(input: {
       installedByUserId: actor.type === "human" ? actor.id : null,
       installedByAgentId: actor.type === "agent" ? actor.id : null,
       approvedRequestRevisionId: notificationGrant?.revisionId ?? null,
-      approvedGroups: notificationGrant?.groups ?? [],
+      approvedGroups: knownAppNotificationGroups(notificationGrant?.groups ?? []),
       grantRevision: notificationGrant?.revisionId ? 1 : 0,
       approvedScopes: effectiveAllowedOAuthScopes(notificationGrant?.allowedScopes),
       ...await currentTextConfirmation(tx, client.id),
@@ -3328,6 +3932,7 @@ async function findShareInvite(
     targetServerId: oauthClientShareLinks.targetServerId,
     client: OAUTH_CLIENT_PUBLIC_COLUMNS,
     appNotificationGroups: oauthClients.outboundCurrentGroups,
+    agentAccessDefault: oauthClients.agentAccessDefault,
     publisherName: users.displayName,
     sourceServerName: servers.name,
   })
@@ -3400,8 +4005,10 @@ async function findShareInvite(
       publisherName: row.publisherName,
       sourceServerName: row.sourceServerName,
       installedAt: target.installedAt,
-      appNotificationGroups: row.appNotificationGroups,
+      // A stored group name that is no group any more is left out (knownAppNotificationGroups).
+      appNotificationGroups: knownAppNotificationGroups(row.appNotificationGroups),
       ...(bot ? { bot } : {}),
+      agentAccessDefault: readAppAgentAccessMode(row.agentAccessDefault),
     },
     link: {
       id: row.id,
@@ -3446,6 +4053,8 @@ export async function installOAuthClientShareInvite(input: {
    * absent leaves it undecided. Only an install this call creates decides.
    */
   bot?: boolean;
+  /** Which agents the installation opens to; absent takes the App's agent_access_default. */
+  agentAccess?: AppAgentAccessMode;
 }): Promise<ShareInviteLookup | null> {
   const db = getDbForService();
   const now = new Date();
@@ -3458,6 +4067,7 @@ export async function installOAuthClientShareInvite(input: {
       revisionId: oauthClients.outboundCurrentRevisionId,
       outboundCurrentGroups: oauthClients.outboundCurrentGroups,
       allowedScopes: oauthClients.allowedScopes,
+      agentAccessDefault: oauthClients.agentAccessDefault,
     }).from(oauthClients).where(and(
       eq(oauthClients.id, invite.client.id),
       eq(oauthClients.enabled, true),
@@ -3484,6 +4094,7 @@ export async function installOAuthClientShareInvite(input: {
       serverId: input.serverId,
       clientId: invite.client.id,
       installedByUserId: input.userId,
+      agentAccess: input.agentAccess ?? readAppAgentAccessMode(notificationGrant.agentAccessDefault),
       approvedRequestRevisionId: notificationGrant.revisionId,
       approvedGroups: current.groups,
       grantRevision: notificationGrant.revisionId ? 1 : 0,
@@ -3583,10 +4194,16 @@ export async function installMarketplaceOAuthClient(input: {
    * the choice pending. Applies only to the install this call creates.
    */
   bot?: boolean;
+  /**
+   * Which agents the installation opens to (#proj-apps:#102); absent takes
+   * the App's suggestion (agent_access_default). Only the install this call creates.
+   */
+  agentAccess?: AppAgentAccessMode;
 }, dbOrTx: ReturnType<typeof getDb> = getDbForService()) {
   const install = async (tx: ReturnType<typeof getDb>) => {
     const [client] = await tx.select({
       ...OAUTH_CLIENT_PUBLIC_COLUMNS,
+      agentAccessDefault: oauthClients.agentAccessDefault,
       sourceServerId: oauthClients.serverId,
       outboundCurrentRevisionId: oauthClients.outboundCurrentRevisionId,
       outboundCurrentGroups: oauthClients.outboundCurrentGroups,
@@ -3633,6 +4250,7 @@ export async function installMarketplaceOAuthClient(input: {
       serverId: input.serverId,
       clientId: client.id,
       installedByUserId: input.installedByUserId,
+      agentAccess: input.agentAccess ?? readAppAgentAccessMode(client.agentAccessDefault),
       approvedRequestRevisionId: client.outboundCurrentRevisionId,
       approvedGroups: current.groups,
       grantRevision: client.outboundCurrentRevisionId ? 1 : 0,
@@ -3744,7 +4362,12 @@ export async function uninstallMarketplaceOAuthClient(input: {
         eq(oauthClients.appType, "third_party_global"),
         oauthClientIsUserManagedPredicate(),
       ))
-      .limit(1);
+      .limit(1)
+      // The App row before the installation, as App Admin's home move locks
+      // them (FOR UPDATE, then the installations): waiting here behind a move
+      // instead of holding the installation it waits for, which deadlocked.
+      // KEY SHARE conflicts only with FOR UPDATE and key changes.
+      .for("key share");
 
     if (!client) {
       return null;
@@ -3776,16 +4399,19 @@ export async function uninstallMarketplaceOAuthClient(input: {
  */
 export type OAuthUninstallActor =
   | { type: "human"; userId: string }
-  | { type: "system"; reason: "closed_server_purge" };
+  | { type: "system"; reason: "closed_server_purge" | "home_moved" };
 
 /**
  * The uninstall itself, in the caller's transaction: the app's bot unbound
  * and its agent archived, the install row deleted, open requests denied,
  * queued deliveries suppressed, grants, server-scoped tokens and consents
- * revoked, link-preview declines deleted, the audit event, and for a person
- * the time this Server uninstalled the App (oauthClientUninstalls.ts). Shared by the
- * person's uninstall (uninstallMarketplaceOAuthClient) and the closed-server
- * purge's (uninstallOAuthClientInstallsOfClosedServer).
+ * revoked, link-preview declines deleted, the audit event, for a person
+ * the time this Server uninstalled the App (oauthClientUninstalls.ts), and the
+ * App's record and event that the installation is gone
+ * (appInstallationRemovals.ts). Shared by the
+ * person's uninstall (uninstallMarketplaceOAuthClient), the closed-server
+ * purge's (uninstallOAuthClientInstallsOfClosedServer) and the old home's after
+ * App Admin moved the App's home (uninstallOAuthClientInstallAfterHomeMove).
  */
 async function uninstallOAuthClientInstallInTransaction(
   tx: DatabaseTransaction,
@@ -3796,6 +4422,10 @@ async function uninstallOAuthClientInstallInTransaction(
   },
 ) {
   const { client } = input;
+  // Lock order: the App row (KEY SHARE) before the installation, as App
+  // Admin's home move takes them (uninstallMarketplaceOAuthClient explains).
+  await tx.select({ id: oauthClients.id }).from(oauthClients)
+    .where(eq(oauthClients.id, client.id)).limit(1).for("key share");
   // Design-v3 §uninstall: tombstone app-owned bot binding + soft-delete the
   // managed bot agent before the install row is removed.
   const { uninstallManagedAppBot } = await import("./appBotIdentityService");
@@ -3806,7 +4436,11 @@ async function uninstallOAuthClientInstallInTransaction(
       eq(oauthClientInstalls.clientId, client.id),
     ))
     .limit(1);
-  if (installToDelete) await uninstallManagedAppBot(tx, { installId: installToDelete.id });
+  // The tasks its Bot had claimed are released with it; the caller tells
+  // their surfaces after commit.
+  const { releasedTaskIds } = installToDelete
+    ? await uninstallManagedAppBot(tx, { installId: installToDelete.id })
+    : { releasedTaskIds: [] };
 
   const [install] = await tx.delete(oauthClientInstalls)
     .where(and(
@@ -3816,7 +4450,7 @@ async function uninstallOAuthClientInstallInTransaction(
     .returning({ id: oauthClientInstalls.id });
 
   if (!install) {
-    return { clientId: client.id, revokedGrantCount: 0, revokedTokenCount: 0, deniedPendingRequestCount: 0 };
+    return { clientId: client.id, revokedGrantCount: 0, revokedTokenCount: 0, deniedPendingRequestCount: 0, releasedTaskIds };
   }
   announcePermissionUpdatesChanged([input.serverId]);
 
@@ -3879,6 +4513,12 @@ async function uninstallOAuthClientInstallInTransaction(
     eq(oauthLinkPreviewDeclines.serverId, input.serverId),
     eq(oauthLinkPreviewDeclines.clientId, client.id),
   ));
+  // Which agents were turned off for the App belongs to this installation too
+  // (#proj-apps:#102): a reinstall starts with a clean selection.
+  await tx.delete(oauthAgentAutoGrantBlocks).where(and(
+    eq(oauthAgentAutoGrantBlocks.serverId, input.serverId),
+    eq(oauthAgentAutoGrantBlocks.clientId, client.id),
+  ));
 
 
   await integrationAuditService.recordIntegrationAuditEvent({
@@ -3903,12 +4543,84 @@ async function uninstallOAuthClientInstallInTransaction(
   if (input.actor.type === "human") {
     await recordPersonOAuthClientUninstall(tx, { serverId: input.serverId, clientId: client.id, actorUserId: input.actor.userId, uninstalledAt: revokedAt });
   }
+  // The App is told its installation is gone, whoever removed it. The purge
+  // removes only a deleted Server's installations, whose deletion already
+  // wrote theirs (which stays: the first write wins). One it did not write
+  // (a Server deleted by a replica without this) is recorded at the
+  // deletion's time, without an event, as migration 0821's backfill: the
+  // purge has already cleared the Server's notification rows.
+  if (input.actor.type === "system" && input.actor.reason === "closed_server_purge") {
+    const [server] = await tx.select({ deletedAt: servers.deletedAt }).from(servers).where(eq(servers.id, input.serverId)).limit(1);
+    await recordAppInstallationRemoval(tx, {
+      installationId: install.id,
+      clientId: client.id,
+      serverId: input.serverId,
+      removedAt: server?.deletedAt ?? revokedAt,
+      reason: "server_deleted",
+    }, { notify: false });
+  } else {
+    await recordAppInstallationRemoval(tx, {
+      installationId: install.id,
+      clientId: client.id,
+      serverId: input.serverId,
+      removedAt: revokedAt,
+      reason: "uninstalled",
+    });
+  }
 
   return {
     clientId: client.id,
     revokedGrantCount: revokedGrants.length,
     revokedTokenCount: revokedTokens.length,
     deniedPendingRequestCount: deniedRequests.length,
+    releasedTaskIds,
+  };
+}
+
+/**
+ * App Admin moved the App's home away from `serverId` and chose to remove the
+ * installation there (public.app_admin_move_home_server, delivered by the
+ * marketplace review outbox's `old_home_uninstall` row, which names it as
+ * `installId`): the same uninstall as a person's, run by the system with
+ * reason `home_moved`, in the deliverer's transaction. Nothing happens when
+ * the App is gone, when `serverId` is its home again (moved back before
+ * delivery: a home's installation is never removed this way), or when the
+ * installation there is no longer `installId` (uninstalled, and maybe
+ * installed again: that is someone's later choice). The App row is locked
+ * first, then the installation, as the move and a person's uninstall do.
+ */
+export async function uninstallOAuthClientInstallAfterHomeMove(
+  tx: DatabaseTransaction,
+  input: { serverId: string; clientId: string; installId: string },
+): Promise<{ skipped: boolean; revokedGrantCount: number; revokedTokenCount: number; releasedTaskIds: string[] }> {
+  const [client] = await tx.select({
+    id: oauthClients.id,
+    serverId: oauthClients.serverId,
+    clientId: oauthClients.clientId,
+    publishStatus: oauthClients.publishStatus,
+  })
+    .from(oauthClients)
+    .where(eq(oauthClients.id, input.clientId))
+    .limit(1)
+    .for("update");
+  const skipped = { skipped: true, revokedGrantCount: 0, revokedTokenCount: 0, releasedTaskIds: [] };
+  if (!client || client.serverId === input.serverId) return skipped;
+  const [installed] = await tx.select({ id: oauthClientInstalls.id })
+    .from(oauthClientInstalls)
+    .where(and(eq(oauthClientInstalls.serverId, input.serverId), eq(oauthClientInstalls.clientId, client.id)))
+    .limit(1)
+    .for("update");
+  if (installed?.id !== input.installId) return skipped;
+  const result = await uninstallOAuthClientInstallInTransaction(tx, {
+    serverId: input.serverId,
+    client,
+    actor: { type: "system", reason: "home_moved" },
+  });
+  return {
+    skipped: false,
+    revokedGrantCount: result.revokedGrantCount,
+    revokedTokenCount: result.revokedTokenCount,
+    releasedTaskIds: result.releasedTaskIds,
   };
 }
 
@@ -3932,13 +4644,23 @@ export async function uninstallOAuthClientInstallsOfClosedServer(
     .orderBy(oauthClientInstalls.id)
     .limit(input.limit);
   const results = [];
+  // Released task claims (releasedTaskIds) are not broadcast: the server is
+  // closed, nobody is left watching its tasks.
   for (const client of installs) {
     results.push(await uninstallOAuthClientInstallInTransaction(tx, { serverId: input.serverId, client, actor: { type: "system", reason: "closed_server_purge" } }));
   }
   return results;
 }
 
-export async function listAgentAvailableOAuthClients(serverId: string) {
+/**
+ * The Apps this Server's agents can use. `forAgentId`: only those this agent
+ * can use, for what is listed to the agent itself (its integration list,
+ * prompt catalog, App-gated Manual pages): an installation open to `selected`
+ * agents only is listed to an agent with an active grant (#proj-apps:#102).
+ * Without it (resolving the App an agent logs in to, the Apps page), every App:
+ * an agent not selected may still ask to log in, and waits for a person.
+ */
+export async function listAgentAvailableOAuthClients(serverId: string, options: { forAgentId?: string } = {}) {
   const db = getDbForService();
   return db.select({
     ...OAUTH_CLIENT_PUBLIC_COLUMNS,
@@ -3959,7 +4681,23 @@ export async function listAgentAvailableOAuthClients(serverId: string) {
         isDiscoverableServerLocalAppForServerPredicate(serverId),
         isInstalledThirdPartyAppPredicate(),
       ),
+      ...(options.forAgentId ? [agentCanReachInstalledAppPredicate(serverId, options.forAgentId)] : []),
     )).orderBy(asc(oauthClients.appType), asc(oauthClients.name));
+}
+
+/**
+ * Over oauth_clients left-joined to this Server's installation: the App's
+ * range lets this agent reach it. No range (a server_local App, no
+ * installation row), exactly `all`, or an active grant for the agent
+ * (installationAgentAccessMode's reading, in SQL).
+ */
+function agentCanReachInstalledAppPredicate(serverId: string, agentId: string) {
+  return or(
+    ne(oauthClients.appType, "third_party_global"),
+    isNull(oauthClientInstalls.id),
+    eq(oauthClientInstalls.agentAccess, "all"),
+    sql`exists (select 1 from ${oauthGrants} where ${oauthGrants.serverId} = ${serverId} and ${oauthGrants.agentId} = ${agentId} and ${oauthGrants.clientId} = ${oauthClients.id} and ${oauthGrants.revokedAt} is null)`,
+  )!;
 }
 
 /**
@@ -3997,8 +4735,10 @@ export async function listSuspendedThirdPartyOAuthClients(
 // leaves it out, as its agents can't use the app.
 export async function listInstalledAppPromptCatalog(
   serverId: string,
+  /** The agent the catalog is for: an App open to selected agents only is listed only when it is on for it. */
+  forAgentId?: string,
 ): Promise<AgentInstalledAppCatalogEntry[]> {
-  const clients = await listAgentAvailableOAuthClients(serverId);
+  const clients = await listAgentAvailableOAuthClients(serverId, { forAgentId });
   const catalog: AgentInstalledAppCatalogEntry[] = [];
   for (const client of await resolveAgentFacingPromptText(serverId, clients)) {
     const text = client.promptText;
@@ -4050,6 +4790,10 @@ export async function updateOAuthClient(input: {
   description?: string | null;
   whenToUse?: string | null;
   homepageUrl?: string | null;
+  /** App profile (appProfile.ts); undefined leaves each as it is. */
+  privacyPolicyUrl?: unknown;
+  supportUrl?: unknown;
+  examples?: unknown;
   returnUrl?: string | null;
   agentManifestUrl?: string | null;
   setupUrl?: string | null;
@@ -4063,6 +4807,10 @@ export async function updateOAuthClient(input: {
   agentTokenType?: unknown;
   /** A new client id, for an unpublished App (RFC 084). */
   newClientKey?: string;
+  /** #proj-apps:#101: the whole declaration; a declared id can only be deprecated, never dropped. */
+  notificationCategories?: unknown;
+  /** The mode the App suggests for new installations: all or selected (not a permission). */
+  agentAccessDefault?: unknown;
 }, dbOrTx: ReturnType<typeof getDb> = getDbForService()) {
   const db = dbOrTx;
   return db.transaction(async (tx) => {
@@ -4093,7 +4841,7 @@ export async function updateOAuthClient(input: {
     }
 
     if (input.description !== undefined) {
-      updates.description = input.description?.trim() || null;
+      updates.description = normalizeAppDescription(input.description);
     }
     if (input.whenToUse !== undefined) {
       updates.whenToUse = normalizeWhenToUse(input.whenToUse);
@@ -4101,6 +4849,7 @@ export async function updateOAuthClient(input: {
     if (input.homepageUrl !== undefined) {
       updates.homepageUrl = input.homepageUrl?.trim() || null;
     }
+    Object.assign(updates, appProfileUpdates(input));
     if (input.returnUrl !== undefined) {
       updates.returnUrl = normalizeReturnUrl(input.returnUrl);
     }
@@ -4113,6 +4862,9 @@ export async function updateOAuthClient(input: {
     if (input.category !== undefined) {
       updates.category = normalizeCategory(input.category);
     }
+    if (input.notificationCategories !== undefined) {
+      updates.notificationCategories = normalizeNotificationCategoriesUpdate(input.notificationCategories, before.notificationCategories);
+    }
     if (input.enableBot !== undefined) {
       updates.enableBot = Boolean(input.enableBot);
     }
@@ -4121,6 +4873,10 @@ export async function updateOAuthClient(input: {
     }
     if (input.agentTokenType !== undefined) {
       updates.agentTokenType = normalizeAgentTokenType(input.agentTokenType);
+    }
+    // The App's suggestion for new installations only: no review, no permission update.
+    if (input.agentAccessDefault !== undefined) {
+      updates.agentAccessDefault = normalizeAgentAccessDefault(input.agentAccessDefault);
     }
     // Under the row lock taken above.
     assertAgentTokenTypeTokenOnly({
@@ -4278,8 +5034,11 @@ export async function deleteLockedOAuthClient(
       sql`${appBotBindings.state} != 'uninstalled'`,
       isNull(agents.deletedAt),
     ));
+  // The tasks those Bots had claimed are released with them; the caller
+  // tells their surfaces after commit.
+  const releasedTaskIds: string[] = [];
   for (const install of installs) {
-    await uninstallManagedAppBot(tx, { installId: install.id, now: revokedAt });
+    releasedTaskIds.push(...(await uninstallManagedAppBot(tx, { installId: install.id, now: revokedAt })).releasedTaskIds);
   }
 
   await tx.update(oauthGrants).set({
@@ -4335,7 +5094,8 @@ export async function deleteLockedOAuthClient(
     client: deleted,
     staleLogoStorageKey: client.logoStorageKey ?? null,
     removedBots,
-  } satisfies IntegrationLogoWrite<typeof deleted> & { removedBots: Array<{ agentId: string; serverId: string }> };
+    releasedTaskIds,
+  } satisfies IntegrationLogoWrite<typeof deleted> & { removedBots: Array<{ agentId: string; serverId: string }>; releasedTaskIds: string[] };
 }
 
 /**
@@ -4603,6 +5363,40 @@ export async function authenticateOAuthClient(clientKey: string, clientSecret: s
   return safeClient;
 }
 
+/**
+ * An App's agent request that found no agent, told why when the answer is
+ * about the App's own past (#proj-stamp:#174, docs/raft-app/README.md
+ * "Refusal reasons"); otherwise it returns and the caller answers the
+ * unknown agent's 404, unchanged:
+ * - its installation on that Server is gone (the Server deleted too, which
+ *   hides every agent on it): OAuthInstallationRemovedError;
+ * - asked by `agentId`, that agent is deleted and the App once held a grant
+ *   for it (revoked or expired too): OAuthAgentDeletedError. Never by name
+ *   (a deleted agent's name can be taken by a new one), never for an id the
+ *   App never held: that says nothing about agents it did not know.
+ */
+async function refuseGoneForApp(
+  db: DatabaseExecutor,
+  input: { clientId: string; serverSlug: string; agentId?: string },
+): Promise<void> {
+  // The Server by its slug, deleted or not: a deleted Server keeps its slug.
+  const [server] = await db.select({ id: servers.id }).from(servers)
+    .where(eq(servers.slug, input.serverSlug)).limit(1);
+  if (!server) return;
+  const removal = await findAppInstallationRemoval(db, { clientId: input.clientId, serverId: server.id });
+  if (removal) throw new OAuthInstallationRemovedError(removal, "Agent not found");
+  if (input.agentId === undefined) return;
+  const [heldDeleted] = await db.select({ id: agents.id }).from(agents)
+    .innerJoin(oauthGrants, and(
+      eq(oauthGrants.agentId, agents.id),
+      eq(oauthGrants.serverId, agents.serverId),
+      eq(oauthGrants.clientId, input.clientId),
+    ))
+    .where(and(eq(agents.id, input.agentId), eq(agents.serverId, server.id), isNotNull(agents.deletedAt)))
+    .limit(1);
+  if (heldDeleted) throw new OAuthAgentDeletedError();
+}
+
 export async function requestAgentAccess(input: {
   clientId: string;
   serverSlug: string;
@@ -4617,8 +5411,17 @@ export async function requestAgentAccess(input: {
   initiatedByAgent?: boolean;
   agentHandoffChallenge?: string;
   resumeRequestId?: string;
+  /** Internal: the automatic grant lost a race (see the end); answer with a pending request or the refusal. */
+  withoutAutoGrant?: boolean;
 }) {
   const db = getDbForService();
+
+  // The requested scopes are checked against the App's own record before any
+  // agent is looked up: a bad scope reads the same whether the agent exists,
+  // or is one the installation doesn't reach (#proj-apps:#102).
+  const [ownRecord] = await db.select({ clientId: oauthClients.clientId, allowedScopes: oauthClients.allowedScopes })
+    .from(oauthClients).where(eq(oauthClients.id, input.clientId)).limit(1);
+  const requestedScopes = ownRecord ? normalizeScopes(input.scopes, ownRecord) : null;
 
   const [agent] = await db.select({
     agentId: agents.id,
@@ -4645,6 +5448,7 @@ export async function requestAgentAccess(input: {
     .limit(1);
 
   if (!agent) {
+    if (!input.initiatedByAgent) await refuseGoneForApp(db, input);
     throw new Error("Agent not found");
   }
 
@@ -4658,8 +5462,11 @@ export async function requestAgentAccess(input: {
     allowedScopes: oauthClients.allowedScopes,
     createdByUserId: oauthClients.createdByUserId,
     serverVouchedAt: oauthClients.serverVouchedAt,
+    outboundCurrentGroups: oauthClients.outboundCurrentGroups,
     installId: oauthClientInstalls.id,
     installApprovedScopes: oauthClientInstalls.approvedScopes,
+    installApprovedGroups: oauthClientInstalls.approvedGroups,
+    installAgentAccess: oauthClientInstalls.agentAccess,
   }).from(oauthClients)
     .leftJoin(oauthClientInstalls, and(
       eq(oauthClientInstalls.clientId, oauthClients.id),
@@ -4683,13 +5490,17 @@ export async function requestAgentAccess(input: {
     if (suspended.some((candidate) => candidate.id === input.clientId)) {
       throw new OAuthInstallationSuspendedError();
     }
+    if (!input.initiatedByAgent) {
+      const removal = await findAppInstallationRemoval(db, { clientId: input.clientId, serverId: agent.serverId });
+      if (removal) throw new OAuthInstallationRemovedError(removal, "Agent not found");
+    }
     // An App asking for an agent on a Server it isn't available on gets the
     // same answer as for an agent that doesn't exist, so the request tells
     // it nothing about other Servers' agents.
     throw new Error(input.initiatedByAgent ? "OAuth client not found for server" : "Agent not found");
   }
 
-  const scopes = normalizeScopes(input.scopes, client);
+  const scopes = requestedScopes ?? normalizeScopes(input.scopes, client);
   const unapproved = scopesOutsideInstallApproval(client.appType, scopes, client.installApprovedScopes);
 
   // A resume is bound to the authenticated Agent, client, Server, requested
@@ -4701,6 +5512,8 @@ export async function requestAgentAccess(input: {
     grantStatus: "pending" | "reused";
     agent: typeof agent;
     client: typeof client;
+    /** Never on the agent's own login, where alone a handoff is recovered. */
+    waitingOn?: AgentAccessWaitingOn;
   } | undefined> => {
     if (!input.initiatedByAgent || !input.agentHandoffChallenge) return undefined;
     const [request] = await executor.select().from(oauthAccessRequests).where(and(
@@ -4780,16 +5593,45 @@ export async function requestAgentAccess(input: {
     };
   }
 
+  const agentAccess = installationAgentAccessMode({
+    appType: client.appType, installId: client.installId, agentAccess: client.installAgentAccess,
+  }) ?? "all";
+  // Open to selected agents only, and nobody turned this one on: the App's own
+  // request is refused, with no request left for a person to approve (they
+  // turn the agent on instead). The agent's own login still waits for a person.
+  const refuseNotSelected = () => {
+    // The installation's effective App Notifications groups (as its credential's).
+    const { groups } = computeEffectiveAppOutboundAuthority({
+      currentGroups: client.outboundCurrentGroups ?? [],
+      currentEvents: [],
+      approvedGroups: client.installApprovedGroups ?? [],
+      subscribedEvents: [],
+    });
+    return new AgentNotSelectedError(groups.includes("agent"));
+  };
+  if (!rangeReachesAgent(agentAccess, activeGrants.length > 0) && !input.initiatedByAgent) throw refuseNotSelected();
+
   const now = new Date();
-  const autoGrant = await mayAutoGrantAgentClient(db, {
+  const autoGrantClient: AutoGrantClient = {
     id: client.id,
     appType: client.appType,
     createdByUserId: client.createdByUserId,
     installed: client.installId !== null,
     approvedScopes: client.installApprovedScopes,
     serverVouched: client.serverVouchedAt !== null,
-  }, agent, input.initiatedByAgent === true, scopes);
-  if (!autoGrant) {
+    agentAccess,
+  };
+  const decision = await mayAutoGrantAgentClient(db, autoGrantClient, agent, input.initiatedByAgent === true, scopes, activeGrants.length > 0);
+  if (input.withoutAutoGrant || !decision.grant) {
+    // The App's own request says why it waits, from this decision, for the
+    // request it is answered with. After a lost race the rule may allow again:
+    // a person still decides.
+    const refused: Extract<AutoGrantDecision, { grant: false }> = decision.grant
+      ? { grant: false, refusal: NEEDS_APPROVAL, block: undefined }
+      : decision;
+    const explain = (request: { scopes: string[] | null }) => input.initiatedByAgent
+      ? undefined
+      : agentAccessWaitingOn(db, agent, client, request.scopes ?? [], refused);
     const pendingRequests = await db.select().from(oauthAccessRequests).where(and(
       eq(oauthAccessRequests.serverId, agent.serverId),
       eq(oauthAccessRequests.agentId, agent.agentId),
@@ -4805,6 +5647,7 @@ export async function requestAgentAccess(input: {
         grantStatus: "pending" as const,
         agent,
         client,
+        waitingOn: await explain(coveringPending),
       };
     }
 
@@ -4832,10 +5675,32 @@ export async function requestAgentAccess(input: {
       grantStatus: "pending" as const,
       agent,
       client,
+      waitingOn: await explain(pending),
     };
   }
 
-  return db.transaction(async (tx) => {
+  await beforeAgentAutoGrantForTests?.();
+  const granted = await db.transaction(async (tx) => {
+    // The grant is made with no person: decide again under the locks a range
+    // change (the installation row) and a switch (the pair) take, so neither
+    // can commit between the decision and the grant.
+    let lockedAccess = agentAccess;
+    if (client.installId) {
+      const [install] = await tx.select({ agentAccess: oauthClientInstalls.agentAccess }).from(oauthClientInstalls)
+        .where(eq(oauthClientInstalls.id, client.installId)).limit(1).for("share");
+      // Uninstalled in between.
+      if (!install) return null;
+      lockedAccess = installationAgentAccessMode({ appType: client.appType, installId: client.installId, agentAccess: install.agentAccess }) ?? "all";
+    }
+    await lockAgentAppPair(tx, agent.agentId, client.id);
+    const [stillGranted] = await tx.select({ id: oauthGrants.id }).from(oauthGrants).where(and(
+      eq(oauthGrants.serverId, agent.serverId),
+      eq(oauthGrants.agentId, agent.agentId),
+      eq(oauthGrants.clientId, client.id),
+      isNull(oauthGrants.revokedAt),
+    )).limit(1);
+    const locked = await mayAutoGrantAgentClient(tx, { ...autoGrantClient, agentAccess: lockedAccess }, agent, input.initiatedByAgent === true, scopes, stillGranted !== undefined);
+    if (!locked.grant) return null;
     const createGrant = () => tx.insert(oauthGrants).values({
       serverId: agent.serverId,
       agentId: agent.agentId,
@@ -4876,6 +5741,10 @@ export async function requestAgentAccess(input: {
       client,
     };
   });
+  if (granted) return granted;
+  // A switch, revoke, range change or uninstall committed in between: answer
+  // as things stand now, with no grant made without a person.
+  return requestAgentAccess({ ...input, withoutAutoGrant: true });
 }
 
 export async function issueHumanAuthorizationCode(input: {
@@ -4891,6 +5760,8 @@ export async function issueHumanAuthorizationCode(input: {
   approverSessionFamilyId: string | null;
   /** Where the person approved, as the approving client says (authorizationApprovalSource). On the audit event only. */
   approvalSource?: OAuthAuthorizationApprovalSource | null;
+  /** The host skipped its confirm (requireCoveringConsent); on the audit event too. */
+  confirmSkipped?: boolean;
 }) {
   const db = getDbForService();
   const now = currentDate();
@@ -4992,6 +5863,9 @@ export async function issueHumanAuthorizationCode(input: {
   const scopes = client.appType === "third_party_global"
     ? humanScopesWithinInstallApproval(requestedScopes, client.installApprovedScopes ?? [], client.returnUrl)
     : requestedScopes;
+  if (input.confirmSkipped === true) {
+    await requireCoveringConsent({ userId: input.userId, serverId: input.serverId, clientId: client.id, scopes: requestedScopes });
+  }
 
   const created = await db.transaction(async (tx) => {
     const [request] = await tx.insert(oauthAccessRequests).values({
@@ -5024,6 +5898,7 @@ export async function issueHumanAuthorizationCode(input: {
         grantType: "authorization_code",
         principalType: "human",
         ...(input.approvalSource ? { source: input.approvalSource } : {}),
+        ...(input.confirmSkipped === true ? { confirmSkipped: true } : {}),
       },
     }, tx);
 
@@ -5048,10 +5923,28 @@ export async function approveAccessRequest(input: {
   serverId: string;
   requestId: string;
   resolvedByUserId: string;
+  /**
+   * Keep the approval as a grant. Forced on a `selected` installation for an
+   * agent that is off there: approving turns it on.
+   */
   remember: boolean;
+  /**
+   * Who the approver is acting as: a creator does not reopen an owner/admin's
+   * block (AgentAppActingAs), and a remembered approval is audited as the
+   * agent's switch turned on (`agent.app_access_switched`, via approve).
+   */
+  actingAs: AgentAppActingAs;
+  actorRole?: ServerRole | null;
 }) {
   const db = getDbForService();
   return db.transaction(async (tx) => {
+    // The pair the request is about, read first: its lock comes before the
+    // request row's (lockAgentAppPair's order).
+    const [pairOf] = await tx.select({ agentId: oauthAccessRequests.agentId, clientId: oauthAccessRequests.clientId })
+      .from(oauthAccessRequests)
+      .where(and(eq(oauthAccessRequests.id, input.requestId), eq(oauthAccessRequests.serverId, input.serverId)))
+      .limit(1);
+    if (pairOf?.agentId) await lockAgentAppPair(tx, pairOf.agentId, pairOf.clientId);
     const [request] = await tx.select()
       .from(oauthAccessRequests)
       .where(and(
@@ -5077,6 +5970,8 @@ export async function approveAccessRequest(input: {
     const [installation] = await tx.select({
       appType: oauthClients.appType,
       approvedScopes: oauthClientInstalls.approvedScopes,
+      installId: oauthClientInstalls.id,
+      agentAccess: oauthClientInstalls.agentAccess,
     }).from(oauthClients)
       .leftJoin(oauthClientInstalls, and(
         eq(oauthClientInstalls.clientId, oauthClients.id),
@@ -5088,15 +5983,38 @@ export async function approveAccessRequest(input: {
       ? scopesOutsideInstallApproval(installation.appType, request.scopes ?? [], installation.approvedScopes)
       : [];
     if (unapproved.length > 0) throw new AgentScopeNotApprovedError(unapproved);
+    // Approving is turning the agent on for the App (on a `selected`
+    // installation, selecting it): the same rule as the switch.
+    if (request.agentId) {
+      await assertMayTurnOnAgentApp(tx, {
+        serverId: request.serverId, agentId: request.agentId, clientId: request.clientId,
+        actorUserId: input.resolvedByUserId, actingAs: input.actingAs,
+      });
+    }
 
     let createdGrantId: string | null = null;
-    if (input.remember && (request.principalType ?? "agent") === "agent" && request.agentId) {
-      const existingGrants = await tx.select().from(oauthGrants).where(and(
-        eq(oauthGrants.serverId, request.serverId),
-        eq(oauthGrants.agentId, request.agentId),
-        eq(oauthGrants.clientId, request.clientId),
-        isNull(oauthGrants.revokedAt),
-      ));
+    const agentRequest = (request.principalType ?? "agent") === "agent" && Boolean(request.agentId);
+    // Read after the pair lock, so no switch or revoke lands between this and the grant below.
+    const existingGrants = agentRequest
+      ? await tx.select().from(oauthGrants).where(and(
+          eq(oauthGrants.serverId, request.serverId),
+          eq(oauthGrants.agentId, request.agentId!),
+          eq(oauthGrants.clientId, request.clientId),
+          isNull(oauthGrants.revokedAt),
+        ))
+      : [];
+    // On a `selected` installation an agent that is off (no active grant) is
+    // turned on by any approval: "allow once" there remembers too, so the
+    // agent never holds a token while it reads off, and the switch is audited.
+    const installMode = installation
+      ? installationAgentAccessMode({ appType: installation.appType, installId: installation.installId, agentAccess: installation.agentAccess })
+      : null;
+    const remember = input.remember || (agentRequest && !rangeReachesAgent(installMode, existingGrants.length > 0));
+    const switchAudited = remember && agentRequest;
+    const switchBefore = switchAudited
+      ? await agentAppSwitchOn(tx, { serverId: request.serverId, agentId: request.agentId!, clientId: request.clientId })
+      : false;
+    if (remember && agentRequest && request.agentId) {
       const matched = existingGrants.find((grant) => scopesEqual(grant.scopes ?? [], request.scopes ?? []));
       if (matched) {
         createdGrantId = matched.id;
@@ -5112,15 +6030,38 @@ export async function approveAccessRequest(input: {
         createdGrantId = grant.id;
       }
       await clearAgentAutoGrantBlock(tx, request.agentId, request.clientId);
+      if (switchAudited) {
+        await recordAgentAppAccessSwitch(tx, {
+          serverId: request.serverId,
+          agentId: request.agentId,
+          clientId: request.clientId,
+          actorUserId: input.resolvedByUserId,
+          actingAs: input.actingAs,
+          actorRole: input.actorRole,
+          via: "approve",
+          before: switchBefore,
+          after: await agentAppSwitchOn(tx, { serverId: request.serverId, agentId: request.agentId, clientId: request.clientId }),
+          grantId: createdGrantId,
+        });
+      }
     }
 
+    const resolvedAt = new Date();
     const [updated] = await tx.update(oauthAccessRequests).set({
       status: "approved",
-      remember: input.remember,
+      remember,
       resolvedByUserId: input.resolvedByUserId,
-      resolvedAt: new Date(),
-      updatedAt: new Date(),
+      resolvedAt,
+      updatedAt: resolvedAt,
     }).where(eq(oauthAccessRequests.id, request.id)).returning();
+    // The agent's own request, pending until now (#proj-apps:#110).
+    if (agentRequest && request.agentId) {
+      await tellAppsOfAgentAppAccessChange(tx, {
+        change: "request_approved", serverId: request.serverId, clientId: request.clientId, agentIds: [request.agentId],
+        actorUserId: input.resolvedByUserId, at: resolvedAt,
+        requestScopes: request.scopes ?? [],
+      });
+    }
 
     return {
       request: updated,
@@ -5149,9 +6090,44 @@ export async function grantAgentAccessOnBehalf(input: {
   clientId: string;
   scopes: unknown;
   grantedByUserId: string;
+  /**
+   * Who the person is acting as: a creator does not reopen an owner/admin's
+   * block (AgentAppActingAs), and the grant is audited as the agent's switch
+   * turned on (`agent.app_access_switched`, via grant).
+   */
+  actingAs: AgentAppActingAs;
+  actorRole?: ServerRole | null;
 }): Promise<{ grantId: string; created: boolean; scopes: string[] }> {
-  const db = getDbForService();
-  return db.transaction(async (tx) => {
+  return getDbForService().transaction(async (tx) => {
+    const target = { serverId: input.serverId, agentId: input.agentId, clientId: input.clientId };
+    await lockAgentAppPair(tx, input.agentId, input.clientId);
+    const before = await agentAppSwitchOn(tx, target);
+    const granted = await grantAgentAccessOnBehalfInTransaction(tx, input);
+    await recordAgentAppAccessSwitch(tx, {
+      ...target,
+      actorUserId: input.grantedByUserId,
+      actingAs: input.actingAs,
+      actorRole: input.actorRole,
+      via: "grant",
+      before,
+      after: await agentAppSwitchOn(tx, target),
+      grantId: granted.grantId,
+    });
+    return granted;
+  });
+}
+
+async function grantAgentAccessOnBehalfInTransaction(tx: DatabaseTransaction, input: {
+  serverId: string;
+  agentId: string;
+  clientId: string;
+  /** The scopes to grant; `installation` = every scope the installation approved (turning the agent on). */
+  scopes: unknown | "installation";
+  grantedByUserId: string;
+  actingAs: AgentAppActingAs;
+}): Promise<{ grantId: string; created: boolean; scopes: string[] }> {
+  // The caller holds lockAgentAppPair for the pair.
+  {
     const [agent] = await tx.select({ id: agents.id }).from(agents).where(and(
       eq(agents.id, input.agentId),
       eq(agents.serverId, input.serverId),
@@ -5186,7 +6162,7 @@ export async function grantAgentAccessOnBehalf(input: {
 
     let scopes: string[];
     try {
-      scopes = normalizeScopes(input.scopes, client);
+      scopes = normalizeScopes(input.scopes === "installation" ? installationGrantScopes(client) : input.scopes, client);
     } catch (error) {
       if (error instanceof OAuthScopeNotAllowedError) throw new AgentAccessGrantError(400, error.message);
       throw error;
@@ -5196,6 +6172,10 @@ export async function grantAgentAccessOnBehalf(input: {
     if (unapproved.length > 0) {
       throw new AgentAccessGrantError(400, `Scopes not yet approved for this App's installation: ${unapproved.join(", ")}`);
     }
+
+    await assertMayTurnOnAgentApp(tx, {
+      serverId: input.serverId, agentId: agent.id, clientId: client.id, actorUserId: input.grantedByUserId, actingAs: input.actingAs,
+    });
 
     const activeGrants = await tx.select().from(oauthGrants).where(and(
       eq(oauthGrants.serverId, input.serverId),
@@ -5216,7 +6196,13 @@ export async function grantAgentAccessOnBehalf(input: {
       grantSource: "person",
     }).returning();
     return { grantId: grant.id, created: true, scopes };
-  });
+  }
+}
+
+/** What turning an agent on grants: every scope the installation approved (the App's allowed scopes for a server_local App). */
+function installationGrantScopes(client: { appType: OAuthClientAppType; allowedScopes: string[] | null; installApprovedScopes: string[] | null }): string[] {
+  return allowedScopesForClient(client).filter((scope) =>
+    scopesOutsideInstallApproval(client.appType, [scope], client.installApprovedScopes).length === 0);
 }
 
 /** Apps a person may grant to an agent on this server (the on-behalf grant picker). */
@@ -5312,13 +6298,22 @@ export async function denyAccessRequest(input: {
       return request;
     }
 
+    const resolvedAt = new Date();
     const [updated] = await tx.update(oauthAccessRequests).set({
       status: "denied",
       remember: false,
       resolvedByUserId: input.resolvedByUserId,
-      resolvedAt: new Date(),
-      updatedAt: new Date(),
+      resolvedAt,
+      updatedAt: resolvedAt,
     }).where(eq(oauthAccessRequests.id, input.requestId)).returning();
+    // The agent's own request, pending until now (#proj-apps:#110).
+    if ((request.principalType ?? "agent") === "agent" && request.agentId) {
+      await tellAppsOfAgentAppAccessChange(tx, {
+        change: "request_denied", serverId: request.serverId, clientId: request.clientId, agentIds: [request.agentId],
+        actorUserId: input.resolvedByUserId, at: resolvedAt,
+        requestScopes: request.scopes ?? [],
+      });
+    }
     return updated || null;
   });
 }
@@ -5327,9 +6322,21 @@ export async function revokeGrant(input: {
   serverId: string;
   grantId: string;
   revokedByUserId: string;
+  /**
+   * An owner/admin's revoke is recorded as theirs on the block, so the agent's
+   * creator alone can't reopen it; the revoke is audited as the agent's
+   * switch (`agent.app_access_switched`, via revoke).
+   */
+  actingAs: AgentAppActingAs;
+  actorRole?: ServerRole | null;
 }) {
   const db = getDbForService();
   return db.transaction(async (tx) => {
+    // The pair, read first: its lock comes before the grant row's (lockAgentAppPair's order).
+    const [pairOf] = await tx.select({ serverId: oauthGrants.serverId, agentId: oauthGrants.agentId, clientId: oauthGrants.clientId })
+      .from(oauthGrants).where(eq(oauthGrants.id, input.grantId)).limit(1);
+    if (!pairOf || pairOf.serverId !== input.serverId) return null;
+    await lockAgentAppPair(tx, pairOf.agentId, pairOf.clientId);
     const [grant] = await tx.select()
       .from(oauthGrants)
       .where(and(
@@ -5346,6 +6353,8 @@ export async function revokeGrant(input: {
       return grant;
     }
 
+    const target = { serverId: grant.serverId, agentId: grant.agentId, clientId: grant.clientId };
+    const switchBefore = await agentAppSwitchOn(tx, target);
     const revokedAt = new Date();
     const [updated] = await tx.update(oauthGrants).set({
       revokedByUserId: input.revokedByUserId,
@@ -5354,12 +6363,14 @@ export async function revokeGrant(input: {
     }).where(eq(oauthGrants.id, input.grantId)).returning();
     // A person's revoke sticks: the app's next request for this agent waits
     // for a person instead of being granted again automatically.
-    await tx.insert(oauthAgentAutoGrantBlocks).values({
+    await writeAgentAppBlock(tx, {
       agentId: grant.agentId,
       clientId: grant.clientId,
       serverId: grant.serverId,
-      blockedByUserId: input.revokedByUserId,
-    }).onConflictDoNothing();
+      userId: input.revokedByUserId,
+      asAdmin: input.actingAs === "admin",
+      now: revokedAt,
+    });
 
     await tx.update(oauthAccessTokens).set({
       revokedAt,
@@ -5367,8 +6378,520 @@ export async function revokeGrant(input: {
       eq(oauthAccessTokens.grantId, input.grantId),
       isNull(oauthAccessTokens.revokedAt),
     ));
+    const switchAfter = await agentAppSwitchOn(tx, target);
+    await recordAgentAppAccessSwitch(tx, {
+      ...target,
+      actorUserId: input.revokedByUserId,
+      actingAs: input.actingAs,
+      actorRole: input.actorRole,
+      via: "revoke",
+      before: switchBefore,
+      after: switchAfter,
+      grantId: grant.id,
+      revokedGrantCount: 1,
+    });
+    // Turned off by this revoke, not by an earlier one (#proj-apps:#110).
+    if (switchBefore && !switchAfter) {
+      await tellAppsOfAgentAppAccessChange(tx, {
+        change: "turned_off", serverId: grant.serverId, clientId: grant.clientId, agentIds: [grant.agentId],
+        actorUserId: input.revokedByUserId, at: revokedAt,
+      });
+    }
 
     return updated || null;
+  });
+}
+
+/**
+ * Who a person acts as on an agent's access to an App (#proj-apps:#102):
+ * `admin` with the manageExternalAuth capability (a server owner or admin),
+ * else `creator`, the agent's creator or a personal assistant's owner, who may
+ * manage only their own agent (canManageAgentAccess in routes/integrations.ts).
+ */
+export type AgentAppActingAs = "admin" | "creator";
+
+/** Turning an agent on (or approving its request) as its creator, over an owner/admin's block. */
+export class AgentAccessBlockedByAdminError extends Error {
+  readonly code = "agent_access_blocked_by_admin" as const;
+  constructor() {
+    super("This agent was turned off for this App by a server owner or admin. Ask one of them to turn it back on.");
+    this.name = "AgentAccessBlockedByAdminError";
+  }
+}
+
+/**
+ * Whether this person may turn the agent on for the App, in the caller's
+ * transaction: anyone acting as an owner/admin may; the agent's creator may,
+ * unless the block that turned it off was written by someone who is an owner
+ * or admin here now (manageExternalAuth, read live). A block the creator wrote,
+ * or one by a person since demoted or gone, they may reopen.
+ */
+async function assertMayTurnOnAgentApp(executor: DatabaseExecutor, input: {
+  serverId: string;
+  agentId: string;
+  clientId: string;
+  actorUserId: string;
+  actingAs: AgentAppActingAs;
+}): Promise<void> {
+  if (input.actingAs === "admin") return;
+  const block = await readAgentAppBlock(executor, input.agentId, input.clientId);
+  if (await blockStopsCreator(executor, input.serverId, block?.blockedByUserId ?? null, input.actorUserId)) {
+    throw new AgentAccessBlockedByAdminError();
+  }
+}
+
+async function readAgentAppBlock(executor: DatabaseExecutor, agentId: string, clientId: string): Promise<{ blockedByUserId: string | null } | null> {
+  const [block] = await executor.select({ blockedByUserId: oauthAgentAutoGrantBlocks.blockedByUserId })
+    .from(oauthAgentAutoGrantBlocks)
+    .where(and(eq(oauthAgentAutoGrantBlocks.agentId, agentId), eq(oauthAgentAutoGrantBlocks.clientId, clientId)))
+    .limit(1);
+  return block ?? null;
+}
+
+/**
+ * Whether the block keeps this person, acting as the agent's creator, from
+ * turning it back on: written by someone else who is an owner or admin here
+ * now. The one rule for assertMayTurnOnAgentApp and an App's `waitingOn`.
+ */
+async function blockStopsCreator(executor: DatabaseExecutor, serverId: string, blockedByUserId: string | null, actorUserId: string): Promise<boolean> {
+  if (!blockedByUserId || blockedByUserId === actorUserId) return false;
+  return agentAppBlockedByAdmin(executor, serverId, blockedByUserId);
+}
+
+/**
+ * Whether a block was written by someone who is an owner or admin here now
+ * (manageExternalAuth, read live): the agent's creator does not turn it back
+ * on. Someone since demoted or gone (or a deleted account, null) is not. The
+ * one rule for assertMayTurnOnAgentApp and the `turnedOff` read's `byAdmin`.
+ */
+async function agentAppBlockedByAdmin(executor: DatabaseExecutor, serverId: string, blockedByUserId: string | null): Promise<boolean> {
+  return blockedByUserId !== null
+    && await actorHasServerCapabilityInServer(serverId, "user", blockedByUserId, "manageExternalAuth", executor);
+}
+
+/**
+ * The block that keeps an App from being granted to an agent again without a
+ * person. An owner/admin's block is recorded as theirs (replacing a creator's,
+ * so only an owner/admin reopens it); anyone else's leaves an existing block as
+ * it is.
+ */
+async function writeAgentAppBlock(executor: DatabaseExecutor, input: {
+  agentId: string;
+  clientId: string;
+  serverId: string;
+  userId: string;
+  asAdmin: boolean;
+  now: Date;
+}): Promise<void> {
+  const insert = executor.insert(oauthAgentAutoGrantBlocks).values({
+    agentId: input.agentId,
+    clientId: input.clientId,
+    serverId: input.serverId,
+    blockedByUserId: input.userId,
+  });
+  if (input.asAdmin) {
+    await insert.onConflictDoUpdate({
+      target: [oauthAgentAutoGrantBlocks.agentId, oauthAgentAutoGrantBlocks.clientId],
+      set: { blockedByUserId: input.userId, createdAt: input.now },
+    });
+  } else {
+    await insert.onConflictDoNothing();
+  }
+}
+
+/** Whether this agent is on for the App now, as oauthAppAgentAccess reads it (a listed agent only). */
+export async function agentAppSwitchOn(executor: DatabaseExecutor, input: { serverId: string; agentId: string; clientId: string }): Promise<boolean> {
+  return (await oauthAppAgentAccess(input.serverId, [input.clientId], { executor }))
+    .get(input.clientId)?.agentIds.includes(input.agentId) ?? false;
+}
+
+/**
+ * Who changed an agent's access to an App, in the caller's transaction
+ * (`agent.app_access_switched`, #proj-apps:#102): every way a person turns it
+ * on or off writes one, the switch and the older routes alike (`via`: switch,
+ * approve, grant, revoke, action_card: the integration:approve_agent_login card). `before` / `after` as agentAppSwitchOn reads them.
+ */
+export async function recordAgentAppAccessSwitch(executor: DatabaseExecutor, input: {
+  serverId: string;
+  agentId: string;
+  clientId: string;
+  actorUserId: string;
+  actingAs: AgentAppActingAs;
+  actorRole?: ServerRole | null;
+  via: "switch" | "approve" | "grant" | "revoke" | "action_card";
+  before: boolean;
+  after: boolean;
+  grantId?: string | null;
+  revokedGrantCount?: number;
+}): Promise<void> {
+  const [client] = await executor.select({
+    clientKey: oauthClients.clientId,
+    appType: oauthClients.appType,
+    installId: oauthClientInstalls.id,
+    installAgentAccess: oauthClientInstalls.agentAccess,
+  }).from(oauthClients)
+    .leftJoin(oauthClientInstalls, and(eq(oauthClientInstalls.clientId, oauthClients.id), eq(oauthClientInstalls.serverId, input.serverId)))
+    .where(eq(oauthClients.id, input.clientId))
+    .limit(1);
+  const mode = client
+    ? installationAgentAccessMode({ appType: client.appType, installId: client.installId, agentAccess: client.installAgentAccess })
+    : null;
+  await integrationAuditService.recordIntegrationAuditEvent({
+    serverId: input.serverId,
+    clientId: input.clientId,
+    eventType: "agent.app_access_switched",
+    outcome: "success",
+    source: "web",
+    actor: { type: "human", id: input.actorUserId },
+    subject: { type: "agent", id: input.agentId },
+    target: { type: "agent", id: input.agentId },
+    metadata: {
+      agentId: input.agentId,
+      ...(client ? { clientKey: client.clientKey } : {}),
+      actingAs: input.actingAs,
+      via: input.via,
+      before: input.before,
+      after: input.after,
+      ...(mode ? { agentAccess: mode } : {}),
+      ...(input.grantId ? { grantId: input.grantId } : {}),
+      ...(input.revokedGrantCount !== undefined ? { revokedGrantCount: input.revokedGrantCount } : {}),
+      ...integrationAuditService.serverAuditContextMetadata({ actorRole: input.actorRole }),
+    },
+  }, executor);
+}
+
+/**
+ * One agent's switch for one App (PUT /api/integrations/agents/:agentId/apps/:clientId):
+ * on = an active grant for every scope the installation approved, and the block
+ * cleared (grantAgentAccessOnBehalf); off = every active grant of the pair
+ * revoked with its agent tokens, and a block written, also for an agent that
+ * never had a grant. The route checked the person may manage the agent;
+ * `actingAs` decides the owner/admin block rule. Audited
+ * (`agent.app_access_switched`) with the state before and after, as
+ * oauthAppAgentAccess reads it.
+ */
+export async function setAgentAppAccess(input: {
+  serverId: string;
+  agentId: string;
+  clientId: string;
+  enabled: boolean;
+  actorUserId: string;
+  actingAs: AgentAppActingAs;
+  actorRole?: ServerRole | null;
+}): Promise<{ enabled: boolean; changed: boolean; grantId: string | null; revokedGrantCount: number }> {
+  return getDbForService().transaction(async (tx) => {
+    // The agent here, and the App usable here: as grantAgentAccessOnBehalf requires, for off too.
+    const [target] = await tx.select({ agentId: agents.id }).from(agents)
+      .innerJoin(oauthClients, eq(oauthClients.id, input.clientId))
+      .leftJoin(oauthClientInstalls, and(
+        eq(oauthClientInstalls.clientId, oauthClients.id),
+        eq(oauthClientInstalls.serverId, input.serverId),
+      ))
+      .where(and(
+        eq(agents.id, input.agentId),
+        eq(agents.serverId, input.serverId),
+        isNull(agents.deletedAt),
+        oauthClientIsUserManagedPredicate(),
+        or(
+          and(eq(oauthClients.serverId, input.serverId), eq(oauthClients.appType, "server_local")),
+          isInstalledThirdPartyAppPredicate(),
+        ),
+      ))
+      .limit(1);
+    if (!target) throw new AgentAccessGrantError(404, "App not found on this server");
+    await lockAgentAppPair(tx, input.agentId, input.clientId);
+    const before = await agentAppSwitchOn(tx, input);
+
+    let grantId: string | null = null;
+    let revokedGrantCount = 0;
+    if (input.enabled) {
+      const granted = await grantAgentAccessOnBehalfInTransaction(tx, {
+        serverId: input.serverId,
+        agentId: input.agentId,
+        clientId: input.clientId,
+        scopes: "installation",
+        grantedByUserId: input.actorUserId,
+        actingAs: input.actingAs,
+      });
+      grantId = granted.grantId;
+    } else {
+      const now = new Date();
+      await withdrawAgentAppLogins(tx, { ...input, requests: "open", now });
+      const revoked = await tx.update(oauthGrants).set({
+        revokedByUserId: input.actorUserId,
+        revokedAt: now,
+        updatedAt: now,
+      }).where(and(
+        eq(oauthGrants.serverId, input.serverId),
+        eq(oauthGrants.agentId, input.agentId),
+        eq(oauthGrants.clientId, input.clientId),
+        isNull(oauthGrants.revokedAt),
+      )).returning({ id: oauthGrants.id });
+      revokedGrantCount = revoked.length;
+      await writeAgentAppBlock(tx, {
+        agentId: input.agentId,
+        clientId: input.clientId,
+        serverId: input.serverId,
+        userId: input.actorUserId,
+        asAdmin: input.actingAs === "admin",
+        now,
+      });
+    }
+
+    // As read now (a personal assistant, which no App lists, reads off).
+    const after = await agentAppSwitchOn(tx, input);
+    await recordAgentAppAccessSwitch(tx, {
+      serverId: input.serverId,
+      agentId: input.agentId,
+      clientId: input.clientId,
+      actorUserId: input.actorUserId,
+      actingAs: input.actingAs,
+      actorRole: input.actorRole,
+      via: "switch",
+      before,
+      after,
+      grantId,
+      ...(input.enabled ? {} : { revokedGrantCount }),
+    });
+    // Turned off by this switch; the requests it denied fold into it (#proj-apps:#110).
+    if (before && !after) {
+      await tellAppsOfAgentAppAccessChange(tx, {
+        change: "turned_off", serverId: input.serverId, clientId: input.clientId, agentIds: [input.agentId],
+        actorUserId: input.actorUserId, at: new Date(),
+      });
+    }
+    return { enabled: after, changed: before !== after, grantId, revokedGrantCount };
+  });
+}
+
+/**
+ * Takes back what lets an agent log in to an App apart from a grant, in the
+ * caller's transaction and under its lockAgentAppPair: the requests nobody
+ * exchanged yet (`open`: pending, or approved and not redeemed; `approved`:
+ * the approved ones only), denied so none of their codes logs the agent in
+ * after this, then every agent token of the pair, a one-time approval's (no
+ * grant) too. A token exchange holding one of those requests finishes first,
+ * and its token is revoked here. Used by the switch turned off
+ * (setAgentAppAccess) and by a range narrowed to `selected`
+ * (setInstallAgentAccess), for each agent it turns off.
+ */
+async function withdrawAgentAppLogins(executor: DatabaseExecutor, input: {
+  serverId: string;
+  agentId: string;
+  clientId: string;
+  actorUserId: string;
+  requests: "open" | "approved";
+  now: Date;
+}): Promise<void> {
+  await executor.update(oauthAccessRequests).set({
+    status: "denied",
+    remember: false,
+    resolvedByUserId: input.actorUserId,
+    resolvedAt: input.now,
+    updatedAt: input.now,
+  }).where(and(
+    eq(oauthAccessRequests.serverId, input.serverId),
+    eq(oauthAccessRequests.agentId, input.agentId),
+    eq(oauthAccessRequests.clientId, input.clientId),
+    input.requests === "open"
+      ? openAccessRequestPredicate()
+      : and(eq(oauthAccessRequests.status, "approved"), isNull(oauthAccessRequests.consumedAt)),
+  ));
+  await executor.update(oauthAccessTokens).set({ revokedAt: input.now }).where(and(
+    eq(oauthAccessTokens.serverId, input.serverId),
+    eq(oauthAccessTokens.agentId, input.agentId),
+    eq(oauthAccessTokens.clientId, input.clientId),
+    eq(oauthAccessTokens.principalType, "agent"),
+    isNull(oauthAccessTokens.revokedAt),
+  ));
+}
+
+/**
+ * What changing an installation's range would do, as oauthAppAgentAccess reads
+ * the agents before and after (#proj-apps:#102): which agents turn off, stay on,
+ * turn on and stay off. `all` → `selected` turns off every agent without an
+ * active grant; `selected` → `all` turns on every agent nobody turned off.
+ * Both directions are confirmed against this (setInstallAgentAccess).
+ */
+export type InstallAgentAccessPreview = {
+  installationId: string;
+  clientId: string;
+  clientKey: string;
+  currentMode: AppAgentAccessMode;
+  mode: AppAgentAccessMode;
+  turningOff: string[];
+  stayingOn: string[];
+  turningOn: string[];
+  stayingOff: string[];
+};
+
+/** The sets a range change confirms: turningOff/stayingOn towards `selected`, turningOn/stayingOff towards `all`. */
+export type InstallAgentAccessExpectation = {
+  turningOff?: readonly string[];
+  stayingOn?: readonly string[];
+  turningOn?: readonly string[];
+  stayingOff?: readonly string[];
+};
+
+/** The range change's confirmed sets no longer match: the fresh preview to show again. */
+export class InstallAgentAccessChangedError extends Error {
+  readonly code = "agent_access_changed" as const;
+  constructor(readonly preview: InstallAgentAccessPreview) {
+    super("Which agents this change turns on or off has changed since you saw it. Review the agents again and confirm.");
+    this.name = "InstallAgentAccessChangedError";
+  }
+}
+
+async function readInstallForAgentAccess(executor: DatabaseExecutor, input: { serverId: string; installId: string; lock: boolean }) {
+  const query = executor.select({
+    installationId: oauthClientInstalls.id,
+    clientId: oauthClients.id,
+    clientKey: oauthClients.clientId,
+    agentAccess: oauthClientInstalls.agentAccess,
+  }).from(oauthClientInstalls)
+    .innerJoin(oauthClients, eq(oauthClients.id, oauthClientInstalls.clientId))
+    .where(and(
+      eq(oauthClientInstalls.id, input.installId),
+      eq(oauthClientInstalls.serverId, input.serverId),
+      // A range is a third-party App's installation's only (installationAgentAccessMode).
+      eq(oauthClients.appType, "third_party_global"),
+      oauthClientIsUserManagedPredicate(),
+    ))
+    .limit(1);
+  const [install] = input.lock ? await query.for("update", { of: oauthClientInstalls }) : await query;
+  return install ?? null;
+}
+
+async function computeInstallAgentAccessPreview(
+  executor: DatabaseExecutor,
+  serverId: string,
+  install: { installationId: string; clientId: string; clientKey: string; agentAccess: unknown },
+  mode: AppAgentAccessMode,
+): Promise<InstallAgentAccessPreview> {
+  const currentMode = readAppAgentAccessMode(install.agentAccess);
+  const [before, after] = await Promise.all([
+    oauthAppAgentAccess(serverId, [install.clientId], { executor, modeOverride: new Map([[install.clientId, currentMode]]) }),
+    oauthAppAgentAccess(serverId, [install.clientId], { executor, modeOverride: new Map([[install.clientId, mode]]) }),
+  ]);
+  const onBefore = new Set(before.get(install.clientId)?.agentIds ?? []);
+  const onAfter = new Set(after.get(install.clientId)?.agentIds ?? []);
+  const everyone = [...(before.get(install.clientId)?.agentIds ?? []), ...(before.get(install.clientId)?.exceptAgentIds ?? [])];
+  const preview: InstallAgentAccessPreview = {
+    installationId: install.installationId,
+    clientId: install.clientId,
+    clientKey: install.clientKey,
+    currentMode,
+    mode,
+    turningOff: [],
+    stayingOn: [],
+    turningOn: [],
+    stayingOff: [],
+  };
+  for (const agentId of everyone) {
+    const list = onBefore.has(agentId)
+      ? (onAfter.has(agentId) ? preview.stayingOn : preview.turningOff)
+      : (onAfter.has(agentId) ? preview.turningOn : preview.stayingOff);
+    list.push(agentId);
+  }
+  return preview;
+}
+
+/** The preview of changing this Server's installation to `mode`, or null when it isn't one here. */
+export async function previewInstallAgentAccess(input: { serverId: string; installId: string; mode: AppAgentAccessMode }) {
+  const db = getDbForService();
+  const install = await readInstallForAgentAccess(db, { ...input, lock: false });
+  return install ? computeInstallAgentAccessPreview(db, input.serverId, install, input.mode) : null;
+}
+
+function sameAgentSet(a: readonly string[] | undefined, b: readonly string[]): boolean {
+  if (!a) return false;
+  const left = new Set(a);
+  return left.size === b.length && b.every((id) => left.has(id));
+}
+
+/**
+ * Changes an installation's range (PUT /api/integrations/installs/:installId/agent-access),
+ * once the person confirmed what it does: towards `selected`, exactly the agents
+ * that turn off and stay on; towards `all`, exactly the agents that turn on and
+ * stay off. Any other set refuses with the fresh preview. Writes no block and
+ * no grant: an agent without a grant is simply off under `selected`, and back
+ * on under `all` unless a person turned it off. Towards `selected`, the agents
+ * turning off lose their one-time approvals' tokens and unredeemed codes
+ * (withdrawAgentAppLogins). Audited
+ * (`installation.agent_access_changed`). Null when the installation isn't one here.
+ */
+export async function setInstallAgentAccess(input: {
+  serverId: string;
+  installId: string;
+  mode: AppAgentAccessMode;
+  expected: InstallAgentAccessExpectation;
+  actorUserId: string;
+  actorRole?: ServerRole | null;
+}): Promise<{ preview: InstallAgentAccessPreview; changed: boolean } | null> {
+  return getDbForService().transaction(async (tx) => {
+    const install = await readInstallForAgentAccess(tx, { ...input, lock: true });
+    if (!install) return null;
+    let preview = await computeInstallAgentAccessPreview(tx, input.serverId, install, input.mode);
+    if (preview.currentMode === input.mode) return { preview, changed: false };
+    // Towards `selected`, each agent turning off is locked (after the
+    // installation row: lockAgentAppPair's order; by agent id, so two
+    // changes never wait on each other) and the agents read again under the
+    // locks, so no switch or approval lands between this and the withdrawal below.
+    const lockedOff = new Set<string>();
+    if (input.mode === "selected" && preview.turningOff.length > 0) {
+      for (const agentId of [...preview.turningOff].sort()) {
+        await lockAgentAppPair(tx, agentId, install.clientId);
+        lockedOff.add(agentId);
+      }
+      preview = await computeInstallAgentAccessPreview(tx, input.serverId, install, input.mode);
+      if (!preview.turningOff.every((agentId) => lockedOff.has(agentId))) throw new InstallAgentAccessChangedError(preview);
+    }
+    const confirmed = input.mode === "selected"
+      ? sameAgentSet(input.expected.turningOff, preview.turningOff) && sameAgentSet(input.expected.stayingOn, preview.stayingOn)
+      : sameAgentSet(input.expected.turningOn, preview.turningOn) && sameAgentSet(input.expected.stayingOff, preview.stayingOff);
+    if (!confirmed) throw new InstallAgentAccessChangedError(preview);
+    const now = new Date();
+    await tx.update(oauthClientInstalls).set({ agentAccess: input.mode, updatedAt: now })
+      .where(eq(oauthClientInstalls.id, install.installationId));
+    // An agent turning off has no grant, but may hold a one-time approval's
+    // token or code: they end with the range, as the switch turned off ends
+    // them. A pending request stays: approving it now turns the agent on
+    // (approveAccessRequest).
+    if (input.mode === "selected") {
+      for (const agentId of [...preview.turningOff].sort()) {
+        await withdrawAgentAppLogins(tx, {
+          serverId: input.serverId, agentId, clientId: install.clientId, actorUserId: input.actorUserId, requests: "approved", now,
+        });
+      }
+      // Each agent this turned off, once (#proj-apps:#110).
+      await tellAppsOfAgentAppAccessChange(tx, {
+        change: "turned_off", serverId: input.serverId, clientId: install.clientId, agentIds: preview.turningOff,
+        actorUserId: input.actorUserId, at: now,
+      });
+    }
+    await integrationAuditService.recordIntegrationAuditEvent({
+      serverId: input.serverId,
+      clientId: install.clientId,
+      eventType: "installation.agent_access_changed",
+      outcome: "success",
+      source: "web",
+      actor: { type: "human", id: input.actorUserId },
+      subject: { type: "app", id: install.clientId },
+      target: { type: "installation", id: install.installationId },
+      metadata: {
+        clientKey: install.clientKey,
+        installationId: install.installationId,
+        actingAs: "admin",
+        before: preview.currentMode,
+        after: input.mode,
+        turnedOffAgentIds: preview.turningOff,
+        turnedOnAgentIds: preview.turningOn,
+        stayingOnCount: preview.stayingOn.length,
+        stayingOffCount: preview.stayingOff.length,
+        ...integrationAuditService.serverAuditContextMetadata({ actorRole: input.actorRole }),
+      },
+    }, tx);
+    return { preview, changed: true };
   });
 }
 
@@ -5401,6 +6924,62 @@ export async function grantOAuthUserConsent(executor: DatabaseExecutor, input: {
     set: oauthUserConsentRegrantSet(input.now),
   }).returning();
   return consent!;
+}
+
+/**
+ * The scopes of a person's active consent to an App: the per-Server one, or
+ * the account-mode one when `serverId` is null. Null when there is none (never
+ * given, or revoked). Any active consent counts, a login's or a link preview's
+ * "allow" (which grants `openid profile`): its scopes say what it covers. Read
+ * by the setup page's lookup and when a host skipped the confirm because of it
+ * (#proj-workspace:#357).
+ */
+export async function activeOAuthUserConsentScopes(input: {
+  userId: string;
+  serverId: string | null;
+  clientId: string;
+}): Promise<string[] | null> {
+  const [consent] = await getDb()
+    .select({ scopes: oauthUserConsents.scopes })
+    .from(oauthUserConsents)
+    .where(and(
+      eq(oauthUserConsents.userId, input.userId),
+      eq(oauthUserConsents.clientId, input.clientId),
+      input.serverId === null ? isNull(oauthUserConsents.serverId) : eq(oauthUserConsents.serverId, input.serverId),
+      isNull(oauthUserConsents.revokedAt),
+    ))
+    .limit(1);
+  return consent ? consent.scopes : null;
+}
+
+/** Whether a consent's scopes cover a login's (already normalised) scopes. */
+export function consentCoversRequestedScopes(granted: readonly string[], requested: readonly string[]): boolean {
+  const have = new Set(granted);
+  return requested.every((scope) => have.has(scope));
+}
+
+/**
+ * `confirmSkipped`: the host didn't show its confirm because the lookup said
+ * the person's consent covers this login (#proj-workspace:#357). Checked by
+ * the issuer past every refusal the normal approval gives, on the normalised
+ * scopes, before any code: without an active consent covering them, no code.
+ */
+export async function requireCoveringConsent(input: {
+  userId: string;
+  serverId: string | null;
+  clientId: string;
+  scopes: readonly string[];
+}): Promise<void> {
+  const granted = await activeOAuthUserConsentScopes(input);
+  if (!granted || !consentCoversRequestedScopes(granted, input.scopes)) throw new OAuthConsentRequiredError();
+}
+
+/** A host skipped the confirm because consent was already given, but it wasn't (or no longer covers the login). */
+export class OAuthConsentRequiredError extends Error {
+  constructor() {
+    super("consent_required");
+    this.name = "OAuthConsentRequiredError";
+  }
 }
 
 /**
@@ -5464,6 +7043,32 @@ export async function oauthAgentOwnerSub(agentId: string, executor: DatabaseExec
   return (await findAgentOwner(executor, agentId))?.id ?? null;
 }
 
+/**
+ * The token exchange's `access_denied` for a Server-bound Agent request: an
+ * OAuthInstallationRemovedError when the App's installation there was
+ * removed after the request was made and none is there now (the uninstall
+ * denied the request), else the plain error.
+ */
+async function accessDeniedFor(
+  tx: DatabaseExecutor,
+  request: { clientId: string; serverId: string; createdAt: Date; principalType: string | null },
+): Promise<Error> {
+  // The agent_request grant only (#proj-stamp:#174): a person's code keeps the bare denial.
+  if (request.principalType !== "agent") return new Error("access_denied");
+  const removal = await findAppInstallationRemoval(tx, {
+    clientId: request.clientId,
+    serverId: request.serverId,
+    removedSince: request.createdAt,
+  });
+  return removal ? new OAuthInstallationRemovedError(removal, "access_denied") : new Error("access_denied");
+}
+
+/** The Server is deleted (`servers.deleted_at` set); its rows wait for the purge. */
+async function isServerDeleted(tx: DatabaseExecutor, serverId: string): Promise<boolean> {
+  const [server] = await tx.select({ deletedAt: servers.deletedAt }).from(servers).where(eq(servers.id, serverId)).limit(1);
+  return Boolean(server?.deletedAt);
+}
+
 export async function exchangeAccessRequest(input: {
   clientId: string;
   requestId: string;
@@ -5511,11 +7116,19 @@ export async function exchangeAccessRequest(input: {
       if (input.requireServerBound) throw new OAuthGrantNotServerBoundError();
       return exchangeAccountAccessRequest(tx, request, { now, resource: input.resource });
     }
+    const removalAsked = { clientId: request.clientId, serverId: request.serverId, createdAt: request.createdAt, principalType: request.principalType };
+    // An Agent's request on a deleted Server: its installation is gone with
+    // the Server (which neither denies the request nor deletes the row before
+    // the purge), so it is refused as an uninstall's denied request is.
+    if (request.principalType === "agent" && await isServerDeleted(tx, request.serverId)) {
+      throw await accessDeniedFor(tx, removalAsked);
+    }
     if (request.status === "pending") {
       throw new Error("authorization_pending");
     }
     if (request.status === "denied") {
-      throw new Error("access_denied");
+      // An uninstall denies the open requests: say so when it did.
+      throw await accessDeniedFor(tx, removalAsked);
     }
     if (request.consumedAt) {
       throw new Error("request_already_consumed");
@@ -5545,6 +7158,15 @@ export async function exchangeAccessRequest(input: {
     if (principalType === "human" && await isAccountModeClient(request.clientId, tx)) {
       throw new OAuthLoginModeChangedError();
     }
+    // A person's otherwise exchangeable code on a deleted Server (#proj-stamp:#174):
+    // refused here with the bare access_denied (no `reason` for a person),
+    // rather than issued as a token every read treats as dead
+    // (getIdentityByAccessToken). The code's refusals above keep their
+    // answers; this one comes before the suspension check below and before
+    // openid_identity_unavailable, as the Agent's deleted-Server check does.
+    if (principalType === "human" && await isServerDeleted(tx, request.serverId)) {
+      throw new Error("access_denied");
+    }
     // A code issued before the installation was suspended must not become a
     // token after it. Read live, for humans and agents alike. An uninstall
     // already denies open requests; a row missing anyway fails closed as
@@ -5552,6 +7174,10 @@ export async function exchangeAccessRequest(input: {
     const [availability] = await tx.select({
       appType: oauthClients.appType,
       agentHandoffProtocol: oauthClients.agentHandoffProtocol,
+      // The installation the token is issued under: the token answer names it
+      // (`installation_id`; a person's only when active), read with the live
+      // check below.
+      installationId: oauthClientInstalls.id,
       installStatus: oauthClientInstalls.status,
       approvedScopes: oauthClientInstalls.approvedScopes,
     }).from(oauthClients)
@@ -5572,7 +7198,7 @@ export async function exchangeAccessRequest(input: {
       if (!timingSafeEqual(Buffer.from(actual), Buffer.from(challenge))) throw new Error("Access request not found");
     }
     if (availability?.appType === "third_party_global" && availability.installStatus !== "active") {
-      if (availability.installStatus === null) throw new Error("access_denied");
+      if (availability.installStatus === null) throw await accessDeniedFor(tx, removalAsked);
       throw new OAuthInstallationSuspendedError();
     }
     // The token carries only what the installation approves now, for humans
@@ -5674,6 +7300,10 @@ export async function exchangeAccessRequest(input: {
       resource,
       token: createdToken,
       identity,
+      /** The App's installation on the request's Server; null with none (a server-local App without one). */
+      installationId: availability?.installationId ?? null,
+      /** That installation's status, read with it; null with none. A person's token answer names only an active one. */
+      installationStatus: availability?.installStatus ?? null,
     };
   });
 }
@@ -5702,6 +7332,32 @@ export async function createThirdPartyAgentEvent(input: {
    * repeat keeps the first event's.
    */
   delivery?: ThirdPartyAgentEventDelivery;
+  /**
+   * #proj-apps:#101: normalized by normalizeThirdPartyEventContent (title,
+   * relation, category) and normalizeThirdPartyEventObject (object title and
+   * state). Stored only; nothing decides a wake by them yet. A deduped repeat
+   * keeps the first event's.
+   */
+  presentation?: {
+    title: string;
+    titleTruncated: boolean;
+    objectTitle: string | null;
+    objectTitleTruncated: boolean;
+    objectState: AppAgentEventObjectState | null;
+    relation: AppAgentEventRelation | null;
+    category: string | null;
+  };
+  /**
+   * #proj-apps:#101: the wake rules' record (appNotificationWakeRules.ts):
+   * the rule and follow where app_notification_wake_rules_v0 decided, and the
+   * shadow step-3 result for every event. Never answered to the App.
+   */
+  wake?: {
+    wakeRule: "a" | "b" | "c" | "d" | "e" | "f" | null;
+    wakeFollow: "auto" | "refollow" | null;
+    shadowWakeOutcome: "wake" | "inbox" | "hidden";
+    shadowWakeRule: "a" | "b" | "c" | "d" | "e" | "f";
+  };
 }) {
   const db = getDbForService();
   const now = new Date();
@@ -5743,6 +7399,8 @@ export async function createThirdPartyAgentEvent(input: {
     relatedChannelId: input.relatedChannelId ?? null,
     delivery: input.delivery ?? "wake",
     wakeCoalescedAt: input.delivery === "inbox" ? now : null,
+    ...(input.presentation ?? {}),
+    ...(input.wake ?? {}),
   }).onConflictDoNothing().returning();
 
   if (!event) {
@@ -5766,6 +7424,11 @@ export async function createThirdPartyAgentEvent(input: {
     created: true,
     shouldDeliver: true,
   };
+}
+
+/** D25: this event woke the agent past its choices or the App's declaration; the hourly cap counts it. */
+export async function markThirdPartyAgentEventWakePierced(eventId: string): Promise<void> {
+  await getDbForService().update(thirdPartyAgentEvents).set({ wakePierced: true }).where(eq(thirdPartyAgentEvents.id, eventId));
 }
 
 export async function markThirdPartyAgentEventDelivered(eventId: string) {

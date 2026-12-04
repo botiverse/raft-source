@@ -20,6 +20,7 @@ import {
   ListRowTitle,
   Status,
   toast,
+  helperText,
 } from "@botiverse/raft-ui";
 import { DialogActions, DialogCommit } from "../components/ui/NarrowDialog";
 import { useTimeFormatter } from "../hooks/useTimeFormatter";
@@ -111,14 +112,13 @@ export function WeChatConnectionView({
           <Banner status="success" size="sm" data-testid="wechat-connected-banner">
             <CircleCheck />
             <BannerTitle>{formatMessage({ id: "assistant.wechat.connectedNow" })}</BannerTitle>
-            <BannerDescription>{formatMessage({ id: "assistant.wechat.tryIt" }, { name })}</BannerDescription>
           </Banner>
         ) : stopped ? (
           <Banner status="warning" size="sm" data-testid="wechat-reconnect-banner">
             <TriangleAlert />
             <BannerTitle>{formatMessage({ id: "assistant.wechat.reconnectTitle" })}</BannerTitle>
             <BannerDescription>
-              {formatMessage({ id: available && block ? RECONNECT_BODY_IDS[block] : "assistant.wechat.reconnectBody" }, { name })}
+              {helperText(formatMessage({ id: available && block ? RECONNECT_BODY_IDS[block] : "assistant.wechat.reconnectBody" }, { name }), { why: "consequence", about: "WeChat connection" })}
             </BannerDescription>
             {available && block === null ? (
               <BannerAction>

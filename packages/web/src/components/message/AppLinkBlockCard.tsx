@@ -1,5 +1,7 @@
-import { useId, useRef } from "react";
+import { lazy, Suspense, useId, useRef } from "react";
 import type { ComponentType, ReactNode, RefObject } from "react";
+import { loadedModule } from "../../boot/sharedModule";
+import { loadLinkCardActions } from "./linkCardActionsChunk";
 import {
   AppLinkCard,
   AppLinkCardBody,
@@ -14,11 +16,13 @@ import { BASE_MARKDOWN_COMPONENTS } from "../markdown/MarkdownContent";
 import Tooltip from "../ui/Tooltip";
 import { AppLinkIcon } from "./AppLinkIcon";
 import { LinkCardBoundary } from "./LinkCardBoundary";
-import { LinkCardActions, LinkCardConfirmDialog } from "./LinkCardActions";
 import { LinkCardElements } from "./LinkCardElements";
+
+const LazyLinkCardActions = lazy(() => loadLinkCardActions().then((mod) => ({ default: mod.LinkCardActions })));
+const LazyLinkCardConfirmDialog = lazy(() => loadLinkCardActions().then((mod) => ({ default: mod.LinkCardConfirmDialog })));
 import { appLinkBlockLayout, messageLinkKey, useMessageAppLinkBlocks } from "./useMessageLinkCards";
 import type { AppLinkBlockResult, MessageAppLinkBlocks } from "./useMessageLinkCards";
-import { webLinkProps } from "../../features/webPreview/webLinkRouting";
+import { appTabLinkProps, webLinkProps } from "../../features/webPreview/webLinkRouting";
 
 // Version 3 block cards (RFC 076 §14; DS Navigation › Block cards, raft-ui
 // AppLinkCard): an App's card drawn in the message after its link's paragraph,
@@ -42,6 +46,9 @@ export function AppLinkBlockCard({ result }: { result: AppLinkBlockResult }) {
   const href = appLinkOpenHref(result.url);
   const domain = appLinkDomain(result.url);
   if (!href || !domain || !result.cardV2) return null;
+  const loadedActions = loadedModule(loadLinkCardActions);
+  const CardActions = loadedActions?.LinkCardActions ?? LazyLinkCardActions;
+  const CardConfirmDialog = loadedActions?.LinkCardConfirmDialog ?? LazyLinkCardConfirmDialog;
   return (
     <>
       {/* Per-viewer App data: share screenshots strip it (selectScreenshot.ts). */}
@@ -57,9 +64,13 @@ export function AppLinkBlockCard({ result }: { result: AppLinkBlockResult }) {
             <LinkCardElements card={result.cardV2} surface="card" />
           </LinkCardBoundary>
         </AppLinkCardBody>
-        <LinkCardActions result={result} owner={owner} placement="block" />
+        <Suspense fallback={null}>
+          <CardActions result={result} owner={owner} placement="block" />
+        </Suspense>
       </AppLinkCard>
-      <LinkCardConfirmDialog result={result} owner={owner} finalFocus={titleLink} />
+      <Suspense fallback={null}>
+        <CardConfirmDialog result={result} owner={owner} finalFocus={titleLink} />
+      </Suspense>
     </>
   );
 }
@@ -77,7 +88,7 @@ function AppLinkBlockTitle({ id, title, href, linkRef }: { id: string; title: st
   return (
     <Tooltip content={title} disabled={!truncated} triggerProps={SELECTABLE_TRIGGER}>
       <AppLinkCardTitle ref={titleRef} id={id} data-slot="app-link-card-title" data-link-card-title="">
-        <a ref={linkRef} href={href} target="_blank" rel="noopener noreferrer" {...webLinkProps}>{title}</a>
+        <a ref={linkRef} href={href} target="_blank" rel="noopener noreferrer" {...webLinkProps} {...appTabLinkProps}>{title}</a>
       </AppLinkCardTitle>
     </Tooltip>
   );

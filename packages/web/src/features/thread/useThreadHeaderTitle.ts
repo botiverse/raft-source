@@ -9,6 +9,7 @@ import { resolveMessageSenderMember } from "../../utils/messageSenderMember";
 import { resolveThreadHeaderOriginal } from "./threadHeaderTitle";
 import { openThreadParentInConversation } from "./threadParentConversation";
 import { useThreadParentOutOfView } from "./useThreadParentOutOfView";
+import type { ThreadOriginalSender } from "./ThreadOriginalPullDown";
 import type { ThreadParentGlimpse } from "./useThreadParent";
 
 /**
@@ -88,5 +89,12 @@ export function useThreadHeaderTitle({
       navigate,
     });
   }, [headerOriginal, isDesktop, navigate, parentChannelId, parentMessageId, parentRouteKind, pathname, presentation, serverSlug]);
-  return { headerOriginal, parentOutOfView, handleOpenParentChannelAction };
+  // The pull-down's face for the message (ThreadOriginalPullDown): the name the title says, and the avatar.
+  const originalSender = useMemo<ThreadOriginalSender | null>(() => {
+    if (headerOriginal?.state !== "shown" || !parentMessage) return null;
+    return parentMessage.senderType === "agent"
+      ? { name: headerOriginal.sender, type: "agent", avatarUrl: senderAgent?.avatarUrl ?? null }
+      : { name: headerOriginal.sender, type: "human", avatarUrl: senderMember?.avatarUrl ?? null };
+  }, [headerOriginal, parentMessage, senderAgent?.avatarUrl, senderMember?.avatarUrl]);
+  return { headerOriginal, parentOutOfView, handleOpenParentChannelAction, originalSender };
 }

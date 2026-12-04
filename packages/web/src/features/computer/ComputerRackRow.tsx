@@ -1,7 +1,7 @@
 import { memo, useCallback, useMemo } from "react";
 import type { CSSProperties, DragEvent, ReactNode } from "react";
 import { useIntl } from "react-intl";
-import { Badge, Card, CardContent, CardDescription, CardHeader, CardLeading, CardTitle, CardTrailing, Separator } from "@botiverse/raft-ui";
+import { Badge, Card, CardContent, CardHeader, CardLeading, CardSubtitle, CardTitle, CardTrailing, Separator } from "@botiverse/raft-ui";
 import { useAppNavigate } from "../../hooks/useAppNavigate";
 import { useServerPermissions } from "../../hooks/useServerPermissions";
 import type { Agent } from "../../store/agentStore";
@@ -20,6 +20,7 @@ import { liveDiskStatus, liveMemoryStatus } from "../../components/agentMigratio
 import { ComputerActionConfirms } from "../../components/machine/ComputerActionConfirms";
 import { ComputerDeviceIcon } from "../../components/machine/ComputerDeviceIcon";
 import StatusDot from "../../components/ui/StatusDot";
+import { TruncatedTooltip } from "../../components/message/TruncatedTooltip";
 import { useThisDeviceRowStatus } from "../../components/machine/localComputer/useThisDeviceRowStatus";
 import { ThisDeviceBadge } from "../../components/machine/localComputer/ThisDeviceBadge";
 import { preloadComputerPanel } from "./machineDetailChunk";
@@ -45,6 +46,11 @@ import { RackRowMenu } from "./RackRowMenu";
 // "Selected: content" (the open item is info-soft), and, selected, it no
 // longer answers hover.
 const RACK_SELECTED_SURFACE = "relative bg-info-soft";
+
+// The Computer's description (where people write "don't use this one"): data
+// about the Computer, so ink at 400 a step smaller, as a ListRow subtitle,
+// never grey helper text (raft-design Writing › Helper text).
+const RACK_DESCRIPTION_TYPE = "text-footnote font-normal text-foreground";
 
 interface RackRowProps {
   machine: Machine;
@@ -227,6 +233,16 @@ export const ComputerRackRow = memo(function ComputerRackRow({
       {machine.name}
     </button>
   );
+  // One line under the name, cut with an ellipsis, whole in a tooltip only
+  // when it is cut (tooltip.md: never repeat visible text), above the stretched
+  // link so hover reaches it. The phone's is plain text: a tap opens the
+  // Computer, whose page shows it whole.
+  const description = machine.description?.trim() || null;
+  const descriptionLine = description ? (
+    <TruncatedTooltip content={description} preset="plain" measureOnHover className={`${RACK_ABOVE_LINK} block w-fit max-w-full truncate`} testId={`rack-row-description-${machine.id}`}>
+      {description}
+    </TruncatedTooltip>
+  ) : null;
   const thisDeviceBadge = thisDevice ? <ThisDeviceBadge className={RACK_ABOVE_LINK} testId={`rack-this-device-${machine.id}`} /> : null;
   const diskLowBadge = diskLow ? (
     <Badge
@@ -340,7 +356,7 @@ export const ComputerRackRow = memo(function ComputerRackRow({
     );
     return (
       <Card
-        className={`${linkSurface} h-full transition-colors ${surface}`}
+        className={`${linkSurface} h-full [content-visibility:auto] ${offline ? "[contain-intrinsic-block-size:auto_180px]" : "[contain-intrinsic-block-size:auto_280px]"} ${surface}`}
         data-testid={`rack-row-${machine.id}`}
         data-this-device={thisDevice ? "true" : undefined}
         data-layout="card"
@@ -358,9 +374,12 @@ export const ComputerRackRow = memo(function ComputerRackRow({
               the sections below line up across cards): the OS name gives way
               (truncated, whole in its title), the version and its upgrade
               never do. Offline cards have no meters to line up; they wrap. */}
-          <CardDescription className={`col-span-2 font-mono text-mono-meta text-foreground-hint ${offline ? "" : "flex min-w-0 items-baseline gap-x-[1ch] whitespace-nowrap"}`} data-testid={`rack-row-facts-${machine.id}`}>
+          <CardSubtitle className={`col-span-2 font-mono text-mono-meta text-foreground-hint ${offline ? "" : "flex min-w-0 items-baseline gap-x-[1ch] whitespace-nowrap"}`} data-testid={`rack-row-facts-${machine.id}`}>
             {facts}
-          </CardDescription>
+          </CardSubtitle>
+          {/* Under the facts, from the card's left edge like the owner line
+              (Artea, 2026-11-27, #proj-workspace:9458f55a); no line without one. */}
+          {descriptionLine ? <div className={`col-span-full min-w-0 ${RACK_DESCRIPTION_TYPE}`}>{descriptionLine}</div> : null}
           <ComputerOwnerLabel machine={machine} className="col-span-2 min-w-0 truncate text-caption text-foreground-hint" />
         </CardHeader>
         <CardContent className="flex flex-1 flex-col gap-3">
@@ -399,7 +418,9 @@ export const ComputerRackRow = memo(function ComputerRackRow({
     );
   }
 
-  const slots = agents.length > 0 ? <RackSlotStrip testId={`rack-slots-${machine.id}`}>{slotList}</RackSlotStrip> : null;
+  const slots = agents.length > 0
+    ? <RackSlotStrip testId={`rack-slots-${machine.id}`} inlineMaxSlots={variant === "desktop" ? 1 : 4}>{slotList}</RackSlotStrip>
+    : null;
 
   if (variant === "phone") {
     // The design's phone block: name line with the version (or Offline) on
@@ -419,6 +440,7 @@ export const ComputerRackRow = memo(function ComputerRackRow({
             {offline ? (local ? local.label : formatMessage({ id: "machine.detail.offline" })) : <>{versionText}{versionFact}</>}
           </span>
         </div>
+        {description ? <div className={`mt-0.5 truncate ${RACK_DESCRIPTION_TYPE}`} data-testid={`rack-row-description-${machine.id}`}>{description}</div> : null}
         <ComputerOwnerLabel machine={machine} className="mt-1 block truncate text-caption text-foreground-hint" />
         {slots && <div className="mt-2">{slots}</div>}
         {!offline && (columns.usage.length > 0 || columns.other.length > 0) && (
@@ -441,7 +463,7 @@ export const ComputerRackRow = memo(function ComputerRackRow({
   return (
     <div
       role="row"
-      className={`${linkSurface} flex min-h-12 items-center gap-3 border-b border-line-hairline px-(--surface-inset) py-1 transition-colors ${surface}`}
+      className={`${linkSurface} flex min-h-12 items-center gap-3 border-b border-line-hairline px-(--surface-inset) py-1 [content-visibility:auto] [contain-intrinsic-block-size:auto_72px] ${surface}`}
       data-testid={`rack-row-${machine.id}`}
       data-this-device={thisDevice ? "true" : undefined}
       {...dropProps}
@@ -451,6 +473,7 @@ export const ComputerRackRow = memo(function ComputerRackRow({
           the fixed column. */}
       <div role="cell" className={offline ? "min-w-[252px] max-w-[400px] shrink-0" : `${RACK_IDENTITY_WIDTH} shrink-0`}>
         {identity}
+        {descriptionLine ? <div className={`mt-0.5 pl-[28px] ${RACK_DESCRIPTION_TYPE}`}>{descriptionLine}</div> : null}
         <div className={`mt-0.5 whitespace-nowrap pl-[28px] font-mono text-mono-meta text-foreground-hint ${offline ? "truncate" : "flex min-w-0 items-baseline gap-x-[1ch]"}`} data-testid={`rack-row-facts-${machine.id}`}>
           {facts}
         </div>

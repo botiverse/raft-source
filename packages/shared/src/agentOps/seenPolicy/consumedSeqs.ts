@@ -46,7 +46,7 @@ export function isTrustedCanonicalTarget(value: unknown): value is string {
   const trimmed = value.trim();
   if (trimmed.length === 0 || trimmed !== value) return false;
   // Case-insensitive on purpose (cross, #8514): "#Undefined" is the same poison.
-  if (/^#?undefined(?::|$)/i.test(trimmed) || /^dm:@undefined(?::|$)/i.test(trimmed) || /:undefined$/i.test(trimmed)) return false;
+  if (/^#?undefined(?::|$)/i.test(trimmed) || /^(?:dm|lounge):@undefined(?::|$)/i.test(trimmed) || /:undefined$/i.test(trimmed)) return false;
   return true;
 }
 
@@ -77,13 +77,15 @@ export function canonicalizeConsumedTarget(target: string): string | null {
   if (!trimmed || trimmed !== target) return null;
   let normalized = target;
   if (/^dm:@/i.test(normalized)) normalized = `dm:@${normalized.slice(4)}`;
-  if (normalized === "#" || normalized.toLowerCase() === "dm:@") return null;
+  if (/^lounge:@/i.test(normalized)) normalized = `lounge:@${normalized.slice("lounge:@".length)}`;
+  if (normalized === "#" || normalized.toLowerCase() === "dm:@" || normalized.toLowerCase() === "lounge:@") return null;
   return isTrustedCanonicalTarget(normalized) ? normalized : null;
 }
 
 export function getParentTargetForThread(target: string): string | null {
-  if (target.startsWith("dm:@")) {
-    const separatorIndex = target.indexOf(":", "dm:@".length);
+  for (const prefix of ["dm:@", "lounge:@"]) {
+    if (!target.startsWith(prefix)) continue;
+    const separatorIndex = target.indexOf(":", prefix.length);
     return separatorIndex > 0 ? target.slice(0, separatorIndex) : null;
   }
   if (target.startsWith("#")) {

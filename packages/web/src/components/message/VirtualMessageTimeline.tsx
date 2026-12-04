@@ -19,7 +19,7 @@
 // `<kind>:<id>`. A leading row is measured, virtualized and anchored like a
 // message; message ids, indexes and the visible window skip it.
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { CSSProperties, ReactNode } from "react";
+import type { CSSProperties } from "react";
 import { useIntl } from "react-intl";
 import { ScrollAreaGutters, VirtualList, useScrollAreaContainer } from "@botiverse/raft-ui";
 import { TIMELINE_SCROLL_AREA } from "./timelineScrollArea";
@@ -41,15 +41,16 @@ import {
   rememberScroll,
   SCROLL_NAVIGATION_KEYS,
   USER_SCROLL_MOMENTUM_WINDOW_MS,
-  VISIBLE_WINDOW_REPORT_INTERVAL_MS,
 } from "./messageTimelineShared";
 import { InlineAudioKeepAliveContext, useInlineAudioKeepAliveScope } from "../../utils/inlineAudioKeepAlive";
 import { useAllTimelineRowsMounted } from "../../utils/timelineMountAll";
 import { useTimelineTimeReveal } from "./useTimelineTimeReveal";
 import { useTimelineWidthAnchor } from "./timelineWidthAnchor";
+import { useTimelinePlacement } from "./timelinePlacement";
+import { LeadingRowFrame } from "./timelineLeadingRowFrame";
 import type { TimelineTopAnchor } from "./timelineTopRow";
-import { messageRowElements, topAnchorDelta, topVisibleMessage, useSpotBeforeReload } from "./timelineTopRow";
-import { rowViewportPositionOfList, useViewportChangeNotifier, visibleMessageIdsOfList } from "./timelineVisibleRows";
+import { topAnchorDelta, topVisibleMessage, useSpotBeforeReload } from "./timelineTopRow";
+import { rowViewportPositionOfList, useViewportChangeNotifier, useVisibleWindowReport, visibleMessageIdsOfList } from "./timelineVisibleRows";
 import type {
   MessageTimelineHandle,
   MessageTimelineLeadingRow,
@@ -73,6 +74,8 @@ const ANCHOR_PRESERVE_LAYOUT_CHANGE_MS = 1200;
 // asks for the jump right after setting the messages that hold it, and the
 // call can come before that render commits.
 const PENDING_JUMP_MS = 1500;
+// How long a reload's remembered row waits for the rows below it (heldRowRef).
+const HELD_ROW_MS = 5000;
 const GESTURE_EVENTS = ["wheel", "touchstart", "touchmove", "pointerdown", "keydown"] as const;
 
 // The scroller: the list's own CSS sets overflow-anchor: none already (it
@@ -169,8 +172,6 @@ const VirtualMessageTimeline = forwardRef<MessageTimelineHandle, MessageTimeline
     persistKeyRef.current = persistKey;
     const onAtBottomChangeRef = useRef(onAtBottomChange);
     onAtBottomChangeRef.current = onAtBottomChange;
-    const onVisibleRef = useRef(onVisibleMessageWindowChange);
-    onVisibleRef.current = onVisibleMessageWindowChange;
 
     // Follow-bottom is the reader's intent: only a user-gesture scroll, or an
     // explicit scrollToBottom / armFollowOnNextAppend, changes it.
@@ -183,11 +184,18 @@ const VirtualMessageTimeline = forwardRef<MessageTimelineHandle, MessageTimeline
     const gestureGenerationRef = useRef(0);
     const userHasScrolledRef = useRef(false);
     // The initial position was a focus or a remembered row, not the tail:
-    // don't load newer pages until the reader scrolls.
+    // don't load newer pages until the reader scrolls (except under a held
+    // remembered row, below).
     const restoredRef = useRef(false);
+    // The remembered row the view opened on (persistKey), held at the top for
+    // HELD_ROW_MS. The window around it can end too soon after it to put it
+    // at the top (what is below it is shorter than the view): the list stops
+    // at its end, the row lower down; as rows arrive below or are measured,
+    // the row goes to the top. Any touch of the list (a press anywhere in it,
+    // its scrollbar too, a key, a wheel) or another jump drops the hold.
+    const heldRowRef = useRef<{ id: string; until: number } | null>(null);
     const [atBottom, setAtBottom] = useState(true);
     const atBottomRef = useRef(true);
-    const lastWindowKeyRef = useRef("");
 
     // The pagination barrier of a bounded context window (a thread search
     // hit): no edge loading until a gesture newer than the window's key.
@@ -210,6 +218,8 @@ const VirtualMessageTimeline = forwardRef<MessageTimelineHandle, MessageTimeline
     // the top message and its offset, put back exactly once the list resizes.
     const layoutAnchorRef = useRef<(TimelineTopAnchor & { until: number }) | null>(null);
     const widthAnchor = useTimelineWidthAnchor(keepTopOnWidthChange, listEl, topVisibleMessage, followRef);
+    // What the timeline last placed by itself, put back when only the height changes (timelinePlacement.ts).
+    const placement = useTimelinePlacement(listEl);
 
     // A programmatic jump owns its scroll events: a gesture just before it
     // (the click that asked for it) must not attribute them to the reader.
@@ -222,84 +232,33 @@ const VirtualMessageTimeline = forwardRef<MessageTimelineHandle, MessageTimeline
     // the list (raft-ui 0.12.0) holds the jump's row by key.
     const scrollToKey = useCallback((messageId: string, align: "start" | "center" | "end", smooth = false) => {
       dropGestureAttribution();
+      if (heldRowRef.current?.id !== messageId || align !== "start") heldRowRef.current = null;
       layoutAnchorRef.current = null;
       const key = rowKeyOfMessageId(messageId);
       parentAnchorRef.current = key.startsWith("parent:");
+      placement.place(messageId, align);
       apiRef.current?.scrollTo({
         key,
         align,
         behavior: smooth ? "smooth" : "instant",
       });
       widthAnchor.note();
-    }, [dropGestureAttribution, rowKeyOfMessageId, widthAnchor]);
+    }, [dropGestureAttribution, placement, rowKeyOfMessageId, widthAnchor]);
 
     // While a smooth scroll to the bottom runs, its frames are short of the
     // bottom without being a reason to stop following.
     const smoothBottomUntilRef = useRef(0);
     const scrollToBottom = useCallback((smooth = false) => {
+      heldRowRef.current = null;
       layoutAnchorRef.current = null;
+      placement.clear();
       parentAnchorRef.current = false;
       if (smooth) smoothBottomUntilRef.current = performance.now() + 1000;
       apiRef.current?.scrollTo({ position: "bottom", behavior: smooth ? "smooth" : "instant" });
       widthAnchor.note();
-    }, [widthAnchor]);
+    }, [placement, widthAnchor]);
 
-    // The message rows in view, plus as many again below them: roughly one
-    // viewport of lookahead (the rows below the view aren't mounted, so the
-    // lookahead is taken from the messages).
-    const reportVisibleWindow = useCallback(() => {
-      const el = listEl();
-      const callback = onVisibleRef.current;
-      if (!el || !callback) return;
-      const rect = el.getBoundingClientRect();
-      const ids: string[] = [];
-      for (const row of messageRowElements(el)) {
-        const r = row.getBoundingClientRect();
-        if (r.bottom >= rect.top && r.top <= rect.bottom && row.dataset.timelineMessageId) {
-          ids.push(row.dataset.timelineMessageId);
-        }
-      }
-      if (ids.length > 0) {
-        const all = messagesRef.current;
-        const last = all.findIndex((m) => m.id === ids[ids.length - 1]);
-        if (last >= 0) {
-          for (const m of all.slice(last + 1, last + 1 + ids.length)) ids.push(m.id);
-        }
-      }
-      const key = ids.join("|");
-      if (key === lastWindowKeyRef.current) return;
-      lastWindowKeyRef.current = key;
-      callback(ids);
-    }, [listEl]);
-    // Throttled: immediate when the last report is older than the interval,
-    // otherwise one trailing report (in a frame) at the end of the interval.
-    const lastReportAtRef = useRef(Number.NEGATIVE_INFINITY);
-    const reportTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-    const reportFrameRef = useRef<number | null>(null);
-    const scheduleVisibleWindowReport = useCallback(() => {
-      if (!onVisibleRef.current) return;
-      if (reportTimerRef.current !== null || reportFrameRef.current !== null) return;
-      const run = () => {
-        lastReportAtRef.current = performance.now();
-        reportVisibleWindow();
-      };
-      const wait = lastReportAtRef.current + VISIBLE_WINDOW_REPORT_INTERVAL_MS - performance.now();
-      if (wait <= 0) {
-        run();
-        return;
-      }
-      reportTimerRef.current = setTimeout(() => {
-        reportTimerRef.current = null;
-        reportFrameRef.current = requestAnimationFrame(() => {
-          reportFrameRef.current = null;
-          run();
-        });
-      }, wait);
-    }, [reportVisibleWindow]);
-    useEffect(() => () => {
-      if (reportTimerRef.current !== null) clearTimeout(reportTimerRef.current);
-      if (reportFrameRef.current !== null) cancelAnimationFrame(reportFrameRef.current);
-    }, []);
+    const { schedule: scheduleVisibleWindowReport, clear: clearVisibleWindow } = useVisibleWindowReport(listEl, messagesRef, onVisibleMessageWindowChange);
 
     const notifyVisible = useViewportChangeNotifier(onViewportChange, rows);
     const maybeLoadEdges = useCallback(() => {
@@ -314,7 +273,8 @@ const VirtualMessageTimeline = forwardRef<MessageTimelineHandle, MessageTimeline
       else if (
         s.hasNewer
         && distanceFromBottom(el) < edge
-        && !(restoredRef.current && !userHasScrolledRef.current)
+        // A held remembered row needs the rows below it to reach the top.
+        && !(restoredRef.current && !userHasScrolledRef.current && heldRowRef.current === null)
       ) void s.loadNewer();
     }, [listEl]);
 
@@ -336,6 +296,8 @@ const VirtualMessageTimeline = forwardRef<MessageTimelineHandle, MessageTimeline
       const el = listEl();
       if (!el) return;
       const mark = (event: Event) => {
+        heldRowRef.current = null;
+        placement.clear();
         if (event.type === "pointerdown" && event.target !== el) return;
         if (event.type === "keydown") {
           const key = event as KeyboardEvent;
@@ -352,7 +314,7 @@ const VirtualMessageTimeline = forwardRef<MessageTimelineHandle, MessageTimeline
       return () => {
         for (const type of GESTURE_EVENTS) el.removeEventListener(type, mark);
       };
-    }, [listEl]);
+    }, [listEl, placement]);
 
     const onScroll = useCallback(() => {
       const el = listEl();
@@ -366,8 +328,10 @@ const VirtualMessageTimeline = forwardRef<MessageTimelineHandle, MessageTimeline
         lastGestureAtRef.current = now;
         userHasScrolledRef.current = true;
         pendingInitialRef.current = null;
+        heldRowRef.current = null;
         pendingJumpRef.current = null;
         layoutAnchorRef.current = null;
+        placement.clear();
         parentAnchorRef.current = false;
         if (gestureGenerationRef.current > blockGestureGenerationRef.current) blockedRef.current = false;
         followRef.current = bottom;
@@ -397,7 +361,7 @@ const VirtualMessageTimeline = forwardRef<MessageTimelineHandle, MessageTimeline
         widthAnchor.note();
       }
       notifyVisible();
-    }, [listEl, maybeLoadEdges, notifyVisible, scheduleVisibleWindowReport, updateAtBottom, widthAnchor]);
+    }, [listEl, maybeLoadEdges, notifyVisible, placement, scheduleVisibleWindowReport, updateAtBottom, widthAnchor]);
 
     // Reloading itself onto a new Web release: this spot first.
     useSpotBeforeReload(persistKeyRef, followRef, listEl);
@@ -407,17 +371,16 @@ const VirtualMessageTimeline = forwardRef<MessageTimelineHandle, MessageTimeline
       if (messages.length > 0) return;
       didInitialRef.current = false;
       pendingInitialRef.current = null;
+      heldRowRef.current = null;
       layoutAnchorRef.current = null;
+      placement.clear();
       followRef.current = true;
       userHasScrolledRef.current = false;
       restoredRef.current = false;
       atBottomRef.current = true;
       setAtBottom(true);
-      if (lastWindowKeyRef.current) {
-        lastWindowKeyRef.current = "";
-        onVisibleRef.current?.([]);
-      }
-    }, [messages.length]);
+      clearVisibleWindow();
+    }, [clearVisibleWindow, messages.length, placement]);
 
     // Initial jump, once the first rows are there.
     useLayoutEffect(() => {
@@ -427,6 +390,7 @@ const VirtualMessageTimeline = forwardRef<MessageTimelineHandle, MessageTimeline
       if (!focus && sourceRef.current.initialAtStart && rowsRef.current[0]) {
         // The history paywall a jump to an old message lands on: the top.
         layoutAnchorRef.current = null;
+        placement.clear();
         followRef.current = false;
         restoredRef.current = true;
         apiRef.current?.scrollTo({ key: messageTimelineRowKey(rowsRef.current[0]), align: "start", behavior: "instant" });
@@ -450,11 +414,12 @@ const VirtualMessageTimeline = forwardRef<MessageTimelineHandle, MessageTimeline
         followRef.current = false;
         restoredRef.current = true;
         scrollToKey(target.key, target.align);
+        if (!focus) heldRowRef.current = { id: target.key, until: performance.now() + HELD_ROW_MS };
       } else {
         followRef.current = true;
         scrollToBottom();
       }
-    }, [hasRowFor, messages, scrollToBottom, scrollToKey, widthAnchor]);
+    }, [hasRowFor, messages, placement, scrollToBottom, scrollToKey, widthAnchor]);
 
     useLayoutEffect(() => {
       const jump = pendingJumpRef.current;
@@ -479,6 +444,7 @@ const VirtualMessageTimeline = forwardRef<MessageTimelineHandle, MessageTimeline
       armedFollowRef.current = false;
       restoredRef.current = true;
       scrollToKey(pending.key, pending.align);
+      if (pending.align === "start") heldRowRef.current = { id: pending.key, until: performance.now() + HELD_ROW_MS };
     }, [hasRowFor, rows, scrollToKey]);
 
     // A jump to a message behind the history window, in a list already
@@ -491,13 +457,15 @@ const VirtualMessageTimeline = forwardRef<MessageTimelineHandle, MessageTimeline
       prevAtStartKeyRef.current = atStartKey;
       const first = rowsRef.current[0];
       if (atStartKey === null || !didInitialRef.current || !first) return;
+      heldRowRef.current = null;
       layoutAnchorRef.current = null;
+      placement.clear();
       followRef.current = false;
       armedFollowRef.current = false;
       restoredRef.current = true;
       apiRef.current?.scrollTo({ key: messageTimelineRowKey(first), align: "start", behavior: "instant" });
       widthAnchor.note();
-    }, [atStartKey, widthAnchor]);
+    }, [atStartKey, placement, widthAnchor]);
 
     // Appends while following the bottom stay pinned. Prepends need nothing:
     // keepAnchorOnItemsChange keeps the row on screen in place.
@@ -561,25 +529,50 @@ const VirtualMessageTimeline = forwardRef<MessageTimelineHandle, MessageTimeline
       return true;
     }, [keepTopOnWidthChange, listEl, widthAnchor]);
 
+    // Put the held row back at the top when it has moved off it and can be
+    // put there (not when the list's end or start is what keeps it off).
+    const holdRememberedRow = useCallback(() => {
+      const held = heldRowRef.current;
+      if (!held || userHasScrolledRef.current || followRef.current) return;
+      if (performance.now() > held.until) {
+        heldRowRef.current = null;
+        return;
+      }
+      const el = listEl();
+      const row = el?.querySelector<HTMLElement>(messageRowSelector(foldedRef.current?.get(held.id) ?? held.id));
+      if (!el || !row) return;
+      const offset = row.getBoundingClientRect().top - el.getBoundingClientRect().top;
+      if (Math.abs(offset) <= 1 || (offset > 0 && distanceFromBottom(el) <= 1) || (offset < 0 && el.scrollTop <= 0)) return;
+      apiRef.current?.scrollTo({ key: rowKeyOfMessageId(held.id), align: "start", behavior: "instant" });
+      widthAnchor.note();
+    }, [listEl, rowKeyOfMessageId, widthAnchor]);
+
     // Rows growing or shrinking (images, reactions, edits, a reply streaming
     // in, the typing line in the footer) change the content's height: stay on
     // the bottom while following it, or re-pin an active width-change anchor.
     const onContentResize = useCallback(() => {
       if (followRef.current && !sourceRef.current.hasNewer) scrollToBottom();
-      else if (!restoreLayoutAnchor()) widthAnchor.note();
+      else if (!restoreLayoutAnchor()) {
+        holdRememberedRow();
+        widthAnchor.note();
+      }
       notifyVisible();
-    }, [notifyVisible, restoreLayoutAnchor, scrollToBottom, widthAnchor]);
+    }, [holdRememberedRow, notifyVisible, restoreLayoutAnchor, scrollToBottom, widthAnchor]);
 
     // The scroller resized (a thread opening beside the channel, the window,
-    // the soft keyboard): re-pin while following, else put back the anchor
-    // taken before an expected width change, exactly. Rows the view's top cuts
+    // the soft keyboard, late chrome): re-pin while following, else put back
+    // the anchor taken before an expected width change, exactly, or what the
+    // timeline placed when only the height changed. Rows the view's top cuts
     // through reflow too, which the list itself does not compensate.
     const onListResize = useCallback(() => {
       notifyVisible();
       const scroller = listEl();
       const kept = scroller ? widthAnchor.take(scroller, !sourceRef.current.hasNewer) : null;
+      const placed = scroller ? placement.take(scroller) : null;
+      if (!kept && placed && !followRef.current && hasRowFor(placed.id)) { scrollToKey(placed.id, placed.align); return; }
       // At its end before the width changed (a seam, a fold, a restored row; #189): at its end again, else the message.
       if (kept) {
+        heldRowRef.current = null;
         followRef.current = kept === "end";
         if (kept !== "end") armedFollowRef.current = false;
         layoutAnchorRef.current = kept === "end" ? null : { ...kept, until: performance.now() + ANCHOR_PRESERVE_LAYOUT_CHANGE_MS };
@@ -587,14 +580,15 @@ const VirtualMessageTimeline = forwardRef<MessageTimelineHandle, MessageTimeline
       if (followRef.current && !sourceRef.current.hasNewer) { scrollToBottom(); return; }
       if (!restoreLayoutAnchor()) return;
       apiRef.current?.submitScrollAdjustingTask(() => { restoreLayoutAnchor(); });
-    }, [listEl, notifyVisible, restoreLayoutAnchor, scrollToBottom, widthAnchor]);
+    }, [hasRowFor, listEl, notifyVisible, placement, restoreLayoutAnchor, scrollToBottom, scrollToKey, widthAnchor]);
 
     const preserveViewport = useCallback(() => {
       // An in-message expansion is a reading action: stop following so the
       // row grows downward. The list keeps the rows above in place.
       followRef.current = false;
       armedFollowRef.current = false;
-    }, []);
+      placement.clear();
+    }, [placement]);
     // Collapsing a long message can leave its row wholly outside the view
     // (its top was far above; the rows below move up). When the row's size
     // collapses, bring it back to the nearest edge, exactly; a row still partly
@@ -610,7 +604,9 @@ const VirtualMessageTimeline = forwardRef<MessageTimelineHandle, MessageTimeline
         const rect = row.getBoundingClientRect();
         const align = rect.bottom <= view.top ? "start" : rect.top >= view.bottom ? "end" : null;
         if (!align) return;
+        heldRowRef.current = null;
         layoutAnchorRef.current = null;
+        placement.clear();
         followRef.current = false;
         armedFollowRef.current = false;
         apiRef.current?.scrollTo({ key: rowKeyOfMessageId(messageId), align });
@@ -620,14 +616,16 @@ const VirtualMessageTimeline = forwardRef<MessageTimelineHandle, MessageTimeline
       // first report comes after that render's layout, before paint.
       ro.observe(row);
       const timeout = window.setTimeout(() => ro.disconnect(), 1000);
-    }, [listEl, rowKeyOfMessageId, widthAnchor]);
+    }, [listEl, placement, rowKeyOfMessageId, widthAnchor]);
 
     useImperativeHandle(ref, (): MessageTimelineHandle => ({
       scrollToTop: () => {
         pendingJumpRef.current = null;
+        heldRowRef.current = null;
         followRef.current = false;
         armedFollowRef.current = false;
         layoutAnchorRef.current = null;
+        placement.clear();
         dropGestureAttribution();
         // Instant: rows mounting above the view during a smooth scroll have
         // their sizes scrolled away by the list, which writes scrollTop and so
@@ -648,7 +646,9 @@ const VirtualMessageTimeline = forwardRef<MessageTimelineHandle, MessageTimeline
         scrollToBottom(smooth);
       },
       scrollToMessage: (id, { smooth = false, align = "center" } = {}) => {
+        heldRowRef.current = null;
         if (!hasRowFor(id)) {
+          placement.clear();
           pendingJumpRef.current = { id, align, smooth, until: performance.now() + PENDING_JUMP_MS };
           return;
         }
@@ -666,10 +666,14 @@ const VirtualMessageTimeline = forwardRef<MessageTimelineHandle, MessageTimeline
         if (!top) return;
         followRef.current = false;
         armedFollowRef.current = false;
+        heldRowRef.current = null;
+        placement.clear();
         layoutAnchorRef.current = { ...top, until: performance.now() + ANCHOR_PRESERVE_LAYOUT_CHANGE_MS };
       },
       armFollowOnNextAppend: () => {
+        heldRowRef.current = null;
         layoutAnchorRef.current = null;
+        placement.clear();
         armedFollowRef.current = true;
         followRef.current = true;
         widthAnchor.note();
@@ -677,7 +681,7 @@ const VirtualMessageTimeline = forwardRef<MessageTimelineHandle, MessageTimeline
       getMessages: () => messageTimelineMessages(leadingRowsRef.current, messagesRef.current),
       getVisibleMessageIds: (options) => visibleMessageIdsOfList(apiRef.current, rowsRef.current, options?.bottomOcclusion),
       getMessageViewportPosition: (id, options) => rowViewportPositionOfList(apiRef.current, rowsRef.current, rowKeyOfMessageId(id), options?.bottomOcclusion),
-    }), [atBottom, dropGestureAttribution, hasRowFor, listEl, rowKeyOfMessageId, scrollToBottom, scrollToKey, widthAnchor]);
+    }), [atBottom, dropGestureAttribution, hasRowFor, listEl, placement, rowKeyOfMessageId, scrollToBottom, scrollToKey, widthAnchor]);
 
     const renderRow = useCallback(
       ({ domRef, item, index, style }: VirtualListItemRenderProps<MessageTimelineRow>) => {
@@ -768,33 +772,5 @@ const VirtualMessageTimeline = forwardRef<MessageTimelineHandle, MessageTimeline
     );
   },
 );
-
-// A leading row's wrapper: the list's measured element. A size change while
-// it is above the view (the boundary's "Loading older", the parent's
-// reactions) is scrolled away by the list, like any row's.
-function LeadingRowFrame({
-  domRef,
-  style,
-  rowKey,
-  kind,
-  children,
-}: {
-  domRef: VirtualListMeasuredRef | null;
-  style: CSSProperties | undefined;
-  rowKey: string;
-  kind: MessageTimelineLeadingRow["kind"];
-  children: ReactNode;
-}) {
-  return (
-    <div
-      ref={domRef ?? undefined}
-      style={style}
-      data-timeline-row-key={rowKey}
-      data-timeline-row-kind={kind}
-    >
-      {children}
-    </div>
-  );
-}
 
 export default VirtualMessageTimeline;

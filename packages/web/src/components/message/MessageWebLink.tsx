@@ -9,8 +9,8 @@ import { webLinkProps } from "../../features/webPreview/webLinkRouting";
  * link, opening a new tab. It is a content link (`webLinkProps`): in Raft
  * Desktop with its built-in browser, where it opens is the link router's
  * decision (features/webPreview WebLinkRouter: Settings › Appearance › How
- * web links open, the first-time question, a new tab for Ctrl/Cmd-click and
- * a middle click). Anywhere else it is the same link as before.
+ * web links open, the first-time question, the system browser for
+ * Cmd/Ctrl-click, a new tab for a middle click). Anywhere else it is the same link as before.
  */
 export function MessageWebLink({ href, children }: { href: string | undefined; children?: ReactNode }) {
   return <MarkdownLink href={href} target="_blank" rel="noopener noreferrer" {...webLinkProps}>{children}</MarkdownLink>;

@@ -137,8 +137,8 @@ export function SoleOwnerTransferRow({ server, newOwnerName, onTransferred }: {
           </Button>
         </div>
       )}
-      {loadFailed ? <AccountDeletionRowNote><span className="text-danger">{formatMessage({ id: "accountDeletion.transferLoadFailed" })}</span></AccountDeletionRowNote> : null}
-      {failed ? <AccountDeletionRowNote><span className="text-danger" role="alert">{formatMessage({ id: "accountDeletion.transferFailed" })}</span></AccountDeletionRowNote> : null}
+      {loadFailed ? <AccountDeletionRowNote><span className="text-danger-strong">{formatMessage({ id: "accountDeletion.transferLoadFailed" })}</span></AccountDeletionRowNote> : null}
+      {failed ? <AccountDeletionRowNote><span className="text-danger-strong" role="alert">{formatMessage({ id: "accountDeletion.transferFailed" })}</span></AccountDeletionRowNote> : null}
     </AccountDeletionChecklistRow>
   );
 }

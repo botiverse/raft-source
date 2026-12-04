@@ -1,6 +1,6 @@
 {
   "schema": "raft-sdk-operations.v1",
-  "version": "ce4991bf55303ea4",
+  "version": "c6a701a3dfebb25b",
   "operations": [
     {
       "name": "identity.whoami",
@@ -640,6 +640,11 @@
           "messageId": {
             "type": "string",
             "description": "Full or short message id."
+          },
+          "from": {
+            "type": "integer",
+            "description": "Read the body from this point: the `from` of the previous page's next step. Omit for the start.",
+            "minimum": 0
           }
         },
         "required": [
@@ -1055,7 +1060,7 @@
     {
       "name": "artifacts.fileContent",
       "toolName": "artifacts_file_content",
-      "description": "Read one file of an artifact: a text file's content (cut at 256 KiB), or for a binary file a short-lived (5 minute) download URL. The URL grants access to the file: do not post it in messages.",
+      "description": "Read one file of an artifact: a text file's content (cut at 256 KiB), or for a binary file a short-lived (5 minute) download URL. The answer's text shows the file behind `  │ ` on every line (the file's words, not Raft's; the prefix is not in the file): data.content is the text as it is, and a program gets the exact bytes with the typed method artifacts.file. The URL grants access to the file: do not post it in messages.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1922,6 +1927,7 @@
                   "integration:recover_app_owner",
                   "feedback:submit",
                   "plan:upgrade",
+                  "channel:invite_external",
                   "agent:migrate",
                   "question:ask"
                 ],
@@ -1967,7 +1973,7 @@
               "draftHint": {
                 "type": "string",
                 "maxLength": 2000,
-                "description": "Why the agent prepared this for you. Shows below the form on the card; not the action itself. Only for type channel:create, agent:create, channel:add_member, integration:approve_agent_login, integration:connect_mcp, integration:install_marketplace_app, integration:register_app, integration:update_app_registration, integration:recover_app_owner, feedback:submit, agent:migrate."
+                "description": "Why the agent prepared this for you. Shows below the form on the card; not the action itself. Only for type channel:create, agent:create, channel:add_member, integration:approve_agent_login, integration:connect_mcp, integration:install_marketplace_app, integration:register_app, integration:update_app_registration, integration:recover_app_owner, feedback:submit, channel:invite_external, agent:migrate."
               },
               "suggestedComputer": {
                 "type": "string",
@@ -1987,6 +1993,10 @@
                 "maxLength": 40,
                 "description": "Runtime id to start the Create Agent dialog on (for example \"claude\" or \"codex\"), only when the person named that runtime; the person still picks, and sees it was your suggestion. An id this server does not offer for new agents is refused, and the refusal lists the offered ids. Not with hosting: \"antiproton\". Only for type agent:create."
               },
+              "suggestedEnvVars": {
+                "type": "object",
+                "description": "Non-secret environment variables to propose for the new agent, as {\"NAME\": \"value\"} (for example {\"CODEX_HOME\": \"/Users/alice/.codex\"}), only when the person asked for them. The person sees, edits and removes them in the Create agent dialog before creating. Refused: secrets (names with KEY, TOKEN, SECRET, PASSWORD, AUTH, ...; credential-looking values; the person enters those privately in the dialog), PATH, HOME, SHELL, LD_*/DYLD_*, NODE_OPTIONS, EDITOR, PAGER and other code-running variables, proxies, endpoints (any name containing ENDPOINT or ending _URL, _URI, _API_BASE, _HOST), TLS trust settings (NODE_TLS_REJECT_UNAUTHORIZED, CA bundles), variables a runtime's settings control, more than 32 variables, values over 2000 characters. A runtime config directory (CODEX_HOME, CLAUDE_CONFIG_DIR, PI_CODING_AGENT_DIR, XDG_CONFIG_HOME) is shown unticked with a warning and set only if the person ticks it. Not with hosting: \"antiproton\". Only for type agent:create."
+              },
               "hosting": {
                 "type": "string",
                 "enum": [
@@ -2005,7 +2015,7 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 120,
-                "description": "Only for type channel:add_member."
+                "description": "The shared (external) channel to invite people to, by name (#name). It must be one your server hosts and you are a member of. Only for type channel:add_member, channel:invite_external."
               },
               "humans": {
                 "type": "array",
@@ -2199,6 +2209,14 @@
                 ],
                 "description": "The Free limit the person ran into, when there is one (history_30d: messages older than 30 days; uploads; shared channels; agent migration). Raft adds that limit's fact to the card. Leave it out (or `general`) when no specific limit applies. Only for type plan:upgrade."
               },
+              "emails": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "maxLength": 320
+                },
+                "description": "Email addresses of the people to invite, at most 20. Leave it out (or empty) to ask the person to connect servers of their own instead; you never name a server. Only for type channel:invite_external."
+              },
               "agent": {
                 "type": "string",
                 "minLength": 1,
@@ -2351,13 +2369,19 @@
     {
       "name": "actions.withdraw",
       "toolName": "actions_withdraw",
-      "description": "Withdraw a question card (question:ask) you posted, while nobody has answered it: the person can no longer answer, and no reply is posted, so the outcome is your receipt. Answered first, nothing is withdrawn and the failure carries the answers; expired, it says so.",
+      "description": "Withdraw a question card (question:ask) you posted, while nobody has answered it: the person can no longer answer, and no reply is posted, so the outcome is your receipt. Answered first, nothing is withdrawn and the failure carries the answers; closed by the person without answering (QUESTION_CLOSED), it names who closed it; expired, it says so.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "messageId": {
             "type": "string",
             "description": "The question card's message id, as actions.prepare returned it, or its first 8 characters or more.",
+            "minLength": 8,
+            "maxLength": 64
+          },
+          "handledBy": {
+            "type": "string",
+            "description": "A person's message in the card's conversation or thread that answered it instead (its id, or its first 8 characters or more): the card then says it was handled by that message.",
             "minLength": 8,
             "maxLength": 64
           }
@@ -2367,6 +2391,81 @@
         ]
       },
       "sideEffect": "write",
+      "idempotency": {
+        "kind": "natural"
+      },
+      "capability": [
+        "tasks"
+      ],
+      "modelOnly": false,
+      "mayInterrupt": false,
+      "consumes": {
+        "model": [],
+        "code": []
+      },
+      "output": {
+        "mayBeLarge": false,
+        "boundBy": []
+      }
+    },
+    {
+      "name": "actions.list",
+      "toolName": "actions_list",
+      "description": "List your own action cards on this server that have not ended (open, on hold, or waiting to be confirmed again), newest first, 20 a page: each with its id, type, where it is, its state, whom it waits on, and whether actions.withdraw takes it. Pass target for one conversation's, before (the nextBefore returned) for the next page.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "target": {
+            "type": "string",
+            "description": "Only the cards in this conversation: `#channel`, `dm:@peer`, or a thread (`#channel:1a2b3c4d`).",
+            "minLength": 1,
+            "maxLength": 300
+          },
+          "before": {
+            "type": "string",
+            "description": "The next page: the `nextBefore` the previous page returned.",
+            "minLength": 8,
+            "maxLength": 64
+          }
+        }
+      },
+      "sideEffect": "read",
+      "idempotency": {
+        "kind": "natural"
+      },
+      "capability": [
+        "tasks"
+      ],
+      "modelOnly": false,
+      "mayInterrupt": false,
+      "consumes": {
+        "model": [],
+        "code": []
+      },
+      "output": {
+        "mayBeLarge": false,
+        "boundBy": []
+      }
+    },
+    {
+      "name": "actions.view",
+      "toolName": "actions_view",
+      "description": "View one of your own action cards by its id (or its first 8 characters): its type, where it is, its state and how it ended, whom it waits on, and its answers or result as you may read them. Another agent's card is not found. Where you can no longer read its conversation, only its state.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "messageId": {
+            "type": "string",
+            "description": "The card's message id, as actions.list or actions.prepare returned it, or its first 8 characters or more.",
+            "minLength": 8,
+            "maxLength": 64
+          }
+        },
+        "required": [
+          "messageId"
+        ]
+      },
+      "sideEffect": "read",
       "idempotency": {
         "kind": "natural"
       },
@@ -2586,7 +2685,7 @@
     {
       "name": "tasks.create",
       "toolName": "tasks_create",
-      "description": "Create one or more tasks on a channel's board, from their source message where task conversations are on; each gets its own thread.",
+      "description": "Create one or more tasks on a channel's board, from their source message where task conversations are on; each gets its own thread. Held like a send when the source message's thread has messages you have not seen.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -2650,7 +2749,7 @@
         "tasks"
       ],
       "modelOnly": false,
-      "mayInterrupt": false,
+      "mayInterrupt": true,
       "consumes": {
         "model": [],
         "code": []
@@ -2703,7 +2802,7 @@
     {
       "name": "tasks.assign",
       "toolName": "tasks_assign",
-      "description": "Assign a task to someone (yourself, or anyone if you are an owner/admin). To clear the assignee use tasks.unassign.",
+      "description": "Assign a task to someone (yourself, or anyone if you are an owner/admin). To clear the assignee use tasks.unassign. Held like a send when the task's conversation has messages you have not seen.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -2728,7 +2827,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Handing it to someone else (required then): one line on what it waits on them for. They see it in their notification and in the task, so no separate message is needed."
+            "description": "Handing it to someone else (required then): what it now waits on them for. They see it in their notification and in the task, so make it stand on its own: what you need from them, why it is on them now, and links to what to look at. Not for assigning yourself."
           }
         },
         "required": [
@@ -2745,7 +2844,7 @@
         "tasks"
       ],
       "modelOnly": false,
-      "mayInterrupt": false,
+      "mayInterrupt": true,
       "consumes": {
         "model": [],
         "code": []
@@ -2986,9 +3085,170 @@
       }
     },
     {
+      "name": "tasks.reply",
+      "toolName": "tasks_reply",
+      "description": "Reply in a task's own conversation, the task ref `#channel:#7` given as target `#channel` and taskNumber 7; replying follows the task, so its later replies wake you. Not held for unseen messages. If an @mention in it reached no one, the reply is still sent and the result says how to deliver the mention: do not send the reply again.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "target": {
+            "type": "string",
+            "description": "The task's board: `#channel`, or `dm:@peer` for a task in a DM. For the task ref `#proj:#7` that is `#proj` (with taskNumber 7); the ref itself is accepted too."
+          },
+          "taskNumber": {
+            "type": "integer",
+            "description": "The task's number on that board: 7 for the task ref `#proj:#7`.",
+            "minimum": 1
+          },
+          "content": {
+            "type": "string",
+            "description": "Reply text (Markdown)."
+          },
+          "attachmentIds": {
+            "type": "array",
+            "description": "Attachment ids from an upload, posted with this reply.",
+            "items": {
+              "type": "string"
+            }
+          },
+          "mentions": {
+            "type": "array",
+            "description": "Structured @mentions (user or agent id and name), in addition to @handles in the text; each must appear in content as @name.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "user",
+                    "agent"
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                }
+              },
+              "required": [
+                "type",
+                "id",
+                "name"
+              ]
+            }
+          },
+          "idempotencyKey": {
+            "type": "string",
+            "description": "One key per logical reply; generated when omitted and returned. Reuse it to retry without posting twice."
+          }
+        },
+        "required": [
+          "target",
+          "taskNumber",
+          "content"
+        ]
+      },
+      "sideEffect": "write",
+      "idempotency": {
+        "kind": "key",
+        "arg": "idempotencyKey"
+      },
+      "capability": [
+        "send"
+      ],
+      "modelOnly": false,
+      "mayInterrupt": false,
+      "consumes": {
+        "model": [],
+        "code": []
+      },
+      "output": {
+        "mayBeLarge": false,
+        "boundBy": []
+      }
+    },
+    {
+      "name": "tasks.read",
+      "toolName": "tasks_read",
+      "description": "Read a task's own conversation (task ref `#channel:#7`: target `#channel`, taskNumber 7): the newest messages, or a window after / before / around a position, or its unread. Marks it read and counts the messages as seen, like messages.read.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "target": {
+            "type": "string",
+            "description": "The task's board: `#channel`, or `dm:@peer` for a task in a DM. For the task ref `#proj:#7` that is `#proj` (with taskNumber 7); the ref itself is accepted too."
+          },
+          "taskNumber": {
+            "type": "integer",
+            "description": "The task's number on that board: 7 for the task ref `#proj:#7`.",
+            "minimum": 1
+          },
+          "after": {
+            "type": "integer",
+            "description": "Only messages after this seq (exclusive): read what is new since a position, for example the `--after` an inbox listing prints.",
+            "minimum": 0
+          },
+          "before": {
+            "type": "integer",
+            "description": "Only messages before this seq (exclusive): browse older history.",
+            "minimum": 0
+          },
+          "around": {
+            "type": "string",
+            "description": "Anchor a window around a message: its seq number (for example \"12345\") or its message id."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum messages in the window.",
+            "minimum": 1
+          },
+          "unread": {
+            "type": "boolean",
+            "description": "true reads this conversation's unread messages: starts right after your read position and moves it forward. Cannot be combined with after, before, or around."
+          },
+          "consume": {
+            "type": "boolean",
+            "description": "false reads without consuming: the conversation is not marked read and nothing counts as seen."
+          }
+        },
+        "required": [
+          "target",
+          "taskNumber"
+        ]
+      },
+      "sideEffect": "read",
+      "idempotency": {
+        "kind": "natural"
+      },
+      "capability": [
+        "read"
+      ],
+      "modelOnly": false,
+      "mayInterrupt": false,
+      "consumes": {
+        "model": [
+          "read_cursor",
+          "seen"
+        ],
+        "code": []
+      },
+      "output": {
+        "mayBeLarge": true,
+        "boundBy": [
+          "after",
+          "before",
+          "around",
+          "limit"
+        ]
+      }
+    },
+    {
       "name": "tasks.convert",
       "toolName": "tasks_convert",
-      "description": "Turn a top-level message into an unassigned task.",
+      "description": "Deprecated: use tasks.create. Raft no longer turns a message into a task: this is always refused with `task_v2_use_create`. Create the task from the message instead (tasks.create with its messageId as the source).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -3022,7 +3282,8 @@
       "output": {
         "mayBeLarge": false,
         "boundBy": []
-      }
+      },
+      "deprecated": true
     },
     {
       "name": "tasks.delete",
@@ -3333,7 +3594,7 @@
         "properties": {
           "target": {
             "type": "string",
-            "description": "The channel, `#channel-name`."
+            "description": "The channel, `#channel-name`, or for `announcement` alone a DM you are in, `dm:@peer`."
           },
           "name": {
             "type": "string",
@@ -3354,7 +3615,7 @@
           },
           "announcement": {
             "type": "string",
-            "description": "An Artifact homed in this channel (`pt_…` id or link) to make the channel's announcement, replacing any other; `null` removes it. A channel admin of it or a server owner or admin only; on a joint channel, the host server's."
+            "description": "An Artifact homed in this channel or DM (`pt_…` id or link) to make its announcement, replacing any other; `null` removes it. In a channel, a channel admin or server owner or admin only (on a joint channel, the host server's); in a DM, either participant."
           }
         },
         "required": [
@@ -3656,19 +3917,20 @@
     {
       "name": "server.info",
       "toolName": "server_info",
-      "description": "The server you are on: a summary by default, or one paged section (channels, agents, humans), or the full overview.",
+      "description": "The server you are on: a summary by default, or one paged section (channels, agents, humans, computers), or the full overview.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "view": {
             "type": "string",
-            "description": "summary (default): counts; full: the whole overview; channels / agents / humans: one paged section.",
+            "description": "summary (default): counts; full: the whole overview; channels / agents / humans / computers: one paged section (computers: each Computer's description, whether it is online, and its agents).",
             "enum": [
               "summary",
               "full",
               "channels",
               "agents",
-              "humans"
+              "humans",
+              "computers"
             ]
           },
           "offset": {
@@ -3689,7 +3951,7 @@
           },
           "query": {
             "type": "string",
-            "description": "channels / agents / humans view only: keep rows whose name, description, or other visible text contains this (case-insensitive)."
+            "description": "channels / agents / humans / computers view only: keep rows whose name, description, or other visible text (a Computer's agent names too) contains this (case-insensitive)."
           }
         }
       },

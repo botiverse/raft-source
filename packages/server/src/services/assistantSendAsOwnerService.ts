@@ -1,3 +1,4 @@
+import { updateMessageBody } from "./messageBodyWriter";
 /**
  * RFC 077 §3.2: a personal assistant sends a message AS its owner. The owner is
  * the author (`sender_type = user`, `sender_id = owner`); the message carries
@@ -48,7 +49,7 @@ import { recordTraceEvent } from "../tracing/semanticTrace";
 import { removeAttachmentObjectHoldsWithExecutor } from "./attachmentObjectHoldService";
 import { logInboxRowChanged } from "./messageChangeLog";
 import { deleteMessageReferences } from "./messageReferences";
-import { asServerId, DELEGATED_RECEIPT_KIND, isMessageCardMetadata, type DelegatedReceiptEntry, type DelegatedReceiptMetadata } from "@botiverse/raft-shared";
+import { asServerId, DELEGATED_RECEIPT_KIND, isMessageCardMetadata, isSubConversationType, type DelegatedReceiptEntry, type DelegatedReceiptMetadata } from "@botiverse/raft-shared";
 
 export const ASSISTANT_SEND_AS_OWNER_MAX_LENGTH = 32_000;
 
@@ -83,7 +84,10 @@ export async function sendAsOwner(input: {
   /** `@name` (`~human` / `~agent` when a person and an agent share it): the owner's DM with them, opened if there is none. */
   dmWith?: string;
   content: string;
-  /** Reply in the thread under this message (created if it has none yet); it must be in `channelId`. Not with `dmWith`. */
+  /**
+   * Reply in the thread under this message (created if it has none yet); it must be in `channelId`. Not with `dmWith`.
+   * When `channelId` is a thread or task conversation, the reply goes into it (threads never nest).
+   */
   parentMessageId?: string;
 }): Promise<SendAsOwnerResult> {
   const fail = (status: number, code: string, message: string): never => {
@@ -126,13 +130,18 @@ export async function sendAsOwner(input: {
   // A reply under a message: its thread is created only after every check
   // passed, so a refused send leaves no empty thread behind. Until then the
   // checks run on the parent conversation (and on the thread if it exists).
+  // A parent in a thread or task conversation (`channel` is that
+  // conversation): threads never nest (#wg-rbac:#105), so the reply goes into
+  // the conversation the parent is in, not a thread under it.
   let existingThreadId: string | null = null;
+  let replyInThread = false;
   if (input.parentMessageId) {
     const parent = await messageService.getMessage(input.parentMessageId);
     if (!parent || parent.channelId !== channel.id) {
       fail(404, "message_not_found", "No such message in this conversation.");
     }
-    existingThreadId = parent?.threadId ?? null;
+    replyInThread = !isSubConversationType(channel.type);
+    existingThreadId = replyInThread ? parent?.threadId ?? null : null;
   }
   if (!await channelService.canUserPostToChannel(existingThreadId ?? channel.id, input.ownerUserId)) {
     fail(403, "owner_cannot_post", "Your owner cannot post in this conversation.");
@@ -148,7 +157,7 @@ export async function sendAsOwner(input: {
 
   // No rate limit (tygg, 2026-10-21 22:57Z; RFC 077 v3.2).
 
-  const targetChannelId = input.parentMessageId
+  const targetChannelId = replyInThread && input.parentMessageId
     ? (await channelService.getOrCreateThread(input.parentMessageId, input.ownerUserId, "user")).id
     : channel.id;
 
@@ -500,8 +509,7 @@ export async function retractDelegatedMessage(input: {
     // A forward carries its sources' text, authors and file names in its
     // forwarded-bundle metadata: that goes too, so it reads as a bare placeholder.
     const forwardedBundle = (row.actionMetadata as { kind?: unknown } | null)?.kind === "forwarded-bundle";
-    const [updated] = await tx.update(messages)
-      .set({
+    const [updated] = await updateMessageBody(tx, {
         content: RETRACTED_DELEGATED_MESSAGE_CONTENT,
         searchText: "",
         deletedAt: now,

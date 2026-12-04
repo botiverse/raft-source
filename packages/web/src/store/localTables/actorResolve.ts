@@ -229,6 +229,7 @@ async function resolveChunk(state: ScopeResolveState, refs: ActorRef[]) {
   } catch (error) {
     const status = isAxiosError(error) ? error.response?.status : undefined;
     // 404: an older server without the endpoint. 403: a guest may not look people up.
+    // refusal-ok: status only (404 an older server, 403 a guest).
     if (status === 404 || status === 403) {
       state.disabled = true;
       return;

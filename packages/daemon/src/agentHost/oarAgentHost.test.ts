@@ -3,8 +3,8 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promis
 import os from "node:os";
 import path from "node:path";
 import { utcInstantFromDate, type AccountUsageSnapshot, type AccountUsageWindow, type Event, type EventObserver, type EventsOptions, type FailedTurn, type FailureClass, type Session } from "@botiverse/oar";
-import type { ScriptedTurn } from "@botiverse/oar/testing";
-import { BasicTracer, type AgentConfig, type AgentMessage } from "@botiverse/raft-shared";
+import { scriptedRuntime, type ScriptedTurn } from "@botiverse/oar/testing";
+import { BasicTracer, DELIVERY_HOLD_TRANSIENT_MIN_MS, type AgentConfig, type AgentMessage } from "@botiverse/raft-shared";
 import { LocalRotatingTraceSink } from "@botiverse/raft-trace-client";
 import { applyStartupMemoryBlock, buildStartupMemoryBlock } from "../startupMemoryBlock";
 import { exampleUnreadSummary } from "../axExampleFixtures";
@@ -31,9 +31,10 @@ import {
 } from "../testing/oarAgentHostHarness";
 import { AgentHostRouter } from "./agentHostRouter";
 import type { AgentDeliveryContext, LegacyAgentHost } from "./agentLifecycleHost";
-import { fullWindowsResetAt, isOarRuntimeSupportedOnPlatform, isVerifiedGrokCli, OAR_OPEN_FAILURE_CLASSES, OAR_RETAINED_BYTES, oarFailureProviderLimit, oarOpenFailureClass, refusedOptionFields, serviceTierConfirmationFailure, withOarRecordRetention, type OarAgentHostDeps } from "./oarAgentHost";
+import { fullWindowsResetAt, GROK_WINDOWS_UNPACK_TIMEOUT_TEXT, grokWindowsUnpackTimeoutFailure, isOarRuntimeSupportedOnPlatform, isVerifiedGrokCli, OAR_OPEN_FAILURE_CLASSES, OAR_RETAINED_BYTES, oarFailureProviderLimit, oarOpenFailureClass, oarSessionCompactionReporting, refusedOptionFields, serviceTierConfirmationFailure, withOarRecordRetention, type OarAgentHostDeps } from "./oarAgentHost";
 import type { OarLaunch } from "./oarLaunch";
 import { ProviderLimitLedger, providerLimitCredentialKey } from "../providerLimitLedger";
+import { __resetManagedMcpRuntimeProxyForTest, registerManagedMcpRuntimeProxy, type ManagedMcpRuntimeEndpoint } from "../managedMcpRuntimeProxy";
 import { createAgentAppInboxStore } from "../agentAppInbox";
 import { REMINDER_AGENT_INBOX_REGISTRY } from "../apps/reminder/inboxDefinition";
 import { createSystemCleanerAppRegistry } from "../apps/cleaner/definition";
@@ -203,7 +204,7 @@ test("a refused resume never opens a fresh session: the start goes back to the l
 });
 
 // task #1328: a failed open's reason names only the error class ("Error").
-// The error's text is content and never reaches a trace; a closed class does.
+// A closed class lets dashboards aggregate failures without parsing text.
 test("oarOpenFailureClass maps a failed open to a closed class, never to its text", () => {
   const withCode = (message: string, code: string) => Object.assign(new Error(message), { code });
   const cases: Array<[unknown, string]> = [
@@ -240,7 +241,7 @@ test("refusedOptionFields names an UnsupportedOptionError's option and cwd reaso
   assert.deepEqual(refusedOptionFields("not an error"), {});
 });
 
-test("a failed open's class reaches the local diagnostic trace on disk, and its text does not", async () => {
+test("a failed open's class and scrubbed diagnostic excerpt reach the local trace on disk without leaking secrets", async () => {
   const machineDir = await mkdtemp(path.join(os.tmpdir(), "oar-open-failure-trace-"));
   const sink = new LocalRotatingTraceSink({ machineDir, maxFileBytes: 4 * 1024 * 1024, maxFiles: 4 });
   const tracer = new BasicTracer({ sink });
@@ -262,8 +263,12 @@ test("a failed open's class reaches the local diagnostic trace on disk, and its 
     assert.ok(fallback, "the fallback event is on disk");
     assert.equal(fallback.attrs?.reason, "open_failed:Error");
     assert.equal(fallback.attrs?.open_failure_class, "model_not_confirmed");
+    assert.equal(typeof fallback.attrs?.runtime_error_class, "string");
+    assert.equal(typeof fallback.attrs?.runtime_error_fingerprint, "string");
+    assert.equal(typeof fallback.attrs?.runtime_error_message_excerpt, "string");
+    assert.match(String(fallback.attrs?.runtime_error_message_excerpt), /\[REDACTED_TOKEN\]/);
     const raw = lines.join("\n");
-    assert.doesNotMatch(raw, /Qwen3\.8-Flash|hello there|sk-ant-/, "no error text on disk");
+    assert.doesNotMatch(raw, /sk-ant-/, "secret token must be scrubbed before reaching disk");
   } finally {
     await h.cleanup();
     await rm(machineDir, { recursive: true, force: true });
@@ -381,7 +386,6 @@ function routerOver(h: Harness, log: string[] = []): { router: AgentHostRouter; 
   const legacyStarts: Array<string | undefined> = [];
   const legacy = {
     agentHostState: () => (legacyStarts.length > 0 ? "active" as const : "none" as const),
-    forgetSpecHandback: () => {},
     startAgent: async (...args: unknown[]) => {
       legacyStarts.push(args[5] as string | undefined);
       log.push(`legacy start ${String(args[5])}`);
@@ -397,6 +401,7 @@ function routerOver(h: Harness, log: string[] = []): { router: AgentHostRouter; 
     setCliTransportTraceDir: () => {},
   };
   const router = new AgentHostRouter(legacy as unknown as LegacyAgentHost, h.host, {
+    specHandbacks: { forget: () => {} },
     recordEvent: () => {},
     settleNotSpawned: h.settleNotSpawned,
     releaseUnusedCredential: () => {},
@@ -835,7 +840,7 @@ test("a stop with a delivery held for the turn end: it was acked on custody, is 
     assert.equal(h.inputs.length, 1, "never prompted");
     assert.equal(rejectedNoProcess, 0, "nothing to take back: unread on the server, carried by the next start");
     const dropped = h.events.find((event) => event.name === "daemon.agent.oar.held_dropped");
-    assert.deepEqual(dropped?.attrs, { agentId: "agent-1", count: 1, unconsumed_count: 1, reason: "explicit_stop", expected: true });
+    assert.deepEqual(dropped?.attrs, { agentId: "agent-1", count: 1, unconsumed_count: 1, app_event_count: 0, reason: "explicit_stop", expected: true });
   } finally {
     release();
     await h.cleanup();
@@ -1181,6 +1186,26 @@ test("the frame that opens a turn names the message that woke it, as the legacy 
   }
 });
 
+test("a stopped turn's summary says interrupted, not completed (#oar-raft:#37)", async () => {
+  const h = await harness({
+    turn: async (t) => {
+      t.say("working");
+      await new Promise<void>((resolve) => t.signal.addEventListener("abort", () => resolve(), { once: true }));
+    },
+  });
+  try {
+    await h.host.start(request({ wakeMessage: message("m-1") }));
+    await until(() => h.sessions[0]?.status().value.kind === "running", "turn running");
+    assert.equal((await h.host.interruptTurn("agent-1")).outcome, "interrupted");
+    const summaries = () => h.framesOf("agent:activity").flatMap((frame) => (frame.entries ?? []) as Array<{ kind: string; summary?: { outcome?: unknown } }>).filter((entry) => entry.kind === "turn_summary");
+    await until(() => summaries().length > 0, "the stopped turn's summary");
+    assert.deepEqual(summaries().map((entry) => entry.summary?.outcome), ["interrupted"]);
+    assert.equal(h.framesOf("agent:activity").at(-1)?.detailKind, "idle");
+  } finally {
+    await h.cleanup();
+  }
+});
+
 test("stopAll publishes a held empty wake on the current activity first, as the legacy host does (task #17)", async () => {
   const h = await harness();
   try {
@@ -1261,20 +1286,19 @@ test("supports(): every case it cannot run is named", async () => {
   try {
     assert.deepEqual(h.host.supports(request()), { ok: true });
     assert.deepEqual(h.host.supports(request({ config: makeConfig({ runtime: "claude" }) })), { ok: true });
-    assert.deepEqual(h.host.supports(request({ config: makeConfig({ runtime: "kimi-sdk" }) })), { ok: false, reason: "runtime_not_hosted:kimi-sdk" });
+    assert.deepEqual(h.host.supports(request({ config: makeConfig({ runtime: "kimi" }) })), { ok: false, reason: "runtime_not_hosted:kimi" });
     assert.deepEqual(h.host.supports(request({ config: makeConfig({ runtimeProfileControl: { kind: "daemon_release_notice", key: "k", message: "m" } as never }) })), { ok: false, reason: "runtime_profile_control" });
     assert.deepEqual(h.host.supports(request({ recoveryGrant: { grantId: "g" } as never })), { ok: false, reason: "recovery_grant" });
   } finally {
     await h.cleanup();
   }
-  const windows = await harness({ deps: { platform: "win32" } });
+  const windows = await harness({ deps: { platform: "win32", piRpcAvailable: () => true, kimiNativeSupportedTarget: () => true, detectedRuntimeCliVersion: (id) => (id === "opencode" ? "2.0.30" : id === "grok" ? "grok 1.0.92" : undefined) } });
   try {
-    assert.deepEqual(windows.host.supports(request()), { ok: false, reason: "platform_unsupported" });
-    assert.deepEqual(windows.host.supports(request({ config: makeConfig({ runtime: "qwen" }) })), { ok: false, reason: "platform_unsupported" });
     assert.deepEqual(windows.host.supports(request({ config: makeConfig({ runtime: "cursor" }) })), { ok: false, reason: "platform_unsupported" });
-    // Codex and Antigravity run here on Windows too.
-    assert.deepEqual(windows.host.supports(request({ config: makeConfig({ runtime: "codex" }) })), { ok: true });
-    assert.deepEqual(windows.host.supports(request({ config: makeConfig({ runtime: "antigravity" }) })), { ok: true });
+    // OAR CI-verified Windows runtimes run here on Windows too (#oar-raft:#64, #oar-raft:#66, #proj-raft-computer:#152).
+    for (const runtime of ["codex", "antigravity", "claude", "grok", "kimi-sdk", "opencode", "pi", "qwen", "qoder", "dsh"]) {
+      assert.deepEqual(windows.host.supports(request({ config: makeConfig({ runtime }) })), { ok: true }, runtime);
+    }
   } finally {
     await windows.cleanup();
   }
@@ -1317,9 +1341,14 @@ test("supports(): an OAR-only runtime runs here what the legacy host would have 
     }
     assert.equal(isOarRuntimeSupportedOnPlatform("codex", "win32"), true, "Windows keeps probing and hosting OAR-only Codex");
     assert.equal(isOarRuntimeSupportedOnPlatform("antigravity", "win32"), true, "Windows hosts Antigravity on OAR");
-    assert.equal(isOarRuntimeSupportedOnPlatform("qwen", "win32"), false);
-    assert.equal(isOarRuntimeSupportedOnPlatform("qoder", "win32"), false);
-    assert.equal(isOarRuntimeSupportedOnPlatform("dsh", "win32"), false);
+    assert.equal(isOarRuntimeSupportedOnPlatform("claude", "win32"), true, "Windows hosts Claude on OAR (#oar-raft:#64)");
+    assert.equal(isOarRuntimeSupportedOnPlatform("opencode", "win32"), true, "Windows hosts OpenCode on OAR (#oar-raft:#64)");
+    assert.equal(isOarRuntimeSupportedOnPlatform("pi", "win32"), true, "Windows hosts Pi on OAR (#oar-raft:#64)");
+    assert.equal(isOarRuntimeSupportedOnPlatform("qwen", "win32"), true, "Windows hosts Qwen on OAR (#oar-raft:#64)");
+    assert.equal(isOarRuntimeSupportedOnPlatform("qoder", "win32"), true, "Windows hosts Qoder on OAR (#oar-raft:#64)");
+    assert.equal(isOarRuntimeSupportedOnPlatform("dsh", "win32"), true, "Windows hosts DSH on OAR (#oar-raft:#64)");
+    assert.equal(isOarRuntimeSupportedOnPlatform("grok", "win32"), true, "Windows hosts Grok on OAR behind agent_runtime_oar_grok_windows (#proj-raft-computer:#152)");
+    assert.equal(isOarRuntimeSupportedOnPlatform("cursor", "win32"), false, "Cursor SDK stays Linux-only");
   } finally {
     await h.cleanup();
   }
@@ -1433,6 +1462,7 @@ test("idle task reminder: facts of the committed session, and a notice written o
       launchId: "launch-1",
       resumed: false,
       backgroundTasks: 0,
+      runningWorkers: [],
       blocked: false,
       deliveriesPending: false,
     }, "a cold start runs a new session");
@@ -1663,6 +1693,95 @@ test("glimpse G0: a resume of a known session reuses its context id; a runtime t
     } finally {
       await h.cleanup();
     }
+  }
+});
+
+test("oarSessionCompactionReporting derives compaction reporting from OAR compactionEvents with driver fallback", () => {
+  assert.equal(oarSessionCompactionReporting(undefined, "reported"), "reported");
+  assert.equal(oarSessionCompactionReporting(null, "unreported"), "unreported");
+  assert.equal(oarSessionCompactionReporting({}, "reported"), "reported");
+  assert.equal(oarSessionCompactionReporting({}, "unreported"), "unreported");
+  assert.equal(oarSessionCompactionReporting({ compactionEvents: { started: true, ended: true } }, "unreported"), "reported");
+  assert.equal(oarSessionCompactionReporting({ compactionEvents: { started: true, ended: true } }, "reported"), "reported");
+  assert.equal(oarSessionCompactionReporting({ compactionEvents: { started: true, ended: false } }, "reported"), "unreported");
+  assert.equal(oarSessionCompactionReporting({ compactionEvents: { started: false, ended: true } }, "reported"), "unreported");
+  assert.equal(oarSessionCompactionReporting({ compactionEvents: { started: false, ended: false } }, "reported"), "unreported");
+});
+
+test("glimpse G0: OAR compactionEvents overrides driver compaction from unreported to reported (resume reuse + compaction rotation)", async () => {
+  const taps: EventObserver[] = [];
+  const h = await harness({
+    wrapSession: withEventTap(taps),
+    deps: {
+      prepareLaunch: PUBLISHING_LAUNCH(true),
+      sessionCapabilities: async () => ({ compactionEvents: { started: true, ended: true } }),
+    },
+  });
+  try {
+    // grok driver declares compaction: "unreported"; OAR overrides to "reported",
+    // so resuming a known session re-plans to reuse its context id and publishes compactionReported: true.
+    await mkdir(g0Dir(h), { recursive: true });
+    rememberSessionContext(g0Dir(h), "sess-known", "ctx-known");
+    await h.host.start(request({ config: makeConfig({ runtime: "grok", sessionId: "sess-known" }) }));
+    await until(() => h.framesOf("agent:runtime:outcome").length > 0, "first turn");
+    const session = h.sessions[0]!;
+    const published = readContextGeneration(g0Dir(h))!;
+    assert.equal(session.id, "sess-known");
+    assert.equal(published.compactionReported, true);
+    assert.equal(published.reason, "resume");
+    assert.equal(published.contextId, "ctx-known");
+    assert.equal((await g0Sessions(h))[session.id]!.contextId, "ctx-known");
+
+    for (const tap of taps) tap(reported(session, { kind: "compaction_started" }));
+    const compacted = readContextGeneration(g0Dir(h))!;
+    assert.equal(compacted.reason, "compaction");
+    assert.equal(compacted.compactionReported, true);
+    assert.notEqual(compacted.contextId, "ctx-known");
+    assert.equal((await g0Sessions(h))[session.id]!.contextId, compacted.contextId);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("glimpse G0: OAR compactionEvents overrides driver compaction from reported to unreported (fresh id on resume and mismatch)", async () => {
+  for (const resumes of [true, false]) {
+    const h = await harness({
+      deps: {
+        prepareLaunch: PUBLISHING_LAUNCH(resumes),
+        sessionCapabilities: async () => ({ compactionEvents: { started: true, ended: false } }),
+      },
+    });
+    try {
+      // codex driver declares compaction: "reported"; OAR overrides to "unreported",
+      // so resuming a known session must not reuse its context id and publishes compactionReported: false.
+      await mkdir(g0Dir(h), { recursive: true });
+      rememberSessionContext(g0Dir(h), "sess-known", "ctx-known");
+      await h.host.start(request({ config: codexShared({ sessionId: "sess-known" }) }));
+      await until(() => h.framesOf("agent:runtime:outcome").length > 0, "first turn");
+      const session = h.sessions[0]!;
+      const published = readContextGeneration(g0Dir(h))!;
+      assert.equal(published.compactionReported, false);
+      assert.equal(published.reason, "spawn");
+      assert.notEqual(published.contextId, "ctx-known");
+      assert.equal((await g0Sessions(h))[session.id]!.contextId, published.contextId);
+    } finally {
+      await h.cleanup();
+    }
+  }
+});
+
+test("glimpse G0: OAR compactionEvents override does not synthesize a context-generation file on a stubbed launch", async () => {
+  const h = await harness({
+    deps: {
+      sessionCapabilities: async () => ({ compactionEvents: { started: true, ended: true } }),
+    },
+  });
+  try {
+    await h.host.start(request({ config: makeConfig({ runtime: "grok" }) }));
+    await until(() => h.framesOf("agent:runtime:outcome").length > 0, "first turn");
+    assert.equal(readContextGeneration(g0Dir(h)), null);
+  } finally {
+    await h.cleanup();
   }
 });
 
@@ -2226,6 +2345,172 @@ test("#proj-runtime:#75: a limit released while the account is read is not held 
   }
 });
 
+
+test("#proj-runtime:#98: an incoming message past cooldown re-checks account usage immediately and releases a stale long quota hold (Hands a0d5cdc4)", async () => {
+  const resetsAt = new Date(Date.now() + 3 * 24 * 60 * 60_000).toISOString();
+  let reads = 0;
+  let quotaCleared = false;
+  const { h, ledger, turnInputs } = await limitHarness("unknown", {
+    failing: ["agent-1"],
+    quotaHoldRecheck: { intervalMs: 60_000, deliveryCooldownMs: 30 },
+    readAccountUsage: async () => {
+      reads += 1;
+      return quotaCleared
+        ? usageWith({ usedRatio: 0.19, resetsAt: new Date(Date.now() + 4 * 60 * 60_000).toISOString() })
+        : usageWith({ usedRatio: 1, resetsAt });
+    },
+  });
+  try {
+    // Peer agent-2 is already online when agent-1 hits Codex quota (Hands a0d5cdc4).
+    await h.host.start(startRequest("agent-2", codexShared()));
+    await until(() => (turnInputs.get("agent-2")?.length ?? 0) === 1, "agent-2 idle after initial turn");
+    await h.host.start(startRequest("agent-1", codexShared()));
+    await until(() => limitEvents(h, "agent-1").length === 2, "agent-1 holds on 3d weekly reset");
+    assert.equal(reads, 1);
+
+    // Within cooldown: arriving message is held without hammering the usage API.
+    assert.equal(await h.host.deliverMessage("agent-2", message("m-early")), true);
+    await sleep(15);
+    assert.equal(reads, 1, "anti-burst cooldown suppresses immediate re-check right after quota hit");
+    assert.equal(turnInputs.get("agent-2")?.length, 1, "still held while within cooldown");
+
+    // Past cooldown and account now has quota (19% of 5h window): new message triggers immediate re-check and releases both agents.
+    await sleep(30);
+    quotaCleared = true;
+    assert.equal(await h.host.deliverMessage("agent-2", message("m-wake")), true);
+    await until(() => (turnInputs.get("agent-2")?.length ?? 0) === 2, "re-check released the hold and flushed held messages");
+    assert.equal(reads, 2);
+    assert.equal(ledger.has("shared:codex"), false);
+    const recheckEvent = h.events.find(
+      (event) => event.name === "daemon.agent.provider_limit.account_usage_read" && event.attrs.trigger === "hold_recheck_delivery",
+    );
+    assert.equal(recheckEvent?.attrs.recheck_outcome, "released");
+    assert.equal(recheckEvent?.attrs.full_window_count, 0);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("#proj-runtime:#98: periodic re-check shortens an earlier reset and releases held messages without another incoming message", async () => {
+  const longReset = new Date(Date.now() + 3 * 24 * 60 * 60_000).toISOString();
+  const shorterReset = new Date(Date.now() + 2 * 60 * 60_000).toISOString();
+  let stage: "long" | "unusable" | "shorter" | "clear" = "long";
+  const { h, ledger, turnInputs } = await limitHarness("unknown", {
+    failing: ["agent-1"],
+    quotaHoldRecheck: { intervalMs: 40, deliveryCooldownMs: 10 },
+    readAccountUsage: async () => {
+      if (stage === "long") return usageWith({ usedRatio: 1, resetsAt: longReset });
+      if (stage === "unusable") throw new Error("temporary read failure");
+      if (stage === "shorter") return usageWith({ usedRatio: 1, resetsAt: shorterReset });
+      return usageWith({ usedRatio: 0.25 });
+    },
+  });
+  try {
+    await h.host.start(startRequest("agent-1", codexShared()));
+    await until(() => limitEvents(h, "agent-1").length === 2, "agent-1 holds on 3d reset");
+    const initialUntilMs = ledger.get("shared:codex", Date.now())!.untilMs;
+
+    // Queue a held message while unusable read happens -> must NOT release on failure.
+    stage = "unusable";
+    assert.equal(await h.host.deliverMessage("agent-1", message("m-queued")), true);
+    await until(
+      () => h.events.some((event) => event.name === "daemon.agent.provider_limit.account_usage_read" && event.attrs.recheck_outcome === "unusable"),
+      "unusable periodic re-check recorded",
+    );
+    assert.equal(ledger.has("shared:codex"), true, "failed usage read never drops hold");
+    assert.equal(turnInputs.get("agent-1")?.length, 1);
+
+    // Next periodic re-check sees an earlier reset -> shortens ledger deadline without releasing.
+    stage = "shorter";
+    await until(
+      () => h.events.some((event) => event.name === "daemon.agent.provider_limit.account_usage_read" && event.attrs.recheck_outcome === "shortened"),
+      "shorter reset recorded",
+    );
+    assert.ok((ledger.get("shared:codex", Date.now())?.untilMs ?? Infinity) < initialUntilMs - 24 * 60 * 60_000, "deadline shortened");
+    assert.equal(turnInputs.get("agent-1")?.length, 1);
+
+    // Next periodic re-check sees clear windows -> releases hold and delivers queued message automatically.
+    stage = "clear";
+    await until(() => (turnInputs.get("agent-1")?.length ?? 0) === 2, "periodic re-check released hold and flushed queued message");
+    assert.equal(ledger.has("shared:codex"), false);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+
+test("#proj-runtime:#98: daemon-level release (limit_reset_redeemed / account_usage_available) unblocks held OAR agents", async () => {
+  const resetsAt = new Date(Date.now() + 2 * 24 * 60 * 60_000).toISOString();
+  const { h, ledger, turnInputs } = await limitHarness("unknown", {
+    failing: ["agent-1"],
+    readAccountUsage: async () => usageWith({ usedRatio: 1, resetsAt }),
+  });
+  try {
+    await h.host.start(startRequest("agent-1", codexShared()));
+    await until(() => limitEvents(h, "agent-1").length === 2, "held until reset");
+    assert.equal(await h.host.deliverMessage("agent-1", message("m-after-redeem")), true);
+    await sleep(25);
+    assert.equal(turnInputs.get("agent-1")?.length, 1);
+
+    ledger.releaseMatching(
+      "shared:codex",
+      "limit_reset_redeemed",
+      { host: "daemon" },
+      (record) => record.providerLimitKind === "quota_exhausted" && record.pool === undefined,
+      Date.now(),
+    );
+    await until(() => (turnInputs.get("agent-1")?.length ?? 0) === 2, "daemon release flushes held message");
+    assert.equal(ledger.has("shared:codex"), false);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("#proj-runtime:#98: a stale clear usage read started before a newer quota hit never releases the newer hold", async () => {
+  const resetsAt = new Date(Date.now() + 2 * 24 * 60 * 60_000).toISOString();
+  let reads = 0;
+  let releaseSecondRead!: (snapshot: AccountUsageSnapshot) => void;
+  const { h, ledger } = await limitHarness("unknown", {
+    failing: ["agent-1"],
+    quotaHoldRecheck: { intervalMs: 60_000, deliveryCooldownMs: 25 },
+    readAccountUsage: () => {
+      reads += 1;
+      if (reads === 1) return Promise.resolve(usageWith({ usedRatio: 1, resetsAt }));
+      return new Promise<AccountUsageSnapshot>((resolve) => { releaseSecondRead = resolve; });
+    },
+  });
+  try {
+    await h.host.start(startRequest("agent-1", codexShared()));
+    await until(() => limitEvents(h, "agent-1").length === 2, "agent-1 holds on 2d reset");
+    await sleep(35);
+
+    // Arriving message starts a re-check; while it is in flight, a newer quota hit is recorded.
+    assert.equal(await h.host.deliverMessage("agent-1", message("m-trigger-recheck")), true);
+    await until(() => releaseSecondRead !== undefined, "re-check read in flight");
+    await sleep(5);
+    const newerRecordedAt = Date.now();
+    ledger.record("shared:codex", {
+      attempts: 2,
+      reason: "rate_limited",
+      untilMs: newerRecordedAt + 3 * 24 * 60 * 60_000,
+      providerLimitKind: "quota_exhausted",
+      recordedAtMs: newerRecordedAt,
+    }, { host: "legacy", agentId: "peer-legacy" });
+
+    // Stale pre-hit read resolves clear -> causality fence must drop it and preserve the newer hold.
+    releaseSecondRead(usageWith({ usedRatio: 0.1 }));
+    await until(
+      () => h.events.some((e) => e.name === "daemon.agent.provider_limit.account_usage_read" && e.attrs.trigger === "hold_recheck_delivery"),
+      "re-check settled",
+    );
+    const ev = h.events.find((e) => e.name === "daemon.agent.provider_limit.account_usage_read" && e.attrs.trigger === "hold_recheck_delivery");
+    assert.equal(ev?.attrs.dropped, "limit_changed");
+    assert.equal(ledger.get("shared:codex", Date.now())?.recordedAtMs, newerRecordedAt, "newer hold preserved");
+  } finally {
+    await h.cleanup();
+  }
+});
+
 test("C6: a quota failed turn holds the next delivery until the wait ends, then delivers it; the session is not ended", async () => {
   const { h, ledger, turnInputs } = await limitHarness("quota", { failing: ["agent-1"] });
   try {
@@ -2316,6 +2601,44 @@ test("C6: an OAR quota on shared:codex holds the other OAR agent on it; an agent
   }
 });
 
+test("#proj-runtime:#88: an Antigravity Claude quota hold holds other Antigravity Claude agents but does not hold Gemini agents, and Gemini output/stop does not clear Claude's hold", async () => {
+  const resetsAt = new Date(Date.now() + 30 * 60_000).toISOString();
+  const agy = (model: string): AgentConfig => ({ ...codexShared(), runtime: "antigravity", model });
+  const { h, ledger, turnInputs } = await limitHarness("quota", { failing: ["agy-claude-opus"], extra: { resetsAt } });
+  try {
+    await h.host.start(startRequest("agy-gemini", agy("gemini-4-neon")));
+    await h.host.start(startRequest("agy-claude-sonnet", agy("claude-sonnet-5-5")));
+    await until(() => (turnInputs.get("agy-gemini")?.length ?? 0) === 1 && (turnInputs.get("agy-claude-sonnet")?.length ?? 0) === 1, "initial turns");
+
+    // Claude Opus hits quota_exhausted on shared:antigravity -> pool "claude" only.
+    await h.host.start(startRequest("agy-claude-opus", agy("claude-opus-5-5")));
+    await until(() => limitEvents(h, "agy-claude-opus").length > 0, "claude quota recorded");
+    assert.equal(ledger.get("shared:antigravity", Date.now(), "claude")?.providerLimitKind, "quota_exhausted");
+    assert.equal(ledger.get("shared:antigravity", Date.now(), "gemini"), undefined);
+
+    const restored = h.events.filter((event) => event.name === "daemon.agent.runtime_error_delivery_backoff.restored" && event.attrs.restore_point === "shared_credential_limit");
+    assert.deepEqual(restored.map((event) => event.attrs.agentId), ["agy-claude-sonnet"], "only the other Claude agent is held");
+
+    // Gemini continues taking deliveries and producing model output; Claude Sonnet stays held.
+    await h.host.deliverMessage("agy-gemini", message("m-gem-1"));
+    await h.host.deliverMessage("agy-claude-sonnet", message("m-cl-1"));
+    await until(() => (turnInputs.get("agy-gemini")?.length ?? 0) === 2, "gemini stays unheld and finishes its turn");
+    await sleep(60);
+    assert.equal(turnInputs.get("agy-claude-sonnet")?.length, 1, "claude-sonnet stays held despite gemini model output");
+    assert.equal(ledger.get("shared:antigravity", Date.now(), "claude")?.providerLimitKind, "quota_exhausted", "gemini output does not clear claude quota");
+
+    // Explicitly stopping the Gemini agent does not clear the Claude pool hold.
+    await h.host.stopAgent("agy-gemini", { wait: true });
+    assert.equal(ledger.get("shared:antigravity", Date.now(), "claude")?.providerLimitKind, "quota_exhausted", "stopping gemini leaves claude quota intact");
+
+    // A web login / credentials_changed releases every pool on shared:antigravity, unblocking Claude Sonnet.
+    ledger.releaseMatching("shared:antigravity", "credentials_changed", { host: "legacy" });
+    await until(() => (turnInputs.get("agy-claude-sonnet")?.length ?? 0) === 2, "credentials_changed unblocks claude-sonnet");
+  } finally {
+    await h.cleanup();
+  }
+});
+
 test("C6: a limit the legacy host records on the shared sign-in holds an OAR agent on it, and its release hands the held delivery over", async () => {
   const { h, ledger, turnInputs } = await limitHarness("quota", { failing: [] });
   try {
@@ -2343,6 +2666,71 @@ test("C6: a limit the legacy host records on the shared sign-in holds an OAR age
   }
 });
 
+// Delivery hold: every frame of a held agent states the hold (`deliveryHold`),
+// a working one too, so the server and web show it can't respond; a hold
+// beginning or ending mid-turn re-states the current activity as a new fact.
+test("deliveryHold: a limit recorded while the agent works rides its working frames and probe replies, and its release clears it", async () => {
+  const release = deferred();
+  const ledger = new ProviderLimitLedger();
+  const h = await harness({ turn: async (turn) => { await release.promise; turn.say("ok"); }, deps: { providerLimits: ledger } });
+  const frames = () => h.framesOf("agent:activity").filter((frame) => frame.agentId === "agent-1");
+  try {
+    await h.host.start(request({ config: codexShared() }));
+    await until(() => h.inputs.length === 1, "a turn running");
+    await sleep(20);
+    const working = frames().at(-1)!;
+    assert.notEqual(working.detailKind, "idle", "mid-turn");
+    assert.ok(frames().every((frame) => frame.deliveryHold === undefined), "not held: no frame states a hold");
+
+    const now = Date.now();
+    ledger.record("shared:codex", { attempts: 1, reason: "rate_limited", untilMs: now + 30 * 60_000, providerLimitKind: "quota_exhausted", recordedAtMs: now }, { host: "legacy", agentId: "legacy-agent" });
+    const held = frames().at(-1)!;
+    assert.equal(held.detailKind, working.detailKind, "the working state, re-stated");
+    assert.equal(held.isHeartbeat, false, "a new fact, not a replay the server would skip");
+    assert.deepEqual(held.deliveryHold, { reason: "provider_limit", detail: "quota_exhausted", untilMs: now + 30 * 60_000, since: now });
+    const count = frames().length;
+    ledger.record("shared:codex", { attempts: 1, reason: "rate_limited", untilMs: now + 30 * 60_000, providerLimitKind: "quota_exhausted", recordedAtMs: now }, { host: "legacy", agentId: "legacy-agent" });
+    assert.equal(frames().length, count, "the same hold again: no new frame");
+    h.host.respondToActivityProbe("agent-1", "probe-held");
+    assert.deepEqual(frames().at(-1)?.deliveryHold, held.deliveryHold, "a probe reply states it too");
+
+    ledger.release("shared:codex", "model_output", { host: "legacy", agentId: "legacy-agent" });
+    const released = frames().at(-1)!;
+    assert.equal(released.detailKind, working.detailKind);
+    assert.equal(released.deliveryHold, undefined, "released: the re-stated frame has none");
+  } finally {
+    release.resolve();
+    await h.cleanup();
+  }
+});
+
+test("deliveryHold: a rate-limit backoff shorter than DELIVERY_HOLD_TRANSIENT_MIN_MS sends no frame and stamps nothing; a longer one is stated", async () => {
+  const release = deferred();
+  const ledger = new ProviderLimitLedger();
+  const h = await harness({ turn: async (turn) => { await release.promise; turn.say("ok"); }, deps: { providerLimits: ledger } });
+  const frames = () => h.framesOf("agent:activity").filter((frame) => frame.agentId === "agent-1");
+  try {
+    await h.host.start(request({ config: codexShared() }));
+    await until(() => h.inputs.length === 1, "a turn running");
+    await sleep(20);
+    const before = frames().length;
+    const now = Date.now();
+    ledger.record("shared:codex", { attempts: 1, reason: "rate_limited", untilMs: now + DELIVERY_HOLD_TRANSIENT_MIN_MS - 1_000, providerLimitKind: "transient_rate_limit", recordedAtMs: now }, { host: "legacy" });
+    assert.equal(frames().length, before, "a short backoff: no re-stated frame");
+    h.host.respondToActivityProbe("agent-1", "probe-short");
+    assert.equal(frames().at(-1)?.deliveryHold, undefined, "nor a stamped hold");
+    ledger.release("shared:codex", "model_output", { host: "legacy" });
+    assert.equal(frames().length, before + 1, "its end sends nothing either (only the probe reply)");
+
+    const later = Date.now();
+    ledger.record("shared:codex", { attempts: 1, reason: "rate_limited", untilMs: later + DELIVERY_HOLD_TRANSIENT_MIN_MS, providerLimitKind: "transient_rate_limit", recordedAtMs: later }, { host: "legacy" });
+    assert.deepEqual(frames().at(-1)?.deliveryHold, { reason: "provider_limit", detail: "transient_rate_limit", untilMs: later + DELIVERY_HOLD_TRANSIENT_MIN_MS, since: later });
+  } finally {
+    release.resolve();
+    await h.cleanup();
+  }
+});
+
 test("C6: an OAR quota on the shared sign-in is announced to the legacy host, and an explicit stop releases it for the other agents", async () => {
   const resetsAt = new Date(Date.now() + 30 * 60_000).toISOString();
   const { h, ledger, turnInputs } = await limitHarness("quota", { failing: ["agent-1"], extra: { resetsAt } });
@@ -2359,6 +2747,35 @@ test("C6: an OAR quota on the shared sign-in is announced to the legacy host, an
     await h.host.stopAgent("agent-1");
     assert.deepEqual(changes, ["recorded:shared:codex:oar", "released:shared:codex:oar:explicit_stop"]);
     await until(() => (turnInputs.get("agent-2")?.length ?? 0) === 2, "agent-2's held delivery after the stop");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("a silent stop (a move away, the router's hand-over) ends the agent's own credential's hold, never the machine login's; a shutdown keeps it", async () => {
+  const resetsAt = new Date(Date.now() + 30 * 60_000).toISOString();
+  const { h, ledger, turnInputs } = await limitHarness("quota", { failing: ["agent-1"], extra: { resetsAt } });
+  const changes: string[] = [];
+  ledger.subscribe((change) => changes.push(`${change.kind}:${change.key}${change.kind === "released" || change.kind === "invalid_released" ? `:${change.cause}` : ""}`));
+  try {
+    await h.host.start(startRequest("agent-2", codexShared()));
+    await h.host.start(startRequest("agent-1", codexShared()));
+    await until(() => limitEvents(h, "agent-1").length > 0, "the shared limit");
+    const now = Date.now();
+    ledger.recordInvalid("agent:agent-1", { invalidReason: "billing", recordedAtMs: now }, { host: "legacy" });
+    ledger.record("agent:agent-1", { attempts: 1, reason: "quota", untilMs: now + 60_000, providerLimitKind: "quota_exhausted", recordedAtMs: now }, { host: "legacy" });
+    await h.host.deliverMessage("agent-2", message("m-2"));
+    await sleep(50);
+    assert.equal(turnInputs.get("agent-2")?.length, 1, "held");
+    await h.host.stopAgent("agent-1", { silent: true });
+    assert.deepEqual(changes, ["recorded:shared:codex", "invalid_recorded:agent:agent-1", "recorded:agent:agent-1", "invalid_released:agent:agent-1:explicit_stop", "released:agent:agent-1:explicit_stop"]);
+    assert.ok(h.events.some((event) => event.name === "daemon.agent.runtime_error_delivery_backoff.reset" && event.attrs.reset_source === "silent_stop" && event.attrs.credential_key_kind === "agent"));
+    assert.ok(ledger.get("shared:codex", Date.now()), "the machine login's limit stays");
+    await sleep(50);
+    assert.equal(turnInputs.get("agent-2")?.length, 1, "agent-2 still held");
+
+    await h.host.stopAll();
+    assert.ok(ledger.get("shared:codex", Date.now()), "a shutdown is no evidence about the sign-in: the limit stays for the next start");
   } finally {
     await h.cleanup();
   }
@@ -2434,6 +2851,137 @@ test("oarFailureProviderLimit: quota, rate_limited, overloaded and an unknown fa
   assert.equal(oarFailureProviderLimit("unknown", failed("unknown")), null);
   assert.equal(oarFailureProviderLimit("provider", failed("provider")), null);
   assert.equal(oarFailureProviderLimit("billing", failed("billing")), null);
+});
+
+// #proj-runtime:#102: a Claude per-model window (Fable) holds only that model's agents on the sign-in.
+const FABLE_TEXT = "You've reached your Fable limit. Switch to another model, or manage usage credits at claude.ai.";
+
+test("#proj-runtime:#102: oarFailureProviderLimit names the Claude model window a refusal names", () => {
+  const failed = (failure: FailureClass, extra: Record<string, unknown> = {}) => ({ kind: "failed", failure, reason: "boom", ...extra }) as FailedTurn;
+  assert.deepEqual(oarFailureProviderLimit("quota", failed("quota", { reason: FABLE_TEXT }), "claude"), { kind: "quota_exhausted", modelWindow: "Fable", source: "structured" });
+  assert.deepEqual(oarFailureProviderLimit("quota", failed("quota", { rateLimitType: "seven_day_opus" }), "claude"), { kind: "quota_exhausted", rateLimitType: "seven_day_opus", modelWindow: "Opus", source: "structured" });
+  assert.deepEqual(oarFailureProviderLimit("quota", failed("quota", { rateLimitType: "seven_day", reason: FABLE_TEXT }), "claude"), { kind: "quota_exhausted", rateLimitType: "seven_day", source: "structured" }, "the account's window");
+  assert.deepEqual(oarFailureProviderLimit("quota", failed("quota", { rateLimitType: "fortnight" }), "claude"), { kind: "quota_exhausted", source: "structured" }, "#106: a window this daemon does not know is dropped");
+  assert.deepEqual(oarFailureProviderLimit("rate_limited", failed("rate_limited", { reason: FABLE_TEXT }), "claude"), { kind: "quota_exhausted", modelWindow: "Fable", source: "text" });
+  assert.deepEqual(oarFailureProviderLimit("unknown", { kind: "failed", failure: "unknown", reason: FABLE_TEXT }, "claude"), { kind: "quota_exhausted", modelWindow: "Fable", source: "text" });
+  // Another runtime: unchanged.
+  assert.deepEqual(oarFailureProviderLimit("rate_limited", failed("rate_limited", { reason: FABLE_TEXT }), "antigravity"), { kind: "transient_rate_limit", source: "structured" });
+  assert.deepEqual(oarFailureProviderLimit("quota", failed("quota", { reason: FABLE_TEXT })), { kind: "quota_exhausted", source: "structured" });
+});
+
+/** Kirby, Ray and another Fable agent on one Claude sign-in; Kirby's first turn hits the Fable window when `kirbyFails`. */
+async function fableHarness(options: { kirbyFails: boolean; resetsAt: string; ledger: ProviderLimitLedger; readAccountUsage?: OarAgentHostDeps["readAccountUsage"] }) {
+  const turnInputs = new Map<string, string[]>();
+  const h = await harness({
+    turn: (turn) => {
+      const agentId = path.basename(String(turn.options.cwd));
+      const seen = [...(turnInputs.get(agentId) ?? []), turn.input];
+      turnInputs.set(agentId, seen);
+      if (options.kirbyFails && agentId === "kirby" && seen.length === 1) throw new Error(FABLE_TEXT);
+      turn.say("ok");
+    },
+    wrapSession: (session) => withFailure(session, "quota", { resetsAt: options.resetsAt }),
+    deps: {
+      providerLimits: options.ledger,
+      providerLimitBackoff: { baseMs: 300, jitterRatio: 0 },
+      quotaHoldRecheck: { intervalMs: 60_000, deliveryCooldownMs: 30 },
+      ...(options.readAccountUsage ? { readAccountUsage: options.readAccountUsage } : {}),
+    },
+  });
+  return { h, turnInputs };
+}
+const claudeAgent = (model: string) => makeConfig({ runtime: "claude", model });
+
+test("#proj-runtime:#102 (OAR host): Kirby's Fable hit holds the other Fable agent until the Fable reset and not Ray on Opus", async () => {
+  const resetsAt = new Date(Date.now() + 20 * 60 * 60_000).toISOString();
+  const ledger = new ProviderLimitLedger();
+  const { h, turnInputs } = await fableHarness({ kirbyFails: true, resetsAt, ledger });
+  try {
+    await h.host.start(startRequest("ray", claudeAgent("opus")));
+    await h.host.start(startRequest("fable-peer", claudeAgent("fable")));
+    await until(() => turnInputs.get("ray")?.length === 1 && turnInputs.get("fable-peer")?.length === 1, "both idle");
+    await h.host.start(startRequest("kirby", claudeAgent("fable")));
+    await until(() => limitEvents(h, "kirby").length === 1, "Kirby's hit recorded");
+
+    assert.equal(providerLimitCredentialKey("kirby", claudeAgent("fable")), "shared:claude");
+    const fable = ledger.get("shared:claude", Date.now(), "model:fable");
+    assert.equal(fable?.pool, "model:fable");
+    assert.equal(fable?.modelWindow, "Fable");
+    assert.ok((fable?.untilMs ?? 0) >= Date.parse(resetsAt), "until the Fable window's reset");
+    assert.equal(ledger.get("shared:claude", Date.now(), "model:opus"), undefined, "nothing holds Opus");
+
+    assert.equal(await h.host.deliverMessage("ray", message("m-ray")), true);
+    await until(() => turnInputs.get("ray")?.length === 2, "Ray on Opus runs");
+    assert.equal(await h.host.deliverMessage("fable-peer", message("m-fable")), true);
+    await sleep(25);
+    assert.equal(turnInputs.get("fable-peer")?.length, 1, "the other Fable agent is held");
+
+    // #proj-runtime:#106: the OAR host's frames name the model, its window's reset; Ray's state no hold.
+    const lastFrame = (agentId: string) => h.framesOf("agent:activity").filter((frame) => frame.agentId === agentId).at(-1);
+    assert.deepEqual(lastFrame("fable-peer")?.deliveryHold, {
+      reason: "provider_limit",
+      detail: "quota_exhausted",
+      untilMs: fable!.untilMs,
+      since: fable!.recordedAtMs,
+      model: "Fable",
+      resetsAtMs: Date.parse(resetsAt),
+    });
+    assert.equal(lastFrame("ray")?.deliveryHold, undefined);
+    // #106 (telemetry): the first hit names its pool and model window, not only its error text.
+    assert.equal(limitEvents(h, "kirby")[0]?.attrs.pool, "model:fable");
+    assert.equal(limitEvents(h, "kirby")[0]?.attrs.modelWindow, "Fable");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("#proj-runtime:#102 (OAR host): the incident's whole-sign-in hold: a re-check with its usage reading releases Ray on Opus and keeps Fable held until its reset", async () => {
+  const resetsAt = new Date(Date.now() + 20 * 60 * 60_000).toISOString();
+  const ledger = new ProviderLimitLedger();
+  const { h, turnInputs } = await fableHarness({
+    kirbyFails: false,
+    resetsAt,
+    ledger,
+    readAccountUsage: async () => ({
+      kind: "available",
+      rateLimited: false,
+      windows: [
+        { label: "Current week (all models)", id: "seven_day", usedRatio: 0.77, resetsAt: utcInstantFromDate(new Date(resetsAt))!, scope: { kind: "account" } },
+        { label: "Current week (Fable)", id: "model_scoped:Fable", usedRatio: 1, resetsAt: utcInstantFromDate(new Date(resetsAt))!, scope: { kind: "model", name: "Fable" } },
+      ],
+    } as AccountUsageSnapshot),
+  });
+  try {
+    await h.host.start(startRequest("ray", claudeAgent("opus")));
+    await h.host.start(startRequest("fable-peer", claudeAgent("fable")));
+    await until(() => turnInputs.get("ray")?.length === 1 && turnInputs.get("fable-peer")?.length === 1, "both idle");
+    // As 1.25.13 recorded Kirby's hit: for the whole sign-in, until the Fable reset.
+    ledger.record("shared:claude", {
+      attempts: 1,
+      reason: "rate_limited",
+      untilMs: Date.parse(resetsAt),
+      providerLimitKind: "quota_exhausted",
+      resetsAt,
+      recordedAtMs: Date.now() - 1_000,
+    }, { host: "legacy", agentId: "kirby" });
+    assert.equal(await h.host.deliverMessage("fable-peer", message("m-fable")), true);
+    assert.equal(await h.host.deliverMessage("ray", message("m-ray")), true);
+    await until(() => turnInputs.get("ray")?.length === 2, "the re-check released Ray on Opus");
+
+    assert.equal(ledger.get("shared:claude", Date.now(), "model:opus"), undefined);
+    const fable = ledger.get("shared:claude", Date.now(), "model:fable");
+    assert.equal(fable?.modelWindow, "Fable");
+    assert.equal(fable?.untilMs, Date.parse(resetsAt), "the Fable agents wait until the Fable reset");
+    await sleep(25);
+    assert.equal(turnInputs.get("fable-peer")?.length, 1, "the Fable agent is still held");
+    // Whichever held agent's message re-checked first moved the hold to Fable's pool.
+    const recheck = h.events.find((event) => event.name === "daemon.agent.provider_limit.account_usage_read" && event.attrs.rescoped_to_model_windows === true);
+    assert.ok(recheck, "a re-check re-scoped the hold");
+    assert.equal(recheck.attrs.recheck_outcome, recheck.attrs.agentId === "ray" ? "released" : "still_exhausted");
+    assert.equal(h.events.filter((event) => event.name === "daemon.agent.provider_limit.rescoped_to_model_windows").length, 1);
+  } finally {
+    await h.cleanup();
+  }
 });
 
 /** An account-usage reading with these windows (`resetsAt` as an ISO string). */
@@ -2611,6 +3159,91 @@ test("reconciler step 5: OAR's own kill grace is the daemon's one stop grace (10
   const match = /export const KILL_GRACE_MS = ([\d_]+);/.exec(signals);
   assert.ok(match, "OAR still declares KILL_GRACE_MS");
   assert.equal(Number(match[1]!.replaceAll("_", "")), AGENT_STOP_KILL_GRACE_MS);
+});
+
+test("reconciler step 5: OAR closes an idle claude/codex/qoder/qwen session on stdin EOF and force-ends it after the one kill grace", async () => {
+  // Pinned against the installed package (OAR 0.127, #1097): an OAR that adds a second grace after the EOF wait fails here.
+  const close = await readFile(new URL("../../node_modules/@botiverse/oar/dist/shared/executable/close.js", import.meta.url), "utf8");
+  assert.match(close, /setTimeout\(\(\) => \{ child\.forceKill\(\); \}, killGraceMs\(\)\)/);
+  for (const runtime of ["claude", "codex", "qoder", "qwen"]) {
+    const session = await readFile(new URL(`../../node_modules/@botiverse/oar/dist/runtimes/${runtime === "codex" ? "codex/app-server-client" : `${runtime}/session`}.js`, import.meta.url), "utf8");
+    assert.match(session, /closeLineProcess\(child\)/, runtime);
+  }
+});
+
+/** A session whose dispose never finishes (a runtime that ignores every stop). */
+const hungDispose = (session: Session): Session => new Proxy(session, {
+  get(target, property, receiver) {
+    if (property === "dispose") return () => new Promise<void>(() => {});
+    const value = Reflect.get(target, property, receiver);
+    return typeof value === "function" ? value.bind(target) : value;
+  },
+});
+// Every dispose is released at grace + confirm (300 ms), an idle EOF-closing Codex session's included.
+const ONE_GRACE_STOP_KILL = { graceMs: 200, confirmMs: 100 };
+
+test("reconciler step 5: stopAll releases an uncommitted start's abandoned session within grace + confirm", async () => {
+  const h = await harness({
+    wrapSession: hungDispose,
+    deps: {
+      stopKill: ONE_GRACE_STOP_KILL,
+      prepareLaunch: async (ctx) => ({
+        runtimeId: "grok",
+        installation: { kind: "available", via: "bundled" },
+        options: { cwd: ctx.workingDirectory, systemPrompt: ctx.standingPrompt },
+        busyDelivery: "after_turn",
+        // Holds the start uncommitted until it is stopped.
+        firstInputReady: (_session, signal) => new Promise((resolve) => {
+          signal.addEventListener("abort", () => resolve({ waitedFor: "test", outcome: "stopped", waitedMs: 0 }), { once: true });
+        }),
+      }),
+    },
+  });
+  try {
+    void h.host.start(startRequest("agent-1", codexShared())).catch(() => {});
+    await until(() => h.sessions.length === 1, "session opened, start uncommitted");
+    const startedAt = Date.now();
+    await h.host.stopAll();
+    const tookMs = Date.now() - startedAt;
+    assert.ok(tookMs >= 300 - 20 && tookMs < 450, `released at grace + confirm, took ${tookMs} ms`);
+    assert.equal(h.events.find((event) => event.name === "daemon.agent.stop.kill_unconfirmed")?.attrs.path, "oar_abandoned_launch");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("reconciler step 5: an idle EOF-closing session is waited out for one grace, as a busy one is", async () => {
+  const idle = await harness({ wrapSession: hungDispose, deps: { stopKill: ONE_GRACE_STOP_KILL } });
+  try {
+    assert.deepEqual(await idle.host.start(startRequest("agent-1", codexShared())), { kind: "started" });
+    await until(() => idle.framesOf("agent:turn:ended").length > 0, "turn ended: idle");
+    const startedAt = Date.now();
+    await idle.host.stopAgent("agent-1", { wait: true });
+    const tookMs = Date.now() - startedAt;
+    assert.ok(tookMs >= 300 - 20 && tookMs < 450, `idle: grace + confirm, took ${tookMs} ms`);
+    assert.ok(idle.events.find((event) => event.name === "daemon.agent.stop.escalated"), "escalated at the grace");
+    assert.ok(idle.events.find((event) => event.name === "daemon.agent.stop.kill_unconfirmed"));
+  } finally {
+    await idle.cleanup();
+  }
+  let finishTurn!: () => void;
+  const busy = await harness({
+    wrapSession: hungDispose,
+    deps: { stopKill: ONE_GRACE_STOP_KILL },
+    turn: async (t) => { await new Promise<void>((resolve) => { finishTurn = resolve; }); t.say("done"); },
+  });
+  try {
+    void busy.host.start(startRequest("agent-1", codexShared())).catch(() => {});
+    await until(() => busy.sessions[0]?.status().value.kind === "running", "busy");
+    const startedAt = Date.now();
+    await busy.host.stopAgent("agent-1", { wait: true });
+    const tookMs = Date.now() - startedAt;
+    assert.ok(tookMs >= 300 - 20 && tookMs < 450, `busy: grace + confirm, took ${tookMs} ms`);
+    assert.ok(busy.events.find((event) => event.name === "daemon.agent.stop.kill_unconfirmed"));
+  } finally {
+    finishTurn?.();
+    await busy.cleanup();
+  }
 });
 
 test("reconciler step 5: an OAR dispose that never finishes is traced as escalated at the grace, given up as kill_unconfirmed after the window, and the agent is released", async () => {
@@ -3308,6 +3941,121 @@ test("the OAR host announces an app Inbox item again once it was removed and min
   }
 });
 
+// #proj-raft-computer:#151: the Server woke the agent for an app Inbox item
+// (the daemon asked while no host held it, serverStartLedgerService) and the
+// start landed here. The first input carries no app notice, so the host offers
+// the item at the first idle edge, as the legacy host's idle-transition drain
+// does; once told, an item is not offered again by a later edge or launch.
+function mintReminder(store: ReturnType<typeof createAgentAppInboxStore>, id: string) {
+  const minted = store.mint({
+    appId: "system.reminder",
+    notificationClass: "due",
+    sourceRef: { kind: "reminder", id, revision: "1" },
+    title: "check the board",
+  });
+  if (!minted.ok) throw new Error(`mint failed: ${minted.message}`);
+  return minted.item;
+}
+
+test("a Server-woken start on the OAR host offers the waiting app Inbox item at its first idle edge, once", async () => {
+  const store = createAgentAppInboxStore({ registry: REMINDER_AGENT_INBOX_REGISTRY });
+  mintReminder(store, "2a6b2a3e-0d6c-4e43-9a52-1b1b0c2f6a11");
+  const idleEdges: string[] = [];
+  const h = await harness({
+    turn: async (turn) => { turn.say("done"); },
+    deps: { appInboxForAgent: () => store, onAgentWorkingToIdle: (agentId) => { idleEdges.push(agentId); } },
+  });
+  try {
+    await h.host.start(request({ config: makeConfig({ inboxItems: true }) }));
+    await until(() => h.inputs.length >= 1, "first turn running");
+    assert.doesNotMatch(h.inputs[0]!, /Raft inbox notice/, "the start's first input carries no app notice");
+    await until(() => h.inputs.length === 2, "the item offered at the first idle edge");
+    assert.match(h.inputs[1]!, /^\[Raft inbox notice:/);
+    assert.match(h.inputs[1]!, /check the board/);
+    assert.ok(h.events.some((event) => event.name === "daemon.agent.app_inbox_notice" && event.attrs.outcome === "idle_drain"));
+    await until(() => h.sessions[0]?.status().value.kind === "idle" && idleEdges.length === 2, "the notice turn's own idle edge");
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(h.inputs.length, 2, "told once: the next idle edge offers nothing");
+    assert.deepEqual(idleEdges, ["agent-1", "agent-1"], "the idle hook still runs at each edge");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("the OAR host's app notice memo: a launch resuming the session is not re-told an item; a fresh launch or an explicit stop tells it again", async () => {
+  const store = createAgentAppInboxStore({ registry: REMINDER_AGENT_INBOX_REGISTRY });
+  mintReminder(store, "5d1f0b77-3c2e-4b8a-8f0e-6a9c4d2e7b10");
+  const h = await harness({ turn: async (turn) => { turn.say("done"); }, deps: { appInboxForAgent: () => store } });
+  const settle = async (count: number, label: string) => {
+    await until(() => h.inputs.length === count, label);
+    await until(() => h.sessions.at(-1)?.status().value.kind === "idle", `${label}: idle`);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(h.inputs.length, count, `${label}: nothing more`);
+  };
+  try {
+    await h.host.start(request({ config: makeConfig({ inboxItems: true }) }));
+    await settle(2, "fresh launch: the item told at its idle edge");
+    const sessionId = h.sessions[0]!.id;
+
+    await h.host.stopAgent("agent-1", { wait: true, silent: true });
+    await h.host.start(request({ config: makeConfig({ inboxItems: true, sessionId }) }));
+    await settle(3, "resumed launch: its first turn only, the item is not told again");
+
+    await h.host.stopAgent("agent-1", { wait: true, silent: true });
+    await h.host.start(request({ config: makeConfig({ inboxItems: true }) }));
+    await settle(5, "fresh launch: a new context is told the item again");
+    assert.match(h.inputs[4]!, /^\[Raft inbox notice:/);
+
+    await h.host.stopAgent("agent-1", { wait: true });
+    await h.host.start(request({ config: makeConfig({ inboxItems: true, sessionId }) }));
+    await settle(7, "after an explicit stop: told again, also on a resume");
+    assert.match(h.inputs[6]!, /^\[Raft inbox notice:/);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("an app Inbox store that fails at the OAR host's idle edge is traced, never thrown into the session's events", async () => {
+  let failing = false;
+  const store = createAgentAppInboxStore({ registry: REMINDER_AGENT_INBOX_REGISTRY });
+  const h = await harness({
+    turn: async (turn) => { turn.say("done"); },
+    deps: {
+      appInboxForAgent: () => (failing ? { ...store, list: () => { throw new Error("store down"); } } : store) as typeof store,
+    },
+  });
+  try {
+    failing = true;
+    await h.host.start(request({ config: makeConfig({ inboxItems: true }) }));
+    await until(() => h.events.some((event) => event.name === "daemon.agent.app_inbox_notice" && event.attrs.outcome === "store_read_failed"), "the failed read traced");
+    assert.equal(h.host.owns("agent-1"), true, "the session goes on");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("a store that fails inside the OAR host's drained notice is traced as drain_threw", async () => {
+  const store = createAgentAppInboxStore({ registry: REMINDER_AGENT_INBOX_REGISTRY });
+  mintReminder(store, "7b2e9c41-1d3f-4a5b-9c6d-8e7f0a1b2c30");
+  let armed = false;
+  let reads = 0;
+  const flaky = { ...store, list: () => {
+    if (armed && ++reads === 2) throw new Error("store down");
+    return store.list();
+  } } as typeof store;
+  const h = await harness({
+    turn: async (turn) => { armed = true; turn.say("done"); },
+    deps: { appInboxForAgent: () => flaky },
+  });
+  try {
+    await h.host.start(request({ config: makeConfig({ inboxItems: true }) }));
+    await until(() => h.events.some((event) => event.name === "daemon.agent.app_inbox_notice" && event.attrs.outcome === "drain_threw"), "the throw traced");
+    assert.equal(h.host.owns("agent-1"), true);
+  } finally {
+    await h.cleanup();
+  }
+});
+
 test("#wg-runtime-form:#27: a named Codex tier Codex did not confirm fails the start here instead of handing back", () => {
   const refused = new Error("codex thread/start reports serviceTier priority although ultrafast was requested");
   const message = serviceTierConfirmationFailure("codex", "ultrafast", refused);
@@ -3413,6 +4161,450 @@ test("#oar-raft:#48: oar.turn_failed, rejected oar.delivery, and OAR turn_interr
       assert.equal(interrupts[1]!.attrs.outcome, "not_running");
     } finally {
       gate.resolve();
+      await h.cleanup();
+    }
+  }
+});
+
+test("#triage:#601 A6/B9: OAR turn_failed records phase=session_init vs turn and gives immediate start-failure hint on generic failure", async () => {
+  // 1. Immediate generic failure before any model output -> phase="session_init" + actionable CLI hint.
+  {
+    const h = await harness({
+      turn: () => {
+        throw new Error("Execution failed");
+      },
+    });
+    try {
+      await h.host.start(request());
+      await until(() => h.events.some((event) => event.name === "daemon.agent.oar.turn_failed"), "immediate failed turn");
+      const failed = h.events.find((event) => event.name === "daemon.agent.oar.turn_failed")!;
+      assert.equal(failed.attrs.phase, "session_init");
+      const errorActivity = h.framesOf("agent:activity").find((frame) => frame.detailKind === "runtime_error");
+      assert.ok(errorActivity);
+      assert.match(
+        errorActivity.detail,
+        /Grok Build failed immediately after starting without returning a reason\. Run `grok` on this machine to check login and usage limits, then retry\./,
+      );
+    } finally {
+      await h.cleanup();
+    }
+  }
+
+  // 2. Failure after a turn with model output -> phase="turn" and preserves normal turn-failed copy.
+  {
+    let turns = 0;
+    const h = await harness({
+      turn: (t) => {
+        turns += 1;
+        if (turns === 1) {
+          t.say("hello");
+          return;
+        }
+        throw new Error("Execution failed");
+      },
+    });
+    try {
+      await h.host.start(request());
+      await until(() => h.framesOf("agent:runtime:outcome").length > 0, "first turn done");
+      await h.host.deliverMessage("agent-1", message("m-turn-fail"));
+      await until(() => h.events.some((event) => event.name === "daemon.agent.oar.turn_failed"), "second turn failed");
+      const failed = h.events.find((event) => event.name === "daemon.agent.oar.turn_failed")!;
+      assert.equal(failed.attrs.phase, "turn");
+      const errorActivity = h.framesOf("agent:activity").find((frame) => frame.detailKind === "runtime_error");
+      assert.ok(errorActivity);
+      assert.equal(errorActivity.detail, "Grok Build turn failed: Execution failed");
+    } finally {
+      await h.cleanup();
+    }
+  }
+});
+
+test("release() narrows proxy cleanup to the parent's launch on recycle/restart so a live Worker's MCP token survives, while revoking old/abandoned parent tokens and sweeping all on explicit stop", async () => {
+  const probeMcp = async (endpoint: ManagedMcpRuntimeEndpoint): Promise<number> => {
+    const response = await fetch(endpoint.url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    return response.status;
+  };
+  const registerFor = (launchId: string | null) => registerManagedMcpRuntimeProxy({
+    agentId: "agent-1",
+    launchId,
+    snapshot: { catalogVersion: 1, tools: [] },
+    callTool: async () => ({ isError: false, content: [] }),
+  });
+
+  const parentEndpoints = new Map<string, ManagedMcpRuntimeEndpoint>();
+  const inputs: string[] = [];
+  let failOpen = false;
+  let exitFirstTurn = false;
+  const runtime = scriptedRuntime({
+    turn: (t) => {
+      inputs.push(t.input);
+      if (exitFirstTurn && t.input.includes("EXIT_NOW")) {
+        exitFirstTurn = false;
+        t.exit(1);
+        return;
+      }
+      t.say("ok");
+    },
+  });
+  const h = await harness({
+    deps: {
+      prepareLaunch: async (ctx) => {
+        const endpoint = await registerFor(ctx.launchId ?? null);
+        parentEndpoints.set(ctx.launchId ?? "null", endpoint);
+        return {
+          runtimeId: "grok",
+          installation: { kind: "available", via: "bundled" },
+          options: { cwd: ctx.workingDirectory, systemPrompt: ctx.standingPrompt },
+          busyDelivery: "after_turn",
+        };
+      },
+      openSession: async (launch) => {
+        if (failOpen) throw new Error("open failed");
+        return runtime.session(launch.installation, launch.options);
+      },
+    },
+  });
+  try {
+    // 1. Parent launch-1 starts; live Worker registers its own managed MCP token under agent-1 + worker launchId.
+    const workerEndpoint = await registerFor("w1-live-worker");
+    assert.deepEqual(await h.host.start(request({ launchId: "launch-1" })), { kind: "started" });
+    await until(() => inputs.length === 1, "launch-1 first input");
+    const parent1 = parentEndpoints.get("launch-1")!;
+    assert.equal(await probeMcp(parent1), 200);
+    assert.equal(await probeMcp(workerEndpoint), 200);
+
+    // 2. Parent exits/recycles (non-stop release): launch-1's token is revoked, Worker's token survives.
+    exitFirstTurn = true;
+    await h.host.deliverMessage("agent-1", message("m-exit", { content: "EXIT_NOW" }));
+    await until(() => h.framesOf("agent:process_exited").length >= 1, "launch-1 exited");
+    assert.equal(await probeMcp(parent1), 404, "old parent launch token must be revoked on recycle/exit");
+    assert.equal(await probeMcp(workerEndpoint), 200, "live Worker token must survive parent recycle/exit");
+
+    // 3. A failed/abandoned launch revokes its own token while leaving the live Worker's token intact.
+    failOpen = true;
+    h.waiting.set("agent-1", ["launch-abandoned"]);
+    const abandonedOutcome = await h.host.start(request({ launchId: "launch-abandoned" }));
+    assert.equal(abandonedOutcome.kind, "fallback");
+    const abandoned = parentEndpoints.get("launch-abandoned")!;
+    assert.equal(await probeMcp(abandoned), 404, "abandoned launch token must be revoked");
+    assert.equal(await probeMcp(workerEndpoint), 200, "live Worker token must survive abandoned parent launch");
+
+    // 4. Parent starts launch-2, then explicit stop sweeps all tokens for the agent.
+    failOpen = false;
+    h.waiting.set("agent-1", ["launch-2"]);
+    assert.deepEqual(await h.host.start(request({ launchId: "launch-2" })), { kind: "started" });
+    const parent2 = parentEndpoints.get("launch-2")!;
+    assert.equal(await probeMcp(parent2), 200);
+    assert.equal(await probeMcp(workerEndpoint), 200);
+
+    await h.host.stopAgent("agent-1", { wait: true });
+    assert.equal(await probeMcp(parent2), 404, "parent token revoked on explicit stop");
+    assert.equal(await probeMcp(workerEndpoint), 404, "per-agent sweep revokes remaining agent tokens on explicit stop");
+  } finally {
+    await h.cleanup();
+    await __resetManagedMcpRuntimeProxyForTest();
+  }
+});
+
+test("OarAgentHost records open-time serviceTier fallback to default, emits diagnostic, and publishes live serviceTier on activity frames", async () => {
+  const h = await harness({
+    deps: {
+      prepareLaunch: async (ctx) => ({
+        runtimeId: "codex",
+        installation: { kind: "available", via: "bundled" },
+        options: { cwd: ctx.workingDirectory, appendSystemPrompt: ctx.standingPrompt, serviceTier: "priority" },
+        busyDelivery: "now",
+      }),
+    },
+    wrapSession: (session) => new Proxy(session, {
+      get(target, property, receiver) {
+        if (property === "serviceTier") return () => ({ value: "default", origin: "native" as const });
+        return Reflect.get(target, property, receiver);
+      },
+    }),
+  });
+  try {
+    assert.deepEqual(await h.host.start(request({ config: makeConfig({ runtime: "codex" }) })), { kind: "started" });
+    await until(() => h.framesOf("agent:turn:ended").length > 0, "turn ended");
+
+    const fallbackEvents = h.events.filter((event) => event.name === "daemon.agent.oar.service_tier_fallback");
+    assert.equal(fallbackEvents.length, 1, "fallback trace recorded once");
+    assert.equal(fallbackEvents[0]!.attrs.runtime, "codex");
+    assert.equal(fallbackEvents[0]!.attrs.requested, "priority");
+    assert.equal(fallbackEvents[0]!.attrs.actual, "default");
+
+    const activity = h.framesOf("agent:activity");
+    assert.ok(activity.length > 0);
+    assert.ok(activity.every((frame) => frame.serviceTier === "default"), "every activity frame carries the real default tier");
+    assert.ok(
+      activity.some((frame) => frame.entries?.some((entry) => entry.kind === "system" && entry.title === "Fast mode unavailable" && entry.text.includes("priority"))),
+      "activity log carries Fast mode unavailable warning",
+    );
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("OarAgentHost observes live service_tier events (e.g. Claude fallback on turn 1) and does not warn when tier matches", async () => {
+  // 1. Session opens without reporting a tier, then emits a live service_tier: "default" event on turn 1.
+  {
+    const eventListeners = new Set<(event: import("@botiverse/oar").Event) => void>();
+    const h = await harness({
+      deps: {
+        prepareLaunch: async (ctx) => ({
+          runtimeId: "claude",
+          installation: { kind: "available", via: "bundled" },
+          options: { cwd: ctx.workingDirectory, appendSystemPrompt: ctx.standingPrompt, serviceTier: "fast" },
+          busyDelivery: "now",
+        }),
+      },
+      wrapSession: (session) => new Proxy(session, {
+        get(target, property, receiver) {
+          if (property === "serviceTier") return () => null;
+          if (property === "events") {
+            return (listener: (event: import("@botiverse/oar").Event) => void, options?: Parameters<Session["events"]>[1]) => {
+              eventListeners.add(listener);
+              const unsub = target.events(listener, options);
+              return () => {
+                eventListeners.delete(listener);
+                unsub();
+              };
+            };
+          }
+          return Reflect.get(target, property, receiver);
+        },
+      }),
+    });
+    try {
+      assert.deepEqual(await h.host.start(request({ config: makeConfig({ runtime: "claude" }) })), { kind: "started" });
+      await until(() => h.framesOf("agent:turn:ended").length > 0, "turn ended");
+      assert.equal(h.events.filter((event) => event.name === "daemon.agent.oar.service_tier_fallback").length, 0);
+
+      for (const listener of eventListeners) {
+        listener({
+          kind: "service_tier",
+          serviceTier: "default",
+          sessionId: h.sessions[0]!.id,
+          agentPath: [],
+          seq: 999,
+          receivedAt: Date.now(),
+        });
+      }
+
+      const fallbackEvents = h.events.filter((event) => event.name === "daemon.agent.oar.service_tier_fallback");
+      assert.equal(fallbackEvents.length, 1);
+      assert.equal(fallbackEvents[0]!.attrs.runtime, "claude");
+      assert.equal(fallbackEvents[0]!.attrs.requested, "fast");
+      assert.equal(fallbackEvents[0]!.attrs.actual, "default");
+      assert.equal(h.framesOf("agent:activity").at(-1)?.serviceTier, "default");
+    } finally {
+      await h.cleanup();
+    }
+  }
+
+  // 2. Requested priority and reported priority: carries serviceTier: "priority" with no fallback warning.
+  {
+    const h = await harness({
+      deps: {
+        prepareLaunch: async (ctx) => ({
+          runtimeId: "codex",
+          installation: { kind: "available", via: "bundled" },
+          options: { cwd: ctx.workingDirectory, appendSystemPrompt: ctx.standingPrompt, serviceTier: "priority" },
+          busyDelivery: "now",
+        }),
+      },
+      wrapSession: (session) => new Proxy(session, {
+        get(target, property, receiver) {
+          if (property === "serviceTier") return () => ({ value: "priority", origin: "native" as const });
+          return Reflect.get(target, property, receiver);
+        },
+      }),
+    });
+    try {
+      assert.deepEqual(await h.host.start(request({ config: makeConfig({ runtime: "codex" }) })), { kind: "started" });
+      await until(() => h.framesOf("agent:turn:ended").length > 0, "turn ended");
+      assert.equal(h.events.filter((event) => event.name === "daemon.agent.oar.service_tier_fallback").length, 0);
+      assert.ok(h.framesOf("agent:activity").every((frame) => frame.serviceTier === "priority"));
+    } finally {
+      await h.cleanup();
+    }
+  }
+});
+
+test("Windows Grok cold unpack timeout fails on OAR with user-facing guidance instead of a bare timeout (#proj-raft-computer:#152)", async () => {
+  const coldLaunch = {
+    installation: { kind: "available" as const, via: "executable" as const, command: "C:\\Users\\alice\\AppData\\Roaming\\npm\\grok.cmd" },
+    windowsGrokColdUnpack: true as const,
+  };
+  const timeoutError = Object.assign(new Error("ACP initialize timed out after 60000ms"), { method: "initialize" });
+  assert.equal(grokWindowsUnpackTimeoutFailure("grok", coldLaunch, timeoutError), GROK_WINDOWS_UNPACK_TIMEOUT_TEXT);
+  // Non-timeout error, non-initialize ACP timeout, or non-cold launch (native grok.exe / custom non-npm .cmd) does not trigger unpack guidance.
+  assert.equal(grokWindowsUnpackTimeoutFailure("grok", coldLaunch, new Error("401 unauthorized")), null);
+  assert.equal(
+    grokWindowsUnpackTimeoutFailure("grok", coldLaunch, Object.assign(new Error("ACP authenticate timed out after 30000ms"), { method: "authenticate" })),
+    null,
+  );
+  assert.equal(
+    grokWindowsUnpackTimeoutFailure("grok", coldLaunch, new Error("ACP session/new timed out after 30000ms")),
+    null,
+  );
+  assert.equal(grokWindowsUnpackTimeoutFailure("grok", {}, timeoutError), null);
+  // End-to-end through OarAgentHost.start: surfaces failHere with the exact guidance text.
+  const h = await harness({
+    deps: {
+      platform: "win32",
+      detectedRuntimeCliVersion: () => "grok 1.0.92",
+      prepareLaunch: async (ctx) => ({
+        runtimeId: "grok",
+        installation: coldLaunch.installation,
+        options: { cwd: ctx.workingDirectory, systemPrompt: ctx.standingPrompt },
+        busyDelivery: "now",
+        windowsGrokColdUnpack: true,
+      }),
+      openSession: async () => { throw timeoutError; },
+    },
+  });
+  try {
+    const outcome = await h.host.start(request({ config: makeConfig({ runtime: "grok" }) }));
+    assert.equal(outcome.kind, "fallback");
+    assert.equal(outcome.failHere, GROK_WINDOWS_UNPACK_TIMEOUT_TEXT);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("Grok unresumable stored session: Windows replaces permanently unresumable sessions, keeps transient cwd reads, and Linux still hands back (#proj-raft-computer:#152)", async () => {
+  // 1) Windows Grok SessionNotFoundError -> invalidates stored session and opens a fresh Grok session.
+  {
+    const resumeArgs: Array<string | undefined> = [];
+    const rt = scriptedRuntime({ turn: async (t) => { t.say("ok"); } });
+    const h = await harness({
+      deps: {
+        platform: "win32",
+        detectedRuntimeCliVersion: () => "grok 1.0.92",
+        prepareLaunch: async (ctx) => ({
+          runtimeId: "grok",
+          installation: { kind: "available", via: "executable", command: "C:\\Tools\\grok.exe" },
+          options: { cwd: ctx.workingDirectory, systemPrompt: ctx.standingPrompt, ...(ctx.config.sessionId ? { resume: ctx.config.sessionId } : {}) },
+          busyDelivery: "now",
+          newSessionOnResumeNotFound: true,
+          newSessionOnResumeConfirmedElsewhere: true,
+        }),
+      },
+      openSession: async (launch) => {
+        resumeArgs.push(launch.options.resume);
+        if (launch.options.resume) {
+          const err = new Error("session missing");
+          err.name = "SessionNotFoundError";
+          throw err;
+        }
+        return rt.session({ kind: "available", via: "bundled" }, launch.options);
+      },
+    });
+    try {
+      assert.deepEqual(await h.host.start(request({ config: makeConfig({ runtime: "grok", sessionId: "stale-grok-1" }) })), { kind: "started" });
+      assert.deepEqual(resumeArgs, ["stale-grok-1", undefined]);
+      assert.ok(h.framesOf("agent:session:invalidate").some((f) => f.sessionId === "stale-grok-1" && f.reason === "missing"));
+    } finally {
+      await h.cleanup();
+    }
+  }
+
+  // 2) Windows Grok ResumeCwdError (`other_cwd` and `not_listed`) -> invalidates stored session and opens a fresh Grok session.
+  for (const permanentReason of ["other_cwd", "not_listed"] as const) {
+    const resumeArgs: Array<string | undefined> = [];
+    const rt = scriptedRuntime({ turn: async (t) => { t.say("ok"); } });
+    const h = await harness({
+      deps: {
+        platform: "win32",
+        detectedRuntimeCliVersion: () => "grok 1.0.92",
+        prepareLaunch: async (ctx) => ({
+          runtimeId: "grok",
+          installation: { kind: "available", via: "executable", command: "C:\\Tools\\grok.exe" },
+          options: { cwd: ctx.workingDirectory, systemPrompt: ctx.standingPrompt, ...(ctx.config.sessionId ? { resume: ctx.config.sessionId } : {}) },
+          busyDelivery: "now",
+          newSessionOnResumeNotFound: true,
+          newSessionOnResumeConfirmedElsewhere: true,
+        }),
+      },
+      openSession: async (launch) => {
+        resumeArgs.push(launch.options.resume);
+        if (launch.options.resume) {
+          const err = Object.assign(new Error("different cwd"), { name: "UnsupportedOptionError", option: "cwd", reason: permanentReason });
+          throw err;
+        }
+        return rt.session({ kind: "available", via: "bundled" }, launch.options);
+      },
+    });
+    try {
+      assert.deepEqual(await h.host.start(request({ config: makeConfig({ runtime: "grok", sessionId: `elsewhere-${permanentReason}` }) })), { kind: "started" });
+      assert.deepEqual(resumeArgs, [`elsewhere-${permanentReason}`, undefined]);
+      assert.ok(h.framesOf("agent:session:invalidate").some((f) => f.sessionId === `elsewhere-${permanentReason}` && f.reason === "runtime_host_migration"));
+    } finally {
+      await h.cleanup();
+    }
+  }
+
+  // 3) Windows Grok transient/unconfirmed ResumeCwdError (`cwd_unreported`, `listing_unavailable`) -> keeps stored session (no invalidate).
+  for (const transientReason of ["cwd_unreported", "listing_unavailable"] as const) {
+    const h = await harness({
+      deps: {
+        platform: "win32",
+        detectedRuntimeCliVersion: () => "grok 1.0.92",
+        prepareLaunch: async (ctx) => ({
+          runtimeId: "grok",
+          installation: { kind: "available", via: "executable", command: "C:\\Tools\\grok.exe" },
+          options: { cwd: ctx.workingDirectory, systemPrompt: ctx.standingPrompt, ...(ctx.config.sessionId ? { resume: ctx.config.sessionId } : {}) },
+          busyDelivery: "now",
+          newSessionOnResumeNotFound: true,
+          newSessionOnResumeConfirmedElsewhere: true,
+        }),
+      },
+      openSession: async () => {
+        throw Object.assign(new Error("could not confirm cwd"), { name: "UnsupportedOptionError", option: "cwd", reason: transientReason });
+      },
+    });
+    try {
+      const outcome = await h.host.start(request({ config: makeConfig({ runtime: "grok", sessionId: `keep-${transientReason}` }) }));
+      assert.equal(outcome.kind, "fallback", transientReason);
+      if (outcome.kind === "fallback") assert.equal(outcome.request.config.sessionId, `keep-${transientReason}`);
+      assert.deepEqual(h.framesOf("agent:session:invalidate"), [], `must keep stored session on ${transientReason}`);
+    } finally {
+      await h.cleanup();
+    }
+  }
+
+  // 4) Linux Grok (no Windows resume flags) -> BOTH SessionNotFoundError and ResumeCwdError still hand back to legacy host unchanged.
+  for (const err of [
+    Object.assign(new Error("session missing"), { name: "SessionNotFoundError" }),
+    Object.assign(new Error("different cwd"), { name: "UnsupportedOptionError", option: "cwd", reason: "other_cwd" }),
+  ]) {
+    const h = await harness({
+      deps: {
+        platform: "linux",
+        detectedRuntimeCliVersion: () => "grok 1.0.92",
+        prepareLaunch: async (ctx) => ({
+          runtimeId: "grok",
+          installation: { kind: "available", via: "executable", command: "/opt/grok" },
+          options: { cwd: ctx.workingDirectory, systemPrompt: ctx.standingPrompt, ...(ctx.config.sessionId ? { resume: ctx.config.sessionId } : {}) },
+          busyDelivery: "now",
+        }),
+      },
+      openSession: async () => { throw err; },
+    });
+    try {
+      const outcome = await h.host.start(request({ config: makeConfig({ runtime: "grok", sessionId: "linux-grok-1" }) }));
+      assert.equal(outcome.kind, "fallback", err.name);
+      if (outcome.kind === "fallback") assert.equal(outcome.request.config.sessionId, "linux-grok-1");
+      assert.deepEqual(h.framesOf("agent:session:invalidate"), [], `Linux Grok must not drop session on ${err.name}`);
+    } finally {
       await h.cleanup();
     }
   }

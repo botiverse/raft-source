@@ -22,6 +22,13 @@ function memoryIo(): { io: CliIo; stdout: string[]; stderr: string[] } {
   };
 }
 
+/** Every create sends its own idempotency key (a UUID); the rest of the body is what each test checks. */
+function withoutKey(body: unknown): unknown {
+  const { idempotencyKey, ...rest } = body as { idempotencyKey?: unknown };
+  assert.match(String(idempotencyKey), /^[0-9a-f-]{36}$/);
+  return rest;
+}
+
 const agentContext: AgentContext = {
   agentId: "agent-1",
   serverUrl: "https://slock.example",
@@ -40,7 +47,7 @@ test("task create command uses injected ApiClient and writes canonical text", as
     loadAgentContext: () => agentContext,
     createApiClient: () => ({
       request: async (method: string, path: string, body?: unknown): Promise<ApiResponse<unknown>> => {
-        requests.push({ method, path, body });
+        requests.push({ method, path, body: withoutKey(body) });
         return {
           ok: true,
           status: 200,
@@ -116,7 +123,7 @@ test("task create sends one atomic create-and-assign request", async () => {
     loadAgentContext: () => agentContext,
     createApiClient: () => ({
       request: async (method: string, path: string, body?: unknown): Promise<ApiResponse<unknown>> => {
-        requests.push({ method, path, body });
+        requests.push({ method, path, body: withoutKey(body) });
         return {
           ok: true,
           status: 200,
@@ -165,6 +172,43 @@ test("task create sends one atomic create-and-assign request", async () => {
   assert.match(stdout.join(""), /#10 \[todo\] assignee=@ApplePI claimedAt=null/);
   assert.match(stdout.join(""), /Assignment receipt \(msg=receipt1\):/);
   assert.match(stdout.join(""), /📌 Assigned @ApplePI to task #10 "Atomic dispatch"/);
+  assert.doesNotMatch(stdout.join(""), /can't start/);
+});
+
+test("task create --assignee an agent on a retired runtime: the line under the task says it can't start", async () => {
+  const { io, stdout } = memoryIo();
+  const ctx = createCommandContext({
+    io,
+    loadAgentContext: () => agentContext,
+    createApiClient: () => ({
+      request: async (): Promise<ApiResponse<unknown>> => ({
+        ok: true,
+        status: 200,
+        error: null,
+        data: {
+          tasks: [{
+            taskNumber: 10,
+            messageId: "aaaabbbbcccc",
+            title: "Atomic dispatch",
+            status: "todo",
+            claimedByType: "agent",
+            claimedById: "agent-2",
+            claimedByName: "Kimmy",
+            claimedAt: null,
+            requiresResourceReceipt: false,
+          }],
+          notStartedAgents: [{ name: "Kimmy", reason: "runtime_retired", runtime: "Kimi CLI" }],
+        },
+      }),
+    }) as any,
+  });
+
+  await taskCreateCommand.handler(ctx, { target: "#proj-runtime", title: ["Atomic dispatch"], assignee: "@Kimmy" });
+
+  assert.match(
+    stdout.join(""),
+    /^Created 1 task\(s\) in #proj-runtime:\n#10 \[todo\] assignee=@Kimmy claimedAt=null[^\n]*\n@Kimmy can't start: Kimi CLI is no longer supported, so it won't pick up this task until its owner switches its runtime\. To give it to someone else: raft task assign "#proj-runtime:#10" @<other>\n/,
+  );
 });
 
 test("task create marks every batch item as resource-creating", async () => {
@@ -175,7 +219,7 @@ test("task create marks every batch item as resource-creating", async () => {
     loadAgentContext: () => agentContext,
     createApiClient: () => ({
       request: async (_method: string, _path: string, body?: unknown): Promise<ApiResponse<unknown>> => {
-        requests.push(body);
+        requests.push(withoutKey(body));
         return {
           ok: true,
           status: 200,
@@ -362,7 +406,7 @@ test("task create sends description and source message id", async () => {
     loadAgentContext: () => agentContext,
     createApiClient: () => ({
       request: async (_method: string, _path: string, body?: unknown): Promise<ApiResponse<unknown>> => {
-        requests.push(body);
+        requests.push(withoutKey(body));
         return {
           ok: true,
           status: 200,
@@ -404,7 +448,7 @@ test("task create applies --message-id to every title and rejects --description 
     loadAgentContext: () => agentContext,
     createApiClient: () => ({
       request: async (_method: string, _path: string, body?: unknown): Promise<ApiResponse<unknown>> => {
-        requests.push(body);
+        requests.push(withoutKey(body));
         return { ok: true, status: 200, error: null, data: { tasks: [] } };
       },
     }) as any,
@@ -444,7 +488,7 @@ test("task create sends --status for every title and refuses a status a task can
     loadAgentContext: () => agentContext,
     createApiClient: () => ({
       request: async (_method: string, _path: string, body?: unknown): Promise<ApiResponse<unknown>> => {
-        requests.push(body);
+        requests.push(withoutKey(body));
         return { ok: true, status: 200, error: null, data: { tasks: [] } };
       },
     }) as any,

@@ -1,35 +1,31 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
-import { asServerId, EXTERNAL_CHANNELS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
+import { asServerId } from "@botiverse/raft-shared";
 import type { Database } from "../db";
-import { channels, dmChannelIdentities, featureFlags, integrationAuditEvents, jointChannelMembers, jointChannels, jointChannelServers, notificationOutbox, serverMembers, servers } from "../db/schema";
+import { channels, dmChannelIdentities, integrationAuditEvents, jointChannelMembers, jointChannels, jointChannelServers, notificationOutbox, serverMembers, servers } from "../db/schema";
 import { __setHostDisconnectBeforeLocksHookForTests, acceptJointChannelInvite, addHuman, canUserAccessChannel, createJointChannel, removeHuman } from "../services/channelService";
 import { addMember } from "../services/serverService";
-import { withFeatureFlagLock } from "../services/featureFlagService";
 import { createApiTest } from "../test/integration/apiTest";
 import { createHttpClient } from "../test/integration/http";
 import type { createSeed } from "../test/integration/seed";
-import { enableExternalChannelsFlag, storeRetiredMemberConnectFlag } from "../test/externalInviteFixture";
+import { storeRetiredExternalChannelsFlagKilled, storeRetiredMemberConnectFlag } from "../test/externalInviteFixture";
 import { seedBoundGuest } from "../test/guestFixture";
 import { setJointFlags } from "../test/jointSourceExitScenario";
 import { assertNoDmNotice, channelSystemLines, storedSystemMessages } from "../test/externalChannelSystemMessages";
 
 /**
  * A joint channel's host disconnects a participant server
- * (POST /channels/:id/joint-servers/:serverId/disconnect, external_channels_v1
- * for the host; the retired joint_member_connect_v1 is not read, #wg-rbac:#55). The participant's copy goes as its own disconnect would take
+ * (POST /channels/:id/joint-servers/:serverId/disconnect; the retired
+ * joint_member_connect_v1 and external_channels_v1 are not read). The participant's copy goes as its own disconnect would take
  * it; only the host's owners/admins who can open the host's copy may do it.
  */
 const test = createApiTest();
 
 type Seed = ReturnType<typeof createSeed>;
 
-/** A channel that is missing or hidden, and the flag-off answer: one body (HUMAN_CHANNEL_NOT_FOUND_REFUSAL). */
+/** A channel that is missing or hidden: one body (HUMAN_CHANNEL_NOT_FOUND_REFUSAL). */
 const CHANNEL_NOT_FOUND = { error: "Channel not found", code: "channel_not_found", errorCode: "channel_not_found" };
-
-/** The one gate (#wg-rbac:#55): external_channels_v1 on for the host. */
-const enableHostDisconnect = (hostServerId: string) => enableExternalChannelsFlag(hostServerId);
 
 /** Host H and participants B and C of one joint J. On B:
  * `onlyB` (B only) and `both` (H and B member, in through B). On H: a plain
@@ -80,23 +76,11 @@ async function assertUntouched(db: Database, x: Awaited<ReturnType<typeof seedJo
   assert.deepEqual(await auditRows(db, x.J), []);
 }
 
-test("external_channels_v1 off for the host: answered as an unknown channel and nothing changes, whatever the retired joint_member_connect_v1 stores", async ({ app, db, seed }) => {
-  const x = await seedJoint(db, seed);
-  // No stored row, stored off, stored on for the host: the same hidden 404.
-  for (const retired of [null, "killed", { allow: [x.h.id] }] as const) {
-    if (retired) await storeRetiredMemberConnectFlag(retired === "killed" ? retired : { allow: [...retired.allow] });
-    const refused = await call(app.baseUrl, x.hostOwner, x.h, x.hLocal, x.b.id);
-    assert.equal(refused.status, 404, JSON.stringify([retired, refused.body]));
-    assert.deepEqual(refused.body, CHANNEL_NOT_FOUND, JSON.stringify(retired));
-    await assertUntouched(db, x);
-  }
-});
-
 test("the host's owner disconnects B: B's copy goes, the joint stays, only people in through B alone lose it, both servers audited", async ({ app, db, seed }) => {
   const x = await seedJoint(db, seed);
-  await enableHostDisconnect(x.h.id);
-  // external_channels_v1 alone: the retired joint_member_connect_v1 stored off for everyone closes nothing.
+  // The retired joint_member_connect_v1 and external_channels_v1, stored off for everyone, close nothing.
   await storeRetiredMemberConnectFlag("killed");
+  await storeRetiredExternalChannelsFlagKilled();
   assert.equal(await canUserAccessChannel(x.bLocal, x.onlyB.id, asServerId(x.b.id)), true, "fixture: onlyB is in through B");
 
   const done = await call(app.baseUrl, x.hostOwner, x.h, x.hLocal, x.b.id);
@@ -136,8 +120,6 @@ test("the host's owner disconnects B: B's copy goes, the joint stays, only peopl
 
 test("only the host's owners and admins, from the host's copy", async ({ app, db, seed }) => {
   const x = await seedJoint(db, seed);
-  await enableHostDisconnect(x.h.id);
-  await enableHostDisconnect(x.b.id);
 
   const member = await call(app.baseUrl, x.hostMember, x.h, x.hLocal, x.b.id);
   assert.equal(member.status, 403, JSON.stringify(member.body));
@@ -153,7 +135,6 @@ test("only the host's owners and admins, from the host's copy", async ({ app, db
 
 test("a host owner/admin who can't open the host's copy is refused; an outsider sees an unknown channel", async ({ app, db, seed }) => {
   const x = await seedJoint(db, seed);
-  await enableHostDisconnect(x.h.id);
   const hostAdmin = await seed.human();
   await addMember(x.h.id, hostAdmin.id, "admin");
 
@@ -173,7 +154,6 @@ test("a host owner/admin who can't open the host's copy is refused; an outsider 
 
 test("the target must be an active participant of this joint", async ({ app, db, seed }) => {
   const x = await seedJoint(db, seed);
-  await enableHostDisconnect(x.h.id);
 
   for (const target of [x.c.id, randomUUID(), "not-a-uuid"]) {
     const refused = await call(app.baseUrl, x.hostOwner, x.h, x.hLocal, target);
@@ -189,7 +169,6 @@ test("the target must be an active participant of this joint", async ({ app, db,
 
 test("a participant copy with a bound Guest is refused with guests_present and nothing changes", async ({ app, db, seed }) => {
   const x = await seedJoint(db, seed);
-  await enableHostDisconnect(x.h.id);
   const guest = await seed.human();
   await seedBoundGuest({ serverId: x.b.id, userId: guest.id, channelId: x.bLocal, member: false });
 
@@ -212,23 +191,9 @@ async function withChangeBeforeLocks<T>(change: () => Promise<void>, run: () => 
   }
 }
 
-test("external_channels_v1 turned off after the route's check: the service re-reads it under its lock and refuses as an unknown channel", async ({ app, db, seed }) => {
-  const x = await seedJoint(db, seed);
-  await enableHostDisconnect(x.h.id);
-  const refused = await withChangeBeforeLocks(
-    () => withFeatureFlagLock(EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, async (tx) => {
-      await tx.update(featureFlags).set({ killSwitch: true }).where(eq(featureFlags.key, EXTERNAL_CHANNELS_FEATURE_FLAG_KEY));
-    }),
-    () => call(app.baseUrl, x.hostOwner, x.h, x.hLocal, x.b.id));
-  assert.equal(refused.status, 404, JSON.stringify(refused.body));
-  assert.deepEqual(refused.body, CHANNEL_NOT_FOUND);
-  await assertUntouched(db, x);
-});
-
 /** A host admin in the host's copy. */
 async function seedWithHostAdmin(db: Database, seed: Seed) {
   const x = await seedJoint(db, seed);
-  await enableHostDisconnect(x.h.id);
   const hostAdmin = await seed.human();
   await addMember(x.h.id, hostAdmin.id, "admin");
   await addHuman(x.hLocal, hostAdmin.id);
@@ -265,7 +230,6 @@ test("an admin removed from the host's copy after the route's check is refused u
 /** B and H with their own names, and a B admin besides its owner. */
 async function seedNamed(db: Database, seed: Seed) {
   const x = await seedJoint(db, seed);
-  await enableHostDisconnect(x.h.id);
   await db.update(servers).set({ name: "Hostco" }).where(eq(servers.id, x.h.id));
   await db.update(servers).set({ name: "Bravo Labs" }).where(eq(servers.id, x.b.id));
   const bAdmin = await seed.human();

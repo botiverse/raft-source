@@ -59,6 +59,9 @@ export default defineConfig({
   ],
   webServer: {
     command: `pnpm exec vite --host 127.0.0.1 --port ${port}`,
+    // Production sets this, and the agent profile shows Report issue only when it is set. The
+    // captures never submit a report.
+    env: { VITE_FEEDBACK_EXPORT_URL: "http://127.0.0.1:9/feedback-export" },
     url: `http://127.0.0.1:${port}`,
     reuseExistingServer: !process.env.CI,
     timeout: 120_000,

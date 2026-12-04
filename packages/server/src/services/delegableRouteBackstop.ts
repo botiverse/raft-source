@@ -76,8 +76,8 @@ export const DELEGABLE_ROUTE_BACKSTOP: readonly DelegableRouteBackstopRule[] = [
   { name: "making content public on the internet", method: "POST", path: /\/artifacts\/[^/]+\/home$/ },
   // Channel content outside the server: external invites and connections, sending a joint invite from a channel
   // (accepting one, /channels/joint-invites/:inviteId/accept, is a planned card), converting to joint, connecting
-  // one's own servers, and the Slack bridge.
-  { name: "channel content outside the server", path: /\/channels\/[^/]+\/(external-|joint-|convert-to-joint|connect-my-servers)|(^|\/)external-|(^|\/)slack-bridge(\/|$)/ },
+  // one's own servers (or a new one), and the Slack bridge.
+  { name: "channel content outside the server", path: /\/channels\/[^/]+\/(external-|joint-|convert-to-joint|connect-my-servers|connect-new-server)|(^|\/)external-|(^|\/)slack-bridge(\/|$)/ },
   // Deleting a channel or a server (archiving a channel is the card).
   { name: "deleting a channel or server", method: "DELETE", path: /\/(servers|channels)\/[^/]+$/ },
   // Data export: copying a person's or a server's data out of Raft (#triage:#512).

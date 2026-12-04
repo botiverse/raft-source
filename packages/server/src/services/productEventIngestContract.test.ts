@@ -58,6 +58,28 @@ test("a native batch is accepted, but only for events the registry opens to nati
   assert.equal(clientEventBatchSchema.safeParse({ ...batch, source: "server" }).success, false, "server facts never arrive in a client batch");
 });
 
+test("in-app mobile WebView batches keep $web_version alongside native source (#377)", () => {
+  const now = new Date();
+  const ids = { analyticsId: randomUUID() as AnalyticsId, serverId: asServerId(randomUUID()) };
+  for (const source of ["ios", "android"] as const) {
+    const batch = clientEventBatchSchema.parse({
+      source,
+      web_version: "1.31.0",
+      events: [{
+        uuid: randomUUID(),
+        event: "artifact_phone_talk",
+        timestamp: now.toISOString(),
+        properties: { action: "sent", surface: "talk_bar", seconds_since_open: 9 },
+      }],
+    });
+    const result = buildClientEventRows({ batch, receivedAt: now, ...ids });
+    assert.equal(result.rows.length, 1);
+    assert.equal(result.rows[0].source, source);
+    assert.equal(result.rows[0].platform, source);
+    assert.equal(result.rows[0].properties.$web_version, "1.31.0");
+  }
+});
+
 test("clientPlatform: native apps are themselves, the desktop app is desktop_app, the web splits by install and device", () => {
   assert.equal(clientPlatform({ source: "ios" }, "tablet"), "ios");
   assert.equal(clientPlatform({ source: "android" }, "tablet"), "android");

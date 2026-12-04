@@ -3,11 +3,7 @@
 // them imports the write side. A settle is on the item (`settled_*`): who,
 // when, and the version that was current then; `settled_lapsed_version` is
 // set by the version that took it back to Working, keeping the settle it
-// ended. Whether any of it is shown is the flag artifact_settled_v0 of the
-// Artifact's own server.
-import { ARTIFACT_SETTLED_FEATURE_FLAG_KEY, type ServerId } from "@botiverse/raft-shared";
-import type { DatabaseExecutor } from "../../platform/db";
-import { appEnabled, appEnabledOnCached } from "../../platform/flags";
+// ended.
 import type { ArtifactActorRef } from "./apiCommon";
 import type { ArtifactItemRow } from "./schema";
 
@@ -16,23 +12,6 @@ export interface SettledState {
   by: ArtifactActorRef;
   at: Date;
   version: number;
-}
-
-/** Settled on for the Artifact's server (a write's check, read fresh). */
-export function settledEnabled(serverId: ServerId, opts?: { executor?: DatabaseExecutor }): Promise<boolean> {
-  return appEnabled(serverId, ARTIFACT_SETTLED_FEATURE_FLAG_KEY, opts);
-}
-
-/**
- * Of these servers, those with Settled on, through the short flag cache
- * (platform/flags appEnabledOnCached): for the reads that say whether an
- * Artifact is settled (cards, summaries), never for a write.
- */
-export async function settledServers(serverIds: readonly ServerId[]): Promise<ReadonlySet<ServerId>> {
-  const distinct = [...new Set(serverIds)];
-  if (distinct.length === 0) return new Set();
-  const answers = await appEnabledOnCached(distinct, ARTIFACT_SETTLED_FEATURE_FLAG_KEY);
-  return new Set(distinct.filter((_, index) => answers[index]));
 }
 
 type SettledColumns = Pick<ArtifactItemRow, "settledAt" | "settledByType" | "settledById" | "settledVersionNumber" | "settledLapsedVersion">;

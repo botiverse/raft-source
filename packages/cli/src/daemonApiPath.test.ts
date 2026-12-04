@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 
 import type { ApiResponse } from "./client";
+import { agentCredentialRefusedError, AGENT_CREDENTIAL_REFUSED_EXIT_CODE } from "./core/apiFailure";
 import { CliError } from "./core/errors";
 import { createDaemonApiSurfaceClient } from "./daemonApiPath";
 
@@ -116,5 +117,34 @@ test("daemon API CLI treats unparsed successful daemon responses as syntax diagn
       });
       return true;
     },
+  );
+});
+
+test("daemon API calls keep ApiClient's agent-credential refusal (exit 77) instead of a transport failure", async () => {
+  const refused = agentCredentialRefusedError(
+    { status: 401, errorCode: "agent_credential_unknown", errorBody: { errorCode: "agent_credential_unknown" } },
+    { clientMode: "self-hosted-runner", profileSlug: "profile-1" },
+  );
+  assert.ok(refused);
+  const refusing = createDaemonApiSurfaceClient({
+    async request<T>(): Promise<ApiResponse<T>> {
+      throw refused;
+    },
+  });
+  await assert.rejects(
+    () => refusing.wakeHints.fetch({ since: "latest", limit: 50 }),
+    (error) => error === refused && refused.exitCode === AGENT_CREDENTIAL_REFUSED_EXIT_CODE,
+  );
+
+  // Any other CliError ApiClient throws keeps its own code too (an ended launch, a Worker scope refusal).
+  const superseded = new CliError({ code: "LAUNCH_SUPERSEDED", message: "other CliError" });
+  const failing = createDaemonApiSurfaceClient({
+    async request<T>(): Promise<ApiResponse<T>> {
+      throw superseded;
+    },
+  });
+  await assert.rejects(
+    () => failing.wakeHints.fetch({ since: "latest", limit: 50 }),
+    (error) => error === superseded,
   );
 });

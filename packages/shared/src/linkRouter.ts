@@ -24,9 +24,9 @@ export type LinkTarget = "web" | "web-credentials" | "raft" | "scheme" | "unsafe
 /**
  * What the person (or the page) asked for:
  * - `plain`: an ordinary activation;
- * - `new-tab`: Ctrl/Cmd-click, a middle click, "Open link in new tab";
+ * - `new-tab`: a middle click, "Open link in new tab"; on a page also Ctrl/Cmd-click (in Raft's own UI that is `browser`);
  * - `new-window`: Shift-click, target=_blank, window.open;
- * - `beside` / `browser`: the menu's explicit choice.
+ * - `beside` / `browser`: the menu's explicit choice; `browser` also Cmd/Ctrl- or Option/Alt-click in Raft's own UI.
  */
 export type LinkIntent = "plain" | "new-tab" | "new-window" | "beside" | "browser";
 
@@ -42,9 +42,9 @@ export interface LinkRequest {
   origin: LinkOrigin;
   preference: LinkPreference;
   /**
-   * The built-in browser can take this link: Raft Desktop with its browser
-   * on, and (from the shell) a conversation to open beside. False in a web
-   * browser, with the flag off, and where no conversation hosts it.
+   * The built-in browser can take this link: Raft Desktop with its browser,
+   * and (from the shell) a conversation to open beside. False in a web
+   * browser and where no conversation hosts it.
    */
   browser: boolean;
 }

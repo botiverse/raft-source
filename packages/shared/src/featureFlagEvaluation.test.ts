@@ -277,6 +277,34 @@ describe("evaluateFeatureFlagRow and evaluatePreAuthFeatureFlagRow", () => {
     });
   });
 
+  it("reads lab rules without a server only for a lab cohort taken across the person's servers; plan rules still need one", () => {
+    const userFlag: FeatureFlagRowInput = { ...BASE_FLAG, randomizationUnit: "user" };
+    const labAllow = makeRule({ id: "00000000-0000-4000-8000-000000000030", stage: "lab", decision: "allow", values: ["lab_a"] });
+    const planAllow = makeRule({ id: "00000000-0000-4000-8000-000000000031", stage: "plan", decision: "allow", values: ["free"] });
+    const userDeny = makeRule({ id: "00000000-0000-4000-8000-000000000032", stage: "user", decision: "deny", values: ["u1"] });
+    const evaluate = (lab: ReadyFeatureFlagCohortContext["lab"], rules = [labAllow, planAllow], userId = "u2") => evaluateFeatureFlagRow({
+      flag: userFlag,
+      rules,
+      input: { key: userFlag.key, userId },
+      cohorts: readyCohorts({ lab }),
+      defaultPolicy: DEFAULT_OFF_POLICY,
+    });
+    const onKeys = new Set(["lab_a"]);
+
+    expect(evaluate({ status: "ready", effectiveLabKeys: onKeys })).toMatchObject({ enabled: false, reason: "default" });
+    expect(evaluate({ status: "ready", effectiveLabKeys: onKeys, acrossMemberServers: true })).toMatchObject({ enabled: true, reason: "lab_rule" });
+    expect(evaluate({ status: "ready", effectiveLabKeys: new Set(), acrossMemberServers: true })).toMatchObject({ enabled: false, reason: "default" });
+    expect(evaluate({ status: "ready", effectiveLabKeys: onKeys, acrossMemberServers: true }, [userDeny, labAllow], "u1"))
+      .toMatchObject({ enabled: false, reason: "user_rule" });
+    expect(evaluateFeatureFlagRow({
+      flag: userFlag,
+      rules: [labAllow],
+      input: { key: userFlag.key, userId: "u2" },
+      cohorts: { ...readyCohorts(), lab: { status: "unavailable", reason: "lab_read_failed", acrossMemberServers: true } },
+      defaultPolicy: DEFAULT_OFF_POLICY,
+    })).toMatchObject({ decision: "undetermined", reason: "lab_read_failed" });
+  });
+
   it("evaluates preAuth platform rules and staging default-on fallback identically", () => {
     const markedFlag = { ...BASE_FLAG, preAuthEvaluable: true };
     const denyLaterId = makeRule({

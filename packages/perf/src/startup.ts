@@ -21,6 +21,7 @@ import process from "node:process";
 import { parseArgs } from "node:util";
 import type { BrowserContext, CDPSession, Page } from "playwright";
 import { BrowserError, type OpenedBrowser, openBrowser, planBrowser } from "./browser";
+import { withCdpTimeouts } from "./cdp";
 import { cliArgs } from "./args";
 import { fetchAndVerifyFixture } from "./benchCheck";
 import { loadBenchFixture, resolveFixtureTargets } from "./benchFixture";
@@ -214,7 +215,7 @@ async function main(): Promise<number> {
   /** One load of the channel in a context; the page is closed afterwards, the context keeps its data. */
   const load = async (context: BrowserContext, sn: number): Promise<{ load: StartupLoad; bufferFull: boolean; serverTimingMs: number | null }> => {
     const page: Page = await context.newPage();
-    const cdp: CDPSession = await context.newCDPSession(page);
+    const cdp: CDPSession = withCdpTimeouts(await context.newCDPSession(page));
     try {
       await cdp.send("Network.enable");
       if (cpu > 1) await cdp.send("Emulation.setCPUThrottlingRate", { rate: cpu });

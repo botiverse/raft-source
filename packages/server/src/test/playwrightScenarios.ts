@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
 import argon2 from "argon2";
 import { eq, inArray } from "drizzle-orm";
-import { Router } from "express";
+import { json, Router } from "express";
 import type { Router as RouterType } from "express";
 import { getDb } from "../db/index";
 import { announcements, channels, servers, serverMembers, users, userAnnouncementDismissals } from "../db/schema";
 import { addMember, createServer } from "../services/serverService";
-import { getOrCreateThread } from "../services/channelService";
+import { acceptJointChannelInvite, createJointChannel, getOrCreateThread } from "../services/channelService";
 import { createMessage } from "../services/messageService";
 import { shapeEstablishedServerForTest } from "./allChannelFixture";
 
@@ -95,6 +95,19 @@ export function playwrightScenarios(capability: string): RouterType {
       res.sendStatus(500);
     }
   });
+  // The scenario server on the Free plan (it starts on `founder`, like the
+  // legacy fixture): for flows only a Free server shows, such as an app's
+  // upgrade link (#proj-commercial task #30).
+  router.post("/__playwright/scenarios/:id/free", async (req, res) => {
+    if (!owned.has(req.params.id)) { res.sendStatus(404); return; }
+    try {
+      await getDb().update(servers).set({ plan: "free" }).where(eq(servers.id, req.params.id));
+      res.sendStatus(204);
+    } catch (error) {
+      console.error("[playwright-scenario] free plan failed", error);
+      res.sendStatus(500);
+    }
+  });
   router.post("/__playwright/scenarios/:id/thread-window", async (req, res) => {
     const userIds = owned.get(req.params.id);
     if (!userIds) { res.sendStatus(404); return; }
@@ -139,6 +152,41 @@ export function playwrightScenarios(capability: string): RouterType {
       res.json({ messages });
     } catch (error) {
       console.error("[playwright-scenario] channel history seed failed", error);
+      res.sendStatus(500);
+    }
+  });
+  /**
+   * A joint (external) channel between two servers the same person owns:
+   * Create Channel's External with "Your servers" connects it through the
+   * conversion worker, which this test server does not run, and the HTTP
+   * create-joint and joint-invite routes are retired (404). The services
+   * those routes used make it here instead: the host owner's joint with an
+   * invite to the target's owner, accepted. Hosts and targets must be servers
+   * of this disposable database; nothing else is written.
+   */
+  router.post("/__playwright/joint-channels", json(), async (req, res) => {
+    if (req.get("Authorization") !== `Bearer ${capability}`) {
+      res.sendStatus(403);
+      return;
+    }
+    const { hostServerId, targetServerId, name } = (req.body ?? {}) as { hostServerId?: unknown; targetServerId?: unknown; name?: unknown };
+    if (typeof hostServerId !== "string" || typeof targetServerId !== "string" || typeof name !== "string") { res.sendStatus(400); return; }
+    try {
+      const db = getDb();
+      const rows = await db.select({ id: servers.id, slug: servers.slug, ownerId: servers.ownerId }).from(servers)
+        .where(inArray(servers.id, [hostServerId, targetServerId]));
+      const host = rows.find((row) => row.id === hostServerId);
+      const target = rows.find((row) => row.id === targetServerId);
+      if (!host || !target) { res.sendStatus(404); return; }
+      const [targetOwner] = await db.select({ email: users.email }).from(users).where(eq(users.id, target.ownerId));
+      const made = await createJointChannel({
+        hostServerId, createdByUserId: host.ownerId, name,
+        jointInvites: [{ targetServerSlug: target.slug, invitedPeople: [targetOwner!.email] }],
+      });
+      const targetChannel = await acceptJointChannelInvite({ inviteId: made.invites[0]!.id, targetServerId, acceptedByUserId: target.ownerId });
+      res.json({ id: made.channel.id, name: made.channel.name, type: made.channel.type, targetChannelId: targetChannel.id });
+    } catch (error) {
+      console.error("[playwright-scenario] joint channel seed failed", error);
       res.sendStatus(500);
     }
   });

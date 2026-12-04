@@ -76,7 +76,7 @@ export async function lockJointTaskWriteAuthority(
     tx,
   );
   // A Guest writes tasks only where its context admits it: the host
-  // projection it is bound to, host external_channels_v1 on (P3), and never
+  // projection it is bound to (P3), and never
   // in an archived channel (the guest read rule).
   if (
     !context?.canAccessChannel ||

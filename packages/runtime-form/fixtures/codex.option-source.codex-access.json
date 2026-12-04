@@ -1,0 +1,24 @@
+{
+  "protocolVersion": 1,
+  "runtimeId": "codex",
+  "schemaVersion": "codex.create.v1",
+  "sourceId": "codexAccess",
+  "kind": "select",
+  "pointer": "/codexAccess",
+  "options": [
+    {
+      "value": "full",
+      "label": "All Access (default)"
+    },
+    {
+      "value": "auto",
+      "label": "Auto"
+    },
+    {
+      "value": "inherit",
+      "label": "Use this Computer's Codex config"
+    }
+  ],
+  "defaultValue": "full",
+  "customValueAllowed": false
+}

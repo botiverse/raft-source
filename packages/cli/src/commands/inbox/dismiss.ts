@@ -11,7 +11,7 @@
 // Server (packages/daemon/src/agentCredentialProxy.ts).
 
 import type { Command } from "commander";
-import { AGENT_INBOX_DISMISS_BEFORE_NEXT_ACTION, formatHint, RAFT_HINTS } from "@botiverse/raft-shared/src/agentCliSurface";
+import { AGENT_INBOX_DISMISS_BEFORE_NEXT_ACTION, formatHint, RAFT_HINTS, refusalSentence } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import type { ApiResponse } from "../../client";
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
@@ -50,10 +50,12 @@ function mapDismissFailure(res: ApiResponse<unknown>, request: DismissRequest): 
   const again = formatHint(RAFT_HINTS.inboxDismiss(request));
   const rateLimited = rateLimitedResponseError(res, again);
   if (rateLimited) return rateLimited;
+  // The code picks only the step, never the words: the sentence is the
+  // Server's (an older Server's answer had none).
   if (res.status === 404 && res.errorCode === "INBOX_ITEMS_DISABLED") {
     return new CliError({
       code: "INBOX_ITEMS_DISABLED",
-      message: "Inbox items are not on for this server, so there is nothing to dismiss.",
+      message: refusalSentence(res.errorBody) ?? "Inbox items are not on for this server, so there is nothing to dismiss.",
       suggestedNextAction: INBOX_CHECK,
     });
   }

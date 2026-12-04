@@ -41,5 +41,11 @@
     "emoji": "✅",
     "label": "Check mark",
     "source": "check_mark.svg"
+  },
+  {
+    "id": "beers",
+    "emoji": "🍻",
+    "label": "Clinking beer mugs",
+    "source": "beers.svg"
   }
 ]

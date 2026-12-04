@@ -48,9 +48,9 @@ test("forward composer only offers active sendable destinations", () => {
     "unjoined channels are not sendable destinations",
   );
   assert.equal(
-    canForwardToTarget(channel({ id: "locked-joint", name: "locked-joint", type: "joint", jointBillingLocked: true })),
+    canForwardToTarget(channel({ id: "frozen-joint", name: "frozen-joint", type: "joint", externalFreezeAt: "2026-06-30T00:00:00.000Z" })),
     false,
-    "billing-locked joint channels are read-only destinations",
+    "channels this server is frozen out of are read-only destinations",
   );
   assert.equal(
     canForwardToTarget(channel({ id: "thread", name: "thread", type: "thread", joined: true })),

@@ -8,12 +8,17 @@ import type { ArtifactBacklinkMessage, ArtifactCard, ArtifactWebBacklinks, Chann
 
 import {
   BACKLINKS_FIRST_ROWS,
+  backlinkEmptyFallback,
   backlinksCountText,
   backlinksPlace,
   backlinksRows,
   backlinksShown,
   backlinksTotal,
+  backlinkDiscussionCount,
+  countBacklinkDiscussions,
+  groupBacklinkDiscussions,
   namedBacklinkMessages,
+  resolveBacklinkDiscussionLayout,
 } from "../src/apps/artifacts/artifactBacklinksModel";
 import type { ArtifactHostConversation } from "../src/apps/artifacts/artifactShareHost";
 
@@ -122,4 +127,132 @@ test("a discussion is listed only where the reader's own channel list names its 
   const named = namedBacklinkMessages([message(1, "c1"), message(2, "c2"), message(3, "c3")], (id) => lists.get(id) ?? null);
   assert.deepEqual(named.map((item) => [item.message.messageId, item.conversation.name]), [["m1", "general"], ["m3", "Niko"]]);
   assert.deepEqual(namedBacklinkMessages([message(1, "c1")], () => null), []);
+});
+
+test("discussions: a thread's linking replies with the message that opened it, every other message its own, each where its newest message is (#401)", () => {
+  const place = (conversationId: string): ArtifactHostConversation => ({ id: conversationId, name: conversationId, type: "channel" });
+  const root = { excerpt: "the thread's first message" };
+  const inThread = (n: number, conversationId: string, rootId: string, threadRoot?: typeof root) => ({ ...message(n, conversationId), threadRootId: rootId as MessageId, ...(threadRoot ? { threadRoot } : {}) });
+  const named = [
+    inThread(1, "c1", "r1", root),
+    message(2, "c1"),
+    inThread(3, "c1", "r1", root),
+    inThread(4, "c1", "m9"),
+    message(5, "c2"),
+    // The same root id in another conversation is another discussion.
+    inThread(6, "c2", "r1"),
+    // A thread's opening message that links the Artifact itself joins its replies' discussion, wherever it comes in the page.
+    message(9, "c1"),
+  ].map((m) => ({ message: m, conversation: place(m.conversationId) }));
+  const discussions = groupBacklinkDiscussions(named);
+  assert.deepEqual(discussions.map((d) => [d.key, d.opening?.message.messageId ?? null, d.root?.excerpt ?? null, d.replies.map((i) => i.message.messageId)]), [
+    ["c1:r1", null, "the thread's first message", ["m1", "m3"]],
+    ["c1:m2", "m2", null, []],
+    ["c1:m9", "m9", null, ["m4"]],
+    ["c2:m5", "m5", null, []],
+    ["c2:r1", null, null, ["m6"]],
+  ]);
+  assert.deepEqual(discussions.map(backlinkDiscussionCount), [2, 1, 2, 1, 1]);
+  assert.equal(countBacklinkDiscussions(named.map((item) => item.message)), 5);
+  assert.deepEqual(groupBacklinkDiscussions([]), []);
+});
+
+test("the count is of discussions: the server's, less those on the page the reader's list can't name (#401)", () => {
+  const inThread = (n: number, rootId: string) => ({ ...message(n, "c1"), threadRootId: rootId as MessageId });
+  // Four messages on the page in two discussions (a thread's three, one alone); the server counts 6 discussions in all.
+  const page = [inThread(1, "r1"), inThread(2, "r1"), message(3, "c2"), inThread(4, "r1")];
+  const answer = backlinks({ items: [], total: 0 }, { items: page, total: 6 });
+  assert.equal(countBacklinkDiscussions(page), 2);
+  assert.deepEqual(backlinksTotal(answer, 2), { count: 6, capped: false });
+  // The reader's list can't name c2: its discussion is not counted.
+  assert.deepEqual(backlinksTotal(answer, 1), { count: 5, capped: false });
+  assert.deepEqual(backlinksTotal(answer, 0), { count: 0, capped: false });
+});
+
+test("task conversation messages stay distinct discussions carrying their task metadata (#409)", () => {
+  const place = (conversationId: string): ArtifactHostConversation => ({ id: conversationId, name: "proj-workspace", type: "channel" });
+  const task375 = { taskId: "task-375", taskNumber: 375, conversationChannelId: "ch-task-375" as ChannelId };
+  const m1: ArtifactBacklinkMessage = { ...message(1, "c1"), task: task375 };
+  const m2: ArtifactBacklinkMessage = { ...message(2, "c1"), task: task375 };
+  assert.equal(countBacklinkDiscussions([m1, m2]), 2, "each linking message in a task conversation is counted once, matching server discussionRoot");
+  const grouped = groupBacklinkDiscussions([m1, m2].map((m) => ({ message: m, conversation: place(m.conversationId) })));
+  assert.equal(grouped.length, 2);
+  assert.deepEqual(grouped.map((d) => [d.key, d.task?.taskNumber, d.opening?.message.messageId]), [
+    ["c1:task:task-375:m1", 375, "m1"],
+    ["c1:task:task-375:m2", 375, "m2"],
+  ]);
+});
+
+test("backlinkEmptyFallback uses file only for non-linking attachment origins while preserving true originVia (#426)", () => {
+  assert.equal(backlinkEmptyFallback({ isOrigin: true, originVia: "attachment", linksIt: false }), "file");
+  assert.equal(backlinkEmptyFallback({ isOrigin: true, originVia: "attachment" }), "file");
+  assert.equal(backlinkEmptyFallback({ isOrigin: true, originVia: "attachment", linksIt: true }), "link");
+  assert.equal(backlinkEmptyFallback({ isOrigin: true, originVia: "share", linksIt: true }), "link");
+  assert.equal(backlinkEmptyFallback({ isOrigin: true, originVia: "link", linksIt: false }), "link");
+  assert.equal(backlinkEmptyFallback({}), "link");
+});
+
+test("resolveBacklinkDiscussionLayout pins an origin reply first without duplicating a linking opening message (#426)", () => {
+  const conv: ArtifactHostConversation = { id: "c1", name: "proj-workspace", type: "channel" };
+  const named = (m: ArtifactBacklinkMessage) => ({ message: m, conversation: conv });
+
+  // Case A: Both the opening message and a thread reply link, and the reply is the origin.
+  // The opening message serves ONLY as the thread title (never duplicated as an indented reply).
+  const rootMsg: ArtifactBacklinkMessage = {
+    ...message(1, "c1"),
+    messageId: "m-root" as MessageId,
+    createdAt: "2026-11-25T06:00:00.000Z",
+    excerpt: "Thread opening with link",
+  };
+  const originReply: ArtifactBacklinkMessage = {
+    ...message(2, "c1"),
+    messageId: "m-origin-reply" as MessageId,
+    threadRootId: "m-root" as MessageId,
+    threadRoot: { excerpt: "Thread opening with link" },
+    createdAt: "2026-11-25T06:20:00.000Z",
+    excerpt: "Original reply",
+    isOrigin: true,
+    originVia: "share",
+    linksIt: true,
+  };
+  const newerReply: ArtifactBacklinkMessage = {
+    ...message(3, "c1"),
+    messageId: "m-newer-reply" as MessageId,
+    threadRootId: "m-root" as MessageId,
+    threadRoot: { excerpt: "Thread opening with link" },
+    createdAt: "2026-11-25T07:20:00.000Z",
+    excerpt: "Follow-up reply",
+  };
+  const [groupA] = groupBacklinkDiscussions([named(originReply), named(newerReply), named(rootMsg)]);
+  const layoutA = resolveBacklinkDiscussionLayout(groupA!);
+  assert.equal(layoutA.headerOpening, null);
+  assert.equal(layoutA.threadTitle, "Thread opening with link");
+  assert.deepEqual(
+    layoutA.replies.map((r) => r.message.messageId),
+    ["m-origin-reply", "m-newer-reply"],
+    "opening message is NOT duplicated among replies; origin reply is first",
+  );
+  assert.equal(layoutA.headerTarget?.message.messageId, "m-newer-reply");
+
+  // Case B: Opening links the Artifact, and the sole reply is a non-linking attachment origin.
+  // Thread title opens the linking opening message; replies list only the origin reply.
+  const attachOriginReply: ArtifactBacklinkMessage = {
+    ...originReply,
+    messageId: "m-attach-origin" as MessageId,
+    originVia: "attachment",
+    linksIt: false,
+  };
+  const [groupB] = groupBacklinkDiscussions([named(attachOriginReply), named(rootMsg)]);
+  const layoutB = resolveBacklinkDiscussionLayout(groupB!);
+  assert.equal(layoutB.headerOpening, null);
+  assert.equal(layoutB.threadTitle, "Thread opening with link");
+  assert.deepEqual(layoutB.replies.map((r) => r.message.messageId), ["m-attach-origin"]);
+  assert.equal(layoutB.headerTarget?.message.messageId, "m-root");
+
+  // Case C: Non-origin thread with opening message linking keeps opening as full reference header.
+  const [groupC] = groupBacklinkDiscussions([named(newerReply), named(rootMsg)]);
+  const layoutC = resolveBacklinkDiscussionLayout(groupC!);
+  assert.equal(layoutC.headerOpening?.message.messageId, "m-root");
+  assert.deepEqual(layoutC.replies.map((r) => r.message.messageId), ["m-newer-reply"]);
+  assert.equal(layoutC.headerTarget?.message.messageId, "m-root");
 });

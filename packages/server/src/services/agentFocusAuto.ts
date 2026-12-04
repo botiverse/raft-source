@@ -21,10 +21,11 @@ import { getDb, type DatabaseExecutor } from "../db/index";
 import { agents, channels, messages, tasks } from "../db/schema";
 import { UUID_RE } from "../lib/messageId";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
+import { recordTraceEvent } from "../tracing/semanticTrace";
+import { traceAgentIdHash, traceIdentityHash } from "../tracing/traceIdentity";
 import { agentFocuses, canBeFocused, focusFlagOn, forgetFocusSets, stampFocus } from "./agentFocusDelivery";
 import * as agentFocusService from "./agentFocusService";
 import { renderRelatedTargets } from "./agentInboxItems";
-import { isLoungeOutsiderAgent } from "./agentLoungeService";
 import { canView } from "./visibilityService";
 
 /**
@@ -36,6 +37,13 @@ import { canView } from "./visibilityService";
  * message, and that time can be up to a minute behind its last trigger.
  */
 export const AUTO_FOCUS_RETRY_INTERVAL_MS = 60_000;
+/**
+ * A Computer whose Focus support is unknown (no fresh record of its
+ * connection: reconnecting in a deploy, or offline) is tried again after this
+ * long, not a minute: a reconnect takes about a second, and an offline
+ * Computer costs one read and one skip event per pair per this long.
+ */
+export const AUTO_FOCUS_UNKNOWN_RETRY_MS = 5_000;
 /** Past this many pairs the record starts over (bounds memory; the cost is one early retry each). */
 const MAX_TRIES = 10_000;
 
@@ -50,6 +58,7 @@ const pair = (agentId: string, channelId: string) => `${agentId}:${channelId}`;
 /** Tests: forget every try. */
 export function __clearAutoFocusTriesForTests(): void {
   tries.clear();
+  refreshes.clear();
 }
 
 function noteTry(key: string): { at: number; deciding?: Promise<void> } {
@@ -79,11 +88,12 @@ export function setAgentFocusCapabilityReader(reader: ((machineId: string) => Pr
  *   a task's assignment line is a trigger; the caller looks the line up.
  * Null for everything else: a mention in a plain channel, an app's message or
  * event, a system line in a DM (all the reminders DM holds), a message with
- * no channel row behind it, and a message that already carries
- * `focus_change` (another replica made that focus and handed the message on).
+ * no channel row behind it, and a message another replica already decided
+ * for and handed on: it carries `focus_change` (that replica focused it) or
+ * `focus_decided` (it decided, whatever it did; #wg-ax:#72).
  */
 export function deliveryFocusTrigger(message: AgentMessage): "mentioned" | "dm" | "system_mention" | null {
-  if (!canBeFocused(message) || message.focus_change) return null;
+  if (!canBeFocused(message) || message.focus_change || message.focus_decided) return null;
   const written = message.sender_type === "human" || message.sender_type === "agent";
   if (message.channel_type === "dm") return written && !message.third_party_event ? "dm" : null;
   if (message.mentioned !== true) return null;
@@ -154,42 +164,154 @@ async function autoFocusConversations(input: {
   const focused = new Map<string, string>();
   const evicted = new Set<string>();
   for (const [index, channelId] of input.channelIds.entries()) {
-    if (!(await readable([channelId]))[0] || await isLoungeOutsiderAgent(channelId, agentId)) continue;
+    if (!(await readable([channelId]))[0]) {
+      recordFocusSkipped(agentId, channelId, "not_readable");
+      continue;
+    }
     const target = (await renderRelatedTargets(serverId, agentId, [channelId])).get(channelId);
-    if (!target) continue;
+    if (!target) {
+      recordFocusSkipped(agentId, channelId, "no_address", await noAddressDetail(channelId));
+      continue;
+    }
     const result = await agentFocusService.autoFocus(agentId, asChannelId(channelId), {
       stillReadable: readable,
       unfocusLifted: (unfocusedAt, executor) => unfocusLifted(unfocusedAt, executor, channelId),
     });
     if (result === "busy") {
+      recordFocusSkipped(agentId, channelId, "busy");
       if (index === 0) return "busy";
       break;
     }
-    if (result === "unfocused" || result === "full") continue;
+    if (result === "unfocused" || result === "full" || result === "recent") {
+      recordFocusSkipped(agentId, channelId, result === "full" ? "full_of_manual" : result === "recent" ? "full_of_recent" : "unfocused_by_agent");
+      continue;
+    }
     noteTry(pair(agentId, channelId));
     if (!result.alreadyFocused) focused.set(channelId, target);
     for (const entry of result.evicted) {
       // Let go for this one: its next trigger inside the interval does not take the place back.
       noteTry(pair(agentId, entry.channelId));
       // One focused a moment ago in this same step was never the agent's to lose: not told either way.
-      if (!focused.delete(entry.channelId)) evicted.add(entry.channelId);
+      if (!focused.delete(entry.channelId)) {
+        evicted.add(entry.channelId);
+        recordFocusEvicted(agentId, entry, channelId);
+      }
     }
   }
   const evictedTargets = evicted.size > 0 ? await renderRelatedTargets(serverId, agentId, [...evicted]) : new Map<string, string>();
   return { focused: [...focused.values()].reverse(), unfocused: [...evicted].flatMap((id) => evictedTargets.get(id) ?? []) };
 }
 
-/** One try for a triggering delivery: what to tell the agent, `busy`, or null when nothing new was focused. */
+export const AGENT_FOCUS_EVICTED_EVENT = "server.agent.focus_evicted";
+
+/**
+ * One conversation auto-focus let go to make room (#wg-ax:#41 75c71fdf), so
+ * how often that happens, and whether the conversation was active again soon
+ * after (join `conversation_id_hash` with later deliveries), can be counted.
+ * Keyed hashes only, as on server.agent_context.returned. It counts
+ * evictions that happened; the agent's "Raft unfocused" line can name fewer
+ * when a target no longer renders.
+ */
+function recordFocusEvicted(agentId: string, entry: agentFocusService.AgentFocusEntry, forChannelId: string): void {
+  try {
+    const agentIdHash = traceAgentIdHash(agentId);
+    const conversationIdHash = traceIdentityHash("conversation_id_hash", entry.channelId);
+    const forConversationIdHash = traceIdentityHash("conversation_id_hash", forChannelId);
+    recordTraceEvent(AGENT_FOCUS_EVICTED_EVENT, {
+      ...(agentIdHash ? { agent_id_hash: agentIdHash } : {}),
+      ...(conversationIdHash ? { conversation_id_hash: conversationIdHash } : {}),
+      ...(forConversationIdHash ? { for_conversation_id_hash: forConversationIdHash } : {}),
+      evicted_source: entry.source,
+      idle_ms: Math.max(0, Date.now() - entry.lastActiveAt.getTime()),
+      focused_ms: Math.max(0, Date.now() - entry.focusedAt.getTime()),
+    });
+  } catch (err) {
+    // Not warn(): the focus itself succeeded.
+    console.error("[agentFocusAuto] focus eviction trace failed", serializeErrorForLog(err));
+  }
+}
+
+export const AGENT_FOCUS_SKIPPED_EVENT = "server.agent.focus_skipped";
+
+/** On a `no_address` skip: what kind of conversation found no address (#wg-ax:#41 736d726b). No names or ids. */
+type NoAddressDetail = { channel_type?: string; has_parent_channel?: boolean; has_parent_message?: boolean };
+
+/** The conversation's type and whether it has its parents, for a `no_address` skip; empty when it can't be read. */
+async function noAddressDetail(channelId: string): Promise<NoAddressDetail> {
+  try {
+    const [row] = await getDb()
+      .select({ type: channels.type, parentChannelId: channels.parentChannelId, parentMessageId: channels.parentMessageId })
+      .from(channels).where(eq(channels.id, channelId)).limit(1);
+    if (!row) return {};
+    return { channel_type: row.type, has_parent_channel: row.parentChannelId !== null, has_parent_message: row.parentMessageId !== null };
+  } catch (err) {
+    console.error("[agentFocusAuto] no_address detail read failed", serializeErrorForLog(err));
+    return {};
+  }
+}
+
+/**
+ * Why a trigger focused nothing. Kept apart from "already focused" (a
+ * refresh, not a skip), which is not recorded.
+ */
+export type AgentFocusSkipReason =
+  | "computer_not_capable"
+  | "computer_unknown"
+  | "not_readable"
+  | "no_address"
+  | "busy"
+  | "unfocused_by_agent"
+  | "full_of_manual"
+  | "full_of_recent";
+
+/**
+ * One trigger that focused nothing, and the step that stopped it
+ * (#wg-ax:#41 e1480837: a first mention in a thread focused nothing and left
+ * no trace). Keyed hashes only. A failure here is logged, never thrown.
+ */
+function recordFocusSkipped(agentId: string, channelId: string, reason: AgentFocusSkipReason, detail: NoAddressDetail = {}): void {
+  try {
+    const agentIdHash = traceAgentIdHash(agentId);
+    const conversationIdHash = traceIdentityHash("conversation_id_hash", channelId);
+    recordTraceEvent(AGENT_FOCUS_SKIPPED_EVENT, {
+      ...(agentIdHash ? { agent_id_hash: agentIdHash } : {}),
+      ...(conversationIdHash ? { conversation_id_hash: conversationIdHash } : {}),
+      reason,
+      ...detail,
+    });
+  } catch (err) {
+    console.error("[agentFocusAuto] focus skip trace failed", serializeErrorForLog(err));
+  }
+}
+
+/**
+ * One try for a triggering delivery: what to tell the agent, null when
+ * nothing new was focused, `retry` when the agent's lock is held (no try:
+ * the next trigger tries again), or `unknown` when there is no fresh record
+ * of the Computer's connection, so its Focus support is unknown (a reconnect
+ * during a deploy; #wg-ax:#41 4456a7a2): tried again after
+ * AUTO_FOCUS_UNKNOWN_RETRY_MS.
+ */
 async function tryDelivery(input: {
   agentId: string;
   serverId: string;
   message: AgentMessage;
   trigger: NonNullable<ReturnType<typeof deliveryFocusTrigger>>;
-  machineCapable: () => boolean | Promise<boolean>;
-}): Promise<AgentFocusChange | "busy" | null> {
+  /** Whether the Computer supports Focus; null when that can't be known now (connected nowhere, e.g. reconnecting). */
+  machineCapable: () => boolean | null | Promise<boolean | null>;
+}): Promise<AgentFocusChange | "retry" | "unknown" | null> {
   const { agentId, serverId, message, trigger } = input;
   const channelId = message.channel_id;
-  if (!await input.machineCapable()) return null;
+  const capable = await input.machineCapable();
+  if (capable === null) {
+    recordFocusSkipped(agentId, channelId, "computer_unknown");
+    return "unknown";
+  }
+  if (!capable) {
+    // Known not to support it: tried, so an old daemon costs one read per interval.
+    recordFocusSkipped(agentId, channelId, "computer_not_capable");
+    return null;
+  }
   let reason: AgentFocusChangeReason;
   let channelIds = [channelId];
   if (trigger === "system_mention") {
@@ -207,36 +329,46 @@ async function tryDelivery(input: {
     }
   }
   const outcome = await autoFocusConversations({ agentId, serverId, channelIds });
-  if (outcome === "busy") return "busy";
+  if (outcome === "busy") return "retry";
   return outcome.focused.length > 0 ? { reason, ...outcome } : null;
 }
 
-/** The delivery triggers, behind the throttle. Never throws. */
-async function autoFocusForDelivery(input: Parameters<typeof tryDelivery>[0]): Promise<AgentFocusChange | null> {
-  if (isInTransaction()) return null;
+/**
+ * The delivery triggers, behind the throttle. Never throws. `decided`: this
+ * replica made the decision for this delivery (focused, refreshed, skipped,
+ * or left alone inside the interval), so a replica it is handed on to does
+ * not decide again. Not when nothing was tried here: the flag is off, a
+ * transaction is open, the lock was busy, the Computer's support is unknown,
+ * or it failed.
+ */
+async function autoFocusForDelivery(input: Parameters<typeof tryDelivery>[0]): Promise<{ change: AgentFocusChange | null; decided: boolean }> {
+  const undecided = { change: null, decided: false };
+  if (isInTransaction()) return undecided;
   const key = pair(input.agentId, input.message.channel_id);
   try {
-    if (!await focusFlagOn(input.serverId)) return null;
+    if (!await focusFlagOn(input.serverId)) return undecided;
     const last = tries.get(key);
     if (last?.deciding) {
       await last.deciding;
-      return null;
+      return { change: null, decided: true };
     }
-    if (last && Date.now() - last.at < AUTO_FOCUS_RETRY_INTERVAL_MS) return null;
+    if (last && Date.now() - last.at < AUTO_FOCUS_RETRY_INTERVAL_MS) return { change: null, decided: true };
     const entry = noteTry(key);
-    let change: AgentFocusChange | null = null;
+    let result: { change: AgentFocusChange | null; decided: boolean } = undecided;
     entry.deciding = tryDelivery(input).then((outcome) => {
       // Lock contention is no try: the next message tries again.
-      if (outcome === "busy") tries.delete(key);
-      else change = outcome;
+      if (outcome === "retry") tries.delete(key);
+      // An unknown Computer: tried again after AUTO_FOCUS_UNKNOWN_RETRY_MS, not the full interval.
+      else if (outcome === "unknown") entry.at = Date.now() - AUTO_FOCUS_RETRY_INTERVAL_MS + AUTO_FOCUS_UNKNOWN_RETRY_MS;
+      else result = { change: outcome, decided: true };
     }, (err) => warn("auto-focus on a delivery failed", err)).finally(() => {
       delete entry.deciding;
     });
     await entry.deciding;
-    return change;
+    return result;
   } catch (err) {
     warn("auto-focus on a delivery failed", err);
-    return null;
+    return undecided;
   }
 }
 
@@ -258,13 +390,44 @@ export async function focusOnDelivery(input: {
   agentId: string;
   serverId: string | null | undefined;
   message: AgentMessage;
-  machineCapable: () => boolean | Promise<boolean>;
+  machineCapable: () => boolean | null | Promise<boolean | null>;
 }): Promise<AgentMessage> {
   const { serverId } = input;
   const trigger = serverId ? deliveryFocusTrigger(input.message) : null;
-  const change = trigger && serverId ? await autoFocusForDelivery({ ...input, serverId, trigger }) : null;
+  const { change, decided } = trigger && serverId
+    ? await autoFocusForDelivery({ ...input, serverId, trigger })
+    : { change: null, decided: false };
   const [message] = await stampFocus({ ...input, messages: [input.message] }) as [AgentMessage];
-  return change && message.focused === true ? { ...message, focus_change: change } : message;
+  // A message handed on with `focus_change` or `focus_decided` was a trigger on the replica that decided it: that one refreshed it.
+  if (!trigger && !input.message.focus_change && !input.message.focus_decided && message.focused === true) refreshOnMessage(input.agentId, message);
+  const told = change && message.focused === true ? { ...message, focus_change: change } : message;
+  // Handed on to the replica that owns the agent's Computer, the delivery is not decided there again (#wg-ax:#72).
+  return decided ? { ...told, focus_decided: true } : told;
+}
+
+/**
+ * `agentId:channelId` to when a non-trigger message last refreshed that focused
+ * conversation on this replica (the triggers refresh it in tryDelivery).
+ */
+const refreshes = new Map<string, number>();
+
+/**
+ * A message someone wrote, delivered into a conversation the agent has in
+ * focus, moves its last-active time, so "quiet" (autoFocusMayLetGo) means no
+ * new messages there, not only no new mention or DM (#wg-ax:#41). At most
+ * once per AUTO_FOCUS_RETRY_INTERVAL_MS per pair, in the background: the
+ * delivery never waits for it.
+ */
+function refreshOnMessage(agentId: string, message: AgentMessage): void {
+  if (isInTransaction() || (message.sender_type !== "human" && message.sender_type !== "agent")) return;
+  const key = pair(agentId, message.channel_id);
+  const now = Date.now();
+  const last = refreshes.get(key);
+  if (last !== undefined && now - last < AUTO_FOCUS_RETRY_INTERVAL_MS) return;
+  if (refreshes.size >= MAX_TRIES) refreshes.clear();
+  refreshes.set(key, now);
+  void agentFocusService.touch(agentId, asChannelId(message.channel_id), new Date(now))
+    .catch((err) => console.error("[AgentFocus] refreshing a focused conversation failed", serializeErrorForLog(err)));
 }
 
 /**

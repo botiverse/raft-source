@@ -233,7 +233,7 @@ test("before paying, an owner learns whether the requester still can and how man
   const { messageId } = await (await call(app.baseUrl, admin.email, server.id, "/actions/seat-requests", { ownerUserId: owner.id, purpose: INVITE })).json() as { messageId: string };
   let res = await get(app.baseUrl, owner.email, server.id, `/actions/${messageId}/seat-request`);
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { requesterAllowed: true, seatsShort: 2 });
+  assert.deepEqual(await res.json(), { requesterAllowed: true, seatsShort: 2, pricing: "seat_v1" });
   res = await get(app.baseUrl, admin.email, server.id, `/actions/${messageId}/seat-request`);
   assert.equal(res.status, 403, "owners only");
 
@@ -243,7 +243,7 @@ test("before paying, an owner learns whether the requester still can and how man
   // (A Guest takes no seat, so nothing is short now either.)
   assert.equal((await res.json() as { requesterAllowed: boolean }).requesterAllowed, false, "a Guest can't create agents: the owner is told before paying");
   res = await get(app.baseUrl, owner.email, server.id, `/actions/${messageId}/seat-request`);
-  assert.deepEqual(await res.json(), { requesterAllowed: true, seatsShort: 1 }, "invites are the owner's to send, whoever asked (and the Guest freed a seat)");
+  assert.deepEqual(await res.json(), { requesterAllowed: true, seatsShort: 1, pricing: "seat_v1" }, "invites are the owner's to send, whoever asked (and the Guest freed a seat)");
 });
 
 test("completing waits for the seats, then the owner's invites go out, once", async ({ app }) => {
@@ -279,7 +279,7 @@ test("an agent request whose requester can no longer create one ends when the ow
   await getDb().update(serverMembers).set({ role: "member" }).where(and(eq(serverMembers.serverId, server.id), eq(serverMembers.userId, admin.id)));
   // The seat is still short: no SEATS_STILL_SHORT, it ends.
   let res = await get(app.baseUrl, owner.email, server.id, `/actions/${messageId}/seat-request`);
-  assert.deepEqual(await res.json(), { requesterAllowed: false, seatsShort: 1 });
+  assert.deepEqual(await res.json(), { requesterAllowed: false, seatsShort: 1, pricing: "seat_v1" });
   assert.equal((await card(messageId)).row.state, "prepared", "the check changes nothing");
   res = await call(app.baseUrl, owner.email, server.id, `/actions/${messageId}/seats-added`);
   assert.equal(res.status, 200);
@@ -572,6 +572,38 @@ test("the card is sent back only for a done agent request, within 7 days of it",
   res = await call(app.baseUrl, owner.email, server.id, `/actions/${agent.body.messageId}/send-create-agent-card`);
   assert.equal(res.status, 409);
   assert.equal((await res.json() as { errorCode: string }).errorCode, "EXPIRED");
+});
+
+test("on per-person pricing an agent or assistant takes no seat: a request left open from before costs the owner nothing, and none is asked for after", async ({ app }) => {
+  const { owner, admin, member, server } = await seedWorld();
+  // Asked on seat_v1, the 3 seats full of people: the agent's tenth is short a seat.
+  const agentAsk = await ask(app.baseUrl, admin.email, server.id, { ownerUserId: owner.id, purpose: { kind: "agent:create", name: "scout" } });
+  const inviteAsk = await ask(app.baseUrl, admin.email, server.id, { ownerUserId: owner.id, purpose: INVITE });
+  let res = await get(app.baseUrl, owner.email, server.id, `/actions/${agentAsk.body.messageId}/seat-request`);
+  assert.deepEqual(await res.json(), { requesterAllowed: true, seatsShort: 1, pricing: "seat_v1" });
+
+  // The cutover moves the subscription to per-person pricing while the card is still open.
+  await getDb().update(subscriptions).set({ proPricing: "person_v2" }).where(eq(subscriptions.serverId, server.id));
+  res = await get(app.baseUrl, owner.email, server.id, `/actions/${agentAsk.body.messageId}/seat-request`);
+  assert.deepEqual(await res.json(), { requesterAllowed: true, seatsShort: 0, pricing: "person_v2" }, "counted under the pricing now: nothing to pay, so the owner's flow completes it at once");
+  // Even with more people than seats: what takes no seat is never short.
+  await setSeats(server.id, owner.id, 2);
+  res = await get(app.baseUrl, owner.email, server.id, `/actions/${agentAsk.body.messageId}/seat-request`);
+  assert.deepEqual(await res.json(), { requesterAllowed: true, seatsShort: 0, pricing: "person_v2" });
+  res = await call(app.baseUrl, owner.email, server.id, `/actions/${agentAsk.body.messageId}/seats-added`);
+  assert.equal(res.status, 200);
+  assert.deepEqual((await res.json() as { outcome: unknown }).outcome, { kind: "ready", purpose: "agent:create", name: "scout" });
+
+  // People still take seats: 3 people on 2 seats, so the 2 invites are 3 short.
+  res = await get(app.baseUrl, owner.email, server.id, `/actions/${inviteAsk.body.messageId}/seat-request`);
+  assert.deepEqual(await res.json(), { requesterAllowed: true, seatsShort: 3, pricing: "person_v2" });
+
+  // And nothing is asked for an agent or assistant from now on.
+  for (const [who, purpose] of [[admin, { kind: "agent:create", name: "lark" }], [member, { kind: "assistant:create" }]] as const) {
+    const refused = await ask(app.baseUrl, who.email, server.id, { ownerUserId: owner.id, purpose });
+    assert.equal(refused.status, 409);
+    assert.equal(refused.body.errorCode, "NO_SEAT_NEEDED");
+  }
 });
 
 test("an assistant request ends ready: the member creates it themselves", async ({ app }) => {

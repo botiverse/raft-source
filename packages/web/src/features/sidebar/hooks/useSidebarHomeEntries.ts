@@ -2,8 +2,7 @@ import { useCallback, useRef, useMemo } from "react";
 import { trackNavEntrySelected } from "../../../analytics/navigation";
 import { useMobileBack } from "../../../hooks/useAppNavigate";
 import { useTabRootScroll } from "../../../hooks/useTabRootScroll";
-import { DRAFTS_SECTION_FLAG_KEY, useServerFeatureFlag } from "../../../store/serverFeatureFlags";
-import { useRememberedAssistantShown, useRememberedEntryShown } from "../../../components/layout/useRememberedSidebarEntry";
+import { useRememberedAssistantShown } from "../../../components/layout/useRememberedSidebarEntry";
 import type { SidebarData } from "./useSidebarData";
 import type { SidebarViewState } from "./useSidebarViewState";
 import type { SidebarRoute } from "./useSidebarRoute";
@@ -16,7 +15,7 @@ import type { SidebarRoute } from "./useSidebarRoute";
  * Saved, Drafts and Assistant entries.
  */
 export function useSidebarHomeEntries(mobileInline: boolean | undefined, data: SidebarData, view: SidebarViewState, route: SidebarRoute) {
-  const { formatMessage, serverId, rowCountUserId, navigate, nav, location, sidebarScrollRef } = data;
+  const { formatMessage, navigate, nav, location, sidebarScrollRef } = data;
   const { setShowServerMenu, railMode } = view;
   const { serverSlug, pathBase } = route;
 
@@ -39,19 +38,6 @@ export function useSidebarHomeEntries(mobileInline: boolean | undefined, data: S
     () => ({ "data-testid": "server-page-mobile-back", title: formatMessage({ id: "common.announcement.back" }) }),
     [formatMessage],
   );
-  // Drafts is behind drafts_section_v0 (on for botiverse and raft): off, the
-  // row is gone, and with it its count's draft lookups. Until the flag is read
-  // the row shows if it did last time here, without its count.
-  const draftsFlag = useServerFeatureFlag(DRAFTS_SECTION_FLAG_KEY);
-  const draftsKnown = draftsFlag.state !== "loading";
-  const draftsEnabled = draftsKnown && draftsFlag.enabled;
-  const showDraftsEntry = useRememberedEntryShown(
-    rowCountUserId,
-    serverId,
-    "drafts",
-    draftsKnown ? draftsFlag.enabled : null,
-    draftsFlag.state !== "undetermined",
-  );
   const openDrafts = useCallback(() => {
     nav.toDrafts();
   }, [nav]);
@@ -69,7 +55,7 @@ export function useSidebarHomeEntries(mobileInline: boolean | undefined, data: S
   }, [navigate, serverSlug]);
   return {
     closeServerMenu, mobileHeadRef, isServerPushedPage, backFromServerPage, backFromServerPageProps,
-    draftsEnabled, showDraftsEntry, openDrafts, openSaved, showAssistantEntry, openAssistantEntry,
+    openDrafts, openSaved, showAssistantEntry, openAssistantEntry,
   };
 }
 

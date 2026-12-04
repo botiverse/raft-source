@@ -2,7 +2,7 @@ import { and, desc, eq, gt, gte, inArray, isNull, like, lte, ne, or, sql } from 
 
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { computerUpgradeRequests } from "../db/schema";
-import { compareComputerVersions, computerUpgradeInstallerReportOfReceipt, isComputerSemver, parseComputerUpgradeInstallerReport, type ComputerLastUpgradeReceipt, type ComputerUpgradeDrainingMessage, type ComputerUpgradeFailureHint, type ComputerUpgradeInstallerReport } from "@botiverse/raft-shared";
+import { COMPUTER_UPGRADE_ALREADY_RUNNING_CODE, COMPUTER_UPGRADE_DISK_FULL_CODE, compareComputerVersions, computerUpgradeInstallerReportOfReceipt, isComputerSemver, parseComputerUpgradeDiskFullSizes, parseComputerUpgradeInstallerReport, type ComputerLastUpgradeReceipt, type ComputerUpgradeAlreadyRunning, type ComputerUpgradeDiskFull, type ComputerUpgradeDrainingMessage, type ComputerUpgradeFailureHint, type ComputerUpgradeInstallerReport } from "@botiverse/raft-shared";
 
 /**
  * Remote upgrade v2 (task #873). One request row per web-triggered upgrade.
@@ -25,6 +25,8 @@ export interface ComputerUpgradeRequestProjection {
   reason: string | null;
   resolvedAt: string | null;
   failureHint: ComputerUpgradeFailureHint | null;
+  /** #140: the request failed for lack of disk space (ComputerUpgradeDiskFull); null otherwise. */
+  diskFull: ComputerUpgradeDiskFull | null;
   /**
    * When the Server settles the request as no_response if the Computer has
    * not come back (ISO). Includes the drain wait (reconciler step 13), so the
@@ -50,6 +52,12 @@ export interface ComputerUpgradeRequestProjection {
   autoRetry?: ComputerUpgradeAutoRetryProjection;
   /** Set on a request the Server sent by itself: the failed request it retries. */
   autoRetryOfRequestId?: string;
+  /**
+   * #140: the Computer was already running this request's target for another
+   * request (usually another server's for the same Computer); this one stays
+   * pending and follows that one's outcome.
+   */
+  joinedRequestId?: string;
 }
 
 export type ComputerUpgradeAutoRetryProjection =
@@ -72,6 +80,7 @@ export function projectComputerUpgradeRequest(row: ComputerUpgradeRequestRow, dr
     reason: row.reason === UPGRADE_REQUEST_DRAIN_FINISHED_MARKER ? null : row.reason,
     resolvedAt: row.resolvedAt?.toISOString() ?? null,
     failureHint: row.outcome === "failed" ? upgradeFailureHintFromReason(row.reason) : null,
+    diskFull: row.outcome === "failed" ? upgradeDiskFullFromReason(row.reason) : null,
     deadlineAt: row.deadlineAt.toISOString(),
     ...(drainApplies
       ? {
@@ -82,6 +91,7 @@ export function projectComputerUpgradeRequest(row: ComputerUpgradeRequestRow, dr
       : {}),
     ...autoRetryProjection(row, now),
     ...(row.autoRetryOfRequestId ? { autoRetryOfRequestId: row.autoRetryOfRequestId } : {}),
+    ...(row.joinedRequestId ? { joinedRequestId: row.joinedRequestId } : {}),
   };
 }
 
@@ -138,8 +148,14 @@ const CONFINED_IN_UNIT_REASON = new RegExp(String.raw`runs in systemd unit (${SY
  *     receiving data (raft-computer-installer#85; before it, `install_failed`
  *     with the engine's `DOWNLOAD_FAILED: idle timeout`); nothing changed.
  *     Retried once like DOWNLOAD_FAILED (INSTALLER_RECEIPT_RETRY_CODES).
+ *   disk_full — the machine is out of disk space (#140): the installer's
+ *     receipt code (raft-computer-installer#91), or the Computer's own
+ *     refusal before it starts the installer, which sends the same code with
+ *     formatComputerUpgradeDiskFullReason. Nothing changed. Never retried by
+ *     the Server (not in INSTALLER_RECEIPT_RETRY_CODES): it fails the same
+ *     way until space is freed. Projected as `diskFull`, not a failure hint.
  */
-export const INSTALLER_REASON_CLASS_CODES = ["earlier_recovery_pending", "candidate_check_timed_out", "candidate_check_failed", "download_stalled"] as const;
+export const INSTALLER_REASON_CLASS_CODES = ["earlier_recovery_pending", "candidate_check_timed_out", "candidate_check_failed", "download_stalled", COMPUTER_UPGRADE_DISK_FULL_CODE] as const;
 export type InstallerReasonClassCode = (typeof INSTALLER_REASON_CLASS_CODES)[number];
 
 // FALLBACK ONLY, for Computers before the fixed fields (1.25.3 and older send
@@ -148,7 +164,7 @@ export type InstallerReasonClassCode = (typeof INSTALLER_REASON_CLASS_CODES)[num
 // EARLIER_RECOVERY_PENDING_REASON, rust/operation.rs candidate_check_copy,
 // DOWNLOAD_STALLED_REASON).
 // A code, when sent, always decides first. Remove once the minimum
-// web-upgradable Computer (COMPUTER_REMOTE_UPGRADE_MIN_VERSION) is 1.25.4,
+// web-upgradable Computer (COMPUTER_VERSION_FLOOR) is 1.25.4,
 // the first to send `installerCode`, and requests settled before then no
 // longer matter (they then read as `other` / no hint).
 const INSTALLER_REASON_CLASS_TEXTS: ReadonlyArray<[InstallerReasonClassCode, RegExp]> = [
@@ -189,6 +205,16 @@ export function upgradeFailureHintFromReason(reason: string | null): ComputerUpg
   }
   if (installerReasonClass(reason) === "earlier_recovery_pending") return { reason: "earlier_recovery_pending" };
   return null;
+}
+
+/**
+ * #140: a failed request's stored reason carries the `disk_full` code
+ * (installerClassedReason): the out-of-space details, with the sizes the
+ * Computer's own refusal said; null for any other reason.
+ */
+export function upgradeDiskFullFromReason(reason: string | null): ComputerUpgradeDiskFull | null {
+  if (!reason?.startsWith(`${COMPUTER_UPGRADE_DISK_FULL_CODE}: `)) return null;
+  return { ...parseComputerUpgradeDiskFullSizes(reason) };
 }
 
 /**
@@ -235,6 +261,11 @@ export const UPGRADE_REQUEST_REASON_CODES = [
   "candidate_check_timed_out",
   "candidate_check_failed",
   "download_stalled",
+  "disk_full",
+  // #140: the Computer was running another request's installer for a different target.
+  "upgrade_already_running",
+  // #140: closed by migration computer_upgrade_requests_one_open, another open request of the machine stayed.
+  "duplicate_open_request",
   "other",
 ] as const;
 export type UpgradeRequestReasonCode = (typeof UPGRADE_REQUEST_REASON_CODES)[number];
@@ -256,8 +287,10 @@ export function upgradeRequestReasonCode(reason: string | null | undefined): Upg
     case "installer_rolled_back":
     case "installer_held":
     case "installer_unresolved":
+    case "duplicate_open_request":
       return reason;
   }
+  if (/^UPGRADE_ALREADY_RUNNING(?::|$)/u.test(reason)) return "upgrade_already_running";
   const hint = upgradeFailureHintFromReason(reason);
   if (hint) return hint.reason;
   const installerClass = installerReasonClass(reason);
@@ -304,7 +337,26 @@ export async function getOpenComputerUpgradeRequest(
   return row ?? null;
 }
 
-/** Creates the request unless one is already open for the machine, which is returned instead. */
+/** The partial unique index on open requests (migration computer_upgrade_requests_one_open). */
+export const ONE_OPEN_UPGRADE_REQUEST_INDEX = "idx_computer_upgrade_requests_one_open";
+
+export function isOneOpenUpgradeRequestViolation(err: unknown): boolean {
+  let current: unknown = err;
+  for (let depth = 0; depth < 4 && current && typeof current === "object"; depth += 1) {
+    const candidate = current as { code?: unknown; constraint?: unknown; constraint_name?: unknown; cause?: unknown };
+    if (candidate.code === "23505" && (candidate.constraint === ONE_OPEN_UPGRADE_REQUEST_INDEX || candidate.constraint_name === ONE_OPEN_UPGRADE_REQUEST_INDEX)) return true;
+    current = candidate.cause;
+  }
+  return false;
+}
+
+/**
+ * Creates the request unless one is already open for the machine, which is
+ * returned instead. The check and the insert run in one transaction (a
+ * savepoint under a caller's), and the partial unique index decides a race:
+ * the request that loses it gets the winner's row, `created: false`, and
+ * sends nothing.
+ */
 export async function createComputerUpgradeRequest(input: {
   serverId: string;
   machineId: string;
@@ -315,6 +367,17 @@ export async function createComputerUpgradeRequest(input: {
   /** The failed request this one retries: the Server sends it by itself (UPGRADE_AUTO_RETRY_DELAY_MS). */
   autoRetryOfRequestId?: string;
 }, executor: DatabaseExecutor = getDb()): Promise<{ row: ComputerUpgradeRequestRow; created: boolean }> {
+  try {
+    return await executor.transaction((tx) => insertComputerUpgradeRequest(input, tx));
+  } catch (error) {
+    if (!isOneOpenUpgradeRequestViolation(error)) throw error;
+    const winner = await getOpenComputerUpgradeRequest(input.machineId, executor);
+    if (!winner) throw error;
+    return { row: winner, created: false };
+  }
+}
+
+async function insertComputerUpgradeRequest(input: Parameters<typeof createComputerUpgradeRequest>[0], executor: DatabaseExecutor): Promise<{ row: ComputerUpgradeRequestRow; created: boolean }> {
   const existing = await getOpenComputerUpgradeRequest(input.machineId, executor);
   if (existing) return { row: existing, created: false };
   const now = input.now ?? new Date();
@@ -359,7 +422,7 @@ export function isUnresolvedUpgradeReason(reason: string | null | undefined): bo
 // `unresolved` text of installers before raft-computer-installer#82 (from #82
 // on, a refusal behind an earlier installation is `earlier_recovery_pending`,
 // outcome failed, whose text does not contain it). Remove once the minimum
-// web-upgradable Computer (COMPUTER_REMOTE_UPGRADE_MIN_VERSION) is 1.25.4
+// web-upgradable Computer (COMPUTER_VERSION_FLOOR) is 1.25.4
 // (fixed fields always sent) and the minimum installer is #82 or later.
 // The installer's own fixed text on an `unresolved` receipt (see
 // packages/computer externalInstaller.test.ts); `computer:upgrade:done`
@@ -516,7 +579,7 @@ export async function observeComputerVersionForUpgradeRequests(input: {
   // download reconnects on the old version. Only the target version or the
   // Computer's own upgrade receipt for this target settles the request; with
   // neither, it stays pending until the deadline (expireComputerUpgradeRequests).
-  // Every web-upgradable Computer (COMPUTER_REMOTE_UPGRADE_MIN_VERSION; every release since 1.0.37)
+  // Every web-upgradable Computer (at or above COMPUTER_VERSION_FLOOR; every release since 1.0.37)
   // sends `lastUpgradeReceipt` on ready. After the drain finished, though,
   // the installer ran: coming back with no receipt is recorded, for the
   // deadline to settle (UPGRADE_REQUEST_NO_RESULT_REASON_PREFIX).
@@ -542,7 +605,8 @@ export async function observeComputerVersionForUpgradeRequests(input: {
       observedVersion: version,
       reason,
       resolvedAt: now,
-      ...autoRetrySchedule(open, retryCode, now),
+      // A joined request is never retried itself: the request it joined has its own retry.
+      ...(open.joinedRequestId ? {} : autoRetrySchedule(open, retryCode, now)),
     })
     .where(and(eq(computerUpgradeRequests.id, open.id), isNull(computerUpgradeRequests.outcome)))
     .returning();
@@ -717,8 +781,8 @@ export async function settleRefusedComputerUpgradeRequest(input: {
       resolvedAt: now,
       ...(retryCode
         ? {
-            autoRetryFailureCode: sql`CASE WHEN ${computerUpgradeRequests.autoRetryOfRequestId} IS NULL THEN ${retryCode} ELSE NULL END`,
-            autoRetryDueAt: sql`CASE WHEN ${computerUpgradeRequests.autoRetryOfRequestId} IS NULL THEN ${new Date(now.getTime() + UPGRADE_AUTO_RETRY_DELAY_MS).toISOString()}::timestamptz ELSE NULL END`,
+            autoRetryFailureCode: sql`CASE WHEN ${computerUpgradeRequests.autoRetryOfRequestId} IS NULL AND ${computerUpgradeRequests.joinedRequestId} IS NULL THEN ${retryCode} ELSE NULL END`,
+            autoRetryDueAt: sql`CASE WHEN ${computerUpgradeRequests.autoRetryOfRequestId} IS NULL AND ${computerUpgradeRequests.joinedRequestId} IS NULL THEN ${new Date(now.getTime() + UPGRADE_AUTO_RETRY_DELAY_MS).toISOString()}::timestamptz ELSE NULL END`,
           }
         : {}),
     })
@@ -729,6 +793,64 @@ export async function settleRefusedComputerUpgradeRequest(input: {
     ))
     .returning();
   return row ?? null;
+}
+
+/**
+ * #140: the Computer answered this request `already-running` (`code`
+ * upgrade_already_running): another request's installer is running there.
+ * For the same target, the request stays open, joined to the running one
+ * (`joined_request_id`): the Computer coming back on the target settles it
+ * done (observeComputerVersionForUpgradeRequests), and when the running
+ * request settles first, this one follows it (followJoinedComputerUpgradeRequests).
+ * Returns the still-open joined row, or null when it is not joined: no open
+ * request of this machine with that id, or a different (or unknown) running
+ * target, which the caller settles failed as before.
+ */
+export async function joinComputerUpgradeRequest(input: {
+  machineId: string;
+  requestId: string;
+  running: ComputerUpgradeAlreadyRunning;
+}, executor: DatabaseExecutor = getDb()): Promise<ComputerUpgradeRequestRow | null> {
+  if (input.running.runningRequestId === input.requestId) return null;
+  const [row] = await executor
+    .update(computerUpgradeRequests)
+    .set({ joinedRequestId: input.running.runningRequestId })
+    .where(and(
+      eq(computerUpgradeRequests.id, input.requestId),
+      eq(computerUpgradeRequests.machineId, input.machineId),
+      isNull(computerUpgradeRequests.outcome),
+      // Only for the same target: the running installer's outcome is this request's.
+      eq(computerUpgradeRequests.targetVersion, input.running.runningTargetVersion ?? ""),
+    ))
+    .returning();
+  return row ?? null;
+}
+
+/**
+ * #140: open joined requests whose running request has settled since they
+ * were made take its outcome, reason and observed version (so a failure hint
+ * or `diskFull` shows on both). One running request settled before the
+ * joined one was made is not followed: the Computer said it was still
+ * running, so the joined one settles by itself (reconnect or deadline). Run
+ * by the periodic sweep; a joined request is never retried automatically
+ * (its running request has its own retry). Returns the settled rows.
+ */
+export async function followJoinedComputerUpgradeRequests(
+  now: Date = new Date(),
+  executor: DatabaseExecutor = getDb(),
+): Promise<ComputerUpgradeRequestRow[]> {
+  const result = await executor.execute(sql`
+    UPDATE computer_upgrade_requests AS j
+      SET outcome = r.outcome, reason = r.reason, observed_version = r.observed_version, resolved_at = ${now.toISOString()}::timestamptz
+      FROM computer_upgrade_requests AS r
+      WHERE j.joined_request_id = r.id
+        AND j.outcome IS NULL
+        AND r.outcome IS NOT NULL
+        AND r.resolved_at >= j.requested_at
+      RETURNING j.id`);
+  const ids = (result.rows as Array<{ id: string }>).map((row) => row.id);
+  if (ids.length === 0) return [];
+  return executor.select().from(computerUpgradeRequests).where(inArray(computerUpgradeRequests.id, ids));
 }
 
 /**
@@ -1003,7 +1125,7 @@ export async function skipOfflineComputerUpgradeAutoRetries(
 ): Promise<ComputerUpgradeRequestRow[]> {
   return executor
     .update(computerUpgradeRequests)
-    .set({ autoRetryClaimedAt: now, autoRetryResult: "computer_offline" satisfies UpgradeAutoRetrySkipReason, ...touchChangeLog() })
+    .set({ autoRetryClaimedAt: now, autoRetryResult: "computer_offline" satisfies UpgradeAutoRetrySkipReason })
     .where(and(
       isNull(computerUpgradeRequests.autoRetryClaimedAt),
       lte(computerUpgradeRequests.autoRetryDueAt, new Date(now.getTime() - UPGRADE_AUTO_RETRY_OFFLINE_GRACE_MS)),
@@ -1022,23 +1144,13 @@ export async function settleAbandonedComputerUpgradeAutoRetries(
 ): Promise<ComputerUpgradeRequestRow[]> {
   return executor
     .update(computerUpgradeRequests)
-    .set({ autoRetryResult: "abandoned" satisfies UpgradeAutoRetrySkipReason, ...touchChangeLog() })
+    .set({ autoRetryResult: "abandoned" satisfies UpgradeAutoRetrySkipReason })
     .where(and(
       isNull(computerUpgradeRequests.autoRetryResult),
       lte(computerUpgradeRequests.autoRetryClaimedAt, new Date(now.getTime() - UPGRADE_AUTO_RETRY_ABANDON_MS)),
     ))
     .returning();
 }
-
-/**
- * `observed_version = observed_version` in every write of a result: the
- * change-log trigger (change_log_computer_upgrade_requests) fires only on
- * outcome, resolved_at and observed_version; assigning observed_version
- * makes a retry result reach delta-synced clients. When this table next gets
- * a migration, add auto_retry_result to the trigger's column list and remove
- * this touch.
- */
-const touchChangeLog = () => ({ observedVersion: sql<string | null>`${computerUpgradeRequests.observedVersion}` });
 
 /** Records what came of a claimed retry on the failed request; once. */
 export async function recordComputerUpgradeAutoRetryResult(
@@ -1048,7 +1160,7 @@ export async function recordComputerUpgradeAutoRetryResult(
 ): Promise<ComputerUpgradeRequestRow | null> {
   const [row] = await executor
     .update(computerUpgradeRequests)
-    .set({ autoRetryResult: result, ...touchChangeLog() })
+    .set({ autoRetryResult: result })
     .where(and(eq(computerUpgradeRequests.id, requestId), isNull(computerUpgradeRequests.autoRetryResult)))
     .returning();
   return row ?? null;

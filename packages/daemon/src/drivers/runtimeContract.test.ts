@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { getDriver, registeredRuntimeIds, runtimeIdsShippedWithComputer } from "./index";
 
-const runtimeIds = ["builtin", "claude", "grok", "kimi", "cursor", "gemini", "copilot", "opencode", "pi"] as const;
-const stdinSteerablePersistentRuntimeIds = ["claude", "grok", "kimi"] as const;
-const perTurnRuntimeIds = ["cursor", "gemini", "copilot", "opencode"] as const;
+const runtimeIds = ["builtin", "claude", "grok", "cursor", "opencode", "pi", "pi-sdk"] as const;
+const stdinSteerablePersistentRuntimeIds = ["claude", "grok"] as const;
+const perTurnRuntimeIds = ["cursor", "opencode"] as const;
 
 const expectedContracts = {
   builtin: {
@@ -31,34 +31,11 @@ const expectedContracts = {
     modelVerifiedAs: "launchable",
     nativeStandingPrompt: true,
   },
-  kimi: {
-    lifecycle: { kind: "persistent", stdin: "direct", inFlightWake: "steer" },
-    communication: { chat: "slock_cli", runtimeControl: "none" },
-    stdoutChannel: "diagnostic",
-    session: { recovery: "resume_or_fresh", compaction: "reported", compactionFailure: "does_not_stick" },
-    modelVerifiedAs: "launchable",
-    // #11083: the standing prompt is written to Kimi CLI's own system file.
-    nativeStandingPrompt: true,
-  },
   cursor: {
     lifecycle: { kind: "per_turn", start: "immediate", exit: "natural", inFlightWake: "spawn_new" },
     communication: { chat: "slock_cli", runtimeControl: "none" },
     stdoutChannel: "diagnostic",
     session: { recovery: "resume_or_fresh", compaction: "reported", compactionFailure: "does_not_stick" },
-    modelVerifiedAs: "launchable",
-  },
-  gemini: {
-    lifecycle: { kind: "per_turn", start: "immediate", exit: "natural", inFlightWake: "spawn_new" },
-    communication: { chat: "slock_cli", runtimeControl: "none" },
-    stdoutChannel: "diagnostic",
-    session: { recovery: "resume_or_fresh", compaction: "unreported", compactionFailure: "does_not_stick" },
-    modelVerifiedAs: "suggestion_only",
-  },
-  copilot: {
-    lifecycle: { kind: "per_turn", start: "immediate", exit: "natural", inFlightWake: "spawn_new" },
-    communication: { chat: "slock_cli", runtimeControl: "none" },
-    stdoutChannel: "diagnostic",
-    session: { recovery: "resume_or_fresh", compaction: "unreported", compactionFailure: "does_not_stick" },
     modelVerifiedAs: "launchable",
   },
   opencode: {
@@ -75,6 +52,14 @@ const expectedContracts = {
     nativeStandingPrompt: true,
   },
   pi: {
+    lifecycle: { kind: "persistent", stdin: "direct", inFlightWake: "steer" },
+    communication: { chat: "slock_cli", runtimeControl: "none" },
+    stdoutChannel: "diagnostic",
+    session: { recovery: "resume_or_fresh", compaction: "reported", compactionFailure: "sticks_to_session" },
+    modelVerifiedAs: "launchable",
+    nativeStandingPrompt: true,
+  },
+  "pi-sdk": {
     lifecycle: { kind: "persistent", stdin: "direct", inFlightWake: "steer" },
     communication: { chat: "slock_cli", runtimeControl: "none" },
     stdoutChannel: "diagnostic",
@@ -110,6 +95,13 @@ test("every registered runtime declares whether it reports compaction, and wheth
   }
 });
 
+test("retired legacy runtimes are no longer registered as daemon drivers", () => {
+  for (const runtimeId of ["kimi", "gemini", "copilot"]) {
+    assert.equal(registeredRuntimeIds().includes(runtimeId), false, runtimeId);
+    assert.throws(() => getDriver(runtimeId), /no longer supported/i, runtimeId);
+  }
+});
+
 // These run as an SDK inside the daemon; every other runtime is a CLI found on
 // PATH, whose version the Computer records to notice an older copy picked up
 // after a restart (runtimeCliVersionTracker.ts). This pins today's set; it
@@ -117,7 +109,7 @@ test("every registered runtime declares whether it reports compaction, and wheth
 // (a Computer downgrade would then report it as an older copy on PATH), so
 // add the flag and the id here when adding one.
 test("the runtimes that ship with the Computer are the in-process SDK drivers", () => {
-  assert.deepEqual([...runtimeIdsShippedWithComputer()].sort(), ["builtin", "kimi-sdk", "pi"]);
+  assert.deepEqual([...runtimeIdsShippedWithComputer()].sort(), ["builtin", "kimi-sdk", "pi", "pi-sdk"]);
 });
 
 test("structured contracts preserve daemon delivery behavior", () => {

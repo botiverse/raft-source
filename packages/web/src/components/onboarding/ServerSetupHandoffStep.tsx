@@ -127,7 +127,7 @@ export default function ServerSetupHandoffStep({
           <SetupSessionFooter disabled={handingOff} />
           {/* The pink action last: at the far right from sm, on top on a phone (column-reverse),
               with Switch server under both (the frame's own column-reverse). */}
-          <div className="flex flex-col-reverse gap-3 sm:flex-row sm:items-center" data-testid="server-setup-handoff-actions">
+          <div className="flex flex-col-reverse gap-3 md:flex-row md:items-center" data-testid="server-setup-handoff-actions">
             <Button
               type="button"
               onClick={handleDoneClick}
@@ -136,7 +136,7 @@ export default function ServerSetupHandoffStep({
               // She could not start: this only skips past the next step (it still finishes setup
               // and enters the server), so it is the secondary button (Cat).
               variant={startFailed ? "default" : "accent"}
-              className="w-full sm:w-auto"
+              className="w-full md:w-auto"
               data-testid="server-setup-handoff-done"
             >
               {handingOff
@@ -144,7 +144,7 @@ export default function ServerSetupHandoffStep({
                 : formatMessage({ id: startFailed ? "layout.onboarding.skipForNow" : "layout.onboarding.letsGo" })}
             </Button>
             {primaryAction ? (
-              <Button type="button" onClick={primaryAction.signIn ? start.openSignIn : switchRuntime} disabled={handingOff} size="lg" variant="accent" className="w-full sm:w-auto" data-testid={primaryAction.testId}>
+              <Button type="button" onClick={primaryAction.signIn ? start.openSignIn : switchRuntime} disabled={handingOff} size="lg" variant="accent" className="w-full md:w-auto" data-testid={primaryAction.testId}>
                 {primaryAction.icon}
                 {primaryAction.label}
               </Button>

@@ -124,14 +124,15 @@ async function startCore(flush: (reason: string) => Promise<unknown>) {
   return { core, uploader, cleanup: () => rm(root, { recursive: true, force: true }) };
 }
 
-test("a start failure reported by the agent manager flushes telemetry shortly after", async () => {
+test("a start failure reported through the server-start ledger flushes telemetry shortly after", async () => {
   const { core, uploader, cleanup } = await startCore(async () => ({ outcome: "flushed" }));
   try {
-    const manager = (core as unknown as {
-      agentManager: { reportStartFailure(agentId: string, launchId: string, classification: unknown, model: string): void };
-    }).agentManager;
-    manager.reportStartFailure("agent-1", "launch-1", { reason: "runtime_spawn_failed", detail: "boom", userMessage: "boom" }, "m");
-    manager.reportStartFailure("agent-2", "launch-2", { reason: "runtime_spawn_failed", detail: "boom", userMessage: "boom" }, "m");
+    // Core's ledger, which the legacy host binds to its frame channel (serverStartLedgerService.ts).
+    const ledger = (core as unknown as {
+      serverStartLedgerService: { reportStartFailure(agentId: string, launchId: string, classification: unknown, model: string): void };
+    }).serverStartLedgerService;
+    ledger.reportStartFailure("agent-1", "launch-1", { reason: "runtime_spawn_failed", detail: "boom", userMessage: "boom" }, "m");
+    ledger.reportStartFailure("agent-2", "launch-2", { reason: "runtime_spawn_failed", detail: "boom", userMessage: "boom" }, "m");
     assert.deepEqual(uploader.reasons, [], "after the failure's own records, not inside the call");
     await new Promise((resolve) => setTimeout(resolve, START_FAILURE_FLUSH_DELAY_MS + 200));
     assert.deepEqual(uploader.reasons, ["agent_start_failure"], "two failures at once: one flush request");

@@ -16,7 +16,7 @@ import { createMessage } from "../services/messageService";
 import { createOAuthClient } from "../services/oauthService";
 import { ServerMemberRoleTransitionError, createServer, removeMemberInTransaction, transitionMemberRole } from "../services/serverService";
 import { seedBoundGuest, seedStrayGuestChannelRow } from "../test/guestFixture";
-import { enableExternalChannelsFlag, sha256 } from "../test/externalInviteFixture";
+import { sha256 } from "../test/externalInviteFixture";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { __setStorageForTests, resetStorageForTests } from "../services/storageService";
 import { expectedAppPermissionsJson } from "../test/integration/appPermissions";
@@ -803,7 +803,6 @@ test("archiving a channel revokes its open external invites and their approval r
   const requester = await seedUser("guest-arch-inv-requester@slock.test", "guest-arch-inv-requester");
   const server = await createServer("Archive invites", `guest-arch-inv-${randomUUID()}`, owner.id);
   const target = await createServer("Archive target", `guest-arch-target-${randomUUID()}`, requester.id);
-  await enableExternalChannelsFlag(server.id);
   const channel = await createChannel(server.id, "guest-arch-inv", undefined, "private");
   await addHuman(channel.id, owner.id);
   const other = await createChannel(server.id, "guest-arch-inv-other", undefined, "private");

@@ -32,6 +32,7 @@ export function markDeadAttachmentsForReupload(
   formatMessage: IntlShape["formatMessage"],
 ): PendingFile[] {
   if (!isDeadAttachmentSendError(response)) return files;
+  // refusal-ok: needs server details.ids first (attachmentLinkingService names the id only in its sentence); a sentence without an id marks every file, which is safe.
   const named = files.filter((file) => file.attachmentId && response?.error?.includes(file.attachmentId));
   const dead = new Set((named.length > 0 ? named : files.filter((file) => file.attachmentId)).map((file) => file.id));
   if (dead.size === 0) return files;

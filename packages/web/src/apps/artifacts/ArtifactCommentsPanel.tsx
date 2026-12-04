@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useEffectEvent, useId, useMemo, useRef, useState } from "react";
-import type { KeyboardEvent } from "react";
+import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { KeyboardEvent, MouseEvent, RefObject } from "react";
 import { useIntl } from "react-intl";
-import { ArrowDownUp, ChevronDown, ChevronRight, PanelRightClose } from "lucide-react";
+import { ArrowDownUp, ChevronDown, ChevronRight, X } from "lucide-react";
 import {
   Button,
   DropdownMenu,
@@ -40,14 +40,17 @@ import { ARTIFACT_COMMENT_SORTS, NO_READ_MARK, isSingleThread, neighbourAfterRes
 import type { ArtifactCommentSort } from "./artifactCommentListOrder";
 import { ThreadCard } from "./ArtifactCommentThreadCard";
 import { useArtifactComments } from "./ArtifactCommentsContext";
-import { LIST_ON_ARTIFACT, useArtifactListCompose } from "./artifactListCompose";
+import { LIST_ON_ARTIFACT, useArtifactListCompose, useWholePagePlace } from "./artifactListCompose";
 import { useDeleteDraft } from "./artifactDraftDelete";
 import { focusListOnOpen } from "./artifactListOpenFocus";
 import { draftFocusRestorations } from "./artifactRestoredFocus";
 import { isEscapeTakenElsewhere } from "./artifactInputMethodKey";
 import { artifactSource } from "./artifactSource";
 import { useArtifactReview } from "./ArtifactReviewContext";
+import { ArtifactPhoneTalkBar } from "./ArtifactPhoneTalkBar";
+import { useArtifactPhoneTalk } from "./artifactPhoneTalkContext";
 import { DraftCard } from "./ArtifactReviewPanel";
+import { ON_SHEET_SURFACE_CLASS } from "./artifactSheetSurface";
 import { useArmed } from "./useArmed";
 import { useArtifactCommentList } from "./useArtifactCommentList";
 import { useArtifactCommentSearch } from "./useArtifactCommentSearch";
@@ -113,13 +116,21 @@ const SORT_LABELS = { updated: "artifacts.comments.sortUpdated", page: "artifact
  * Esc: the @ picker first (a reply box), then reply or edit mode, then an
  * expanded thread (it collapses), then the search's words (from the field or
  * the results, but a text box; the focus goes to the field), then the
- * panel (the viewer's key handler, which closes the viewer only after it).
+ * panel (the viewer's key handler, which closes the viewer only after it), focus back on the header's
+ * Comments toggle. Its head has no hide button beside or over the content: that toggle, in the viewer's
+ * header, shows and hides it, in the same place either way; only a phone's bottom sheet has its × here.
  *
  * Opened by a marker in the page while it was closed, or with the list open
  * (Porthole `activated`, the page's word), it takes no focus and no press for
  * its first moments (THREAT_MODEL §6): the thread is scrolled to, not focused.
  */
-export default function ArtifactCommentsPanel({ onClose }: { onClose: () => void }) {
+export default function ArtifactCommentsPanel({ onClose = null }: {
+  /**
+   * The bottom sheet's close (a phone), its × in the list's head. Beside or over the content there is none: the
+   * header's Comments toggle shows and hides the list, in one place whether it is open or not.
+   */
+  onClose?: (() => void) | null;
+}) {
   const { formatMessage } = useIntl();
   const comments = useArtifactComments();
   const headingId = useId();
@@ -127,6 +138,7 @@ export default function ArtifactCommentsPanel({ onClose }: { onClose: () => void
   const regionRef = useRef<HTMLElement | null>(null);
   const activeThreadId = comments?.activeThreadId ?? null;
   const review = useArtifactReview();
+  const phoneTalk = useArtifactPhoneTalk();
   const listCompose = useArtifactListCompose();
   const [editing, setEditing] = useState<ArtifactCommentId | null>(null);
   const [deleting, setDeleting] = useState<ArtifactComment | null>(null);
@@ -138,17 +150,9 @@ export default function ArtifactCommentsPanel({ onClose }: { onClose: () => void
     const all = review && review.status !== "reviewing" ? review.drafts ?? [] : [];
     return [...all.filter((d) => !d.replyTo), ...all.filter((d) => d.replyTo)];
   }, [review]);
-  // The thread whose card holds a reply box (Reply), and that opening (its box takes focus).
-  const [replying, setReplying] = useState<{ threadId: ArtifactCommentId; replyTo: ArtifactComment; key: number } | null>(null);
-  // Reply in A and B (Send or Save Draft, useReplyDraftOption); not in C. A change of
-  // mode drops a reply box that was open: its send would do something else now.
+  // Standing reply box is offered in the selected thread in A and B (Send or Save Draft); not in C.
   const status = review?.status ?? "browsing";
   const replyOffered = status !== "reviewing";
-  const [replyingIn, setReplyingIn] = useState(status);
-  if (replyingIn !== status) {
-    setReplyingIn(status);
-    if (replying) setReplying(null);
-  }
 
   // Opened without a place to start from: focus the region, so Esc and Tab start here (opened to write in
   // its foot box, Doesn't display well here's, the box takes it after: ArtifactCommentBox `insert`). A mount, also
@@ -213,6 +217,10 @@ export default function ArtifactCommentsPanel({ onClose }: { onClose: () => void
   // The search: the threads it finds, in the list's order and areas; all of them without words.
   const listRef = useRef<HTMLDivElement | null>(null);
   const search = useArtifactCommentSearch(threads, listRef);
+  // The foot steps aside while the list itself draws a box to write in (a card's reply or edit, a draft being edited):
+  // read from what is drawn, not from the state that asks for it, so a box a search, a fold or a collapse took away
+  // never leaves the person with no box at all.
+  const footAside = useListDrawsBox(listRef, comments !== null);
   const found = search.found;
   const searching = found !== null;
   const shownOpen = found ? list.open.filter((t) => found.threads.has(t.id)) : list.open;
@@ -242,14 +250,24 @@ export default function ArtifactCommentsPanel({ onClose }: { onClose: () => void
     }
   }
 
-  // Reply opens a box in an expanded card, which stays expanded once the reply is in (a thread of one comment too).
+  // Keep a thread expanded once a reply posts from its standing box (a thread of one comment too).
   const { keepExpanded } = list;
-  const startReply = useCallback((threadId: ArtifactCommentId, comment: ArtifactComment) => {
-    setReplying((current) => ({ threadId, replyTo: comment, key: (current?.key ?? 0) + 1 }));
-    const thread = threads?.find((t) => t.id === threadId);
-    if (thread) keepExpanded(thread);
-  }, [threads, keepExpanded]);
-  const stopReplying = useCallback(() => setReplying(null), []);
+  const setActiveThread = comments?.setActiveThreadId;
+  // One box to write in at a time (#proj-workspace:#400): while a card's standing reply box or edit box is open,
+  // the list's foot box steps aside (hidden, kept mounted). Words handed to the foot (Doesn't display well here's,
+  // the header's Comment) deselect the active thread so the foot box returns at once.
+  const composeKey = listCompose?.compose?.key ?? null;
+  const [seenComposeKey, setSeenComposeKey] = useState(composeKey);
+  if (seenComposeKey !== composeKey) {
+    setSeenComposeKey(composeKey);
+    if (composeKey !== null) {
+      if (editing) setEditing(null);
+      if (editingDraft) setEditingDraft(null);
+    }
+  }
+  useEffect(() => {
+    if (composeKey !== null) setActiveThread?.(null);
+  }, [composeKey, setActiveThread]);
   // Where focus goes once an edit or a delete is over (the menu that started it is gone or moved).
   // `restorations`: draftFocusRestorations() when a deletion planned it; a made-again draft that
   // took focus since (its toast's Undo, before this frame) keeps it.
@@ -303,17 +321,17 @@ export default function ArtifactCommentsPanel({ onClose }: { onClose: () => void
     const thread = threads?.find((t) => t.id === threadId);
     if (thread) moved(thread, !resolved);
     if (thread && resolved && searching) fold(thread);
+    if (resolved && activeThreadId === threadId) setActiveThread?.(null);
     const card = (id: ArtifactCommentId) => `[data-thread-id="${CSS.escape(id)}"]`;
     const next = layout ? neighbourAfterResolve(layout, threadId) : null;
     const fromOpen = layout?.open.includes(threadId) ?? false;
     const selector = !resolved || !fromOpen ? card(threadId) : next ? card(next) : "[data-testid='artifact-comments-resolved-toggle']";
     planRefocus({ selector, exact: true, wanted });
-  }, [threads, moved, searching, fold, layout, planRefocus]);
+  }, [threads, moved, searching, fold, activeThreadId, setActiveThread, layout, planRefocus]);
   // Expanded from its collapsed card: the card keeps the focus (its trigger goes), and it is the thread being read.
   // Collapsed (its Collapse, Esc): focus back on the card's trigger, the card where it was. One the search opened
   // folds back for this search, still not read; one the reader expanded is collapsed (all it showed is seen).
   const { expand, collapse, isExpanded } = list;
-  const setActiveThread = comments?.setActiveThreadId;
   const expandThread = useCallback((thread: ArtifactCommentThread) => {
     expand(thread);
     setActiveThread?.(thread.id);
@@ -322,10 +340,10 @@ export default function ArtifactCommentsPanel({ onClose }: { onClose: () => void
   const collapseThread = useCallback((thread: ArtifactCommentThread) => {
     if (isExpanded(thread)) collapse(thread);
     if (searching) fold(thread);
-    setReplying((current) => (current?.threadId === thread.id ? null : current));
+    if (activeThreadId === thread.id) setActiveThread?.(null);
     setEditing((current) => (current !== null && [thread.root, ...thread.replies].some((c) => c?.id === current) ? null : current));
     planRefocus({ selector: `[data-thread-id="${CSS.escape(thread.id)}"] [data-slot='comment-card-trigger']`, exact: true });
-  }, [isExpanded, collapse, searching, fold, planRefocus]);
+  }, [isExpanded, collapse, searching, fold, activeThreadId, setActiveThread, planRefocus]);
   // A sort picked: the list's order again (its areas and what is expanded kept), from its top.
   const { pickSort } = list;
   const chooseSort = useCallback((value: unknown) => {
@@ -418,6 +436,13 @@ export default function ArtifactCommentsPanel({ onClose }: { onClose: () => void
     fieldRef.current?.focus();
   }, [searchQuery, clearSearch]);
 
+  // Clicking empty background space inside the comment list deselects the active thread so its standing reply box closes.
+  const clearSelectionOnBackgroundClick = useCallback((event: MouseEvent<HTMLElement>) => {
+    if (!activeThreadId || !isElementNode(event.target)) return;
+    if (event.target.closest("[data-thread-id], [data-draft-id], button, a, input, textarea")) return;
+    setActiveThread?.(null);
+  }, [activeThreadId, setActiveThread]);
+
   const renderThread = (thread: ArtifactCommentThread) => {
     const newIds = list.newIn(thread);
     return (
@@ -431,10 +456,8 @@ export default function ArtifactCommentsPanel({ onClose }: { onClose: () => void
         single={isSingleThread(thread)}
         newIds={newIds}
         editing={editing}
-        replying={replyOffered && replying?.threadId === thread.id ? replying : null}
         replyOffered={replyOffered}
-        onReply={startReply}
-        onStopReplying={stopReplying}
+        onReplied={keepExpanded}
         onEdit={setEditing}
         onStopEditing={stopEditing}
         onDelete={setDeleting}
@@ -471,7 +494,7 @@ export default function ArtifactCommentsPanel({ onClose }: { onClose: () => void
       aria-labelledby={headingId}
       tabIndex={-1}
       inert={armed || undefined}
-      className="flex size-full min-h-0 flex-col bg-layer-card outline-none"
+      className={`flex size-full min-h-0 flex-col bg-layer-card outline-none ${ON_SHEET_SURFACE_CLASS}`}
       data-testid="artifact-comments-panel"
       data-armed={armed || undefined}
     >
@@ -504,11 +527,13 @@ export default function ArtifactCommentsPanel({ onClose }: { onClose: () => void
               </DropdownMenuRadioGroup>
             </DropdownMenuContent>
           </DropdownMenu>
-          <Tooltip content={formatMessage({ id: "artifacts.comments.hide" })}>
-            <PanelAction aria-label={formatMessage({ id: "artifacts.comments.hide" })} onClick={onClose} data-testid="artifact-comments-close">
-              <PanelRightClose />
-            </PanelAction>
-          </Tooltip>
+          {onClose ? (
+            <Tooltip content={formatMessage({ id: "artifacts.comments.hide" })}>
+              <PanelAction aria-label={formatMessage({ id: "artifacts.comments.hide" })} onClick={onClose} data-testid="artifact-comments-close">
+                <X />
+              </PanelAction>
+            </Tooltip>
+          ) : null}
         </PanelActions>
       </PanelHeader>
       {searchOffered ? <ArtifactCommentSearchField query={search.query} onQuery={search.type} onClear={search.clear} fieldRef={fieldRef} /> : null}
@@ -533,7 +558,7 @@ export default function ArtifactCommentsPanel({ onClose }: { onClose: () => void
       ) : null}
       {/* The thread scrolls in a raft-ui ScrollArea, its padding on the
           content; no tab stop, as before (its cards and buttons take focus). */}
-      <ScrollArea ref={listRef} tabIndex={-1} onKeyDown={searchEscape} aria-busy={comments.loadingEarlier || undefined} className="min-h-0 flex-1 outline-none" contentClassName="px-3 py-3" data-testid="artifact-comments-list">
+      <ScrollArea ref={listRef} tabIndex={-1} onKeyDown={searchEscape} onClick={clearSelectionOnBackgroundClick} aria-busy={comments.loadingEarlier || undefined} className="min-h-0 flex-1 outline-none" contentClassName="px-3 py-3" data-testid="artifact-comments-list">
         {comments.hasEarlier && !reviewShown ? (
           <div className="mb-3 flex flex-col items-center gap-1">
             {comments.earlierFailed ? (
@@ -560,7 +585,14 @@ export default function ArtifactCommentsPanel({ onClose }: { onClose: () => void
               render={<h3 id={draftsHeadingId} tabIndex={-1} data-testid="artifact-comments-drafts-heading">{formatMessage({ id: "artifacts.comments.groupDrafts" })}</h3>}
             />
             {ownDrafts.map((draft) => (
-              <DraftCard key={draft.id} draft={draft} editing={editingDraft === draft.id} onEdit={setEditingDraft} rejection={null} onDelete={deleteOwnDraft} />
+              <DraftCard
+                key={draft.id}
+                draft={draft}
+                editing={editingDraft === draft.id}
+                onEdit={setEditingDraft}
+                rejection={review?.problem?.kind === "rejected" && review.problem.rejection.draftId === draft.id ? review.problem.rejection : null}
+                onDelete={deleteOwnDraft}
+              />
             ))}
             {ownDrafts.length === 0 ? (
               <p className="px-1 text-footnote text-foreground-muted" data-testid="artifact-comments-drafts-none">{formatMessage({ id: "artifacts.comments.draftsNoneLeft" })}</p>
@@ -608,7 +640,13 @@ export default function ArtifactCommentsPanel({ onClose }: { onClose: () => void
           </div>
         )}
       </ScrollArea>
-      {((status === "browsing" && !reviewShown) || listCompose?.compose) && comments.data.capabilities.comment ? <ListComposer /> : null}
+      {phoneTalk?.enabled ? (
+        !footAside && !reviewShown && comments.data.capabilities.comment ? (
+          <ArtifactPhoneTalkBar author={comments.data.card.author} variant="sheet" />
+        ) : null
+      ) : ((status === "browsing" && !reviewShown) || listCompose?.compose) && comments.data.capabilities.comment ? (
+        <ListComposer aside={footAside} />
+      ) : null}
       {deleteDraftDialog}
       {deleting ? (
         <ConfirmDialog
@@ -630,19 +668,22 @@ export default function ArtifactCommentsPanel({ onClose }: { onClose: () => void
  * page). Not in B or C (B's words
  * all go into the batch, its summary is C's), nor while the list shows one review alone (what is
  * sent wouldn't show there), unless the list was opened to write in it (artifactListCompose: Doesn't
- * display well here, which puts its lines in it, #proj-workspace:#243).
+ * display well here, which puts its lines in it, #proj-workspace:#243). `aside`: hidden, not unmounted, while a
+ * card's reply or edit box is open (#proj-workspace:#400).
  */
-function ListComposer() {
+function ListComposer({ aside }: { aside: boolean }) {
   const comments = useArtifactComments();
   const compose = useArtifactListCompose();
   const mode = useMemo<ArtifactCommentBoxMode>(() => ({ kind: "new", target: LIST_ON_ARTIFACT, replyTo: null }), []);
   // An unsent comment given to it after a reload (useUnsentCommentOffer): made again to take its words.
   const unsent = comments?.unsentForList ?? null;
+  // Where in the page the reader is (Porthole P155), asked as it opens and as it is focused; kept with the comment.
+  const pagePlace = useWholePagePlace();
   // Send or Save Draft, as every box (#148): a draft where it posts.
-  const draftOption = useDraftOptionAt(LIST_ON_ARTIFACT);
+  const draftOption = useDraftOptionAt(LIST_ON_ARTIFACT, pagePlace.place);
   return (
     // Its own region at the list's foot: its seam is the region's edge (DS Separator: not a separator).
-    <div className="shrink-0 border-t border-line-seam px-3 pt-2 pb-3" data-testid="artifact-list-composer">
+    <div className="shrink-0 border-t border-line-seam px-3 pt-2 pb-3" data-testid="artifact-list-composer" hidden={aside} onFocus={pagePlace.ask}>
       <ArtifactCommentBox
         key={unsent ?? "own"}
         adoptKey={unsent}
@@ -652,7 +693,28 @@ function ListComposer() {
         revealSent="list"
         standing
         insert={compose?.compose ?? null}
+        pagePlace={pagePlace.place}
       />
     </div>
   );
+}
+
+// A box to write in, drawn in the list (ArtifactCommentBox: a reply's, an edit's, a draft's).
+const LIST_BOX = "[data-testid='artifact-comment-box'], [data-testid='artifact-comment-edit-box']";
+
+/** Whether the list (`listRef`, drawn once `shown`) draws a box to write in now, kept up as its content changes. */
+function useListDrawsBox(listRef: RefObject<HTMLElement | null>, shown: boolean): boolean {
+  const [draws, setDraws] = useState(false);
+  const read = useCallback(() => setDraws(listRef.current?.querySelector(LIST_BOX) != null), [listRef]);
+  // After each of the panel's own draws (a reply or an edit it opened), before paint.
+  useLayoutEffect(read);
+  // And as a card changes on its own (its box goes with a send or a Cancel).
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!shown || !list) return;
+    const observer = new MutationObserver(read);
+    observer.observe(list, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, [listRef, shown, read]);
+  return draws;
 }

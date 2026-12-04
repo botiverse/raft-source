@@ -50,7 +50,7 @@ import {
   machinesNeedingUpgradeByDeadline,
 } from "../../utils/computersNeedingReinstall";
 import { computerVersionNotificationEntries } from "./computerVersionNotifications";
-import { isJointChannelReadOnly, jointInviteAcceptErrorMessage } from "../../utils/jointChannelLimit";
+import { jointInviteAcceptErrorMessage } from "../../utils/jointChannelLimit";
 import { useUsageLimitAttention } from "./useUsageLimitAttention";
 import { useSeatJoinBlocks } from "./useSeatJoinBlocks";
 import { openSeatJoinDialog } from "../billing/SeatJoinDialog";
@@ -126,7 +126,6 @@ export function useSystemNotifications(surface: SystemNotificationSurface = "des
   const machineLoading = useMachineStore((s) => s.loading);
   const allAgents = useAgentStore((s) => s.agents);
   const agentLoading = useAgentStore((s) => s.loading);
-  const channelsList = useChannelStore((s) => s.channels);
   const currentUserId = useAuthStore((s) => s.user?.id ?? null);
   const dismissedNotificationKeys = useDismissedNotificationStore((s) => s.dismissedKeys);
   const { capabilities } = useServerPermissions();
@@ -294,12 +293,12 @@ export function useSystemNotifications(surface: SystemNotificationSurface = "des
         nav.toChannel(channelId);
       }
     } catch (err) {
-      showToast({ title: jointInviteAcceptErrorMessage(err, formatMessage, server?.name), type: "error" });
+      showToast({ title: jointInviteAcceptErrorMessage(err, formatMessage), type: "error" });
     } finally {
       setAcceptingJointInviteId(null);
       void refreshPendingJointInvites();
     }
-  }, [formatMessage, nav, refreshPendingJointInvites, server?.name, serverId]);
+  }, [formatMessage, nav, refreshPendingJointInvites, serverId]);
 
   return useMemo<NotificationEntry[]>(() => {
     const out: NotificationEntry[] = [];
@@ -451,42 +450,6 @@ export function useSystemNotifications(surface: SystemNotificationSurface = "des
             }
           : {}),
       });
-    }
-
-    // ── 1b. Joint channels over the free-server limit (contract v0.3 §18.8) ──
-    // Admins who are members of the joint get one entry per joint per round;
-    // the dismissal key includes the deadline, so the next round resurfaces.
-    // Members see the in-channel banner regardless of role.
-    if (server?.role === "owner" || server?.role === "admin") {
-      for (const joint of channelsList) {
-        if (joint.type !== "joint" || !joint.jointOverLimitGraceEndsAt || joint.archivedAt) continue;
-        const locked = isJointChannelReadOnly(joint);
-        const deadline = formatDate(new Date(joint.jointOverLimitGraceEndsAt), { dateStyle: "medium", timeStyle: "short" });
-        out.push({
-          id: `joint-over-limit:${joint.id}`,
-          kind: locked ? "error" : "warning",
-          icon: <AlertTriangle size={16} className="text-foreground" />,
-          dismissalKey: `joint-over-limit:${joint.id}:${joint.jointOverLimitGraceEndsAt}:${locked ? "locked" : "grace"}`,
-          title: formatMessage(
-            { id: locked ? "layout.systemNotifications.jointOverLimitLockedTitle" : "layout.systemNotifications.jointOverLimitTitle" },
-            { channel: joint.name },
-          ),
-          body: (
-            <span>
-              <PaywallShown gate={locked ? "joint_channel_read_only" : "joint_channel_over_limit"} />
-              {formatMessage(
-                { id: locked ? "message.chatPanel.jointLocked" : "message.chatPanel.jointOverLimitGrace" },
-                { deadline },
-              )}
-            </span>
-          ),
-          action: {
-            label: formatMessage({ id: "layout.systemNotifications.upgrade" }),
-            onClick: () => paywallUpgrade(locked ? "joint_channel_read_only" : "joint_channel_over_limit"),
-            variant: "primary",
-          },
-        });
-      }
     }
 
     // ── 2. Machine state notifications ─────────────────────────────────────────
@@ -695,7 +658,6 @@ export function useSystemNotifications(surface: SystemNotificationSurface = "des
     machineLoading,
     allAgents,
     agentLoading,
-    channelsList,
     capabilities,
     currentUserId,
     dismissedNotificationKeys,

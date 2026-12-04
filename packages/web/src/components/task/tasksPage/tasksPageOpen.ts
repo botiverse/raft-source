@@ -7,21 +7,21 @@ import { useThreadStore } from "../../../store/threadStore";
 import { useProfileStore } from "../../../store/profileStore";
 import { useUIStore } from "../../../store/uiStore";
 import { useLegacyTaskPanelStore } from "../../../store/legacyTaskPanelStore";
-import { directTaskConversationChannelId, opensAsTaskConversation } from "../../../utils/taskConversation";
+import { directTaskConversationChannelId } from "../../../utils/taskConversation";
 import { useOpenTask } from "../useOpenTask";
 
 /**
  * Opening a task from the Tasks page (stdrc): in the page's own detail slot,
  * the task slot Activity and Search use (TaskContentSlot,
  * `?open=task:<taskId>` beside `?task=`): beside the list on desktop, a page
- * pushed in place of it on a phone, its Back returning to the list. A task
- * with no conversation of its own to open (pre-v2: its host message's thread,
- * or a legacy task) opens as it does everywhere else (useOpenTask).
+ * pushed in place of it on a phone, its Back returning to the list. A legacy
+ * task (no conversation to open) opens as it does everywhere else
+ * (useOpenTask).
  */
 export function useOpenTaskOnTasksPage(): (task: Task) => void {
   const openElsewhere = useOpenTask();
   return useCallback((task: Task) => {
-    if (task.isLegacy || !opensAsTaskConversation(task, true)) {
+    if (task.isLegacy) {
       openElsewhere(task);
       return;
     }

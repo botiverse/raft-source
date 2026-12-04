@@ -50,6 +50,20 @@ export async function findAgentOwner(executor: DatabaseExecutor, agentId: string
   return row ? { id: row.ownerId, name: row.ownerName ?? "" } : null;
 }
 
+/** findAgentOwner for many agents in one read: each live agent's owner id, by agent id; absent where findAgentOwner answers null. */
+export async function findAgentOwnerIds(executor: DatabaseExecutor, agentIds: readonly string[]): Promise<Map<string, string>> {
+  if (agentIds.length === 0) return new Map();
+  const rows = await executor.select({ agentId: agents.id, ownerId: users.id })
+    .from(agents)
+    .innerJoin(users, and(
+      eq(users.id, agentOwnerSql),
+      isNull(users.retiredAt),
+      sql`exists (select 1 from ${serverMembers} where ${serverMembers.serverId} = ${agents.serverId} and ${serverMembers.userId} = ${users.id})`,
+    ))
+    .where(and(inArray(agents.id, [...new Set(agentIds)]), isNull(agents.deletedAt)));
+  return new Map(rows.map((row) => [row.agentId, row.ownerId]));
+}
+
 /**
  * A live agent bound to one of the machines. `ownedByActor`: the actor created
  * it or it is their personal assistant; anyone else's (another person's, or
@@ -112,7 +126,7 @@ export type MachineReleaseReason = "forced_by_computer_owner";
 // and arrival, a conversion, a revert) writes machineReleaseReason and
 // machineReleasedAt as null in its own .set({...}) literal, so the agent may be
 // auto-assigned again. They are written out, not spread from a constant, so the
-// agent-write contract test (agentProfileWriteBroadcastContract) can read them.
+// agent-write contract test (agentProfileWriteBroadcast.contract) can read them.
 
 /**
  * Unbinds live agents from these machines and stops them, as removing a

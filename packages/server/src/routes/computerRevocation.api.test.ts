@@ -59,7 +59,8 @@ for (const change of ["old-orphan", "delete-during-verify"] as const) {
       if (change === "old-orphan") await remove();
       assert.equal(await findComputerByApiKey(apiKey), null);
       const reason = await findComputerByApiKeyWithReason(apiKey);
-      assert.deepEqual(reason, { ok: false, reason: "computer_machine_unlinked" });
+      // A refusal can also name the Computer the key proved to be (`subject`, #16380); only the verdict matters here.
+      assert.deepEqual(!reason.ok && { ok: reason.ok, reason: reason.reason }, { ok: false, reason: "computer_machine_unlinked" });
       const response = await fetch(`${app.baseUrl}/internal/computer/runners`, { headers: { Authorization: `Bearer ${apiKey}` } });
       assert.equal(response.status, 401); await response.text();
     } finally { spy?.mockRestore(); }

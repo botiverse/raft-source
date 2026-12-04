@@ -17,7 +17,6 @@ import {
   MANUAL_CONTEXT_CAPABILITY,
   RAFT_CLIENT_CAPABILITIES_HEADER,
   REMINDER_APP_CLI_CAPABILITY,
-  TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY,
   WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY,
   type AgentApiAgentContextResponse,
 } from "@botiverse/raft-shared";
@@ -89,8 +88,12 @@ test("GET /context returns an external agent's identity, credential capabilities
     serverRole: "member",
   }));
   assert.match(body.prompt!.text, /Your server role is member\. Permission checks always use your current role/);
-  assert.match(body.prompt!.text, /You are "Context External" \(@ctx-external\), an external AI agent in the Raft server "Context Test Server"/);
-  assert.match(body.prompt!.text, /Initial role: Reviews pull requests\./);
+  // Raft's sentence holds the stable handle only; what a person typed is quoted under its label.
+  assert.match(body.prompt!.text, /^You are "@ctx-external", an external AI agent in Raft\. /m);
+  assert.ok(body.prompt!.text.includes("\n\nYour description, as it was set:\n  │ Reviews pull requests\nThis may evolve.\n\nThis server's name:\n  │ Context Test Server\n\n"));
+  assert.ok(body.prompt!.text.includes("stable name):\n  │ Context External\n"));
+  assert.equal(body.prompt!.text.split("Context External").length, 2);
+  assert.equal(body.prompt!.text.split("Context Test Server").length, 2);
   assert.match(body.prompt!.text, /reminders_unsupported_for_external_agents/);
   assert.doesNotMatch(body.prompt!.text, /<your-handle>|<your-display-name>/);
 });
@@ -126,11 +129,11 @@ test("GET /context reports the server's app rollout flags, the values a Computer
   const minted = await mintAgentCredential({ agentId: agent.id, scopes: ["read"], name: "ctx", issuedVia: "computer", createdByUserId: null });
   const features = async () => (await (await getContext(app.baseUrl, minted.apiKey)).json() as AgentApiAgentContextResponse).features;
 
-  assert.deepEqual(await features(), { reminderApp: false, vaultApp: false, enabledApps: [] }, "no flags: both off, no apps");
+  assert.deepEqual(await features(), { reminderApp: false, vaultApp: false, taskConversations: true, enabledApps: [] }, "no flags: both off, no apps");
   await createFeatureFlag({ key: REMINDER_APP_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: false });
   await createFeatureFlagRule({ flagKey: REMINDER_APP_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [server.id] });
   await createFeatureFlag({ key: VAULT_APP_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: false });
-  assert.deepEqual(await features(), { reminderApp: true, vaultApp: false, enabledApps: [] });
+  assert.deepEqual(await features(), { reminderApp: true, vaultApp: false, taskConversations: true, enabledApps: [] });
 });
 
 // `raft reminder` routes to the App on `features.reminderApp`, so it must be
@@ -198,10 +201,10 @@ test("GET /context lists Artifacts among the first-party apps while the deployme
   const context = async () => await (await getContext(app.baseUrl, minted.apiKey, CLI_CAPABILITIES)).json() as AgentApiAgentContextResponse;
 
   __answerFlagForTests(WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY, false);
-  assert.deepEqual((await context()).features, { reminderApp: false, vaultApp: false, enabledApps: [] }, "Artifacts off: not listed");
+  assert.deepEqual((await context()).features, { reminderApp: false, vaultApp: false, taskConversations: true, enabledApps: [] }, "Artifacts off: not listed");
   __answerFlagForTests(WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY, true);
   const on = await context();
-  assert.deepEqual(on.features, { reminderApp: false, vaultApp: false, enabledApps: ["artifacts"] });
+  assert.deepEqual(on.features, { reminderApp: false, vaultApp: false, taskConversations: true, enabledApps: ["artifacts"] });
   // The route passes enabledApps to the guide: the Artifacts entry's line is in the text.
   assert.match(on.prompt?.text ?? "", /raft artifact /);
   assert.equal(on.prompt?.text, buildRaftCliGuideMarkdown({
@@ -226,7 +229,7 @@ test("GET /context lists to a personal assistant only the apps its credential ca
   const features = async (apiKey: string) => (await (await getContext(app.baseUrl, apiKey, CLI_CAPABILITIES)).json() as AgentApiAgentContextResponse).features;
 
   assert.deepEqual((await features(ordinary.apiKey))?.enabledApps, ["artifacts"], "control: Artifacts on");
-  assert.deepEqual(await features(assistant.apiKey), { reminderApp: false, vaultApp: false, enabledApps: [] });
+  assert.deepEqual(await features(assistant.apiKey), { reminderApp: false, vaultApp: false, taskConversations: true, enabledApps: [] });
 });
 
 test("GET /context reports the continuation pilot only while it is on for the agent's server", async ({ app }) => {
@@ -237,11 +240,11 @@ test("GET /context reports the continuation pilot only while it is on for the ag
   const features = async (apiKey: string) => (await (await getContext(app.baseUrl, apiKey)).json() as AgentApiAgentContextResponse).features;
 
   // The flag row ships with its migration, default off: the features keep their shape.
-  assert.deepEqual(await features(managed), { reminderApp: false, vaultApp: false, enabledApps: [] }, "off: no field");
+  assert.deepEqual(await features(managed), { reminderApp: false, vaultApp: false, taskConversations: true, enabledApps: [] }, "off: no field");
   await createFeatureFlagRule({ flagKey: CONTINUATIONS_PILOT_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [other.server.id] });
   assert.equal((await features(managed))?.continuationsPilot, undefined, "on for another server only");
   await createFeatureFlagRule({ flagKey: CONTINUATIONS_PILOT_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [server.id] });
-  assert.deepEqual(await features(managed), { reminderApp: false, vaultApp: false, continuationsPilot: true, enabledApps: [] });
+  assert.deepEqual(await features(managed), { reminderApp: false, vaultApp: false, taskConversations: true, continuationsPilot: true, enabledApps: [] });
 });
 
 test("GET /context reports the continuation pilot on only for a Claude agent, on a server where it is on (#wg-ax:#5)", async ({ app }) => {
@@ -258,7 +261,7 @@ test("GET /context reports the continuation pilot on only for a Claude agent, on
   // The Server is the gate a CLI without its own runtime check (or without a runtime, as for an external agent) relies on.
   for (const runtime of ["codex", "builtin", "kimi-sdk", "antigravity", "external"]) {
     const apiKey = await keyOf(`ctx-pilot-${runtime}`, runtime);
-    assert.deepEqual(await features(apiKey), { reminderApp: false, vaultApp: false, enabledApps: [] }, runtime);
+    assert.deepEqual(await features(apiKey), { reminderApp: false, vaultApp: false, taskConversations: true, enabledApps: [] }, runtime);
   }
 });
 
@@ -321,7 +324,7 @@ test("GET /context teaches raft inbox read only to a CLI that declares it, on a 
 
 // #triage:#540: `dm_reply_placement_prompt` gates the DM rule for an external
 // agent's guide exactly as agent:start gates it for a managed agent's prompt.
-test("GET /context adds the DM reply placement rule only on a server with the flag on, and only beside task conversations; otherwise the guide is unchanged byte for byte", async ({ app }) => {
+test("GET /context adds the DM reply placement rule only on a server with the flag on; otherwise the guide is unchanged byte for byte", async ({ app }) => {
   const allow = async (key: string, serverId: string) => {
     // The row ships with its migration where the test database has it; default off either way.
     if (!(await getFeatureFlag(key))) await createFeatureFlag({ key, randomizationUnit: "server", defaultEnabled: false });
@@ -338,22 +341,17 @@ test("GET /context adds the DM reply placement rule only on a server with the fl
   const here = await external(server.id, "ctx-dm");
   const elsewhere = await external(other.id, "ctx-dm-other");
   const historical = buildRaftCliGuideMarkdown(here.identity);
-  const taskConversations = buildRaftCliGuideMarkdown(here.identity, { taskConversations: true });
-  const withDmRule = buildRaftCliGuideMarkdown(here.identity, { taskConversations: true, dmReplyPlacement: true });
-  assert.notEqual(withDmRule, taskConversations);
+  const withDmRule = buildRaftCliGuideMarkdown(here.identity, { dmReplyPlacement: true });
+  assert.notEqual(withDmRule, historical);
 
-  assert.equal((await here.context()).prompt?.text, historical, "no rules: the historical guide");
+  assert.equal((await here.context()).prompt?.text, historical, "no rules: the guide without the DM rule");
   await allow(DM_REPLY_PLACEMENT_FEATURE_FLAG_KEY, server.id);
-  assert.equal((await here.context()).prompt?.text, historical, "the flag without task conversations renders nothing");
-
-  await allow(TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY, server.id);
-  await createFeatureFlagRule({ flagKey: TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [other.id] });
   const on = await here.context();
   assert.equal(on.prompt?.text, withDmRule);
   assert.match(on.prompt!.text, /In a DM with one person there is no one else to tell/);
   assert.deepEqual(on.features, { reminderApp: false, vaultApp: false, taskConversations: true, enabledApps: [] }, "prompt text only: not a features field");
 
   const off = await elsewhere.context();
-  assert.equal(off.prompt?.text, buildRaftCliGuideMarkdown(elsewhere.identity, { taskConversations: true }), "a server without the rule keeps the task-conversations guide");
+  assert.equal(off.prompt?.text, buildRaftCliGuideMarkdown(elsewhere.identity), "a server without the rule keeps the guide without it");
   assert.doesNotMatch(off.prompt!.text, /In a DM with one person/);
 });

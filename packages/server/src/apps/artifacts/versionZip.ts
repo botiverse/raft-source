@@ -22,7 +22,7 @@
 //   `web_zip`: started, busy, failed, timeout).
 import { addAbortSignal, type Readable } from "node:stream";
 import { and, asc, eq } from "drizzle-orm";
-import { artifactSafeFileName } from "@botiverse/raft-shared";
+import { artifactSafeFileName, replaceForbiddenArtifactFilePathChars } from "@botiverse/raft-shared";
 import type { AppBytes } from "../../platform/apps";
 import { getDb } from "../../platform/db";
 import { countAppOperation } from "../../platform/tracing";
@@ -66,7 +66,7 @@ export async function versionZipOf(item: ArtifactItemRow, version: ArtifactVersi
   const reader = artifactR2Store();
   if (!reader || rows.some((row) => !row.blob)) return { kind: "unavailable" };
   const entries: StoredZipEntry[] = rows.map((row) => ({
-    name: row.path,
+    name: replaceForbiddenArtifactFilePathChars(row.path),
     size: row.sizeBytes,
     read: async (signal) => {
       const bytes = await reader.read(row.blob!, signal);

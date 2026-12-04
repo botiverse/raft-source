@@ -47,7 +47,7 @@ function contextBody(overrides: { agentId?: string; prompt?: { audience: "self-h
     agent: { id: overrides.agentId ?? "agent-1", name: "alice", displayName: "Alice", description: "Reviewer", runtime: "external", external: true },
     server: { id: "server-1", slug: "acme", name: "Acme" },
     credential: { capabilities: ["read", "send"] },
-    prompt: overrides.prompt === undefined ? { audience: "self-hosted-runner" as const, text: "# Raft CLI operating guide\n\nYou are \"Alice\"" } : overrides.prompt,
+    prompt: overrides.prompt === undefined ? { audience: "self-hosted-runner" as const, text: "# Raft CLI operating guide\n\nYou are \"@alice\"" } : overrides.prompt,
   };
 }
 
@@ -103,13 +103,13 @@ test("whoami on network failure prints the local context as unconfirmed and fail
   assert.equal(stdout.join("").includes("secret-token"), false);
 });
 
-test("whoami on an HTTP failure carries the server's error code", async () => {
+test("whoami on an HTTP failure is WHOAMI_FAILED with the server's sentence", async () => {
   const { io } = memoryIo();
   const ctx = contextWith(io, async () => ({ ok: false, status: 401, error: "Invalid agent credential", errorCode: "invalid_credential", data: null }));
 
   await assert.rejects(async () => whoamiCommand.handler(ctx, {}), (err: unknown) => {
     assert.ok(err instanceof CliError);
-    assert.equal(err.code, "invalid_credential");
+    assert.equal(err.code, "WHOAMI_FAILED");
     assert.match(err.message, /Invalid agent credential/);
     return true;
   });
@@ -133,7 +133,7 @@ test("whoami --prompt prints the server-rendered guide verbatim", async () => {
   await whoamiCommand.handler(ctx, { prompt: true });
 
   assert.deepEqual(stderr, []);
-  assert.equal(stdout.join(""), "# Raft CLI operating guide\n\nYou are \"Alice\"\n");
+  assert.equal(stdout.join(""), "# Raft CLI operating guide\n\nYou are \"@alice\"\n");
 });
 
 test("whoami --prompt fails explicitly for a managed agent (no server-rendered prompt)", async () => {

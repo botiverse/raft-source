@@ -5,7 +5,6 @@ import { and, eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import pg from "pg";
-import { EXTERNAL_CHANNELS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import { test } from "vitest";
 import { parkInviteRowsAfterStarts } from "../test/externalInviteFixture";
 import { getDb } from "../db/index";
@@ -14,10 +13,11 @@ import { channelConversionJobs, channelExternalInvites, channels, featureFlagRul
 import { openTestApp as startTestApp } from "../test/integration/app";
 import { acceptJointChannelInvite, acceptJointChannelInvites, archiveChannel, JointChannelArchivedError, updateChannel, createChannel, createJointChannelInvite, disconnectJointChannel, resendPendingJointChannelInvites } from "./channelService";
 import { withLockedChannelActorCapabilities, withLockedChannelActorCapability } from "../lib/channelActorPermissions";
-import { cancelChannelConversionJob, runChannelConversionJob, startChannelToJointConversion } from "./channelConversionService";
+import { cancelChannelConversionJob, ChannelConversionError, CHANNEL_CONVERSION_ONLINE_START_BUDGET_MS, finishOnlineMoveSwitch, runChannelConversionJob, runOnlineMoveJob, runOnlineSwitchedCleanupBatch, startChannelToJointConversion } from "./channelConversionService";
+import { CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, EXTERNAL_CONNECT_ONLINE_MOVE_FEATURE_FLAG_KEY } from "./featureFlagService";
+import { createMessage } from "./messageService";
 import { acceptExternalInviteAsGuest, ExternalInviteAcceptError } from "./externalInviteService";
 import { __setExternalConnectSettleBarrierForTests, advanceExternalConnect, approveServerConnectRequest, connectServerWithInvite, ExternalConnectError, requestServerConnectApproval } from "./externalInviteConnectService";
-import { setFeatureFlagKillSwitch } from "./featureFlagService";
 import { cleanJointMembershipDepartureBatch, type JointMembershipDepartureId } from "./jointMembershipDeparture";
 import { createServer } from "./serverService";
 
@@ -117,12 +117,6 @@ async function seedServer(label: string, owner?: Awaited<ReturnType<typeof seedU
   const owned = owner ?? await seedUser(`${label}-owner`);
   const server = await createServer(label, `${label}-${randomUUID().slice(0, 8)}`, owned.id);
   await getDb().update(servers).set({ plan: "pro" }).where(eq(servers.id, server.id));
-  await getDb().insert(featureFlags)
-    .values({ key: EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, randomizationUnit: "server", salt: "test", defaultEnabled: false })
-    .onConflictDoNothing();
-  await getDb().insert(featureFlagRules).values({
-    id: randomUUID(), flagKey: EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, stage: "server", priority: 0, decision: "allow", values: [server.id],
-  });
   const channel = () => createChannel(server.id, `room-${randomUUID().slice(0, 8)}`, undefined, "private", { type: "user", id: owned.id });
   return { owner: owned, server, channel };
 }
@@ -223,19 +217,6 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
       };
       const conversionJobs = (channelId: string) => getDb().select().from(channelConversionJobs).where(eq(channelConversionJobs.sourceChannelId, channelId));
       const setExpiry = (inviteId: string, at: Date) => getDb().update(channelExternalInvites).set({ expiresAt: at }).where(eq(channelExternalInvites.id, inviteId));
-      /** A connecting invite in its connection step: the conversion of `room` committed, the worker has not connected yet. */
-      const convertedAndWaiting = async (host: Host) => {
-        const room = await host.channel();
-        const connector = await seedUser("connector");
-        const target = await seedServer("target", connector);
-        const invite = await seedInvite(host, room.id, connector.email);
-        const reserved = await connectServerWithInvite(invite.token, connector.id, target.server.id);
-        assert.equal(reserved.state, "connecting");
-        if (reserved.state !== "connecting") throw new Error("expected a reservation");
-        assert.equal((await runChannelConversionJob(reserved.conversionJobId)).status, "done");
-        assert.equal((await inviteStatus(invite.id)).connectPhase, "connection");
-        return { room, connector, target, invite };
-      };
 
       // H<->T: each server connects into the other's joint channel at once,
       // both parked holding every accept lock before their invite rows. The
@@ -262,8 +243,7 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
       }
 
       // A Guest accept parked first (it holds the channel row): the
-      // reservation waits, then sees the committed Guest and, with the host's
-      // external_channels_v1 on (P3), goes ahead: the conversion carries the
+      // reservation waits, then sees the committed Guest and (P3) goes ahead: the conversion carries the
       // Guest into the joint channel (guests_present before P3).
       {
         const host = await seedServer("guest-first");
@@ -385,28 +365,6 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
         assert.equal(await advanceExternalConnect(invite.id), null, "a re-run connects nothing");
       }
 
-      // Cody 1: the worker passed the flag check and queued on T's ns-3 lock;
-      // the kill switch went on meanwhile. Under the flag's shared lock it
-      // reads the switch at the final boundary: no connection, nothing written.
-      {
-        const host = await seedServer("kill-host");
-        const { room, target, invite } = await convertedAndWaiting(host);
-        await holdServerLock3(target.server.id);
-        const attempt = settle(advanceExternalConnect(invite.id));
-        await untilBlocked(observer, 1);
-        await setFeatureFlagKillSwitch(EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, true);
-        try {
-          await release();
-          const outcome = await attempt;
-          assert.ok(outcome.ok && outcome.value === null, `worker: ${outcome.ok ? JSON.stringify(outcome.value) : String(outcome.error)}`);
-          assert.equal((await activeProjections(room.id, target.server.id)).length, 0, "connected past the kill switch");
-          const row = await inviteStatus(invite.id);
-          assert.deepEqual({ status: row.status, phase: row.connectPhase }, { status: "connecting", phase: "connection" });
-        } finally {
-          await setFeatureFlagKillSwitch(EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, false);
-        }
-      }
-
       // Cody 2: a direct connect queued on T's ns-3 lock while its invite
       // expired. The expiry is judged with the time read after the locks.
       {
@@ -429,10 +387,10 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
       }
 
       // The reservation, queued on the channel row inside its conversion
-      // start: the invite expires, or the kill switch goes on, meanwhile.
-      // Refused in both, with the job rolled back with it.
-      for (const change of ["expires", "kill switch"] as const) {
-        const host = await seedServer(`reserve-${change === "expires" ? "expiry" : "kill"}`);
+      // start: the invite expires meanwhile. Refused, with the job rolled back
+      // with it.
+      for (const change of ["expires"] as const) {
+        const host = await seedServer("reserve-expiry");
         const room = await host.channel();
         const connector = await seedUser("connector");
         const target = await seedServer("target", connector);
@@ -440,19 +398,14 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
         await holdChannelRow(room.id);
         const attempt = settle(connectServerWithInvite(invite.token, connector.id, target.server.id));
         await untilBlocked(observer, 1);
-        if (change === "expires") await setExpiry(invite.id, new Date());
-        else await setFeatureFlagKillSwitch(EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, true);
-        try {
-          await new Promise((resolve) => setTimeout(resolve, 20));
-          await release();
-          const outcome = await attempt;
-          assert.ok(!outcome.ok && outcome.error instanceof ExternalInviteAcceptError && outcome.error.code === "invalid",
-            `reserve (${change}): ${outcome.ok ? JSON.stringify(outcome.value) : String(outcome.error)}`);
-          assert.equal((await conversionJobs(room.id)).length, 0, `reserve (${change}): the conversion started`);
-          assert.equal((await inviteStatus(invite.id)).status, change === "expires" ? "expired" : "pending");
-        } finally {
-          if (change === "kill switch") await setFeatureFlagKillSwitch(EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, false);
-        }
+        await setExpiry(invite.id, new Date());
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        await release();
+        const outcome = await attempt;
+        assert.ok(!outcome.ok && outcome.error instanceof ExternalInviteAcceptError && outcome.error.code === "invalid",
+          `reserve (${change}): ${outcome.ok ? JSON.stringify(outcome.value) : String(outcome.error)}`);
+        assert.equal((await conversionJobs(room.id)).length, 0, `reserve (${change}): the conversion started`);
+        assert.equal((await inviteStatus(invite.id)).status, "expired");
       }
 
       // An approval queued on its request row (held by another session) while
@@ -671,7 +624,7 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
           open();
           const [archived, connected] = await Promise.all([archiving, connecting]);
           assert.equal(archived.ok, true, `archive first (${mode}): ${!archived.ok && String(archived.error)}`);
-          // P3 (#wg-rbac:#25): with the host's external_channels_v1 on (seedServer),
+          // P3 (#wg-rbac:#25):
           // archiving a joint channel revokes
           // its open invites as an ordinary channel's archive does, so the queued
           // connection finds the invite gone: the neutral invalid-invite answer.
@@ -837,4 +790,149 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
     }
   },
   600_000,
+);
+
+test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
+  "a connect on the online move (external_connect_online_move_v1): its whole reservation is bounded by the online start's budget against a held connecting server row or admission lock, a writer to the channel waits no longer than that, and the worker's connection and the cleanup after the switch both commit in either order",
+  async () => {
+    assert.ok(REAL_PG_URL, `${REAL_PG_URL_ENV} is required`);
+    const databaseName = `slock_external_connect_online_${process.pid}_${randomBytes(4).toString("hex")}`;
+    const admin = new pg.Client({ connectionString: REAL_PG_URL, application_name: "external-connect-online-admin" });
+    let setupPool: pg.Pool | undefined;
+    let observer: pg.Pool | undefined;
+    let holder: pg.PoolClient | undefined;
+    let app: Awaited<ReturnType<typeof startTestApp>> | undefined;
+    await admin.connect();
+    try {
+      await admin.query(`CREATE DATABASE "${databaseName}"`);
+      const testUrl = databaseUrlFor(REAL_PG_URL, databaseName);
+      setupPool = new pg.Pool({ connectionString: testUrl, application_name: "external-connect-online-setup", max: 2 });
+      await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await setupPool.end();
+      setupPool = undefined;
+      installQueryPauseHook();
+      app = await startTestApp(testUrl, 0, { humanActivityMuteFlagDefaultEnabled: true });
+      observer = new pg.Pool({ connectionString: testUrl, application_name: "external-connect-online-observer", max: 4 });
+
+      const onlineHost = async (label: string) => {
+        const host = await seedServer(label);
+        for (const key of [CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, EXTERNAL_CONNECT_ONLINE_MOVE_FEATURE_FLAG_KEY]) {
+          await getDb().insert(featureFlags).values({ key, enabled: true, defaultEnabled: false, randomizationUnit: "server", salt: key }).onConflictDoNothing();
+          await getDb().insert(featureFlagRules).values({ flagKey: key, stage: "server", decision: "allow", values: [host.server.id] });
+        }
+        const room = await host.channel();
+        await createMessage(room.id, "user", host.owner.id, "history");
+        const connector = await seedUser(`${label}-connector`);
+        const target = await seedServer(`${label}-target`, connector);
+        const invite = await seedInvite(host, room.id, connector.email);
+        return { host, room, connector, target, invite };
+      };
+      const release = async () => {
+        await holder!.query("ROLLBACK");
+        holder!.release();
+        holder = undefined;
+      };
+      const bound = CHANNEL_CONVERSION_ONLINE_START_BUDGET_MS + 1_000;
+
+      // The reservation parks behind a lock it takes under the exclusive
+      // conversion lock (the connecting server's row: lockAndCheckParties'
+      // FOR SHARE; the servers' admission lock), well past the start's work.
+      // It gives up within the online start's budget (lock_timeout), rolls
+      // everything back and answers 409 channel_conversion_online_start_busy;
+      // a writer to the channel queued on the conversion lock behind it is
+      // through by then.
+      for (const held of ["connecting server row", "admission lock"] as const) {
+        const w = await onlineHost(`online-${held === "admission lock" ? "adm" : "row"}`);
+        holder = await observer.connect();
+        await holder.query("BEGIN");
+        if (held === "connecting server row") await holder.query("SELECT id FROM servers WHERE id = $1 FOR UPDATE", [w.target.server.id]);
+        else await holder.query("SELECT pg_advisory_xact_lock($1, 8)", [parseInt(w.target.server.id.replace(/-/g, "").slice(0, 8), 16) | 0]);
+        const startedAt = Date.now();
+        const reserving = settle(connectServerWithInvite(w.invite.token, w.connector.id, w.target.server.id));
+        await untilBlocked(observer, 1);
+        const writerAt = Date.now();
+        const writing = settle(createMessage(w.room.id, "user", w.host.owner.id, "while reserving"));
+        // Never waits for the holder: a reservation that is not bounded fails here instead of hanging.
+        const unbounded = sleep(2 * bound).then(() => ({ ok: false as const, error: new Error("the reservation was not bounded") }));
+        const reserved = await Promise.race([reserving, unbounded]);
+        const reserveMs = Date.now() - startedAt;
+        const wrote = await Promise.race([writing, unbounded]);
+        const writerMs = Date.now() - writerAt;
+        await release();
+        await Promise.all([reserving, writing]);
+        assert.equal(reserved.ok, false, `${held}: refused`);
+        assert.ok(!reserved.ok && reserved.error instanceof ChannelConversionError && reserved.error.code === "channel_conversion_online_start_busy", `${held}: ${!reserved.ok && String(reserved.error)}`);
+        assert.ok(reserveMs < bound, `${held}: the reservation gave up within its budget (${reserveMs}ms)`);
+        assert.equal(wrote.ok, true, `${held}: the writer committed: ${!wrote.ok && String(wrote.error)}`);
+        assert.ok(writerMs < bound, `${held}: the writer waited no longer than the bound (${writerMs}ms)`);
+        const row = await inviteStatus(w.invite.id);
+        assert.deepEqual({ status: row.status, job: row.connectConversionJobId }, { status: "pending", job: null }, `${held}: nothing reserved`);
+        assert.deepEqual(await getDb().select().from(channelConversionJobs).where(eq(channelConversionJobs.sourceChannelId, w.room.id)), [], `${held}: no job`);
+        // Nothing left behind: the next connect goes through, online.
+        const again = await connectServerWithInvite(w.invite.token, w.connector.id, w.target.server.id);
+        assert.equal(again.state, "connecting");
+        const [job] = await getDb().select().from(channelConversionJobs).where(eq(channelConversionJobs.sourceChannelId, w.room.id));
+        assert.ok(job && ["online_prepare_threads", "online_move", "online_moved"].includes(job.phase), `${held}: online (${job?.phase})`);
+      }
+
+      // The worker's connection (connectJointChannel, J then the invite row)
+      // and a cleanup batch after the switch (the conversion lock shared, the
+      // job row, then J) on the same joint, each parked holding J while the
+      // other runs: no deadlock, both commit (a cleanup batch that gives up
+      // its lock wait is busy and the next one commits).
+      for (const first of ["cleanup", "connection"] as const) {
+        const w = await onlineHost(`online-${first}`);
+        assert.equal((await connectServerWithInvite(w.invite.token, w.connector.id, w.target.server.id)).state, "connecting");
+        const [job] = await getDb().select().from(channelConversionJobs).where(eq(channelConversionJobs.sourceChannelId, w.room.id));
+        for (let i = 0; i < 10 && (await getDb().select().from(channelConversionJobs).where(eq(channelConversionJobs.id, job!.id)))[0]!.phase !== "online_moved"; i += 1) {
+          await runOnlineMoveJob(job!.id, { stopBefore: "switch" });
+        }
+        assert.equal(await finishOnlineMoveSwitch(job!.id), "switched");
+        assert.equal((await inviteStatus(w.invite.id)).connectPhase, "connection", "handed off in the switch");
+        const pause = first === "cleanup"
+          ? pauseQuery((text, values) => text.startsWith('update "channel_conversion_jobs"') && values.includes(job!.id))
+          : pauseQuery((text, values) => text.startsWith('update "channel_external_invites"') && values.includes(w.invite.id) && values.includes("accepted"));
+        try {
+          const firstRun = first === "cleanup" ? settle(runOnlineSwitchedCleanupBatch(job!.id)) : settle(advanceExternalConnect(w.invite.id));
+          await pause.atPause;
+          const secondRun = first === "cleanup" ? settle(advanceExternalConnect(w.invite.id)) : settle(runOnlineSwitchedCleanupBatch(job!.id));
+          await Promise.race([secondRun, sleep(300)]);
+          pause.release();
+          const [one, two] = await Promise.all([firstRun, secondRun]);
+          for (const [label, result] of [["first", one], ["second", two]] as const) {
+            assert.equal(result.ok, true, `${first} first, ${label}: ${!result.ok && String(result.error)}`);
+            if (result.ok && result.value && typeof result.value === "object" && "kind" in result.value) {
+              assert.ok(["cleaned", "done", "busy"].includes(String(result.value.kind)), `${first} first, cleanup ${label}: ${JSON.stringify(result.value)}`);
+              assert.notEqual(String((result.value as { error?: { code?: string } }).error?.code), "40P01");
+            }
+          }
+        } finally {
+          pause.restore();
+        }
+        for (let i = 0; i < 5 && (await getDb().select().from(channelConversionJobs).where(eq(channelConversionJobs.id, job!.id)))[0]!.status !== "done"; i += 1) {
+          await runOnlineSwitchedCleanupBatch(job!.id);
+        }
+        if ((await inviteStatus(w.invite.id)).status !== "accepted") {
+          await getDb().update(channelExternalInvites).set({ connectNextAttemptAt: null }).where(eq(channelExternalInvites.id, w.invite.id));
+          await advanceExternalConnect(w.invite.id);
+        }
+        const [done] = await getDb().select().from(channelConversionJobs).where(eq(channelConversionJobs.id, job!.id));
+        assert.equal(done!.status, "done", `${first} first: the cleanup committed`);
+        assert.equal((await inviteStatus(w.invite.id)).status, "accepted", `${first} first: the connection committed`);
+        assert.equal((await activeProjections(w.room.id, w.target.server.id)).length, 1);
+      }
+    } finally {
+      if (holder) {
+        await holder.query("ROLLBACK").catch(() => {});
+        holder.release();
+      }
+      pg.Client.prototype.query = originalClientQuery;
+      if (app) await app.close();
+      if (observer) await observer.end();
+      if (setupPool) await setupPool.end();
+      await admin.query(`DROP DATABASE IF EXISTS "${databaseName}"`).catch(() => {});
+      await admin.end();
+    }
+  },
+  300_000,
 );

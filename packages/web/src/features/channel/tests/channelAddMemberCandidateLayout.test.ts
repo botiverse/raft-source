@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import "../../../../tests/helpers/domSetup";
 import { createElement } from "react";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import api from "../../../api/client";
 import { ChannelMembers } from "../ChannelMembers";
 import type { Agent } from "../../../store/agentStore";
@@ -9,6 +10,8 @@ import { useAgentStore } from "../../../store/agentStore";
 import { useAuthStore } from "../../../store/authStore";
 import type { Channel } from "../../../store/channelStore";
 import { useChannelStore } from "../../../store/channelStore";
+import { useChannelAuthorityStore, writeChannelAuthorityAnswers } from "../../../store/channelAuthorityStore";
+import { nextPatchSeq } from "../../../store/channelDomain";
 import type { Server, ServerMember } from "../../../store/serverStore";
 import { useServerStore } from "../../../store/serverStore";
 import {
@@ -46,10 +49,15 @@ function makeChannel(): Channel {
     type: "channel",
     createdAt: "2026-07-08T00:00:00.000Z",
     joined: true,
-    channelCapabilities: { addChannelMembers: true },
     activityMuteSupported: false,
   };
 }
+
+// The viewer's authority on channel-1, as the per-viewer read answered it.
+beforeEach(() => {
+  useChannelAuthorityStore.setState({ byChannel: {} });
+  writeChannelAuthorityAnswers([{ id: "channel-1", channelCapabilities: { addChannelMembers: true } }], nextPatchSeq());
+});
 
 function makeAgent(overrides: Partial<Agent>): Agent {
   return {
@@ -172,7 +180,7 @@ function getCandidateRow(label: string) {
 
 /** The row's description lines, in order. */
 function descriptionLines(row: HTMLElement) {
-  return [...row.querySelectorAll<HTMLElement>("[data-slot=choice-list-description]")];
+  return [...row.querySelectorAll<HTMLElement>("[data-slot=choice-list-meta]")];
 }
 
 afterEach(() => {
@@ -359,3 +367,61 @@ test("channel add-member: a Guest is offered only in its bound channel, and stil
   assert.ok(screen.queryByRole("checkbox", { name: "Visiting Guest" }) === null, "a Guest bound elsewhere is not offered");
   assert.ok(screen.queryByRole("checkbox", { name: "Seated Guest" }) === null, "a member is not offered again");
 });
+
+// cindyz, #triage:#619: the row opens a dialog to choose how the agent is
+// made, not a menu; each way is a row that opens its create dialog at once
+// ("每个选择直接是入口"), with no radio and no Next.
+async function openCreateAgentChooser() {
+  const channel = seedAddMemberCandidates();
+  // A Router: the create dialogs navigate.
+  render(
+    createElement(MemoryRouter, null,
+      createElement(TestIntlProvider, null,
+        createElement(ChannelMembers, { channelId: channel.id, presentation: "page" }),
+      ),
+    ),
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Add member" }));
+  fireEvent.click(await screen.findByTestId("add-member-create-agent-entry"));
+  return screen.findByRole("dialog", { name: "Add agent" });
+}
+
+test("channel add-member: the Create agent row opens a dialog whose ways are buttons, with no Next", async () => {
+  const chooser = await openCreateAgentChooser();
+  const hosted = within(chooser).getByRole("button", { name: /^Create agent/ });
+  const external = within(chooser).getByRole("button", { name: /^Connect external agent/ });
+  assert.ok(hosted.textContent?.includes("Runs on your computer or cloud"));
+  assert.ok(external.textContent?.includes("Runs elsewhere, connects to Raft"));
+  assert.ok(screen.queryByTestId("add-member-create-agent-menu") === null, "no menu");
+  assert.ok(within(chooser).queryAllByRole("radio").length === 0, "no radio");
+  assert.ok(within(chooser).queryByRole("button", { name: "Next" }) === null, "no Next");
+});
+
+test("channel add-member: clicking Create agent in the chooser opens the Create agent dialog", async () => {
+  const chooser = await openCreateAgentChooser();
+  fireEvent.click(within(chooser).getByRole("button", { name: /^Create agent/ }));
+  await screen.findByRole("dialog", { name: "Create agent" }, { timeout: 5000 });
+  assert.ok(screen.queryByRole("dialog", { name: "Add agent" }) === null, "the chooser closed");
+  assert.ok(screen.queryByRole("dialog", { name: "Connect an external agent" }) === null, "not open");
+});
+
+test("channel add-member: clicking Connect an external agent in the chooser opens the external agent dialog", async () => {
+  const chooser = await openCreateAgentChooser();
+  fireEvent.click(within(chooser).getByRole("button", { name: /^Connect external agent/ }));
+  await screen.findByRole("dialog", { name: "Connect an external agent" }, { timeout: 5000 });
+  assert.ok(screen.queryByRole("dialog", { name: "Add agent" }) === null, "the chooser closed");
+  assert.ok(screen.queryByRole("dialog", { name: "Create agent" }) === null, "not open");
+});
+
+// Kirby, #triage:#619 (dialog.md › Accessibility): the chooser is gone when a
+// create dialog closes, so focus goes back to the row that opened it all.
+for (const [way, title] of [[/^Create agent/, "Create agent"], [/^Connect external agent/, "Connect an external agent"]] as const) {
+  test(`channel add-member: closing the ${title} dialog opened from the chooser puts focus back on the Add agent row`, async () => {
+    const chooser = await openCreateAgentChooser();
+    fireEvent.click(within(chooser).getByRole("button", { name: way }));
+    const dialog = await screen.findByRole("dialog", { name: title }, { timeout: 5000 });
+    fireEvent.click(within(dialog).getAllByRole("button", { name: "Close" })[0]!);
+    const entry = screen.getByTestId("add-member-create-agent-entry");
+    await waitFor(() => assert.ok(document.activeElement === entry, `focus is on ${document.activeElement?.outerHTML.slice(0, 120)}`));
+  });
+}

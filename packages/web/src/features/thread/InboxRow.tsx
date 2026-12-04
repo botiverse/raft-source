@@ -14,7 +14,7 @@ import { useMessageStore } from "../../store/messageStore";
 import { useChannelStore } from "../../store/channelStore";
 import { findStoredChannel } from "../../store/storedChannel";
 import { useLoungeAgentId } from "../../store/useStoredChannel";
-import { useLoungeTitle } from "../../components/agent/agentLounge";
+import { useLoungeRefName, useLoungeTitle } from "../../components/agent/agentLounge";
 import type { Channel } from "../../store/channelStore";
 import { useAgentStore, useAppBotAgent } from "../../store/agentStore";
 import { useAuthStore } from "../../store/authStore";
@@ -22,10 +22,11 @@ import { useServerStore } from "../../store/serverStore";
 import { useActorFallback } from "../../store/localTables/useActorFallback";
 import { useTaskMetadataForMessage } from "../../store/taskStore";
 import type { TaskStatus } from "../../store/taskStore";
-import { StatusBadge } from "../../components/task/StatusBadge";
 import { TASK_STATUS_UI, toRuiTaskStatus } from "../../components/task/taskStatusUi";
 import { resolveMessageSenderMemberFromList } from "../../utils/messageSenderMember";
+import { extractQuoteReplyPreviewText, stripQuoteReplyRefsForPreview } from "@botiverse/raft-shared";
 import InlineMarkdownPreview from "../../components/markdown/InlineMarkdownPreview";
+import { messageCardFallbackText } from "../../utils/messageCardFallbackText";
 import AvatarSlot from "../../components/ui/AvatarSlot";
 import { ConversationAvatar } from "../../components/thread/ConversationAvatar";
 import AppBadge from "../../components/agent/AppBadge";
@@ -41,8 +42,12 @@ import { useTaskConversationTask } from "../../components/task/useTaskConversati
 import { ActivityRowTime } from "./ActivityRowTime";
 import { inboxItemTime } from "./activityDayGroups";
 import { InboxRowDone } from "./InboxRowDone";
+import { TaskWaitingStatus } from "./TaskWaitingStatus";
+import { shownTaskWaiting } from "../../utils/taskWaiting";
+import { trackActivityAction } from "../../analytics/entries";
 import { SWIPE_DONE_BUTTON_CLASS, SWIPE_LAYER_CLASS, SWIPE_QUIET_BUTTON_CLASS, SWIPE_ROW_CLASS, SWIPE_START_BUTTON_CLASS, SWIPE_START_LABEL_CLASS, SWIPE_START_LAYER_CLASS, UNREAD_BODY_CLASS, activityMentionsOnly, asThreadItem, itemKey, itemUnreadCount, useMergedRowRef } from "./inboxRowShared";
 import type { RowSwipeProps } from "./inboxRowShared";
+import { LONG_PRESS_OWNER_PROPS } from "../../lib/longPressOwner";
 
 // A row out of view is not laid out or painted (content-visibility: auto),
 // sized by its remembered height. Only once it has been laid out for real
@@ -83,9 +88,16 @@ function renderActivityPreview(markdown: string, query: string, retractedLine?: 
   if (retractedLine) {
     return <span className="text-foreground-hint" data-testid="activity-preview-retracted">{retractedLine}</span>;
   }
-  return query.trim()
-    ? highlightActivitySearchText(markdown, query)
-    : <InlineMarkdownPreview markdown={markdown} />;
+  const needle = query.trim();
+  if (!needle) {
+    return <InlineMarkdownPreview markdown={markdown} />;
+  }
+  const fallbackCleaned = messageCardFallbackText(markdown);
+  const replyPreview = extractQuoteReplyPreviewText(fallbackCleaned);
+  const text = replyPreview.toLocaleLowerCase().includes(needle.toLocaleLowerCase())
+    ? replyPreview
+    : stripQuoteReplyRefsForPreview(fallbackCleaned);
+  return highlightActivitySearchText(text, query);
 }
 
 const NO_CHANNELS: Channel[] = [];
@@ -94,12 +106,10 @@ function findRow(list: Channel[] | undefined, id: string | null | undefined): Ch
   return id ? list?.find((c) => c.id === id) : undefined;
 }
 
-function InboxRowImpl({ item, filter, searchQuery, taskV2, onOpen, onDone, swipe: rowSwipe, onContextMenu, onLongPress, focused, active, located, focusRef }: {
+function InboxRowImpl({ item, filter, searchQuery, onOpen, onDone, swipe: rowSwipe, onContextMenu, onLongPress, focused, active, located, focusRef }: {
   item: ConversationInboxItem;
   filter: InboxFilter;
   searchQuery: string;
-  /** Task v2 is on for this server: Activity shows no task numbers (raft-design raft-chat, "The bell and Activity"). */
-  taskV2: boolean;
   onOpen: (e: React.MouseEvent | ReactKeyboardEvent, item: InboxItem) => void;
   onDone: (item: InboxItem) => void;
   /** A phone: the row's actions are the buttons its swipes uncover (left: Done and the rest; right: Read or Unread), and its press-and-hold menu, with no button shown in the row. */
@@ -155,10 +165,9 @@ function InboxRowImpl({ item, filter, searchQuery, taskV2, onOpen, onDone, swipe
   // its agent's Lounge. The Lounge is in neither list above: the store's
   // Lounge slice, or the agent DM row that carries it, says whose it is.
   const rowLoungeAgentId = useLoungeAgentId(item.kind === "dm" ? null : rowConversationId);
-  const rowLoungeTitle = useLoungeTitle(
-    rowLoungeAgentId,
-    item.kind === "thread" ? item.parentChannelName : item.channelName,
-  );
+  const rowLoungeTitle = useLoungeTitle(rowLoungeAgentId);
+  // A task in a Lounge is addressed `lounge:@agent:#7`, by its agent's current name.
+  const taskLoungeAgentName = useLoungeRefName(taskConversation?.parentChannelId ?? null);
   const channelLabel = rowLoungeTitle ?? itemFilterChannelLabel(item, channels, dmChannels);
   const titleLabel = (() => {
     if (item.kind === "thread") return null;
@@ -250,10 +259,11 @@ function InboxRowImpl({ item, filter, searchQuery, taskV2, onOpen, onDone, swipe
         channelName: taskConversation.parentChannelName,
         channelType: taskConversation.parentChannelType,
         dmPeerName: dmPeer?.peerName ?? null,
+        loungeAgentName: taskLoungeAgentName,
       })
       : null;
     const title = threadItem.taskTitle?.trim() || taskConversation.parentMessagePreview?.trim() || null;
-    const noTitle = title === null && taskV2
+    const noTitle = title === null
       ? formatMessage({ id: "activity.list.taskFallbackTitle" }, { channel: channelLabel })
       : null;
     return { ref, title, noTitle };
@@ -294,8 +304,8 @@ function InboxRowImpl({ item, filter, searchQuery, taskV2, onOpen, onDone, swipe
   const rowChannelType: Channel["type"] = item.kind === "thread" ? item.parentChannelType : item.channelType;
   const rowChannel = findStoredChannel({ channels, dmChannels, loungeChannels }, rowConversationId);
   // A task row's title is the task's own title. The body line names where it
-  // is, like a thread row's channel: `#channel`, or with task v2 off its
-  // address (`#channel:#7`).
+  // is, like a thread row's channel: `#channel`. Activity shows no task
+  // numbers (raft-design raft-chat, "The bell and Activity").
   const listPrimaryContent = taskConversationParts
     ? <span data-testid="conversation-card-task-title">{highlightActivitySearchText(taskConversationParts.title ?? taskConversationParts.noTitle ?? taskConversationParts.ref ?? "", searchQuery)}</span>
     : primaryContent;
@@ -312,17 +322,19 @@ function InboxRowImpl({ item, filter, searchQuery, taskV2, onOpen, onDone, swipe
     ? dmChannels.find((c) => c.id === item.parentChannelId) ?? null
     : null;
   const subtitleContent = item.kind === "thread" ? channelLabel : null;
-  const taskRefInBody = !taskV2 && taskConversationParts?.title ? taskConversationParts.ref : null;
   // Words standing in for the title already say the channel.
-  const channelInBody = !!subtitleContent && (!taskConversation || (taskV2 && !taskConversationParts?.noTitle));
+  const channelInBody = !!subtitleContent && (!taskConversation || !taskConversationParts?.noTitle);
   const taskStatus = (threadItem?.taskStatus ?? null) as TaskStatus | null;
-  // A legacy task's thread: its number stays beside the title without task v2,
-  // where the badge is also the row's only sign of the status; with task v2 on
-  // the number goes and the status moves to the marks, as a task's own row's.
+  // A legacy task's thread shows no number: its status is in the marks, as a
+  // task's own row's.
   const legacyTaskRow = !taskConversation && threadItem?.taskNumber != null && taskStatus !== null;
-  const legacyTaskNumberBadge = legacyTaskRow && !taskV2;
-  const statusInMarks = taskStatus !== null && (taskConversation !== null || (legacyTaskRow && taskV2));
+  const statusInMarks = taskStatus !== null && (taskConversation !== null || legacyTaskRow);
   const rowTime = inboxItemTime(item);
+  // "Waiting on you" (utils/taskWaiting.ts): the row's served state, while
+  // the live task still waits on the person, said by the status chip. State,
+  // not activity: it changes nothing else on the row (place, time, preview,
+  // unread).
+  const taskWaiting = taskConversation ? shownTaskWaiting(taskConversation.waiting, conversationTask, currentUser?.id) : null;
   const bodyContent = hasActivityPreview ? (
     <>
       {activitySenderLabel ? <InboxItemSender>{activitySenderLabel}: </InboxItemSender> : null}
@@ -375,7 +387,11 @@ function InboxRowImpl({ item, filter, searchQuery, taskV2, onOpen, onDone, swipe
   const bodyId = useId();
   const statusId = useId();
   const timeId = useId();
-  const handleLongPress = useCallback((coords: LongPressCoords) => onLongPress(coords, item), [item, onLongPress]);
+  // The row's menu opening (activity_action_selected open_menu, row_menu): a long press or a right-click.
+  const handleLongPress = useCallback((coords: LongPressCoords) => {
+    trackActivityAction("open_menu", "row_menu");
+    onLongPress(coords, item);
+  }, [item, onLongPress]);
   const longPress = useLongPress(handleLongPress);
   const longPressSuppressClickRef = longPress.suppressClickRef;
   const { onTouchStart: handleTouchStart, onTouchMove: handleTouchMove, onTouchEnd: handleTouchEnd, onTouchCancel: handleTouchCancel } = longPress;
@@ -394,7 +410,11 @@ function InboxRowImpl({ item, filter, searchQuery, taskV2, onOpen, onDone, swipe
     event.preventDefault();
     onOpen(event, item);
   }, [item, onOpen]);
-  const handleContextMenu = useCallback((event: React.MouseEvent) => onContextMenu(event, item), [item, onContextMenu]);
+  const handleContextMenu = useCallback((event: React.MouseEvent) => {
+    // Android Chrome also fires contextmenu after a long press that already opened (and recorded) the menu.
+    if (!longPressSuppressClickRef.current) trackActivityAction("open_menu", "row_menu");
+    onContextMenu(event, item);
+  }, [item, longPressSuppressClickRef, onContextMenu]);
   const handleDone = useCallback(() => onDone(item), [item, onDone]);
   // On a phone the row swipes left to uncover its buttons (raft-design
   // #785): Done, then Unfollow on a followed thread or Mute on a joined
@@ -455,6 +475,8 @@ function InboxRowImpl({ item, filter, searchQuery, taskV2, onOpen, onDone, swipe
     onTouchMove: handleTouchMove,
     onTouchEnd: handleTouchEnd,
     onTouchCancel: handleTouchCancel,
+    // The hold is the row's menu: the tooltips inside leave it alone (DS Tooltip › Touch screens).
+    ...LONG_PRESS_OWNER_PROPS,
     ...(swipeEnabled ? swipe.handlers : {}),
     // The open row closes on a press elsewhere (the list's listener, below):
     // while it is open it is an outside-press layer, so a host with native
@@ -476,10 +498,8 @@ function InboxRowImpl({ item, filter, searchQuery, taskV2, onOpen, onDone, swipe
   // its tooltip keeps the action's name. A thread's name is its channel, so
   // a thread row's button is also described by the row's title (its parent
   // message), which tells apart two threads in one channel.
-  // With task v2 on the row shows no number, so its button doesn't name one.
-  const doneTaskName = taskV2
-    ? taskConversationParts?.title ?? taskConversationParts?.noTitle ?? taskConversationParts?.ref ?? null
-    : taskConversationParts?.ref ?? null;
+  // The row shows no task number, so its button doesn't name one.
+  const doneTaskName = taskConversationParts?.title ?? taskConversationParts?.noTitle ?? taskConversationParts?.ref ?? null;
   const doneLabel = doneTaskName
     ? formatMessage({ id: "thread.row.markRowAsDone" }, { conversation: doneTaskName })
     : item.kind === "thread"
@@ -587,8 +607,8 @@ function InboxRowImpl({ item, filter, searchQuery, taskV2, onOpen, onDone, swipe
           {/* With a badge after it the title only takes the room it needs, so
               the badge sits right after the words; a long title truncates on
               one line (the inner span), with no gap before the badge. */}
-          <InboxItemTitle id={titleId} data-testid="conversation-card-primary" className={dmAppBot || legacyTaskNumberBadge ? "flex-initial" : undefined}>
-            {dmAppBot || legacyTaskNumberBadge ? <span className="block truncate">{listPrimaryContent}</span> : listPrimaryContent}
+          <InboxItemTitle id={titleId} data-testid="conversation-card-primary" className={dmAppBot ? "flex-initial" : undefined}>
+            {dmAppBot ? <span className="block truncate">{listPrimaryContent}</span> : listPrimaryContent}
           </InboxItemTitle>
           {dmAppBot && titleLabel ? (
             // The row's text lets the pointer through to its trigger; the
@@ -597,30 +617,13 @@ function InboxRowImpl({ item, filter, searchQuery, taskV2, onOpen, onDone, swipe
               <AppBadge className="shrink-0" appName={dmAppBot.managedByApp?.name} botName={titleLabel} />
             </InboxItemHoverTarget>
           ) : null}
-          {legacyTaskNumberBadge && taskStatus !== null ? (
-            <StatusBadge
-              status={taskStatus}
-              size="sm"
-              className="shrink-0"
-              data-testid="conversation-card-task-badge"
-            >
-              {formatMessage({ id: "activity.list.taskNumber" }, { number: threadItem?.taskNumber })}
-            </StatusBadge>
-          ) : null}
           <ActivityRowTime at={rowTime} wordsId={timeId} />
         </InboxItemHeading>
         <InboxItemLine>
           <InboxItemBody id={bodyId} className={UNREAD_BODY_CLASS} data-testid="conversation-card-body">
             {/* A thread's title is its parent message, so the body names the
                 channel. So does a task's, whose title is the task's own. */}
-            {taskRefInBody ? (
-              <span className="mr-1" data-testid="conversation-card-task-ref">
-                {formatMessage(
-                  { id: "activity.list.threadChannel" },
-                  { channel: highlightActivitySearchText(taskRefInBody, searchQuery) },
-                )}
-              </span>
-            ) : channelInBody ? (
+            {channelInBody ? (
               // A DM thread's face says the peer; screen readers still hear it.
               <span className={threadDmChannel ? "sr-only" : "mr-1"} data-testid="conversation-card-subtitle">
                 {formatMessage({ id: "activity.list.threadChannel" }, { channel: subtitleContent })}
@@ -629,7 +632,15 @@ function InboxRowImpl({ item, filter, searchQuery, taskV2, onOpen, onDone, swipe
             {dmChannel && senderId === dmChannel.peerId && !senderDelegatedBy && hasActivityPreview ? renderActivityPreview(activityPreview, searchQuery, activityRetracted ? retractedLine : undefined) : listBodyContent}
           </InboxItemBody>
           <InboxItemMarks data-testid="conversation-card-marks">
-            {statusInMarks && taskStatus !== null ? (
+            {statusInMarks && taskStatus !== null && taskWaiting ? (
+              // Waiting on the reader: the same chip says so, in the status's colour.
+              <TaskWaitingStatus
+                id={statusId}
+                waiting={taskWaiting}
+                status={taskStatus}
+                statusLabel={formatMessage({ id: TASK_STATUS_UI[taskStatus]?.labelId ?? "task.status.todo" })}
+              />
+            ) : statusInMarks && taskStatus !== null ? (
               // A task's state ends the excerpt's line, before the unread count,
               // so it never takes room from the title. Under a 360px row it is
               // its pixel, with the word in a tooltip and in the row's name.

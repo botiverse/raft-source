@@ -8,7 +8,9 @@ import { useMediaQuery } from "./effectPrimitives";
 // itself (Raft DS › Navigation › Refreshing, stdrc 2026-10-23): Saved, search
 // results once a search is showing, a conversation's files. Never on a page
 // fed by realtime updates (messages, Home, Activity, Tasks, Members,
-// Computers): those stay current on their own.
+// Computers): those stay current on their own. A Computer's own page pulls
+// only to read its agent workspaces, the one part of it that doesn't update
+// itself (#587 site 7).
 //
 // raft-ui's hook already answers a finger only; this also keeps it to phone
 // widths, so a touch laptop or a tablet's desktop layout never gets it, and

@@ -17,7 +17,9 @@ import { parseArgs } from "node:util";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { cliArgs } from "./args";
-import { vitalsInitScript } from "./vitals";
+import { withCdpTimeouts } from "./cdp";
+import { type RawLoafEntry, loafObserverInitScript, mergeLoafSummaries, summarizeLoaf } from "./loaf";
+import { normalizeSoftNavVitals, normalizeVitalsAttribution, summarizeLcpAttribution, vitalsCollectorHook, vitalsInitScript } from "./vitals";
 import { type LoadMetrics, type PageRunRow, toPageRunRows } from "./pageRuns";
 import { writeFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
@@ -75,15 +77,10 @@ type Arm = "on" | "off";
 /** One measured load (fields documented on LoadMetrics). */
 type RunMetrics = LoadMetrics;
 
-// Playwright wraps an init script in a function, so the IIFE's \`var webVitals\` is scoped to it, not global: the hook
+// Playwright wraps an init script in a function, so the IIFE's `var webVitals` is scoped to it, not global: the hook
 // must stay in the same script (joined after a newline: the IIFE ends with a sourceMappingURL line comment).
-const VITALS_HOOK = `;(() => {
-  const v = (window.__perfVitals = {});
-  const keep = (name) => (m) => { v[name] = m.value; };
-  const all = { reportAllChanges: true };
-  webVitals.onLCP(keep("lcp"), all); webVitals.onCLS(keep("cls"), all); webVitals.onFCP(keep("fcp"), all);
-  webVitals.onTTFB(keep("ttfb"), all); webVitals.onINP(keep("inp"), all);
-})();`;
+// Combines web-vitals v6 attribution + soft-nav isolation with Chrome's Long Animation Frame (LoAF) observer.
+const VITALS_HOOK = `${vitalsCollectorHook({ includeInp: true, reportSoftNavs: true })}\n${loafObserverInitScript()}`;
 const toolVersion = (): string => JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 
 class MeasureError extends Error {}
@@ -269,7 +266,7 @@ async function main(): Promise<number> {
     try {
       await page.addInitScript(countBootFetches);
       await page.addInitScript({ content: vitalsScript });
-      const cdp = await context.newCDPSession(page);
+      const cdp = withCdpTimeouts(await context.newCDPSession(page));
       await cdp.send("Network.enable");
       await cdp.send("Network.setCacheDisabled", { cacheDisabled: cacheOff });
       // When comparing boot-prefetch arms, both arms pause the document's response at the same point (only the off arm's
@@ -331,7 +328,14 @@ async function main(): Promise<number> {
       // The boot timing event goes up with the next trace batch; wait for it, within bootTimingWait.
       for (let waited = settle; contentMs == null && waited < bootTimingWait; waited += 500) await page.waitForTimeout(500);
       const read = await page.evaluate(() => {
-        const w = window as unknown as { __perfVitals?: Record<string, number>; __perfBootFetches?: number };
+        const w = window as unknown as {
+          __perfVitals?: Record<string, number>;
+          __perfVitalsAttribution?: unknown;
+          __perfSoftNavs?: unknown;
+          __perfLoafEntries?: RawLoafEntry[];
+          __perfLoafSupported?: boolean;
+          __perfBootFetches?: number;
+        };
         const messages = performance
           .getEntriesByType("resource")
           .find((r) => /\/api\/messages\/channel\//.test(r.name)) as PerformanceResourceTiming | undefined;
@@ -342,10 +346,22 @@ async function main(): Promise<number> {
         } catch {
           /* no identity: rows carry nulls */
         }
-        return { vitals: w.__perfVitals ?? {}, release, messagesFetched: messages ? messages.responseEnd : null, bootReads: w.__perfBootFetches ?? 0 };
+        return {
+          vitals: w.__perfVitals ?? {},
+          vitalsAttribution: w.__perfVitalsAttribution ?? null,
+          softNavs: w.__perfSoftNavs ?? null,
+          loafEntries: w.__perfLoafEntries ?? [],
+          loafSupported: Boolean(w.__perfLoafSupported),
+          release,
+          messagesFetched: messages ? messages.responseEnd : null,
+          bootReads: w.__perfBootFetches ?? 0,
+        };
       });
       const ms = (x: number | undefined) => (x == null ? null : Math.round(x));
       pageEnv ??= read.release.deploymentEnvironment;
+      const loaf = read.loafSupported ? summarizeLoaf(read.loafEntries, { startMs: 0, endMs: contentMs ?? null }) : null;
+      const vitalsAttribution = normalizeVitalsAttribution(read.vitalsAttribution);
+      const softNavs = normalizeSoftNavVitals(read.softNavs);
       return {
         arm,
         contentMs,
@@ -362,6 +378,9 @@ async function main(): Promise<number> {
         status5xx,
         scriptBytes,
         ...(serverTimingMs != null ? { serverTimingMs } : {}),
+        ...(loaf ? { loaf } : {}),
+        ...(vitalsAttribution ? { vitalsAttribution } : {}),
+        ...(softNavs.length ? { softNavs } : {}),
       };
     } finally {
       await page.close().catch(() => {});
@@ -506,6 +525,16 @@ async function main(): Promise<number> {
     confidence: verdictMetrics ? (["too-few", "open", "settled"] as const).find((level) => Object.values(verdictMetrics).some((m) => m.confidence === level)) ?? null : null,
     metrics: verdictMetrics,
     informational: info,
+    attribution: {
+      lcp: {
+        on: summarizeLcpAttribution(results.on.map((r) => r.vitalsAttribution)),
+        off: ab === "none" ? null : summarizeLcpAttribution(results.off.map((r) => r.vitalsAttribution)),
+      },
+    },
+    loaf: {
+      on: mergeLoafSummaries(results.on.map((r) => r.loaf)),
+      off: ab === "none" ? null : mergeLoafSummaries(results.off.map((r) => r.loaf)),
+    },
     // where the browser ran and which Chromium it was: two reports compare only when `where` is the same
     browser: opened?.describe ?? null,
     // what a reader needs beside the numbers that is not a fault of the run

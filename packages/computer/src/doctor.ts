@@ -32,7 +32,9 @@ import { describeOomPolicyRequirement, readSupervisorOomPolicy } from "./externa
 import type { ServerAttachment } from "./serverState";
 import { formatServerSlugDisplay, listServerAttachments } from "./serverState";
 import { applySelfMachineId } from "./machineIdBackfill";
-import { hasUnlinkedComputerHandshake, readRunnerLogTail } from "./internal/runner-log-diagnostics";
+import { deletedServerAdvice, readTerminalUnlinked } from "./health";
+import { hasDeletedServerHandshake, hasUnlinkedComputerHandshake, readRunnerLogTail } from "./internal/runner-log-diagnostics";
+import { describeLocalComputerHistory, readLocalComputerHistory, readPriorServerConnection, terminalMarkerFacts, terminalReasonText } from "./localHistory";
 
 // The CLI presenters (`runDoctor` / `runDoctorMigrationDetails`) live in
 // doctorCli.ts (decycle R0, #wg-raft-computer:18ab6541). The pure check
@@ -169,12 +171,25 @@ function notConnectedAdvice(server: ServerStatusRow, label: string, serviceRunni
 async function runnerDetail(slockHome: string, server: ServerStatusRow, serviceRunning: boolean): Promise<{ ok: boolean; detail: string }> {
   const logHint = `inspect ${server.serverRunnerLogPath}`;
   const label = formatServerSlugDisplay(server.serverSlug);
+  const deletedServerDetail =
+    `server rejected the Computer WebSocket as server_not_found — ${deletedServerAdvice(label)} ` +
+    `Diagnostics are in ${server.serverRunnerLogPath}`;
   if (server.health === "unlinked") {
+    const raw = await readTerminalUnlinked(slockHome, server.serverId, server.serverMachineId);
+    const marker = raw ? terminalMarkerFacts(raw) : null;
+    if (marker?.reason === "server_not_found") {
+      return { ok: false, detail: deletedServerDetail };
+    }
+    // The marker's own reason (computer_revoked, computer_machine_unlinked), not a guess.
+    const refused = marker
+      ? `server refused this Computer's key${marker.at ? ` on ${marker.at}` : ""} (${terminalReasonText(marker.reason)})`
+      : "server refused this Computer's key";
     return {
       ok: false,
       detail:
-        `server rejected the Computer WebSocket as computer_machine_unlinked — run \`raft-computer setup ${label}\` to recover/rebind, ` +
-        `then verify with \`raft-computer status ${label}\`; diagnostics are in ${server.serverRunnerLogPath}`,
+        `${refused} — don't run attach (it creates a new machine; the agents on this one don't follow). ` +
+        `If an owner or admin has approved \`raft-computer setup ${label}\` again since, run \`raft-computer restart ${label}\`; ` +
+        `otherwise ask one to approve \`raft-computer setup ${label}\` to reconnect it. Diagnostics are in ${server.serverRunnerLogPath}`,
     };
   }
   if (server.health === "degraded") {
@@ -204,6 +219,9 @@ async function runnerDetail(slockHome: string, server: ServerStatusRow, serviceR
   }
   if (!server.serverConnected) {
     const logTail = await readRunnerLogTail([server.serverRunnerLogPath]);
+    if (hasDeletedServerHandshake(logTail)) {
+      return { ok: false, detail: deletedServerDetail };
+    }
     if (hasUnlinkedComputerHandshake(logTail)) {
       return {
         ok: false,
@@ -253,13 +271,22 @@ export async function runDoctorChecks(
   const allAttachments = await listServerAttachments(slockHome);
   const attachedWithMachineKey = allAttachments.some((a) => a.apiKey.startsWith("sk_computer_"));
   const sessionUsable = report.loggedIn && !report.userSessionError;
+  // Nothing attached but traces of an earlier connection: not a new machine, attach would strand its agents.
+  const history = allAttachments.length === 0 ? await readLocalComputerHistory(slockHome).catch(() => null) : null;
+  // A selected server that is not attached but was before: its own history, the same reason not to attach it.
+  const selectedPrior = opts.serverId && !history && !allAttachments.some((a) => a.serverId === opts.serverId)
+    ? await readPriorServerConnection(slockHome, opts.serverId).catch(() => null)
+    : null;
+  const attachmentsHistory = history ?? (selectedPrior ? { servers: [selectedPrior], adoptionLogPath: null } : null);
   checks.push(
     sessionUsable
       ? { name: "user session", ok: true, detail: `logged in (user ${report.userId ?? "?"})` }
       : attachedWithMachineKey
       ? { name: "user session", ok: true, detail: "not needed (attached with this machine's key)" }
       : report.userSessionError
-      ? { name: "user session", ok: false, detail: "invalid user session file — run `raft-computer attach /<serverSlug>`" }
+      ? { name: "user session", ok: false, detail: history ? "invalid user session file (see attachments below)" : "invalid user session file — run `raft-computer attach /<serverSlug>`" }
+      : history
+      ? { name: "user session", ok: true, detail: "not needed (see attachments below)" }
       : { name: "user session", ok: false, detail: "not attached to any server — run `raft-computer attach /<serverSlug>`" },
   );
 
@@ -302,7 +329,9 @@ export async function runDoctorChecks(
     checks.push({
       name: "attachments",
       ok: false,
-      detail: opts.serverId
+      detail: attachmentsHistory
+        ? `no attachments now — ${describeLocalComputerHistory(attachmentsHistory)}`
+        : opts.serverId
         ? `no attachment found for selected server (${opts.serverId}) — run \`raft-computer attach /<serverSlug>\` for that server`
         : "no attachments — run `raft-computer attach /<serverSlug>` (e.g. `/myserver`)",
     });

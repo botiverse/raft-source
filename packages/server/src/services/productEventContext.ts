@@ -2,7 +2,8 @@
 // request (cindyz, 2026-10-14; design reviewed by Tenny in #proj-analytics).
 // Only coarse values are kept, as pipeline properties (`$` names are reserved
 // for the pipeline): browser family and major version, OS family, device type,
-// and the country CloudFront reports. The raw IP and User-Agent are never
+// and the country CloudFront reports (only through our CloudFront; during the
+// no-origin-secret transition, until #353, for every non-GA request as before). The raw IP and User-Agent are never
 // stored, logged or traced, and nothing here is taken from the client's own
 // claims. Do not add finer fields (city, screen size, language, OS version):
 // combined they start to fingerprint people (Tenny); discuss first.
@@ -12,8 +13,13 @@ import type { ACCOUNT_AGE_BUCKETS, AnnouncementClient, AnnouncementClientPlatfor
 
 export interface ProductEventContextHeaders {
   userAgent: string | undefined;
-  /** `CloudFront-Viewer-Country`: ISO 3166-1 alpha-2, set by CloudFront. */
-  country: string | undefined;
+  /**
+   * `CloudFront-Viewer-Country`: ISO 3166-1 alpha-2, set by CloudFront. Only
+   * from requestIngress (lib/requestIngress.ts), so null unless the request
+   * came through our CloudFront (carried the origin secret). TRANSITION, until
+   * #353: while no secret is configured, read as before for any non-GA request.
+   */
+  country: string | null | undefined;
   /** Not a product-event request: skip the once-per-process header note. */
   quiet?: boolean;
 }
@@ -64,7 +70,7 @@ export function productEventContext(headers: ProductEventContextHeaders): Produc
   const context: Record<string, string | number> = { $browser: browser, $os: os, $device_type: deviceType };
   if (browserVersion !== null) context.$browser_version = browserVersion;
   if (headers.country && COUNTRY.test(headers.country)) context.$country = headers.country;
-  if (!headers.quiet) noteCountryHeader(headers.country !== undefined);
+  if (!headers.quiet) noteCountryHeader(headers.country != null);
   return context;
 }
 

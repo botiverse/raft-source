@@ -412,6 +412,23 @@ export class ChildProcessRuntimeSession implements RuntimeSession {
       this.stdoutBuffer = lines.pop() || "";
       for (const line of lines) {
         if (!line.trim()) continue;
+        const controlResponse = this.driver.encodeControlResponse?.(line);
+        if (
+          controlResponse &&
+          !this.closed &&
+          !this.stopRequest &&
+          !this.exitEmitted &&
+          process.stdin &&
+          !process.stdin.destroyed &&
+          !process.stdin.writableEnded &&
+          process.stdin.writable !== false
+        ) {
+          try {
+            process.stdin.write(controlResponse + "\n");
+          } catch (err) {
+            logger.warn(`[RuntimeSession ${this.ctx.agentId}] runtime control_response stdin write failed: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
         for (const event of this.driver.parseLine(line)) {
           this.events.emit("runtime_event", event);
         }

@@ -827,7 +827,7 @@ test("move / delete: POST …/home { to: server } and DELETE, a link sent as its
   const toPublic = await artifactsMove(recording(() => { throw new Error("no request expected"); }), { artifact: "pt_abc", to: "anyone-with-link" }, { hints: "tool" });
   assert.ok(!toPublic.ok);
   assert.deepEqual([toPublic.error.code, toPublic.error.serverCode, toPublic.error.message], ["INVALID_REQUEST", "FORBIDDEN", "Only a person can turn on link sharing (anyone with the link can then open it)."]);
-  assert.equal(toPublic.error.nextAction, `Ask a person who manages it to choose "Anyone with the link" under "Who can see" in its ⋯ menu on the web. To let the whole server see it: artifacts_move({ artifact: "pt_abc", to: "server" })`);
+  assert.equal(toPublic.error.nextAction, `Ask a person who manages it to choose "Anyone with the link" under "Who can open" in its Share menu on the web. To let the whole server see it: artifacts_move({ artifact: "pt_abc", to: "server" })`);
   // `public`, the wire name of that home, is no value of `to`: refused as any other.
   for (const to of ["nowhere", "public"]) {
     const nowhere = await artifactsMove(recording(() => { throw new Error("no request expected"); }), { artifact: "pt_abc", to: to as never });

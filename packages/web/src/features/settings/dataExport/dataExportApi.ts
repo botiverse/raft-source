@@ -23,6 +23,7 @@ import type { DataExportScope, DataExportStatus, ServerDataExportSettings, Serve
 
 import api from "../../../api/client";
 import { getApiErrorResponse } from "../../../utils/apiErrorResponse";
+import { saveUrl } from "../../../utils/desktopDownloads";
 
 /** Where a kind of export is asked for, and how its downloads are named. */
 export interface DataExportMount {
@@ -95,6 +96,7 @@ export async function listDataExports(mount: DataExportMount = PERSONAL_DATA_EXP
     const contextServerIds = Array.isArray(data?.contextServerIds) ? data.contextServerIds.filter((id): id is string => typeof id === "string") : [];
     return { exports, available: data?.available === true, nextAllowedAt: typeof data?.nextAllowedAt === "string" ? data.nextAllowedAt : null, contextServerIds, closed: data?.closed === true };
   } catch (err) {
+    // refusal-ok: status only: a 404 is no data export here (route off or missing).
     if (getApiErrorResponse(err)?.status === 404) return null;
     throw err;
   }
@@ -139,7 +141,7 @@ export async function setServerMemberContextExport(serverId: string, enabled: bo
 
 /**
  * Download one volume: S3 answers a short-lived link, local disk the bytes.
- * Either way the browser saves it through a hidden link.
+ * The browser saves it through a hidden link; Raft Desktop saves a link in-app.
  */
 export async function downloadDataExportVolume(mount: DataExportMount, id: string, volume: number, fileName: string): Promise<void> {
   const { data, headers } = await api.post<Blob>(`${mount.base}/${encodeURIComponent(id)}/download`, { volume }, { headers: mount.headers, responseType: "blob" })
@@ -153,6 +155,10 @@ export async function downloadDataExportVolume(mount: DataExportMount, id: strin
     const url = typeof body.url === "string" ? new URL(body.url, window.location.href) : null;
     if (!url || !(url.protocol === "https:" || url.origin === window.location.origin)) throw new Error("data_export_download_url_invalid");
     href = url.href;
+    // A link to the store is cross-origin: Raft Desktop saves it in-app (#proj-desktop:#55) instead of handing it to
+    // the system browser; elsewhere it is the hidden link. Try again asks for a fresh link.
+    await saveUrl(href, fileName, () => void downloadDataExportVolume(mount, id, volume, fileName).catch(() => {}));
+    return;
   } else {
     href = URL.createObjectURL(data);
     revoke = true;

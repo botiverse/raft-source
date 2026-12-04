@@ -1,6 +1,7 @@
 import type { RuntimeAuthProviderConnectResult, RuntimeAuthProvidersResult } from "@botiverse/raft-shared";
 import type { MessageId } from "../../i18n/messages/en";
 import { runtimeAuthRequestError } from "../../utils/runtimeAuthClient";
+import { refusalSentenceOf } from "../../utils/apiErrorResponse";
 
 /**
  * How a provider list or connect (Qwen Code's provider key, a Pi provider's
@@ -12,6 +13,8 @@ import { runtimeAuthRequestError } from "../../utils/runtimeAuthClient";
 export interface ProviderFailure {
   messageId: MessageId;
   retryable: boolean;
+  /** A refused request's own sentence, shown instead of `messageId` (refusalSentenceOf). */
+  sentence?: string | null;
 }
 
 /** A field the server refused, by the code it answered with. */
@@ -36,17 +39,20 @@ export function providerRequestFailure(error: unknown, phase: "list" | "connect"
   const { status, code } = runtimeAuthRequestError(error);
   const field = code ? FIELD_BY_CODE[code] : undefined;
   if (field) return { field };
-  if (code === "computer_offline") return { messageId: "machine.runtimeAuth.error.computerOffline", retryable: true };
-  if (code === "computer_upgrade_required") return { messageId: "machine.runtimeAuth.provider.upgradeRequired", retryable: false };
-  if (code === "computer_not_attached") return { messageId: "machine.runtimeAuth.provider.notAttached", retryable: false };
-  if (code === "computer_timeout" || status === 504) {
+  const sentence = refusalSentenceOf(error);
+  // Listed codes decide whether trying again could help; refusal-ok: else by status (504 the
+  // Computer didn't answer in time, 429 again later, 400 the input, 403/404 not here).
+  if (code === "computer_offline") return { messageId: "machine.runtimeAuth.error.computerOffline", retryable: true, sentence };
+  if (code === "computer_upgrade_required") return { messageId: "machine.runtimeAuth.provider.upgradeRequired", retryable: false, sentence };
+  if (code === "computer_not_attached") return { messageId: "machine.runtimeAuth.provider.notAttached", retryable: false, sentence };
+  if (status === 504) {
     return { messageId: phase === "connect" ? "machine.runtimeAuth.provider.error.connectTimedOut" : "machine.runtimeAuth.provider.error.computerTimeout", retryable: true };
   }
-  if (code === "rate_limited" || status === 429) return { messageId: "machine.runtimeAuth.provider.error.rateLimited", retryable: true };
-  if (status === 400) return { messageId: "machine.runtimeAuth.provider.error.invalidInput", retryable: true };
-  if (status === 403) return { messageId: "machine.runtimeAuth.provider.error.forbidden", retryable: false };
-  if (status === 404) return { messageId: "machine.runtimeAuth.error.notFound", retryable: false };
-  return { messageId: "machine.runtimeAuth.provider.error.requestFailed", retryable: true };
+  if (status === 429) return { messageId: "machine.runtimeAuth.provider.error.rateLimited", retryable: true, sentence };
+  if (status === 400) return { messageId: "machine.runtimeAuth.provider.error.invalidInput", retryable: true, sentence };
+  if (status === 403) return { messageId: "machine.runtimeAuth.provider.error.forbidden", retryable: false, sentence };
+  if (status === 404) return { messageId: "machine.runtimeAuth.error.notFound", retryable: false, sentence };
+  return { messageId: "machine.runtimeAuth.provider.error.requestFailed", retryable: true, sentence };
 }
 
 /** The Computer answered, but without a list or a save. */

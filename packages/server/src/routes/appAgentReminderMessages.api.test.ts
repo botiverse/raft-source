@@ -7,7 +7,8 @@
 // message is unread for the agent with an inbox fact; the agent can read and
 // search it, sees it named dm:@reminders, and cannot send to it; delivery goes
 // to a local agent through the orchestrator and to an external agent as an
-// inbox push notice; the route is traced.
+// inbox push notice; the route is traced; past the installation's write
+// budget it is 429 with a code and Retry-After.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { BasicTracer, MemoryTraceSink, type AgentMessage } from "@botiverse/raft-shared";
@@ -28,6 +29,7 @@ import { createApiTest } from "../test/integration/apiTest";
 import { agentApi, postReminder, seedReminderApp, seedReminderWorld } from "../test/appAgentReminderFixture";
 import { AgentOrchestrator, type AgentMessageDeliveryResult, type DeliverMessageOptions } from "../services/agentOrchestrator";
 import { createAppOutboundPermissionRevision } from "../services/appOutboundPermissionService";
+import { __setAppInstallationWriteBudgetsForTests } from "../services/appInstallationWriteBudget";
 import { canAgentPostToChannel, resolveAgentFacingChannelRef, resolveAgentFacingDmRefs } from "../services/channelService";
 import { createAgent } from "../services/agentService";
 import { createOAuthClient } from "../services/oauthService";
@@ -292,4 +294,36 @@ test("a soft-deleted reminders conversation is replaced, not a permanent block",
   assert.notEqual(secondMessage.channelId, firstMessage.channelId, "a fresh conversation was created");
   const surfaces = await getDb().select().from(agentPrivateSurfaces).where(eq(agentPrivateSurfaces.agentId, world.agent.id));
   assert.deepEqual(surfaces.map((surface) => surface.channelId), [secondMessage.channelId]);
+});
+
+// Moved from appAgentRuntimeControlGroup.api.test.ts when App agent runtime
+// control was removed (#proj-apps:#105): the reminder route keeps its budget.
+test("installation-token writes spend a per-installation budget: past it 429 with a code and Retry-After", async ({ app }) => {
+  const world = await seedReminderWorld();
+  recordingOrchestrator(app);
+  const { token } = await seedReminderApp(app.baseUrl, world, { official: true, groups: ["agent_reminder_write"] });
+  const other = await seedReminderApp(app.baseUrl, world, { official: true, groups: ["agent_reminder_write"] });
+  __setAppInstallationWriteBudgetsForTests({ agentReminderMessages: 2 });
+  try {
+    const body = (key: string) => ({ agentId: world.agent.id, idempotencyKey: key, text: "Reminder: budget" });
+    assert.equal((await postReminder(app.baseUrl, token, body("a"))).status, 200);
+    assert.equal((await postReminder(app.baseUrl, token, body("b"))).status, 200);
+    const limited = await fetch(`${app.baseUrl}/api/app-installation/agent-reminder-messages`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(body("c")),
+    });
+    assert.equal(limited.status, 429);
+    const retryAfter = Number(limited.headers.get("retry-after"));
+    assert.ok(retryAfter >= 1 && retryAfter <= 60, `Retry-After ${retryAfter}`);
+    const limitedBody = await limited.json() as { code: string; retryAfterSeconds: number; error: string };
+    assert.equal(limitedBody.code, "app_installation_write_rate_limited");
+    assert.equal(limitedBody.retryAfterSeconds, retryAfter);
+    assert.match(limitedBody.error, /limit is 2 a minute/);
+    // Another installation has its own budget; an invalid token spends none (401 first).
+    assert.equal((await postReminder(app.baseUrl, other.token, body("d"))).status, 200);
+    assert.equal((await postReminder(app.baseUrl, "raft_installation_bogus", body("e"))).status, 401);
+  } finally {
+    __setAppInstallationWriteBudgetsForTests(null);
+  }
 });

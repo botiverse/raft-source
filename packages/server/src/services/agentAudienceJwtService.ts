@@ -9,8 +9,9 @@ import { agentJwtIssuanceCounter } from "../metrics";
 
 import { oauthClientIsUserManagedPredicate } from "./oauthClientManagementPolicy";
 import { oauthClientHasKey } from "./oauthClientKeys";
+import { installationAgentAccessMode, lockAgentAppPair, rangeReachesAgent } from "./installAgentAccess";
 
-export type AgentJwtDenialReason = "agent_unavailable" | "membership_missing" | "app_unavailable" | "installation_unavailable" | "scope_not_approved" | "grant_revoked";
+export type AgentJwtDenialReason = "agent_unavailable" | "membership_missing" | "app_unavailable" | "installation_unavailable" | "scope_not_approved" | "grant_revoked" | "agent_not_selected";
 export class AgentAudienceJwtError extends Error {
   readonly code = "AGENT_JWT_NOT_AUTHORIZED" as const;
   constructor(readonly reason: AgentJwtDenialReason = "app_unavailable") {
@@ -47,6 +48,7 @@ export async function issueAgentAudienceJwt(input: { serverId: string; agentId: 
       const source = client.serverId === server.id;
       const [installation] = await tx.select({
         id: oauthClientInstalls.id, status: oauthClientInstalls.status, approvedScopes: oauthClientInstalls.approvedScopes,
+        agentAccess: oauthClientInstalls.agentAccess,
       }).from(oauthClientInstalls).where(and(
         eq(oauthClientInstalls.clientId, client.id), eq(oauthClientInstalls.serverId, server.id),
       )).for("share");
@@ -61,12 +63,25 @@ export async function issueAgentAudienceJwt(input: { serverId: string; agentId: 
         throw new AgentAudienceJwtError("scope_not_approved");
       }
       // Unavailable private Apps share the unknown-App refusal. JWT is a
-      // built-in Agent Login credential: no per-App or per-installation switch.
+      // built-in Agent Login credential with no switch of its own: the
+      // installation's range (#proj-apps:#102) and the agent's switch below
+      // decide, as for every other way an agent logs in.
       metricClient = client.clientId;
+      // After the App and installation rows: a switch or revoke for this agent
+      // and App can't commit between the reads below and a first-use grant.
+      await lockAgentAppPair(tx, agent.id, client.id);
       const grants = await tx.select({ id: oauthGrants.id, scopes: oauthGrants.scopes, revokedAt: oauthGrants.revokedAt }).from(oauthGrants).where(and(
         eq(oauthGrants.serverId, server.id), eq(oauthGrants.agentId, agent.id), eq(oauthGrants.clientId, client.id),
       )).for("update");
       let grant = grants.find((candidate) => candidate.revokedAt === null && scopes.every((scope) => candidate.scopes.includes(scope)));
+      // Open to selected agents only: an agent nobody turned on (no active
+      // grant) gets no first-use grant. One that is on and has no grant
+      // covering these scopes gets a second, `agent_login` grant for them
+      // below (the installation approved them above).
+      const mode = installationAgentAccessMode({ appType: client.appType, installId: installation?.id, agentAccess: installation?.agentAccess });
+      if (!grant && !rangeReachesAgent(mode, grants.some((candidate) => candidate.revokedAt === null))) {
+        throw new AgentAudienceJwtError("agent_not_selected");
+      }
       if (!grant) {
         // Never silently resurrect explicitly revoked authority. A
         // person must explicitly regrant access before a later retry.

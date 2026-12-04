@@ -21,20 +21,20 @@ import type {
 } from "../agentApiContract";
 import { parseRaftRegularChannelTarget } from "../agentApiChannelJoin";
 import { resolveRegularChannel } from "./channels";
-import { formatHintName, hintStep, RAFT_HINTS, type RaftHintOptions } from "./hint";
+import { formatHint, hintStep, RAFT_HINTS, type RaftHintOptions } from "./hint";
 import type { AgentApiClientFailure } from "../agentApiClient";
 import { failureFromClientResult, failureOutcome, opError, validateOpRequest, type RaftFailure, type RaftOutcome } from "./outcome";
 import { requestSchema } from "./requestSchema";
-import { formatAgentChannelUpdated, formatChannelDeletedWithLastMember, formatChannelMemberRoleRefusal, formatChannelMemberRoleSet, formatLastMemberRefusal, LAST_MEMBER_DELETES_CHANNEL } from "../agentText/server";
-import { CHANNEL_ANNOUNCEMENT_REF_INVALID, channelAnnouncementArtifactId } from "../channelAnnouncement";
+import { formatAgentChannelUpdated, formatChannelDeletedWithLastMember, formatChannelMemberRoleSet, formatLastMemberRefusal, LAST_MEMBER_DELETES_CHANNEL } from "../agentText/server";
+import { CHANNEL_ANNOUNCEMENT_REF_INVALID, channelAnnouncementArtifactId, parseDmAnnouncementTarget } from "../channelAnnouncement";
 
 export type RaftChannelVisibility = "public" | "private";
 
-/** A channel after create or update: its target, id and visibility. */
+/** A channel (or DM, for an announcement update) after create or update: its target, id and visibility. */
 export interface RaftChannelSummary {
   target: string;
   channelId: string;
-  visibility: RaftChannelVisibility;
+  visibility: RaftChannelVisibility | "dm";
 }
 
 const visibilitySchema = lazySchema("visibilitySchema", () => z.enum(["public", "private"]));
@@ -62,11 +62,11 @@ export interface UpdateChannelRequest {
 }
 
 export const updateChannelRequestSchema = lazySchema("updateChannelRequestSchema", () => requestSchema<UpdateChannelRequest>()(z.object({
-  target: z.string().describe("The channel, `#channel-name`."),
+  target: z.string().describe("The channel, `#channel-name`, or for `announcement` alone a DM you are in, `dm:@peer`."),
   name: z.string().optional().describe("New name, with or without a leading `#`."),
   description: descriptionSchema.optional().describe("New description (at most 500 characters)."),
   visibility: visibilitySchema.optional().describe("`public` or `private`. Needs your server role (a channel-admin role is not enough), and you must be in the channel."),
-  announcement: z.string().nullable().optional().describe("An Artifact homed in this channel (`pt_…` id or link) to make the channel's announcement, replacing any other; `null` removes it. A channel admin of it or a server owner or admin only; on a joint channel, the host server's."),
+  announcement: z.string().nullable().optional().describe("An Artifact homed in this channel or DM (`pt_…` id or link) to make its announcement, replacing any other; `null` removes it. In a channel, a channel admin or server owner or admin only (on a joint channel, the host server's); in a DM, either participant."),
 })));
 
 export interface ChannelMemberRequest {
@@ -122,24 +122,18 @@ export const updateServerRequestSchema = lazySchema("updateServerRequestSchema",
 /** A 403 with neither a server code nor a next action: a permission problem. */
 export const ADMIN_PERMISSION_NEXT_ACTION = "Your role does not allow this here; ask a server owner or admin to do it, or to change your role.";
 
-/** Next actions for the known non-role 403 codes, used when the Server sends none. */
-function knownRefusalNextAction(serverCode: string, options: RaftHintOptions): string | null {
-  if (serverCode === "channel_membership_required") return `Join the channel first (\`${formatHintName(RAFT_HINTS.channelJoinName(), options.hints)}\`), then retry.`;
-  if (serverCode === "all_channel_visibility_managed_separately") return "Only a human can change #all's visibility, from channel settings or server settings.";
-  return null;
-}
-
 /**
  * A 403 whose Server sent no next action would leave the model with "read the
- * error code". Known codes get their own next action; a 403 with no code at
- * all gets the permission sentence. Anything else is unchanged.
+ * error code". The message is always the Server's sentence; a 403 with no code
+ * at all also gets who can do it as its step. A coded 403 is the Server's as
+ * sent: its sentence says what to change (join first, only a human, …).
+ * refusal-ok: a codeless 403 is the honest "your role does not allow this".
  */
-function adminFailure(result: AgentApiClientFailure, options: RaftHintOptions = {}): RaftFailure {
+function adminFailure(result: AgentApiClientFailure): RaftFailure {
   const failure = failureFromClientResult(result);
   const error = failure.error;
   if (error.status !== 403 || error.code !== "HTTP_ERROR" || error.nextAction !== opError("HTTP_ERROR").nextAction) return failure;
-  const nextAction = error.serverCode === undefined ? ADMIN_PERMISSION_NEXT_ACTION : knownRefusalNextAction(error.serverCode, options);
-  return nextAction ? failureOutcome({ ...error, nextAction }) : failure;
+  return error.serverCode === undefined ? failureOutcome({ ...error, nextAction: ADMIN_PERMISSION_NEXT_ACTION }) : failure;
 }
 
 function visibilityOf(type: string | undefined): RaftChannelVisibility {
@@ -167,7 +161,7 @@ export async function createChannel(
     ...(request.description !== undefined ? { description: request.description } : {}),
     ...(request.visibility !== undefined ? { visibility: request.visibility } : {}),
   });
-  if (!result.ok) return adminFailure(result, options);
+  if (!result.ok) return adminFailure(result);
   const target = `#${result.data.name}`;
   const visibility = visibilityOf(result.data.type);
   return {
@@ -187,7 +181,8 @@ export async function updateChannel(
   const invalid = validateOpRequest(updateChannelRequestSchema, request); if (invalid) return invalid;
   const name = request.name === undefined ? undefined : bareChannelName(request.name);
   if (name === "") return failureOutcome(opError("INVALID_REQUEST", { message: "The new name is empty. Nothing was sent." }));
-  if (name === undefined && request.description === undefined && request.visibility === undefined && request.announcement === undefined) {
+  const dmTargetEarly = parseDmAnnouncementTarget(request.target);
+  if (!dmTargetEarly && name === undefined && request.description === undefined && request.visibility === undefined && request.announcement === undefined) {
     return failureOutcome(opError("INVALID_REQUEST", { message: "Pass a name, description, visibility, or announcement to change. Nothing was sent." }));
   }
   let channelAnnouncementId: string | null | undefined;
@@ -195,6 +190,40 @@ export async function updateChannel(
   else if (request.announcement !== undefined) {
     channelAnnouncementId = channelAnnouncementArtifactId(request.announcement) ?? undefined;
     if (channelAnnouncementId === undefined) return failureOutcome(opError("INVALID_REQUEST", { message: CHANNEL_ANNOUNCEMENT_REF_INVALID }));
+  }
+  const dmTarget = parseDmAnnouncementTarget(request.target);
+  if (dmTarget) {
+    const setHint = formatHint(RAFT_HINTS.channelAnnouncementSet({ target: dmTarget, artifact: channelAnnouncementId ?? undefined }), options.hints);
+    if (name !== undefined || request.description !== undefined || request.visibility !== undefined) {
+      return failureOutcome(opError("INVALID_REQUEST", {
+        message: "A DM has no name, description or visibility to change; only its pinned content can be set or removed.",
+        nextAction: `Pass announcement alone (an Artifact id or link, or null to remove it): ${setHint}`,
+      }));
+    }
+    if (request.announcement === undefined) {
+      return failureOutcome(opError("INVALID_REQUEST", {
+        message: `Pass announcement (an Artifact id or link, or null to remove it) to change ${dmTarget}'s pinned content.`,
+        nextAction: setHint,
+      }));
+    }
+    const result = await client.channels.update({ channelId: dmTarget as never }, { announcement: channelAnnouncementId });
+    if (!result.ok) {
+      const failure = adminFailure(result);
+      if (failure.error.status === 409 && failure.error.serverCode === "channel_archived") {
+        return failureOutcome({ ...failure.error, nextAction: "Pinned content cannot be changed in an archived DM." });
+      }
+      return failure;
+    }
+    return {
+      ok: true,
+      state: "updated",
+      data: { target: dmTarget, channelId: result.data.id, visibility: "dm" },
+      next: null,
+      text: formatAgentChannelUpdated({ ...result.data, target: dmTarget }, { channelAnnouncementChanged: true }, options.hints),
+    };
+  }
+  if (!parseRaftRegularChannelTarget(request.target) && channelAnnouncementId !== undefined) {
+    return failureOutcome(opError("INVALID_REQUEST", { message: "Only a channel ('#channel-name') or a DM ('dm:@peer') has an announcement; a thread or a task has none. Nothing was sent." }));
   }
   const channel = await resolveRegularChannel(client, request.target, options);
   if ("ok" in channel) return channel;
@@ -204,7 +233,7 @@ export async function updateChannel(
     ...(request.visibility !== undefined ? { visibility: request.visibility } : {}),
     ...(channelAnnouncementId !== undefined ? { announcement: channelAnnouncementId } : {}),
   });
-  if (!result.ok) return adminFailure(result, options);
+  if (!result.ok) return adminFailure(result);
   const target = `#${result.data.name}`;
   const visibility = visibilityOf(result.data.type);
   return {
@@ -277,7 +306,7 @@ export async function addChannelMember(
   const channel = await resolveRegularChannel(client, request.target, options);
   if ("ok" in channel) return channel;
   const result = await client.channels.addMember({ channelId: channel.id as never }, body);
-  if (!result.ok) return adminFailure(result, options);
+  if (!result.ok) return adminFailure(result);
   const target = `#${channel.name}`;
   const member = `@${result.data.member.name}`;
   return result.data.alreadyMember
@@ -306,7 +335,7 @@ export async function removeChannelMember(
   const target = `#${channel.name}`;
   const result = await client.channels.removeMember({ channelId: channel.id as never }, request.deleteIfLast ? { ...body, deleteIfLast: true } : body);
   if (!result.ok) {
-    const failure = adminFailure(result, options);
+    const failure = adminFailure(result);
     if (failure.error.serverCode !== LAST_MEMBER_DELETES_CHANNEL) return failure;
     const member = "user" in body ? { user: `@${body.user}` } : { agent: `@${body.agent}` };
     return failureOutcome({ ...failure.error, ...formatLastMemberRefusal({ target, member }, options.hints) });
@@ -330,14 +359,13 @@ export async function removeChannelMember(
 }
 
 /**
- * Set a channel member's channel role (`raft channel set-role`). Refusals keep
- * the Server's code and sentence; a non-member names the other argument, and
- * a missing capability says where to see who can change the role.
+ * Set a channel member's channel role (`raft channel set-role`). Refusals are
+ * the Server's code, sentence and step as sent.
  */
 export async function setChannelMemberRole(
   client: Pick<AgentApiClient, "channels">,
   request: ChannelMemberRoleRequest,
-  options: RaftHintOptions = {},
+  _options: RaftHintOptions = {},
 ): Promise<RaftOutcome<AgentApiChannelMemberRoleResponse, "changed" | "unchanged">> {
   const invalid = validateOpRequest(channelMemberRoleRequestSchema, request); if (invalid) return invalid;
   const channelName = parseRaftRegularChannelTarget(request.target ?? "");
@@ -346,15 +374,8 @@ export async function setChannelMemberRole(
   if (!body) return failureOutcome(opError("INVALID_REQUEST", { message: MEMBER_REQUIRED }));
   const target = `#${channelName}`;
   const result = await client.channels.setMemberRole({ target, ...body, role: request.role });
-  if (!result.ok) {
-    const failure = adminFailure(result, options);
-    const { serverCode } = failure.error;
-    if (serverCode !== "channel_member_required" && serverCode !== "channel_capability_required") return failure;
-    const member = "user" in body ? { kind: "user" as const, name: body.user } : { kind: "agent" as const, name: body.agent };
-    // A Server hint stays in CLI form here; the caller's style renders it (restyleDefaultNextAction).
-    const refusal = formatChannelMemberRoleRefusal({ target, member, code: serverCode, serverMessage: failure.error.message, serverStep: failure.error.nextAction }, options.hints);
-    return failureOutcome({ ...failure.error, ...refusal });
-  }
+  // A refusal is the Server's sentence and step as sent (its codes are not listed).
+  if (!result.ok) return adminFailure(result);
   const { data } = result;
   const text = formatChannelMemberRoleSet(target, data.member.name, data.channelRole, data.changed);
   return { ok: true, state: data.changed ? "changed" : "unchanged", data, next: null, text };

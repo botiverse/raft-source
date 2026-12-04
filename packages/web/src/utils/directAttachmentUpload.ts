@@ -249,6 +249,7 @@ function capabilityFallbackReason(error: unknown): UploadFallbackReason {
     if (code === "ERR_NETWORK" || name === "TypeError") return "capability_network";
     return "capability_unreachable";
   }
+  // refusal-ok: status only, for telemetry buckets.
   if (status === 404) return "capability_not_found";
   if (status >= 500) return "capability_server_error";
   return "capability_client_error";
@@ -288,10 +289,16 @@ async function completeUpload(
   uploadId: string,
   sleep: (ms: number) => Promise<void>,
   signal?: AbortSignal,
+  /**
+   * Where to add the first complete request to controlMs. Retries (and the
+   * back-off sleeps before them) are not counted, matching the mobile apps.
+   * Recovery leaves this out, so its polling stays in the remainder.
+   */
+  timings?: UploadPhaseTimings,
 ): Promise<Attachment> {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
-      const response = await withAttachmentUploadDeadline({
+      const response = await timeControlCall(attempt === 0 ? timings : undefined, () => withAttachmentUploadDeadline({
         phase: "complete",
         timeoutMs: ATTACHMENT_UPLOAD_COMPLETE_TIMEOUT_MS,
         signal,
@@ -300,7 +307,7 @@ async function completeUpload(
           undefined,
           { signal: requestSignal },
         ),
-      });
+      }));
       return response.data.attachment;
     } catch (error) {
       const failure = contractError(error, "UPLOAD_COMPLETE_FAILED", "The upload could not be completed.");
@@ -393,6 +400,7 @@ async function putFile(
   signal: AbortSignal | undefined,
   requestImpl: UploadRequest,
   onProgress?: (progress: number) => void,
+  timings?: UploadPhaseTimings,
 ): Promise<PutResult> {
   let reportedProgress = 0;
   let bytesSent: number | null = null;
@@ -407,6 +415,7 @@ async function putFile(
           // Every byte handed to the browser, not necessarily on the wire: the
           // idle window gives way to the response deadline, as legacy does.
           transferComplete = true;
+          clock.bodySent();
           renewDeadline(ATTACHMENT_UPLOAD_RESPONSE_TIMEOUT_MS);
         } else {
           renewDeadline();
@@ -420,6 +429,7 @@ async function putFile(
     onProgress(progress);
   };
   const startedAt = Date.now();
+  const clock = uploadTransferClock(timings);
   const failure = (status: number | null, error?: unknown): DirectPutFailure => {
     const identity = error === undefined ? { name: null, code: null } : errorIdentity(error);
     return {
@@ -462,6 +472,7 @@ async function putFile(
         });
       },
     });
+    clock.answered();
   } catch (error) {
     // A deadline rejects with its own error, never the request's abort.
     if (isAbort(error, signal)) throw error;
@@ -479,9 +490,10 @@ async function createSession(
   api: AttachmentUploadApi,
   request: CreateRequest,
   signal?: AbortSignal,
+  timings?: UploadPhaseTimings,
 ): Promise<CreateResponse> {
   try {
-    return (await withAttachmentUploadDeadline({
+    return (await timeControlCall(timings, () => withAttachmentUploadDeadline({
       phase: "create",
       timeoutMs: ATTACHMENT_UPLOAD_CONTROL_TIMEOUT_MS,
       signal,
@@ -490,7 +502,7 @@ async function createSession(
         request,
         { signal: requestSignal },
       ),
-    })).data;
+    }))).data;
   } catch (error) {
     throw contractError(error, "UPLOAD_SESSION_CREATE_FAILED", "The upload session could not be created.");
   }
@@ -501,6 +513,67 @@ export async function cancelAttachmentUploadSession(
   uploadId: string,
 ): Promise<void> {
   await api.delete(sessionEndpoint(uploadId));
+}
+
+/**
+ * Where one upload's time went (slock.attachment.upload_finished), filled in
+ * as it runs. A phase the upload never reached stays absent.
+ */
+export type UploadPhaseTimings = {
+  /** Preparing the file before any byte is sent (resizing a large photo). */
+  prepareMs?: number;
+  /**
+   * From sending the request until the browser reports the last body byte
+   * handed over (the OS send buffer may still be draining, so a slow link can
+   * also show up in responseWaitMs, most for small files).
+   */
+  requestBodyMs?: number;
+  /** From that last body byte until the response arrived. */
+  responseWaitMs?: number;
+  /**
+   * Summed time of the first attempt of each control call: the capability
+   * probe (both routes), and on direct the session create and the first
+   * complete request. Retries (complete after UPLOAD_VERIFICATION_IN_PROGRESS
+   * / UPLOAD_OBJECT_NOT_FOUND, and their back-off), recovery of an existing
+   * session (status check and its completes) and body resends are left out,
+   * so they show in the remainder. Counted when a call fails too. A token
+   * refresh and resend inside a control call (the api client's 401
+   * interceptor) happens within that call, so it is counted here.
+   */
+  controlMs?: number;
+};
+
+/** Runs one control call, adding its time to controlMs whether it answers or throws. */
+async function timeControlCall<T>(timings: UploadPhaseTimings | undefined, run: () => Promise<T>): Promise<T> {
+  const startedAt = Date.now();
+  try {
+    return await run();
+  } finally {
+    if (timings) timings.controlMs = (timings.controlMs ?? 0) + (Date.now() - startedAt);
+  }
+}
+
+/**
+ * Times one send of the body (direct PUT or legacy POST); a resend (the legacy
+ * POST after a token refresh) starts a new clock, which clears the last one.
+ */
+export function uploadTransferClock(timings: UploadPhaseTimings | undefined, now: () => number = Date.now) {
+  if (timings) {
+    delete timings.requestBodyMs;
+    delete timings.responseWaitMs;
+  }
+  const sentAt = now();
+  let bodySentAt: number | null = null;
+  return {
+    bodySent(): void {
+      if (bodySentAt !== null) return;
+      bodySentAt = now();
+      if (timings) timings.requestBodyMs = bodySentAt - sentAt;
+    },
+    answered(): void {
+      if (timings && bodySentAt !== null) timings.responseWaitMs = now() - bodySentAt;
+    },
+  };
 }
 
 export async function uploadAttachmentFile(options: Readonly<{
@@ -524,6 +597,8 @@ export async function uploadAttachmentFile(options: Readonly<{
   onProgress?: (progress: number) => void;
   /** Which transport this upload took, once decided (slock.attachment.upload_finished). */
   onRoute?: (route: AttachmentUploadRoute) => void;
+  /** Filled in with where the time went (prepare, control calls, direct PUT body, response). */
+  timings?: UploadPhaseTimings;
   requestImpl?: UploadRequest;
   sleep?: (ms: number) => Promise<void>;
 }>): Promise<string> {
@@ -538,17 +613,20 @@ export async function uploadAttachmentFile(options: Readonly<{
     onSession,
     onProgress,
     onRoute,
+    timings,
     requestImpl = defaultUploadRequest,
     sleep = defaultSleep,
   } = options;
 
   // Never blocks the upload: prepareFile resolves to the original on any failure.
   let prepared: PreparedAttachmentFile;
+  const prepareStartedAt = Date.now();
   try {
     prepared = await prepareFile(options.file, signal);
   } catch {
     prepared = { file: options.file, outcome: "error", originalBytes: options.file.size };
   }
+  if (timings) timings.prepareMs = Date.now() - prepareStartedAt;
   if (signal?.aborted) throw signal.reason ?? new DOMException("The upload was aborted.", "AbortError");
   const file = prepared.file;
   onPreparedFile?.(prepared);
@@ -556,7 +634,7 @@ export async function uploadAttachmentFile(options: Readonly<{
 
   let capability: Capabilities;
   try {
-    capability = (await withAttachmentUploadDeadline({
+    capability = (await timeControlCall(timings, () => withAttachmentUploadDeadline({
       phase: "capability",
       timeoutMs: ATTACHMENT_UPLOAD_CONTROL_TIMEOUT_MS,
       signal,
@@ -564,7 +642,7 @@ export async function uploadAttachmentFile(options: Readonly<{
         "/attachments/upload-capabilities",
         { signal: requestSignal },
       ),
-    })).data;
+    }))).data;
   } catch (error) {
     // Task #187 — fail SAFE, not closed. This used to fall back only on 404 and
     // throw on everything else, so a 500 / timeout / network blip killed the
@@ -618,12 +696,12 @@ export async function uploadAttachmentFile(options: Readonly<{
     mimeType: mimeTypeForUpload(file),
     sizeBytes: file.size,
     clientRequestId,
-  }, signal);
+  }, signal, timings);
   onSession?.({ uploadId: session.uploadId });
 
   let put: PutResult;
   try {
-    put = await putFile(file, session.upload, signal, requestImpl, onProgress);
+    put = await putFile(file, session.upload, signal, requestImpl, onProgress, timings);
   } catch (error) {
     if (signal?.aborted) throw error;
     await cancelAttachmentUploadSession(api, session.uploadId).catch(() => undefined);
@@ -655,6 +733,6 @@ export async function uploadAttachmentFile(options: Readonly<{
     }
     throw new AttachmentUploadClientError("UPLOAD_OBJECT_PUT_UNCERTAIN", message, true);
   }
-  const attachment = await completeUpload(api, session.uploadId, sleep, signal);
+  const attachment = await completeUpload(api, session.uploadId, sleep, signal, timings);
   return attachment.id;
 }

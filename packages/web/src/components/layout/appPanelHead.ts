@@ -4,6 +4,7 @@
 // (scripts/ci/check-app-module-boundaries.ts).
 export { RowExpandAction } from "./RowExpandAction";
 export { ColumnMoveMenuItems } from "./ColumnMoveMenu";
+export { useColumnMoveItems } from "../task/columnMoves";
 export { useRowExpand, useRowInRow } from "./rowPlanStore";
 export { HEAD_ACTION_GAP, HEAD_ACTION_WIDTH, shownOwnActions, useHeadWidth, useMergedRef } from "./headFit";
 export { PanelHeadChromeContext, PanelHeadLeadContext } from "./panelHeadChrome";

@@ -217,6 +217,46 @@ dbTest("T8: an App never leaves account mode; server to account and account to a
   // And a server-mode App may be written with its own mode.
   await getDb().execute(sql`UPDATE "oauth_clients" SET "login_mode" = 'server' WHERE "id" = ${f.serverApp.id}`);
   assert.equal(await mode(f.serverApp.id), "server");
+
+  // Per-App kill switch CHECK constraints (migration 0771):
+  // - paired: at and reason must both be set or both NULL
+  // - account-only: a server-mode App cannot be suspended
+  // - reason validity: trimmed length 1..1000, no disallowed control characters
+  await assert.rejects(
+    getDb().execute(sql`UPDATE "oauth_clients" SET "account_login_suspended_at" = now() WHERE "id" = ${f.accountApp.id}`),
+    violates(CHECK_VIOLATION, "oauth_clients_account_login_suspension"),
+  );
+  await assert.rejects(
+    getDb().execute(sql`UPDATE "oauth_clients" SET "account_login_suspended_reason" = 'incident' WHERE "id" = ${f.accountApp.id}`),
+    violates(CHECK_VIOLATION, "oauth_clients_account_login_suspension"),
+  );
+  await assert.rejects(
+    getDb().execute(sql`UPDATE "oauth_clients" SET "account_login_suspended_at" = now(), "account_login_suspended_reason" = 'incident' WHERE "id" = ${f.serverApp.id}`),
+    violates(CHECK_VIOLATION, "oauth_clients_account_login_suspension_account_only"),
+  );
+  await assert.rejects(
+    getDb().execute(sql`UPDATE "oauth_clients" SET "account_login_suspended_at" = now(), "account_login_suspended_reason" = '   ' WHERE "id" = ${f.accountApp.id}`),
+    violates(CHECK_VIOLATION, "oauth_clients_account_login_suspended_reason_valid"),
+  );
+  await assert.rejects(
+    getDb().execute(sql`UPDATE "oauth_clients" SET "account_login_suspended_at" = now(), "account_login_suspended_reason" = ${"\t\n"} WHERE "id" = ${f.accountApp.id}`),
+    violates(CHECK_VIOLATION, "oauth_clients_account_login_suspended_reason_valid"),
+  );
+  await assert.rejects(
+    getDb().execute(sql`UPDATE "oauth_clients" SET "account_login_suspended_at" = now(), "account_login_suspended_reason" = ${"\u2003"} WHERE "id" = ${f.accountApp.id}`),
+    violates(CHECK_VIOLATION, "oauth_clients_account_login_suspended_reason_valid"),
+  );
+  await assert.rejects(
+    getDb().execute(sql`UPDATE "oauth_clients" SET "account_login_suspended_at" = now(), "account_login_suspended_reason" = ${` ${"a".repeat(1000)} `} WHERE "id" = ${f.accountApp.id}`),
+    violates(CHECK_VIOLATION, "oauth_clients_account_login_suspended_reason_valid"),
+  );
+  await assert.rejects(
+    getDb().execute(sql`UPDATE "oauth_clients" SET "account_login_suspended_at" = now(), "account_login_suspended_reason" = ${"bad\x07ctrl"} WHERE "id" = ${f.accountApp.id}`),
+    violates(CHECK_VIOLATION, "oauth_clients_account_login_suspended_reason_valid"),
+  );
+  await getDb().execute(sql`UPDATE "oauth_clients" SET "account_login_suspended_at" = now(), "account_login_suspended_reason" = '-incident #1-' WHERE "id" = ${f.accountApp.id}`);
+  await getDb().execute(sql`UPDATE "oauth_clients" SET "account_login_suspended_at" = now(), "account_login_suspended_reason" = '---' WHERE "id" = ${f.accountApp.id}`);
+  await getDb().execute(sql`UPDATE "oauth_clients" SET "account_login_suspended_at" = NULL, "account_login_suspended_reason" = NULL WHERE "id" = ${f.accountApp.id}`);
 });
 
 dbTest("T13: one account consent per person and App, upserted on the partial index; per-Server consents coexist", async ({ seed }) => {

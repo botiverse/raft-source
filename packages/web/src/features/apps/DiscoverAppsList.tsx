@@ -15,7 +15,7 @@ import { listingView } from "./appView";
 import type { AppView, AppViewContext } from "./appView";
 import { CONNECTED_APPS_GRID_CLASS } from "./connected-apps/connectedAppCatalog";
 import type { MarketplaceOAuthClientRecord } from "./connected-apps/oauthClientRecords";
-import { appendListings, discoverListingParams, MARKETPLACE_LISTINGS_PATH } from "./discoverListings";
+import { appendListings, discoverListingAppKey, discoverListingParams, MARKETPLACE_LISTINGS_PATH } from "./discoverListings";
 import type { DiscoverListing } from "./discoverListings";
 
 type Page = MarketplaceListingsResponse<MarketplaceOAuthClientRecord>;
@@ -26,8 +26,9 @@ type ListingsResult =
   | { key: string; status: "loaded"; items: DiscoverListing[]; nextCursor: MarketplaceCursor | null; total: number; loadMoreFailed: boolean };
 
 /** One listing as its card: the redesign's card in its Discover variant (Add, or Added). */
-function DiscoverAppCard({ listing, view, onOpen, onAdd, addingId, addError }: {
+function DiscoverAppCard({ listing, view, onOpen, onAdd, addingId, addError, openAppKey }: {
   listing: DiscoverListing;
+  openAppKey: string | null;
   view: AppView;
   onOpen: (listing: DiscoverListing) => void;
   onAdd?: (listing: DiscoverListing) => void;
@@ -45,6 +46,8 @@ function DiscoverAppCard({ listing, view, onOpen, onAdd, addingId, addError }: {
       adding={addingId === listing.id}
       addDisabled={addingId !== null}
       addError={addError}
+      selected={openAppKey === discoverListingAppKey(listing)}
+      appKey={discoverListingAppKey(listing)}
       testId={`apps-marketplace-row-${listing.id}`}
     />
   );
@@ -84,6 +87,7 @@ export function DiscoverAppsList({
   onAdd,
   addingId = null,
   addError = null,
+  openAppKey = null,
   onClearFilters,
 }: {
   filters: AppsFilters;
@@ -99,6 +103,8 @@ export function DiscoverAppsList({
   addingId?: string | null;
   /** The listing whose last Add failed, and why: said on its card. */
   addError?: { listingId: string; message: string } | null;
+  /** The App whose details are open beside the list: its card shows selected. */
+  openAppKey?: string | null;
   onClearFilters: () => void;
 }) {
   const { formatMessage } = useIntl();
@@ -191,7 +197,6 @@ export function DiscoverAppsList({
           className="py-10"
           icon={<Blocks size={36} />}
           title={formatMessage({ id: "apps.marketplace.emptyTitle" })}
-          description={formatMessage({ id: "apps.marketplace.emptyDescription" })}
           data-testid="apps-marketplace-empty"
         />
       );
@@ -208,6 +213,7 @@ export function DiscoverAppsList({
             onAdd={onAdd}
             addingId={addingId}
             addError={addError?.listingId === listing.id ? addError.message : undefined}
+            openAppKey={openAppKey}
           />
         ))}
       </div>

@@ -3,15 +3,15 @@ import { createApiTest } from "../test/integration/apiTest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 
 import { getDb } from "../db/index";
-import { jointChannels, jointChannelServers, messages, serverAgentMembers, serverMembers } from "../db/schema";
+import { channelNameHistory, jointChannels, jointChannelServers, messages, serverAgentMembers, serverMembers } from "../db/schema";
 import { addMember } from "../services/serverService";
 import { createAgent } from "../services/agentService";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { addAgent, addHuman, getChannel, isChannelAgent, isChannelHuman } from "../services/channelService";
-import { createServer, headers, installFakeIo, seedUser } from "./channels.api.fixtures";
+import { createServer, headers, installFakeIo, seedUser, fetchWithRetiredJointEntry } from "./channels.api.fixtures";
 import { setChannelArchivedForAgent } from "./agentChannelLifecycle";
 import { addChannelMemberForAgent, removeChannelMemberForAgent } from "./agentChannelMembers";
 import { updateChannelForAgent } from "./agentChannelUpdate";
@@ -33,7 +33,7 @@ async function setupJoint(app: { baseUrl: string }, label: string) {
   const hostToken = await tokenForHuman(hostOwner.email);
   const targetToken = await tokenForHuman(targetOwner.email);
 
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -153,6 +153,16 @@ test("an admin agent renames a joint channel for every server and cannot change 
   assert.equal(updated.status, 200, JSON.stringify(updated));
   assert.equal((await getChannel(f.hostProjectionId))?.name, newName);
   assert.equal((await getChannel(f.targetProjectionId))?.name, newName);
+  // Each server's projection keeps its earlier name, for a `#old` target there.
+  const history = await getDb().select({ serverId: channelNameHistory.serverId, channelId: channelNameHistory.channelId, oldName: channelNameHistory.oldName })
+    .from(channelNameHistory).where(inArray(channelNameHistory.channelId, [f.hostProjectionId, f.targetProjectionId]));
+  assert.deepEqual(
+    history.sort((a, b) => a.serverId.localeCompare(b.serverId)),
+    [
+      { serverId: f.hostServer.id, channelId: f.hostProjectionId, oldName: f.channelName },
+      { serverId: f.targetServer.id, channelId: f.targetProjectionId, oldName: f.channelName },
+    ].sort((a, b) => a.serverId.localeCompare(b.serverId)),
+  );
   // The other server's open clients get the new metadata without a reload.
   assert.ok(
     events.some((event) => event.room === `channel:${f.targetProjectionId}` && event.event === "channel:updated"),
@@ -167,6 +177,29 @@ test("an admin agent renames a joint channel for every server and cannot change 
   });
   assert.notEqual(visibility.status, 200);
   assert.equal((await getChannel(f.hostProjectionId))?.type, "joint");
+});
+
+test("after a joint rename, an agent's #old send names the new name", async ({ app }) => {
+  const f = await setupJoint(app, "joint-redirect");
+  const newName = `joint-redirected-${randomUUID().slice(0, 8)}`;
+  const updated = await updateChannelForAgent({
+    actor: f.actor,
+    serverId: f.hostServer.id,
+    channelId: f.hostProjectionId,
+    body: { name: newName },
+  });
+  assert.equal(updated.status, 200, JSON.stringify(updated));
+  const credential = await mintAgentCredential({ agentId: f.agent.id, scopes: ["send"], name: "joint-redirect-test", issuedVia: "computer", createdByUserId: null });
+
+  const res = await fetch(`${app.baseUrl}/internal/agent-api/send`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${credential.apiKey}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ target: `#${f.channelName}`, content: "hello" }),
+  });
+  assert.equal(res.status, 404);
+  const body = await res.json() as { code: string; error: string };
+  assert.equal(body.code, "target_not_found");
+  assert.equal(body.error, `#${f.channelName} was renamed to #${newName}: send to #${newName} instead.`);
 });
 
 test("an admin agent archives and unarchives a joint channel for every server; an ordinary agent cannot", async ({ app }) => {
@@ -280,6 +313,30 @@ test("an admin agent that is not in a joint channel cannot add members to it, sa
   });
   assert.equal(refused.status, 404, JSON.stringify(refused));
   assert.equal(await isChannelHuman(f.hostProjectionId, hostMember.id), false);
+});
+
+test("in a joint channel an agent with the member role adds members: the server-role 403 has no joint case to name", async ({ app }) => {
+  // channelActorHasCapability: in a joint channel adding needs no manager
+  // role (only an unarchived channel the agent is in; archived is the 409,
+  // not in it the 404). Agents are never guests, so no agent in a joint
+  // channel reaches agentServerRoleRequiredBody here.
+  const f = await setupJoint(app, "jma");
+  const suffix = randomUUID().slice(0, 8);
+  const hostMember = await seedUser(`joint-member-add-local-${suffix}@slock.test`, `joint-member-add-local-${suffix}`);
+  await addMember(f.hostServer.id, hostMember.id, "member");
+  await getDb().update(serverAgentMembers).set({ role: "member" }).where(and(
+    eq(serverAgentMembers.serverId, f.hostServer.id),
+    eq(serverAgentMembers.agentId, f.agent.id),
+  ));
+
+  const added = await addChannelMemberForAgent({
+    actor: f.actor,
+    serverId: f.hostServer.id,
+    channelId: f.hostProjectionId,
+    body: { userId: hostMember.id },
+  });
+  assert.equal(added.status, 200, JSON.stringify(added));
+  assert.equal(await isChannelHuman(f.hostProjectionId, hostMember.id), true);
 });
 
 test("a joint roster shows another server's people and agents without their server roles, as admin only when they manage the channel", async ({ app }) => {

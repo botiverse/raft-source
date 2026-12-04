@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react";
-import { AlertTriangle, Trash2 } from "lucide-react";
+import { AlertTriangle, DoorOpen, Trash2 } from "lucide-react";
 import { useServerStore } from "../../../store/serverStore";
 import { useAuthStore } from "../../../store/authStore";
 import { requestServerSelection } from "../../../utils/serverSelectionRequest";
@@ -9,8 +9,8 @@ import { useIntl } from "react-intl";
 import SectionHeader from "../../../components/ui/SectionHeader";
 import DeleteServerConfirmDialog from "../../../components/settings/DeleteServerConfirmDialog";
 import { DangerActionRow } from "../shared/DangerActionRow";
-import { MemberRemovalImpactNote } from "../../../components/member/MemberRemovalImpactNote";
-import { useMemberRemovalImpact } from "../../../components/member/useMemberRemovalImpact";
+import { HandedOverComputersNote, MemberRemovalImpactNote } from "../../../components/member/MemberRemovalImpactNote";
+import { refreshesOnMemberHasComputer, removalBlockedByComputers, useMemberRemovalImpact } from "../../../components/member/useMemberRemovalImpact";
 
 // Owner sees Delete Server (destructive).
 // Admin/member see Leave Server (non-destructive, warning level).
@@ -56,6 +56,8 @@ export function DangerZoneSection() {
           title={formatMessage({ id: "settings.dangerZone.leaveServerTitle" })}
           description={formatMessage({ id: "settings.dangerZone.leaveServerDescription" })}
           actionLabel={formatMessage({ id: "settings.dangerZone.leaveServer" })}
+          // Each danger row's button names its action with an icon, as Delete server's does (cindyz, #proj-raft-ui:305ded79).
+          actionIcon={<DoorOpen />}
           onAction={handleOpenLeave}
         />
       )}
@@ -67,7 +69,7 @@ export function DangerZoneSection() {
           title={formatMessage({ id: "settings.dangerZone.deleteServerTitle" })}
           description={formatMessage({ id: "settings.dangerZone.deleteServerDescription" })}
           actionLabel={formatMessage({ id: "settings.dangerZone.deleteServer" })}
-          actionIcon={<Trash2 size={14} />}
+          actionIcon={<Trash2 />}
           onAction={handleOpenDelete}
         />
       )}
@@ -88,10 +90,14 @@ export function DangerZoneSection() {
 }
 
 /**
- * Leave server: also says which Computers you attached go offline (#13527),
- * read with your own member id when it opens. A Guest attaches none, so
- * nothing is read. The confirm waits for the read, which gives up after a few
- * seconds, and stays available when it fails.
+ * Leave server: read with your own member id when it opens. While you are the
+ * Attached by of Computers here the server refuses the leave
+ * (`member_has_computer`): the dialog lists them, each with Delete Computer,
+ * and keeps Leave disabled. Otherwise it says which legacy machines you
+ * registered go offline. A Guest attaches none, so nothing is read. The
+ * confirm waits for the read, which gives up after a few seconds, and stays
+ * available when it fails (the server still refuses then, and the dialog
+ * shows why).
  */
 function LeaveServerConfirmDialog({
   serverId,
@@ -108,7 +114,10 @@ function LeaveServerConfirmDialog({
 }) {
   const { formatMessage } = useIntl();
   const userId = useAuthStore((s) => s.user?.id);
-  const impact = useMemberRemovalImpact(serverId, isGuest ? null : userId);
+  const [revision, setRevision] = useState(0);
+  const impact = useMemberRemovalImpact(serverId, isGuest ? null : userId, revision);
+  const reload = useCallback(() => setRevision((n) => n + 1), []);
+  const confirm = useCallback(() => onConfirm().catch((err: unknown) => refreshesOnMemberHasComputer(err, reload)), [onConfirm, reload]);
   return (
     <ConfirmDialog
       chromeLocale="active"
@@ -117,14 +126,15 @@ function LeaveServerConfirmDialog({
         <>
           {formatMessage({ id: "settings.dangerZone.leaveConfirmMessage" }, { serverName })}
           <MemberRemovalImpactNote state={impact} banner />
+          <HandedOverComputersNote state={impact} />
         </>
       )}
       confirmLabel={formatMessage({ id: "settings.dangerZone.leaveServerConfirm" })}
       loadingLabel={formatMessage({ id: "settings.dangerZone.leaving" })}
       confirmVariant="warning"
-      confirmDisabled={impact.kind === "loading"}
+      confirmDisabled={impact.kind === "loading" || removalBlockedByComputers(impact).length > 0}
       confirmTestId="server-leave-confirm-button"
-      onConfirm={onConfirm}
+      onConfirm={confirm}
       onClose={onClose}
     />
   );

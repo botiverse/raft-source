@@ -8,7 +8,8 @@ import type { ChildProcess } from "node:child_process";
 import { SHUTDOWN_CHILD_WAIT_TIMEOUT_MS, shutdownService } from "./lib/serviceShutdown";
 import type { RunnerRecord } from "./lib/runnerStateMachine";
 import { takeResidentStopIntent, writeResidentStopIntent } from "./residentStopIntent";
-import { readCrashHistory } from "./health";
+import { apiKeyFingerprint, clearTerminalUnlinkedForNewCredential, readCrashHistory, readTerminalUnlinked } from "./health";
+import { writeServerAttachment } from "./serverState";
 import {
   COMPUTER_MACHINE_UNLINKED_EXIT_CODE,
   EX_CONFIG_EXIT_CODE,
@@ -225,6 +226,58 @@ test("handleRunnerExitForSupervisor: a stop the service sent is never charged, w
       atMs += 1_000;
     }
     assert.deepEqual(await readCrashHistory(home, EXIT_SERVER, atMs), [], "nothing charged to the budget");
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+async function attachWithKey(home: string, apiKey: string): Promise<void> {
+  await writeServerAttachment(home, {
+    kind: "computer-attachment",
+    serverId: EXIT_SERVER,
+    serverSlug: "alpha",
+    serverMachineId: "cm-same",
+    apiKey,
+    serverUrl: "https://api.example.test",
+    attachedAt: "2026-11-23T00:00:00.000Z",
+  });
+}
+
+test("handleRunnerExitForSupervisor: a late unlinked exit on a replaced key neither marks nor parks the new key", async () => {
+  const home = await mkdtemp(join(tmpdir(), "computer-unlinked-race-"));
+  try {
+    // The runner was spawned on the old key and got the terminal 401 ...
+    const rec: RunnerRecord = {
+      serverId: EXIT_SERVER, lifecycle: "running", stopping: false,
+      apiKeyFingerprint: apiKeyFingerprint("sk_computer_old_key"),
+    };
+    // ... and setup rotated the same Computer's key before the exit landed.
+    await attachWithKey(home, "sk_computer_new_key");
+    await clearTerminalUnlinkedForNewCredential(home, EXIT_SERVER);
+    const out = await exitOnce(home, rec, COMPUTER_MACHINE_UNLINKED_EXIT_CODE, 1_000_000);
+    assert.equal(await readTerminalUnlinked(home, EXIT_SERVER, "cm-same", "sk_computer_new_key"), null);
+    assert.equal(rec.lifecycle, "stopped");
+    assert.equal(rec.parkedUnlinked, undefined);
+    assert.deepEqual(out.transitions, ["running->stopped:exit-unlinked"]);
+    assert.deepEqual(out.reconciles, [0]);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("handleRunnerExitForSupervisor: an unlinked exit on the current key marks it (fingerprint only) and parks", async () => {
+  const home = await mkdtemp(join(tmpdir(), "computer-unlinked-race-"));
+  try {
+    await attachWithKey(home, "sk_computer_current_key");
+    const rec: RunnerRecord = {
+      serverId: EXIT_SERVER, lifecycle: "running", stopping: false,
+      apiKeyFingerprint: apiKeyFingerprint("sk_computer_current_key"),
+    };
+    await exitOnce(home, rec, COMPUTER_MACHINE_UNLINKED_EXIT_CODE, 1_000_000);
+    const marker = await readTerminalUnlinked(home, EXIT_SERVER, "cm-same", "sk_computer_current_key");
+    assert.equal(marker?.apiKeyFingerprint, apiKeyFingerprint("sk_computer_current_key"));
+    assert.equal(rec.lifecycle, "degraded");
+    assert.equal(rec.parkedUnlinked, true);
   } finally {
     await rm(home, { recursive: true, force: true });
   }

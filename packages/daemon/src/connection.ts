@@ -6,6 +6,7 @@ import {
   errorClassOf,
   MACHINE_DUPLICATE_CONNECTION_CLOSE_CODE,
   MACHINE_DUPLICATE_CONNECTION_CLOSE_REASON,
+  HANDSHAKE_REFUSAL_CODE_HEADER,
   MACHINE_DUPLICATE_CONNECTION_HELD_CLOSE_REASON,
   noopTracer,
   setClockTimeout,
@@ -73,7 +74,7 @@ export interface ConnectionOptions {
   onMessage: (msg: ServerToMachineMessage) => void;
   onConnect: () => void;
   onDisconnect: () => void;
-  onHandshakeRejected?: (event: { statusCode: number; reason: string | null }) => void;
+  onHandshakeRejected?: (event: { statusCode: number; reason: string | null; code?: string | null }) => void;
   onTraceEvent?: (name: string, attrs?: Record<string, unknown>, status?: TraceStatus, parent?: TraceContext | null) => void;
   /** Records the connect attempt span and the inbound message span. Default: noop. */
   tracer?: Tracer;
@@ -537,14 +538,17 @@ export class DaemonConnection {
       this.clearConnectTimeout();
       handshakeRejected = true;
       const reason = normalizeHandshakeReason(response.headers["slock-reason"]);
+      // The listed code beside the reason, where the Server sends one (HANDSHAKE_REFUSAL_CODE_HEADER).
+      const code = normalizeHandshakeReason(response.headers[HANDSHAKE_REFUSAL_CODE_HEADER.toLowerCase()]);
       const statusCode = response.statusCode ?? 0;
-      const reasonText = reason ? `, slock_reason=${reason}` : "";
+      const reasonText = `${reason ? `, slock_reason=${reason}` : ""}${code ? `, slock_refusal_code=${code}` : ""}`;
       this.cfPopValue = normalizeCfPopHeader(response.headers[CLOUDFRONT_POP_HEADER]);
       logger.error(`[Daemon] WebSocket handshake rejected (status=${statusCode}${reasonText}${this.cfPopLogField()})`);
       this.trace("daemon.connection.handshake_rejected", {
         status_code: statusCode,
         slock_reason_present: Boolean(reason),
         slock_reason: reason,
+        slock_refusal_code: code,
         cf_pop: this.cfPopValue,
       }, "error", connectAttempt.context);
       connectAttempt.end("error", { outcome: "handshake_rejected", status_code: statusCode });
@@ -572,7 +576,7 @@ export class DaemonConnection {
       if (statusCode === 409 && reason !== null && reason === MACHINE_DUPLICATE_CONNECTION_HELD_CLOSE_REASON) {
         this.noteDuplicateMachineClose(reason);
       }
-      this.options.onHandshakeRejected?.({ statusCode, reason });
+      this.options.onHandshakeRejected?.({ statusCode, reason, code });
       response.resume();
       try { ws.terminate(); } catch { /* ignore */ }
     });

@@ -12,10 +12,11 @@ import {
   SelectTrigger,
   SelectValue,
   Textarea,
+  helperText,
 } from "@botiverse/raft-ui";
 import { Upload } from "lucide-react";
 import { useCallback, useMemo, useRef } from "react";
-import type { ChangeEvent } from "react";
+import type { ChangeEvent, Ref } from "react";
 import { useIntl } from "react-intl";
 import FormField from "../../ui/FormField";
 import { AppWhenToUseField } from "../AppWhenToUseField";
@@ -35,6 +36,7 @@ export function McpAppProfileSection({
   seed,
   disabled,
   logo,
+  nameRef,
 }: {
   profile: McpAppProfileDraft;
   onChange: (patch: Partial<McpAppProfileDraft>) => void;
@@ -43,6 +45,8 @@ export function McpAppProfileSection({
   disabled: boolean;
   /** Upload/reset for a saved App; null for a new one (register first, as for an ordinary App). */
   logo: { uploading: boolean; onUpload: (file: File) => void; onReset: () => void } | null;
+  /** The name field, for the details' Edit to move focus into. */
+  nameRef?: Ref<HTMLInputElement>;
 }) {
   const { formatMessage } = useIntl();
   const logoInputRef = useRef<HTMLInputElement | null>(null);
@@ -70,7 +74,7 @@ export function McpAppProfileSection({
          
           size="compact"
           // Only before the app exists, which is when there is no upload yet: how to get one (HelperText step 1).
-          hint={logo ? undefined : formatMessage({ id: "settings.connectedApps.logoHintNew" })}
+          hint={logo ? undefined : helperText(formatMessage({ id: "settings.connectedApps.logoHintNew" }), { why: "recovery", about: "logo" })}
         >
           <div className="stack-y-2">
             <div className="flex h-[120px] w-[120px] items-center justify-center border-2 border-dashed border-line-strong bg-layer-sidebar">
@@ -102,6 +106,7 @@ export function McpAppProfileSection({
         <div className="stack-y-3">
           <FormField label={formatMessage({ id: "settings.connectedApps.appNameLabel" })} size="compact">
             <Input
+              ref={nameRef}
               type="text"
               value={profile.name}
               onChange={handleName}

@@ -35,6 +35,12 @@ const RENAME_BODY = "public.oauth_client_change_key(uuid, text, boolean, text, u
 const LEGACY_KEYS = "public.oauth_client_legacy_scope_keys()";
 // The template entries' helper: never App Admin's to call.
 const TEMPLATE_ENTRY = "public.mcp_app_template_admin_entry(public.mcp_app_templates)";
+// The home move's plan and its description, behind App Admin's two entries: the owner's only.
+const MOVE_HOME_PLAN = "public.oauth_client_move_home_plan(uuid, text, text, boolean)";
+const MOVE_HOME_DESCRIBE = "public.oauth_client_move_home_describe(jsonb)";
+// The release note review entries' helpers: the owner's only.
+const RELEASE_NOTE_REASON = "public.app_release_note_review_reason(text)";
+const RELEASE_NOTE_RECORD = "public.app_release_note_review_record(uuid, uuid, uuid, text, uuid, jsonb)";
 // App Admin's guard looks the marker up; it never executes it.
 const MARKER = MARKETPLACE_PERMISSION_REVIEW_MARKER_FUNCTION;
 const BOTIVERSE_SERVER_ID = "95f993fa-2a68-4797-b8ae-7beb7d984ada";
@@ -156,7 +162,7 @@ test("until app_admin_operator exists the reconciler grants nothing and writes n
     assert.equal((await pg.query("SELECT 1 FROM public.app_admin_privilege_receipts")).rows.length, 0);
     assert.equal(await verifyRefusal(pg), "role_missing");
     // Nobody but the owner may run the functions, the bodies and gate behind the entries, or the reconciler.
-    for (const fn of [...APP_ADMIN_EXECUTABLE_FUNCTIONS, PUBLISH_BODY, CARD_URL_BODY, PERMISSION_BODY, GATE, RENAME_BODY, LEGACY_KEYS, MARKER, TEMPLATE_ENTRY, "public.reconcile_app_admin_privileges()"]) {
+    for (const fn of [...APP_ADMIN_EXECUTABLE_FUNCTIONS, PUBLISH_BODY, CARD_URL_BODY, PERMISSION_BODY, GATE, RENAME_BODY, LEGACY_KEYS, MARKER, TEMPLATE_ENTRY, MOVE_HOME_PLAN, MOVE_HOME_DESCRIBE, RELEASE_NOTE_REASON, RELEASE_NOTE_RECORD, "public.reconcile_app_admin_privileges()"]) {
       const { rows } = await pg.query<{ allowed: boolean }>("SELECT pg_catalog.has_function_privilege('public', $1, 'EXECUTE') AS allowed", [fn]);
       assert.equal(rows[0]?.allowed, false, fn);
     }
@@ -174,7 +180,7 @@ test("app_admin_operator decides reviews through the gated entries but cannot ca
       "SELECT migration_tag, applied_by FROM public.app_admin_privilege_receipts WHERE contract_key = $1",
       [APP_ADMIN_PRIVILEGE_CONTRACT_KEY],
     );
-    assert.equal(APP_ADMIN_PRIVILEGE_CONTRACT_KEY, "app-admin-functions-v9");
+    assert.equal(APP_ADMIN_PRIVILEGE_CONTRACT_KEY, "app-admin-functions-v13");
     assert.deepEqual(receipt, { migration_tag: APP_ADMIN_PRIVILEGE_MIGRATION_TAG, applied_by: "postgres" });
 
     const first = await publishRequest(pg);
@@ -436,16 +442,28 @@ test("connected as app_admin_operator: the listed columns read, every other colu
   try {
     await pg.query(`CREATE ROLE ${APP_ADMIN_OPERATOR_ROLE} NOLOGIN`);
     assert.equal(await reconcileAndVerifyAppAdminPrivileges(query(pg)), "verified");
-    const { rows: columns } = await pg.query<{ relation: string; column_name: string }>(
-      `SELECT c.relname AS relation, a.attname AS column_name
+    const { rows: columns } = await pg.query<{ relation: string; column_name: string; always_identity: boolean }>(
+      `SELECT c.relname AS relation, a.attname AS column_name, a.attidentity = 'a' AS always_identity
          FROM pg_catalog.pg_class c
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
          JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
         WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
         ORDER BY 1, a.attnum`,
     );
+    // The column each table's UPDATE probe sets: the first one Postgres lets an
+    // UPDATE name. A GENERATED ALWAYS identity column is refused with 428C9
+    // before the privilege check, so it would hide the 42501 under test.
     const firstColumn = new Map<string, string>();
-    for (const { relation, column_name: column } of columns) if (!firstColumn.has(relation)) firstColumn.set(relation, column);
+    for (const { relation, column_name: column, always_identity: alwaysIdentity } of columns) {
+      if (!alwaysIdentity && !firstColumn.has(relation)) firstColumn.set(relation, column);
+    }
+    // Every table stays in the write probes: one made only of ALWAYS identity
+    // columns would otherwise drop out of them unnoticed.
+    assert.deepEqual(
+      [...new Set(columns.map((column) => column.relation))].filter((relation) => !firstColumn.has(relation)),
+      [],
+      "tables with no column an UPDATE may set",
+    );
     const ident = (name: string) => `"${name}"`;
     // What must never be listed, by name: the review reads the list against this too.
     const credentialShaped = /secret|password|hash|token|email|webhook|credential|encrypted|api_key|code_challenge/;
@@ -487,6 +505,41 @@ test("connected as app_admin_operator: the listed columns read, every other colu
   }
 });
 
+// App release notes (#proj-apps:#111): App Admin reviews them through a definer
+// function (a later migration), never with a privilege on the table.
+test("app_admin_operator has no privilege on app_release_notes: not listed, every read and write refused", async () => {
+  assert.equal(APP_ADMIN_READABLE_COLUMNS.app_release_notes, undefined);
+  const pg = await migrated();
+  try {
+    await pg.query(`CREATE ROLE ${APP_ADMIN_OPERATOR_ROLE} NOLOGIN`);
+    assert.equal(await reconcileAndVerifyAppAdminPrivileges(query(pg)), "verified");
+    for (const privilege of ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"]) {
+      const { rows } = await pg.query<{ allowed: boolean }>("SELECT pg_catalog.has_table_privilege($1, 'public.app_release_notes', $2) AS allowed", [APP_ADMIN_OPERATOR_ROLE, privilege]);
+      assert.equal(rows[0]?.allowed, false, privilege);
+    }
+    const { rows: columns } = await pg.query<{ allowed: boolean }>("SELECT pg_catalog.has_any_column_privilege($1, 'public.app_release_notes', 'SELECT') AS allowed", [APP_ADMIN_OPERATOR_ROLE]);
+    assert.equal(columns[0]?.allowed, false, "no column of it either");
+    await pg.query(`SET ROLE ${APP_ADMIN_OPERATOR_ROLE}`);
+    try {
+      for (const statement of [
+        "SELECT id FROM public.app_release_notes LIMIT 0",
+        "UPDATE public.app_release_notes SET state = 'approved'",
+        "DELETE FROM public.app_release_notes",
+      ]) {
+        assert.equal(await sqlState(pg.query(statement)), "42501", statement);
+      }
+    } finally {
+      await pg.query("RESET ROLE");
+    }
+    // A stray grant fails verification, and the reconciler revokes it by name.
+    await pg.query(`GRANT SELECT ON public.app_release_notes TO ${APP_ADMIN_OPERATOR_ROLE}`);
+    assert.equal(await verifyRefusal(pg), "unexpected:public.app_release_notes");
+    assert.equal(await reconcileAndVerifyAppAdminPrivileges(query(pg)), "verified");
+  } finally {
+    await pg.close();
+  }
+});
+
 test("a stray grant on a decision body, the gate or the marker does not survive the reconciler", async () => {
   // The verifier refuses executable definer functions only (an invoker-rights
   // body does nothing without table privileges); the reconciler still revokes
@@ -494,7 +547,7 @@ test("a stray grant on a decision body, the gate or the marker does not survive 
   const pg = await migrated();
   try {
     await pg.query(`CREATE ROLE ${APP_ADMIN_OPERATOR_ROLE} NOLOGIN`);
-    const bodies = [PUBLISH_BODY, CARD_URL_BODY, PERMISSION_BODY, GATE, RENAME_BODY, LEGACY_KEYS, MARKER, TEMPLATE_ENTRY];
+    const bodies = [PUBLISH_BODY, CARD_URL_BODY, PERMISSION_BODY, GATE, RENAME_BODY, LEGACY_KEYS, MARKER, TEMPLATE_ENTRY, MOVE_HOME_PLAN, MOVE_HOME_DESCRIBE, RELEASE_NOTE_REASON, RELEASE_NOTE_RECORD];
     for (const fn of bodies) await pg.query(`GRANT EXECUTE ON FUNCTION ${fn} TO ${APP_ADMIN_OPERATOR_ROLE}`);
     assert.equal(await reconcileAndVerifyAppAdminPrivileges(query(pg)), "verified");
     for (const fn of bodies) {
@@ -767,6 +820,88 @@ test("template v2 gates humans and Agents, attributes actual actors, restores sa
   } finally { await pg.close(); }
 });
 
+test("template v3 saves the OAuth client setup with the template in one revision, NULL clears it, an invalid one is refused, and v2 keeps it", async () => {
+  const pg = await migrated();
+  try {
+    await pg.query(`CREATE ROLE ${APP_ADMIN_OPERATOR_ROLE} NOLOGIN`);
+    assert.equal(await reconcileAndVerifyAppAdminPrivileges(query(pg)), "verified");
+    const { userId } = await publishRequest(pg, "published");
+    await botiverseAdmin(pg, userId);
+    type Entry = { id: string; revision: number; oauthClientMode: string; oauthClientSetup: unknown };
+    const setup = { consoleUrl: "https://app.example.test/apps", docsUrl: "https://docs.example.test/oauth", scopes: ["default", "tasks:read"], tokenEndpointAuthMethod: "client_secret_post", note: "Choose the MCP app type." };
+    const other = { consoleUrl: "https://other.example.test/" };
+    const json = (value: unknown) => value === null ? null : JSON.stringify(value);
+    const create = async (key: string, value: unknown) => (await pg.query<{ result: Entry | null }>(
+      "SELECT public.app_admin_create_mcp_app_template_v3($1, 'fixture', 'desc', 'https://example.test/', NULL, 'Other', 'https://example.test/mcp', 'oauth', 'registered', $2::jsonb, $3, 'human', $4) AS result",
+      [key, json(value), BOTIVERSE_SERVER_ID, userId],
+    )).rows[0]!.result;
+    const editV3 = async (id: string, revision: number, value: unknown) => (await pg.query<{ result: Entry | null }>(
+      "SELECT public.app_admin_update_mcp_app_template_v3($1, $2, 'edit', 'desc', 'https://example.test/', NULL, 'Other', 'https://example.test/mcp', 'oauth', 'registered', $3::jsonb, $4, 'human', $5) AS result",
+      [id, revision, json(value), BOTIVERSE_SERVER_ID, userId],
+    )).rows[0]!.result;
+    const editV2 = async (id: string, revision: number) => (await pg.query<{ result: Entry | null }>(
+      "SELECT public.app_admin_update_mcp_app_template_v2($1, $2, 'v2 edit', 'desc', 'https://example.test/', NULL, 'Other', 'https://example.test/mcp', 'oauth', 'registered', $3, 'human', $4) AS result",
+      [id, revision, BOTIVERSE_SERVER_ID, userId],
+    )).rows[0]!.result;
+    let templateId = "";
+    await pg.query(`SET ROLE ${APP_ADMIN_OPERATOR_ROLE}`);
+    try {
+      for (const invalid of [
+        {},
+        ["https://app.example.test/"],
+        { consoleUrl: "http://app.example.test/" },
+        { consoleUrl: "https://app.example.test/", extra: true },
+        { consoleUrl: "https://app.example.test/", docsUrl: null },
+        { consoleUrl: "https://app.example.test/", scopes: ["two words"] },
+        { consoleUrl: "https://app.example.test/", scopes: [""] },
+        { consoleUrl: "https://app.example.test/", scopes: ["s".repeat(501)] },
+        // Joined with spaces one past the Connection's 4000-character scope.
+        { consoleUrl: "https://app.example.test/", scopes: [...Array.from({ length: 7 }, (_, i) => String(i).repeat(500)), "z".repeat(494)] },
+        // 4000 characters but 4001 JavaScript string units: the Connection counts a 🌱 as two.
+        { consoleUrl: "https://app.example.test/", scopes: [...Array.from({ length: 7 }, (_, i) => String(i).repeat(500)), `${"z".repeat(492)}🌱`] },
+        { docsUrl: "https://docs.example.test/", note: "No console link." },
+        { consoleUrl: "https://app.example.test/", scopes: "default" },
+        { consoleUrl: "https://app.example.test/", tokenEndpointAuthMethod: "private_key_jwt" },
+        { consoleUrl: "https://app.example.test/", note: "   " },
+      ]) {
+        assert.equal(await sqlState(create("invalid-setup", invalid)), "RVW01", JSON.stringify(invalid));
+      }
+      // Ordinary scopes, one at the 500-character limit (past a regex repetition bound) and scopes joined to exactly 4000 are accepted.
+      for (const [key, scopes] of [
+        ["long-scope", ["default", "s".repeat(500)]],
+        ["full-scope", [...Array.from({ length: 7 }, (_, i) => String(i).repeat(500)), "z".repeat(493)]],
+        ["full-scope-astral", [...Array.from({ length: 7 }, (_, i) => String(i).repeat(500)), `${"z".repeat(491)}🌱`]],
+      ] as const) {
+        const value = { consoleUrl: "https://app.example.test/", scopes: [...scopes] };
+        assert.deepEqual((await create(key, value))?.oauthClientSetup, value, key);
+      }
+      // A field's own limit counts characters, as the server's Zod read does: 300 🌱 is a valid note.
+      const sprouts = { consoleUrl: "https://app.example.test/", note: "🌱".repeat(300) };
+      assert.deepEqual((await create("astral-note", sprouts))?.oauthClientSetup, sprouts);
+      const created = await create("setup-fixture", setup);
+      assert.ok(created); templateId = created.id;
+      assert.deepEqual([created.revision, created.oauthClientSetup], [1, setup]);
+      const kept = await editV2(templateId, 1);
+      assert.deepEqual([kept?.revision, kept?.oauthClientSetup], [2, setup], "v2 leaves the setup as it was");
+      const replaced = await editV3(templateId, 2, other);
+      assert.deepEqual([replaced?.revision, replaced?.oauthClientSetup], [3, other], "v3 replaces the whole object in one revision");
+      assert.equal(await sqlState(editV3(templateId, 3, { consoleUrl: "ftp://app.example.test/" })), "RVW01");
+      assert.equal(await editV3(templateId, 9, null), null, "a stale revision changes nothing");
+      const cleared = await editV3(templateId, 3, null);
+      assert.deepEqual([cleared?.revision, cleared?.oauthClientSetup], [4, null]);
+      assert.deepEqual((await pg.query("SELECT oauth_client_setup FROM public.mcp_app_templates WHERE id = $1", [templateId])).rows, [{ oauth_client_setup: null }], "App Admin can read the column");
+      assert.equal(await sqlState(pg.query("SELECT public.mcp_app_template_oauth_client_setup_valid('{}'::jsonb)")), "42501");
+    } finally { await pg.query("RESET ROLE"); }
+    assert.deepEqual((await pg.query("SELECT key FROM public.mcp_app_templates WHERE key = 'invalid-setup'")).rows, [], "a refused setup writes no template");
+    const events = (await pg.query<{ event_type: string; metadata: Record<string, unknown>; diff: Record<string, unknown> | null }>(
+      "SELECT event_type, metadata, diff FROM public.integration_audit_events WHERE target_id = $1 ORDER BY (metadata->>'revision')::integer", [templateId],
+    )).rows;
+    assert.deepEqual(events.map((event) => event.event_type), ["mcp_app.template_created", "mcp_app.template_updated", "mcp_app.template_updated", "mcp_app.template_updated"]);
+    assert.deepEqual(events[0]?.metadata.oauthClientSetup, setup);
+    assert.deepEqual(events.slice(1).map((event) => event.diff?.oauthClientSetup ?? "not recorded"), ["not recorded", { before: setup, after: other }, { before: other, after: null }]);
+  } finally { await pg.close(); }
+});
+
 test("template manager probe is a read-only restricted-role boolean matching the locked write gate", async () => {
   const pg = await migrated();
   try {
@@ -816,4 +951,352 @@ test("template manager probe is a read-only restricted-role boolean matching the
     assert.equal(await probe('agent', agent), false);
     await pg.query('RESET ROLE');
   } finally { await pg.close(); }
+});
+
+test("app_admin_set_account_login_suspension gates on human Botiverse owner/admin, requires reason on suspend and resume, audits both, and blocks direct writes", async () => {
+  const pg = await migrated();
+  try {
+    await pg.query(`CREATE ROLE ${APP_ADMIN_OPERATOR_ROLE} NOLOGIN`);
+    assert.equal(await reconcileAndVerifyAppAdminPrivileges(query(pg)), "verified");
+    const { userId: adminId, clientId: accountAppId } = await publishRequest(pg, "published");
+    const { userId: outsiderId, clientId: serverAppId } = await publishRequest(pg, "published");
+    const { userId: memberId, clientId: builtinAppId } = await publishRequest(pg, "published");
+    const { userId: retiredAdminId, clientId: platformAppId } = await publishRequest(pg, "published");
+    await botiverseAdmin(pg, adminId);
+    await botiverseAdmin(pg, retiredAdminId);
+    await pg.query("UPDATE public.users SET retired_at = now() WHERE id = $1", [retiredAdminId]);
+    await pg.query("INSERT INTO public.server_members (server_id, user_id, role) VALUES ($1, $2, 'member')", [BOTIVERSE_SERVER_ID, memberId]);
+    await pg.query("UPDATE public.oauth_clients SET login_mode = 'account' WHERE id = $1", [accountAppId]);
+    await pg.query("UPDATE public.oauth_clients SET login_mode = 'account', app_type = 'slock_builtin' WHERE id = $1", [builtinAppId]);
+    await pg.query("UPDATE public.oauth_clients SET login_mode = 'account' WHERE id = $1", [platformAppId]);
+    await pg.query(
+      `INSERT INTO public.external_app_registrations (
+         id, oauth_client_id, provider, environment, state,
+         provider_app_id, provider_oauth_client_id, capability_manifest_version, capability_manifest_hash
+       ) VALUES (gen_random_uuid(), $1, 'slack', 'test', 'active', 'A-TEST-1', 'C-TEST-1', 1, 'manifest-hash-1')`,
+      [platformAppId],
+    );
+    const adminAgentId = randomUUID();
+    await pg.query("INSERT INTO public.agents (id, server_id, name) VALUES ($1, $2, 'botiverse-admin-agent')", [adminAgentId, BOTIVERSE_SERVER_ID]);
+    await pg.query("INSERT INTO public.server_agent_members (server_id, agent_id, role) VALUES ($1, $2, 'admin')", [BOTIVERSE_SERVER_ID, adminAgentId]);
+
+    const callSet = (clientId: string | null, suspended: boolean | null, reason: string | null, actorType: string, actorId: string | null) =>
+      pg.query<{ result: Record<string, unknown> }>(
+        "SELECT public.app_admin_set_account_login_suspension($1, $2, $3, $4, $5) AS result",
+        [clientId, suspended, reason, actorType, actorId],
+      );
+
+    const meta = (await pg.query<{ prosecdef: boolean; provolatile: string; proconfig: string[] }>(
+      "SELECT prosecdef, provolatile, proconfig FROM pg_proc WHERE oid = 'public.app_admin_set_account_login_suspension(uuid,boolean,text,text,uuid)'::regprocedure",
+    )).rows[0]!;
+    assert.deepEqual(meta, { prosecdef: true, provolatile: "v", proconfig: ["search_path=pg_catalog, pg_temp"] });
+
+    let auditIds!: {
+      hyphenSuspended: string;
+      hyphenResumed: string;
+      suspended: string;
+      resumed: string;
+    };
+    await pg.query(`SET ROLE ${APP_ADMIN_OPERATOR_ROLE}`);
+    try {
+      for (const table of ["oauth_clients", "integration_audit_events", "users", "servers", "server_members", "external_app_registrations"]) {
+        await pg.query(`CREATE TEMP TABLE ${table} (id uuid)`);
+      }
+
+      // Agents (even Botiverse admin agents), non-Botiverse humans, and non-admin Botiverse members are refused with RVW07;
+      // retired Botiverse admins are refused with RVW01.
+      assert.equal(await sqlState(callSet(accountAppId, true, "incident", "agent", adminAgentId)), "RVW07");
+      assert.equal(await sqlState(callSet(accountAppId, true, "incident", "human", outsiderId)), "RVW07");
+      assert.equal(await sqlState(callSet(accountAppId, true, "incident", "human", memberId)), "RVW07");
+      assert.equal(await sqlState(callSet(accountAppId, true, "incident", "human", retiredAdminId)), "RVW01");
+      // Invalid arguments: null, blank/whitespace (including Unicode em-space U+2003), control chars, oversized reason -> RVW01.
+      assert.equal(await sqlState(callSet(accountAppId, true, "   \t\n ", "human", adminId)), "RVW01");
+      assert.equal(await sqlState(callSet(accountAppId, true, "\u2003\u2005", "human", adminId)), "RVW01");
+      assert.equal(await sqlState(callSet(accountAppId, true, "bad\x07reason", "human", adminId)), "RVW01");
+      assert.equal(await sqlState(callSet(accountAppId, true, "x".repeat(1001), "human", adminId)), "RVW01");
+      assert.equal(await sqlState(callSet(null, true, "incident", "human", adminId)), "RVW01");
+      // Unknown, server-mode, built-in, and platform-managed Apps are refused.
+      assert.equal(await sqlState(callSet(randomUUID(), true, "incident", "human", adminId)), "RVW02");
+      assert.equal(await sqlState(callSet(serverAppId, true, "incident", "human", adminId)), "RVW04");
+      assert.equal(await sqlState(callSet(builtinAppId, true, "incident", "human", adminId)), "RVW04");
+      assert.equal(await sqlState(callSet(platformAppId, true, "incident", "human", adminId)), "RVW04");
+      // Resuming an already-active App conflicts with RVW05 and carries structured JSON state in DETAIL.
+      let alreadyActiveDetail: string | undefined;
+      try {
+        await callSet(accountAppId, false, "already active", "human", adminId);
+        assert.fail("expected RVW05");
+      } catch (error) {
+        assert.equal((error as { code?: string }).code, "RVW05");
+        alreadyActiveDetail = (error as { detail?: string }).detail;
+      }
+      assert.deepEqual(JSON.parse(alreadyActiveDetail ?? "{}"), {
+        suspended: false,
+        suspendedAt: null,
+        suspendedReason: null,
+      });
+
+      // Hyphen-bounded reasons (regression for btrim range bug) are preserved verbatim.
+      const hyphenSuspended = (await callSet(accountAppId, true, "\u2003-Stamp OAuth loop incident #42-\u2003", "human", adminId)).rows[0]!.result;
+      assert.equal(hyphenSuspended.suspendedReason, "-Stamp OAuth loop incident #42-");
+      const hyphenResumed = (await callSet(accountAppId, false, "---", "human", adminId)).rows[0]!.result;
+
+      // Suspend succeeds and records trimmed reason + audit row.
+      const suspended = (await callSet(accountAppId, true, "  Stamp OAuth loop incident #42  ", "human", adminId)).rows[0]!.result;
+      assert.equal(suspended.clientId, accountAppId);
+      assert.equal(suspended.suspended, true);
+      assert.equal(typeof suspended.suspendedAt, "string");
+      assert.equal(suspended.suspendedReason, "Stamp OAuth loop incident #42");
+      assert.equal(typeof suspended.auditEventId, "string");
+
+      // App Admin can read login_mode and suspension columns, but never write oauth_clients directly.
+      const readBack = (await pg.query<{ login_mode: string; account_login_suspended_at: unknown; account_login_suspended_reason: string | null }>(
+        "SELECT login_mode, account_login_suspended_at, account_login_suspended_reason FROM public.oauth_clients WHERE id = $1",
+        [accountAppId],
+      )).rows[0]!;
+      assert.equal(readBack.login_mode, "account");
+      assert.ok(readBack.account_login_suspended_at);
+      assert.equal(readBack.account_login_suspended_reason, "Stamp OAuth loop incident #42");
+      assert.equal(await sqlState(pg.query("UPDATE public.oauth_clients SET account_login_suspended_at = NULL WHERE id = $1", [accountAppId])), "42501");
+
+      // Double-suspend conflicts with RVW05 (with current state in DETAIL); resume without reason is refused with RVW01.
+      let alreadySuspendedDetail: string | undefined;
+      try {
+        await callSet(accountAppId, true, "second suspend", "human", adminId);
+        assert.fail("expected RVW05");
+      } catch (error) {
+        assert.equal((error as { code?: string }).code, "RVW05");
+        alreadySuspendedDetail = (error as { detail?: string }).detail;
+      }
+      const parsedSuspendedDetail = JSON.parse(alreadySuspendedDetail ?? "{}") as Record<string, unknown>;
+      assert.equal(parsedSuspendedDetail.suspended, true);
+      assert.equal(parsedSuspendedDetail.suspendedReason, "Stamp OAuth loop incident #42");
+      assert.equal(typeof parsedSuspendedDetail.suspendedAt, "string");
+      assert.equal(await sqlState(callSet(accountAppId, false, "   ", "human", adminId)), "RVW01");
+      assert.equal(await sqlState(callSet(accountAppId, false, "\u2003", "human", adminId)), "RVW01");
+      assert.equal(await sqlState(callSet(accountAppId, false, "fix deployed", "agent", adminAgentId)), "RVW07");
+
+      // Resume succeeds, clears suspension columns, and audits previous state + resume reason.
+      const resumed = (await callSet(accountAppId, false, "  Fix deployed in .423  ", "human", adminId)).rows[0]!.result;
+      assert.equal(resumed.clientId, accountAppId);
+      assert.equal(resumed.suspended, false);
+      assert.equal(resumed.suspendedAt, null);
+      assert.equal(resumed.suspendedReason, null);
+      assert.equal(typeof resumed.auditEventId, "string");
+
+      // Temp tables stayed untouched.
+      assert.equal((await pg.query("SELECT 1 FROM pg_temp.oauth_clients UNION ALL SELECT 1 FROM pg_temp.integration_audit_events")).rows.length, 0);
+
+      // Capture exact audit IDs so assertions never depend on same-ms created_at ties.
+      auditIds = {
+        hyphenSuspended: String(hyphenSuspended.auditEventId),
+        hyphenResumed: String(hyphenResumed.auditEventId),
+        suspended: String(suspended.auditEventId),
+        resumed: String(resumed.auditEventId),
+      };
+    } finally {
+      await pg.query("RESET ROLE");
+    }
+
+    const clientKey = (await pg.query<{ client_id: string }>(
+      "SELECT client_id FROM public.oauth_clients WHERE id = $1",
+      [accountAppId],
+    )).rows[0]!.client_id;
+    const { rows: [after] } = await pg.query<{ account_login_suspended_at: unknown; account_login_suspended_reason: string | null }>(
+      "SELECT account_login_suspended_at, account_login_suspended_reason FROM public.oauth_clients WHERE id = $1",
+      [accountAppId],
+    );
+    assert.deepEqual(after, { account_login_suspended_at: null, account_login_suspended_reason: null });
+
+    const { rows: events } = await pg.query<{
+      id: string;
+      event_type: string;
+      event_category: string;
+      actor_type: string;
+      actor_id: string;
+      source: string;
+      metadata: Record<string, unknown>;
+    }>(
+      `SELECT id, event_type, event_category, actor_type, actor_id, source, metadata
+         FROM public.integration_audit_events
+        WHERE client_id = $1 AND event_type IN ('oauth.account_login_suspended', 'oauth.account_login_resumed')`,
+      [accountAppId],
+    );
+    assert.equal(events.length, 4);
+    const byId = new Map(events.map((row) => [row.id, row]));
+    const evHyphenSuspend = byId.get(auditIds.hyphenSuspended)!;
+    const evHyphenResume = byId.get(auditIds.hyphenResumed)!;
+    const evSuspend = byId.get(auditIds.suspended)!;
+    const evResume = byId.get(auditIds.resumed)!;
+    assert.ok(evHyphenSuspend && evHyphenResume && evSuspend && evResume);
+    assert.equal(evHyphenSuspend.event_type, "oauth.account_login_suspended");
+    assert.equal(evHyphenSuspend.metadata.reason, "-Stamp OAuth loop incident #42-");
+    assert.equal(evHyphenResume.event_type, "oauth.account_login_resumed");
+    assert.equal(evHyphenResume.metadata.reason, "---");
+    assert.equal(evHyphenResume.metadata.previousReason, "-Stamp OAuth loop incident #42-");
+    assert.deepEqual({
+      event_type: evSuspend.event_type,
+      event_category: evSuspend.event_category,
+      actor_type: evSuspend.actor_type,
+      actor_id: evSuspend.actor_id,
+      source: evSuspend.source,
+      metadata: evSuspend.metadata,
+    }, {
+      event_type: "oauth.account_login_suspended",
+      event_category: "revocation",
+      actor_type: "human",
+      actor_id: adminId,
+      source: "web",
+      metadata: { clientKey, reason: "Stamp OAuth loop incident #42" },
+    });
+    assert.equal(evResume.event_type, "oauth.account_login_resumed");
+    assert.equal(evResume.event_category, "registration");
+    assert.equal(evResume.actor_type, "human");
+    assert.equal(evResume.actor_id, adminId);
+    assert.equal(evResume.source, "web");
+    assert.equal(evResume.metadata.clientKey, clientKey);
+    assert.equal(evResume.metadata.reason, "Fix deployed in .423");
+    assert.equal(evResume.metadata.previousReason, "Stamp OAuth loop incident #42");
+    assert.equal(typeof evResume.metadata.previousSuspendedAt, "string");
+  } finally {
+    await pg.close();
+  }
+});
+
+test("app_admin_operator moves an App's home through the preview and move entries only, and its temporary tables cannot redirect them", async () => {
+  const pg = await migrated();
+  try {
+    await pg.query(`CREATE ROLE ${APP_ADMIN_OPERATOR_ROLE} NOLOGIN`);
+    assert.equal(await reconcileAndVerifyAppAdminPrivileges(query(pg)), "verified");
+    // A private shared App (publishRequest's Server is its home), installed on its home and on a target.
+    const { userId: homeOwnerId, clientId } = await publishRequest(pg, "private");
+    const { rows: [{ server_id: homeId }] } = await pg.query<{ server_id: string }>("SELECT server_id FROM oauth_clients WHERE id = $1", [clientId]);
+    const adminId = randomUUID();
+    const targetId = randomUUID();
+    await pg.query("INSERT INTO users (id, email, name, password_hash) VALUES ($1, $2, 'botiverse-admin', 'fixture-value-not-a-credential')", [adminId, `${adminId}@example.test`]);
+    await botiverseAdmin(pg, adminId);
+    await pg.query("INSERT INTO servers (id, name, slug, owner_id) VALUES ($1, 'Target', $2, $3)", [targetId, `t-${targetId.slice(0, 8)}`, adminId]);
+    await pg.query("INSERT INTO server_members (server_id, user_id, role) VALUES ($1, $2, 'owner')", [targetId, adminId]);
+    for (const serverId of [homeId, targetId]) {
+      await pg.query("INSERT INTO oauth_client_installs (id, server_id, client_id, installed_by_system) VALUES (gen_random_uuid(), $1, $2, true)", [serverId, clientId]);
+    }
+    const targetSlug = `t-${targetId.slice(0, 8)}`;
+    const preview = (actorType: string, actorId: string) => pg.query<{ result: { fingerprint: string; summary: string[] } }>(
+      "SELECT public.app_admin_preview_move_home_server($1::uuid, $2, 'keep', $3, $4::uuid) AS result", [clientId, targetSlug, actorType, actorId],
+    );
+    const move = (fingerprint: string) => pg.query<{ result: { moved: boolean } }>(
+      "SELECT public.app_admin_move_home_server($1::uuid, $2, 'keep', $3, 'human', $4::uuid, 'Owner asked') AS result", [clientId, targetSlug, fingerprint, adminId],
+    );
+
+    await pg.query(`SET ROLE ${APP_ADMIN_OPERATOR_ROLE}`);
+    let moved;
+    try {
+      for (const table of ["oauth_clients", "oauth_client_installs", "oauth_client_maintainers", "servers", "server_members", "integration_audit_events", "marketplace_review_outbox"]) {
+        await pg.query(`CREATE TEMP TABLE ${table} (id uuid)`);
+      }
+      assert.equal(await sqlState(pg.query(`SELECT ${MOVE_HOME_PLAN.replace(/\(.*/, "")}($1::uuid, $2, 'keep', false)`, [clientId, targetSlug])), "42501");
+      assert.equal(await sqlState(pg.query(`SELECT ${MOVE_HOME_DESCRIBE.replace(/\(.*/, "")}('{}'::jsonb)`)), "42501");
+      // The App's own Server's owner is not a Botiverse owner or admin.
+      assert.equal(await sqlState(preview("human", homeOwnerId)), "RVW07");
+      assert.equal(await sqlState(preview("agent", adminId)), "RVW07");
+      const shown = (await preview("human", adminId)).rows[0]!.result;
+      assert.match(shown.fingerprint, /^[0-9a-f]{64}$/);
+      assert.equal(await sqlState(move("0".repeat(64))), "RVW05");
+      moved = (await move(shown.fingerprint)).rows[0]!.result;
+      assert.equal(await sqlState(pg.query("UPDATE public.oauth_clients SET server_id = $1 WHERE id = $2", [homeId, clientId])), "42501");
+    } finally {
+      await pg.query("RESET ROLE");
+    }
+    assert.equal(moved.moved, true);
+    // The temporary tables outlive RESET ROLE: read the real ones by schema.
+    assert.equal((await pg.query("SELECT 1 FROM pg_temp.oauth_clients UNION ALL SELECT 1 FROM pg_temp.marketplace_review_outbox")).rows.length, 0);
+    const { rows: [after] } = await pg.query<{ server_id: string }>("SELECT server_id FROM public.oauth_clients WHERE id = $1", [clientId]);
+    assert.equal(after!.server_id, targetId);
+    const { rows: audit } = await pg.query<{ server_id: string }>(
+      "SELECT server_id FROM public.integration_audit_events WHERE client_id = $1 AND event_type = 'app.home_server_moved' ORDER BY server_id", [clientId],
+    );
+    assert.deepEqual(audit.map((row) => row.server_id), [homeId, targetId].sort());
+  } finally {
+    await pg.close();
+  }
+});
+
+test("app_admin_operator reviews release notes through the three entries only, a person's decision, and its temporary tables cannot redirect them", async () => {
+  const pg = await migrated();
+  try {
+    await pg.query(`CREATE ROLE ${APP_ADMIN_OPERATOR_ROLE} NOLOGIN`);
+    assert.equal(await reconcileAndVerifyAppAdminPrivileges(query(pg)), "verified");
+    const { userId: developerId, clientId } = await publishRequest(pg, "published");
+    const adminId = randomUUID();
+    await pg.query("INSERT INTO users (id, email, name, password_hash) VALUES ($1, $2, 'botiverse-admin', 'fixture-value-not-a-credential')", [adminId, `${adminId}@example.test`]);
+    await botiverseAdmin(pg, adminId);
+    const agentId = randomUUID();
+    await pg.query("INSERT INTO agents (id, server_id, name) VALUES ($1, $2, 'botiverse-admin-agent')", [agentId, BOTIVERSE_SERVER_ID]);
+    await pg.query("INSERT INTO server_agent_members (server_id, agent_id, role) VALUES ($1, $2, 'admin')", [BOTIVERSE_SERVER_ID, agentId]);
+    const noteId = randomUUID();
+    await pg.query(
+      "INSERT INTO app_release_notes (id, client_id, title, body, state, created_by_type, created_by_id) VALUES ($1, $2, 'Faster sync', 'Sync runs every minute.', 'pending_review', 'human', $3)",
+      [noteId, clientId, developerId],
+    );
+
+    await pg.query(`SET ROLE ${APP_ADMIN_OPERATOR_ROLE}`);
+    let decided: { state: string } | undefined;
+    let takenDown: { state: string } | undefined;
+    try {
+      for (const table of ["app_release_notes", "oauth_clients", "servers", "server_members", "users", "agents", "integration_audit_events", "marketplace_review_outbox"]) {
+        await pg.query(`CREATE TEMP TABLE ${table} (id uuid)`);
+      }
+      // The helpers and the table are the owner's.
+      assert.equal(await sqlState(pg.query("SELECT public.app_release_note_review_reason('x')")), "42501");
+      assert.equal(await sqlState(pg.query(
+        "SELECT public.app_release_note_review_record($1, $1, $1, 'app.release_note_approved', $1, '{}'::jsonb)", [clientId],
+      )), "42501");
+      assert.equal(await sqlState(pg.query("UPDATE public.app_release_notes SET state = 'approved'")), "42501");
+      // A Botiverse admin agent is refused on every entry.
+      assert.equal(await sqlState(pg.query("SELECT public.app_admin_list_release_note_reviews(NULL, NULL, 'agent', $1)", [agentId])), "RVW07");
+      assert.equal(await sqlState(pg.query("SELECT public.app_admin_decide_release_note_review($1, 'approve', NULL, 'agent', $2)", [noteId, agentId])), "RVW07");
+      assert.equal(await sqlState(pg.query("SELECT public.app_admin_take_down_release_note($1, 'x', 'agent', $2)", [noteId, agentId])), "RVW07");
+
+      const { rows: [listed] } = await pg.query<{ result: { notes: Array<{ noteId: string }> } }>(
+        "SELECT public.app_admin_list_release_note_reviews(NULL, NULL, 'human', $1) AS result", [adminId],
+      );
+      assert.deepEqual(listed!.result.notes.map((note) => note.noteId), [noteId]);
+      decided = (await pg.query<{ result: { state: string } }>(
+        "SELECT public.app_admin_decide_release_note_review($1, 'approve', NULL, 'human', $2) AS result", [noteId, adminId],
+      )).rows[0]!.result;
+      // Before taking it down, the reviewer reads the approved note's text.
+      const { rows: [approvedList] } = await pg.query<{ result: { notes: Array<{ noteId: string; body: string }> } }>(
+        "SELECT public.app_admin_list_release_note_reviews('approved', NULL, 'human', $1) AS result", [adminId],
+      );
+      assert.deepEqual(approvedList!.result.notes.map((note) => [note.noteId, note.body]), [[noteId, "Sync runs every minute."]]);
+      assert.equal(await sqlState(pg.query("SELECT public.app_admin_list_release_note_reviews('approved', NULL, 'agent', $1)", [agentId])), "RVW07");
+      takenDown = (await pg.query<{ result: { state: string } }>(
+        "SELECT public.app_admin_take_down_release_note($1, 'Misleading', 'human', $2) AS result", [noteId, adminId],
+      )).rows[0]!.result;
+    } finally {
+      await pg.query("RESET ROLE");
+    }
+    assert.deepEqual([decided?.state, takenDown?.state], ["approved", "withdrawn"]);
+    // One list entry, of the contract's signature: no other overload left behind.
+    const listEntry = APP_ADMIN_EXECUTABLE_FUNCTIONS.find((fn) => fn.startsWith("public.app_admin_list_release_note_reviews("))!;
+    assert.equal(listEntry, "public.app_admin_list_release_note_reviews(text, integer, text, uuid)");
+    const { rows: overloads } = await pg.query<{ contract: boolean }>(
+      "SELECT p.oid = pg_catalog.to_regprocedure($1)::oid AS contract FROM pg_catalog.pg_proc p WHERE p.proname = 'app_admin_list_release_note_reviews'",
+      [listEntry],
+    );
+    assert.deepEqual(overloads, [{ contract: true }]);
+    assert.equal((await pg.query("SELECT 1 FROM pg_temp.app_release_notes UNION ALL SELECT 1 FROM pg_temp.integration_audit_events UNION ALL SELECT 1 FROM pg_temp.marketplace_review_outbox")).rows.length, 0);
+    const { rows: [note] } = await pg.query<{ state: string; reviewed_by_id: string; withdrawn_by_id: string }>(
+      "SELECT state, reviewed_by_id, withdrawn_by_id FROM public.app_release_notes WHERE id = $1", [noteId],
+    );
+    assert.deepEqual(note, { state: "withdrawn", reviewed_by_id: adminId, withdrawn_by_id: adminId });
+    const { rows: outbox } = await pg.query<{ kind: string; release_note_id: string; cause: string }>(
+      "SELECT kind, release_note_id, cause FROM public.marketplace_review_outbox WHERE client_id = $1 ORDER BY seq", [clientId],
+    );
+    assert.deepEqual(outbox, [
+      { kind: "release_note_decided", release_note_id: noteId, cause: "app.release_note_approved" },
+      { kind: "release_note_decided", release_note_id: noteId, cause: "app.release_note_taken_down" },
+    ]);
+  } finally {
+    await pg.close();
+  }
 });

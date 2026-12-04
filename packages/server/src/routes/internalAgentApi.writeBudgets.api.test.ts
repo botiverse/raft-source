@@ -88,7 +88,7 @@ const CLASSES: Array<{ kind: AgentApiWriteBudgetClass; operation: string; ok: nu
   {
     // A batch of two tasks: two units.
     kind: "taskWrites", operation: "taskCreate", ok: 200, units: 2,
-    write: (baseUrl, s, key) => call(baseUrl, key, "POST", "/tasks", { channel: `#${s.channel.name}`, tasks: [{ title: "one" }, { title: "two" }] }),
+    write: (baseUrl, s, key) => call(baseUrl, key, "POST", "/tasks", { channel: `#${s.channel.name}`, tasks: [{ title: "one", source_message_id: s.messageId }, { title: "two", source_message_id: s.messageId }] }),
   },
   {
     kind: "channelWrites", operation: "channelCreate", ok: 200, units: 1,
@@ -166,7 +166,7 @@ test("a request larger than a whole budget is refused outright, never charged at
   const s = await seedServer("budget-size");
   const create = (count: number) => call(app.baseUrl, s.a.key, "POST", "/tasks", {
     channel: `#${s.channel.name}`,
-    tasks: Array.from({ length: count }, (_, i) => ({ title: `t${i}` })),
+    tasks: Array.from({ length: count }, (_, i) => ({ title: `t${i}`, source_message_id: s.messageId })),
   });
   __setAgentApiWriteBudgetsForTests({ taskWrites: { perAgent: 5, perServer: 100 } });
   const tooLarge = await create(6);

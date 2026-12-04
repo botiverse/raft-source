@@ -117,7 +117,7 @@ export function TaskContentSlot({ slot, closeSlot, focusRowAfterClose }: {
     coveredRef.current = false;
     const target = covered && shownRef.current?.taskId === slot.id ? shownRef.current : openedRef.current ? null : known;
     if (!target) return;
-    // Only while the address is still this slot's: a dialog over it that closed on its way out (View in thread
+    // Only while the address is still this slot's: a dialog over it that closed on its way out (View in channel
     // writes the channel's address before its route commits) must not bring the task back over the channel.
     if (new URLSearchParams(window.location.search).get("open") !== formatSearchOpenParam({ kind: "task", id: slot.id })) return;
     openedRef.current = true;

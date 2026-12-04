@@ -129,6 +129,18 @@ import {
 
 export const PROJECT_DIR = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 
+/**
+ * The workspace Computer version (packages/computer/package.json). raftdev's
+ * plain daemon reports it in `ready` (`--computer-version`): it runs the same
+ * workspace code a Computer build of that version would, and the server holds
+ * agents on a machine below its version floor or reporting none.
+ */
+export function workspaceComputerVersion(projectDir: string = PROJECT_DIR): string {
+  const pkg = JSON.parse(readFileSync(join(projectDir, "packages", "computer", "package.json"), "utf8")) as { version?: unknown };
+  if (typeof pkg.version !== "string" || !pkg.version.trim()) throw new Error("packages/computer/package.json has no version");
+  return pkg.version.trim();
+}
+
 /** Durable Docker ownership marker. Cleanup never owns an unlabeled resource. */
 export const RAFTDEV_MANAGED_LABEL: "com.botiverse.raftdev.managed" = SHARED_RAFTDEV_MANAGED_LABEL;
 const RAFTDEV_MANAGED_LABEL_ARG = `${RAFTDEV_MANAGED_LABEL}=true`;
@@ -4031,7 +4043,7 @@ function cmdStart(args: string[], preview?: PreviewStartHooks): void {
     daemonCmd += `${envAssign("SLOCK_DAEMON_TRACE_UPLOAD_INTERVAL_MS", "5000")} `;
   }
   daemonCmd += `${envAssign("SLOCK_HOME", e.SLOCK_HOME)} `;
-  daemonCmd += `pnpm --filter @botiverse/raft-daemon dev -- --server-url ${shellQuote(`http://localhost:${e.SERVER_PORT}`)} --api-key-file ${shellQuote(machineApiKeyFile)}`;
+  daemonCmd += `pnpm --filter @botiverse/raft-daemon dev -- --server-url ${shellQuote(`http://localhost:${e.SERVER_PORT}`)} --api-key-file ${shellQuote(machineApiKeyFile)} --computer-version ${shellQuote(workspaceComputerVersion())}`;
   if (startDaemon) {
     runRequiredTmux(
       ["new-window", "-t", e.TMUX_SESSION, "-n", "daemon", "-c", PROJECT_DIR, runTmuxShellCommand(daemonCmd)],

@@ -19,10 +19,18 @@ type BridgedToast = {
   actionProps?: { children: string; onClick: () => void };
   /** LocalizedToastProvider's extras, e.g. the person a toast is about. */
   data?: LocalizedToastData;
-  /** Milliseconds before it closes; see `toastTimeout` for the default. */
+  /** Milliseconds before it closes; see `toastTimeout` for the default. 0: it stays until closed. */
   timeout?: number;
+  /** Called once when it starts to close: by its timeout, a swipe, Esc, `closeToast`, or a newer toast replacing it. */
+  onClose?: () => void;
 };
-type ToastManager = { add: (toast: BridgedToast) => string | void; close?: (id: string) => void };
+type ToastManager = {
+  add: (toast: BridgedToast) => string | void;
+  close?: (id: string) => void;
+  update?: (id: string, toast: Partial<BridgedToast>) => void;
+  /** The toasts the manager holds now (Base UI's useToastManager), a closing one with transitionStatus "ending". */
+  toasts?: ReadonlyArray<{ id: string; transitionStatus?: string; limited?: boolean }>;
+};
 
 /**
  * Raft DS › Toast (raft-ui 0.28): a toast closes after 5 seconds, or after 8
@@ -32,6 +40,8 @@ type ToastManager = { add: (toast: BridgedToast) => string | void; close?: (id: 
  * time is set here.
  */
 export const TOAST_ACTION_TIMEOUT_MS = 8_000;
+/** The provider's own timeout (raft-ui 0.28), which a toast changed in place must restate (updateToast). */
+export const TOAST_DEFAULT_TIMEOUT_MS = 5_000;
 
 export function toastTimeout({ hasAction, type }: { hasAction: boolean; type?: string }): number | undefined {
   return hasAction || type === "error" ? TOAST_ACTION_TIMEOUT_MS : undefined;
@@ -80,6 +90,29 @@ export function closeToast(id: string | null | undefined): void {
   // Wherever it was shown: a manager closes only a toast of its own.
   manager?.close?.(id);
   for (const objectWindowManager of objectWindowManagers.values()) objectWindowManager.close?.(id);
+}
+
+/**
+ * Changes a toast `showToast` showed, in place (a running download's toast becoming its result, #proj-desktop:#58):
+ * the whole content is replaced (a field `toast` leaves out goes), and its timeout starts over from now. A toast no
+ * longer shown (closed, or replaced by a newer one) stays closed: the caller knows from its `onClose`.
+ */
+export function updateToast(id: string | null | undefined, toast: BridgedToast): void {
+  if (!id) return;
+  const timeout = toast.timeout ?? toastTimeout({ hasAction: Boolean(toast.actionProps), type: toast.type }) ?? TOAST_DEFAULT_TIMEOUT_MS;
+  const { onClose: _onClose, ...content } = toast;
+  // Wherever it was shown: a manager changes only a toast of its own.
+  for (const target of [manager, ...objectWindowManagers.values()]) {
+    target?.update?.(id, { description: undefined, actionProps: undefined, data: undefined, priority: undefined, ...content, timeout });
+  }
+}
+
+/** Whether a toast other than `id` shows now (in the app's viewport or an object window's). */
+export function isOtherToastShowing(id: string | null | undefined): boolean {
+  for (const target of [manager, ...objectWindowManagers.values()]) {
+    if (target?.toasts?.some((each) => each.id !== id && each.transitionStatus !== "ending" && !each.limited)) return true;
+  }
+  return false;
 }
 
 /** True while the app's toast viewport is mounted, so a toast shown now is seen. */

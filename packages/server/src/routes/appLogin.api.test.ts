@@ -589,7 +589,7 @@ async function assertRefused(baseUrl: string, userId: string, approved: { code: 
   const families = await familyIdsOf(userId);
   const res = await complete(baseUrl, { code: approved.code, codeVerifier: approved.verifier });
   assert.equal(res.status, 410, label);
-  assert.deepEqual(await res.json(), { error: "App login code could not be exchanged", code: "code_expired" }, label);
+  assert.deepEqual(await res.json(), { error: "This code has expired. Start again from the app.", code: "code_expired" }, label);
   assert.deepEqual(await familyIdsOf(userId), families, `${label}: no session issued`);
 }
 

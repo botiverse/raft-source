@@ -80,6 +80,11 @@ export function noteRoomsJoinDegraded(degraded: boolean): void {
   traceLiveSession(degraded ? "hold" : "recover", "rooms_join", degraded ? "degraded" : "joined");
 }
 
+/** Whether this socket's channel rooms are not joined yet (no channel message:new reaches it). */
+export function roomsJoinIsDegraded(): boolean {
+  return roomsJoinDegraded;
+}
+
 /** Recovery re-reads of the visible scopes (focus, visibility, online) at most once per this. */
 export const RECOVERY_SCOPE_SYNC_MIN_INTERVAL_MS = 5_000;
 

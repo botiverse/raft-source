@@ -20,7 +20,7 @@ import type { MarketplaceOAuthClientRecord, OAuthClientRecord } from "./connecte
 export type AppKind = "raftApp" | "connectedService";
 
 /** Where this Server got the App: the Yours filter. */
-export type AppOrigin = "internal" | "shared" | "marketplace";
+export type AppOrigin = "internal" | "shared" | "marketplace" | "url";
 
 /**
  * - `updateNeedsApproval`: a permission or agent-text update waits for an
@@ -80,6 +80,12 @@ export interface AppView {
   publisherName: string | null;
   /** "Listed by Raft": a connected service made from one of Raft's listings (Notion, Linear). */
   listedByRaft: boolean;
+  /**
+   * The host of an App added by its MCP URL ("mcp.feishu.cn"), after "Added
+   * with an MCP URL" on its source line (R12): the host only, never the
+   * address. Null for every other App, and when the server doesn't send it.
+   */
+  endpointHost: string | null;
   /** "made by {name}" for an internal App: the creator's user id, for the UI to resolve. Null when the source has none. */
   createdByUserId: string | null;
   /** How widely it is used: the server's bucket, or null. Never a number. */
@@ -159,10 +165,12 @@ export function raftAppOrigin(record: RaftAppRecord, serverId: string | undefine
 
 /**
  * A connected service's origin. From one of Raft's listings: marketplace.
- * One connected by its URL: internal.
+ * One someone connected by its MCP server address: url, a source of its own
+ * so Yours can list those Apps alone (R12, cindyz 2026-11-20). Nothing on the
+ * card names MCP: its source line says it was added with an MCP URL.
  */
 export function connectedServiceOrigin(source: Pick<McpAppListItem["source"], "kind">): AppOrigin {
-  return source.kind === "template" ? "marketplace" : "internal";
+  return source.kind === "template" ? "marketplace" : "url";
 }
 
 function reviewWaits(record: RaftAppRecord, context: AppViewContext): boolean {
@@ -219,9 +227,10 @@ export function raftAppView(record: RaftAppRecord, context: AppViewContext): App
     logoSeed: record.clientId,
     official: record.official === true,
     origin,
-    // An internal App's source line is "Internal · made by", not "By".
+    // An internal App's source line is "Built in-house · by", not "By".
     publisherName: internal ? null : inert("developer_name", publisher),
     listedByRaft: false,
+    endpointHost: null,
     createdByUserId: internal ? record.createdByUserId : null,
     reach: badge?.kind === "bucket" ? badge.bucket : null,
     added: marketplace ? !!marketplace.installedAt : !!record.installationId,
@@ -255,6 +264,7 @@ export function connectedServiceView(app: McpAppListItem, context: Pick<AppViewC
     origin: connectedServiceOrigin(app.source),
     publisherName: app.source.publisherName ?? null,
     listedByRaft: app.source.maintainedByRaft,
+    endpointHost: app.source.kind === "url" ? app.endpointHost ?? null : null,
     // The list item has no creator.
     createdByUserId: null,
     reach: null,
@@ -281,6 +291,8 @@ export function connectedServiceDetailView(appId: string, app: McpAppView): AppD
     origin: connectedServiceOrigin(app.source),
     publisherName: app.source.publisherName ?? null,
     listedByRaft: app.source.maintainedByRaft,
+    // The detail shows the whole address in its own row.
+    endpointHost: null,
     createdByUserId: null,
     reach: null,
     added: true,
@@ -324,6 +336,7 @@ export function listingView(listing: MarketplaceListing<MarketplaceOAuthClientRe
     origin: "marketplace",
     publisherName: listing.publisherName ?? null,
     listedByRaft: true,
+    endpointHost: null,
     createdByUserId: null,
     reach: listing.installBucket,
     added: listing.installed,

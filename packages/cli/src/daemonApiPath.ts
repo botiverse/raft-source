@@ -90,6 +90,11 @@ function cliErrorFromClientFailure(failure: DaemonApiClientFailure): CliError {
       }
       break;
     case "transport":
+      // ApiClient throws a CliError for a response it already explains (the
+      // Server's refusal of this agent's key, exit 77; a Worker scope refusal;
+      // an ended launch; a proxy 5xx); the shared raw client catches it at its
+      // transport boundary, so keep it as thrown, as agentApiPath does.
+      if (failure.error.cause instanceof CliError) return failure.error.cause;
       return new CliError({
         code: "CHECK_FAILED",
         message: failure.error.message,
@@ -176,6 +181,28 @@ export function createDaemonApiSurfaceClient(client: CliDaemonApiHttpClient) {
         requestClientAsApiResponse(daemonApi.proc.stop(body)),
       logs: (query: DaemonApiRequestQueryByRoute["procLogs"]) =>
         requestClientAsApiResponse(daemonApi.proc.logs(query)),
+    },
+    worker: {
+      start: (body: DaemonApiRequestBodyByRoute["workerStart"]) =>
+        requestClientAsApiResponse(daemonApi.worker.start(body)),
+      list: (query: DaemonApiRequestQueryByRoute["workerList"]) =>
+        requestClientAsApiResponse(daemonApi.worker.list(query)),
+      runtimes: () =>
+        requestClientAsApiResponse(daemonApi.worker.runtimes()),
+      send: (body: DaemonApiRequestBodyByRoute["workerSend"]) =>
+        requestClientAsApiResponse(daemonApi.worker.send(body)),
+      stop: (body: DaemonApiRequestBodyByRoute["workerStop"]) =>
+        requestClientAsApiResponse(daemonApi.worker.stop(body)),
+      report: (body: DaemonApiRequestBodyByRoute["workerReport"]) =>
+        requestClientAsApiResponse(daemonApi.worker.report(body)),
+      end: (body: DaemonApiRequestBodyByRoute["workerEnd"]) =>
+        requestClientAsApiResponse(daemonApi.worker.end(body)),
+      follow: (body: DaemonApiRequestBodyByRoute["workerFollow"]) =>
+        requestClientAsApiResponse(daemonApi.worker.follow(body)),
+      delegate: (body: DaemonApiRequestBodyByRoute["workerDelegate"]) =>
+        requestClientAsApiResponse(daemonApi.worker.delegate(body)),
+      undelegate: (body: DaemonApiRequestBodyByRoute["workerUndelegate"]) =>
+        requestClientAsApiResponse(daemonApi.worker.undelegate(body)),
     },
     wakeHints: {
       fetch: (query: DaemonApiRequestQueryByRoute["wakeHintsFetch"]) =>

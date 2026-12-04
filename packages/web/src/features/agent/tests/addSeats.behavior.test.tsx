@@ -272,6 +272,26 @@ test("Create Agent on a full Pro server: an owner adds a seat, then the agent is
   assert.equal(screen.queryByTestId("add-seats-dialog") === null, true);
 });
 
+test("Create Agent under per-person pricing: agents take no seat, so a server whose people fill every seat creates it directly", async () => {
+  // Task #proj-commercial:#35: the server resolves person_v2; 4 people on 4 seats, 10 agents.
+  seedServer("owner", { ...proBilling(4, 4, 10), pricing: "person_v2", usage: { humans: 4, agents: 10, universalSeats: 4 } } as BillingInfo);
+  seedCreateAgent();
+  setServerFeatureFlagForTests("server-1", PRO_SEAT_ADD_FEATURE_FLAG_KEY, true);
+  const posts = stubBilling({ status: "pending_webhook" }, () => ({ id: "agent-1", name: "scout" }));
+  renderCreateAgent();
+
+  const create = await waitFor(() => {
+    const button = createButton();
+    assert.ok(button && !(button as HTMLButtonElement).disabled, "Create stays enabled");
+    return button;
+  }, SLOW);
+  assert.equal(screen.queryByText(/seats used/) === null, true, "no seat line");
+  assert.equal([...document.querySelectorAll('[data-slot="banner"]')].some((el) => /limit reached/i.test(el.textContent ?? "")), false, "no at-limit notice");
+  fireEvent.click(create);
+  await waitFor(() => assert.ok(posts.some((post) => post.url === "/agents")), SLOW);
+  assert.equal(screen.queryByTestId("add-seats-dialog") === null, true, "no Add seats");
+});
+
 test("Create Agent with the flag off keeps the at-limit notice and a disabled Create", async () => {
   seedServer("owner");
   seedCreateAgent();
@@ -560,4 +580,50 @@ test("the dialog is a raft-ui dialog over the page: Esc closes it, a scrim press
     stop();
     delete (navigator as { platform?: string }).platform;
   }
+});
+
+// Refusal shapes (#wg-ax:#13 P3 slice B1): View billing follows the seat-limit
+// code, so a reworded sentence keeps it; an older Server's sentence still gets it.
+function refuseInvites(data: Record<string, unknown>) {
+  stubBilling({ status: "pending_webhook" }, (post) => {
+    if (post.url.includes("/invites")) throw Object.assign(new Error("Request failed with status code 400"), { response: { status: 400, data } });
+    return {};
+  });
+}
+
+async function inviteOne() {
+  fireEvent.change(screen.getAllByRole("textbox", { name: "Email address" })[0]!, { target: { value: "grace@lumen.studio" } });
+  fireEvent.click(screen.getByRole("button", { name: "Invite" }));
+}
+
+test("Invite refused with human_seat_limit_reached and a reworded sentence: the sentence with View billing", async () => {
+  seedServer("owner", proBilling(10, 3, 10));
+  refuseInvites({ code: "human_seat_limit_reached", errorCode: "human_seat_limit_reached", error: "There is no seat left for another person." });
+  renderInvite();
+  await inviteOne();
+  await waitFor(() => assert.ok(screen.getByText("There is no seat left for another person.", { exact: false })));
+  assert.ok(screen.getByText("View billing"));
+});
+
+test("Invite refused by an older Server's seat sentence (no listed code): still View billing; another refusal: none", async () => {
+  seedServer("owner", proBilling(10, 3, 10));
+  refuseInvites({ code: "invite_limit_reached", error: "This server has reached its seat limit, so you can't invite anyone right now." });
+  renderInvite();
+  await inviteOne();
+  await waitFor(() => assert.ok(screen.getByText("reached its seat limit", { exact: false })));
+  assert.ok(screen.getByText("View billing"));
+  cleanup();
+
+  refuseInvites({ error: "Seat limit reached (4/4 on Pro plan)." });
+  renderInvite();
+  await inviteOne();
+  await waitFor(() => assert.ok(screen.getByText("Seat limit reached", { exact: false })));
+  assert.ok(screen.getByText("View billing"), "a codeless old body");
+  cleanup();
+
+  refuseInvites({ code: "already_member", error: "This person is already a member of this server or already has an invite" });
+  renderInvite();
+  await inviteOne();
+  await waitFor(() => assert.ok(screen.getByText("already a member", { exact: false })));
+  assert.ok(screen.queryByText("View billing") === null, "no View billing");
 });

@@ -32,10 +32,12 @@ type Upstream = {
   renewCalls: number;
   /** Keys refused with a plain 401 (revoked). */
   revoked: Set<string>;
+  /** Keys refused with 401 agent_credential_revoked, as a current server does (#proj-o11y:#47). */
+  revokedWithCode: Set<string>;
 };
 
 async function withUpstream(fn: (upstream: Upstream) => Promise<void>): Promise<void> {
-  const upstream: Upstream = { serverUrl: "", seen: [], bodies: [], renewCalls: 0, revoked: new Set() };
+  const upstream: Upstream = { serverUrl: "", seen: [], bodies: [], renewCalls: 0, revoked: new Set(), revokedWithCode: new Set() };
   const server = http.createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
@@ -59,6 +61,10 @@ async function withUpstream(fn: (upstream: Upstream) => Promise<void>): Promise<
     }
     upstream.seen.push(`${key} ${req.method} ${url.pathname}`);
     upstream.bodies.push(received);
+    if (upstream.revokedWithCode.has(key)) {
+      res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ error: "Invalid agent credential", code: "agent_credential_revoked", errorCode: "agent_credential_revoked" }));
+      return;
+    }
     if (upstream.revoked.has(key)) {
       res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ error: "Invalid agent credential" }));
       return;
@@ -174,6 +180,21 @@ test("the proxy relays another 401 (a revoked key) without renewing", async () =
     assert.deepEqual(await res.json(), { error: "Invalid agent credential" });
     assert.equal(upstream.renewCalls, 0);
     assert.deepEqual(upstream.seen, [`${OLD_KEY} GET /internal/agent-api/server`]);
+  });
+});
+
+// #proj-o11y:#47. Teeth: drop the local answer in fetchWithRunnerCredential -> the later requests reach the server -> RED.
+test("a key refused as revoked (and not re-minted: here the mint fails) is answered locally, not sent again", async () => {
+  await withUpstream(async (upstream) => {
+    upstream.revokedWithCode.add(OLD_KEY);
+    const proxy = await registerProxy(upstream.serverUrl);
+    for (let i = 0; i < 5; i += 1) {
+      const res = await fetch(`${proxy.proxyUrl}/internal/agent-api/server`, { headers: { Authorization: `Bearer ${proxy.proxyToken}` } });
+      assert.equal(res.status, 401);
+      assert.equal(((await res.json()) as { code?: string }).code, "agent_credential_revoked", "the CLI reads the server's code");
+    }
+    assert.deepEqual(upstream.seen, [`${OLD_KEY} GET /internal/agent-api/server`], "only the first request reached the server");
+    assert.equal(upstream.renewCalls, 0, "a revoked key is not renewed");
   });
 });
 

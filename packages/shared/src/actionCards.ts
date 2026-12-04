@@ -110,6 +110,18 @@ export const agentCreateOperationSchema = lazySchema("agentCreateOperationSchema
   suggestedRuntime: z.string().trim().min(1).max(40).optional()
     .describe('Runtime id to start the Create Agent dialog on (for example "claude" or "codex"), only when the person named that runtime; the person still picks, and sees it was your suggestion. An id this server does not offer for new agents is refused, and the refusal lists the offered ids. Not with hosting: "antiproton".'),
   /**
+   * Non-secret environment variables the agent proposes for the new agent,
+   * name → value. The dialog shows them open (not under Advanced), labelled
+   * as this agent's proposal, and the person edits or removes each before
+   * submitting through the ordinary create route; nothing is applied by the
+   * card itself. Prepare refuses names that change what code runs or where
+   * traffic goes, names a runtime controls, secret-looking names and values,
+   * and anything over the limits (actionCardSuggestedEnvVars.ts), and refuses
+   * the field with `hosting: "antiproton"` (cloud agents take no env vars).
+   */
+  suggestedEnvVars: z.record(z.string(), z.string()).optional()
+    .describe('Non-secret environment variables to propose for the new agent, as {"NAME": "value"} (for example {"CODEX_HOME": "/Users/alice/.codex"}), only when the person asked for them. The person sees, edits and removes them in the Create agent dialog before creating. Refused: secrets (names with KEY, TOKEN, SECRET, PASSWORD, AUTH, ...; credential-looking values; the person enters those privately in the dialog), PATH, HOME, SHELL, LD_*/DYLD_*, NODE_OPTIONS, EDITOR, PAGER and other code-running variables, proxies, endpoints (any name containing ENDPOINT or ending _URL, _URI, _API_BASE, _HOST), TLS trust settings (NODE_TLS_REJECT_UNAUTHORIZED, CA bundles), variables a runtime\'s settings control, more than 32 variables, values over 2000 characters. A runtime config directory (CODEX_HOME, CLAUDE_CONFIG_DIR, PI_CODING_AGENT_DIR, XDG_CONFIG_HOME) is shown unticked with a warning and set only if the person ticks it. Not with hosting: "antiproton".'),
+  /**
    * Where the agent runs. `antiproton` preselects "Hosted by Raft
    * (Antiproton)" (no computer); absent or `computer` keeps the computer
    * picker. Prepare refuses `antiproton` when hosting is off for the server.
@@ -166,6 +178,65 @@ export const channelAddMemberOperationSchema = lazySchema("channelAddMemberOpera
   agents: z.array(idOrHandleSchema).max(64).optional(),
   draftHint: draftHintSchema,
 }));
+
+/** How many addresses a `channel:invite_external` card may carry: one send's worth (EXTERNAL_INVITE_MAX_ENTRIES on the server). */
+export const CHANNEL_INVITE_EXTERNAL_MAX_EMAILS = 20;
+
+/**
+ * `channel:invite_external` (#wg-rbac:#123, RFC 085 §5's exception) — an
+ * agent that is a member of a joint channel its server hosts proposes that a
+ * person invite people from outside the server by email, or connect servers
+ * of their own (no `emails`: that only). The agent never names a server: the
+ * person picks their own in the dialog. Behind `external_invite_card_v0`.
+ *
+ * The card sends nothing. A host owner or admin opens the existing "Invite
+ * people outside" dialog prefilled with `emails`, and sends through the
+ * existing routes as themselves (POST /api/channels/:id/external-invites,
+ * POST /api/channels/:id/connect-my-servers); then the web marks the card
+ * executed, which the server checks against what really happened since the
+ * card was posted. Prepare checks shape and count only (no preview as the
+ * agent, nothing per address in its answer), trims, lowercases and drops
+ * repeated addresses. `draftHint` shows on the card only, never in an email.
+ *
+ * This is the agent's input only. The addresses are seen only by whoever may
+ * send them (Warden ca4a0ab4, cindyz f9bdbd5b): the card's message carries
+ * their count (storedChannelInviteExternalActionSchema), and the addresses
+ * stay on the server's own record of the card (action_cards.payload), read
+ * by GET /api/actions/:messageId/external-invite-addresses.
+ */
+export const channelInviteExternalOperationSchema = lazySchema("channelInviteExternalOperationSchema", () => z.object({
+  type: z.literal("channel:invite_external"),
+  /** The joint channel, handle (`#launch`) or UUID; prepare resolves it and stores the UUID. */
+  channel: idOrHandleSchema
+    .describe("The shared (external) channel to invite people to, by name (#name). It must be one your server hosts and you are a member of."),
+  emails: z.array(z.string().trim().max(320).refine((email) => validateEmailAddress(email) === null, { error: "Not an email address" }))
+    .max(CHANNEL_INVITE_EXTERNAL_MAX_EMAILS)
+    .optional()
+    .describe(`Email addresses of the people to invite, at most ${CHANNEL_INVITE_EXTERNAL_MAX_EMAILS}. Leave it out (or empty) to ask the person to connect servers of their own instead; you never name a server.`),
+  draftHint: draftHintSchema,
+}));
+export type ChannelInviteExternalAction = z.infer<typeof channelInviteExternalOperationSchema>;
+
+/**
+ * A stored `channel:invite_external` card's action, the copy that travels
+ * with its message to every reader (a channel's members, every server of a
+ * joint channel, agents, the agent that prepared it included): the channel,
+ * the agent's reason and `addresses`, how many addresses the card holds
+ * (#wg-rbac:#123, Warden ca4a0ab4). Never the addresses: those stay on the
+ * server's record of the card (action_cards.payload) and are served only to
+ * a person who may send them, while the card is open (GET
+ * /api/actions/:messageId/external-invite-addresses). Cards prepared before
+ * this held `emails` on the message; every read serves them in this shape.
+ */
+export const storedChannelInviteExternalActionSchema = lazySchema("storedChannelInviteExternalActionSchema", () => z.object({
+  type: z.literal("channel:invite_external"),
+  /** The joint channel's id, resolved at prepare. */
+  channel: idOrHandleSchema,
+  /** How many addresses the card holds (0: connect your own servers only). */
+  addresses: z.number().int().min(0).max(CHANNEL_INVITE_EXTERNAL_MAX_EMAILS),
+  draftHint: draftHintSchema,
+}));
+export type StoredChannelInviteExternalAction = z.infer<typeof storedChannelInviteExternalActionSchema>;
 
 export const integrationApproveAgentLoginOperationSchema = lazySchema("integrationApproveAgentLoginOperationSchema", () => z.object({
   type: z.literal("integration:approve_agent_login"),
@@ -471,20 +542,6 @@ export const seatsAddPurposeSchema = lazySchema("seatsAddPurposeSchema", () => z
 ]));
 export type SeatsAddPurpose = z.infer<typeof seatsAddPurposeSchema>;
 
-/** The seats a purpose takes, in tenths, as the server counts them: a person 10, an agent 1. */
-export function seatsAddPurposeTenths(purpose: SeatsAddPurpose): number {
-  switch (purpose.kind) {
-    case "agent:create":
-    case "assistant:create":
-      return 1;
-    case "invite":
-      return new Set(purpose.emails.map((email) => email.trim().toLowerCase())).size * 10;
-    case "member:promote":
-    case "join":
-      return 10;
-  }
-}
-
 /**
  * What came of a completed seat request, recorded on the card so the owner
  * sees it too (cindyz, 2026-10-27). Invites and a Guest's promotion are done
@@ -712,12 +769,13 @@ export const QUESTION_ASK_LIMITS = {
   questions: { min: 1, max: 4 },
   /** One option is a confirm: the card shows it as one button, and offers no Other… (isQuestionAskConfirm). */
   options: { min: 1, max: 4 },
-  /** A question id (also its form field name): at most 16 of a-z A-Z 0-9 _, starting a-z. */
-  id: 16,
-  /** An option value: at most 16 of A-Z a-z 0-9 _ . : - */
-  optionValue: 16,
+  /** A question id (also its form field name): at most 32 of a-z A-Z 0-9 _, starting a-z (16 before #triage:#653). */
+  id: 32,
+  /** An option value: at most 32 of A-Z a-z 0-9 _ . : - (16 before #triage:#653). */
+  optionValue: 32,
   text: 120,
-  description: 120,
+  /** What a person needs to know to answer: as long as the card's `reason` (#triage:#653). */
+  description: 300,
   reason: 300,
   optionLabel: 40,
   placeholder: 40,
@@ -749,12 +807,12 @@ export const QUESTION_CARD_SIZE_THRESHOLD = 20_890;
 /** `to` that asks anyone in the channel (not in a DM): the first valid answer counts. */
 export const QUESTION_ASK_ANYONE = "anyone";
 /** A question id: a form field name (actionCardSpec FIELD_NAME), at most QUESTION_ASK_LIMITS.id, not a reserved one. */
-const QUESTION_ID = /^[a-z][a-zA-Z0-9_]{0,15}$/;
+const QUESTION_ID = new RegExp(`^[a-z][a-zA-Z0-9_]{0,${QUESTION_ASK_LIMITS.id - 1}}$`);
 const QUESTION_RESERVED_IDS: readonly string[] = ["constructor", "prototype", "__proto__"];
 /** A `ref`: actionCardSpec's OPTION_VALUE (1-64). */
 const QUESTION_REF = /^[A-Za-z0-9_.:-]{1,64}$/;
 /** An option value: OPTION_VALUE within QUESTION_ASK_LIMITS.optionValue. May not be `other` (ACTION_CARD_CHOICE_RESERVED_VALUE). */
-const QUESTION_OPTION_VALUE = /^[A-Za-z0-9_.:-]{1,16}$/;
+const QUESTION_OPTION_VALUE = new RegExp(`^[A-Za-z0-9_.:-]{1,${QUESTION_ASK_LIMITS.optionValue}}$`);
 /**
  * What agent text may not hold: characters JSON escapes to 6 bytes (C0
  * controls but tab and newline, and lone surrogates), which would break the
@@ -766,24 +824,54 @@ const codePointsWithin = (min: number, max: number) => (value: string) => {
   const length = Array.from(value).length;
   return length >= min && length <= max;
 };
-/** Plain text of 1-`max` code points after trimming, without control characters. */
-const questionText = (max: number, what: string) => z.string().trim()
-  .refine(codePointsWithin(1, max), { error: `${what}: 1-${max} characters of plain text`, abort: true })
-  .refine((value) => !JSON_ESCAPED.test(value), { error: `${what}: no control characters` });
+/** How long `input` is, when it is a string over `max` code points: " (this one is N characters)", so a refusal says by how much. */
+function overLengthNote(input: unknown, max: number): string {
+  if (typeof input !== "string") return "";
+  const length = Array.from(input).length;
+  return length > max ? ` (this one is ${length} characters)` : "";
+}
+
+/**
+ * Plain text of 1-`max` code points after trimming, without control
+ * characters. A refusal for text too long says how long it is, and
+ * `overflow` (when given) where the rest goes: an agent's first try at a
+ * question card most often puts its whole explanation in a question's `text`.
+ */
+const questionText = (max: number, what: string, overflow?: string) => z.string().trim()
+  .refine(codePointsWithin(1, max), {
+    params: { traceRule: "length" },
+    error: (issue) => {
+      const note = overLengthNote(issue.input, max);
+      return `${what}: 1-${max} characters of plain text${note}${note && overflow ? `; ${overflow}` : ""}`;
+    },
+    abort: true,
+  })
+  .refine((value) => !JSON_ESCAPED.test(value), { error: `${what}: no control characters`, params: { traceRule: "pattern" } });
+
+/** Where a question's background goes when its `text` is too long. */
+const QUESTION_TEXT_OVERFLOW = `keep the question itself here and put the background in its "description" (up to ${QUESTION_ASK_LIMITS.description}), the card's "reason" (up to ${QUESTION_ASK_LIMITS.reason}) or the message you post with the card`;
+/** Where a question's `description` goes when it is too long: it is as long as the card's `reason`, so the rest goes in the message. */
+const QUESTION_DESCRIPTION_OVERFLOW = "keep what the person needs to answer here and put the rest in the message you post with the card";
+/**
+ * What an `id` or an option `value` is, after its rule: agents' first cards
+ * most often wrote a phrase (`admins_and_members`) where a short code goes
+ * (#triage:#653).
+ */
+const QUESTION_CODE_NOTE = (example: string, words: string) => `; a short code such as "${example}", while the "${words}" carries the words`;
 
 const questionAskOptionSchema = lazySchema("questionAskOptionSchema", () => z.strictObject({
-  value: z.string().regex(QUESTION_OPTION_VALUE, { error: `an option value is 1-${QUESTION_ASK_LIMITS.optionValue} of A-Z a-z 0-9 _ . : -` })
-    .refine((value) => value !== "other", { error: '"other" is reserved: every choice question offers Other… itself' }),
+  value: z.string().regex(QUESTION_OPTION_VALUE, { error: (issue) => `an option value is 1-${QUESTION_ASK_LIMITS.optionValue} of A-Z a-z 0-9 _ . : -${overLengthNote(issue.input, QUESTION_ASK_LIMITS.optionValue)}${QUESTION_CODE_NOTE("tue_am", "label")}` })
+    .refine((value) => value !== "other", { error: '"other" is reserved: every choice question offers Other… itself', params: { traceRule: "reserved" } }),
   // No description: it does not fit the card's 24 KiB (QUESTION_ASK_LIMITS).
   label: questionText(QUESTION_ASK_LIMITS.optionLabel, "option label"),
 }));
 
 export const questionAskQuestionSchema = lazySchema("questionAskQuestionSchema", () => z.strictObject({
-  id: z.string().regex(QUESTION_ID, { error: `a question id starts with a-z, then up to ${QUESTION_ASK_LIMITS.id - 1} of a-z A-Z 0-9 _` })
-    .refine((id) => !QUESTION_RESERVED_IDS.includes(id), { error: "reserved id" }),
+  id: z.string().regex(QUESTION_ID, { error: (issue) => `a question id starts with a-z, then up to ${QUESTION_ASK_LIMITS.id - 1} of a-z A-Z 0-9 _, no "-"${overLengthNote(issue.input, QUESTION_ASK_LIMITS.id)}${QUESTION_CODE_NOTE("window", "text")}` })
+    .refine((id) => !QUESTION_RESERVED_IDS.includes(id), { error: "reserved id", params: { traceRule: "reserved" } }),
   kind: z.enum(["single", "multiple", "text"]),
-  text: questionText(QUESTION_ASK_LIMITS.text, "question text"),
-  description: questionText(QUESTION_ASK_LIMITS.description, "question description").optional(),
+  text: questionText(QUESTION_ASK_LIMITS.text, "question text", QUESTION_TEXT_OVERFLOW),
+  description: questionText(QUESTION_ASK_LIMITS.description, "question description", QUESTION_DESCRIPTION_OVERFLOW).optional(),
   required: z.boolean().default(true),
   /** single and multiple: QUESTION_ASK_LIMITS.options. */
   options: z.array(questionAskOptionSchema).min(QUESTION_ASK_LIMITS.options.min).max(QUESTION_ASK_LIMITS.options.max).optional(),
@@ -835,11 +923,12 @@ export function isQuestionAskConfirm(question: { kind: string; options?: readonl
  * question exactly once.
  */
 function checkQuestionAsk(action: { questions: QuestionAskQuestion[]; pages?: string[][] }, ctx: z.RefinementCtx): void {
-  const issue = (path: (string | number)[], message: string) => ctx.addIssue({ code: "custom", path, message });
+  const issue = (path: (string | number)[], message: string, traceRule?: ActionCardIssueTraceRule) =>
+    ctx.addIssue({ code: "custom", path, message, ...(traceRule ? { params: { traceRule } } : {}) });
   const ids = action.questions.map((question) => question.id);
   action.questions.forEach((question, index) => {
     const at = (key: string) => ["questions", index, key];
-    if (ids.indexOf(question.id) !== index) issue(at("id"), `question id "${question.id}" is used twice`);
+    if (ids.indexOf(question.id) !== index) issue(at("id"), `question id "${question.id}" is used twice`, "duplicate");
     if (question.kind === "text") {
       for (const key of ["options", "minItems", "maxItems", "other"] as const) {
         if (question[key] !== undefined) issue(at(key), `a text question takes no ${key}`);
@@ -853,11 +942,11 @@ function checkQuestionAsk(action: { questions: QuestionAskQuestion[]; pages?: st
       if (question[key] !== undefined) issue(at(key), `a ${question.kind} question takes no ${key}`);
     }
     if (!question.options) {
-      issue(at("options"), `a ${question.kind} question needs ${QUESTION_ASK_LIMITS.options.min}-${QUESTION_ASK_LIMITS.options.max} options`);
+      issue(at("options"), `a ${question.kind} question needs ${QUESTION_ASK_LIMITS.options.min}-${QUESTION_ASK_LIMITS.options.max} options`, "required");
       return;
     }
     const values = question.options.map((option) => option.value);
-    if (new Set(values).size !== values.length) issue(at("options"), "option values must be unique");
+    if (new Set(values).size !== values.length) issue(at("options"), "option values must be unique", "duplicate");
     const confirm = isQuestionAskConfirm(question);
     if (confirm && question.other !== undefined) issue(at("other"), "a question with one option is a confirm button: it offers no Other… and takes no other");
     if (question.kind === "single") {
@@ -928,7 +1017,7 @@ export type QuestionAskQuestion = z.infer<typeof questionAskQuestionSchema>;
 
 /** The card types an agent may prepare (the Agent API, CLI and SDK take these). */
 function agentActionCardOperationSchemas() {
-  return [...agentActionCardOperationSchemasStoredAsSent(), agentMigrateOperationSchema, questionAskOperationSchema] as const;
+  return [...agentActionCardOperationSchemasStoredAsSent(), channelInviteExternalOperationSchema, agentMigrateOperationSchema, questionAskOperationSchema] as const;
 }
 
 export const actionCardActionSchema = lazySchema("actionCardActionSchema", () => z.discriminatedUnion("type", agentActionCardOperationSchemas()));
@@ -939,6 +1028,7 @@ export type ActionCardActionType = ActionCardAction["type"];
 /** Every card type a stored card may hold: the agent types, the person-requested ones and the server-built ones. */
 export const storedActionCardActionSchema = lazySchema("storedActionCardActionSchema", () => z.discriminatedUnion("type", [
   ...agentActionCardOperationSchemasStoredAsSent(),
+  storedChannelInviteExternalActionSchema,
   storedAgentMigrateActionSchema,
   seatsAddOperationSchema,
   agentApproveCallOperationSchema,
@@ -992,6 +1082,7 @@ const ACTION_CARD_ACTION_TYPE_KEYS = {
   "integration:connect_mcp": true,
   "feedback:submit": true,
   "plan:upgrade": true,
+  "channel:invite_external": true,
   "agent:migrate": true,
   "question:ask": true,
 } satisfies Record<ActionCardActionType, true>;
@@ -1153,6 +1244,15 @@ export function buildActionCardPresentation(action: StoredActionCardAction): Act
         displayItems,
         riskLevel: "normal",
       };
+    case "channel:invite_external":
+      // Sent from the external invite dialog's own routes, never by a generic confirm.
+      return {
+        title: "Invite people outside the server",
+        confirmLabel: "Review and send",
+        genericApprovalAllowed: false,
+        displayItems,
+        riskLevel: "normal",
+      };
     case "feedback:submit":
       // Sent from the feedback form (POST /api/product-feedback), never by a
       // generic confirm.
@@ -1280,6 +1380,8 @@ export function extractHandleName(raw: string, sigil: "@" | "#"): string {
 export interface ActionCardActionIssue {
   path: string;
   message: string;
+  /** Which rule it broke, for the refusal's span (actionCardIssueTraceRule); never in the body. */
+  rule?: ActionCardIssueTraceRule;
 }
 
 /**
@@ -1305,6 +1407,12 @@ export function actionCardActionCrossFieldIssue(action: ActionCardAction): Actio
       return {
         path: "suggestedRuntime",
         message: 'agent:create with hosting: "antiproton" makes a cloud agent, which runs on Raft\'s cloud runtime, not a runtime you suggest; leave out suggestedRuntime',
+      };
+    }
+    if (action.hosting === "antiproton" && action.suggestedEnvVars !== undefined) {
+      return {
+        path: "suggestedEnvVars",
+        message: 'agent:create with hosting: "antiproton" makes a cloud agent, which takes no environment variables; leave out suggestedEnvVars',
       };
     }
     if (action.model !== undefined && action.hosting !== "antiproton") {
@@ -1368,11 +1476,16 @@ function issuePath(path: readonly PropertyKey[]): string {
 }
 
 /** The card's `type` as sent, when the schema could not match it to a card type. */
-function cardTypeIssue(input: unknown): ActionCardActionIssue {
+/**
+ * The issue an unknown card `type` gets (`type: unknown card type "…"`), for
+ * a type the server knows but does not offer here (a card behind a flag that
+ * is off), so the refusal reads exactly as for a type it doesn't know.
+ */
+export function cardTypeIssue(input: unknown): ActionCardActionIssue {
   const type = input && typeof input === "object" ? (input as { type?: unknown }).type : undefined;
-  if (type === undefined) return { path: "type", message: "required" };
-  if (typeof type !== "string") return { path: "type", message: "must be a string" };
-  return { path: "type", message: `unknown card type ${JSON.stringify(clipEcho(type))}` };
+  if (type === undefined) return { path: "type", message: "required", rule: "required" };
+  if (typeof type !== "string") return { path: "type", message: "must be a string", rule: "wrong_type" };
+  return { path: "type", message: `unknown card type ${JSON.stringify(clipEcho(type))}`, rule: "other" };
 }
 
 /** The value at an issue's path in what was sent (undefined when it is absent). */
@@ -1466,10 +1579,98 @@ export function actionCardSchemaIssues(input: unknown, error: z.ZodError): Actio
     if (issue.code === "unrecognized_keys" && issue.keys.length > 0) {
       const shown = issue.keys.slice(0, ISSUE_MAX_UNRECOGNIZED_KEYS).map((key) => issuePath([...issue.path, key]));
       const more = issue.keys.length - shown.length;
-      return { path: `${shown.join(", ")}${more > 0 ? ` and ${more} more` : ""}`, message: issue.message };
+      return { path: `${shown.join(", ")}${more > 0 ? ` and ${more} more` : ""}`, message: issue.message, rule: "unknown_key" };
     }
-    return { path: issuePath(issue.path), message: shortReason(issue, input) };
+    return { path: issuePath(issue.path), message: shortReason(issue, input), rule: schemaIssueRule(issue, input) };
   });
+}
+
+/**
+ * The rules an INVALID_ACTION refusal's span may name (`invalid_rule`, next
+ * to `invalid_field`; #triage:#653), so a field's refusals split by what was
+ * wrong with it, e.g. an option value too long vs a wrong character in it: a
+ * fixed list, never what the agent wrote. `other` for anything else.
+ */
+export const ACTION_CARD_ISSUE_TRACE_RULES = [
+  "too_long", "empty", "pattern", "reserved", "duplicate", "required", "wrong_type", "unknown_key", "other",
+] as const;
+export type ActionCardIssueTraceRule = typeof ACTION_CARD_ISSUE_TRACE_RULES[number];
+const ISSUE_TRACE_RULES: ReadonlySet<string> = new Set(ACTION_CARD_ISSUE_TRACE_RULES);
+/** Whether `value` is one of ACTION_CARD_ISSUE_TRACE_RULES. */
+export function isActionCardIssueTraceRule(value: unknown): value is ActionCardIssueTraceRule {
+  return typeof value === "string" && ISSUE_TRACE_RULES.has(value);
+}
+
+/**
+ * A length-capped pattern's characters alone (its `{m,n}` made `*`), keyed by
+ * the pattern, so a value refused by it reads as too long when only its
+ * length is wrong and as `pattern` when a character is.
+ */
+const PATTERN_CHARACTERS: ReadonlyMap<string, RegExp> = new Map([QUESTION_ID, QUESTION_OPTION_VALUE, QUESTION_REF]
+  .map((pattern): [string, RegExp] => [String(pattern), new RegExp(pattern.source.replace(/\{\d+,\d+\}\$$/, "*$"))]));
+
+/** Which rule one schema issue broke (ACTION_CARD_ISSUE_TRACE_RULES), from its code and the value it is about. */
+function schemaIssueRule(issue: z.core.$ZodIssue, input: unknown): ActionCardIssueTraceRule {
+  const value = valueAtPath(input, issue.path);
+  // Trimmed: a trimmed field (`to`) of spaces alone is empty too.
+  const isEmpty = (typeof value === "string" && value.trim() === "") || (Array.isArray(value) && value.length === 0);
+  switch (issue.code) {
+    case "custom": {
+      const rule = issue.params?.traceRule;
+      // A plain text field's 1-max: empty after trimming, or too long.
+      if (rule === "length") return isEmpty ? "empty" : "too_long";
+      return isActionCardIssueTraceRule(rule) ? rule : "other";
+    }
+    case "invalid_type":
+      return value === undefined ? "required" : "wrong_type";
+    case "too_big":
+      return issue.origin === "string" || issue.origin === "array" ? "too_long" : "other";
+    case "too_small":
+      return isEmpty ? "empty" : "other";
+    case "invalid_format": {
+      if (isEmpty) return "empty";
+      const characters = issue.format === "regex" ? PATTERN_CHARACTERS.get(issue.pattern ?? "") : undefined;
+      return characters && typeof value === "string" && characters.test(value) ? "too_long" : "pattern";
+    }
+    case "unrecognized_keys":
+      return "unknown_key";
+    default:
+      return "other";
+  }
+}
+
+/** An issue's rule for the span: the one it was given, `unknown_key` for a field the card doesn't take, else `other`. */
+export function actionCardIssueTraceRule(issue: ActionCardActionIssue): ActionCardIssueTraceRule {
+  if (issue.rule) return issue.rule;
+  return /^Unrecognized key/.test(issue.message) ? "unknown_key" : "other";
+}
+
+/**
+ * The fields an INVALID_ACTION refusal's span may name (`invalid_field`,
+ * #triage:#653), so refusals can be counted by what was wrong: a fixed list,
+ * never what the agent wrote. A question card's fields (nearly every
+ * refusal), the card's `type` and the action as a whole; `unknown_key` for a
+ * field the card doesn't take, `other` for anything else.
+ */
+export const ACTION_CARD_ISSUE_TRACE_FIELDS = [
+  "action", "type", "to", "reason", "ref", "expiresInMinutes", "pages",
+  "questions", "questions.id", "questions.kind", "questions.text", "questions.description", "questions.required",
+  "questions.options", "questions.options.value", "questions.options.label",
+  "questions.other", "questions.other.placeholder", "questions.other.maxLength", "questions.minItems", "questions.maxItems", "questions.multiline", "questions.maxLength",
+  "unknown_key", "other",
+] as const;
+/** Whether `value` is one of ACTION_CARD_ISSUE_TRACE_FIELDS. */
+export function isActionCardIssueTraceField(value: unknown): value is ActionCardIssueTraceField {
+  return typeof value === "string" && ISSUE_TRACE_FIELDS.has(value);
+}
+export type ActionCardIssueTraceField = typeof ACTION_CARD_ISSUE_TRACE_FIELDS[number];
+const ISSUE_TRACE_FIELDS: ReadonlySet<string> = new Set(ACTION_CARD_ISSUE_TRACE_FIELDS);
+
+/** An issue's field for the span: its path without indexes (`questions.0.text` → `questions.text`), within ACTION_CARD_ISSUE_TRACE_FIELDS. */
+export function actionCardIssueTraceField(issue: ActionCardActionIssue): ActionCardIssueTraceField {
+  if (/^Unrecognized key/.test(issue.message)) return "unknown_key";
+  const field = issue.path.split(".").filter((part) => !/^\d+$/.test(part)).join(".");
+  return ISSUE_TRACE_FIELDS.has(field) ? field as ActionCardIssueTraceField : "other";
 }
 
 /**
@@ -1518,10 +1719,17 @@ export function formatInvalidActionCardFields(issues: readonly ActionCardActionI
  * `expiresAt`. `withdrawn` (question cards): the agent that asked took it
  * back while it was still `prepared` (POST
  * /agent-api/actions/:messageId/withdraw); `withdrawnAt` says when, and no
- * reply follows. States are additive: a client reads one it does not know as
- * ended (view-only, nothing to press).
+ * reply follows. `closed` (question cards): a person who may answer it closed
+ * it without answering while it was still `prepared` (POST
+ * /api/actions/:messageId/close); `closedAt` and `closedBy` say when and who,
+ * and its agent is told in a reply. It is the stored state, and what an agent
+ * reads; a person's client is served `expired` with `closedAt` and `closedBy`
+ * (ACTION_CARD_STATES_SERVED_AS, isClosedActionCard). States are additive on
+ * the web, which reads one it does not know as ended (view-only, nothing to
+ * press); the released mobile apps read one as still open, so a new state is
+ * served as a known one until they draw it.
  */
-export type ActionCardState = "prepared" | "executed" | "frozen" | "reconfirm_required" | "expired" | "withdrawn" | "declined";
+export type ActionCardState = "prepared" | "executed" | "frozen" | "reconfirm_required" | "expired" | "withdrawn" | "declined" | "closed";
 
 /**
  * States a client may not know yet, and the known state every client is
@@ -1539,8 +1747,19 @@ export type ActionCardState = "prepared" | "executed" | "frozen" | "reconfirm_re
  * for /raft alone: before the flag opens to other servers, clients declare
  * the states they draw and get `declined` as itself (the client-declared
  * states task).
+ *
+ * `closed`: a person who may answer a `question:ask` card closed it without
+ * answering. The released mobile apps (1.27 to 1.29) draw a state they do not
+ * know as still open, its options tappable, so `closed` never reaches a
+ * person's client as itself. It is served `expired`, the known state that
+ * says the card ended without an answer and names no one (`withdrawn` would
+ * tell an older client its agent took it back). A client that knows tells it
+ * from an expiry by `closedAt` and `closedBy`, served with it
+ * (isClosedActionCard). An agent reads the stored `closed`
+ * (withAgentReadActionCardState): told `expired` it would take it that
+ * nobody answered, and ask again with a new card.
  */
-export const ACTION_CARD_STATES_SERVED_AS = { declined: "expired" } as const satisfies Partial<Record<ActionCardState, ActionCardState>>;
+export const ACTION_CARD_STATES_SERVED_AS = { declined: "expired", closed: "expired" } as const satisfies Partial<Record<ActionCardState, ActionCardState>>;
 
 /** Card metadata (or anything) with its state as clients are served it (ACTION_CARD_STATES_SERVED_AS). */
 export function withServedActionCardState<T>(metadata: T): T {
@@ -1548,6 +1767,29 @@ export function withServedActionCardState<T>(metadata: T): T {
   const state = (metadata as { state?: unknown }).state;
   if (typeof state !== "string" || !Object.hasOwn(ACTION_CARD_STATES_SERVED_AS, state)) return metadata;
   return { ...metadata, state: ACTION_CARD_STATES_SERVED_AS[state as keyof typeof ACTION_CARD_STATES_SERVED_AS] };
+}
+
+/**
+ * Whether a card is one a person closed without answering, however it reached
+ * the reader: `closed` as stored (and as an agent reads it), or `expired` as a
+ * person's client is served it (ACTION_CARD_STATES_SERVED_AS), told from an
+ * expiry by who closed it. Only a close writes `closedBy`.
+ */
+export function isClosedActionCard(metadata: { state?: unknown; closedBy?: unknown }): boolean {
+  if (metadata.state === "closed") return true;
+  return metadata.state === ACTION_CARD_STATES_SERVED_AS.closed && typeof metadata.closedBy === "object" && metadata.closedBy !== null;
+}
+
+/**
+ * Card metadata (or anything) with its state as an agent reads it: a closed
+ * card as `closed`, the stored state, also where it comes from a payload
+ * built for people's clients (a message read serves both). Every other state
+ * as that payload has it: `declined` is still `expired` for an agent.
+ */
+export function withAgentReadActionCardState<T>(metadata: T): T {
+  if (typeof metadata !== "object" || metadata === null || Array.isArray(metadata)) return metadata;
+  const card = metadata as { state?: unknown; closedBy?: unknown };
+  return card.state !== "closed" && isClosedActionCard(card) ? { ...metadata, state: "closed" } : metadata;
 }
 
 /**
@@ -1570,9 +1812,10 @@ export const ACTION_CARD_EXPIRED_ERROR_CODE = "ACTION_CARD_EXPIRED";
  * agent's `plan:upgrade` only opens the upgrade dialog, and nothing completes
  * it on the server.
  */
+export const ACTION_CARD_EXPIRY_EXEMPT_TYPES = ["question:ask", "agent:approve_call", "assistant:owner_action", "seats:add", "plan:upgrade"] as const;
+
 export function isActionCardExpiryExempt(actionType: string): boolean {
-  return actionType === "question:ask" || actionType === "agent:approve_call" || actionType === "assistant:owner_action"
-    || actionType === "seats:add" || actionType === "plan:upgrade";
+  return (ACTION_CARD_EXPIRY_EXEMPT_TYPES as readonly string[]).includes(actionType);
 }
 
 /**
@@ -1648,6 +1891,26 @@ export interface ActionCardMetadata {
   expiresAt?: string;
   /** Set when state = withdrawn (a question card its agent took back). */
   withdrawnAt?: string | null;
+  /**
+   * Set when state = withdrawn and the agent withdrew it as handled by a
+   * person's message (#triage:#672, `raft action withdraw --handled-by`): that
+   * message's id, its sender (id and handle, as `closedBy`), and whether it
+   * is in the card's own thread (else in the card's conversation).
+   */
+  handledBy?: { messageId: string; userId: string; handle: string; inCardThread: boolean } | null;
+  /**
+   * Served only, never stored: whoever may answer this card may close it
+   * without answering (POST /api/actions/:messageId/close); never the agent
+   * that asked, which reads the same card. True on a `prepared` question card
+   * not past its `expiresAt`; absent from a server that predates closing, and
+   * on a card in any other state. Not per viewer: a card goes to a whole
+   * channel in one payload, so a client shows the control to a viewer its own
+   * access check lets answer; the server's check on close is the authority.
+   */
+  answererCanClose?: boolean;
+  /** Set when state = closed (a question card closed without an answer): when, and by whom (the person's id and handle, as a result's `answeredBy`). */
+  closedAt?: string | null;
+  closedBy?: { userId: string; handle: string } | null;
   /** Set when state = executed. */
   executedAt?: string | null;
   executedByUserId?: string | null;
@@ -1690,6 +1953,10 @@ export const ACTION_CARD_METADATA_KEYS = {
   state: "v2-keeps",
   expiresAt: "v2-drops",
   withdrawnAt: "v2-drops",
+  handledBy: "v2-drops",
+  answererCanClose: "v2-drops",
+  closedAt: "v2-drops",
+  closedBy: "v2-drops",
   executedAt: "v2-keeps",
   executedByUserId: "v2-keeps",
   executedByUserName: "v2-keeps",
@@ -1744,6 +2011,7 @@ export const ACTION_CARD_ACTION_KEYS = {
   hosting: "v2-drops",
   model: "v2-drops",
   suggestedRuntime: "v2-drops",
+  suggestedEnvVars: "v2-drops",
   // integration:connect_mcp
   mcpServerId: "v2-drops",
   reason: "v2-drops",
@@ -1770,6 +2038,9 @@ export const ACTION_CARD_ACTION_KEYS = {
   message: "v2-drops",
   // plan:upgrade
   gate: "v2-drops",
+  // channel:invite_external (the App has no external invite dialog in v1; its card reads the plain row).
+  // Its count only: the addresses never travel with the message (storedChannelInviteExternalActionSchema).
+  addresses: "v2-drops",
   // seats:add
   purpose: "v2-drops",
   seats: "v2-drops",
@@ -1833,6 +2104,19 @@ export type ActionCardResult =
       kind: "agent-migration";
       agentId: string;
       targetMachineId: string;
+    }
+  | {
+      /**
+       * A `channel:invite_external` card someone handled: the card's channel
+       * and how many addresses the card held, set by the server, nothing per
+       * address and no server (#wg-rbac:#123, anti-probe). The server records
+       * it only once the person really invited one of the card's addresses,
+       * one of them is in the channel, or a server they connected joined it,
+       * since the card was posted.
+       */
+      kind: "external-invites";
+      channelId: string;
+      addresses: number;
     }
   | {
       kind: "channel-members";
@@ -2042,6 +2326,8 @@ export const ACTION_CARD_RESULT_KEYS = {
   agent: { kind: "v2-keeps", id: "v2-keeps", name: "v2-keeps" },
   // An App that does not list this kind keeps `kind` only; its card reads the plain row.
   "agent-migration": { kind: "v2-keeps", agentId: "v2-drops", targetMachineId: "v2-drops" },
+  // As agent-migration: an App that does not list this kind keeps `kind` only.
+  "external-invites": { kind: "v2-keeps", channelId: "v2-drops", addresses: "v2-drops" },
   "channel-members": {
     kind: "v2-keeps",
     channelId: "v2-keeps",
@@ -2147,7 +2433,10 @@ export type ActionCardQuestionAnswer =
  * NOT_ADDRESSEE (someone else submits a card asked of one person); 409
  * QUESTION_EXPIRED / QUESTION_WITHDRAWN (a submit after the card ended); 409
  * ALREADY_ANSWERED (a withdraw after an answer; the body's metadata carries
- * the answers); 409 TOO_MANY_OPEN_QUESTIONS (prepare: the agent's open cards
+ * the answers); 409 QUESTION_CLOSED (a submit, a withdraw or a second close
+ * after a person closed the card without answering; a withdraw's body
+ * carries the card's metadata, whose `closedBy` says who);
+ * 409 TOO_MANY_OPEN_QUESTIONS (prepare: the agent's open cards
  * in this conversation are at their cap, so wait for an answer or withdraw
  * one); 429 QUESTION_RATE_LIMITED (prepare: the agent's cards in the last hour,
  * anywhere on its server, are at their cap; QuestionRateLimitedDetails says
@@ -2159,12 +2448,19 @@ export const QUESTION_CARD_ERROR_CODES = {
   expired: "QUESTION_EXPIRED",
   withdrawn: "QUESTION_WITHDRAWN",
   alreadyAnswered: "ALREADY_ANSWERED",
+  closed: "QUESTION_CLOSED",
   tooManyOpen: "TOO_MANY_OPEN_QUESTIONS",
   /** 429 at prepare: too many question cards in the last hour (QuestionRateLimitedDetails). */
   rateLimited: "QUESTION_RATE_LIMITED",
   /** 400 at prepare: the card would be over QUESTION_CARD_SIZE_THRESHOLD (QuestionCardTooLargeBody). */
   cardTooLarge: "CARD_TOO_LARGE",
 } as const;
+/**
+ * What an agent does once a person closed its question card without
+ * answering: said in the reply that tells it, and as the next step of a
+ * withdraw that finds the card closed.
+ */
+export const QUESTION_CARD_CLOSED_NEXT_STEP = "Carry on with your own judgment and say what you chose; don't ask the same thing again with a new card.";
 export const QUESTION_CARD_TOO_LARGE_STATUS = 400;
 export const QUESTION_CARD_RATE_LIMITED_STATUS = 429;
 /**
@@ -2192,6 +2488,8 @@ export interface QuestionCardTooLargeBody {
 }
 /** 409 from withdraw when the card was answered first: the answers come with it. */
 export interface QuestionCardAlreadyAnsweredBody { error: string; errorCode: typeof QUESTION_CARD_ERROR_CODES.alreadyAnswered; metadata: ActionCardMetadata }
+/** 409 from withdraw when a person closed the card first: the card comes with it (`closedBy`, `closedAt`). */
+export interface QuestionCardClosedBody { error: string; errorCode: typeof QUESTION_CARD_ERROR_CODES.closed; metadata: ActionCardMetadata }
 
 /** A Hands feedback app, named by the client kind it serves (server productFeedbackApps.ts). */
 export type ProductFeedbackAppSource = "web" | "ios" | "android" | "ohos";

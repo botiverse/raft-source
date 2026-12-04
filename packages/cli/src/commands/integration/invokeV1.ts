@@ -7,10 +7,11 @@ import { randomUUID } from "node:crypto";
 import { currentDate } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import type { AgentContext } from "../../auth/env";
-import { CliError, type CliErrorCode } from "../../core/errors";
+import { CliError, listedCliErrorCode } from "../../core/errors";
 import type { RegisteredIntegrationService } from "./_format";
 import { cookieHeaderForUrl, type SessionCookie } from "./_session";
 import { ensureSystemCaTrustFor } from "../../proxy";
+import { redactActionErrorValue, redactCredentialText } from "./_redact";
 import {
   actionContractDigest,
   buildV1RequestPlan,
@@ -30,6 +31,7 @@ import {
   prepareInvocationAttemptV1,
   type InvocationRecordV1,
 } from "./invocationStoreV1";
+import { ACTION_RESULT_CHILD_ENV, CHILD_ENV_RESULT_HEADER } from "./childEnvContract";
 import type { AgentManifestActionV1, AgentManifestV1, JsonValue } from "./manifestV1";
 import type {
   IntegrationAuthorityStatusV1,
@@ -142,6 +144,82 @@ export interface IntegrationErrorV1 {
   http_status: number | null;
   request_id: string | null;
   next_action: string;
+  /**
+   * Only when a write ran and its declared readback did not verify it: why,
+   * and what the write itself answered (bounded and redacted service data),
+   * so the operation can be looked up instead of sent again.
+   */
+  not_verified?: IntegrationNotVerifiedV1;
+}
+
+export interface IntegrationNotVerifiedV1 {
+  reason: string;
+  write_response: IntegrationWriteResponseV1;
+}
+
+/**
+ * The write's own answer, picked from untrusted service data: the id and
+ * state fields found at fixed paths, or a capped compact JSON excerpt when
+ * either is missing. Credential-shaped values are redacted.
+ */
+export interface IntegrationWriteResponseV1 {
+  http_status: number;
+  fields: Partial<Record<WriteResponseFieldPath, string>>;
+  excerpt: string | null;
+}
+
+const WRITE_RESPONSE_ID_PATHS = ["id", "operation.id"] as const;
+const WRITE_RESPONSE_STATE_PATHS = ["state", "status", "operation.state", "operation.status"] as const;
+type WriteResponseFieldPath =
+  | (typeof WRITE_RESPONSE_ID_PATHS)[number]
+  | (typeof WRITE_RESPONSE_STATE_PATHS)[number];
+const WRITE_RESPONSE_FIELD_MAX_CHARS = 200;
+const WRITE_RESPONSE_EXCERPT_MAX_CHARS = 1024;
+const NOT_VERIFIED_REASON_MAX_CHARS = 512;
+
+function boundedServiceText(value: string, maxChars: number): string {
+  const folded = redactCredentialText(value).replace(/\s+/g, " ").trim();
+  return folded.length <= maxChars ? folded : `${folded.slice(0, maxChars)}...[truncated]`;
+}
+
+function writeResponseField(value: unknown, path: string): string | null {
+  let current = value;
+  for (const key of path.split(".")) {
+    if (!current || typeof current !== "object" || Array.isArray(current) || !Object.hasOwn(current, key)) return null;
+    current = (current as Record<string, unknown>)[key];
+  }
+  if (typeof current === "string") return current.trim() ? boundedServiceText(current, WRITE_RESPONSE_FIELD_MAX_CHARS) : null;
+  if ((typeof current === "number" && Number.isFinite(current)) || typeof current === "boolean") return String(current);
+  return null;
+}
+
+export function summarizeWriteResponseV1(value: unknown, httpStatus: number): IntegrationWriteResponseV1 {
+  const fields: IntegrationWriteResponseV1["fields"] = {};
+  for (const path of [...WRITE_RESPONSE_ID_PATHS, ...WRITE_RESPONSE_STATE_PATHS]) {
+    const found = writeResponseField(value, path);
+    if (found !== null) fields[path] = found;
+  }
+  const hasId = WRITE_RESPONSE_ID_PATHS.some((path) => fields[path] !== undefined);
+  const hasState = WRITE_RESPONSE_STATE_PATHS.some((path) => fields[path] !== undefined);
+  const serialized = (hasId && hasState) || value === undefined
+    ? undefined
+    : JSON.stringify(redactActionErrorValue(value));
+  return {
+    http_status: httpStatus,
+    fields,
+    excerpt: serialized === undefined ? null : boundedServiceText(serialized, WRITE_RESPONSE_EXCERPT_MAX_CHARS),
+  };
+}
+
+function compactJson(value: unknown, fieldName?: string): string {
+  return boundedServiceText(JSON.stringify(redactActionErrorValue(value, fieldName)) ?? "null", WRITE_RESPONSE_FIELD_MAX_CHARS);
+}
+
+function notVerifiedV1(reason: string, value: unknown, httpStatus: number): IntegrationNotVerifiedV1 {
+  return {
+    reason: boundedServiceText(reason, NOT_VERIFIED_REASON_MAX_CHARS),
+    write_response: summarizeWriteResponseV1(value, httpStatus),
+  };
 }
 
 export class IntegrationV1Error extends CliError {
@@ -158,7 +236,7 @@ export class IntegrationV1Error extends CliError {
     public readonly receipt?: IntegrationActionReceiptV1,
   ) {
     super({
-      code: envelope.code as CliErrorCode,
+      code: listedCliErrorCode(envelope.code),
       message: envelope.message,
       layer: envelope.fault_domain,
       retryable: envelope.retryable,
@@ -198,6 +276,7 @@ function typedError(input: {
   requestId?: string | null;
   nextAction: string;
   receipt?: IntegrationActionReceiptV1;
+  notVerified?: IntegrationNotVerifiedV1;
 }): IntegrationV1Error {
   return new IntegrationV1Error({
     schema: "raft-integration-error.v1",
@@ -220,6 +299,7 @@ function typedError(input: {
     http_status: input.httpStatus ?? null,
     request_id: input.requestId ?? null,
     next_action: input.nextAction,
+    ...(input.notVerified ? { not_verified: input.notVerified } : {}),
   }, input.receipt);
 }
 
@@ -277,6 +357,61 @@ export function actionUndeclaredV1Error(input: {
     request_id: null,
     next_action: "Choose one action declared by `raft integration invoke --list-actions`.",
   });
+}
+
+/**
+ * The action's declared `result` does not fit the command: `invoke` on a
+ * `child_env` action, or `exec` on any other. Nothing was sent.
+ */
+export function actionResultMismatchV1Error(input: {
+  serviceId: string;
+  action: AgentManifestActionV1;
+  /** The action (or its readback) declares a result kind this CLI does not know. */
+  unknownResult: boolean;
+  message: string;
+  nextAction: string;
+}): IntegrationV1Error {
+  return new IntegrationV1Error({
+    schema: "raft-integration-error.v1",
+    code: input.unknownResult
+      ? "INTEGRATION_ACTION_RESULT_UNKNOWN"
+      : input.action.result === ACTION_RESULT_CHILD_ENV
+        ? "INTEGRATION_ACTION_RESULT_IS_CHILD_ENV"
+        : "INTEGRATION_ACTION_RESULT_NOT_CHILD_ENV",
+    message: input.message,
+    service_id: input.serviceId,
+    action: input.action.name,
+    effect: input.action.effect,
+    fault_domain: "manifest_policy",
+    retryable: false,
+    evidence: {
+      manifest: "valid",
+      auth: "unknown",
+      authority: "unknown",
+      transport: "not_attempted",
+      response_schema: "not_run",
+      readback: "not_run",
+    },
+    schema_path: null,
+    http_status: null,
+    request_id: null,
+    next_action: input.nextAction,
+  });
+}
+
+function readbackAssertionReason(
+  readbackActionName: string,
+  failed: ReturnType<typeof evaluateReadbackAssertions>["failed"],
+): string {
+  if (!failed) return `readback action ${readbackActionName} did not satisfy the declared assertion`;
+  const pointer = failed.pointer || "/";
+  // The pointer's last key names the value: a credential-named one is redacted like any other.
+  const fieldName = failed.pointer.split("/").at(-1)?.replace(/~1/g, "/").replace(/~0/g, "~");
+  const actual = failed.actual.present ? compactJson(failed.actual.value, fieldName) : "nothing (missing)";
+  const expected = failed.operator === "exists"
+    ? "a value to exist"
+    : `${failed.operator === "equals" ? "" : "not "}${compactJson(failed.expected, fieldName)}`;
+  return `readback action ${readbackActionName} answered ${actual} at ${pointer}; the manifest expects ${expected}`;
 }
 
 function retryableFor(action: AgentManifestActionV1): boolean {
@@ -576,6 +711,8 @@ export async function invokeManifestActionV1(input: ManifestActionPreflightV1Inp
   cookies: SessionCookie[];
   retryInvocationId?: string;
   fetchImpl?: typeof fetch;
+  /** `raft integration exec` only: send CHILD_ENV_RESULT_HEADER (childEnvContract.ts). */
+  childEnv?: boolean;
 }): Promise<IntegrationV1InvocationResult> {
   const {
     canonicalServerId,
@@ -632,6 +769,7 @@ export async function invokeManifestActionV1(input: ManifestActionPreflightV1Inp
     accept: "application/json,text/plain,*/*",
     cookie,
   };
+  if (input.childEnv) headers[CHILD_ENV_RESULT_HEADER.name] = CHILD_ENV_RESULT_HEADER.value;
   if (input.action.idempotency.mode === "key_required") {
     if (!invocation.rawIdempotencyKey) {
       throw storeFailureError({
@@ -700,6 +838,7 @@ export async function invokeManifestActionV1(input: ManifestActionPreflightV1Inp
 
   const requestId = requestIdFromHeaders(response.headers);
   if (!response.ok) {
+    // refusal-ok: the integration service's own host answers, not the Raft Server's: its status classes are what the receipt records.
     const authority: IntegrationAuthorityStatusV1 = response.status === 403 ? "denied" : "unknown";
     const auth = response.status === 401 ? "rejected" : "accepted";
     const retryAfter = response.status === 429 ? retryAfterFromHeaders(response.headers) : null;
@@ -966,6 +1105,11 @@ export async function invokeManifestActionV1(input: ManifestActionPreflightV1Inp
       requestId,
       nextAction: receipt.next_action,
       receipt,
+      notVerified: notVerifiedV1(
+        `the write's response could not fill the input of readback action ${readbackAction.name}: ${error instanceof Error ? error.message : "binding failed"}`,
+        value,
+        response.status,
+      ),
     });
   }
 
@@ -976,6 +1120,7 @@ export async function invokeManifestActionV1(input: ManifestActionPreflightV1Inp
       action: readbackAction,
       payload: readbackPayload,
       retryInvocationId: undefined,
+      childEnv: false,
     });
   } catch (error) {
     const nestedReceipt = error instanceof IntegrationV1Error ? error.receipt : undefined;
@@ -1017,6 +1162,13 @@ export async function invokeManifestActionV1(input: ManifestActionPreflightV1Inp
       requestId,
       nextAction: receipt.next_action,
       receipt,
+      notVerified: notVerifiedV1(
+        error instanceof IntegrationV1Error
+          ? `readback action ${readbackAction.name} failed: ${error.envelope.code}: ${error.envelope.message}`
+          : `readback action ${readbackAction.name} failed: ${error instanceof Error ? error.message : "unknown error"}`,
+        value,
+        response.status,
+      ),
     });
   }
 
@@ -1062,6 +1214,7 @@ export async function invokeManifestActionV1(input: ManifestActionPreflightV1Inp
       requestId,
       nextAction: receipt.next_action,
       receipt,
+      notVerified: notVerifiedV1(readbackAssertionReason(readbackAction.name, assertionResult.failed), value, response.status),
     });
   }
 

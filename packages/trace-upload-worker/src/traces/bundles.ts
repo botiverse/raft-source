@@ -2,6 +2,8 @@
 // then best-effort OTLP ingest. Bundles attested with a feedbackReportId are also
 // filed in that report's index folder.
 import {
+  FEEDBACK_DIAGNOSTICS_BUNDLE_CONTENT_TYPE,
+  FEEDBACK_DIAGNOSTICS_BUNDLE_MAX_UPLOAD_BYTES,
   SCOPE_ATTESTATION_MAX_CHARS,
   isFeedbackAttachmentKind,
   type FeedbackAttachmentKind,
@@ -132,9 +134,11 @@ export async function createTraceBundleUpload(request: Request, env: TraceUpload
   const transcriptResultClaims = readTranscriptResultClaims(metadata);
   // A signed kind this worker does not know is refused, never silently
   // dropped: dropping it would store the object as an untyped trace bundle
-  // and report success to a producer that asked for something else.
+  // and report success to a producer that asked for something else. The
+  // daemon reads the code (feedbackAgentEventTail.ts); older daemons match
+  // this exact sentence, so it stays as it is.
   if (metadata.feedbackAttachmentKind !== undefined && !isFeedbackAttachmentKind(metadata.feedbackAttachmentKind)) {
-    throw new HttpError(400, "attestation.metadata.feedbackAttachmentKind is not supported by this worker");
+    throw new HttpError(400, "attestation.metadata.feedbackAttachmentKind is not supported by this worker", "unsupported_capability");
   }
   const feedbackAttachmentKind: FeedbackAttachmentKind | undefined = metadata.feedbackAttachmentKind;
   if (feedbackAttachmentKind === "machine_evidence") {
@@ -153,6 +157,22 @@ export async function createTraceBundleUpload(request: Request, env: TraceUpload
     }
     if (contentType !== "application/json" || contentEncoding !== "gzip") {
       throw new HttpError(400, "agent_event_tail must be gzipped application/json");
+    }
+    delete transcriptResultClaims.transcriptContent;
+    delete transcriptResultClaims.transcriptSourceBytes;
+    delete transcriptResultClaims.transcriptBytes;
+  }
+  if (feedbackAttachmentKind === "computer_diagnostics_bundle") {
+    // #132: the Computer diagnostics zip, bound to a report, an agent and a
+    // request. Stored as uploaded (no encoding), never ingested as traces.
+    if (!feedbackReportId || !agentId || !transcriptResultClaims.requestId) {
+      throw new HttpError(400, "computer_diagnostics_bundle requires feedbackReportId, agentId and feedbackTranscriptRequestId");
+    }
+    if (contentType !== FEEDBACK_DIAGNOSTICS_BUNDLE_CONTENT_TYPE || contentEncoding !== undefined) {
+      throw new HttpError(400, "computer_diagnostics_bundle must be application/zip without a content encoding");
+    }
+    if (maxBytes > FEEDBACK_DIAGNOSTICS_BUNDLE_MAX_UPLOAD_BYTES) {
+      throw new HttpError(400, "computer_diagnostics_bundle maxBytes exceeds its limit");
     }
     delete transcriptResultClaims.transcriptContent;
     delete transcriptResultClaims.transcriptSourceBytes;
@@ -259,8 +279,10 @@ export async function putTraceBundleObject(
   const isMachineEvidence = claims.feedbackAttachmentKind === "machine_evidence";
   const isTranscriptOutcome = claims.feedbackAttachmentKind === "transcript_outcome";
   const isAgentEventTail = claims.feedbackAttachmentKind === "agent_event_tail";
+  const isDiagnosticsBundle = claims.feedbackAttachmentKind === "computer_diagnostics_bundle";
   // None of these objects is trace JSONL: filed in the ledgers, never OTLP-ingested.
-  const isNotTraces = isMachineEvidence || isTranscriptOutcome || isAgentEventTail;
+  const isNotTraces = isMachineEvidence || isTranscriptOutcome || isAgentEventTail || isDiagnosticsBundle;
+  if (isDiagnosticsBundle && !looksLikeZip(body)) throw new HttpError(400, "computer_diagnostics_bundle is not a zip archive");
   if (isMachineEvidence) await validateMachineEvidenceObject(body, claims);
   if (isTranscriptOutcome) await validateTranscriptOutcomeObject(body, claims);
   if (isAgentEventTail) await validateAgentEventTailObject(body, claims);
@@ -495,6 +517,13 @@ function validateTraceUploadClaims(claims: ScopeAttestationClaims): void {
   if (!claims.serverId || !claims.machineId) throw new HttpError(403, "Missing trace upload identity");
   const expectedResource = `servers/${claims.serverId}/machines/${claims.machineId}/trace-bundles`;
   if (claims.resource !== expectedResource) throw new HttpError(403, "Invalid attestation resource");
+}
+
+/** A zip starts with a local file header (PK\x03\x04) or, when empty, the end-of-central-directory record (PK\x05\x06). */
+function looksLikeZip(body: Uint8Array | ArrayBuffer): boolean {
+  const bytes = body instanceof Uint8Array ? body : new Uint8Array(body);
+  return bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b
+    && ((bytes[2] === 0x03 && bytes[3] === 0x04) || (bytes[2] === 0x05 && bytes[3] === 0x06));
 }
 
 function getConfiguredMaxBytes(env: TraceUploadWorkerEnv): number {

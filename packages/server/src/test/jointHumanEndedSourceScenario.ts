@@ -94,7 +94,10 @@ export async function jointHumanEndedSourceScenario({
       (tx, context) => removeHuman(target.id, person.id, context, tx),
     );
   const noBSource = async () => {
-    await assert.rejects(removeB, /Channel capability required/);
+    // #wg-rbac:#133 rule 2: B's owner may remove B's side, but it has nothing
+    // left to end; the person stays in through H, and no source revives.
+    const kept = await removeB();
+    assert.deepEqual(kept.stillInChannelThrough?.map((server) => server.id), [h.id]);
     const roster = await getChannelMembers(created.channel.id);
     const personRow = roster.humans.find((row) => row.id === person.id);
     assert.ok(personRow?.servers);
@@ -180,7 +183,10 @@ export async function jointHumanEndedSourceScenario({
     nextRole: "admin",
   });
   await newB();
-  await assert.rejects(removeB, /Channel capability required/);
+  // Rule 2 (#wg-rbac:#133): B's owner ends the fresh B source only; still in through H.
+  const keptThroughH = await removeB();
+  assert.deepEqual(keptThroughH.stillInChannelThrough?.map((server) => server.id), [h.id]);
+  assert.ok((await source(b.id)).endedAt, "B's side ended");
   await removeHuman(created.channel.id, person.id, { self: true });
   assert.equal(
     await current(),

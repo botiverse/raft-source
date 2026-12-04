@@ -78,7 +78,7 @@ const ConversationPreviewCard = forwardRef<HTMLButtonElement, ConversationPrevie
   // lift. Hover lays the row-hover wash over it, press the pressed one. The row that is open next
   // to the list (`active`) is the cyan-soft "this one" highlight.
   const highlighted = active;
-  const className = `relative flex w-full items-start gap-3 rounded-container border border-line-hairline p-3 text-left transition-colors ${
+  const className = `relative flex w-full items-start gap-3 rounded-container border border-line-hairline p-3 text-left ${
     highlighted ? "bg-info-soft" : "bg-layer-card"
   } ${
     interactive

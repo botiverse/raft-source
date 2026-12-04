@@ -6,6 +6,7 @@ import {
   TASK_ASSIGN_REASON_MAX_LENGTH,
   TASK_ASSIGN_REASON_REQUIRED_MESSAGE,
   TASK_ASSIGN_REASON_UNCHANGED_MESSAGE,
+  TASK_HANDOFF_TO_PERSON_NOTE,
 } from "./taskAssignReason";
 import { refusalSentenceProblem } from "./refusal";
 
@@ -44,4 +45,8 @@ test("the refusal sentences say what is wrong and how to fix it, naming no comma
   for (const sentence of [TASK_ASSIGN_REASON_REQUIRED_MESSAGE, TASK_ASSIGN_REASON_UNCHANGED_MESSAGE]) {
     assert.equal(refusalSentenceProblem(sentence), null, sentence);
   }
+});
+
+test("the note after a hand-off to a person is one client-neutral sentence too (the reply step is its `next`)", () => {
+  assert.equal(refusalSentenceProblem(TASK_HANDOFF_TO_PERSON_NOTE), null);
 });

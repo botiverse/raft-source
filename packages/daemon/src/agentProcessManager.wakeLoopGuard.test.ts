@@ -11,14 +11,12 @@ import os from "node:os";
 import path from "node:path";
 import { asAxSurfaceText, type AgentMessage } from "@botiverse/raft-shared";
 import { AgentProcessManager } from "./agentProcessManager";
-import { WAKE_LOOP_BACKOFF_AT, WAKE_LOOP_BACKOFF_MS, WAKE_LOOP_PARK_AT } from "./agentWakeLoopGuard";
+import { WAKE_LOOP_BACKOFF_AT, WAKE_LOOP_BACKOFF_MS, WAKE_LOOP_PARK_AT, WAKE_LOOP_PARK_FIRST_MS, WAKE_LOOP_PARK_MAX_MS, WAKE_LOOP_TRIAL_MAX_MS, wakeLoopParkMs } from "./agentWakeLoopGuard";
 import { formatAgentMessageVisibleTarget } from "./agentVisibleDeliveryLedger";
 import { setDaemonFetchImplForTests } from "./daemonFetch";
 import type { AgentProxyInboxCoordinator } from "./agentCredentialProxy";
 import type { ParsedEvent, RuntimeDriver } from "./drivers/index";
-import { CopilotDriver } from "./drivers/copilot";
 import { CursorDriver } from "./drivers/cursor";
-import { GeminiDriver } from "./drivers/gemini";
 import { noteRaftMessageSendOutcome } from "./runtimeCommunicationTrace";
 import { promptConfig } from "./testing/promptFixture";
 import { drainAgentManagerForTests } from "./testing/agentManagerTeardown";
@@ -181,7 +179,7 @@ const guardEvents = (h: Harness) => h.events
   .filter((event) => event.name === "daemon.agent.wake.repeated_no_progress")
   .map((event) => event.attrs);
 const parkedNotice = (h: Harness) => h.sent.find((msg) => msg.type === "agent:activity" && msg.detailKind === "runtime_error"
-  && String(msg.detail ?? "").includes("Stopped waking this agent for a message"));
+  && String(msg.detail ?? "").includes("Paused waking this agent for a message"));
 const inboxIds = (h: Harness) => h.agents.get(AGENT)?.inbox.map((entry) => entry.message_id) ?? [];
 const writesOf = (child: FakeChild | undefined) => child?.writes.length ?? 0;
 /** The guard's held offers (its 60 s timers), by message key. */
@@ -229,8 +227,6 @@ function lifecycleOf(driver: RuntimeDriver): Partial<RuntimeDriver> {
 describe("wake-loop guard", () => {
   test.each<[string, RuntimeDriver, boolean]>([
     ["cursor", new CursorDriver(), false],
-    ["gemini", new GeminiDriver(), false],
-    ["copilot", new CopilotDriver(), false],
     // The server's onboarding wake on a per-turn driver (#14955): transient, same message id.
     ["cursor (transient onboarding wake)", new CursorDriver(), true],
   ])("per-turn %s lifecycle: the server pushing the same message after every turn starts it at most 3 times, then it is parked", async (_runtime, real, transient) => {
@@ -315,9 +311,9 @@ describe("wake-loop guard", () => {
       expect(parkedNotice(h), "the owner sees why").toBeDefined();
       expectNotConsumed(h, onboarding);
       expect(heldKeys(h), "no held offer left").toEqual([]);
-      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      await vi.advanceTimersByTimeAsync(WAKE_LOOP_PARK_FIRST_MS - 15 * 60_000);
       await settle();
-      expect(h.children.length, "never woken for it again").toBe(4);
+      expect(h.children.length, "not woken for it again before its trial").toBe(4);
 
       // The server pushes it again: dropped, no wake.
       expect(await h.deliver(onboarding)).toBe(true);
@@ -384,9 +380,9 @@ describe("wake-loop guard", () => {
       expectNotConsumed(h, stuck);
 
       await settle(() => false, 20 * RETRY_MS);
-      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      await vi.advanceTimersByTimeAsync(WAKE_LOOP_PARK_FIRST_MS - 60_000);
       await settle();
-      expect(writesOf(child), "no more retries").toBe(3);
+      expect(writesOf(child), "no more retries before its trial").toBe(3);
       expect(h.children.length, "the same process throughout").toBe(1);
     });
   }, 30_000);
@@ -656,7 +652,7 @@ describe("wake-loop guard", () => {
       await restartLoop(h, work);
       const progress: Array<() => Promise<void>> = [
         () => h.emit(toolTurn),
-        async () => { noteRaftMessageSendOutcome(h.agents.get(AGENT)!.runtimeTraceCounters, "sent"); await h.emit(idleTurn); },
+        async () => { noteRaftMessageSendOutcome(h.agents.get(AGENT)!.runtimeTraceCounters, { state: "sent" }); await h.emit(idleTurn); },
         // The agent reads its messages through the credential proxy (a local events read).
         async () => { h.coordinator().consumeVisibleMessages({ messages: [], source: "agent_api_events_local" }); await h.emit(idleTurn); },
       ];
@@ -832,7 +828,7 @@ describe("wake-loop guard", () => {
     expect(guardEvents(h).at(-1)).toMatchObject({ action: "park", message_id: msg.message_id });
   }
 
-  test("parked for good while the agent runs: progress on a different message does not re-offer it", async () => {
+  test("parked until its trial while the agent runs: progress on a different message does not re-offer it", async () => {
     await withManager(async (h) => {
       const onboarding = message("onboarding step");
       await parkByRepush(h, onboarding);
@@ -841,7 +837,7 @@ describe("wake-loop guard", () => {
       expect(await h.deliver(next)).toBe(true);
       await settle(() => h.children.length > before, 2_000);
       // Real progress: a tool call, a send and a read through the proxy.
-      noteRaftMessageSendOutcome(h.agents.get(AGENT)!.runtimeTraceCounters, "sent");
+      noteRaftMessageSendOutcome(h.agents.get(AGENT)!.runtimeTraceCounters, { state: "sent" });
       h.coordinator().consumeVisibleMessages({ messages: [], source: "agent_api_events_local" });
       await h.emit(toolTurn);
       await h.cleanExit();
@@ -853,6 +849,121 @@ describe("wake-loop guard", () => {
       expect(h.children.length, "the parked message still does not wake it").toBe(afterProgress);
       expect(h.events.filter((event) => event.name === "daemon.agent.delivery.routed" && event.attrs.outcome === "dropped_wake_loop_parked").length).toBeGreaterThanOrEqual(1);
     }, lifecycleOf(new CursorDriver()));
+  }, 30_000);
+
+  // #proj-runtime:#108: every park has an end. An idle agent the server
+  // pushes the same message to after each idle turn (the stdin path).
+  async function parkByIdleRedelivery(h: Harness, msg: AgentMessage): Promise<FakeChild> {
+    await h.wake();
+    await h.emit([{ kind: "turn_end", sessionId: "session-1" }]);
+    const child = h.children[0]!;
+    for (let turn = 1; turn <= WAKE_LOOP_PARK_AT; turn += 1) {
+      expect(await h.deliver(msg)).toBe(true);
+      if (turn === WAKE_LOOP_PARK_AT) {
+        await vi.advanceTimersByTimeAsync(WAKE_LOOP_BACKOFF_MS);
+        await settle(() => writesOf(child) >= turn, 2_000);
+      }
+      await idleTurnLeavingInbox(h);
+    }
+    expect(guardEvents(h).at(-1)).toMatchObject({ action: "park", message_id: msg.message_id, parks: 1 });
+    return child;
+  }
+  /** An idle turn; the message then leaves the inbox unread (the server takes it back to push again). */
+  async function idleTurnLeavingInbox(h: Harness): Promise<void> {
+    await h.emit([{ kind: "turn_end", sessionId: "session-1" }]);
+    h.agents.get(AGENT)!.inbox.splice(0);
+  }
+  const lastWaitNotice = (h: Harness) => h.sent.filter((msg) => msg.type === "agent:activity").at(-1)?.waitNotice;
+
+  test("park lengths: 1 h, doubling per park of the same message, at most 24 h", () => {
+    expect([1, 2, 3, 4, 5, 6, 40].map(wakeLoopParkMs)).toEqual([
+      WAKE_LOOP_PARK_FIRST_MS, 2 * WAKE_LOOP_PARK_FIRST_MS, 4 * WAKE_LOOP_PARK_FIRST_MS, 8 * WAKE_LOOP_PARK_FIRST_MS,
+      16 * WAKE_LOOP_PARK_FIRST_MS, WAKE_LOOP_PARK_MAX_MS, WAKE_LOOP_PARK_MAX_MS,
+    ]);
+  });
+
+  test("a park ends at its trial: offered once more after 1 h; no progress parks it again for 2 h and the owner is told; a trial with progress ends it", async () => {
+    await withManager(async (h) => {
+      const repushed = message("pushed again and again");
+      const child = await parkByIdleRedelivery(h, repushed);
+      expect(writesOf(child)).toBe(WAKE_LOOP_PARK_AT);
+      expect(lastWaitNotice(h), "one park is not news for the owner yet").toBeUndefined();
+
+      await vi.advanceTimersByTimeAsync(WAKE_LOOP_PARK_FIRST_MS - 60_000);
+      await settle();
+      expect(writesOf(child), "still parked").toBe(WAKE_LOOP_PARK_AT);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await settle(() => writesOf(child) > WAKE_LOOP_PARK_AT, 2_000);
+      expect(writesOf(child), "the trial offers it once more").toBe(WAKE_LOOP_PARK_AT + 1);
+      expect(h.events.filter((event) => event.name === "daemon.agent.wake.park_trial").map((event) => event.attrs))
+        .toEqual([{ agentId: AGENT, message_id: repushed.message_id, offered: true }]);
+
+      // The trial turn does nothing: parked again at once, for twice as long.
+      const trialFailedAt = Date.now();
+      await idleTurnLeavingInbox(h);
+      expect(guardEvents(h).at(-1)).toMatchObject({ action: "park", message_id: repushed.message_id, parks: 2, park_ms: 2 * WAKE_LOOP_PARK_FIRST_MS });
+      expect(lastWaitNotice(h), "the frame saying why tells the owner").toEqual({
+        kind: "wake_loop_parked", messageId: repushed.message_id, parks: 2, untilMs: trialFailedAt + 2 * WAKE_LOOP_PARK_FIRST_MS,
+      });
+      expect(await h.deliver(repushed)).toBe(true);
+      expect(writesOf(child), "parked again").toBe(WAKE_LOOP_PARK_AT + 1);
+
+      await vi.advanceTimersByTimeAsync(2 * WAKE_LOOP_PARK_FIRST_MS);
+      await settle(() => writesOf(child) > WAKE_LOOP_PARK_AT + 1, 2_000);
+      expect(writesOf(child), "the second trial").toBe(WAKE_LOOP_PARK_AT + 2);
+      // This time the agent works on it: the park ends.
+      await h.emit(toolTurn);
+      expect(h.events.filter((event) => event.name === "daemon.agent.wake.park_ended").map((event) => event.attrs))
+        .toEqual([{ agentId: AGENT, message_id: repushed.message_id, cause: "trial_passed" }]);
+      expect((h.manager as any).currentWaitNotice(AGENT), "nothing left to tell").toBeUndefined();
+      h.agents.get(AGENT)!.inbox.splice(0);
+      expect(await h.deliver(repushed)).toBe(true);
+      expect(writesOf(child), "offered as usual again").toBe(WAKE_LOOP_PARK_AT + 3);
+    });
+  }, 30_000);
+
+  test("the agent reading a parked message ends its park at once, without a trial", async () => {
+    await withManager(async (h) => {
+      const repushed = message("read it at last");
+      const child = await parkByIdleRedelivery(h, repushed);
+      (h.manager as any).consumeVisibleMessages(AGENT, { messages: [repushed], source: "agent_api_check" });
+      expect(h.events.filter((event) => event.name === "daemon.agent.wake.park_ended").map((event) => event.attrs))
+        .toEqual([{ agentId: AGENT, message_id: repushed.message_id, cause: "read" }]);
+      await vi.advanceTimersByTimeAsync(WAKE_LOOP_PARK_FIRST_MS);
+      await settle();
+      expect(h.events.some((event) => event.name === "daemon.agent.wake.park_trial"), "no trial left").toBe(false);
+      expect((h.manager as any).wakeLoopGuard.isParked(AGENT, repushed.message_id), "no longer parked").toBe(false);
+      expect(writesOf(child), "nothing offered: it was read").toBe(WAKE_LOOP_PARK_AT);
+    });
+  }, 30_000);
+
+  test("a trial no counted turn settles ends its park after 30 minutes; its next park continues the doubling", async () => {
+    await withManager(async (h) => {
+      const repushed = message("trial turn crashes");
+      const child = await parkByIdleRedelivery(h, repushed);
+      await vi.advanceTimersByTimeAsync(WAKE_LOOP_PARK_FIRST_MS);
+      await settle(() => writesOf(child) > WAKE_LOOP_PARK_AT, 2_000);
+      expect(writesOf(child), "the trial").toBe(WAKE_LOOP_PARK_AT + 1);
+      // No turn end comes (a stalled or failed turn settles uncounted).
+      await vi.advanceTimersByTimeAsync(WAKE_LOOP_TRIAL_MAX_MS);
+      await settle();
+      expect(h.events.filter((event) => event.name === "daemon.agent.wake.park_ended").map((event) => event.attrs))
+        .toEqual([{ agentId: AGENT, message_id: repushed.message_id, cause: "trial_unsettled" }]);
+      expect((h.manager as any).wakeLoopGuard.isParked(AGENT, repushed.message_id)).toBe(false);
+      expect((h.manager as any).currentWaitNotice(AGENT)).toBeUndefined();
+    });
+  }, 30_000);
+
+  test("a stop clears the trial timer with the park", async () => {
+    await withManager(async (h) => {
+      await parkByIdleRedelivery(h, message("stopped meanwhile"));
+      expect((h.manager as any).wakeLoopParkTrials.has(AGENT)).toBe(true);
+      await h.manager.stopAgent(AGENT);
+      await settle();
+      expect((h.manager as any).wakeLoopParkTrials.has(AGENT)).toBe(false);
+      await vi.advanceTimersByTimeAsync(WAKE_LOOP_PARK_FIRST_MS);
+      expect(h.events.some((event) => event.name === "daemon.agent.wake.park_trial")).toBe(false);
+    });
   }, 30_000);
 
   test("stop and start: the start's catch-up of what is unread on the server offers the parked message again", async () => {

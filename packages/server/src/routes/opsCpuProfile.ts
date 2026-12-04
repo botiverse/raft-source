@@ -8,6 +8,7 @@ import {
   type StorageBackend,
 } from "../services/storageService";
 import { recordTraceEvent } from "../tracing/semanticTrace";
+import { refuse } from "../lib/refusal";
 
 /**
  * Ops-only CPU profile capture: `POST /api/ops/cpu-profile` samples this
@@ -122,13 +123,13 @@ export function createOpsCpuProfileRouter(overrides: Partial<OpsCpuProfileDeps> 
 
     const duration = parseDurationSeconds(req.body);
     if (!duration.ok) {
-      res.status(400).json({ error: duration.error, code: "invalid_cpu_profile_request" });
+      refuse(res, 400, { code: "invalid_cpu_profile_request", error: duration.error });
       return;
     }
     const releaseProfiler = tryAcquireCpuProfiler();
     if (!releaseProfiler) {
       recordTraceEvent(TRACE_EVENT, { outcome: "refused", reason: "busy" });
-      res.status(409).json({ error: "A CPU profile capture is already running on this instance", code: "cpu_profile_busy" });
+      refuse(res, 409, { code: "cpu_profile_busy", error: "A CPU profile capture is already running on this instance" });
       return;
     }
 

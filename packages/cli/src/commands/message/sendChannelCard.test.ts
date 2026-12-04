@@ -190,7 +190,7 @@ test("unread messages and an unseen card come in one hold, card first", async ()
   await assert.rejects(async () => { await messageSendCommand.handler(run.ctx, [], { target: "#ops" }); }, { code: "SEND_HELD_AS_DRAFT" });
   const out = run.out();
   assert.ok(out.startsWith("Held — 1 unread message in #ops."), out);
-  assert.ok(out.indexOf("Channel #ops (public): Release") < out.indexOf("@richard 09:00  deploy at 5?"), out);
+  assert.ok(out.indexOf("Channel #ops (public): Release") < out.indexOf("@richard 10-15 09:00Z  deploy at 5?"), out);
   assert.equal(readObservation(AGENT, "channel", "#ops")?.rev, channelCardRev(card));
   // A hold for unread messages counts as a freshness hold, card included.
   assert.deepEqual(readPassiveRenderCountsForTest(AGENT).map(({ kind, renders }) => ({ kind, renders })), [{ kind: "freshness_hold", renders: 1 }]);

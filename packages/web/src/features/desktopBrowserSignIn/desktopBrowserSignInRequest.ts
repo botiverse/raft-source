@@ -1,7 +1,8 @@
 import type { DesktopWebPreviewRaftSignInRequest } from "@botiverse/raft-shared";
 
-import api from "../../api/client";
+import { lookUpClientOnServers } from "../login-with-raft/clientLookups";
 import { isVisibleOAuthScope } from "../../lib/oauthScopePresentation";
+import type { SignInLookup } from "./desktopBrowserSignInSkip";
 
 /**
  * How long the sheet's approving button takes no press, counted from when it
@@ -65,18 +66,45 @@ export function isRegisteredReturnAddress(returnUrl: string, registered: readonl
 }
 
 /**
- * The return address the App is registered with, on each of these Servers
- * where the lookup answers for this person (GET /oauth/clients/lookup, the
- * setup's own). A Server that refuses or fails gives none.
+ * The App as each of these Servers' lookup answers it for this person
+ * (GET /oauth/clients/lookup, the setup's own): its registered return address,
+ * and whether the person already consented there. A Server that refuses or
+ * fails gives none.
  */
-export async function lookUpRegisteredReturnAddresses(
+export async function lookUpSignInApp(
   request: Pick<DesktopBrowserSignInRequest, "clientId" | "scope">,
   serverIds: readonly string[],
-): Promise<unknown[]> {
-  const answers = await Promise.all(serverIds.map((serverId) => (
-    api.get("/oauth/clients/lookup", { params: { client_id: request.clientId, server_id: serverId, scope: request.scope } })
-      .then((response) => (response.data as { returnUrl?: unknown } | null)?.returnUrl)
-      .catch(() => undefined)
-  )));
-  return answers.filter((address) => typeof address === "string");
+): Promise<SignInLookup[]> {
+  // One request for every Server (up to 50 a request), each Server's answer as its own lookup's.
+  const outcomes = await lookUpClientOnServers({ clientId: request.clientId, scope: request.scope }, serverIds);
+  return outcomes.flatMap((outcome): SignInLookup[] => {
+    if (outcome.status !== "ok") return [];
+    const client = outcome.data as SignInLookup["client"] | null;
+    return client && typeof client === "object" ? [{ serverId: outcome.serverId, client }] : [];
+  });
+}
+
+/**
+ * The lookups the host decides on: first only the Server `first` names (firstSignInLookupServer); where its answer
+ * alone decides (`decides`: signInDecidedBy), that answer alone. Otherwise every other Server's too, with that answer
+ * kept (a Server that refused or failed gives none, as in lookUpSignInApp), in `serverIds`' order: what
+ * lookUpSignInApp over all of them gives. No `first`, or one not among them: all at once, as lookUpSignInApp.
+ */
+export async function lookUpSignInAppFirst(
+  request: Pick<DesktopBrowserSignInRequest, "clientId" | "scope">,
+  serverIds: readonly string[],
+  first: string | null,
+  decides: (lookup: SignInLookup) => boolean,
+): Promise<SignInLookup[]> {
+  if (!first || !serverIds.includes(first)) return lookUpSignInApp(request, serverIds);
+  const [own] = await lookUpSignInApp(request, [first]);
+  if (own && decides(own)) return [own];
+  const others = await lookUpSignInApp(request, serverIds.filter((serverId) => serverId !== first));
+  const all = own ? [...others, own] : others;
+  return serverIds.flatMap((serverId) => all.filter((lookup) => lookup.serverId === serverId));
+}
+
+/** The return addresses those lookups give: what the request must name to be shown. */
+export function registeredReturnAddresses(lookups: readonly SignInLookup[]): unknown[] {
+  return lookups.map((lookup) => lookup.client.returnUrl).filter((address) => typeof address === "string");
 }

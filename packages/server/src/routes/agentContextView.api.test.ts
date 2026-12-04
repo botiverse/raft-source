@@ -22,6 +22,8 @@ import {
 import { getDb } from "../db/index";
 import { agents, channels, featureFlagRules, featureFlags, integrationAuditEvents, messages, serverMembers, users } from "../db/schema";
 import { createServer } from "../services/serverService";
+import { acceptJointChannelInvite, addAgent, createJointChannel, disconnectJointChannel, getOrCreateThreadForChannel } from "../services/channelService";
+import { createMessage } from "../services/messageService";
 import { attachComputer } from "../services/computerCredentialService";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { createAgentContextViewRelay } from "../services/agentContextViewService";
@@ -758,4 +760,73 @@ test("viewers list of a personal assistant: its owner only", async ({ app }) => 
     assert.equal(res.raw, unknown.raw);
   }
   assert.equal((await listViews(app, f.agent.id, f.creator.email, f.server.id)).status, 200);
+});
+
+// --- Joint channels and joint threads ---------------------------------------
+
+test("joint channel and joint thread: participant agent's messages are viewable on its home server only", async ({ app }) => {
+  // Host server (h) owns the canonical joint channel and canonical thread;
+  // participant server (p) owns the agent whose messages we view.
+  const h = await seed();
+  const p = await seed();
+  const made = await createJointChannel({
+    hostServerId: h.server.id,
+    createdByUserId: h.owner.id,
+    name: `ctxv-joint-${randomUUID().slice(0, 6)}`,
+    targetServerSlug: p.server.slug,
+    invitedPeople: [`@${p.owner.name}`],
+  });
+  const peerChannel = await acceptJointChannelInvite({
+    inviteId: made.invites[0]!.id,
+    targetServerId: p.server.id,
+    acceptedByUserId: p.owner.id,
+  });
+  await addAgent(peerChannel.id, p.agent.id);
+
+  // Top-level message and thread reply by participant agent: both stored under host's canonical channel ids.
+  const jointMsg = await createMessage(made.channel.id, "agent", p.agent.id, "ok in joint channel");
+  const canonicalThread = await getOrCreateThreadForChannel(made.channel.id, jointMsg.id, h.owner.id, "user");
+  const jointThreadMsg = await createMessage(canonicalThread.id, "agent", p.agent.id, "ok in joint thread");
+
+  // Home-server authorized viewer (creator, admin, owner) can view both top-level and thread messages.
+  for (const [label, msg] of [["joint channel", jointMsg], ["joint thread", jointThreadMsg]] as const) {
+    const computers = onlineCapable(app, p);
+    const expected = contextFor(msg.id, `system for ${label}`);
+    const viewing = view(app, p.agent.id, msg.id, p.creator.email, p.server.id);
+    const frame = await computers.nextFrame();
+    assert.equal(frame.messageId, msg.id, label);
+    const daemon = await postResult(app, p.computer.apiKey, frame.requestId, JSON.stringify({ ok: true, context: expected }));
+    assert.equal(daemon.status, 200, label);
+    const viewer = await viewing;
+    assert.equal(viewer.status, 200, `${label}: ${viewer.raw}`);
+    assert.deepEqual(viewer.body, { ok: true, context: expected }, label);
+  }
+
+  // Permission stays strictly on the agent's home server:
+  // - host-server owner/admin (even in the same joint channel) gets the unknown-agent 404;
+  // - even a user who owns BOTH servers gets 404 when calling under the host server's header;
+  // - a participant-server regular member without access gets 404.
+  await getDb().insert(serverMembers).values({ serverId: h.server.id, userId: p.owner.id, role: "admin" });
+  const unknownOnHost = await view(app, randomUUID(), jointThreadMsg.id, h.owner.email, h.server.id);
+  const unknownOnPeer = await view(app, randomUUID(), jointThreadMsg.id, p.member.email, p.server.id);
+  const refusedCases: Array<[string, ReturnType<typeof view>, typeof unknownOnHost]> = [
+    ["host owner on joint channel msg", view(app, p.agent.id, jointMsg.id, h.owner.email, h.server.id), unknownOnHost],
+    ["host owner on joint thread msg", view(app, p.agent.id, jointThreadMsg.id, h.owner.email, h.server.id), unknownOnHost],
+    ["dual-server admin under host header", view(app, p.agent.id, jointThreadMsg.id, p.owner.email, h.server.id), unknownOnHost],
+    ["home-server non-creator member on joint thread msg", view(app, p.agent.id, jointThreadMsg.id, p.member.email, p.server.id), unknownOnPeer],
+  ];
+  for (const [label, pending, unknown] of refusedCases) {
+    const res = await pending;
+    assert.equal(res.status, 404, label);
+    assert.equal(res.raw, unknown.raw, label);
+    assert.deepEqual(refusalShape(res), refusalShape(unknown), label);
+  }
+
+  // Once the participant server disconnects from the joint channel, neither message is viewable.
+  await disconnectJointChannel(peerChannel.id, p.owner.id);
+  for (const [label, msg] of [["disconnected joint channel", jointMsg], ["disconnected joint thread", jointThreadMsg]] as const) {
+    const res = await view(app, p.agent.id, msg.id, p.creator.email, p.server.id);
+    assert.equal(res.status, 404, label);
+    assert.deepEqual(refusalShape(res), refusalShape(unknownOnPeer), label);
+  }
 });

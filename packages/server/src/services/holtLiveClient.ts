@@ -5,7 +5,7 @@
  * caller's room token. The audio never passes through Raft.
  *
  * Deployment config: `HOLT_LIVE_URL` (the API origin) and `HOLT_LIVE_API_TOKEN`
- * (a `raft-call` project token with `voice:agents`). Either missing: calls are
+ * (a `raft-call` project token with `voice:rooms` and `voice:agents`). Either missing: calls are
  * not available here, nothing else changes. The token is never logged or
  * returned, and an error never carries holt-live's response text.
  */
@@ -40,12 +40,44 @@ const REQUEST_TIMEOUT_MS = 10_000;
 
 export type HoltLiveTransport = typeof fetch;
 
+export type HoltLiveFeedbackClientMetrics = {
+  dictated_chars?: number;
+  sent_chars?: number;
+  edit_distance?: number;
+  edit_ratio?: number;
+  sent_as_is?: boolean;
+  abandoned?: boolean;
+  re_recorded?: boolean;
+  sent_before_refine_done?: boolean;
+  client_connect_ms?: number | null;
+  client_first_partial_ms?: number | null;
+  stream_url_source?: "direct" | "raft_edge";
+  client_platform?: "web" | "desktop" | "mobile";
+};
+
+export type HoltLiveFeedbackPayload = {
+  kind: "dictation" | "call";
+  session_id: string;
+  trace_id?: string;
+  rating?: "good" | "bad";
+  tags?: string[];
+  note?: string;
+  client_metrics?: HoltLiveFeedbackClientMetrics;
+  sample?: {
+    consent: true;
+    raw: string;
+    refined: string;
+    sent?: string;
+  };
+};
+
 export type HoltLiveClient = {
   issueRoomToken(input: { room: string; identity: string; name: string; ttlSeconds: number }): Promise<{ url: string; token: string; expiresAtMs: number; relay?: string }>;
-  startSession(input: HoltLiveSessionStart): Promise<{ sessionId: string }>;
+  startSession(input: HoltLiveSessionStart): Promise<{ sessionId: string; traceId?: string }>;
   say(sessionId: string, input: { text: string; callId: string }): Promise<"said" | "ended">;
   /** `gone`: holt-live no longer knows the session (it already ended). */
   stop(sessionId: string, reason: string): Promise<"stopped" | "gone">;
+  submitFeedback?(payload: HoltLiveFeedbackPayload): Promise<void>;
 };
 
 export type HoltLiveTool = { name: string; description: string; parameters: Record<string, unknown> };
@@ -78,7 +110,11 @@ export function createHoltLiveClient(config: HoltLiveConfig, transport: HoltLive
     return { status: response.status, json };
   }
   function fail(result: { status: number; json: Record<string, unknown> | null }): never {
-    const code = typeof result.json?.code === "string" ? result.json.code.slice(0, 64) : null;
+    const nested = result.json?.error && typeof result.json.error === "object" && !Array.isArray(result.json.error)
+      ? (result.json.error as Record<string, unknown>).code
+      : undefined;
+    const rawCode = typeof nested === "string" ? nested : typeof result.json?.code === "string" ? result.json.code : null;
+    const code = rawCode ? rawCode.slice(0, 64) : null;
     throw new HoltLiveError(result.status, code);
   }
   return {
@@ -86,6 +122,9 @@ export function createHoltLiveClient(config: HoltLiveConfig, transport: HoltLive
       const result = await call("POST", `/v1/rooms/${encodeURIComponent(input.room)}/tokens`, {
         identity: input.identity,
         name: input.name,
+        publish: true,
+        subscribe: true,
+        sources: ["microphone"],
         ttl_s: input.ttlSeconds,
       });
       const json = result.json;
@@ -98,7 +137,11 @@ export function createHoltLiveClient(config: HoltLiveConfig, transport: HoltLive
       if (result.status !== 200 && result.status !== 201) fail(result);
       const sessionId = result.json?.session_id;
       if (typeof sessionId !== "string" || !sessionId) throw new HoltLiveError(result.status, "malformed_reply");
-      return { sessionId };
+      const rawTraceId = result.json?.trace_id;
+      const traceId = typeof rawTraceId === "string" && /^[0-9a-f]{32}$/i.test(rawTraceId)
+        ? rawTraceId.toLowerCase()
+        : undefined;
+      return { sessionId, ...(traceId ? { traceId } : {}) };
     },
     async say(sessionId, input) {
       const result = await call("POST", `/v1/agents/sessions/${encodeURIComponent(sessionId)}/say`, { text: input.text, call_id: input.callId });
@@ -111,6 +154,10 @@ export function createHoltLiveClient(config: HoltLiveConfig, transport: HoltLive
       if (result.status === 404 || result.status === 409) return "gone";
       if (result.status < 200 || result.status >= 300) fail(result);
       return "stopped";
+    },
+    async submitFeedback(payload) {
+      const result = await call("POST", "/v1/feedback", payload);
+      if (result.status < 200 || result.status >= 300) fail(result);
     },
   };
 }

@@ -94,8 +94,8 @@ type PiToolExecutionObserverOptions = {
   machineId: string;
   agentId: string;
   launchId: string;
-  /** Runtime that owns the Pi session; built-in reuses Pi's command tool. */
-  runtime?: "pi" | "builtin";
+  /** Runtime that owns the Pi session; built-in and pi-sdk reuse Pi's command tool. */
+  runtime?: "pi" | "pi-sdk" | "builtin";
   runtimeVersion: string;
   runtimeSessionId?: string | null;
   now?: () => number;

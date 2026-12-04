@@ -15,7 +15,8 @@ import {
   ScrollArea,
 } from "@botiverse/raft-ui";
 import { PRO_AGENT_SEAT_BLOCK_SIZE, SEAT_REQUEST_REASON_MAX_LENGTH, seatTenths } from "@botiverse/raft-shared";
-import type { BillingEntry, PaywallGate, SeatsAddPurpose } from "@botiverse/raft-shared";
+import { billingPricing } from "../../store/billingInfo";
+import type { BillingEntry, PaywallGate, ProPricing, SeatsAddPurpose } from "@botiverse/raft-shared";
 import api from "../../api/client";
 import { trackPaywallAction, usePaywallShown } from "../../analytics/paywall";
 import { useAppNavigate } from "../../hooks/useAppNavigate";
@@ -146,6 +147,8 @@ export interface SeatUsage {
   seats: number;
   humans: number;
   agents: number;
+  /** How `humans` and `agents` take seats; a refusal from an older server leaves it out (seat_v1). */
+  pricing?: ProPricing;
 }
 
 function OwnerSeatsPart({
@@ -165,7 +168,7 @@ function OwnerSeatsPart({
   const serverName = useServerStore((state) => state.current?.name ?? "");
 
   const seats = Math.max(0, billing?.capacity?.maxUniversalSeats ?? 0);
-  const usedTenths = seatTenths(billing?.usage?.humans ?? 0, billing?.usage?.agents ?? 0);
+  const usedTenths = seatTenths(billing?.usage?.humans ?? 0, billing?.usage?.agents ?? 0, billingPricing(billing));
   const minimumAdd = Math.max(1, Math.ceil((usedTenths + need.tenths) / PRO_AGENT_SEAT_BLOCK_SIZE) - seats);
   const [extra, setExtra] = useState(0);
   const add = minimumAdd + extra;
@@ -198,6 +201,7 @@ function OwnerSeatsPart({
           // Stripe refused the code (400): it is set aside, said beside the field, and the
           // seats priced without it. Anything else (a busy or failing Stripe) keeps the code
           // and asks for a retry, as without one.
+          // refusal-ok: status only: a 400 is Stripe refusing the code.
           setPreview((state) => promoCode && (err as { response?: { status?: number } }).response?.status === 400
             ? { ...state, refused: promoCode, refusedError: billingServerError(err) || formatMessage({ id: "addSeats.promoFailed" }) }
             : { ...state, seats: requested, code: promoCode, data: null, error: billingServerError(err) || formatMessage({ id: "addSeats.previewFailed" }) });
@@ -475,6 +479,7 @@ function OwnerSeatsPart({
       seats={seats}
       humans={billing?.usage?.humans ?? 0}
       agents={billing?.usage?.agents ?? 0}
+      pricing={billingPricing(billing)}
       right={right}
       action={action}
       onOpenChange={handleOpenChange}
@@ -578,7 +583,7 @@ function AskSeatsPart({ need, ask, onClose, onSent }: { need: AddSeatsNeed; ask:
         : formatMessage({ id: "upgradeDialog.sendToOwner" })}
     </Button>
   ) : null;
-  return <SeatsFrame need={need} seats={usage.seats} humans={usage.humans} agents={usage.agents} right={right} action={action} onOpenChange={handleOpenChange} closeDisabled={sending} />;
+  return <SeatsFrame need={need} seats={usage.seats} humans={usage.humans} agents={usage.agents} pricing={usage.pricing ?? "seat_v1"} right={right} action={action} onOpenChange={handleOpenChange} closeDisabled={sending} />;
 }
 
 /** Plan & Billing's promotion code: a link until wanted, then the code and Apply; Stripe checks it with the price. */

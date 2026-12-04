@@ -80,7 +80,7 @@ export const integrationMarketplaceCommand = defineCommand(
     });
     if (!res.ok || !res.data) {
       throw cliError(
-        res.status >= 500 ? "SERVER_5XX" : "INTEGRATION_MARKETPLACE_FAILED",
+        res.status >= 500 ? "SERVER_5XX" : undefined,
         res.error ?? `HTTP ${res.status}`,
       );
     }

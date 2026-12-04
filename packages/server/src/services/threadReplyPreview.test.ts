@@ -60,6 +60,21 @@ describe("truncateThreadReplyPreview", () => {
   it("honours a smaller requested length", () => {
     expect(truncateThreadReplyPreview("abcdefghij", 5)).toBe("abcd…");
   });
+
+  it("extracts Quote Reply text before truncating so long quotes never hide the reply or leak > msg=<id>", () => {
+    const longQuote = "Status page banner ".repeat(15).trim();
+    const reply = `> ${longQuote}\n> msg=c54e1234\n\nCan we move it to 8:30 so it's up before the flags flip?`;
+    const out = truncateThreadReplyPreview(reply, MAX);
+    expect(out).toBe("Can we move it to 8:30 so it's up before the flags flip?");
+    expect(out).not.toContain("msg=c54e1234");
+    expect(out).not.toContain(">");
+
+    // Quote-only message falls back to clean excerpt and cuts to the limit
+    const quoteOnly = `> ${"字".repeat(250)}\n> msg=c54e1234`;
+    const cutQuoteOnly = truncateThreadReplyPreview(quoteOnly, MAX);
+    expect(cutQuoteOnly).toBe(`${"字".repeat(MAX - 1)}…`);
+    expect(cutQuoteOnly).not.toContain("msg=");
+  });
 });
 
 describe("parseThreadPreviewChars", () => {

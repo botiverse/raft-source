@@ -38,7 +38,7 @@ import {
   Spinner,
   Status,
   Text,
-  TextLink,
+  helperText,
 } from "@botiverse/raft-ui";
 import type { DesktopThisDeviceSection } from "@botiverse/raft-shared";
 import type { MessageId } from "../../../i18n/messages";
@@ -311,7 +311,7 @@ export function ThisDeviceSections({ host, machine, currentServer, variant, init
       return (
         <Banner status="warning" size="sm" data-testid="this-device-notice-unreadable">
           <BannerDescription>
-            {formatMessage({ id: state.kind === "checking" ? "computerHost.thisDevice.notice.checkingStalledBody" : "computerHost.thisDevice.notice.couldNotReadBody" })}
+            {helperText(formatMessage({ id: state.kind === "checking" ? "computerHost.thisDevice.notice.checkingStalledBody" : "computerHost.thisDevice.notice.couldNotReadBody" }), { why: "recovery", about: "Raft Computer" })}
           </BannerDescription>
           {bannerActions}
         </Banner>
@@ -330,10 +330,10 @@ export function ThisDeviceSections({ host, machine, currentServer, variant, init
             </BannerTitle>
             <BannerDescription>
               {unsupported
-                ? formatMessage({ id: "computerHost.thisDevice.empty.unsupported" })
+                ? helperText(formatMessage({ id: "computerHost.thisDevice.empty.unsupported" }), { why: "recovery", about: "Raft Computer" })
                 : leftover
-                  ? formatMessage({ id: "computerHost.thisDevice.notice.finishMoveBody" })
-                  : formatMessage({ id: "computerHost.thisDevice.notice.notInstalledBody" })}
+                  ? helperText(formatMessage({ id: "computerHost.thisDevice.notice.finishMoveBody" }), { why: "recovery", about: "Raft Computer" })
+                  : helperText(formatMessage({ id: "computerHost.thisDevice.notice.notInstalledBody" }), { why: "consequence", about: "Raft Computer" })}
             </BannerDescription>
             {bannerActions}
           </Banner>
@@ -343,7 +343,7 @@ export function ThisDeviceSections({ host, machine, currentServer, variant, init
         return (
           <Banner status="warning" size="sm" data-testid="this-device-notice-migration-failed">
             <BannerTitle>{formatMessage({ id: "computerHost.thisDevice.notice.migrationFailedTitle" })}</BannerTitle>
-            <BannerDescription>{formatMessage({ id: "computerHost.thisDevice.notice.migrationFailedBody" })}</BannerDescription>
+            <BannerDescription>{helperText(formatMessage({ id: "computerHost.thisDevice.notice.migrationFailedBody" }), { why: "recovery", about: "Raft Computer" })}</BannerDescription>
             {bannerActions}
           </Banner>
         );
@@ -352,8 +352,13 @@ export function ThisDeviceSections({ host, machine, currentServer, variant, init
           <Banner status="warning" size="sm" data-testid="this-device-notice-duplicate-key">
             <BannerTitle>{formatMessage({ id: "computerHost.thisDevice.notice.duplicateKeyTitle" })}</BannerTitle>
             <BannerDescription>
-              {formatMessage({ id: "computerHost.thisDevice.notice.duplicateKeyBody" })}
-              {self.lastErrorRaw ? <TechnicalDetails text={self.lastErrorRaw} /> : null}
+              {helperText(
+                <>
+                  {formatMessage({ id: "computerHost.thisDevice.notice.duplicateKeyBody" })}
+                  {self.lastErrorRaw ? <TechnicalDetails text={self.lastErrorRaw} /> : null}
+                </>,
+                { why: "recovery", about: "machine key" },
+              )}
             </BannerDescription>
             {bannerActions}
           </Banner>
@@ -366,7 +371,8 @@ export function ThisDeviceSections({ host, machine, currentServer, variant, init
   // An operation's own failure, unless the state already says it (a duplicate key).
   const operationError = error && state.kind !== "duplicate-key" ? (
     <Banner status="warning" size="sm" data-testid="this-device-error" role="alert">
-      <BannerDescription>{localComputerErrorMessage(error, intl)}</BannerDescription>
+      {/* What failed: a status, the banner's title (raft-ui 0.103 Writing › Helper text). */}
+      <BannerTitle>{localComputerErrorMessage(error, intl)}</BannerTitle>
     </Banner>
   ) : null;
 
@@ -378,15 +384,12 @@ export function ThisDeviceSections({ host, machine, currentServer, variant, init
   const otherActions = notice || standaloneEmpty ? [] : statusActions.filter((item) => !LIFECYCLE.has(item.id));
   const controls = waitingStop !== null && state.controllable ? (
     <Banner status="info" size="sm" className="mt-3" data-testid="this-device-stop-waiting">
-      <BannerDescription>
-        {formatMessage({ id: "computerHost.thisDevice.stop.waiting" }, { count: waitingStop })}
-        <span className="mt-1 flex flex-wrap gap-x-4 gap-y-1">
-          <TextLink variant="strong" onClick={cancelWaitingStop} data-computer-op="cancel-stop">
-            {formatMessage({ id: "computerHost.thisDevice.stop.cancelWaiting" })}
-          </TextLink>
-        </span>
-      </BannerDescription>
+      {/* Waiting to stop: a status, the banner's title; Keep running cancels it beside Stop now. */}
+      <BannerTitle>{formatMessage({ id: "computerHost.thisDevice.stop.waiting" }, { count: waitingStop })}</BannerTitle>
       <BannerAction>
+        <Button variant="ghost" size="md" onClick={cancelWaitingStop} data-computer-op="cancel-stop">
+          {formatMessage({ id: "computerHost.thisDevice.stop.cancelWaiting" })}
+        </Button>
         <Button variant="default" size="md" onClick={stopNow} data-computer-op="stop-now">
           {formatMessage({ id: "computerHost.thisDevice.stop.now" })}
         </Button>
@@ -426,7 +429,11 @@ export function ThisDeviceSections({ host, machine, currentServer, variant, init
               {formatMessage({ id: offers("finish-move") ? "computerHost.thisDevice.notice.finishMoveTitle" : mac ? "computerHost.thisDevice.empty.titleMac" : "computerHost.thisDevice.empty.titleOther" })}
             </EmptyStateTitle>
             <EmptyStateDescription>
-              {formatMessage({ id: unsupported ? "computerHost.thisDevice.empty.unsupported" : offers("finish-move") ? "computerHost.thisDevice.notice.finishMoveBody" : "computerHost.thisDevice.empty.body" })}
+              {unsupported
+                ? helperText(formatMessage({ id: "computerHost.thisDevice.empty.unsupported" }), { why: "recovery", about: "Raft Computer" })
+                : offers("finish-move")
+                  ? helperText(formatMessage({ id: "computerHost.thisDevice.notice.finishMoveBody" }), { why: "recovery", about: "Raft Computer" })
+                  : helperText(formatMessage({ id: "computerHost.thisDevice.empty.body" }), { why: "audience", about: "this computer" })}
             </EmptyStateDescription>
             {statusActions.length > 0 ? (
               <EmptyStateActions>{statusActions.map((item) => actionButton(item, "row"))}</EmptyStateActions>
@@ -462,7 +469,8 @@ export function ThisDeviceSections({ host, machine, currentServer, variant, init
                 {self.version ? formatMessage({ id: "computerHost.thisDevice.version" }, { version: self.version }) : formatMessage({ id: "computerHost.thisDevice.versionUnknown" })}
               </Text.Sans>
               {updating || belowMinimum ? null : (
-                <Text.Sans size="caption" variant="muted" className="block">
+                // Whether a newer version exists: data about the version, a note, not helper text.
+                <Text.Sans size="caption" variant="note" className="block">
                   {latest
                     ? formatMessage({ id: "computerHost.thisDevice.updateAvailable" }, { version: latest })
                     : formatMessage({ id: "computerHost.thisDevice.upToDate" })}
@@ -480,7 +488,7 @@ export function ThisDeviceSections({ host, machine, currentServer, variant, init
           {belowMinimum && !updating ? (
             <Banner status="warning" size="sm" className="mt-3" data-testid="this-device-update-required">
               <BannerTitle>{formatMessage({ id: "computerHost.thisDevice.notice.updateRequiredTitle" }, { features: missingFeaturesText(missingFeatures(hostState), intl) })}</BannerTitle>
-              <BannerDescription>{formatMessage({ id: "computerHost.thisDevice.notice.updateRequiredBody" })}</BannerDescription>
+              <BannerDescription>{helperText(formatMessage({ id: "computerHost.thisDevice.notice.updateRequiredBody" }), { why: "consequence", about: "Raft Computer update" })}</BannerDescription>
               {host.updateComputer && offers("update") ? (
                 <BannerAction>
                   <Button variant="default" size="md" onClick={updateNow} disabled={disabled} loading={busy === "update"} loadingLabel={formatMessage({ id: "computerHost.thisDevice.update" })} data-computer-op="update-required">
@@ -494,9 +502,9 @@ export function ThisDeviceSections({ host, machine, currentServer, variant, init
             <div className="mt-3" data-testid="this-device-updating">
               <Progress value={self.updating?.percent ?? null} aria-label={formatMessage({ id: "computerHost.updating" })}>
                 <div className="mb-1 flex items-center justify-between gap-2">
-                  <Text.Sans size="caption" variant="muted">{formatMessage({ id: "computerHost.updating" })} {self.updating?.phase ?? ""}</Text.Sans>
+                  <Text.Sans size="caption" variant="note">{formatMessage({ id: "computerHost.updating" })} {self.updating?.phase ?? ""}</Text.Sans>
                   {self.updating?.percent != null ? (
-                    <Text.Mono size="meta" variant="muted">{formatNumber(self.updating.percent / 100, { style: "percent" })}</Text.Mono>
+                    <Text.Mono size="meta" variant="note">{formatNumber(self.updating.percent / 100, { style: "percent" })}</Text.Mono>
                   ) : null}
                 </div>
                 <ProgressTrack><ProgressIndicator /></ProgressTrack>
@@ -529,7 +537,7 @@ export function ThisDeviceSections({ host, machine, currentServer, variant, init
         <ThisDeviceConfirm
           testId="this-device-stop-confirm"
           title={formatMessage({ id: "computerHost.thisDevice.stop.title" })}
-          body={formatMessage({ id: host.stopWhenIdle ? "computerHost.thisDevice.stop.body" : "computerHost.thisDevice.stop.bodyNow" }, { count: confirmStop })}
+          body={helperText(formatMessage({ id: host.stopWhenIdle ? "computerHost.thisDevice.stop.body" : "computerHost.thisDevice.stop.bodyNow" }, { count: confirmStop }), { why: "consequence", about: "agent turn" })}
           confirmLabel={formatMessage({ id: host.stopWhenIdle ? "computerHost.thisDevice.stop.whenFinished" : "computerHost.stop" })}
           onConfirm={host.stopWhenIdle ? stopWhenFinished : stopNow}
           secondary={stopNowChoice}
@@ -540,7 +548,7 @@ export function ThisDeviceSections({ host, machine, currentServer, variant, init
         <ThisDeviceConfirm
           testId="this-device-restart-confirm"
           title={formatMessage({ id: "computerHost.thisDevice.restart.title" })}
-          body={formatMessage({ id: "computerHost.thisDevice.restart.body" }, { count: confirmRestart })}
+          body={helperText(formatMessage({ id: "computerHost.thisDevice.restart.body" }, { count: confirmRestart }), { why: "consequence", about: "agent turn" })}
           confirmLabel={formatMessage({ id: "computerHost.restart" })}
           onConfirm={restartNow}
           onClose={closeRestart}

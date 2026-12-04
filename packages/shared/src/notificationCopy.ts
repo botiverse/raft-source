@@ -10,8 +10,12 @@
 // counts, never translated. A banner made only of names and punctuation
 // (`#general`, `Alice: text`, `#12 Fix login`, `#general · Server`) has no key.
 
-/** The newest preview key set (contract §3.1): 1 and 2 are the redacted-preview keys, 3 adds every other phrase. */
-export const NOTIFICATION_KEY_SET_LATEST = 3;
+/**
+ * The newest preview key set (contract §3.1): 1 and 2 are the redacted-preview
+ * keys, 3 adds every other phrase, 4 the App permission update notice, 5
+ * the Agent Lounge labels.
+ */
+export const NOTIFICATION_KEY_SET_LATEST = 5;
 
 /** key -> English template and the key set (contract §3.1) that introduced it. */
 export const NOTIFICATION_COPY = {
@@ -57,6 +61,36 @@ export const NOTIFICATION_COPY = {
     keySet: 3,
   },
   "push.body.test": { en: "If you can read this, notifications reach this device.", keySet: 3 },
+  // An installed App waits for Approve update (services/appPermissionUpdateNotices.ts):
+  // {0} the App, {1} the Server. The body names what is new, by kind.
+  "push.title.app_permission_update": { en: "{0} has an update to approve on {1}", keySet: 4 },
+  "push.body.app_permission_update.sign_in": {
+    en: "It asks for new sign-in permissions. Approve the update or uninstall the App.",
+    keySet: 4,
+  },
+  "push.body.app_permission_update.data": {
+    en: "It asks for more access to data on this Server. Approve the update or uninstall the App.",
+    keySet: 4,
+  },
+  "push.body.app_permission_update.sign_in_data": {
+    en: "It asks for new sign-in permissions and more access to data on this Server. Approve the update or uninstall the App.",
+    keySet: 4,
+  },
+  "push.body.app_permission_update.card_button": {
+    en: "It changed the address its card buttons call. Approve the update or uninstall the App.",
+    keySet: 4,
+  },
+  "push.body.app_permission_update.permissions_card_button": {
+    en: "It asks for new permissions and changed the address its card buttons call. Approve the update or uninstall the App.",
+    keySet: 4,
+  },
+  // An Agent Lounge is labelled by its agent's current name ({0}), never by its
+  // reserved `_lounge-…` channel slug (the web's agent.lounge.title wording).
+  "push.title.lounge": { en: "{0}’s Lounge", keySet: 5 },
+  "push.title.thread_in_lounge": { en: "Thread in {0}’s Lounge", keySet: 5 },
+  "push.title.task_in_lounge": { en: "Task in {0}’s Lounge", keySet: 5 },
+  "push.subtitle.lounge": { en: "{0}’s Lounge", keySet: 5 },
+  "push.subtitle.lounge_server": { en: "{0}’s Lounge · {1}", keySet: 5 },
 } as const satisfies Record<string, { en: string; keySet: number }>;
 
 export type NotificationCopyKey = keyof typeof NOTIFICATION_COPY;

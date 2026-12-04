@@ -12,6 +12,7 @@ import {
   SidebarItemContent,
   SidebarItemSubtitle,
   SidebarItemTitle,
+  helperText,
 } from "@botiverse/raft-ui";
 import type { SettingsSidebarGroup } from "../../../components/settings/SettingsSidebarList";
 import AppEmptyState from "../../../components/ui/EmptyState";
@@ -211,7 +212,7 @@ export function SettingsSearch({
           className="px-4 py-12"
           icon={<Search size={36} aria-hidden="true" />}
           title={formatMessage({ id: "settings.search.noMatch" }, { query: query.trim() })}
-          description={formatMessage({ id: "settings.search.noMatchDescription" })}
+          description={helperText(formatMessage({ id: "settings.search.noMatchDescription" }), { why: "recovery", about: "settings search" })}
           action={(
             <Button type="button" variant="outline" size="md" onClick={handleSearchEverywhere} data-testid="settings-search-everywhere">
               {formatMessage({ id: "search.scoped.everywhere" })}

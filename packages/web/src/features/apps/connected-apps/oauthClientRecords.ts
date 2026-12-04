@@ -1,4 +1,4 @@
-import type { AppAgentAccess, MarketplaceInstallBadge, OAuthClientCategory } from "@botiverse/raft-shared";
+import type { AppAgentAccess, AppAgentAccessMode, MarketplaceInstallBadge, OAuthClientCategory } from "@botiverse/raft-shared";
 import type { AppBotOffer } from "../../../components/settings/ConnectedAppBot";
 import type { AppNotificationSelection } from "../../../components/settings/AppNotificationsControls";
 
@@ -17,6 +17,13 @@ export interface OAuthClientRecord {
   description: string | null;
   whenToUse: string | null;
   homepageUrl: string | null;
+  /**
+   * The App's profile people read on its detail page (App detail v6): its privacy policy (https), where to get help
+   * (https or a mailto: address) and up to 3 example requests ("Try it"). Absent from older servers.
+   */
+  privacyPolicyUrl?: string | null;
+  supportUrl?: string | null;
+  examples?: string[];
   returnUrl: string | null;
   agentManifestUrl: string | null;
   allowedScopes: string[] | null;
@@ -89,6 +96,8 @@ export interface MarketplaceOAuthClientRecord extends OAuthClientRecord {
   promptTextConfirmationRequired?: boolean;
   /** Added login/data permissions awaiting this Server's approval; absent on older servers. */
   permissionApprovalRequired?: boolean;
+  /** Which agents the App suggests an installation opens to (the install confirmation preselects it); absent from older servers. */
+  agentAccessDefault?: AppAgentAccessMode;
   /**
    * When a person on this Server last uninstalled this App (ISO time), or
    * null if no one ever did (a system uninstall, such as the closed-server

@@ -49,7 +49,6 @@ export const reminderSnoozeCommand = defineCommand(
         await assertReminderNotSealed(ctx, opts.id.trim(), "snooze");
         const fullId = await resolveReminderId(client, opts.id, {
           statuses: ["scheduled", "fired"],
-          failureCode: "SNOOZE_FAILED",
         });
 
         const res = await createAgentApiSurfaceClient(client).reminders.snooze(
@@ -59,7 +58,7 @@ export const reminderSnoozeCommand = defineCommand(
         if (wasMovedToApp(res)) return viaApp();
         if (!res.ok || !res.data?.reminder) {
           // Carries the server's code, e.g. reminders_unsupported_for_external_agents.
-          throw apiFailureError(res, "SNOOZE_FAILED");
+          throw apiFailureError(res, undefined);
         }
         writeText(ctx.io, adoptCliReplyText(formatReminderSnoozed(res.data.reminder) + "\n"));
       };

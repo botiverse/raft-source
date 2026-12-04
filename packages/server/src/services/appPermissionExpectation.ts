@@ -1,5 +1,6 @@
-import { effectiveAllowedOAuthScopes } from "@botiverse/raft-shared";
+import { effectiveAllowedOAuthScopes, knownAppNotificationGroups } from "@botiverse/raft-shared";
 import type { AppPromptText } from "./appPromptTextService";
+import { actionEndpointAllowState } from "./linkCardExecuteEligibility";
 
 /**
  * The login scopes and data groups an admin was shown when installing an app
@@ -28,10 +29,37 @@ export type AppPermissionSet = {
  */
 export type ExpectedAppPermissions = AppPermissionSet & { textRevisionId?: string | null };
 
+/**
+ * The App's card-button endpoint as Approve update shows it (RFC 076 §17,
+ * #wg-apps-ux:#16): `current` is the action endpoint in force, `allowed` this
+ * installation's `allowed_action_endpoint`. `endpoint_changed` (allowed
+ * before, then the developer changed it) is one more thing to approve;
+ * `not_allowed` and `allowed` are only shown, since turning buttons on the
+ * first time or off stays on the card-buttons control. `not_applicable`: an
+ * App outside the update rows, an official App (§4 decides), no endpoint in
+ * force, or only one waiting for review.
+ */
+export type ApproveUpdateActionEndpointState = "not_applicable" | "not_allowed" | "allowed" | "endpoint_changed";
+export type ApproveUpdateActionEndpoint = { current: string | null; allowed: string | null; state: ApproveUpdateActionEndpointState };
+
+/** `allowApplies`: the installation is one of appPermissionUpdateInstallRows and its App is not official. */
+export function approveUpdateActionEndpoint(input: {
+  live: string | null;
+  pending: string | null;
+  allowed: string | null;
+  allowApplies: boolean;
+}): ApproveUpdateActionEndpoint {
+  const allowState = actionEndpointAllowState(input);
+  const state = !input.allowApplies || allowState === "no_endpoint" || allowState === "pending_review" ? "not_applicable" : allowState;
+  return { current: input.live, allowed: input.allowed, state };
+}
+
 /** The app's current declaration, with its current prompt text when known. */
 export type CurrentAppPermissions = AppPermissionSet & {
   textRevisionId?: string;
   text?: AppPromptText;
+  /** Approve update only: the card-button endpoint as it stands now. */
+  actionEndpoint?: ApproveUpdateActionEndpoint;
 };
 
 export const APP_PERMISSIONS_CHANGED = "APP_PERMISSIONS_CHANGED";
@@ -47,18 +75,24 @@ export class AppPermissionsChangedError extends Error {
 /** The request left out what the admin was shown; only a reload fixes it. */
 export class ExpectedPermissionsRequiredError extends Error {
   constructor() {
-    super("Send expected_scopes, expected_groups and expected_text_revision_id as shown to the admin. Reload the page and try again.");
+    super("This request didn't say which permissions you were shown, so nothing changed. Reload the page and review them again.");
     this.name = "ExpectedPermissionsRequiredError";
   }
 }
 
+/**
+ * The App's current declaration as shown and approved. A stored group name
+ * that is no group any more (`agent_runtime_control`, removed) is left out:
+ * nobody is shown it, so nobody confirms or approves it, and an install or
+ * Approve update never records it again.
+ */
 export function currentAppPermissionSet(client: {
   allowedScopes: readonly string[] | null;
   outboundCurrentGroups: readonly string[];
 }): AppPermissionSet {
   return {
     scopes: effectiveAllowedOAuthScopes(client.allowedScopes),
-    groups: [...client.outboundCurrentGroups],
+    groups: knownAppNotificationGroups(client.outboundCurrentGroups),
   };
 }
 
@@ -117,4 +151,21 @@ export function assertAppPermissionsMatch(
   if (current.textRevisionId !== undefined && expectedText !== current.textRevisionId) {
     throw new AppPermissionsChangedError(current);
   }
+}
+
+/**
+ * Approve update's `expected_action_endpoint` (null: not sent) against the
+ * endpoint as it stands (`current.actionEndpoint`). Sent, it must be the
+ * endpoint in force, or it is the 409: an admin approves only a URL they were
+ * shown. Returns the endpoint to allow (only from `endpoint_changed`, and only
+ * when sent), else null. Not sent, the rest of the update is approved and the
+ * allow is left as it is (a client from before the field; the endpoint stays
+ * `endpoint_changed`). A matching endpoint in any other state is ignored, so
+ * this never turns buttons on for the first time.
+ */
+export function actionEndpointToApprove(expected: string | null, current: CurrentAppPermissions & { actionEndpoint: ApproveUpdateActionEndpoint }): string | null {
+  if (expected === null) return null;
+  const shown = current.actionEndpoint;
+  if (expected !== shown.current) throw new AppPermissionsChangedError(current);
+  return shown.state === "endpoint_changed" ? expected : null;
 }

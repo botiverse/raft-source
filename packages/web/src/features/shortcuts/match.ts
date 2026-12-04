@@ -48,9 +48,10 @@ export function matchCombo(event: KeyboardShortcutEvent, combo: ShortcutCombo, p
   const wantCtrl = mac ? !!combo.ctrl : !!(combo.mod || combo.ctrl);
   if (!!event.metaKey !== wantMeta || !!event.ctrlKey !== wantCtrl || !!event.altKey !== !!combo.alt) return false;
   const shift = !!event.shiftKey;
-  const typed = event.key.length === 1 && combo.key.length === 1
+  // Chrome's autofill dispatches a synthetic keydown without `key`: only the physical key can match then.
+  const typed = typeof event.key === "string" && (event.key.length === 1 && combo.key.length === 1
     ? event.key.toLowerCase() === combo.key.toLowerCase()
-    : event.key === combo.key;
+    : event.key === combo.key);
   if (typed) {
     const punctuation = combo.key.length === 1 && !LATIN_ALNUM.test(combo.key);
     return shift === !!combo.shift || (punctuation && !combo.shift);

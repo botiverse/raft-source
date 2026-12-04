@@ -232,6 +232,7 @@ test("integration app prepare register posts sanitized action-card request", asy
   const out = stdout.join("");
   assert.match(out, /Integration app register card prepared/);
   assert.match(out, /card: card-message-1/);
+  assert.match(out, /^next: wait for a person to commit the card in #proj-auth; the result arrives as a reply in the card's thread that @mentions you$/m);
   assert.match(out, /category: Developer Tools/);
   assert.match(out, /requesting owner agent receives the initial secret once through a private transient notice/);
   assert.match(out, /never stored in the card or chat history/);
@@ -342,7 +343,9 @@ test("integration app CLI does not expose the legacy prepare-update authority pa
     "delete",
     "list",
     "status",
+    "release-notes",
   ]);
+  assert.deepEqual(app?.commands.find((command) => command.name() === "release-notes")?.commands.map((command) => command.name()), ["add", "list", "withdraw"]);
   assert.ok(update?.options.some((option) => option.long === "--category"));
   assert.ok(update?.options.some((option) => option.long === "--agent-token-signing-alg"));
 });
@@ -814,6 +817,44 @@ test("integration app update and transfer-owner call owner-or-admin direct route
   assert.doesNotMatch(stdout.join(""), /update_text_alias_must_not_render|update_text_nested_must_not_render|update_text_unknown_must_not_render/);
 });
 
+test("integration app update sends the App profile: privacy policy, support and the whole example list", async () => {
+  const { io } = memoryIo();
+  const bodies: unknown[] = [];
+  const ctx = createCommandContext({
+    io,
+    loadAgentContext: () => agentContext,
+    createApiClient: () => ({
+      request: async (_method: string, _path: string, body?: unknown): Promise<ApiResponse<unknown>> => {
+        bodies.push(body);
+        return { ok: true, status: 200, error: null, data: { clientId: "client-1", clientKey: "demo-app", clientName: "Demo App", updatedFields: ["examples"] } };
+      },
+    }) as any,
+  });
+
+  await integrationAppUpdateCommand.handler(ctx, {
+    client: "demo-app",
+    privacyPolicyUrl: " https://demo.example/privacy ",
+    supportUrl: "help@demo.example",
+    example: [" Open a PR ", "Summarize the review"],
+  });
+  await integrationAppUpdateCommand.handler(ctx, { client: "demo-app", clearExamples: true });
+  await integrationAppUpdateCommand.handler(ctx, { client: "demo-app", name: "Demo App" });
+  await assert.rejects(
+    async () => integrationAppUpdateCommand.handler(ctx, { client: "demo-app", clearExamples: true, example: ["x"] }),
+    /--clear-examples cannot be combined with --example/,
+  );
+
+  const profile = (body: unknown) => {
+    const { privacyPolicyUrl, supportUrl, examples } = body as Record<string, unknown>;
+    return { privacyPolicyUrl, supportUrl, examples };
+  };
+  assert.deepEqual(profile(bodies[0]), { privacyPolicyUrl: "https://demo.example/privacy", supportUrl: "help@demo.example", examples: ["Open a PR", "Summarize the review"] });
+  assert.deepEqual(profile(bodies[1]), { privacyPolicyUrl: undefined, supportUrl: undefined, examples: [] });
+  // Not given: not sent, so the App's profile stays as it is.
+  assert.deepEqual(Object.keys(bodies[2] as object).filter((key) => ["privacyPolicyUrl", "supportUrl", "examples"].includes(key)), []);
+  assert.equal(bodies.length, 3);
+});
+
 test("integration app update JSON emits only the fixed mutation receipt", async () => {
   const { io, stdout } = memoryIo();
   const ctx = createCommandContext({
@@ -952,6 +993,40 @@ test("integration app update --agent-token-type sends the App's agent token typ 
   }
   assert.equal(requests.length, 3, "an invalid value never reaches the server");
   assert.ok(integrationAppUpdateCommand.spec.options?.some((option) => option.flags.startsWith("--agent-token-type")));
+});
+
+test("integration app update --agent-access-default sends the App's suggested range, all or selected", async () => {
+  const { io, stdout } = memoryIo();
+  const requests: Array<{ path: string; body: unknown }> = [];
+  const ctx = createCommandContext({
+    io,
+    loadAgentContext: () => agentContext,
+    createApiClient: () => ({
+      request: async (_method: string, path: string, body?: unknown): Promise<ApiResponse<unknown>> => {
+        requests.push({ path, body });
+        const sent = body as Record<string, unknown>;
+        const updatedFields = ["agentAccessDefault"].filter((field) => sent[field] !== undefined);
+        return { ok: true, status: 200, error: null, data: { clientId: "client-1", clientKey: "demo-app", clientName: "Demo App", updatedFields } };
+      },
+    }) as any,
+  });
+
+  await integrationAppUpdateCommand.handler(ctx, { client: "demo-app", agentAccessDefault: " selected " });
+  assert.equal(requests[0]!.path, "/internal/agent-api/integrations/app/update");
+  assert.equal((requests[0]!.body as { agentAccessDefault: string }).agentAccessDefault, "selected");
+  assert.match(stdout.join(""), /updated: agentAccessDefault/);
+
+  await integrationAppUpdateCommand.handler(ctx, { client: "demo-app", name: "Demo App" });
+  assert.equal("agentAccessDefault" in (requests[1]!.body as object), false, "omitted when the flag is absent");
+
+  for (const value of ["Selected", "none", ""]) {
+    await assert.rejects(
+      async () => { await integrationAppUpdateCommand.handler(ctx, { client: "demo-app", agentAccessDefault: value }); },
+      /--agent-access-default must be one of: all, selected/,
+      value,
+    );
+  }
+  assert.equal(requests.length, 2, "an invalid value never reaches the server");
 });
 
 test("integration app transfer-owner JSON emits a fixed audited no-op receipt", async () => {

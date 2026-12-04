@@ -12,6 +12,7 @@ import * as userService from "./userService";
  * one (Damy on Antiproton, #raft-antiproton:9a4fe245). The notice lands in the
  * DM between the human who changed it and the agent: both of them care, it is
  * durable, and external runtimes receive it through their inbox like any DM.
+ * The hint on what to do next is its own agents-only message.
  */
 export async function postAgentServerRoleChangedNotice(
   io: SocketServer,
@@ -32,6 +33,26 @@ export async function postAgentServerRoleChangedNotice(
   ]);
   if (!dm || !agent) return;
   const actorName = actor?.name ? `@${actor.name}` : actor?.displayName || "Someone";
+  // What to do about it is for the agent only: its own agents-only message
+  // (SYSTEM_MESSAGE_AUDIENCE), persisted, so the agent reads in history what
+  // it was told live; the human sees only the notice. Posted first so the
+  // notice stays the DM's latest message: the RisingWave Activity preview
+  // still reads the latest row of any kind.
+  await messageService.broadcastSystemMessage(
+    io,
+    agentOrchestrator,
+    dm.id,
+    agentServerRoleChangedHint(input.nextRole),
+    {
+      inboxFactPolicy: {
+        mode: "record",
+        producer: "agent.server_role_hint",
+        reason: "how the agent checks what its new server role allows",
+        causalActor: { type: "user", id: input.actorUserId },
+      },
+      targetAgentIds: [input.agentId],
+    },
+  );
   await messageService.broadcastSystemMessage(
     io,
     agentOrchestrator,
@@ -45,7 +66,6 @@ export async function postAgentServerRoleChangedNotice(
         causalActor: { type: "user", id: input.actorUserId },
       },
       targetAgentIds: [input.agentId],
-      additionalAgentContent: agentServerRoleChangedHint(input.nextRole),
     },
   );
 }

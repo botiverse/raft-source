@@ -3,11 +3,13 @@ import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import WebSocket from "ws";
+import { vi } from "vitest";
 import { createApiTest } from "../test/integration/apiTest";
 import { accessTokenForTest } from "../test/integration/credentials";
 import type { Database } from "../db/index";
 import { getWebCorsOrigins } from "../config/appUrl";
-import { __setSyncLateCapForTests, SYNC_HORIZON_HEADER, SYNC_HORIZON_RESET_HEADER } from "../services/syncHorizon";
+import { __setSyncLateCapForTests, SYNC_HORIZON_HEADER, SYNC_HORIZON_RESET_HEADER, SYNC_SEQ_HEADER } from "../services/syncHorizon";
+import * as tracing from "../tracing/semanticTrace";
 import { getOrCreateThread } from "../services/channelService";
 import { createMessage } from "../services/messageService";
 
@@ -108,6 +110,7 @@ test("GET /messages/sync: bare array body, X-Sync-Horizon header, late rows with
   const exposed = (cors.headers.get("access-control-expose-headers") ?? "").toLowerCase().split(/\s*,\s*/);
   assert.ok(exposed.includes(SYNC_HORIZON_HEADER.toLowerCase()), `exposed: ${exposed.join(",")}`);
   assert.ok(exposed.includes(SYNC_HORIZON_RESET_HEADER.toLowerCase()));
+  assert.ok(exposed.includes(SYNC_SEQ_HEADER.toLowerCase()));
 });
 
 test("GET /messages/sync rejects a since_horizon that is not a decimal xid8", async ({ seed, http }) => {
@@ -488,4 +491,102 @@ test("GET /messages/channel/:id: the latest page reports a horizon a first sync 
   assert.equal(sync.status, 200);
   const synced = await sync.json() as SyncedMessage[];
   assert.ok(synced.some((m) => m.id === late.id), "the late row is caught up from the page's horizon");
+});
+
+test("a fresh page starts sync:resume at the latest page's (X-Sync-Seq, X-Sync-Horizon): nothing committed before is replayed, what commits after is", async ({ app, seed, db, http, onTestFinished }) => {
+  const trace = vi.spyOn(tracing, "recordTraceEvent");
+  onTestFinished(() => trace.mockRestore());
+  const owner = await seed.human();
+  const server = await seed.server({ owner });
+  const quiet = await seed.channel({ server, members: [owner] });
+  const busy = await seed.channel({ server, members: [owner] });
+  const client = http.as(owner, server);
+
+  const quietNewest = await seed.message({ channel: quiet, author: owner, content: "quiet newest" });
+  // Elsewhere, after the open channel's newest message: committed long before the page load.
+  const before = await seed.message({ channel: busy, author: owner, content: "busy, before the load" });
+  // A long transaction took its seq before the page is read, and commits after it.
+  const lateSeq = await reserveSeq(db);
+
+  const latest = await client.get(`/api/messages/channel/${quiet.id}?limit=50`);
+  assert.equal(latest.status, 200, await latest.clone().text());
+  const horizon = latest.headers.get(SYNC_HORIZON_HEADER)!;
+  const seq = Number(latest.headers.get(SYNC_SEQ_HEADER));
+  assert.match(latest.headers.get(SYNC_SEQ_HEADER) ?? "", /^[1-9][0-9]*$/, "the latest page carries the seq");
+  assert.ok(seq >= lateSeq && seq >= before.seq, `seq ${seq} covers every seq handed out before the read`);
+  const older = await client.get(`/api/messages/channel/${quiet.id}?limit=50&before=${quietNewest.seq}`);
+  assert.equal(older.headers.get(SYNC_SEQ_HEADER), null, "only the latest page");
+
+  // Between the HTTP read and the socket's resume: the long transaction commits (seq <= S),
+  // and a new message is written (seq > S).
+  const late = await insertLate(db, { seq: lateSeq, channelId: busy.id, senderId: owner.id, content: "late" });
+  const after = await seed.message({ channel: busy, author: owner, content: "busy, after the load" });
+
+  const { ws, packets } = rawSocket(app.baseUrl, { token: await accessTokenForTest(owner.id), serverId: server.id });
+  const resume = async (payload: Record<string, unknown>) => {
+    const count = packets.filter((p) => p.includes('"sync:resume:response"')).length;
+    ws.send(`42${JSON.stringify(["sync:resume", payload])}`);
+    await waitPacket(ws, packets, () => packets.filter((p) => p.includes('"sync:resume:response"')).length > count, "resume");
+    return JSON.parse(packets.filter((p) => p.includes('"sync:resume:response"'))[count]!.slice(2))[1] as ResumeResponse;
+  };
+  const resumeTraces = () => trace.mock.calls.filter(([name]) => name === "server.socket.sync_resume").map(([, attrs]) => attrs as Record<string, unknown>);
+  try {
+    await waitPacket(ws, packets, (p) => p.includes('"rooms:joined"'), "rooms:joined");
+
+    const first = await resume({ lastSeq: seq, sinceHorizon: horizon, cause: "load" });
+    assert.deepEqual(first.messages.map((m) => m.id), [late.id, after.id], "the late arm and the page arm; nothing from before the load");
+    assert.equal(first.currentSeq, after.seq);
+    assert.equal(resumeTraces().at(-1)?.cause, "load");
+
+    // Today's start (the open channel's newest seq) replays the other channel's old message too.
+    const fromPage = await resume({ lastSeq: quietNewest.seq, sinceHorizon: horizon, cause: "reconnect" });
+    assert.ok(fromPage.messages.some((m) => m.id === before.id));
+    assert.equal(resumeTraces().at(-1)?.cause, "reconnect");
+
+    // cause is telemetry only: anything else is left out of the trace; old clients send none.
+    await resume({ lastSeq: seq, sinceHorizon: horizon, cause: "boot" });
+    assert.equal("cause" in resumeTraces().at(-1)!, false);
+    await resume({ lastSeq: seq });
+    assert.equal("cause" in resumeTraces().at(-1)!, false);
+  } finally {
+    await closeSocket(ws);
+  }
+});
+
+test("the latest page leaves X-Sync-Seq out when the seq cannot be read (no SELECT/USAGE on the sequence); the horizon stays", async ({ seed, db, http, onTestFinished }) => {
+  const warn = vi.spyOn(console, "warn");
+  onTestFinished(() => warn.mockRestore());
+  const owner = await seed.human();
+  const server = await seed.server({ owner });
+  const channel = await seed.channel({ server, members: [owner] });
+  await seed.message({ channel, author: owner, content: "m0" });
+  const client = http.as(owner, server);
+
+  // A role that can write messages (nextval runs on UPDATE) but may not read the sequence's value.
+  await db.execute(sql.raw(`
+    DO $$
+    DECLARE schema_name text := current_schema();
+    BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sync_seq_no_read') THEN CREATE ROLE sync_seq_no_read; END IF;
+      EXECUTE format('GRANT USAGE ON SCHEMA %I TO sync_seq_no_read', schema_name);
+      EXECUTE format('GRANT ALL ON ALL TABLES IN SCHEMA %I TO sync_seq_no_read', schema_name);
+      EXECUTE format('GRANT ALL ON ALL SEQUENCES IN SCHEMA %I TO sync_seq_no_read', schema_name);
+      EXECUTE format('REVOKE SELECT, USAGE ON SEQUENCE %s FROM sync_seq_no_read', pg_get_serial_sequence('messages', 'seq'));
+    END $$
+  `));
+  await db.execute(sql`SET ROLE sync_seq_no_read`);
+  let latest: Response;
+  try {
+    latest = await client.get(`/api/messages/channel/${channel.id}?limit=50`);
+  } finally {
+    await db.execute(sql`RESET ROLE`);
+  }
+  assert.equal(latest.status, 200, await latest.clone().text());
+  assert.match(latest.headers.get(SYNC_HORIZON_HEADER) ?? "", /^[0-9]+$/, "the horizon is still reported");
+  assert.equal(latest.headers.get(SYNC_SEQ_HEADER), null, "no seq: the page starts as before");
+  assert.deepEqual(
+    warn.mock.calls.filter(([line]) => String(line).startsWith("[syncHorizon]")),
+    [],
+    "the privilege check skips the read: the statement did not fail and fall back",
+  );
 });

@@ -9,6 +9,7 @@ import {
   channelLeaveCommand,
   formatLeaveChannelResult,
   parseRegularChannelTarget,
+  refuseLoungeChannelTarget,
 } from "./leave";
 
 function memoryIo(): { io: CliIo; stdout: string[]; stderr: string[] } {
@@ -172,4 +173,13 @@ test("leave: a private channel's last member is refused with the --delete-if-las
   await channelLeaveCommand.handler(ctx, { target: "#scratch", deleteIfLast: true });
   assert.deepEqual(requests.at(-1), { method: "POST", path: "/internal/agent-api/channels/channel-1/leave", body: { deleteIfLast: true } });
   assert.equal(stdout.join(""), "You were the last member of #scratch, a private channel, so it and all its messages were deleted. That can't be undone.\n");
+});
+
+test("channel commands refuse an Agent Lounge address and name what works there", () => {
+  for (const target of ["lounge:@ops", "lounge:@ops:abcd1234"]) {
+    assert.throws(() => parseRegularChannelTarget(target), (error: unknown) =>
+      error instanceof CliError && error.code === "INVALID_TARGET" && error.message.includes("Agent Lounge") && error.message.includes(`--target "${target}"`));
+  }
+  assert.doesNotThrow(() => refuseLoungeChannelTarget("#ops-lounge"));
+  assert.equal(parseRegularChannelTarget("#ops-lounge"), "ops-lounge");
 });

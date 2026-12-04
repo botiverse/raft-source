@@ -92,6 +92,12 @@ export interface ObjectSummaryInvalidation {
    * version's card) kept.
    */
   ref?: AnyRef;
+  /**
+   * Why, when a listener acts on more than the summaries: `reconnect`, the
+   * socket came back and pushes sent while it was down are not replayed
+   * (socketBridge; channelAnnouncementStore reads the shown announcement).
+   */
+  reason?: "reconnect";
 }
 
 type AnyRef = { id: string };

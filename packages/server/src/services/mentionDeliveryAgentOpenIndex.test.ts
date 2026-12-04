@@ -3,7 +3,6 @@
 // migration builds must match what the CONCURRENTLY create/verify scripts
 // expect (they run first in staging/prod and make the migration a no-op).
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -19,10 +18,6 @@ import {
 } from "../../scripts/mention-delivery-agent-open-index";
 
 const SERVER_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 test("migrations build the agent-open index exactly as the create/verify scripts expect", async ({ db }) => {
   void db;

@@ -100,7 +100,7 @@ function classifySystemMessage(message: MessageSlice): SystemMessageCategory | n
   if (message.actionMetadata?.kind === DELEGATED_RECEIPT_KIND) return null;
   // Nor does the WeChat connected notice, a card with Disconnect WeChat.
   if (isWeChatConnectedNotice(message)) return null;
-  // Nor does a task handed to someone with a reason: a card the assignee reads.
+  // Nor does a task handed to someone: its actor's message, with a card.
   if (readTaskHandoffNotice(message)) return null;
   const content = stripLeadingStatusGlyph(message.content);
 

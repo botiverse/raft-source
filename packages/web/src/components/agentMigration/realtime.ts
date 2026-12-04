@@ -4,6 +4,7 @@ import {
   setClockTimeout,
 } from "@botiverse/raft-shared";
 import type {
+  AgentMigrationCannotRespondReason,
   AgentMigrationHostedImportSummary,
   AgentMigrationSourceBuildProgress,
   AgentMigrationSourceDrain,
@@ -24,6 +25,9 @@ export interface AgentMigrationNotice {
   targetMachineId?: string | null;
   failureReason?: string | null;
   abortReason?: string | null;
+  // REST only (#proj-raft-computer:#135): a completed Computer move whose agent
+  // could not answer on the target, and why; null or absent otherwise.
+  cannotRespond?: AgentMigrationCannotRespondReason | null;
   // REST only. `GET /agents/:id/migration` sends these; the realtime payload
   // (`agentMigrationUpdatedPayloadSchema`, `.strict()`) does not, so a notice
   // refreshed over the socket can legitimately lack them. Treat as absent-able.
@@ -77,6 +81,9 @@ export interface AgentMigrationNotice {
   retryOfMigrationId?: string | null;
   triggeredByAgentId?: string | null;
   retryComparison?: AgentMigrationRetryComparison | null;
+  // REST only: when someone closed this failed move's card on the profile
+  // (POST /agents/:id/migration/dismiss). Null or absent while it shows.
+  dismissedAt?: string | null;
 }
 
 /**

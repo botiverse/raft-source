@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { lazySchema } from "./lazySchema";
 import { agentMigrationUserIgnoreAdditionsReceiptSchema } from "./agentMigrationUserIgnore";
+import type { RuntimePreflightResult } from "./runtimePreflight";
 
 export const AGENT_MIGRATION_STATES = [
   "provisioning",
@@ -18,6 +19,38 @@ export const AGENT_MIGRATION_STATES = [
   "failed",
 ] as const;
 
+/**
+ * #proj-raft-computer:#135: why a `completed` Computer move's agent could not
+ * answer on the target (`GET /api/agents/:id/migration` `cannotRespond`; null
+ * while it can, or nothing said otherwise). Not a state: `state` stays
+ * `completed`, so a client that does not know this field shows the move as
+ * done, as before.
+ */
+export const AGENT_MIGRATION_CANNOT_RESPOND_REASONS = ["needs_login", "credential_invalid", "usage_limit", "first_turn_failed", "not_ready"] as const;
+export type AgentMigrationCannotRespondReason = (typeof AGENT_MIGRATION_CANNOT_RESPOND_REASONS)[number];
+
+/**
+ * #proj-raft-computer:#135 (Warden ec05ad82, Tenny cc4c7624): whether the
+ * target was signed out, its sign-in rejected or its usage limit reached is
+ * the target Computer's runtime account state, which only a person who may
+ * see that Computer's runtime accounts sees (docs/contracts/runtime-auth.md
+ * §3: its attacher, or `editMachines`). Anyone else who may move the agent is
+ * told one `not_ready` instead, with no limit end: the refusal and "Move
+ * anyway" work the same, and they ask the Computer's owner.
+ */
+export type AgentMigrationPreflightShown = RuntimePreflightResult | { kind: "not_ready" };
+
+export function agentMigrationPreflightShown(result: RuntimePreflightResult, seesTargetAccounts: boolean): AgentMigrationPreflightShown {
+  if (seesTargetAccounts) return result;
+  return result.kind === "needs_login" || result.kind === "credential_invalid" || result.kind === "usage_limit" ? { kind: "not_ready" } : result;
+}
+
+/** A stored "can't respond" reason as a person is told it (first_turn_failed says nothing about the target's accounts). */
+export function agentMigrationCannotRespondShown(reason: AgentMigrationCannotRespondReason, seesTargetAccounts: boolean): AgentMigrationCannotRespondReason {
+  if (seesTargetAccounts) return reason;
+  return reason === "needs_login" || reason === "credential_invalid" || reason === "usage_limit" ? "not_ready" : reason;
+}
+
 export const agentMigrationSupportRefSchema = lazySchema("agentMigrationSupportRefSchema", () => z.string().regex(/^mig_[A-Za-z0-9_-]{22}$/));
 
 export const MAX_AGENT_MIGRATION_TRANSPORT_BYTES = 10 * 1024 * 1024 * 1024;
@@ -26,6 +59,24 @@ export const MAX_AGENT_MIGRATION_TRANSFER_BYTES = MAX_AGENT_MIGRATION_TRANSPORT_
 export const MAX_AGENT_MIGRATION_EXCLUDED_REGENERABLE_COUNT = 1_000_000;
 /** How many unreadable paths a transfer summary names (`skippedUnreadable.paths`); the count covers the rest. */
 export const MAX_AGENT_MIGRATION_SKIPPED_UNREADABLE_PATHS = 20;
+/** How many ignore-file lines a transfer summary names (`ignoreLinesNotApplied.lines`); the count covers the rest. */
+export const MAX_AGENT_MIGRATION_IGNORE_LINES_NOT_APPLIED_LISTED = 10;
+/** Most ignore-file lines a transfer summary counts as not applied (`ignoreLinesNotApplied.count`). */
+export const MAX_AGENT_MIGRATION_IGNORE_LINES_NOT_APPLIED_COUNT = 1_000_000;
+/** An ignore-file line named in `ignoreLinesNotApplied` is cut to this many characters. */
+export const MAX_AGENT_MIGRATION_IGNORE_LINE_CHARS = 512;
+/**
+ * Why an ignore-file line is not applied: `pattern` a pattern the reader does
+ * not support (`[...]`, `!`, a backslash, `**` in the middle, any pattern in
+ * `.raftmigrateignore`), `unsafe` a path outside the workspace, `too_broad` a
+ * pattern of nothing but wildcards and dots (`*`, `**\/*`, `*\/*`, `*.*`), `always_moved` a line
+ * that can only name what always moves (MEMORY.md, notes/, the ignore files,
+ * .raft/activity), `limit` past the number of pattern lines read per file.
+ */
+export const AGENT_MIGRATION_IGNORE_LINE_NOT_APPLIED_REASONS = ["pattern", "unsafe", "too_broad", "always_moved", "limit"] as const;
+export type AgentMigrationIgnoreLineNotAppliedReason = (typeof AGENT_MIGRATION_IGNORE_LINE_NOT_APPLIED_REASONS)[number];
+export const AGENT_MIGRATION_IGNORE_LINE_SOURCES = ["userFile", "agentFile", "legacyFile"] as const;
+export type AgentMigrationIgnoreLineSource = (typeof AGENT_MIGRATION_IGNORE_LINE_SOURCES)[number];
 
 const boundedTransferCountSchema = lazySchema("boundedTransferCountSchema", () => z.number().int().nonnegative().max(MAX_AGENT_MIGRATION_TRANSFER_FILE_COUNT));
 const boundedExcludedCountSchema = lazySchema("boundedExcludedCountSchema", () => z.number().int().nonnegative().max(MAX_AGENT_MIGRATION_EXCLUDED_REGENERABLE_COUNT));
@@ -41,7 +92,7 @@ const agentMigrationIgnoredSourceTotalsSchema = lazySchema("agentMigrationIgnore
  * once, in the first source that matched in the order userFile
  * (`.raftbackupignore.user`) > agentFile (`.raftbackupignore`) > legacyFile
  * (`.raftmigrateignore`); it is additionally counted in `wildcard` when that
- * match came through an any-depth (`**`-prefixed) pattern. Only a Computer that saw the
+ * match came through a pattern line (`**`-prefixed, or with `*` / `?`). Only a Computer that saw the
  * Server advertise SERVER_CAPABILITY_MIGRATION_BACKUP_IGNORE_SOURCES_V1 sends it.
  */
 export const agentMigrationIgnoredBySourceSchema = lazySchema("agentMigrationIgnoredBySourceSchema", () => z.object({
@@ -96,6 +147,21 @@ export const agentMigrationTransferSummarySchema = lazySchema("agentMigrationTra
     count: z.number().int().min(1).max(MAX_AGENT_MIGRATION_EXCLUDED_REGENERABLE_COUNT),
     paths: z.array(z.string().min(1).max(4096)).min(1).max(MAX_AGENT_MIGRATION_SKIPPED_UNREADABLE_PATHS),
   }).strict().optional(),
+  // Lines of the ignore files that were not applied (blank lines and comments
+  // aside), so a path they meant to leave out moved anyway; `lines` names the
+  // first few, in file order (userFile, agentFile, legacyFile). Only a
+  // Computer that saw the Server advertise
+  // SERVER_CAPABILITY_MIGRATION_IGNORE_LINES_NOT_APPLIED_V1, for a target that
+  // advertises AGENT_MIGRATION_TARGET_IGNORE_LINES_NOT_APPLIED_CAPABILITY,
+  // sends it.
+  ignoreLinesNotApplied: z.object({
+    count: z.number().int().min(1).max(MAX_AGENT_MIGRATION_IGNORE_LINES_NOT_APPLIED_COUNT),
+    lines: z.array(z.object({
+      source: z.enum(AGENT_MIGRATION_IGNORE_LINE_SOURCES),
+      line: z.string().min(1).max(MAX_AGENT_MIGRATION_IGNORE_LINE_CHARS),
+      reason: z.enum(AGENT_MIGRATION_IGNORE_LINE_NOT_APPLIED_REASONS),
+    }).strict()).min(1).max(MAX_AGENT_MIGRATION_IGNORE_LINES_NOT_APPLIED_LISTED),
+  }).strict().optional(),
 }).strict().superRefine((summary, ctx) => {
   const categorized = Object.values(summary.excludedRegenerableByCategory)
     .reduce((total, count) => total + count, 0);
@@ -111,6 +177,13 @@ export const agentMigrationTransferSummarySchema = lazySchema("agentMigrationTra
       code: "custom",
       path: ["skippedUnreadable", "paths"],
       message: "skippedUnreadable.paths must not exceed skippedUnreadable.count",
+    });
+  }
+  if (summary.ignoreLinesNotApplied && summary.ignoreLinesNotApplied.lines.length > summary.ignoreLinesNotApplied.count) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["ignoreLinesNotApplied", "lines"],
+      message: "ignoreLinesNotApplied.lines must not exceed ignoreLinesNotApplied.count",
     });
   }
   if (summary.excludedIgnoredPartial && !summary.excludedIgnored) {

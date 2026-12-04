@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { MouseEvent, ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { ArrowLeft } from "lucide-react";
@@ -12,7 +12,7 @@ import {
   PanelStatus,
 } from "@botiverse/raft-ui";
 
-import { hostConversationId, hostMenuItems, isChromeless, isHostShell, markHostToolbarDrawn } from "../../embed";
+import { hostConversationId, hostHeadHeight, hostMenuItems, isChromeless, isHostShell, markHostToolbarDrawn } from "../../embed";
 import Tooltip from "../../components/ui/Tooltip";
 import { useMediaQuery } from "../../hooks/effectPrimitives";
 import { useArtifactPageDocumentTitle } from "../../utils/browserDocumentTitle";
@@ -33,17 +33,18 @@ import type { ArtifactViewerSeed } from "./artifactSource";
 import { useArtifactComments } from "./ArtifactCommentsContext";
 import { ArtifactLoadingSplash, ArtifactSplashScope } from "./ArtifactLoadingSplash";
 import { ArtifactHostBack, ArtifactPageLoadingLayout } from "./ArtifactLinkLoading";
-import { HOST_TOOLBAR_ROOM } from "./artifactHostToolbar";
+import { HOST_TOOLBAR_ROOM, hostHeadStyle, isCompactHostHead } from "./artifactHostToolbar";
 import { artifactLinkWaitStarted } from "./artifactLinkWait";
-import { conversationLabel } from "./artifactHomeWords";
+import { conversationLabel, useLoungeNamedHome } from "./artifactHomeWords";
 import { isPlainPrimaryClick } from "./openArtifactInPlace";
+import { isPhoneTalkBarLayout } from "./artifactPhoneStatusModel";
+import { useHostDesktop } from "./artifactPhoneTalkContext";
 import { ArtifactShownFileProvider } from "./ArtifactShownFileProvider";
 import { ArtifactConversationProvider } from "./ArtifactConversationProvider";
-import { ArtifactRecentTitle } from "./ArtifactRecentTitle";
-import { ArtifactShownFilePath } from "./ArtifactShownFilePath";
 import { ArtifactSurfaceActions, ArtifactSurfaceMain, ArtifactSurfaceProvider, useArtifactSurface, useArtifactSurfaceKeyDown } from "./ArtifactSurface";
-import { ArtifactSurfaceMeta, ArtifactSurfaceTitle, ArtifactSurfaceVersionTag } from "./ArtifactSurfaceHead";
+import { ArtifactSurfaceMeta, ArtifactSurfaceVersionTag } from "./ArtifactSurfaceHead";
 import { ArtifactDetailsTitle } from "./ArtifactDetailsTitle";
+import { ArtifactMessageOpeningContext } from "./useArtifactBacklinks";
 import type { PickVersion } from "./ArtifactVersionHistory";
 
 /** The server the page is in: the one `open` named, which decides what the reader may do. */
@@ -96,16 +97,13 @@ export interface ArtifactStandalonePageProps {
  *   to where it lives (its home conversation, a DM by its name; the server
  *   for one of the whole server, public, or whose conversation is gone)
  *   (#proj-workspace:#104, Remy's rule 3). Then the title and
- *   version, then the surface's actions with Copy link among them: one line,
- *   the title opening the details (ArtifactDetailsTitle: the visibility
- *   chip, the original message, versions, presence). On a phone the
- *   surface's meta line (ArtifactSurfaceMeta) is under the title, as in the
- *   App's toolbar, and it collapses: Copy link
- *   goes into ⋯ and Fork in Raft folds into it; presence stays in
- *   the meta line, as at every width, collapsing there (ArtifactMetaRow) as
- *   the line narrows (on a phone, faces alone). The title keeps at least
- *   120px: "Open in #channel"'s name truncates first, and on a phone the
- *   link is its arrow alone (named by the place; the meta line's chip shows it).
+ *   version, then the surface's actions (Share and, on desktop, quick Copy
+ *   link): one line on both desktop and phone (#proj-workspace:#375), the title
+ *   opening the details (ArtifactDetailsTitle: the read-only scope chip,
+ *   versions, presence). On a phone Share is icon-only (opening
+ *   a bottom sheet) and Fork in Raft folds into ⋯; the title keeps at least
+ *   120px ("Open in #channel"'s name truncates first, and on a phone the link
+ *   is its arrow alone, named by the place).
  * - ⋯ (`surface="page"`) leaves out only what makes no sense on a page of
  *   its own: Open in new page (it is that page) and Expand (it is the whole
  *   window). Deleted, it goes back to the server.
@@ -118,11 +116,12 @@ export interface ArtifactStandalonePageProps {
  *   it again, the address as it is.
  *
  * In the App (`?embed=raft-settings-v1&shell=host`, embed.ts; mobile #3866)
- * the native shell draws the title bar: Back, the title and the version. The
- * page then draws no Back, title or version of its own, only a toolbar row
- * with where it lives, its original message and the actions (Copy link and
- * the version history in ⋯), and it is laid out as on a phone at any width,
- * as MainLayout lays out a host-shell embed. The mode is read synchronously
+ * without `hostMenu`, the native shell draws the title bar (Back, the title and
+ * the version), so the page draws only a toolbar row with the original message,
+ * presence and the actions (`ArtifactSurfaceMeta`); where the App declared
+ * `hostMenu` (`ownBar`), the page draws the single one-line header with Back,
+ * `ArtifactDetailsTitle`, the version tag, Share and ⋯, laid out as on a phone
+ * at any width. The mode is read synchronously
  * (latched for the session), so the first frame is already without the head
  * and a version switch keeps it. View latest on the latest reads it again at
  * the same address, so the page adds `shown=<n>` to it (replaced) for the
@@ -162,8 +161,14 @@ export default function ArtifactStandalonePage({ target, server, seed = null, on
   const [opening] = useState(() => artifactPageOpening(typeof window === "undefined" ? "" : window.location.search));
   // The file shown is in the address too (`?file=`), and live: opening one is a new entry, Back returns.
   const pageFile = usePageFile(onGo);
-  // The App's WebView is a phone at any width, as MainLayout's forceMobilePanel lays out a host-shell embed.
-  const phone = useMediaQuery(PHONE_QUERY) || hostShell;
+  // The App's single-pane WebView is a phone; Desktop mode and wide/split-pane (`hostHead`) use desktop layout (#proj-mobile:#366).
+  const narrow = useMediaQuery(PHONE_QUERY);
+  const hostDesktop = useHostDesktop() && hostShell;
+  const hostHead = hostShell ? hostHeadHeight() : null;
+  const phone = hostDesktop ? false : (narrow || (hostShell && hostHead === null));
+  const talkBar = isPhoneTalkBarLayout({ phone, hostDesktop, hostHead });
+  // On a phone the standalone page is its own history entry, so opening a linked/origin message replaces it (#426).
+  const messageOpening = useMemo(() => ({ replace: phone }), [phone]);
   // Another version is the same page: it keeps showing the last one while `target` loads (`switching`).
   const data = result.status === "ok" ? result.data : null;
   const switching = result.status === "ok" && result.switching;
@@ -212,19 +217,22 @@ export default function ArtifactStandalonePage({ target, server, seed = null, on
     <ArtifactSplashScope openingKey={splashKey} size="page" initialStart={artifactLinkWaitStarted}>
       {/* The writes (follow, send, visibility, delete) are on the version shown; deleted, back to the server. */}
       <ArtifactShownFileProvider path={pageFile.path} onShow={pageFile.show}>
+      <ArtifactMessageOpeningContext.Provider value={messageOpening}>
       <ArtifactSurfaceProvider
         data={data}
         shownKey={`${target.version ?? "latest"}#${attempt}`}
         onDeleted={leave}
         kind="page"
         phone={phone}
+        talkBar={talkBar}
         fit={phone ? "sheet" : "beside"}
         onPickVersion={onPickVersion}
         onShowLatest={showLatest}
         landOn={opening.comment}
       >
-        <StandaloneShell switching={switching} server={server} phone={phone} hostShell={hostShell} opening={opening} onGoBack={onGoBack} onGo={onGo} />
+        <StandaloneShell switching={switching} server={server} phone={phone} talkBar={talkBar} hostShell={hostShell} hostHead={hostHead} opening={opening} onGoBack={onGoBack} onGo={onGo} />
       </ArtifactSurfaceProvider>
+      </ArtifactMessageOpeningContext.Provider>
       </ArtifactShownFileProvider>
     </ArtifactSplashScope>
   );
@@ -261,11 +269,13 @@ export function artifactHomeLink(home: ArtifactHome, server: ArtifactStandaloneS
   return { path: serverPath(server.slug), name: server.name };
 }
 
-function StandaloneShell({ switching, server, phone, hostShell, opening, onGoBack, onGo }: {
+function StandaloneShell({ switching, server, phone, talkBar, hostShell, hostHead, opening, onGoBack, onGo }: {
   switching: boolean;
   server: ArtifactStandaloneServer;
   phone: boolean;
+  talkBar: boolean;
   hostShell: boolean;
+  hostHead: number | null;
   opening: ArtifactPageOpening;
   onGoBack?: () => void;
   onGo: (path: string) => void;
@@ -322,8 +332,8 @@ function StandaloneShell({ switching, server, phone, hostShell, opening, onGoBac
     // Until the list asked for on load shows, its hash stays (a plain early exit: no handler in an effect).
     if (askedOnLoad.current !== null && askedOnLoad.current !== shownPanel) return;
     askedOnLoad.current = null;
-    // Only an empty hash, our own `#panel=` or a `#host=` request (the App stayed open; a list opened since)
-    // is ours to replace: any other hash the page was opened with stays.
+    // Only an empty hash, our own `#panel=` or a `#host=` request, `#host=open&to=` too (the App stayed open, or
+    // opened a message over the page; a list opened since) is ours to replace: any other hash the page was opened with stays.
     const current = window.location.hash;
     if (current === hash || (current !== "" && !isArtifactHostActionHash(current) && artifactPanelFromHash(current) === null)) return;
     const url = new URL(window.location.href);
@@ -348,42 +358,57 @@ function StandaloneShell({ switching, server, phone, hostShell, opening, onGoBac
   // Cmd/Ctrl+F with no focused element (the page just loaded, nothing clicked yet): the find bar's too.
   const [panel, setPanel] = useState<HTMLElement | null>(null);
   useArtifactFindBodyShortcut(panel, { wholePage: true });
-  const home = artifactHomeLink(card.home, server);
+  // A Lounge by its agent's name, never its reserved slug.
+  const home = artifactHomeLink(useLoungeNamedHome(card.home), server);
   const openHome = useCallback((event: MouseEvent<HTMLAnchorElement>) => {
     if (!isPlainPrimaryClick(event)) return;
     event.preventDefault();
     onGo(home.path);
   }, [home.path, onGo]);
   const backLabel = onGoBack ? formatMessage({ id: "artifacts.page.back" }) : formatMessage({ id: "artifacts.page.openIn" }, { place: home.name });
-  // Where it lives (the visibility chip), its original message (Back comes back to this page), presence:
-  // the header's meta line, and the App's toolbar.
+  // Legacy hostShell without `ownBar` (no `hostMenu`): native draws the title bar above, so the toolbar row shows
+  // original message & presence. Everywhere else (desktop, phone, and `ownBar` hostShell) the header is one line (#375).
   const where = <ArtifactSurfaceMeta testId="artifact-page-meta" />;
   const actions = (
     <PanelActions data-testid="artifact-page-actions">
-      <ArtifactSurfaceActions compact={phone} commentsInMenu={false} copyLinkHere={!phone} />
+      <ArtifactSurfaceActions
+        compact={phone || hostShell}
+        commentsInMenu={false}
+        shareWithLabel={!phone && !hostShell}
+        copyLinkHere={!phone && !hostShell}
+      />
     </PanelActions>
   );
 
+  const hostOneLine = ownBar && hostHead !== null;
+  const headStyle = useMemo(() => hostHeadStyle(hostHead), [hostHead]);
+
   return (
-    <main className="flex min-h-0 flex-1 flex-col bg-layer-canvas font-display safe-top safe-bottom" data-testid="artifact-page">
+    <main className={`flex min-h-0 flex-1 flex-col bg-layer-canvas font-display safe-top ${talkBar ? "" : "safe-bottom"}`} style={headStyle} data-testid="artifact-page">
       {/* The surface's element (`data-artifact-focus`): it handles Esc, so focus lands here when something
           in it goes (comment mode's box, the pinned notice's buttons) and the next Esc still works. */}
       <Panel ref={setPanel} tabIndex={-1} edge="inset" aria-label={card.title} onKeyDown={onKeyDown} className="flex min-h-0 flex-1 flex-col outline-none keyboard:focus-visible:outline-2 keyboard:focus-visible:outline-solid keyboard:focus-visible:-outline-offset-2 keyboard:focus-visible:outline-foreground" data-artifact-focus="" data-testid="artifact-page-panel">
         {isChromeless() ? null : hostShell ? (
-          // The App's own title bar is above (Back, the title, the version): no second one, only the toolbar.
-          // With `back=host` the App draws none: the toolbar starts with Back, which asks the App to close it.
-          // Where the App declared its menu (`ownBar`), the page's is the only bar: Back, the title and version, then
-          // where it lives; the App's items lead the ⋯ (ArtifactViewerMenu).
-          <PanelHeader className={`border-b border-line-seam ${HOST_TOOLBAR_ROOM}`} data-embed-shell="host" data-own-bar={ownBar ? "" : undefined} data-testid="artifact-page-toolbar">
+          // Legacy hostShell without `ownBar`: the App's own title bar is above (Back, the title, the version), so only
+          // the toolbar row renders here (with `back=host`, Back starts it and asks the App to close). Where the App
+          // declared `hostMenu` (`ownBar`), this page draws the single one-line header (#375): Back, the details title,
+          // version (with Settled and, when `hostHead=<px>` is set, Linked from), Share, and ⋯ led by the App's items.
+          <PanelHeader
+            className={hostHead !== null ? "border-b border-line-seam" : `border-b border-line-seam ${HOST_TOOLBAR_ROOM}`}
+            data-embed-shell="host"
+            data-own-bar={ownBar ? "" : undefined}
+            data-host-head={hostHead ?? undefined}
+            data-host-head-compact={isCompactHostHead(hostHead) ? "" : undefined}
+            data-testid="artifact-page-toolbar"
+          >
             <ArtifactHostBack ownBar={ownBar} />
-            <PanelHeaderContent className={ownBar ? "@container min-w-30" : "@container"}>
+            <PanelHeaderContent className="@container">
               {ownBar ? (
                 <PanelHeading>
-                  <HostConversationTitle onGo={onGo} />
-                  <PanelStatus><ArtifactSurfaceVersionTag /></PanelStatus>
+                  <HostToolbarTitle onGo={onGo} />
+                  <PanelStatus><ArtifactSurfaceVersionTag oneLineHead={hostOneLine} /></PanelStatus>
                 </PanelHeading>
-              ) : null}
-              {where}
+              ) : where}
             </PanelHeaderContent>
             {actions}
           </PanelHeader>
@@ -396,24 +421,16 @@ function StandaloneShell({ switching, server, phone, hostShell, opening, onGoBac
                 </PanelAction>
               </Tooltip>
             ) : (
-              // A link, its place named on it ("← #channel"): where it lives, not a Back to nothing.
-              // It gives way first where the head is narrow (its name truncates), so the title keeps its room.
               <PanelAction nativeButton={false} render={<a href={home.path} onClick={openHome} aria-label={backLabel} />} className="min-w-0 shrink" data-testid="artifact-page-home">
                 <ArrowLeft />
-                {/* On a phone the arrow alone (its name says where; the meta line's chip shows it): the title keeps its room. */}
                 {phone ? null : <span className="min-w-0 max-w-40 truncate">{home.name}</span>}
               </PanelAction>
             )}
-            {/* The title's least room (120px: about ten characters and the version): on a 390px phone the place's
-                name and the comment controls left it two letters ("D."). */}
             <PanelHeaderContent className="@container min-w-30">
               <PanelHeading>
-                {/* A desktop head is one line: the title opens the details (where it lives, its original message,
-                    versions, who's seen it); a phone's keeps the meta line under it. */}
-                {phone ? <ArtifactSurfaceTitle pageHeading testId="artifact-page-title" /> : <ArtifactDetailsTitle pageHeading testId="artifact-page-title" />}
+                <ArtifactDetailsTitle pageHeading testId="artifact-page-title" />
                 <PanelStatus><ArtifactSurfaceVersionTag /></PanelStatus>
               </PanelHeading>
-              {phone ? where : null}
             </PanelHeaderContent>
             {actions}
           </PanelHeader>
@@ -425,22 +442,22 @@ function StandaloneShell({ switching, server, phone, hostShell, opening, onGoBac
 }
 
 /**
- * The title in the page's own bar in the App (`hostMenu`). Opened from a conversation (`hostConversation=`,
- * #proj-workspace:#309), it is the menu of the Artifacts recently opened there, as the side card's beside a
- * conversation (ArtifactRecentTitle, #proj-workspace:#291): this one joins them, and a picked one opens on its page
- * (a new address; the keeper keeps the App's params). No "All Artifacts in" row: the App has its own Files.
+ * The title in the page's own bar in the App (`hostMenu`, #375: one-line header on phone and split-pane alike,
+ * opening ArtifactDetailsTitle with read-only Who can see it, Version, Who's seen it, and, when opened from a
+ * conversation via `hostConversation=`, Recent Artifacts).
  */
-function HostConversationTitle({ onGo }: { onGo: (path: string) => void }) {
+function HostToolbarTitle({ onGo }: { onGo: (path: string) => void }) {
   const { data } = useArtifactSurface();
   const { card } = data;
   const [conversationId] = useState(hostConversationId);
-  const name = hostConversationName(conversationId, card.home);
+  const namedHome = useLoungeNamedHome(card.home);
+  const name = hostConversationName(conversationId, namedHome);
   const pick = useCallback((id: ArtifactId) => onGo(artifactPagePath(id)), [onGo]);
-  const title = <ArtifactSurfaceTitle pageHeading testId="artifact-page-title" />;
+  const title = <ArtifactDetailsTitle pageHeading testId="artifact-page-title" />;
   if (conversationId === null) return title;
   return (
     <ArtifactConversationProvider conversationId={conversationId} name={name} onPick={pick}>
-      <ArtifactRecentTitle card={card} record plain={title} after={<ArtifactShownFilePath data={data} />} />
+      {title}
     </ArtifactConversationProvider>
   );
 }

@@ -17,7 +17,7 @@ export function SidebarPinnedEmptyHint({ reserved = false }: { reserved?: boolea
       data-testid={reserved ? "sidebar-pinned-empty-hint-reserved" : "sidebar-pinned-empty-hint"}
       aria-hidden={reserved || undefined}
       tone="subtle"
-      className={reserved ? "min-h-9 py-2 transition-colors invisible" : "min-h-9 py-2 transition-colors"}
+      className={reserved ? "min-h-9 py-2 invisible" : "min-h-9 py-2"}
     >
       <span className="block whitespace-normal break-words">
         {formatMessage({ id: "layout.sidebar.pinnedEmptyHint" })}

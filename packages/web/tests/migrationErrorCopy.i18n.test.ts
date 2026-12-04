@@ -223,6 +223,21 @@ test("zh renders Chinese, and keeps the technical code untranslated", () => {
   assert.equal(p.technicalCode, "TARGET_COMPUTER_OFFLINE");
 });
 
+test("an offline source says so, naming the computer when the caller knows it", () => {
+  const unnamed = migrationErrorPresentation({ code: "SOURCE_COMPUTER_OFFLINE", context: "start" }, intl.formatMessage);
+  assert.equal(unnamed.message, "The computer this agent is on is offline. Start Raft Computer on it and try again.");
+  assert.equal(unnamed.technicalCode, "SOURCE_COMPUTER_OFFLINE");
+  const named = migrationErrorPresentation({
+    code: "SOURCE_COMPUTER_OFFLINE", context: "start", sourceComputerName: "Studio Mac",
+  }, intl.formatMessage);
+  assert.equal(named.message, "Studio Mac, where this agent is now, is offline. Start Raft Computer on it and try again.");
+  assert.doesNotMatch(named.message, /update/i, "an offline source must not read as needing an update");
+  const zhNamed = migrationErrorPresentation({
+    code: "SOURCE_COMPUTER_OFFLINE", context: "start", sourceComputerName: "Studio Mac",
+  }, zhIntl.formatMessage);
+  assert.match(zhNamed.message, /Studio Mac 已离线/);
+});
+
 test("the aborted fallback REUSES the existing id instead of minting a twin", () => {
   // Minting `migration.error.abortedGeneric` produced identical English with a
   // second, already-drifted Chinese rendering. The ratchet caught it.

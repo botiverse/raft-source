@@ -143,7 +143,7 @@ async function fetchInto(serverId: string, key: Key, keepOnError: boolean): Prom
     store(key, { status: "ready", value: normalizeStatus(data) });
   } catch (error) {
     const { status } = toRequestError(error);
-    // A server without the bridge's routes: WeChat is not offered here.
+    // A server without the bridge's routes: WeChat is not offered here. refusal-ok: status only.
     if (status === 404) {
       store(key, { status: "ready", value: NOT_HERE });
       return;

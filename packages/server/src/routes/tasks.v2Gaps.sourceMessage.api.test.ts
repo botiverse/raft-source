@@ -1,6 +1,5 @@
 import { fixturePasswordHash } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 /**
  * Task v2 coverage gaps — a task is linked to its source message, never the
  * same thing (RFC 078 "Model"; coverage matrix M2, D7):
@@ -105,7 +104,6 @@ async function setup(slug: string) {
   await addHuman(channel.id, author.id);
   const agent = await createAgent(server.id, `${slug}-bot-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
   await addAgent(channel.id, agent.id);
-  await enableTaskV2ConversationsForServer(server.id);
   const { apiKey } = await mintAgentCredential({
     agentId: agent.id,
     scopes: ["send", "read", "tasks", "channels"],

@@ -17,6 +17,7 @@ import type { AgentRuntimeErrorState, MachineToServerMessage, ServerToMachineMes
 
 import { getDb } from "../db/index";
 import { agents, machines, serverMembers, servers, users } from "../db/schema";
+import { seedRunningConnection } from "../test/machineConnectionFixture";
 import { AgentOrchestrator } from "./agentOrchestrator";
 import { getAgentLastRuntimeError, setAgentLastRuntimeError, stampAgentRuntimeErrorRecoveryLaunch } from "./agentService";
 import { eq } from "drizzle-orm";
@@ -98,23 +99,7 @@ async function seed() {
 }
 
 function bindMachine(orchestrator: AgentOrchestrator, machineId: string, serverId: string): void {
-  (orchestrator as any).machineConnections.set(machineId, {
-    ws: {},
-    machineId,
-    serverId,
-    principalKind: "computer",
-    connectionEpochId: `epoch-${machineId}`,
-    heartbeatTimer: null,
-    runtimeAccountUsageTimer: null,
-    lastPong: Date.now(),
-    lastIngressAt: Date.now(),
-    daemonVersion: "1.0.48",
-    capabilities: new Set<string>(),
-    runtimes: ["codex"],
-    migrationTransport: null,
-    shutdownIntent: null,
-    computerVersion: "1.0.48",
-  });
+  seedRunningConnection(orchestrator, machineId, serverId, { runtimes: ["codex"] });
 }
 
 type Order = { launchId?: string; daemonInstanceId?: string; clientSeq?: number };

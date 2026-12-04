@@ -1,14 +1,12 @@
 import { useMemo } from "react";
-import { EXTERNAL_CHANNELS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import { useServerStore } from "../../store/serverStore";
 import { useChannelStore } from "../../store/channelStore";
-import { useServerFeatureFlag } from "../../store/serverFeatureFlags";
 import { hasSidebarPinnedRef } from "../../utils/sidebarPinnedRefs";
 import type { SidebarPinnedRef } from "../../utils/sidebarPinnedRefs";
 import type { SidebarSectionItemKind } from "../../store/sidebarSections";
 import { pinnedRefForDmChannel } from "../../features/sidebar/sidebarDisplayItems";
 import type { MessageId } from "../../i18n/messages";
-import { sidebarChannelHomeSectionKey, sidebarExternalSectionLabelId } from "../layout/sidebarChannelVisibility";
+import { sidebarChannelHomeSectionKey } from "../layout/sidebarChannelVisibility";
 
 const NO_STALE_REFS: SidebarPinnedRef[] = [];
 
@@ -51,13 +49,10 @@ export function useConversationSidebarSection(
   const dm = useChannelStore((s) => (conversationKind === "dm" ? s.dmChannels.find((c) => c.id === channelId) ?? null : null));
   const pinned = useServerStore((s) => s.sidebarOrder.pinned);
   const sectionPlacements = useServerStore((s) => s.sidebarOrder.sectionPlacements);
-  const externalChannelsEnabled = useServerFeatureFlag(EXTERNAL_CHANNELS_FEATURE_FLAG_KEY).enabled;
 
   const channel = conversationKind === "channel" ? channels.find((c) => c.id === channelId) ?? null : null;
   const channelHomeKey = channel ? sidebarChannelHomeSectionKey(channel) : "system:channels";
-  const channelHomeLabelId = channelHomeKey === "system:joint"
-    ? sidebarExternalSectionLabelId(externalChannelsEnabled, channels)
-    : "layout.sidebar.channels";
+  const channelHomeLabelId: MessageId = channelHomeKey === "system:joint" ? "layout.sidebar.external" : "layout.sidebar.channels";
 
   const agentId = dm?.peerType === "agent" && dm.peerId ? dm.peerId : null;
   // Legacy fixtures and older payloads may omit these arrays.

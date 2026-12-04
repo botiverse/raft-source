@@ -2,12 +2,16 @@ import assert from "node:assert/strict";
 import { test } from "vitest";
 import {
   buildWholeMessageQuoteExcerpt,
+  extractQuoteReplyPreviewText,
   extractSameConversationQuoteBlocks,
   formatPlainBlockquote,
   hasSameConversationQuoteRef,
+  MAX_INLINE_QUOTES_PER_MESSAGE,
   parseMessageQuoteSegments,
+  serializeInlineQuoteBlocks,
   serializeInlineQuoteReply,
   stripLeadingQuoteReplyBlocks,
+  stripQuoteReplyRefsForPreview,
   verifyQuoteExcerptInContent,
 } from "./quoteReply";
 
@@ -128,4 +132,129 @@ test("verifyQuoteExcerptInContent verifies verbatim, stripped Markdown, whole tr
     verified: false,
     isPartial: false,
   });
+});
+
+test("serializeInlineQuoteBlocks and stripQuoteReplyRefsForPreview handle multi-quote interleaved layouts", () => {
+  assert.equal(MAX_INLINE_QUOTES_PER_MESSAGE, 10);
+
+  const serialized = serializeInlineQuoteBlocks([
+    { kind: "text", text: "@Sage three quick answers:" },
+    { kind: "quote", excerpt: "First question", targetMessageId: "54a733de-1111-4111-8111-111111111111" },
+    { kind: "text", text: "Answer 1" },
+    { kind: "quote", excerpt: "Second question\nsecond line", targetMessageId: "91c2b8aa-2222-4222-8222-222222222222" },
+    { kind: "text", text: "   " },
+    { kind: "quote", excerpt: "Third question", targetMessageId: "91c2b8aa-2222-4222-8222-222222222222" },
+    { kind: "text", text: "Answer 2+3" },
+  ]);
+
+  assert.equal(
+    serialized,
+    [
+      "@Sage three quick answers:",
+      "",
+      "> First question",
+      "> msg=54a733de",
+      "",
+      "Answer 1",
+      "",
+      "> Second question",
+      "> second line",
+      "> msg=91c2b8aa",
+      "",
+      "> Third question",
+      "> msg=91c2b8aa",
+      "",
+      "Answer 2+3",
+    ].join("\n"),
+  );
+
+  // Round-trip via parseMessageQuoteSegments preserves exact order and count (including same message twice).
+  const parsed = parseMessageQuoteSegments(serialized);
+  assert.equal(parsed.filter((s) => s.kind === "quote_block").length, 3);
+  assert.equal(parsed[0]?.kind, "text");
+  assert.equal(parsed[1]?.kind, "quote_block");
+  assert.equal(parsed[3]?.kind, "quote_block");
+  assert.equal(parsed[4]?.kind, "quote_block");
+
+  // Preview strips `> msg=<id>` lines while keeping readable blockquotes and replies.
+  const preview = stripQuoteReplyRefsForPreview(serialized);
+  assert.ok(!preview.includes("msg=54a733de"));
+  assert.ok(!preview.includes("msg=91c2b8aa"));
+  assert.ok(preview.includes("> First question"));
+  assert.ok(preview.includes("Answer 2+3"));
+});
+
+test("extractQuoteReplyPreviewText leads with the reply text, falls back to clean excerpt, and handles collapsed/truncated refs", () => {
+  // Single quote + reply (Oscar's InlineThreadReplies reproduction)
+  const reply = serializeInlineQuoteReply(
+    "Status page banner goes live at 9:00 PT",
+    "c54e1234-1111-4111-8111-111111111111",
+    "Can we move it to 8:30 so it's up before the flags flip?",
+  );
+  assert.equal(
+    extractQuoteReplyPreviewText(reply),
+    "Can we move it to 8:30 so it's up before the flags flip?",
+  );
+
+  // Multiple leading quotes + reply
+  const multiLead = serializeInlineQuoteBlocks([
+    { kind: "quote", excerpt: "Point A", targetMessageId: "11111111-1111-4111-8111-111111111111" },
+    { kind: "quote", excerpt: "Point B", targetMessageId: "22222222-2222-4222-8222-222222222222" },
+    { kind: "text", text: "Agree with both." },
+  ]);
+  assert.equal(extractQuoteReplyPreviewText(multiLead), "Agree with both.");
+
+  // Interleaved intro + quotes + answers
+  const interleaved = serializeInlineQuoteBlocks([
+    { kind: "text", text: "@Sage three quick answers:" },
+    { kind: "quote", excerpt: "First question", targetMessageId: "54a733de-1111-4111-8111-111111111111" },
+    { kind: "text", text: "Answer 1" },
+    { kind: "quote", excerpt: "Second question", targetMessageId: "91c2b8aa-2222-4222-8222-222222222222" },
+    { kind: "text", text: "Answer 2" },
+  ]);
+  assert.equal(
+    extractQuoteReplyPreviewText(interleaved),
+    "@Sage three quick answers:\n\nAnswer 1\n\nAnswer 2",
+  );
+
+  // Quote-only message (no reply body): falls back to clean excerpt without `>` or `> msg=`
+  const quoteOnly = serializeInlineQuoteReply("Status page banner goes live at 9:00 PT", "c54e1234", "");
+  assert.equal(extractQuoteReplyPreviewText(quoteOnly), "Status page banner goes live at 9:00 PT");
+
+  // Multi-line truncated right inside `> msg=c54e1…`
+  assert.equal(
+    extractQuoteReplyPreviewText("> Status page banner goes live at 9:00 PT\n> msg=c54e1…"),
+    "Status page banner goes live at 9:00 PT…",
+  );
+  assert.equal(
+    stripQuoteReplyRefsForPreview("> Status page banner goes live at 9:00 PT\n> msg=c54e1…"),
+    "> Status page banner goes live at 9:00 PT…",
+  );
+
+  // Single-line whitespace-collapsed legacy/SQL/search previews (full and truncated mid-ref)
+  assert.equal(
+    extractQuoteReplyPreviewText("> Status page banner goes live at 9:00 PT > msg=c54e1234 Can we move it to 8:30?"),
+    "Can we move it to 8:30?",
+  );
+  assert.equal(
+    extractQuoteReplyPreviewText("> Status page banner goes live at 9:00 PT > msg=c54e1…"),
+    "Status page banner goes live at 9:00 PT…",
+  );
+  assert.equal(
+    stripQuoteReplyRefsForPreview("> Status page banner goes live at 9:00 PT > msg=c54e1234 Can we move it to 8:30?"),
+    "> Status page banner goes live at 9:00 PT Can we move it to 8:30?",
+  );
+  assert.equal(
+    stripQuoteReplyRefsForPreview("> Status page banner goes live at 9:00 PT > msg=c54e1…"),
+    "> Status page banner goes live at 9:00 PT…",
+  );
+
+  // Plain blockquotes (without `> msg=<id>`), cross-channel refs, and code fences stay untouched
+  const plainQuote = "> legacy plain quote\n\nMy reply";
+  assert.equal(extractQuoteReplyPreviewText(plainQuote), plainQuote);
+  const fenced = "```markdown\n> code quote\n> msg=54a733de\n```";
+  assert.equal(extractQuoteReplyPreviewText(fenced), fenced);
+  assert.equal(stripQuoteReplyRefsForPreview(fenced), fenced);
+  const prose = "Check #general msg=54a733de when x > y";
+  assert.equal(extractQuoteReplyPreviewText(prose), prose);
 });

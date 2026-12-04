@@ -72,12 +72,12 @@ const REFUSAL_TEXT: Array<[code: string, status: number, error: string, next: st
     "Nothing to run; finish your current work. That move stops you when you are idle and moves you, or its receipt says why it failed."],
 ];
 
-test.each(REFUSAL_TEXT)("refused with %s: the Server's reason, the code, and the Server's next step", async (code, status, error, next) => {
+test.each(REFUSAL_TEXT)("refused with %s: the Server's reason and the Server's next step, without a Code line", async (code, status, error, next) => {
   const run = await retry({ response: refusal(status, code, error, {}, next) });
   expect(run.exitCode).toBe(1);
   expect(run.stdout).toBe("");
   expect(run.stderr).toContain(`Error: ${error}\n`);
-  expect(run.stderr).toContain(`Code: ${code}\n`);
+  expect(run.stderr).not.toContain("Code:");
   expect(run.stderr).toContain(`Next action: ${next}`);
 });
 

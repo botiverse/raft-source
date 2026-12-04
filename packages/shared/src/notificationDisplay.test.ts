@@ -20,6 +20,12 @@ test("notification display: Slack-style surfaces and bodies", () => {
   );
   assert.equal(formatNotificationSurface({ kind: "thread", parentKind: "dm" }), "Thread in DM");
   assert.equal(formatNotificationSurface({ kind: "thread", parentKind: "channel", parentChannelName: null }), "Thread");
+  // An Agent Lounge reads by its agent's name, never its `_lounge-…` slug.
+  assert.equal(formatPushSurfaceTitle(formatNotificationSurface({ kind: "lounge", agentName: "Tenny" }), server), "Tenny’s Lounge · Acme");
+  assert.equal(
+    formatNotificationSurface({ kind: "thread", parentKind: "channel", parentChannelName: "_lounge-tenny-341a", parentLoungeAgentName: "Tenny" }),
+    "Thread in Tenny’s Lounge",
+  );
   assert.equal(formatPushBody("Ann", "hi"), "Ann: hi");
   assert.equal(formatTaskSurface({ number: 12, title: "Fix login" }), "#12 Fix login");
 });
@@ -56,4 +62,13 @@ test("notification text reads a table as 'Header: value', a row at a time", () =
     "a: 1\nb: 2\na: 3\nb: 4",
   );
   assert.equal(notificationPlainText("| **h** | b |\n|---|---|\n| `x` | [l](u) |"), "h: x\nb: l");
+});
+
+test("notification text leads with Quote Reply body and never leaks > msg=<id>", () => {
+  const quoteReply = "> Status page banner goes live at 9:00 PT\n> msg=c54e1234\n\nCan we move it to **8:30**?";
+  assert.equal(notificationPlainText(quoteReply), "Can we move it to 8:30?");
+  assert.equal(boundNotificationPreview(notificationPlainText(quoteReply), 0), "Can we move it to 8:30?");
+
+  const quoteOnly = "> Status page banner goes live at 9:00 PT\n> msg=c54e1234";
+  assert.equal(notificationPlainText(quoteOnly), "Status page banner goes live at 9:00 PT");
 });

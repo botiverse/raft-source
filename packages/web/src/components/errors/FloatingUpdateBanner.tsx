@@ -1,7 +1,7 @@
 import { useLayoutEffect, useMemo } from "react";
 import type { CSSProperties } from "react";
 import { useIntl } from "react-intl";
-import { Banner, BannerAction, BannerDescription, Button } from "@botiverse/raft-ui";
+import { Banner, BannerAction, BannerTitle, Button } from "@botiverse/raft-ui";
 import { toastViewportNoticeMoved, useToastViewportBottom, useToastViewportNotice } from "../toastViewportBottom";
 
 // The floating update banner: the web's new-version prompt (NewWebVersionBanner)
@@ -42,7 +42,8 @@ export function FloatingUpdateBanner({ message, actionLabel, onAction, onDismiss
     // raft-ui Banner is the status region itself (role="status").
     <div ref={noticeRef} className={BANNER_PLACE} style={placeStyle} data-testid={`${testId}-place`}>
       <Banner status="info" className="shadow-float" data-testid={testId}>
-        <BannerDescription>{message}</BannerDescription>
+        {/* A status, not helper text: the banner's title (raft-ui 0.103 Writing › Helper text). */}
+        <BannerTitle>{message}</BannerTitle>
         <BannerAction>
           <Button variant="ghost" size="sm" onClick={onDismiss}>
             {formatMessage({ id: "app.update.dismiss" })}

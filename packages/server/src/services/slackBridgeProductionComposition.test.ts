@@ -1007,6 +1007,7 @@ test("true Server production composition makes all seven provisioning endpoints 
     assert.deepEqual(await nonMemberPair.json(), {
       ok: false,
       code: "external_app_invalid_state",
+      error: "Invite the Raft app to the selected Slack channel, then refresh and try again.",
       reason: "not_member",
     }, "a Slack channel outside the app audience must fail before binding persistence");
     providerOtherChannelMember = true;

@@ -7,6 +7,7 @@ import type { StatusDotProps } from "../ui/StatusDot";
 import { traceAgentActivityStatusDotApplied } from "../../utils/webAgentActivityTrace";
 import { formatAgentDisplayStateText } from "../../utils/activity";
 import { useAgentRuntimeSignInNeeded } from "./useAgentRuntimeSignInNeeded";
+import { useAgentDeliveryHold } from "./useAgentDeliveryHold";
 
 /**
  * Isolated component that subscribes to a single agent's activity and renders
@@ -31,7 +32,15 @@ export default function AgentActivityDot({
   // #triage:#494: a start waiting for the runtime's sign-in is something a
   // person must do: the error light, and the sentence in place of the daemon's.
   const signIn = useAgentRuntimeSignInNeeded(agentId, displayState);
-  const title = rest.title ?? signIn?.detail ?? formatAgentDisplayStateText(intl, displayState);
+  // Its deliveries are held (sign-in, usage limit): the error light, and why
+  // on hover, on every avatar and in the @mention list.
+  const held = useAgentDeliveryHold(agentId, displayState);
+  // #triage:#655: a blocked readiness or a failed start a person must fix
+  // reads its own title and sentence, on hover and as the dot's accessible
+  // name (only then: a plain presence dot stays out of its row's name).
+  const attentionText = displayState.attention ? formatAgentDisplayStateText(intl, displayState) : null;
+  const title = rest.title ?? attentionText ?? signIn?.detail ?? held?.text ?? formatAgentDisplayStateText(intl, displayState);
+  const attentionLabel = attentionText ? { role: "img", "aria-label": title } : {};
   // Traced when what the dot shows changes, with the join of the push that
   // changed it; a new push that leaves the dot as it was (a new join id
   // alone) is not a new dot state (#proj-frontend:#8).
@@ -41,5 +50,5 @@ export default function AgentActivityDot({
   useEffect(() => {
     traceApplied(displayState.activity, displayState.isOnline, displayState.isExternal);
   }, [agentId, displayState.activity, displayState.isOnline, displayState.isExternal]);
-  return <StatusDot presence={signIn ? "error" : undefined} activity={displayState.activity} external={displayState.isExternal && !displayState.isOnline} size={size} className={className} {...rest} title={title} />;
+  return <StatusDot presence={signIn || held ? "error" : undefined} activity={displayState.activity} runningWorkers={displayState.runningWorkers} external={displayState.isExternal && !displayState.isOnline} size={size} className={className} {...attentionLabel} {...rest} title={title} />;
 }

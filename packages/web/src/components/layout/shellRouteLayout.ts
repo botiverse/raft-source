@@ -69,6 +69,9 @@ export function shellRouteLayout(path: string, pathBase: string, { isDesktop, se
   // The Artifacts home page has its own rail entry (#proj-workspace:#133): on
   // desktop it follows the rail like Apps; on a phone the server tab pushes it.
   const isArtifactsRoute = under("/artifacts");
+  // An App opened from the rail into the main area (Raft Desktop, task #415 step 3) fills the whole area right of
+  // the rail, like Tasks: no sidebar and so no collapse toggle; Chat's sidebar comes back as it was left.
+  const isRailAppRoute = under("/app");
   // Computers on desktop: the rack is a full page beside the rail, like Tasks
   // and Apps, and a computer opens in the side panel beside it
   // (/computer/<id> redirects there, MainLayout's MachineRoute). On a phone
@@ -100,7 +103,7 @@ export function shellRouteLayout(path: string, pathBase: string, { isDesktop, se
   // A Guest's col 2 is never the navigation sidebar: only the Settings list,
   // and Search's and Activity's own lists (searchMasterDetail), stay.
   const guestHidesSidebar = guest && !under("/settings") && !searchMasterDetail;
-  const hideSidebar = guestHidesSidebar || isTasksRoute || isAssistantRoute || isAppsRoute || isArtifactsRoute || isMembersRoute || isComputersFullPage || (isContentRoute && !searchMasterDetail);
+  const hideSidebar = guestHidesSidebar || isTasksRoute || isAssistantRoute || isAppsRoute || isArtifactsRoute || isRailAppRoute || isMembersRoute || isComputersFullPage || (isContentRoute && !searchMasterDetail);
   // Desktop sidebar collapse (stdrc, #proj-chat task #9): the rail's toggle and
   // ⌘\ hide the sidebar so the main area takes its width; raft-ui's
   // `sidebarCollapsible` shell slides the main area over it. Where col 2 is

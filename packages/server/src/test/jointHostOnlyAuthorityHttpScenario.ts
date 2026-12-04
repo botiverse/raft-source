@@ -157,8 +157,14 @@ export async function jointHostOnlyAuthorityHttpScenario(
     rosterB.agents.find((x) => x.id === ha.id)!.canRemoveFromChannel,
     false,
   );
+  // #wg-rbac:#133 rule 2: B's own owner/admin removes B's own people (not
+  // the host's: the host's owner is not B's), from B's side.
   assert.equal(
     rosterB.humans.find((x) => x.id === victim.id)!.canRemoveFromChannel,
+    true,
+  );
+  assert.equal(
+    rosterB.humans.find((x) => x.id === owner.id)!.canRemoveFromChannel,
     false,
   );
   assert.equal(
@@ -176,13 +182,24 @@ export async function jointHostOnlyAuthorityHttpScenario(
     [],
   );
   await expectStatus(
-    request(peerAdmin, b, path(entry.id, "user", victim.id)),
+    request(peerAdmin, b, path(entry.id, "user", owner.id)),
     403,
   );
   assert.equal(
-    await canUserAccessChannel(entry.id, victim.id, asServerId(b.id)),
+    await canUserAccessChannel(made.channel.id, owner.id, asServerId(h.id)),
     true,
   );
+  // Victim came in only through B: B's side was all of it.
+  const removedByPeer = await expectStatus<{ ok: boolean; stillInChannel?: unknown }>(
+    request(peerAdmin, b, path(entry.id, "user", victim.id)),
+    200,
+  );
+  assert.equal(removedByPeer.stillInChannel, undefined);
+  assert.equal(
+    await canUserAccessChannel(entry.id, victim.id, asServerId(b.id)),
+    false,
+  );
+  await addHuman(entry.id, victim.id);
   await expectStatus(
     request(peerAdmin, b, path(entry.id, "agent", ha.id)),
     403,
@@ -275,10 +292,21 @@ export async function jointHostOnlyAuthorityHttpScenario(
     403,
   );
   assert.equal(await isChannelAgent(made.channel.id, ha.id), true);
+  // Rule 2 holds for B's admin Agent too (B's own people): only the host's
+  // authority reaches another server's people.
   await expectStatus(
-    agentRemove(peerCredential.apiKey, entry.id, { userId: victim.id }),
+    agentRemove(peerCredential.apiKey, entry.id, { userId: owner.id }),
     403,
   );
+  await expectStatus(
+    agentRemove(peerCredential.apiKey, entry.id, { userId: victim.id }),
+    200,
+  );
+  assert.equal(
+    await canUserAccessChannel(entry.id, victim.id, asServerId(b.id)),
+    false,
+  );
+  await addHuman(entry.id, victim.id);
   for (const target of [{ agentId: ba.id }, { agent: ba.name }]) {
     await addAgent(entry.id, ba.id);
     events.length = 0;

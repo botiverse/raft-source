@@ -2450,6 +2450,25 @@ test("real corpus: structural, catalog-id, and template-glue filters remove audi
   // The device login confirm facts moved into a shared DeviceLoginRequestDetails (its "ip · location" and
   // "hostname · os" joins), and the Add Computer window's code entry and review put `{" "}` spacers before
   // their TextLinks (#proj-raft-computer:#110 §11 A): layout glue in new files: 95 -> 97.
+  // external_channels_v1 retired: the legacy joint forms (Create Joint Channel, Edit's invite-a-server) and
+  // their structural glue went with them: 97 -> 96.
+  // "Linked from"'s discussions (ArtifactBacklinksList, #proj-workspace:#401): a message's line separates where it
+  // was said from how long ago with an aria-hidden `·`, each its own element so the time is never cut with a long
+  // conversation name: structural punctuation, not copy: 96 -> 97.
+  // A task hand-off is its actor's message now (#wg-task-v2:#29, Jasper's v3): the card's title says
+  // "Assigned to {name}", and the `→` between who handed the task and to whom went: 97 -> 96.
+  // The Move agent dialog's computer rows (TargetComputerList, #triage:#620) show the owner's description first; the
+  // usage and the computer's info then share the second line, joined by a `{" · "}`: structural punctuation, not
+  // copy: 96 -> 97.
+  // Worker observability (#16909): the conversation's Worker line joins its who part and its tail with a `{" · "}`
+  // (WorkerConversationLine, each its own element so only the who part is cut), and a Workers panel row puts one
+  // after its mark (AgentWorkerRows): structural punctuation, not copy: 97 -> 99.
+  // Model-field fallback status join moved into joinLocalizedSentences so CJK full-width stops omit the extra space
+  // (RuntimeFormV2SourceStatusLine, #oar-raft:#72): 99 -> 98.
+  // The thread head's task summary (ThreadTaskSummaryText, #triage:#659) joins the reply count, its task count and
+  // its waiting count with `{" · "}`, as the subtitle's place and count are: structural punctuation, not copy: 98 -> 99.
+  // The private App invite page (IntegrationInvitePage, #wg-apps-ux:#28) says its installed line in one message and
+  // no longer shows the target's `/slug`, so its glue (the line's spaces and stop, the slug's `/`) went: 99 -> 97.
   assert.equal(filteredKeys, 97, `audited structural key count; got ${filteredKeys}`);
   assert.ok(filteredHits > 100, `hits must exceed prior 100; got ${filteredHits}`);
   // HandoffCreateFlow's `· ${session.model}` suffix is dynamic metadata glue, the
@@ -2563,8 +2582,9 @@ test("real corpus: structural, catalog-id, and template-glue filters remove audi
     // The typed action card's result line, and its "→" arrow, left ActionCard.tsx
     // (every card renders from its spec, #proj-apps:#40 P9): 11 -> 10.
     // A task hand-off card's "→" between who handed it and to whom (TaskHandoffCard, #wg-task-v2:#20): 10 -> 11.
-    11,
-    `expected 11 former-gap keys filtered; got ${JSON.stringify(formerGapFiltered)}`,
+    // The card's title became "Assigned to {name}" and the "→" went (#wg-task-v2:#29): 11 -> 10.
+    10,
+    `expected 10 former-gap keys filtered; got ${JSON.stringify(formerGapFiltered)}`,
   );
 
   // B examples + technical tokens remain; catalog MessageIds and safe glue are gone.

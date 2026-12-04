@@ -3,6 +3,7 @@ import express, { Router, type ErrorRequestHandler, type RequestHandler, type Ro
 import { actorResolveRequestSchema, type ActorResolveResponse } from "@botiverse/raft-shared";
 import { getActorServerRoleInServer } from "../lib/actorPermissions";
 import { resolveActors } from "../services/actorResolveService";
+import { refuse } from "../lib/refusal";
 
 export const actorRouter: RouterType = Router();
 
@@ -34,12 +35,12 @@ actorRouter.post("/resolve", actorResolveLimiter, async (req, res) => {
   res.setHeader("Cache-Control", "private, no-store");
   try {
     if (await getActorServerRoleInServer(req.serverId!, "user", req.userId!) === "guest") {
-      res.status(403).json({ error: "Guests cannot resolve actors" });
+      refuse(res, 403, { code: "forbidden", error: "Guests cannot resolve actors" });
       return;
     }
     const parsed = actorResolveRequestSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: "Invalid actor resolve request" });
+      refuse(res, 400, { code: "invalid_request", error: "Invalid actor resolve request" });
       return;
     }
     const body: ActorResolveResponse = {

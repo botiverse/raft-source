@@ -1,5 +1,4 @@
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 
 import type { MachineToServerMessage } from "@botiverse/raft-shared";
@@ -10,10 +9,6 @@ import { agents, reminders, servers, users } from "../db/schema";
 import { createReminder, getReminderById } from "../apps/reminder/service";
 import { AgentOrchestrator } from "./agentOrchestrator";
 
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 async function seedServerAndAgents() {
   const db = getDb();

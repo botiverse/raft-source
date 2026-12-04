@@ -1,4 +1,4 @@
-import type { MarketplaceInstallBadge, OAuthClientCategory } from "@botiverse/raft-shared";
+import type { AppAgentAccess, AppAgentAccessMode, MarketplaceInstallBadge, OAuthClientCategory } from "@botiverse/raft-shared";
 import type { AppBotOffer } from "../../../components/settings/ConnectedAppBot";
 import type { AppNotificationSelection } from "../../../components/settings/AppNotificationsControls";
 import type { AppPromptTextFields } from "../../../lib/appPromptText";
@@ -39,6 +39,8 @@ export type ConnectedAppListing = {
   promptTextRevisionId: string | null;
   /** The App's bot, named before the install; absent when it ships none. */
   bot?: AppBotOffer;
+  /** Which agents the App suggests an installation opens to: the install confirmation's preselection. */
+  agentAccessDefault: AppAgentAccessMode;
 };
 
 export type InstalledConnectedApp = {
@@ -59,7 +61,6 @@ export type InstalledConnectedApp = {
   editable: boolean;
   official: boolean;
   allowedScopes: string[] | null;
-  grantedScopes: string[];
   sourceClientId?: string;
   category: ConnectedAppCategory;
   publishStatus: ConnectedAppStatus | null;
@@ -75,8 +76,22 @@ export type InstalledConnectedApp = {
   installedHere?: boolean;
   /** The App's bot on this Server; absent when it ships none. */
   bot?: AppBotOffer;
+  /** Which of this Server's agents can use it (the detail's "Who can use it"); absent from older servers. */
+  agentAccess?: AppAgentAccess | null;
   /** An owner or admin has something to handle on it: the row's attention dot. */
   needsAdminReview?: boolean;
+  /** The App's one line on when to use it (the detail's tagline); absent or null when it has none. */
+  whenToUse?: string | null;
+  /** What the App says it keeps itself (the detail's Privacy card), in its publisher's words. */
+  dataAccessSummary?: string | null;
+  /** The App's privacy policy, https (Basic information and the Privacy card's link); absent or null when it has none. */
+  privacyPolicyUrl?: string | null;
+  /** Where to get help with the App: https or a mailto: address (Basic information); absent or null when it has none. */
+  supportUrl?: string | null;
+  /** Up to 3 example requests ("Try it"); absent or empty when it gave none. */
+  examples?: readonly string[];
+  /** When the App's record last changed (the detail's Basic information). */
+  updatedAt?: string | null;
 };
 
 export type ServerRegisteredApp = OAuthClientRecord & {

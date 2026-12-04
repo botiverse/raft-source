@@ -1,6 +1,6 @@
 import { isProcessAlive, writePidfileAt } from "./internal/process-primitives";
 import { servicePidPath } from "./paths";
-import { currentTimeMs, setClockTimeout } from "@botiverse/raft-shared";
+import { currentTimeMs, setClockTimeout, withComputerUpgradeAlreadyRunning } from "@botiverse/raft-shared";
 import { connectService } from "./lib/ipc-client";
 import {
   ServiceClientError,
@@ -342,7 +342,7 @@ export interface ManagedUpgradeRelayDeps {
 /** Remote upgrade v2 (task #873): ask the supervisor to launch the installer and return. */
 export async function requestServiceUpgradeStartViaIpc(
   slockHome: string,
-  params: { requestId: string; originServerId: string; targetVersion?: string; drain?: { deadlineMs: number } },
+  params: { requestId: string; originServerId: string; targetVersion?: string; drain?: { deadlineMs: number }; diskAvailableBytes?: number },
   deps: ManagedUpgradeRelayDeps = {},
 ): Promise<void> {
   const client = await (deps.connectServiceFn ?? connectService)(slockHome);
@@ -354,12 +354,32 @@ export async function requestServiceUpgradeStartViaIpc(
       trigger: "web",
       ...(params.targetVersion ? { targetVersion: params.targetVersion } : {}),
       ...(params.drain ? { drain: params.drain } : {}),
+      ...(params.diskAvailableBytes !== undefined ? { diskAvailableBytes: params.diskAvailableBytes } : {}),
     });
     if (result.status === "already-running" && result.upgradeId !== params.requestId) {
-      throw new Error(`UPGRADE_ALREADY_RUNNING: upgrade ${result.upgradeId} is already running`);
+      // #140: the running request rides on the error, for the daemon's
+      // `computer:upgrade:done` (the Server joins this request to it).
+      throw withComputerUpgradeAlreadyRunning(new Error(`UPGRADE_ALREADY_RUNNING: upgrade ${result.upgradeId} is already running`), {
+        runningRequestId: result.upgradeId,
+        ...(result.targetVersion ? { runningTargetVersion: result.targetVersion } : {}),
+      });
     }
   } finally {
     await client.close();
   }
 }
 
+
+/** #140: ask the service to download `targetVersion` ahead of time; resolves with what it did (it runs nothing). */
+export async function requestServiceUpgradePrefetchViaIpc(
+  slockHome: string,
+  params: { targetVersion: string; diskAvailableBytes: number | null },
+  deps: ManagedUpgradeRelayDeps = {},
+): Promise<import("@botiverse/raft-shared").ComputerUpgradePrefetchResult> {
+  const client = await (deps.connectServiceFn ?? connectService)(slockHome);
+  try {
+    return await client.request("upgrade-prefetch", params);
+  } finally {
+    await client.close();
+  }
+}

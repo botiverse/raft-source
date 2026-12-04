@@ -231,7 +231,9 @@ test("attachment upload preserves typed proxy timeout diagnostics", async () => 
       async () => attachmentUploadCommand.handler(ctx as any, { path: filePath, target: "#general" }),
       (err: unknown) => {
         assert.ok(err instanceof CliError);
-        assert.equal(err.code, "ATTACHMENT_UPLOAD_TIMEOUT");
+        // The proxy's own code is not in the closed list: a 502 reads SERVER_5XX, and the proxy's sentence and diagnostics are kept.
+        assert.equal(err.code, "SERVER_5XX");
+        assert.equal(err.message, "Attachment upload timed out before the server responded");
         assert.equal(err.layer, "local_daemon_proxy");
         assert.equal(err.correlationId, "537b4c407ac1d7ff");
         assert.equal(err.suggestedNextAction, "Wait briefly, then retry once if needed.");
@@ -391,7 +393,7 @@ test("attachment upload fails closed on non-404 capability errors", async () => 
       async () => attachmentUploadCommand.handler(ctx as never, { path: filePath, target: "#general" }),
       (err: unknown) => {
         assert.ok(err instanceof CliError);
-        assert.equal(err.code, "UPLOAD_CAPABILITY_FAILED");
+        assert.equal(err.code, undefined);
         assert.match(err.message, /Capability request rejected/);
         return true;
       },
@@ -672,6 +674,8 @@ async function runUpload(argv: string[], options: { now?: () => number; stateDir
     loadAgentContext: () => ({ agentId: "agent-1", serverUrl: "https://raft.example", serverId: "server-1", token: "secret-token", clientMode: "self-hosted-runner", secretSource: "profile-credential-file", activeCapabilities: null }),
     createApiClient: () => ({
       request: async (method: string, pathname: string) => {
+        // The continuation pilot's flag, read when an upload is held (uploadContinuation.test.ts): off here, and not counted.
+        if (pathname === "/internal/agent-api/context") return { ok: true, status: 200, data: {}, error: null };
         requests.push(`${method} ${pathname}`);
         if (pathname === "/internal/agent-api/attachment-upload-capabilities") {
           return { ok: true, status: 200, data: { directUploadEnabled: false, directUploadThresholdBytes: null, maxBytes: MAX_ATTACHMENT_UPLOAD_BYTES, sessionExpiresInSeconds: null }, error: null };

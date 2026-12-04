@@ -126,6 +126,13 @@ export async function readOarAccountUsage(input: {
   deps?: OarUsageReadDeps;
   /** An agent account folder's env (HOME, CODEX_HOME / CLAUDE_CONFIG_DIR), over the provider's own read env. Absent: the default account. */
   env?: Readonly<Record<string, string>>;
+  /**
+   * #oar-raft:#71 (OAR 0.137.0): opt into one-shot CLI print-mode usage reads
+   * (e.g. `agy -p "/usage"`). Passed only on explicit manual refreshes; omitted
+   * (`false`) on background/scheduled reads so print-mode CLIs never spawn
+   * subprocesses unprompted.
+   */
+  allowPrintMode?: boolean;
 }): Promise<RuntimeAccountUsageSnapshot> {
   const failure = (): RuntimeAccountUsageSnapshot =>
     projectOarAccountUsageFailure({
@@ -173,7 +180,19 @@ export async function readOarAccountUsage(input: {
   }
 
   try {
-    const installation = await probe();
+    // Antigravity (OAR 0.103 runs `agy models`, then `agy -p /usage`): in the
+    // environment its agents and its sign-in run in, so it reads the sign-in
+    // they use (agy keeps another one under SSH) and suppresses `agy.exe
+    // --bg-updater` on Windows (#proj-runtime:#120) during installation probe
+    // and usage reads alike.
+    const providerEnv = input.provider === "antigravity"
+      ? RUNTIME_AUTH_OAR_ENV.antigravity
+      : input.provider === "kimi"
+        ? KIMI_READ_ONLY_USAGE_ENV
+        : undefined;
+    const installation = input.provider === "antigravity" && providerEnv
+      ? await probe({ env: { ...providerEnv } })
+      : await probe();
     if (installation.kind !== "available") {
       // `not_found` and `unsupported` are both "no reading is obtainable here".
       return kimiSdkUsage ? readOnSdk() : project({ kind: "unsupported" });
@@ -193,14 +212,6 @@ export async function readOarAccountUsage(input: {
         }
       }
     }
-    // Antigravity (OAR 0.103 runs `agy models`, then `agy -p /usage`): in the
-    // environment its agents and its sign-in run in, so it reads the sign-in
-    // they use (agy keeps another one under SSH).
-    const providerEnv = input.provider === "antigravity"
-      ? RUNTIME_AUTH_OAR_ENV.antigravity
-      : input.provider === "kimi"
-        ? KIMI_READ_ONLY_USAGE_ENV
-        : undefined;
     const env = input.env ? { ...providerEnv, ...input.env } : providerEnv;
     const snapshot = await readUsage(installation, {
       ...(env ? { env } : {}),
@@ -208,6 +219,7 @@ export async function readOarAccountUsage(input: {
       // Raft polls: the count of limit resets is enough, without Codex's
       // per-read lookup of their details (OAR falls back on an older Codex).
       limitResetDetails: false,
+      ...(input.allowPrintMode === true ? { allowPrintMode: true } : {}),
     });
     return project(snapshot);
   } catch {
@@ -223,6 +235,8 @@ export type RuntimeAccountUsageReadRequest = {
   accountHomes?: readonly RuntimeAccountUsageAccountHome[];
   /** How many extra folders were read and dropped past the cap, for the refresh's trace and log. Counts only. */
   onFolders?: (counts: { folders: number; dropped: number }) => void;
+  /** #oar-raft:#71: true only on explicit manual refresh clicks; false/omitted on background refreshes. */
+  allowPrintMode?: boolean;
 };
 
 export type RuntimeAccountUsageCollector = (
@@ -253,23 +267,29 @@ export function createRuntimeAccountUsageCollector(input: {
   folderContext?: () => CredentialLocationContext;
 }): RuntimeAccountUsageCollector {
   const now = input.now ?? Date.now;
-  const read = (provider: RuntimeAccountUsageProvider, observedAtMs: number, folder?: { slot: string; env: Record<string, string> }) => readOarAccountUsage({
+  const read = (
+    provider: RuntimeAccountUsageProvider,
+    observedAtMs: number,
+    opts?: { folder?: { slot: string; env: Record<string, string> }; allowPrintMode?: boolean },
+  ) => readOarAccountUsage({
     provider,
-    localAccountSlot: folder?.slot ?? input.localAccountSlot,
+    localAccountSlot: opts?.folder?.slot ?? input.localAccountSlot,
     collectorVersion: input.collectorVersion,
     observedAtMs,
     ...(input.oar ? { deps: input.oar } : {}),
-    ...(folder ? { env: folder.env } : {}),
+    ...(opts?.folder ? { env: opts.folder.env } : {}),
+    ...(opts?.allowPrintMode === true ? { allowPrintMode: true } : {}),
   });
   return async (provider, request) => {
     const observedAtMs = now();
-    if (!request?.accountHomes || !isRuntimeAccountUsageFolderProvider(provider)) return read(provider, observedAtMs);
+    const allowPrintMode = request?.allowPrintMode === true;
+    if (!request?.accountHomes || !isRuntimeAccountUsageFolderProvider(provider)) return read(provider, observedAtMs, { allowPrintMode });
     const plan = planRuntimeAccountUsageFolders(provider, request.accountHomes, (input.folderContext ?? daemonAccountFolderContext)());
     request.onFolders?.({ folders: plan.folders.length, dropped: plan.dropped });
     const [base, folders] = await Promise.all([
-      read(provider, observedAtMs),
+      read(provider, observedAtMs, { allowPrintMode }),
       Promise.all(plan.folders.map(async (folder) => ({
-        snapshot: await read(provider, observedAtMs, { slot: folder.folder, env: folder.env }),
+        snapshot: await read(provider, observedAtMs, { folder: { slot: folder.folder, env: folder.env }, allowPrintMode }),
         agentIds: folder.agentIds,
       }))),
     ]);

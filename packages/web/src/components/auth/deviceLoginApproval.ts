@@ -20,13 +20,30 @@ type GrantRequester = { machineName: string | null; hostname: string | null; os:
 export type DeviceLoginGrant =
   | (GrantRequester & { kind: "computer_attach"; servers: AttachableServer[] })
   // The same server pick as an attach; the computer then adopts one of the
-  // person's own old daemons on that server.
-  | (GrantRequester & { kind: "computer_migrate"; servers: AttachableServer[] })
+  // person's own old daemons on that server. Bound to a handover
+  // (`raft-computer handover accept`, #599 PR B) it has `handover` instead of
+  // `servers`: the Computer that becomes this person's, or null when it is not
+  // being handed over to them (nothing to approve).
+  | (GrantRequester & { kind: "computer_migrate"; servers?: AttachableServer[]; handover?: HandoverGrant | null })
   // requestedAgentId is deliberately unused: the requester sets it, so it must
   // not steer which agent the approver picks.
   | (GrantRequester & { kind: "agent_key"; requestedAgentId: string | null; agents: KeyableAgent[] });
 
 export type GrantKind = DeviceLoginGrant["kind"];
+
+/** A handover-bound grant's Computer, as describe names it to its designee. */
+export type HandoverGrant = {
+  serverId: string;
+  serverName: string;
+  computerName: string;
+  /** Accepting also moves the machine row to this person (its registrant is the Attached by); absent from older servers. */
+  registrantMoves?: boolean;
+};
+
+/** A handover-bound grant: its Computer (null: not for this person); undefined for every other grant. */
+export function handoverOf(grant: DeviceLoginGrant | undefined): HandoverGrant | null | undefined {
+  return grant?.kind === "computer_migrate" && "handover" in grant ? grant.handover ?? null : undefined;
+}
 
 /** What `POST /auth/device/describe` answers for a code that can still be approved. */
 export type DeviceLoginRequest = {
@@ -55,9 +72,14 @@ export type DeviceLoginRequest = {
 export type GrantChoice = { id: string; label: string; detail: string; mono: boolean };
 
 export function grantChoices(grant: DeviceLoginGrant): GrantChoice[] {
+  const handover = handoverOf(grant);
+  if (handover !== undefined) {
+    // Nothing to choose but whether: the one row still has to be picked (never defaulted).
+    return handover ? [{ id: handover.serverId, label: handover.serverName, detail: handover.computerName, mono: false }] : [];
+  }
   if (grant.kind === "computer_attach" || grant.kind === "computer_migrate") {
     // DS › Switching servers: a server is its name and its address in Space Mono.
-    return grant.servers.map((server) => ({ id: server.id, label: server.name, detail: `/${server.slug}`, mono: true }));
+    return (grant.servers ?? []).map((server) => ({ id: server.id, label: server.name, detail: `/${server.slug}`, mono: true }));
   }
   return grant.agents.map((agent) => ({
     id: agent.id,
@@ -73,7 +95,13 @@ export function isKnownGrant(grant: DeviceLoginGrant | undefined): boolean {
 }
 
 /** What the approved screen says was granted (null: a legacy device session). */
-export type GrantOutcome = { kind: GrantKind; requesterName: string | null; pickedName: string };
+export type GrantOutcome = {
+  kind: GrantKind;
+  requesterName: string | null;
+  pickedName: string;
+  /** A handover's Computer: the approved screen says "handover", not "move". */
+  handoverComputerName?: string;
+};
 
 /** What a refused describe or approve call carries (axios error). */
 export type DeviceLoginFailure = { response?: { data?: { code?: string; error?: string; methods?: unknown } } };
@@ -94,6 +122,12 @@ export function normalizeUserCode(value: string): string {
 export function deviceLoginConfirmTitle(formatMessage: IntlShape["formatMessage"], grant: DeviceLoginGrant | undefined): string {
   if (!grant) return formatMessage({ id: "pages.deviceLogin.confirmTitle" });
   const name = grant.machineName;
+  const handover = handoverOf(grant);
+  if (handover !== undefined) {
+    return handover
+      ? formatMessage({ id: "pages.deviceLogin.handoverTitle" }, { computer: handover.computerName, server: handover.serverName })
+      : formatMessage({ id: "pages.deviceLogin.handoverNotYours" });
+  }
   if (grant.kind === "computer_migrate") {
     return name ? formatMessage({ id: "pages.deviceLogin.migrateTitle" }, { name }) : formatMessage({ id: "pages.deviceLogin.migrateTitleUnnamed" });
   }
@@ -106,6 +140,7 @@ export function deviceLoginConfirmTitle(formatMessage: IntlShape["formatMessage"
 /** The approve button's words, and its in-flight words. */
 export function deviceLoginApproveLabel(formatMessage: IntlShape["formatMessage"], grant: DeviceLoginGrant | undefined, approving: boolean): string {
   if (!grant) return formatMessage({ id: approving ? "pages.deviceLogin.approving" : "pages.deviceLogin.approve" });
+  if (handoverOf(grant) !== undefined) return formatMessage({ id: approving ? "pages.deviceLogin.movingToServer" : "pages.deviceLogin.takeOver" });
   if (grant.kind === "computer_migrate") return formatMessage({ id: approving ? "pages.deviceLogin.movingToServer" : "pages.deviceLogin.moveToServer" });
   if (grant.kind === "computer_attach") return formatMessage({ id: approving ? "pages.deviceLogin.addingToServer" : "pages.deviceLogin.addToServer" });
   return formatMessage({ id: approving ? "pages.deviceLogin.givingKey" : "pages.deviceLogin.giveKey" });

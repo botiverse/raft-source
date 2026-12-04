@@ -1,5 +1,4 @@
-import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
+import { dbTestEveryCase as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
@@ -28,11 +27,9 @@ const originalCredentialKey = process.env.SLOCK_MCP_CREDENTIAL_KEY;
 
 beforeEach(async () => {
   process.env.SLOCK_MCP_CREDENTIAL_KEY = Buffer.alloc(32, 9).toString("base64");
-  await openTestDatabase("pglite://");
 });
 
 afterEach(async () => {
-  await closeTestDatabase();
   if (originalCredentialKey === undefined) delete process.env.SLOCK_MCP_CREDENTIAL_KEY;
   else process.env.SLOCK_MCP_CREDENTIAL_KEY = originalCredentialKey;
 });
@@ -159,7 +156,7 @@ test("⭐ fail-closed: an App with no recorded creator reaches no Agent automati
     await assert.rejects(call(server.id, agent.id, legacy), { code: "managed_mcp_app_off" });
   }
   assert.deepEqual((await getMcpAppView(server.id, legacy.id, owner.id)).agentAccess,
-    { allAgents: false, agentIds: [], exceptAgentIds: [ownersAgent.id, membersAgent.id] });
+    { allAgents: false, agentIds: [], exceptAgentIds: [ownersAgent.id, membersAgent.id], switchableAgentIds: [ownersAgent.id, membersAgent.id] });
   // A person grants it to one Agent: only that one.
   await setManagedMcpAssignment({ serverId: server.id, userId: owner.id, agentId: membersAgent.id, mcpServerId: legacy.id, enabled: true });
   assert.deepEqual(await grantOf(server.id, membersAgent.id, legacy.id), { grant: "person", mode: "default" });
@@ -252,15 +249,15 @@ test("the App view names which listed Agents have the App, by the summary's rule
   const access = async (appId: string) => (await getMcpAppView(server.id, appId, member.id)).agentAccess;
 
   const byOwner = await app(owner.id, true);
-  assert.deepEqual(await access(byOwner.id), { allAgents: true, agentIds: [ownersAgent.id, membersAgent.id, third.id], exceptAgentIds: [] });
+  assert.deepEqual(await access(byOwner.id), { allAgents: true, agentIds: [ownersAgent.id, membersAgent.id, third.id], exceptAgentIds: [], switchableAgentIds: [membersAgent.id] });
   assert.equal((await getMcpAppView(server.id, byOwner.id, member.id)).agentsSummary.total, 4);
 
   await setManagedMcpAssignment({ serverId: server.id, userId: owner.id, agentId: membersAgent.id, mcpServerId: byOwner.id, enabled: false });
-  assert.deepEqual(await access(byOwner.id), { allAgents: false, agentIds: [ownersAgent.id, third.id], exceptAgentIds: [membersAgent.id] }, "revoked");
+  assert.deepEqual(await access(byOwner.id), { allAgents: false, agentIds: [ownersAgent.id, third.id], exceptAgentIds: [membersAgent.id], switchableAgentIds: [membersAgent.id] }, "revoked");
 
   // Automatic only for its creator's Agents: the owner's are excepted.
   const byMember = await app(member.id);
-  assert.deepEqual(await access(byMember.id), { allAgents: false, agentIds: [membersAgent.id], exceptAgentIds: [ownersAgent.id, third.id] });
+  assert.deepEqual(await access(byMember.id), { allAgents: false, agentIds: [membersAgent.id], exceptAgentIds: [ownersAgent.id, third.id], switchableAgentIds: [membersAgent.id] });
 });
 
 test("⭐ switching an OAuth App back on for an Agent pinned to a signed-in Connection works while the default is not signed in", async () => {

@@ -42,7 +42,14 @@ export function startNotificationRuntime(): () => void {
 
   const settings = () => useNotificationSettingsStore.getState();
   void settings().loadAccount();
-  stops.push(listenOnEverySocket(appSocketSource, "connect", () => { void settings().loadAccount(); }));
+  let connectedBefore = false;
+  stops.push(listenOnEverySocket(appSocketSource, "connect", () => {
+    const firstConnect = !connectedBefore;
+    connectedBefore = true;
+    // Initial mount already requested `/me/notification-settings`: coalesce if
+    // still in flight or skip when it just landed; reconnects always reload.
+    void settings().loadAccount(firstConnect ? { freshWithinMs: 15_000 } : undefined);
+  }));
 
   let serverId: string | null = null;
   const onServer = () => {

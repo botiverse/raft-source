@@ -1,5 +1,4 @@
-import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
+import { dbTestEveryCase as test } from "../test/integration/dbTest";
 /**
  * task #138 criteria re-run, on the v1 HARDCODED built-in arrangement.
  *
@@ -34,15 +33,10 @@ function firstNotificationClass(app: (typeof BUILT_IN_RAP_APPS)[number]): string
   return classes[0];
 }
 
-afterEach(async () => {
-  await closeTestDatabase();
-});
-
 let seedCounter = 0;
 async function seed() {
   seedCounter += 1;
   const suffix = String(700 + seedCounter);
-  await openTestDatabase("pglite://");
   const db = getDb();
   const [owner] = await db.insert(users).values({
     id: `10000000-0000-4000-8000-${suffix.padStart(12, "0")}`,

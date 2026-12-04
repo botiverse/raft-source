@@ -6,19 +6,27 @@ import {
   appNotificationEventRequiredGroups,
   currentDate,
   isAppInstallationNotificationEvent,
+  knownAppNotificationGroups,
   type AppInstallationNotificationEvent,
   type AppNotificationEvent,
   type AppNotificationGroup,
 } from "@botiverse/raft-shared";
-import { and, eq, inArray, isNull, ne } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull, ne, sql } from "drizzle-orm";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import {
   oauthAppInstallationTokens,
+  oauthAppLinkPreviews,
   oauthAppPermissionRevisions,
   oauthClientInstalls,
   oauthClients,
 } from "../db/schema";
-import { assertAppPermissionsMatch, currentAppPermissionSet, type ExpectedAppPermissions } from "./appPermissionExpectation";
+import {
+  actionEndpointToApprove,
+  approveUpdateActionEndpoint,
+  assertAppPermissionsMatch,
+  currentAppPermissionSet,
+  type ExpectedAppPermissions,
+} from "./appPermissionExpectation";
 import { ensureCurrentTextRevision } from "./appPromptTextService";
 import { ensureLocalAppSourceInstallation } from "./appSourceInstallationService";
 import * as integrationAuditService from "./integrationAuditService";
@@ -62,6 +70,63 @@ export function groupGatedSubscriptions(subscribedEvents: readonly string[]): Ap
 
 export class AppOutboundPermissionError extends Error {}
 
+/**
+ * The Server's own basic-info events (#proj-apps:#98, Tenny 0530a2c3 and
+ * 53bc0962, Warden 7600ffe0 and e47da53c). An App in account mode may declare
+ * and subscribe to them without `server`; without it, each delivery also
+ * needs accountModeServerInfoEligible (appOutboundProjectionService) at send
+ * time, and carries nothing beyond the basic-info whitelist (no provenance).
+ * Only `server.plan_changed`: the plan tier is in the whitelist, `config` is
+ * not, so `server.config_updated` stays under `server` until an event reports
+ * a whitelisted field (name, slug, avatar) changing. Member events and the
+ * member list stay under `server`.
+ */
+export const ACCOUNT_MODE_SERVER_INFO_EVENTS: readonly AppOutboundEventType[] = ["server.plan_changed"];
+
+/**
+ * #proj-apps:#98 (Tenny 778a02c7, Warden dd8a2cc7/fa6881f7): the membership
+ * events an App in account mode may declare and subscribe to without
+ * `server`. An installation without `server` then gets them only about the
+ * person who signed in to the App for every Server, never about anyone else
+ * (appOwnMemberEvents). With `server` they are ordinary events.
+ */
+export const APP_OWN_MEMBER_EVENTS = [
+  "server.member_added",
+  "server.member_removed",
+  "server.member_role_changed",
+] as const satisfies readonly AppOutboundEventType[];
+export type AppOwnMemberEventType = (typeof APP_OWN_MEMBER_EVENTS)[number];
+
+export function isAppOwnMemberEvent(event: string): event is AppOwnMemberEventType {
+  return (APP_OWN_MEMBER_EVENTS as readonly string[]).includes(event);
+}
+
+/**
+ * Whether an App may reach this Server's basic info without `server` at all:
+ * account mode, and a third-party App or a server-local App on its own Server
+ * (the scope renderEventSubject gives an account-mode login's `sub`). The
+ * same scope admits the signed-in person's own membership events.
+ */
+export function accountModeServerInfoInScope(
+  client: { loginMode: string; appType: string; serverId: string },
+  serverId: string,
+): boolean {
+  return client.loginMode === "account" && (client.appType === "third_party_global" || client.serverId === serverId);
+}
+
+/**
+ * The groups an event needs: its registry groups, or none for a basic-info
+ * event or an own membership event when the App is in account-mode scope
+ * (accountModeServerInfoInScope). Without `server`, delivery still narrows
+ * each: basic info to accountModeServerInfoEligible, membership events to the
+ * signed-in person's own (appOwnMemberEvents).
+ */
+function eventGroupsNeeded(event: AppOutboundEventType, serverInfoWithoutServer: boolean): readonly AppOutboundGroup[] {
+  return serverInfoWithoutServer && (ACCOUNT_MODE_SERVER_INFO_EVENTS.includes(event) || isAppOwnMemberEvent(event))
+    ? []
+    : APP_OUTBOUND_EVENT_GROUPS[event];
+}
+
 function normalizeStringSet(raw: unknown, allowed: Set<string>, label: string): string[] {
   if (!Array.isArray(raw)) throw new AppOutboundPermissionError(`${label} must be an array`);
   const result = new Set<string>();
@@ -92,15 +157,16 @@ function sameSet(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index]);
 }
 
+/** `accountMode`: the App's login mode is account (ACCOUNT_MODE_SERVER_INFO_EVENTS and APP_OWN_MEMBER_EVENTS need no group then). */
 export function normalizeAppOutboundPermissionRequest(input: {
   groups: unknown;
   events: unknown;
-}): { groups: AppOutboundGroup[]; events: AppOutboundEventType[] } {
+}, accountMode = false): { groups: AppOutboundGroup[]; events: AppOutboundEventType[] } {
   const groups = normalizeStringSet(input.groups, GROUP_SET, "group") as AppOutboundGroup[];
   const events = normalizeStringSet(input.events, EVENT_SET, "event") as AppOutboundEventType[];
   const groupSet = new Set(groups);
   for (const event of events) {
-    const missing = APP_OUTBOUND_EVENT_GROUPS[event].find((group) => !groupSet.has(group));
+    const missing = eventGroupsNeeded(event, accountMode).find((group) => !groupSet.has(group));
     if (missing) {
       throw new AppOutboundPermissionError(`Event ${event} requires group ${missing}`);
     }
@@ -108,11 +174,19 @@ export function normalizeAppOutboundPermissionRequest(input: {
   return { groups, events };
 }
 
+/**
+ * `serverInfoWithoutServer`: accountModeServerInfoInScope for this
+ * installation. It only adds ACCOUNT_MODE_SERVER_INFO_EVENTS and
+ * APP_OWN_MEMBER_EVENTS to the events; groups never change. Delivery of those
+ * without `server` still needs accountModeServerInfoEligible or, for
+ * membership events, the signed-in person's own (appOwnMemberEvents).
+ */
 export function computeEffectiveAppOutboundAuthority(input: {
   currentGroups: readonly string[];
   currentEvents: readonly string[];
   approvedGroups: readonly string[];
   subscribedEvents: readonly string[];
+  serverInfoWithoutServer?: boolean;
 }): { groups: AppOutboundGroup[]; events: AppOutboundEventType[] } {
   const groups = intersect(
     intersect(input.currentGroups, input.approvedGroups),
@@ -120,7 +194,7 @@ export function computeEffectiveAppOutboundAuthority(input: {
   ) as AppOutboundGroup[];
   const groupSet = new Set(groups);
   const allowedByGroups = (Object.keys(APP_OUTBOUND_EVENT_GROUPS) as AppOutboundEventType[])
-    .filter((event) => APP_OUTBOUND_EVENT_GROUPS[event].every((group) => groupSet.has(group)));
+    .filter((event) => eventGroupsNeeded(event, input.serverInfoWithoutServer ?? false).every((group) => groupSet.has(group)));
   const events = intersect(
     intersect(input.currentEvents, input.subscribedEvents),
     allowedByGroups,
@@ -134,11 +208,15 @@ async function revokeInstallationTokens(
   now: Date,
 ) {
   if (installationIds.length === 0) return;
+  // Already-expired rows cannot authenticate (verifyAppInstallationCredential
+  // checks expires_at > now); skipping them avoids updating historical rows and
+  // uses idx_oauth_app_installation_tokens_installation(installation_id, expires_at).
   await executor.update(oauthAppInstallationTokens)
     .set({ revokedAt: now })
     .where(and(
       inArray(oauthAppInstallationTokens.installationId, [...installationIds]),
       isNull(oauthAppInstallationTokens.revokedAt),
+      gt(oauthAppInstallationTokens.expiresAt, now),
     ));
 }
 
@@ -148,11 +226,14 @@ export async function createAppOutboundPermissionRevision(input: {
   groups: unknown;
   events: unknown;
 }, dbOrTx: ReturnType<typeof getDb> = getDb()) {
-  const requested = normalizeAppOutboundPermissionRequest(input);
+  // Unknown values fail before any read; event-to-group requirements once the
+  // App's login mode is known.
+  normalizeAppOutboundPermissionRequest(input, true);
   return dbOrTx.transaction(async (tx) => {
     const [client] = await tx.select({
       id: oauthClients.id,
       serverId: oauthClients.serverId,
+      loginMode: oauthClients.loginMode,
       clientKey: oauthClients.clientId,
       appType: oauthClients.appType,
       publishStatus: oauthClients.publishStatus,
@@ -167,6 +248,7 @@ export async function createAppOutboundPermissionRevision(input: {
       .limit(1)
       .for("update");
     if (!client) return null;
+    const requested = normalizeAppOutboundPermissionRequest(input, client.loginMode === "account");
     if (
       requested.groups.includes(APP_AGENT_REMINDER_WRITE_GROUP)
       && !await isApprovedOfficialAppClient(client.id, tx)
@@ -174,7 +256,9 @@ export async function createAppOutboundPermissionRevision(input: {
       throw new AppOutboundPermissionError(`Group ${APP_AGENT_REMINDER_WRITE_GROUP} is only grantable to official apps`);
     }
 
-    const priorGroups = [...client.currentGroups].sort();
+    // A stored name that is no group any more (knownAppNotificationGroups) is
+    // not part of the App's current set: dropping it contracts nothing.
+    const priorGroups = knownAppNotificationGroups(client.currentGroups).sort();
     const priorEvents = [...client.currentEvents].sort();
     const survivingGroups = intersect(priorGroups, requested.groups);
     const survivingEvents = intersect(priorEvents, requested.events);
@@ -255,7 +339,7 @@ export async function createAppOutboundPermissionRevision(input: {
       ));
       const changedSourceInstallIds: string[] = [];
       for (const installation of sourceInstalls) {
-        const groupsChanged = !sameSet([...installation.approvedGroups].sort(), currentGroups);
+        const groupsChanged = !sameSet(knownAppNotificationGroups(installation.approvedGroups).sort(), currentGroups);
         const subscribedEvents = [...currentEvents, ...installationEventSubscriptions(installation.subscribedEvents)].sort();
         const eventsChanged = !sameSet([...installation.subscribedEvents].sort(), subscribedEvents);
         await tx.update(oauthClientInstalls).set({
@@ -311,15 +395,27 @@ export async function updateAppInstallationGrant(input: {
    * revision for this Server (task #4); without one, the text is untouched.
    */
   expected: ExpectedAppPermissions;
+  /**
+   * `expected_action_endpoint`, the card-button endpoint the admin was shown
+   * (absent or null: none sent, the allow is left as it is). Sent while the
+   * App changed the endpoint this installation allowed (`endpoint_changed`),
+   * approving re-allows exactly it (RFC 076 §17, #wg-apps-ux:#16); in any
+   * other state it is only checked.
+   */
+  expectedActionEndpoint?: string | null;
 }, dbOrTx: ReturnType<typeof getDb> = getDb()) {
   return dbOrTx.transaction(async (tx) => {
     const [row] = await tx.select({
       installation: oauthClientInstalls,
       clientKey: oauthClients.clientId,
+      enabled: oauthClients.enabled,
+      appType: oauthClients.appType,
       currentRevisionId: oauthClients.outboundCurrentRevisionId,
       currentGroups: oauthClients.outboundCurrentGroups,
       currentEvents: oauthClients.outboundCurrentEvents,
       allowedScopes: oauthClients.allowedScopes,
+      loginMode: oauthClients.loginMode,
+      clientServerId: oauthClients.serverId,
     }).from(oauthClientInstalls)
       .innerJoin(oauthClients, eq(oauthClients.id, oauthClientInstalls.clientId))
       .where(and(
@@ -333,13 +429,39 @@ export async function updateAppInstallationGrant(input: {
     // applies to apps that declare no outbound permissions too (task #2). The
     // row lock above holds the app row, so a developer edit can't slip in
     // between this check and the write.
+    // What is approved is the App's current set as it reads now: a stored name
+    // that is no group any more (knownAppNotificationGroups) is left out.
+    const currentGroups = knownAppNotificationGroups(row.currentGroups);
     const text = await ensureCurrentTextRevision(tx, row.installation.clientId);
     const current = {
-      ...currentAppPermissionSet({ allowedScopes: row.allowedScopes, outboundCurrentGroups: row.currentGroups }),
+      ...currentAppPermissionSet({ allowedScopes: row.allowedScopes, outboundCurrentGroups: currentGroups }),
       textRevisionId: text.revisionId,
       text: text.text,
+      actionEndpoint: await lockApproveUpdateActionEndpoint(tx, row),
     };
     assertAppPermissionsMatch(input.expected, current);
+    const allowEndpoint = actionEndpointToApprove(input.expectedActionEndpoint ?? null, current);
+    if (allowEndpoint !== null) {
+      // The only re-allow of a changed endpoint (allowCardButtons refuses it,
+      // approve_update_required): the same write and audit as its first
+      // allow, in this transaction.
+      await tx.update(oauthClientInstalls).set({
+        allowedActionEndpoint: allowEndpoint,
+        lastAllowedActionEndpoint: allowEndpoint,
+        actionsAllowedAt: sql`clock_timestamp()`,
+        updatedAt: sql`clock_timestamp()`,
+      }).where(eq(oauthClientInstalls.id, row.installation.id));
+      await integrationAuditService.recordIntegrationAuditEvent({
+        serverId: row.installation.serverId,
+        clientId: row.installation.clientId,
+        eventType: "app.link_card_actions_allowed",
+        outcome: "success",
+        source: "web",
+        actor: { type: "human", id: input.actorUserId },
+        target: { type: "app", id: row.installation.clientId },
+        metadata: { clientKey: row.clientKey, actionEndpoint: allowEndpoint },
+      }, tx);
+    }
     // Each path below writes the grant; sent once this commits.
     announcePermissionUpdatesChanged([row.installation.serverId]);
     const approvedScopes = current.scopes;
@@ -372,19 +494,23 @@ export async function updateAppInstallationGrant(input: {
       return scopesOnly;
     }
 
+    const serverInfoWithoutServer = accountModeServerInfoInScope(
+      { loginMode: row.loginMode, appType: row.appType, serverId: row.clientServerId },
+      row.installation.serverId,
+    );
     const nextSubscriptions = [
       ...intersect(
         row.installation.subscribedEvents,
         (Object.keys(APP_OUTBOUND_EVENT_GROUPS) as AppOutboundEventType[]).filter((event) => (
           row.currentEvents.includes(event)
-          && APP_OUTBOUND_EVENT_GROUPS[event].every((group) => row.currentGroups.includes(group))
+          && eventGroupsNeeded(event, serverInfoWithoutServer).every((group) => currentGroups.includes(group))
         )),
       ),
       ...installationEventSubscriptions(row.installation.subscribedEvents),
     ].sort();
     const groupsChanged = !sameSet(
-      [...row.installation.approvedGroups].sort(),
-      [...row.currentGroups].sort(),
+      knownAppNotificationGroups(row.installation.approvedGroups).sort(),
+      [...currentGroups].sort(),
     );
     const nextGrantRevision = groupsChanged
       ? row.installation.grantRevision + 1
@@ -393,7 +519,7 @@ export async function updateAppInstallationGrant(input: {
     const now = currentDate();
     const [updated] = await tx.update(oauthClientInstalls).set({
       approvedRequestRevisionId: row.currentRevisionId,
-      approvedGroups: row.currentGroups,
+      approvedGroups: currentGroups,
       approvedScopes,
       ...textConfirmation,
       subscribedEvents: nextSubscriptions,
@@ -418,11 +544,38 @@ export async function updateAppInstallationGrant(input: {
         clientKey: row.clientKey,
         installationId: row.installation.id,
         grantRevision: nextGrantRevision,
-        groupCount: row.currentGroups.length,
+        groupCount: currentGroups.length,
         approvedScopes,
       },
     }, tx);
     return updated;
+  });
+}
+
+/**
+ * The card-button endpoint as Approve update shows it
+ * (approveUpdateActionEndpoint), decided on the same terms as
+ * appPermissionUpdateInstallRows: an enabled third_party_global App that is
+ * not an approved official one. The registration (FOR SHARE) and the official
+ * registry entry (FOR SHARE, as allowCardButtons) hold still until the grant
+ * commits, so what is allowed is what was checked.
+ */
+async function lockApproveUpdateActionEndpoint(
+  tx: DatabaseExecutor,
+  row: { installation: { clientId: string; allowedActionEndpoint: string | null }; enabled: boolean; appType: string },
+) {
+  const clientId = row.installation.clientId;
+  const [registration] = await tx.select({ live: oauthAppLinkPreviews.actionEndpoint, pending: oauthAppLinkPreviews.pendingActionEndpoint })
+    .from(oauthAppLinkPreviews)
+    .where(eq(oauthAppLinkPreviews.clientId, clientId))
+    .for("share");
+  const listed = row.enabled && row.appType === "third_party_global";
+  const official = listed && registration?.live != null && await isApprovedOfficialAppClient(clientId, tx, { forShare: true });
+  return approveUpdateActionEndpoint({
+    live: registration?.live ?? null,
+    pending: registration?.pending ?? null,
+    allowed: row.installation.allowedActionEndpoint,
+    allowApplies: listed && !official,
   });
 }
 
@@ -434,7 +587,8 @@ export async function updateAppInstallationSubscriptions(input: {
 }, dbOrTx: ReturnType<typeof getDb> = getDb()) {
   // The installation's own events (installation.bot_changed) need no
   // declaration and no installer-approved group; every other event stays
-  // within the installation's effective authority.
+  // within the installation's effective authority (for an account-mode App
+  // in scope, basic-info and own membership events need no group).
   const subscribedEvents = normalizeStringSet(input.subscribedEvents, SUBSCRIBABLE_EVENT_SET, "event");
   return dbOrTx.transaction(async (tx) => {
     const [row] = await tx.select({
@@ -442,6 +596,9 @@ export async function updateAppInstallationSubscriptions(input: {
       clientKey: oauthClients.clientId,
       currentGroups: oauthClients.outboundCurrentGroups,
       currentEvents: oauthClients.outboundCurrentEvents,
+      loginMode: oauthClients.loginMode,
+      appType: oauthClients.appType,
+      clientServerId: oauthClients.serverId,
     }).from(oauthClientInstalls)
       .innerJoin(oauthClients, eq(oauthClients.id, oauthClientInstalls.clientId))
       .where(and(
@@ -458,6 +615,10 @@ export async function updateAppInstallationSubscriptions(input: {
       currentEvents: row.currentEvents,
       approvedGroups: row.installation.approvedGroups,
       subscribedEvents: row.currentEvents,
+      serverInfoWithoutServer: accountModeServerInfoInScope(
+        { loginMode: row.loginMode, appType: row.appType, serverId: row.clientServerId },
+        row.installation.serverId,
+      ),
     });
     if (difference(groupGatedSubscriptions(subscribedEvents), effectiveWithoutSubscription.events).length > 0) {
       throw new AppOutboundPermissionError("Subscription exceeds approved event authority");

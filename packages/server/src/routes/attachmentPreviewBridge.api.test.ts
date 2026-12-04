@@ -94,8 +94,11 @@ test("html-preview appends the inert measurement bridge; download stays byte-ide
     assert.equal(body, html + ATTACHMENT_PREVIEW_BRIDGE_SCRIPT, "original bytes streamed unmodified, script appended");
 
     // The bridge is preview-only: the download/serve route returns the
-    // original object byte-identical.
-    const downloadRes = await fetch(`${baseUrl}/api/attachments/${attachment.id}?serverId=${server.id}&token=${accessToken}`);
+    // original object byte-identical (authenticated via the minted single-attachment downloadToken).
+    const downloadUrlRes = await fetch(`${baseUrl}/api/attachments/${attachment.id}/url`, { headers });
+    assert.equal(downloadUrlRes.status, 200, await downloadUrlRes.clone().text());
+    const { url: downloadUrl } = (await downloadUrlRes.json()) as { url: string };
+    const downloadRes = await fetch(downloadUrl);
     assert.equal(downloadRes.status, 200, await downloadRes.clone().text());
     assert.equal(await downloadRes.text(), html, "download must stay byte-identical to the stored object");
   } finally {

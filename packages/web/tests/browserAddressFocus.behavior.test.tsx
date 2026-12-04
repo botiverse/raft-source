@@ -3,8 +3,8 @@
 // Needs a DOM: run with RAFT_WEB_TEST_DOM=1.
 import "./helpers/domSetup";
 import { act } from "react";
-import { cleanup, render, screen } from "@testing-library/react";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { DesktopWebPreviewTabsBridge } from "@botiverse/raft-shared";
 
 import { TestIntlProvider } from "./helpers/intl";
@@ -63,4 +63,30 @@ it("asks only its own conversation's address bar: another conversation's, mounte
   // And a new tab in one browser does not open the other's field.
   command("new-tab");
   expect(screen.getByTestId("other-bar").querySelector("input")).toBeNull();
+});
+
+it("keeps Refresh and Open in browser enabled via askedUrl when url is null before first commit", () => {
+  cleanup();
+  const reload = vi.fn();
+  const opened: string[] = [];
+  const realOpen = window.open;
+  window.open = ((url?: string | URL) => { opened.push(String(url)); return null; }) as typeof window.open;
+  try {
+    const askedUrl = "https://stamp.build/github/org/repo/pull/1";
+    const localBridge = { back: vi.fn(), forward: vi.fn(), reload } as unknown as DesktopWebPreviewTabsBridge;
+    const tab = {
+      id: "t1", url: null, askedUrl, navigation: 1, title: "", canGoBack: false, canGoForward: false, loading: false, blocked: null, blockedDismissedAt: 0,
+    };
+    render(<TestIntlProvider><BrowserAddressBar bridge={localBridge} conversationId={conversation} tab={tab} /></TestIntlProvider>);
+    const refreshButton = screen.getByTestId("web-preview-refresh") as HTMLButtonElement;
+    const openButton = screen.getByTestId("web-preview-open-tab") as HTMLButtonElement;
+    expect(refreshButton.disabled).toBe(false);
+    expect(openButton.disabled).toBe(false);
+    fireEvent.click(refreshButton);
+    expect(reload).toHaveBeenCalledWith("t1");
+    fireEvent.click(openButton);
+    expect(opened).toEqual([askedUrl]);
+  } finally {
+    window.open = realOpen;
+  }
 });

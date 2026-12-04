@@ -1,10 +1,12 @@
+import { Lock } from "lucide-react";
+import type { AgentConversationSide } from "../../features/channel/AgentConversationHeading";
 import { useAgentStore } from "../../store/agentStore";
 import AvatarSlot from "../ui/AvatarSlot";
 import type { AvatarContext } from "../ui/AvatarSlot";
 import { AgentLoungeIcon } from "./agentLounge";
 
 /**
- * The Lounge mark's box in the avatar's corner, per avatar size. Drawn like
+ * A mark's box in the avatar's corner, per avatar size, on `fill`. Drawn like
  * the DS corner badge that holds one icon (raft-ui InboxItemLeadingBadge: an
  * ink-edged square on `info-soft`, ringed with the surface), sized so the
  * glyph still reads on the sidebar's 19px face: a status light shrinks to a
@@ -12,9 +14,9 @@ import { AgentLoungeIcon } from "./agentLounge";
  * thing (DS Avatar › The corner): a Lounge's face carries this mark and no
  * presence light.
  */
-const LOUNGE_BADGE_CLASS = [
+const cornerMarkClass = (fill: string) => [
   "items-center justify-center rounded-[3px] border border-sticker-ink",
-  "bg-layer-canvas bg-[linear-gradient(var(--info-soft),var(--info-soft))] text-foreground",
+  fill,
   "outline-2 outline-solid outline-layer-canvas",
   "[&_svg]:shrink-0",
   // 99: 24px, glyph 16
@@ -32,6 +34,11 @@ const LOUNGE_BADGE_CLASS = [
   "group-data-[size=3xs]/avatar:size-[9px] group-data-[size=3xs]/avatar:right-[-2px] group-data-[size=3xs]/avatar:bottom-[-2px] group-data-[size=3xs]/avatar:[&_svg]:size-1.5",
 ].join(" ");
 
+/** The Lounge mark: `info-soft` over the surface. */
+const LOUNGE_BADGE_CLASS = cornerMarkClass("bg-layer-canvas bg-[linear-gradient(var(--info-soft),var(--info-soft))] text-foreground");
+/** The private mark, a lock: the neutral sunken tile over the surface. Only beside the Lounge mark (AgentConversationAvatar). */
+const PRIVATE_BADGE_CLASS = cornerMarkClass("bg-layer-canvas bg-[linear-gradient(var(--fill-muted),var(--fill-muted))] text-foreground");
+
 /** The Lounge's glyph inside its corner mark: a heavier stroke, so it holds at 8px. */
 function LoungeBadgeGlyph() {
   return (
@@ -48,8 +55,9 @@ function LoungeBadgeGlyph() {
  * The face is decorative: the row or header around it carries the name
  * ("{Name}'s Lounge"), so its accessible name is unchanged.
  */
-export function LoungeAvatar({ agentId, context, className }: {
+export function LoungeAvatar({ agentId, fallbackAvatarUrl, context, className }: {
   agentId: string | null | undefined;
+  fallbackAvatarUrl?: string | null;
   context: AvatarContext;
   className?: string;
 }) {
@@ -60,10 +68,38 @@ export function LoungeAvatar({ agentId, context, className }: {
     <AvatarSlot
       context={context}
       type="agent"
-      agentAvatarUrl={avatarUrl}
+      agentAvatarUrl={avatarUrl ?? fallbackAvatarUrl ?? null}
       badge={<LoungeBadgeGlyph />}
       badgeClassName={LOUNGE_BADGE_CLASS}
       className={className}
+    />
+  );
+}
+
+/**
+ * An agent's face in the head of its Lounge and of your private DM with it,
+ * where the face is the button that goes from one to the other
+ * (AgentConversationMenu): the corner mark says which of the two is open, the
+ * Lounge's mark or a lock (the other one's unread is the button's count
+ * sticker). Decorative: the button around it carries the name.
+ */
+export function AgentConversationAvatar({ agentId, side, context }: {
+  agentId: string;
+  side: AgentConversationSide;
+  context: AvatarContext;
+}) {
+  const avatarUrl = useAgentStore((s) => s.agents.find((agent) => agent.id === agentId)?.avatarUrl ?? null);
+  return (
+    <AvatarSlot
+      context={context}
+      type="agent"
+      agentAvatarUrl={avatarUrl}
+      badge={(
+        <span className="flex items-center justify-center" aria-hidden="true" data-testid="agent-conversation-avatar-mark" data-side={side}>
+          {side === "lounge" ? <AgentLoungeIcon strokeWidth={3} /> : <Lock strokeWidth={3} />}
+        </span>
+      )}
+      badgeClassName={side === "lounge" ? LOUNGE_BADGE_CLASS : PRIVATE_BADGE_CLASS}
     />
   );
 }

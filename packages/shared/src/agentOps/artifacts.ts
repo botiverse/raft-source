@@ -987,6 +987,7 @@ export function artifactCommentImageUploadFailure(
     const failure = reviewUploadFailure({ ...said, message }, input.reviewComment);
     return text === null ? restyleDefaultNextAction(failure, style) : failure;
   }
+  // refusal-ok: a 404 without an Artifacts code is a Server without the route (no code, `unsupported_capability`, or its catch-all's): both shapes read the same.
   if (status === 404) {
     const text = formatArtifactCommentImagesUnsupported(style, { reviewing: input.reviewComment !== undefined });
     return failureOutcome({ ...base, message: text.message, nextAction: text.nextAction });
@@ -1132,6 +1133,7 @@ function reviewFailureFrom(
 ): RaftFailure {
   const error = result.error;
   // A Server without the route (from before S8): say so, not "check the target".
+  // refusal-ok: a 404 without an Artifacts code (no code, `unsupported_capability`, or its catch-all's) is a missing route.
   if (error.kind === "http" && error.status === 404 && !(typeof error.errorCode === "string" && ARTIFACT_CODES.has(error.errorCode))) {
     const text = formatArtifactError("REVIEWS_NOT_AVAILABLE", input, style);
     return failureOutcome({ ...opErrorFromClientError(error, result.status), message: text.message, nextAction: text.nextAction, serverCode: "REVIEWS_NOT_AVAILABLE" });
@@ -1359,6 +1361,7 @@ async function setSettled(
     const input: ArtifactErrorInput = { artifact: ref.value, settling: { unsettle: !settle } };
     const error = result.error;
     // A Server from before Settled has no such route: say so, not "check the artifact".
+    // refusal-ok: a 404 without an Artifacts code (no code, `unsupported_capability`, or its catch-all's) is a missing route.
     if (error.kind === "http" && error.status === 404 && !(typeof error.errorCode === "string" && ARTIFACT_CODES.has(error.errorCode))) {
       const text = formatArtifactError("SETTLED_NOT_AVAILABLE", input, style);
       return failureOutcome({ ...opErrorFromClientError(error, result.status), message: text.message, nextAction: text.nextAction, serverCode: "SETTLED_NOT_AVAILABLE" });

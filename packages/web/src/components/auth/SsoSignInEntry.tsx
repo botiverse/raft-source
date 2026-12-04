@@ -1,11 +1,16 @@
 import { useCallback, useState } from "react";
 import { useIntl } from "react-intl";
+import { Building } from "lucide-react";
 import { Button } from "@botiverse/raft-ui";
 import api from "../../api/client";
 import { getCurrentReturnTo } from "../../utils/socialAuth";
 import { ssoStartUrlWithReturnTo } from "../../utils/ssoSignIn";
 import Banner from "../ui/Banner";
 import { isValidEmailFormat } from "./authErrors";
+import { SignInMethodButton } from "./SignInMethodButton";
+
+// The organization's sign-in; the key is a passkey's. The provider logos' 20px.
+const SSO_ICON = <Building aria-hidden="true" className="size-5" />;
 
 type SsoConnectionChoice = { displayName: string; startUrl: string };
 
@@ -55,10 +60,11 @@ export function SsoSignInEntry({ email, onInvalidEmail, disabled }: {
   }, [email, go, onInvalidEmail]);
 
   return (
-    <div className="mt-3 stack-y-3">
-      <Button type="button" variant="outline" size="xl" className="w-full" disabled={disabled || busy} onClick={handleContinue}>
+    // The providers' own 8px (SocialProviderSection): one list of ways to sign in.
+    <div className="mt-2 stack-y-3">
+      <SignInMethodButton icon={SSO_ICON} disabled={disabled || busy} onClick={handleContinue}>
         {formatMessage({ id: "auth.sso.continue" })}
-      </Button>
+      </SignInMethodButton>
       {notice && (
         <Banner intent="info">
           {formatMessage({ id: notice === "none" ? "auth.sso.noneForEmail" : "auth.sso.lookupFailed" })}

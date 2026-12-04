@@ -1,5 +1,4 @@
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { and, eq, inArray } from "drizzle-orm";
 
@@ -160,7 +159,6 @@ async function mentionIntoThread(
 
 afterEach(async () => {
   __resetMessageServiceDepsForTests();
-  await closeTestDatabase();
 });
 
 test("control: a thread mention delivers to the mentioned agent at all", async ({ db: database }) => {

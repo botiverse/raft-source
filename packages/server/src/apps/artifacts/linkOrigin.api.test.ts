@@ -24,7 +24,7 @@ import { referencesOfSource } from "../../services/objectReferences";
 import { createApiTest } from "../../test/integration/apiTest";
 import type { createSeed } from "../../test/integration/seed";
 import { __setArtifactR2StoreForTests, r2KeyOf, type ArtifactR2Store } from "./blobStore";
-import { artifactBlobs, artifactItems, artifactVersionFiles, artifactVersions } from "./schema";
+import { artifactBlobs, artifactItems, artifactReadPositions, artifactSubscriptions, artifactVersionFiles, artifactVersions } from "./schema";
 
 const test = createApiTest();
 
@@ -196,4 +196,140 @@ test("a sent message's links are its object_references (source `message`, #proj-
   assert.deepEqual(await targets(inCode), []);
   const plain = await post(app, world.who.owner, world.team.id, "nothing linked");
   assert.deepEqual(await targets(plain), []);
+});
+
+test("link auto-follow (#386): linking an Artifact in chat auto-subscribes directly involved humans who can see and take part in it, leaves read positions untouched, and respects prior unfollow", async ({ app, seed }) => {
+  const world = await seedWorld(seed);
+  const { and } = await import("drizzle-orm");
+  const { createAgent } = await import("../../services/agentService");
+  const { addAgent, findOrCreateDM } = await import("../../services/channelService");
+  const { AGENT_API_KEY_HMAC_SECRET_ENV, mintAgentCredential } = await import("../../services/agentCredentialService");
+  const { tasks } = await import("../../db/schema");
+  const { createTaskConversationsInTransaction } = await import("../../services/taskConversationService");
+  vi.stubEnv(AGENT_API_KEY_HMAC_SECRET_ENV, "artifact-link-origin-tests-hmac-secret-0123456789");
+
+  const outsider = await seed.human();
+  const { addMember } = await import("../../services/serverService");
+  await addMember(world.server.id, outsider.id);
+  await addHuman(world.open.id, outsider.id);
+
+  const followersOf = async (itemId: string) =>
+    (await getDb().select().from(artifactSubscriptions).where(and(eq(artifactSubscriptions.itemId, itemId), eq(artifactSubscriptions.actorType, "user"))))
+      .filter((row) => row.unsubscribedAt === null)
+      .map((row) => row.actorId)
+      .sort();
+
+  // 1. Human posts link in #open mentioning `@reader` and `@outsider` on an Artifact with existing history (`lastPosition = 5`):
+  //    `world.page` lives in private `#team`, so `owner` and `@reader` see it and auto-follow with read_positions set to `lastPosition = 5`
+  //    (0 old comments/versions unread!), while `@outsider` cannot see `#team` and is NOT subscribed.
+  await getDb().update(artifactItems).set({ lastPosition: 5 }).where(eq(artifactItems.id, world.page.id));
+  await post(app, world.who.owner, world.open.id, `Check ${linkOf(world.page)} @${world.reader.name} @${outsider.name}`);
+  assert.deepEqual(await followersOf(world.page.id), [world.owner.id, world.reader.id].sort());
+  const rpRows = await getDb().select().from(artifactReadPositions).where(eq(artifactReadPositions.itemId, world.page.id));
+  assert.deepEqual(
+    rpRows.map((r) => [r.actorId, r.position]).sort(([a], [b]) => String(a).localeCompare(String(b))),
+    [[world.owner.id, 5], [world.reader.id, 5]].sort(([a], [b]) => String(a).localeCompare(String(b))),
+    "newly auto-followed link advances read position to lastPosition so old history stays read",
+  );
+  const dashAfterLink = await call(app, "GET", artifactWebPaths.dashboardAll({ relevant: true }), world.who.reader);
+  assert.equal(dashAfterLink.status, 200);
+  const linkedRow = dashAfterLink.body.rows.find((r: { card: { id: string } }) => r.card.id === world.page.id);
+  assert.deepEqual(linkedRow.news, { mentions: 0, versions: 0, comments: 0 }, "zero old history unread after link auto-follow");
+
+  // 2. Explicit unfollow sticks: posting the link again mentioning `@reader` does NOT re-subscribe `@reader`.
+  const unfollowRes = await call(app, "DELETE", artifactWebPaths.subscription(asArtifactId(world.page.id)), world.who.reader);
+  assert.equal(unfollowRes.status, 200);
+  await post(app, world.who.owner, world.team.id, `Updated ${linkOf(world.page)} @${world.reader.name}`);
+  assert.deepEqual(await followersOf(world.page.id), [world.owner.id]);
+
+  // 3. Agent posting a link in a 1:1 DM, a thread started by a human, and a task conversation auto-follows the involved humans.
+  const r2 = new Map<string, Buffer>();
+  __setArtifactR2StoreForTests(memoryR2(r2));
+  const serverId = asServerId(world.server.id);
+  const dmArtifact = await insertArtifact(serverId, r2, world.open.id, world.owner.id);
+  const threadArtifact = await insertArtifact(serverId, r2, world.open.id, world.owner.id);
+  const taskArtifact = await insertArtifact(serverId, r2, world.open.id, world.owner.id);
+
+  const agent = await createAgent(world.server.id, `lo-agent-${label()}`, { runtime: "claude", model: "sonnet" });
+  await addAgent(world.open.id, agent.id);
+  const agentDm = (await findOrCreateDM(world.server.id, world.reader.id, agent.id))!;
+  assert.ok(agentDm);
+  const { apiKey } = await mintAgentCredential({ agentId: agent.id, scopes: ["read", "send"], name: `lo-${label()}`, issuedVia: "computer", createdByUserId: null });
+  const agentSend = async (target: string, content: string) => {
+    const res = await fetch(`${app.baseUrl}/internal/agent-api/send`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ target, content }),
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    await drainMessageObjectLinksForTests();
+    await drainMessageReferencesForTests();
+  };
+
+  await agentSend(`dm:@${world.reader.name}`, `DM link: ${linkOf(dmArtifact)}`);
+  assert.deepEqual(await followersOf(dmArtifact.id), [world.reader.id]);
+
+  const threadRootId = await post(app, world.who.reader, world.open.id, "Thread root");
+  await agentSend(`#${world.open.name}:${threadRootId.slice(0, 8)}`, `Thread link: ${linkOf(threadArtifact)}`);
+  assert.deepEqual(await followersOf(threadArtifact.id), [world.reader.id]);
+
+  const srcMsgId = await post(app, world.who.owner, world.open.id, "Please build task artifact");
+  const [taskRow] = await getDb().insert(tasks).values({
+    channelId: world.open.id,
+    taskNumber: 1,
+    title: "Build artifact",
+    status: "in_progress",
+    createdByType: "user",
+    createdById: world.reader.id,
+    sourceMessageId: srcMsgId,
+    messageId: srcMsgId,
+  }).returning();
+  const convMap = await createTaskConversationsInTransaction(getDb(), {
+    tasks: [taskRow!],
+    storageChannel: world.open,
+    initiatingServerId: world.server.id,
+  });
+  const taskConvChannelId = convMap.get(taskRow!.id)?.canonicalChannelId;
+  assert.ok(taskConvChannelId);
+  const taskMsgId = await post(app, world.who.owner, taskConvChannelId, `Task link: ${linkOf(taskArtifact)}`);
+  assert.deepEqual(await followersOf(taskArtifact.id), [world.owner.id, world.reader.id].sort());
+  assert.deepEqual(await originAs(app, taskArtifact, world.who.reader), {
+    messageId: taskMsgId,
+    conversationId: world.open.id,
+    task: { taskId: taskRow!.id, taskNumber: 1, conversationChannelId: taskConvChannelId },
+    via: "link",
+  });
+  const agentReadTaskRes = await fetch(`${app.baseUrl}/internal/agent-api/artifacts/${encodeURIComponent(taskArtifact.id)}`, {
+    headers: { Authorization: `Bearer ${apiKey}` },
+  });
+  assert.equal(agentReadTaskRes.status, 200);
+  const agentReadTaskBody = await agentReadTaskRes.json() as { origin?: unknown };
+  assert.deepEqual(agentReadTaskBody.origin, {
+    target: `#${world.open.name}:#1`,
+    messageId: taskMsgId,
+    via: "link",
+  });
+
+  // 4. Share route (`POST /api/artifacts/:id/share`) posts an ordinary message and auto-follows sender + `@`-mentioned recipient.
+  const sharedArtifact = await insertArtifact(serverId, r2, world.open.id, world.owner.id);
+  const shareRes = await call(app, "POST", artifactWebPaths.share(asArtifactId(sharedArtifact.id)), world.who.owner, {
+    conversationId: world.open.id,
+    threadRootId: null,
+    note: `FYI @${world.reader.name}`,
+    widenTo: null,
+    clientKey: `share-${label()}`,
+  });
+  assert.equal(shareRes.status, 200, JSON.stringify(shareRes.body));
+  await drainMessageObjectLinksForTests();
+  await drainMessageReferencesForTests();
+  assert.deepEqual(await followersOf(sharedArtifact.id), [world.owner.id, world.reader.id].sort());
+
+  // 5. Linking another server's `public` Artifact in chat never subscribes outsiders (`takesPartIn` is false).
+  const peerOwner = await seed.human();
+  const peer = await seed.server({ owner: peerOwner });
+  __answerFlagForTests(WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY, true);
+  const peerPublic = await insertArtifact(asServerId(peer.id), r2, world.open.id, peerOwner.id);
+  await getDb().update(artifactItems).set({ homeKind: "public", homeChannelId: null }).where(eq(artifactItems.id, peerPublic.id));
+  await post(app, world.who.owner, world.open.id, `External public: ${linkOf(peerPublic)} @${world.reader.name}`);
+  assert.deepEqual(await followersOf(peerPublic.id), [], "outsiders never auto-follow another server's public Artifact");
 });

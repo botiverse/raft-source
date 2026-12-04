@@ -1,4 +1,5 @@
 import { trackEvent } from "../analytics/track";
+import { isRaftNativeWebView } from "../embed/nativeWebView";
 import { isElectronDesktopShell } from "./desktopShell";
 
 export type PwaInstallPlatform =
@@ -75,6 +76,7 @@ export function hasPwaInstallPath({
   platform: PwaInstallPlatform;
   hasNativePrompt: boolean;
 }): boolean {
+  if (isRaftNativeWebView() || isElectronDesktopShell()) return false;
   // Chromium's installability signal is the browser-controlled
   // `beforeinstallprompt` event. iOS has no equivalent native event; only
   // Safari can complete Add to Home Screen from in-page instructions.

@@ -3,7 +3,13 @@ import { BasicTracer, MemoryTraceSink, createSpanAttrContractTracer, type AgentC
 import { buildCodexAppServerArgs, codexThreadFields } from "../drivers/index";
 import type { SpawnContext } from "../drivers/types";
 import type { RawEvent } from "@botiverse/oar";
-import { awaitCodexManagedMcp, codexOarLaunch, prepareCodexOarLaunch } from "./oarCodexLaunch";
+import {
+  awaitCodexManagedMcp,
+  CODEX_SHELL_ENV_POLICY_SET_KEYS,
+  codexOarLaunch,
+  codexShellEnvPolicyLaunchArgs,
+  prepareCodexOarLaunch,
+} from "./oarCodexLaunch";
 import { DAEMON_CORE_TRACE_ATTR_CONTRACTS } from "../core";
 import { traceRows } from "../testing/traceRows";
 import { launchEnvOverlay } from "./oarGrokLaunch";
@@ -103,11 +109,17 @@ test("a resumed codex launch keeps the standing prompt and an explicit tier; fas
   assert.equal(bareLaunch.options.serviceTier, "default");
 });
 
-test("#wg-runtime-form:#27: a named fast tier reaches OAR as Codex names it", () => {
+test("#wg-runtime-form:#27: a named fast tier reaches OAR as Codex names it; primary fast mode opts into default fallback", () => {
   const launch = (mode: unknown) => codexOarLaunch(ctx({ runtimeConfig: { version: 1, runtime: "codex", model: { kind: "preset", id: "gpt-6.2-astra" }, mode } } as Partial<AgentConfig>), prep(null), {});
-  assert.equal(launch({ kind: "fast", serviceTier: "ultrafast" }).options.serviceTier, "ultrafast");
-  assert.equal(launch({ kind: "fast" }).options.serviceTier, "priority");
-  assert.equal(launch({ kind: "default" }).options.serviceTier, "default");
+  const named = launch({ kind: "fast", serviceTier: "ultrafast" });
+  assert.equal(named.options.serviceTier, "ultrafast");
+  assert.equal(named.options.serviceTierFallback, undefined, "named extra tier stays strict");
+  const primary = launch({ kind: "fast" });
+  assert.equal(primary.options.serviceTier, "priority");
+  assert.equal(primary.options.serviceTierFallback, "default", "primary fast mode degrades to default instead of failing open");
+  const standard = launch({ kind: "default" });
+  assert.equal(standard.options.serviceTier, "default");
+  assert.equal(standard.options.serviceTierFallback, undefined);
 });
 
 test("Windows: a codex the driver runs through a node host goes to OAR as the npm shim it came from, with the transport env", () => {
@@ -236,4 +248,97 @@ test("the wait is bounded, and a stop ends it", async () => {
   stopped.abort();
   assert.equal((await awaitCodexManagedMcp(session, "raft", stopped.signal, 5_000)).outcome, "stopped");
   assert.equal(session.observers(), 0, "never subscribed after a stop");
+});
+
+test("#proj-runtime:#111: non-secret managed-transport vars are pinned via shell_environment_policy.set launchArgs so inherit=core cannot break global-raft handoff", () => {
+  const transportEnv = {
+    PATH: "/Users/ryan/.raft/cli-transport/agent-1/launch-1:/usr/bin",
+    SLOCK_HOME: "/Users/ryan/.raft",
+    SLOCK_AGENT_ID: "agent-1",
+    SLOCK_AGENT_LAUNCH_DIR: "launch-1",
+    SLOCK_CLI_TRANSPORT_DIR: "/Users/ryan/.raft/cli-transport/agent-1/launch-1",
+    SLOCK_AGENT_LAUNCH_ID: "launch-uuid-1",
+    SLOCK_CLI_TRANSPORT_TRACE_DIR: "/Users/ryan/.raft/traces",
+    RAFT_CURRENT_RUNTIME: "codex",
+    RAFT_ENABLED_APPS: "reminder,stamp",
+    // Must stay out of argv (credentials, proxy pointers, user envVars, server URL, PATH).
+    SLOCK_SERVER_URL: "https://api.raft.build",
+    SLOCK_AGENT_PROXY_URL: "http://127.0.0.1:4321",
+    SLOCK_AGENT_PROXY_TOKEN_FILE: "/Users/ryan/.raft/agent-proxy-tokens/agent-1/launch-1.token",
+    RAFT_MANAGED_MCP_TOKEN: "mcp-secret",
+    OPENAI_API_KEY: "sk-user-secret",
+    CUSTOM_USER_VAR: "user-value",
+  };
+  const launch = codexOarLaunch(ctx(), {
+    ...prep(),
+    spawnEnv: transportEnv,
+    appServerEnv: transportEnv,
+  }, {});
+
+  assert.deepEqual(launch.options.launchArgs, [
+    "-c", 'shell_environment_policy.set.SLOCK_HOME="/Users/ryan/.raft"',
+    "-c", 'shell_environment_policy.set.SLOCK_AGENT_ID="agent-1"',
+    "-c", 'shell_environment_policy.set.SLOCK_AGENT_LAUNCH_DIR="launch-1"',
+    "-c", 'shell_environment_policy.set.SLOCK_CLI_TRANSPORT_DIR="/Users/ryan/.raft/cli-transport/agent-1/launch-1"',
+    "-c", 'shell_environment_policy.set.SLOCK_AGENT_LAUNCH_ID="launch-uuid-1"',
+    "-c", 'shell_environment_policy.set.SLOCK_CLI_TRANSPORT_TRACE_DIR="/Users/ryan/.raft/traces"',
+    "-c", 'shell_environment_policy.set.RAFT_CURRENT_RUNTIME="codex"',
+    "-c", 'shell_environment_policy.set.RAFT_ENABLED_APPS="reminder,stamp"',
+  ]);
+
+  const joined = (launch.options.launchArgs ?? []).join("\n");
+  for (const forbidden of [
+    "mcp-secret",
+    "sk-user-secret",
+    "user-value",
+    "SLOCK_SERVER_URL",
+    "SLOCK_AGENT_PROXY_URL",
+    "SLOCK_AGENT_PROXY_TOKEN_FILE",
+    "OPENAI_API_KEY",
+    "CUSTOM_USER_VAR",
+    "set.PATH=",
+  ]) {
+    assert.equal(joined.includes(forbidden), false, `must not pass ${forbidden} in argv`);
+  }
+  assert.equal(CODEX_SHELL_ENV_POLICY_SET_KEYS.length, 8);
+});
+
+test("#proj-runtime:#111: shell_environment_policy.set TOML-quotes spaces, quotes, DEL, and Windows backslashes, preserves empty RAFT_ENABLED_APPS, and skips other empty values", () => {
+  const args = codexShellEnvPolicyLaunchArgs({
+    SLOCK_HOME: String.raw`C:\Users\alice "a" bob\.raft`,
+    SLOCK_AGENT_ID: "",
+    SLOCK_CLI_TRANSPORT_DIR: `C:\\Users\\alice\x7fbob\\.raft\\cli-transport\\agent-1\\launch-1`,
+    RAFT_ENABLED_APPS: "",
+  });
+  assert.deepEqual(args, [
+    "-c", String.raw`shell_environment_policy.set.SLOCK_HOME="C:\\Users\\alice \"a\" bob\\.raft"`,
+    "-c", String.raw`shell_environment_policy.set.SLOCK_CLI_TRANSPORT_DIR="C:\\Users\\alice\u007fbob\\.raft\\cli-transport\\agent-1\\launch-1"`,
+    "-c", 'shell_environment_policy.set.RAFT_ENABLED_APPS=""',
+  ]);
+});
+
+test("#proj-runtime:#111: Windows viaHost npm shim derives shell_environment_policy.set launchArgs from prep.spawnEnv (not node-host appServerEnv)", () => {
+  const appServerArgs = buildCodexAppServerArgs(null);
+  const shim = String.raw`C:\Users\bot\AppData\Roaming\npm\codex.cmd`;
+  const spawnEnv = {
+    PATH: String.raw`C:\Users\bot\.raft\cli-transport\agent-1\launch-1;C:\Windows`,
+    SLOCK_HOME: String.raw`C:\Users\bot\.raft`,
+    SLOCK_AGENT_ID: "agent-1",
+    SLOCK_AGENT_LAUNCH_DIR: "launch-1",
+    SLOCK_CLI_TRANSPORT_DIR: String.raw`C:\Users\bot\.raft\cli-transport\agent-1\launch-1`,
+    RAFT_ENABLED_APPS: "",
+  };
+  const launch = codexOarLaunch(ctx(), {
+    ...prep(null, ["--no-deprecation", String.raw`C:\Users\bot\AppData\Roaming\npm\node_modules\@openai\codex\bin\codex.js`, ...appServerArgs], shim),
+    command: String.raw`C:\Program Files\Raft\Raft.exe`,
+    spawnEnv,
+    appServerEnv: { PATH: "/wrong", SLOCK_AGENT_ID: "wrong-agent", ELECTRON_RUN_AS_NODE: "1" },
+  }, {});
+  assert.deepEqual(launch.options.launchArgs, [
+    "-c", String.raw`shell_environment_policy.set.SLOCK_HOME="C:\\Users\\bot\\.raft"`,
+    "-c", 'shell_environment_policy.set.SLOCK_AGENT_ID="agent-1"',
+    "-c", 'shell_environment_policy.set.SLOCK_AGENT_LAUNCH_DIR="launch-1"',
+    "-c", String.raw`shell_environment_policy.set.SLOCK_CLI_TRANSPORT_DIR="C:\\Users\\bot\\.raft\\cli-transport\\agent-1\\launch-1"`,
+    "-c", 'shell_environment_policy.set.RAFT_ENABLED_APPS=""',
+  ]);
 });

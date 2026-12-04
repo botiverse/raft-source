@@ -9,11 +9,11 @@ import {
   Card,
   CardContent,
   CardDescription,
-  CardFooter,
   CardHeader,
   CardTitle,
   TextLink,
   ScrollArea,
+  helperText,
 } from "@botiverse/raft-ui";
 import PanelHeader from "../components/ui/PanelHeader";
 import { useAppNavigate, useMobileBack } from "../hooks/useAppNavigate";
@@ -82,7 +82,8 @@ export default function CreateAssistantView() {
     tenths: 1,
     label: formatMessage({ id: "addSeats.assistant.label" }),
     title: formatMessage({ id: "addSeats.assistant.title" }, {
-      count: Math.max(1, Math.ceil((seatTenths(seatRefusal.humans, seatRefusal.agents) + 1) / PRO_AGENT_SEAT_BLOCK_SIZE) - seatRefusal.limit),
+      // Seats refuse an assistant only where agents take seats (seat_v1); an older server's refusal doesn't say.
+      count: Math.max(1, Math.ceil((seatTenths(seatRefusal.humans, seatRefusal.agents, seatRefusal.pricing ?? "seat_v1") + 1) / PRO_AGENT_SEAT_BLOCK_SIZE) - seatRefusal.limit),
     }),
     hint: formatMessage({ id: capabilities.manageBilling ? "addSeats.assistant.hint" : "addSeats.askHint" }, { server: serverName, seats: seatRefusal.limit }),
     resume: formatMessage({ id: "addSeats.assistant.resume" }),
@@ -112,7 +113,7 @@ export default function CreateAssistantView() {
         <Card className="mx-auto w-full max-w-md">
           <CardHeader>
             <CardTitle render={<h1>{formatMessage({ id: "assistant.create.title" })}</h1>} />
-            <CardDescription>{formatMessage({ id: "assistant.create.description" })}</CardDescription>
+            <CardDescription>{helperText(formatMessage({ id: "assistant.create.description" }), { why: "audience", about: "assistant" })}</CardDescription>
           </CardHeader>
           <CardContent>
             <form className="grid gap-5" onSubmit={handleSubmit} noValidate>
@@ -124,10 +125,15 @@ export default function CreateAssistantView() {
               {failure?.kind === "capacity" ? (
                 <Banner status="warning" size="sm" role="alert" data-testid="assistant-create-capacity">
                   <BannerDescription>
-                    {failure.message}
-                    <TextLink variant="strong" className="ml-1" onClick={handleViewPlans} data-testid="assistant-create-view-plans">
-                      {formatMessage({ id: "agent.create.viewPlans" })}
-                    </TextLink>
+                    {helperText(
+                      <>
+                        {failure.message}
+                        <TextLink variant="strong" className="ml-1" onClick={handleViewPlans} data-testid="assistant-create-view-plans">
+                          {formatMessage({ id: "agent.create.viewPlans" })}
+                        </TextLink>
+                      </>,
+                      { why: "recovery", about: "plan" },
+                    )}
                   </BannerDescription>
                 </Banner>
               ) : null}
@@ -153,9 +159,6 @@ export default function CreateAssistantView() {
               </Button>
             </form>
           </CardContent>
-          <CardFooter>
-            {formatMessage({ id: "assistant.create.footer" })}
-          </CardFooter>
         </Card>
       </ScrollArea>
       {seatNeed && seatRefusal ? (

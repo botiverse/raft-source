@@ -8,9 +8,11 @@
  * zh-cn; zh-tw reads zh-cn's text until it has its own.
  */
 import { and, desc, eq } from "drizzle-orm";
+import type { AgentExternalSender } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import { messages, users } from "../db/schema";
 import * as channelService from "./channelService";
+import { outsideNameAsMarkdownText } from "./outsideNameMarkdown";
 
 export type AssistantLanguage = "en" | "zh-cn";
 
@@ -23,8 +25,19 @@ type Lines = {
   morningNothing: string;
   /** Asked once in a brief while Raft knows no zone for the owner. */
   askZone: string;
-  /** An item the model gave no line for: who, and where. */
-  fallback: (who: string | null, where: string) => string;
+  /**
+   * An item the model gave no line for: who, and where. A person reads it, so
+   * an author that is not a Raft account is named by display name and source
+   * (`Cindy Z (Slack) in #design`, the wording of the web's
+   * `agentContextView.notice.messageFromExternal`), never `@` + the name and
+   * never the agent form (`+slack:Cindy Z`). The owner reads the line as
+   * Raft's own, rendered, so the name is written as inert text
+   * (outsideNameAsMarkdownText): it shows as its own characters, unstyled
+   * and unlinked.
+   */
+  fallback: (who: string | null, where: string, external?: AgentExternalSender | null) => string;
+  /** How the fallback line names where an outside author wrote from. */
+  externalSource: (source: AgentExternalSender["source"]) => string;
   /** A decision someone else made, in the brief. */
   waited: (line: string, waited: string) => string;
 };
@@ -35,7 +48,10 @@ const LINES: Record<AssistantLanguage, Lines> = {
     morning: "Morning.",
     morningNothing: "Morning. Nothing is waiting on you.",
     askZone: "Which time zone are you in? I'm on UTC for now, for your morning brief and quiet nights.",
-    fallback: (who, where) => who ? `@${who} in ${where}` : `New activity in ${where}`,
+    fallback: (who, where, external) => external
+      ? `${outsideNameAsMarkdownText(external.display_name)} (${LINES.en.externalSource(external.source)}) in ${where}`
+      : who ? `@${who} in ${where}` : `New activity in ${where}`,
+    externalSource: (source) => source === "slack" ? "Slack" : "External",
     waited: (line, waited) => `${line} (${waited})`,
   },
   "zh-cn": {
@@ -43,7 +59,10 @@ const LINES: Record<AssistantLanguage, Lines> = {
     morning: "早上好。",
     morningNothing: "早上好。目前没有在等你处理的事。",
     askZone: "你在哪个时区？我现在按 UTC 算晨报和夜间免打扰的时间。",
-    fallback: (who, where) => who ? `@${who} 在 ${where}` : `${where} 有新动态`,
+    fallback: (who, where, external) => external
+      ? `${outsideNameAsMarkdownText(external.display_name)}（${LINES["zh-cn"].externalSource(external.source)}）在 ${where}`
+      : who ? `@${who} 在 ${where}` : `${where} 有新动态`,
+    externalSource: (source) => source === "slack" ? "Slack" : "外部",
     waited: (line, waited) => `${line}（${waited}）`,
   },
 };

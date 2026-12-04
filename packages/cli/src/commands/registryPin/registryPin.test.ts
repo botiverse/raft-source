@@ -776,6 +776,12 @@ const ACTIONS: Record<string, unknown> = {
     reason: "You asked for the launch notes from March, and Free can't show messages older than 30 days.",
     gate: "history_30d",
   },
+  "channel:invite_external": {
+    type: "channel:invite_external",
+    channel: "#launch-partners",
+    emails: ["alex@northwind.example"],
+    draftHint: "Sam named Alex as the launch contact.",
+  },
 };
 
 test("action prepare", async () => {

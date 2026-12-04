@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { useIntl } from "react-intl";
 
 import { useAgentStore } from "../../store/agentStore";
@@ -9,6 +10,34 @@ import { useServerStore } from "../../store/serverStore";
 import type { Task } from "../../store/taskStore";
 import AgentActivityDot from "../agent/AgentActivityDot";
 import AvatarSlot from "../ui/AvatarSlot";
+
+type AgentsList = ReturnType<typeof useAgentStore.getState>["agents"];
+type AgentRow = AgentsList[number];
+type MembersList = ReturnType<typeof useServerStore.getState>["members"];
+type MemberRow = MembersList[number];
+
+const agentsByIdCache = new WeakMap<AgentsList, Map<string, AgentRow>>();
+const membersByUserIdCache = new WeakMap<MembersList, Map<string, MemberRow>>();
+
+function lookupAgent(agents: AgentsList, id: string): AgentRow | null {
+  let byId = agentsByIdCache.get(agents);
+  if (!byId) {
+    byId = new Map();
+    for (const agent of agents) byId.set(agent.id, agent);
+    agentsByIdCache.set(agents, byId);
+  }
+  return byId.get(id) ?? null;
+}
+
+function lookupMember(members: MembersList, userId: string): MemberRow | null {
+  let byId = membersByUserIdCache.get(members);
+  if (!byId) {
+    byId = new Map();
+    for (const member of members) byId.set(member.userId, member);
+    membersByUserIdCache.set(members, byId);
+  }
+  return byId.get(userId) ?? null;
+}
 
 /** Who a task's assignee is, as far as the caller knows. */
 export interface TaskAssigneeIdentity {
@@ -93,10 +122,10 @@ export function TaskAssigneeAvatar({ task, identity }: {
  * The assignee resolved from the server's people and agents (no per-channel
  * roster request), for task rows that are not given a renderer.
  */
-export function TaskAssignee({ task }: { task: Task }) {
+export const TaskAssignee = memo(function TaskAssignee({ task }: { task: Task }) {
   const { identity, viewerId } = useTaskAssigneeIdentity(task);
   return <TaskAssigneeLabel task={task} identity={identity} viewerId={viewerId} />;
-}
+});
 
 /** The assignee's identity from the server's people and agents (or the
  *  signed-in reader), and the reader's id: what TaskAssigneeLabel needs. In a
@@ -104,15 +133,17 @@ export function TaskAssignee({ task }: { task: Task }) {
  *  like a message sender's face, it falls back to the actors table. */
 export function useTaskAssigneeIdentity(task: Task): { identity: TaskAssigneeIdentity | null; viewerId: string | null } {
   const viewerId = useAuthStore((s) => s.user?.id ?? null);
-  const identity = useAgentStore((s) => (task.claimedByType === "agent"
-    ? s.agents.find((a) => a.id === task.claimedById) ?? null
+  const identity = useAgentStore((s) => (task.claimedByType === "agent" && task.claimedById
+    ? lookupAgent(s.agents, task.claimedById)
     : null));
-  const member = useServerStore((s) => (task.claimedByType === "user"
-    ? s.members.find((m) => m.userId === task.claimedById) ?? null
+  const member = useServerStore((s) => (task.claimedByType === "user" && task.claimedById
+    ? lookupMember(s.members, task.claimedById)
     : null));
   const currentUser = useAuthStore((s) => (task.claimedByType === "user" && s.user?.id === task.claimedById ? s.user : null));
   const local = identity ?? member ?? currentUser;
-  const inJointChannel = useChannelStore((s) => findStoredChannel(s, task.channelId)?.type === "joint");
+  const inJointChannel = useChannelStore((s) => (task.channelType === "joint" || local
+    ? false
+    : findStoredChannel(s, task.channelId)?.type === "joint"));
   const onJointChannel = task.channelType === "joint" || inJointChannel;
   const actor = useActorFallback(
     onJointChannel && !local && task.claimedById && task.claimedByType

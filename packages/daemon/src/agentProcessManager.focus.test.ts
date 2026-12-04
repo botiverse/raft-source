@@ -19,6 +19,7 @@
 // Helpers are slimmed copies per this repo's APM test convention (see
 // agentProcessManager.inboxNoticeRows.test.ts).
 
+import { hashRuntimeProfileKey } from "./runtimeTurnTrace";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -359,7 +360,7 @@ test("idle: the focus_change line is printed above the message that carries it",
     assert.ok(text.startsWith([
       "New message received:",
       "",
-      "[Raft focused #general:abcd1234 because you were @mentioned there. New messages there now arrive in full. To make room, Raft unfocused #random:11112222. To undo: raft unfocus \"#general:abcd1234\"]",
+      "[Raft focused #general:abcd1234 because you were @mentioned there. New messages there now arrive in full. To make room, Raft unfocused #random:11112222. To keep it: raft focus \"#random:11112222\"; Raft keeps what you focused yourself until it has been quiet for 2 hours. To undo: raft unfocus \"#general:abcd1234\"]",
       "",
       "[target=#general:abcd1234 msg=msg-1 time=2026-11-20 00:00:00Z type=human] @someone: hello 1",
     ].join("\n")), text);
@@ -958,7 +959,8 @@ for (const [title, config] of [
         ["thread_join_context_rendered", "stdin_thread_context_delivery"],
       );
       // The event stream is the one before Focus: the hint of a message written in full is still recorded.
-      assert.deepEqual(named(ctx, "attention_hint_shown").map((attrs) => [attrs.trigger, attrs.scope]), [["M2", "#general:abcd1234"]]);
+      // Names are hashed, never in the clear, and the command (which repeats the name) is not recorded.
+      assert.deepEqual(named(ctx, "attention_hint_shown").map((attrs) => [attrs.trigger, attrs.scope_hash, "scope" in attrs, "suggested_command" in attrs]), [["M2", hashRuntimeProfileKey("#general:abcd1234"), false, false]]);
       assert.deepEqual(ap.pendingModelSeen.map((entry: { kind: string; sessionId: string }) => [entry.kind, entry.sessionId]), [["live", SESSION]]);
       emit(ctx, child, [{ kind: "text", text: "on it" }]);
       assert.deepEqual(modelSeen(ctx).flatMap((report) => report.items), [{ channelId: THREAD, seqs: [5] }]);
@@ -1205,7 +1207,7 @@ const KB = 1024;
 const sized = (seq: number, bytes: number, overrides: Partial<AgentMessage> = {}) => focused(seq, { content: `m${seq}:`.padEnd(bytes, "x"), ...overrides });
 const thirdThread = { channel_id: "11111111-aaaa-4bbb-8ccc-000000000005", channel_name: "thread-ffff6666" } as const;
 const shownInFull = (text: string, seq: number) => text.includes(` msg=msg-${seq} time=`);
-const capAttrs = (attrs: Record<string, unknown>) => [attrs.focused_bodies ?? 0, attrs.focused_rows_over_message_cap_count ?? 0, attrs.focused_rows_over_write_cap ?? 0];
+const capAttrs = (attrs: Record<string, unknown>) => [attrs.focused_bodies ?? 0, attrs.focused_rows_over_message_cap_count ?? 0, attrs.focused_rows_over_write_cap_count ?? 0];
 
 test("cap, idle: a focused message over 16 KB is the notice an unfocused one is; it stays in the inbox and is not reported", async () => {
   let untagged = "";

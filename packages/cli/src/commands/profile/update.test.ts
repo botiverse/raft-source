@@ -36,7 +36,7 @@ test("readAvatarFile accepts an avatar at the Server's 5 MB limit", () => {
 test("readAvatarFile rejects an avatar over the limit", () => {
   assert.throws(
     () => readAvatarFile(pngOfSize(dir, MAX_PROFILE_AVATAR_BYTES + 1)),
-    (error: unknown) => error instanceof CliError && String(error.code) === "PROFILE_AVATAR_TOO_LARGE",
+    (error: unknown) => error instanceof CliError && error.code === undefined && /^Avatar file is \d+ bytes; max size is \d+ bytes$/.test(error.message),
   );
 });
 

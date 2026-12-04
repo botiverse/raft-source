@@ -31,6 +31,7 @@ export async function fetchCdnLatestVersionResult(
       headers: { accept: "application/json" },
     });
     if (!response.ok) {
+      // refusal-ok: the CDN's manifest, not Raft's wire; a 404 is a release still publishing.
       return { ok: false, reason: response.status === 404 ? "publishing" : "network" };
     }
     const body = (await response.json()) as { version?: unknown };

@@ -38,30 +38,25 @@ import { migrateGrantAllowsServer, migrateGrantOf, migrateTokenOrUserAuth } from
 import { listLegacyMachineRoster } from "../services/legacyMachineService";
 import { isDeviceAuthSurfaceEnabled } from "../services/deviceAuthService";
 import { sendJsonServerError } from "./errorResponse";
+import { refuse } from "../lib/refusal";
 
 export const computerLegacyMachinesRouter: RouterType = Router();
 
 computerLegacyMachinesRouter.get("/legacy-machines", migrateTokenOrUserAuth, async (req, res) => {
   if (!isDeviceAuthSurfaceEnabled()) {
-    res.status(404).json({
-      error: "Computer legacy roster is not enabled",
-      code: "computer_legacy_roster_disabled",
-    });
+    refuse(res, 404, { code: "computer_legacy_roster_disabled", error: "Computer legacy roster is not enabled" });
     return;
   }
   try {
     const grant = migrateGrantOf(req);
     const userId = grant ? grant.approverUserId : req.userId;
     if (!userId) {
-      res.status(401).json({ error: "Authentication required", code: "auth_required" });
+      refuse(res, 401, { code: "auth_required", error: "Authentication required" });
       return;
     }
     const serverSlug = req.query.serverSlug;
     if (typeof serverSlug !== "string" || serverSlug.length === 0) {
-      res.status(400).json({
-        error: "serverSlug is required",
-        code: "server_slug_required",
-      });
+      refuse(res, 400, { code: "server_slug_required", error: "serverSlug is required" });
       return;
     }
     if (grant && !migrateGrantAllowsServer(res, grant, serverSlug)) return;
@@ -69,10 +64,7 @@ computerLegacyMachinesRouter.get("/legacy-machines", migrateTokenOrUserAuth, asy
     const includeAll = req.query.includeAll === "1" || req.query.includeAll === "true";
     const result = await listLegacyMachineRoster({ userId, serverSlug, includeAll });
     if (!result.ok) {
-      res.status(403).json({
-        error: "Not authorized to list legacy machines for this server",
-        code: result.code,
-      });
+      refuse(res, 403, { code: result.code, error: "Not authorized to list legacy machines for this server" });
       return;
     }
     res.status(200).json({ entries: result.entries });

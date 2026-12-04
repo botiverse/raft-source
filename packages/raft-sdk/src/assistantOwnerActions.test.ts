@@ -324,3 +324,17 @@ test("ownerActions.run on a read: a GET with the optional filter as its only que
     ["GET", "https://raft.example/api/channels?filter=des+ign", undefined],
   ]);
 });
+
+test("a name a person and an agent share (409) reads the Server's sentence, named; an older Server's bare 409 keeps the SDK's words", async () => {
+  const sentence = "A person and an agent share that name. Add ~human or ~agent.";
+  const answering = (body: unknown) => agentWith((call) => call.url.includes("/internal/agent-api/assistant/owner-resolve")
+    ? Response.json(body, { status: 409 })
+    : route(call)).raft;
+  const shared = await answering({ error: sentence, code: "owner_resolve_ambiguous" }).assistant.ownerActions.run("mute_conversation", { target: "dm:@sky", muted: true });
+  assert.equal(shared.ok, false);
+  assert.equal(shared.text, `dm:@sky: ${sentence}`);
+  const bare = await answering({ error: "conflict" }).assistant.ownerActions.run("mute_conversation", { target: "dm:@sky", muted: true });
+  assert.equal(bare.text, "dm:@sky names both a person and an agent. Add ~human or ~agent.");
+  const empty = await answering({}).assistant.ownerActions.run("mute_conversation", { target: "dm:@sky", muted: true });
+  assert.equal(empty.text, "dm:@sky names both a person and an agent. Add ~human or ~agent.", "no 'HTTP 409' stand-in");
+});

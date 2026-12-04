@@ -63,7 +63,9 @@ export function resolveThreadHeaderOriginal({
     };
   }
   // Its first line (a followed thread's preview may hold several), as for a loaded parent.
-  const text = glimpse?.preview ? glimpse.preview.split("\n").map(oneLine).find((part) => part.length > 0) ?? "" : "";
+  const text = glimpse?.preview
+    ? notificationPlainText(glimpse.preview).split("\n").map(oneLine).find((part) => part.length > 0) ?? ""
+    : "";
   // Nothing of its words known: the title stays Thread (the place name still opens the place at its paywall).
   if (!glimpse || !text) return null;
   return { state: "shown", sender: senderName || glimpse.senderName || unknownSender(), text };

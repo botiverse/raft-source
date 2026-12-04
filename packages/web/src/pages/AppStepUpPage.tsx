@@ -1,14 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useIntl } from "react-intl";
-import {
-  Button,
-  Card,
-  CardContent,
-  DescriptionDetails,
-  DescriptionItem,
-  DescriptionList,
-  DescriptionTerm,
-} from "@botiverse/raft-ui";
+import { Button, TextSans } from "@botiverse/raft-ui";
 import api from "../api/client";
 import AuthPageFrame, { AuthPageIntro } from "../components/auth/AuthPageFrame";
 import Banner from "../components/ui/Banner";
@@ -24,7 +16,7 @@ import { appStepUpRedirect } from "./appStepUpRedirect";
 // the earlier RP ID, which the app can't ask for. No web sign-in is needed or
 // read: the request names the account, and only that account's passkey
 // answers. The page first shows what is being approved (account, change,
-// app, when), and asks for the passkey only after Continue. Success hands a
+// app, when), and asks for the passkey only after Confirm with passkey. Success hands a
 // one-time code to the app's callback; only the app that started the request
 // can use it. No passkey swap is offered here.
 
@@ -82,6 +74,10 @@ function requestPath(requestId: string, rest = ""): string {
   return `/auth/app-login/step-up/requests/${encodeURIComponent(requestId)}${rest}`;
 }
 
+// Left on codes (not listed): request_not_found / _already_resolved / request_expired decide here
+// whether the page ends (isRequestRefusal) and pick its words; the sentence is one generic line
+// ("This verification request is not usable") and every verify refusal shares the 404 (a wrong
+// passkey too), so the status can't stand in. Needs server: distinct statuses or sentences.
 function unusableMessageId(code: string | undefined): UnusableMessageId {
   if (code === "request_expired") return "pages.appStepUp.expired";
   if (code === "request_already_resolved") return "pages.appStepUp.alreadyUsed";
@@ -240,30 +236,28 @@ export function AppStepUpPage() {
           description={details ? formatMessage({ id: "pages.appStepUp.description" }, { app: details.appName }) : undefined}
         />
         {details ? (
-          <Card className="mb-4" data-testid="app-step-up-details">
-            <CardContent>
-              <DescriptionList direction="horizontal" className="w-full">
-                <DescriptionItem>
-                  <DescriptionTerm>{formatMessage({ id: "pages.appStepUp.account" })}</DescriptionTerm>
-                  <DescriptionDetails className="break-words [overflow-wrap:anywhere]" data-testid="app-step-up-account">
+          // What is being approved, said plainly (App detail v6: no label–value card): the change,
+          // then whose account and when it was asked.
+          <div className="mb-5 stack-y-1 text-center" data-testid="app-step-up-details">
+            <p className="break-words text-headline text-foreground" data-testid="app-step-up-action">
+              {formatMessage({ id: actionLabel(details.action) }, { app: details.appName })}
+            </p>
+            {/* Whose account: what the person checks here, so in body ink. */}
+            <p className="break-words text-callout text-foreground [overflow-wrap:anywhere]">
+              {formatMessage({ id: "pages.appStepUp.accountLine" }, {
+                account: (
+                  <span key="account" data-testid="app-step-up-account">
                     {details.accountName ? formatMessage({ id: "pages.appStepUp.accountValue" }, { name: details.accountName, email: details.maskedEmail }) : details.maskedEmail}
-                  </DescriptionDetails>
-                </DescriptionItem>
-                <DescriptionItem>
-                  <DescriptionTerm>{formatMessage({ id: "pages.appStepUp.change" })}</DescriptionTerm>
-                  <DescriptionDetails data-testid="app-step-up-action">
-                    {formatMessage({ id: actionLabel(details.action) }, { app: details.appName })}
-                  </DescriptionDetails>
-                </DescriptionItem>
-                {details.createdAt ? (
-                  <DescriptionItem>
-                    <DescriptionTerm>{formatMessage({ id: "pages.appStepUp.requested" })}</DescriptionTerm>
-                    <DescriptionDetails>{formatClock(details.createdAt)}</DescriptionDetails>
-                  </DescriptionItem>
-                ) : null}
-              </DescriptionList>
-            </CardContent>
-          </Card>
+                  </span>
+                ),
+              })}
+            </p>
+            {details.createdAt ? (
+              <TextSans size="small" variant="note" data-testid="app-step-up-requested-at">
+                {formatMessage({ id: "pages.appStepUp.requestedAt" }, { time: formatClock(details.createdAt) })}
+              </TextSans>
+            ) : null}
+          </div>
         ) : null}
         {details && !passkeysUsable ? (
           <Banner intent="warning" className="mb-4" data-testid="app-step-up-unsupported">

@@ -208,13 +208,17 @@ test("inbox lists the offered conversations newest first, pages by activity seq,
   assert.equal(first.status, 200, JSON.stringify(first.body));
   assert.deepEqual(first.body.totals, { conversations: 4, dms: 1, mentions: 1 });
   assert.equal(first.body.view, "unread");
+  // The owner's DM has a person waiting since its first unread message from them ("hello dm"): it leads the first page;
+  // the DM thread is the newest activity and is marked waiting where it is listed.
   assert.deepEqual(first.body.items.map((item: any) => item.target), [
-    `dm:@${owner.name}:${dmParent.id.slice(0, 8)}`,
     `dm:@${owner.name}`,
+    `dm:@${owner.name}:${dmParent.id.slice(0, 8)}`,
   ]);
+  assert.equal(first.body.items[1].waitingSince, dmThreadReply.createdAt.toISOString());
+  assert.deepEqual(first.body.waiting, { conversations: 2, longestSince: dmMsg.createdAt.toISOString() });
   assert.equal(first.body.hasMore, true);
-  assert.equal(first.body.nextBeforeSeq, dmParent.seq);
-  assert.deepEqual(first.body.items[1], {
+  assert.equal(first.body.nextBeforeSeq, dmThreadReply.seq);
+  assert.deepEqual(first.body.items[0], {
     target: `dm:@${owner.name}`,
     kind: "dm",
     unread: 2,
@@ -223,16 +227,21 @@ test("inbox lists the offered conversations newest first, pages by activity seq,
     activitySeq: dmParent.seq,
     latestSenderName: owner.name,
     latestAt: dmParent.createdAt.toISOString(),
+    waitingSince: dmMsg.createdAt.toISOString(),
   });
 
+  // A later page lists by activity only: the DM the first page pulled forward shows again (a repeat, never a drop).
   const second = await getInbox(app.baseUrl, apiKey, `?limit=2&before_seq=${first.body.nextBeforeSeq}`);
   assert.equal(second.status, 200);
   assert.deepEqual(second.body.items.map((item: any) => [item.target, item.kind, item.unread, item.mentions]), [
+    [`dm:@${owner.name}`, "dm", 2, 0],
     [`#general:${threadParent.id.slice(0, 8)}`, "thread", 1, 1],
-    ["#general", "channel", 4, 0],
   ]);
-  assert.equal(second.body.hasMore, false);
-  assert.equal(second.body.nextBeforeSeq, null);
+  assert.equal(second.body.hasMore, true);
+  const third = await getInbox(app.baseUrl, apiKey, `?limit=2&before_seq=${second.body.nextBeforeSeq}`);
+  assert.deepEqual(third.body.items.map((item: any) => item.target), ["#general"]);
+  assert.equal(third.body.hasMore, false);
+  assert.equal(third.body.nextBeforeSeq, null);
 
   const mentions = await getInbox(app.baseUrl, apiKey, "?view=mentions");
   assert.equal(mentions.status, 200);

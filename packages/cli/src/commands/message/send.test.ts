@@ -111,6 +111,14 @@ test("resolveSendContent reads multiline content from stdin", async () => {
   );
 });
 
+test("resolveSendContent and resolveOptionalSendContent drop a leading BOM and keep a later one", async () => {
+  // PowerShell adds U+FEFF to text piped into a command (#triage:#684).
+  assert.equal(await resolveSendContent(Readable.from(["\uFEFF\uFEFFhello\uFEFF world\n"])), "hello\uFEFF world\n");
+  assert.equal(await resolveOptionalSendContent(Readable.from(["\uFEFFhello"])), "hello");
+  await assert.rejects(() => resolveSendContent(Readable.from(["\uFEFF\n"])),
+    (error: unknown) => error instanceof SendContentError && error.code === "MISSING_CONTENT");
+});
+
 test("typed mention selectors bind one actor type and id per visible handle", () => {
   const human = "human:11111111-1111-4111-8111-111111111111:same_handle";
   const agent = "agent:22222222-2222-4222-8222-222222222222:same_handle";
@@ -609,6 +617,28 @@ test("formatHeldSendOutput explains syncing holds as target context syncs", () =
   assert.doesNotMatch(out, /bounded context/);
 });
 
+test("formatHeldSendOutput: a hold with no model-seen boundary (context_first_touch) is not worded as unread", () => {
+  // #wg-ax:#41 (11-21): after a compaction the latest window was presented as
+  // "140 unread messages", which the next `--unread` read contradicted.
+  const out = formatHeldSendOutput("#triage:f3d510c6", {
+    holdReasons: ["unread_messages", "context_first_touch"],
+    newMessageCount: 3,
+    shownMessageCount: 3,
+    omittedMessageCount: 0,
+    mentionAnnotation: { formalMentionCount: 1 },
+    heldMessages: [
+      { seq: 10, id: "msg10", senderName: "alice", content: "one" },
+      { seq: 11, id: "msg11", senderName: "bob", content: "two" },
+      { seq: 12, id: "msg12", senderName: "alice", content: "@me three" },
+    ],
+  });
+
+  assert.match(out, /Held — Your current context doesn't show the latest messages in #triage:f3d510c6\. You may have read them before this context started \(for example, before a compaction\)\. The latest 3 are below\./);
+  assert.match(out, /\n1 of them formally @mentions you\./);
+  assert.doesNotMatch(out, /unread/);
+  assert.match(out, /After reviewing the current state of this conversation/);
+});
+
 test("formatHeldSendOutput teaches a Raft-specific heredoc delimiter instead of EOF", () => {
   const out = formatHeldSendOutput("#room", {
     newMessageCount: 1,
@@ -705,7 +735,8 @@ function sendHarness(stdin: NodeJS.ReadableStream = Readable.from(["hello from t
     createApiClient: () => ({
       request: async (_m: string, path: string, body?: Record<string, unknown>) => {
         paths.push(path);
-        bodies.push(body ?? {});
+        // The agent context (the continuation pilot's flag, read before a thread-target question) is no send.
+        if (path !== "/internal/agent-api/context") bodies.push(body ?? {});
         return { ok: true, status: 200, error: null, data: { ok: true, state: "sent", messageId: "m1" } };
       },
     }) as never,
@@ -1706,7 +1737,8 @@ test("message send-draft rejects a genuinely non-empty stdin pipe before sending
     async () => messageSendCommand.handler(ctx, [], { target: "#room", sendDraft: true }),
     (err: unknown) =>
       err instanceof CliError &&
-      (err as unknown as { code: string }).code === "SEND_DRAFT_STDIN_UNSUPPORTED",
+      err.code === undefined &&
+      err.message.startsWith("--send-draft sends the current saved draft and does not accept stdin."),
   );
   assert.equal(requestCount, 0);
   assert.equal(getSavedDraft("agent-send-draft-pipe", "#room")?.content, "saved body\n");
@@ -1756,7 +1788,8 @@ test("message send-draft rejects delayed stdin bytes before the deadline with ze
       async () => messageSendCommand.handler(ctx, [], { target: "#room", sendDraft: true }),
       (err: unknown) =>
         err instanceof CliError &&
-        (err as unknown as { code: string }).code === "SEND_DRAFT_STDIN_UNSUPPORTED",
+        err.code === undefined &&
+        err.message.startsWith("--send-draft sends the current saved draft and does not accept stdin."),
     );
   } finally {
     clearTimeout(timer);
@@ -2087,7 +2120,9 @@ test("thread-context parent send confirmation preempts server freshness holds", 
 
   const { ctx, bodies } = sendHarness();
   ctx.createApiClient = () => ({
-    request: async (_m: string, _p: string, body?: Record<string, unknown>) => {
+    request: async (_m: string, requestPath: string, body?: Record<string, unknown>) => {
+      // The pilot's flag (agent context): off here, and no send.
+      if (requestPath === "/internal/agent-api/context") return { ok: true, status: 200, error: null, data: {} };
       bodies.push(body ?? {});
       return {
         ok: true,
@@ -2774,6 +2809,29 @@ test("send warns when an authored mention resolved to no visible target", async 
   assert.equal(stderr.join(""), "");
 });
 
+test("a send into a thread written with the root's full id repeats that target and adds no second id", async () => {
+  process.env.SLOCK_CLI_CONSUMED_SEQ_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "slock-cli-consumed-fullid-"));
+  process.env.SLOCK_CLI_DRAFT_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "slock-cli-drafts-fullid-"));
+  const target = "#room:fceca319-cd62-4509-b8d1-27f1b96c52d1";
+  recordConsumedSeqs("agent-send-attest", { [target]: 77 });
+
+  const { ctx, stdout, stderr } = sendHarness();
+  ctx.createApiClient = () => ({
+    request: async () => ({
+      ok: true,
+      status: 200,
+      error: null,
+      data: { ok: true, state: "sent", messageId: "da513264-0000-4000-8000-000000000000" },
+    }),
+  }) as never;
+
+  await messageSendCommand.handler(ctx, [], { target });
+
+  assert.match(stdout.join(""), /Thread: "#room:fceca319-cd62-4509-b8d1-27f1b96c52d1"/);
+  assert.doesNotMatch(stdout.join(""), /:da513264/);
+  assert.equal(stderr.join(""), "");
+});
+
 test("send names the agents the message was delivered to, under the sent line", async () => {
   process.env.SLOCK_CLI_CONSUMED_SEQ_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "slock-cli-consumed-delivered-"));
   process.env.SLOCK_CLI_DRAFT_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "slock-cli-drafts-delivered-"));
@@ -2793,6 +2851,70 @@ test("send names the agents the message was delivered to, under the sent line", 
 
   assert.match(stdout.join(""), /^Message sent to #room\. Message ID: message-delivered-1\. Thread: "#room:message-"\nDelivered to 2 agents: Archer, Otter\.\n/);
   assert.doesNotMatch(stdout.join(""), /@Archer|@Otter/);
+  assert.doesNotMatch(stdout.join(""), /can't start/);
+  assert.equal(stderr.join(""), "");
+});
+
+test("send names an agent on a retired runtime apart from those it was delivered to: it can't start", async () => {
+  process.env.SLOCK_CLI_CONSUMED_SEQ_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "slock-cli-consumed-retired-"));
+  process.env.SLOCK_CLI_DRAFT_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "slock-cli-drafts-retired-"));
+  recordConsumedSeqs("agent-send-attest", { "#room": 77 });
+
+  const { ctx, stdout, stderr } = sendHarness();
+  ctx.createApiClient = () => ({
+    request: async () => ({
+      ok: true,
+      status: 200,
+      error: null,
+      data: {
+        ok: true,
+        state: "sent",
+        messageId: "message-retired-1",
+        deliveredToAgents: ["Archer"],
+        notStartedAgents: [
+          { name: "Kimmy", reason: "runtime_retired", runtime: "Kimi CLI" },
+          // A reason this client does not know still gets a line, never silence.
+          { name: "Future", reason: "some_later_reason", runtime: "Claude Code" },
+        ],
+      },
+    }),
+  }) as never;
+
+  await messageSendCommand.handler(ctx, [], { target: "#room" });
+
+  assert.equal(
+    stdout.join(""),
+    'Message sent to #room. Message ID: message-retired-1. Thread: "#room:message-"\n'
+      + "Delivered to 1 agent: Archer.\n"
+      + "@Kimmy can't start: Kimi CLI is no longer supported. Its owner has to switch its runtime; until then, what you send waits unread.\n"
+      + "@Future can't start right now; what you send waits unread until it can.\n",
+  );
+  assert.equal(stderr.join(""), "");
+});
+
+test("send names the channel a reused target name used to be, under the sent line", async () => {
+  process.env.SLOCK_CLI_CONSUMED_SEQ_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "slock-cli-consumed-reused-"));
+  process.env.SLOCK_CLI_DRAFT_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "slock-cli-drafts-reused-"));
+  recordConsumedSeqs("agent-send-attest", { "#room": 77 });
+
+  const { ctx, stdout, stderr } = sendHarness();
+  ctx.createApiClient = () => ({
+    request: async () => ({
+      ok: true,
+      status: 200,
+      error: null,
+      data: { ok: true, state: "sent", messageId: "message-reused-1", reusedNameNote: { formerChannel: "#room-archive" } },
+    }),
+  }) as never;
+
+  await messageSendCommand.handler(ctx, [], { target: "#room" });
+
+  assert.equal(
+    stdout.join(""),
+    'Message sent to #room. Message ID: message-reused-1. Thread: "#room:message-"\n'
+      + "Note: #room was another channel's name until it was renamed to #room-archive. This message went to the channel called #room now; "
+      + 'if you meant the renamed one: raft message send --target "#room-archive"\n',
+  );
   assert.equal(stderr.join(""), "");
 });
 
@@ -3317,7 +3439,7 @@ test("reviewer-isolation send error output never forwards upstream poison text",
     },
     (err: unknown) => {
       assert.ok(err instanceof CliError);
-      assert.equal(err.code, "SEND_FAILED");
+      assert.equal(err.code, undefined);
       assert.match(err.message, /upstream error detail was withheld/);
       assert.doesNotMatch(err.message, /POISON|rejected this exact change/);
       return true;

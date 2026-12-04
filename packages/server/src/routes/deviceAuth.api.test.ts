@@ -1,7 +1,5 @@
 import { createApiTest } from "../test/integration/apiTest";
 import jwt from "jsonwebtoken";
-import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
@@ -40,6 +38,8 @@ import { revokeKeysOfRevokedDeviceSessions } from "../services/deviceSessionKeys
 import { requestPasswordReset, retireStagingSelfAccount } from "../services/userService";
 import { ensureFamilyRevokeCapability, revokePushFamilyByCapability } from "../services/pushService";
 import { BasicTracer, MemoryTraceSink } from "@botiverse/raft-shared";
+import { ORIGIN_VERIFY_HEADER_VALUES_ENV } from "../lib/requestIngress";
+import { waitForRequestSpans } from "../test/handlerTraceEvents";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -204,7 +204,7 @@ test("device-code full lifecycle: authorize → pending → approve → token �
       body: JSON.stringify({ userCode: grant.userCode, approve: true }),
     });
     assert.equal(unchecked.status, 400);
-    assert.deepEqual(await unchecked.json(), { error: "Reload this page and type the code again.", code: "approval_ticket_required" });
+    assert.deepEqual(await unchecked.json(), { error: "Reload this page and type the code again.", code: "approval_ticket_required", errorCode: "approval_ticket_required" });
 
     // approve (user-authenticated) with the ticket describe gave this person
     const described = await fetch(`${app.baseUrl}/api/auth/device/describe`, {
@@ -334,19 +334,23 @@ async function describe(app: { baseUrl: string }, bearer: string | null, userCod
   return { status: res.status, body: (await res.json()) as Record<string, unknown> };
 }
 
+const ORIGIN_SECRET = "0123456789abcdef0123456789abcdef";
+
+/** Trusted: the origin secret is configured, and VIEWER_HEADERS carry it (lib/requestIngress.ts). Not: no secret, so nothing is trusted. */
 async function withTrustedViewerHeaders<T>(trusted: boolean, fn: () => Promise<T>): Promise<T> {
-  const old = process.env.TRUST_CLOUDFRONT_VIEWER_HEADERS;
-  if (trusted) process.env.TRUST_CLOUDFRONT_VIEWER_HEADERS = "true";
-  else delete process.env.TRUST_CLOUDFRONT_VIEWER_HEADERS;
+  const old = process.env[ORIGIN_VERIFY_HEADER_VALUES_ENV];
+  if (trusted) process.env[ORIGIN_VERIFY_HEADER_VALUES_ENV] = ORIGIN_SECRET;
+  else delete process.env[ORIGIN_VERIFY_HEADER_VALUES_ENV];
   try {
     return await fn();
   } finally {
-    if (old === undefined) delete process.env.TRUST_CLOUDFRONT_VIEWER_HEADERS;
-    else process.env.TRUST_CLOUDFRONT_VIEWER_HEADERS = old;
+    if (old === undefined) delete process.env[ORIGIN_VERIFY_HEADER_VALUES_ENV];
+    else process.env[ORIGIN_VERIFY_HEADER_VALUES_ENV] = old;
   }
 }
 
 const VIEWER_HEADERS = {
+  "X-Origin-Verify": ORIGIN_SECRET,
   "CloudFront-Viewer-Address": "203.0.113.7:51234",
   "CloudFront-Viewer-City": "S%C3%A3o%20Paulo",
   "CloudFront-Viewer-Country-Region-Name": "Sao Paulo",
@@ -370,7 +374,7 @@ test("device-code describe: what the approval page shows before approving, signe
     assert.ok(Date.parse(described.body.requestedAt as string) <= Date.now());
     assert.equal(typeof described.body.approvalTicket, "string");
     assert.equal("expiresAt" in described.body, false);
-    // Viewer headers not trusted (production today): forged headers are ignored,
+    // No origin secret configured: nothing is trusted, forged headers are ignored,
     // and the edge's req.ip is never offered as the person's address.
     assert.deepEqual(described.body.requester, { ip: null, location: null });
 
@@ -380,7 +384,7 @@ test("device-code describe: what the approval page shows before approving, signe
     });
     assert.equal((await pending.json() as { code?: string }).code, "authorization_pending");
 
-    assert.deepEqual(await describe(app, bearer, "ZZZZ-ZZZZ"), { status: 404, body: { error: "Device authorization can't be approved", code: "user_code_invalid" } });
+    assert.deepEqual(await describe(app, bearer, "ZZZZ-ZZZZ"), { status: 404, body: { error: "No login matches this code. Check the code shown where you started the login, and type it again.", code: "user_code_invalid" } });
 
     // A ticket is this person's: another account's page can't use it.
     const other = await seedUser();
@@ -652,7 +656,7 @@ async function deniedAnswer(app: { baseUrl: string }, bearer: string) {
   const login = await startLogin(app);
   await approveCode(app, bearer, login.userCode, false);
   const answer = await pollToken(app, login.deviceCode);
-  assert.deepEqual(answer, { status: 403, body: { error: "Device authorization not ready", code: "access_denied" } as never });
+  assert.deepEqual(answer, { status: 403, body: { error: "This login was denied or revoked, or the account that approved it signed out. Start the login again.", code: "access_denied" } as never });
   return answer;
 }
 
@@ -796,7 +800,7 @@ test("a revoke link used after the client got its session signs that session out
       assert.equal(own.status, 200);
 
       // Used once: a second use says so.
-      assert.deepEqual(await revoke(app, token), { status: 409, body: { error: "This revoke link can't be used", code: "revoke_link_used" } as never });
+      assert.deepEqual(await revoke(app, token), { status: 409, body: { error: "This link was already used, so that device login is already revoked.", code: "revoke_link_used" } as never });
     });
   });
 });
@@ -817,7 +821,7 @@ test("a revoke link is refused when unknown, malformed or older than 24 hours", 
         .update(deviceAuthorizationRevokeTokens)
         .set({ expiresAt: new Date(Date.now() - 1000) })
         .where(eq(deviceAuthorizationRevokeTokens.tokenLookupHash, computeTokenLookupHash(token)));
-      assert.deepEqual(await revoke(app, token), { status: 410, body: { error: "This revoke link can't be used", code: "revoke_link_expired" } as never });
+      assert.deepEqual(await revoke(app, token), { status: 410, body: { error: "This link has expired. To sign out every device, change or reset your password.", code: "revoke_link_expired" } as never });
       // An expired link revoked nothing: the client still gets its session.
       assert.equal((await pollToken(app, grant.deviceCode)).status, 200);
     });
@@ -848,7 +852,7 @@ test("a revoke link that lands between the consume and the session's record stil
 
 test("the revoke route answers even with device login switched off", async () => {
   await withEnv(false, async (app) => {
-    assert.deepEqual(await revoke(app, "dvr_unknown"), { status: 404, body: { error: "This revoke link can't be used", code: "revoke_link_invalid" } as never });
+    assert.deepEqual(await revoke(app, "dvr_unknown"), { status: 404, body: { error: "This link isn't valid. To sign out every device, change or reset your password.", code: "revoke_link_invalid" } as never });
   });
 });
 
@@ -1188,7 +1192,10 @@ test("the device-session route check reads a path only when the router would rea
 });
 
 test("a device session can't retire an account, revoked or not; a person's own session still reaches the route", async () => {
-  await withEnv(true, async (app) => {
+  // The route is there on staging only; elsewhere it falls through before auth.
+  const previousBranch = process.env.SLOCK_RELEASE_BRANCH;
+  process.env.SLOCK_RELEASE_BRANCH = "staging";
+  try { await withEnv(true, async (app) => {
     await withMailbox(async (mailbox) => {
       const { id: userId, bearer } = await seedUser();
       const retire = async (token: string) => {
@@ -1206,7 +1213,10 @@ test("a device session can't retire an account, revoked or not; a person's own s
       assert.notEqual(await retire(bearer), "device_session_not_allowed");
       assert.notEqual(await retire((await signInForTest(userId)).token), "device_session_not_allowed");
     });
-  });
+  }); } finally {
+    if (previousBranch === undefined) delete process.env.SLOCK_RELEASE_BRANCH;
+    else process.env.SLOCK_RELEASE_BRANCH = previousBranch;
+  }
 });
 
 test("a used revoke link runs the cascade again, repairing a first click that left a key live", async () => {
@@ -1518,7 +1528,7 @@ test("retire-session needs both the session and a key that session issued; neith
       assert.equal((await retireSession(app, expiredAccessToken(keys.userId, fullFamilyId), keys.computer.apiKey)).body?.code, "session_not_device");
       // The session alone; the key alone; a key that isn't one.
       assert.deepEqual(await retireSession(app, keys.device.accessToken, null), { status: 401, body: { error: "This needs the Computer's own key as well as its session", code: "computer_key_required" } });
-      assert.deepEqual(await retireSession(app, null, keys.computer.apiKey), { status: 401, body: { error: "Invalid or expired token", code: "auth_required" } });
+      assert.deepEqual(await retireSession(app, null, keys.computer.apiKey), { status: 401, body: { error: "Invalid or expired token", code: "auth_required", errorCode: "auth_required" } });
       assert.equal((await retireSession(app, keys.device.accessToken, `sk_computer_${"0".repeat(64)}`)).body?.code, "computer_key_invalid");
       // A refresh token is not an access token.
       assert.equal((await retireSession(app, keys.device.refreshToken, keys.computer.apiKey)).status, 401);
@@ -1659,8 +1669,8 @@ test("retire-session names the Computer and the reason in its request trace, for
       const other = await deviceSession(app, keys.bearer);
       assert.equal((await retireSession(app, other.accessToken, keys.computer.apiKey)).body?.code, "computer_key_family_mismatch");
       assert.equal((await retireSession(app, keys.device.accessToken, keys.computer.apiKey)).status, 200);
-      const retireSpans = traceSink.getAllSpans().filter((span) =>
-        span.name === "server.http.request" && span.attrs?.route_pattern === "/api/computer/retire-session");
+      const retireSpans = await waitForRequestSpans(() => traceSink.getAllSpans().filter((span) =>
+        span.name === "server.http.request" && span.attrs?.route_pattern === "/api/computer/retire-session"), 2);
       assert.equal(retireSpans.length, 2);
       for (const span of retireSpans) {
         assert.equal(span.attrs?.machine_id_present, true);
@@ -1677,8 +1687,8 @@ test("retire-session names the Computer and the reason in its request trace, for
       // and the trace still names the Computer.
       const badSignature = jwt.sign({ sub: keys.userId, type: "access", familyId: "f" }, "not-the-server-secret", { expiresIn: 60 });
       assert.equal((await retireSession(app, badSignature, keys.computer.apiKey)).status, 401);
-      const refused = traceSink.getAllSpans().filter((span) =>
-        span.name === "server.http.request" && span.attrs?.route_pattern === "/api/computer/retire-session")[2];
+      const refused = (await waitForRequestSpans(() => traceSink.getAllSpans().filter((span) =>
+        span.name === "server.http.request" && span.attrs?.route_pattern === "/api/computer/retire-session"), 3))[2];
       assert.equal(refused?.attrs?.error_code, "session_token_invalid");
       assert.equal(refused?.attrs?.machine_id_hash, retireSpans[0]!.attrs?.machine_id_hash);
     });
@@ -1706,16 +1716,6 @@ test("retire-session accepts an expired access token of the session (the key is 
       assert.deepEqual(await keys.state(), { own: "live", device: "live", runner: "live", computer: "live" });
     });
   });
-});
-
-test("only retire-session verifies a token without its expiry", () => {
-  const src = join(import.meta.dirname, "..");
-  const users = (readdirSync(src, { recursive: true }) as string[])
-    .filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts"))
-    .filter((f) => readFileSync(join(src, f), "utf8").includes("verifyTokenSignatureIgnoringExpiry"))
-    .map((f) => f.split("\\").join("/"))
-    .sort();
-  assert.deepEqual(users, ["middleware/auth.ts", "routes/computerRetireSession.ts"]);
 });
 
 test("retire-session refuses a revoked session, with an expired token too", async () => {

@@ -1,7 +1,6 @@
 import { fillJointMembersFromChannelHumans } from "../test/jointMemberFill";
 import { fixturePasswordHash, tokenForHuman } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 
@@ -35,6 +34,7 @@ import { mintAgentCredential } from "../services/agentCredentialService";
 import * as channelService from "../services/channelService";
 import { createMessage } from "../services/messageService";
 import * as taskService from "../services/taskService";
+import { backfillJointTaskConversationProjectionsForLocalParent } from "../services/taskConversationService";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -430,570 +430,6 @@ test("GET /api/tasks/server hides membership-gated joint tasks from non-members"
     assert.ok(closedSnapshot.tasks.some((task) => task.id === publicTask.id));
 });
 
-test("human joint task create/convert/delete summaries persist canonically and fan out to every local surface", async ({ app }) => {
-    const hostOwner = await seedUser("joint-sys-host@slock.test", "joint-sys-host");
-    const peerOwner = await seedUser("joint-sys-peer@slock.test", "joint-sys-peer");
-    const fixture = await createJointFixture({
-      slug: "joint-sys",
-      channelName: "joint-sys-room",
-      hostOwnerId: hostOwner.id,
-      peerOwnerId: peerOwner.id,
-    });
-    const hostAgent = await createAgent(fixture.hostServer.id, "joint-sys-host-agent", { runtime: "claude" });
-    const peerAgent = await createAgent(fixture.peerServer.id, "joint-sys-peer-agent", { runtime: "claude" });
-    await channelService.addAgent(fixture.hostProjection.id, hostAgent.id);
-    await channelService.addAgent(fixture.peerProjection.id, peerAgent.id);
-
-    const events = installFakeIo(app.app);
-    const deliveries = installRecordingOrchestrator(app.app);
-  const token = await tokenForHuman(hostOwner.email);
-    const headers = authHeaders(token, fixture.hostServer.id);
-
-    // --- create ---
-    const createRes = await fetch(`${app.baseUrl}/api/tasks/channel/${fixture.hostProjection.id}`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ tasks: [{ title: "joint summary task" }] }),
-    });
-    assert.equal(createRes.status, 200, `expected joint create 200, got ${createRes.status}`);
-    const createBody = await createRes.json() as { tasks: Array<{ id: string; messageId: string | null }> };
-    const createdTaskId = createBody.tasks[0]!.id;
-    const createdTaskBodyMessageId = createBody.tasks[0]!.messageId;
-    assert.ok(createdTaskBodyMessageId, "created task must expose its canonical body message id");
-
-    // Agent delivery for the actual task body is a distinct, load-bearing path
-    // from the later system summary. Both local projections must receive the
-    // same canonical body message id/content, rewritten only at channel_id.
-    await waitFor(() => {
-      for (const [agentId, localChannelId] of [
-        [hostAgent.id, fixture.hostProjection.id],
-        [peerAgent.id, fixture.peerProjection.id],
-      ] as const) {
-        const hits: Delivery[] = deliveries.filter((delivery) => (
-          delivery.agentId === agentId
-          && delivery.payload.message_id === createdTaskBodyMessageId
-        ));
-        assert.equal(hits.length, 1, `agent ${agentId} should receive exactly one projected task body`);
-        assert.equal(hits[0]!.payload.content, "joint summary task");
-        assert.equal(hits[0]!.payload.channel_id, localChannelId);
-      }
-    });
-
-    let createdSummaryId = "";
-    await waitFor(async () => {
-      const summaries = await findSystemMessages("new task");
-      assert.equal(summaries.length, 1, "exactly one durable create summary row");
-      assert.equal(summaries[0]!.channelId, fixture.canonical.id, "create summary must persist canonically");
-      createdSummaryId = summaries[0]!.id;
-    });
-
-    // Realtime projection: every local surface room gets the summary with its own local channelId.
-    await waitFor(() => {
-      for (const local of [fixture.hostProjection, fixture.peerProjection]) {
-        const hit = events.find((event) =>
-          event.event === "message:new"
-          && event.rooms.includes(`channel:${local.id}`)
-          && (event.payload as { id?: string }).id === createdSummaryId);
-        assert.ok(hit, `expected message:new in room channel:${local.id}`);
-        assert.equal((hit.payload as { channelId?: string }).channelId, local.id);
-      }
-    });
-
-    // Inbox facts: per-surface rows, with the causal actor born-read.
-    await waitFor(async () => {
-      const db = getDb();
-      const facts = await db.select().from(inboxNotificationFacts).where(eq(inboxNotificationFacts.messageId, createdSummaryId));
-      const peerFact = facts.find((fact) => fact.receiverType === "user" && fact.receiverId === peerOwner.id);
-      assert.ok(peerFact, "peer owner should have an inbox fact");
-      assert.equal(peerFact.sourceChannelId, fixture.peerProjection.id);
-      assert.equal(peerFact.unreadEligible, true);
-      const hostFact = facts.find((fact) => fact.receiverType === "user" && fact.receiverId === hostOwner.id);
-      assert.ok(hostFact, "host owner should have an inbox fact");
-      assert.equal(hostFact.sourceChannelId, fixture.hostProjection.id);
-      assert.equal(hostFact.unreadEligible, false, "causal actor's own row is born-read");
-    });
-
-    // Agent delivery: the peer agent is notified on its own local surface.
-    await waitFor(() => {
-      const hit = deliveries.find((delivery) =>
-        delivery.agentId === peerAgent.id
-        && delivery.payload.message_id === createdSummaryId);
-      assert.ok(hit, "peer agent should receive the create summary");
-      assert.equal(hit.payload.channel_id, fixture.peerProjection.id);
-      assert.equal(hit.payload.sender_type, "system");
-    });
-
-    // --- convert ---
-    const convertTarget = await createMessage(fixture.canonical.id, "user", hostOwner.id, "convert me into a joint task");
-    const convertRes = await fetch(`${app.baseUrl}/api/tasks/convert-message`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ messageId: convertTarget.id }),
-    });
-    assert.equal(convertRes.status, 200, `expected joint convert 200, got ${convertRes.status}`);
-    await waitFor(async () => {
-      const summaries = await findSystemMessages("converted a message to task");
-      assert.equal(summaries.length, 1, "exactly one durable convert summary row");
-      assert.equal(summaries[0]!.channelId, fixture.canonical.id, "convert summary must persist canonically");
-    });
-
-    // --- delete ---
-    const deleteRes = await fetch(`${app.baseUrl}/api/tasks/${createdTaskId}`, {
-      method: "DELETE",
-      headers,
-    });
-    assert.equal(deleteRes.status, 200, `expected joint delete 200, got ${deleteRes.status}`);
-    await waitFor(async () => {
-      const summaries = await findSystemMessages("deleted #");
-      assert.equal(summaries.length, 1, "exactly one durable delete summary row");
-      assert.equal(summaries[0]!.channelId, fixture.canonical.id, "delete summary must persist canonically");
-    });
-
-    // No summary may ever be persisted into a local projection id.
-    const db = getDb();
-    const allSystem = await db.select().from(messages).where(eq(messages.messageType, "system"));
-    for (const row of allSystem) {
-      assert.notEqual(row.channelId, fixture.hostProjection.id, "system row leaked into host local projection");
-      assert.notEqual(row.channelId, fixture.peerProjection.id, "system row leaked into peer local projection");
-    }
-});
-
-test("agent joint task create summaries (legacy internal + Agent API) persist canonically and reach peer agents", async ({ app }) => {
-    const hostOwner = await seedUser("joint-agent-host@slock.test", "joint-agent-host");
-    const peerOwner = await seedUser("joint-agent-peer@slock.test", "joint-agent-peer");
-    const fixture = await createJointFixture({
-      slug: "joint-agent-sys",
-      channelName: "joint-agent-room",
-      hostOwnerId: hostOwner.id,
-      peerOwnerId: peerOwner.id,
-    });
-    const hostAgent = await createAgent(fixture.hostServer.id, "joint-agent-host-agent", { runtime: "claude" });
-    await channelService.addAgent(fixture.hostProjection.id, hostAgent.id);
-    const peerAgent = await createAgent(fixture.peerServer.id, "joint-agent-peer-agent", { runtime: "claude" });
-    await channelService.addAgent(fixture.peerProjection.id, peerAgent.id);
-    const { machine, apiKey } = await registerMachine(fixture.peerServer.id, peerOwner.id, "joint-agent-machine");
-    await placeAgentOnMachine(peerAgent.id, machine.id);
-    const { apiKey: agentApiKey } = await mintAgentCredential({
-      agentId: peerAgent.id,
-      scopes: ["tasks"],
-      name: "joint-agent-task-create",
-      issuedVia: "human",
-      createdByUserId: peerOwner.id,
-    });
-    const { apiKey: hostAgentApiKey } = await mintAgentCredential({
-      agentId: hostAgent.id,
-      scopes: ["tasks"],
-      name: "joint-agent-task-assign",
-      issuedVia: "human",
-      createdByUserId: hostOwner.id,
-    });
-
-    const deliveries = installRecordingOrchestrator(app.app);
-    const realtimeEvents = installFakeIo(app.app);
-
-    // --- legacy Agent route (internal.ts) ---
-    const legacyRes = await fetch(`${app.baseUrl}/internal/agent/${peerAgent.id}/tasks`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ channel: `#${fixture.peerProjection.name}`, tasks: [{ title: "legacy agent joint task" }] }),
-    });
-    assert.equal(legacyRes.status, 200, `expected legacy joint create 200, got ${legacyRes.status}`);
-
-    let legacySummaryId = "";
-    await waitFor(async () => {
-      const summaries = await findSystemMessages("legacy agent joint task");
-      assert.equal(summaries.length, 1, "exactly one durable legacy-agent create summary");
-      assert.equal(summaries[0]!.channelId, fixture.canonical.id, "legacy agent summary must persist canonically");
-      legacySummaryId = summaries[0]!.id;
-    });
-    await waitFor(() => {
-      const hit = deliveries.find((delivery) =>
-        delivery.agentId === hostAgent.id
-        && delivery.payload.message_id === legacySummaryId);
-      assert.ok(hit, "host agent should receive the legacy-agent create summary");
-      assert.equal(hit.payload.channel_id, fixture.hostProjection.id);
-    });
-    const [legacyBody] = await getDb().select().from(messages).where(and(
-      eq(messages.channelId, fixture.canonical.id),
-      eq(messages.content, "legacy agent joint task"),
-      eq(messages.messageType, "chat"),
-    ));
-    assert.ok(legacyBody);
-    await waitFor(() => {
-      const hit = deliveries.find((delivery) =>
-        delivery.agentId === hostAgent.id
-        && delivery.payload.message_id === legacyBody.id);
-      assert.ok(hit, "host agent should receive the projected legacy task body");
-      assert.equal(hit.payload.channel_id, fixture.hostProjection.id);
-    });
-
-    // --- Agent API route (internalAgentApi.ts) ---
-    const agentApiRes = await fetch(`${app.baseUrl}/internal/agent-api/tasks`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${agentApiKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ channel: `#${fixture.peerProjection.name}`, tasks: [{ title: "agent api joint task" }] }),
-    });
-    assert.equal(agentApiRes.status, 200, `expected Agent API joint create 200, got ${agentApiRes.status}: ${await agentApiRes.clone().text().catch(() => "")}`);
-    const agentApiBody = await agentApiRes.json() as { tasks: Array<{ taskNumber: number; title: string }> };
-    assert.equal(agentApiBody.tasks.length, 1);
-
-    // Handle resolution and assignment eligibility both use the union of
-    // active projections: a host-side agent can assign to a peer-only human
-    // visible through the joint channel, without that human joining hostServer.
-    const assignPeerHumanRes = await fetch(`${app.baseUrl}/internal/agent-api/tasks/assign`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${hostAgentApiKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        channel: `#${fixture.hostProjection.name}`,
-        task_number: agentApiBody.tasks[0]!.taskNumber,
-        assignee: `@${peerOwner.name}`,
-      }),
-    });
-    assert.equal(
-      assignPeerHumanRes.status,
-      200,
-      `peer-only joint member should resolve through the aggregated directory: ${await assignPeerHumanRes.clone().text()}`,
-    );
-    const [assignedRow] = await getDb().select().from(tasks).where(and(
-      eq(tasks.channelId, fixture.canonical.id),
-      eq(tasks.taskNumber, agentApiBody.tasks[0]!.taskNumber),
-    ));
-    assert.equal(assignedRow.claimedByType, "user");
-    assert.equal(assignedRow.claimedById, peerOwner.id);
-
-    const listRes = await fetch(
-      `${app.baseUrl}/internal/agent-api/tasks?channel=${encodeURIComponent(`#${fixture.peerProjection.name}`)}`,
-      { headers: { Authorization: `Bearer ${agentApiKey}` } },
-    );
-    assert.equal(listRes.status, 200, `expected Agent API joint list 200, got ${listRes.status}`);
-    const listBody = await listRes.json() as { tasks: Array<{ channelId: string; title: string }>; scope: string; pagination: unknown };
-    assert.equal(listBody.scope, "channel");
-    assert.deepEqual(listBody.pagination, { mode: "complete", truncated: false });
-    assert.equal(listBody.tasks.filter((task) => task.title.includes("joint task")).length, 2);
-    assert.ok(
-      listBody.tasks.filter((task) => task.title.includes("joint task")).every((task) => task.channelId === fixture.peerProjection.id),
-      "Agent API list must project every canonical row to the caller's local joint id",
-    );
-
-    const [legacyTask] = await getDb().select().from(tasks).where(and(
-      eq(tasks.channelId, fixture.canonical.id),
-      eq(tasks.title, "legacy agent joint task"),
-    ));
-    assert.ok(legacyTask);
-    await getDb().update(tasks).set({
-      claimedByType: "agent",
-      claimedById: peerAgent.id,
-      claimedAt: new Date(),
-    }).where(eq(tasks.id, legacyTask.id));
-    const mineRes = await fetch(`${app.baseUrl}/internal/agent-api/tasks?mine=true&status=all`, {
-      headers: { Authorization: `Bearer ${agentApiKey}` },
-    });
-    assert.equal(mineRes.status, 200, `expected Agent API mine list 200, got ${mineRes.status}`);
-    const mineBody = await mineRes.json() as {
-      tasks: Array<{ channelId: string; channelRef?: string; title: string }>;
-    };
-    const mineJointTask = mineBody.tasks.find((task) => task.title === "legacy agent joint task");
-    assert.ok(mineJointTask, "canonical joint assignment must appear in the cross-channel mine view");
-    assert.equal(mineJointTask.channelId, fixture.peerProjection.id);
-    assert.equal(mineJointTask.channelRef, `#${fixture.peerProjection.name}`);
-    assert.equal(
-      mineBody.tasks.some((task) => task.channelId === fixture.canonical.id),
-      false,
-      "canonical joint storage must never appear as an agent-facing mine target",
-    );
-
-    await getDb().update(tasks).set({
-      claimedByType: "agent",
-      claimedById: hostAgent.id,
-      claimedAt: new Date(),
-    }).where(and(
-      eq(tasks.channelId, fixture.canonical.id),
-      eq(tasks.taskNumber, agentApiBody.tasks[0]!.taskNumber),
-    ));
-    const hostMineRes = await fetch(`${app.baseUrl}/internal/agent-api/tasks?mine=true&status=all`, {
-      headers: { Authorization: `Bearer ${hostAgentApiKey}` },
-    });
-    assert.equal(hostMineRes.status, 200, `expected host Agent API mine list 200, got ${hostMineRes.status}`);
-    const hostMineBody = await hostMineRes.json() as {
-      tasks: Array<{ channelId: string; channelRef?: string; title: string }>;
-    };
-    const hostMineJointTask = hostMineBody.tasks.find((task) => task.title === "agent api joint task");
-    assert.ok(hostMineJointTask, "host assignment must resolve through the host local projection");
-    assert.equal(hostMineJointTask.channelId, fixture.hostProjection.id);
-    assert.equal(hostMineJointTask.channelRef, `#${fixture.hostProjection.name}`);
-    assert.equal(
-      hostMineBody.tasks.some((task) => task.title === "legacy agent joint task"),
-      false,
-      "a peer-server agent assignment must not leak into the host agent's mine view",
-    );
-
-    // An unresolved/hidden assignee must fail before either the task body or
-    // canonical task row is written. Joint support must not weaken atomic
-    // assigned-create merely because resolution spans two local projections.
-    const rejectedTitle = "joint assigned create must remain atomic";
-    const rejectedCreateRes = await fetch(`${app.baseUrl}/internal/agent-api/tasks`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${agentApiKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        channel: `#${fixture.peerProjection.name}`,
-        tasks: [{ title: rejectedTitle }],
-        assignee: "@joint-missing-assignee",
-      }),
-    });
-    assert.equal(rejectedCreateRes.status, 404);
-    const rejectedCreateBody = await rejectedCreateRes.json() as { code: string };
-    assert.equal(rejectedCreateBody.code, "assignee_not_assignable");
-    assert.equal(
-      (await getDb().select().from(tasks).where(eq(tasks.title, rejectedTitle))).length,
-      0,
-      "failed assigned-create must not leave a canonical task row",
-    );
-    assert.equal(
-      (await getDb().select().from(messages).where(eq(messages.content, rejectedTitle))).length,
-      0,
-      "failed assigned-create must not leave a task body message",
-    );
-
-    // A corrupted cross-server membership row can appear in old/imported data:
-    // the channel-visible directory resolves the handle, but an agent is only
-    // reachable through a projection owned by its own server. This must reach
-    // the transaction and fail closed before either durable row is inserted.
-    const misboundAgent = await createAgent(
-      fixture.hostServer.id,
-      "joint-cross-server-misbound",
-      { runtime: "claude" },
-    );
-    await getDb().insert(channelAgents).values({
-      channelId: fixture.peerProjection.id,
-      agentId: misboundAgent.id,
-      role: "member",
-    });
-    const misboundTitle = "joint assigned create rejects cross-server membership";
-    const misboundCreateRes = await fetch(`${app.baseUrl}/internal/agent-api/tasks`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${agentApiKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        channel: `#${fixture.peerProjection.name}`,
-        tasks: [{ title: misboundTitle }],
-        assignee: `@${misboundAgent.name}`,
-      }),
-    });
-    assert.equal(misboundCreateRes.status, 403);
-    const misboundCreateBody = await misboundCreateRes.json() as { code: string };
-    assert.equal(misboundCreateBody.code, "assignee_cannot_claim");
-    assert.equal(
-      (await getDb().select().from(tasks).where(eq(tasks.title, misboundTitle))).length,
-      0,
-      "cross-server assigned-create must not leave a canonical task row",
-    );
-    assert.equal(
-      (await getDb().select().from(messages).where(eq(messages.content, misboundTitle))).length,
-      0,
-      "cross-server assigned-create must not leave a task body message",
-    );
-
-    // Atomic assigned-create now matches an ordinary channel: assigning self
-    // starts work immediately, persists one canonical directed receipt, and
-    // projects that receipt once to each local room. Only the resolved agent
-    // gets directed `mentioned:true` delivery on its reachable local surface.
-    const assignedCreateRes = await fetch(`${app.baseUrl}/internal/agent-api/tasks`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${agentApiKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        channel: `#${fixture.peerProjection.name}`,
-        tasks: [{ title: "direct assigned joint task" }],
-        assignee: `@${peerAgent.name}`,
-      }),
-    });
-    assert.equal(
-      assignedCreateRes.status,
-      200,
-      `expected assigned joint create 200, got ${assignedCreateRes.status}: ${await assignedCreateRes.clone().text().catch(() => "")}`,
-    );
-    const assignedCreateBody = await assignedCreateRes.json() as {
-      tasks: Array<{
-        taskNumber: number;
-        status: string;
-        claimedByType: string | null;
-        claimedById: string | null;
-        claimedAt: string | null;
-      }>;
-      assignmentReceipt?: { messageId: string; state: string; assignee: string };
-    };
-    assert.equal(assignedCreateBody.tasks.length, 1);
-    assert.equal(assignedCreateBody.tasks[0]!.status, "in_progress", "self assigned create starts work");
-    assert.equal(assignedCreateBody.tasks[0]!.claimedByType, "agent");
-    assert.equal(assignedCreateBody.tasks[0]!.claimedById, peerAgent.id);
-    assert.ok(assignedCreateBody.tasks[0]!.claimedAt, "self assigned create stamps claimedAt");
-    assert.equal(assignedCreateBody.assignmentReceipt?.state, "started");
-    assert.equal(assignedCreateBody.assignmentReceipt?.assignee, `@${peerAgent.name}`);
-
-    await waitFor(async () => {
-      const receiptId = assignedCreateBody.assignmentReceipt?.messageId;
-      assert.ok(receiptId, "assigned create returns receipt id");
-      const [receipt] = await getDb().select().from(messages).where(eq(messages.id, receiptId));
-      assert.ok(receipt, "assigned create receipt row should exist");
-      assert.equal(receipt.channelId, fixture.canonical.id, "assigned create receipt persists canonically");
-
-      const mentionRows = await getDb().select().from(messageMentions).where(eq(messageMentions.messageId, receipt.id));
-      assert.equal(mentionRows.length, 1, "assigned create receipt has one logical mention");
-      assert.equal(mentionRows[0]!.targetType, "agent");
-      assert.equal(mentionRows[0]!.targetId, peerAgent.id);
-      assert.equal(mentionRows[0]!.channelId, fixture.peerProjection.id, "mention binds to the assignee's reachable projection");
-
-      const facts = await getDb().select().from(inboxNotificationFacts).where(eq(inboxNotificationFacts.messageId, receipt.id));
-      const personalFacts = facts.filter((fact) => fact.receiverType === "agent" && fact.receiverId === peerAgent.id);
-      assert.equal(personalFacts.length, 1, "assigned create receipt has one assignee personal fact");
-      assert.equal(personalFacts[0]!.sourceChannelId, fixture.peerProjection.id);
-
-      const receiptDeliveries = deliveries.filter((delivery) => delivery.payload.message_id === receipt.id);
-      const assigneeDeliveries = receiptDeliveries.filter((delivery) => delivery.agentId === peerAgent.id);
-      assert.equal(assigneeDeliveries.length, 1, "resolved assignee gets one directed receipt delivery");
-      assert.equal(assigneeDeliveries[0]!.payload.channel_id, fixture.peerProjection.id);
-      assert.equal(assigneeDeliveries[0]!.payload.mentioned, true);
-      assertMessageNewProjectedToLocalRooms(
-        realtimeEvents,
-        receipt.id,
-        [fixture.hostProjection, fixture.peerProjection],
-        "assigned create assignment receipt",
-      );
-    });
-
-    const assignedOtherRes = await fetch(`${app.baseUrl}/internal/agent-api/tasks`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${hostAgentApiKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        channel: `#${fixture.hostProjection.name}`,
-        tasks: [{ title: "joint task assigned to peer human" }],
-        assignee: `@${peerOwner.name}`,
-      }),
-    });
-    assert.equal(
-      assignedOtherRes.status,
-      200,
-      `expected peer-human assigned create 200, got ${assignedOtherRes.status}: ${await assignedOtherRes.clone().text().catch(() => "")}`,
-    );
-    const assignedOtherBody = await assignedOtherRes.json() as {
-      tasks: Array<{ status: string; claimedByType: string | null; claimedById: string | null; claimedAt: string | null }>;
-      assignmentReceipt?: { messageId: string; state: string; assignee: string };
-    };
-    assert.equal(assignedOtherBody.tasks[0]!.status, "todo", "assigning another actor must not claim progress for them");
-    assert.equal(assignedOtherBody.tasks[0]!.claimedByType, "user");
-    assert.equal(assignedOtherBody.tasks[0]!.claimedById, peerOwner.id);
-    assert.equal(assignedOtherBody.tasks[0]!.claimedAt, null);
-    assert.equal(assignedOtherBody.assignmentReceipt?.state, "assigned");
-    assert.equal(assignedOtherBody.assignmentReceipt?.assignee, `@${peerOwner.name}`);
-    const [assignedOtherMention] = await getDb().select().from(messageMentions).where(
-      eq(messageMentions.messageId, assignedOtherBody.assignmentReceipt!.messageId),
-    );
-    assert.equal(
-      assignedOtherMention.channelId,
-      fixture.peerProjection.id,
-      "peer-only human receipt binds to the projection where the assignee is reachable",
-    );
-    assert.ok(
-      assignedOtherMention.notifiedAt,
-      "peer-only human receipt must stamp delivery despite canonical-message/local-projection channel ids",
-    );
-
-    let agentApiSummaryId = "";
-    await waitFor(async () => {
-      const summaries = (await findSystemMessages("agent api joint task"))
-        .filter((message) => message.content.startsWith("📋 "));
-      assert.equal(summaries.length, 1, "exactly one durable Agent API create summary");
-      assert.equal(summaries[0]!.channelId, fixture.canonical.id, "Agent API summary must persist canonically");
-      agentApiSummaryId = summaries[0]!.id;
-    });
-    await waitFor(() => {
-      const hit = deliveries.find((delivery) =>
-        delivery.agentId === hostAgent.id
-        && delivery.payload.message_id === agentApiSummaryId);
-      assert.ok(hit, "host agent should receive the Agent API create summary");
-      assert.equal(hit.payload.channel_id, fixture.hostProjection.id);
-    });
-    const [agentApiBodyMessage] = await getDb().select().from(messages).where(and(
-      eq(messages.channelId, fixture.canonical.id),
-      eq(messages.content, "agent api joint task"),
-      eq(messages.messageType, "chat"),
-    ));
-    assert.ok(agentApiBodyMessage);
-    await waitFor(() => {
-      const hit = deliveries.find((delivery) =>
-        delivery.agentId === hostAgent.id
-        && delivery.payload.message_id === agentApiBodyMessage.id);
-      assert.ok(hit, "host agent should receive the projected Agent API task body");
-      assert.equal(hit.payload.channel_id, fixture.hostProjection.id);
-    });
-
-    // Inbox facts land on both local surfaces for the Agent API summary too.
-    await waitFor(async () => {
-      const db = getDb();
-      const facts = await db.select().from(inboxNotificationFacts).where(eq(inboxNotificationFacts.messageId, agentApiSummaryId));
-      assert.ok(facts.some((fact) => fact.receiverType === "user" && fact.receiverId === hostOwner.id && fact.sourceChannelId === fixture.hostProjection.id));
-      assert.ok(facts.some((fact) => fact.receiverType === "user" && fact.receiverId === peerOwner.id && fact.sourceChannelId === fixture.peerProjection.id));
-    });
-});
-
-test("claiming a joint task lazy-creates the thread through joint projections (canonical authority + local thread ids)", async ({ app }) => {
-    const db = getDb();
-    const hostOwner = await seedUser("joint-thread-host@slock.test", "joint-thread-host");
-    const peerOwner = await seedUser("joint-thread-peer@slock.test", "joint-thread-peer");
-    const fixture = await createJointFixture({
-      slug: "joint-thread",
-      channelName: "joint-thread-room",
-      hostOwnerId: hostOwner.id,
-      peerOwnerId: peerOwner.id,
-    });
-    const { tasks: [task] } = await taskService.createTasks(fixture.canonical.id, "user", hostOwner.id, [{ title: "joint lifecycle thread task" }]);
-
-    installFakeIo(app.app);
-    installRecordingOrchestrator(app.app);
-  const token = await tokenForHuman(hostOwner.email);
-
-    // Claim before anyone ever opened the task thread.
-    const claimRes = await fetch(`${app.baseUrl}/api/tasks/${task.id}/claim`, {
-      method: "PATCH",
-      headers: authHeaders(token, fixture.hostServer.id),
-    });
-    assert.equal(claimRes.status, 200, `expected joint claim 200, got ${claimRes.status}`);
-
-    await waitFor(async () => {
-      const summaries = await findSystemMessages("claimed #");
-      assert.equal(summaries.length, 1, "exactly one durable lifecycle row (no per-surface duplicates)");
-      const summary = summaries[0]!;
-
-      // Canonical one-row authority: the thread holding the lifecycle message is
-      // the single canonical thread for this task message.
-      const [jointThread] = await db.select().from(jointChannels).where(eq(jointChannels.canonicalChannelId, summary.channelId));
-      assert.ok(jointThread, "canonical thread must be registered as a joint thread");
-      const [canonicalThread] = await db.select().from(channels).where(and(
-        eq(channels.id, jointThread.canonicalChannelId),
-        eq(channels.type, "thread"),
-        eq(channels.parentMessageId, task.messageId),
-      ));
-      assert.ok(canonicalThread, "lifecycle message must live in the canonical thread");
-      const allCanonicalThreads = await db.select().from(channels).where(and(
-        eq(channels.type, "thread"),
-        eq(channels.parentMessageId, task.messageId),
-      ));
-      assert.equal(allCanonicalThreads.length, 1, "exactly one canonical thread row (local projections carry parentMessageId=null)");
-
-      // Local thread projections exist on BOTH servers with distinct local ids.
-      const bindings = await db.select().from(jointChannelServers).where(eq(jointChannelServers.jointChannelId, jointThread.id));
-      assert.equal(bindings.length, 2, "expected host + peer local thread projections");
-      const bindingServerIds = bindings.map((binding) => binding.serverId).sort();
-      assert.deepEqual(bindingServerIds, [fixture.hostServer.id, fixture.peerServer.id].sort());
-      const localThreadIds = bindings.map((binding) => binding.localChannelId);
-      assert.notEqual(localThreadIds[0], localThreadIds[1]);
-      assert.equal(localThreadIds.includes(jointThread.canonicalChannelId), false, "local thread ids must differ from canonical");
-      for (const localThreadId of localThreadIds) {
-        const localThread = await channelService.getChannel(localThreadId);
-        assert.ok(localThread, `local thread ${localThreadId} should exist`);
-        assert.equal(localThread.type, "thread");
-      }
-    });
-});
-
 test("one logical user in both joint servers has one canonical assignee and two local authorization surfaces", async ({ app }) => {
     const db = getDb();
     const user = await seedUser("joint-dual-server-user@slock.test", "joint-dual-server-user");
@@ -1029,32 +465,32 @@ test("one logical user in both joint servers has one canonical assignee and two 
     assert.equal(stored.createdById, user.id);
     assert.equal(stored.claimedById, null);
 
+    // Task v2: a person's create without a source posts their own message
+    // first (the task's source); creating the task itself posts nothing.
+    assert.ok(stored.sourceMessageId, "the web create posted its source message");
     await waitFor(async () => {
-      const summaries = await findSystemMessages("one person, two server memberships");
-      assert.equal(summaries.length, 1, "one canonical create summary should exist");
-      for (const messageId of [created.messageId, summaries[0]!.id]) {
-        const facts = await db.select().from(inboxNotificationFacts).where(eq(
-          inboxNotificationFacts.messageId,
-          messageId,
-        ));
-        const personalFacts = facts.filter((fact) => fact.receiverType === "user" && fact.receiverId === user.id);
-        assert.equal(
-          personalFacts.length,
-          1,
-          "one global user present on both projections must get one receipt per canonical message",
-        );
-        assert.equal(personalFacts[0]!.unreadEligible, false, "the sender/causal actor's one receipt remains born-read");
-      }
+      const messageId = stored.sourceMessageId!;
+      const facts = await db.select().from(inboxNotificationFacts).where(eq(
+        inboxNotificationFacts.messageId,
+        messageId,
+      ));
+      // The source is the person's own ordinary send: as any joint send, it
+      // records one fact per local projection the sender is on, each born-read.
+      const personalFacts = facts.filter((fact) => fact.receiverType === "user" && fact.receiverId === user.id);
+      assert.deepEqual(
+        personalFacts.map((fact) => fact.sourceChannelId).sort(),
+        [fixture.hostProjection.id, fixture.peerProjection.id].sort(),
+        "an ordinary joint send is keyed per local projection",
+      );
+      assert.ok(personalFacts.every((fact) => fact.unreadEligible === false), "the sender's own send is born-read on every surface");
       for (const localChannelId of [fixture.hostProjection.id, fixture.peerProjection.id]) {
-        for (const messageId of [created.messageId, summaries[0]!.id]) {
-          assert.ok(
-            realtimeEvents.some((event) =>
-              event.event === "message:new"
-              && event.rooms.includes(`channel:${localChannelId}`)
-              && (event.payload as { id?: string }).id === messageId),
-            `realtime is connection/surface fanout, so local room ${localChannelId} must receive ${messageId}`,
-          );
-        }
+        assert.ok(
+          realtimeEvents.some((event) =>
+            event.event === "message:new"
+            && event.rooms.includes(`channel:${localChannelId}`)
+            && (event.payload as { id?: string }).id === messageId),
+          `realtime is connection/surface fanout, so local room ${localChannelId} must receive ${messageId}`,
+        );
       }
     });
 
@@ -1114,6 +550,28 @@ test("one logical user in both joint servers has one canonical assignee and two 
       assert.equal(numberBody.task.revision, claimBody.task.revision);
     }
 
+    // Task v2: the task's own lines (the assignment, the start) live in its
+    // conversation. One global user present on both projections gets one
+    // receipt per canonical line, and as their causal actor it is born-read.
+    await waitFor(async () => {
+      const [withConversation] = await db.select().from(tasks).where(eq(tasks.id, created.id));
+      assert.ok(withConversation?.conversationChannelId, "the assignment created the task's conversation");
+      const lines = await db.select().from(messages).where(and(
+        eq(messages.channelId, withConversation.conversationChannelId),
+        eq(messages.messageType, "system"),
+      ));
+      assert.ok(lines.length > 0, "the assignment and the start are announced in the conversation");
+      for (const line of lines) {
+        const facts = await db.select().from(inboxNotificationFacts).where(and(
+          eq(inboxNotificationFacts.messageId, line.id),
+          eq(inboxNotificationFacts.receiverType, "user"),
+          eq(inboxNotificationFacts.receiverId, user.id),
+        ));
+        assert.equal(facts.length, 1, "one global user present on both projections must get one receipt per canonical line");
+        assert.equal(facts[0]!.unreadEligible, false, "the causal actor's one receipt remains born-read");
+      }
+    });
+
     const canonicalRows = await db.select().from(tasks).where(eq(tasks.id, created.id));
     assert.equal(canonicalRows.length, 1, "dual membership must not duplicate the canonical task");
     const events = await db.select().from(taskEvents).where(eq(taskEvents.taskId, created.id));
@@ -1169,6 +627,58 @@ test("disconnect clears an assignee no active projection can still reach, and sa
     assert.equal(payload.previousAssigneeType, "user");
     assert.equal(disconnectEvent.actorId, peerOwner.id, "the disconnecting user is the actor");
     assert.equal(disconnectEvent.actorType, "user");
+});
+
+// #wg-rbac:#115: a disconnect took the server's thread copies with it but left
+// its task-conversation copies active, so RisingWave (projection mapping on
+// status = 'active') kept mapping them to the canonical conversation. They go
+// the same way now (a status update, as for threads), and a rejoin reuses the row.
+test("disconnect marks the server's task-conversation faces disconnected; a rejoin reactivates the row", async ({ app }) => {
+  const hostOwner = await seedUser("jd-taskface-host@slock.test", "jd-taskface-host");
+  const peerOwner = await seedUser("jd-taskface-peer@slock.test", "jd-taskface-peer");
+  const fixture = await createJointFixture({ slug: "jd-taskface", channelName: "jd-taskface-room", hostOwnerId: hostOwner.id, peerOwnerId: peerOwner.id });
+  const db = getDb();
+  const headers = authHeaders(await tokenForHuman(hostOwner.email), fixture.hostServer.id);
+  const source = await createMessage(fixture.canonical.id, "user", hostOwner.id, "a task with a conversation");
+  const createRes = await fetch(`${app.baseUrl}/api/tasks/channel/${fixture.hostProjection.id}`, {
+    method: "POST", headers, body: JSON.stringify({ tasks: [{ title: "task face", sourceMessageId: source.id }] }),
+  });
+  assert.equal(createRes.status, 200, await createRes.clone().text());
+  const taskId = (await createRes.json() as { tasks: Array<{ id: string }> }).tasks[0]!.id;
+  const open = await fetch(`${app.baseUrl}/api/tasks/${taskId}/conversation`, { method: "POST", headers });
+  assert.equal(open.status, 200, await open.clone().text());
+  const { canonicalConversationChannelId } = await open.json() as { canonicalConversationChannelId: string };
+  const [jointConversation] = await db.select().from(jointChannels).where(eq(jointChannels.canonicalChannelId, canonicalConversationChannelId));
+  const faceOf = async (serverId: string) => (await db.select().from(jointChannelServers)
+    .where(and(eq(jointChannelServers.jointChannelId, jointConversation!.id), eq(jointChannelServers.serverId, serverId))))[0]!;
+  const peerFaceBefore = await faceOf(fixture.peerServer.id);
+  assert.equal(peerFaceBefore.status, "active");
+
+  await channelService.disconnectJointChannel(fixture.peerProjection.id, peerOwner.id);
+
+  const peerFace = await faceOf(fixture.peerServer.id);
+  assert.deepEqual({ status: peerFace.status, by: peerFace.disconnectedByUserId, at: peerFace.disconnectedAt instanceof Date },
+    { status: "disconnected", by: peerOwner.id, at: true }, "the task face went with the channel, as a status update");
+  const [peerLocal] = await db.select({ deletedAt: channels.deletedAt }).from(channels).where(eq(channels.id, peerFaceBefore.localChannelId));
+  assert.ok(peerLocal?.deletedAt, "its local conversation is soft-deleted, like a thread copy");
+  assert.equal((await faceOf(fixture.hostServer.id)).status, "active", "the host's face stays");
+
+  // Rejoin: the parent projection is active again and the backfill runs. The
+  // row (one per joint + server) is reused, not left disconnected beside an orphan.
+  await db.update(jointChannelServers).set({ status: "active", disconnectedAt: null, disconnectedByUserId: null })
+    .where(and(eq(jointChannelServers.jointChannelId, fixture.joint.id), eq(jointChannelServers.serverId, fixture.peerServer.id)));
+  await db.update(channels).set({ deletedAt: null }).where(eq(channels.id, fixture.peerProjection.id));
+  await backfillJointTaskConversationProjectionsForLocalParent(db, {
+    canonicalParentChannelId: fixture.canonical.id,
+    localParentProjection: { serverId: fixture.peerServer.id, localChannelId: fixture.peerProjection.id, role: "participant" },
+    joinedByUserId: peerOwner.id,
+  });
+  const rejoined = await faceOf(fixture.peerServer.id);
+  assert.equal(rejoined.status, "active");
+  assert.notEqual(rejoined.localChannelId, peerFaceBefore.localChannelId, "a fresh local face, as threads get");
+  const [rejoinedLocal] = await db.select({ deletedAt: channels.deletedAt, parentChannelId: channels.parentChannelId }).from(channels).where(eq(channels.id, rejoined.localChannelId));
+  assert.deepEqual(rejoinedLocal, { deletedAt: null, parentChannelId: fixture.peerProjection.id });
+  assert.equal((await db.select().from(channels).where(and(eq(channels.taskId, taskId), eq(channels.serverId, fixture.peerServer.id)))).filter((c) => c.deletedAt === null).length, 1, "no orphan face");
 });
 
 test("disconnect keeps an assignee who is still reachable through a surviving projection", async ({ app }) => {
@@ -1280,7 +790,7 @@ test("disconnect clears an agent assignee that lived on the disconnected project
     assert.equal(payload.previousAssigneeId, peerAgent.id);
 });
 
-test("participant workspace reads historical converted tasks but cannot mutate them; host remains writable", async ({ app }) => {
+test("participant workspace reads historical tasks but cannot mutate them; host remains writable", async ({ app }) => {
     const db = getDb();
     const hostOwner = await seedUser("joint-history-host@slock.test", "joint-history-host");
     const peerOwner = await seedUser("joint-history-peer@slock.test", "joint-history-peer");
@@ -1335,6 +845,7 @@ test("participant workspace reads historical converted tasks but cannot mutate t
       createdAt: new Date(conversionAt.getTime() - day),
       updatedAt: new Date(conversionAt.getTime() - day),
     }).where(eq(messages.id, historicalMessage.id));
+    const freshMessage = await createMessage(fixture.canonical.id, "user", hostOwner.id, "post-cutover message");
 
     const peerToken = await tokenForHuman(peerOwner.email);
     const hostToken = await tokenForHuman(hostOwner.email);
@@ -1350,13 +861,20 @@ test("participant workspace reads historical converted tasks but cannot mutate t
     assert.equal(readBody.tasks.find((task) => task.id === fresh.id)?.readOnlyReason, null);
     assert.ok(readBody.tasks.every((task) => task.channelId === fixture.peerProjection.id));
 
-    const participantConvert = await fetch(`${app.baseUrl}/api/tasks/convert-message`, {
+    // The retired convert route checks joint read-only before its task v2
+    // refusal: a historical message is read-only on the participant side, a
+    // post-cutover one gets the "create instead" refusal.
+    const convert = (messageId: string) => fetch(`${app.baseUrl}/api/tasks/convert-message`, {
       method: "POST",
       headers: peerHeaders,
-      body: JSON.stringify({ messageId: historicalMessage.id }),
+      body: JSON.stringify({ messageId }),
     });
+    const participantConvert = await convert(historicalMessage.id);
     assert.equal(participantConvert.status, 403);
     assert.equal((await participantConvert.json()).code, "joint_task_read_only");
+    const participantFreshConvert = await convert(freshMessage.id);
+    assert.equal(participantFreshConvert.status, 409);
+    assert.equal((await participantFreshConvert.json()).code, "task_v2_use_create");
 
     const mutationCases: Array<{ url: string; method: "PATCH" | "DELETE"; body?: Record<string, unknown> }> = [
       { url: `/api/tasks/${historical.id}/claim`, method: "PATCH" },
@@ -1393,7 +911,7 @@ test("participant workspace reads historical converted tasks but cannot mutate t
     assert.equal(peerFreshStatus.status, 200, "post-cutover participant task follows normal Joint rules");
   });
 
-test("task v2 on, joint channel: a person's create without a source posts their message into the shared storage channel and hangs the task under it", async ({ app }) => {
+test("joint channel: a person's create without a source posts their message into the shared storage channel and hangs the task under it", async ({ app }) => {
   const hostOwner = await seedUser("joint-v2-src-host@slock.test", "joint-v2-src-host");
   const peerOwner = await seedUser("joint-v2-src-peer@slock.test", "joint-v2-src-peer");
   const fixture = await createJointFixture({
@@ -1402,7 +920,6 @@ test("task v2 on, joint channel: a person's create without a source posts their 
     hostOwnerId: hostOwner.id,
     peerOwnerId: peerOwner.id,
   });
-  await enableTaskV2ConversationsForServer(fixture.hostServer.id);
   installFakeIo(app.app);
   installRecordingOrchestrator(app.app);
   const headers = authHeaders(await tokenForHuman(hostOwner.email), fixture.hostServer.id);
@@ -1426,7 +943,7 @@ test("task v2 on, joint channel: a person's create without a source posts their 
   assert.equal(source!.content, "joint sourced task");
 });
 
-test("task v2 on (initiating server): a joint task posts nothing in the channel (only the 📌 line in its source's thread) and has no conversation until first use; then a canonical + per-server conversation, the creator following on their own server's face", async ({ app }) => {
+test("a joint task posts nothing in the channel (only the 📌 line in its source's thread) and has no conversation until first use; then a canonical + per-server conversation, the creator following on their own server's face", async ({ app }) => {
   const hostOwner = await seedUser("joint-v2-host@slock.test", "joint-v2-host");
   const peerOwner = await seedUser("joint-v2-peer@slock.test", "joint-v2-peer");
   const fixture = await createJointFixture({
@@ -1436,7 +953,6 @@ test("task v2 on (initiating server): a joint task posts nothing in the channel 
     peerOwnerId: peerOwner.id,
   });
   // The gate reads the server the request came through (the host here).
-  await enableTaskV2ConversationsForServer(fixture.hostServer.id);
   const hostAgent = await createAgent(fixture.hostServer.id, "joint-v2-host-agent", { runtime: "claude" });
   const peerAgent = await createAgent(fixture.peerServer.id, "joint-v2-peer-agent", { runtime: "claude" });
   await channelService.addAgent(fixture.hostProjection.id, hostAgent.id);

@@ -2,6 +2,7 @@ import os from "node:os";
 import { monitorEventLoopDelay, performance, PerformanceObserver, type EventLoopUtilization } from "node:perf_hooks";
 import type { Tracer } from "@botiverse/raft-shared";
 import { cpuProfilerActiveSince } from "../lib/cpuProfileCapture";
+import { isContinuousCpuProfilerActive } from "./continuousCpuProfiler";
 
 // Every interval, one `server.event_loop.delay` event per process: how late
 // timers fired (delay percentiles) and how busy the loop was (utilization).
@@ -39,6 +40,7 @@ export function startEventLoopDelaySampler(
   intervalMs: number = EVENT_LOOP_SAMPLE_INTERVAL_MS,
   load?: () => ProcessLoadAttrs,
   onSample?: (sample: EventLoopDelaySample, profiling: boolean) => void,
+  continuousProfiling: boolean | (() => boolean) = isContinuousCpuProfilerActive,
 ): () => void {
   const histogram = monitorEventLoopDelay({ resolution: 20 });
   histogram.enable();
@@ -67,13 +69,20 @@ export function startEventLoopDelaySampler(
       // A CPU profile raises utilization and stalls the loop by itself: these
       // readings say so, and must not be read as the load of the task.
       const profiling = cpuProfilerActiveSince(lastCpuAt);
+      const continuous = typeof continuousProfiling === "function" ? continuousProfiling() : continuousProfiling;
       lastCpu = process.cpuUsage();
       lastCpuAt = now;
       gcCount = 0;
       gcPauseMs = 0;
       tracer.emitEvent("server.event_loop.delay", {
         surface: "server",
-        attrs: { ...sample, ...cpuGc, ...readLoad(load), ...(profiling ? { profiling: true } : {}) },
+        attrs: {
+          ...sample,
+          ...cpuGc,
+          ...readLoad(load),
+          continuous_profiling: continuous,
+          ...(profiling ? { profiling: true } : {}),
+        },
       });
       onSample?.(sample, profiling);
     } catch {

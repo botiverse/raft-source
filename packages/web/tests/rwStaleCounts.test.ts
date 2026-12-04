@@ -5,7 +5,7 @@
  * (store/rwStaleCounts).
  */
 import assert from "node:assert/strict";
-import { afterEach, beforeEach, vi } from "vitest";
+import { afterEach, beforeEach, describe, vi } from "vitest";
 import type { InboxItem } from "../src/store/inboxStore";
 import type { FollowedThread } from "../src/store/threadStore";
 
@@ -26,7 +26,7 @@ const { default: api } = await import("../src/api/client");
 const { useServerStore } = await import("../src/store/serverStore");
 const { useMessageStore } = await import("../src/store/messageStore");
 const { useThreadStore } = await import("../src/store/threadStore");
-const { useInboxStore } = await import("../src/store/inboxStore");
+const { inboxLocalReadSuppressionCountForTests, useInboxStore } = await import("../src/store/inboxStore");
 const { clearAllLastCounts, flushLastCounts, readLastCounts, saveLastCounts } = await import("../src/store/lastCounts");
 const { markRwFresh, markRwStale, markRwUnavailable, resetRwFreshness, useRwFreshnessStore } = await import("../src/store/rwFreshness");
 const { __resetRwStaleCountsForTests, rwRecoveryDelayMs, startRwRecovery } = await import("../src/store/rwStaleCounts");
@@ -340,4 +340,114 @@ test("Activity: a saved empty page is still a saved copy: a failed load keeps it
   consoleError.mockRestore();
   assert.equal(useInboxStore.getState().loadFailed, false);
   assert.equal(surface("inbox").freshness, "unavailable");
+});
+
+// #578: switching servers back and forth, Activity's first render (the saved
+// page) showed rows already read as unread, and a row shown read flipped back
+// to unread when the first answer after the switch still lagged the read.
+describe("Activity across a server switch (#578)", () => {
+  const originalPost = api.post;
+  /** A served row with its read frontier: read through seq 3, activity at 5 (two unread). */
+  const servedUnread = (label: string) => ({
+    ...inboxRow(label),
+    readState: { kind: "present", readStateVersion: 1, maxReadSeq: "3", latestActivity: { messageId: `message-${label}`, seq: "5" } },
+  });
+  /** Both rows unread: before the read, or a lagging copy after it. */
+  const unreadPage = () => ({ data: { items: [servedUnread("one"), servedUnread("two")], hasMore: false, totalCount: 2, totalUnreadCount: 4, activeUnreadCount: 4, groups: [] } });
+  const answerUnread = () => stubGet(async (url) => (url === "/channels/inbox" ? unreadPage() : undefined));
+  const unreadOf = (label: string) => useInboxStore.getState().items.find(
+    (item) => item.kind === "channel" && item.channelId === `channel-${label}`,
+  )?.unreadCount;
+
+  beforeEach(() => {
+    api.post = (async () => ({ status: 200, statusText: "OK", headers: {}, config: {}, data: {} })) as typeof api.post;
+  });
+  afterEach(() => {
+    api.post = originalPost;
+  });
+
+  test("a row read on a server shows read in the saved first render after switching away and back", async () => {
+    useServerStore.getState().setCurrent(server("server-1"));
+    answerUnread();
+    await useInboxStore.getState().loadInbox({ reset: true });
+    assert.equal(unreadOf("one"), 2);
+
+    // Read in Activity; no list answer comes after it.
+    stubGet();
+    await useInboxStore.getState().markRead(useInboxStore.getState().items[0]);
+    assert.equal(unreadOf("one"), 0);
+
+    useServerStore.getState().setCurrent(server("server-2"));
+    useServerStore.getState().setCurrent(server("server-1"));
+    assert.equal(useInboxStore.getState().savedWindow, true, "the saved page, before any answer");
+    assert.equal(unreadOf("one"), 0, "read here: not unread in the saved first render");
+    assert.equal(unreadOf("two"), 2);
+  });
+
+  test("a row shown read does not flip back to unread when the first answer after switching back still lags the read", async () => {
+    useServerStore.getState().setCurrent(server("server-1"));
+    answerUnread();
+    await useInboxStore.getState().loadInbox({ reset: true });
+    stubGet();
+    await useInboxStore.getState().markRead(useInboxStore.getState().items[0]);
+    // A re-read while RW still lags: the local read hold keeps the row read.
+    answerUnread();
+    await useInboxStore.getState().loadInbox({ reset: true });
+    assert.equal(unreadOf("one"), 0);
+
+    stubGet();
+    useServerStore.getState().setCurrent(server("server-2"));
+    useServerStore.getState().setCurrent(server("server-1"));
+    assert.equal(unreadOf("one"), 0, "the saved first render shows it read");
+
+    // The first answer after the switch, seconds after the read: still the lagging copy.
+    answerUnread();
+    await useInboxStore.getState().loadInbox({ reset: true });
+    assert.equal(unreadOf("one"), 0, "the read still holds against the lagging answer");
+    assert.equal(unreadOf("two"), 2);
+  });
+
+  test("a read whose write fails after switching away holds nothing: switching back shows the server's unread", async () => {
+    useServerStore.getState().setCurrent(server("server-1"));
+    answerUnread();
+    await useInboxStore.getState().loadInbox({ reset: true });
+    let failWrite: (err: Error) => void = () => {};
+    api.post = (() => new Promise((_resolve, reject) => { failWrite = reject; })) as typeof api.post;
+    stubGet();
+    const reading = useInboxStore.getState().markRead(useInboxStore.getState().items[0]);
+    useServerStore.getState().setCurrent(server("server-2"));
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    failWrite(new Error("HTTP 500"));
+    await reading;
+    consoleError.mockRestore();
+
+    useServerStore.getState().setCurrent(server("server-1"));
+    answerUnread();
+    await useInboxStore.getState().loadInbox({ reset: true });
+    assert.equal(unreadOf("one"), 2, "not held read: the read was never written");
+  });
+
+  test("each read hold lapses on its own deadline, also another server's", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    useServerStore.getState().setCurrent(server("server-1"));
+    answerUnread();
+    await useInboxStore.getState().loadInbox({ reset: true });
+    stubGet();
+    await useInboxStore.getState().markRead(useInboxStore.getState().items[0]);
+
+    vi.setSystemTime(Date.now() + 60_000);
+    useServerStore.getState().setCurrent(server("server-2"));
+    answerUnread();
+    await useInboxStore.getState().loadInbox({ reset: true });
+    stubGet();
+    await useInboxStore.getState().markRead(useInboxStore.getState().items[0]);
+    assert.equal(inboxLocalReadSuppressionCountForTests(), 2);
+
+    // Past server-1's hold, within server-2's: the next answer drops server-1's.
+    vi.setSystemTime(Date.now() + 40_000);
+    answerUnread();
+    await useInboxStore.getState().loadInbox({ reset: true });
+    assert.equal(inboxLocalReadSuppressionCountForTests(), 1);
+    assert.equal(unreadOf("one"), 0, "server-2's read still holds");
+  });
 });

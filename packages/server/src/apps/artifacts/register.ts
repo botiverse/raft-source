@@ -19,6 +19,7 @@ import { pruneUnreferencedArtifactBlobs } from "./blobs";
 import { receiveArtifactObjectStorage } from "./blobStore";
 import { checkShotReadable } from "./checks";
 import { expireStaleChecks } from "./checkTask";
+import { followArtifactTopicForCore } from "./comments";
 import { ARTIFACT_OBJECT_EVENTS, ARTIFACT_OBJECT_KIND, ARTIFACT_OBJECT_TABLES, ARTIFACTS_APP_ID, ARTIFACTS_SYSTEM_APP } from "./kinds";
 import { recordLinkOrigins } from "./linkOrigin";
 import { watchArtifact } from "./live";
@@ -80,6 +81,8 @@ export const artifactsApp: FirstPartyApp = {
     schema: artifactAgentNoticeSchema,
     // An agent that can no longer see the Artifact (or whose server has the flag off) gets nothing.
     deliverable: (events) => artifactNoticeDeliveryVerdicts(events),
+    // RFC 081 §15.10.5: `app:system.artifacts/<id>` shares `artifact_subscriptions` with `raft artifact follow/unfollow`.
+    topicFollow: (input) => followArtifactTopicForCore(input),
   },
   // Core's search (§五): titles only, the same search as the agent list's `query` (search.ts).
   search: (input) => searchArtifactsForCore(input),

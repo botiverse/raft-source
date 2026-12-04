@@ -6,12 +6,18 @@
 // the Computer source without being routed here.
 
 export const SEA_CLI_ENTRY = "__cli";
+// The Cursor SDK child OAR starts per session or call (daemon
+// cursorChildArgv.ts CURSOR_CHILD_MODE): its own small asset, OAR's
+// runCursorChild and nothing else, so a session child does not hold the
+// Computer bundle's source. Not advertised until the installer lands.
+export const SEA_CURSOR_CHILD_ENTRY = "__cursor-child";
 /** Hidden argv[2] entries that run daemon code: they get the full bundle. */
 export const SEA_RUNNER_ENTRIES = ["__run", "__detect-runtimes", "__restore-context-view", "__verify-bundled-oauth", "__verify-bundled-kimi", "__verify-bundled-bedrock", "__verify-bundled-oar"];
 
 export const SEA_ASSET_FULL = "computer.cjs";
 export const SEA_ASSET_LITE = "computer-lite.cjs";
 export const SEA_ASSET_CLI = "cli.cjs";
+export const SEA_ASSET_CURSOR_CHILD = "cursor-child.cjs";
 
 // Large runner dependencies kept out of computer.cjs and compiled from their
 // own asset on first use, so a runner whose agents never use them never holds
@@ -40,8 +46,29 @@ export const SEA_LAZY_ASSET_HOOK = "raft.sea.loadLazyAsset";
 export const SEA_LITE_EXTERNAL = ["@botiverse/raft-daemon", "@botiverse/raft-daemon/*", "@botiverse/raft", "@botiverse/raft/*"];
 export const SEA_LITE_EXTERNAL_PATTERN = /^@botiverse\/raft(-daemon)?(\/|$)/;
 
+// OAR's child loads the SDK with `import(specifier)` from a variable. Lowered
+// for CJS, that becomes `require(specifier)` (esbuild:
+// `Promise.resolve().then(() => __toESM(require(specifier)))`), which in a
+// SEA resolves built-ins only. So the Cursor child bundle (build.mjs
+// bundleCursorChildCjs) must keep a native `import(` of a variable and have
+// no `require` of anything but a string literal (the lowering's signature;
+// the bundle has none otherwise), and must not import or require
+// `@cursor/sdk` by name: the SDK comes only from the spec's file URL.
+export function assertCursorChildBundle(source, label) {
+  const lowered = /\brequire\d*\(\s*(?!["'`])[^)]{0,80}\)/.exec(source);
+  if (lowered) {
+    throw new Error(`${label}: require of a non-literal (${lowered[0]}); esbuild lowered OAR's import(sdkModule), which a SEA cannot resolve (supported: { "dynamic-import": true })`);
+  }
+  if (!/(?<![\w$.])import\(\s*[A-Za-z_$][\w$]*\s*\)/.test(source)) {
+    throw new Error(`${label}: no native dynamic import( of a variable left for OAR's import(sdkModule)`);
+  }
+  const named = /(?:\brequire\d*\(|(?<![\w$.])import\(|\bfrom\s*)\s*["'`]@cursor\/sdk(?:["'`/-])/.exec(source);
+  if (named) throw new Error(`${label}: imports @cursor/sdk by name (${named[0]}); the child must load the SDK only from the spec's file URL`);
+}
+
 export function seaAssetFor(entry) {
   if (entry === SEA_CLI_ENTRY) return SEA_ASSET_CLI;
+  if (entry === SEA_CURSOR_CHILD_ENTRY) return SEA_ASSET_CURSOR_CHILD;
   return SEA_RUNNER_ENTRIES.includes(entry) ? SEA_ASSET_FULL : SEA_ASSET_LITE;
 }
 
@@ -88,6 +115,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 const entry = process.argv[2];
 const name = entry === ${JSON.stringify(SEA_CLI_ENTRY)} ? ${JSON.stringify(SEA_ASSET_CLI)}
+  : entry === ${JSON.stringify(SEA_CURSOR_CHILD_ENTRY)} ? ${JSON.stringify(SEA_ASSET_CURSOR_CHILD)}
   : ${JSON.stringify(SEA_RUNNER_ENTRIES)}.includes(entry) ? ${JSON.stringify(SEA_ASSET_FULL)}
   : ${JSON.stringify(SEA_ASSET_LITE)};
 const assetDigests = ${JSON.stringify(assetDigests)};

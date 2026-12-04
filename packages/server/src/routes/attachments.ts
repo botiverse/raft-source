@@ -1,6 +1,7 @@
 import { DmPeerNotMemberError } from "../services/dmSendPolicy";
 import { Router, type NextFunction, type Request, type Response, type Router as RouterType } from "express";
 import { UUID_RE } from "../lib/messageId";
+import { signAttachmentDownloadToken } from "../middleware/auth";
 import { refuse, type RefusalInput } from "../lib/refusal";
 import {
   createAttachmentPreviewBridgeTransform,
@@ -20,7 +21,7 @@ import {
   summarizeAttachmentPreviewResponse,
 } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
-import { attachments, messages } from "../db/schema";
+import { attachmentUploadReservations, attachments, messages } from "../db/schema";
 import * as channelService from "../services/channelService";
 import * as userService from "../services/userService";
 import * as attachmentCommentService from "../services/attachmentCommentService";
@@ -56,6 +57,9 @@ import {
   withAttachmentObjectMetadata,
 } from "../services/attachmentRecord";
 import { getRequestHistoryWindow, isAttachmentBehindWindow } from "../services/historyWindow";
+import { terminateAttachmentReservationWithExecutor, resolveAttachmentLifecycleDatabaseNow } from "../services/attachmentLifecycleService";
+import { assertChannelWritableOrConversionDrainInTransaction } from "../services/channelConversionFenceService";
+import { reconcileConversionUploadBlocker } from "../services/channelConversionUploadReconciliation";
 import { uploadAttachmentBuffers } from "../services/attachmentUploadWriterService";
 import { buildSvgRasterTransferKey } from "../services/attachmentTransferIntentService";
 import { sendJsonServerError } from "./errorResponse";
@@ -158,7 +162,57 @@ async function createImageSharp(buffer: Buffer, mimeType?: string | null): Promi
     : sharp(buffer).rotate();
 }
 
+/**
+ * Budgets for an animated GIF thumbnail (#triage:#139). Decoding costs the
+ * input's width x height x frames; encoding costs the output's, and sets the
+ * thumbnail's size. Over either, too many frames, an output over the byte cap,
+ * or a frame that fails to decode, and the GIF keeps a still first-frame
+ * thumbnail; the lightbox still plays the original.
+ */
+export const ANIMATED_GIF_THUMBNAIL_MAX_PIXELS = 16 * 1024 * 1024;
+export const ANIMATED_GIF_THUMBNAIL_MAX_OUTPUT_PIXELS = 4 * 1024 * 1024;
+export const ANIMATED_GIF_THUMBNAIL_MAX_FRAMES = 120;
+export const ANIMATED_GIF_THUMBNAIL_MAX_BYTES = 1024 * 1024;
+
+function isGifMimeType(mimeType?: string | null): boolean {
+  return mimeType?.toLowerCase() === "image/gif";
+}
+
+/**
+ * A GIF's thumbnail animates, like Slack's and Discord's previews: all frames
+ * resized to the thumbnail width, as an animated WebP. Null when it is a single
+ * frame or over a budget, so the caller renders the still thumbnail.
+ */
+async function renderAnimatedGifThumbnail(buffer: Buffer): Promise<Buffer | null> {
+  try {
+    const { pages, width, pageHeight, height } = await sharp(buffer).metadata();
+    const frames = pages ?? 1;
+    const frameHeight = pageHeight ?? height ?? 0;
+    if (frames < 2 || frames > ANIMATED_GIF_THUMBNAIL_MAX_FRAMES || !width || !frameHeight) return null;
+    if (width * frameHeight * frames > ANIMATED_GIF_THUMBNAIL_MAX_PIXELS) return null;
+    const outWidth = Math.min(width, THUMBNAIL_MAX_WIDTH);
+    const outHeight = Math.ceil(frameHeight * outWidth / width);
+    if (outWidth * outHeight * frames > ANIMATED_GIF_THUMBNAIL_MAX_OUTPUT_PIXELS) return null;
+    const thumbnail = await sharp(buffer, { animated: true, limitInputPixels: ANIMATED_GIF_THUMBNAIL_MAX_PIXELS })
+      .resize(THUMBNAIL_MAX_WIDTH, undefined, { withoutEnlargement: true })
+      .webp({ quality: THUMBNAIL_QUALITY, effort: 2 })
+      .toBuffer();
+    return thumbnail.byteLength > ANIMATED_GIF_THUMBNAIL_MAX_BYTES ? null : thumbnail;
+  } catch {
+    // A frame browsers still play may fail to decode here: the still thumbnail
+    // (first frame) is what the GIF had before, not a missing one.
+    return null;
+  }
+}
+
+/** The animated GIF thumbnail, or null for the caller's still one. */
+async function renderGifThumbnailIfAnimated(buffer: Buffer, mimeType?: string | null): Promise<Buffer | null> {
+  return isGifMimeType(mimeType) ? renderAnimatedGifThumbnail(buffer) : null;
+}
+
 async function renderThumbnail(buffer: Buffer, mimeType?: string | null): Promise<Buffer> {
+  const animated = await renderGifThumbnailIfAnimated(buffer, mimeType);
+  if (animated) return animated;
   return (await createImageSharp(buffer, mimeType))
     .resize(THUMBNAIL_MAX_WIDTH, undefined, { withoutEnlargement: true })
     .webp({ quality: THUMBNAIL_QUALITY })
@@ -178,6 +232,8 @@ export async function generateThumbnail(buffer: Buffer, mimeType?: string | null
 export async function generateDirectUploadThumbnail(buffer: Buffer, mimeType: string): Promise<Buffer> {
   return withImageDecodeSlot(async () => {
     if (isHeicAttachmentMimeType(mimeType) || isSvgAttachmentMimeType(mimeType)) return renderThumbnail(buffer, mimeType);
+    const animated = await renderGifThumbnailIfAnimated(buffer, mimeType);
+    if (animated) return animated;
     return sharp(buffer, { limitInputPixels: DIRECT_UPLOAD_THUMBNAIL_MAX_PIXELS }).rotate()
       .resize(THUMBNAIL_MAX_WIDTH, undefined, { withoutEnlargement: true })
       .webp({ quality: THUMBNAIL_QUALITY })
@@ -350,7 +406,7 @@ export function runSingleAttachmentUpload(req: Request, res: Response, next: Nex
         return;
       }
       if (err) {
-        res.status(400).json({ error: err instanceof Error ? err.message : "Upload failed" });
+        refuse(res, 400, { code: "invalid_request", error: err instanceof Error ? err.message : "Upload failed" });
         return;
       }
       next();
@@ -376,7 +432,7 @@ function runAttachmentUpload(req: Request, res: Response, next: NextFunction): v
         return;
       }
       if (err) {
-        res.status(400).json({ error: err instanceof Error ? err.message : "Upload failed" });
+        refuse(res, 400, { code: "invalid_request", error: err instanceof Error ? err.message : "Upload failed" });
         return;
       }
       next();
@@ -884,22 +940,6 @@ function verifyHtmlPreviewToken(
   }
 }
 
-function buildAuthenticatedAttachmentUrl(req: Request, pathSuffix = ""): URL {
-  const serverUrl = process.env.SERVER_URL || `${req.protocol}://${req.get("host")}`;
-  const url = new URL(`${serverUrl}/api/attachments/${req.params.id}${pathSuffix}`);
-  const authHeader = req.headers.authorization;
-  const queryToken = typeof req.query.token === "string" ? req.query.token : null;
-  if (authHeader?.startsWith("Bearer ")) {
-    url.searchParams.set("token", authHeader.slice(7));
-  } else if (queryToken) {
-    url.searchParams.set("token", queryToken);
-  }
-  if (req.serverId) {
-    url.searchParams.set("serverId", req.serverId);
-  }
-  return url;
-}
-
 function buildHtmlPreviewUrl(req: Request, attachment: ResolvedAttachment): {
   url: URL;
   expiresAt: string;
@@ -957,7 +997,6 @@ attachmentRouter.post(
       }
       const billingReadOnly = await getChannelBillingReadOnly(channelId, req.serverId!);
       if (billingReadOnly) {
-        if (billingReadOnly.reason === "joint_over_limit") notePaywallHit(req, "joint_channel_read_only");
         // refusal-ok: top-level externalFreezeAt, as POST /messages answers (planService channelBillingReadOnlyBody); refuse() writes no top-level fields
         res.status(403).json(channelBillingReadOnlyBody(billingReadOnly));
         return;
@@ -1016,6 +1055,40 @@ attachmentRouter.post(
     }
   }
 );
+
+// Both multipart and direct uploads hand the composer a reservation ID on completion.
+attachmentRouter.delete("/:id/draft", async (req, res) => {
+  const { id } = req.params;
+  if (!UUID_RE.test(id)) {
+    refuse(res, 400, { code: "invalid_input", error: "Invalid attachment ID." });
+    return;
+  }
+  const reservation = await getDb().transaction(async (tx) => {
+    const [owned] = await tx.select({ channelId: attachmentUploadReservations.channelId })
+      .from(attachmentUploadReservations)
+      .where(and(
+        eq(attachmentUploadReservations.id, id),
+        eq(attachmentUploadReservations.originServerId, req.serverId!),
+        eq(attachmentUploadReservations.creatorId, req.userId!),
+        eq(attachmentUploadReservations.creatorType, "user"),
+      ));
+    if (!owned) return null;
+    await assertChannelWritableOrConversionDrainInTransaction(tx, owned.channelId, { kind: "reservation", id });
+    return terminateAttachmentReservationWithExecutor(
+      tx, id, "canceled", "Removed from the draft.", await resolveAttachmentLifecycleDatabaseNow(tx), {}, true,
+    );
+  });
+  if (!reservation) {
+    refuse(res, 404, { code: "attachment_not_found", error: "Draft attachment not found." });
+    return;
+  }
+  if (reservation.state === "consumed") {
+    refuse(res, 409, { code: "attachment_already_consumed", error: "This attachment has already been sent." });
+    return;
+  }
+  await reconcileConversionUploadBlocker(reservation.channelId);
+  res.sendStatus(204);
+});
 
 // --- Attachment comments (attachment-comments MVP spec §4) ---------------
 // A comment is a normal message in the attachment's parent-message thread,
@@ -1229,15 +1302,24 @@ attachmentPublicRouter.post("/urls", async (req, res) => {
         // this route free of an ambient clock read.
         return { id: attachment.id, url, expiresAt: null };
       }
+      if (!req.userId || !req.sessionFamilyId || !req.serverId) return null;
       const serverUrl = getAttachmentStreamingBaseUrl(req);
       const url = new URL(`${serverUrl}/api/attachments/${attachment.id}`);
-      const authHeader = req.headers.authorization;
-      const queryToken = typeof req.query.token === "string" ? req.query.token : null;
-      if (authHeader?.startsWith("Bearer ")) url.searchParams.set("token", authHeader.slice(7));
-      else if (queryToken) url.searchParams.set("token", queryToken);
-      if (req.serverId) url.searchParams.set("serverId", req.serverId);
+      const resolvedMimeType = resolveAttachmentMimeType(attachment.filename, attachment.mimeType);
+      const ttlSeconds = isVideoPreviewAttachmentMimeType(resolvedMimeType) || isAudioPreviewAttachmentMimeType(resolvedMimeType)
+        ? ATTACHMENT_MEDIA_PREVIEW_PRESIGNED_URL_TTL_SECONDS
+        : ATTACHMENT_PRESIGNED_URL_TTL_SECONDS;
+      const { token: downloadToken, expiresAt } = signAttachmentDownloadToken({
+        userId: req.userId,
+        familyId: req.sessionFamilyId,
+        attachmentId: attachment.id,
+        serverId: req.serverId,
+        ttlSeconds,
+      });
+      url.searchParams.set("downloadToken", downloadToken);
+      url.searchParams.set("serverId", req.serverId);
       url.searchParams.set("disposition", "inline");
-      return { id: attachment.id, url: url.toString(), expiresAt: null };
+      return { id: attachment.id, url: url.toString(), expiresAt };
     }));
 
     res.json({ urls: results.filter((r): r is NonNullable<typeof r> => r !== null) });
@@ -1286,32 +1368,35 @@ attachmentPublicRouter.get("/:id/url", async (req, res) => {
       return;
     }
 
-    // Local storage fallback: build absolute URL to the streaming endpoint.
-    // `<img src>` / new-tab downloads cannot set headers, so embed both
-    // token and serverId as query params. `requireServerForFlex` accepts
-    // `serverId` from the query for exactly this path, and `requireFlexAuth`
-    // accepts the token from the query — so when the caller ITSELF reached
-    // this endpoint via `?token=...&serverId=...` (two-hop fresh-tab flow),
-    // propagate the query token rather than dropping it. Spotted by @Cody
-    // in PR #945 review.
+    // Local storage fallback: build absolute URL to the streaming endpoint
+    // carrying a short-lived, single-attachment `downloadToken` JWT bound to
+    // this attachment, server, user, and session family (#proj-desktop:#54).
+    // `<img src>` / new-tab downloads cannot set headers, and general access
+    // tokens are never placed in URLs. Inline video/audio previews get the
+    // same 1-hour TTL as S3 presigned media URLs so range-request seeking
+    // stays intact while still checking live session/account/SSO validity.
+    if (!req.userId || !req.sessionFamilyId || !req.serverId) {
+      refuse(res, 401, { code: "session_required", error: "Authentication required" });
+      return;
+    }
     const serverUrl = getAttachmentStreamingBaseUrl(req);
     const url = new URL(`${serverUrl}/api/attachments/${attachment.id}`);
-    const authHeader = req.headers.authorization;
-    const queryToken = typeof req.query.token === "string" ? req.query.token : null;
-    if (authHeader?.startsWith("Bearer ")) {
-      url.searchParams.set("token", authHeader.slice(7));
-    } else if (queryToken) {
-      url.searchParams.set("token", queryToken);
-    }
-    if (req.serverId) {
-      url.searchParams.set("serverId", req.serverId);
-    }
+    const ttlSeconds = attachmentUrlTtlSecondsForRequest(req, attachment.filename, attachment.mimeType);
+    const { token: downloadToken, expiresAt } = signAttachmentDownloadToken({
+      userId: req.userId,
+      familyId: req.sessionFamilyId,
+      attachmentId: attachment.id,
+      serverId: req.serverId,
+      ttlSeconds,
+    });
+    url.searchParams.set("downloadToken", downloadToken);
+    url.searchParams.set("serverId", req.serverId);
     if (shouldUseDownloadDisposition(req)) {
       url.searchParams.set("disposition", "attachment");
     } else if (shouldUseInlinePreviewDisposition(req, attachment.filename, attachment.mimeType)) {
       url.searchParams.set("disposition", "inline");
     }
-    res.json({ url: url.toString(), expiresAt: null });
+    res.json({ url: url.toString(), expiresAt });
   } catch (err) {
     sendJsonServerError(req, res, { error: "Failed to get attachment URL", logPrefix: "[Attachments] Failed to url attachment", err });
   }
@@ -1410,7 +1495,7 @@ attachmentPublicRouter.get("/:id/html-preview-url", async (req, res) => {
     }
 
     if (!isHtmlAttachmentMimeType(resolveAttachmentMimeType(attachment.filename, attachment.mimeType))) {
-      res.status(415).json({ error: "Attachment is not previewable HTML" });
+      refuse(res, 415, { code: "not_previewable", error: "Attachment is not previewable HTML" });
       return;
     }
 
@@ -1458,23 +1543,17 @@ attachmentPublicRouter.get("/:id/html-preview", async (req, res) => {
     }
     attachmentForLog = attachment;
 
-    // Resolve visibility before returning token-shape errors. Otherwise an
-    // authenticated caller can add an invalid previewToken (or a user bearer
-    // query token) and distinguish an existing inaccessible UUID from a
-    // nonexistent UUID by 403 versus 404.
+    // Resolve visibility before returning previewToken shape errors. Otherwise
+    // an authenticated caller can add an invalid previewToken and distinguish
+    // an existing inaccessible UUID from a nonexistent UUID by 403 versus 404.
     if (previewToken && !tokenClaims) {
       refuse(res, 403, { code: "forbidden", error: "Invalid attachment preview token" });
       return;
     }
 
-    if (!previewToken && typeof req.query.token === "string") {
-      refuse(res, 403, { code: "forbidden", error: "User bearer query tokens cannot authorize HTML preview" });
-      return;
-    }
-
     const resolvedMimeType = resolveAttachmentMimeType(attachment.filename, attachment.mimeType);
     if (!isHtmlAttachmentMimeType(resolvedMimeType)) {
-      res.status(415).json({ error: "Attachment is not previewable HTML" });
+      refuse(res, 415, { code: "not_previewable", error: "Attachment is not previewable HTML" });
       return;
     }
 

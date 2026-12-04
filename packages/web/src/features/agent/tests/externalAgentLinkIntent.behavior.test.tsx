@@ -11,7 +11,7 @@ import { useServerStore } from "../../../store/serverStore";
 import { TestIntlProvider } from "../../../../tests/helpers/intl";
 import { ExternalAgentLinkIntent } from "../ExternalAgentLinkIntent";
 
-const TITLE = "Create external agent";
+const TITLE = "Connect an external agent";
 
 function Where() {
   const location = useLocation();
@@ -38,7 +38,7 @@ afterEach(() => cleanup());
 test("the link opens Connect an external agent and leaves the rest of the address alone", async () => {
   setServer("admin");
   renderAt("/s/server/channel/general?dialog=connect-external-agent&x=1#m-1");
-  assert.ok(await screen.findByText(TITLE));
+  assert.ok(await screen.findByRole("dialog", { name: TITLE }));
   assert.equal(screen.getByTestId("where").textContent, "/s/server/channel/general?x=1#m-1");
 });
 
@@ -46,7 +46,7 @@ test("a member, who can't create agents, gets nothing, and the query is still re
   setServer("member");
   renderAt("/s/server/channel/general?dialog=connect-external-agent");
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)); });
-  assert.ok(screen.queryByText(TITLE) === null, "no dialog for a member");
+  assert.ok(screen.queryByRole("dialog", { name: TITLE }) === null, "no dialog for a member");
   assert.equal(screen.getByTestId("where").textContent, "/s/server/channel/general");
 });
 
@@ -54,9 +54,9 @@ test("a role that arrives after the link still opens it", async () => {
   setServer(null);
   renderAt("/s/server/channel/general?dialog=connect-external-agent");
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
-  assert.ok(screen.queryByText(TITLE) === null, "not before the role is known");
+  assert.ok(screen.queryByRole("dialog", { name: TITLE }) === null, "not before the role is known");
   act(() => setServer("owner"));
-  assert.ok(await screen.findByText(TITLE));
+  assert.ok(await screen.findByRole("dialog", { name: TITLE }));
 });
 
 test("another dialog's link is left for its own intent", () => {

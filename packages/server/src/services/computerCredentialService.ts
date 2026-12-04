@@ -21,7 +21,7 @@ import argon2 from "argon2";
 import { timedArgon2Verify, type Argon2VerifyStats } from "./argon2VerifyStats";
 import { DeviceSessionRevokedError, lockLiveSessionFamily } from "./sessionService";
 import { and, eq, isNull, isNotNull, lt, or, sql } from "drizzle-orm";
-import { DEPRECATED_GRAVATAR_HASH, asMachineId } from "@botiverse/raft-shared";
+import { DEPRECATED_GRAVATAR_HASH, asMachineId, type ServerRole } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import { computers, deviceLoginGrants, machines, serverMembers, servers, users } from "../db/schema";
 import type { DatabaseTransaction } from "../db/index";
@@ -154,9 +154,30 @@ export type ComputerAuthDenyReason =
   | "computer_key_hash_mismatch"
   | "server_not_found";
 
+/**
+ * Which Computer a refused key proved to be (#triage:#602 B2). Present only when the key verified
+ * against a row: revoked, unlinked, or its server deleted. A key that matched no row carries none.
+ * Ids and the revoke time only, never the key or anything derived from it.
+ */
+export interface ComputerAuthSubject {
+  computerId: string;
+  serverId: string;
+  machineId: string | null;
+  revokedAt: string | null;
+}
+
 export type ComputerAuthResolution =
-  | { ok: true; computer: ComputerLookupResult }
-  | { ok: false; reason: ComputerAuthDenyReason };
+  | {
+      ok: true;
+      computer: ComputerLookupResult;
+      /**
+       * The stored argon2 hash the key verified against. Only for comparing,
+       * under a row lock, that the row still holds this key (handover accept);
+       * never logged or sent.
+       */
+      keyHash: string;
+    }
+  | { ok: false; reason: ComputerAuthDenyReason; subject?: ComputerAuthSubject };
 
 /** Prefix lookup + key proof (HMAC, else argon2 storing the HMAC), followed by live authorization. Re-read
  * after the proof so a deletion/revocation/rotation during verification cannot
@@ -187,7 +208,7 @@ export async function findComputerByApiKeyWithReason(
   // Same secret as sk_agent_* keys (#9577); null when it is unset, and then
   // every row verifies with argon2 exactly as before.
   const presentedHmac = computeAgentApiKeyHmac(apiKey);
-  let revokedHashMatch = false;
+  let revokedSubject: ComputerAuthSubject | null = null;
   for (const row of candidates) {
     let verified = false;
     const storedHmac = presentedHmac && row.apiKeyHmac ? Buffer.from(row.apiKeyHmac) : null;
@@ -224,20 +245,26 @@ export async function findComputerByApiKeyWithReason(
       eq(computers.id, row.id), eq(computers.apiKeyHash, row.apiKeyHash),
     )).limit(1);
     if (!current) continue;
+    const subject: ComputerAuthSubject = {
+      computerId: current.id,
+      serverId: current.serverId,
+      machineId: current.machineId ?? null,
+      revokedAt: current.revokedAt ? current.revokedAt.toISOString() : null,
+    };
     if (current.revokedAt) {
-      revokedHashMatch = true;
+      revokedSubject ??= subject;
       continue;
     }
-    if (!current.machineId) return { ok: false, reason: "computer_machine_unlinked" };
+    if (!current.machineId) return { ok: false, reason: "computer_machine_unlinked", subject };
     const [machine] = await db.select({ id: machines.id }).from(machines).where(and(
       eq(machines.id, current.machineId), eq(machines.serverId, current.serverId),
     )).limit(1);
-    if (!machine) return { ok: false, reason: "computer_machine_unlinked" };
+    if (!machine) return { ok: false, reason: "computer_machine_unlinked", subject };
     const [serverRow] = await db
       .select({ id: servers.id })
       .from(servers)
       .where(and(eq(servers.id, row.serverId), isNull(servers.deletedAt)));
-    if (!serverRow) return { ok: false, reason: "server_not_found" };
+    if (!serverRow) return { ok: false, reason: "server_not_found", subject };
     return {
       ok: true,
       computer: {
@@ -246,9 +273,10 @@ export async function findComputerByApiKeyWithReason(
         name: row.name,
         machineId: current.machineId,
       },
+      keyHash: row.apiKeyHash,
     };
   }
-  if (revokedHashMatch) return { ok: false, reason: "computer_revoked" };
+  if (revokedSubject) return { ok: false, reason: "computer_revoked", subject: revokedSubject };
   return { ok: false, reason: "computer_key_hash_mismatch" };
 }
 
@@ -439,6 +467,16 @@ async function lockRedeemableAttachGrant(
   return null;
 }
 
+/**
+ * The fresh-attach rule: whether a person with `role` on a server may attach
+ * a Computer there (`registerMachines`; today owner and admin). attachComputer
+ * asks it, and so does handing a Computer over to someone
+ * (computerHandoverService.ts), who must be able to attach it fresh.
+ */
+export function roleMayAttachComputer(role: ServerRole | null): boolean {
+  return actorRoleHasServerCapability(role, "registerMachines");
+}
+
 export async function attachComputer(input: {
   userId: string;
   serverSlug: string;
@@ -489,7 +527,7 @@ export async function attachComputer(input: {
     return await db.transaction(async (tx): Promise<AttachComputerResult> => {
       const machineCreateLock = await acquireMachineCreateLock(tx, server.id);
       const lockedRole = await lockActorMembershipRow(tx, server.id, input.userId, "share");
-      if (!actorRoleHasServerCapability(lockedRole, "registerMachines")) {
+      if (!roleMayAttachComputer(lockedRole)) {
         return { ok: false, error: "requires_admin" };
       }
       const fencedFamilyId = input.deviceSessionFamilyId ?? (input.grant ? null : input.webSessionFamilyId ?? null);

@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import {
   createServerLabEnrollmentMutation,
   createServerLabMasterMutation,
+  getServerLabDescriptionMessageId,
   getServerLabEnrollmentDisabledReasonMessageId,
+  getServerLabNameMessageId,
   getServerLabSettingsAuthority,
   isServerLabEffectivelyEnabled,
   isServerLabEnrollmentEditable,
@@ -20,6 +22,9 @@ import {
   resetServerLabsSettingsForTests,
 } from "../src/store/serverLabsSettingsStore";
 import { useServerStore } from "../src/store/serverStore";
+import { DESKTOP_SERVER_VIEWS_LAB_KEY } from "@botiverse/raft-shared";
+import { en } from "../src/i18n/messages/en";
+import { zhCn } from "../src/i18n/messages/zh-cn";
 
 const readback: ServerLabSettingsReadback = {
   serverId: "server-1",
@@ -189,4 +194,16 @@ test("server Labs settings tab is ordered immediately after Connected Apps", () 
     workspaceTabIds[workspaceTabIds.indexOf("integrations") + 1],
     "labs",
   );
+});
+
+test("server Labs shows the desktop server views Lab in the reader's language; other labs keep their catalog words", () => {
+  const nameId = getServerLabNameMessageId(DESKTOP_SERVER_VIEWS_LAB_KEY);
+  const descriptionId = getServerLabDescriptionMessageId(DESKTOP_SERVER_VIEWS_LAB_KEY);
+  assert.ok(nameId && descriptionId);
+  for (const catalog of [en, zhCn] as Array<Partial<Record<string, string>>>) {
+    assert.ok(catalog[nameId]);
+    assert.ok(catalog[descriptionId]);
+  }
+  assert.equal(getServerLabNameMessageId("composer_lab"), undefined);
+  assert.equal(getServerLabDescriptionMessageId("composer_lab"), undefined);
 });

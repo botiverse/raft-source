@@ -15,7 +15,7 @@ import {
   type MessageCardOnRead,
 } from "./messageCardLiveState";
 import { oauthClientHasKey } from "./oauthClientKeys";
-import { isAccountLoginEnabledFor } from "./oauthAccountLogin";
+import { evaluateAccountLoginGate } from "./oauthAccountLogin";
 
 // Interactive link cards: the ONE place an action compares a handle with live
 // state (RFC 076 §3.4, §5.1; protocol v3.2.3 §3.4; Tenny, PR B review). Prepare
@@ -232,14 +232,24 @@ export async function recheckLinkCardViewerInTransaction(tx: DatabaseExecutor, i
   const choice = { userId: input.viewerId, serverId: input.serverId, clientId: entry.app.id };
   if (entry.consentId === null) return "consent";
   // The consent on this Server, or an account-mode App's for every Server
-  // (RFC 079 D17), which counts only while the kill switch is on for the
-  // viewer, read again here as the read did.
-  const [consent] = await tx.select({ id: oauthUserConsents.id, serverId: oauthUserConsents.serverId }).from(oauthUserConsents)
+  // (RFC 079 D17), which counts only while the global + per-App kill switch
+  // gate allows it, read again here as the read did.
+  const [consent] = await tx.select({
+    id: oauthUserConsents.id,
+    serverId: oauthUserConsents.serverId,
+    accountLoginSuspendedAt: oauthClients.accountLoginSuspendedAt,
+  }).from(oauthUserConsents)
+    .innerJoin(oauthClients, eq(oauthClients.id, oauthUserConsents.clientId))
     .where(and(eq(oauthUserConsents.id, entry.consentId), eq(oauthUserConsents.userId, choice.userId), onServerOrEveryServer(oauthUserConsents.serverId, choice.serverId),
       eq(oauthUserConsents.clientId, choice.clientId), isNull(oauthUserConsents.revokedAt), coversLinkPreviewScopes(oauthUserConsents.scopes)))
-    .for("share");
+    .for("share", { of: oauthUserConsents });
   if (!consent) return "consent";
-  if (consent.serverId === null && !await isAccountLoginEnabledFor(choice.userId, tx)) return "consent";
+  if (consent.serverId === null && !(await evaluateAccountLoginGate({
+    userId: choice.userId,
+    clientRecordId: choice.clientId,
+    accountLoginSuspendedAt: consent.accountLoginSuspendedAt,
+    surface: "link_card_execute",
+  }, tx)).allowed) return "consent";
   // Both choices that can stop it: this Server's, and the one for every
   // Server, whatever the App's mode was when the handle was issued.
   await lockLinkPreviewChoice(tx, choice, "shared");
@@ -342,7 +352,12 @@ export async function linkCardReceiptAccess(op: LinkCardReceiptSubject, readMess
   // for the viewer, its decline always.
   const everyServerOfAccountApp = (serverIdColumn: typeof oauthUserConsents.serverId | typeof oauthLinkPreviewDeclines.serverId) => or(
     eq(serverIdColumn, op.serverId), and(isNull(serverIdColumn), eq(oauthClients.loginMode, "account")));
-  const rows = await getDb().select({ serverRole: serverMembers.role, consentServerId: oauthUserConsents.serverId }).from(oauthClients)
+  const rows = await getDb().select({
+    serverRole: serverMembers.role,
+    consentServerId: oauthUserConsents.serverId,
+    clientRecordId: oauthClients.id,
+    accountLoginSuspendedAt: oauthClients.accountLoginSuspendedAt,
+  }).from(oauthClients)
     .innerJoin(oauthClientInstalls, and(eq(oauthClientInstalls.id, op.installationKey), eq(oauthClientInstalls.clientId, oauthClients.id),
       eq(oauthClientInstalls.serverId, op.serverId), eq(oauthClientInstalls.status, "active")))
     .innerJoin(oauthUserConsents, and(eq(oauthUserConsents.userId, op.viewerId), everyServerOfAccountApp(oauthUserConsents.serverId), eq(oauthUserConsents.clientId, oauthClients.id),
@@ -356,7 +371,12 @@ export async function linkCardReceiptAccess(op: LinkCardReceiptSubject, readMess
     .limit(1);
   const [row] = rows;
   if (!row) return null;
-  if (row.consentServerId === null && !await isAccountLoginEnabledFor(op.viewerId)) return null;
+  if (row.consentServerId === null && !(await evaluateAccountLoginGate({
+    userId: op.viewerId,
+    clientRecordId: row.clientRecordId,
+    accountLoginSuspendedAt: row.accountLoginSuspendedAt,
+    surface: "link_card_receipt",
+  })).allowed) return null;
   return (await readMessage(op.messageId)) !== null ? { serverRole: row.serverRole } : null;
 }
 

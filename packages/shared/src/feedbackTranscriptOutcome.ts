@@ -446,7 +446,7 @@ export function buildFeedbackTranscriptOutcome(input: Omit<FeedbackTranscriptOut
 // Consumer rule for report-ledger entries (Lens and any reader mirror this).
 // ---------------------------------------------------------------------------
 export interface FeedbackReportLedgerEntryClassification {
-  attachment: "transcript" | "machine_log_tail" | "machine_evidence" | "transcript_outcome" | "agent_event_tail" | "unknown";
+  attachment: "transcript" | "machine_log_tail" | "machine_evidence" | "transcript_outcome" | "agent_event_tail" | "computer_diagnostics_bundle" | "unknown";
   /**
    * For transcripts: the signed content kind, or `source_unverified` when the
    * entry carries none (older daemon/server/worker; it MAY be a daemon
@@ -470,7 +470,7 @@ export function classifyFeedbackReportLedgerEntry(record: Record<string, unknown
       requestAssociation,
     };
   }
-  if (kind === "machine_log_tail" || kind === "machine_evidence" || kind === "transcript_outcome" || kind === "agent_event_tail") {
+  if (kind === "machine_log_tail" || kind === "machine_evidence" || kind === "transcript_outcome" || kind === "agent_event_tail" || kind === "computer_diagnostics_bundle") {
     return { attachment: kind, source: null, requestAssociation };
   }
   return { attachment: "unknown", source: null, requestAssociation, rawKind: typeof kind === "string" ? kind.slice(0, 128) : String(kind).slice(0, 128) };

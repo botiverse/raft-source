@@ -11,7 +11,7 @@
 import { z } from "zod";
 import { lazySchema } from "../lazySchema";
 
-import type { AgentApiClient } from "../agentApiClient";
+import type { AgentApiClient, AgentApiClientResult } from "../agentApiClient";
 import type { AgentApiHistoryResponse } from "../agentApiContract";
 import {
   agentApiStructuredMentionSchema,
@@ -20,9 +20,9 @@ import {
   type AgentApiSendV2Body,
   type AgentApiStructuredMention,
 } from "../agentApiMessageContract";
-import { formatAgentMessages } from "../agentMessageText";
+import { formatAgentMessages, parseAgentExternalSender } from "../agentMessageText";
 import type { SeenFrontier } from "./frontier";
-import { formatHint, hintStep, RAFT_HINTS, type RaftHintOptions, type RaftHintStyle } from "./hint";
+import { formatHint, hintStep, RAFT_HINTS, type RaftHint, type RaftHintOptions, type RaftHintStyle } from "./hint";
 import {
   inProcessSendResume,
   unreadMessagesInterrupt,
@@ -37,7 +37,13 @@ import { formatAgentThreadTargetCheck } from "../agentText/threadTarget";
 import { AGENT_MESSAGE_CARD_NOT_STORED_NOTICE } from "../agentText/messageCards";
 import { detectThreadTargetMismatch, type ThreadTargetMismatch } from "./seenPolicy/threadTarget";
 import { agentChannelRef } from "../agentText/server";
-import { formatAgentDeliveredToAgentsLine, normalizeAgentDeliveredToAgents } from "../agentText/mentions";
+import {
+  formatAgentDeliveredToAgentsLine,
+  formatAgentNotStartedAgentsLines,
+  normalizeAgentDeliveredToAgents,
+  normalizeAgentNotStartedAgents,
+  type AgentNotStartedAgent,
+} from "../agentText/mentions";
 import { parseDmPeerRef } from "../dmPeerRef";
 import type { MessageCardInput } from "../messageCard";
 import { messageCardFailure, messageCardRequestFailure, RAFT_MESSAGE_CARD_FIELD_DESCRIPTION, raftMessageCardInputSchema } from "./messageCards";
@@ -89,8 +95,14 @@ export interface ReadHistoryRequest {
   consume?: boolean;
 }
 
-export const readHistoryRequestSchema = lazySchema("readHistoryRequestSchema", () => requestSchema<ReadHistoryRequest>()(z.object({
-  target: raftTargetSchema,
+/** A read window's fields (`messages.read`, `tasks.read`): everything but what names the conversation. */
+export type ReadWindowRequest = Omit<ReadHistoryRequest, "target">;
+
+/**
+ * The window fields of a conversation read, shared by `messages.read` and
+ * `tasks.read`. A function, called inside the lazy schemas (lazySchema.ts).
+ */
+export const readWindowFields = () => ({
   after: z.number().int().nonnegative().optional().describe("Only messages after this seq (exclusive): read what is new since a position, for example the `--after` an inbox listing prints."),
   before: z.number().int().nonnegative().optional().describe("Only messages before this seq (exclusive): browse older history."),
   // A seq is sent to the Server as its string form either way, so "12345" and 12345 read the same window.
@@ -98,6 +110,11 @@ export const readHistoryRequestSchema = lazySchema("readHistoryRequestSchema", (
   limit: z.number().int().positive().optional().describe("Maximum messages in the window."),
   unread: z.boolean().optional().describe("true reads this conversation's unread messages: starts right after your read position and moves it forward. Cannot be combined with after, before, or around."),
   consume: z.boolean().optional().describe("false reads without consuming: the conversation is not marked read and nothing counts as seen."),
+});
+
+export const readHistoryRequestSchema = lazySchema("readHistoryRequestSchema", () => requestSchema<ReadHistoryRequest>()(z.object({
+  target: raftTargetSchema,
+  ...readWindowFields(),
 })));
 
 export interface RaftHistoryPage {
@@ -144,25 +161,13 @@ function historyNext(page: RaftHistoryPage, style: RaftHintStyle, backward = fal
   // An unread read moved the read position, so the same call continues it.
   if (page.unreadAfterSeq !== undefined) {
     return page.hasNewer && seqs.length > 0
-      ? hintStep(
-        "read_newer",
-        RAFT_HINTS.messageRead({ target: page.target, unread: true }),
-        "More unread messages remain in this conversation.",
-        style,
-        { target: page.target, unread: true },
-      )
+      ? readStep("read_newer", RAFT_HINTS.messageRead({ target: page.target, unread: true }), "More unread messages remain in this conversation.", style)
       : null;
   }
   if (backward && page.hasOlder && seqs.length > 0) return olderStep(page, seqs, style);
   if (page.hasNewer && seqs.length > 0) {
     const max = Math.max(...seqs);
-    return hintStep(
-      "read_newer",
-      RAFT_HINTS.messageRead({ target: page.target, after: max }),
-      "Newer messages exist beyond this window.",
-      style,
-      { target: page.target, after: max },
-    );
+    return readStep("read_newer", RAFT_HINTS.messageRead({ target: page.target, after: max }), "Newer messages exist beyond this window.", style);
   }
   if (page.hasOlder && seqs.length > 0) return olderStep(page, seqs, style);
   return null;
@@ -170,13 +175,21 @@ function historyNext(page: RaftHistoryPage, style: RaftHintStyle, backward = fal
 
 function olderStep(page: RaftHistoryPage, seqs: number[], style: RaftHintStyle): RaftNextStep {
   const min = Math.min(...seqs);
-  return hintStep(
+  return readStep(
     "read_older",
     RAFT_HINTS.messageRead({ target: page.target, before: min }),
     "Older messages exist before this window; read them only if the task needs them.",
     style,
-    { target: page.target, before: min },
   );
+}
+
+/**
+ * A read that continues this one; its `args` are the operation's (a task
+ * conversation's target is a task ref, read by `tasks.read` with its board
+ * and number).
+ */
+function readStep(kind: string, hint: RaftHint, why: string, style: RaftHintStyle): RaftNextStep {
+  return hintStep(kind, hint, why, style, hint.op?.args);
 }
 
 function historyText(page: RaftHistoryPage, style: RaftHintStyle): string {
@@ -258,14 +271,46 @@ export async function readHistory(
   frontier?: SeenFrontier,
   options: RaftCardOptions = {},
 ): Promise<RaftOutcome<RaftHistoryPage, "page" | "empty">> {
-  const style = options.hints ?? "cli";
   const invalid = validateOpRequest(readHistoryRequestSchema, request); if (invalid) return invalid;
   if (!request.target?.trim()) return failureOutcome(opError("INVALID_REQUEST", { message: "A target is required to read history." }));
+  return readConversationWindow(
+    (window) => client.history.read({ channel: request.target, ...window }),
+    request,
+    frontier,
+    options,
+    "messages.read",
+  );
+}
+
+/** A read window in the history query's shape (`historyRead`, `taskRead`). */
+export interface ReadWindowQuery {
+  after?: string;
+  before?: string;
+  around?: string;
+  limit?: string;
+  consume?: "false";
+  unread?: "true";
+}
+
+/**
+ * One read window of a conversation, fetched by `fetchPage` (`messages.read`:
+ * the history route; `tasks.read`: a task's own conversation) and turned into
+ * the same page, text, next step and seen-frontier record. `request.target`
+ * is the conversation as agents spell it (a task's is its ref); `readOp`
+ * names the operation in what a failure says to do instead.
+ */
+export async function readConversationWindow(
+  fetchPage: (window: ReadWindowQuery) => Promise<AgentApiClientResult<"historyRead" | "taskRead">>,
+  request: ReadHistoryRequest,
+  frontier: SeenFrontier | undefined,
+  options: RaftCardOptions,
+  readOp: "messages.read" | "tasks.read",
+): Promise<RaftOutcome<RaftHistoryPage, "page" | "empty">> {
+  const style = options.hints ?? "cli";
   if (request.unread && (request.after !== undefined || request.before !== undefined || request.around !== undefined)) {
     return failureOutcome(opError("INVALID_REQUEST", { message: "unread cannot be combined with after, before, or around: it always starts right after your read position." }));
   }
-  const result = await client.history.read({
-    channel: request.target,
+  const result = await fetchPage({
     ...(request.after === undefined ? {} : { after: String(request.after) }),
     ...(request.before === undefined ? {} : { before: String(request.before) }),
     ...(request.around === undefined ? {} : { around: String(request.around) }),
@@ -279,7 +324,7 @@ export async function readHistory(
   if (request.unread && typeof data.unread_after_seq !== "number") {
     return failureOutcome(opError("INVALID_RESPONSE", {
       message: "This Server does not support unread reads yet; the page it returned was discarded instead of being shown as unread.",
-      nextAction: "List unread conversations with inbox.list, then read one with messages.read and its after seq.",
+      nextAction: `List unread conversations with inbox.list, then read one with ${readOp} and its after seq.`,
     }));
   }
   // History already identifies its conversation; bare row envelopes inherit that target.
@@ -461,6 +506,8 @@ export interface RaftSent {
   unresolvedMentionHandles: string[];
   /** Agents this message was delivered to ([] when none); null when the Server did not count (Joint channel, older Server). */
   deliveredToAgents: string[] | null;
+  /** Agents it reached that can't start (a retired runtime); not in `deliveredToAgents`. [] when none or from an older Server. */
+  notStartedAgents: AgentNotStartedAgent[];
   /** Newer messages the Server returned alongside the acceptance, if any. */
   recentUnread: RaftMessage[];
   /**
@@ -590,13 +637,17 @@ function sentOutcome(
     messageSeq: typeof data.messageSeq === "number" ? data.messageSeq : null,
     unresolvedMentionHandles: data.unresolvedMentionHandles ?? [],
     deliveredToAgents: normalizeAgentDeliveredToAgents(data),
+    notStartedAgents: normalizeAgentNotStartedAgents(data),
     recentUnread: projectRaftMessages(data.recentUnread ?? [], style),
     ...(typeof revision === "number" ? { messageCard: { revision } } : {}),
   };
   const warn = sent.unresolvedMentionHandles.length > 0
     ? ` Unresolved @handles: ${sent.unresolvedMentionHandles.map((h) => `@${h}`).join(", ")}.`
     : "";
-  const delivered = formatAgentDeliveredToAgentsLine(sent.deliveredToAgents);
+  const delivered = [
+    formatAgentDeliveredToAgentsLine(sent.deliveredToAgents),
+    formatAgentNotStartedAgentsLines(sent.notStartedAgents),
+  ].filter(Boolean).join("\n");
   const textOnly = cardRequested && !sent.messageCard ? `\n${AGENT_MESSAGE_CARD_NOT_STORED_NOTICE}` : "";
   return {
     ok: true,
@@ -658,6 +709,7 @@ async function sendAttachmentText(
       messages: (data.messages ?? []).map((m) => ({
         seq: typeof m.seq === "number" ? m.seq : undefined,
         sender: m.sender_name ?? null,
+        externalSender: parseAgentExternalSender(m.external_sender),
         timestamp: m.timestamp ?? null,
         content: m.content ?? "",
         attachmentCount: windowAttachmentCount(m),

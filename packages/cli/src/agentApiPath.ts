@@ -106,7 +106,38 @@ function rawTransportForClient(client: CliAgentApiHttpClient, options?: { signal
 
 /** Shared-contract client used by higher-level SDK operations inside the CLI. */
 export function createAgentApiContractSurfaceClient(client: CliAgentApiHttpClient, options?: { signal?: AbortSignal }) {
-  return createSharedAgentApiClient(rawTransportForClient(client, options));
+  return rethrowingCliErrors(createSharedAgentApiClient(rawTransportForClient(client, options)));
+}
+
+/**
+ * ApiClient throws a typed CliError for a response every command must show the
+ * same way (a Worker scope refusal, an ended launch, a refused key, a daemon
+ * proxy 5xx). The shared client catches any throw at its transport boundary
+ * as a "did not reach the Server" failure, which a command would then print as
+ * its own generic error; rethrow that CliError instead. A real network error
+ * is not a CliError and stays the operation's (retryable) transport failure.
+ */
+function rethrowingCliErrors<T extends object>(target: T): T {
+  return new Proxy(target, {
+    get(object, key, receiver) {
+      const value: unknown = Reflect.get(object, key, receiver);
+      if (typeof value === "function") {
+        return (...args: unknown[]) => {
+          const result: unknown = Reflect.apply(value, object, args);
+          return result instanceof Promise ? result.then(throwCliErrorCause) : result;
+        };
+      }
+      return value !== null && typeof value === "object" ? rethrowingCliErrors(value) : value;
+    },
+  });
+}
+
+function throwCliErrorCause<R>(result: R): R {
+  const failure = result as Partial<AgentApiClientFailure> | null;
+  if (failure && failure.ok === false && failure.error?.kind === "transport" && failure.error.cause instanceof CliError) {
+    throw failure.error.cause;
+  }
+  return result;
 }
 
 function cliErrorFromRawFailure(failure: AgentApiRawFailure): CliError {
@@ -368,6 +399,8 @@ export function createAgentApiClient(client: CliAgentApiHttpClient, agentId: str
         requestClientAsApiResponse(agentApi.messages.send(body)),
       sendV2: (body: AgentApiRequestBodyByRoute["messageSendV2"]) =>
         requestClientAsApiResponse(agentApi.messages.sendV2(body)),
+      forward: (body: AgentApiRequestBodyByRoute["messageForward"]) =>
+        requestClientAsApiResponse(agentApi.messages.forward(body)),
       resolve: (
         params: AgentApiRequestParamsByRoute["messageResolve"],
         query?: AgentApiRequestQueryByRoute["messageResolve"],
@@ -515,6 +548,8 @@ export function createAgentApiSurfaceClient(client: CliAgentApiHttpClient, optio
         requestClientAsApiResponse(agentApi.messages.send(body)),
       sendV2: (body: AgentApiRequestBodyByRoute["messageSendV2"]) =>
         requestClientAsApiResponse(agentApi.messages.sendV2(body)),
+      forward: (body: AgentApiRequestBodyByRoute["messageForward"]) =>
+        requestClientAsApiResponse(agentApi.messages.forward(body)),
       resolve: (
         params: AgentApiRequestParamsByRoute["messageResolve"],
         query?: AgentApiRequestQueryByRoute["messageResolve"],
@@ -573,6 +608,11 @@ export function createAgentApiSurfaceClient(client: CliAgentApiHttpClient, optio
         requestClientAsApiResponse(agentApi.inbox.read(body)),
       dismiss: (body: AgentApiRequestBodyByRoute["inboxDismiss"]) =>
         requestClientAsApiResponse(agentApi.inbox.dismiss(body)),
+      // #proj-apps:#101: follow/unfollow an App Topic (`raft thread follow|unfollow --target "app:..."`), mute an App or category.
+      appFollow: (body: AgentApiRequestBodyByRoute["inboxAppFollow"]) =>
+        requestClientAsApiResponse(agentApi.inbox.appFollow(body)),
+      appMute: (body: AgentApiRequestBodyByRoute["inboxAppMute"]) =>
+        requestClientAsApiResponse(agentApi.inbox.appMute(body)),
     },
     threads: {
       list: () =>
@@ -626,6 +666,14 @@ export function createAgentApiSurfaceClient(client: CliAgentApiHttpClient, optio
         requestClientAsApiResponse(agentApi.integrations.cardButtons(body)),
       getAppStatus: (query: AgentApiRequestQueryByRoute["integrationAppStatus"]) =>
         requestClientAsApiResponse(agentApi.integrations.getAppStatus(query)),
+      addAppReleaseNote: (body: AgentApiRequestBodyByRoute["integrationAppReleaseNoteAdd"]) =>
+        requestClientAsApiResponse(agentApi.integrations.addAppReleaseNote(body)),
+      listAppReleaseNotes: (query: AgentApiRequestQueryByRoute["integrationAppReleaseNoteList"]) =>
+        requestClientAsApiResponse(agentApi.integrations.listAppReleaseNotes(query)),
+      withdrawAppReleaseNote: (body: AgentApiRequestBodyByRoute["integrationAppReleaseNoteWithdraw"]) =>
+        requestClientAsApiResponse(agentApi.integrations.withdrawAppReleaseNote(body)),
+      releaseNotes: (query: AgentApiRequestQueryByRoute["integrationReleaseNotes"]) =>
+        requestClientAsApiResponse(agentApi.integrations.releaseNotes(query)),
     },
     actions: {
       prepare: (body: AgentApiRequestBodyByRoute["actionPrepare"]) =>

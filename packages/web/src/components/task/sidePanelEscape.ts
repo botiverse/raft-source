@@ -37,15 +37,29 @@ export function useSidePanelEscapeStep(active: boolean, undo: EscapeStep): void 
   }, [active, steps]);
 }
 
+function isInstanceFromView<T extends abstract new (...args: never[]) => unknown>(
+  value: unknown,
+  fallback: T,
+  fromView: unknown,
+): value is InstanceType<T> {
+  return value instanceof fallback || (typeof fromView === "function" && value instanceof (fromView as T));
+}
+
 /** Empties a focused search field the way typing would, so its owner's onChange runs; true when it had text. */
-function clearField(target: EventTarget | null): boolean {
-  const field = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement ? target : null;
+function clearField(target: EventTarget | null, ownerDocument: Document): boolean {
+  const view = ownerDocument.defaultView;
+  const field = isInstanceFromView(target, HTMLInputElement, view?.HTMLInputElement)
+    || isInstanceFromView(target, HTMLTextAreaElement, view?.HTMLTextAreaElement)
+    ? target
+    : null;
   if (!field || field.value === "" || field.readOnly || field.disabled) return false;
   if (!(field.type === "search" || field.hasAttribute(ESCAPE_CLEARS_ATTRIBUTE))) return false;
-  const proto = field instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+  const proto = field.tagName === "TEXTAREA"
+    ? (view?.HTMLTextAreaElement ?? HTMLTextAreaElement).prototype
+    : (view?.HTMLInputElement ?? HTMLInputElement).prototype;
   Object.getOwnPropertyDescriptor(proto, "value")?.set?.call(field, "");
-  const InputEvent = field.ownerDocument.defaultView?.Event ?? Event;
-  field.dispatchEvent(new InputEvent("input", { bubbles: true }));
+  const InputEventCtor = view?.Event ?? Event;
+  field.dispatchEvent(new InputEventCtor("input", { bubbles: true }));
   return true;
 }
 
@@ -77,8 +91,10 @@ export function useSidePanelEscape(
   const openerRef = useRef<HTMLElement | null>(null);
   useDomMeasureEffect(() => {
     if (!open) return;
-    const focused = document.activeElement;
-    openerRef.current = focused instanceof HTMLElement && focused !== document.body && !panelRef.current?.contains(focused)
+    const doc = panelRef.current?.ownerDocument ?? document;
+    const focused = doc.activeElement;
+    openerRef.current = focused && focused !== doc.body && !panelRef.current?.contains(focused)
+      && isInstanceFromView(focused, HTMLElement, doc.defaultView?.HTMLElement)
       ? focused
       : null;
   }, [open, panelRef]);
@@ -89,8 +105,10 @@ export function useSidePanelEscape(
     onEscape: (event) => {
       if (isCoveredByShortcutHelp()) return false;
       const panel = panelRef.current;
-      if (!panel || !(event.target instanceof Node) || !panel.contains(event.target)) return false;
-      if (clearField(event.target)) return;
+      if (!panel) return false;
+      const doc = panel.ownerDocument;
+      if (!isInstanceFromView(event.target, Node, doc.defaultView?.Node) || !panel.contains(event.target)) return false;
+      if (clearField(event.target, doc)) return;
       for (const step of [...stepsRef.current].reverse()) {
         if (step() === true) {
           keepFocusInPanel();

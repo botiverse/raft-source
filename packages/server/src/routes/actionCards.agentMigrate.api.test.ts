@@ -17,7 +17,7 @@ import type { ActionCardMetadata } from "@botiverse/raft-shared";
 import { fixturePasswordHash, tokenForHuman } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
 import { getDb } from "../db/index";
-import { actionCards, agentMigrations, agents, machines, messages, serverMembers, users } from "../db/schema";
+import { actionCards, agentMigrations, agents, machines, messages, serverAgentMembers, serverMembers, users } from "../db/schema";
 import { createServer } from "../services/serverService";
 import { createAgent } from "../services/agentService";
 import * as channelService from "../services/channelService";
@@ -252,6 +252,38 @@ test("an Agent on no computer: no Current computer field; a done card keeps the 
 });
 
 // ---------------------------------------------------------------------------
+test("prepare: an unknown suggestedComputer name is refused with the Computer names the preparing agent can see", async ({ app }) => {
+  const f = await seed(app);
+  await assert.rejects(prepareActionCard({
+    serverId: f.server.id, requesterAgentId: f.agent.id, targetChannelId: f.channel.id, agentAuthored: true,
+    action: { type: "agent:migrate", suggestedComputer: "mac-studio" },
+  }), (err: unknown) => {
+    assert.ok(err instanceof ActionCardError, String(err));
+    assert.equal(err.status, 422);
+    assert.equal(err.code, "INVALID_HANDLE");
+    assert.equal(err.message, 'suggestedComputer: no computer named "mac-studio" in this server');
+    // A member agent holds viewMachines: it is told the names (both seeded in one insert, so either order).
+    assert.match(err.suggestedNextAction ?? "", /^Use one of the Computers you can see: ("macbook-pro", "mac-mini"|"mac-mini", "macbook-pro")\.$/u);
+    return true;
+  });
+});
+
+test("prepare: an agent whose role can't see Computers is not told any Computer name when its suggestedComputer is unknown", async ({ app }) => {
+  const f = await seed(app);
+  // Agents are members or admins (both hold viewMachines); with its membership
+  // row gone, its role resolves to none, so it lacks viewMachines.
+  await getDb().delete(serverAgentMembers).where(eq(serverAgentMembers.agentId, f.agent.id));
+  await assert.rejects(prepareActionCard({
+    serverId: f.server.id, requesterAgentId: f.agent.id, targetChannelId: f.channel.id, agentAuthored: true,
+    action: { type: "agent:migrate", suggestedComputer: "mac-studio" },
+  }), (err: unknown) => {
+    assert.ok(err instanceof ActionCardError, String(err));
+    assert.equal(err.code, "INVALID_HANDLE");
+    assert.equal(err.suggestedNextAction, "Leave suggestedComputer out, or ask a person which Computer to use.");
+    return true;
+  });
+});
+
 // Another agent's move (`agent`).
 
 /** An ops agent in the card's channel, created by `other` (so not the moved Agent's creator), on no computer. */

@@ -45,7 +45,7 @@ interface NotificationSettingsState {
    */
   scopeVersions: Record<string, number>;
 
-  loadAccount(): Promise<void>;
+  loadAccount(options?: { freshWithinMs?: number }): Promise<void>;
   loadServerLevels(serverId: string): Promise<void>;
   patchAccount(patch: AccountNotificationSettingsPatch): Promise<PatchAccountSettingsResult>;
   setLevel(input: { scope: NotificationLevelScope; id: string; serverId: string; level: NotificationLevelSetting }): Promise<boolean>;
@@ -104,6 +104,8 @@ function mirrorServerPushMuted(serverId: string, level: NotificationLevel) {
 }
 
 let accountRequest = 0;
+let loadAccountInFlight: Promise<void> | null = null;
+let lastAccountLoadedAt: number | null = null;
 
 /** In-flight level writes per scope key: the latest request and the server's last confirmed value. */
 const levelRequests = new Map<string, { latest: number; confirmed: NotificationLevelSetting }>();
@@ -126,24 +128,39 @@ export const useNotificationSettingsStore = create<NotificationSettingsState>((s
   explicit: {},
   scopeVersions: {},
 
-  async loadAccount() {
+  async loadAccount(options) {
     // A scheduled account deletion refuses it (403); the pending page stands in.
     if (isAccountDeletionPending()) return;
-    const at = ++accountRequest;
-    const result = await fetchAccountNotificationSettings().catch(() => null);
-    if (at !== accountRequest) return;
-    if (!result) {
-      set({ accountLoaded: true });
+    if (
+      options?.freshWithinMs !== undefined
+      && lastAccountLoadedAt !== null
+      && Date.now() - lastAccountLoadedAt <= options.freshWithinMs
+    ) {
       return;
     }
-    const held = get().account;
-    const levels: Record<string, NotificationLevel> = { ...get().serverLevels };
-    for (const row of result.servers) levels[row.serverId] = row.level;
-    set({
-      account: held && held.version > result.settings.version ? held : result.settings,
-      accountLoaded: true,
-      serverLevels: levels,
+    if (loadAccountInFlight) return loadAccountInFlight;
+    const at = ++accountRequest;
+    const run = (async () => {
+      const result = await fetchAccountNotificationSettings().catch(() => null);
+      if (at !== accountRequest) return;
+      if (!result) {
+        set({ accountLoaded: true });
+        return;
+      }
+      const held = get().account;
+      const levels: Record<string, NotificationLevel> = { ...get().serverLevels };
+      for (const row of result.servers) levels[row.serverId] = row.level;
+      set({
+        account: held && held.version > result.settings.version ? held : result.settings,
+        accountLoaded: true,
+        serverLevels: levels,
+      });
+      lastAccountLoadedAt = Date.now();
+    })().finally(() => {
+      if (loadAccountInFlight === run) loadAccountInFlight = null;
     });
+    loadAccountInFlight = run;
+    return run;
   },
 
   async loadServerLevels(serverId) {
@@ -276,6 +293,8 @@ export const useNotificationSettingsStore = create<NotificationSettingsState>((s
 
   reset() {
     accountRequest += 1;
+    loadAccountInFlight = null;
+    lastAccountLoadedAt = null;
     levelRequests.clear();
     set({ account: null, accountLoaded: false, serverLevels: {}, explicit: {}, scopeVersions: {} });
   },

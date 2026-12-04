@@ -1,0 +1,40 @@
+{
+  "runner": "PROVISIONAL lines from ONE collection (2026-11-23 18:34-18:39Z, staging web edb2ab13, perf a8cb86cb, one daily-raft-pages collection on Browser Run (4 cores, colo ARN; 5 cold + 3 repeat loads per page; qa-perf-bench with 170 tasks in #bench-tasks); tasks-all, 3 runs x 3 steps, 40 rows per page). Re-set after a week of daily runs.",
+  "cohort": {
+    "browserWhere": "browser-run",
+    "net": "fast",
+    "cpuSlowdown": 1,
+    "addedRttMs": 0
+  },
+  "page": {
+    "preset": "tasks-all",
+    "path": "/s/qa-perf-bench/tasks?tab=all",
+    "server": "qa-perf-bench"
+  },
+  "marks": {
+    "response_to_paint_ms": {
+      "max": 150,
+      "note": "page API response to its rows painted, median of steps; 52 ms at set time"
+    },
+    "max_response_to_paint_ms": {
+      "max": 250,
+      "note": "slowest step; 62 ms at set time"
+    },
+    "total_ms": {
+      "max": 900,
+      "note": "scroll to rows painted, median of steps; 324 ms at set time (mostly API time)"
+    },
+    "max_total_ms": {
+      "max": 1200,
+      "note": "slowest step; 498 ms at set time"
+    },
+    "longtask_ms": {
+      "max": 100,
+      "note": "long-task time per step; 0 at set time"
+    },
+    "forced_reflow_ms": {
+      "max": 10,
+      "note": "forced reflow per step; 0.9 ms at set time"
+    }
+  }
+}

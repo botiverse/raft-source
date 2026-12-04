@@ -1,5 +1,4 @@
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { and, eq } from "drizzle-orm";
@@ -7,10 +6,6 @@ import { getDb } from "../db/index";
 import { serverInvites, serverMembers, servers, users } from "../db/schema";
 import { acceptInvite, createInvite } from "./inviteService";
 
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 test("createInvite canonicalizes email and dedupes case-insensitively", async ({ db: database }) => {
 

@@ -2,9 +2,11 @@ import { useCallback, useEffect, useMemo } from "react";
 import { useMatch } from "react-router-dom";
 import type { ChannelId, MessageId } from "@botiverse/raft-shared";
 
-import { setArtifactShareHost } from "../../apps/artifacts";
+import { requestArtifactHostOpen, setArtifactShareHost } from "../../apps/artifacts";
 import type { ArtifactHostConversation, ArtifactMessagePlace, ArtifactOpenMessageOptions, ArtifactPerson, ArtifactShareHost, ArtifactUploadLimitsHost } from "../../apps/artifacts";
 import { deferredDialog } from "../../boot/deferredUi";
+import { hostOpensMessages } from "../../embed";
+import { buildMessagePath } from "../../utils/messagePath";
 import { trackUploadLimitHit } from "../../analytics/paywall";
 import { useServerStore } from "../../store/serverStore";
 import { readMonthlyUploadQuota } from "../../utils/monthlyUploadQuota";
@@ -12,11 +14,18 @@ import { openUploadUpgrade, openUpgradeIfMonthUsedUp } from "../../utils/uploadU
 import { useAppNavigate } from "../../hooks/useAppNavigate";
 import { useChannelStore } from "../../store/channelStore";
 import { findStoredChannel } from "../../store/storedChannel";
+import { useStoredChannel } from "../../store/useStoredChannel";
 import type { Channel } from "../../store/channelStore";
 import { useMessageStore } from "../../store/messageStore";
 import { useProfileStore } from "../../store/profileStore";
 import { raiseMainWindow, useObjectWindow } from "../../features/objectWindows";
+import { openMessagePlace } from "../../utils/messagePlace";
 import { openConversationAgentProfile } from "../../utils/profilePanelUrl";
+import { directTaskConversationChannelId } from "../../utils/taskConversation";
+import { AgentLoungeIcon, useLoungeRefName, useLoungeRefNameLookup, useLoungeTitleForChannel, useLoungeTitleLookup } from "../agent/agentLounge";
+import { ChannelIcon } from "../channel/channelKindIcon";
+import AvatarSlot from "../ui/AvatarSlot";
+import { DirectMessageIcon } from "@botiverse/ricons";
 
 // Core's side of workspace Artifacts' "Send to conversation" (S5, F29): the
 // Forward dialog, with the Artifact as what it forwards (#proj-workspace:#99).
@@ -37,16 +46,52 @@ function findConversation(state: Parameters<typeof findStoredChannel>[0], conver
 
 function useOpenMessage(): ReturnType<ArtifactShareHost["useOpenMessage"]> {
   const nav = useAppNavigate();
+  const slug = useServerStore((s) => s.current?.slug);
+  const inObjectWindow = useObjectWindow() !== null;
   return useCallback((at: ArtifactMessagePlace, messageId: MessageId, options?: ArtifactOpenMessageOptions) => {
-    // The message route opens the conversation (or the thread) at the message and highlights it (`?msg=`).
-    const dm = findConversation(useChannelStore.getState(), at.conversationId)?.type === "dm";
+    // The message route opens the conversation (or the thread or task conversation) at the message and highlights it.
+    const channel = findConversation(useChannelStore.getState(), at.conversationId);
+    const dm = channel?.type === "dm";
+    // In the App that opens messages itself (`hostOpen=message`, embed.ts; Lagoon, #proj-workspace:#351): it is asked
+    // (`#host=open&to=`) with the address nav would go to, and opens it over the Artifact page, which stays mounted.
+    if (hostOpensMessages() && slug) {
+      const address = buildMessagePath(`/s/${slug}`, at.conversationId, messageId, {
+        routeKind: dm ? "dm" : "channel",
+        threadParentMessageId: at.threadRootId,
+        taskId: at.task?.taskId ?? null,
+      });
+      if (requestArtifactHostOpen(address)) {
+        options?.onOpened?.();
+        return;
+      }
+    }
+    if (at.task) {
+      openMessagePlace(
+        {
+          kind: "task",
+          parentChannelId: at.conversationId,
+          parentRouteKind: dm ? "dm" : "channel",
+          taskId: at.task.taskId,
+          conversationChannelId: directTaskConversationChannelId({
+            conversationChannelId: at.task.conversationChannelId,
+            channelType: channel?.type,
+          }),
+          messageId,
+        },
+        nav,
+        { replace: options?.replace, onNavigated: options?.onOpened },
+      );
+      if (inObjectWindow) void raiseMainWindow();
+      return;
+    }
     const navOptions = options?.replace || options?.onOpened
       ? { ...(options.replace ? { replace: true } : {}), ...(options.onOpened ? { onNavigated: options.onOpened } : {}) }
       : undefined;
     if (at.threadRootId) nav.toThreadMessage(at.conversationId, at.threadRootId, messageId, dm ? "dm" : "channel", navOptions);
     else if (dm) nav.toDmMessage(at.conversationId, messageId, navOptions);
     else nav.toMessage(at.conversationId, messageId, navOptions);
-  }, [nav]);
+    if (inObjectWindow) void raiseMainWindow();
+  }, [inObjectWindow, nav, slug]);
 }
 
 /**
@@ -82,10 +127,26 @@ function useOpenPerson(): ReturnType<ArtifactShareHost["useOpenPerson"]> {
   }, [inServerLayout, inObjectWindow, nav]);
 }
 
-/** As the sidebar names it: a DM by the other person's display name, else their handle. */
-function describe(channel: Channel): ArtifactHostConversation {
-  if (channel.type === "dm") return { id: channel.id, name: channel.peerDisplayName || channel.peerName || channel.name, type: "dm" };
-  return { id: channel.id, name: channel.name, type: channel.type === "private" ? "private" : "channel" };
+/**
+ * As the sidebar names it: a DM by the other person's display name, else
+ * their handle; an agent's Lounge by its title (`loungeTitle`, "{Name}'s
+ * Lounge"), never its reserved slug.
+ */
+function describe(channel: Channel, loungeTitle: string | null = null, loungeAgentName: string | null = null): ArtifactHostConversation {
+  if (loungeTitle) return { id: channel.id, name: loungeTitle, type: "channel", lounge: true, loungeAgentName };
+  if (channel.type === "dm") {
+    return {
+      id: channel.id,
+      name: channel.peerDisplayName || channel.peerName || channel.name,
+      type: "dm",
+      dmPeerName: channel.peerName || null,
+    };
+  }
+  return {
+    id: channel.id,
+    name: channel.name,
+    type: channel.type === "private" ? "private" : channel.type === "joint" ? "joint" : "channel",
+  };
 }
 
 /**
@@ -103,8 +164,10 @@ function useConversationListsLoaded(wanted: boolean): void {
 
 function useConversation(conversationId: ChannelId | null): ArtifactHostConversation | null {
   const channel = useChannelStore((s) => (conversationId ? findConversation(s, conversationId) : undefined));
+  const loungeTitle = useLoungeTitleForChannel(conversationId);
+  const loungeAgentName = useLoungeRefName(conversationId);
   useConversationListsLoaded(conversationId !== null);
-  return useMemo(() => (channel ? describe(channel) : null), [channel]);
+  return useMemo(() => (channel ? describe(channel, loungeTitle, loungeAgentName) : null), [channel, loungeTitle, loungeAgentName]);
 }
 
 /**
@@ -116,11 +179,13 @@ function useConversationNames(): (conversationId: ChannelId) => ArtifactHostConv
   const channels = useChannelStore((s) => s.channels);
   const dmChannels = useChannelStore((s) => s.dmChannels);
   const loungeChannels = useChannelStore((s) => s.loungeChannels);
+  const loungeTitleOf = useLoungeTitleLookup();
+  const loungeRefNameOf = useLoungeRefNameLookup();
   useConversationListsLoaded(true);
   return useCallback((conversationId: ChannelId) => {
     const channel = findConversation({ channels, dmChannels, loungeChannels }, conversationId);
-    return channel ? describe(channel) : null;
-  }, [channels, dmChannels, loungeChannels]);
+    return channel ? describe(channel, loungeTitleOf(conversationId), loungeRefNameOf(conversationId)) : null;
+  }, [channels, dmChannels, loungeChannels, loungeTitleOf, loungeRefNameOf]);
 }
 
 function conversationOf(conversationId: string): ArtifactHostConversation | null {
@@ -157,7 +222,50 @@ function startNote(draftKey: string, text: string): void {
   if (!(drafts[draftKey] ?? "").trim()) setDraft(draftKey, text);
 }
 
-export const coreArtifactShareHost: ArtifactShareHost = { ForwardDialog, LinkSendDialog, useOpenMessage, useOpenPerson, useConversation, useConversationNames, conversationOf, uploadLimits, startNote };
+/**
+ * Conversation scope icon (#proj-workspace:#375): draws the channel's own ChannelIcon (never substituting the
+ * public-page globe) or, for a DM in the store, the peer's AvatarSlot.
+ */
+function ConversationScopeIcon({
+  conversationId,
+  type,
+  size = "inline",
+}: {
+  conversationId: string | null;
+  type: "channel" | "private" | "joint" | "dm";
+  size?: "inline" | "item";
+}) {
+  const channel = useStoredChannel(conversationId);
+  useConversationListsLoaded(conversationId !== null);
+  if (type === "dm") {
+    if (channel?.type === "dm") {
+      return (
+        <span aria-hidden="true" className="inline-flex shrink-0 items-center">
+          <AvatarSlot
+            context={size === "item" ? "choice-row" : "picker-trigger"}
+            type={channel.peerType === "agent" ? "agent" : "human"}
+            agentAvatarUrl={channel.peerAvatarUrl}
+            humanAvatarUrl={channel.peerAvatarUrl}
+          />
+        </span>
+      );
+    }
+    return <DirectMessageIcon aria-hidden />;
+  }
+  return (
+    <ChannelIcon
+      channel={channel}
+      channelId={conversationId}
+      type={type}
+      serverPublicPageLive={false}
+      size={size === "item" ? 16 : 14}
+    />
+  );
+}
+
+export const coreArtifactShareHost: ArtifactShareHost = { ForwardDialog, LinkSendDialog, useOpenMessage, useOpenPerson, useConversation, useConversationNames, conversationOf, uploadLimits, startNote,
+  // Agent Lounge: a Lounge named after its agent and drawn with its glyph, never by its reserved slug.
+  useLoungeTitle: useLoungeTitleForChannel, useLoungeTitles: useLoungeTitleLookup, LoungeIcon: AgentLoungeIcon, ConversationIcon: ConversationScopeIcon };
 
 /** Registered once, when the channel panel's module loads (ChatPanel imports this). */
 export function installArtifactShareHost(): void {

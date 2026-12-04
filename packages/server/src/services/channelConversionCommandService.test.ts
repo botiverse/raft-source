@@ -13,7 +13,6 @@ import { agents, channelConversionCommands, channelConversionJobs, channelConver
 import { createAgent } from "./agentService";
 import { seedUser, createServer, headers } from "../routes/channels.api.fixtures";
 import { tokenForHuman } from "../test/integration/credentials";
-import { enableExternalChannelsFlag } from "../test/externalInviteFixture";
 import { addHuman, createChannel } from "./channelService";
 import { admitConversionCommand, conversionCommandId, executeConversionCommand, runConversionCommandWorkerPass } from "./channelConversionCommandService";
 import { cancelChannelConversionJob } from "./channelConversionService";
@@ -21,13 +20,11 @@ import { emitChannelConversionState, emitChannelConversionCompletion } from "../
 import { attachLatestChannelConversionJobs, runChannelConversionJob } from "./channelConversionService";
 
 const test = createApiTest();
-// A conversion is followed (its job read, Retry, Cancel) where external_channels_v1 is on (#wg-rbac:#50).
-async function fixture({ externalChannels = true }: { externalChannels?: boolean } = {}) {
+async function fixture() {
   const suffix = randomUUID().slice(0, 8);
   const owner = await seedUser(`command-${suffix}@slock.test`, `command-${suffix}`);
   const server = await createServer(`Command ${suffix}`, `command-${suffix}`, owner.id);
   await getDb().update(servers).set({ plan: "founder" }).where(eq(servers.id, server.id));
-  if (externalChannels) await enableExternalChannelsFlag(server.id);
   const channel = await createChannel(server.id, "command-room", undefined, "private");
   await addHuman(channel.id, owner.id);
   return { owner, server, channel };
@@ -121,20 +118,6 @@ test("a conversion job receipt names no agent: not a personal assistant, not any
   const body = JSON.parse(text) as { conversionJob: { id: string; status: string; progress: Record<string, unknown> } };
   assert.equal(body.conversionJob.id, command!.jobId);
   assert.equal(body.conversionJob.progress.audienceCutover, undefined);
-});
-
-test("with external_channels_v1 off, a conversion job is not followed: 404 channel_to_joint_conversion_disabled", async ({ app }) => {
-  const f = await fixture({ externalChannels: false });
-  const input = { id: conversionCommandId(randomUUID()), serverId: f.server.id, sourceChannelId: f.channel.id, requestedByUserId: f.owner.id, kind: "start" as const };
-  await admitConversionCommand(input);
-  const completed = await executeConversionCommand(input.id);
-  assert.ok(completed?.jobId);
-  const response = await fetch(`${app.baseUrl}/api/channels/conversion-jobs/${completed!.jobId}`, { headers: headers(await tokenForHuman(f.owner.email), f.server.id) });
-  assert.equal(response.status, 404);
-  assert.equal((await response.json() as { code?: string }).code, "channel_to_joint_conversion_disabled");
-  await enableExternalChannelsFlag(f.server.id);
-  const followed = await fetch(`${app.baseUrl}/api/channels/conversion-jobs/${completed!.jobId}`, { headers: headers(await tokenForHuman(f.owner.email), f.server.id) });
-  assert.equal(followed.status, 200, await followed.text());
 });
 
 test("conversion job receipts remain hidden from same-server non-members", async ({ app }) => {

@@ -109,6 +109,7 @@ export async function patchAccountNotificationSettings(patch: AccountNotificatio
     return settings ? { kind: "ok", settings } : { kind: "error" };
   } catch (err) {
     const response = (err as { response?: { status?: number; data?: unknown } })?.response;
+    // refusal-ok: by status and data: a 409 carries the current settings.
     if (response?.status === 409) {
       return { kind: "conflict", settings: parseNotificationAccountSettings(isRecord(response.data) ? response.data.settings : null) };
     }

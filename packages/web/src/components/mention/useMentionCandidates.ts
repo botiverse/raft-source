@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { clearClockTimeout, setClockTimeout } from "@botiverse/raft-shared";
 
 import { useRankedComposerSuggestions } from "../../hooks/useRankedComposerSuggestions";
+import { artifactMentionUsesApi } from "../../apps/artifacts";
+import { ensureStandaloneAgentPresence } from "../../store/agentPresenceSync";
 import { createMentionCandidateSearchEntries } from "../message/mentionCandidates";
 import type { MentionCandidate } from "../message/mentionCandidates";
 import { fetchMentionAudienceCandidates, mentionAudienceKey } from "./mentionAudience";
@@ -31,6 +33,11 @@ function useAudienceCandidates(audience: MentionAudience | null, open: boolean, 
     const current = audienceRef.current;
     if (!open || !current) return;
     let ignore = false;
+    const isFakeArtifact = current.kind === "object"
+      && current.app === "artifacts"
+      && current.objectKind === "artifact"
+      && !artifactMentionUsesApi();
+    if (!isFakeArtifact) ensureStandaloneAgentPresence();
     void fetchMentionAudienceCandidates(current, "").then(
       (answer) => { if (!ignore) setAnswers({ base: answer, searched: null }); },
       () => {},

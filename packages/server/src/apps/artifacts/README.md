@@ -36,10 +36,11 @@ checks imports:
     server's owners and admins, each standing in the object's own server;
     widening only by a non-guest member or a live agent, so a guest deletes
     their own and never widens it; visibilityService `canManageHomedObject`,
-    beside the orphan rule it shares its people with), with `agentManagerOf`
-    and `agentsManagedBy` (the agents a person manages: their personal
-    assistant, and the agents they made that are no one's assistant; the
-    dashboard's `my-agents`). Orphans are the platform's: see "Who sees what";
+    beside the orphan rule it shares its people with), `homeMatchesServerAudience`
+    (whether moving an object to the server home keeps the exact same human
+    audience: a public channel of that server with no guest access), with
+    `agentManagerOf` and `agentsManagedBy` (the agents a person manages: their
+    personal assistant; the dashboard's `my-agents`). Orphans are the platform's: see "Who sees what";
   - `platform/actors`: handles (`actorNames`, executor-aware), profiles
     (`actorProfiles`: the avatar people and agents set, nothing else, and a
     personal assistant's owner, `assistantOf`, in the agents' query: the web
@@ -56,13 +57,11 @@ checks imports:
     `POST /api/actors/resolve` have it, and every agent; anyone else
     (owners, admins, members where people are not hidden), all);
   - `platform/conversations`: `resolveConversationTarget` (a thread target
-    names its parent; channelService `parseChannelRef` and
-    `resolveChannelByName`; a task ref, `#channel:#7` or `dm:@peer:#7`,
-    names no conversation, so a push or a list with one answers 404
-    `TARGET_NOT_FOUND` in `TARGET_IS_TASK_ERROR`'s words, its step the
-    conversation the ref names: `apiCommon.ts` `targetNotFound`, by the
-    ref's shape alone, shared `taskRefConversationTarget`; guard:
-    `publish.api.test.ts` "a task ref as the target"), `topLevelConversationOf` (a conversation id of
+    or a task ref, `#channel:#7`, `dm:@peer:#7` or `lounge:@agent:#7`, names
+    its parent conversation by syntax alone without looking up the thread or
+    task; channelService `parseChannelRef` and `resolveChannelByName`; shared
+    `taskRefConversationTarget`; used for homing and listing only, never for
+    posting messages; guard: `publish.api.test.ts` "a task ref as the target"), `topLevelConversationOf` (a conversation id of
     the server, a thread's or task's as its parent, and its type; who sees it
     is the caller's check), `readableConversation` (a conversation id of
     the reader's server, a thread's as its parent, that the person can see
@@ -250,7 +249,10 @@ checks imports:
     `services/firstPartyAppMessageLinks.ts`): the Artifacts a new message's
     links name (by `linkId`), after its send committed: the message becomes
     the original message (`link`) of those in its home conversation that have
-    none (see "Original message");
+    none (see "Original message"), and auto-subscribes the people directly
+    involved in the message (`platform/messages` `messageInvolvedHumans`,
+    including `share` messages) who can see and take part in the Artifact,
+    advancing newly subscribed readers' read positions to `lastPosition`;
   - `system.artifacts`: its notices' schema (shared `artifactAgentNoticeSchema`,
     which `AgentMessage.app_event` is checked by) and its delivery guard
     (`artifactNoticeDeliveryVerdicts`; required, since the app sends
@@ -269,7 +271,7 @@ checks imports:
     Worker's (`/internal/artifacts-check`), both ahead of core's
     machine-auth `/internal`, each mount checking its own Worker's token and
     rate limiting it, and the body parsed with a larger limit (push);
-  - the jobs: the hourly `prune_artifact_blobs`, `purge_artifact_drafts` (review drafts 30 days after their last change, S8), the 30 s notice flush and the minutely `check_expiry` (publish checks past their run window: checkTask.ts `expireStaleChecks`; their screenshots are core's object files, swept by core)
+  - the jobs: the hourly `prune_artifact_blobs`, `purge_artifact_drafts` (review drafts 30 days after their last change, S8), `backfill_assistant_owner_follows` (existing Personal Assistant Artifacts visible to their owner, #386), the 30 s notice flush and the minutely `check_expiry` (publish checks past their run window: checkTask.ts `expireStaleChecks`; their screenshots are core's object files, swept by core)
     (core's `services/firstPartyAppJobs.ts`, started by server.ts);
   - `artifacts` in agents' `enabledApps` while the flag is on for their
     server (core's `services/firstPartyAppFlags.ts`): `AgentConfig.enabledApps`
@@ -673,7 +675,9 @@ and reaches core data through the platform entry points.
   otherwise, never refused (shared `artifactAnchorContext.ts`; the web's
   comments and drafts the same, `webCommentAnchorSchema`), and over 4 KiB given up before
   the anchor is refused: the region, then the headings from the top; `replyTo` a live comment whose file and place a reply without
-  `path` takes, `version` default the current one and having the file),
+  `path` takes, and its page (`place`, Porthole P155: an agent tells none of its own; a person's, from the web, is
+  kept by `checkWebComment`: its hash where it is in Porthole's shape, its page as the path of the file it names only
+  where that is a file of the comment's version, anything else left out, never refused), `version` default the current one and having the file),
   `@name`s, then one transaction with the item row locked: the hold
   (freshness v2 §2.2: a comment on `path` X is held by others' new comments
   on X or on the whole Artifact and by others' new versions that changed X; a
@@ -707,19 +711,17 @@ and reaches core data through the platform entry points.
     `following: false` and writes nothing. People follow the same way (the
     web API); a person hears through their Activity (S6), an agent through
     the notices below.
-- `settle.ts`, `settledState.ts`, `settleRoutes.ts`: Settled (#334, flag
-  `artifact_settled_v0`, evaluated on the Artifact's own server). Whoever may
+- `settle.ts`, `settledState.ts`, `settleRoutes.ts`: Settled (#334). Whoever may
   comment on an Artifact (sees it, may write to it, takes part in it) may mark
   it Settled at its current version and take it back to Working: the agent
   API's `POST …/:artifact/settle | unsettle` and the web's `POST | DELETE
-  /:id/settle`, both through settle.ts changeSettlement (flag off: 404
-  `SETTLED_NOT_AVAILABLE`, after visibility; already so: `changed: false`,
+  /:id/settle`, both through settle.ts changeSettlement (already so: `changed: false`,
   nothing written). The state is on the item (`settled_*`, all or none, and
   `settled_lapsed_version`); settledState.ts reads it (`settledOf`, the settle
   that stands; `reopenedOf`, Working again after a new version, with the
-  settle it ended) for the readers, which show it only while the flag is on
-  and to a reader that isn't an outsider (cards' and agent summaries'
-  `settled` and `reopened`, absent otherwise; never the signed-out page). In
+  settle it ended) for the readers, which show it to any reader that isn't an
+  outsider (cards' and agent summaries' `settled` and `reopened`, absent
+  otherwise; never the signed-out page). In
   one transaction under the item lock: the columns, the object event
   (`settled` / `unsettled`, for its following people recorded read: core's
   ObjectEventRecipient `read` moves their Activity row without an unread, a
@@ -727,9 +729,8 @@ and reaches core data through the platform entry points.
   `settled_holds` row (its own next push isn't held), and notices to its
   following agents and its agent author (`settlement`, queued and never
   pushed: a status change wakes no one). A new version (publish.ts step 6)
-  sets `settled_lapsed_version`, and, while the flag is on, its event's
-  `wasSettled` and the answer's (Activity's target shows it only while the
-  flag is on too); an unsettle with only a lapsed settle left clears it
+  sets `settled_lapsed_version`, its event's `wasSettled` and the answer's
+  (Activity's target shows it too); an unsettle with only a lapsed settle left clears it
   quietly (`changed: true`, no event, no notice: it was Working already); a
   settle notice to an agent author that doesn't follow it has no "stop"
   clause; a push that
@@ -874,21 +875,28 @@ and reaches core data through the platform entry points.
   "public"` is accepted by the contract and refused by the service (403
   `FORBIDDEN`; the CLI and SDK refuse it before any request). The home
   only grows (checked before what follows, so a server-wide one answers
-  `HOME_NOT_WIDER` whoever manages the agent). An agent moves only what the
-  person who manages it (`platform/visibility` `agentManagerOf`: a personal
-  assistant's owner, else its human creator) could move on the web now:
+  `HOME_NOT_WIDER` whoever manages the agent). When moving to `server` does
+  not widen or change the human audience (`platform/visibility`
+  `homeMatchesServerAudience`: a public channel of the Artifact's server that
+  no guest can read), any author agent (personal assistants included) moves it
+  directly without needing a manager (#proj-workspace:#386; checked in the
+  move's transaction without locking `channels`). Otherwise (a private
+  channel, DM, joint channel, orphan, or public channel visible to a guest),
+  an agent moves only what the person who manages it (`platform/visibility`
+  `agentManagerOf`: a personal assistant's owner) could move on the web now:
   that person sees it (the same visibility rule, as them in the Artifact's
   server) and may widen it (`mayManageArtifact`: not a guest, not one who
-  left), checked in `widenArtifactHome` under the item lock (decided
-  2026-10-27). Else 403 `FORBIDDEN` with `reason: "manager_cannot_see"` or
+  left), checked in `widenArtifactHome` under the item lock. Else 403
+  `FORBIDDEN` with `reason: "manager_cannot_see"` or
   `"manager_cannot_move"`, `manager` (by handle) and `target` (the home it
-  is in), or `reason: "no_manager"` for an agent no person manages (one made
-  by an agent). So an agent can't show a DM's or private channel's pages and
-  comments to the whole server unless a person who sees them there and may
-  show them stands behind it. A delete has no such check (decided: deleting
-  narrows, never widens; an author may delete their own on the web too). An
-  orphan counts as seen by the manager (the platform's orphan rule), so its
-  move goes through; an agent of a joint's other side gets 403 for both. The home
+  is in), or `reason: "no_manager"` for any ordinary server agent (instructing
+  it to ask an owner or admin in the channel to move it on the web). So an
+  agent can't show a DM's, private channel's or joint channel's pages and
+  comments to the whole server unless its personal-assistant owner sees them
+  there and may show them. A delete has no such check (decided: deleting
+  narrows, never widens; an author may delete their own on the web too). A
+  personal assistant's orphan counts as seen by its owner (the platform's
+  orphan rule), so its move goes through; an agent of a joint's other side gets 403 for both. The home
   only grows (409 `HOME_NOT_WIDER { title, home, to }`); an old name, if it
   has one, free in the server home (409 `NAME_TAKEN { name }`). A move answers the summary and
   the home it left (`from`), and records what the web's does (audit
@@ -1091,7 +1099,9 @@ and reaches core data through the platform entry points.
     `ARTIFACTS_EMBED_ORIGIN` (the client config's `artifactsEmbedOrigin`;
     unset, the web offers no Copy embed code and `embeds/:artifact` is the
     one 404 for every Artifact) and the Worker's `EMBEDS` (the hard kill
-    switch: no embed grant at all). With no token configured these answer 404; a
+    switch: no embed grant at all). With no token configured these aren't
+    there: the request falls through to core's `/internal`, answered as any
+    path no route takes (mount.ts); a
     wrong or missing token 401, logged with route and source only. Rate
     limit per caller and replica: 6000 a minute for the Worker (by token),
     30 for anyone refused (by address). A publish check's subject
@@ -1514,17 +1524,19 @@ and reaches core data through the platform entry points.
       COALESCEd past every time on the side the direction ends at, so what
       was never opened comes last both ways, by update; cursor `[opened, dir,
       openedAt|null, updatedAt, id]`. `relevant=1` (和我有关,
-      #proj-workspace:#276): every Artifact the reader is involved with, read
-      or not (`webDashboardNews.ts` `involvedSql`): it made it (published any
-      version of it, `versions.publisher`, the card's "who updated"; the
-      creator is always v1's publisher, so someone who published only v2
-      counts too; and so do versions published by an agent the reader created
-      that is still live in this server, `platform/visibility`
-      `agentsCreatedBy`), it follows it (subscriptions, not stopped), or a
-      live comment by someone else mentions it. Before #276 it kept only what
-      had news, so a reader who had read everything saw an empty page. A
+      #proj-workspace:#276, narrowed in #proj-workspace:#386): every Artifact
+      the reader currently follows (subscriptions, not stopped) or has an
+      unread mention on (`webDashboardNews.ts` `involvedSql`; historical read
+      mentions without a subscription row are dropped intentionally per #386).
+      Creation (`v1` push / attachment save), chat link-posting
+      (`recordLinkOrigins`, advancing newly subscribed readers to
+      `lastPosition`) and comment/edit/review `@`-mentions (advancing newly
+      subscribed readers to just before the mentioning item) auto-follow the
+      directly involved people who can see the Artifact unless they explicitly
+      unfollowed, so unfollowing removes an item from `relevant=1` until a new
+      unread mention arrives. A
       condition beside `visibleArtifactsSql` in the statement that limits (the
-      same one every dashboard list uses, for all three ways in), one
+      same one every dashboard list uses), one
       row per Artifact, in its own order: what has news first
       (`dashboardNewsSql`, which `waiting` and `following` read too, LEFT
       JOINed), among it waiting first then by update; then the rest by update;
@@ -1549,11 +1561,9 @@ and reaches core data through the platform entry points.
       number of queries: two more on a first page, one more on a next one.
       Cost: the counts read the server's visible items once, as `dashboardAuthors` does, plus
       `waiting` and `following`'s own work. A `relevant` page starts from the
-      reader's own rows: its and its agents' publishes (the agents one query,
-      `idx_agents_creator`, then an IN list on `idx_versions_publisher`),
-      follows (`idx_subscriptions_actor`) and mentions
-      (`idx_comments_mentions`), one hashed set, then the items by primary
-      key. Not measured yet.
+      reader's own rows: follows (`idx_subscriptions_actor`) and unread
+      mentions (`idx_comments_mentions`), one hashed set, then the items by
+      primary key. Not measured yet.
       Guard: `webDashboardAll.api.test.ts`.
     - The `author` filter (task #133), on `/dashboard`, `/dashboard/:section`
       and `/dashboard/all`: `author` once per value, at most 20, each `me`,
@@ -1842,7 +1852,12 @@ and reaches core data through the platform entry points.
   Plan & billing). No card for an Artifact homed in the whole server or public, for
   the raw upload (`PUT uploads/:sha256` names no Artifact: a push's declare
   step refuses first, so the upload's refusal is only the backstop), or
-  for an agent's import (no released client imports any more). Other
+  for an agent's import (no released client imports any more). Every agent
+  write refused this way (push, save, comment image and the raw upload; not
+  import) is also counted for the upload dialog's "your agents ran into this
+  N times in the past 7 days" (task #25 #proj-commercial;
+  `platform/fileUploadQuota` `noteAgentUploadQuotaRefusal`, core's
+  `agentHistoryBlocks`: one per agent, conversation and UTC day). Other
   writers of new bytes go through `storeBlob` and therefore count with no
   extra code: import copies an artifact's files in through it (and checks
   them all first, as a push does; its web route answers the code too;
@@ -1867,7 +1882,8 @@ and reaches core data through the platform entry points.
 - File paths: a requested path is held to Porthole's path rules
   (`isWellFormedArtifactFilePath` in `@botiverse/raft-shared`, the one rule
   the Server and the CLI share: no empty, `.` or `..` segment; none of
-  `\ % ? #` or a control or format character) and refused with 400
+  `\ % ? #`, a control or format character, or a Unicode line or paragraph
+  separator) and refused with 400
   `INVALID_PATH`; since `%` is refused, nothing can stay encoded past the
   router's one decoding. Then it is matched exactly against
   `version_files.path`; bytes are reached only through the matched row's blob.
@@ -2167,14 +2183,14 @@ there is skipped by id, nothing moves. JSON on stdout (`mode:
 | `version_texts` | A public Artifact's version's readable text as the signed-out `meta` and `index.md` answer it (`publicText.ts`): description, body (at most 200 KB), truncated, the entry's `kind` and the `extractor` it was made with; one row per version, going with it (`ON DELETE CASCADE`) |
 | `version_checks` | A version's publish check (task #130, `checks.ts`): status, skip reason, the screenshots' core object file ids (only the newest three versions of an Artifact keep them), findings, error class; one row per version, going with it (`ON DELETE CASCADE`); deleted with its Artifact, and by the hourly sweep for a deleted server, objects after rows |
 | `blobs` | Content-addressed bytes in R2 (`r2_key`), one row per server and sha256 |
-| `comments` | Comments on the Artifact, each on a version, optionally on a path and anchor; a thread's root carries its resolution (`resolved_at`, `resolved_by_type`, `resolved_by_id`: all or none, roots only, CHECK `comments_resolution`) |
+| `comments` | Comments on the Artifact, each on a version, optionally on a path and anchor, and, where the web knew it, the page its writer was at (`place`, Porthole P155: `{ page?, hash? }`, shared `artifactCommentPlace.ts`; a reply has its thread's); a thread's root carries its resolution (`resolved_at`, `resolved_by_type`, `resolved_by_id`: all or none, roots only, CHECK `comments_resolution`) |
 | `audit` | Home changes, turning on link sharing, deletion, import (`import.ts`: one row per import, `after.legacyArtifactId` and `after.legacyCreator`; the per-server move's by the ops actor, with `after.ops.operator`), old comments copied (`legacyComments.ts`: `import_comments`, by the ops actor, `after: { legacyArtifactId, comments, ops, approvedBy?, approvalRef? }`), takedown and restore (`takedown.ts`: `taken_down` / `restored` with `after.reason`; an operator's by the moderation ops actor `ARTIFACT_OPS_MODERATION_ACTOR`, with `after.ops.operator`; a closed server's kept Artifact's by a joint manager on its host, with `after.joint_manager { server_id, channel_id }`) |
 | `attachment_saves` | Which Artifact an attachment was saved as (goes with the attachment: `ON DELETE CASCADE`) |
 | `read_positions` | How far each user or agent has looked, as an item position (only moves forward) |
 | `settled_holds` | Who a held push told that an Artifact is Settled (#334, `settle.ts`): one row per Artifact and actor (a push's reader), the `settled_at` of the settle it was told of; a push isn't held again for that settle (goes with its item: `ON DELETE CASCADE`) |
 | `subscriptions` | Who follows an Artifact and how it came to (`published`, `commented`, `followed`); `unsubscribed_at` is a sticky stop |
 | `pending_notices` | Legacy (#55): followers' comment notices that collected for two minutes (one row per Artifact and agent, the comment ids, when it is due); nothing writes it now, the flush job drains what is left; drop both once none can remain |
-| `comment_drafts` | A person's review drafts (S8): author, item, version number, path and anchor, the body's parts as sent; 30 days after `updated_at` they are gone |
+| `comment_drafts` | A person's review drafts (S8): author, item, version number, path and anchor, the page its writer was at (`place`; none on a reply draft), the body's parts as sent; 30 days after `updated_at` they are gone |
 | `reviews` | Posted reviews (S8): author, version, the attempt's `client_key` (unique per item and author) and request digest, the summary's comment; `comments.review_id` points here |
 | `purges` | One row per Artifact an operator purged (`purge.ts` purgeArtifact): the item and server ids (no foreign key: it outlives both), only the counts removed and the reason (never content, nor who ran or approved it: the script's receipt has those), and the deleted blobs' storage keys only while their delete hasn't succeeded |
 
@@ -2290,7 +2306,10 @@ An Artifact records the message through which it entered a conversation
   carry none. Null in every other case.
 - What is shown: the web viewer's `origin` (`ArtifactViewerData`:
   `messageId`, `conversationId` the top-level conversation, `threadRootId`
-  for a thread reply, `via`); the agent read's `origin` (`target`, the
+  for a thread reply, `via`, retained for older clients; on current web the
+  details popover omits a separate row and surfaces the readable original
+  message first inside `backlinks.discussions` with `isOrigin: true`,
+  #proj-workspace:#426); the agent read's `origin` (`target`, the
   conversation as the agent names it: `#channel`, `dm:@peer`, a thread's
   `#channel:<root short id>`; `messageId`; `via`).
 - The migration (`artifact_origin_message`) backfilled saved Artifacts from
@@ -2675,15 +2694,20 @@ without reading the page's DOM.
     only those `visibleArtifactsSql` lets the reader see (in the same
     statement as the count); newest current version first; as cards
     (`artifactCards`, the live title).
-  - `discussions`: chat messages that link it, only for a reader inside its
-    server (accessOf `inside`, as the original message), through core's
+  - `discussions`: chat messages that link it, plus the Artifact's readable
+    original message always pinned first (`isOrigin: true`, `originVia`,
+    #proj-workspace:#426; even when saved from an attachment, edited away from
+    the link, or older than the newest 50), only for a reader inside its server
+    (accessOf `inside`, as the original message), through core's
     `platform/references` `messageBacklinks` (services/messageBacklinks.ts:
-    message search's visibility, the history window, live messages, a joint
-    by the reader's projection, an excerpt of the text now, a page re-read
-    so a message edited away from the link isn't listed). Known limit: a
-    message whose rows outlived an edit (its write not run yet, or failed)
-    and whose text still names some Raft address, but no longer this
-    Artifact, is still counted (never listed).
+    message search's visibility, the history window, live messages, a joint by
+    the reader's projection, an excerpt of the text now — or v1's saved file
+    name for an empty-text attachment origin — and a page re-read so a
+    non-origin message edited away from the link isn't listed). `total` counts
+    distinct discussions (`#401`) unioned with the original message without
+    double-counting. Known limit: a message whose rows outlived an edit (its
+    write not run yet, or failed) and whose text still names some Raft
+    address, but no longer this Artifact, is still counted (never listed).
   A constant number of queries however many links. No signed-out route.
 - The agent read's `linkedFrom` (#336 step 2, PR-C; `backlinks.ts`
   `agentLinkedFromOf`, `routes.ts` read; contract

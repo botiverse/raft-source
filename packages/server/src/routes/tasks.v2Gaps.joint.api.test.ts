@@ -1,7 +1,6 @@
 import { fillJointMembersFromChannelHumans } from "../test/jointMemberFill";
 import { fixturePasswordHash, tokenForHuman } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 /**
  * Task v2 coverage gaps — joint channels (coverage matrix C12, C13, C14;
  * RFC 078 "Joint channels"):
@@ -16,7 +15,16 @@ import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Fl
  *    read-only — `raft task reply` is refused (403 joint_task_read_only) and
  *    writes nothing, and so are `message send` at its ref (which creates no
  *    conversation) and the web send into its conversation; a task created
- *    after the conversion is writable.
+ *    after the conversion is writable;
+ *  - C14b: there, a task from before the conversion that already had a
+ *    discussion is readable (read-only): opening it answers the participant's
+ *    own local conversation, its earlier replies read from the canonical
+ *    conversation (no copy), and a send or a reaction (person or agent) into
+ *    it is refused, as is acting on an action card asked there before the
+ *    conversion (the host still answers it); a participant with no local
+ *    conversation yet gets one
+ *    made on open (the face only, no message copied), unless its channel is
+ *    archived.
  */
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -25,24 +33,30 @@ import { and, eq } from "drizzle-orm";
 
 import { getDb } from "../db/index";
 import {
+  actionCards,
   channelConversionJobs,
   channels,
   inboxNotificationFacts,
   jointChannels,
   jointChannelServers,
+  messageReactions,
   messages,
+  serverMembers,
   servers as serversTable,
   tasks,
   threadFollows,
   users,
 } from "../db/schema";
+import { prepareActionCard } from "../services/actionCardsService";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { createAgent } from "../services/agentService";
-import { acceptJointChannelInvite, addAgent, addHuman, createChannel, createJointChannel } from "../services/channelService";
+import { acceptJointChannelInvite, addAgent, addHuman, createChannel, createJointChannel, inviteServerToJointChannel } from "../services/channelService";
 import { runChannelConversionJob, startChannelToJointConversion } from "../services/channelConversionService";
+import { createMessage } from "../services/messageService";
 import { createServer } from "../services/serverService";
 import { isTaskConversationReadOnly } from "../services/taskChannelSurface";
 import * as taskService from "../services/taskService";
+import { seedPreV2Task } from "../test/integration/preV2Task";
 
 const test = createApiTest({
   humanActivityMuteFlagDefaultEnabled: true,
@@ -154,7 +168,6 @@ test("C12 convert to joint before a lazy task's conversation exists: the first u
   await addHuman(channel.id, owner.id);
   const agent = await createAgent(server.id, `${prefix}-agent`, { runtime: "claude" });
   await addAgent(channel.id, agent.id);
-  await enableTaskV2ConversationsForServer(server.id);
   installRecordingOrchestrator(app.app);
 
   const { tasks: [created] } = await taskService.createTasks(channel.id, "user", owner.id, [{ title: "discuss after the move" }]);
@@ -221,8 +234,6 @@ test("C13 a server joining a joint channel that already has a task conversation 
   const targetOwner = await seedUser(`${prefix}-target-owner`);
   const hostServer = await createFounderServer(`${prefix} host`, `${prefix}-host`, hostOwner.id);
   const targetServer = await createFounderServer(`${prefix} target`, `${prefix}-target`, targetOwner.id);
-  await enableTaskV2ConversationsForServer(hostServer.id);
-  await enableTaskV2ConversationsForServer(targetServer.id);
   installRecordingOrchestrator(app.app);
 
   const hosted = await createJointChannel({
@@ -342,8 +353,6 @@ test("C14 invited side of a converted joint channel: raft task reply and message
     createdAt: new Date("2026-08-20T00:00:00.000Z"),
     completedAt: new Date("2026-08-20T00:01:00.000Z"),
   });
-  await enableTaskV2ConversationsForServer(hostServer.id);
-  await enableTaskV2ConversationsForServer(peerServer.id);
   const peerAgent = await createAgent(peerServer.id, `${prefix}-peer-agent`, { runtime: "claude" });
   await addAgent(peerProjection.id, peerAgent.id);
   installRecordingOrchestrator(app.app);
@@ -401,4 +410,421 @@ test("C14 invited side of a converted joint channel: raft task reply and message
   assert.equal(((await web.json()) as { code?: string }).code, "joint_task_read_only");
   await settle();
   assert.deepEqual(await db.select({ id: messages.id }).from(messages).where(eq(messages.channelId, peerFace!.id)), [], "nothing was written");
+});
+
+// ── C14b ──
+
+/**
+ * An ordinary channel whose task already has a discussion, converted to joint,
+ * then joined by a second server: the task is historical on that side.
+ * `beforeConversion` adds to the discussion while the channel is still ordinary.
+ */
+async function seedConvertedHistoricalDiscussion(
+  prefix: string,
+  app: { app: { set: (key: string, value: unknown) => void }; baseUrl: string },
+  beforeConversion?: (seeded: { hostServer: { id: string }; hostLocalChannel: { id: string }; conversationChannelId: string }) => Promise<void>,
+) {
+  const db = getDb();
+  const hostOwner = await seedUser(`${prefix}-host-owner`);
+  const peerOwner = await seedUser(`${prefix}-peer-owner`);
+  const hostServer = await createFounderServer(`${prefix} host`, `${prefix}-host`, hostOwner.id);
+  const peerServer = await createFounderServer(`${prefix} peer`, `${prefix}-peer`, peerOwner.id);
+  const channel = await createChannel(hostServer.id, `${prefix}-room`, "convert me", "channel");
+  await addHuman(channel.id, hostOwner.id);
+  installRecordingOrchestrator(app.app);
+
+  const { tasks: [historical] } = await taskService.createTasks(channel.id, "user", hostOwner.id, [{ title: "discussed before the conversion" }]);
+  const hostToken = await tokenForHuman(hostOwner.email);
+  const opened = await openConversation(app.baseUrl, hostToken, hostServer.id, historical!.id);
+  const earlier = await createMessage(opened.conversationChannelId, "user", hostOwner.id, "said before the conversion");
+  await beforeConversion?.({ hostServer, hostLocalChannel: channel, conversationChannelId: opened.conversationChannelId });
+
+  const job = await startChannelToJointConversion({ serverId: hostServer.id, sourceChannelId: channel.id, createdByUserId: hostOwner.id });
+  assert.equal((await runChannelConversionJob(job.id)).status, "done");
+  const sent = await inviteServerToJointChannel({
+    localChannelId: channel.id,
+    fromServerId: hostServer.id,
+    invitedByUserId: hostOwner.id,
+    targetServerSlug: peerServer.slug,
+    invitedPeople: [peerOwner.email],
+  });
+  const peerProjection = await acceptJointChannelInvite({
+    inviteId: sent.invites[0]!.id,
+    targetServerId: peerServer.id,
+    acceptedByUserId: peerOwner.id,
+  });
+  const canonicalConversationId = (await taskRow(historical!.id)).conversationChannelId!;
+  assert.ok(canonicalConversationId);
+  const [stored] = await db.select({ channelId: messages.channelId }).from(messages).where(eq(messages.id, earlier.id));
+  assert.equal(stored!.channelId, canonicalConversationId, "the earlier reply moved to the canonical conversation");
+  return { hostOwner, peerOwner, hostServer, peerServer, hostLocalChannel: channel, peerProjection, historical: historical!, earlier, canonicalConversationId, hostToken, peerToken: await tokenForHuman(peerOwner.email) };
+}
+
+async function openConversationRaw(baseUrl: string, token: string, serverId: string, taskId: string) {
+  const res = await fetch(`${baseUrl}/api/tasks/${taskId}/conversation`, { method: "POST", headers: humanHeaders(token, serverId) });
+  return { status: res.status, body: await res.json() as { conversationChannelId?: string; canonicalConversationChannelId?: string; created?: boolean; code?: string } };
+}
+
+async function readConversation(baseUrl: string, token: string, serverId: string, conversationChannelId: string) {
+  const res = await fetch(`${baseUrl}/api/messages/channel/${conversationChannelId}?limit=10`, { headers: humanHeaders(token, serverId) });
+  assert.equal(res.status, 200, await res.clone().text());
+  return ((await res.json()) as { messages: Array<{ content: string }> }).messages.map((message) => message.content);
+}
+
+test("C14b participant side of a converted joint channel: a historical task's earlier discussion is readable, read-only", async ({ app }) => {
+  const db = getDb();
+  const f = await seedConvertedHistoricalDiscussion(`c14b-${randomUUID().slice(0, 8)}`, app);
+
+  // The listing: historical, with the discussion's reply count.
+  const listRes = await fetch(`${app.baseUrl}/api/tasks/channel/${f.peerProjection.id}`, { headers: humanHeaders(f.peerToken, f.peerServer.id) });
+  assert.equal(listRes.status, 200, await listRes.clone().text());
+  const listed = ((await listRes.json()) as { tasks: Array<{ id: string; readOnlyReason: string | null; conversationReplyCount: number }> }).tasks
+    .find((task) => task.id === f.historical.id);
+  assert.deepEqual([listed?.readOnlyReason, listed?.conversationReplyCount], ["historical_joint_task", 1]);
+
+  // The join gave the participant its own local conversation; opening answers it and creates nothing.
+  const peerFace = (await taskFaces(f.historical.id)).find((face) => face.parentChannelId === f.peerProjection.id);
+  assert.ok(peerFace, "the join backfilled the participant's local conversation");
+  const facesBefore = (await taskFaces(f.historical.id)).length;
+  const opened = await openConversationRaw(app.baseUrl, f.peerToken, f.peerServer.id, f.historical.id);
+  assert.equal(opened.status, 200, JSON.stringify(opened.body));
+  assert.deepEqual(opened.body, {
+    conversationChannelId: peerFace!.id,
+    canonicalConversationChannelId: f.canonicalConversationId,
+    created: false,
+  });
+  assert.equal((await taskFaces(f.historical.id)).length, facesBefore, "opening created nothing");
+
+  // It reads the earlier discussion from the canonical conversation.
+  assert.ok((await readConversation(app.baseUrl, f.peerToken, f.peerServer.id, peerFace!.id)).includes("said before the conversion"));
+
+  // A send into it is refused and writes nothing.
+  const send = await fetch(`${app.baseUrl}/api/messages`, {
+    method: "POST",
+    headers: humanHeaders(f.peerToken, f.peerServer.id),
+    body: JSON.stringify({ channelId: peerFace!.id, content: "can I add to this?" }),
+  });
+  assert.equal(send.status, 403, await send.clone().text());
+  assert.equal(((await send.json()) as { code?: string }).code, "joint_task_read_only");
+  await settle();
+  assert.deepEqual(await db.select({ id: messages.id }).from(messages).where(eq(messages.content, "can I add to this?")), [], "nothing was written");
+
+  // So is a reaction on the earlier discussion, the person's and an agent's
+  // (it would land on the host's stored message), and its removal.
+  for (const method of ["POST", "DELETE"] as const) {
+    const react = await fetch(`${app.baseUrl}/api/messages/${f.earlier.id}/reactions`, {
+      method,
+      headers: humanHeaders(f.peerToken, f.peerServer.id),
+      body: JSON.stringify({ emoji: "👍" }),
+    });
+    assert.equal(react.status, 403, `${method}: ${await react.clone().text()}`);
+    assert.equal(((await react.json()) as { code?: string }).code, "joint_task_read_only");
+  }
+  const peerAgent = await createAgent(f.peerServer.id, `c14b-peer-agent-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
+  await addAgent(f.peerProjection.id, peerAgent.id);
+  const { apiKey: reactKey } = await mintAgentCredential({
+    agentId: peerAgent.id,
+    scopes: ["read", "reactions"],
+    name: `c14b-react-${randomUUID().slice(0, 6)}`,
+    issuedVia: "computer", createdByUserId: null,
+  });
+  const agentReact = await agentPost(app.baseUrl, reactKey, `messages/${f.earlier.id}/reactions`, { emoji: "👍" });
+  assert.equal(agentReact.status, 403, JSON.stringify(agentReact.body));
+  assert.equal(agentReact.body.code, "joint_task_read_only");
+  assert.deepEqual(await db.select().from(messageReactions).where(eq(messageReactions.messageId, f.earlier.id)), [], "no reaction was written");
+
+  // The host side is unchanged: its own local conversation, writable.
+  const hostOpened = await openConversationRaw(app.baseUrl, f.hostToken, f.hostServer.id, f.historical.id);
+  assert.equal(hostOpened.status, 200, JSON.stringify(hostOpened.body));
+  assert.equal(hostOpened.body.canonicalConversationChannelId, f.canonicalConversationId);
+  assert.notEqual(hostOpened.body.conversationChannelId, peerFace!.id);
+});
+
+test("C14b a participant without a local conversation of a historical task gets one on open: the face only, read-only, no message copied", async ({ app }) => {
+  const db = getDb();
+  const f = await seedConvertedHistoricalDiscussion(`c14b-lazy-${randomUUID().slice(0, 8)}`, app);
+  const [joint] = await db.select().from(jointChannels).where(eq(jointChannels.canonicalChannelId, f.canonicalConversationId));
+  assert.ok(joint, "the conversion made the conversation joint");
+  // A participant whose face the join did not make (data from before the backfill).
+  const backfilled = (await taskFaces(f.historical.id)).find((face) => face.parentChannelId === f.peerProjection.id)!;
+  await db.delete(jointChannelServers).where(and(eq(jointChannelServers.jointChannelId, joint!.id), eq(jointChannelServers.serverId, f.peerServer.id)));
+  await db.delete(channels).where(eq(channels.id, backfilled.id));
+  const messagesBefore = await db.select({ id: messages.id, channelId: messages.channelId }).from(messages)
+    .where(eq(messages.channelId, f.canonicalConversationId));
+
+  const opened = await openConversationRaw(app.baseUrl, f.peerToken, f.peerServer.id, f.historical.id);
+  assert.equal(opened.status, 200, JSON.stringify(opened.body));
+  assert.equal(opened.body.created, false, "the conversation existed; only this server's face is new");
+  assert.equal(opened.body.canonicalConversationChannelId, f.canonicalConversationId);
+  const face = (await taskFaces(f.historical.id)).find((row) => row.parentChannelId === f.peerProjection.id);
+  assert.ok(face, "a local conversation under the participant's channel");
+  assert.equal(opened.body.conversationChannelId, face!.id);
+  assert.equal(face!.serverId, f.peerServer.id);
+  assert.deepEqual(
+    (await jointLocals(f.canonicalConversationId)).filter((local) => local.serverId === f.peerServer.id)
+      .map((local) => [local.localChannelId, local.role, local.status]),
+    [[face!.id, "participant", "active"]],
+    "linked to the canonical conversation",
+  );
+  assert.equal((await taskRow(f.historical.id)).conversationChannelId, f.canonicalConversationId, "still the same canonical conversation");
+  assert.deepEqual(await db.select({ id: messages.id }).from(messages).where(eq(messages.channelId, face!.id)), [], "no message was copied into the face");
+  assert.deepEqual(
+    await db.select({ id: messages.id, channelId: messages.channelId }).from(messages).where(eq(messages.channelId, f.canonicalConversationId)),
+    messagesBefore,
+  );
+  assert.ok((await readConversation(app.baseUrl, f.peerToken, f.peerServer.id, face!.id)).includes("said before the conversion"));
+
+  // Idempotent: a second open answers the same face.
+  const again = await openConversationRaw(app.baseUrl, f.peerToken, f.peerServer.id, f.historical.id);
+  assert.equal(again.status, 200, JSON.stringify(again.body));
+  assert.equal(again.body.conversationChannelId, face!.id);
+  assert.equal((await taskFaces(f.historical.id)).filter((row) => row.parentChannelId === f.peerProjection.id).length, 1);
+});
+
+test("C14b an archived channel gets no new face of a historical task's conversation: an existing one still reads", async ({ app }) => {
+  const db = getDb();
+  const f = await seedConvertedHistoricalDiscussion(`c14b-arch-${randomUUID().slice(0, 8)}`, app);
+  const backfilled = (await taskFaces(f.historical.id)).find((face) => face.parentChannelId === f.peerProjection.id)!;
+  await db.update(channels).set({ archivedAt: new Date() }).where(eq(channels.id, f.peerProjection.id));
+
+  // The face the join made still opens.
+  const existing = await openConversationRaw(app.baseUrl, f.peerToken, f.peerServer.id, f.historical.id);
+  assert.equal(existing.status, 200, JSON.stringify(existing.body));
+  assert.equal(existing.body.conversationChannelId, backfilled.id);
+
+  // Without it, the archived channel makes none: still read-only, nothing created.
+  const [joint] = await db.select().from(jointChannels).where(eq(jointChannels.canonicalChannelId, f.canonicalConversationId));
+  await db.delete(jointChannelServers).where(and(eq(jointChannelServers.jointChannelId, joint!.id), eq(jointChannelServers.serverId, f.peerServer.id)));
+  await db.delete(channels).where(eq(channels.id, backfilled.id));
+  const refused = await openConversationRaw(app.baseUrl, f.peerToken, f.peerServer.id, f.historical.id);
+  assert.equal(refused.status, 403, JSON.stringify(refused.body));
+  assert.equal(refused.body.code, "joint_task_read_only");
+  assert.equal((await taskFaces(f.historical.id)).find((face) => face.parentChannelId === f.peerProjection.id), undefined, "no face was made");
+  assert.deepEqual((await jointLocals(f.canonicalConversationId)).filter((local) => local.serverId === f.peerServer.id), []);
+});
+
+const C14B_CARD_QUESTIONS = [
+  { id: "window", kind: "single", text: "Which window?", options: [{ value: "tue", label: "Tue 10:00" }, { value: "wed", label: "Wed 15:00" }] },
+];
+
+async function actionPost(baseUrl: string, token: string, serverId: string, path: string, body: unknown) {
+  const res = await fetch(`${baseUrl}/api/actions/${path}`, { method: "POST", headers: humanHeaders(token, serverId), body: JSON.stringify(body) });
+  const text = await res.text();
+  return { status: res.status, text, body: (text ? JSON.parse(text) : {}) as { code?: string; errorCode?: string; confirmationVersion?: number } };
+}
+
+/** What acting on a card writes: its row, its carrier message's card. */
+async function cardSnapshot(messageId: string) {
+  const [card] = await getDb().select({
+    state: actionCards.state,
+    freezeState: actionCards.freezeState,
+    confirmationVersion: actionCards.confirmationVersion,
+    result: actionCards.result,
+    executedByUserId: actionCards.executedByUserId,
+  }).from(actionCards).where(eq(actionCards.messageId, messageId));
+  const [carrier] = await getDb().select({ actionMetadata: messages.actionMetadata }).from(messages).where(eq(messages.id, messageId));
+  return { ...card!, metadata: carrier!.actionMetadata };
+}
+
+test("C14b a question card asked in a historical task's conversation before the conversion: a person of both servers can't answer, close, reconfirm or mark it through the participant (403 joint_task_read_only, nothing written); the host still answers it", async ({ app }) => {
+  const db = getDb();
+  const prefix = `c14b-card-${randomUUID().slice(0, 8)}`;
+  // In both servers and in the host's channel: the host's own checks let them act on the
+  // card, so only the participant face's read-only stops them there. (A person of the
+  // participant server alone is refused by those checks already: ACTION_CARD_SOURCE_WORKSPACE_REQUIRED.)
+  const both = await seedUser(`${prefix}-both`);
+  let cardMessageId = "";
+  const f = await seedConvertedHistoricalDiscussion(prefix, app, async ({ hostServer, hostLocalChannel, conversationChannelId }) => {
+    await db.insert(serverMembers).values({ serverId: hostServer.id, userId: both.id, role: "member" });
+    await addHuman(hostLocalChannel.id, both.id);
+    const hostAgent = await createAgent(hostServer.id, `c14b-card-agent-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
+    await addAgent(hostLocalChannel.id, hostAgent.id);
+    const card = await prepareActionCard({
+      serverId: hostServer.id,
+      requesterAgentId: hostAgent.id,
+      targetChannelId: conversationChannelId,
+      action: { type: "question:ask", to: "anyone", ref: "c14b-card", reason: "Before the conversion.", questions: C14B_CARD_QUESTIONS } as Parameters<typeof prepareActionCard>[0]["action"],
+      agentAuthored: true,
+    });
+    cardMessageId = card.messageId;
+  });
+  assert.ok(cardMessageId, "the card was asked before the conversion");
+  const [stored] = await db.select({ channelId: messages.channelId }).from(messages).where(eq(messages.id, cardMessageId));
+  assert.equal(stored!.channelId, f.canonicalConversationId, "the card moved to the canonical conversation with the discussion");
+  const peerFace = (await taskFaces(f.historical.id)).find((face) => face.parentChannelId === f.peerProjection.id);
+  assert.ok(peerFace, "the join backfilled the participant's local conversation");
+  assert.equal(await isTaskConversationReadOnly(f.peerServer.id, peerFace!), true);
+
+  // They are a member of the participant server too (the joint channel's member already, through
+  // the host's channel: the add is a no-op then), and read the discussion through its face.
+  await db.insert(serverMembers).values({ serverId: f.peerServer.id, userId: both.id, role: "member" });
+  await addHuman(f.peerProjection.id, both.id);
+  const bothToken = await tokenForHuman(both.email);
+  assert.ok((await readConversation(app.baseUrl, bothToken, f.peerServer.id, peerFace!.id)).includes("said before the conversion"));
+
+  // Through the participant face they act on none of the card. Every attempt runs before any
+  // assertion, so a write one of them makes (as before the fix) fails the checks below.
+  const before = await cardSnapshot(cardMessageId);
+  const conversationBefore = await db.select({ id: messages.id }).from(messages).where(eq(messages.channelId, f.canonicalConversationId));
+  const answer = { id: "answers", values: { window: { selected: ["tue"] } } };
+  const attempts: Array<[string, unknown]> = [
+    ["execute", { expectedState: "prepared", expectedConfirmationVersion: before.confirmationVersion, form: answer }],
+    ["close", {}],
+    ["reconfirm", {}],
+    ["mark-executed", { result: { kind: "channel", id: randomUUID(), name: "nope" } }],
+  ];
+  const answers: Array<[string, number, string | undefined, string]> = [];
+  for (const [action, body] of attempts) {
+    const refused = await actionPost(app.baseUrl, bothToken, f.peerServer.id, `${cardMessageId}/${action}`, body);
+    answers.push([action, refused.status, refused.body.code, refused.text]);
+  }
+  await settle();
+  assert.deepEqual(await cardSnapshot(cardMessageId), before, "the card is as it was");
+  assert.deepEqual(await db.select({ id: messages.id }).from(messages).where(eq(messages.channelId, f.canonicalConversationId)), conversationBefore, "no reply was posted");
+  assert.deepEqual(await db.select({ id: messages.id }).from(messages).where(eq(messages.channelId, peerFace!.id)), [], "nothing was written on the participant's face");
+  for (const [action, status, code, text] of answers) {
+    assert.deepEqual([action, status, code], [action, 403, "joint_task_read_only"], text);
+  }
+
+  // The host side is unchanged: it confirms the card again if the conversion asked for that, then answers it.
+  let confirmationVersion = before.confirmationVersion;
+  if (before.freezeState === "reconfirm_required") {
+    const reconfirmed = await actionPost(app.baseUrl, f.hostToken, f.hostServer.id, `${cardMessageId}/reconfirm`, {});
+    assert.equal(reconfirmed.status, 200, reconfirmed.text);
+    confirmationVersion = reconfirmed.body.confirmationVersion!;
+  }
+  const answered = await actionPost(app.baseUrl, f.hostToken, f.hostServer.id, `${cardMessageId}/execute`, { expectedState: "prepared", expectedConfirmationVersion: confirmationVersion, form: answer });
+  assert.equal(answered.status, 200, answered.text);
+  const after = await cardSnapshot(cardMessageId);
+  assert.deepEqual([after.state, after.executedByUserId], ["executed", f.hostOwner.id]);
+});
+
+// ── Participant-side writes on a task the host made ──
+
+/**
+ * A joint channel made by hand (no conversion, so nothing is historical): a
+ * host and a participant server, each with an agent; the participant also
+ * has a second person to assign work to.
+ */
+async function participantJoint(slug: string) {
+  const db = getDb();
+  const prefix = `${slug}-${randomUUID().slice(0, 6)}`;
+  const hostOwner = await seedUser(`${prefix}-ho`);
+  const peerOwner = await seedUser(`${prefix}-po`);
+  const peerMember = await seedUser(`${prefix}-pm`);
+  const hostServer = await createServer("Joint Host", `${prefix}-host`, hostOwner.id);
+  const peerServer = await createServer("Joint Peer", `${prefix}-peer`, peerOwner.id);
+  const canonical = await createChannel(hostServer.id, `${prefix}-storage`, undefined, "channel");
+  const hostProjection = await createChannel(hostServer.id, `${prefix}-room`, undefined, "joint");
+  const peerProjection = await createChannel(peerServer.id, `${prefix}-peer-room`, undefined, "joint");
+  const [joint] = await db.insert(jointChannels).values({ canonicalChannelId: canonical.id, createdByServerId: hostServer.id }).returning();
+  await db.insert(jointChannelServers).values([
+    { jointChannelId: joint!.id, serverId: hostServer.id, localChannelId: hostProjection.id, role: "host" },
+    { jointChannelId: joint!.id, serverId: peerServer.id, localChannelId: peerProjection.id, role: "participant" },
+  ]);
+  await db.insert(serverMembers).values({ serverId: peerServer.id, userId: peerMember.id, role: "member" });
+  await addHuman(hostProjection.id, hostOwner.id);
+  await addHuman(peerProjection.id, peerOwner.id);
+  await addHuman(peerProjection.id, peerMember.id);
+  await fillJointMembersFromChannelHumans([joint!.id]);
+  const hostAgent = await createAgent(hostServer.id, `${prefix}-host-agent`, { runtime: "claude" });
+  const peerAgent = await createAgent(peerServer.id, `${prefix}-peer-agent`, { runtime: "claude" });
+  await addAgent(hostProjection.id, hostAgent.id);
+  await addAgent(peerProjection.id, peerAgent.id);
+  return {
+    peerMember, peerServer, canonical, hostProjection, peerProjection, hostAgent, peerAgent,
+    hostKey: await agentKey(hostAgent.id), peerKey: await agentKey(peerAgent.id),
+    hostBoard: `#${prefix}-room`, peerBoard: `#${prefix}-peer-room`,
+  };
+}
+
+type ParticipantJoint = Awaited<ReturnType<typeof participantJoint>>;
+
+/** A task the host's agent made through the host: v2 (its conversation still lazy). */
+async function hostV2Task(baseUrl: string, fx: ParticipantJoint, title: string) {
+  const source = await createMessage(fx.canonical.id, "agent", fx.hostAgent.id, title);
+  const created = await agentPost(baseUrl, fx.hostKey, "tasks", { channel: fx.hostBoard, tasks: [{ title, source_message_id: source.id }] });
+  assert.equal(created.status, 200, JSON.stringify(created.body));
+  const [task] = await getDb().select().from(tasks).where(and(eq(tasks.channelId, fx.canonical.id), eq(tasks.title, title)));
+  assert.equal(task!.conversationChannelId, null, "lazy");
+  return task!;
+}
+
+/** The participant server's local face of a task's conversation. */
+async function localFace(taskId: string, localChannelId: string) {
+  const [row] = await getDb().select().from(channels).where(and(
+    eq(channels.taskId, taskId),
+    eq(channels.parentChannelId, localChannelId),
+    eq(channels.type, "task"),
+  ));
+  return row ?? null;
+}
+
+for (const shape of ["v2 task (lazy conversation)", "pre-v2 task"] as const) {
+  test(`joint, participant side assigns a ${shape} to its own person: notified on its local face, followed, and shown followed on its board`, async ({ app }) => {
+    const fx = await participantJoint(shape === "pre-v2 task" ? "pv2a" : "v2a");
+    installRecordingOrchestrator(app.app);
+    const title = `for the peer member (${shape})`;
+    const task = shape === "pre-v2 task"
+      ? (await seedPreV2Task(fx.canonical.id, "agent", fx.hostAgent.id, title)).task
+      : await hostV2Task(app.baseUrl, fx, title);
+    assert.equal((await taskRow(task.id)).conversationChannelId, null, "no conversation before the assignment");
+
+    const assign = await agentPost(app.baseUrl, fx.peerKey, "tasks/assign", { channel: fx.peerBoard, task_number: task.taskNumber, assignee: `@${fx.peerMember.name}` });
+    assert.equal(assign.status, 200, JSON.stringify(assign.body));
+    const peerFace = await waitFor("peer face", async () => localFace(task.id, fx.peerProjection.id));
+    const line = await waitFor("assignment line", async () => {
+      const conversationId = (await taskRow(task.id)).conversationChannelId;
+      if (!conversationId) return null;
+      const [row] = await getDb().select().from(messages).where(and(
+        eq(messages.channelId, conversationId),
+        eq(messages.systemSubtype, "task.assignment_receipt"),
+      ));
+      return row ?? null;
+    });
+    const facts = await waitFor("assignee notice", async () => {
+      const rows = await getDb().select().from(inboxNotificationFacts).where(and(
+        eq(inboxNotificationFacts.messageId, line.id),
+        eq(inboxNotificationFacts.receiverId, fx.peerMember.id),
+      ));
+      return rows.length > 0 ? rows : null;
+    });
+    assert.deepEqual(facts.map((fact) => [fact.kind, fact.personalMention, fact.sourceChannelId]), [["task", true, peerFace.id]], "the fact is keyed by the participant's local copy");
+    const [follow] = await getDb().select().from(threadFollows).where(and(
+      eq(threadFollows.threadChannelId, peerFace.id),
+      eq(threadFollows.followerType, "user"),
+      eq(threadFollows.followerId, fx.peerMember.id),
+    ));
+    assert.equal(follow?.unfollowedAt, null);
+    assert.equal(follow?.reason, "assigned");
+
+    const headers = humanHeaders(await tokenForHuman(fx.peerMember.email), fx.peerServer.id);
+    const followed = await fetch(`${app.baseUrl}/api/channels/threads/followed`, { headers });
+    assert.equal(followed.status, 200);
+    const row = ((await followed.json()) as { threads: any[] }).threads.find((thread) => thread.threadChannelId === peerFace.id);
+    assert.equal(row?.kind, "task", "listed for the participant's person, keyed by its local conversation");
+    assert.equal(row?.parentChannelId, fx.peerProjection.id);
+    const board = await fetch(`${app.baseUrl}/api/tasks/channel/${fx.peerProjection.id}`, { headers });
+    assert.equal(board.status, 200, await board.clone().text());
+    const boardTask = ((await board.json()) as { tasks: any[] }).tasks.find((t) => t.id === task.id);
+    assert.equal(boardTask?.conversationAnchored, true);
+    assert.equal(boardTask?.conversationFollowed, true);
+  });
+}
+
+test("joint, participant side changes a host task's status: the receipt's taskRef names the participant's channel, the line goes to the conversation", async ({ app }) => {
+  const fx = await participantJoint("pst");
+  installRecordingOrchestrator(app.app);
+  const task = await hostV2Task(app.baseUrl, fx, "status from the participant");
+
+  const status = await agentPost(app.baseUrl, fx.peerKey, "tasks/update-status", { channel: fx.peerBoard, task_number: task.taskNumber, status: "in_progress" });
+  assert.equal(status.status, 200, JSON.stringify(status.body));
+  assert.equal(status.body.taskRef, `${fx.peerBoard}:#${task.taskNumber}`);
+  const conversationId = await waitFor("conversation", async () => (await taskRow(task.id)).conversationChannelId);
+  await waitFor("status line in the conversation", async () => {
+    const rows = await getDb().select().from(messages).where(eq(messages.channelId, conversationId));
+    return rows.some((row) => row.systemSubtype === "task.lifecycle_thread");
+  });
+  assert.ok(await localFace(task.id, fx.peerProjection.id), "the participant's own local face exists");
+  assert.equal((await taskRow(task.id)).status, "in_progress");
 });

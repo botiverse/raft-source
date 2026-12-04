@@ -1,62 +1,86 @@
-import { useCallback, useId, useMemo } from "react";
+import { useCallback, useId, useMemo, useState } from "react";
 import type { ChangeEvent, ReactNode, Ref } from "react";
 import { useIntl } from "react-intl";
 import { Search, TriangleAlert } from "lucide-react";
 import {
   Banner,
   BannerAction,
-  BannerDescription,
   Button,
   InputGroup,
   InputGroupAddon,
   InputGroupInput,
   ScrollArea,
+  BannerTitle,
 } from "@botiverse/raft-ui";
 import { ArtifactIcon } from "@botiverse/ricons";
 import { WEB_SEARCH_QUERY_MAX_CHARS } from "@botiverse/raft-shared";
-import type { ArtifactCard, ArtifactDashboardAuthor } from "@botiverse/raft-shared";
+import type { ArtifactCard, ArtifactDashboardAuthor, ArtifactShownActor } from "@botiverse/raft-shared";
 
 import EmptyState from "../../components/ui/EmptyState";
 import { ArtifactAuthorFilter } from "./ArtifactAuthorFilter";
 import { ArtifactConversationFilter } from "./ArtifactConversationFilter";
+import { DEFAULT_DASHBOARD_FILTERS } from "./artifactDashboardFilters";
 import { allItems } from "./artifactDashboardItems";
 import type { ArtifactDashboardItem } from "./artifactDashboardItems";
-import { ArtifactsTable } from "./ArtifactsTable";
-import { ArtifactTile } from "./ArtifactTile";
-import { SKELETON_TABLE_ROWS, TILE_GRID_CLASS } from "./artifactDashboardParts";
-import { ArtifactDashboardSkeleton } from "./ArtifactDashboardSkeleton";
-import type { AllArtifacts, ArtifactPlace, DashboardLayout, OpenRow, TableProps } from "./artifactDashboardParts";
+import { LIST_GRID_CLASS, TILE_GRID_CLASS } from "./artifactDashboardParts";
+import type { AllArtifacts, ArtifactPlace, DashboardLayout, OpenRow } from "./artifactDashboardParts";
 import type { ArtifactHomeSort } from "./artifactDashboardPrefs";
-import { DashboardToolbar, RelevantToggle, SortPicker } from "./ArtifactDashboardToolbar";
+import { ArtifactListRow } from "./ArtifactDashboardRows";
+import { ArtifactDashboardSkeleton } from "./ArtifactDashboardSkeleton";
+import { DashboardToolbar, RelevantToggle, SortPicker, StatusPicker } from "./ArtifactDashboardToolbar";
 import { DASHBOARD_SEARCH_CLASS } from "./artifactDashboardToolbarLayout";
-import { AllRow } from "./ArtifactDashboardRows";
-import { ArtifactOtherHead, ArtifactWorkingHead } from "./ArtifactHomeGroupHeads";
+import { isArtifactDimmed } from "./artifactHomeDateGroups";
+import type { ArtifactHomeStatusFilter } from "./artifactHomeDateGroups";
+import { ArtifactDateGroupHead, ArtifactForYouHead, ArtifactSettledStrip } from "./ArtifactHomeGroupHeads";
+import { ArtifactHomeFollowContext } from "./artifactOwnFollows";
 import { ArtifactHomeSettleContext } from "./artifactSettled";
-import type { ArtifactHomeSections } from "./artifactSettled";
+import { ArtifactTile } from "./ArtifactTile";
 import { useArtifactHomeGroups } from "./useArtifactHomeGroups";
 
+const EMPTY_UNFOLLOWED: ReadonlySet<string> = new Set();
+
 /**
- * The home page's one list (#proj-workspace:#210): the filter bar, then every
- * Artifact the reader can see, in the order the sort asks the server for
- * (recently opened by default; the bar is the only place that sorts, and what the
- * rows' time says follows the rows on screen, `pageByOpened`), "Load More" for the
- * next page. 和我有关 narrows it to what concerns the reader, in an order the
- * server fixes: no sort then. Skeleton rows while the first page loads, an empty state
- * (the table keeps its header row over it), a warning with Retry when a read fails.
- *
- * Where the rows say whether they are settled (#334, `artifact_settled_v0`), every view lists them in two groups:
- * Working on top, Other folded at the end (open or folded kept on the device, `otherOpen`); a title search lists them
- * in one run, Working first (useArtifactHomeGroups, which also keeps them where they were while the page is open).
- * Each tile or row has a menu then (ArtifactHomeMenu), whose Settle or Unsettle moves it at once.
+ * The Artifacts home page's list (#362): `DashboardToolbar` under `PanelHeader`
+ * (one `TasksPanelToolbar` row on desktop, 2-row `FilterStrip` on phone),
+ * settled filter + inline quiet strip, collapsible "For you" section, adaptive
+ * date groups (week-with-day-split in grid, day in list), and flat mode while
+ * searching.
  */
-export function DashboardList({ all, serverId, place, onPlace, author, onAuthor, search, onSearch, query, relevant, onRelevant, sort, onSort, listRef, onOpen, layout, phone, view, readerId, table, otherOpen, onOtherOpen }: {
+export function DashboardList({
+  all,
+  serverId,
+  place,
+  onPlace,
+  author,
+  authorActor = null,
+  onAuthor,
+  status,
+  onStatus,
+  search,
+  onSearch,
+  query,
+  relevant,
+  onRelevant,
+  onResetFilters,
+  sort,
+  onSort,
+  listRef,
+  onOpen,
+  currentId = null,
+  layout,
+  phone,
+  view,
+  readerId,
+}: {
   all: AllArtifacts;
-  /** The server listed: another's Working and Other are decided afresh. */
   serverId: string | null;
   place: ArtifactPlace | null;
   onPlace: (place: ArtifactPlace | null) => void;
   author: ArtifactDashboardAuthor | null;
-  onAuthor: (author: ArtifactDashboardAuthor | null) => void;
+  authorActor?: ArtifactShownActor | null;
+  onAuthor: (author: ArtifactDashboardAuthor | null, actor?: ArtifactShownActor | null) => void;
+  status: ArtifactHomeStatusFilter;
+  onStatus: (status: ArtifactHomeStatusFilter) => void;
   /** What the field holds now. */
   search: string;
   onSearch: (search: string) => void;
@@ -64,61 +88,120 @@ export function DashboardList({ all, serverId, place, onPlace, author, onAuthor,
   query: string;
   relevant: boolean;
   onRelevant: (relevant: boolean) => void;
+  /** Atomic reset across every persisted filter field (including search and status). */
+  onResetFilters?: () => void;
   /** The sort the reader chose (kept on the device; the server sorts): 和我有关 leaves it as it is. */
   sort: ArtifactHomeSort;
   onSort: (sort: ArtifactHomeSort) => void;
   listRef: Ref<HTMLDivElement>;
   onOpen: OpenRow;
+  /** Currently open Artifact id in the viewer (`#394` selected state). */
+  currentId?: string | null;
   layout: DashboardLayout;
   phone: boolean;
   view: ReactNode;
   readerId: string | null;
-  table: TableProps;
-  /** Other (#334) is unfolded (kept on the device). */
-  otherOpen: boolean;
-  onOtherOpen: (open: boolean) => void;
 }) {
   const { formatMessage } = useIntl();
   const { state, read, loadMore } = all;
   const { page, pageByOpened } = state;
   const rows = useMemo(() => page?.rows ?? [], [page]);
   const listed = useMemo(() => allItems(rows, pageByOpened), [rows, pageByOpened]);
-  // The tab's cached page (artifactDashboardCache) is generation 0; a page this list read is later.
-  const fresh = state.pageGeneration > 0;
-  const { items, groups, settle } = useArtifactHomeGroups({ items: listed, page, fresh, serverId, searching: query !== "", extended: state.extended, read });
-  const toggleOther = useCallback(() => onOtherOpen(!otherOpen), [onOtherOpen, otherOpen]);
-  const sections = useMemo(() => (groups ? { groups, otherOpen, onToggleOther: toggleOther } : null), [groups, otherOpen, toggleOther]);
-  const renderTiles = useCallback((part: readonly ArtifactDashboardItem[], start: number) => <TileGrid items={part} start={start} readerId={readerId} onOpen={onOpen} phone={phone} />, [readerId, onOpen, phone]);
-  const renderRows = useCallback((part: readonly ArtifactDashboardItem[], start: number) => <PhoneRows items={part} start={start} readerId={readerId} onOpen={onOpen} />, [readerId, onOpen]);
+  const searching = query.trim() !== "";
+  const reloadKey = `${readerId ?? ""}|${serverId ?? ""}|${state.reloadGeneration ?? 0}|${page === null ? "loading" : "ready"}`;
+  const { grouped, settledEnabled, settle, follow } = useArtifactHomeGroups({
+    items: listed,
+    page,
+    serverId,
+    pageServerId: state.pageServerId,
+    reloadKey,
+    relevant,
+    view: layout,
+    status,
+    searching,
+    byOpened: pageByOpened,
+    extended: state.extended,
+    read,
+  });
+
+  const [forYouOpen, setForYouOpen] = useState(true);
+  const forYouId = useId();
+  const toggleForYou = useCallback(() => setForYouOpen((open) => !open), []);
+
   const nextCursor = page?.nextCursor ?? null;
   const refreshing = state.status === "loading" && page !== null;
   const changeSearch = useCallback((event: ChangeEvent<HTMLInputElement>) => onSearch(event.target.value), [onSearch]);
-  const clear = useCallback(() => {
+  const clearFilters = useCallback(() => {
+    if (onResetFilters) {
+      onResetFilters();
+      return;
+    }
     onSearch("");
     onPlace(null);
-    onAuthor(null);
-  }, [onSearch, onPlace, onAuthor]);
-  const clearFilters = useCallback(() => {
-    onPlace(null);
-    onAuthor(null);
+    onAuthor(null, null);
+    onStatus(DEFAULT_DASHBOARD_FILTERS.status);
     onRelevant(false);
-  }, [onPlace, onAuthor, onRelevant]);
+  }, [onResetFilters, onSearch, onPlace, onAuthor, onStatus, onRelevant]);
   const seeAll = useCallback(() => onRelevant(false), [onRelevant]);
+  const showAllStatus = useCallback(() => onStatus("all"), [onStatus]);
   const retry = useCallback(() => void read(page !== null), [read, page]);
   const more = useCallback(() => {
     if (nextCursor) loadMore(nextCursor);
   }, [nextCursor, loadMore]);
+  const statusActive = settledEnabled && status !== DEFAULT_DASHBOARD_FILTERS.status;
   const filtered = place !== null || author !== null;
-  const narrowed = query !== "" || filtered;
-  const clearLabel = query !== "" && filtered
+  const hasNonSearchFilter = filtered || relevant || statusActive;
+  const hasToolbarFilter = hasNonSearchFilter || search.trim() !== "";
+  const narrowed = searching || filtered;
+  const clearLabel = searching && hasNonSearchFilter
     ? "artifacts.dashboard.all.clearAll"
-    : query !== "" ? "artifacts.dashboard.all.clearSearch" : "artifacts.dashboard.clearFilters";
+    : searching ? "artifacts.dashboard.all.clearSearch" : "artifacts.dashboard.clearFilters";
+  const clear = useCallback(() => {
+    clearFilters();
+  }, [clearFilters]);
   const seen = useMemo(() => rows.map((row) => row.card.author), [rows]);
 
-  // By cause: the sentence about the toggle only when the toggle alone left nothing. With a search, a conversation or an author
-  // too, any of them may be why, so it is the ordinary no-match state, whose button is the way out a search alone has.
+  // In-place dimming + "Unfollowed" badge apply ONLY under "Relevant to me" (#386, Kirby rule 2).
+  const shownUnfollowedIds = relevant ? follow.unfollowedIds : EMPTY_UNFOLLOWED;
+
+  const renderItems = useCallback((part: readonly ArtifactDashboardItem[], start: number) => (
+    layout === "grid" ? (
+      <TileGrid
+        items={part}
+        start={start}
+        readerId={readerId}
+        onOpen={onOpen}
+        currentId={currentId}
+        status={grouped.status}
+        settledEnabled={settledEnabled}
+        unfollowedIds={shownUnfollowedIds}
+      />
+    ) : (
+      <ListRows
+        items={part}
+        start={start}
+        readerId={readerId}
+        onOpen={onOpen}
+        currentId={currentId}
+        status={grouped.status}
+        settledEnabled={settledEnabled}
+        byOpened={pageByOpened}
+        unfollowedIds={shownUnfollowedIds}
+      />
+    )
+  ), [layout, readerId, onOpen, currentId, grouped.status, settledEnabled, pageByOpened, shownUnfollowedIds]);
+
+  const dateGroupSections = useMemo(() => {
+    const sections: Array<{ group: (typeof grouped.dateGroups)[number]; start: number }> = [];
+    let offset = forYouOpen ? grouped.forYou.length : 0;
+    for (const group of grouped.dateGroups) {
+      sections.push({ group, start: offset });
+      offset += group.items.length;
+    }
+    return sections;
+  }, [forYouOpen, grouped.forYou.length, grouped.dateGroups]);
+
   const empty = relevant && !narrowed ? (
-    // Not "clear": it says what the toggle was for.
     <EmptyState
       className="flex flex-1 flex-col items-center justify-center p-6"
       icon={<ArtifactIcon width={36} height={36} />}
@@ -131,20 +214,40 @@ export function DashboardList({ all, serverId, place, onPlace, author, onAuthor,
     <EmptyState
       className="flex flex-1 flex-col items-center justify-center p-6"
       icon={<ArtifactIcon width={36} height={36} />}
-      title={formatMessage({ id: query !== "" ? "artifacts.dashboard.all.noResults" : filtered ? "artifacts.dashboard.emptyFilteredTitle" : "artifacts.dashboard.emptyTitle" })}
+      title={formatMessage({ id: searching ? "artifacts.dashboard.all.noResults" : filtered ? "artifacts.dashboard.emptyFilteredTitle" : "artifacts.dashboard.emptyTitle" })}
       titleHeading="h2"
       action={narrowed ? <Button size="md" variant="outline" onClick={clear}>{formatMessage({ id: clearLabel })}</Button> : undefined}
       data-testid="artifacts-all-empty"
     />
   );
 
+  const settledEmpty = grouped.status === "unsettled" && grouped.hiddenSettledCount > 0 ? (
+    <EmptyState
+      className="flex flex-1 flex-col items-center justify-center p-6"
+      icon={<ArtifactIcon width={36} height={36} />}
+      title={formatMessage({ id: "artifacts.dashboard.emptyUnsettledTitle" })}
+      titleHeading="h2"
+      action={<Button size="md" variant="outline" onClick={showAllStatus} data-testid="artifacts-all-show-settled">{formatMessage({ id: "artifacts.dashboard.showSettled" })}</Button>}
+      data-testid="artifacts-all-empty"
+    />
+  ) : grouped.status === "settled" ? (
+    <EmptyState
+      className="flex flex-1 flex-col items-center justify-center p-6"
+      icon={<ArtifactIcon width={36} height={36} />}
+      title={formatMessage({ id: "artifacts.dashboard.emptySettledTitle" })}
+      titleHeading="h2"
+      action={<Button size="md" variant="outline" onClick={showAllStatus} data-testid="artifacts-all-see-all">{formatMessage({ id: "artifacts.dashboard.seeAll" })}</Button>}
+      data-testid="artifacts-all-empty"
+    />
+  ) : empty;
+
   return (
-    <ArtifactHomeSettleContext.Provider value={groups ? settle : null}>
+    <ArtifactHomeFollowContext.Provider value={follow}>
+      <ArtifactHomeSettleContext.Provider value={settledEnabled ? settle : null}>
       <DashboardToolbar
         phone={phone}
         view={view}
-        // Only with both filters set: alone, a filter's own × says it. The toggle alone has none: another press is its way back.
-        clear={place !== null && author !== null ? clearFilters : null}
+        clear={hasToolbarFilter ? clearFilters : null}
         sort={relevant ? null : <SortPicker sort={sort} onChange={onSort} />}
         search={(
           <div role="search" className={DASHBOARD_SEARCH_CLASS}>
@@ -156,9 +259,7 @@ export function DashboardList({ all, serverId, place, onPlace, author, onAuthor,
                 type="search"
                 value={search}
                 onChange={changeSearch}
-                // The server refuses a longer `q` (400), which would only fail.
                 maxLength={WEB_SEARCH_QUERY_MAX_CHARS}
-                // An attribute CSS can't swap; a phone's first row has room for the one word (existing copy, in every locale).
                 placeholder={formatMessage({ id: phone ? "layout.mobileTabBar.search" : "artifacts.dashboard.all.searchPlaceholder" })}
                 aria-label={formatMessage({ id: "artifacts.dashboard.all.searchLabel" })}
                 data-testid="artifacts-all-search"
@@ -169,7 +270,8 @@ export function DashboardList({ all, serverId, place, onPlace, author, onAuthor,
         filters={(
           <>
             <ArtifactConversationFilter value={place} onChange={onPlace} testId="artifacts-all-conversation-filter" />
-            <ArtifactAuthorFilter value={author} onChange={onAuthor} seen={seen} readerId={readerId} testId="artifacts-all-author-filter" />
+            <ArtifactAuthorFilter key={`${readerId ?? ""}|${serverId ?? ""}`} value={author} selectedActor={authorActor} onChange={onAuthor} seen={seen} readerId={readerId} testId="artifacts-all-author-filter" />
+            {settledEnabled ? <StatusPicker status={status} onChange={onStatus} /> : null}
             <RelevantToggle on={relevant} count={state.counts?.relevant ?? null} onChange={onRelevant} />
           </>
         )}
@@ -177,54 +279,66 @@ export function DashboardList({ all, serverId, place, onPlace, author, onAuthor,
       <ScrollArea
         ref={listRef}
         tabIndex={-1}
-        className="min-h-0 flex-1 outline-none"
-        // The content fills the area, so the empty state stays centred in it.
+        className="@container/artifacts-list min-h-0 flex-1 outline-none"
         contentClassName="flex min-h-full flex-col pb-6 safe-bottom"
         aria-busy={state.status === "loading" || state.status === "idle" || undefined}
         data-testid="artifacts-all-list"
         data-layout={layout}
       >
         {state.status === "failed" ? (
-          // Feedback: a failed load is a warning with Retry, never an empty state; rows already on screen stay under it.
           <div className="px-(--column-margin) pt-2">
             <Banner status="warning" role="alert" data-testid="artifacts-all-failed">
               <TriangleAlert />
-              <BannerDescription>{formatMessage({ id: "artifacts.dashboard.failedTitle" })}</BannerDescription>
+              <BannerTitle>{formatMessage({ id: "artifacts.dashboard.failedTitle" })}</BannerTitle>
               <BannerAction>
                 <Button type="button" variant="outline" size="md" onClick={retry}>{formatMessage({ id: "artifacts.dashboard.retry" })}</Button>
               </BannerAction>
             </Banner>
           </div>
         ) : null}
-        {state.status === "failed" && page === null ? null : page === null && layout !== "table" ? (
-          // The view it loads into: the grid's tiles, or a phone's rows (#proj-raft-ui:#246); the table draws its own below.
-          <ArtifactDashboardSkeleton layout={layout} phone={phone} />
-        ) : layout === "table" ? (
-          <ArtifactsTable
-            testId="artifacts-all-table"
-            loadingRows={page === null ? SKELETON_TABLE_ROWS : 0}
-            byOpened={pageByOpened}
-            items={groups ? groups.all : items}
-            sections={sections}
-            empty={empty}
-            readerId={readerId}
-            onOpen={onOpen}
-            {...table}
-          />
-        ) : rows.length === 0 ? empty : layout === "grid" ? (
-          sections ? (
-            <GroupedList sections={sections} render={renderTiles} />
-          ) : (
-            <TileGrid items={items} readerId={readerId} onOpen={onOpen} phone={phone} />
-          )
-        ) : sections ? (
-          <GroupedList sections={sections} render={renderRows} />
+        {state.status === "failed" && page === null ? null : page === null ? (
+          <ArtifactDashboardSkeleton layout={layout} phone={phone} grouped={!search.trim()} />
         ) : (
-          <PhoneRows items={items} readerId={readerId} onOpen={onOpen} />
+          <>
+            {settledEnabled && (grouped.visible.length > 0 || nextCursor !== null) ? (
+              <ArtifactSettledStrip
+                status={grouped.status}
+                hiddenCount={grouped.hiddenSettledCount}
+                dimmedCount={grouped.dimmedSettledCount}
+                onStatusChange={onStatus}
+              />
+            ) : null}
+            {rows.length === 0 ? empty : grouped.visible.length === 0 ? (nextCursor === null ? settledEmpty : null) : grouped.searching ? (
+              renderItems(grouped.visible, 0)
+            ) : (
+              <div className="flex flex-col gap-2 py-1" data-testid="artifacts-groups">
+                {grouped.forYou.length > 0 ? (
+                  <section className="flex flex-col" data-group="for-you">
+                    <ArtifactForYouHead
+                      count={grouped.forYou.length}
+                      open={forYouOpen}
+                      onToggle={toggleForYou}
+                      controls={forYouId}
+                    />
+                    {forYouOpen ? (
+                      <div id={forYouId} data-testid="artifacts-foryou-container">
+                        {renderItems(grouped.forYou, 0)}
+                      </div>
+                    ) : null}
+                  </section>
+                ) : null}
+                {dateGroupSections.map(({ group, start }) => (
+                  <section key={group.key} className="flex flex-col" data-group={group.key}>
+                    <ArtifactDateGroupHead label={group.label} />
+                    {renderItems(group.items, start)}
+                  </section>
+                ))}
+              </div>
+            )}
+          </>
         )}
         {nextCursor ? (
-          <div className="px-(--column-margin) pt-1">
-            {/* Off while the list reads itself again: this cursor continues rows that are being replaced. */}
+          <div className="px-(--column-margin) pt-2">
             <Button
               size="md"
               variant="ghost"
@@ -239,56 +353,90 @@ export function DashboardList({ all, serverId, place, onPlace, author, onAuthor,
           </div>
         ) : null}
       </ScrollArea>
-    </ArtifactHomeSettleContext.Provider>
+      </ArtifactHomeSettleContext.Provider>
+    </ArtifactHomeFollowContext.Provider>
   );
 }
 
-/**
- * Working's head and rows, then Other's head and, unfolded, its rows (`render` draws a part, `start` its first row's
- * place in the list, for focus once the viewer closes). Searching: everything in one run, no heads.
- */
-function GroupedList({ sections, render }: { sections: ArtifactHomeSections; render: (items: readonly ArtifactDashboardItem[], start: number) => ReactNode }) {
-  const otherId = useId();
-  const { groups, otherOpen, onToggleOther } = sections;
-  if (groups.working === null) return <>{render(groups.all, 0)}</>;
-  const { working, other } = groups;
+function ListRows({ items, start = 0, readerId, onOpen, currentId = null, status, settledEnabled, byOpened, unfollowedIds }: {
+  items: readonly ArtifactDashboardItem[];
+  start?: number;
+  readerId: string | null;
+  onOpen: OpenRow;
+  currentId?: string | null;
+  status: ArtifactHomeStatusFilter;
+  settledEnabled: boolean;
+  byOpened: boolean;
+  unfollowedIds: ReadonlySet<string>;
+}) {
   return (
-    <div className="flex flex-col py-1" data-testid="artifacts-groups">
-      {working.length > 0 ? (
-        <section className="flex flex-col pt-1" data-group="working">
-          <div className="px-(--column-margin)"><ArtifactWorkingHead count={working.length} /></div>
-          {render(working, 0)}
-        </section>
-      ) : null}
-      {other.length > 0 ? (
-        <section className="flex flex-col pt-1" data-group="other">
-          <div className="px-(--column-margin)"><ArtifactOtherHead items={other} open={otherOpen} onToggle={onToggleOther} controls={otherId} /></div>
-          {otherOpen ? <div id={otherId}>{render(other, working.length)}</div> : null}
-        </section>
-      ) : null}
+    <div
+      className={LIST_GRID_CLASS}
+      data-testid="artifacts-all-rows"
+    >
+      {items.map((item, index) => {
+        const unfollowed = unfollowedIds.has(item.card.id) && item.card.following === false;
+        return (
+          <ArtifactListRow
+            key={item.card.id}
+            item={item}
+            index={start + index}
+            onOpen={onOpen}
+            readerId={readerId}
+            current={currentId === item.card.id}
+            dimmed={unfollowed || isArtifactDimmed(item, status, settledEnabled)}
+            unfollowed={unfollowed}
+            byOpened={byOpened}
+          />
+        );
+      })}
     </div>
   );
 }
 
-/** A phone's list: one row per Artifact (AllRow). */
-function PhoneRows({ items, start = 0, readerId, onOpen }: { items: readonly ArtifactDashboardItem[]; start?: number; readerId: string | null; onOpen: OpenRow }) {
+function TileGrid({ items, start = 0, readerId, onOpen, currentId = null, status, settledEnabled, unfollowedIds }: {
+  items: readonly ArtifactDashboardItem[];
+  start?: number;
+  readerId: string | null;
+  onOpen: OpenRow;
+  currentId?: string | null;
+  status: ArtifactHomeStatusFilter;
+  settledEnabled: boolean;
+  unfollowedIds: ReadonlySet<string>;
+}) {
   return (
-    <div className="flex flex-col gap-0.5 py-2" data-testid="artifacts-all-rows">
-      {items.map((item, index) => <AllRow key={item.card.id} item={item} index={start + index} onOpen={onOpen} readerId={readerId} />)}
+    <div
+      className={TILE_GRID_CLASS}
+      data-testid="artifacts-dashboard-grid"
+    >
+      {items.map((item, index) => {
+        const unfollowed = unfollowedIds.has(item.card.id) && item.card.following === false;
+        return (
+          <GridTile
+            key={item.card.id}
+            item={item}
+            index={start + index}
+            readerId={readerId}
+            onOpen={onOpen}
+            current={currentId === item.card.id}
+            dimmed={unfollowed || isArtifactDimmed(item, status, settledEnabled)}
+            unfollowed={unfollowed}
+          />
+        );
+      })}
     </div>
   );
 }
 
-/** The Artifacts in a grid of tiles (design D16): at least 248px a column, 12px apart; two columns on a phone, 8px apart. */
-function TileGrid({ items, start = 0, readerId, onOpen, phone }: { items: readonly ArtifactDashboardItem[]; start?: number; readerId: string | null; onOpen: OpenRow; phone: boolean }) {
-  return (
-    <div className={TILE_GRID_CLASS} data-testid="artifacts-dashboard-grid">
-      {items.map((item, index) => <GridTile key={item.card.id} item={item} index={start + index} readerId={readerId} onOpen={onOpen} phone={phone} />)}
-    </div>
-  );
-}
-
-function GridTile({ item, index, readerId, onOpen, phone }: { item: ArtifactDashboardItem; index: number; readerId: string | null; onOpen: OpenRow; phone: boolean }) {
+function GridTile({ item, index, readerId, onOpen, current, dimmed, unfollowed }: {
+  item: ArtifactDashboardItem;
+  index: number;
+  readerId: string | null;
+  onOpen: OpenRow;
+  current: boolean;
+  dimmed: boolean;
+  unfollowed: boolean;
+}) {
   const open = useCallback((card: ArtifactCard, from: HTMLElement) => onOpen(card, from, index), [onOpen, index]);
-  return <ArtifactTile item={item} readerId={readerId} onOpen={open} phone={phone} />;
+  return <ArtifactTile item={item} readerId={readerId} onOpen={open} current={current} dimmed={dimmed} unfollowed={unfollowed} />;
 }

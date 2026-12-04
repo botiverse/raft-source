@@ -20,7 +20,7 @@ import type { ApiResponse } from "../../client";
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
-import { CliError, cliError } from "../../core/errors";
+import { CliError, cliError, serverRefusalCode } from "../../core/errors";
 import { writeText, NL } from "../../core/renderer";
 import { apiFailureError, rateLimitedResponseError } from "../_apiFailure";
 import { formatMigrationRetryStarted } from "./_format";
@@ -48,7 +48,9 @@ function serverNext(res: ApiResponse<unknown>): string | null {
 export function mapMigrationRetryFailure(res: ApiResponse<unknown>): CliError {
   const rateLimited = rateLimitedResponseError(res, RETRY);
   if (rateLimited) return rateLimited;
-  // An older Server has no such route (its catch-all 404); this route never answers 404 itself.
+  // An older Server has no such route (its catch-all 404, whatever code it
+  // carries, or `unsupported_capability`); this route never answers 404 itself.
+  // refusal-ok: the route never answers 404, so a 404 alone says the Server is older than it.
   if (res.status === 404) {
     return new CliError({
       code: "UNSUPPORTED_BY_SERVER",
@@ -57,7 +59,7 @@ export function mapMigrationRetryFailure(res: ApiResponse<unknown>): CliError {
     });
   }
   if (isRefusalCode(res.errorCode)) {
-    return cliError(res.errorCode, res.error?.trim() || "The move can't be retried.", {
+    return cliError(serverRefusalCode(res.errorCode), res.error?.trim() || "The move can't be retried.", {
       suggestedNextAction: serverNext(res) ?? ASK_OWNER,
       retryable: MIGRATION_RETRY_RETRYABLE_CODES.has(res.errorCode),
     });

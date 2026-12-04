@@ -10,6 +10,7 @@ import {
   MessageActionCardScopeListLabel,
   MessageActionCardScopeListViewport,
   MessageActionCardScopeName,
+  helperText,
 } from "@botiverse/raft-ui";
 import { OAUTH_SCOPE_PRESENTATION, isVisibleOAuthScope } from "../../lib/oauthScopePresentation";
 
@@ -37,11 +38,11 @@ export function ActionCardScopes({ scopes }: { scopes: readonly string[] }) {
         {shownScopes.map((scope) => (
           <MessageActionCardScope key={scope}>
             <MessageActionCardScopeName>{scope}</MessageActionCardScopeName>
-            <MessageActionCardScopeDescription>
-              {isVisibleOAuthScope(scope)
-                ? formatMessage({ id: OAUTH_SCOPE_PRESENTATION[scope].copyId })
-                : formatMessage({ id: "appPermissionSet.unrecognizedScope" })}
-            </MessageActionCardScopeDescription>
+            {isVisibleOAuthScope(scope) ? (
+              <MessageActionCardScopeDescription>
+                {helperText(formatMessage({ id: OAUTH_SCOPE_PRESENTATION[scope].copyId }), { why: "audience", about: "app permission" })}
+              </MessageActionCardScopeDescription>
+            ) : null}
           </MessageActionCardScope>
         ))}
       </MessageActionCardScopeListViewport>

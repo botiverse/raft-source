@@ -19,7 +19,7 @@ import {
   type ManagedMcpOAuthCompletion,
 } from "./managedMcpOAuthService";
 import { hasConfiguredManagedMcpOAuthClient } from "./managedMcpOAuthClient";
-import { readSignedInByDeparted, signedInByView, type ManagedMcpSignedInBy } from "./managedMcpSignedInBy";
+import { readSignedInByDeparted, signedInByView, type ManagedMcpSignedInBy, type SignedInByLookup } from "./managedMcpSignedInBy";
 import { ManagedMcpServiceError, resolveAdmittedConnectionCardsForApp } from "./managedMcpService";
 import { recordMcpConnectionAudit } from "./managedMcpConnectionAudit";
 import { notifyPersonalGrants } from "./managedMcpAccountNotices";
@@ -162,9 +162,12 @@ export async function completeManagedMcpOAuthCallback(input: {
   // The agent choice (RFC 087 §7.1), as the agents API writes it (setMcpConnectionAgents `add`):
   // under the starter's membership row lock, their role read there, §6 asked again now (a personal
   // Connection: its owner, flag on, a member not a guest; a shared one: manageExternalAuth) and
-  // audited. An Agent deleted since the start, or no longer one the starter can find, is skipped.
-  // A refusal (the flag, the role or the person changed in the instant since the sign-in's own
-  // check) leaves the Connection standing, given to nobody.
+  // audited. When this sign-in also made the new shared Connection the default, an Agent already
+  // following the default stays unpinned (onlyWhenPinnedElsewhere) so future default changes keep
+  // moving it; an Agent pinned elsewhere gets pinned to it. An Agent deleted since the start, or
+  // no longer one the starter can find, is skipped. A refusal (the flag, the role or the person
+  // changed in the instant since the sign-in's own check) leaves the Connection standing, given to
+  // nobody.
   let given: Awaited<ReturnType<typeof setMcpConnectionAgents>> | null = null;
   try {
     given = await withActorMembershipFence(completion.serverId, completion.userId, (tx, role) => setMcpConnectionAgents(tx, {
@@ -175,6 +178,7 @@ export async function completeManagedMcpOAuthCallback(input: {
       agentIds,
       mode: "add",
       onUnavailable: "skip",
+      onlyWhenPinnedElsewhere: makeDefault,
       via: "sign_in",
     }, closedCards));
   } catch (error) {
@@ -250,7 +254,7 @@ export interface ManagedMcpConnectionView {
   owner: ManagedMcpSignedInBy;
 }
 
-export function serializeConnection(row: CredentialRow, app: Pick<AppRow, "authMode">, departed: ReadonlyMap<string, boolean>): ManagedMcpConnectionView {
+export function serializeConnection(row: CredentialRow, app: Pick<AppRow, "authMode">, people: ReadonlyMap<string, SignedInByLookup>): ManagedMcpConnectionView {
   return {
     id: row.id,
     name: row.name,
@@ -263,9 +267,9 @@ export function serializeConnection(row: CredentialRow, app: Pick<AppRow, "authM
     lastCheckedAt: row.lastCheckedAt?.toISOString() ?? null,
     lastError: row.lastError,
     createdAt: row.createdAt.toISOString(),
-    signedInBy: signedInByView(row.signedInByUserId, departed),
+    signedInBy: signedInByView(row.signedInByUserId, people),
     ownerKind: row.ownerKind,
-    owner: signedInByView(row.ownerUserId, departed),
+    owner: signedInByView(row.ownerUserId, people),
   };
 }
 
@@ -311,7 +315,7 @@ async function requiredHeaderNames(db: DatabaseExecutor, app: AppRow): Promise<s
   const recorded = rows.find((row) => row.headerNames.length > 0);
   if (recorded) return recorded.headerNames;
   throw new ManagedMcpServiceError(
-    "This App has no recorded API-key header names; set requiredHeaderNames on the App first",
+    "This App doesn't list the API-key headers it needs yet. Add them in the App's settings, then add the key.",
     "managed_mcp_header_names_unset",
   );
 }

@@ -10,7 +10,7 @@ import { closeDatabase, getDb, initDatabase } from "../db/index";
 import * as schema from "../db/schema";
 import { createTestApp } from "../test/integration/app";
 import { tokenForHuman } from "../test/integration/credentials";
-import { createServer, headers, seedUser } from "./channels.api.fixtures";
+import { createServer, headers, seedUser, fetchWithRetiredJointEntry } from "./channels.api.fixtures";
 import { createOAuthClient } from "../services/oauthService";
 import { createManagedAppBot, uninstallManagedAppBot } from "../services/appBotIdentityService";
 import { addAgent } from "../services/channelService";
@@ -39,7 +39,7 @@ test("joint posting pins the current bot grant against concurrent revocation (re
     const host = await createServer("Joint host", `joint-host-${suffix}`, hostOwner.id);
     const target = await createServer("Joint target", `joint-target-${suffix}`, targetOwner.id);
     const hostToken = await tokenForHuman(hostOwner.email), targetToken = await tokenForHuman(targetOwner.email);
-    const created = await fetch(`${app.baseUrl}/api/channels`, { method: "POST", headers: headers(hostToken, host.id),
+    const created = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, { method: "POST", headers: headers(hostToken, host.id),
       body: JSON.stringify({ name: `joint-${suffix}`, visibility: "joint", targetServerSlug: target.slug,
         invitedPeople: [`@${targetOwner.name}`] }) });
     assert.equal(created.status, 200);

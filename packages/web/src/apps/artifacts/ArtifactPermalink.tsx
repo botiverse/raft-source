@@ -5,9 +5,10 @@ import { ArrowLeft } from "lucide-react";
 import { Button, Card, PanelAction, PanelHeader } from "@botiverse/raft-ui";
 
 import Tooltip from "../../components/ui/Tooltip";
-import { hasHostBack, isChromeless, isHostShell } from "../../embed";
+import { hasHostBack, hostHeadHeight, hostMenuItems, isChromeless, isHostShell } from "../../embed";
 import { useMediaQuery } from "../../hooks/effectPrimitives";
 import { useArtifactPageDocumentTitle } from "../../utils/browserDocumentTitle";
+import { hostHeadStyle, isCompactHostHead } from "./artifactHostToolbar";
 import ArtifactLinkLoading, { ArtifactHostBack } from "./ArtifactLinkLoading";
 import { artifactOpenPath, artifactPagePath, artifactPermalinkTarget } from "./artifactLinks";
 import { prefetchArtifactContentDns } from "./artifactOpenIntent";
@@ -179,6 +180,7 @@ export default function ArtifactPermalink({ id, version, onOpen, enterServer, lo
       settle({ key, status: "standalone", server: { slug: opensIn.slug, name: opensIn.name }, seed: { key: viewerKey(asked), data: viewer } });
     }, (error: unknown) => {
       const status = (error as { status?: unknown } | null)?.status;
+      // refusal-ok: status only: 401 signed out (the public view), 404 the one neutral "can't open".
       if (status === 401) settle({ key, status: "public", view: null });
       else if (status === 404) {
         // The answer is the page: "can't open" now, not after the server list and `locate` (which ask again what
@@ -266,12 +268,23 @@ function PermalinkCard({ card, onRetry, onLeave, account = null, onSwitchAccount
   const backLabel = formatMessage({ id: "artifacts.permalink.back" });
   // Raft's app draws its own title bar with Back over the page: no second one. With `back=host` it
   // draws none, and the page's toolbar starts with the App's Back (`#host=close`), as the page's does.
-  const phoneBack = unavailable && onGoBack && phone && !isHostShell();
+  const hostShell = isHostShell();
+  const headHeight = hostShell ? hostHeadHeight() : null;
+  const ownBar = hostShell && !isChromeless() && hostMenuItems().length > 0;
+  const headStyle = useMemo(() => hostHeadStyle(headHeight), [headHeight]);
+  const phoneBack = unavailable && onGoBack && phone && !hostShell;
   return (
-    <main className="flex min-h-0 flex-1 flex-col bg-layer-sidebar font-display safe-top safe-bottom" data-testid="artifact-permalink">
-      {hasHostBack() && !isChromeless() ? (
-        <PanelHeader className="border-b border-line-seam bg-layer-canvas" data-embed-shell="host" data-testid="artifact-permalink-toolbar">
-          <ArtifactHostBack />
+    <main className="flex min-h-0 flex-1 flex-col bg-layer-sidebar font-display safe-top safe-bottom" style={headStyle} data-testid="artifact-permalink">
+      {(hasHostBack() || ownBar) && !isChromeless() ? (
+        <PanelHeader
+          className="border-b border-line-seam bg-layer-canvas"
+          data-embed-shell="host"
+          data-own-bar={ownBar ? "" : undefined}
+          data-host-head={headHeight ?? undefined}
+          data-host-head-compact={isCompactHostHead(headHeight) ? "" : undefined}
+          data-testid="artifact-permalink-toolbar"
+        >
+          <ArtifactHostBack ownBar={ownBar} />
         </PanelHeader>
       ) : phoneBack ? (
         <PanelHeader className="border-b border-line-seam bg-layer-canvas" data-testid="artifact-permalink-header">

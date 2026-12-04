@@ -31,13 +31,14 @@ import {
 import { and, eq } from "drizzle-orm";
 import { getDb, type DatabaseExecutor } from "../../db/index";
 import { userChannelReadCursors } from "../../db/schema";
-import { notificationRetractsTotal } from "../../metrics";
+import { notificationPhoneBadgeStaleTotal, notificationRetractsTotal } from "../../metrics";
 import { getRedis, isRedisAvailable } from "../../redis";
 import { emitPlatformScopedUserEvent } from "../../socket/platformScope";
 import { addTraceEvent } from "../../tracing/semanticTrace";
-import { loadNotificationBadges, serverBadgeOf } from "./badge";
+import { loadBadgeStaleRef, loadLastSentBadges, loadNotificationBadges, rememberBadgeStaleRef, serverBadgeOf, type NotificationBadge } from "./badge";
 import { loadMobileRegistrations, sendMobileBackgroundPush } from "./dispatcher";
 import { mayHaveHeldPhoneAlerts, skipReadMobileDeferrals } from "./mobileDeferral";
+import type { MobileRegistrationTarget } from "./types";
 
 export const RETRACTION_COALESCE_MS = 2_000;
 export const SHOWN_GROUPS_TTL_SECONDS = 3 * 24 * 60 * 60;
@@ -205,16 +206,64 @@ export function __resetRetractionForTests(): void {
   retractionRuntime = defaultRetractionRuntime;
 }
 
+export type PhoneBadgeStaleReason = "not_shown" | "no_badge" | "push_failed";
+
+/**
+ * Whether a read left a phone badge stale (`notification_phone_badge_stale_total`),
+ * for a user with at least one phone: the badge is unreadable, or the read
+ * lowered it below what the phones show (`reference`: the last sent badge, or
+ * lower once a stale read was counted or a retract carried a lower one) and
+ * no phone push carried it (none was due, or every one failed).
+ */
+export function phoneBadgeStaleReason(input: {
+  shownCount: number;
+  phonePushSent: boolean;
+  badgeAfter: number | undefined;
+  reference: number | undefined;
+}): PhoneBadgeStaleReason | null {
+  if (input.badgeAfter === undefined) return "no_badge";
+  if (input.reference === undefined || input.badgeAfter >= input.reference) return null;
+  if (input.shownCount === 0) return "not_shown";
+  return input.phonePushSent ? null : "push_failed";
+}
+
 async function flushRetraction(io: SocketServer, userId: string, payloads: NotificationRetractPayload[]): Promise<void> {
   for (const payload of payloads) emitPlatformScopedUserEvent(io, userId, NOTIFICATION_RETRACT_EVENT, payload);
   notificationRetractsTotal.inc({ transport: "socket", outcome: "sent" }, payloads.length);
-  const shown = new Set(await takeShownGroups(userId, payloads.map((payload) => payload.groupKey)));
-  addTraceEvent("notification.retract", { transport: "socket", group_count: payloads.length, shown_count: shown.size });
-  if (shown.size === 0) return;
-  const db = getDb();
-  const registrations = (await loadMobileRegistrations([userId], db)).get(userId) ?? [];
-  if (registrations.length === 0) return;
-  const userBadge = (await loadNotificationBadges([userId], db)).get(userId);
+  const [shownGroups, lastSentBadges] = await Promise.all([
+    takeShownGroups(userId, payloads.map((payload) => payload.groupKey)),
+    loadLastSentBadges([userId]),
+  ]);
+  const shown = new Set(shownGroups);
+  const lastSent = lastSentBadges.get(userId);
+  // The phones are looked at only when a retract push is due (a shown group)
+  // or they were last sent a badge above 0 that this read may have lowered
+  // (telemetry, contract §7.2). Anyone else (no phone pushed in the last 3
+  // days, or the phone shows 0) costs no Postgres or RisingWave read.
+  const phoneCheck = shown.size > 0 || (lastSent ?? 0) > 0;
+  const db = phoneCheck ? getDb() : undefined;
+  let registrations: MobileRegistrationTarget[] = [];
+  let registrationsLoaded = false;
+  let userBadge: NotificationBadge | undefined;
+  try {
+    if (db) {
+      registrations = (await loadMobileRegistrations([userId], db)).get(userId) ?? [];
+      registrationsLoaded = true;
+    }
+    if (db && registrations.length > 0) userBadge = (await loadNotificationBadges([userId], db)).get(userId);
+  } finally {
+    // Recorded even when a phone-side read throws (the flush then fails as before).
+    addTraceEvent("notification.retract", {
+      transport: "socket",
+      group_count: payloads.length,
+      shown_count: shown.size,
+      ...(registrationsLoaded ? { phone_registrations: registrations.length } : {}),
+      ...(registrations.length > 0 ? { phone_push_skipped_not_shown: payloads.length - shown.size } : {}),
+      ...(userBadge !== undefined ? { badge_after: userBadge.total } : {}),
+    });
+  }
+  if (!db || registrations.length === 0) return;
+  let phonePushSent = false;
   for (const payload of payloads) {
     if (!shown.has(payload.groupKey)) continue;
     for (const registration of registrations) {
@@ -226,11 +275,22 @@ async function flushRetraction(io: SocketServer, userId: string, payloads: Notif
         groupKey: payload.groupKey,
         conversationId: payload.conversationId,
         throughSeq: payload.throughSeq,
-      }, db);
+      }, db, lastSent);
+      if (outcome.outcome === "sent") phonePushSent = true;
       addTraceEvent("notification.retract", { transport: registration.provider, outcome: outcome.outcome });
       notificationRetractsTotal.inc({ transport: registration.provider, outcome: outcome.outcome });
     }
   }
+  const reference = lastSent === undefined ? undefined : await loadBadgeStaleRef(userId, lastSent);
+  const stale = phoneBadgeStaleReason({ shownCount: shown.size, phonePushSent, badgeAfter: userBadge?.total, reference });
+  if (stale) notificationPhoneBadgeStaleTotal.inc({ reason: stale });
+  // The phones now show (retract sent) or were already counted as stale at
+  // (not_shown / push_failed) this badge: later reads count only a further drop.
+  const newReference = userBadge !== undefined && reference !== undefined && lastSent !== undefined
+    && userBadge.total < reference && (phonePushSent || stale !== null)
+    ? userBadge.total
+    : undefined;
+  if (newReference !== undefined) await rememberBadgeStaleRef(userId, lastSent!, newReference);
 }
 
 /**

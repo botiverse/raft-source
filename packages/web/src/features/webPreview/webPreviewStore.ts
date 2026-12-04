@@ -1,4 +1,5 @@
 import { isRaftAppHostname } from "@botiverse/raft-shared";
+import type { DesktopWebPreviewAppTab } from "@botiverse/raft-shared";
 import { create } from "zustand";
 
 import { getDesktopBridge } from "../../utils/desktopBridge";
@@ -8,7 +9,7 @@ import { webPreviewUrl } from "./webPreviewAddress";
 export { webPreviewUrl };
 
 /**
- * Web preview (web_preview_v0): one web page open beside a conversation, in
+ * Web preview: one web page open beside a conversation, in
  * the channel's side area where an Artifact opens (WebPreviewPanel). One page
  * at a time; opening another replaces it. The side area shows whichever of it
  * and an open Artifact was opened last (ChatPanel), so closing the page gives
@@ -91,7 +92,7 @@ export function canFrameWebPreview(url: string): boolean {
 
 /**
  * Whether the panel can show the page: in Raft Desktop's native view
- * (desktop_web_preview_view_v0, `nativeView`) any http(s) page, plain http
+ * (`nativeView`) any http(s) page, plain http
  * included (a real browser view, not a frame, so no mixed content; local dev
  * servers are mostly http; security review, 2026-11-12), its address bar
  * marking it Not secure. Else only what can be framed (canFrameWebPreview).
@@ -145,13 +146,15 @@ export const WEB_PREVIEW_HOST_ATTRIBUTE = "data-web-preview-host";
  * The conversation a preview opened from `from` goes beside: the channel
  * panel it is in, else (a thread beside its channel) the one channel panel on
  * screen. Null where there is none: the caller opens a new tab instead.
+ * `options.ignoreInert`: when a blocking modal has marked the background `#root`
+ * inert, look past `[inert]` so links can still close the modal and open beside it.
  */
-export function webPreviewHostOf(from: Element | null): string | null {
+export function webPreviewHostOf(from: Element | null, options: { ignoreInert?: boolean } = {}): string | null {
   const own = from?.closest(`[${WEB_PREVIEW_HOST_ATTRIBUTE}]`)?.getAttribute(WEB_PREVIEW_HOST_ATTRIBUTE);
   if (own) return own;
   if (typeof document === "undefined") return null;
   const hosts = [...document.querySelectorAll<HTMLElement>(`[${WEB_PREVIEW_HOST_ATTRIBUTE}]`)].filter(
-    (element) => !element.closest("[inert]") && (typeof element.checkVisibility !== "function" || element.checkVisibility()),
+    (element) => (options.ignoreInert || !element.closest("[inert]")) && (typeof element.checkVisibility !== "function" || element.checkVisibility()),
   );
   return hosts.length === 1 ? hosts[0]!.getAttribute(WEB_PREVIEW_HOST_ATTRIBUTE) : null;
 }
@@ -166,7 +169,8 @@ export function openWebPreviewInNewTab(url: string): void {
  * one on screen), focus returning to `returnFocus` when it closes. False when
  * it can't open there: no conversation hosts it, or the page is one Raft
  * doesn't show (Raft's own hosts; http, unless `nativeView`: Raft Desktop's
- * native view, canShowWebPreview); the caller then opens a new tab.
+ * native view, canShowWebPreview); the caller then opens a new tab. `options.app`: in a
+ * tab of the built-in browser, opened from Raft's App entry (browserTabsStore openUrl).
  */
 export function openWebPreviewBeside(
   url: string,
@@ -174,15 +178,16 @@ export function openWebPreviewBeside(
   returnFocus: HTMLElement | null,
   raftHostnames: readonly string[],
   nativeView = false,
+  options: { app?: DesktopWebPreviewAppTab; conversationId?: string } = {},
 ): boolean {
   const target = webPreviewTarget(url, raftHostnames);
   if (!target || !canShowWebPreview(target.href, nativeView)) return false;
-  const conversationId = webPreviewHostOf(from);
+  const conversationId = options.conversationId ?? webPreviewHostOf(from);
   if (!conversationId) return false;
   setWebPreviewReturnFocus(returnFocus);
   // Raft Desktop's built-in browser (a shell with tabs): a tab of the conversation's browser (browserTabsStore).
   // A shell without them, or the frame: the one page.
-  if (nativeView && getDesktopBridge()?.webPreview?.tabs) useBrowserTabsStore.getState().openUrl(conversationId, target.href);
+  if (nativeView && getDesktopBridge()?.webPreview?.tabs) useBrowserTabsStore.getState().openUrl(conversationId, target.href, options.app ? { app: options.app } : undefined);
   else useWebPreviewStore.getState().open({ url: target.href, conversationId });
   return true;
 }

@@ -48,6 +48,36 @@ describe("parseProjectConfig", () => {
     expect(() => selectRun(stamp, "staging", "pr-detail")).toThrow(/not configured for env "staging"/);
 
     // Per-env paths resolution
+    const raftWeb = loadProjectConfig("raft-web");
+    expect(raftWeb.project).toBe("raft-web");
+    expect(raftWeb.pages.map((p) => p.name)).toEqual([
+      "tasks",
+      "tasks-all",
+      "activity",
+      "artifacts",
+      "computers",
+      "members",
+      "saved",
+    ]);
+    expect(selectRun(raftWeb, "staging", "tasks-all").pages[0]?.path).toBe("/s/qa-perf-bench/tasks?tab=all");
+    expect(selectRun(raftWeb, "production", "tasks-all").pages[0]?.path).toBe("/s/raft/tasks?tab=all");
+    const raftLoginAuth = resolveProjectAuth(raftWeb, "staging", {
+      RAFT_PERF_EMAIL: "bench@example.com",
+      RAFT_PERF_PASSWORD: "super-secret-password",
+    });
+    expect(raftLoginAuth.authenticated).toBe(true);
+    expect(raftLoginAuth.raftLogin).toEqual({
+      email: "bench@example.com",
+      password: "super-secret-password",
+      apiOrigin: "https://raft-app-staging.botiverse.dev",
+    });
+    expect(raftLoginAuth.secretsToScrub).toContain("super-secret-password");
+    expect(
+      detectAuthRedirect(true, "raft-app-staging.botiverse.dev", "/s/qa-perf-bench/tasks?tab=all", "https://raft-app-staging.botiverse.dev/s/qa-perf-bench/tasks?tab=all")
+        .redirectedToAuth,
+    ).toBe(false);
+
+    // Per-env paths resolution (custom)
     const multiRepo = parseProjectConfig({
       project: "stamp-custom",
       envs: {

@@ -20,6 +20,7 @@ import { dbTest as test } from "../test/integration/dbTest";
 import type { createSeed } from "../test/integration/seed";
 import { appNoticeOutbox } from "./firstPartyAppHost";
 import { consumeThirdPartyAgentEvents } from "./oauthService";
+import { createSystemAppAgentEvent } from "./systemAppAgentEvents";
 
 const docsApp: FirstPartyApp = {
   id: "docs",
@@ -115,6 +116,23 @@ test("withdrawUnread: the agent's unread notices about the object, all or by key
     throw new Error("rollback");
   }), /rollback/);
   assert.equal(await status(elsewhere), "queued");
+});
+
+test("withdrawUnread never hands the item's wake to an inbox-only notice", async ({ db, seed }) => {
+  const { serverId, agent } = await seedAgents(db, seed);
+  const outbox = appNoticeOutbox(pagesApp, undefined);
+  const now = new Date();
+  // A notice that holds the item's wake (never pushed), and an inbox-only one on the same item.
+  const { eventId: waking } = await outbox.queue(db, { serverId, agentId: agent.id, summary: "a", kind: "page", event: {}, ttlMs: HOUR, now, objectRef: "page/1", key: "a" });
+  const inboxOnly = await createSystemAppAgentEvent({
+    serverId, agentId: agent.id, systemApp: pagesApp.systemApp, kind: "notification", summary: "b", payload: {}, ttlMs: HOUR, now,
+    objectRef: "page/1", eventKey: "b", delivery: "inbox",
+  });
+  assert.deepEqual(await outbox.withdrawUnread(db, { agentId: agent.id, objectRef: "page/1", key: "a", now }), { withdrawn: 1, pushEventId: null });
+  const [row] = await db.select().from(thirdPartyAgentEvents).where(eq(thirdPartyAgentEvents.id, inboxOnly.id));
+  assert.equal(row!.status, "queued");
+  assert.ok(row!.wakeCoalescedAt, "still never pushed");
+  assert.notEqual(waking, inboxOnly.id);
 });
 
 test("onceWithinMs: no second notice for the key in the window; one taken back is unread again; after the window a new one", async ({ db, seed }) => {

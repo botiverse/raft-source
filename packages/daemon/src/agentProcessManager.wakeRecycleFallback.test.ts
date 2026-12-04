@@ -15,6 +15,8 @@ import type { ChildProcess } from "node:child_process";
 import { onTestFinished, test, vi } from "vitest";
 import { asAxSurfaceText, type AgentConfig, type AgentMessage, type AxSurfaceText, type MachineToServerMessage } from "@botiverse/raft-shared";
 import { AgentProcessManager } from "./agentProcessManager";
+import { workspacesOf } from "./testing/agentWorkspaceService";
+import { AgentSessionState } from "./agentSessionState";
 import type { ParsedEvent, RuntimeDriver, SpawnContext, SpawnResult } from "./drivers/index";
 import { releaseAgentManagerForTests } from "./testing/agentManagerTeardown";
 
@@ -83,7 +85,7 @@ class FakeClaudeDriver implements RuntimeDriver {
   }
 }
 
-const AGENT = "agent-1";
+const AGENT = "6b5a4938-2716-4504-9f3e-2d1c0b9a8877";
 const OLD_SESSION = "session-cold-prior";
 const NEW_SESSION = "session-recycled-new";
 
@@ -136,6 +138,7 @@ async function withManager(
   fn: (ctx: {
     driver: FakeClaudeDriver;
     manager: AgentProcessManager;
+    sessionState: AgentSessionState;
     dataDir: string;
     sent: MachineToServerMessage[];
     events: Array<{ name: string; attrs: Record<string, unknown> }>;
@@ -146,8 +149,10 @@ async function withManager(
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "slock-wake-recycle-fallback-"));
   const driver = new FakeClaudeDriver(options.startupReadiness ?? "first_event");
   const sent: MachineToServerMessage[] = [];
+  const sessionState = new AgentSessionState({ dataDir });
   const manager = new AgentProcessManager((msg) => { sent.push(msg); }, "sk_machine_test", {
     dataDir,
+    sessionState,
     serverUrl: "https://daemon.example.com",
     driverResolver: () => driver,
     runtimeSessionHomeDir: dataDir,
@@ -168,7 +173,7 @@ async function withManager(
   };
   onTestFinished(() => { vi.useRealTimers(); });
   try {
-    await fn({ driver, manager, dataDir, sent, events, emit });
+    await fn({ driver, manager, sessionState, dataDir, sent, events, emit });
   } finally {
     vi.useRealTimers();
     await releaseAgentManagerForTests(manager);
@@ -211,7 +216,7 @@ test("#wg-ax:#3: startup timeout on a recycled start preserves prior session and
 });
 
 test("#wg-ax:#3: initial_turn runtime holds agent:session until readiness; timeout before readiness keeps prior session, readiness reports new session", async () => {
-  await withManager(async ({ driver, manager, dataDir, sent, events, emit }) => {
+  await withManager(async ({ driver, manager, sessionState, dataDir, sent, events, emit }) => {
     await writeColdTranscript(dataDir, OLD_SESSION);
     driver.parsedLines.set("init", [{ kind: "session_init", sessionId: NEW_SESSION }]);
     driver.parsedLines.set("text", [{ kind: "text", text: "ready now" }]);
@@ -233,9 +238,9 @@ test("#wg-ax:#3: initial_turn runtime holds agent:session until readiness; timeo
     await manager.startAgent(AGENT, config(), wake("wake-2"), undefined, undefined, "launch-2");
     assert.equal(driver.spawnCalls[1]!.config.sessionId, OLD_SESSION);
     await manager.stopAgent(AGENT);
-    assert.equal(manager.wakeRecycleFailures.hasFailed(AGENT, OLD_SESSION), true, "explicit stop/Retry keeps failed-recycle memory");
-    await manager.resetWorkspace(AGENT);
-    assert.equal(manager.wakeRecycleFailures.hasFailed(AGENT, OLD_SESSION), false, "reset clears failed-recycle memory");
+    assert.equal(sessionState.wakeRecycleFailures.hasFailed(AGENT, OLD_SESSION), true, "explicit stop/Retry keeps failed-recycle memory");
+    await workspacesOf(manager).resetWorkspace(AGENT);
+    assert.equal(sessionState.wakeRecycleFailures.hasFailed(AGENT, OLD_SESSION), false, "reset clears failed-recycle memory");
 
     // Now a recycled start that DOES reach readiness reports NEW_SESSION once ready.
     await manager.startAgent(AGENT, config(), wake("wake-3"), undefined, undefined, "launch-3");
@@ -303,7 +308,7 @@ test("#wg-ax:#3: real Claude first_event path retires prior session and reports 
 });
 
 test("#wg-ax:#3: late Claude session_init arriving after startup timeout while SIGTERM is in flight does not undo fallback", async () => {
-  await withManager(async ({ driver, manager, dataDir, sent, emit }) => {
+  await withManager(async ({ driver, manager, sessionState, dataDir, sent, emit }) => {
     await writeColdTranscript(dataDir, OLD_SESSION);
     driver.parsedLines.set("init", [{ kind: "session_init", sessionId: NEW_SESSION }]);
 
@@ -315,12 +320,12 @@ test("#wg-ax:#3: late Claude session_init arriving after startup timeout while S
     const internal = manager as any;
     const ap = internal.agents.get(AGENT);
     internal.handleRuntimeStartupTimeout(AGENT, ap, 120_000);
-    assert.equal(manager.wakeRecycleFailures.hasFailed(AGENT, OLD_SESSION), true);
+    assert.equal(sessionState.wakeRecycleFailures.hasFailed(AGENT, OLD_SESSION), true);
 
     // Late `session_init` arrives from the still-exiting Claude process!
     await emit(0, "init");
     assert.deepEqual(sent.filter((m) => m.type === "agent:session"), [], "late session_init must NOT overwrite prior session on server");
-    assert.equal(manager.wakeRecycleFailures.hasFailed(AGENT, OLD_SESSION), true, "failed-recycle memory must stay set");
+    assert.equal(sessionState.wakeRecycleFailures.hasFailed(AGENT, OLD_SESSION), true, "failed-recycle memory must stay set");
 
     // Process finishes exiting; retry snapshot and next wake still resume OLD_SESSION.
     proc.emit("exit", 143, "SIGTERM");
@@ -334,7 +339,7 @@ test("#wg-ax:#3: late Claude session_init arriving after startup timeout while S
 });
 
 test("#wg-ax:#3: pre-spawn failure (e.g. credential mint before createSession) does not record failed recycle", async () => {
-  await withManager(async ({ driver, manager, dataDir }) => {
+  await withManager(async ({ driver, manager, sessionState, dataDir }) => {
     await writeColdTranscript(dataDir, OLD_SESSION);
     const internal = manager as any;
     const origBuildSpawnConfig = internal.buildSpawnConfig.bind(internal);
@@ -349,6 +354,6 @@ test("#wg-ax:#3: pre-spawn failure (e.g. credential mint before createSession) d
 
     await assert.rejects(() => manager.startAgent(AGENT, config(), wake("wake-1"), undefined, undefined, "launch-1"));
     assert.equal(driver.spawnCalls.length, 0, "never reached driver.spawn");
-    assert.equal(manager.wakeRecycleFailures.hasFailed(AGENT, OLD_SESSION), false, "pre-spawn credential failure is not blamed on recycled session");
+    assert.equal(sessionState.wakeRecycleFailures.hasFailed(AGENT, OLD_SESSION), false, "pre-spawn credential failure is not blamed on recycled session");
   });
 });

@@ -41,7 +41,12 @@ export interface LaneView {
  * and the lanes read again once they show.
  * `lanes` must be memoized by the caller.
  */
-export function useMergedTasksLanes(lanes: readonly LaneSpec[], count: number | null, folded: boolean): LaneView {
+export function useMergedTasksLanes(
+  lanes: readonly LaneSpec[],
+  count: number | null,
+  folded: boolean,
+  countCurrent = true,
+): LaneView {
   const shown = useContext(TasksPageShownContext);
   const viewerId = useAuthStore((s) => s.user?.id ?? null);
   const known = useTaskStore((s) => s.serverTasks);
@@ -61,7 +66,9 @@ export function useMergedTasksLanes(lanes: readonly LaneSpec[], count: number | 
     return laneUnknownIds(lanes, reads, knownById, viewerId, liveChangeOf).filter((id) => !checked.has(id));
   }, [knownById, lanes, reads, viewerId]);
   const syncedCount = reads[0]?.syncedCount ?? null;
-  const disagrees = loaded && !hasMore && count !== null && count !== tasks.length && syncedCount !== count;
+  // Only resync against a current server count; a known count of 0 keeps skipping
+  // initial reads even while liveRevision ticks between throttled count refreshes.
+  const disagrees = loaded && !hasMore && countCurrent && count !== null && count !== tasks.length && syncedCount !== count;
   const resync = loading || folded || !shown ? null : unknownIds.length > 0 ? { checkedIds: unknownIds } : disagrees && count !== null ? { syncedCount: count } : null;
   const resyncKey = resync ? JSON.stringify(resync) : null;
   const resyncRef = useRef(resync);
@@ -130,9 +137,13 @@ export function useTaskCounts(filters: ServerTaskBoardFilters | null): CountsVie
 
   useEffect(() => {
     if (!filters || !shown || current || busy) return;
-    // The first read at once; a refresh when the interval since the last read has run out (a fixed time, so a steady
-    // stream of changes can't put it off).
+    // The first read at once (no extra macrotask behind lane reads); a refresh when the interval since the last read
+    // has run out (a fixed time, so a steady stream of changes can't put it off).
     const delay = readRevision === null || readAt === null ? 0 : Math.max(0, readAt + COUNTS_REFRESH_MIN_INTERVAL_MS - Date.now());
+    if (delay === 0) {
+      void loadCounts(filters);
+      return undefined;
+    }
     const timer = window.setTimeout(() => void loadCounts(filters), delay);
     return () => window.clearTimeout(timer);
   }, [busy, current, filters, liveRevision, loadCounts, readAt, readRevision, shown]);

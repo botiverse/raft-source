@@ -17,6 +17,7 @@ import {
   createReminderPhaseTruth,
   REMINDER_BOUNDED_ALERT_PHASES,
   ReminderCache,
+  type ReminderDueIdentity,
 } from "./reminderCache";
 import { FakeClock } from "../../testing/fakeClock";
 import { logger } from "../../logger";
@@ -94,6 +95,21 @@ function mintReminderItem(store: AgentAppInboxStore, job: ReminderJob) {
   return result.item;
 }
 
+/**
+ * The Server accepting this occurrence's pending fire request, as a
+ * `reminder.fire_request.result` does: the only Server-side convergence since
+ * the v1 receipt ack was dropped (#148 wave 3). False when none is pending.
+ */
+function acceptPendingFire(cache: ReminderCache, identity: ReminderDueIdentity, fired = true): boolean {
+  const receipt = cache.pendingFireReceipts().find((pending) =>
+    pending.job.ownerAgentId === identity.ownerAgentId
+    && pending.job.reminderId === identity.reminderId
+    && pending.job.version === identity.version
+  );
+  if (!receipt) return false;
+  return cache.acceptFireRequest(identity, receipt.requestId, { fired, catchup: receipt.catchup });
+}
+
 async function fireAndConvergeReceipt(
   cache: ReminderCache,
   clock: FakeClock,
@@ -111,7 +127,7 @@ async function fireAndConvergeReceipt(
   assert.ok(receipt, `receipt v${job.version} should be pending before Server ack`);
   assert.equal(receipt.wakeEnqueued, true, `receipt v${job.version} should have local wake completion`);
   assert.equal(receipt.serverAcked, false);
-  assert.equal(cache.ackFireReceipt(createReminderDueIdentity({
+  assert.equal(acceptPendingFire(cache, createReminderDueIdentity({
     ownerAgentId: job.ownerAgentId,
     reminderId: job.reminderId,
     version: job.version,
@@ -728,7 +744,7 @@ test("authoritative snapshot rehydrates an overdue current schedule exactly once
     secondClock.advanceBy(0);
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(receipts, [{ id: "r-durable", catchup: true }]);
-    assert.equal(restored.ackFireReceipt(createReminderDueIdentity({
+    assert.equal(acceptPendingFire(restored, createReminderDueIdentity({
       ownerAgentId: "agentA",
       reminderId: "r-durable",
       version: 3,
@@ -841,7 +857,7 @@ test("crash after durable pending-fire commit but before item mint recovers mate
       "reminder:11111111-1111-4111-8111-111111111111:9",
     ]);
     assert.equal(restarted.pendingFireReceipts().length, 1, "receipt remains until Server ack");
-    assert.equal(restarted.ackFireReceipt(createReminderDueIdentity({
+    assert.equal(acceptPendingFire(restarted, createReminderDueIdentity({
       ownerAgentId: job.ownerAgentId,
       reminderId: job.reminderId,
       version: 9,
@@ -940,7 +956,7 @@ test("crash after item mint but before wake completion replays one item and even
   }
 });
 
-test("Server ack cannot discard a still-pending local wake, which retries without restart", async () => {
+test("Server acceptance cannot discard a still-pending local wake, which retries without restart", async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "reminder-wake-retry-"));
   const persistencePath = path.join(dir, "mirror.json");
   const clock = new FakeClock();
@@ -950,16 +966,23 @@ test("Server ack cannot discard a still-pending local wake, which retries withou
     version: 4,
     fireAt: new Date(10_000).toISOString(),
   });
+  const identity = createReminderDueIdentity({
+    ownerAgentId: job.ownerAgentId,
+    reminderId: job.reminderId,
+    version: job.version,
+  });
   let attempts = 0;
   try {
     const cache = new ReminderCache({
       clock,
       storageForAgent: () => createTestReminderStorage(persistencePath),
       fireRetryDelayMs: 1_000,
+      // 1: the due request, before the Server answered. 2: right after the
+      // Server accepted, the wake fails. 3: the retry, which wakes.
       onFire: (_fired, context) => {
         attempts += 1;
         assert.equal(context.serverAcked, attempts > 1);
-        return { wakeEnqueued: attempts > 1 };
+        return { wakeEnqueued: attempts > 2 };
       },
     });
     cache.start();
@@ -969,26 +992,18 @@ test("Server ack cannot discard a still-pending local wake, which retries withou
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(attempts, 1);
 
-    assert.equal(cache.ackFireReceipt(createReminderDueIdentity({
-      ownerAgentId: job.ownerAgentId,
-      reminderId: job.reminderId,
-      version: job.version,
-    })), true);
-    assert.equal(cache.pendingFireReceipts().length, 0, "remote replay stops after Server ack");
-
-    clock.advanceBy(1_000);
+    assert.equal(acceptPendingFire(cache, identity), true);
     await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(attempts, 2, "local wake retries even though remote convergence is already acked");
-    assert.equal(cache.ackLocalItem(createReminderDueIdentity({
-      ownerAgentId: job.ownerAgentId,
-      reminderId: job.reminderId,
-      version: job.version,
-    })), true, "source read retires the fully-converged durable receipt");
-    assert.equal(cache.ackFireReceipt(createReminderDueIdentity({
-      ownerAgentId: job.ownerAgentId,
-      reminderId: job.reminderId,
-      version: job.version,
-    })), false, "receipt retires after both sides complete");
+    assert.equal(attempts, 2, "acceptance dispatches the local wake");
+    assert.equal(cache.pendingFireReceipts().length, 0, "remote replay stops after Server acceptance");
+    assert.equal(cache.isArmed(identity), true, "the failed local wake keeps the receipt");
+
+    // The second attempt's backoff: fireRetryDelayMs * 2.
+    clock.advanceBy(2_000);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(attempts, 3, "local wake retries even though the Server already accepted");
+    assert.equal(cache.ackLocalItem(identity), true, "source read retires the fully-converged durable receipt");
+    assert.equal(cache.isArmed(identity), false, "receipt retires after both sides complete");
 
     const restarted = new ReminderCache({
       clock,
@@ -1065,7 +1080,7 @@ test("source-read ack survives restart while Server receipt remains blocked", as
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(rematerialized, 1, "producer receipt still converges remotely after restart");
     assert.deepEqual(restartedInbox.list(), [], "source-read item must not resurrect");
-    assert.equal(restarted.ackFireReceipt(createReminderDueIdentity({
+    assert.equal(acceptPendingFire(restarted, createReminderDueIdentity({
       ownerAgentId: job.ownerAgentId,
       reminderId: job.reminderId,
       version: job.version,

@@ -1,6 +1,8 @@
 import type { NextFunction, Request, Response } from "express";
 import {
   ACTION_CARD_ACTION_TYPES,
+  isActionCardIssueTraceField,
+  isActionCardIssueTraceRule,
   createTraceScopeTracer,
   parseTraceparent,
   projectTraceScopeAttrs,
@@ -18,12 +20,13 @@ import {
   type Tracer,
   type TraceStatus,
 } from "@botiverse/raft-shared";
-import { httpRequestDuration, httpRequestsTotal } from "../metrics";
+import { httpRequestDuration, httpRequestsByIngressTotal, httpRequestsTotal } from "../metrics";
 import { normalizeRequestRoutePattern } from "./requestRoutePattern";
 import { runWithTraceSpan } from "../tracing/semanticTrace";
 import { agentIdHashAttrs, serverIdHashAttrs, traceAgentIdHash, traceMachineIdHash } from "../tracing/traceIdentity";
 import { cachedTraceUserId } from "../tracing/traceUserId";
 import { clientIpHashAttrs } from "../tracing/clientIpHash";
+import { requestIngress } from "../lib/requestIngress";
 import { CLIENT_PLATFORM_HEADER_VALUES, raftVersionFromUserAgent } from "../services/productEventContext";
 import { classifyPublicRequester, classifyRequesterUserAgent } from "./publicRequester";
 
@@ -31,6 +34,28 @@ export type HttpStatusBucket = "2xx" | "3xx" | "4xx" | "5xx" | "other";
 export type HttpCallerKind = "human" | "agent" | "system";
 
 const AGENT_ID_HEADER = "x-agent-id";
+// managedMcpFailureTraceAttrs (services/managedMcpGateway.ts): where a managed MCP sign-in or call
+// failed, from a fixed vocabulary. The step and upstream answer of a sign-in start (mcp_oauth_step,
+// mcp_oauth_upstream_*: host name only, never a path or query), the underlying error (mcp_cause_*),
+// and the refresh tried on the way (mcp_oauth_refresh_*).
+const MANAGED_MCP_FAILURE_ATTR_KEYS = [
+  "mcp_oauth_step",
+  "mcp_oauth_upstream_host",
+  "mcp_oauth_upstream_status",
+  "mcp_oauth_upstream_network_code",
+  "mcp_oauth_upstream_redirected",
+  "mcp_oauth_upstream_error",
+  "mcp_timed_out",
+  "mcp_cause_class",
+  "mcp_cause_http_status",
+  "mcp_cause_oauth_error",
+  "mcp_cause_network_code",
+  "mcp_cause_reason",
+  "mcp_oauth_refresh_attempted",
+  "mcp_oauth_refresh_status",
+  "mcp_oauth_refresh_network_code",
+] as const;
+
 const HTTP_REQUEST_SCOPE_ATTR_KEYS = [
   "daemon_version",
   "daemon_version_present",
@@ -52,6 +77,8 @@ const HTTP_REQUEST_SCOPE_ATTR_KEYS = [
   "session_id_present",
   "auth_trace_source",
   "auth_trace_reason",
+  // Exact signed access-token TTL in seconds on auth issuance/refresh spans (#proj-desktop:#54).
+  "access_token_ttl_seconds",
   // A route's stable failure code (setRequestTraceErrorCode), e.g. rw_overloaded.
   "error_code",
   // Coarse 4xx class next to error_code (setRequestTraceErrorCode), e.g. not_found.
@@ -76,6 +103,12 @@ const HTTP_REQUEST_SCOPE_ATTR_KEYS = [
   // The card type an agent asked to prepare (setRequestTraceActionType), so
   // refusals (error_code) split by type, e.g. plan:upgrade.
   "action_type",
+  // An INVALID_ACTION card refusal's first wrong field, from a fixed list
+  // (setRequestTraceInvalidField), e.g. questions.text. Never the agent's text.
+  "invalid_field",
+  // Which rule that field broke, from a fixed list (setRequestTraceInvalidRule),
+  // e.g. too_long vs pattern. Never the agent's text.
+  "invalid_rule",
   // Which limiter refused a 429 (setRequestTraceRateLimiter), so refusals
   // split by limiter, e.g. auth vs upload.
   "rate_limiter",
@@ -85,6 +118,14 @@ const HTTP_REQUEST_SCOPE_ATTR_KEYS = [
   // A multi-connect's refused servers (setRequestTraceRefusedCodes): it answers
   // 200 with each server's outcome, so it has no error_code of its own.
   "refused_codes",
+  // A batch lookup's size and how many of its entries were refused or failed
+  // (setRequestTraceBatchCounts): it answers 200 with each entry's status, so
+  // these are the only place a 403 or 500 entry shows. Counts only, never an id.
+  "batch_size",
+  "batch_refused_count",
+  "batch_failed_count",
+  // Why a managed MCP route's upstream step failed (setRequestTraceManagedMcpFailure).
+  ...MANAGED_MCP_FAILURE_ATTR_KEYS,
   // What the caller says it is (requestClientAttrs): its client and version,
   // and through the daemon's agent proxy the Computer, daemon and runtime.
   "client_kind",
@@ -99,7 +140,7 @@ const HTTP_REQUEST_SCOPE_ATTR_KEYS = [
   // Every caller, as a fixed class of its User-Agent (classifyRequesterUserAgent):
   // a Raft App, an HTTP library, an AI fetcher, a bot or a browser. Never the raw value.
   "user_agent_class",
-  // Where a 5xx that matched no route was headed (unmatchedPrefixAttrs).
+  // Where a 5xx, 401 or 403 that matched no route was headed (unmatchedPrefixAttrs).
   "unmatched_prefix",
   // The IP-keyed rate limiters' key, as a salted HMAC (tracing/clientIpHash.ts):
   // the hash, the salt's version, and whether the key is the visitor's address
@@ -107,6 +148,10 @@ const HTTP_REQUEST_SCOPE_ATTR_KEYS = [
   "client_ip_hash",
   "client_ip_hash_salt",
   "client_ip_source",
+  // Which way the request came in (lib/requestIngress.ts): `cloudfront` (our
+  // CloudFront's origin secret), `ga` (the Global Accelerator port) or `direct`.
+  // Never the secret itself.
+  "ingress",
 ] as const;
 
 // How the request span treated the caller's traceparent (see
@@ -156,6 +201,9 @@ const HTTP_REQUEST_TRACE_ATTR_CONTRACTS = {
       "status_bucket",
       "status_code",
       "http.response.status_code",
+      // How this server encoded the body (responseCompressedAs): `br`, `gzip`
+      // or `none`. Listed here or the contract drops it before the span is written.
+      "http.response.compressed",
       ...HTTP_REQUEST_TRACE_PARENT_ATTR_KEYS,
     ],
   },
@@ -209,6 +257,7 @@ export type AuthTraceIdentitySource =
   | "passkey_login"
   | "mobile_oauth"
   | "social_oauth"
+  | "sso_login"
   | "device_auth"
   | "app_login"
   | "require_auth"
@@ -236,6 +285,7 @@ export interface AuthTraceIdentity {
   sessionId?: string | null;
   source: AuthTraceIdentitySource;
   reason?: AuthTraceIdentityReason | null;
+  accessTokenTtlSeconds?: number | null;
 }
 
 declare global {
@@ -288,10 +338,12 @@ function traceAgentIdOf(req: Request): string | undefined {
 /**
  * A 401 has no verified agent, so without this every refused agent request looks
  * the same in traces and "how many agents are locked out" has no answer. Hashes
- * the x-agent-id header the caller sent; nothing from the key.
+ * the x-agent-id header the caller sent; nothing from the key. An unverified
+ * 429 (e.g. the refusal limiter capping a caller stuck on a dead key) gets the
+ * hash too, else the capped share can only be counted by IP (#proj-o11y:#47).
  */
 function claimedAgentIdHashAttrs(req: Request, statusCode: number): { claimed_agent_id_hash?: string } {
-  if (statusCode !== 401 || traceAgentIdOf(req)) return {};
+  if ((statusCode !== 401 && statusCode !== 429) || traceAgentIdOf(req)) return {};
   const hash = traceAgentIdHash(req.header?.(AGENT_ID_HEADER)?.trim());
   return hash ? { claimed_agent_id_hash: hash } : {};
 }
@@ -448,6 +500,38 @@ export function setRequestTraceActionType(res: { locals?: Record<string, unknown
   res.locals[REQUEST_TRACE_ACTION_TYPE_LOCAL] = KNOWN_ACTION_TYPES.has(type) ? type : "other";
 }
 
+const REQUEST_TRACE_INVALID_FIELD_LOCAL = "traceInvalidField";
+
+/**
+ * Names the first wrong field of a refused action card (#triage:#653:
+ * which question-card field agents get wrong), next to its error_code. One
+ * of ACTION_CARD_ISSUE_TRACE_FIELDS, never what the agent wrote.
+ */
+export function setRequestTraceInvalidField(res: { locals?: Record<string, unknown> }, field: unknown): void {
+  if (res.locals) res.locals[REQUEST_TRACE_INVALID_FIELD_LOCAL] = isActionCardIssueTraceField(field) ? field : "other";
+}
+
+function requestTraceInvalidFieldAttrs(res: { locals?: Record<string, unknown> }): { invalid_field?: string } {
+  const field = res.locals?.[REQUEST_TRACE_INVALID_FIELD_LOCAL];
+  return typeof field === "string" ? { invalid_field: field } : {};
+}
+
+const REQUEST_TRACE_INVALID_RULE_LOCAL = "traceInvalidRule";
+
+/**
+ * Names the rule a refused action card's first wrong field broke (#triage:#653:
+ * an id too long vs a wrong character in it), next to invalid_field. One of
+ * ACTION_CARD_ISSUE_TRACE_RULES, never what the agent wrote.
+ */
+export function setRequestTraceInvalidRule(res: { locals?: Record<string, unknown> }, rule: unknown): void {
+  if (res.locals) res.locals[REQUEST_TRACE_INVALID_RULE_LOCAL] = isActionCardIssueTraceRule(rule) ? rule : "other";
+}
+
+function requestTraceInvalidRuleAttrs(res: { locals?: Record<string, unknown> }): { invalid_rule?: string } {
+  const rule = res.locals?.[REQUEST_TRACE_INVALID_RULE_LOCAL];
+  return typeof rule === "string" ? { invalid_rule: rule } : {};
+}
+
 const REQUEST_TRACE_RATE_LIMITER_LOCAL = "traceRateLimiter";
 
 /** Names the limiter that refused this request (a fixed limiter name, never a key). */
@@ -492,6 +576,52 @@ export function setRequestTraceRefusedCodes(res: { locals?: Record<string, unkno
 function requestTraceRefusedCodesAttrs(res: { locals?: Record<string, unknown> }): { refused_codes?: string } {
   const codes = res.locals?.[REQUEST_TRACE_REFUSED_CODES_LOCAL];
   return typeof codes === "string" ? { refused_codes: codes } : {};
+}
+
+const REQUEST_TRACE_BATCH_COUNTS_LOCAL = "traceBatchCounts";
+
+/**
+ * A batch route's size and how many entries were refused (4xx) or failed
+ * (5xx) inside its 200 answer (GET /api/oauth/clients/lookup?server_ids=,
+ * #proj-workspace:#459), so a per-entry failure can be counted and alerted on.
+ */
+export function setRequestTraceBatchCounts(
+  res: { locals?: Record<string, unknown> },
+  entryStatuses: readonly number[],
+): void {
+  if (!res.locals) return;
+  res.locals[REQUEST_TRACE_BATCH_COUNTS_LOCAL] = {
+    batch_size: entryStatuses.length,
+    batch_refused_count: entryStatuses.filter((status) => status >= 400 && status < 500).length,
+    batch_failed_count: entryStatuses.filter((status) => status >= 500).length,
+  };
+}
+
+function requestTraceBatchCountsAttrs(res: { locals?: Record<string, unknown> }): Record<string, number> {
+  const counts = res.locals?.[REQUEST_TRACE_BATCH_COUNTS_LOCAL];
+  return counts && typeof counts === "object" ? counts as Record<string, number> : {};
+}
+
+const REQUEST_TRACE_MANAGED_MCP_FAILURE_LOCAL = "traceManagedMcpFailure";
+
+/**
+ * Why a managed MCP route's upstream step failed (`managedMcpFailureTraceAttrs`: the failing OAuth
+ * step, upstream host and status, OAuth error code, error class), recorded on server.http.request
+ * next to its error_code. Only the listed fixed-vocabulary keys (MANAGED_MCP_FAILURE_ATTR_KEYS).
+ */
+export function setRequestTraceManagedMcpFailure(
+  res: { locals?: Record<string, unknown> },
+  attrs: Record<string, string | number | boolean>,
+): void {
+  if (!res.locals) return;
+  const allowed: ReadonlySet<string> = new Set(MANAGED_MCP_FAILURE_ATTR_KEYS);
+  const kept = Object.fromEntries(Object.entries(attrs).filter(([key]) => allowed.has(key)));
+  if (Object.keys(kept).length > 0) res.locals[REQUEST_TRACE_MANAGED_MCP_FAILURE_LOCAL] = kept;
+}
+
+function requestTraceManagedMcpFailureAttrs(res: { locals?: Record<string, unknown> }): Record<string, string | number | boolean> {
+  const attrs = res.locals?.[REQUEST_TRACE_MANAGED_MCP_FAILURE_LOCAL];
+  return attrs && typeof attrs === "object" ? attrs as Record<string, string | number | boolean> : {};
 }
 
 function requestTraceActionTypeAttrs(res: { locals?: Record<string, unknown> }): { action_type?: string } {
@@ -666,6 +796,7 @@ export function requestObservabilityMiddleware(req: Request, res: Response, next
     const routePattern = normalizeObservedRoutePattern(req);
     const callerKind = inferHttpCallerKind(req, routePattern);
     const agentIdPresent = hasAgentIdHint(req, routePattern);
+    const { ingress } = requestIngress(req);
     const requestScopeAttrs = {
       ...projectTraceScopeAttrs(buildRequestTraceScope(req, routePattern, callerKind, agentIdPresent)),
       ...projectAuthTraceIdentityAttrs(req),
@@ -679,13 +810,18 @@ export function requestObservabilityMiddleware(req: Request, res: Response, next
       ...requestTraceComputerProbeStateAttrs(res),
       ...requestTraceMachineKeyKindAttrs(res),
       ...requestTraceActionTypeAttrs(res),
+      ...requestTraceInvalidFieldAttrs(res),
+      ...requestTraceInvalidRuleAttrs(res),
       ...requestTraceRateLimiterAttrs(res),
       ...requestTraceLimitSideAttrs(res),
       ...requestTraceRefusedCodesAttrs(res),
+      ...requestTraceBatchCountsAttrs(res),
+      ...requestTraceManagedMcpFailureAttrs(res),
       ...clientAttrs,
       ...publicRequesterAttrs(req),
       ...userAgentClassAttrs(req),
       ...clientIpHashAttrs(req),
+      ingress,
       ...unmatchedPrefixAttrs(req, routePattern, res.statusCode),
     };
     const labels = {
@@ -697,6 +833,7 @@ export function requestObservabilityMiddleware(req: Request, res: Response, next
     const reason = eventName === "http.response.closed" ? "response_closed" : httpReasonForStatusBucket(labels.status_bucket);
     if (recordMetrics) {
       httpRequestsTotal.labels(labels.route_pattern, labels.method, labels.status_bucket).inc();
+      httpRequestsByIngressTotal.labels(ingress).inc();
       endTimer(labels);
     }
     span.addEvent(eventName, {
@@ -719,6 +856,8 @@ export function requestObservabilityMiddleware(req: Request, res: Response, next
         status_bucket: labels.status_bucket,
         status_code: res.statusCode,
         "http.response.status_code": res.statusCode,
+        // What this server compressed it with (middleware/responseCompression): br, gzip or none.
+        "http.response.compressed": responseCompressedAs(res),
         ...requestScopeAttrs,
         ...traceParentAttrs(req, inbound),
       },
@@ -740,16 +879,19 @@ export function requestObservabilityMiddleware(req: Request, res: Response, next
 const SAFE_PATH_SEGMENT = /^(?:[a-z][a-z_-]{0,39}|v\d{1,3})$/i;
 
 /**
- * A 5xx that matched no route says nothing about where it came from: this names
- * the first three path segments. Anything that could be an id or other caller
- * input (digits, encoded bytes, a long value) is recorded as `*`.
+ * A 5xx that matched no route says nothing about where it came from, and neither
+ * does a 401/403 refused by auth before routing (#proj-o11y:#46: ~270k agent 401s
+ * a day with no path, so a restarting bridge and a polling script look the same).
+ * This names the first three path segments. Anything that could be an id or
+ * other caller input (digits, encoded bytes, a long value) is recorded as `*`.
  */
 function unmatchedPrefixAttrs(
   req: Request,
   routePattern: string,
   statusCode: number,
 ): { unmatched_prefix?: string } {
-  if (routePattern !== "unmatched" || statusCode < 500) return {};
+  const pathWorthNaming = statusCode >= 500 || statusCode === 401 || statusCode === 403;
+  if (routePattern !== "unmatched" || !pathWorthNaming) return {};
   const path = (req.originalUrl ?? req.url ?? "").split("?")[0] ?? "";
   const segments = path.split("/").filter(Boolean).slice(0, 3);
   return { unmatched_prefix: `/${segments.map((segment) => (SAFE_PATH_SEGMENT.test(segment) ? segment : "*")).join("/")}` };
@@ -761,6 +903,9 @@ function projectAuthTraceIdentityAttrs(req: Request): TraceAttributes {
   return {
     auth_trace_source: identity.source,
     ...(identity.reason ? { auth_trace_reason: identity.reason } : {}),
+    ...(typeof identity.accessTokenTtlSeconds === "number" && Number.isFinite(identity.accessTokenTtlSeconds)
+      ? { access_token_ttl_seconds: identity.accessTokenTtlSeconds }
+      : {}),
   };
 }
 
@@ -780,4 +925,10 @@ function requestTraceUserIdAttrs(req: Request): { trace_user_id?: string } {
   if (req.authTraceIdentity?.userId || !req.userId) return {};
   const traceUserId = cachedTraceUserId(req.userId);
   return traceUserId ? { trace_user_id: traceUserId } : {};
+}
+
+/** The Content-Encoding this server put on a response, for the span: br, gzip, or none. */
+export function responseCompressedAs(res: { getHeader?: (name: string) => unknown }): "br" | "gzip" | "none" {
+  const encoding = String(res.getHeader?.("Content-Encoding") ?? "").trim().toLowerCase();
+  return encoding === "br" || encoding === "gzip" ? encoding : "none";
 }

@@ -1,23 +1,26 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 // oxlint-disable-next-line react-doctor/no-flush-sync -- Edit draws and focuses its box within the tap: iOS Safari opens the keyboard only for a focus made during the tap event itself (focus plan rule 5 decision).
 import { flushSync } from "react-dom";
 import { useIntl } from "react-intl";
 import { EllipsisVertical, Pencil, Trash2 } from "lucide-react";
-import { Badge, Button, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@botiverse/raft-ui";
+import { Badge, Button, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger, Text } from "@botiverse/raft-ui";
 import { CommentEntry, CommentEntryBody, CommentEntryHeader } from "@botiverse/raft-ui/wip";
 import type { ArtifactComment, ArtifactCommentDraft, ArtifactCommentId } from "@botiverse/raft-shared";
 
 import { ArtifactCommentText } from "./ArtifactCommentText";
+import { ArtifactCardHoldContext } from "./artifactCardHold";
 import { ArtifactCommentGallery } from "./ArtifactCommentGallery";
 import ArtifactCommentBox from "./ArtifactCommentBox";
 import { ArtifactDismissableBox } from "./ArtifactDismissableBox";
 import type { ArtifactCommentBoxBatch } from "./ArtifactCommentBox";
 import type { ArtifactCommentThread } from "./artifactComments";
 import { useArtifactComments } from "./ArtifactCommentsContext";
-import { useDeleteDraft } from "./artifactDraftDelete";
+import { draftExcerpt, useDeleteDraft } from "./artifactDraftDelete";
 import { draftDrawn } from "./artifactRestoredFocus";
 import { useArtifactReview } from "./ArtifactReviewContext";
-import { OVERLAY } from "../../utils/focusGuard";
+import { draftDaysLeft, draftExpiresSoon, draftReason } from "./artifactReviewDrafts";
+import { DRAFT_LINE_END_BUTTON } from "./artifactCommentLineButton";
+import { focusLost, OVERLAY } from "../../utils/focusGuard";
 import { requestFocus, watchFocusIntent } from "../../utils/focusRequest";
 import { animationFramesOf } from "../../utils/ownerDocument";
 
@@ -58,12 +61,13 @@ function afterLayerOver(card: HTMLElement | null, then: () => void, frames = LAY
 
 /**
  * One pending reply draft in a thread: one more CommentEntry in the card (DS Comment, as a posted
- * reply), headed "Your draft" where a posted one has its author and time, so it reads as the
- * person's and not yet anyone's to read (raft-ui's comment parts have no pending variant; no rail
- * of its own, tests/artifactsRaftUiOverlays.contract.test.ts). Edit and Delete are behind its ⋯
- * (two presses, so a card the page's report opened deletes nothing in one, Porthole 0.13 host rules;
- * armed, it takes none). Delete goes as every draft's (useDeleteDraft: at once, its toast with
- * Undo; one with images after a confirmation), and focus moves to the thread's card it was in.
+ * reply), headed "Draft" where a posted one has its author and time, so it reads as the person's
+ * and not yet anyone's to read (raft-ui's comment parts have no pending variant; no rail of its
+ * own, tests/artifactsRaftUiOverlays.contract.test.ts). As on every draft card (#421, Kirby), Edit
+ * and Send sit at its foot (a card the page's report opened is armed, so neither fires during its
+ * arming window), and Delete stays behind its ⋯ (useDeleteDraft: at once, its toast with Undo; one
+ * with images after a confirmation). Sent, it becomes a live reply in this thread's card; deleted,
+ * focus moves to the thread's card it was in.
  */
 export function PendingReplyDraft({ draft, thread, onDelete }: {
   draft: ArtifactCommentDraft;
@@ -75,11 +79,15 @@ export function PendingReplyDraft({ draft, thread, onDelete }: {
    */
   onDelete?: (draft: ArtifactCommentDraft) => Promise<boolean>;
 }) {
-  const { formatMessage } = useIntl();
+  const intl = useIntl();
+  const { formatMessage } = intl;
   const review = useArtifactReview();
   const comments = useArtifactComments();
+  const hold = useContext(ArtifactCardHoldContext);
+  const reasonId = useId();
   const [editing, setEditing] = useState(false);
   const updateDraft = review?.updateDraft;
+  const sendDraft = review?.sendDraft;
   const submitting = review?.submitting ?? false;
   const replyTo: ArtifactComment = useMemo(
     () => [thread.root, ...thread.replies].find((c) => c?.id === draft.replyTo) ?? thread.root ?? thread.first,
@@ -99,11 +107,18 @@ export function PendingReplyDraft({ draft, thread, onDelete }: {
   // Drawn and focused within the press (flushSync), as Reply: iOS Safari opens the keyboard only for a focus made during
   // the tap itself, and an Edit is the person asking to type, on touch too.
   const startEditing = useCallback(() => flushSync(() => setEditing(true)), []);
-  const stopEditing = useCallback(() => setEditing(false), []);
-  // The ⋯ menu stays while it is open (its items go): Edit's box takes focus within the tap, then the menu closes with
-  // focus already out of it, so it gives none back (gone in the same commit, it would hand focus to an earlier element
-  // after the tap).
-  const [menuOpen, setMenuOpen] = useState(false);
+  const editButton = useRef<HTMLButtonElement | null>(null);
+  const edited = useRef(false);
+  const stopEditing = useCallback(() => {
+    edited.current = true;
+    setEditing(false);
+  }, []);
+  useLayoutEffect(() => {
+    if (editing || !edited.current) return;
+    edited.current = false;
+    const button = editButton.current;
+    if (button && focusLost(null, button.ownerDocument)) button.focus({ preventScroll: true });
+  }, [editing]);
   const moreRef = useRef<HTMLButtonElement | null>(null);
   const [deleteDraft, deleteDraftDialog] = useDeleteDraft();
   const remove = useCallback(() => {
@@ -123,42 +138,61 @@ export function PendingReplyDraft({ draft, thread, onDelete }: {
       });
     });
   }, [onDelete, deleteDraft, draft]);
-  // Its ⋯, and, as it is drawn for a draft its deletion's toast made again (its Undo), focus to the
-  // thread's card it is back in (a ref, so at once on mount, no effect).
-  const attachMore = useCallback((element: HTMLButtonElement | null) => {
-    moreRef.current = element;
+  const send = useCallback(() => {
+    if (!sendDraft) return;
+    if (hold) {
+      hold();
+      return;
+    }
+    const card = editButton.current?.closest<HTMLElement>("[data-thread-id]") ?? null;
+    const wanted = watchFocusIntent(() => card);
+    void sendDraft(draft.id).then((sent) => {
+      if (!sent) {
+        wanted();
+        return;
+      }
+      afterLayerOver(card, () => {
+        if (wanted() && card?.isConnected && card.hasAttribute("tabindex")) requestFocus(() => card, { reason: "async" });
+      });
+    });
+  }, [sendDraft, hold, draft.id]);
+  // Its Edit, and, as it is drawn for a draft its deletion's toast made again (its Undo), focus to
+  // the thread's card it is back in (a ref, so at once on mount, no effect).
+  const attachEdit = useCallback((element: HTMLButtonElement | null) => {
+    editButton.current = element;
     if (element) draftDrawn(draftId);
   }, [draftId]);
+  const excerpt = draftExcerpt(draft, intl, null);
+  const rejection = review?.problem?.kind === "rejected" && review.problem.rejection.draftId === draft.id ? review.problem.rejection : null;
+  const reason = rejection ? draftReason(rejection, draft, intl) : null;
   const moreLabel = formatMessage({ id: "artifacts.review.draftMore" });
   return (
     <>
-      <CommentEntry data-testid="artifact-comment-pending-draft" data-draft-id={draft.id} data-reply-to={draft.replyTo ?? undefined}>
+      <CommentEntry
+        aria-invalid={rejection !== null || undefined}
+        aria-describedby={reason ? reasonId : undefined}
+        data-testid="artifact-comment-pending-draft"
+        data-draft-id={draft.id}
+        data-reply-to={draft.replyTo ?? undefined}
+        data-rejected={rejection?.code ?? undefined}
+      >
         <CommentEntryHeader>
           {/* The row's status, not helper text: the hairline Draft tag every other draft card has (ArtifactReviewParts, ArtifactMarkdownMargin). */}
           <Badge appearance="outline" className="shrink-0" data-testid="artifact-comment-pending-label">{formatMessage({ id: "artifacts.review.draftTag" })}</Badge>
-          {editing && !menuOpen ? null : (
-            <DropdownMenu onOpenChange={setMenuOpen}>
+          {editing ? null : (
+            <DropdownMenu>
               <DropdownMenuTrigger
                 render={(
-                  <Button ref={attachMore} variant="ghost" size="icon-md" className="ms-auto" aria-label={moreLabel} disabled={submitting} data-testid="artifact-comment-pending-more">
+                  <Button ref={moreRef} variant="ghost" size="icon-sm" className={DRAFT_LINE_END_BUTTON} aria-label={moreLabel} disabled={submitting} data-testid="artifact-comment-pending-more">
                     <EllipsisVertical />
                   </Button>
                 )}
               />
               <DropdownMenuContent side="bottom" align="end" aria-label={moreLabel}>
-                {editing ? null : (
-                  <>
-                    {/* Relies on Base UI calling this onClick before its own close: flushSync commits the box while the menu is still open (menuOpen above). */}
-                    <DropdownMenuItem onClick={startEditing} data-testid="artifact-comment-pending-edit">
-                      <Pencil />
-                      {formatMessage({ id: "artifacts.review.edit" })}
-                    </DropdownMenuItem>
-                    <DropdownMenuItem onClick={remove} data-testid="artifact-comment-pending-delete">
-                      <Trash2 />
-                      {formatMessage({ id: "artifacts.review.delete" })}
-                    </DropdownMenuItem>
-                  </>
-                )}
+                <DropdownMenuItem onClick={remove} aria-label={formatMessage({ id: "artifacts.review.deleteDraftNamed" }, { excerpt })} data-testid="artifact-comment-pending-delete">
+                  <Trash2 />
+                  {formatMessage({ id: "artifacts.review.delete" })}
+                </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
           )}
@@ -173,6 +207,23 @@ export function PendingReplyDraft({ draft, thread, onDelete }: {
               <ArtifactCommentText body={draft.body} viewer={comments?.viewer ?? null} />
             </CommentEntryBody>
             <ArtifactCommentGallery artifactId={comments?.data.card.id ?? null} images={draft.images} />
+            {reason ? (
+              <Text.Sans id={reasonId} role="alert" size="small" variant="danger" data-testid="artifact-comment-pending-reason">{reason}</Text.Sans>
+            ) : null}
+            {draftExpiresSoon(draft) ? (
+              <Text.Sans size="small" variant="warning" data-testid="artifact-comment-pending-expires">
+                {formatMessage({ id: "artifacts.review.expires" }, { days: draftDaysLeft(draft) })}
+              </Text.Sans>
+            ) : null}
+            <div className="flex flex-wrap gap-1">
+              <Button ref={attachEdit} variant="ghost" size="md" onClick={startEditing} disabled={submitting} aria-label={formatMessage({ id: "artifacts.review.editDraftNamed" }, { excerpt })} data-testid="artifact-comment-pending-edit">
+                <Pencil data-icon="inline-start" />
+                {formatMessage({ id: "artifacts.review.edit" })}
+              </Button>
+              <Button variant="outline" size="md" onClick={send} disabled={submitting} aria-label={formatMessage({ id: "artifacts.review.sendDraftNamed" }, { excerpt })} data-testid="artifact-comment-pending-send">
+                {formatMessage({ id: "artifacts.comments.send" })}
+              </Button>
+            </div>
           </>
         )}
       </CommentEntry>

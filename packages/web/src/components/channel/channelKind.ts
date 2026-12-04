@@ -1,5 +1,5 @@
 import type { Channel } from "../../store/channelStore";
-import { isSidebarExternalSectionChannel } from "../layout/sidebarChannelVisibility";
+import { isExternalMembersChannel, isSlackChannel } from "../layout/sidebarChannelVisibility";
 
 /**
  * Anyone can read the channel on the server's public page: the server's page
@@ -14,12 +14,15 @@ export function isChannelOnPublicPage(
 }
 
 /** The channel fields its kind icon is chosen from. */
-export type ChannelKindSource = Pick<Channel, "type" | "conversionJob" | "hasExternalRelation" | "guestVisible" | "archivedAt">;
+export type ChannelKindSource = Pick<Channel, "type" | "conversionJob" | "hasExternalRelation" | "guestVisible" | "archivedAt" | "bridge">;
 
 /**
- * The one chooser of a channel's kind icon: its type, whether it is in the
- * sidebar's External section (a guest, a guest server or an open invite;
- * Q12 A) and whether it is on the server's public page. Every surface that
+ * The one chooser of a channel's kind icon: its type, whether people from
+ * outside are in it (a guest, a guest server or an open invite; Q12 A),
+ * whether it is connected to Slack, and whether it is on the server's public
+ * page. The icon's glyph is the widest group that can read the channel (the
+ * web, Slack, people outside, the server or its members), with the corner lock
+ * when it is private in the server (raft-design channel.md). Every surface that
  * draws a channel's kind takes it from here (or from ChannelIcon), so an
  * external, joint, private, public or published channel looks the same in
  * the sidebar, its header, the inbox, search, pickers and suggestions
@@ -28,10 +31,11 @@ export type ChannelKindSource = Pick<Channel, "type" | "conversionJob" | "hasExt
 export function channelKindIconProps(
   channel: ChannelKindSource,
   serverPublicPageLive: boolean,
-): { type: Channel["type"]; onPublicPage: boolean; external: boolean } {
+): { type: Channel["type"]; onPublicPage: boolean; external: boolean; slack: boolean } {
   return {
     type: channel.type,
     onPublicPage: isChannelOnPublicPage(serverPublicPageLive, channel),
-    external: isSidebarExternalSectionChannel(channel),
+    external: isExternalMembersChannel(channel),
+    slack: isSlackChannel(channel),
   };
 }

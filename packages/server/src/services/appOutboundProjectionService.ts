@@ -1,14 +1,17 @@
 import { createHmac } from "node:crypto";
 import { projectCoarseServerPlan } from "./serverPlanProjection";
 import { currentTimeMs } from "@botiverse/raft-shared";
-import { and, eq, exists, inArray, isNull, ne, or, sql } from "drizzle-orm";
-import { getDb } from "../db/index";
+import { and, desc, eq, exists, gte, inArray, isNotNull, isNull, ne, notExists, or, sql } from "drizzle-orm";
+import { getDb, type DatabaseExecutor } from "../db/index";
 import {
   agents,
   channels,
   computers,
   machines,
   oauthAccessTokens,
+  oauthAgentAutoGrantBlocks,
+  oauthClients,
+  oauthGrants,
   oauthUserConsents,
   serverAgentMembers,
   serverMembers,
@@ -16,10 +19,13 @@ import {
   users,
 } from "../db/schema";
 import type { VerifiedAppInstallationCredential } from "./appInstallationCredentialService";
-import type { AppOutboundGroup } from "./appOutboundPermissionService";
-import { agentFindableBy, listedServerAgent } from "./agentMemberListPolicy";
+import { accountModeServerInfoInScope, type AppOutboundGroup } from "./appOutboundPermissionService";
+import { activeAppBotOrOrdinaryAgent, agentFindableBy, listedServerAgent } from "./agentMemberListPolicy";
 import { userCanActOnAgentResource } from "../lib/actorPermissions";
-import { isAccountLoginEnabledFor } from "./oauthAccountLogin";
+import { evaluateAccountLoginGate } from "./oauthAccountLogin";
+import { appCardExecutorKnownNow } from "./appCardExecutors";
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const MEMBER_REF_KEY_ENV = "RAFT_APP_MEMBER_REF_KEY";
 const MEMBER_REF_KEY_VERSION_ENV = "RAFT_APP_MEMBER_REF_KEY_VERSION";
@@ -80,11 +86,98 @@ function requireGroup(credential: VerifiedAppInstallationCredential, group: AppO
 
 const planProjection = projectCoarseServerPlan;
 
+// How many of the most recent signers' kill switch decisions one check reads.
+const SERVER_INFO_SIGNERS_CHECKED = 20;
+
+/**
+ * Whether an installation without `server` may see its Server's own basic
+ * info (GET /server's whitelisted fields, ACCOUNT_MODE_SERVER_INFO_EVENTS):
+ * #proj-apps:#98 (Tenny 0530a2c3, Warden 7600ffe0 and e47da53c). The App is
+ * in account mode and in scope on this Server (accountModeServerInfoInScope),
+ * and someone here signed in to it for every Server: a current non-guest,
+ * non-retired member with an active account-mode consent and a non-revoked
+ * account-mode login record (expired is fine, as for the own-role read), for
+ * whom the kill switch is on. The switch is bucketed per person, so it is read
+ * for the most recent signers by login, at most SERVER_INFO_SIGNERS_CHECKED,
+ * stopping at the first allowed. Computed live on every read and delivery and
+ * stored nowhere: once the last such person leaves or revokes, the next read
+ * is refused and the next delivery suppressed. The caller has checked that the
+ * credential or installation lacks `server`.
+ */
+export async function accountModeServerInfoEligible(
+  installation: { clientId: string; serverId: string },
+  executor: DatabaseExecutor = getDb(),
+): Promise<boolean> {
+  const [client] = await executor.select({
+    loginMode: oauthClients.loginMode,
+    appType: oauthClients.appType,
+    serverId: oauthClients.serverId,
+    accountLoginSuspendedAt: oauthClients.accountLoginSuspendedAt,
+  }).from(oauthClients).where(eq(oauthClients.id, installation.clientId)).limit(1);
+  if (!client || !accountModeServerInfoInScope(client, installation.serverId)) return false;
+  const consent = executor.select({ one: sql`1` }).from(oauthUserConsents).where(and(
+    eq(oauthUserConsents.clientId, installation.clientId),
+    eq(oauthUserConsents.userId, serverMembers.userId),
+    isNull(oauthUserConsents.serverId),
+    isNull(oauthUserConsents.revokedAt),
+  ));
+  const lastLogin = sql`max(${oauthAccessTokens.createdAt})`;
+  const signers = await executor.select({ userId: serverMembers.userId })
+    .from(serverMembers)
+    .innerJoin(users, eq(users.id, serverMembers.userId))
+    .innerJoin(servers, eq(servers.id, serverMembers.serverId))
+    .innerJoin(oauthAccessTokens, and(
+      eq(oauthAccessTokens.clientId, installation.clientId),
+      eq(oauthAccessTokens.userId, serverMembers.userId),
+      eq(oauthAccessTokens.principalType, "human"),
+      isNull(oauthAccessTokens.serverId),
+      isNull(oauthAccessTokens.revokedAt),
+    ))
+    .where(and(
+      eq(serverMembers.serverId, installation.serverId),
+      ne(serverMembers.role, "guest"),
+      isNull(users.retiredAt),
+      isNull(servers.deletedAt),
+      ne(servers.kind, "joint_storage"),
+      exists(consent),
+    ))
+    .groupBy(serverMembers.userId)
+    .orderBy(desc(lastLogin), serverMembers.userId)
+    .limit(SERVER_INFO_SIGNERS_CHECKED);
+  for (const signer of signers) {
+    const decision = await evaluateAccountLoginGate({
+      userId: signer.userId,
+      clientRecordId: installation.clientId,
+      accountLoginSuspendedAt: client.accountLoginSuspendedAt,
+      surface: "installation_server_info",
+    }, executor);
+    if (decision.allowed) return true;
+    // The App's own suspension refuses everyone alike.
+    if (decision.reason === "app_suspended") return false;
+  }
+  return false;
+}
+
+// What GET /server shows an installation without `server` that is
+// accountModeServerInfoEligible: only what the App could already see at
+// sign-in (/api/oauth/servers: id, name, slug; /api/oauth/serverinfo:
+// avatar_url, coarse plan), never its members. A whitelist on purpose: a field
+// added to /server is NOT shown this way until it is added here, in review
+// (#proj-apps:#98, Tenny 53bc0962: created_at and config were dropped).
+const SERVER_INFO_KEYS = ["id", "name", "slug", "avatar_url", "is_paid", "plan_tier"] as const;
+
+function pick<T extends object, K extends keyof T>(value: T, keys: readonly K[]): Pick<T, K> {
+  return Object.fromEntries(keys.map((key) => [key, value[key]])) as Pick<T, K>;
+}
+
 export async function getAppServerProjection(
   credential: VerifiedAppInstallationCredential,
   dbOrTx: ReturnType<typeof getDb> = getDb(),
 ) {
-  requireGroup(credential, "server");
+  // Without `server`, only an eligible account-mode App reads the basic info;
+  // any other gets today's refusal, byte for byte.
+  const viaServerGroup = credential.groups.includes("server");
+  if (!viaServerGroup && !await accountModeServerInfoEligible(credential, dbOrTx)) requireGroup(credential, "server");
   const [server] = await dbOrTx.select({
     id: servers.id,
     name: servers.name,
@@ -99,6 +192,19 @@ export async function getAppServerProjection(
     isNull(servers.deletedAt),
   )).limit(1);
   if (!server) return null;
+  const info = {
+    id: server.id,
+    name: server.name,
+    slug: server.slug,
+    avatar_url: server.avatarUrl,
+    created_at: server.createdAt,
+    config: {
+      translation_enabled: server.translationEnabled,
+      agent_all_channel_greeting_enabled: server.agentAllChannelGreetingEnabled,
+    },
+    ...planProjection(server.plan),
+  };
+  if (!viaServerGroup) return pick(info, SERVER_INFO_KEYS);
 
   const [humanMembers, agentMembers] = await Promise.all([
     // A retired (deleted) account keeps its membership row for history; to an
@@ -127,19 +233,7 @@ export async function getAppServerProjection(
     role: member.role,
     membership_state: "active" as const,
   }));
-  return {
-    id: server.id,
-    name: server.name,
-    slug: server.slug,
-    avatar_url: server.avatarUrl,
-    created_at: server.createdAt,
-    config: {
-      translation_enabled: server.translationEnabled,
-      agent_all_channel_greeting_enabled: server.agentAllChannelGreetingEnabled,
-    },
-    ...planProjection(server.plan),
-    members,
-  };
+  return { ...info, members };
 }
 
 // A human's role for an installation, only after a real Login with Raft to
@@ -150,26 +244,42 @@ export async function getAppServerProjection(
 // switch (oauth_account_login) is on for the person: off, the answer is the
 // one for no login at all, so it never says the person signed in. A login
 // bound to this Server is preferred and never reads the switch. The
-// transaction passed by the route also checked the installation and its
-// effective server group.
+// transaction passed by the route also checked the installation and that the
+// credential's groups are still within its effective groups.
 export async function getAppHumanMemberRole(
   credential: VerifiedAppInstallationCredential,
   sub: string,
   dbOrTx: ReturnType<typeof getDb> = getDb(),
 ): Promise<{ role: "owner" | "admin" | "member" | "guest" } | null> {
-  requireGroup(credential, "server");
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sub)) return null;
+  // RFC 079, #proj-apps:#98 (Tenny, #proj-stamp:#127 3b7ae5b7): an App in
+  // account mode may read, without the `server` group, the role of a person
+  // who signed in to it for every Server: their consent at login already
+  // showed it their Servers and roles. Everyone else, guests included, gets
+  // the refusal an installation without `server` gets today, so the read never
+  // tells the App whether someone is a member.
+  const viaServerGroup = credential.groups.includes("server");
+  if (!viaServerGroup && !await isAccountModeApp(credential.clientId, dbOrTx)) requireGroup(credential, "server");
+  const miss = () => {
+    if (viaServerGroup) return null;
+    throw new AppOutboundProjectionError("Installation credential lacks server read authority");
+  };
+  if (!UUID_RE.test(sub)) return miss();
+  const accountLogin = and(isNull(oauthUserConsents.serverId), isNull(oauthAccessTokens.serverId), ne(serverMembers.role, "guest"));
   const login = dbOrTx.select({ one: sql`1` }).from(oauthAccessTokens).where(and(
     eq(oauthAccessTokens.clientId, credential.clientId),
     eq(oauthAccessTokens.userId, serverMembers.userId),
     eq(oauthAccessTokens.principalType, "human"),
     isNull(oauthAccessTokens.revokedAt),
-    or(
-      and(eq(oauthUserConsents.serverId, credential.serverId), eq(oauthAccessTokens.serverId, credential.serverId)),
-      and(isNull(oauthUserConsents.serverId), isNull(oauthAccessTokens.serverId), ne(serverMembers.role, "guest")),
-    ),
+    viaServerGroup
+      ? or(and(eq(oauthUserConsents.serverId, credential.serverId), eq(oauthAccessTokens.serverId, credential.serverId)), accountLogin)
+      : accountLogin,
   ));
-  const [member] = await dbOrTx.select({ userId: serverMembers.userId, role: serverMembers.role, consentServerId: oauthUserConsents.serverId })
+  const [member] = await dbOrTx.select({
+    userId: serverMembers.userId,
+    role: serverMembers.role,
+    consentServerId: oauthUserConsents.serverId,
+    accountLoginSuspendedAt: oauthClients.accountLoginSuspendedAt,
+  })
     .from(serverMembers)
     .innerJoin(users, eq(users.id, serverMembers.userId))
     .innerJoin(servers, eq(servers.id, serverMembers.serverId))
@@ -178,6 +288,7 @@ export async function getAppHumanMemberRole(
       eq(oauthUserConsents.clientId, credential.clientId),
       isNull(oauthUserConsents.revokedAt),
     ))
+    .innerJoin(oauthClients, eq(oauthClients.id, oauthUserConsents.clientId))
     .where(and(
       eq(serverMembers.serverId, credential.serverId),
       eq(serverMembers.userId, sub),
@@ -187,12 +298,51 @@ export async function getAppHumanMemberRole(
       exists(login),
     ))
     // The login bound to this Server first: only when none applies does the
-    // one for every Server answer, and the kill switch is read.
+    // one for every Server answer, and the kill switch gate is read.
     .orderBy(sql`${oauthUserConsents.serverId} ASC NULLS LAST`)
     .limit(1);
-  if (!member) return null;
-  if (member.consentServerId === null && !await isAccountLoginEnabledFor(member.userId, dbOrTx)) return null;
-  return { role: member.role };
+  if (member && (member.consentServerId !== null || (await evaluateAccountLoginGate({
+    userId: member.userId,
+    clientRecordId: credential.clientId,
+    accountLoginSuspendedAt: member.accountLoginSuspendedAt,
+    surface: "installation_member_role",
+  }, dbOrTx)).allowed)) return { role: member.role };
+  // #proj-apps:#130: a person this App knows through a successful card
+  // execute on this installation (appCardExecutors.ts), not ended. With
+  // `server` it counts as a Server-bound sign-in does: whatever their role,
+  // no switch. Without `server` (account mode; Warden), only for a non-guest
+  // and only while the account-login switches allow them, as for an
+  // account-mode sign-in: the execute JWT already named this Server and their
+  // role to the App. Everyone else keeps the one refusal, byte for byte.
+  const [known] = await dbOrTx.select({ role: serverMembers.role, accountLoginSuspendedAt: oauthClients.accountLoginSuspendedAt })
+    .from(serverMembers)
+    .innerJoin(users, eq(users.id, serverMembers.userId))
+    .innerJoin(servers, eq(servers.id, serverMembers.serverId))
+    .innerJoin(oauthClients, eq(oauthClients.id, credential.clientId))
+    .where(and(
+      eq(serverMembers.serverId, credential.serverId),
+      eq(serverMembers.userId, sub),
+      isNull(users.retiredAt),
+      isNull(servers.deletedAt),
+      ne(servers.kind, "joint_storage"),
+      viaServerGroup ? undefined : ne(serverMembers.role, "guest"),
+      appCardExecutorKnownNow(dbOrTx, { installationId: credential.installationId, userId: serverMembers.userId }),
+    ))
+    .limit(1);
+  if (!known) return miss();
+  if (!viaServerGroup && !(await evaluateAccountLoginGate({
+    userId: sub,
+    clientRecordId: credential.clientId,
+    accountLoginSuspendedAt: known.accountLoginSuspendedAt,
+    surface: "installation_member_role",
+  }, dbOrTx)).allowed) return miss();
+  return { role: known.role };
+}
+
+/** The App is in account mode now, in the request's snapshot. */
+async function isAccountModeApp(clientId: string, dbOrTx: ReturnType<typeof getDb>): Promise<boolean> {
+  const [client] = await dbOrTx.select({ loginMode: oauthClients.loginMode }).from(oauthClients).where(eq(oauthClients.id, clientId)).limit(1);
+  return client?.loginMode === "account";
 }
 
 // This exposes only a yes/no decision for directory-visible Agents, not their
@@ -207,7 +357,7 @@ export async function canAppHumanManageAgent(
   requireGroup(credential, "agent");
   const member = await getAppHumanMemberRole(credential, sub, dbOrTx);
   if (!member || member.role === "guest") return false;
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(agentId)) return false;
+  if (!UUID_RE.test(agentId)) return false;
   const [agent] = await dbOrTx.select({
     creatorType: agents.creatorType,
     creatorId: agents.creatorId,
@@ -221,31 +371,194 @@ export async function canAppHumanManageAgent(
   return !!agent && userCanActOnAgentResource(member.role, sub.toLowerCase(), agent, "editAgents");
 }
 
-export async function listAppAgentProjections(
+// Liveness of a specific Agent on this installation's Server, witnessed by a
+// non-revoked login/grant to THIS App on THIS Server (#proj-stamp:#133).
+// Unlike GET /api/app-installation/agents, this covers personal assistants that
+// have signed in to this App (via Agent Audience JWT -> oauth_grants, or via
+// OAuth code exchange -> oauth_access_tokens; expired unrevoked tokens still
+// witness the login, and only explicit revocation clears it). Every miss
+// (unknown ID, foreign Server, deleted Agent, disabled App Bot, revoked access,
+// or a personal assistant that never signed in to this App) executes the same
+// single query shape for valid UUIDs and returns { active: false }, so this
+// endpoint never acts as a personal-assistant existence oracle.
+export async function getAppAgentLivenessStatus(
+  credential: VerifiedAppInstallationCredential,
+  agentId: string,
+  dbOrTx: ReturnType<typeof getDb> = getDb(),
+): Promise<{ active: boolean }> {
+  requireGroup(credential, "agent");
+  if (!UUID_RE.test(agentId)) return { active: false };
+  const grantWitness = dbOrTx.select({ one: sql`1` }).from(oauthGrants).where(and(
+    eq(oauthGrants.serverId, credential.serverId),
+    eq(oauthGrants.clientId, credential.clientId),
+    eq(oauthGrants.agentId, agents.id),
+    isNull(oauthGrants.revokedAt),
+  ));
+  // Explicit grant revocation writes an auto-grant block without updating
+  // earlier one-time (grant_id IS NULL) tokens. Exclude any token issued on
+  // or before a standing revocation block so revoking access clears the
+  // witness while still honoring a fresh one-time approval made afterward.
+  const revocationBlock = dbOrTx.select({ one: sql`1` }).from(oauthAgentAutoGrantBlocks).where(and(
+    eq(oauthAgentAutoGrantBlocks.serverId, credential.serverId),
+    eq(oauthAgentAutoGrantBlocks.clientId, credential.clientId),
+    eq(oauthAgentAutoGrantBlocks.agentId, agents.id),
+    gte(oauthAgentAutoGrantBlocks.createdAt, oauthAccessTokens.createdAt),
+  ));
+  const tokenWitness = dbOrTx.select({ one: sql`1` }).from(oauthAccessTokens)
+    .leftJoin(oauthGrants, eq(oauthGrants.id, oauthAccessTokens.grantId))
+    .where(and(
+      eq(oauthAccessTokens.serverId, credential.serverId),
+      eq(oauthAccessTokens.clientId, credential.clientId),
+      eq(oauthAccessTokens.agentId, agents.id),
+      eq(oauthAccessTokens.principalType, "agent"),
+      isNull(oauthAccessTokens.revokedAt),
+      isNull(oauthGrants.revokedAt),
+      notExists(revocationBlock),
+    ));
+  const [agent] = await dbOrTx.select({ id: agents.id })
+    .from(agents)
+    .innerJoin(servers, eq(servers.id, agents.serverId))
+    .leftJoin(serverAgentMembers, and(
+      eq(serverAgentMembers.serverId, agents.serverId),
+      eq(serverAgentMembers.agentId, agents.id),
+    ))
+    .leftJoin(users, eq(users.id, agents.assistantOwnerUserId))
+    .leftJoin(serverMembers, and(
+      eq(serverMembers.serverId, agents.serverId),
+      eq(serverMembers.userId, agents.assistantOwnerUserId),
+    ))
+    .where(and(
+      eq(agents.id, agentId),
+      eq(agents.serverId, credential.serverId),
+      isNull(agents.deletedAt),
+      isNull(servers.deletedAt),
+      ne(servers.kind, "joint_storage"),
+      // Managed App Bots intentionally have no server_agent_members row
+      // (appBotIdentityService.createManagedAppBot) and are gated by
+      // activeAppBotOrOrdinaryAgent; ordinary agents and personal assistants
+      // require a live server_agent_members row.
+      or(isNotNull(agents.managedByAppInstallId), isNotNull(serverAgentMembers.agentId)),
+      activeAppBotOrOrdinaryAgent(agents),
+      or(
+        isNull(agents.assistantOwnerUserId),
+        and(isNotNull(users.id), isNull(users.retiredAt), isNotNull(serverMembers.userId)),
+      ),
+      or(exists(grantWitness), exists(tokenWitness)),
+    ))
+    .limit(1);
+  return { active: Boolean(agent) };
+}
+
+// One Agent directory entry: the same columns for the list and the single read.
+const appAgentProjectionColumns = {
+  id: agents.id,
+  handle: agents.name,
+  display_name: agents.displayName,
+  avatar_url: agents.avatarUrl,
+  description: agents.description,
+  status: agents.status,
+  runtime: agents.runtime,
+  model: agents.model,
+  execution_mode: agents.executionMode,
+  // Coarse classification only: never expose the managing installation id.
+  is_app_bot: sql<boolean>`${agents.managedByAppInstallId} IS NOT NULL`,
+  created_at: agents.createdAt,
+  updated_at: agents.updatedAt,
+};
+
+/**
+ * Which agents this installation reaches (#proj-apps:#102), as Raft's own App
+ * pages read it (oauthService.oauthAppAgentAccess, the one place): the range
+ * (`all` for an App without one) and the agents that are on. On `all` an agent
+ * is on unless a person turned the App off for it; on `selected`, only while
+ * it has an active grant.
+ */
+async function appInstallationAgentAccess(credential: VerifiedAppInstallationCredential, dbOrTx: DatabaseExecutor) {
+  // Imported here: oauthService reaches this module through appBotIdentityService.
+  const { oauthAppAgentAccess } = await import("./oauthService");
+  const access = (await oauthAppAgentAccess(credential.serverId, [credential.clientId], { executor: dbOrTx })).get(credential.clientId);
+  return { mode: access?.mode ?? ("all" as const), on: new Set(access?.agentIds ?? []) };
+}
+
+/** GET /api/app-installation/agents: the directory, each agent with `app_access`, and the installation's `agent_access`. */
+export async function listAppAgentDirectory(
   credential: VerifiedAppInstallationCredential,
   dbOrTx: ReturnType<typeof getDb> = getDb(),
 ) {
   requireGroup(credential, "agent");
-  return dbOrTx.select({
-    id: agents.id,
-    handle: agents.name,
-    display_name: agents.displayName,
-    avatar_url: agents.avatarUrl,
-    description: agents.description,
-    status: agents.status,
-    runtime: agents.runtime,
-    model: agents.model,
-    execution_mode: agents.executionMode,
-    // Coarse classification only: never expose the managing installation id.
-    is_app_bot: sql<boolean>`${agents.managedByAppInstallId} IS NOT NULL`,
-    created_at: agents.createdAt,
-    updated_at: agents.updatedAt,
-  }).from(agents).where(and(
-    eq(agents.serverId, credential.serverId),
+  const [rows, access] = await Promise.all([
+    dbOrTx.select(appAgentProjectionColumns).from(agents).where(and(
+      eq(agents.serverId, credential.serverId),
+      isNull(agents.deletedAt),
+      // The agents a member list shows: an App never finds a personal assistant.
+      listedServerAgent(),
+    )),
+    appInstallationAgentAccess(credential, dbOrTx),
+  ]);
+  return {
+    agent_access: access.mode,
+    agents: rows.map((row) => ({ ...row, app_access: access.on.has(row.id) })),
+  };
+}
+
+
+/**
+ * An Agent in its own Server's Agent directory: what
+ * `GET /api/app-installation/agents/:agentId` answers 200 for on that Server.
+ * Live, listed (listedServerAgent: no personal assistant, no disabled or
+ * uninstalled App Bot), and either a managed App Bot (which has no
+ * server_agent_members row, appBotIdentityService.createManagedAppBot) or an
+ * Agent with a live server_agent_members row. The one predicate for that read
+ * and for `agent.removed`, which announces an Agent leaving it.
+ */
+export function inAppAgentDirectory() {
+  return and(
     isNull(agents.deletedAt),
-    // The agents a member list shows: an App never finds a personal assistant.
     listedServerAgent(),
-  ));
+    or(
+      isNotNull(agents.managedByAppInstallId),
+      sql`exists (select 1 from ${serverAgentMembers} where ${serverAgentMembers.serverId} = ${agents.serverId} and ${serverAgentMembers.agentId} = ${agents.id})`,
+    ),
+  )!;
+}
+
+/** Of these Agents, the ones in their Server's Agent directory now (inAppAgentDirectory). */
+export async function appAgentDirectoryIdsAmong(agentIds: readonly string[], executor: DatabaseExecutor): Promise<string[]> {
+  if (agentIds.length === 0) return [];
+  const rows = await executor.select({ id: agents.id }).from(agents)
+    .where(and(inArray(agents.id, [...agentIds]), inAppAgentDirectory()));
+  return rows.map((row) => row.id);
+}
+
+// One directory Agent plus its live role on this installation's Server
+// (#proj-stamp:#150, Tenny 0b8ddb41 and f36edac3): the `agent` group includes
+// an Agent's own role, read from server_agent_members on every call and
+// nothing else about the membership. A listed App Bot answers role null: not
+// a member of this Server, so no role. An ordinary Agent without a live row
+// has left the Server and is a miss, like every id the directory doesn't
+// list: all misses return null.
+export async function getAppAgentProjection(
+  credential: VerifiedAppInstallationCredential,
+  agentId: string,
+  dbOrTx: ReturnType<typeof getDb> = getDb(),
+) {
+  requireGroup(credential, "agent");
+  if (!UUID_RE.test(agentId)) return null;
+  const [agent] = await dbOrTx.select({ ...appAgentProjectionColumns, role: serverAgentMembers.role })
+    .from(agents)
+    .leftJoin(serverAgentMembers, and(
+      eq(serverAgentMembers.serverId, credential.serverId),
+      eq(serverAgentMembers.agentId, agents.id),
+    ))
+    .where(and(
+      eq(agents.id, agentId),
+      eq(agents.serverId, credential.serverId),
+      inAppAgentDirectory(),
+    ))
+    .limit(1);
+  if (!agent) return null;
+  const access = await appInstallationAgentAccess(credential, dbOrTx);
+  return { ...agent, app_access: access.on.has(agent.id) };
 }
 
 export async function listAppPublicChannelProjections(

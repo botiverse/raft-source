@@ -19,6 +19,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
   Button,
+  helperText,
 } from "@botiverse/raft-ui";
 import EmptyState from "../components/ui/EmptyState";
 import { importHandledLocally, noteChunkFailureShownInPlace } from "../utils/dynamicImportRecovery";
@@ -115,7 +116,7 @@ function DeferredPanelFailed({ onRetry }: { onRetry: () => void }) {
       <EmptyState
         icon={<FileX size={36} />}
         title={formatMessage({ id: "common.deferred.failedTitle" })}
-        description={formatMessage({ id: "common.deferred.failedDescription" })}
+        description={helperText(formatMessage({ id: "common.deferred.failedDescription" }), { why: "recovery", about: "panel" })}
         action={(
           <Button variant="outline" size="md" onClick={onRetry} data-testid="deferred-panel-retry">
             <RefreshCw />
@@ -161,7 +162,7 @@ function DeferredDialogFailed<P>({ onRetry, close, dialogProps }: { onRetry: () 
           <AlertDialogTitle>{formatMessage({ id: "common.deferred.failedTitle" })}</AlertDialogTitle>
         </AlertDialogHeader>
         <AlertDialogBody>
-          <AlertDialogDescription>{formatMessage({ id: "common.deferred.failedDescription" })}</AlertDialogDescription>
+          <AlertDialogDescription>{helperText(formatMessage({ id: "common.deferred.failedDescription" }), { why: "recovery", about: "dialog" })}</AlertDialogDescription>
         </AlertDialogBody>
         <AlertDialogFooter>
           <AlertDialogCancel size="lg" data-testid="deferred-dialog-close">{formatMessage({ id: "common.close" })}</AlertDialogCancel>

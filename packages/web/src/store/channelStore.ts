@@ -17,7 +17,9 @@ import {
   toChannel,
   touchChannelActivity as reduceChannelActivity,
 } from "./channelDomain";
-import type { ChannelConversionCommandView, ChannelConversionJobView, ChannelConversionState, ChannelAdminBasis, ChannelRole, InboxScopeReadFrontier, ServerCapability } from "@botiverse/raft-shared";
+import type { ChannelAnnouncement, ChannelConversionCommandView, ChannelConversionJobView, ChannelConversionState, InboxScopeReadFrontier } from "@botiverse/raft-shared";
+import { writeChannelAuthorityAnswers } from "./channelAuthorityStore";
+import type { ChannelAuthorityWireFields } from "./channelAuthorityStore";
 import { bootListKey, coalesce, noteFreshLoad, useServerStore } from "./serverStore";
 import { consumeReadStateSnapshotRows, getReadStateLedgerGeneration } from "./readStateSync";
 import { registerServerReset } from "./serverResetRegistry";
@@ -32,6 +34,9 @@ import { refuseShortChannelId } from "./threadLinkIds";
 import { channelTraceStateChanged, transitionOutcomeDetail } from "../utils/stateTransitionChange";
 import { findStoredChannel } from "./storedChannel";
 import { noteChannelOpenResult } from "./channelAccessLoss";
+import { rememberChannelServer } from "./channelServerMemo";
+import { DM_LIST_REQUEST, isAgentLoungeNotFound, loungeAnswerChannel, readDmListAnswer, singleFlight } from "./agentLoungeRequests";
+import type { DmlessLounge } from "./agentLoungeRequests";
 
 export interface Channel extends ExternalFreezeFields {
   id: string;
@@ -41,6 +46,10 @@ export interface Channel extends ExternalFreezeFields {
   type: "channel" | "private" | "joint" | "dm" | "thread";
   /** The member's explicit notification level here (contract §2.2; absent = default or an older server). */
   notificationLevel?: "default" | "all" | "mentions" | "none" | null;
+  /** Channel announcements (channel_announcement_v0): boolean hint on list rows (`hasAnnouncement`), stored id on `channel:updated`, resolved object on single-row read/PATCH. */
+  hasAnnouncement?: boolean;
+  announcementArtifactId?: string | null;
+  announcement?: ChannelAnnouncement | null;
   createdAt: string;
   // NOTE: `lastMessageAt` deliberately does NOT live here. It is high-frequency
   // (bumped on EVERY inbound message) and storing it on the channel identity
@@ -93,7 +102,6 @@ export interface Channel extends ExternalFreezeFields {
     invitedUserId: string;
     status: "pending";
   }>;
-  jointBillingLocked?: boolean | null;
   /**
    * The channel has a Guest or an open external invite (#wg-rbac:#16, server
    * #12190). Sent only to non-guest members of the channel's own Server and
@@ -101,18 +109,13 @@ export interface Channel extends ExternalFreezeFields {
    * keeps the value the row had (patchChannel merges).
    */
   hasExternalRelation?: boolean;
-  /** Contract v0.3 §18.8: grace deadline while over the free-server cap; null otherwise. */
-  jointOverLimitGraceEndsAt?: string | null;
   conversionState?: ChannelConversionState;
   // Rolling API compatibility; conversion readers use the shared state adapter.
   conversionCommand?: ChannelConversionCommandView | null;
   conversionJob?: ChannelConversionJobView | null;
   // Channel membership
   joined?: boolean;
-  channelRole?: ChannelRole | null;
-  channelAdminBasis?: ChannelAdminBasis;
-  channelCapabilities?: Partial<Record<ServerCapability, boolean>>;
-  channelAuthorityRevision?: number | null;
+  // The viewer's own authority (channelCapabilities, ...) is per viewer: channelAuthorityStore, never this row.
   activityMuted?: boolean;
   muteFromSeq?: string | number | null;
   activityMuteSupported?: boolean;
@@ -135,8 +138,10 @@ export interface Channel extends ExternalFreezeFields {
    * target or browse view shows it. Absent or null: not a Lounge.
    */
   loungeAgentId?: string | null;
-  /** Agent Lounge v0: from POST /agents/:id/lounge; false = may read, not post. Absent = may post. */
+  /** Agent Lounge v0: from GET / POST /agents/:id/lounge; false = may read, not post. Absent = may post. */
   canPost?: boolean;
+  /** Agent Lounge v0: from GET / POST /agents/:id/lounge, as `AgentLoungeSummary.listed`. Absent from an older server. */
+  listed?: boolean;
   /** Agent Lounge v0, on an agent DM row of GET /channels/dm: that agent's Lounge, present only once it exists. */
   lounge?: AgentLoungeSummary;
 }
@@ -144,22 +149,34 @@ export interface Channel extends ExternalFreezeFields {
 /** The Lounge an agent DM row carries (GET /channels/dm, Agent Lounge v0). */
 export interface AgentLoungeSummary {
   channelId: string;
+  /** Whether this person is a member of it: today whoever posted there, nobody once the server ends people's membership. The web lists by `listed`, not by this. */
   joined: boolean;
-  unreadCount: number;
+  /** Whether the sidebar lists it: they follow a thread there, or are a member. Absent from an older server, where `joined` decides it (isAgentLoungeListed). */
+  listed?: boolean;
+  /** With `listed`: unread in the threads they follow there (and, while still a member, in the Lounge's channel itself), and how many of those mention them. A snapshot, shown until the client has those threads live (agentLoungeUnread). An older server sends neither: the unread summary has the Lounge's unread, by its channel id. */
+  unreadCount?: number;
   mentionCount?: number;
 }
 
-/** POST /agents/:agentId/lounge: the agent's Lounge, opened (made the first time). */
+/**
+ * GET / POST /agents/:agentId/lounge: the agent's Lounge (POST opens it,
+ * making it the first time; GET only finds it).
+ */
 export interface AgentLoungeOpenResult {
   channel: Channel;
   joined: boolean;
   canPost: boolean;
+  /** Whether your sidebar lists it (as AgentLoungeSummary.listed). Absent from older Servers. */
+  listed?: boolean;
+  /** As AgentLoungeSummary's. Absent from older Servers. */
+  unreadCount?: number;
+  mentionCount?: number;
 }
 
 /** Shape returned by the API (type may be missing for legacy data). The API
  *  still carries `lastMessageAt` per channel; we split it into the activity
  *  slice on load rather than storing it on the `Channel` identity object. */
-export type ApiChannel = Omit<Channel, "type"> & {
+export type ApiChannel = Omit<Channel, "type"> & ChannelAuthorityWireFields & {
   type?: string;
   lastMessageAt?: string | null;
   /** #632 exit 1 — on the wire from every authority exit. Consumed by the
@@ -180,6 +197,7 @@ const ensureChannelGeneration = new Map<string, number>();
 const openAgentDmInFlight = new Map<string, Promise<Channel>>();
 const openUserDmInFlight = new Map<string, Promise<Channel>>();
 const openLoungeInFlight = new Map<string, Promise<AgentLoungeOpenResult>>();
+const findLoungeInFlight = new Map<string, Promise<AgentLoungeOpenResult | null>>();
 
 function reduceChannelWithTrace(
   state: ChannelState,
@@ -205,6 +223,9 @@ interface ChannelState {
   dmChannels: Channel[];
   /** Agent Lounges (Agent Lounge v0), kept apart from `channels`: see `Channel.loungeAgentId`. */
   loungeChannels: Channel[];
+  dmlessLounges: DmlessLounge[]; // Agent Lounge v0: Lounges of agents this person has no DM with (the DM list's `lounges`)
+  loungeFollowedAt?: Record<string, number>; // see ChannelDomainState
+  dmListAnswer?: { seq: number; namesLounges: boolean }; // see ChannelDomainState
   /** Per-channel last-message timestamp, separated from the channel identity
    *  objects so an activity bump never churns the `channels`/`dmChannels`
    *  array references. Only recency-sorting consumers subscribe this. */
@@ -242,8 +263,6 @@ interface ChannelState {
   cancelChannelConversionJob: (jobId: string, commandId?: string) => Promise<{ conversionState?: ChannelConversionState; channel?: ApiChannel; conversionJob: NonNullable<Channel["conversionJob"]>; conversionCommand?: Channel["conversionCommand"] }>;
   deleteChannel: (channelId: string) => Promise<void>;
   disconnectJointChannel: (channelId: string) => Promise<void>;
-  resendJointChannelInvite: (channelId: string) => Promise<{ resentCount: number }>;
-  inviteJointChannelServer: (channelId: string, input: { targetServerSlug: string; invitedPeople: string[]; sameAdmin?: boolean }) => Promise<Channel>;
   setActivityMuteState: (channelId: string, state: { activityMuted: boolean; muteFromSeq: string | number | null; activityMuteSupported?: boolean; prefsVersion?: number }) => void;
   setMessageDisplayPrefsState: (channelId: string, prefs: { collapseLongMessages: boolean; prefsVersion?: number }) => void;
   archiveChannel: (channelId: string) => Promise<Channel>;
@@ -252,6 +271,12 @@ interface ChannelState {
   openUserDM: (userId: string) => Promise<Channel>;
   /** Agent Lounge v0: open the agent's Lounge (the server makes it the first time). */
   openLounge: (agentId: string) => Promise<AgentLoungeOpenResult>;
+  /**
+   * Agent Lounge v0: find the agent's Lounge without making one (GET; what
+   * following a `lounge:@agent` ref does). Null: the agent has none, or the
+   * reader can't see it (404 agent_lounge_not_found). Other failures throw.
+   */
+  findLounge: (agentId: string) => Promise<AgentLoungeOpenResult | null>;
   joinChannel: (channelId: string, source?: ChannelJoinSource) => Promise<boolean>;
   leaveChannel: (channelId: string) => Promise<void>;
 }
@@ -261,10 +286,28 @@ interface ChannelState {
 // channelDomain plus focused store/browser smoke tests; mutating each callback
 // wrapper here only duplicates the reducer oracle and produces equivalent
 // blind spots for RPC plumbing.
+/** Keep a GET / POST /agents/:id/lounge answer in the Lounge slice. Its room is joined where it is opened (useOpenLoungeRoom). */
+function keepLounge(agentId: string, data: unknown, event: "open-lounge" | "find-lounge"): AgentLoungeOpenResult {
+  const apiChannel = loungeAnswerChannel(agentId, data);
+  useChannelStore.setState((state) => reduceChannelWithTrace(
+    state,
+    event,
+    apiChannel.id,
+    (current) => patchChannel(current, apiChannel),
+  ));
+  const channel = findStoredChannel(useChannelStore.getState(), apiChannel.id) ?? toChannel(apiChannel);
+  return {
+    channel,
+    joined: channel.joined === true,
+    canPost: channel.canPost !== false,
+  };
+}
+
 export const useChannelStore = create<ChannelState>((set, get) => ({
   channels: [],
   dmChannels: [],
   loungeChannels: [],
+  dmlessLounges: [],
   channelActivity: {},
   channelLocalMembership: {},
   channelPatchStamps: {},
@@ -293,6 +336,8 @@ export const useChannelStore = create<ChannelState>((set, get) => ({
         // #632 C1: fold this authority response through the single adapter —
         // raw response, after the epoch/identity check, before the domain reducer.
         consumeReadStateSnapshotRows(serverId, apiChannels.map((c) => ({ scopeId: c.id, readState: c.readState })), { ledgerGenerationAtRequest: readLedgerGeneration });
+        writeChannelAuthorityAnswers(apiChannels, requestSeq); // the viewer's authority, as of the request's start
+        for (const channel of apiChannels) rememberChannelServer(channel.id, serverId);
         set((state) => reduceChannelWithTrace(
           state,
           "hydrate",
@@ -315,18 +360,20 @@ export const useChannelStore = create<ChannelState>((set, get) => ({
     const readLedgerGeneration = getReadStateLedgerGeneration();
     if (!serverId) return;
     return coalesce(`dm-channels:${serverId}:${epoch}`, async () => {
+      const requestSeq = nextPatchSeq(); // a thread followed in a Lounge after this is newer than the answer
       try {
-        const { data } = await api.get("/channels/dm");
+        const { data } = await api.get("/channels/dm", DM_LIST_REQUEST);
         if (useServerStore.getState().serverEpoch !== epoch) return;
-        const apiDms = data as ApiChannel[];
+        const { dms: apiDms, lounges } = readDmListAnswer(data);
         // #632 C1: fold this authority response through the single adapter —
         // raw response, after the epoch/identity check, before the domain reducer.
         consumeReadStateSnapshotRows(serverId, apiDms.map((c) => ({ scopeId: c.id, readState: c.readState })), { ledgerGenerationAtRequest: readLedgerGeneration });
+        for (const dm of apiDms) rememberChannelServer(dm.id, serverId);
         set((state) => reduceChannelWithTrace(
           state,
           "hydrate:dm",
           "dm-list",
-          (current) => ({ ...hydrateDmChannels(current, apiDms), dmsLoading: false }),
+          (current) => ({ ...hydrateDmChannels(current, apiDms, lounges, requestSeq), dmsLoading: false }),
         ));
       } catch (err) {
         console.error("Failed to load DM channels:", err);
@@ -360,9 +407,11 @@ export const useChannelStore = create<ChannelState>((set, get) => ({
         const reason = opts?.reason ?? (opts?.refresh ? "refresh" : "ensure");
         const { data } = await api.get(`/channels/${channelId}`, channelDetailRequestConfig(reason));
         if (useServerStore.getState().serverEpoch !== epoch) return null;
+        const apiChannel = data as ApiChannel;
+        rememberChannelServer(apiChannel.id, serverId);
+        writeChannelAuthorityAnswers([apiChannel], observedSeq); // as of the request's start: a newer one stored wins
         if (superseded()) return currentRow();
         noteChannelOpenResult(channelId, null);
-        const apiChannel = data as ApiChannel;
         // Opening it next loads its read receipts from this same endpoint:
         // hand over this answer. A thread joins its room only when it opens,
         // so its receipts are loaded then.
@@ -389,6 +438,7 @@ export const useChannelStore = create<ChannelState>((set, get) => ({
         // Activity's kept rows). Only the row this request was about: one
         // patched in meanwhile (re-added, `channel:updated`) is newer than
         // the 404. Not listed (a non-member's room-wide event): nothing to do.
+        // refusal-ok: status only: the channel's neutral 404.
         if (opts?.refresh && isAxiosError(err) && err.response?.status === 404
           && useServerStore.getState().serverEpoch === epoch && !superseded()) {
           set((state) => {
@@ -432,8 +482,9 @@ export const useChannelStore = create<ChannelState>((set, get) => ({
       const readLedgerGeneration = getReadStateLedgerGeneration();
       const requestEpoch = useServerStore.getState().serverEpoch;
       const requestServerId = useServerStore.getState().current?.id ?? null;
-      const { data } = await api.get("/channels/dm");
-      const apiDms = data as ApiChannel[];
+      const requestSeq = nextPatchSeq();
+      const { data } = await api.get("/channels/dm", DM_LIST_REQUEST);
+      const { dms: apiDms, lounges } = readDmListAnswer(data);
       // #632 C1: re-verify the request's epoch/server identity and bail out
       // entirely — a late response from a superseded server must produce ZERO
       // writes, and that includes the DOMAIN store, not just the read-state
@@ -455,7 +506,7 @@ export const useChannelStore = create<ChannelState>((set, get) => ({
         "hydrate:dm",
         "dm-list",
         // The whole list is in, as from loadDMChannels: the DM section is loaded.
-        (current) => ({ ...hydrateDmChannels({ ...current, dmChannels: [] }, apiDms), dmsLoading: false }),
+        (current) => ({ ...hydrateDmChannels({ ...current, dmChannels: [] }, apiDms, lounges, requestSeq), dmsLoading: false }),
       ));
     } catch (err) {
       console.error("Failed to refresh DM channels:", err);
@@ -683,24 +734,6 @@ export const useChannelStore = create<ChannelState>((set, get) => ({
     ));
   },
 
-  resendJointChannelInvite: async (channelId) => {
-    const { data } = await api.post(`/channels/${channelId}/joint-invite/resend`);
-    return data as { resentCount: number };
-  },
-
-  inviteJointChannelServer: async (channelId, input) => {
-    const { data } = await api.post(`/channels/${channelId}/joint-invites`, input);
-    const apiChannel = data as ApiChannel;
-    const updated = toChannel(apiChannel);
-    set((state) => reduceChannelWithTrace(
-      state,
-      "invite-joint-server",
-      channelId,
-      (current) => patchChannel(current, apiChannel),
-    ));
-    return updated;
-  },
-
   archiveChannel: async (channelId) => {
     const { data } = await api.post(`/channels/${channelId}/archive`);
     const apiChannel = data as ApiChannel;
@@ -783,44 +816,20 @@ export const useChannelStore = create<ChannelState>((set, get) => ({
     return request;
   },
 
-  openLounge: (agentId) => {
-    const requestKey = `${useServerStore.getState().current?.id ?? "no-server"}:${agentId}`;
-    const pending = openLoungeInFlight.get(requestKey);
-    if (pending) return pending;
+  openLounge: (agentId) => singleFlight(openLoungeInFlight, `${useServerStore.getState().current?.id ?? "no-server"}:${agentId}`, async () => {
+    const { data } = await api.post(`/agents/${agentId}/lounge`);
+    return keepLounge(agentId, data, "open-lounge");
+  }),
 
-    const request = (async () => {
-      try {
-        const { data } = await api.post(`/agents/${agentId}/lounge`);
-        const payload = data as { channel: ApiChannel; joined?: boolean; canPost?: boolean };
-        // The answer's own `joined` / `canPost` win over the row's; the row
-        // always lands in the Lounge slice, even from a server that left
-        // `loungeAgentId` off it.
-        const apiChannel: ApiChannel = {
-          ...payload.channel,
-          loungeAgentId: payload.channel.loungeAgentId ?? agentId,
-          ...(typeof payload.joined === "boolean" ? { joined: payload.joined } : {}),
-          ...(typeof payload.canPost === "boolean" ? { canPost: payload.canPost } : {}),
-        };
-        set((state) => reduceChannelWithTrace(
-          state,
-          "open-lounge",
-          apiChannel.id,
-          (current) => patchChannel(current, apiChannel),
-        ));
-        joinRealtimeChannel(apiChannel.id);
-        const channel = findStoredChannel(get(), apiChannel.id) ?? toChannel(apiChannel);
-        return {
-          channel,
-          joined: channel.joined === true,
-          canPost: channel.canPost !== false,
-        };
-      } finally {
-        openLoungeInFlight.delete(requestKey);
-      }
-    })();
-    openLoungeInFlight.set(requestKey, request);
-    return request;
-  },
+  findLounge: (agentId) => singleFlight(findLoungeInFlight, `${useServerStore.getState().current?.id ?? "no-server"}:${agentId}`, async () => {
+    try {
+      const { data } = await api.get(`/agents/${agentId}/lounge`);
+      return keepLounge(agentId, data, "find-lounge");
+    } catch (error) {
+      if (isAgentLoungeNotFound(error)) return null;
+      throw error;
+    }
+  }),
 
   joinChannel: (channelId, source) => channelJoiner.join(channelId, source),
 
@@ -852,6 +861,6 @@ const channelJoiner = joinChannelOnce({
 // Reset all server-scoped state when the user switches servers.
 registerServerReset(() => channelJoiner.reset());
 registerServerReset(() =>
-  useChannelStore.setState({ channels: [], dmChannels: [], loungeChannels: [], channelActivity: {}, channelLocalMembership: {}, channelPatchStamps: {}, joiningChannelIds: {}, loading: true, dmsLoading: true })
+  useChannelStore.setState({ channels: [], dmChannels: [], loungeChannels: [], dmlessLounges: [], loungeFollowedAt: {}, dmListAnswer: undefined, channelActivity: {}, channelLocalMembership: {}, channelPatchStamps: {}, joiningChannelIds: {}, loading: true, dmsLoading: true })
 );
 // Stryker restore all

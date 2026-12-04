@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { formatRaftChannelTaskRef, formatRaftDmTaskRef } from "@botiverse/raft-shared";
+import { formatRaftChannelTaskRef, formatRaftDmTaskRef, formatRaftLoungeTaskRef } from "@botiverse/raft-shared";
 
 import { getDb } from "../db/index";
 import { channels, jointChannels, jointChannelServers, messages, tasks, threadFollows } from "../db/schema";
@@ -184,14 +184,17 @@ function truncate(text: string, max: number): string {
 
 /**
  * The row of an admitted candidate. `parent` is the person's local face of the
- * channel holding it; `dmPeerName` names the DM peer when that is a DM.
+ * channel holding it; `dmPeerName` names the DM peer when that is a DM,
+ * `loungeAgentName` the agent when it is an Agent Lounge.
  */
 export function formatForwardConversationTarget(
   candidate: ForwardConversationCandidate,
   parent: { id: string; name: string; type: ForwardConversationParentType },
   dmPeerName: string | null,
+  /** The parent is an Agent Lounge: its agent's current name (`lounge:@agent`). */
+  loungeAgentName: string | null = null,
 ): ForwardConversationTarget {
-  const parentLabel = parent.type === "dm" ? `dm:@${dmPeerName ?? parent.name}` : `#${parent.name}`;
+  const parentLabel = parent.type === "dm" ? `dm:@${dmPeerName ?? parent.name}` : loungeAgentName ? `lounge:@${loungeAgentName}` : `#${parent.name}`;
   const base = {
     channelType: candidate.type,
     id: candidate.channelId,
@@ -211,7 +214,7 @@ export function formatForwardConversationTarget(
     const taskTitle = candidate.taskTitle ?? "";
     const ref = parent.type === "dm"
       ? formatRaftDmTaskRef(dmPeerName ?? parent.name, taskNumber)
-      : formatRaftChannelTaskRef(parent.name, taskNumber);
+      : loungeAgentName ? formatRaftLoungeTaskRef(loungeAgentName, taskNumber) : formatRaftChannelTaskRef(parent.name, taskNumber);
     return { ...base, type: "task", title: `${ref} ${truncate(taskTitle, TITLE_TEXT_MAX)}`, taskNumber, taskTitle };
   }
   const line = firstLine(candidate.parentMessageContent ?? "");

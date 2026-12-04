@@ -1,4 +1,4 @@
-import { Button, ListRowGroup, TextLink } from "@botiverse/raft-ui";
+import { Button, ListRowGroup, TextLink, helperText } from "@botiverse/raft-ui";
 import { MonitorSmartphone } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
@@ -18,6 +18,8 @@ import SectionHeader from "../../../components/ui/SectionHeader";
 import { useAppNavigate } from "../../../hooks/useAppNavigate";
 import { useTimeFormatter } from "../../../hooks/useTimeFormatter";
 import { formatRelativeTime } from "../../../utils/relativeTime";
+import { useDisconnectPreview } from "../../../components/auth/useDisconnectPreview";
+import { fetchSignedInDisconnectPreview } from "../../../components/auth/disconnectPreviewApi";
 import { listMySessions, revokeMyOtherSessions, revokeMySession } from "./mySessionsApi";
 import type { MySession, MySessionCascade, MySessionList, MySessionRevokeReason } from "./mySessionsApi";
 import { SignedInDeviceRow } from "./SignedInDeviceRow";
@@ -72,7 +74,7 @@ export function SignedInDevicesSection({ passwordConfigured }: { passwordConfigu
       if (!cancelled) setLoad({ list: next, loadFailed: false });
     }, (err: unknown) => {
       if (cancelled) return;
-      // A failed re-read keeps the rows on screen.
+      // A failed re-read keeps the rows on screen. refusal-ok: the feature off is the route's codeless 404.
       const gone = secondFactorFailureOf(err).status === 404;
       setLoad((current) => (gone ? { list: null, loadFailed: false } : { ...current, loadFailed: true }));
     });
@@ -86,6 +88,16 @@ export function SignedInDevicesSection({ passwordConfigured }: { passwordConfigu
   const openSignOutOthers = useCallback(() => setTarget({ scope: "others" }), []);
   const closeSignOut = useCallback(() => setTarget(null), []);
   const openComputers = useCallback(() => nav.toComputers(), [nav]);
+
+  // What `lost_device` would disconnect for the open dialog, named; read only when the list counts a Computer (agent keys are not named).
+  const targetReach = target?.scope === "one" ? target.session.lostDeviceReach : target ? list?.othersLostDeviceReach : undefined;
+  const previewKey = targetReach && targetReach.computers > 0
+    ? (target?.scope === "one" ? `one:${target.session.id}` : "others")
+    : null;
+  const loadPreview = useCallback(() => fetchSignedInDisconnectPreview(target?.scope === "one"
+    ? { action: "lost_device_one", familyId: target.session.id }
+    : { action: "lost_device_others" }), [target]);
+  const preview = useDisconnectPreview(previewKey, loadPreview);
 
   /** The password dialog over the choice; resolves true once this sign-in re-authenticated. */
   const askReauth = useCallback(() => new Promise<boolean>((resolve) => {
@@ -159,11 +171,13 @@ export function SignedInDevicesSection({ passwordConfigured }: { passwordConfigu
     } catch (err) {
       // Closed "Verify it's you" or the password: nothing happened; the choice stays open.
       if (isSecondFactorStepUpCancelled(err) || err instanceof SignOutAbandoned) return;
-      const code = secondFactorFailureOf(err).code;
-      if (code !== "session_not_found" && code !== "current_session") {
-        throw new Error(formatMessage({ id: "settings.account.signedInDevices.failed" }));
+      const failure = secondFactorFailureOf(err);
+      // refusal-ok: a 404 is that sign-in gone meanwhile (signed out elsewhere, expired; one
+      // neutral 404, session_not_found only names it): the list catches up, nothing to say.
+      // Anything else says the server's sentence (current_session: use Sign out instead).
+      if (failure.status !== 404) {
+        throw new Error(failure.sentence ?? formatMessage({ id: "settings.account.signedInDevices.failed" }));
       }
-      // Gone meanwhile (signed out elsewhere, expired): the list catches up, nothing to say.
     }
     setTarget(null);
     reload();
@@ -197,6 +211,7 @@ export function SignedInDevicesSection({ passwordConfigured }: { passwordConfigu
           time: formatRelativeTime(session.lastActiveAt, locale) ?? "",
         })}
         reach={session.lostDeviceReach}
+        preview={preview}
         onCommit={commit}
         onClose={closeSignOut}
       />
@@ -213,6 +228,7 @@ export function SignedInDevicesSection({ passwordConfigured }: { passwordConfigu
             : "settings.account.signedInDevices.signOutAllTitleQuestion",
         })}
         reach={reach}
+        preview={preview}
         onCommit={commit}
         onClose={closeSignOut}
       />
@@ -221,6 +237,7 @@ export function SignedInDevicesSection({ passwordConfigured }: { passwordConfigu
         scope="leftovers"
         title={formatMessage({ id: "settings.account.signedInDevices.leftoversTitle" })}
         reach={reach}
+        preview={preview}
         onCommit={commit}
         onClose={closeSignOut}
       />
@@ -282,13 +299,13 @@ export function SignedInDevicesSection({ passwordConfigured }: { passwordConfigu
       {reauth ? (
         passwordConfigured === false ? (
           <NoPasswordDialog
-            description={formatMessage({ id: "settings.account.signedInDevices.reauthNoPassword" })}
+            description={helperText(formatMessage({ id: "settings.account.signedInDevices.reauthNoPassword" }), { why: "recovery", about: "signed-in device" })}
             onClose={reauthClosed}
             testId="signed-in-devices-reauth-dialog"
           />
         ) : (
           <ReauthDialog
-            description={formatMessage({ id: "settings.account.signedInDevices.reauthDescription" })}
+            description={helperText(formatMessage({ id: "settings.account.signedInDevices.reauthDescription" }), { why: "consequence", about: "verification" })}
             onVerified={reauthVerified}
             onClose={reauthClosed}
             testId="signed-in-devices-reauth-dialog"

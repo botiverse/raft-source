@@ -269,7 +269,7 @@ test("backstop: genuine refresh-token revocation still rejects within the wait b
 test("weak-network: a network error (no HTTP response) surfaces transiently — no rotation-wait hang, no auth status", async () => {
   // xxchan 6/17: logout is likely tied to weak/dropped network. A refresh that
   // fails with NO HTTP response (dropped connection / timeout) is NOT an auth
-  // rejection: isAuthErrorStatus(undefined) is false, so the coordinator must
+  // rejection: it carries no 401/403 status, so the coordinator must
   // skip the rotation-wait branch entirely and surface the error via its bounded
   // retries. It must (a) reject (transient — the auth policy then keeps the
   // session, see authVerdict.test.ts weak-network matrix), (b) carry no 401/403

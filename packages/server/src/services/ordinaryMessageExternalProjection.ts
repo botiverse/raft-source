@@ -59,6 +59,7 @@ export const ORDINARY_MESSAGE_PRODUCER_CLASSIFICATION = {
   "onboarding.owner_opener": "eligible",
   "onboarding.owner_artifact_reply": "eligible",
   "messages.forward_bundle": "excluded_action_metadata",
+  "agent_api.messages.forward_bundle": "excluded_action_metadata",
   "messages.create": "conditional_task",
   "channels.first_thread_reply": "eligible",
   // A card message (RFC 082) too: classify() lets a message card's metadata

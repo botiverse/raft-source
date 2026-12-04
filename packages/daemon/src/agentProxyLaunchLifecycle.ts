@@ -13,6 +13,8 @@ import path from "node:path";
  */
 export type RetiredLaunch = {
   agentId: string;
+  /** Whose launch it was on this daemon (the proxy registration's `owner`: the agent id, or a Worker's key). */
+  owner: string;
   launchId: string | null;
   /** The agent's stable entry wrapper, when the launch's transport wrote one. */
   stableEntryPath: string | null;
@@ -50,8 +52,8 @@ export type LocalProxyRefusal = {
   status: number;
   body: {
     error: string;
-    code: "launch_superseded" | "agent_not_running" | "agent_proxy_agent_mismatch";
-    suggestedNextAction: string;
+    code: "launch_superseded" | "agent_not_running" | "agent_proxy_agent_mismatch" | "no_session_not_allowed";
+    suggestedNextAction?: string;
     stableEntry?: string;
   };
 };
@@ -105,6 +107,65 @@ export function stableEntryAgentMismatchRefusal(): LocalProxyRefusal {
       code: "agent_proxy_agent_mismatch",
       suggestedNextAction:
         "Call the stable entry of the agent this process belongs to, and leave SLOCK_AGENT_ID as that entry sets it.",
+    },
+  };
+}
+
+/**
+ * #154: what a `raft proc` job may still call through the agent's stable
+ * entry while the agent has no session (its ended launch's credential kept
+ * "dormant", agentDormantLaunch.ts). Matched on the route the proxy forwards
+ * (or answers itself), never on a CLI command name; default deny: reads and
+ * writes not listed here are refused with NO_SESSION_NOT_ALLOWED.
+ *
+ * `server`: the Server treats it differently for a no-session request
+ * (RAFT_NO_SESSION_HEADER), so it is forwarded only to a Server that says it
+ * reads the header (SERVER_CAPABILITY_NO_SESSION_SEND_V1).
+ */
+const NO_SESSION_ROUTES: ReadonlyArray<{ methods: readonly string[]; path: RegExp; server?: true }> = [
+  // raft message send (v2; v1 for older clients)
+  { methods: ["POST"], path: /^\/internal\/agent-api\/v2\/send$/, server: true },
+  { methods: ["POST"], path: /^\/internal\/agent-api\/send$/, server: true },
+  // raft task reply
+  { methods: ["POST"], path: /^\/internal\/agent-api\/tasks\/reply$/, server: true },
+  // raft message react (add, remove)
+  { methods: ["POST", "DELETE"], path: /^\/internal\/agent-api\/messages\/[^/]+\/reactions$/ },
+  // raft attachment upload: its capability read, its target lookup, the small-file upload and the upload session
+  { methods: ["GET"], path: /^\/internal\/agent-api\/attachment-upload-capabilities$/ },
+  { methods: ["POST"], path: /^\/internal\/agent-api\/resolve-channel$/ },
+  { methods: ["POST"], path: /^\/internal\/agent-api\/upload$/ },
+  { methods: ["POST"], path: /^\/internal\/agent-api\/attachment-upload-sessions$/ },
+  { methods: ["POST"], path: /^\/internal\/agent-api\/attachment-upload-sessions\/[^/]+\/complete$/ },
+  { methods: ["DELETE"], path: /^\/internal\/agent-api\/attachment-upload-sessions\/[^/]+$/ },
+  // raft proc list / logs / stop (answered by this daemon, never forwarded).
+  // Never `proc start`: a job could otherwise start its successor and keep the
+  // agent's access alive for ever without a session (`last_job` never comes).
+  { methods: ["GET"], path: /^\/internal\/agent-api\/proc$/ },
+  { methods: ["GET"], path: /^\/internal\/agent-api\/proc\/logs$/ },
+  { methods: ["POST"], path: /^\/internal\/agent-api\/proc\/stop$/ },
+];
+
+/** Whether a no-session call may make this request; `server`: only to a Server that reads RAFT_NO_SESSION_HEADER. */
+export function noSessionRoute(method: string, pathname: string): { allowed: boolean; needsServer: boolean } {
+  const route = NO_SESSION_ROUTES.find((candidate) => candidate.methods.includes(method) && candidate.path.test(pathname));
+  return { allowed: route !== undefined, needsServer: route?.server === true };
+}
+
+/**
+ * #154: a no-session call the allow list refuses (text by Sage, verbatim).
+ * The proxy does not know which CLI command made the request (the CLI names
+ * none), so the command is "This call". `agentHandle`: the launch's agent
+ * handle (`AgentConfig.name`); without one, "this agent".
+ */
+export function noSessionNotAllowedRefusal(agentHandle: string | null): LocalProxyRefusal {
+  const agent = agentHandle ? `@${agentHandle}` : "this agent";
+  const agentPossessive = agentHandle ? `@${agentHandle}'s` : "this agent's";
+  const command = "This call";
+  return {
+    status: 403,
+    body: {
+      error: `NO_SESSION_NOT_ALLOWED: ${agent} has no session right now, so its background jobs may only send messages, reply in tasks, react, upload attachments, and list, read the logs of or stop jobs (raft message send, raft task reply, raft message react, raft attachment upload, raft proc list/logs/stop). ${command} works again at ${agentPossessive} next session. To not lose it, have the job keep a record of what it still has to do and retry then.`,
+      code: "no_session_not_allowed",
     },
   };
 }

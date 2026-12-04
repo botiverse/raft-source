@@ -4,8 +4,8 @@ import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import { useIntl } from "react-intl";
 import { Pencil, X, Lock, SquareTerminal } from "lucide-react";
 import { useLocation } from "react-router-dom";
-import { SIDEBAR_TAB_QUERY_PARAM, useAppNavigate } from "../../hooks/useAppNavigate";
-import { AGENT_USAGE_FEATURE_FLAG_KEY, getRuntimeDisplayName, isExternalAgentRuntime, runtimeHasSubagents, parseRaftPermalink, isAdminOrOwner } from "@botiverse/raft-shared";
+import { AGENT_EDIT_RUNTIME_QUERY_PARAM, SIDEBAR_TAB_QUERY_PARAM, useAppNavigate } from "../../hooks/useAppNavigate";
+import { WORKER_V1_FEATURE_FLAG_KEY, getRuntimeDisplayName, isExternalAgentRuntime, runtimeHasSubagents, parseRaftPermalink, isAdminOrOwner } from "@botiverse/raft-shared";
 import type { ExternalAgentDiagnosticsView, ReminderSummary } from "@botiverse/raft-shared";
 import { formatRuntimeLabelWithStatus } from "../../utils/runtimeAvailabilityLabel";
 import { useRuntimeDeprecatedHere } from "../../hooks/useServerRuntimeCatalog";
@@ -302,7 +302,12 @@ export function AgentDetailPanel({ agent, onClose, onBack, onOpenProfile, activi
     }
   }, [agent.deletedAt, showDeleteConfirm]);
 
-  const agentUsagePanelEnabled = useServerFeatureFlag(AGENT_USAGE_FEATURE_FLAG_KEY).enabled;
+  // Worker v1: an agent on a Computer can hand conversations to Workers; an external one never has any.
+  const workersOn = useServerFeatureFlag(WORKER_V1_FEATURE_FLAG_KEY).enabled && !isExternalAgentRuntime(agent.runtime);
+  const workersPanel = useMemo(
+    () => (workersOn ? { parentHandle: agent.name, canStop: canControlAgentRuntime && !agent.deletedAt, computerOffline } : undefined),
+    [agent.deletedAt, agent.name, canControlAgentRuntime, computerOffline, workersOn],
+  );
   const visibleAgentTabs = useMemo(
     () => AGENT_TABS.filter((tab) => {
       // App-managed bots are identities, not runtimes: no activity feed,
@@ -312,11 +317,9 @@ export function AgentDetailPanel({ agent, onClose, onBack, onOpenProfile, activi
       // An archived agent keeps its profile and a read-only workspace.
       if (agent.deletedAt) return tab === "profile" || (tab === "workspace" && canViewPrivateAgentSurfaces);
       if (PUBLIC_AGENT_TABS.has(tab)) return true;
-      // Usage (#proj-o11y:#36): only behind its flag, for whoever sees Activity.
-      if (tab === "usage" && !agentUsagePanelEnabled) return false;
       return canViewPrivateAgentSurfaces;
     }),
-    [agent.deletedAt, agent.managedByAppInstallId, agentUsagePanelEnabled, canViewPrivateAgentSurfaces],
+    [agent.deletedAt, agent.managedByAppInstallId, canViewPrivateAgentSurfaces],
   );
   const visibleAgentTabItems = useMemo(
     () => AGENT_PANEL_TABS.filter((tab) => visibleAgentTabs.includes(tab.id)),
@@ -378,7 +381,19 @@ export function AgentDetailPanel({ agent, onClose, onBack, onOpenProfile, activi
     setActiveTab("profile");
     setRuntimeConfigOpenRequested(true);
   }, [setActiveTab]);
-  const consumeRuntimeConfigOpenRequest = useCallback(() => setRuntimeConfigOpenRequested(false), []);
+  // Change runtime from outside the profile (a retired runtime's notice in a
+  // DM) links here with `?editRuntime=1`: the editor opens once, for whoever
+  // may open it, and the link's parameter goes.
+  const editRuntimeLinked = canOpenModelSettings && searchParams.get(AGENT_EDIT_RUNTIME_QUERY_PARAM) === "1";
+  const consumeRuntimeConfigOpenRequest = useCallback(() => {
+    setRuntimeConfigOpenRequested(false);
+    setSearchParams((prev) => {
+      if (!prev.has(AGENT_EDIT_RUNTIME_QUERY_PARAM)) return prev;
+      const next = new URLSearchParams(prev);
+      next.delete(AGENT_EDIT_RUNTIME_QUERY_PARAM);
+      return next;
+    }, { replace: true });
+  }, [setSearchParams]);
   // The profile's now card says what the agent is doing, in place of the status chip (xxchan).
   const showRecentActivity = visibleAgentTabs.includes("activity") && !agent.deletedAt;
 
@@ -871,7 +886,7 @@ export function AgentDetailPanel({ agent, onClose, onBack, onOpenProfile, activi
             onOpenProfile={onOpenProfile}
             showOperationalInfo={!isBoundedPublicProjection}
             runtimeConfigEditorRef={runtimeConfigEditorRef}
-            openRuntimeConfigRequested={runtimeConfigOpenRequested}
+            openRuntimeConfigRequested={runtimeConfigOpenRequested || editRuntimeLinked}
             onRuntimeConfigOpenRequestHandled={consumeRuntimeConfigOpenRequest}
           />
 
@@ -939,7 +954,15 @@ export function AgentDetailPanel({ agent, onClose, onBack, onOpenProfile, activi
         <AgentWorkspace agentId={agent.id} compact={!!onClose} hosted={isExternalAgent} />
       ) : activeTab === "activity" ? (
         <div className="flex min-h-0 flex-1 flex-col bg-layer-canvas" data-testid="agent-activity-tab">
-          <AgentActivityLog key={agent.id} agentId={agent.id} machineId={agent.machineId} canStopSubagents={canStopSubagentsOf(agent, canControlAgentRuntime)} hasSubagents={runtimeHasSubagents(agent.runtime)} />
+          <AgentActivityLog
+            key={agent.id}
+            agentId={agent.id}
+            machineId={agent.machineId}
+            canStopSubagents={canStopSubagentsOf(agent, canControlAgentRuntime)}
+            hasSubagents={runtimeHasSubagents(agent.runtime)}
+            // Worker v1: the view titled Workers, with the agent's Workers (docs/contracts/worker-snapshot.md).
+            workers={workersPanel}
+          />
         </div>
       ) : activeTab === "usage" ? (
         <AgentUsageTab key={agent.id} agentId={agent.id} />

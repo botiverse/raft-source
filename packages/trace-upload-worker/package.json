@@ -15,7 +15,7 @@
   },
   "dependencies": {
     "@botiverse/raft-shared": "workspace:*",
-    "@oxc-node/core": "^0.1.6",
+    "@oxc-node/core": "^1.0.3",
     "scopedb": "0.4.0"
   },
   "devDependencies": {

@@ -6,6 +6,10 @@
 //   element's tag, the CSS selector Porthole recorded), then, for an element
 //   or a selection, the section it is in as the page outlines it (Porthole
 //   P152 `context`: ` · in "<headings joined by ›>"`, ` · region "<name>"`);
+//   then, for any comment the web wrote, the page the person was at (Porthole
+//   P155 `place`: ` · report.html#pricing`, the page left out where it is the
+//   comment's own file, ` · #pricing`), after the place or after `the whole
+//   artifact` (artifactCommentView);
 // - the text the anchor quotes, the Artifact's own (or, for an anchor format
 //   Raft doesn't know, the commenter's), shown as a quote under its own label.
 // Stored anchors are the web's (workspaceArtifacts.ts ArtifactCommentAnchor,
@@ -14,6 +18,7 @@
 
 import type { AgentApiArtifactCommentAnchor } from "../agentApiArtifactsContract";
 import { ARTIFACT_ANCHOR_CONTEXT_LIMITS, cleanArtifactAnchorContextText } from "../artifactAnchorContext";
+import { artifactCommentPlaceText, readArtifactCommentPlace } from "../artifactCommentPlace";
 import { AGENT_BODY_LINE_SEPARATOR, foldAgentOneLineText, quoteAgentOneLineText } from "../agentMessageText";
 import { ARTIFACT_PAGE_ANCHOR_NAME } from "../workspaceArtifacts";
 
@@ -21,12 +26,14 @@ import { ARTIFACT_PAGE_ANCHOR_NAME } from "../workspaceArtifacts";
 export const ARTIFACT_ANCHOR_TEXT_SHOWN = 60;
 /** A CSS selector longer than this (Porthole allows 1,000) is cut with `…`. */
 const SELECTOR_SHOWN = 200;
+/** The page and hash a comment was written at (Raft keeps a path of 2,048 and a hash of 256), cut with `…` past this, as a selector is. */
+const PAGE_SHOWN = 200;
 
 /** Which side wrote the quoted text: the Artifact's page, its file, or (an anchor format Raft doesn't know) the commenter. */
 export type ArtifactAnchorTextSource = "page" | "file" | "comment";
 
 export interface ArtifactAnchorView {
-  /** The place in the file, in Raft's words (`lines 12-14`, `element <h2> · selector #pricing > h2 · in "Pricing › Plans"`); null when the anchor names none. */
+  /** The place in the file, in Raft's words (`lines 12-14`, `element <h2> · selector #pricing > h2 · in "Pricing › Plans"`, then ` · report.html#pricing` where the page is known); null when the anchor names none. */
   where: string | null;
   /**
    * `where` as its ` · ` parts, then shorter: for an element or a selection,
@@ -269,6 +276,55 @@ export function artifactAnchorView(anchor: AgentApiArtifactCommentAnchor | null 
   }
   if (view.where === null && view.text.length === 0) return null;
   return view.whereSteps || view.where === null ? view : { ...view, whereSteps: [[view.where]] };
+}
+
+/** Where a comment on the whole Artifact, or on a whole file, is: before the page it was written at. */
+export const WHOLE_ARTIFACT = "the whole artifact";
+const WHOLE_FILE = "the whole file";
+
+/**
+ * The page and fragment a comment was written at (Porthole P155 `place`, the
+ * page's word), as one part of a place: the file then the hash
+ * (`report.html#pricing`), the file left out where it is the comment's own
+ * (`#pricing`; nothing without a hash: a name is never said twice in one
+ * line), on one line, cut at PAGE_SHOWN (`…`), and quoted as the page's words
+ * are where it could pass for more than one part (selectorPart's rule: a file
+ * name may hold ` · `, a quote mark or what can't be seen). Null for none.
+ */
+function pagePart(place: unknown, onPath: string | null): string | null {
+  const text = artifactCommentPlaceText(place, onPath);
+  if (text === null) return null;
+  const shown = cut(foldAgentOneLineText(text), PAGE_SHOWN);
+  return AMBIGUOUS_IN_PLACE.test(shown) ? quotedPageText(shown) : shown;
+}
+
+/**
+ * Where a comment is, as agents read it: on a file, its anchor's place
+ * (artifactAnchorView); then the page and fragment its writer was at as its
+ * own last ` · ` part (pagePart: at most PAGE_SHOWN characters, so a step of a
+ * shrinking line that keeps it stays bounded; a notice short of room gives it
+ * up as a trailing part). A comment with a page but no place in a file reads
+ * `the whole artifact · report.html` (`the whole file · #pricing` on its own
+ * file). Null when there is neither (one line, as before).
+ */
+export function artifactCommentView(
+  comment: { path: string | null; anchor?: AgentApiArtifactCommentAnchor | null; place?: unknown },
+  opts: { withSelector?: boolean } = {},
+): ArtifactAnchorView | null {
+  const view = comment.path ? artifactAnchorView(comment.anchor, opts) : null;
+  const page = pagePart(comment.place, comment.path);
+  if (page === null) return view;
+  if (view === null) {
+    const parts = [comment.path ? WHOLE_FILE : WHOLE_ARTIFACT, page];
+    return { where: parts.join(PART_SEPARATOR), whereSteps: [parts], text: [], textSource: "page" };
+  }
+  const steps = (view.whereSteps ?? [[]]).map((parts) => [...parts, page]);
+  return { ...view, where: steps[0]!.join(PART_SEPARATOR), whereSteps: steps };
+}
+
+/** Two comments' pages that are the same (none and none among them): a reply has its parent's. */
+export function sameArtifactCommentPlace(a: unknown, b: unknown): boolean {
+  return JSON.stringify(readArtifactCommentPlace(a)) === JSON.stringify(readArtifactCommentPlace(b));
 }
 
 /** Two anchors that point at the same place (a reply takes its parent's). */

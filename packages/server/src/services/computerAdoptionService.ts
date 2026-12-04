@@ -17,10 +17,17 @@
 // NULL RETURNING id` pattern is the concurrency guard — at most one caller
 // wins; the loser sees no row and returns `legacy_machine_key_migrated`.
 //
+// A migrated machine whose Computers were all revoked (say its attacher left
+// the server) is re-attached by an owner or admin with a session, selecting it
+// by id or roster identity, with a session or a migrate token they approved: a new Computer row on the same machine, so its
+// agents stay (`computer.reattached_after_revoke`; reattachAfterRevoke).
+//
 // Outcomes per §10.13:
 //   - 201  ok                            valid authority + adoption/resume
 //   - 401  legacy_key_invalid            unknown/wrong-server/malformed key
-//   - 409  legacy_machine_key_migrated   key matches but machine already migrated
+//   - 409  legacy_machine_key_migrated   key matches but machine already migrated; `reason`
+//                                        computer_revoked / attached_by_other, detail for a
+//                                        member's selection only (legacyMachineMigratedRefusal.ts)
 //   - 403  not_authorized                user not a member of the machine's server
 //   - 403  requires_admin                 member lacks registerMachines
 //   - 404  legacy_machine_not_found       daemon-id row absent from target Server
@@ -29,7 +36,7 @@
 // Raw key hygiene (§3.3.1): the raw `sk_machine_*` is read into memory once
 // for argon2.verify and discarded. NEVER persisted, NEVER logged.
 
-import { and, eq, isNull } from "drizzle-orm";
+import { and, desc, eq, isNull } from "drizzle-orm";
 import argon2 from "argon2";
 import { getDb, type DatabaseExecutor, type DatabaseTransaction } from "../db/index";
 import { computers, deviceLoginGrants, machines, servers, sessionFamilies } from "../db/schema";
@@ -46,6 +53,9 @@ import { recordIntegrationAuditEvent, serverAuditContextMetadata } from "./integ
 import { sanitizeClientName } from "./deviceAuthService";
 import { sendComputerKeyReplacedByOtherEmail, sendLegacyMachineMovedEmail } from "./emailService";
 import { computerNoticeRecipient } from "./computerNoticeRecipient";
+import { describeLegacyMachineMigratedRefusal, type LegacyMachineMigratedRefusal } from "./legacyMachineMigratedRefusal";
+import { isHandoverBoundGrant } from "./deviceLoginGrantService";
+import { clearWorkerRuntimesOnHolderChange } from "./computerSettingsService";
 
 export type AdoptLegacyResult =
   | {
@@ -72,9 +82,14 @@ export type AdoptLegacyResult =
     }
   | {
       ok: false;
+      code: "legacy_machine_key_migrated";
+      /** Why, and (for a member's selection only) the detail; legacyMachineMigratedRefusal.ts. */
+      refusal: LegacyMachineMigratedRefusal;
+    }
+  | {
+      ok: false;
       code:
         | "legacy_key_invalid"
-        | "legacy_machine_key_migrated"
         | "legacy_machine_not_found"
         | "not_authorized"
         | "requires_admin"
@@ -319,11 +334,14 @@ async function lockRedeemableMigrateGrant(
       serverId: deviceLoginGrants.serverId,
       approverUserId: deviceLoginGrants.approverUserId,
       expiresAt: deviceLoginGrants.expiresAt,
+      handoverId: deviceLoginGrants.handoverId,
+      handoverComputerId: deviceLoginGrants.handoverComputerId,
     })
     .from(deviceLoginGrants)
     .where(and(eq(deviceLoginGrants.id, grant.id), eq(deviceLoginGrants.attachTokenLookupHash, grant.tokenLookupHash)))
     .for("update");
-  if (!row || row.kind !== "computer_migrate") return "migrate_token_invalid";
+  // A grant bound to a handover (#599 PR B; either id set) is redeemed by handover accept only.
+  if (!row || row.kind !== "computer_migrate" || isHandoverBoundGrant(row)) return "migrate_token_invalid";
   if (row.status === "consumed") return "migrate_token_consumed";
   if (row.status !== "approved" || !row.expiresAt || row.expiresAt.getTime() <= Date.now()) return "migrate_token_expired";
   if (row.serverId !== expected.serverId || row.approverUserId !== expected.userId) return "migrate_token_invalid";
@@ -437,8 +455,85 @@ async function adoptMatchedLegacyMachine(input: {
   // adoption's commit, and that member is told (the route sends the notice).
   const machineAddedByUserId = matchedMachine.userId && matchedMachine.userId !== input.userId ? matchedMachine.userId : null;
 
+  // A fresh Computer row for the machine, with this call's key and issuer: a first adoption, or a re-attach after revoke.
+  const insertComputer = async (tx: DatabaseTransaction): Promise<string> => {
+    // Worker v1 step 2: a Computer re-attached by someone else (its connector changes) loses the runtimes
+    // turned on for its Workers. Its last connector: the latest Computer row's, else (never adopted) its registrant.
+    const [last] = await tx
+      .select({ attachedByUserId: computers.attachedByUserId })
+      .from(computers)
+      .where(eq(computers.machineId, matchedMachine.id))
+      .orderBy(desc(computers.createdAt))
+      .limit(1);
+    const lastConnector = last ? last.attachedByUserId : matchedMachine.userId;
+    if (lastConnector !== input.userId) {
+      await clearWorkerRuntimesOnHolderChange(tx, { serverId: matchedMachine.serverId, machineId: matchedMachine.id, reason: "connector_changed", actorUserId: input.userId });
+    }
+    const [row] = await tx
+      .insert(computers)
+      .values({
+        serverId: matchedMachine.serverId,
+        name: desiredName,
+        apiKeyHash: material.apiKeyHash,
+        apiKeyHmac: material.apiKeyHmac,
+        apiKeyPrefix: material.apiKeyPrefix,
+        attachedByUserId: input.userId,
+        machineId: matchedMachine.id,
+        keyIssuedBySessionFamilyId: input.deviceSessionFamilyId,
+        keyIssuedByWebSessionFamilyId: input.webSessionFamilyId,
+        keyIssuedByGrantId: input.grant?.id ?? null,
+      })
+      .returning({ id: computers.id });
+    return row.id;
+  };
+
+  /**
+   * A migrated machine whose Computers were all revoked (its attacher left the
+   * server, a revoke from the web, a detach): an owner or admin attaches a new
+   * Computer to the same machine, so its agents stay on it. With a session, or
+   * with a migrate token they approved (what `raft-computer setup` in a
+   * terminal uses; the role is the approver's, read under the fence). Nobody
+   * holds a key it could take over: every Computer of the machine is revoked.
+   * The legacy key stays retired (no second CAS, nothing to clear). A member
+   * without `registerMachines` still gets `migrated`. A machine with no
+   * Computer row at all (a stale migrated row) is not this case and stays
+   * `migrated`.
+   */
+  const reattachAfterRevoke = async (tx: DatabaseTransaction, canRegisterMachines: boolean, lockedRole: ServerRole): Promise<FencedAdoption> => {
+    if (!canRegisterMachines) return { kind: "migrated" };
+    // Serialize concurrent re-attaches of this machine, then re-read under the lock: one new Computer, not two.
+    await tx.select({ id: machines.id }).from(machines).where(eq(machines.id, matchedMachine.id)).for("update");
+    const linked = await tx
+      .select({ id: computers.id, revokedAt: computers.revokedAt })
+      .from(computers)
+      .where(eq(computers.machineId, matchedMachine.id));
+    if (linked.length === 0 || linked.some((computer) => computer.revokedAt === null)) return { kind: "migrated" };
+    const computerId = await insertComputer(tx);
+    await recordIntegrationAuditEvent({
+      serverId: matchedMachine.serverId,
+      eventType: "computer.reattached_after_revoke",
+      outcome: "success",
+      source: "cli",
+      actor: { type: "human", id: input.userId },
+      target: { type: "computer", id: computerId },
+      metadata: {
+        machineId: matchedMachine.id,
+        machineName: matchedMachine.name,
+        computerId,
+        computerName: desiredName,
+        via: input.grant ? "migrate_grant" : "session",
+        ...(input.grant ? { grantId: input.grant.id } : {}),
+        ...serverAuditContextMetadata({ actorRole: lockedRole }),
+      },
+    }, tx);
+    return { kind: "adopted", computerId, serverId: matchedMachine.serverId, resumed: false, clearLegacyAuthCache: false };
+  };
+
+  // The role read under the fence, for a refusal's `canReattach`.
+  let lockedCanRegisterMachines = false;
   const adoptInFence = async (tx: DatabaseTransaction, lockedRole: ServerRole): Promise<FencedAdoption> => {
     const canRegisterMachines = actorRoleHasServerCapability(lockedRole, "registerMachines");
+    lockedCanRegisterMachines = canRegisterMachines;
     if (!canRegisterMachines) {
       if (matchedMachine.userId !== input.userId) {
         return { kind: "requires_admin" };
@@ -481,7 +576,7 @@ async function adoptMatchedLegacyMachine(input: {
         .from(computers)
         .where(and(eq(computers.machineId, matchedMachine.id), isNull(computers.revokedAt)));
       if (!existing) {
-        return { kind: "migrated" };
+        return reattachAfterRevoke(tx, canRegisterMachines, lockedRole);
       }
       if (!mayRotate(existing)) {
         return { kind: "requires_admin" };
@@ -570,27 +665,16 @@ async function adoptMatchedLegacyMachine(input: {
         .then((rows) => rows.length > 0);
       if (rotated) {
         await recordAdoptionResumeRotation(tx, { userId: input.userId, actorRole: lockedRole, machineId: matchedMachine.id, computer: existing, computerName: desiredName });
+        // The key now held by someone else: its connector changed, so the runtimes turned on for its Workers go.
+        if ((await keyHolderUserId(tx, existing)) !== input.userId) {
+          await clearWorkerRuntimesOnHolderChange(tx, { serverId: matchedMachine.serverId, machineId: matchedMachine.id, reason: "connector_changed", actorUserId: input.userId });
+        }
         return { kind: "adopted", computerId: existing.id, serverId: existing.serverId, resumed: true, clearLegacyAuthCache: true, ...(await rotatedFrom(tx, existing)) };
       }
     }
 
-    const [row] = await tx
-      .insert(computers)
-      .values({
-        serverId: matchedMachine.serverId,
-        name: desiredName,
-        apiKeyHash: material.apiKeyHash,
-        apiKeyHmac: material.apiKeyHmac,
-        apiKeyPrefix: material.apiKeyPrefix,
-        attachedByUserId: input.userId,
-        machineId: matchedMachine.id,
-        keyIssuedBySessionFamilyId: input.deviceSessionFamilyId,
-        keyIssuedByWebSessionFamilyId: input.webSessionFamilyId,
-        keyIssuedByGrantId: input.grant?.id ?? null,
-      })
-      .returning({ id: computers.id });
-
-    return { kind: "adopted", computerId: row.id, serverId: matchedMachine.serverId, resumed: false, clearLegacyAuthCache: true };
+    const computerId = await insertComputer(tx);
+    return { kind: "adopted", computerId, serverId: matchedMachine.serverId, resumed: false, clearLegacyAuthCache: true };
   };
 
   let outcome: FencedAdoption;
@@ -658,7 +742,16 @@ async function adoptMatchedLegacyMachine(input: {
     return { ok: false, code: outcome.code };
   }
   if (outcome.kind === "migrated") {
-    return { ok: false, code: "legacy_machine_key_migrated" };
+    // Read after the fence: it only explains the refusal, nothing is decided on it.
+    const refusal = await describeLegacyMachineMigratedRefusal({
+      machine: matchedMachine,
+      callerUserId: input.userId,
+      // A roster / daemon-id selection (session or migrate grant) passed the membership fence; a raw key
+      // replay proves only possession of an old key and is told no names.
+      callerIsMember: input.rosterSelected,
+      callerCanRegisterMachines: lockedCanRegisterMachines,
+    });
+    return { ok: false, code: "legacy_machine_key_migrated", refusal };
   }
 
   // Same-action cache invalidation (§5.11.3): legacy key must fail on

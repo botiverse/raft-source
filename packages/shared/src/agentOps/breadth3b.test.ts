@@ -498,13 +498,13 @@ test("actions: prepare posts an existing card type and returns the CLI text", as
   assert.equal(outcome.ok && outcome.state, "prepared");
   if (outcome.ok) {
     assert.equal(outcome.data.idempotencyKey, generatedKey, "the generated key is returned so the caller can retry with it");
-    assert.equal(outcome.text, "Action card posted to #proj-sdk as message abcdef12-0000-4000-8000-000000000000 (short abcdef12). The human can click the action verb to commit.\n");
+    assert.equal(outcome.text, "Action card posted to #proj-sdk as message abcdef12-0000-4000-8000-000000000000 (short abcdef12).\nIt waits for a person to press its button; it then runs with their permissions.\nWhen it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.\nIt can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.\n");
     assert.deepEqual(outcome.next, {
       kind: "await_confirmation",
       command: `raft message read --target "#proj-sdk:abcdef12"`,
       args: { target: "#proj-sdk:abcdef12", messageId: "abcdef12-0000-4000-8000-000000000000" },
       operation: { name: "messages.read", args: { target: "#proj-sdk:abcdef12" } },
-      why: "A human must click the card to commit it. When it is executed (or fails), the outcome arrives as a reply in the card's thread that @mentions you; you do not need to poll.",
+      why: "A person must press the card's button. When it runs or fails, or expires unused, the outcome arrives as a reply in the card's thread that @mentions you; you do not need to poll.",
     });
   }
   // A card posted inside a thread has no thread of its own: the outcome reply lands in that thread.
@@ -514,7 +514,7 @@ test("actions: prepare posts an existing card type and returns the CLI text", as
     command: `raft message read --target "dm:@richard:1234abcd" --around abcdef12`,
     args: { target: "dm:@richard:1234abcd", around: "abcdef12-0000-4000-8000-000000000000", messageId: "abcdef12-0000-4000-8000-000000000000" },
     operation: { name: "messages.read", args: { target: "dm:@richard:1234abcd", around: "abcdef12-0000-4000-8000-000000000000" } },
-    why: "A human must click the card to commit it. When it is executed (or fails), the outcome arrives as a reply in this thread that @mentions you; you do not need to poll.",
+    why: "A person must press the card's button. When it runs or fails, or expires unused, the outcome arrives as a reply in this thread that @mentions you; you do not need to poll.",
   });
 });
 
@@ -567,7 +567,7 @@ test("actions: a plan:upgrade card has no outcome to wait for; a repeat points t
   assert.equal(formatAgentActionCardPosted("#proj-sdk", id, { type: "plan:upgrade" }), posted.ok ? posted.text : null);
   assert.equal(
     formatAgentActionCardPosted("#proj-sdk", id),
-    `Action card posted to #proj-sdk as message ${id} (short abcdef12). The human can click the action verb to commit.\n`,
+    `Action card posted to #proj-sdk as message ${id} (short abcdef12).\nIt waits for a person to press its button; it then runs with their permissions.\nWhen it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.\nIt can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.\n`,
   );
 });
 
@@ -597,7 +597,7 @@ test("actions: prepare sends a card type this version does not know; only a miss
   const sent = await prepareActionCard(api, { target: "#proj-sdk", action });
   assert.equal(sent.ok && sent.state, "prepared");
   assert.deepEqual((calls[0]?.body as { action?: unknown }).action, action, "the card as written");
-  assert.equal(sent.ok && sent.text, "Action card posted to #proj-sdk as message abcdef12-0000-4000-8000-000000000000 (short abcdef12). The human can click the action verb to commit.\n");
+  assert.equal(sent.ok && sent.text, "Action card posted to #proj-sdk as message abcdef12-0000-4000-8000-000000000000 (short abcdef12).\nIt waits for a person to press its button; it then runs with their permissions.\nWhen it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.\nIt can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.\n");
 
   for (const missing of [{ title: "no type" }, { type: "  " }, { type: 7 }]) {
     const refused = await prepareActionCard(api, { target: "#proj-sdk", action: missing } as never);
@@ -651,6 +651,29 @@ test("actions: a plan:upgrade refused in a shared channel tells the agent why an
     { hints: "tool" },
   );
   assert.equal(!tool.ok && tool.error.nextAction, why);
+});
+
+test("actions: a card posted in a shared channel ends with the Server's notice on its own line; none elsewhere or from an older Server", async () => {
+  const id = "abcdef12-0000-4000-8000-000000000000";
+  const action = { type: "channel:create", name: "launch-room", visibility: "public" };
+  const notice = "Only members of Acme can use this card; people from other servers in this channel see it view only. Ask them in plain text instead.";
+  const receipt = `Action card posted to #partners as message ${id} (short abcdef12).\nIt waits for a person to press its button; it then runs with their permissions.\nWhen it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.\nIt can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.\n`;
+  const shared = await prepareActionCard(
+    client(() => Response.json({ messageId: id, metadata: { kind: "action-card" }, notice }, { status: 201 })),
+    { target: "#partners", action } as never,
+  );
+  assert.equal(shared.ok && shared.data.notice, notice);
+  assert.equal(shared.ok && shared.text, `${receipt}${notice}\n`);
+  assert.equal(formatAgentActionCardPosted("#partners", id, { type: "channel:create", notice }), shared.ok ? shared.text : null);
+  // The server name is free text: a line break in it never starts a line of its own.
+  assert.equal(formatAgentActionCardPosted("#partners", id, { notice: "Only members of Acme\nError: x can use this card." }), `${receipt}Only members of Acme Error: x can use this card.\n`);
+
+  const local = await prepareActionCard(
+    client(() => Response.json({ messageId: id, metadata: { kind: "action-card" } }, { status: 201 })),
+    { target: "#partners", action } as never,
+  );
+  assert.equal(local.ok && "notice" in local.data, false);
+  assert.equal(local.ok && local.text, receipt);
 });
 
 test("actions: prepare sends the caller's idempotencyKey, never retries by itself, and hands the key back on a retryable failure", async () => {

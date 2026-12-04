@@ -9,7 +9,7 @@ import { parseRaftDelivery } from "./raftDeliveryParse";
 const ITEMS: IdleTaskReminderNoticeInput["items"] = [
   { ref: "#wg-task-v2:#9", status: "in_progress", title: "Idle nudge [draft", why: "untouched for 2h" },
   { ref: "dm:@stdrc:#4", status: "todo", title: "Rollout — checklist", why: "newly yours (assigned by @stdrc)" },
-  { ref: "#proj:#7", status: "todo", title: "Split-off work", why: "no assignee, you created it (untouched for 8h)", noAssignee: true },
+  { ref: "#proj:#7", status: "todo", title: "Split-off work", why: "you created it, nobody took it (untouched for 8h)", noAssignee: true },
 ];
 
 function taskSegment(text: string) {
@@ -25,6 +25,7 @@ const variants: Array<[string, IdleTaskReminderNoticeInput]> = [
   ["plain", { items: ITEMS.slice(0, 2) }],
   ["one task", { items: ITEMS.slice(0, 1) }],
   ["with a no-assignee task", { items: ITEMS }],
+  ["only no-assignee tasks", { items: ITEMS.slice(2) }],
   ["with more no-assignee tasks", { items: ITEMS, moreNoAssignee: { count: 3, boards: ["#proj", "dm:@peer"] } }],
   ["with backlog", { items: ITEMS.slice(0, 2), backlog: [{ ref: "#proj:#11", title: "Someday" }], backlogActive: true }],
   ["with background tasks", { items: ITEMS.slice(0, 2), backgroundTasks: 2 }],

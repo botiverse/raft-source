@@ -95,7 +95,7 @@ export const ACTIVITY_SKELETON_ROWS = 10;
 // the list's 4px). A rail that started above it showed the thumb's top as a
 // nub over the heading and the rest under it (Artea, 2026-11-08), so it starts
 // below the heading's lower edge at rest. On the phone the filter row, 48px +
-// its 1px seam (the toolbar's h-[calc(--spacing(12)+1px)]), is pinned above
+// its 1px seam (the toolbar's h-list-toolbar), is pinned above
 // the heading, and the list starts 8px under it (pt-2).
 const DAY_HEADING_HEIGHT = 26;
 const PHONE_TOOLBAR_HEIGHT = 49;

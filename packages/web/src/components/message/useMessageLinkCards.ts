@@ -181,11 +181,13 @@ function useSeenOnScreen(target: RefObject<Element | null>, key: string, watchin
  * is read with the App link read too, links or not: the same request, view
  * and observer, and its answer comes back as `messageCard`.
  */
-export function useMessageLinkCards({ messageId, content, conversationId, enabled, target, card = null }: {
+export function useMessageLinkCards({ messageId, content, conversationId, enabled, appLinksRead, target, card = null }: {
   messageId: string;
   content: string;
   conversationId: string;
   enabled: boolean;
+  /** Which of the server's link reads answer for this message (serverReadsMessageLinks); null: App links stay plain and nothing is asked. */
+  appLinksRead: "any" | "batched" | null;
   target: RefObject<Element | null>;
   card?: MessageCardActing | null;
 }): MessageLinkCards {
@@ -208,7 +210,7 @@ export function useMessageLinkCards({ messageId, content, conversationId, enable
   // message and content).
   const acting = enabled ? card : null;
   const seen = useSeenOnScreen(target, `${viewer}:${server}:${messageId}:${content}`, hasLinks || !!acting);
-  const { results: appResults, card: messageCard } = useAppLinkPreviews({ messageId, content, conversationId, enabled: enabled && (appLinks || !!acting), target, seen, card: acting });
+  const { results: appResults, card: messageCard } = useAppLinkPreviews({ messageId, content, conversationId, enabled: enabled && appLinksRead !== null && (appLinks || !!acting), batchedOnly: appLinksRead === "batched", target, seen, card: acting });
 
   // The references read: each once, in message order, MESSAGE_OBJECT_LINK_LIMIT at most.
   const asked = useMemo(() => {

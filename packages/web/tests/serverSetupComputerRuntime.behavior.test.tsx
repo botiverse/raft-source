@@ -163,7 +163,7 @@ test("runtime catalog is derived from the shared registry with Screen B filterin
   assert.deepEqual(catalog.supported.map((runtime) => runtime.displayName), [
     // No longer deprecated: setup offers it like the other supported runtimes.
     "Antigravity CLI",
-    "Cursor CLI",
+    "Cursor",
     "Grok Build",
     "Kimi Code",
     "OpenCode",

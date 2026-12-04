@@ -9,6 +9,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
   PanelAction,
+  Skeleton,
   Status,
 } from "@botiverse/raft-ui";
 import type { ChannelAnnouncementForPerson } from "@botiverse/raft-shared";
@@ -18,8 +19,11 @@ import { useTimeFormatter } from "../../hooks/useTimeFormatter";
 import { useAnnouncementAuthor } from "./channelAnnouncementParts";
 import { formatShortRelativeTime } from "../../utils/relativeTime";
 import AvatarSlot from "../ui/AvatarSlot";
+import { SkeletonTextBar } from "../ui/Skeleton";
+import { useListSkeletonShown } from "../ui/useListSkeletonShown";
 import Tooltip from "../ui/Tooltip";
 import { showToast } from "../toastBridge";
+import { trackConversationHeaderAction } from "../../analytics/entries";
 
 /**
  * A channel's announcement (#proj-chat:#29, flag channel_announcement_v0;
@@ -41,12 +45,17 @@ import { showToast } from "../toastBridge";
  *   the column shows it, the row keeps `fill-subtle`.
  * - ⋯: Copy link; for who may change it, Announcement settings. It can't be
  *   hidden: it shows whenever the channel has one ("a pin is a pin", tygg).
+ * - The row, ⋯ and its items record conversation_header_action_selected, surface `announcement`.
  */
-export function ChannelAnnouncementStrip({ channelId, announcement, onOpenSettings }: {
+export function ChannelAnnouncementStrip({ channelId, announcement, onOpenSettings, conversation = "channel", compact = false }: {
   channelId: string;
   announcement: ChannelAnnouncementForPerson;
-  /** Opens channel details at the Announcement row; only for people who may change it. */
+  /** Opens conversation details at the Pinned content row; only for people who may change it. */
   onOpenSettings?: () => void;
+  /** What the header's entries record (`conversation_header_action_selected`). */
+  conversation?: "channel" | "dm";
+  /** The conversation's header is folded (conversation_header_action_selected `compact`). */
+  compact?: boolean;
 }) {
   const { formatMessage, locale } = useIntl();
   const { formatCompactDate, formatMediumDateTime } = useTimeFormatter();
@@ -57,15 +66,24 @@ export function ChannelAnnouncementStrip({ channelId, announcement, onOpenSettin
   const handleOpen = useCallback((event: MouseEvent<HTMLAnchorElement>) => {
     // Cmd/Ctrl, Shift and middle clicks are the browser's own: the Artifact's page in a new tab or window.
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey) return;
+    trackConversationHeaderAction("open_announcement", "announcement", conversation, compact);
     if (openChannelAnnouncement(announcement.artifactId, event.currentTarget, channelId)) event.preventDefault();
-  }, [announcement.artifactId, channelId]);
+  }, [announcement.artifactId, channelId, compact, conversation]);
 
   const handleCopyLink = useCallback(() => {
+    trackConversationHeaderAction("copy_link", "announcement", conversation, compact);
     void navigator.clipboard?.writeText(href).then(
       () => showToast({ title: formatMessage({ id: "channel.announcement.strip.linkCopied" }), type: "success" }),
       () => {},
     );
-  }, [formatMessage, href]);
+  }, [compact, conversation, formatMessage, href]);
+  const handleMenuOpenChange = useCallback((menuOpen: boolean) => {
+    if (menuOpen) trackConversationHeaderAction("open_menu", "announcement", conversation, compact);
+  }, [compact, conversation]);
+  const handleSettings = useCallback(() => {
+    trackConversationHeaderAction("open_announcement_settings", "announcement", conversation, compact);
+    onOpenSettings?.();
+  }, [compact, conversation, onOpenSettings]);
 
   const unread = !announcement.seen;
   const name = author.name ?? formatMessage({ id: "channel.announcement.someone" });
@@ -138,7 +156,7 @@ export function ChannelAnnouncementStrip({ channelId, announcement, onOpenSettin
             {time}
           </time>
         ) : null}
-        <DropdownMenu>
+        <DropdownMenu onOpenChange={handleMenuOpenChange}>
           <Tooltip content={optionsLabel}>
             <DropdownMenuTrigger
               render={(
@@ -156,7 +174,7 @@ export function ChannelAnnouncementStrip({ channelId, announcement, onOpenSettin
             {onOpenSettings ? (
               <>
                 <DropdownMenuSeparator />
-                <DropdownMenuItem onClick={onOpenSettings} data-testid="channel-announcement-strip-settings">
+                <DropdownMenuItem onClick={handleSettings} data-testid="channel-announcement-strip-settings">
                   <Settings />
                   {formatMessage({ id: "channel.announcement.strip.settings" })}
                 </DropdownMenuItem>
@@ -164,6 +182,44 @@ export function ChannelAnnouncementStrip({ channelId, announcement, onOpenSettin
             ) : null}
           </DropdownMenuContent>
         </DropdownMenu>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Reserved 1-line placeholder while a pinned channel/DM's announcement loads
+ * (#proj-raft-ui:#323): holds the exact `h-10 border-b` box from frame 0 so the
+ * timeline never shifts down, and paints quiet raft-ui skeleton bars only once
+ * the wait passes 1 second (`useListSkeletonShown`, matching DeferredActionCard).
+ */
+export function ChannelAnnouncementStripPlaceholder({ delay }: { delay?: number }) {
+  const shown = useListSkeletonShown(delay);
+  return (
+    <div
+      aria-hidden="true"
+      className="relative shrink-0 border-b border-line-seam bg-layer-canvas"
+      data-testid="channel-announcement-strip-placeholder"
+      data-shown={shown}
+      data-select-screenshot-transient-state="true"
+    >
+      <div className="flex h-10 items-center gap-2.5 ps-4 pe-2 md:ps-5 md:pe-3">
+        {shown ? (
+          <>
+            <Skeleton variant="block" className="size-4 shrink-0" />
+            <div className="flex min-w-0 flex-1 items-baseline gap-2">
+              <span className="w-28 max-w-[40%] shrink-0 text-callout">
+                <SkeletonTextBar className="w-full" />
+              </span>
+              <span className="min-w-0 flex-1 text-footnote">
+                <SkeletonTextBar className="w-44 max-w-full" />
+              </span>
+            </div>
+            <span className="w-10 shrink-0 font-mono text-mono-meta max-md:hidden">
+              <SkeletonTextBar className="w-full" />
+            </span>
+          </>
+        ) : null}
       </div>
     </div>
   );

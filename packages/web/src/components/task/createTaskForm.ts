@@ -6,6 +6,7 @@ import { useChannelStore } from "../../store/channelStore";
 import { findStoredChannel } from "../../store/storedChannel";
 import type { TaskCreateDraft } from "../../store/taskStore";
 import { documentTitleChannelLabel } from "../../utils/browserDocumentTitle";
+import { useLoungeTitleForChannel } from "../agent/agentLounge";
 import { canWriteTasksInChannel } from "./taskChannelWrite";
 import { TASK_STATUS_UI } from "./taskStatusUi";
 
@@ -68,9 +69,10 @@ export function useCreateTaskChannel(fixedChannelId: string | undefined, default
 
 /** How the app names `channelId`: `#name`, or `@peer` for a DM; null when it is not loaded (or no id). */
 export function useChannelLabel(channelId: string | undefined): string | null {
+  const loungeTitle = useLoungeTitleForChannel(channelId);
   return useChannelStore((s) => {
     if (!channelId) return null;
-    return documentTitleChannelLabel(findStoredChannel(s, channelId));
+    return documentTitleChannelLabel(findStoredChannel(s, channelId), loungeTitle);
   });
 }
 

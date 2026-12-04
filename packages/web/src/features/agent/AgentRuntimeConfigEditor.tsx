@@ -15,6 +15,7 @@ import type { RuntimePickerRow } from "../../components/agent/runtimePickerOptio
 import RuntimeSignInNotice from "../../components/machine/RuntimeSignInNotice";
 import { DialogCardFooter, DialogCommit } from "../../components/ui/NarrowDialog";
 import { useExistingAgentRuntimeOptions as useExistingAgentRuntimeSelectionOptions } from "../../hooks/useRuntimeSelectionCatalog";
+import { useSameComputerEnvVarCopySource } from "../../hooks/useSameComputerEnvVarCopySource";
 import { RUNTIME_FORM_V2_UNAVAILABLE, useRuntimeFormV2 } from "../../hooks/useRuntimeFormV2";
 import type { RuntimeFormV2State } from "../../hooks/useRuntimeFormV2";
 import { useServerPermissions } from "../../hooks/useServerPermissions";
@@ -138,20 +139,26 @@ export function AgentRuntimeConfigEditor({ agent, runtimeOptions, onClose }: {
   // Which runtimes the agent may switch to is the server's rows (a deprecated
   // runtime it offers again is one); Experimental is the server's catalog; the
   // bundled catalog only names them.
+  const isMachineOffline = agentMachine?.status !== "online";
   const runtimePickerRows = runtimeAdmissionOptions.flatMap((option): RuntimePickerRow[] => {
     const runtimeInfo = getRuntimeInfo(option.runtimeId);
     const deprecatedHere = option.admissionReason === "deprecated";
+    const isCurrent = runtimeInfo?.id === currentRuntime;
     return runtimeInfo?.supported
       ? [{
           value: runtimeInfo.id,
           label: formatRuntimeLabelWithStatus(runtimeInfo.id, formatMessage, deprecatedHere),
-          availabilitySuffix: formatRuntimeAvailabilitySuffix(runtimeAvailabilitySuffix(runtimeInfo, availableRuntimes), formatMessage),
-          ...runtimePickerGuidance(runtimeInfo.id, deprecatedHere, formatMessage),
+          // While the Computer is offline, never claim the current runtime is
+          // "not installed": we don't know that, so show its plain name (#proj-runtime:#116).
+          availabilitySuffix: isCurrent && isMachineOffline
+            ? undefined
+            : formatRuntimeAvailabilitySuffix(runtimeAvailabilitySuffix(runtimeInfo, availableRuntimes), formatMessage),
+          ...runtimePickerGuidance(runtimeInfo.id, deprecatedHere, formatMessage, option.raftCapabilities),
           disabled: !option.canSelectInThisContext,
           capabilityStatus: option.capabilityStatus,
           selectable: option.canSelectInThisContext,
           // The agent's runtime is always listed, first, even when deprecated.
-          current: runtimeInfo.id === currentRuntime,
+          current: isCurrent,
         }]
       : [];
   });
@@ -179,6 +186,13 @@ export function AgentRuntimeConfigEditor({ agent, runtimeOptions, onClose }: {
     setV2EditDraft(null);
     setV2EditServerErrors({});
   }, []);
+
+  const envVarsCopy = useSameComputerEnvVarCopySource({
+    machineId: agentMachine?.id ?? agent.machineId,
+    machineName: agentMachine?.name ?? formatMessage({ id: "machine.runtimeAuth.thisComputer" }),
+    targetRuntimeId: draftRuntime,
+    excludeAgentId: agent.id,
+  });
 
   const runtimeFormV2EditProps = useMemo(() => ({
     state: runtimeFormV2Edit,
@@ -291,6 +305,9 @@ export function AgentRuntimeConfigEditor({ agent, runtimeOptions, onClose }: {
           runtimeListAction={runtimeListAction}
           upgradeServerId={currentServerId}
           upgradeMachineId={agentMachine?.id}
+          upgradeRuntimeVersion={agentMachine?.runtimeVersions?.[draftRuntime] ?? null}
+          upgradeCanManage={canViewRuntimeAccountUsage}
+          envVarsCopy={envVarsCopy}
           runtimeFormV2={runtimeFormV2EditProps}
         />
         {agent.modelLimits?.defaultsReported && draftRuntime === "builtin" && !v2EditChanged && <AgentModelLimitsWarning />}

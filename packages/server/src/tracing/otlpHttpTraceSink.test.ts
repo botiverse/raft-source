@@ -3,6 +3,7 @@ import { createTraceContext, type CompletedTraceSpan } from "@botiverse/raft-sha
 import {
   normalizeOtlpTracesEndpoint,
   OtlpHttpTraceSink,
+  toOtlpLogRecord,
   toOtlpSpan,
   type OtlpExportFailure,
   type OtlpExportObserver,
@@ -226,4 +227,80 @@ test("a full queue reports each dropped item and the depth it reached", async ()
   assert.deepEqual(calls, [{ call: "droppedQueueFull", signal: "logs", items: 1 }]);
   assert.equal(Math.max(...depths.map(([, depth]) => depth)), 2);
   assert.ok(depths.every(([signal]) => signal === "logs"));
+});
+
+test("OtlpHttpTraceSink drops draft_before/draftBefore/draft_after/draftAfter/contact_hints/contactHints from spans, events, log records, and nested objects (#wg-call:#9, #wg-call:#19)", async () => {
+  const otlpSpan = toOtlpSpan(makeSpan({
+    attrs: {
+      route_pattern: "/api/voice/dictation/permits",
+      draft_before: "SECRET_SPAN_DRAFT_SNAKE",
+      draftBefore: "SECRET_SPAN_DRAFT_CAMEL",
+      draft_after: "SECRET_SPAN_AFTER_SNAKE",
+      draftAfter: "SECRET_SPAN_AFTER_CAMEL",
+      contact_hints: ["SECRET_SPAN_HINT_SNAKE"],
+      contactHints: ["SECRET_SPAN_HINT_CAMEL"],
+      "voice.draft_before": "SECRET_DOTTED_DRAFT",
+      "voice.draft_after": "SECRET_DOTTED_AFTER",
+      nested: {
+        ok: true,
+        draft_before: "SECRET_NESTED_DRAFT",
+        draftAfter: "SECRET_NESTED_AFTER",
+        contactHints: ["SECRET_NESTED_HINT"],
+      },
+    },
+    events: [
+      {
+        name: "voice.dictation.permit.context_loaded",
+        timeMs: 1_001,
+        attrs: {
+          scope: "conversation",
+          draft_before: "SECRET_EVENT_DRAFT",
+          draft_after: "SECRET_EVENT_AFTER",
+          contact_hints: ["SECRET_EVENT_HINT"],
+        },
+      },
+    ],
+  }));
+
+  const otlpLog = toOtlpLogRecord({
+    name: "voice.dictation.permit",
+    timeMs: 1_002,
+    surface: "server",
+    context: null,
+    attrs: {
+      outcome: "issued",
+      draftBefore: "SECRET_LOG_DRAFT",
+      draftAfter: "SECRET_LOG_AFTER",
+      contact_hints: ["SECRET_LOG_HINT"],
+      nested: { contactHints: ["SECRET_LOG_NESTED_HINT"], draft_after: "SECRET_LOG_NESTED_AFTER" },
+    },
+  });
+
+  const combined = JSON.stringify({ otlpSpan, otlpLog });
+  for (const secret of [
+    "SECRET_SPAN_DRAFT_SNAKE",
+    "SECRET_SPAN_DRAFT_CAMEL",
+    "SECRET_SPAN_AFTER_SNAKE",
+    "SECRET_SPAN_AFTER_CAMEL",
+    "SECRET_SPAN_HINT_SNAKE",
+    "SECRET_SPAN_HINT_CAMEL",
+    "SECRET_DOTTED_DRAFT",
+    "SECRET_DOTTED_AFTER",
+    "SECRET_NESTED_DRAFT",
+    "SECRET_NESTED_AFTER",
+    "SECRET_NESTED_HINT",
+    "SECRET_EVENT_DRAFT",
+    "SECRET_EVENT_AFTER",
+    "SECRET_EVENT_HINT",
+    "SECRET_LOG_DRAFT",
+    "SECRET_LOG_AFTER",
+    "SECRET_LOG_HINT",
+    "SECRET_LOG_NESTED_HINT",
+    "SECRET_LOG_NESTED_AFTER",
+  ]) {
+    assert.equal(combined.includes(secret), false, `secret leaked into OTLP output: ${combined}`);
+  }
+  assert.ok(otlpSpan.attributes?.some((a) => a.key === "route_pattern"));
+  assert.ok(otlpSpan.events?.[0]?.attributes?.some((a) => a.key === "scope"));
+  assert.ok(otlpLog.attributes.some((a) => a.key === "outcome"));
 });

@@ -142,6 +142,12 @@ export const TRACE_B0_FIELD_DEFINITIONS = defineTraceFields([
   { key: "query_text", fieldClass: "content_safety", placement: "span_or_event", valueKind: "content", contentRule: "scrub_and_short_retention" },
   { key: "raw_payload", fieldClass: "content_safety", placement: "span_or_event", valueKind: "content", contentRule: "drop" },
   { key: "token", fieldClass: "content_safety", placement: "span_or_event", valueKind: "content", contentRule: "drop" },
+  { key: "draft_before", fieldClass: "content_safety", placement: "span_or_event", valueKind: "content", contentRule: "drop" },
+  { key: "draftBefore", fieldClass: "content_safety", placement: "span_or_event", valueKind: "content", contentRule: "drop" },
+  { key: "draft_after", fieldClass: "content_safety", placement: "span_or_event", valueKind: "content", contentRule: "drop" },
+  { key: "draftAfter", fieldClass: "content_safety", placement: "span_or_event", valueKind: "content", contentRule: "drop" },
+  { key: "contact_hints", fieldClass: "content_safety", placement: "span_or_event", valueKind: "content", contentRule: "drop" },
+  { key: "contactHints", fieldClass: "content_safety", placement: "span_or_event", valueKind: "content", contentRule: "drop" },
 ] as const);
 
 export class TraceScopeStack {

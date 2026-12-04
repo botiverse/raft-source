@@ -84,6 +84,70 @@ export const appOperationsTotal = new Counter({
   registers: [register],
 });
 
+// App events' wake decisions (#proj-apps:#101, RFC 081 §15.5, §15.9): one per
+// new event from POST /api/oauth/agent-events. `flag`: whether
+// app_notification_wake_rules_v0 decided it (`on`) or its own `delivery` did
+// (`off`, `rule` "delivery"). `outcome`: what happened (wake, inbox, hidden).
+// `shadow_outcome` / `shadow_rule`: what step 3's rules would decide, recorded
+// either way, so the step-3 date comes from would-wake vs actual. Read the
+// step-3 date from `flag="on"` only: Topics are followed automatically only
+// where the flag is on, so where it is off no Topic is ever followed and the
+// shadow result leans to inbox (an e becomes an f). All fixed sets; never
+// the App's name (per-App data is on the event rows).
+export const appEventWakeDecisionsTotal = new Counter({
+  name: "slock_app_event_wake_decisions_total",
+  help: "App agent events by wake decision: actual outcome and rule, and the shadow step-3 outcome and rule",
+  labelNames: ["flag", "outcome", "rule", "shadow_outcome", "shadow_rule"] as const,
+  registers: [register],
+});
+
+// Wakes that got past an agent's choices or the App's declaration and were
+// held to the inbox by the 20-an-hour cap (D25), and Topics followed again by
+// rule a's exception. `mode`: applied (flag on) or only in the shadow result.
+export const appEventWakeCappedTotal = new Counter({
+  name: "slock_app_event_wake_capped_total",
+  help: "App agent events held to the inbox by the per-App, per-agent hourly cap on wakes past the agent's choices",
+  labelNames: ["mode"] as const,
+  registers: [register],
+});
+export const appEventTopicRefollowsTotal = new Counter({
+  name: "slock_app_event_topic_refollows_total",
+  help: "App Topics an agent had unfollowed, followed again by an event that mentioned, assigned or asked it to review",
+  labelNames: ["mode"] as const,
+  registers: [register],
+});
+
+// New App events warned that step 3 (§15.9) will add them to the inbox
+// without a wake: `code` relation_missing (none sent) or relation_unknown (one
+// Raft doesn't know). Per-App counts are in the ingest span's
+// `relation_warning`, never a label here.
+export const appEventRelationWarningsTotal = new Counter({
+  name: "slock_app_event_relation_warnings_total",
+  help: "New App agent events warned that a coming release adds waking events without a relation to the inbox, by code",
+  labelNames: ["code"] as const,
+  registers: [register],
+});
+
+// App permission update notices (services/appPermissionUpdateNotices.ts): one
+// per Server pass after a permission-updates:changed, by outcome (`none`:
+// nothing waits, `sent`: rows inserted, `duplicate`: every row was already
+// sent, `capped`: nothing sent and at least one notice held back by the
+// 24-hour cap, `failed`: the pass threw; logged, the write it followed stands).
+export const appPermissionUpdateNoticePassesTotal = new Counter({
+  name: "slock_app_permission_update_notice_passes_total",
+  help: "App permission update notice passes by outcome",
+  labelNames: ["outcome"] as const,
+  registers: [register],
+});
+
+// Each notice (one installation, one person) the 24-hour cap held back. Not
+// lost: the Server's next pass after the window tells what still waits.
+export const appPermissionUpdateNoticesCappedTotal = new Counter({
+  name: "slock_app_permission_update_notices_capped_total",
+  help: "App permission update notices held back by the per-installation, per-person 24-hour cap",
+  registers: [register],
+});
+
 // Object files (services/objectFiles.ts): each deleted row's bytes, deleted
 // (`deleted`) or left for the hourly sweep to try again (`failed`), by who
 // tried (`after_commit`: the app's delete, `sweep`).
@@ -119,6 +183,15 @@ export const agentCredentialVerifyTotal = new Counter({
   name: "slock_agent_credential_verify_total",
   help: "sk_agent_* key verifications by verifier path and outcome",
   labelNames: ["path", "outcome"] as const,
+  registers: [register],
+});
+
+// #wg-rbac:#79: claims of a Computer's key's first use
+// (claimAgentCredentialFirstUse): `won` once per key across replicas.
+export const agentCredentialFirstUseClaimTotal = new Counter({
+  name: "slock_agent_credential_first_use_claim_total",
+  help: "First-use claims of Computer-minted sk_agent_* keys by result",
+  labelNames: ["result"] as const,
   registers: [register],
 });
 
@@ -160,6 +233,35 @@ export const notificationRetractsTotal = new Counter({
   name: "slock_notification_retracts_total",
   help: "Notification retractions sent, by transport and outcome",
   labelNames: ["transport", "outcome"] as const,
+  registers: [register],
+});
+
+/**
+ * A read left a user's phone badge stale (contract §7, read retraction):
+ * the read lowered the badge below the last value the user's phones were
+ * sent, the user has at least one phone, and no phone push carried the new
+ * badge. `reason`: `not_shown` (none of the read conversations alerted on the
+ * phone, so the 3-day shown-set rule sent no background push), `no_badge`
+ * (the badge could not be read), `push_failed` (every retract push failed).
+ */
+export const notificationPhoneBadgeStaleTotal = new Counter({
+  name: "slock_notification_phone_badge_stale_total",
+  help: "Reads that left a phone badge stale (no phone push carried the lower badge), by reason",
+  labelNames: ["reason"] as const,
+  registers: [register],
+});
+
+/**
+ * Android FCM reachability probes (`POST /api/push/registrations/:installationId/probe`,
+ * docs/contracts/notifications.md §3.1): `status` is `sent` or `not_sent`, `reason` is
+ * `none` on `sent` or the closed FcmProbeNotSentReason (`provider_not_configured`,
+ * `rate_limited`, `token_unregistered`, `timeout`, `provider_error`). Closed sets only;
+ * never device tokens or installation ids.
+ */
+export const fcmReachabilityProbesTotal = new Counter({
+  name: "slock_fcm_reachability_probes_total",
+  help: "Android FCM reachability probes by status and reason",
+  labelNames: ["status", "reason"] as const,
   registers: [register],
 });
 
@@ -266,6 +368,19 @@ export const httpRequestsTotal = new Counter({
 });
 
 /**
+ * HTTP requests by the way they came in (lib/requestIngress.ts): `cloudfront`
+ * (carried our CloudFront's origin secret), `ga` (the Global Accelerator port)
+ * or `direct`. Three values, nothing else: shows whether traffic bypasses
+ * CloudFront and whether the secret reaches the server after a rotation.
+ */
+export const httpRequestsByIngressTotal = new Counter({
+  name: "slock_http_requests_by_ingress_total",
+  help: "HTTP requests handled by the main app, by ingress (cloudfront, direct, ga)",
+  labelNames: ["ingress"] as const,
+  registers: [register],
+});
+
+/**
  * Responses that failed because RisingWave was unavailable: rw_overloaded,
  * rw_unconfigured, rw_read_failed (task #162). They stay 5xx in
  * slock_http_requests_total, so SLO v1 SLI 1 still counts them as unavailable;
@@ -364,7 +479,11 @@ export const agentDeliveryAckSeconds = new Histogram({
  * converted_to_wake (daemon rejected delivery, server started the agent),
  * replica_shutdown, parked_expired (machine stayed offline past the parked
  * max age, 30 min), held_expired (a mention that reached the daemon was not
- * settled within 30 min; its arrival already counted), acked_after_gave_up
+ * settled within 30 min; its arrival already counted), held_returned (a
+ * Computer's delivery hold sent it where it waits instead: an app event back
+ * to its queue, an ephemeral message dropped), held_overflow (handed back
+ * past the hold's memory cap: dropped from memory, the durable inbox has it),
+ * acked_after_gave_up
  * (the ack arrived within 10 min after this replica gave up: the daemon did
  * get it, so real non-delivery is gave_up minus acked_after_gave_up; an extra
  * event on an already-ended record, so leave it out of sums over outcomes).
@@ -483,7 +602,8 @@ export const agentDeliveryE2eSeconds = new Histogram({
  * Agent start dispatch: the first agent:start frame written to the daemon
  * socket to the dispatch ending. outcome is the closed
  * AgentStartDispatchTerminalReason (acked, stopped, superseded,
- * machine_reassigned, retry_exhausted, stale_dispatch); read outcome="acked"
+ * machine_reassigned, retry_exhausted, stale_dispatch, computer_version_refused);
+ * read outcome="acked"
  * for start-to-ack latency. human_start: the start was a person's explicit
  * start (agent:start `humanStart`), not an automatic wake. A dispatch never
  * sent from this replica, or handed to another replica, is not observed.
@@ -612,10 +732,9 @@ export const machineDuplicateConnectionsTotal = new Counter({
 
 /**
  * Task #374 enforcement (behind SLOCK_MACHINE_DUPLICATE_CONNECTION_ENFORCEMENT):
- * `closed_older` when the refused older socket is closed,
- * `refused_held_handshake` when a new connection is refused with 409 before the
- * upgrade because the winner still holds the key, and `refused_held` when one
- * slips past the handshake and is closed after opening. A refused
+ * `closed_older` when the refused older socket is closed, and `refused_held`
+ * when a new connection is closed after opening because the winner still
+ * holds the key. A refused
  * connection has not sent `ready`, so `daemon_version` on `refused_held` is the
  * version of the connection that was closed as the duplicate (nearly always
  * the one reconnecting).
@@ -631,6 +750,32 @@ export const machineConnectionsRefusedTotal = new Counter({
   name: "slock_machine_connections_refused_total",
   help: "Machine websocket connections refused by this replica",
   labelNames: ["reason", "daemon_version"] as const,
+  registers: [register],
+});
+
+/**
+ * Ready admission, observe only (services/readyAdmission.ts): readies whose
+ * daemonInstanceId is missing or malformed, from Computers that pass the
+ * version floor. Accepted as before; an enforcing gate would refuse them (4005).
+ * Once per such ready (a refused machine reconnects): distinct machines are
+ * read off the `server.machine.ready.admission` events' machine_id.
+ */
+export const machineReadyInstanceIdInvalidTotal = new Counter({
+  name: "slock_machine_ready_instance_id_invalid_total",
+  help: "Supported-version machine readies with a missing or malformed daemonInstanceId",
+  labelNames: ["problem", "daemon_version"] as const,
+  registers: [register],
+});
+
+/**
+ * Ready admission: inbound frames on a connection whose ready is not accepted
+ * yet, by frame type. `disposition`: `allowed` (on the pre-ready list) or
+ * `would_drop` (an enforcing gate would drop it). Both are handled as before.
+ */
+export const machinePreReadyFramesTotal = new Counter({
+  name: "slock_machine_pre_ready_frames_total",
+  help: "Inbound machine frames received before the connection's ready was accepted",
+  labelNames: ["message_type", "disposition"] as const,
   registers: [register],
 });
 
@@ -1126,6 +1271,27 @@ export const marketplaceReviewOutboxUndeliveredRows = new Gauge({
   registers: [register],
 });
 
+// The hourly App Admin review digest (services/appAdminReviewDigest.ts): what
+// each maintenance cycle's check decided, and what became of each
+// recipient's email. Retries and give-ups are the durable task kind
+// app_admin.review_digest_email in slock_durable_tasks_total.
+export const appAdminReviewDigestChecksTotal = new Counter({
+  name: "slock_app_admin_review_digest_checks_total",
+  help: "App Admin review digest checks by closed outcome (queued, disabled, locked, recent, nothing_waiting, nothing_new, no_recipients)",
+  labelNames: ["outcome"] as const,
+  registers: [register],
+});
+
+export const appAdminReviewDigestEmailsTotal = new Counter({
+  name: "slock_app_admin_review_digest_emails_total",
+  help: "App Admin review digest emails by closed outcome (sent, rejected, skipped_flag_off, skipped_not_decider)",
+  labelNames: ["outcome"] as const,
+  registers: [register],
+});
+// Present at 0 from start-up, so increase() sees a task's first refusal (a
+// series that appears at 1 has no earlier sample to increase from).
+appAdminReviewDigestEmailsTotal.inc({ outcome: "rejected" }, 0);
+
 export const s3SocketPoolSocketsInUse = new Gauge({
   name: "slock_s3_socket_pool_sockets_in_use",
   help: "Busy sockets in the S3-compatible storage HTTP agent",
@@ -1215,6 +1381,20 @@ export const durableTasksOpenGauge = new Gauge({
   registers: [register],
 });
 
+/**
+ * Durable tasks in needs_attention per kind, at the last observe (every
+ * recovery pass, about a minute). Such rows stay until someone handles them,
+ * so this is a level an alert can hold on (an App Admin review digest marker
+ * here: docs/observability/aws-prod-app-metrics-amp.md#alerts-not-provisioned);
+ * kinds with none have no series.
+ */
+export const durableTasksNeedsAttentionGauge = new Gauge({
+  name: "slock_durable_tasks_needs_attention",
+  help: "Durable tasks in needs_attention per kind",
+  labelNames: ["kind"] as const,
+  registers: [register],
+});
+
 // Interactive link cards (RFC 076 §5.2): an installation's open operations
 // (sent, accepted, unknown, needs_reconciliation), set at admission once it
 // passes half its cap of 1,000 and removed again below that, so monitoring
@@ -1251,5 +1431,21 @@ export const objectActivityRowsPerUser = new Histogram({
   help: "Object Activity rows of one person read by the Activity list or the unread badge",
   labelNames: ["surface"] as const, // surface: list | badge
   buckets: [0, 1, 5, 10, 25, 50, 100, 250, 500, 1_000, 2_000, 5_000],
+  registers: [register],
+});
+
+/** Synchronous main-thread latency of continuous CPU profiler `pprof.time.stop(true)` window cuts. */
+export const cpuProfileCutDurationSeconds = new Histogram({
+  name: "slock_cpu_profile_cut_duration_seconds",
+  help: "Synchronous main-thread duration of continuous CPU profile window cuts",
+  buckets: [0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1],
+  registers: [register],
+});
+
+/** Continuous CPU profile R2 upload outcomes (`ok`, `skipped`, `error`). */
+export const cpuProfileUploadsTotal = new Counter({
+  name: "slock_cpu_profile_uploads_total",
+  help: "Continuous CPU profile upload attempts by outcome",
+  labelNames: ["outcome"] as const,
   registers: [register],
 });

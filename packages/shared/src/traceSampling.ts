@@ -9,6 +9,9 @@
 
 export const TRACE_SAMPLE_FLAG_PREFIX = "trace_sample";
 
+/** Trace name for end-to-end mobile push delivery observability (`trace_sample.mobile.push_delivery`, #proj-mobile:#405). */
+export const MOBILE_PUSH_DELIVERY_TRACE_NAME = "mobile.push_delivery";
+
 /** The evaluate answer fields this reads (a subset of FeatureFlagEvaluation). */
 export interface TraceSampleEvaluation {
   key: string;

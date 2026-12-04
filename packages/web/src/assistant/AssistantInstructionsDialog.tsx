@@ -16,6 +16,7 @@ import {
   FieldError,
   Textarea,
   TextareaCounter,
+  helperText,
 } from "@botiverse/raft-ui";
 import { DialogActions, DialogCommit, NarrowDialogContent } from "../components/ui/NarrowDialog";
 import {
@@ -125,7 +126,7 @@ export default function AssistantInstructionsDialog({
             </DialogActions>
             <DialogBody className="grid gap-4">
               <DialogDescription id={ids.description} data-testid="assistant-instructions-description">
-                {formatMessage({ id: "assistant.instructions.description" }, { name })}
+                {helperText(formatMessage({ id: "assistant.instructions.description" }, { name }), { why: "audience", about: "assistant instructions" })}
               </DialogDescription>
               <Field invalid={tooLong}>
                 {/* Named by the dialog's title: one field, and the title says what it is. */}
@@ -194,7 +195,7 @@ export default function AssistantInstructionsDialog({
             <DialogTitle>{formatMessage({ id: "agent.detail.editProfile.discardTitle" })}</DialogTitle>
             <DialogClose aria-label={formatMessage({ id: "common.confirm.closeDialog" })} />
           </DialogHeader>
-          <DialogBody>{formatMessage({ id: "agent.detail.editProfile.discardBody" })}</DialogBody>
+          <DialogBody><DialogDescription>{helperText(formatMessage({ id: "agent.detail.editProfile.discardBody" }), { why: "consequence", about: "unsaved changes" })}</DialogDescription></DialogBody>
           <DialogFooter>
             <DialogClose render={<Button variant="ghost" size="lg" />} data-testid="assistant-instructions-keep-editing">
               {formatMessage({ id: "message.chatPanel.overflow.keepEditing" })}

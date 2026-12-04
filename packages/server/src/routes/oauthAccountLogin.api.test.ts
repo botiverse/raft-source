@@ -4,9 +4,11 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 
 import { getDb } from "../db/index";
 import {
+  agents,
   featureFlagRules,
   featureFlags,
   integrationAuditEvents,
+  machines,
   oauthAccessRequests,
   oauthAccessTokens,
   oauthClientInstalls,
@@ -14,6 +16,7 @@ import {
   oauthUserConsents,
   passwordResets,
   serverMembers,
+  servers,
   sessionFamilies,
   users,
 } from "../db/schema";
@@ -23,6 +26,7 @@ import { fixturePasswordHash, signInForTest, tokenForHuman } from "../test/integ
 import { createAgent } from "../services/agentService";
 import { OAUTH_ACCOUNT_LOGIN_FEATURE_FLAG_KEY } from "../services/featureFlagService";
 import { ACCOUNT_LOGIN_IDENTITY_SCOPES } from "../services/oauthAccountLogin";
+import { __setAppMemberRefKeyForTests } from "../services/appOutboundProjectionService";
 import {
   createOAuthClient,
   installMarketplaceOAuthClient,
@@ -397,6 +401,7 @@ test("happy path: lookup says account, authorize/account issues a code naming no
   assert.equal(answer.status, 200, answer.body);
   assert.equal(answer.headers["cache-control"], "no-store");
   const token = JSON.parse(answer.body) as TokenBody;
+  // No `installation_id`: an account-level token names no Server, so no installation (#proj-stamp:#174).
   assert.deepEqual(Object.keys(token), ["access_token", "token_type", "expires_in", "scope", "id_token"]);
   assert.equal(token.token_type, "Bearer");
   assert.equal(token.scope, "agent:read email openid profile");
@@ -1086,4 +1091,97 @@ test("B2: the exchange itself refuses a code whose sign-in is no longer live, th
   const ofUnrecorded = await codesAskedBy(app, f, unrecorded);
   await getDb().update(oauthAccessRequests).set({ approverSessionFamilyId: null }).where(eq(oauthAccessRequests.approverSessionFamilyId, unrecorded.familyId));
   await assertCodesRefused(app, f, ofUnrecorded, "no sign-in recorded");
+});
+
+test("account mode: a skipped confirm needs the account-mode consent, not a per-Server one from before the switch; the lookup says when it covers (#proj-workspace:#357)", async ({ app }) => {
+  const f = await seedAccountLogin(app);
+  // The server-mode login on A left a per-Server consent; it doesn't count once the App is in account mode.
+  const skipped = (scopes: string[]) => authorizeAccount(app, f.person, { ...accountBody(f.client.clientId, { scopes }).body, confirmSkipped: true });
+  const before = await skipped(LOGIN_SCOPES);
+  assert.equal(before.status, 409, before.body);
+  assert.equal(JSON.parse(before.body).code, "consent_required");
+  assert.equal(JSON.parse((await lookup(app, f.person, f.client.clientId, f.a.id)).body).consent, undefined);
+
+  const login = await accountCode(app, f);
+  assert.equal((await exchange(app, f.client, login.code, { verifier: login.verifier })).status, 200);
+  assert.deepEqual(JSON.parse((await lookup(app, f.person, f.client.clientId, f.a.id)).body).consent, { granted: true, coversRequested: true });
+  assert.deepEqual(JSON.parse((await lookup(app, f.person, f.client.clientId, f.a.id, [...LOGIN_SCOPES, "identity"])).body).consent, { granted: true, coversRequested: false });
+
+  const covered = await skipped(LOGIN_SCOPES);
+  assert.equal(covered.status, 200, covered.body);
+  assert.equal((await skipped([...LOGIN_SCOPES, "identity"])).status, 409, "a scope beyond the consent");
+  assert.equal((await authorizeAccount(app, f.person, { ...accountBody(f.client.clientId).body, confirmSkipped: 1 })).status, 400);
+
+  // D4: an unknown App, or the kill switch off, answers the one refusal with or without the marker.
+  for (const clientKey of ["no-such-account-app", f.client.clientId]) {
+    if (clientKey === f.client.clientId) await setAccountLoginFlag("off");
+    const without = await authorizeAccount(app, f.person, accountBody(clientKey).body);
+    const withMarker = await authorizeAccount(app, f.person, { ...accountBody(clientKey).body, confirmSkipped: true });
+    assert.equal(withMarker.status, without.status, clientKey);
+    assert.equal(withMarker.body, without.body, clientKey);
+  }
+});
+
+// #proj-vault-app:#20: `/agents`' `computer` for an account-mode token needs
+// `agent_computer:read` in the token and the named Server's approval of it now,
+// and is the named Server's only, under that Server's hidden member directory.
+test("an account-mode token's /agents names Computers only with agent_computer:read approved on the named Server, as that Server shows its people", async ({ app }) => {
+  const f = await seedAccountLogin(app);
+  const withComputers = [...ALLOWED_SCOPES, "agent_computer:read"];
+  await getDb().update(oauthClients).set({ allowedScopes: withComputers }).where(eq(oauthClients.id, f.client.id));
+  for (const server of [f.a, f.b]) await setInstall(f.client.id, server.id, { approvedScopes: withComputers });
+  const placed = new Map<string, { agentId: string; machineId: string }>();
+  for (const server of [f.a, f.b]) {
+    const [machine] = await getDb().insert(machines).values({
+      serverId: server.id, userId: f.owner.id, name: `box-${f.suffix}`, apiKeyHash: `hash-${randomUUID()}`, runtimes: [], ownerUserId: f.owner.id,
+    }).returning();
+    const agent = await createAgent(server.id, `boxed-${f.suffix}`, { runtime: "external", model: "external" });
+    await getDb().update(agents).set({ machineId: machine!.id }).where(eq(agents.id, agent.id));
+    placed.set(server.id, { agentId: agent.id, machineId: machine!.id });
+  }
+  type Listed = { id: string; computer?: { id: string; owner: Record<string, unknown> | null } | null };
+  const list = async (accessToken: string, serverId: string) => {
+    const answer = await read(app, `/api/oauth/agents?server_id=${serverId}`, accessToken);
+    assert.equal(answer.status, 200, answer.body);
+    return { body: answer.body, agents: (JSON.parse(answer.body) as { agents: Listed[] }).agents };
+  };
+  const placedOn = (listed: { agents: Listed[] }, serverId: string) => listed.agents.find((agent) => agent.id === placed.get(serverId)!.agentId)!;
+
+  // agent:read alone: no `computer` key at all.
+  const { token: plain } = await accountLogin(app, f);
+  assert.equal(plain.scope.split(" ").includes("agent_computer:read"), false);
+  const plainOnA = await list(plain.access_token, f.a.id);
+  assert.equal(Object.hasOwn(placedOn(plainOnA, f.a.id), "computer"), false);
+  assert.equal(plainOnA.body.includes("computer"), false);
+
+  const { token } = await accountLogin(app, f, { scopes: [...LOGIN_SCOPES, "agent_computer:read"] });
+  assert.ok(token.scope.split(" ").includes("agent_computer:read"), token.scope);
+  const onA = await list(token.access_token, f.a.id);
+  assert.deepEqual(placedOn(onA, f.a.id).computer, {
+    id: placed.get(f.a.id)!.machineId,
+    owner: { id: f.owner.id, name: f.owner.name, display_name: "login-owner" },
+    attached_by: null,
+  });
+  assert.equal(onA.body.includes(placed.get(f.b.id)!.machineId), false, "nothing of B on A");
+
+  // B's administrators take the approval back: B's list drops `computer`, A's keeps it.
+  await setInstall(f.client.id, f.b.id, { approvedScopes: ALLOWED_SCOPES });
+  assert.equal(Object.hasOwn(placedOn(await list(token.access_token, f.b.id), f.b.id), "computer"), false);
+  assert.ok(placedOn(await list(token.access_token, f.a.id), f.a.id).computer);
+  await setInstall(f.client.id, f.b.id, { approvedScopes: withComputers });
+
+  // A hides its people from members: the person's App gets only a member_ref there; B is unchanged.
+  __setAppMemberRefKeyForTests(Buffer.alloc(32, 3));
+  try {
+    await getDb().update(servers).set({ hideHumansFromMembers: true }).where(eq(servers.id, f.a.id));
+    const hiddenOnA = await list(token.access_token, f.a.id);
+    const owner = placedOn(hiddenOnA, f.a.id).computer!.owner!;
+    assert.deepEqual(Object.keys(owner).sort(), ["key_version", "member_ref"]);
+    assert.equal(hiddenOnA.body.includes(f.owner.id), false);
+    assert.equal(hiddenOnA.body.includes(f.owner.name), false);
+    const onB = await list(token.access_token, f.b.id);
+    assert.deepEqual(placedOn(onB, f.b.id).computer!.owner, { id: f.owner.id, name: f.owner.name, display_name: "login-owner" });
+  } finally {
+    __setAppMemberRefKeyForTests(null);
+  }
 });

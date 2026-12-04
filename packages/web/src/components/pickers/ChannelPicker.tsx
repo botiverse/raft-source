@@ -58,7 +58,7 @@ export function useChannelPickerCandidates(scope: ChannelPickerScope): Channel[]
 
 // DS ListRow in a picker: no frame, the row presses like any list row; the
 // chosen value is the check (and a bolder name), never a colour wash.
-export const CHANNEL_PICKER_ROW_CLASS = "flex min-h-11 w-full min-w-0 items-center gap-3 rounded-control px-2 py-1.5 text-left text-subhead text-foreground outline-none transition-colors focus-visible:shadow-focus";
+export const CHANNEL_PICKER_ROW_CLASS = "flex min-h-11 w-full min-w-0 items-center gap-3 rounded-control px-2 py-1.5 text-left text-subhead text-foreground outline-none focus-visible:shadow-focus";
 
 type ChannelPickerCommon = {
   channels: readonly Channel[];

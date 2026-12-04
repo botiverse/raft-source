@@ -1,3 +1,5 @@
+import * as channelService from "../services/channelService";
+
 type HistoryMessageThreadCandidate = {
   id: string;
   threadId?: string | null;
@@ -26,4 +28,11 @@ export function applyHistoryThreadMetadata<
     ...message,
     replyCount: threadSummaries[message.id]?.replyCount ?? 0,
   }));
+}
+
+/** The page's messages with `replyCount` (0 without a thread); queries only when a page row has a thread. */
+export async function withThreadReplyCounts<T extends HistoryMessageThreadCandidate>(messages: T[]): Promise<Array<T & { replyCount: number }>> {
+  const parentIds = getHistoryThreadParentMessageIds(messages);
+  const summaries = parentIds.length > 0 ? await channelService.getThreadSummariesForParentMessages(parentIds) : {};
+  return applyHistoryThreadMetadata(messages, summaries);
 }

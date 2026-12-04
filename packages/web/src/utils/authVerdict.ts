@@ -1,4 +1,4 @@
-import { isAuthErrorStatus } from "./authErrors";
+import { isSessionEndedStatus } from "./authErrors";
 import type { AuthRestoreState } from "./authRestoreMachine";
 
 export type AuthVerdictSignal =
@@ -16,13 +16,13 @@ export function getAuthVerdict(params: {
   if (params.signal.type === "refresh_succeeded") return "retry";
 
   if (params.signal.type === "refresh_failed") {
-    const hardFailure = !params.signal.hasRefreshToken || isAuthErrorStatus(params.signal.status);
+    const hardFailure = !params.signal.hasRefreshToken || isSessionEndedStatus(params.signal.status);
     if (!hardFailure) return "keep-session";
     return "logout";
   }
 
   if (params.signal.type === "post_refresh_me_failed") {
-    if (!isAuthErrorStatus(params.signal.status)) return "keep-session";
+    if (!isSessionEndedStatus(params.signal.status)) return "keep-session";
   }
 
   if (!params.initialized || params.restoreState === "restoring_auth") {

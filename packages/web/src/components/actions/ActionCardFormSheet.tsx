@@ -53,7 +53,6 @@ import {
   DialogSheetContent,
   DialogTitle,
   Field,
-  FieldDescription,
   FieldError,
   FieldItem,
   FieldLabel,
@@ -70,9 +69,11 @@ import {
   SelectTrigger,
   SelectValue,
   Textarea,
+  Text,
+  helperText,
 } from "@botiverse/raft-ui";
 import { ComboboxSelect } from "@botiverse/raft-ui/wip";
-import { ACTION_CARD_SPEC_LIMITS, checkActionCardFormValues } from "@botiverse/raft-shared";
+import { ACTION_CARD_SPEC_LIMITS, checkActionCardFormValues } from "@botiverse/raft-shared/src/actionCardSpec";
 import type {
   ActionCardFormIssue,
   ActionCardFormSubmission,
@@ -306,7 +307,8 @@ export function ActionCardFormSheet({ formId, form, channelId, canSubmit, submit
               </p>
             ) : null}
             {form.description ? (
-              <DialogDescription><ActionCardPlainText value={form.description} /></DialogDescription>
+              // The sender's words about the form: body text, not helper text.
+              <p className="text-subhead"><ActionCardPlainText value={form.description} /></p>
             ) : null}
             {notice || formIssues.length > 0 ? (
               <Banner status="warning" size="sm" role="alert" className={PROBLEM_SCROLL_MARGIN} data-action-card-form-notice={notice?.kind ?? "issues"}>
@@ -375,7 +377,7 @@ export function ActionCardFormSheet({ formId, form, channelId, canSubmit, submit
               <DialogTitle>{formatMessage({ id: "agent.detail.editProfile.discardTitle" })}</DialogTitle>
               <DialogClose aria-label={formatMessage({ id: "common.confirm.closeDialog" })} />
             </DialogHeader>
-            <DialogBody>{formatMessage({ id: "agent.detail.editProfile.discardBody" })}</DialogBody>
+            <DialogBody><DialogDescription>{helperText(formatMessage({ id: "agent.detail.editProfile.discardBody" }), { why: "consequence", about: "unsaved changes" })}</DialogDescription></DialogBody>
             <DialogFooter>
               <DialogClose render={<Button variant="ghost" size="lg" />}>{formatMessage({ id: "message.chatPanel.overflow.keepEditing" })}</DialogClose>
               <Button variant="danger" size="lg" onClick={handleDiscard}>
@@ -512,7 +514,8 @@ function FormFieldLabel({ htmlFor, label, required }: { htmlFor: string; label: 
 /** The line under a field: its error while it has one, else its help text. */
 function FieldHelp({ id, issue, description }: { id: string; issue: ActionCardFormIssue | null; description: ActionCardSpecMsg | undefined }) {
   if (issue) return <FieldError match id={id} data-action-card-form-issue={issue.code}><ActionCardPlainText value={issue.message} /></FieldError>;
-  if (description) return <FieldDescription id={id}><ActionCardPlainText value={description} /></FieldDescription>;
+  // The sender's help for the field: a note-tier line (still the control's description by id), not helper text.
+  if (description) return <Text.Sans size="small" variant="note" id={id}><ActionCardPlainText value={description} /></Text.Sans>;
   return null;
 }
 

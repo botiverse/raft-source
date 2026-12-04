@@ -3,21 +3,15 @@ import api from "../../api/client";
 import { readCardButtons } from "./connected-apps/ownServerCardButtons";
 import type { AllowCardButtonsOutcome, CardButtonsRead } from "./connected-apps/ownServerCardButtons";
 
-const ENDPOINT_CHANGED = "OWN_SERVER_ACTIONS_ENDPOINT_CHANGED";
-/** Refusals after which there is nothing to allow: read the section again and close the dialog on it. */
-const NOTHING_TO_ALLOW: ReadonlySet<unknown> = new Set([
-  "OWN_SERVER_ACTIONS_NO_ENDPOINT",
-  "OWN_SERVER_ACTIONS_NOT_SERVER_LOCAL",
-  "OWN_SERVER_ACTIONS_PENDING_REVIEW",
-  "OWN_SERVER_ACTIONS_OFFICIAL_APP",
-]);
-
 const pathOf = (clientRowId: string) => `/integrations/clients/${clientRowId}/action-endpoint`;
 
-/** A 409's refusal code (`{ error, code, errorCode }`), or null. */
-function conflictCode(error: unknown): unknown {
-  const response = (error as { response?: { status?: unknown; data?: { code?: unknown } } } | null)?.response;
-  return response?.status === 409 ? response.data?.code ?? null : null;
+/**
+ * refusal-ok: by status and data: every 409 the allow route sends (endpoint changed, none yet,
+ * pending review, official app, approve update required) means the section must be read again; whether
+ * the person is shown a changed endpoint comes from that fresh read, not from the code.
+ */
+function isConflict(error: unknown): boolean {
+  return (error as { response?: { status?: unknown } } | null)?.response?.status === 409;
 }
 
 /**
@@ -29,14 +23,16 @@ function conflictCode(error: unknown): unknown {
  * registration or one not installed here; then, as on any failure, there is no
  * section. An official App reads as `official` (one line, nothing to change).
  *
- * `allow` allows the endpoint in force (or switches an own-Server App's buttons
- * back on), sending exactly the endpoint the person was shown; if the App
- * changed it meanwhile (409), the answer is read again and the new one comes
- * back for them to check. `withdraw` withdraws the allow (or switches an
+ * `allow` allows the endpoint in force the first time (or switches an
+ * own-Server App's buttons back on), sending exactly the endpoint the person
+ * was shown; if the App changed it meanwhile (409), the answer is read again
+ * and the new one comes back for them to check, unless the read is
+ * `endpoint_changed` (someone allowed it meanwhile, then the App changed it):
+ * that is approved in Approve update only, so the allow is `gone`. `withdraw` withdraws the allow (or switches an
  * own-Server App's buttons off). Both read the section again after; other
  * failures throw.
  */
-export function useOwnServerCardButtons(clientRowId: string | null, { installed = false }: { installed?: boolean } = {}) {
+export function useOwnServerCardButtons(clientRowId: string | null, { installed = false, reloadToken }: { installed?: boolean; reloadToken?: number } = {}) {
   const [loaded, setLoaded] = useState<{ clientRowId: string; view: CardButtonsRead } | null>(null);
 
   const read = useCallback(async (id: string): Promise<CardButtonsRead> => {
@@ -48,12 +44,14 @@ export function useOwnServerCardButtons(clientRowId: string | null, { installed 
     }
   }, [installed]);
 
+  // A new `reloadToken` (a change made elsewhere, Approve update) reads again;
+  // the view read before stays until the answer replaces it.
   useEffect(() => {
     if (!clientRowId) return;
     let live = true;
     void read(clientRowId).then((view) => { if (live) setLoaded({ clientRowId, view }); });
     return () => { live = false; };
-  }, [clientRowId, read]);
+  }, [clientRowId, read, reloadToken]);
 
   const reload = useCallback(async (id: string) => {
     const view = await read(id);
@@ -67,12 +65,11 @@ export function useOwnServerCardButtons(clientRowId: string | null, { installed 
     try {
       await api.put(`${pathOf(id)}/own-server-actions`, { action_endpoint: actionEndpoint });
     } catch (error) {
-      const code = conflictCode(error);
-      if (code !== ENDPOINT_CHANGED && !NOTHING_TO_ALLOW.has(code)) throw error;
+      if (!isConflict(error)) throw error;
       const read = await reload(id);
       const view = read?.kind === "view" ? read.view : null;
       const next = view?.actionEndpoint;
-      return code === ENDPOINT_CHANGED && view && next && next !== actionEndpoint && (view.state === "not_allowed" || view.state === "endpoint_changed" || view.state === "off")
+      return view && next && next !== actionEndpoint && (view.state === "not_allowed" || view.state === "off")
         ? { kind: "endpoint_changed", actionEndpoint: next }
         : { kind: "gone" };
     }
@@ -87,6 +84,8 @@ export function useOwnServerCardButtons(clientRowId: string | null, { installed 
     await reload(id);
   }, [clientRowId, reload]);
 
-  const view = clientRowId && loaded?.clientRowId === clientRowId ? loaded.view : null;
-  return { view, allow, withdraw };
+  const settled = clientRowId !== null && loaded?.clientRowId === clientRowId;
+  const view = settled ? loaded.view : null;
+  // `settled`: the App's answer is in (a null view then means there is no section, not that it is still loading).
+  return { view, settled, allow, withdraw };
 }

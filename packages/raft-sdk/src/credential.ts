@@ -1,4 +1,6 @@
 import { currentDate } from "@botiverse/raft-shared/src/clock";
+import { showableRefusalSentence } from "@botiverse/raft-shared/src/refusal";
+import { smallJsonRefusalBody } from "./refusalBody";
 
 import {
   createRaftClient,
@@ -145,6 +147,16 @@ export function parseStoredRaftCredential(value: unknown): StoredRaftCredential 
 }
 
 /**
+ * The refusal's own sentence (the body's `error`, showableRefusalSentence,
+ * never one holding the credential), read only from a small JSON body; else
+ * null. Never throws.
+ */
+async function refusalSentenceOf(response: Response, credential: string): Promise<string | null> {
+  const body = await smallJsonRefusalBody(response);
+  return showableRefusalSentence(body && typeof body === "object" ? (body as { error?: unknown }).error : undefined, [credential]);
+}
+
+/**
  * Validate an existing External Agent credential against Raft, derive its
  * bound identity from the credential-authenticated `whoami` surface, and save
  * it through the caller's explicit store. This does not mint or rotate a
@@ -200,10 +212,12 @@ export async function bootstrapRaftCredential(
   }
 
   if (!response.ok) {
+    // refusal-ok: a 401 is the honest "this key is not taken" (agent_credential_revoked, _unknown, _expired all answer 401); an older Server answered 403.
     if (response.status === 401 || response.status === 403) {
+      const said = await refusalSentenceOf(response, credential);
       throw new RaftCredentialError(
         "CREDENTIAL_REJECTED",
-        "The Raft Server rejected the Agent credential",
+        said ? `The Raft Server rejected the Agent credential: ${said}` : "The Raft Server rejected the Agent credential",
       );
     }
     throw new RaftCredentialError(

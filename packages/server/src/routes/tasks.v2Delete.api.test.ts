@@ -1,7 +1,5 @@
 import { fixturePasswordHash } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
-import { TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 /**
  * Task v2, deleting a task (W6, decided 2026-10-21): deleting a v2 task
  * deletes its conversation with it. Like a deleted channel, the conversation
@@ -24,12 +22,13 @@ import { randomUUID } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
 
 import { getDb } from "../db/index";
-import { channels, externalMessageLinks, featureFlagRules, inboxNotificationFacts, messages, serverMembers, tasks, threadFollows, users } from "../db/schema";
+import { channels, externalMessageLinks, inboxNotificationFacts, messages, serverMembers, tasks, threadFollows, users } from "../db/schema";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { createAgent } from "../services/agentService";
 import { addAgent, addHuman, createChannel } from "../services/channelService";
 import { createServer } from "../services/serverService";
 import * as taskService from "../services/taskService";
+import { seedPreV2Tasks } from "../test/integration/preV2Task";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -213,7 +212,6 @@ async function assertConversationGone(app: { baseUrl: string }, fx: Awaited<Retu
 
 test("web delete of a v2 task: its conversation goes with it, clients are told, and the channel gets no deleted line", async ({ app }) => {
   const fx = await seeded("del-web");
-  await enableTaskV2ConversationsForServer(fx.server.id);
   installRecordingOrchestrator(app.app);
   const { task, conversationChannelId, ownerToken } = await v2TaskWithDiscussion(app, fx, "zebrafish", { type: "user", id: fx.owner.id });
   const channelBefore = await getDb().select({ id: messages.id }).from(messages).where(eq(messages.channelId, fx.channel.id));
@@ -232,7 +230,6 @@ test("web delete of a v2 task: its conversation goes with it, clients are told, 
 
 test("agent delete of a v2 task: the conversation goes with it, no deleted line, the response names the ref", async ({ app }) => {
   const fx = await seeded("del-agent");
-  await enableTaskV2ConversationsForServer(fx.server.id);
   installRecordingOrchestrator(app.app);
   const { task, conversationChannelId, ownerToken } = await v2TaskWithDiscussion(app, fx, "okapi", { type: "agent", id: fx.agent.id });
   const events = installFakeIo(app.app);
@@ -248,7 +245,6 @@ test("agent delete of a v2 task: the conversation goes with it, no deleted line,
 
 test("deleting a v2 task whose conversation was bridged externally cannot fail: the bridged message keeps its row", async ({ app }) => {
   const fx = await seeded("del-bridged");
-  await enableTaskV2ConversationsForServer(fx.server.id);
   installRecordingOrchestrator(app.app);
   const { task, conversationChannelId, ownerToken } = await v2TaskWithDiscussion(app, fx, "narwhal", { type: "user", id: fx.owner.id });
   const [reply] = await getDb().select().from(messages).where(eq(messages.channelId, conversationChannelId)).limit(1);
@@ -269,7 +265,6 @@ test("deleting a v2 task whose conversation was bridged externally cannot fail: 
 
 test("deleting a v2 task without a conversation yet: no deleted line, task:deleted without a conversation", async ({ app }) => {
   const fx = await seeded("del-lazy");
-  await enableTaskV2ConversationsForServer(fx.server.id);
   installRecordingOrchestrator(app.app);
   const { tasks: [task] } = await taskService.createTasks(fx.channel.id, "user", fx.owner.id, [{ title: "never discussed" }], { initiatingServerId: fx.server.id });
   const token = await login(app.baseUrl, fx.owner.email);
@@ -284,7 +279,7 @@ test("deleting a v2 task without a conversation yet: no deleted line, task:delet
 test("deleting a pre-v2 task keeps the staging behavior: the 🗑 deleted line in the channel, the host message stays", async ({ app }) => {
   const fx = await seeded("del-legacy");
   installRecordingOrchestrator(app.app);
-  const { tasks: [task], hostMessages: [host] } = await taskService.createTasks(fx.channel.id, "user", fx.owner.id, [{ title: "old style" }]);
+  const { tasks: [task], hostMessages: [host] } = await seedPreV2Tasks(fx.channel.id, "user", fx.owner.id, [{ title: "old style" }]);
   const token = await login(app.baseUrl, fx.owner.email);
   const res = await fetch(`${app.baseUrl}/api/tasks/${task!.id}`, { method: "DELETE", headers: humanHeaders(token, fx.server.id) });
   assert.equal(res.status, 200, await res.clone().text());
@@ -310,7 +305,6 @@ async function highWater(channelId: string) {
 
 test("deleting the newest v2 task does not free its number: the next v2 task gets max + 1", async ({ app }) => {
   const fx = await seeded("del-renumber-v2");
-  await enableTaskV2ConversationsForServer(fx.server.id);
   installRecordingOrchestrator(app.app);
   const { tasks: created } = await taskService.createTasks(fx.channel.id, "user", fx.owner.id, [{ title: "first" }, { title: "second" }], { initiatingServerId: fx.server.id });
   assert.deepEqual(created.map((task) => task.taskNumber), [1, 2]);
@@ -326,44 +320,14 @@ test("deleting the newest v2 task does not free its number: the next v2 task get
   // The agent path allocates the same way.
   // Assigned creation (the agent `task create --assign` path) allocates the same way.
   const { tasks: [assigned] } = await taskService.createTasksWithAssignmentReceipt(
-    fx.channel.id, "agent", fx.agent.id, [{ title: "fourth" }], { type: "agent", id: fx.agent.id }, { assigneeName: fx.agent.name },
+    fx.channel.id, "agent", fx.agent.id, [{ title: "fourth" }], { type: "agent", id: fx.agent.id },
   );
   assert.equal(assigned!.taskNumber, 4);
   assert.equal(await taskService.getTaskByNumber(fx.channel.id, 2), null, "#2 stays gone rather than naming another task");
 });
 
-test("after a v2 delete, a pre-v2 task (flag off) also gets max + 1, not the deleted number", async ({ app }) => {
-  const fx = await seeded("del-renumber-legacy");
-  await enableTaskV2ConversationsForServer(fx.server.id);
-  installRecordingOrchestrator(app.app);
-  const { tasks: created } = await taskService.createTasks(fx.channel.id, "user", fx.owner.id, [{ title: "one" }, { title: "two" }, { title: "three" }], { initiatingServerId: fx.server.id });
-  assert.deepEqual(created.map((task) => task.taskNumber), [1, 2, 3]);
-  await deleteTaskAsOwner(app, fx, created[2]!.id);
-
-  await getDb().delete(featureFlagRules).where(eq(featureFlagRules.flagKey, TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY));
-  const { tasks: [legacy], hostMessages: [host] } = await taskService.createTasks(fx.channel.id, "user", fx.owner.id, [{ title: "pre-v2 style" }]);
-  assert.ok(host, "flag off: the task has a visible host message");
-  assert.equal(legacy!.taskNumber, 4, "#3 is not reused by a pre-v2 task either");
-
-  // Converting a message (flag off) allocates past the mark too.
-  const token = await login(app.baseUrl, fx.owner.email);
-  const sent = await fetch(`${app.baseUrl}/api/messages`, {
-    method: "POST", headers: humanHeaders(token, fx.server.id), body: JSON.stringify({ channelId: fx.channel.id, content: "convert me" }),
-  });
-  assert.equal(sent.status, 200, await sent.clone().text());
-  const plain = await waitFor("the plain message", async () => {
-    const [row] = await getDb().select().from(messages).where(and(eq(messages.channelId, fx.channel.id), eq(messages.content, "convert me")));
-    return row ?? null;
-  });
-  await deleteTaskAsOwner(app, fx, legacy!.id);
-  const converted = await taskService.convertMessageToTask(plain.id, "user", fx.owner.id, fx.channel.id);
-  assert.ok(typeof converted !== "string", String(converted));
-  assert.equal(converted.taskNumber, 5, "#4 (deleted) is not reused by a convert");
-});
-
 test("concurrent creates after a delete still get distinct numbers, all past the deleted one", async ({ app }) => {
   const fx = await seeded("del-renumber-race");
-  await enableTaskV2ConversationsForServer(fx.server.id);
   installRecordingOrchestrator(app.app);
   const { tasks: created } = await taskService.createTasks(fx.channel.id, "user", fx.owner.id, [{ title: "a" }, { title: "b" }], { initiatingServerId: fx.server.id });
   await deleteTaskAsOwner(app, fx, created[1]!.id);
@@ -373,7 +337,7 @@ test("concurrent creates after a delete still get distinct numbers, all past the
     taskService.createTasks(fx.channel.id, "user", fx.member.id, [{ title: "race 3" }], { initiatingServerId: fx.server.id }),
     taskService.createTasks(fx.channel.id, "agent", fx.agent.id, [{ title: "race 4" }], { initiatingServerId: fx.server.id }),
     taskService.createTasksWithAssignmentReceipt(
-      fx.channel.id, "agent", fx.agent.id, [{ title: "race 5" }], { type: "agent", id: fx.agent.id }, { assigneeName: fx.agent.name },
+      fx.channel.id, "agent", fx.agent.id, [{ title: "race 5" }], { type: "agent", id: fx.agent.id },
     ),
   ]);
   const numbers = batches.flatMap((batch) => batch.tasks.map((task) => task.taskNumber)).sort((a, b) => a - b);

@@ -11,7 +11,7 @@ import { PRODUCT_EVENT_SINK_APP_KEY } from "../services/productEventIngest";
 import type { ProductEventRow, ProductEventSink } from "../services/productEventScopeDbWriter";
 import { createServer } from "../services/serverService";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableExternalChannelsFlag, login, seedUser } from "../test/externalInviteFixture";
+import { login, seedUser } from "../test/externalInviteFixture";
 
 // #triage:#536: connecting a server that already has a channel of the joint
 // channel's name can never succeed (a joint channel has one name on every
@@ -31,7 +31,6 @@ async function seedHost(baseUrl: string) {
   const owner = await person(baseUrl, "nt-host-owner");
   const server = await createServer("Name Host", `nt-host-${randomBytes(4).toString("hex")}`, owner.id);
   await getDb().update(servers).set({ plan: "pro" }).where(eq(servers.id, server.id));
-  await enableExternalChannelsFlag(server.id);
   const room = await createChannel(server.id, `nt-room-${randomBytes(4).toString("hex")}`, undefined, "private", { type: "user", id: owner.id });
   return { owner, server, room };
 }

@@ -22,12 +22,15 @@ import { marketplaceReviewOutboxOldestUndeliveredAgeSeconds, marketplaceReviewOu
 import { dbTest as test } from "../test/integration/dbTest";
 import type { createSeed } from "../test/integration/seed";
 import { setDefaultTraceTracer } from "../tracing/semanticTrace";
+import { vi } from "vitest";
 import { subscribeAgentCredentialRevocation } from "./agentCredentialRevocationBus";
 import { createAgent } from "./agentService";
+import * as appNotificationDeliveryService from "./appNotificationDeliveryService";
 import { createAppOutboundPermissionRevision } from "./appOutboundPermissionService";
 import { setListChangedRealtimeIO } from "./listChangedRealtime";
 import {
   drainMarketplaceReviewOutbox,
+  drainMarketplaceReviewOutboxApp,
   marketplaceReviewSideEffectSinks,
   pruneDeliveredMarketplaceReviewOutbox,
   reportMarketplaceReviewOutboxBacklog,
@@ -444,6 +447,137 @@ test("one App's rows go in order, and a row that fails holds back only its own A
   assert.deepEqual(sent, [`ping ${s1}`, `bot ${s3} ${removedAgent}`, `ping ${s4}`]);
   const rows = await outboxOf(db, [appA]);
   assert.deepEqual(rows.map((row) => [row.attempts, row.lastError, row.deliveredAt !== null]), [[2, null, true], [1, null, true], [1, null, true]]);
+});
+
+test("a row whose database write fails rolls back only its own writes and still records its attempt and error", async ({ db }) => {
+  const clientId = randomUUID();
+  const [s1, s2, s3] = [randomUUID(), randomUUID(), randomUUID()];
+  const removedAgent = randomUUID();
+  const insert = (kind: "app_bot_removed" | "permission_updates_changed", serverId: string, agentId: string | null = null) =>
+    db.insert(marketplaceReviewOutbox).values({ clientId, kind, serverId, agentId, cause: "fixture" }).returning();
+  const [first] = await insert("permission_updates_changed", s1);
+  const [removal] = await insert("app_bot_removed", s2, removedAgent);
+  const [later] = await insert("permission_updates_changed", s3);
+
+  const sent: string[] = [];
+  const sinks: MarketplaceReviewSideEffectSinks = {
+    async appBotRemoved(bot) { sent.push(`bot ${bot.serverId} ${bot.agentId}`); },
+    permissionUpdatesChanged(serverId) { sent.push(`ping ${serverId}`); },
+  };
+  // Queuing agent.removed writes, then a statement fails in Postgres.
+  const emit = vi.spyOn(appNotificationDeliveryService, "emitAgentsRemovedFromDirectory").mockImplementationOnce(async (_input, executor) => {
+    await executor.update(marketplaceReviewOutbox).set({ cause: "written before the failure" }).where(eq(marketplaceReviewOutbox.id, removal!.id));
+    await executor.execute(sql`SELECT 1 / 0`);
+  });
+  try {
+    assert.deepEqual(await drainMarketplaceReviewOutboxApp({ clientId, sinks }), { clientId, delivered: 1, failed: 1, busy: false });
+  } finally {
+    emit.mockRestore();
+  }
+  assert.deepEqual(sent.splice(0), [`ping ${s1}`]);
+  const byId = new Map((await outboxOf(db, [clientId])).map((row) => [row.id, row]));
+  assert.deepEqual([byId.get(first!.id)!.deliveredAt !== null, byId.get(first!.id)!.attempts], [true, 1], "the row before it is delivered");
+  const failed = byId.get(removal!.id)!;
+  assert.deepEqual([failed.deliveredAt, failed.attempts, failed.cause], [null, 1, "fixture"], "its own write rolled back, its attempt recorded");
+  assert.match(failed.lastError ?? "", /^Failed query: SELECT 1 \/ 0/);
+  assert.deepEqual([byId.get(later!.id)!.deliveredAt, byId.get(later!.id)!.attempts], [null, 0], "the App's later row waits");
+
+  // Next pass: the row goes, then the one behind it.
+  assert.deepEqual(await drainMarketplaceReviewOutboxApp({ clientId, sinks }), { clientId, delivered: 2, failed: 0, busy: false });
+  assert.deepEqual(sent, [`bot ${s2} ${removedAgent}`, `ping ${s3}`]);
+  const rows = await outboxOf(db, [clientId]);
+  assert.deepEqual(rows.map((row) => [row.attempts, row.lastError, row.deliveredAt !== null]), [[1, null, true], [2, null, true], [1, null, true]]);
+});
+
+// ── A kind this version does not know (a newer version's, during a rolling deploy or after a rollback) ──
+
+/**
+ * A row of a kind this version does not know, as a newer version would write
+ * it: the newer migration widens the kind CHECK, so this drops it (DDL: the
+ * case's database is not reused after it).
+ */
+async function newerKindRow(db: Database, clientId: string, kind = "a_newer_kind") {
+  await db.execute(sql`ALTER TABLE marketplace_review_outbox DROP CONSTRAINT IF EXISTS marketplace_review_outbox_kind_valid`);
+  const { rows } = await db.execute<{ id: string }>(sql`
+    INSERT INTO marketplace_review_outbox (client_id, kind, server_id, cause)
+    VALUES (${clientId}::uuid, ${kind}, ${randomUUID()}::uuid, 'fixture')
+    RETURNING id`);
+  return rows[0]!.id;
+}
+
+const knownPing = (db: Database, clientId: string, serverId: string) =>
+  db.insert(marketplaceReviewOutbox).values({ clientId, kind: "permission_updates_changed", serverId, cause: "fixture" }).returning();
+
+const pingSinks = (sent: string[]): MarketplaceReviewSideEffectSinks => ({
+  async appBotRemoved(bot) { sent.push(`bot ${bot.serverId} ${bot.agentId}`); },
+  permissionUpdatesChanged(serverId) { sent.push(`ping ${serverId}`); },
+});
+
+const untouched = async (db: Database, id: string) => {
+  const [row] = await db.select().from(marketplaceReviewOutbox).where(eq(marketplaceReviewOutbox.id, id));
+  return [row!.attempts, row!.lastError, row!.deliveredAt];
+};
+
+test("a row of a kind this version does not know is left untouched and does not hold back its App's later rows", async ({ db }) => {
+  const clientId = randomUUID();
+  const s1 = randomUUID();
+  const newer = await newerKindRow(db, clientId);
+  const [known] = await knownPing(db, clientId, s1);
+  const sent: string[] = [];
+
+  assert.deepEqual(await drainMarketplaceReviewOutboxApp({ clientId, sinks: pingSinks(sent) }), { clientId, delivered: 1, failed: 0, busy: false });
+  assert.deepEqual(sent.splice(0), [`ping ${s1}`]);
+  assert.notEqual((await untouched(db, known!.id))[2], null, "the known row behind it is delivered");
+  assert.deepEqual(await untouched(db, newer), [0, null, null], "not attempted, no error, not delivered");
+
+  // Later passes leave it too.
+  assert.deepEqual(await drainMarketplaceReviewOutboxApp({ clientId, sinks: pingSinks(sent) }), { clientId, delivered: 0, failed: 0, busy: false });
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await untouched(db, newer), [0, null, null]);
+});
+
+test("a row of an unknown kind between two known rows: both known rows go in order, the middle one stays as it was", async ({ db }) => {
+  const clientId = randomUUID();
+  const [s1, s3] = [randomUUID(), randomUUID()];
+  const [first] = await knownPing(db, clientId, s1);
+  const middle = await newerKindRow(db, clientId);
+  const [last] = await knownPing(db, clientId, s3);
+  const sent: string[] = [];
+
+  assert.deepEqual(await drainMarketplaceReviewOutboxApp({ clientId, sinks: pingSinks(sent) }), { clientId, delivered: 2, failed: 0, busy: false });
+  assert.deepEqual(sent, [`ping ${s1}`, `ping ${s3}`]);
+  const rows = await outboxOf(db, [clientId]);
+  assert.deepEqual(rows.map((row) => [row.id, row.attempts, row.lastError, row.deliveredAt !== null]), [
+    [first!.id, 1, null, true],
+    [middle, 0, null, false],
+    [last!.id, 1, null, true],
+  ]);
+});
+
+test("the poll skips an App whose only undelivered rows are of unknown kinds, names them in one info line, and still counts them in the backlog", async ({ db }) => {
+  resetMarketplaceReviewOutboxBacklogForTests();
+  const [onlyNewer, other] = [randomUUID(), randomUUID()];
+  const s1 = randomUUID();
+  const newer = await newerKindRow(db, onlyNewer); // the oldest undelivered row
+  await knownPing(db, other, s1);
+  const sent: string[] = [];
+  const info = vi.spyOn(console, "info").mockImplementation(() => {});
+  try {
+    // One App per poll: the App with only an unknown row does not take the slot.
+    assert.deepEqual(await drainMarketplaceReviewOutbox({ sinks: pingSinks(sent), appBatchSize: 1 }), { apps: 1, busy: 0, delivered: 1, failed: 0 });
+    assert.deepEqual(sent, [`ping ${s1}`]);
+    assert.deepEqual(info.mock.calls, [["[MarketplaceReviewOutbox] left rows of kinds this version does not know:", `a_newer_kind:${newer}`]]);
+    // The same rows left on the next poll (a rollback that stays): no second line.
+    await drainMarketplaceReviewOutbox({ sinks: pingSinks(sent), appBatchSize: 1 });
+    assert.equal(info.mock.calls.length, 1);
+  } finally {
+    info.mockRestore();
+  }
+  assert.deepEqual(await untouched(db, newer), [0, null, null]);
+
+  await reportMarketplaceReviewOutboxBacklog();
+  assert.equal((await marketplaceReviewOutboxUndeliveredRows.get()).values[0]?.value, 1, "a skipped row is still backlog");
+  resetMarketplaceReviewOutboxBacklogForTests();
 });
 
 test("the backlog gauges report the oldest undelivered row's age and the count, 0 once delivered", async ({ db }) => {

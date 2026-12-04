@@ -13,6 +13,7 @@ import { actionCards, agentApiIdempotencyKeys, tasks, users } from "../db/schema
 import { createServer } from "../services/serverService";
 import { createAgent } from "../services/agentService";
 import { addAgent, addHuman, createChannel } from "../services/channelService";
+import { createMessage } from "../services/messageService";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { AgentOrchestrator } from "../services/agentOrchestrator";
 import {
@@ -29,6 +30,8 @@ type Fixture = {
   agentId: string;
   agentName: string;
   apiKey: string;
+  /** Task v2: an agent's task always has a source; `post` fills it in for task creates. */
+  sourceId: string;
 };
 
 type Reply = { status: number; body: Record<string, unknown> };
@@ -80,15 +83,19 @@ async function seedFixture(label: string): Promise<Fixture> {
     issuedVia: "computer",
     createdByUserId: null,
   });
-  return { channelId: channel.id, channelName: channel.name, agentId: agent.id, agentName: agent.name, apiKey };
+  const source = await createMessage(channel.id, "agent", agent.id, "the request these tasks come from");
+  return { channelId: channel.id, channelName: channel.name, agentId: agent.id, agentName: agent.name, apiKey, sourceId: source.id };
 }
 
 async function post(baseUrl: string, fixture: Fixture, path: string, body: Record<string, unknown>): Promise<Reply> {
+  const sent = path === "/tasks" && Array.isArray(body.tasks)
+    ? { ...body, tasks: (body.tasks as Record<string, unknown>[]).map((task) => ({ source_message_id: fixture.sourceId, ...task })) }
+    : body;
   const res = await fetch(`${baseUrl}/internal/agent-api${path}`, {
     method: "POST",
     headers: { Authorization: `Bearer ${fixture.apiKey}`, "Content-Type": "application/json" },
     signal: AbortSignal.timeout(15_000),
-    body: JSON.stringify(body),
+    body: JSON.stringify(sent),
   });
   return { status: res.status, body: await res.json() as Record<string, unknown> };
 }
@@ -164,13 +171,12 @@ test("task create: without a key every request creates (unchanged behaviour)", a
   assert.equal((await ledgerRows(fixture.agentId, "taskCreate")).length, 0, "no key, no ledger row");
 });
 
-test("task create: an assigned create replays its assignment receipt too", async ({ app }) => {
+test("task create: an assigned create replays too", async ({ app }) => {
   app.app.set("agentOrchestrator", new AgentOrchestrator());
   const fixture = await seedFixture("idem-task-assigned");
   const body = { channel: `#${fixture.channelName}`, tasks: [{ title: "self-start" }], assignee: `@${fixture.agentName}`, idempotencyKey: "assigned-1" };
   const first = await post(app.baseUrl, fixture, "/tasks", body);
   assert.equal(first.status, 200, JSON.stringify(first.body));
-  assert.ok(first.body.assignmentReceipt, "assigned create returns a receipt");
   const replay = await post(app.baseUrl, fixture, "/tasks", body);
   assert.deepEqual(replay.body, first.body);
   assert.equal(await taskCount(fixture.channelId), 1);

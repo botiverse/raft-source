@@ -39,6 +39,7 @@ import {
   PI_REQUEST_LOG_DIR_NAME,
 } from "./contextViewStore";
 import { isPiRequestLogRuntime, sweepPiRequestLogs } from "./piRequestLog";
+import type { HostedAgentSession } from "../agentHost/agentLifecycleHost";
 
 /**
  * View Context v0, daemon side (Claude Code, Kimi, Pi, Built-in and Codex). Owns, per agent:
@@ -64,6 +65,13 @@ import { isPiRequestLogRuntime, sweepPiRequestLogs } from "./piRequestLog";
  *   (claudeSessionRestore.ts) -> redaction -> one result POST, never retried.
  *
  * Nothing here can fail a send or a start: every error is traced and dropped.
+ *
+ * core.ts creates one for every agent host: it reports availability after
+ * each `ready`, and the OAR host tells it of its sessions and the sends the
+ * Server accepted (`onHostedSessionStart`, `onMessageCommitted`). What it
+ * knows of each agent comes from the legacy host (`bindHost`), which holds
+ * the agents' processes, restart snapshots and the OAR host's sessions; a
+ * legacy host constructed on its own (tests) makes its own.
  */
 
 /** What the daemon knows of one agent (from its live process or restart snapshot). */
@@ -82,6 +90,23 @@ export interface ContextViewAgentFacts {
   resolveSessionFile(): string | null;
 }
 
+/** What the context view reads of the agents, from the host that holds them (`bindHost`). */
+export interface ContextViewAgentsHost {
+  agentFacts(agentId: string): ContextViewAgentFacts;
+  runningAgentIds(): string[];
+}
+
+/** Unbound: no agent is known (nothing indexed, reported or answered as found). */
+const NO_AGENT_FACTS: ContextViewAgentFacts = {
+  runtime: null,
+  serverId: null,
+  sessionId: null,
+  running: false,
+  sessionRoot: null,
+  allowedRoots: [],
+  resolveSessionFile: () => null,
+};
+
 export type ContextViewTraceRecorder = (name: string, attrs: Record<string, unknown>, status?: "ok" | "error") => void;
 
 export interface AgentContextViewServiceOptions {
@@ -96,8 +121,8 @@ export interface AgentContextViewServiceOptions {
   apiKey: string;
   fetchImpl: ContextViewFetch;
   sendToServer(frame: AgentContextViewAvailabilityMessage): void;
-  agentFacts(agentId: string): ContextViewAgentFacts;
-  runningAgentIds(): string[];
+  /** What it knows of the agents; or bound later (`bindHost`). */
+  agents?: ContextViewAgentsHost;
   recordTrace: ContextViewTraceRecorder;
   /** Reads and restores one session file. By default in a child process of this binary (tests inject one). */
   restore?: ContextViewRestorer;
@@ -134,7 +159,7 @@ export const AGENT_CONTEXT_VIEW_AVAILABILITY_REFRESH_MAX_MS = 24 * 60 * 60 * 100
 const AVAILABILITY_REFRESH_JITTER_MS = 4 * 60 * 60 * 1000;
 
 /** The runtimes this daemon can restore a context view for. */
-export const CONTEXT_VIEW_SUPPORTED_RUNTIMES: readonly string[] = ["claude", "kimi-sdk", "pi", "builtin", "codex"];
+export const CONTEXT_VIEW_SUPPORTED_RUNTIMES: readonly string[] = ["claude", "kimi-sdk", "pi", "pi-sdk", "builtin", "codex"];
 
 const DEFAULT_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 /** On a write, the index is compacted at most this often (the sweep does it hourly too). */
@@ -177,8 +202,16 @@ export class AgentContextViewService {
    */
   private requestChain: Promise<void> = Promise.resolve();
   private readonly restoreAbort = new AbortController();
+  private host: ContextViewAgentsHost | null = null;
+  /**
+   * RFC 060: per agent, the last session another host (the OAR host) started
+   * for it, so its messages can still be viewed after that session ended.
+   * Forgotten when the agent starts on the legacy host (`forgetHostedSession`).
+   */
+  private readonly lastHostedSessions = new Map<string, HostedAgentSession>();
 
   constructor(private readonly options: AgentContextViewServiceOptions) {
+    this.host = options.agents ?? null;
     this.now = options.now ?? Date.now;
     this.retentionDays = options.retentionDays ?? AGENT_CONTEXT_VIEW_DEFAULT_RETENTION_DAYS;
     this.timers = options.timers ?? DEFAULT_TIMERS;
@@ -201,7 +234,7 @@ export class AgentContextViewService {
   }
 
   /** The agent's own server's data directory (its config's server id); null when it has none (or not a valid one). */
-  private agentServerDir(agentId: string, facts: ContextViewAgentFacts = this.options.agentFacts(agentId)): ContextViewServerDir | null {
+  private agentServerDir(agentId: string, facts: ContextViewAgentFacts = this.agentFacts(agentId)): ContextViewServerDir | null {
     return this.serverDir(facts.serverId, "agent");
   }
 
@@ -248,7 +281,7 @@ export class AgentContextViewService {
       this.lastReported.delete(agentId);
       return;
     }
-    if (trigger === "server_features" && this.options.agentFacts(agentId).running) void this.reportAvailability(agentId, "gate_on");
+    if (trigger === "server_features" && this.agentFacts(agentId).running) void this.reportAvailability(agentId, "gate_on");
   }
 
   /**
@@ -273,6 +306,40 @@ export class AgentContextViewService {
     for (const [agentId, dir] of targets) this.observeFlagIn(agentId, enabled, "server_features", dir);
   }
 
+  /** The host that holds the agents (the legacy host): what is known of each, read at every use. */
+  bindHost(host: ContextViewAgentsHost): void {
+    this.host = host;
+  }
+
+  private agentFacts(agentId: string): ContextViewAgentFacts {
+    return this.host ? this.host.agentFacts(agentId) : NO_AGENT_FACTS;
+  }
+
+  private runningAgentIds(): string[] {
+    return this.host ? this.host.runningAgentIds() : [];
+  }
+
+  /** RFC 060: a session of another host opened or took a newer start; it is read as the legacy host's agents are. */
+  onHostedSessionStart(agentId: string, session: HostedAgentSession, enabled: boolean): void {
+    this.lastHostedSessions.set(agentId, session);
+    this.onAgentStart(agentId, enabled);
+  }
+
+  /** The last session another host started for the agent; null when none (or the agent started on the legacy host since). */
+  lastHostedSession(agentId: string): HostedAgentSession | null {
+    return this.lastHostedSessions.get(agentId) ?? null;
+  }
+
+  /** The agents with a last session of another host. */
+  lastHostedAgentIds(): string[] {
+    return [...this.lastHostedSessions.keys()];
+  }
+
+  /** The agent started on the legacy host: its last session on another host is no longer read. */
+  forgetHostedSession(agentId: string): void {
+    this.lastHostedSessions.delete(agentId);
+  }
+
   /** An agent (re)started with this config flag: observe it and report availability. */
   onAgentStart(agentId: string, enabled: boolean): void {
     this.observeFlag(agentId, enabled, "start");
@@ -284,7 +351,7 @@ export class AgentContextViewService {
     // A ready may be the first moment the daemon knows its server: the startup sweep waits for it.
     if (this.sweepTimer !== null) this.queueStartupSweep();
     this.lastReported.clear();
-    for (const agentId of this.options.runningAgentIds()) {
+    for (const agentId of this.runningAgentIds()) {
       if (this.isEnabled(agentId)) void this.reportAvailability(agentId, trigger, true);
     }
   }
@@ -315,7 +382,7 @@ export class AgentContextViewService {
   }
 
   private async indexSend(agentId: string, messageId: string, route: "send" | "task_reply"): Promise<void> {
-    const facts = this.options.agentFacts(agentId);
+    const facts = this.agentFacts(agentId);
     const runtime = facts.runtime;
     if (!runtime || !CONTEXT_VIEW_SUPPORTED_RUNTIMES.includes(runtime)) {
       this.trace("daemon.agent_context_view.index", { agentId, route, runtime: runtime ?? "unknown", outcome: "unsupported_runtime" });
@@ -391,7 +458,7 @@ export class AgentContextViewService {
           continue;
         }
         const { dropped } = this.compact(dir, agentId);
-        if (dropped > 0 && this.isEnabled(agentId) && this.options.agentFacts(agentId).running) {
+        if (dropped > 0 && this.isEnabled(agentId) && this.agentFacts(agentId).running) {
           void this.reportAvailability(agentId, "retention");
         }
       } catch (error) {
@@ -412,7 +479,7 @@ export class AgentContextViewService {
    */
   requestLogDir(agentId: string): string | null {
     if (!this.isEnabled(agentId)) return null;
-    const dir = this.serverDir(this.options.agentFacts(agentId).serverId, "agent");
+    const dir = this.serverDir(this.agentFacts(agentId).serverId, "agent");
     return dir === null ? null : ensureContextViewRequestLogDir(dir, agentId);
   }
 
@@ -477,7 +544,7 @@ export class AgentContextViewService {
   // Availability
 
   async availability(agentId: string): Promise<AgentContextViewAvailabilityMessage | null> {
-    const facts = this.options.agentFacts(agentId);
+    const facts = this.agentFacts(agentId);
     if (!facts.runtime) return null;
     const dir = this.agentServerDir(agentId, facts);
     const lines = dir === null ? [] : readContextViewIndex(dir, agentId);
@@ -588,7 +655,7 @@ export class AgentContextViewService {
   private async resolve(request: AgentContextViewRequestMessage | AgentContextSearchRequestMessage, receivedAt: number): Promise<ContextViewRestored> {
     const { agentId, messageId } = request;
     if (!this.isEnabled(agentId)) return failure("not_found", "gate_off");
-    const facts = this.options.agentFacts(agentId);
+    const facts = this.agentFacts(agentId);
     // The boundary between servers on a shared Computer: this daemon's key
     // uploads only its own server's agents, so a request for an agent of
     // another server (or before the connected server is known) is not_found.

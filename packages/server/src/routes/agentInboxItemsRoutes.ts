@@ -21,10 +21,10 @@
 // records its turns (and the WeChat mirror).
 import type { Request, Response } from "express";
 import {
+  AGENT_API_INBOX_ROWS_MAX_WAITING_ROWS,
   AGENT_INBOX_DISMISS_BEFORE_MIN_AGE_MS,
   AGENT_INBOX_DISMISS_BEFORE_NEXT_ACTION,
   AGENT_INBOX_DISMISS_MAX_ITEMS,
-  AGENT_INBOX_READ_MAX_CHARS,
   AGENT_INBOX_READ_MAX_ENTRIES,
   AGENT_INBOX_READ_REMAINING_CAP,
   RAFT_CLIENT_CAPABILITIES_HEADER,
@@ -46,6 +46,8 @@ import * as reminderCrud from "../apps/reminder/crud";
 import { refuse } from "../lib/refusal";
 import type { AgentOrchestrator } from "../services/agentOrchestrator";
 import { renderAgentFacingContents } from "../services/agentFacingContent";
+import { appNotificationWakeRulesEnabled } from "../services/agentAppNotificationChoices";
+import { appEventReadContent } from "../services/appEventInboxRow";
 import {
   appEventMessage,
   conversationItemRows,
@@ -179,7 +181,7 @@ export async function inboxItemsListFields(input: {
       appRowsOnly: true,
     };
   }
-  const conversations = await conversationItemRows({ items: input.list.items, pageRows: input.pageRows, preLaunchBefore: launch?.dayStart ?? null });
+  const conversations = await conversationItemRows({ agentId: input.agentId, serverId: input.serverId, items: input.list.items, pageRows: input.pageRows, preLaunchBefore: launch?.dayStart ?? null });
   let apps: AgentApiInboxItemRow[] = [];
   let reminders: AgentApiInboxItemRow[] = [];
   let omittedApps = 0;
@@ -217,15 +219,28 @@ export async function inboxRowsForTargets(input: {
   targets: AgentApiInboxRowsBody["targets"];
   /** The body's `withBehind`: answer the rows that are behind too (the asker adds what it holds). */
   withBehind?: boolean;
+  /** The body's `withWaiting`: also answer the conversations not named where a person is waiting on the agent. */
+  withWaiting?: boolean;
   /** agentApiClientKind(req): `daemon` when the agent's Computer asks, not the agent. */
   clientKind: string;
 }): Promise<AgentApiInboxRowsResponse> {
   // The contract takes a UUID in either case; the view's target_id is the lowercase text Postgres prints.
   const targets = input.targets.map((target) => ({ channelId: target.channelId.toLowerCase(), newestSeq: target.newestSeq }));
-  const { items, pageRows, behind, otherUnread } = await channelService.listAgentInboxRowsForTargets(input.agentId, targets, { withBehind: input.withBehind === true });
-  const listed = await conversationItemRows({ items, pageRows, preLaunchBefore: inboxItemsLaunch()?.dayStart ?? null });
+  const withWaiting = input.withWaiting === true;
+  const { items, pageRows, waitingItems, waitingPageRows, behind, otherUnread } = await channelService.listAgentInboxRowsForTargets(input.agentId, targets, {
+    withBehind: input.withBehind === true,
+    withWaiting,
+    maxWaiting: AGENT_API_INBOX_ROWS_MAX_WAITING_ROWS,
+    serverId: input.serverId,
+  });
+  const preLaunchBefore = inboxItemsLaunch()?.dayStart ?? null;
+  const listed = await conversationItemRows({ agentId: input.agentId, serverId: input.serverId, items, pageRows, preLaunchBefore });
   // The Computer matches rows to what it asked by id, not by `target` (it builds that string in its own code). `pageRows` is in the rows' order.
   const rows = listed.map((row, index) => ({ ...row, channelId: pageRows[index]!.targetId }));
+  const waitingRows = withWaiting && waitingItems && waitingPageRows
+    ? (await conversationItemRows({ agentId: input.agentId, serverId: input.serverId, items: waitingItems, pageRows: waitingPageRows, preLaunchBefore }))
+      .map((row, index) => ({ ...row, channelId: waitingPageRows[index]!.targetId }))
+    : undefined;
   recordTraceEvent("server.agent_api.inbox_rows", {
     agent_id: input.agentId,
     server_id: input.serverId,
@@ -234,8 +249,11 @@ export async function inboxRowsForTargets(input: {
     rows_count: rows.length,
     behind_count: behind,
     with_behind_mode: input.withBehind === true ? "on" : "off",
+    with_waiting_mode: withWaiting ? "on" : "off",
+    waiting_rows_count: waitingRows?.length ?? 0,
+    rows_waiting_count: rows.filter((row) => row.waitingSince).length,
   });
-  return { rows, ...(input.withBehind === true ? { withBehind: true as const } : {}), behind, otherUnread };
+  return { rows, ...(input.withBehind === true ? { withBehind: true as const } : {}), ...(waitingRows ? { waitingRows } : {}), behind, otherUnread };
 }
 
 // ---------------------------------------------------------------------------
@@ -257,7 +275,6 @@ export type ServeConversationRead = (
   input: {
     target: string;
     limit: number;
-    maxChars: number;
     sink: ServeConversationReadSink;
   },
 ) => Promise<void>;
@@ -280,6 +297,21 @@ async function remainingConversationMessages(input: { storageChannelId: string; 
     sql`${messages.deletedAt} is null`,
   )).limit(AGENT_INBOX_READ_REMAINING_CAP + 1);
   return { remaining: Math.min(rows.length, AGENT_INBOX_READ_REMAINING_CAP), capped: rows.length > AGENT_INBOX_READ_REMAINING_CAP };
+}
+
+/**
+ * RFC 081 §15.3 (#proj-apps:#101): whether an App read shows each event's
+ * title above its text: app_notification_wake_rules_v0 on for the server
+ * (the one flag of the new row format, D28) and some event has a title.
+ */
+async function eventTitlesShown(serverId: string, events: readonly { title: string | null }[]): Promise<boolean> {
+  return events.some((event) => event.title !== null) && await appNotificationWakeRulesEnabled(serverId);
+}
+
+/** An App read entry with its event's title above its full text (appEventReadContent), when shown; else as it was. */
+function withEventTitle(entry: Record<string, unknown>, event: Parameters<typeof appEventReadContent>[1], shown: boolean): Record<string, unknown> {
+  if (!shown || typeof entry.content !== "string") return entry;
+  return { ...entry, content: appEventReadContent(entry.content, event) };
 }
 
 export async function handleInboxRead(req: Request, res: Response, deps: { serveConversation: ServeConversationRead; prepare: InboxReadPrepare }): Promise<void> {
@@ -318,7 +350,6 @@ export async function handleInboxRead(req: Request, res: Response, deps: { serve
     await deps.serveConversation(req, res, {
       target: target.target,
       limit,
-      maxChars: AGENT_INBOX_READ_MAX_CHARS,
       sink: async (history, facts) => {
         const seqOf = (value: unknown): number | null | undefined => (typeof value === "number" || value === null ? value : undefined);
         const lastReadSeq = seqOf(history.last_read_seq);
@@ -340,10 +371,13 @@ export async function handleInboxRead(req: Request, res: Response, deps: { serve
           nextCursor: null,
           ...(lastReadSeq !== undefined ? { last_read_seq: lastReadSeq } : {}),
           ...(readThroughSeq !== undefined ? { read_through_seq: readThroughSeq } : {}),
+          ...(typeof history.conversation_id === "string" && { conversation_id: history.conversation_id }),
           ...(history.consumption_scope && { consumption_scope: history.consumption_scope }),
           ...(history.historyLimited ? { historyLimited: true, ...(typeof history.historyLimitMessage === "string" ? { historyLimitMessage: history.historyLimitMessage } : {}) } : {}),
           ...(history.channel_card && { channel_card: history.channel_card }),
           ...(history.peer_card && { peer_card: history.peer_card }),
+          // Only `newer` (an unread page keeps its oldest); the count already says what is left.
+          ...(typeof history.cut_for_size === "string" && { cut_for_size: history.cut_for_size }),
         };
         const send = deps.prepare(reply as AgentApiInboxReadResponse);
         if (!send) return;
@@ -373,7 +407,7 @@ export async function handleInboxRead(req: Request, res: Response, deps: { serve
     }
     const [content] = await renderAgentFacingContents([found.message], agentId, serverId);
     // No raw data in an inbox read (Tenny): `message read --target agent-event:<id>` shows the payload.
-    const entry = inboxReadAppEntry(found.message, content!);
+    const entry = withEventTitle(inboxReadAppEntry(found.message, content!), found.event, await eventTitlesShown(serverId, [found.event]));
     const send = deps.prepare({
       target: `agent-event:${String(found.message.message_id ?? target.ref)}`,
       kind: "event",
@@ -402,10 +436,12 @@ export async function handleInboxRead(req: Request, res: Response, deps: { serve
     }
     const built = page.events.map((row) => ({ row, message: appEventMessage(row) }));
     const contents = await renderAgentFacingContents(built.map((entry) => entry.message), agentId, serverId);
+    const titles = await eventTitlesShown(serverId, page.events.map((row) => row.event));
     const shown = withinPageBudget(
-      built.map((entry, index) => ({ ...entry, entry: inboxReadAppEntry(entry.message, contents[index]!) })),
+      built.map((entry, index) => ({ ...entry, entry: withEventTitle(inboxReadAppEntry(entry.message, contents[index]!), entry.row.event, titles) })),
       (entry) => String(entry.entry.content ?? ""),
     );
+    const cutForSize = shown.length < built.length;
     const shownIds = shown.map((entry) => entry.row.event.id);
     const { remaining, capped } = await page.remainingAfterPage(shownIds);
     const related = page.relatedChannelId ? await renderRelatedTargets(serverId, agentId, [page.relatedChannelId]) : new Map<string, string>();
@@ -419,6 +455,7 @@ export async function handleInboxRead(req: Request, res: Response, deps: { serve
       consumed: remaining === 0,
       nextCursor: null,
       ...(page.app && { app: page.app }),
+      ...(cutForSize && { cut_for_size: "newer" as const }),
       related: page.relatedChannelId && related.has(page.relatedChannelId) ? { target: related.get(page.relatedChannelId)! } : null,
     });
     if (!send) return;

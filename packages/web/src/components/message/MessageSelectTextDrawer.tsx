@@ -1,4 +1,5 @@
-import { useCallback, useId, useLayoutEffect, useRef } from "react";
+import { useCallback, useId, useLayoutEffect, useMemo, useRef } from "react";
+import { buildWholeMessageQuoteExcerpt, stripQuoteReplyRefsForPreview } from "@botiverse/raft-shared";
 import { Check, Copy, TextQuote } from "lucide-react";
 import { useIntl } from "react-intl";
 import {
@@ -8,12 +9,12 @@ import {
   DrawerBody,
   DrawerClose,
   DrawerContent,
-  DrawerDescription,
   DrawerFooter,
   DrawerHeader,
   DrawerTitle,
   ScrollArea,
   ScrollAreaTextarea,
+  Text,
 } from "@botiverse/raft-ui";
 import CopyButton from "../ui/CopyButton";
 import { emitSelectedTextQuote } from "./selectedTextQuote";
@@ -120,9 +121,11 @@ export function MessageSelectTextDrawer({
     };
   }, [lockedEditable]);
 
+  const displayText = useMemo(() => stripQuoteReplyRefsForPreview(markdown), [markdown]);
+
   // Fit when the text changes, and again once the sheet has opened (a
   // measure taken mid-mount can read 0).
-  useLayoutEffect(() => fitToText(textRef.current), [markdown]);
+  useLayoutEffect(() => fitToText(textRef.current), [displayText]);
 
   const takeSelection = useCallback(() => {
     const press = pressSelectionRef.current;
@@ -135,7 +138,7 @@ export function MessageSelectTextDrawer({
     pressSelectionRef.current = { text: selectedTextIn(textRef.current), at: Date.now() };
   }, []);
 
-  const copySource = useCallback(() => takeSelection() || markdown, [markdown, takeSelection]);
+  const copySource = useCallback(() => takeSelection() || displayText, [displayText, takeSelection]);
 
   // Sent from the tap itself, not once the sheet has closed: the composer
   // focuses as it takes the quote, and iOS only raises the keyboard for a
@@ -144,7 +147,9 @@ export function MessageSelectTextDrawer({
     // A second tap while the sheet slides out mustn't quote again.
     if (quotedRef.current) return;
     const selection = takeSelection();
-    const quotedText = selection || markdown;
+    const quotedText = selection
+      || (messageId ? buildWholeMessageQuoteExcerpt(markdown).excerpt : displayText)
+      || displayText;
     quotedRef.current = emitSelectedTextQuote(
       quoteChannelId,
       quotedText,
@@ -159,7 +164,7 @@ export function MessageSelectTextDrawer({
         : undefined,
     );
     onClose();
-  }, [createdAt, markdown, messageId, onClose, quoteChannelId, senderName, senderType, takeSelection]);
+  }, [createdAt, displayText, markdown, messageId, onClose, quoteChannelId, senderName, senderType, takeSelection]);
 
   const handleOpenChange = useCallback((nextOpen: boolean) => {
     if (!nextOpen) onClose();
@@ -190,7 +195,8 @@ export function MessageSelectTextDrawer({
             <DrawerTitle>{formatMessage({ id: "message.messageItem.selectText" })}</DrawerTitle>
             <DrawerClose className="-my-2" aria-label={formatMessage({ id: "common.close" })} />
           </div>
-          <DrawerDescription id={hintId}>{formatMessage({ id: "message.messageItem.selectTextHint" })}</DrawerDescription>
+          {/* How to use the sheet: an instruction, body text, not helper text (it names no consequence, audience or recovery). */}
+          <Text.Sans size="small" id={hintId}>{formatMessage({ id: "message.messageItem.selectTextHint" })}</Text.Sans>
         </DrawerHeader>
         {/* The body is a raft-ui ScrollArea (DrawerBody's padding on it),
             the sender line and the text a column in its content. The text
@@ -211,7 +217,7 @@ export function MessageSelectTextDrawer({
             spellCheck={false}
             autoCorrect="off"
             autoCapitalize="off"
-            value={markdown}
+            value={displayText}
             onChange={keepText}
             // Sized to the text up to half the screen, then it scrolls itself (ScrollAreaTextarea
             // gives it its overflow).
@@ -221,7 +227,7 @@ export function MessageSelectTextDrawer({
         <DrawerFooter onPointerDownCapture={handleFooterPointerDown}>
           {/* Side by side, not stacked: two short words, and more room for the text. */}
           <DrawerActions className="flex-row *:flex-1">
-            <CopyButton text={copySource} resetKey={markdown}>
+            <CopyButton text={copySource} resetKey={displayText}>
               {({ copied, disabled, onClick, onMouseDown }) => (
                 <Button variant="outline" size="lg" disabled={disabled} onClick={onClick} onMouseDown={onMouseDown}>
                   {copied ? <Check /> : <Copy />}

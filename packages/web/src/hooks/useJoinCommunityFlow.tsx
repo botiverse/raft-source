@@ -2,10 +2,12 @@ import { useCallback, useState } from "react";
 import { useIntl } from "react-intl";
 import type { IntlShape } from "react-intl";
 import { useNavigate } from "react-router-dom";
+import { getServerViewsBridge } from "../host/serverViews";
 import { useServerStore } from "../store/serverStore";
 import type { CommunityServerSlug, Server } from "../store/serverStore";
 import CommunityAgreementDialog from "../components/server/CommunityAgreementDialog";
 import type { CommunityAgreement } from "../components/server/CommunityAgreementDialog";
+import { agreementRefusalCodeOf } from "../utils/agreementRefusal";
 
 type JoinCommunityOutcome =
   | { status: "joined"; server: Server }
@@ -19,8 +21,8 @@ type JoinCommunityFlowOptions = {
 };
 
 function agreementFromJoinError(error: unknown): CommunityAgreement | null {
-  const response = (error as { response?: { data?: { error?: string; agreement?: CommunityAgreement } } })?.response?.data;
-  if ((response?.error === "agreement_required" || response?.error === "agreement_changed") && response.agreement) {
+  const response = (error as { response?: { data?: { error?: string; code?: string; agreement?: CommunityAgreement } } })?.response?.data;
+  if (agreementRefusalCodeOf(response) && response?.agreement) {
     return response.agreement;
   }
   return null;
@@ -76,6 +78,9 @@ export function useJoinCommunityFlow({
         } else {
           window.open(path, "_blank", "noopener,noreferrer");
         }
+        return;
+      }
+      if (getServerViewsBridge() && useServerStore.getState().current?.id !== server.id) {
         return;
       }
       navigate(path);

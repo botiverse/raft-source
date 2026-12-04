@@ -2411,3 +2411,129 @@ test("feedback and web trace endpoints allow Raft Desktop's app://raft origin ex
     }
   }
 });
+
+test("web trace endpoint validates mobile.push.* delivery_id UUIDs, drops invalid push events, and strips delivery_id elsewhere", async () => {
+  const { env } = baseEnv();
+  const fetchCalls: Array<{ input: RequestInfo | URL; init?: RequestInit }> = [];
+  env.TRACE_INGEST_OTLP_ENDPOINT = "https://telescope.test/v1/traces";
+  env.TRACE_INGEST_FETCH = async (input, init) => {
+    fetchCalls.push({ input, init });
+    return new Response(null, { status: 200 });
+  };
+
+  const validUuid = "3f2b8c1e-9a4d-4e6f-8b7a-1c2d3e4f5a6b";
+  const res = await handleRequest(webTraceRequest({
+    batchId: "mobile-push-batch-1",
+    events: [
+      {
+        type: "event",
+        schema_version: 1,
+        name: "mobile.push.received",
+        surface: "web",
+        time: "2026-11-26T08:00:00.000Z",
+        attrs: {
+          clientPlatform: "android",
+          appVersion: "1.31.0",
+          delivery_id: validUuid.toUpperCase(),
+          transport: "fcm",
+          manufacturer: "PixelUnknownOEM",
+          os_version: 35,
+          app_state: "background",
+          gms_available: true,
+          occurred_at_ms: 1795680000000,
+          reported_at_ms: 1795680000500,
+          clock_offset_ms: -4000,
+          clock_rtt_ms: 85,
+          clock_source: "SERVER_TIME",
+          unknown_free_text: "must-be-stripped-by-allowlist",
+        },
+      },
+      {
+        type: "event",
+        schema_version: 1,
+        name: "mobile.push.presented",
+        surface: "web",
+        time: "2026-11-26T08:00:01.000Z",
+        attrs: {
+          delivery_id: "not-a-uuid-arbitrary-string",
+          transport: "apns",
+          presented: true,
+        },
+      },
+      {
+        type: "event",
+        schema_version: 1,
+        name: "mobile.push.opened",
+        surface: "web",
+        time: "2026-11-26T08:00:02.000Z",
+        attrs: {
+          transport: "apns",
+          open_surface: "system_tray",
+        },
+      },
+      {
+        type: "event",
+        schema_version: 1,
+        name: "slock.web.vitals",
+        surface: "web",
+        time: "2026-11-26T08:00:03.000Z",
+        attrs: {
+          lcp_ms: 420,
+          delivery_id: validUuid,
+        },
+      },
+    ],
+  }), env);
+
+  assert.equal(res.status, 200);
+  const body = await res.json() as Record<string, unknown>;
+  assert.equal(body.spansIngested, 0);
+  assert.equal(body.eventsIngested, 2);
+  assert.equal(fetchCalls.length, 1);
+  assert.equal(String(fetchCalls[0].input), "https://telescope.test/v1/logs");
+  const logPayload = JSON.parse(fetchCalls[0].init?.body as string);
+  const logRecords = logPayload.resourceLogs[0].scopeLogs[0].logRecords as Array<{
+    body: { stringValue: string };
+    attributes: Array<{ key: string; value: Record<string, unknown> }>;
+  }>;
+  assert.equal(logRecords.length, 2);
+
+  const receivedAttrs = Object.fromEntries(
+    logRecords[0].attributes.map((attr) => [attr.key, Object.values(attr.value)[0]]),
+  );
+  assert.equal(logRecords[0].body.stringValue, "mobile.push.received");
+  assert.equal(receivedAttrs.delivery_id, validUuid);
+  assert.equal(receivedAttrs.manufacturer, "other");
+  assert.equal(receivedAttrs.os_version, "35");
+  assert.equal(receivedAttrs.clock_offset_ms, "-4000");
+  assert.equal(receivedAttrs.clock_rtt_ms, "85");
+  assert.equal(receivedAttrs.clock_source, "server_time");
+  assert.equal("unknown_free_text" in receivedAttrs, false);
+
+  const vitalsAttrs = Object.fromEntries(
+    logRecords[1].attributes.map((attr) => [attr.key, Object.values(attr.value)[0]]),
+  );
+  assert.equal(logRecords[1].body.stringValue, "slock.web.vitals");
+  assert.equal("delivery_id" in vitalsAttrs, false);
+
+  // An event-only batch where every push event is dropped still succeeds cleanly with 0 OTLP writes.
+  fetchCalls.length = 0;
+  const droppedOnly = await handleRequest(webTraceRequest({
+    batchId: "mobile-push-batch-dropped",
+    events: [
+      {
+        type: "event",
+        schema_version: 1,
+        name: "mobile.push.received",
+        surface: "web",
+        time: "2026-11-26T08:00:04.000Z",
+        attrs: { delivery_id: "invalid" },
+      },
+    ],
+  }), env);
+  assert.equal(droppedOnly.status, 200);
+  const droppedBody = await droppedOnly.json() as Record<string, unknown>;
+  assert.equal(droppedBody.spansIngested, 0);
+  assert.equal(droppedBody.eventsIngested, undefined);
+  assert.equal(fetchCalls.length, 0);
+});

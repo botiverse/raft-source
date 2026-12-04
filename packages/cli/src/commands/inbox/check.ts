@@ -25,6 +25,7 @@ import {
   formatInboxCheck,
   type InboxAppItem,
   type InboxTargetRow,
+  type WorkerInboxRow,
 } from "./_format";
 
 interface InboxCheckOpts {
@@ -60,12 +61,13 @@ type DaemonSnapshot = {
   rows: InboxTargetRow[];
   appItems: InboxAppItem[];
   seals: AgentInboxSourceSeal[];
+  workerRows: WorkerInboxRow[];
 };
 
 export const inboxCheckCommand = defineCommand(
   {
     name: "check",
-    description: "List your unread conversations (and, where the server lists them, app items and reminders), newest activity first, each with the command that reads it (no flags needed).",
+    description: "List your unread conversations (and, where the server lists them, app items and reminders): the ones where a person is waiting on you first (longest wait first), then newest activity first, each with the command that reads it (no flags needed).",
     options: [
       { flags: "--view <view>", description: "unread (default) or mentions" },
       { flags: "--before <seq>", description: "Next page: the seq printed on the More: line" },
@@ -109,9 +111,10 @@ export const inboxCheckCommand = defineCommand(
     if (daemonRes) {
       if (daemonRes.ok) {
         type InboxItemWire = { source: string } & Partial<InboxAppItem>;
-        const data = daemonRes.data as { rows?: InboxTargetRow[]; items?: InboxItemWire[]; seals?: AgentInboxSourceSeal[] } | null | undefined;
+        const data = daemonRes.data as { rows?: InboxTargetRow[]; items?: InboxItemWire[]; seals?: AgentInboxSourceSeal[]; workerRows?: WorkerInboxRow[] } | null | undefined;
         daemon = {
           rows: data?.rows ?? [],
+          workerRows: data?.workerRows ?? [],
           appItems: (data?.items ?? []).filter((item): item is InboxAppItem => item.source === "app"),
           seals: data?.seals ?? [],
         };
@@ -124,7 +127,7 @@ export const inboxCheckCommand = defineCommand(
       view,
       ...(before !== undefined ? { before } : {}),
       list: listRes.data,
-      ...(daemon ? { pendingRows: daemon.rows, appItems: daemon.appItems, seals: daemon.seals } : {}),
+      ...(daemon ? { pendingRows: daemon.rows, appItems: daemon.appItems, seals: daemon.seals, workerRows: daemon.workerRows } : {}),
       ...(daemonError ? { daemonError } : {}),
       ...(managed ? {} : { appItemsUnavailable: true }),
       nowMs: currentTimeMs(),

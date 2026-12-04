@@ -1,6 +1,5 @@
 import { fixturePasswordHash } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 /**
  * Task v2 coverage gaps — lifecycle lines in the task conversation (RFC 078
  * "Following and notifications"; coverage matrix F7, F8, F10, F11, F15):
@@ -21,18 +20,20 @@ import { and, eq, inArray } from "drizzle-orm";
 
 import { getDb } from "../db/index";
 import {
+  agents,
   channels,
   inboxNotificationFacts,
   messageMentions,
   messages,
   serverMembers,
+  taskEvents,
   tasks,
   threadFollows,
   users,
 } from "../db/schema";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { createAgent } from "../services/agentService";
-import { addAgent, addHuman, createChannel } from "../services/channelService";
+import { addAgent, addHuman, createChannel, getOrCreateThreadForChannel } from "../services/channelService";
 import { createMessage } from "../services/messageService";
 import { createServer } from "../services/serverService";
 import * as taskService from "../services/taskService";
@@ -130,7 +131,6 @@ async function setup(slug: string) {
   const agentB = await createAgent(server.id, `${slug}-b-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
   const agentC = await createAgent(server.id, `${slug}-c-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
   for (const agent of [agentA, agentB, agentC]) await addAgent(channel.id, agent.id);
-  await enableTaskV2ConversationsForServer(server.id);
   return {
     owner, member, server, channel, agentA, agentB, agentC,
     keyA: await agentKey(agentA.id),
@@ -283,9 +283,10 @@ test("F7 agent unassign (raft task assign null): one 🔓 line, the former assig
 
 // ── F8: reassign ──
 
-test("F8 reassign: the earlier assignee keeps following; only the new assignee is mentioned", async ({ app }) => {
+test("F8 reassign: the earlier assignee keeps following, is named on the line and notified once with the new assignee", async ({ app }) => {
   // RFC 078 does not define this case; the thread rules it writes down only
   // ever leave a follow by hand (Unfollow), so the earlier assignee keeps it.
+  // #wg-task-v2:#29 (xxchan): the task no longer waits on them, so they hear it.
   const fx = await setup("reassign");
   const deliveries = installRecordingOrchestrator(app.app);
   const { tasks: [task] } = await taskService.createTasks(fx.channel.id, "user", fx.owner.id, [{ title: "pass it on" }]);
@@ -305,12 +306,16 @@ test("F8 reassign: the earlier assignee keeps following; only the new assignee i
     return rows.length === 2 ? rows : null;
   });
   const second = lines[1]!;
-  assert.match(second.content, new RegExp(`to @${fx.agentB.name}$`));
-  assert.deepEqual((await mentionRows(second.id)).map((row) => [row.targetType, row.targetId]), [["agent", fx.agentB.id]], "only the new assignee is mentioned");
+  assert.match(second.content, new RegExp(` reassigned #${task!.taskNumber} ".*" from @${fx.member.name} to @${fx.agentB.name}$`));
+  assert.deepEqual(
+    (await mentionRows(second.id)).map((row) => [row.targetType, row.targetId]).sort(),
+    [["agent", fx.agentB.id], ["user", fx.member.id]].sort(),
+    "the new assignee and the one it was taken from",
+  );
   await waitFor("new assignee woken", async () => deliveries.some((d) => d.agentId === fx.agentB.id && d.payload.message_id === second.id && d.payload.mentioned === true));
   assert.equal((await activeFollow(conversationId, "agent", fx.agentB.id))?.reason, "assigned");
   assert.equal((await activeFollow(conversationId, "user", fx.member.id))?.reason, "assigned", "the earlier assignee still follows");
-  assert.equal((await userFacts(second.id)).some((fact) => fact.receiverId === fx.member.id && fact.personalMention), false, "the earlier assignee is not personally notified");
+  await waitFor("the earlier assignee's personal entry", async () => (await userFacts(second.id)).some((fact) => fact.receiverId === fx.member.id && fact.personalMention));
 });
 
 // ── F10: every status ──
@@ -395,6 +400,66 @@ test("F10 the statuses of a task v2 task, forwards and back: one line per change
 });
 
 // ── F11: a lazy task's first status change ──
+
+test("done names where the result goes: the source message's thread and its writer, null for the agent's own ask; other statuses don't", async ({ app }) => {
+  const fx = await setup("result-to");
+  installRecordingOrchestrator(app.app);
+  const asked = (await createMessage(fx.channel.id, "user", fx.member.id, "please split this out")).id;
+  const created = await agentPost(app.baseUrl, fx.keyA, "tasks", { channel: fx.board, tasks: [{ title: "split it out", source_message_id: asked }] });
+  assert.equal(created.status, 200, JSON.stringify(created.body));
+  const taskNumber = created.body.tasks[0].taskNumber as number;
+  const started = await agentPost(app.baseUrl, fx.keyB, "tasks/update-status", { channel: fx.board, task_number: taskNumber, status: "in_progress" });
+  assert.equal(started.status, 200, JSON.stringify(started.body));
+  assert.equal(started.body.resultTo, undefined, "only done names it");
+  const done = await agentPost(app.baseUrl, fx.keyB, "tasks/update-status", { channel: fx.board, task_number: taskNumber, status: "done" });
+  assert.equal(done.status, 200, JSON.stringify(done.body));
+  assert.deepEqual(done.body.resultTo, { target: `${fx.board}:${asked.slice(0, 8)}`, requester: fx.member.name });
+
+  const own = await sourceByA(fx, "note to self: tidy the docs");
+  const mine = await agentPost(app.baseUrl, fx.keyA, "tasks", { channel: fx.board, tasks: [{ title: "tidy the docs", source_message_id: own }] });
+  const mineNumber = mine.body.tasks[0].taskNumber as number;
+  const ownDone = await agentPost(app.baseUrl, fx.keyA, "tasks/update-status", { channel: fx.board, task_number: mineNumber, status: "done" });
+  assert.equal(ownDone.status, 200, JSON.stringify(ownDone.body));
+  assert.equal(ownDone.body.resultTo, undefined, "its own ask: no one to @mention, so the reply points at task view");
+
+  // Made from a thread reply: the reply's writer asked, not the root's.
+  const root = await createMessage(fx.channel.id, "user", fx.owner.id, "the launch checklist");
+  const thread = await getOrCreateThreadForChannel(fx.channel.id, root.id, fx.owner.id, "user");
+  const reply = await createMessage(thread.id, "user", fx.member.id, "could someone update the changelog?");
+  const fromReply = await agentPost(app.baseUrl, fx.keyA, "tasks", { channel: fx.board, tasks: [{ title: "update the changelog", source_message_id: reply.id }] });
+  assert.equal(fromReply.status, 200, JSON.stringify(fromReply.body));
+  const replyDone = await agentPost(app.baseUrl, fx.keyB, "tasks/update-status", { channel: fx.board, task_number: fromReply.body.tasks[0].taskNumber, status: "done" });
+  assert.equal(replyDone.status, 200, JSON.stringify(replyDone.body));
+  assert.deepEqual(replyDone.body.resultTo, { target: `${fx.board}:${root.id.slice(0, 8)}`, requester: fx.member.name });
+
+  // A task whose created event predates the recorded reply: not guessed.
+  const legacy = await agentPost(app.baseUrl, fx.keyA, "tasks", { channel: fx.board, tasks: [{ title: "older task", source_message_id: root.id }] });
+  const legacyTask = await taskByNumber(fx.channel.id, legacy.body.tasks[0].taskNumber as number);
+  await getDb().update(taskEvents).set({ payload: { taskNumber: legacyTask.taskNumber } }).where(and(eq(taskEvents.taskId, legacyTask.id), eq(taskEvents.eventType, "created")));
+  const legacyDone = await agentPost(app.baseUrl, fx.keyB, "tasks/update-status", { channel: fx.board, task_number: legacyTask.taskNumber, status: "done" });
+  assert.equal(legacyDone.status, 200, JSON.stringify(legacyDone.body));
+  assert.equal(legacyDone.body.resultTo, undefined);
+
+  // Gone: a deleted (or retracted) source or reply, a deleted agent, a retired
+  // person. An @ there reaches no one, or names someone who took it back.
+  const doneWith = async (sourceId: string, gone: () => Promise<unknown>) => {
+    const made = await agentPost(app.baseUrl, fx.keyA, "tasks", { channel: fx.board, tasks: [{ title: "gone", source_message_id: sourceId }] });
+    assert.equal(made.status, 200, JSON.stringify(made.body));
+    await gone();
+    const res = await agentPost(app.baseUrl, fx.keyA, "tasks/update-status", { channel: fx.board, task_number: made.body.tasks[0].taskNumber, status: "done" });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    return res.body.resultTo;
+  };
+  const deleteMessage = (id: string) => () => getDb().update(messages).set({ deletedAt: new Date() }).where(eq(messages.id, id));
+  const deletedSource = (await createMessage(fx.channel.id, "user", fx.member.id, "never mind")).id;
+  assert.equal(await doneWith(deletedSource, deleteMessage(deletedSource)), undefined, "a deleted source message");
+  const deletedReply = (await createMessage(thread.id, "user", fx.member.id, "scratch that")).id;
+  assert.equal(await doneWith(deletedReply, deleteMessage(deletedReply)), undefined, "a deleted thread reply");
+  const byB = (await createMessage(fx.channel.id, "agent", fx.agentB.id, "someone take the release notes")).id;
+  assert.equal(await doneWith(byB, () => getDb().update(agents).set({ deletedAt: new Date() }).where(eq(agents.id, fx.agentB.id))), undefined, "a deleted agent");
+  const byMember = (await createMessage(fx.channel.id, "user", fx.member.id, "please file the report")).id;
+  assert.equal(await doneWith(byMember, () => getDb().update(users).set({ retiredAt: new Date() }).where(eq(users.id, fx.member.id))), undefined, "a retired person");
+});
 
 test("F11 a task v2 task without its conversation: the first status change creates it, its creator follows (authored), the line is there", async ({ app }) => {
   const fx = await setup("lazy-status");

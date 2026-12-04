@@ -13,8 +13,8 @@ describe("renderSendAttachment", () => {
       "Channel #ops (public): Release coordination.",
       "Equivalent: raft channel info \"#ops\"",
       `  ├ Latest 2 ${"─".repeat(28)}`,
-      "  │ @richard 09:00  a",
-      "  │ @richard 09:00  b",
+      "  │ @richard 10-15 09:00Z  a",
+      "  │ @richard 10-15 09:00Z  b",
       `  └ ${"─".repeat(40)}`,
     ]);
   });
@@ -24,7 +24,7 @@ describe("renderSendAttachment", () => {
     const text = lines.join("\n");
     expect(Array.from(text).length).toBeLessThanOrEqual(600);
     expect(text).not.toContain("xxx");
-    expect(text).toContain("@richard 09:00  z");
+    expect(text).toContain("@richard 10-15 09:00Z  z");
     expect(text).toMatch(/earlier messages? skipped in this notice/);
   });
 
@@ -34,7 +34,7 @@ describe("renderSendAttachment", () => {
     const lines = renderSendAttachment({ target: "dm:@richard", channelCard: long, peerCard: peer, messages: [msg(1, "hi")] });
     expect(Array.from(lines.join("\n")).length).toBeLessThanOrEqual(GLIMPSE_PUSH_BUDGET_CHARS);
     expect(lines).toContain("Equivalent: raft user info @richard");
-    expect(lines.join("\n")).toContain("@richard 09:00  hi");
+    expect(lines.join("\n")).toContain("@richard 10-15 09:00Z  hi");
   });
 
   it("shrinks a long card description before it drops any message", () => {

@@ -255,7 +255,7 @@ test("owners and admins see every notice, the link's creator their own, anyone e
     assert.deepEqual(blocks.map((block) => block.name).sort(), ["Alan Turing", "Grace Hopper"]);
   }
   // With the seats, which a member can't read from billing (the numbers a seat refusal gives them).
-  assert.deepEqual((await listed(app.baseUrl, lin.email, server.id)).usage, { seats: 4, humans: 4, agents: 0 });
+  assert.deepEqual((await listed(app.baseUrl, lin.email, server.id)).usage, { seats: 4, humans: 4, agents: 0, pricing: "seat_v1" });
   const linsView = await list(app.baseUrl, lin.email, server.id);
   assert.equal(linsView.length, 1);
   assert.deepEqual(
@@ -343,7 +343,7 @@ test("completing a join request does nothing as the owner, ends the notice, tell
   const [asked] = await getDb().select().from(messages).where(eq(messages.id, messageId)).limit(1);
   const askedCard = JSON.stringify((asked!.actionMetadata as ActionCardMetadata).presentation?.card);
   assert.ok(askedCard.includes("actionCard.seats.purpose.join") && askedCard.includes("actionCard.seats.notice.join"), "drawn by the shared spec: For: Let Grace join, and Raft's note");
-  assert.deepEqual(await check(app.baseUrl, owner.email, server.id, messageId), { requesterAllowed: true, seatsShort: 1 });
+  assert.deepEqual(await check(app.baseUrl, owner.email, server.id, messageId), { requesterAllowed: true, seatsShort: 1, pricing: "seat_v1" });
 
   const short = await post(app.baseUrl, owner.email, `/actions/${messageId}/seats-added`, {}, server.id);
   assert.equal(short.status, 409, "the seat first");
@@ -367,7 +367,7 @@ test("a paid join request ends ready, though the Stripe sync ended the notice `r
   const world = await seedWorld();
   const { owner, admin, server } = world;
   const messageId = await askJoin(app.baseUrl, world);
-  assert.deepEqual(await check(app.baseUrl, owner.email, server.id, messageId), { requesterAllowed: true, seatsShort: 1 });
+  assert.deepEqual(await check(app.baseUrl, owner.email, server.id, messageId), { requesterAllowed: true, seatsShort: 1, pricing: "seat_v1" });
   // The owner pays: the sync writes the seats and ends every notice with room (billingService), then the dialog calls /seats-added.
   await setSeats(server.id, owner.id, 5);
   assert.equal(await resolveSeatJoinBlocksWithRoom(server.id), 1);
@@ -406,7 +406,7 @@ test("a notice that expired while the owner paid still needs the seat: the check
   const { owner, server } = world;
   const messageId = await askJoin(app.baseUrl, world);
   await getDb().update(seatJoinBlocks).set({ state: "resolved", resolvedAt: new Date(), resolvedReason: "expired" }).where(eq(seatJoinBlocks.serverId, server.id));
-  assert.deepEqual(await check(app.baseUrl, owner.email, server.id, messageId), { requesterAllowed: true, seatsShort: 1 }, "not a member: the dialog opens");
+  assert.deepEqual(await check(app.baseUrl, owner.email, server.id, messageId), { requesterAllowed: true, seatsShort: 1, pricing: "seat_v1" }, "not a member: the dialog opens");
   await setSeats(server.id, owner.id, 5);
   const done = await post(app.baseUrl, owner.email, `/actions/${messageId}/seats-added`, {}, server.id);
   assert.equal(done.status, 200);
@@ -422,7 +422,7 @@ test("a join request for someone who has joined since ends at once when the owne
   const accepted = await post(app.baseUrl, world.grace.email, "/auth/accept-invite", { token: world.token });
   assert.equal(accepted.status, 200, await accepted.clone().text());
   assert.equal((await rows(world.server.id))[0]!.resolvedReason, "joined");
-  assert.deepEqual(await check(app.baseUrl, world.owner.email, world.server.id, messageId), { requesterAllowed: false, seatsShort: 1 }, "the card's Add Seats then ends it without a dialog");
+  assert.deepEqual(await check(app.baseUrl, world.owner.email, world.server.id, messageId), { requesterAllowed: false, seatsShort: 1, pricing: "seat_v1" }, "the card's Add Seats then ends it without a dialog");
   let res = await post(app.baseUrl, world.owner.email, `/actions/${messageId}/seats-added`, {}, world.server.id);
   assert.equal(res.status, 200, "no SEATS_STILL_SHORT: nothing to pay for");
   assert.deepEqual((await res.json() as { outcome: unknown }).outcome, { kind: "not_needed" });

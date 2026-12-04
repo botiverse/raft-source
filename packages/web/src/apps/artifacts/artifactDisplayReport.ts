@@ -81,8 +81,8 @@ export function displayBrowserClass(userAgent: string, maxTouchPoints = 0): Disp
 }
 
 /**
- * The file the report names: with more than one file, the file the frame opened at (the entry, the comments' `shownPath`:
- * the viewer can't tell which of the set's pages the reader then reached), else none. The comment itself is on the whole
+ * The file the report names: with more than one file, the file the frame is on (the comments' `framePage.path`, Porthole
+ * P156 `page`; else the file opened), else none. The comment itself is on the whole
  * Artifact, as every comment from the list's foot box (#proj-workspace:#250): its `Shown file:` line says which file.
  */
 export function displayReportShownFile(data: Pick<ArtifactViewerData, "files">, shownPath: string | null): string | null {

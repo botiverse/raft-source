@@ -50,3 +50,4 @@ coverage/
 # apps/desktop/scripts/fetch-computer-installer.mjs from the pin in
 # apps/desktop/build/computer-installer.json (which is committed).
 apps/desktop/build/computer-installer/
+apps/desktop/build/update-swap/

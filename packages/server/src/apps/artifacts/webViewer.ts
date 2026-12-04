@@ -84,6 +84,7 @@ import {
   type ArtifactVersionRow,
 } from "./schema";
 import { mayManageArtifactActions, shownOriginalHome } from "./manage";
+import { readArtifactAuthorWorking } from "./live";
 import { actorsWhoCanViewArtifact } from "./visibility";
 
 /** At most this many people and agents in presence's `readCurrentVersion`, the latest first. */
@@ -245,8 +246,8 @@ export async function viewerDataOf(
   const mayHaveOriginal = access.inside && item.homeKind !== "conversation" && item.originalHomeChannelId !== null;
   const [shown, facts, [deletes, widens, renames], seenOriginal, following, savedFrom, origin] = await Promise.all([
     shownWithVersions(reader, item, requested, { move: opts.advanceRead === true && ownState, unseen: (opts.advanceRead === true || opts.unseen === true) && ownState }),
-    // The card's screenshots by the version asked (null: the current one), read beside the versions.
-    artifactCardFacts(reader, [item], [{ item, number: requested ?? null }]),
+    // The card's screenshots by the version asked (null: the current one), read beside the versions; `following` is read once below.
+    artifactCardFacts(reader, [item], [{ item, number: requested ?? null }], { skipFollowing: true }),
     // One standing read for the three (rename: rename.ts mayRename's rule; outside its server none, as mayPublish).
     access.inside ? mayManageArtifactActions(readerViewActor(reader), item, ["delete", "widen", "rename"]) : [false, false, false],
     mayHaveOriginal ? shownOriginalHome(readerViewActor(reader), item) : null,
@@ -256,7 +257,10 @@ export async function viewerDataOf(
   ]);
   const { version, current, files, actorOf, versions } = shown;
   // The card as the summaries build it (webCards.ts), so a message's card and the viewer's are the same.
-  const [card] = cardsOf(reader, [{ item, version, current, pinned }], actorOf, facts);
+  const [card] = cardsOf(reader, [{ item, version, current, pinned }], actorOf, {
+    ...facts,
+    following: following ? new Set([item.id]) : new Set(),
+  });
   // Who may delete it and may widen it differ only for a guest. Widening needs a larger home; making it private again (unpublish) the same people, while it is public.
   const manages = deletes! && widens!;
   const originalHome = manages ? seenOriginal : null;
@@ -508,6 +512,9 @@ export function createViewerOperations() {
       // The reader's own: the current version when at or past it, else the last one it reached (none before the first).
       const ownVersion = mine === undefined ? null : mineEarlier ? versionAt(mine.position) : current.number;
       const ownRead = mine === undefined || ownVersion === null ? null : { version: ownVersion, at: mine.updatedAt.toISOString() };
+      const agentWorking = item.createdByType === "agent"
+        ? await readArtifactAuthorWorking(item.id, item.createdById)
+        : null;
       return json<ArtifactPresence>({
         ownRead,
         viewing: [],
@@ -519,6 +526,7 @@ export function createViewerOperations() {
             return version === null ? [] : [{ ...entry(row), version }];
           })
           .filter(named),
+        ...(agentWorking ? { agentWorking } : {}),
       });
     }),
   };

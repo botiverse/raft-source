@@ -28,13 +28,14 @@ import {
   MESSAGE_CARD_LIMITS,
   messageCardsEqual,
   messageCardStoredContent,
+  refusalSentence,
 } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import type { ApiResponse } from "../../client";
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandContext, CommandRuntimeOptions } from "../../core/context";
-import { CliError, cliError } from "../../core/errors";
+import { CliError, cliError, serverRefusalCode } from "../../core/errors";
 import { writeDiagnostic, writeJson, writeText, NL } from "../../core/renderer";
 import { assertCardFallback, loadCardFile, messageCardRefusal, shellQuoteArg, type LoadedCard } from "./_card";
 import { formatCardStdinDeadlineDiagnostic, formatMessageCardUpdated, formatTarget, type MessageLike } from "./_format";
@@ -52,7 +53,7 @@ type AgentApi = ReturnType<typeof createAgentApiSurfaceClient>;
 
 const HEREDOC_DELIMITER = "RAFTMSG";
 
-/** The 404 when the Server sent no sentence of its own (RFC 082 §4.2: one answer for every case). */
+/** The 404 when the Server sent no sentence of its own (an older Server; RFC 082 §4.2: one answer for every case). */
 const NOT_FOUND_TEXT =
   `No card message with this id that you can update. Updating works only on a card message you sent in the last ${MESSAGE_CARD_LIMITS.updateWindowDays} days, `
   + "that is not deleted or retracted, in a conversation you can still post in; an unknown id gets this same answer.";
@@ -135,7 +136,7 @@ async function requestUpdate(
       if (!(err instanceof CliError)) throw err;
       if (attempt < 2 && isPreResponseTransportAmbiguity(err)) continue;
       // No answer, or a 5xx from the Server or the daemon's proxy: the update may have landed.
-      throw err.fault_domain === "agent_api_transport" || /5XX$/.test(err.code) ? outcomeUnknown(err, keyedRerun) : err;
+      throw err.fault_domain === "agent_api_transport" || /5XX$/.test(err.code ?? "") ? outcomeUnknown(err, keyedRerun) : err;
     }
   }
 }
@@ -310,7 +311,7 @@ async function updateCard(ctx: CommandContext, opts: UpdateCardOpts): Promise<vo
         return;
       }
     }
-    throw cliError("CARD_REVISION_CONFLICT", message, {
+    throw cliError(serverRefusalCode(res.errorCode), message, {
       retryable: false,
       ...(current !== undefined ? { details: { currentRevision: current } } : {}),
       suggestedNextAction: current !== undefined
@@ -318,8 +319,9 @@ async function updateCard(ctx: CommandContext, opts: UpdateCardOpts): Promise<vo
         : "Read the message's header (card=rN), then run the same command again with --expected-revision N.",
     });
   }
+  // refusal-ok: a 404 is the honest "no such card you can update"; the Server's sentence when it sent one.
   if (res.errorCode === MESSAGE_CARD_ERROR_CODES.notFound || res.status === 404) {
-    throw cliError("MESSAGE_CARD_NOT_FOUND", res.errorCode === MESSAGE_CARD_ERROR_CODES.notFound ? message : NOT_FOUND_TEXT, {
+    throw cliError(undefined, res.errorCode === MESSAGE_CARD_ERROR_CODES.notFound ? message : refusalSentence(res.errorBody) ?? NOT_FOUND_TEXT, {
       retryable: false,
       suggestedNextAction: `To show the new state, send a new message: raft message send --target <target> --card ${shellQuoteArg(loaded.file)}`,
     });
@@ -330,6 +332,7 @@ async function updateCard(ctx: CommandContext, opts: UpdateCardOpts): Promise<vo
       suggestedNextAction: "Use a new --idempotency-key (or leave it out) for a different card or text.",
     });
   }
+  // refusal-ok: RATE_LIMITED is listed; a bare 429 is an older Server's same answer.
   if (res.status === 429 || res.errorCode === AGENT_API_RATE_LIMITED_CODE) {
     const wait = bodyNumber(res, "retry_after");
     throw cliError("RATE_LIMITED", message, {
@@ -341,7 +344,7 @@ async function updateCard(ctx: CommandContext, opts: UpdateCardOpts): Promise<vo
     });
   }
   if (res.status >= 500) throw outcomeUnknown(cliError("SERVER_5XX", message), command({ idempotencyKey }));
-  throw cliError(res.errorCode === "channel_archived" ? "CHANNEL_ARCHIVED" : "UPDATE_CARD_FAILED", message, {
+  throw cliError(serverRefusalCode(res.errorCode), message, {
     retryable: false,
     ...(res.suggestedNextAction ? { suggestedNextAction: res.suggestedNextAction } : {}),
   });

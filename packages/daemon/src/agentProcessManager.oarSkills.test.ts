@@ -6,6 +6,7 @@ import path from "node:path";
 import type { InventoryOptions, SkillEntry } from "@botiverse/oar";
 
 import { AgentProcessManager } from "./agentProcessManager";
+import { workspacesOf } from "./testing/agentWorkspaceService";
 import { OarSkillCatalog } from "./runtimeSkills/oarSkills";
 
 async function withManager(
@@ -50,7 +51,7 @@ test("listSkills shows OAR's list as it is: a skill folder Raft could read adds 
   await withManager(catalog, async (manager, dataDir) => {
     await writeWorkspaceSkill(dataDir, "agent-1", "deploy", "Ship it");
     await writeWorkspaceSkill(dataDir, "agent-1", "only-on-disk", "Not reported by OAR");
-    const lists = await manager.listSkills("agent-1", "claude");
+    const lists = await workspacesOf(manager).listSkills("agent-1", "claude");
     assert.equal(calls[0]?.cwd, path.join(dataDir, "agent-1"));
     assert.deepEqual(lists.builtin?.map((skill) => skill.name), ["simplify"]);
     assert.deepEqual(lists.workspace.map((skill) => [skill.name, skill.description]), [["deploy", ""]]);
@@ -67,11 +68,11 @@ test("listSkills: a failed OAR read is unavailable with its reason and empty lis
   });
   await withManager(unsupported, async (manager, dataDir) => {
     await writeWorkspaceSkill(dataDir, "agent-1", "deploy", "Ship it");
-    assert.deepEqual(await manager.listSkills("agent-1", "claude"), { global: [], workspace: [], unavailable: { reason: "unsupported:native_query_unavailable" } });
-    assert.deepEqual(await manager.listSkills("agent-1", "builtin"), { global: [], workspace: [] });
+    assert.deepEqual(await workspacesOf(manager).listSkills("agent-1", "claude"), { global: [], workspace: [], unavailable: { reason: "unsupported:native_query_unavailable" } });
+    assert.deepEqual(await workspacesOf(manager).listSkills("agent-1", "builtin"), { global: [], workspace: [] });
   });
   await withManager(undefined, async (manager, dataDir) => {
     await writeWorkspaceSkill(dataDir, "agent-1", "deploy", "Ship it");
-    assert.deepEqual(await manager.listSkills("agent-1", "claude"), { global: [], workspace: [] });
+    assert.deepEqual(await workspacesOf(manager).listSkills("agent-1", "claude"), { global: [], workspace: [] });
   });
 });

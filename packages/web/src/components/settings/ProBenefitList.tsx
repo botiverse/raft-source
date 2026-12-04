@@ -1,6 +1,6 @@
 import { useIntl } from "react-intl";
 import { Check, Info } from "lucide-react";
-import { Button, Popover, PopoverContent, PopoverDescription, PopoverTrigger } from "@botiverse/raft-ui";
+import { Button, Popover, PopoverContent, PopoverDescription, PopoverTrigger, helperText } from "@botiverse/raft-ui";
 import { HIGHLIGHT_VALUES, PRO_HIGHLIGHTS } from "../billing/proHighlights";
 
 /**
@@ -44,7 +44,7 @@ export function ProBenefitList() {
                     <Info aria-hidden="true" />
                   </PopoverTrigger>
                   <PopoverContent className="w-[300px] max-w-[calc(100vw-16px)] p-4" aria-label={formatMessage({ id: highlight.pro }, HIGHLIGHT_VALUES)}>
-                    <PopoverDescription>{formatMessage({ id: highlight.note })}</PopoverDescription>
+                    <PopoverDescription>{helperText(formatMessage({ id: highlight.note }), { why: "audience", about: "joint channel" })}</PopoverDescription>
                   </PopoverContent>
                 </Popover>
               </span>

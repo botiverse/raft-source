@@ -51,6 +51,7 @@ export function contextCommand(action: "search" | "read", messageId: string, fla
 
 /** The Server's refusal as the CLI's error: its sentence and next step; a 429 with the wait and the command again. */
 export function contextQueryFailure(res: ApiResponse<unknown>, again: string): CliError {
+  // refusal-ok: RATE_LIMITED is listed; a bare 429 is an older Server's same answer.
   if (res.status === 429 || res.errorCode === AGENT_API_RATE_LIMITED_CODE) {
     const body = res.errorBody as { retryAfterSeconds?: unknown } | null | undefined;
     const seconds = typeof body?.retryAfterSeconds === "number" && body.retryAfterSeconds > 0 ? Math.ceil(body.retryAfterSeconds) : 60;

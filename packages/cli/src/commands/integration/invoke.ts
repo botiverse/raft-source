@@ -1,11 +1,15 @@
 // `raft integration invoke --service <service> --action <action>` — invoke a manifest-backed HTTP API action.
 
 import {
+  AGENT_BODY_CONTINUATION_PREFIX,
   appReplyText,
   findIntegrationService,
   findListedIntegrationService,
   foldAgentOneLineText,
   formatAppReplyTextBlock,
+  indentAgentBodyContinuationLines,
+  quoteAgentOneLineText,
+  replaceAgentLineBreaks,
   type AppReplyText,
 } from "@botiverse/raft-shared/src/agentCliSurface";
 import crypto from "node:crypto";
@@ -21,14 +25,15 @@ import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandContext, CommandRuntimeOptions } from "../../core/context";
 import type { AgentContext } from "../../auth/env";
-import { cliError, CliError, type CliErrorCode, type CliErrorOptions, type FileWriteEffectState } from "../../core/errors";
+import { cliError, CliError, type CliErrorCode, type CliErrorOptions, type FileWriteEffectState, listedCliErrorCode, serverRefusalCode } from "../../core/errors";
 import { writeJson, writeText, NL, adoptCliReplyText } from "../../core/renderer";
 import { CanonicalFetchTransportError, fetchWithCanonicalProxy } from "../../proxy";
 import { apiFailureError } from "../_apiFailure";
 import { agentHandoffProtocol } from "./agentHandoffDirect";
 import { loginWithAgentProof } from "./agentHandoffProof";
 import type { IntegrationLoginResponse, RegisteredIntegrationService } from "./_format";
-import { findMcpAppForService, mcpAppIsNotAgentLoginMessage } from "./_format";
+import { findMcpAppForService, formatAppResultLines, mcpAppIsNotAgentLoginMessage } from "./_format";
+import { redactActionErrorValue, redactCredentialText } from "./_redact";
 import {
   cookieHeaderForUrl,
   ensureIntegrationServiceSession,
@@ -43,7 +48,9 @@ import {
 import {
   resolveRegisteredActionBaseUrl,
 } from "./actionV1";
+import { ACTION_RESULT_CHILD_ENV, CHILD_ENV_RESULT_HEADER, unknownActionResult } from "./childEnvContract";
 import {
+  actionResultMismatchV1Error,
   actionUndeclaredV1Error,
   formatIntegrationReceiptV1,
   IntegrationV1Error,
@@ -184,43 +191,6 @@ function isJsonContentType(contentType: string): boolean {
   return mediaType === "application/json" || mediaType.endsWith("+json");
 }
 
-function isCredentialField(name: string): boolean {
-  const normalized = name.replace(/[^a-z0-9]/gi, "").toLowerCase();
-  return [
-    "apikey",
-    "authorization",
-    "bearer",
-    "cookie",
-    "credential",
-    "password",
-    "secret",
-    "session",
-    "token",
-  ].some((suffix) => normalized === suffix || normalized.endsWith(suffix));
-}
-
-function redactCredentialText(value: string): string {
-  return value
-    .replace(/\b(sk_(?:agent|machine|computer|daemon)_)[A-Za-z0-9._-]+/g, "$1<redacted>")
-    .replace(/\b(sap_)[A-Za-z0-9._-]+/g, "$1<redacted>")
-    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, "$1<redacted>")
-    .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, "<redacted>");
-}
-
-function redactActionErrorValue(value: unknown, fieldName?: string): unknown {
-  if (fieldName && isCredentialField(fieldName) && value !== null && value !== undefined) {
-    return "<redacted>";
-  }
-  if (typeof value === "string") return redactCredentialText(value);
-  if (Array.isArray(value)) return value.map((item) => redactActionErrorValue(item));
-  if (value && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [key, redactActionErrorValue(item, key)]),
-    );
-  }
-  return value;
-}
-
 function truncateActionErrorBody(value: string): string {
   if (value.length <= MAX_ACTION_ERROR_BODY_LENGTH) return value;
   return `${value.slice(0, MAX_ACTION_ERROR_BODY_LENGTH)}...[truncated]`;
@@ -244,59 +214,107 @@ function formatActionErrorBody(rawBody: string): string {
   }
 }
 
+// The App wrote the body: a line break in it (in its text, or one JSON leaves
+// bare inside a string: NEL, U+2028, U+2029) continues behind `  │ `, never at
+// column 0.
 function actionFailureMessage(status: number, responseBody: string): string {
-  return `service action failed (HTTP ${status}); response body: ${responseBody}`;
+  return `service action failed (HTTP ${status}); response body: ${indentAgentBodyContinuationLines(responseBody)}`;
 }
 
 /**
- * An app's own typed answer (`{ error: { code, message, details? } }`, as
- * Raft Artifacts sends): its message often says what happened and what to do
- * next ("Held — not posted. … repeat this call with seen=44 …"), so it goes on
- * its own line instead of inside one escaped JSON line after "failed".
- * Anything else keeps `actionFailureMessage`.
+ * An app's own typed answer, in one of two shapes:
+ * - nested `{ error: { code, message, details? } }`, as Raft Artifacts sends;
+ * - flat `{ error: "<sentence>", code, retryable?, next?, retry_after? }`, as
+ *   Vault sends (`appFlatAnsweredMessage`).
+ * Its message often says what happened and what to do next ("Held — not
+ * posted. … repeat this call with seen=44 …"), so it goes on its own lines
+ * instead of inside one escaped JSON line after "failed": as a quoted block,
+ * every line behind `  │ `, the first too (the App's words, as its reply text
+ * is shown). Its code and request id are folded to one line. Anything else
+ * keeps `actionFailureMessage`.
  */
 function appAnsweredMessage(status: number, body: unknown): string | null {
   if (!body || typeof body !== "object" || Array.isArray(body)) return null;
   const error = (body as { error?: unknown }).error;
+  if (typeof error === "string") return appFlatAnsweredMessage(status, body as Record<string, unknown>);
   if (!error || typeof error !== "object" || Array.isArray(error)) return null;
   const { code, message, details, request_id: requestId, ...errorRest } = error as Record<string, unknown>;
-  if (typeof code !== "string" || !code.trim() || typeof message !== "string" || !message.trim()) return null;
+  if (typeof code !== "string" || typeof message !== "string" || !message.trim()) return null;
+  // Folded first: a code of line separators alone is no code.
+  const shownCode = foldAgentOneLineText(redactCredentialText(code));
+  if (!shownCode) return null;
   const lines = [
-    `service action answered HTTP ${status} ${redactCredentialText(code.trim())}:`,
-    truncateActionErrorBody(redactCredentialText(message.trim())),
+    `service action answered HTTP ${status} ${shownCode}:`,
+    `${AGENT_BODY_CONTINUATION_PREFIX}${indentAgentBodyContinuationLines(truncateActionErrorBody(redactCredentialText(message.trim())))}`,
   ];
   if (details && typeof details === "object" && Object.keys(details).length > 0) {
-    lines.push(`details: ${formatJsonActionErrorBody(details)}`);
+    lines.push(`details: ${indentAgentBodyContinuationLines(formatJsonActionErrorBody(details))}`);
   }
-  if (typeof requestId === "string" && requestId.trim()) lines.push(`request_id: ${redactCredentialText(requestId.trim())}`);
+  if (typeof requestId === "string" && requestId.trim()) lines.push(`request_id: ${foldAgentOneLineText(redactCredentialText(requestId.trim()))}`);
   // Nothing the app sent is dropped: any other field follows, redacted like the rest.
   const { error: _error, ...bodyRest } = body as Record<string, unknown>;
   const rest = { ...(Object.keys(errorRest).length > 0 ? { error: errorRest } : {}), ...bodyRest };
-  if (Object.keys(rest).length > 0) lines.push(`other fields: ${formatJsonActionErrorBody(rest)}`);
+  if (Object.keys(rest).length > 0) lines.push(`other fields: ${indentAgentBodyContinuationLines(formatJsonActionErrorBody(rest))}`);
+  return lines.join("\n");
+}
+
+/**
+ * The flat shape: top-level string `error` (the App's sentence) and string
+ * `code`. Printed like the nested shape (the sentence quoted under the
+ * status and code), then the fields an agent acts on, each on its own line:
+ * `retryable` (a boolean), `next` (the command the App says to run next,
+ * quoted behind `  │ ` like the sentence, under "next step, as the App gives
+ * it:") and `retry_after` (seconds, a number). Every other field follows as
+ * the nested shape's do, redacted; a field of another type stays among them.
+ */
+function appFlatAnsweredMessage(status: number, body: Record<string, unknown>): string | null {
+  const { error, code, retryable, next, retry_after: retryAfter, request_id: requestId, ...rest } = body;
+  if (typeof error !== "string" || !error.trim() || typeof code !== "string") return null;
+  const shownCode = foldAgentOneLineText(redactCredentialText(code));
+  if (!shownCode) return null;
+  const lines = [
+    `service action answered HTTP ${status} ${shownCode}:`,
+    `${AGENT_BODY_CONTINUATION_PREFIX}${indentAgentBodyContinuationLines(truncateActionErrorBody(redactCredentialText(error.trim())))}`,
+  ];
+  const unshown: Record<string, unknown> = { ...rest };
+  if (typeof retryable === "boolean") lines.push(`retryable: ${retryable}`);
+  else if (retryable !== undefined) unshown.retryable = retryable;
+  // `next` is the App's text too, and the one an agent runs: quoted like the sentence, under a label of ours.
+  const shownNext = typeof next === "string" ? truncateActionErrorBody(redactCredentialText(next.trim())) : "";
+  if (shownNext) lines.push("next step, as the App gives it:", `${AGENT_BODY_CONTINUATION_PREFIX}${indentAgentBodyContinuationLines(shownNext)}`);
+  else if (next !== undefined) unshown.next = next;
+  if (typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter >= 0) lines.push(`retry_after: ${retryAfter} seconds`);
+  else if (retryAfter !== undefined) unshown.retry_after = retryAfter;
+  const shownRequestId = typeof requestId === "string" ? foldAgentOneLineText(redactCredentialText(requestId.trim())) : "";
+  if (shownRequestId) lines.push(`request_id: ${shownRequestId}`);
+  else if (requestId !== undefined) unshown.request_id = requestId;
+  // Nothing the app sent is dropped: any other field follows, redacted like the rest.
+  if (Object.keys(unshown).length > 0) lines.push(`other fields: ${indentAgentBodyContinuationLines(formatJsonActionErrorBody(unshown))}`);
   return lines.join("\n");
 }
 
 /**
  * A non-2xx action answer. 401, and a 403 without the App's own typed error,
  * mean the stored service session was refused: log in again. A 403 that
- * carries the App's typed error (`FORBIDDEN`, `PUBLIC_ADMIN_REQUIRED`, …) is the
- * App refusing the action itself; logging in again would not change it, so it
+ * carries the App's typed error, nested (`{ error: { code, message } }`:
+ * `FORBIDDEN`, `PUBLIC_ADMIN_REQUIRED`, …) or flat (`{ error: "<sentence>",
+ * code }`: Vault's `SECRET_REQUEST_RECIPIENT_NOT_ALLOWED`, …), is the App
+ * refusing the action itself; logging in again would not change it, so it
  * reads as the App's answer, with no login step.
  */
+// refusal-ok: the integration service's own host answers, not the Raft Server's; its body is shown (reply text, typed error, or the bounded body) beside the login step.
 function actionFailureError(status: number, body: unknown, responseBody: string, serviceClientId: string) {
   const reply = appReplyText(redactActionErrorValue(body));
   if (reply) return appReplyTextFailureError(status, body, reply, responseBody, serviceClientId);
   const answered = appAnsweredMessage(status, body);
+  const answer = { httpStatus: status, body: redactActionErrorValue(body) };
   if (status === 401 || (status === 403 && answered === null)) {
-    return cliError(
-      "INTEGRATION_INVOKE_FAILED",
-      rejectedSessionMessage(status, responseBody),
-      {
-        suggestedNextAction: `Run \`raft integration login --service ${serviceClientId}\` and retry the action.`,
-      },
-    );
+    return new AppActionAnswerError({
+      message: rejectedSessionMessage(status, responseBody),
+      suggestedNextAction: `Run \`raft integration login --service ${serviceClientId}\` and retry the action.`,
+    }, answer);
   }
-  return cliError("INTEGRATION_INVOKE_FAILED", answered ?? actionFailureMessage(status, responseBody));
+  return new AppActionAnswerError({ message: answered ?? actionFailureMessage(status, responseBody) }, answer);
 }
 
 /**
@@ -320,13 +338,13 @@ function appReplyTextFailureError(
   const block = formatAppReplyTextBlock(reply, "").join("\n");
   const details = { response_body: responseBody };
   if (status === 401) {
-    return cliError("INTEGRATION_INVOKE_FAILED", `service session was rejected or expired (HTTP ${status}):\n${block}`, {
+    return cliError(undefined, `service session was rejected or expired (HTTP ${status}):\n${block}`, {
       details,
       suggestedNextAction: `Run \`raft integration login --service ${serviceClientId}\` and retry the action.`,
     });
   }
   return new AppReplyTextError(
-    { code: "INTEGRATION_INVOKE_FAILED" as CliErrorCode, message: `service action answered HTTP ${status}${code ? ` ${code}` : ""}:\n${block}`, details },
+    { message: `service action answered HTTP ${status}${code ? ` ${code}` : ""}:\n${block}`, details },
     { httpStatus: status, appCode: code, reply },
   );
 }
@@ -367,6 +385,40 @@ export class AppReplyTextError extends CliError {
   }
 }
 
+/**
+ * The App answered an action with an error status and no reply text. Printed
+ * exactly like any CliError; a command built on one App (`raft secret`) reads
+ * the status and the App's parsed answer (redacted as the printed body is) to
+ * answer in its own words.
+ */
+export class AppActionAnswerError extends CliError {
+  readonly httpStatus: number;
+  /** The App's parsed JSON answer, credential-shaped values redacted; a string when it was not JSON. */
+  readonly body: unknown;
+
+  constructor(options: CliErrorOptions, answer: { httpStatus: number; body: unknown }) {
+    super(options);
+    this.httpStatus = answer.httpStatus;
+    this.body = answer.body;
+  }
+}
+
+/**
+ * A v0 manifest does not list the action. Printed exactly as before
+ * (INVALID_ARG, "manifest does not define action X"); a command built on one
+ * App (`raft secret`) tells "this App does not offer that action yet" by the
+ * type rather than by the wording. A v1 manifest's equivalent is the
+ * IntegrationV1Error INTEGRATION_ACTION_UNDECLARED.
+ */
+export class ActionNotInManifestError extends CliError {
+  readonly action: string;
+
+  constructor(action: string) {
+    super({ code: "INVALID_ARG", message: `manifest does not define action ${action}` });
+    this.action = action;
+  }
+}
+
 function parsedJsonBody(rawBody: string): unknown {
   try {
     return JSON.parse(rawBody);
@@ -376,7 +428,7 @@ function parsedJsonBody(rawBody: string): unknown {
 }
 
 function rejectedSessionMessage(status: number, responseBody: string): string {
-  return `service session was rejected or expired (HTTP ${status}); response body: ${responseBody}`;
+  return `service session was rejected or expired (HTTP ${status}); response body: ${indentAgentBodyContinuationLines(responseBody)}`;
 }
 
 function normalizeScopes(raw: string[] | undefined): string[] | undefined {
@@ -1465,12 +1517,14 @@ async function invokeHttpAction(input: {
   service: RegisteredIntegrationService;
   env: NodeJS.ProcessEnv;
   output?: string;
+  /** `raft integration exec` only: send CHILD_ENV_RESULT_HEADER (childEnvContract.ts). */
+  childEnv?: boolean;
 }): Promise<ActionResult> {
   const url = new URL(input.url);
   const cookie = cookieHeaderForUrl(input.cookies, url);
   if (!cookie) {
     throw cliError(
-      "INTEGRATION_INVOKE_FAILED",
+      undefined,
       "service callback handoff did not set a session cookie usable for the action URL; ensure the cookie host and Path cover the action endpoint",
     );
   }
@@ -1483,6 +1537,7 @@ async function invokeHttpAction(input: {
       : "application/json,text/plain,*/*",
     cookie,
   };
+  if (input.childEnv) headers[CHILD_ENV_RESULT_HEADER.name] = CHILD_ENV_RESULT_HEADER.value;
   const init: RequestInit = {
     method: input.action.endpoint.method,
     headers,
@@ -1505,7 +1560,7 @@ async function invokeHttpAction(input: {
     const diagnostics = cause.diagnostics;
     const causeSuffix = diagnostics.causeCode ? `/${diagnostics.causeCode}` : "";
     throw cliError(
-      "INTEGRATION_INVOKE_FAILED",
+      undefined,
       `service action transport failed before a response (${diagnostics.causeClass}${causeSuffix} at ${diagnostics.url})`,
       {
         cause,
@@ -1567,7 +1622,7 @@ async function invokeHttpAction(input: {
     } catch {
       if (!response.ok) {
         throw cliError(
-          "INTEGRATION_INVOKE_FAILED",
+          undefined,
           actionFailureMessage(response.status, formatActionErrorBody(rawBody)),
         );
       }
@@ -1588,17 +1643,24 @@ async function invokeHttpAction(input: {
 
 function buildIntegrationActionListData(input: {
   service: RegisteredIntegrationService;
+  /** `data.service`: see answeredServiceId. */
+  answeredService: string;
   manifest: AgentManifestV0;
   observation: ManifestObservation;
 }): IntegrationActionListData {
   return {
-    service: input.service.clientId,
+    service: input.answeredService,
     manifestUrl: input.service.agentManifestUrl,
     status: input.observation.status,
     surface: input.observation.surface,
     manifestObservation: input.observation,
     actions: input.manifest.actions ?? [],
   };
+}
+
+/** A leaf of the v0 action list: a string quoted on one line (a manifest's free text holds any line separator), anything else as JSON. */
+function formatStructuredLeaf(value: unknown): string {
+  return typeof value === "string" ? quoteAgentOneLineText(value) : JSON.stringify(value);
 }
 
 function formatStructuredValue(value: unknown, indent = 0): string[] {
@@ -1618,12 +1680,12 @@ function formatStructuredValue(value: unknown, indent = 0): string[] {
     if (entries.length === 0) return [`${prefix}{}`];
     return entries.flatMap(([key, item]) => {
       if (item === null || typeof item !== "object") {
-        return [`${prefix}${key}: ${JSON.stringify(item)}`];
+        return [`${prefix}${key}: ${formatStructuredLeaf(item)}`];
       }
       return [`${prefix}${key}:`, ...formatStructuredValue(item, indent + 2)];
     });
   }
-  return [`${prefix}${JSON.stringify(value)}`];
+  return [`${prefix}${formatStructuredLeaf(value)}`];
 }
 
 function formatActions(data: IntegrationActionListData): string {
@@ -1635,6 +1697,11 @@ function formatActions(data: IntegrationActionListData): string {
       && !/\{id\}/.test(action.endpoint.path)
     ) {
       lines.push(`note (${action.name}): id is treated as the resource locator and is also sent as query ?id=; JSON body is preserved`);
+    }
+    if (action.result) {
+      lines.push(unknownActionResult(action.result)
+        ? `note (${action.name}): result ${action.result} is not known to this CLI; update the Raft CLI to call it`
+        : `note (${action.name}): result ${action.result}; run it with raft integration exec`);
     }
   }
   if (data.actions.length > 0) {
@@ -1682,13 +1749,20 @@ function formatV1Actions(input: {
       sessionPresent: input.sessionPresent,
     });
     lines.push(`- ${action.name}`);
-    lines.push(`  endpoint: ${action.endpoint.method} ${action.endpoint.path}`);
+    // The path is shown as the manifest has it (its own spaces kept); the validator refuses a line
+    // separator in one, and the renderer does not depend on that.
+    lines.push(`  endpoint: ${action.endpoint.method} ${replaceAgentLineBreaks(action.endpoint.path, " ")}`);
     if (action.description) lines.push(`  description: ${foldAgentOneLineText(action.description)}`);
     lines.push(`  params: ${foldAgentOneLineText(declaredV1ParamSummary(action))}`);
     lines.push(`  effect: ${action.effect}`);
     lines.push(`  idempotency: ${action.idempotency.mode}`);
     lines.push(`  readback: ${action.readback.mode}`);
     lines.push(`  rollback: ${action.rollback.mode}`);
+    if (action.result) {
+      lines.push(unknownActionResult(action.result)
+        ? `  result: ${action.result} (not known to this CLI; update the Raft CLI to call it)`
+        : `  result: ${action.result} (run it with raft integration exec)`);
+    }
     lines.push(`  readiness: ${readiness.overall}`);
     lines.push(`  authority: ${readiness.authority.status}`);
   }
@@ -1743,7 +1817,8 @@ function formatActionResult(input: {
   ];
   if (input.result.kind === "file") {
     lines.push(`file: ${input.result.filePath}`);
-    lines.push(`content type: ${input.result.contentType ?? "-"}`);
+    // The App's header, on one line.
+    lines.push(`content type: ${input.result.contentType ? foldAgentOneLineText(input.result.contentType) : "-"}`);
     lines.push(`size: ${input.result.size} bytes`);
     const effect = input.result.unknown
       ? "unknown"
@@ -1768,14 +1843,13 @@ function formatActionResult(input: {
     }
     return lines.join("\n");
   }
+  // The answer is the App's: every line of it behind the body prefix (formatAppResultLines).
   if (input.result.kind === "json") {
     const viewerUrl = pickViewerUrl(input.result.value);
-    if (viewerUrl) lines.push(`viewer URL: ${viewerUrl}`);
-    lines.push("result:");
-    lines.push(JSON.stringify(input.result.value, null, 2));
+    if (viewerUrl) lines.push(`viewer URL: ${foldAgentOneLineText(viewerUrl)}`);
+    lines.push(...formatAppResultLines(JSON.stringify(input.result.value, null, 2)));
   } else if (input.result.value) {
-    lines.push("result:");
-    lines.push(input.result.value);
+    lines.push(...formatAppResultLines(input.result.value));
   }
   return lines.join("\n");
 }
@@ -1794,7 +1868,7 @@ function approvalRequiredNextAction(input: {
   if (actionCardMessageId) {
     return [
       `Approval request ${requestId} was posted to ${target ?? "-"} as card ${actionCardMessageId}.`,
-      "Ask a server owner/admin to approve the card, then rerun the same integration invoke command.",
+      "Ask a server owner/admin to approve the card; when they do, a reply in the card's thread @mentions you; then rerun the same integration invoke command.",
       `If the approval card must be posted again, run \`${loginCommand}\`.`,
     ].join(" ");
   }
@@ -1854,7 +1928,7 @@ async function fetchManifestForInvoke(input: {
     return result.manifest;
   }
   throw cliError(
-    manifestObservationErrorCode(result.observation),
+    listedCliErrorCode(manifestObservationErrorCode(result.observation)),
     manifestObservationErrorMessage(result.observation),
     {
       cause: result.error,
@@ -2009,11 +2083,33 @@ function formatActionPreflightV1(data: ReturnType<typeof actionPreflightDataV1>)
 
 type IntegrationApi = ReturnType<typeof createAgentApiSurfaceClient>;
 
+/**
+ * The id `--json` answers in `data.service`. When `--service` named the App by
+ * one of its old ids (a renamed App, RFC 084), the id as the caller wrote it,
+ * so a client that checks "the answered service is the one I asked for" keeps
+ * working after a rename. Otherwise, and for a name, the App's current client
+ * id. Text output and next-step commands always show the current id.
+ *
+ * The CLI can't tell an old id from an id-shaped name the server matched (the
+ * listed name may be the Server-confirmed one); either way the echoed value is
+ * one the server resolved to this same App, never another.
+ */
+export function answeredServiceId(service: Pick<RegisteredIntegrationService, "id" | "clientId" | "name">, serviceQuery: string): string {
+  const asked = serviceQuery.trim();
+  const lower = asked.toLowerCase();
+  if (asked === service.id || lower === service.clientId.toLowerCase()) return service.clientId;
+  if (lower === service.name.trim().toLowerCase() || !OLD_CLIENT_ID_SHAPE.test(lower)) return service.clientId;
+  return asked;
+}
+
+/** The shape of a client id (server oauthClientKeys CLIENT_KEY_REGEX, lowercased). */
+const OLD_CLIENT_ID_SHAPE = /^[a-z][a-z0-9-]{2,63}$/;
+
 /** The registered service an invoke names: listed id or client id first, then the server's answer for an old id or a name. */
 async function resolveInvokeService(api: IntegrationApi, serviceQuery: string): Promise<RegisteredIntegrationService> {
   const listRes = await api.integrations.list();
   if (!listRes.ok || !listRes.data) {
-    throw apiFailureError(listRes, "INTEGRATION_LIST_FAILED");
+    throw apiFailureError(listRes, undefined);
   }
 
   // A listed id or client id needs no second call; for an old id or a name the server decides.
@@ -2024,10 +2120,92 @@ async function resolveInvokeService(api: IntegrationApi, serviceQuery: string): 
   }
   if (!service) {
     const mcpApp = findMcpAppForService(listRes.data, serviceQuery);
-    if (mcpApp) throw cliError("INTEGRATION_SERVICE_IS_MCP_APP", mcpAppIsNotAgentLoginMessage(mcpApp, "invoke"));
+    if (mcpApp) throw cliError(undefined, mcpAppIsNotAgentLoginMessage(mcpApp, "invoke"));
     throw cliError("INTEGRATION_NOT_FOUND", `No registered integration matched ${serviceQuery}`);
   }
   return service;
+}
+
+/** What `invoke` and `exec` pass on to the action, as a next step repeats it. */
+type ActionCallOptions = Pick<InvokeOptions, "param" | "dataJson" | "dataFile" | "scope" | "target">;
+
+function shellWord(value: string): string {
+  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(value) ? value : `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+/** The same call through the other command, as one line to run. */
+function actionCommandLine(verb: "invoke" | "exec", serviceId: string, actionName: string, opts: ActionCallOptions): string {
+  const words = ["raft", "integration", verb, "--service", shellWord(serviceId), "--action", shellWord(actionName)];
+  for (const param of opts.param ?? []) words.push("--param", shellWord(param));
+  if (opts.dataJson !== undefined) words.push("--data-json", shellWord(opts.dataJson));
+  if (opts.dataFile !== undefined) words.push("--data-file", shellWord(opts.dataFile));
+  for (const scope of opts.scope ?? []) words.push("--scope", shellWord(scope));
+  if (opts.target !== undefined) words.push("--target", shellWord(opts.target));
+  if (verb === "exec") words.push("--", "<command>", "[args...]");
+  return foldAgentOneLineText(words.join(" "));
+}
+
+/**
+ * Refuse an action whose declared `result` does not fit the command, before
+ * any login or request: `invoke` never calls a child_env action (its answer
+ * is credentials meant only for a child process), `exec` calls nothing else,
+ * and neither calls an action whose result kind this CLI does not know (it
+ * may return secrets too), nor a write whose readback calls one.
+ */
+function assertActionResultFits(input: {
+  command: "invoke" | "exec";
+  service: RegisteredIntegrationService;
+  action:
+    | { kind: "v0"; value: AgentManifestActionV0 }
+    | { kind: "v1"; value: AgentManifestActionV1; manifest: AgentManifestV1 };
+  opts: ActionCallOptions;
+  json?: boolean;
+  /** As invokeAppAction's hidePayload: the next step never carries the payload. */
+  hidePayload?: { nextStep?: string };
+}): void {
+  const action = input.action.value;
+  const name = action.name;
+  const hidden = input.hidePayload;
+  const commandOpts: ActionCallOptions = hidden ? {} : input.opts;
+  const refuse = (message: string, nextAction: string, unknownResult: boolean): never => {
+    if (input.action.kind === "v1") {
+      raiseIntegrationV1Error(
+        actionResultMismatchV1Error({ serviceId: input.service.clientId, action: input.action.value, unknownResult, message, nextAction }),
+        input.json,
+      );
+    }
+    const error = cliError(undefined, message, { suggestedNextAction: nextAction });
+    setCliErrorOutputMode(error, input.json);
+    throw error;
+  };
+  const updateCli = "Update the Raft CLI (on a Raft Computer, update the Computer, which bundles it), then run the same command again.";
+  const unknown = unknownActionResult(action.result);
+  if (unknown) {
+    refuse(`${name} returns \`${unknown}\`, which this CLI doesn't know, so it does not call it; nothing was sent`, updateCli, true);
+  }
+  if (input.action.kind === "v1" && input.action.value.readback.mode === "action") {
+    const readbackName = input.action.value.readback.action;
+    const readback = input.action.manifest.actions.find((candidate) => candidate.name === readbackName);
+    const readbackUnknown = unknownActionResult(readback?.result);
+    if (readbackUnknown) {
+      refuse(`${name} reads back through ${readbackName}, which returns \`${readbackUnknown}\`, a kind this CLI doesn't know, so it does not call it; nothing was sent`, updateCli, true);
+    }
+  }
+  const childEnv = action.result === ACTION_RESULT_CHILD_ENV;
+  if (childEnv === (input.command === "exec")) return;
+  if (childEnv) {
+    refuse(
+      `${name} answers with env for a child process (result: child_env), so raft integration invoke does not call it; nothing was sent`,
+      hidden?.nextStep
+        ?? `Run \`${actionCommandLine("exec", input.service.clientId, name, commandOpts)}\`: it puts the env only in <command>'s environment and keeps the values out of output.`,
+      false,
+    );
+  }
+  refuse(
+    `${name} is not a child_env action, so raft integration exec does not call it; nothing was sent`,
+    hidden?.nextStep ?? `Run \`${actionCommandLine("invoke", input.service.clientId, name, commandOpts)}\`.`,
+    false,
+  );
 }
 
 interface ResolvedActionInvokeInput {
@@ -2039,6 +2217,8 @@ interface ResolvedActionInvokeInput {
   scope?: string[];
   target?: string;
   json?: boolean;
+  /** `raft integration exec`: the action is a child_env one and gets its request header. */
+  childEnv?: boolean;
 }
 
 /** A manifest v1 action: contract preflight, stored session or Agent Login, then the call. */
@@ -2152,6 +2332,7 @@ async function invokeResolvedV1Action(input: ResolvedActionInvokeInput & {
       payload,
       cookies,
       retryInvocationId: input.retryInvocation?.trim() || undefined,
+      childEnv: input.childEnv,
     });
   } catch (error) {
     if (error instanceof IntegrationV1Error) raiseIntegrationV1Error(error, input.json);
@@ -2181,14 +2362,14 @@ async function invokeResolvedV0Action(input: ResolvedActionInvokeInput & {
     } });
     const loginRes = flow.result;
     if (!loginRes.ok || !loginRes.data) {
-      const code = loginRes.errorCode
-        ?? (loginRes.status >= 500 ? "SERVER_5XX" : "INTEGRATION_LOGIN_FAILED");
+      const code = serverRefusalCode(loginRes.errorCode)
+        ?? (loginRes.status >= 500 ? "SERVER_5XX" : undefined);
       throw cliError(code, loginRes.error ?? `HTTP ${loginRes.status}`);
     }
     agentHandoffProtocol(loginRes.data.agentHandoffProtocol);
     if (loginRes.data.status === "approval_required") {
       throw cliError(
-        "INTEGRATION_APPROVAL_REQUIRED",
+        undefined,
         "human approval is required before invoking this integration action",
         {
           suggestedNextAction: approvalRequiredNextAction({
@@ -2223,12 +2404,17 @@ async function invokeResolvedV0Action(input: ResolvedActionInvokeInput & {
       service,
       env: input.cmdCtx.env,
       output: input.output,
+      childEnv: input.childEnv,
     });
   } catch (error) {
     setCliErrorOutputMode(error, input.json);
     throw error;
   }
   return result;
+}
+
+function payloadAsOptions(payload: Record<string, unknown>): ActionCallOptions {
+  return Object.keys(payload).length > 0 ? { dataJson: JSON.stringify(payload) } : {};
 }
 
 /**
@@ -2246,6 +2432,12 @@ export async function invokeAppAction(
     json?: boolean;
     /** A command that targets a first-party app by name: only the platform-marked official service counts, never a look-alike. */
     requireOfficial?: boolean;
+    /**
+     * The payload holds values that are never printed (`raft secret create`):
+     * a refusal's next step leaves it out (no `--data-json`), and names
+     * `nextStep` instead when given (how to send the values again).
+     */
+    hidePayload?: { nextStep?: string };
   },
 ): Promise<{ service: RegisteredIntegrationService; value: unknown }> {
   const agentContext = cmdCtx.loadAgentContext();
@@ -2266,20 +2458,108 @@ export async function invokeAppAction(
     if (!action) {
       raiseIntegrationV1Error(actionUndeclaredV1Error({ serviceId: service.clientId, action: input.action }), input.json);
     }
+    assertActionResultFits({ command: "invoke", service, action: { kind: "v1", value: action, manifest }, opts: payloadAsOptions(input.payload), json: input.json, hidePayload: input.hidePayload });
     const result = await invokeResolvedV1Action({ ...common, manifest, action });
     return { service, value: result.value };
   }
   if (manifest.execution.mode !== "http_api") {
-    throw cliError("INTEGRATION_MANIFEST_UNSUPPORTED", "manifest execution mode is not http_api");
+    throw cliError(undefined, "manifest execution mode is not http_api");
   }
   const action = (manifest.actions ?? []).find((candidate) => candidate.name === input.action);
-  if (!action) throw cliError("INVALID_ARG", `manifest does not define action ${input.action}`);
+  if (!action) throw new ActionNotInManifestError(input.action);
+  assertActionResultFits({ command: "invoke", service, action: { kind: "v0", value: action }, opts: payloadAsOptions(input.payload), hidePayload: input.hidePayload });
   if (action.response?.type === "file") {
     throw cliError("INVALID_ARG", `${input.action} returns a file; use raft integration invoke --output`);
   }
   const result = await invokeResolvedV0Action({ ...common, manifest, action });
   if (result.kind === "file") throw cliError("INTERNAL_BUG", "a JSON action returned a file");
   return { service, value: result.value };
+}
+
+/**
+ * Call a `result: child_env` action for `raft integration exec`: the same
+ * service lookup, manifest, parameters, session or Agent Login and error
+ * rendering as `invoke`, plus CHILD_ENV_RESULT_HEADER. Returns the App's
+ * parsed 2xx answer for exec to check; nothing here prints or stores it. An
+ * answer `{ ok: false, ... }` is the App's error and is thrown like an HTTP
+ * error, without any `result` it carried.
+ */
+export async function invokeChildEnvAction(
+  cmdCtx: CommandContext,
+  input: {
+    service: string;
+    action: string;
+    opts: ActionCallOptions;
+    /** As invokeAppAction's: only the platform-marked official service counts. */
+    requireOfficial?: boolean;
+  },
+): Promise<{ service: RegisteredIntegrationService; status: number; value: unknown }> {
+  const agentContext = cmdCtx.loadAgentContext();
+  const api = createAgentApiSurfaceClient(cmdCtx.createApiClient(agentContext));
+  const service = await resolveInvokeService(api, input.service);
+  if (input.requireOfficial && service.official !== true) {
+    throw cliError("INTEGRATION_NOT_FOUND", `No official integration matched ${input.service}`);
+  }
+  const manifest = await fetchManifestForInvoke({
+    probe: await probeIntegrationManifest(service, { env: cmdCtx.env }),
+  });
+  const common = {
+    cmdCtx,
+    agentContext,
+    api,
+    service,
+    scope: input.opts.scope,
+    target: input.opts.target,
+    childEnv: true,
+  };
+  let answer: { status: number; value: unknown };
+  if (manifest.schema === "slock-agent-manifest.v1") {
+    if (manifest.execution.mode === "local_cli") {
+      raiseIntegrationV1Error(localCliDesignBlockedError({ serviceId: service.clientId, action: input.action }), false);
+    }
+    const action = manifest.actions.find((candidate) => candidate.name === input.action);
+    if (!action) {
+      raiseIntegrationV1Error(actionUndeclaredV1Error({ serviceId: service.clientId, action: input.action }), false);
+    }
+    assertActionResultFits({ command: "exec", service, action: { kind: "v1", value: action, manifest }, opts: input.opts });
+    const payload = parseActionPayload(input.opts, {
+      service: service.clientId,
+      action: action.name,
+      typeOf: (name) => declaredV1ParamType(action, name),
+      names: declaredV1ParamNames(action),
+      literalTypesOf: (name) => declaredV1LiteralTypes(action, name),
+    });
+    answer = await invokeResolvedV1Action({ ...common, manifest, action, payload });
+  } else {
+    if (manifest.execution.mode !== "http_api") {
+      throw cliError(undefined, "manifest execution mode is not http_api");
+    }
+    const action = (manifest.actions ?? []).find((candidate) => candidate.name === input.action);
+    if (!action) throw new ActionNotInManifestError(input.action);
+    assertActionResultFits({ command: "exec", service, action: { kind: "v0", value: action }, opts: input.opts });
+    const payload = parseActionPayload(input.opts, {
+      service: service.clientId,
+      action: action.name,
+      typeOf: (name) => action.parameters?.[name]?.type,
+      names: declaredV0ParamNames(action),
+      othersViaDataJson: true,
+    });
+    const result = await invokeResolvedV0Action({ ...common, manifest, action, payload });
+    if (result.kind !== "json") {
+      // The answer is not echoed: it may be the credentials in another shape.
+      throw cliError(
+        undefined,
+        `${action.name} answered HTTP ${result.status} with ${result.kind === "text" ? "a non-JSON body" : "a file"}, not the JSON a child_env action returns; nothing was run`,
+      );
+    }
+    answer = result;
+  }
+  const value = answer.value;
+  if (value && typeof value === "object" && !Array.isArray(value) && (value as { ok?: unknown }).ok === false) {
+    const { result: _result, ...errorBody } = value as Record<string, unknown>;
+    throw actionFailureError(answer.status, errorBody, formatJsonActionErrorBody(errorBody), service.clientId);
+  }
+  return { service, status: answer.status, value };
 }
 
 export const integrationInvokeCommand = defineCommand(
@@ -2339,6 +2619,7 @@ export const integrationInvokeCommand = defineCommand(
     const client = cmdCtx.createApiClient(agentContext);
     const api = createAgentApiSurfaceClient(client);
     const service = await resolveInvokeService(api, serviceQuery);
+    const answeredService = answeredServiceId(service, serviceQuery);
 
     const manifestProbe = await probeIntegrationManifest(service, { env: cmdCtx.env });
     if (
@@ -2349,7 +2630,7 @@ export const integrationInvokeCommand = defineCommand(
         writeJson(cmdCtx.io, {
           ok: true,
           data: {
-            service: service.clientId,
+            service: answeredService,
             manifestUrl: service.agentManifestUrl,
             status: manifestProbe.observation.status,
             surface: manifestProbe.observation.surface,
@@ -2388,7 +2669,7 @@ export const integrationInvokeCommand = defineCommand(
           writeJson(cmdCtx.io, {
             ok: true,
             data: {
-              service: service.clientId,
+              service: answeredService,
               manifestUrl: service.agentManifestUrl,
               status: manifestProbe.observation.status,
               surface: manifestProbe.observation.surface,
@@ -2423,6 +2704,7 @@ export const integrationInvokeCommand = defineCommand(
           opts.json,
         );
       }
+      assertActionResultFits({ command: "invoke", service, action: { kind: "v1", value: action, manifest }, opts, json: opts.json });
       if (opts.output) {
         throw cliError("INVALID_ARG", "--output is only available for manifest v0 file-response actions");
       }
@@ -2476,7 +2758,7 @@ export const integrationInvokeCommand = defineCommand(
         writeJson(cmdCtx.io, {
           ok: true,
           data: {
-            service: service.clientId,
+            service: answeredService,
             action: action.name,
             status: result.status,
             result: result.value,
@@ -2498,12 +2780,12 @@ export const integrationInvokeCommand = defineCommand(
     }
     if (opts.preflight) {
       throw cliError(
-        "INTEGRATION_PREFLIGHT_REQUIRES_MANIFEST_V1",
+        undefined,
         "--preflight requires a manifest v1 action contract",
       );
     }
     if (manifest.execution.mode !== "http_api") {
-      throw cliError("INTEGRATION_MANIFEST_UNSUPPORTED", "manifest execution mode is not http_api");
+      throw cliError(undefined, "manifest execution mode is not http_api");
     }
 
     if (opts.listActions) {
@@ -2511,6 +2793,7 @@ export const integrationInvokeCommand = defineCommand(
       if (actionName && listedActions.length === 0) throw cliError("INVALID_ARG", `manifest does not define action ${actionName}`);
       const data = buildIntegrationActionListData({
         service,
+        answeredService,
         manifest: { ...manifest, actions: listedActions },
         observation: manifestProbe.observation,
       });
@@ -2524,6 +2807,7 @@ export const integrationInvokeCommand = defineCommand(
 
     const action = (manifest.actions ?? []).find((candidate) => candidate.name === actionName);
     if (!action) throw cliError("INVALID_ARG", `manifest does not define action ${actionName}`);
+    assertActionResultFits({ command: "invoke", service, action: { kind: "v0", value: action }, opts, json: opts.json });
     if (opts.output && action.response?.type !== "file") {
       throw cliError("INVALID_ARG", "--output is only available for file-response actions");
     }
@@ -2550,7 +2834,7 @@ export const integrationInvokeCommand = defineCommand(
     });
     if (opts.json) {
       const data: Record<string, unknown> = {
-        service: service.clientId,
+        service: answeredService,
         action: action.name,
         status: result.status,
       };

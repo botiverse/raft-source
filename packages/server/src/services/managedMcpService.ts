@@ -2,8 +2,13 @@ import { and, asc, eq, isNull, sql } from "drizzle-orm";
 import {
   currentDate,
   MANAGED_MCP_TRANSPORT,
+  flattenManagedMcpPromptText,
+  formatManagedMcpAccountLabel,
   formatManagedMcpPromptName,
   formatManagedMcpRuntimeToolName,
+  formatManagedMcpWhoCanConnect,
+  type ManagedMcpAgentAccount,
+  type ManagedMcpAgentAccountView,
   type ManagedMcpAgentCatalogResponse,
   type ManagedMcpAgentConnectionView,
   type ManagedMcpAgentGrant,
@@ -12,6 +17,7 @@ import {
   type ManagedMcpCallResult,
   type ManagedMcpCredentialPatch,
   type ManagedMcpProvider,
+  type ManagedMcpRuntimeApp,
   type ManagedMcpRuntimeSnapshot,
   type ManagedMcpRuntimeTool,
   type ManagedMcpServerView,
@@ -56,6 +62,8 @@ import { ManagedMcpOAuthError, withManagedMcpOAuth } from "./managedMcpOAuthServ
 import { findActiveMcpAppTemplate, listMcpAppTemplates } from "./mcpAppTemplates";
 // Cyclic on purpose (the inventory reads this module's catalogue); used only inside functions.
 import { listAgentMcpAppsForIntegrationInventory } from "./managedMcpIntegrationInventory";
+import { mcpPersonalAccountsEnabled } from "./managedMcpPersonalAccounts";
+import { liveUserDisplayName } from "./managedMcpSignedInBy";
 import { notifyMcpConnectionNeedsSignIn } from "./managedMcpSignInNotice";
 
 export class ManagedMcpServiceError extends Error {
@@ -123,6 +131,11 @@ export class ManagedMcpServiceError extends Error {
    * rather than the App itself, so the route raises the Connect card for that App.
    */
   app?: { id: string; configVersion: number };
+  /**
+   * A `login_required` that only the owner of the Agent's personal account can resolve (signing it
+   * in again): the route raises no Connect card for it, since nobody pressing one could fix it.
+   */
+  waitsOnPersonalOwner?: boolean;
 }
 
 /**
@@ -187,6 +200,14 @@ const connectionFactColumns = {
 export interface McpPersonalGrantFacts<C extends ConnectionFacts = ConnectionFacts> {
   connection: C;
   ownerIsMember: boolean;
+  /** The owning member's Raft handle (`users.name`), for agent-facing `account.authorizedBy` (RFC 087 §8). */
+  ownerHandle?: string | null;
+  /** Provider account label on the personal Connection (projected on `agentConnection.account`). */
+  accountLabel?: string | null;
+  /** Owning user id on the personal Connection. */
+  ownerUserId?: string | null;
+  /** Live display name of the personal owner (`null` when retired or absent). */
+  ownerDisplayName?: string | null;
 }
 
 const personalOwnerIsMember = sql<boolean>`exists (
@@ -212,16 +233,28 @@ export async function loadPersonalGrants(
       mcpServerId: managedMcpPersonalGrants.mcpServerId,
       connection: connectionFactColumns,
       ownerIsMember: personalOwnerIsMember,
+      ownerHandle: users.name,
+      accountLabel: managedMcpCredentials.accountLabel,
+      ownerUserId: managedMcpCredentials.ownerUserId,
+      ownerDisplayName: users.displayName,
+      ownerRetiredAt: users.retiredAt,
     })
     .from(managedMcpPersonalGrants)
     .innerJoin(managedMcpCredentials, eq(managedMcpCredentials.id, managedMcpPersonalGrants.connectionId))
+    .leftJoin(users, eq(users.id, managedMcpCredentials.ownerUserId))
     .where(and(
       eq(managedMcpPersonalGrants.serverId, serverId),
       scope.agentId !== undefined
         ? eq(managedMcpPersonalGrants.agentId, scope.agentId)
         : eq(managedMcpPersonalGrants.mcpServerId, scope.mcpServerId),
     ));
-  return rows.map((row) => ({ ...row, ownerIsMember: row.ownerIsMember === true }));
+  return rows.map(({ ownerRetiredAt, ownerDisplayName, ...row }) => ({
+    ...row,
+    ownerIsMember: row.ownerIsMember === true,
+    ownerDisplayName: row.ownerUserId
+      ? liveUserDisplayName({ name: row.ownerHandle, displayName: ownerDisplayName, retiredAt: ownerRetiredAt })
+      : null,
+  }));
 }
 
 type CredentialSummary = Pick<CredentialRow, "headerNames"> & (
@@ -621,6 +654,11 @@ function agentConnectionView(
   includeConnectionName: boolean,
   autoGranted: boolean,
   personalGrant: McpPersonalGrantFacts | null,
+  accountContext?: {
+    includeAccount: boolean;
+    viewer?: { userId: string; role: "server_manager" | "agent_manager" | "observer" };
+    accountLabelById: Map<string, string | null>;
+  },
 ): ManagedMcpAgentConnectionView {
   // The call path's decision, from the rows this catalogue already loaded.
   const decision = admitFromRows({
@@ -642,12 +680,42 @@ function agentConnectionView(
   const bound = assignment?.boundConnectionId ? connections.byId.get(assignment.boundConnectionId) ?? null : null;
   const connectionMissing = mode === "pinned"
     && (bound === null || bound.mcpServerId !== server.id || bound.ownerKind !== "shared");
+  let accountField: { account: ManagedMcpAgentAccountView | null } | undefined;
+  if (accountContext?.includeAccount && accountContext.viewer) {
+    let account: ManagedMcpAgentAccountView | null = null;
+    if (decision.block === null && decision.connection.allowed && decision.used) {
+      const isPersonal = decision.used.ownerKind === "personal";
+      const matchedGrant = isPersonal && personalGrant?.connection.id === decision.used.id ? personalGrant : null;
+      const ownerUserId = matchedGrant?.ownerUserId ?? null;
+      const ownsIt = isPersonal && ownerUserId !== null && ownerUserId === accountContext.viewer.userId;
+      const isServerManager = accountContext.viewer.role === "server_manager";
+      const canSee = isServerManager || accountContext.viewer.role === "agent_manager" || ownsIt;
+      const canSeeIdentity = isServerManager || ownsIt;
+      if (canSee) {
+        account = {
+          kind: decision.used.ownerKind,
+          ...(canSeeIdentity ? { connectionId: decision.used.id } : {}),
+          name: decision.used.name,
+          label: canSeeIdentity
+            ? (isPersonal
+              ? (matchedGrant?.accountLabel ?? accountContext.accountLabelById.get(decision.used.id) ?? null)
+              : (accountContext.accountLabelById.get(decision.used.id) ?? null))
+            : null,
+          ...(isPersonal && ownerUserId
+            ? { ownerUserId, ownerDisplayName: matchedGrant?.ownerDisplayName ?? null }
+            : {}),
+        };
+      }
+    }
+    accountField = { account };
+  }
   return {
     mode,
     status,
     connectionName: includeConnectionName ? decision.used?.name ?? null : null,
     ...(connectionMissing ? { connectionMissing: true } : {}),
     grant: decision.grant,
+    ...accountField,
   };
 }
 
@@ -657,12 +725,14 @@ export async function listAgentManagedMcpCatalog(
   /** Name the Connection each App would use; only for a viewer who may manage this Agent or integrations. */
   options: {
     includeConnectionNames?: boolean;
+    /** Paired viewer identity + role for `agentConnection.account` (only projected while `mcp_personal_accounts` is on). */
+    viewer?: { userId: string; role: "server_manager" | "agent_manager" | "observer" };
     /** The Agent's creator and owner, when the caller already loaded the Agent in this server (saves a read). */
     agent?: { creatorType: string | null; creatorId: string | null; assistantOwnerUserId: string | null };
   } = {},
 ): Promise<ManagedMcpAgentCatalogResponse> {
   const agent = options.agent ?? await requireAgent(serverId, agentId);
-  const [rows, credentialRows, usageRows, personalGrants] = await Promise.all([
+  const [rows, credentialRows, usageRows, personalGrants, includeAccount] = await Promise.all([
     getDb()
       .select({
         server: managedMcpServers,
@@ -684,6 +754,7 @@ export async function listAgentManagedMcpCatalog(
     getDb()
       .select({
         ...connectionFactColumns,
+        accountLabel: managedMcpCredentials.accountLabel,
         hasSecret: sql<boolean>`(${managedMcpCredentials.encryptedHeaders} IS NOT NULL OR ${managedMcpCredentials.encryptedOAuth} IS NOT NULL)`,
       })
       .from(managedMcpCredentials)
@@ -709,9 +780,11 @@ export async function listAgentManagedMcpCatalog(
       ))
       .groupBy(integrationAuditEvents.targetId),
     loadPersonalGrants(getDb(), serverId, { agentId }),
+    options.viewer !== undefined ? mcpPersonalAccountsEnabled(serverId) : Promise.resolve(false),
   ]);
   const personalGrantByMcpServerId = new Map(personalGrants.map((grant) => [grant.mcpServerId, grant]));
   const credentialById = new Map(credentialRows.map((credential) => [credential.id, credential]));
+  const accountLabelById = new Map(credentialRows.map((credential) => [credential.id, credential.accountLabel]));
   const credentialByMcpServerId = new Map<string, typeof credentialRows[number]>();
   for (const credential of credentialRows) {
     if (!credential.isServerDefault) continue;
@@ -732,6 +805,11 @@ export async function listAgentManagedMcpCatalog(
       lastToolName: usage.lastToolName,
     });
   }
+  const accountContext = {
+    includeAccount,
+    viewer: options.viewer,
+    accountLabelById,
+  };
   return {
     // The automatic grant reads only the App row (its vouch and creator): no query per App.
     servers: rows.map((row) => {
@@ -747,6 +825,7 @@ export async function listAgentManagedMcpCatalog(
           options.includeConnectionNames === true,
           mcpAutoGrantCoversAgent(row.server, agent),
           personalGrantByMcpServerId.get(row.server.id) ?? null,
+          accountContext,
         ),
       };
     }),
@@ -1478,57 +1557,127 @@ function listToolsResult(server: ServerRow, assignment: AssignmentRow | null): M
   return { content: [{ type: "text", text }], isError: false, structuredContent: { app: { id: server.id, name: server.name }, tools } };
 }
 
+/**
+ * The agent-facing account summary from `admitFromRows` (RFC 087 §8, D9).
+ * Only returned when the Agent is admitted right now with a credential (`block === null` and
+ * `connection.allowed === true`, `accountKind !== null`). Carries NO email or account label —
+ * only `kind` and, for a personal account, the owning member's Raft handle (`users.name`).
+ */
+function agentMcpAccountFromDecision(
+  decision: McpAdmissionDecision,
+  personalGrant: McpPersonalGrantFacts | null,
+): ManagedMcpAgentAccount | null {
+  if (decision.block !== null || !decision.connection.allowed || decision.connection.accountKind === null) return null;
+  if (decision.connection.accountKind === "personal") {
+    return personalGrant?.ownerHandle
+      ? { kind: "personal", authorizedBy: personalGrant.ownerHandle }
+      : { kind: "personal" };
+  }
+  return { kind: "shared" };
+}
+
+/** Whether a non-admin member can connect their own account for this App right now (RFC 087 §8, §10). */
+export function appAllowsMemberPersonalAccounts(
+  server: Pick<ServerRow, "enabled" | "authMode" | "membersCanConnect">,
+  personalAccountsEnabled: boolean,
+): boolean {
+  return personalAccountsEnabled && server.enabled && server.authMode === "oauth" && server.membersCanConnect === true;
+}
+
+export interface AgentManagedMcpInventoryRow {
+  server: ServerRow;
+  assignment: AssignmentRow | null;
+  decision: McpAdmissionDecision;
+  status: "ready" | "login_required" | "authorization_expired" | "disabled";
+  account: ManagedMcpAgentAccount | null;
+  membersCanConnect: boolean;
+}
+
+/**
+ * Every MCP App on this Server as an Agent sees it (RFC 087 §8): shared by both the runtime
+ * snapshot (`getManagedMcpRuntimeSnapshot`) and `raft integration list` / `raft_apps_list`
+ * (`listAgentMcpAppsForIntegrationInventory`) so they read the exact same admission decision,
+ * active account kind (without label/email), and effective `membersCanConnect`.
+ */
+export async function listAgentManagedMcpInventoryRows(
+  serverId: string,
+  agentId: string,
+): Promise<AgentManagedMcpInventoryRow[]> {
+  const db = getDb();
+  const [agent, rows, connectionRows, personalGrants, personalAccountsEnabled] = await Promise.all([
+    requireAgent(serverId, agentId),
+    db.select({ server: managedMcpServers, assignment: managedMcpAssignments })
+      .from(managedMcpServers)
+      .leftJoin(managedMcpAssignments, and(
+        eq(managedMcpAssignments.mcpServerId, managedMcpServers.id),
+        eq(managedMcpAssignments.serverId, serverId),
+        eq(managedMcpAssignments.agentId, agentId),
+      ))
+      .where(eq(managedMcpServers.serverId, serverId))
+      .orderBy(asc(managedMcpServers.name)),
+    db.select(connectionFactColumns)
+      .from(managedMcpCredentials)
+      .where(eq(managedMcpCredentials.serverId, serverId)),
+    loadPersonalGrants(db, serverId, { agentId }),
+    mcpPersonalAccountsEnabled(serverId, db),
+  ]);
+  const personalGrantByMcpServerId = new Map(personalGrants.map((grant) => [grant.mcpServerId, grant]));
+  const connectionById = new Map(connectionRows.map((row) => [row.id, row]));
+  const defaultByMcpServerId = new Map<string, ConnectionFacts>();
+  for (const row of connectionRows) {
+    if (row.isServerDefault && !defaultByMcpServerId.has(row.mcpServerId)) {
+      defaultByMcpServerId.set(row.mcpServerId, row);
+    }
+  }
+  return rows.map(({ server, assignment }) => {
+    const personalGrant = personalGrantByMcpServerId.get(server.id) ?? null;
+    const decision = admitFromRows({
+      server,
+      assignment,
+      autoGranted: mcpAutoGrantCoversAgent(server, agent),
+      personalGrant,
+      boundCredential: assignment?.boundConnectionId ? connectionById.get(assignment.boundConnectionId) ?? null : null,
+      defaultCredential: defaultByMcpServerId.get(server.id) ?? null,
+    });
+    const status = decision.block?.code === "managed_mcp_server_disabled"
+      ? "disabled"
+      : decision.connection.allowed
+        ? "ready"
+        : decision.used?.authStatus === "expired" ? "authorization_expired" : "login_required";
+    return {
+      server,
+      assignment,
+      decision,
+      status,
+      account: agentMcpAccountFromDecision(decision, personalGrant),
+      membersCanConnect: appAllowsMemberPersonalAccounts(server, personalAccountsEnabled),
+    };
+  });
+}
+
 export async function getManagedMcpRuntimeSnapshot(serverId: string, agentId: string): Promise<ManagedMcpRuntimeSnapshot> {
-  const agent = await requireAgent(serverId, agentId);
-  const personalGrantByMcpServerId = new Map((await loadPersonalGrants(getDb(), serverId, { agentId })).map((grant) => [grant.mcpServerId, grant]));
-  const rows = await getDb().select({ server: managedMcpServers, assignment: managedMcpAssignments })
-    .from(managedMcpServers)
-    .leftJoin(managedMcpAssignments, and(
-      eq(managedMcpAssignments.mcpServerId, managedMcpServers.id),
-      eq(managedMcpAssignments.serverId, serverId),
-      eq(managedMcpAssignments.agentId, agentId),
-    ))
-    .where(and(
-      eq(managedMcpServers.serverId, serverId),
-      eq(managedMcpServers.enabled, true),
-    ))
-    .orderBy(asc(managedMcpServers.name));
+  const inventory = await listAgentManagedMcpInventoryRows(serverId, agentId);
   // Not granted to this Agent (revoked, or never granted automatically or by a person, a member's
   // personal grant included): no tools at all. The same decision as the call path (`admitFromRows`).
-  const decisionInputs = rows.map(({ server, assignment }) => ({
-    server,
-    assignment,
-    autoGranted: mcpAutoGrantCoversAgent(server, agent),
-    personalGrant: personalGrantByMcpServerId.get(server.id) ?? null,
-  }));
-  const granted = decisionInputs.map((input) => mcpAgentGrantAllows(admitFromRows({ ...input, boundCredential: null, defaultCredential: null }).grant));
+  const enabledGranted = inventory.filter((row) => row.server.enabled && mcpAgentGrantAllows(row.decision.grant));
   // An App this Agent has but cannot use yet (no usable Connection: never signed in, signing in,
   // expired, or the OAuth sign-in dropped) is ALSO listed apart, so an agent that reads this list
   // (raft-sdk) can tell the user it needs (re)connecting instead of acting as if it were never set
-  // up. Its tools stay offered below: a call is what raises the Connect card. Judged by the call
-  // path's own rule (`admitFromRows`), from the Connections loaded once for the whole snapshot.
-  const needsConnection = decisionInputs.filter(({ server }, index) => granted[index] && server.authMode !== "none");
-  const connectionRows = needsConnection.length === 0 ? [] : await getDb()
-    .select(connectionFactColumns)
-    .from(managedMcpCredentials)
-    .where(eq(managedMcpCredentials.serverId, serverId));
-  const connectionById = new Map(connectionRows.map((row) => [row.id, row]));
-  const unavailable = needsConnection
-    .filter((input) => {
-      const decision = admitFromRows({
-        ...input,
-        boundCredential: input.assignment?.boundConnectionId ? connectionById.get(input.assignment.boundConnectionId) ?? null : null,
-        defaultCredential: connectionRows.find((row) => row.mcpServerId === input.server.id && row.isServerDefault) ?? null,
-      });
-      return decision.block === null && !decision.connection.allowed;
-    })
+  // up. Its tools stay offered below: a call is what raises the Connect card.
+  const unavailable = enabledGranted
+    .filter((row) => row.server.authMode !== "none" && row.decision.block === null && !row.decision.connection.allowed)
     .map(({ server }) => ({ mcpServerId: server.id, serverName: server.name, status: "reconnect_required" as const }));
-  const unavailableIds = new Set(unavailable.map((entry) => entry.mcpServerId));
+  const apps: ManagedMcpRuntimeApp[] = enabledGranted.map(({ server, account, membersCanConnect }) => ({
+    mcpServerId: server.id,
+    serverName: server.name,
+    account,
+    membersCanConnect,
+  }));
   return {
     catalogVersion: 1,
     ...(unavailable.length > 0 ? { unavailable } : {}),
-    tools: [...rows.flatMap(({ server, assignment }, index) => {
-      if (!granted[index]) return [];
+    ...(apps.length > 0 ? { apps } : {}),
+    tools: [...enabledGranted.flatMap(({ server, assignment }) => {
       // Offered whatever the state of the Connection (missing, signing in, expired): a call is then
       // refused with `login_required`, which raises the card that tells a human what to fix. Hiding
       // the tools instead left nothing to call, so nobody was ever asked.
@@ -1560,19 +1709,24 @@ export async function getManagedMcpRuntimeSnapshot(serverId: string, agentId: st
  * Whether the Agent has the App at all (an explicit off, never granted) is decided before this
  * function (`admitFromRows`: managed_mcp_app_off). Then:
  *
- *   1. personal grant, Connection ready, authorized for this endpoint, its owner still a member
- *      (not a guest) of the Server            → that Connection (`accountKind: 'personal'`)
- *   2. otherwise the admin layer, only for an Agent that holds the App apart from the personal
+ *   1. personal grant whose owner is still a member (not a guest, not retired) of the Server:
+ *      its Connection ready and authorized for this endpoint → that Connection (`accountKind: 'personal'`)
+ *      otherwise (expired, signed out, signing in, another endpoint) → login_required, waiting on
+ *      its owner: NO fallback to the shared layer
+ *   2. no personal grant (none given, taken back, revoked, or its owner left / became a guest / was
+ *      retired): the admin layer, only for an Agent that holds the App apart from the personal
  *      grant (`sharedAccess`):
  *      connection_mode 'pinned'               → the bound shared Connection, or nothing
  *      no assignment row / 'default'          → the server default
  *   3. nothing usable                         → login_required (the Connect card)
  *
- * The rule with teeth: a pin whose Connection was deleted (or is not a shared Connection of this
+ * The rules with teeth: a pin whose Connection was deleted (or is not a shared Connection of this
  * App) does NOT fall back to the server default. A pin is an admin's deliberate narrowing; falling
- * back would silently re-grant, through another credential, access nobody chose. A personal grant
- * DOES fall back, because the shared account below it is one the admins already gave this Agent;
- * an Agent that has the App only through the personal grant has no shared account to fall back to.
+ * back would silently re-grant, through another credential, access nobody chose. Nor does a
+ * personal grant whose Connection cannot be used fall back to the shared account (yezizp,
+ * #proj-apps:#120): an Agent a member gave their own account acts as that member, and acting as the
+ * company account instead could write the App's data under the wrong identity (a comment posted as
+ * the company, not the person). Only once the grant is gone does the shared layer apply again.
  * Every denial is the same `login_required`, so nothing here tells a caller whether a Connection
  * exists.
  *
@@ -1616,8 +1770,10 @@ export function admitManagedMcpCall(input: {
   // Waiting for sign-in, expired, or authorized for a different server than the App now points at.
   const usable = (connection: AdmissionConnection) => connection.authStatus === "ready" && connection.audienceMatches !== false;
   const { personal } = input;
-  if (personal && personal.ownerKind === "personal" && personal.ownerIsMember && usable(personal)) {
-    return { allowed: true, credentialId: personal.id, accountKind: "personal" };
+  // A member's account given to this Agent and still theirs to give decides alone: usable, it is
+  // used; not usable, the call waits for its owner to sign in again. Never another identity meanwhile.
+  if (personal && personal.ownerKind === "personal" && personal.ownerIsMember) {
+    return usable(personal) ? { allowed: true, credentialId: personal.id, accountKind: "personal" } : deny;
   }
   if (!input.sharedAccess) return deny;
   const pinned = input.assignment?.connectionMode === "pinned";
@@ -1716,12 +1872,13 @@ export function admitFromRows<C extends ConnectionFacts>(input: McpAdmissionRows
         ? { code: "managed_mcp_app_off" as const, message: "This MCP App is not granted to this agent" }
         : null;
   const adminLayer = pinned ? boundCredential : defaultCredential;
+  // A live personal grant is the only layer this Agent's calls may use (`admitManagedMcpCall`).
+  const personalDecides = personalGrant?.ownerIsMember === true;
   const used = !requiresCredential
     ? null
-    : connection.allowed
-      ? connection.accountKind === "personal" ? personalGrant!.connection : adminLayer
-      // Refused: the shared account it fell back to, else the personal one it could not use.
-      : (sharedAccess ? adminLayer : null) ?? (personalGrant?.ownerIsMember ? personalGrant.connection : null);
+    : personalDecides
+      ? personalGrant!.connection
+      : sharedAccess ? adminLayer : null;
   return { block, grant, connection, used };
 }
 
@@ -1737,7 +1894,7 @@ async function admitWithConnections(
   server: McpAdmissionRows["server"],
   assignment: Pick<AssignmentRow, "enabled" | "connectionMode" | "boundConnectionId"> | null,
   autoGranted: boolean,
-): Promise<McpAdmissionDecision<CredentialRow> & { credentials: CredentialRow[] }> {
+): Promise<McpAdmissionDecision<CredentialRow> & { credentials: CredentialRow[]; personalGrant: McpPersonalGrantFacts<CredentialRow> | null }> {
   const pinned = assignment?.connectionMode === "pinned";
   const [boundCredential, defaultCredential, personalGrant] = await Promise.all([
     pinned && assignment?.boundConnectionId
@@ -1748,22 +1905,27 @@ async function admitWithConnections(
         )).limit(1).then((rows) => rows[0] ?? null)
       : null,
     pinned ? null : loadDefaultConnection(serverId, server.id, executor),
-    // The grant, its whole Connection (the call sends its secret) and its owner's membership: one read.
+    // The grant, its whole Connection (the call sends its secret), its owner's membership and handle
+    // (a refusal names whose sign-in it waits on): one read.
     executor
-      .select({ connection: managedMcpCredentials, ownerIsMember: personalOwnerIsMember })
+      .select({ connection: managedMcpCredentials, ownerIsMember: personalOwnerIsMember, ownerHandle: users.name })
       .from(managedMcpPersonalGrants)
       .innerJoin(managedMcpCredentials, eq(managedMcpCredentials.id, managedMcpPersonalGrants.connectionId))
+      .leftJoin(users, eq(users.id, managedMcpCredentials.ownerUserId))
       .where(and(
         eq(managedMcpPersonalGrants.serverId, serverId),
         eq(managedMcpPersonalGrants.agentId, agentId),
         eq(managedMcpPersonalGrants.mcpServerId, server.id),
       ))
       .limit(1)
-      .then((rows) => rows[0] ? { connection: rows[0].connection, ownerIsMember: rows[0].ownerIsMember === true } : null),
+      .then((rows) => rows[0]
+        ? { connection: rows[0].connection, ownerIsMember: rows[0].ownerIsMember === true, ownerHandle: rows[0].ownerHandle }
+        : null),
   ]);
   return {
     ...admitFromRows({ server, assignment, autoGranted, personalGrant, boundCredential, defaultCredential }),
     credentials: [personalGrant?.connection, boundCredential, defaultCredential].filter((row): row is CredentialRow => row != null),
+    personalGrant,
   };
 }
 
@@ -1814,12 +1976,33 @@ export async function admittedMcpAccount(
     : null;
 }
 
+/**
+ * The refusal this Agent's calls to the App get right now when only the owner of its personal
+ * account can lift it (its personal grant decides, and that Connection can't be used:
+ * `personalConnectionRefusal`), else null. For `raft integration login`, which must not post a
+ * Connect card nobody could resolve; same decision as the call path.
+ */
+export async function mcpPersonalOwnerWaitRefusal(
+  executor: DatabaseExecutor,
+  serverId: string,
+  agentId: string,
+  mcpServerId: string,
+): Promise<ManagedMcpServiceError | null> {
+  return (await agentMcpAdmission(executor, serverId, agentId, mcpServerId)).personalOwnerWait;
+}
+
 async function agentMcpAdmission(
   executor: DatabaseExecutor,
   serverId: string,
   agentId: string,
   mcpServerId: string,
-): Promise<{ authorized: boolean; credentialId: string | null; accountKind: McpAccountKind | null }> {
+): Promise<{
+  authorized: boolean;
+  credentialId: string | null;
+  accountKind: McpAccountKind | null;
+  /** Refused only because the Agent's personal account needs its owner to sign in again. */
+  personalOwnerWait: ManagedMcpServiceError | null;
+}> {
   const [row] = await executor
     .select({
       server: managedMcpServers,
@@ -1835,15 +2018,20 @@ async function agentMcpAdmission(
     ))
     .where(and(eq(managedMcpServers.id, mcpServerId), eq(managedMcpServers.serverId, serverId)))
     .limit(1);
-  if (!row) return { authorized: false, credentialId: null, accountKind: null };
+  if (!row) return { authorized: false, credentialId: null, accountKind: null, personalOwnerWait: null };
   // The call path's own decision (`admitFromRows`): a disabled App, a revoked or never-granted App,
   // and a Connection problem all mean "not authorized".
   const autoGranted = mcpAutoGrantCoversAgent(row.server, row.agent);
   const decision = await admitWithConnections(executor, serverId, agentId, row.server, row.assignment, autoGranted);
   const authorized = decision.block === null && decision.connection.allowed;
-  return decision.connection.allowed
-    ? { authorized, credentialId: decision.connection.credentialId, accountKind: decision.connection.accountKind }
-    : { authorized, credentialId: null, accountKind: null };
+  if (decision.connection.allowed) {
+    return { authorized, credentialId: decision.connection.credentialId, accountKind: decision.connection.accountKind, personalOwnerWait: null };
+  }
+  // As the call path refuses it (`admissionRefusal`), only when nothing before the Connection refuses.
+  const personalOwnerWait = decision.block === null && decision.personalGrant?.ownerIsMember
+    ? personalConnectionRefusal(row.server.name, decision.personalGrant.ownerHandle)
+    : null;
+  return { authorized, credentialId: null, accountKind: null, personalOwnerWait };
 }
 
 /**
@@ -1892,10 +2080,12 @@ async function recordManagedMcpUsage(input: {
   agentId: string;
   mcpServerId: string;
   toolName: string;
+  accountKind: McpAccountKind | null;
 }): Promise<void> {
   // This records successful Server admission, before provider I/O. Arguments
   // and results never enter the audit ledger; the Agent usage view needs only
-  // the MCP identity, aggregate count, and most recently admitted tool.
+  // the MCP identity, aggregate count, most recently admitted tool, and (for
+  // credentialed Apps) which account kind was admitted (RFC 087 §8, O5).
   await recordIntegrationAuditEvent({
     serverId: input.serverId,
     eventType: "managed_mcp.tool_invocation_admitted",
@@ -1904,7 +2094,7 @@ async function recordManagedMcpUsage(input: {
     actor: { type: "agent", id: input.agentId },
     subject: { type: "agent", id: input.agentId },
     target: { type: "managed_mcp_server", id: input.mcpServerId },
-    metadata: { toolName: input.toolName },
+    metadata: { toolName: input.toolName, ...(input.accountKind ? { accountKind: input.accountKind } : {}) },
   });
 }
 
@@ -1914,6 +2104,37 @@ async function recordManagedMcpUsage(input: {
  */
 function connectionRefusal(): ManagedMcpServiceError {
   return new ManagedMcpServiceError("MCP connection is not authorized for this agent", "managed_mcp_login_required");
+}
+
+/**
+ * The refusal of an Agent whose personal grant decides its calls (`admitManagedMcpCall`: the owner is
+ * still a member) but whose Connection cannot be used: expired, signed out, signing in, or authorized
+ * for another endpoint. Still `login_required`, worded for the agent: only the owner can fix it, Raft
+ * does not switch to another account meanwhile, and no Connect card is raised for it
+ * (`waitsOnPersonalOwner`; the owner is told by `notifyMcpConnectionNeedsSignIn`).
+ */
+function personalConnectionRefusal(appName: string, ownerHandle: string | null | undefined): ManagedMcpServiceError {
+  const handle = ownerHandle ? flattenManagedMcpPromptText(ownerHandle) : "";
+  const owner = handle ? `@${handle}` : "the member who gave it to you";
+  const account = handle ? `@${handle}'s personal account` : "a member's personal account";
+  const app = formatManagedMcpPromptName(appName);
+  const error = new ManagedMcpServiceError(
+    `${app} uses ${account}, which needs signing in again; only ${owner} can do that, in Raft (Settings › Apps). `
+      + "Raft will not use another account for these calls meanwhile, and no connection request was posted. "
+      + `Tell the person who asked (or ${owner}); retrying will not help until ${owner} signs in again.`,
+    "managed_mcp_login_required",
+    true,
+  );
+  error.waitsOnPersonalOwner = true;
+  return error;
+}
+
+/** The refusal for an admission that did not admit (`decision.connection.allowed === false`). */
+function admissionRefusal(
+  appName: string,
+  personalGrant: { ownerIsMember: boolean; ownerHandle?: string | null } | null,
+): ManagedMcpServiceError {
+  return personalGrant?.ownerIsMember ? personalConnectionRefusal(appName, personalGrant.ownerHandle) : connectionRefusal();
 }
 
 type ManagedMcpToolCaller = typeof callManagedMcpTool;
@@ -1969,20 +2190,22 @@ export async function executeManagedMcpCall(
   // so a pin naming another App's Connection resolves to nothing and is refused, not followed.
   // Revoked / never granted is decided here too (`admitFromRows`), before any Connection question.
   const autoGranted = mcpAutoGrantCoversAgent(row.server, agent);
-  const { block, connection: admission, credentials, used } = await admitWithConnections(
+  const { block, connection: admission, credentials, used, personalGrant } = await admitWithConnections(
     db, serverId, agentId, row.server, row.assignment, autoGranted,
   );
   if (block) throw new ManagedMcpServiceError(block.message, block.code);
   if (!admission.allowed) {
-    // A shared Connection that needs signing in again: tell whoever can (once per expiry; a retry
-    // costs no query), since a call without a conversation raises no Connect card (#proj-apps:#70).
-    // A personal one is its owner's to fix; telling them is RFC 087 §7.3's, not the admins' notice.
-    if (used && used.ownerKind === "shared" && row.server.authMode === "oauth") {
+    // A Connection that needs signing in again: tell whoever can fix it (once per expiry; a retry
+    // costs no query), since a call without a conversation raises no Connect card (#proj-apps:#70,
+    // RFC 087 §7.3). `used` is the Connection the refusal is about: a live personal grant's own
+    // (routed only to its owner, naming the Agents waiting on it), else the shared one (managers).
+    if (row.server.authMode === "oauth" && used) {
       await notifyMcpConnectionNeedsSignIn({ trigger: "admission", serverId, mcpServerId: row.server.id, connection: used });
     }
-    throw connectionRefusal();
+    throw admissionRefusal(row.server.name, personalGrant);
   }
-  if (generic === "list") return listToolsResult(row.server, row.assignment);
+  const accountMeta = admission.accountKind ? { account: { kind: admission.accountKind } } : {};
+  if (generic === "list") return { ...listToolsResult(row.server, row.assignment), ...accountMeta };
   if (generic === "call") {
     const name = request.arguments.name;
     const args = request.arguments.arguments ?? {};
@@ -2019,11 +2242,12 @@ export async function executeManagedMcpCall(
     agentId,
     mcpServerId: row.server.id,
     toolName: request.toolName,
+    accountKind: admission.accountKind,
   });
   if (row.server.authMode === "oauth") {
     try {
       // Under THIS Connection's lease, with its tokens: a pinned Agent never borrows the default's.
-      return await withManagedMcpOAuth(
+      const result = await withManagedMcpOAuth(
         serverId,
         row.server.id,
         (server, provider) => callOAuthTool({
@@ -2035,24 +2259,29 @@ export async function executeManagedMcpCall(
         request.expectedConfigVersion,
         credential!.id,
       );
+      return { ...result, ...accountMeta };
     } catch (error) {
       // The sign-in expired (refresh failed) and the Connection is now marked `expired`. To the Agent
-      // this is the same Connection problem admission refuses, so it raises the same card.
+      // this is the same Connection problem admission refuses, so it gets the same refusal: a
+      // personal account's waits on its owner (no card), a shared one's raises the card.
       if (
         (error instanceof ManagedMcpGatewayError || error instanceof ManagedMcpOAuthError)
         && error.code === "managed_mcp_oauth_required"
       ) {
-        throw new ManagedMcpServiceError("MCP connection is not authorized for this agent", "managed_mcp_login_required");
+        throw admission.accountKind === "personal"
+          ? personalConnectionRefusal(row.server.name, personalGrant?.ownerHandle)
+          : connectionRefusal();
       }
       throw error;
     }
   }
-  return callTool({
+  const result = await callTool({
     endpoint: row.server.endpointUrl,
     headers: row.server.authMode === "headers" ? decryptManagedMcpHeaders(credential?.encryptedHeaders) : {},
     name: request.toolName,
     arguments: request.arguments,
   });
+  return { ...result, ...accountMeta };
 }
 
 /* ------------------------------------------------------------------ Raft Apps tools */
@@ -2074,13 +2303,25 @@ function raftAppsListResult(apps: readonly InventoryApp[]): ManagedMcpCallResult
   }
   const rows = apps.map((app) => {
     const granted = app.grant === undefined || app.grant === "granted";
+    const whoCanConnect = formatManagedMcpWhoCanConnect(app.membersCanConnect === true, "connect");
+    const accountNote = app.account ? ` (${formatManagedMcpAccountLabel(app.account)})` : "";
     const next = app.state === "disabled"
       ? "switched off on this Server; a Server owner/admin can switch it on"
       : granted && app.state === "ready"
-        ? `ready: call its tools (or ${RAFT_APP_CALL_TOOL})`
+        ? `ready${accountNote}: call its tools (or ${RAFT_APP_CALL_TOOL})`
         : `${granted ? "not connected for you yet" : "you do not have it yet"}: run \`${raftAppLoginCommand(app)}\` to ask a person for it`
-          + (granted ? `, or call one of its tools (or ${RAFT_APP_CALL_TOOL}) from a conversation, which asks there` : "");
-    return { id: app.id, name: app.name, description: app.description, grant: app.grant ?? "granted", state: app.state, toolCount: app.toolCount, next };
+          + (granted ? ` (${whoCanConnect}), or call one of its tools (or ${RAFT_APP_CALL_TOOL}) from a conversation, which asks there` : "");
+    return {
+      id: app.id,
+      name: app.name,
+      description: app.description,
+      grant: app.grant ?? "granted",
+      state: app.state,
+      account: app.account ?? null,
+      membersCanConnect: app.membersCanConnect ?? false,
+      toolCount: app.toolCount,
+      next,
+    };
   });
   const text = `${rows.length} MCP App${rows.length === 1 ? "" : "s"} on this Raft Server:\n`
     + rows.map((row) => `- ${formatManagedMcpPromptName(row.name)} (id ${row.id}): ${row.toolCount} tool${row.toolCount === 1 ? "" : "s"}; ${row.next}`).join("\n");
@@ -2126,10 +2367,10 @@ async function admitAgentForApp(serverId: string, agentId: string, appId: string
     .limit(1);
   if (!row) throw new ManagedMcpServiceError("MCP server not found", "managed_mcp_server_not_found");
   const autoGranted = mcpAutoGrantCoversAgent(row.server, agent);
-  const { block, connection } = await admitWithConnections(db, serverId, agentId, row.server, row.assignment, autoGranted);
+  const { block, connection, personalGrant } = await admitWithConnections(db, serverId, agentId, row.server, row.assignment, autoGranted);
   if (block) throw new ManagedMcpServiceError(block.message, block.code);
-  if (!connection.allowed) throw connectionRefusal();
-  return row;
+  if (!connection.allowed) throw admissionRefusal(row.server.name, personalGrant);
+  return { ...row, accountKind: connection.accountKind };
 }
 
 async function executeRaftAppsTool(
@@ -2160,7 +2401,12 @@ async function executeRaftAppsTool(
       }
       throw error;
     }
-    if (request.toolName === RAFT_APP_TOOLS_TOOL) return listToolsResult(row.server, row.assignment);
+    if (request.toolName === RAFT_APP_TOOLS_TOOL) {
+      return {
+        ...listToolsResult(row.server, row.assignment),
+        ...(row.accountKind ? { account: { kind: row.accountKind } } : {}),
+      };
+    }
     const name = request.arguments.name;
     const args = request.arguments.arguments ?? {};
     if (typeof name !== "string" || name.trim() === "") {

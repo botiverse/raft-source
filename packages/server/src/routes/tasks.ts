@@ -11,11 +11,10 @@ import type { AgentOrchestrator } from "../services/agentOrchestrator";
 import { authorizeTaskAction, checkTaskAssignReason, TASK_ASSIGN_REASON_UNCHANGED, checkTaskCreateStatus, TASK_CREATE_STATUSES, checkTaskStatusReason, isSubConversationType, isTaskCreateStatus, isTaskStatus, TASK_DESCRIPTION_MAX_LENGTH, TASK_STATUSES, TASK_TITLE_MAX_LENGTH, type ServerId, type TaskAction, type TaskAssignmentNoticeMetadata, type TaskStatus } from "@botiverse/raft-shared";
 import { UUID_RE } from "../lib/messageId";
 import { guardUuidPathParams } from "../lib/uuidPathParams";
-import { emitTaskCreated, emitTaskDeleted, emitTaskMessageNew, emitTaskUpdated } from "../services/taskRealtimeEvents";
-import { announceTaskClaim, announceTasksCreatedFromSourceMessages, buildLegacyTaskAssignmentLine, buildTaskAmendNotice, buildTaskAssignmentNotice, buildTaskStatusNotice, postTaskConversationNotice } from "../services/taskConversationNotice";
+import { emitTaskCreated, emitTaskDeleted, emitTaskUpdated } from "../services/taskRealtimeEvents";
+import { announceTaskClaim, announceTasksCreatedFromSourceMessages, buildLegacyTaskAssignmentLine, buildTaskAmendNotice, buildTaskAssignmentNotice, buildTaskReleaseNoticeMetadata, buildTaskStatusNotice, postTaskConversationNotice, taskPreviousAssignee } from "../services/taskConversationNotice";
 import { ensureTaskConversationAndBroadcast, withTaskConversationEnsured } from "../services/taskMutationBroadcast";
 import { taskV2WebConvertRefusal } from "../services/taskV2UseCreate";
-import { isTaskV2ConversationsEnabled } from "../services/taskConversationsGate";
 import { creatorSourceMessageContent, postTaskCreatorSourceMessage, TASK_SOURCE_MESSAGE_TOO_LONG_REFUSAL, taskCreatorSourceSendRefusal } from "../services/taskCreatorSourceMessage";
 import { checkHumanPostAdmission, HUMAN_POST_REFUSALS } from "../services/humanPostAdmission";
 import { channelBillingReadOnlyBody } from "../services/planService";
@@ -23,7 +22,7 @@ import { MAX_MESSAGE_LENGTH } from "./messages";
 import { serviceMessageRefusal, TOO_MANY_TASKS_REFUSAL } from "./agentRouteRefusals";
 import { taskStatusRejectionCode } from "./agentApiErrorTrace";
 import { notePaywallHit } from "./paywallHit";
-import { getUserTaskConversationFollowStates, listTaskConversationsByParentChannel } from "../services/taskConversationService";
+import { getUserTaskConversationFollowStates, listTaskConversationsByParentChannel, resolveReadOnlyLocalTaskConversation } from "../services/taskConversationService";
 import { actorHasServerCapabilityInServer, getActorServerRoleInServer } from "../lib/actorPermissions";
 import {
   getTaskRealtimeSurfaceTargets,
@@ -77,17 +76,6 @@ const TASK_REPLY_MEMBERSHIP_REQUIRED_REFUSAL: RefusalInput = { code: "channel_me
 const CONVERT_MESSAGE_NOT_FOUND_HUMAN_REFUSAL: RefusalInput = { code: "message_not_found", error: "Message not found" };
 /** An `expectedRevision` (the assign's and the edit's OCC token) that isn't an integer. */
 const EXPECTED_REVISION_INVALID_REFUSAL: RefusalInput = { code: "expected_revision_invalid", error: "expectedRevision must be an integer" };
-
-/** A convert the task service refused (409), in its words, classified as the agent API's convert route does (taskService.convertMessageToTask's reasons). */
-function taskConvertHumanRefusal(reason: string): RefusalInput {
-  const code = reason === "already converted" ? "already_converted"
-    : reason === "message not found" || reason === "message not in this channel" ? "message_not_found"
-    : reason.startsWith("thread messages") ? "thread_target"
-    : reason.startsWith("external projection messages") ? "external_message"
-    : reason.startsWith("system messages") ? "system_message"
-    : "task_convert_rejected";
-  return { code, error: reason };
-}
 
 /** An unclaim the task service refused (409), in its words, classified as the agent API's unclaim route does (taskService.unclaimTask's reasons). */
 function taskUnclaimHumanRefusal(reason: string): RefusalInput {
@@ -143,12 +131,9 @@ function taskClaimRefusal(reason: string): RefusalInput {
 /**
  * Task v2: `conversationFollowed` on the web task DTO — whether the requesting
  * person follows the task's conversation as seen through this surface (joint:
- * their server's local projection). On every task where the reader's server
- * has task v2 conversations on, and on v2 tasks whatever the flag (per-task
- * mode, ../services/taskV2Mode: `conversationAnchored`); a pre-v2 task on a
- * flag-off server keeps the DTO unchanged.
+ * their server's local projection). On every task.
  */
-async function withConversationFollowed<T extends { id: string; conversationAnchored?: boolean }>(
+async function withConversationFollowed<T extends { id: string }>(
   req: Request,
   localChannelId: string,
   tasks: T[],
@@ -156,16 +141,13 @@ async function withConversationFollowed<T extends { id: string; conversationAnch
   return withConversationFollowedFor({ userId: req.userId!, serverId: req.serverId! }, localChannelId, tasks);
 }
 
-async function withConversationFollowedFor<T extends { id: string; conversationAnchored?: boolean }>(
+async function withConversationFollowedFor<T extends { id: string }>(
   viewer: TaskListViewer,
   localChannelId: string,
   tasks: T[],
 ): Promise<Array<T & { conversationFollowed?: boolean }>> {
   if (tasks.length === 0) return tasks;
-  const flagOn = await isTaskV2ConversationsEnabled(viewer.serverId);
-  const reported = flagOn ? tasks : tasks.filter((task) => task.conversationAnchored === true);
-  if (reported.length === 0) return tasks;
-  const followed = await getUserTaskConversationFollowStates(viewer.userId, localChannelId, reported.map((task) => task.id));
+  const followed = await getUserTaskConversationFollowStates(viewer.userId, localChannelId, tasks.map((task) => task.id));
   return tasks.map((task) => (followed.has(task.id) ? { ...task, conversationFollowed: followed.get(task.id) ?? false } : task));
 }
 
@@ -486,7 +468,14 @@ taskRouter.get("/server/counts", async (req, res) => {
     }
     const filters = parseServerTaskFilters(req, res);
     if (!filters) return;
-    res.json(await taskService.countServerTasks(req.serverId!, req.userId!, filters));
+    const mineDoneSince = readQueryInstant(req.query.mine_done_since);
+    if (mineDoneSince === null) {
+      refuse(res, 400, { code: "INVALID_TASK_FILTER", error: "Invalid mine_done_since value" });
+      return;
+    }
+    res.json(await taskService.countServerTasks(req.serverId!, req.userId!, filters, {
+      ...(mineDoneSince ? { mineDoneSince } : {}),
+    }));
   } catch {
     res.status(500).json({ error: "Failed to count server tasks" });
   }
@@ -727,52 +716,47 @@ taskRouter.post("/channel/:channelId", async (req, res) => {
       sourceMessageId: i.sourceMessageId ?? null,
     }));
 
-    // sourceMessageId on a server without task v2 conversations is refused by
-    // createTasks (TaskV2NotEnabledError → 403 task_v2_not_enabled). The v2
-    // flag is read for this request's server (the local surface), never the
-    // joint storage server.
-    if (await isTaskV2ConversationsEnabled(surface.localChannel.serverId)) {
-      // Every given source first, so a create refused for one of them posts
-      // nothing. A reply in one of the channel's threads stands for its
-      // thread's root message.
-      for (const item of createItems) {
-        if (!item.sourceMessageId) continue;
-        const resolved = await taskService.resolveTaskSourceMessage(surface.storageChannelId, item.sourceMessageId);
-        if (!resolved) {
-          refuse(res, 400, {
-            code: "invalid_source_message",
-            error: "There is no such message in this channel or its threads to make a task from: pick a message in the channel the task goes on.",
-          });
+    // Every given source first, so a create refused for one of them posts
+    // nothing. A reply in one of the channel's threads stands for its
+    // thread's root message.
+    for (const item of createItems) {
+      if (!item.sourceMessageId) continue;
+      const resolved = await taskService.resolveTaskSourceMessage(surface.storageChannelId, item.sourceMessageId);
+      if (!resolved) {
+        refuse(res, 400, {
+          code: "invalid_source_message",
+          error: "There is no such message in this channel or its threads to make a task from: pick a message in the channel the task goes on.",
+        });
+        return;
+      }
+      item.sourceMessageId = resolved.id;
+      item.sourceThreadReplyId = resolved.threadReplyId;
+    }
+    // A task always has a source (#wg-task-v2:#23): tasks created here
+    // without one get the creator's own channel message, posted now.
+    const sourceless = createItems.filter((item) => !item.sourceMessageId);
+    if (sourceless.length > 0) {
+      const source = await postCreatorSourceMessage(req, res, {
+        surface,
+        items: sourceless,
+        initialStatus,
+        randomId: typeof sourceRandomId === "string" ? sourceRandomId.trim() : undefined,
+        io,
+        agentOrchestrator,
+      });
+      if (!source) return;
+      // A retry whose response was lost: the message was reused, and if it
+      // already carries this person's tasks with these titles, those are
+      // the answer; creating them again would make every task twice.
+      if (source.reused && sourceless.length === createItems.length) {
+        const existing = await taskService.listTasksFromSourceByCreator(surface.storageChannelId, source.id, { type: "user", id: req.userId! });
+        const titles = (list: readonly { title: string }[]) => list.map((item) => item.title).sort();
+        if (existing.length > 0 && JSON.stringify(titles(existing)) === JSON.stringify(titles(createItems))) {
+          res.json({ tasks: taskService.projectTasksToChannel(existing, surface.localChannel) });
           return;
         }
-        item.sourceMessageId = resolved.id;
       }
-      // A task always has a source (#wg-task-v2:#23): tasks created here
-      // without one get the creator's own channel message, posted now.
-      const sourceless = createItems.filter((item) => !item.sourceMessageId);
-      if (sourceless.length > 0) {
-        const source = await postCreatorSourceMessage(req, res, {
-          surface,
-          items: sourceless,
-          initialStatus,
-          randomId: typeof sourceRandomId === "string" ? sourceRandomId.trim() : undefined,
-          io,
-          agentOrchestrator,
-        });
-        if (!source) return;
-        // A retry whose response was lost: the message was reused, and if it
-        // already carries this person's tasks with these titles, those are
-        // the answer; creating them again would make every task twice.
-        if (source.reused && sourceless.length === createItems.length) {
-          const existing = await taskService.listTasksFromSourceByCreator(surface.storageChannelId, source.id, { type: "user", id: req.userId! });
-          const titles = (list: readonly { title: string }[]) => list.map((item) => item.title).sort();
-          if (existing.length > 0 && JSON.stringify(titles(existing)) === JSON.stringify(titles(createItems))) {
-            res.json({ tasks: taskService.projectTasksToChannel(existing, surface.localChannel) });
-            return;
-          }
-        }
-        for (const item of sourceless) item.sourceMessageId = source.id;
-      }
+      for (const item of sourceless) item.sourceMessageId = source.id;
     }
 
     // If this fails after a source message was posted above, the message
@@ -780,7 +764,7 @@ taskRouter.post("/channel/:channelId", async (req, res) => {
     // the channel (and its agents). It is an ordinary message that says what
     // the person asked for; a retry from the dialog sends the same
     // sourceRandomId, so it is reused, not posted again.
-    const { tasks: created, hostMessages, hostMessagesVisible } = await taskService.createTasks(
+    const { tasks: created } = await taskService.createTasks(
       surface.storageChannelId,
       "user",
       req.userId!,
@@ -791,54 +775,23 @@ taskRouter.post("/channel/:channelId", async (req, res) => {
         ...(initialStatus !== undefined && { initialStatus }),
       },
     );
-    const creatorName = created[0]?.createdByName || "Unknown";
 
-    // Task v2 (task_v2_conversations_v0 on): creating a task writes no message
-    // (each task has its own conversation), so nothing is broadcast as
-    // message:new nor delivered to agents. Flag off (pre-v2, v1.4 tasks-table-canonical): the
-    // host message is a plain channel message and broadcasts on the ordinary
-    // message:new / agent-delivery path. Either way the task fact broadcasts
-    // separately on the task board (task:created).
-    const targets = await getTaskRealtimeSurfaceTargets(surface);
-    for (const target of targets) {
-      const projectedTasks = taskService.projectTasksToChannel(created, target.localChannel);
-      const projectedMessages = hostMessagesVisible
-        ? hostMessages.map((message) => ({ ...message, channelId: target.channelId }))
-        : [];
-      for (const message of projectedMessages) {
-        // message-realtime-producer: task-route.new.user
-        emitTaskMessageNew(io, target, message, creatorName);
-      }
+    // Task v2: creating a task writes no message (each task has its own
+    // conversation) and posts nothing in the channel (spec §2, §4), so nothing
+    // is broadcast as message:new nor delivered to agents; the task fact
+    // broadcasts on the task board (task:created).
+    for (const target of await getTaskRealtimeSurfaceTargets(surface)) {
       emitTaskCreated(io, target, {
         channelId: target.channelId,
-        tasks: projectedTasks,
-      });
-      if (projectedMessages.length > 0) {
-        await messageService.deliverMessagesToAgents(agentOrchestrator, projectedMessages, creatorName);
-      }
-    }
-
-    // Emit system message to chat (visible to humans + agents, counts as unread).
-    // Task v2 (flag on): creating a task posts nothing in the
-    // channel (spec §2, §4); the task board event above is the whole update.
-    const taskList = created.map((t) => `#${t.taskNumber} "${messageService.summarizeForSystemMessage(t.title)}"`).join(", ");
-    const sysContent = `📋 ${created.length} new task${created.length > 1 ? "s" : ""} created: ${taskList}`;
-    if (hostMessagesVisible) messageService.broadcastSystemMessageToLocalSurfaces(io, agentOrchestrator, surface.localChannel.id, sysContent, {
-      inboxFactPolicy: {
-        mode: "record",
-        producer: "task.created_summary",
-        reason: "new shared tasks are channel activity",
-        causalActor: { type: "user", id: req.userId! },
-      },
-    }).catch(() => {});
-    // Task v2: a task made from a message says so in its thread (📌, always).
-    if (!hostMessagesVisible) {
-      await announceTasksCreatedFromSourceMessages(io, agentOrchestrator, {
-        tasks: created,
-        localChannel: surface.localChannel,
-        actor: { type: "user", id: req.userId! },
+        tasks: taskService.projectTasksToChannel(created, target.localChannel),
       });
     }
+    // A task made from a message says so in its thread (📌, always).
+    await announceTasksCreatedFromSourceMessages(io, agentOrchestrator, {
+      tasks: created,
+      localChannel: surface.localChannel,
+      actor: { type: "user", id: req.userId! },
+    });
 
     res.json({ tasks: taskService.projectTasksToChannel(created, surface.localChannel) });
   } catch (error) {
@@ -869,7 +822,7 @@ async function postCreatorSourceMessage(
   },
 ): Promise<{ id: string; reused: boolean } | null> {
   const userId = req.userId!;
-  const statusRefusal = checkTaskCreateStatus(input.initialStatus, { taskV2: true });
+  const statusRefusal = checkTaskCreateStatus(input.initialStatus);
   if (statusRefusal) {
     refuse(res, 400, { code: statusRefusal.code, error: statusRefusal.message });
     return null;
@@ -899,7 +852,6 @@ async function postCreatorSourceMessage(
   const admission = await checkHumanPostAdmission(req.serverId!, userId, localChannelId);
   if (!admission.ok) {
     if (admission.refusal === "billing_read_only") {
-      if (admission.billing.reason === "joint_over_limit") notePaywallHit(req, "joint_channel_read_only");
       // refusal-ok: the plan read-only body keeps its own shape (externalFreezeAt), as on the send path (routes/messages.ts)
       res.status(403).json(channelBillingReadOnlyBody(admission.billing));
       return null;
@@ -1156,8 +1108,8 @@ async function emitTaskUpdate(req: Request, task: ResolvedTask, result: taskServ
  * time we get here.
  *
  * Task v2: the line goes to the task's own conversation (channels.type =
- * 'task'), created on demand for a pre-v2 task on a flag-on server. Without a
- * conversation (flag off) it keeps the pre-v2 host-thread behaviour above,
+ * 'task'), created on demand for a pre-v2 task. Without a conversation (the
+ * task's channel is gone) it keeps the pre-v2 host-thread behaviour above,
  * with `legacyContent` when the pre-v2 text differs.
  *
  * `attention` = the new assignee when someone else handed them the task: the
@@ -1165,7 +1117,7 @@ async function emitTaskUpdate(req: Request, task: ResolvedTask, result: taskServ
  * entry / agent wake, mute-piercing). See ../services/taskConversationNotice.
  */
 // Task v2: routes that post a lifecycle line first pass the committed mutation
-// through `withTaskConversationEnsured`, so a pre-v2 task on a flag-on server
+// through `withTaskConversationEnsured`, so a pre-v2 task
 // gets its conversation before the mutation is broadcast and answered — one
 // task:updated / response carrying the new conversation, never a stale one
 // racing the notice's own refresh.
@@ -1178,6 +1130,7 @@ async function postTaskLifecycleToThread(
   legacyContent?: string | null,
   follower: { type: "user" | "agent"; id: string } | null = null,
   actionMetadata?: TaskAssignmentNoticeMetadata,
+  previousAttention: messageService.ResolvedMentionFact | null = null,
 ): Promise<void> {
   try {
     await postTaskConversationNotice(
@@ -1189,6 +1142,7 @@ async function postTaskLifecycleToThread(
         actor,
         content,
         attention,
+        previousAttention,
         legacyContent,
         follower,
         actionMetadata,
@@ -1220,7 +1174,7 @@ taskRouter.patch("/:taskId/claim", async (req, res) => {
     // Task v2: the claimer follows the task conversation (reason `assigned`,
     // an explicit unfollow is reactivated), as an assignee would, and the
     // conversation gets one line per change, worded as every other path words
-    // it (took / moved to In Progress). Flag off: the pre-v2 "claimed" line.
+    // it (took / moved to In Progress). No conversation: the pre-v2 "claimed" line.
     void announceTaskClaim(
       req.app.get("io") as SocketServer,
       req.app.get("agentOrchestrator") as AgentOrchestrator,
@@ -1243,7 +1197,7 @@ taskRouter.patch("/:taskId/claim", async (req, res) => {
   }
 });
 
-// Convert a message into a task (unclaimed, status: todo)
+// Convert a message into a task: refused (task v2), kept for older web clients.
 taskRouter.post("/convert-message", async (req, res) => {
   try {
     const { messageId } = req.body;
@@ -1301,46 +1255,11 @@ taskRouter.post("/convert-message", async (req, res) => {
     if (await rejectIfNoTaskWriteAccess(surface.localChannel.id, req.userId!, req.serverId!, "convert", res)) return;
     if (await rejectIfArchived(surface.localChannel.id, res)) return;
 
-    // Task v2 server: a message is never converted. The web creates a task
-    // from it instead (POST /channel/:id with sourceMessageId).
-    const useCreate = await taskV2WebConvertRefusal(surface.storageChannelId, surface.localChannel.serverId);
-    if (useCreate) {
-      res.status(useCreate.status).json(useCreate.body);
-      return;
-    }
-
-    const result = await taskService.convertMessageToTask(messageId, "user", req.userId!, surface.storageChannelId);
-    if (typeof result === "string") {
-      refuse(res, 409, taskConvertHumanRefusal(result));
-      return;
-    }
-
-    const enriched = await taskService.enrichSingleLegacyTask(result);
-    const io: SocketServer = req.app.get("io");
-    // v1.4: converting does not rewrite the host message, so there is no
-    // `message:updated` to emit and nothing new to deliver to agents — the
-    // message itself was already delivered when it was sent. Only the task
-    // board learns something new here.
-    for (const target of await getTaskRealtimeSurfaceTargets(surface)) {
-      const projected = taskService.projectTaskToChannel(enriched, target.localChannel);
-      emitTaskCreated(io, target, { channelId: target.channelId, tasks: [projected] });
-    }
-
-    const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
-
-    // Emit system message with both task number and message ID for agent reference
-    const converterName = enriched.createdByName || "Someone";
-    const sysContent = `📋 ${converterName} converted a message to task #${result.taskNumber} "${messageService.summarizeForSystemMessage(result.title)}"`;
-    messageService.broadcastSystemMessageToLocalSurfaces(io, agentOrchestrator, surface.localChannel.id, sysContent, {
-      inboxFactPolicy: {
-        mode: "record",
-        producer: "task.converted_summary",
-        reason: "newly created task is shared channel activity",
-        causalActor: { type: "user", id: req.userId! },
-      },
-    }).catch(() => {});
-
-    res.json({ task: taskService.projectTaskToChannel(enriched, surface.localChannel) });
+    // Task v2: a message is never converted. The web creates a task from it
+    // instead (POST /channel/:id with sourceMessageId). The route stays for
+    // older web clients, which show the refusal.
+    const useCreate = taskV2WebConvertRefusal();
+    res.status(useCreate.status).json(useCreate.body);
   } catch (error) {
     if (respondToTaskWriteError(error, res)) return;
     res.status(500).json({ error: "Failed to convert message to task" });
@@ -1349,14 +1268,15 @@ taskRouter.post("/convert-message", async (req, res) => {
 
 /**
  * Task v2: ensure the task's conversation and answer the one this surface sees.
- * A task created before task v2 has none yet on a flag-on server (its old
- * discussion stays the host message's own replies); this creates it
- * (idempotent; broadcasts `task:updated` when created) and answers
- * `{ conversationChannelId, canonicalConversationChannelId, created }`, where
- * `conversationChannelId` is this server's local conversation (the canonical
- * one for an ordinary channel, the local projection for a joint channel).
- * Flag off on this server and no conversation yet: 409
- * `task_v2_not_enabled` (the discussion is the host message's thread).
+ * A task created before task v2 may have none yet (its old discussion stays
+ * the host message's own replies); this creates it (idempotent; broadcasts
+ * `task:updated` when created) and answers
+ * `{ conversationChannelId, canonicalConversationChannelId, created }`,
+ * where `conversationChannelId` is this server's local conversation (the
+ * canonical one for an ordinary channel, the local projection for a joint
+ * channel). A historical joint task on a participant server answers its
+ * existing conversation's local face (never creating the conversation; it
+ * stays read-only there), or 403 joint_task_read_only when it has none to read.
  */
 taskRouter.post("/:taskId/conversation", async (req, res) => {
   try {
@@ -1368,7 +1288,20 @@ taskRouter.post("/:taskId/conversation", async (req, res) => {
     }
     if (rejectIfOrphanNonTerminal(task, "non_terminal", res)) return;
     if (task.jointSurface && isHistoricalJointTaskReadOnly(task.jointSurface, task.raw.createdAt)) {
-      refuse(res, 403, HISTORICAL_JOINT_TASK_READ_ONLY_REFUSAL);
+      // A task from before the conversion, on a participant server: its
+      // earlier discussion is readable here (read access was checked by
+      // requireTaskInServer), never written, and nothing creates it from this
+      // side; an archived channel gets no new face either. No conversation,
+      // or one that is not joint: still read-only.
+      const readable = await resolveReadOnlyLocalTaskConversation(task.id, {
+        serverId: task.localChannel.serverId,
+        parentChannelId: task.channelId,
+      }, { createFace: !await channelService.isChannelArchived(task.channelId) });
+      if (!readable) {
+        refuse(res, 403, HISTORICAL_JOINT_TASK_READ_ONLY_REFUSAL);
+        return;
+      }
+      res.json({ ...readable, created: false });
       return;
     }
     if (!await channelService.canUserPostToChannel(task.channelId, req.userId!)) {
@@ -1384,10 +1317,8 @@ taskRouter.post("/:taskId/conversation", async (req, res) => {
       createdByUserId: req.userId!,
     });
     if (!conversation) {
-      refuse(res, 409, {
-        code: "task_v2_not_enabled",
-        error: "Task conversations are not enabled on this server; the task's discussion is its message thread",
-      });
+      // The task or its channel went away meanwhile.
+      refuse(res, 404, TASK_NOT_FOUND_HUMAN_REFUSAL);
       return;
     }
     const local = [...conversation.localByServer.values()].find((entry) => entry.localParentChannelId === task.channelId);
@@ -1421,11 +1352,16 @@ taskRouter.patch("/:taskId/unclaim", async (req, res) => {
     // (stdrc 2026-05-07 #proj-task:5f016c34 msg=e1c404b6)
     const user = await userService.getUser(req.userId!);
     const userName = user?.displayName || user?.name || "Someone";
+    const releaser = { type: "user" as const, id: req.userId! };
     postTaskLifecycleToThread(
       req,
       task,
-      { type: "user", id: req.userId! },
+      releaser,
       `🔓 ${userName} released #${task.taskNumber} "${messageService.summarizeForSystemMessage(task.title)}"`,
+      null,
+      undefined,
+      null,
+      await buildTaskReleaseNoticeMetadata({ actor: releaser, taskNumber: task.taskNumber, previousAssignee: result.previousAssignee !== undefined ? result.previousAssignee : taskPreviousAssignee(task.raw) }),
     );
 
     res.json({ task: enriched });
@@ -1546,11 +1482,12 @@ taskRouter.patch("/:taskId/assignee", async (req, res) => {
       const notice = await buildTaskAssignmentNotice({
         actor,
         assignee,
+        previousAssignee: result.previousAssignee !== undefined ? result.previousAssignee : taskPreviousAssignee(task.raw),
         taskNumber: task.taskNumber,
         title: task.title,
         reason,
       });
-      // Flag off (no conversation): the pre-v2 line, no mention, as before.
+      // No conversation (the task's channel is gone): the pre-v2 line, no mention.
       const legacyLine = await buildLegacyTaskAssignmentLine({
         actor,
         assignee,
@@ -1558,7 +1495,7 @@ taskRouter.patch("/:taskId/assignee", async (req, res) => {
         title: task.title,
         reason,
       });
-      void postTaskLifecycleToThread(req, task, actor, notice.content, notice.attention, legacyLine, notice.follower, notice.actionMetadata);
+      void postTaskLifecycleToThread(req, task, actor, notice.content, notice.attention, legacyLine, notice.follower, notice.actionMetadata, notice.previousAttention);
     }
 
     res.json({ task: enriched });
@@ -1698,7 +1635,7 @@ taskRouter.patch("/:taskId", async (req, res) => {
         description: result.event.payload.changes.description !== undefined,
       },
     });
-    // Without a conversation (flag off) the same line goes to the host
+    // Without a conversation (the task's channel is gone) the same line goes to the host
     // message's thread, the discussion of a pre-v2 task, as status lines do.
     if (notice) void postTaskLifecycleToThread(req, task, actor, notice);
 
@@ -1747,12 +1684,10 @@ taskRouter.patch("/:taskId/status", async (req, res) => {
         return;
       }
       result = await taskService.forceUpdateTaskStatus(task.id, status, "user", req.userId!, req.serverId!, {
-        initiatingServerId: task.localChannel.serverId,
         ...(backlogReason && { backlogReason }),
       });
     } else {
       result = await taskService.updateTaskStatus(task.id, status, req.userId!, "user", req.serverId!, {
-        initiatingServerId: task.localChannel.serverId,
         ...(backlogReason && { backlogReason }),
       });
     }

@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { EXTERNAL_CHANNELS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import { isInTransaction } from "../db/ambientTransaction";
 import { getDb } from "../db/index";
 import { featureFlagRules, featureFlags, serverMembers, users } from "../db/schema";
@@ -53,18 +52,17 @@ export async function storeRetiredMemberConnectFlag(state: { allow: string[] } |
   }
 }
 
-export async function enableExternalChannelsFlag(serverId: string): Promise<void> {
+/**
+ * The retired external_channels_v1, as a deployment may still store it until
+ * an operator deletes it: off for everyone (the kill switch, no rule). Nothing
+ * reads it; tests store it to prove that.
+ */
+export async function storeRetiredExternalChannelsFlagKilled(): Promise<void> {
+  const key = "external_channels_v1";
+  await getDb().delete(featureFlagRules).where(eq(featureFlagRules.flagKey, key));
   await getDb().insert(featureFlags)
-    .values({ key: EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, randomizationUnit: "server", salt: "test", defaultEnabled: false })
-    .onConflictDoNothing();
-  await getDb().insert(featureFlagRules).values({
-    id: randomUUID(),
-    flagKey: EXTERNAL_CHANNELS_FEATURE_FLAG_KEY,
-    stage: "server",
-    priority: 0,
-    decision: "allow",
-    values: [serverId],
-  });
+    .values({ key, randomizationUnit: "server", salt: "retired", defaultEnabled: false, killSwitch: true })
+    .onConflictDoUpdate({ target: featureFlags.key, set: { killSwitch: true } });
 }
 
 export function captureEmails(): { deliveries: EmailDelivery[]; stop: () => void } {
@@ -82,7 +80,7 @@ export function tokenOf(delivery: EmailDelivery): string {
 export const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
 
 /** A host Server with an owner, an admin, a member, a channel-admin member and a Guest, and a private channel they all belong to. */
-export async function seedWorld(baseUrl: string, options: { flag?: boolean } = {}) {
+export async function seedWorld(baseUrl: string) {
   const tag = randomUUID().slice(0, 8);
   const owner = await seedUser(`ext-owner-${tag}`);
   const admin = await seedUser(`ext-admin-${tag}`);
@@ -100,7 +98,6 @@ export async function seedWorld(baseUrl: string, options: { flag?: boolean } = {
   await addHuman(room.id, member.id);
   await addHuman(room.id, channelAdmin.id, { role: "admin" });
   await seedBoundGuest({ serverId: server.id, userId: guest.id, channelId: room.id });
-  if (options.flag !== false) await enableExternalChannelsFlag(server.id);
   const tokens = Object.fromEntries(await Promise.all(
     Object.entries({ owner, admin, member, channelAdmin, guest }).map(async ([key, user]) => [key, await login(baseUrl, user.email)] as const),
   )) as Record<"owner" | "admin" | "member" | "channelAdmin" | "guest", string>;

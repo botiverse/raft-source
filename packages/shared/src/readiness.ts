@@ -77,7 +77,7 @@ export type ReadinessActor = "server_admin" | "computer_owner" | "agent_owner";
  * read ("Olive can sign in"): derived from the code on the server, so the
  * code itself never reaches them. Anything without a closer word is `fix`.
  */
-export const READINESS_ACTIONS = ["sign_in", "verify_account", "update_computer", "fix"] as const;
+export const READINESS_ACTIONS = ["sign_in", "verify_account", "update_computer", "change_model", "fix"] as const;
 export type ReadinessAction = (typeof READINESS_ACTIONS)[number];
 
 const READINESS_ACTION_BY_CODE: Readonly<Record<string, ReadinessAction>> = {
@@ -85,6 +85,7 @@ const READINESS_ACTION_BY_CODE: Readonly<Record<string, ReadinessAction>> = {
   computer_too_old: "update_computer",
   computer_update_available: "update_computer",
   computer_update_required: "update_computer",
+  model_unavailable: "change_model",
   // A login the daemon reports signed out (not a code yet; prepared).
   signed_out: "sign_in",
 };
@@ -113,6 +114,7 @@ export const READINESS_CODES = [
   "computer_too_old",
   "runtime_missing",
   "verification_required",
+  "model_unavailable",
 ] as const;
 export type ReadinessCode = (typeof READINESS_CODES)[number];
 
@@ -144,12 +146,18 @@ export const READINESS_CODE_SPEC: Readonly<Record<ReadinessCode, { resource: Rea
   runtime_missing: { resource: "runtime", behaviour: "blocked", exits: ["runtime_detected", "agent_runtime_changed", "agent_moved"] },
   // Daemon fact on a login: the provider refuses every call until the holder verifies the account.
   verification_required: { resource: "login", behaviour: "blocked", exits: ["model_output_after_retry", "credentials_changed"] },
+  // Server fact (#proj-runtime:#121): the agent's configured model is absent from the
+  // Computer's fresh reported catalog for a strict closed-catalog runtime. Emitted as
+  // `advisory` while a warm session is still running, and `blocked` when no session is live.
+  model_unavailable: { resource: "model", behaviour: "blocked", exits: ["model_changed", "model_returned_to_catalog", "agent_runtime_changed", "agent_moved"] },
 };
 
 /** Per-code params. A code not listed carries none. Never error text, paths or accounts. */
 export interface ReadinessParamsByCode {
   /** Raft Desktop's bundled Computer: the copy says to update Raft Desktop. */
   computer_too_old: { managedByDesktop: boolean };
+  /** The configured model ID that left the Computer's runtime catalog. */
+  model_unavailable: { model: string };
 }
 export type ReadinessParams = Record<string, string | number | boolean | null>;
 

@@ -26,6 +26,7 @@ import type {
   ArtifactCard,
   ArtifactComment,
   ArtifactCommentAnchor,
+  ArtifactCommentPlace,
   ArtifactCommentDraft,
   ArtifactCommentDraftId,
   ArtifactCommentId,
@@ -34,6 +35,8 @@ import type {
   ArtifactHome,
   ArtifactId,
   ArtifactKind,
+  ArtifactMessageTask,
+  ArtifactOriginVia,
   ArtifactPresence,
   ArtifactReference,
   ArtifactReviewId,
@@ -122,7 +125,8 @@ export const artifactWebPaths = {
    * links it, only those the reader can read now, and only for a reader
    * inside the Artifact's server (empty otherwise). Each group newest first,
    * at most ARTIFACT_BACKLINKS_PAGE_LIMIT, with how many there are
-   * (`total`, counted up to ARTIFACT_BACKLINKS_COUNT_CAP; `capped` past it).
+   * (`total`, counted up to ARTIFACT_BACKLINKS_COUNT_CAP; `capped` past it;
+   * the discussions' counts discussions, a thread once: #proj-workspace:#401).
    * The Artifact is read as the viewer reads it (the flag, the one 404).
    * Reads only, moves no read position. Signed in only (no signed-out
    * route). 120 a minute per user, then 429 RATE_LIMITED.
@@ -214,8 +218,7 @@ export const artifactWebPaths = {
    * commenting does), so its next version reaches the settler. Written to
    * its Activity row as read (no unread, no push for anyone); its following
    * agents get a notice that is queued, never pushed. Already so: `changed:
-   * false`, nothing written. 404 SETTLED_NOT_AVAILABLE while the Artifact's
-   * server has `artifact_settled_v0` off. In the writes' budget.
+   * false`, nothing written. In the writes' budget.
    */
   settle: (id: ArtifactId) => `/api/artifacts/${enc(id)}/settle`,
   /**
@@ -243,6 +246,18 @@ export const artifactWebPaths = {
    * body for all.
    */
   reviewDraft: (id: ArtifactId, draftId: ArtifactCommentDraftId) => `/api/artifacts/${enc(id)}/review/drafts/${enc(draftId)}`,
+  /**
+   * POST (no body) → ArtifactReviewDraftSent (#421): send one review draft on
+   * its own as a single comment (no `reviewId`), keeping the reader's other
+   * drafts as they are. Checked again as a comment would be now; refused with
+   * a comment's rejection code, nothing posted: 422 `rejected`
+   * (ArtifactReviewRejected naming `draftId`, the draft kept). Under the item's
+   * lock its claimed images move to the posted comment and only that draft row
+   * is deleted; 201 `ok` with the comment and who heard. Someone else's draft,
+   * or one already sent, deleted or expired: 404 DRAFT_NOT_FOUND; edited in
+   * another tab while checked: 409 DRAFTS_CHANGED. Shares the writes' 60 a minute.
+   */
+  reviewDraftSend: (id: ArtifactId, draftId: ArtifactCommentDraftId) => `/api/artifacts/${enc(id)}/review/drafts/${enc(draftId)}/send`,
   /**
    * POST ArtifactReviewSubmitInput → ArtifactReviewSubmitted: every draft at
    * once, then the summary, in one transaction (the same rules as an
@@ -508,9 +523,9 @@ export const artifactWebPaths = {
    * `updated`, the order older Servers answer) and `dir`
    * (ArtifactDashboardAllDir, absent: ARTIFACT_DASHBOARD_ALL_DEFAULT_DIRS of
    * the sort) say the order, every sort then by the Artifact's id in the
-   * same direction. `relevant` keeps every Artifact the reader is involved
-   * with, read or not: one it made (published any version of, itself or by an agent it created), one it follows, or one with a live
-   * comment by someone else that mentions it; and fixes the order: what has
+   * same direction. `relevant` keeps every Artifact the reader follows
+   * (active subscription) or has an unread comment mention on by someone
+   * else; and fixes the order: what has
    * news (ArtifactDashboardAllNews) first, among it what is waiting on the
    * reader (`news.mentions` above 0) first; then the rest; each newest update
    * first, then by id. `sort` and
@@ -727,9 +742,8 @@ export const ARTIFACT_DASHBOARD_AUTHORS_LIMIT = 50;
  * One value of the dashboard's `author` filter, which keeps Artifacts by
  * their author (the item's, a latest card's `author`): `me` the reader;
  * `my-agents` the agents the reader manages in the current server (their
- * personal assistant, and the agents they made that are no one's
- * assistant: the rule by which an agent's manager may manage its
- * Artifacts); `user:<id>` or `agent:<id>` one person or agent (an
+ * personal assistant, `assistantOwnerUserId`: the rule by which an agent's
+ * manager may manage its Artifacts); `user:<id>` or `agent:<id>` one person or agent (an
  * ArtifactActor's `id`, a uuid). Several values are any of them. The
  * filter only narrows what the reader can see.
  */
@@ -1083,18 +1097,33 @@ export interface ArtifactBacklinkGroup<T> {
 }
 
 /**
- * A chat message that links the Artifact (`backlinks`' `discussions`), where
- * the reader reads it: its top-level conversation (a joint by the reader's
- * own server's projection) and, for a reply in a thread, the message the
- * thread hangs off. `excerpt`: the message's text now, as plain text (no
- * Markdown, a link by its text), on one line, at most about 120 characters;
- * never stored.
+ * A chat message in `backlinks`' `discussions`: either a message that links
+ * the Artifact, or the Artifact's readable original message (`isOrigin`,
+ * #proj-workspace:#426, which may not carry a link in text when saved from an
+ * attachment or edited). Located where the reader reads it: its top-level
+ * conversation (a joint by the reader's own server's projection) and, for a
+ * reply in a thread, the message the thread hangs off. `excerpt`: the
+ * message's text now, as plain text (no Markdown, a link by its text), on one
+ * line, at most about 120 characters, without this Artifact's own address
+ * where it is written bare ("" for a link-only message; for an empty-text
+ * attachment origin, the saved file's name when available); never stored.
  */
 export interface ArtifactBacklinkMessage {
   messageId: MessageId;
   conversationId: ChannelId;
   /** For a reply in a thread: the message the thread hangs off. Absent otherwise (a task conversation's message reads as its parent's). */
   threadRootId?: MessageId;
+  /** For a message in a task conversation: the task it belongs to. Absent otherwise. */
+  task?: ArtifactMessageTask;
+  /**
+   * For a reply in a thread: the message the thread hangs off, as the reader
+   * reads it now (its `excerpt`, as this message's), which names the
+   * discussion as message search names a thread by its parent
+   * (#proj-workspace:#401); not who sent it: a sender is said of a message
+   * that links the Artifact. Absent where the root is gone or outside the
+   * reader's history window.
+   */
+  threadRoot?: { excerpt: string };
   /**
    * Who sent it, as a card names an author; null for a sender Raft names no
    * one here (a person of a connected external workspace).
@@ -1102,6 +1131,26 @@ export interface ArtifactBacklinkMessage {
   author: ArtifactActor | null;
   createdAt: string;
   excerpt: string;
+  /**
+   * True when this message is the Artifact's original message
+   * (`origin_message_id`, #proj-workspace:#426): always placed first when
+   * readable by this viewer (whether already on the newest page, past the
+   * page limit, edited, or saved from an attachment). Absent otherwise.
+   */
+  isOrigin?: boolean;
+  /**
+   * How the Artifact originated from this message (`origin_via`, preserved as
+   * its true source: `"attachment"`, `"share"`, or `"link"`). Present only on
+   * `isOrigin` rows.
+   */
+  originVia?: ArtifactOriginVia;
+  /**
+   * Present on `isOrigin` rows: whether this message's own text links the
+   * Artifact (`true`) or it is listed only because it is the Artifact's origin
+   * (`false`, e.g., saved from an attachment or edited to remove the link).
+   * Non-origin rows always link the Artifact and omit this field.
+   */
+  linksIt?: boolean;
 }
 
 /**
@@ -1111,7 +1160,14 @@ export interface ArtifactBacklinkMessage {
 export interface ArtifactWebBacklinks {
   /** Other Artifacts whose current version links this one, newest version first, as the reader's cards. */
   documents: ArtifactBacklinkGroup<ArtifactCard>;
-  /** Chat messages that link this one, newest first; always empty for a reader outside the Artifact's server. */
+  /**
+   * Chat messages that link this one, newest first, with the readable original
+   * message (`isOrigin`) always pinned first (#proj-workspace:#426); always
+   * empty for a reader outside the Artifact's server. `total` counts the
+   * distinct discussions they are in (a thread once, a message outside a
+   * thread its own: #proj-workspace:#401, unioned with the original message
+   * without double-counting), which is what the reader is shown and told.
+   */
   discussions: ArtifactBacklinkGroup<ArtifactBacklinkMessage>;
 }
 
@@ -1178,6 +1234,17 @@ export interface ArtifactWebCommentInput {
   /** The version the commenter is looking at. */
   version: number;
   target: { scope: "artifact" } | { scope: "file"; path: string; anchor: ArtifactCommentAnchor | null };
+  /**
+   * Where in the page the reader was (Porthole P155): an element's or a
+   * selection's `selected.place`, a comment on the whole Artifact's
+   * `annotations.place()` as its box opened, its scroll left out. Kept as
+   * ArtifactComment's `place`: its `hash` where it is in Porthole's shape, its
+   * `page` as the path of the file it names (`"./"`: the entry) only where
+   * that is a file of the comment's version (shared artifactCommentPagePath);
+   * anything else left out, never refused. A reply takes its thread's. Absent
+   * or null: none.
+   */
+  place?: ArtifactCommentPlace | null;
   replyTo: ArtifactCommentId | null;
   /**
    * Images uploaded for it (`artifactWebPaths.commentImages`, each the
@@ -1272,6 +1339,15 @@ type ArtifactReviewRejection<Code extends ArtifactWebErrorCode, Details> = {
  */
 export type ArtifactReviewSubmitted =
   | { status: "ok"; comments: ArtifactComment[] }
+  | ArtifactReviewRejected;
+
+/**
+ * One review draft sent on its own as a single comment (`artifactWebPaths.reviewDraftSend`):
+ * `ok` (201), the comment as posted (no `reviewId`) and who heard; or
+ * ArtifactReviewRejected (422, `draftId` naming the draft).
+ */
+export type ArtifactReviewDraftSent =
+  | ({ status: "ok" } & ArtifactWebCommentCreated)
   | ArtifactReviewRejected;
 
 export interface ArtifactWebMentionCandidates {
@@ -1531,7 +1607,7 @@ export const ARTIFACT_WEB_ERROR_CODES = [
   "COMMENT_NOT_FOUND",
   // `commentResolve` / `commentReopen` (#249) of a reply: only a thread (its root) is resolved.
   "COMMENT_IS_REPLY",
-  // `settle` (POST or DELETE) while the Artifact's server has artifact_settled_v0 off (404, #334).
+  // Kept for compatibility with older Servers before Settled was always on (404, #334).
   "SETTLED_NOT_AVAILABLE",
   "MENTION_NOT_VISIBLE",
   "FIELD_TOO_LONG",
@@ -1695,6 +1771,7 @@ export interface ArtifactWebResponses {
   conversationArtifacts: ArtifactWebConversationArtifacts;
   reviewDrafts: ArtifactWebReviewDrafts;
   reviewDraftSaved: ArtifactWebReviewDraftSaved;
+  reviewDraftSent: ArtifactReviewDraftSent;
   reviewSubmitted: ArtifactReviewSubmitted;
   commentImage: ArtifactCommentImage;
 }

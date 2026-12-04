@@ -6,6 +6,9 @@
 //   - the opening `$` is not followed by a space;
 //   - the closing `$` is not preceded by a space and not followed by a digit.
 // So `$x^2$` is math, while `$5 到 $10` and `$5 and $ 10` stay text.
+// One rule of our own on top: a single pair whose content has CJK text but no
+// command (a backslash followed by a letter) is text. Two prices in Chinese
+// prose (`「US $10」，只写「$」`) otherwise pair up; real math with CJK in it uses a command (`\text{速度}`).
 //
 // micromark-extension-math can turn single dollars on or off but has no
 // "not followed by a digit" rule, so the inline construct below is its
@@ -28,6 +31,7 @@ const DOLLAR = 36;
 const SPACE = 32;
 const DIGIT_0 = 48;
 const DIGIT_9 = 57;
+const BACKSLASH = 92;
 
 function isLineEnding(code: Code): boolean {
   return code !== null && code < -2;
@@ -38,8 +42,28 @@ function isWhitespace(code: Code): boolean {
   return code !== null && (code < 0 || code === SPACE);
 }
 
+function isAsciiLetter(code: Code): boolean {
+  return code !== null && ((code >= 65 && code <= 90) || (code >= 97 && code <= 122));
+}
+
 function isDigit(code: Code): boolean {
   return code !== null && code >= DIGIT_0 && code <= DIGIT_9;
+}
+
+// CJK ideographs, kana, Hangul and their punctuation, plus full-width forms
+// (`，`, `（`).
+function isCjk(code: Code): boolean {
+  return (
+    code !== null &&
+    ((code >= 0x2e80 && code <= 0x9fff) ||
+      (code >= 0xac00 && code <= 0xd7af) ||
+      (code >= 0xf900 && code <= 0xfaff) ||
+      (code >= 0xfe30 && code <= 0xfe4f) ||
+      (code >= 0xff00 && code <= 0xffef) ||
+      // micromark passes UTF-16 units: high surrogates of U+20000–U+3134F
+      // (the CJK extension planes).
+      (code >= 0xd840 && code <= 0xd884))
+  );
 }
 
 function previous(this: TokenizeContext, code: Code): boolean {
@@ -59,6 +83,10 @@ function tokenizeMathText(
   // What came right before the current position inside the math, for the
   // single-dollar closing rule.
   let lastWasWhitespace = false;
+  // Whether the content so far has CJK text, and whether it has a command.
+  let sawCjk = false;
+  let sawCommand = false;
+  let lastWasBackslash = false;
 
   return start;
 
@@ -92,6 +120,7 @@ function tokenizeMathText(
       effects.consume(code);
       effects.exit("space");
       lastWasWhitespace = true;
+      lastWasBackslash = false;
       return between;
     }
     if (isLineEnding(code)) {
@@ -101,6 +130,7 @@ function tokenizeMathText(
       effects.consume(code);
       effects.exit("lineEnding");
       lastWasWhitespace = true;
+      lastWasBackslash = false;
       return between;
     }
     effects.enter("mathTextData");
@@ -114,6 +144,9 @@ function tokenizeMathText(
     }
     effects.consume(code);
     lastWasWhitespace = isWhitespace(code);
+    if (isCjk(code)) sawCjk = true;
+    if (lastWasBackslash && isAsciiLetter(code)) sawCommand = true;
+    lastWasBackslash = code === BACKSLASH;
     return data;
   }
 
@@ -125,8 +158,9 @@ function tokenizeMathText(
     }
     const closes =
       size === sizeOpen &&
-      // A single closing `$` must hug the math and not start a number.
-      (sizeOpen !== 1 || (!lastWasWhitespace && !isDigit(code)));
+      // A single closing `$` must hug the math and not start a number, and
+      // CJK prose without a command between the dollars is not math.
+      (sizeOpen !== 1 || (!lastWasWhitespace && !isDigit(code) && (!sawCjk || sawCommand)));
     if (closes) {
       effects.exit("mathTextSequence");
       effects.exit("mathText");

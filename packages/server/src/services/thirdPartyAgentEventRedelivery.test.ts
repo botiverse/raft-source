@@ -146,7 +146,7 @@ const pass = (
     tracer: opts.tracer,
   };
   const trigger = opts.trigger ?? "machine_ready";
-  if (trigger === "runtime_ready") return redeliverPendingThirdPartyAgentEvents({ ...common, trigger });
+  if (trigger === "runtime_ready" || trigger === "hold_released") return redeliverPendingThirdPartyAgentEvents({ ...common, trigger });
   if (trigger === "daemon_instance_changed") {
     return redeliverPendingThirdPartyAgentEvents({ ...common, trigger, daemonConnectedAt: new Date(f.now.getTime() - (opts.daemonConnectedAgoMs ?? MIN)) });
   }
@@ -563,25 +563,20 @@ test("events this replica still re-sends itself (ack-retry record, pending start
   }
 });
 
-test("planReconnectRedelivery: only a known outage longer than the parked record lives, on a daemon that reports delivered events", () => {
+test("planReconnectRedelivery: only a known outage longer than the parked record lives", () => {
   const reconnectedAt = new Date("2026-10-23T01:00:00Z");
   const at = (minutesAgo: number) => new Date(reconnectedAt.getTime() - minutesAgo * MIN);
-  const plan = (daemonVersion: string | null, outageStartedAt: Date | null | "read_failed") =>
+  const plan = (outageStartedAt: Date | null | "read_failed") =>
     planReconnectRedelivery({
-      daemonVersion,
       outageStart: outageStartedAt === "read_failed" ? { kind: "heartbeat_read_failed" } : outageStartedAt ? { kind: "known", at: outageStartedAt } : { kind: "unknown" },
       reconnectedAt,
       parkedMaxMs: 30 * MIN,
     }).action;
-  assert.equal(plan("1.0.39", at(120)), "skipped_old_daemon");
-  assert.equal(plan("1.0.40-rc.1", at(120)), "skipped_old_daemon");
-  assert.equal(plan(null, at(120)), "skipped_old_daemon");
-  assert.equal(plan("not-a-version", at(120)), "skipped_old_daemon");
-  assert.equal(plan("1.0.40", null), "skipped_unknown_disconnect");
-  assert.equal(plan("1.0.40", "read_failed"), "skipped_heartbeat_read_failed");
-  assert.equal(plan("1.0.40", at(29)), "skipped_short_outage");
-  assert.equal(plan("1.0.40", at(31)), "run");
-  assert.equal(plan("1.0.52", at(120)), "run");
+  assert.equal(plan(null), "skipped_unknown_disconnect");
+  assert.equal(plan("read_failed"), "skipped_heartbeat_read_failed");
+  assert.equal(plan(at(29)), "skipped_short_outage");
+  assert.equal(plan(at(31)), "run");
+  assert.equal(plan(at(120)), "run");
 });
 
 test("app names in the summary are one bounded line, their refs inert", () => {
@@ -865,4 +860,28 @@ test("restart pass and next-start pass, one daemon restart and one agent start: 
     for (const trigger of order) await pass(f, d, { trigger, daemonConnectedAgoMs: MIN, now: new Date(f.now.getTime() + MIN) });
     assert.deepEqual(d.eventIds().sort(), [lostWithDaemon.id, reported.id].sort(), `once each (${order.join(", ")})`);
   }
+});
+
+// The hold-released pass (`hold_released`): while a Computer held the agent's
+// deliveries, its app events went back to `queued` (the server's hold gate, or
+// the Computer handing them back); the release sends them, as the next start would.
+test("hold-released pass: the events the hold sent back to queued go out once, oldest first, with the hold note", async ({ seed }) => {
+  const f = await fixture(seed);
+  const first = await f.event({ createdAgoMs: 2 * HOUR, summary: "Reminder: stand-up" });
+  const second = await f.event({ createdAgoMs: HOUR });
+  const toldEarlier = await f.event({ createdAgoMs: 3 * HOUR });
+  const requeued = await requeueDroppedThirdPartyAgentEvents({ agentId: f.agentId, eventIds: [second.id, first.id], now: new Date(f.now.getTime() - MIN), env: {} });
+  assert.deepEqual(new Set(requeued.requeued), new Set([first.id, second.id]));
+  const d = fakeDeliverer();
+
+  const result = await pass(f, d, { trigger: "hold_released" });
+
+  assert.deepEqual(d.eventIds(), [first.id, second.id], "oldest first; the delivering row the agent was told about is not sent");
+  const firstPush = buildThirdPartyAgentMessage({ event: first, clientKey: f.client.clientId, clientName: "Reminder service" });
+  assert.equal(d.calls[0]!.message.content, `${THIRD_PARTY_EVENT_REDELIVERY_COPY.holdReleasedNote.replace("{createdAt}", formatUtcTimestamp(first.createdAt))}\n\n${firstPush.content}`);
+  assert.equal(result.redelivered, 2);
+  assert.equal((await f.rowOf(toldEarlier.id)).status, "delivering");
+  const again = fakeDeliverer();
+  await pass(f, again, { trigger: "hold_released", now: new Date(f.now.getTime() + MIN) });
+  assert.deepEqual(again.eventIds(), [], "claimed: sent once");
 });

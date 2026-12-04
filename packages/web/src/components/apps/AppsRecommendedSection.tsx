@@ -10,8 +10,9 @@ import { AppsSectionHeading } from "./AppsListParts";
 import type { AppRecommendation } from "./appsRecommendations";
 
 /** One recommended App as Discover's card: Add, since this Server hasn't added it. */
-function RecommendedAppCard({ record, view, onOpen, onAdd, addDisabled }: {
+function RecommendedAppCard({ record, view, onOpen, onAdd, addDisabled, selected }: {
   record: MarketplaceOAuthClientRecord;
+  selected: boolean;
   view: AppView;
   onOpen: (record: MarketplaceOAuthClientRecord) => void;
   onAdd: (record: MarketplaceOAuthClientRecord) => void;
@@ -19,7 +20,7 @@ function RecommendedAppCard({ record, view, onOpen, onAdd, addDisabled }: {
 }) {
   const handleOpen = useCallback(() => onOpen(record), [onOpen, record]);
   const handleAdd = useCallback(() => onAdd(record), [onAdd, record]);
-  return <AppCard app={view} variant="discover" onOpen={handleOpen} onAdd={handleAdd} addDisabled={addDisabled} testId={`apps-recommended-${record.clientId}`} />;
+  return <AppCard app={view} variant="discover" onOpen={handleOpen} onAdd={handleAdd} addDisabled={addDisabled} selected={selected} appKey={record.id} testId={`apps-recommended-${record.clientId}`} />;
 }
 
 /**
@@ -32,7 +33,7 @@ function RecommendedAppCard({ record, view, onOpen, onAdd, addDisabled }: {
  * gap below under its own "All apps" heading (`AppsSectionHeading`, an `h3`
  * under the page title's `h2`); with nothing to recommend, it is alone.
  */
-export function AppsRecommendedSection({ recommendations, context, serverName, onOpen, onAdd, addDisabled = false, children }: {
+export function AppsRecommendedSection({ recommendations, context, serverName, onOpen, onAdd, addDisabled = false, openAppKey = null, children }: {
   recommendations: AppRecommendation[];
   context: AppViewContext;
   serverName: string;
@@ -40,6 +41,8 @@ export function AppsRecommendedSection({ recommendations, context, serverName, o
   onAdd: (record: MarketplaceOAuthClientRecord) => void;
   /** A connected service's Add is running below: this Add waits too. */
   addDisabled?: boolean;
+  /** The App whose details are open beside the list (its record id): its card shows selected. */
+  openAppKey?: string | null;
   children: ReactNode;
 }) {
   const { formatMessage } = useIntl();
@@ -56,7 +59,7 @@ export function AppsRecommendedSection({ recommendations, context, serverName, o
         <AppsSectionHeading id={headingId}>{formatMessage({ id: "apps.recommended.title" }, { server: serverName })}</AppsSectionHeading>
         <div className={CONNECTED_APPS_GRID_CLASS}>
           {cards.map(({ record, view }) => (
-            <RecommendedAppCard key={record.id} record={record} view={view} onOpen={onOpen} onAdd={onAdd} addDisabled={addDisabled} />
+            <RecommendedAppCard key={record.id} record={record} view={view} onOpen={onOpen} onAdd={onAdd} addDisabled={addDisabled} selected={openAppKey === record.id} />
           ))}
         </div>
       </section>

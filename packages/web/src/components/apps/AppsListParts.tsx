@@ -1,6 +1,6 @@
 import { useIntl } from "react-intl";
 import { Blocks } from "lucide-react";
-import { Button, Text } from "@botiverse/raft-ui";
+import { Button, helperText, Text } from "@botiverse/raft-ui";
 import EmptyState from "../ui/EmptyState";
 import { CONNECTED_APP_CATEGORY_LABEL_ID } from "../../features/apps/connected-apps/connectedAppCatalog";
 import type { ConnectedAppsTab } from "../settings/SettingsSegmentedControls";
@@ -46,7 +46,7 @@ export function AppsNoMatchState({ title, scope, filters, onClearAll }: {
       icon={<Blocks size={36} />}
       title={title}
       description={conditions.length > 0
-        ? formatMessage({ id: "apps.empty.noMatchDescription" }, { conditions: formatList(conditions, { type: "unit" }) })
+        ? helperText(formatMessage({ id: "apps.empty.noMatchDescription" }, { conditions: formatList(conditions, { type: "unit" }) }), { why: "recovery", about: "app filters" })
         : undefined}
       action={(
         <Button type="button" variant="default" size="md" onClick={onClearAll} data-testid="apps-no-match-clear-all">

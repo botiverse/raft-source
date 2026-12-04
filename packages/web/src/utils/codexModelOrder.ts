@@ -1,4 +1,4 @@
-import { RUNTIME_MODELS, getDefaultModel } from "@botiverse/raft-shared";
+import { RUNTIME_MODELS, getDefaultModel } from "@botiverse/raft-shared/src/runtimeConfigEngine";
 import type { RuntimeModelInfo } from "@botiverse/raft-shared";
 
 // Codex is a dynamic runtime source, but the create/detail model pickers still

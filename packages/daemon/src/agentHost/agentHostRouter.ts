@@ -41,11 +41,11 @@ import { clampAgentDrainDeadlineMs, type AgentDrainOptions, type AgentDrainProgr
 import type { AgentStartOutcome } from "../agentStartCoordinator";
 import type { AgentStartAcceptance } from "../agentStartDispatchProjection";
 import { logger } from "../logger";
-import { getDriver, isOarOnlyRuntimeId, OAR_ONLY_RUNTIMES } from "../drivers/index";
+import { isOarOnlyRuntimeId, OAR_ONLY_RUNTIMES, tryGetDriver } from "../drivers/index";
 import type { RecoveryGrant } from "../runtimeOutcomeOutbox";
 import { RUNTIME_OUTCOME_STORAGE_BLOCKED_TEXT } from "../runtimeOutcomeOutbox";
 import { classifyRuntimeStartupConfigFailure } from "../spawnFailureClassification";
-import { OarOnlyStartError, RuntimeExecutableNotFoundError, spawnFailureCodeOf } from "../spawnFailureErrors";
+import { OarOnlyStartError, RuntimeExecutableNotFoundError, RuntimeInstallationSetupError, installationSetupUserMessage, spawnFailureCodeOf } from "../spawnFailureErrors";
 import type {
   AgentDeliveryContext,
   AgentIdleNoticeDelivery,
@@ -56,13 +56,27 @@ import type {
   LegacyAgentHost,
 } from "./agentLifecycleHost";
 import type { OarAgentHost, OarStartOutcome } from "./oarAgentHost";
+import type { PendingServerWake } from "../serverStartLedgerService";
 
 export interface AgentHostRouterDeps {
+  /** Reconciler step 11c: any start of the agent, on either host, ends the handback its refusals report as a start (the shared session state's `specHandbacks`). */
+  specHandbacks: { forget(agentId: string): void };
   recordEvent(name: string, attrs: Record<string, unknown>, status?: "ok" | "error" | "cancelled"): void;
   /** RFC 071: the result of an accepted launch no host ran (the legacy host's ledger). */
   settleNotSpawned(agentId: string, launchId: string, reason: AgentStartNotSpawnedReason): void;
   /** #wg-rbac:#27: revoke, once, the runner credential of a start no host ran (unless a process holds it). */
   releaseUnusedCredential(agentId: string, config: AgentConfig, launchId: string | null): void;
+  /**
+   * Task #1103: the server wake parked for an agent (serverStartLedgerService.ts).
+   * Any start settles it: the legacy host takes it in its own `startAgent`;
+   * a start the OAR host carries or fails takes it here. A start the OAR host
+   * hands back to the legacy host puts it back first, so the legacy start
+   * takes it as before (task #925's `serverWakeStartsOwed`).
+   */
+  serverWakes?: {
+    take(agentId: string): PendingServerWake | undefined;
+    restore(agentId: string, pending: PendingServerWake): void;
+  };
 }
 
 /** A start for the legacy host waiting until a stopped OAR start of the agent is undone. */
@@ -134,12 +148,13 @@ export class AgentHostRouter implements AgentLifecycleHost {
       resumeMessages, startDispatchId, traceParent, catchupBatchId, recoveryGrant, claimedConnectionEpochId,
       ...(openTasks ? { openTasks } : {}),
     };
-    const oarOnly = getDriver(config.runtime || "claude").oarOnly === true;
+    const oarOnly = tryGetDriver(config.runtime || "claude")?.oarOnly === true;
     const requested = config.runtimeHost === "oar" || oarOnly ? "oar" : "legacy";
     // A start on either host ends a legacy handback (a start moved to OAR never reaches the legacy host).
-    this.legacy.forgetSpecHandback(agentId);
+    this.deps.specHandbacks.forget(agentId);
     if (this.oar.owns(agentId)) {
       // Running or starting on OAR: this start is carried by that session.
+      this.deps.serverWakes?.take(agentId);
       this.traceSelection(request, requested, "oar", requested === "oar" ? undefined : "oar_holds_agent");
       return oarStartOutcome(await this.oar.start(request));
     }
@@ -167,16 +182,26 @@ export class AgentHostRouter implements AgentLifecycleHost {
     // with no process, so the OAR host registers the start right after it,
     // before `getAgentStartAcceptance` is read.
     const releasedIdle = legacyState === "idle" ? this.legacy.stopAgent(agentId, { silent: true }) : Promise.resolve();
+    // Any start settles a parked server wake, as the legacy host's does: taken
+    // before the OAR start runs, so a wake parked during it (the #116 Cursor
+    // `runtime_installed` wake) is a new one and survives.
+    const answeredServerWake = this.deps.serverWakes?.take(agentId);
     const started = this.oar.start(request);
     await releasedIdle;
     const outcome = await started;
     if (outcome.kind !== "fallback") return oarStartOutcome(outcome);
     if (outcome.failHere) return this.failKeptOnOar(outcome, outcome.failHere);
+    // The legacy host would launch the same unusable executable: the start fails here, saying what to fix.
+    if (outcome.cause instanceof RuntimeInstallationSetupError) return this.failInstallationSetup(outcome, outcome.cause);
     if (oarOnly) return this.failOarOnlyFallback(outcome);
     // Nothing runs on OAR: the legacy host runs this start, as it would have.
     logger.warn(`[Agent ${agentId}] OAR host handed the start back (${outcome.reason}); starting on the legacy host`);
     this.traceSelection(outcome.request, requested, "legacy", outcome.reason, "oar_fallback");
-    const legacyStart = this.startOnLegacy(outcome.request);
+    // The legacy start takes the wake itself (it may owe the wake's item a
+    // spawn, task #925): put back only when that start runs, so a start
+    // cancelled while it waits for the OAR unwind leaves no wake to resend.
+    const restoreWake = answeredServerWake ? () => this.deps.serverWakes?.restore(agentId, answeredServerWake) : undefined;
+    const legacyStart = this.startOnLegacy(outcome.request, restoreWake);
     for (const held of outcome.held) held.settle(this.legacy.deliverMessage(agentId, held.message, held.context));
     return legacyStart;
   }
@@ -187,6 +212,8 @@ export class AgentHostRouter implements AgentLifecycleHost {
    * legacy host. Nothing was taken for it, so the core settles its launch.
    */
   private failOarOnly(request: AgentStartRequest, reason: string): never {
+    // A failed start settles the wake too, as on the legacy host.
+    this.deps.serverWakes?.take(request.agentId);
     this.traceSelection(request, "oar", "none", reason, "oar_only_refused");
     this.releaseCredential(request);
     const runtime = request.config.runtime;
@@ -216,6 +243,30 @@ export class AgentHostRouter implements AgentLifecycleHost {
       hostReason: reason,
       userMessage,
       ...(outcome.failHereReason ? { spawnFailureCode: outcome.failHereReason } : {}),
+    });
+  }
+
+  /**
+   * OAR refused the runtime's installation for a setup problem
+   * (RuntimeInstallationSetupError): `runtime_config_invalid`, so the server
+   * stops automatic relaunches until a person fixes it and restarts the
+   * agent, with the sentence for OAR's code. Held deliveries are left as an
+   * OAR-only start's failure leaves them.
+   */
+  private failInstallationSetup(outcome: Extract<OarStartOutcome, { kind: "fallback" }>, cause: RuntimeInstallationSetupError): never {
+    const { request, reason } = outcome;
+    this.traceSelection(request, "oar", "none", reason, "oar_installation_setup");
+    this.oar.reportDroppedAppEvents(request.agentId, request.launchId ?? null, "oar_installation_setup", outcome.held.flatMap((held) => held.droppedAppEventIds ?? []));
+    for (const held of outcome.held) held.settle(false);
+    this.releaseCredential(request);
+    const runtime = request.config.runtime;
+    throw new OarOnlyStartError({
+      runtimeId: runtime,
+      hostReason: `installation_${cause.setupCode}`,
+      spawnFailureCode: "runtime_config_invalid",
+      userMessage: installationSetupUserMessage(runtimeLabel(runtime), cause),
+      // Manager-only (scrubbed and capped): the raw path stays out of the sentence everyone reads.
+      startErrorText: `${cause.setupCode}${cause.command ? ` ${cause.command}` : ""}: ${cause.setupReason}`,
     });
   }
 
@@ -251,6 +302,9 @@ export class AgentHostRouter implements AgentLifecycleHost {
         notSpawnedReason: "terminal_failure_outcome_storage_blocked",
       });
     }
+    // A launch preparation that refused the start in the owner's words (a Codex
+    // access mode this Computer can't run, oarCodexAccess.ts) says it as it is.
+    if (outcome.cause instanceof OarOnlyStartError) throw outcome.cause;
     const code = spawnFailureCodeOf(outcome.cause);
     // The refusal names the variables and the fix itself (agentEnvVarPolicy.ts).
     if (code === "env_var_not_allowed" && outcome.cause instanceof Error) throw outcome.cause;
@@ -289,12 +343,16 @@ export class AgentHostRouter implements AgentLifecycleHost {
     // The runtime's own words say what to fix (10-29: Qoder named the model
     // it was asked for and the one it reported); the reason alone said "Error".
     const detail = oarOpenFailureDetail(outcome.cause);
+    const startErrorText = outcome.cause instanceof Error && outcome.cause.message.trim()
+      ? outcome.cause.message.trim()
+      : undefined;
     throw new OarOnlyStartError({
       runtimeId: runtime,
       hostReason: reason,
       userMessage: detail
         ? `${label} failed to start on this Computer: ${detail}. Check the Computer logs for details and retry.`
         : `${label} failed to start on this Computer (${reason}). Check the Computer logs for details and retry.`,
+      ...(startErrorText ? { startErrorText } : {}),
     });
   }
 
@@ -307,9 +365,12 @@ export class AgentHostRouter implements AgentLifecycleHost {
    * next start waits for its stopped process's exit itself, and an OAR
    * launch waits for it through `legacyRuntimeExited`.)
    */
-  private startOnLegacy(request: AgentStartRequest): Promise<AgentStartOutcome> {
+  private startOnLegacy(request: AgentStartRequest, beforeRun?: () => void): Promise<AgentStartOutcome> {
     const { agentId } = request;
-    if (!this.oar.isUnwinding(agentId) && !this.waitingForOarUnwind.has(agentId)) return this.runOnLegacy(request);
+    if (!this.oar.isUnwinding(agentId) && !this.waitingForOarUnwind.has(agentId)) {
+      beforeRun?.();
+      return this.runOnLegacy(request);
+    }
     const queue = this.waitingForOarUnwind.get(agentId) ?? new Set<WaitingLegacyStart>();
     const previous = [...queue].at(-1);
     let pass!: () => void;
@@ -318,10 +379,10 @@ export class AgentHostRouter implements AgentLifecycleHost {
     queue.add(waiting);
     this.waitingForOarUnwind.set(agentId, queue);
     this.deps.recordEvent("daemon.agent.host.waiting_for_oar_unwind", { agentId, launchId: request.launchId });
-    return this.runAfterOarUnwind(request, waiting, previous).finally(pass);
+    return this.runAfterOarUnwind(request, waiting, previous, beforeRun).finally(pass);
   }
 
-  private async runAfterOarUnwind(request: AgentStartRequest, waiting: WaitingLegacyStart, previous: WaitingLegacyStart | undefined): Promise<AgentStartOutcome> {
+  private async runAfterOarUnwind(request: AgentStartRequest, waiting: WaitingLegacyStart, previous: WaitingLegacyStart | undefined, beforeRun?: () => void): Promise<AgentStartOutcome> {
     const { agentId } = request;
     const { signal } = waiting.abort;
     await this.oar.unwound(agentId, signal);
@@ -335,6 +396,7 @@ export class AgentHostRouter implements AgentLifecycleHost {
       this.releaseCredential(request);
       return "cancelled";
     }
+    beforeRun?.();
     const started = this.runOnLegacy(request);
     waiting.pass();
     return started;
@@ -369,7 +431,7 @@ export class AgentHostRouter implements AgentLifecycleHost {
     requested: "oar" | "legacy",
     host: "oar" | "legacy" | "none",
     fallbackReason?: string,
-    stage: "start" | "oar_fallback" | "oar_only_refused" | "oar_only_failed" | "oar_kept_failed" = "start",
+    stage: "start" | "oar_fallback" | "oar_only_refused" | "oar_only_failed" | "oar_kept_failed" | "oar_installation_setup" = "start",
   ): void {
     logger.info(`[Agent ${request.agentId}] Host ${host} (requested ${requested}${fallbackReason ? `, fallback ${fallbackReason}` : ""})`);
     this.deps.recordEvent("daemon.agent.host.selected", {
@@ -478,6 +540,10 @@ export class AgentHostRouter implements AgentLifecycleHost {
     return [...this.legacy.getRunningAgentIds(), ...this.oar.getRunningAgentIds()];
   }
 
+  showAgentCredentialRefusedNotice(agentId: string, launchId: string | null, text: string): boolean {
+    return this.hostFor(agentId).showAgentCredentialRefusedNotice?.(agentId, launchId, text) ?? false;
+  }
+
   /** Both hosts', and those of the starts waiting here for an OAR unwind. */
   getHeldRunnerCredentialIds(): string[] {
     const ids = new Set([...this.legacy.getHeldRunnerCredentialIds(), ...this.oar.getHeldRunnerCredentialIds()]);
@@ -509,6 +575,17 @@ export class AgentHostRouter implements AgentLifecycleHost {
     // Optional on the process manager's test stand-ins (the core calls it as `?.`).
     this.legacy.setServerTurnEndedCapable?.(capable);
     this.oar.setServerTurnEndedCapable(capable);
+  }
+
+  /** #136: both hosts ack on take and state their delivery holds to a server that reads them. */
+  setServerDeliveryHoldCapable(capable: boolean): void {
+    this.legacy.setServerDeliveryHoldCapable?.(capable);
+    this.oar.setServerDeliveryHoldCapable(capable);
+  }
+
+  restateDeliveryHolds(): void {
+    this.legacy.restateDeliveryHolds?.();
+    this.oar.restateDeliveryHolds();
   }
 
   setServerStickyFailureReasonsCapable(capable: boolean): void {
@@ -553,6 +630,16 @@ export class AgentHostRouter implements AgentLifecycleHost {
   drainProgress(agentId?: string): AgentDrainProgress | null {
     const progresses = [this.legacy.drainProgress?.(agentId) ?? null, this.oar.drainProgress(agentId)].filter((each): each is AgentDrainProgress => each !== null);
     if (progresses.length === 0) return null;
+    return {
+      live: progresses.reduce((sum, each) => sum + each.live, 0),
+      notQuiet: progresses.flatMap((each) => each.notQuiet),
+      notRunnable: progresses.flatMap((each) => each.notRunnable ?? []),
+    };
+  }
+
+  /** #140: both hosts' quiet now, read-only (no drain needed). */
+  quietNow(): AgentDrainProgress {
+    const progresses = [this.legacy.quietNow?.() ?? null, this.oar.quietNow()].filter((each): each is AgentDrainProgress => each !== null);
     return {
       live: progresses.reduce((sum, each) => sum + each.live, 0),
       notQuiet: progresses.flatMap((each) => each.notQuiet),

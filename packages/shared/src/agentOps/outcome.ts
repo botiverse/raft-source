@@ -157,12 +157,13 @@ const RETRYABLE: Record<RaftOpErrorCode, boolean> = {
   APP_ERROR: false,
 };
 
-function classifyHttp(status: number, serverCode: string | undefined): RaftOpErrorCode {
+function classifyHttp(status: number, serverCode: string | undefined, response: unknown): RaftOpErrorCode {
   const code = serverCode?.toLowerCase() ?? "";
   if (code === "idempotency_key_reused") return "IDEMPOTENCY_KEY_REUSED";
   if (code === "reminders_unsupported_for_external_agents") return "UNSUPPORTED_FOR_EXTERNAL_AGENTS";
   if (code === "capability_not_authorized") return "CAPABILITY_NOT_AUTHORIZED";
-  if (code === "scope_denied") return "SCOPE_DENIED";
+  if (scopeDeniedSentence(status, response) !== null) return "SCOPE_DENIED";
+  // refusal-ok: a 404 is the honest "no such target, or not visible"; a 409 the honest "the current state refuses it". Their sentences are the Server's.
   if (status === 404) return "NOT_FOUND";
   if (status === 409) return "CONFLICT";
   if (status === 503) return "UNAVAILABLE";
@@ -171,6 +172,21 @@ function classifyHttp(status: number, serverCode: string | undefined): RaftOpErr
 }
 
 const REFUSAL_SENTENCE_MAX_CHARS = 500;
+
+/**
+ * A scope deny (a 403 with top-level `requiredScope`, the shape
+ * requireAgentScope keeps because clients read the scope): the Server's
+ * sentence with the scope it names, else null. The CLI's client reads it the
+ * same way, so the refusal reads alike in CLI and tool style.
+ */
+export function scopeDeniedSentence(status: number | undefined, response: unknown): string | null {
+  if (status !== 403 || !response || typeof response !== "object") return null;
+  const scope = (response as { requiredScope?: unknown }).requiredScope;
+  if (typeof scope !== "string" || !scope.trim()) return null;
+  const said = (refusalSentence(response) ?? "missing required scope").replace(/[.:;!]+$/, "");
+  // A scope is a short name (`message:send`); anything else is not quoted into the sentence.
+  return /^[A-Za-z0-9_.:-]{1,64}$/.test(scope.trim()) && !said.includes(scope.trim()) ? `${said}: \`${scope.trim()}\`` : said;
+}
 
 /**
  * A 4xx refusal's own sentence, the body's `error`. The Server writes it for
@@ -241,7 +257,7 @@ export function opErrorFromClientError(error: AgentApiClientError, status?: numb
   }
   if (error.kind === "http") {
     const serverCode = typeof error.errorCode === "string" && SERVER_ERROR_CODE.test(error.errorCode) ? error.errorCode : undefined;
-    const code = classifyHttp(error.status, serverCode);
+    const code = classifyHttp(error.status, serverCode, error.response);
     const limited = error.status === 429 ? rateLimitedError(error.response) : null;
     if (limited) return { ...limited, code, status: error.status };
     const upgrade = clientUpgradeError(error);
@@ -261,7 +277,7 @@ export function opErrorFromClientError(error: AgentApiClientError, status?: numb
       ?? (wait !== undefined
         ? `Wait ${wait} second${wait === 1 ? "" : "s"}, then make the same request again.`
         : DEFAULT_NEXT_ACTION[code]);
-    const sentence = error.status >= 400 && error.status < 500 ? refusalSentence(error.response) : null;
+    const sentence = error.status >= 400 && error.status < 500 ? scopeDeniedSentence(error.status, error.response) ?? refusalSentence(error.response) : null;
     return {
       code,
       message: sentence ?? DEFAULT_MESSAGES[code],

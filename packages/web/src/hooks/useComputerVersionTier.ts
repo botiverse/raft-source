@@ -15,7 +15,7 @@ const NONE: ResolvedComputerVersionTier = { kind: "none" };
  * report one and needs a reinstall.
  */
 export function useComputerVersionTier(
-  machine: Pick<Machine, "id" | "isComputer" | "status" | "computerVersion" | "versionGate">,
+  machine: Pick<Machine, "id" | "isComputer" | "status" | "computerVersion" | "versionGate" | "versionRefusedAt" | "refusedComputerVersion">,
 ): ResolvedComputerVersionTier {
   const tier = computerVersionTier(machine);
   const waitingKey = tier.kind === "unreported" ? machine.id : null;

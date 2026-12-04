@@ -1,5 +1,4 @@
-import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
+import { dbTestEveryCase as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { getDb } from "../db/index";
 import { agentChannelReadCursors, agents, channelAgents, channels, servers, users } from "../db/schema";
@@ -31,12 +30,7 @@ import {
 const ALPHA = "x.alpha" as AppId;
 const BETA = "x.beta" as AppId;
 
-afterEach(async () => {
-  await closeTestDatabase();
-});
-
 async function seed(suffix: string) {
-  await openTestDatabase("pglite://");
   const db = getDb();
   const [owner] = await db.insert(users).values({
     id: `10000000-0000-4000-8000-${suffix.padStart(12, "0")}`,

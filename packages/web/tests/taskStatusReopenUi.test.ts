@@ -19,14 +19,15 @@ const closedTask: Task = {
 };
 
 test("a closed task's menu offers every status and names the reopen action", () => {
+  // in_review is retired for task v2 (taskStatusRetiredInReview.test.ts).
   const expected = [
+    { id: "backlog", labelId: "task.status.backlog" },
     { id: "todo", labelId: "task.status.reopenToTodo" },
     { id: "in_progress", labelId: "task.status.inProgress" },
-    { id: "in_review", labelId: "task.status.inReview" },
     { id: "done", labelId: "task.status.done" },
     { id: "closed", labelId: "task.status.closed" },
   ];
   // Members and admins get the same menu: there are no transition limits.
-  assert.deepEqual(getTaskStatusOptions(closedTask, "user-1", false, false), expected);
-  assert.deepEqual(getTaskStatusOptions(closedTask, "admin-1", true, false), expected);
+  assert.deepEqual(getTaskStatusOptions(closedTask, "user-1", false), expected);
+  assert.deepEqual(getTaskStatusOptions(closedTask, "admin-1", true), expected);
 });

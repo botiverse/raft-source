@@ -148,6 +148,10 @@ export async function createIdempotentPendingAttachmentProjectionForExistingObje
   input: ExistingObjectPendingAttachmentProjectionInput,
   explicitNow?: Date,
 ): Promise<ResolvedAttachment> {
+  // The channel's writer fence, as createIdempotentPendingAttachmentProjectionWithExecutor's:
+  // the reservation and projection below name the channel's own id, so a
+  // conversion (or a gated online switch's writer gate) must see this write.
+  await assertChannelWritableInTransaction(executor, input.channelId);
   const now = await resolveAttachmentLifecycleDatabaseNow(executor, explicitNow);
   const [object] = await executor.select().from(attachmentObjects)
     .where(eq(attachmentObjects.id, input.objectId)).for("update").limit(1);

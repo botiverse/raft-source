@@ -3,6 +3,7 @@ import type { ComponentProps } from "react";
 import type { DialogContent } from "@botiverse/raft-ui";
 import { useShortcutLayer } from "../../features/shortcuts/useShortcutLayer";
 import type { ShortcutScope } from "../../features/shortcuts/registry";
+import { isElementNode, isHTMLElementNode, useOwnerDocument } from "../../utils/ownerDocument";
 
 /**
  * A raft-ui modal (Dialog, Drawer) open while `open`, told to the shortcut registry: a modal layer with no Esc of its
@@ -15,9 +16,10 @@ export function useOverlayLayer(open = true, scope: ShortcutScope = "dialog"): v
   useShortcutLayer(scope, open, { modal: true });
 }
 
-function focusedElement(): HTMLElement | null {
-  const active = typeof document === "undefined" ? null : document.activeElement;
-  return active instanceof HTMLElement && active !== document.body ? active : null;
+/** What has the focus in `doc` (the modal's own window: an object window's has its own focus), not its body. */
+function focusedElement(doc: Document | undefined): HTMLElement | null {
+  const active = doc?.activeElement ?? null;
+  return isHTMLElementNode(active) && active !== doc?.body ? active : null;
 }
 
 /**
@@ -26,7 +28,8 @@ function focusedElement(): HTMLElement | null {
  * in. When that element is gone by then (the row that opened it re-rendered away), Base UI's own fallback.
  */
 export function useOpenerFocus(): () => HTMLElement | boolean {
-  const [opener] = useState(focusedElement);
+  const doc = useOwnerDocument();
+  const [opener] = useState(() => focusedElement(doc));
   const [finalFocus] = useState(() => () => (opener?.isConnected ? opener : true));
   return finalFocus;
 }
@@ -60,7 +63,8 @@ const FOREIGN_LAYER_SELECTOR = "[data-slot=lightbox-portal], [data-slot=dialog-p
  */
 export function isFromForeignLayer(event: Event | undefined, popup: HTMLElement | null): boolean {
   const target = event?.target;
-  if (!(target instanceof Element) || popup?.contains(target)) return false;
+  // isElementNode, not `instanceof Element`: a dialog in an object window gets that window's nodes, another realm's.
+  if (!isElementNode(target) || popup?.contains(target)) return false;
   const layer = target.closest(FOREIGN_LAYER_SELECTOR);
   // The dialog's own portal (its scrim) is not foreign.
   return layer !== null && !(popup && layer.contains(popup));

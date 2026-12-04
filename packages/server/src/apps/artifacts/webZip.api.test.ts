@@ -201,3 +201,14 @@ test("download.zip: over the archive's limit 413 DOWNLOAD_TOO_LARGE with the lim
   assert.deepEqual(res.body.details, { limit: ARTIFACT_ZIP_MAX_BYTES });
   assert.equal(reads, 0);
 });
+
+test("download.zip: sanitizes legacy stored paths containing Unicode line/paragraph separators", async ({ app, seed }) => {
+  const world = await seedWorld(seed);
+  await getDb().update(artifactVersionFiles).set({ path: "notes\u2028part\u2029.txt" })
+    .where(and(eq(artifactVersionFiles.versionId, world.v2.id), eq(artifactVersionFiles.path, "data/table.csv")));
+  const res = await get(app, artifactWebPaths.downloadZip(asArtifactId(world.notes.id)), world.who.reader);
+  assert.equal(res.status, 200);
+  const names = readStoredZip(res.bytes).map((entry) => entry.name);
+  assert.ok(names.includes("notes_part_.txt"), JSON.stringify(names));
+  assert.equal(names.some((name) => /[\u2028\u2029]/.test(name)), false, JSON.stringify(names));
+});

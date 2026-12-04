@@ -4,9 +4,8 @@ import { useSyncExternalStore } from "react";
  * How a plain web link in a message opens in Raft Desktop (Settings ›
  * Appearance › How web links open; asked once, on the first such click:
  * features/webPreview/WebLinkChoiceDialog). Only where the desktop web
- * preview view is on (desktop_web_preview_view_v0 and a shell with
- * raftDesktop.webPreview); a browser tab never reads it. Kept on this device
- * only.
+ * preview view is (a shell with raftDesktop.webPreview); a browser tab never
+ * reads it. Kept on this device only.
  *
  * - `beside`: in Raft, in the web preview beside the conversation.
  * - `browser`: in the system browser, as before.

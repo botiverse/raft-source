@@ -19,14 +19,15 @@ import {
   asArtifactReviewId,
   currentDate,
   isArtifactName,
+  readArtifactCommentPlace,
   parseArtifactId,
   type AgentApiArtifactActor,
   type AgentApiArtifactComment,
   type AgentApiArtifactErrorCode,
   type AgentApiArtifactHome,
   type AgentApiArtifactSummary,
+  type ArtifactCommentPlace,
   RAFT_HINTS,
-  taskRefConversationTarget,
   type PaywallHitVia,
   type RefusalBody,
   type ServerId,
@@ -39,6 +40,7 @@ import { agentConversationRefs, conversationNames, UNRESOLVED_JOINT_HOME, unreso
 import { getDb, type DatabaseExecutor } from "../../platform/db";
 import {
   agentQuotaUpgradeHint,
+  noteAgentUploadQuotaRefusal,
   fileUploadQuotaExceededResponse,
   fileUploadQuotaPaywallHit,
   type FileUploadQuotaExceededError,
@@ -68,7 +70,7 @@ import {
 } from "./schema";
 import { namedForLookup, titledForLookup } from "./names";
 import { ARTIFACT_OBJECT_KIND, ARTIFACTS_SYSTEM_APP } from "./kinds";
-import { reopenedOf, settledOf, settledServers, type SettledState } from "./settledState";
+import { reopenedOf, settledOf, type SettledState } from "./settledState";
 import { canViewArtifacts, type ArtifactVisibilitySubject } from "./visibility";
 
 /** The calling agent, from its credential. */
@@ -199,6 +201,7 @@ export async function fileUploadQuotaRefusal(
   card?: QuotaCardPlace,
 ): Promise<ArtifactApiError> {
   const response = await fileUploadQuotaExceededResponse(serverId, error, "agent");
+  if (card) noteAgentUploadQuotaRefusal({ serverId, agentId: card.agentId, channelId: card.channelId });
   const upgradeHint = card?.channelId
     ? await agentQuotaUpgradeHint({ serverId, agentId: card.agentId, channelId: card.channelId, subject: card.subject, error })
     : null;
@@ -226,31 +229,17 @@ export const NOT_VISIBLE_ERROR = "No artifact you can see has that id, link or t
 
 /**
  * The one sentence of every 404 TARGET_NOT_FOUND, agent and web alike: a
- * conversation (or thread) named as a home, a list's target or where to share,
+ * conversation (or thread or task ref) named as a home, a list's target or where to share,
  * that doesn't exist or that the caller can't see (or post in) reads the same.
  */
 export const TARGET_NOT_FOUND_ERROR = "No conversation you can see matches that: it may not exist, or you may not be in it, so pick a conversation you are a member of.";
 
 /**
- * TARGET_NOT_FOUND's sentence for a target that is a task ref (`#channel:#7`, `dm:@peer:#7`): no
- * conversation, so no home, whether or not the caller can see the task (the ref's shape alone says
- * it; the task isn't looked up).
- */
-export const TARGET_IS_TASK_ERROR = "That target is a task, and a task can't be an artifact's home: use the task's conversation (its channel or DM), or the thread the task came from, as the target.";
-
-/**
  * TARGET_NOT_FOUND on the agent API: the sentence above; `details` echoes what was sent (`target`),
- * never what was found. A task ref says why it is no target (TARGET_IS_TASK_ERROR), and its step
- * names the conversation the ref itself names: `via` a push, pushing there; else listing there.
+ * never what was found.
  */
-export const targetNotFound = (details: Record<string, unknown>, via: "push" | "list" = "list"): ArtifactApiError => {
-  const taskConversation = typeof details.target === "string" ? taskRefConversationTarget(details.target) : null;
-  if (taskConversation !== null) {
-    const next = via === "push" ? RAFT_HINTS.artifactPublish({ target: taskConversation }) : RAFT_HINTS.artifactList({ target: taskConversation });
-    return fail(404, { code: "TARGET_NOT_FOUND", error: TARGET_IS_TASK_ERROR, next, details });
-  }
-  return fail(404, { code: "TARGET_NOT_FOUND", error: TARGET_NOT_FOUND_ERROR, next: RAFT_HINTS.serverInfo({ view: "channels" }), details });
-};
+export const targetNotFound = (details: Record<string, unknown>): ArtifactApiError =>
+  fail(404, { code: "TARGET_NOT_FOUND", error: TARGET_NOT_FOUND_ERROR, next: RAFT_HINTS.serverInfo({ view: "channels" }), details });
 
 /** One body for "not found", "not yours to see", deleted and revoked alike; the step is the list of what the agent can see. */
 export const notVisible = (): ArtifactApiError => fail(404, { code: "NOT_VISIBLE", error: NOT_VISIBLE_ERROR, next: RAFT_HINTS.artifactList({}) });
@@ -297,7 +286,7 @@ export function fileNotFound(itemId: string, path: string, version: number): Art
 }
 
 /** A file path that breaks the rule every artifact file path follows (shared isWellFormedArtifactFilePath). */
-export const INVALID_PATH_ERROR = "That isn't a valid artifact file path: a path has no empty, \".\" or \"..\" parts (so no leading, trailing or double slash), no \".git\" part, and none of the characters \\ % ? # or control characters, so use one like assets/app.js.";
+export const INVALID_PATH_ERROR = "That isn't a valid artifact file path: a path has no empty, \".\" or \"..\" parts (so no leading, trailing or double slash), no \".git\" part, and none of the characters \\ % ? #, control or format characters, or line/paragraph separators (U+2028, U+2029), so use one like assets/app.js.";
 
 export const invalidPath = (path: string): ArtifactApiError => fail(400, { code: "INVALID_PATH", error: INVALID_PATH_ERROR, details: { path } });
 
@@ -858,9 +847,9 @@ export async function summarizeForPerson(
 
 /**
  * The summaries of `items` for a reader of `readerServerId`: with `settled`
- * and `reopened` (#334, settle.ts) where the item's server has Settled on and
- * the reader isn't an outsider to it (another server's public Artifact, as
- * the signed-out page shows no Settled either); absent otherwise.
+ * and `reopened` (#334, settle.ts) where the reader isn't an outsider to it
+ * (another server's public Artifact, as the signed-out page shows no Settled
+ * either); absent otherwise.
  */
 async function summariesWith(
   readerServerId: ServerId,
@@ -875,9 +864,7 @@ async function summariesWith(
       .where(and(inArray(artifactVersions.id, currentIds), isNull(artifactVersions.revokedAt), isNotNull(artifactVersions.position)))
     : [];
   const currentById = new Map(currents.map((version) => [version.id, version]));
-  const settling = items.filter((item) => !readsAsOutsider(readerServerId, item));
-  const settledOn = await settledServers(settling.map((item) => item.serverId));
-  const shownSettled = (item: ArtifactItemRow): boolean => settledOn.has(item.serverId) && !readsAsOutsider(readerServerId, item);
+  const shownSettled = (item: ArtifactItemRow): boolean => !readsAsOutsider(readerServerId, item);
   const settlers = items.filter(shownSettled).flatMap((item) => {
     const settle = settledOf(item) ?? reopenedOf(item)?.was;
     return settle ? [settle.by] : [];
@@ -957,6 +944,7 @@ export function agentComment(row: ArtifactCommentRow, versionNumber: number, nam
     version: versionNumber,
     path: row.path,
     anchor: row.anchor ?? null,
+    ...placeOf(row),
     replyTo: row.replyTo,
     body: row.body,
     createdAt: row.createdAt.toISOString(),
@@ -967,6 +955,16 @@ export function agentComment(row: ArtifactCommentRow, versionNumber: number, nam
     resolvedBy: row.resolvedByType === null || row.resolvedById === null ? null : name({ type: row.resolvedByType, id: row.resolvedById }),
   };
 }
+
+/**
+ * A comment's `place` (Porthole P155: the page its writer was at), as the APIs
+ * answer it: only where it has one, read as kept (readArtifactCommentPlace), so
+ * a stored one Raft wouldn't keep reads as none.
+ */
+export const placeOf = (comment: Pick<ArtifactCommentRow, "place">): { place?: ArtifactCommentPlace } => {
+  const place = readArtifactCommentPlace(comment.place);
+  return place === null ? {} : { place };
+};
 
 /** An excerpt's `imageCount`: how many images the comment carries, only when it has any (agentApiArtifactCommentExcerptSchema). */
 export const imageCountOf = (comment: Pick<ArtifactCommentRow, "images">): { imageCount?: number } =>

@@ -105,3 +105,12 @@ test("no page because the browser's saved site data could not be cleared: its ow
   fireEvent.click(action!);
   assert.deepEqual(opened, [PAGE]);
 });
+
+test("raft-sign-in refused before first commit (url null, askedUrl set): Open in browser opens askedUrl, never the blocked authorize URL", () => {
+  const askedUrl = "https://stamp.build/github/org/repo/pull/1";
+  const tab = { id: "t1", url: null, askedUrl } as BrowserTab;
+  render(<TestIntlProvider><BrowserBlockedNotice conversationId="c1" tab={tab} blocked={{ url: "https://api.raft.build/api/oauth/authorize?state=internal", reason: "raft-sign-in", at: 2 }} /></TestIntlProvider>);
+  assert.ok(screen.queryByTestId("web-preview-blocked-address") === null);
+  fireEvent.click(screen.getByTestId("web-preview-blocked-action"));
+  assert.deepEqual(opened, [askedUrl]);
+});

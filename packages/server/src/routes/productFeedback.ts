@@ -1,5 +1,6 @@
 import { Router, type NextFunction, type Request, type Response, type Router as RouterType } from "express";
 import { UUID_RE } from "../lib/messageId";
+import { refuse } from "../lib/refusal";
 import multer from "multer";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -32,7 +33,7 @@ import {
   type ProductFeedbackCardResult,
 } from "../services/productFeedbackSendService";
 import type { Server as SocketServer } from "socket.io";
-import { asServerId, type ActionCardMetadata, type ServerId } from "@botiverse/raft-shared";
+import { asServerId, FEEDBACK_DIAGNOSTICS_BUNDLE_CONTENT_TYPE, FEEDBACK_DIAGNOSTICS_BUNDLE_MAX_BYTES, type ActionCardMetadata, type ServerId } from "@botiverse/raft-shared";
 import * as actionCardsService from "../services/actionCardsService";
 import { getServerHistoryWindowForRead, isBehindHistoryWindow } from "../services/historyWindow";
 import type { AgentOrchestrator } from "../services/agentOrchestrator";
@@ -71,6 +72,45 @@ export const productFeedbackRouter: RouterType = Router();
 export const PRODUCT_FEEDBACK_MAX_ATTACHMENTS = 3;
 export const PRODUCT_FEEDBACK_MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const ALLOWED_IMAGE_TYPES = new Set(["image/gif", "image/jpeg", "image/png", "image/webp"]);
+/**
+ * #132: one Computer diagnostics zip (`raft-computer diagnostics export`) may
+ * ride along with the screenshots, under its own cap (the Computer's zip cap).
+ * Browsers label zips differently (Windows: application/x-zip-compressed), so
+ * the label is only a hint: the bytes must start like a zip, and Hands always
+ * receives it as application/zip.
+ */
+export const PRODUCT_FEEDBACK_MAX_ZIP_ATTACHMENTS = 1;
+export const PRODUCT_FEEDBACK_MAX_ZIP_ATTACHMENT_BYTES = FEEDBACK_DIAGNOSTICS_BUNDLE_MAX_BYTES;
+const ZIP_LABELS = new Set(["application/zip", "application/x-zip-compressed", "application/x-zip", "multipart/x-zip"]);
+const FEEDBACK_ATTACHMENT_TYPE_ERROR = "Feedback attachments must be PNG, JPEG, GIF, or WebP images, or one diagnostics .zip";
+
+function startsLikeZip(buffer: Buffer): boolean {
+  return buffer.length >= 4 && buffer[0] === 0x50 && buffer[1] === 0x4b
+    && ((buffer[2] === 0x03 && buffer[3] === 0x04) || (buffer[2] === 0x05 && buffer[3] === 0x06));
+}
+
+/** The content type forwarded to Hands, or null when the file is not an accepted attachment. */
+export function productFeedbackAttachmentType(file: { mimetype: string; originalname: string; buffer: Buffer }): string | null {
+  const label = file.mimetype.toLowerCase();
+  if (ALLOWED_IMAGE_TYPES.has(label)) return label;
+  const zipLike = ZIP_LABELS.has(label) || (label === "application/octet-stream" && /\.zip$/i.test(file.originalname));
+  if (zipLike && file.buffer.byteLength <= PRODUCT_FEEDBACK_MAX_ZIP_ATTACHMENT_BYTES && startsLikeZip(file.buffer)) {
+    return FEEDBACK_DIAGNOSTICS_BUNDLE_CONTENT_TYPE;
+  }
+  return null;
+}
+
+/** Normalized attachments, or null when any file is refused (wrong type, or more than one zip). */
+export function productFeedbackAttachments(files: readonly Express.Multer.File[]): { buffer: Buffer; filename: string; contentType: string }[] | null {
+  const out: { buffer: Buffer; filename: string; contentType: string }[] = [];
+  for (const file of files) {
+    const contentType = productFeedbackAttachmentType(file);
+    if (!contentType) return null;
+    out.push({ buffer: file.buffer, filename: file.originalname, contentType });
+  }
+  if (out.filter((a) => a.contentType === FEEDBACK_DIAGNOSTICS_BUNDLE_CONTENT_TYPE).length > PRODUCT_FEEDBACK_MAX_ZIP_ATTACHMENTS) return null;
+  return out;
+}
 
 function setUpstreamTiming(
   res: Response,
@@ -98,22 +138,16 @@ export function runProductFeedbackUpload(req: Request, res: Response, next: Next
   upload.array("attachments", PRODUCT_FEEDBACK_MAX_ATTACHMENTS)(req, res, (err: unknown) => {
     if (err instanceof multer.MulterError) {
       if (err.code === "LIMIT_FILE_SIZE") {
-        res.status(413).json({
-          error: "Each screenshot must be 10MB or smaller",
-          code: "feedback_attachment_too_large",
-        });
+        refuse(res, 413, { code: "feedback_attachment_too_large", error: "Each screenshot must be 10MB or smaller" });
         return;
       }
       if (err.code === "LIMIT_FILE_COUNT" || err.code === "LIMIT_UNEXPECTED_FILE") {
-        res.status(400).json({
-          error: `Attach at most ${PRODUCT_FEEDBACK_MAX_ATTACHMENTS} screenshots`,
-          code: "feedback_attachment_count_invalid",
-        });
+        refuse(res, 400, { code: "feedback_attachment_count_invalid", error: `Attach at most ${PRODUCT_FEEDBACK_MAX_ATTACHMENTS} screenshots` });
         return;
       }
     }
     if (err) {
-      res.status(400).json({ error: "Invalid feedback upload", code: "feedback_upload_invalid" });
+      refuse(res, 400, { code: "feedback_upload_invalid", error: "Invalid feedback upload" });
       return;
     }
     next();
@@ -185,7 +219,7 @@ function positiveInt(value: unknown, fallback: number, max: number): number | nu
 
 function sendConversationError(res: Response, error: unknown): boolean {
   if (error instanceof ProductFeedbackSourceInvalidError) {
-    res.status(400).json({ error: "Invalid feedback request", code: "feedback_invalid" });
+    refuse(res, 400, { code: "feedback_invalid", error: "Invalid feedback request" });
     return true;
   }
   if (error instanceof ProductFeedbackSourceUnavailableError) productFeedbackSourceUnavailableLog(error);
@@ -295,7 +329,7 @@ productFeedbackRouter.get("/tickets", async (req, res) => {
     limit === null || (req.query.cursor !== undefined && cursor === undefined)
     || (req.query.sources !== undefined && !allSources)
   ) {
-    res.status(400).json({ error: "Invalid feedback request", code: "feedback_invalid" });
+    refuse(res, 400, { code: "feedback_invalid", error: "Invalid feedback request" });
     return;
   }
   try {
@@ -346,11 +380,11 @@ productFeedbackRouter.get("/tickets/:ticketId", async (req, res) => {
   const commentLimit = positiveInt(req.query.comment_limit, 50, 100);
   const commentCursor = typeof req.query.comment_cursor === "string" ? req.query.comment_cursor : undefined;
   if (!isCanonicalUuid(ticketId)) {
-    res.status(404).json({ error: "Feedback ticket not found", code: "feedback_not_found" });
+    refuse(res, 404, { code: "feedback_not_found", error: "Feedback ticket not found" });
     return;
   }
   if (commentLimit === null || (req.query.comment_cursor !== undefined && commentCursor === undefined)) {
-    res.status(400).json({ error: "Invalid feedback request", code: "feedback_invalid" });
+    refuse(res, 400, { code: "feedback_invalid", error: "Invalid feedback request" });
     return;
   }
   try {
@@ -388,17 +422,15 @@ productFeedbackRouter.post("/tickets/:ticketId/comments", runProductFeedbackUplo
   const rawTicketId = req.params.ticketId;
   const ticketId = typeof rawTicketId === "string" ? rawTicketId : "";
   if (!isCanonicalUuid(ticketId)) {
-    res.status(404).json({ error: "Feedback ticket not found", code: "feedback_not_found" });
+    refuse(res, 404, { code: "feedback_not_found", error: "Feedback ticket not found" });
     return;
   }
   const body = typeof req.body?.body === "string" ? req.body.body : "";
   const submissionId = typeof req.body?.submission_id === "string" ? req.body.submission_id : "";
   const files = (req.files ?? []) as Express.Multer.File[];
-  if (files.some((file) => !ALLOWED_IMAGE_TYPES.has(file.mimetype))) {
-    res.status(400).json({
-      error: "Feedback attachments must be PNG, JPEG, GIF, or WebP images",
-      code: "feedback_attachment_type_invalid",
-    });
+  const commentAttachments = productFeedbackAttachments(files);
+  if (!commentAttachments) {
+    refuse(res, 400, { code: "feedback_attachment_type_invalid", error: FEEDBACK_ATTACHMENT_TYPE_ERROR });
     return;
   }
   try {
@@ -409,11 +441,7 @@ productFeedbackRouter.post("/tickets/:ticketId/comments", runProductFeedbackUplo
       ticketId,
       body,
       submissionId,
-      attachments: files.map((file) => ({
-        buffer: file.buffer,
-        filename: file.originalname,
-        contentType: file.mimetype,
-      })),
+      attachments: commentAttachments,
       env,
     });
     res.status(result.status).json(result.comment);
@@ -429,15 +457,12 @@ productFeedbackRouter.post("/tickets/:ticketId/close", async (req, res) => {
   const rawTicketId = req.params.ticketId;
   const ticketId = typeof rawTicketId === "string" ? rawTicketId : "";
   if (!isCanonicalUuid(ticketId)) {
-    res.status(404).json({ error: "Feedback ticket not found", code: "feedback_not_found" });
+    refuse(res, 404, { code: "feedback_not_found", error: "Feedback ticket not found" });
     return;
   }
   const reason = req.body?.reason;
   if (reason !== "completed" && reason !== "no_longer_needed") {
-    res.status(400).json({
-      error: "Feedback close reason is invalid",
-      code: "feedback_invalid",
-    });
+    refuse(res, 400, { code: "feedback_invalid", error: "Feedback close reason is invalid" });
     return;
   }
   try {
@@ -466,7 +491,7 @@ productFeedbackRouter.get("/tickets/:ticketId/attachments/:attachmentId", async 
   const ticketId = req.params.ticketId ?? "";
   const attachmentId = req.params.attachmentId ?? "";
   if (!isCanonicalUuid(ticketId) || !isCanonicalUuid(attachmentId)) {
-    res.status(404).json({ error: "Feedback ticket not found", code: "feedback_not_found" });
+    refuse(res, 404, { code: "feedback_not_found", error: "Feedback ticket not found" });
     return;
   }
   try {
@@ -529,7 +554,7 @@ productFeedbackRouter.get("/action-card/:messageId", async (req, res) => {
   const messageId = req.params.messageId ?? "";
   const headerServerId = typeof req.headers["x-server-id"] === "string" ? req.headers["x-server-id"].trim() : "";
   const unavailable = () => {
-    res.status(404).json({ error: "Feedback card unavailable", code: "feedback_card_unavailable" });
+    refuse(res, 404, { code: "feedback_card_unavailable", error: "Feedback card unavailable" });
   };
   if (!UUID_RE.test(messageId) || !UUID_RE.test(headerServerId)) {
     unavailable();
@@ -594,15 +619,12 @@ productFeedbackRouter.post("/", runProductFeedbackUpload, async (req, res) => {
     || (cardMessageId === undefined && expectedConfirmationVersion !== undefined)
     || (cardMessageId !== undefined && feedbackReportId !== undefined)
   ) {
-    res.status(400).json({ error: "Invalid feedback submission", code: "feedback_invalid" });
+    refuse(res, 400, { code: "feedback_invalid", error: "Invalid feedback submission" });
     return;
   }
-  const unsupportedAttachment = files.find((file) => !ALLOWED_IMAGE_TYPES.has(file.mimetype));
-  if (unsupportedAttachment) {
-    res.status(400).json({
-      error: "Feedback attachments must be PNG, JPEG, GIF, or WebP images",
-      code: "feedback_attachment_type_invalid",
-    });
+  const attachments = productFeedbackAttachments(files);
+  if (!attachments) {
+    refuse(res, 400, { code: "feedback_attachment_type_invalid", error: FEEDBACK_ATTACHMENT_TYPE_ERROR });
     return;
   }
   let feedbackMetadata: ReturnType<typeof normalizeProductFeedbackMetadata>;
@@ -620,7 +642,7 @@ productFeedbackRouter.post("/", runProductFeedbackUpload, async (req, res) => {
     });
   } catch (error) {
     if (error instanceof ProductFeedbackValidationError) {
-      res.status(400).json({ error: "Invalid feedback submission", code: "feedback_invalid" });
+      refuse(res, 400, { code: "feedback_invalid", error: "Invalid feedback submission" });
       return;
     }
     throw error;
@@ -630,7 +652,7 @@ productFeedbackRouter.post("/", runProductFeedbackUpload, async (req, res) => {
     diagnostics = parseProductFeedbackDiagnostics(req.body?.diagnostics, feedbackMetadata.clientKind);
   } catch (error) {
     if (error instanceof ProductFeedbackValidationError) {
-      res.status(400).json({ error: "Invalid feedback diagnostics", code: "feedback_diagnostics_invalid" });
+      refuse(res, 400, { code: "feedback_diagnostics_invalid", error: "Invalid feedback diagnostics" });
       return;
     }
     throw error;
@@ -642,7 +664,7 @@ productFeedbackRouter.post("/", runProductFeedbackUpload, async (req, res) => {
     displayName: users.displayName,
   }).from(users).where(eq(users.id, userId));
   if (!user) {
-    res.status(401).json({ error: "Unauthorized", code: "auth_required" });
+    refuse(res, 401, { code: "auth_required", error: "Invalid or expired token" });
     return;
   }
 
@@ -668,7 +690,7 @@ productFeedbackRouter.post("/", runProductFeedbackUpload, async (req, res) => {
   let feedbackCard: { messageId: string; viewerServerId: ServerId; requesterAgentId: string; targetServerId: ServerId } | null = null;
   if (cardMessageId !== undefined) {
     if (!headerServerId) {
-      res.status(400).json({ error: "Invalid feedback submission", code: "feedback_invalid" });
+      refuse(res, 400, { code: "feedback_invalid", error: "Invalid feedback submission" });
       return;
     }
     try {
@@ -703,11 +725,6 @@ productFeedbackRouter.post("/", runProductFeedbackUpload, async (req, res) => {
     if (reporterAttribution) feedbackMetadata.reporterAttribution = reporterAttribution;
   }
 
-  const attachments = files.map((file) => ({
-    buffer: file.buffer,
-    filename: file.originalname,
-    contentType: file.mimetype,
-  }));
   try {
     if (feedbackCard) {
       const upstream = { startedAt: performance.now(), serverTiming: null as string | null };
@@ -725,7 +742,9 @@ productFeedbackRouter.post("/", runProductFeedbackUpload, async (req, res) => {
       const actionCard = await completeFeedbackCard(req, feedbackCard, userId, expectedConfirmationVersion, sent.result);
       if (!sent.receipt) {
         // Hands already had this person's feedback for this card; the card
-        // completed without a ticket (sendFeedbackCard).
+        // completed without a ticket (sendFeedbackCard). Stays direct: refuse()
+        // can't carry action_card.
+        // refusal-ok: top-level `action_card`, which refuse() cannot carry
         res.status(409).json({
           error: "You already sent this feedback card",
           code: "feedback_card_already_sent",

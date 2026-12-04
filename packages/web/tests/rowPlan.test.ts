@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 
-import { buildUnits, decideFold, groupUnits, planRow, ROW_PAIR_WIDTH, SHORTCUT_HELP, splitPair, TASKS_PAGE_TASK, unitWidths, withShortcutHelpColumn, withTasksPageTaskColumn } from "../src/components/layout/rowPlan";
+import { ARTIFACTS_PAGE_ARTIFACT, buildUnits, decideFold, groupUnits, planRow, ROW_PAIR_WIDTH, SHORTCUT_HELP, splitPair, TASKS_PAGE_TASK, unitWidths, withArtifactsPageArtifactColumn, withShortcutHelpColumn, withTasksPageTaskColumn } from "../src/components/layout/rowPlan";
 import type { PlanColumn, PlanInput } from "../src/components/layout/rowPlan";
 
 // #proj-raft-ui:#189, the design lead's prototype (pt_141adb2e): its decideFold, buildUnits, groupUnits and layout.
@@ -239,4 +239,23 @@ test("the Tasks page's task beside its list is a column of the row, the list its
   assert.ok(clipped.widths[0]! < 360 && clipped.widths[0]! >= 160 && clipped.widths[1]! < 320 && clipped.widths[1]! >= 160);
   // Rule 5: the task expanded fills the row, the list a 160 strip.
   assert.deepEqual(rounded(planRow(tasksRow(1440, { expanded: TASKS_PAGE_TASK })).widths), [160, 1216]);
+});
+
+test("the Artifacts home page's open Artifact beside its list shares the 480px artifact region and rule 5 expansion (ArtifactsRoute, #394)", () => {
+  const artifact = { saved: 480, contentMin: 480 };
+  const artifactsRow = (window: number, over: Partial<PlanInput> = {}) => row(window + 240, withArtifactsPageArtifactColumn([], artifact), over);
+  const wide = planRow(artifactsRow(1440));
+  assert.deepEqual(wide.units.map((u) => u.key), ["conversation", ARTIFACTS_PAGE_ARTIFACT]);
+  assert.deepEqual(wide.units[1]!.regions, ["artifact"]);
+  assert.deepEqual(rounded(wide.widths), [896, 480]);
+  assert.deepEqual(withArtifactsPageArtifactColumn([PROFILE], artifact).map((c) => c.key), [ARTIFACTS_PAGE_ARTIFACT, PROFILE.key]);
+  // Rule 4: narrower window gives up room above contentMin (360 + 480 = 840) in proportion; narrower still clips down to 160.
+  const tight = planRow(artifactsRow(920, { conversation: { saved: 896, contentMin: 360 } }));
+  assert.equal(Math.round(tight.widths[0]! + tight.widths[1]!), 856);
+  assert.ok(tight.widths[0]! >= 360 && tight.widths[1]! >= 480);
+  const clipped = planRow(artifactsRow(564, { conversation: { saved: 896, contentMin: 360 } }));
+  assert.equal(Math.round(clipped.widths[0]! + clipped.widths[1]!), 500);
+  assert.ok(clipped.widths[0]! < 360 && clipped.widths[0]! >= 160 && clipped.widths[1]! < 480 && clipped.widths[1]! >= 160);
+  // Rule 5: expanding the `"artifact"` region fills the row, leaving the list as a 160px strip.
+  assert.deepEqual(rounded(planRow(artifactsRow(1440, { expanded: "artifact" })).widths), [160, 1216]);
 });

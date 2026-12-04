@@ -1,12 +1,14 @@
 import { getRuntimeRaftCapabilities, isRecommendedRuntime } from "@botiverse/raft-shared";
-import type { RuntimeRaftCapabilities } from "@botiverse/raft-shared";
+import type { ResolvedRuntimeRaftCapabilities, RuntimeRaftCapabilities } from "@botiverse/raft-shared";
 import type { MessageId } from "../i18n/messages/en";
 
 /**
  * The hint for a runtime in the runtime pickers (under the chosen runtime's
  * select; under its name in server setup's rows): what the runtime's
- * missing Raft capabilities cost (shared RUNTIME_RAFT_CAPABILITIES). One
- * whole message per combination, so each language words it as one sentence.
+ * missing Raft capabilities cost. Prefers the server/Computer-reported
+ * capabilities (`option.raftCapabilities`), falling back to the shared
+ * `RUNTIME_RAFT_CAPABILITIES` table for older servers. One whole message per
+ * combination, so each language words it as one sentence.
  * A combination no runtime has yet maps to nothing: add its copy here when a
  * runtime has it (runtimeCapabilityHint.test.ts fails until then).
  */
@@ -29,40 +31,96 @@ export function missingRuntimeCapabilities(capabilities: RuntimeRaftCapabilities
   ].filter(Boolean).join("+");
 }
 
+function resolveCapabilities(
+  runtimeId: string,
+  capabilities?: ResolvedRuntimeRaftCapabilities | RuntimeRaftCapabilities | null,
+): RuntimeRaftCapabilities | undefined {
+  if (capabilities && typeof capabilities === "object") return capabilities;
+  return getRuntimeRaftCapabilities(runtimeId);
+}
+
 /** The hint's message for a runtime, or null when it has every capability (or Raft doesn't know it). */
-export function runtimeCapabilityHintId(runtimeId: string): MessageId | null {
-  const capabilities = getRuntimeRaftCapabilities(runtimeId);
-  if (!capabilities) return null;
-  return HINTS[missingRuntimeCapabilities(capabilities)] ?? null;
+export function runtimeCapabilityHintId(
+  runtimeId: string,
+  capabilities?: ResolvedRuntimeRaftCapabilities | RuntimeRaftCapabilities | null,
+): MessageId | null {
+  const resolved = resolveCapabilities(runtimeId, capabilities);
+  if (!resolved) return null;
+  return HINTS[missingRuntimeCapabilities(resolved)] ?? null;
 }
 
 /**
  * Limited: the runtime can't take new messages while it is working (no
- * mid-turn steering in shared RUNTIME_RAFT_CAPABILITIES), so the pickers
- * badge it where Recommended goes (cindyz, #triage:#524). From the data, not
- * a list; a runtime Raft doesn't know is not limited.
+ * mid-turn steering), so the pickers badge it where Recommended goes (cindyz,
+ * #triage:#524). From the live capabilities (or bundled fallback), not a list;
+ * a runtime Raft doesn't know is not limited.
  */
-export function isLimitedRuntime(runtimeId: string): boolean {
-  return getRuntimeRaftCapabilities(runtimeId)?.midTurnSteering === false;
+export function isLimitedRuntime(
+  runtimeId: string,
+  capabilities?: ResolvedRuntimeRaftCapabilities | RuntimeRaftCapabilities | null,
+): boolean {
+  return resolveCapabilities(runtimeId, capabilities)?.midTurnSteering === false;
+}
+
+/**
+ * Whether a Recommended runtime still shows a limitation hint: only when a
+ * Computer explicitly reported a missing capability (`source === "machine"`).
+ * Default-table fallbacks (`source === "default"` or absent) keep Recommended
+ * runtimes hint-free (#proj-runtime:#94).
+ */
+export function isMachineReportedCapabilities(
+  capabilities?: ResolvedRuntimeRaftCapabilities | RuntimeRaftCapabilities | null,
+): capabilities is ResolvedRuntimeRaftCapabilities {
+  return Boolean(capabilities && "source" in capabilities && capabilities.source === "machine");
 }
 
 /**
  * A picker row's guidance: Recommended for Claude Code and Codex, Limited for
- * a runtime without mid-turn steering (each a badge after the name in the
- * list), and the hint (the field's description once it is chosen) for any
- * runtime but a recommended one. A runtime this server lists as deprecated
- * keeps its deprecated label alone.
+ * a non-recommended runtime without mid-turn steering (each a badge after the
+ * name in the list), and the hint (the field's description once it is chosen)
+ * for any non-recommended runtime with missing capabilities, or for a
+ * recommended runtime whose Computer explicitly reported missing capabilities
+ * (`source === "machine"`). A runtime this server lists as deprecated keeps
+ * its deprecated label alone.
  */
 export function runtimePickerGuidance(
   runtimeId: string,
   deprecated: boolean,
   formatMessage: (descriptor: { id: MessageId }) => string,
+  capabilities?: ResolvedRuntimeRaftCapabilities | RuntimeRaftCapabilities | null,
 ): { recommended?: true; limited?: true; hint?: string } {
   if (deprecated) return {};
-  if (isRecommendedRuntime(runtimeId)) return { recommended: true };
-  const hintId = runtimeCapabilityHintId(runtimeId);
+  const hintId = runtimeCapabilityHintId(runtimeId, capabilities);
+  if (isRecommendedRuntime(runtimeId)) {
+    return {
+      recommended: true,
+      ...(isMachineReportedCapabilities(capabilities) && hintId ? { hint: formatMessage({ id: hintId }) } : {}),
+    };
+  }
   return {
-    ...(isLimitedRuntime(runtimeId) ? { limited: true as const } : {}),
+    ...(isLimitedRuntime(runtimeId, capabilities) ? { limited: true as const } : {}),
     ...(hintId ? { hint: formatMessage({ id: hintId }) } : {}),
   };
+}
+
+/**
+ * Whether a model id (or typed display label) selects Antigravity's
+ * dual-model Orchestrator (`gemini-pro-orchestrator`, `-neon`, `-argon`,
+ * `-g1-pro`, or typed `"Orchestrator (...)"`).
+ */
+export function isAntigravityOrchestratorModel(modelId: string): boolean {
+  const normalized = modelId.trim().toLowerCase();
+  return /^gemini-pro-orchestrator(?:$|-)/.test(normalized)
+    || /^orchestrator(?:\s*\(|$)/.test(normalized);
+}
+
+/**
+ * Model-specific hint for a runtime's Model field, or null when the selected
+ * model has no extra Raft-specific caveat.
+ */
+export function runtimeModelHintId(runtimeId: string | undefined, modelId: string): MessageId | null {
+  if (runtimeId === "antigravity" && isAntigravityOrchestratorModel(modelId)) {
+    return "runtime.modelHint.antigravityOrchestrator";
+  }
+  return null;
 }

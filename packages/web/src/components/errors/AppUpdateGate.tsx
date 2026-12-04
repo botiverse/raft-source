@@ -1,5 +1,5 @@
 import { useIntl } from "react-intl";
-import { Banner, BannerAction, BannerDescription, Button } from "@botiverse/raft-ui";
+import { Banner, BannerAction, BannerTitle, Button } from "@botiverse/raft-ui";
 import RootFallbackScroller from "./RootFallbackScroller";
 import { FALLBACK_STYLE } from "./RootErrorFallback";
 
@@ -62,7 +62,8 @@ export function AppRefreshWarningBanner({ onRefresh, onDismiss }: { onRefresh: (
       className="fixed top-3 left-1/2 z-app w-[min(calc(100%-24px),560px)] -translate-x-1/2"
     >
       <Banner status="warning" className="shadow-float" data-testid="app-update-banner">
-        <BannerDescription>{formatMessage({ id: "app.update.newerVersionAvailable" })}</BannerDescription>
+        {/* A status, not helper text: the banner's title (raft-ui 0.103 Writing › Helper text). */}
+        <BannerTitle>{formatMessage({ id: "app.update.newerVersionAvailable" })}</BannerTitle>
         <BannerAction>
           {onDismiss ? (
             <Button variant="ghost" size="md" onClick={onDismiss}>

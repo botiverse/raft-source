@@ -28,6 +28,10 @@
 //   agent context's `enabledApps` (services/firstPartyAppFlags.ts);
 // - the apps told of reactions to messages
 //   (services/messageReactionService.ts, FirstPartyApp.messageReactions);
+// - the apps told of people's changes to agents' access to Apps
+//   (services/agentAppAccessChanges.ts, FirstPartyApp.agentAppAccess);
+// - the apps told of App Admin's decisions on release notes agents wrote
+//   (services/appReleaseNoteReviewNotices.ts, FirstPartyApp.releaseNoteReviews);
 // - the kinds whose links a saved profile description is checked for
 //   (services/profileDescriptionLinks.ts, AppObjectKind.linkId);
 // - the kinds told of a new message's links to their objects
@@ -45,15 +49,17 @@
 // or app.ts (the boundary check refuses that import).
 import type { AppObjectKind, FirstPartyApp } from "../platform/apps";
 import { appObjectStorage } from "../services/appObjectStorage";
+import { appAccessNoticesApp } from "./app-access-notices/register";
 import { artifactsApp } from "./artifacts/register";
 import { reactionNoticesApp } from "./reaction-notices/register";
+import { releaseNoteNoticesApp } from "./release-note-notices/register";
 
 let checked: readonly FirstPartyApp[] | null = null;
 
 /** Every first-party app, checked once: unique ids and object kinds, `system.<id>`, events per kind, notice kinds that are no app's object kind. */
 export function firstPartyApps(): readonly FirstPartyApp[] {
   if (checked) return checked;
-  const apps: readonly FirstPartyApp[] = [artifactsApp, reactionNoticesApp];
+  const apps: readonly FirstPartyApp[] = [artifactsApp, reactionNoticesApp, appAccessNoticesApp, releaseNoteNoticesApp];
   checkRegistrations(apps);
   checked = apps;
   // Each app's object storage, scoped by core to its own id (never one the app names).
@@ -98,6 +104,16 @@ export function appNoticeKinds(app: FirstPartyApp): readonly string[] {
 /** The apps core tells of reactions to messages (FirstPartyApp.messageReactions), in registry order. */
 export function messageReactionApps(): readonly FirstPartyApp[] {
   return firstPartyApps().filter((app) => app.messageReactions !== undefined);
+}
+
+/** The apps core tells of people's changes to agents' access to Apps (FirstPartyApp.agentAppAccess), in registry order. */
+export function agentAppAccessApps(): readonly FirstPartyApp[] {
+  return firstPartyApps().filter((app) => app.agentAppAccess !== undefined);
+}
+
+/** The apps core tells of App Admin's release note decisions (FirstPartyApp.releaseNoteReviews), in registry order. */
+export function releaseNoteReviewApps(): readonly FirstPartyApp[] {
+  return firstPartyApps().filter((app) => app.releaseNoteReviews !== undefined);
 }
 
 /** The app with this id, if registered. */

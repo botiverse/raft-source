@@ -1,12 +1,16 @@
-import type { DesktopWebPreviewBlocked, DesktopWebPreviewMediaKind, DesktopWebPreviewPermissionPrompt, DesktopWebPreviewSitePermissions, DesktopWebPreviewSiteSetting, DesktopWebPreviewTabIntent, DesktopWebPreviewTabList, DesktopWebPreviewTabListBridge, DesktopWebPreviewTabRequest, DesktopWebPreviewTabState } from "@botiverse/raft-shared";
+import type { DesktopWebPreviewAppTab, DesktopWebPreviewBlocked, DesktopWebPreviewMediaKind, DesktopWebPreviewPermissionPrompt, DesktopWebPreviewSitePermissions, DesktopWebPreviewTabIntent, DesktopWebPreviewTabList, DesktopWebPreviewTabListBridge, DesktopWebPreviewTabRequest, DesktopWebPreviewTabState } from "@botiverse/raft-shared";
+import { isRailBrowserOwner } from "@botiverse/raft-shared";
 import { create } from "zustand";
 
+import { trackWebPreviewOpened } from "../../analytics/webPreview";
 import { webPreviewUrl } from "./webPreviewAddress";
 import { followShellInUse } from "./browserInUseStore";
+import { browserTabFavicon, sameOrigin } from "./browserTabIcons";
+import { browserMediaKinds, browserPermissionPrompt, browserSitePermissions, browserTabBlocked } from "./browserTabsParse";
+export { browserMediaKinds, browserPermissionPrompt, browserSitePermissions, browserTabBlocked } from "./browserTabsParse";
 
 /**
- * The built-in browser's tabs (Raft Desktop, desktop_web_preview_view_v0, a
- * shell with `raftDesktop.webPreview.tabs`): one browser per conversation,
+ * The built-in browser's tabs (Raft Desktop, a shell with `raftDesktop.webPreview.tabs`): one browser per conversation,
  * each a list of tabs and the one in front.
  *
  * Who keeps the list (#proj-workspace:#295):
@@ -28,10 +32,8 @@ import { followShellInUse } from "./browserInUseStore";
  * - an older shell: this store is the list, in memory only, and the pages are
  *   the shell's native views (browserViews.ts keeps the two in step).
  *
- * A page opened beside the
- * conversation goes to the tab that already shows that address, else to a new
- * tab; at the cap it replaces the page of the tab in front (that tab's Back
- * returns to what it showed).
+ * A page opened beside the conversation goes to the tab that already shows that address, else to a new tab; at the
+ * cap it replaces the page of the tab in front (that tab's Back returns to what it showed).
  *
  * Pinned tabs (#proj-workspace:#297, a shell with `list.pins`): the shell's
  * list carries the window's pinned tabs apart from each conversation's own.
@@ -74,6 +76,8 @@ export interface BrowserTab {
   canGoBack: boolean;
   canGoForward: boolean;
   loading: boolean;
+  /** The shell's DesktopWebPreviewState.loadStart: the tab's spinner waits anew when it changes. Absent: not said. */
+  loadStart?: number;
   /** What the page last asked for and the shell refused (the notice under the address row), until its next navigation. */
   blocked: DesktopWebPreviewBlocked | null;
   /** The refusal the person dismissed (its `at`): not shown again. */
@@ -90,6 +94,10 @@ export interface BrowserTab {
   audible?: boolean;
   /** The person muted the tab (the speaker on it). */
   muted?: boolean;
+  /** The shell holds its page hidden until its first document (a rail App's, #proj-workspace:#441): its place says it opens. */
+  opening?: boolean;
+  /** The page's own icon, a PNG data URL the shell fetched (browserTabFavicon); absent: none (the globe). */
+  favicon?: string;
 }
 
 export interface Browser {
@@ -125,8 +133,8 @@ interface BrowserTabsState {
   /** The shell's count for the search the field holds. */
   applyFound: (conversationId: string, tabId: string, matches: number, active: number) => void;
   closeFind: (conversationId: string) => void;
-  /** Shows `url` in the conversation's browser, in front: the tab already on it, else a new tab. */
-  openUrl: (conversationId: string, url: string) => void;
+  /** Shows `url` in the conversation's browser, in front: the tab already on it, else a new tab. `options.app`: a Raft App's tab (shell list only). */
+  openUrl: (conversationId: string, url: string, options?: { app?: DesktopWebPreviewAppTab }) => void;
   /**
    * A new tab on `url`, whatever tabs already show it (a link opened in a new tab or window): after the tab that
    * asked (`afterTabId`), else at the end; behind the tab in front when `background`. False at the cap: nothing opens.
@@ -146,8 +154,8 @@ interface BrowserTabsState {
    * table). Close closes the tab that had the focus; next, previous and the numbered ones go from the tab in front.
    */
   runCommand: (conversationId: string, request: BrowserTabCommand) => void;
-  /** Loads `url` in the tab (the address bar). */
-  navigate: (conversationId: string, tabId: string, url: string) => void;
+  /** Loads `url` in the tab (the address bar, or in-place App/recent launch from New Tab with `options.app`). */
+  navigate: (conversationId: string, tabId: string, url: string, options?: { app?: DesktopWebPreviewAppTab }) => void;
   /** Makes the tab the window's: it leads every conversation's strip (a shell with `list.pins`). */
   pinTab: (conversationId: string, tabId: string) => void;
   /** Gives the pinned tab to this conversation, first of its own tabs. */
@@ -208,15 +216,15 @@ interface Mirror {
   pinnedOnly: Browser | null;
 }
 
-/** The conversation's browser: its own, else (no tabs of its own) the pinned tabs while their panel is open. */
+/** The conversation's browser: its own, else (no tabs of its own) the pinned tabs while their panel is open; a rail-owned one's is its own only. */
 export function browserOf(state: Mirror, conversationId: string): Browser | undefined {
-  return state.browsers[conversationId] ?? state.pinnedOnly ?? undefined;
+  return state.browsers[conversationId] ?? (isRailBrowserOwner(conversationId) ? undefined : state.pinnedOnly ?? undefined);
 }
 
 /** The mirror with the conversation's browser changed (the same object where `change` gives the browser back). */
 function changedBrowser(view: Mirror, conversationId: string, change: (browser: Browser) => Browser): Mirror {
   const own = view.browsers[conversationId];
-  const browser = own ?? view.pinnedOnly;
+  const browser = own ?? (isRailBrowserOwner(conversationId) ? null : view.pinnedOnly);
   if (!browser) return view;
   const next = change(browser);
   if (next === browser) return view;
@@ -225,14 +233,17 @@ function changedBrowser(view: Mirror, conversationId: string, change: (browser: 
 
 /** One listed tab as the store keeps it: `was` where nothing of it changed, with what only this page knows of it. */
 function mirroredTab(listed: unknown, was: BrowserTab | undefined, pinned: boolean): BrowserTab | null {
-  const listedTab = listed as { id?: unknown; url?: unknown; title?: unknown; loading?: unknown } | null;
+  const listedTab = listed as { id?: unknown; url?: unknown; title?: unknown; loading?: unknown; loadStart?: unknown } | null;
   if (!listedTab || typeof listedTab.id !== "string") return null;
   const url = typeof listedTab.url === "string" ? webPreviewUrl(listedTab.url)?.href ?? null : null;
   const title = typeof listedTab.title === "string" ? listedTab.title : "";
   const loading = listedTab.loading === true;
-  return was && was.url === url && was.title === title && was.loading === loading && (was.pinned === true) === pinned
-    ? was
-    : { ...(was ?? { id: listedTab.id, navigation: 0, canGoBack: false, canGoForward: false, blocked: null, blockedDismissedAt: 0 }), url, askedUrl: url, title, loading, pinned };
+  const loadStart = typeof listedTab.loadStart === "number" ? listedTab.loadStart : undefined;
+  if (was && was.url === url && was.title === title && was.loading === loading && was.loadStart === loadStart && (was.pinned === true) === pinned) return was;
+  const tab: BrowserTab = { ...(was ?? { id: listedTab.id, navigation: 0, canGoBack: false, canGoForward: false, blocked: null, blockedDismissedAt: 0 }), url, askedUrl: url, title, loading, loadStart, pinned };
+  // A page's icon is its origin's: on another origin the tab waits for the shell's next report (#420).
+  if (tab.favicon && !sameOrigin(tab.url, was?.url ?? null)) delete tab.favicon;
+  return tab;
 }
 
 function sameTabs(a: readonly BrowserTab[], b: readonly BrowserTab[]): boolean {
@@ -271,8 +282,8 @@ function mirrored(list: unknown, previous: Mirror): Mirror {
       if (tab) own.push(tab);
     }
     if (own.length === 0) continue;
-    const tabs = [...pinnedTabs, ...own];
-    const activeId = each.pinnedFront === true && pinnedActiveId !== null ? pinnedActiveId : own.some((tab) => tab.id === each.activeId) ? each.activeId : own[0]!.id;
+    const tabs = isRailBrowserOwner(each.owner) ? own : [...pinnedTabs, ...own];
+    const activeId = each.pinnedFront === true && pinnedActiveId !== null && tabs !== own ? pinnedActiveId : own.some((tab) => tab.id === each.activeId) ? each.activeId : own[0]!.id;
     // A conversation that had only the pinned tabs keeps their panel's times: it does not go behind the Artifact.
     const times = before ?? previous.pinnedOnly;
     const browser = before && sameTabs(before.tabs, tabs) && before.activeId === activeId
@@ -435,17 +446,6 @@ export function browserTabLabel(tab: Pick<BrowserTab, "title" | "url">): string 
   return tab.url ? webPreviewUrl(tab.url)?.host ?? tab.url : null;
 }
 
-/** Whether the address is this computer's or the local network's: the strip marks it with a laptop instead of a globe. */
-export function isLocalAddress(url: string | null): boolean {
-  const hostname = webPreviewUrl(url)?.hostname;
-  if (!hostname) return false;
-  if (hostname === "localhost" || hostname.endsWith(".localhost") || hostname.endsWith(".local") || hostname === "[::1]") return true;
-  const parts = hostname.split(".").map(Number);
-  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return false;
-  const [a, b] = parts as [number, number, number, number];
-  return a === 127 || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) || (a === 169 && b === 254);
-}
-
 /** Whether the shell has pinned tabs and the tab menu's intents (`list.pins`): without it none of them is offered. */
 export function browserTabsPinsInShell(): boolean {
   return shellList?.pins === true;
@@ -460,7 +460,7 @@ export function canPinBrowserTab(state: Mirror, conversationId: string): boolean
   const pinned = browserOf(state, conversationId)?.tabs.filter((tab) => tab.pinned).length ?? 0;
   let others = 1;
   for (const [owner, browser] of Object.entries(state.browsers)) {
-    if (owner !== conversationId) others = Math.max(others, browser.tabs.length - pinned);
+    if (owner !== conversationId && !isRailBrowserOwner(owner)) others = Math.max(others, browser.tabs.length - pinned);
   }
   return pinned + 1 + others <= BROWSER_MAX_TABS;
 }
@@ -479,44 +479,6 @@ export function moveBrowserTab<T extends { id: string; pinned?: boolean }>(tabs:
   const [moved] = next.splice(from, 1);
   next.splice(target, 0, moved!);
   return next;
-}
-
-const BLOCKED_REASONS: readonly string[] = ["raft", "raft-sign-in", "scheme", "popup", "storage", "download", "media-system"];
-const MEDIA_KINDS: readonly DesktopWebPreviewMediaKind[] = ["microphone", "camera"];
-
-/** A list of devices from the shell: the known ones, once each, in a fixed order. */
-export function browserMediaKinds(value: unknown): DesktopWebPreviewMediaKind[] {
-  return Array.isArray(value) ? MEDIA_KINDS.filter((kind) => value.includes(kind)) : [];
-}
-
-function siteSetting(value: unknown): DesktopWebPreviewSiteSetting {
-  return value === "allow" || value === "block" ? value : "ask";
-}
-
-/** The shell's device prompt for a tab, checked; null where there is none (or it is not one). */
-export function browserPermissionPrompt(value: unknown): DesktopWebPreviewPermissionPrompt | null {
-  if (!value || typeof value !== "object") return null;
-  const { id, origin, kinds } = value as Record<string, unknown>;
-  const asked = browserMediaKinds(kinds);
-  return typeof id === "string" && typeof origin === "string" && asked.length > 0 ? { id, origin, kinds: asked } : null;
-}
-
-/** The shell's site settings for a tab, checked; null where there are none. */
-export function browserSitePermissions(value: unknown): DesktopWebPreviewSitePermissions | null {
-  if (!value || typeof value !== "object") return null;
-  const { origin, microphone, camera } = value as Record<string, unknown>;
-  return typeof origin === "string" ? { origin, microphone: siteSetting(microphone), camera: siteSetting(camera) } : null;
-}
-
-/** The shell's refusal as the tab keeps it, or null: only a well-formed one (the shell is trusted, its input is still read). */
-export function browserTabBlocked(value: unknown): DesktopWebPreviewBlocked | null {
-  if (!value || typeof value !== "object") return null;
-  const { url, reason, at, file } = value as Record<string, unknown>;
-  if (typeof url !== "string" || typeof reason !== "string" || !BLOCKED_REASONS.includes(reason) || typeof at !== "number") return null;
-  // A download's file name: shown as text, cut to the shell's 200 characters again.
-  const name = reason === "download" && typeof file === "string" && file.trim() ? file.trim().slice(0, 200) : null;
-  const media = reason === "media-system" ? browserMediaKinds((value as Record<string, unknown>).media) : [];
-  return { url, reason: reason as DesktopWebPreviewBlocked["reason"], at, ...(name ? { file: name } : {}), ...(media.length > 0 ? { media } : {}) };
 }
 
 /**
@@ -540,7 +502,7 @@ export const useBrowserTabsStore = create<BrowserTabsState>((set, get) => {
   const browserAt = (conversationId: string) => browserOf(get(), conversationId);
   const put = (conversationId: string, browser: Browser) => {
     const state = get();
-    if (!state.browsers[conversationId] && state.pinnedOnly) set({ pinnedOnly: browser });
+    if (!state.browsers[conversationId] && state.pinnedOnly && !isRailBrowserOwner(conversationId)) set({ pinnedOnly: browser });
     else set({ browsers: { ...state.browsers, [conversationId]: browser } });
   };
   /** One of the tab menu's intents, on a shell that knows them. */
@@ -582,7 +544,7 @@ export const useBrowserTabsStore = create<BrowserTabsState>((set, get) => {
       const { [conversationId]: _closed, ...find } = get().find;
       set({ find });
     },
-    openUrl: (conversationId, href) => {
+    openUrl: (conversationId, href, options = {}) => {
       const url = webPreviewUrl(href)?.href;
       if (!url) return;
       const browser = browserAt(conversationId);
@@ -590,7 +552,7 @@ export const useBrowserTabsStore = create<BrowserTabsState>((set, get) => {
       if (shellList) {
         if (browser) put(conversationId, { ...browser, frontAt });
         else askedFront.set(conversationId, frontAt);
-        ask({ type: "open", owner: conversationId, url });
+        ask({ type: "open", owner: conversationId, url, ...(options.app ? { app: { origin: options.app.origin } } : null) });
         return;
       }
       if (!browser) {
@@ -638,10 +600,14 @@ export const useBrowserTabsStore = create<BrowserTabsState>((set, get) => {
       const browser = browserAt(conversationId);
       if (!browser || browser.tabs.length >= BROWSER_MAX_TABS) return;
       if (shellList) {
-        // The address bar takes the focus once the new tab is the one in front.
-        ask({ type: "new-tab", owner: conversationId }, () => set({ addressFocus: focusAddress(conversationId) }));
+        // The strip's + or new-tab key: counted once the shell made the tab; the address bar then takes the focus.
+        ask({ type: "new-tab", owner: conversationId }, () => {
+          trackWebPreviewOpened("new_tab", "beside");
+          set({ addressFocus: focusAddress(conversationId) });
+        });
         return;
       }
+      trackWebPreviewOpened("new_tab", "beside");
       const tab = tabFor(null);
       set({ browsers: { ...get().browsers, [conversationId]: { ...browser, tabs: [...browser.tabs, tab], activeId: tab.id } }, addressFocus: focusAddress(conversationId) });
     },
@@ -713,12 +679,12 @@ export const useBrowserTabsStore = create<BrowserTabsState>((set, get) => {
         default: break;
       }
     },
-    navigate: (conversationId, tabId, href) => {
+    navigate: (conversationId, tabId, href, options) => {
       const url = webPreviewUrl(href)?.href;
       const browser = browserAt(conversationId);
       if (!url || !browser) return;
       if (shellList) {
-        ask({ type: "navigate", owner: conversationId, tabId, url });
+        ask({ type: "navigate", owner: conversationId, tabId, url, ...(options?.app ? { app: { origin: options.app.origin } } : null) });
         return;
       }
       put(conversationId, withTab(browser, tabId, (tab) => loading(tab, url)));
@@ -780,18 +746,21 @@ export const useBrowserTabsStore = create<BrowserTabsState>((set, get) => {
       // A shell before the speaker on a tab says nothing of what plays: none shows.
       const audible = state.audible === true;
       const muted = state.muted === true;
+      // A shell before favicons says nothing of them: the globe stays.
+      const favicon = browserTabFavicon(state.favicon) ?? undefined;
+      const opening = state.opening === true ? true : undefined;
       // The load the tab was asked for is over once its page, having started it, said it stopped (a report of the
       // page before, sent before the load starts, is not it): a later report at another address is a navigation of
       // the page's own, and the address asked no longer finds the tab. Its redirects are reported before it stops.
       const was = tab.askedLoad ?? "done";
       const askedLoad = mirror || was === "done" ? was : state.loading === true ? "loading" : was === "loading" ? "done" : "asked";
       const askedUrl = !mirror && was === "done" && url !== tab.url ? null : tab.askedUrl;
-      const next: BrowserTab = { ...tab, url, askedUrl, askedLoad, title, canGoBack: state.canGoBack === true, canGoForward: state.canGoForward === true, loading: mirror ? tab.loading : state.loading === true, blocked, permissionPrompt, site, media, audible, muted };
+      const next: BrowserTab = { ...tab, url, askedUrl, askedLoad, title, canGoBack: state.canGoBack === true, canGoForward: state.canGoForward === true, loading: mirror ? tab.loading : state.loading === true, loadStart: mirror ? tab.loadStart : typeof state.loadStart === "number" ? state.loadStart : undefined, blocked, permissionPrompt, site, media, audible, muted, favicon, opening };
       const samePermissions = (tab.permissionPrompt?.id ?? null) === (permissionPrompt?.id ?? null)
         && JSON.stringify(tab.site ?? null) === JSON.stringify(site)
         && (tab.media ?? []).join() === media.join()
-        && (tab.audible === true) === audible && (tab.muted === true) === muted;
-      if (samePermissions && next.askedLoad === tab.askedLoad && next.url === tab.url && next.title === tab.title && next.canGoBack === tab.canGoBack && next.canGoForward === tab.canGoForward && next.loading === tab.loading && next.blocked?.at === tab.blocked?.at && next.blocked?.url === tab.blocked?.url) return;
+        && (tab.audible === true) === audible && (tab.muted === true) === muted && tab.favicon === favicon && tab.opening === opening;
+      if (samePermissions && next.askedLoad === tab.askedLoad && next.url === tab.url && next.title === tab.title && next.canGoBack === tab.canGoBack && next.canGoForward === tab.canGoForward && next.loading === tab.loading && next.loadStart === tab.loadStart && next.blocked?.at === tab.blocked?.at && next.blocked?.url === tab.blocked?.url) return;
       putTab(next);
     },
   };

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 
 import type { AgentMessage } from "@botiverse/raft-shared";
-import { AGENT_BODY_LINE_SEPARATOR, formatAgentMessages } from "@botiverse/raft-shared";
+import { AGENT_BODY_LINE_SEPARATOR, channelMuteAttentionHint, formatAgentMessages } from "@botiverse/raft-shared";
 import { FOCUSED_BODY_MAX_MESSAGE_BYTES, FOCUSED_BODY_MAX_WRITE_BYTES, focusedBodyBytes, formatConcreteMessagesRuntimeInput, selectFocusedBodies, formatFocusChangeLine, formatInboxUpdateRuntimeInput, formatServerContextPrefix, isServerContextMessage } from "./agentRuntimeInput";
 
 const driver = {
@@ -34,6 +34,25 @@ test("direct-mention follow reactivation renders the exact repeatable unfollow c
 
   assert.match(output, /this @mention re-subscribed you to ordinary replies/);
   assert.match(output, /raft thread unfollow --target "#proj-chat:09a5ff05"/);
+});
+
+// Channel mute hint (#wg-ax:#51): the Server's line goes under the message it rides on, word for word.
+test("a channel mute hint is one line under its message; a message without one keeps its bytes", () => {
+  const plain = message({ channel_name: "general", channel_type: "channel" });
+  const hinted = { ...plain, attention_hint: channelMuteAttentionHint("#general", { count: 10, threshold: 10, thresholdIndex: 0, nextIn: 10 }, 123) };
+  const without = formatConcreteMessagesRuntimeInput([plain], driver);
+  const header = "[target=#general msg=12345678 time=2026-08-04 00:00:00Z type=human] @sender: hello";
+  assert.ok(without.includes(`${header}\n\nRespond as appropriate.`));
+  assert.equal(
+    formatConcreteMessagesRuntimeInput([hinted], driver),
+    without.replace(
+      header,
+      `${header}\nYou haven't posted in #general for the last 10 top-level messages here. Decide by your own responsibilities whether anything here is yours; if not, you can mute it: raft channel mute --target "#general" (@mentions of you and threads you follow still reach you). If you keep it, the next reminder comes after 10 more.`,
+    ),
+  );
+  // An attention hint that is not a channel mute hint stays out of the message (inbox notice rows only).
+  const { channel_mute: _facts, ...other } = hinted.attention_hint;
+  assert.equal(formatConcreteMessagesRuntimeInput([{ ...plain, attention_hint: other }], driver), without);
 });
 
 test("ordinary followed-thread delivery does not invent a reactivation reminder", () => {
@@ -388,11 +407,11 @@ test("focus_change: each reason's wording, one line above the message", () => {
 test("focus_change: what was unfocused to make room is named before the undo", () => {
   assert.equal(
     formatFocusChangeLine({ reason: "mentioned", focused: ["#general:abcd1234"], unfocused: ["#random:11112222"] }),
-    '[Raft focused #general:abcd1234 because you were @mentioned there. New messages there now arrive in full. To make room, Raft unfocused #random:11112222. To undo: raft unfocus "#general:abcd1234"]',
+    '[Raft focused #general:abcd1234 because you were @mentioned there. New messages there now arrive in full. To make room, Raft unfocused #random:11112222. To keep it: raft focus "#random:11112222"; Raft keeps what you focused yourself until it has been quiet for 2 hours. To undo: raft unfocus "#general:abcd1234"]',
   );
   assert.equal(
     formatFocusChangeLine({ reason: "task_assigned", focused: ["#general:#7", "#general:abcd1234"], unfocused: ["#random:11112222", "dm:@richard"] }),
-    '[Raft focused #general:#7 and #general:abcd1234 because a task was assigned to you. New messages there now arrive in full. To make room, Raft unfocused #random:11112222 and dm:@richard. To undo: raft unfocus "#general:#7" or raft unfocus "#general:abcd1234"]',
+    '[Raft focused #general:#7 and #general:abcd1234 because a task was assigned to you. New messages there now arrive in full. To make room, Raft unfocused #random:11112222 and dm:@richard. To keep one: raft focus "#random:11112222" or raft focus "dm:@richard"; Raft keeps what you focused yourself until it has been quiet for 2 hours. To undo: raft unfocus "#general:#7" or raft unfocus "#general:abcd1234"]',
   );
 });
 
@@ -425,7 +444,7 @@ test("focus_change: a target that would break the line or the undo command is le
     assert.equal(formatFocusChangeLine({ reason: "mentioned", focused: [bad], unfocused: [] }), "", JSON.stringify(bad));
     assert.equal(
       formatFocusChangeLine({ reason: "mentioned", focused: [bad, good], unfocused: [bad, "#random:11112222"] }),
-      `[Raft focused ${good} because you were @mentioned there. New messages there now arrive in full. To make room, Raft unfocused #random:11112222. To undo: raft unfocus "${good}"]`,
+      `[Raft focused ${good} because you were @mentioned there. New messages there now arrive in full. To make room, Raft unfocused #random:11112222. To keep it: raft focus "#random:11112222"; Raft keeps what you focused yourself until it has been quiet for 2 hours. To undo: raft unfocus "${good}"]`,
       JSON.stringify(bad),
     );
     // An unprintable unfocused target alone drops only the "To make room" sentence.
@@ -588,4 +607,45 @@ test("selectFocusedBodies: a conversation the caller already lists a row of star
   const selection = selectFocusedBodies([sized("a1", 10, "conv-a"), sized("b1", 10, "conv-b"), sized("a2", 10, "conv-a")], true, undefined, ["conv-a"]);
   assert.deepEqual(ids(selection.bodies), ["b1"]);
   assert.deepEqual(rowsOf(selection), [["a1", "after_row"], ["a2", "after_row"]]);
+});
+
+test("catchup_skipped_earlier (#wg-ax:#60): renders directly above the conversation's first message in concrete delivery", () => {
+  const output = formatConcreteMessagesRuntimeInput([
+    message({ channel_type: "channel", parent_channel_name: undefined, parent_channel_type: undefined, channel_id: "c1", channel_name: "ops", message_id: "aaaaaaaa-0000-0000-0000-000000000000", content: "ops latest" }),
+    message({
+      channel_type: "channel",
+      parent_channel_name: undefined,
+      parent_channel_type: undefined,
+      channel_id: "c2",
+      channel_name: "general",
+      message_id: "bbbbbbbb-0000-0000-0000-000000000000",
+      seq: 47,
+      content: "general latest",
+      catchup_skipped_earlier: { count: 12, before_seq: 47 },
+    }),
+  ], driver);
+  const lines = output.split("\n");
+  const opsIndex = lines.findIndex((line) => line.includes("[target=#ops ") && line.includes("ops latest"));
+  const skipIndex = lines.findIndex((line) => line === `12 earlier messages here weren't sent and now count as read. To read them: raft message read --target "#general" --before 47`);
+  assert.ok(opsIndex > 0, output);
+  assert.equal(skipIndex, opsIndex + 1, output);
+  assert.ok(lines[skipIndex + 1]?.includes("[target=#general ") && lines[skipIndex + 1]?.includes("general latest"), output);
+
+  const singular = formatConcreteMessagesRuntimeInput([
+    message({
+      channel_type: "channel",
+      parent_channel_name: undefined,
+      parent_channel_type: undefined,
+      channel_id: "c2",
+      channel_name: "general",
+      message_id: "cccccccc-0000-0000-0000-000000000000",
+      seq: 10,
+      content: "only one skipped",
+      catchup_skipped_earlier: { count: 1, before_seq: 10 },
+    }),
+  ], driver);
+  assert.ok(
+    singular.includes(`1 earlier message here wasn't sent and now counts as read. To read it: raft message read --target "#general" --before 10\n[target=#general `),
+    singular,
+  );
 });

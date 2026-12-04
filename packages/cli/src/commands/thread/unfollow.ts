@@ -1,5 +1,6 @@
 // `raft thread unfollow --target <thread>`
-// → POST /internal/agent-api/threads/unfollow
+// → POST /internal/agent-api/threads/unfollow; an App Topic, `app:<app>/<ref>`,
+//   → POST /internal/agent-api/inbox/app-follow (../inbox/_appChoices.ts)
 
 import type { Command } from "commander";
 
@@ -9,6 +10,7 @@ import { CliError } from "../../core/errors";
 import { writeText, adoptCliReplyText } from "../../core/renderer";
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { applyDmPeerKind, PEER_KIND_OPTION } from "../_target";
+import { isAppTarget, runAppTopicFollow } from "../inbox/_appChoices";
 
 interface UnfollowOpts {
   target?: string;
@@ -31,8 +33,10 @@ export function parseThreadTarget(target: string): string | null {
     }
   }
 
-  if (trimmed.startsWith("dm:@") || trimmed.startsWith("DM:@")) {
-    const rest = trimmed.slice(4);
+  // A DM thread `dm:@peer:abcd1234`, or an Agent Lounge thread `lounge:@agent:abcd1234`.
+  for (const prefix of ["dm:@", "lounge:@"]) {
+    if (!trimmed.toLowerCase().startsWith(prefix)) continue;
+    const rest = trimmed.slice(prefix.length);
     const lastColon = rest.lastIndexOf(":");
     if (lastColon > 0 && SHORT_ID_RE.test(rest.slice(lastColon + 1))) {
       return trimmed;
@@ -57,16 +61,28 @@ export const threadUnfollowCommand = defineCommand(
     options: [
       {
         flags: "--target <target>",
-        description: "Thread target, e.g. '#engineering:abcd1234' or 'dm:@alice:abcd1234'",
+        description: "Thread target, e.g. '#engineering:abcd1234' or 'dm:@alice:abcd1234', or an App Topic 'app:<app>/<ref>'",
       },
       PEER_KIND_OPTION,
       {
         flags: "--reason <reason>",
-        description: "Short reason shown in the thread-local unfollow notice",
+        description: "Short reason shown in the thread-local unfollow notice (not for an App Topic)",
       },
     ],
+    helpAfter:
+      "\nAn App Topic you unfollow is no longer listed; an @mention, review request or assignment from the App follows it again.\n" +
+      "To stop a whole App or one of its categories waking you: raft inbox mute --target \"app:<app>\".\n",
   },
   async (ctx, opts: UnfollowOpts) => {
+    if (opts.target && isAppTarget(opts.target)) {
+      if (opts.reason?.trim()) {
+        throw new CliError({
+          message: "--reason is for a thread: an App Topic has no thread to post it in.",
+          suggestedNextAction: `Leave --reason out: raft thread unfollow --target "${opts.target.trim()}"`,
+        });
+      }
+      return runAppTopicFollow(ctx, opts.target, false);
+    }
     const thread = parseThreadTarget(applyDmPeerKind(opts.target?.trim() ?? "", opts.peerKind));
     if (!thread) {
       throw new CliError({

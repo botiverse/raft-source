@@ -1,4 +1,4 @@
-import { handlerTraceEvents } from "../test/handlerTraceEvents";
+import { handlerTraceEvents, waitForRequestSpans } from "../test/handlerTraceEvents";
 import { fixturePasswordHash, tokenForHuman } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
 import { openTestApp } from "../test/integration/app";
@@ -33,6 +33,7 @@ import {
   createMessage
 } from "../services/messageService";
 import * as taskService from "../services/taskService";
+import { seedPreV2Tasks } from "../test/integration/preV2Task";
 import { registerMachine } from "../services/machineService";
 import { placeAgentOnMachine } from "../test/agentMachineFixture";
 import { createServer, installFakeIo, recordTestInboxFact, seedThreadFixture, headers, channelDoneBody, threadDoneBody, legacyDoneFallbackCount, seedUser, fetchInboxAll } from "./channels.api.fixtures";
@@ -342,10 +343,10 @@ test("GET /api/channels/threads/followed records followed-thread phases and quer
   assert.equal(body.threads[0]?.taskClaimedById, claimant.id);
   assert.equal(body.threads[0]?.taskClaimedByName, "followed-trace-claimant");
 
-  const span = sink.getAllSpans().find((candidate) =>
+  const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
     candidate.name === "server.http.request"
     && candidate.attrs?.route_pattern === "/api/channels/threads/followed",
-  );
+  ));
   assert.ok(span, "expected GET /api/channels/threads/followed root span");
 
   const processEventNames = handlerTraceEvents(span.events)
@@ -481,10 +482,10 @@ test("GET /api/channels/threads/followed uses RW stats by default when configure
     assert.equal(body.threads[0]?.latestActivityPreview, "rw supplied latest reply");
     assert.equal(rwQueries.length, 1, "RW stats backend should be attempted by default when RW is configured");
 
-    const span = sink.getAllSpans().find((candidate) =>
+    const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
       candidate.name === "server.http.request"
       && candidate.attrs?.route_pattern === "/api/channels/threads/followed",
-    );
+    ));
     assert.ok(span, "expected GET /api/channels/threads/followed root span");
 
     const statsEvents = span.events.filter((event) =>
@@ -698,10 +699,10 @@ test("GET /api/channels/threads/followed: a saturated RW pool on the row read an
     assert.equal((await res.json() as { code?: string }).code, "rw_overloaded");
     assert.equal(missingV5Queries.length + rwQueries.length, 0, "no RW stats read either");
 
-    const span = sink.getAllSpans().find((candidate) =>
+    const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
       candidate.name === "server.http.request"
       && candidate.attrs?.route_pattern === "/api/channels/threads/followed",
-    );
+    ));
     assert.ok(span);
     const queryNames = span.events
       .filter((event) => event.name === "db.query.finished")
@@ -798,12 +799,13 @@ test("GET /api/channels/threads/followed records replay SQL only for slow RW sta
       headers: headers(ownerToken, server.id),
     });
     assert.equal(res.status, 200);
+    await res.text();
     assert.equal(rwQueries.length, 1, "RW stats backend should be attempted once");
 
-    const span = sink.getAllSpans().find((candidate) =>
+    const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
       candidate.name === "server.http.request"
       && candidate.attrs?.route_pattern === "/api/channels/threads/followed",
-    );
+    ));
     assert.ok(span, "expected GET /api/channels/threads/followed root span");
 
     const slowReplayEvent = span.events.find((event) => event.name === "followed_threads.stats_backend.slow_replay_query");
@@ -934,12 +936,13 @@ test("GET /api/channels/threads/followed truncates over-cap slow RW replay paylo
       headers: headers(ownerToken, server.id),
     });
     assert.equal(res.status, 200);
+    await res.text();
     assert.equal(rwQueries.length, 1, "RW stats backend should be attempted once");
 
-    const span = sink.getAllSpans().find((candidate) =>
+    const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
       candidate.name === "server.http.request"
       && candidate.attrs?.route_pattern === "/api/channels/threads/followed",
-    );
+    ));
     assert.ok(span, "expected GET /api/channels/threads/followed root span");
 
     const slowReplayEvent = span.events.find((event) => event.name === "followed_threads.stats_backend.slow_replay_query");
@@ -1046,10 +1049,10 @@ test("GET /api/channels/threads/followed leaves out a thread RW has not caught u
       "a followed thread not in rw_followed_threads_v5 yet (CDC lag) is left out until RW catches up",
     );
 
-    const span = sink.getAllSpans().find((candidate) =>
+    const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
       candidate.name === "server.http.request"
       && candidate.attrs?.route_pattern === "/api/channels/threads/followed",
-    );
+    ));
     assert.ok(span, "expected GET /api/channels/threads/followed root span");
 
     // Counted in the trace, not filled in from Postgres.
@@ -1120,10 +1123,10 @@ test("GET /api/channels/:id/threads records thread-summary phases and constant q
   assert.equal(body[parentTwo.id]?.replyCount, 1);
   assert.equal(body[parentTwo.id]?.participantIds.length, 1);
 
-  const span = sink.getAllSpans().find((candidate) =>
+  const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
     candidate.name === "server.http.request"
     && candidate.attrs?.route_pattern === "/api/channels/:id/threads",
-  );
+  ));
   assert.ok(span, "expected GET /api/channels/:id/threads root span");
 
   const processEventNames = handlerTraceEvents(span.events)
@@ -1322,10 +1325,10 @@ test("GET /api/channels/:id/threads bounds missing parentMessageIds to recent pa
   assert.ok(body[parentMessages[2]!.id], "expected oldest retained parent to be included");
   assert.ok(body[parentMessages[101]!.id], "expected newest parent to be included");
 
-  const span = sink.getAllSpans().find((candidate) =>
+  const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
     candidate.name === "server.http.request"
     && candidate.attrs?.route_pattern === "/api/channels/:id/threads",
-  );
+  ));
   assert.ok(span, "expected GET /api/channels/:id/threads root span");
 
   const dbEvents = handlerTraceEvents(span.events).filter((event) => event.name === "db.query.finished");
@@ -1395,10 +1398,10 @@ test("GET /api/channels/:id/threads scopes summaries to requested parent message
   assert.equal(body[parentThree.id]?.threadChannelId, threadThree.id);
   assert.equal(body[parentTwo.id], undefined);
 
-  const span = sink.getAllSpans().find((candidate) =>
+  const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
     candidate.name === "server.http.request"
     && candidate.attrs?.route_pattern === "/api/channels/:id/threads",
-  );
+  ));
   assert.ok(span, "expected GET /api/channels/:id/threads root span");
 
   const dbEvents = handlerTraceEvents(span.events).filter((event) => event.name === "db.query.finished");
@@ -1491,6 +1494,9 @@ test("GET /api/channels/:id/threads/:messageId records the reject reason on ever
   const otherServer = await createServer("Thread Reject Other", "thread-reject-other", owner.id);
   await getDb().update(servers).set({ plan: "free" }).where(eq(servers.id, server.id));
   await addMember(server.id, outsider.id, "member");
+  // In the other server only: a member of both reaches the channel through it (serverFromResource).
+  const otherOnly = await seedUser("thread-reject-other-only@slock.test", "thread-reject-other-only");
+  await addMember(otherServer.id, otherOnly.id, "member");
   const channel = await createChannel(server.id, "thread-reject-public");
   await addHuman(channel.id, owner.id);
   const privateChannel = await createChannel(server.id, "thread-reject-private", "private", "private");
@@ -1504,6 +1510,7 @@ test("GET /api/channels/:id/threads/:messageId records the reject reason on ever
 
   const ownerToken = await tokenForHuman(owner.email);
   const outsiderToken = await tokenForHuman(outsider.email);
+  const otherOnlyToken = await tokenForHuman(otherOnly.email);
 
   async function lookup(channelId: string, messageId: string, token: string, serverId: string) {
     sink.clear();
@@ -1511,10 +1518,10 @@ test("GET /api/channels/:id/threads/:messageId records the reject reason on ever
       headers: headers(token, serverId),
     });
     const body = await res.json() as Record<string, unknown>;
-    const span = sink.getAllSpans().find((candidate) =>
+    const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
       candidate.name === "server.http.request"
       && candidate.attrs?.route_pattern === "/api/channels/:id/threads/:messageId",
-    );
+    ));
     assert.ok(span, "expected GET /api/channels/:id/threads/:messageId root span");
     const rejected = span.events.filter((event) => event.name === "threads.lookup.rejected");
     const history = span.events.filter((event) => event.name === "history.policy.checked" || event.name === "history.limit.checked");
@@ -1536,7 +1543,10 @@ test("GET /api/channels/:id/threads/:messageId records the reject reason on ever
     { "threads.lookup.reject_reason": "not_found" },
   ]);
 
-  const mismatch = await lookup(channel.id, threadedParent.id, ownerToken, otherServer.id);
+  const staleHeader = await lookup(channel.id, threadedParent.id, ownerToken, otherServer.id);
+  assert.equal(staleHeader.status, 200, "a member of the channel's server: the channel names the server, not the header");
+
+  const mismatch = await lookup(channel.id, threadedParent.id, otherOnlyToken, otherServer.id);
   assert.equal(mismatch.status, 404);
   assert.deepEqual(mismatch.body, { error: "Channel not found or not visible" }, "response body unchanged");
   assert.deepEqual(mismatch.rejected.map((event) => event.attrs), [{
@@ -1598,10 +1608,10 @@ test("GET /api/messages/context/:id records plan history facts, including a targ
       headers: headers(token, server.id),
     });
     await res.json();
-    const span = sink.getAllSpans().find((candidate) =>
+    const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
       candidate.name === "server.http.request"
       && candidate.attrs?.route_pattern === "/api/messages/context/:messageId",
-    );
+    ));
     assert.ok(span, "expected GET /api/messages/context/:messageId root span");
     return { status: res.status, events: span.events };
   }
@@ -1616,7 +1626,19 @@ test("GET /api/messages/context/:id records plan history facts, including a targ
   const hidden = await context(oldMessage.id);
   assert.equal(hidden.status, 404);
   const notFound = hidden.events.find((event) => event.name === "message_context.not_found");
-  assert.deepEqual(notFound?.attrs, { plan: "free", history_cutoff_present: true, history_limited: true });
+  assert.deepEqual(notFound?.attrs, {
+    plan: "free",
+    history_cutoff_present: true,
+    history_limited: true,
+    reason: "out_of_history",
+    id_kind: "uuid",
+    channel_id_present: true,
+    // Behind the cutoff the windowed reads miss; the cutoff-less one finds it where asked.
+    lookup_steps: "in_channel=miss,thread_reply=miss,thread_parent=miss",
+    hidden_lookup_steps: "in_channel=hit_here",
+    message_id_hash: traceIdentityHash("message_id_hash", oldMessage.id),
+    conversation_id_hash: traceIdentityHash("conversation_id_hash", channel.id),
+  });
 });
 
 
@@ -2259,11 +2281,12 @@ test("agent post authority: /internal/agent/:id/send to thread requires parent-c
   sink.clear();
   res = await agentSend(f.agentAId, threadTarget, "agent in parent posts to thread");
   assert.equal(res.status, 200, "parent-channel agent can post to thread");
+  const sentBody = await res.json() as { messageId: string };
 
-  const span = sink.getAllSpans().find((candidate) =>
+  const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
     candidate.name === "server.http.request"
     && candidate.attrs?.route_pattern === "/internal/agent/:id/send",
-  );
+  ));
   assert.ok(span, "expected POST /internal/agent/:id/send root span");
   const processEvents = span.events.filter((event) => event.name !== "db.query.finished");
   const processEventNames = processEvents.map((event) => event.name);
@@ -2347,7 +2370,6 @@ test("agent post authority: /internal/agent/:id/send to thread requires parent-c
   assert.equal(sentEvent.attrs?.channel_type, "thread");
   assert.equal(sentEvent.attrs?.message_id_present, true);
   // The sent message and its conversation as keyed hashes, never raw ids.
-  const sentBody = await res.json() as { messageId: string };
   assert.equal(sentEvent.attrs?.message_id_hash, traceIdentityHash("message_id_hash", sentBody.messageId));
   assert.equal(sentEvent.attrs?.conversation_id_hash, traceIdentityHash("conversation_id_hash", f.threadId));
   assert.equal(Object.values(sentEvent.attrs ?? {}).includes(sentBody.messageId), false);
@@ -2662,9 +2684,23 @@ test("first reply in a thread writes sender='replied' and parent author='authore
   assert.ok(authorJoinIndex >= 0, "parent author must be joined to the thread room for the first reply broadcast");
   assert.ok(messageNewIndex >= 0, "first reply must be emitted to the public thread room");
   assert.ok(authorJoinIndex < messageNewIndex, "parent author follow must be established before message:new is emitted");
+  // The same emit also names each follower's user room on this Server, so a
+  // follower whose socket the Redis adapter has not joined to the thread room
+  // yet (another instance) still gets it, once (#proj-chat:#44).
+  const messageNew = events[messageNewIndex]!;
+  assert.ok(
+    messageNew.rooms?.includes(`user:${author.id}:server:${server.id}`)
+      && messageNew.rooms.includes(`user:${replier.id}:server:${server.id}`),
+    "the one message:new names the thread room and every human follower's user room on this Server",
+  );
+  assert.equal(
+    events.filter((event) => event.event === "message:new" && event.room === threadRoom).length,
+    1,
+    "one emit, not one per room (socket.io delivers the union once per socket)",
+  );
   assert.ok(
     !events.some((event) => event.event === "message:new" && event.room === `user:${author.id}`),
-    "public thread replies should use the access-checked thread room instead of follower-only direct emits",
+    "never the follower's cross-server user room",
   );
 });
 
@@ -3144,11 +3180,12 @@ test("public to private conversion traces stale thread-follow prune phase", asyn
     body: JSON.stringify({ visibility: "private" }),
   });
   assert.equal(res.status, 200);
+  await res.text();
 
-  const span = sink.getAllSpans().find((candidate) =>
+  const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
     candidate.name === "server.http.request"
     && candidate.events.some((event) => event.name === "thread_follows.pruned_outside_parent_membership"),
-  );
+  ));
   assert.ok(span, "expected channel visibility conversion request span");
   const pruneEvent = span.events.find((event) => event.name === "thread_follows.pruned_outside_parent_membership");
   assert.ok(pruneEvent, "expected stale thread-follow prune trace event");
@@ -3171,8 +3208,8 @@ test("private task thread system messages do not leak through stale thread rooms
   const privateChannel = await createChannel(server.id, "private-task-system-parent", "invite-only tasks", "private");
   await addHuman(privateChannel.id, owner.id);
   await addHuman(privateChannel.id, member.id);
-  const { tasks: [task] } = await taskService.createTasks(privateChannel.id, "user", owner.id, [{ title: "private task" }]);
-  // v1.4: the thread anchors on the host message, which is no longer the task id.
+  // A pre-v2 task: its old discussion thread anchors on its host message.
+  const { tasks: [task] } = await seedPreV2Tasks(privateChannel.id, "user", owner.id, [{ title: "private task" }]);
   const thread = await getOrCreateThread(task.messageId, owner.id, "user");
   await db.insert(threadFollows).values([
     {
@@ -3201,7 +3238,7 @@ test("private task thread system messages do not leak through stale thread rooms
   const statusRes = await fetch(`${app.baseUrl}/api/tasks/${task.id}/status`, {
     method: "PATCH",
     headers: headers(ownerToken, server.id),
-    body: JSON.stringify({ status: "in_review" }),
+    body: JSON.stringify({ status: "done" }),
   });
   assert.equal(statusRes.status, 200);
 

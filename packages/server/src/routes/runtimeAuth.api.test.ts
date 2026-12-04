@@ -90,7 +90,7 @@ async function seedComputer(slug: string) {
 type Command = { machineId: string; message: { type: string; loginId?: string; code?: string; runtime?: string; region?: string; providerId?: string; oauthMethod?: string } };
 
 function fakeOrchestrator(options: {
-  availability?: "ok" | "computer_offline" | "computer_upgrade_required";
+  availability?: "ok" | "computer_offline";
   /** The runtimes the Computer signs in (its capabilities); every one by default. */
   runtimes?: readonly RuntimeAuthRuntime[];
   /** The ones it signs out; by default every one of `runtimes` that has a logout. */
@@ -114,6 +114,7 @@ function fakeOrchestrator(options: {
           runtimes: options.runtimes ?? RUNTIME_AUTH_RUNTIMES,
           logoutRuntimes: options.logoutRuntimes ?? (options.runtimes ?? RUNTIME_AUTH_RUNTIMES).filter((runtime) => runtimeAuthSupports(runtime, "logout")),
         },
+      runtimeInstallAvailability: async () => "computer_upgrade_required",
       // Async like the real one: a send to an unreachable Computer rejects.
       sendRuntimeAuthCommand: async (machineId: string, message: Command["message"]) => {
         if (options.sendFails) throw new RouteFailureError("daemon_offline", "unreachable");
@@ -262,17 +263,15 @@ test("task #17: starts are rate-limited per person and Computer", async ({ app }
   assert.equal((await calls.login(tokens.admin)).status, 200, "another person is counted separately");
 });
 
-test("task #17: an offline or old Computer is refused before anything is reserved; logout relays the Computer's answer", async ({ app }) => {
+test("task #17: an offline Computer is refused before anything is reserved; logout relays the Computer's answer", async ({ app }) => {
   __clearRuntimeAuthLocalStoreForTests();
   const { server, machine, tokens } = await seedComputer("rtauth-avail");
   const calls = api(app.baseUrl, server.id, machine.id);
 
-  app.app.set("agentOrchestrator", fakeOrchestrator({ availability: "computer_upgrade_required" }).orchestrator);
-  const old = await calls.login(tokens.attacher);
-  assert.equal(old.status, 409);
-  assert.equal((await old.json() as { code: string }).code, "computer_upgrade_required");
-
   app.app.set("agentOrchestrator", fakeOrchestrator({ availability: "computer_offline" }).orchestrator);
+  const offline = await calls.login(tokens.attacher);
+  assert.equal(offline.status, 409);
+  assert.equal((await offline.json() as { code: string }).code, "computer_offline");
   assert.equal((await (await calls.logout(tokens.attacher)).json() as { code: string }).code, "computer_offline");
 
   app.app.set("agentOrchestrator", fakeOrchestrator({ logout: async () => ({ kind: "failed", reason: "still_logged_in" }) }).orchestrator);
@@ -841,4 +840,31 @@ test("sign-outs are bounded per person and Computer", async ({ app }) => {
   for (let i = 0; i < RUNTIME_AUTH_LOGIN_START_LIMIT; i += 1) assert.equal((await calls.logout(tokens.attacher)).status, 200, `sign-out ${i + 1}`);
   assert.equal((await calls.logout(tokens.attacher)).status, 429, "over the limit");
   assert.equal((await calls.logout(tokens.owner)).status, 200, "another person has their own");
+});
+
+test("GET /runtime-auth merges stored lastAccount onto logged_out runtimes only when collectedAt matches (#oar-raft:#42)", async ({ app }) => {
+  __clearRuntimeAuthLocalStoreForTests();
+  const { server, machine, tokens } = await seedComputer("rtauth-last-account");
+  app.app.set("agentOrchestrator", fakeOrchestrator().orchestrator);
+  const calls = api(app.baseUrl, server.id, machine.id);
+  const collectedAt = "2026-11-20T12:00:00.000Z";
+  await runtimeAuthService.recordStatus(machine.id, {
+    collectedAt,
+    runtimes: { claude: { kind: "logged_out" }, codex: { kind: "logged_in" } },
+  });
+  await runtimeAuthService.recordLastAccounts(machine.id, {
+    collectedAt,
+    runtimes: { claude: { maskedLabel: "a****@example.com" }, codex: { maskedLabel: "c****@example.com" } },
+  });
+  const matching = await (await calls.status(tokens.attacher)).json() as { status: { runtimes: Record<string, unknown> } };
+  assert.deepEqual(matching.status.runtimes.claude, { kind: "logged_out", lastAccount: { maskedLabel: "a****@example.com" } });
+  assert.deepEqual(matching.status.runtimes.codex, { kind: "logged_in" }, "logged_in never receives lastAccount");
+
+  // If a newer report overwrote status (e.g. via an older replica), stale lastAccounts are not merged.
+  await runtimeAuthService.recordStatus(machine.id, {
+    collectedAt: "2026-11-20T12:05:00.000Z",
+    runtimes: { claude: { kind: "logged_out" } },
+  });
+  const stale = await (await calls.status(tokens.attacher)).json() as { status: { runtimes: Record<string, unknown> } };
+  assert.deepEqual(stale.status.runtimes.claude, { kind: "logged_out" });
 });

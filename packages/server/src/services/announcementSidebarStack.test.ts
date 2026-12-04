@@ -1,5 +1,4 @@
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 /**
  * Sidebar stack contract (@cindyz, 2026-10-29, task #26): dialog and sidebar
  * cards never share an entry. A dialog head is returned alone; a sidebar head
@@ -10,10 +9,6 @@ import { eq } from "drizzle-orm";
 import { getDb } from "../db/index";
 import { announcements, users } from "../db/schema";
 import { dismiss, listUndismissedForUser, publish } from "./announcementService";
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 const FAMILY = "30000000-0000-4000-8000-00000000000c";
 const page = [{ body: "b" }] as never;

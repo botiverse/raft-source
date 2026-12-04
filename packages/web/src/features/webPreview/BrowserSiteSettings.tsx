@@ -18,6 +18,9 @@ import {
 import Tooltip from "../../components/ui/Tooltip";
 import type { BrowserTab } from "./browserTabsStore";
 import { mediaMessageId, NO_MEDIA, siteName } from "./browserSitePermissions";
+import { MediaInUseIcon } from "./mediaInUseIcon";
+
+export { MediaInUseIcon };
 
 const KINDS: readonly DesktopWebPreviewMediaKind[] = ["microphone", "camera"];
 const SETTINGS: readonly DesktopWebPreviewSiteSetting[] = ["allow", "block", "ask"];
@@ -42,13 +45,6 @@ function SiteSettingRow({ kind, value, onChange }: { kind: DesktopWebPreviewMedi
       </SegmentedControl>
     </div>
   );
-}
-
-/** The tab's devices in use, as the indicator shows them: none, or the icon that says which. */
-export function MediaInUseIcon({ media, className }: { media: readonly DesktopWebPreviewMediaKind[]; className?: string }) {
-  if (media.length === 0) return null;
-  const Icon = media.includes("camera") ? Camera : Mic;
-  return <Icon aria-hidden className={className} />;
 }
 
 /**

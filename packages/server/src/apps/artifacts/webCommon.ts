@@ -14,6 +14,7 @@ import {
   isArtifactPageText,
   asArtifactCommentId,
   asArtifactReviewId,
+  readArtifactCommentPlace,
   structuredRaftMentionRanges,
   type ArtifactActor,
   type ArtifactAnnotationAnchor,
@@ -445,6 +446,8 @@ export const webCommentParts = (row: Pick<ArtifactCommentRow, "body" | "mentions
 /** A comment row as the web reads it. A deleted one (a placeholder for its replies) has an empty body. */
 export function webComment(row: ArtifactCommentRow, versionNumber: number, actorOf: (actor: ArtifactActorRef) => ArtifactActor): ArtifactComment {
   const anchor = row.anchor === null ? null : webCommentAnchorSchema.safeParse(row.anchor);
+  // The page the writer was at (Porthole P155), as kept: one Raft wouldn't keep reads as none.
+  const place = readArtifactCommentPlace(row.place);
   return {
     id: asArtifactCommentId(row.id),
     author: actorOf({ type: row.authorType, id: row.authorId }),
@@ -455,6 +458,7 @@ export function webComment(row: ArtifactCommentRow, versionNumber: number, actor
     version: versionNumber,
     // An anchor in a format the web doesn't draw (an agent's `html-region`) reads as the whole file.
     target: row.path === null ? { scope: "artifact" } : { scope: "file", path: row.path, anchor: anchor?.success ? anchor.data : null },
+    ...(place === null ? {} : { place }),
     replyTo: row.replyTo === null ? null : asArtifactCommentId(row.replyTo),
     ...(row.reviewId === null ? {} : { reviewId: asArtifactReviewId(row.reviewId) }),
     // Only when it has some (a placeholder keeps none).

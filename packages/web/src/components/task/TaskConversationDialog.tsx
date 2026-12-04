@@ -1,6 +1,6 @@
 import { Suspense, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useIntl } from "react-intl";
-import { ArrowLeft, ArrowRight, ChevronDown, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, ChevronDown, Users, X } from "lucide-react";
 import type { KeyboardEvent, MutableRefObject, ReactNode } from "react";
 import {
   DialogSurface,
@@ -8,9 +8,9 @@ import {
   PanelAction,
   PanelActions,
   PanelHeader as PanelHead,
-  ScrollArea,
+  TextLink,
 } from "@botiverse/raft-ui";
-import { ThreadIcon } from "@botiverse/ricons";
+import { RAFT_TASK_REF_SEPARATOR, extractQuoteReplyPreviewText } from "@botiverse/raft-shared";
 
 import api from "../../api/client";
 import { useAppNavigate } from "../../hooks/useAppNavigate";
@@ -33,12 +33,13 @@ import { useThreadAgentFollowerStore } from "../../store/threadAgentFollowerStor
 import { formatTaskConversationRef, taskSourceDisplay } from "../../utils/taskConversation";
 import InlineMarkdownPreview from "../markdown/InlineMarkdownPreview";
 import ThreadOverflowMenu from "../message/ThreadOverflowMenu";
+import { TruncatedTooltip } from "../message/TruncatedTooltip";
 import type { ConversationFollowCommand } from "../message/ThreadOverflowMenu";
 import { ThreadPanel } from "../../features/thread/ThreadPanel";
 import { buildThreadParentContextRequest } from "../message/messageContextRequest";
 import AvatarSlot from "../ui/AvatarSlot";
+import Tooltip from "../ui/Tooltip";
 import ThreadAgentFollowers from "../thread/ThreadAgentFollowers";
-import EmptyState from "../ui/EmptyState";
 import { SkeletonTextBar } from "../ui/Skeleton";
 
 import { StatusBadge, TASK_STATUS_UI } from "./StatusBadge";
@@ -50,8 +51,11 @@ import { useTaskDeleteMenu } from "./TaskDeleteMenu";
 import { PropertyRow } from "./TaskProperties";
 import { TaskFocusContext } from "./tasksPage/taskFocus";
 import { useTaskConversationTask } from "./useTaskConversationTask";
+import { TaskConversationEmptyState, TaskReadOnlyDiscussionNotice } from "./TaskConversationReadOnly";
+import type { TaskDiscussionAccess } from "./TaskConversationReadOnly";
 import { useTaskProfileStack } from "./useTaskProfileStack";
 import { lazyPanel } from "../../boot/deferredUi";
+import { useLoungeRefName } from "../agent/agentLounge";
 import type { ProfilePanelProps } from "../profile/ProfilePanel";
 
 const ProfilePanel = lazyPanel<ProfilePanelProps>(() => import("../profile/ProfilePanel"));
@@ -62,9 +66,10 @@ const ProfilePanel = lazyPanel<ProfilePanelProps>(() => import("../profile/Profi
  * The task owns its conversation (channels.type = 'task'), so the dialog is
  * keyed by the task, not by a message: the bar names the task by its ref, the
  * head holds the title, the description and the properties (Status, Assignee,
- * Source, Created by, Created at; "Earlier discussion" for a pre-v2 task), and
- * the timeline below is the conversation itself — lifecycle lines as compact
- * event rows between the replies — with the thread composer (mentions,
+ * Source, Created by with its time; "Earlier discussion" for a pre-v2 task) and
+ * is the first row of the timeline, as a thread's root is, and the rows after
+ * it are the conversation itself — lifecycle lines as compact event rows
+ * between the replies — with the thread composer (mentions,
  * attachments) at the bottom. ThreadPanel renders that timeline: it is a
  * sub-conversation surface, and a task conversation is one without a parent
  * message (`threadIdentity.parentTaskId`).
@@ -88,8 +93,8 @@ const ProfilePanel = lazyPanel<ProfilePanelProps>(() => import("../profile/Profi
 export default function TaskConversationDialog({ presentation, onClose, page = false, appProfiles = false }: {
   presentation: "modal" | "mobile-modal";
   onClose: () => void;
-  /** A `_blank` task window (ThreadWindowRoute): the content fills the page,
-   *  with no dialog frame; × closes the window. */
+  /** In Activity's or Tasks's detail slot (`TaskContentSlot`): the content fills
+   *  the page with no dialog frame; × closes the slot. */
   page?: boolean;
   /** In Activity's or Search's detail slot (TaskContentSlot): a person opens
    *  the app's profile panel beside it, as in a thread there, not its own. */
@@ -110,6 +115,8 @@ export default function TaskConversationDialog({ presentation, onClose, page = f
   // has a conversation — opening never creates one.
   const canonicalConversationId = task?.conversationChannelId ?? null;
   const joint = task?.channelType === "joint" || channelIsJoint;
+  const [unreadable, setUnreadable] = useState<string | null>(null); // `channelId:id` of a task with nothing to read here
+  const discussion: TaskDiscussionAccess = !task?.readOnlyReason ? "writable" : unreadable === `${task.channelId}:${task.id}` ? "elsewhere" : "readOnly";
   useEffect(() => {
     if (!task || conversationChannelId || !canonicalConversationId) return;
     if (!joint) {
@@ -122,7 +129,12 @@ export default function TaskConversationDialog({ presentation, onClose, page = f
         const local = (data as { conversationChannelId?: unknown } | null)?.conversationChannelId;
         if (!cancelled && typeof local === "string" && local) bindTaskConversationChannel(task.id, local);
       })
-      .catch((err: unknown) => console.error("Failed to resolve the task conversation:", err));
+      .catch((err: unknown) => {
+        // refusal-ok: a 403 is nothing to read here (a historical joint task: its discussion stays on the host server).
+        const response = (err as { response?: { status?: unknown } } | null)?.response;
+        if (response?.status === 403) setUnreadable(`${task.channelId}:${task.id}`);
+        else console.error("Failed to resolve the task conversation:", err);
+      });
     return () => {
       cancelled = true;
     };
@@ -132,9 +144,8 @@ export default function TaskConversationDialog({ presentation, onClose, page = f
   // More menu runs it through this ref (Search in Task).
   const searchCommandRef = useRef<(() => void) | null>(null);
   const mobile = presentation === "mobile-modal";
-  // On a phone the head scrolls away with the conversation; while it is out
-  // of view the bar carries the task's status and pulls the head down over
-  // the messages.
+  // The head scrolls away with the conversation; while it is out of view the
+  // bar carries the task's status and pulls the head down over the messages.
   const [headInView, setHeadInView] = useState(true);
   const [headPanelOpen, setHeadPanelOpen] = useState(false);
   const onHeadInViewChange = useCallback((inView: boolean) => {
@@ -173,6 +184,7 @@ export default function TaskConversationDialog({ presentation, onClose, page = f
           />
           <TaskConversationTimeline
             task={task}
+            discussion={discussion}
             presentation={presentation}
             page={page}
             conversationChannelId={conversationChannelId}
@@ -253,8 +265,8 @@ function TaskConversationLoading({ onClose, mobile }: { onClose: () => void; mob
           </PanelAction>
         ) : null}
         <div className={BAR_NAME_CLASS} aria-hidden="true" data-testid="task-modal-bar-loading">
-          <div className={BAR_REF_CLASS}><SkeletonTextBar className="w-28" /></div>
           <div className={BAR_LABEL_CLASS}><SkeletonTextBar className="w-16" /></div>
+          <div className={BAR_REF_CLASS}><SkeletonTextBar className="w-28" /></div>
         </div>
         {!mobile ? (
           <PanelActions>
@@ -264,8 +276,8 @@ function TaskConversationLoading({ onClose, mobile }: { onClose: () => void; mob
           </PanelActions>
         ) : null}
       </PanelHead>
-      {/* As the loaded head: on a phone it is the conversation's first row, no rule under it. */}
-      <TaskModalHeadSkeleton divider={!mobile} />
+      {/* Matches the loaded head, which is the conversation's first row. */}
+      <TaskModalHeadSkeleton />
     </>
   );
 }
@@ -276,16 +288,16 @@ function TaskConversationLoading({ onClose, mobile }: { onClose: () => void; mob
  * channel manager), the More menu (the thread's rows, in its order: Search in
  * Task, View in Channel, Follow / Unfollow Task), and the way out.
  */
-function TaskConversationBar({ task, conversationChannelId, onClose, onLeave, mobile, searchCommandRef, headInView, headPanelOpen, onHeadPanelOpenChange, onOpenProfile }: {
+export function TaskConversationBar({ task, conversationChannelId, onClose, onLeave, mobile, searchCommandRef, headInView, headPanelOpen, onHeadPanelOpenChange, onOpenProfile }: {
   task: Task;
   conversationChannelId: string | null;
   onClose: () => void;
   onLeave: () => void;
   mobile: boolean;
   searchCommandRef: MutableRefObject<(() => void) | null>;
-  /** Whether the head is on screen (always, off a phone: it stays put there). */
+  /** Whether any of the head (the timeline's first row) is on screen. */
   headInView: boolean;
-  /** The head pulled down over the messages (a phone, once it has scrolled away). */
+  /** The head pulled down over the messages, once it has scrolled away. */
   headPanelOpen: boolean;
   onHeadPanelOpenChange: (open: boolean) => void;
   onOpenProfile: (kind: "agent" | "human", id: string) => void;
@@ -297,11 +309,13 @@ function TaskConversationBar({ task, conversationChannelId, onClose, onLeave, mo
     : null));
   const follow = useTaskConversationFollow(task, conversationChannelId);
   const deleteMenu = useTaskDeleteMenu(task, onClose);
+  const loungeAgentName = useLoungeRefName(task.channelId);
   const ref = formatTaskConversationRef({
     taskNumber: task.taskNumber,
     channelName: task.channelName,
     channelType: task.channelType,
     dmPeerName,
+    loungeAgentName,
   });
   // Search in Task: there is nothing to search before the conversation exists
   // (the row is omitted, as a thread's rows are without their anchor).
@@ -321,11 +335,17 @@ function TaskConversationBar({ task, conversationChannelId, onClose, onLeave, mo
       nav.toChannel(task.channelId);
     }
   }, [nav, onLeave, task.channelId, task.channelType, task.hostMessageId, task.sourceMessageId]);
+  const viewInChannelLabel = formatMessage({ id: "message.threadPanel.viewInChannel" });
+  // The ref's place (`#channel`, `dm:@peer`) and its number after it (`:#7`); a bare `#7` has no place.
+  const placeEnd = ref.lastIndexOf(RAFT_TASK_REF_SEPARATOR);
+  const place = placeEnd > 0 ? ref.slice(0, placeEnd) : null;
   const label = formatMessage({ id: "task.modal.taskWithNumber" }, { taskNumber: task.taskNumber });
-  // The head has scrolled away (a phone): the bar names the task's state, and
-  // selecting it pulls the head down over the messages (Kirby, for artin,
+  // The head has scrolled away: the bar names the task, its title and its state, and selecting
+  // it pulls the head down over the messages (Kirby, for artin,
   // #proj-mobile:75baab6e). Scrolling back up to it lost the reader's place.
-  const summarized = mobile && !headInView;
+  // In every presentation, now that the head scrolls on a desktop too
+  // (stdrc, #wg-task-v2:795535c1).
+  const summarized = !headInView;
   const panelOpen = summarized && headPanelOpen;
   const panelId = useId();
   const summaryRef = useRef<HTMLButtonElement>(null);
@@ -350,9 +370,9 @@ function TaskConversationBar({ task, conversationChannelId, onClose, onLeave, mo
             <ArrowLeft />
           </PanelAction>
         ) : null}
-        {/* One line on a desktop (a 44px head): the label, then the ref after it. */}
+        {/* One line on a desktop (a 44px head): the label, then the ref after it; on a phone the ref over the label.
+            The label comes first in the DOM too, so focus moves in reading order (the ref holds a link). */}
         <div className={BAR_NAME_CLASS}>
-          <div className={BAR_REF_CLASS} data-testid="task-modal-bar-ref">{ref}</div>
           {summarized ? (
             <button
               ref={summaryRef}
@@ -369,6 +389,10 @@ function TaskConversationBar({ task, conversationChannelId, onClose, onLeave, mo
               data-testid="task-modal-bar-summary"
             >
               <span className="shrink-0 text-subhead font-bold" data-testid="task-modal-bar-label">{label}</span>
+              {/* The title too, cut to the room left; the whole of it on hover (cindyz, #wg-task-v2:37dd627b). */}
+              <TruncatedTooltip content={task.title} className="min-w-0 shrink-[100] truncate text-subhead" testId="task-modal-bar-title">
+                {task.title}
+              </TruncatedTooltip>
               <StatusBadge status={task.status} size="sm" className="shrink-0" data-testid="task-modal-bar-status">
                 {formatMessage({ id: TASK_STATUS_UI[task.status]?.labelId ?? "task.status.todo" })}
               </StatusBadge>
@@ -381,20 +405,35 @@ function TaskConversationBar({ task, conversationChannelId, onClose, onLeave, mo
           ) : (
             <div className={BAR_LABEL_CLASS} data-testid="task-modal-bar-label">{label}</div>
           )}
+          {/* The place does what View in Channel does, as a thread head's channel name: a link (a button, which a
+              line's ellipsis can't cut into) that underlines on hover only, ellipsizing itself where it is all there
+              is room for; the number after it in what is left. */}
+          <div className={`${BAR_REF_CLASS} flex`} data-testid="task-modal-bar-ref">
+            {place ? (
+              <>
+                <Tooltip content={viewInChannelLabel}>
+                  <TextLink onClick={viewInChannel} className="max-w-full shrink-0 truncate" data-testid="task-modal-bar-channel-link">
+                    {place}
+                  </TextLink>
+                </Tooltip>
+                <span className="min-w-0 overflow-hidden text-ellipsis whitespace-pre">{ref.slice(placeEnd)}</span>
+              </>
+            ) : ref}
+          </div>
         </div>
         <PanelActions>
           {conversationChannelId && <ThreadAgentFollowers threadChannelId={conversationChannelId} variant="header" subject="task" onOpenProfile={onOpenProfile}
             folded={foldedFollowers} />}
           <ThreadOverflowMenu
             subject="task"
-            leadingItems={hasFollowers && !followersShown ? (
-              <DropdownMenuItem onClick={openFollowers} data-testid="task-overflow-followers">{formatMessage({ id: "thread.followers.title" })}</DropdownMenuItem>
+            foldedItems={hasFollowers && !followersShown ? (
+              <DropdownMenuItem onClick={openFollowers} data-testid="task-overflow-followers"><Users />{formatMessage({ id: "thread.followers.title" })}</DropdownMenuItem>
             ) : undefined}
             threadChannelId={conversationChannelId}
             parentMessageId={null}
             follow={follow}
             onSearch={conversationChannelId ? search : undefined}
-            viewInChannelLabel={formatMessage({ id: "message.threadPanel.viewInChannel" })}
+            viewInChannelLabel={viewInChannelLabel}
             onViewInChannel={viewInChannel}
             trailingItems={deleteMenu.menuItems}
           />
@@ -416,7 +455,7 @@ function TaskConversationBar({ task, conversationChannelId, onClose, onLeave, mo
   );
 }
 
-/** The assignee in the phone bar's summary: the avatar, named for screen
+/** The assignee in the bar's summary: the avatar, named for screen
  *  readers, and the name beside it only where the bar has room for it whole
  *  (Kirby: a cut name says less than the face). */
 function TaskBarAssignee({ task }: { task: Task }) {
@@ -483,8 +522,8 @@ export function useTaskConversationFollow(task: Task, conversationChannelId: str
 }
 
 /** The task's head (title, description, properties, History) with the
- *  dialog's own property rows. One component wherever it shows: above the
- *  conversation, as its first row on a phone, and pulled down from the bar. */
+ *  dialog's own property rows. One component wherever it shows: as the
+ *  conversation's first row, and pulled down from the bar. */
 function TaskConversationHead({ task, onLeave, divider, onOpenProfile }: {
   task: Task;
   onLeave: () => void;
@@ -493,12 +532,10 @@ function TaskConversationHead({ task, onLeave, divider, onOpenProfile }: {
 }) {
   const propertyRows = useMemo(() => ({
     sourceRow: <TaskSourceProperty task={task} onLeave={onLeave} />,
-    trailingRows: (
-      <>
-        <TaskCreatedAtProperty task={task} />
-        <TaskEarlierDiscussionProperty task={task} onLeave={onLeave} />
-      </>
-    ),
+    // Created at rides on Created by (its tooltip): a row of its own took
+    // reading room from the conversation (cindyz, #wg-task-v2:37dd627b).
+    trailingRows: <TaskEarlierDiscussionProperty task={task} onLeave={onLeave} />,
+    createdAt: task.createdAt || undefined,
   }), [onLeave, task]);
   return (
     <Suspense fallback={null}>
@@ -507,8 +544,10 @@ function TaskConversationHead({ task, onLeave, divider, onOpenProfile }: {
   );
 }
 
-function TaskConversationTimeline({ task, presentation, page, conversationChannelId, focusedMessageId, focusNonce, onLeave, appProfiles, searchCommandRef, onHeadInViewChange, onMessagesScrollStart, onOpenProfile }: {
+function TaskConversationTimeline({ task, discussion, presentation, page, conversationChannelId, focusedMessageId, focusNonce, onLeave, appProfiles, searchCommandRef, onHeadInViewChange, onMessagesScrollStart, onOpenProfile }: {
   task: Task;
+  /** What this server may do with the task's discussion (TaskConversationReadOnly). */
+  discussion: TaskDiscussionAccess;
   presentation: "modal" | "mobile-modal";
   page: boolean;
   /** The messages open the app's profile panel themselves (MessageItem's own way). */
@@ -525,7 +564,6 @@ function TaskConversationTimeline({ task, presentation, page, conversationChanne
   /** An avatar, a sender's name or a mention in the conversation. */
   onOpenProfile: (kind: "agent" | "human", id: string) => void;
 }) {
-  const { formatMessage } = useIntl();
   const identity = useMemo(() => ({
     parentMessageId: null,
     parentTaskId: task.id,
@@ -534,66 +572,39 @@ function TaskConversationTimeline({ task, presentation, page, conversationChanne
     focusedMessageId,
     focusNonce,
   }), [conversationChannelId, focusedMessageId, focusNonce, task.channelId, task.id]);
-  // On a phone the head is the first row of the conversation and scrolls away
-  // with it (Artea, #wg-task-v2 task #7): pinned, it left the replies a sliver
-  // of the screen. The bar keeps the task's status while it is out of view.
-  // As a row it has no rule under it: the first message follows it as the
-  // messages follow one another (Kirby).
-  const scrollsWithTimeline = presentation === "mobile-modal" && !page;
-  const headContent = <TaskConversationHead task={task} onLeave={onLeave} divider={!scrollsWithTimeline} onOpenProfile={onOpenProfile} />;
-  // Elsewhere the head (title, description, properties) stays put above the
-  // conversation: only the timeline scrolls, so what the task is and what
-  // state it is in are in view however far the discussion runs. A head taller
-  // than its share (a long description unfolded, History open) scrolls inside
-  // itself instead of pushing the conversation away.
-  const head = scrollsWithTimeline ? null : (
-    <ScrollArea
-      role="region"
-      aria-label={formatMessage({ id: "task.modal.taskWithNumber" }, { taskNumber: task.taskNumber })}
-      overscroll="contain"
-      className="max-h-[45%] shrink-0"
-      data-testid="task-conversation-head"
-    >
-      {headContent}
-    </ScrollArea>
+  // The head is the first row of the conversation and scrolls away with it,
+  // as a thread's root message does: first on a phone (Artea, #wg-task-v2
+  // task #7: pinned, it left the replies a sliver of the screen), then on a
+  // desktop and in a task window too (stdrc, #wg-task-v2:795535c1). The bar
+  // keeps the task's status while the head is out of view. The rule
+  // under it is the hairline under a thread's root (stdrc, same message).
+  const parentSlot = (
+    <TaskHeadInView onChange={onHeadInViewChange}>
+      <TaskConversationHead task={task} onLeave={onLeave} divider onOpenProfile={onOpenProfile} />
+    </TaskHeadInView>
   );
-  const parentSlot = scrollsWithTimeline ? (
-    <TaskHeadInView onChange={onHeadInViewChange}>{headContent}</TaskHeadInView>
-  ) : undefined;
-  // A pre-v2 task's earlier discussion is its message's replies (linked from
-  // the properties); its own conversation starts with the first message here.
-  const emptyState = (
-    <EmptyState
-      className="flex flex-1 flex-col items-center justify-center p-6"
-      icon={<ThreadIcon width={36} height={36} />}
-      title={formatMessage({ id: "task.conversation.emptyTitle" })}
-      description={task.hostMessageId ? formatMessage({ id: "task.conversation.emptyBody" }) : undefined}
-      data-testid="task-conversation-empty"
-    />
-  );
+  const emptyState = <TaskConversationEmptyState task={task} access={discussion} />;
   return (
-    <>
-      {head}
-      <div
-        className="flex min-h-0 flex-1 flex-col"
-        data-testid="task-conversation-timeline"
-        onWheel={onMessagesScrollStart}
-        onTouchMove={onMessagesScrollStart}
-      >
-        <ThreadPanel
-          key={task.id}
-          presentation={presentation}
-          mobilePage={page}
-          threadIdentity={identity}
-          hideHeader
-          hideParentMessage
-          emptyState={emptyState}
-          searchCommandRef={searchCommandRef}
-          parentSlot={parentSlot}
-          onOpenProfile={appProfiles ? undefined : onOpenProfile}
-        />
-      </div>
-    </>
+    <div
+      className="flex min-h-0 flex-1 flex-col"
+      data-testid="task-conversation-timeline"
+      onWheel={onMessagesScrollStart}
+      onTouchMove={onMessagesScrollStart}
+    >
+      <ThreadPanel
+        key={task.id}
+        presentation={presentation}
+        mobilePage={page}
+        threadIdentity={identity}
+        hideHeader
+        hideParentMessage
+        emptyState={emptyState}
+        readOnlyComposerNotice={discussion === "writable" ? undefined : <TaskReadOnlyDiscussionNotice />}
+        searchCommandRef={searchCommandRef}
+        parentSlot={parentSlot}
+        onOpenProfile={appProfiles ? undefined : onOpenProfile}
+      />
+    </div>
   );
 }
 
@@ -675,7 +686,7 @@ function TaskSourceProperty({ task, onLeave }: { task: Task; onLeave: () => void
     ? resolveMessageSenderMemberFromList(source, members, currentUser) ?? null
     : null;
   const sender = agent?.displayName || agent?.name || member?.displayName || member?.name || source?.senderDisplayName || source?.senderName || "";
-  const preview = source?.content?.split("\n").find((line) => line.trim())?.trim() ?? "";
+  const preview = extractQuoteReplyPreviewText(source?.content ?? "").split("\n").find((line) => line.trim())?.trim() ?? "";
   return (
     <PropertyRow label={formatMessage({ id: "task.source.label" })} testId="task-modal-source">
       <button
@@ -711,17 +722,6 @@ function TaskSourceProperty({ task, onLeave }: { task: Task; onLeave: () => void
         ) : null}
         <ArrowRight aria-hidden className="size-3.5 shrink-0 self-center text-foreground-hint" />
       </button>
-    </PropertyRow>
-  );
-}
-
-function TaskCreatedAtProperty({ task }: { task: Task }) {
-  const { formatMessage } = useIntl();
-  const { formatMediumDateTime24 } = useTimeFormatter();
-  if (!task.createdAt) return null;
-  return (
-    <PropertyRow label={formatMessage({ id: "task.properties.createdAt" })} testId="task-modal-created-at">
-      <time dateTime={task.createdAt} className="font-mono text-mono-meta">{formatMediumDateTime24(task.createdAt)}</time>
     </PropertyRow>
   );
 }

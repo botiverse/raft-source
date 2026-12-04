@@ -22,8 +22,14 @@
 // (editChannelMetadata), so a refused set never leaves an artifact behind for
 // nothing; a set the Server still refuses after the push says so, with the
 // command that sets it later.
+//
+// In the continuation pilot (continuations_pilot_v0, Claude), the Server's
+// hold (409 UNSEEN_CHANGES with every comment shown, or SETTLED) and the
+// no-page hold ask instead of asking for the same command again, and "push as
+// is" first checks the directory is still the change set it asked about
+// (_pushContinuation.ts).
 
-import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 
 import type { Command } from "commander";
@@ -32,33 +38,23 @@ import {
   AGENT_API_ARTIFACT_MAX_TEXT_FILE_BYTES,
   artifactFileType,
   artifactPageManualHint,
-  artifactsFile,
-  artifactsPublish,
-  artifactsRead,
-  artifactUploadFailure,
-  buildAgentApiRawRoutePath,
   formatArtifactError,
+  parseDmAnnouncementTarget,
 } from "@botiverse/raft-shared/src/agentCliSurface";
 
-import { createAgentApiContractSurfaceClient, createAgentApiSurfaceClient } from "../../agentApiPath";
+import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { commandLineOf } from "../../core/commandLine";
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
 import { CliError } from "../../core/errors";
-import { adoptCliReplyText, writeText } from "../../core/renderer";
-import { heldOnceStore } from "./_heldOnceStore";
-import { fileTarget, readDirState, scanDir, sha256Of, writeDirState, writeFileUnder } from "./_dir";
-import { formatArtifactNothingToPublish, formatArtifactPublished } from "./_format";
-import { artifactCliError, splitArgs } from "./_shared";
+import { writeText } from "../../core/renderer";
+import { fileTarget, readDirState, scanDir, sha256Of } from "./_dir";
+import { formatArtifactNothingToPublish } from "./_format";
+import { PUBLISH_RATE_LIMITED_LEFT_BEHIND, runArtifactPush, type ArtifactPushArgs } from "./_pushContinuation";
+import { splitArgs } from "./_shared";
+import { shellQuoteArg } from "../message/_card";
 import { parseRegularChannelTarget } from "../channel/leave";
 import { CHANNEL_ANNOUNCEMENT_TARGET_INVALID } from "../channel/update";
-
-/**
- * A push refused over the agent's rate limit, before or between its file
- * uploads (Sage): nothing is pushed, and the files already uploaded stay
- * (content-addressed: the next run skips them).
- */
-const PUBLISH_RATE_LIMITED_LEFT_BEHIND = "Nothing was pushed yet; files already sent are kept and won't be sent again.";
 
 interface PublishOpts {
   dir?: string;
@@ -90,7 +86,7 @@ export const artifactPublishCommand = defineCommand(
       { flags: "--label <text>", description: "A short name for this version (up to 60 characters)" },
       { flags: "--delete <path>", description: "Remove this file from the artifact and the directory (repeat for each file); files missing locally are kept otherwise", parse: collect },
       { flags: "--include-hidden", description: "Also push new hidden files (.name); they are left out by default" },
-      { flags: "--announcement", description: "Also make the new artifact the announcement of the --target channel, replacing any other (a channel admin of it or a server owner/admin only; on a joint channel, the host server's)" },
+      { flags: "--announcement", description: "Also make the new artifact the announcement of the --target channel or DM, replacing any other (in a channel, a channel admin or server owner/admin only, on the host server for a joint channel; in a DM, either participant)" },
     ],
     helpAfter: "\nAn HTML page can ask Raft to open its comment box with an answer filled in (decision buttons), copy text and open links; what it can call and what the sandbox blocks:\n"
       + `  ${artifactPageManualHint()}\n`,
@@ -126,13 +122,14 @@ export const artifactPublishCommand = defineCommand(
     if (opts.announcement && state) {
       throw new CliError({
         code: "INVALID_ARG",
-        message: `--announcement is only for a new artifact pushed into a channel with --target; ${dir} holds ${state.artifact}.`,
-        suggestedNextAction: `Push without it, then make it the announcement: raft channel update --target "#<channel>" --announcement ${state.artifact}`,
+        message: `--announcement is only for a new artifact pushed into a channel or DM with --target; ${dir} holds ${state.artifact}.`,
+        suggestedNextAction: `Push without it, then make it the announcement: raft channel update --target "<#channel or dm:@peer>" --announcement ${state.artifact}`,
       });
     }
     const channelAnnouncementChannelName = opts.announcement ? parseRegularChannelTarget(opts.target ?? "") : null;
-    if (opts.announcement && !channelAnnouncementChannelName) {
-      throw new CliError({ code: "INVALID_TARGET", message: CHANNEL_ANNOUNCEMENT_TARGET_INVALID, suggestedNextAction: "Push it without --announcement, or push it into a channel: --target '#channel-name'." });
+    const channelAnnouncementDmTarget = opts.announcement && !channelAnnouncementChannelName ? parseDmAnnouncementTarget(opts.target ?? "") : null;
+    if (opts.announcement && !channelAnnouncementChannelName && !channelAnnouncementDmTarget) {
+      throw new CliError({ code: "INVALID_TARGET", message: CHANNEL_ANNOUNCEMENT_TARGET_INVALID, suggestedNextAction: "Push it without --announcement, or push it into a channel ('#channel-name') or DM ('dm:@peer')." });
     }
 
     const scan = scanDir(dir, state ? Object.keys(state.files) : [], opts.includeHidden === true);
@@ -161,94 +158,44 @@ export const artifactPublishCommand = defineCommand(
 
     const agentContext = ctx.loadAgentContext();
     const client = ctx.createApiClient(agentContext);
-    const api = createAgentApiContractSurfaceClient(client);
     const channelAnnouncementTarget = channelAnnouncementChannelName ? await channelAnnouncementChannelFor(client, channelAnnouncementChannelName) : null;
-    const upload = async (sha256: string, bytes: Uint8Array) => {
-      const path = buildAgentApiRawRoutePath("artifactUpload", { params: { sha256 } }) as string;
-      const res = await client.requestRawBody("PUT", path, bytes);
-      return res.ok ? { ok: true as const } : { ok: false as const, failure: artifactUploadFailure(res.status, res.errorBody ?? { error: res.error, code: res.errorCode }, "cli", dir) };
-    };
+    if (channelAnnouncementDmTarget) await channelAnnouncementDmPreflight(client, channelAnnouncementDmTarget);
 
-    const outcome = await artifactsPublish(api, {
+    // Held in the continuation pilot (the Server's hold, or a new artifact with no page): a question (_pushContinuation.ts).
+    const push: ArtifactPushArgs = {
+      dir,
+      absDir: resolve(dir),
       ...(state ? { artifact: state.artifact, base: state.version } : { target: opts.target }),
       ...(opts.title === undefined ? {} : { title: opts.title }),
       ...(opts.description === undefined ? {} : { description: opts.description }),
       ...(opts.entry === undefined ? {} : { entry: opts.entry }),
       ...(opts.note === undefined ? {} : { note: opts.note }),
       ...(opts.label === undefined ? {} : { label: opts.label }),
-      files: sent,
-      ...(deletes.length === 0 ? {} : { delete: deletes }),
-    }, {
-      upload,
-      dir,
-      // A new artifact with no page is held once; the hold is kept in this agent's ledger, keyed with the absolute directory.
-      ...(state ? {} : { pageHold: {
-        store: heldOnceStore(agentContext.agentId, "artifact_push_no_page", ctx.env),
-        dir: resolve(dir),
-        ...(ctx.now ? { now: ctx.now } : {}),
-      } }),
-    });
-    if (!outcome.ok) throw artifactCliError(outcome, commandLineOf(args), PUBLISH_RATE_LIMITED_LEFT_BEHIND);
-
-    // Pushed. From here on nothing throws: the base moves to the new version and the directory follows it.
-    const published = outcome.data;
-    const id = published.artifact.id;
-    const number = published.version.number;
-    const files: Record<string, string> = { ...(state?.files ?? {}) };
-    for (const { path, bytes } of sent) files[path] = sha256Of(bytes);
-    for (const path of deletes) {
-      delete files[path];
-      rmSync(fileTarget(dir, path), { force: true });
-    }
-    const updated: string[] = [];
-    const removed: string[] = [];
-    const notUpdated: string[] = [];
-    const merged = published.version.merged.flatMap((m) => (m.path === null ? [] : [m.path]));
-    if (merged.length > 0) {
-      const now = await artifactsRead(api, { artifact: id, version: number });
-      const inVersion = now.ok && now.data.version ? new Set(now.data.version.files.map((f) => f.path)) : null;
-      for (const path of merged) {
-        if (inVersion && !inVersion.has(path)) {
-          rmSync(fileTarget(dir, path), { force: true });
-          delete files[path];
-          removed.push(path);
-          continue;
-        }
-        const got = inVersion ? await artifactsFile(api, { artifact: id, path, version: number }) : null;
-        if (got?.ok) {
-          writeFileUnder(dir, path, got.data.bytes);
-          files[path] = sha256Of(got.data.bytes);
-          updated.push(path);
-        } else {
-          notUpdated.push(path);
-        }
-      }
-    }
-    writeDirState(dir, { artifact: id, title: published.artifact.title, version: number, files });
-    writeText(ctx.io, formatArtifactPublished(published, {
-      dir,
-      ...(state || opts.target === undefined ? {} : { target: opts.target }),
-      updated,
-      removed,
-      notUpdated,
-      notDeleted: notDeleted.filter((path) => !merged.includes(path)),
-      skipped: scan.skipped,
-      links: scan.links,
-    }));
-    if (channelAnnouncementTarget) {
-      const target = `#${channelAnnouncementTarget.name}`;
-      const set = await createAgentApiSurfaceClient(client).channels.update({ channelId: channelAnnouncementTarget.id as never }, { announcement: id });
-      if (!set.ok) {
-        throw new CliError({
-          code: set.status >= 500 ? "SERVER_5XX" : "CHANNEL_ANNOUNCEMENT_NOT_SET",
-          message: `Pushed ${id}, but it is not the announcement of ${target}: ${set.error ?? `HTTP ${set.status}`}`,
-          suggestedNextAction: set.suggestedNextAction ?? `Set it once that is fixed: raft channel update --target "${target}" --announcement ${id}`,
-        });
-      }
-      writeText(ctx.io, adoptCliReplyText(`It is now the announcement of ${target}.\n`));
-    }
+      delete: deletes,
+      includeHidden: opts.includeHidden === true,
+      files: sent.map(({ path, bytes }) => ({ path, sha256: sha256Of(bytes) })),
+      ...(channelAnnouncementTarget ? { announcement: { channel: channelAnnouncementTarget } } : channelAnnouncementDmTarget ? { announcement: { dm: channelAnnouncementDmTarget } } : {}),
+      rerun: pushRerunLine(dir, opts),
+    };
+    await runArtifactPush(ctx, agentContext, push, sent, { skipped: scan.skipped, links: scan.links, notDeleted, stateFiles: state?.files ?? {} }, commandLineOf(args), PUBLISH_RATE_LIMITED_LEFT_BEHIND);
   },
 );
+
+/** `raft artifact push` again, as given (the line an expired question gives). */
+function pushRerunLine(dir: string, opts: PublishOpts): string {
+  const words = ["raft artifact push", shellQuoteArg(dir)];
+  const flag = (name: string, value: string | undefined) => { if (value !== undefined) words.push(`${name} ${shellQuoteArg(value)}`); };
+  flag("--target", opts.target);
+  flag("--title", opts.title);
+  flag("--description", opts.description);
+  flag("--entry", opts.entry);
+  flag("--note", opts.note);
+  flag("--label", opts.label);
+  for (const path of opts.delete ?? []) flag("--delete", path);
+  if (opts.includeHidden) words.push("--include-hidden");
+  if (opts.announcement) words.push("--announcement");
+  return words.join(" ");
+}
 
 /**
  * The channel --announcement names, from the server inventory, once it is
@@ -281,6 +228,24 @@ async function channelAnnouncementChannelFor(client: Parameters<typeof createAge
     });
   }
   return { id: channel.id, name: channel.name };
+}
+
+/**
+ * Before pushing a new artifact into a DM with `--announcement`: when the
+ * server inventory lists any channel and none carries `announcement`, the
+ * server's announcement flag is off, so refuse before storing anything.
+ */
+async function channelAnnouncementDmPreflight(client: Parameters<typeof createAgentApiSurfaceClient>[0], dmTarget: string): Promise<void> {
+  const info = await createAgentApiSurfaceClient(client).server.info();
+  if (!info.ok) return;
+  const channels = info.data?.channels ?? [];
+  if (channels.length > 0 && !("announcement" in channels[0]!)) {
+    throw new CliError({
+      code: "CHANNEL_ANNOUNCEMENT_DISABLED",
+      message: "Channel announcements are not turned on for this server. Nothing was pushed.",
+      suggestedNextAction: `Push it without --announcement and post a message in ${dmTarget} pointing to it.`,
+    });
+  }
 }
 
 export function registerArtifactPublishCommand(parent: Command, runtimeOptions?: CommandRuntimeOptions): void {

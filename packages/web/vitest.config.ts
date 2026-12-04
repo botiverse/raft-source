@@ -2,10 +2,11 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 import { forkHeapExecArgv, isCi, localMaxWorkers, runRecordPlugin } from "../../scripts/vitest/localRunLimits";
-import { holdTestSlotForThisRun } from "../../scripts/vitest/testSlot";
+import { holdTestSlotForThisRun, runsOnce } from "../../scripts/vitest/testSlot";
 import { useDevRunEnv } from "../../scripts/dev/raftdev-cache";
 import { defaultTestIncludes } from "./scripts/testLocations";
 import { reactCompilerPlugins } from "./scripts/reactCompilerSwitch";
+import { sharedDepsOptimizer } from "./scripts/sharedDepsOptimizer";
 
 // Dev trace (scripts/vitest/devTraceReporter.ts): loaded lazily so that a
 // problem in it can never stop this config from loading.
@@ -52,6 +53,8 @@ const runRecord = runRecordPlugin({ packageName: "@botiverse/raft-web", dom, wor
 const domSetup = resolve(webRoot, "tests/helpers/domSetup.ts");
 const timersReset = resolve(webRoot, "tests/helpers/realTimersAfterEach.ts");
 const localeCatalogs = resolve(webRoot, "tests/helpers/registerLocaleCatalogs.ts");
+// Writes the locale catalogs to one JSON file per run for registerLocaleCatalogs.ts.
+const localeCatalogsGlobalSetup = resolve(webRoot, "tests/helpers/localeCatalogsGlobalSetup.ts");
 const privacyModeOff = resolve(webRoot, "tests/helpers/privacyModeOff.ts");
 // The Artifacts fake data source answers in tests: artifactSource.ts imports
 // a slot that is null in every build, and only the tests point it at the fake.
@@ -82,6 +85,7 @@ export default defineConfig({
     globals: true,
     environment: "node",
     include: testIncludes(),
+    globalSetup: [localeCatalogsGlobalSetup],
     setupFiles: dom
       ? [resolve(webRoot, "tests/helpers/compileCacheSetup.ts"), timersReset, localeCatalogs, privacyModeOff, domSetup]
       : [timersReset, localeCatalogs, privacyModeOff],
@@ -89,6 +93,13 @@ export default defineConfig({
     restoreMocks: true,
     pool: "forks",
     isolate: true,
+    // @botiverse/raft-shared pre-bundled once per run; off in watch mode
+    // (scripts/sharedDepsOptimizer.ts, which says how vi.mock is affected).
+    deps: sharedDepsOptimizer({ webRoot, watching: !runsOnce() }),
+    // CodeMirror's packages share one @codemirror/state by identity (instanceof
+    // checks): run them all through Vite, never half of them as Node's own
+    // imports, or a test sees two copies (the live Markdown editor, #triage:#671).
+    server: { deps: { inline: [/@codemirror\//] } },
     execArgv: forkHeapExecArgv(),
     // DOM teardown can log while Vitest 5 closes its console RPC (#11153).
     // Keep stdout/stderr visible through the fork's native streams instead;

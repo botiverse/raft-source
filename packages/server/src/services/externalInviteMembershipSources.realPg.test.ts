@@ -12,7 +12,7 @@ import { getDb } from "../db/index";
 import * as schema from "../db/schema";
 import { channelExternalInvites, channelServerConnectRequests, jointChannelAdmissions, jointChannelMembers, jointChannelServers, serverMembers, servers } from "../db/schema";
 import { openTestApp as startTestApp } from "../test/integration/app";
-import { captureEmails, enableExternalChannelsFlag, seedUser as seedFixtureUser, sha256 } from "../test/externalInviteFixture";
+import { captureEmails, seedUser as seedFixtureUser, sha256 } from "../test/externalInviteFixture";
 import { acceptJointChannelInvite, createChannel, inviteServerToJointChannel, removeHuman } from "./channelService";
 import { runChannelConversionJob, startChannelToJointConversion } from "./channelConversionService";
 import {
@@ -93,7 +93,6 @@ async function seedHost() {
   const owner = await seedUser("race-host-owner");
   const server = await createServer("Race Host", `race-host-${randomBytes(4).toString("hex")}`, owner.id);
   await getDb().update(servers).set({ plan: "pro" }).where(eq(servers.id, server.id));
-  await enableExternalChannelsFlag(server.id);
   const room = () => createChannel(server.id, `race-room-${randomBytes(4).toString("hex")}`, undefined, "private", { type: "user", id: owner.id });
   return { owner, server, room };
 }

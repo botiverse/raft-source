@@ -4,6 +4,7 @@ import {
   classifyScopeDbAppendFailure,
   currentTimeMs,
   encodeTraceEventRowV2AppendRecord,
+  sanitizeTraceContentSafetyAttrs,
   TRACE_EVENT_ROW_V2_SCHEMA_RECHECK_MS,
   traceEventRowV2SchemaCheckSkipReason,
   type TraceEventRowV2SchemaCheckSkipReason,
@@ -138,12 +139,29 @@ export class ScopeDbTraceEventSink implements TraceSink {
   }
 
   recordEvent(record: TraceEventRecord): void {
-    this.enqueue(traceEventRowForRecord(record, this.resource));
+    const spanAttrs = sanitizeTraceContentSafetyAttrs(record.span.attrs);
+    const eventAttrs = sanitizeTraceContentSafetyAttrs(record.event.attrs);
+    const sanitized: TraceEventRecord = spanAttrs === record.span.attrs && eventAttrs === record.event.attrs
+      ? record
+      : {
+        ...record,
+        span: spanAttrs === record.span.attrs
+          ? record.span
+          : { ...record.span, ...(spanAttrs ? { attrs: spanAttrs } : { attrs: undefined }) },
+        event: eventAttrs === record.event.attrs
+          ? record.event
+          : { ...record.event, ...(eventAttrs ? { attrs: eventAttrs } : { attrs: undefined }) },
+      };
+    this.enqueue(traceEventRowForRecord(sanitized, this.resource));
     this.afterEnqueue();
   }
 
   recordSpanFact(record: TraceSpanFactRecord): void {
-    this.enqueue(traceSpanFactRowForSpan(record.span, this.resource));
+    const spanAttrs = sanitizeTraceContentSafetyAttrs(record.span.attrs);
+    const sanitizedSpan: CompletedTraceSpan = spanAttrs === record.span.attrs
+      ? record.span
+      : { ...record.span, ...(spanAttrs ? { attrs: spanAttrs } : { attrs: undefined }) };
+    this.enqueue(traceSpanFactRowForSpan(sanitizedSpan, this.resource));
     this.afterEnqueue();
   }
 

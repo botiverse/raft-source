@@ -20,6 +20,7 @@ import { eq } from "drizzle-orm";
 import { getDb } from "../db/index";
 import { agents, machines, serverMembers, servers, users } from "../db/schema";
 import { referenceAgentInboxChain } from "../test/agentInboxChainReference";
+import { seedRunningConnection } from "../test/machineConnectionFixture";
 import { AgentOrchestrator } from "./agentOrchestrator";
 import { repeatedWakeExclusion, resetRepeatedWakeStoreForTests, setRepeatedWakeExclusion } from "./agentRepeatedWakeStore";
 import * as channelService from "./channelService";
@@ -83,23 +84,7 @@ async function seed(suffix: string, status: "inactive" | "active" = "inactive") 
 }
 
 function bindMachine(orchestrator: AgentOrchestrator, machineId: string, serverId: string): void {
-  (orchestrator as any).machineConnections.set(machineId, {
-    ws: { readyState: 1, send: () => {} },
-    machineId,
-    serverId,
-    principalKind: "computer",
-    connectionEpochId: `epoch-${machineId}`,
-    heartbeatTimer: null,
-    runtimeAccountUsageTimer: null,
-    lastPong: Date.now(),
-    lastIngressAt: Date.now(),
-    daemonVersion: "1.0.42",
-    capabilities: new Set<string>(),
-    runtimes: ["kimi-sdk"],
-    migrationTransport: null,
-    shutdownIntent: null,
-    computerVersion: "1.0.42",
-  });
+  seedRunningConnection(orchestrator, machineId, serverId, { ws: { readyState: 1, send: () => {} }, runtimes: ["kimi-sdk"] });
 }
 
 function carried(start: Extract<ServerToMachineMessage, { type: "agent:start" }>): string[] {
@@ -194,3 +179,131 @@ for (const enforced of [false, true]) {
     }
   });
 }
+
+type GuardTestOrchestrator = {
+  getCachedAgent(agentId: string): Promise<unknown>;
+  noteRepeatedWakeFrameSent(msg: ServerToMachineMessage): void;
+  observeRepeatedWakeActivity(
+    agent: unknown,
+    machineId: string,
+    daemonVersion: string | null | undefined,
+    activity: "working" | "thinking" | "online",
+    detailKind: string,
+    atMs: number,
+  ): void;
+  pendingReminderWakeStarts: Map<string, number>;
+};
+
+test("#62: accepted reminder.fire_request.result (fired: true) skips woken turns, while fired: false does not", async ({ db: _db }) => {
+  const { machine, server, agent } = await seed("reminder-frame", "active");
+  await createFeatureFlag({ key: AGENT_REPEATED_WAKE_GUARD_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
+  const orchestrator = new CapturingOrchestrator();
+  const guardHost = orchestrator as unknown as GuardTestOrchestrator;
+  try {
+    bindMachine(orchestrator, machine.id, server.id);
+    const cached = await guardHost.getCachedAgent(agent.id);
+    assert.ok(cached);
+    let now = 10_000;
+    for (let i = 0; i < 15; i += 1) {
+      guardHost.noteRepeatedWakeFrameSent({
+        type: "reminder.fire_request.result",
+        agentId: agent.id,
+        reminderId: `rem-${i}`,
+        version: 1,
+        requestId: `req-${i}`,
+        outcome: "accepted",
+        fired: true,
+        catchup: false,
+      });
+      now += 5_000;
+      guardHost.observeRepeatedWakeActivity(cached, machine.id, "1.25.15", "working", "model_request_started", now);
+      now += 10_000;
+      guardHost.observeRepeatedWakeActivity(cached, machine.id, "1.25.15", "online", "idle", now);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(orchestrator.sent.filter((msg) => msg.type === "agent:stop").length, 0, "fired: true reminder turns spanning >= 2 min must never trip the guard");
+
+    // fired: false does NOT arm reminder skip, so 10 consecutive empty turns spanning >= 2 min still trip.
+    for (let i = 0; i < 10; i += 1) {
+      guardHost.noteRepeatedWakeFrameSent({
+        type: "reminder.fire_request.result",
+        agentId: agent.id,
+        reminderId: `nofire-${i}`,
+        version: 1,
+        requestId: `req-nofire-${i}`,
+        outcome: "accepted",
+        fired: false,
+        catchup: false,
+      });
+      now += 5_000;
+      guardHost.observeRepeatedWakeActivity(cached, machine.id, "1.25.15", "working", "model_request_started", now);
+      now += 10_000;
+      guardHost.observeRepeatedWakeActivity(cached, machine.id, "1.25.15", "online", "idle", now);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(orchestrator.sent.filter((msg) => msg.type === "agent:stop").length, 1, "fired: false must not suppress loop detection");
+  } finally {
+    await orchestrator.shutdown();
+  }
+});
+
+test("#62: system.reminder agent:wake:request with empty resumeMessages preserves an active streak and skips the reminder turn", async ({ db: _db }) => {
+  const { machine, server, agent, dm, message } = await seed("reminder-wake-req", "active");
+  await createFeatureFlag({ key: AGENT_REPEATED_WAKE_GUARD_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
+  const orchestrator = new CapturingOrchestrator();
+  const guardHost = orchestrator as unknown as GuardTestOrchestrator;
+  try {
+    bindMachine(orchestrator, machine.id, server.id);
+    const cached = await guardHost.getCachedAgent(agent.id);
+    assert.ok(cached);
+    let now = 20_000;
+    guardHost.noteRepeatedWakeFrameSent({
+      type: "agent:deliver",
+      agentId: agent.id,
+      seq: 1,
+      message: {
+        channel_id: dm.id,
+        channel_name: "Loop Owner",
+        channel_type: "dm",
+        sender_id: "u1",
+        sender_name: "Loop Owner",
+        sender_type: "human",
+        content: "hi",
+        timestamp: new Date(now).toISOString(),
+        message_id: message.id,
+      },
+    });
+    // Build a 9-turn streak spanning >= 2 min (1 below threshold 10).
+    for (let i = 0; i < 9; i += 1) {
+      now += 5_000;
+      guardHost.observeRepeatedWakeActivity(cached, machine.id, "1.25.15", "working", "model_request_started", now);
+      now += 10_000;
+      guardHost.observeRepeatedWakeActivity(cached, machine.id, "1.25.15", "online", "idle", now);
+    }
+    // Simulate in-flight system.reminder wake start with empty resumeMessages: must neither reset nor trip.
+    guardHost.pendingReminderWakeStarts.set(agent.id, 1);
+    guardHost.noteRepeatedWakeFrameSent({
+      type: "agent:start",
+      agentId: agent.id,
+      config: {} as never,
+      resumeMessages: [],
+    });
+    guardHost.pendingReminderWakeStarts.delete(agent.id);
+    now += 5_000;
+    guardHost.observeRepeatedWakeActivity(cached, machine.id, "1.25.15", "working", "model_request_started", now);
+    now += 10_000;
+    guardHost.observeRepeatedWakeActivity(cached, machine.id, "1.25.15", "online", "idle", now);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(orchestrator.sent.filter((msg) => msg.type === "agent:stop").length, 0, "reminder turn itself must not trip");
+
+    // 10th real loop turn immediately trips (streak was NOT reset by the empty reminder start).
+    now += 5_000;
+    guardHost.observeRepeatedWakeActivity(cached, machine.id, "1.25.15", "working", "model_request_started", now);
+    now += 10_000;
+    guardHost.observeRepeatedWakeActivity(cached, machine.id, "1.25.15", "online", "idle", now);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(orchestrator.sent.filter((msg) => msg.type === "agent:stop").length, 1, "streak survived reminder start and tripped on turn 10");
+  } finally {
+    await orchestrator.shutdown();
+  }
+});

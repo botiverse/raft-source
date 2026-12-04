@@ -11,7 +11,12 @@ export const SLACK_BRIDGE_FAILURE_REASON_MESSAGE_ID: Record<SlackBridgeProvision
   provider_unavailable: "settings.slackBridge.failure.providerUnavailable",
 };
 
-/** Show bounded recovery copy, never arbitrary HTTP/provider error text. */
+/**
+ * Show bounded recovery copy, never arbitrary HTTP/provider error text.
+ * refusal-ok (left on purpose): the bridge's refusals can carry Slack's own text, so its sentence is
+ * not shown here; the unlisted external_app_* codes pick the local line. Needs server: sentences
+ * known to be Raft's own, then show them.
+ */
 export function slackBridgeErrorMessageId(cause: unknown): MessageId {
   if (!isAxiosError<unknown>(cause)) return "settings.slackBridge.operationFailed";
   const data = cause.response?.data;

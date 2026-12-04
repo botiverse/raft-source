@@ -42,9 +42,10 @@ import {
   type AgentApiArtifactReviewBody,
   type AgentApiArtifactReviewCreated,
   type ArtifactCommentImage,
+  type ArtifactCommentPlace,
 } from "@botiverse/raft-shared";
 import { announceObjectEvents } from "../../platform/activity";
-import { announceArtifactChanged } from "./live";
+import { announceArtifactChanged, clearArtifactAuthorWorking } from "./live";
 import { getDb, type DatabaseExecutor } from "../../platform/db";
 import type { ServerViewActor } from "../../platform/visibility";
 import {
@@ -75,7 +76,7 @@ import {
   versionNotFound,
   viewActor,
 } from "./apiCommon";
-import { checkCommentFields, checkFileIn, evaluateHold, held, newCommentId, resolveMentions, type CommentHold } from "./comments";
+import { autoSubscribeMentionedUsers, checkCommentFields, checkFileIn, evaluateHold, held, newCommentId, resolveMentions, type CommentHold } from "./comments";
 import { claimCommentImages, commentImagesPart } from "./commentImages";
 import { followerRecipients, recordArtifactEvent } from "./events";
 import { reopenThreadsOf } from "./resolutions";
@@ -98,6 +99,8 @@ export interface ReviewComment {
   version: ArtifactVersionRow;
   path: string | null;
   anchor: ArtifactCommentAnchor | null;
+  /** Where in the page its writer was (Porthole P155; a reply's, its thread's); null: none known. */
+  place: ArtifactCommentPlace | null;
   replyTo: string | null;
   body: string;
   /** Who it mentions, as stored. */
@@ -229,6 +232,7 @@ async function writeReview(tx: DatabaseExecutor, input: {
     versionId: comment.version.id,
     path: comment.path,
     anchor: comment.anchor,
+    place: comment.place,
     replyTo: comment.replyTo,
     authorType: author.type,
     authorId: author.id,
@@ -262,6 +266,7 @@ async function writeReview(tx: DatabaseExecutor, input: {
     ],
   });
   const newlySubscribed = await autoSubscribe(tx, locked.id, author, "commented");
+  await autoSubscribeMentionedUsers(tx, locked, all.flatMap((comment) => comment.mentions), author, locked.lastPosition);
   const entries = rows.map((row, index) => ({ row, mentioned: all[index]!.mentionedAgents }));
   const noticed = await noticeReview({
     executor: tx,
@@ -348,6 +353,9 @@ export async function submitReview(input: {
     await sendQueued(input.outbox, outcome.written.queued);
     await announceObjectEvents([outcome.written.eventId]);
     announceArtifactChanged(input.item.id, "comments");
+    if (input.item.createdByType === "agent" && author.type === "agent" && author.id === input.item.createdById) {
+      await clearArtifactAuthorWorking(input.item.id);
+    }
   }
   return outcome;
 }
@@ -470,7 +478,7 @@ export function createReviewOperations() {
 
       const notNotified: Array<{ name: string; reason: AgentApiArtifactNotNotifiedReason }> = [];
       const handles = new Map<string, string>();
-      const checked = async (text: string, fields: { path: string | null; anchor: ReviewComment["anchor"]; replyTo: string | null }): Promise<ReviewComment> => {
+      const checked = async (text: string, fields: { path: string | null; anchor: ReviewComment["anchor"]; place: ReviewComment["place"]; replyTo: string | null }): Promise<ReviewComment> => {
         const mentions = await resolveMentions(agent, item, text);
         notNotified.push(...mentions.notNotified);
         for (const agentId of mentions.agents) handles.set(agentId, mentions.handleOf(agentId));
@@ -481,13 +489,13 @@ export function createReviewOperations() {
       const imageIds: Array<readonly string[]> = [];
       for (const [index, comment] of body.comments.entries()) {
         comments.push(await atComment(index, body.comments.length, comment.path ?? null, async () => {
-          const { text, path, anchor, images } = await checkCommentFields(item, comment);
+          const { text, path, anchor, place, images } = await checkCommentFields(item, comment);
           await checkFileIn(version!, path);
           imageIds.push(images);
-          return checked(text, { path, anchor, replyTo: comment.replyTo ?? null });
+          return checked(text, { path, anchor, place, replyTo: comment.replyTo ?? null });
         }));
       }
-      const summary = summaryText === null ? null : await checked(summaryText, { path: null, anchor: null, replyTo: null });
+      const summary = summaryText === null ? null : await checked(summaryText, { path: null, anchor: null, place: null, replyTo: null });
       // Held once over every file the comments are on; one on the whole Artifact counts everything new.
       const paths = comments.some((comment) => comment.path === null) ? null : [...new Set(comments.map((comment) => comment.path!))];
 

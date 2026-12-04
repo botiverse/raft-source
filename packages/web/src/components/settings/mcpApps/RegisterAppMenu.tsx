@@ -9,7 +9,7 @@ import { LIST_TOOLBAR_STEP } from "../../ui/listToolbar";
  * the primary action at the end of its toolbar, + once the toolbar gives way
  * (Raft DS › The toolbar over a list, step 4); in Settings it is the
  * section header's button. "Create a Raft App"
- * opens the Raft App form; "Add a Custom MCP App" opens the MCP App editor on a server URL. The
+ * opens the Raft App form; "Add a Custom MCP App" opens the new MCP App form on a server URL. The
  * MCP Apps Raft maintains are installed from the Marketplace, not here.
  */
 export function RegisterAppMenu({

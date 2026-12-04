@@ -4,12 +4,13 @@
 // users installing Computer for the first time. Installer behavior:
 // https://botiverse.github.io/k-carrier/installer.html
 import { createHash } from "node:crypto";
-import { chmod, lstat, mkdir, mkdtemp, open, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, open, readFile, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { execFile, spawn } from "node:child_process";
 import { closeSync, mkdirSync, openSync } from "node:fs";
 import { join } from "node:path";
 import type { Channel } from "./lib/channelState";
 import {
+  COMPUTER_UPGRADE_DISK_FULL_CODE,
   normalizeComputerUpgradeInstallerCode,
   normalizeComputerUpgradeInstallerDiagnosticCode,
   parseComputerUpgradeInstallerReport,
@@ -20,6 +21,7 @@ import { computerDir, resolveRaftHome } from "./paths";
 import { COMPUTER_VERSION } from "./version";
 import { computerFetch } from "./proxy";
 import { describeNetworkError } from "./networkError";
+import { transferLine } from "./transferLine";
 
 const DEFAULT_INSTALLER_BASE = "https://hands.build/dl/raft-computer-installer";
 const MAX_INSTALLER_BYTES = 64 * 1024 * 1024;
@@ -33,6 +35,8 @@ export interface InstallerDownloadStats {
   resolved?: boolean;
   /** The spawn failed once and succeeded on the retry; what failed first ("spawn EBADF"). */
   spawnRetriedAfter?: string;
+  /** The last download attempt of the installer or its checksums, as one line (transferLine.ts). */
+  transfer?: string;
 }
 
 export { describeNetworkError };
@@ -80,31 +84,41 @@ async function withNetworkRetry<T>(code: string, attempt: () => Promise<T>): Pro
 }
 
 /** Public downloads carry no account headers and have bounded bodies/time. */
-async function download(url: string, maximum: number): Promise<Buffer> {
-  return withNetworkRetry("installer_download_failed", () => downloadOnce(url, maximum));
+async function download(url: string, maximum: number, stats?: InstallerDownloadStats): Promise<Buffer> {
+  return withNetworkRetry("installer_download_failed", () => downloadOnce(url, maximum, stats));
 }
 
-async function downloadOnce(url: string, maximum: number): Promise<Buffer> {
-  const response = await computerFetch(url, { signal: AbortSignal.timeout(180_000), headers: { "user-agent": "raft-computer-installer-client" } });
-  if (!response.ok || !response.body) {
-    await response.body?.cancel();
-    throw new InstallerHttpError(`installer_download_failed: HTTP ${response.status}`, response.status >= 500);
-  }
-  const blocks: Buffer[] = [];
+async function downloadOnce(url: string, maximum: number, stats?: InstallerDownloadStats): Promise<Buffer> {
+  const startedAt = Date.now();
+  let status: number | null = null;
+  let cfRay: string | null = null;
   let size = 0;
-  const reader = response.body.getReader();
+  const record = () => { if (stats) stats.transfer = transferLine({ status, cfRay, bytes: size, elapsedMs: Date.now() - startedAt }); };
   try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > maximum) throw new InstallerHttpError("installer_download_too_large");
-      blocks.push(Buffer.from(value));
+    const response = await computerFetch(url, { signal: AbortSignal.timeout(180_000), headers: { "user-agent": "raft-computer-installer-client" } });
+    status = response.status;
+    cfRay = response.headers.get("cf-ray");
+    if (!response.ok || !response.body) {
+      await response.body?.cancel();
+      throw new InstallerHttpError(`installer_download_failed: HTTP ${response.status}`, response.status >= 500);
     }
+    const blocks: Buffer[] = [];
+    const reader = response.body.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > maximum) throw new InstallerHttpError("installer_download_too_large");
+        blocks.push(Buffer.from(value));
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+    return Buffer.concat(blocks, size);
   } finally {
-    await reader.cancel().catch(() => {});
+    record();
   }
-  return Buffer.concat(blocks, size);
 }
 
 /** Bootstrap arguments for one exact version, or for the saved channel. */
@@ -166,7 +180,7 @@ export async function installerCommand(args: string[], env: NodeJS.ProcessEnv = 
   }
   const filename = `raft-computer-installer${platform === "win32" ? ".exe" : ""}`;
   const relative = `native/${target}/${filename}`;
-  const sums = (await download(`${release.href}?kind=sha256sums`, 65_536)).toString("utf8");
+  const sums = (await download(`${release.href}?kind=sha256sums`, 65_536, stats)).toString("utf8");
   const matches = sums.split(/\r?\n/).map((line) => line.trim().split(/\s+/)).filter((parts) => parts[1] === relative);
   if (matches.length !== 1 || matches[0].length !== 2 || !/^[a-fA-F0-9]{64}$/.test(matches[0][0])) throw new Error("invalid_installer_checksum");
   const expected = matches[0][0].toLowerCase();
@@ -182,9 +196,11 @@ export async function installerCommand(args: string[], env: NodeJS.ProcessEnv = 
     } catch { return false; }
   };
   stats.cached = await valid();
+  // #140: marks the binary as in use; the prefetch removes other binaries only after a day unused.
+  if (stats.cached) await utimes(directory, new Date(), new Date()).catch(() => undefined);
   stats.bytes = 0;
   if (!stats.cached) {
-    const bytes = await download(release.href, MAX_INSTALLER_BYTES);
+    const bytes = await download(release.href, MAX_INSTALLER_BYTES, stats);
     stats.bytes = bytes.byteLength;
     if (createHash("sha256").update(bytes).digest("hex") !== expected) throw new Error("installer_checksum_mismatch");
     await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -255,7 +271,7 @@ export const UNIT_ESCAPING_INSTALLER_VERSION = "0.3.21";
 /** The resolved installer's own `--version` ("0.3.21"), or null when it cannot be read. */
 export function readInstallerVersion(command: string): Promise<string | null> {
   return new Promise((resolve) => {
-    execFile(command, ["--version"], { timeout: 10_000, maxBuffer: 4_096 }, (error, stdout) => {
+    execFile(command, ["--version"], { timeout: 10_000, maxBuffer: 4_096, windowsHide: true }, (error, stdout) => {
       const match = error ? null : /(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\s*$/.exec(String(stdout));
       resolve(match ? match[1] : null);
     });
@@ -315,7 +331,7 @@ export async function launchInstallerDetached(slockHome: string, args: string[],
     const log = openSync(logPath, "a");
     let child;
     try {
-      child = (deps.spawnImpl ?? spawn)(invocation.command, invocation.args, { detached: true, stdio: ["ignore", log, log], env: childEnv });
+      child = (deps.spawnImpl ?? spawn)(invocation.command, invocation.args, { detached: true, stdio: ["ignore", log, log], env: childEnv, windowsHide: true });
     } finally { closeSync(log); }
     await new Promise<void>((resolve, reject) => { child.once("spawn", resolve); child.once("error", reject); });
     child.unref();
@@ -389,8 +405,13 @@ export async function recordRemoteUpgradeRefusal(slockHome: string, input: {
   requestId: string;
   targetVersion?: string;
   reason: string;
-  /** What refused; `external_supervisor` unless said (step 13: `launch_after_drain`, the spawn after a drain failed). */
-  refusal?: "external_supervisor" | "launch_after_drain";
+  /**
+   * What refused; `external_supervisor` unless said (step 13:
+   * `launch_after_drain`, the spawn after a drain failed;
+   * `systemd_unit_unmanaged_exec`, the systemd unit starts a binary the
+   * upgrade does not replace).
+   */
+  refusal?: "external_supervisor" | "launch_after_drain" | "systemd_unit_unmanaged_exec" | "disk_full";
 }): Promise<void> {
   const dir = join(computerDir(slockHome), "installer", "receipts");
   await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -407,9 +428,15 @@ export async function recordRemoteUpgradeRefusal(slockHome: string, input: {
     outcome: "failed",
     exitCode: 1,
     reason,
-    line: input.refusal === "launch_after_drain"
+    // #140: a full disk carries the installer's own failure code, so the Server classes it alike.
+    ...(input.refusal === "disk_full" ? { code: COMPUTER_UPGRADE_DISK_FULL_CODE } : {}),
+    line: input.refusal === "disk_full"
+      ? "Raft Computer did not start the upgrade: this computer is out of disk space."
+      : input.refusal === "launch_after_drain"
       ? "Raft Computer could not start the installer after its agents finished their work."
-      : "Raft Computer did not start the upgrade: the service is managed by an external supervisor that must be configured first.",
+      : input.refusal === "systemd_unit_unmanaged_exec"
+        ? "Raft Computer did not start the upgrade: its systemd unit starts a Raft Computer binary the upgrade does not replace."
+        : "Raft Computer did not start the upgrade: the service is managed by an external supervisor that must be configured first.",
     nextStep: null,
     finishedAtMs: Date.now(),
     detail: { refusedBy: "raft-computer", refusal: input.refusal ?? "external_supervisor" },
@@ -444,6 +471,11 @@ export function upgradeReceiptSucceeded(receipt: { outcome?: unknown; exitCode?:
 }
 
 /** The installer's receipt for one request, reduced to what the server consumes; null until it exists. */
+/** #140: this request's receipt (the installer's, or the service's own refusal), for the runner to relay its code. */
+export function readRemoteUpgradeReceiptFor(slockHome: string, requestId: string, targetVersion?: string): Promise<ComputerLastUpgradeReceipt | null> {
+  return readRemoteUpgradeReceipt(slockHome, requestId, targetVersion);
+}
+
 async function readRemoteUpgradeReceipt(slockHome: string, requestId: string, fallbackTargetVersion?: string): Promise<ComputerLastUpgradeReceipt | null> {
   try {
     const name = createHash("sha256").update(requestId).digest("hex");
@@ -526,6 +558,12 @@ export const REMOTE_UPGRADE_FAILURE_WATCH_MS = 30 * 60 * 1000;
  * connected: no reconnect ever comes, and without this the request waits out
  * its whole deadline as `no_response` (task #873 follow-up, 2026-10-19).
  * Resolves with that receipt, or null once it is promoted or the wait ends.
+ *
+ * With `onUnresolved`, an `unresolved` receipt is not the end: the
+ * installer's supervisor may still start a recovery worker that rewrites it
+ * (`rolled_back`, `promoted`, ...). It is handed to `onUnresolved` once, so
+ * the Server sees it, and the wait goes on for the final receipt; a deadline
+ * with only the unresolved one resolves null (it was already relayed).
  */
 export async function waitForRemoteUpgradeFailureReceipt(slockHome: string, requestId: string, options: {
   targetVersion?: string;
@@ -533,18 +571,24 @@ export async function waitForRemoteUpgradeFailureReceipt(slockHome: string, requ
   pollMs?: number;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
+  onUnresolved?: (receipt: ComputerLastUpgradeReceipt) => void;
 } = {}): Promise<ComputerLastUpgradeReceipt | null> {
   const receipt = await waitForRemoteUpgradeReceipt(slockHome, requestId, options);
   return receipt && receipt.outcome !== "promoted" ? receipt : null;
 }
 
-/** The request's receipt once it appears (promoted included), or null when the wait ends first. */
+/**
+ * The request's receipt once it appears (promoted included), or null when the
+ * wait ends first. With `onUnresolved`, an `unresolved` receipt is handed to it
+ * (once) and the wait continues for a final one.
+ */
 async function waitForRemoteUpgradeReceipt(slockHome: string, requestId: string, options: {
   targetVersion?: string;
   timeoutMs?: number;
   pollMs?: number;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
+  onUnresolved?: (receipt: ComputerLastUpgradeReceipt) => void;
 }): Promise<ComputerLastUpgradeReceipt | null> {
   const timeoutMs = options.timeoutMs ?? REMOTE_UPGRADE_FAILURE_WATCH_MS;
   const pollMs = options.pollMs ?? 5_000;
@@ -552,9 +596,17 @@ async function waitForRemoteUpgradeReceipt(slockHome: string, requestId: string,
   // unref: a runner shutting down for the upgrade must not wait on this poll.
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms).unref(); }));
   const deadline = now() + timeoutMs;
+  let unresolvedRelayed = false;
   for (;;) {
     const receipt = await readRemoteUpgradeReceipt(slockHome, requestId, options.targetVersion);
-    if (receipt) return receipt;
+    if (receipt && receipt.outcome === "unresolved" && options.onUnresolved) {
+      if (!unresolvedRelayed) {
+        unresolvedRelayed = true;
+        options.onUnresolved(receipt);
+      }
+    } else if (receipt) {
+      return receipt;
+    }
     if (now() >= deadline) return null;
     await sleep(pollMs);
   }

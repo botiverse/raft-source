@@ -1,11 +1,13 @@
-import { Button, TextLink, TextLinkExternalIcon } from "@botiverse/raft-ui";
+import { Button } from "@botiverse/raft-ui";
 import { useCallback } from "react";
 import { useIntl } from "react-intl";
 import type { ManagedMcpAgentConnectionView, ManagedMcpAgentGrant, ManagedMcpServerView } from "@botiverse/raft-shared";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
 import type { MessageId } from "../../i18n/messages";
+import { useAuthStore } from "../../store/authStore";
+import { mcpAgentAccountLine, mcpAgentAccountWho } from "../settings/mcpApps/mcpAccountView";
 import { AgentAppRow } from "./AgentAppRow";
-import { opensInNewTabAriaLabel } from "../ui/LeavingRaftMark";
+import { AgentViewServiceLink } from "./AgentViewServiceLink";
 
 /** The states an MCP App row can be in for one Agent that has it. */
 export type AgentMcpAppRowState = "default" | "pinned" | "no_connection" | "login_required" | "authorization_expired" | "disabled" | "off";
@@ -88,17 +90,27 @@ export function AgentMcpAppRow({
 }) {
   const { formatMessage } = useIntl();
   const { formatShortDateTime } = useTimeFormatter();
+  const viewerUserId = useAuthStore((state) => state.user?.id ?? null);
   const connection = agentMcpConnection(server);
   const state = agentMcpRowState(connection);
   const sourceId = GRANT_SOURCE_ID[agentMcpGrant(server)];
   const name = connection.connectionName;
+  // RFC 087 (Server flag `mcp_personal_accounts` on): the account in use, "Team account · team@acme.com",
+  // "Your account · …", "Bob's account · …". Its label and Connection come only to an admin or the
+  // personal account's owner (`connectionId` present); anyone else gets whose it is, never the
+  // Connection's name in the label's place. Absent (flag off) or null (refused, or not this
+  // viewer's to know): the line below as before.
+  const account = connection.account ?? null;
+  const accountLine = account === null
+    ? null
+    : account.connectionId !== undefined ? mcpAgentAccountLine(account, viewerUserId, formatMessage) : mcpAgentAccountWho(account, viewerUserId, formatMessage);
   const connectionLine = server.authMode === "none"
     ? formatMessage({ id: "agent.mcpApps.row.noConnectionNeeded" })
-    : connection.connectionMissing
+    : accountLine ?? (connection.connectionMissing
       ? formatMessage({ id: "agent.mcpApps.row.noConnection" })
       : connection.mode === "pinned"
       ? name ? formatMessage({ id: "agent.mcpApps.row.pinnedNamed" }, { name }) : formatMessage({ id: "agent.mcpApps.row.pinned" })
-      : name ? formatMessage({ id: "agent.mcpApps.row.usesDefaultNamed" }, { name }) : formatMessage({ id: "agent.mcpApps.row.usesDefault" });
+      : name ? formatMessage({ id: "agent.mcpApps.row.usesDefaultNamed" }, { name }) : formatMessage({ id: "agent.mcpApps.row.usesDefault" }));
   const handleChange = useCallback(() => onChange(server), [onChange, server]);
   const handleRevoke = useCallback(() => onRevoke(server), [onRevoke, server]);
 
@@ -133,10 +145,7 @@ export function AgentMcpAppRow({
             </Button>
           ) : null}
           {server.homepageUrl ? (
-            <TextLink render={<a href={server.homepageUrl} target="_blank" rel="noopener noreferrer" aria-label={opensInNewTabAriaLabel(formatMessage, formatMessage({ id: "agent.detail.viewService" }))} />} className="text-footnote">
-              {formatMessage({ id: "agent.detail.viewService" })}
-              <TextLinkExternalIcon label={formatMessage({ id: "common.opensInNewTab" })} />
-            </TextLink>
+            <AgentViewServiceLink href={server.homepageUrl} />
           ) : null}
         </>
       ) : null}
@@ -148,7 +157,8 @@ export function AgentMcpAppRow({
           <span>{formatMessage({ id: "agent.mcpApps.row.lastUsed" }, { time: formatShortDateTime(server.usage.lastInvokedAt) })}</span>
         ) : null}
       </div>
-      {server.authMode !== "none" && connection.mode !== "off" ? (
+      {/* How the shared binding behaves; a member's own account comes before it, so it says nothing about that. */}
+      {server.authMode !== "none" && connection.mode !== "off" && account?.kind !== "personal" ? (
         <p className="text-caption text-foreground-muted" data-testid="agent-mcp-connection-behavior">
           {formatMessage({ id: connection.connectionMissing
             ? "agent.mcpApps.connection.noConnectionHint"

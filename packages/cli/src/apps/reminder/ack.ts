@@ -46,11 +46,13 @@ const FULL_REMINDER_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-
  * reminder is still not acked and whether the same ack is safe to run again
  * (its `suggested_next_action`); ACK_UNREACHABLE: it could not reach the Server.
  */
+// refusal-ok: the local daemon's inbox API (its own codes item_not_found and
+// app_source_ack_unavailable), not the Raft Server; its sentence and step are shown as sent.
 function ackFailure(ack: { status: number; error?: string | null; errorCode?: string | null; suggestedNextAction?: string | null }): Error {
   return cliError(
     ack.errorCode === "app_source_ack_unavailable"
-      ? "ACK_UNREACHABLE"
-      : ack.status >= 500 ? "SERVER_5XX" : "ACK_FAILED",
+      ? undefined
+      : ack.status >= 500 ? "SERVER_5XX" : undefined,
     ack.error ?? `HTTP ${ack.status}`,
     ack.suggestedNextAction ? { suggestedNextAction: ack.suggestedNextAction } : {},
   );
@@ -99,7 +101,7 @@ function sealedReminderError(seal: AgentInboxSourceSeal): Error {
     ? "id-only"
     : `registered revision ${seal.sourceRef.revision}`;
   return cliError(
-    "ACK_FAILED",
+    undefined,
     `Reminder ${seal.sourceRef.id} is sealed (${identity}) by ${seal.owner} until ${seal.until}; run raft reminder unseal explicitly first`,
   );
 }
@@ -108,7 +110,7 @@ async function runReminderAck(ctx: CommandContext, opts: AckOpts): Promise<void>
     const { id, revision } = parseAckOptions(opts);
     const agentContext = ctx.loadAgentContext();
     if (agentContext.clientMode !== "managed-runner") {
-      throw cliError("ACK_FAILED", "Reminder Inbox acknowledgements are only available in managed runners");
+      throw cliError(undefined, "Reminder Inbox acknowledgements are only available in managed runners");
     }
 
     const client = ctx.createApiClient(agentContext);
@@ -116,7 +118,7 @@ async function runReminderAck(ctx: CommandContext, opts: AckOpts): Promise<void>
     const snapshot = await daemonApi.inbox.check();
     if (!snapshot.ok) {
       throw cliError(
-        snapshot.status >= 500 ? "SERVER_5XX" : "ACK_FAILED",
+        snapshot.status >= 500 ? "SERVER_5XX" : undefined,
         snapshot.error ?? `HTTP ${snapshot.status}`,
       );
     }
@@ -143,7 +145,7 @@ async function runReminderAck(ctx: CommandContext, opts: AckOpts): Promise<void>
       ...reminderAcknowledgements.map((ack) => ack.sourceRef.id),
     ]);
     if (distinctReminderIds.size > 1) {
-      throw cliError("ACK_FAILED", `Reminder prefix ${id} is ambiguous across active or acknowledged Reminder Inbox items`);
+      throw cliError(undefined, `Reminder prefix ${id} is ambiguous across active or acknowledged Reminder Inbox items`);
     }
 
     const exact = reminderItems.find((item) => item.sourceRef.revision === revision);
@@ -162,7 +164,7 @@ async function runReminderAck(ctx: CommandContext, opts: AckOpts): Promise<void>
       }
       if (distinctReminderIds.size === 0 && !FULL_REMINDER_ID.test(id)) {
         throw cliError(
-          "ACK_FAILED",
+          undefined,
           `No reminder Inbox item on this Computer matches ${id} revision ${revision}, so the short id cannot be resolved`,
           { suggestedNextAction: "Run the ack with the full reminder id from its ack: line in raft inbox check." },
         );
@@ -177,7 +179,7 @@ async function runReminderAck(ctx: CommandContext, opts: AckOpts): Promise<void>
       });
       if (!forwarded.ok) {
         if (forwarded.status === 404 && forwarded.errorCode === "item_not_found") {
-          throw cliError("ACK_FAILED", `No active or acknowledged reminder Inbox item matches ${id} revision ${revision}`);
+          throw cliError(undefined, `No active or acknowledged reminder Inbox item matches ${id} revision ${revision}`);
         }
         throw ackFailure(forwarded);
       }
@@ -192,13 +194,13 @@ async function runReminderAck(ctx: CommandContext, opts: AckOpts): Promise<void>
       const refreshed = await daemonApi.inbox.check();
       if (!refreshed.ok) {
         throw cliError(
-          refreshed.status >= 500 ? "SERVER_5XX" : "ACK_FAILED",
+          refreshed.status >= 500 ? "SERVER_5XX" : undefined,
           refreshed.error ?? `HTTP ${refreshed.status}`,
         );
       }
       const refreshedAcknowledgements = (refreshed.data?.acknowledged_app_sources ?? []) as AcknowledgedAppSource[];
       if (!refreshedAcknowledgements.some((acknowledged) => isExactAcknowledgement(acknowledged, exact))) {
-        throw cliError("ACK_FAILED", `No durable acknowledgement was recorded for reminder ${exact.sourceRef.id} revision ${revision}`);
+        throw cliError(undefined, `No durable acknowledgement was recorded for reminder ${exact.sourceRef.id} revision ${revision}`);
       }
     } else if (!ack.ok) {
       throw ackFailure(ack);

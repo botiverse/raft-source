@@ -48,5 +48,5 @@ test("the full-bleed bodies under a head carry the marker", () => {
   assert.match(read("src/apps/artifacts/ArtifactSurface.tsx"), /useShownCutsAtClipEdge\(data\)[\s\S]*?data-clip-edge=\{cut \? "cut" : undefined\}[^>]*data-testid=\{`artifact-\$\{kind\}-layout`\}/);
   // The page beside the conversation, framed and in Raft Desktop's browser.
   assert.match(read("src/features/webPreview/WebPreviewPanel.tsx"), /\{framed \? \([\s\S]{0,200}data-clip-edge="cut"/);
-  assert.match(read("src/features/webPreview/BrowserPanel.tsx"), /<RowRegionBody>[\s\S]{0,200}data-clip-edge=\{active\.url === null \? undefined : "cut"\}/);
+  assert.match(read("src/features/webPreview/BrowserPanel.tsx"), /<RowRegionBody>[\s\S]{0,200}data-clip-edge=\{active\.url === null && !active\.askedUrl \? undefined : "cut"\}/);
 });

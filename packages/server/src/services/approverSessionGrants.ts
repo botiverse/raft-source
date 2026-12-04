@@ -51,6 +51,7 @@ import { revokeComputerKeyInTransaction, type ApproverSessionRevokeTrigger } fro
 import { closeDeviceSessionKeys, type DeviceSessionKeyReach } from "./deviceSessionKeys";
 import { newAuditOperationId, recordIntegrationAuditEvent } from "./integrationAuditService";
 import type { SecurityRevokeTally } from "./securityRevokeNotice";
+import { liveGrantAgentCredentials, liveGrantComputers } from "./securityRevokeSelection";
 import { PASSWORD_CHANGED_REVOKED_REASON, USER_REVOKED_OTHERS_REVOKED_REASON, USER_REVOKED_REASON } from "./sessionService";
 
 export type { ApproverSessionRevokeTrigger };
@@ -108,15 +109,22 @@ function securityRevokedFamily(): SQL {
   )!;
 }
 
+/**
+ * The families a trigger's scope names, revoked or not yet: one family, or
+ * every family of the person but the exempt one. What a preview of the
+ * trigger (securityRevokePreview.ts) narrows to the families it will revoke.
+ */
+export function familyInScope(scope: Exclude<ApproverSessionScope, "security_revoked">): SQL | undefined {
+  return "familyId" in scope
+    ? eq(sessionFamilies.id, scope.familyId)
+    : and(eq(sessionFamilies.userId, scope.userId), scope.exemptFamilyId ? ne(sessionFamilies.id, scope.exemptFamilyId) : undefined);
+}
+
 /** The revoked families in scope: the only ones whose grants are followed. */
 export function revokedFamilyInScope(scope: ApproverSessionScope): SQL | undefined {
   return and(
     isNotNull(sessionFamilies.revokedAt),
-    scope === "security_revoked"
-      ? securityRevokedFamily()
-      : "familyId" in scope
-        ? eq(sessionFamilies.id, scope.familyId)
-        : and(eq(sessionFamilies.userId, scope.userId), scope.exemptFamilyId ? ne(sessionFamilies.id, scope.exemptFamilyId) : undefined),
+    scope === "security_revoked" ? securityRevokedFamily() : familyInScope(scope),
   );
 }
 
@@ -143,12 +151,7 @@ export async function revokeWhatRevokedSessionsApproved(
     .returning({ id: deviceLoginGrants.id });
 
   // From the grants (indexed by family) to what they issued, by primary key.
-  const liveComputers = await db
-    .select({ computerId: computers.id, grantId: deviceLoginGrants.id, userId: sessionFamilies.userId, serverId: computers.serverId })
-    .from(deviceLoginGrants)
-    .innerJoin(sessionFamilies, eq(sessionFamilies.id, deviceLoginGrants.approverSessionFamilyId))
-    .innerJoin(computers, and(eq(computers.id, deviceLoginGrants.consumedComputerId), eq(computers.keyIssuedByGrantId, deviceLoginGrants.id)))
-    .where(and(isNull(computers.revokedAt), revokedFamilyInScope(scope)));
+  const liveComputers = await liveGrantComputers(db, revokedFamilyInScope(scope));
 
   const failures: unknown[] = [];
   const operationId = newAuditOperationId();
@@ -157,7 +160,7 @@ export async function revokeWhatRevokedSessionsApproved(
     try {
       const result = await db.transaction((tx) => revokeComputerKeyInTransaction(tx, {
         computerId: live.computerId,
-        by: { via: "approver_session_revoked", grantId: live.grantId, trigger },
+        by: { via: "approver_session_revoked", grantId: live.grantId, trigger, sessionUserId: live.userId },
         now,
         operationId,
       }));
@@ -175,12 +178,7 @@ export async function revokeWhatRevokedSessionsApproved(
   let revokedCredentials = 0;
   try {
     const credentials = await db.transaction(async (tx) => {
-      const live = await tx
-        .select({ credentialId: agentCredentials.id, grantId: deviceLoginGrants.id, approverUserId: deviceLoginGrants.approverUserId, familyUserId: sessionFamilies.userId })
-        .from(deviceLoginGrants)
-        .innerJoin(sessionFamilies, eq(sessionFamilies.id, deviceLoginGrants.approverSessionFamilyId))
-        .innerJoin(agentCredentials, eq(agentCredentials.id, deviceLoginGrants.consumedAgentCredentialId))
-        .where(and(isNull(agentCredentials.revokedAt), revokedFamilyInScope(scope)));
+      const live = await liveGrantAgentCredentials(tx, revokedFamilyInScope(scope));
       if (live.length === 0) return [];
       const grantOf = new Map(live.map((row) => [row.credentialId, row]));
       const revoked = await tx

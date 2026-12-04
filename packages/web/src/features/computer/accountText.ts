@@ -1,10 +1,15 @@
 import type { RuntimeAuthAccount } from "@botiverse/raft-shared";
 import type { IntlShape } from "react-intl";
 
-// OAR forwards Claude's `subscription_type` and Codex's `planType` verbatim in
-// lowercase ("pro", "max", "team", ...). Normalise known tier words so they
-// read as subscription plans rather than bare workspace/account names; keep
-// provider-branded names ("SuperGrok", "Moderato", ...) as sent.
+// From OAR 0.126 (#1076) a plan is the name the runtime shows the person
+// (Claude's `planDisplayName`: "Ultra", "Max"; Antigravity's "Google AI
+// Ultra"), and a runtime's native code only where it has no display name
+// (Codex's `planType`, an older Computer's Claude `subscription_type`:
+// lowercase "pro", "max", "team", ...). Display only: nothing in Raft decides
+// on a plan, so a display name is never mapped back to a code (Claude's
+// "Ultra" has the code `max`). Capitalise the known codes so they read as
+// plans rather than bare workspace/account names; keep any other name
+// ("Ultra", "SuperGrok", "Moderato", ...) as sent.
 const KNOWN_PLAN_NAMES = new Map<string, string>([
   ["free", "Free"],
   ["go", "Go"],

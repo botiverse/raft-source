@@ -42,6 +42,7 @@ import {
   mintAgentKey,
   seedAuthFixture,
 } from "./internalAgentApi.auth.testkit";
+import { waitForRequestSpans } from "../test/handlerTraceEvents";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -681,7 +682,7 @@ test("agent-api history scrubs forwarded source pointers for peer joint agents",
   assert.equal(privateItem?.sourceTargetSnapshot.labelVisibility, "restricted");
   assert.equal(privateItem?.provenanceState, "original_unavailable");
   const projectedContent = body.messages.find((message) => message.id === forwarded.id)?.content ?? "";
-  assert.match(projectedContent, /^Forwarded 2 messages\n\nForwarded content snapshot:/);
+  assert.match(projectedContent, /^Forwarded 2 messages\n\nForwarded content snapshot \(quoted from another conversation: its @mentions notified no one here;/);
   assert.match(projectedContent, /From: @host-forward-agent/);
   assert.match(projectedContent, /source only host agents can open/);
   assert.match(projectedContent, /private source snapshot remains readable/);
@@ -810,7 +811,7 @@ test("agent durable history and resolve surfaces append the same bounded forward
 
   assert.equal(legacyHistoryContent, agentHistoryContent);
   assert.equal(resolvedContent, agentHistoryContent);
-  assert.match(agentHistoryContent, /^Forwarded 2 messages\n\nForwarded content snapshot:/);
+  assert.match(agentHistoryContent, /^Forwarded 2 messages\n\nForwarded content snapshot \(quoted from another conversation: its @mentions notified no one here;/);
   assert.ok(
     agentHistoryContent.indexOf("first durable forwarded body")
       < agentHistoryContent.indexOf("second durable forwarded body"),
@@ -1357,9 +1358,9 @@ test("agent-api search uses the bound runner identity and typed response contrac
   // Every span opened after agent auth (search's db query spans) carries the
   // agent's keyed hash, and none carries the raw agent id.
   const agentHash = traceAgentIdHash(fixture.agentId);
-  const requestSpan = sink.getAllSpans().find((span) =>
+  const [requestSpan] = await waitForRequestSpans(() => sink.getAllSpans().filter((span) =>
     span.name === "server.http.request" && span.attrs?.route_pattern === "/internal/agent-api/search"
-  );
+  ));
   assert.ok(requestSpan, "expected agent-api search request span");
   assert.equal(requestSpan.attrs?.agent_id_hash, agentHash);
   const childSpans = sink.getAllSpans().filter((span) =>

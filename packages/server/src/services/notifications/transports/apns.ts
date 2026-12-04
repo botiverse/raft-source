@@ -125,7 +125,7 @@ function fitApnsBody(body: Record<string, unknown>): Record<string, unknown> {
 export function apnsAlertRequest(
   built: BuiltNotification,
   badge: number | undefined,
-  extra: { testId?: string; serverBadge?: number; previewKeySet?: number } = {},
+  extra: { testId?: string; serverBadge?: number; previewKeySet?: number; deliveryId?: string } = {},
 ): ApnsRequest {
   const { envelope } = built;
   return {
@@ -155,6 +155,7 @@ export function apnsAlertRequest(
       routeUrl: built.routeUrl,
       priority: envelope.priority,
       ...(extra.testId ? { testId: extra.testId } : {}),
+      ...(extra.deliveryId ? { deliveryId: extra.deliveryId } : {}),
     }),
   };
 }

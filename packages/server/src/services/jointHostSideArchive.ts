@@ -1,11 +1,9 @@
 import { eq, sql } from "drizzle-orm";
 import { messages } from "../db/schema";
 import type { Server as SocketServer } from "socket.io";
-import { EXTERNAL_CHANNELS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import { afterAmbientCommit } from "../db/ambientTransaction";
 import { getDb, type DatabaseExecutor } from "../db";
 import type { AgentOrchestrator } from "./agentOrchestrator";
-import { evaluateFeatureFlag } from "./featureFlagService";
 import { acquireJointSourceExitFlagReadLock, jointHostSideMembersSql } from "./jointHumanMembershipAccess";
 import { lockJointLifecycleOfChannel } from "./jointLifecycleLock";
 import { assertBoundJointGuestsUnchanged, lockJointProjectionWrite } from "../lib/channelActorPermissions";
@@ -23,7 +21,7 @@ import {
 
 /**
  * A joint channel whose host side has no human member left is archived for
- * every side (cindyz 2026-10-30, behind the host's external_channels_v1).
+ * every side (cindyz 2026-10-30).
  *
  * A host-side member is a current J member (joint_channel_members) who is a
  * non-Guest member of the host server, not queued for removal: the same
@@ -70,13 +68,9 @@ async function hostSideMemberIds(tx: DatabaseExecutor, jointId: string, limit: n
   return result.rows.map((row) => row.userId);
 }
 
-async function hostArchivesWhenEmptied(tx: DatabaseExecutor, hostServerId: string): Promise<boolean> {
-  return (await evaluateFeatureFlag({ key: EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, serverId: hostServerId, userId: null }, tx)).enabled;
-}
-
 /**
  * Under J, before a removal: the host-side members of each computed joint whose
- * host entry is active, not archived, and opted in. Only these joints can be
+ * host entry is active and not archived. Only these joints can be
  * emptied by the removal that follows.
  */
 export async function snapshotJointHostSides(tx: DatabaseExecutor, computedJointIds: readonly string[]): Promise<JointHostSideSnapshot> {
@@ -85,7 +79,6 @@ export async function snapshotJointHostSides(tx: DatabaseExecutor, computedJoint
     const host = await hostEntry(tx, jointId);
     if (!host || host.archived) continue;
     if ((await hostSideMemberIds(tx, jointId, 1)).length === 0) continue;
-    if (!await hostArchivesWhenEmptied(tx, host.serverId)) continue;
     snapshot.add(jointId);
   }
   return snapshot;
@@ -166,7 +159,10 @@ async function applyArchive(payload: JointHostSideArchivePayload, context: Durab
   const candidate = await hostEntry(getDb(), payload.jointId);
   if (!candidate || candidate.archived) return null;
   const { archiveBoundGuestIds, archiveChannel, getActiveJointChannelProjectionsByLocalChannel, getChannel } = await import("./channelService");
-  const { createMessage, recordInboxFactsForPersistedMessages } = await import("./messageService");
+  const { createMessage, recordInboxFactsForPersistedMessages, systemNoticeHistoryOnlyEnabled } = await import("./messageService");
+  const { systemMessageCountsUnread } = await import("./systemMessageBornReadRegistry");
+  // Read before the archive's transaction (never inside it): canonical storage's server.
+  const historyOnlyEnabled = await systemNoticeHistoryOnlyEnabled(candidate.localChannelId);
   const { withChannelWriterFence } = await import("./channelConversionFenceService");
   const { lockJointUsersFirst, withJointUsersGuessed } = await import("./jointHumanMembershipMirror");
   // The bound Guests the archive removes, guessed unlocked: their users rows
@@ -188,7 +184,6 @@ async function applyArchive(payload: JointHostSideArchivePayload, context: Durab
     if (lockedGuests) await assertBoundJointGuestsUnchanged(tx, payload.jointId, lockedGuests);
     const host = await hostEntry(tx, payload.jointId);
     if (!host || host.archived || host.localChannelId !== candidate.localChannelId) return null;
-    if (!await hostArchivesWhenEmptied(tx, host.serverId)) return null;
     // Someone from the host joined meanwhile: the channel stays open.
     if ((await hostSideMemberIds(tx, payload.jointId, 1)).length > 0) return null;
     // P3: the archive ends its bound Guests' server memberships and open
@@ -211,6 +206,7 @@ async function applyArchive(payload: JointHostSideArchivePayload, context: Durab
       causalActorType: causalActor.type,
       causalActorId: causalActor.id,
       systemSubtype: "channel.archive",
+      countsUnread: systemMessageCountsUnread("channel.archive", historyOnlyEnabled),
     }, tx);
     await recordInboxFactsForPersistedMessages([{ message, causalActor }], {
       inboxFactPolicy: { mode: "record", producer: "channel.archive", reason: "channel archive is shared channel activity" },
@@ -386,6 +382,5 @@ export async function isLastJointHostSideMember(localChannelId: string, userId: 
   const host = await hostEntry(tx, row.jointId);
   if (!host || host.archived) return false;
   const members = await hostSideMemberIds(tx, row.jointId, 2);
-  if (members.length !== 1 || members[0] !== userId) return false;
-  return hostArchivesWhenEmptied(tx, host.serverId);
+  return members.length === 1 && members[0] === userId;
 }

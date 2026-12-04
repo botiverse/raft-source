@@ -360,6 +360,7 @@ test("T14: revoke ends every login the App holds of the person at once: account 
       revokedTokenCount: 2,
       revokedAccountConsentCount: 1,
       revokedServerConsentCount: 2,
+      endedCardExecutorCount: 0,
     },
     diff: null,
   });
@@ -383,7 +384,7 @@ test("GET /api/me/app-logins: the caller's active account-mode consents only, ne
   };
   const expected = async (client: RegisteredApp, name: string, userId = f.person.id) => {
     const row = await accountConsent(userId, client.id);
-    return { id: row.id, clientId: client.clientId, name, logoUrl: null, scopes: row.scopes, grantedAt: row.grantedAt.toISOString() };
+    return { id: row.id, clientId: client.clientId, name, logoUrl: null, scopes: row.scopes, grantedAt: row.grantedAt.toISOString(), kind: "sign_in" };
   };
 
   const listed = await listLogins(app, f.person);
@@ -392,7 +393,7 @@ test("GET /api/me/app-logins: the caller's active account-mode consents only, ne
   assert.match(listed.headers["content-type"] ?? "", /^application\/json/);
   // APP and OTHER (account mode), newest first; not REF, not APP's per-Server consents.
   assert.deepEqual(JSON.parse(listed.body), [await expected(f.client, "revoke App"), await expected(f.other, "other App")]);
-  assert.deepEqual(Object.keys(JSON.parse(listed.body)[0]), ["id", "clientId", "name", "logoUrl", "scopes", "grantedAt"]);
+  assert.deepEqual(Object.keys(JSON.parse(listed.body)[0]), ["id", "clientId", "name", "logoUrl", "scopes", "grantedAt", "kind"]);
   assert.deepEqual(JSON.parse(listed.body)[0].scopes, ["email", "openid", "profile"]);
   // The bystander sees only their own.
   assert.deepEqual(JSON.parse((await listLogins(app, f.bystander)).body), [await expected(f.client, "revoke App", f.bystander.id)]);
@@ -504,6 +505,7 @@ test("exchange then revoke: the token the exchange just issued is revoked with i
     revokedTokenCount: 3,
     revokedAccountConsentCount: 1,
     revokedServerConsentCount: 2,
+    endedCardExecutorCount: 0,
   });
 });
 

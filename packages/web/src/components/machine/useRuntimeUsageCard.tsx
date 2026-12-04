@@ -1,14 +1,18 @@
 import {
+  clearClockInterval,
   clearClockTimeout,
+  currentTimeMs,
   getRuntimeDisplayName,
   runtimeAuthRuntimeFor,
   runtimeAuthSignsInPerProvider,
+  setClockInterval,
   setClockTimeout,
 } from "@botiverse/raft-shared";
 import type { RuntimeAccountUsageProvider, RuntimeAuthSignedInProvider, RuntimeLimitResetIdempotencyKey } from "@botiverse/raft-shared";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useIntl } from "react-intl";
 import { useMachineRuntimeReadiness } from "../../utils/readinessCopy";
+import { RUNTIME_ACCOUNT_USAGE_CLIENT_REFRESH_COOLDOWN_MS } from "../../utils/runtimeAccountUsageClient";
 import type {
   RuntimeAccountUsageClient,
   RuntimeAccountUsageReadResult,
@@ -28,14 +32,28 @@ import { useOfferedRuntimeUpgrade } from "../../features/computer/useRuntimeUpgr
 import { hasProviderKey } from "./runtimeProviderKey";
 import { useRuntimeAuthView } from "./useRuntimeAuthView";
 import { RuntimeUsageSurface } from "./RuntimeUsageSurface";
-import type { SurfaceAuth, SurfaceLimitReset, SurfaceRefreshState } from "./RuntimeUsageSurface";
+import type { SurfaceAuth, SurfaceCheckState, SurfaceLimitReset, SurfaceUsageCheck } from "./RuntimeUsageSurface";
 import { usageOnCredits } from "./runtimeUsageCredits";
 import { limitResetOffer } from "./limitResetOffer";
 
 const POST_REFRESH_READ_DELAY_MS = 1_200;
-const POST_REFRESH_MAX_READ_ATTEMPTS = 8;
-/** After a sign-in: about the server's relay budget for a usage read (25 s). */
-const SIGN_IN_MAX_READ_ATTEMPTS = 21;
+/** About the server's relay budget for a usage read (25 s): how long a reading the Computer took can take to land. */
+const FOLLOW_UP_MAX_READ_ATTEMPTS = 21;
+/** How often an open card redraws "Updated 8m ago" and whether Check again is due. */
+const CARD_CLOCK_MS = 10_000;
+
+/**
+ * #587 site 6: a usage snapshot younger than the refresh window (2 minutes,
+ * the client's and the server's) needs no check, so the card offers none.
+ * Older, stale or missing, a check is due: the card checks on its own when it
+ * opens or the tab comes back, and offers Check again.
+ */
+export function usageCheckDue(result: RuntimeAccountUsageReadResult | null, nowMs: number): boolean {
+  if (result === null || result.state === "unsupported") return false;
+  if (result.snapshot === null || result.state === "stale") return true;
+  const collectedAtMs = Date.parse(result.snapshot.collectedAt);
+  return Number.isNaN(collectedAtMs) || nowMs - collectedAtMs >= RUNTIME_ACCOUNT_USAGE_CLIENT_REFRESH_COOLDOWN_MS;
+}
 
 export interface RuntimeUsageCardSubject {
   runtimeId: string;
@@ -55,9 +73,11 @@ export type RuntimeUsageCardProps = Omit<RuntimeUsageCardSubject, "client" | "au
 
 /**
  * The usage card's own state for one runtime on one Computer: the cached
- * snapshot (read on mount, a bounded refresh when it is stale or missing),
- * the manual Refresh and its follow-up reads, and the sign-in state with its
- * dialogs. Every place that shows the card (the runtime chip, a rack meter,
+ * snapshot (read on mount), the check the card runs by itself when it opens
+ * or the tab comes back with a snapshot over 2 minutes old (`stale_or_missing`:
+ * not waited for, no spinner; quiet reads pick up its answer), the manual
+ * Check again (`manual`: waits for the Computer's answer or a timeout), and
+ * the sign-in state with its dialogs. Every place that shows the card (the runtime chip, a rack meter,
  * the rack's list of cards) draws it from here, so they all behave alike.
  */
 export function useRuntimeUsageCard({
@@ -72,7 +92,7 @@ export function useRuntimeUsageCard({
   onClose,
   onAuthDialog,
 }: RuntimeUsageCardSubject & {
-  /** The card is on screen: only then does the refresh countdown tick. */
+  /** The card is on screen: only then does it check by itself, and its "Updated …" clock run. */
   visible: boolean;
   /** The card's close button; a card without one has no close of its own. */
   onClose?: () => void;
@@ -98,22 +118,48 @@ export function useRuntimeUsageCard({
   const [result, setResult] = useState<RuntimeAccountUsageReadResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState(false);
-  const [refreshState, setRefreshState] = useState<SurfaceRefreshState>("idle");
-  // Task #704: the refresh window (2 minutes, shared by the panel's own
-  // auto-refresh) drives the footer countdown. The remaining time is derived
-  // during render from the client's window; the ticker only forces the
-  // re-render that makes it drain, so it runs only while the card is shown.
-  const [, setCooldownTick] = useState(0);
+  // The manual check's state, for the subject it belongs to (as the limit-reset
+  // note): another Computer or provider in the same card starts idle.
+  const [checkEntry, setCheckEntry] = useState<{ subject: string; state: SurfaceCheckState }>({ subject: limitResetSubject, state: "idle" });
+  const checkState = checkEntry.subject === limitResetSubject ? checkEntry.state : "idle";
+  // Read by the automatic check, which must not start one while a manual one is in flight.
+  const checkEntryRef = useRef(checkEntry);
+  const currentCheckState = useCallback(
+    () => (checkEntryRef.current.subject === limitResetSubject ? checkEntryRef.current.state : "idle"),
+    [limitResetSubject],
+  );
+  const setCheckState = useCallback((next: SurfaceCheckState) => {
+    const entry = { subject: limitResetSubject, state: next };
+    checkEntryRef.current = entry;
+    setCheckEntry(entry);
+  }, [limitResetSubject]);
+  // Ends a manual check of `subject` that lost its card to another subject (or
+  // unmount) before its answer: coming back to it never finds it still spinning.
+  const settleCheckFor = useCallback((subject: string) => {
+    if (checkEntryRef.current.subject !== subject || checkEntryRef.current.state === "idle") return;
+    const entry = { subject, state: "idle" as const };
+    checkEntryRef.current = entry;
+    setCheckEntry((prev) => (prev.subject === subject ? entry : prev));
+  }, []);
+  // A manual check's answer flashes the "Updated …" line, even when nothing changed.
+  const [answerFlash, setAnswerFlash] = useState(0);
+  // The open card's clock: "Updated 8m ago" moves on, and Check again appears
+  // once the snapshot is 2 minutes old.
+  const [, setClockTick] = useState(0);
   useEffect(() => {
     if (!visible) return;
-    const ticker = setInterval(() => setCooldownTick((tick) => tick + 1), 1_000);
-    return () => clearInterval(ticker);
-  }, [visible, provider, serverId, machineId]);
-  const cooldownLeftMs = provider ? client.refreshCooldownRemainingMs(serverId, machineId, provider) : 0;
+    const ticker = setClockInterval(() => setClockTick((tick) => tick + 1), CARD_CLOCK_MS);
+    return () => clearClockInterval(ticker);
+  }, [visible]);
   const rereadTimerRef = useRef<ReturnType<typeof setClockTimeout> | null>(null);
   const mountedRef = useRef(true);
   const pollGenerationRef = useRef(0);
   const subjectGenerationRef = useRef(0);
+
+  // The snapshot shown, for the reads that wait for a newer one.
+  const shownCollectedAt = result?.snapshot?.collectedAt;
+  const shownCollectedAtRef = useRef(shownCollectedAt);
+  useEffect(() => { shownCollectedAtRef.current = shownCollectedAt; }, [shownCollectedAt]);
 
   const readSnapshot = useCallback(async (subjectGeneration = subjectGenerationRef.current) => {
     if (!provider) return null;
@@ -121,7 +167,17 @@ export function useRuntimeUsageCard({
     setLoadError(false);
     try {
       const next = await client.read(serverId, machineId, provider);
-      if (mountedRef.current && subjectGenerationRef.current === subjectGeneration) setResult(next);
+      if (mountedRef.current && subjectGenerationRef.current === subjectGeneration) {
+        // A newer reading, however it came: a manual check's "timed out",
+        // "failed" or "Computer offline" no longer describes what is shown.
+        const outcome = currentCheckState();
+        if (
+          next.snapshot !== null
+          && next.snapshot.collectedAt !== shownCollectedAtRef.current
+          && (outcome === "timeout" || outcome === "failed" || outcome === "computer_offline")
+        ) setCheckState("idle");
+        setResult(next);
+      }
       return next;
     } catch {
       if (mountedRef.current && subjectGenerationRef.current === subjectGeneration) setLoadError(true);
@@ -129,26 +185,38 @@ export function useRuntimeUsageCard({
     } finally {
       if (mountedRef.current && subjectGenerationRef.current === subjectGeneration) setLoading(false);
     }
-  }, [client, machineId, provider, serverId]);
+  }, [client, currentCheckState, machineId, provider, serverId, setCheckState]);
 
   /**
-   * `afterSignIn`: reads after a sign-in nobody pressed Refresh for. They go on
-   * until a snapshot newer than `replacing` (the one shown) lands, for as long
-   * as the server's relay waits on a slow read, and end quietly either way.
+   * Reads the server's cache until a snapshot newer than `replacing` lands: a
+   * check the Computer took answers through the server's cache, not to this
+   * request. `manual`: a Check again waiting on a check already running (the
+   * server's cooldown) or an older server's `requested`; it ends as a timeout
+   * when nothing lands (a failed read counts as one more try). `quiet` (the
+   * card's own check, a sign-in): no state either way; the new snapshot simply
+   * replaces the old one. A manual wait that loses its subject is settled.
    */
-  const startFollowUpReads = useCallback((subjectGeneration = subjectGenerationRef.current, afterSignIn?: { replacing: string | undefined }) => {
-    const maxAttempts = afterSignIn ? SIGN_IN_MAX_READ_ATTEMPTS : POST_REFRESH_MAX_READ_ATTEMPTS;
+  const startFollowUpReads = useCallback((
+    subjectGeneration: number,
+    replacing: string | undefined,
+    mode: "manual" | "quiet" | "signIn",
+  ) => {
+    const subject = limitResetSubject;
     const generation = ++pollGenerationRef.current;
     let attempt = 0;
+    // Another subject took the card (or it unmounted), or a newer wait replaced this one.
+    const superseded = () => {
+      if (!mountedRef.current || subjectGenerationRef.current !== subjectGeneration) {
+        if (mode === "manual") settleCheckFor(subject);
+        return true;
+      }
+      return pollGenerationRef.current !== generation;
+    };
 
     const scheduleNext = () => {
-      if (
-        !mountedRef.current
-        || subjectGenerationRef.current !== subjectGeneration
-        || pollGenerationRef.current !== generation
-      ) return;
-      if (attempt >= maxAttempts) {
-        setRefreshState(afterSignIn ? "idle" : "unconfirmed");
+      if (superseded()) return;
+      if (attempt >= FOLLOW_UP_MAX_READ_ATTEMPTS) {
+        if (mode === "manual") setCheckState("timeout");
         return;
       }
       if (rereadTimerRef.current) clearClockTimeout(rereadTimerRef.current);
@@ -157,14 +225,12 @@ export function useRuntimeUsageCard({
         attempt += 1;
         if (provider) client.invalidate(serverId, machineId, provider);
         void readSnapshot(subjectGeneration).then((next) => {
-          if (
-            !next
-            || !mountedRef.current
-            || subjectGenerationRef.current !== subjectGeneration
-            || pollGenerationRef.current !== generation
-          ) return;
-          if (next.state === "fresh" && (!afterSignIn || next.snapshot?.collectedAt !== afterSignIn.replacing)) {
-            setRefreshState("idle");
+          if (superseded()) return;
+          if (next && next.snapshot !== null && next.snapshot.collectedAt !== replacing) {
+            if (mode === "manual") {
+              setCheckState("idle");
+              setAnswerFlash((flash) => flash + 1);
+            }
             return;
           }
           scheduleNext();
@@ -173,81 +239,126 @@ export function useRuntimeUsageCard({
     };
 
     scheduleNext();
-  }, [client, machineId, provider, readSnapshot, serverId]);
+  }, [client, limitResetSubject, machineId, provider, readSnapshot, serverId, setCheckState, settleCheckFor]);
 
-  const requestBackgroundRefresh = useCallback(async (subjectGeneration = subjectGenerationRef.current) => {
+  // The card's own check (`stale_or_missing`): the server answers 202 at
+  // once and the Computer's reading lands in its cache, so nothing waits on
+  // it and nothing spins. Only an offline Computer is worth saying.
+  const requestBackgroundRefresh = useCallback(async (subjectGeneration: number, replacing: string | undefined) => {
     if (!provider) return;
     try {
       const refresh = await client.refresh(serverId, machineId, provider, "stale_or_missing");
       if (!mountedRef.current || subjectGenerationRef.current !== subjectGeneration) return;
-      setRefreshState(refresh.state);
-      if (refresh.state === "requested" || refresh.state === "cooldown") startFollowUpReads(subjectGeneration);
-    } catch {
-      if (mountedRef.current && subjectGenerationRef.current === subjectGeneration) {
-        setRefreshState("computer_offline");
+      if (currentCheckState() === "checking") return;
+      if (refresh.state === "computer_offline") {
+        setCheckState("computer_offline");
+        return;
       }
+      if (refresh.state === "requested" || refresh.state === "cooldown") {
+        if (refresh.state === "requested" && currentCheckState() === "computer_offline") setCheckState("idle");
+        startFollowUpReads(subjectGeneration, replacing, "quiet");
+      }
+    } catch {
+      // A check nobody asked for that failed: the card stays as it was, Check again still offered.
     }
-  }, [client, machineId, provider, serverId, startFollowUpReads]);
+  }, [client, currentCheckState, machineId, provider, serverId, setCheckState, startFollowUpReads]);
 
   useEffect(() => {
     const subjectGeneration = ++subjectGenerationRef.current;
     mountedRef.current = true;
-    void readSnapshot(subjectGeneration).then((next) => {
-      if (subjectGenerationRef.current !== subjectGeneration) return;
-      if (next?.state === "stale" || next?.state === "missing") {
-        void requestBackgroundRefresh(subjectGeneration);
-      }
-    });
+    void readSnapshot(subjectGeneration);
     return () => {
       mountedRef.current = false;
       subjectGenerationRef.current += 1;
       pollGenerationRef.current += 1;
       if (rereadTimerRef.current) clearClockTimeout(rereadTimerRef.current);
     };
-  }, [readSnapshot, requestBackgroundRefresh]);
+  }, [readSnapshot]);
 
-  const refresh = useCallback(async () => {
+  // #587 site 6: check when the card opens, and when the tab comes back while
+  // it is open, if the snapshot is over 2 minutes old (or stale, or missing).
+  // Never on a timer: each check makes the Computer ask the provider, which
+  // limits it. The client's 2-minute window keeps it to one check at a time.
+  const autoCheck = useCallback(async () => {
     if (!provider) return;
     const subjectGeneration = subjectGenerationRef.current;
-    setRefreshState("requesting");
+    const next = await readSnapshot(subjectGeneration);
+    if (!next || !mountedRef.current || subjectGenerationRef.current !== subjectGeneration) return;
+    if (currentCheckState() === "checking" || !usageCheckDue(next, currentTimeMs())) return;
+    await requestBackgroundRefresh(subjectGeneration, next.snapshot?.collectedAt);
+  }, [currentCheckState, provider, readSnapshot, requestBackgroundRefresh]);
+  useEffect(() => {
+    if (!visible) return;
+    void autoCheck();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") void autoCheck();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, [autoCheck, visible]);
+
+  // Check again (`manual`): one "Checking…" until the Computer's answer or the
+  // server's timeout. A timeout keeps the old numbers and says so, with Retry;
+  // an offline Computer gets no button (pressing would not help).
+  const refresh = useCallback(async () => {
+    if (!provider) return;
+    const subject = limitResetSubject;
+    const subjectGeneration = subjectGenerationRef.current;
+    const replacing = shownCollectedAtRef.current;
+    pollGenerationRef.current += 1;
+    setCheckState("checking");
+    const lostSubject = () => {
+      if (mountedRef.current && subjectGenerationRef.current === subjectGeneration) return false;
+      settleCheckFor(subject);
+      return true;
+    };
     try {
       const next = await client.refresh(serverId, machineId, provider, "manual");
-      if (!mountedRef.current || subjectGenerationRef.current !== subjectGeneration) return;
-      // Manual refresh awaits the machine's reply through the server relay:
-      // a `fresh` result carries the snapshot itself (the client has already
-      // written it into the read cache), so surface it in place. The
-      // follow-up polling below only serves legacy `requested` replies.
+      if (lostSubject()) return;
+      // A `fresh` result carries the snapshot itself (the client has already
+      // written it into the read cache): show it in place. A newer snapshot
+      // that wants the account signed in again replaces the old numbers.
       if (next.state === "fresh") {
         if (next.snapshot) {
           setLoadError(false);
           setResult({ state: "fresh", snapshot: next.snapshot });
-          setRefreshState("idle");
+          setCheckState("idle");
+          setAnswerFlash((flash) => flash + 1);
         } else {
-          setRefreshState("unconfirmed");
+          setCheckState("timeout");
         }
         return;
       }
-      setRefreshState(next.state);
-      if (next.accepted || next.state === "cooldown") startFollowUpReads(subjectGeneration);
+      if (next.state === "timeout") setCheckState("timeout");
+      else if (next.state === "computer_offline") setCheckState("computer_offline");
+      else if (next.state === "unsupported") setCheckState("idle");
+      // A check already running (the server's cooldown) or an older server's
+      // `requested`: wait for the snapshot it brings.
+      else startFollowUpReads(subjectGeneration, replacing, "manual");
     } catch {
-      if (mountedRef.current && subjectGenerationRef.current === subjectGeneration) {
-        setRefreshState("computer_offline");
-      }
+      if (!lostSubject()) setCheckState("failed");
     }
-  }, [client, machineId, provider, serverId, startFollowUpReads]);
+  }, [client, limitResetSubject, machineId, provider, serverId, setCheckState, settleCheckFor, startFollowUpReads]);
   const handleRefresh = useCallback(() => {
     setLimitResetNote(null);
     void refresh();
   }, [refresh]);
+  // Raft's own read failed with nothing shown: Retry reads again, and checks
+  // as opening the card does if what it reads is old.
+  const handleRetryRead = useCallback(() => {
+    if (provider) client.invalidate(serverId, machineId, provider);
+    void autoCheck();
+  }, [autoCheck, client, machineId, provider, serverId]);
 
   // A sign-in that just succeeded: the server asks the Computer for fresh
   // usage (relayRuntimeAuthLogin), so read again until a snapshot newer than
   // the one shown lands, rather than keep showing the signed-out one until
   // the next refresh (#oar-raft:#52).
-  const shownCollectedAt = result?.snapshot?.collectedAt;
+  // A manual check already waiting for a newer snapshot covers it: never cut that wait short.
   const handleSignedIn = useCallback(() => {
-    startFollowUpReads(subjectGenerationRef.current, { replacing: shownCollectedAt });
-  }, [shownCollectedAt, startFollowUpReads]);
+    if (provider === "antigravity" || currentCheckState() === "checking") return;
+    startFollowUpReads(subjectGenerationRef.current, shownCollectedAtRef.current, "signIn");
+  }, [currentCheckState, provider, startFollowUpReads]);
 
   // The account whose reset the button spends (Codex reports one account):
   // the Computer's default one, never an agent's own folder's (`agentIds`).
@@ -276,11 +387,11 @@ export function useRuntimeUsageCard({
       pollGenerationRef.current += 1;
       setLoadError(false);
       setResult({ state: "fresh", snapshot: outcome.snapshot });
-      setRefreshState("idle");
+      setCheckState("idle");
     } else {
       void refresh();
     }
-  }, [client, machineId, provider, refresh, serverId]);
+  }, [client, machineId, provider, refresh, serverId, setCheckState]);
   const handleLimitResetOutcome = useCallback((outcome: RuntimeLimitResetOutcome) => {
     if (limitResetOutcomeIsSettled(outcome.result)) forgetLimitResetAttemptKey(limitResetSubject);
     const noteId = outcome.result ? limitResetNoteMessageId(outcome.result) : null;
@@ -329,6 +440,14 @@ export function useRuntimeUsageCard({
     [authRuntime, authStatus, authView, openConnectProvider, openSignIn, openSignOut, openSignOutProvider, surfaceUpgrade],
   );
 
+  const checkDue = usageCheckDue(result, currentTimeMs());
+  const check = useMemo<SurfaceUsageCheck>(() => ({
+    state: checkState,
+    due: checkDue,
+    answerFlash,
+    onCheck: handleRefresh,
+    onRetryRead: handleRetryRead,
+  }), [answerFlash, checkDue, checkState, handleRefresh, handleRetryRead]);
   const surface = (
     <RuntimeUsageSurface
       runtimeId={runtimeId}
@@ -337,9 +456,7 @@ export function useRuntimeUsageCard({
       result={result}
       loading={loading}
       loadError={loadError}
-      refreshState={refreshState}
-      cooldownLeftMs={cooldownLeftMs}
-      onRefresh={handleRefresh}
+      check={check}
       onClose={onClose}
       auth={surfaceAuth}
       runtimeName={getRuntimeDisplayName(runtimeId)}

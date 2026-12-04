@@ -19,11 +19,10 @@ import { getDb } from "../db/index";
 import { servers, taskEvents, tasks, users } from "../db/schema";
 import { createApiTest } from "../test/integration/apiTest";
 import { fixturePasswordHash } from "../test/integration/credentials";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 
 const test = createApiTest();
 
-async function setup(slug: string, opts: { flag: boolean }) {
+async function setup(slug: string) {
   const [owner] = await getDb().insert(users).values({
     email: `${slug}-${randomUUID()}@slock.test`,
     name: `${slug}-${randomUUID().slice(0, 8)}`,
@@ -37,14 +36,11 @@ async function setup(slug: string, opts: { flag: boolean }) {
   await addHuman(channel.id, owner!.id);
   const agent = await createAgent(server.id, `${slug}-bot-${randomUUID().slice(0, 4)}`, { runtime: "claude" });
   await addAgent(channel.id, agent.id);
-  // The reminder shares the task v2 flag. It chases only tasks with activity
-  // since the server turned task v2 on (servers.task_v2_on_since, #14438);
-  // left empty, its first evaluation would write "now", after this file's
-  // tasks: set it a day back, before every task here (the oldest is 9h).
-  if (opts.flag) {
-    await enableTaskV2ConversationsForServer(server.id);
-    await getDb().update(servers).set({ taskV2OnSince: new Date(Date.now() - 24 * 60 * 60 * 1000) }).where(eq(servers.id, server.id));
-  }
+  // The reminder chases only tasks with activity since the server turned
+  // task v2 on (servers.task_v2_on_since, #14438); left empty, its first
+  // evaluation would write "now", after this file's tasks: set it a day back,
+  // before every task here (the oldest is 9h).
+  await getDb().update(servers).set({ taskV2OnSince: new Date(Date.now() - 24 * 60 * 60 * 1000) }).where(eq(servers.id, server.id));
   const { apiKey } = await mintAgentCredential({
     agentId: agent.id,
     scopes: ["send", "read", "tasks", "channels"],
@@ -64,25 +60,8 @@ async function idleNudge(baseUrl: string, apiKey: string, body: unknown) {
   return { status: res.status, body: await res.json() as any };
 }
 
-test("flag off: 200 send false, reason disabled; a new session's ask lists the agent's open task", async ({ app }) => {
-  const { owner, channel, agent, apiKey } = await setup("idle-off", { flag: false });
-  const { tasks: [task] } = await taskService.createTasks(channel.id, "user", owner.id, [{ title: "waiting" }]);
-  assert.equal(typeof await taskService.assignTask(task!.id, { type: "agent", id: agent.id }, "user", owner.id), "object");
-
-  const res = await idleNudge(app.baseUrl, apiKey, {});
-  assert.equal(res.status, 200, JSON.stringify(res.body));
-  assert.deepEqual(res.body, { send: false, reason: "disabled", items: [], backlog: [], text: "" });
-
-  const fresh = await idleNudge(app.baseUrl, apiKey, { freshSession: true });
-  assert.equal(fresh.status, 200, JSON.stringify(fresh.body));
-  assert.equal(fresh.body.send, true);
-  assert.deepEqual(fresh.body.items.map((item: { taskNumber: number; reason: string }) => [item.taskNumber, item.reason]), [[task!.taskNumber, "new_session"]]);
-  assert.match(fresh.body.text, /waiting — new session/);
-  assert.match(fresh.body.text, /say why in its thread\./);
-});
-
 test("a bad body is refused before anything runs", async ({ app }) => {
-  const { apiKey } = await setup("idle-bad", { flag: true });
+  const { apiKey } = await setup("idle-bad");
   const negative = await idleNudge(app.baseUrl, apiKey, { backgroundTasks: -1 });
   assert.equal(negative.status, 400, JSON.stringify(negative.body));
   const notBoolean = await idleNudge(app.baseUrl, apiKey, { freshSession: "yes" });
@@ -91,7 +70,7 @@ test("a bad body is refused before anything runs", async ({ app }) => {
 
 test("#wg-ax:#32: rulesShown leaves the held-task rules out of the notice, and the answer says whether they are in it", async ({ app }) => {
   for (const rulesShown of [false, true]) {
-    const { owner, channel, agent, apiKey } = await setup(`idle-rules-${rulesShown}`, { flag: true });
+    const { owner, channel, agent, apiKey } = await setup(`idle-rules-${rulesShown}`);
     const { tasks: [task] } = await taskService.createTasks(channel.id, "user", owner.id, [{ title: "Rollout checklist" }]);
     assert.equal(typeof await taskService.assignTask(task!.id, { type: "agent", id: agent.id }, "user", owner.id), "object");
     const res = await idleNudge(app.baseUrl, apiKey, rulesShown ? { rulesShown } : {});
@@ -103,8 +82,8 @@ test("#wg-ax:#32: rulesShown leaves the held-task rules out of the notice, and t
   }
 });
 
-test("flag on: a task assigned by someone else is listed once with the notice; the next idle sends nothing", async ({ app }) => {
-  const { owner, channel, agent, apiKey } = await setup("idle-on", { flag: true });
+test("a task assigned by someone else is listed once with the notice; the next idle sends nothing", async ({ app }) => {
+  const { owner, channel, agent, apiKey } = await setup("idle-on");
   const { tasks: [task] } = await taskService.createTasks(channel.id, "user", owner.id, [{ title: "Rollout checklist" }]);
   assert.equal(typeof await taskService.assignTask(task!.id, { type: "agent", id: agent.id }, "user", owner.id), "object");
 
@@ -134,7 +113,7 @@ test("flag on: a task assigned by someone else is listed once with the notice; t
 });
 
 test("a todo with no assignee the agent created: past 8h it passes the response contract with a known reason and says why in `why`", async ({ app }) => {
-  const { channel, agent, apiKey } = await setup("idle-unassigned", { flag: true });
+  const { channel, agent, apiKey } = await setup("idle-unassigned");
   const { tasks: [task] } = await taskService.createTasks(channel.id, "agent", agent.id, [{ title: "Split-off work" }]);
   const fresh = await idleNudge(app.baseUrl, apiKey, {});
   assert.equal(fresh.status, 200, JSON.stringify(fresh.body));
@@ -154,13 +133,13 @@ test("a todo with no assignee the agent created: past 8h it passes the response 
     title: "Split-off work",
     status: "todo",
     reason: "stale",
-    why: "no assignee, you created it (untouched for 9h)",
+    why: "you created it, nobody took it (untouched for 9h)",
   }]);
   assert.ok(String(due.body.text).includes("raft task claim"), due.body.text);
 });
 
 test("#proj-runtime:#62: the Computer's idle ask is not the agent's progress; a write the agent makes is", async ({ app }) => {
-  const { owner, channel, agent, apiKey } = await setup("idle-progress", { flag: true });
+  const { owner, channel, agent, apiKey } = await setup("idle-progress");
   const { tasks: [task] } = await taskService.createTasks(channel.id, "user", owner.id, [{ title: "Open work" }]);
 
   // Asked by the Computer after every turn end: counted as progress, it

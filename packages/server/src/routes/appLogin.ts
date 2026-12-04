@@ -15,6 +15,7 @@
  */
 import { Router, type Request, type Response, type Router as RouterType } from "express";
 import {
+  APP_LOGIN_PATH,
   approveAppLogin,
   denyAppLogin,
   describeAppLogin,
@@ -32,12 +33,13 @@ import {
 import { SecondFactorError } from "../services/secondFactor/management";
 import { getDb } from "../db/index";
 import { refuse, type RefusalStatus } from "../lib/refusal";
-import { requireAuth, signAccessToken } from "../middleware/auth";
+import { issueAccessTokenForSessionWithTtl, requireAuth } from "../middleware/auth";
 import { attachAuthTraceIdentity } from "../middleware/requestObservability";
 import * as sessionService from "../services/sessionService";
 import { webSessionFamilyOf } from "../services/sessionService";
 import * as userService from "../services/userService";
 import { getConfiguredAppUrl } from "../config/appUrl";
+import { requestClientPlatform } from "../services/productEventContext";
 import { recordAuthSessionIssuedTrace } from "./authRefreshTrace";
 import { sendJsonServerError } from "./errorResponse";
 import { proofForAppLogin } from "../services/sessionIssueGate";
@@ -45,28 +47,60 @@ import { refuseUnverifiedApprover } from "./secondFactor";
 
 export const appLoginRouter: RouterType = Router();
 
-const APP_LOGIN_PATH = "/login/app";
-
 function resolveErrorStatus(error: string): number {
   return error === "request_expired" ? 410 : error === "request_already_resolved" ? 409 : 404;
 }
 
+/**
+ * A request's sentence, by the same split as its status: 409 and 410 come
+ * only from a real request, so they say what happened; every 404 (an unknown
+ * id, someone else's, a feature that is off) reads the same.
+ */
+function requestSentence(error: string, what: "sign-in" | "verification"): string {
+  if (error === "request_expired") return `This ${what} request has expired. Start again from the app.`;
+  if (error === "request_already_resolved") return `This ${what} request was already answered. Start again from the app if you still need to.`;
+  return `This ${what} link isn't valid. Start again from the app.`;
+}
+
+/** A refused app start (login or step-up), for the app's developer and the person who sees it. */
+const START_SENTENCES: Record<string, string> = {
+  return_uri_not_allowed: "This app's return address isn't registered with Raft, so it can't start here.",
+  client_mismatch: "This request names a different app than the one its return address belongs to.",
+  code_challenge_invalid: "This request is missing its security check, so it can't start.",
+  invalid_action: "This app asked to verify an action Raft doesn't know.",
+};
+
+/**
+ * A code the app could not exchange. Every 404 (an unknown code, another
+ * person's, a feature that is off) reads the same.
+ */
+function codeSentence(error: string): string {
+  switch (error) {
+    case "code_expired": return "This code has expired. Start again from the app.";
+    case "code_consumed": return "This code was already used. Start again from the app.";
+    case "pkce_mismatch": return "This code belongs to a different sign-in. Start again from the app.";
+    case "return_uri_mismatch": return "This code was issued to a different app. Start again from the app.";
+    default: return "This code isn't valid. Start again from the app.";
+  }
+}
+
 appLoginRouter.post("/start", async (req, res) => {
   try {
-    // Clients may also send platform / appEnv (informational, ignored) and
-    // codeChallengeMethod, which must be S256 when present, and clientId,
-    // which must match the registry client of returnUri when present.
+    // Clients may also send platform / appEnv (informational, ignored: the
+    // platform kept on the request is the X-Raft-Client-Platform header's,
+    // below) and codeChallengeMethod, which must be S256 when present, and
+    // clientId, which must match the registry client of returnUri when present.
     const body = (req.body ?? {}) as { returnUri?: unknown; codeChallenge?: unknown; codeChallengeMethod?: unknown; clientId?: unknown };
     if (typeof body.returnUri !== "string" || typeof body.codeChallenge !== "string") {
-      res.status(400).json({ error: "returnUri and codeChallenge are required", code: "invalid_request" });
+      refuse(res, 400, { code: "invalid_request", error: "returnUri and codeChallenge are required" });
       return;
     }
     if (body.clientId !== undefined && typeof body.clientId !== "string") {
-      res.status(400).json({ error: "clientId must be a string", code: "invalid_request" });
+      refuse(res, 400, { code: "invalid_request", error: "clientId must be a string" });
       return;
     }
     if (body.codeChallengeMethod !== undefined && body.codeChallengeMethod !== "S256") {
-      res.status(400).json({ error: "codeChallengeMethod must be S256", code: "code_challenge_invalid" });
+      refuse(res, 400, { code: "code_challenge_invalid", error: "codeChallengeMethod must be S256" });
       return;
     }
     const base = getConfiguredAppUrl();
@@ -74,9 +108,15 @@ appLoginRouter.post("/start", async (req, res) => {
       res.status(503).json({ error: "App login URL is not configured", code: "app_login_url_unavailable" });
       return;
     }
-    const started = await startAppLogin({ returnUri: body.returnUri, codeChallenge: body.codeChallenge, clientId: body.clientId });
+    const started = await startAppLogin({
+      returnUri: body.returnUri,
+      codeChallenge: body.codeChallenge,
+      clientId: body.clientId,
+      // Kept only when it is a native app's, for account_created.platform of a sign-up made on the login page.
+      clientPlatform: requestClientPlatform(req.get("x-raft-client-platform"), req.get("user-agent")),
+    });
     if (!started.ok) {
-      res.status(400).json({ error: "App login request is invalid", code: started.error });
+      refuse(res, 400, { code: started.error, error: START_SENTENCES[started.error] ?? "This app's sign-in request isn't valid." });
       return;
     }
     const loginUrl = new URL(`${base}${APP_LOGIN_PATH}`);
@@ -97,7 +137,7 @@ appLoginRouter.get("/requests/:id", requireAuth, async (req, res) => {
     const described = await describeAppLogin(String(req.params.id));
     if (!described.ok) {
       res.status(resolveErrorStatus(described.error)).json({
-        error: "App login request is not usable",
+        error: requestSentence(described.error, "sign-in"),
         code: described.error,
         ...(described.cancelUrl ? { redirectUrl: described.cancelUrl } : {}),
       });
@@ -117,7 +157,7 @@ appLoginRouter.post("/requests/:id/approve", requireAuth, async (req, res) => {
   try {
     const userId = req.userId;
     if (!userId) {
-      res.status(401).json({ error: "Authentication required", code: "auth_required" });
+      refuse(res, 401, { code: "auth_required", error: "Authentication required" });
       return;
     }
     // requireAuth admits only a person's own full session here (not a
@@ -127,7 +167,7 @@ appLoginRouter.post("/requests/:id/approve", requireAuth, async (req, res) => {
     const approved = await approveAppLogin(String(req.params.id), userId, approverFamilyId);
     if (!approved.ok) {
       res.status(resolveErrorStatus(approved.error)).json({
-        error: "App login request is not usable",
+        error: requestSentence(approved.error, "sign-in"),
         code: approved.error,
         ...(approved.redirectUrl ? { redirectUrl: approved.redirectUrl } : {}),
       });
@@ -143,7 +183,7 @@ appLoginRouter.post("/requests/:id/deny", requireAuth, async (req, res) => {
   try {
     const denied = await denyAppLogin(String(req.params.id));
     if (!denied.ok) {
-      res.status(resolveErrorStatus(denied.error)).json({ error: "App login request is not usable", code: denied.error });
+      res.status(resolveErrorStatus(denied.error)).json({ error: requestSentence(denied.error, "sign-in"), code: denied.error });
       return;
     }
     res.json({ redirectUrl: denied.redirectUrl });
@@ -158,11 +198,11 @@ appLoginRouter.post("/complete", async (req, res) => {
     // equal the one saved at start.
     const { code, codeVerifier, returnUri } = (req.body ?? {}) as { code?: unknown; codeVerifier?: unknown; returnUri?: unknown };
     if (typeof code !== "string" || typeof codeVerifier !== "string") {
-      res.status(400).json({ error: "code and codeVerifier are required", code: "invalid_request" });
+      refuse(res, 400, { code: "invalid_request", error: "code and codeVerifier are required" });
       return;
     }
     if (returnUri !== undefined && typeof returnUri !== "string") {
-      res.status(400).json({ error: "returnUri must be a string", code: "invalid_request" });
+      refuse(res, 400, { code: "invalid_request", error: "returnUri must be a string" });
       return;
     }
     // One transaction: the code is consumed, under the person's row lock,
@@ -182,13 +222,29 @@ appLoginRouter.post("/complete", async (req, res) => {
       const status = issued.error === "code_expired" || issued.error === "code_consumed" ? 410
         : issued.error === "pkce_mismatch" || issued.error === "return_uri_mismatch" ? 400
         : 404;
-      res.status(status).json({ error: "App login code could not be exchanged", code: issued.error });
+      res.status(status).json({ error: codeSentence(issued.error), code: issued.error });
       return;
     }
-    const { user, sessionId, familyId, refreshToken } = issued;
-    const accessToken = signAccessToken(user.id, familyId);
-    attachAuthTraceIdentity(req, { userId: user.id, sessionId, source: "app_login" });
-    recordAuthSessionIssuedTrace({ flow: "app_login", userId: user.id, sessionId });
+    const { user, sessionId, familyId, scope, issuedClientPlatform, refreshToken, expiresAt } = issued;
+    const { accessToken, ttlSeconds } = await issueAccessTokenForSessionWithTtl({
+      userId: user.id,
+      familyId,
+      scope,
+      issuedClientPlatform,
+      sessionExpiresAt: expiresAt,
+    });
+    attachAuthTraceIdentity(req, {
+      userId: user.id,
+      sessionId,
+      source: "app_login",
+      accessTokenTtlSeconds: ttlSeconds,
+    });
+    recordAuthSessionIssuedTrace({
+      flow: "app_login",
+      userId: user.id,
+      sessionId,
+      accessTokenTtlSeconds: ttlSeconds,
+    });
     res.json({ user, accessToken, refreshToken });
   } catch (err) {
     sendJsonServerError(req, res, { error: "Failed to complete app login", logPrefix: "api.auth.app-login.complete error:", err });
@@ -218,7 +274,7 @@ function noStore(res: Response): void {
 function stepUpRequestError(res: Response, error: string, redirectUrl?: string): void {
   // refusal-ok: the app login handoff's shape, with the callback (`redirectUrl`) the page hands back to the app
   res.status(resolveErrorStatus(error)).json({
-    error: "This verification request is not usable",
+    error: requestSentence(error, "verification"),
     code: error,
     ...(redirectUrl ? { redirectUrl } : {}),
   });
@@ -262,7 +318,13 @@ appLoginRouter.post("/step-up/start", requireAuth, async (req, res) => {
       const status: RefusalStatus = started.error === "not_enabled" || started.error === "passkey_not_found" ? 404
         : started.error === "second_factor_not_enabled" ? 409
         : 400;
-      refuse(res, status, { code: started.error, error: "App step-up is not available" });
+      refuse(res, status, {
+        code: started.error,
+        error: started.error === "not_enabled" ? "Verifying in the browser isn't available for this account."
+          : started.error === "passkey_not_found" ? "This account has no passkey that can be used here. Go back to the app and verify there."
+          : started.error === "second_factor_not_enabled" ? "This account has no second sign-in step turned on, so there is nothing to verify here. Go back to the app."
+          : START_SENTENCES[started.error] ?? "This app's verification request isn't valid.",
+      });
       return;
     }
     const stepUpUrl = new URL(`${base}${APP_STEP_UP_PATH}`);
@@ -363,7 +425,7 @@ appLoginRouter.post("/step-up/complete", requireAuth, async (req, res) => {
       const status: RefusalStatus = completed.error === "code_expired" || completed.error === "code_consumed" ? 410
         : completed.error === "pkce_mismatch" || completed.error === "return_uri_mismatch" ? 400
         : 404;
-      refuse(res, status, { code: completed.error, error: "The verification code could not be used" });
+      refuse(res, status, { code: completed.error, error: codeSentence(completed.error) });
       return;
     }
     res.json({ verified: true, verifiedAt: completed.verifiedAt.toISOString() });

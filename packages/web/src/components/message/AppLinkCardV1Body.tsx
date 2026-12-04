@@ -21,7 +21,9 @@ const catalog = defineCatalog(schema, {
 });
 const { registry } = defineRegistry(catalog, { actions: {}, components: {
   Stack: ({ children }) => <div className="flex min-w-0 flex-col gap-1.5">{children}</div>,
-  Text: ({ props }) => <Text.Sans size="small" variant={props.tone === "muted" ? "muted" : "default"} className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{props.text}</Text.Sans>,
+  // The App's quiet tone is its own data drawn quieter, not helper text (raft-ui's muted tone takes only a
+  // HelperText): the notes tier.
+  Text: ({ props }) => <Text.Sans size="small" variant={props.tone === "muted" ? "note" : "default"} className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{props.text}</Text.Sans>,
   Badge: ({ props }) => <Badge appearance="soft" className="max-w-full self-start whitespace-normal break-words">{props.text}</Badge>,
 } });
 

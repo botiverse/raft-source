@@ -6,8 +6,8 @@ import { fileURLToPath } from "node:url";
 import { eq, inArray, sql } from "drizzle-orm";
 import { getDb } from "./index";
 import { taskEvents, tasks } from "./schema";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 import * as taskService from "../services/taskService";
+import { seedPreV2Tasks } from "../test/integration/preV2Task";
 import { ensureTaskConversation } from "../services/taskConversationService";
 
 // Task v2: in_review is retired for task v2 tasks (#wg-task-v2:f7043517). The
@@ -52,11 +52,10 @@ test("in_review retired for task v2: the migration moves task v2 tasks in in_rev
   const server = await seed.server({ owner, members: [worker] });
   const channel = await seed.channel({ server, members: [owner, worker], name: "retire" });
 
-  // Pre-v2 tasks (flag off): one keeps its host thread, one gets its conversation below.
-  const { tasks: [preV2, preV2WithConversation] } = await taskService.createTasks(
+  // Pre-v2 tasks: one keeps its host thread, one gets its conversation below.
+  const { tasks: [preV2, preV2WithConversation] } = await seedPreV2Tasks(
     channel.id, "user", owner.id, [{ title: "pre-v2 in review" }, { title: "pre-v2, conversation since" }],
   );
-  await enableTaskV2ConversationsForServer(server.id);
   assert.ok(await ensureTaskConversation(preV2WithConversation!.id, { initiatingServerId: server.id }));
   // Created the v2 way: one in review (no conversation yet), one still to do.
   const { tasks: [v2InReview, v2Todo] } = await taskService.createTasks(

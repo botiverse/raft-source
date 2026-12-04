@@ -190,13 +190,6 @@ function mapDetail(detail: ApiTicketDetail): FeedbackTicketDetail {
   };
 }
 
-function responseCode(error: unknown): string | null {
-  if (!error || typeof error !== "object") return null;
-  const response = (error as { response?: { data?: unknown } }).response;
-  if (!response?.data || typeof response.data !== "object") return null;
-  const code = (response.data as { code?: unknown }).code;
-  return typeof code === "string" ? code : null;
-}
 
 function responseStatus(error: unknown): number | null {
   if (!error || typeof error !== "object") return null;
@@ -206,26 +199,14 @@ function responseStatus(error: unknown): number | null {
 
 export function feedbackTransportError(error: unknown): FeedbackTransportError {
   if (error instanceof FeedbackTransportError) return error;
-  const code = responseCode(error);
-  if (code === "feedback_submission_conflict" || code === "feedback_comment_conflict") {
-    return new FeedbackTransportError("conflict", { cause: error });
-  }
-  if (code === "feedback_not_found") {
-    return new FeedbackTransportError("not_found", { cause: error });
-  }
-  if (code === "feedback_rate_limited") {
-    return new FeedbackTransportError("rate_limited", { cause: error });
-  }
-  if (
-    code === "feedback_invalid"
-    || code === "feedback_attachment_too_large"
-    || code === "feedback_attachment_type_invalid"
-    || code === "feedback_attachment_count_invalid"
-    || code === "feedback_upload_invalid"
-  ) {
-    return new FeedbackTransportError("invalid", { cause: error });
-  }
-  if (responseStatus(error) === 401 || responseStatus(error) === 403) {
+  // refusal-ok: by status, which the feedback routes answer one to one for these kinds
+  // (409 conflict, 404 not found, 429 rate limited, 400/413/415 invalid); the codes only named them.
+  const status = responseStatus(error);
+  if (status === 409) return new FeedbackTransportError("conflict", { cause: error });
+  if (status === 404) return new FeedbackTransportError("not_found", { cause: error });
+  if (status === 429) return new FeedbackTransportError("rate_limited", { cause: error });
+  if (status === 400 || status === 413 || status === 415) return new FeedbackTransportError("invalid", { cause: error });
+  if (status === 401 || status === 403) {
     return new FeedbackTransportError("unauthorized", { cause: error });
   }
   return new FeedbackTransportError("unavailable", { cause: error });

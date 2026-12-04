@@ -20,6 +20,7 @@ import {
 } from "../reviewerIsolation";
 import { formatTaskAmended } from "./_format";
 import { writeAttachedUnseen, exitIfHeldTaskWrite } from "../freshness/_taskHold";
+import { defineTaskWrite, runTaskWrite, taskViewCheck, taskWriteFlags } from "./_taskWriteContinuation";
 
 interface AmendOpts extends TargetAliasOpts, ReviewerIsolationOpts {
   number: string;
@@ -47,6 +48,55 @@ function buildAmendBody(refArg: string | undefined, opts: Partial<AmendOpts>): A
   };
 }
 
+/** `raft task amend`'s request and what it prints for the response; held in the continuation pilot, a question (_taskWriteContinuation.ts). */
+export const TASK_AMEND_WRITE = defineTaskWrite({
+  name: "task amend",
+  action: "task_amend",
+  verb: "amend",
+  async send(ctx, agentContext, body: AgentApiTaskAmendBody) {
+    const agentApi = createAgentApiSurfaceClient(ctx.createApiClient(agentContext));
+    try {
+      return await agentApi.tasks.amend(body);
+    } catch (err) {
+      if (body.freshnessContextMode === "withheld") {
+        throw new CliError({
+          code: "AMEND_FAILED",
+          message: "Reviewer-isolation task amendment failed; upstream response detail was withheld.",
+          cause: err,
+        });
+      }
+      throw err;
+    }
+  },
+  finish(ctx, agentId, body, res) {
+    const reviewerIsolation = body.freshnessContextMode === "withheld";
+    if (!res.ok) {
+      const rateLimited = rateLimitedResponseError(res);
+      if (rateLimited) throw rateLimited;
+      throw new CliError({
+        code: res.status >= 500 ? "SERVER_5XX" : "AMEND_FAILED",
+        message: reviewerIsolation
+          ? `Reviewer-isolation task amendment failed (HTTP ${res.status}); upstream error detail was withheld.`
+          : res.error ?? `HTTP ${res.status}`,
+      });
+    }
+    if (!res.data) {
+      throw new CliError({ code: "INVALID_JSON_RESPONSE", message: "Agent API taskAmend returned an empty response body" });
+    }
+    exitIfHeldTaskWrite(ctx, agentId, "task_amend", body, res.data, { reviewerIsolation });
+    writeText(ctx.io, formatTaskAmended(res.data), NL);
+    writeAttachedUnseen(ctx, agentId, res.data);
+  },
+  rerun: (body) => `raft task amend ${taskWriteFlags([
+    ["--target", body.channel],
+    ["--number", body.task_number],
+    ["--title", body.title],
+    ["--description", body.description],
+    ["--clear-description", body.description === null],
+  ])}`,
+  check: (body) => taskViewCheck(body),
+});
+
 export const taskAmendCommand = defineCommand(
   {
     name: "amend",
@@ -66,40 +116,8 @@ export const taskAmendCommand = defineCommand(
   },
   async (ctx, refArg: string | undefined, opts: Partial<AmendOpts> = {}) => {
     const body = buildAmendBody(refArg, opts);
-    const reviewerIsolation = reviewerIsolationEnabled(opts, ctx.env);
-    if (reviewerIsolation) body.freshnessContextMode = "withheld";
-    const agentContext = ctx.loadAgentContext();
-    const client = ctx.createApiClient(agentContext);
-    const agentApi = createAgentApiSurfaceClient(client);
-    let res;
-    try {
-      res = await agentApi.tasks.amend(body);
-    } catch (err) {
-      if (reviewerIsolation) {
-        throw new CliError({
-          code: "AMEND_FAILED",
-          message: "Reviewer-isolation task amendment failed; upstream response detail was withheld.",
-          cause: err,
-        });
-      }
-      throw err;
-    }
-    if (!res.ok) {
-      const rateLimited = rateLimitedResponseError(res);
-      if (rateLimited) throw rateLimited;
-      throw new CliError({
-        code: res.status >= 500 ? "SERVER_5XX" : "AMEND_FAILED",
-        message: reviewerIsolation
-          ? `Reviewer-isolation task amendment failed (HTTP ${res.status}); upstream error detail was withheld.`
-          : res.error ?? `HTTP ${res.status}`,
-      });
-    }
-    if (!res.data) {
-      throw new CliError({ code: "INVALID_JSON_RESPONSE", message: "Agent API taskAmend returned an empty response body" });
-    }
-    exitIfHeldTaskWrite(ctx, agentContext.agentId, "task_amend", body, res.data, { reviewerIsolation });
-    writeText(ctx.io, formatTaskAmended(res.data), NL);
-    writeAttachedUnseen(ctx, agentContext.agentId, res.data);
+    if (reviewerIsolationEnabled(opts, ctx.env)) body.freshnessContextMode = "withheld";
+    await runTaskWrite(ctx, ctx.loadAgentContext(), TASK_AMEND_WRITE, body);
   },
 );
 

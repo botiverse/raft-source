@@ -1,5 +1,7 @@
 import { useCallback } from "react";
 import { AppCard } from "./AppCard";
+import { AppCardMenu } from "./AppNavigationBar";
+import { useRailPlacesOn } from "../../components/layout/railPlaces";
 import { canEditSourceOwnedConnectedApp } from "./connected-apps/connectedAppStatus";
 import { CONNECTED_APPS_GRID_CLASS } from "./connected-apps/connectedAppCatalog";
 import type { InstalledConnectedApp, ServerRegisteredApp } from "./connected-apps/connectedAppTypes";
@@ -10,7 +12,7 @@ interface YoursAppActions {
   onOpenInstalled: (app: InstalledConnectedApp) => void;
   /** Its waiting update: today's review. */
   onReviewInstalled: (app: InstalledConnectedApp) => void;
-  /** A connected service: its editor (App managers only). */
+  /** A connected service: its editor (App managers), or its read-only detail (members, `canOpenServices`). */
   onOpenService: (app: { id: string }) => void;
   /** Its accounts, where a sign-in is renewed and a failure is read. */
   onOpenServiceAccounts: (app: { id: string }) => void;
@@ -22,16 +24,23 @@ interface YoursAppActions {
  * One App under Yours as the redesign's card. The card opens what the App's
  * row opened, and its state button the state's step; a viewer who can't
  * open or act gets a card without that button (today's permission checks:
- * everyone reads an installed App's detail, only App managers open an editor).
+ * everyone reads an installed App's detail, only App managers open an editor;
+ * while MCP App accounts are on, a member opens a connected service's
+ * detail too, R15).
  */
-function YoursAppCard({ entry, canManage, makerName, onOpenInstalled, onReviewInstalled, onOpenService, onOpenServiceAccounts, onEditBuilt }: {
+function YoursAppCard({ entry, canManage, canOpenServices, makerName, openAppKey, onOpenInstalled, onReviewInstalled, onOpenService, onOpenServiceAccounts, onEditBuilt }: {
   entry: YoursApp;
   canManage: boolean;
-  /** Who made an App built here ("Internal · made by"), when the Server's people still have them. */
+  /** A connected service's card opens its detail (App managers, or members while MCP App accounts are on). */
+  canOpenServices: boolean;
+  /** Who made an App built here ("Built in-house · by"), when the Server's people still have them. */
   makerName: string | null;
+  openAppKey: string | null;
 } & YoursAppActions) {
+  // The ⋮ (Add to / Remove from navigation bar) is the person's places' (rail_places_v0): off, the card as before.
+  const railPlacesOn = useRailPlacesOn();
   const opens = entry.kind === "installed"
-    || (canManage && (entry.kind === "service" || canEditSourceOwnedConnectedApp(entry.app.status)));
+    || (entry.kind === "service" ? canOpenServices : canManage && canEditSourceOwnedConnectedApp(entry.app.status));
   const handleOpen = useCallback(() => {
     if (entry.kind === "installed") onOpenInstalled(entry.app);
     else if (entry.kind === "service") onOpenService(entry.app);
@@ -49,6 +58,11 @@ function YoursAppCard({ entry, canManage, makerName, onOpenInstalled, onReviewIn
       creatorName={makerName}
       onOpen={opens ? handleOpen : undefined}
       onAction={canManage && opens ? handleAction : undefined}
+      // An installed App's and a connected service's details open beside the list (an App built here and not installed opens its editor).
+      selected={entry.kind !== "built" && openAppKey === entry.app.id}
+      appKey={entry.app.id}
+      // A Raft App installed here may go on the person's navigation bar (Add / Remove from navigation bar).
+      menu={railPlacesOn && entry.kind === "installed" ? <AppCardMenu clientId={entry.app.id} name={entry.app.name} /> : null}
       testId={`connected-app-item-${entry.app.id}`}
     />
   );
@@ -58,11 +72,15 @@ function YoursAppCard({ entry, canManage, makerName, onOpenInstalled, onReviewIn
  * Yours' collection: the redesign's card for every App. Edit and Uninstall
  * are in the installed detail the card opens.
  */
-export function YoursAppsList({ apps, canManage, makerNames, onOpenInstalled, onReviewInstalled, onOpenService, onOpenServiceAccounts, onEditBuilt }: {
+export function YoursAppsList({ apps, canManage, canOpenServices, makerNames, openAppKey = null, onOpenInstalled, onReviewInstalled, onOpenService, onOpenServiceAccounts, onEditBuilt }: {
   apps: readonly YoursApp[];
   canManage: boolean;
+  /** A connected service's card opens its detail (App managers, or members while MCP App accounts are on). */
+  canOpenServices: boolean;
   /** The Server's people by user id (`appMakerNames`): a card names who made an App built here. */
   makerNames: ReadonlyMap<string, string>;
+  /** The App whose details are open beside the list (its id): its card shows selected. */
+  openAppKey?: string | null;
 } & YoursAppActions) {
   return (
     <div className={CONNECTED_APPS_GRID_CLASS} data-testid="connected-apps-yours-collection">
@@ -71,7 +89,9 @@ export function YoursAppsList({ apps, canManage, makerNames, onOpenInstalled, on
           key={entry.key}
           entry={entry}
           canManage={canManage}
+          canOpenServices={canOpenServices}
           makerName={entry.view.createdByUserId ? makerNames.get(entry.view.createdByUserId) ?? null : null}
+          openAppKey={openAppKey}
           onOpenInstalled={onOpenInstalled}
           onReviewInstalled={onReviewInstalled}
           onOpenService={onOpenService}

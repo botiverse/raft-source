@@ -21,7 +21,13 @@ describe("reaction sprite assets", () => {
       readFileSync(publicManifestPath, "utf8"),
     );
 
-    assert.deepEqual(publicManifest, REACTION_SPRITE_MANIFEST);
+    // The TS copy leaves out the English labels, which only the apps read.
+    const { items, ...rest } = publicManifest;
+    assert.deepEqual(
+      { ...rest, items: items.map(({ label: _label, ...item }: { label: string }) => item) },
+      REACTION_SPRITE_MANIFEST,
+    );
+    assert.ok(items.every((item: { label?: string }) => typeof item.label === "string" && item.label.length > 0));
   });
 
   it("generates the web sprite as the only public reaction image", () => {

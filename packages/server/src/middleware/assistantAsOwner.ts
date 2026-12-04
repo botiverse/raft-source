@@ -155,7 +155,8 @@ export async function authenticateAssistantAsOwner(req: Request, res: Response, 
   // The owner's routes read the server from the header (requireServer); it is the assistant's.
   req.headers["x-server-id"] = agent.serverId;
 
-  const scope: AssistantOwnerActionRequestScope = { agentId: agent.id, serverId: agent.serverId, ownerUserId, params, body };
+  const agentOrchestrator = req.app.get("agentOrchestrator") as AssistantOwnerActionRequestScope["agentOrchestrator"] | undefined;
+  const scope: AssistantOwnerActionRequestScope = { agentId: agent.id, serverId: agent.serverId, ownerUserId, params, body, ...(agentOrchestrator ? { agentOrchestrator } : {}) };
   const label = await ownerLabel(ownerUserId);
   const admitted = await action.admit(scope, label);
   if (!admitted.ok) {

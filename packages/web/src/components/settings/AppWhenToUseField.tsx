@@ -1,7 +1,7 @@
 import { useId } from "react";
 import type { ChangeEventHandler } from "react";
 import { useIntl } from "react-intl";
-import { Input } from "@botiverse/raft-ui";
+import { Input, helperText } from "@botiverse/raft-ui";
 import FormField from "../ui/FormField";
 import { APP_WHEN_TO_USE_MAX_CODE_POINTS, countAppWhenToUseCharacters, isAppWhenToUseTooLong } from "@botiverse/raft-shared";
 
@@ -12,7 +12,7 @@ export function AppWhenToUseField({ value, onChange }: { value: string; onChange
   const invalid = isAppWhenToUseTooLong(value);
   const limit = APP_WHEN_TO_USE_MAX_CODE_POINTS;
   return (
-    <FormField label={formatMessage({ id: "settings.connectedApps.whenToUseLabel" })} size="compact" hint={formatMessage({ id: "settings.connectedApps.whenToUseHint" })} error={invalid ? formatMessage({ id: "settings.connectedApps.whenToUseTooLong" }, { limit }) : undefined} optional>
+    <FormField label={formatMessage({ id: "settings.connectedApps.whenToUseLabel" })} size="compact" hint={helperText(formatMessage({ id: "settings.connectedApps.whenToUseHint" }), { why: "audience", about: "when to use" })} error={invalid ? formatMessage({ id: "settings.connectedApps.whenToUseTooLong" }, { limit }) : undefined} optional>
       <Input type="text" value={value} onChange={onChange} className="w-full"
         aria-invalid={invalid} aria-describedby={`${id}-count`}
         placeholder={formatMessage({ id: "settings.connectedApps.whenToUsePlaceholder" })} />

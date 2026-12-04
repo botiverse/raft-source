@@ -221,8 +221,13 @@ test("T9′ server did not sign the kind (old server) → unsupported at attesta
   assert.deepEqual(h.calls.map((c) => c.hop), ["attestation"]);
 });
 
-test("T10′ worker classification: only stage create + 400 + the exact string is unsupported", async () => {
+test("T10′ worker classification: only stage create + 400 + unsupported_capability or the exact string is unsupported", async () => {
   const cases: Array<[string, () => Response, FeedbackAgentEventTailOutcome["status"]]> = [
+    ["the worker's code and sentence", () => json({ error: AGENT_EVENT_TAIL_OLD_WORKER_UNSUPPORTED_ERROR, code: "unsupported_capability" }, 400), "unsupported"],
+    ["the code with another sentence", () => json({ error: "This worker does not take that kind.", code: "unsupported_capability" }, 400), "unsupported"],
+    ["the code but 500", () => json({ error: "x y", code: "unsupported_capability" }, 500), "failed"],
+    ["another code, the exact string", () => json({ error: AGENT_EVENT_TAIL_OLD_WORKER_UNSUPPORTED_ERROR, code: "invalid_input" }, 400), "unsupported"],
+    ["another code, another sentence", () => json({ error: "attestation.metadata.feedbackReportId is invalid", code: "invalid_input" }, 400), "failed"],
     ["exact old-worker string", () => json({ error: AGENT_EVENT_TAIL_OLD_WORKER_UNSUPPORTED_ERROR }, 400), "unsupported"],
     ["another validation 400", () => json({ error: "attestation.metadata.feedbackReportId is invalid" }, 400), "failed"],
     ["string with a suffix", () => json({ error: `${AGENT_EVENT_TAIL_OLD_WORKER_UNSUPPORTED_ERROR}!` }, 400), "failed"],

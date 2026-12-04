@@ -43,3 +43,8 @@ export interface ComposerReference {
   token: string;
   onSent: () => void;
 }
+
+/** The text a message carries with a composer reference: its own text, then the token on a line of its own. */
+export function withComposerReference(content: string, reference: Pick<ComposerReference, "token"> | null | undefined): string {
+  return reference ? `${content.replace(/\s+$/, "")}\n\n${reference.token}` : content;
+}

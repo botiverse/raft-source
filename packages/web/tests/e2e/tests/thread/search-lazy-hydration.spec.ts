@@ -21,8 +21,15 @@ test.describe("thread search lazy hydration", () => {
       if (request.method() === "GET" && request.url().includes(`/messages/channel/${seeded.threadChannelId}`)
         && request.url().includes("limit=50") && request.url().includes("before=")) pages.push(request.url());
     });
+    // Follow the link from inside Raft (a same-origin referrer). A load with no
+    // referrer is a landing from outside, which draws the "Open in Raft
+    // Desktop" banner after its /auth/me read; arriving after the reply was
+    // centred, it shrinks the scroller from the top and moves the reply off
+    // centre (and changes clientHeight during the keyboard checks below).
+    // The landing offer is not what this test is about.
     await page.goto(`/s/${scenario.seed.server.slug}/channel/${scenario.seed.channel.id}`
-      + `?thread=${scenario.seed.channel.id}:${seeded.parentId}&msg=${seeded.newerReplyId}`);
+      + `?thread=${scenario.seed.channel.id}:${seeded.parentId}&msg=${seeded.newerReplyId}`,
+    { referer: new URL("/", testInfo.project.use.baseURL).href });
     await expectThreadFocusedWindow(page, seeded.newerReplyId);
     const scroller = page.getByTestId("thread-message-scroller");
     await scroller.evaluate((element) => {

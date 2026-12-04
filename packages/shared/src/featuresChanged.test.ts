@@ -11,7 +11,9 @@ import {
   agentServerFeaturesEqual,
   normalizeAgentServerFeatures,
   pickAgentServerFeatures,
+  readWorkerRuntimesFeature,
   withAgentServerFeatures,
+  workerRuntimeVerdict,
   type AgentConfig,
 } from "./index";
 
@@ -65,7 +67,7 @@ test("equal: order and duplicates in enabledApps, and false against absent, are 
   assert.equal(agentServerFeaturesEqual({ enabledApps: ["a"] }, { enabledApps: ["a", "b"] }), false);
   assert.equal(agentServerFeaturesEqual({ enabledApps: ["a"] }, { enabledApps: ["b"] }), false);
   for (const key of AGENT_SERVER_FEATURE_KEYS) {
-    if (key === "enabledApps" || key === "inboxItemsLaunchAt") continue;
+    if (key === "enabledApps" || key === "inboxItemsLaunchAt" || key === "workerRuntimes") continue;
     assert.equal(agentServerFeaturesEqual({ [key]: true }, {}), false, key);
   }
 });
@@ -118,4 +120,46 @@ test("inboxItemsLaunchAt: a different launch time is a change; one without inbox
   assert.equal(agentServerFeaturesEqual({ inboxItems: true, inboxItemsLaunchAt: LAUNCH_AT }, { inboxItems: true, inboxItemsLaunchAt: "2026-02-01T00:00:00.000Z" }), false);
   assert.equal(agentServerFeaturesEqual({ inboxItems: true, inboxItemsLaunchAt: LAUNCH_AT }, { inboxItems: true, inboxItemsLaunchAt: LAUNCH_AT }), true);
   assert.equal(agentServerFeaturesEqual({ inboxItemsLaunchAt: LAUNCH_AT }, {}), true);
+});
+
+// Worker v1 step 2: `workerRuntimes`, per (Server, Computer). A bad value is
+// an older Server's (absent): a Worker runs only on its parent's runtime.
+const WR = { serverAllows: ["codex", "claude"], ownerTurnedOn: ["pi", "codex", "codex"], owner: { name: "alice" } };
+
+test("workerRuntimes: read sorted and de-duplicated; any other shape is absent", () => {
+  assert.deepEqual(readWorkerRuntimesFeature(WR), { serverAllows: ["claude", "codex"], ownerTurnedOn: ["codex", "pi"], owner: { name: "alice" } });
+  assert.deepEqual(readWorkerRuntimesFeature({ serverAllows: [], ownerTurnedOn: [], owner: null }), { serverAllows: [], ownerTurnedOn: [], owner: null }, "a Public Computer");
+  assert.deepEqual(readWorkerRuntimesFeature({ serverAllows: [], ownerTurnedOn: [], owner: { name: "李雷" } }), { serverAllows: [], ownerTurnedOn: [], owner: { name: "李雷" } });
+  // A bad or missing owner never costs the runtimes: it reads as Public.
+  for (const owner of [undefined, "alice", { name: "a b" }, { name: "a.b" }, { name: "x".repeat(65) }, { name: 1 }]) {
+    assert.deepEqual(readWorkerRuntimesFeature({ serverAllows: ["codex"], ownerTurnedOn: ["codex"], owner }), { serverAllows: ["codex"], ownerTurnedOn: ["codex"], owner: null }, JSON.stringify(owner));
+  }
+  for (const bad of [undefined, null, "codex", ["codex"], {}, { serverAllows: ["codex"] }, { serverAllows: "codex", ownerTurnedOn: [], owner: null }, { serverAllows: ["Codex"], ownerTurnedOn: [], owner: null }, { serverAllows: [1], ownerTurnedOn: [], owner: null }, { serverAllows: ["kimi sdk"], ownerTurnedOn: [], owner: null }, { serverAllows: Array.from({ length: 65 }, (_, i) => `r${i}`), ownerTurnedOn: [], owner: null }]) {
+    assert.equal(readWorkerRuntimesFeature(bad), undefined, JSON.stringify(bad));
+  }
+});
+
+test("workerRuntimes: picked, normalized, compared and applied as a value; a bad one is dropped", () => {
+  assert.deepEqual(pickAgentServerFeatures(config({ workerV1: true, workerRuntimes: WR })), { workerV1: true, workerRuntimes: { serverAllows: ["claude", "codex"], ownerTurnedOn: ["codex", "pi"], owner: { name: "alice" } } });
+  assert.deepEqual(pickAgentServerFeatures(config({ workerRuntimes: { serverAllows: ["x"] } as never })), {});
+  assert.deepEqual(normalizeAgentServerFeatures({ workerRuntimes: WR }), { workerRuntimes: { serverAllows: ["claude", "codex"], ownerTurnedOn: ["codex", "pi"], owner: { name: "alice" } }, enabledApps: [] });
+  assert.equal(agentServerFeaturesEqual({ workerRuntimes: WR }, { workerRuntimes: { serverAllows: ["claude", "codex"], ownerTurnedOn: ["pi", "codex"], owner: { name: "alice" } } }), true, "order and duplicates are no change");
+  assert.equal(agentServerFeaturesEqual({ workerRuntimes: WR }, { workerRuntimes: { ...WR, owner: null } }), false, "made Public");
+  assert.equal(agentServerFeaturesEqual({ workerRuntimes: WR }, { workerRuntimes: { ...WR, ownerTurnedOn: ["codex"] } }), false, "the owner turned pi off");
+  assert.equal(agentServerFeaturesEqual({ workerRuntimes: WR }, { workerRuntimes: { ...WR, serverAllows: ["codex"] } }), false, "the Server withdrew claude");
+  assert.equal(agentServerFeaturesEqual({ workerRuntimes: WR }, {}), false);
+  assert.equal(agentServerFeaturesEqual({}, {}), true);
+  const on = withAgentServerFeatures(config(), { workerRuntimes: WR });
+  assert.deepEqual(on.workerRuntimes, { serverAllows: ["claude", "codex"], ownerTurnedOn: ["codex", "pi"], owner: { name: "alice" } });
+  assert.equal("workerRuntimes" in withAgentServerFeatures(on, {}), false, "absent from the new values: removed");
+});
+
+test("workerRuntimes: the verdict for one runtime, whose decision it is", () => {
+  const feature = readWorkerRuntimesFeature(WR);
+  assert.equal(workerRuntimeVerdict(feature, "claude", "claude"), "yours");
+  assert.equal(workerRuntimeVerdict(undefined, "claude", "claude"), "yours", "its own runtime whatever the Server says");
+  assert.equal(workerRuntimeVerdict(feature, "claude", "codex"), "allowed");
+  assert.equal(workerRuntimeVerdict(feature, "codex", "claude"), "not_turned_on");
+  assert.equal(workerRuntimeVerdict(feature, "claude", "pi"), "not_allowed", "turned on, but not run here by the Server");
+  assert.equal(workerRuntimeVerdict(undefined, "claude", "codex"), "not_allowed", "an older Server");
 });

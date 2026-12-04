@@ -2,7 +2,7 @@ import { beginJointMembershipDeparture, departureHostSideSubject, removeJointHum
 import { queueArchiveForEmptiedHostSides, snapshotJointHostSides, type JointHostSideSnapshot } from "./jointHostSideArchive";
 import { announceJointInvitesForJoints } from "./listChangedRealtime";
 import { recordOrdinaryJointAdmissions } from "./jointAdmissionKind";
-import { acquireJointSourceExitFlagReadLock, resolveJointSourceExitJointIds, jointHumanConnectedIdentitySql, jointHumanHasLiveSourceSql, jointMembershipRemovalPendingSql, jointConversationFamilySql, resolveJointHumanMembershipScopes, jointEntryIdentitySql, resolveJointGuestEntryJointIds } from "./jointHumanMembershipAccess";
+import { acquireJointSourceExitFlagReadLock, resolveJointSourceExitJointIds, jointHumanConnectedIdentitySql, jointHumanHasLiveSourceSql, jointMembershipRemovalPendingSql, jointConversationFamilySql, resolveJointHumanMembershipScopes, jointEntryIdentitySql } from "./jointHumanMembershipAccess";
 import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import type { DatabaseExecutor } from "../db";
 import { channels, jointChannelServers } from "../db/schema";
@@ -238,14 +238,6 @@ export async function prepareJointHumanMembershipMirror(
   }
   const sourceExit = await resolveJointSourceExitJointIds(jointIds, tx);
   const exit = mutation === "revalidate" && mirrorOptions.exit === true;
-  // P3 (Tenny/Cody, PR #13205): preserving an existing bound Guest (the
-  // eligibility rows behind conversion finalize, reconciliation) is ungated;
-  // admitting a NEW Guest (an explicit join of named people below) needs the
-  // host's external_channels_v1 at admission time.
-  const guestJoints = "ungated" as const;
-  const admitGuestJoints = mutation === "join"
-    ? await resolveJointGuestEntryJointIds(scopes.map(scope => scope.jointId), tx)
-    : [];
   // Under J and before the change: which hosts' sides still have a member, so
   // the removal that empties one archives the joint (jointHostSideArchive.ts).
   // With source exit a disconnect/retire can take host-side people out of J
@@ -285,7 +277,7 @@ export async function prepareJointHumanMembershipMirror(
             AND NOT EXISTS (SELECT 1 FROM server_members sm
               JOIN joint_channel_servers ap ON ap.joint_channel_id=a.joint_channel_id AND ap.server_id=sm.server_id
               WHERE sm.server_id=a.server_id AND sm.user_id=a.user_id
-                AND ${jointEntryIdentitySql("sm", "ap", "ungated")})`);
+                AND ${jointEntryIdentitySql("sm", "ap")})`);
       }
       if (mutation === "disconnect" || mutation === "retire") {
         const resolved = (await resolveJointHumanMembershipScopes({ localChannelIds: [scope.localChannelId] }, tx)).get(scope.localChannelId);
@@ -314,13 +306,13 @@ export async function prepareJointHumanMembershipMirror(
             SELECT sm.user_id AS "userId" FROM server_members sm
             JOIN joint_channel_servers p ON p.joint_channel_id=${scope.jointId}::uuid
               AND p.local_channel_id=${scope.localChannelId}::uuid AND p.server_id=sm.server_id
-            WHERE sm.server_id=${scope.serverId}::uuid AND ${jointEntryIdentitySql("sm", "p", admitGuestJoints)}
+            WHERE sm.server_id=${scope.serverId}::uuid AND ${jointEntryIdentitySql("sm", "p")}
               AND sm.user_id IN (${sql.join(userIds.map(id => sql`${id}::uuid`), sql`, `)})`);
           if (new Set(allowed.rows.map(row => row.userId)).size !== new Set(userIds).size) {
             throw new Error("Channel capability required");
           }
         }
-        const eligible = sql`SELECT ch.user_id,ch.joined_at FROM (${jointHumanEntryChannelHumanRows(scope.jointId, guestJoints)}) ch
+        const eligible = sql`SELECT ch.user_id,ch.joined_at FROM (${jointHumanEntryChannelHumanRows(scope.jointId)}) ch
           WHERE ch.server_id=${scope.serverId}::uuid AND ${selectedUsers}`;
         const added = await upsertJointMemberEpisodes(tx, scope.jointId, eligible);
         if (added.length > 0) {
@@ -412,8 +404,8 @@ export async function prepareJointHumanMembershipMirror(
 /** The CH rows of J's active joint projections whose person holds that
  * entry's identity: the people an explicit join admits through each source
  * projection. A Guest of the host is eligible through its bound host
- * projection (P3), ungated: membership writes never depend on the access flag. */
-function jointHumanEntryChannelHumanRows(jointId: string, guestJoints: readonly string[] | "ungated" = "ungated") {
+ * projection (P3). */
+function jointHumanEntryChannelHumanRows(jointId: string) {
   return sql`SELECT p.joint_channel_id, p.server_id, ch.user_id, ch.joined_at
     FROM joint_channel_servers p
     JOIN joint_channels j ON j.id = p.joint_channel_id AND j.status = 'active'
@@ -421,7 +413,7 @@ function jointHumanEntryChannelHumanRows(jointId: string, guestJoints: readonly 
     JOIN servers s ON s.id = p.server_id AND s.deleted_at IS NULL
     JOIN channel_humans ch ON ch.channel_id = c.id
     JOIN server_members sm ON sm.server_id = p.server_id AND sm.user_id = ch.user_id
-      AND ${jointEntryIdentitySql("sm", "p", guestJoints)}
+      AND ${jointEntryIdentitySql("sm", "p")}
     WHERE p.joint_channel_id = ${jointId}::uuid AND p.status = 'active'
       AND NOT (${jointMembershipRemovalPendingSql(sql`p.joint_channel_id`, "user", sql`ch.user_id`)})`;
 }

@@ -52,7 +52,7 @@ export function AgentActionRows({
         <>
           <AgentStartStopRow agentId={agentId} canStopAgent={canStopAgent} onShowStopConfirm={onShowStopConfirm} computerOffline={computerOffline} onStartSettled={onStartSettled} />
           {restartResetOffered(true, computerOffline) && (
-            <ListRow variant="plain" onClick={onShowResetDialog} data-testid="agent-restart-reset-action">
+            <ListRow variant="plain" action onClick={onShowResetDialog} data-testid="agent-restart-reset-action">
               <ListRowIcon><RotateCcw /></ListRowIcon>
               <ListRowBody><ListRowTitle>{formatMessage({ id: "agent.detail.restartReset" })}</ListRowTitle></ListRowBody>
             </ListRow>
@@ -61,7 +61,7 @@ export function AgentActionRows({
       )}
       <CopyButton controller={diagnosticCopyController} text={getDiagnosticInfo} onCopyError={onDiagnosticCopyError}>
         {({ copied, disabled, onClick, onMouseDown }) => (
-          <ListRow variant="plain" onClick={onClick} onMouseDown={onMouseDown} disabled={disabled} data-testid="agent-copy-diagnostic-action">
+          <ListRow variant="plain" action onClick={onClick} onMouseDown={onMouseDown} disabled={disabled} data-testid="agent-copy-diagnostic-action">
             <ListRowIcon>{copied ? <Check /> : <Copy />}</ListRowIcon>
             <ListRowBody>
               <ListRowTitle>
@@ -72,13 +72,13 @@ export function AgentActionRows({
         )}
       </CopyButton>
       {onShowReportDialog && (
-        <ListRow variant="plain" onClick={onShowReportDialog} data-testid="agent-report-issue-action">
+        <ListRow variant="plain" action onClick={onShowReportDialog} data-testid="agent-report-issue-action">
           <ListRowIcon><Bug /></ListRowIcon>
           <ListRowBody><ListRowTitle>{formatMessage({ id: "agent.reportIssue.title" })}</ListRowTitle></ListRowBody>
         </ListRow>
       )}
       {onShowArchiveConfirm && (
-        <ListRow variant="plain" tone="danger" onClick={onShowArchiveConfirm} data-testid="agent-archive-button">
+        <ListRow variant="plain" action tone="danger" onClick={onShowArchiveConfirm} data-testid="agent-archive-button">
           <ListRowIcon><Archive /></ListRowIcon>
           <ListRowBody><ListRowTitle>{formatMessage({ id: "agent.detail.deleteAgent" })}</ListRowTitle></ListRowBody>
         </ListRow>
@@ -106,12 +106,12 @@ function AgentStartStopRow({ agentId, canStopAgent, onShowStopConfirm, computerO
   const controls = agentRuntimeControls({ canControl: true, canStop: canStopAgent, isOnline: displayState.isOnline, computerOffline, stoppedByPerson });
   if (!controls.start && !controls.stop) return null;
   return controls.stop ? (
-    <ListRow variant="plain" onClick={onShowStopConfirm} data-testid="agent-stop-action">
+    <ListRow variant="plain" action onClick={onShowStopConfirm} data-testid="agent-stop-action">
       <ListRowIcon><Square /></ListRowIcon>
       <ListRowBody><ListRowTitle>{formatMessage({ id: "agent.detail.stopAgent" })}</ListRowTitle></ListRowBody>
     </ListRow>
   ) : (
-    <ListRow variant="plain" onClick={handleStart} data-testid="agent-start-action">
+    <ListRow variant="plain" action onClick={handleStart} data-testid="agent-start-action">
       <ListRowIcon><Play /></ListRowIcon>
       <ListRowBody><ListRowTitle>{formatMessage({ id: "agent.detail.startAgent" })}</ListRowTitle></ListRowBody>
     </ListRow>

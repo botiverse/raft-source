@@ -1,4 +1,4 @@
-import { handlerTraceEvents } from "../test/handlerTraceEvents";
+import { handlerTraceEvents, waitForRequestSpans } from "../test/handlerTraceEvents";
 import { type TrajectoryEntry } from "@botiverse/raft-shared";
 import { tokenForHuman, fixturePasswordHash } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
@@ -23,6 +23,8 @@ import {
   KIMI_SDK_FORM_DEFINITION_REF,
   MemoryTraceSink,
   PRO_AGENT_SEAT_BLOCK_SIZE,
+  RAFT_CLIENT_CAPABILITIES_HEADER,
+  RUNTIME_OPTIONS_CAPABILITIES_CLIENT_CAPABILITY,
   type RuntimeConfig,
 } from "@botiverse/raft-shared";
 import { RouteFailureError } from "../tracing/routeFailure";
@@ -32,7 +34,7 @@ import { openTestApp } from "../test/integration/app";
 import { createHangingStorageTestHarness } from "../test/hangingStorageTestHarness";
 import { beginArrivingTestAgentMigration, beginTestAgentMigration } from "../test/agentMigrationFixture";
 import { getDb } from "../db/index";
-import { agentActivitySummaryV2, agentBootstrapTokens, agentConfigChangeEvents, agentMigrations, agents, featureFlagRules, featureFlags, inboxTargetMuteStates, jointChannels, jointChannelServers, machines, messages, users, serverMembers, servers, subscriptions, thirdPartyAgentEvents } from "../db/schema";
+import { agentActivitySummaryV2, agentBootstrapTokens, agentLounges, agentConfigChangeEvents, agentMigrations, agents, featureFlagRules, featureFlags, inboxTargetMuteStates, jointChannels, jointChannelServers, machines, messages, users, serverMembers, servers, subscriptions, thirdPartyAgentEvents } from "../db/schema";
 import { createOAuthClient } from "../services/oauthService";
 import {
   AgentOrchestrator,
@@ -118,7 +120,7 @@ test("human members can restart and reset session but cannot stop or fully reset
       headers: authHeaders(memberToken, server.id),
     });
     assert.equal(stop.status, 403);
-    assert.match((await stop.json() as { error: string }).error, /stopAgents/);
+    assert.match((await stop.json() as { error: string }).error, /^Only this agent's creator or a server owner or admin can stop it\.$/);
 
     for (const mode of ["restart", "session"] as const) {
       const reset = await fetch(`${app.baseUrl}/api/agents/${agent.id}/reset`, {
@@ -135,7 +137,7 @@ test("human members can restart and reset session but cannot stop or fully reset
       body: JSON.stringify({ mode: "full" }),
     });
     assert.equal(full.status, 403);
-    assert.match((await full.json() as { error: string }).error, /resetAgentWorkspace/);
+    assert.match((await full.json() as { error: string }).error, /^Only this agent's creator or a server owner or admin can reset its workspace\.$/);
 });
 
 test("reset acknowledges before the lifecycle command finishes", async ({ app }) => {
@@ -1099,6 +1101,8 @@ test("GET /api/avatars serves avatars from the configured CDN storage", async ({
     const response = await fetch(`${app.baseUrl}/api/avatars/users/0123456789abcdef0123456789abcdef.webp`);
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("content-type"), "image/webp");
+    // Apps on other sites show this URL in an <img> (directory avatar_url, userinfo picture).
+    assert.equal(response.headers.get("cross-origin-resource-policy"), "cross-origin");
     assert.deepEqual(new Uint8Array(await response.arrayBuffer()), avatarBytes);
   } finally {
     await app.close();
@@ -1267,10 +1271,14 @@ test("agent profile PATCH updates agent server role with human role-transition p
       .from(messages)
       .where(and(eq(messages.channelId, ownerDm.id), eq(messages.messageType, "system")))
       .orderBy(messages.seq);
-    assert.equal(roleNotices.length, 2);
-    assert.match(roleNotices[0]!.content, /changed @owner-managed-agent-role's server role from member to admin\.$/);
-    assert.match(roleNotices[1]!.content, /changed @owner-managed-agent-role's server role from admin to member\.$/);
-    assert.ok(roleNotices.every((notice) => notice.subtype === "agent.server_role_changed"));
+    // Each change is the agents-only hint, then the notice (agentOnlySystemMessages.api.test.ts).
+    assert.deepEqual(roleNotices.map((notice) => notice.subtype), [
+      "agent.server_role_hint", "agent.server_role_changed", "agent.server_role_hint", "agent.server_role_changed",
+    ]);
+    assert.match(roleNotices[0]!.content, /^Your server role is now admin;/);
+    assert.match(roleNotices[1]!.content, /changed @owner-managed-agent-role's server role from member to admin\.$/);
+    assert.match(roleNotices[2]!.content, /^Your server role is now member;/);
+    assert.match(roleNotices[3]!.content, /changed @owner-managed-agent-role's server role from admin to member\.$/);
 });
 
 test("external agent rejects managed runtime mutation, lifecycle, and machine assignment", async ({ app }) => {
@@ -2209,12 +2217,13 @@ test("POST /api/agents/:id/migrate starts owner migration without target workspa
       [offlineTargetMachine.id, resumableTransport],
     ]);
     const runtimeDetections = new Map<string, { status: "pending" | "complete" | "incomplete"; reason?: "deadline" | "child_failed" | "cancelled"; unfinishedRuntimes?: string[]; updatedAtMs: number }>();
+    const offlineMachineIds = new Set<string>();
     let provisionerFails = true;
     let provisionerCalls = 0;
     let removedWorkspacePreflightCalls = 0;
     app.app.set("agentOrchestrator", {
       ...originalOrchestrator,
-      getMachineStatus: async (machineId: string) => machineId === offlineTargetMachine.id ? "offline" : "online",
+      getMachineStatus: async (machineId: string) => machineId === offlineTargetMachine.id || offlineMachineIds.has(machineId) ? "offline" : "online",
       getMachineMigrationTransport: async (machineId: string) => {
         transportLookups.push(machineId);
         return migrationTransports.get(machineId) ?? null;
@@ -2266,12 +2275,12 @@ test("POST /api/agents/:id/migrate starts owner migration without target workspa
       );
     };
 
-    // Old daemons do not advertise migration/v3: refused up front with the upgrade error.
-    migrationTransports.set(sourceMachine.id, { capabilities: ["migration:chunk-upload-v1", "migration:streaming-bundle-v1"] });
-    const oldSource = await postMigrate(targetMachine.id);
-    assert.equal(oldSource.status, 422);
-    assert.deepEqual(await oldSource.json(), {
-      error: "Both source and target computers must run a Raft Computer that supports migration/v3; upgrade the source computer",
+    // A computer that reported no migration transport: refused up front.
+    migrationTransports.set(sourceMachine.id, null);
+    const noTransportSource = await postMigrate(targetMachine.id);
+    assert.equal(noTransportSource.status, 422);
+    assert.deepEqual(await noTransportSource.json(), {
+      error: "The agent's current Computer can't take part in a move right now. Make sure Raft Computer is up to date, then try again.",
       code: "MIGRATION_RESUMABLE_CAPABILITY_REQUIRED",
       details: {
         side: "source",
@@ -2284,25 +2293,25 @@ test("POST /api/agents/:id/migrate starts owner migration without target workspa
       [sourceMachine.id, targetMachine.id],
       "capability admission must read the exact source and target server-runner machine ids",
     );
-    await assertNoMigrationSideEffects("old source daemon");
+    await assertNoMigrationSideEffects("source without a transport");
 
-    const bothOld = await postMigrate(oldTargetMachine.id);
-    assert.equal(bothOld.status, 422);
-    assert.deepEqual((await bothOld.json() as { details?: unknown }).details, {
+    const neitherTransport = await postMigrate(oldTargetMachine.id);
+    assert.equal(neitherTransport.status, 422);
+    assert.deepEqual((await neitherTransport.json() as { details?: unknown }).details, {
       side: "both",
       reason: "capability_missing",
       failureReason: "MIGRATION_RESUMABLE_CAPABILITY_REQUIRED",
     });
     migrationTransports.set(sourceMachine.id, resumableTransport);
 
-    const oldTarget = await postMigrate(oldTargetMachine.id);
-    assert.equal(oldTarget.status, 422);
-    assert.deepEqual((await oldTarget.json() as { details?: unknown }).details, {
+    const noTransportTarget = await postMigrate(oldTargetMachine.id);
+    assert.equal(noTransportTarget.status, 422);
+    assert.deepEqual((await noTransportTarget.json() as { details?: unknown }).details, {
       side: "target",
       reason: "capability_missing",
       failureReason: "MIGRATION_RESUMABLE_CAPABILITY_REQUIRED",
     });
-    await assertNoMigrationSideEffects("old target daemon");
+    await assertNoMigrationSideEffects("target without a transport");
 
     const targetRuntimeMissing = await postMigrate(runtimeMissingTargetMachine.id);
     assert.equal(targetRuntimeMissing.status, 422);
@@ -2340,6 +2349,26 @@ test("POST /api/agents/:id/migrate starts owner migration without target workspa
       code: "TARGET_COMPUTER_OFFLINE",
       details: { failureReason: "TARGET_COMPUTER_OFFLINE" },
     });
+
+    // An offline source is refused as offline (not as needing an update), even
+    // when it also reports no migration transport.
+    offlineMachineIds.add(sourceMachine.id);
+    migrationTransports.set(sourceMachine.id, null);
+    const offlineSource = await postMigrate(targetMachine.id);
+    assert.equal(offlineSource.status, 409);
+    assert.deepEqual(await offlineSource.json(), {
+      error: "Source computer is not online",
+      code: "SOURCE_COMPUTER_OFFLINE",
+      details: { failureReason: "SOURCE_COMPUTER_OFFLINE" },
+    });
+    await db.update(machines).set({ lastHeartbeat: new Date(now.getTime() - 60 * 60 * 1000) }).where(eq(machines.id, sourceMachine.id));
+    offlineMachineIds.delete(sourceMachine.id);
+    const staleSource = await postMigrate(targetMachine.id);
+    assert.equal(staleSource.status, 409);
+    assert.equal((await staleSource.json() as { code?: string }).code, "SOURCE_COMPUTER_OFFLINE");
+    await db.update(machines).set({ lastHeartbeat: now }).where(eq(machines.id, sourceMachine.id));
+    migrationTransports.set(sourceMachine.id, resumableTransport);
+    await assertNoMigrationSideEffects("offline source");
 
     // task #1268 (archer): a target still detecting, or whose last round never
     // probed this runtime, is refused with a retryable 409; a finished round
@@ -2701,6 +2730,88 @@ test("POST /api/agents/:id/migration/cancel is owner-gated and dispatches the fr
         stopAgent: false,
       },
     ]);
+});
+
+test("POST /api/agents/:id/migration/dismiss closes only the latest failed card, guarded by ref and revision", async ({ app }) => {
+    const db = getDb();
+    const owner = await seedUser("migration-dismiss-owner@slock.test", "migration-dismiss-owner");
+    const member = await seedUser("migration-dismiss-member@slock.test", "migration-dismiss-member");
+    const server = await createServer("Migration Dismiss", "migration-dismiss", owner.id);
+    await db.insert(serverMembers).values({ serverId: server.id, userId: member.id, role: "member" });
+    const [sourceMachine, targetMachine] = await db.insert(machines).values([
+      { id: randomUUID(), serverId: server.id, userId: owner.id, name: "dismiss-source", apiKeyHash: "dismiss-source-hash" },
+      { id: randomUUID(), serverId: server.id, userId: owner.id, name: "dismiss-target", apiKeyHash: "dismiss-target-hash" },
+    ]).returning();
+    const agent = await createAgent(server.id, "dismiss-agent", { runtime: "codex", machineId: sourceMachine.id });
+    const now = new Date("2026-08-03T10:00:00.000Z");
+    const provisioned = await agentMigrationService.beginAgentMigrationProvisioning({
+      agentId: agent.id,
+      targetMachineId: targetMachine.id,
+      initiatedByUserId: owner.id,
+      transportSessionId: "route-dismiss-session",
+      now,
+    });
+    const ownerToken = await tokenForHuman(owner.email);
+    const memberToken = await tokenForHuman(member.email);
+    const dismiss = (token: string, body: Record<string, unknown>) => fetch(`${app.baseUrl}/api/agents/${agent.id}/migration/dismiss`, {
+      method: "POST",
+      headers: { ...authHeaders(token, server.id), "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+
+    // A running migration has no card to close.
+    const running = provisioned.migration;
+    const notTerminal = await dismiss(ownerToken, { migrationRef: running.supportRef, expectedRevision: running.revision });
+    assert.equal(notTerminal.status, 409);
+    assert.equal((await notTerminal.json() as { code?: string }).code, "MIGRATION_NOT_DISMISSIBLE");
+
+    const failed = await agentMigrationService.markAgentMigrationTransportLostForComputer({
+      migrationId: provisioned.migration.id,
+      serverId: server.id,
+      machineId: sourceMachine.id,
+      message: "MIGRATION_OBJECT_STORE_DOWNLOAD_RETRY_EXHAUSTED:404",
+    });
+    assert.equal(failed.state, "failed");
+
+    const denied = await dismiss(memberToken, { migrationRef: failed.supportRef, expectedRevision: failed.revision });
+    assert.equal(denied.status, 403);
+    assert.equal((await denied.json() as { code?: string }).code, "not_supported");
+
+    const superseded = await dismiss(ownerToken, { migrationRef: `mig_${"A".repeat(22)}`, expectedRevision: failed.revision });
+    assert.equal(superseded.status, 409);
+    assert.equal((await superseded.json() as { code?: string }).code, "MIGRATION_SUPERSEDED");
+
+    const stale = await dismiss(ownerToken, { migrationRef: failed.supportRef, expectedRevision: failed.revision + 1 });
+    assert.equal(stale.status, 409);
+    assert.equal((await stale.json() as { code?: string }).code, "MIGRATION_REVISION_STALE");
+
+    const [untouched] = await db.select().from(agentMigrations).where(eq(agentMigrations.id, failed.id));
+    assert.equal(untouched?.noticeDismissedAt, null);
+    assert.equal(untouched?.revision, failed.revision);
+
+    const dismissed = await dismiss(ownerToken, { migrationRef: failed.supportRef, expectedRevision: failed.revision });
+    const dismissedBody = await dismissed.json() as { migration?: Record<string, unknown> };
+    assert.equal(dismissed.status, 200, JSON.stringify(dismissedBody));
+    assert.equal(dismissedBody.migration?.migrationRef, failed.supportRef);
+    assert.equal(dismissedBody.migration?.state, "failed");
+    assert.equal(typeof dismissedBody.migration?.dismissedAt, "string");
+    assert.equal(dismissedBody.migration?.revision, failed.revision + 1);
+    // Same shape as the status read.
+    assert.deepEqual(dismissedBody.migration?.initiatedBy, { id: owner.id, name: owner.name, displayName: owner.displayName ?? null });
+    const [stored] = await db.select().from(agentMigrations).where(eq(agentMigrations.id, failed.id));
+    assert.ok(stored?.noticeDismissedAt);
+    assert.equal(stored?.updatedAt.toISOString(), failed.updatedAt.toISOString());
+
+    // A repeat (another tab, a double click) is a no-op, even with the revision it saw before.
+    const again = await dismiss(ownerToken, { migrationRef: failed.supportRef, expectedRevision: failed.revision });
+    const againBody = await again.json() as { migration?: Record<string, unknown> };
+    assert.equal(again.status, 200, JSON.stringify(againBody));
+    assert.equal(againBody.migration?.dismissedAt, dismissedBody.migration?.dismissedAt);
+    assert.equal(againBody.migration?.revision, failed.revision + 1);
+
+    const status = await fetch(`${app.baseUrl}/api/agents/${agent.id}/migration`, { headers: authHeaders(ownerToken, server.id) });
+    assert.equal(status.status, 200);
+    assert.equal((await status.json() as { migration: { dismissedAt?: unknown } | null }).migration?.dismissedAt, dismissedBody.migration?.dismissedAt);
 });
 
 test("manual agent start completes a retryable migration only after a dispatched receipt", async ({ app }) => {
@@ -3730,7 +3841,7 @@ test("schema-backed Built-in Pi create fails closed, preserves parser authority,
     assert.equal(legacyRes.status, 200);
 });
 
-test("Kimi create tolerates a legacy daemon that cannot answer detect, but only when no effort was requested", async ({ app }) => {
+test("Kimi create tolerates a Computer that cannot answer detect (offline, timeout) only when no effort was requested; an answered non-live source is refused", async ({ app }) => {
   const owner = await seedUser("kimi-legacy-detect-owner@slock.test", "kimi-legacy-detect-owner");
   const server = await createServer("Kimi Legacy Detect", "kimi-legacy-detect", owner.id);
   const [machine] = await getDb().insert(machines).values({
@@ -3849,24 +3960,11 @@ test("Kimi create tolerates a legacy daemon that cannot answer detect, but only 
     );
   }
 
-  // (c) An answered non-live daemon: staging must behave EXACTLY as v1.12.2 does in
-  // production. PRODUCT DECISION (@artin, 2026-09-06, #proj-uiux:8cf7b0a7 and DM):
-  // "1.12.2 已经修复的，staging 必须一样" -- if v1.12.2 refuses a kind, staging refuses it;
-  // if v1.12.2 admits it, staging admits it.
-  //
-  // Why this is not the same as "answered means refuse": Computers older than 1.0.25 DO
-  // implement the detect call (handler landed 2026-04-14, #768 -- earlier than every
-  // computer-v1.0.x tag), so a legacy machine ANSWERS. One whose Kimi is simply not
-  // logged in answers `missing_config`. Refusing that is what broke creation for the
-  // very users #7409 was written for.
-  //
-  // Split, mirroring v1.12.2 exactly:
-  //   unsupported                      -> 409, whatever the effort   (kept)
-  //   missing_config/no_models/error   -> downgraded when no effort was requested
-  // Accepted cost (@artin's call): a not-logged-in user creates successfully and only
-  // learns at runtime. ⛔ Do not re-narrow without asking him.
-  const answeredRefusedKinds = ["unsupported"] as const;
-  const answeredDowngradedKinds = ["missing_config", "no_models", "error"] as const;
+  // (c) A Computer that answers with a non-live model source refuses create and
+  // update with a typed 409 naming the kind, whatever the effort (@artin,
+  // 2026-11-23: a Kimi that is not logged in is refused at creation, not found
+  // out at runtime).
+  const answeredRefusedKinds = ["unsupported", "missing_config", "no_models", "error"] as const;
 
   for (const kind of answeredRefusedKinds) {
     orchestrator.detectMachineRuntimeModels = async () => ({ kind });
@@ -3875,7 +3973,7 @@ test("Kimi create tolerates a legacy daemon that cannot answer detect, but only 
       headers,
       body: JSON.stringify({ name: `kimi-answered-${kind}`, machineId: machine.id, runtimeConfig: baseRuntimeConfig }),
     });
-    assert.equal(answered.status, 409, `POST ${kind}: v1.12.2 refuses this kind, so staging must too: ${await answered.clone().text()}`);
+    assert.equal(answered.status, 409, `POST ${kind}: an answered non-live source is refused: ${await answered.clone().text()}`);
     assert.equal(
       (await answered.json() as { issues: Array<{ code: string }> }).issues[0]?.code,
       `runtime_model_source_${kind}`,
@@ -3883,23 +3981,7 @@ test("Kimi create tolerates a legacy daemon that cannot answer detect, but only 
     );
   }
 
-  for (const kind of answeredDowngradedKinds) {
-    orchestrator.detectMachineRuntimeModels = async () => ({ kind });
-    const answered: Response = await fetch(`${app.baseUrl}/api/agents`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ name: `kimi-answered-${kind}`, machineId: machine.id, runtimeConfig: baseRuntimeConfig }),
-    });
-    assert.equal(
-      answered.status,
-      200,
-      `POST ${kind}: v1.12.2 admits this kind when no effort was requested, so staging must too: ${await answered.clone().text()}`,
-    );
-  }
-
-  // (c2) Same split on PATCH -- its block carries the identical shape. `unsupported` is
-  // exercised first and asserts storage was NOT written; the downgraded kinds run after
-  // and DO write, so a shared `before` snapshot would be corrupted by them.
+  // (c2) Same on PATCH; the refused update writes nothing.
   orchestrator.detectMachineRuntimeModels = async () => {
     throw new RouteFailureError("daemon_timeout", "detect failed: daemon_timeout");
   };
@@ -3919,7 +4001,7 @@ test("Kimi create tolerates a legacy daemon that cannot answer detect, but only 
       headers,
       body: JSON.stringify({ runtimeConfig: { ...baseRuntimeConfig, model: { kind: "preset", id: "kimi-code/k2" } } }),
     });
-    assert.equal(patchedAnswered.status, 409, `PATCH ${kind}: v1.12.2 refuses this kind, so staging must too: ${await patchedAnswered.clone().text()}`);
+    assert.equal(patchedAnswered.status, 409, `PATCH ${kind}: an answered non-live source is refused: ${await patchedAnswered.clone().text()}`);
     assert.equal(
       (await patchedAnswered.json() as { issues: Array<{ code: string }> }).issues[0]?.code,
       `runtime_model_source_${kind}`,
@@ -3927,20 +4009,6 @@ test("Kimi create tolerates a legacy daemon that cannot answer detect, but only 
     );
     const afterModel = (await getAgent(answeredEditableId))?.runtimeConfig as { model?: unknown } | null;
     assert.deepEqual(afterModel?.model, beforeModel?.model, `PATCH ${kind}: config was written despite the 409`);
-  }
-
-  for (const kind of answeredDowngradedKinds) {
-    orchestrator.detectMachineRuntimeModels = async () => ({ kind });
-    const patchedAnswered: Response = await fetch(`${app.baseUrl}/api/agents/${answeredEditableId}`, {
-      method: "PATCH",
-      headers,
-      body: JSON.stringify({ runtimeConfig: { ...baseRuntimeConfig, model: { kind: "preset", id: "kimi-code/k2" } } }),
-    });
-    assert.equal(
-      patchedAnswered.status,
-      200,
-      `PATCH ${kind}: v1.12.2 admits this kind when no effort was requested, so staging must too: ${await patchedAnswered.clone().text()}`,
-    );
   }
 });
 
@@ -4108,6 +4176,22 @@ test("schema-backed Kimi create and edit use the same live per-model effort auth
       (await missingMetadataWrite.json() as { issues: Array<{ pointer: string }> }).issues[0]?.pointer,
       "/runtimeConfig/reasoningEffort",
     );
+
+    // A model or reasoning setting the computer doesn't offer: 400, the
+    // runtime form's issue, and a sentence that says which one.
+    for (const [name, config, pointer, sentence] of [
+      ["kimi-unknown-model", { ...runtimeConfig, model: { kind: "preset", id: "kimi-code/k9" }, reasoningEffort: null }, "/runtimeConfig/model", "Kimi on the selected Computer doesn't offer that model. Choose one of the models it lists."],
+      ["kimi-unknown-effort", { ...runtimeConfig, reasoningEffort: "turbo" }, "/runtimeConfig/reasoningEffort", "That Kimi model doesn't offer the chosen reasoning setting. Choose one it lists, or leave it unset."],
+    ] as const) {
+      const refused = await fetch(`${app.baseUrl}/api/agents`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ name, machineId: machine.id, formDefinitionRef: KIMI_SDK_FORM_DEFINITION_REF, runtimeConfig: config }),
+      });
+      const body = await refused.json() as { error: string; issues: Array<{ pointer: string }> };
+      assert.equal(refused.status, 400, JSON.stringify(body));
+      assert.deepEqual([body.error, body.issues[0]?.pointer], [sentence, pointer]);
+    }
 
     const createRes = await fetch(`${app.baseUrl}/api/agents`, {
       method: "POST",
@@ -4867,7 +4951,8 @@ test("POST /agents records runtimeConfig trace acceptance without secret or raw-
       }),
     });
     assert.equal(validRes.status, 200);
-    const validSpan = sink.getAllSpans().find((span) => span.name === "server.http.request");
+    await validRes.text();
+    const [validSpan] = await waitForRequestSpans(() => sink.getAllSpans().filter((span) => span.name === "server.http.request"));
     assert.ok(validSpan);
     const validParse = validSpan.events.find((event) => event.name === "server.runtime_config.parse");
     const validLaunch = validSpan.events.find((event) => event.name === "server.runtime_config.launch_plan");
@@ -4934,7 +5019,7 @@ test("POST /agents records runtimeConfig trace acceptance without secret or raw-
     assert.equal(builtInBody.runtime, "builtin");
     assert.deepEqual(builtInBody.envVars, { TEAM_FLAG: "enabled" });
     assert.equal(builtInBody.runtimeConfig.hostUserState, "forbidden");
-    const builtInSpan = sink.getAllSpans().find((span) => span.name === "server.http.request");
+    const [builtInSpan] = await waitForRequestSpans(() => sink.getAllSpans().filter((span) => span.name === "server.http.request"));
     assert.ok(builtInSpan);
     const builtInParse = builtInSpan.events.find((event) => event.name === "server.runtime_config.parse");
     const builtInLaunch = builtInSpan.events.find((event) => event.name === "server.runtime_config.launch_plan");
@@ -4997,7 +5082,7 @@ test("POST /agents records runtimeConfig trace acceptance without secret or raw-
     assert.equal(builtInGatewayBody.runtimeConfig.provider?.providerId, "openai-compatible");
     assert.equal(builtInGatewayBody.runtimeConfig.provider?.baseUrl, "https://gateway.example.test/v1");
     assert.equal(builtInGatewayBody.runtimeConfig.model?.kind, "custom");
-    const builtInGatewaySpan = sink.getAllSpans().find((span) => span.name === "server.http.request");
+    const [builtInGatewaySpan] = await waitForRequestSpans(() => sink.getAllSpans().filter((span) => span.name === "server.http.request"));
     assert.ok(builtInGatewaySpan);
     const builtInGatewayParse = builtInGatewaySpan.events.find((event) => event.name === "server.runtime_config.parse");
     const builtInGatewayLaunch = builtInGatewaySpan.events.find((event) => event.name === "server.runtime_config.launch_plan");
@@ -5045,7 +5130,8 @@ test("POST /agents records runtimeConfig trace acceptance without secret or raw-
       }),
     });
     assert.equal(invalidRes.status, 400);
-    const invalidSpan = sink.getAllSpans().find((span) => span.name === "server.http.request");
+    await invalidRes.text();
+    const [invalidSpan] = await waitForRequestSpans(() => sink.getAllSpans().filter((span) => span.name === "server.http.request"));
     assert.ok(invalidSpan);
     const invalidParse = invalidSpan.events.find((event) => event.name === "server.runtime_config.parse");
     assert.equal(invalidParse?.attrs?.outcome, "rejected");
@@ -5076,7 +5162,8 @@ test("POST /agents records runtimeConfig trace acceptance without secret or raw-
       }),
     });
     assert.equal(invalidBuiltInRes.status, 400);
-    const invalidBuiltInSpan = sink.getAllSpans().find((span) => span.name === "server.http.request");
+    await invalidBuiltInRes.text();
+    const [invalidBuiltInSpan] = await waitForRequestSpans(() => sink.getAllSpans().filter((span) => span.name === "server.http.request"));
     assert.ok(invalidBuiltInSpan);
     const invalidBuiltInParse = invalidBuiltInSpan.events.find((event) => event.name === "server.runtime_config.parse");
     assert.equal(invalidBuiltInParse?.attrs?.outcome, "rejected");
@@ -5107,7 +5194,8 @@ test("POST /agents records runtimeConfig trace acceptance without secret or raw-
       }),
     });
     assert.equal(invalidBuiltInGatewayRes.status, 400);
-    const invalidBuiltInGatewaySpan = sink.getAllSpans().find((span) => span.name === "server.http.request");
+    await invalidBuiltInGatewayRes.text();
+    const [invalidBuiltInGatewaySpan] = await waitForRequestSpans(() => sink.getAllSpans().filter((span) => span.name === "server.http.request"));
     assert.ok(invalidBuiltInGatewaySpan);
     const invalidBuiltInGatewayParse = invalidBuiltInGatewaySpan.events.find((event) => event.name === "server.runtime_config.parse");
     assert.equal(invalidBuiltInGatewayParse?.attrs?.outcome, "rejected");
@@ -5140,7 +5228,8 @@ test("POST /agents records runtimeConfig trace acceptance without secret or raw-
       }),
     });
     assert.equal(invalidEnvRes.status, 400);
-    const invalidEnvSpan = sink.getAllSpans().find((span) => span.name === "server.http.request");
+    await invalidEnvRes.text();
+    const [invalidEnvSpan] = await waitForRequestSpans(() => sink.getAllSpans().filter((span) => span.name === "server.http.request"));
     assert.ok(invalidEnvSpan);
     const invalidEnvParse = invalidEnvSpan.events.find((event) => event.name === "server.runtime_config.parse");
     assert.equal(invalidEnvParse?.attrs?.outcome, "rejected");
@@ -5172,7 +5261,7 @@ test("POST /agents records runtimeConfig trace acceptance without secret or raw-
     const legacyBody = await legacyRes.json() as { runtimeConfig: Record<string, unknown> };
     assert.equal("unknownApiKey" in legacyBody.runtimeConfig, false);
     assert.equal(JSON.stringify(legacyBody).includes("must-not-leak"), false);
-    const legacySpan = sink.getAllSpans().find((span) => span.name === "server.http.request");
+    const [legacySpan] = await waitForRequestSpans(() => sink.getAllSpans().filter((span) => span.name === "server.http.request"));
     assert.ok(legacySpan);
     const legacyParse = legacySpan.events.find((event) => event.name === "server.runtime_config.parse");
     assert.equal(legacyParse?.attrs?.outcome, "legacy_sanitized");
@@ -5312,6 +5401,10 @@ test("GET /agents/:id/channels returns viewer-visible listable channel membershi
         joinedByUserId: owner.id,
       });
     }
+    // Its Lounge is a public channel on the wire: listed, and marked as the Lounge.
+    const lounge = await createChannel(server.id, "zeta-lounge");
+    await db.insert(agentLounges).values({ channelId: lounge.id, serverId: server.id, agentId: agentA.id });
+    await addAgent(lounge.id, agentA.id);
     await addAgent(publicChannel.id, agentA.id);
     await addAgent(privateChannel.id, agentA.id);
     await addAgent(jointChannel.id, agentA.id);
@@ -5354,6 +5447,7 @@ test("GET /agents/:id/channels returns viewer-visible listable channel membershi
       archivedAt: string | null;
       activityMuted: boolean;
       muteFromSeq: number | null;
+      loungeAgentId: string | null;
     }>;
 
     const byName = new Map(body.map((channel) => [channel.name, channel]));
@@ -5382,6 +5476,8 @@ test("GET /agents/:id/channels returns viewer-visible listable channel membershi
     assert.ok(body.every((channel) => typeof channel.createdAt === "string"));
     assert.ok(body.every((channel) => channel.archivedAt === null));
     assert.equal(body.some((channel) => channel.id === a2aDm.id), false, "agent DMs should not appear as channels");
+    assert.equal(byName.get("zeta-lounge")?.loungeAgentId, agentA.id, "the agent's Lounge names its agent");
+    assert.equal(byName.get("alpha-public")?.loungeAgentId, null, "any other channel has no Lounge agent");
 });
 
 test("POST /agents rejects a handle already used by an active agent in the server", async ({ app }) => {
@@ -5508,9 +5604,25 @@ test("member viewAgents authority reaches runtime options without an owner/admin
       headers: authHeaders(memberToken, server.id),
     });
     assert.equal(res.status, 200, "member's viewAgents capability must satisfy the runtime-options read gate");
+    const plainBody = await res.json() as { options: Array<Record<string, unknown>> };
+    assert.equal(plainBody.options.some((option) => "raftCapabilities" in option), false, "strict mobile decoder preservation without opt-in header");
+
+    const optInRes = await fetch(`${app.baseUrl}/api/agents/${agent.id}/runtime-options`, {
+      headers: {
+        ...authHeaders(memberToken, server.id),
+        [RAFT_CLIENT_CAPABILITIES_HEADER]: RUNTIME_OPTIONS_CAPABILITIES_CLIENT_CAPABILITY,
+      },
+    });
+    assert.equal(optInRes.status, 200);
+    const optInBody = await optInRes.json() as {
+      options: Array<{ runtimeId: string; raftCapabilities?: { source: string; midTurnSteering: boolean } }>;
+    };
+    const codex = optInBody.options.find((option) => option.runtimeId === "codex");
+    assert.equal(codex?.raftCapabilities?.source, "default");
+    assert.equal(codex?.raftCapabilities?.midTurnSteering, true);
 });
 
-test("bootstrap-token denial names issueAgentCredentials and human creator authority", async () => {
+test("bootstrap-token denial names the agent's creator and server owners and admins", async () => {
   const gateKey = "SLOCK_SELF_HOSTED_RUNNER_BOOTSTRAP_ENABLED";
   const oldGate = process.env[gateKey];
   const oldPepper = process.env.AGENT_BOOTSTRAP_TOKEN_PEPPER;
@@ -5545,9 +5657,7 @@ test("bootstrap-token denial names issueAgentCredentials and human creator autho
     assert.equal(res.status, 403);
     const body = await res.json() as { code: string; error: string };
     assert.equal(body.code, "insufficient_role");
-    assert.match(body.error, /issueAgentCredentials/);
-    assert.match(body.error, /human creator authority/);
-    assert.doesNotMatch(body.error, /owners and admins/);
+    assert.equal(body.error, "Only this agent's creator or a server owner or admin can issue a token to connect it.");
   } finally {
     await app.close();
     if (oldGate === undefined) delete process.env[gateKey];
@@ -6509,6 +6619,7 @@ test("workspace file routes classify closed machine failures while unknown failu
     );
     assert.equal(unassignedListRes.status, 409);
     assert.equal((await unassignedListRes.json() as { code?: string }).code, "machine_unassigned");
+    await waitForRequestSpans(() => sink.getAllSpans().filter((span) => span.name === "server.http.request"));
     const unassignedListEvent = events().find((event) => event.name === "agent.workspace.list.rejected");
     assert.ok(unassignedListEvent, "expected unassigned workspace-list rejection event");
     assert.equal(unassignedListEvent.attrs?.route_action, "workspace_list");
@@ -6524,6 +6635,7 @@ test("workspace file routes classify closed machine failures while unknown failu
     );
     assert.equal(unassignedReadRes.status, 409);
     assert.equal((await unassignedReadRes.json() as { code?: string }).code, "machine_unassigned");
+    await waitForRequestSpans(() => sink.getAllSpans().filter((span) => span.name === "server.http.request"));
     const unassignedReadEvent = events().find((event) => event.name === "agent.workspace.read.rejected");
     assert.ok(unassignedReadEvent, "expected unassigned workspace-read rejection event");
     assert.equal(unassignedReadEvent.attrs?.route_action, "workspace_read");
@@ -6551,6 +6663,7 @@ test("workspace file routes classify closed machine failures while unknown failu
       error: "Agent has no connected machine",
       code: "machine_offline",
     });
+    await waitForRequestSpans(() => sink.getAllSpans().filter((span) => span.name === "server.http.request"));
     const offlineListEvent = events().find((event) => event.name === "agent.workspace.list.failed");
     assert.ok(offlineListEvent, "expected classified workspace-list failure event");
     assert.equal(offlineListEvent.attrs?.route_action, "workspace_list");
@@ -6561,7 +6674,7 @@ test("workspace file routes classify closed machine failures while unknown failu
     assert.equal(offlineListEvent.attrs?.response_code, "machine_offline");
     assert.equal(events().some((event) => event.name === "server.route.error_response"), false);
     // The request span names the Computer it waited on, hashed, never the raw id (#proj-o11y:#29).
-    const offlineListSpan = sink.getAllSpans().find((span) => span.name === "server.http.request");
+    const [offlineListSpan] = await waitForRequestSpans(() => sink.getAllSpans().filter((span) => span.name === "server.http.request"));
     assert.equal(offlineListSpan?.attrs?.target_runtime, assignedAgent.runtime);
     assert.ok(!JSON.stringify(sink.getAllSpans()).includes(machine!.id));
 
@@ -6575,6 +6688,7 @@ test("workspace file routes classify closed machine failures while unknown failu
       error: "Workspace file read request timed out",
       code: "daemon_timeout",
     });
+    await waitForRequestSpans(() => sink.getAllSpans().filter((span) => span.name === "server.http.request"));
     const timeoutReadEvent = events().find((event) => event.name === "agent.workspace.read.failed");
     assert.ok(timeoutReadEvent, "expected classified workspace-read failure event");
     assert.equal(timeoutReadEvent.attrs?.route_action, "workspace_read");
@@ -6601,6 +6715,7 @@ test("workspace file routes classify closed machine failures while unknown failu
       (await unknownListRes.json() as { code?: string }).code,
       "agent_workspace_files_failed",
     );
+    await waitForRequestSpans(() => sink.getAllSpans().filter((span) => span.name === "server.http.request"));
     const unknownEvent = events().find((event) => event.name === "server.route.error_response");
     assert.ok(unknownEvent, "expected unknown workspace failure to retain central 500 trace");
     assert.equal(unknownEvent.attrs?.reason, "unexpected_server_error");
@@ -6693,6 +6808,7 @@ test("agent start rejects unassigned machines and classifies daemon-offline fail
     });
     assert.equal(unassignedRes.status, 409);
     assert.equal((await unassignedRes.json() as { code?: string }).code, "machine_unassigned");
+    await waitForRequestSpans(() => sink.getAllSpans().filter((span) => span.name === "server.http.request"));
     const unassignedEvent = sink
       .getAllSpans()
       .flatMap((span) => span.events)
@@ -6708,6 +6824,7 @@ test("agent start rejects unassigned machines and classifies daemon-offline fail
     });
     assert.equal(offlineRes.status, 409);
     assert.equal((await offlineRes.json() as { code?: string }).code, "machine_offline");
+    await waitForRequestSpans(() => sink.getAllSpans().filter((span) => span.name === "server.http.request"));
     const offlineEvent = sink
       .getAllSpans()
       .flatMap((span) => span.events)
@@ -6793,9 +6910,9 @@ test("agent skills failures return typed statuses and record classified sanitize
     // A timeout is answered from the probe cache: nothing cached, so 200 unavailable, never 504.
     assert.equal(timeoutRes.status, 200);
     assert.deepEqual(await timeoutRes.json(), { global: [], workspace: [], state: "unavailable" });
+    const [timeoutSpan] = await waitForRequestSpans(() => sink.getAllSpans().filter((span) =>
+      span.name === "server.http.request" && span.attrs?.route_pattern === "/api/agents/:id/skills"));
     assert.equal(findFailedEvent(), undefined, "a timeout is a state, not a failed request");
-    const timeoutSpan = sink.getAllSpans().find((span) =>
-      span.name === "server.http.request" && span.attrs?.route_pattern === "/api/agents/:id/skills");
     assert.equal(timeoutSpan?.attrs?.computer_probe_state, "unavailable");
     const timeoutTraceJson = JSON.stringify(sink.getAllSpans());
     assert.equal(timeoutTraceJson.includes("/Users/alice"), false);
@@ -6815,6 +6932,7 @@ test("agent skills failures return typed statuses and record classified sanitize
     });
     assert.equal(daemonRes.status, 409);
     assert.equal((await daemonRes.json() as { code?: string }).code, "machine_offline");
+    await waitForRequestSpans(() => sink.getAllSpans().filter((span) => span.name === "server.http.request"));
     const daemonEvent = findFailedEvent();
     assert.ok(daemonEvent, "expected daemon-error trace event");
     assert.equal(daemonEvent.attrs?.reason, "daemon_error");
@@ -7006,10 +7124,10 @@ test("GET /agents records restore-path trace phases with batched creator enrichm
     const body = await res.json() as Array<{ id: string; createdAgents: Array<{ id: string }> }>;
     assert.equal(body.length, 2);
 
-    const span = sink.getAllSpans().find((candidate) =>
+    const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
       candidate.name === "server.http.request"
       && candidate.attrs?.route_pattern === "/api/agents/",
-    );
+    ));
     assert.ok(span, "expected GET /api/agents root span");
 
     const processEventNames = handlerTraceEvents(span.events)
@@ -7604,6 +7722,7 @@ test("batch 3a v2 create and edit: Codex/Grok store the legacy runtimeConfig; th
   assert.equal(formRes.status, 200);
   const editForm = await formRes.json() as { runtimeId: string; requiredClientCapabilities: string[]; values: Record<string, unknown> };
   assert.equal(editForm.runtimeId, "codex");
+  // No codexAccess: codex_access_v0 is off for this server (agents.codexAccess.api.test covers it on).
   assert.deepEqual(editForm.values, { model: "gpt-7-live", reasoningEffort: "ultra", fastMode: true, envVars: { K: "v" } });
   const patch = (formValues: Record<string, unknown>) => fetch(`${app.baseUrl}/api/agents/${liveAgent.id}`, {
     method: "PATCH",
@@ -7950,10 +8069,11 @@ test("batch 4 v2 create and edit: Pi stores the legacy runtimeConfig, its built-
     });
 
     // Configured: a model only the Computer's live list names is a preset, as legacy stores a picked one.
+    // Phase 1b (#proj-runtime:#124): submitting legacy "pi" normalizes on DB write to "pi-sdk".
     const configured = await create("v2-pi-configured", { provider: "configured", model: "anthropic/sonnet-live", reasoningEffort: "high" });
     assert.equal(configured.status, 200, await configured.clone().text());
     assert.deepEqual(await storedConfig((await configured.json() as { id: string }).id), {
-      version: 1, runtime: "pi", provider: { kind: "default" }, model: { kind: "preset", id: "anthropic/sonnet-live" }, mode: { kind: "default" }, reasoningEffort: "high", envVars: null,
+      version: 1, runtime: "pi-sdk", provider: { kind: "default" }, model: { kind: "preset", id: "anthropic/sonnet-live" }, mode: { kind: "default" }, reasoningEffort: "high", envVars: null,
     });
 
     // Pi's "off" is kept in runtimeConfig only: the legacy column, which the agent
@@ -7969,7 +8089,7 @@ test("batch 4 v2 create and edit: Pi stores the legacy runtimeConfig, its built-
     assert.equal(created.status, 200, await created.clone().text());
     const agentId = (await created.json() as { id: string }).id;
     const stored = {
-      version: 1, runtime: "pi", provider: { kind: "pi-builtin", providerId: "deepseek", apiKey: SECRET }, model: { kind: "preset", id: "deepseek/deepseek-v4-pro" }, mode: { kind: "default" }, reasoningEffort: "low", envVars: { KEEP: "1" },
+      version: 1, runtime: "pi-sdk", provider: { kind: "pi-builtin", providerId: "deepseek", apiKey: SECRET }, model: { kind: "preset", id: "deepseek/deepseek-v4-pro" }, mode: { kind: "default" }, reasoningEffort: "low", envVars: { KEEP: "1" },
     };
     assert.deepEqual(await storedConfig(agentId), stored);
 
@@ -7996,28 +8116,29 @@ test("batch 4 v2 create and edit: Pi stores the legacy runtimeConfig, its built-
     assert.equal(readBody.runtimeConfig.provider.apiKey, "");
     assert.equal(Boolean(readBody.envVars && "DEEPSEEK_API_KEY" in readBody.envVars), false);
 
-    // A legacy (non-v2) save with blank apiKey on the same provider preserves the stored key (<=1.23 mobile compat).
+    // A legacy (non-v2) save with blank apiKey on the same provider preserves the stored key (<=1.23 mobile compat),
+    // even when a stale client still submits runtime: "pi" against the normalized "pi-sdk" row.
     const legacyBlankSave = await patch({
-      runtimeConfig: { ...stored, provider: { kind: "pi-builtin", providerId: "deepseek", apiKey: "" }, reasoningEffort: "low" },
+      runtimeConfig: { ...stored, runtime: "pi", provider: { kind: "pi-builtin", providerId: "deepseek", apiKey: "" }, reasoningEffort: "low" },
     });
     assert.equal(legacyBlankSave.status, 200, await legacyBlankSave.clone().text());
     assert.equal(((await storedConfig(agentId)) as { provider: { apiKey: string } }).provider.apiKey, SECRET);
 
-    // A legacy (non-v2) save with the full runtimeConfig is stored exactly as sent.
-    const legacyConfig = { ...stored, provider: { kind: "pi-builtin", providerId: "deepseek", apiKey: "sk-legacy-typed" }, reasoningEffort: "medium" };
+    // A legacy (non-v2) save with the full runtimeConfig normalizes "pi" -> "pi-sdk" on write.
+    const legacyConfig = { ...stored, runtime: "pi", provider: { kind: "pi-builtin", providerId: "deepseek", apiKey: "sk-legacy-typed" }, reasoningEffort: "medium" };
     const legacySave = await patch({ runtimeConfig: legacyConfig });
     assert.equal(legacySave.status, 200, await legacySave.clone().text());
-    assert.deepEqual(await storedConfig(agentId), legacyConfig);
+    assert.deepEqual(await storedConfig(agentId), { ...legacyConfig, runtime: "pi-sdk" });
     const legacyConfigured = { version: 1, runtime: "pi", provider: { kind: "default" }, model: { kind: "custom", name: "my-org/pi-custom" }, mode: { kind: "default" }, reasoningEffort: "xhigh", envVars: null };
     const legacyToConfigured = await patch({ runtimeConfig: legacyConfigured });
     assert.equal(legacyToConfigured.status, 200, await legacyToConfigured.clone().text());
-    assert.deepEqual(await storedConfig(agentId), legacyConfigured);
+    assert.deepEqual(await storedConfig(agentId), { ...legacyConfigured, runtime: "pi-sdk" });
 
     // Switching back to DeepSeek needs a key: nothing stored to keep.
     const noKey = await patchV2({ provider: "deepseek", apiKey: "", providerModel: "deepseek/deepseek-v4-pro" });
     assert.equal(noKey.status, 400);
     assert.deepEqual((await noKey.json() as { issues: unknown }).issues, [{ code: "api_key_required", pointer: "/formValues/apiKey" }]);
-    assert.deepEqual(await storedConfig(agentId), legacyConfigured);
+    assert.deepEqual(await storedConfig(agentId), { ...legacyConfigured, runtime: "pi-sdk" });
   } finally {
     app.app.set("agentOrchestrator", originalOrchestrator);
   }
@@ -8160,7 +8281,11 @@ test("RFC 071 §5: Start and Reset are explicit human controls; PATCH lifts the 
   });
   assert.equal(reset.status, 202);
   await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.deepEqual(resets, [{ agentId: agent.id, mode: "session", options: { terminalControl: "human_reset", revokeRunnerCredentials: { actorUserId: owner.id } } }]);
+  assert.equal(resets.length, 1);
+  const resetOptions = (resets[0] as { options: unknown }).options as { revokeRunnerCredentials: { resetId: string; resetStartedAt: string } };
+  assert.match(resetOptions.revokeRunnerCredentials.resetId, /^[0-9a-f-]{36}$/);
+  assert.equal(typeof resetOptions.revokeRunnerCredentials.resetStartedAt, "string");
+  assert.deepEqual(resets, [{ agentId: agent.id, mode: "session", options: { terminalControl: "human_reset", revokeRunnerCredentials: { actorUserId: owner.id, resetId: resetOptions.revokeRunnerCredentials.resetId, resetStartedAt: resetOptions.revokeRunnerCredentials.resetStartedAt } } }]);
 
   // Same model value: presence alone is not a change (F3).
   const same = await fetch(`${app.baseUrl}/api/agents/${agent.id}`, {
@@ -8250,11 +8375,6 @@ test("POST /agents/:id/interrupt-turn stops the current turn through the orchest
   assert.deepEqual(await post(), { status: 200, body: { outcome: "restarted", toolName: "bash", stuckForMs: 660_000 } });
   assert.equal(calls[0]?.agentId, agent.id);
 
-  next = async () => ({ outcome: "computer_upgrade_required" });
-  const upgrade = await post();
-  assert.equal(upgrade.status, 409);
-  assert.equal(upgrade.body.code, "computer_upgrade_required");
-
   next = async () => ({ outcome: "computer_offline" });
   assert.equal((await post()).body.code, "computer_offline");
 
@@ -8307,4 +8427,87 @@ test("POST /agents/:id/subagents/:taskId/interrupt stops one sub-agent through t
   const res = await fetch(`${app.baseUrl}/api/agents/${agent.id}/subagents/thread-child/interrupt`, { method: "POST", headers: authHeaders(token, other.id) });
   assert.equal(res.status, 404, "an agent of another server is not found");
   assert.equal(calls.length, callsBefore, "no request for a refused stop");
+});
+
+test("#proj-runtime:#116: an existing agent's current runtime stays selectable and PATCHable when its Computer is offline or drops the runtime, while switching another agent into it stays unavailable", async ({ app }) => {
+  const owner = await seedUser("offline-edit-owner@slock.test", "offline-edit-owner");
+  const server = await createServer("Offline Edit Server", "offline-edit-server", owner.id);
+  const token = await tokenForHuman(owner.email);
+  const [machine] = await getDb().insert(machines).values({
+    serverId: server.id,
+    userId: owner.id,
+    name: "offline-sdk-only-linux",
+    apiKeyHash: "unused-offline-sdk-only-linux-hash",
+    runtimes: ["claude"],
+  }).returning();
+
+  const cursorAgent = await createAgent(server.id, "offline-cursor-agent", {
+    runtime: "cursor",
+    model: "composer-2",
+    machineId: machine!.id,
+    creatorType: "user",
+    creatorId: owner.id,
+  });
+  const claudeAgent = await createAgent(server.id, "offline-claude-agent", {
+    runtime: "claude",
+    model: "sonnet",
+    machineId: machine!.id,
+    creatorType: "user",
+    creatorId: owner.id,
+  });
+  const grokAgent = await createAgent(server.id, "offline-grok-agent", {
+    runtime: "grok",
+    model: "grok-4.5",
+    machineId: machine!.id,
+    creatorType: "user",
+    creatorId: owner.id,
+  });
+
+  // 1. Existing Cursor agent on offline SDK-only Computer: current row is selectable and PATCH model succeeds.
+  const cursorOptsRes = await fetch(`${app.baseUrl}/api/agents/${cursorAgent.id}/runtime-options`, {
+    headers: { ...authHeaders(token, server.id), "X-Raft-Runtime-Form-V2": "1" },
+  });
+  assert.equal(cursorOptsRes.status, 200);
+  const cursorOpts = (await cursorOptsRes.json() as { options: Array<Record<string, unknown>> }).options;
+  const cursorSelf = cursorOpts.find((o) => o.runtimeId === "cursor");
+  assert.equal(cursorSelf?.current, true);
+  assert.equal(cursorSelf?.manageableForCurrentAgent, true);
+  assert.equal(cursorSelf?.canSelectInThisContext, true);
+
+  const patchCursorRes = await fetch(`${app.baseUrl}/api/agents/${cursorAgent.id}`, {
+    method: "PATCH",
+    headers: { ...authHeaders(token, server.id), "Content-Type": "application/json" },
+    body: JSON.stringify({ runtime: "cursor", model: "gpt-5.3-codex" }),
+  });
+  assert.equal(patchCursorRes.status, 200);
+  assert.equal((await getAgent(cursorAgent.id))?.model, "gpt-5.3-codex");
+
+  // 2. Switching a different agent (Claude) into Cursor on that offline Computer stays unavailable.
+  const claudeOptsRes = await fetch(`${app.baseUrl}/api/agents/${claudeAgent.id}/runtime-options`, {
+    headers: { ...authHeaders(token, server.id), "X-Raft-Runtime-Form-V2": "1" },
+  });
+  assert.equal(claudeOptsRes.status, 200);
+  const claudeOpts = (await claudeOptsRes.json() as { options: Array<Record<string, unknown>> }).options;
+  const cursorForOther = claudeOpts.find((o) => o.runtimeId === "cursor");
+  assert.equal(cursorForOther?.current, false);
+  assert.equal(cursorForOther?.capabilityStatus, "not_installed");
+  assert.equal(cursorForOther?.canSelectInThisContext, false);
+
+  // 3. Keeping an existing Grok agent on its current runtime when the Computer no longer reports Grok succeeds,
+  //    while switching a Claude agent into Grok stays refused with 409 runtime_capability_unavailable.
+  const patchGrokSelfRes = await fetch(`${app.baseUrl}/api/agents/${grokAgent.id}`, {
+    method: "PATCH",
+    headers: { ...authHeaders(token, server.id), "Content-Type": "application/json" },
+    body: JSON.stringify({ runtime: "grok", model: "grok-4.6" }),
+  });
+  assert.equal(patchGrokSelfRes.status, 200);
+  assert.equal((await getAgent(grokAgent.id))?.model, "grok-4.6");
+
+  const switchToGrokRes = await fetch(`${app.baseUrl}/api/agents/${claudeAgent.id}`, {
+    method: "PATCH",
+    headers: { ...authHeaders(token, server.id), "Content-Type": "application/json" },
+    body: JSON.stringify({ runtime: "grok", model: "grok-4.5" }),
+  });
+  assert.equal(switchToGrokRes.status, 409);
+  assert.equal((await switchToGrokRes.json() as { code?: string }).code, "runtime_capability_unavailable");
 });

@@ -40,6 +40,7 @@ import {
   type ProcJobManagerOptions,
   type ProcJobRecord,
 } from "./procJobs";
+import { runtimeRunsWithFullAccess } from "./procRuntimeAccess";
 
 const posix = process.platform !== "win32";
 const AGENT = "agent-quant";
@@ -569,6 +570,46 @@ test.skipIf(!posix)("start refuses an agent whose runtime isn't known to run wit
   assert.equal(procRuntimeRestrictedMessage("qwen"), "This agent's runtime (qwen) isn't known to run with full access, and a job would run with more access than the agent has, so this Computer won't start it; start it with nohup inside your own process group and stop it with kill -- -<pgid>");
   assert.equal(procRuntimeRestrictedMessage("a\nb"), procRuntimeRestrictedMessage(null));
   assert.deepEqual(await m.list(AGENT), []);
+});
+
+test.skipIf(!posix)("task #113: start refuses a Codex agent in Auto or this Computer's Codex config mode, naming the mode; All Access still starts", async () => {
+  const m = await manager({ machineDir: tempDir() });
+  const expected = {
+    auto: "This agent runs in Codex Auto mode, which keeps Codex's writes inside its workspace; a background job would run outside it, so this Computer won't start it. Run the command within your turn instead. Background jobs need All Access, which only a person who manages this agent can set.",
+    inherit: "This agent runs with this Computer's Codex config; a background job would run outside it, so this Computer won't start it. Run the command within your turn instead. Background jobs need All Access, which only a person who manages this agent can set.",
+  } as const;
+  for (const codexAccess of ["auto", "inherit"] as const) {
+    const result = await m.start(AGENT, { name: "web", argv: ["sleep", "60"], cwd: tmpdir(), env: env(), stableEntryDir: null, runtime: "codex", codexAccess, launchId: null });
+    assert.equal(!result.ok && result.code, "proc_runtime_restricted", codexAccess);
+    assert.equal(!result.ok && result.status, 403);
+    assert.equal(!result.ok && result.message, expected[codexAccess]);
+    // Never the generic sentence or its nohup fallback: that would lead around the owner's choice.
+    assert.equal(!result.ok && /full access|nohup|kill --/.test(result.message), false, codexAccess);
+  }
+  // Only Codex reads codexAccess; and All Access (absent / null) is today's full access.
+  assert.equal(runtimeRunsWithFullAccess("codex", null), true);
+  assert.equal(runtimeRunsWithFullAccess("codex", undefined), true);
+  assert.equal(runtimeRunsWithFullAccess("codex", "auto"), false);
+  assert.equal(runtimeRunsWithFullAccess("codex", "inherit"), false);
+  assert.equal(runtimeRunsWithFullAccess("claude", "auto"), true, "a stray value on another runtime changes nothing");
+  assert.deepEqual(await m.list(AGENT), []);
+});
+
+test("task #113: the proc endpoint passes the registered launch's codexAccess, never the caller's word", async () => {
+  const m = await manager({ machineDir: tempDir() });
+  const answer = await handleProcRequest(m, {
+    agentId: AGENT,
+    stableEntryPath: null,
+    launchId: null,
+    runtime: "codex",
+    codexAccess: "auto",
+    method: "POST",
+    pathname: "/internal/agent-api/proc/start",
+    query: new URLSearchParams(),
+    body: Buffer.from(JSON.stringify({ argv: ["sleep", "60"], cwd: tmpdir(), env: env(), codexAccess: null })),
+  });
+  assert.equal(answer.status, 403);
+  assert.equal(answer.body.code, "proc_runtime_restricted");
 });
 
 // Step 2: a job of an agent without a scope of its own runs in a user systemd

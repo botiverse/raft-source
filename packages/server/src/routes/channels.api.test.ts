@@ -1,4 +1,4 @@
-import { handlerTraceEvents } from "../test/handlerTraceEvents";
+import { handlerTraceEvents, waitForRequestSpans } from "../test/handlerTraceEvents";
 import { tokenForHuman } from "../test/integration/credentials";
 import { fixturePasswordHash } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
@@ -91,10 +91,10 @@ test("GET /api/channels records restore-list phases and constant query shape", a
   assert.equal(body.find((channel) => channel.id === joinedChannel.id)?.lastMessageAt, joinedMessage.createdAt.toISOString());
   assert.equal(body.find((channel) => channel.id === notJoinedChannel.id)?.lastMessageAt, notJoinedMessage.createdAt.toISOString());
 
-  const span = sink.getAllSpans().find((candidate) =>
+  const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
     candidate.name === "server.http.request"
     && candidate.attrs?.route_pattern === "/api/channels/",
-  );
+  ));
   assert.ok(span, "expected GET /api/channels root span");
 
   const processEventNames = handlerTraceEvents(span.events)
@@ -412,17 +412,17 @@ testMuteFlagOff("GET/PATCH /api/channels/:id/notification-settings stores per-us
       .select({ receiverId: notificationOutbox.receiverId })
       .from(notificationOutbox)
       .where(eq(notificationOutbox.messageId, messageId))).map((row) => row.receiverId);
-    const lastTraceEvent = (name: string) => {
-      const events = sink.getAllSpans().flatMap((span) => span.events);
-      const event = [...events].reverse().find((candidate) => candidate.name === name);
+    const lastTraceEvent = async (name: string, min = 1) => {
+      const events = await waitForRequestSpans(() => sink.getAllSpans().flatMap((span) => span.events)
+        .filter((candidate) => candidate.name === name), min);
+      const event = events.at(-1);
       assert.ok(event, `expected ${name} trace event`);
       return event;
     };
-    const traceEvent = (name: string, predicate: (attrs: Record<string, unknown>) => boolean) => {
-      const events = sink.getAllSpans().flatMap((span) => span.events);
-      const event = [...events].reverse().find((candidate) =>
-        candidate.name === name && predicate((candidate.attrs ?? {}) as Record<string, unknown>),
-      );
+    const traceEvent = async (name: string, predicate: (attrs: Record<string, unknown>) => boolean) => {
+      const events = await waitForRequestSpans(() => sink.getAllSpans().flatMap((span) => span.events)
+        .filter((candidate) => candidate.name === name && predicate((candidate.attrs ?? {}) as Record<string, unknown>)));
+      const event = events.at(-1);
       assert.ok(event, `expected ${name} trace event matching predicate`);
       return event;
     };
@@ -436,10 +436,10 @@ testMuteFlagOff("GET/PATCH /api/channels/:id/notification-settings stores per-us
     // enabled by default, so a no-cutoff
     // pglite inbox routes through the serving-rows backend, not pg_legacy.
     const alwaysOnInbox = await getInbox();
-    const alwaysOnInboxSpan = [...sink.getAllSpans()].reverse().find((candidate) =>
+    const alwaysOnInboxSpan = (await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
       candidate.name === "server.http.request"
       && candidate.attrs?.route_pattern === "/api/channels/inbox"
-    );
+    ))).at(-1);
     assert.ok(alwaysOnInboxSpan, "expected GET /api/channels/inbox trace span");
     const alwaysOnBackendEvent = alwaysOnInboxSpan.events.find((event) => event.name === "inbox.backend.selected");
     assert.ok(alwaysOnBackendEvent, "expected inbox backend selection trace");
@@ -510,7 +510,8 @@ testMuteFlagOff("GET/PATCH /api/channels/:id/notification-settings stores per-us
       activityMuteSupported: true,
     });
     assert.equal(emittedEvents.length, afterMutedEventCount, "same-value activity mute PATCH must not emit");
-    const muteUpdateTrace = lastTraceEvent("activity_mute.api.updated");
+    // Both PATCHes since the last clear emit it: wait for the repeated one's.
+    const muteUpdateTrace = await lastTraceEvent("activity_mute.api.updated", 2);
     assert.equal(muteUpdateTrace.attrs?.activity_mute_state, "muted");
     assert.equal(muteUpdateTrace.attrs?.negative_evidence_bucket, "does_not_prove_future_message_suppression");
     assert.equal(muteUpdateTrace.attrs?.source_channel_id, channel.id);
@@ -560,7 +561,7 @@ testMuteFlagOff("GET/PATCH /api/channels/:id/notification-settings stores per-us
     sink.clear();
     const ordinaryMutedMessage = await sendMessage("ordinary muted-window message");
     assert.deepEqual(await outboxReceiverIds(ordinaryMutedMessage.id), [], "muted ordinary channel traffic must not create notification targets");
-    const mutedFactTrace = traceEvent("inbox.notification_fact.decision", (attrs) =>
+    const mutedFactTrace = await traceEvent("inbox.notification_fact.decision", (attrs) =>
       attrs.message_id === ordinaryMutedMessage.id && attrs.receiver_id === member.id,
     );
     assert.equal(mutedFactTrace.attrs?.state, "activity_not_promoted");
@@ -585,10 +586,10 @@ testMuteFlagOff("GET/PATCH /api/channels/:id/notification-settings stores per-us
 
     sink.clear();
     const mutedInbox = await getInbox();
-    const mutedInboxSpan = [...sink.getAllSpans()].reverse().find((candidate) =>
+    const mutedInboxSpan = (await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
       candidate.name === "server.http.request"
       && candidate.attrs?.route_pattern === "/api/channels/inbox"
-    );
+    ))).at(-1);
     assert.ok(mutedInboxSpan, "expected GET /api/channels/inbox trace span");
     const backendEvent = mutedInboxSpan.events.find((event) => event.name === "inbox.backend.selected");
     assert.ok(backendEvent, "expected explicit inbox backend selection trace");
@@ -697,7 +698,7 @@ testMuteFlagOff("GET/PATCH /api/channels/:id/notification-settings stores per-us
     sink.clear();
     const mentionMessage = await sendMessage("personal pierce for @channel-mute-member");
     assert.deepEqual(await outboxReceiverIds(mentionMessage.id), [member.id], "direct @mention should pierce channel activity mute for notifications");
-    const mentionFactTrace = traceEvent("inbox.notification_fact.decision", (attrs) =>
+    const mentionFactTrace = await traceEvent("inbox.notification_fact.decision", (attrs) =>
       attrs.message_id === mentionMessage.id && attrs.receiver_id === member.id,
     );
     assert.equal(mentionFactTrace.attrs?.state, "activity_promoted");
@@ -1167,10 +1168,10 @@ test("GET /api/channels/unread records unread-count phases and query shape", asy
   );
   assert.ok(dmEntry.readState, "dm entry carries readState too");
 
-  const span = sink.getAllSpans().find((candidate) =>
+  const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
     candidate.name === "server.http.request"
     && candidate.attrs?.route_pattern === "/api/channels/unread",
-  );
+  ));
   assert.ok(span, "expected GET /api/channels/unread root span");
 
   const processEventNames = handlerTraceEvents(span.events)

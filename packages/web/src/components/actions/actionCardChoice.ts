@@ -3,7 +3,7 @@
 // (QuestionInlineForm, question-card spec §5.9): what an unanswered Choice
 // still lacks (A′, §5.3), and the classes of the lines under a field.
 
-import { ACTION_CARD_CHOICE_RESERVED_VALUE } from "@botiverse/raft-shared";
+import { ACTION_CARD_CHOICE_RESERVED_VALUE } from "@botiverse/raft-shared/src/actionCardSpec";
 import type { ActionCardChoiceValue, ActionCardFormValue, ActionCardSpecField } from "@botiverse/raft-shared";
 import { isChoiceValue } from "./actionCardFormState";
 

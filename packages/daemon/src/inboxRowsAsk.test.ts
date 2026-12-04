@@ -501,5 +501,17 @@ test("the ask says withBehind", async () => {
     recordEvent: () => {},
   });
   await ask.ask("agent-1", "s1", [row(A, 10)], "queued");
-  assert.deepEqual(body, { targets: [{ channelId: A, newestSeq: 10 }], withBehind: true });
+  assert.deepEqual(body, { targets: [{ channelId: A, newestSeq: 10 }], withBehind: true, withWaiting: true });
+});
+
+test("past the cap, the conversations a person waits on are asked about first, the longest wait first", () => {
+  const id = (n: number) => `11111111-aaaa-4bbb-8ccc-${String(n).padStart(12, "0")}`;
+  const rows = [
+    ...Array.from({ length: 60 }, (_, n) => row(id(n + 100), 1000 + n)),
+    { channelId: id(1), latestSeq: 5, waitingSince: "2026-11-23T11:44:00.000Z" },
+    { channelId: id(2), latestSeq: 3, waitingSince: "2026-11-23T10:50:00.000Z" },
+  ];
+  const targets = inboxRowsTargets(rows);
+  assert.equal(targets.length, AGENT_API_INBOX_ROWS_MAX_TARGETS);
+  assert.deepEqual(targets.slice(0, 3).map((target) => target.channelId), [id(2), id(1), id(159)], "the oldest activity is still asked: a person waits there");
 });

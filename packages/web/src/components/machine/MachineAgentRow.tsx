@@ -5,7 +5,7 @@ import AvatarSlot from "../ui/AvatarSlot";
 import StatusDot from "../ui/StatusDot";
 import Tooltip from "../ui/Tooltip";
 import { agentModelLabel } from "../../utils/agentModelName";
-import { formatActivityText, formatAgentBlockedText, getActivityTextDescriptor } from "../../utils/activity";
+import { formatActivityText, formatAgentAttentionText, formatAgentBlockedText, formatRunningWorkersText, getActivityTextDescriptor } from "../../utils/activity";
 import { formatRuntimeLabelWithStatus } from "../../utils/runtimeAvailabilityLabel";
 import { useRuntimeDeprecatedHere } from "../../hooks/useServerRuntimeCatalog";
 import { useCallback } from "react";
@@ -51,8 +51,12 @@ export function MachineAgentRow({
   ].filter(Boolean).join(" · ");
   const activityText = displayState.blocked
     ? formatAgentBlockedText(formatMessage, displayState.blocked)
+    : displayState.attention // #triage:#655: its title and sentence, not its last activity
+    ? formatAgentAttentionText(formatMessage, displayState.attention, displayState.activityDetail)
     : displayState.likelyOnline
     ? formatMessage({ id: "activity.status.likelyOnline" })
+    : displayState.activity === "online" && displayState.runningWorkers
+    ? formatRunningWorkersText(formatMessage, displayState.runningWorkers, displayState.runningWorkersPresenceOnly === true)
     : formatActivityText(
       formatMessage,
       displayState.activity,
@@ -82,7 +86,7 @@ export function MachineAgentRow({
   // under the name and wraps.
   const rightStatus = (
     <span className={`${plainPresence ? "flex" : "hidden @md:flex"} items-center gap-1.5`}>
-      <StatusDot activity={displayState.activity} title={activityText} />
+      <StatusDot activity={displayState.activity} runningWorkers={displayState.runningWorkers} title={activityText} />
       <Tooltip content={activityText}><span
         className="hidden max-w-[min(32rem,42cqw)] truncate align-middle font-mono text-mono-meta text-foreground-hint @md:inline-block"
       >
@@ -94,7 +98,7 @@ export function MachineAgentRow({
     <>
       <span className="block">{agentIdentityLabel}</span>
       <span className="mt-1 flex items-start gap-1.5 @md:hidden" data-testid="machine-agent-row-status-line">
-        <StatusDot activity={displayState.activity} className="mt-[3px] shrink-0" />
+        <StatusDot activity={displayState.activity} runningWorkers={displayState.runningWorkers} className="mt-[3px] shrink-0" />
         <span className="line-clamp-3 min-w-0 break-words text-foreground-muted">{activityText}</span>
       </span>
     </>

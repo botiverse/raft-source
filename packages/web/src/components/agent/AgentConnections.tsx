@@ -2,9 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useIntl } from "react-intl";
 import { EllipsisVertical, Plug, Unplug } from "lucide-react";
 import {
-  Badge,
   Button,
-  Card,
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
@@ -19,7 +17,6 @@ import {
   SelectTrigger,
   SelectValue,
   Separator,
-  Status,
   toast,
 } from "@botiverse/raft-ui";
 import type {
@@ -30,10 +27,9 @@ import type {
   AgentConnectionStatusView,
 } from "@botiverse/raft-shared";
 import api from "../../api/client";
+import { hostedPanelHidden } from "./hostedPanelRefusal";
 import ConfirmDialog from "../ConfirmDialog";
 import Banner from "../ui/Banner";
-import SectionEyebrow from "../ui/SectionEyebrow";
-import { GitHubLogo } from "../icons/ProviderLogos";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
 import { copyTextToClipboard } from "../../utils/selectMarkdown";
 import {
@@ -56,7 +52,8 @@ import {
 import type { GithubAccess } from "./agentConnectionApi";
 import { formatRelativeTime } from "../../utils/relativeTime";
 import { ConnectAccountDialog } from "./GithubConnectAccountDialog";
-import { AccessLine, ConnectorOption, HealthDetail } from "./GithubConnectionDetails";
+import { AccessLine, ConnectorOption, GithubConnectionHead, HealthDetail } from "./GithubConnectionDetails";
+import type { ConnectionState } from "./GithubConnectionDetails";
 import { GithubRevokeHint } from "./GithubRevokeHint";
 
 type LoadState =
@@ -85,14 +82,12 @@ export function AgentConnections({ agentId, agentName }: { agentId: string; agen
       const { data } = await api.get<AgentConnectionStatusView>(agentConnectionPath(agentId, "github"));
       setState(data.supported ? { kind: "ready", status: data } : { kind: "hidden" });
     } catch (err: unknown) {
-      const status = (err as { response?: { status?: number } }).response?.status;
       // The provider no longer knows the agent: say so instead of hiding the section.
       if (errorCode(err) === AGENT_MISSING_AT_PROVIDER_CODE) {
         setState({ kind: "agent_missing" });
         return;
       }
-      // 403/404/409 (not allowed, not provider-backed, not provisioned yet, disabled) hide the section.
-      setState(status && status < 500 && status !== 429 ? { kind: "hidden" } : { kind: "error" });
+      setState(hostedPanelHidden(err) ? { kind: "hidden" } : { kind: "error" });
     }
   }, [agentId]);
 
@@ -108,18 +103,22 @@ export function AgentConnections({ agentId, agentName }: { agentId: string; agen
   return (
     <>
     <Separator />
+    {/* Flat on the profile (App detail v6): the GitHub head says what this is, so no eyebrow and no card. */}
     <div className="px-(--surface-inset) py-4" data-testid="agent-connections">
-      <SectionEyebrow as="div" className="mb-2">
-        {formatMessage({ id: "agent.detail.connections.title" })}
-      </SectionEyebrow>
       {state.kind === "error" ? (
-        <p className="text-footnote font-semibold text-warning-strong">
-          {formatMessage({ id: "agent.detail.connections.loadFailed" })}
-        </p>
+        <>
+          <GithubConnectionHead />
+          <p className="mt-1 text-footnote font-semibold text-warning-strong">
+            {formatMessage({ id: "agent.detail.connections.loadFailed" })}
+          </p>
+        </>
       ) : state.kind === "agent_missing" ? (
-        <p className="text-footnote font-semibold text-warning-strong" data-testid="agent-connections-agent-missing">
-          {formatMessage({ id: "agent.detail.connections.agentMissingAtProvider" })}
-        </p>
+        <>
+          <GithubConnectionHead />
+          <p className="mt-1 text-footnote font-semibold text-warning-strong" data-testid="agent-connections-agent-missing">
+            {formatMessage({ id: "agent.detail.connections.agentMissingAtProvider" })}
+          </p>
+        </>
       ) : (
         <GithubConnectionRow
           agentId={agentId}
@@ -154,36 +153,8 @@ type ActionError = {
   retry: () => void;
 };
 
-type ConnectionState = "connected" | "not_connected" | "needs_reconnect";
-
 function creatorLabel(connector: AgentConnectionConnectorView): string | null {
   return connector.creator?.displayName ?? connector.creator?.name ?? null;
-}
-
-function ConnectionStateChip({ state }: { state: ConnectionState }) {
-  const { formatMessage } = useIntl();
-  if (state === "needs_reconnect") {
-    return (
-      <Badge appearance="soft" variant="warning" data-testid="agent-connection-github-state" data-state={state}>
-        <Status presence="error" aria-hidden />
-        {formatMessage({ id: "agent.detail.connections.statusNeedsReconnect" })}
-      </Badge>
-    );
-  }
-  if (state === "connected") {
-    return (
-      <Badge appearance="soft" variant="success" data-testid="agent-connection-github-state" data-state={state}>
-        <Status presence="online" aria-hidden />
-        {formatMessage({ id: "agent.detail.connections.statusConnected" })}
-      </Badge>
-    );
-  }
-  return (
-    <Badge appearance="soft" variant="muted" data-testid="agent-connection-github-state" data-state={state}>
-      <Status presence="offline" aria-hidden />
-      {formatMessage({ id: "agent.detail.connections.statusNotConnected" })}
-    </Badge>
-  );
 }
 
 function GithubConnectionRow({
@@ -529,13 +500,9 @@ function GithubConnectionRow({
   const reconnectAccess = reconnectTarget && wantsPrivate(reconnectTarget) ? "private" : "public";
 
   return (
-    <Card className="stack-y-3 p-3" data-testid="agent-connection-github" data-connected={status.connected ? "true" : "false"}>
+    <div className="stack-y-3" data-testid="agent-connection-github" data-connected={status.connected ? "true" : "false"}>
       <div className="min-w-0">
-        <div className="flex flex-wrap items-center gap-2">
-          <GitHubLogo className="size-4.5" />
-          <p className="text-subhead font-semibold text-foreground">{formatMessage({ id: "agent.detail.connections.github" })}</p>
-          <ConnectionStateChip state={connectionState} />
-        </div>
+        <GithubConnectionHead state={connectionState} />
         <p className="mt-1 text-callout text-foreground-muted">{purpose}</p>
       </div>
 
@@ -743,7 +710,7 @@ function GithubConnectionRow({
           onClose={handleDialogClose}
         />
       )}
-    </Card>
+    </div>
   );
 }
 

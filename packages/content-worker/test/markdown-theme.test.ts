@@ -91,7 +91,7 @@ test("with no theme the page is drawn in the values it always was", () => {
     `accent-color: ${ink};`,
     "overflow: hidden; background: #fff; }",
     `.mermaid-tab.is-active { background: oklch(0.883 0.162 91.89); color: ${ink}; box-shadow: inset 0 0 0 1.5px ${ink}; }`,
-    ".mermaid-alert { margin: 0; border-top: 1px solid oklch(0.1813 0.005 17.62 / 0.149); background: oklch(0.9413 0.0275 40.2);",
+    ".mermaid-alert { margin: 0; border-top: 1px solid oklch(0.1813 0.005 17.62 / 0.149); background: oklch(0.94 0.045 72);",
     "background: rgba(0,0,0,.85); }",
     "border-radius: 16px; background: #fff;",
   ]) assert.ok(css.includes(rule), rule);
@@ -180,6 +180,20 @@ test("the page's scripts compile (they are text to tsc)", () => {
   assert.equal(scripts.length, 3);
   // Compiled, never run.
   for (const script of scripts) assert.doesNotThrow(() => new Script(script));
+});
+
+test("markdown page supports parent margin-wheel forwarding and active Outline section highlighting (#triage:#558)", () => {
+  const page = renderMarkdownToHtml("# Intro\n\nText\n\n## Details\n\nMore\n", "Doc");
+  const css = styleOf(page);
+  assert.ok(css.includes("nav.outline a.is-active {"));
+  assert.ok(css.includes("nav.outline li.is-active::before {"));
+  const surface = scriptsOf(page).find((script) => script.includes("followSurface"));
+  assert.ok(surface, "surface script");
+  assert.ok(surface.includes('data.type !== "raft:margin-wheel"'), "checks margin-wheel message type");
+  assert.ok(surface.includes("event.source !== window.parent"), "accepts margin wheel only from parent window");
+  assert.ok(surface.includes("window.scrollBy(0, dy)"), "scrolls page by forwarded deltaY");
+  assert.ok(surface.includes('entry.link.setAttribute("aria-current", "location")'), "marks active outline heading");
+  assert.doesNotThrow(() => new Script(surface));
 });
 
 test("the theme's names are Raft's own, added to Porthole's, and colours", () => {

@@ -75,7 +75,7 @@ function renderPage() {
 }
 
 async function clickContinue() {
-  const button = await screen.findByRole("button", { name: "Continue" });
+  const button = await screen.findByRole("button", { name: "Confirm with passkey" });
   await waitFor(() => assert.ok(!button.hasAttribute("disabled"), "Continue is enabled"));
   await act(async () => {
     fireEvent.click(button);
@@ -149,7 +149,7 @@ test("a closed prompt or a wrong passkey stays on the page and can try again", a
   renderPage();
 
   await clickContinue();
-  assert.equal((await screen.findByTestId("app-step-up-notice")).textContent, "The passkey prompt was closed. Select Continue to try again.");
+  assert.equal((await screen.findByTestId("app-step-up-notice")).textContent, "The passkey prompt was closed. Select Confirm with passkey to try again.");
   await clickContinue();
   await screen.findByText("That passkey didn’t work. Try again with the passkey for this account.");
   assert.deepEqual(assigned, []);
@@ -208,5 +208,5 @@ test("a browser without passkeys says so and cannot continue", async () => {
   stubPosts({});
   renderPage();
   await screen.findByTestId("app-step-up-unsupported");
-  assert.ok(screen.getByRole("button", { name: "Continue" }).hasAttribute("disabled"), "Continue is disabled");
+  assert.ok(screen.getByRole("button", { name: "Confirm with passkey" }).hasAttribute("disabled"), "Confirm with passkey is disabled");
 });

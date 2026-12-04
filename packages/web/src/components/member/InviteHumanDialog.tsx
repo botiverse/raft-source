@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useIntl } from "react-intl";
 import { Check, Copy, Link, Mail, Plus } from "lucide-react";
-import { Button, Field, Input, SegmentedControl, SegmentedControlItem, SegmentedControlLabel, Select, SelectContent, SelectIcon, SelectItem, SelectItemIndicator, SelectItemText, SelectList, SelectTrigger, SelectValue, TextLink } from "@botiverse/raft-ui";
+import { Button, Field, Input, SegmentedControl, SegmentedControlItem, SegmentedControlLabel, Select, SelectContent, SelectIcon, SelectItem, SelectItemIndicator, SelectItemText, SelectList, SelectTrigger, SelectValue, TextLink, helperText } from "@botiverse/raft-ui";
 import { PRO_AGENT_SEAT_BLOCK_SIZE, formatBillingCapacityLimitMessage, getBillingCapacityLimitState, getBillingUsage, seatTenths, seatsFromTenths, validateEmailAddress } from "@botiverse/raft-shared";
+import { billingPricing } from "../../store/billingInfo";
 import { useServerStore } from "../../store/serverStore";
 import { PRO_SEAT_ADD_FEATURE_FLAG_KEY, useServerFeatureFlag } from "../../store/serverFeatureFlags";
 import { useServerPermissions } from "../../hooks/useServerPermissions";
@@ -18,6 +19,7 @@ import Tooltip from "../ui/Tooltip";
 import Banner from "../ui/Banner";
 import type { AddSeatsNeed } from "../billing/AddSeatsDialog";
 import { InviteeRow } from "./InviteeRow";
+import { isCapacityLimitRefusal } from "../../utils/capacityLimitError";
 import ConfirmDialog from "../ConfirmDialog";
 import { deferredDialog } from "../../boot/deferredUi";
 
@@ -47,8 +49,27 @@ interface JoinLinkRecord {
   useCount?: number | null;
 }
 
-function isBillingGateError(error: string) {
-  return error.includes("seat limit") || error.includes("limit reached") || error.includes("requires the Pro plan");
+/** The dialog's banner text, and whether it is a plan gate (shown with View billing). */
+type InviteError = { message: string; billingGate: boolean };
+const NO_INVITE_ERROR: InviteError = { message: "", billingGate: false };
+
+function localInviteError(message: string): InviteError {
+  return { message, billingGate: false };
+}
+
+/**
+ * A refused invite or join link: the server's sentence, a plan gate when its
+ * code is the seat limit (isCapacityLimitRefusal) or, from a Server without a
+ * listed code, when the sentence says so.
+ */
+function inviteRefusal(data: { error?: string; code?: string } | undefined, fallback: string): InviteError {
+  if (!data?.error) return localInviteError(fallback);
+  return { message: data.error, billingGate: isCapacityLimitRefusal(data) || isBillingGateSentence(data.error) };
+}
+
+// refusal-ok: old-Server fallback, and today's catch-all whose code is not listed (invite_limit_reached: "This server has reached its seat limit, …", routes/servers.ts).
+function isBillingGateSentence(error: string) {
+  return error.includes("seat limit") || error.includes("requires the Pro plan");
 }
 
 export type InviteePatch = Partial<Omit<Invitee, "id">>;
@@ -108,7 +129,8 @@ export default function InviteHumanDialog({
   const [inviteTab, setInviteTab] = useState<"email" | "link">("email");
   const [copied, setCopied] = useState(false);
   const [sending, setSending] = useState(false);
-  const [error, setError] = useState("");
+  const [inviteError, setInviteError] = useState<InviteError>(NO_INVITE_ERROR);
+  const error = inviteError.message;
   const { capabilities } = useServerPermissions();
   // Link-limit options as rUI Select items (these use the default
   // button-scale chrome, see the row below).
@@ -148,8 +170,9 @@ export default function InviteHumanDialog({
   }, [joinLink]);
   const humanCount = billing?.usage.humans ?? 0;
   const humanCapacity = billing?.capacity ?? { maxHumans: -1, maxAgents: -1, maxUniversalSeats: -1 };
-  const humanUsageState = billing?.usage ?? getBillingUsage(humanCount, 0);
-  const humanCapacityLimitState = getBillingCapacityLimitState(humanCapacity, humanUsageState, "human");
+  const pricing = billingPricing(billing);
+  const humanUsageState = billing?.usage ?? getBillingUsage(humanCount, 0, pricing);
+  const humanCapacityLimitState = getBillingCapacityLimitState(humanCapacity, humanUsageState, "human", pricing);
   const humanSeatLimitReached = billing != null && humanCapacityLimitState.reached;
   // Every invite takes a seat. Blank rows are ignored by submission, so only a
   // filled-in row blocks the email path.
@@ -174,7 +197,7 @@ export default function InviteHumanDialog({
   // An owner adds the seats here; an admin asks an owner for them (task #10).
   const addsSeatsInPlace = seatCapacity !== null;
   const asksOwner = !capabilities.manageBilling;
-  const seatUsedTenths = seatTenths(billing?.usage?.humans ?? 0, billing?.usage?.agents ?? 0);
+  const seatUsedTenths = seatTenths(billing?.usage?.humans ?? 0, billing?.usage?.agents ?? 0, pricing);
   const seatEmails = [...new Set(invitees
     .filter((invitee) => invitee.email.trim() !== "")
     .map((invitee) => invitee.email.trim().toLowerCase()))];
@@ -188,10 +211,11 @@ export default function InviteHumanDialog({
     : Math.max(0, Math.ceil((seatUsedTenths + seatPeople * PRO_AGENT_SEAT_BLOCK_SIZE) / PRO_AGENT_SEAT_BLOCK_SIZE) - seatCapacity);
   const seatRoomTenths = Math.max(0, (seatCapacity ?? 0) * PRO_AGENT_SEAT_BLOCK_SIZE - seatUsedTenths);
   const formatSeats = (tenths: number) => intl.formatNumber(seatsFromTenths(tenths), { maximumFractionDigits: 1 });
-  const seatDescription = !addsSeatsInPlace ? undefined : formatMessage(
+  // Each invite takes a paid seat: what inviting costs, so a consequence.
+  const seatDescription = !addsSeatsInPlace ? undefined : helperText(formatMessage(
     { id: seatsShort > 0 ? "member.invite.seatUsageFull" : "member.invite.seatUsage" },
     { used: formatSeats(seatUsedTenths), seats: seatCapacity ?? 0, people: seatPeople, count: seatsShort },
-  );
+  ), { why: "consequence", about: "seats" });
   // Out of seats, an owner adds them here; anyone else still meets the notice.
   const emailInviteBlocked = emailInviteSeatLimitReached && !addsSeatsInPlace;
   const linkSeatsFull = addsSeatsInPlace && humanSeatLimitReached;
@@ -223,7 +247,7 @@ export default function InviteHumanDialog({
     if (!server) return;
     let cancelled = false;
     setLinkLoading(true);
-    setError("");
+    setInviteError(NO_INVITE_ERROR);
     void (async () => {
       try {
         const { data: links } = await api.get(`/servers/${server.id}/join-links`);
@@ -238,11 +262,9 @@ export default function InviteHumanDialog({
         });
         if (!cancelled) adoptLink(data.link);
       } catch (err: unknown) {
-        const axiosErr = err as { response?: { data?: { error?: string } } };
+        const axiosErr = err as { response?: { data?: { error?: string; code?: string } } };
         if (!cancelled) {
-          setError(
-            axiosErr.response?.data?.error || formatMessage({ id: "member.invite.failedPrepareLink" }),
-          );
+          setInviteError(inviteRefusal(axiosErr.response?.data, formatMessage({ id: "member.invite.failedPrepareLink" })));
         }
       } finally {
         if (!cancelled) setLinkLoading(false);
@@ -294,7 +316,7 @@ export default function InviteHumanDialog({
   const regenerateLink = useCallback(async () => {
     if (!server || regenerating) return;
     setRegenerating(true);
-    setError("");
+    setInviteError(NO_INVITE_ERROR);
     // Resolve target limits BEFORE deleting, honouring "keep" = the current
     // link's value, so editing one control never loosens the untouched one.
     const maxUses = maxUsesChoice === "keep" ? linkLimits.maxUses
@@ -317,8 +339,8 @@ export default function InviteHumanDialog({
       adoptLink(data.link);
       setCopied(false);
     } catch (err: unknown) {
-      const axiosErr = err as { response?: { data?: { error?: string } } };
-      setError(axiosErr.response?.data?.error || formatMessage({ id: "member.invite.failedPrepareLink" }));
+      const axiosErr = err as { response?: { data?: { error?: string; code?: string } } };
+      setInviteError(inviteRefusal(axiosErr.response?.data, formatMessage({ id: "member.invite.failedPrepareLink" })));
     } finally {
       setRegenerating(false);
     }
@@ -339,15 +361,15 @@ export default function InviteHumanDialog({
   const revokeLink = useCallback(async () => {
     if (!server || !joinLink || regenerating) return;
     setRegenerating(true);
-    setError("");
+    setInviteError(NO_INVITE_ERROR);
     try {
       await api.delete(`/servers/${server.id}/join-links/${joinLink.id}`);
       // No replacement: clear the link AND the draft (there is nothing to keep).
       adoptLink(null);
       setCopied(false);
     } catch (err: unknown) {
-      const axiosErr = err as { response?: { data?: { error?: string } } };
-      setError(axiosErr.response?.data?.error || formatMessage({ id: "member.invite.failedPrepareLink" }));
+      const axiosErr = err as { response?: { data?: { error?: string; code?: string } } };
+      setInviteError(inviteRefusal(axiosErr.response?.data, formatMessage({ id: "member.invite.failedPrepareLink" })));
     } finally {
       setRegenerating(false);
     }
@@ -368,18 +390,18 @@ export default function InviteHumanDialog({
       .map((invitee) => ({ email: invitee.email.trim() }))
       .filter((invitee) => invitee.email !== "");
     if (targets.length === 0) {
-      setError(formatMessage({ id: "member.invite.enterEmailOrCopyLink" }));
+      setInviteError(localInviteError(formatMessage({ id: "member.invite.enterEmailOrCopyLink" })));
       return;
     }
     if (emailInviteBlocked) {
-      setError(humanSeatLimitMessage);
+      setInviteError({ message: humanSeatLimitMessage, billingGate: true });
       return;
     }
-    setError("");
+    setInviteError(NO_INVITE_ERROR);
     for (const target of targets) {
       const emailError = validateEmailAddress(target.email);
       if (emailError) {
-        setError(emailError);
+        setInviteError(localInviteError(emailError));
         return;
       }
     }
@@ -403,8 +425,8 @@ export default function InviteHumanDialog({
       nav.toSettings("administration");
       return;
     }
-    const axiosErr = refused.reason as { response?: { data?: { error?: string } } };
-    setError(axiosErr.response?.data?.error || formatMessage({ id: "member.invite.failedSend" }));
+    const axiosErr = refused.reason as { response?: { data?: { error?: string; code?: string } } };
+    setInviteError(inviteRefusal(axiosErr.response?.data, formatMessage({ id: "member.invite.failedSend" })));
     setSending(false);
   };
   const serverName = server?.name ?? "";
@@ -455,7 +477,7 @@ export default function InviteHumanDialog({
           {error && !emailInviteBlocked && (
             <Banner intent="warning">
               {error}
-              {isBillingGateError(error) && (
+              {inviteError.billingGate && (
                 <>
                   {" "}
                   <PaywallShown gate="seat_limit_invite" />

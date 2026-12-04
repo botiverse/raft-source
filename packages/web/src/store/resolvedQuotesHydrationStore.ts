@@ -3,7 +3,6 @@ import { hasSameConversationQuoteRef } from "@botiverse/raft-shared";
 import type { ResolvedInlineQuotesMap } from "@botiverse/raft-shared";
 import api from "../api/client";
 import { useServerStore } from "./serverStore";
-import { QUOTE_REPLY_FEATURE_FLAG_KEY, readServerFeatureFlag } from "./serverFeatureFlags";
 import { registerServerReset } from "./serverResetRegistry";
 
 const MAX_HYDRATED_ENTRIES = 250;
@@ -58,10 +57,10 @@ export function useHydratedResolvedQuotes(messageId: string): ResolvedInlineQuot
  *
  * Room-wide WebSocket broadcasts intentionally NEVER carry `resolvedQuotes`
  * because history windows and visibility differ per viewer (Joint channels,
- * Free vs Pro, guests). Instead, when a live message contains `> msg=<id>` and
- * `quote_reply_v0` is enabled for the active server, this helper fetches
- * `GET /api/messages/:messageId/resolved-quotes` under the viewer's own session
- * and stores the verified map without mutating room broadcasts.
+ * Free vs Pro, guests). Instead, when a live message contains `> msg=<id>`,
+ * this helper fetches `GET /api/messages/:messageId/resolved-quotes` under
+ * the viewer's own session and stores the verified map without mutating room
+ * broadcasts.
  */
 export function hydrateLiveMessageResolvedQuotes(
   message: {
@@ -86,7 +85,6 @@ export function hydrateLiveMessageResolvedQuotes(
     return;
   }
 
-  if (!readServerFeatureFlag(serverId, QUOTE_REPLY_FEATURE_FLAG_KEY)) return;
   if (!options?.force && message.resolvedQuotes && Object.keys(message.resolvedQuotes).length > 0) return;
   if (!options?.force && key in useResolvedQuotesHydrationStore.getState().byKey) return;
   if (inFlightKeys.has(key)) return;

@@ -78,7 +78,7 @@ export async function prepareJointReadFanout(
     JOIN channels c ON c.id=p.local_channel_id AND c.server_id=p.server_id AND c.type='joint' AND c.deleted_at IS NULL
     JOIN servers s ON s.id=p.server_id AND s.deleted_at IS NULL
     JOIN server_members sm ON sm.server_id=s.id AND sm.user_id=${claim.principalId}::uuid
-      AND ${jointEntryIdentitySql("sm", "p", "ungated")}
+      AND ${jointEntryIdentitySql("sm", "p")}
     WHERE p.status='active' AND p.joint_channel_id=ANY(${ids(sources.map((row) => row.rootJointId))})
     ORDER BY p.joint_channel_id,p.server_id
   `);

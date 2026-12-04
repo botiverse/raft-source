@@ -42,14 +42,13 @@ export function mcpAppAsConnectedApp(app: McpAppListItem, formatMessage: IntlSha
     editable: true,
     official: app.source.maintainedByRaft,
     allowedScopes: null,
-    grantedScopes: [],
     category: (OAUTH_CLIENT_CATEGORIES as readonly string[]).includes(app.category ?? "") ? app.category as ConnectedAppCategory : "Other",
     publishStatus: "private",
     status: "private",
   };
 }
 
-export function renderMarketplaceText(field: "app_name" | "developer_name" | "description", value: string | null | undefined) {
+export function renderMarketplaceText(field: "app_name" | "developer_name" | "description" | "when_to_use" | "data_access" | "example", value: string | null | undefined) {
   return renderThirdPartyInertText({ field, value });
 }
 
@@ -84,6 +83,8 @@ export function mapClientToMarketplaceApp(
     promptTextFields: installEntryPromptText(client),
     promptTextRevisionId: readPromptTextRevisionId(client),
     bot: client.bot,
+    // An older server sends none: today's behaviour, every agent.
+    agentAccessDefault: client.agentAccessDefault === "selected" ? "selected" : "all",
   };
 }
 

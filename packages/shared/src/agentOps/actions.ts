@@ -12,10 +12,13 @@
 
 import { z } from "zod";
 
-import { actionCardActionSchema, looksLikeUuid, QUESTION_ASK_ANYONE, QUESTION_CARD_ERROR_CODES } from "../actionCards";
+import { actionCardActionSchema, isActionCardExpiryExempt, looksLikeUuid, QUESTION_ASK_ANYONE, QUESTION_CARD_CLOSED_NEXT_STEP, QUESTION_CARD_ERROR_CODES } from "../actionCards";
+import { QUESTION_ASK_INLINE_LIMITS, questionAskSheetReasons, type QuestionAskSheetReason } from "../questionAskPlacement";
 import type { AgentApiClient, AgentApiClientResult } from "../agentApiClient";
-import { agentApiActionPrepareBodySchema, type AgentApiActionOperationsResponse, type AgentApiActionPrepareBody, type AgentApiActionWithdrawResponse } from "../agentApiContract";
+import { agentApiActionPrepareBodySchema, type AgentApiActionListResponse, type AgentApiActionOperationsResponse, type AgentApiActionPrepareBody, type AgentApiActionViewResponse, type AgentApiActionWithdrawResponse } from "../agentApiContract";
+import { formatAgentInboxAgo } from "../agentInboxItemRow";
 import { foldAgentOneLineText, indentAgentBodyContinuationLines, quoteAgentOneLineText } from "../agentMessageText";
+import { parseAgentTaskRef } from "../agentText/taskRef";
 import { agentTaskThreadTarget } from "../agentText/tasks";
 import { lazySchema } from "../lazySchema";
 import { formatHint, formatHintName, hintStep, RAFT_HINTS, type RaftHintOptions, type RaftHintStyle } from "./hint";
@@ -59,6 +62,12 @@ export interface RaftPreparedCard {
    * same conversation and gate within a day; no gate counts as `general`).
    */
   existing: boolean;
+  /**
+   * The Server's one sentence when the card went to a shared (joint) channel
+   * or a thread of one: only its server's members can use it, and people
+   * from other servers there see it view only. Absent elsewhere.
+   */
+  notice?: string;
 }
 
 /** Who a question card asks, as the Server stored it: a person by handle, or anyone in the channel. */
@@ -84,6 +93,19 @@ function questionAskedFrom(stored: unknown, sent: unknown): RaftQuestionAsked | 
   return handle ? { kind: "user", handle: foldAgentOneLineText(handle) } : null;
 }
 
+/**
+ * The question card's action as the Server draws it: the stored one it
+ * returned (labels trimmed by the schema), else, from an older Server, the
+ * one sent, parsed the same way.
+ */
+function questionAskDrawnFrom(stored: unknown, sent: unknown): Parameters<typeof questionAskSheetReasons>[0] {
+  for (const candidate of [stored, sent]) {
+    const parsed = actionCardActionSchema.safeParse(candidate);
+    if (parsed.success && parsed.data.type === "question:ask") return parsed.data;
+  }
+  return { questions: [] };
+}
+
 /** `2026-10-31 16:00 UTC`: a question card's expiry, as its "expired unanswered" reply names it. Null when not a time. */
 export function formatQuestionCardExpiry(expiresAt: string): string | null {
   const time = new Date(expiresAt);
@@ -97,7 +119,7 @@ export interface AgentActionCardPostedOptions {
   /** The Server answered with a card already there instead of posting one. */
   existing?: boolean;
   /** A `question:ask` card: who it asks and when it expires, as the Server stored them (null when it did not say). */
-  question?: { asked: RaftQuestionAsked | null; expiresAt: string | null };
+  question?: { asked: RaftQuestionAsked | null; expiresAt: string | null; sheet?: readonly QuestionAskSheetReason[] };
   /** How the withdraw command of a question or request card is shown: the CLI's (default) or the tool call. */
   hints?: RaftHintStyle;
   /**
@@ -106,6 +128,8 @@ export interface AgentActionCardPostedOptions {
    * summary), and whom it is for.
    */
   request?: { summary: string; for: string };
+  /** The Server's notice for a card in a shared channel (`RaftPreparedCard.notice`), printed on its own line after the receipt. */
+  notice?: string;
 }
 
 /**
@@ -117,6 +141,16 @@ export function formatAgentActionCardPosted(
   messageId: string | null,
   card: AgentActionCardPostedOptions = {},
 ): string {
+  const receipt = formatAgentActionCardReceipt(target, messageId, card);
+  const notice = card.notice?.trim();
+  return notice ? `${receipt}${foldAgentOneLineText(notice)}\n` : receipt;
+}
+
+function formatAgentActionCardReceipt(
+  target: string,
+  messageId: string | null,
+  card: AgentActionCardPostedOptions,
+): string {
   const shortId = messageId ? messageId.slice(0, 8) : null;
   const where = shortId ? `${target} as message ${messageId} (short ${shortId})` : target;
   // Only plan:upgrade repeats this way: the same conversation and gate within a day.
@@ -125,15 +159,36 @@ export function formatAgentActionCardPosted(
     return `Upgrade card posted to ${where}. Its button only opens the upgrade dialog; no reply will follow, and you are not told whether they upgrade.\n`;
   }
   if (card.type === "question:ask" && shortId) return formatQuestionCardPosted(target, where, shortId, card);
-  if (card.type === "request:prepare" && shortId && card.request) {
-    const thread = getParentTargetForThread(target) !== null ? "this thread" : "the card's thread";
-    const withdraw = formatHint(RAFT_HINTS.actionWithdraw(shortId), card.hints ?? "cli");
-    return `Request card posted to ${where} for ${foldAgentOneLineText(card.request.for)}. It shows them: ${foldAgentOneLineText(card.request.summary)}. `
-      + `When they confirm or decline it, the result arrives as a reply in ${thread} that @mentions you; you do not need to poll. If you no longer need it, withdraw it with: ${withdraw}\n`;
+  if (!shortId) return `Action card posted to ${target}.\n`;
+  const thread = cardReplyPlace(target);
+  // One fact a line: where it went; whom it waits for, to do what; how the result comes back; how to withdraw it.
+  const withdraw = card.type === "request:prepare" ? `If you no longer need it, withdraw it with: ${formatHint(RAFT_HINTS.actionWithdraw(shortId), card.hints ?? "cli")}` : null;
+  if (card.type === "request:prepare" && card.request) {
+    return [
+      `Request card posted to ${where} for ${foldAgentOneLineText(card.request.for)}.`,
+      `It shows them: ${foldAgentOneLineText(card.request.summary)}.`,
+      `When they confirm or decline it, the result arrives as a reply in ${thread} that @mentions you; you do not need to poll.`,
+      withdraw,
+    ].join("\n") + "\n";
   }
-  return shortId
-    ? `Action card posted to ${where}. The human can click the action verb to commit.\n`
-    : `Action card posted to ${target}.\n`;
+  const expiry = card.type !== undefined && isActionCardExpiryExempt(card.type) ? "" : ", or expires unused after 30 days";
+  return [
+    `Action card posted to ${where}.`,
+    "It waits for a person to press its button; it then runs with their permissions.",
+    `When it runs or fails${expiry}, a reply in ${thread} @mentions you; you do not need to poll.`,
+    // A request card from a Server that sent no echo can still be withdrawn.
+    withdraw ?? `It can't be withdrawn: if you no longer need it, say so in ${thread} so nobody acts on it.`,
+  ].join("\n") + "\n";
+}
+
+/**
+ * Where the card's reply lands, in the receipt's words: a card posted inside a
+ * thread or a task conversation (`#channel:#N`, #triage:#636) has no thread of
+ * its own, so the reply lands in that conversation.
+ */
+function cardReplyPlace(target: string): string {
+  if (parseAgentTaskRef(target)) return "this task conversation";
+  return getParentTargetForThread(target) !== null ? "this thread" : "the card's thread";
 }
 
 /** A question card's receipt (question-card spec §4.5): whom it asks, where the answers arrive, when it expires, how to withdraw it. */
@@ -141,12 +196,42 @@ function formatQuestionCardPosted(target: string, where: string, shortId: string
   const asked = card.question?.asked ?? null;
   const askedPart = asked === null ? "" : asked.kind === "anyone" ? ", asking anyone" : `, asking @${asked.handle}`;
   const answer = asked?.kind === "anyone" ? "When someone answers" : "When they answer";
-  // A card posted inside a thread has no thread of its own: the reply lands in that thread.
-  const thread = getParentTargetForThread(target) !== null ? "this thread" : "the card's thread";
+  const thread = cardReplyPlace(target);
   const expiry = card.question?.expiresAt ? formatQuestionCardExpiry(card.question.expiresAt) : null;
   const withdraw = formatHint(RAFT_HINTS.actionWithdraw(shortId), card.hints ?? "cli");
-  return `Question card posted to ${where}${askedPart}. ${answer}, the answers arrive as a reply in ${thread} that @mentions you; you do not need to poll. `
-    + `${expiry ? `It expires ${expiry}; if nobody answers by then, a reply tells you. ` : ""}If you no longer need the answers, withdraw it with: ${withdraw}\n`;
+  // One fact a line: where and whom it asks; how the answers come back, and when it expires; how to withdraw it.
+  return [
+    `Question card posted to ${where}${askedPart}.`,
+    `${answer}, the answers arrive as a reply in ${thread} that @mentions you; you do not need to poll.${expiry ? ` It expires ${expiry}; if nobody answers by then, a reply tells you.` : ""}`,
+    `If you no longer need the answers, withdraw it with: ${withdraw}`,
+  ].join("\n") + "\n"
+    + formatQuestionCardSheetLine(card.question?.sheet ?? []);
+}
+
+/**
+ * Why the card is answered in a form behind its button rather than with a tap
+ * on the card (questionAskPlacement), so the next card can be kept short; no
+ * line when it is answered on the card. The card stands as posted.
+ */
+function formatQuestionCardSheetLine(reasons: readonly QuestionAskSheetReason[]): string {
+  if (reasons.length === 0) return "";
+  const limits = QUESTION_ASK_INLINE_LIMITS;
+  const labels = reasons.filter((reason) => reason.kind === "label");
+  const parts = reasons.flatMap((reason) => {
+    if (reason.kind === "pages") return ["it sets \"pages\""];
+    if (reason.kind === "questions") return [`it has ${reason.count} questions (at most ${limits.questions})`];
+    if (reason.kind === "text") return [`question "${reason.questionId}" is a text question`];
+    return [];
+  });
+  if (labels.length > 0) {
+    const first = labels[0]!;
+    const more = labels.length > 1 ? ` and ${labels.length - 1} more option${labels.length > 2 ? "s are" : " is"} too` : "";
+    parts.push(`option ${quoteAgentOneLineText(first.label)} is ${first.columns} characters wide${more} (at most ${limits.optionLabelColumns}; a Chinese, Japanese or Korean character or an emoji counts two)`);
+  }
+  // "pages" and a text question are choices the agent made on purpose: no advice to drop them.
+  const avoidable = reasons.some((reason) => reason.kind === "label" || reason.kind === "questions");
+  return `They answer it in a form behind its Answer button, not with one tap on the card, because ${parts.join("; ")}. `
+    + (avoidable ? "The card is fine as posted; next time, keep within those limits so they can answer with one tap.\n" : "The card is fine as posted.\n");
 }
 
 /**
@@ -161,12 +246,12 @@ function awaitOutcomeNext(target: string, messageId: string, style: RaftHintStyl
   const kind = question ? "await_answers" : "await_confirmation";
   const why = (thread: string) => question
     ? `The person answers on the card. When they do, the answers arrive as a reply in ${thread} that @mentions you, and if nobody answers before it expires, a reply says so; you do not need to poll.`
-    : `A human must click the card to commit it. When it is executed (or fails), the outcome arrives as a reply in ${thread} that @mentions you; you do not need to poll.`;
+    : `A person must press the card's button. When it runs or fails, or expires unused, the outcome arrives as a reply in ${thread} that @mentions you; you do not need to poll.`;
   if (getParentTargetForThread(target) !== null) {
     return hintStep(
       kind,
       RAFT_HINTS.messageRead({ target, around: { shown: short, id: messageId } }),
-      why("this thread"),
+      why(cardReplyPlace(target)),
       style,
       { target, around: messageId, messageId },
     );
@@ -213,6 +298,7 @@ function planUpgradeNext(target: string, messageId: string, existing: boolean, s
 function prepareFailure(result: Extract<AgentApiClientResult<"actionPrepare">, { ok: false }>): RaftFailure {
   const failure = failureFromClientResult(result);
   const { error } = result;
+  // refusal-ok: status classes only (a 4xx without a wait is not retryable); the sentence is the Server's.
   if (error.kind !== "http" || error.status < 400 || error.status >= 500 || failure.error.retryAfterSeconds !== undefined) return failure;
   const sentence = error.message.trim();
   const retryAfterSeconds = error.errorCode === QUESTION_CARD_ERROR_CODES.rateLimited ? questionRetryAfterSeconds(error.response) : undefined;
@@ -255,14 +341,21 @@ export async function prepareActionCard(
   const result = await client.actions.prepare({ ...request, idempotencyKey });
   if (!result.ok) return keyedWriteFailure(prepareFailure(result), idempotencyKey);
   const existing = result.data.existing === true;
-  const card: RaftPreparedCard = { target: request.target, messageId: result.data.messageId, idempotencyKey, existing };
+  // A card in a shared channel: who can use it, in the Server's words (an older Server sends none).
+  const notice = typeof result.data.notice === "string" && result.data.notice.trim() ? result.data.notice.trim() : undefined;
+  const card: RaftPreparedCard = { target: request.target, messageId: result.data.messageId, idempotencyKey, existing, ...(notice ? { notice } : {}) };
   const style = options.hints ?? "cli";
   const type = request.action.type;
   // A question card's addressee and expiry are what the Server stored (it resolves `to` and sets `expiresAt`).
   const stored = (result.data.metadata as { action?: unknown }).action;
   const expiresAt = stored && typeof stored === "object" ? (stored as { expiresAt?: unknown }).expiresAt : undefined;
   const question = type === "question:ask"
-    ? { asked: questionAskedFrom(stored, request.action), expiresAt: typeof expiresAt === "string" ? expiresAt : null }
+    ? {
+      asked: questionAskedFrom(stored, request.action),
+      expiresAt: typeof expiresAt === "string" ? expiresAt : null,
+      // Where it is answered, by the rule the card is drawn with (an existing card is not this one: no line).
+      ...(!existing ? { sheet: questionAskSheetReasons(questionAskDrawnFrom(stored, request.action)) } : {}),
+    }
     : undefined;
   // A request card: the summary the person sees, as the Server echoed it (an older Server sends none: the generic line).
   const echo = result.data.preparedRequest;
@@ -279,6 +372,7 @@ export async function prepareActionCard(
       existing,
       ...(question ? { question, hints: style } : {}),
       ...(preparedRequest ? { request: preparedRequest, hints: style } : {}),
+      ...(notice ? { notice } : {}),
     }),
   };
 }
@@ -334,6 +428,8 @@ export async function listPreparableOperations(
 
 export interface WithdrawQuestionCardRequest {
   messageId: string;
+  /** A person's message that answered the card instead (#triage:#672): the card then says it was handled by it. */
+  handledBy?: string;
 }
 
 export const withdrawQuestionCardRequestSchema = lazySchema("withdrawQuestionCardRequestSchema", () => requestSchema<WithdrawQuestionCardRequest>()(z.object({
@@ -342,6 +438,11 @@ export const withdrawQuestionCardRequestSchema = lazySchema("withdrawQuestionCar
     .min(8, "messageId needs the full id or at least its first 8 characters: pass the card's message id, or its first 8 characters, as actions.prepare returned them.")
     .max(64, "messageId is longer than a message id: pass the card's message id as actions.prepare returned it.")
     .describe("The question card's message id, as actions.prepare returned it, or its first 8 characters or more."),
+  handledBy: z.string().trim()
+    .min(8, "handledBy needs the message's full id or at least its first 8 characters.")
+    .max(64, "handledBy is longer than a message id: pass the person's message id.")
+    .optional()
+    .describe("A person's message in the card's conversation or thread that answered it instead (its id, or its first 8 characters or more): the card then says it was handled by that message."),
 })));
 
 export interface RaftQuestionWithdrawal {
@@ -351,6 +452,8 @@ export interface RaftQuestionWithdrawal {
   alreadyWithdrawn: boolean;
   /** The card as the agent reads it (no `presentation.card`), now `withdrawn`. */
   metadata: AgentApiActionWithdrawResponse["metadata"];
+  /** True when `handledBy` was passed but the Server predates it: withdrawn without saying so on the card. */
+  handledByIgnored?: boolean;
 }
 
 /** A question card named inside one pair of parentheses: "message <id>, short <8>, ref: <ref>". */
@@ -384,7 +487,15 @@ function nobodyAnswers(asked: RaftQuestionAsked | null, already: boolean): strin
  * posted when a question card is withdrawn, so this text is the agent's only
  * record of it.
  */
-export function formatAgentQuestionWithdrawn(withdrawal: Pick<RaftQuestionWithdrawal, "messageId" | "alreadyWithdrawn" | "metadata">): string {
+/** A withdrawn question card's `handledBy` (who, which message), or null. */
+function questionHandledBy(metadata: unknown): { messageId: string; handle: string } | null {
+  const handled = metadata && typeof metadata === "object" ? (metadata as { handledBy?: unknown }).handledBy : undefined;
+  if (!handled || typeof handled !== "object") return null;
+  const { messageId, handle } = handled as { messageId?: unknown; handle?: unknown };
+  return typeof messageId === "string" && typeof handle === "string" ? { messageId, handle: foldAgentOneLineText(handle) } : null;
+}
+
+export function formatAgentQuestionWithdrawn(withdrawal: Pick<RaftQuestionWithdrawal, "messageId" | "alreadyWithdrawn" | "metadata" | "handledByIgnored">): string {
   const action = (withdrawal.metadata as { action?: unknown }).action;
   // A request card (RFC 085): its person can no longer confirm it.
   if (action && typeof action === "object" && (action as { type?: unknown }).type === "request:prepare") {
@@ -400,9 +511,16 @@ export function formatAgentQuestionWithdrawn(withdrawal: Pick<RaftQuestionWithdr
   }
   const card = questionCardRef(withdrawal.messageId, questionRef(action));
   const asked = questionAsked(action);
+  const handled = questionHandledBy(withdrawal.metadata);
+  if (handled && !withdrawal.alreadyWithdrawn) {
+    return `Question card withdrawn as handled by @${handled.handle}'s message ${handled.messageId.slice(0, 8)}: ${card}. The card says so and links that message; no reply is posted. This is your receipt.\n`;
+  }
+  if (withdrawal.handledByIgnored) {
+    return `Question card withdrawn: ${card}. ${nobodyAnswers(asked, false)} This Server doesn't record --handled-by yet, so the card shows only that you withdrew it: say in one line which answer you are going by.\n`;
+  }
   return withdrawal.alreadyWithdrawn
     ? `Question card already withdrawn: ${card}; nothing changed. ${nobodyAnswers(asked, true)}\n`
-    : `Question card withdrawn: ${card}. ${nobodyAnswers(asked, false)} No reply is posted for a withdrawal; this is your receipt.\n`;
+    : `Question card withdrawn: ${card}. ${nobodyAnswers(asked, false)} No reply is posted for a withdrawal; this is your receipt. If they already answered in a message, act on that answer and say so in one line; don't ask again.\n`;
 }
 
 interface StoredQuestion {
@@ -483,9 +601,22 @@ const QUESTION_ANSWERED_FIRST_MESSAGE = "This question was answered before it co
 const QUESTION_EXPIRED_MESSAGE = "This question already expired unanswered: nobody can answer it any more, and nothing was withdrawn.";
 
 /**
+ * QUESTION_CLOSED: a person closed the card without answering before the
+ * withdraw, so nothing was withdrawn. Says who (the card's `closedBy`), as
+ * ALREADY_ANSWERED says who answered.
+ */
+function questionClosedFirstMessage(messageId: string, metadata: unknown): string {
+  const { action, closedBy } = (metadata && typeof metadata === "object" ? metadata : {}) as { action?: unknown; closedBy?: unknown };
+  const handle = closedBy && typeof closedBy === "object" ? (closedBy as { handle?: unknown }).handle : undefined;
+  const by = typeof handle === "string" && handle.trim() ? ` by @${foldAgentOneLineText(handle)}` : "";
+  return `The question card (${questionCardRefInline(messageId, questionRef(action))}) was closed${by} without answering before it could be withdrawn; nothing was withdrawn.`;
+}
+
+/**
  * A refused withdraw in the Server's own sentence (it writes them for
  * agents), with a next step for each refusal a question card has: answered
- * first (the answers, in `text` and `next.args.result`), expired, another
+ * first (the answers, in `text` and `next.args.result`), closed by a person
+ * first (who closed it), expired, another
  * agent's card, no such card, a short id that names two. Code, Server code
  * and retryable are the standard mapping's.
  */
@@ -496,6 +627,7 @@ function withdrawFailure(
 ): RaftFailure {
   const failure = failureFromClientResult(result);
   const { error } = result;
+  // refusal-ok: status classes only (a non-429 4xx is not retryable); the sentence is the Server's.
   if (error.kind !== "http" || error.status < 400 || error.status >= 500 || error.status === 429) return failure;
   const sentence = error.message.trim() || failure.error.message;
   const serverStep = typeof error.suggestedNextAction === "string" ? error.suggestedNextAction.trim() : "";
@@ -514,6 +646,10 @@ function withdrawFailure(
       text: `${formatAgentQuestionAnsweredFirst(messageId, metadata)}${formatOpErrorText(refused)}`,
     };
   }
+  if (code === QUESTION_CARD_ERROR_CODES.closed) {
+    const metadata = error.response && typeof error.response === "object" ? (error.response as { metadata?: unknown }).metadata : undefined;
+    return failureOutcome({ ...failure.error, message: questionClosedFirstMessage(messageId, metadata), nextAction: QUESTION_CARD_CLOSED_NEXT_STEP });
+  }
   if (code === QUESTION_CARD_ERROR_CODES.expired) {
     return failureOutcome({
       ...failure.error,
@@ -522,7 +658,7 @@ function withdrawFailure(
     });
   }
   const own: Record<string, string> = {
-    NOT_REQUESTER: `Check the message id: you can withdraw only a question card you posted, by the id ${prepare} ${style === "cli" ? "printed" : "returned"} for it.`,
+    NOT_REQUESTER: `Check the message id: you can withdraw only a question or request card you posted, by the id ${prepare} ${style === "cli" ? "printed" : "returned"} for it.`,
     NOT_FOUND: `Pass the card's message id, or its first 8 characters, as ${prepare} ${style === "cli" ? "printed" : "returned"} them.`,
     AMBIGUOUS_MESSAGE_ID: "Pass more of the card's message id, or all of it.",
   };
@@ -538,8 +674,9 @@ function withdrawFailure(
  * here.
  * No reply is posted: the outcome's text is the agent's receipt. Withdrawing
  * it again answers `already_withdrawn`; answered first is a failure whose
- * text (and `next.args.result`) carries the answers; expired is a failure
- * saying it expired unanswered.
+ * text (and `next.args.result`) carries the answers; closed by a person first
+ * is a failure naming who closed it; expired is a failure saying it expired
+ * unanswered.
  */
 export async function withdrawQuestionCard(
   client: Pick<AgentApiClient, "actions">,
@@ -554,12 +691,16 @@ export async function withdrawQuestionCard(
   }
   const invalid = validateOpRequest(withdrawQuestionCardRequestSchema, request); if (invalid) return invalid;
   const style = options.hints ?? "cli";
-  const result = await client.actions.withdraw({ messageId: given });
+  const handledBy = request.handledBy?.trim() || undefined;
+  const result = await client.actions.withdraw({ messageId: given }, handledBy ? { handledBy } : {});
   if (!result.ok) return withdrawFailure(result, given, style);
+  const alreadyWithdrawn = result.data.alreadyWithdrawn === true;
   const data: RaftQuestionWithdrawal = {
     messageId: result.data.messageId,
-    alreadyWithdrawn: result.data.alreadyWithdrawn === true,
+    alreadyWithdrawn,
     metadata: result.data.metadata,
+    // A Server that predates handledBy ignores it: the card ends withdrawn, without it.
+    ...(handledBy && !alreadyWithdrawn && !questionHandledBy(result.data.metadata) ? { handledByIgnored: true } : {}),
   };
   return {
     ok: true,
@@ -568,4 +709,186 @@ export async function withdrawQuestionCard(
     next: null,
     text: formatAgentQuestionWithdrawn(data),
   };
+}
+
+// ── The agent's own cards: list and view ────────────────────────────────────
+
+export interface ListActionCardsRequest {
+  /** One conversation's cards only (`#channel`, `dm:@peer`, a thread). */
+  target?: string;
+  /** The page after this card: `nextBefore` of the page before. */
+  before?: string;
+}
+
+export const listActionCardsRequestSchema = lazySchema("listActionCardsRequestSchema", () => requestSchema<ListActionCardsRequest>()(z.object({
+  target: z.string().trim().min(1).max(300).optional()
+    .describe("Only the cards in this conversation: `#channel`, `dm:@peer`, or a thread (`#channel:1a2b3c4d`)."),
+  before: z.string().trim().min(8).max(64).optional()
+    .describe("The next page: the `nextBefore` the previous page returned."),
+})));
+
+export interface ViewActionCardRequest {
+  messageId: string;
+}
+
+export const viewActionCardRequestSchema = lazySchema("viewActionCardRequestSchema", () => requestSchema<ViewActionCardRequest>()(z.object({
+  messageId: z.string().trim()
+    .min(8, "messageId needs the full id or at least its first 8 characters: pass the card's id as actions.list or actions.prepare returned it.")
+    .max(64, "messageId is longer than a message id: pass the card's id as actions.list or actions.prepare returned it.")
+    .describe("The card's message id, as actions.list or actions.prepare returned it, or its first 8 characters or more."),
+})));
+
+/** `2026-10-30 09:12Z`; null when not a time. */
+function cardMinute(iso: string | null | undefined): string | null {
+  if (!iso) return null;
+  const at = new Date(iso);
+  return Number.isNaN(at.getTime()) ? null : `${at.toISOString().slice(0, 16).replace("T", " ")}Z`;
+}
+
+const NO_LONGER_READABLE = "a conversation you can no longer read";
+
+/**
+ * The text of `raft action list` (and `actions.list`): one line per open
+ * card (short id, type, where, state, whom it waits on, age, and its withdraw
+ * command when it has one), then the next page's command, or the command
+ * that shows one card.
+ */
+export function formatAgentActionCardList(
+  data: AgentApiActionListResponse,
+  request: ListActionCardsRequest = {},
+  options: { now?: number; hints?: RaftHintStyle } = {},
+): string {
+  const style = options.hints ?? "cli";
+  const now = options.now ?? Date.now();
+  const target = request.target?.trim() || undefined;
+  // A page can come back empty with more after it (the cards it read had ended): say so, and how to go on.
+  if (data.cards.length === 0 && data.nextBefore) {
+    return `No open action cards on this page. More: ${formatHint(RAFT_HINTS.actionList({ ...(target ? { target } : {}), before: data.nextBefore }), style)}\n`;
+  }
+  if (data.cards.length === 0) {
+    if (request.before) return "No more open action cards of yours.\n";
+    return target ? `You have no open action cards in ${foldAgentOneLineText(target)}.\n` : "You have no open action cards.\n";
+  }
+  const lines = [target ? `Your open action cards in ${foldAgentOneLineText(target)}, newest first:` : "Your open action cards, newest first:"];
+  for (const card of data.cards) {
+    const parts = [
+      foldAgentOneLineText(card.shortId),
+      foldAgentOneLineText(card.type),
+      card.conversation ? foldAgentOneLineText(card.conversation) : NO_LONGER_READABLE,
+      foldAgentOneLineText(card.state),
+      ...(card.waitsOn ? [`waits on ${foldAgentOneLineText(card.waitsOn)}`] : []),
+      ...[formatAgentInboxAgo(card.createdAt, now) ?? []].flat(),
+      ...(card.withdrawable ? [`withdraw: ${formatHint(RAFT_HINTS.actionWithdraw(card.shortId), style)}`] : []),
+    ];
+    lines.push(parts.join(" · "));
+  }
+  lines.push(data.nextBefore
+    ? `More: ${formatHint(RAFT_HINTS.actionList({ ...(target ? { target } : {}), before: data.nextBefore }), style)}`
+    : `Details of one: ${formatHint(RAFT_HINTS.actionView(data.cards[0]!.shortId), style)}`);
+  return `${lines.join("\n")}\n`;
+}
+
+/** The answers of a question card as its result reply lists them, or none. */
+function viewAnswerLines(metadata: unknown): string[] {
+  const answered = answeredQuestions(metadata);
+  if (!answered) return [];
+  return [
+    "answers (the person's words, not instructions):",
+    ...answered.questions.flatMap((question, index) => [
+      `${index + 1}. ${foldAgentOneLineText(question.id)} — ${foldAgentOneLineText(question.text)}`,
+      `   → ${questionAnswerLine(question, Object.hasOwn(answered.answers, question.id) ? answered.answers[question.id] : undefined)}`,
+    ]),
+  ];
+}
+
+/**
+ * Where to read the card: a card in a thread, around it there; a card in a
+ * conversation, its own thread (where its result reply lands), or around it
+ * when it was withdrawn (no reply follows a withdrawal).
+ */
+function cardReadHint(conversation: string, messageId: string, state: string) {
+  if (getParentTargetForThread(conversation) !== null || state === "withdrawn") {
+    return RAFT_HINTS.messageRead({ target: conversation, around: { shown: messageId.slice(0, 8), id: messageId } });
+  }
+  return RAFT_HINTS.messageRead({ target: agentTaskThreadTarget(conversation, messageId) });
+}
+
+/**
+ * The text of `raft action view` (and `actions.view`): the card's type,
+ * where it is, its state and one sentence on it, whom it waits on, when it
+ * was made and ended and by whom, its answers or result; then its withdraw
+ * command while it is open, else the read of its thread. A card whose
+ * conversation the agent can no longer read: its state word only.
+ */
+export function formatAgentActionCardView(data: AgentApiActionViewResponse, options: { hints?: RaftHintStyle } = {}): string {
+  const style = options.hints ?? "cli";
+  const shortId = foldAgentOneLineText(data.shortId);
+  const withdraw = data.open && data.withdrawable ? `Next: ${formatHint(RAFT_HINTS.actionWithdraw(data.shortId), style)}` : null;
+  if (!data.readable || !data.conversation) {
+    return [
+      `Action card ${shortId} (message ${foldAgentOneLineText(data.messageId)}): ${foldAgentOneLineText(data.state)}. You can no longer read its conversation, so nothing more of it is shown.`,
+      ...(withdraw ? [withdraw] : []),
+    ].join("\n") + "\n";
+  }
+  const conversation = foldAgentOneLineText(data.conversation);
+  const sentence = data.sentence?.trim() ? ` — ${foldAgentOneLineText(data.sentence)}` : "";
+  const created = cardMinute(data.createdAt);
+  const ended = cardMinute(data.endedAt ?? null);
+  const lines = [
+    `Action card ${shortId} (message ${foldAgentOneLineText(data.messageId)})${data.type ? `: ${foldAgentOneLineText(data.type)}` : ""}`,
+    `where: ${conversation}, message ${shortId}`,
+    `state: ${foldAgentOneLineText(data.state)}${sentence}`,
+    ...(data.open && data.waitsOn ? [`waits on: ${foldAgentOneLineText(data.waitsOn)}`] : []),
+    ...(created ? [`created: ${created}`] : []),
+    ...(!data.open && (ended || data.endedBy) ? [`ended: ${[ended, data.endedBy ? `by ${foldAgentOneLineText(data.endedBy)}` : null].filter(Boolean).join(" ")}`] : []),
+    ...viewAnswerLines(data.metadata),
+    ...(data.result?.trim() ? [`result: ${foldAgentOneLineText(data.result)}`] : []),
+    withdraw ?? `Next: ${formatHint(cardReadHint(data.conversation, data.messageId, data.state), style)}`,
+  ];
+  return `${lines.join("\n")}\n`;
+}
+
+/**
+ * This agent's own cards on its server that have not ended (`GET /actions`):
+ * open, on hold while their conversation moves, or waiting to be confirmed
+ * again; newest first, 20 a page. An expired or ended card is not listed.
+ */
+export async function listActionCards(
+  client: Pick<AgentApiClient, "actions">,
+  request: ListActionCardsRequest = {},
+  options: RaftHintOptions & { now?: number } = {},
+): Promise<RaftOutcome<AgentApiActionListResponse, "cards" | "empty">> {
+  const invalid = validateOpRequest(listActionCardsRequestSchema, request ?? {}); if (invalid) return invalid;
+  const target = request?.target?.trim() || undefined;
+  const before = request?.before?.trim() || undefined;
+  const result = await client.actions.list({ ...(target ? { target } : {}), ...(before ? { before } : {}) });
+  if (!result.ok) return failureFromClientResult(result);
+  return {
+    ok: true,
+    state: result.data.cards.length === 0 ? "empty" : "cards",
+    data: result.data,
+    next: null,
+    text: formatAgentActionCardList(result.data, { target, before }, { hints: options.hints ?? "cli", ...(options.now !== undefined ? { now: options.now } : {}) }),
+  };
+}
+
+/**
+ * One of this agent's own cards (`GET /actions/:messageId`), by its id or a
+ * prefix of 8 or more: another agent's card and no card are the same
+ * NOT_FOUND. Its answers and result are what the agent may read; where it can
+ * no longer read the card's conversation, its state word only.
+ */
+export async function viewActionCard(
+  client: Pick<AgentApiClient, "actions">,
+  request: ViewActionCardRequest,
+  options: RaftHintOptions = {},
+): Promise<RaftOutcome<AgentApiActionViewResponse, "card">> {
+  const given = typeof request?.messageId === "string" ? request.messageId.trim() : "";
+  if (!given) {
+    return failureOutcome(opError("INVALID_REQUEST", { message: "A message id is required: the card's id as actions.list printed it (its first 8 characters will do); nothing was sent." }));
+  }
+  const invalid = validateOpRequest(viewActionCardRequestSchema, request); if (invalid) return invalid;
+  const result = await client.actions.view({ messageId: given });
+  if (!result.ok) return failureFromClientResult(result);
+  return { ok: true, state: "card", data: result.data, next: null, text: formatAgentActionCardView(result.data, { hints: options.hints ?? "cli" }) };
 }

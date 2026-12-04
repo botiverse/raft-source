@@ -166,3 +166,28 @@ test("privacy mode on, or not answered yet: nothing is uploaded and the reason i
     cleanup();
   }
 });
+
+// #132: the Computer diagnostics bundle is offered only on the reporter's own
+// attached machine, unticked; when ticked it sends only a range preset.
+const BUNDLE_LABEL = new RegExp(en["agent.reportIssue.includeDiagnosticsBundle"]!);
+
+test("diagnostics bundle: own machine offers it unticked; ticking it and picking a range sends only diagnosticsBundleRange", async () => {
+  setViewer("member", { attachedByMe: true });
+  const transcriptBody = stubSubmission();
+  renderDialog();
+
+  const box = screen.getByRole("checkbox", { name: BUNDLE_LABEL });
+  assert.equal(box.getAttribute("aria-checked"), "false");
+  fireEvent.click(box);
+  fireEvent.click(screen.getByRole("radio", { name: en["agent.reportIssue.diagnosticsBundleRange.last7d"] }));
+  submit();
+  const body = await transcriptBody();
+  assert.equal(body.diagnosticsBundleRange, "last_7d");
+  assert.deepEqual(Object.keys(body).sort(), ["diagnosticsBundleRange", "includeMachineLogTail", "reportGeneratedAt"], "no times, paths or directories");
+});
+
+test("diagnostics bundle: not offered on someone else's machine, even to an owner", () => {
+  setViewer("owner", { attachedByMe: false });
+  renderDialog();
+  assert.equal(screen.queryByRole("checkbox", { name: BUNDLE_LABEL }) === null, true);
+});

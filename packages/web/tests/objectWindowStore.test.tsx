@@ -7,6 +7,11 @@ import {
   OBJECT_WINDOW_ROOT_ID,
   closeObjectWindow,
   openObjectWindow,
+  openObjectWindowDetailed,
+  registerObjectWindowKind,
+  reloadObjectWindow,
+  replaceObjectWindowObject,
+  resetObjectWindowPinchZoom,
   resetObjectWindowsForTests,
   useObjectWindowStore,
 } from "../src/features/objectWindows/objectWindowStore";
@@ -22,8 +27,9 @@ type BridgeHost = { raftDesktop?: unknown };
 function installBridge(facts: Record<string, unknown> = { canOpenNewWindow: false, objectWindows: true }) {
   const raise = vi.fn(async (_target: string) => true);
   const setReusable = vi.fn((_name: string | null) => undefined);
-  (window as unknown as BridgeHost).raftDesktop = { facts, objectWindows: { raise, setReusable } };
-  return { raise, setReusable };
+  const setPinchZoom = vi.fn((_name: string, _allowed: boolean) => undefined);
+  (window as unknown as BridgeHost).raftDesktop = { facts, objectWindows: { raise, setReusable, setPinchZoom } };
+  return { raise, setReusable, setPinchZoom };
 }
 
 /** A second jsdom window, as window.open returns the child (its initial about:blank). */
@@ -132,6 +138,25 @@ test("a plain open with the reusable window open replaces its object and raises 
   } finally {
     row.remove();
   }
+});
+
+test("pinch zoom: the shell hears, on each open and each replaced object, whether the window's kind allows it", () => {
+  const { setPinchZoom } = installBridge();
+  stubWindowOpen();
+  registerObjectWindowKind("pinchy", () => null, { pinchZoom: true });
+  registerObjectWindowKind("demo", () => null);
+
+  openObjectWindow("pinchy", { id: 1 });
+  openObjectWindow("pinchy", { id: 2 });
+  openObjectWindow("demo", { id: 3 });
+  openObjectWindow("pinchy", { id: 4 }, { additional: true });
+
+  assert.deepEqual(setPinchZoom.mock.calls, [
+    ["raft-object-window-1", true],
+    ["raft-object-window-1", true],
+    ["raft-object-window-1", false],
+    ["raft-object-window-2", true],
+  ], "a new object always reports (the shell puts the window back to 1x); a kind without pinchZoom has none");
 });
 
 test("an additional open gets a window of its own with a new name; the reusable one stays", () => {
@@ -263,4 +288,227 @@ test("each object window guards its own layers: a menu open in it frees its titl
   }
   closeObjectWindow("raft-object-window-1");
   assert.equal(doc.documentElement.hasAttribute("data-raft-layer-open"), false, "the guard stops with the window");
+});
+
+test("keyed opens: each distinct key gets its own window; same key and keyState raises in place without remounting", () => {
+  const { raise, setReusable, setPinchZoom } = installBridge();
+  const { calls } = stubWindowOpen();
+  registerObjectWindowKind("keyed", () => null, { pinchZoom: true });
+  const rowA = document.createElement("button");
+  const rowA2 = document.createElement("button");
+  document.body.append(rowA, rowA2);
+  try {
+    assert.equal(openObjectWindow("keyed", { id: "a", v: 1 }, { key: "a", keyState: "latest", from: rowA, title: "Alpha" }), true);
+    assert.equal(openObjectWindow("keyed", { id: "b", v: 1 }, { key: "b", keyState: "latest", title: "Beta" }), true);
+    assert.deepEqual(calls.map((c) => c.name), ["raft-object-window-1", "raft-object-window-2"]);
+    assert.equal(useObjectWindowStore.getState().reusable, null, "keyed windows never become the unkeyed reusable window");
+    assert.deepEqual(setReusable.mock.calls, [["raft-object-window-1"]], "first window still shares bounds with Desktop until closed");
+
+    const winA = entry("raft-object-window-1")!;
+    winA.doc.title = "Alpha, loaded";
+    setPinchZoom.mockClear();
+
+    // Same key + same keyState + omitted from: raises without remounting, resetting title, or touching openedFrom.
+    assert.equal(openObjectWindow("keyed", { id: "a", v: 1 }, { key: "a", keyState: "latest", title: "Alpha" }), true);
+    assert.equal(calls.length, 2);
+    assert.equal(entry("raft-object-window-1")?.revision, 0);
+    assert.equal(winA.doc.title, "Alpha, loaded");
+    assert.ok(entry("raft-object-window-1")?.openedFrom?.deref() === rowA);
+    assert.equal(setPinchZoom.mock.calls.length, 0);
+    assert.deepEqual(raise.mock.calls, [["raft-object-window-1"]]);
+
+    // Providing a new `from` updates openedFrom on the raised window.
+    assert.equal(openObjectWindow("keyed", { id: "a", v: 1 }, { key: "a", keyState: "latest", from: rowA2 }), true);
+    assert.ok(entry("raft-object-window-1")?.openedFrom?.deref() === rowA2);
+    assert.equal(entry("raft-object-window-1")?.revision, 0);
+    assert.deepEqual(raise.mock.calls, [["raft-object-window-1"], ["raft-object-window-1"]]);
+  } finally {
+    rowA.remove();
+    rowA2.remove();
+  }
+});
+
+test("keyed opens: different keyState replaces payload and remounts; keys scope per kind; cap allows raising existing", () => {
+  const { raise, setPinchZoom } = installBridge();
+  const { calls } = stubWindowOpen();
+  registerObjectWindowKind("keyed", () => null, { pinchZoom: true });
+  registerObjectWindowKind("other-keyed", () => null);
+
+  assert.equal(openObjectWindow("keyed", { id: "a", v: 3 }, { key: "a", keyState: "v3", title: "Alpha v3" }), true);
+  assert.equal(openObjectWindow("keyed", { id: "a", v: null }, { key: "a", keyState: "latest", title: "Alpha latest" }), true);
+  assert.equal(calls.length, 1);
+  const replaced = entry("raft-object-window-1")!;
+  assert.equal(replaced.revision, 1);
+  assert.equal(replaced.keyState, "latest");
+  assert.deepEqual(replaced.payload, { id: "a", v: null });
+  assert.equal(replaced.doc.title, "Alpha latest");
+  assert.deepEqual(setPinchZoom.mock.calls, [["raft-object-window-1", true], ["raft-object-window-1", true]]);
+  assert.deepEqual(raise.mock.calls, [["raft-object-window-1"]]);
+
+  // Same key in a different kind opens a separate window.
+  assert.equal(openObjectWindow("other-keyed", { id: "a" }, { key: "a", keyState: "latest" }), true);
+  assert.equal(calls.length, 2);
+
+  // Fill remaining slots up to MAX_OBJECT_WINDOWS (8).
+  for (let i = 2; i < MAX_OBJECT_WINDOWS; i++) {
+    assert.equal(openObjectWindow("keyed", { id: `k${i}` }, { key: `k${i}`, keyState: "latest" }), true);
+  }
+  assert.equal(useObjectWindowStore.getState().windows.size, MAX_OBJECT_WINDOWS);
+
+  // Opening a 9th distinct key is refused, while re-opening an existing key still raises it.
+  assert.equal(openObjectWindow("keyed", { id: "overflow" }, { key: "overflow", keyState: "latest" }), false);
+  assert.equal(calls.length, MAX_OBJECT_WINDOWS);
+  assert.equal(openObjectWindow("keyed", { id: "a", v: null }, { key: "a", keyState: "latest" }), true);
+  assert.equal(calls.length, MAX_OBJECT_WINDOWS);
+  assert.equal(raise.mock.calls.at(-1)?.[0], "raft-object-window-1");
+
+  // Closing the window lets that key open a fresh window again.
+  closeObjectWindow("raft-object-window-1");
+  assert.equal(openObjectWindow("keyed", { id: "a", v: null }, { key: "a", keyState: "latest" }), true);
+  assert.equal(calls.length, MAX_OBJECT_WINDOWS + 1);
+});
+
+test("keyed opens transfer Desktop bounds ownership when the first window closes while another stays open", () => {
+  const { setReusable } = installBridge();
+  stubWindowOpen();
+  openObjectWindow("keyed", { id: "a" }, { key: "a", keyState: "latest" });
+  openObjectWindow("keyed", { id: "b" }, { key: "b", keyState: "latest" });
+  assert.deepEqual(setReusable.mock.calls, [["raft-object-window-1"]]);
+
+  closeObjectWindow("raft-object-window-1");
+  assert.deepEqual(setReusable.mock.calls, [["raft-object-window-1"], ["raft-object-window-2"]]);
+
+  closeObjectWindow("raft-object-window-2");
+  assert.deepEqual(setReusable.mock.calls, [["raft-object-window-1"], ["raft-object-window-2"], [null]]);
+});
+
+test("resetObjectWindowPinchZoom and reloadObjectWindow re-notify setPinchZoom unless stale or closed", () => {
+  const { setPinchZoom } = installBridge();
+  stubWindowOpen();
+  registerObjectWindowKind("pinchy", () => null, { pinchZoom: true });
+  registerObjectWindowKind("plain", () => null);
+
+  const p1 = { id: "a", v: 1 };
+  const p2 = { id: "a", v: 2 };
+  assert.equal(openObjectWindow("pinchy", p1), true);
+  assert.equal(openObjectWindow("plain", { id: "b" }, { additional: true }), true);
+  setPinchZoom.mockClear();
+
+  resetObjectWindowPinchZoom("raft-object-window-1", p1);
+  resetObjectWindowPinchZoom("raft-object-window-2");
+  assert.deepEqual(setPinchZoom.mock.calls, [
+    ["raft-object-window-1", true],
+    ["raft-object-window-2", false],
+  ]);
+
+  assert.equal(openObjectWindow("pinchy", p2), true);
+  setPinchZoom.mockClear();
+  resetObjectWindowPinchZoom("raft-object-window-1", p1);
+  resetObjectWindowPinchZoom("missing-window");
+  assert.equal(setPinchZoom.mock.calls.length, 0);
+
+  reloadObjectWindow("raft-object-window-1");
+  assert.deepEqual(setPinchZoom.mock.calls, [["raft-object-window-1", true]]);
+
+  closeObjectWindow("raft-object-window-1");
+  setPinchZoom.mockClear();
+  resetObjectWindowPinchZoom("raft-object-window-1", p2);
+  assert.equal(setPinchZoom.mock.calls.length, 0);
+});
+
+test("openObjectWindowDetailed distinguishes disabled, opened, limit, and refused, and keeps raising existing keys at limit", () => {
+  assert.equal(openObjectWindowDetailed("keyed", { id: "a" }, { key: "a" }), "disabled");
+  installBridge();
+  const refuseSpy = stubWindowOpen(() => null);
+  assert.equal(openObjectWindowDetailed("keyed", { id: "a" }, { key: "a" }), "refused");
+  assert.equal(refuseSpy.calls.length, 1);
+
+  vi.restoreAllMocks();
+  resetObjectWindowsForTests();
+  const { raise } = installBridge();
+  const { calls } = stubWindowOpen();
+  for (let i = 0; i < MAX_OBJECT_WINDOWS; i++) {
+    assert.equal(openObjectWindowDetailed("keyed", { id: `k${i}` }, { key: `k${i}` }), "opened");
+  }
+  assert.equal(openObjectWindowDetailed("keyed", { id: "overflow" }, { key: "overflow" }), "limit");
+  assert.equal(calls.length, MAX_OBJECT_WINDOWS);
+
+  assert.equal(openObjectWindowDetailed("keyed", { id: "k0" }, { key: "k0" }), "opened");
+  assert.equal(raise.mock.calls.at(-1)?.[0], "raft-object-window-1");
+});
+
+test("replaceObjectWindowObject switches an open window in place and merges into an existing window when target key is already open", () => {
+  const { raise, setReusable, setPinchZoom } = installBridge();
+  const { calls, children } = stubWindowOpen();
+  registerObjectWindowKind("keyed", () => null, { pinchZoom: true });
+  const opener = document.createElement("button");
+  document.body.append(opener);
+
+  try {
+    // Open MAX_OBJECT_WINDOWS windows; replacing #1 in-place works even at the limit.
+    assert.equal(openObjectWindow("keyed", { id: "a" }, { key: "a", from: opener, title: "Side A" }), true);
+    for (let i = 1; i < MAX_OBJECT_WINDOWS - 1; i++) {
+      assert.equal(openObjectWindow("keyed", { id: `k${i}` }, { key: `k${i}` }), true);
+    }
+    setPinchZoom.mockClear();
+
+    assert.equal(
+      replaceObjectWindowObject("raft-object-window-1", { id: "b" }, { key: "b", title: "Side B" }),
+      true,
+    );
+    assert.equal(calls.length, MAX_OBJECT_WINDOWS - 1, "does not open a new OS window");
+    const replaced = entry("raft-object-window-1")!;
+    assert.equal(replaced.key, "b");
+    assert.deepEqual(replaced.payload, { id: "b" });
+    assert.equal(replaced.revision, 1);
+    assert.equal(replaced.doc.title, "Side B");
+    assert.ok(replaced.openedFrom?.deref() === opener, "keeps openedFrom on the same OS window");
+    assert.deepEqual(setPinchZoom.mock.calls, [["raft-object-window-1", true]]);
+    assert.equal(setReusable.mock.calls.at(-1)?.[0], "raft-object-window-1");
+
+    // Fill slot 8 with target key "c", then switch window-1 onto "c": raises #8 and closes #1.
+    assert.equal(openObjectWindow("keyed", { id: "c" }, { key: "c", title: "Side C" }), true);
+    assert.equal(useObjectWindowStore.getState().windows.size, MAX_OBJECT_WINDOWS);
+    const closeWin1 = vi.spyOn(children[0]!, "close");
+    raise.mockClear();
+
+    assert.equal(replaceObjectWindowObject("raft-object-window-1", { id: "c" }, { key: "c" }), true);
+    assert.equal(closeWin1.mock.calls.length, 1);
+    assert.equal(entry("raft-object-window-1"), undefined);
+    assert.equal(useObjectWindowStore.getState().windows.size, MAX_OBJECT_WINDOWS - 1);
+    assert.deepEqual(raise.mock.calls, [["raft-object-window-8"]]);
+    assert.ok(entry("raft-object-window-8")?.openedFrom?.deref() === opener, "transfers opener when target lacked one");
+  } finally {
+    opener.remove();
+  }
+});
+
+test("openObjectWindowDetailed and replaceObjectWindowObject record and preserve owning server metadata", () => {
+  installBridge();
+  stubWindowOpen();
+  const s1 = { id: "server-1", name: "Server One", slug: "server-one" };
+
+  assert.equal(openObjectWindowDetailed("keyed", { id: "a" }, { key: "a", server: s1 }), "opened");
+  assert.deepEqual(entry("raft-object-window-1")?.server, s1);
+
+  // Switching object in place preserves the owning server on the window entry.
+  assert.equal(replaceObjectWindowObject("raft-object-window-1", { id: "b" }, { key: "b" }), true);
+  assert.deepEqual(entry("raft-object-window-1")?.server, s1);
+});
+
+test("registerObjectWindowKind with pinchZoom retroactively updates already-open live windows of that kind", () => {
+  const { setPinchZoom } = installBridge();
+  const { children } = stubWindowOpen();
+
+  // Window opens while its kind is not yet registered (e.g. lazy AppObjectWindows chunk still loading).
+  assert.equal(openObjectWindow("zoomable", { id: "live" }, { key: "live" }), true);
+  assert.equal(openObjectWindow("zoomable", { id: "closed" }, { key: "closed" }), true);
+  assert.equal(openObjectWindow("other", { id: "other" }, { key: "other" }), true);
+  // Simulate second window already closed in the shell before late registration.
+  destroyedByShell(children[1]!);
+  setPinchZoom.mockClear();
+
+  registerObjectWindowKind("zoomable", () => null, { pinchZoom: true });
+
+  assert.deepEqual(setPinchZoom.mock.calls, [["raft-object-window-1", true]]);
 });

@@ -1,6 +1,6 @@
 import { useIntl } from "react-intl";
 import { Check, CircleCheck, CircleDashed, Undo2 } from "lucide-react";
-import { Badge, Button, DropdownMenuItem } from "@botiverse/raft-ui";
+import { Badge, DropdownMenuItem, Spinner } from "@botiverse/raft-ui";
 import type { ArtifactCard, ArtifactSettled } from "@botiverse/raft-shared";
 
 import Tooltip from "../../components/ui/Tooltip";
@@ -45,40 +45,68 @@ export function ArtifactSettleMenuItem({ settle, testId }: { settle: ArtifactSet
 }
 
 /**
- * The details' Status (#334): the state in words, who settled it and when, or that a new version took it back to
- * Working, and the one button ⋯ has too (none for a reader who may not comment).
+ * The details' Status (#334): single status pill (Working or green Settled) plus optional metadata underneath
+ * (settled-by line or reopened-after note, zero filler copy). Readers who may comment get a hover/focus-to-toggle
+ * pill ("Settle" / "Unsettle") with zero width jitter; read-only readers see the same pill without toggle affordance.
  */
 export function ArtifactStatusSection({ card, settle }: { card: ArtifactCard; settle: ArtifactSettle | null }) {
   const intl = useIntl();
   const { formatMessage } = intl;
   const readerId = useArtifactReaderId();
   const { settled, reopened } = card;
-  const label = formatMessage({ id: settle?.settled ? "artifacts.settled.unsettle" : "artifacts.settled.settle" });
+  const statusLabel = formatMessage({ id: settled ? "artifacts.settled.tag" : "artifacts.settled.working" });
+  const actionLabel = formatMessage({ id: settle?.settled ? "artifacts.settled.unsettle" : "artifacts.settled.settle" });
   return (
-    <div className="flex min-w-0 flex-col items-start gap-2" data-testid="artifact-details-status-body" data-state={settled ? "settled" : reopened ? "reopened" : "working"}>
-      {settled ? (
-        <div className="flex min-w-0 flex-col gap-1">
-          <div className="flex items-center"><ArtifactSettledTag settled={settled} /></div>
-          <p className="m-0 text-caption text-foreground-muted">{artifactSettledLine(settled, readerId, intl)}</p>
-        </div>
-      ) : (
-        <div className="flex min-w-0 flex-col gap-1">
-          <div className="flex items-center gap-1.5 text-callout text-foreground">
-            <CircleDashed aria-hidden className="size-3.5 text-foreground-hint" />
-            {formatMessage({ id: "artifacts.settled.working" })}
-          </div>
-          <p className="m-0 text-caption text-foreground-muted" data-testid={reopened ? "artifact-details-reopened" : undefined}>
-            {reopened
-              ? formatMessage({ id: "artifacts.settled.reopened" }, { version: reopened.version, was: artifactSettledLine(reopened.was, readerId, intl) })
-              : formatMessage({ id: "artifacts.settled.workingHint" })}
-          </p>
-        </div>
-      )}
+    <div className="flex min-w-0 flex-col items-start gap-1.5" data-testid="artifact-details-status-body" data-state={settled ? "settled" : reopened ? "reopened" : "working"}>
       {settle ? (
-        <Button size="sm" variant="outline" onClick={settle.toggle} loading={settle.busy} loadingLabel={label} data-testid="artifact-details-settle" data-settle={settle.settled ? "unsettle" : "settle"}>
-          {settle.settled ? <Undo2 aria-hidden /> : <CircleCheck aria-hidden />}
-          {label}
-        </Button>
+        <Badge
+          appearance="soft"
+          variant={settled ? "success" : "default"}
+          render={<button type="button" disabled={settle.busy} />}
+          aria-busy={settle.busy || undefined}
+          onClick={settle.toggle}
+          data-testid="artifact-details-settle"
+          data-settle={settle.settled ? "unsettle" : "settle"}
+          className={[
+            "group/status cursor-pointer",
+            settled
+              ? "enabled:hover:bg-fill-muted enabled:hover:text-foreground"
+              : "inset-ring inset-ring-line-hairline enabled:hover:bg-success-soft enabled:hover:text-success-strong enabled:hover:inset-ring-0",
+          ].join(" ")}
+        >
+          <span className="inline-grid items-center">
+            <span
+              aria-hidden="true"
+              className={`col-start-1 row-start-1 inline-flex items-center justify-center gap-1 ${settle.busy ? "opacity-0" : "opacity-100 group-hover/status:opacity-0 group-focus-visible/status:opacity-0"}`}
+            >
+              {settled ? <Check aria-hidden /> : <CircleDashed aria-hidden className="text-foreground-hint" />}
+              {statusLabel}
+            </span>
+            <span
+              className={`col-start-1 row-start-1 inline-flex items-center justify-center gap-1 ${settle.busy ? "opacity-100" : "opacity-0 group-hover/status:opacity-100 group-focus-visible/status:opacity-100"}`}
+            >
+              {settle.busy ? <Spinner size="xs" aria-hidden="true" /> : settle.settled ? <Undo2 aria-hidden /> : <CircleCheck aria-hidden />}
+              {actionLabel}
+            </span>
+          </span>
+        </Badge>
+      ) : settled ? (
+        <Badge appearance="soft" variant="success" className="cursor-default" data-testid="artifact-settled-tag">
+          <Check aria-hidden />
+          {statusLabel}
+        </Badge>
+      ) : (
+        <Badge appearance="soft" variant="default" className="cursor-default">
+          <CircleDashed aria-hidden className="text-foreground-hint" />
+          {statusLabel}
+        </Badge>
+      )}
+      {settled ? (
+        <p className="m-0 text-caption text-foreground-muted">{artifactSettledLine(settled, readerId, intl)}</p>
+      ) : reopened ? (
+        <p className="m-0 text-caption text-foreground-muted" data-testid="artifact-details-reopened">
+          {formatMessage({ id: "artifacts.settled.reopened" }, { version: reopened.version, was: artifactSettledLine(reopened.was, readerId, intl) })}
+        </p>
       ) : null}
     </div>
   );

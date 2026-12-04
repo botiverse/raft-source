@@ -123,14 +123,14 @@ test("apps tab: events, revoke, deny, approve, grant on the agent's behalf", asy
   expect((await requestAgent(request, api, reminders, seed.server.slug, seed.agent.id)).status).toBe("pending");
   await openPanelTab(page, "profile");
   await openPanelTab(page, "integrations");
-  await page.getByRole("button", { name: "Deny" }).click();
+  await page.getByRole("button", { name: "Deny request" }).click();
   await expect(page.getByTestId("agent-app-pending")).toHaveCount(0);
 
   // Asked again; this time approve.
   expect((await requestAgent(request, api, reminders, seed.server.slug, seed.agent.id)).status).toBe("pending");
   await openPanelTab(page, "profile");
   await openPanelTab(page, "integrations");
-  await page.getByRole("button", { name: "Approve" }).click();
+  await page.getByRole("button", { name: "Approve request" }).click();
   await expect(page.getByText("Granted by a person")).toBeVisible();
 
   // Grant another app on the agent's behalf.

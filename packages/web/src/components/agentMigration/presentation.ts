@@ -1,6 +1,6 @@
 import type { IntlShape } from "react-intl";
 import { currentTimeMs } from "@botiverse/raft-shared";
-import type { AgentMigrationSourceDrain, AgentMigrationSourceDrainWaitingFor } from "@botiverse/raft-shared";
+import type { AgentMigrationCannotRespondReason, AgentMigrationSourceDrain, AgentMigrationSourceDrainWaitingFor } from "@botiverse/raft-shared";
 import type { Machine } from "../../store/machineStore";
 import {
   conventionalAgentWorkspacePath,
@@ -94,6 +94,15 @@ export function migrationNoticeTargetLabel(
   if (isHostedMigration(notice)) return formatMessage({ id: "agent.migration.hosted.targetName" });
   return migrationTargetLabel(formatMessage, machines, notice.targetMachineId);
 }
+
+/** #proj-raft-computer:#135: why a completed move's agent can't answer on the target. */
+const MIGRATION_CANNOT_RESPOND_IDS = {
+  needs_login: "agent.detail.migrationCannotRespond.needsLogin",
+  credential_invalid: "agent.detail.migrationCannotRespond.credentialInvalid",
+  usage_limit: "agent.detail.migrationCannotRespond.usageLimit",
+  first_turn_failed: "agent.detail.migrationCannotRespond.firstTurnFailed",
+  not_ready: "agent.detail.migrationCannotRespond.notReady",
+} as const satisfies Record<AgentMigrationCannotRespondReason, MessageId>;
 
 export function migrationStartErrorPresentation(
   err: unknown,
@@ -453,6 +462,13 @@ export function migrationNoticePresentation(
           }
         : status(formatMessage({ id: "agent.detail.migrationStarting" }, { target }));
     case "completed":
+      if (notice.cannotRespond && !isHostedMigration(notice)) {
+        return {
+          intent: "warning",
+          title: formatMessage({ id: "agent.detail.migrationCannotRespondTitle" }),
+          message: formatMessage({ id: MIGRATION_CANNOT_RESPOND_IDS[notice.cannotRespond] }, { target }),
+        };
+      }
       return {
         intent: "success",
         title: formatMessage({ id: "agent.detail.migrationStatus" }),

@@ -5,8 +5,8 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { eq, sql } from "drizzle-orm";
 import { getDb } from "./index";
-import { servers, tasks } from "./schema";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
+import { featureFlagRules, servers, tasks } from "./schema";
+import { TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import * as taskService from "../services/taskService";
 
 // Task v2 (#wg-task-v2:#24): the migration that adds servers.task_v2_on_since
@@ -26,6 +26,20 @@ function seedStatement(): string {
   const seed = statements.filter((s) => /^UPDATE\s+"servers"/i.test(s));
   assert.equal(seed.length, 1, `${MIGRATION_FILE} seeds servers.task_v2_on_since in one statement`);
   return seed[0]!;
+}
+
+/**
+ * The seed reads the (since retired) flag's `server` allow rules, the way
+ * Feature Flag Admin turned it on for a server before the rollout ended.
+ */
+async function allowTaskV2Rule(serverId: string) {
+  await getDb().insert(featureFlagRules).values({
+    flagKey: TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY,
+    stage: "server",
+    priority: 0,
+    decision: "allow",
+    values: [serverId],
+  });
 }
 
 async function sinceOf(serverId: string) {
@@ -48,18 +62,18 @@ test("task_v2_on_since seed: an allowed server's earliest task v2 task; pre-v2 t
   }
 
   const on = await make();
-  await enableTaskV2ConversationsForServer(on.server.id);
+  await allowTaskV2Rule(on.server.id);
   await taskAt(on.channel.id, at("2026-01-01T00:00:00Z"), false);
   await taskAt(on.channel.id, at("2026-10-20T08:00:00Z"), true);
   await taskAt(on.channel.id, at("2026-10-05T12:00:00Z"), true);
   const preV2Only = await make();
-  await enableTaskV2ConversationsForServer(preV2Only.server.id);
+  await allowTaskV2Rule(preV2Only.server.id);
   await taskAt(preV2Only.channel.id, at("2026-03-01T00:00:00Z"), false);
   // Task v2 tasks, but no `server` allow rule names it (turned off since, or on by another rule): the reminder sets it.
   const notNamed = await make();
   await taskAt(notNamed.channel.id, at("2026-10-02T00:00:00Z"), true);
   const alreadySet = await make();
-  await enableTaskV2ConversationsForServer(alreadySet.server.id);
+  await allowTaskV2Rule(alreadySet.server.id);
   await taskAt(alreadySet.channel.id, at("2026-10-01T00:00:00Z"), true);
   await db.update(servers).set({ taskV2OnSince: at("2026-11-01T00:00:00Z") }).where(eq(servers.id, alreadySet.server.id));
 

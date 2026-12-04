@@ -41,6 +41,9 @@ export class ManagedMcpGatewayError extends Error {
       | "managed_mcp_unreachable"
       | "managed_mcp_oauth_required"
       | "managed_mcp_oauth_client_registration_unsupported"
+      | "managed_mcp_oauth_registration_rejected"
+      | "managed_mcp_oauth_discovery_failed"
+      | "managed_mcp_oauth_setup_failed"
       | "managed_mcp_endpoint_auth_rejected"
       | "managed_mcp_catalog_invalid"
       | "managed_mcp_result_too_large"
@@ -50,6 +53,87 @@ export class ManagedMcpGatewayError extends Error {
     super(message, options);
     this.name = "ManagedMcpGatewayError";
   }
+
+  /**
+   * The outcome of the OAuth token refresh tried during this request, if one was. The SDK swallows
+   * a refresh that failed with a 5xx or a non-OAuth error and goes on, so the error it finally
+   * raises does not say. Only an HTTP status or a network error code, never a URL or body.
+   * `status` is the token endpoint's HTTP answer, not refresh success: a 200 whose tokens the SDK
+   * then could not parse or save is swallowed the same way.
+   */
+  oauthRefresh?: ManagedMcpOAuthRefreshOutcome;
+
+  /** Where starting a sign-in failed (`managedMcpOAuthStartError`): the step and its upstream answer. */
+  oauthStart?: ManagedMcpOAuthStartFailure;
+}
+
+export type ManagedMcpOAuthRefreshOutcome = {
+  status?: number;
+  networkCode?: string;
+  /**
+   * The 4xx body was a standard OAuth error that says "try again later" (`temporarily_unavailable`,
+   * `server_error`; RFC 6749 §5.2 answers every token error with 400). Only this flag is kept,
+   * never the body.
+   */
+  transientError?: true;
+};
+
+// Answers to a refresh that are about this attempt, not the grant: a timeout, "too early" and rate
+// limiting. Like 5xx and network errors they are retried without reconnecting.
+const TRANSIENT_REFRESH_STATUSES = new Set([408, 425, 429]);
+const TRANSIENT_OAUTH_ERROR_CODES = new Set(["temporarily_unavailable", "server_error"]);
+
+/**
+ * The token endpoint's HTTP status when it refused the refresh grant itself: any 4xx other than
+ * 408/425/429, unless its body said the failure is temporary. The SDK only acts on a standard
+ * OAuth error body (`invalid_grant`, ...); a 4xx with a non-JSON body or an unknown `error` code is
+ * swallowed as a `ServerError`, and the call then ends in Raft's "refresh is temporarily
+ * unavailable" guard (managedMcpOAuthProvider.ts state()).
+ */
+export function managedMcpOAuthRefreshRefusedStatus(outcome: ManagedMcpOAuthRefreshOutcome | undefined): number | null {
+  const status = outcome?.status;
+  if (status === undefined || status < 400 || status > 499 || TRANSIENT_REFRESH_STATUSES.has(status)) return null;
+  if (outcome?.transientError) return null;
+  return status;
+}
+
+/**
+ * Attaches a request's refresh outcome to its failure. On an OAuth request whose refresh the
+ * provider refused (`managedMcpOAuthRefreshRefusedStatus`) with a body the SDK did not act on, a
+ * failure otherwise reported as unreachable becomes `managed_mcp_oauth_required`: retrying with
+ * the same refresh token cannot work, so the Connection must be reconnected. A parsed OAuth error
+ * the SDK re-raised (e.g. `temporarily_unavailable`) keeps its own classification. The cause is
+ * kept, so its trace reasons do not change.
+ */
+export function withManagedMcpOAuthRefreshOutcome(
+  error: ManagedMcpGatewayError,
+  outcome: ManagedMcpOAuthRefreshOutcome | undefined,
+  authKind: ManagedMcpAuthKind,
+): ManagedMcpGatewayError {
+  if (!outcome) return error;
+  const refused = authKind === "oauth" ? managedMcpOAuthRefreshRefusedStatus(outcome) : null;
+  const result = refused !== null && error.code === "managed_mcp_unreachable" && !(error.cause instanceof OAuthError)
+    ? new ManagedMcpGatewayError(
+      `MCP OAuth renewal refused by the provider (HTTP ${refused}); reconnect from Settings`,
+      "managed_mcp_oauth_required",
+      { cause: error.cause },
+    )
+    : error;
+  result.oauthRefresh = outcome;
+  return result;
+}
+
+/** A failed request's error as `withClient` raises it: normalized for the Connection's auth, with its refresh outcome. */
+export function managedMcpRequestFailure(
+  error: unknown,
+  timedOut: boolean,
+  headers: Record<string, string>,
+  authProvider: OAuthClientProvider | undefined,
+  authKind: ManagedMcpAuthKind,
+  refreshOutcome: ManagedMcpOAuthRefreshOutcome | undefined,
+): ManagedMcpGatewayError {
+  const normalized = normalizeManagedMcpClientErrorForConnection(error, timedOut, headers, authProvider, authKind);
+  return withManagedMcpOAuthRefreshOutcome(normalized, refreshOutcome, authProvider ? "oauth" : authKind);
 }
 
 // A private marker for this guard's own DNS refusal. An unrelated EACCES must not be
@@ -98,8 +182,8 @@ export function normalizeManagedMcpClientError(error: unknown, timedOut: boolean
   } else if (endpointRejected) {
     return new ManagedMcpGatewayError(
       authKind === "headers"
-        ? "MCP endpoint rejected the configured credentials (401/403)"
-        : "MCP endpoint rejected the request (401/403) without credentials configured for it",
+        ? "The App's server turned down the saved credentials. Check the key, or sign in again, in the App's settings."
+        : "The App's server asked for credentials, and this Connection has none. Add a key or sign in from the App's settings.",
       "managed_mcp_endpoint_auth_rejected",
       { cause: error },
     );
@@ -377,7 +461,8 @@ export function managedMcpOAuthFailureCategory(error: unknown): string | null {
   return null;
 }
 
-const NETWORK_ERROR_CODE = /^(?:E[A-Z0-9_]{2,31}|UND_ERR_[A-Z0-9_]{1,40})$/u;
+// Node/undici network codes, and OpenSSL's certificate codes (a TLS failure has no E-prefixed code).
+const NETWORK_ERROR_CODE = /^(?:E[A-Z0-9_]{2,31}|UND_ERR_[A-Z0-9_]{1,40}|CERT_[A-Z_]{1,40}|UNABLE_TO_[A-Z_]{1,40}|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN)$/u;
 const ERROR_CLASS_NAME = /^[A-Za-z][A-Za-z0-9_]{0,63}$/u;
 const LEADING_HTTP_STATUS = /^HTTP (\d{3})\b/u;
 
@@ -403,6 +488,41 @@ function httpStatusOf(error: unknown): number | null {
   return null;
 }
 
+// The MCP SDK raises a plain `Error` for protocol and transport-state failures (no HTTP status, no
+// network code), so the class alone cannot tell them apart. Only the message's fixed opening words
+// are matched; nothing after them (server-supplied values, nested error text) is read or recorded.
+const PLAIN_ERROR_REASONS: ReadonlyArray<readonly [prefix: string, reason: string]> = [
+  ["Not connected", "not_connected"],
+  ["Server sent invalid initialize result", "invalid_initialize"],
+  ["Server's protocol version is not supported", "protocol_version"],
+  ["SSE stream disconnected", "sse_disconnected"],
+  ["Failed to reconnect", "reconnect_failed"],
+  ["Maximum reconnection attempts", "reconnect_exhausted"],
+  ["Error POSTing to endpoint", "post_failed"],
+  ["Endpoint origin does not match", "endpoint_origin_mismatch"],
+  ["Server does not support", "capability_missing"],
+  ["Received a response for an unknown message ID", "unknown_message_id"],
+  ["Unknown message type", "unknown_message_type"],
+  ["Incompatible auth server", "incompatible_auth_server"],
+  ["Resource server does not implement OAuth", "no_protected_resource_metadata"],
+  ["Protected resource ", "protected_resource_mismatch"],
+  ["OAuth client information is bound to authorization server", "client_bound_other_auth_server"],
+  ["Unsupported client authentication method", "unsupported_client_auth"],
+  // Raft's own (managedMcpOAuthProvider.ts state()): a stored refresh token could not be used. With
+  // no mcp_oauth_refresh_attempted beside it, no refresh was even sent (the SDK dropped the token,
+  // e.g. one issued by a different authorization server).
+  ["Managed MCP OAuth token refresh is temporarily unavailable", "oauth_refresh_unavailable"],
+];
+
+function plainErrorReason(error: unknown): string | null {
+  if (!(error instanceof Error) || errorClassName(error) !== "Error") return null;
+  if (LEADING_HTTP_STATUS.test(error.message)) return null;
+  for (const [prefix, reason] of PLAIN_ERROR_REASONS) {
+    if (error.message.startsWith(prefix)) return reason;
+  }
+  return "other";
+}
+
 function networkErrorCode(error: unknown): string | null {
   let current: unknown = error;
   for (let depth = 0; depth < 5 && current instanceof Error; depth += 1) {
@@ -416,16 +536,19 @@ function networkErrorCode(error: unknown): string | null {
 /**
  * Why a managed MCP request failed, as trace attributes from a fixed vocabulary only: the class of
  * the underlying error, its HTTP status, the standard OAuth error code (a failed token refresh lands
- * here) and the Node/undici network error code. `managed_mcp_unreachable` alone covers connect
+ * here), the Node/undici network error code, and for the SDK's plain `Error`s a fixed reason from
+ * the message's opening words (`other` when none match). `managed_mcp_unreachable` alone covers connect
  * failures, 5xx/429 answers, OAuth refresh failures and timeouts; these tell them apart. Never message
  * text, URLs or bodies.
  */
 export function managedMcpFailureTraceAttrs(error: unknown): Record<string, string | number | boolean> {
   if (!(error instanceof ManagedMcpGatewayError)) return {};
   const attrs: Record<string, string | number | boolean> = {};
-  if (error.code === "managed_mcp_unreachable") attrs.mcp_timed_out = error.message === MANAGED_MCP_TIMED_OUT_MESSAGE;
+  // A start failure has no request-wide timeout; its network code (ETIMEDOUT, UND_ERR_*_TIMEOUT) says it.
+  if (error.code === "managed_mcp_unreachable" && !error.oauthStart) attrs.mcp_timed_out = error.message === MANAGED_MCP_TIMED_OUT_MESSAGE;
   let root: unknown = error;
   for (let depth = 0; depth < 5 && root instanceof ManagedMcpGatewayError && root.cause !== undefined; depth += 1) root = root.cause;
+  Object.assign(attrs, oauthRefreshTraceAttrs(error), oauthStartTraceAttrs(error));
   if (root === error) return attrs;
   attrs.mcp_cause_class = errorClassName(root);
   const status = httpStatusOf(root);
@@ -435,7 +558,75 @@ export function managedMcpFailureTraceAttrs(error: unknown): Record<string, stri
   }
   const network = networkErrorCode(root);
   if (network) attrs.mcp_cause_network_code = network;
+  const reason = network ? null : plainErrorReason(root);
+  if (reason) attrs.mcp_cause_reason = reason;
   return attrs;
+}
+
+function oauthStartTraceAttrs(error: ManagedMcpGatewayError): Record<string, string | number | boolean> {
+  const start = error.oauthStart;
+  if (!start) return {};
+  return {
+    mcp_oauth_step: start.step,
+    ...(start.host ? { mcp_oauth_upstream_host: start.host } : {}),
+    ...(start.status !== undefined ? { mcp_oauth_upstream_status: start.status } : {}),
+    ...(start.networkCode ? { mcp_oauth_upstream_network_code: start.networkCode } : {}),
+    ...(start.redirected ? { mcp_oauth_upstream_redirected: true } : {}),
+    ...(start.oauthError ? { mcp_oauth_upstream_error: start.oauthError } : {}),
+  };
+}
+
+function oauthRefreshTraceAttrs(error: ManagedMcpGatewayError): Record<string, string | number | boolean> {
+  const refresh = error.oauthRefresh;
+  if (!refresh) return {};
+  return {
+    mcp_oauth_refresh_attempted: true,
+    ...(refresh.status !== undefined ? { mcp_oauth_refresh_status: refresh.status } : {}),
+    ...(refresh.networkCode ? { mcp_oauth_refresh_network_code: refresh.networkCode } : {}),
+  };
+}
+
+function isRefreshTokenRequest(init: RequestInit | undefined): boolean {
+  return init?.method === "POST" && init.body instanceof URLSearchParams && init.body.get("grant_type") === "refresh_token";
+}
+
+const MAX_REFRESH_ERROR_BODY_BYTES = 16 * 1024;
+
+/** Whether a token endpoint's error body is a standard OAuth "try again later". Reads a copy; keeps nothing of it. */
+async function saysTransientOAuthError(response: Response): Promise<boolean> {
+  try {
+    const text = await response.clone().text();
+    if (text.length > MAX_REFRESH_ERROR_BODY_BYTES) return false;
+    const code = (JSON.parse(text) as { error?: unknown } | null)?.error;
+    return typeof code === "string" && TRANSIENT_OAUTH_ERROR_CODES.has(code);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Wraps a fetch to note the outcome of a `grant_type=refresh_token` token request: its HTTP status,
+ * or the network code when it never got an answer. Every request passes through unchanged.
+ */
+export function observeOAuthRefresh(fetchFn: typeof globalThis.fetch): {
+  fetch: typeof globalThis.fetch;
+  outcome: () => ManagedMcpOAuthRefreshOutcome | undefined;
+} {
+  let outcome: ManagedMcpOAuthRefreshOutcome | undefined;
+  const fetch = (async (input: URL | RequestInfo, init?: RequestInit) => {
+    if (!isRefreshTokenRequest(init)) return fetchFn(input, init);
+    try {
+      const response = await fetchFn(input, init);
+      outcome = { status: response.status };
+      if (response.status >= 400 && response.status <= 499 && await saysTransientOAuthError(response)) outcome.transientError = true;
+      return response;
+    } catch (error) {
+      const code = networkErrorCode(error);
+      outcome = code ? { networkCode: code } : {};
+      throw error;
+    }
+  }) as typeof globalThis.fetch;
+  return { fetch, outcome: () => outcome };
 }
 
 async function withClient<T>(
@@ -450,9 +641,10 @@ async function withClient<T>(
   const timeout = setClockTimeout(() => controller.abort(), MCP_TIMEOUT_MS);
   const client = new Client({ name: "raft-managed-mcp", version: "1.0.0" });
   const safeFetch = createSafeFetch({ reportPolicyRefusal: true });
+  const refresh = observeOAuthRefresh(safeFetch.fetch);
   try {
     const transport = new StreamableHTTPClientTransport(url, {
-      fetch: safeFetch.fetch,
+      fetch: refresh.fetch,
       ...(Object.keys(headers).length > 0 ? { requestInit: { headers } } : {}),
       ...(authProvider ? { authProvider } : {}),
       reconnectionOptions: { maxRetries: 0, initialReconnectionDelay: 1_000, maxReconnectionDelay: 1_000, reconnectionDelayGrowFactor: 1 },
@@ -460,7 +652,7 @@ async function withClient<T>(
     await client.connect(transport, { signal: controller.signal, timeout: MCP_TIMEOUT_MS });
     return await operation(client, controller.signal);
   } catch (error) {
-    throw normalizeManagedMcpClientErrorForConnection(error, controller.signal.aborted, headers, authProvider, authKind);
+    throw managedMcpRequestFailure(error, controller.signal.aborted, headers, authProvider, authKind, refresh.outcome());
   } finally {
     clearClockTimeout(timeout);
     await client.close().catch(() => undefined);
@@ -494,22 +686,331 @@ export async function listManagedMcpTools(endpoint: string, headers: Record<stri
   });
 }
 
+/** The sign-in step an OAuth request belongs to, from its URL and method only. */
+export type ManagedMcpOAuthStartStep =
+  | "discovery_resource"
+  | "discovery_authorization_server"
+  | "registration"
+  | "token"
+  | "authorization"
+  | "other";
+
 /**
- * Why starting a sign-in failed. Providers such as Google publish neither a registration endpoint
- * nor client metadata document support, so automatic registration cannot work there; the SDK
- * reports that only as a plain Error with this wording, which the test pins against the SDK.
+ * One request `auth()` made while starting a sign-in, as `observeOAuthStart` saw it. Only the
+ * upstream host, the HTTP status, a network error code and, for a refused registration, the OAuth
+ * `error` code from a fixed list; never a URL path, query, body or header.
  */
-export function managedMcpOAuthStartError(error: unknown): ManagedMcpGatewayError {
-  if (error instanceof ManagedMcpGatewayError && error.code === "managed_mcp_endpoint_blocked") return error;
+export type ManagedMcpOAuthStartRequest = {
+  step: ManagedMcpOAuthStartStep;
+  host: string;
+  status?: number;
+  /** The fetch itself failed (no HTTP answer); `networkCode` when the error had one. */
+  fetchFailed?: true;
+  /** Answered with a redirect, which Raft does not follow (createSafeFetch's `redirect: "error"`). */
+  redirected?: true;
+  networkCode?: string;
+  /** Refused by Raft before sending: the URL was not an allowed public HTTPS address. */
+  refusedByPolicy?: true;
+  oauthError?: string;
+  /** The exact error the fetch rejected with, so the classifier can tell it was this request's. */
+  error?: unknown;
+};
+
+/** Where starting a sign-in failed, as `managedMcpFailureTraceAttrs` records it. */
+export type ManagedMcpOAuthStartFailure = {
+  step: ManagedMcpOAuthStartStep | "unknown";
+  host?: string;
+  status?: number;
+  networkCode?: string;
+  redirected?: true;
+  oauthError?: string;
+};
+
+// RFC 6749 §5.2 / RFC 6750 (STANDARD_OAUTH_ERROR_CODES) and RFC 7591 §3.2.2 registration errors, and
+// the other codes the SDK knows. Any other `error` value is recorded as `oauth_error`.
+const KNOWN_OAUTH_ERROR_CODES = new Set([
+  ...STANDARD_OAUTH_ERROR_CODES,
+  "invalid_redirect_uri", "invalid_client_metadata", "invalid_software_statement", "unapproved_software_statement",
+  "unsupported_response_type", "unsupported_token_type", "invalid_target", "method_not_allowed", "too_many_requests",
+]);
+const MAX_OAUTH_ERROR_BODY_BYTES = 16 * 1024;
+const UPSTREAM_HOST = /^[a-z0-9.-]{1,253}$/u;
+
+function oauthStartStepOf(url: URL, init: RequestInit | undefined): ManagedMcpOAuthStartStep {
+  if (url.pathname.includes("/.well-known/oauth-protected-resource")) return "discovery_resource";
+  if (url.pathname.includes("/.well-known/oauth-authorization-server") || url.pathname.includes("/.well-known/openid-configuration")) {
+    return "discovery_authorization_server";
+  }
+  if ((init?.method ?? "GET").toUpperCase() === "POST") {
+    // The SDK posts the token request as a form and the registration (RFC 7591) as JSON.
+    return init?.body instanceof URLSearchParams ? "token" : "registration";
+  }
+  return "other";
+}
+
+/** The `error` code of a refused registration's body, from a fixed list. Reads a copy; keeps nothing else. */
+async function registrationOAuthErrorOf(response: Response): Promise<string | undefined> {
+  try {
+    const text = await response.clone().text();
+    if (text.length > MAX_OAUTH_ERROR_BODY_BYTES) return undefined;
+    const code = (JSON.parse(text) as { error?: unknown } | null)?.error;
+    if (typeof code !== "string") return undefined;
+    return KNOWN_OAUTH_ERROR_CODES.has(code) ? code : "oauth_error";
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Wraps the fetch `auth()` uses to start a sign-in and notes each request's step and outcome. The
+ * SDK swallows discovery failures (a network error, a 404) and moves on, and turns a registration
+ * refusal with a code it does not know (RFC 7591 `invalid_redirect_uri`) into a `ServerError`, so
+ * the error it finally throws does not say which request failed or why. Every request passes
+ * through unchanged.
+ */
+export function observeOAuthStart(fetchFn: typeof globalThis.fetch): {
+  fetch: typeof globalThis.fetch;
+  requests: () => readonly ManagedMcpOAuthStartRequest[];
+} {
+  const requests: ManagedMcpOAuthStartRequest[] = [];
+  const fetch = (async (input: URL | RequestInfo, init?: RequestInit) => {
+    let url: URL | null = null;
+    try {
+      url = new URL(input instanceof URL ? input.toString() : typeof input === "string" ? input : input.url);
+    } catch {
+      return fetchFn(input, init);
+    }
+    const host = url.hostname.toLowerCase();
+    const request: ManagedMcpOAuthStartRequest = {
+      step: oauthStartStepOf(url, init),
+      host: UPSTREAM_HOST.test(host) ? host : "other",
+    };
+    requests.push(request);
+    try {
+      const response = await fetchFn(input, init);
+      request.status = response.status;
+      if (request.step === "registration" && !response.ok) {
+        const oauthError = await registrationOAuthErrorOf(response);
+        if (oauthError) request.oauthError = oauthError;
+      }
+      return response;
+    } catch (error) {
+      request.error = error;
+      if (error instanceof ManagedMcpGatewayError && (error.code === "managed_mcp_endpoint_blocked" || error.code === "managed_mcp_endpoint_invalid")) {
+        request.refusedByPolicy = true;
+      } else if (isRefusedRedirect(error)) {
+        request.redirected = true;
+      } else {
+        request.fetchFailed = true;
+        const code = networkErrorCode(error);
+        if (code) request.networkCode = code;
+      }
+      throw error;
+    }
+  }) as typeof globalThis.fetch;
+  return { fetch, requests: () => requests };
+}
+
+// undici's rejection of a redirect under `redirect: "error"`: `TypeError("fetch failed")` caused by
+// `Error("unexpected redirect")`, with no code. Only that fixed text is matched.
+function isRefusedRedirect(error: unknown): boolean {
+  return error instanceof TypeError && error.cause instanceof Error && error.cause.message === "unexpected redirect";
+}
+
+/**
+ * Raft's own refusal raised inside `auth()` by the provider's storage (a `managed_mcp_*` code that is
+ * not the gateway's, e.g. `managed_mcp_oauth_persist_failed` when the lease or Connection changed):
+ * not the provider's failure, so it is passed on as it is.
+ */
+function isRaftRefusal(error: unknown): boolean {
+  if (!(error instanceof Error) || error instanceof ManagedMcpGatewayError) return false;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === "string" && code.startsWith("managed_mcp_");
+}
+
+function failureOf(request: ManagedMcpOAuthStartRequest | undefined, step?: ManagedMcpOAuthStartFailure["step"]): ManagedMcpOAuthStartFailure {
+  if (!request) return { step: step ?? "unknown" };
+  return {
+    step: step ?? request.step,
+    host: request.host,
+    ...(request.status !== undefined ? { status: request.status } : {}),
+    ...(request.networkCode ? { networkCode: request.networkCode } : {}),
+    ...(request.redirected ? { redirected: true as const } : {}),
+    ...(request.oauthError ? { oauthError: request.oauthError } : {}),
+  };
+}
+
+function startError(
+  message: string,
+  code: ManagedMcpGatewayError["code"],
+  cause: unknown,
+  failure: ManagedMcpOAuthStartFailure,
+): ManagedMcpGatewayError {
+  const error = new ManagedMcpGatewayError(message, code, { cause });
+  error.oauthStart = failure;
+  return error;
+}
+
+// The SDK's own discovery errors, matched on their fixed opening words only.
+const DISCOVERY_FAILURE = /^HTTP \d{3} trying to load/u;
+
+function isSchemaOrJsonError(error: unknown): boolean {
+  return error instanceof SyntaxError || (error instanceof Error && error.name === "ZodError");
+}
+
+/**
+ * Why starting a sign-in failed, by the step that failed: discovery (the protected resource or
+ * authorization server metadata could not be read), registration (the provider refused automatic
+ * client registration, RFC 7591), the authorization request, or the network. `requests` is what
+ * `observeOAuthStart` saw; without it only the error is read. The original error is the cause.
+ *
+ * Providers such as Google publish neither a registration endpoint nor client metadata document
+ * support, so automatic registration cannot work there; the SDK reports that only as a plain Error
+ * with this wording, which the test pins against the SDK.
+ */
+export function managedMcpOAuthStartError(
+  error: unknown,
+  requests: readonly ManagedMcpOAuthStartRequest[] = [],
+): ManagedMcpGatewayError {
+  const last = requests.at(-1);
+  if (error instanceof ManagedMcpGatewayError && error.code === "managed_mcp_endpoint_blocked") {
+    error.oauthStart ??= failureOf(last);
+    return error;
+  }
   if (error instanceof Error && error.message.includes("does not support dynamic client registration")) {
-    return new ManagedMcpGatewayError(
+    return startError(
       "This MCP server does not support automatic client registration; register an OAuth client with the provider and enter it",
       "managed_mcp_oauth_client_registration_unsupported",
+      error,
+      failureOf(undefined, "registration"),
     );
   }
-  return new ManagedMcpGatewayError(
-    "MCP OAuth setup failed; check the client configuration and provider requirements",
-    "managed_mcp_unreachable",
+  // A request whose fetch rejected with exactly this error: it got no HTTP answer.
+  const failedFetch = [...requests].reverse().find((request) => request.error !== undefined && request.error === error);
+  if (failedFetch?.refusedByPolicy) {
+    return startError(
+      "The MCP server's sign-in settings point to an address Raft may not contact (it must be a public HTTPS URL)",
+      "managed_mcp_oauth_discovery_failed",
+      error,
+      failureOf(failedFetch),
+    );
+  }
+  if (failedFetch?.fetchFailed) {
+    return startError(
+      failedFetch.networkCode
+        ? `The sign-in provider could not be reached (${failedFetch.networkCode})`
+        : "The sign-in provider could not be reached",
+      "managed_mcp_unreachable",
+      error,
+      failureOf(failedFetch),
+    );
+  }
+  if (failedFetch?.redirected) {
+    return startError(
+      failedFetch.step === "registration"
+        ? "The sign-in provider answered automatic client registration with a redirect, which Raft does not follow; register an OAuth client with the provider and enter it"
+        : "This MCP server's OAuth metadata answered with a redirect, which Raft does not follow",
+      failedFetch.step === "registration" ? "managed_mcp_oauth_registration_rejected" : "managed_mcp_oauth_discovery_failed",
+      error,
+      failureOf(failedFetch),
+    );
+  }
+  // A connection that broke while the SDK read an answer's body (outside the fetch): undici's
+  // `TypeError("terminated")` with a network cause such as UND_ERR_SOCKET or UND_ERR_BODY_TIMEOUT.
+  const bodyNetworkCode = error instanceof TypeError ? networkErrorCode(error) : null;
+  if (bodyNetworkCode) {
+    return startError(
+      `The sign-in provider could not be reached (${bodyNetworkCode})`,
+      "managed_mcp_unreachable",
+      error,
+      { ...failureOf(last), networkCode: bodyNetworkCode },
+    );
+  }
+  const asDiscovery = requests.filter((request) => request.step === "discovery_authorization_server");
+  // Metadata is known when a discovery request got it, or when none was made: auth() then used the
+  // provider's cached discovery state (a retry on an existing Connection) and posted to its endpoint.
+  const asMetadataFound = asDiscovery.length === 0
+    || asDiscovery.some((request) => request.status !== undefined && request.status >= 200 && request.status <= 299);
+  if (last?.step === "registration") {
+    // A registration the provider answered with an OAuth error, or any HTTP error once metadata named
+    // the registration endpoint: the provider refused it.
+    if (last.oauthError || (asMetadataFound && last.status !== undefined && (last.status < 200 || last.status > 299))) {
+      return startError(
+        last.oauthError
+          ? `The sign-in provider refused automatic client registration (${last.oauthError}); register an OAuth client with the provider and enter it`
+          : `The sign-in provider refused automatic client registration (HTTP ${last.status}); register an OAuth client with the provider and enter it`,
+        "managed_mcp_oauth_registration_rejected",
+        error,
+        failureOf(last),
+      );
+    }
+    if (asMetadataFound && isSchemaOrJsonError(error)) {
+      return startError(
+        "The sign-in provider answered automatic client registration with something Raft could not read; register an OAuth client with the provider and enter it",
+        "managed_mcp_oauth_registration_rejected",
+        error,
+        failureOf(last),
+      );
+    }
+    // No authorization server metadata was found, so the SDK guessed `/register` on its origin.
+    if (!asMetadataFound && last.status !== undefined && (last.status < 200 || last.status > 299)) {
+      const networkFailure = asDiscovery.find((request) => request.fetchFailed);
+      if (networkFailure) {
+        return startError(
+          networkFailure.networkCode
+            ? `The sign-in provider could not be reached (${networkFailure.networkCode})`
+            : "The sign-in provider could not be reached",
+          "managed_mcp_unreachable",
+          error,
+          failureOf(networkFailure),
+        );
+      }
+      return startError(
+        "This MCP server's OAuth authorization server metadata could not be found; check the URL, or ask the provider whether it supports OAuth sign-in",
+        "managed_mcp_oauth_discovery_failed",
+        error,
+        failureOf(asDiscovery.at(-1) ?? last, "discovery_authorization_server"),
+      );
+    }
+  }
+  const message = error instanceof Error ? error.message : "";
+  if (message.startsWith("Incompatible auth server")) {
+    return startError(
+      "The sign-in provider does not support the sign-in Raft uses (authorization code with PKCE S256); register an OAuth client or contact the provider",
+      "managed_mcp_oauth_setup_failed",
+      error,
+      failureOf(undefined, "authorization"),
+    );
+  }
+  if (message.startsWith("Protected resource ")) {
+    return startError(
+      "This MCP server's OAuth metadata names a different resource than its URL",
+      "managed_mcp_oauth_discovery_failed",
+      error,
+      failureOf([...requests].reverse().find((request) => request.step === "discovery_resource"), "discovery_resource"),
+    );
+  }
+  const lastIsDiscovery = last?.step === "discovery_resource" || last?.step === "discovery_authorization_server";
+  if (DISCOVERY_FAILURE.test(message) || (lastIsDiscovery && isSchemaOrJsonError(error))) {
+    const failed = lastIsDiscovery && last.status !== undefined && (last.status < 200 || last.status > 299);
+    const status = failed ? last.status : httpStatusOf(error);
+    return startError(
+      status !== null && status !== undefined
+        ? `This MCP server's OAuth metadata could not be read (HTTP ${status})`
+        : "This MCP server's OAuth metadata is invalid",
+      "managed_mcp_oauth_discovery_failed",
+      error,
+      lastIsDiscovery ? failureOf(last) : { step: "discovery_authorization_server", ...(status ? { status } : {}) },
+    );
+  }
+  // A step whose request the provider answered with an error, else after the last request (saving
+  // what it returned, building the authorization URL).
+  const lastFailed = last?.status !== undefined && (last.status < 200 || last.status > 299);
+  return startError(
+    "MCP OAuth sign-in could not be started; check the client configuration and provider requirements",
+    "managed_mcp_oauth_setup_failed",
+    error,
+    lastFailed ? failureOf(last) : { step: "unknown" },
   );
 }
 
@@ -521,12 +1022,14 @@ export async function startManagedMcpOAuth(
 ): Promise<"AUTHORIZED" | "REDIRECT"> {
   const url = validateManagedMcpEndpoint(endpoint);
   const safeFetch = createSafeFetch({ reportPolicyRefusal: true });
+  const observed = observeOAuthStart(fetchFn ?? safeFetch.fetch);
   try {
     // The client's scope, when set, is the whole request; the SDK falls back to the server's
     // full scopes_supported only when it is not.
-    return await auth(provider, { serverUrl: url, scope: provider.clientMetadata.scope, fetchFn: fetchFn ?? safeFetch.fetch });
+    return await auth(provider, { serverUrl: url, scope: provider.clientMetadata.scope, fetchFn: observed.fetch });
   } catch (error) {
-    throw managedMcpOAuthStartError(error);
+    if (isRaftRefusal(error)) throw error;
+    throw managedMcpOAuthStartError(error, observed.requests());
   } finally {
     await safeFetch.close().catch(() => undefined);
   }

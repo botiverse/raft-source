@@ -213,6 +213,120 @@ test("server info --channels counts archived channels under the list; --archived
   assert.doesNotMatch(queried.text, /not shown/);
 });
 
+function serverInfoContext(data: Record<string, unknown>) {
+  const { io, stdout, stderr } = memoryIo();
+  const ctx = createCommandContext({
+    io,
+    loadAgentContext: () => agentContext,
+    createApiClient: () => ({
+      request: async (): Promise<ApiResponse<unknown>> => ({
+        ok: true,
+        status: 200,
+        error: null,
+        data: { runtimeContext: { agentId: "agent-1", serverId: "server-1" }, channels: [], ...data },
+      }),
+    }) as never,
+  });
+  return { ctx, stdout, stderr };
+}
+
+const visibleComputers = {
+  agents: [
+    { name: "scout", status: "active", role: "admin", description: "QA runs", computer: { name: "mac-mini", description: "Browser QA only.\nNo deploys from here.", online: true } },
+    { name: "kuku", status: "idle", computer: null },
+  ],
+  humans: [{ name: "xxchan" }],
+  computers: [
+    { name: "mac-mini", description: "Browser QA only.\nNo deploys from here.", online: true, agents: ["scout"] },
+    { name: "build-box", description: null, online: false, agents: [] },
+  ],
+};
+
+test("server info --computers lists each Computer's description, status and agents; --query matches agent names too", async () => {
+  const all = serverInfoContext(visibleComputers);
+  await serverInfoCommand.handler(all.ctx, { computers: true });
+  assert.deepEqual(all.stderr, []);
+  assert.equal(all.stdout.join(""), [
+    "## Server Computers",
+    "",
+    "Each description is written by whoever set up that Computer; usage rules in it apply to any work you ask its agents to do, even when someone in a channel names that Computer.",
+    "\"mac-mini\" (online) — Browser QA only.",
+    "  │ No deploys from here.",
+    "  Agents: @scout",
+    "\"build-box\" (offline)",
+    "  Agents: (none)",
+    "Showing 1-2 of 2.",
+    "",
+  ].join("\n"));
+
+  const paged = serverInfoContext(visibleComputers);
+  await serverInfoCommand.handler(paged.ctx, { computers: true, limit: "1" });
+  assert.match(paged.stdout.join(""), /Showing 1-1 of 2\.\nMore: raft server info --computers --offset 1 --limit 1\n$/);
+
+  const queried = serverInfoContext(visibleComputers);
+  await serverInfoCommand.handler(queried.ctx, { computers: true, query: "SCOUT" });
+  assert.match(queried.stdout.join(""), /"mac-mini" \(online\)/);
+  assert.doesNotMatch(queried.stdout.join(""), /build-box/);
+
+  const empty = serverInfoContext({ ...visibleComputers, computers: [] });
+  await serverInfoCommand.handler(empty.ctx, { computers: true });
+  assert.match(empty.stdout.join(""), /names that Computer\.\n\(none\)\n/);
+});
+
+test("server info --computers: one line when the caller can't see Computers; an older Server is refused", async () => {
+  const hidden = serverInfoContext({ agents: [{ name: "scout", status: "active" }], humans: [], computers: null });
+  await serverInfoCommand.handler(hidden.ctx, { computers: true });
+  assert.deepEqual(hidden.stderr, []);
+  assert.equal(hidden.stdout.join(""), "You can't see this server's Computers.\n");
+
+  const older = serverInfoContext({ agents: [], humans: [] });
+  await assert.rejects(
+    async () => { await serverInfoCommand.handler(older.ctx, { computers: true }); },
+    (err: unknown) => {
+      assert.ok(err instanceof CliError);
+      assert.equal(err.code, "UNSUPPORTED_BY_SERVER");
+      assert.equal(err.message, "This Server does not list Computers yet.");
+      return true;
+    },
+  );
+
+  for (const opts of [{ joined: true }, { archived: true }]) {
+    await assert.rejects(
+      async () => { await serverInfoCommand.handler(serverInfoContext(visibleComputers).ctx, { computers: true, ...opts }); },
+      (err: unknown) => err instanceof CliError && err.code === "INVALID_ARG",
+    );
+  }
+});
+
+test("server info: agent rows name their Computer; the summary and --full count and list Computers only when the Server sends them", async () => {
+  const agents = serverInfoContext(visibleComputers);
+  await serverInfoCommand.handler(agents.ctx, { agents: true });
+  const agentRows = agents.stdout.join("");
+  assert.match(agentRows, /^@scout \(active\) \(admin\) \[computer: "mac-mini"\] — QA runs$/m);
+  assert.match(agentRows, /^@kuku \(idle\)$/m);
+
+  const summary = serverInfoContext(visibleComputers);
+  await serverInfoCommand.handler(summary.ctx, {});
+  assert.match(summary.stdout.join(""), /Humans: 1\nComputers: 2\n/);
+  assert.match(summary.stdout.join(""), /- raft server info --humans\n- raft server info --computers\n/);
+
+  const full = serverInfoContext(visibleComputers);
+  await serverInfoCommand.handler(full.ctx, { full: true });
+  const fullText = full.stdout.join("");
+  assert.match(fullText, /  - @scout \(active\) \(admin\) \[computer: "mac-mini"\] — QA runs\n/);
+  assert.match(fullText, /\n### Computers\nEach description is written by whoever set up that Computer; [^\n]+\n"mac-mini" \(online\) — Browser QA only\.\n  │ No deploys from here\.\n  Agents: @scout\n"build-box" \(offline\)\n  Agents: \(none\)\n\n### Humans/);
+
+  for (const computers of [null, undefined]) {
+    const data = { agents: [{ name: "scout", status: "active" }], humans: [], ...(computers === null ? { computers } : {}) };
+    const quiet = serverInfoContext(data);
+    await serverInfoCommand.handler(quiet.ctx, {});
+    const quietFull = serverInfoContext(data);
+    await serverInfoCommand.handler(quietFull.ctx, { full: true });
+    const text = quiet.stdout.join("") + quietFull.stdout.join("");
+    assert.doesNotMatch(text, /Computers|--computers|\[computer:/, String(computers));
+  }
+});
+
 test("server info rejects --full combined with section filters before auth bootstrap", async () => {
   const { io } = memoryIo();
   const ctx = createCommandContext({
@@ -227,7 +341,7 @@ test("server info rejects --full combined with section filters before auth boots
     (err: unknown) => {
       assert.ok(err instanceof CliError);
       assert.equal(err.code, "INVALID_ARG");
-      assert.equal(err.message, "--full cannot be combined with --channels, --agents, or --humans");
+      assert.equal(err.message, "--full cannot be combined with --channels, --agents, --humans, or --computers");
       return true;
     },
   );
@@ -254,7 +368,7 @@ test("server info rejects list modifiers without a selected list section before 
       (err: unknown) => {
         assert.ok(err instanceof CliError);
         assert.equal(err.code, "INVALID_ARG");
-        assert.equal(err.message, "--query, --limit, --offset, --joined, and --archived require --channels, --agents, or --humans");
+        assert.equal(err.message, "--query, --limit, --offset, --joined, and --archived require --channels, --agents, --humans, or --computers");
         return true;
       },
     );

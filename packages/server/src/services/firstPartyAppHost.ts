@@ -2,11 +2,34 @@
 // for any registered app (apps/firstPartyApps.ts): its notice outbox in the agent
 // event queue. Attachments an app reads through platform/attachments.
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
-import type { AppNoticeOutbox, FirstPartyApp } from "../platform/apps";
+import type { AppNoticeDropReason, AppNoticeOutbox, AppNoticeQueued, AppNoticeQueueInput, FirstPartyApp } from "../platform/apps";
 import { appNoticeKinds } from "../apps/firstPartyApps";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { thirdPartyAgentEvents } from "../db/schema";
+import { inboxOnlyDeliveryUnavailableFor, type InboxOnlyDeliveryUnavailable } from "./appItemWakeCoalescing";
+import type { AgentMessageDeliveryResult } from "./agentOrchestrator";
 import { createSystemAppAgentEvent, deliverSystemAppAgentEvent, type SystemAppAgentEventDeliverer } from "./systemAppAgentEvents";
+
+/**
+ * True only when `deliverMessage` actively dispatched or woke a managed agent —
+ * never when the agent is stopped, its Computer is offline or version-refused,
+ * its quota/terminal breaker blocked wake, deliveries are held/control-gated,
+ * or it is an external runtime (`external_inbox` is returned unconditionally
+ * even when no external runtime is connected).
+ */
+function didDeliveryWakeAgent(result: AgentMessageDeliveryResult | undefined): boolean {
+  if (!result || result.status !== "queued") return false;
+  return result.reason === "direct_dispatch"
+    || result.reason === "wake_accepted"
+    || result.reason === "replayable_inbox";
+}
+
+/** An inbox-only notice's drop reason (AppNoticeDropReason), from why the inbox can't hold it. */
+const DROP_REASONS: Record<InboxOnlyDeliveryUnavailable, AppNoticeDropReason> = {
+  server: "no_inbox",
+  agent_cli_old: "cli_too_old",
+  agent_cli_unknown: "cli_unknown",
+};
 
 /** The app_event fields core sets from the registration and the checked kind. */
 const APP_EVENT_RESERVED_KEYS = ["app", "kind"] as const;
@@ -30,6 +53,11 @@ const NOTICE_KEY_MAX_CHARS = 200;
  * hand-over of a buffered push all leave it out without knowing why; back
  * again is `queued`. `wake_coalesced_at` says the event's wake is spent (it
  * was pushed before it was taken back), so nothing pushes it a second time.
+ *
+ * An inbox-only notice (queueInboxOnly) is written with its wake spent
+ * (`wake_coalesced_at`) and `delivery` inbox, so no push or re-delivery ever
+ * takes it; it is queued only where inboxOnlyDeliveryUnavailable says the
+ * agent lists it, else dropped (the answer says why).
  */
 export function appNoticeOutbox(app: FirstPartyApp, deliverer: SystemAppAgentEventDeliverer | undefined): AppNoticeOutbox {
   const queuedEvent = async (eventId: string) => {
@@ -77,35 +105,52 @@ export function appNoticeOutbox(app: FirstPartyApp, deliverer: SystemAppAgentEve
     }
     return earlier.id;
   };
+  const queue = async (executor: DatabaseExecutor, input: AppNoticeQueueInput & { delivery: "wake" | "inbox" }): Promise<{ eventId: string; created: boolean }> => {
+    if (!app.agentNotice) throw new Error(`first-party app ${app.id} registers no agent notices`);
+    if (!appNoticeKinds(app).includes(input.kind)) throw new Error(`${input.kind} is not an object kind or a notice kind of ${app.id}`);
+    const reserved = APP_EVENT_RESERVED_KEYS.filter((key) => Object.hasOwn(input.event, key));
+    if (reserved.length > 0) throw new Error(`${app.id}'s notice event may not set ${reserved.join(", ")}: core sets them`);
+    if (input.key !== undefined && (input.key.length < 1 || input.key.length > NOTICE_KEY_MAX_CHARS)) {
+      throw new Error(`${app.id}'s notice key must be 1-${NOTICE_KEY_MAX_CHARS} characters`);
+    }
+    if (input.onceWithinMs !== undefined) {
+      if (input.key === undefined || input.objectRef === undefined) throw new Error(`${app.id}: onceWithinMs needs the notice's key and objectRef`);
+      const earlier = await earlierNotice(executor, { agentId: input.agentId, objectRef: input.objectRef, key: input.key, withinMs: input.onceWithinMs, now: input.now });
+      if (earlier) return { eventId: earlier, created: false };
+    }
+    const event = await createSystemAppAgentEvent({
+      serverId: input.serverId,
+      agentId: input.agentId,
+      systemApp: app.systemApp,
+      kind: "notification",
+      summary: input.summary,
+      payload: { app_event: { ...input.event, app: app.id, kind: input.kind } },
+      ttlMs: input.ttlMs,
+      now: input.now,
+      executor,
+      objectRef: input.objectRef,
+      relatedChannelId: input.relatedChannelId ?? null,
+      eventKey: input.key ?? null,
+      delivery: input.delivery,
+    });
+    return { eventId: event.id, created: true };
+  };
   return {
-    async queue(executor, input) {
-      if (!app.agentNotice) throw new Error(`first-party app ${app.id} registers no agent notices`);
-      if (!appNoticeKinds(app).includes(input.kind)) throw new Error(`${input.kind} is not an object kind or a notice kind of ${app.id}`);
-      const reserved = APP_EVENT_RESERVED_KEYS.filter((key) => Object.hasOwn(input.event, key));
-      if (reserved.length > 0) throw new Error(`${app.id}'s notice event may not set ${reserved.join(", ")}: core sets them`);
-      if (input.key !== undefined && (input.key.length < 1 || input.key.length > NOTICE_KEY_MAX_CHARS)) {
-        throw new Error(`${app.id}'s notice key must be 1-${NOTICE_KEY_MAX_CHARS} characters`);
-      }
-      if (input.onceWithinMs !== undefined) {
-        if (input.key === undefined || input.objectRef === undefined) throw new Error(`${app.id}: onceWithinMs needs the notice's key and objectRef`);
-        const earlier = await earlierNotice(executor, { agentId: input.agentId, objectRef: input.objectRef, key: input.key, withinMs: input.onceWithinMs, now: input.now });
-        if (earlier) return { eventId: earlier, created: false };
-      }
-      const event = await createSystemAppAgentEvent({
-        serverId: input.serverId,
-        agentId: input.agentId,
-        systemApp: app.systemApp,
-        kind: "notification",
-        summary: input.summary,
-        payload: { app_event: { ...input.event, app: app.id, kind: input.kind } },
-        ttlMs: input.ttlMs,
-        now: input.now,
+    queue: (executor, input) => queue(executor, { ...input, delivery: "wake" }),
+    async queueInboxOnly(executor, inputs) {
+      // Inbox-only where the agent can't list it: nothing queued, and never a wake instead.
+      const unavailable = await inboxOnlyDeliveryUnavailableFor(
         executor,
-        objectRef: input.objectRef,
-        relatedChannelId: input.relatedChannelId ?? null,
-        eventKey: input.key ?? null,
-      });
-      return { eventId: event.id, created: true };
+        app.systemApp,
+        inputs.map((input) => ({ serverId: input.serverId, agentId: input.agentId, objectRef: input.objectRef ?? null })),
+        inputs[0]?.now,
+      );
+      const answers: AppNoticeQueued[] = [];
+      for (const [index, input] of inputs.entries()) {
+        const reason = unavailable[index];
+        answers.push(reason ? { eventId: null, created: false, dropped: DROP_REASONS[reason] } : await queue(executor, { ...input, delivery: "inbox" }));
+      }
+      return answers;
     },
     async push(eventId) {
       const event = deliverer ? await queuedEvent(eventId) : null;
@@ -115,6 +160,18 @@ export function appNoticeOutbox(app: FirstPartyApp, deliverer: SystemAppAgentEve
         deliverer,
         onDeliveryError: (err) => console.error(`[${app.id}] notice delivery failed; left queued`, err instanceof Error ? err.message : err),
       });
+    },
+    async pushWake(eventId) {
+      const event = deliverer ? await queuedEvent(eventId) : null;
+      if (!event || !deliverer) return false;
+      let deliveryResult: AgentMessageDeliveryResult | undefined;
+      const delivered = await deliverSystemAppAgentEvent({
+        event,
+        deliverer,
+        onDeliveryResult: (result) => { deliveryResult = result; },
+        onDeliveryError: (err) => console.error(`[${app.id}] notice delivery failed; left queued`, err instanceof Error ? err.message : err),
+      });
+      return delivered && didDeliveryWakeAgent(deliveryResult);
     },
     async withdraw(eventId) {
       await getDb().delete(thirdPartyAgentEvents)
@@ -145,9 +202,10 @@ export function appNoticeOutbox(app: FirstPartyApp, deliverer: SystemAppAgentEve
       // The item's wake went with what was taken back only when that held it (never merged) and was never pushed.
       const heldWakeUnpushed = targets.some((target) => target.status === "queued" && target.wakeCoalescedAt === null);
       if (!heldWakeUnpushed || targets.some((target) => target.status === "delivering")) return { withdrawn, pushEventId: null };
+      // Only notices that wake: an inbox-only one (`delivery` inbox) never gets the item's wake.
       const remaining = await executor.select({ id: thirdPartyAgentEvents.id, wakeCoalescedAt: thirdPartyAgentEvents.wakeCoalescedAt })
         .from(thirdPartyAgentEvents)
-        .where(and(item, unread(input.now)))
+        .where(and(item, unread(input.now), eq(thirdPartyAgentEvents.delivery, "wake")))
         .orderBy(asc(thirdPartyAgentEvents.createdAt), asc(thirdPartyAgentEvents.id));
       // Others are still unread, every one merged into the item: its oldest takes the wake
       // (the push's own merge check then finds no earlier unread event, so it goes out).

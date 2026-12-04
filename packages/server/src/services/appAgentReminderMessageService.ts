@@ -1,3 +1,4 @@
+import { insertMessageBody } from "./messageBodyWriter";
 import { randomUUID } from "node:crypto";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import type { Server as SocketServer } from "socket.io";
@@ -189,7 +190,7 @@ export async function writeAppAgentReminderMessage(input: {
       const channel = await findOrCreateRemindersSurface(tx, agent, now);
       await assertAgentOnlyAudience(tx, channel, agent);
 
-      const [message] = await tx.insert(messages).values({
+      const [message] = await insertMessageBody(tx, {
         id: randomUUID(),
         channelId: channel.id,
         senderType: "user",

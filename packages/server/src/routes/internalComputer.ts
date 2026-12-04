@@ -39,16 +39,17 @@ import { newAuditOperationId, recordIntegrationAuditEvent, serverAuditContextMet
 import { closeDeviceSessionKeys } from "../services/deviceSessionKeys";
 import { addTraceEvent } from "../tracing/semanticTrace";
 import {
-  ALLOWED_AGENT_CAPABILITIES,
   mintAgentCredential,
   normalizeAgentCapabilities,
   renewRunnerCredential,
+  RUNNER_CREDENTIAL_RENEW_OVERLAP_MS,
   revokeAgentCredentialWithOutcome,
   runnerCredentialExpiresAt,
   type AgentCapability,
   type RunnerCredentialRenewRefusal,
 } from "../services/agentCredentialService";
 import { refuse, rateLimitRefusal, type RefusalStatus } from "../lib/refusal";
+import { acceptComputerHandover, finishComputerHandoverAccept, notifyComputerHandoverAccepted, pendingHandoverOfComputer } from "../services/computerHandoverService";
 import { broadcastAgentCredentialRevocation } from "../replicaRouter";
 // task #30 PR-A: preflight derives its principal/path view DIRECTLY from the
 // live auth registry — never a copied/static `EXPECTED_PRINCIPALS` list. A
@@ -284,7 +285,7 @@ async function ownComputerOrRefuse(
   if (req.machineId) {
     refuse(res, 403, {
       code: "computer_key_required",
-      error: "This route needs a Computer key (sk_computer_*); a legacy machine key cannot use it",
+      error: "This needs a Computer key, but the request came with an old machine key. Adopt this machine into Raft Computer, then try again.",
     });
     return null;
   }
@@ -333,11 +334,11 @@ internalComputerRouter.post("/lifecycle-operations", async (req, res) => {
       return;
     }
     if (typeof operationId !== "string" || !LIFECYCLE_UUID_RE.test(operationId)) {
-      refuse(res, 400, { code: "invalid_operation_id", error: "A valid operationId is required" });
+      refuse(res, 400, { code: "invalid_operation_id", error: "Raft couldn't read which start, stop or restart this records. Upgrade Raft on this Computer, then try again." });
       return;
     }
     if (typeof parentOperationId !== "string" || !LIFECYCLE_UUID_RE.test(parentOperationId)) {
-      refuse(res, 400, { code: "invalid_parent_operation_id", error: "A valid parentOperationId is required" });
+      refuse(res, 400, { code: "invalid_parent_operation_id", error: "Raft couldn't read which request this start, stop or restart belongs to. Upgrade Raft on this Computer, then try again." });
       return;
     }
     if (body.targetVersion !== undefined || body.completionMode !== undefined) {
@@ -450,12 +451,74 @@ internalComputerRouter.get("/self", async (req, res) => {
         machineName: machine.name,
         agentCount: Number(count?.value) || 0,
       },
+      // #599 PR B: a pending handover of this Computer (whom to, until when),
+      // for `raft-computer handover accept` and setup's pointer to it; null
+      // when there is none. Absent from older servers.
+      pendingHandover: await pendingHandoverOfComputer(own.computerId),
     });
   } catch (err) {
     sendJsonServerError(req, res, {
       error: "Failed to read this Computer",
       code: "computer_self_failed",
       logPrefix: "[internal.computer] self failed",
+      err,
+    });
+  }
+});
+
+/**
+ * POST /internal/computer/handover/accept `{ migrateToken }` (#599 PR B)
+ *
+ * `raft-computer handover accept`: the Computer's current key (the machine's
+ * proof) and the designee's migrate token from a grant bound to this
+ * Computer's pending handover (their consent). On success the key is rotated
+ * in place and the designee is the Attached by (computerHandoverService
+ * acceptComputerHandover): 201 `{ apiKey, computerId, machineId, serverId,
+ * runnerCredentialGraceSeconds, registrant }`, the new key returned once;
+ * `registrant` is `{ moved: true, consequences: string[] }` when the machine
+ * row moved to the designee, else `{ moved: false, registeredBy: name|null }`. Every refusal is
+ * the same 409 body, whatever the reason (no handover, expired, used,
+ * canceled, another Computer's key, not the designee's approval...); the
+ * reason goes to the trace as a closed code. Neither the key nor the token is
+ * logged.
+ */
+const HANDOVER_ACCEPT_REFUSAL = {
+  code: "handover_not_accepted",
+  error: "This Computer can't be handed over to you now. Ask for the handover again, then approve it with the account it names.",
+} as const;
+
+internalComputerRouter.post("/handover/accept", async (req, res) => {
+  try {
+    const migrateToken = (req.body as { migrateToken?: unknown } | undefined)?.migrateToken;
+    const result = typeof migrateToken === "string" && migrateToken.length > 0
+      ? await acceptComputerHandover({ computerKey: req.computerKey, migrateToken })
+      : { ok: false as const, reason: "token_invalid" as const };
+    if (!result.ok) {
+      addTraceEvent("computer.handover_accept_refused", { reason: result.reason, ...(req.computerId ? { computer_id: req.computerId } : {}) });
+      refuse(res, 409, HANDOVER_ACCEPT_REFUSAL);
+      return;
+    }
+    await finishComputerHandoverAccept(result);
+    void notifyComputerHandoverAccepted({ serverId: result.serverId, computerName: result.computerName, handover: result.handover });
+    res.setHeader("Cache-Control", "no-store");
+    res.status(201).json({
+      apiKey: result.apiKey, // raw sk_computer_* — returned exactly once
+      computerId: result.computerId,
+      machineId: result.machineId,
+      serverId: result.serverId,
+      runnerCredentialGraceSeconds: RUNNER_CREDENTIAL_RENEW_OVERLAP_MS / 1000,
+      // The machine row (B3): moved to the designee, with what that means in
+      // plain words; or left with whoever registered it (named when that is
+      // a third person: the Computer still depends on their account).
+      registrant: result.registrant.moved
+        ? { moved: true, consequences: result.registrant.consequences }
+        : { moved: false, registeredBy: result.registrant.registeredByName },
+    });
+  } catch (err) {
+    sendJsonServerError(req, res, {
+      error: "Failed to accept the handover",
+      code: "computer_handover_accept_failed",
+      logPrefix: "[internal.computer] handover accept failed",
       err,
     });
   }
@@ -495,7 +558,7 @@ internalComputerRouter.post("/detach", async (req, res) => {
     const rawForce = jsonBody(req).forceAgentIds;
     const forceAgentIds = rawForce === undefined ? [] : parseAgentIdList(rawForce);
     if (!forceAgentIds) {
-      refuse(res, 400, { code: "invalid_force_agent_ids", error: "forceAgentIds must be a list of at most 200 agent ids." });
+      refuse(res, 400, { code: "invalid_force_agent_ids", error: "Raft couldn't read which agents to remove from this Computer (at most 200). Check the list of agents, then try again." });
       return;
     }
     const now = currentDate();
@@ -698,7 +761,7 @@ internalComputerRouter.post("/agent-migrations/by-id/:migrationId/cancel-ack", a
     if (!migrationRef || !transportGeneration || !cancelGeneration || !role || !outcome) {
       refuse(res, 400, {
         code: "migration_cancel_ack_input_required",
-        error: "migrationRef, transportGeneration, cancelGeneration, role, and outcome are required",
+        error: "Raft couldn't read this Computer's report on the cancelled move. Upgrade Raft on this Computer, then try again.",
       });
       return;
     }
@@ -740,7 +803,7 @@ internalComputerRouter.post("/agent-migrations/by-id/:migrationId/resumable/sour
     const body = jsonBody(req);
     const receipt = body.receipt;
     if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) {
-      refuse(res, 400, { code: "migration_source_quiesce_receipt_required", error: "receipt is required" });
+      refuse(res, 400, { code: "migration_source_quiesce_receipt_required", error: "Raft couldn't read this Computer's report that the agent stopped for the move. Upgrade Raft on this Computer, then try again." });
       return;
     }
     const migration = await recordAgentMigrationSourceQuiesced({
@@ -792,7 +855,7 @@ internalComputerRouter.post("/agent-migrations/by-id/:migrationId/resumable/cont
     }
     const control = jsonBody(req).control;
     if (!control || typeof control !== "object" || Array.isArray(control)) {
-      refuse(res, 400, { code: "migration_control_manifest_required", error: "control is required" });
+      refuse(res, 400, { code: "migration_control_manifest_required", error: "Raft couldn't read the list of files for this move. Upgrade Raft on this Computer, then try again." });
       return;
     }
     const registered = await registerAgentMigrationControlManifest({
@@ -822,7 +885,7 @@ internalComputerRouter.get("/agent-migrations/by-id/:migrationId/resumable/contr
     const token = migrationTransportToken(req);
     const role = req.query.role === "source" || req.query.role === "target" ? req.query.role : null;
     if (!ctx || !token || !role) {
-      res.status(!token ? 401 : !role ? 400 : 500).json({ error: !token ? "Migration transport token missing" : !role ? "role is required" : "Computer machine binding missing", code: !token ? "migration_transport_token_missing" : !role ? "migration_role_required" : "machine_binding_missing" });
+      res.status(!token ? 401 : !role ? 400 : 500).json({ error: !token ? "Migration transport token missing" : !role ? "Raft couldn't read whether this Computer is sending or receiving the agent. Upgrade Raft on this Computer, then try again." : "Computer machine binding missing", code: !token ? "migration_transport_token_missing" : !role ? "migration_role_required" : "machine_binding_missing" });
       return;
     }
     const result = await getAgentMigrationResumableControl({
@@ -845,7 +908,7 @@ internalComputerRouter.get("/agent-migrations/by-id/:migrationId/resumable/chunk
     const role = req.query.role === "source" || req.query.role === "target" ? req.query.role : null;
     const cursor = req.query.cursor === undefined ? undefined : Number(req.query.cursor);
     if (!ctx || !token || !role || (cursor !== undefined && (!Number.isSafeInteger(cursor) || cursor < 0))) {
-      res.status(!token ? 401 : !role || cursor !== undefined ? 400 : 500).json({ error: !token ? "Migration transport token missing" : !role ? "role is required" : cursor !== undefined ? "cursor is invalid" : "Computer machine binding missing", code: !token ? "migration_transport_token_missing" : !role ? "migration_role_required" : cursor !== undefined ? "migration_cursor_invalid" : "machine_binding_missing" });
+      res.status(!token ? 401 : !role || cursor !== undefined ? 400 : 500).json({ error: !token ? "Migration transport token missing" : !role ? "Raft couldn't read whether this Computer is sending or receiving the agent. Upgrade Raft on this Computer, then try again." : cursor !== undefined ? "Raft couldn't read where to continue the file list for this move. Upgrade Raft on this Computer, then try again." : "Computer machine binding missing", code: !token ? "migration_transport_token_missing" : !role ? "migration_role_required" : cursor !== undefined ? "migration_cursor_invalid" : "machine_binding_missing" });
       return;
     }
     const plan = await planAgentMigrationChunkTransfers({
@@ -967,7 +1030,7 @@ internalComputerRouter.post("/agent-migrations/by-id/:migrationId/start-transfer
     }
     const migrationGeneration = requiredString(jsonBody(req), "migrationGeneration");
     if (!migrationGeneration) {
-      refuse(res, 400, { code: "migration_generation_required", error: "migrationGeneration is required" });
+      refuse(res, 400, { code: "migration_generation_required", error: "Raft couldn't read which attempt of this move the request is for. Upgrade Raft on this Computer, then try again." });
       return;
     }
     const view = await startAgentMigrationTargetImport({
@@ -992,7 +1055,7 @@ internalComputerRouter.post("/agent-migrations/by-id/:migrationId/flip-machine",
     }
     const migrationGeneration = requiredString(jsonBody(req), "migrationGeneration");
     if (!migrationGeneration) {
-      refuse(res, 400, { code: "migration_generation_required", error: "migrationGeneration is required" });
+      refuse(res, 400, { code: "migration_generation_required", error: "Raft couldn't read which attempt of this move the request is for. Upgrade Raft on this Computer, then try again." });
       return;
     }
     const view = await flipAgentMigrationTargetImport({
@@ -1022,17 +1085,17 @@ internalComputerRouter.post("/agent-migrations/by-id/:migrationId/arrived", asyn
     const body = jsonBody(req);
     const migrationGeneration = requiredString(body, "migrationGeneration");
     if (!migrationGeneration) {
-      refuse(res, 400, { code: "migration_generation_required", error: "migrationGeneration is required" });
+      refuse(res, 400, { code: "migration_generation_required", error: "Raft couldn't read which attempt of this move the request is for. Upgrade Raft on this Computer, then try again." });
       return;
     }
     const reportPath = body.reportPath === undefined || body.reportPath === null ? null : requiredString(body, "reportPath");
     const reportSha256 = body.reportSha256 === undefined || body.reportSha256 === null ? null : requiredString(body, "reportSha256");
     if (body.reportPath !== undefined && body.reportPath !== null && !reportPath) {
-      refuse(res, 400, { code: "report_path_invalid", error: "reportPath must be a non-empty string" });
+      refuse(res, 400, { code: "report_path_invalid", error: "Raft couldn't read where this Computer saved the move's report. Upgrade Raft on this Computer, then try again." });
       return;
     }
     if (body.reportSha256 !== undefined && body.reportSha256 !== null && !reportSha256) {
-      refuse(res, 400, { code: "report_sha256_invalid", error: "reportSha256 must be a non-empty string" });
+      refuse(res, 400, { code: "report_sha256_invalid", error: "Raft couldn't read the checksum of the move's report. Upgrade Raft on this Computer, then try again." });
       return;
     }
     const orchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator | undefined;
@@ -1182,7 +1245,7 @@ internalComputerRouter.get("/runners", async (req, res) => {
     }
     const scope = typeof req.query.scope === "string" ? req.query.scope : null;
     if (scope && scope !== "machine" && scope !== "server") {
-      refuse(res, 400, { code: "invalid_scope", error: "Invalid runners scope" });
+      refuse(res, 400, { code: "invalid_scope", error: "Raft lists the agents on this Computer or on the whole server, nothing else. Ask for one of those." });
       return;
     }
     const db = getDb();
@@ -1331,6 +1394,8 @@ export const COMPUTER_MINTABLE_AGENT_CAPABILITIES = [
   "mcp",
 ] as const satisfies readonly AgentCapability[];
 const COMPUTER_MINTABLE_AGENT_CAPABILITY_SET: ReadonlySet<AgentCapability> = new Set(COMPUTER_MINTABLE_AGENT_CAPABILITIES);
+/** 400 for a scope list that isn't a list of known capabilities. */
+const RUNNER_SCOPES_INVALID_ERROR = "Raft couldn't read which permissions the runner credential should have. Leave them out to get the usual ones, then try again.";
 
 internalComputerRouter.post("/runners/:agentId/credentials", async (req, res) => {
   try {
@@ -1371,7 +1436,7 @@ internalComputerRouter.post("/runners/:agentId/credentials", async (req, res) =>
     } else if (!Array.isArray(body.scopes)) {
       refuse(res, 400, {
         code: "scopes_invalid",
-        error: "scopes must be an array of capability literals",
+        error: RUNNER_SCOPES_INVALID_ERROR,
       });
       return;
     } else {
@@ -1380,14 +1445,14 @@ internalComputerRouter.post("/runners/:agentId/credentials", async (req, res) =>
       } catch {
         refuse(res, 400, {
           code: "scopes_invalid",
-          error: `scopes must each be one of: ${ALLOWED_AGENT_CAPABILITIES.join(", ")}`,
+          error: RUNNER_SCOPES_INVALID_ERROR,
         });
         return;
       }
       if (scopes.length === 0) {
         refuse(res, 400, {
           code: "scopes_empty",
-          error: "scopes must include at least one capability",
+          error: "A runner credential needs at least one permission. Leave them out to get the usual ones.",
         });
         return;
       }
@@ -1395,7 +1460,7 @@ internalComputerRouter.post("/runners/:agentId/credentials", async (req, res) =>
       if (beyondCeiling.length > 0) {
         refuse(res, 403, {
           code: "scope_not_allowed_for_computer",
-          error: `A Computer may issue only: ${COMPUTER_MINTABLE_AGENT_CAPABILITIES.join(", ")}`,
+          error: "A Computer can't give a runner credential some of the permissions asked for. Leave them out to get the ones a Computer may give.",
         });
         return;
       }
@@ -1406,7 +1471,7 @@ internalComputerRouter.post("/runners/:agentId/credentials", async (req, res) =>
       if (typeof body.name !== "string" || body.name.length === 0 || body.name.length > 200) {
         refuse(res, 400, {
           code: "name_invalid",
-          error: "name must be a non-empty string up to 200 chars",
+          error: "A runner credential's name must be text of 1 to 200 characters.",
         });
         return;
       }
@@ -1434,7 +1499,11 @@ internalComputerRouter.post("/runners/:agentId/credentials", async (req, res) =>
         const [key] = await tx
           .select({ familyId: computers.keyIssuedBySessionFamilyId })
           .from(computers)
-          .where(and(eq(computers.id, computerId), isNull(computers.revokedAt)))
+          // And still this key (#599 PR B): a handover accept rotates it under
+          // the row's FOR UPDATE lock, so a request that waited for it finds
+          // the key replaced and is refused, and one that locked first is in
+          // the accept's 5-minute credential expiry.
+          .where(and(eq(computers.id, computerId), isNull(computers.revokedAt), eq(computers.apiKeyHash, req.computerKey?.keyHash ?? "")))
           .for("share");
         if (!key) return null;
         familyId = key.familyId;
@@ -1565,7 +1634,7 @@ internalComputerRouter.post("/runners/:agentId/credentials/renew", async (req, r
     }
     const credentialId = requiredString(jsonBody(req), "credentialId");
     if (!credentialId) {
-      refuse(res, 400, { code: "credential_id_invalid", error: "The renewal needs the credentialId of the runner credential to renew." });
+      refuse(res, 400, { code: "credential_id_invalid", error: "Raft couldn't read which runner credential to renew. Name it, or mint a new runner credential instead." });
       return;
     }
     if (!await machineDeclaresRunnerCredentialRenew(req, context.machineId)) {
@@ -1586,7 +1655,11 @@ internalComputerRouter.post("/runners/:agentId/credentials/renew", async (req, r
         const [key] = await tx
           .select({ familyId: computers.keyIssuedBySessionFamilyId })
           .from(computers)
-          .where(and(eq(computers.id, computerId), isNull(computers.revokedAt)))
+          // And still this key (#599 PR B): a handover accept rotates it under
+          // the row's FOR UPDATE lock, so a request that waited for it finds
+          // the key replaced and is refused, and one that locked first is in
+          // the accept's 5-minute credential expiry.
+          .where(and(eq(computers.id, computerId), isNull(computers.revokedAt), eq(computers.apiKeyHash, req.computerKey?.keyHash ?? "")))
           .for("share");
         if (!key) return null;
         familyId = key.familyId;

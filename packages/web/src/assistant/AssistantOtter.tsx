@@ -30,17 +30,18 @@
 // appears as it is.
 
 import type { ComponentProps, CSSProperties, PointerEvent as ReactPointerEvent, RefObject } from "react";
-import { Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useIntl } from "react-intl";
 import { useLocation, useNavigate } from "react-router-dom";
-import { Drawer, DrawerContent, Popover, PopoverContent, PopoverTrigger } from "@botiverse/raft-ui";
+import { Popover, PopoverContent, PopoverTrigger } from "@botiverse/raft-ui";
 import { useMediaQuery } from "../hooks/effectPrimitives";
 import { usePhoneHistoryEntry } from "../apps/artifacts";
 import { PHONE_MEDIA_QUERY } from "../components/ui/NarrowDialog";
 import { dismissLayerProps } from "../components/ui/dismissLayer";
 import { useLayerAbovePanel } from "./assistantOtterLayers";
 import { useServerStore } from "../store/serverStore";
+import { isElementNode } from "../utils/ownerDocument";
 import { useMyAssistant } from "./assistantClient";
 import type { AssistantOwnerSettings, AssistantRecord } from "./assistantClient";
 import { useAssistantPause } from "./AssistantPaused";
@@ -66,6 +67,7 @@ import { AssistantPanelResize } from "./AssistantPanelResize";
 import { PANEL_COLLISION_PADDING, PANEL_DEFAULT, clampPanelSize, usePanelSize } from "./assistantPanelSize";
 
 const AssistantOtterPanel = lazyPanel(() => import("./AssistantOtterPanel"));
+const AssistantOtterMobileSheet = lazy(() => import("./AssistantOtterMobileSheet").then((mod) => ({ default: mod.AssistantOtterMobileSheet })));
 
 type PopoverChangeDetails = Parameters<NonNullable<ComponentProps<typeof Popover>["onOpenChange"]>>[1];
 
@@ -327,7 +329,8 @@ function AssistantOtter({ hostId, anchorRef, assistant, dmChannelId, settings, o
       if (serverId && lostToNewHost) carryAssistantOpen(serverId);
     };
   }, [hostId, phone, serverId]);
-  const layerAbove = useLayerAbovePanel(open && !phone);
+  // Docked, the otter and its panel are in the main window's body (the portal below), whichever window its composer is in.
+  const layerAbove = useLayerAbovePanel(open && !phone, placement ? document : undefined);
   // A press outside closes the popover, except on a conversation's sidebar row (switching
   // conversations keeps it open, now attaching that one) or a layer above it (useLayerAbovePanel).
   const onPopoverOpenChange = useCallback((next: boolean, details: PopoverChangeDetails) => {
@@ -336,7 +339,7 @@ function AssistantOtter({ hostId, anchorRef, assistant, dmChannelId, settings, o
     if (!next && serverId && (details.reason === "outside-press" || details.reason === "focus-out")) {
       const event = details.event as Event & { relatedTarget?: EventTarget | null };
       const target = details.reason === "focus-out" ? event.relatedTarget : event.target;
-      if (target instanceof Element && target.closest(SIDEBAR_CONVERSATION_ROW)) {
+      if (isElementNode(target) && target.closest(SIDEBAR_CONVERSATION_ROW)) {
         details.cancel();
         carryAssistantOpen(serverId);
         return;
@@ -468,16 +471,16 @@ function AssistantOtter({ hostId, anchorRef, assistant, dmChannelId, settings, o
         </span>
       ) : null}
       {phone ? (
-        <Drawer open={open} onOpenChange={setOpen}>
-          <DrawerContent
-            aria-label={assistant.name}
-            finalFocus={buttonRef}
-            className="[--drawer-content-height:82vh]"
-            data-testid="assistant-otter-sheet"
+        <Suspense fallback={null}>
+          <AssistantOtterMobileSheet
+            open={open}
+            onOpenChange={setOpen}
+            assistantName={assistant.name}
+            buttonRef={buttonRef}
           >
-            {open ? panel : null}
-          </DrawerContent>
-        </Drawer>
+            {panel}
+          </AssistantOtterMobileSheet>
+        </Suspense>
       ) : null}
     </span>
   );

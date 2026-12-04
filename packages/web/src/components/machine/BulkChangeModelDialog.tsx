@@ -7,9 +7,9 @@ import { ArrowRight, Check, X } from "lucide-react";
 import {
   REASONING_EFFORT_RUNTIMES,
   currentTimeMs,
-  getDefaultModel,
   getRuntimeDisplayName,
 } from "@botiverse/raft-shared";
+import { getDefaultModel } from "@botiverse/raft-shared/src/runtimeConfigEngine";
 import type { ReasoningEffort } from "@botiverse/raft-shared";
 import api from "../../api/client";
 import DialogCard from "../ui/DialogCard";
@@ -117,8 +117,10 @@ function StepBody({ stepKey, children }: { stepKey: string; children: ReactNode 
   return (
     <div
       // Negative margin + matching padding: the clip box is 4px larger than the
-      // content, so focus rings (2px paper gap + 2px ink) are not cut.
-      className="-m-1 overflow-hidden transition-[height] duration-200 ease-out motion-reduce:transition-none"
+      // content, so focus rings (2px paper gap + 2px ink) are not cut. In a
+      // phone sheet the sheet animates the new height (narrowSheet), so this
+      // one changes at once rather than racing it.
+      className="-m-1 overflow-hidden transition-[height] duration-200 ease-out motion-reduce:transition-none in-data-[narrow=sheet]:transition-none"
       style={height === undefined ? undefined : { height }}
     >
       <div ref={innerRef} key={stepKey} className="bulk-model-step p-1" data-testid={`bulk-model-step-${stepKey}`}>

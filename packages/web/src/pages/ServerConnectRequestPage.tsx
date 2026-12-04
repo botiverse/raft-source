@@ -13,18 +13,20 @@ import { ServerRow } from "../components/externalInvite/ServerRow";
 import { useOpenJoinedChannel } from "../components/externalInvite/useOpenJoinedChannel";
 import Banner from "../components/ui/Banner";
 import {
-  apiErrorCode,
   apiErrorStatus,
   approveServerConnectRequest,
   approverErrorMessage,
   getServerConnectRequest,
   limitOwnerNames,
+  listedCodeOf,
+  refusalMessageText,
   rejectServerConnectRequest,
   upgradesHere,
 } from "../components/externalInvite/externalInviteAccept";
 import type { RefusalMessage, ServerConnectRequestView } from "../components/externalInvite/externalInviteAccept";
 import type { MessageId } from "../i18n/messages";
 import { useAuthStore } from "../store/authStore";
+import { enterOrActivateServer } from "../host/serverViews";
 import { useServerStore } from "../store/serverStore";
 import { openUpgradeDialog } from "../store/upgradeDialogStore";
 import type { ExternalLimitContext } from "../store/upgradeDialogStore";
@@ -49,8 +51,7 @@ function clearUpgradeAndApproveMarker(requestId: string): void {
  * The page the approval email links to (#wg-rbac:#16, P2b-2, design v5.0
  * B3): someone invited to an external channel asks an owner or admin of a
  * server they're in to connect it. Only the named approver sees the request
- * (anyone else, and every request while external_channels_v1 is off for the
- * host, gets the server's 404: "not valid" here).
+ * (anyone else gets the server's 404: "not valid" here).
  *
  * Approve connects the server (200), or starts the channel's conversion and
  * connects after it (202). Decline is one click with no confirmation: it
@@ -144,6 +145,7 @@ export default function ServerConnectRequestPage() {
       })
       .catch((err: unknown) => {
         if (cancelled) return;
+        // refusal-ok: the one neutral 404 for a request the caller may not see.
         setStep(apiErrorStatus(err) === 404 ? { kind: "invalid" } : { kind: "loadFailed" });
       });
     return () => {
@@ -158,11 +160,12 @@ export default function ServerConnectRequestPage() {
   const waitsForOwner = limited !== null && !upgradeHere && limited.canApprove !== false;
 
   const handleFailure = useCallback((err: unknown) => {
+    // refusal-ok: every request the caller may not see is one neutral 404 (no reason, by design).
     if (apiErrorStatus(err) === 404) {
       setStep({ kind: "invalid" });
       return;
     }
-    const code = apiErrorCode(err);
+    const code = listedCodeOf(err);
     if (code === "request_not_pending") {
       // Decided meanwhile (by this approver elsewhere, or the invitee's invite moved on): read what it is now.
       setReload((n) => n + 1);
@@ -217,10 +220,18 @@ export default function ServerConnectRequestPage() {
   const handleUpgrade = useCallback(() => {
     const gate = error?.upgrade;
     if (!target || !gate) return;
-    setCurrent(target);
-    navigate(`/s/${target.slug}`);
-    // The joint free-server cap's dialog for no specific limit names no paywall, so no surface, as before.
-    openUpgradeDialog(gate, gate === "general" ? { serverId: target.id } : { serverId: target.id, surface: "connect_request_page" });
+    const state = useServerStore.getState();
+    enterOrActivateServer({
+      server: target,
+      servers: state.servers,
+      current: state.current,
+      route: `/s/${target.slug}`,
+      onEnterInPlace: () => {
+        setCurrent(target);
+        openUpgradeDialog(gate, { serverId: target.id, surface: "connect_request_page" });
+      },
+      navigate,
+    });
   }, [error, target, setCurrent, navigate]);
 
   // "Open #channel" (design B3): into the channel on the approver's server
@@ -237,8 +248,15 @@ export default function ServerConnectRequestPage() {
       navigate("/", { replace: true });
       return;
     }
-    setCurrent(target);
-    navigate(`/s/${target.slug}`, { replace: true });
+    const state = useServerStore.getState();
+    enterOrActivateServer({
+      server: target,
+      servers: state.servers,
+      current: state.current,
+      replace: true,
+      onEnterInPlace: () => setCurrent(target),
+      navigate,
+    });
   }, [request, landingChannelId, openChannel, target, setCurrent, navigate]);
 
   const handleRetryLoad = useCallback(() => {
@@ -362,7 +380,7 @@ export default function ServerConnectRequestPage() {
             </Button>
           ) : undefined}
         >
-          {formatMessage({ id: error.id }, values)}
+          {refusalMessageText(error, formatMessage, values)}
         </Banner>
       ) : null}
       <div className="stack-y-3">

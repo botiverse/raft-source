@@ -20,9 +20,6 @@ export const LIST_TOOLBAR_WIDTHS = [
 
 export type ListToolbarWidth = (typeof LIST_TOOLBAR_WIDTHS)[number];
 
-/** The flags the pages need on (the Tasks page v2). */
-const FLAGS_ON = ["task_v2_conversations_v0"];
-
 let cached: { seedState: PlaywrightSeedState; login: Awaited<ReturnType<typeof loginViaApi>> } | null = null;
 
 export async function listToolbarSession(request: APIRequestContext) {
@@ -57,13 +54,6 @@ export async function openListToolbarPage(
   }, { accessToken: login.accessToken, refreshToken: login.refreshToken, serverSlug: seedState.server.slug });
   await context.route(/\/api\/announcements\/active(?:\?|$)/, (route) =>
     route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ announcements: [] }) }));
-  await context.route("**/feature-flags/evaluate", async (route) => {
-    const response = await route.fetch();
-    const json = (await response.json().catch(() => ({}))) as { evaluations?: { key: string; enabled: boolean }[] };
-    const evaluations = (json.evaluations ?? []).filter((evaluation) => !FLAGS_ON.includes(evaluation.key));
-    for (const key of FLAGS_ON) evaluations.push({ key, enabled: true });
-    await route.fulfill({ response, json: { ...json, evaluations } });
-  });
   await beforeOpen?.(context);
   const page = await context.newPage();
   await page.goto(path(seedState));

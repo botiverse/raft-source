@@ -186,7 +186,37 @@ test("an agent that sees the message saves the attachment: its Artifact, homed i
     assert.deepEqual([again.status, again.body.created, again.body.artifact.id, again.body.attachment], [200, false, artifact.id, { id: attachment.id, filename: "Q3 report.md" }]);
   }
   assert.equal((await itemsIn(world.team.id)).length, 1);
-  assert.deepEqual((await getDb().select().from(artifactSubscriptions).where(eq(artifactSubscriptions.itemId, item!.id))).map((row) => row.actorId), [world.agentA.id]);
+  // Both the saving agent (`published`) and the attachment message's human sender (`owner`, `followed`) are subscribed,
+  // while `agentB` (repeating the save) is not.
+  assert.deepEqual(
+    (await getDb().select().from(artifactSubscriptions).where(eq(artifactSubscriptions.itemId, item!.id))).map((row) => `${row.actorType}:${row.actorId}:${row.reason}`).sort(),
+    [`agent:${world.agentA.id}:published`, `user:${world.owner.id}:followed`].sort(),
+  );
+  // Saving an attachment from a message mentioning `@member` auto-follows both `owner` and `member` and gives them v1 Activity rows.
+  const mentionSendRes = await fetch(`${app.baseUrl}/api/messages`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${await accessTokenForTest(world.owner.id)}`,
+      "X-Server-Id": world.server.id,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ channelId: world.team.id, content: `Here @${world.member.name}` }),
+  });
+  assert.equal(mentionSendRes.status, 200);
+  const mentionMsg = await mentionSendRes.json() as { id: string };
+  const { objectInboxStates } = await import("../../db/schema");
+  const mentionedAtt = await world.attach("Spec.md", Buffer.from("# Spec"), { channelId: world.team.id, messageId: mentionMsg.id });
+  const savedMentioned = await save(app, world.keys.a, mentionedAtt.id);
+  assert.equal(savedMentioned.status, 201);
+  const savedId = savedMentioned.body.artifact.id as string;
+  assert.deepEqual(
+    (await getDb().select().from(artifactSubscriptions).where(and(eq(artifactSubscriptions.itemId, savedId), eq(artifactSubscriptions.actorType, "user")))).map((row) => row.actorId).sort(),
+    [world.owner.id, world.member.id].sort(),
+  );
+  assert.deepEqual(
+    (await getDb().select().from(objectInboxStates).where(eq(objectInboxStates.objectId, savedId))).map((row) => row.userId).sort(),
+    [world.owner.id, world.member.id].sort(),
+  );
 });
 
 test("a saved Markdown file has its excerpt with its version, without reading storage; another kind has none", async ({ app, seed }) => {
@@ -209,6 +239,17 @@ test("an attachment named .git is saved under a name git doesn't own", async ({ 
   const [version] = await getDb().select().from(artifactVersions).where(eq(artifactVersions.itemId, res.body.artifact.id));
   const files = await getDb().select({ path: artifactVersionFiles.path }).from(artifactVersionFiles).where(eq(artifactVersionFiles.versionId, version!.id));
   assert.deepEqual(files.map((file) => file.path), ["_.GIT"]);
+});
+
+test("an attachment whose filename holds a Unicode line or paragraph separator is saved under a clean path", async ({ app, seed }) => {
+  const world = await seedWorld(seed);
+  const attachment = await world.attach("plan\u2028part\u2029v1\u0085.md", Buffer.from("hi"));
+  const res = await save(app, world.keys.a, attachment.id);
+  assert.equal(res.status, 201, JSON.stringify(res.body));
+  const [version] = await getDb().select().from(artifactVersions).where(eq(artifactVersions.itemId, res.body.artifact.id));
+  const files = await getDb().select({ path: artifactVersionFiles.path }).from(artifactVersionFiles).where(eq(artifactVersionFiles.versionId, version!.id));
+  assert.equal(version!.entry, "plan_part_v1_.md");
+  assert.deepEqual(files.map((file) => file.path), ["plan_part_v1_.md"]);
 });
 
 test("refused, nothing saved: a message the agent can't see (or no such attachment) 404, saved as an Artifact the agent can't see now 409, a file over an Artifact file's limit 422", async ({ app, seed }) => {

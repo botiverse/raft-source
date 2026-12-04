@@ -22,10 +22,13 @@
 //     Only unconsumed events are listed (one handed to the agent before is
 //     `delivered`), and `inbox dismiss --before <launch day>` takes these too.
 import { and, eq, gt, gte, inArray, isNull, or, sql } from "drizzle-orm";
-import { AGENT_INBOX_APP_TARGET_PREFIX } from "@botiverse/raft-shared";
+import { AGENT_INBOX_APP_TARGET_PREFIX, type AgentInboxItemPushedRow } from "@botiverse/raft-shared";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { thirdPartyAgentEvents, type SystemAppKey } from "../db/schema";
 import { AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, evaluateFeatureFlag } from "./featureFlagService";
+import { appNotificationWakeRulesEnabled } from "./agentAppNotificationChoices";
+import { agentCliHasAppChoiceCommands } from "./agentCliInboxItems";
+import { appEventPushedRow } from "./appEventInboxRow";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
 
 /** The env var that fixes when inbox items launched (ISO time; set it to 00:00Z of the launch day). */
@@ -110,10 +113,10 @@ export function inboxItemsOnWith(flagOn: boolean, env: NodeJS.ProcessEnv = proce
 }
 
 /** Whether inbox items are on for this server: the flag (an evaluation failure reads as off) and a launch time. */
-export async function inboxItemsEnabled(serverId: string): Promise<boolean> {
+export async function inboxItemsEnabled(serverId: string, executor?: DatabaseExecutor): Promise<boolean> {
   let flagOn = false;
   try {
-    flagOn = (await evaluateFeatureFlag({ key: AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, serverId })).enabled === true;
+    flagOn = (await evaluateFeatureFlag({ key: AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, serverId }, executor)).enabled === true;
   } catch (err) {
     console.error("[AgentInboxItems] flag evaluation failed; reading it as off", serializeErrorForLog(err));
     return false;
@@ -141,7 +144,7 @@ export function appEventInboxItemTarget(
   return `${AGENT_INBOX_APP_TARGET_PREFIX}${appKey}${event.objectRef ? `/${event.objectRef}` : ""}`;
 }
 
-type PushedAppEvent = { third_party_event?: { id: string; client_id: string; inbox_item_target?: string; inbox_item_unread?: number } | null };
+type PushedAppEvent = { third_party_event?: { id: string; client_id: string; inbox_item_target?: string; inbox_item_unread?: number; inbox_item_row?: AgentInboxItemPushedRow } | null };
 
 /**
  * Messages about to be pushed to a managed daemon: each app event that is an
@@ -149,6 +152,11 @@ type PushedAppEvent = { third_party_event?: { id: string; client_id: string; inb
  * on its row) gets `third_party_event.inbox_item_target`; every other message,
  * and every event when inbox items are off, goes as it was. Never throws: on a
  * failure the events go without it (the daemon then lists them as before).
+ *
+ * RFC 081 §15.3 (#proj-apps:#101): where app_notification_wake_rules_v0 is
+ * on for the server too, an event with a title also gets
+ * `third_party_event.inbox_item_row` (appEventPushedRow), so the wake-up
+ * draws the Topic row `inbox check` lists. Older daemons ignore it.
  */
 export async function withInboxItemTargets<M extends PushedAppEvent>(
   messages: readonly M[],
@@ -168,21 +176,49 @@ export async function withInboxItemTargets<M extends PushedAppEvent>(
       clientId: thirdPartyAgentEvents.clientId,
       systemApp: thirdPartyAgentEvents.systemApp,
       objectRef: thirdPartyAgentEvents.objectRef,
+      summary: thirdPartyAgentEvents.summary,
+      title: thirdPartyAgentEvents.title,
+      titleTruncated: thirdPartyAgentEvents.titleTruncated,
+      objectTitle: thirdPartyAgentEvents.objectTitle,
+      objectTitleTruncated: thirdPartyAgentEvents.objectTitleTruncated,
+      objectState: thirdPartyAgentEvents.objectState,
+      wakeFollow: thirdPartyAgentEvents.wakeFollow,
     }).from(thirdPartyAgentEvents).where(and(eq(thirdPartyAgentEvents.agentId, agentId), inArray(thirdPartyAgentEvents.id, ids)));
     const byId = new Map(rows.map((row) => [row.id, row]));
     const unread = await unreadByItem(executor, agentId, launch, rows);
+    const topicRows = await pushedTopicRowsOn(serverId, agentId, rows);
     return messages.map((message) => {
       const event = message.third_party_event;
       const row = event ? byId.get(event.id) : undefined;
       const target = event && row ? appEventInboxItemTarget(row, event.client_id, launch) : null;
       if (!event || !target || !row) return message;
       const count = unread.get(itemKey(row));
-      return { ...message, third_party_event: { ...event, inbox_item_target: target, ...(count ? { inbox_item_unread: count } : {}) } };
+      const pushedRow = topicRows ? appEventPushedRow(row, topicRows.choiceCommands) : null;
+      return {
+        ...message,
+        third_party_event: {
+          ...event,
+          inbox_item_target: target,
+          ...(count ? { inbox_item_unread: count } : {}),
+          ...(pushedRow ? { inbox_item_row: pushedRow } : {}),
+        },
+      };
     });
   } catch (err) {
     console.warn("[AgentInboxItems] inbox item targets not added to a push", serializeErrorForLog(err));
     return [...messages];
   }
+}
+
+/**
+ * Whether the pushed events get their §15.3 row (the wake rules on for the
+ * server, and some event has a title), and whether it names the follow and
+ * mute commands (the agent's CLI has them). Null: none gets one.
+ */
+async function pushedTopicRowsOn(serverId: string, agentId: string, rows: readonly { title: string | null }[]): Promise<{ choiceCommands: boolean } | null> {
+  if (!rows.some((row) => row.title !== null)) return null;
+  if (!await appNotificationWakeRulesEnabled(serverId)) return null;
+  return { choiceCommands: await agentCliHasAppChoiceCommands(agentId) };
 }
 
 type ItemRow = { clientId: string | null; systemApp: string | null; objectRef: string | null };

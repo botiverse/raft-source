@@ -6,9 +6,11 @@ import { MessageListEndFade, ScrollArea, ThreadPanelBody } from "@botiverse/raft
 import { ThreadIcon } from "@botiverse/ricons";
 import { MessageListJumpPill } from "@botiverse/raft-ui/wip";
 import type { SyncScopeKey } from "@botiverse/raft-shared";
-import { END_FADE_ABOVE_COMPOSER } from "../../components/message/composerHost";
+import { COMPOSER_EXPANDED_LIST_STRIP_CLASS, END_FADE_ABOVE_COMPOSER } from "../../components/message/composerHost";
 import { MessageForwardContext } from "../../components/message/messageForwardContext";
 import { AgentTypingLine, END_FADE_UNDER_AGENT_TYPING_LINE_CLASS } from "../../components/message/AgentTypingLine";
+import type { WorkerConversationTarget } from "../../components/message/conversationWorkerState";
+import type { WorkerLineAgent } from "../../components/message/WorkerConversationLine";
 import type { Agent } from "../../store/agentStore";
 import type { Channel } from "../../store/channelStore";
 import type { Message } from "../../store/messageStore";
@@ -23,7 +25,7 @@ import { ConversationOutline } from "../conversation-outline/ConversationOutline
 import { OpenThreadContext } from "../../components/message/threadUnreadHold";
 import type { OpenThreadIdentity } from "../../components/message/threadUnreadHold";
 import EmptyState from "../../components/ui/EmptyState";
-import { SELECT_MODE_LIST_RESERVE_CLASS } from "../../components/message/SelectModeToolbar";
+import { SELECT_MODE_LIST_RESERVE_CLASS } from "../../components/message/selectModeHelpers";
 import { useSelectToHere } from "../../components/message/useSelectToHere";
 import { BottomJumpControls } from "../../components/message/BottomJumpControls";
 import MessageTimeline from "../../components/message/MessageTimeline";
@@ -84,6 +86,8 @@ export function ThreadPanelReplies({
   translationWindow,
   showComposer,
   typingChannelId,
+  workerConversation,
+  workerAgents,
   parentMessageId,
   showBottomButton,
   handleBottomButton,
@@ -137,6 +141,10 @@ export function ThreadPanelReplies({
   translationWindow: VisibleMessageWindowStore;
   showComposer: boolean;
   typingChannelId: string | null;
+  /** Worker v1: the conversation whose Worker lines show above the composer (a thread's, a task conversation's). */
+  workerConversation: WorkerConversationTarget | null;
+  /** The conversation's agents by id (the channel's members, another server's too): the Worker line names its agents from them. */
+  workerAgents: ReadonlyMap<string, WorkerLineAgent>;
   parentMessageId: string | null;
   showBottomButton: boolean;
   handleBottomButton: () => void | Promise<void>;
@@ -152,7 +160,8 @@ export function ThreadPanelReplies({
       ref={replyRegionRef}
       tabIndex={-1}
       aria-busy={loading || undefined}
-      className={`${threadContentLayerClassName} outline-none ${selectModeListEnd ? SELECT_MODE_LIST_RESERVE_CLASS : ""}`}
+      className={`${threadContentLayerClassName} outline-none ${COMPOSER_EXPANDED_LIST_STRIP_CLASS} ${selectModeListEnd ? SELECT_MODE_LIST_RESERVE_CLASS : ""}`}
+      data-composer-list-strip=""
     >
       <MessageForwardContext.Provider value={showForwardAction ? forwardSingleMessage : null}>
       <OpenThreadContext.Provider value={openThread}>
@@ -172,6 +181,7 @@ export function ThreadPanelReplies({
                 threadSummary={displayedParentThreadSummary}
                 linkedTask={displayedParentTask ?? (parentSourceTasks.length === 1 ? parentSourceTasks[0] : undefined)}
           linkedTasks={parentSourceTasks}
+          foldDoneTasks
                 previewSenderAgent={getPreviewSenderAgent(displayedParentMessageWithThreadId)}
                 previewSenderMember={getPreviewSenderMember(displayedParentMessageWithThreadId)}
                 mentionComposerChannelId={threadMentionComposerChannelId}
@@ -209,6 +219,7 @@ export function ThreadPanelReplies({
                 threadSummary={displayedParentThreadSummary}
                 linkedTask={displayedParentTask ?? (parentSourceTasks.length === 1 ? parentSourceTasks[0] : undefined)}
           linkedTasks={parentSourceTasks}
+          foldDoneTasks
                 previewSenderAgent={getPreviewSenderAgent(displayedParentMessageWithThreadId)}
                 previewSenderMember={getPreviewSenderMember(displayedParentMessageWithThreadId)}
                 mentionComposerChannelId={threadMentionComposerChannelId}
@@ -276,7 +287,7 @@ export function ThreadPanelReplies({
       {/* The list's bottom edge fades over the composer (raft-ui
           MessageListEndFade): a message scrolled under it softens instead of
           being cut. At the end of the list it lies over the list's empty end. */}
-      {showComposer ? <AgentTypingLine channelId={typingChannelId} parentMessageId={parentMessageId ?? null} /> : null}
+      {showComposer ? <AgentTypingLine channelId={typingChannelId} parentMessageId={parentMessageId ?? null} workerConversation={workerConversation} workerAgents={workerAgents} /> : null}
       {showComposer ? <MessageListEndFade className={`${END_FADE_ABOVE_COMPOSER} ${END_FADE_UNDER_AGENT_TYPING_LINE_CLASS}`} /> : null}
       {/* Always mounted, shown with `hidden`: WebKit restyles the whole
           timeline subtree when its parent's child list changes beside it,

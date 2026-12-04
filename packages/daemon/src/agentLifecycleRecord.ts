@@ -117,7 +117,8 @@ export class AgentLifecycleRecords<SpawnFailBackoff = unknown, FingerprintFence 
    * left here (as the fingerprint fence). Not part of the lifecycle snapshot.
    */
   private readonly runtimeErrorClassFences = new Map<string, RuntimeErrorClassFenceState>();
-  readonly activityClientSeqs = new Map<string, number>();
+  /** RFC 069 §8: the client sequence both agent hosts share (`AgentSessionState.activityClientSeqs`). */
+  readonly activityClientSeqs: Map<string, number>;
   /**
    * Reconciler step 10a/10b (`planExit`), in the store both agent hosts share
    * (`ExitStreaks`, planExit.ts; core.ts creates one and hands it to both):
@@ -138,13 +139,13 @@ export class AgentLifecycleRecords<SpawnFailBackoff = unknown, FingerprintFence 
    * replacement gave up on it. Lives outside the process so the count
    * survives the replacement; an explicit stop ends it. Not part of the
    * lifecycle snapshot; a daemon restart forgets it. The OAR host shares it
-   * (`OarAgentHostDeps.stalledReplacements`).
+   * (`OarAgentHostDeps.stalledReplacements`; both get it from `AgentSessionState`).
    */
-  readonly stalledReplacementStreaks = new StalledReplacementStreaks();
+  readonly stalledReplacementStreaks: StalledReplacementStreaks;
   /**
    * The provider-limit delivery backoff last armed per credential
    * (`ProviderLimitCredentialKey`), in the ledger both agent hosts share
-   * (providerLimitLedger.ts; the OAR host borrows this one). The live backoff
+   * (`ProviderLimitLedgerService.ledger`, providerLimitLedgerService.ts). The live backoff
    * is on each process; this copy outlives them so a replacement process (or
    * a wake with no process), and every other agent on the same shared
    * sign-in, still waits for the limit. Cleared on real model output on that
@@ -158,9 +159,15 @@ export class AgentLifecycleRecords<SpawnFailBackoff = unknown, FingerprintFence 
   private readonly startEpochs = new Map<string, number>();
   private readonly statusTransitions = new AgentStatusTransitionTrace();
 
-  constructor(providerLimits: ProviderLimitLedger = new ProviderLimitLedger(), exitStreaks: ExitStreaks = new ExitStreaks()) {
+  constructor(
+    providerLimits: ProviderLimitLedger = new ProviderLimitLedger(),
+    exitStreaks: ExitStreaks = new ExitStreaks(),
+    shared: { stalledReplacementStreaks?: StalledReplacementStreaks; activityClientSeqs?: Map<string, number> } = {},
+  ) {
     this.providerLimits = providerLimits;
     this.exitStreakStore = exitStreaks;
+    this.stalledReplacementStreaks = shared.stalledReplacementStreaks ?? new StalledReplacementStreaks();
+    this.activityClientSeqs = shared.activityClientSeqs ?? new Map<string, number>();
   }
 
   /** Reconciler step 10b: the exit streaks these records keep their crash and early-crash records in. */
@@ -325,8 +332,12 @@ export class AgentLifecycleRecords<SpawnFailBackoff = unknown, FingerprintFence 
    * deliveries only while `untilMs > nowMs`, and is kept elapsed for
    * PROVIDER_LIMIT_ATTEMPT_MEMORY_MS for its attempts (task #379).
    */
-  getProviderLimit(key: ProviderLimitCredentialKey, nowMs: number): ProviderLimitBackoffRecord | undefined {
-    return this.providerLimits.get(key, nowMs);
+  getProviderLimit(key: ProviderLimitCredentialKey, nowMs: number, pool?: string): ProviderLimitBackoffRecord | undefined {
+    return this.providerLimits.get(key, nowMs, pool);
+  }
+
+  getProviderLimits(key: ProviderLimitCredentialKey, nowMs: number): ProviderLimitBackoffRecord[] {
+    return this.providerLimits.getAll(key, nowMs);
   }
 
   hasProviderLimits(): boolean {
@@ -337,8 +348,8 @@ export class AgentLifecycleRecords<SpawnFailBackoff = unknown, FingerprintFence 
     this.providerLimits.set(key, record);
   }
 
-  deleteProviderLimit(key: ProviderLimitCredentialKey): boolean {
-    return this.providerLimits.delete(key);
+  deleteProviderLimit(key: ProviderLimitCredentialKey, pool?: string): boolean {
+    return this.providerLimits.delete(key, pool);
   }
 
   getSpawnFailBackoff(agentId: string): SpawnFailBackoff | undefined {

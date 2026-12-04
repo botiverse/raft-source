@@ -41,6 +41,7 @@ import { getDb } from "../db/index";
 import { servers } from "../db/schema";
 import { consumeAgentBootstrapToken, isAgentBootstrapSurfaceEnabled } from "../services/agentCredentialService";
 import { sendJsonServerError } from "./errorResponse";
+import { refuse } from "../lib/refusal";
 
 export const agentLoginRouter: RouterType = Router();
 
@@ -50,9 +51,9 @@ interface AgentLoginBody {
 
 agentLoginRouter.post("/login", async (req, res) => {
   if (!isAgentBootstrapSurfaceEnabled()) {
-    res.status(404).json({
-      error: "Self-hosted runner bootstrap is not enabled",
+    refuse(res, 404, {
       code: "self_hosted_runner_bootstrap_disabled",
+      error: "Self-hosted runner bootstrap is not enabled",
     });
     return;
   }
@@ -61,9 +62,9 @@ agentLoginRouter.post("/login", async (req, res) => {
   const rawToken =
     typeof body.bootstrapToken === "string" ? body.bootstrapToken.trim() : "";
   if (!rawToken) {
-    res.status(400).json({
-      error: "bootstrapToken is required",
+    refuse(res, 400, {
       code: "missing_bootstrap_token",
+      error: "bootstrapToken is required",
     });
     return;
   }

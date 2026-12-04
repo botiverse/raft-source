@@ -24,7 +24,7 @@ export const INBOX_REFRESH_TRIGGERS = [
   "activity_changed",
   /** `dm:new`: a new DM was opened with this person. */
   "dm_new",
-  /** Not a socket event: this tab's thread read-all was persisted (threadStore `clearThreadUnread`) while Activity is loaded. */
+  /** Not a socket event: this tab's read was persisted while Activity is loaded; the reload's `X-Raft-Fetch-Refused` says why it was not applied in place (#triage:#618). */
   "read_persisted",
   /** The list answered still behind the newest live message; re-read (task #86/#92). */
   "catch_up_retry",
@@ -53,11 +53,31 @@ export const INBOX_REFRESH_TRIGGERS = [
   /** `thread:updated` said the listed thread row missed replies: that row only. */
   "row_reply_gap",
   /**
+   * `thread:updated` for a thread not listed whose follow state this client
+   * does not know (`not_followed_follow_unknown`): its row is asked for rather
+   * than the list re-read; an empty answer means it is not the viewer's row.
+   */
+  "row_follow_unknown",
+  /**
+   * #triage:#632: `activity_done:updated` undone for a row the list does not
+   * show (the person undid its Done on another device, or here): that row is
+   * asked for (`?ids=`) and inserted from the answer; one that cannot be
+   * inserted re-reads the list (`not_listed`, with its refusal).
+   */
+  "row_undone",
+  /**
    * Not a row read: a row re-read's answer left out a row it asked for (the
    * route lists only rows that still qualify: access lost, archived, Done,
    * unfollowed elsewhere), so the list is re-read (`realtime_fallback`).
    */
   "row_missing",
+  /**
+   * Not a row read: a `row_follow_unknown` answer had the thread's row, which
+   * the loaded list does not show, so the list is re-read (`realtime_fallback`).
+   * Not sent since #triage:#618 (the row is inserted, or the list re-read as
+   * `row_follow_unknown` with its refusal); kept for older webs.
+   */
+  "row_follow_listed",
   /**
    * One live message in 20 applied in place with no re-read: its row is read
    * once after the usual delay (`X-Raft-Fetch-Reason: position_audit`) and the
@@ -71,6 +91,15 @@ export const INBOX_REFRESH_TRIGGERS = [
    * so a thread read here and dropped from it reloads it (#triage:#389).
    */
   "followed_not_listed",
+  /**
+   * `task:updated`: a task with a listed Activity row now waits on the reader
+   * and the row doesn't say so, or says an older hand-over (it went to
+   * someone else and back). Its `waiting` (shared taskWaitingOnYou.ts) is read
+   * only with the row: that one row is re-read (`?ids=`) where
+   * `inbox_row_position_v1` is on, else the list. Only where
+   * `task_waiting_on_you_v0` is on.
+   */
+  "task_waiting",
 ] as const;
 
 export type InboxRefreshTrigger = (typeof INBOX_REFRESH_TRIGGERS)[number];
@@ -82,6 +111,7 @@ export const INBOX_REFRESH_COALESCED_HEADER = "X-Raft-Fetch-Coalesced";
  * #244: why a live message (`message_new`) or thread reply (`thread_reply`)
  * could not patch its Activity row in place, so the web re-read the list. The
  * web sends one of these as `X-Raft-Fetch-Refused` with those two triggers
+ * and `dm_new` / `read_persisted` / `row_undone` (#triage:#618, #632: why the row was not inserted, or the read not applied in place)
  * only, decided by the request the trigger is from (the read's first); the
  * server records exactly these values, anything else as `other`, and nothing
  * when the header is absent (an older web, any other read). Enum values only.
@@ -97,8 +127,10 @@ export const INBOX_REFRESH_REFUSALS = [
   "no_seq",
   /** The message is not newer than the row (late or out of order). */
   "not_newer",
-  /** The row already shows this message, and its first patch did not skip the re-read (or this one counted). */
+  /** The row already shows this message, and its first patch did not skip the re-read; it reads nothing (#triage:#618). */
   "repeat",
+  /** The row already shows this message and this delivery counted it again (a late count): the re-read confirms the count (#triage:#618). */
+  "repeat_counted",
   /** The patch was complete, but `inbox_message_inplace_v1` is off for this server (`eligible_sent`). */
   "flag_off",
   /** The row's set of live messages counted since its last served answer is full. */
@@ -112,6 +144,51 @@ export const INBOX_REFRESH_REFUSALS = [
 export type InboxRefreshRefusal = (typeof INBOX_REFRESH_REFUSALS)[number];
 
 export const INBOX_REFRESH_REFUSED_HEADER = "X-Raft-Fetch-Refused";
+
+/**
+ * #244: why a `thread:updated` for a thread with no row in the loaded list
+ * (`not_listed`) did not insert the row (web inboxThreadInsert.ts), so the list
+ * was re-read; #triage:#618: also why a row re-read's row was not inserted
+ * (web inboxRowInsert.ts insertAnsweredRows: `dm_new`, `message_new`, `thread_reply`, `row_follow_unknown`). Sent as
+ * `X-Raft-Fetch-Refused-Detail` beside `X-Raft-Fetch-Refused: not_listed`; the server
+ * records exactly these values, anything else as `other`. Enum values only.
+ */
+export const INBOX_INSERT_REFUSALS = [
+  /** No live unread came with the reply. */
+  "no_live",
+  /** Replies may have been missed (the frame's count is not one past the entry's). */
+  "reply_gap",
+  /** The frame is another server's than the one on screen. */
+  "other_server",
+  /** `inbox_row_position_v1` is off for the server. */
+  "flag_off",
+  /** The list is not settled for an in-place change (a filter, facet, scope or search; loading; the saved page). */
+  "not_settled",
+  /** A list re-read is already asked for (its answer stands for the row). */
+  "read_pending",
+  /** A local Done or read holds the row, or it is marked unread. */
+  "row_held",
+  /** The thread is not followed here (an older web; a current one says why it may still be listed, below). */
+  "not_followed",
+  /**
+   * Not followed here, but the reply may still list the thread for this person,
+   * so the unfollowed-thread skip kept the re-read; the suffix is the reason
+   * (web inboxUnfollowedThreadReply.ts UnfollowedListingCause).
+   */
+  "not_followed_follow_unknown", "not_followed_followed", "not_followed_joint", "not_followed_system",
+  "not_followed_own_reply", "not_followed_mentioned", "not_followed_dm_participant", "not_followed_parent_unknown",
+  "not_followed_authored", "not_followed_overlay",
+  /** The row sorts below the loaded window and more rows follow. */
+  "below_window",
+  /** The row can't be built from the frame (web inboxInsertedThreadRow.ts ThreadInsertRefusal). */
+  "row_no_reply", "row_no_seq", "row_not_thread", "row_joint", "row_not_followed", "row_followed_mismatch",
+  "row_parent_history", "row_parent_unknown", "row_own_mentions", "row_system", "row_loaded", "row_unjudged",
+  "row_no_position", "row_not_newer", "row_unread_unknown", "row_mention_unknown", "row_reply_gap",
+] as const;
+
+export type InboxInsertRefusal = (typeof INBOX_INSERT_REFUSALS)[number];
+
+export const INBOX_REFRESH_REFUSED_DETAIL_HEADER = "X-Raft-Fetch-Refused-Detail";
 
 /**
  * Which read source answered `GET /api/channels/inbox`: `risingwave` (the

@@ -10,6 +10,8 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import {
   ACTIVITY_CHANGED_EVENT,
+  ACTIVITY_CLIENT_REQUEST_ID_HEADER,
+  ACTIVITY_DONE_UPDATED_EVENT,
   artifactWebPaths,
   asArtifactCommentId,
   asArtifactId,
@@ -65,10 +67,10 @@ function memoryR2(): ArtifactR2Store {
 type Who = { token: string; serverId: string };
 type Reply = { status: number; body: any; text: string };
 
-async function call(app: { baseUrl: string }, method: string, path: string, who: Who, body?: unknown): Promise<Reply> {
+async function call(app: { baseUrl: string }, method: string, path: string, who: Who, body?: unknown, extraHeaders: Record<string, string> = {}): Promise<Reply> {
   const res = await fetch(`${app.baseUrl}${path}`, {
     method,
-    headers: { Authorization: `Bearer ${who.token}`, "X-Server-Id": who.serverId, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+    headers: { Authorization: `Bearer ${who.token}`, "X-Server-Id": who.serverId, ...(body === undefined ? {} : { "Content-Type": "application/json" }), ...extraHeaders },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const text = await res.text();
@@ -190,7 +192,7 @@ test("a mention, a comment on what one follows and a new version each give the p
   assert.deepEqual(row.latestEvent.actor, { type: "user", id: world.owner.id, name: world.owner.name });
   assert.equal(row.unreadCount, 1);
   assert.equal(row.hasMention, true);
-  assert.equal(row.isFollowing, false);
+  assert.equal(row.isFollowing, true);
   assert.deepEqual(row.home, { kind: "channel", label: world.room.name, channelId: world.room.id });
   assert.deepEqual(row.target, { version: 1, comment: first });
   assert.equal(row.preview?.text, `look @${world.reader.name} at this`);
@@ -203,7 +205,8 @@ test("a mention, a comment on what one follows and a new version each give the p
   const agentRows = await getDb().select().from(objectInboxStates).where(eq(objectInboxStates.userId, world.agentA.id));
   assert.equal(agentRows.length, 0, "agent recipients never get Activity rows");
 
-  // (b) a comment on an Artifact the reader follows.
+  // (b) unfollowing then starting to follow again reads everything up to now, and a later comment arrives under `following`.
+  assert.equal((await call(app, "DELETE", artifactWebPaths.subscription(world.page), world.who.reader)).status, 200);
   assert.equal((await call(app, "PUT", artifactWebPaths.subscription(world.page), world.who.reader)).status, 200);
   row = objectRows((await inbox(app, world.who.reader)).body)[0]!;
   assert.equal(row.unreadCount, 0, "starting to follow reads everything up to now (v1 and the mention)");
@@ -333,7 +336,7 @@ test("the existing counts never include object rows; the new ones agree with the
   const before = (await inbox(app, world.who.reader)).body;
   const beforeEntry = await summaryEntry(app, world.who.reader);
   await comment(app, world, world.who.owner, [mention(world.reader), text(" one")]);
-  await call(app, "PUT", artifactWebPaths.subscription(world.page), world.who.reader);
+  await call(app, "POST", objectActivityWebPaths.read(), world.who.reader, { kind: "artifact", objectId: world.page });
   await comment(app, world, world.who.owner, [text("two")]);
   const after = (await inbox(app, world.who.reader)).body;
   for (const field of ["totalCount", "totalUnreadCount", "activeUnreadCount"]) assert.equal(after[field], before[field], field);
@@ -341,7 +344,7 @@ test("the existing counts never include object rows; the new ones agree with the
   assert.equal(afterEntry.activityUnreadCount, beforeEntry.activityUnreadCount);
   assert.equal(afterEntry.unreadCount, beforeEntry.unreadCount);
   assert.equal(await assertAgree(app, world.who.reader), 1);
-  assert.equal(objectRows(after)[0]!.unreadCount, 1, "the comment since following (which read the mention)");
+  assert.equal(objectRows(after)[0]!.unreadCount, 1, "the comment after reading the mention (which auto-followed)");
 });
 
 test("objectMentionUnreadCount counts the unread rows the Mentions filter lists, with mixed reasons, whatever the filter", async ({ app, seed }) => {
@@ -584,14 +587,46 @@ test("the badge reads only core's rows: no app hook, the same queries however ma
 
 test("activity:changed reaches the people an event is for, after the commit", async ({ app, seed }) => {
   const world = await seedWorld(seed, app);
-  const frames: Array<{ room: string; event: string; payload: ActivityChangedEvent }> = [];
-  setActivityRealtimeIO({ to: (room: string) => ({ emit: (event: string, payload: ActivityChangedEvent) => { frames.push({ room, event, payload }); return true; } }) } as never);
+  const frames: Array<{ room: string; event: string; payload: unknown }> = [];
+  setActivityRealtimeIO({ to: (room: string) => ({ emit: (event: string, payload: unknown) => { frames.push({ room, event, payload }); return true; } }) } as never);
   try {
     await comment(app, world, world.who.owner, [mention(world.reader), text(" ping")]);
-    assert.deepEqual(frames, [{ room: `user:${world.reader.id}`, event: ACTIVITY_CHANGED_EVENT, payload: { serverId: world.server.id, source: "object" } }]);
+    assert.deepEqual(frames, [{ room: `user:${world.reader.id}`, event: ACTIVITY_CHANGED_EVENT, payload: { serverId: world.server.id, source: "object", cause: "event" } }]);
     frames.length = 0;
-    await call(app, "POST", objectActivityWebPaths.done(), world.who.reader, { kind: "artifact", objectId: world.page });
-    assert.deepEqual(frames.map((frame) => frame.room), [`user:${world.reader.id}`], "the person's own Done, for their other clients");
+    const [row] = objectRows((await inbox(app, world.who.reader)).body);
+    const position = row!.doneFrontierSeq;
+    await call(app, "POST", objectActivityWebPaths.done(), world.who.reader, { kind: "artifact", objectId: world.page, throughSeq: position }, { [ACTIVITY_CLIENT_REQUEST_ID_HEADER]: "web-req-645" });
+    // The person's own Done, for their other clients: the list ping (#645: naming the row and the write's request id), and the row by name (#triage:#632).
+    assert.deepEqual(frames, [
+      { room: `user:${world.reader.id}`, event: ACTIVITY_CHANGED_EVENT, payload: { serverId: world.server.id, source: "object", cause: "done", object: { objectKind: "artifact", objectId: world.page }, requestId: "web-req-645" } },
+      { room: `user:${world.reader.id}`, event: ACTIVITY_DONE_UPDATED_EVENT, payload: { serverId: world.server.id, rowKind: "object", rowId: world.page, objectKind: "artifact", done: true, position } },
+    ]);
+    frames.length = 0;
+    // No request id, or an unusable one: none is echoed (#645).
+    await call(app, "POST", objectActivityWebPaths.undone(), world.who.reader, { kind: "artifact", objectId: world.page }, { [ACTIVITY_CLIENT_REQUEST_ID_HEADER]: "not ok!" });
+    assert.deepEqual(frames.map((frame) => [frame.event, frame.payload]), [
+      [ACTIVITY_CHANGED_EVENT, { serverId: world.server.id, source: "object", cause: "undone", object: { objectKind: "artifact", objectId: world.page } }],
+      [ACTIVITY_DONE_UPDATED_EVENT, { serverId: world.server.id, rowKind: "object", rowId: world.page, objectKind: "artifact", done: false, position: null }],
+    ]);
+  } finally {
+    setActivityRealtimeIO((app as unknown as { app: { get(key: string): never } }).app.get("io"));
+  }
+});
+
+test("#645: a read of an object row and mark all read say so on activity:changed, with the write's request id", async ({ app, seed }) => {
+  const world = await seedWorld(seed, app);
+  await comment(app, world, world.who.owner, [mention(world.reader), text(" one")]);
+  const frames: Array<{ room: string; event: string; payload: unknown }> = [];
+  setActivityRealtimeIO({ to: (room: string) => ({ emit: (event: string, payload: unknown) => { frames.push({ room, event, payload }); return true; } }) } as never);
+  try {
+    const [row] = objectRows((await inbox(app, world.who.reader)).body);
+    assert.equal((await call(app, "POST", objectActivityWebPaths.read(), world.who.reader, { kind: "artifact", objectId: world.page, throughSeq: row!.doneFrontierSeq }, { [ACTIVITY_CLIENT_REQUEST_ID_HEADER]: "web-read-645" })).status, 200);
+    assert.deepEqual(frames, [{ room: `user:${world.reader.id}`, event: ACTIVITY_CHANGED_EVENT, payload: { serverId: world.server.id, source: "object", cause: "read", object: { objectKind: "artifact", objectId: world.page }, requestId: "web-read-645" } }]);
+    frames.length = 0;
+    await comment(app, world, world.who.owner, [mention(world.reader), text(" two")]);
+    frames.length = 0;
+    assert.equal((await call(app, "POST", "/api/channels/inbox/read-all", world.who.reader, undefined, { [ACTIVITY_CLIENT_REQUEST_ID_HEADER]: "web-all-645" })).status, 200);
+    assert.deepEqual(frames.filter((frame) => frame.event === ACTIVITY_CHANGED_EVENT), [{ room: `user:${world.reader.id}`, event: ACTIVITY_CHANGED_EVENT, payload: { serverId: world.server.id, source: "object", cause: "read_all", requestId: "web-all-645" } }]);
   } finally {
     setActivityRealtimeIO((app as unknown as { app: { get(key: string): never } }).app.get("io"));
   }
@@ -790,7 +825,7 @@ test("DELETE /api/artifacts/:id: the Artifact leaves Activity with its delete, t
   try {
     const deleted = await call(app, "DELETE", artifactWebPaths.artifact(world.page), world.who.owner);
     assert.equal(deleted.status, 204, deleted.text);
-    assert.deepEqual(frames, [{ room: `user:${world.reader.id}`, payload: { serverId: world.server.id, source: "object" } }]);
+    assert.deepEqual(frames, [{ room: `user:${world.reader.id}`, payload: { serverId: world.server.id, source: "object", cause: "forgotten" } }]);
   } finally {
     setActivityRealtimeIO((app as unknown as { app: { get(key: string): never } }).app.get("io"));
   }
@@ -983,7 +1018,8 @@ test("a row whose newest event is a comment by someone else shows that comment's
 test("a row says how many new versions and comments it has, by the unread rule: following, both; not following, the comments that mention the person; zeros once read (#81)", async ({ app, seed }) => {
   const world = await seedWorld(seed, app);
   const rowOf = async () => objectRows((await inbox(app, world.who.reader)).body)[0]!;
-  // Not following: only comments that mention the reader count, as comments; versions never.
+  // Not following (explicitly unfollowed first, so the mention does not auto-follow): only comments that mention the reader count, as comments; versions never.
+  assert.equal((await call(app, "DELETE", artifactWebPaths.subscription(world.page), world.who.reader)).status, 200);
   await comment(app, world, world.who.owner, [mention(world.reader), text(" one")]);
   await comment(app, world, world.who.owner, [text("not for you")]);
   let row = await rowOf();

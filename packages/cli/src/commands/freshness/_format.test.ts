@@ -162,14 +162,14 @@ test("the push budget: worst-case holds stay within 2000 code points before the 
   for (const senderLength of [40, 120]) {
     const out = hold(senderLength);
     expect(Array.from(pushed(out)).length).toBeLessThanOrEqual(2000);
-    expect(out.match(/\n  │ @s+ 09:00  字/g)?.length ?? 0).toBeGreaterThanOrEqual(3);
+    expect(out.match(/\n  │ @s+ 10-15 09:00Z  字/g)?.length ?? 0).toBeGreaterThanOrEqual(3);
     expect(out).toContain(`Equivalent: raft channel info "#${"n".repeat(80)}"`);
   }
   // Shrinking the card was enough here: the thread start stays.
   expect(hold(40)).toContain("┌ Thread start");
   // With longer handles it was not: the thread start gave way, the latest three did not.
   expect(hold(120)).not.toContain("┌ Thread start");
-  expect(hold(120).match(/\n  │ @s+ 09:00  字/g)?.length).toBe(3);
+  expect(hold(120).match(/\n  │ @s+ 10-15 09:00Z  字/g)?.length).toBe(3);
 });
 
 test("the push budget for a DM thread hold with a long peer card", () => {
@@ -187,5 +187,5 @@ test("the push budget for a DM thread hold with a long peer card", () => {
   );
   expect(Array.from(out.slice(0, out.indexOf("\n\nAfter reviewing"))).length).toBeLessThanOrEqual(2000);
   expect(out).toContain(`Equivalent: raft user info @${"p".repeat(32)}`);
-  expect(out.match(/\n  │ @s+ 09:00  字/g)?.length ?? 0).toBeGreaterThanOrEqual(3);
+  expect(out.match(/\n  │ @s+ 10-15 09:00Z  字/g)?.length ?? 0).toBeGreaterThanOrEqual(3);
 });

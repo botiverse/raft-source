@@ -5,7 +5,7 @@
 // where the person's "Share usage data" and the workspace allow it.
 import type { ArtifactCommentAnchor, ArtifactViewerData, ProductEventProperties } from "@botiverse/raft-shared";
 
-import { getProductEventServerId, trackEvent } from "../../analytics/track";
+import { getProductEventServerId, hostMobileEventSource, trackEvent } from "../../analytics/track";
 
 /**
  * The server an event that follows a request belongs to: the one current
@@ -17,8 +17,22 @@ export const eventServer = (): { serverId?: string } => ({ serverId: getProductE
 export type ArtifactOpenSource = ProductEventProperties<"artifact_opened">["source"];
 export type ArtifactViewerSurface = ProductEventProperties<"artifact_opened">["surface"];
 export type ArtifactViewerAction = ProductEventProperties<"artifact_viewer_action">["action"];
+export type ArtifactPhoneTalkAction = ProductEventProperties<"artifact_phone_talk">["action"];
+export type ArtifactPhoneTalkSurface = ProductEventProperties<"artifact_phone_talk">["surface"];
+export type ArtifactPhoneStatusAction = ProductEventProperties<"artifact_phone_status">["action"];
+export type ArtifactPhoneStatusState = ProductEventProperties<"artifact_phone_status">["state"];
 type CommentAnchor = ProductEventProperties<"artifact_comment_posted">["anchor"];
 type FramedKind = ProductEventProperties<"artifact_frame_loaded">["kind"];
+
+/**
+ * Where a viewer is, for `artifact_opened`: Raft Desktop's Artifact mini window (its own object window, expanded there
+ * too) is `window`, ahead of the layout it is drawn with; then a phone's full screen, maximized, or the side card.
+ */
+export function artifactViewerSurface(at: { inWindow: boolean; phone: boolean; expanded: boolean }): ArtifactViewerSurface {
+  if (at.inWindow) return "window";
+  if (at.phone) return "phone";
+  return at.expanded ? "maximized" : "side";
+}
 
 /** The viewer has loaded an Artifact, opened from `source`. */
 /** The last opening `artifact_opened` reported (the side card's `openedAt`). */
@@ -101,4 +115,46 @@ export function frameDurationBucket(ms: number): ProductEventProperties<"artifac
 
 export function trackArtifactFrameLoaded(input: { result: ProductEventProperties<"artifact_frame_loaded">["result"]; kind: FramedKind; durationMs: number }): void {
   trackEvent("artifact_frame_loaded", { result: input.result, kind: input.kind, duration_bucket: frameDurationBucket(input.durationMs) });
+}
+
+const MAX_PHONE_TALK_SECONDS = 86_400;
+
+/**
+ * When running inside the mobile App WebView (`shell=host`), attribute
+ * `APP_CLIENTS` phone Artifact events to the native `ios` / `android` source
+ * so ingest splits iOS App vs Android App vs mobile browser (#proj-mobile:#377).
+ */
+export function phoneHostEventSource(): "ios" | "android" | undefined {
+  return hostMobileEventSource();
+}
+
+export function trackArtifactPhoneTalk(
+  input: { action: ArtifactPhoneTalkAction; surface: ArtifactPhoneTalkSurface; secondsSinceOpen?: number },
+  at?: { serverId?: string },
+): void {
+  const source = phoneHostEventSource();
+  const seconds = input.action === "sent" && input.secondsSinceOpen !== undefined && Number.isFinite(input.secondsSinceOpen)
+    ? Math.min(MAX_PHONE_TALK_SECONDS, Math.max(0, Math.round(input.secondsSinceOpen)))
+    : undefined;
+  trackEvent(
+    "artifact_phone_talk",
+    {
+      action: input.action,
+      surface: input.surface,
+      ...(seconds !== undefined ? { seconds_since_open: seconds } : {}),
+    },
+    { ...at, ...(source ? { source } : {}) },
+  );
+}
+
+export function trackArtifactPhoneStatus(
+  input: { action: ArtifactPhoneStatusAction; state: ArtifactPhoneStatusState },
+  at?: { serverId?: string },
+): void {
+  const source = phoneHostEventSource();
+  trackEvent(
+    "artifact_phone_status",
+    { action: input.action, state: input.state },
+    { ...at, ...(source ? { source } : {}) },
+  );
 }

@@ -10,6 +10,7 @@ import type { ArtifactActivityRowParts } from "../../apps/artifacts";
 import { IconTile, InboxItemBody, InboxItemContent, InboxItemHeading, InboxItemHoverTarget, InboxItemLeading, InboxItemMarks, InboxItemSender, InboxItemTitle, InboxItemTrigger, InboxItem as RaftInboxItem, SidebarItemCount, SidebarItemIndicator } from "@botiverse/raft-ui";
 import { InboxItemLine } from "@botiverse/raft-ui/wip";
 import { useAgentStore } from "../../store/agentStore";
+import { useLoungeTitleForChannel } from "../../components/agent/agentLounge";
 import { useAuthStore } from "../../store/authStore";
 import { useServerStore } from "../../store/serverStore";
 import { resolveMessageSenderMemberFromList } from "../../utils/messageSenderMember";
@@ -23,8 +24,10 @@ import { useOverflowTitle } from "../../hooks/useOverflowTitle";
 import { ROW_SWIPE_ACTION_ATTR, ROW_SWIPE_BUTTON_WIDTH, useRowSwipe } from "../../hooks/useRowSwipe";
 import { ActivityRowTime } from "./ActivityRowTime";
 import { InboxRowDone } from "./InboxRowDone";
+import { trackActivityAction } from "../../analytics/entries";
 import { SWIPE_DONE_BUTTON_CLASS, SWIPE_LAYER_CLASS, SWIPE_ROW_CLASS, UNREAD_BODY_CLASS, activityMentionsOnly, itemKey, useMergedRowRef } from "./inboxRowShared";
 import type { RowSwipeProps } from "./inboxRowShared";
+import { LONG_PRESS_OWNER_PROPS } from "../../lib/longPressOwner";
 
 // An object row's line (ObjectInboxRow), one flex line whose pieces truncate
 // each on their own, in this order as it narrows: where the object lives
@@ -111,7 +114,9 @@ function ObjectInboxRowImpl({ item, filter, onOpen, onDone, swipe: rowSwipe, onC
   const actorName = actorAgent?.displayName ?? actorAgent?.name ?? actorMember?.displayName ?? actorMember?.name
     ?? actorFallback?.displayName ?? actorFallback?.name ?? actor.name;
   const parts = objectRowParts(item, actorName, intl);
-  const home = objectRowHome(item);
+  // An object in an agent's Lounge names the Lounge after its agent, not by its reserved slug.
+  const loungeHome = useLoungeTitleForChannel(item.home.kind === "channel" ? item.home.channelId : null);
+  const home = loungeHome ?? objectRowHome(item);
   const target = useMemo(() => artifactActivityTarget(item), [item]);
   const intent = useArtifactOpenIntent(target, item.summary);
   const actorAvatar = actor.type === "agent" ? (
@@ -129,7 +134,11 @@ function ObjectInboxRowImpl({ item, filter, onOpen, onDone, swipe: rowSwipe, onC
   const titleId = useId();
   const bodyId = useId();
   const timeId = useId();
-  const handleLongPress = useCallback((coords: LongPressCoords) => onLongPress(coords, item), [item, onLongPress]);
+  // The row's menu opening (activity_action_selected open_menu, row_menu): a long press or a right-click.
+  const handleLongPress = useCallback((coords: LongPressCoords) => {
+    trackActivityAction("open_menu", "row_menu");
+    onLongPress(coords, item);
+  }, [item, onLongPress]);
   const longPress = useLongPress(handleLongPress);
   const longPressSuppressClickRef = longPress.suppressClickRef;
   const { onTouchStart: handleTouchStart, onTouchMove: handleTouchMove, onTouchEnd: handleTouchEnd, onTouchCancel: handleTouchCancel } = longPress;
@@ -139,7 +148,7 @@ function ObjectInboxRowImpl({ item, filter, onOpen, onDone, swipe: rowSwipe, onC
       longPressSuppressClickRef.current = false;
       return;
     }
-    // Raft Desktop's Artifact windows (#337 PR3): a Cmd/Ctrl-click opens it in another window; the row stays as it is.
+    // Raft Desktop's Artifact windows (#337 PR3, #367): a Cmd/Ctrl-click opens/raises its window; the row stays as it is.
     if ("button" in event && openActivityRowInAnotherWindow(event, item, miniWindows)) return;
     onOpen(event, item);
   }, [item, longPressSuppressClickRef, onOpen, miniWindows]);
@@ -148,7 +157,11 @@ function ObjectInboxRowImpl({ item, filter, onOpen, onDone, swipe: rowSwipe, onC
     event.preventDefault();
     onOpen(event, item);
   }, [item, onOpen]);
-  const handleContextMenu = useCallback((event: React.MouseEvent) => onContextMenu(event, item), [item, onContextMenu]);
+  const handleContextMenu = useCallback((event: React.MouseEvent) => {
+    // Android Chrome also fires contextmenu after a long press that already opened (and recorded) the menu.
+    if (!longPressSuppressClickRef.current) trackActivityAction("open_menu", "row_menu");
+    onContextMenu(event, item);
+  }, [item, longPressSuppressClickRef, onContextMenu]);
   const handleDone = useCallback(() => onDone(item), [item, onDone]);
   // A phone: Done is its one swipe button, as a conversation row's outer one.
   // No right swipe: an object row can be read but not marked unread again
@@ -184,6 +197,8 @@ function ObjectInboxRowImpl({ item, filter, onOpen, onDone, swipe: rowSwipe, onC
       onTouchMove={handleTouchMove}
       onTouchEnd={handleTouchEnd}
       onTouchCancel={handleTouchCancel}
+      // The hold is the row's menu: the tooltips inside leave it alone (DS Tooltip › Touch screens).
+      {...LONG_PRESS_OWNER_PROPS}
       {...(swipeEnabled ? swipe.handlers : {})}
       {...(rowSwipe?.open ? dismissLayerProps : {})}
       density="compact"

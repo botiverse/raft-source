@@ -24,7 +24,12 @@ describe("bin/raft-perf.mjs", () => {
       expect(diagHelp).toMatch(/--jsonl/);
       expect(diagHelp).toMatch(/--save-trace-gz/);
 
-      for (const cmd of ["diagnose-backfill", "input", "resize", "soak"]) {
+      const desktopUpdateHelp = execFileSync(process.execPath, [BIN, "desktop-update", "--help"], { cwd, encoding: "utf8" });
+      expect(desktopUpdateHelp).toMatch(/--trace-startup/);
+      expect(desktopUpdateHelp).toMatch(/--capture-os-log/);
+      expect(desktopUpdateHelp).toMatch(/--cpu-prof/);
+
+      for (const cmd of ["diagnose-backfill", "desktop", "input", "paginate", "resize", "soak"]) {
         const out = execFileSync(process.execPath, [BIN, cmd, "--help"], { cwd, encoding: "utf8" });
         expect(out).toMatch(new RegExp(`raft-perf ${cmd}`));
       }
@@ -45,7 +50,7 @@ describe("bin/raft-perf.mjs", () => {
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   it("exits 2 on an unknown command", () => {
     let status = 0;

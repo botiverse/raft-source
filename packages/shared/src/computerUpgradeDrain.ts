@@ -24,6 +24,14 @@ export const DAEMON_CAPABILITY_COMPUTER_UPGRADE_DRAIN_V1 = "computer:upgrade-dra
  */
 export const COMPUTER_UPGRADE_DRAIN_MAX_DEADLINE_MS = 10 * 60_000;
 
+/**
+ * What the Server asks for: a few seconds for agents to finish, then the
+ * upgrade goes ahead and interrupts turns still running (tygg 11-21,
+ * #proj-raft-computer msg=9feff852: upgrade at once, no long wait). Below the
+ * daemon's cap, so Computers already released need no change.
+ */
+export const COMPUTER_UPGRADE_DRAIN_REQUEST_MS = 10_000;
+
 /** `computer:upgrade.drain`: wait at most this long for quiet agents before the installer runs. */
 export interface ComputerUpgradeDrainRequest {
   deadlineMs: number;

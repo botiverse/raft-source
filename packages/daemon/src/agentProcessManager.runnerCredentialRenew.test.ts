@@ -17,6 +17,7 @@ import {
 } from "./runnerCredentialRenewal";
 import { promptConfig } from "./testing/promptFixture";
 import { drainAgentManagerForTests } from "./testing/agentManagerTeardown";
+import { sessionStateOf } from "./testing/agentSessionState";
 
 const SERVER = "https://renew-legacy.example.com";
 const AGENT = "agent-legacy";
@@ -63,7 +64,7 @@ test("legacy host: a minted expiring credential is tracked, renewed, and its lau
     recordEvent: () => {},
   });
   try {
-    const spawnConfig = await manager.buildSpawnConfig(AGENT, promptConfig({ serverUrl: SERVER, agentCredentialKey: null, agentCredentialId: null }));
+    const spawnConfig = await sessionStateOf(manager).buildSpawnConfig(AGENT, promptConfig({ serverUrl: SERVER, agentCredentialKey: null, agentCredentialId: null }));
     assert.equal(spawnConfig.agentCredentialKey, "sk_agent_legacy_first");
     assert.equal(spawnConfig.agentCredentialId, "cred-first");
     assert.equal(spawnConfig.agentCredentialExpiresAt, expiresAt, "the expiry is stored with the credential");

@@ -1,4 +1,4 @@
-import { Button, Checkbox, Input, Textarea } from "@botiverse/raft-ui";
+import { Button, Checkbox, Input, Text, Textarea, helperText } from "@botiverse/raft-ui";
 import { Plus } from "lucide-react";
 import { useCallback } from "react";
 import type { ChangeEvent } from "react";
@@ -33,10 +33,15 @@ export function SsoSamlFields({ form, disabled, savedCertificates, onChange }: {
   const handleAddCertificate = useCallback(() => onChange({ idpCertificates: [...form.idpCertificates, ""] }), [form.idpCertificates, onChange]);
   const handleRemoveCertificate = useCallback(() => onChange({ idpCertificates: form.idpCertificates.slice(0, 1) }), [form.idpCertificates, onChange]);
 
-  const certificateNote = (pem: string) => {
-    const saved = savedCertificates.find((certificate) => certificate.pem.trim() === pem.trim());
-    if (!saved) return undefined;
-    if (!saved.readable) return formatMessage({ id: "settings.sso.samlCertificateUnreadable" });
+  const savedCertificate = (pem: string) => savedCertificates.find((certificate) => certificate.pem.trim() === pem.trim());
+  // A saved certificate Raft can't read says how to fix it (helper text, recovery).
+  const certificateHint = (pem: string) => savedCertificate(pem)?.readable === false
+    ? helperText(formatMessage({ id: "settings.sso.samlCertificateUnreadable" }), { why: "recovery", about: "SAML certificate" })
+    : undefined;
+  // A readable one's subject and expiry are data about it, under the field.
+  const certificateDetails = (pem: string) => {
+    const saved = savedCertificate(pem);
+    if (!saved?.readable) return null;
     return formatMessage(
       { id: "settings.sso.samlCertificateDetails" },
       { subject: saved.subject ?? "", notAfter: formatShortDateTime(saved.notAfter) },
@@ -75,7 +80,7 @@ export function SsoSamlFields({ form, disabled, savedCertificates, onChange }: {
           label={index === 0
             ? formatMessage({ id: "settings.sso.samlCertificate" })
             : formatMessage({ id: "settings.sso.samlSecondCertificate" })}
-          hint={certificateNote(pem) ?? (index === 0 ? formatMessage({ id: "settings.sso.samlCertificateHint" }) : undefined)}
+          hint={certificateHint(pem)}
           size="compact"
           htmlFor={`sso-saml-certificate-${index}`}
           labelAction={index > 0 && !disabled ? (
@@ -95,6 +100,7 @@ export function SsoSamlFields({ form, disabled, savedCertificates, onChange }: {
             spellCheck={false}
             className="resize-y font-mono"
           />
+          {certificateDetails(pem) ? <Text.Sans size="small" variant="note">{certificateDetails(pem)}</Text.Sans> : null}
         </FormField>
       ))}
       {!disabled && form.idpCertificates.length < SSO_MAX_CERTIFICATES && (

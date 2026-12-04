@@ -93,8 +93,8 @@ function makeDb(options: {
           }) }) }) };
         },
         update() {
-          // The family's scope, read by the statement that marks it active (familyScope).
-          const rows = [{ scope: "full", revokedAt: null, retiredAt: null }];
+          // The family's scope & immutable issuedClientPlatform, read by familyRotationMeta.
+          const rows = [{ scope: "full", issuedClientPlatform: null, revokedAt: null, retiredAt: null }];
           return { set: () => ({ where: () => ({ returning: async () => rows }) }) };
         },
         delete(table: unknown) {

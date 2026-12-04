@@ -60,6 +60,7 @@ import { closeDeviceSessionKeys } from "./deviceSessionKeys";
 import { newAuditOperationId, recordIntegrationAuditEvent } from "./integrationAuditService";
 import { clearAuthCache, generateMachineKeyMaterial } from "./machineService";
 import type { SecurityRevokeTally } from "./securityRevokeNotice";
+import { liveWebSessionIssuedAgentCredentials, liveWebSessionIssuedComputers, liveWebSessionIssuedMachines } from "./securityRevokeSelection";
 
 export const WEB_SESSION_REVOKED_REASON = "web_session_revoked";
 
@@ -108,11 +109,7 @@ export async function revokeWhatRevokedWebSessionsIssued(
 
   // Computers: each in its own transaction, re-checked under its row lock (an
   // adoption may have rotated the key to another session since the read).
-  const liveComputers = await db
-    .select({ computerId: computers.id, familyId: sessionFamilies.id, userId: sessionFamilies.userId, serverId: computers.serverId })
-    .from(computers)
-    .innerJoin(sessionFamilies, eq(sessionFamilies.id, computers.keyIssuedByWebSessionFamilyId))
-    .where(and(isNull(computers.revokedAt), revokedFamilyInScope(scope)));
+  const liveComputers = await liveWebSessionIssuedComputers(db, revokedFamilyInScope(scope));
   let revokedComputers = 0;
   for (const live of liveComputers) {
     try {
@@ -125,7 +122,7 @@ export async function revokeWhatRevokedWebSessionsIssued(
         if (!still) return null;
         return revokeComputerKeyInTransaction(tx, {
           computerId: live.computerId,
-          by: { via: "web_session_revoked", trigger },
+          by: { via: "web_session_revoked", trigger, sessionUserId: live.userId },
           now,
           operationId,
         });
@@ -144,12 +141,7 @@ export async function revokeWhatRevokedWebSessionsIssued(
   // Legacy machines whose sk_machine_* key is still live: not adopted into a
   // Computer (adoption kills the legacy key, and the machine's runner
   // credentials are then the Computer's).
-  const noComputer = notExists(db.select({ id: computers.id }).from(computers).where(eq(computers.machineId, machines.id)));
-  const liveMachines = await db
-    .select({ machineId: machines.id, familyId: sessionFamilies.id, issuerUserId: sessionFamilies.userId })
-    .from(machines)
-    .innerJoin(sessionFamilies, eq(sessionFamilies.id, machines.keyIssuedByWebSessionFamilyId))
-    .where(and(isNull(machines.legacyKeyMigratedAt), noComputer, revokedFamilyInScope(scope)));
+  const liveMachines = await liveWebSessionIssuedMachines(db, revokedFamilyInScope(scope));
   let revokedMachines = 0;
   for (const live of liveMachines) {
     try {
@@ -214,11 +206,7 @@ export async function revokeWhatRevokedWebSessionsIssued(
   let revokedCredentials = 0;
   try {
     const credentials = await db.transaction(async (tx) => {
-      const live = await tx
-        .select({ credentialId: agentCredentials.id, userId: sessionFamilies.userId })
-        .from(agentCredentials)
-        .innerJoin(sessionFamilies, eq(sessionFamilies.id, agentCredentials.issuedByWebSessionFamilyId))
-        .where(and(isNull(agentCredentials.revokedAt), revokedFamilyInScope(scope)));
+      const live = await liveWebSessionIssuedAgentCredentials(tx, revokedFamilyInScope(scope));
       if (live.length === 0) return [];
       const personOf = new Map(live.map((row) => [row.credentialId, row.userId]));
       const revoked = await tx

@@ -1,4 +1,6 @@
-import { formatRaftChannelTaskRef, formatRaftDmTaskRef } from "@botiverse/raft-shared";
+import { formatRaftChannelTaskRef, formatRaftDmTaskRef, formatRaftLoungeTaskRef } from "@botiverse/raft-shared";
+import type { TaskWaitingOnYou } from "@botiverse/raft-shared";
+import { parseTaskWaiting } from "./taskWaiting";
 
 /**
  * Task v2: a task's discussion is its own sub-conversation (`channels.type =
@@ -17,16 +19,21 @@ import { formatRaftChannelTaskRef, formatRaftDmTaskRef } from "@botiverse/raft-s
 export type SubConversationKind = "thread" | "task";
 
 /**
- * `#channel:#7` for a task in a channel, `dm:@peer:#7` for a task in a DM —
- * the one task address (shared formatter), used for titles in Activity, search
- * and the task dialog. Without a channel name (not loaded yet) the bare `#7`.
+ * `#channel:#7` for a task in a channel, `dm:@peer:#7` for a task in a DM,
+ * `lounge:@agent:#7` for a task in an Agent Lounge (`loungeAgentName`: its
+ * agent's current name; a Lounge's channel name is a reserved slug, never
+ * shown) — the one task address (shared formatter), used for titles in
+ * Activity, search and the task dialog. Without a channel name (not loaded
+ * yet) the bare `#7`.
  */
 export function formatTaskConversationRef(input: {
   taskNumber: number;
   channelName?: string | null;
   channelType?: string | null;
   dmPeerName?: string | null;
+  loungeAgentName?: string | null;
 }): string {
+  if (input.loungeAgentName) return formatRaftLoungeTaskRef(input.loungeAgentName, input.taskNumber);
   if (input.channelType === "dm") {
     if (input.dmPeerName) return formatRaftDmTaskRef(input.dmPeerName, input.taskNumber);
     return `#${input.taskNumber}`;
@@ -82,6 +89,12 @@ export interface TaskConversationRowFields {
   taskId?: string | null;
   /** The task's title (task conversations only). */
   taskTitle?: string | null;
+  /**
+   * The task waits on the reader (an Activity row of a task conversation,
+   * where task_waiting_on_you_v0 is on): who handed it over, when and why
+   * (utils/taskWaiting.ts). Absent when it does not wait.
+   */
+  waiting?: TaskWaitingOnYou;
 }
 
 /**
@@ -93,15 +106,18 @@ export interface TaskConversationRowFields {
  */
 export function normalizeTaskConversationRow<T>(row: T): T & TaskConversationRowFields {
   if (!isTaskConversationRow(row)) return row as T & TaskConversationRowFields;
-  const r = row as unknown as { kind?: unknown; taskId?: unknown; taskTitle?: unknown; taskNumber?: unknown };
+  const r = row as unknown as { kind?: unknown; taskId?: unknown; taskTitle?: unknown; taskNumber?: unknown; waiting?: unknown };
+  const { waiting: rawWaiting, ...rest } = row as Record<string, unknown>;
+  const waiting = parseTaskWaiting(rawWaiting);
   return {
-    ...(row as object),
+    ...rest,
     kind: r.kind === "task" ? "thread" : r.kind,
     conversationKind: "task",
     parentMessageId: "",
     taskId: typeof r.taskId === "string" ? r.taskId : null,
     taskTitle: typeof r.taskTitle === "string" ? r.taskTitle : null,
     taskNumber: typeof r.taskNumber === "number" ? r.taskNumber : null,
+    ...(waiting ? { waiting } : {}),
   } as unknown as T & TaskConversationRowFields;
 }
 
@@ -141,44 +157,6 @@ export function parseTaskConversationParam(value: string | null | undefined): { 
   if (!rest.startsWith(TASK_CONVERSATION_PARAM_PREFIX)) return null;
   const taskId = rest.slice(TASK_CONVERSATION_PARAM_PREFIX.length);
   return taskId ? { channelId: value.slice(0, idx), taskId } : null;
-}
-
-/** The task DTO fields that say which way a task works (task v2 per-task mode). */
-export interface TaskModeFields {
-  isLegacy?: boolean;
-  conversationAnchored?: boolean;
-  conversationChannelId?: string | null;
-  hostMessageId?: string | null;
-}
-
-/**
- * Task v2, per task: was this task made the v2 way — its discussion is its own
- * conversation (it exists, or the task was created to have one), not a host
- * message's thread? Such a task keeps working the v2 way whatever the
- * `task_v2_conversations_v0` flag says now (rollback, the flag-off side of a
- * joint channel, a client that has not refreshed the flag): its `messageId` is
- * only the task id as a compatibility fallback, never a message to open.
- *
- * `conversationAnchored` is the server's reading (conversation exists, or
- * `own_conversation`); `hostMessageId: null` on a non-legacy task says the same
- * for a DTO without it. A DTO with neither field (older server) is pre-v2.
- */
-export function isTaskV2Task(task: TaskModeFields): boolean {
-  if (task.isLegacy) return false;
-  if (task.conversationAnchored === true) return true;
-  if (task.conversationChannelId) return true;
-  return task.hostMessageId === null;
-}
-
-/**
- * Does opening this task open the task dialog (its own conversation, keyed by
- * the task) rather than its host message's thread? With the flag on every
- * non-legacy task does; with it off only a task made the v2 way does, and a
- * pre-v2 task opens its host message's thread as before task v2.
- */
-export function opensAsTaskConversation(task: TaskModeFields, taskV2Enabled: boolean): boolean {
-  if (task.isLegacy) return false;
-  return taskV2Enabled || isTaskV2Task(task);
 }
 
 /** What a task's Source property shows (#wg-task-v2:#23: a task always has a source). */

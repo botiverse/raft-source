@@ -10,6 +10,14 @@ export const INTEGRATION_AUDIT_EVENT_TYPES = [
   "app.updated",
   "app.client_key_changed",
   "app.owner_transferred",
+  // App Admin moved the App's home Server (public.app_admin_move_home_server,
+  // human Botiverse owner/admin only): one event on each of the two Servers.
+  "app.home_server_moved",
+  // App Admin decided one of the App's release notes (public.app_admin_decide_release_note_review,
+  // public.app_admin_take_down_release_note; human Botiverse owner/admin only), on the App's home.
+  "app.release_note_approved",
+  "app.release_note_rejected",
+  "app.release_note_taken_down",
   "app.deleted",
   "app.publish_requested",
   "app.publish_approved",
@@ -72,6 +80,10 @@ export const INTEGRATION_AUDIT_EVENT_TYPES = [
   // RFC 079 phase 3a: an App's reviewed switch from server to account mode
   // (written by the db:oauth-login-mode switch, design §2.4).
   "oauth.login_mode_switched",
+  // RFC 079 §8.4: per-App emergency kill switch for account-mode Login with Raft
+  // (written by public.app_admin_set_account_login_suspension, human Botiverse owner/admin only).
+  "oauth.account_login_suspended",
+  "oauth.account_login_resumed",
   // RFC 079 phase 3a: a person revoked one App's account-mode login and
   // everything it held of theirs (DELETE /api/me/app-logins/:clientId).
   "oauth.app_login_revoked",
@@ -149,6 +161,11 @@ export const INTEGRATION_AUDIT_EVENT_TYPES = [
   // (agentVoiceService), required and written before the Computer is asked.
   // Who, which agent, when and through which App; never the question or answer.
   "agent.voice_question_asked",
+  // Worker v1: a person pressed Stop on one of an agent's Workers in its Workers
+  // panel (POST /api/agents/:id/workers/:worker/stop, routes/agents.ts): actor the
+  // person, target the agent, written for every attempt that passed the
+  // permission checks, whatever its end. Never the Worker's text.
+  "agent.worker_stopped",
   // A hold ended `expired` (agentRuntimeApprovalService): whether any card of it ever reached a decider.
   "agent_runtime.approval_ended",
   // Server-wide audit (#wg-rbac): high-impact server actions share this table.
@@ -187,6 +204,14 @@ export const INTEGRATION_AUDIT_EVENT_TYPES = [
   // demoted or gone, grantee or target changed) write nothing: no row changes.
   "agent.context_view_granted",
   "agent.context_view_grant_revoked",
+  // Which agents an installed App reaches (#proj-apps:#102, oauthService):
+  // one agent's switch for one App turned on or off by a person (actor the
+  // person, subject the agent; `actingAs` admin or creator, `before`/`after`
+  // the switch), and an installation's range changed between all and selected
+  // by an owner or admin (`before`/`after` the range, the agents it turned off
+  // or on). Ids only.
+  "agent.app_access_switched",
+  "installation.agent_access_changed",
   "agent_credential.issued",
   "agent_credential.revoked",
   "agent_credential.bootstrap_token_issued",
@@ -207,6 +232,24 @@ export const INTEGRATION_AUDIT_EVENT_TYPES = [
   // computerOwnerService.ts): set, transferred, made Public, or cleared
   // because the owner left the server or deleted their account.
   "computer.owner_changed",
+  // Which runtimes Workers may use on a Computer changed (Worker v1 step 2,
+  // computerSettingsService.ts): set on its page, or cleared because its
+  // Owner or its connector changed.
+  "computer.worker_runtimes_changed",
+  // Hand over a Computer (computerHandoverService.ts): someone designated a
+  // new Attached by (requested); a pending handover was canceled, declined by
+  // its designee or replaced by a new designation (canceled, `by` says who);
+  // or found past its expiry when replaced (expired). Accepting it writes
+  // computer.attacher_changed (later).
+  "computer.handover_requested",
+  "computer.handover_canceled",
+  "computer.handover_expired",
+  // A handover was accepted (POST /internal/computer/handover/accept): the
+  // designee is now the Computer's Attached by and its key was rotated.
+  "computer.attacher_changed",
+  // A runner credential's expiry was brought forward (a handover's accept:
+  // the machine's credentials minted under its old key end in 5 minutes).
+  "agent_credential.expiry_shortened",
   // A server owner or admin moved another member's old Raft daemon over to a
   // Computer (POST /api/computer/adopt-legacy by its machine id, with their
   // session or a computer_migrate approval): actor the person who moved it,
@@ -214,6 +257,13 @@ export const INTEGRATION_AUDIT_EVENT_TYPES = [
   // have left since). Never a machine that already had someone else's Computer.
   // Written in the adoption's commit, once, when the old key is retired.
   "computer.legacy_adopted_by_other",
+  // A server owner or admin attached a new Computer to a machine already moved
+  // over whose Computers had all been revoked (its attacher left the server, a
+  // revoke, a detach), with their session or a computer_migrate approval: POST /api/computer/adopt-legacy by
+  // its machine id or roster identity (`raft-computer setup --machine`). The
+  // machine and its agents stay; the old legacy key stays retired. Target the
+  // new Computer. Written in the adoption's commit.
+  "computer.reattached_after_revoke",
   // A server owner or admin who did not connect a Computer spent one of its
   // runtime account's limit resets (Claude Code or Codex; the limit-reset
   // redeem, or a Claude read on which the older program spent the 5-hour
@@ -336,6 +386,13 @@ const EVENT_METADATA_ALLOWLIST: Record<IntegrationAuditEventType, readonly strin
   // RFC 084 §4: clientKey is the new id; previousKeyKept says the old one stayed an alias.
   "app.client_key_changed": ["clientKey", "previousClientKey", "newClientKey", "previousKeyKept"],
   "app.owner_transferred": ["clientKey", "previousOwnerType", "previousOwnerId", "nextOwnerType", "nextOwnerId", "recovery", "ownershipOutcome", "actorAuthority"],
+  // The home move (#proj-apps:#90): both Servers, the old home's installation choice, the manager
+  // fields before and after, the maintainer rows revoked, the reason and the preview's fingerprint.
+  "app.home_server_moved": ["clientKey", "fromServerId", "toServerId", "oldHomeInstall", "oldHomeInstallationId", "previousCreatedByUserId", "createdByUserId", "previousOwnerAgentId", "ownerAgentId", "revokedMaintainerIds", "newOwnerUserId", "newOwnerReason", "promotedMaintainerId", "movedKeyAliasCount", "reason", "fingerprint"],
+  // The note decided and Raft's reason (rejected, taken down).
+  "app.release_note_approved": ["clientKey", "noteId"],
+  "app.release_note_rejected": ["clientKey", "noteId", "reason"],
+  "app.release_note_taken_down": ["clientKey", "noteId", "reason"],
   "app.deleted": ["clientKey", "appType", "publishStatus"],
   "app.publish_requested": ["clientKey", "appType", "previousPublishStatus", "nextPublishStatus"],
   "app.publish_approved": ["clientKey", "appType", "previousPublishStatus", "nextPublishStatus", "installedCount"],
@@ -364,9 +421,9 @@ const EVENT_METADATA_ALLOWLIST: Record<IntegrationAuditEventType, readonly strin
   // actor (an admin pinning Agents to a shared Connection someone else added shows as false).
   "mcp_connection.created": ["appId", "appName", "connectionId", "ownerKind", "ownerUserId", "authKind", ...SERVER_AUDIT_CONTEXT_KEYS],
   "mcp_connection.signed_in": ["appId", "appName", "connectionId", "ownerKind", "ownerUserId", "authKind", ...SERVER_AUDIT_CONTEXT_KEYS],
-  // revokedBy: who deleted a member's own Connection, when not its owner; agentIds: the Agents it was given to.
-  "mcp_connection.deleted": ["appId", "appName", "connectionId", "ownerKind", "ownerUserId", "revokedBy", "wasServerDefault", "agentIds", ...SERVER_AUDIT_CONTEXT_KEYS],
-  "mcp_connection.signed_out": ["appId", "appName", "connectionId", "ownerKind", "ownerUserId", "revokedBy", ...SERVER_AUDIT_CONTEXT_KEYS],
+  // revokedBy: who deleted a member's own Connection, when not its owner; agentIds: the Agents it was given to; reason: e.g. member_left.
+  "mcp_connection.deleted": ["appId", "appName", "connectionId", "ownerKind", "ownerUserId", "revokedBy", "wasServerDefault", "agentIds", "reason", ...SERVER_AUDIT_CONTEXT_KEYS],
+  "mcp_connection.signed_out": ["appId", "appName", "connectionId", "ownerKind", "ownerUserId", "revokedBy", "agentIds", ...SERVER_AUDIT_CONTEXT_KEYS],
   // granted_by: who chose; added/removed: Agent ids; moved_from: [{ agentId, connectionId, ownerKind, ownerUserId }]
   // for each added Agent that used another Connection's this way before; allAgents: the shared
   // default set (true) or given up (false); via: agents_api | assignments | sign_in | default (PUT
@@ -407,8 +464,11 @@ const EVENT_METADATA_ALLOWLIST: Record<IntegrationAuditEventType, readonly strin
   // The reviewed switch (design §2.4): from and to modes, the review reference, the reason and who ran it,
   // and what it found (§2.3): the App's live server-mode human tokens and open server-mode human codes.
   "oauth.login_mode_switched": ["clientKey", "from", "to", "review", "reason", "operator", "liveServerHumanTokens", "openServerHumanCodes"],
+  // Per-App emergency kill switch (RFC 079 §8.4): required reason on both suspend and resume.
+  "oauth.account_login_suspended": ["clientKey", "reason"],
+  "oauth.account_login_resumed": ["clientKey", "reason", "previousSuspendedAt", "previousReason"],
   // Per-app revoke (design §3.2, Q9): what the person's revoke changed. Written with no serverId.
-  "oauth.app_login_revoked": ["clientKey", "deniedPendingRequestCount", "revokedTokenCount", "revokedAccountConsentCount", "revokedServerConsentCount"],
+  "oauth.app_login_revoked": ["clientKey", "deniedPendingRequestCount", "revokedTokenCount", "revokedAccountConsentCount", "revokedServerConsentCount", "endedCardExecutorCount"],
   "oauth.token_exchange_failed": ["clientKey", "grantType", "errorCode", "requestIdHash"],
   // The target as the creator typed it; never whether it named a Server.
   "private_share.link_created": ["clientKey", "shareLinkId", "targetServerSlug", "expiresAt", "convertedFromServerLocal"],
@@ -456,7 +516,7 @@ const EVENT_METADATA_ALLOWLIST: Record<IntegrationAuditEventType, readonly strin
   "webhook.configured": ["clientKey", "configRevision", "endpointOrigin"],
   "webhook.rotated": ["clientKey", "configRevision", "endpointOrigin", "previousValidUntil", "emergency"],
   "webhook.disabled": ["clientKey", "configRevision"],
-  "managed_mcp.tool_invocation_admitted": ["toolName"],
+  "managed_mcp.tool_invocation_admitted": ["toolName", "accountKind"],
   "closed_server_purge.credential_revoke": ["credentialKind", "attempt", "failure", "gaveUp"],
   "agent_connection.connect_initiated": ["connectionProvider", "access", "connectorId", "actingRole", "scopes", "errorCode"],
   "agent_connection.confirmed": ["connectionProvider", "account", "connectorId", "errorCode"],
@@ -480,7 +540,9 @@ const EVENT_METADATA_ALLOWLIST: Record<IntegrationAuditEventType, readonly strin
   "membership.removed": ["reason", "removedRole", "revokedAgentCredentialCount", ...SERVER_AUDIT_CONTEXT_KEYS],
   // reason: CHANNEL_MEMBERSHIP_END_REASONS; a joint channel adds the joint, the server the removal came through and the joint's host.
   "channel.member_left": ["reason", "channelId", "channelType", "jointChannelId", "initiatingServerId", "hostServerId", ...SERVER_AUDIT_CONTEXT_KEYS],
-  "channel.member_removed": ["reason", "channelId", "channelType", "jointChannelId", "initiatingServerId", "hostServerId", ...SERVER_AUDIT_CONTEXT_KEYS],
+  // jointAuthority (#wg-rbac:#133): host_owner_admin | host_appointed | entry_owner_admin, from the copy initiatingServerId names.
+  // keptThroughServerIds: only that server's side ended; the person stays in through these (rule 2).
+  "channel.member_removed": ["reason", "channelId", "channelType", "jointChannelId", "initiatingServerId", "hostServerId", "jointAuthority", "keptThroughServerIds", ...SERVER_AUDIT_CONTEXT_KEYS],
   // channelId: the event's own server's copy. byHost: the host disconnected the server (true), or the server disconnected itself (false).
   "channel.server_disconnected": ["jointChannelId", "hostServerId", "disconnectedServerId", "channelId", "byHost", ...SERVER_AUDIT_CONTEXT_KEYS],
   // channelId: the host's copy. mode: how it connected (ServerConnectedMode, jointMemberConnectEffects.ts). guestReleased (self_connect): the actor's Guest seat on the host ended with it.
@@ -506,9 +568,18 @@ const EVENT_METADATA_ALLOWLIST: Record<IntegrationAuditEventType, readonly strin
   // Ids, the outcome (`ok` or a failure reason), decompressed bytes (ok only), runtime and duration.
   "agent.context_viewed": ["agentId", "messageId", "machineId", "viewerType", "outcome", "bytes", "runtime", "durationMs", ...AGENT_CONTEXT_QUERY_AUDIT_KEYS],
   "agent.voice_question_asked": ["agentId", "machineId"],
+  // worker (`w1`); result: the Computer's outcome (stopped / not_found) or the request's end without one
+  // (computer_offline / workers_snapshot_stale / computer_upgrade_required / computer_timeout / request_failed).
+  "agent.worker_stopped": ["agentId", "machineId", "worker", "result"],
   // The grant's id and its grantee; a revoke also says whether the revoker was the granter.
   "agent.context_view_granted": ["grantId", "agentId", ...SERVER_AUDIT_CONTEXT_KEYS],
   "agent.context_view_grant_revoked": ["grantId", "agentId", "granterUserId", "byGranter", ...SERVER_AUDIT_CONTEXT_KEYS],
+  // via: switch (PUT .../agents/:agentId/apps/:clientId), approve (a remembered approval), grant (on-behalf), revoke.
+  "agent.app_access_switched": ["agentId", "clientKey", "actingAs", "via", "before", "after", "agentAccess", "grantId", "revokedGrantCount", ...SERVER_AUDIT_CONTEXT_KEYS],
+  "installation.agent_access_changed": [
+    "clientKey", "installationId", "actingAs", "before", "after", "turnedOffAgentIds", "turnedOnAgentIds", "stayingOnCount", "stayingOffCount",
+    ...SERVER_AUDIT_CONTEXT_KEYS,
+  ],
   // via: `placed_without_source`, an agent on no Computer placed by POST /agents/:id/migrate (placeAgentWithoutSource).
   "computer.agent_assigned": ["agentId", "machineId", "previousMachineId", "machineOwnerIsActor", "via", ...SERVER_AUDIT_CONTEXT_KEYS],
   // Ids only: the new migration, the failed one it retries, the Computers, and the starter it acts for.
@@ -516,6 +587,7 @@ const EVENT_METADATA_ALLOWLIST: Record<IntegrationAuditEventType, readonly strin
   "computer.key_rotated": ["machineId", "machineName", "computerId", "computerName", "reason", ...SERVER_AUDIT_CONTEXT_KEYS],
   // via: how one Computer was revoked (its revoke link, the web, or its own detach); revokedCount: the runner credentials revoked with it.
   // departureReason (`via: "member_removed"`): the person who attached it was removed (`removed`) or left (`left`), serverService.ts removeMemberInTransaction; or asked to delete their account (`account_deleted`), accountDeletion/requests.ts.
+  // `via: "member_removed_by_admin"` (departureReason `removed`): the owner or admin who removed them named this Computer to revoke with the removal; the actor is who confirmed, the operationId the removal's.
   "computer.key_revoked": ["computerId", "computerName", "machineId", "reason", "via", "revokedCount", "grantId", "trigger", "departureReason", ...SERVER_AUDIT_CONTEXT_KEYS],
   // A Computer retired the device session that issued its key (reason
   // migration_retire, POST /api/computer/retire-session). Written with no
@@ -524,10 +596,23 @@ const EVENT_METADATA_ALLOWLIST: Record<IntegrationAuditEventType, readonly strin
   "computer.device_session_retired": ["reason", "keyMatch", "sessionFamilyId", "computerId", "computerName", "machineId", "computerServerId", "requestIp"],
   // Ids only: the agents unbound and the machine they were on; from a detach (`raft-computer detach`),
   // via `detach` and the Computer that asked.
-  // reason: transfer / claim / made_public / owner_left_server / owner_account_deleted.
+  // reason: transfer / claim / made_public / owner_left_server / owner_account_deleted / handover (a handover accept moved it with the machine, #599 PR B).
   "computer.owner_changed": ["machineId", "machineName", "previousOwnerUserId", "ownerUserId", "reason", ...SERVER_AUDIT_CONTEXT_KEYS],
+  // reason: set (on its page) / owner_changed / connector_changed. Runtime ids only.
+  "computer.worker_runtimes_changed": ["machineId", "machineName", "previous", "runtimes", "turnedOn", "turnedOff", "reason", ...SERVER_AUDIT_CONTEXT_KEYS],
+  // by: attacher / designator / designee / manager (someone else with the designate right) / superseded.
+  "computer.handover_requested": ["handoverId", "machineId", "computerId", "computerName", "fromUserId", "toUserId", "expiresAt", ...SERVER_AUDIT_CONTEXT_KEYS],
+  "computer.handover_canceled": ["handoverId", "machineId", "computerId", "computerName", "fromUserId", "toUserId", "createdBy", "by", ...SERVER_AUDIT_CONTEXT_KEYS],
+  "computer.handover_expired": ["handoverId", "machineId", "computerId", "computerName", "fromUserId", "toUserId", "createdBy", "expiresAt", ...SERVER_AUDIT_CONTEXT_KEYS],
+  // oldKeyId / newKeyId: the key prefixes (never the key); one operationId with the credential expiries.
+  // registrant*: the machine row (machines.user_id) moved to the designee when the previous Attached by had
+  // registered it, with the owner when it was theirs too; registrantConsequences says what that means, in words.
+  "computer.attacher_changed": ["handoverId", "machineId", "computerId", "computerName", "fromUserId", "toUserId", "createdBy", "grantId", "oldKeyId", "newKeyId", "expiredCredentialCount", "registrantUserId", "registrantMoved", "ownerMoved", "legacyKeyRetired", "registrantConsequences", ...SERVER_AUDIT_CONTEXT_KEYS],
+  "agent_credential.expiry_shortened": ["agentId", "credentialId", "expiresAt", "reason", "computerId", "handoverId", ...SERVER_AUDIT_CONTEXT_KEYS],
   // via: migrate_grant (a computer_migrate approval, with its grantId) / session.
   "computer.legacy_adopted_by_other": ["machineId", "machineName", "computerId", "computerName", "machineAddedByUserId", "via", "grantId", ...SERVER_AUDIT_CONTEXT_KEYS],
+  // via: migrate_grant (a computer_migrate approval, with its grantId) / session.
+  "computer.reattached_after_revoke": ["machineId", "machineName", "computerId", "computerName", "via", "grantId", ...SERVER_AUDIT_CONTEXT_KEYS],
   "computer.revoke_unbound_others_agents": ["agentIds", "machineId", "computerId", "via", ...SERVER_AUDIT_CONTEXT_KEYS],
   // provider: the runtime account (`claude`, `codex`); resetKind: the Claude reset spent (five_hour, weekly, fable, full);
   // requestedKind: the one asked for when Claude's older program spent its 5-hour reset instead; via: redeem / read;
@@ -535,8 +620,9 @@ const EVENT_METADATA_ALLOWLIST: Record<IntegrationAuditEventType, readonly strin
   "computer.limit_reset_used_by_other": ["machineId", "machineName", "provider", "resetKind", "requestedKind", "via", "answer", ...SERVER_AUDIT_CONTEXT_KEYS],
   // runtime: the sign-in id (`grok`, `qwen`, ...); result: the Computer's outcome kind (installed / already_installed /
   // failed / unsupported / error) or the request's end without one (computer_timeout / computer_offline / request_failed);
-  // version (a plain release version), exitCode, reason (OAR's unsupported reason), errorCode (in_progress / internal).
-  "computer.runtime_install": ["machineId", "machineName", "runtime", "result", "version", "exitCode", "reason", "errorCode", ...SERVER_AUDIT_CONTEXT_KEYS],
+  // version (a plain release version), exitCode, failureReason (OAR's reason for a failed install, a bounded token),
+  // reason (OAR's unsupported reason), errorCode (in_progress / internal).
+  "computer.runtime_install": ["machineId", "machineName", "runtime", "result", "version", "exitCode", "failureReason", "reason", "errorCode", ...SERVER_AUDIT_CONTEXT_KEYS],
   // agentId, jobName (a `raft proc` name: letters, digits, - and _); result: the Computer's outcome (stopped /
   // not_found / already_exited / failed) or the request's end without one (computer_offline /
   // computer_upgrade_required / computer_timeout / request_failed).
@@ -581,6 +667,10 @@ const EVENT_CATEGORY: Record<IntegrationAuditEventType, IntegrationAuditEventCat
   "app.updated": "registration",
   "app.client_key_changed": "registration",
   "app.owner_transferred": "registration",
+  "app.home_server_moved": "registration",
+  "app.release_note_approved": "registration",
+  "app.release_note_rejected": "registration",
+  "app.release_note_taken_down": "registration",
   "app.deleted": "revocation",
   "app.publish_requested": "registration",
   "app.publish_approved": "registration",
@@ -621,6 +711,8 @@ const EVENT_CATEGORY: Record<IntegrationAuditEventType, IntegrationAuditEventCat
   "oauth.redirect_mismatch": "runtime",
   "oauth.lifecycle": "runtime",
   "oauth.login_mode_switched": "registration",
+  "oauth.account_login_suspended": "revocation",
+  "oauth.account_login_resumed": "registration",
   "oauth.app_login_revoked": "revocation",
   "agent.jwt_issued": "runtime",
   "app.agent_jwt_updated": "scope",
@@ -671,6 +763,7 @@ const EVENT_CATEGORY: Record<IntegrationAuditEventType, IntegrationAuditEventCat
   "agent.context_view_requested": "runtime",
   "agent.context_viewed": "runtime",
   "agent.voice_question_asked": "runtime",
+  "agent.worker_stopped": "runtime",
   "agent_runtime.approval_decided": "runtime",
   "agent_runtime.approval_ended": "runtime",
   "server.profile_updated": "server_profile",
@@ -687,6 +780,9 @@ const EVENT_CATEGORY: Record<IntegrationAuditEventType, IntegrationAuditEventCat
   // A permission change on an agent, like its role: in the server audit owners and admins read.
   "agent.context_view_granted": "membership",
   "agent.context_view_grant_revoked": "membership",
+  // Who an App may act for among this Server's agents: in the server audit owners and admins read, like the vouch.
+  "agent.app_access_switched": "membership",
+  "installation.agent_access_changed": "membership",
   "agent_credential.issued": "agent_credential",
   "agent_credential.revoked": "agent_credential",
   "agent_credential.bootstrap_token_issued": "agent_credential",
@@ -698,7 +794,14 @@ const EVENT_CATEGORY: Record<IntegrationAuditEventType, IntegrationAuditEventCat
   "computer.device_session_retired": "computer",
   "computer.revoke_unbound_others_agents": "computer",
   "computer.owner_changed": "computer",
+  "computer.worker_runtimes_changed": "computer",
+  "computer.handover_requested": "computer",
+  "computer.handover_canceled": "computer",
+  "computer.handover_expired": "computer",
+  "computer.attacher_changed": "computer",
+  "agent_credential.expiry_shortened": "agent_credential",
   "computer.legacy_adopted_by_other": "computer",
+  "computer.reattached_after_revoke": "computer",
   "computer.limit_reset_used_by_other": "computer",
   "computer.runtime_install": "computer",
   "computer.proc_job_stopped": "computer",
@@ -741,6 +844,7 @@ const DIFF_ALLOWLIST = new Set([
   "allowedScopes",
   "agentTokenSigningAlg",
   "agentTokenType",
+  "agentAccessDefault",
   "category",
   "logoUrl",
   "enabled",

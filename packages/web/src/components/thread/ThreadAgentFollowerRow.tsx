@@ -19,7 +19,7 @@ function followerAgentStatus(status: string | null | undefined): Agent["status"]
     : status === "stopped" ? "stopped" : "inactive";
 }
 
-export function ThreadAgentFollowerRow({ agent, canManage, removing, currentServerId, onRemove, onOpenProfile }: {
+export function ThreadAgentFollowerRow({ agent, canManage, removing, currentServerId, onRemove, onOpenProfile, onEntry }: {
   agent: ThreadAgentFollower;
   canManage: boolean | undefined;
   removing: boolean;
@@ -28,6 +28,8 @@ export function ThreadAgentFollowerRow({ agent, canManage, removing, currentServ
   /** Opens the profile where the owner shows it (the task dialog); the app's
    *  profile panel otherwise. */
   onOpenProfile?: (agentId: string) => void;
+  /** Told when the row opens the profile or its Remove is clicked (the thread header's tracking). */
+  onEntry?: (entry: "open_profile" | "remove_follower") => void;
 }) {
   const { formatMessage } = useIntl();
   const openProfile = useProfileStore((state) => state.openProfile);
@@ -62,14 +64,16 @@ export function ThreadAgentFollowerRow({ agent, canManage, removing, currentServ
       deletedAt: null,
       createdAt: "",
     });
+    onEntry?.("open_profile");
     if (onOpenProfile) onOpenProfile(agent.id);
     else openProfile("agent", agent.id);
-  }, [agent, currentServerId, onOpenProfile, openProfile]);
+  }, [agent, currentServerId, onEntry, onOpenProfile, openProfile]);
 
   const handleRemoveClick = useCallback(() => {
     if (!canRemoveAgent) return;
+    onEntry?.("remove_follower");
     void onRemove(agent.id, agentLabel);
-  }, [agent.id, agentLabel, canRemoveAgent, onRemove]);
+  }, [agent.id, agentLabel, canRemoveAgent, onEntry, onRemove]);
 
   return (
     // artin (task #701): reuse the members list's row wholesale, so
@@ -104,7 +108,12 @@ export function ThreadAgentFollowerRow({ agent, canManage, removing, currentServ
               size="icon-md"
               variant="ghost"
               className={canRemoveAgent ? undefined : "cursor-not-allowed"}
+              // focusableWhenDisabled: a refused Remove keeps hover, focus
+              // and touch, so its reason (the tooltip) is reachable; a
+              // natively disabled one showed it to nobody (DS Tooltip ›
+              // Touch screens). The click does nothing while disabled.
               disabled={!canRemoveAgent || removing}
+              focusableWhenDisabled
               onClick={handleRemoveClick}
               aria-label={removeLabel}
               data-testid="thread-follower-remove"

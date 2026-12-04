@@ -24,7 +24,7 @@ afterEach(() => {
 });
 
 test("quick reactions expose the shared product emoji set", () => {
-  assert.deepEqual(QUICK_REACTION_EMOJIS, ["👍", "❤️", "🎉", "👀", "🔥", "😂", "✅"]);
+  assert.deepEqual(QUICK_REACTION_EMOJIS, ["👍", "❤️", "🎉", "👀", "🔥", "😂", "✅", "🍻"]);
 });
 
 test("legacy reaction ingress becomes normalized shared facts without a private roster", () => {

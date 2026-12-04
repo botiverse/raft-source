@@ -11,8 +11,8 @@ import { tokenForHuman } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
 import { seedBoundGuest } from "../test/guestFixture";
 import { getDb } from "../db/index";
-import { agentApiContract, DELEGATED_RECEIPT_KIND, normalizeLegacyRetraction, projectRaftMessage, projectRaftMessagesInTarget, type AgentApiMessageEnvelope } from "@botiverse/raft-shared";
-import { agentCredentials, agents, assistantDoorbells, thirdPartyAgentEvents, serverMembers, servers, attachmentObjectHolds, attachmentObjects, attachments, channelAgents, channels, featureFlags, externalAppInstalls, externalAppRegistrations, externalAppServerGrants, externalChannelBindings, integrationAuditEvents, jointChannels, oauthClients, jointChannelServers, messages, threadFollows, users } from "../db/schema";
+import { agentApiContract, DELEGATED_RECEIPT_KIND, InMemoryFailpointRegistry, __resetFailpointsForTests, __setFailpointsForTests, normalizeLegacyRetraction, projectRaftMessage, projectRaftMessagesInTarget, type AgentApiMessageEnvelope } from "@botiverse/raft-shared";
+import { agentCredentials, agents, assistantDoorbells, thirdPartyAgentEvents, serverMembers, servers, attachmentObjectHolds, attachmentObjects, attachments, channelAgents, channels, featureFlags, externalAppInstalls, externalAppRegistrations, externalAppServerGrants, externalChannelBindings, integrationAuditEvents, jointChannels, oauthClients, jointChannelServers, messages, threadFollows, userChannelReadCursors, users } from "../db/schema";
 import { Readable } from "node:stream";
 import { __setStorageForTests, resetStorageForTests } from "../services/storageService";
 import { ASSISTANT_ALLOWED_AGENT_API_ROUTES, isAssistantAgentApiRequestAllowed } from "../services/assistantRouteAllowlist";
@@ -25,12 +25,14 @@ import { createOAuthClient } from "../services/oauthService";
 import { renameOAuthClientKey } from "../services/oauthClientKeys";
 import { mintAgentCredential, type AgentCapability } from "../services/agentCredentialService";
 import { createFeatureFlag, PERSONAL_ASSISTANT_FEATURE_FLAG_KEY } from "../services/featureFlagService";
-import { addAgent, addHuman, archiveChannel, canAgentPostToChannel, createChannel, setInboxTargetActivityMuteState, findOrCreateAgentDM, findOrCreateDM, findOrCreateUserDM, findHumanAgentDmChannelId, getChannel, isChannelHuman, getJointThreadProjectionByLocalThread, getSystemAllChannel, getOrCreateThread, removeAgent } from "../services/channelService";
-import { __setMessageServiceDepsForTests, __resetMessageServiceDepsForTests, __setExternalAgentInboxChainSelectorForTests, appendAgentFacingForwardedSnapshot, createMessage } from "../services/messageService";
+import { addAgent, addHuman, archiveChannel, markRead, canAgentPostToChannel, createChannel, setInboxTargetActivityMuteState, findOrCreateAgentDM, findOrCreateDM, findOrCreateUserDM, findHumanAgentDmChannelId, getChannel, isChannelHuman, getJointThreadProjectionByLocalThread, getSystemAllChannel, getOrCreateThread, removeAgent } from "../services/channelService";
+import { __setMessageServiceDepsForTests, __resetMessageServiceDepsForTests, __setExternalAgentInboxChainSelectorForTests, appendAgentFacingForwardedSnapshot, createMessage, drainSenderReadReceiptsForTests } from "../services/messageService";
 import { referenceAgentInboxChain } from "../test/agentInboxChainReference";
 import { recordInboxNotificationFacts } from "../services/inboxNotificationService";
 import { AgentOrchestrator } from "../services/agentOrchestrator";
 import { createServer, headers, seedUser } from "./channels.api.fixtures";
+import { createTasks } from "../services/taskService";
+import { ensureTaskConversation, getTaskConversation } from "../services/taskConversationService";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -716,6 +718,95 @@ test("send as owner: the owner is the author with delegated_by, in their channel
   assert.equal((await sendAsOwner(app.baseUrl, f.sendKey, { channelId: f.room.id, content: "again" })).body.code, "assistant_send_as_owner_off");
 });
 
+/** The owner's read cursor in a conversation (0 when they have none). */
+async function ownerCursor(userId: string, channelId: string): Promise<number> {
+  const [row] = await getDb().select({ seq: userChannelReadCursors.lastReadSeq }).from(userChannelReadCursors)
+    .where(and(eq(userChannelReadCursors.userId, userId), eq(userChannelReadCursors.channelId, channelId)));
+  return row?.seq ?? 0;
+}
+
+test("send as owner moves none of the owner's read cursors (channel or thread); the owner's own send still does", async ({ app }) => {
+  const f = await seedSender();
+  await setAssistantSendAsOwner(f.assistant.id, true);
+  await createMessage(f.room.id, "user", f.peer.id, "unread for the owner");
+  await createMessage(f.roomThread.id, "user", f.peer.id, "unread thread reply");
+  const roomBefore = await ownerCursor(f.owner.id, f.room.id);
+  const threadBefore = await ownerCursor(f.owner.id, f.roomThread.id);
+
+  const sent = await sendAsOwner(app.baseUrl, f.sendKey, { channelId: f.room.id, content: "on it" });
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  const [roomMessage] = await getDb().select().from(messages).where(and(eq(messages.channelId, f.room.id), eq(messages.content, "room activity"))).limit(1);
+  const reply = await sendAsOwner(app.baseUrl, f.sendKey, { channelId: f.room.id, parentMessageId: roomMessage!.id, content: "replying in the thread" });
+  assert.equal(reply.status, 200, JSON.stringify(reply.body));
+  assert.equal(reply.body.channelId, f.roomThread.id);
+  await drainSenderReadReceiptsForTests();
+  assert.equal(await ownerCursor(f.owner.id, f.room.id), roomBefore, "a delegated send reads nothing for the owner");
+  assert.equal(await ownerCursor(f.owner.id, f.roomThread.id), threadBefore, "nor does a delegated thread reply");
+
+  const token = await tokenForHuman(f.owner.email);
+  const own = await fetch(`${app.baseUrl}/api/messages`, { method: "POST", headers: headers(token, f.server.id), body: JSON.stringify({ channelId: f.room.id, content: "my own words" }) });
+  assert.equal(own.status, 200);
+  const ownMessage = await own.json() as { seq: number };
+  await drainSenderReadReceiptsForTests();
+  assert.equal(await ownerCursor(f.owner.id, f.room.id), ownMessage.seq, "the owner's own send reads through it");
+});
+
+test("owner messages lists the tasks hanging under each message with when they last changed status, and says when that lookup failed (#raft-antiproton:#21)", async ({ app }) => {
+  const f = await seedFixture();
+  await enableBorrowing();
+  await setAssistant(f, true);
+  const [source] = await getDb().select().from(messages).where(and(eq(messages.channelId, f.room.id), eq(messages.content, "room activity"))).limit(1);
+  const created = await createTasks(f.room.id, "user", f.owner.id, [{ title: "ship it", sourceMessageId: source!.id }], { initiatingServerId: f.server.id });
+  const task = created.tasks[0]!;
+
+  const page = await agentGet(app.baseUrl, f.apiKey, `/assistant/owner-messages?channelId=${f.room.id}`);
+  assert.equal(page.status, 200, JSON.stringify(page.body));
+  assert.equal(page.body.sourceTasks, "loaded");
+  const [row] = page.body.messages as Array<{ content: string; source_tasks?: Array<Record<string, unknown>> }>;
+  assert.equal(row!.content, "room activity");
+  assert.equal(row!.source_tasks?.length, 1);
+  assert.equal(row!.source_tasks![0]!.number, task.taskNumber);
+  assert.equal(row!.source_tasks![0]!.status, task.status);
+  assert.equal(typeof row!.source_tasks![0]!.status_changed_at, "string", "the create counts as its first status change");
+
+  const thread = await agentGet(app.baseUrl, f.apiKey, `/assistant/owner-messages?channelId=${f.roomThread.id}`);
+  assert.equal(thread.body.sourceTasks, "loaded");
+  assert.equal((thread.body.messages as Array<{ source_tasks?: unknown }>)[0]!.source_tasks, undefined, "loaded and absent means no task hangs under it");
+
+  const registry = new InMemoryFailpointRegistry();
+  registry.configure("server.message.taskProjection.sourceTasksQuery", { effect: "throw", payload: "down" });
+  __setFailpointsForTests(registry);
+  try {
+    const failed = await agentGet(app.baseUrl, f.apiKey, `/assistant/owner-messages?channelId=${f.room.id}`);
+    assert.equal(failed.status, 200, "the page still reads");
+    assert.equal(failed.body.sourceTasks, "unavailable", "a failed lookup is reported, not shown as no tasks");
+    assert.equal((failed.body.messages as Array<{ source_tasks?: unknown }>)[0]!.source_tasks, undefined);
+  } finally {
+    __resetFailpointsForTests();
+  }
+});
+
+test("send as owner: a reply under a message in a thread or task conversation lands in that conversation, never a nested thread", async ({ app }) => {
+  const f = await seedSender();
+  await setAssistantSendAsOwner(f.assistant.id, true);
+  const created = await createTasks(f.room.id, "user", f.owner.id, [{ title: "send-as-owner nested" }], { initiatingServerId: f.server.id });
+  await ensureTaskConversation(created.tasks[0]!.id, { initiatingServerId: f.server.id, createdByUserId: f.owner.id });
+  const conversationId = (await getTaskConversation(created.tasks[0]!.id))!.canonicalChannelId;
+  const inConversation = await createMessage(conversationId, "user", f.peer.id, "task conversation note");
+  const [threadReply] = await getDb().select().from(messages).where(and(eq(messages.channelId, f.roomThread.id), eq(messages.content, "room thread reply"))).limit(1);
+  const channelsBefore = (await getDb().select({ id: channels.id }).from(channels)).length;
+
+  for (const [channelId, parentMessageId] of [[f.roomThread.id, threadReply!.id], [conversationId, inConversation.id]] as const) {
+    const sent = await sendAsOwner(app.baseUrl, f.sendKey, { channelId, parentMessageId, content: "answering right here" });
+    assert.equal(sent.status, 200, JSON.stringify(sent.body));
+    assert.equal(sent.body.channelId, channelId, "the containing conversation");
+    const [row] = await getDb().select().from(messages).where(eq(messages.id, sent.body.messageId));
+    assert.equal(row!.channelId, channelId);
+    assert.deepEqual(await getDb().select({ id: channels.id }).from(channels).where(eq(channels.parentMessageId, parentMessageId)), [], "no nested thread");
+  }
+  assert.equal((await getDb().select({ id: channels.id }).from(channels)).length, channelsBefore);
+});
+
 test("send as owner has no rate limit (RFC 077 v3.2): more than the old 5 per conversation and 20 per owner an hour", async ({ app }) => {
   const f = await seedSender();
   await setAssistantSendAsOwner(f.assistant.id, true);
@@ -966,6 +1057,86 @@ test("owner activity lists what the owner did themself (sends, reactions, task c
   const later = await agentGet(app.baseUrl, f.apiKey, `/assistant/owner-activity?since=${encodeURIComponent(new Date(Date.now() + 60_000).toISOString())}`);
   assert.deepEqual([later.body.items, later.body.nextSince], [[], null]);
   assert.equal((await agentGet(app.baseUrl, f.apiKey, "/assistant/owner-activity?since=not-a-date")).body.code, "invalid_since");
+});
+
+test("owner activity lists where the owner's read marker is now, one item per conversation, as facts: seq, message id, marked unread; same reach and since as the rest", async ({ app }) => {
+  const f = await seedFixture();
+  await enableBorrowing();
+  await setAssistant(f, true);
+  const ownDm = await findOrCreateDM(f.server.id, f.owner.id, f.assistant.id);
+  assert.ok(ownDm);
+  const db = getDb();
+  const setCursor = async (channelId: string, values: { lastReadSeq: number; markedUnread?: boolean; updatedAt?: Date }) => {
+    const row = { lastReadSeq: values.lastReadSeq, markedUnread: values.markedUnread ?? false, updatedAt: values.updatedAt ?? new Date() };
+    await db.insert(userChannelReadCursors).values({ userId: f.owner.id, channelId, ...row })
+      .onConflictDoUpdate({ target: [userChannelReadCursors.userId, userChannelReadCursors.channelId], set: row });
+  };
+  // Earlier changes, before `since`: not listed.
+  const earlier = new Date(Date.now() - 60 * 60_000);
+  for (const channelId of [f.room.id, f.roomThread.id, f.dm.id, f.secret.id, ownDm.id]) await setCursor(channelId, { lastReadSeq: 0, updatedAt: earlier });
+  // After the fixture's own joins (each starts a read position).
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const since = new Date().toISOString();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const activity = async (from = since) => {
+    const read = await agentGet(app.baseUrl, f.apiKey, `/assistant/owner-activity?since=${encodeURIComponent(from)}`);
+    assert.equal(read.status, 200, JSON.stringify(read.body));
+    return (read.body.items as Array<Record<string, any>>).filter((item) => item.kind === "read");
+  };
+  assert.deepEqual(await activity(), [], "nothing moved since");
+
+  // The owner reads the room through a message (the real read path), twice: one item, its latest state.
+  const first = await createMessage(f.room.id, "user", f.peer.id, "first");
+  await markRead(f.owner.id, f.room.id, first.seq);
+  const second = await createMessage(f.room.id, "user", f.peer.id, "second");
+  await markRead(f.owner.id, f.room.id, second.seq);
+  // Marks the room thread unread (marker kept at 0: no message there).
+  await setCursor(f.roomThread.id, { lastReadSeq: 0, markedUnread: true });
+  const dmMessage = await createMessage(f.dm.id, "user", f.peer.id, "dm again");
+  await setCursor(f.dm.id, { lastReadSeq: dmMessage.seq });
+  // Out of reach: a channel the owner cannot see, and the assistant's own DM.
+  await setCursor(f.secret.id, { lastReadSeq: 1 });
+  await setCursor(ownDm.id, { lastReadSeq: 1 });
+
+  const items = await activity();
+  const room = items.filter((item) => item.channelId === f.room.id);
+  assert.equal(room.length, 1, "one item per conversation");
+  assert.deepEqual(
+    { seq: room[0]!.readThroughSeq, messageId: room[0]!.readThroughMessageId, markedUnread: room[0]!.markedUnread },
+    { seq: second.seq, messageId: second.id, markedUnread: false },
+  );
+  assert.equal(room[0]!.messageId, undefined, "a read item names no message of its own");
+  assert.deepEqual(
+    items.filter((item) => item.channelId === f.roomThread.id).map((item) => [item.readThroughSeq, item.readThroughMessageId, item.markedUnread]),
+    [[0, null, true]],
+  );
+  assert.ok(items.some((item) => item.channelId === f.dm.id && item.readThroughMessageId === dmMessage.id), "a DM while the owner lets the assistant read DMs");
+  assert.ok(!items.some((item) => item.channelId === f.secret.id), "never a conversation the owner cannot see");
+  assert.ok(!items.some((item) => item.channelId === ownDm.id), "never the assistant's own DM");
+  assert.equal(JSON.stringify(items).includes("second"), false, "references only, no text");
+
+  await setAssistantReadsDms(f.assistant.id, false);
+  assert.ok(!(await activity()).some((item) => item.channelId === f.dm.id), "no DMs once turned off");
+  assert.deepEqual(await activity(new Date(Date.now() + 60_000).toISOString()), [], "since applies");
+});
+
+test("owner activity pages read items with the rest: limit, hasMore, and nextSince", async ({ app }) => {
+  const f = await seedFixture();
+  await enableBorrowing();
+  await setAssistant(f, true);
+  const base = Date.now() - 10_000;
+  const since = new Date(base - 1000).toISOString();
+  for (const [index, channelId] of [f.room.id, f.roomThread.id, f.dm.id].entries()) {
+    await getDb().insert(userChannelReadCursors).values({ userId: f.owner.id, channelId, lastReadSeq: 0, updatedAt: new Date(base + index * 1000) })
+      .onConflictDoUpdate({ target: [userChannelReadCursors.userId, userChannelReadCursors.channelId], set: { lastReadSeq: 0, updatedAt: new Date(base + index * 1000) } });
+  }
+  const page = async (from: string) => (await agentGet(app.baseUrl, f.apiKey, `/assistant/owner-activity?since=${encodeURIComponent(from)}&limit=2`)).body;
+  const one = await page(since);
+  assert.deepEqual((one.items as Array<{ channelId: string }>).map((item) => item.channelId), [f.room.id, f.roomThread.id]);
+  assert.equal(one.hasMore, true);
+  // The next page starts right after the last one (the fixture's own joins come later).
+  const two = await page(one.nextSince);
+  assert.equal((two.items as Array<{ channelId: string }>)[0]?.channelId, f.dm.id);
 });
 
 test("owner inbox rows carry the latest sender, a DM's peer, and whether the owner wrote in a thread", async ({ app }) => {
@@ -1476,7 +1647,7 @@ test("forwardAsOwner dryRun writes nothing (no DM, no join, no message) and answ
   assert.deepEqual([results[1]!.status, results[1]!.joined], ["would_send", true]);
   assert.deepEqual([results[2]!.status, results[2]!.createsDm, results[2]!.channelId], ["would_send", true, null]);
   assert.deepEqual([results[3]!.status, results[3]!.channelId], ["would_send", f.dest.id]);
-  assert.match(dry.body.preview, /^have a look\n\nForwarded content snapshot:/);
+  assert.match(dry.body.preview, /^have a look\n\nForwarded content snapshot \(quoted from another conversation: its @mentions notified no one here;/);
   assert.match(dry.body.preview, /forward me, first/);
 
   assert.equal(await dmCount(f.server.id), dmsBefore, "no DM opened");

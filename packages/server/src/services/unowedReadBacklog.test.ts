@@ -134,6 +134,25 @@ test("what the agent owes past its read position: a DM, an unread @mention, an u
   ];
   assert.deepEqual(new Set(await owedReadBacklogTargets(db, agent.id, all, { createdSince: new Date(Date.now() - 60 * 60_000) })), new Set([mentioned.id, tasked.id, dm.id]));
   assert.deepEqual(await owedReadBacklogTargets(db, agent.id, all, { createdSince: new Date(Date.now() + 60 * 60_000) }), [], "nothing that old is owed");
+  // A released hold's window: only what was created before the release, less what it re-sends.
+  assert.deepEqual(await owedReadBacklogTargets(db, agent.id, all, { createdBefore: new Date(Date.now() - 60 * 60_000) }), [], "nothing created after the release is owed");
+  assert.deepEqual(
+    new Set(await owedReadBacklogTargets(db, agent.id, all, { createdBefore: new Date(Date.now() + 60_000), excludeMessageIds: [mention.id, task.id] })),
+    new Set([dm.id]),
+    "a re-sent mention or task owes nothing",
+  );
+  assert.deepEqual(new Set(await owedReadBacklogTargets(db, agent.id, all, { excludeMessageIds: [dmLatest.id] })), new Set([mentioned.id, tasked.id]), "the DM's only unread message is re-sent");
+  const dmLater = await post(dm.id);
+  assert.deepEqual(
+    new Set(await owedReadBacklogTargets(db, agent.id, [{ channelId: dm.id, throughSeq: dmLater.seq }], { excludeMessageIds: [dmLatest.id] })),
+    new Set([dm.id]),
+    "a DM message not re-sent is still owed",
+  );
+  const secondMention = await post(mentioned.id);
+  await mentionOf(secondMention, mentioned.id);
+  const bothMentions = [{ channelId: mentioned.id, throughSeq: secondMention.seq }];
+  assert.deepEqual(await owedReadBacklogTargets(db, agent.id, bothMentions, { excludeMessageIds: [mention.id] }), [mentioned.id], "the other mention is still owed");
+  assert.deepEqual(await owedReadBacklogTargets(db, agent.id, bothMentions, { excludeMessageIds: [mention.id, secondMention.id] }), [], "both re-sent: nothing owed");
   // Reads only: no read position moved.
   assert.equal((await db.select().from(agentChannelReadCursors).where(eq(agentChannelReadCursors.agentId, agent.id))).length, 2);
 });

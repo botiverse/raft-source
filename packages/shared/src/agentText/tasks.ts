@@ -4,9 +4,19 @@
 // contract, not an implementation detail.
 
 import { formatHint, RAFT_HINTS, type RaftHintStyle } from "../agentOps/hint";
+import { readRaftHint } from "../refusal";
 import { formatUtcTimestamp } from "../utcTimestamp";
 import { formatAgentTaskRef } from "./taskRef";
-import { AGENT_BODY_CONTINUATION_PREFIX, foldAgentOneLineText, indentAgentBodyContinuationLines } from "../agentMessageText";
+import { raftOneLineValue } from "./attachedFramesWrite";
+import {
+  formatAgentNotStartedTaskAssigneeLines,
+  formatAgentPendingMentionActions,
+  formatAgentSendDeliveryLines,
+  normalizeAgentNotStartedAgents,
+  normalizeAgentPendingMentionActions,
+  normalizeAgentUnresolvedMentionHandles,
+} from "./mentions";
+import { AGENT_BODY_CONTINUATION_PREFIX, foldAgentOneLineText, formatAgentSenderRef, indentAgentBodyContinuationLines, parseAgentExternalSender } from "../agentMessageText";
 
 /** Mirrors `TASK_CLAIM_REASON_ALREADY_CLAIMED_BY_YOU` on the shared root index (kept local so this module stays bundle-light). */
 export const AGENT_TASK_CLAIM_REASON_ALREADY_CLAIMED_BY_YOU = "already claimed by you";
@@ -77,9 +87,10 @@ function oneLineTaskTitle(title: string | undefined): string {
 
 /**
  * Task v2: the task's address (`#channel:#7`, `dm:@peer:#7`) when it is
- * addressed by ref — it has its own conversation, or it is a pre-v2 task on a
- * flag-on server whose conversation is created on its first write. Null for
- * every task on a flag-off server (pre-v2 output, unchanged).
+ * addressed by ref — it has its own conversation, or it is a pre-v2 task
+ * whose conversation is created on its first write. Null for a pre-v2 task
+ * from an older Server that predates (or had not turned on) task v2 (pre-v2
+ * output, unchanged).
  */
 export function agentTaskV2Ref(
   task: { taskNumber?: number; taskRef?: string | null; conversationAnchored?: boolean; conversationPending?: boolean },
@@ -113,7 +124,7 @@ function taskV2MessageRefs(
 
 /**
  * ` msg=<short>`: a pre-v2 task's host message, whose thread is its
- * discussion (flag-off servers; byte-identical to staging). Task v2 rows
+ * discussion (rows from older Servers without task v2). Task v2 rows
  * print their ref instead ({@link agentTaskV2Ref}, {@link taskV2MessageRefs}).
  */
 function taskMessageRef(task: { messageId?: string | null }, _channelRef: string | undefined): string {
@@ -246,6 +257,8 @@ export interface AgentCreateTasksData {
     assignee: string;
     state: "started" | "assigned";
   };
+  /** The assignee is an agent that can't start (`AgentApiNotStartedAgent`). */
+  notStartedAgents?: unknown;
 }
 
 /** Receipt for task create. */
@@ -274,7 +287,7 @@ export function formatAgentTasksCreated(channel: string, data: AgentCreateTasksD
     })
     .join("\n");
   const hintHeader = v2
-    ? "To discuss each task in its own conversation (the reply body is read from stdin):"
+    ? `To discuss each task in its own conversation${style === "cli" ? " (the reply body is read from stdin)" : ""}:`
     : "To follow up in each task's thread:";
 
   const receipt = data.assignmentReceipt
@@ -307,8 +320,14 @@ export function formatAgentTasksCreated(channel: string, data: AgentCreateTasksD
     rootNotes.set(t.sourceMessageId, `Source: the thread's root message msg=${t.sourceMessageId.slice(0, 8)} (you gave a reply in its thread, msg=${t.sourceThreadReplyId.slice(0, 8)}).`);
   }
   const rootNote = rootNotes.size > 0 ? `\n${[...rootNotes.values()].join("\n")}` : "";
+  // The assignee can't start: it will not pick the task up until that is fixed.
+  const notStarted = formatAgentNotStartedTaskAssigneeLines(
+    normalizeAgentNotStartedAgents(data),
+    data.tasks.length === 1 ? formatAgentTaskRef(channel, data.tasks[0]!.taskNumber) : null,
+  );
+  const notStartedNote = notStarted ? `\n${notStarted}` : "";
 
-  return (`Created ${data.tasks.length} task(s) in ${channel}:\n${created}${rootNote}${receipt}\n\n${hintHeader}\n${threadHints}${sourceHint}`);
+  return (`Created ${data.tasks.length} task(s) in ${channel}:\n${created}${notStartedNote}${rootNote}${receipt}\n\n${hintHeader}\n${threadHints}${sourceHint}`);
 }
 
 export interface AgentClaimConflict {
@@ -402,7 +421,7 @@ export function formatAgentClaimResults(channel: string, data: AgentClaimTasksDa
   // created the task and the message it came from.
   const claimedV2Refs = data.results.filter((r) => r.success && r.taskRef).map((r) => r.taskRef!);
   const threadHint = claimedV2
-    ? `\n\nFollow up in each task's conversation (the reply body is read from stdin):\n${claimedV2}\n\n${answerWhereTheySpoke(claimedV2Refs, style)}`
+    ? `\n\nFollow up in each task's conversation${style === "cli" ? " (the reply body is read from stdin)" : ""}:\n${claimedV2}\n\n${answerWhereTheySpoke(claimedV2Refs, style)}`
     : claimedMsgs
       ? `\n\nFollow up in each task's thread:\n${claimedMsgs}`
       : "";
@@ -426,6 +445,25 @@ export function formatAgentTaskAssigned(taskNumber: number, assignee: string | n
 }
 
 /**
+ * After an agent hands a task to a person with a reason (the assign
+ * success's `handoff`, agentApiTaskAssignHandoffSchema): the Server's
+ * conditional line and the reply step in this client's form. Null when there is no usable `handoff` (an agent assignee, yourself,
+ * a clear, an unchanged assignment, an older Server). A tool-mode caller gets
+ * the `tasks_reply` operation; a hint without one gives the note alone.
+ */
+export function formatAgentTaskHandoff(handoff: unknown, style: RaftHintStyle = "cli"): string | null {
+  if (!handoff || typeof handoff !== "object") return null;
+  const { note, next } = handoff as Record<string, unknown>;
+  if (typeof note !== "string" || !note.trim()) return null;
+  // The line, then the step. A hint a tool-mode caller cannot run (no `op`):
+  // the line alone.
+  const hint = readRaftHint(next);
+  const line = foldAgentOneLineText(note);
+  if (hint && (style === "cli" || hint.op)) return `${line}:\n${formatHint(hint, style)}`;
+  return `${line}.`;
+}
+
+/**
  * `status` is what the server stored. `requestedStatus` is what the caller
  * asked for: a task v2 task asked for in_review stores in_progress
  * (#wg-task-v2:f7043517), and the receipt says so instead of the request.
@@ -436,6 +474,7 @@ export function formatAgentTaskStatusUpdated(
   taskRef?: string | null,
   style: RaftHintStyle = "cli",
   requestedStatus?: string,
+  resultTo?: { target: string; requester: string } | null,
 ): string {
   const moved = `${taskLabel(taskNumber, taskRef)} moved to ${status}.`;
   if (requestedStatus === "in_review" && status !== "in_review") {
@@ -445,9 +484,25 @@ export function formatAgentTaskStatusUpdated(
   // Task v2: finished work goes to done and its result to the person who
   // asked, where they spoke (#wg-task-v2:98488173). in_review is no
   // longer used (#wg-task-v2:f7043517): it is still accepted; steer away from it.
-  if (status === "done") return `${moved}\n\nNot sent the result yet? ${answerWhereTheySpoke([taskRef], style)}`;
+  if (status === "done") {
+    // The server says where (notifications step 2): the thread of the message
+    // the task came from, its writer @mentioned so the result reaches them.
+    // Older servers don't: the line points at task view.
+    if (resultTo?.target && resultTo.requester) return `${moved}\n\n${sendResultTo(resultTo, style)}`;
+    return `${moved}\n\nNot sent the result yet? ${answerWhereTheySpoke([taskRef], style)}`;
+  }
   if (status !== "in_review") return moved;
   return `${moved}\n\nDon't leave it in in_review: it is no longer used. Finished: set it done. Waiting on someone's decision or input: set it in_progress, assign it to them, and say in its conversation exactly what you need. ${answerWhereTheySpoke([taskRef], style)}`;
+}
+
+/**
+ * The send for a done task's result: in the thread of the message the task
+ * came from, starting with the @mention of whoever asked there (a thread
+ * reply alone does not reach them).
+ */
+function sendResultTo(resultTo: { target: string; requester: string }, style: RaftHintStyle): string {
+  const requester = foldAgentOneLineText(resultTo.requester);
+  return `Not sent the result yet? Send it to @${requester}, in the thread of the message the task came from:\n${formatHint(RAFT_HINTS.messageSendContent({ target: resultTo.target, content: `@${requester} <the result>` }), style)}`;
 }
 
 /**
@@ -684,6 +739,8 @@ export interface AgentTaskViewMessageLike {
   sender_type?: string | null;
   senderName?: string | null;
   sender_name?: string | null;
+  /** The author is not a Raft account (shared AgentExternalSender); printed `slack:"Cindy Z"`, never `@…`. */
+  external_sender?: unknown;
   content?: string | null;
   attachments?: Array<{ id: string; filename: string }>;
   [key: string]: unknown;
@@ -716,10 +773,10 @@ function taskViewMessageLine(m: AgentTaskViewMessageLike): string {
   const type = m.sender_type ?? m.senderType ?? null;
   const seq = typeof m.seq === "number" ? ` seq=${m.seq}` : "";
   const attachments = m.attachments?.length
-    ? ` [${m.attachments.length} attachment${m.attachments.length > 1 ? "s" : ""}: ${m.attachments.map((a) => `${indentAgentBodyContinuationLines(a.filename)} (id:${a.id})`).join(", ")}]`
+    ? ` [${m.attachments.length} attachment${m.attachments.length > 1 ? "s" : ""}: ${m.attachments.map((a) => `${indentAgentBodyContinuationLines(a.filename)} (id:${raftOneLineValue(String(a.id))})`).join(", ")}]`
     : "";
   const body = indentAgentBodyContinuationLines(m.content ?? "");
-  return `- [msg=${id ? id.slice(0, 8) : "-"}${seq} time=${time ? formatUtcTimestamp(time) : "-"}${type ? ` type=${type}` : ""}] @${foldAgentOneLineText(m.sender_name ?? m.senderName ?? "unknown")}: ${body}${attachments}`;
+  return `- [msg=${id ? id.slice(0, 8) : "-"}${seq} time=${time ? raftOneLineValue(formatUtcTimestamp(time)) : "-"}${type ? ` type=${raftOneLineValue(type)}` : ""}] ${formatAgentSenderRef(foldAgentOneLineText(m.sender_name ?? m.senderName ?? "unknown"), parseAgentExternalSender(m.external_sender))}: ${body}${attachments}`;
 }
 
 /**
@@ -782,7 +839,7 @@ export function formatAgentTaskView(data: AgentTaskViewData, style: RaftHintStyl
 
   const oldestSeq = data.recentMessages.find((m) => typeof m.seq === "number")?.seq;
   lines.push("Next:");
-  lines.push(`  reply (body on stdin): ${formatHint(RAFT_HINTS.taskReply(taskRef), style)}`);
+  lines.push(`  reply${style === "cli" ? " (body on stdin)" : ""}: ${formatHint(RAFT_HINTS.taskReply(taskRef), style)}`);
   lines.push(`  read the discussion: ${formatHint(RAFT_HINTS.taskRead(
     data.hasOlder && typeof oldestSeq === "number" ? { ref: taskRef, before: oldestSeq } : { ref: taskRef },
   ), style)}`);
@@ -810,6 +867,29 @@ export function formatAgentTaskFollowResult(data: { taskRef: string; following: 
 /** `raft task reply <ref>` receipt (task v2). */
 export function formatAgentTaskReplySent(taskRef: string, messageId: string, queued = false): string {
   return `${queued ? "Reply queued to" : "Reply sent to"} ${taskRef}. Message ID: ${messageId}`;
+}
+
+/**
+ * The whole `raft task reply <ref>` receipt (SDK `tasks.reply` too) for a
+ * reply the Server sent: each @mention that reached no one first, with the
+ * command that delivers it, then the receipt and the agents it reached.
+ * `data` is the Server's `sent` answer.
+ */
+export function formatAgentTaskReplyReceipt(taskRef: string, data: { messageId: string }, style: RaftHintStyle = "cli"): string {
+  const pendingMentionActions = normalizeAgentPendingMentionActions(data);
+  const unresolvedMentionHandles = normalizeAgentUnresolvedMentionHandles(data);
+  const undelivered = pendingMentionActions.length + unresolvedMentionHandles.length;
+  const mentionSection = undelivered > 0
+    ? `${formatAgentPendingMentionActions(pendingMentionActions, { source: "send", unresolvedMentionHandles, hints: style }).trimEnd()}\n\n`
+    : "";
+  const deliveredLine = formatAgentSendDeliveryLines(data);
+  return `${mentionSection}${formatAgentTaskReplySent(taskRef, data.messageId, undelivered > 0)}${deliveredLine ? `\n${deliveredLine}` : ""}`;
+}
+
+/** The receipt when the answer was lost and a reconciliation found the reply committed: sent once, delivery unknown. */
+export function formatAgentTaskReplyCommitted(taskRef: string, messageId: string): string {
+  return `${formatAgentTaskReplySent(taskRef, messageId)}\n`
+    + "The original response was lost, so delivery details are unavailable; the reply was not sent twice.";
 }
 
 export interface AgentFollowedTaskLike {

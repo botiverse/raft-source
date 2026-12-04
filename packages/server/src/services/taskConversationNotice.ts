@@ -10,7 +10,6 @@ import { autoFocusOwnTask } from "./agentFocusAuto";
 import { ensureTaskConversationAndBroadcast } from "./taskMutationBroadcast";
 import { insertTaskConversationFollow, resolveFollowerLocalTaskConversation, type CreatedTaskConversation } from "./taskConversationService";
 import { formatRaftChannelTaskRef, TASK_ASSIGNMENT_NOTICE_KIND, type TaskAssignmentNoticeMetadata, type TaskAssignmentNoticeParty } from "@botiverse/raft-shared";
-import { sql } from "drizzle-orm";
 import { getDb } from "../db/index";
 
 /**
@@ -22,9 +21,9 @@ import { getDb } from "../db/index";
  * written (taskConversationService.ensureTaskConversation), so its events
  * never land in its old host message's thread.
  *
- * Without a conversation (flag off, the task never had one) the line keeps
- * the pre-v2 behaviour exactly: the caller's legacy text in the host message's
- * thread (or nothing, where staging posted nothing).
+ * Without a conversation (none can be created: the task's channel is gone)
+ * the line keeps the pre-v2 behaviour: the caller's legacy text in the host
+ * message's thread (or nothing, where staging posted nothing).
  *
  * Assignment by someone else (spec §4, decided 2026-10-21): the assignee
  * FOLLOWS the conversation (reason `assigned`) and gets one personal
@@ -43,6 +42,12 @@ import { getDb } from "../db/index";
  */
 
 export type TaskNoticeActor = { type: "user" | "agent"; id: string };
+
+/** Who holds a task (its claimedBy pair) as a notice party; null when nobody does. */
+export function taskPreviousAssignee(task: { claimedByType: string | null; claimedById: string | null }): TaskNoticeActor | null {
+  if (!task.claimedById || (task.claimedByType !== "user" && task.claimedByType !== "agent")) return null;
+  return { type: task.claimedByType, id: task.claimedById };
+}
 
 /** Display name of an actor for a lifecycle line. */
 export async function describeTaskNoticeActor(actor: TaskNoticeActor): Promise<string> {
@@ -87,10 +92,20 @@ async function describeTaskNoticeParty(party: TaskNoticeActor): Promise<TaskAssi
  * <reason>"), so the assignee's notification carries it too. `actionMetadata`
  * is the line's structure (`TaskAssignmentNoticeMetadata`): web draws a
  * hand-off with a reason as a card from it.
+ *
+ * A change involves up to three people (#wg-task-v2:#29, xxchan): who made
+ * it, who held the task, who holds it now. When someone else held it, the
+ * line names them too ("📌 xxchan reassigned #12 "…" from @tygg to @yezizp:
+ * <reason>", "📌 xxchan took #12 "…" from @tygg") and they are notified once
+ * (`previousAttention`): the task no longer waits on them, and an agent must
+ * stop working on it. Unassigning stays a line that notifies nobody (decided
+ * 2026-10-21); its structure still records who held it.
  */
 export async function buildTaskAssignmentNotice(input: {
   actor: TaskNoticeActor;
   assignee: TaskNoticeActor | null;
+  /** Who held the task before this change; null or omitted when nobody did. */
+  previousAssignee?: TaskNoticeActor | null;
   taskNumber: number;
   title: string;
   /** Handing it to someone else: what it waits on them for, already normalized (`checkTaskAssignReason`). */
@@ -98,6 +113,8 @@ export async function buildTaskAssignmentNotice(input: {
 }): Promise<{
   content: string;
   attention: messageService.ResolvedMentionFact | null;
+  /** The previous assignee, when someone else took the task from them: notified, not made to follow. */
+  previousAttention: messageService.ResolvedMentionFact | null;
   /** The new assignee (self or someone else): follows the conversation. Null on unassign. */
   follower: TaskNoticeActor | null;
   actionMetadata: TaskAssignmentNoticeMetadata;
@@ -106,32 +123,56 @@ export async function buildTaskAssignmentNotice(input: {
   const actorName = actorParty.type === "agent" ? actorParty.displayName ?? "an agent" : actorParty.displayName ?? "someone";
   const summary = messageService.summarizeForSystemMessage(input.title);
   const label = `#${input.taskNumber} "${summary}"`;
+  const same = (a: TaskNoticeActor | null | undefined, b: TaskNoticeActor | null | undefined) => Boolean(a && b && a.type === b.type && a.id === b.id);
+  // Who held it, when the task changed hands (never the new assignee itself).
+  const previous = input.previousAssignee && !same(input.previousAssignee, input.assignee) ? input.previousAssignee : null;
+  const previousParty = previous ? await describeTaskNoticeParty(previous) : null;
+  // Someone else handed or took it from them: named in the line and notified.
+  const previousAttention = previous && input.assignee && !same(previous, input.actor) ? await resolveTaskAssigneeAttention(previous) : null;
+  const fromTail = previousAttention ? ` from @${previousAttention.name}` : "";
   const metadata = (assignee: TaskAssignmentNoticeParty | null, reason?: string): TaskAssignmentNoticeMetadata => ({
     kind: TASK_ASSIGNMENT_NOTICE_KIND,
     taskNumber: input.taskNumber,
     actor: actorParty,
     assignee,
+    previousAssignee: previousParty,
     ...(reason && { reason }),
   });
   if (!input.assignee) {
-    return { content: `🔓 ${actorName} unassigned ${label}`, attention: null, follower: null, actionMetadata: metadata(null) };
+    return { content: `🔓 ${actorName} unassigned ${label}`, attention: null, previousAttention: null, follower: null, actionMetadata: metadata(null) };
   }
   const follower = { type: input.assignee.type, id: input.assignee.id };
-  if (input.assignee.type === input.actor.type && input.assignee.id === input.actor.id) {
-    return { content: `📌 ${actorName} took ${label}`, attention: null, follower, actionMetadata: metadata(actorParty) };
+  if (same(input.assignee, input.actor)) {
+    return { content: `📌 ${actorName} took ${label}${fromTail}`, attention: null, previousAttention, follower, actionMetadata: metadata(actorParty) };
   }
   const reasonTail = input.reason ? `: ${input.reason}` : "";
   const assigneeParty = await describeTaskNoticeParty(input.assignee);
   const attention = await resolveTaskAssigneeAttention(input.assignee);
   if (!attention) {
-    return { content: `📌 ${actorName} assigned ${label}${reasonTail}`, attention: null, follower, actionMetadata: metadata(assigneeParty, input.reason) };
+    return { content: `📌 ${actorName} assigned ${label}${reasonTail}`, attention: null, previousAttention, follower, actionMetadata: metadata(assigneeParty, input.reason) };
   }
   return {
-    content: `📌 ${actorName} assigned ${label} to @${attention.name}${reasonTail}`,
+    content: previousAttention
+      ? `📌 ${actorName} reassigned ${label}${fromTail} to @${attention.name}${reasonTail}`
+      : `📌 ${actorName} assigned ${label} to @${attention.name}${reasonTail}`,
     attention,
+    previousAttention,
     follower,
     actionMetadata: metadata(assigneeParty, input.reason),
   };
+}
+
+/**
+ * The structure of a release line ("🔓 Cody released #7 "…""): nobody holds
+ * the task now, so web knows nobody held it before the next hand-off
+ * (#wg-task-v2:#29). `previousAssignee` is who held it when the write ran,
+ * which is not always the actor: a member may release someone else's task.
+ */
+export async function buildTaskReleaseNoticeMetadata(input: { actor: TaskNoticeActor; taskNumber: number; previousAssignee: TaskNoticeActor | null }): Promise<TaskAssignmentNoticeMetadata> {
+  const actor = await describeTaskNoticeParty(input.actor);
+  const same = input.previousAssignee && input.previousAssignee.type === input.actor.type && input.previousAssignee.id === input.actor.id;
+  const previousAssignee = !input.previousAssignee ? null : same ? actor : await describeTaskNoticeParty(input.previousAssignee);
+  return { kind: TASK_ASSIGNMENT_NOTICE_KIND, taskNumber: input.taskNumber, actor, assignee: null, previousAssignee };
 }
 
 /**
@@ -231,7 +272,7 @@ async function buildTaskClaimNoticeLines(input: {
  * A committed claim, announced: the claimer follows the task conversation
  * (reason `assigned`, an explicit unfollow reactivated) and the conversation
  * gets the claim's lines (buildTaskClaimNotices), in order. Without a
- * conversation (flag off) `legacyContent` goes to the host message's thread
+ * conversation (its channel is gone) `legacyContent` goes to the host message's thread
  * as before task v2 (null = staging posted nothing). Never throws: the claim
  * already committed.
  */
@@ -308,9 +349,10 @@ function localConversationFor(conversation: CreatedTaskConversation, localChanne
 
 /**
  * Post a lifecycle line into the task's conversation, creating it first for a
- * pre-v2 task on a flag-on server. `attention` (assignment by someone else)
- * makes the assignee follow and notifies them once. Without a conversation
- * (flag off): `legacyContent` goes to the host message's thread as before task
+ * pre-v2 task. `attention` (assignment by someone else)
+ * makes the assignee follow and notifies them once; `previousAttention` (the
+ * task taken from them by someone else) notifies them once, no follow change. Without a conversation
+ * (the task's channel is gone): `legacyContent` goes to the host message's thread as before task
  * v2 (`null` = staging posted nothing here). Returns the persisted notice, or
  * null when nothing was posted. Throws on failure — route callers that must
  * not fail the already-committed mutation catch and log.
@@ -326,12 +368,14 @@ export async function postTaskConversationNotice(
     content: string | null;
     /** The new assignee, when someone else handed them the task. */
     attention?: messageService.ResolvedMentionFact | null;
+    /** The previous assignee, when someone else took the task from them. */
+    previousAttention?: messageService.ResolvedMentionFact | null;
     /**
      * The new assignee who follows without being notified (self-claim / took
      * it). `attention` implies its own follow.
      */
     follower?: TaskNoticeActor | null;
-    /** Flag-off text for the host message's thread; null = post nothing; undefined = `content`. */
+    /** Text for the host message's thread when there is no conversation; null = post nothing; undefined = `content`. */
     legacyContent?: string | null;
     /** The line's structure (an assignment line's `TaskAssignmentNoticeMetadata`); conversation line only. */
     actionMetadata?: TaskAssignmentNoticeMetadata;
@@ -342,6 +386,8 @@ export async function postTaskConversationNotice(
     createdByUserId: input.actor.type === "user" ? input.actor.id : null,
   });
   const attention = input.attention && input.attention.type !== "external" ? input.attention : null;
+  const previousAttention = input.previousAttention && input.previousAttention.type !== "external" ? input.previousAttention : null;
+  const attentionTargets = [attention, previousAttention].filter((target): target is messageService.ResolvedMentionFact => target !== null);
   const follower: TaskNoticeActor | null = attention
     ? { type: attention.type as "user" | "agent", id: attention.id }
     : input.follower ?? null;
@@ -364,13 +410,17 @@ export async function postTaskConversationNotice(
   if (input.content === null) return null;
   const localConversationId = localConversationFor(conversation, input.localChannel.id);
   return messageService.broadcastSystemMessageToLocalSurfaces(io, agentOrchestrator, localConversationId, input.content, {
+    // The producer follows the new assignee: a reassignment is an assignment
+    // (`task_assigned`, which also reaches the assignee it was taken from); a
+    // "took … from @prev" stays a lifecycle line for the conversation's
+    // audience, with the previous assignee a personal target on it.
     inboxFactPolicy: attention
       ? {
         mode: "record",
         // Its own subtype: the notification pipeline treats an assignment as
         // `task_assigned` (reaches the assignee), not a `task_status` change.
         producer: "task.assignment_receipt",
-        reason: "a task assignment is durable directed attention for its assignee",
+        reason: "a task assignment is durable directed attention for its assignee (and for the assignee it was taken from)",
         causalActor: input.actor,
       }
       : {
@@ -379,12 +429,12 @@ export async function postTaskConversationNotice(
         reason: "task status transitions are a collaboration signal for the task conversation audience",
         causalActor: input.actor,
       },
-    ...(attention && { personalAttentionTargets: [attention] }),
+    ...(attentionTargets.length > 0 && { personalAttentionTargets: attentionTargets }),
     ...(input.actionMetadata && { actionMetadata: input.actionMetadata }),
   });
 }
 
-/** Pre-v2 (flag off): the lifecycle line in the host message's thread, exactly as staging. */
+/** No conversation (the task's channel is gone): the lifecycle line in the host message's thread, as before task v2. */
 async function postLegacyHostThreadNotice(
   io: SocketServer,
   agentOrchestrator: AgentOrchestrator,
@@ -401,10 +451,21 @@ async function postLegacyHostThreadNotice(
   const task = await taskService.getLegacyTask(input.taskId);
   if (!task?.messageId) return null;
   // Soft-deleted ordinary channels cannot act as a live projection surface;
-  // keep the pre-joint orphan path for those historical tasks.
-  const thread = input.localChannel.deletedAt
-    ? await channelService.getOrCreateThread(task.messageId, input.actor.id, input.actor.type)
-    : await channelService.getOrCreateThreadForChannel(input.localChannel.id, task.messageId, input.actor.id, input.actor.type);
+  // keep the pre-joint orphan path for those historical tasks. A host
+  // message is always top-level (a task is never made in a thread or task
+  // conversation: convertMessageToTask, createTasks); should one sit in a
+  // sub-conversation anyway, the line is skipped, as threads never nest.
+  const thread = await (input.localChannel.deletedAt
+    ? channelService.getOrCreateThread(task.messageId, input.actor.id, input.actor.type)
+    : channelService.getOrCreateThreadForChannel(input.localChannel.id, task.messageId, input.actor.id, input.actor.type)
+  ).catch((err: unknown) => {
+    if (err instanceof channelService.NestedThreadUnsupportedError) {
+      console.warn(`[taskConversationNotice] task ${input.taskId}: host message is in a sub-conversation; lifecycle line skipped`);
+      return null;
+    }
+    throw err;
+  });
+  if (!thread) return null;
   return messageService.broadcastSystemMessageToLocalSurfaces(io, agentOrchestrator, thread.id, content, {
     inboxFactPolicy: {
       mode: "record",
@@ -415,7 +476,7 @@ async function postLegacyHostThreadNotice(
   });
 }
 
-/** Pre-v2 assignment line wording (no mention), for the flag-off host thread. */
+/** Pre-v2 assignment line wording (no mention), for the host thread of a task without a conversation. */
 export async function buildLegacyTaskAssignmentLine(input: {
   actor: TaskNoticeActor;
   assignee: TaskNoticeActor | null;
@@ -434,7 +495,7 @@ export async function buildLegacyTaskAssignmentLine(input: {
 }
 
 /**
- * Task v2 (flag on) assigned creation: creating a task posts nothing in the
+ * Task v2 assigned creation: creating a task posts nothing in the
  * channel, so instead of the channel assignment receipt each new task's
  * conversation gets the same assignment line a later assign writes — it
  * mentions the assignee (inbox entry / agent wake, once) when someone else was
@@ -508,9 +569,21 @@ export async function publishTaskResourceReceiptLine(
  * sees the request was taken where they asked, and an agent about to answer
  * the same request sees it first (#wg-task-v2:98488173). The same whoever
  * creates it and whoever wrote the message, the creator's own included
- * (stdrc: a person's create and an agent's do not differ). The sender follows
- * the thread (as when a reply lands under their message). Never throws: the
- * creation already committed.
+ * (stdrc: a person's create and an agent's do not differ).
+ *
+ * The line only labels the message: it does not make the sender follow the
+ * thread and records no inbox facts, so on its own it leaves no unread "new"
+ * on the thread, no Activity row and no push (#wg-task-v2:885317c5, a sender
+ * had to open thread after thread to clear it). Without facts the sender (a
+ * thread parent's author is a same-send receiver of a system line) gets
+ * nothing; agents already following still receive it through their follow.
+ * The signal that the request was taken is the taker's own reply under the
+ * message, which makes the sender follow from that reply on (an "authored"
+ * follow joined just before it), the line before it read. The line carries
+ * the creator as its causal actor, so it is never unread for the creator,
+ * like their own send. Anyone else who already follows the thread sees the
+ * line live and as new, but gets no push.
+ * Never throws: the creation already committed.
  */
 export async function announceTasksCreatedFromSourceMessages(
   io: SocketServer,
@@ -539,25 +612,21 @@ export async function announceTasksCreatedFromSourceMessages(
         .map((task) => `${ref(task.taskNumber)} "${messageService.summarizeForSystemMessage(task.title)}"`)
         .join(", ");
       const content = `📌 ${actorName} created ${list} from this message`;
-      const thread = input.localChannel.deletedAt
-        ? await channelService.getOrCreateThread(sourceMessageId, input.actor.id, input.actor.type)
-        : await channelService.getOrCreateThreadForChannel(input.localChannel.id, sourceMessageId, input.actor.id, input.actor.type);
-      if (input.localChannel.type !== "joint") {
-        // Joined through the thread's latest seq, as the "authored" follow on
-        // a reply is: the line below (and anything after) reads as new.
-        try {
-          const latest = await getDb().execute(sql`SELECT COALESCE(MAX(seq), 0) AS seq FROM messages WHERE channel_id = ${thread.id}`);
-          const joinedThroughSeq = Number((latest.rows[0] as { seq?: number | string } | undefined)?.seq ?? 0);
-          await channelService.recordThreadFollow(source.senderType, source.senderId, thread.id, sourceMessageId, "authored", { joinedThroughSeq });
-        } catch (err) {
-          console.error(`[taskConversationNotice] source ${sourceMessageId}: failed to follow its sender:`, err);
-        }
-      }
+      // A source message is always top-level (assertTaskSourceMessages); one
+      // in a sub-conversation anyway gets no line: threads never nest.
+      const thread = await (input.localChannel.deletedAt
+        ? channelService.getOrCreateThread(sourceMessageId, input.actor.id, input.actor.type)
+        : channelService.getOrCreateThreadForChannel(input.localChannel.id, sourceMessageId, input.actor.id, input.actor.type)
+      ).catch((err: unknown) => {
+        if (err instanceof channelService.NestedThreadUnsupportedError) return null;
+        throw err;
+      });
+      if (!thread) continue;
       await messageService.broadcastSystemMessageToLocalSurfaces(io, agentOrchestrator, thread.id, content, {
         inboxFactPolicy: {
-          mode: "record",
+          mode: "skip",
           producer: "task.lifecycle_thread",
-          reason: "a request taken as a task is a collaboration signal for its message's thread",
+          reason: "the line only labels the message; the taker's own reply under it is the signal",
           causalActor: input.actor,
         },
       });

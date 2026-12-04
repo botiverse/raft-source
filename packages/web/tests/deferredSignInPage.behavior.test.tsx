@@ -12,6 +12,7 @@ vi.mock("../src/components/auth/SignInPage", async () => {
   return {
     SignInPage: ({ purpose }: { purpose?: string }) => <div data-testid="sign-in-page-loaded">{purpose}</div>,
     PendingSecondFactorSignInStep: () => null,
+    PendingDesktopSocialConsentStep: () => null,
   };
 });
 

@@ -258,7 +258,8 @@ test.each(["other", "self", "disabled"] as const)("verified Slack bots: %s sende
     const [receipt] = await surface.db.select().from(externalInboundEvents).where(eq(externalInboundEvents.providerEventId, aad.providerEventId));
     const delivered = await surface.db.select().from(messages).where(eq(messages.id, receipt!.committedMessageId!));
     assert.equal(delivered.length, 1);
-    assert.match(delivered[0]!.content, /@otherbot/);
+    assert.match(delivered[0]!.content, /\+slack:otherbot$/);
+    assert.doesNotMatch(delivered[0]!.content, /@otherbot/);
     assert.equal((await surface.db.select().from(externalMentionFacts).where(eq(externalMentionFacts.messageId, delivered[0]!.id))).length, 0,
       "bot targets stay non-clickable and non-notifying until the separate identity mapping work");
     assert.equal(delivered[0]!.senderType, "external_projection");
@@ -1576,9 +1577,11 @@ test.each(["anonymous", "unresolved", "unknown_present", "unknown_departed"] as 
       in() { return { in() { return { socketsJoin() {} }; }, socketsJoin() {} }; } };
     await emitExternalProjectionMessageToFrontend(io as never, message.id);
     assert.ok(emitted.some(mobileAccepts), "realtime emission must retain the mobile-compatible anonymous author");
-    assert.deepEqual(JSON.parse(JSON.stringify(toAgentVisibleExternalMessage(enriched))), { sender_id: "", senderId: "" });
+    // An anonymous author is still not a Raft account: agents read `+slack:Slack`, never a bare name.
+    assert.deepEqual(JSON.parse(JSON.stringify(toAgentVisibleExternalMessage(enriched, "snake"))), {
+      sender_name: "+slack:Slack", external_sender: { source: "slack", display_name: "Slack" }, sender_id: "", senderId: "" });
     assert.equal(agentApiMessageEnvelopeSchema.safeParse({ sender_type: "third_party_app", sender_name: "Slack",
-      content: message.content, ...toAgentVisibleExternalMessage(enriched) }).success, true);
+      content: message.content, ...toAgentVisibleExternalMessage(enriched, "snake") }).success, true);
     const projected = projectAgentVisibleHttpMessageResponse(enriched, message.content, reader.id);
     const parsedProjected = agentApiMessageEnvelopeSchema.safeParse(JSON.parse(JSON.stringify(projected)));
     assert.equal(parsedProjected.success, true, parsedProjected.success ? "" : JSON.stringify(parsedProjected.error.issues));

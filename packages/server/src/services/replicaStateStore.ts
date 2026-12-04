@@ -21,6 +21,8 @@ import {
   getAgentActivities,
   getWakeCrashLoopState,
   compareAndSetWakeCrashLoopState,
+  getAgentDeliveryHold,
+  compareAndSetAgentDeliveryHold,
   setAgentRuntimeError,
   getAgentRuntimeError,
   getAgentRuntimeErrors,
@@ -29,6 +31,8 @@ import {
   clearAgentContextViewAvailability,
   setReadyOwedWakeAt,
   getReadyOwedWakeAt,
+  setHoldReleaseNoticeAt,
+  getHoldReleaseNoticeAt,
   claimDiskCredentialLift,
   createAgentContextViewRequest,
   getAgentContextViewRequest,
@@ -36,6 +40,7 @@ import {
   setMachineMeta,
   getMachineMeta,
   clearMachineMeta,
+  redisDeliveryHoldEpisodeStore,
   type MachineMeta,
   type AgentContextViewRequestRecord,
   type AgentContextViewRequestClaim,
@@ -55,6 +60,7 @@ import type {
   SpawnFailureActivityDiagnostic,
   ToolStuckActivityDiagnostic,
   CredentialHoldActivityDiagnostic,
+  DeliveryHoldActivityDiagnostic,
 } from "@botiverse/raft-shared";
 
 /**
@@ -73,6 +79,10 @@ export interface PersistedActivityTypedCarriers {
   toolStuck?: ToolStuckActivityDiagnostic;
   /** Reconciler step 4b: the held notice's typed reason, when the snapshot is an idle write showing it. */
   credentialHold?: CredentialHoldActivityDiagnostic;
+  /** The daemon's delivery hold (DAEMON_CAPABILITY_DELIVERY_HOLD_V1), whatever the detail kind. */
+  deliveryHold?: DeliveryHoldActivityDiagnostic;
+  /** The session's reported live service tier (e.g. `default`, `priority`, `fast`). */
+  serviceTier?: string;
 }
 
 export interface PersistedAgentActivity {
@@ -87,6 +97,8 @@ export interface PersistedAgentActivity {
 }
 import type { AgentContextViewRequestId, AgentRuntimeErrorState, MachineId } from "@botiverse/raft-shared";
 import type { WakeCrashLoopEpisodeState, WakeCrashLoopStateRecord } from "./wakeCrashLoopBreaker";
+import type { AgentDeliveryHold, AgentDeliveryHoldRecord } from "./agentDeliveryHold";
+import type { DeliveryHoldEpisodeStore } from "./deliveryHoldOwnerNotice";
 import type { MachineConnectTraceContext } from "../tracing/migrationTraceContext";
 
 export type { MachineMeta, AgentRuntimeErrorMirror, AgentContextViewAvailabilityRecord, AgentContextViewRequestRecord, AgentContextViewRequestClaim };
@@ -150,12 +162,34 @@ export interface ReplicaStateStore {
   setReadyOwedWakeAt?(agentId: string, atMs: number): Promise<void>;
   getReadyOwedWakeAt?(agentId: string): Promise<number | null>;
   /**
+   * #136: when a released delivery hold last sent the agent its inbox notice
+   * (epoch ms; 24 h TTL), shared by every replica. Read only by the release's
+   * owed check, never by a `ready`. Optional for hand-built stores: without it
+   * the release sends no notice (fail closed; a start still goes out).
+   */
+  setHoldReleaseNoticeAt?(agentId: string, atMs: number): Promise<void>;
+  getHoldReleaseNoticeAt?(agentId: string): Promise<number | null>;
+  /**
    * Reconciler step 15: claim the one disk-sign-in lift a Computer and runtime
    * get per window (15 min), shared by every replica. Optional for hand-built
    * stores: without it a disk lift is dropped (fail closed; a web login still lifts).
    */
   claimDiskCredentialLift?(machineId: string, runtime: string): Promise<boolean>;
   compareAndSetWakeCrashLoopState(agentId: string, expectedVersion: number, state: WakeCrashLoopEpisodeState): Promise<boolean>;
+  /**
+   * A daemon's delivery hold per agent (agentDeliveryHold.ts), shared across
+   * replicas, compare-and-set like the crash-loop state. Optional only for
+   * the hand-built stores of tests (13 of them): without it no hold is
+   * recorded or read. The Redis store always has it.
+   */
+  getAgentDeliveryHold?(agentId: string): Promise<AgentDeliveryHoldRecord | null>;
+  compareAndSetAgentDeliveryHold?(agentId: string, expectedVersion: number, hold: AgentDeliveryHold | null): Promise<boolean>;
+  /**
+   * Delivery hold episodes for the owner's long-hold notice
+   * (deliveryHoldOwnerNotice.ts). Optional for hand-built test stores:
+   * without it no owner is told. The Redis store always has it.
+   */
+  deliveryHoldEpisodes?: DeliveryHoldEpisodeStore;
   setMachineMeta(machineId: string, meta: MachineMeta): Promise<void>;
   getMachineMeta(machineId: string): Promise<MachineMeta | null>;
   clearMachineMeta(machineId: string): Promise<void>;
@@ -192,6 +226,9 @@ export const redisReplicaStateStore: ReplicaStateStore = {
   getAgentActivities,
   getWakeCrashLoopState,
   compareAndSetWakeCrashLoopState,
+  getAgentDeliveryHold,
+  compareAndSetAgentDeliveryHold,
+  deliveryHoldEpisodes: redisDeliveryHoldEpisodeStore,
   setAgentRuntimeError,
   getAgentRuntimeError,
   getAgentRuntimeErrors,
@@ -200,6 +237,8 @@ export const redisReplicaStateStore: ReplicaStateStore = {
   clearAgentContextViewAvailability,
   setReadyOwedWakeAt,
   getReadyOwedWakeAt,
+  setHoldReleaseNoticeAt,
+  getHoldReleaseNoticeAt,
   claimDiskCredentialLift,
   setMachineMeta,
   getMachineMeta,

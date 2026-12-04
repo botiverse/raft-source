@@ -37,7 +37,7 @@ export function DeleteAccountSection() {
         title={formatMessage({ id: "accountDeletion.rowTitle" })}
         description={formatMessage({ id: "accountDeletion.rowDescription" })}
         actionLabel={formatMessage({ id: "accountDeletion.action" })}
-        actionIcon={<Trash2 size={14} />}
+        actionIcon={<Trash2 />}
         onAction={handleOpen}
       />
     </div>

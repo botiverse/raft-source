@@ -7,6 +7,10 @@ import type { ActivitySortDirection } from "./inboxStore";
 // each (task #5).
 const PAGE_SIZE = 50;
 let activeSavedListRequestId = 0;
+let inFlightSavedKey: string | null = null;
+let inFlightSavedPromise: Promise<boolean> | null = null;
+let lastLoadedKey: string | null = null;
+let lastLoadedAt = 0;
 
 export interface SavedEntry {
   messageId: string;
@@ -39,6 +43,10 @@ interface SavedState {
   /** Set of saved message IDs for quick lookup */
   savedIds: Set<string>;
   loading: boolean;
+  /** True once the first saved-list read has succeeded for the active server. */
+  loaded: boolean;
+  /** True when the latest saved-list read failed without a prior loaded list. */
+  loadFailed: boolean;
   hasMore: boolean;
   /** True total saved count on the server — drives the sidebar/panel badge,
    *  independent of how many pages are currently loaded into `saved`. */
@@ -55,7 +63,13 @@ interface SavedState {
   sortDirection: ActivitySortDirection;
   /** Resolves false when the request failed (the list on screen stays), so
    *  a pull to refresh can say so. */
-  loadSaved: (filters?: { query?: string; sortDirection?: ActivitySortDirection; channelId?: string | null }) => Promise<boolean>;
+  loadSaved: (filters?: {
+    query?: string;
+    sortDirection?: ActivitySortDirection;
+    channelId?: string | null;
+    force?: boolean;
+    skipIfFreshMs?: number;
+  }) => Promise<boolean>;
   loadMore: () => Promise<void>;
   saveMessage: (messageId: string) => Promise<void>;
   unsaveMessage: (messageId: string) => Promise<void>;
@@ -73,6 +87,8 @@ export const useSavedStore = create<SavedState>((set, get) => ({
   saved: [],
   savedIds: new Set(),
   loading: false,
+  loaded: false,
+  loadFailed: false,
   hasMore: false,
   total: 0,
   resultTotal: 0,
@@ -83,55 +99,85 @@ export const useSavedStore = create<SavedState>((set, get) => ({
   sortDirection: "desc",
 
   loadSaved: async (filters) => {
-    const requestId = ++activeSavedListRequestId;
     const query = filters?.query?.trim() ?? get().query;
     const sortDirection = filters?.sortDirection ?? get().sortDirection;
     const channelId = filters && "channelId" in filters ? filters.channelId ?? null : get().channelId;
-    set({ loading: true, query, sortDirection, channelId });
-    try {
-      const { data } = await api.get("/channels/saved", {
-        params: {
-          limit: PAGE_SIZE,
-          offset: 0,
-          q: query || undefined,
-          channelId: channelId || undefined,
-          sort: sortDirection,
-        },
-      });
-      const saved = data.saved as SavedEntry[];
-      set((state) => {
-        if (
-          requestId !== activeSavedListRequestId
-          || state.query !== query
-          || state.channelId !== channelId
-          || state.sortDirection !== sortDirection
-        ) return {};
-        // `saved` is only the first page, while `savedIds` also tracks visible
-        // messages checked or saved outside that page. Replacing the set here
-        // makes an optimistic save disappear when its row is not in page one.
-        const savedIds = new Set(state.savedIds);
-        for (const entry of saved) savedIds.add(entry.messageId);
-        return {
-          saved,
-          savedIds,
-          hasMore: !!data.hasMore,
-          resultTotal: typeof data.total === "number" ? data.total : saved.length,
-          historyHiddenCount: readHistoryHiddenCount(data.historyHidden),
-          // Fall back to the loaded length if an older server omits `total`.
-          total: typeof data.globalTotal === "number"
-            ? data.globalTotal
-            : !query && !channelId
-              ? (typeof data.total === "number" ? data.total : saved.length)
-              : state.total,
-          loading: false,
-        };
-      });
-      return true;
-    } catch (err) {
-      console.error("Failed to load saved messages:", err);
-      if (requestId === activeSavedListRequestId) set({ loading: false });
-      return false;
+    const force = filters?.force === true;
+    const key = `${query}\0${channelId ?? ""}\0${sortDirection}`;
+    if (!force && inFlightSavedPromise && inFlightSavedKey === key) {
+      return inFlightSavedPromise;
     }
+    if (
+      !force
+      && filters?.skipIfFreshMs
+      && get().loaded
+      && lastLoadedKey === key
+      && Date.now() - lastLoadedAt <= filters.skipIfFreshMs
+    ) {
+      return true;
+    }
+    const requestId = ++activeSavedListRequestId;
+    set({ loading: true, query, sortDirection, channelId });
+    const run = (async () => {
+      try {
+        const { data } = await api.get("/channels/saved", {
+          params: {
+            limit: PAGE_SIZE,
+            offset: 0,
+            q: query || undefined,
+            channelId: channelId || undefined,
+            sort: sortDirection,
+          },
+        });
+        const saved = data.saved as SavedEntry[];
+        set((state) => {
+          if (
+            requestId !== activeSavedListRequestId
+            || state.query !== query
+            || state.channelId !== channelId
+            || state.sortDirection !== sortDirection
+          ) return {};
+          // `saved` is only the first page, while `savedIds` also tracks visible
+          // messages checked or saved outside that page. Replacing the set here
+          // makes an optimistic save disappear when its row is not in page one.
+          const savedIds = new Set(state.savedIds);
+          for (const entry of saved) savedIds.add(entry.messageId);
+          return {
+            saved,
+            savedIds,
+            hasMore: !!data.hasMore,
+            resultTotal: typeof data.total === "number" ? data.total : saved.length,
+            historyHiddenCount: readHistoryHiddenCount(data.historyHidden),
+            // Fall back to the loaded length if an older server omits `total`.
+            total: typeof data.globalTotal === "number"
+              ? data.globalTotal
+              : !query && !channelId
+                ? (typeof data.total === "number" ? data.total : saved.length)
+                : state.total,
+            loading: false,
+            loaded: true,
+            loadFailed: false,
+          };
+        });
+        if (requestId === activeSavedListRequestId) {
+          lastLoadedKey = key;
+          lastLoadedAt = Date.now();
+        }
+        return true;
+      } catch (err) {
+        console.error("Failed to load saved messages:", err);
+        if (requestId === activeSavedListRequestId) set((state) => ({ loading: false, loadFailed: !state.loaded }));
+        return false;
+      } finally {
+        if (requestId === activeSavedListRequestId) {
+          inFlightSavedKey = null;
+          inFlightSavedPromise = null;
+        }
+      }
+    })();
+    inFlightSavedKey = key;
+    inFlightSavedPromise = run;
+    return run;
   },
 
   loadMore: async () => {
@@ -179,9 +225,10 @@ export const useSavedStore = create<SavedState>((set, get) => ({
     }));
     try {
       await api.post("/channels/saved", { messageId });
+      lastLoadedAt = 0;
       set((state) => ({ writeRevision: state.writeRevision + 1 }));
       // Reload full list to get metadata + reconcile the authoritative total.
-      get().loadSaved();
+      void get().loadSaved({ force: true });
     } catch (err) {
       console.error("Failed to save message:", err);
       // Revert
@@ -210,11 +257,12 @@ export const useSavedStore = create<SavedState>((set, get) => ({
     });
     try {
       await api.delete(`/channels/saved/${messageId}`);
+      lastLoadedAt = 0;
       set((state) => ({ writeRevision: state.writeRevision + 1 }));
     } catch (err) {
       console.error("Failed to unsave message:", err);
       // Revert by reloading
-      get().loadSaved();
+      void get().loadSaved({ force: true });
     }
   },
 
@@ -242,10 +290,16 @@ export const useSavedStore = create<SavedState>((set, get) => ({
 // Reset on server switch
 registerServerReset(() => {
   activeSavedListRequestId += 1;
+  inFlightSavedKey = null;
+  inFlightSavedPromise = null;
+  lastLoadedKey = null;
+  lastLoadedAt = 0;
   useSavedStore.setState({
     saved: [],
     savedIds: new Set(),
     loading: false,
+    loaded: false,
+    loadFailed: false,
     hasMore: false,
     total: 0,
     resultTotal: 0,

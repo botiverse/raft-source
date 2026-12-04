@@ -22,9 +22,8 @@
 //     branches). NEVER derive a subkind by string-matching a free-form message.
 //   * `unknown` is the outer catch-all ONLY — a climbing `unknown` rate is a
 //     taxonomy-drift signal, not a resting bucket.
-//   * All 9 values are emittable (unlike #73's reserved `daemon_threw`): the
-//     send route does not depend on a future protocol change to populate any
-//     bucket.
+//   * All 9 values are emittable: the send route does not depend on a future
+//     protocol change to populate any bucket.
 //
 // NOTE: this PR classifies `mention_validation` (making the latent "input error
 // returned as 500" bug VISIBLE) but does NOT change the HTTP status — the

@@ -1,3 +1,4 @@
+import { insertMessageBody } from "./messageBodyWriter";
 import { createHash } from "node:crypto";
 import { slackFallbackWaitElapsed } from "./slackFallbackPolicy";
 import { readSlackBotMentionAuthority } from "./slackBotMentionAuthority";
@@ -458,18 +459,16 @@ async function insertCanonicalExternalMessageWithProfile(
     : [];
   const avatar = selectedAvatar;
 
-  const [message] = await input.executor
-    .insert(messages)
-    .values({
-      channelId: normalized.channelId,
-      senderType: "external_projection",
-      senderId: actor.id,
-      messageType: "chat",
-      content: normalized.content,
-      searchText: normalized.content,
-      createdAt: normalized.createdAt,
-      updatedAt: normalized.createdAt,
-    })
+  const [message] = await insertMessageBody(input.executor, {
+    channelId: normalized.channelId,
+    senderType: "external_projection",
+    senderId: actor.id,
+    messageType: "chat",
+    content: normalized.content,
+    searchText: normalized.content,
+    createdAt: normalized.createdAt,
+    updatedAt: normalized.createdAt,
+  })
     .returning();
   if (!message) throw new Error("External projection canonical message insert failed");
 
@@ -711,6 +710,12 @@ export async function insertExternalMentionFact(input: {
   executor: DatabaseExecutor;
   messageId: string;
   fact: ResolvedExternalMentionFact;
+  /**
+   * Inbound Slack bridge only: where the label (`fact.handleAtSendTime`) was
+   * written in the stored body, as JS string indices (UTF-16 code units, end
+   * exclusive). Absent for every other fact.
+   */
+  span?: { start: number; end: number };
 }): Promise<void> {
   await input.executor.insert(externalMentionFacts).values({
     messageId: input.messageId,
@@ -731,5 +736,7 @@ export async function insertExternalMentionFact(input: {
     handleAtSendTime: input.fact.handleAtSendTime,
     slackBotMappingRevision: input.fact.slackBotMappingRevision ?? null,
     resolutionReason: input.fact.resolutionReason,
+    spanStart: input.span?.start ?? null,
+    spanEnd: input.span?.end ?? null,
   });
 }

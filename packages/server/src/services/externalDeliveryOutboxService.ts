@@ -1,5 +1,5 @@
 import { createHash, createHmac, randomUUID } from "node:crypto";
-import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import {
   currentDate,
   SLACK_BRIDGE_DELIVERY_CONTRACT_VERSION,
@@ -725,6 +725,10 @@ async function resolveFrozenRenderAuthority(input: {
   }).from(messageMentions).where(and(
     eq(messageMentions.messageId, input.message.id),
     eq(messageMentions.serverId, conversation.serverId),
+    // Only mentions that reach their target in Raft (a member, or one already
+    // notified): a pending outsider's row (never notified) must not ping them
+    // through Slack either (#626; slackBridgeCurrentMentions reads the same way).
+    or(eq(messageMentions.notifiableAtSend, true), isNotNull(messageMentions.notifiedAt)),
   ));
   const raftUserMentionIds = raftMentionRows
     .filter((mention) => mention.targetType === "user")

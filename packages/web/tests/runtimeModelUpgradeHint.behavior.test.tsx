@@ -1,0 +1,365 @@
+// DOM nodes never go to node:assert as values (tests/assertionNullCompareGuard.test.ts).
+// #oar-raft:#72: model field runtime CLI upgrade hints (v5 unified single-line UX + Layer 1 & Layer 2).
+import assert from "node:assert/strict";
+import "./helpers/domSetup";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import type { RuntimeFormV2Field, RuntimeFormV2Sources } from "@botiverse/raft-runtime-form";
+import type { RuntimeUpgradeResult } from "@botiverse/raft-shared";
+
+import { RuntimeFormV2FieldControl } from "../src/components/agent/RuntimeFormV2FieldControl";
+import {
+  countUpgradeGatedUnavailableModels,
+  isUpgradeRelatedUnavailableReason,
+  resolveModelUpgradeHint,
+  runtimeModelUpgradeFailureCopy,
+} from "../src/features/computer/runtimeModelUpgradeHint";
+import { RuntimeUpgradeTargetContext } from "../src/features/computer/runtimeUpgradeTarget";
+import type { RuntimeUpgradeTarget } from "../src/features/computer/runtimeUpgradeTarget";
+import { RuntimeAuthClient } from "../src/utils/runtimeAuthClient";
+import type { RuntimeAuthView } from "../src/utils/runtimeAuthClient";
+import { TestIntlProvider } from "./helpers/intl";
+
+afterEach(() => cleanup());
+
+const MODEL_FIELD = {
+  key: "model",
+  kind: "select",
+  required: true,
+  advanced: false,
+  label: "Model",
+  hint: "Models Claude Code accepts.",
+  optionSourceId: "model",
+  allowCustom: true,
+  visibleWhen: [],
+} as RuntimeFormV2Field;
+
+const OFFERED: RuntimeAuthView = {
+  status: { collectedAt: "2026-11-26T10:00:00.000Z", runtimes: { claude: { kind: "logged_in" }, codex: { kind: "logged_in" } } },
+  availability: "ok",
+  runtimes: ["claude", "codex"],
+  logoutRuntimes: ["claude", "codex"],
+  canAct: true,
+  runtimeUpgrade: true,
+  upgradableRuntimes: ["claude", "codex"],
+};
+
+function fakeClient(
+  view: RuntimeAuthView,
+  upgrade: () => Promise<{ result: RuntimeUpgradeResult }> = async () => ({ result: { kind: "upgraded", from: "2.1.280", to: "2.1.321" } }),
+) {
+  let reads = 0;
+  const posts: string[] = [];
+  const http = {
+    get: async <T,>() => {
+      reads += 1;
+      return view as T;
+    },
+    post: async <T,>(url: string) => {
+      posts.push(url);
+      return (await upgrade()) as T;
+    },
+  };
+  const socket = { current: () => null, onReplaced: () => () => {} };
+  return { getReads: () => reads, posts, client: new RuntimeAuthClient(http, socket) };
+}
+
+function liveSources(unavailableOptions?: Array<{ value: string; label: string; reason?: string }>): RuntimeFormV2Sources {
+  return {
+    model: {
+      sourceId: "model",
+      kind: "select",
+      pointer: "/model",
+      options: [{ value: "claude-sonnet-4-5", label: "Claude Sonnet 4.5" }],
+      defaultValue: "claude-sonnet-4-5",
+      ...(unavailableOptions ? { unavailableOptions } : {}),
+    } as RuntimeFormV2Sources[string],
+  };
+}
+
+function renderModelField(options: {
+  runtimeId: string;
+  sources: RuntimeFormV2Sources;
+  target: RuntimeUpgradeTarget | null;
+  locale?: "en" | "zh-cn";
+  onRetrySource?: (sourceId: string) => void;
+  retryingSourceIds?: readonly string[];
+}) {
+  return render(
+    <TestIntlProvider locale={options.locale ?? "en"}>
+      <RuntimeUpgradeTargetContext.Provider value={options.target}>
+        <RuntimeFormV2FieldControl
+          runtimeId={options.runtimeId}
+          field={MODEL_FIELD}
+          sources={options.sources}
+          values={{ model: "claude-sonnet-4-5" }}
+          onChange={() => {}}
+          error={undefined}
+          editing={false}
+          onRetrySource={options.onRetrySource}
+          retryingSourceIds={options.retryingSourceIds ?? []}
+        />
+      </RuntimeUpgradeTargetContext.Provider>
+    </TestIntlProvider>,
+  );
+}
+
+test("priority resolver orders runtime_outdated (danger) > upgrade-gated unavailable models (muted) > OAR suggested version (muted)", () => {
+  assert.deepEqual(
+    resolveModelUpgradeHint({
+      runtimeId: "claude",
+      installedVersion: "2.1.200",
+      sourceStatus: { status: "unavailable", reason: "runtime_outdated", retryable: true },
+      unavailableOptions: [{ reason: "Update Claude Code to use this model" }],
+    }),
+    { kind: "runtime_outdated", tone: "danger" },
+  );
+
+  assert.deepEqual(
+    resolveModelUpgradeHint({
+      runtimeId: "claude",
+      installedVersion: "2.1.200",
+      sourceStatus: null,
+      unavailableOptions: [
+        { reason: "Update Claude Code to use this model" },
+        { reason: "Requires Claude Code v2.1.321" },
+        { reason: "Requires Claude Max plan" },
+      ],
+    }),
+    { kind: "unavailable_models", tone: "muted", count: 2 },
+  );
+
+  assert.deepEqual(
+    resolveModelUpgradeHint({
+      runtimeId: "codex",
+      installedVersion: "0.150.0",
+      sourceStatus: null,
+      unavailableOptions: [{ reason: "Needs a paid plan" }],
+    }),
+    { kind: "suggested_version", tone: "muted", installedVersion: "0.150.0", suggestedMinVersion: "0.166.0" },
+  );
+
+  assert.equal(
+    resolveModelUpgradeHint({
+      runtimeId: "codex",
+      installedVersion: "0.166.0",
+      sourceStatus: null,
+      unavailableOptions: [{ reason: "Needs a paid plan" }],
+    }),
+    null,
+    "at/above OAR suggested floor with only plan-gated disabled models shows no upgrade hint",
+  );
+
+  assert.equal(
+    resolveModelUpgradeHint({
+      runtimeId: "claude",
+      installedVersion: "2.1.200",
+      sourceStatus: { status: "fallback", reason: "probe_timeout", retryable: true },
+      unavailableOptions: undefined,
+    }),
+    null,
+    "non-outdated listing failures keep their own status line",
+  );
+
+  assert.equal(isUpgradeRelatedUnavailableReason("Update Claude Code to use this model"), true);
+  assert.equal(isUpgradeRelatedUnavailableReason("Needs a paid plan"), false);
+  assert.equal(countUpgradeGatedUnavailableModels(undefined), 0);
+});
+
+test("State 1 (Layer 1): upgrade-gated disabled models render muted hint with inline Upgrade, run in place, and auto-refresh", async () => {
+  let finish!: (answer: { result: RuntimeUpgradeResult }) => void;
+  const { client, posts } = fakeClient(OFFERED, () => new Promise((resolve) => { finish = resolve; }));
+  const retried: string[] = [];
+
+  renderModelField({
+    runtimeId: "claude",
+    sources: liveSources([
+      { value: "claude-fable-5-2", label: "Claude Fable 5.2", reason: "Update Claude Code to use this model" },
+      { value: "claude-fable-5-2-fast", label: "Claude Fable 5.2 Fast", reason: "Requires Claude Code 2.1.321+" },
+    ]),
+    target: { serverId: "s1", machineId: "m1", runtimeId: "claude", runtimeVersion: "2.1.283", canManage: true, client },
+    onRetrySource: (id) => retried.push(id),
+  });
+
+  const action = await screen.findByTestId("runtime-upgrade-action");
+  const statusEl = screen.getByTestId("runtime-form-v2-model-status");
+  assert.equal(statusEl.getAttribute("data-upgrade-hint"), "unavailable_models");
+  assert.ok(statusEl.className.includes("text-foreground-muted"), "State 1 uses muted tone, not danger or warning");
+  assert.ok(!statusEl.className.includes("border-l"), "v5 unified message line removes left vertical hairline");
+  assert.match(statusEl.textContent ?? "", /2 models require upgrading Claude Code\.\s*Upgrade/);
+
+  fireEvent.click(action);
+  assert.equal((await screen.findByTestId("runtime-upgrade-running")).textContent, "Upgrading…");
+  assert.deepEqual(posts, ["/servers/s1/machines/m1/runtimes/claude/upgrade"]);
+
+  await act(async () => finish({ result: { kind: "upgraded", from: "2.1.283", to: "2.1.321" } }));
+  assert.deepEqual(retried, ["model"]);
+});
+
+test("State 3 (Layer 2): installed CLI below OAR suggested-versions floor renders muted Chinese hint and inline upgrade", async () => {
+  const { client } = fakeClient(OFFERED);
+  renderModelField({
+    runtimeId: "codex",
+    sources: liveSources(),
+    target: { serverId: "s1", machineId: "m1", runtimeId: "codex", runtimeVersion: "0.150.0", canManage: true, client },
+    locale: "zh-cn",
+  });
+
+  await screen.findByTestId("runtime-upgrade-action");
+  const statusEl = screen.getByTestId("runtime-form-v2-model-status");
+  assert.equal(statusEl.getAttribute("data-upgrade-hint"), "suggested_version");
+  assert.ok(statusEl.className.includes("text-foreground-muted"));
+  assert.equal(statusEl.textContent, "Codex CLI 版本较旧，可能缺少新模型。升级");
+});
+
+test("State 2 (runtime_outdated) uses danger tone, names the runtime tool, and omits space after Chinese full stop", async () => {
+  const { client } = fakeClient(OFFERED);
+  renderModelField({
+    runtimeId: "claude",
+    sources: {
+      model: {
+        sourceId: "model",
+        kind: "select",
+        pointer: "/model",
+        options: [{ value: "claude-sonnet-4-5", label: "Claude Sonnet 4.5" }],
+        defaultValue: "claude-sonnet-4-5",
+        status: "fallback",
+        reason: "runtime_outdated",
+        retryable: true,
+      } as RuntimeFormV2Sources[string],
+    },
+    target: { serverId: "s1", machineId: "m1", runtimeId: "claude", runtimeVersion: "1.0.0", canManage: true, client },
+    locale: "zh-cn",
+  });
+
+  await screen.findByTestId("runtime-upgrade-action");
+  const statusEl = screen.getByTestId("runtime-form-v2-model-status");
+  assert.equal(statusEl.getAttribute("data-upgrade-hint"), "runtime_outdated");
+  assert.ok(statusEl.className.includes("text-danger-strong"), "State 2 uses danger tone");
+  assert.ok(!statusEl.className.includes("border-l"));
+  assert.equal(statusEl.textContent, "Claude Code 版本太旧，列不出可选模型，先显示标准列表。升级");
+});
+
+test("non-owner viewer skips /runtime-auth fetch, hides Upgrade, and sees owner copy without extra CJK space", async () => {
+  const { client, getReads } = fakeClient(OFFERED);
+  renderModelField({
+    runtimeId: "codex",
+    sources: liveSources(),
+    target: { serverId: "s1", machineId: "m1", runtimeId: "codex", runtimeVersion: "0.150.0", canManage: false, client },
+    locale: "zh-cn",
+  });
+
+  const line = await screen.findByTestId("runtime-upgrade-no-permission");
+  assert.equal(line.textContent, "Codex CLI 版本较旧，可能缺少新模型。Computer 的所有者可以升级。");
+  assert.ok(screen.queryByTestId("runtime-upgrade-action") === null);
+  assert.equal(getReads(), 0, "viewer without Computer access must not trigger a guaranteed-403 /runtime-auth request");
+});
+
+test("failed upgrade appends specific reason when available and offers inline Retry", async () => {
+  const offline = Object.assign(new Error("409"), { response: { status: 409, data: { code: "computer_offline" } } });
+  let attempts = 0;
+  const { client } = fakeClient(OFFERED, async () => {
+    attempts += 1;
+    if (attempts === 1) throw offline;
+    return { result: { kind: "upgraded", from: "0.150.0", to: "0.166.0" } };
+  });
+
+  renderModelField({
+    runtimeId: "codex",
+    sources: liveSources(),
+    target: { serverId: "s1", machineId: "m1", runtimeId: "codex", runtimeVersion: "0.150.0", canManage: true, client },
+    locale: "zh-cn",
+  });
+
+  fireEvent.click(await screen.findByTestId("runtime-upgrade-action"));
+  const outcome = await screen.findByTestId("runtime-upgrade-outcome");
+  assert.equal(outcome.textContent, "升级没有完成：此 Computer 已离线。重试");
+
+  fireEvent.click(screen.getByTestId("runtime-upgrade-action"));
+  assert.match((await screen.findByTestId("runtime-upgrade-outcome")).textContent ?? "", /已将 Codex CLI 从 0\.150\.0 升级到 0\.166\.0/);
+  assert.equal(attempts, 2);
+
+  assert.deepEqual(
+    runtimeModelUpgradeFailureCopy({ kind: "refused", reason: "computer_timeout" }),
+    { id: "agent.runtimeFormV2.upgradeHint.failedTimeout", retryable: true },
+  );
+  assert.deepEqual(
+    runtimeModelUpgradeFailureCopy({ kind: "done", result: { kind: "unsupported", reason: "requires_terminal" } }),
+    { id: "agent.runtimeFormV2.upgradeHint.failedRequiresTerminal", retryable: false },
+  );
+});
+
+test("dropdown localizes upgrade-gated disabled model reasons and uses Computer in Chinese group header", async () => {
+  renderModelField({
+    runtimeId: "claude",
+    sources: liveSources([
+      { value: "claude-fable-5-2", label: "Claude Fable 5.2", reason: "Update Claude Code to use this model" },
+      { value: "claude-fable-5-2-fast", label: "Claude Fable 5.2 Fast", reason: "Requires Claude Code 2.1.321+" },
+      { value: "claude-max-only", label: "Claude Max", reason: "Requires Max plan" },
+    ]),
+    target: null,
+    locale: "zh-cn",
+  });
+
+  const input = screen.getByTestId("runtime-form-v2-model");
+  fireEvent.focus(input);
+  fireEvent.keyDown(input, { key: "ArrowDown" });
+  await screen.findByText("这台 Computer 上不可用");
+  assert.ok(screen.queryByText("需要更新 Claude Code") !== null);
+  assert.ok(screen.queryByText("需要 Claude Code 2.1.321 或更新版本") !== null);
+  assert.ok(screen.queryByText("Requires Max plan") !== null, "non-upgrade plan reasons stay verbatim");
+});
+
+test("header refresh icon is removed; Refresh list lives inside the dropdown footer and non-upgrade retrying shows inline spinner", async () => {
+  const retried: string[] = [];
+  const { rerender } = renderModelField({
+    runtimeId: "codex",
+    sources: liveSources(),
+    target: null,
+    onRetrySource: (id) => retried.push(id),
+  });
+
+  // Closed combobox has no header refresh icon button.
+  assert.ok(screen.queryByTestId("runtime-form-v2-refresh-source-model") === null);
+
+  // Open combobox -> bottom footer shows "Refresh list".
+  const input = screen.getByTestId("runtime-form-v2-model");
+  fireEvent.focus(input);
+  fireEvent.keyDown(input, { key: "ArrowDown" });
+  const refreshBtn = await screen.findByTestId("runtime-form-v2-refresh-source-model");
+  assert.equal(refreshBtn.textContent, "Refresh list");
+  fireEvent.click(refreshBtn);
+  assert.deepEqual(retried, ["model"]);
+
+  // Non-upgrade retryable failure while retrying replaces Retry link with inline spinner.
+  rerender(
+    <TestIntlProvider locale="en">
+      <RuntimeUpgradeTargetContext.Provider value={null}>
+        <RuntimeFormV2FieldControl
+          runtimeId="codex"
+          field={MODEL_FIELD}
+          sources={{
+            model: {
+              sourceId: "model",
+              kind: "select",
+              pointer: "/model",
+              options: [{ value: "gpt-6.1-sol", label: "GPT 6.1 Sol" }],
+              defaultValue: "gpt-6.1-sol",
+              status: "fallback",
+              reason: "probe_timeout",
+              retryable: true,
+            } as RuntimeFormV2Sources[string],
+          }}
+          values={{ model: "gpt-6.1-sol" }}
+          onChange={() => {}}
+          error={undefined}
+          editing={false}
+          onRetrySource={(id) => retried.push(id)}
+          retryingSourceIds={["model"]}
+        />
+      </RuntimeUpgradeTargetContext.Provider>
+    </TestIntlProvider>,
+  );
+
+  assert.equal(screen.getByTestId("runtime-form-v2-model-retrying").textContent, "Retrying…");
+  assert.ok(screen.queryByTestId("runtime-form-v2-model-retry") === null);
+});

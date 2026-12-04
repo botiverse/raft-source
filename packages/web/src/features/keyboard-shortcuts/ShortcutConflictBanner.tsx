@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef } from "react";
 import { useIntl } from "react-intl";
 import { TriangleAlert } from "lucide-react";
-import { Banner, BannerAction, BannerDescription, BannerTitle, Button } from "@botiverse/raft-ui";
+import { Banner, BannerAction, BannerDescription, BannerTitle, Button, helperText } from "@botiverse/raft-ui";
 import type { KeyboardPlatform } from "@botiverse/raft-ui/wip";
 import type { ShortcutCombo } from "../../utils/keyboardShortcuts";
 import { formatShortcut } from "../../utils/keyboardShortcuts";
@@ -62,9 +62,12 @@ export function ShortcutConflictBanner({
         </BannerTitle>
         {canResolve ? (
           <BannerDescription>
-            {canSwap
-              ? formatMessage({ id: "keyboardShortcuts.edit.conflictSwapReplace" }, { keys: beforeText })
-              : formatMessage({ id: many ? "keyboardShortcuts.edit.conflictReplaceOnlyMany" : "keyboardShortcuts.edit.conflictReplaceOnly" })}
+            {helperText(
+              canSwap
+                ? formatMessage({ id: "keyboardShortcuts.edit.conflictSwapReplace" }, { keys: beforeText })
+                : formatMessage({ id: many ? "keyboardShortcuts.edit.conflictReplaceOnlyMany" : "keyboardShortcuts.edit.conflictReplaceOnly" }),
+              { why: "consequence", about: "shortcut" },
+            )}
           </BannerDescription>
         ) : null}
         <BannerAction>

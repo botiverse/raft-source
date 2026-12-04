@@ -14,6 +14,15 @@
 //
 // These, the mount read and the hooks' 5-minute safety poll while visible are
 // all the reads: there is no minute timer.
+//
+// Activity's "To answer" (#triage:#654, toAnswerStore) takes its own
+// `to-answer:changed`: a card posted re-reads it, one that ended leaves it.
+// A reconnect re-reads it too.
+//
+// One list sends itself rather than a ping: the person's places on a server
+// (`rail_places:updated` on their own room, with the list and its version),
+// applied as it comes (railPlacesStore). An App installed or removed there
+// (permission-updates:changed) reads them again too.
 import {
   APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY,
   JOINT_INVITES_CHANGED_EVENT,
@@ -22,20 +31,34 @@ import {
   PRO_SEAT_ADD_FEATURE_FLAG_KEY,
   SEAT_JOIN_BLOCKS_CHANGED_EVENT,
   SERVER_FEATURES_CHANGED_SOCKET_EVENT,
+  TO_ANSWER_CHANGED_SOCKET_EVENT,
 } from "@botiverse/raft-shared";
 import type { ListChangedEvent, ListChangedEventName, ServerFeaturesChangedEvent } from "@botiverse/raft-shared";
 import { notifyAppPermissionUpdatesChanged } from "../components/layout/useAppPermissionUpdates";
 import { notifyPendingJointInvitesChanged } from "../components/layout/usePendingJointInvites";
 import { notifySeatJoinBlocksChanged } from "../components/layout/useSeatJoinBlocks";
 import { createCoalescedRefresh } from "../utils/coalescedRefresh";
+import { applyRailPlacesUpdated, requestRailPlacesReload } from "./railPlacesStore";
+import { applyToAnswerChanged, parseToAnswerChanged, requestToAnswerRefetch } from "./toAnswerStore";
 import type { CoalescedRefresh } from "../utils/coalescedRefresh";
 import type { SocketBinding } from "./socketBridge";
+
+/** The person's places on a server changed, on any of their clients: the event carries the list. */
+export const RAIL_PLACES_UPDATED_EVENT = "rail_places:updated";
+
+/** Every event listChangedSocketBindings binds (socketBridge MAIN_LAYOUT_SOCKET_EVENT_NAMES). */
+export const LIST_SOCKET_EVENTS = [...LIST_CHANGED_EVENTS, RAIL_PLACES_UPDATED_EVENT, TO_ANSWER_CHANGED_SOCKET_EVENT] as const;
 
 /** Pings for one list and server inside this window make one read. */
 export const LIST_CHANGED_COALESCE_MS = 100;
 
 const NOTIFY: Record<ListChangedEventName, (serverId: string) => void> = {
-  [PERMISSION_UPDATES_CHANGED_EVENT]: notifyAppPermissionUpdatesChanged,
+  // Also the person's places (railPlacesStore): an App installed, removed or changed here may come onto or go off
+  // what they can put on their navigation bar.
+  [PERMISSION_UPDATES_CHANGED_EVENT]: (serverId) => {
+    notifyAppPermissionUpdatesChanged(serverId);
+    requestRailPlacesReload(serverId);
+  },
   [JOINT_INVITES_CHANGED_EVENT]: notifyPendingJointInvitesChanged,
   [SEAT_JOIN_BLOCKS_CHANGED_EVENT]: notifySeatJoinBlocksChanged,
 };
@@ -67,8 +90,16 @@ function requestListRead(event: ListChangedEventName, serverId: string): void {
  * The socket bindings: each ping asks its list's hook to read again, and a
  * flag change naming a gating flag asks the list it gates.
  */
-export function listChangedSocketBindings(): Array<SocketBinding & { event: ListChangedEventName | typeof SERVER_FEATURES_CHANGED_SOCKET_EVENT }> {
+export function listChangedSocketBindings(): Array<SocketBinding & { event: ListChangedEventName | typeof SERVER_FEATURES_CHANGED_SOCKET_EVENT | typeof RAIL_PLACES_UPDATED_EVENT | typeof TO_ANSWER_CHANGED_SOCKET_EVENT }> {
   return [
+    { event: RAIL_PLACES_UPDATED_EVENT, handler: applyRailPlacesUpdated },
+    {
+      event: TO_ANSWER_CHANGED_SOCKET_EVENT,
+      handler: (payload: unknown) => {
+        const event = parseToAnswerChanged(payload);
+        if (event) applyToAnswerChanged(event);
+      },
+    },
     ...LIST_CHANGED_EVENTS.map((event) => ({
       event,
       handler: (payload: Partial<ListChangedEvent> | undefined) => {
@@ -93,6 +124,7 @@ export function listChangedSocketBindings(): Array<SocketBinding & { event: List
 export function requestListsAfterReconnect(serverId: string | null | undefined): void {
   if (!serverId) return;
   for (const event of LIST_CHANGED_EVENTS) requestListRead(event, serverId);
+  requestToAnswerRefetch(serverId);
 }
 
 /** Test seam: drop scheduled reads. */

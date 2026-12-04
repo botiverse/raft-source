@@ -71,6 +71,9 @@ const zh = zhMessages as Record<string, string>;
  * `agent.detail.migrationComplete`, so the drift no longer exists.
  */
 const KNOWN_DRIFT: ReadonlyArray<readonly [string, readonly string[]]> = [
+  // "Account" (账户 / 账号) left on 2026-11-27: the App step-up page's "Account" label went with its
+  // label–value card (#wg-apps-ux:#33), so no "Account" string drifts any more. @Hasaki's ruling of
+  // 2026-11-26 (#proj-i18n:91e67fce) stands: Raft's own account is 账户, an external service's 账号.
   ["Back", ["上一步", "返回"]],
   // @artin/@AngLee 2026-08-04 ruled REVERSAL: reasoning-effort VALUES are model
   // parameter enums and stay English (Low/Medium/...), reversing the F1

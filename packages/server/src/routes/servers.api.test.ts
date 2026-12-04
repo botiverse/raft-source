@@ -1,4 +1,4 @@
-import { handlerTraceEvents } from "../test/handlerTraceEvents";
+import { handlerTraceEvents, waitForRequestSpans } from "../test/handlerTraceEvents";
 import { fixturePasswordHash, tokenForHuman } from "../test/integration/credentials";
 import { parseRuntimeFormV2 } from "@botiverse/raft-runtime-form";
 import { createApiTest } from "../test/integration/apiTest";
@@ -13,12 +13,16 @@ import {
   COMPUTER_CAPABILITY_SERVICE_IPC_UNREACHABLE,
   COMPUTER_CAPABILITY_SUPERVISOR_MUTATIONS,
   KIMI_SDK_FORM_DEFINITION_REF,
+  DAEMON_CAPABILITY_FEEDBACK_DIAGNOSTICS_BUNDLE,
+  DAEMON_CAPABILITY_RUNTIME_HOST_OAR,
+  DAEMON_CAPABILITY_RUNTIME_HOST_OAR_CURSOR,
   MemoryTraceSink,
   PI_BUILTIN_PROVIDER_MODELS,
   PRO_AGENT_SEAT_BLOCK_SIZE,
   REMOTE_COMPUTER_UPGRADE_PLATFORM_HOLD_FEATURE_FLAG_KEYS,
   RAFT_CLIENT_CAPABILITIES_HEADER,
   RUNTIMES,
+  RUNTIME_OPTIONS_CAPABILITIES_CLIENT_CAPABILITY,
   RUNTIME_USAGE_ACCOUNT_FOLDERS_CLIENT_CAPABILITY,
   RUNTIME_USAGE_WINDOW_SCOPE_CLIENT_CAPABILITY,
   SERVER_RUNTIME_CATALOG_VERSION,
@@ -28,7 +32,7 @@ import {
 import { openTestApp } from "../test/integration/app";
 import { seedPlaywrightScenario } from "../test/seedPlaywrightScenario";
 import { getDb } from "../db/index";
-import { agentMigrations, agentRuntimeProfiles, agents, channelHumans, channels as channelsTable, computerLifecycleDispatches, computerLifecycleOperationTargets, computerLifecycleOperations, computerOutageOccurrences, computerRevokeTokens, computers, featureFlagRules, featureFlags, integrationAuditEvents, jointChannels, jointChannelServers, machines, serverAgentMembers, serverInvites, serverJoinLinks, serverMemberRoleAuditEvents, serverMembers, servers as serversTable, subscriptions, users } from "../db/schema";
+import { agentMigrations, agentRuntimeProfiles, agents, channelHumans, channels as channelsTable, computerAttacherHandovers, computerLifecycleDispatches, computerLifecycleOperationTargets, computerLifecycleOperations, computerOutageOccurrences, computerRevokeTokens, computers, featureFlagRules, featureFlags, integrationAuditEvents, jointChannels, jointChannelServers, machines, serverAgentMembers, serverInvites, serverJoinLinks, serverMemberRoleAuditEvents, serverMembers, servers as serversTable, subscriptions, users } from "../db/schema";
 import { createServer, getMemberSidebarOrder, removeMember, updateMemberSidebarOrder } from "../services/serverService";
 import { addHuman, createChannel, deleteChannel, findOrCreateDM, findOrCreateUserDM } from "../services/channelService";
 import { createMessage } from "../services/messageService";
@@ -37,12 +41,14 @@ import { completeAgentMigrationAutoStart } from "../services/agentMigrationServi
 import { beginTestAgentMigration } from "../test/agentMigrationFixture";
 import { registerMachine } from "../services/machineService";
 import { canManageComputer, computerActorAllowed, computerControllerUserId, computerRoleAllows, controllerUserIdFromAttachers } from "../services/computerControlAuthorization";
+import * as actorPermissions from "../lib/actorPermissions";
 import { actorRoleHasServerCapability } from "../lib/actorPermissions";
 import { getComputerLinkedMachineAttachers } from "../services/computerCredentialService";
 import * as computerVersionService from "../services/computerVersionService";
 import { getLatestComputerReleaseNotes, getLatestComputerVersion, __resetLatestComputerVersionForTest } from "../services/computerVersionService";
 import { OFFICIAL_ONBOARDING_AGENT_IDENTITY } from "../services/officialOnboardingAgentIdentity";
 import { computerUpgradeRequests } from "../db/schema";
+import { enableCodexAccessForServer } from "../test/codexAccessFlagFixture";
 import { getOpenComputerUpgradeRequest } from "../services/computerUpgradeRequestService";
 import { __clearRuntimeAccountUsageLocalCacheForTests, runtimeAccountUsageCacheService } from "../services/runtimeAccountUsageCacheService";
 import { __clearMachineRuntimeModelCatalogLocalCacheForTests, machineRuntimeModelCatalogService } from "../services/machineRuntimeModelCatalogService";
@@ -56,6 +62,8 @@ import {
   type EvaluateComputerBroadcastPolicyInput,
 } from "../services/computerBroadcastPolicyService";
 import { seedBoundGuest } from "../test/guestFixture";
+import { AgentOrchestrator } from "../services/agentOrchestrator";
+import { AGENT_RUNTIME_OAR_FEATURE_FLAG_KEYS, createFeatureFlag, updateFeatureFlag } from "../services/featureFlagService";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -284,8 +292,10 @@ test("GET/PATCH /api/servers/:id/appearance-settings keeps each server's theme f
     assert.deepEqual(await (await call(serverA.id)).json(), { theme: null, themeDecor: false });
 
     // Unknown theme, wrong type, empty body: 400 and nothing changes.
-    assert.equal((await call(serverA.id, { method: "PATCH", body: JSON.stringify({ theme: "neon" }) })).status, 400);
-    assert.equal((await call(serverA.id, { method: "PATCH", body: JSON.stringify({ themeDecor: "yes" }) })).status, 400);
+    const unknownTheme = await call(serverA.id, { method: "PATCH", body: JSON.stringify({ theme: "neon" }) });
+    assert.deepEqual([unknownTheme.status, (await unknownTheme.json()).code], [400, "invalid_theme"]);
+    const decorNotBoolean = await call(serverA.id, { method: "PATCH", body: JSON.stringify({ themeDecor: "yes" }) });
+    assert.deepEqual([decorNotBoolean.status, (await decorNotBoolean.json()).code], [400, "theme_decor_invalid"]);
     assert.equal((await call(serverA.id, { method: "PATCH", body: JSON.stringify({}) })).status, 400);
     assert.deepEqual(await (await call(serverA.id)).json(), { theme: null, themeDecor: false });
 
@@ -1130,10 +1140,10 @@ test("GET /api/servers/unread-summary records phases and batched query shape", a
       ].sort(),
     );
 
-    const span = sink.getAllSpans().find((candidate) =>
+    const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
       candidate.name === "server.http.request"
       && candidate.attrs?.route_pattern === "/api/servers/unread-summary",
-    );
+    ));
     assert.ok(span, "expected GET /api/servers/unread-summary root span");
 
     const processEventNames = handlerTraceEvents(span.events)
@@ -1321,10 +1331,10 @@ test("GET /api/servers/:id/sidebar-order sanitizes saved ids and synthesizes typ
     assert.deepEqual(body.agentPanelTabOrder, ["activity", "usage", "workspace", "integrations", "profile"]);
     assert.equal(body.pinnedVersion, 1);
 
-    const span = sink.getAllSpans().find((candidate) =>
+    const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
       candidate.name === "server.http.request"
       && candidate.attrs?.route_pattern === "/api/servers/:id/sidebar-order",
-    );
+    ));
     assert.ok(span, "expected GET /api/servers/:id/sidebar-order root span");
 
     const processEventNames = handlerTraceEvents(span.events)
@@ -1480,6 +1490,134 @@ test("PATCH /api/servers/:id/sidebar-order persists, sanitizes, and versions cus
     assert.deepEqual(getBody.customSections, updateBody.customSections);
     assert.deepEqual(getBody.sectionPlacements, updateBody.sectionPlacements);
     assert.equal(getBody.sectionsVersion, 1);
+});
+
+test("sidebar-order keeps one custom-section placement per agent DM: the agent one over its legacy DM channel", async ({ app }) => {
+    // An agent DM saved both as its legacy DM channel (`channel:<dmId>`) and as its agent
+    // (`agent:<agentId>`) is one row; returning both made clients that key rows by conversation
+    // (the mobile Home list) crash on the duplicate key at every launch.
+    const { userAB, serverA } = await seedTwoServerFixture();
+    const token = await tokenForHuman(userAB.email);
+    const agent = await createAgent(serverA.id, "sidebar-section-dm-alias", { runtime: "codex" });
+    const dm = await findOrCreateDM(serverA.id, userAB.id, agent.id);
+    assert.ok(dm, "expected agent DM");
+    await createMessage(dm.id, "user", userAB.id, "sidebar section dm alias");
+    const loneAgent = await createAgent(serverA.id, "sidebar-section-dm-legacy-only", { runtime: "codex" });
+    const loneDm = await findOrCreateDM(serverA.id, userAB.id, loneAgent.id);
+    assert.ok(loneDm, "expected second agent DM");
+    await createMessage(loneDm.id, "user", userAB.id, "sidebar section legacy only");
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      "X-Server-Id": serverA.id,
+      "Content-Type": "application/json",
+    };
+
+    const updateRes = await fetch(`${app.baseUrl}/api/servers/${serverA.id}/sidebar-order`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({
+        customSections: [
+          { id: "project", name: "Project", emoji: null, sortMode: "manual" },
+          { id: "later", name: "Later", emoji: null, sortMode: "manual" },
+        ],
+        sectionOrder: ["project", "later"],
+        sectionPlacements: [
+          { kind: "channel", id: dm.id, sectionId: "project", position: 0 },
+          { kind: "channel", id: loneDm.id, sectionId: "project", position: 1 },
+          { kind: "agent", id: agent.id, sectionId: "later", position: 0 },
+        ],
+        sectionsVersion: 0,
+      }),
+    });
+    assert.equal(updateRes.status, 200);
+    const updateBody = await updateRes.json() as {
+      sectionPlacements: Array<{ kind: string; id: string; sectionId: string; position: number }>;
+    };
+    const expected = [
+      { kind: "agent", id: agent.id, sectionId: "later", position: 0 },
+      { kind: "channel", id: loneDm.id, sectionId: "project", position: 0 },
+    ];
+    const bySection = (placements: typeof expected) =>
+      [...placements].sort((a, b) => a.sectionId.localeCompare(b.sectionId) || a.position - b.position);
+    assert.deepEqual(bySection(updateBody.sectionPlacements), bySection(expected));
+
+    const getRes = await fetch(`${app.baseUrl}/api/servers/${serverA.id}/sidebar-order`, { headers });
+    assert.equal(getRes.status, 200);
+    const getBody = await getRes.json() as typeof updateBody;
+    assert.deepEqual(bySection(getBody.sectionPlacements), bySection(expected));
+});
+
+test("sidebar-order keeps the agent DM key the user newly placed when a write carries both", async ({ app }) => {
+    // The web's section dialog writes `channel:<dmId>` for an agent DM and leaves an `agent:` placement
+    // made on mobile in its section. Keeping `agent:` there would make the user's move do nothing.
+    const { userAB, serverA } = await seedTwoServerFixture();
+    const token = await tokenForHuman(userAB.email);
+    const agent = await createAgent(serverA.id, "sidebar-section-dm-latest-intent", { runtime: "codex" });
+    const dm = await findOrCreateDM(serverA.id, userAB.id, agent.id);
+    assert.ok(dm, "expected agent DM");
+    await createMessage(dm.id, "user", userAB.id, "sidebar section latest intent");
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      "X-Server-Id": serverA.id,
+      "Content-Type": "application/json",
+    };
+    const sections = [
+      { id: "project", name: "Project", emoji: null, sortMode: "manual" },
+      { id: "later", name: "Later", emoji: null, sortMode: "manual" },
+    ];
+    const patch = async (sectionsVersion: number, sectionPlacements: unknown[]) => {
+      const res = await fetch(`${app.baseUrl}/api/servers/${serverA.id}/sidebar-order`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ customSections: sections, sectionOrder: ["project", "later"], sectionPlacements, sectionsVersion }),
+      });
+      assert.equal(res.status, 200);
+      return await res.json() as { sectionPlacements: unknown[]; sectionsVersion: number };
+    };
+
+    const first = await patch(0, [{ kind: "agent", id: agent.id, sectionId: "later", position: 0 }]);
+    const second = await patch(first.sectionsVersion, [
+      { kind: "agent", id: agent.id, sectionId: "later", position: 0 },
+      { kind: "channel", id: dm.id, sectionId: "project", position: 0 },
+    ]);
+    assert.deepEqual(second.sectionPlacements, [{ kind: "channel", id: dm.id, sectionId: "project", position: 0 }]);
+});
+
+test("sidebar-order reads a stored agent DM duplicate back once, and keeps a DM key whose agent placement is gone", async ({ app }) => {
+    // What the crashing clients have stored: both keys for one agent DM, written before the server
+    // folded them. A read returns the agent key alone.
+    const { userAB, serverA } = await seedTwoServerFixture();
+    const token = await tokenForHuman(userAB.email);
+    const agent = await createAgent(serverA.id, "sidebar-section-dm-stored-dup", { runtime: "codex" });
+    const dm = await findOrCreateDM(serverA.id, userAB.id, agent.id);
+    assert.ok(dm, "expected agent DM");
+    await createMessage(dm.id, "user", userAB.id, "sidebar section stored duplicate");
+    const other = await createAgent(serverA.id, "sidebar-section-dm-gone-section", { runtime: "codex" });
+    const otherDm = await findOrCreateDM(serverA.id, userAB.id, other.id);
+    assert.ok(otherDm, "expected second agent DM");
+    await createMessage(otherDm.id, "user", userAB.id, "sidebar section gone section");
+    await updateMemberSidebarOrder(serverA.id, userAB.id, {
+      customSections: [{ id: "project", name: "Project", emoji: null, sortMode: "manual" }],
+      sectionOrder: ["project"],
+      sectionPlacements: [
+        { kind: "channel", id: dm.id, sectionId: "project", position: 0 },
+        { kind: "agent", id: agent.id, sectionId: "project", position: 1 },
+        { kind: "channel", id: otherDm.id, sectionId: "project", position: 2 },
+        // The other agent's own placement sits in a section that no longer exists: it names no row,
+        // so its DM key in a live section stays.
+        { kind: "agent", id: other.id, sectionId: "removed", position: 0 },
+      ],
+    });
+
+    const res = await fetch(`${app.baseUrl}/api/servers/${serverA.id}/sidebar-order`, {
+      headers: { Authorization: `Bearer ${token}`, "X-Server-Id": serverA.id },
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json() as { sectionPlacements: unknown[] };
+    assert.deepEqual(body.sectionPlacements, [
+      { kind: "agent", id: agent.id, sectionId: "project", position: 0 },
+      { kind: "channel", id: otherDm.id, sectionId: "project", position: 1 },
+    ]);
 });
 
 test("PATCH /api/servers/:id/sidebar-order preserves live channel order while omitting a deleted channel", async ({ app }) => {
@@ -2337,7 +2475,7 @@ test("email invites are blocked but join links can be created when Pro universal
     const inviteRefusal = await inviteRes.json() as { error: string; code?: string; capacityLimit?: Record<string, unknown> };
     assert.match(inviteRefusal.error, /Seat limit reached \(1\/1 on Pro plan\)/);
     assert.equal(inviteRefusal.code, "human_seat_limit_reached");
-    assert.deepEqual(inviteRefusal.capacityLimit, { limitType: "universal", limit: 1, usage: 1, nextUsage: 2, humans: 1, agents: 0 });
+    assert.deepEqual(inviteRefusal.capacityLimit, { limitType: "universal", limit: 1, usage: 1, nextUsage: 2, humans: 1, agents: 0, pricing: "seat_v1" });
 
     const guestInviteRes = await fetch(`${app.baseUrl}/api/servers/${server.id}/invites`, {
       method: "POST",
@@ -2586,7 +2724,7 @@ test("PATCH /api/servers/:id/onboarding-settings lets owner/admin set onboarding
     const invalidGreetingRes = await patch(ownerToken, { agentAllChannelGreetingEnabled: "nope" });
     assert.equal(invalidGreetingRes.status, 400);
     assert.deepEqual(await invalidGreetingRes.json(), {
-      error: "agentAllChannelGreetingEnabled must be a boolean",
+      error: "Raft couldn't read this onboarding setting. Reload the page and try again.",
       code: "onboarding_settings_invalid",
       errorCode: "onboarding_settings_invalid",
     });
@@ -2684,11 +2822,13 @@ test("server setup projection and transition routes reject retired defer and enf
     });
     const memberStart = await transition(memberToken, "start");
     assert.equal(memberStart.status, 403);
-    assert.deepEqual(await memberStart.json(), { error: "INSUFFICIENT_PERMISSION" });
+    const memberStartBody = await memberStart.json() as { code: string; error: string };
+    assert.equal(memberStartBody.code, "INSUFFICIENT_PERMISSION");
+    assert.equal(memberStartBody.error, "Only the server's owner can set up this server.");
 
     const advance = await transition(ownerToken, "advance");
     assert.equal(advance.status, 400);
-    assert.deepEqual(await advance.json(), { error: "INVALID_SETUP_ACTION" });
+    assert.deepEqual(await advance.json(), { error: "Raft doesn't know this setup step. Reload the page and try again.", code: "INVALID_SETUP_ACTION", errorCode: "INVALID_SETUP_ACTION" });
 
     const started = await transition(ownerToken, "start");
     assert.equal(started.status, 200);
@@ -2698,7 +2838,7 @@ test("server setup projection and transition routes reject retired defer and enf
     // never writes a new `deferred` row), and the persisted state is left untouched.
     const deferred = await transition(ownerToken, "defer");
     assert.equal(deferred.status, 400);
-    assert.deepEqual(await deferred.json(), { error: "INVALID_SETUP_ACTION" });
+    assert.deepEqual(await deferred.json(), { error: "Raft doesn't know this setup step. Reload the page and try again.", code: "INVALID_SETUP_ACTION", errorCode: "INVALID_SETUP_ACTION" });
     const [afterDefer] = await getDb().select({
       status: serverMembers.setupStatus,
       deferredAt: serverMembers.setupDeferredAt,
@@ -2747,7 +2887,9 @@ test("server setup projection and transition routes reject retired defer and enf
     assert.equal(readyWithoutAgentBody.gateReason, "official_onboarding_agent_missing");
     const blockedComplete = await transition(ownerToken, "complete");
     assert.equal(blockedComplete.status, 409);
-    assert.deepEqual(await blockedComplete.json(), { error: "OFFICIAL_ONBOARDING_AGENT_NOT_USABLE" });
+    const blockedCompleteBody = await blockedComplete.json() as { code: string; error: string };
+    assert.equal(blockedCompleteBody.code, "OFFICIAL_ONBOARDING_AGENT_NOT_USABLE");
+    assert.equal(blockedCompleteBody.error, "Setup can't finish until the onboarding agent is ready. Wait for it to come online, then try again.");
 
     const [officialAgent] = await getDb().insert(agents).values({
       serverId: server.id,
@@ -2887,7 +3029,7 @@ test("GET/PATCH /api/servers/:id/translation-settings is server-scoped and owner
 
       const invalidPatch = await request(ownerToken, "PATCH", { translationEnabled: "yes" });
       assert.equal(invalidPatch.status, 400);
-      assert.deepEqual(await invalidPatch.json(), { error: "translationEnabled must be a boolean", code: "translation_settings_invalid", errorCode: "translation_settings_invalid" });
+      assert.deepEqual(await invalidPatch.json(), { error: "Raft couldn't read whether to turn translation on or off. Reload the page and try again.", code: "translation_settings_invalid", errorCode: "translation_settings_invalid" });
 
       const adminPatch = await request(adminToken, "PATCH", { translationEnabled: true });
       assert.equal(adminPatch.status, 200);
@@ -3692,11 +3834,11 @@ test("the machine and join link routes refuse with a code per reason", async ({ 
   // A member who didn't register the machine has no authority over it.
   assert.deepEqual(
     await call(memberToken, `/machines/${machine.id}`, "PATCH", { name: "x" }),
-    refusal(403, "insufficient_role", "The `editMachines` capability or machine creator authority is required to edit machines"),
+    refusal(403, "insufficient_role", "Only the person who attached this Computer, or a server owner or admin, can change it."),
   );
   assert.deepEqual(
     await call(memberToken, "/machines", "POST", { name: "x" }),
-    refusal(403, "insufficient_role", "The `registerMachines` capability is required to register machines"),
+    refusal(403, "insufficient_role", "Only a server owner or admin can add a Computer to this server."),
   );
   assert.deepEqual(await call(ownerToken, "/machines", "POST", {}), refusal(400, "machine_name_invalid", "Name is required"));
   assert.deepEqual(await call(ownerToken, `/machines/${machine.id}`, "PATCH", { name: " " }), refusal(400, "machine_name_invalid", "Name is required"));
@@ -3710,8 +3852,8 @@ test("the machine and join link routes refuse with a code per reason", async ({ 
   assert.deepEqual(await call(memberToken, "/join-links", "POST", {}), refusal(403, "insufficient_role", "Only server owners and admins can create join links"));
   assert.deepEqual(await call(memberToken, "/join-links", "GET"), refusal(403, "insufficient_role", "Only server owners and admins can view join links"));
   assert.deepEqual(await call(memberToken, `/join-links/${randomUUID()}`, "DELETE"), refusal(403, "insufficient_role", "Only server owners and admins can revoke join links"));
-  assert.deepEqual(await call(ownerToken, "/join-links", "POST", { expiresAt: "not a date" }), refusal(400, "join_link_expires_at_invalid", "expiresAt must be a valid date"));
-  assert.deepEqual(await call(ownerToken, "/join-links", "POST", { maxUses: 0 }), refusal(400, "join_link_max_uses_invalid", "maxUses must be a positive integer"));
+  assert.deepEqual(await call(ownerToken, "/join-links", "POST", { expiresAt: "not a date" }), refusal(400, "join_link_expires_at_invalid", "Choose a valid expiry date for the join link."));
+  assert.deepEqual(await call(ownerToken, "/join-links", "POST", { maxUses: 0 }), refusal(400, "join_link_max_uses_invalid", "A join link's number of uses must be a whole number of 1 or more."));
 });
 
 test("the Computer control and runtime routes refuse with a code per reason", async ({ app }) => {
@@ -3734,25 +3876,25 @@ test("the Computer control and runtime routes refuse with a code per reason", as
   const nowhere = `/machines/${randomUUID()}`;
   const machineMissing = refusal(404, "machine_not_found", "Machine not found in this server");
   const computerMissing = refusal(404, "machine_not_found", "Computer not found");
-  const controlForbidden = refusal(403, "insufficient_role", "The `controlComputers` capability, or being the person this Computer is attached by, is required to control Computers");
+  const controlForbidden = refusal(403, "insufficient_role", "Only the person who attached this Computer, or a server owner or admin, can start, stop, restart or upgrade it.");
 
   // POST .../computer/:action: the action and the target version are checked before the caller's authority.
   assert.deepEqual(await call(ownerToken, `${here}/computer/frobnicate`, "POST"), refusal(400, "unknown_action", "Unknown action"));
-  const targetVersionInvalid = refusal(400, "invalid_target_version", "A valid targetVersion is required only for upgrade");
+  const targetVersionInvalid = refusal(400, "invalid_target_version", "Raft couldn't read the version to install. Only an upgrade takes a version; a restart doesn't.");
   assert.deepEqual(await call(ownerToken, `${here}/computer/upgrade`, "POST", {}), targetVersionInvalid);
   assert.deepEqual(await call(ownerToken, `${here}/computer/restart`, "POST", { targetVersion: "1.0.0" }), targetVersionInvalid);
   assert.deepEqual(await call(ownerToken, `${nowhere}/computer/restart`, "POST"), machineMissing);
   assert.deepEqual(await call(memberToken, `${nowhere}/computer/restart`, "POST"), machineMissing);
-  assert.deepEqual(await call(memberToken, `${here}/computer/restart`, "POST"), controlForbidden);
+  assert.deepEqual(await call(memberToken, `${here}/computer/restart`, "POST"), refusal(403, "insufficient_role", "Only the person who attached this Computer, or a server owner or admin, can restart or upgrade it."));
   assert.deepEqual(await call(ownerToken, `${here}/computer/restart`, "POST"), refusal(409, "not_a_computer", "Restart/upgrade is only available for managed Computers"));
 
   // POST .../computer-lifecycle-operations: the body is checked before the caller's authority.
   const lifecycle = `${here}/computer-lifecycle-operations`;
   const stop = { action: "stop", operationId: randomUUID(), parentOperationId: randomUUID() };
   assert.deepEqual(await call(ownerToken, lifecycle, "POST", { ...stop, action: "frobnicate" }), refusal(400, "unknown_action", "Unknown Computer lifecycle action"));
-  assert.deepEqual(await call(ownerToken, lifecycle, "POST", { ...stop, operationId: "nope" }), refusal(400, "invalid_operation_id", "A valid operationId is required"));
-  assert.deepEqual(await call(ownerToken, lifecycle, "POST", { ...stop, parentOperationId: "nope" }), refusal(400, "invalid_parent_operation_id", "A valid parentOperationId is required"));
-  assert.deepEqual(await call(ownerToken, lifecycle, "POST", { ...stop, targetVersion: "1.0.0" }), targetVersionInvalid);
+  assert.deepEqual(await call(ownerToken, lifecycle, "POST", { ...stop, operationId: "nope" }), refusal(400, "invalid_operation_id", "Raft couldn't tell which operation this request belongs to."));
+  assert.deepEqual(await call(ownerToken, lifecycle, "POST", { ...stop, parentOperationId: "nope" }), refusal(400, "invalid_parent_operation_id", "Raft couldn't tell which operation this request belongs to."));
+  assert.deepEqual(await call(ownerToken, lifecycle, "POST", { ...stop, targetVersion: "1.0.0" }), refusal(400, "invalid_target_version", "Only an upgrade takes a version to install, and it must be one Raft can read."));
   assert.deepEqual(await call(ownerToken, lifecycle, "POST", { ...stop, completionMode: "legacy_k_promoted" }), refusal(400, "invalid_completion_mode", "Unknown Computer lifecycle completion mode"));
   assert.deepEqual(await call(ownerToken, `${nowhere}/computer-lifecycle-operations`, "POST", stop), machineMissing);
   assert.deepEqual(await call(memberToken, lifecycle, "POST", stop), controlForbidden);
@@ -3771,7 +3913,7 @@ test("the Computer control and runtime routes refuse with a code per reason", as
   assert.deepEqual(await call(memberToken, `${nowhere}/runtime-options`, "GET"), computerMissing);
   assert.deepEqual(
     await call(memberToken, `${here}/runtime-options`, "GET"),
-    refusal(403, "insufficient_role", "The `editMachines` capability or machine creator authority is required to inspect runtime options"),
+    refusal(403, "insufficient_role", "Only the person who attached this Computer, or a server owner or admin, can see the runtimes on it."),
   );
   const providerMissing = refusal(404, "provider_not_found", "Runtime account usage provider not found");
   assert.deepEqual(await call(ownerToken, `${here}/runtime-account-usage/frobnicate`, "GET"), providerMissing);
@@ -3780,11 +3922,11 @@ test("the Computer control and runtime routes refuse with a code per reason", as
   assert.deepEqual(await call(ownerToken, `${nowhere}/runtime-account-usage/claude/refresh`, "POST", {}), computerMissing);
   assert.deepEqual(
     await call(memberToken, `${here}/runtime-account-usage/claude`, "GET"),
-    refusal(403, "insufficient_role", "The `editMachines` capability or attaching-human authority is required to inspect runtime account usage"),
+    refusal(403, "insufficient_role", "Only the person who attached this Computer, or a server owner or admin, can see the usage of its runtime accounts."),
   );
   assert.deepEqual(
     await call(memberToken, `${here}/runtime-account-usage/claude/refresh`, "POST", {}),
-    refusal(403, "insufficient_role", "The `editMachines` capability or attaching-human authority is required to refresh runtime account usage"),
+    refusal(403, "insufficient_role", "Only the person who attached this Computer, or a server owner or admin, can refresh the usage of its runtime accounts."),
   );
 
   // The runtime forms (v2).
@@ -3792,11 +3934,11 @@ test("the Computer control and runtime routes refuse with a code per reason", as
   assert.deepEqual(await call(ownerToken, `${nowhere}/runtime-forms/v2/builtin/option-sources/model`, "GET"), computerMissing);
   assert.deepEqual(
     await call(memberToken, `${here}/runtime-forms/v2/builtin`, "GET"),
-    refusal(403, "insufficient_role", "The `editMachines` capability or machine creator authority is required to inspect runtime form definitions"),
+    refusal(403, "insufficient_role", "Only the person who attached this Computer, or a server owner or admin, can choose runtime settings on it."),
   );
   assert.deepEqual(
     await call(memberToken, `${here}/runtime-forms/v2/builtin/option-sources/model`, "GET"),
-    refusal(403, "insufficient_role", "The `editMachines` capability or machine creator authority is required to inspect runtime form option sources"),
+    refusal(403, "insufficient_role", "Only the person who attached this Computer, or a server owner or admin, can choose runtime settings on it."),
   );
   // Kept as they were: the runtime form protocol's top-level issues, and no code.
   assert.deepEqual(await call(ownerToken, `${here}/runtime-forms/v2/frobnicate`, "GET"), [404, {
@@ -3844,7 +3986,7 @@ test("the runtime detection, agent diagnostic, feedback transcript and workspace
   assert.deepEqual(await call(ownerToken, `${nowhere}/runtimes/rescan`, "POST"), refusal(404, "machine_not_found", "Computer not found"));
   assert.deepEqual(
     await call(memberToken, `${here}/runtimes/rescan`, "POST"),
-    refusal(403, "insufficient_role", "The `editMachines` capability or machine creator authority is required to rescan runtimes"),
+    refusal(403, "insufficient_role", "Only the person who attached this Computer, or a server owner or admin, can look for runtimes on it again."),
   );
   assert.deepEqual(await call(ownerToken, `${here}/runtimes/rescan`, "POST"), refusal(409, "computer_offline", "Computer is offline"));
 
@@ -3852,7 +3994,7 @@ test("the runtime detection, agent diagnostic, feedback transcript and workspace
   assert.deepEqual(await call(ownerToken, `${nowhere}/runtime-models/codex`, "GET"), machineMissing);
   assert.deepEqual(
     await call(memberToken, `${here}/runtime-models/codex`, "GET"),
-    refusal(403, "insufficient_role", "The `editMachines` capability or machine creator authority is required to inspect runtime models"),
+    refusal(403, "insufficient_role", "Only the person who attached this Computer, or a server owner or admin, can see the models its runtimes offer."),
   );
 
   // GET .../agents/:agentId/diagnostic/session-transcript
@@ -3862,7 +4004,7 @@ test("the runtime detection, agent diagnostic, feedback transcript and workspace
   assert.deepEqual(await call(ownerToken, `${here}${transcript(unplaced.id)}`, "GET"), agentElsewhere);
   assert.deepEqual(
     await call(memberToken, `${here}${transcript(placed.id)}`, "GET"),
-    refusal(403, "insufficient_role", "The `editAgents` capability or human creator authority is required to view agent diagnostics"),
+    refusal(403, "insufficient_role", "Only this agent's creator or a server owner or admin can see its diagnostics."),
   );
 
   // POST .../agents/:agentId/feedback/:reportId/transcript
@@ -3872,22 +4014,22 @@ test("the runtime detection, agent diagnostic, feedback transcript and workspace
   assert.deepEqual(await call(ownerToken, `${here}${feedback(unplaced.id)}`, "POST", {}), agentElsewhere);
   assert.deepEqual(
     await call(memberToken, `${here}${feedback(placed.id)}`, "POST", {}),
-    refusal(403, "insufficient_role", "The `editAgents` capability or human creator authority is required to request transcript collection"),
+    refusal(403, "insufficient_role", "Only this agent's creator or a server owner or admin can collect its session transcript."),
   );
   assert.deepEqual(
     await call(ownerToken, `${here}${feedback(placed.id)}`, "POST", { reportGeneratedAt: "not-a-timestamp" }),
-    refusal(400, "invalid_input", "reportGeneratedAt must be an ISO timestamp"),
+    refusal(400, "invalid_input", "Raft couldn't read when this report was made. Reload the page and try again."),
   );
   assert.deepEqual(
     await call(ownerToken, `${here}${feedback(placed.id)}`, "POST", { includeMachineLogTail: "yes" }),
-    refusal(400, "invalid_input", "includeMachineLogTail must be a boolean"),
+    refusal(400, "invalid_input", "Raft couldn't read whether to include the Computer's recent logs. Reload the page and try again."),
   );
 
   // DELETE .../workspaces/:directoryName
   assert.deepEqual(await call(ownerToken, `${nowhere}/workspaces/${placed.id}`, "DELETE"), machineMissing);
   assert.deepEqual(
     await call(memberToken, `${here}/workspaces/${placed.id}`, "DELETE"),
-    refusal(403, "insufficient_role", "The `controlComputers` capability or machine creator authority is required to delete machine workspaces"),
+    refusal(403, "insufficient_role", "Only the person who attached this Computer, or a server owner or admin, can delete agent workspaces on it."),
   );
   assert.deepEqual(await call(ownerToken, `${here}/workspaces/${randomUUID()}`, "DELETE"), refusal(404, "not_found", "Workspace not found in this server"));
 
@@ -3938,6 +4080,8 @@ test("DELETE /api/servers/:id/machines/:machineId does not expose unexpected ser
     const { machine } = await registerMachine(server.id, owner.id, "computer-delete-error");
     await db.execute(sql`DROP TABLE ${computerOutageOccurrences}`);
     await db.execute(sql`DROP TABLE ${computerRevokeTokens}`);
+    // Its foreign key to computers (#599 PR B handovers) would block the drop below.
+    await db.execute(sql`DROP TABLE ${computerAttacherHandovers}`);
     await db.execute(sql`DROP TABLE "computers"`);
     console.error = () => {};
 
@@ -4367,10 +4511,10 @@ for (const versions of [
       assert.equal(body.latestDaemonVersion, null);
       assert.equal(body.latestComputerVersion, versions.computer);
 
-      const span = sink.getAllSpans().find((candidate) =>
+      const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
         candidate.name === "server.http.request"
         && candidate.attrs?.route_pattern === "/api/servers/:id/machines",
-      );
+      ));
       assert.ok(span, "expected GET /api/servers/:id/machines root span");
 
       const processEventNames = handlerTraceEvents(span.events)
@@ -4382,6 +4526,8 @@ for (const versions of [
         "machines.loaded",
         "machines.read_models.built",
         "latest_computer_version.loaded",
+        "machines.upgrade_policy.evaluated",
+        "machines.readiness.loaded",
         "response.ready",
         "http.response.finished",
       ]);
@@ -4417,6 +4563,26 @@ for (const versions of [
       assert.equal(latestComputerVersionRow.route_pattern, "/api/servers/:id/machines");
       assert.equal(latestComputerVersionRow.caller_kind, "human");
 
+      // Neither machine is a Computer, so no upgrade policy is evaluated.
+      const upgradePolicyEvent = span.events.find((event) => event.name === "machines.upgrade_policy.evaluated");
+      assert.ok(upgradePolicyEvent);
+      assert.equal(typeof upgradePolicyEvent.attrs?.duration_ms, "number");
+      assert.equal(upgradePolicyEvent.attrs?.machines_count, 2);
+      assert.equal(upgradePolicyEvent.attrs?.evaluated_count, 0);
+      assert.equal(upgradePolicyEvent.attrs?.hands_unavailable_count, 0);
+      assert.equal(upgradePolicyEvent.attrs?.release_list_cache_count, 0);
+
+      // This stub orchestrator omits runtime detection, so readiness degrades gracefully
+      // and records the skip reason on the trace instead of leaving a silent gap.
+      const readinessEvent = span.events.find((event) => event.name === "machines.readiness.loaded");
+      assert.ok(readinessEvent);
+      assert.equal(typeof readinessEvent.attrs?.duration_ms, "number");
+      assert.equal(readinessEvent.attrs?.machines_count, 2);
+      assert.equal(readinessEvent.attrs?.readiness_count, 0);
+      assert.equal(readinessEvent.attrs?.attention_loaded, false);
+      assert.equal(readinessEvent.attrs?.skipped, true);
+      assert.equal(readinessEvent.attrs?.error_class, "TypeError");
+
       const readyEvent = span.events.find((event) => event.name === "response.ready");
       assert.ok(readyEvent);
       assert.equal(readyEvent.attrs?.machines_count, 2);
@@ -4430,6 +4596,91 @@ for (const versions of [
     }
   });
 }
+
+test("GET /api/servers/:id/machines traces readiness loading and reads caller role once", async ({ app }) => {
+  const computerVersion = vi.spyOn(computerVersionService, "getLatestComputerVersion").mockResolvedValue("1.0.25");
+  const roleSpy = vi.spyOn(actorPermissions, "getActorServerRoleInServer");
+  try {
+    const sink = new MemoryTraceSink();
+    const tracer = new BasicTracer({
+      sink,
+      traceIdGenerator: () => "4".repeat(32),
+      spanIdGenerator: (() => {
+        let next = 1;
+        return () => String(next++).padStart(16, "0");
+      })(),
+    });
+    app.app.set("serverTracer", tracer);
+
+    const { owner, server } = await seedRoleFixture("machines-readiness-trace");
+    const db = getDb();
+    const [onlineMachine, offlineMachine] = await db.insert(machines).values([
+      {
+        serverId: server.id,
+        userId: owner.id,
+        name: "readiness-online",
+        apiKeyHash: "unused-hash-readiness-online",
+        runtimes: ["codex"],
+      },
+      {
+        serverId: server.id,
+        userId: owner.id,
+        name: "readiness-offline",
+        apiKeyHash: "unused-hash-readiness-offline",
+        runtimes: ["claude"],
+      },
+    ]).returning();
+    app.app.set("agentOrchestrator", {
+      getMachineStatus: async (machineId: string) => machineId === onlineMachine.id ? "online" : "offline",
+      getMachineStatusVersion: async (machineId: string) => machineId === onlineMachine.id ? 3 : 0,
+      getMachineDaemonVersion: () => null,
+      getMachineRuntimeDetection: async () => null,
+      isMachineAgentWorkHeld: async () => false,
+      getCurrentTimeMs: () => Date.now(),
+    });
+
+    const ownerToken = await tokenForHuman(owner.email);
+    sink.clear();
+    roleSpy.mockClear();
+
+    const res = await fetch(`${app.baseUrl}/api/servers/${server.id}/machines`, {
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "X-Server-Id": server.id,
+      },
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json() as {
+      machines: Array<{ id: string; readiness?: { state?: string }; attention?: { count?: number } }>;
+    };
+    assert.equal(body.machines.length, 2);
+    assert.ok(body.machines.every((machine) => machine.readiness !== undefined));
+    assert.ok(body.machines.every((machine) => machine.attention !== undefined));
+    // Route authority check passes callerRole into buildMachineList so revocations,
+    // worker-runtime permission projection, and readiness reuse the single read.
+    assert.equal(roleSpy.mock.calls.length, 1);
+
+    const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
+      candidate.name === "server.http.request"
+      && candidate.attrs?.route_pattern === "/api/servers/:id/machines",
+    ));
+    assert.ok(span);
+    const readinessEvent = span.events.find((event) => event.name === "machines.readiness.loaded");
+    assert.ok(readinessEvent);
+    assert.equal(typeof readinessEvent.attrs?.duration_ms, "number");
+    assert.equal(readinessEvent.attrs?.machines_count, 2);
+    assert.equal(readinessEvent.attrs?.readiness_count, 2);
+    assert.equal(readinessEvent.attrs?.attention_loaded, true);
+    assert.equal(readinessEvent.attrs?.skipped, false);
+    assert.equal(readinessEvent.attrs?.error_class, undefined);
+    // Offline machine's attention item keeps its owner-visible reason code because callerRole propagated.
+    assert.equal(body.machines.find((machine) => machine.id === offlineMachine.id)?.readiness?.state, "blocked");
+  } finally {
+    roleSpy.mockRestore();
+    computerVersion.mockRestore();
+    await app.close();
+  }
+});
 
 test("Grok is in the new-agent catalog without a feature flag, and the machine capability is served raw", async ({ app }) => {
     const { owner, server } = await seedRoleFixture("grok-runtime-catalog-gate");
@@ -4522,12 +4773,49 @@ test("server runtime catalog: any member reads it, a non-member is refused", asy
       { kind: "v1", schemaVersion: KIMI_SDK_FORM_DEFINITION_REF.schemaVersion },
       { kind: "v2" },
     ]);
+    assert.equal(catalog.runtimes.find((runtime) => runtime.id === "opencode")?.raftCapabilities?.source, "default");
+    assert.equal(catalog.runtimes.find((runtime) => runtime.id === "codex")?.raftCapabilities?.midTurnSteering, true);
 
     const outsiderRes = await fetch(url, {
       headers: { Authorization: `Bearer ${await tokenForHuman(outsider.email)}`, "X-Server-Id": server.id },
     });
     // The server-scope middleware refuses a non-member before the route runs.
     assert.equal(outsiderRes.status, 403);
+});
+
+test("#proj-runtime:#94: machine /runtime-options omits raftCapabilities without opt-in header and attaches it with X-Raft-Client-Capabilities", async ({ app }) => {
+    const { owner, server } = await seedRoleFixture("runtime-options-caps");
+    const [machine] = await getDb().insert(machines).values({
+      serverId: server.id,
+      userId: owner.id,
+      name: "runtime-options-caps-machine",
+      apiKeyHash: "unused-runtime-options-caps-machine-hash",
+      runtimes: ["claude", "opencode"],
+    }).returning();
+    const token = await tokenForHuman(owner.email);
+    const url = `${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}/runtime-options`;
+
+    const plainRes = await fetch(url, {
+      headers: { Authorization: `Bearer ${token}`, "X-Server-Id": server.id },
+    });
+    assert.equal(plainRes.status, 200);
+    const plainBody = await plainRes.json() as { options: Array<Record<string, unknown>> };
+    assert.equal(plainBody.options.some((option) => "raftCapabilities" in option), false);
+
+    const optInRes = await fetch(url, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "X-Server-Id": server.id,
+        [RAFT_CLIENT_CAPABILITIES_HEADER]: RUNTIME_OPTIONS_CAPABILITIES_CLIENT_CAPABILITY,
+      },
+    });
+    assert.equal(optInRes.status, 200);
+    const optInBody = await optInRes.json() as {
+      options: Array<{ runtimeId: string; raftCapabilities?: { source: string; midTurnSteering: boolean } }>;
+    };
+    const opencode = optInBody.options.find((option) => option.runtimeId === "opencode");
+    assert.equal(opencode?.raftCapabilities?.source, "default");
+    assert.equal(opencode?.raftCapabilities?.midTurnSteering, false, "offline machine falls back conservatively to legacy");
 });
 
 test("runtime form v1 routes are retired: each answers 410 runtime_form_v1_retired with an update-the-app message", async ({ app }) => {
@@ -5088,6 +5376,8 @@ test("runtime_form.v3 over HTTP: the advertised capability gets the v3 form and 
             },
       }),
     });
+    // The fixtures carry the Codex Access field: codex_access_v0 on for this server.
+    await enableCodexAccessForServer(server.id);
     const base = `${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}/runtime-forms/v2/codex`;
     const tieredBase = `${app.baseUrl}/api/servers/${server.id}/machines/${tieredMachine.id}/runtime-forms/v2/codex`;
     const v3 = "clientCapabilities=dependent_select.custom_value_with_options,runtime_form.v3";
@@ -5154,6 +5444,8 @@ test("batch 3a v2 forms: Codex/Grok option sources carry option_source.status ov
         return probe();
       },
     });
+    // codex.form.json carries the Codex Access field: codex_access_v0 on for this server.
+    await enableCodexAccessForServer(server.id);
     const base = `${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}`;
     const fixtureText = (name: string) => readFileSync(new URL(`../../../runtime-form/fixtures/${name}`, import.meta.url), "utf8");
     const asSent = async (res: Response) => `${JSON.stringify(await res.json(), null, 2)}\n`;
@@ -5605,10 +5897,11 @@ test("manual runtime-account usage refresh waits for the machine reply: fresh, m
     const awaited: Array<{ machineId: string; provider: string }> = [];
     const fireAndForget: Array<{ machineId: string; provider: string; reason: string }> = [];
     let behavior: "fresh" | "scoped" | "malformed" | "timeout" | "offline" = "fresh";
+    let backgroundSent = true;
     app.app.set("agentOrchestrator", {
       requestRuntimeAccountUsageRefresh: async (machineId: string, provider: string, reason: string) => {
         fireAndForget.push({ machineId, provider, reason });
-        return true;
+        return backgroundSent;
       },
       requestRuntimeAccountUsageRefreshAndAwait: async (machineId: string, provider: string) => {
         awaited.push({ machineId, provider });
@@ -5676,18 +5969,39 @@ test("manual runtime-account usage refresh waits for the machine reply: fresh, m
     const timedOut = await fetch(refreshUrl("kimi"), { method: "POST", headers, body: JSON.stringify({ reason: "manual" }) });
     assert.equal(timedOut.status, 200, "a relay timeout is still an accepted refresh");
     assert.deepEqual(await timedOut.json(), { accepted: true, state: "timeout" });
+    // A refresh that brought back no snapshot gives its cooldown back: Retry runs at once.
+    behavior = "fresh";
+    const afterTimeout = await fetch(refreshUrl("kimi"), { method: "POST", headers, body: JSON.stringify({ reason: "manual" }) });
+    assert.equal(afterTimeout.status, 200, "a retry after a timeout is not a cooldown");
+    assert.equal((await afterTimeout.json() as { state: string }).state, "fresh");
 
     behavior = "offline";
     const offline = await fetch(refreshUrl("grok"), { method: "POST", headers, body: JSON.stringify({ reason: "manual" }) });
     assert.equal(offline.status, 202);
     assert.deepEqual(await offline.json(), { accepted: false, state: "computer_offline" });
-
     behavior = "fresh";
+    const afterOffline = await fetch(refreshUrl("grok"), { method: "POST", headers, body: JSON.stringify({ reason: "manual" }) });
+    assert.equal(afterOffline.status, 200, "a retry after computer_offline is not a cooldown");
+    assert.equal((await afterOffline.json() as { state: string }).state, "fresh");
+    const grokCooling = await fetch(refreshUrl("grok"), { method: "POST", headers, body: JSON.stringify({ reason: "manual" }) });
+    assert.deepEqual(await grokCooling.json(), { accepted: false, state: "cooldown" }, "a fresh refresh keeps its cooldown");
+
     const background = await fetch(refreshUrl("claude"), { method: "POST", headers, body: JSON.stringify({ reason: "stale_or_missing" }) });
     assert.equal(background.status, 202, "background-triggered refreshes keep the requested contract");
     assert.deepEqual(await background.json(), { accepted: true, state: "requested" });
     assert.deepEqual(fireAndForget, [{ machineId: machine.id, provider: "claude", reason: "stale_or_missing" }]);
-    assert.equal(awaited.length, 6, "stale_or_missing never waits on the relay");
+    assert.equal(awaited.length, 8, "stale_or_missing never waits on the relay");
+    const backgroundCooling = await fetch(refreshUrl("claude"), { method: "POST", headers, body: JSON.stringify({ reason: "stale_or_missing" }) });
+    assert.deepEqual(await backgroundCooling.json(), { accepted: false, state: "cooldown" }, "a requested background refresh keeps its cooldown");
+
+    // A background refresh that could not be sent gives its cooldown back.
+    backgroundSent = false;
+    const otherKimiUrl = `${app.baseUrl}/api/servers/${server.id}/machines/${malformedMachine.id}/runtime-account-usage/kimi/refresh`;
+    const backgroundOffline = await fetch(otherKimiUrl, { method: "POST", headers, body: JSON.stringify({ reason: "stale_or_missing" }) });
+    assert.deepEqual(await backgroundOffline.json(), { accepted: false, state: "computer_offline" });
+    backgroundSent = true;
+    const backgroundRetry = await fetch(otherKimiUrl, { method: "POST", headers, body: JSON.stringify({ reason: "stale_or_missing" }) });
+    assert.deepEqual(await backgroundRetry.json(), { accepted: true, state: "requested" });
   } finally {
     __clearRuntimeAccountUsageLocalCacheForTests();
     await app.close();
@@ -5755,9 +6069,9 @@ test("GET /api/servers/:id/machines projects one source-aware policy decision pe
       getMachineConnectionEpoch: () => "policy-test-epoch",
       getMachineComputerVersionFact: async (machineId: string) => {
         const version = machineId === oldComputer.id
-          ? "1.0.46"
+          ? "1.0.53"
           : machineId === currentComputer.id
-            ? "1.0.47"
+            ? "1.0.54"
             : null;
         return {
           version,
@@ -5770,7 +6084,7 @@ test("GET /api/servers/:id/machines projects one source-aware policy decision pe
       },
     });
     app.app.set("computerBroadcastPolicyEvaluator", (input: EvaluateComputerBroadcastPolicyInput) => {
-      if (input.source?.version === "1.0.46") {
+      if (input.source?.version === "1.0.53") {
         return testBroadcastPolicyDecision(input, {
           eligibility: "eligible",
           reasonCode: "eligible",
@@ -5886,8 +6200,8 @@ test("GET /api/servers/:id/machines projects one source-aware policy decision pe
       reasonCode: "policy_row_missing",
     });
     // The refusal's trace event names the policy's reason, as the body does (#proj-o11y:#29).
-    const refused = refusalSink.getAllSpans().flatMap((span) => span.events)
-      .find((event) => event.name === "computer.control.rejected");
+    const [refused] = await waitForRequestSpans(() => refusalSink.getAllSpans().flatMap((span) => span.events)
+      .filter((event) => event.name === "computer.control.rejected"));
     assert.equal(refused?.attrs?.reason, "computer_broadcast_not_eligible");
     assert.equal(refused?.attrs?.policy_reason_code, "policy_row_missing");
     assert.equal(refused?.attrs?.policy_eligibility, "no_broadcast");
@@ -5936,16 +6250,16 @@ test("GET /api/servers/:id/machines projects one source-aware policy decision pe
     assert.equal(listedBody.machines.find((machine) => machine.id === oldComputer.id)?.upgradeRequest?.state, "pending");
     assert.equal(listedBody.machines.find((machine) => machine.id === currentComputer.id)?.upgradeRequest, null);
 
-    // Below the first v2-capable Computer release: the projection says so (web
-    // greys the button and shows the local-upgrade hint) and a direct request
-    // is refused before any policy or command work.
+    // Below the built-in floor (1.0.53): the projection says so (the web shows
+    // the install command to re-run) and a direct request is refused before
+    // any policy or command work.
     const orchestrator = app.app.get("agentOrchestrator") as {
       getMachineComputerVersionFact: (machineId: string) => Promise<{ version: string | null; observedAt: string; provenance: string }>;
     };
     const supportedFact = orchestrator.getMachineComputerVersionFact;
     orchestrator.getMachineComputerVersionFact = async (machineId: string) => {
       const fact = await supportedFact(machineId);
-      return machineId === currentComputer.id ? { ...fact, version: "1.0.36" } : fact;
+      return machineId === currentComputer.id ? { ...fact, version: "1.0.52" } : fact;
     };
     const legacyDispatch = await fetch(
       `${app.baseUrl}/api/servers/${server.id}/machines/${currentComputer.id}/computer/upgrade`,
@@ -5956,7 +6270,7 @@ test("GET /api/servers/:id/machines projects one source-aware policy decision pe
       },
     );
     assert.equal(legacyDispatch.status, 409);
-    assert.deepEqual(await legacyDispatch.json(), { error: "This Computer version cannot be upgraded from the web. Upgrade it once on the machine itself.", code: "computer_remote_upgrade_unsupported", errorCode: "computer_remote_upgrade_unsupported" });
+    assert.deepEqual(await legacyDispatch.json(), { error: "This Computer version cannot be upgraded from the web. Re-run the install command from its Computer page on the machine itself: it stays the same Computer, with its agents.", code: "computer_remote_upgrade_unsupported", errorCode: "computer_remote_upgrade_unsupported" });
     assert.equal(sent.length, 1, "no command for an unsupported Computer");
     const listedAfter = await fetch(`${app.baseUrl}/api/servers/${server.id}/machines`, {
       headers: { Authorization: `Bearer ${ownerToken}`, "X-Server-Id": server.id },
@@ -5966,12 +6280,12 @@ test("GET /api/servers/:id/machines projects one source-aware policy decision pe
     assert.equal(listedAfterBody.machines.find((machine) => machine.id === currentComputer.id)?.remoteUpgradeSupported, false);
     assert.equal(listedAfterBody.machines.find((machine) => machine.id === rawDaemon.id)?.remoteUpgradeSupported, null);
 
-    // A prerelease of a release below the threshold (staging / rc build) is
+    // A prerelease of a release below the floor (staging / rc build) is
     // below it too: the projection says unsupported and a direct request is
     // refused, never sent.
     orchestrator.getMachineComputerVersionFact = async (machineId: string) => {
       const fact = await supportedFact(machineId);
-      return machineId === currentComputer.id ? { ...fact, version: "1.0.36-rc.1" } : fact;
+      return machineId === currentComputer.id ? { ...fact, version: "1.0.52-rc.1" } : fact;
     };
     const prereleaseDispatch = await fetch(
       `${app.baseUrl}/api/servers/${server.id}/machines/${currentComputer.id}/computer/upgrade`,
@@ -5991,7 +6305,7 @@ test("GET /api/servers/:id/machines projects one source-aware policy decision pe
       machines: Array<{ id: string; computerVersion: string | null; remoteUpgradeSupported: boolean | null }>;
     };
     const prereleaseRow = listedPrereleaseBody.machines.find((machine) => machine.id === currentComputer.id);
-    assert.equal(prereleaseRow?.computerVersion, "1.0.36-rc.1", "the projection read the prerelease version");
+    assert.equal(prereleaseRow?.computerVersion, "1.0.52-rc.1", "the projection read the prerelease version");
     assert.equal(prereleaseRow?.remoteUpgradeSupported, false);
   } finally {
     globalThis.fetch = originalFetch;
@@ -6115,11 +6429,12 @@ test("machine workspace scan and delete are scoped to the requesting server's ag
     fileCount: 1,
   });
   const deleteCalls: Array<{ machineId: string; directoryName: string }> = [];
+  const scanOptions: Array<{ refresh?: boolean } | undefined> = [];
   app.app.set("agentOrchestrator", {
     hasMachineLocally: () => true,
-    scanMachineWorkspaces: async () => [
+    scanMachineWorkspaces: async (_machineId: string, options?: { refresh?: boolean }) => scanOptions.push(options) && [
       entry(liveAgentA.id),
-      entry(deletedAgentA.id),
+      { ...entry(deletedAgentA.id), partial: true },
       entry(agentB.id),
       entry(unattributedDir),
     ],
@@ -6138,6 +6453,11 @@ test("machine workspace scan and delete are scoped to the requesting server's ag
     scanned.map((ws) => [ws.directoryName, ws.status, ws.agentName]),
     [[liveAgentA.id, "active", "a-live"], [deletedAgentA.id, "deleted", "a-gone"]],
   );
+  // #triage:#592: a count the Computer could not finish says so; `?refresh=1` skips its cache.
+  assert.deepEqual(scanned.map((ws) => (ws as { partial?: boolean }).partial), [undefined, true]);
+  const refreshRes = await fetch(`${app.baseUrl}/api/servers/${a.server.id}/machines/${machineA.id}/workspaces?refresh=1`, { headers });
+  assert.equal(refreshRes.status, 200);
+  assert.deepEqual(scanOptions, [{ refresh: false }, { refresh: true }]);
 
   const deleteOther = await fetch(
     `${app.baseUrl}/api/servers/${a.server.id}/machines/${machineA.id}/workspaces/${agentB.id}`,
@@ -6233,10 +6553,10 @@ test("GET /api/servers/:id/machines/:machineId/runtime-models/:runtime records d
       default: "gpt-5.4",
       state: "ok",
     });
-    let span = sink.getAllSpans().find((candidate) =>
+    let span = (await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
       candidate.name === "server.http.request"
       && candidate.attrs?.route_pattern === "/api/servers/:id/machines/:machineId/runtime-models/:runtime",
-    );
+    )))[0];
     assert.ok(span, "expected runtime-models root span");
     assert.deepEqual(
       handlerTraceEvents(span.events).map((event) => event.name),
@@ -6329,10 +6649,10 @@ test("GET /api/servers/:id/machines/:machineId/runtime-models/:runtime records d
     });
     assert.equal(res.status, 200);
     assert.deepEqual(await res.json(), { kind: "error", retryable: true });
-    span = sink.getAllSpans().find((candidate) =>
+    span = (await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
       candidate.name === "server.http.request"
       && candidate.attrs?.route_pattern === "/api/servers/:id/machines/:machineId/runtime-models/:runtime",
-    );
+    )))[0];
     assert.ok(span, "expected failed runtime-models root span");
     const failedEvent = span.events.find((event) => event.name === "runtime_models.detect.failed");
     assert.ok(failedEvent);
@@ -6353,10 +6673,10 @@ test("GET /api/servers/:id/machines/:machineId/runtime-models/:runtime records d
     });
     assert.equal(res.status, 200);
     assert.deepEqual(await res.json(), { kind: "error", retryable: true });
-    span = sink.getAllSpans().find((candidate) =>
+    span = (await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
       candidate.name === "server.http.request"
       && candidate.attrs?.route_pattern === "/api/servers/:id/machines/:machineId/runtime-models/:runtime",
-    );
+    )))[0];
     const unknownVersionFailure = span?.events.find((event) => event.name === "runtime_models.detect.failed");
     assert.ok(unknownVersionFailure);
     assert.equal(unknownVersionFailure.attrs?.daemon_version, "unknown");
@@ -6713,7 +7033,7 @@ test("DeleteComputerDialog path — a member who adopted revokes; once revoked o
   assert.equal(asPreviousOwner.status, 403, "the previous machine-row owner regains nothing once the key is revoked");
   const asAdopter = await machineRequestAs(app, server.id, machine.id, adopter.email, "", { method: "DELETE" });
   assert.equal(asAdopter.status, 403, "nor does the adopter: a revoked attach record names no controller");
-  assert.equal((await asAdopter.json()).error, "The `removeMachines` capability or machine creator authority is required to remove machines");
+  assert.equal((await asAdopter.json()).error, "Only the person who attached this Computer, or a server owner or admin, can remove it.");
   const asAdmin = await machineRequestAs(app, server.id, machine.id, admin.email, "", { method: "DELETE" });
   assert.equal(asAdmin.status, 200, await asAdmin.clone().text());
   assert.equal((await getDb().select({ id: machines.id }).from(machines).where(eq(machines.id, machine.id))).length, 0);
@@ -6766,6 +7086,66 @@ test("feedback transcript includeMachineLogTail — the live attacher or an owne
   assert.equal((await asFormerAttacher.json()).code, "machine_log_tail_owner_required");
   const asAdminAfterRevoke = await feedback(admin.email, adoptersAgent.id);
   assert.equal(asAdminAfterRevoke.status, 202, await asAdminAfterRevoke.clone().text());
+});
+
+test("feedback transcript diagnosticsBundleRange — only the live attacher gets the bundle; it is { scope, from, to } only, rate limited, and an older Computer falls back to the tail", async ({ app }) => {
+  const { owner, admin, member: adopter, server, machine } = await seedAdoptedComputer("diag-bundle-adopted", "adopter");
+  const collected: Array<{ includeMachineLogTail: boolean; diagnosticsBundle?: unknown }> = [];
+  const settleBundle: Array<() => void> = [];
+  let capable = true;
+  app.app.set("agentOrchestrator", {
+    hasMachineLocally: () => true,
+    hasMachineCapability: (_machineId: string, capability: string) => capable && capability === DAEMON_CAPABILITY_FEEDBACK_DIAGNOSTICS_BUNDLE,
+    collectFeedbackTranscript: async (_agentId: string, _reportId: string, _window: unknown, options: { includeMachineLogTail: boolean; diagnosticsBundle?: unknown; onDiagnosticsBundleSettled?: (outcome: null) => void }) => {
+      collected.push({ includeMachineLogTail: options.includeMachineLogTail, ...(options.diagnosticsBundle ? { diagnosticsBundle: options.diagnosticsBundle } : {}) });
+      if (options.onDiagnosticsBundleSettled) settleBundle.push(() => options.onDiagnosticsBundleSettled?.(null));
+      return { reachable: true };
+    },
+  });
+  const [agent] = await getDb().insert(agents).values({
+    serverId: server.id, name: "adopters-agent-diag", runtime: "codex", machineId: machine.id, status: "active",
+    creatorType: "user", creatorId: adopter.id,
+  }).returning();
+  const feedback = (email: string, body: Record<string, unknown>) => machineRequestAs(
+    app, server.id, machine.id, email, `/agents/${agent.id}/feedback/${randomUUID()}/transcript`,
+    { method: "POST", body },
+  );
+  const reportGeneratedAt = "2026-11-24T08:00:00.000Z";
+
+  // Server owners/admins may attach the tail but not the machine-wide bundle.
+  for (const manager of [owner, admin]) {
+    const res = await feedback(manager.email, { diagnosticsBundleRange: "last_24h", reportGeneratedAt });
+    assert.equal(res.status, 403, await res.clone().text());
+    assert.equal((await res.json()).code, "diagnostics_bundle_owner_required");
+  }
+  const bad = await feedback(adopter.email, { diagnosticsBundleRange: "/etc", reportGeneratedAt });
+  assert.equal(bad.status, 400);
+
+  const ok = await feedback(adopter.email, { diagnosticsBundleRange: "last_24h", reportGeneratedAt });
+  assert.equal(ok.status, 202, await ok.clone().text());
+  assert.equal((await ok.json()).diagnosticsBundle, "requested");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  // The tail always comes with a bundle request: the Computer may still refuse the bundle.
+  assert.deepEqual(collected.at(-1), {
+    includeMachineLogTail: true,
+    diagnosticsBundle: { scope: "full_bundle", from: "2026-11-23T08:00:00.000Z", to: "2026-11-24T08:01:00.000Z" },
+  });
+
+  // The slot is held until the bundle's final outcome, not the transcript result.
+  const whileBusy = await feedback(adopter.email, { diagnosticsBundleRange: "last_24h", reportGeneratedAt });
+  assert.equal((await whileBusy.json()).diagnosticsBundle, "busy");
+  assert.equal(settleBundle.length, 1);
+  settleBundle[0]!();
+  const afterSettle = await feedback(adopter.email, { diagnosticsBundleRange: "last_24h", reportGeneratedAt });
+  assert.equal((await afterSettle.json()).diagnosticsBundle, "requested");
+
+  // An older Computer: the report still goes, with the runner log tail.
+  capable = false;
+  const old = await feedback(adopter.email, { diagnosticsBundleRange: "report_window", reportGeneratedAt });
+  assert.equal(old.status, 202);
+  assert.equal((await old.json()).diagnosticsBundle, "unsupported");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(collected.at(-1), { includeMachineLogTail: true });
 });
 
 test("canManageComputer — each action maps to its own capability; the live attacher passes every action, nobody else without the role", async ({ db: _db }) => {
@@ -6873,12 +7253,12 @@ test("controller rule — a revoked attach record leaves its former attacher no 
 
   const restart = await restartAs(app, server.id, machine.id, formerAttacher.email);
   assert.equal(restart.status, 403, "restart refused before the not_a_computer check");
-  assert.equal((await restart.json()).error, "The `controlComputers` capability, or being the person this Computer is attached by, is required to control Computers");
+  assert.equal((await restart.json()).error, "Only the person who attached this Computer, or a server owner or admin, can restart or upgrade it.");
   const rename = await machineRequestAs(app, server.id, machine.id, formerAttacher.email, "", { method: "PATCH", body: { name: "taken-back" } });
   assert.equal(rename.status, 403);
   const remove = await machineRequestAs(app, server.id, machine.id, formerAttacher.email, "", { method: "DELETE" });
   assert.equal(remove.status, 403);
-  assert.equal((await remove.json()).error, "The `removeMachines` capability or machine creator authority is required to remove machines");
+  assert.equal((await remove.json()).error, "Only the person who attached this Computer, or a server owner or admin, can remove it.");
 
   // Owner/admin pass the authority check (the restart then answers that it is no longer a Computer).
   const restartAsOwner = await restartAs(app, server.id, machine.id, owner.email);
@@ -6950,6 +7330,38 @@ test("DELETE machine — after an adoption the adopter removes the Computer", as
   assert.equal(asAdopter.status, 200, await asAdopter.clone().text());
   const rows = await getDb().select({ id: machines.id }).from(machines).where(eq(machines.id, machine.id));
   assert.equal(rows.length, 0);
+});
+
+test("rotate-key on a Computer: a member who can see it gets the 409 an owner gets, never a 403 naming owners and admins", async ({ app }) => {
+  // Attached by nobody: the member is not its attacher and holds no rotateMachineKeys.
+  const { owner, member, server, machine } = await seedAdoptedComputer("rotate-key-computer-order", "none");
+  const [guest] = await getDb().insert(users).values({
+    email: "guest-rotate-key-computer-order@slock.test",
+    name: "guest-rotate-key-computer-order",
+    displayName: "guest-rotate-key-computer-order",
+    passwordHash: await fixturePasswordHash("password123"),
+    emailVerified: true,
+    profileSetupCompletedAt: new Date(),
+  }).returning();
+  await seedBoundGuest({ serverId: server.id, userId: guest.id });
+  app.app.set("agentOrchestrator", { hasMachineLocally: () => true, evictCache: () => {}, disconnectMachineForUnlink: async () => {} });
+
+  const unsupported = { code: "computer_key_rotation_unsupported", error: "This is a Computer: rotating the machine key does not affect it. To cut it off, remove the machine." };
+  for (const email of [member.email, owner.email]) {
+    const rotate = await machineRequestAs(app, server.id, machine.id, email, "/rotate-key", { method: "POST" });
+    assert.equal(rotate.status, 409, await rotate.clone().text());
+    const body = await rotate.json() as { code: string; error: string };
+    assert.deepEqual({ code: body.code, error: body.error }, unsupported);
+  }
+  // A guest can't list the server's Computers: it keeps the role refusal, as for a raw daemon.
+  const asGuest = await machineRequestAs(app, server.id, machine.id, guest.email, "/rotate-key", { method: "POST" });
+  assert.equal(asGuest.status, 403, await asGuest.clone().text());
+  assert.equal((await asGuest.json() as { code: string }).code, "insufficient_role");
+  // Revoked Computer rows count too (the list shows them as revoked): still the 409.
+  await getDb().update(computers).set({ revokedAt: new Date() }).where(eq(computers.machineId, machine.id));
+  const revoked = await machineRequestAs(app, server.id, machine.id, member.email, "/rotate-key", { method: "POST" });
+  assert.equal(revoked.status, 409, await revoked.clone().text());
+  assert.deepEqual(await machineAuditEvents(server.id, "computer.key_rotated"), []);
 });
 
 async function machineAuditEvents(serverId: string, eventType: string) {
@@ -7153,10 +7565,10 @@ test("POST /computer/:action — future control-capable Computer versions remain
     assert.equal(body.requestId, "test-request-id");
     assert.equal(typeof body.operationId, "string");
     assert.deepEqual(relayed, ["restart"]);
-    const span = sink.getAllSpans().find((candidate) =>
+    const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
       candidate.name === "server.http.request"
       && candidate.attrs?.route_pattern === "/api/servers/:id/machines/:machineId/computer/:action"
-    );
+    ));
     assert.ok(span, "expected Computer control route root span");
     const computerControlEvents = span.events
       .filter((event) => event.name.startsWith("computer.control."));
@@ -7539,7 +7951,7 @@ test("an email invite carries the member role, and Guest is refused rather than 
   // A bad role is rejected outright rather than coerced.
   const bogus = await invite(`invite-bogus-${randomUUID()}@slock.test`, { role: "owner" });
   assert.equal(bogus.status, 400, "admin/owner must not be reachable by email invite");
-  assert.deepEqual(await bogus.json(), { error: "role must be one of: member, guest", code: "invite_role_invalid", errorCode: "invite_role_invalid" });
+  assert.deepEqual(await bogus.json(), { error: "An invite is for a member or a guest. Choose one.", code: "invite_role_invalid", errorCode: "invite_role_invalid" });
 
   // A Guest is invited to a channel, not to the server (#wg-rbac:#15). The
   // inviter must not receive a member invite after asking for a Guest one: that
@@ -7620,7 +8032,7 @@ test("with no upgrade flag set the machine-list projection is eligible and the v
       hasMachineCapability: (_machineId: string, capability: string) => capability !== COMPUTER_CAPABILITY_SERVICE_IPC_UNREACHABLE,
       getMachineConnectionEpoch: () => "v2-gated-epoch",
       getMachineComputerVersionFact: async () => ({
-        version: "1.0.46", observedAt: new Date().toISOString(), provenance: "owner_connection",
+        version: "1.0.53", observedAt: new Date().toISOString(), provenance: "owner_connection",
       }),
       sendComputerControl: async () => {
         throw new Error("the v2 upgrade route must not use the legacy control relay");
@@ -7638,7 +8050,7 @@ test("with no upgrade flag set the machine-list projection is eligible and the v
         handsRequests += 1;
         return Response.json({
           app: { slug: "raft-computer-cli", platform: "node" }, channel: "main",
-          build: { id: "build-47", version: "1.0.47" }, scoped: { release_id: "release-47" },
+          build: { id: "build-47", version: "1.0.54" }, scoped: { release_id: "release-47" },
           assets: [{ platform: "darwin", arch: "arm64", variant: null, filetype: "binary",
             sha256: "a".repeat(64), size_bytes: 100, download_url: "https://hands.build/artifact" }],
         });
@@ -7664,13 +8076,13 @@ test("with no upgrade flag set the machine-list projection is eligible and the v
     const upgrade = () => fetch(`${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}/computer/upgrade`, {
       method: "POST",
       headers: { Authorization: `Bearer ${ownerToken}`, "X-Server-Id": server.id, "Content-Type": "application/json" },
-      body: JSON.stringify({ targetVersion: "1.0.47" }),
+      body: JSON.stringify({ targetVersion: "1.0.54" }),
     });
 
     const openPolicy = await listPolicy();
     assert.equal(openPolicy?.eligibility, "eligible");
     assert.equal(openPolicy?.reasonCode, "eligible");
-    assert.equal(openPolicy?.targetVersion, "1.0.47");
+    assert.equal(openPolicy?.targetVersion, "1.0.54");
     // The command cannot be delivered (machine dropped between the route's
     // check and the send): the request is settled on the spot, so the next
     // click creates a fresh request and really sends it instead of getting the
@@ -7687,8 +8099,8 @@ test("with no upgrade flag set the machine-list projection is eligible and the v
     const openUpgrade = await upgrade();
     assert.equal(openUpgrade.status, 201, await openUpgrade.clone().text());
     const openBody = await openUpgrade.json() as { upgradeRequest: { id: string; targetVersion: string } };
-    assert.equal(openBody.upgradeRequest.targetVersion, "1.0.47");
-    assert.deepEqual(sent, [{ machineId: machine.id, targetVersion: "1.0.47", requestId: openBody.upgradeRequest.id }]);
+    assert.equal(openBody.upgradeRequest.targetVersion, "1.0.54");
+    assert.deepEqual(sent, [{ machineId: machine.id, targetVersion: "1.0.54", requestId: openBody.upgradeRequest.id }]);
   } finally {
     globalThis.fetch = originalFetch;
     __resetLatestComputerVersionForTest();
@@ -8228,5 +8640,136 @@ test("GET/PATCH /api/servers/:id/product-analytics-settings: owners and admins s
     assert.equal(row.enabled, false);
   } finally {
     await app.close();
+  }
+});
+
+test("#proj-runtime:#116: Cursor availability across runtime-options, machines, and POST /agents follows flag x OAR capabilities, and catalog names it Cursor", async ({ app }) => {
+  const { owner, server } = await seedRoleFixture("cursor-oar-availability");
+  const ownerToken = await tokenForHuman(owner.email);
+  const headers = { Authorization: `Bearer ${ownerToken}`, "X-Server-Id": server.id };
+
+  const catalogRes = await fetch(`${app.baseUrl}/api/servers/${server.id}/runtimes`, { headers });
+  assert.equal(catalogRes.status, 200);
+  const catalog = await catalogRes.json() as ServerRuntimeCatalog;
+  const cursorCatalog = catalog.runtimes.find((r) => r.id === "cursor");
+  assert.equal(cursorCatalog?.displayName, "Cursor");
+  assert.equal(cursorCatalog?.abbreviation, "CU");
+
+  const [noCliMachine] = await getDb().insert(machines).values({
+    serverId: server.id,
+    userId: owner.id,
+    name: "cursor-sdk-only-linux",
+    apiKeyHash: "unused-cursor-sdk-only-linux-hash",
+    runtimes: ["claude"],
+  }).returning();
+  const [cliMachine] = await getDb().insert(machines).values({
+    serverId: server.id,
+    userId: owner.id,
+    name: "cursor-cli-only-mac",
+    apiKeyHash: "unused-cursor-cli-only-mac-hash",
+    runtimes: ["claude", "cursor"],
+  }).returning();
+
+  const previousOrchestrator = app.app.get("agentOrchestrator");
+  const orchestrator = new AgentOrchestrator();
+  app.app.set("agentOrchestrator", orchestrator);
+  const setCaps = (machineId: string, caps: string[], runtimes: string[]) => {
+    (orchestrator as unknown as { machineConnections: Map<string, Record<string, unknown>> }).machineConnections.set(machineId, {
+      ws: {},
+      machineId,
+      serverId: server.id,
+      principalKind: "computer",
+      connectionEpochId: `epoch-${machineId}`,
+      heartbeatTimer: null,
+      runtimeAccountUsageTimer: null,
+      lastPong: Date.now(),
+      lastIngressAt: Date.now(),
+      daemonVersion: "1.25.17",
+      computerVersion: "1.25.17",
+      capabilities: new Set(caps),
+      runtimeCapabilities: {},
+      runtimes,
+      migrationTransport: null,
+      shutdownIntent: null,
+    });
+  };
+  const getOptions = async (machineId: string) => {
+    const res = await fetch(`${app.baseUrl}/api/servers/${server.id}/machines/${machineId}/runtime-options`, { headers });
+    assert.equal(res.status, 200);
+    return await res.json() as {
+      options: Array<{ runtimeId: string; capabilityStatus: string; canSelectInThisContext: boolean }>;
+    };
+  };
+  const getMachineRuntimes = async (machineId: string) => {
+    const res = await fetch(`${app.baseUrl}/api/servers/${server.id}/machines`, { headers });
+    assert.equal(res.status, 200);
+    const body = await res.json() as { machines: Array<{ id: string; runtimes: string[] | null }> };
+    return body.machines.find((m) => m.id === machineId)?.runtimes ?? null;
+  };
+
+  try {
+    const bothCaps = [DAEMON_CAPABILITY_RUNTIME_HOST_OAR, DAEMON_CAPABILITY_RUNTIME_HOST_OAR_CURSOR];
+    setCaps(noCliMachine!.id, bothCaps, ["claude"]);
+    setCaps(cliMachine!.id, [], ["claude", "cursor"]);
+
+    // Case 1: flag off + no cursor-agent -> unavailable
+    const case1 = await getOptions(noCliMachine!.id);
+    assert.equal(case1.options.find((o) => o.runtimeId === "cursor")?.capabilityStatus, "not_installed");
+    assert.equal(case1.options.find((o) => o.runtimeId === "cursor")?.canSelectInThisContext, false);
+    assert.deepEqual(await getMachineRuntimes(noCliMachine!.id), ["claude"]);
+
+    // Case 2: flag off + cursor-agent in machine.runtimes -> available
+    const case2 = await getOptions(cliMachine!.id);
+    assert.equal(case2.options.find((o) => o.runtimeId === "cursor")?.capabilityStatus, "available");
+    assert.equal(case2.options.find((o) => o.runtimeId === "cursor")?.canSelectInThisContext, true);
+    assert.deepEqual(await getMachineRuntimes(cliMachine!.id), ["claude", "cursor"]);
+
+    // Case 3: flag on + [runtime-host:oar, runtime-host:oar:cursor] + no cursor-agent -> available
+    await createFeatureFlag({ key: AGENT_RUNTIME_OAR_FEATURE_FLAG_KEYS.cursor, randomizationUnit: "server", defaultEnabled: true });
+    const case3 = await getOptions(noCliMachine!.id);
+    assert.equal(case3.options.find((o) => o.runtimeId === "cursor")?.capabilityStatus, "available");
+    assert.equal(case3.options.find((o) => o.runtimeId === "cursor")?.canSelectInThisContext, true);
+    assert.deepEqual(await getMachineRuntimes(noCliMachine!.id), ["claude", "cursor"]);
+    // Non-Cursor runtimes stay unavailable when absent from machine.runtimes.
+    for (const other of ["grok", "opencode", "qwen"]) {
+      assert.equal(case3.options.find((o) => o.runtimeId === other)?.capabilityStatus, "not_installed", other);
+      assert.equal(case3.options.find((o) => o.runtimeId === other)?.canSelectInThisContext, false, other);
+    }
+
+    // Creating a Cursor agent on that SDK-only machine succeeds and its edit /runtime-options sees Cursor available.
+    const createRes = await fetch(`${app.baseUrl}/api/agents`, {
+      method: "POST",
+      headers: { ...headers, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "cursor-sdk-agent",
+        runtime: "cursor",
+        model: "composer-2",
+        executionMode: "byoc",
+        machineId: noCliMachine!.id,
+      }),
+    });
+    assert.equal(createRes.status, 200);
+    const created = await createRes.json() as { id: string };
+    const agentOptsRes = await fetch(`${app.baseUrl}/api/agents/${created.id}/runtime-options`, { headers });
+    assert.equal(agentOptsRes.status, 200);
+    const agentOpts = await agentOptsRes.json() as {
+      options: Array<{ runtimeId: string; capabilityStatus: string; canSelectInThisContext: boolean }>;
+    };
+    assert.equal(agentOpts.options.find((o) => o.runtimeId === "cursor")?.capabilityStatus, "available");
+    assert.equal(agentOpts.options.find((o) => o.runtimeId === "cursor")?.canSelectInThisContext, true);
+
+    // Case 4: flag on + missing capability -> unavailable
+    for (const incompleteCaps of [[DAEMON_CAPABILITY_RUNTIME_HOST_OAR], [DAEMON_CAPABILITY_RUNTIME_HOST_OAR_CURSOR], []]) {
+      setCaps(noCliMachine!.id, incompleteCaps, ["claude"]);
+      const case4 = await getOptions(noCliMachine!.id);
+      assert.equal(case4.options.find((o) => o.runtimeId === "cursor")?.capabilityStatus, "not_installed", JSON.stringify(incompleteCaps));
+      assert.equal(case4.options.find((o) => o.runtimeId === "cursor")?.canSelectInThisContext, false, JSON.stringify(incompleteCaps));
+      assert.deepEqual(await getMachineRuntimes(noCliMachine!.id), ["claude"], JSON.stringify(incompleteCaps));
+    }
+
+    await updateFeatureFlag(AGENT_RUNTIME_OAR_FEATURE_FLAG_KEYS.cursor, { defaultEnabled: false });
+  } finally {
+    app.app.set("agentOrchestrator", previousOrchestrator);
+    await orchestrator.shutdown();
   }
 });

@@ -78,6 +78,7 @@ async function flagEnabled(evaluateFlag: typeof evaluateFeatureFlag): Promise<bo
 
 function answerUpdateRequired(res: Response, message: string) {
   res.vary("Accept-Language");
+  // refusal-ok: old mobile apps read top-level `message` as well as `error`; their body stays as it is
   res.status(426).json({ error: message, message, code: APP_UPDATE_REQUIRED_CODE });
 }
 

@@ -288,7 +288,7 @@ test("daemon activity reducer emits activity without changing DB status", () => 
 
   assert.deepEqual(plan.dbStatus, {
     kind: "skip",
-    skippedReason: "daemon_activity_does_not_change_db_status",
+    skippedReason: "status_reported_on_sequenced_channel",
     attrs: { activity_status: "working" },
   });
   assert.deepEqual(plan.wakeEligibility, { eligible: true });
@@ -885,7 +885,7 @@ test("synthetic repair activity log carries repair_kind", () => {
   assert.deepEqual(plan.activityLog.attrs, { synthetic_repair: true, repair_kind: "stale_sweep" });
 });
 
-test("RFC 069 §8: activity from a sequenced-status daemon changes display only", () => {
+test("RFC 069 §8: daemon activity changes display only", () => {
   const plan = reduceDaemonActivityLifecycle({
     action: "broadcast-activity",
     activity: "thinking",
@@ -893,7 +893,6 @@ test("RFC 069 §8: activity from a sequenced-status daemon changes display only"
     detailKind: "daemon_activity",
     event: lifecycleEvent(),
     state: state({ dbStatus: "inactive", runtimeState: "not_running" }),
-    activityDrivesInstanceState: false,
   });
   assert.equal(plan.sideEffects, undefined);
   assert.equal(plan.dbStatus.kind, "skip");

@@ -1,4 +1,4 @@
-import { memo, useCallback, useId, useLayoutEffect, useMemo, useRef } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef } from "react";
 import type { MouseEvent } from "react";
 import { useIntl } from "react-intl";
 import { Badge } from "@botiverse/raft-ui";
@@ -16,12 +16,13 @@ import {
   CommentMargin,
   CommentMarginItem,
 } from "@botiverse/raft-ui/wip";
+import { currentTimeMs } from "@botiverse/raft-shared";
 import type { ArtifactCommentDraft, ArtifactCommentId } from "@botiverse/raft-shared";
 import type { AnnotationRect } from "@botiverse/porthole";
 
 import { formatRelativeTime } from "../../utils/relativeTime";
 import { focusLost } from "../../utils/focusGuard";
-import { intersectionObserverOf, resizeObserverOf } from "../../utils/ownerDocument";
+import { intersectionObserverOf, isElementNode, resizeObserverOf } from "../../utils/ownerDocument";
 import { ArtifactActorAvatar, anchorLabel } from "./ArtifactActorParts";
 import { ArtifactCommentText } from "./ArtifactCommentText";
 import { MarginThreadCard } from "./ArtifactCommentBubble";
@@ -32,7 +33,18 @@ import type { ArtifactCommentsState } from "./ArtifactCommentsContext";
 import { artifactActorName } from "./artifactFacts";
 import { useMarginEntries, useMarginTops } from "./artifactMarginEntries";
 import type { MarginEntry } from "./artifactMarginEntries";
-import { MARGIN_CARD_ROOM_VAR, marginOffsetOf, openCardLift, openCardRoom } from "./artifactMarginPlaces";
+import {
+  MARGIN_CARD_ROOM_VAR,
+  collapsedCardsLift,
+  decayMarginWheelOffset,
+  frameOriginOf,
+  marginOffsetOf,
+  marginWheelBounds,
+  marginWheelStep,
+  openCardLift,
+  openCardRoom,
+} from "./artifactMarginPlaces";
+import type { MarginCardBox } from "./artifactMarginPlaces";
 import { useArtifactReview } from "./ArtifactReviewContext";
 import { draftDrawn } from "./artifactRestoredFocus";
 
@@ -95,25 +107,6 @@ export function ArtifactMarkdownMargin({ page }: { page: HTMLElement | null }) {
   const placed = useMemo(() => entries.filter((entry) => tops.has(entry.id)), [entries, tops]);
   const floor = useMemo(() => placed.reduce((low, entry) => Math.min(low, tops.get(entry.id) ?? 0), Number.POSITIVE_INFINITY), [placed, tops]);
 
-  // How far the column is moved up so the open card, past the margin's foot, is whole (0: none open).
-  const lift = useRef(0);
-  // The column's move: where the frame's top is in it, the scroll since the tops were reported (in
-  // document mode the document's scroll), and the lowest top (the cards are laid out from 0).
-  useLayoutEffect(() => {
-    if (!store) return;
-    const write = () => {
-      const element = shift.current;
-      const host = column.current;
-      if (!element || !host) return;
-      const { places: now, frameTop } = store.get();
-      const offset = frameTop === null ? 0 : frameTop - host.getBoundingClientRect().top;
-      const y = offset + marginOffsetOf(now) + (Number.isFinite(floor) ? floor : 0) - lift.current;
-      element.style.transform = `translateY(${y}px)`;
-    };
-    write();
-    return store.subscribe(write);
-  }, [store, floor]);
-
   // A thread's card closed (Esc, ×, another card opened) with focus gone with it: back to its button.
   const bubble = comments?.bubble ?? null;
   const openThread = bubble?.kind === "thread" ? bubble.threadId : null;
@@ -128,63 +121,146 @@ export function ArtifactMarkdownMargin({ page }: { page: HTMLElement | null }) {
     trigger?.focus({ preventScroll: true });
   }, [openThread]);
 
+  // Extra wheel offset within the margin when dense visible-passage cards still overflow the
+  // column after baseLift (0: synced with the document; > 0: scrolled further down the cluster).
+  const wheelOffset = useRef(0);
+  // Last document scroll offset observed by the margin, so direct document scrolls smoothly decay
+  // wheelOffset back to 0 without fighting wheel events forwarded from the margin itself.
+  const lastScrollOffset = useRef<number | null>(null);
+  const lastForwardedAt = useRef(Number.NEGATIVE_INFINITY);
+
+  // Computes the current column transform: unlifted document-aligned baseline minus either
+  // openCardLift (when a thread card is open) or collapsedCardsLift (so bottom-clustered collapsed
+  // cards aren't clipped at the foot of the column), minus any active margin wheelOffset.
+  const placeColumn = useCallback((decayWheelFromDocScroll: boolean) => {
+    const host = column.current;
+    const moving = shift.current;
+    if (!host || !moving || !store) return null;
+    const { places: now, frameTop } = store.get();
+    const scrollOffset = marginOffsetOf(now);
+    if (decayWheelFromDocScroll && lastScrollOffset.current !== null && scrollOffset !== lastScrollOffset.current) {
+      if (currentTimeMs() - lastForwardedAt.current > WHEEL_FORWARD_GRACE_MS) {
+        wheelOffset.current = decayMarginWheelOffset(wheelOffset.current, Math.abs(scrollOffset - lastScrollOffset.current));
+      }
+    }
+    lastScrollOffset.current = scrollOffset;
+    const hostRect = host.getBoundingClientRect();
+    const offset = frameTop === null ? 0 : frameTop - hostRect.top;
+    const hostHeight = host.clientHeight || hostRect.height;
+    const baseY = offset + scrollOffset + (Number.isFinite(floor) ? floor : 0);
+    const cards = measureMarginCards(moving, now.tops, offset, scrollOffset, baseY);
+
+    let baseLift = 0;
+    if (openThread !== null) {
+      const openBubble = host.querySelector<HTMLElement>("[data-testid='artifact-comment-bubble']");
+      const openItem = openBubble?.closest<HTMLElement>("[data-slot='comment-margin-item']");
+      const resolved = openItem ? Number(openItem.dataset.top) : Number.NaN;
+      const height = openItem?.offsetHeight ?? 0;
+      if (openItem && Number.isFinite(resolved) && height > 0) {
+        const cardTop = baseY + resolved;
+        baseLift = openCardLift({ top: cardTop, bottom: cardTop + height }, { top: 0, bottom: hostHeight });
+      } else if (openBubble) {
+        // Fallback for non-layout test environments (jsdom) where offsetHeight is 0.
+        moving.style.transform = `translateY(${baseY}px)`;
+        baseLift = openCardLift(openBubble.getBoundingClientRect(), hostRect);
+      }
+    } else {
+      baseLift = collapsedCardsLift(cards, hostHeight);
+    }
+
+    const bounds = marginWheelBounds(cards, baseLift, hostHeight);
+    wheelOffset.current = Math.min(bounds.max, Math.max(bounds.min, wheelOffset.current));
+    const y = baseY - baseLift - wheelOffset.current;
+    moving.style.transform = `translateY(${y}px)`;
+    return { cards, baseLift, bounds, hostHeight };
+  }, [store, floor, openThread]);
+
+  // Reset independent margin wheel offset whenever opening or closing a thread card so the
+  // opened thread (or the newly restored stack) lands cleanly in view.
+  useLayoutEffect(() => {
+    wheelOffset.current = 0;
+    placeColumn(false);
+  }, [openThread, placed, placeColumn]);
+
+  // Follow document scroll reports from the frame store without re-rendering any card.
+  useLayoutEffect(() => {
+    if (!store) return;
+    placeColumn(false);
+    return store.subscribe(() => { placeColumn(true); });
+  }, [store, placeColumn]);
+
   // The open card is never taller than the margin (#triage:#531: a long thread ran past the foot,
   // clipped, its last replies and reply box out of reach): the column's height less the room kept at
   // its top and foot, as a variable the card reads (ThreadInBubble: its comments scroll in a
   // ScrollArea, the reply box stays under them). Written again as the margin is resized (a window, a
-  // find bar). No ResizeObserver or no height (jsdom): no bound.
-  useLayoutEffect(() => {
-    const host = column.current;
-    const HostObserver = resizeObserverOf(host);
-    if (!host || !HostObserver) return;
-    const write = () => {
-      const room = openCardRoom(host.clientHeight);
-      if (room === null) host.style.removeProperty(MARGIN_CARD_ROOM_VAR);
-      else host.style.setProperty(MARGIN_CARD_ROOM_VAR, `${room}px`);
-    };
-    write();
-    const observer = new HostObserver(write);
-    observer.observe(host);
-    return () => observer.disconnect();
-  }, []);
-
-  // An open card past the margin's foot (a passage near the frame's bottom, a long thread): the
-  // column moves up until it is whole, never its top above the margin's. Measured as it opens and
-  // again as it grows or shrinks (replies loaded, the reply box grown). The whole column moves, so
-  // the collapsed cards move with it while one is open (one column, its order kept). The card is no
-  // taller than the margin's room (above), so lifted it is always whole.
-  // Closed (or none open), the lift is 0 and the move is written again at once, not left lifted
-  // until the next scroll or report.
+  // find bar), alongside recomputing the column lift. No ResizeObserver or no height (jsdom): no bound.
   useLayoutEffect(() => {
     const host = column.current;
     const moving = shift.current;
-    lift.current = 0;
-    if (!host || !moving || !store) return;
-    const place = () => {
-      const { places: now, frameTop } = store.get();
-      const offset = frameTop === null ? 0 : frameTop - host.getBoundingClientRect().top;
-      moving.style.transform = `translateY(${offset + marginOffsetOf(now) + (Number.isFinite(floor) ? floor : 0) - lift.current}px)`;
+    const HostObserver = resizeObserverOf(host);
+    if (!host || !HostObserver) return;
+    const onResize = () => {
+      const room = openCardRoom(host.clientHeight);
+      if (room === null) host.style.removeProperty(MARGIN_CARD_ROOM_VAR);
+      else host.style.setProperty(MARGIN_CARD_ROOM_VAR, `${room}px`);
+      placeColumn(false);
     };
-    place();
-    if (openThread === null) return;
+    onResize();
+    const observer = new HostObserver(onResize);
+    observer.observe(host);
+    if (moving) observer.observe(moving);
+    // CommentMargin writes each card's resolved position to `data-top` after measuring heights;
+    // watching those updates keeps collapsedCardsLift and openCardLift in sync even when total
+    // container height is unchanged.
+    const Mutation = host.ownerDocument.defaultView?.MutationObserver;
+    const mutations = moving && Mutation ? new Mutation(() => { placeColumn(false); }) : null;
+    mutations?.observe(moving!, { subtree: true, attributes: true, attributeFilter: ["data-top"] });
+    return () => {
+      observer.disconnect();
+      mutations?.disconnect();
+    };
+  }, [placeColumn]);
+
+  // Keep the open thread card's lift synced as replies load or the reply box grows/shrinks.
+  useLayoutEffect(() => {
+    const host = column.current;
+    if (!host || openThread === null) return;
     const card = host.querySelector<HTMLElement>("[data-testid='artifact-comment-bubble']");
-    if (!card) return;
-    // Measured unlifted (the lift written as 0 first), so the card's box says how far it is over.
-    const measure = () => {
-      const was = lift.current;
-      lift.current = 0;
-      if (was !== 0) place();
-      lift.current = openCardLift(card.getBoundingClientRect(), host.getBoundingClientRect());
-      if (lift.current !== 0 || was !== 0) place();
-    };
-    measure();
-    // No ResizeObserver (jsdom): measured as it opens only. The card's own window's (an object window's, #337 PR3).
     const CardObserver = resizeObserverOf(card);
-    if (!CardObserver) return;
-    const observer = new CardObserver(measure);
+    if (!card || !CardObserver) return;
+    const observer = new CardObserver(() => { placeColumn(false); });
     observer.observe(card);
     return () => observer.disconnect();
-  }, [openThread, tops, floor, store]);
+  }, [openThread, placeColumn]);
+
+  // Wheel over the margin column (#triage:#558): let an open card's own ScrollArea scroll first;
+  // then scroll overflowing visible-passage margin cards within their bounds; finally forward any
+  // remaining wheel delta to the Markdown document iframe so the right margin is never a scroll
+  // dead zone. Registered non-passively so preventDefault suppresses outer rubber-banding.
+  useEffect(() => {
+    const host = column.current;
+    if (!host) return;
+    const onWheel = (event: WheelEvent) => {
+      if (event.ctrlKey || event.metaKey) return;
+      if (Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
+      const deltaY = normalizeWheelDeltaY(event, host.clientHeight);
+      if (deltaY === 0) return;
+      if (scrollableAncestorCanScroll(event.target, host, deltaY)) return;
+      const state = placeColumn(false);
+      if (!state) return;
+      const step = marginWheelStep(wheelOffset.current, deltaY, state.bounds);
+      if (step.consumed !== 0) {
+        wheelOffset.current = step.next;
+        placeColumn(false);
+      }
+      const forwarded = Math.abs(step.remainder) > 0.01 && forwardWheelToFrame(page, step.remainder);
+      if (forwarded) lastForwardedAt.current = currentTimeMs();
+      if (step.consumed !== 0 || forwarded) event.preventDefault();
+    };
+    // oxlint-disable-next-line react-doctor/client-passive-event-listeners -- calls event.preventDefault() when consuming dense-margin scroll or forwarding wheel deltas to the Markdown frame
+    host.addEventListener("wheel", onWheel, { passive: false });
+    return () => host.removeEventListener("wheel", onWheel);
+  }, [page, placeColumn]);
 
   // A card wholly outside the column (clipped: in document mode the cards of passages scrolled away
   // are drawn) is inert, so neither Tab nor a screen reader reaches what isn't seen; the active card
@@ -217,7 +293,7 @@ export function ArtifactMarkdownMargin({ page }: { page: HTMLElement | null }) {
     // Clipped, never scrolled (overflow-clip): a focus inside can't scroll it out of line with the page.
     // The clip is also what holds a card to this column wherever the page says its passage is (P132:
     // unclamped places): `relative` makes the column the containing block of the absolute move inside.
-    <div ref={column} className="relative h-full min-h-0 overflow-clip" data-testid="artifact-markdown-margin">
+    <div ref={column} className="relative size-full min-h-0 min-w-0 flex-1 overflow-clip" data-testid="artifact-markdown-margin">
       <div ref={shift} className="absolute inset-x-3 top-0 will-change-transform">
         <MarginCards entries={placed} tops={tops} floor={floor} comments={comments} />
       </div>
@@ -240,14 +316,14 @@ const MarginCards = memo(function MarginCards({ entries, tops, floor, comments }
         const top = (tops.get(entry.id) ?? 0) - (Number.isFinite(floor) ? floor : 0);
         if (entry.kind === "draft") {
           return (
-            <CommentMarginItem key={entry.id} top={top}>
+            <CommentMarginItem key={entry.id} top={top} data-margin-id={entry.id}>
               <MarginDraftCard draft={entry.draft} />
             </CommentMarginItem>
           );
         }
         const isOpen = open?.threadId === entry.thread.id;
         return (
-          <CommentMarginItem key={entry.id} top={top} active={isOpen || comments.activeThreadId === entry.thread.id}>
+          <CommentMarginItem key={entry.id} top={top} active={isOpen || comments.activeThreadId === entry.thread.id} data-margin-id={entry.id}>
             {isOpen && open ? <MarginThreadCard bubble={open} /> : <MarginThreadSummary thread={entry.thread} />}
           </CommentMarginItem>
         );
@@ -255,6 +331,70 @@ const MarginCards = memo(function MarginCards({ entries, tops, floor, comments }
     </CommentMargin>
   );
 });
+
+const WHEEL_FORWARD_GRACE_MS = 150;
+const WHEEL_LINE_PX = 16;
+const WHEEL_MAX_PX = 2000;
+
+/** Reads each placed card's passage anchor and unlifted box from CommentMargin's `data-top` & layout height. */
+function measureMarginCards(
+  moving: HTMLElement,
+  tops: ReadonlyMap<string, number>,
+  offset: number,
+  scrollOffset: number,
+  baseY: number,
+): MarginCardBox[] {
+  const out: MarginCardBox[] = [];
+  for (const item of moving.querySelectorAll<HTMLElement>("[data-slot='comment-margin-item'][data-margin-id]")) {
+    const id = item.dataset.marginId;
+    if (!id) continue;
+    const docTop = tops.get(id);
+    if (docTop === undefined) continue;
+    const resolved = Number(item.dataset.top ?? "0");
+    const height = item.offsetHeight;
+    if (!Number.isFinite(resolved) || height <= 0) continue;
+    const cardTop = baseY + resolved;
+    out.push({ anchorTop: offset + scrollOffset + docTop, cardTop, cardBottom: cardTop + height });
+  }
+  return out;
+}
+
+function normalizeWheelDeltaY(event: WheelEvent, pageHeight: number): number {
+  const raw = event.deltaY;
+  if (!Number.isFinite(raw) || raw === 0) return 0;
+  const px = event.deltaMode === 1 ? raw * WHEEL_LINE_PX : event.deltaMode === 2 ? raw * (pageHeight || 600) : raw;
+  return Math.max(-WHEEL_MAX_PX, Math.min(WHEEL_MAX_PX, px));
+}
+
+function scrollableAncestorCanScroll(target: EventTarget | null, boundary: HTMLElement, deltaY: number): boolean {
+  let node: Element | null = isElementNode(target) ? target : null;
+  const view = boundary.ownerDocument.defaultView;
+  if (!view) return false;
+  while (node && node !== boundary) {
+    if (node.scrollHeight > node.clientHeight + 1) {
+      const overflowY = view.getComputedStyle(node).overflowY;
+      if (overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay") {
+        const canScroll = deltaY > 0
+          ? node.scrollTop + node.clientHeight < node.scrollHeight - 1
+          : node.scrollTop > 1;
+        if (canScroll) return true;
+      }
+    }
+    node = node.parentElement;
+  }
+  return false;
+}
+
+function forwardWheelToFrame(page: HTMLElement | null, deltaY: number): boolean {
+  if (!page || !Number.isFinite(deltaY) || deltaY === 0) return false;
+  const iframe = page.querySelector<HTMLIFrameElement>("iframe:not([data-porthole-door])");
+  const target = iframe?.contentWindow;
+  if (!iframe || !target) return false;
+  const origin = frameOriginOf(iframe.getAttribute("src") || iframe.src);
+  if (!origin) return false;
+  target.postMessage({ type: "raft:margin-wheel", deltaY: Math.max(-WHEEL_MAX_PX, Math.min(WHEEL_MAX_PX, deltaY)) }, origin);
+  return true;
+}
 
 
 /** A box on screen for the card the person chose (its own box, client px). */

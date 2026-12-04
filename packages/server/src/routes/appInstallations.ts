@@ -1,17 +1,21 @@
 import { Router, type Request, type Response, type Router as RouterType } from "express";
+import { refuse } from "../lib/refusal";
 import type { Server as SocketServer } from "socket.io";
 import { getDb, type DatabaseTransaction } from "../db/index";
 import {
   APP_INSTALLATION_TOKEN_AUDIENCE,
+  APP_INSTALLATION_TOKEN_PREFIX,
   verifyAppInstallationCredential,
   type VerifiedAppInstallationCredential,
 } from "../services/appInstallationCredentialService";
 import {
   AppOutboundProjectionError,
+  getAppAgentLivenessStatus,
+  getAppAgentProjection,
   getAppServerProjection,
   getAppHumanMemberRole,
   canAppHumanManageAgent,
-  listAppAgentProjections,
+  listAppAgentDirectory,
   listAppComputerProjections,
   listAppPublicChannelProjections,
 } from "../services/appOutboundProjectionService";
@@ -27,8 +31,73 @@ import { agentIdHashAttrs } from "../tracing/traceIdentity";
 import { withTraceChildSpan } from "../tracing/semanticTrace";
 import { encodePixelAvatarKey } from "../services/pixelAvatarService";
 import { sendJsonServerError } from "./errorResponse";
+import { admitAppInstallationWrite, appInstallationWriteRefusal } from "../services/appInstallationWriteBudget";
+import { setRequestTraceRateLimiter } from "../middleware/requestObservability";
 
 export const appInstallationRouter: RouterType = Router();
+
+// RFC 079 §5.8 (D1): an App may cache a person's role for at most 60 seconds
+// so revocation lands within 60 seconds end to end. Error responses stay
+// `private, no-store`.
+const MEMBER_ROLE_CACHE_CONTROL = "private, max-age=60";
+
+export const APP_INSTALLATION_READ_PATTERNS: readonly RegExp[] = [
+  /^\/server$/i,
+  /^\/members\/[^/]+\/role$/i,
+  /^\/members\/[^/]+\/agents\/[^/]+\/manage$/i,
+  /^\/agents$/i,
+  /^\/agents\/[^/]+$/i,
+  /^\/agents\/[^/]+\/status$/i,
+  /^\/channels$/i,
+  /^\/computers$/i,
+];
+
+/**
+ * Whether a request under `/api/app-installation` targets one of the read-only
+ * projection endpoints covered by the per-installation read limiter (A3,
+ * #proj-stamp:#130). Writes (e.g. `POST /agent-reminder-messages`) and unknown
+ * paths (404s, including multiple trailing slashes `//`) stay on the per-IP
+ * auth limiter; a write also spends its installation's write budget once its
+ * credential is verified (appInstallationWriteBudget.ts). Patterns are case-insensitive to match Express's default router.
+ */
+export function isAppInstallationReadRateLimitedRoute(req: Pick<Request, "method" | "path">): boolean {
+  if (req.method !== "GET" && req.method !== "HEAD") return false;
+  const path = req.path.length > 1 ? req.path.replace(/\/$/, "") : req.path;
+  return APP_INSTALLATION_READ_PATTERNS.some((pattern) => pattern.test(path));
+}
+
+/**
+ * Whether the request carries a syntactically present installation Bearer
+ * token (`Bearer raft_installation_<non-empty>`). Missing or non-installation
+ * headers stay on the per-IP auth limiter.
+ */
+export function hasAppInstallationBearerToken(req: Pick<Request, "headers">): boolean {
+  const authorization = req.headers.authorization;
+  if (!authorization?.startsWith("Bearer ")) return false;
+  const token = authorization.slice("Bearer ".length);
+  return token.startsWith(APP_INSTALLATION_TOKEN_PREFIX) && token.length > APP_INSTALLATION_TOKEN_PREFIX.length;
+}
+
+export type AppInstallationRateLimitDecision =
+  | { allowed: true }
+  | { allowed: false; sendResponse: () => void };
+
+export type AppInstallationRateLimitCheck = (installationId: string) => Promise<AppInstallationRateLimitDecision>;
+
+const APP_INSTALLATION_READ_RATE_LIMIT_CHECK_LOCAL = "appInstallationReadRateLimitCheck";
+
+export function setAppInstallationReadRateLimitCheck(res: Response, check: AppInstallationRateLimitCheck): void {
+  res.locals[APP_INSTALLATION_READ_RATE_LIMIT_CHECK_LOCAL] = check;
+}
+
+async function consumeAppInstallationReadRateLimit(
+  res: Response,
+  installationId: string,
+): Promise<AppInstallationRateLimitDecision> {
+  const check = res.locals[APP_INSTALLATION_READ_RATE_LIMIT_CHECK_LOCAL] as AppInstallationRateLimitCheck | undefined;
+  if (!check) return { allowed: true };
+  return check(installationId);
+}
 
 type InstallationProjection<T> = {
   credential: VerifiedAppInstallationCredential;
@@ -40,9 +109,10 @@ async function readInstallationProjection<T>(
   res: Response,
   read: (credential: VerifiedAppInstallationCredential, tx: DatabaseTransaction) => Promise<T>,
 ): Promise<InstallationProjection<T> | null> {
+  res.setHeader("Cache-Control", "private, no-store");
   const authorization = req.headers.authorization;
   if (!authorization?.startsWith("Bearer ")) {
-    res.status(401).json({ error: "Installation bearer token is required" });
+    refuse(res, 401, { code: "installation_credential_missing", error: "Installation bearer token is required" });
     return null;
   }
 
@@ -52,23 +122,31 @@ async function readInstallationProjection<T>(
       APP_INSTALLATION_TOKEN_AUDIENCE,
       tx,
     );
-    if (!credential) return null;
-    return { credential, projection: await read(credential, tx) };
+    if (!credential) return { kind: "unauthorized" as const };
+    const limitDecision = await consumeAppInstallationReadRateLimit(res, credential.installationId);
+    if (!limitDecision.allowed) {
+      return { kind: "rate_limited" as const, sendResponse: limitDecision.sendResponse };
+    }
+    return { kind: "ok" as const, credential, projection: await read(credential, tx) };
   }, {
     isolationLevel: "repeatable read",
     accessMode: "read only",
   });
-  if (!result) {
-    res.status(401).json({ error: "Invalid, expired, or stale installation credential" });
+  if (result.kind === "rate_limited") {
+    result.sendResponse();
     return null;
   }
-  res.setHeader("Cache-Control", "private, no-store");
-  return result;
+  if (result.kind === "unauthorized") {
+    refuse(res, 401, { code: "installation_credential_invalid", error: "Invalid, expired, or stale installation credential" });
+    return null;
+  }
+  return { credential: result.credential, projection: result.projection };
 }
 
 function handleProjectionError(req: Request, error: unknown, res: Response, operation: string) {
+  if (res.headersSent) return;
   if (error instanceof AppOutboundProjectionError) {
-    res.status(403).json({ error: error.message });
+    refuse(res, 403, { code: "forbidden", error: error.message });
     return;
   }
   sendJsonServerError(req, res, {
@@ -83,7 +161,7 @@ appInstallationRouter.get("/server", async (req, res) => {
     const result = await readInstallationProjection(req, res, getAppServerProjection);
     if (!result) return;
     if (!result.projection) {
-      res.status(404).json({ error: "Server not found" });
+      refuse(res, 404, { code: "server_not_found", error: "Server not found" });
       return;
     }
     res.json({ installation_id: result.credential.installationId, server: result.projection });
@@ -94,13 +172,15 @@ appInstallationRouter.get("/server", async (req, res) => {
 
 // App's installation names the only Server; sub cannot widen that scope.
 // All user-level misses have the same response; app credential errors keep the
-// existing 401/403 contract. No role decision should outlive this read.
+// existing 401/403 contract. Successful reads carry `private, max-age=60`
+// (RFC 079 §5.8); error responses keep `private, no-store`.
 appInstallationRouter.get("/members/:sub/role", async (req, res) => {
   res.setHeader("Cache-Control", "private, no-store");
   try {
     const result = await readInstallationProjection(req, res, (credential, tx) =>
       getAppHumanMemberRole(credential, req.params.sub, tx));
     if (!result) return;
+    res.setHeader("Cache-Control", MEMBER_ROLE_CACHE_CONTROL);
     res.json({ role: result.projection?.role ?? null });
   } catch (error) {
     handleProjectionError(req, error, res, "Read installation member role");
@@ -119,23 +199,67 @@ appInstallationRouter.get("/members/:sub/agents/:agentId/manage", async (req, re
   }
 });
 
+/** A directory entry as the App sees it: `avatar_url` an absolute URL or null. */
+function renderAppAgentProjection<T extends { avatar_url: string | null }>(req: Request, agent: T): T {
+  const origin = process.env.SERVER_URL?.trim() || `${req.protocol}://${req.get("host")}`;
+  const pixelKey = agent.avatar_url ? encodePixelAvatarKey(agent.avatar_url) : null;
+  const avatarPath = pixelKey ? `/api/avatars/pixel/${pixelKey}.svg` : agent.avatar_url;
+  let avatarUrl: string | null = null;
+  if (avatarPath && (/^https?:\/\//i.test(avatarPath) || avatarPath.startsWith("/"))) {
+    try { avatarUrl = new URL(avatarPath, origin).toString(); }
+    catch { /* An invalid stored avatar must not break the directory read. */ }
+  }
+  return { ...agent, avatar_url: avatarUrl };
+}
+
 appInstallationRouter.get("/agents", async (req, res) => {
   try {
-    const result = await readInstallationProjection(req, res, listAppAgentProjections);
+    const result = await readInstallationProjection(req, res, listAppAgentDirectory);
     if (!result) return;
-    const origin = process.env.SERVER_URL?.trim() || `${req.protocol}://${req.get("host")}`;
-    res.json({ installation_id: result.credential.installationId, agents: result.projection.map((agent) => {
-      const pixelKey = agent.avatar_url ? encodePixelAvatarKey(agent.avatar_url) : null;
-      const avatarPath = pixelKey ? `/api/avatars/pixel/${pixelKey}.svg` : agent.avatar_url;
-      let avatarUrl: string | null = null;
-      if (avatarPath && (/^https?:\/\//i.test(avatarPath) || avatarPath.startsWith("/"))) {
-        try { avatarUrl = new URL(avatarPath, origin).toString(); }
-        catch { /* An invalid stored avatar must not break the directory read. */ }
-      }
-      return { ...agent, avatar_url: avatarUrl };
-    }) });
+    res.json({
+      installation_id: result.credential.installationId,
+      // Which agents this installation reaches: `all`, or `selected` ones only (#proj-apps:#102).
+      agent_access: result.projection.agent_access,
+      agents: result.projection.agents.map((agent) => renderAppAgentProjection(req, agent)),
+    });
   } catch (error) {
     handleProjectionError(req, error, res, "List installation agent projections");
+  }
+});
+
+// One directory Agent with its live Server role (#proj-stamp:#150, Tenny
+// 0b8ddb41): a point-in-time authority read, so every response is
+// `private, no-store`. Every miss (malformed or unknown id, foreign Server,
+// unlisted Agent, an ordinary Agent that has left the Server) is the same 404.
+appInstallationRouter.get("/agents/:agentId", async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  try {
+    const result = await readInstallationProjection(req, res, (credential, tx) =>
+      getAppAgentProjection(credential, req.params.agentId, tx));
+    if (!result) return;
+    if (!result.projection) {
+      refuse(res, 404, { code: "AGENT_NOT_FOUND", error: "This Agent isn't in this installation's Agent directory on its Server." });
+      return;
+    }
+    res.json({ installation_id: result.credential.installationId, agent: renderAppAgentProjection(req, result.projection) });
+  } catch (error) {
+    handleProjectionError(req, error, res, "Read installation agent projection");
+  }
+});
+
+// Witnessed liveness of one Agent on this installation's Server (#proj-stamp:#133).
+// Covers personal assistants that have signed in to this App without exposing
+// unlisted assistants: every miss returns the same `200 {"active":false}` with
+// `Cache-Control: private, no-store`.
+appInstallationRouter.get("/agents/:agentId/status", async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  try {
+    const result = await readInstallationProjection(req, res, (credential, tx) =>
+      getAppAgentLivenessStatus(credential, req.params.agentId, tx));
+    if (!result) return;
+    res.json({ active: result.projection.active });
+  } catch (error) {
+    handleProjectionError(req, error, res, "Read installation agent liveness status");
   }
 });
 
@@ -186,13 +310,20 @@ appInstallationRouter.post("/agent-reminder-messages", async (req, res) => {
         ? await verifyAppInstallationCredential(authorization.slice("Bearer ".length), APP_INSTALLATION_TOKEN_AUDIENCE)
         : null;
       if (!credential) {
-        res.status(401).json({ error: "Invalid, expired, or stale installation credential" });
+        refuse(res, 401, { code: "installation_credential_invalid", error: "Invalid, expired, or stale installation credential" });
         return;
       }
       traceAttrs.client_id = credential.clientId;
+      const budget = await admitAppInstallationWrite("agentReminderMessages", credential.installationId);
+      if (!budget.admitted) {
+        traceAttrs.outcome = "rate_limited";
+        setRequestTraceRateLimiter(res, "app_installation_write_agentReminderMessages");
+        refuse(res, 429, appInstallationWriteRefusal(budget));
+        return;
+      }
       const body = parseAgentReminderMessageBody(req.body);
       if (typeof body === "string") {
-        res.status(400).json({ error: body });
+        refuse(res, 400, { code: "invalid_request", error: body });
         return;
       }
       Object.assign(traceAttrs, agentIdHashAttrs(body.agentId));

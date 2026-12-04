@@ -37,7 +37,7 @@ test("installation can read only current roles of its own App's signed-in consen
   const token = await mint(install!.id, ["server"]), foreignToken = await mint(otherInstall!.id, ["server"]), noServer = await mint(install!.id, ["agent"]);
   const read = (sub: string, credential = token) => fetch(`${app.baseUrl}/api/app-installation/members/${sub}/role`, { headers: { Authorization: `Bearer ${credential}` } });
   const response = async (sub: string, credential = token) => { const result = await read(sub, credential); return { status: result.status, body: await result.json(), cache: result.headers.get("cache-control") }; };
-  const none = { status: 200, body: { role: null }, cache: "private, no-store" };
+  const none = { status: 200, body: { role: null }, cache: "private, max-age=60" };
   assert.deepEqual(await response(never.id), none);
   const otherClient = await createOAuthClient({ serverId: server.id, createdByUserId: owner.id, appType: "third_party_global", name: "Other fixture", clientId: `other-${suffix}` });
   await db.insert(oauthAccessTokens).values({ clientId: otherClient.client.id, userId: never.id, principalType: "human", serverId: server.id, tokenHash: randomUUID(), scopes: ["openid"], expiresAt: new Date(Date.now() + 1000) });
@@ -56,7 +56,7 @@ test("installation can read only current roles of its own App's signed-in consen
   const { code } = await auth.json() as { code: string };
   const exchange = await fetch(`${app.baseUrl}/api/oauth/token`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ clientId: client.client.clientId, clientSecret: client.clientSecret, grantType: "authorization_code", code }) });
   assert.equal(exchange.status, 200, await exchange.clone().text());
-  assert.deepEqual(await response(person.id), { status: 200, body: { role: "member" }, cache: "private, no-store" });
+  assert.deepEqual(await response(person.id), { status: 200, body: { role: "member" }, cache: "private, max-age=60" });
   assert.deepEqual(await response(person.id, foreignToken), none, "a login on another Server cannot bootstrap a Server-mode identity");
   await db.update(serverMembers).set({ role: "admin" }).where(and(eq(serverMembers.serverId, server.id), eq(serverMembers.userId, person.id)));
   assert.deepEqual((await response(person.id)).body, { role: "admin" }, "role is reread, not cached at login");
@@ -139,9 +139,9 @@ test("kill switch off for the person: their account-mode login answers role and 
   };
   const role = (sub: string) => response(`${sub}/role`);
   const manage = (sub: string) => response(`${sub}/agents/${agent!.id}/manage`);
-  const noRole = { status: 200, body: { role: null }, cache: "private, no-store" };
+  const noRole = { status: 200, body: { role: null }, cache: "private, max-age=60" };
   const notAllowed = { status: 200, body: { allowed: false }, cache: "private, no-store" };
-  const admin = { status: 200, body: { role: "admin" }, cache: "private, no-store" };
+  const admin = { status: 200, body: { role: "admin" }, cache: "private, max-age=60" };
   const allowed = { status: 200, body: { allowed: true }, cache: "private, no-store" };
   assert.deepEqual(await role(stranger.id), noRole, "witness: no login");
   assert.deepEqual(await manage(stranger.id), notAllowed, "witness: no login");
@@ -167,4 +167,71 @@ test("kill switch off for the person: their account-mode login answers role and 
   assert.deepEqual(await manage(both.id), allowed);
   await db.delete(featureFlagRules).where(eq(featureFlagRules.id, rule!.id));
   assert.deepEqual(await role(person.id), admin, "turning it back on restores the answer");
+});
+
+// #proj-apps:#98 (Tenny, #proj-stamp:#127 3b7ae5b7): an account-mode App reads
+// the role of a person who signed in to it for every Server without the
+// `server` group; for everyone else the answer is today's no-`server` refusal.
+test("account mode without the server group: only a signed-in person's own role; everyone else gets today's refusal", async ({ app, db, seed }) => {
+  const owner = await seed.human(), person = await seed.human(), stranger = await seed.human(), bound = await seed.human(), guest = await seed.human();
+  const server = await seed.server({ owner, members: [person, stranger, bound, guest] });
+  const suffix = randomUUID().slice(0, 8);
+  const client = await createOAuthClient({ serverId: server.id, createdByUserId: owner.id, appType: "third_party_global", name: "Own role fixture", clientId: `own-role-${suffix}` });
+  // The App asks for both groups; this Server approved only `agent` (Stamp's 76 installations on 11-24).
+  const [revision] = await db.insert(oauthAppPermissionRevisions).values({ clientId: client.client.id, revision: 1, requestedGroups: ["agent"], requestedEvents: [], state: "active", createdByType: "human", createdById: owner.id }).returning();
+  await db.update(oauthClients).set({ outboundRequestRevision: 1, outboundCurrentRevisionId: revision!.id, outboundCurrentGroups: ["agent"], outboundCurrentEvents: [] }).where(eq(oauthClients.id, client.client.id));
+  const [install] = await db.insert(oauthClientInstalls).values({ serverId: server.id, clientId: client.client.id, installedByUserId: owner.id, approvedRequestRevisionId: revision!.id, approvedGroups: ["agent"], grantRevision: 1 }).returning();
+  const credential = await mintAppInstallationCredential({ clientId: client.client.id, installationId: install!.id, requestedGroups: ["agent"] });
+  assert.ok(credential);
+  await setAccountLogin(db, true);
+  const login = async (userId: string, serverId: string | null) => {
+    await db.insert(oauthAccessTokens).values({ clientId: client.client.id, userId, principalType: "human", serverId, tokenHash: randomUUID(), scopes: ["openid"], expiresAt: new Date("2020-01-01T01:00:00Z") });
+    await db.insert(oauthUserConsents).values({ clientId: client.client.id, userId, serverId, scopes: ["openid"], source: "login" });
+  };
+  const response = async (sub: string) => {
+    const res = await fetch(`${app.baseUrl}/api/app-installation/members/${sub}/role`, { headers: { Authorization: `Bearer ${credential.token}` } });
+    return { status: res.status, body: await res.json(), cache: res.headers.get("cache-control") };
+  };
+  const refused = { status: 403, body: { error: "Installation credential lacks server read authority", code: "forbidden", errorCode: "forbidden" }, cache: "private, no-store" };
+
+  // Server mode: today's answer for everyone, signed in or not.
+  await login(bound.id, server.id);
+  assert.deepEqual(await response(bound.id), refused, "server mode still needs the group");
+
+  await db.update(oauthClients).set({ loginMode: "account" }).where(eq(oauthClients.id, client.client.id));
+  await login(person.id, null);
+  await login(guest.id, null);
+  await seedBoundGuest({ serverId: server.id, userId: guest.id });
+
+  // The signed-in person: their own live role, even long after the one-hour token expired.
+  assert.deepEqual(await response(person.id), { status: 200, body: { role: "member" }, cache: "private, max-age=60" });
+  await db.update(serverMembers).set({ role: "admin" }).where(and(eq(serverMembers.serverId, server.id), eq(serverMembers.userId, person.id)));
+  assert.deepEqual((await response(person.id)).body, { role: "admin" }, "reread, not the role at login");
+
+  // Everyone else: byte for byte the no-`server` refusal, so it tells nothing about membership.
+  assert.deepEqual(await response(stranger.id), refused, "a member who never signed in");
+  assert.deepEqual(await response(randomUUID()), refused, "not a member at all");
+  assert.deepEqual(await response("not-a-uuid"), refused);
+  assert.deepEqual(await response(guest.id), refused, "a guest, even signed in for every Server");
+  assert.deepEqual(await response(bound.id), refused, "a login bound to this Server is not the account-mode consent");
+
+  // The person's own revocation ends it at once; so do leaving the Server and the kill switch.
+  await removeMember(server.id, person.id);
+  assert.deepEqual(await response(person.id), refused, "left the Server");
+  await addMember(server.id, person.id);
+  assert.deepEqual((await response(person.id)).body, { role: "member" }, "rejoined with the login still standing");
+  await setAccountLogin(db, false);
+  assert.deepEqual(await response(person.id), refused, "kill switch off: the same as no login");
+  await setAccountLogin(db, true);
+  await db.update(oauthUserConsents).set({ revokedAt: new Date() }).where(and(eq(oauthUserConsents.clientId, client.client.id), eq(oauthUserConsents.userId, person.id)));
+  assert.deepEqual(await response(person.id), refused, "consent revoked");
+
+  // Disabling the App or suspending the installation ends every read (the credential check, before any role).
+  await db.update(oauthUserConsents).set({ revokedAt: null }).where(and(eq(oauthUserConsents.clientId, client.client.id), eq(oauthUserConsents.userId, person.id)));
+  assert.equal((await response(person.id)).status, 200);
+  await db.update(oauthClients).set({ enabled: false }).where(eq(oauthClients.id, client.client.id));
+  assert.equal((await response(person.id)).status, 401, "App disabled");
+  await db.update(oauthClients).set({ enabled: true }).where(eq(oauthClients.id, client.client.id));
+  await db.update(oauthClientInstalls).set({ status: "suspended" }).where(eq(oauthClientInstalls.id, install!.id));
+  assert.equal((await response(person.id)).status, 401, "installation suspended");
 });

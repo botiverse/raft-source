@@ -2,9 +2,10 @@ import { useCallback, useLayoutEffect } from "react";
 import { useIntl } from "react-intl";
 import { useNavigate } from "react-router-dom";
 import { SearchX } from "lucide-react";
-import { Button, TextLink } from "@botiverse/raft-ui";
+import { Button, TextLink, helperText } from "@botiverse/raft-ui";
 import AppEmptyState from "../ui/EmptyState";
 import { spendPageLanding } from "../../utils/pageLanding";
+import { TraceIdNote } from "../errors/TraceIdNote";
 
 /**
  * Deep links v1, item d: the one state for a message link that can't be
@@ -22,10 +23,13 @@ export default function MessageLinkUnavailable({
   backTo,
   onJoin,
   joining = false,
+  traceId = null,
 }: {
   backTo: string;
   onJoin?: () => void;
   joining?: boolean;
+  /** The failed request's trace id, shown with a copy button under the words (bug #555). */
+  traceId?: string | null;
 }) {
   const { formatMessage } = useIntl();
   const navigate = useNavigate();
@@ -44,7 +48,12 @@ export default function MessageLinkUnavailable({
       titleHeading="h2"
       icon={<SearchX size={36} />}
       title={formatMessage({ id: "messageLink.unavailable.title" })}
-      description={formatMessage({ id: "messageLink.unavailable.body" })}
+      description={helperText(traceId ? (
+        <>
+          {formatMessage({ id: "messageLink.unavailable.body" })}
+          <span className="mt-1 block"><TraceIdNote traceId={traceId} /></span>
+        </>
+      ) : formatMessage({ id: "messageLink.unavailable.body" }), { why: "recovery", about: "message link" })}
       // Raft DS › EmptyState: one ink-bordered button, never pink. On a
       // public server that button is Join to View, and Back steps down to a
       // text link under it.

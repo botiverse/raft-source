@@ -173,3 +173,7 @@ export function appNameReservedMessage(brand: ReservedAppNameBrand): string {
   const word = brand === "raft" ? "Raft" : brand === "slock" ? "Slock" : "Botiverse";
   return `An App's name can't read as "${word}"; that name and its look-alikes are kept for Raft's own Apps, so choose a name of your own.`;
 }
+
+/** An App's name with a line break in it (oauthService.assertAppNameOneLine): a name is one line. */
+export const APP_NAME_INVALID_CODE = "APP_NAME_INVALID";
+export const APP_NAME_NOT_ONE_LINE_MESSAGE = "An App's name must be one line: remove the line break.";

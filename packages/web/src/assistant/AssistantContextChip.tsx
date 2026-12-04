@@ -3,7 +3,7 @@
 // DM carries that conversation as a chip above its input. The chip is never
 // sent alone: the next message the owner sends gets the conversation's
 // ordinary reference token appended (`#general`, `#general:1a2b3c4d`,
-// `dm:@alice`, `dm:@alice:1a2b3c4d`; raftRefs in shared), which every message
+// `dm:@alice`, `dm:@alice:1a2b3c4d`, `lounge:@kirby`; raftRefs in shared), which every message
 // renders as a reference chip, and then the chip clears. × removes it first.
 //
 // The assistant reads what its owner can see, DMs only while the owner's
@@ -21,6 +21,8 @@ import { ReferenceChip } from "../components/message/ReferenceChip";
 import type { ComposerReference } from "../features/composer/composerTypes";
 import Tooltip from "../components/ui/Tooltip";
 import { useChannelStore } from "../store/channelStore";
+import { AgentLoungeIcon, useLoungeRefName, useLoungeTitleForChannel } from "../components/agent/agentLounge";
+import { isLoungeChannel } from "../store/channelDomain";
 import { findStoredChannel } from "../store/storedChannel";
 import type { Channel } from "../store/channelStore";
 
@@ -28,8 +30,8 @@ import type { Channel } from "../store/channelStore";
 const EXCERPT_MAX = 48;
 
 export interface AssistantContextRef {
-  kind: "channel" | "dm";
-  /** "#general" or "@Alice": the conversation as its own header names it. */
+  kind: "channel" | "dm" | "lounge";
+  /** "#general", "@Alice" or "Kirby's Lounge": the conversation as its own header names it. */
   conversation: string;
   /** In a thread: the first line of its parent message ("" when it has no text). Null: not a thread. */
   threadExcerpt: string | null;
@@ -48,19 +50,30 @@ function firstLineExcerpt(text: string | null): string {
 /**
  * What the chip says and the token it appends, for a conversation the client
  * holds. Null where there is nothing a message could reference: a channel
- * kind with no token (a Lounge, a thread row), or a name or message id the
- * reference grammar can't carry (it would not render as a chip).
+ * kind with no token (a thread row, a Lounge whose agent is not loaded), or a
+ * name or message id the reference grammar can't carry (it would not render
+ * as a chip). A Lounge is referenced as `lounge:@<agent>` by its agent's
+ * current name (`lounge`), never by its reserved slug.
  */
 export function assistantContextRef(
   channel: Channel,
   thread: { parentMessageId: string; parentText: string | null } | null,
   readsDms: boolean,
+  lounge: { agentName: string; title: string } | null = null,
 ): AssistantContextRef | null {
   const shortId = thread ? thread.parentMessageId.slice(0, 8).toLowerCase() : null;
   let target: RaftRefTarget;
   let conversation: string;
   let kind: AssistantContextRef["kind"];
-  if (channel.type === "dm") {
+  if (isLoungeChannel(channel)) {
+    // Its channel name is a reserved slug, never shown: no agent name, no token.
+    if (!lounge) return null;
+    target = shortId
+      ? { kind: "lounge-thread", agentName: lounge.agentName, threadShortId: shortId }
+      : { kind: "lounge", agentName: lounge.agentName };
+    conversation = lounge.title;
+    kind = "lounge";
+  } else if (channel.type === "dm") {
     const name = channel.peerName ?? channel.name;
     // A person and an agent may share a name: carry the peer's kind (dm:@name~agent),
     // so the reference names exactly this DM (dmPeerRef).
@@ -103,11 +116,18 @@ export function useAssistantContextRef(
   readsDms: boolean,
 ): AssistantContextRef | null {
   const channel = useChannelStore((s) => findStoredChannel(s, channelId) ?? null);
+  const loungeAgentName = useLoungeRefName(channelId);
+  const loungeTitle = useLoungeTitleForChannel(channelId);
   return useMemo(
     () => (channel
-      ? assistantContextRef(channel, threadParentMessageId ? { parentMessageId: threadParentMessageId, parentText: threadParentText } : null, readsDms)
+      ? assistantContextRef(
+        channel,
+        threadParentMessageId ? { parentMessageId: threadParentMessageId, parentText: threadParentText } : null,
+        readsDms,
+        loungeAgentName && loungeTitle ? { agentName: loungeAgentName, title: loungeTitle } : null,
+      )
       : null),
-    [channel, threadParentMessageId, threadParentText, readsDms],
+    [channel, threadParentMessageId, threadParentText, readsDms, loungeAgentName, loungeTitle],
   );
 }
 
@@ -121,7 +141,9 @@ export function AssistantContextChip({ context, onRemove }: { context: Assistant
       ? formatMessage({ id: "assistant.context.thread" }, { conversation: context.conversation, excerpt: context.threadExcerpt })
       : formatMessage({ id: "assistant.context.threadNoExcerpt" }, { conversation: context.conversation });
   const remove = formatMessage({ id: "assistant.context.remove" }, { name: label });
-  const icon = context.threadExcerpt !== null ? ThreadIcon : context.kind === "dm" ? DirectMessageIcon : Hash;
+  const icon = context.threadExcerpt !== null
+    ? ThreadIcon
+    : context.kind === "dm" ? DirectMessageIcon : context.kind === "lounge" ? AgentLoungeIcon : Hash;
   return (
     <div
       role="group"

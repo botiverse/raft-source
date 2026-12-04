@@ -1,25 +1,32 @@
-import { forwardRef, useCallback, useRef, useState } from "react";
+import { Suspense, forwardRef, useCallback, useId, useRef, useState } from "react";
 import type { ComponentPropsWithoutRef, ReactNode } from "react";
 import { Bell, ShieldAlert } from "lucide-react";
 import { useIntl } from "react-intl";
 import {
   AppRailItemAttention,
   IconTile,
-  NotificationCenter,
+  Popover,
   PopoverTrigger,
   Status,
 } from "@botiverse/raft-ui";
-import type { NotificationCenterProps } from "@botiverse/raft-ui";
-import ConnectedNotificationCenter from "./NotificationCenter";
+import type { PopoverProps } from "@botiverse/raft-ui";
 import Tooltip from "../ui/Tooltip";
-import { useVisibleNotifications } from "./useSystemNotifications";
-import { useFirstScreenDone } from "../../boot/deferredUi";
+import { lazyDeferred, useFirstScreenDone } from "../../boot/deferredUi";
+import { useRailDragging } from "./railDrag";
+import { EMPTY_LIVE_NOTIFICATIONS, useLiveNotificationsStore } from "./liveNotificationsStore";
 import type { NotificationEntry } from "./useSystemNotifications";
 
 const MOBILE_TOOLTIP_CONTENT_PROPS = { side: "bottom" } as const;
 
+// Both the notification-center popover (raft-ui NotificationCenter + list UI)
+// and the source hooks (joint invites, seat blocks, system notifications, app
+// permission updates, feedback) load after the first screen is done, keeping
+// them out of the startup bundle while the Bell button stays mounted in place.
+const ConnectedNotificationCenter = lazyDeferred(() => import("./NotificationCenter"));
+const LiveNotificationSources = lazyDeferred(() => import("./LiveNotificationSources").then((mod) => ({ default: mod.LiveNotificationSources })));
+
 /** The center's imperative actions (its popover's `close` and `unmount`). */
-type NotificationCenterActions = NonNullable<NonNullable<NotificationCenterProps["actionsRef"]>["current"]>;
+type NotificationCenterActions = NonNullable<NonNullable<PopoverProps["actionsRef"]>["current"]>;
 
 export interface NotificationTriggerProps {
   /** "top-bar": the desktop-width Bell in the top bar's right region (task #753). */
@@ -42,11 +49,14 @@ function LiveNotificationTrigger({
   flavor,
   notifications: notificationsProp,
 }: NotificationTriggerProps) {
-  // oxlint-disable-next-line react-doctor/no-event-handler -- flavor is static per mounted trigger.
-  const liveNotifications = useVisibleNotifications(flavor === "mobile-navbar" ? "mobile" : "desktop");
+  const instanceId = useId();
+  const liveNotifications = useLiveNotificationsStore((s) => s.byInstance[instanceId] ?? EMPTY_LIVE_NOTIFICATIONS);
   // oxlint-disable-next-line react-doctor/no-event-handler -- pre-existing prop-derived test override.
   const notifications = notificationsProp ?? liveNotifications;
   const [open, setOpen] = useState(false);
+  const [centerMounted, setCenterMounted] = useState(false);
+  // The rail's Bell opens on hover, except while a rail place is dragged (railDrag).
+  const railDragging = useRailDragging();
   const centerActions = useRef<NotificationCenterActions | null>(null);
   const closeCenter = useCallback(() => centerActions.current?.close(), []);
   const { formatMessage } = useIntl();
@@ -61,6 +71,7 @@ function LiveNotificationTrigger({
       ? formatMessage({ id: "layout.notifications.centerActiveAria" }, { count: unreadCount })
       : formatMessage({ id: "layout.notifications.centerAria" });
   const handleOpenChange = useCallback((nextOpen: boolean) => {
+    if (nextOpen) setCenterMounted(true);
     setOpen(nextOpen);
     if (nextOpen) {
       for (const notification of notifications) {
@@ -87,7 +98,15 @@ function LiveNotificationTrigger({
   );
 
   return (
-    <NotificationCenter open={open} onOpenChange={handleOpenChange} actionsRef={centerActions}>
+    <Popover modal={false} open={open} onOpenChange={handleOpenChange} actionsRef={centerActions}>
+      {notificationsProp === undefined ? (
+        <Suspense fallback={null}>
+          <LiveNotificationSources
+            instanceId={instanceId}
+            viewport={flavor === "mobile-navbar" ? "mobile" : "desktop"}
+          />
+        </Suspense>
+      ) : null}
       <div className={`relative ${flavor === "rail-bottom" ? "flex w-full justify-center" : "shrink-0"}`}>
         {flavor !== "rail-bottom" ? (
           <Tooltip
@@ -99,15 +118,19 @@ function LiveNotificationTrigger({
         ) : (
           // The generic raft-ui trigger keeps the rail-owned 40px Bell visual;
           // NotificationCenterTrigger is a complete orange button recipe.
-          <PopoverTrigger openOnHover delay={0} closeDelay={120} render={button} />
+          <PopoverTrigger openOnHover={!railDragging} delay={0} closeDelay={120} render={button} />
         )}
-        <ConnectedNotificationCenter
-          notifications={notifications}
-          flavor={flavor === "rail-bottom" ? "desktop" : flavor === "top-bar" ? "top-bar" : "mobile"}
-          close={closeCenter}
-        />
+        {centerMounted ? (
+          <Suspense fallback={null}>
+            <ConnectedNotificationCenter
+              notifications={notifications}
+              flavor={flavor === "rail-bottom" ? "desktop" : flavor === "top-bar" ? "top-bar" : "mobile"}
+              close={closeCenter}
+            />
+          </Suspense>
+        ) : null}
       </div>
-    </NotificationCenter>
+    </Popover>
   );
 }
 
@@ -174,7 +197,7 @@ const NotificationTriggerButton = forwardRef<HTMLButtonElement, NotificationTrig
       data-has-unread={hasUnread ? "true" : "false"}
       data-security-alert={securityAlert ? "true" : "false"}
       data-testid={testId}
-      className={`group relative inline-flex ${sizeClass} items-center justify-center rounded-control border-[1.5px] outline-none transition-colors focus-visible:shadow-focus ${stateClass} ${className}`}
+      className={`group relative inline-flex ${sizeClass} items-center justify-center rounded-control border-[1.5px] outline-none focus-visible:shadow-focus ${stateClass} ${className}`}
     >
       <span className="relative inline-flex items-center justify-center">
         {icon}

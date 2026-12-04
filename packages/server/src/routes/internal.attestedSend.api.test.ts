@@ -3,12 +3,12 @@ import { createApiTest } from "../test/integration/apiTest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 
-import { BasicTracer, hasAgentMessageIdentity, MemoryTraceSink } from "@botiverse/raft-shared";
+import { BasicTracer, hasAgentMessageIdentity, HELD_CUT_PREVIEW_UNSEEN_FEATURE_FLAG_KEY, MemoryTraceSink, THREAD_WINDOW_PREVIEW_CHARS } from "@botiverse/raft-shared";
 import { desc, eq } from "drizzle-orm";
 
 import { openTestApp } from "../test/integration/app";
 import { getDb } from "../db/index";
-import { agentActivityEvents, attestedSendEvents, messages, users } from "../db/schema";
+import { agentActivityEvents, attestedSendEvents, featureFlagRules, messages, users } from "../db/schema";
 import { createAgent } from "../services/agentService";
 import { placeAgentOnMachine } from "../test/agentMachineFixture";
 import {
@@ -27,6 +27,7 @@ import * as attestedSendService from "../services/attestedSendService";
 import { listRecentAgentTrajectory } from "../services/agentActivityLogService";
 import { createServer } from "../services/serverService";
 import { withChannelDelivery } from "../test/orchestratorStub";
+import { waitForRequestSpans } from "../test/handlerTraceEvents";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -558,6 +559,7 @@ test("attested send: legacy read cursor is not a model-seen boundary", async ({ 
   assert.equal(metadata.boundary_seq, baseline.seq);
   assert.equal(metadata.latest_seq, unread.seq);
 
+  await waitForRequestSpans(() => attestedFreshnessEvents(sink).filter((event) => event.attrs?.outcome === "held"));
   const freshnessEvents = attestedFreshnessEvents(sink);
   assert.ok(freshnessEvents.length > 0, "expected freshness trace event");
   assert.ok(
@@ -570,28 +572,6 @@ test("attested send: legacy read cursor is not a model-seen boundary", async ({ 
   assert.equal(heldTrace.attrs?.boundary_seq, baseline.seq);
   assert.equal(heldTrace.attrs?.latest_seq, unread.seq);
   assert.equal(heldTrace.attrs?.new_message_count, 1);
-});
-
-test("legacy receive-ack stays volatile when daemon advertises model-seen capability", async ({ app }) => {
-  const fixture = await seedFixture(app.baseUrl);
-  const baseline = await sendHumanMessage(app.baseUrl, fixture, "model-seen capable baseline");
-  await markAgentLegacyRead(fixture.agentId, fixture.channelId, baseline.seq);
-  const unread = await sendHumanMessage(app.baseUrl, fixture, "model-seen capable delivery ack");
-
-  const orchestrator = app.app.get("agentOrchestrator") as any;
-  const originalHasMachineCapability = orchestrator.hasMachineCapability;
-  orchestrator.hasMachineCapability = () => true;
-  try {
-    const ack = await fetch(`${app.baseUrl}/internal/agent/${fixture.agentId}/receive-ack`, {
-      method: "POST",
-      headers: agentHeaders(fixture.apiKey),
-      body: JSON.stringify({ seqs: [unread.seq] }),
-    });
-    assert.equal(ack.status, 200);
-    assert.equal(await getAgentLegacyReadCursor(fixture.agentId, fixture.channelId), baseline.seq);
-  } finally {
-    orchestrator.hasMachineCapability = originalHasMachineCapability;
-  }
 });
 
 test("legacy receive-ack checkpoint is per-channel and membership-scoped", async ({ app }) => {
@@ -832,6 +812,21 @@ test("attested send: send-draft requires local draft content in the send attempt
 
   assert.equal(empty.status, 400);
   assert.match(empty.body.error, /Content is required/);
+});
+
+test("legacy agent send: content over 32,000 characters is refused with the agent API's sentence", async ({ app }) => {
+  const fixture = await seedFixture(app.baseUrl);
+  const tooLong = await sendAgent(app.baseUrl, fixture, {
+    target: `#${fixture.channelName}`,
+    content: "x".repeat(32_001),
+  });
+
+  assert.equal(tooLong.status, 400);
+  assert.equal(tooLong.body.code, "message_too_long");
+  assert.equal(
+    tooLong.body.error,
+    "This message is 32,001 characters; a message holds at most 32,000. Shorten it, or put the long part in a file and attach it, or push it as an Artifact and post the link.",
+  );
 });
 
 test("attested send: send-draft commits current draft unchanged when freshness is still clean", async ({ app }) => {
@@ -1101,6 +1096,88 @@ test("attested send: held response shows only the latest bounded context and sup
   ]);
   assert.equal(await getAgentLegacyReadCursor(fixture.agentId, fixture.channelId), baseline.seq);
 });
+
+for (const flagOn of [true, false]) {
+  test(`attested send: a held row whose preview is cut ${flagOn ? "is not" : "is still"} marked read or acknowledged with held_cut_preview_unseen_v0 ${flagOn ? "on" : "off"}`, async ({ app }) => {
+    const fixture = await seedFixture(app.baseUrl);
+    if (flagOn) {
+      await getDb().insert(featureFlagRules).values({
+        flagKey: HELD_CUT_PREVIEW_UNSEEN_FEATURE_FLAG_KEY,
+        stage: "server",
+        priority: 0,
+        decision: "allow",
+        values: [fixture.serverId],
+      });
+    }
+    const acknowledged: Array<{ kind: "seqs" | "upTo"; seqs: number[] }> = [];
+    app.app.set("agentOrchestrator", withChannelDelivery({
+      deliverMessage: async () => {},
+      receiveMessages: async () => {
+        throw new Error("send path must not drain the global inbox");
+      },
+      acknowledgeDeliveredMessages: () => {
+        throw new Error("held context must use target-scoped delivery suppression");
+      },
+      acknowledgeDeliveredMessagesForChannel: (_agentId: string, _channelId: string, seqs: number[]) => {
+        acknowledged.push({ kind: "seqs", seqs });
+        return { removedCount: seqs.length };
+      },
+      acknowledgeDeliveredMessagesForChannelUpToSeq: (_agentId: string, _channelId: string, maxSeq: number) => {
+        acknowledged.push({ kind: "upTo", seqs: [maxSeq] });
+        return { removedCount: 1 };
+      },
+      getActivity: async () => ({ activity: "offline", activityDetail: "" }),
+      getMachineStatus: async () => "offline",
+      getMachineStatusVersion: async () => 0,
+      getMachineDaemonVersion: () => null,
+      evictCache: () => {},
+      shutdown: () => {},
+      setIO: () => {},
+    }));
+
+    const baseline = await sendHumanMessage(app.baseUrl, fixture, "baseline");
+    await markAgentLegacyRead(fixture.agentId, fixture.channelId, baseline.seq);
+    const long = await sendHumanMessage(app.baseUrl, fixture, "k".repeat(THREAD_WINDOW_PREVIEW_CHARS + 1));
+    const short = await sendHumanMessage(app.baseUrl, fixture, "short one");
+
+    const held = await sendAgent(app.baseUrl, fixture, {
+      target: `#${fixture.channelName}`,
+      content: "draft should hold",
+      seenUpToSeq: baseline.seq,
+    });
+
+    assert.equal(held.status, 200);
+    assert.equal(held.body.state, "held");
+    assert.equal(held.body.shownMessageCount, 2);
+    if (flagOn) {
+      // Only the short one was shown whole; the long one's preview is cut, so
+      // it stays queued and unread, and the read position does not move.
+      assert.deepEqual(acknowledged, [{ kind: "seqs", seqs: [short.seq] }]);
+      assert.equal(await getAgentLegacyReadCursor(fixture.agentId, fixture.channelId), baseline.seq);
+
+      // This route takes only a boundary, no seenExactSeqs. No current
+      // Computer, CLI or SDK calls it; an older daemon moves its boundary past
+      // every held row itself, so its rerun attests short.seq and is sent.
+      // The cut row is still neither read through nor acknowledged.
+      const rerun = await sendAgent(app.baseUrl, fixture, {
+        target: `#${fixture.channelName}`,
+        content: "draft should hold",
+        sendDraft: true,
+        seenUpToSeq: short.seq,
+      });
+      assert.equal(rerun.status, 200);
+      assert.equal(rerun.body.state, "sent");
+      assert.deepEqual(acknowledged, [{ kind: "seqs", seqs: [short.seq] }]);
+      assert.ok(
+        await getAgentLegacyReadCursor(fixture.agentId, fixture.channelId) < long.seq,
+        "the agent's own send does not read through the cut row",
+      );
+    } else {
+      assert.deepEqual(acknowledged, [{ kind: "upTo", seqs: [short.seq] }]);
+      assert.equal(await getAgentLegacyReadCursor(fixture.agentId, fixture.channelId), short.seq);
+    }
+  });
+}
 
 test("attested send: send-draft re-check uses explicit seenUpToSeq instead of old draft attestation", async ({ app }) => {
   const fixture = await seedFixture(app.baseUrl);

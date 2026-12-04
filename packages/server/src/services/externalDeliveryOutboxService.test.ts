@@ -1,6 +1,5 @@
 import { fillJointMembersFromChannelHumans } from "../test/jointMemberFill";
-import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
+import { dbTestEveryCase as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
@@ -77,7 +76,6 @@ function createIo() {
 
 beforeEach(async () => {
   process.env.CDN_BASE_URL = "https://cdn.raft.test";
-  await openTestDatabase("pglite://");
   __setSlackBridgeReconciliationMarkerMinterForTests(({ deliveryId }) =>
     mintSlackBridgeReconciliationMarker("test-only-separate-reconciliation-key", deliveryId)
   );
@@ -88,7 +86,6 @@ afterEach(async () => {
   __resetOrdinaryMessageOutboundAuthorizationResolverForTests();
   __resetMessageServiceDepsForTests();
   await drainSenderReadReceiptsForTests();
-  await closeTestDatabase();
   if (ORIGINAL_CDN_BASE_URL === undefined) delete process.env.CDN_BASE_URL;
   else process.env.CDN_BASE_URL = ORIGINAL_CDN_BASE_URL;
 });

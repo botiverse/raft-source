@@ -1,5 +1,5 @@
 import type { DmPeerKind } from "@botiverse/raft-shared";
-import { formatDmPeerRef, isDmPeerKind, parseDmPeerRef } from "@botiverse/raft-shared/src/agentCliSurface";
+import { formatDmPeerRef, isDmPeerKind, parseDmPeerRef, THREAD_TARGET_SUFFIX_RE } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import { CliError } from "../core/errors";
 
@@ -21,7 +21,6 @@ export const PEER_KIND_OPTION = {
 } as const;
 
 const DM_PREFIX_RE = /^dm:@/i;
-const THREAD_SUFFIX_RE = /:([0-9a-f]{8})$/i;
 
 /**
  * Apply `--peer-kind` to a target. Refuses a non-DM target, an unknown kind,
@@ -46,7 +45,7 @@ export function applyDmPeerKind(target: string, rawKind: string | undefined): st
   }
   const prefix = target.slice(0, 4);
   const rest = target.slice(4);
-  const thread = THREAD_SUFFIX_RE.exec(rest);
+  const thread = THREAD_TARGET_SUFFIX_RE.exec(rest);
   const rawPeer = thread ? rest.slice(0, thread.index) : rest;
   const threadSuffix = thread ? thread[0] : "";
   const parsed = parseDmPeerRef(rawPeer);

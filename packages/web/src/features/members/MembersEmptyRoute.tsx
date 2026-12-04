@@ -4,11 +4,12 @@ import { Navigate } from "react-router-dom";
 import { deferredPanel } from "../../boot/deferredUi";
 import { PanelLoading } from "../../components/layout/PanelLoading";
 import { useServerStore } from "../../store/serverStore";
+import { loadMembersPage } from "./membersPageChunk";
 
 // A page the rail's Members button opens, off the default route: out of the
-// first download (docs/frontend/boot-bundle.md), fetched in the background
-// after the first screen.
-const MembersPage = deferredPanel(() => import("./MembersPage").then((module) => ({ default: module.MembersPage })));
+// first download (docs/frontend/boot-bundle.md), preloaded at boot on /members
+// and on LeftRail pointer-down via membersPageChunk.
+const MembersPage = deferredPanel(loadMembersPage);
 
 /**
  * The /members root route: the Members page, a full page beside the rail on

@@ -1,8 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useIntl } from "react-intl";
-import { ArrowUpRight, Clock, Download, FileX, LogIn, RefreshCw, ShieldOff } from "lucide-react";
-import { Button, useToast } from "@botiverse/raft-ui";
+import { useToast } from "@botiverse/raft-ui";
 import { compile, defineDisplays, frameFallback, LIBRARY_CDNS } from "@botiverse/porthole";
 import type { AnnotationReport, CapabilityHandlers, ConfirmRequest, FrameLocation, FrameOutcome, InstanceRef, PortholeConfig, ViewerInfo } from "@botiverse/porthole";
 import { PortholeFrame, PortholeProvider } from "@botiverse/porthole/react";
@@ -12,13 +10,17 @@ import { ARTIFACT_PAGE_THEME_VARIABLES } from "@botiverse/raft-shared/src/artifa
 import type { ArtifactFile, ArtifactFramedKind, ArtifactId, ArtifactWebErrorCode, ArtifactWebFrame } from "@botiverse/raft-shared";
 
 import { useMergedRef } from "../../components/layout/appPanelHead";
+import { FrameSlot, HostedFramePortal, useFrameHost } from "../../components/layout/frameHost";
 import { FRAME_MOVED_ATTRIBUTE, FRAME_MOVED_EVENT } from "../../components/ui/moveNode";
+import { useArtifactFrameHostSlot } from "./artifactFrameHostContext";
+import { isModalLayerOpen } from "../../features/shortcuts";
 import { docOf, isElementNode, useOwnerWindow } from "../../utils/ownerDocument";
 import { useOptionalAppTheme } from "../../hooks/useAppTheme";
 import { copyTextToClipboard } from "../../utils/selectMarkdown";
 import { trackArtifactFrameLoaded } from "./artifactAnalytics";
 import { artifactErrorCode } from "./artifactApi";
-import { blockedNoticeNames, blockedSetFile, readerInFrame } from "./artifactBlockedFile";
+import { blockedNoticeNames } from "./artifactBlockedFile";
+import { useArtifactFileLinks } from "./artifactImageLink";
 import { useArtifactComments } from "./ArtifactCommentsContext";
 import { withRefreshMark } from "./artifactCommentMarks";
 import { useMarginRef, useMarginRefresh } from "./artifactMarginEntries";
@@ -38,8 +40,9 @@ import { useArtifactFindFrame } from "./artifactFind";
 import type { ArtifactFindTarget } from "./artifactFind";
 import { findAllowed, withoutFind } from "./artifactFrameFind";
 import { ArtifactFrameConfirm } from "./ArtifactFrameConfirm";
-import { FrameState } from "./ArtifactFrameState";
-import { artifactOpenLabelId, openArtifactWindow } from "./artifactWindow";
+import { ArtifactFrameFallback } from "./ArtifactFrameState";
+import { openArtifactWindow } from "./artifactWindow";
+import { createEscapeDeduper, pageEscaped, pagePressed } from "./artifactPageSignals";
 import { sameMarkAgain } from "./useArtifactDismiss";
 import { signedInArtifactLinks, useArtifactLinkLabels } from "./useArtifactLinkLabels";
 import type { ArtifactLinksLoader } from "./useArtifactLinkLabels";
@@ -140,20 +143,18 @@ import { POLITE_ERROR } from "./artifactToasts";
  *   where (`onNavigationBlocked`, P084, P080). A file of the mounted version (`files`), only while the
  *   reader is in the frame, opens in the surface's Files panel (`onOpenFile`; artifactBlockedFile),
  *   and the content error Porthole sends with it never reaches the error strip (the link worked);
- *   anything else stays stopped, unanswered, its error on the strip as before. No `onOpenFile`
- *   (the public page): nothing.
+ *   anything else stays stopped, unanswered, its error on the strip as before; an image opens Raft's
+ *   image viewer instead (useArtifactFileLinks, #proj-workspace:#359). No `onOpenFile`: no Files panel.
  * - Links to other Artifacts (`linkLabels`, P151; #proj-workspace:#336): a bare link shows its target's
  *   live title, or "Deleted" / "No access", as the links route says for this reader (useArtifactLinkLabels).
  *   Opening one is as before (`openLink`); the Markdown page draws them as chips (content Worker markdown.ts).
  */
 
 /**
- * The display kinds, as the content Worker serves them
- * (packages/content-worker/src/raftContentDisplays.ts): a change there is a
- * change here.
- * The capability runtime (contract "1", P085) only for `comments`, one of its
- * host functions, which pages reach as a built-in without declaring it; the
- * runtime's other host functions (`user`, `db`, ...) are not offered.
+ * The display kinds, as the content Worker serves them (packages/content-worker/src/raftContentDisplays.ts):
+ * a change there is a change here. The capability runtime (contract "1", P085) only for `comments`, one
+ * of its host functions, which pages reach as a built-in without declaring it; the runtime's other host
+ * functions (`user`, `db`, ...) are not offered.
  */
 export const RAFT_ARTIFACT_DISPLAYS = defineDisplays({
   artifact: {
@@ -221,11 +222,10 @@ export function artifactFrameConfig(source: string): PortholeConfig | null {
 }
 
 /**
- * A link the page asked to open (`openLink`): the content's word, so
- * untrusted input (Tenny, #proj-workspace:4fb9afce 6b3014f9). Only an
- * absolute http or https address opens, in a new tab with noopener and
- * noreferrer; anything else (javascript:, data:, blob:, file:, relative,
- * unparsable) is dropped without a word.
+ * A link the page asked to open (`openLink`): the content's word, so untrusted input (Tenny,
+ * #proj-workspace:4fb9afce 6b3014f9). Only an absolute http or https address opens, in a new tab with
+ * noopener and noreferrer; anything else (javascript:, data:, blob:, file:, relative, unparsable) is
+ * dropped without a word.
  */
 export function openFrameLink(raw: unknown): boolean {
   if (typeof raw !== "string") return false;
@@ -326,7 +326,7 @@ interface ArtifactFrameProps {
   /** NOT_FRAMED without a download (the signed-out page): "Open in Raft", which signs in. */
   onOpenInRaft?: () => void;
   /** The mounted version's files, where a page's link to one that isn't a page is looked up. */
-  files?: readonly ArtifactFile[];
+  files?: readonly Pick<ArtifactFile, "path">[];
   /** Show that file (the surface's Files panel, at its row); absent, such a link does nothing. */
   onOpenFile?: (path: string) => void;
   /** The version's links to other Artifacts, for their titles: the signed-in route when absent; the public page's own. */
@@ -442,6 +442,9 @@ export default function ArtifactFrame({ id, version, kind, title, pageUrl, onDow
   // comment mode, its state decides (B: a draft box); the box opens beside the frame's top.
   const comments = useArtifactComments();
   const review = useArtifactReview();
+  // Phone HTML Artifacts keep browser-default touch selection (`touchSelection` omitted -> `"auto"`)
+  // so native long-press text selection and system Copy/Share work unimpeded (#proj-workspace:#460);
+  // text selections report to the inline quote strip above the phone talk bar while element picking stays off on touch.
   const openFromPage = review?.openFromPage ?? comments?.openFromPage;
   // Another server's reader of a public Artifact (no comments): the page's ask offers Fork in Raft instead.
   const forkAsk = useArtifactPageForkAsk();
@@ -477,17 +480,16 @@ export default function ArtifactFrame({ id, version, kind, title, pageUrl, onDow
   }), [formatMessage, openFromPage, frameBox, forkOffered, askFork, ownerWindow, toast]);
 
   // The page's word (artifactBlockedFile): a file of this version, never an address to go to.
-  // Opened, the link worked: the content error Porthole sends with the notice, at once after it in
-  // the same report (P080), is no error of the page's, so the strip never offers to fix it. Kept
-  // only for that report (a microtask), and only a message naming that address is dropped.
+  // Answered, the link worked: the content error Porthole sends with the notice, at once after it in
+  // the same report (P080), is no error of the page's, so the strip never offers to fix it. Kept only
+  // for that report (a microtask), only a message naming it dropped (an image counts before its read ends).
   const answeredBlock = useRef<string | null>(null);
+  const answerFileLink = useArtifactFileLinks({ id, version, files, frameRoot: movedRoot, mayDownload: onDownload !== undefined, onOpenFile });
   const onNavigationBlocked = useCallback(({ url }: { readonly url: string }) => {
-    const path = onOpenFile && files ? blockedSetFile(url, files) : null;
-    if (path === null || !readerInFrame(movedRoot)) return;
-    onOpenFile?.(path);
+    if (!answerFileLink(url)) return;
     answeredBlock.current = url;
     queueMicrotask(() => { answeredBlock.current = null; });
-  }, [files, onOpenFile, movedRoot]);
+  }, [answerFileLink]);
   const pageError = pageErrors.onContentError;
   const onContentError = useCallback((message: string) => {
     const answered = answeredBlock.current;
@@ -525,6 +527,26 @@ export default function ArtifactFrame({ id, version, kind, title, pageUrl, onDow
   // place a view beside a report's rect: comment mode's where it is on, else the posted comments'
   // (none without a comments context: the signed-out page).
   const layer = review?.frame ?? comments?.frame ?? null;
+  const annotating = state.status === "ready" && layer ? layer.annotating(kind) : null;
+  // Porthole's annotate shell intercepts Escape only when `elements === true`. With
+  // `elements === false` or `"hold"` and `text === true`, `cancelled` leaves Escape unprevented so
+  // `porthole/escape` follows on the same postMessage queue in FIFO order.
+  const escapeEchoesCancel =
+    annotating !== null
+    && annotating.text === true
+    && (annotating.elements === false || annotating.elements === "hold");
+  const escapeEchoesCancelRef = useRef(escapeEchoesCancel);
+  const reviewStatus = review?.status ?? null;
+  const reviewStatusRef = useRef(reviewStatus);
+  const [escapeDeduper] = useState(() => createEscapeDeduper());
+  useLayoutEffect(() => {
+    escapeEchoesCancelRef.current = escapeEchoesCancel;
+    reviewStatusRef.current = reviewStatus;
+    // An echo awaited that never came (the page took that Escape for itself) is forgotten once
+    // nothing asked of the page echoes any more (the comment box open, a selection on touch, no
+    // comment capability): the page's next Escape then is a key of its own, never swallowed as one.
+    if (!escapeEchoesCancel) escapeDeduper.clear();
+  });
   // A Markdown Artifact's margin (#152): the frame follows the margin's reference mark (one it shows)
   // and is given the refresh mark last, both read from the margin's store here, so an ask or a new
   // reference re-renders the frame alone, never every reader of the comments. A newer frame (P132)
@@ -539,13 +561,32 @@ export default function ArtifactFrame({ id, version, kind, title, pageUrl, onDow
   const layerAnnotation = layer?.onAnnotation;
   const onAnnotation = useCallback((report: AnnotationReport) => {
     const box = frameBox?.getBoundingClientRect();
+    const doc = docOf(frameBox ?? movedRoot ?? ownerWindow);
     // Read now, on this page, where the page can't change the answer (P134): the frame's own document's (#337 PR3).
-    const active = docOf(frameBox).activeElement;
+    const active = doc.activeElement;
     const focused = report.type === "activated" && isElementNode(active) && active.localName === "iframe" && frameBox?.contains(active) ? active as HTMLIFrameElement : null;
     // The marker of the card this same press just closed (heard first as a press in the page): it stays closed.
-    if (report.type === "activated" && sameMarkAgain(report.id)) return;
+    if (report.type === "activated" && sameMarkAgain(report.id, doc)) return;
+    if (report.type === "cancelled" && escapeEchoesCancelRef.current && reviewStatusRef.current !== "reviewing" && !isModalLayerOpen(doc)) {
+      escapeDeduper.noteTextCancel();
+    }
     layerAnnotation?.(report, box ? { left: box.left, top: box.top, width: box.width, height: box.height, focused } : null);
-  }, [layerAnnotation, frameBox]);
+  }, [layerAnnotation, frameBox, movedRoot, ownerWindow, escapeDeduper]);
+  const onFramePress = useCallback(() => {
+    escapeDeduper.clear();
+    const doc = docOf(movedRoot ?? ownerWindow);
+    if (isModalLayerOpen(doc)) return;
+    pagePressed(movedRoot, doc.defaultView ?? ownerWindow);
+  }, [movedRoot, ownerWindow, escapeDeduper]);
+  const onFrameEscape = useCallback(() => {
+    const doc = docOf(movedRoot ?? ownerWindow);
+    if (isModalLayerOpen(doc) || reviewStatusRef.current === "reviewing") {
+      escapeDeduper.clear();
+      return;
+    }
+    if (escapeDeduper.takeEcho()) return;
+    pageEscaped(doc.defaultView ?? ownerWindow, movedRoot);
+  }, [movedRoot, ownerWindow, escapeDeduper]);
 
   // A frame that failed or fell back says so to the comments (a landing waiting for its `anchored`
   // shows the list meanwhile); back once it isn't (a retry, or this frame gone).
@@ -590,10 +631,26 @@ export default function ArtifactFrame({ id, version, kind, title, pageUrl, onDow
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
   const openInTab = useCallback(() => { openArtifactWindow(pageUrl, id); }, [pageUrl, id]);
 
+  // Shared fixed iframe host layer (#proj-workspace:#467): inside the workspace row, mount the
+  // frame DOM inside `<FrameHostLayer>` so expand, column moves, and future tab drags never
+  // reparent or reload the iframe on Chrome, Safari, or Firefox. Outside `<FrameHostProvider>`
+  // (standalone /a/:id, public pages, dialogs, object windows) this falls back to inline render.
+  const frameHost = useFrameHost();
+  const frameHostSlot = useArtifactFrameHostSlot();
+  const frameInstanceId = useId();
+  // Portal-mode entries include a per-instance `useId()` suffix so two mounted
+  // `ArtifactFrame` instances viewing the same version never collide on one container.
+  const hostedFrameId = `artifact:${id}@${version}#${attempt}:${frameInstanceId}`;
+  const hostedBusy = !pageLoaded || review?.status === "reviewing";
+
   // Stage 1 (the ticket) and stage 2 (the page starting) are one splash: the same element (keyed by
   // the attempt, the last child of the same root `div` in `locating` and in `ready`), so React keeps
   // the one instance when the frame mounts and only its line changes; its animations run on. A retry
   // is a new key, a new cover. A failure below draws its own screen instead; the cover never hides it.
+  const onHostedEvict = useCallback(() => {
+    setLoadedAttempt(-1);
+  }, []);
+
   const splash = (stage: "getting" | "starting") => (
     <ArtifactLoadingSplash key={attempt} stage={stage} kind={kind} done={stage === "starting" && pageLoaded} startedAt={splashStartedAt} />
   );
@@ -608,56 +665,58 @@ export default function ArtifactFrame({ id, version, kind, title, pageUrl, onDow
     const config = finding ? state.config : withoutFind(state.config);
     // The attempt's own (its first answer's): a reload of the same version keeps it, so the frame does too.
     const { instance } = state;
-    if (layer) {
+    const frameNode = layer ? (
       // The error strip lies over the frame's top, right under the panel header, where the DS puts a
       // PanelNotice ("a full-width strip under the header for a problem in this panel"; xxchan: at
       // the foot it was seen last). A sibling of the frame's box and never in it: the box places what
       // the frame reports (markers, cards), so it must not move or shrink when the strip comes and
       // goes. Its slot is kept when empty, so the frame stays on one DOM node.
-      return (
-        // The loading splash is another sibling over the box, under the strip (an error is never hidden).
-        <div ref={setMovedRoot} {...{ [FRAME_MOVED_ATTRIBUTE]: "" }} className="relative flex min-h-0 flex-1 flex-col" aria-busy={pageLoaded ? undefined : true}>
-          <div className="pointer-events-none absolute inset-x-0 top-0 z-chrome [&>*]:pointer-events-auto">
-            <ArtifactPageErrorNotice errors={pageErrors} />
-          </div>
-          <div ref={boxRef} className="flex min-h-0 flex-1 flex-col" data-testid="artifact-frame-annotated">
-            <PortholeProvider locator={locator} scheme={scheme} renderConfirm={renderConfirm}>
-              <PortholeFrame
-                config={config}
-                displayId={`artifact:${id}@${version}`}
-                title={title}
-                instance={instance}
-                declaration={NO_DECLARATION}
-                viewer={PAGE_VIEWER}
-                scheme={scheme}
-                theme={pageTheme}
-                handlers={handlers}
-                generation={generation}
-                eager
-                onOutcome={onOutcome}
-                onNavigationBlocked={onNavigationBlocked}
-                annotating={layer.annotating(kind)}
-                annotations={marks}
-                focusedAnnotation={layer.focusedMark}
-                trackedAnnotation={trackedMark}
-                trackedSelection={layer.trackedSelection}
-                ref={handleRef}
-                onAnnotation={onAnnotation}
-                onContentError={onContentError}
-                linkLabels={linkLabels}
-                {...findProps}
-                className="min-h-0 flex-1"
-                style={FILL}
-              />
-            </PortholeProvider>
-          </div>
-          {splash("starting")}
-          {forkAsk.dialog}
+      // The loading splash is another sibling over the box, under the strip (an error is never hidden).
+      <div ref={setMovedRoot} {...{ [FRAME_MOVED_ATTRIBUTE]: "" }} data-artifact-frame="" data-artifact-html-frame={kind === "html" ? "" : undefined} className="relative flex min-h-0 flex-1 flex-col" aria-busy={pageLoaded ? undefined : true}>
+        <div className="pointer-events-none absolute inset-x-0 top-0 z-chrome [&>*]:pointer-events-auto">
+          <ArtifactPageErrorNotice errors={pageErrors} />
         </div>
-      );
-    }
-    return (
-      <div ref={setMovedRoot} {...{ [FRAME_MOVED_ATTRIBUTE]: "" }} className="relative flex min-h-0 flex-1 flex-col" aria-busy={pageLoaded ? undefined : true}>
+        <div ref={boxRef} className="flex min-h-0 flex-1 flex-col" data-testid="artifact-frame-annotated">
+          <PortholeProvider locator={locator} scheme={scheme} renderConfirm={renderConfirm}>
+            <PortholeFrame
+              config={config}
+              displayId={`artifact:${id}@${version}`}
+              title={title}
+              instance={instance}
+              declaration={NO_DECLARATION}
+              viewer={PAGE_VIEWER}
+              scheme={scheme}
+              theme={pageTheme}
+              handlers={handlers}
+              generation={generation}
+              eager
+              onOutcome={onOutcome}
+              onNavigationBlocked={onNavigationBlocked}
+              // Which page of the version's files the frame is on (Porthole P156): the comments' marks and new comments follow it.
+              onInitialized={comments?.framePage.onInitialized}
+              onPage={comments?.framePage.onPage}
+              annotating={annotating}
+              annotations={marks}
+              focusedAnnotation={layer.focusedMark}
+              trackedAnnotation={trackedMark}
+              trackedSelection={layer.trackedSelection}
+              ref={handleRef}
+              onAnnotation={onAnnotation}
+              onContentError={onContentError}
+              onPress={onFramePress}
+              onEscape={onFrameEscape}
+              linkLabels={linkLabels}
+              {...findProps}
+              className="min-h-0 flex-1"
+              style={FILL}
+            />
+          </PortholeProvider>
+        </div>
+        {splash("starting")}
+        {frameHost === null ? forkAsk.dialog : null}
+      </div>
+    ) : (
+      <div ref={setMovedRoot} {...{ [FRAME_MOVED_ATTRIBUTE]: "" }} data-artifact-frame="" className="relative flex min-h-0 flex-1 flex-col" aria-busy={pageLoaded ? undefined : true}>
         <PortholeProvider locator={locator} scheme={scheme} renderConfirm={renderConfirm}>
           <PortholeFrame
             config={config}
@@ -676,6 +735,8 @@ export default function ArtifactFrame({ id, version, kind, title, pageUrl, onDow
             // Here too (the public page, a reader with no comments): refused once, the frame would
             // keep a focus Porthole never saw the person move, and refuse every later press.
             ref={handleRef}
+            onPress={onFramePress}
+            onEscape={onFrameEscape}
             linkLabels={linkLabels}
             {...findProps}
             className="min-h-0 flex-1"
@@ -683,118 +744,37 @@ export default function ArtifactFrame({ id, version, kind, title, pageUrl, onDow
           />
         </PortholeProvider>
         {splash("starting")}
-        {forkAsk.dialog}
+        {frameHost === null ? forkAsk.dialog : null}
       </div>
     );
-  }
-  const action = (label: string, icon: ReactNode, onClick: () => void, testId: string) => (
-    <Button variant="outline" size="md" onClick={onClick} data-testid={testId}>
-      {icon}
-      {label}
-    </Button>
-  );
-  const retryAction = action(formatMessage({ id: "artifacts.frame.retry" }), <RefreshCw />, retry, "artifact-frame-retry");
-  if (state.status === "fallback") {
-    switch (state.kind) {
-      case "needs-tab":
-        return (
-          <FrameState
-            testId="artifact-frame-needs-tab"
-            icon={<ArrowUpRight size={36} />}
-            title={formatMessage({ id: "artifacts.frame.needsTabTitle" })}
-            description={formatMessage({ id: "artifacts.frame.needsTabBody" })}
-            action={action(formatMessage({ id: artifactOpenLabelId("artifacts.frame.openInNewTab") }), <ArrowUpRight />, openInTab, "artifact-frame-open-tab")}
+
+    if (frameHost !== null) {
+      return (
+        <>
+          <FrameSlot
+            id={hostedFrameId}
+            visible={!frameHostSlot.occluded}
+            layer={frameHostSlot.layer}
+            overlay={frameHostSlot.overlay}
+            className="relative flex min-h-0 min-w-0 flex-1 flex-col"
+            data-testid="artifact-frame-slot"
           />
-        );
-      case "denied":
-        return (
-          <FrameState
-            testId="artifact-frame-denied"
-            icon={<ShieldOff size={36} />}
-            title={formatMessage({ id: "artifacts.frame.deniedTitle" })}
-            description={formatMessage({ id: "artifacts.frame.deniedBody" })}
-          />
-        );
-      case "expired":
-        return (
-          <FrameState
-            testId="artifact-frame-expired"
-            icon={<Clock size={36} />}
-            title={formatMessage({ id: "artifacts.frame.expiredTitle" })}
-            action={retryAction}
-          />
-        );
-      default:
-        return (
-          <FrameState
-            testId="artifact-frame-failed"
-            icon={<FileX size={36} />}
-            title={formatMessage({ id: "artifacts.frame.failedTitle" })}
-            action={retryAction}
-          />
-        );
+          <HostedFramePortal id={hostedFrameId} busy={hostedBusy} onEvict={onHostedEvict}>
+            {frameNode}
+          </HostedFramePortal>
+          {forkAsk.dialog}
+        </>
+      );
     }
+    return frameNode;
   }
-  switch (state.code) {
-    case "NOT_VISIBLE":
-      // The viewer's one "can't open" state: nothing about why.
-      return (
-        <FrameState
-          testId="artifact-viewer-unavailable"
-          icon={<FileX size={36} />}
-          title={formatMessage({ id: "artifacts.viewer.unavailableTitle" })}
-          description={formatMessage({ id: "artifacts.viewer.unavailableBody" })}
-        />
-      );
-    case "VERSION_NOT_FOUND":
-      return (
-        <FrameState
-          testId="artifact-frame-version-gone"
-          icon={<FileX size={36} />}
-          title={formatMessage({ id: "artifacts.frame.versionGoneTitle" })}
-        />
-      );
-    case "NOT_FRAMED":
-      return (
-        <FrameState
-          testId="artifact-viewer-no-preview"
-          icon={<FileX size={36} />}
-          title={formatMessage({ id: "artifacts.viewer.noPreview" })}
-          action={onDownload
-            ? action(formatMessage({ id: "artifacts.menu.download" }), <Download />, onDownload, "artifact-frame-download")
-            : onOpenInRaft ? action(formatMessage({ id: "artifacts.public.openInRaft" }), <LogIn />, onOpenInRaft, "artifact-frame-open-in-raft") : undefined}
-        />
-      );
-    case "RATE_LIMITED":
-      // No retry loop: the person tries again when they want to.
-      return (
-        <FrameState
-          testId="artifact-frame-rate-limited"
-          icon={<Clock size={36} />}
-          title={formatMessage({ id: "artifacts.frame.rateLimitedTitle" })}
-          description={formatMessage({ id: "artifacts.frame.tryLater" })}
-          action={retryAction}
-        />
-      );
-    case "CONTENT_UNAVAILABLE":
-      return (
-        <FrameState
-          testId="artifact-frame-content-unavailable"
-          icon={<FileX size={36} />}
-          title={formatMessage({ id: "artifacts.frame.contentUnavailableTitle" })}
-          description={formatMessage({ id: "artifacts.frame.tryLater" })}
-          action={retryAction}
-        />
-      );
-    default:
-      // INVALID_REQUEST and anything unexpected.
-      return (
-        <FrameState
-          testId="artifact-frame-failed"
-          icon={<FileX size={36} />}
-          title={formatMessage({ id: "artifacts.frame.failedTitle" })}
-          action={retryAction}
-        />
-      );
-  }
+  return (
+    <ArtifactFrameFallback
+      state={state}
+      retry={retry}
+      openInTab={openInTab}
+      onDownload={onDownload}
+      onOpenInRaft={onOpenInRaft}
+    />
+  );
 }

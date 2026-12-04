@@ -12,6 +12,8 @@ import { withStatementStats } from "../db/statementStats";
 import { asServerId } from "@botiverse/raft-shared";
 import { prepareJointReadFanout, planJointReadFanout, applyJointReadFanout } from "./jointHumanReadFanout";
 import { announceJointHumanReadUpdates } from "./jointHumanReadRealtime";
+import { onlineMoveOtherConversationSql } from "./channelConversionReadScope";
+import { messageCountsAsUnreadActivitySql } from "./inboxUnreadEligibility";
 import {
   filterJointHumanMemberEntries,
   resolveJointHumanEntrySql,
@@ -372,6 +374,14 @@ function sequencerTransaction<T>(fn: (tx: DatabaseTransaction) => Promise<T>): P
     if (isLockNotAvailable(error)) await logSequencerLockHolders();
     throw error;
   });
+}
+
+function isDeadlock(error: unknown): boolean {
+  for (let current = error, depth = 0; current && depth < 5; depth += 1) {
+    if ((current as { code?: unknown }).code === "40P01") return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
 }
 
 function isLockNotAvailable(error: unknown): boolean {
@@ -1677,12 +1687,36 @@ async function captureResidueBoundary(
   return asNumber(row?.throughSeq ?? 0);
 }
 
+/**
+ * The latest message seq (with `filter` on messages aliased `m`) of a storage
+ * scope (a uuid SQL expression), or NULL when it has none. While the scope
+ * takes part in an online move (channel_conversion_online_move_v1) its
+ * messages are in two channels, the source (not yet moved) and the canonical
+ * channel (moved, and every new one), and so are a thread's (local and
+ * canonical thread) and a task conversation's (onlineMoveOtherConversationSql:
+ * a thread or task scope resolves to its canonical storage, the other side
+ * is its local one), so the latest is taken across the pair:
+ * a read boundary resolved on one side only would be stored too low and
+ * outlive the move (U4). Two index probes on (channel_id, seq); the second is
+ * NULL without an online move.
+ */
+function latestStorageSeqSql(storageScopeId: SQL, filter?: SQL): SQL {
+  const latestIn = (channelId: SQL) => sql`(
+    SELECT MAX(m.seq) FROM messages m WHERE m.channel_id = ${channelId}${filter ? sql` AND ${filter}` : sql``})`;
+  return sql`GREATEST(${latestIn(storageScopeId)}, ${latestIn(onlineMoveOtherConversationSql(storageScopeId))})`;
+}
+
+/** Whether a storage scope has a message (with `filter` on `m`), across an online move's pair as latestStorageSeqSql. */
+function storageHasMessageSql(storageScopeId: SQL, filter?: SQL): SQL {
+  const existsIn = (channelId: SQL) => sql`EXISTS (
+    SELECT 1 FROM messages m WHERE m.channel_id = ${channelId}${filter ? sql` AND ${filter}` : sql``})`;
+  return sql`(${existsIn(storageScopeId)} OR ${existsIn(onlineMoveOtherConversationSql(storageScopeId))})`;
+}
+
 /** The live frontier of a storage scope. Callable only with live authority. */
 async function captureLiveFrontier(tx: DatabaseTransaction, live: LiveReadScope): Promise<number> {
   const result = await tx.execute(sql`
-    SELECT COALESCE(MAX(m.seq), 0)::int AS "throughSeq"
-    FROM messages m
-    WHERE m.channel_id = ${live.storageScopeId}::uuid
+    SELECT COALESCE(${latestStorageSeqSql(sql`${live.storageScopeId}::uuid`)}, 0)::int AS "throughSeq"
   `);
   const [row] = result.rows as Array<{ throughSeq: unknown }>;
   return asNumber(row?.throughSeq ?? 0);
@@ -1966,7 +2000,7 @@ async function captureLiveScopeBoundaries(
   }
   const frontier = await tx.execute(sql`
     SELECT s.scope_id AS "scopeId",
-           (SELECT MAX(m.seq) FROM messages m WHERE m.channel_id = s.storage_id)::int AS "throughSeq",
+           ${latestStorageSeqSql(sql`s.storage_id`)}::int AS "throughSeq",
            EXISTS (SELECT 1 FROM channels stor WHERE stor.id = s.storage_id) AS "storageExists"
     FROM unnest(
       ${sql.param(liveScopes.map((s) => s.scopeId))}::uuid[],
@@ -2007,9 +2041,19 @@ async function captureConversationBoundary(
   parentId: string,
 ): Promise<ReadMutationBoundary[] | null> {
   if (!await lockActiveReadMutationPrincipal(tx, serverId, "human", principalId)) return null;
+  // Agent Lounge (#proj-chat:#44): nobody but its agent is a member, and a
+  // person's unread there is the threads they follow. For a person who is not
+  // a member, Mark all as read reads those threads and not the lounge's top
+  // level (which has no read position for them): `parent` still requires the
+  // lounge to be readable by them (a non-guest member of its server), and the
+  // threads stay authorized through their public parent.
   const candidates = await tx.execute(sql`
     WITH parent AS (
-      SELECT p.id, p.type, sm.role, COALESCE(pj.canonical_channel_id, p.id) AS storage_id
+      SELECT p.id, p.type, sm.role, COALESCE(pj.canonical_channel_id, p.id) AS storage_id,
+             (p.type = 'channel'
+               AND EXISTS (SELECT 1 FROM agent_lounges al WHERE al.channel_id = p.id)
+               AND NOT EXISTS (SELECT 1 FROM channel_humans lch WHERE lch.channel_id = p.id AND lch.user_id = ${principalId}::uuid)
+             ) AS lounge_outsider
       FROM channels p
       JOIN server_members sm ON sm.server_id = p.server_id AND sm.user_id = ${principalId}::uuid
       LEFT JOIN joint_channel_servers pjs
@@ -2029,7 +2073,7 @@ async function captureConversationBoundary(
           AND EXISTS (SELECT 1 FROM channel_humans gch WHERE gch.channel_id = p.id AND gch.user_id = ${principalId}::uuid)))
         ))
     )
-    SELECT p.id::text AS "scopeId", p.type::text AS "channelType" FROM parent p
+    SELECT p.id::text AS "scopeId", (CASE WHEN p.lounge_outsider THEN 'lounge_outsider' ELSE p.type::text END) AS "channelType" FROM parent p
     UNION
     SELECT c.id::text AS "scopeId", c.type::text AS "channelType"
     FROM thread_follows tf
@@ -2047,10 +2091,14 @@ async function captureConversationBoundary(
       AND (p.role <> 'guest' OR j.id IS NULL OR p.type = 'joint')
     ORDER BY "scopeId"
   `);
-  return captureLiveScopeBoundaries(
-    tx, serverId, "human", principalId,
-    candidates.rows as Array<{ scopeId: string; channelType: string }>, parentId,
-  );
+  const rows = candidates.rows as Array<{ scopeId: string; channelType: string }>;
+  if (rows.some((row) => row.scopeId === parentId && row.channelType === "lounge_outsider")) {
+    return captureLiveScopeBoundaries(
+      tx, serverId, "human", principalId,
+      rows.filter((row) => row.scopeId !== parentId),
+    );
+  }
+  return captureLiveScopeBoundaries(tx, serverId, "human", principalId, rows, parentId);
 }
 
 async function captureBoundary(
@@ -2350,16 +2398,23 @@ function unreadEligibleMessageSql(
 ): SQL {
   const senderType = principalKind === "human" ? "user" : "agent";
   const chatOnly = conversationType === "task" ? sql`AND m.message_type = 'chat'` : sql``;
-  return sql`NOT (
+  const selfRule = principalKind === "agent"
+    ? sql`(NOT (m.sender_type = 'agent' AND m.sender_id = ${principalId})
+      OR (m.sender_type = 'agent'
+        AND m.sender_id = ${principalId}
+        AND m.voice_call_id IS NOT NULL
+        AND m.agent_send_key LIKE 'voice-call:%:record'))`
+    : sql`NOT (
       m.sender_type = ${senderType}
       AND m.sender_id = ${principalId}
-    )
+    )`;
+  return sql`${selfRule}
     AND NOT COALESCE(
       m.message_type = 'system'
       AND m.causal_actor_type = ${senderType}
       AND m.causal_actor_id = ${principalId}, FALSE
     )
-    AND (m.system_subtype IS NULL OR m.system_subtype NOT IN ('channel.self_unfollow_thread', 'task.deleted_summary'))
+    AND ${messageCountsAsUnreadActivitySql(sql`m`, senderType)}
     ${chatOnly}`;
 }
 
@@ -2397,14 +2452,11 @@ async function applyRowUnread(input: {
   const [cursor] = locked.rows as Array<{ lastReadSeq: unknown }>;
   const rewindTo = Math.min(input.throughSeq, cursor ? asNumber(cursor.lastReadSeq) : 0);
   const subConversation = input.conversationType === "thread" || input.conversationType === "task";
+  const storageScopeId = sql`${input.storageScopeId}::uuid`;
   const decided = await input.tx.execute(sql`
-    SELECT EXISTS (
-             SELECT 1 FROM messages m
-             WHERE m.channel_id = ${input.storageScopeId}::uuid
-               AND m.seq > ${rewindTo}
-               AND ${unreadEligibleMessageSql("human", input.principalId, input.conversationType)}
-           ) AS "rewinds",
-           EXISTS (SELECT 1 FROM messages m WHERE m.channel_id = ${input.storageScopeId}::uuid) AS "hasMessages",
+    SELECT ${storageHasMessageSql(storageScopeId, sql`m.seq > ${rewindTo}
+               AND ${unreadEligibleMessageSql("human", input.principalId, input.conversationType)}`)} AS "rewinds",
+           ${storageHasMessageSql(storageScopeId)} AS "hasMessages",
            ${subConversation
              ? sql`EXISTS (
                  SELECT 1 FROM thread_follows tf
@@ -2436,16 +2488,11 @@ async function applyRowUnread(input: {
     // be above rewindTo. The count is the seq distance to it, the measure the
     // /unread answer has always used. Read by the (channel_id, seq) index.
     const latest = await input.tx.execute(sql`
-      SELECT m.seq AS "seq"
-      FROM messages m
-      WHERE m.channel_id = ${input.storageScopeId}::uuid
-        AND m.seq > ${rewound.maxReadSeq}
-        AND ${unreadEligibleMessageSql("human", input.principalId, input.conversationType)}
-      ORDER BY m.seq DESC
-      LIMIT 1
+      SELECT ${latestStorageSeqSql(storageScopeId, sql`m.seq > ${rewound.maxReadSeq}
+        AND ${unreadEligibleMessageSql("human", input.principalId, input.conversationType)}`)} AS "seq"
     `);
     const [latestRow] = latest.rows as Array<{ seq: unknown }>;
-    const unreadCount = latestRow ? Math.max(asNumber(latestRow.seq) - rewound.maxReadSeq, 0) : 0;
+    const unreadCount = latestRow?.seq != null ? Math.max(asNumber(latestRow.seq) - rewound.maxReadSeq, 0) : 0;
     // A rewind clears any older mark, so this scope is never left marked.
     return { ...rewound, unreadCount, unreadOutcome: unreadCount > 0 ? "counted" : "nothing" };
   }
@@ -2749,7 +2796,7 @@ export async function executeReadMutationClaim(input: {
   const now = input.now ?? currentDate();
   if (input.failpoint === "before_effect") throw new ReadMutationFailpointError(input.failpoint);
 
-  const ack = await sequencerTransaction(async (tx) => {
+  const executeOnce = () => sequencerTransaction(async (tx) => {
     const jointPreparation = await prepareJointReadFanout(tx, input.claim);
     // Task #93 line B: servers first, so holding the member row and then inserting a servers-FK row (read_mutations/authority)
     // cannot deadlock with transitionMemberRole. The authority decision below is unchanged.
@@ -2972,6 +3019,15 @@ export async function executeReadMutationClaim(input: {
     ));
     return completeAck;
   });
+  // A deadlock (40P01) rolled the whole transaction back, nothing of it
+  // committed and the claim is still this lease's: run it once more. The
+  // likely other side is an online move's start, batch or cancel (they take
+  // their rows in the reader's order, so it is the narrow cases left, e.g.
+  // a whole-scope read against a cancel's final transaction).
+  const ack = await executeOnce().catch((error: unknown) => {
+    if (!isDeadlock(error)) throw error;
+    return executeOnce();
+  });
 
   if (input.failpoint === "after_commit_before_response") {
     throw new ReadMutationFailpointError(input.failpoint);
@@ -3014,10 +3070,8 @@ export async function resolveReadMutationUnreadBoundary(input: {
     const live = liveReadScopeOf(resolved);
     if (!live) throw new ReadMutationError("SCOPE_NOT_FOUND", "read mutation scope does not exist in this server");
     const result = await tx.execute(sql`
-      SELECT COALESCE(MAX(m.seq), 0)::int AS "latestUnreadEligibleSeq"
-      FROM messages m
-      WHERE m.channel_id = ${live.storageScopeId}::uuid
-        AND ${unreadEligibleMessageSql(principalKind, input.principalId, resolved!.channelType)}
+      SELECT COALESCE(${latestStorageSeqSql(sql`${live.storageScopeId}::uuid`,
+        unreadEligibleMessageSql(principalKind, input.principalId, resolved!.channelType))}, 0)::int AS "latestUnreadEligibleSeq"
     `);
     const [row] = result.rows as Array<{ latestUnreadEligibleSeq: unknown }>;
     const latestUnreadEligibleSeq = asNumber(row?.latestUnreadEligibleSeq ?? 0);

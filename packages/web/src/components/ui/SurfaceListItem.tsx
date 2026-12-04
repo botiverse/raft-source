@@ -22,7 +22,7 @@ export default function SurfaceListItem({
     <Card
       variant="default"
       className={[
-        "min-w-0 w-full px-4 py-3 transition-colors",
+        "min-w-0 w-full px-4 py-3",
         selected ? "bg-info-soft" : "bg-layer-card",
         interactive && !selected ? "hover:overlay-subtle active:overlay-medium" : "",
         className,

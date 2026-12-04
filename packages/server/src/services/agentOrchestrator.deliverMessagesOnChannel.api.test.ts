@@ -12,7 +12,7 @@ import { AgentOrchestrator } from "../services/agentOrchestrator";
 import type { AgentMessage } from "@botiverse/raft-shared";
 import { tokenForHuman } from "../test/integration/credentials";
 import type { createSeed } from "../test/integration/seed";
-import { createServer as createServerFixture, headers, seedUser } from "../routes/channels.api.fixtures";
+import { createServer as createServerFixture, headers, seedUser, fetchWithRetiredJointEntry } from "../routes/channels.api.fixtures";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -340,7 +340,7 @@ test("a joint channel send delivers each peer projection's agents in one channel
   const peerServer = await createServerFixture("Paths Joint Peer", `paths-joint-peer-${tag}`, peerOwner.id);
   const hostToken = await tokenForHuman(hostOwner.email);
   const peerToken = await tokenForHuman(peerOwner.email);
-  const created = await fetch(`${app.baseUrl}/api/channels`, {
+  const created = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({ name: `paths-joint-${tag}`, visibility: "joint", targetServerSlug: peerServer.slug, invitedPeople: [`@${peerOwner.name}`] }),
@@ -384,7 +384,7 @@ test("a joint thread reply delivers each peer projection's following agents in o
   const peerServer = await createServerFixture("Paths JT Peer", `paths-jt-peer-${tag}`, peerOwner.id);
   const hostToken = await tokenForHuman(hostOwner.email);
   const peerToken = await tokenForHuman(peerOwner.email);
-  const created = await fetch(`${app.baseUrl}/api/channels`, {
+  const created = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({ name: `paths-jt-${tag}`, visibility: "joint", targetServerSlug: peerServer.slug, invitedPeople: [`@${peerOwner.name}`] }),

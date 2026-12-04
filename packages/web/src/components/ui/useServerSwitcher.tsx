@@ -12,6 +12,8 @@ import { useServerPermissions } from "../../hooks/useServerPermissions";
 import { useJoinCommunityFlow } from "../../hooks/useJoinCommunityFlow";
 import { DEFAULT_COMMUNITY_SERVER_SLUG, hasJoinedCommunity } from "../../utils/communityServers";
 import { requestHostedOnboardingServerSwitch } from "../../embed/hostBridge";
+import { getServerViewsBridge, switchOrNavigateServer } from "../../host/serverViews";
+import { navigateToServerInPlace } from "../../navigation/serverSwitch";
 import { InviteHumanDialog } from "../member/DeferredInviteHumanDialog";
 
 export interface ServerSwitcherJoinOption {
@@ -99,9 +101,14 @@ export function useServerSwitcher({ onClose, replace }: { onClose: () => void; r
         setHostedSwitchError(intl.formatMessage({ id: "pages.serverSelector.switchFailed" }));
         return;
       }
-      // Let the URL be the source of truth; ServerResolver will switch the
-      // current server after the route changes.
-      navigate(targetHref, replace ? { replace: true } : undefined);
+      // Let the URL be the source of truth (or bring that server's desktop view
+      // to the front without resetting its open route); ServerResolver switches
+      // the current server after an in-place route change.
+      switchOrNavigateServer({
+        server: selected,
+        currentServerId: current?.id ?? null,
+        navigateInPlace: () => navigateToServerInPlace(selected, targetHref, navigate, replace ? { replace: true } : undefined),
+      });
     }
     onClose();
   }, [current?.id, intl, navigate, onClose, replace]);
@@ -130,6 +137,10 @@ export function useServerSwitcher({ onClose, replace }: { onClose: () => void; r
 
   const switchOrCreate = useCallback(() => {
     onClose();
+    if (getServerViewsBridge()) {
+      navigate("/servers");
+      return;
+    }
     serverPersistence.clearLastServerSlug();
     navigate("/");
   }, [navigate, onClose]);

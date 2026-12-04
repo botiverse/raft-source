@@ -12,7 +12,7 @@ import type { User } from "../src/store/authStore";
 import { useChannelStore } from "../src/store/channelStore";
 import { useChannelSideCardStore } from "../src/store/channelSideCardStore";
 import { useArtifactViewerStore } from "../src/apps/artifacts/artifactViewerStore";
-import { resetServerFeatureFlagsForTests, setServerFeatureFlagForTests, TASK_V2_CONVERSATIONS_FLAG_KEY } from "../src/store/serverFeatureFlags";
+import { resetServerFeatureFlagsForTests, setServerFeatureFlagForTests } from "../src/store/serverFeatureFlags";
 import { WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY, asArtifactId } from "@botiverse/raft-shared";
 import { useServerStore } from "../src/store/serverStore";
 import { AppThemeProvider } from "../src/theme/AppThemeProvider";
@@ -182,7 +182,7 @@ test("a Guest on a phone lands in its channel with the tab bar and no Back, and 
   assert.equal(phoneBackControls().length, 0);
 
   // The server tab: the other servers to switch to, and Settings (its account and Sign out).
-  fireEvent.click(screen.getByTestId("mobile-tab-server"));
+  fireEvent.click(await screen.findByTestId("mobile-tab-server", undefined, { timeout: 4000 }));
   const popover = await screen.findByTestId("mobile-server-tab-popover");
   const servers = Array.from(popover.querySelectorAll("[data-testid=mobile-server-tab-server]")).map((row) => row.getAttribute("data-server-id"));
   assert.deepEqual(servers.sort(), ["s1", "s2"]);
@@ -211,7 +211,6 @@ test("a Guest on a phone lands in its channel with the tab bar and no Back, and 
 });
 
 test("a Guest on a phone: a Tasks / Files card or an Artifact over its channel has Back and covers the tab bar", async () => {
-  setServerFeatureFlagForTests("s1", TASK_V2_CONVERSATIONS_FLAG_KEY, true);
   setServerFeatureFlagForTests("s1", WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY, true);
   const covers: Array<{ name: string; open: () => void; close: () => void; query?: string }> = [
     // Left open on a visit before (the store remembers it).

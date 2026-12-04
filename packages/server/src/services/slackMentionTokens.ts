@@ -1,3 +1,11 @@
+import {
+  formatAgentExternalSenderName,
+  formatAgentExternalSenderText,
+  normalizeAgentExternalSenderDisplayName,
+  toAgentExternalSender,
+} from "@botiverse/raft-shared";
+import { outsideLabelAsMarkdownText } from "./outsideNameMarkdown";
+
 const SLACK_USERGROUP_MENTION =
   /<!subteam\^(S[A-Z0-9]{2,})(?:\|@([A-Za-z0-9._-]{1,80}))?>/gu;
 const UUID_PATTERN =
@@ -132,12 +140,50 @@ export function extractSlackUsergroupMentions(
   ));
 }
 
+const SLACK_OUTSIDE_ONE_WORD_NAME = /^[\p{L}\p{N}._-]+$/u;
+
 /**
- * Renders `<!subteam^S…|@handle>` tokens for Raft display. A token's own label
- * survives when present — an unrecognized usergroup (another server's agent,
- * a plain Slack group) still shows the name the author wrote (`@huarong`)
- * rather than the lossy "@Slack group". Resolution/mention rows stay gated on
- * the marker check upstream; this function only formats text.
+ * How a Slack bridge body names someone the Slack author picked who is not
+ * known from Raft's own records (a Slack member, a plain Slack user group):
+ * `+slack:<name>`, the same form as an outside sender's `sender_name`
+ * (formatAgentExternalSenderName). The name is Slack's free text, cleaned by
+ * normalizeAgentExternalSenderDisplayName, so it is never written after `@`:
+ * an agent reading the body must not see it as a Raft mention, and Raft's ref
+ * grammar finds no mention in it.
+ *
+ * In running text the name needs a visible end, and the person named chooses
+ * it, not the author. One word of handle characters (`+slack:bob`) ends at the
+ * next space or punctuation; anything else is quoted on one line as in the
+ * sender line's `slack:"Cindy Z"` (formatAgentExternalSenderText), with every
+ * `"` removed from the name so the quotes always close it:
+ * `+slack:"Bob Smith"`. The label is then written as Markdown that shows its
+ * own characters (outsideLabelAsMarkdownText): characters that would restyle
+ * the rest of the message are escaped, and a label the web would rewrite after
+ * parsing (`www.`, a backslash and `n`) is one code span.
+ *
+ * This is the one function for a picked Slack member's label: the body holds
+ * its output, and the member's mention fact stores the same string with where
+ * it was written (`handle_at_send_time`, `span_start`, `span_end`).
+ */
+export function formatSlackOutsideName(name: string): string {
+  const sender = toAgentExternalSender("slack", normalizeAgentExternalSenderDisplayName(name).replace(/"/gu, ""));
+  const text = SLACK_OUTSIDE_ONE_WORD_NAME.test(sender.display_name)
+    ? formatAgentExternalSenderName(sender)
+    : `+${formatAgentExternalSenderText(sender)}`;
+  return outsideLabelAsMarkdownText(text);
+}
+
+/** The name written for an outside Slack user or group the bridge cannot name. */
+export const SLACK_OUTSIDE_UNKNOWN_NAME = formatSlackOutsideName("");
+
+/**
+ * Renders `<!subteam^S…|@handle>` tokens for Raft display. A group Raft
+ * recognises (an Agent's or a Raft user's managed group, from Raft's own
+ * records) is written with the label the caller passes, `@<name>`. Any other
+ * group (another server's agent, a plain Slack group) is a Slack name, not a
+ * Raft one: `+slack:<label the author's token carries>`, or
+ * `+slack:unknown`. Resolution/mention rows stay gated on the marker check
+ * upstream; this function only formats text.
  */
 export function renderSlackUsergroupMentions(
   content: string,
@@ -148,10 +194,9 @@ export function renderSlackUsergroupMentions(
     (token, providerUsergroupId: string, rawLabel: string | undefined) => {
       const known = labelsByProviderUsergroupId.get(providerUsergroupId);
       if (known) return known;
-      const label = rawLabel ? normalizeSlackMentionHandle(rawLabel) : "";
-      return label ? `@${label}` : "@Slack group";
+      return formatSlackOutsideName(rawLabel ? normalizeSlackMentionHandle(rawLabel) : "");
     },
   );
   if (Buffer.byteLength(rendered, "utf8") <= 40_000) return rendered;
-  return content.replace(SLACK_USERGROUP_MENTION, "@group");
+  return content.replace(SLACK_USERGROUP_MENTION, SLACK_OUTSIDE_UNKNOWN_NAME);
 }

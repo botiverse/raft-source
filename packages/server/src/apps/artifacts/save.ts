@@ -35,6 +35,7 @@ import type { Readable } from "node:stream";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import {
   replaceAgentLineBreaks,
+  replaceForbiddenArtifactFilePathChars,
   ARTIFACT_SAVE_MAX_BINARY_BYTES,
   ARTIFACT_SAVE_MAX_TEXT_BYTES,
   AGENT_API_ARTIFACT_MAX_TITLE_CHARS,
@@ -46,10 +47,10 @@ import {
   RAFT_HINTS,
 } from "@botiverse/raft-shared";
 import { AttachmentStorageUnavailableError, attachmentSource, readAttachmentForSave, type AttachmentSource } from "../../platform/attachments";
-import { AGENT_LOUNGE_PLACEMENT_REFUSAL, agentMayPlaceInConversation } from "../../platform/conversations";
 import { getDb } from "../../platform/db";
-import type { FileUploadQuotaExceededError } from "../../platform/fileUploadQuota";
-import type { ServerViewActor } from "../../platform/visibility";
+import { checkArtifactStorageReuse, FileUploadQuotaExceededError } from "../../platform/fileUploadQuota";
+import { messageInvolvedHumans } from "../../platform/messages";
+import { agentManagerOf, type ServerViewActor } from "../../platform/visibility";
 import {
   advanceReadPosition,
   answer,
@@ -67,9 +68,9 @@ import {
 } from "./apiCommon";
 import { storeBlob } from "./blobs";
 import { artifactR2Store } from "./blobStore";
-import { recordArtifactEvent } from "./events";
+import { followerRecipients, recordArtifactEvent } from "./events";
 import { entryExcerpt } from "./excerpt";
-import { autoSubscribe } from "./notices";
+import { autoSubscribe, followersOf } from "./notices";
 import { fillArtifactReferences } from "./references";
 import { artifactAttachmentSaves, artifactBlobs, artifactItems, artifactVersionFiles, artifactVersions, type ArtifactItemRow } from "./schema";
 import { indexArtifactSearch } from "./search";
@@ -80,7 +81,7 @@ export const liveItem = and(isNull(artifactItems.deletedAt), isNull(artifactItem
 
 /** A path an attachment's file name can be a version's file at: anything the path rules refuse becomes `_`. */
 export function savedFilePath(filename: string): string {
-  const cleaned = filename.replace(/[\p{Cc}\p{Cf}\\%?#/]/gu, "_").trim();
+  const cleaned = replaceForbiddenArtifactFilePathChars(filename, "_").replace(/\//g, "_").trim();
   if (cleaned === "" || cleaned === "." || cleaned === "..") return "file";
   // A file named `.git` (any case) is git's own; the shared path rule refuses it.
   return isGitPathSegment(cleaned) ? `_${cleaned}` : cleaned;
@@ -136,12 +137,18 @@ async function bytesOf(stream: Readable, size: number): Promise<Buffer | null> {
 }
 
 /** The Artifact, version 1 with the one file, and the save, in one transaction under a lock on the attachment. */
-async function createSaved(saverView: ServerViewActor, source: AttachmentSource, conversationId: string, bytes: Buffer, sha256: string): Promise<{ kind: "created" | "exists"; item: ArtifactItemRow } | { kind: "gone" }> {
+async function createSaved(saverView: ServerViewActor, source: AttachmentSource, conversationId: string, bytes: Buffer, sha256: string): Promise<{ kind: "created" | "exists"; item: ArtifactItemRow } | { kind: "gone" } | { kind: "file_upload_quota_exceeded"; error: FileUploadQuotaExceededError }> {
   const path = savedFilePath(source.name);
   // Named after the file, without a known extension (`notes.md` → `notes`; artifactTitleFromFileName).
   const title = [...replaceAgentLineBreaks(artifactTitleFromFileName(source.name.trim()), " ")].slice(0, AGENT_API_ARTIFACT_MAX_TITLE_CHARS).join("").trim() || path;
   const serverId = saverView.serverId;
   const saver: ArtifactActorRef = { type: saverView.type, id: saverView.id };
+  const involvedHumans = saverView.type === "agent"
+    ? [...new Set([
+      ...(await messageInvolvedHumans(saverView, source.messageId)),
+      ...([await agentManagerOf({ id: saverView.id, serverId })].filter((uid): uid is string => Boolean(uid))),
+    ])]
+    : [];
   try {
     return await getDb().transaction(async (tx) => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`artifact-attachment-save:${source.attachmentId}`}))`);
@@ -149,6 +156,7 @@ async function createSaved(saverView: ServerViewActor, source: AttachmentSource,
         .innerJoin(artifactItems, eq(artifactItems.id, artifactAttachmentSaves.itemId))
         .where(and(eq(artifactAttachmentSaves.attachmentId, source.attachmentId), liveItem)).limit(1);
       if (earlier) return { kind: "exists" as const, item: earlier.item };
+      await checkArtifactStorageReuse(tx, serverId, [sha256]);
       const [blob] = await tx.select({ id: artifactBlobs.id }).from(artifactBlobs)
         .where(and(eq(artifactBlobs.serverId, serverId), eq(artifactBlobs.sha256, sha256), eq(artifactBlobs.state, "ready")))
         .for("key share").limit(1);
@@ -197,8 +205,12 @@ async function createSaved(saverView: ServerViewActor, source: AttachmentSource,
       await tx.insert(artifactAttachmentSaves).values({ attachmentId: source.attachmentId, itemId: id, versionId: version!.id })
         .onConflictDoUpdate({ target: artifactAttachmentSaves.attachmentId, set: { itemId: id, versionId: version!.id, createdAt: sql`now()` } });
       await indexArtifactSearch(tx, item!);
-      // A new Artifact has no followers yet: the event is for no one but the record (Activity).
-      await recordArtifactEvent(tx, { item: item!, eventKind: "version", actor: saver, data: { position, version: 1 }, recipients: [] });
+      for (const userId of involvedHumans) {
+        const [sees] = await canViewArtifacts({ type: "user", id: userId, serverId }, [item!], { executor: tx });
+        if (sees) await autoSubscribe(tx, id, { type: "user", id: userId }, "followed");
+      }
+      const following = await followersOf(tx, id);
+      await recordArtifactEvent(tx, { item: item!, eventKind: "version", actor: saver, data: { position, version: 1 }, recipients: followerRecipients(item!, following) });
       // The saver follows it as following does (comments.ts follow): read up to its
       // last position, reported to core's Activity, so only what comes after is unread.
       await autoSubscribe(tx, id, saver, "published");
@@ -207,6 +219,7 @@ async function createSaved(saverView: ServerViewActor, source: AttachmentSource,
     });
   } catch (error) {
     // The attachment was deleted between reading it and saving it: nothing was saved (rolled back).
+    if (error instanceof FileUploadQuotaExceededError) return { kind: "file_upload_quota_exceeded", error };
     if (isForeignKeyViolation(error)) return { kind: "gone" };
     throw error;
   }
@@ -241,6 +254,7 @@ export async function saveAttachment(saver: ServerViewActor, attachmentId: strin
   if (stored.kind === "quota_exceeded") return { kind: "content_unavailable", error: "Nothing was saved: this server's artifact storage can't take more files right now, so try again later, and tell an admin of this server if it keeps failing." };
 
   const made = await createSaved(saver, read, source.conversationId, bytes, sha256);
+  if (made.kind === "file_upload_quota_exceeded") return made;
   if (made.kind === "gone") return { kind: "not_found" };
   // Its links to other Artifacts, from the bytes in hand: bounded, never failing the save (references.ts).
   if (made.kind === "created") await fillArtifactReferences(made.item, { inline: new Map([[savedFilePath(read.name), bytes]]) });
@@ -267,12 +281,8 @@ export function createSaveOperations() {
     saveAttachment: (agent: ArtifactAgent, body: AgentApiArtifactSaveAttachmentBody): Promise<ArtifactApiResult<AgentApiArtifactSaved>> => answer(async () => {
       await requireEnabled(agent);
       const attachmentId = body.attachmentId;
-      // Agent Lounge: the save is homed in the attachment's conversation, and
-      // another agent's lounge is readable, not a place to put things.
+      // Where the attachment was posted (a quota refusal's upgrade card goes there).
       const source = await attachmentSource(viewActor(agent), attachmentId);
-      if (source?.conversationId && !await agentMayPlaceInConversation(source.conversationId, agent.agentId)) {
-        return fail(403, { code: "FORBIDDEN", error: AGENT_LOUNGE_PLACEMENT_REFUSAL, details: { attachmentId } });
-      }
       const outcome = await saveAttachment(viewActor(agent), attachmentId);
       switch (outcome.kind) {
         case "not_found": return fail(404, { code: "ATTACHMENT_NOT_FOUND", error: ATTACHMENT_NOT_FOUND_ERROR, details: { attachmentId } });

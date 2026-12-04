@@ -127,6 +127,9 @@ test("chat and transient notices are never reported; a stop holding only chat se
     await h.host.deliverMessage("agent-1", message("m-chat-2"));
     await h.host.stopAgent("agent-1", { wait: true });
     assert.deepEqual(dropped(h).map((frame) => frame.eventIds), [[eventId(4)]], "only the app event acked on custody");
+    const heldDropped = h.events.find((event) => event.name === "daemon.agent.oar.held_dropped");
+    assert.equal(heldDropped?.attrs.count, 4);
+    assert.equal(heldDropped?.attrs.app_event_count, 1, "held_dropped counts the app events it dropped, beside the deliveries");
   } finally {
     await h.cleanup();
   }

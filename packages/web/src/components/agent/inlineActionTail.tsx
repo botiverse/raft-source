@@ -13,6 +13,9 @@ import type { ReactNode } from "react";
  * raft-ui has no inline action-tail primitive (its `Ellipsis` `after` slot only
  * shows while text is truncated), so this markup is hand-rolled; see the PR.
  */
+/** CJK full-width terminal punctuation already carries trailing spacing. */
+const CJK_TERMINAL_PUNCT = /[。！？：]$/u;
+
 export function withInlineActionTail(content: ReactNode, action: ReactNode): ReactNode {
   if (!action) return content;
   if (Array.isArray(content)) {
@@ -23,14 +26,16 @@ export function withInlineActionTail(content: ReactNode, action: ReactNode): Rea
     while (last >= 0 && typeof items[last] === "string" && !items[last].trim()) last--;
     if (last >= 0 && typeof items[last] === "string") {
       const [head, tail] = splitLastGrapheme(items[last]);
-      return <>{items.slice(0, last)}{head}<span className="whitespace-nowrap">{tail}{" "}{action}</span></>;
+      const gap = CJK_TERMINAL_PUNCT.test(tail) ? null : " ";
+      return <>{items.slice(0, last)}{head}<span className="whitespace-nowrap">{tail}{gap}{action}</span></>;
     }
     return <>{content}{" "}{action}</>;
   }
   if (typeof content === "string" && !content.trim()) return action;
   if (typeof content !== "string") return content ? <>{content}{" "}{action}</> : action;
   const [head, tail] = splitLastGrapheme(content);
-  return <>{head}<span className="whitespace-nowrap">{tail}{" "}{action}</span></>;
+  const gap = CJK_TERMINAL_PUNCT.test(tail) ? null : " ";
+  return <>{head}<span className="whitespace-nowrap">{tail}{gap}{action}</span></>;
 }
 
 /** `[everything before the last grapheme, the last grapheme]`, trailing whitespace dropped. */

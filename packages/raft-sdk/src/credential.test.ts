@@ -414,3 +414,23 @@ test("file credential store rejects relative paths, broad permissions, and malfo
     );
   }
 });
+
+test("bootstrapRaftCredential's CREDENTIAL_REJECTED carries the Server's sentence, never a bare word or the credential", async () => {
+  const credential = "sk_agent_must_not_render";
+  const store = { load: async () => null, save: async () => undefined };
+  const rejected = async (body: unknown) => {
+    try {
+      await bootstrapRaftCredential({ serverUrl: "https://raft.example", credential, store, fetch: async () => Response.json(body, { status: 401 }) });
+    } catch (error) {
+      return error as RaftCredentialError;
+    }
+    assert.fail("expected a rejection");
+  };
+  const said = await rejected({ error: "This agent key was revoked, so it can't be used any more.", code: "agent_credential_revoked" });
+  assert.equal(said.code, "CREDENTIAL_REJECTED");
+  assert.equal(said.message, "The Raft Server rejected the Agent credential: This agent key was revoked, so it can't be used any more.");
+  const bare = await rejected({ error: credential });
+  assert.equal(bare.message, "The Raft Server rejected the Agent credential");
+  const echoing = await rejected({ error: `The key ${credential} was revoked.` });
+  assert.equal(echoing.message, "The Raft Server rejected the Agent credential", "a sentence holding the credential is not shown");
+});

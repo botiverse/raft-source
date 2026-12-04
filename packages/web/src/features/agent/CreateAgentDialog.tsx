@@ -1,22 +1,23 @@
-import { Banner, BannerAction, BannerDescription, BannerTitle, Button, Input, ScrollArea, Select, SelectContent, SelectIcon, SelectItem, SelectItemIndicator, SelectItemText, SelectList, SelectValue, Textarea, TextLink } from "@botiverse/raft-ui";
+import { Banner, BannerAction, BannerDescription, BannerTitle, Button, Input, ScrollArea, Select, SelectContent, SelectIcon, SelectList, SelectValue, Textarea, TextLink, helperText } from "@botiverse/raft-ui";
 import CloseButton from "../../components/ui/CloseButton";
 import SectionEyebrow from "../../components/ui/SectionEyebrow";
 import Tooltip from "../../components/ui/Tooltip";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Dices, X } from "lucide-react";
 import { useIntl } from "react-intl";
-import type { IntlShape } from "react-intl";
 import { useAgentStore } from "../../store/agentStore";
 import { useChannelStore } from "../../store/channelStore";
 import { useMachineStore } from "../../store/machineStore";
 import { orderMachinesLikeSidebar } from "../../components/layout/sidebarMachineOrder";
 import { useServerStore } from "../../store/serverStore";
 import api from "../../api/client";
-import { suggestAgentName, validateAgentNameReason, getRuntimeInfo, runtimeAvailabilitySuffix, PLAN_CONFIG, getBillingCapacityLimitLabel, getBillingCapacityLimitState, getBillingUsage, getEffectiveLimits, AGENT_LIMIT_REACHED_CODE, PRO_AGENT_SEAT_BLOCK_SIZE, PROFILE_DESCRIPTION_MAX_LENGTH, seatTenths, seatsFromTenths } from "@botiverse/raft-shared";
+import { suggestAgentName, validateAgentNameReason, getRuntimeInfo, runtimeAvailabilitySuffix, PLAN_CONFIG, getBillingCapacityLimitLabel, getBillingCapacityLimitState, getBillingUsage, AGENT_LIMIT_REACHED_CODE, PROFILE_DESCRIPTION_MAX_LENGTH, seatTenths, seatsFromTenths } from "@botiverse/raft-shared";
+import { agentCreateSeats, refusedAgentSeatsShort } from "./agentCreateSeats";
 import type { CapacityLimitDetail, RuntimeSelectionOption, ServerPlan } from "@botiverse/raft-shared";
-import { formatAgentNameValidationError } from "../../i18n/nameValidation";
+import { formatNameValidationError } from "../../i18n/nameValidation";
 import { formatRuntimeAvailabilitySuffix, formatRuntimeLabelWithStatus } from "../../utils/runtimeAvailabilityLabel";
 import { useNewAgentRuntimeOptions } from "../../hooks/useRuntimeSelectionCatalog";
+import { useSameComputerEnvVarCopySource } from "../../hooks/useSameComputerEnvVarCopySource";
 import { RUNTIME_FORM_V2_UNAVAILABLE, useRuntimeFormV2 } from "../../hooks/useRuntimeFormV2";
 import { PRO_SEAT_ADD_FEATURE_FLAG_KEY, useServerFeatureFlag } from "../../store/serverFeatureFlags";
 import { applyRuntimeFormV2Change, initialRuntimeFormV2Values, runtimeFormV2Submission, validateRuntimeFormV2 } from "@botiverse/raft-runtime-form";
@@ -40,10 +41,14 @@ import { useCreateCindySignInState } from "./useCreateCindySignInState";
 import { canViewMachineRuntimeAccountUsage } from "../../utils/machineRuntimeUsageVisibility";
 import { useAuthStore } from "../../store/authStore";
 import StableField, { FieldSelectTrigger } from "../../components/agent/StableField";
+import { ComputerNoteHint, SelectOptionItems } from "./createAgentSelectItems";
+import type { SelectOption } from "./createAgentSelectItems";
 import SetupSessionFooter from "../../components/onboarding/SetupSessionFooter";
 import { SETUP_PAPER, SETUP_PAPER_DOT_GRID, SETUP_STICKER_CARD } from "../../components/onboarding/setupPaper";
 import { readCreateAgentLastConfig, writeCreateAgentLastConfig } from "../../utils/createAgentLastConfig";
-import { isCapacityLimitError } from "../../utils/capacityLimitError";
+import { isCapacityLimitRefusal } from "../../utils/capacityLimitError";
+import { localCreateError, NO_CREATE_ERROR, onboardingCompleteErrorMessage } from "./createAgentErrors";
+import type { CreateError } from "./createAgentErrors";
 import { trackPaywallAction, usePaywallShown } from "../../analytics/paywall";
 import { noteBillingEntry } from "../../analytics/billingEntry";
 import { ICON_SM_END_PULL } from "../../components/ui/headEdges";
@@ -54,6 +59,8 @@ import { useAddThisComputer } from "../../components/machine/localComputer/useAd
 import { useNeedsComputerCopy } from "./useNeedsComputerCopy";
 import { machineMeetsDaemonRequirement, pickFallbackMachine } from "./pickFallbackMachine";
 import { onboardingRuntimeCandidates, pickCreateAgentRuntime, reconcileCreateAgentRuntime, suggestedRuntimeUnavailable } from "./pickCreateAgentRuntime";
+import { ProposedEnvVarsField } from "./ProposedEnvVarsField";
+import { proposedEnvVarEntries, proposedEnvVarsForSubmit } from "./proposedEnvVars";
 import { SuggestedRuntimeNotice } from "./SuggestedRuntimeNotice";
 import { showCreatedAgentToast } from "./createdAgentToast";
 
@@ -73,41 +80,7 @@ type ServerSetupProjection = {
   surface: "none" | "computer_runtime" | "create_agent" | "complete" | "retry";
 };
 
-function onboardingCompleteErrorMessage(formatMessage: IntlShape["formatMessage"], err: unknown): string {
-  const response = (err as { response?: { status?: number; data?: { error?: unknown } } }).response;
-  const code = response?.data?.error;
-  if (code === "OFFICIAL_ONBOARDING_AGENT_NOT_USABLE") {
-    return formatMessage({ id: "agent.create.cindyNotUsable" });
-  }
-  if (code === "LIVE_FACTS_UNAVAILABLE" || response?.status === 424) {
-    return formatMessage({ id: "agent.create.cindyReadinessUnavailable" });
-  }
-  if (code === "INSUFFICIENT_PERMISSION" || response?.status === 403) {
-    return formatMessage({ id: "agent.create.cindySetupPermission" });
-  }
-  if (typeof code === "string") {
-    return formatMessage({ id: "agent.create.cindySetupErrorCode" }, { code });
-  }
-  return formatMessage({ id: "agent.create.cindySetupError" });
-}
-
-type SelectOption = {
-  value: string;
-  label: string;
-  disabled?: boolean;
-};
-
 const EMPTY_RUNTIME_SELECTION_OPTIONS: readonly RuntimeSelectionOption[] = [];
-
-function renderSelectItems(options: readonly SelectOption[]) {
-  return options.map((option) => (
-    <SelectItem key={option.value} value={option.value} disabled={option.disabled}>
-      <SelectItemText>{option.label}</SelectItemText>
-      <SelectItemIndicator />
-    </SelectItem>
-  ));
-}
-
 
 export function CreateAgentDialog({
   onClose,
@@ -120,6 +93,8 @@ export function CreateAgentDialog({
   prefilledHosting,
   prefilledHostedModel,
   prefilledRuntime,
+  prefilledEnvVars,
+  prefilledEnvVarsProposer,
   minimumDaemonVersion,
   onCreated,
   onOnboardingComplete,
@@ -137,8 +112,11 @@ export function CreateAgentDialog({
   onboardingShell = "modal",
   autoJoinChannelName,
   prefilledNameNote,
+  finalFocus,
 }: {
   onClose: () => void;
+  /** Focus on close, when the control that opened it is gone (Add members' chooser, #triage:#619). */
+  finalFocus?: import("react").RefObject<HTMLElement | null>;
   defaultMachineId?: string;
   onboarding?: boolean;
   /**
@@ -168,6 +146,14 @@ export function CreateAgentDialog({
   prefilledHostedModel?: string;
   /** A card's suggested runtime, preselected (pickCreateAgentRuntime, SuggestedRuntimeNotice). */
   prefilledRuntime?: string;
+  /**
+   * A card's proposed environment variables (`suggestedEnvVars`): shown open
+   * and editable, labelled as the proposer's (ProposedEnvVarsField); only what
+   * the person keeps there is sent, and a config directory only once ticked.
+   */
+  prefilledEnvVars?: Readonly<Record<string, string>>;
+  /** The agent that proposed `prefilledEnvVars`, by name. */
+  prefilledEnvVarsProposer?: string;
   /** Optional feature-specific hard gate for the Computer daemon. */
   minimumDaemonVersion?: string;
   /**
@@ -253,6 +239,9 @@ export function CreateAgentDialog({
   const rescanRuntimes = useMachineStore((s) => s.rescanRuntimes);
   const [runtimesRescanning, setRuntimesRescanning] = useState(false);
   const createAgentFormRef = useRef<HTMLFormElement>(null);
+  // The person's edits to a card's proposed variables (they start as the card's).
+  const [proposedEnvVars, setProposedEnvVars] = useState(() => proposedEnvVarEntries(prefilledEnvVars));
+  const hasProposedEnvVars = prefilledEnvVars !== undefined && Object.keys(prefilledEnvVars).length > 0;
 
   // A fresh create starts with a suggested name (`adjective-noun`) instead of
   // an empty field; the dice button next to the label rolls another. The name
@@ -312,6 +301,7 @@ export function CreateAgentDialog({
     return {
       value: machine.id,
       label: machine.name + (machine.hostname ? ` (${machine.hostname})` : "") + (isOffline ? formatMessage({ id: "agent.create.offlineSuffix" }) : "") + daemonRequirementLabel,
+      ...(machine.description?.trim() ? { description: machine.description.trim() } : {}),
       disabled: isOffline || blockedByRequired || daemonTooOld,
     };
   }), [machines, prefilledMachineMode, prefilledMachineId, minimumDaemonVersion, formatMessage]);
@@ -325,6 +315,7 @@ export function CreateAgentDialog({
   const [hostedSelected, setHostedSelected] = useState(prefilledHosting === "antiproton");
   // With no computer connected, hosting is the only place the agent can run.
   const isHostedMode = hostedRuntimeProvider.available && (hostedSelected || machines.length === 0);
+  const selectedComputerNote = isHostedMode ? undefined : selectedMachine?.description?.trim() || undefined;
   const hostedModels = useHostedRuntimeModels("antiproton", isHostedMode);
   /** `undefined` until the creator picks; then an offered id, or `null` for the provider's default. */
   const [hostedModelPick, setHostedModelPick] = useState<string | null | undefined>(undefined);
@@ -379,7 +370,9 @@ export function CreateAgentDialog({
     setRuntime(value);
   }, []);
   const selectedRuntimeAdmission = runtimeAdmissionOptions.find((option) => option.runtimeId === runtime);
-  const [error, setError] = useState("");
+  // The banner's text, and whether it is the server's agent or seat limit (by its code, or an older Server's sentence).
+  const [createError, setCreateError] = useState<CreateError>(NO_CREATE_ERROR);
+  const error = createError.message;
   const [createdOnboardingAgent, setCreatedOnboardingAgent] = useState<{ id: string; name: string } | null>(null);
 
   const [submitting, setSubmitting] = useState(false);
@@ -451,7 +444,7 @@ export function CreateAgentDialog({
           value: runtimeInfo.id,
           label: formatRuntimeLabelWithStatus(runtimeInfo.id, formatMessage, option.admissionReason === "deprecated"),
           availabilitySuffix: formatRuntimeAvailabilitySuffix(runtimeAvailabilitySuffix(runtimeInfo, machineRuntimeIds), formatMessage),
-          ...runtimePickerGuidance(runtimeInfo.id, option.admissionReason === "deprecated", formatMessage),
+          ...runtimePickerGuidance(runtimeInfo.id, option.admissionReason === "deprecated", formatMessage, option.raftCapabilities),
           disabled: !option.canSelectInThisContext,
           capabilityStatus: option.capabilityStatus,
           selectable: option.canSelectInThisContext,
@@ -472,6 +465,11 @@ export function CreateAgentDialog({
     [selectedMachineId],
   );
   const runtimeComputerName = selectedMachine?.name ?? formatMessage({ id: "machine.runtimeAuth.thisComputer" });
+  const envVarsCopy = useSameComputerEnvVarCopySource({
+    machineId: selectedMachineId,
+    machineName: runtimeComputerName,
+    targetRuntimeId: runtime,
+  });
   const runtimePicker = groupRuntimePickerRows(runtimePickerRows, {
     showAll: showAllRuntimes,
     selectedValue: runtime,
@@ -550,12 +548,12 @@ export function CreateAgentDialog({
 
   const handleNameChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     setName(e.target.value);
-    if (error) setError("");
+    if (error) setCreateError(NO_CREATE_ERROR);
   }, [error]);
 
   const handleRandomName = useCallback(() => {
     setName((current) => suggestAgentName([current, ...takenAgentNames()]));
-    if (error) setError("");
+    if (error) setCreateError(NO_CREATE_ERROR);
   }, [error]);
 
   const handleDescriptionChange = useCallback((e: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -648,29 +646,27 @@ export function CreateAgentDialog({
     if (previewOnly) return;
     void loadBilling();
   }, [loadBilling, previewOnly]);
-  const fallbackAgentCapacity = getEffectiveLimits(plan).maxAgents;
-  const agentCapacity = billing?.capacity ?? { maxHumans: -1, maxAgents: fallbackAgentCapacity, maxUniversalSeats: -1 };
-  const agentUsageState = billing?.usage ?? getBillingUsage(0, agents.length);
-  const agentCapacityLimitState = getBillingCapacityLimitState(agentCapacity, agentUsageState, "agent");
-  const atLimit = agentCapacityLimitState.reached;
-  const limitLabel = getBillingCapacityLimitLabel("agent", agentCapacityLimitState.limitType);
+  // No billing (a member can't read it): no cap of ours, the server decides and its refusal shows (#triage:#614).
+  const agentCapacity = billing?.capacity ?? { maxHumans: -1, maxAgents: -1, maxUniversalSeats: -1 };
   // Pro seats (task #10, behind pro_seat_add): for an owner, the line under the title
   // says how many are taken, and they add seats in place instead of meeting a
   // disabled Create. Admins and members keep the notice until they can ask an owner.
   // Not in the onboarding shell: its own form and notice stay as they are.
   const seatAddEnabled = useServerFeatureFlag(PRO_SEAT_ADD_FEATURE_FLAG_KEY).enabled;
-  const seatCapacity = seatAddEnabled && billing?.capacity && billing.capacity.maxUniversalSeats !== -1 ? billing.capacity.maxUniversalSeats : null;
+  const { pricing, seatCapacity, usedTenths: seatUsedTenths, seatsShort } = agentCreateSeats(billing, seatAddEnabled);
+  const agentUsageState = billing?.usage ?? getBillingUsage(0, agents.length, pricing);
+  const agentCapacityLimitState = getBillingCapacityLimitState(agentCapacity, agentUsageState, "agent", pricing);
+  const atLimit = agentCapacityLimitState.reached;
+  const limitLabel = getBillingCapacityLimitLabel("agent", agentCapacityLimitState.limitType);
   // With the flag on, an owner adds seats here and anyone else asks an owner for
   // them (task #10); a member can't read billing, so only the refusal opens it.
   const seatsInPlace = seatAddEnabled && !onboarding;
   const asksOwner = !capabilities.manageBilling;
   const addsSeatsInPlace = seatCapacity !== null && seatsInPlace;
-  const seatUsedTenths = seatTenths(billing?.usage?.humans ?? 0, billing?.usage?.agents ?? 0);
-  const seatsShort = seatCapacity === null ? 0 : Math.max(0, Math.ceil((seatUsedTenths + 1) / PRO_AGENT_SEAT_BLOCK_SIZE) - seatCapacity);
-  const seatDescription = !addsSeatsInPlace ? undefined : formatMessage(
+  const seatDescription = !addsSeatsInPlace ? undefined : helperText(formatMessage(
     { id: seatsShort > 0 ? "agent.create.seatUsageFull" : "agent.create.seatUsage" },
     { used: formatNumber(seatsFromTenths(seatUsedTenths), { maximumFractionDigits: 1 }), seats: seatCapacity ?? 0, count: seatsShort },
-  );
+  ), { why: "consequence", about: "seat" });
   const [seatNeed, setSeatNeed] = useState<AddSeatsNeed | null>(null);
   /** A member's numbers, from the server's refusal (they can't read billing). */
   const [seatUsage, setSeatUsage] = useState<SeatUsage | null>(null);
@@ -679,7 +675,7 @@ export function CreateAgentDialog({
   const resumingAfterSeats = useRef(false);
   // The seat-limit paywall: the at-limit notice, or the server's capacity refusal.
   // An owner who adds seats in place meets it in AddSeatsDialog, which counts it.
-  usePaywallShown(((atLimit && !addsSeatsInPlace) || (Boolean(error) && isCapacityLimitError(error))) && "seat_limit_agent_create");
+  usePaywallShown(((atLimit && !addsSeatsInPlace) || createError.capacityLimit) && "seat_limit_agent_create");
   // Lock name/description ONLY for the onboarding flow. Action-card-driven
   // prefill leaves the fields editable so the human can adjust whatever
   // the agent suggested (per stdrc 2026-05-10 #proj-approval msg=2f20e3a2:
@@ -698,7 +694,7 @@ export function CreateAgentDialog({
    * of ours can reach. It is not a separate error to author: same reason code,
    * same `validation.name.required` copy as everywhere else.
    */
-  const nameValidationError = formatAgentNameValidationError(
+  const nameValidationError = formatNameValidationError(
     validateAgentNameReason(name),
     "agent.create.agentName",
     formatMessage,
@@ -757,7 +753,7 @@ export function CreateAgentDialog({
     const seatsJustAdded = resumingAfterSeats.current;
     resumingAfterSeats.current = false;
     e.preventDefault();
-    setError("");
+    setCreateError(NO_CREATE_ERROR);
     setSubmitting(true);
     // Mark the attempt BEFORE the early return, so the fields can speak even
     // though this handler stops here.
@@ -771,22 +767,22 @@ export function CreateAgentDialog({
       return;
     }
     if (!skipsComputer && !selectedMachineId) {
-      setError(formatMessage({ id: "agent.create.selectComputerError" }));
+      setCreateError(localCreateError(formatMessage({ id: "agent.create.selectComputerError" })));
       setSubmitting(false);
       return;
     }
     if (!skipsComputer && prefilledMachineMode === "required" && selectedMachineId !== prefilledMachineId) {
-      setError(formatMessage({ id: "agent.create.actionCardRequiresComputer" }));
+      setCreateError(localCreateError(formatMessage({ id: "agent.create.actionCardRequiresComputer" })));
       setSubmitting(false);
       return;
     }
     if (!skipsComputer && minimumDaemonVersion && !selectedMachineMeetsDaemonRequirement) {
-      setError(formatMessage({ id: "agent.create.minimumDaemonVersion" }, { version: minimumDaemonVersion }));
+      setCreateError(localCreateError(formatMessage({ id: "agent.create.minimumDaemonVersion" }, { version: minimumDaemonVersion })));
       setSubmitting(false);
       return;
     }
     if (!skipsComputer && !availableRuntimes.includes(runtime)) {
-      setError(formatMessage({ id: "agent.create.runtimeNotInstalled" }));
+      setCreateError(localCreateError(formatMessage({ id: "agent.create.runtimeNotInstalled" })));
       setSubmitting(false);
       return;
     }
@@ -801,7 +797,7 @@ export function CreateAgentDialog({
     // setup gate's `create_cindy`). Best-effort; no-op when nobody passes it.
     onSubmitStart?.();
     if (previewOnly) {
-      setError(formatMessage({ id: "agent.create.previewOnlyCindy" }));
+      setCreateError(localCreateError(formatMessage({ id: "agent.create.previewOnlyCindy" })));
       setCreatedOnboardingAgent({ id: "preview-cindy", name: "Cindy" });
       setSubmitting(false);
       return;
@@ -836,12 +832,15 @@ export function CreateAgentDialog({
         : await (() => {
             // Create stays disabled until the form is ready; never create without it.
             if (runtimeFormV2.status !== "ready" || !v2Values) throw new Error("runtime form not ready");
+            const formValues = runtimeFormV2Submission(runtimeFormV2.form, v2Values, runtimeFormV2.sources);
             return createAgent(name.trim(), {
               description: description.trim() || undefined,
               runtime,
               // The rendered form's protocol (2, or 3 for runtime_form.v3); same formValues.
               formDefinitionRef: { protocolVersion: runtimeFormV2.form.protocolVersion, runtimeId: runtime },
-              formValues: runtimeFormV2Submission(runtimeFormV2.form, v2Values, runtimeFormV2.sources),
+              formValues: hasProposedEnvVars
+                ? { ...formValues, envVars: proposedEnvVarsForSubmit(proposedEnvVars, formValues.envVars) }
+                : formValues,
               machineId: selectedMachineId,
               avatarUrl: `pixel:${avatarKey}`,
               onboarding,
@@ -862,7 +861,7 @@ export function CreateAgentDialog({
       }
       if (onboarding) {
         if (!currentServer) {
-          setError(formatMessage({ id: "agent.create.cindyNoActiveServer" }));
+          setCreateError(localCreateError(formatMessage({ id: "agent.create.cindyNoActiveServer" })));
           setCreatedOnboardingAgent(agent);
           setSubmitting(false);
           return;
@@ -870,7 +869,7 @@ export function CreateAgentDialog({
         try {
           const { data } = await api.post<ServerSetupProjection>(`/servers/${currentServer.id}/setup-transition`, { action: "complete" });
           if (data.surface !== "complete") {
-            setError(formatMessage({ id: "agent.create.cindySetupIncomplete" }));
+            setCreateError(localCreateError(formatMessage({ id: "agent.create.cindySetupIncomplete" })));
             setCreatedOnboardingAgent(agent);
             setSubmitting(false);
             return;
@@ -879,7 +878,7 @@ export function CreateAgentDialog({
           useServerStore.getState().applyServerPatch({ id: currentServer.id, officialOnboardingAgentId: agent.id });
           onOnboardingComplete?.();
         } catch (completeError: unknown) {
-          setError(onboardingCompleteErrorMessage(formatMessage, completeError));
+          setCreateError(localCreateError(onboardingCompleteErrorMessage(formatMessage, completeError)));
           setCreatedOnboardingAgent(agent);
           setSubmitting(false);
           return;
@@ -937,7 +936,10 @@ export function CreateAgentDialog({
         }
         setV2ServerErrors(fieldErrors);
       }
-      setError(axiosErr.response?.data?.error || formatMessage({ id: "agent.create.failedCreate" }));
+      const refusalSentence = axiosErr.response?.data?.error;
+      setCreateError(refusalSentence
+        ? { message: refusalSentence, capacityLimit: isCapacityLimitRefusal(axiosErr.response?.data) }
+        : localCreateError(formatMessage({ id: "agent.create.failedCreate" })));
       setSubmitting(false);
       // Funnel hook: dialog-driven `execute_fail`. The dialog stays open
       // so the user can retry; we record the funnel event regardless.
@@ -947,7 +949,8 @@ export function CreateAgentDialog({
   function openAddSeats(usage: SeatUsage | null = null) {
     const agentName = name.trim();
     const seats = usage?.seats ?? seatCapacity ?? 0;
-    const short = usage ? Math.max(1, Math.ceil((seatTenths(usage.humans, usage.agents) + 1) / PRO_AGENT_SEAT_BLOCK_SIZE) - usage.seats) : Math.max(1, seatsShort);
+    // Seats refuse an agent only where agents take seats (seat_v1); an older server's refusal doesn't say.
+    const short = usage ? Math.max(1, refusedAgentSeatsShort(seatTenths(usage.humans, usage.agents, usage.pricing ?? "seat_v1"), usage.seats)) : Math.max(1, seatsShort);
     setSeatUsage(usage);
     setSeatNeed({
       tenths: 1,
@@ -1000,8 +1003,6 @@ export function CreateAgentDialog({
             <CloseButton
               type="button"
               onClick={onClose}
-
-
               className={`shrink-0 ${ICON_SM_END_PULL}`}
               aria-label={formatMessage({ id: "common.close" })}
             >
@@ -1036,7 +1037,7 @@ export function CreateAgentDialog({
               {atLimit && (
                 <Banner status="warning" className="mb-4">
                   <BannerDescription>
-                    {formatMessage(
+                    {helperText(formatMessage(
                       { id: "agent.create.capacityReached" },
                       {
                         limitLabel,
@@ -1053,15 +1054,14 @@ export function CreateAgentDialog({
                           </TextLink>
                         ),
                       },
-                    )}
+                    ), { why: "recovery", about: "agent limit" })}
                   </BannerDescription>
                 </Banner>
               )}
               {error && !atLimit && (
                 <Banner status="warning" className="mb-4">
-                  <BannerDescription>
-                    {error}
-                  </BannerDescription>
+                  {/* A refusal is a status: the banner's title. */}
+                  <BannerTitle>{error}</BannerTitle>
                 </Banner>
               )}
 
@@ -1074,7 +1074,7 @@ export function CreateAgentDialog({
                 <Banner status="info" data-testid="create-cindy-needs-computer">
                   <BannerTitle>{formatMessage({ id: needsCindy.title })}</BannerTitle>
                   <BannerDescription>
-                    {formatMessage({ id: needsCindy.description })}
+                    {helperText(formatMessage({ id: needsCindy.description }), { why: "recovery", about: "computer" })}
                   </BannerDescription>
                   {/* The action button is `default`, not `accent`. I had used accent to
                       match the dialog shell's equivalent action; @cindyz ruled default
@@ -1110,6 +1110,7 @@ export function CreateAgentDialog({
                   reserveRuntimeMessage={false}
                   runtimesRescanning={runtimesRescanning}
                   onRescanRuntimes={selectedMachineId ? handleRescanRuntimes : undefined}
+                  envVarsCopy={envVarsCopy}
                 />
               </div>
               )}
@@ -1144,7 +1145,7 @@ export function CreateAgentDialog({
               ) : null}
             </ScrollArea>
           </div>
-          <footer className="flex shrink-0 flex-col-reverse gap-3 border-t border-line-seam px-5 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-9">
+          <footer className={`flex shrink-0 flex-col-reverse gap-3 border-t border-line-seam px-5 py-3 sm:px-9 ${onboarding ? "md:flex-row md:items-center md:justify-between" : "sm:flex-row sm:items-center sm:justify-between"}`}>
             {onboarding ? (
               <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
                 <SetupSessionFooter disabled={submitting} showServerSettings />
@@ -1164,7 +1165,7 @@ export function CreateAgentDialog({
               disabled={createDisabled || submitting}
               variant="accent"
               size="lg"
-              className="w-full sm:w-auto"
+              className={onboarding ? "w-full md:w-auto" : "w-full sm:w-auto"}
             >
               {submitting
                 ? (createdOnboardingAgent
@@ -1186,11 +1187,11 @@ export function CreateAgentDialog({
   // them is not on this screen. Ask for the computer instead (stdrc, 2026-07-13).
   if (!isExternalMode && machines.length === 0 && !hostedRuntimeProvider.available) {
     return (
-      <DialogCard title={dialogTitle} onClose={onClose} testId="create-agent-needs-computer">
+      <DialogCard title={dialogTitle} onClose={onClose} finalFocus={finalFocus} testId="create-agent-needs-computer">
         <Banner status="info">
           <BannerTitle>{formatMessage({ id: needsAgent.title })}</BannerTitle>
           <BannerDescription>
-            {formatMessage({ id: needsAgent.description })}
+            {helperText(formatMessage({ id: needsAgent.description }), { why: "recovery", about: "computer" })}
           </BannerDescription>
         </Banner>
 
@@ -1213,7 +1214,7 @@ export function CreateAgentDialog({
 
   return (
     <>
-      <DialogCard title={dialogTitle} description={seatDescription} onClose={onClose} testId="create-agent-dialog" narrow="sheet">
+      <DialogCard title={dialogTitle} description={seatDescription} onClose={onClose} finalFocus={finalFocus} testId="create-agent-dialog" narrow="sheet">
         {/* `stack-y-1` (4px) since 2026-09-03 (@cindyz): StableField already
             reserves a message row under every field, so the gap between fields
             is paying for space the row has already bought. The reasoning for
@@ -1267,7 +1268,7 @@ export function CreateAgentDialog({
           {atLimit && !addsSeatsInPlace && (
             <Banner status="warning">
               <BannerDescription>
-                {formatMessage(
+                {helperText(formatMessage(
                   { id: "agent.create.capacityReached" },
                   {
                     limitLabel,
@@ -1284,30 +1285,34 @@ export function CreateAgentDialog({
                       </TextLink>
                     ),
                   },
-                )}
+                ), { why: "recovery", about: "agent limit" })}
               </BannerDescription>
             </Banner>
           )}
           {error && !atLimit && (
             <Banner status="warning">
-              <BannerDescription>
-                {error}
-                {isCapacityLimitError(error) && (
-                  <>
-                    {" "}
-                    <TextLink
-                      variant="strong"
-                      onClick={handleUpgradeToBilling}
-                    >
-                      {formatMessage({ id: "agent.create.viewPlans" })}
-                    </TextLink>
-                  </>
-                )}
-              </BannerDescription>
+              {/* A capacity refusal says how to get past it (View plans: recovery); any other is a status, the title. */}
+              {createError.capacityLimit ? (
+                <BannerDescription>
+                  {helperText(
+                    <>
+                      {error}{" "}
+                      <TextLink variant="strong" onClick={handleUpgradeToBilling}>{formatMessage({ id: "agent.create.viewPlans" })}</TextLink>
+                    </>,
+                    { why: "recovery", about: "agent limit" },
+                  )}
+                </BannerDescription>
+              ) : (
+                <BannerTitle>{error}</BannerTitle>
+              )}
             </Banner>
           )}
           {!isExternalMode && (
-            <StableField label={formatMessage({ id: "agent.create.computer" })} required>
+            <StableField
+              label={formatMessage({ id: "agent.create.computer" })}
+              required
+              hint={selectedComputerNote ? <ComputerNoteHint note={selectedComputerNote} /> : undefined}
+            >
               {/* The zero-computer case never reaches here: it is answered above, with the
                   action that fixes it, instead of a grey box stating the problem. */}
               {(
@@ -1323,7 +1328,7 @@ export function CreateAgentDialog({
                   </FieldSelectTrigger>
                   <SelectContent>
                     <SelectList>
-                      {renderSelectItems(computerOptions)}
+                      <SelectOptionItems options={computerOptions} />
                     </SelectList>
                   </SelectContent>
                 </Select>
@@ -1457,7 +1462,13 @@ export function CreateAgentDialog({
               runtimeListAction={runtimeListAction}
               upgradeServerId={currentServer?.id}
               upgradeMachineId={selectedMachineId}
+              upgradeRuntimeVersion={selectedMachine?.runtimeVersions?.[runtime] ?? null}
+              upgradeCanManage={runtimeAuthVisible}
+              envVarsCopy={envVarsCopy}
             />
+            {hasProposedEnvVars && (
+              <ProposedEnvVarsField proposal={proposedEnvVars} onChange={setProposedEnvVars} proposer={prefilledEnvVarsProposer} />
+            )}
             </>
           )}
 

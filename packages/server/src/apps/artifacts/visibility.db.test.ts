@@ -253,10 +253,10 @@ const SEEN_BY: Record<ItemName, readonly ActorName[]> = {
   deletedPublic: [],
   deletedServer: [],
   orphanByMember: ["owner", "admin", "memberOut"],
-  orphanByAgent: ["owner", "admin", "memberIn", "agentIn"],
+  orphanByAgent: ["owner", "admin", "agentIn"],
   orphanByGuest: ["owner", "admin"],
   orphanClearedByMember: ["owner", "admin", "memberOut"],
-  orphanClearedByAgent: ["owner", "admin", "memberIn", "agentIn"],
+  orphanClearedByAgent: ["owner", "admin", "agentIn"],
   orphanClearedByGuest: ["owner", "admin"],
   orphanClearedDeleted: [],
   orphanClearedOfPeer: ["outsider"],
@@ -368,9 +368,9 @@ test("a hard-deleted home channel: the delete goes through, its Artifacts become
   const [memberOrphan, agentOrphan] = [await reread(byMember), await reread(byAgent)];
   assert.equal(memberOrphan.homeKind, "conversation");
   assert.equal(memberOrphan.homeChannelId, null);
-  // The author, the author agent's manager (memberIn created agentIn), the owner and the admin; a guest never, even its author's channel-mate.
+  // The author, the owner and the admin (a plain agent has no human manager; a guest never, even its author's channel-mate).
   assert.deepEqual(await seenBy(memberOrphan), ["admin", "memberOut", "owner"]);
-  assert.deepEqual(await seenBy(agentOrphan), ["admin", "agentIn", "memberIn", "owner"]);
+  assert.deepEqual(await seenBy(agentOrphan), ["admin", "agentIn", "owner"]);
   for (const name of all) {
     const listed = await getDb().select({ id: artifactItems.id }).from(artifactItems).where(await visibleArtifactsSql(world.actors[name]));
     assert.ok(!listed.some((row) => row.id === byMember.id || row.id === byAgent.id), `${name}: an orphan is never listed`);
@@ -410,7 +410,7 @@ test("canViewArtifacts runs a fixed number of queries however many items there a
     assert.equal(large.queries, small.queries, `${actorName}: ${small.queries} queries for ${few.length} items, ${large.queries} for ${many.length}`);
   }
   const memberIn = await canViewArtifacts(world.actors.memberIn, many);
-  assert.equal(memberIn.filter(Boolean).length, many.length - many.length / 8, "fixture: memberIn sees all but the deleted items (orphans via its agent)");
+  assert.equal(memberIn.filter(Boolean).length, (many.length * 5) / 8, "fixture: memberIn sees the 5 non-deleted, non-orphan items");
   const memberPeer = await canViewArtifacts(world.actors.memberPeer, many);
   assert.equal(memberPeer.filter(Boolean).length, many.length / 4, "fixture: memberPeer sees the public and the joint items");
 });
@@ -617,8 +617,11 @@ for (const leaving of ["disconnects", "deletes its projection", "closes the join
     const peerId = asServerId(peer.id);
     const authorAgent = await createAgent(host.id, `ajl-agent-${label()}`, { runtime: "claude", model: "sonnet", creatorType: "user", creatorId: manager.id });
     const peerAgent = await createAgent(peer.id, `ajl-peer-${label()}`, { runtime: "claude", model: "sonnet" });
-    const joint = await seedJointChannel({ name: `art-joint-${label()}`, serverIds: [host.id, peer.id], createdByUserId: owner.id });
-    const [hostProjection, peerProjection] = joint.projections as [typeof joint.canonical, typeof joint.canonical];
+    // A host never disconnects its own copy (JointHostDisconnectError): to
+    // disconnect, the publisher's server is a participant of the peer's joint.
+    const publisherHosts = leaving !== "disconnects";
+    const joint = await seedJointChannel({ name: `art-joint-${label()}`, serverIds: publisherHosts ? [host.id, peer.id] : [peer.id, host.id], createdByUserId: publisherHosts ? owner.id : peerOwner.id });
+    const [hostProjection, peerProjection] = (publisherHosts ? joint.projections : [...joint.projections].reverse()) as [typeof joint.canonical, typeof joint.canonical];
     for (const human of [owner, admin, author, manager, other]) await addHuman(hostProjection.id, human.id);
     await addAgent(hostProjection.id, authorAgent.id);
     await addHuman(peerProjection.id, peerMember.id);
@@ -658,7 +661,7 @@ for (const leaving of ["disconnects", "deletes its projection", "closes the join
     else await db.execute(sql`UPDATE joint_channels SET status = 'closed' WHERE id = ${joint.jointChannelId}`);
 
     assert.deepEqual(await answers(items.byMember), { byId: ["admin", "author", "owner"], listed: [] }, "a member's Artifact");
-    assert.deepEqual(await answers(items.byAgent), { byId: ["admin", "authorAgent", "manager", "owner"], listed: [] }, "an agent's Artifact");
+    assert.deepEqual(await answers(items.byAgent), { byId: ["admin", "authorAgent", "owner"], listed: [] }, "a plain agent's Artifact (its creator is not its manager)");
   });
 }
 

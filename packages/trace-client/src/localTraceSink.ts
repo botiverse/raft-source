@@ -1,7 +1,7 @@
 import { appendFileSync, closeSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, statSync, truncateSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { createHmac, randomBytes } from "node:crypto";
 import path from "node:path";
-import { errorCodeOf } from "@botiverse/raft-shared";
+import { errorCodeOf, scrubRuntimeErrorText } from "@botiverse/raft-shared";
 import type { CompletedTraceSpan, TraceAttributes, TraceEvent, TraceLogEvent, TraceSink } from "@botiverse/raft-shared";
 
 const DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024;
@@ -388,6 +388,8 @@ const DIAGNOSTIC_ERROR_ATTRS = new Set([
   "runtime_error_message_length_bucket",
   "runtime_error_message_truncated",
   "runtime_error_message_excerpt",
+  "stderr_excerpt",
+  "credential_invalid_source",
   "original_message",
 ]);
 
@@ -1005,7 +1007,10 @@ function sanitizeAttrs(attrs: TraceAttributes | undefined, hooks?: SanitizeHooks
       continue;
     }
     if (isDiagnosticErrorAttr(key)) {
-      sanitized[key] = sanitizeDiagnosticErrorValue(key, value);
+      const sanitizedErrorValue = sanitizeDiagnosticErrorValue(key, value);
+      if (sanitizedErrorValue !== "") {
+        sanitized[key] = sanitizedErrorValue;
+      }
       continue;
     }
     if (SESSION_ID_KEYS.has(key)) {
@@ -1063,7 +1068,23 @@ function sanitizeValue(value: unknown): unknown {
   return String(value);
 }
 
+const MAX_TRACE_STDERR_EXCERPT_CHARS = 1024;
+const MAX_TRACE_STDERR_SCRUB_INPUT_CHARS = 4096;
+
+function boundStderrScrubInput(raw: string): string {
+  if (raw.length <= MAX_TRACE_STDERR_SCRUB_INPUT_CHARS) return raw;
+  let end = MAX_TRACE_STDERR_SCRUB_INPUT_CHARS;
+  while (end > 0 && !/\s/.test(raw[end - 1]!)) end -= 1;
+  return end > 0 ? raw.slice(0, end) : raw.slice(0, MAX_TRACE_STDERR_SCRUB_INPUT_CHARS);
+}
+
 function sanitizeDiagnosticErrorValue(key: string, value: unknown): unknown {
+  if (key === "stderr_excerpt" && typeof value === "string") {
+    const scrubbed = scrubRuntimeErrorText(boundStderrScrubInput(value)).trim();
+    return scrubbed.length > MAX_TRACE_STDERR_EXCERPT_CHARS
+      ? scrubbed.slice(0, MAX_TRACE_STDERR_EXCERPT_CHARS)
+      : scrubbed;
+  }
   if (key !== "original_message" || typeof value !== "string") return sanitizeValue(value);
   const normalized = value
     .replace(/sk_(?:agent|machine|computer)_[A-Za-z0-9_-]+/g, "sk_[redacted]")

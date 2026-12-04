@@ -52,11 +52,13 @@ test("reuse candidates: free sessions only (no connection), younger than the max
     ["s"],
   );
   assert.deepEqual(reuseCandidates([], NOW, POOL_OPTIONS), []);
+  assert.deepEqual(reuseCandidates([{ sessionId: "unknown-age" }], NOW, POOL_OPTIONS), []);
 });
 
 test("keep after a check: only a healthy one with no context of its own open, a young session, others busy, fewer than the idle cap waiting", () => {
   const base = { healthy: true, ownContextsOpen: 0, sessionId: "me", startedAt: NOW - 60_000, now: NOW };
-  const busyOther = [session("me", { connectionId: "mine" }), session("other", { connectionId: "c" })];
+  // Occupancy is known even when Browser Run omits the start time.
+  const busyOther = [session("me", { connectionId: "mine" }), { sessionId: "other", connectionId: "c" }];
   assert.equal(keepAfterCheck({ ...base, sessions: busyOther }, POOL_OPTIONS), true);
   // A lone check keeps nothing warm: no other session busy.
   assert.equal(keepAfterCheck({ ...base, sessions: [session("me", { connectionId: "mine" }), session("idle")] }, POOL_OPTIONS), false);
@@ -66,7 +68,7 @@ test("keep after a check: only a healthy one with no context of its own open, a 
   assert.equal(keepAfterCheck({ ...base, sessions: null }, POOL_OPTIONS), false);
   assert.equal(keepAfterCheck({ ...base, startedAt: NOW - POOL_MAX_AGE_MS, sessions: busyOther }, POOL_OPTIONS), false);
   // The idle cap: POOL_IDLE_MAX already waiting, so this one closes.
-  const idle = Array.from({ length: POOL_IDLE_MAX }, (_, at) => session(`idle${at}`));
+  const idle = Array.from({ length: POOL_IDLE_MAX }, (_, at) => ({ sessionId: `idle${at}` }));
   assert.equal(keepAfterCheck({ ...base, sessions: [...busyOther, ...idle.slice(1)] }, POOL_OPTIONS), true);
   assert.equal(keepAfterCheck({ ...base, sessions: [...busyOther, ...idle] }, POOL_OPTIONS), false);
 });

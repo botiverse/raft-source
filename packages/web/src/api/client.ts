@@ -15,6 +15,7 @@ import { emitAuthTraceAndFlushBeforeUnload } from "../utils/webAuthTrace";
 import {
   attachWebHttpClientTrace,
   continueWebHttpClientTrace,
+  markWebHttpBootVia,
   finishWebHttpClientTrace,
 } from "../utils/webHttpClientTrace";
 import { bootServerWait, readBootFetch, takeBootFetch } from "../boot/bootPrefetch";
@@ -26,6 +27,8 @@ import { forgetDrafts } from "../store/draftStorage";
 import { noteAccountDeletionPendingFrom } from "../store/accountDeletionPending";
 import { redirectForSsoRequired } from "../utils/ssoSignIn";
 import { noteWriteSent, noteWriteSettled } from "../utils/inFlightWrites";
+import { authTokenSync } from "../utils/authTokenSync";
+import { notifyRootServerSignedOut } from "../host/serverViews";
 
 const api = axios.create({
   baseURL: RUNTIME_API_BASE,
@@ -49,8 +52,13 @@ const bootPrefetchAdapter: AxiosAdapter = async (config) => {
   const waiting = taken ? null : bootServerWait(url, headers, config.signal);
   const early = taken ?? (waiting ? await waiting : null);
   const answer = early ? await readBootFetch(early) : null;
-  if (!early || !answer || config.signal?.aborted || (config.validateStatus && !config.validateStatus(answer.status))) return toNetwork();
-  continueWebHttpClientTrace(config, early.h.traceparent, early.t);
+  if (!early || !answer || config.signal?.aborted || (config.validateStatus && !config.validateStatus(answer.status))) {
+    // Proxy on: main's answer not taken = direct_fallback (the proxy's failure rate); the script's own
+    // direct send not taken stays direct (the app's request is direct too).
+    if (early?.v) markWebHttpBootVia(config, early.v === "main" ? "direct_fallback" : "direct");
+    return toNetwork();
+  }
+  continueWebHttpClientTrace(config, early.h.traceparent, early.t, early.v === "main" ? "desktop_main" : early.v === "direct" ? "direct" : undefined);
   return {
     data: answer.data,
     status: answer.status,
@@ -72,9 +80,10 @@ const CONFIGLESS_REQUEST = { _retry: true };
 // any synchronous update made in the same input handler, so a read sent at a
 // click (conversationPrefetch, openThread) left only after the view rendered.
 // So it reads the token and the server at the api.* call itself: logout's
-// api.post (before its storage is cleared) carries the old token and server
-// header, which is harmless (/auth/logout reads only the body's refresh
-// token). And the request is already sent when the call returns: aborting its
+// api.post (before its storage is cleared) carries the current access token
+// and server header, which lets POST /api/auth/logout fall back to the Bearer
+// token to revoke the same session family if the body refresh token is absent
+// or unrecognized. And the request is already sent when the call returns: aborting its
 // signal in the same tick cancels it in flight, it no longer keeps it unsent.
 api.interceptors.request.use((config) => {
   const token = localStorage.getItem("slock_access_token");
@@ -86,7 +95,10 @@ api.interceptors.request.use((config) => {
   // on a server other than the current one) keeps it. `false` sends none (a
   // route that reads no server, e.g. a public Artifact's; axios drops a false
   // header). Naming nothing (undefined, or a caller's null or empty id) gets
-  // the current server.
+  // the current server. Read here, at the api.* call (this interceptor is
+  // synchronous): a server switch after the call doesn't move the request, and
+  // the 401 retry below resends the header it was made with (#triage:#664;
+  // tests/apiClientServerHeader.test.ts).
   const named = config.headers["X-Server-Id"];
   const serverId = useServerStore.getState().current?.id;
   if (named !== false && !named && serverId) {
@@ -118,6 +130,8 @@ export async function clearAuthAndRedirect() {
     forgetDrafts(localTableSession());
     localStorage.removeItem("slock_access_token");
     localStorage.removeItem("slock_refresh_token");
+    authTokenSync.publishCleared();
+    notifyRootServerSignedOut();
     // Task #164: the saved unread counts and Activity rows belong to the
     // session that just ended (401, refresh refused), not to whoever signs in next.
     clearAllLastCounts();

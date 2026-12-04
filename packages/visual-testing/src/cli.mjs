@@ -1144,6 +1144,8 @@ function diffPair(flags, pair) {
         entry.note = "File-level comparison only; PNG metrics require PNG inputs.";
       }
     }
+    const componentDiff = compareComponentBoxes(baseline, current, visualCase.id, Number(visualCase.tolerance?.layoutDp) || 1);
+    if (componentDiff) entry.componentDiff = componentDiff;
     results.push(entry);
   }
   ensureDir(path.join(resultRoot, "diff"));
@@ -1160,6 +1162,93 @@ function diffPair(flags, pair) {
     summary: summarize(results),
   });
   console.log(`diff: ${baseline} vs ${current}, ${results.length} cases`);
+}
+
+// Component-level comparison: each provider may export `<case>.components.json`,
+// the named boxes inside its capture in dp (web: data-testid, else raft-ui
+// data-slot; App: testTag and raftSlot). Boxes pair by name, then top-to-bottom
+// order; a pair is reported when x, y, width or height differ by more than the
+// case's layoutDp tolerance. Names only one side exported are listed so the
+// missing tag can be added.
+const componentDiffRowLimit = 120;
+const componentDiffNameLimit = 120;
+
+function readComponentBoxes(provider, caseId) {
+  const file = path.join(resultRoot, provider, `${caseId}.components.json`);
+  if (!fs.existsSync(file)) return null;
+  try {
+    const list = readJson(file)?.components;
+    return Array.isArray(list) ? list.filter((box) => box && typeof box.name === "string" && box.name) : null;
+  } catch {
+    return null;
+  }
+}
+
+function groupComponentBoxes(boxes) {
+  const groups = new Map();
+  const add = (name, box) => {
+    if (!groups.has(name)) groups.set(name, []);
+    groups.get(name).push(box);
+  };
+  for (const box of boxes) {
+    add(box.name, box);
+    // A web box is named by its data-testid; it is also filed under its raft-ui
+    // data-slot, as the App exports a tagged design-system component under both
+    // its testTag and its slot name.
+    if (typeof box.slot === "string" && box.slot && box.slot !== box.name) add(box.slot, box);
+  }
+  for (const list of groups.values()) {
+    list.sort((a, b) => Math.round(Number(a.y) || 0) - Math.round(Number(b.y) || 0) || Math.round(Number(a.x) || 0) - Math.round(Number(b.x) || 0));
+  }
+  return groups;
+}
+
+function compareComponentBoxes(left, right, caseId, toleranceDp = 1) {
+  const leftBoxes = readComponentBoxes(left, caseId);
+  const rightBoxes = readComponentBoxes(right, caseId);
+  if (!leftBoxes || !rightBoxes) return null;
+  const leftGroups = groupComponentBoxes(leftBoxes);
+  const rightGroups = groupComponentBoxes(rightBoxes);
+  const round1 = (value) => Math.round((Number(value) || 0) * 10) / 10;
+  const box = (value) => ({ x: round1(value.x), y: round1(value.y), width: round1(value.width), height: round1(value.height) });
+  const rows = [];
+  const countMismatch = [];
+  let pairedBoxes = 0;
+  for (const [name, lefts] of leftGroups) {
+    const rights = rightGroups.get(name);
+    if (!rights) continue;
+    if (lefts.length !== rights.length) countMismatch.push({ name, left: lefts.length, right: rights.length });
+    const count = Math.min(lefts.length, rights.length);
+    for (let index = 0; index < count; index += 1) {
+      pairedBoxes += 1;
+      const l = box(lefts[index]);
+      const r = box(rights[index]);
+      const delta = { x: round1(r.x - l.x), y: round1(r.y - l.y), width: round1(r.width - l.width), height: round1(r.height - l.height) };
+      if (!Object.values(delta).some((value) => Math.abs(value) > toleranceDp)) continue;
+      const label = lefts.length > 1 || rights.length > 1 ? `${name}[${index}]` : name;
+      rows.push({ name: label, left: l, right: r, delta });
+    }
+  }
+  // Height first: a text box's width follows its words on the web and often fills the row in the
+  // App, so a height that differs says more than a width that does.
+  rows.sort((a, b) => Math.abs(b.delta.height) - Math.abs(a.delta.height) || Math.abs(b.delta.width) - Math.abs(a.delta.width) || a.left.y - b.left.y);
+  const leftOnly = [...leftGroups.keys()].filter((name) => !rightGroups.has(name)).sort();
+  const rightOnly = [...rightGroups.keys()].filter((name) => !leftGroups.has(name)).sort();
+  return {
+    unit: "dp",
+    toleranceDp,
+    leftBoxes: leftBoxes.length,
+    rightBoxes: rightBoxes.length,
+    pairedNames: [...leftGroups.keys()].filter((name) => rightGroups.has(name)).length,
+    pairedBoxes,
+    differing: rows.length,
+    rows: rows.slice(0, componentDiffRowLimit),
+    countMismatch: countMismatch.slice(0, componentDiffNameLimit),
+    leftOnly: leftOnly.slice(0, componentDiffNameLimit),
+    leftOnlyCount: leftOnly.length,
+    rightOnly: rightOnly.slice(0, componentDiffNameLimit),
+    rightOnlyCount: rightOnly.length,
+  };
 }
 
 // Resolves the pass/basic-pass thresholds for one case of one pair. Keyed by
@@ -2273,6 +2362,7 @@ function siteHomePairCaseEntry(pair, result) {
   if (metrics) entry.metrics = metrics;
   const analysis = siteHomeAnalysis(result.analysis || null);
   if (analysis) entry.analysis = analysis;
+  if (result.componentDiff) entry.componentDiff = result.componentDiff;
   return entry;
 }
 
@@ -3262,7 +3352,7 @@ function emitKotlinObject(name, value, indent) {
 }
 
 function renderFixtureDataKotlin(fixtureData) {
-  const body = ["server", "humans", "agents", "machines", "latestVersions", "channels", "locale", "times", "registerForm", "messages", "files", "homeChannelList"]
+  const body = ["server", "humans", "agents", "machines", "latestVersions", "channels", "locale", "times", "registerForm", "messages", "files", "homeChannelList", "wideShell"]
     .filter((key) => fixtureData[key] !== undefined)
     .map((key) => emitKotlinObject(key, fixtureData[key], 1))
     .join("\n\n");
@@ -3280,28 +3370,65 @@ ${body}
 `;
 }
 
+// Response bodies both sides of a case load: the web through the Playwright route stubs and store
+// priming, the app through the parsers it reads the real responses with. The JSON goes over as is.
+const fixtureWireFiles = [
+  ["ACTIVITY_RESULTS", "activityResultsFixture.json", "GET /channels/inbox"],
+  ["SAVED_MESSAGES", "savedMessagesFixture.json", "GET /channels/saved"],
+  ["SEARCH_RESULTS", "searchResultsFixture.json", "GET /messages/search"],
+  ["TASKS", "tasksFixture.json", "GET /tasks/server"],
+];
+
+function kotlinRawString(text) {
+  if (text.includes('"""')) throw new Error("a fixture body must not contain three double quotes in a row");
+  return `"""${text.replaceAll("$", "${'$'}")}"""`;
+}
+
+function renderFixtureWireKotlin() {
+  const bodies = fixtureWireFiles.map(([name, file, route]) => {
+    const { comment: _comment, ...body } = readJson(path.join(sharedVisualRoot, file));
+    return `    /** ${route}: ${file}. */\n    val ${name}: String = ${kotlinRawString(JSON.stringify(body, null, 2))}`;
+  });
+  return `package build.raft.app
+
+// GENERATED FILE - DO NOT EDIT.
+// Source of truth: packages/visual-testing/shared/*Fixture.json in the React repo.
+// Regenerate: slock-visual generate-fixture-data --android-repo-dir /path/to/mobile
+// The response bodies the web captures load. Visual fixture pages read them with the parsers the app
+// reads the real responses with, so both sides render the same rows.
+object VisualFixtureWire {
+${bodies.join("\n\n")}
+}
+`;
+}
+
 function generateFixtureData(flags) {
-  const fixtureData = readJson(fixtureDataPath);
-  const rendered = renderFixtureDataKotlin(fixtureData);
   const outPath = flags.out
     ? path.resolve(String(flags.out))
     // src/visualFixtureData: compiled into commonMain for the gated visual pages and into
     // commonTest otherwise, so JVM unit tests can render fixtures from it too.
     : path.join(defaultAndroidRepoRoot, "compose", "shared", "src", "visualFixtureData", "kotlin", "build", "raft", "app", "VisualFixtureData.kt");
+  const outputs = [
+    [outPath, renderFixtureDataKotlin(readJson(fixtureDataPath))],
+    [path.join(path.dirname(outPath), "VisualFixtureWire.kt"), renderFixtureWireKotlin()],
+  ];
   if (flags.check) {
-    const existing = fs.existsSync(outPath) ? fs.readFileSync(outPath, "utf8") : null;
-    if (existing === rendered) {
-      console.log(`generate-fixture-data: ${outPath} is up to date`);
-      return;
+    const problems = outputs.flatMap(([file, rendered]) => {
+      const existing = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
+      if (existing === rendered) return [];
+      return [`${file} ${existing === null ? "is missing" : "has drifted from its source JSON"}`];
+    });
+    if (problems.length > 0) {
+      throw new Error(`generate-fixture-data: ${problems.join("; ")}. Regenerate with slock-visual generate-fixture-data.`);
     }
-    throw new Error(
-      `generate-fixture-data: ${outPath} ${existing === null ? "is missing" : "has drifted from fixtureData.json"}. ` +
-        "Regenerate with slock-visual generate-fixture-data.",
-    );
+    for (const [file] of outputs) console.log(`generate-fixture-data: ${file} is up to date`);
+    return;
   }
   ensureDir(path.dirname(outPath));
-  fs.writeFileSync(outPath, rendered);
-  console.log(`generate-fixture-data: wrote ${outPath}`);
+  for (const [file, rendered] of outputs) {
+    fs.writeFileSync(file, rendered);
+    console.log(`generate-fixture-data: wrote ${file}`);
+  }
 }
 
 function usage() {

@@ -75,6 +75,7 @@ import {
   asArtifactId,
   isArtifactFramedKind,
   isWellFormedArtifactFilePath,
+  replaceForbiddenArtifactFilePathChars,
   type ArtifactKind,
   type ArtifactPublicFrame,
   type ArtifactPublicLinks,
@@ -336,8 +337,8 @@ function sizeLabel(bytes: number): string {
   return `${value < 10 ? value.toFixed(1) : Math.round(value)} ${unit}`;
 }
 
-/** A path as a Markdown link's text: its brackets and backslashes escaped. */
-const linkText = (path: string): string => path.replace(/[\\[\]]/g, (c) => `\\${c}`);
+/** A path as a Markdown link's text: forbidden path chars replaced, brackets and backslashes escaped. */
+const linkText = (path: string): string => replaceForbiddenArtifactFilePathChars(path).replace(/[\\[\]]/g, (c) => `\\${c}`);
 
 /**
  * The `index.md` document: the header; `## Files`, every file of the version

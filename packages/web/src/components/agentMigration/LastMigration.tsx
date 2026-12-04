@@ -1,12 +1,18 @@
 import { useCallback, useId, useState } from "react";
 import { useIntl } from "react-intl";
-import { ChevronDown, ChevronRight } from "lucide-react";
+import { ChevronDown, ChevronRight, X } from "lucide-react";
 import { DescriptionDetails, DescriptionItem, DescriptionList, DescriptionTerm, ListRowGroup, TextLink } from "@botiverse/raft-ui";
 import type { ReactNode } from "react";
+import api from "../../api/client";
 import { useAppNavigate } from "../../hooks/useAppNavigate";
+import Banner from "../ui/Banner";
+import CloseButton from "../ui/CloseButton";
 import { useProfileStore } from "../../store/profileStore";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
 import type { Machine } from "../../store/machineStore";
+import { migrationErrorPresentation } from "./errors";
+import type { MigrationErrorPresentation } from "./errors";
+import { MigrationErrorContent } from "./MigrationErrorContent";
 import { lastMigrationFacts } from "./presentation";
 import type { AgentMigrationNotice } from "./realtime";
 import { MigrationProgressPanel } from "./MigrationProgressPanel";
@@ -15,11 +21,17 @@ import { MigrationRetryComparisonItems, MigrationRetryNote } from "./MigrationRe
 import { isAgentMigrationRetry } from "./retryComparison";
 import { isFailedMigrationState, isHostedMigration } from "./state";
 
+function migrationErrorCode(error: unknown): string | undefined {
+  return (error as { response?: { data?: { code?: string } } } | null)?.response?.data?.code;
+}
+
 /**
  * The last move between computers, inside the migration section between its
  * description and buttons. Folded it is one line (Last migration: from → to ·
  * who · when · outcome); the whole line toggles the details. A failure opens
- * by default because the user has to read why before trying again.
+ * by default because the user has to read why before trying again. A failure
+ * can also be closed (×): the section then reads as if there were no last
+ * migration; the migration log keeps it.
  */
 export function LastMigration({
   notice,
@@ -49,16 +61,42 @@ export function LastMigration({
       ? <ComputerLink machineId={machineId} label={label} testId={testId} />
       : label;
   const initiatedBy = notice.initiatedBy;
+  const canDismiss = failed && !notice.dismissedAt;
+  const [dismissing, setDismissing] = useState(false);
+  const [dismissError, setDismissError] = useState<MigrationErrorPresentation | null>(null);
+  // The ref and revision this card shows go with the request, so a stale click
+  // cannot close a newer migration; on any refusal re-read what is current.
+  const dismiss = useCallback(async () => {
+    setDismissing(true);
+    setDismissError(null);
+    try {
+      await api.post(`/agents/${notice.agentId}/migration/dismiss`, {
+        migrationRef: notice.migrationRef,
+        expectedRevision: notice.revision,
+      });
+    } catch (err: unknown) {
+      const e = err as { response?: { data?: { error?: string } }; message?: string } | null;
+      setDismissError(migrationErrorPresentation({
+        code: migrationErrorCode(err),
+        rawMessage: e?.response?.data?.error ?? e?.message,
+        context: "status",
+      }, formatMessage));
+    } finally {
+      setDismissing(false);
+    }
+    await onRefresh();
+  }, [formatMessage, notice.agentId, notice.migrationRef, notice.revision, onRefresh]);
 
   return (
     <div className="mt-3" data-testid="agent-last-migration-section">
+      <div className="flex items-start gap-1">
       {/* One row is the toggle: chevron, label, summary (the DS collapsible group pattern). */}
       <button
         type="button"
         aria-expanded={open}
         aria-controls={detailsId}
         onClick={() => setOpen((value) => !value)}
-        className="flex w-full items-start gap-1.5 text-left text-caption text-foreground-muted"
+        className="flex min-w-0 flex-1 items-start gap-1.5 text-left text-caption text-foreground-muted"
         data-testid="agent-last-migration-toggle"
       >
         <Chevron className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
@@ -87,6 +125,28 @@ export function LastMigration({
           </span>
         </span>
       </button>
+      {canDismiss ? (
+        // The quiet × of a dismissible notice (CloseButton, DS IconButton), at the row's end: a row action, 28px
+        // (icon-sm) with a 44px hit area. -my-1 keeps it from making the row taller than its first line (the 18px
+        // chevron) and centres it on the chevron; -me-1 brings its 16px glyph to 2px inside the row's end.
+        <CloseButton
+          size="icon-sm"
+          className="-my-1 -me-1 shrink-0"
+          onClick={dismiss}
+          disabled={dismissing}
+          aria-busy={dismissing}
+          aria-label={formatMessage({ id: "agent.migration.dismissFailed" })}
+          data-testid="agent-last-migration-dismiss"
+        >
+          <X aria-hidden="true" />
+        </CloseButton>
+      ) : null}
+      </div>
+      {dismissError ? (
+        <Banner intent="warning" density="sm" className="mt-3" data-testid="agent-last-migration-dismiss-error">
+          <MigrationErrorContent presentation={dismissError} />
+        </Banner>
+      ) : null}
       {open ? (
         // The DS inset group (as "Agents they created" uses) holds the details,
         // so steps and banner read as this row's, not the section's.

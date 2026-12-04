@@ -1,12 +1,15 @@
 // The rail's navigation tabs (search, chat, activity, …) in the person's own
-// order. Drag one to reorder; the order is saved on the account, one order for
-// every server. Built like the workspace strip's reordering: a drag starts only
-// past a short distance (a click still opens the tab), neighbours slide aside,
-// vertical axis only and clamped to the rail, Esc cancels, and keyboard
-// reordering (Space to pick up, arrows to move, Space to drop; Enter opens).
+// order: the rail of v1.38.3, drawn while rail_places_v0 is off for the server
+// (or still loading; RailPlacesNav otherwise). Drag one to reorder; the order
+// is saved on the account, one order for every server (users.rail_tab_order),
+// never in the person's places on a server, which stay as they are. Built
+// like the workspace strip's reordering: a drag starts only past a short
+// distance (a click still opens the tab), neighbours slide aside, vertical
+// axis only and clamped to the rail, Esc cancels, and keyboard reordering
+// (Space to pick up, arrows to move, Space to drop; Enter opens).
 
 import { useCallback, useMemo, useRef } from "react";
-import type { HTMLAttributes, MouseEvent, ReactNode } from "react";
+import type { MouseEvent } from "react";
 import { useIntl } from "react-intl";
 import {
   DndContext,
@@ -23,6 +26,9 @@ import { CSS } from "@dnd-kit/utilities";
 import { normalizeRailTabOrder } from "@botiverse/raft-shared";
 import type { RailTabId } from "@botiverse/raft-shared";
 import { useAuthStore } from "../../store/authStore";
+import { BuiltInButton } from "./RailPlacesNav";
+import type { RailBuiltInTab, RailTabDragProps } from "./RailPlacesNav";
+import { LONG_PRESS_OWNER_PROPS } from "../../lib/longPressOwner";
 
 const DND_MODIFIERS = [restrictToVerticalAxis, restrictToParentElement];
 // Space picks up / drops, Esc cancels; Enter stays "open this tab" — dnd-kit's
@@ -34,28 +40,10 @@ const KEYBOARD_SENSOR_OPTIONS = {
 const POINTER_SENSOR_OPTIONS = { activationConstraint: { distance: 6 } };
 
 type DragId = { id: unknown };
+type GuardClick = (onClick: (event: MouseEvent) => void) => (event: MouseEvent) => void;
 
-/** dnd-kit's attributes and listeners, without the props a rail tab button
- *  sets itself. */
-type RailTabDragProps = Omit<
-  HTMLAttributes<HTMLButtonElement>,
-  "children" | "onClick" | "onDoubleClick" | "aria-label" | "aria-haspopup" | "aria-expanded" | "aria-pressed" | "aria-roledescription"
->;
-
-export type RailTabDrag = {
-  /** dnd-kit's attributes and listeners, for the tab's button. */
-  dragProps: RailTabDragProps;
-  /** Wraps the tab's click so the click that ends a drag does not open it. */
-  guardClick: (onClick: (event: MouseEvent) => void) => (event: MouseEvent) => void;
-};
-
-export type RailTab = {
-  id: RailTabId;
-  label: string;
-  render: (drag: RailTabDrag) => ReactNode;
-};
-
-export function SortableRailTabs({ tabs }: { tabs: readonly RailTab[] }) {
+/** The tabs this person can see, in no particular order: laid out in the account's saved order. */
+export function SortableRailTabs({ tabs }: { tabs: readonly RailBuiltInTab[] }) {
   const { formatMessage } = useIntl();
   const savedOrder = useAuthStore((s) => s.user?.railTabOrder ?? null);
   const updateRailTabOrder = useAuthStore((s) => s.updateRailTabOrder);
@@ -93,7 +81,7 @@ export function SortableRailTabs({ tabs }: { tabs: readonly RailTab[] }) {
     if (from < 0 || to < 0) return;
     void updateRailTabOrder(arrayMove(fullOrder, from, to));
   }, [finishDrag, fullOrder, updateRailTabOrder]);
-  const guardClick = useCallback((onClick: (event: MouseEvent) => void) => (event: MouseEvent) => {
+  const guardClick = useCallback<GuardClick>((onClick) => (event) => {
     if (dragging.current || justDragged.current) return;
     onClick(event);
   }, []);
@@ -136,7 +124,7 @@ export function SortableRailTabs({ tabs }: { tabs: readonly RailTab[] }) {
   );
 }
 
-function SortableRailTab({ tab, guardClick }: { tab: RailTab; guardClick: RailTabDrag["guardClick"] }) {
+function SortableRailTab({ tab, guardClick }: { tab: RailBuiltInTab; guardClick: GuardClick }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: tab.id });
   const dragProps = useMemo<RailTabDragProps>(() => {
     // dnd-kit's attributes carry `aria-pressed` (undefined unless mid-drag).
@@ -157,13 +145,15 @@ function SortableRailTab({ tab, guardClick }: { tab: RailTab; guardClick: RailTa
   // The tab's own content, kept while only the transform changes: dnd-kit renders the dragged tab on every pointer
   // move and each tab on every change of the tab under it; the button underneath renders only when its tab or the
   // drag's props change.
-  const content = useMemo(() => tab.render({ dragProps, guardClick }), [dragProps, guardClick, tab]);
+  const content = useMemo(() => <BuiltInButton tab={tab} dragProps={dragProps} guardClick={guardClick} />, [dragProps, guardClick, tab]);
   return (
     <div
       ref={setNodeRef}
       style={style}
       className={`relative flex justify-center ${isDragging ? "z-raised" : ""}`}
       data-rail-tab-id={tab.id}
+      // A hold here arms the drag: the tab's tooltip leaves it alone (DS Tooltip › Touch screens).
+      {...LONG_PRESS_OWNER_PROPS}
     >
       {content}
     </div>

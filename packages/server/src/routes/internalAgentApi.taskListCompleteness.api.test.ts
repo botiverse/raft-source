@@ -12,8 +12,6 @@ import { createServer } from "../services/serverService";
 import * as taskService from "../services/taskService";
 import { createApiTest } from "../test/integration/apiTest";
 import { fixturePasswordHash, tokenForHuman } from "../test/integration/credentials";
-import { TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
-import * as featureFlagService from "../services/featureFlagService";
 
 const test = createApiTest();
 const statuses = ["todo", "in_progress", "in_review", "done", "closed"] as const;
@@ -125,35 +123,6 @@ test("later enrichment and projection errors cannot become a complete channel re
     const res = await fetch(`${app.baseUrl}/internal/agent-api/tasks/view?${new URLSearchParams({ channel: f.ref, task_number: "1" })}`, { headers: { Authorization: `Bearer ${f.apiKey}` } });
     assert.equal(res.status, 500, await res.clone().text());
   } finally { view.mockRestore(); }
-});
-
-test("a failed task-conversation flag read after the task query is an error, not a complete projection", async ({ app }) => {
-  const f = await setup();
-  await seedRows(f, 1);
-  const originalList = taskService.listTasks;
-  let listed = false;
-  const list = vi.spyOn(taskService, "listTasks").mockImplementation(async (...args) => {
-    const rows = await originalList(...args);
-    listed = true;
-    return rows;
-  });
-  const originalEvaluate = featureFlagService.evaluateFeatureFlag;
-  let injected = false;
-  const flag = vi.spyOn(featureFlagService, "evaluateFeatureFlag").mockImplementation(async (...args) => {
-    if (listed && args[0].key === TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY) {
-      injected = true;
-      throw new Error("task conversation flag fixture failure");
-    }
-    return originalEvaluate(...args);
-  });
-  try {
-    const res = await agentList(app.baseUrl, f.apiKey, f.ref);
-    assert.equal(injected, true, "the flag failed after the task query completed");
-    assert.equal(res.status, 500, await res.clone().text());
-    const body = await res.json() as { tasks?: unknown; pagination?: unknown };
-    assert.equal(body.tasks, undefined);
-    assert.equal(body.pagination, undefined);
-  } finally { list.mockRestore(); flag.mockRestore(); }
 });
 
 test("a failed amendment provenance read cannot be returned as a complete board", async ({ app }) => {

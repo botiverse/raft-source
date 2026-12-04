@@ -247,6 +247,7 @@ test("v3 conformance (#wg-runtime-form:#31): Codex mutually-exclusive fastMode a
       optionsByValue: {},
     },
     speed: readJson(spec.sources.speed!),
+    codexAccess: readJson(spec.sources.codexAccess!),
   };
   for (const item of spec.cases) {
     const parsed = parseRuntimeFormV2(item.editing ? { ...baseFormJson, values: item.storedValues } : baseFormJson)!;

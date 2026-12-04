@@ -10,7 +10,7 @@ import { useAuthStore } from "../../store/authStore";
 import { useServerStore } from "../../store/serverStore";
 import { useChannelStore } from "../../store/channelStore";
 import { findLoungeAgentId, findStoredChannel } from "../../store/storedChannel";
-import { loungeAgentDisplayName } from "../../components/agent/agentLounge";
+import { loungeTitleFromAgents } from "../../components/agent/agentLounge";
 import { useAgentStore } from "../../store/agentStore";
 import { useMachineStore } from "../../store/machineStore";
 import { useThreadStore } from "../../store/threadStore";
@@ -109,6 +109,7 @@ export function MessageSearchPage({ activateResultsInChat = false, overlayChrome
   const channels = useChannelStore((s) => s.channels);
   const dmChannels = useChannelStore((s) => s.dmChannels);
   const loungeChannels = useChannelStore((s) => s.loungeChannels);
+  const dmlessLounges = useChannelStore((s) => s.dmlessLounges);
   const members = useServerStore((s) => s.members);
   const serverPublicPageLive = useServerStore((s) => s.current?.publicPageLive === true);
   const serverPlan = useServerStore((s) => (s.billing?.plan || s.current?.plan || "free") as ServerPlan);
@@ -572,16 +573,15 @@ export function MessageSearchPage({ activateResultsInChat = false, overlayChrome
     if (scope?.kind === "dm" || dm) {
       return `@${dm?.peerDisplayName || dm?.peerName || dm?.name || formatMessage({ id: "search.channel" })}`;
     }
-    const lists = { channels, dmChannels, loungeChannels };
+    const lists = { channels, dmChannels, loungeChannels, dmlessLounges };
     const channel = findStoredChannel(lists, homeConversationId);
     // A scope in an agent's Lounge names the Lounge, as its header does.
     const loungeAgentId = findLoungeAgentId(lists, homeConversationId);
     if (loungeAgentId) {
-      const name = loungeAgentDisplayName(agents.find((agent) => agent.id === loungeAgentId), channel?.name ?? "");
-      return formatMessage({ id: "agent.lounge.title" }, { name });
+      return loungeTitleFromAgents(formatMessage, loungeAgentId, agents);
     }
     return `#${channel?.name ?? formatMessage({ id: "search.channel" })}`;
-  }, [agents, channels, dmChannels, formatMessage, homeConversationId, loungeChannels, scope?.kind]);
+  }, [agents, channels, dmChannels, dmlessLounges, formatMessage, homeConversationId, loungeChannels, scope?.kind]);
   const searchPlaceholder = overlayChrome
     ? formatMessage({ id: "search.overlay.placeholder" })
     : scope && scopeConversation

@@ -28,7 +28,8 @@ export function useEarlierPasskey() {
     try {
       started = await start(rp);
     } catch (err) {
-      if (rp && getApiErrorResponse(err)?.code === "passkey_rp_unavailable") setEarlier(null);
+      // refusal-ok: a 404 to a start for one RP is that RP gone (passkey_rp_unavailable only names it).
+      if (rp && getApiErrorResponse(err)?.status === 404) setEarlier(null);
       throw err;
     }
     try {

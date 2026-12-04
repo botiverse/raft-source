@@ -366,7 +366,7 @@ test.describe("mobile back from cold-start deep URL", () => {
     await expect(page).toHaveURL(
       new RegExp(`/s/${seedState.server.slug}/tasks\\?creator=${encodeURIComponent(creator)}$`),
     );
-    await expect(page.getByRole("heading", { name: "Tasks" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Tasks", exact: true })).toBeVisible();
     await expect(page.getByTestId("thread-mobile-back")).toHaveCount(0);
   });
 

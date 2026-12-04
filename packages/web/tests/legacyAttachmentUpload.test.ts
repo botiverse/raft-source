@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import axios from "axios";
 import { vi } from "vitest";
 
 import { AttachmentUploadClientError, AttachmentUploadTimeoutError } from "../src/utils/directAttachmentUpload";
+import type { UploadPhaseTimings } from "../src/utils/directAttachmentUpload";
 import {
   LEGACY_ATTACHMENT_UPLOAD_IDLE_TIMEOUT_MS,
   LEGACY_ATTACHMENT_UPLOAD_RESPONSE_TIMEOUT_MS,
+  postLegacyAttachment,
   uploadLegacyAttachmentWithIdleTimeout,
 } from "../src/utils/legacyAttachmentUpload";
 
@@ -172,4 +175,88 @@ test("a success arriving after the response deadline is not used", async () => {
     result,
     (error: unknown) => error instanceof AttachmentUploadTimeoutError && error.phase === "response",
   );
+});
+
+test("the legacy POST records sending the body and waiting for the server's answer (#triage:#560)", async () => {
+  vi.useFakeTimers({ now: 2_000_000 });
+  try {
+    const timings: UploadPhaseTimings = { prepareMs: 12 };
+    const file = Object.assign(new Blob([new Uint8Array(8)], { type: "image/jpeg" }), { name: "p.jpg", lastModified: 0 }) as File;
+    const uploaded = await postLegacyAttachment({
+      api: {
+        post: (async (_url: string, _body: unknown, config: { onUploadProgress: (event: unknown) => void }) => {
+          vi.setSystemTime(Date.now() + 5_000);
+          config.onUploadProgress({ loaded: 8, total: 8 });
+          vi.setSystemTime(Date.now() + 1_200);
+          return { data: { attachments: [{ id: "a-1", thumbnailUrl: null }] } };
+        }) as never,
+      },
+      channelId: "channel-1",
+      file,
+      timings,
+      onProgress: () => undefined,
+    });
+    assert.equal(uploaded.id, "a-1");
+    assert.deepEqual(timings, { prepareMs: 12, requestBodyMs: 5_000, responseWaitMs: 1_200 });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a legacy POST answered with an HTTP error still records the wait, and a resent body is timed afresh", async () => {
+  vi.useFakeTimers({ now: 3_000_000 });
+  try {
+    const file = Object.assign(new Blob([new Uint8Array(8)], { type: "image/jpeg" }), { name: "p.jpg", lastModified: 0 }) as File;
+    const failed: UploadPhaseTimings = {};
+    await assert.rejects(postLegacyAttachment({
+      api: {
+        post: (async (_url: string, _body: unknown, config: { onUploadProgress: (event: unknown) => void }) => {
+          vi.setSystemTime(Date.now() + 2_000);
+          config.onUploadProgress({ loaded: 8, total: 8 });
+          vi.setSystemTime(Date.now() + 90_000);
+          throw new axios.AxiosError("HTTP 500", "ERR_BAD_RESPONSE", undefined, null, { status: 500 } as never);
+        }) as never,
+      },
+      channelId: "channel-1",
+      file,
+      timings: failed,
+      onProgress: () => undefined,
+    }));
+    assert.deepEqual(failed, { requestBodyMs: 2_000, responseWaitMs: 90_000 });
+
+    // As api/client.ts does after a 401: refresh the token, send the same request again.
+    // Real axios, so the per-send hook runs as it does in the app; a small body
+    // reports one progress event at full size on each send.
+    const resent: UploadPhaseTimings = {};
+    const progress: number[] = [];
+    let sends = 0;
+    const client = axios.create({
+      adapter: async (config) => {
+        sends += 1;
+        vi.setSystemTime(Date.now() + (sends === 1 ? 1_000 : 4_000));
+        config.onUploadProgress?.({ loaded: 8, total: 8, bytes: 8, lengthComputable: true } as never);
+        vi.setSystemTime(Date.now() + (sends === 1 ? 600 : 300));
+        if (sends === 1) {
+          throw new axios.AxiosError("expired", "ERR_BAD_REQUEST", config, null, { status: 401, statusText: "", headers: {}, config, data: {} });
+        }
+        return { status: 200, statusText: "OK", headers: {}, config, data: { attachments: [{ id: "a-2", thumbnailUrl: null }] } };
+      },
+    });
+    client.interceptors.response.use(undefined, async (error) => {
+      vi.setSystemTime(Date.now() + 2_000); // the token refresh
+      return client(error.config);
+    });
+    await postLegacyAttachment({
+      api: client,
+      channelId: "channel-1",
+      file,
+      timings: resent,
+      onProgress: (value) => progress.push(value),
+    });
+    assert.equal(sends, 2);
+    assert.deepEqual(resent, { requestBodyMs: 4_000, responseWaitMs: 300 });
+    assert.deepEqual(progress, [99, 99], "the resend moves the progress bar again");
+  } finally {
+    vi.useRealTimers();
+  }
 });

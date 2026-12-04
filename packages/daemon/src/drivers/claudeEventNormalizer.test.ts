@@ -707,14 +707,14 @@ test("6b: assistant text with subagent lineage carries the marker", () => {
     type: "assistant",
     parent_tool_use_id: "toolu_outer_agent_2",
     subagent_type: "Plan",
-    message: { role: "assistant", content: [{ type: "text", text: "subagent thought" }] },
+    message: { role: "assistant", model: "claude-haiku-4-5-20251001", content: [{ type: "text", text: "subagent thought" }] },
   }));
 
   assert.deepEqual(events, [
     {
       kind: "text",
       text: "subagent thought",
-      subagent: { parentToolUseId: "toolu_outer_agent_2", subagentType: "Plan", phase: "active" },
+      subagent: { parentToolUseId: "toolu_outer_agent_2", subagentType: "Plan", model: "claude-haiku-4-5-20251001", phase: "active" },
     },
   ]);
 });
@@ -767,6 +767,10 @@ test("a task's task_type says whether it is a sub-agent; a command task's later 
   assert.equal((normalizer.normalizeLine(JSON.stringify({ type: "system", subtype: "task_started", task_id: "old" }))[0] as any).taskKind, undefined);
   assert.equal((normalizer.normalizeLine(JSON.stringify({ type: "system", subtype: "task_started", task_id: "w1", task_type: "local_workflow" }))[0] as any).taskKind, "other");
   assert.equal((normalizer.normalizeLine(JSON.stringify({ type: "system", subtype: "task_started", task_id: "tm1", task_type: "in_process_teammate" }))[0] as any).taskKind, "agent");
+  // #oar-raft:#67: remote MCP tasks carry taskKind "mcp_task" across progress and terminal notification.
+  assert.equal((normalizer.normalizeLine(JSON.stringify({ type: "system", subtype: "task_started", task_id: "mcp1", task_type: "mcp_task" }))[0] as any).taskKind, "mcp_task");
+  assert.equal((normalizer.normalizeLine(JSON.stringify({ type: "system", subtype: "task_progress", task_id: "mcp1" }))[0] as any).taskKind, "mcp_task");
+  assert.equal((normalizer.normalizeLine(JSON.stringify({ type: "system", subtype: "task_notification", task_id: "mcp1", status: "completed" }))[0] as any).taskKind, "mcp_task");
 });
 
 test("6b: system task_progress and task_notification map to bounded phases", () => {
@@ -863,7 +867,8 @@ test("task #379: an assistant message with the SDK error field is an error, not 
       message: QUOTA_TEXT,
       nativeReasonPresent: true,
       reasonProvenance: "runtime_error_event",
-      providerLimit: { kind: "quota_exhausted" },
+      // #proj-runtime:#102: the text names the model's own window.
+      providerLimit: { kind: "quota_exhausted", modelWindow: "Fable" },
       // The typed code, for the error's trace class (RateLimitError).
       providerError: { codes: ["rate_limit"] },
     },
@@ -1385,4 +1390,302 @@ test("#68: verification_required from live stream-json and from session JSONL is
   const providerText = "API Error: Your account can't receive replies from Claude right now. You can find the next step in the Anthropic Verification Portal: https://evil.example/verify";
   assert.equal(credentialProblemCodeOf(providerText), null);
   assert.equal(credentialInvalidReasonOf(providerText), null);
+});
+
+test("#triage:#484: defers input-too-large assistant errors during compaction and drops them on compact_boundary recovery", () => {
+  const local = new ClaudeEventNormalizer();
+  assert.deepEqual(local.normalizeLine(JSON.stringify({
+    type: "system",
+    subtype: "status",
+    status: "compacting",
+    session_id: "session-compact-recover",
+  })), [{ kind: "compaction_started" }]);
+
+  // Transient SDK-marked prompt-too-long while Claude retries compaction.
+  assert.equal(local.normalizeLine(JSON.stringify({
+    type: "assistant",
+    error: "invalid_request",
+    api_error_status: 400,
+    is_api_error_message: true,
+    session_id: "session-compact-recover",
+    message: { content: [{ type: "text", text: "Prompt is too long" }] },
+  })).length, 0);
+
+  // Also defer raw API Error 400 prompt-too-long text without top-level `error`.
+  assert.equal(local.normalizeLine(JSON.stringify({
+    type: "assistant",
+    session_id: "session-compact-recover",
+    message: { content: [{ type: "text", text: "API Error: 400 prompt is too long: 213462 tokens > 200000 maximum" }] },
+  })).length, 0);
+
+  // Compaction succeeds -> deferred error is discarded.
+  assert.deepEqual(local.normalizeLine(JSON.stringify({
+    type: "system",
+    subtype: "compact_boundary",
+    session_id: "session-compact-recover",
+    compact_metadata: { trigger: "auto", pre_tokens: 195_000, post_tokens: 32_000 },
+  })), [{ kind: "compaction_finished", contextBeforeTokens: 195_000, contextAfterTokens: 32_000 }]);
+
+  // Turn finishes normally with zero errors.
+  assert.deepEqual(local.normalizeLine(JSON.stringify({
+    type: "assistant",
+    session_id: "session-compact-recover",
+    message: { content: [{ type: "text", text: "Recovered after compaction." }] },
+  })), [{ kind: "text", text: "Recovered after compaction." }]);
+  const resultEvents = local.normalizeLine(JSON.stringify({
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    session_id: "session-compact-recover",
+  }));
+  assert.equal(resultEvents.filter((event) => event.kind === "error").length, 0);
+  assert.deepEqual(resultEvents, [{ kind: "turn_end", sessionId: "session-compact-recover" }]);
+});
+
+test("#triage:#484: flushes deferred compaction input-too-large error once when compaction fails at result", () => {
+  for (const resultPayload of [
+    { type: "result", subtype: "success", is_error: true, result: "Prompt is too long", session_id: "session-compact-fail" },
+    { type: "result", subtype: "error_during_execution", is_error: true, errors: ["Execution failed"], session_id: "session-compact-fail" },
+  ]) {
+    const local = new ClaudeEventNormalizer();
+    local.normalizeLine(JSON.stringify({ type: "system", subtype: "status", status: "compacting", session_id: "session-compact-fail" }));
+    assert.equal(local.normalizeLine(JSON.stringify({
+      type: "assistant",
+      error: "invalid_request",
+      api_error_status: 400,
+      is_api_error_message: true,
+      session_id: "session-compact-fail",
+      message: { content: [{ type: "text", text: "Prompt is too long" }] },
+    })).length, 0);
+
+    const events = local.normalizeLine(JSON.stringify(resultPayload));
+    assert.deepEqual(events, [
+      {
+        kind: "error",
+        message: "Prompt is too long",
+        nativeReasonPresent: true,
+        reasonProvenance: "runtime_error_event",
+        providerError: { codes: ["invalid_request"], httpStatus: 400 },
+      },
+      { kind: "turn_end", sessionId: "session-compact-fail" },
+    ]);
+  }
+});
+
+test("#triage:#484: non-input-too-large errors during compaction and prompt-too-long after compact_boundary emit immediately", () => {
+  // Non-input-too-large error during compaction is never deferred.
+  const overloaded = new ClaudeEventNormalizer();
+  overloaded.normalizeLine(JSON.stringify({ type: "system", subtype: "status", status: "compacting", session_id: "s-1" }));
+  assert.deepEqual(overloaded.normalizeLine(JSON.stringify({
+    type: "assistant",
+    error: "overloaded",
+    api_error_status: 529,
+    is_api_error_message: true,
+    session_id: "s-1",
+    message: { content: [{ type: "text", text: "API Error: Overloaded" }] },
+  })), [{
+    kind: "error",
+    message: "API Error: Overloaded",
+    nativeReasonPresent: true,
+    reasonProvenance: "runtime_error_event",
+    providerError: { codes: ["overloaded"], httpStatus: 529 },
+  }]);
+
+  // Prompt-too-long AFTER compact_boundary still emits immediately (so repeated post-compaction failures trip the fence).
+  const postBoundary = new ClaudeEventNormalizer();
+  postBoundary.normalizeLine(JSON.stringify({ type: "system", subtype: "status", status: "compacting", session_id: "s-2" }));
+  postBoundary.normalizeLine(JSON.stringify({ type: "system", subtype: "compact_boundary", session_id: "s-2" }));
+  assert.deepEqual(postBoundary.normalizeLine(JSON.stringify({
+    type: "assistant",
+    error: "invalid_request",
+    is_api_error_message: true,
+    session_id: "s-2",
+    message: { content: [{ type: "text", text: "Prompt is too long" }] },
+  })), [{
+    kind: "error",
+    message: "Prompt is too long",
+    nativeReasonPresent: true,
+    reasonProvenance: "runtime_error_event",
+    providerError: { codes: ["invalid_request"] },
+  }]);
+
+  // Interrupt during compaction drops any deferred error cleanly.
+  const interrupted = new ClaudeEventNormalizer();
+  interrupted.normalizeLine(JSON.stringify({ type: "system", subtype: "status", status: "compacting", session_id: "s-3" }));
+  assert.equal(interrupted.normalizeLine(JSON.stringify({
+    type: "assistant",
+    error: "invalid_request",
+    is_api_error_message: true,
+    session_id: "s-3",
+    message: { content: [{ type: "text", text: "Prompt is too long" }] },
+  })).length, 0);
+  interrupted.noteInterruptRequested();
+  assert.deepEqual(interrupted.normalizeLine(JSON.stringify({
+    type: "result",
+    subtype: "error_during_execution",
+    is_error: true,
+    session_id: "s-3",
+  })), [{ kind: "turn_end", sessionId: "s-3", interrupted: true }]);
+
+  // Session switch resets open compaction state so a new session's prompt-too-long is not deferred.
+  const switched = new ClaudeEventNormalizer();
+  switched.normalizeLine(JSON.stringify({ type: "system", subtype: "status", status: "compacting", session_id: "s-old" }));
+  assert.deepEqual(switched.normalizeLine(JSON.stringify({
+    type: "assistant",
+    error: "invalid_request",
+    is_api_error_message: true,
+    session_id: "s-new",
+    message: { content: [{ type: "text", text: "Prompt is too long" }] },
+  })), [{
+    kind: "error",
+    message: "Prompt is too long",
+    nativeReasonPresent: true,
+    reasonProvenance: "runtime_error_event",
+    providerError: { codes: ["invalid_request"] },
+  }]);
+});
+
+test("#triage:#484: deferred compaction boundary cases (result precedence, earlier turn error, subagent isolation, normal output, status null)", () => {
+  // 1. Distinct usage_limit_reached on result is not shadowed by a stale deferred compaction error.
+  const quotaResetsAtSec = Math.floor(BEFORE_WEEKLY_RESET_MS / 1000) + 3600;
+  const quotaResult = new ClaudeEventNormalizer(() => BEFORE_WEEKLY_RESET_MS);
+  quotaResult.normalizeLine(JSON.stringify({ type: "system", subtype: "status", status: "compacting", session_id: "s-quota" }));
+  assert.equal(quotaResult.normalizeLine(JSON.stringify({
+    type: "assistant",
+    error: "invalid_request",
+    api_error_status: 400,
+    is_api_error_message: true,
+    session_id: "s-quota",
+    message: { content: [{ type: "text", text: "input length and `max_tokens` exceed context limit: 205000 > 200000" }] },
+  })).length, 0);
+  const quotaEvents = quotaResult.normalizeLine(JSON.stringify({
+    type: "result",
+    subtype: "success",
+    is_error: true,
+    api_error: "usage_limit_reached",
+    api_error_status: 429,
+    api_error_params: { rate_limit_info: { status: "rejected", resetsAt: quotaResetsAtSec, rateLimitType: "seven_day" } },
+    result: "You've hit your weekly limit",
+    session_id: "s-quota",
+  }));
+  const quotaError = quotaEvents.find((event) => event.kind === "error");
+  assert.ok(quotaError && quotaError.kind === "error");
+  assert.equal(quotaError.message, "You've hit your weekly limit");
+  assert.equal(quotaError.providerLimit?.kind, "quota_exhausted");
+
+  // 2. An earlier transient sdkError in the same turn does not suppress flushing a later unrecovered compaction error.
+  const earlierError = new ClaudeEventNormalizer();
+  assert.equal(earlierError.normalizeLine(JSON.stringify({
+    type: "assistant",
+    error: "overloaded",
+    api_error_status: 529,
+    is_api_error_message: true,
+    session_id: "s-earlier",
+    message: { content: [{ type: "text", text: "API Error: Overloaded" }] },
+  })).length, 1);
+  earlierError.normalizeLine(JSON.stringify({ type: "system", subtype: "status", status: "compacting", session_id: "s-earlier" }));
+  assert.equal(earlierError.normalizeLine(JSON.stringify({
+    type: "assistant",
+    error: "invalid_request",
+    api_error_status: 400,
+    is_api_error_message: true,
+    session_id: "s-earlier",
+    message: { content: [{ type: "text", text: "Prompt is too long" }] },
+  })).length, 0);
+  assert.deepEqual(earlierError.normalizeLine(JSON.stringify({
+    type: "result",
+    subtype: "success",
+    is_error: true,
+    result: "Prompt is too long",
+    session_id: "s-earlier",
+  })), [
+    {
+      kind: "error",
+      message: "Prompt is too long",
+      nativeReasonPresent: true,
+      reasonProvenance: "runtime_error_event",
+      providerError: { codes: ["invalid_request"], httpStatus: 400 },
+    },
+    { kind: "turn_end", sessionId: "s-earlier" },
+  ]);
+
+  // 3. Subagent compact_boundary/assistant rows and status: null do not clear main-agent compaction or deferred error.
+  const subagentIsolated = new ClaudeEventNormalizer();
+  subagentIsolated.normalizeLine(JSON.stringify({ type: "system", subtype: "status", status: "compacting", session_id: "s-sub" }));
+  assert.equal(subagentIsolated.normalizeLine(JSON.stringify({
+    type: "assistant",
+    error: "invalid_request",
+    api_error_status: 400,
+    is_api_error_message: true,
+    session_id: "s-sub",
+    message: { content: [{ type: "text", text: "Prompt is too long" }] },
+  })).length, 0);
+  subagentIsolated.normalizeLine(JSON.stringify({ type: "system", subtype: "status", status: null, session_id: "s-sub" }));
+  subagentIsolated.normalizeLine(JSON.stringify({ type: "system", subtype: "compact_boundary", parent_tool_use_id: "toolu_sub_1", session_id: "s-sub" }));
+  subagentIsolated.normalizeLine(JSON.stringify({
+    type: "assistant",
+    parent_tool_use_id: "toolu_sub_1",
+    session_id: "s-sub",
+    message: { content: [{ type: "text", text: "subagent output" }] },
+  }));
+  const subEvents = subagentIsolated.normalizeLine(JSON.stringify({
+    type: "result",
+    subtype: "error_during_execution",
+    is_error: true,
+    errors: ["Execution failed"],
+    session_id: "s-sub",
+  }));
+  assert.equal(subEvents.filter((event) => event.kind === "error").length, 1);
+  assert.equal(subEvents[0]?.kind === "error" ? subEvents[0].message : null, "Prompt is too long");
+
+  // 4. Normal main-agent output without compact_boundary clears both compacting and deferred error, so a later prompt-too-long emits immediately.
+  const normalResumed = new ClaudeEventNormalizer();
+  normalResumed.normalizeLine(JSON.stringify({ type: "system", subtype: "status", status: "compacting", session_id: "s-norm" }));
+  assert.equal(normalResumed.normalizeLine(JSON.stringify({
+    type: "assistant",
+    error: "invalid_request",
+    is_api_error_message: true,
+    session_id: "s-norm",
+    message: { content: [{ type: "text", text: "Prompt is too long" }] },
+  })).length, 0);
+  normalResumed.normalizeLine(JSON.stringify({
+    type: "assistant",
+    session_id: "s-norm",
+    message: { content: [{ type: "text", text: "Continuing normally." }] },
+  }));
+  assert.deepEqual(normalResumed.normalizeLine(JSON.stringify({
+    type: "assistant",
+    error: "invalid_request",
+    is_api_error_message: true,
+    session_id: "s-norm",
+    message: { content: [{ type: "text", text: "Prompt is too long" }] },
+  })), [{
+    kind: "error",
+    message: "Prompt is too long",
+    nativeReasonPresent: true,
+    reasonProvenance: "runtime_error_event",
+    providerError: { codes: ["invalid_request"] },
+  }]);
+});
+
+test("#triage:#601: empty error_during_execution result marks nativeReasonPresent=false and daemon_fallback", () => {
+  const local = new ClaudeEventNormalizer();
+  const events = local.normalizeLine(JSON.stringify({
+    type: "result",
+    subtype: "error_during_execution",
+    is_error: true,
+    stop_reason: null,
+    errors: [],
+    result: "",
+    session_id: "s-empty-err",
+  }));
+  assert.deepEqual(events, [
+    {
+      kind: "error",
+      message: "Execution failed",
+      nativeReasonPresent: false,
+      reasonProvenance: "daemon_fallback",
+    },
+    { kind: "turn_end", sessionId: "s-empty-err" },
+  ]);
 });

@@ -2,9 +2,13 @@
 // - a request that names no server carries the current one;
 // - one that names a server keeps it;
 // - one that names `false` carries none, whichever server is current (the public Artifact routes:
-//   a signed-in reader's current server may be one whose Artifacts are off, #proj-workspace:#74).
+//   a signed-in reader's current server may be one whose Artifacts are off, #proj-workspace:#74);
+// - the server is the one current when the call is made, not when it is answered or retried: a switch
+//   right after the call, or while a 401's refresh is out, leaves the request and its retry on the
+//   server they were made for (#triage:#664).
 import assert from "node:assert/strict";
 import "./helpers/domSetup";
+import axios, { AxiosError } from "axios";
 import type { AxiosAdapter, InternalAxiosRequestConfig } from "axios";
 import { asArtifactId } from "@botiverse/raft-shared";
 
@@ -45,4 +49,54 @@ test("the public Artifact view is sent with no server, though one is current", a
   const id = asArtifactId("pt_3c10b4ed-d947-49df-9031-91ae837f010a");
   await publicArtifactView(id);
   assert.deepEqual(sent, [{ url: `/public/artifacts/${id}`, serverId: undefined }]);
+});
+
+test("the server is captured when the call is made: a switch in the same tick doesn't move it", async () => {
+  const pending = api.get("/made-on-current");
+  useServerStore.setState({ current: { id: "server-switched", slug: "switched", name: "Switched" } } as never);
+  await pending;
+  await api.get("/made-after-switch");
+  assert.deepEqual(sent, [
+    { url: "/made-on-current", serverId: "server-current" },
+    { url: "/made-after-switch", serverId: "server-switched" },
+  ]);
+});
+
+test("a 401's retry after the refresh goes to the server the call was made for, though another is current by then", async () => {
+  localStorage.setItem("slock_access_token", "at_1");
+  localStorage.setItem("slock_refresh_token", "rt_1");
+  const originalGlobalAdapter = axios.defaults.adapter;
+  let refreshed!: () => void;
+  const refreshAnswered = new Promise<void>((resolve) => { refreshed = resolve; });
+  // The refresh (utils/refreshCoordinator.ts, on the global axios) answers only once the server has switched.
+  axios.defaults.adapter = (async (config: InternalAxiosRequestConfig) => {
+    await refreshAnswered;
+    return { status: 200, statusText: "OK", data: { accessToken: "at_2", refreshToken: "rt_2" }, headers: {}, config, request: {} };
+  }) as AxiosAdapter;
+  let first = true;
+  api.defaults.adapter = (async (config: InternalAxiosRequestConfig) => {
+    const headers = config.headers.toJSON();
+    sent.push({ url: `${config.url ?? ""} ${String(headers.Authorization)}`, serverId: headers["X-Server-Id"] });
+    if (first) {
+      first = false;
+      const response = { status: 401, statusText: "Unauthorized", data: {}, headers: {}, config, request: {} };
+      throw new AxiosError("Unauthorized", "ERR_BAD_REQUEST", config, {}, response);
+    }
+    return { status: 200, statusText: "OK", data: {}, headers: {}, config, request: {} };
+  }) as AxiosAdapter;
+  try {
+    const pending = api.get("/channels/c1/members");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    useServerStore.setState({ current: { id: "server-switched", slug: "switched", name: "Switched" } } as never);
+    refreshed();
+    await pending;
+  } finally {
+    axios.defaults.adapter = originalGlobalAdapter;
+    localStorage.removeItem("slock_access_token");
+    localStorage.removeItem("slock_refresh_token");
+  }
+  assert.deepEqual(sent, [
+    { url: "/channels/c1/members Bearer at_1", serverId: "server-current" },
+    { url: "/channels/c1/members Bearer at_2", serverId: "server-current" },
+  ]);
 });

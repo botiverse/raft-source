@@ -1,4 +1,4 @@
-// The free plan's external channel freeze (external_channels_v1; services
+// The free plan's external channel freeze (services
 // externalChannelFreezeService / externalChannelFreezeState): a free server in
 // more than one external channel is frozen out of all of them once its
 // freeze_at has passed; its humans, its agents and the Guests of the channels
@@ -37,8 +37,7 @@ import { hasOtherExternalChannel } from "../services/externalChannelLimitService
 import { createTasks } from "../services/taskService";
 import { ensureTaskConversation } from "../services/taskConversationService";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
-import { enableExternalChannelsFlag, login, seedUser, seedWorld } from "../test/externalInviteFixture";
+import { login, seedUser, seedWorld } from "../test/externalInviteFixture";
 import { capturePaywallHits } from "../test/integration/paywallHits";
 import * as tracing from "../tracing/semanticTrace";
 import { seedBoundGuest } from "../test/guestFixture";
@@ -56,10 +55,9 @@ async function person(baseUrl: string, label: string): Promise<Person> {
   return { ...user, token: await login(baseUrl, user.email) };
 }
 
-async function serverOf(owner: Person, plan: Plan, options: { flag?: boolean } = {}) {
+async function serverOf(owner: Person, plan: Plan) {
   const server = await createServer("Freeze", `freeze-${tag()}`, owner.id);
   await setPlan(server.id, plan);
-  if (options.flag) await enableExternalChannelsFlag(server.id);
   return server;
 }
 
@@ -87,6 +85,19 @@ async function connectJoint(host: { owner: Person; serverId: string }, target: {
   const invite = created.invites.find((row) => row.toServerId === target.serverId)!;
   const targetLocal = await acceptJointChannelInvite({ inviteId: invite.id, targetServerId: target.serverId, acceptedByUserId: target.owner.id });
   return { hostLocal: created.channel, targetLocal, canonicalChannelId: created.jointChannel.canonicalChannelId };
+}
+
+/**
+ * A free host already in an external channel connects no second one (the
+ * external channel rule), so it connects while paid and is then downgraded:
+ * the billing change hook reconciles it, as a real downgrade would.
+ */
+async function connectJointWhilePaid<T>(hostServerId: string, connect: () => Promise<T>): Promise<T> {
+  await setPlan(hostServerId, "pro");
+  const connected = await connect();
+  await setPlan(hostServerId, "free");
+  await reconcileExternalFreezeForBillingChange(hostServerId);
+  return connected;
 }
 
 async function post(baseUrl: string, as: Person, serverId: string, channelId: string) {
@@ -119,10 +130,14 @@ function assertFrozen(result: { status: number; body: { code?: string; externalF
   assert.equal(result.body.code, "external_limit_frozen", label);
 }
 
-/** A free server S with the flag on, in two joint channels hosted by two paid servers (their flag off). */
-async function freeParticipantInTwoJoints(baseUrl: string, options: { flag?: boolean } = {}) {
+/**
+ * A free server S in two joint channels hosted by two paid servers. A free
+ * server connects to no second external channel, so S connects both while
+ * paid and is then downgraded (the billing change hook reconciles it).
+ */
+async function freeParticipantInTwoJoints(baseUrl: string) {
   const sOwner = await person(baseUrl, "fz-s");
-  const s = await serverOf(sOwner, "free", { flag: options.flag !== false });
+  const s = await serverOf(sOwner, "pro");
   const hosts = [];
   for (const label of ["fz-h1", "fz-h2"]) {
     const owner = await person(baseUrl, label);
@@ -133,6 +148,8 @@ async function freeParticipantInTwoJoints(baseUrl: string, options: { flag?: boo
   const first = await connectJoint({ owner: hosts[0]!.owner, serverId: hosts[0]!.server.id }, { owner: sOwner, serverId: s.id, slug: s.slug });
   const secondAt = new Date();
   const second = await connectJoint({ owner: hosts[1]!.owner, serverId: hosts[1]!.server.id }, { owner: sOwner, serverId: s.id, slug: s.slug });
+  await setPlan(s.id, "free");
+  await reconcileExternalFreezeForBillingChange(s.id);
   return { sOwner, s, hosts, first, second, before, secondAt };
 }
 
@@ -141,7 +158,7 @@ test("a free server in two joint channels: its humans and agents are frozen out 
   const world = await freeParticipantInTwoJoints(app.baseUrl);
   const { sOwner, s, hosts, first, second } = world;
 
-  // A new over-limit gets no grace: freeze_at is the second accept's time.
+  // A new over-limit gets no grace: freeze_at is the downgrade's time.
   const freezeAt = await storedFreezeAt(s.id);
   assert.ok(freezeAt, "the second external channel freezes the free server");
   assert.ok(freezeAt.getTime() >= world.secondAt.getTime() && freezeAt.getTime() <= Date.now(), "freeze_at = now, no grace");
@@ -173,7 +190,7 @@ test("a free server in two joint channels: its humans and agents are frozen out 
 
 test("a frozen host: its members, its agents and the Guests of its channel can't post; removing the last Guest unfreezes it", async ({ app }) => {
   await markLaunchBackfillDone();
-  // A free host (flag on) with a private room that has a bound Guest...
+  // A free host with a private room that has a bound Guest...
   const world = await seedWorld(app.baseUrl);
   const owner = { ...world.owner, token: await login(app.baseUrl, world.owner.email) };
   const guest = { ...world.guest, token: await login(app.baseUrl, world.guest.email) };
@@ -182,7 +199,7 @@ test("a frozen host: its members, its agents and the Guests of its channel can't
   // ...that also hosts a joint channel a paid server joins: two external channels.
   const peerOwner = await person(app.baseUrl, "fz-peer");
   const peer = await serverOf(peerOwner, "pro");
-  const joint = await connectJoint({ owner, serverId: world.server.id }, { owner: peerOwner, serverId: peer.id, slug: peer.slug });
+  const joint = await connectJointWhilePaid(world.server.id, () => connectJoint({ owner, serverId: world.server.id }, { owner: peerOwner, serverId: peer.id, slug: peer.slug }));
   assert.ok(await storedFreezeAt(world.server.id), "the host's second external channel freezes it");
 
   assertFrozen(await post(app.baseUrl, owner, world.server.id, world.room.id), "the host's member in the Guest channel");
@@ -230,7 +247,7 @@ test("a frozen host's agent can't update its card message in the Guest channel e
   // The host's second external channel freezes it.
   const peerOwner = await person(app.baseUrl, "fz-card-peer");
   const peer = await serverOf(peerOwner, "pro");
-  await connectJoint({ owner, serverId: world.server.id }, { owner: peerOwner, serverId: peer.id, slug: peer.slug });
+  await connectJointWhilePaid(world.server.id, () => connectJoint({ owner, serverId: world.server.id }, { owner: peerOwner, serverId: peer.id, slug: peer.slug }));
   assert.ok(await storedFreezeAt(world.server.id));
 
   const refused = await agentApi("PUT", `/messages/${messageId}/card`, { card: card("Shipped") });
@@ -255,31 +272,12 @@ test("upgrading the server (billing change hook) deletes its freeze row and it p
   assertFrozen(await post(app.baseUrl, sOwner, s.id, first.targetLocal.id), "after the downgrade");
 });
 
-test("flag off for the server: no freeze row, writes allowed", async ({ app }) => {
-  await markLaunchBackfillDone();
-  const { sOwner, s, first, second } = await freeParticipantInTwoJoints(app.baseUrl, { flag: false });
-  assert.equal(await countExternalChannelsOfServer(getDb(), s.id), 2, "over by count");
-  assert.equal(await storedFreezeAt(s.id), null);
-  assert.equal(await reconcileServerExternalFreeze(getDb(), s.id, new Date()), "none");
-  assert.equal((await sweepExternalChannelFreezes()).frozen, 0);
-  assert.equal(await storedFreezeAt(s.id), null);
-  assert.equal((await post(app.baseUrl, sOwner, s.id, first.targetLocal.id)).status, 200);
-  assert.equal((await post(app.baseUrl, sOwner, s.id, second.targetLocal.id)).status, 200);
-  // A row left from when the flag was on does not freeze it either.
-  await getDb().insert(serverExternalFreezes).values({ serverId: s.id, freezeAt: new Date(Date.now() - 1000) });
-  assert.equal(await getExternalFreezeOfChannel(first.targetLocal.id, s.id), null);
-  const channel = await fetch(`${app.baseUrl}/api/channels/${first.targetLocal.id}`, { headers: { Authorization: `Bearer ${sOwner.token}`, "X-Server-Id": s.id } });
-  assert.equal(((await channel.json()) as { externalFreezeAt?: string | null }).externalFreezeAt, null, "no notice either");
-});
-
 test("a free server in one joint channel with many threads and task conversations is not over", async ({ app }) => {
   await markLaunchBackfillDone();
   const sOwner = await person(app.baseUrl, "fz-one");
-  const s = await serverOf(sOwner, "free", { flag: true });
+  const s = await serverOf(sOwner, "free");
   const hostOwner = await person(app.baseUrl, "fz-one-host");
   const host = await serverOf(hostOwner, "pro");
-  await enableTaskV2ConversationsForServer(host.id);
-  await enableTaskV2ConversationsForServer(s.id);
   const joint = await connectJoint({ owner: hostOwner, serverId: host.id }, { owner: sOwner, serverId: s.id, slug: s.slug });
   for (let i = 0; i < 3; i++) {
     const parent = await createMessage(joint.canonicalChannelId, "user", hostOwner.id, `parent ${i}`);
@@ -309,8 +307,8 @@ test("the sweep and the launch backfill: nothing is created before the backfill 
   assert.ok(beforeBackfill.over >= 1);
   assert.equal(await storedFreezeAt(s.id), null, "the sweep creates nothing either");
 
-  // A second over server with the flag off: the backfill ignores the flag.
-  const other = await freeParticipantInTwoJoints(app.baseUrl, { flag: false });
+  // A second over server.
+  const other = await freeParticipantInTwoJoints(app.baseUrl);
   const expectedSha = createHash("sha256").update([s.id, other.s.id].sort().join("\n")).digest("hex");
 
   const dryRun = await runExternalFreezeLaunchBackfill({ apply: false, launchAt: null });
@@ -325,7 +323,8 @@ test("the sweep and the launch backfill: nothing is created before the backfill 
   // One server already has a row (e.g. a manual one): kept as it is.
   const kept = new Date(Date.now() + 60_000);
   await getDb().insert(serverExternalFreezes).values({ serverId: other.s.id, freezeAt: kept });
-  const launchAt = new Date("2026-11-10T00:00:00.000Z");
+  // Relative to now: a fixed date made "in grace" expire once launch + 14 days passed (2026-11-24).
+  const launchAt = new Date(Date.now() - 24 * 60 * 60 * 1000);
   const applied = await runExternalFreezeLaunchBackfill({ apply: true, launchAt });
   assert.equal(applied.inserted, 1);
   assert.equal(applied.existing, 1);
@@ -339,14 +338,9 @@ test("the sweep and the launch backfill: nothing is created before the backfill 
   // In grace: still writable.
   assert.equal((await post(app.baseUrl, sOwner, s.id, (await connectedLocal(s.id)).id)).status, 200);
 
-  // The sweep keeps the backfilled time, clears a server no longer over
-  // (once the flag is on for it: flag off, its row is left alone)...
+  // The sweep keeps the backfilled time, clears a server no longer over...
   await setPlan(other.s.id, "pro");
   const third = await freeParticipantInTwoJoints(app.baseUrl);
-  await getDb().delete(serverExternalFreezes).where(eq(serverExternalFreezes.serverId, third.s.id));
-  assert.equal((await sweepExternalChannelFreezes()).cleared, 0, "flag off: nothing cleared");
-  assert.equal((await storedFreezeAt(other.s.id))?.getTime(), kept.getTime(), "flag off: kept");
-  await enableExternalChannelsFlag(other.s.id);
   await getDb().delete(serverExternalFreezes).where(eq(serverExternalFreezes.serverId, third.s.id));
   const swept = await sweepExternalChannelFreezes();
   assert.equal(swept.backfillDone, true);
@@ -363,9 +357,9 @@ async function connectedLocal(serverId: string) {
   return row!;
 }
 
-/** A free server, flag off, in two joint channels, given its launch grace by the backfill (freeze_at = launch + 14 days). */
-async function backfilledWhileFlagOff(baseUrl: string) {
-  const world = await freeParticipantInTwoJoints(baseUrl, { flag: false });
+/** A free server in two joint channels, given its launch grace by the backfill (freeze_at = launch + 14 days). */
+async function backfilled(baseUrl: string) {
+  const world = await freeParticipantInTwoJoints(baseUrl);
   const launchAt = new Date(Date.now() - 24 * 60 * 60 * 1000);
   const applied = await runExternalFreezeLaunchBackfill({ apply: true, launchAt });
   assert.equal(applied.inserted, 1);
@@ -374,65 +368,10 @@ async function backfilledWhileFlagOff(baseUrl: string) {
   return { ...world, graceEnd };
 }
 
-test("regression: flag off, a backfilled freeze row survives the sweep and every reconcile; the flag turned on later keeps the original freeze_at (no re-freeze at now)", async ({ app }) => {
-  const { sOwner, s, first, graceEnd } = await backfilledWhileFlagOff(app.baseUrl);
-
-  // The sweep (staged rollout: the flag off for this server) leaves the row and its time.
-  const swept = await sweepExternalChannelFreezes();
-  assert.equal(swept.cleared, 0);
-  assert.equal((await storedFreezeAt(s.id))?.getTime(), graceEnd, "sweep, flag off: row and freeze_at kept");
-
-  // A clearOnly reconcile: archiving one of its channels (another external channel, a Guest's).
-  const guestChannel = await seedBoundGuest({ serverId: s.id, userId: (await person(app.baseUrl, "fz-off-guest")).id });
-  await archiveChannel(guestChannel, sOwner.id);
-  assert.equal((await storedFreezeAt(s.id))?.getTime(), graceEnd, "archive, flag off: kept");
-  // A billing change, and a direct reconcile.
-  assert.equal(await reconcileExternalFreezeForBillingChange(s.id), "none");
-  assert.equal(await reconcileServerExternalFreeze(getDb(), s.id, new Date()), "none");
-  assert.equal((await storedFreezeAt(s.id))?.getTime(), graceEnd, "billing change / reconcile, flag off: kept");
-  // The read side ignores the row while the flag is off.
-  assert.equal((await post(app.baseUrl, sOwner, s.id, first.targetLocal.id)).status, 200);
-
-  // The flag turned on: the sweep keeps the original grace, not now.
-  await enableExternalChannelsFlag(s.id);
-  const afterOn = await sweepExternalChannelFreezes();
-  assert.equal(afterOn.frozen, 0);
-  assert.equal(afterOn.cleared, 0);
-  assert.equal((await storedFreezeAt(s.id))?.getTime(), graceEnd, "flag on: the backfilled freeze_at, never now");
-  assert.equal(await reconcileServerExternalFreeze(getDb(), s.id, new Date()), "kept");
-  assert.equal((await storedFreezeAt(s.id))?.getTime(), graceEnd);
-  // Still in its grace: writes allowed, the metadata shows the coming freeze.
-  assert.equal((await post(app.baseUrl, sOwner, s.id, first.targetLocal.id)).status, 200);
-  assert.equal(await getExternalFreezeOfChannel(first.targetLocal.id, s.id), null);
-  assert.deepEqual(await getExternalFreezeOfChannel(first.targetLocal.id, s.id, new Date(graceEnd)), { freezeAt: new Date(graceEnd) });
-});
-
-test("regression: flag on, a backfilled server down to one external channel loses its row", async ({ app }) => {
-  const { sOwner, s, second } = await backfilledWhileFlagOff(app.baseUrl);
-  await enableExternalChannelsFlag(s.id);
+test("regression: a backfilled server down to one external channel loses its row", async ({ app }) => {
+  const { sOwner, s, second } = await backfilled(app.baseUrl);
   await disconnectJointChannel(second.targetLocal.id, sOwner.id);
   assert.equal(await storedFreezeAt(s.id), null, "the disconnect's reconcile deletes it");
-});
-
-test("regression: flag off, a deleted server's row is still deleted by the sweep", async ({ app }) => {
-  const { s } = await backfilledWhileFlagOff(app.baseUrl);
-  await getDb().update(servers).set({ deletedAt: new Date() }).where(eq(servers.id, s.id));
-  const swept = await sweepExternalChannelFreezes();
-  assert.equal(swept.cleared, 1);
-  assert.equal(await storedFreezeAt(s.id), null);
-});
-
-test("regression: flag off, an upgrade to Pro leaves the row (the read side ignores it); once the flag is on, the sweep clears it", async ({ app }) => {
-  const { sOwner, s, first, graceEnd } = await backfilledWhileFlagOff(app.baseUrl);
-  await setPlan(s.id, "pro");
-  assert.equal(await reconcileExternalFreezeForBillingChange(s.id), "none");
-  assert.equal((await sweepExternalChannelFreezes()).cleared, 0);
-  assert.equal((await storedFreezeAt(s.id))?.getTime(), graceEnd, "flag off: untouched");
-  assert.equal(await getExternalFreezeOfChannel(first.targetLocal.id, s.id, new Date(graceEnd)), null, "ignored while the flag is off");
-  assert.equal((await post(app.baseUrl, sOwner, s.id, first.targetLocal.id)).status, 200);
-  await enableExternalChannelsFlag(s.id);
-  assert.equal((await sweepExternalChannelFreezes()).cleared, 1);
-  assert.equal(await storedFreezeAt(s.id), null, "flag on and paid: cleared");
 });
 
 test("the write gate re-checks the rule: a server that left the limit on a path that did not reconcile writes at once", async ({ app }) => {
@@ -476,9 +415,9 @@ async function archivedAt(channelId: string) {
   return row?.archivedAt ?? null;
 }
 
-/** A free host (flag as given) with a Guest channel, and a second private channel with a bound Guest, archived. */
-async function hostWithArchivedGuestChannel(baseUrl: string, flag: boolean) {
-  const world = await seedWorld(baseUrl, { flag });
+/** A free host with a Guest channel, and a second private channel with a bound Guest, archived. */
+async function hostWithArchivedGuestChannel(baseUrl: string) {
+  const world = await seedWorld(baseUrl);
   const owner = { ...world.owner, token: await login(baseUrl, world.owner.email) };
   const archived = await createChannel(world.server.id, `fz-archived-${tag()}`, undefined, "private", { type: "user", id: owner.id });
   await archiveChannel(archived.id, owner.id);
@@ -487,9 +426,9 @@ async function hostWithArchivedGuestChannel(baseUrl: string, flag: boolean) {
   return { world, owner, archived };
 }
 
-test("unarchiving a second external channel of a free server is refused like an admission (free_external_limit); paid or flag off, it is allowed", async ({ app }) => {
+test("unarchiving a second external channel of a free server is refused like an admission (free_external_limit); paid, it is allowed", async ({ app }) => {
   await markLaunchBackfillDone();
-  const { world, owner, archived } = await hostWithArchivedGuestChannel(app.baseUrl, true);
+  const { world, owner, archived } = await hostWithArchivedGuestChannel(app.baseUrl);
   const paywall = capturePaywallHits(app);
   const refused = await unarchive(app.baseUrl, owner, world.server.id, archived.id);
   assert.equal(refused.status, 409, JSON.stringify(refused.body));
@@ -508,19 +447,14 @@ test("unarchiving a second external channel of a free server is refused like an 
   await setPlan(world.server.id, "pro");
   assert.equal((await unarchive(app.baseUrl, owner, world.server.id, archived.id)).status, 200);
   assert.equal(await archivedAt(archived.id), null);
-
-  // Flag off: allowed as today (and nothing frozen).
-  const off = await hostWithArchivedGuestChannel(app.baseUrl, false);
-  assert.equal((await unarchive(app.baseUrl, off.owner, off.world.server.id, off.archived.id)).status, 200);
-  assert.equal(await storedFreezeAt(off.world.server.id), null);
 });
 
-test("unarchiving a joint channel is refused when a free server in it already has another external channel (the host's flag)", async ({ app }) => {
+test("unarchiving a joint channel is refused when a free server in it already has another external channel", async ({ app }) => {
   await markLaunchBackfillDone();
   const sOwner = await person(app.baseUrl, "fz-ua-s");
-  const s = await serverOf(sOwner, "free", { flag: true });
+  const s = await serverOf(sOwner, "free");
   const h2Owner = await person(app.baseUrl, "fz-ua-h2");
-  const h2 = await serverOf(h2Owner, "pro", { flag: true });
+  const h2 = await serverOf(h2Owner, "pro");
   const j2 = await connectJoint({ owner: h2Owner, serverId: h2.id }, { owner: sOwner, serverId: s.id, slug: s.slug });
   await archiveChannel(j2.hostLocal.id, h2Owner.id);
   const h1Owner = await person(app.baseUrl, "fz-ua-h1");
@@ -606,30 +540,21 @@ test("the billing summary counts every external channel the server is in, hosted
   assert.equal(await total(sOwner), 2);
 });
 
-test("the sweep records its counts on the maintenance span (external_channel_freeze.sweep.finished): a flag-off server is not_applicable, then over once the flag is on", async ({ app }) => {
-  const { s } = await backfilledWhileFlagOff(app.baseUrl);
+test("the sweep records its counts on the maintenance span (external_channel_freeze.sweep.finished)", async ({ app }) => {
+  await backfilled(app.baseUrl);
   const trace = vi.spyOn(tracing, "safeAddTraceEvent");
   const finished = () => trace.mock.calls.filter(([name]) => name === "external_channel_freeze.sweep.finished").map(([, attrs]) => attrs());
   try {
-    const off = await sweepExternalChannelFreezes();
+    const swept = await sweepExternalChannelFreezes();
     assert.deepEqual(finished(), [{
       outcome: "ok",
       backfill_done: true,
-      scanned_count: off.scanned,
-      over_count: off.over,
-      not_applicable_count: off.notApplicable,
-      frozen_count: off.frozen,
-      cleared_count: off.cleared,
+      scanned_count: swept.scanned,
+      over_count: swept.over,
+      frozen_count: swept.frozen,
+      cleared_count: swept.cleared,
     }]);
-    assert.ok(off.notApplicable >= 1, "flag off: counted as not applicable");
-
-    trace.mockClear();
-    await enableExternalChannelsFlag(s.id);
-    const on = await sweepExternalChannelFreezes();
-    assert.equal(on.notApplicable, off.notApplicable - 1, "flag on: no longer not applicable");
-    assert.equal(on.over, off.over + 1, "flag on: over");
-    assert.equal(finished()[0]?.not_applicable_count, on.notApplicable);
-    assert.equal(finished()[0]?.over_count, on.over);
+    assert.ok(swept.over >= 1, "the backfilled server is over");
   } finally {
     trace.mockRestore();
   }
@@ -646,7 +571,6 @@ test("a sweep that throws still records external_channel_freeze.sweep.finished, 
       backfill_done: false,
       scanned_count: 0,
       over_count: 0,
-      not_applicable_count: 0,
       frozen_count: 0,
       cleared_count: 0,
     }]);

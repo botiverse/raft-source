@@ -7,7 +7,7 @@ import { SkeletonTextBar } from "../../components/ui/Skeleton";
 import { useAgentDisplayState } from "../../store/agentStore";
 import type { MessageId } from "../../i18n/messages/en";
 import type { Machine } from "../../store/machineStore";
-import { formatActivityText, formatAgentDisplayStateText } from "../../utils/activity";
+import { formatActivityText, formatAgentDisplayStateText, membersStatusWordActivity } from "../../utils/activity";
 import { MemberEntryAppTag, MemberEntryAvatar, MemberEntryRoleWord } from "./MemberEntryParts";
 import { agentReasoningEffortFact, agentRuntimeFacts } from "./memberEntryFacts";
 import { useRuntimeDeprecatedHere } from "../../hooks/useServerRuntimeCatalog";
@@ -120,9 +120,11 @@ const AgentRow = memo(function AgentRow({ entry, machine, showComputer, selected
   // The column says the short presence word; the full state (an external
   // agent's "Last active this minute", a block, a pause) is its title.
   const statusText = formatAgentDisplayStateText(intl, state, { withDetail: false });
-  const statusWord = state.blocked || state.paused || state.likelyOnline
+  // Working through its Workers (Kirby): the column says the short "Working", as for an agent working itself;
+  // the full sentence ("Working through 2 Workers") is the cell's title, like every other state's.
+  const statusWord = state.blocked || state.attention || state.paused || state.likelyOnline
     ? statusText
-    : formatActivityText(formatMessage, state.activity, "");
+    : formatActivityText(formatMessage, membersStatusWordActivity(state), "");
   const external = Boolean(state.isExternal && !state.isOnline);
   const { runtime, model } = agentRuntimeFacts(agent, formatMessage, deprecatedHere);
   const reasoning = agentReasoningEffortFact(agent, formatMessage);
@@ -158,7 +160,7 @@ const AgentRow = memo(function AgentRow({ entry, machine, showComputer, selected
       <MemberEntryAvatar
         entry={entry}
         context="list-row"
-        badge={<StatusDot activity={state.activity} external={external} size="sm" />}
+        badge={<StatusDot activity={state.activity} runningWorkers={state.runningWorkers} external={external} size="sm" />}
       />
       <ListRowBody>
         <span className={NAME_LINE}>
@@ -183,8 +185,8 @@ const AgentRow = memo(function AgentRow({ entry, machine, showComputer, selected
       {/* The presence word with its light (Identity and presence), as the agent's profile says it. */}
       <StatusColumn id={`${id}-status`} testId={`members-agent-status-${agent.id}`}>
         <span className={`flex ${CELL} text-caption text-foreground-muted`}>
-          <StatusDot activity={state.activity} external={external} className="shrink-0" />
-          <span className="truncate" title={statusText} data-testid="members-agent-status-word">{statusWord}</span>
+          <StatusDot activity={state.activity} runningWorkers={state.runningWorkers} external={external} className="shrink-0" />
+          <span className="truncate" title={state.attention ? formatAgentDisplayStateText(intl, state) : statusText} data-testid="members-agent-status-word">{statusWord}</span>
         </span>
       </StatusColumn>
       {usage ? (

@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { useShallow } from "zustand/react/shallow";
@@ -14,6 +14,7 @@ import type { ComputersRackSort } from "../../store/computersRackSortPreference"
 import { useComputersRackFilters } from "../../store/computersRackFilterPreference";
 import EmptyState from "../../components/ui/EmptyState";
 import { useServerStore } from "../../store/serverStore";
+import { afterFirstScreen } from "../../boot/deferredUi";
 import { openUpgradeDialog } from "../../store/upgradeDialogStore";
 import { canViewAgentPrivateSurfaces } from "../../utils/agentVisibility";
 import { agentMigrationRequiresUpgrade } from "../../components/agentMigration/billing";
@@ -41,7 +42,7 @@ import { RackListHeader } from "./RackListHeader";
 import { RackMoveDialog } from "./RackMoveDialog";
 import { RackGroupTitle } from "./RackGroupTitle";
 import { ThisDeviceRackRow } from "./ThisDeviceRackRow";
-import { useRackPlaceholderCardShapes, useRackPlaceholderRows, useRememberComputersRack, useRememberRackCardShapes } from "./computersRackRemembered";
+import { RACK_PLACEHOLDER_MAX, useRackPlaceholderCardShapes, useRackPlaceholderRows, useRememberComputersRack, useRememberRackCardShapes } from "./computersRackRemembered";
 import type { DrawnRackCard } from "./computersRackRemembered";
 
 const EMPTY_AGENTS: Agent[] = [];
@@ -239,9 +240,15 @@ export function ComputersRackList({ variant, view }: { variant: RackVariant; vie
   const [move, setMove] = useState<{ agent: Agent; targetId: string } | null>(null);
   const machineById = useMemo(() => new Map(machines.map((machine) => [machine.id, machine])), [machines]);
 
-  // The plan decides whether a drop opens the move or the upgrade prompt.
+  // The plan decides whether a drop opens the move or the upgrade prompt; not needed for first paint.
   useEffect(() => {
-    void loadBilling();
+    let active = true;
+    afterFirstScreen(() => {
+      if (active) void loadBilling();
+    }, "computers:billing");
+    return () => {
+      active = false;
+    };
   }, [loadBilling]);
 
   // Who may move an agent is who may manage it (the profile's Move section);
@@ -255,7 +262,8 @@ export function ComputersRackList({ variant, view }: { variant: RackVariant; vie
   const handleDragStart = useCallback((agent: Agent) => {
     dragAgentRef.current = agent;
     setDragAgent(agent);
-  }, []);
+    void loadBilling();
+  }, [loadBilling]);
   const handleDragEnd = useCallback(() => {
     dragAgentRef.current = null;
     setDragAgent(null);
@@ -306,7 +314,7 @@ export function ComputersRackList({ variant, view }: { variant: RackVariant; vie
       ...(thisDeviceMachine ? [thisDeviceMachine] : []),
       ...(grouped ? groups.flatMap((group) => group.machines) : onlineMachines),
       ...(offlineOpen ? offlineMachines : []),
-    ];
+    ].slice(0, RACK_PLACEHOLDER_MAX);
     // As ComputerRackRow draws a card: offline also when this device's own runner is not running; the sorted runtime leads.
     const sortedProvider = sort ? parseRemainingSortKey(sort.key) : null;
     return drawn.map((machine): DrawnRackCard => {
@@ -370,6 +378,12 @@ export function ComputersRackList({ variant, view }: { variant: RackVariant; vie
     };
   });
 
+  // Progressive initial render: paint the first screenful (RACK_PLACEHOLDER_MAX = 12
+  // rows/cards) immediately, then commit remaining below-the-fold rows after first
+  // paint inside startTransition so large fleets (30+ computers, 100+ agents) don't
+  // stall initial style/layout computation on off-screen rows.
+  const [belowFoldReady, setBelowFoldReady] = useState(() => typeof requestAnimationFrame !== "function");
+
   const rowFor = (machine: Machine) => (
     <ComputerRackRow
       key={machine.id}
@@ -392,9 +406,29 @@ export function ComputersRackList({ variant, view }: { variant: RackVariant; vie
       onOpened={reportOpened}
     />
   );
+
+  // When belowFoldReady is false, keep the first screenful of rows above the
+  // fold across online/grouped/offline sections in visual order; track whether
+  // any row or group header was deferred so collapsed groups past the fold still
+  // schedule the transition commit.
+  let remainingBudget = belowFoldReady ? Infinity : Math.max(0, RACK_PLACEHOLDER_MAX - (thisDeviceMachine ? 1 : 0));
+  let hasClippedBelowFold = false;
   const groupRows = (group: RackGroup): ReactNode => {
-    const counts = formatMessage({ id: "machine.rack.computerCount" }, { count: group.machines.length });
     const isCollapsed = collapsed.has(group.key);
+    if (!belowFoldReady && remainingBudget <= 0) {
+      hasClippedBelowFold = true;
+      return null;
+    }
+    const counts = formatMessage({ id: "machine.rack.computerCount" }, { count: group.machines.length });
+    const visibleGroupMachines = isCollapsed
+      ? []
+      : belowFoldReady
+        ? group.machines
+        : group.machines.slice(0, remainingBudget);
+    if (!belowFoldReady && !isCollapsed) {
+      if (visibleGroupMachines.length < group.machines.length) hasClippedBelowFold = true;
+      remainingBudget -= visibleGroupMachines.length;
+    }
     return (
       <Fragment key={group.key}>
         <RackGroupTitle
@@ -407,18 +441,47 @@ export function ComputersRackList({ variant, view }: { variant: RackVariant; vie
         >
           {group.title}
         </RackGroupTitle>
-        {isCollapsed ? null : group.machines.map(rowFor)}
+        {isCollapsed ? null : visibleGroupMachines.map(rowFor)}
       </Fragment>
     );
   };
+  const visibleOnlineMachines = grouped || belowFoldReady
+    ? onlineMachines
+    : onlineMachines.slice(0, remainingBudget);
+  if (!grouped && !belowFoldReady) {
+    if (visibleOnlineMachines.length < onlineMachines.length) hasClippedBelowFold = true;
+    remainingBudget -= visibleOnlineMachines.length;
+  }
   const rows = (
     <>
       {entry?.kind === "unattached" ? <ThisDeviceRackRow key={entry.server.slug} entry={entry} view={view} onOpened={reportThisDeviceOpened} /> : null}
       {thisDeviceMachine ? rowFor(thisDeviceMachine) : null}
-      {placeholders ?? (grouped ? groups.map(groupRows) : onlineMachines.map(rowFor))}
+      {placeholders ?? (grouped ? groups.map(groupRows) : visibleOnlineMachines.map(rowFor))}
     </>
   );
-  const offlineRows = offlineMachines.length > 0 ? (
+  const showOfflineSection = offlineMachines.length > 0 && (belowFoldReady || remainingBudget > 0 || !offlineOpen);
+  const visibleOfflineMachines = offlineOpen
+    ? (belowFoldReady ? offlineMachines : offlineMachines.slice(0, remainingBudget))
+    : [];
+  if (!belowFoldReady && offlineMachines.length > 0 && (!showOfflineSection || (offlineOpen && visibleOfflineMachines.length < offlineMachines.length))) {
+    hasClippedBelowFold = true;
+  }
+
+  useEffect(() => {
+    if (belowFoldReady || !hasClippedBelowFold) return undefined;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const raf = requestAnimationFrame(() => {
+      timer = setTimeout(() => {
+        timer = null;
+        startTransition(() => setBelowFoldReady(true));
+      }, 0);
+    });
+    return () => {
+      cancelAnimationFrame(raf);
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, [belowFoldReady, hasClippedBelowFold]);
+  const offlineRows = showOfflineSection ? (
     <>
       <RackGroupTitle
         view={view}
@@ -430,7 +493,7 @@ export function ComputersRackList({ variant, view }: { variant: RackVariant; vie
       >
         {formatMessage({ id: "machine.rack.filter.status.offline" })}
       </RackGroupTitle>
-      {offlineOpen ? offlineMachines.map(rowFor) : null}
+      {offlineOpen ? visibleOfflineMachines.map(rowFor) : null}
     </>
   ) : null;
   if (orderedMachines.length > 0 && machines.length === 0 && !(entry?.kind === "unattached")) {
@@ -440,7 +503,6 @@ export function ComputersRackList({ variant, view }: { variant: RackVariant; vie
           className="flex flex-col items-center justify-center py-16"
           icon={<SearchX size={36} />}
           title={formatMessage({ id: "machine.rack.noMatchTitle" })}
-          description={formatMessage({ id: "machine.rack.noMatchDescription" })}
           action={(
             <Button size="md" variant="outline" onClick={clearFromEmptyState} data-testid="computers-rack-empty-clear">
               {formatMessage({ id: "machine.rack.filter.clearAll" })}

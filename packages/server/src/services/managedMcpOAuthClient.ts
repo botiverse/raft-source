@@ -1,4 +1,4 @@
-import type { ManagedMcpOAuthClientInput } from "@botiverse/raft-shared";
+import { MANAGED_MCP_OAUTH_CLIENT_SCOPE_MAX, type ManagedMcpOAuthClientInput } from "@botiverse/raft-shared";
 import { ManagedMcpCredentialError, decryptManagedMcpSecret } from "./managedMcpCredentialService";
 import type { ManagedMcpOAuthStorage } from "./managedMcpOAuthProvider";
 
@@ -14,7 +14,7 @@ export function normalizeManagedMcpOAuthClient(value: unknown): ManagedMcpOAuthC
   if (method !== "none" && method !== "client_secret_post" && method !== "client_secret_basic") throw invalid();
   if (method === "none" && input.clientSecret !== undefined) throw invalid();
   if (method !== "none" && (typeof input.clientSecret !== "string" || !input.clientSecret.trim() || input.clientSecret.length > 16000 || /[\r\n]/u.test(input.clientSecret))) throw invalid();
-  if (input.scope !== undefined && (typeof input.scope !== "string" || input.scope.length > 4000 || /[\r\n]/u.test(input.scope))) throw invalid();
+  if (input.scope !== undefined && (typeof input.scope !== "string" || input.scope.length > MANAGED_MCP_OAUTH_CLIENT_SCOPE_MAX || /[\r\n]/u.test(input.scope))) throw invalid();
   if (input.requestOfflineAccess !== undefined && typeof input.requestOfflineAccess !== "boolean") throw invalid();
   return {
     clientId: input.clientId.trim(),

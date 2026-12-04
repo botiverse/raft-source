@@ -2,16 +2,21 @@ import { fillJointMembersFromChannelHumans } from "../test/jointMemberFill";
 import { dbTest as test } from "../test/integration/dbTest";
 import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
+import { Console } from "node:console";
+import { PassThrough } from "node:stream";
+import { vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { BasicTracer, CANONICAL_MESSAGE_FIELD_DESCRIPTORS, MemoryTraceSink, MESSAGE_REPLIES_SYNC_WINDOW_PRODUCER } from "@botiverse/raft-shared";
 import { enrichedMessagePayloadKeys } from "./messageRealtimeProducerRegistry";
-import { broadcastAndDeliver, broadcastSystemMessage, broadcastSystemMessageToLocalSurfaces, createMessage, recordInboxFactsForPersistedMessages, deliverExternalInboundCommittedMessageToAgents, deliverMessageToAgent, deliverMessageToAgents, emitExternalProjectionMessageToFrontend, runExternalInboundCommitSideEffects, emitExternalLinkedMessageUpdateToFrontend, getAgentResumeCatchupMessages, type AgentResumeCatchupResult, getSenderPendingMentionActions, getSenderReadReceiptInFlightCountForTests, planDirectMentionThreadFollow, registerSenderReadReceiptForTests, __resetMessageServiceDepsForTests, __setMessageServiceDepsForTests } from "./messageService";
+import { broadcastAndDeliver, broadcastSystemMessage, broadcastSystemMessageToLocalSurfaces, createMessage, recordInboxFactsForPersistedMessages, deliverExternalInboundCommittedMessageToAgents, deliverMessageToAgent, deliverMessageToAgents, emitExternalProjectionMessageToFrontend, runExternalInboundCommitSideEffects, emitExternalLinkedMessageUpdateToFrontend, getAgentResumeCatchupMessages, type AgentResumeCatchupResult, getSenderPendingMentionActions, getSenderReadReceiptInFlightCountForTests, planDirectMentionThreadFollow, AGENT_FORWARDED_SNAPSHOT_HEADER, registerSenderReadReceiptForTests, __resetMessageServiceDepsForTests, __setMessageServiceDepsForTests } from "./messageService";
 import { __resetAgentSendReplayDbForTests, __setAgentSendReplayDbForTests } from "./agentSendReplayService";
 import { CompatibilityReadMutationPendingError } from "./readMutationSequencer";
 import { recordInboxNotificationFacts } from "./inboxNotificationService";
 import { ensureMentionDeliveryOccurrences, listRecoverableMentionDeliveriesForAgent } from "./mentionDeliveryOccurrenceService";
 import { getActiveJointThreadProjectionsByCanonicalThread, getAgentLegacyReadCursor, getAgentUnreadCounts, markAgentLegacyAckCheckpoint, type AgentInboxChainRow, getJointThreadProjectionForMember, getOrCreateThread } from "./channelService";
+import { recordAgentChannelUnmuteWindow } from "./channelUnmuteWindow";
+import { buildCatchupBatch, raiseCatchupObligation } from "../terminalFailureBreaker";
 import * as taskService from "./taskService";
 import { closeDatabase, getDb } from "../db/index";
 import { agents, agentChannelReadCursors, attachments, channelAgents, channelHumans, channels, externalActorProjections, externalAddressabilityProjections, externalAppInstalls, externalAppRegistrations, externalAppServerGrants, externalBindingAudienceSnapshots, externalChannelBindings, externalMentionFacts, externalMessageLinks, externalProjectionAvatarArtifacts, externalReactionStates, inboxNotificationFacts, inboxTargetMuteStates, jointChannels, jointChannelServers, mentionDeliveryOccurrences, messageMentions, messages, oauthClients, serverMembers, servers, tasks, threadFollows, users } from "../db/schema";
@@ -886,6 +891,7 @@ test("broadcastAndDeliver repairs same-send mentioned agent follow when inbox fa
   assert.equal(followerReadAttempts, 1, "same-send mention facts select the audience without a second thread_follows read");
   assert.deepEqual(delivered.map((delivery) => delivery.agentId), [mentionedAgent.id]);
   assert.equal(delivered[0]?.payload.mentioned, true);
+  assert.equal(delivered[0]?.payload.personal_mention, true, "an @mention by name is a personal mention (the wake notice's waiting rule)");
   assert.ok(delivered[0]?.payload.thread_join_context, "same-send mentioned agent still receives join context");
 
   const [follow] = await db
@@ -1314,6 +1320,7 @@ test("a Slack root Agent mention is delivered into the exact linked Raft thread"
   assert.equal(deliveries.length, 1);
   assert.equal(deliveries[0]?.agentId, agent.id);
   assert.equal(deliveries[0]?.payload.mentioned, true);
+  assert.equal(deliveries[0]?.payload.personal_mention, true);
   assert.equal(deliveries[0]?.payload.channel_type, "thread");
   assert.equal(deliveries[0]?.payload.parent_channel_id, channel.id);
   assert.notEqual(deliveries[0]?.payload.channel_id, channel.id);
@@ -2933,6 +2940,231 @@ test("agent thread resume and unread require current private parent membership",
   assert.equal((await getAgentUnreadCounts(agent.id, await referenceAgentInboxChain(agent.id)))[`#${threadName}`], undefined);
 });
 
+test("#wg-ax:#60: newestFirst selects piercing rows first, fills with newest tail in seq order, and computes exact catchup_skipped_earlier", async ({ db }) => {
+  const [owner] = await db.insert(users).values({
+    name: "ax60-owner",
+    email: `ax60-owner-${randomUUID()}@test.local`,
+    passwordHash: "hash",
+  }).returning();
+  const [server] = await db.insert(servers).values({
+    name: "ax60-server",
+    slug: `ax60-server-${randomUUID().slice(0, 8)}`,
+    ownerId: owner.id,
+  }).returning();
+  await db.insert(serverMembers).values({ serverId: server.id, userId: owner.id, role: "owner" });
+  const [agent] = await db.insert(agents).values({
+    serverId: server.id,
+    name: "ax60-agent",
+    status: "active",
+  }).returning();
+  const [channel] = await db.insert(channels).values({
+    serverId: server.id,
+    name: "ax60-room",
+    type: "channel",
+  }).returning();
+  await db.insert(channelHumans).values({ channelId: channel.id, userId: owner.id });
+  await db.insert(channelAgents).values({ channelId: channel.id, agentId: agent.id });
+
+  // 10 unread messages: msg 2 is an older personal @mention (piercing); msgs 1, 3..10 are ordinary.
+  const posted = [];
+  for (let i = 1; i <= 10; i += 1) {
+    posted.push(await createMessage(channel.id, "user", owner.id, i === 2 ? `@ax60-agent ping ${i}` : `msg ${i}`));
+  }
+  await db.insert(messageMentions).values({
+    messageId: posted[1]!.id,
+    messageSeq: posted[1]!.seq,
+    serverId: server.id,
+    channelId: channel.id,
+    targetType: "agent",
+    targetId: agent.id,
+    handleAtSendTime: agent.name,
+    source: "send_path",
+    confidence: "exact",
+    notifiableAtSend: true,
+  });
+
+  const chain = await referenceAgentInboxChain(agent.id);
+  const newest = await getAgentResumeCatchupMessages(agent.id, undefined, { chain, newestFirst: true });
+  // Cap is 5: piercing msg 2 + newest 4 non-piercing (7, 8, 9, 10), emitted chronologically.
+  assert.deepEqual(
+    newest.messages.map((m) => m.content),
+    ["@ax60-agent ping 2", "msg 7", "msg 8", "msg 9", "msg 10"],
+  );
+  // Skipped below msg 7 (excluding delivered msg 2): msgs 1, 3, 4, 5, 6 = 5 rows.
+  assert.deepEqual(newest.messages[0]!.catchup_skipped_earlier, {
+    count: 5,
+    before_seq: posted[6]!.seq,
+  });
+  for (const m of newest.messages.slice(1)) {
+    assert.equal(m.catchup_skipped_earlier, undefined);
+  }
+  assert.equal(newest.conversations[0]?.truncated, false);
+
+  // With a #wg-ax:#59 unmute skip window covering msgs 3..5, those 3 muted-window
+  // rows must NOT be counted in catchup_skipped_earlier (only msgs 1 and 6 remain = 2).
+  await recordAgentChannelUnmuteWindow(agent.id, channel.id, posted[2]!.seq, posted[4]!.seq, db);
+  const withUnmuteWindow = await getAgentResumeCatchupMessages(agent.id, undefined, { chain, newestFirst: true });
+  assert.deepEqual(withUnmuteWindow.messages[0]!.catchup_skipped_earlier, {
+    count: 2,
+    before_seq: posted[6]!.seq,
+  });
+
+  // With terminal-failure obligation + newestFirst: rendering all delivered rows covers
+  // the conversation up to latestUnreadSeq and marks allUnreadCovered = true.
+  const obligation = raiseCatchupObligation(null, { [channel.id]: posted[9]!.seq });
+  const obligated = await getAgentResumeCatchupMessages(agent.id, undefined, { chain, obligation, newestFirst: true });
+  assert.ok(obligated.obligationBatch);
+  const batch = buildCatchupBatch(obligation, {
+    batchId: "batch-ax60",
+    launchId: "launch-ax60",
+    builtAtMs: Date.now(),
+    conversations: obligated.obligationBatch.conversations,
+    rendered: obligated.messages.map((m) => ({
+      id: m.message_id!,
+      conversationId: m.channel_id,
+      seq: m.seq!,
+      appendedOutOfOrder: false,
+    })),
+    candidateCapHit: obligated.obligationBatch.candidateCapHit,
+    unreadLatestSeqs: obligated.obligationBatch.unreadLatestSeqs,
+  });
+  assert.equal(batch.allUnreadCovered, true);
+  assert.equal(batch.coverage[0]?.truncated, false);
+  assert.equal(batch.coverage[0]?.coveredUpToSeq, posted[9]!.seq);
+});
+
+test("#wg-ax:#60: newestFirst omits catchup_skipped_earlier when <= cap and reports count=1 when 1 earlier row is skipped", async ({ db }) => {
+  const [owner] = await db.insert(users).values({
+    name: "ax60-owner-2",
+    email: `ax60-owner-2-${randomUUID()}@test.local`,
+    passwordHash: "hash",
+  }).returning();
+  const [server] = await db.insert(servers).values({
+    name: "ax60-server-2",
+    slug: `ax60-server-2-${randomUUID().slice(0, 8)}`,
+    ownerId: owner.id,
+  }).returning();
+  await db.insert(serverMembers).values({ serverId: server.id, userId: owner.id, role: "owner" });
+  const [agent] = await db.insert(agents).values({
+    serverId: server.id,
+    name: "ax60-agent-2",
+    status: "active",
+  }).returning();
+  const [channel] = await db.insert(channels).values({
+    serverId: server.id,
+    name: "ax60-room-2",
+    type: "channel",
+  }).returning();
+  await db.insert(channelHumans).values({ channelId: channel.id, userId: owner.id });
+  await db.insert(channelAgents).values({ channelId: channel.id, agentId: agent.id });
+
+  const posted = [];
+  for (let i = 1; i <= 5; i += 1) {
+    posted.push(await createMessage(channel.id, "user", owner.id, `m${i}`));
+  }
+  const fits = await getAgentResumeCatchupMessages(agent.id, undefined, {
+    chain: await referenceAgentInboxChain(agent.id),
+    newestFirst: true,
+  });
+  assert.deepEqual(fits.messages.map((m) => m.content), ["m1", "m2", "m3", "m4", "m5"]);
+  assert.equal(fits.messages[0]!.catchup_skipped_earlier, undefined);
+
+  posted.push(await createMessage(channel.id, "user", owner.id, "m6"));
+  const oneSkipped = await getAgentResumeCatchupMessages(agent.id, undefined, {
+    chain: await referenceAgentInboxChain(agent.id),
+    newestFirst: true,
+  });
+  assert.deepEqual(oneSkipped.messages.map((m) => m.content), ["m2", "m3", "m4", "m5", "m6"]);
+  assert.deepEqual(oneSkipped.messages[0]!.catchup_skipped_earlier, {
+    count: 1,
+    before_seq: posted[1]!.seq,
+  });
+});
+
+test("#wg-ax:#60: when piercing rows would fill every slot, one slot is kept for the newest row so earlier skipped count and obligation coverage hold", async ({ db }) => {
+  const [owner] = await db.insert(users).values({
+    name: "ax60-owner-3",
+    email: `ax60-owner-3-${randomUUID()}@test.local`,
+    passwordHash: "hash",
+  }).returning();
+  const [server] = await db.insert(servers).values({
+    name: "ax60-server-3",
+    slug: `ax60-server-3-${randomUUID().slice(0, 8)}`,
+    ownerId: owner.id,
+  }).returning();
+  await db.insert(serverMembers).values({ serverId: server.id, userId: owner.id, role: "owner" });
+  const [agent] = await db.insert(agents).values({
+    serverId: server.id,
+    name: "ax60-agent-3",
+    status: "active",
+  }).returning();
+  const [channel] = await db.insert(channels).values({
+    serverId: server.id,
+    name: "ax60-room-3",
+    type: "channel",
+  }).returning();
+  await db.insert(channelHumans).values({ channelId: channel.id, userId: owner.id });
+  await db.insert(channelAgents).values({ channelId: channel.id, agentId: agent.id });
+
+  // 12 unread: personal @mentions at 1..6, ordinary messages at 7..12.
+  const posted = [];
+  for (let i = 1; i <= 12; i += 1) {
+    posted.push(await createMessage(channel.id, "user", owner.id, i <= 6 ? `@ax60-agent-3 mention ${i}` : `ordinary ${i}`));
+  }
+  for (let i = 0; i < 6; i += 1) {
+    await db.insert(messageMentions).values({
+      messageId: posted[i]!.id,
+      messageSeq: posted[i]!.seq,
+      serverId: server.id,
+      channelId: channel.id,
+      targetType: "agent",
+      targetId: agent.id,
+      handleAtSendTime: agent.name,
+      source: "send_path",
+      confidence: "exact",
+      notifiableAtSend: true,
+    });
+  }
+
+  const chain = await referenceAgentInboxChain(agent.id);
+
+  // Without obligation: keeps newest 4 mentions (3..6) + reserves 1 slot for
+  // the newest row (12). All 7 skipped rows (1, 2, 7..11) are strictly below 12.
+  const plain = await getAgentResumeCatchupMessages(agent.id, undefined, { chain, newestFirst: true });
+  assert.deepEqual(
+    plain.messages.map((m) => m.content),
+    ["@ax60-agent-3 mention 3", "@ax60-agent-3 mention 4", "@ax60-agent-3 mention 5", "@ax60-agent-3 mention 6", "ordinary 12"],
+  );
+  assert.deepEqual(plain.messages[0]!.catchup_skipped_earlier, {
+    count: 7,
+    before_seq: posted[11]!.seq,
+  });
+  assert.equal(plain.conversations[0]?.truncated, false);
+
+  // With terminal-failure obligation: newest row (12) is rendered, so coverage
+  // reaches msg 12 and allUnreadCovered settles to true.
+  const obligation = raiseCatchupObligation(null, { [channel.id]: posted[11]!.seq });
+  const obligated = await getAgentResumeCatchupMessages(agent.id, undefined, { chain, obligation, newestFirst: true });
+  assert.ok(obligated.obligationBatch);
+  const batch = buildCatchupBatch(obligation, {
+    batchId: "batch-ax60-pierce-full",
+    launchId: "launch-ax60-pierce-full",
+    builtAtMs: Date.now(),
+    conversations: obligated.obligationBatch.conversations,
+    rendered: obligated.messages.map((m) => ({
+      id: m.message_id!,
+      conversationId: m.channel_id,
+      seq: m.seq!,
+      appendedOutOfOrder: false,
+    })),
+    candidateCapHit: obligated.obligationBatch.candidateCapHit,
+    unreadLatestSeqs: obligated.obligationBatch.unreadLatestSeqs,
+  });
+  assert.equal(batch.coverage[0]?.truncated, false);
+  assert.equal(batch.coverage[0]?.coveredUpToSeq, posted[11]!.seq);
+  assert.equal(batch.allUnreadCovered, true);
+});
+
 test("broadcastAndDeliver replays the original persisted agent send and re-broadcasts the same message on retry", async () => {
   const replayDb = createAgentSendReplayDb();
   __setAgentSendReplayDbForTests(() => replayDb.db as any);
@@ -3874,7 +4106,11 @@ await Promise.resolve();
 assert.equal(permalinkRenderInput, "forwarding context");
 assert.equal(deliveries.length, 1);
 const agentContent = deliveries[0]?.payload.content as string;
-assert.match(agentContent, /^rendered:forwarding context\n\nForwarded content snapshot:/);
+// The header says the snapshot is quoted: its @mentions notified no one (#wg-ax:#48).
+assert.ok(
+  agentContent.startsWith(`rendered:forwarding context\n\n${AGENT_FORWARDED_SNAPSHOT_HEADER}\n\nForwarded message 1:`),
+  agentContent.slice(0, 300),
+);
 assert.match(agentContent, /\[forwarded content truncated:/);
 assert.match(agentContent, /\[forwarded snapshot truncated:/);
 assert.ok(agentContent.length < 13_000, `expected bounded agent payload, got ${agentContent.length}`);
@@ -4041,11 +4277,12 @@ test("⑤ declared degradation: a failed occurrence payload write is traced, sti
   // A statement timeout on the payload write — the same fault shape the existing thread-follow
   // test in this file uses (code 57014). Everything else on the path stays real: the mention rows,
   // the occurrence row from (1), the delivery, and the recovery query.
+  const sentinel = "synthetic-private-message-mention-failure";
   let payloadWriteAttempts = 0;
   __setMessageServiceDepsForTests({
     persistMentionDeliveryOccurrences: async () => {
       payloadWriteAttempts += 1;
-      throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+      throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014", params: [sentinel] });
     },
     getChannelMembers: async () => ({
       humans: [{ id: owner.id, name: owner.name }],
@@ -4067,20 +4304,33 @@ test("⑤ declared degradation: a failed occurrence payload write is traced, sti
   const sink = new MemoryTraceSink();
   const tracer = new BasicTracer({ sink });
   const { io } = createIoRecorder();
-  await withTraceRoot(tracer, "server.http.request", { surface: "server", kind: "server" }, async () => {
-    await broadcastAndDeliver(io, withChannelDelivery({
-      deliverMessage: async (agentId: string, payload: any) => {
-        delivered.push({ agentId, payload });
-      },
-    }) as any, {
-      channelId: channel.id,
-      senderType: "user",
-      senderId: owner.id,
-      senderName: owner.name,
-      content: `hello @${mentionedAgent.name}`,
-      mentions: [{ type: "agent", id: mentionedAgent.id, name: mentionedAgent.name }] as any,
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const captured = new Console(stdout, stderr);
+  vi.stubGlobal("console", captured);
+  try {
+    await withTraceRoot(tracer, "server.http.request", { surface: "server", kind: "server" }, async () => {
+      await broadcastAndDeliver(io, withChannelDelivery({
+        deliverMessage: async (agentId: string, payload: any) => {
+          delivered.push({ agentId, payload });
+        },
+      }) as any, {
+        channelId: channel.id,
+        senderType: "user",
+        senderId: owner.id,
+        senderName: owner.name,
+        content: `hello @${mentionedAgent.name}`,
+        mentions: [{ type: "agent", id: mentionedAgent.id, name: mentionedAgent.name }] as any,
+      });
     });
-  });
+  } finally {
+    vi.unstubAllGlobals();
+  }
+  const diagnostics = String(stderr.read() ?? "");
+  assert.match(diagnostics, /mention delivery occurrences/);
+  assert.match(diagnostics, /57014/);
+  assert.ok(!diagnostics.includes(sentinel));
+  assert.ok(!String(stdout.read() ?? "").includes(sentinel));
 
   assert.equal(payloadWriteAttempts, 1, "the batched payload write must be attempted exactly once");
 

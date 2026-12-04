@@ -137,7 +137,7 @@ export function ImmediateSwitchRow({
       <ListRowGroup data-testid={testId}>
         <ListRow variant="plain" interactive={false}>
           <ListRowBody>
-            <ListRowTitle id={`${idPrefix}-label`}>{title}</ListRowTitle>
+            <ListRowTitle id={`${idPrefix}-label`} className="whitespace-normal">{title}</ListRowTitle>
             <ListRowDescription id={`${idPrefix}-description`} wrap>
               {description}
             </ListRowDescription>

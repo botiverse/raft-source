@@ -28,6 +28,7 @@ async function main() {
     humanActivityMuteFlagDefaultEnabled: true,
     // Browser workers share this server/IP; rate limits have server tests.
     skipAuthRateLimit: true,
+    keepAliveTimeoutMs: 310_000,
   });
   const seedState = await seedPlaywrightScenario();
 

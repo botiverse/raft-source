@@ -103,7 +103,6 @@ test("createTasks starts self-assignment but reserves assign-other todo work", a
     owner.id,
     [{ title: "self-assigned" }],
     { type: "user", id: owner.id },
-    { assigneeName: owner.name },
   );
   assert.equal(selfAssigned.status, "in_progress");
   assert.equal(selfAssigned.claimedById, owner.id);
@@ -116,7 +115,6 @@ test("createTasks starts self-assignment but reserves assign-other todo work", a
     owner.id,
     [{ title: "reserved for other" }],
     { type: "user", id: other.id },
-    { assigneeName: other.name },
   );
   assert.equal(reserved.status, "todo");
   assert.equal(reserved.claimedById, other.id);
@@ -146,7 +144,6 @@ test("batch claim and status-start stamp preassigned todo work exactly once", as
     owner.id,
     [{ title: "batch start" }, { title: "status start" }],
     { type: "user", id: other.id },
-    { assigneeName: other.name },
   );
 
   const competitor = await taskService.batchClaimTasks(channel.id, [batchTask.taskNumber], "user", owner.id);
@@ -414,7 +411,6 @@ test("assigned creation rejects thread/joint before any row and executor-backed 
         owner.id,
         [{ title }],
         { type: "user", id: owner.id },
-        { assigneeName: owner.name },
       ),
       taskService.AssignedTaskCreationChannelError,
     );

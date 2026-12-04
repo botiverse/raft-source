@@ -1,7 +1,7 @@
 import { open, stat } from "node:fs/promises";
 import os from "node:os";
 import type { ContextUsageCapability } from "@botiverse/oar";
-import type { AgentConfig } from "@botiverse/raft-shared";
+import type { AgentConfig, TrajectoryEntry } from "@botiverse/raft-shared";
 import { resolveRuntimeSessionRef } from "./drivers/index";
 import { logger } from "./logger";
 import { compareRuntimeCliVersions } from "./runtimeCliVersionTracker";
@@ -83,7 +83,7 @@ const TRANSCRIPT_TAIL_BYTES = 512 * 1024;
  * legacy drivers have no facts, so there they resume as
  * `session_facts_unavailable` and are never stopped cold. */
 export const WAKE_RECYCLE_ENABLED_RUNTIMES = new Set([
-  "claude", "codex", "pi", "builtin", "grok", "kimi-sdk", "opencode", "cursor", "qwen", "antigravity",
+  "claude", "codex", "pi", "pi-sdk", "builtin", "grok", "kimi-sdk", "opencode", "cursor", "qwen", "antigravity",
 ]);
 
 /**
@@ -102,28 +102,27 @@ export const WAKE_RECYCLE_ENABLED_RUNTIMES = new Set([
  * warm mark skips `window_unknown` by itself (Cursor: tokens, no window, the
  * cold gap only). Absent (unmeasured) is no facts: the start resumes.
  *
- * The rollout stays the Server's: only while `wake_recycle_oar` is on for the
- * agent, and only for a runtime RFC 070 enables (WAKE_RECYCLE_ENABLED_RUNTIMES,
- * shared with the legacy host), so a runtime whose start would never recycle
- * is never stopped for one.
+ * On by default (the Server's `wake_recycle_oar` flag was retired on
+ * 2026-11-27; `AgentConfig.wakeRecycleOar` is ignored here), for a runtime
+ * RFC 070 enables (`WAKE_RECYCLE_ENABLED_RUNTIMES`, shared with the legacy
+ * host), so a runtime whose start would never recycle is never stopped for one.
  */
 export function summarySuppliesResumeFacts(
-  config: Pick<AgentConfig, "wakeRecycleOar">,
   runtime: string,
   contextUsage: ContextUsageCapability | null | undefined,
 ): boolean {
-  return config.wakeRecycleOar === true && WAKE_RECYCLE_ENABLED_RUNTIMES.has(runtime) && contextUsage?.tokens === true;
+  return WAKE_RECYCLE_ENABLED_RUNTIMES.has(runtime) && contextUsage?.tokens === true;
 }
 
 export interface WakeRecycleConfig {
   enabled: boolean;
   minContextTokens: number;
   minColdGapMs: number;
-  /** The Server's `wake_recycle_tier_gate`: gate and floor follow the cache tier the session last wrote. */
+  /** Gate and floor follow the cache tier the session last wrote (always on since `wake_recycle_tier_gate` retired on 2026-11-25). */
   tierGate: boolean;
-  /** With `tierGate`: the gate for a session whose last cache write was the 5-minute tier. */
+  /** Gate for a session whose last cache write was the 5-minute tier. */
   minColdGap5mTierMs: number;
-  /** With `tierGate`: the context floor once the gap is past the hour (`minColdGapMs`), tier known. */
+  /** Context floor once the gap is past the hour (`minColdGapMs`), tier known. */
   minContextTokensPastTier: number;
 }
 
@@ -339,34 +338,33 @@ export function parsePositiveInteger(value: string | undefined): number | undefi
 }
 
 /**
- * Knobs. Recycling is on by default (RFC 070; the `constructed_wake_context`
- * server flag was retired on 2026-10-23 and `AgentConfig.constructedWakeContext`
- * is no longer read here). Per-agent `agents.env_vars` win over daemon process
- * env, and RAFT_WAKE_RECYCLE=0 stays the local per-machine (or per-agent) off
- * switch.
+ * Knobs. Recycling and the cache-tier gate are on by default (RFC 070;
+ * `constructed_wake_context` was retired on 2026-10-23 and
+ * `wake_recycle_tier_gate` on 2026-11-25, so neither server field is read
+ * here). Per-agent `agents.env_vars` win over daemon process env, and
+ * RAFT_WAKE_RECYCLE=0 stays the local per-machine (or per-agent) off switch.
  */
 export function resolveWakeRecycleConfig(
   agentEnvVars: Record<string, string> | null | undefined,
   processEnv: NodeJS.ProcessEnv = process.env,
-  options: { tierGate?: boolean } = {},
 ): WakeRecycleConfig {
   const pick = (key: string): string | undefined => agentEnvVars?.[key] ?? processEnv[key];
   return {
     enabled: parseBooleanFlag(pick("RAFT_WAKE_RECYCLE")) !== false,
     minContextTokens: parsePositiveInteger(pick("RAFT_WAKE_RECYCLE_MIN_CONTEXT_TOKENS")) ?? DEFAULT_MIN_CONTEXT_TOKENS,
     minColdGapMs: parsePositiveInteger(pick("RAFT_WAKE_RECYCLE_MIN_COLD_GAP_MS")) ?? DEFAULT_MIN_COLD_GAP_MS,
-    tierGate: options.tierGate === true,
+    tierGate: true,
     minColdGap5mTierMs: parsePositiveInteger(pick("RAFT_WAKE_RECYCLE_MIN_COLD_GAP_5M_TIER_MS")) ?? DEFAULT_MIN_COLD_GAP_5M_TIER_MS,
     minContextTokensPastTier: parsePositiveInteger(pick("RAFT_WAKE_RECYCLE_MIN_CONTEXT_TOKENS_PAST_TIER")) ?? DEFAULT_MIN_CONTEXT_TOKENS_PAST_TIER,
   };
 }
 
-/** The knobs for one agent: its env, and the Server's `wake_recycle_tier_gate` (`AgentConfig.wakeRecycleTierGate`). */
+/** The knobs for one agent (`AgentConfig.wakeRecycleTierGate`, retired, is ignored). */
 export function resolveAgentWakeRecycleConfig(
-  config: Pick<AgentConfig, "envVars" | "wakeRecycleTierGate">,
+  config: Pick<AgentConfig, "envVars">,
   processEnv: NodeJS.ProcessEnv = process.env,
 ): WakeRecycleConfig {
-  return resolveWakeRecycleConfig(config.envVars, processEnv, { tierGate: config.wakeRecycleTierGate === true });
+  return resolveWakeRecycleConfig(config.envVars, processEnv);
 }
 
 function contextTokensFromUsage(usage: unknown): number | null {
@@ -629,6 +627,52 @@ export function describeAppliedWakeRecycle(
   };
 }
 
+/** How long an agent was idle, for a person: minutes under two hours, then hours, then days. */
+function formatIdleForActivity(idleMs: number): string {
+  const minutes = Math.max(1, Math.round(idleMs / 60_000));
+  if (minutes < 120) return `${minutes} minute${minutes === 1 ? "" : "s"}`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 48) return `${hours} hours`;
+  return `${Math.round(hours / 24)} days`;
+}
+
+/**
+ * Task #triage:#657: the Activity Log entry of a start that recycled (cold or
+ * warm), shown at the start of the turn the fresh session opens, so a reader
+ * can tell which turns ran on a rebuilt context. Null unless the Server's
+ * `wake_recycle_activity_entry` is on for this agent (absent: an older Server,
+ * off). Names what the briefing was rebuilt from (`briefingParts`), never ids
+ * or token counts.
+ */
+export function wakeRecycleActivityEntry(
+  config: Pick<AgentConfig, "wakeRecycleActivityEntry">,
+  plan: Extract<WakeRecyclePlan, { action: "recycle" }>,
+): Extract<TrajectoryEntry, { kind: "system" }> | null {
+  if (config.wakeRecycleActivityEntry !== true) return null;
+  const parts = plan.briefingParts;
+  const from = parts?.memory && parts.panel
+    ? "its memory and a summary of the previous session's recent work"
+    : parts?.memory
+      ? "its memory"
+      : parts?.panel
+        ? "a summary of the previous session's recent work"
+        : null;
+  const rebuilt = from
+    ? `Its context was rebuilt from ${from}; details from earlier in the previous session may be missing.`
+    : "Nothing from the previous session was carried over, so it starts from the messages that woke it.";
+  return plan.warm
+    ? {
+        kind: "system",
+        title: "Fresh session (warm recycle)",
+        text: `The previous session had grown large, so it was stopped at a turn end and this turn started a new session instead of resuming it. ${rebuilt}`,
+      }
+    : {
+        kind: "system",
+        title: "Fresh session (cold recycle)",
+        text: `This agent was idle for ${formatIdleForActivity(plan.idleMs)} with a large context, so this turn started a new session instead of resuming it. ${rebuilt}`,
+      };
+}
+
 /**
  * The one daemon-log line of a start that recycles (warm or cold), on either
  * host, beside the applied-recycle trace. The new session's id is not known
@@ -841,17 +885,16 @@ export async function planWakeSessionRecycle(args: PlanWakeSessionRecycleArgs): 
     });
   }
   let facts = await readRuntimeSessionResumeFacts(args.config.runtime ?? "claude", args.config.sessionId, args.homeDir);
-  // The summary is read only while `wake_recycle_oar` is on; its facts count
-  // only when OAR declared the context size for the installation that wrote
-  // it (`summary.contextUsage`, summarySuppliesResumeFacts).
-  if (facts.lastActivityAtMs === null && args.readSessionSummary && args.config.wakeRecycleOar === true) {
+  // The summary's facts count only when OAR declared the context size for the
+  // installation that wrote it (`summary.contextUsage`, summarySuppliesResumeFacts).
+  if (facts.lastActivityAtMs === null && args.readSessionSummary) {
     let summary: SessionSummary | null = null;
     try {
       summary = args.readSessionSummary();
     } catch (err) {
       logger.warn(`[WakeRecycle] session summary unreadable, resuming: ${err instanceof Error ? err.message : String(err)}`);
     }
-    if (summary && summarySuppliesResumeFacts(args.config, args.config.runtime ?? "claude", summary.contextUsage)) {
+    if (summary && summarySuppliesResumeFacts(args.config.runtime ?? "claude", summary.contextUsage)) {
       facts = sessionSummaryResumeFacts(summary, args.config.sessionId) ?? facts;
     }
   }

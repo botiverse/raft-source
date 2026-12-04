@@ -105,6 +105,10 @@ export const ACTION_CARD_SECOND_FACTOR: { readonly [T in StoredActionCardActionT
     secondFactor: "none",
     reason: "never executed by the card (409 DIALOG_REQUIRED): the add-members dialog's own routes add them, then mark-executed records it",
   },
+  "channel:invite_external": {
+    secondFactor: "none",
+    reason: "never executed by the card (409 DIALOG_REQUIRED): the external invite dialog's own routes (POST /api/channels/:id/external-invites, /connect-my-servers) send or connect as the person, then mark-executed records it",
+  },
   "feedback:submit": {
     secondFactor: "none",
     reason: "files product feedback as the person; no credential or access",

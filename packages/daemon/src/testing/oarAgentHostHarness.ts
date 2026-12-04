@@ -229,6 +229,7 @@ export async function limitHarness(failure: FailureClass, options: {
   extra?: Record<string, unknown>;
   ledger?: ProviderLimitLedger;
   backoff?: OarAgentHostDeps["providerLimitBackoff"];
+  quotaHoldRecheck?: OarAgentHostDeps["quotaHoldRecheck"];
   /** What the account-usage read after a used-up quota returns (#proj-runtime:#75). */
   readAccountUsage?: OarAgentHostDeps["readAccountUsage"];
 } = {}): Promise<{ h: Harness; ledger: ProviderLimitLedger; turnInputs: Map<string, string[]> }> {
@@ -247,6 +248,7 @@ export async function limitHarness(failure: FailureClass, options: {
     deps: {
       providerLimits: ledger,
       providerLimitBackoff: options.backoff ?? { baseMs: 300, jitterRatio: 0 },
+      ...(options.quotaHoldRecheck ? { quotaHoldRecheck: options.quotaHoldRecheck } : {}),
       ...(options.readAccountUsage ? { readAccountUsage: options.readAccountUsage } : {}),
     },
   });

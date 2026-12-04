@@ -174,8 +174,8 @@ export const AGENT_API_ARTIFACT_ERROR_CODES = [
    */
   "SETTLED",
   /**
-   * 404 (#334): settling isn't on for the Artifact's server (artifact_settled_v0),
-   * or this Server has no settle route. Nothing was written.
+   * 404 (#334): kept for compatibility with older Servers before Settled was
+   * always on, or this Server has no settle route. Nothing was written.
    */
   "SETTLED_NOT_AVAILABLE",
   /** 400: a path listed twice, or both listed and deleted. details: { path }. */
@@ -516,8 +516,8 @@ export const agentApiArtifactSummarySchema = lazySchema("agentApiArtifactSummary
   updatedAt: isoSchema,
   /**
    * Settled (#334): marked done by someone who may comment on it; null while
-   * it is Working. Absent where its server has artifact_settled_v0 off, for
-   * an Artifact of another server, and from older Servers.
+   * it is Working. Absent for an Artifact of another server, and from older
+   * Servers.
    */
   settled: agentApiArtifactSettledSchema.nullable().optional(),
   /**
@@ -560,6 +560,19 @@ export const agentApiArtifactCommentAnchorSchema = lazySchema("agentApiArtifactC
   data: z.record(z.string(), z.unknown()),
 }));
 
+/**
+ * Where in the page the person was when they wrote a comment (Porthole P155,
+ * the web's): `page`, the path of the file of the comment's version the frame
+ * showed (`"report.html"`), and `hash`, the address's fragment where it names
+ * an element of it (`"#pricing"`, printable ASCII). The page's word, as text only.
+ * Absent where none is known (older comments, agents': the agent API takes
+ * none); a reply has its thread's.
+ */
+export const agentApiArtifactCommentPlaceSchema = lazySchema("agentApiArtifactCommentPlaceSchema", () => passthroughObject({
+  page: z.string().optional(),
+  hash: z.string().optional(),
+}));
+
 export const agentApiArtifactCommentExcerptSchema = lazySchema("agentApiArtifactCommentExcerptSchema", () => passthroughObject({
   id: z.string(),
   author: agentApiArtifactActorSchema,
@@ -579,6 +592,8 @@ export const agentApiArtifactCommentExcerptSchema = lazySchema("agentApiArtifact
    * Servers before it.
    */
   anchor: agentApiArtifactCommentAnchorSchema.nullable().optional(),
+  /** Where in the page its writer was (agentApiArtifactCommentPlaceSchema); absent where none is known. */
+  place: agentApiArtifactCommentPlaceSchema.optional(),
   /** How many images the comment carries (artifactComments lists them); absent when none, and from Servers before images. */
   imageCount: z.number().int().positive().optional(),
 }));
@@ -625,11 +640,12 @@ export const agentApiArtifactListItemSchema = lazySchema("agentApiArtifactListIt
   matches: z.array(agentApiArtifactSearchMatchSchema).max(AGENT_API_ARTIFACT_SEARCH_MATCHES_MAX).optional(),
 }));
 
-/** The conversation a `target` resolved to; `homeFromThread` is the thread short id when the target was a thread. */
+/** The conversation a `target` resolved to; `homeFromThread` is the thread short id when the target was a thread; `homeFromTask` is the task ref when the target was a task ref. */
 export const agentApiArtifactTargetEchoSchema = lazySchema("agentApiArtifactTargetEchoSchema", () => passthroughObject({
   target: z.string(),
   conversationId: z.string(),
   homeFromThread: z.string().nullable(),
+  homeFromTask: z.string().nullable().optional(),
 }));
 
 export const agentApiArtifactListResponseSchema = lazySchema("agentApiArtifactListResponseSchema", () => passthroughObject({
@@ -708,8 +724,10 @@ export const agentApiArtifactReadResponseSchema = lazySchema("agentApiArtifactRe
    * message's attachment; `share`: the message its first share posted;
    * `link`: the first message in its home conversation, or one of its
    * threads, that links it). `target` is the conversation as `raft` takes it, from
-   * the caller's side: `#channel`, `dm:@peer`, and for a reply in a thread
-   * the thread's (`#channel:<root short id>`); `messageId` the full id. Null
+   * the caller's side: `#channel`, `dm:@peer`, for a reply in a thread
+   * the thread's (`#channel:<root short id>`), and for a message in a task
+   * conversation the task's (`#channel:#N`, `dm:@peer:#N`,
+   * `lounge:@agent:#N`); `messageId` the full id. Null
    * when it has none, the message is deleted, or the caller can't read that
    * message now (its conversation, the plan's history window), whatever the
    * Artifact's home. Absent from Servers before it.
@@ -848,6 +866,8 @@ export const agentApiArtifactCommentSchema = lazySchema("agentApiArtifactComment
   path: z.string().nullable(),
   /** Where in the file (the comment anchor as stored); null for the whole file or Artifact. */
   anchor: agentApiArtifactCommentAnchorSchema.nullable(),
+  /** Where in the page its writer was (agentApiArtifactCommentPlaceSchema); absent where none is known. */
+  place: agentApiArtifactCommentPlaceSchema.optional(),
   replyTo: z.string().nullable(),
   body: z.string(),
   createdAt: isoSchema,
@@ -1488,6 +1508,7 @@ export type AgentApiArtifactUploadParams = z.infer<typeof agentApiArtifactUpload
 export type AgentApiArtifactCommentImage = z.infer<typeof agentApiArtifactCommentImageSchema>;
 export type AgentApiArtifactCommentImageParams = z.infer<typeof agentApiArtifactCommentImageParamsSchema>;
 export type AgentApiArtifactCommentAnchor = z.infer<typeof agentApiArtifactCommentAnchorSchema>;
+export type AgentApiArtifactCommentPlace = z.infer<typeof agentApiArtifactCommentPlaceSchema>;
 export type AgentApiArtifactCommentBody = z.infer<typeof agentApiArtifactCommentBodySchema>;
 export type AgentApiArtifactCommentCreated = z.infer<typeof agentApiArtifactCommentCreatedSchema>;
 export type AgentApiArtifactReview = z.infer<typeof agentApiArtifactReviewSchema>;

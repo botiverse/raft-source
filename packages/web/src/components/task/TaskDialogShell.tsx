@@ -36,8 +36,8 @@ function focusedElement(): HTMLElement | null {
  *   a composer mounting later takes it then (mayTakeFocus allows a field inside the open dialog). On close it goes
  *   back to what opened it, unless the close moved it somewhere else on purpose (a jump to the message in chat).
  *
- * A raft-ui overlay opened over it from outside its tree draws the lighter nested scrim (index.css,
- * `[data-task-dialog]`); one rendered inside it nests by itself.
+ * A raft-ui overlay opened over it draws the lighter nested scrim, from inside its tree or outside it: raft-ui stacks
+ * modal surfaces by the order they open (raft-design elevation.md, Stacked overlays).
  *
  * Its name is the task's title (the card's title element takes the id from TaskDialogTitleContext); while there is
  * none on screen (loading, the title being edited) it is "Task" (aria-labelledby with no element falls back to
@@ -77,7 +77,6 @@ export function TaskDialogShell({ onClose, children }: { onClose: () => void; ch
         initialFocus={popupRef}
         finalFocus={finalFocus}
         className={TASK_DIALOG_POPUP_CLASS}
-        data-task-dialog=""
         aria-labelledby={titleId}
         aria-label={formatMessage({ id: "layout.main.task" })}
       >

@@ -18,6 +18,7 @@ import { and, asc, eq } from "drizzle-orm";
 import {
   CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY,
   CHANNEL_ANNOUNCEMENT_NOTICE_KIND,
+  CHANNEL_ANNOUNCEMENT_UNAVAILABLE_JOINT_SERVER_OFF,
   asServerId,
   formatAgentChannelInfo,
   type AgentChannelInfo,
@@ -25,10 +26,11 @@ import {
   type ServerId,
 } from "@botiverse/raft-shared";
 import { getDb } from "../../db/index";
-import { channels, featureFlagRules, inboxNotificationFacts, inboxTargetMuteStates, jointChannelServers, messages, serverAgentMembers, thirdPartyAgentEvents } from "../../db/schema";
+import { channels, featureFlagRules, inboxNotificationFacts, inboxTargetMuteStates, jointChannelServers, messages, serverAgentMembers, serverMembers, thirdPartyAgentEvents } from "../../db/schema";
 import { createAgent } from "../../services/agentService";
 import { AGENT_API_KEY_HMAC_SECRET_ENV, mintAgentCredential } from "../../services/agentCredentialService";
-import { addAgent, addHuman, createChannel, findOrCreateDM } from "../../services/channelService";
+import { addAgent, addHuman, createChannel, findOrCreateAgentDM, findOrCreateDM, findOrCreateUserDM, getOrCreateThread } from "../../services/channelService";
+import * as messageService from "../../services/messageService";
 import { WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY } from "../../services/featureFlagService";
 import { createApiTest } from "../../test/integration/apiTest";
 import { tokenForHuman } from "../../test/integration/credentials";
@@ -236,7 +238,7 @@ test("a plain member, an agent of another channel and a plain person are refused
   assert.equal(await storedOf(world.ops.id), null);
 });
 
-test("the Artifact must live in that channel: another channel's or the whole server's is refused, an unknown id is not found, a DM has none", async ({ app, seed }) => {
+test("the Artifact must live in that conversation: another channel's or the whole server's is refused, an unknown id is not found, a thread has none", async ({ app, seed }) => {
   const world = await seedWorld(seed);
   const elsewhere = await world.make({ homeChannelId: world.other.id });
   const refused = await setChannelAnnouncement(app, world.keys.chanAdmin, world.ops.id, elsewhere.id);
@@ -254,9 +256,16 @@ test("the Artifact must live in that channel: another channel's or the whole ser
   assert.equal(unknown.body.code, "channel_announcement_artifact_not_found");
 
   const dm = await findOrCreateDM(world.server.id, world.owner.id, world.chanAdmin.id);
-  const inDm = await setChannelAnnouncement(app, world.keys.chanAdmin, dm!.id, elsewhere.id);
-  assert.equal(inDm.status, 400, JSON.stringify(inDm.body));
-  assert.equal(inDm.body.code, "channel_announcement_unsupported_channel");
+  const inDmWrongHome = await setChannelAnnouncement(app, world.keys.chanAdmin, dm!.id, elsewhere.id);
+  assert.equal(inDmWrongHome.status, 400, JSON.stringify(inDmWrongHome.body));
+  assert.equal(inDmWrongHome.body.code, "channel_announcement_not_in_channel");
+  assert.match(inDmWrongHome.body.error, new RegExp(`not homed in dm:@${world.owner.name}`));
+
+  const root = await messageService.createMessage(world.ops.id, "user", world.owner.id, "root", "chat");
+  const thread = await getOrCreateThread(root.id, world.owner.id, "user");
+  const inThread = await setChannelAnnouncement(app, world.keys.chanAdmin, thread.id, elsewhere.id);
+  assert.equal(inThread.status, 400, JSON.stringify(inThread.body));
+  assert.equal(inThread.body.code, "channel_announcement_unsupported_channel");
   assert.equal(await storedOf(world.ops.id), null);
 });
 
@@ -344,11 +353,33 @@ test("a joint has an announcement only while every server sharing it has announc
   assert.equal(refused.body.error, `Channel announcements are not turned on for every server that shares #${hostProjection.name}, so nothing was changed.`);
   assert.deepEqual([await storedOf(hostProjection.id), await storedOf(peerProjection.id)], [null, null]);
   assert.equal((await lines()).length, 0);
+  // Before anyone tries, the host side's web reads say why it has none (so the web offers no pin); the agent
+  // inventory doesn't carry the reason (its text never shows it, and it would cost every listing a joint check).
+  await addHuman(hostProjection.id, world.owner.id);
+  type Read = [{ artifactId?: string } | null | undefined, string | undefined];
+  const unavailableOnHost = async (): Promise<{ entry: Read; web: Read; row: Read }> => {
+    const entry = await inventoryEntry(app, world.keys.admin, hostProjection.id);
+    const webReply = await webCall(app, world, "GET", `/channels/${hostProjection.id}/announcement`, world.tokens.owner);
+    const rowReply = await webCall(app, world, "GET", `/channels/${hostProjection.id}`, world.tokens.owner);
+    assert.deepEqual([webReply.status, rowReply.status], [200, 200], JSON.stringify([webReply.body, rowReply.body]));
+    const web = webReply.body;
+    const row = rowReply.body;
+    return { entry: [entry.announcement, entry.announcementUnavailable as string | undefined], web: [web.announcement, web.announcementUnavailable], row: [row.announcement, row.announcementUnavailable] };
+  };
+  assert.deepEqual(await unavailableOnHost(), {
+    entry: [null, undefined],
+    web: [null, CHANNEL_ANNOUNCEMENT_UNAVAILABLE_JOINT_SERVER_OFF],
+    row: [null, CHANNEL_ANNOUNCEMENT_UNAVAILABLE_JOINT_SERVER_OFF],
+  });
+  assert.equal("announcementUnavailable" in (await inventoryEntry(app, world.keys.admin, hostProjection.id)), false, "not in the agent inventory");
+  assert.equal("announcementUnavailable" in (await inventoryEntry(app, peerKey, peerProjection.id)), false, "nothing on the side that has it off");
 
   // On for both: set, one line, and the peer's plain member needs the right on its own copy to push.
   await allow(CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY, [peer.id]);
   assert.equal((await setChannelAnnouncement(app, world.keys.admin, hostProjection.id, item.id)).status, 200);
-  assert.equal((await inventoryEntry(app, world.keys.admin, hostProjection.id)).announcement?.artifactId, item.id);
+  const onBoth = await unavailableOnHost();
+  assert.deepEqual([onBoth.entry[1], onBoth.web[1], onBoth.row[1]], [undefined, undefined, undefined], "no reason once every side has it on");
+  assert.deepEqual([onBoth.entry[0]?.artifactId, onBoth.web[0]?.artifactId, onBoth.row[0]?.artifactId], [item.id, item.id, item.id]);
   assert.equal((await lines()).length, 1);
   assert.deepEqual(await pushRefusalFor(peerAgent, peer.id), { channel: `#${peerProjection.name}` });
   // #460: an actor of a server with no copy of the joint is refused as before, by no other server's channel name.
@@ -362,6 +393,7 @@ test("a joint has an announcement only while every server sharing it has announc
   assert.deepEqual([await storedOf(hostProjection.id), await storedOf(peerProjection.id)], [item.id, item.id]);
   assert.equal((await inventoryEntry(app, world.keys.admin, hostProjection.id)).announcement, null, "none on the side that has the flag on");
   assert.equal("announcement" in (await inventoryEntry(app, peerKey, peerProjection.id)), false, "no field on the side that has it off");
+  assert.equal((await unavailableOnHost()).web[1], CHANNEL_ANNOUNCEMENT_UNAVAILABLE_JOINT_SERVER_OFF, "the reason is back, the stored id still there");
   assert.equal(await pushRefusalFor(peerAgent, peer.id), null, "the side with it off is not bound (L1)");
   assert.equal(await pushRefusalFor(world.publisher, world.server.id), null, "nor is anyone: it is no announcement now");
   assert.deepEqual(await channelAnnouncementAudience(item.id, joint.canonical.id), []);
@@ -639,4 +671,168 @@ test("the web reads the announcement on its own (GET /channels/:id/announcement)
   assert.equal(unknown.body.code, "channel_not_found", "the same answer as not visible");
   await channelAnnouncementsOff();
   assert.deepEqual((await read(world.tokens.person)).body, { announcement: null });
+});
+
+test("DMs (#proj-chat:#47): either participant may pin, replace, unpin, push new versions and rename; server admins/owners outside the DM cannot view or modify it; agent DMs notify as dm:@peer", async ({ app, seed }) => {
+  const world = await seedWorld(seed);
+  // A second human promoted to server admin, NOT in the owner <-> person DM.
+  const serverAdminHuman = await seed.human();
+  await getDb().insert(serverMembers).values({ serverId: world.server.id, userId: serverAdminHuman.id, role: "admin" });
+  const serverAdminToken = await tokenForHuman(serverAdminHuman.email);
+
+  // 1. Human-human DM: plain member `person` (not a server admin!) and `owner` both pin, rename, replace and unpin.
+  const userDm = await findOrCreateUserDM(world.server.id, world.owner.id, world.person.id);
+  assert.ok(userDm);
+  const dmDoc1 = await artifact({ serverId: world.serverId, authorAgentId: world.publisher.id, homeChannelId: userDm.id, title: "1:1 working notes" });
+  const dmDoc2 = await artifact({ serverId: world.serverId, authorAgentId: world.publisher.id, homeChannelId: userDm.id, title: "Q4 goals" });
+
+  // Non-announcement edits on a DM remain forbidden (403).
+  assert.equal((await webCall(app, world, "PATCH", `/channels/${userDm.id}`, world.tokens.person, { name: "renamed" })).status, 403);
+  assert.equal((await webCall(app, world, "PATCH", `/channels/${userDm.id}`, world.tokens.person, { description: "desc", announcement: dmDoc1.id })).status, 403);
+
+  // Plain participant `person` sets the DM announcement; response preserves DM peer metadata.
+  const setByPerson = await webCall(app, world, "PATCH", `/channels/${userDm.id}`, world.tokens.person, { announcement: dmDoc1.id });
+  assert.equal(setByPerson.status, 200, JSON.stringify(setByPerson.body));
+  assert.equal(setByPerson.body.announcement.artifactId, dmDoc1.id);
+  assert.equal(setByPerson.body.peerId, world.owner.id, "DM peer metadata stays intact on PATCH response");
+
+  // Both participants read it; non-participants (even server admin human & server admin agent!) get 404.
+  const ownerDmRead = await webCall(app, world, "GET", `/channels/${userDm.id}/announcement`, world.tokens.owner);
+  assert.equal(ownerDmRead.status, 200);
+  assert.equal(ownerDmRead.body.announcement.artifactId, dmDoc1.id);
+  assert.equal(ownerDmRead.body.announcement.seen, false);
+  assert.equal((await webCall(app, world, "GET", `/channels/${userDm.id}/announcement`, serverAdminToken)).status, 404, "server admin outside DM cannot read");
+  assert.equal((await webCall(app, world, "PATCH", `/channels/${userDm.id}`, serverAdminToken, { announcement: null })).status, 404, "server admin outside DM cannot unpin");
+  assert.equal((await setChannelAnnouncement(app, world.keys.admin, userDm.id, null)).status, 404, "server admin agent outside DM cannot unpin");
+  assert.deepEqual(
+    await channelAnnouncementPushRefusal(dmDoc1.id, userDm.id, { type: "user", id: serverAdminHuman.id, serverId: world.server.id }),
+    { channel: "dm:@peer", reason: "post_forbidden" },
+    "server admin outside DM is refused push/rename without leaking synthetic DM name",
+  );
+
+  // Plain participant `person` can rename the pinned Artifact on the web while it is pinned.
+  const renameByPerson = await webCall(app, world, "PATCH", `/artifacts/${dmDoc1.id}/title`, world.tokens.person, { title: "1:1 working notes (updated)" });
+  assert.equal(renameByPerson.status, 200, JSON.stringify(renameByPerson.body));
+
+  // Other participant (`owner`) replaces and removes it; event lines say "the announcement", never "channel announcement".
+  assert.equal((await webCall(app, world, "PATCH", `/channels/${userDm.id}`, world.tokens.owner, { announcement: dmDoc2.id })).status, 200);
+  assert.equal((await webCall(app, world, "PATCH", `/channels/${userDm.id}`, world.tokens.person, { announcement: null })).status, 200);
+  const dmLines = await announcementLines(userDm.id);
+  assert.deepEqual(dmLines.map((line) => line.content), [
+    `@${world.person.name} set the announcement: 1:1 working notes`,
+    `@${world.owner.name} replaced the announcement: Q4 goals`,
+    `@${world.person.name} removed the announcement: Q4 goals`,
+  ]);
+
+  // 2. Agent-human DM & agent-agent DM: CLI `dm:@peer` target resolution, push version rights, and `dm:@peer` notices.
+  const humanAgentDm = await findOrCreateDM(world.server.id, world.person.id, world.member.id);
+  assert.ok(humanAgentDm);
+  const push = (apiKey: string, body: unknown) => agentCall(app, "POST", "/artifacts/push", apiKey, body);
+  const createdInDm = await push(world.keys.member, { target: `dm:@${world.person.name}`, title: "Runbook", files: [{ path: "index.md", content: "# Runbook\n\nStep 1." }] });
+  assert.equal(createdInDm.status, 201, JSON.stringify(createdInDm.body));
+  const dmArtifactId = createdInDm.body.artifact.id as string;
+
+  // Non-announcement fields on DM via agent route are refused 400 with one sentence + working command in `next`/`suggestedNextAction`.
+  const badDmUpdate = await agentCall(app, "PATCH", `/channels/${encodeURIComponent(`dm:@${world.person.name}`)}`, world.keys.member, { name: "nope" });
+  assert.equal(badDmUpdate.status, 400, JSON.stringify(badDmUpdate.body));
+  assert.equal(badDmUpdate.body.code, "unsupported_channel_type");
+  assert.equal(badDmUpdate.body.error, "A DM has no name, description or visibility to change; only its pinned content can be set or removed.");
+  assert.equal(badDmUpdate.body.suggestedNextAction, `raft channel update --target "dm:@${world.person.name}" --announcement <artifact>`);
+
+  // Tenny review: an Artifact homed elsewhere ALWAYS returns `400 channel_announcement_not_in_channel` (never `peer_cannot_open`),
+  // whether the DM peer can open that other channel (`#ops`) or cannot (`#secretForMember`), so pinning never probes peer visibility outside the DM.
+  const secretForMember = await createChannel(world.server.id, `agents-only-${label()}`, undefined, "private");
+  await addAgent(secretForMember.id, world.member.id);
+  const secretDoc = await push(world.keys.member, { target: `#${secretForMember.name}`, title: "Internal runbook", files: [{ path: "index.md", content: "# Secret\n\nx" }] });
+  assert.equal(secretDoc.status, 201);
+  const opsDocForDmCheck = await push(world.keys.member, { target: `#${world.ops.name}`, title: "Public ops doc", files: [{ path: "index.md", content: "# Ops\n\nx" }] });
+  assert.equal(opsDocForDmCheck.status, 201);
+  for (const externalId of [secretDoc.body.artifact.id, opsDocForDmCheck.body.artifact.id]) {
+    const fromElsewhere = await agentCall(app, "PATCH", `/channels/${encodeURIComponent(`dm:@${world.person.name}~human`)}`, world.keys.member, { announcement: externalId });
+    assert.equal(fromElsewhere.status, 400, JSON.stringify(fromElsewhere.body));
+    assert.equal(fromElsewhere.body.code, "channel_announcement_not_in_channel");
+    assert.equal(fromElsewhere.body.error, `That Artifact is not homed in dm:@${world.person.name}~human: a DM's pinned content must be an Artifact pushed to that DM.`);
+    assert.equal(
+      fromElsewhere.body.suggestedNextAction,
+      `Pick one in dm:@${world.person.name}~human (raft artifact list --target "dm:@${world.person.name}~human"), or push it there: raft artifact push <dir> --target "dm:@${world.person.name}~human" --title "<title>" --announcement`,
+    );
+  }
+
+  // Plain agent `member` pins via `dm:@person~human` target (exact typed target echoed) and pushes v2 while pinned.
+  const setByAgent = await agentCall(app, "PATCH", `/channels/${encodeURIComponent(`dm:@${world.person.name}~human`)}`, world.keys.member, { announcement: dmArtifactId });
+  assert.equal(setByAgent.status, 200, JSON.stringify(setByAgent.body));
+  assert.equal(setByAgent.body.target, `dm:@${world.person.name}~human`, "echoes exact target typed by agent");
+  assert.equal(setByAgent.body.announcement.artifactId, dmArtifactId);
+  assert.deepEqual(await channelAnnouncementAudience(dmArtifactId, humanAgentDm.id), [{ agentId: world.member.id, channel: `dm:@${world.person.name}` }]);
+  assert.equal((await push(world.keys.member, { artifact: dmArtifactId, base: 1, note: "step 2", files: [{ path: "index.md", content: "# Runbook\n\nStep 2." }] })).status, 201);
+
+  // Archived DM: refuses pin changes (409, no bogus next step) and refuses version pushes to the pinned Artifact.
+  await getDb().update(channels).set({ archivedAt: new Date() }).where(eq(channels.id, humanAgentDm.id));
+  const archivedDmUpdate = await agentCall(app, "PATCH", `/channels/${encodeURIComponent(`dm:@${world.person.name}`)}`, world.keys.member, { announcement: null });
+  assert.equal(archivedDmUpdate.status, 409);
+  assert.equal(archivedDmUpdate.body.error, `dm:@${world.person.name} is archived, so its pinned content can't be changed.`);
+  assert.equal(archivedDmUpdate.body.suggestedNextAction, undefined);
+  const archivedPush = await push(world.keys.member, { artifact: dmArtifactId, base: 2, note: "step 3", files: [{ path: "index.md", content: "# Runbook\n\nStep 3." }] });
+  assert.equal(archivedPush.status, 403);
+  assert.equal(archivedPush.body.code, "CHANNEL_ANNOUNCEMENT_PUSH_FORBIDDEN");
+  assert.equal(archivedPush.body.details?.reason, "archived");
+  await getDb().update(channels).set({ archivedAt: null }).where(eq(channels.id, humanAgentDm.id));
+
+  // Removed human peer: `dm:@handle` no longer resolves in the server (404); pinning a DM-homed Artifact the peer can no longer open
+  // returns `403 channel_announcement_peer_cannot_open` (with `--title "<title>"`), while unpinning by DM id & version pushes fail with `peer_not_member` (403).
+  await getDb().delete(serverMembers).where(and(eq(serverMembers.serverId, world.server.id), eq(serverMembers.userId, world.person.id)));
+  assert.equal((await agentCall(app, "PATCH", `/channels/${encodeURIComponent(`dm:@${world.person.name}`)}`, world.keys.member, { announcement: null })).status, 404);
+  const peerCannotOpen = await agentCall(app, "PATCH", `/channels/${humanAgentDm.id}`, world.keys.member, { announcement: dmArtifactId });
+  assert.equal(peerCannotOpen.status, 403, JSON.stringify(peerCannotOpen.body));
+  assert.equal(peerCannotOpen.body.code, "channel_announcement_peer_cannot_open");
+  assert.match(peerCannotOpen.body.suggestedNextAction, /--title "<title>" --announcement$/);
+  const removedPeerUpdate = await agentCall(app, "PATCH", `/channels/${humanAgentDm.id}`, world.keys.member, { announcement: null });
+  assert.equal(removedPeerUpdate.status, 403);
+  assert.equal(removedPeerUpdate.body.code, "peer_not_member");
+  const removedPeerPush = await push(world.keys.member, { artifact: dmArtifactId, base: 2, note: "step 3", files: [{ path: "index.md", content: "# Runbook\n\nStep 3." }] });
+  assert.equal(removedPeerPush.status, 403);
+  assert.equal(removedPeerPush.body.details?.reason, "peer_not_member");
+  await getDb().insert(serverMembers).values({ serverId: world.server.id, userId: world.person.id, role: "member" });
+
+  // Agent-agent DM: when one agent pushes v2 of the pinned Artifact, the peer agent receives `channelAnnouncement` naming `dm:@<publisher>`.
+  const agentDm = await findOrCreateAgentDM(world.server.id, world.member.id, world.publisher.id);
+  assert.ok(agentDm);
+  const createdAgentDm = await push(world.keys.publisher, { target: `dm:@${world.member.name}`, title: "Handoff", files: [{ path: "index.md", content: "# Handoff\n\nv1" }] });
+  assert.equal(createdAgentDm.status, 201, JSON.stringify(createdAgentDm.body));
+  const agentDmArtifactId = createdAgentDm.body.artifact.id as string;
+  assert.equal((await setChannelAnnouncement(app, world.keys.member, agentDm.id, agentDmArtifactId)).status, 200);
+  assert.equal((await push(world.keys.publisher, { artifact: agentDmArtifactId, base: 1, note: "handoff v2", files: [{ path: "index.md", content: "# Handoff\n\nv2" }] })).status, 201);
+
+  const dmEvents = await getDb().select().from(thirdPartyAgentEvents)
+    .where(and(eq(thirdPartyAgentEvents.agentId, world.member.id), eq(thirdPartyAgentEvents.systemApp, "system.artifacts")));
+  const dmNotice = dmEvents.map((e) => ({ summary: e.summary, appEvent: (e.payload as { app_event?: ArtifactAgentAppEvent }).app_event! }))
+    .find((entry) => entry.appEvent.channelAnnouncement?.channel === `dm:@${world.publisher.name}`);
+  assert.ok(dmNotice, JSON.stringify(dmEvents));
+  assert.equal(dmNotice.summary, `@${world.publisher.name} updated the announcement of dm:@${world.publisher.name} ("Handoff", now v2) — "handoff v2". Read it before you next work there: raft artifact read ${agentDmArtifactId}. No reply is needed.`);
+
+  // Channel & DM list rows expose boolean `hasAnnouncement` without leaking raw `announcementArtifactId` (#proj-raft-ui:#323).
+  const unpinnedChannel = await createChannel(world.server.id, `unpinned-${label()}`);
+  const unpinnedDm = await findOrCreateDM(world.server.id, world.person.id, world.publisher.id);
+  assert.ok(unpinnedDm);
+  assert.equal((await setChannelAnnouncement(app, world.keys.admin, world.ops.id, opsDocForDmCheck.body.artifact.id as string)).status, 200);
+
+  const listRes = await webCall(app, world, "GET", "/channels", world.tokens.person);
+  assert.equal(listRes.status, 200, JSON.stringify(listRes.body));
+  const listed = listRes.body as Array<{ id: string; hasAnnouncement?: boolean; announcementArtifactId?: unknown }>;
+  const listedPinned = listed.find((row) => row.id === world.ops.id);
+  const listedUnpinned = listed.find((row) => row.id === unpinnedChannel.id);
+  assert.equal(listedPinned?.hasAnnouncement, true);
+  assert.equal(listedUnpinned?.hasAnnouncement, false);
+  assert.ok(!("announcementArtifactId" in listedPinned!), "GET /channels never leaks raw announcementArtifactId");
+  assert.ok(!("announcementArtifactId" in listedUnpinned!), "GET /channels never leaks raw announcementArtifactId");
+
+  const dmListRes = await webCall(app, world, "GET", "/channels/dm", world.tokens.person);
+  assert.equal(dmListRes.status, 200, JSON.stringify(dmListRes.body));
+  const listedDms = dmListRes.body as Array<{ id: string; hasAnnouncement?: boolean; announcementArtifactId?: unknown }>;
+  const dmPinned = listedDms.find((row) => row.id === humanAgentDm.id);
+  const dmUnpinned = listedDms.find((row) => row.id === unpinnedDm.id);
+  assert.equal(dmPinned?.hasAnnouncement, true);
+  assert.equal(dmUnpinned?.hasAnnouncement, false);
+  assert.ok(!("announcementArtifactId" in dmPinned!), "GET /channels/dm never leaks raw announcementArtifactId");
+  assert.ok(!("announcementArtifactId" in dmUnpinned!), "GET /channels/dm never leaks raw announcementArtifactId");
 });

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { __embedTestInternals, __setEmbedModeForTests, hostConversationId, markHostToolbarDrawn, needsEmbedRepair, readHostDesktop, withEmbedParams } from "../src/embed";
+import { __embedTestInternals, __setEmbedModeForTests, hostConversationId, hostHeadHeight, hostOpenInBrowserShown, hostOpensApps, hostOpensMessages, markHostOpenInBrowserShown, markHostToolbarDrawn, needsEmbedRepair, readHostDesktop, withEmbedParams } from "../src/embed";
 
 const { parseEmbedMode } = __embedTestInternals;
 
@@ -80,11 +80,93 @@ test("back=host with the host shell: the page draws Back for the App, which clos
   assert.equal(parseEmbedMode("?back=host").embedded, false);
 });
 
+test("hostOpen=message with the host shell: the App opens a message over the page, asked with #host=open&to= (#proj-workspace:#351)", () => {
+  assert.equal(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostOpen=message").hostOpensMessages, true);
+  // Another value, the web shell, or not embedded: nothing (the page goes to the message itself, as before).
+  assert.equal(parseEmbedMode("?embed=raft-settings-v1&shell=host").hostOpensMessages, undefined);
+  assert.equal(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostOpen=artifact").hostOpensMessages, undefined);
+  assert.equal(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostOpen=").hostOpensMessages, undefined);
+  assert.equal(parseEmbedMode("?embed=raft-settings-v1&shell=web&hostOpen=message").hostOpensMessages, undefined);
+  assert.equal(parseEmbedMode("?hostOpen=message").embedded, false);
+  __embedTestInternals.reset();
+  const restore = __setEmbedModeForTests({ embedded: true, shell: "host", hostOpensMessages: true });
+  try {
+    assert.equal(hostOpensMessages(), true);
+    // A navigation that dropped the query: the keeper puts it back with the rest.
+    assert.equal(needsEmbedRepair("?embed=raft-settings-v1&shell=host&hostOpen=message"), false);
+    assert.equal(needsEmbedRepair("?embed=raft-settings-v1&shell=host"), true);
+    assert.equal(withEmbedParams(new URLSearchParams("")).get("hostOpen"), "message");
+  } finally {
+    restore();
+    __embedTestInternals.reset();
+  }
+  const plain = __setEmbedModeForTests({ embedded: true, shell: "host" });
+  try {
+    assert.equal(hostOpensMessages(), false, "not declared: the page goes there itself");
+    assert.equal(withEmbedParams(new URLSearchParams("")).has("hostOpen"), false);
+  } finally {
+    plain();
+    __embedTestInternals.reset();
+  }
+});
+
+test("hostOpen=app with the host shell: the App opens an App's homepage itself, asked with #host=open-app&to= (#proj-workspace:#356)", () => {
+  assert.equal(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostOpen=app").hostOpensApps, true);
+  assert.equal(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostOpen=app").hostOpensMessages, undefined, "app is not message");
+  // A comma list naming it counts, `message` read from the same list.
+  const both = parseEmbedMode("?embed=raft-settings-v1&shell=host&hostOpen=message,app");
+  assert.deepEqual([both.hostOpensMessages, both.hostOpensApps], [true, true]);
+  // Not named, another value, the web shell, or not embedded: nothing (the homepage link asks with #host=open-external, as before).
+  assert.equal(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostOpen=message").hostOpensApps, undefined);
+  assert.equal(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostOpen=apps").hostOpensApps, undefined);
+  assert.equal(parseEmbedMode("?embed=raft-settings-v1&shell=web&hostOpen=app").hostOpensApps, undefined);
+  assert.equal(parseEmbedMode("?hostOpen=app").embedded, false);
+  __embedTestInternals.reset();
+  const restore = __setEmbedModeForTests({ embedded: true, shell: "host", hostOpensApps: true });
+  try {
+    assert.equal(hostOpensApps(), true);
+    assert.equal(hostOpensMessages(), false, "app is not message");
+    // A navigation that dropped the query: the keeper puts it back with the rest.
+    assert.equal(needsEmbedRepair("?embed=raft-settings-v1&shell=host&hostOpen=app"), false);
+    assert.equal(needsEmbedRepair("?embed=raft-settings-v1&shell=host"), true);
+    assert.equal(withEmbedParams(new URLSearchParams("")).get("hostOpen"), "app");
+  } finally {
+    restore();
+    __embedTestInternals.reset();
+  }
+  const plain = __setEmbedModeForTests({ embedded: true, shell: "host" });
+  try {
+    assert.equal(hostOpensApps(), false, "not declared: #host=open-external, as before");
+  } finally {
+    plain();
+    __embedTestInternals.reset();
+  }
+});
+
+test("hostOpen=message,app: the keeper puts both back in one value, so one write is enough", () => {
+  __embedTestInternals.reset();
+  const restore = __setEmbedModeForTests({ embedded: true, shell: "host", hostOpensMessages: true, hostOpensApps: true });
+  try {
+    assert.equal(needsEmbedRepair("?embed=raft-settings-v1&shell=host&hostOpen=message,app"), false, "as the App opened it: nothing to write");
+    assert.equal(needsEmbedRepair("?embed=raft-settings-v1&shell=host&hostOpen=app,message"), false, "in either order");
+    // One of them lost, or the whole query: both written back, never one in place of the other.
+    assert.equal(needsEmbedRepair("?embed=raft-settings-v1&shell=host&hostOpen=message"), true);
+    assert.equal(withEmbedParams(new URLSearchParams("embed=raft-settings-v1&shell=host&hostOpen=message")).get("hostOpen"), "message,app");
+    const repaired = withEmbedParams(new URLSearchParams("tab=1"));
+    assert.equal(repaired.get("hostOpen"), "message,app");
+    assert.equal(needsEmbedRepair(`?${repaired.toString()}`), false, "repaired once, the keeper has nothing left to write");
+  } finally {
+    restore();
+    __embedTestInternals.reset();
+  }
+});
+
 test("hostMenu with the host shell: the App's own items for the page's ⋯, known names only, in its order (mobile #4635)", () => {
   assert.deepEqual(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostMenu=desktop-mode,open-in-browser").hostMenu, ["desktop-mode", "open-in-browser"]);
   assert.deepEqual(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostMenu=open-in-browser,desktop-mode").hostMenu, ["open-in-browser", "desktop-mode"], "the App's order");
   assert.deepEqual(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostMenu=print,desktop-mode,desktop-mode").hostMenu, ["desktop-mode"], "an unknown name dropped, a repeat once");
   assert.deepEqual(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostMenu=desktop-mode,open-in-browser,copy-link").hostMenu, ["desktop-mode", "open-in-browser", "copy-link"], "copy-link: the App copies the link");
+  assert.deepEqual(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostMenu=desktop-mode,copy-link,share-link,float-window").hostMenu, ["desktop-mode", "copy-link", "share-link", "float-window"], "float-window: the App floats the Artifact");
   assert.equal(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostMenu=print").hostMenu, undefined, "none known: none");
   assert.equal(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostMenu=").hostMenu, undefined);
   assert.equal(parseEmbedMode("?embed=raft-settings-v1&shell=web&hostMenu=desktop-mode").hostMenu, undefined, "only with the host shell");
@@ -112,6 +194,50 @@ test("the keeper keeps the one bar: hostToolbar=1 once drawn, the App's hostMenu
     // The App switched it off: its value stands; nothing older is written over it.
     assert.equal(withEmbedParams(new URLSearchParams(`${entry.replace("hostDesktop=on", "hostDesktop=off")}&hostToolbar=1`)).get("hostDesktop"), "off");
   } finally {
+    restore();
+    __embedTestInternals.reset();
+  }
+});
+
+test("hostOpenInBrowser=1 is marked only when hostMenu includes open-in-browser and kept across SPA navigations (#proj-mobile:#364)", () => {
+  __embedTestInternals.reset();
+  const withoutItem = __setEmbedModeForTests({ embedded: true, shell: "host", hostMenu: ["desktop-mode"] });
+  try {
+    assert.equal(hostOpenInBrowserShown(), false);
+    assert.equal(markHostOpenInBrowserShown(), false, "no open-in-browser item: never marked");
+    assert.equal(withEmbedParams(new URLSearchParams("")).has("hostOpenInBrowser"), false);
+  } finally {
+    withoutItem();
+    __embedTestInternals.reset();
+  }
+
+  const restore = __setEmbedModeForTests({ embedded: true, shell: "host", hostMenu: ["desktop-mode", "open-in-browser"] });
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  let href = "https://app.raft.build/artifacts/pt_1?embed=raft-settings-v1&shell=host&hostMenu=desktop-mode,open-in-browser";
+  (globalThis as { window?: unknown }).window = {
+    location: { get href() { return href; }, get search() { return new URL(href).search; } },
+    history: {
+      state: { idx: 1 },
+      replaceState(_state: unknown, _unused: string, nextUrl: URL | string) {
+        href = String(nextUrl);
+      },
+    },
+  };
+  try {
+    assert.equal(markHostToolbarDrawn(), true);
+    assert.equal(markHostOpenInBrowserShown(), true);
+    assert.equal(hostOpenInBrowserShown(), true);
+    assert.equal(new URL(href).searchParams.get("hostOpenInBrowser"), "1");
+    assert.equal(markHostOpenInBrowserShown(), false, "idempotent after first mount");
+    // Version switch drops query string: keeper restores both hostToolbar=1 and hostOpenInBrowser=1.
+    assert.equal(needsEmbedRepair("?embed=raft-settings-v1&shell=host&hostMenu=desktop-mode,open-in-browser&hostToolbar=1"), true);
+    const repaired = withEmbedParams(new URLSearchParams(""));
+    assert.equal(repaired.get("hostToolbar"), "1");
+    assert.equal(repaired.get("hostOpenInBrowser"), "1");
+    assert.equal(needsEmbedRepair(`?${repaired.toString()}`), false);
+  } finally {
+    if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = prevWindow;
     restore();
     __embedTestInternals.reset();
   }
@@ -154,6 +280,95 @@ test("without hostMenu the page never says it draws the only bar", () => {
     assert.equal(readHostDesktop("?hostDesktop=on"), null, "no desktop-mode item: no Desktop mode");
   } finally {
     restore();
+    __embedTestInternals.reset();
+  }
+});
+
+test("hostHead with the host shell: integer px 36..96 for split-pane header height, ignored outside range or non-host shells (#proj-workspace:#383)", () => {
+  for (const valid of [36, 44, 56, 96]) {
+    assert.equal(parseEmbedMode(`?embed=raft-settings-v1&shell=host&hostHead=${valid}`).hostHead, valid);
+  }
+  for (const invalid of ["", "0", "35", "97", "-1", "56.5", "56px", "abc", "00560", "044", "056"]) {
+    assert.equal(parseEmbedMode(`?embed=raft-settings-v1&shell=host&hostHead=${encodeURIComponent(invalid)}`).hostHead, undefined, `reject ${invalid}`);
+  }
+  assert.equal(parseEmbedMode("?embed=raft-settings-v1&shell=web&hostHead=56").hostHead, undefined, "only with host shell");
+  assert.equal(parseEmbedMode("?hostHead=56").embedded, false);
+
+  __embedTestInternals.reset();
+  const restore = __setEmbedModeForTests({ embedded: true, shell: "host", hostHead: 56 });
+  try {
+    assert.equal(hostHeadHeight(), 56);
+    assert.equal(needsEmbedRepair("?embed=raft-settings-v1&shell=host&hostHead=56"), false);
+    assert.equal(needsEmbedRepair("?embed=raft-settings-v1&shell=host"), true);
+    assert.equal(withEmbedParams(new URLSearchParams("tab=1")).get("hostHead"), "56");
+  } finally {
+    restore();
+    __embedTestInternals.reset();
+  }
+  const restoreWithContext = __setEmbedModeForTests({
+    embedded: true,
+    shell: "host",
+    hostMenu: ["desktop-mode", "open-in-browser"],
+    hostConversation: "conv-1",
+    hostHead: 44,
+  });
+  try {
+    assert.equal(markHostToolbarDrawn(), true);
+    const merged = withEmbedParams(new URLSearchParams("embed=raft-settings-v1&shell=host&hostHead=44&tab=1"));
+    assert.equal(merged.get("hostHead"), "44");
+    assert.equal(merged.get("hostMenu"), "desktop-mode,open-in-browser");
+    assert.equal(merged.get("hostConversation"), "conv-1");
+    assert.equal(merged.get("hostToolbar"), "1");
+    assert.equal(merged.get("tab"), "1");
+  } finally {
+    restoreWithContext();
+    __embedTestInternals.reset();
+  }
+  const plain = __setEmbedModeForTests({ embedded: true, shell: "host" });
+  try {
+    assert.equal(hostHeadHeight(), null);
+    assert.equal(withEmbedParams(new URLSearchParams("")).has("hostHead"), false);
+  } finally {
+    plain();
+    __embedTestInternals.reset();
+  }
+});
+
+test("lang is latched on both host and web shells and preserved by the keeper across version switches (#proj-workspace:#388)", () => {
+  for (const valid of ["zh-CN", "zh-cn", "system", "pt-BR"]) {
+    assert.equal(parseEmbedMode(`?embed=raft-settings-v1&shell=host&lang=${valid}`).lang, valid);
+    assert.equal(parseEmbedMode(`?embed=raft-settings-v1&shell=web&lang=${valid}`).lang, valid);
+  }
+  assert.equal(parseEmbedMode("?embed=raft-settings-v1&shell=host&lang=%20zh-CN%20").lang, "zh-CN");
+  for (const invalid of ["", "   ", "a/b", "en?x=1", "a".repeat(33)]) {
+    assert.equal(parseEmbedMode(`?embed=raft-settings-v1&shell=host&lang=${encodeURIComponent(invalid)}`).lang, undefined, `reject ${invalid}`);
+  }
+  assert.equal(parseEmbedMode("?lang=zh-CN").embedded, false);
+  assert.equal(parseEmbedMode("?lang=zh-CN").lang, undefined);
+
+  __embedTestInternals.reset();
+  const restore = __setEmbedModeForTests({ embedded: true, shell: "host", lang: "zh-CN" });
+  try {
+    assert.equal(needsEmbedRepair("?embed=raft-settings-v1&shell=host&lang=zh-CN"), false);
+    // Switching Artifact versions (`/v/<n>`) drops the query string: keeper puts `lang` back.
+    assert.equal(needsEmbedRepair("?embed=raft-settings-v1&shell=host"), true);
+    const repaired = withEmbedParams(new URLSearchParams(""));
+    assert.equal(repaired.get("lang"), "zh-CN");
+    assert.equal(needsEmbedRepair(`?${repaired.toString()}`), false, "repaired once, keeper writes nothing more");
+    // Explicit newer `lang` already in query is not overwritten.
+    assert.equal(needsEmbedRepair("?embed=raft-settings-v1&shell=host&lang=ja"), false);
+    assert.equal(withEmbedParams(new URLSearchParams("lang=ja")).get("lang"), "ja");
+  } finally {
+    restore();
+    __embedTestInternals.reset();
+  }
+
+  const plain = __setEmbedModeForTests({ embedded: true, shell: "host" });
+  try {
+    assert.equal(needsEmbedRepair("?embed=raft-settings-v1&shell=host"), false);
+    assert.equal(withEmbedParams(new URLSearchParams("")).has("lang"), false);
+  } finally {
+    plain();
     __embedTestInternals.reset();
   }
 });

@@ -6,7 +6,7 @@ import path from "node:path";
 import { test } from "vitest";
 import { SERVER_CAPABILITY_MIGRATION_BACKUP_IGNORE_SOURCES_V1, SERVER_CAPABILITY_RUNTIME_DETECTION_ASYNC_V1, type MachineToServerMessage, type ServerToMachineMessage } from "@botiverse/raft-shared";
 import { changedRuntimeVersions, DaemonCore, migrationSummaryMayReportIgnoreSources,
-  migrationSummaryMayReportIgnoredPartial, migrationSummaryMayReportSkippedUnreadable, type RuntimeDetection } from "./core";
+  migrationSummaryMayReportIgnoredPartial, migrationSummaryMayReportSkippedUnreadable, migrationSummaryMayReportIgnoreLinesNotApplied, type RuntimeDetection } from "./core";
 import type { WebSocketLike } from "./connection";
 import type { RuntimeDetectionRoundOptions, RuntimeDetectionRoundResult } from "./runtimeDetectionRound";
 
@@ -115,6 +115,7 @@ test("task #1268: header capability → pending ready without inventory fields, 
     assert.deepEqual(pending[0]!.runtimeDetection, { status: "pending" });
     assert.equal("runtimes" in pending[0]!, false, "a pending ready carries no runtimes key");
     assert.equal("runtimeVersions" in pending[0]!, false);
+    assert.equal("runtimeCapabilities" in pending[0]!, false, "#proj-runtime:#94: nor runtime capabilities");
     assert.equal(rounds.started.length, 1, "exactly one round per connection");
     assert.deepEqual(rounds.started[0]!.options.knownRuntimeIds.slice(0, 2), ["claude", "codex"]);
     assert.equal(detectorCalls(), 0, "the in-process detector is not used on the async path");
@@ -125,6 +126,8 @@ test("task #1268: header capability → pending ready without inventory fields, 
     assert.equal(frames.length, 2);
     assert.deepEqual(frames[1]!.runtimes, ["round-alpha", "round-beta"]);
     assert.deepEqual(frames[1]!.runtimeVersions, { "round-alpha": "2.0.0" });
+    // The inventory frame carries the capability report (empty: these ids have no driver).
+    assert.deepEqual(frames[1]!.runtimeCapabilities, {});
     assert.deepEqual(frames[1]!.runtimeDetection, { status: "complete", durationMs: 1234 });
   });
 });
@@ -452,6 +455,13 @@ test("naming unreadable paths needs both the Server and the target Computer to a
   assert.equal(migrationSummaryMayReportSkippedUnreadable(true, {}), false);
   assert.equal(migrationSummaryMayReportSkippedUnreadable(true, { targetAcceptsSkippedUnreadable: false }), false);
   assert.equal(migrationSummaryMayReportSkippedUnreadable(false, { targetAcceptsSkippedUnreadable: true }), false);
+});
+
+test("naming ignore lines not applied needs both the Server and the target Computer to accept it", () => {
+  assert.equal(migrationSummaryMayReportIgnoreLinesNotApplied(true, { targetAcceptsIgnoreLinesNotApplied: true }), true);
+  assert.equal(migrationSummaryMayReportIgnoreLinesNotApplied(true, {}), false);
+  assert.equal(migrationSummaryMayReportIgnoreLinesNotApplied(true, { targetAcceptsIgnoreLinesNotApplied: false }), false);
+  assert.equal(migrationSummaryMayReportIgnoreLinesNotApplied(false, { targetAcceptsIgnoreLinesNotApplied: true }), false);
 });
 
 test("#proj-raft-computer:#120: the quiet version check re-announces only when a runtime CLI changed while connected", async () => {

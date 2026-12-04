@@ -3,7 +3,6 @@ import { CheckCircle2 } from "lucide-react";
 import { useIntl } from "react-intl";
 import {
   EmptyStateContent,
-  EmptyStateDescription,
   EmptyStateIcon,
   EmptyStateTitle,
   NotificationCenterActionButton,
@@ -78,7 +77,6 @@ const NotificationCenter = forwardRef<HTMLDivElement, NotificationCenterProps>(
               </EmptyStateIcon>
               <EmptyStateContent>
                 <EmptyStateTitle>{formatMessage({ id: "ui.notificationCenter.emptyTitle" })}</EmptyStateTitle>
-                <EmptyStateDescription>{formatMessage({ id: "ui.notificationCenter.emptyBody" })}</EmptyStateDescription>
               </EmptyStateContent>
             </NotificationCenterEmptyState>
           ) : (

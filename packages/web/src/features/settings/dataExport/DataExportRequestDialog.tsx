@@ -4,7 +4,7 @@
  * verification (`withSecondFactorStepUp`, reason `dataExport`), the password,
  * or an emailed code. A refusal the steps don't answer shows as a banner.
  */
-import { DialogDescription, TextLink } from "@botiverse/raft-ui";
+import { DialogDescription, TextLink, helperText } from "@botiverse/raft-ui";
 import type { DataExportScope } from "@botiverse/raft-shared";
 import { useCallback, useState } from "react";
 import type { ReactNode } from "react";
@@ -142,7 +142,9 @@ export function DataExportRequestDialog({ mount, title, scope, validate, scopeSt
         <AnswerField kind="password" label={formatMessage({ id: "dataExport.passwordLabel" })} value={answer.value} onChange={answer.change} error={answer.failure.field} />
       ) : null}
       {step === "email_code" && !codeSent ? (
-        <DialogDescription>{formatMessage({ id: "dataExport.emailBeforeSend" }, { email })}</DialogDescription>
+        <DialogDescription>
+          {helperText(formatMessage({ id: "dataExport.emailBeforeSend" }, { email }), { why: "consequence", about: "email code" })}
+        </DialogDescription>
       ) : null}
       {step === "email_code" && codeSent ? (
         <>

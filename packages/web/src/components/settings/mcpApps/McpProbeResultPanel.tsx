@@ -33,6 +33,7 @@ export function McpProbeResultPanel({
   const serverLabel = probe.serverInfo?.name
     ? [probe.serverInfo.name, probe.serverInfo.version].filter(Boolean).join(" ")
     : null;
+  // refusal-ok: a probe result's field (a 200 answer), not a refusal.
   const blocked = probe.error?.code === "managed_mcp_endpoint_blocked";
   const handleUseWithoutSignIn = useCallback((checked: boolean) => onUseWithoutSignInChange(checked), [onUseWithoutSignInChange]);
   return (

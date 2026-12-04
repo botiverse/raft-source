@@ -55,7 +55,6 @@ export function SearchHomeContent({
       data-testid="search-home"
       icon={<Search size={36} aria-hidden="true" />}
       title={formatMessage({ id: "search.emptyTitle" })}
-      description={formatMessage({ id: "search.emptyBody" })}
     />
   );
 
@@ -68,7 +67,6 @@ export function SearchHomeContent({
           className="py-16"
           icon={<Search size={36} aria-hidden="true" />}
           title={formatMessage({ id: "search.scoped.emptyTitle" }, { conversation: scopeConversation })}
-          description={formatMessage({ id: "search.scoped.emptyBody" })}
         />
       ) : overlayHome ? (
         hasRecentConversations ? (

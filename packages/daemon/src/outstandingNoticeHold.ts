@@ -35,7 +35,7 @@ export function noticeHoldAppliesTo(runtimeId: string | null | undefined): boole
 /** Daemon-local kill switch: `RAFT_DAEMON_NOTICE_HOLD_DISABLED=1` tells every busy notice as before. */
 export const NOTICE_HOLD_DISABLED_ENV = "RAFT_DAEMON_NOTICE_HOLD_DISABLED";
 
-/** Read live at each decision, as `isOarHostEnabled` reads its switch. */
+/** Read live at each decision. */
 export function isNoticeHoldEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const raw = env[NOTICE_HOLD_DISABLED_ENV]?.trim().toLowerCase();
   return raw === undefined || raw === "" || raw === "0" || raw === "false" || raw === "off";

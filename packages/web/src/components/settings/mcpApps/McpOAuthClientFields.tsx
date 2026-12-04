@@ -1,5 +1,6 @@
-import type { ManagedMcpOAuthClientMode, ManagedMcpOAuthClientPolicy } from "@botiverse/raft-shared";
-import { InlineCode, Input, Select, SelectContent, SelectIcon, SelectItem, SelectItemIndicator, SelectItemText, SelectList, SelectTrigger, SelectValue, TextLink, TextLinkExternalIcon } from "@botiverse/raft-ui";
+import { MANAGED_MCP_OAUTH_CLIENT_SCOPE_MAX } from "@botiverse/raft-shared";
+import type { ManagedMcpOAuthClientMode, ManagedMcpOAuthClientPolicy, ManagedMcpOAuthClientSetup } from "@botiverse/raft-shared";
+import { InlineCode, Input, Select, SelectContent, SelectIcon, SelectItem, SelectItemIndicator, SelectItemText, SelectList, SelectTrigger, SelectValue, Text, TextLink, TextLinkExternalIcon } from "@botiverse/raft-ui";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { ChangeEvent } from "react";
 import { useIntl } from "react-intl";
@@ -8,9 +9,10 @@ import CopyButton from "../../ui/CopyButton";
 import CopyIconButton from "../../ui/CopyIconButton";
 import FormField from "../../ui/FormField";
 import { opensInNewTabAriaLabel } from "../../ui/LeavingRaftMark";
+import { withOAuthClientSetup } from "./managedMcpOAuthClient";
 import type { OAuthClientDraft } from "./managedMcpOAuthClient";
 
-export function McpOAuthClientFields({ value, onChange, policy = null, raftClient = false, clientMode = "either" }: {
+export function McpOAuthClientFields({ value, onChange, policy = null, raftClient = false, clientMode = "either", setup = null, labelledBy, disabled = false }: {
   value: OAuthClientDraft;
   onChange: (value: OAuthClientDraft) => void;
   /** Provider settings Raft fixes: no automatic registration, and only the Client ID and secret to enter. */
@@ -19,6 +21,12 @@ export function McpOAuthClientFields({ value, onChange, policy = null, raftClien
   raftClient?: boolean;
   /** The App template's client mode; a provider policy above takes precedence. */
   clientMode?: ManagedMcpOAuthClientMode;
+  /** The template's steps for registering a client by hand; ignored under a provider policy, which has its own. */
+  setup?: ManagedMcpOAuthClientSetup | null;
+  /** A heading outside names the client choice (the Connect dialog's section): the choice has no label of its own. */
+  labelledBy?: string;
+  /** A sign-in is starting or waiting: nothing here changes under it. */
+  disabled?: boolean;
 }) {
   const { formatMessage: t } = useIntl();
   const modes = useMemo(() => [
@@ -30,13 +38,13 @@ export function McpOAuthClientFields({ value, onChange, policy = null, raftClien
   ], [clientMode, policy, raftClient, t, value.mode]);
   const methods = useMemo(() => ["none", "client_secret_post", "client_secret_basic"].map((method) => ({ value: method, label: method })), []);
   const offlineOptions = useMemo(() => [{ value: "no", label: t({ id: "settings.mcpApp.oauthClient.offlineNo" }) }, { value: "yes", label: t({ id: "settings.mcpApp.oauthClient.offlineYes" }) }], [t]);
-  const handleModeChange = useCallback((mode: string) => onChange({
+  const handleModeChange = useCallback((mode: string) => onChange(withOAuthClientSetup({
     ...value,
     mode: mode as OAuthClientDraft["mode"],
     preserveAutomatic: false,
     clientSecret: "",
     ...(policy ? { method: policy.tokenEndpointAuthMethod, offline: policy.requestOfflineAccess, scope: "" } : {}),
-  }), [onChange, policy, value]);
+  }, policy ? null : setup)), [onChange, policy, setup, value]);
   const handleMethodChange = useCallback((method: string) => onChange({ ...value, method: method as OAuthClientDraft["method"], clientSecret: "" }), [onChange, value]);
   const handleOfflineChange = useCallback((offline: string) => onChange({ ...value, offline: offline === "yes" }), [onChange, value]);
   const handleClientIdChange = useCallback((event: ChangeEvent<HTMLInputElement>) => onChange({ ...value, clientId: event.target.value }), [onChange, value]);
@@ -45,12 +53,12 @@ export function McpOAuthClientFields({ value, onChange, policy = null, raftClien
   const redirectUrl = useOAuthRedirectUrl(value.mode === "custom");
   if (policy) {
     return <div className="stack-y-3">
-      {modes.length > 1 && <OAuthClientSelect label={t({ id: "settings.mcpApp.oauthClient.label" })} selected={value.mode} items={modes} onChange={handleModeChange} />}
+      {modes.length > 1 && <OAuthClientSelect label={t({ id: "settings.mcpApp.oauthClient.label" })} labelledBy={labelledBy} disabled={disabled} selected={value.mode} items={modes} onChange={handleModeChange} />}
       {value.mode === "keep" && <p className="text-caption text-foreground-muted">{t({ id: "settings.mcpApp.oauthClient.savedHint" })}</p>}
       {value.mode === "custom" && <>
         <GoogleOAuthClientSetup policy={policy} redirectUrl={redirectUrl} />
-        <FormField label={t({ id: "settings.mcpApp.oauthClient.clientId" })} size="compact"><Input required maxLength={2000} value={value.clientId} onChange={handleClientIdChange} /></FormField>
-        <FormField label={t({ id: "settings.mcpApp.oauthClient.clientSecret" })} size="compact"><Input required type="password" autoComplete="new-password" maxLength={16000} value={value.clientSecret} onChange={handleClientSecretChange} /></FormField>
+        <FormField label={t({ id: "settings.mcpApp.oauthClient.clientId" })} size="compact"><Input required maxLength={2000} disabled={disabled} value={value.clientId} onChange={handleClientIdChange} /></FormField>
+        <FormField label={t({ id: "settings.mcpApp.oauthClient.clientSecret" })} size="compact"><Input required type="password" autoComplete="new-password" maxLength={16000} disabled={disabled} value={value.clientSecret} onChange={handleClientSecretChange} /></FormField>
         <p className="text-caption text-foreground-muted" data-testid="mcp-oauth-client-fixed">
           {t({ id: "settings.mcpApp.google.fixed" }, {
             method: <InlineCode key="method">{policy.tokenEndpointAuthMethod}</InlineCode>,
@@ -61,22 +69,27 @@ export function McpOAuthClientFields({ value, onChange, policy = null, raftClien
     </div>;
   }
   return <div className="stack-y-3">
-    {modes.length > 1 && <OAuthClientSelect label={t({ id: "settings.mcpApp.oauthClient.label" })} selected={value.mode} items={modes} onChange={handleModeChange} />}
+    {modes.length > 1 && <OAuthClientSelect label={t({ id: "settings.mcpApp.oauthClient.label" })} labelledBy={labelledBy} disabled={disabled} selected={value.mode} items={modes} onChange={handleModeChange} />}
     {value.mode === "keep" && <p className="text-caption text-foreground-muted">{t({ id: "settings.mcpApp.oauthClient.savedHint" })}</p>}
     {value.mode === "custom" && <>
-      <p className="text-caption text-foreground-muted">{t({ id: "settings.mcpApp.oauthClient.hint" })}</p>
-      {redirectUrl && <OAuthRedirectUrlField url={redirectUrl} />}
-      <FormField label={t({ id: "settings.mcpApp.oauthClient.clientId" })} size="compact"><Input required maxLength={2000} value={value.clientId} onChange={handleClientIdChange} /></FormField>
-      <OAuthClientSelect label={t({ id: "settings.mcpApp.oauthClient.method" })} selected={value.method} items={methods} onChange={handleMethodChange} />
-      {value.method !== "none" && <FormField label={t({ id: "settings.mcpApp.oauthClient.clientSecret" })} size="compact"><Input required type="password" autoComplete="new-password" maxLength={16000} value={value.clientSecret} onChange={handleClientSecretChange} /></FormField>}
-      <FormField label={t({ id: "settings.mcpApp.oauthClient.scope" })} size="compact" optional><Input maxLength={4000} value={value.scope} onChange={handleScopeChange} /></FormField>
-      <OAuthClientSelect label={t({ id: "settings.mcpApp.oauthClient.offline" })} selected={value.offline ? "yes" : "no"} items={offlineOptions} onChange={handleOfflineChange} />
+      {setup ? <TemplateOAuthClientSetup setup={setup} redirectUrl={redirectUrl} method={value.method} /> : <>
+        <p className="text-caption text-foreground-muted">{t({ id: "settings.mcpApp.oauthClient.hint" })}</p>
+        {redirectUrl && <OAuthRedirectUrlField url={redirectUrl} />}
+      </>}
+      <FormField label={t({ id: "settings.mcpApp.oauthClient.clientId" })} size="compact"><Input required maxLength={2000} disabled={disabled} value={value.clientId} onChange={handleClientIdChange} /></FormField>
+      <OAuthClientSelect label={t({ id: "settings.mcpApp.oauthClient.method" })} disabled={disabled} selected={value.method} items={methods} onChange={handleMethodChange} />
+      {value.method !== "none" && <FormField label={t({ id: "settings.mcpApp.oauthClient.clientSecret" })} size="compact"><Input required type="password" autoComplete="new-password" maxLength={16000} disabled={disabled} value={value.clientSecret} onChange={handleClientSecretChange} /></FormField>}
+      <FormField label={t({ id: "settings.mcpApp.oauthClient.scope" })} size="compact" optional><Input maxLength={MANAGED_MCP_OAUTH_CLIENT_SCOPE_MAX} disabled={disabled} value={value.scope} onChange={handleScopeChange} /></FormField>
+      <OAuthClientSelect label={t({ id: "settings.mcpApp.oauthClient.offline" })} disabled={disabled} selected={value.offline ? "yes" : "no"} items={offlineOptions} onChange={handleOfflineChange} />
     </>}
   </div>;
 }
 
-function OAuthClientSelect({ label, selected, items, onChange }: {
+function OAuthClientSelect({ label, labelledBy, disabled = false, selected, items, onChange }: {
   label: string;
+  disabled?: boolean;
+  /** Named by a heading outside: no field label of its own. */
+  labelledBy?: string;
   selected: string;
   items: Array<{ value: string; label: string }>;
   onChange: (next: string) => void;
@@ -84,10 +97,11 @@ function OAuthClientSelect({ label, selected, items, onChange }: {
   const handleValueChange = useCallback((next: string | null) => {
     if (typeof next === "string") onChange(next);
   }, [onChange]);
-  return <FormField label={label} size="compact"><Select value={selected} items={items} onValueChange={handleValueChange}>
-    <SelectTrigger className="w-full"><SelectValue /><SelectIcon /></SelectTrigger>
+  const select = <Select value={selected} items={items} onValueChange={handleValueChange} disabled={disabled}>
+    <SelectTrigger className="w-full" aria-labelledby={labelledBy}><SelectValue /><SelectIcon /></SelectTrigger>
     <SelectContent><SelectList>{items.map((item) => <SelectItem key={item.value} value={item.value}><SelectItemText>{item.label}</SelectItemText><SelectItemIndicator /></SelectItem>)}</SelectList></SelectContent>
-  </Select></FormField>;
+  </Select>;
+  return labelledBy ? select : <FormField label={label} size="compact">{select}</FormField>;
 }
 
 /**
@@ -110,7 +124,8 @@ function useOAuthRedirectUrl(enabled: boolean): string | null {
 
 function OAuthRedirectUrlField({ url }: { url: string }) {
   const { formatMessage: t } = useIntl();
-  return <FormField label={t({ id: "settings.mcpApp.oauthClient.redirectUrl" })} hint={t({ id: "settings.mcpApp.oauthClient.redirectUrlHint" })} size="compact">
+  // What to do with the address is a setup step, body text under it, not helper text.
+  return <FormField label={t({ id: "settings.mcpApp.oauthClient.redirectUrl" })} size="compact">
     <div className="flex items-center gap-1">
       <Input readOnly value={url} className="font-mono" />
       <CopyButton text={url} resetKey={url}>
@@ -125,6 +140,7 @@ function OAuthRedirectUrlField({ url }: { url: string }) {
         />}
       </CopyButton>
     </div>
+    <Text.Sans size="small">{t({ id: "settings.mcpApp.oauthClient.redirectUrlHint" })}</Text.Sans>
   </FormField>;
 }
 
@@ -164,4 +180,42 @@ function GoogleOAuthClientSetup({ policy, redirectUrl }: { policy: ManagedMcpOAu
       <li data-testid="mcp-google-oauth-step-paste">{t({ id: "settings.mcpApp.google.step.paste" })}</li>
     </ol>
   </section>;
+}
+
+/**
+ * The template's steps for registering a client by hand with any provider, from the admin-set
+ * guidance: create the app in its console, allow Raft's redirect URL, grant the scopes, paste the
+ * Client ID and secret. The note is the admin's own text, shown as written.
+ */
+function TemplateOAuthClientSetup({ setup, redirectUrl, method }: { setup: ManagedMcpOAuthClientSetup; redirectUrl: string | null; method: OAuthClientDraft["method"] }) {
+  const { formatMessage: t } = useIntl();
+  const scopes = setup.scopes ?? [];
+  return <section className="stack-y-2" aria-label={t({ id: "settings.mcpApp.oauthClient.setup.title" })} data-testid="mcp-template-oauth-setup">
+    <h5 className="text-caption font-bold text-foreground">{t({ id: "settings.mcpApp.oauthClient.setup.title" })}</h5>
+    <ol className="stack-y-2 list-decimal pl-5 text-caption text-foreground-muted">
+      <li data-testid="mcp-template-oauth-step-console">
+        {t({ id: "settings.mcpApp.oauthClient.setup.step.console" })}
+        <SetupLink href={setup.consoleUrl} label={t({ id: "settings.mcpApp.oauthClient.setup.link.console" })} />
+        {setup.docsUrl ? <SetupLink href={setup.docsUrl} label={t({ id: "settings.mcpApp.oauthClient.setup.link.docs" })} /> : null}
+      </li>
+      <li data-testid="mcp-template-oauth-step-redirect">
+        {t({ id: "settings.mcpApp.oauthClient.setup.step.redirect" })}
+        {redirectUrl ? <div className="mt-2"><OAuthRedirectUrlField url={redirectUrl} /></div> : null}
+      </li>
+      {scopes.length > 0 && <li data-testid="mcp-template-oauth-step-scopes">
+        {t({ id: "settings.mcpApp.oauthClient.setup.step.scopes" }, { scopes: <InlineCode key="scopes">{scopes.join(" ")}</InlineCode> })}
+      </li>}
+      {/* Follows the method currently selected below, prefilled or changed: a public client has no secret. */}
+      <li data-testid="mcp-template-oauth-step-paste">{t({ id: method === "none" ? "settings.mcpApp.oauthClient.setup.step.pasteClientId" : "settings.mcpApp.oauthClient.setup.step.paste" })}</li>
+    </ol>
+    {setup.note ? <p className="text-caption text-foreground-muted whitespace-pre-line" data-testid="mcp-template-oauth-note">{setup.note}</p> : null}
+  </section>;
+}
+
+function SetupLink({ href, label }: { href: string; label: string }) {
+  const { formatMessage: t } = useIntl();
+  return <TextLink className="ml-1" render={<a href={href} target="_blank" rel="noopener noreferrer" aria-label={opensInNewTabAriaLabel(t, label)} />}>
+    {label}
+    <TextLinkExternalIcon label={t({ id: "common.opensInNewTab" })} />
+  </TextLink>;
 }

@@ -11,7 +11,6 @@ const OUTCOME_MESSAGE_IDS = {
 // Refusals the server explains with a code. Retrying won't help these, so they
 // get their own message and no Retry; anything else is a plain failure.
 const REFUSAL_MESSAGE_IDS = {
-  computer_upgrade_required: "agent.detail.stopTurn.upgradeRequired",
   computer_offline: "agent.detail.stopTurn.computerOffline",
 } as const;
 

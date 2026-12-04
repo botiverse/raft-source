@@ -201,6 +201,7 @@ function readWindowsMachineUserEnvironment(
       stdio: ["ignore", "pipe", "ignore"],
       env: createWindowsPowerShellChildEnv(env),
       timeout: WINDOWS_ENVIRONMENT_READ_TIMEOUT_MS,
+      windowsHide: true,
     }));
     const parsed = JSON.parse(output || "{}") as { Machine?: unknown; User?: unknown };
     return {
@@ -353,6 +354,7 @@ function resolveCommandOnWindows(
       stdio: ["ignore", "pipe", "ignore"],
       env: createWindowsPowerShellChildEnv(env),
       timeout: WINDOWS_COMMAND_RESOLVE_TIMEOUT_MS,
+      windowsHide: true,
     }));
     timing.push({ phase: "windows_get_command", ms: elapsedMs(startedAt), budgetMs: WINDOWS_COMMAND_RESOLVE_TIMEOUT_MS, outcome: "ok", truncated: false });
     const resolved = output.trim().split(/\r?\n/)[0];
@@ -436,6 +438,7 @@ export function lookupCommandOnPath(command: string, deps: ProbeDeps = {}): Comm
     const output = normalizeExecOutput(execFileSyncFn(locator, [command], {
       stdio: ["ignore", "pipe", "ignore"],
       env,
+      windowsHide: true,
     }));
     const resolved = output.trim().split(/\r?\n/)[0];
     if (resolved) return { command: resolved };
@@ -489,6 +492,7 @@ export function readCommandVersion(command: string, args: string[] = [], deps: P
       env,
       ...(deps.cwd ? { cwd: deps.cwd } : {}),
       timeout: 5000,
+      windowsHide: true,
     }));
     return output.trim().split(/\r?\n/)[0] || null;
   } catch {

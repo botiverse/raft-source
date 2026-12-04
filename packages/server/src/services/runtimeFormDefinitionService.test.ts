@@ -88,8 +88,8 @@ test("Built-in Pi form lists Qwen Token Plan global and CN (team and individual)
   assert.deepEqual(
     providerSource.options.filter((option) => option.value.startsWith("qwen-token-plan")),
     [
-      { value: "qwen-token-plan", label: "Qwen Token Plan", providerKind: "preset" },
-      { value: "qwen-token-plan-cn", label: "Qwen Token Plan CN", providerKind: "preset" },
+      { value: "qwen-token-plan", label: "Qwen Token Plan Team", providerKind: "preset" },
+      { value: "qwen-token-plan-cn", label: "Qwen Token Plan Team CN", providerKind: "preset" },
       { value: "qwen-token-plan-individual", label: "Qwen Token Plan Individual", providerKind: "preset" },
       { value: "qwen-token-plan-individual-cn", label: "Qwen Token Plan Individual CN", providerKind: "preset" },
     ],

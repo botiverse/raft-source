@@ -10,6 +10,7 @@ import {
   createPrepaidCheckout,
   expireOpenPrepaidSessions,
   getPrepaidOffer,
+  knownStripeCustomerId,
   recordPrepaidChargeRefunded,
   recordPrepaidCheckout,
   recordedPrepaidSessionIds,
@@ -18,8 +19,9 @@ import {
   type PrepaidCheckoutRequest,
 } from "./prepaidProBilling";
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
-import { and, eq, inArray, isNull, lt, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, like, lt, sql } from "drizzle-orm";
 import { getDb } from "../db/index";
+import { RefusalError } from "../lib/refusal";
 import type { DatabaseExecutor } from "../db/index";
 import { isInTransaction } from "../db/ambientTransaction";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -34,6 +36,7 @@ import {
   calculateProPrice,
   calculateProPackQuantity,
   calculateProSeatPrice,
+  currentDate,
   currentTimeMs,
   normalizeBillingInterval,
   BILLING_ENTRIES,
@@ -47,11 +50,13 @@ import {
   type BillingPriceSummary,
   type PrepaidOffer,
   type PrepaidSeatsQuote,
+  type ProPricing,
   type ServerId,
   type ServerPlan,
 } from "@botiverse/raft-shared";
-import { countAgentHistoryBlocks7d } from "./agentHistoryBlocks";
+import { countAgentHistoryBlocks7d, countAgentUploadQuotaBlocks7d } from "./agentHistoryBlocks";
 import { getServerBillingEntitlement, getServerBillingUsage } from "./planService";
+import { pricingWithoutSubscription } from "./proPricingConfig";
 import { countExternalChannelsOfServer } from "./externalChannelFreezeState";
 import type { ProductEventSink } from "./productEventScopeDbWriter";
 import type { AgentOrchestrator } from "./agentOrchestrator";
@@ -118,6 +123,23 @@ function getStripe(): Stripe {
   return client;
 }
 
+/**
+ * For the per-person cutover script only (proPricingCutover.ts): the Stripe
+ * client and the four Pro Prices, which it must find configured.
+ */
+export function stripeForPricingCutover(): { stripe: Stripe; priceIds: Required<StripePriceIds> } {
+  const priceIds = getStripePriceIds();
+  if (!priceIds.proPersonMonthly || !priceIds.proPersonAnnual) {
+    throw new Error("STRIPE_PRO_PERSON_MONTHLY_PRICE_ID and STRIPE_PRO_PERSON_ANNUAL_PRICE_ID must be set to run the cutover");
+  }
+  return { stripe: getStripe(), priceIds: priceIds as Required<StripePriceIds> };
+}
+
+/** For the per-person cutover script only: its Stripe write under the server lock every in-app subscription change takes. */
+export function withServerSubscriptionLockForCutover<T>(serverId: string, work: () => Promise<T>): Promise<T> {
+  return withServerSubscriptionMutation(serverId, work);
+}
+
 export function __setStripeForTests(stripe: Stripe | null): void {
   _stripeForTests = stripe;
 }
@@ -154,22 +176,60 @@ function getRequiredEnv(name: string): string {
 
 type PaidBillingPlan = "pro";
 
-interface StripePriceIds {
+/**
+ * The Pro Prices. `proSeat*` are `seat_v1`; `proPerson*` are `person_v2`
+ * ($20 a person, task #proj-commercial:#35), optional until they are set.
+ * All four are recognised on a subscription, so one keeps working whichever
+ * Price the cutover script has left it on (Tenny, #35).
+ */
+export interface StripePriceIds {
   proSeatMonthly: string;
   proSeatAnnual: string;
+  proPersonMonthly?: string;
+  proPersonAnnual?: string;
+}
+
+function optionalEnv(name: string): string | undefined {
+  return process.env[name]?.trim() || undefined;
 }
 
 function getStripePriceIds(): StripePriceIds {
   return {
     proSeatMonthly: getRequiredEnv("STRIPE_PRO_SEAT_MONTHLY_PRICE_ID"),
     proSeatAnnual: getRequiredEnv("STRIPE_PRO_SEAT_ANNUAL_PRICE_ID"),
+    proPersonMonthly: optionalEnv("STRIPE_PRO_PERSON_MONTHLY_PRICE_ID"),
+    proPersonAnnual: optionalEnv("STRIPE_PRO_PERSON_ANNUAL_PRICE_ID"),
   };
+}
+
+/**
+ * A subscription's pricing from its Price. One we don't recognise keeps
+ * seat_v1 but is reported: a person Price env cleared or mistyped after the
+ * cutover would put moved subscriptions back on the old rules (Tenny, #35).
+ */
+function projectedProPricing(subscriptionId: string, priceId: string | undefined, priceIds: Partial<StripePriceIds>): ProPricing {
+  const pricing = pricingFromPriceId(priceId, priceIds);
+  if (pricing) return pricing;
+  console.error(`[Billing] Stripe subscription ${subscriptionId} is on an unrecognised Pro Price ${priceId ?? "(none)"}; counting it as seat_v1`);
+  traceBillingEvent("billing.projection.unknown_price", {
+    stripe_subscription_id: subscriptionId,
+    price_id: priceId ?? "none",
+  });
+  return "seat_v1";
+}
+
+/** Which pricing a Pro Price id is; null when it is none of ours. */
+function pricingFromPriceId(priceId: string | undefined, priceIds: Partial<StripePriceIds>): ProPricing | null {
+  if (!priceId) return null;
+  if (priceId === priceIds.proPersonMonthly || priceId === priceIds.proPersonAnnual) return "person_v2";
+  if (priceId === priceIds.proSeatMonthly || priceId === priceIds.proSeatAnnual) return "seat_v1";
+  return null;
 }
 
 // ── Billing Summary ──
 
-function priceForSummary(plan: string, seatQuantity: number, billingInterval: BillingInterval): BillingPriceSummary | null {
-  if (plan === "pro") return calculateProPrice(seatQuantity, billingInterval);
+function priceForSummary(plan: string, seatQuantity: number, billingInterval: BillingInterval, pricing: ProPricing): BillingPriceSummary | null {
+  if (plan === "pro") return calculateProPrice(seatQuantity, billingInterval, pricing);
   return null;
 }
 
@@ -186,7 +246,7 @@ export async function getBillingSummary(serverId: string) {
     .from(servers)
     .where(and(eq(servers.id, serverId), isNull(servers.deletedAt)));
   const entitlement = await getServerBillingEntitlement(db, serverId);
-  const usage = await getServerBillingUsage(db, serverId);
+  const usage = await getServerBillingUsage(db, serverId, entitlement.pricing);
   // A plan with a history window: how often its agents reached behind it in
   // the last 7 days, for the history upgrade dialog (task #24, C+ step 2).
   // Read beside the rest; its own short deadline bounds it.
@@ -194,6 +254,9 @@ export async function getBillingSummary(serverId: string) {
     ? Promise.resolve(null)
     : countAgentHistoryBlocks7d(serverId);
   const fileUploadQuota = await getFileUploadQuotaSummary(serverId);
+  // A plan with a monthly upload limit: how often it refused its agents'
+  // uploads in the last 7 days, for the upload dialog (task #25). Read beside the rest, as above.
+  const agentUploadQuotaBlocks7dRead = fileUploadQuota.limited ? countAgentUploadQuotaBlocks7d(serverId) : Promise.resolve(null);
   const sub = await getSubscription(serverId);
   const billingInterval = normalizeBillingInterval(entitlement.billingInterval ?? sub?.billingInterval ?? DEFAULT_BILLING_INTERVAL);
   const provisionedHumans = entitlement.provisionedHumanSeats ?? (entitlement.plan === "pro" ? entitlement.capacity.maxHumans : usage.humans);
@@ -216,11 +279,14 @@ export async function getBillingSummary(serverId: string) {
     displayName: PLAN_CONFIG[entitlement.plan].displayName,
     serverPlan: server?.plan ?? "free",
     source: entitlement.source,
+    /** The pricing seats and prices are counted under; clients take it from here, never decide it. */
+    pricing: entitlement.pricing,
     sourceConflict,
     capacity: entitlement.capacity,
     usage,
     fileUploadQuota,
     agentHistoryBlocks7d: await agentHistoryBlocks7dRead,
+    agentUploadQuotaBlocks7d: await agentUploadQuotaBlocks7dRead,
     provisioned: {
       humans: entitlement.appsumo ? entitlement.capacity.maxHumans : provisionedHumans,
       agents: entitlement.appsumo ? entitlement.capacity.maxAgents : provisionedAgents,
@@ -229,8 +295,13 @@ export async function getBillingSummary(serverId: string) {
       firstPackTrialEndsAt: entitlement.firstPackTrialEndsAt ?? null,
     },
     // Prepaid time has no recurring price and no subscription to show (an old canceled one is history).
-    price: entitlement.appsumo || entitlement.prepaid ? null : priceForSummary(entitlement.plan, entitlement.proPackQuantity ?? 0, billingInterval),
+    price: entitlement.appsumo || entitlement.prepaid ? null : priceForSummary(entitlement.plan, entitlement.proPackQuantity ?? 0, billingInterval, entitlement.pricing),
     prepaid: entitlement.prepaid ?? null,
+    // Whether owners get Stripe's customer portal (Manage in Stripe): the server
+    // has a Stripe customer, from a subscription (current or ended) or prepaid
+    // with Alipay (task #36), so its invoices and billing details are there even
+    // with no subscription now. Never for AppSumo or the internal plans.
+    stripePortal: !appsumoBillingReserved && !isInternalUnlimitedPlan && Boolean(await knownStripeCustomerId(serverId)),
     subscription: sub && !entitlement.prepaid && (!isInternalUnlimitedPlan || sourceConflict)
       ? {
           status: sub.status,
@@ -250,6 +321,7 @@ export async function getBillingSummary(serverId: string) {
     stripe_configured: summary.stripeConfigured,
     subscription_status: summary.subscription?.status ?? "none",
     billing_interval: billingInterval,
+    pricing_version: summary.pricing,
     seat_quantity: summary.provisioned.proPackQuantity,
     provisioned_human_seats: summary.provisioned.humans,
     provisioned_agent_seats: summary.provisioned.agents,
@@ -432,7 +504,16 @@ function toBillingTraceId(value: unknown): string | null {
   return trimmed;
 }
 
-function proSeatPriceIdForInterval(priceIds: StripePriceIds | Partial<StripePriceIds>, billingInterval: BillingInterval): string | undefined {
+function proSeatPriceIdForInterval(
+  priceIds: StripePriceIds | Partial<StripePriceIds>,
+  billingInterval: BillingInterval,
+  pricing: ProPricing,
+): string | undefined {
+  if (pricing === "person_v2") {
+    const id = billingInterval === "annual" ? priceIds.proPersonAnnual : priceIds.proPersonMonthly;
+    if (!id) throw new Error(`STRIPE_PRO_PERSON_${billingInterval === "annual" ? "ANNUAL" : "MONTHLY"}_PRICE_ID is not configured`);
+    return id;
+  }
   return billingInterval === "annual" ? priceIds.proSeatAnnual : priceIds.proSeatMonthly;
 }
 
@@ -453,7 +534,9 @@ function buildCheckoutContract(input: BillingCheckoutRequest, userId: string, se
     input.agentSeatQuantity ?? input.agentSeats ?? input.provisionedAgentSeats,
     "agentSeatQuantity",
   ) ?? 0;
-  const seatQuantity = explicitSeats ?? calculateProPackQuantity(requestedHumans, requestedAgents);
+  // A new subscription takes the pricing of the day (proPricingConfig); it then keeps its Price.
+  const pricing = pricingWithoutSubscription(serverId, currentDate());
+  const seatQuantity = explicitSeats ?? calculateProPackQuantity(requestedHumans, requestedAgents, pricing);
   const provisionedAgentSeats = seatQuantity * PRO_AGENT_SEAT_BLOCK_SIZE;
   const billingTraceId = toBillingTraceId(input.billingTraceId);
   let defaultSeatQuantity: number | null = null;
@@ -464,6 +547,7 @@ function buildCheckoutContract(input: BillingCheckoutRequest, userId: string, se
   }
   const metadata = {
     pricingContract: RAFT_PRO_SEAT_PRICING_CONTRACT,
+    proPricing: pricing,
     serverId,
     userId,
     targetPlan: "pro",
@@ -491,7 +575,7 @@ function buildCheckoutContract(input: BillingCheckoutRequest, userId: string, se
   const subscriptionData: Stripe.Checkout.SessionCreateParams.SubscriptionData = {
     metadata,
   };
-  const lineItems = [{ price: proSeatPriceIdForInterval(priceIds, billingInterval)!, quantity: seatQuantity }];
+  const lineItems = [{ price: proSeatPriceIdForInterval(priceIds, billingInterval, pricing)!, quantity: seatQuantity }];
   return {
     lineItems,
     metadata,
@@ -679,14 +763,19 @@ export async function createCheckoutSession(
       default_seat_quantity: contract.analyticsMetadata.defaultSeatQuantity ? Number(contract.analyticsMetadata.defaultSeatQuantity) : null,
     });
     const existing = await getSubscription(serverId);
+    // One Stripe customer per server: a server that paid prepaid time first
+    // (Alipay) subscribes on that customer, so Manage in Stripe lists every
+    // invoice (cindyz, task #36). Stripe then sees a returning customer, so
+    // first-time-only promotion codes don't apply to it.
+    const customerId = existing?.stripeCustomerId ?? await knownStripeCustomerId(serverId);
     // The webhook reads these back from the session when it records the purchase.
     const sessionMetadata = {
       ...contract.metadata,
       ...contract.analyticsMetadata,
-      returningCustomer: String(Boolean(existing?.stripeCustomerId)),
+      returningCustomer: String(Boolean(customerId)),
     };
     const promotionId = code ? await resolveCheckoutPromotion(stripe, code, {
-      customerId: existing?.stripeCustomerId ?? null,
+      customerId: customerId ?? null,
       priceId: contract.lineItems[0].price!,
       interval: contract.metadata.billingInterval === "annual" ? "year" : "month",
       secretKey: process.env.STRIPE_SECRET_KEY ?? "",
@@ -696,7 +785,7 @@ export async function createCheckoutSession(
       success_url: successUrl,
       cancel_url: cancelUrl,
       client_reference_id: serverId,
-      customer: existing?.stripeCustomerId,
+      customer: customerId ?? undefined,
       ...(promotionId ? { discounts: [{ promotion_code: promotionId }] } : { allow_promotion_codes: true }),
       line_items: contract.lineItems,
       metadata: sessionMetadata,
@@ -735,7 +824,7 @@ export async function createCheckoutSession(
     traceBillingEvent("billing.checkout.session.created", {
       server_id: serverId,
       billing_trace_id: contract.metadata.billingTraceId ?? null,
-      existing_customer_present: Boolean(existing?.stripeCustomerId),
+      existing_customer_present: Boolean(customerId),
       promotion_codes_enabled: !promotionId,
       stripe_session_url_present: Boolean(session.url),
       line_item_count: contract.lineItems.length,
@@ -774,7 +863,7 @@ export async function inspectStripeBillingForAppSumo(input: {
 
 // ── Existing Subscription Seat Quantity Updates ──
 
-function subscriptionMetadataForSeatQuantity(
+export function subscriptionMetadataForSeatQuantity(
   stripeSub: Stripe.Subscription,
   seatQuantity: number,
   overrides: Partial<Record<string, string>> = {},
@@ -810,13 +899,15 @@ function getProSeatSubscriptionItem(
   priceIds: Partial<StripePriceIds> = getConfiguredPriceIdsBestEffort(),
 ): Stripe.SubscriptionItem | null {
   return getSubscriptionItemByPrice(stripeSub, priceIds.proSeatMonthly)
-    ?? getSubscriptionItemByPrice(stripeSub, priceIds.proSeatAnnual);
+    ?? getSubscriptionItemByPrice(stripeSub, priceIds.proSeatAnnual)
+    ?? getSubscriptionItemByPrice(stripeSub, priceIds.proPersonMonthly)
+    ?? getSubscriptionItemByPrice(stripeSub, priceIds.proPersonAnnual);
 }
 
 function billingIntervalFromPriceId(priceId: string | undefined, priceIds: Partial<StripePriceIds>): BillingInterval | null {
   if (!priceId) return null;
-  if (priceIds.proSeatAnnual && priceId === priceIds.proSeatAnnual) return "annual";
-  if (priceIds.proSeatMonthly && priceId === priceIds.proSeatMonthly) return "monthly";
+  if (priceId === priceIds.proSeatAnnual || priceId === priceIds.proPersonAnnual) return "annual";
+  if (priceId === priceIds.proSeatMonthly || priceId === priceIds.proPersonMonthly) return "monthly";
   return null;
 }
 
@@ -1112,6 +1203,14 @@ function discountAmountFromInvoice(invoice: Stripe.Invoice): number {
   return (invoice.total_discount_amounts ?? []).reduce((total, discount) => total + discount.amount, 0);
 }
 
+/** A seat change below the seats the server uses now; the same code and sentence as prepaid checkout's. */
+function seatQuantityBelowUsage(minimum: number): RefusalError {
+  return new RefusalError(400, {
+    code: "seat_quantity_below_usage",
+    error: `This server uses ${minimum} ${minimum === 1 ? "seat" : "seats"} now, so choose at least ${minimum}.`,
+  });
+}
+
 export async function previewProPackQuantityUpdate(
   serverId: string,
   userId: string,
@@ -1140,11 +1239,10 @@ export async function previewProPackQuantityUpdate(
     if (requestedPackQuantity <= currentPackQuantity) {
       throw new Error("Seat update preview is only available when adding seats");
     }
-    const usage = await getServerBillingUsage(getDb(), serverId);
+    // The subscription's own pricing, as the confirm below counts it (Tenny, #proj-commercial:#35).
+    const usage = await getServerBillingUsage(getDb(), serverId, sub.proPricing);
     const minimumSeatQuantity = Math.max(1, Math.ceil(usage.universalSeats));
-    if (requestedPackQuantity < minimumSeatQuantity) {
-      throw new Error(`seatQuantity must be at least ${minimumSeatQuantity} to cover current server usage`);
-    }
+    if (requestedPackQuantity < minimumSeatQuantity) throw seatQuantityBelowUsage(minimumSeatQuantity);
     const stripe = getStripe();
     const stripeSub = await stripe.subscriptions.retrieve(sub.stripeSubscriptionId);
     if (hasPendingUpdate(stripeSub)) throw new Error("A seat update is already pending Stripe payment confirmation");
@@ -1308,24 +1406,24 @@ async function applyProPackQuantityUpdate(
     throw new Error("Seat update preview is invalid or expired");
   }
 
+  // The subscription's own pricing (its Stripe Price), not the server default (task #proj-commercial:#35).
+  const pricing = sub.proPricing;
   const currentHumanSeats = Math.max(1, sub.provisionedHumanSeats);
   const currentAgentSeats = Math.max(0, sub.provisionedAgentSeats);
   const currentPackQuantity = Math.max(1, sub.proPackQuantity);
   const requestedPackQuantity = requestedSeatQuantity
     ?? (requestedHumanSeatQuantity == null && requestedAgentSeats == null
       ? null
-      : calculateProPackQuantity(requestedHumanSeatQuantity ?? currentHumanSeats, requestedAgentSeats ?? currentAgentSeats));
+      : calculateProPackQuantity(requestedHumanSeatQuantity ?? currentHumanSeats, requestedAgentSeats ?? currentAgentSeats, pricing));
   if (!requestedPackQuantity) {
     throw new Error("seatQuantity is required");
   }
   if (previewClaims && previewClaims.requestedPackQuantity !== requestedPackQuantity) {
     throw new Error("Seat update preview is invalid or expired");
   }
-  const usage = await getServerBillingUsage(getDb(), serverId);
+  const usage = await getServerBillingUsage(getDb(), serverId, pricing);
   const minimumSeatQuantity = Math.max(1, Math.ceil(usage.universalSeats));
-  if (requestedPackQuantity < minimumSeatQuantity) {
-    throw new Error(`seatQuantity must be at least ${minimumSeatQuantity} to cover current server usage`);
-  }
+  if (requestedPackQuantity < minimumSeatQuantity) throw seatQuantityBelowUsage(minimumSeatQuantity);
   const currentPeriodEnd = sub.currentPeriodEnd;
   const stripe = getStripe();
   const stripeSub = await stripe.subscriptions.retrieve(sub.stripeSubscriptionId);
@@ -1478,6 +1576,8 @@ async function applyProPackQuantityUpdate(
 
 // ── Customer Portal ──
 
+const BILLING_PORTAL_UNAVAILABLE = "billing_portal_unavailable";
+
 export async function createPortalSession(
   serverId: string,
   returnUrl: string,
@@ -1487,33 +1587,34 @@ export async function createPortalSession(
     server_id: serverId,
     ...traceStripeBillingState(),
   });
-  try {
-    if (!isStripeBillingFlagEnabled()) throw new Error("Billing is not configured (STRIPE_BILLING_ENABLED must be true)");
-    const stripe = getStripe();
-    const sub = await getSubscription(serverId);
-    if (!sub) {
-      traceBillingEvent("billing.portal.rejected", { server_id: serverId, reason: "missing_subscription" });
-      throw new Error("No active subscription");
-    }
-
-    const session = await stripe.billingPortal.sessions.create({
-      customer: sub.stripeCustomerId,
-      return_url: returnUrl,
-    });
-
-    traceBillingEvent("billing.portal.session.created", {
-      server_id: serverId,
-      stripe_customer_present: Boolean(sub.stripeCustomerId),
-      stripe_portal_url_present: Boolean(session.url),
-    });
-    return session.url;
-  } catch (error) {
-    traceBillingEvent("billing.portal.failed", {
-      server_id: serverId,
-      ...traceAttrs.error(error),
-    });
-    throw error;
+  if (!isStripeBillingFlagEnabled()) throw new Error("Billing is not configured (STRIPE_BILLING_ENABLED must be true)");
+  const stripe = getStripe();
+  // The customer the server paid as: its subscription's, else the one its
+  // latest prepaid (Alipay) Checkout created (task #36). No subscription is
+  // needed: the portal is where invoices and billing details are.
+  const customer = await knownStripeCustomerId(serverId);
+  if (!customer) {
+    traceBillingEvent("billing.portal.rejected", { server_id: serverId, reason: "missing_customer" });
+    throw new RefusalError(409, { code: BILLING_PORTAL_UNAVAILABLE, error: "This server has not paid through Stripe yet, so there are no invoices to show." });
   }
+  let session: Stripe.BillingPortal.Session;
+  try {
+    session = await stripe.billingPortal.sessions.create({ customer, return_url: returnUrl });
+  } catch (error) {
+    // Stripe's message and param name the customer: neither is answered,
+    // logged or traced (as checkout); only the class and Stripe's code.
+    const code = error && typeof error === "object" && typeof (error as { code?: unknown }).code === "string" ? (error as { code: string }).code : null;
+    traceBillingEvent("billing.portal.failed", { server_id: serverId, ...traceAttrs.error(error), stripe_error_code: code });
+    if (code === "resource_missing") {
+      throw new RefusalError(409, { code: BILLING_PORTAL_UNAVAILABLE, error: "Stripe no longer has this server's billing record. Contact support for past invoices." });
+    }
+    throw new Error("Stripe did not open the billing portal");
+  }
+  traceBillingEvent("billing.portal.session.created", {
+    server_id: serverId,
+    stripe_portal_url_present: Boolean(session.url),
+  });
+  return session.url;
 }
 
 /**
@@ -1842,19 +1943,99 @@ export async function refreshSubscriptionForServerIfStale(serverId: string, now:
   await refreshSubscriptionStatus(sub);
 }
 
+/** Rows a sweep run refreshes at most; the next hour takes the rest, oldest first. */
+export const STALE_SUBSCRIPTION_SWEEP_LIMIT = 50;
+/** A renewal webhook normally lands within minutes of the period end; give it an hour. */
+const STALE_SUBSCRIPTION_SWEEP_GRACE_MS = 60 * 60 * 1000;
+
+export interface StaleSubscriptionSweepResult {
+  checked: number;
+  changed: number;
+  failed: number;
+  skipped?: "stripe_not_configured";
+}
+
+/**
+ * Hourly backstop for a subscription row whose period ended without the
+ * renewal or cancellation webhook reaching us (#proj-commercial:#35: three
+ * `past_due` rows Stripe had canceled in August kept Pro, because the passive
+ * refresh above runs only when a member does something). Re-reads each from
+ * Stripe through the same projection as every other refresh, so a canceled
+ * subscription moves its Server to Free with the usual downgrade countdown.
+ * Only Stripe ids (`sub_`): manual grants have nothing to re-read. Runs in the
+ * maintenance cycle, which one replica claims per run (maintenanceCycle.ts).
+ */
+export async function sweepStaleSubscriptions(now: Date = new Date()): Promise<StaleSubscriptionSweepResult> {
+  if (!isStripeConfigured()) {
+    traceBillingEvent("billing.stale_subscription_sweep.skipped", {
+      reason: "stripe_not_configured",
+      ...traceStripeBillingState(),
+    });
+    return { checked: 0, changed: 0, failed: 0, skipped: "stripe_not_configured" };
+  }
+  const db = getDb();
+  const candidates = await db
+    .select()
+    .from(subscriptions)
+    .where(and(
+      inArray(subscriptions.status, ["active", "past_due"]),
+      lt(subscriptions.currentPeriodEnd, new Date(now.getTime() - STALE_SUBSCRIPTION_SWEEP_GRACE_MS)),
+      like(subscriptions.stripeSubscriptionId, "sub\\_%"),
+    ))
+    .orderBy(asc(subscriptions.currentPeriodEnd))
+    .limit(STALE_SUBSCRIPTION_SWEEP_LIMIT);
+  let changed = 0;
+  let failed = 0;
+  for (const sub of candidates) {
+    // refreshSubscriptionStatus never throws; the read-back is guarded so one
+    // row's failure cannot stop the rest.
+    let outcome: SubscriptionRefreshOutcome = "failed";
+    let after: { status: string; currentPeriodEnd: Date | null } | undefined;
+    try {
+      outcome = await refreshSubscriptionStatus(sub);
+      [after] = await db
+        .select({ status: subscriptions.status, currentPeriodEnd: subscriptions.currentPeriodEnd })
+        .from(subscriptions)
+        .where(eq(subscriptions.serverId, sub.serverId));
+    } catch (err) {
+      outcome = "failed";
+      console.error(`[Billing] Stale subscription sweep failed for server ${sub.serverId}:`, err);
+    }
+    const rowChanged = outcome === "refreshed" && after != null
+      && (after.status !== sub.status || !sameTimestamp(after.currentPeriodEnd, sub.currentPeriodEnd));
+    if (outcome !== "refreshed") failed += 1;
+    if (rowChanged) changed += 1;
+    traceBillingEvent("billing.stale_subscription_sweep.row", {
+      server_id: sub.serverId,
+      old_status: sub.status,
+      new_status: after?.status ?? sub.status,
+      outcome,
+      changed: rowChanged,
+    });
+  }
+  const result = { checked: candidates.length, changed, failed };
+  traceBillingEvent("billing.stale_subscription_sweep.completed", result);
+  if (candidates.length > 0) {
+    console.log(`[Billing] Stale subscription sweep: checked ${result.checked}, changed ${result.changed}, failed ${result.failed}`);
+  }
+  return result;
+}
+
+type SubscriptionRefreshOutcome = "refreshed" | "failed" | "skipped";
+
 /**
  * Verify subscription status with Stripe and update local record.
  * Used by billing reads and stale entitlement checks to recover from missed
- * Stripe webhooks before making local plan/capacity decisions.
+ * Stripe webhooks before making local plan/capacity decisions. Never throws.
  */
-async function refreshSubscriptionStatus(sub: typeof subscriptions.$inferSelect): Promise<void> {
+async function refreshSubscriptionStatus(sub: typeof subscriptions.$inferSelect): Promise<SubscriptionRefreshOutcome> {
   if (!isStripeConfigured()) {
     traceBillingEvent("billing.subscription_refresh.skipped", {
       server_id: sub.serverId,
       reason: "stripe_not_configured",
       ...traceStripeBillingState(),
     });
-    return;
+    return "skipped";
   }
 
   try {
@@ -1873,12 +2054,14 @@ async function refreshSubscriptionStatus(sub: typeof subscriptions.$inferSelect)
       server_id: sub.serverId,
       stripe_subscription_present: true,
     });
+    return "refreshed";
   } catch (err) {
     traceBillingEvent("billing.subscription_refresh.failed", {
       server_id: sub.serverId,
       ...traceAttrs.error(err),
     });
     console.error(`[Billing] Failed to refresh subscription for server ${sub.serverId}:`, err);
+    return "failed";
   }
 }
 
@@ -1954,8 +2137,8 @@ function getStripeCustomerId(value: unknown): string | null {
 
 function inferPlanFromItems(stripeSub: Stripe.Subscription, priceIds: Partial<StripePriceIds>): PaidBillingPlan | null {
   const priceIdSet = new Set(stripeSub.items.data.map((item) => item.price.id));
-  if ((priceIds.proSeatMonthly && priceIdSet.has(priceIds.proSeatMonthly))
-    || (priceIds.proSeatAnnual && priceIdSet.has(priceIds.proSeatAnnual))) return "pro";
+  const ours = [priceIds.proSeatMonthly, priceIds.proSeatAnnual, priceIds.proPersonMonthly, priceIds.proPersonAnnual];
+  if (ours.some((id) => id && priceIdSet.has(id))) return "pro";
   return null;
 }
 
@@ -1963,6 +2146,8 @@ function getConfiguredPriceIdsBestEffort(): Partial<StripePriceIds> {
   return {
     proSeatMonthly: process.env.STRIPE_PRO_SEAT_MONTHLY_PRICE_ID?.trim(),
     proSeatAnnual: process.env.STRIPE_PRO_SEAT_ANNUAL_PRICE_ID?.trim(),
+    proPersonMonthly: optionalEnv("STRIPE_PRO_PERSON_MONTHLY_PRICE_ID"),
+    proPersonAnnual: optionalEnv("STRIPE_PRO_PERSON_ANNUAL_PRICE_ID"),
   };
 }
 
@@ -1993,6 +2178,8 @@ function buildProjectionFromStripeSubscription(stripeSub: Stripe.Subscription, f
     provisionedHumanSeats: seatQuantity,
     provisionedAgentSeats: seatQuantity * PRO_AGENT_SEAT_BLOCK_SIZE,
     proPackQuantity: seatQuantity,
+    // No recognised seat item: report what the subscription is on instead.
+    proPricing: projectedProPricing(stripeSub.id, proSeatItem?.price.id ?? stripeSub.items.data.map((item) => item.price.id).join(","), priceIds),
     trialFreePackQuantity: 0,
     firstPackTrialEndsAt: null,
   };
@@ -2415,21 +2602,12 @@ async function handleSubscriptionDeleted(stripeSub: Stripe.Subscription, eventId
 
 /**
  * What follows a paid-source projection of `servers.plan` (Stripe or
- * prepaid): Joint caps, the external channel freeze, the hosted runtime's
+ * prepaid): the external channel freeze, the hosted runtime's
  * spend limit, open upgrade requests, seat-full join notices, and the clients.
  * Each step is best effort; its own sweep is the backstop. `changed`: the
  * plan, the seats or the billing record moved.
  */
 async function reconcileAfterPaidProjection(serverId: string, change: { previousPlan: ServerPlan; nextPlan: ServerPlan; now: Date; changed: boolean }): Promise<void> {
-  // Contract v0.3 §18.8: a plan change can move a joint over (or back within)
-  // its free-server cap. Observe it now instead of waiting for the hourly
-  // sweep. Best effort: the sweep is the backstop if this fails.
-  try {
-    const { reconcileJointsForServer } = await import("./jointChannelLimitService");
-    await reconcileJointsForServer(serverId, change.now);
-  } catch (err) {
-    console.error(`[Billing] Joint over-limit reconcile failed for server ${serverId}:`, err instanceof Error ? err.message : err);
-  }
   // The free plan's external channel freeze: an upgrade lifts it at once, a
   // downgrade of a server in more than one external channel freezes it at
   // once (no grace). Best effort: the sweep is the backstop.
@@ -2595,7 +2773,7 @@ async function syncStripeSubscriptionProjection(
       plan: projection.plan, billingInterval: projection.billingInterval,
       stripeProPackItemId: projection.stripeProPackItemId, status,
       provisionedHumanSeats: projection.provisionedHumanSeats, provisionedAgentSeats: projection.provisionedAgentSeats,
-      proPackQuantity: projection.proPackQuantity, trialFreePackQuantity: projection.trialFreePackQuantity,
+      proPackQuantity: projection.proPackQuantity, proPricing: projection.proPricing, trialFreePackQuantity: projection.trialFreePackQuantity,
       firstPackTrialEndsAt: projection.firstPackTrialEndsAt, currentPeriodStart, currentPeriodEnd,
       cancelAtPeriodEnd, createdByUserId: userId, updatedByUserId: userId, lastProviderEventId: opts.eventId ?? null,
     }).onConflictDoUpdate({
@@ -2615,7 +2793,7 @@ async function syncStripeSubscriptionProjection(
         plan: projection.plan, billingInterval: projection.billingInterval,
         stripeProPackItemId: projection.stripeProPackItemId, status,
         provisionedHumanSeats: projection.provisionedHumanSeats, provisionedAgentSeats: projection.provisionedAgentSeats,
-        proPackQuantity: projection.proPackQuantity, trialFreePackQuantity: projection.trialFreePackQuantity,
+        proPackQuantity: projection.proPackQuantity, proPricing: projection.proPricing, trialFreePackQuantity: projection.trialFreePackQuantity,
         firstPackTrialEndsAt: projection.firstPackTrialEndsAt, currentPeriodStart, currentPeriodEnd,
         cancelAtPeriodEnd, updatedByUserId: userId, lastProviderEventId: opts.eventId ?? null, updatedAt: now,
       },
@@ -2667,7 +2845,7 @@ async function syncStripeSubscriptionProjection(
 
 
   const afterProjectionCommit = async () => {
-    await syncPaidLifecycleForServer(serverId).catch(() => { traceBillingEvent("billing.paid_lifecycle.sync_pending"); });
+    await syncPaidLifecycleForServer(serverId, existing?.createdByUserId ? [existing.createdByUserId] : []).catch(() => { traceBillingEvent("billing.paid_lifecycle.sync_pending"); });
     await reconcileAfterPaidProjection(serverId, { previousPlan: srv.plan as ServerPlan, nextPlan, now: new Date(now), changed: shouldBroadcast });
   };
   const deferred = billingAfterCommit.getStore();

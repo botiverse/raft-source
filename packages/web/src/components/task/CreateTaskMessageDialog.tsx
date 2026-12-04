@@ -1,4 +1,4 @@
-import { Button, Field, FieldDescription, Textarea } from "@botiverse/raft-ui";
+import { Button, Field, Text, Textarea } from "@botiverse/raft-ui";
 import { useCallback, useMemo, useRef, useState } from "react";
 import type { ChangeEvent, FormEvent, KeyboardEvent } from "react";
 import { useIntl } from "react-intl";
@@ -97,11 +97,12 @@ export function CreateTaskMessageDialog({
   return (
     <DialogCard
       title={formatMessage({ id: "task.create.heading" }, { count: 1 })}
-      description={fixedChannelLabel ? formatMessage({ id: "task.create.postsIn" }, { channel: fixedChannelLabel }) : undefined}
       onClose={onClose}
       narrow="sheet"
     >
       <form ref={formRef} onSubmit={handleSubmit} className="stack-y-4 md:pointer-fine:stack-y-3">
+        {/* Where it posts is data, not helper text: body text above the fields. */}
+        {fixedChannelLabel ? <Text.Sans size="small">{formatMessage({ id: "task.create.postsIn" }, { channel: fixedChannelLabel })}</Text.Sans> : null}
         {error ? <Banner intent="warning">{error}</Banner> : null}
         {fixedChannelId ? null : (
           <CreateTaskChannelField
@@ -123,9 +124,6 @@ export function CreateTaskMessageDialog({
             aria-label={placeholder}
             data-testid="create-task-message"
           />
-          <FieldDescription data-testid="create-task-message-hint">
-            {formatMessage({ id: "task.create.messageHint" })}
-          </FieldDescription>
         </Field>
         <CreateTaskStatusField status={status} items={statusItems} onValueChange={handleStatusChange} />
         <DialogCardFooter>

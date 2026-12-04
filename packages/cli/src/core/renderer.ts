@@ -97,7 +97,7 @@ export function renderError(io: CliIo, err: CliError): void {
     const payload: Record<string, unknown> = {
       ok: false,
       error: {
-        code: err.code,
+        ...(err.code === undefined ? {} : { code: err.code }),
         message: err.message,
         fault_domain: err.fault_domain ?? null,
         layer: err.layer ?? null,
@@ -142,8 +142,8 @@ export const formatErrorEnvelope = axSurface(
     const omitRestated = err.textDetailMode === "omit_restated_lines";
     const lines: string[] = [];
     lines.push(`Error: ${err.message}`);
-    // An informative error is its sentence and its next step: no code line (CliErrorOptions.informative).
-    if (!err.informative) lines.push(`Code: ${err.code}`);
+    // An error with no code is its sentence and its next step (CliErrorOptions.code).
+    if (err.code !== undefined) lines.push(`Code: ${err.code}`);
     if (err.fault_domain && err.fault_domain !== err.layer) {
       lines.push(`Fault domain: ${err.fault_domain}`);
     }

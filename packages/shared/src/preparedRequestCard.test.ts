@@ -1,7 +1,7 @@
 // RFC 085 request:prepare in shared: what an agent may send, what a card stores, how the card is drawn (its form keyed
 // by the digest it shows), and the state older clients are served for a declined card.
 import assert from "node:assert/strict";
-import { actionCardActionSchema, storedActionCardActionSchema, withServedActionCardState, ACTION_CARD_STATES_SERVED_AS } from "./actionCards";
+import { actionCardActionSchema, isClosedActionCard, storedActionCardActionSchema, withAgentReadActionCardState, withServedActionCardState, ACTION_CARD_STATES_SERVED_AS } from "./actionCards";
 import {
   buildActionCardSpec, buildParsedActionCardSpec, buildPreparedRequestForms, withActionCardForms, type ActionCardSpecBuildContext,
 } from "./actionCardSpecBuilder";
@@ -78,8 +78,8 @@ test("the card: the decision form keyed by the digest it shows, the note as plai
   assert.ok(text.includes(`"form":"${preparedRequestFormId(DIGEST)}"`), "the card's button opens the digest's form");
 });
 
-test("declined is served to every client as expired, a state they all know; other states as they are", () => {
-  assert.deepEqual(ACTION_CARD_STATES_SERVED_AS, { declined: "expired" });
+test("declined and closed are served to every client as expired, a state they all know; other states as they are", () => {
+  assert.deepEqual(ACTION_CARD_STATES_SERVED_AS, { declined: "expired", closed: "expired" });
   assert.deepEqual(withServedActionCardState({ kind: "action-card", state: "declined", result: { kind: "prepared-request", outcome: "declined" } }),
     { kind: "action-card", state: "expired", result: { kind: "prepared-request", outcome: "declined" } });
   for (const state of ["prepared", "executed", "expired", "withdrawn", "reconfirm_required", "frozen"]) {
@@ -87,6 +87,31 @@ test("declined is served to every client as expired, a state they all know; othe
     assert.equal(withServedActionCardState(metadata), metadata, state);
   }
   assert.equal(withServedActionCardState(null), null);
+});
+
+test("a closed question card: people's clients are served expired with who closed it; an agent reads closed; declined is expired for both", () => {
+  const closedBy = { userId: "0f1e2d3c-4b5a-4968-8776-655443322110", handle: "tenny" };
+  const stored = { kind: "action-card", state: "closed", closedAt: "2026-10-30T11:00:00Z", closedBy };
+  // Served to a person's client: a state the released apps know, with what tells it from an expiry.
+  const served = withServedActionCardState(stored);
+  assert.deepEqual(served, { ...stored, state: "expired" });
+  assert.equal(isClosedActionCard(served), true);
+  assert.equal(isClosedActionCard(stored), true);
+  // An agent reads the stored state, from storage and from the payload built for people alike.
+  assert.equal(withAgentReadActionCardState(stored), stored);
+  assert.deepEqual(withAgentReadActionCardState(served), stored);
+  // A card that really expired, or ended any other way, is not a closed one, for either reader.
+  for (const state of ["expired", "withdrawn", "executed", "prepared"]) {
+    const other = { kind: "action-card", state };
+    assert.equal(isClosedActionCard(other), false, state);
+    assert.equal(isClosedActionCard({ ...other, closedBy: null }), false, state);
+    assert.equal(withAgentReadActionCardState(other), other, state);
+  }
+  // `declined` is unchanged: expired for a person's client, and still expired for an agent.
+  const declined = withServedActionCardState({ kind: "action-card", state: "declined", result: { kind: "prepared-request", outcome: "declined" } });
+  assert.equal((declined as { state: string }).state, "expired");
+  assert.equal(withAgentReadActionCardState(declined), declined);
+  assert.equal(withAgentReadActionCardState(null), null);
 });
 
 function withForms(action: PreparedRequestAction, ctx: ActionCardSpecBuildContext) {

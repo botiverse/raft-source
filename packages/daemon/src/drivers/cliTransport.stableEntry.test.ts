@@ -8,6 +8,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import os from "node:os";
 import path from "node:path";
 import { __resetAgentCredentialProxyForTest } from "../agentCredentialProxy";
+import { __resetDormantLaunchesForTest, installDormantLaunches, isAgentDormant, keepLaunchDormantForJobs } from "../agentDormantLaunch";
+import { parseWorkerName, workerKey } from "../worker/workerIdentity";
 import { buildCliStableEntryDir, POWERSHELL_WRAPPER_ENV_NAMES, prepareCliTransport, upgradeExistingAgentWrappers } from "./cliTransport";
 import type { SpawnContext } from "./types";
 
@@ -134,6 +136,45 @@ test("on Windows the stable entry has .cmd and .ps1 flavors that say they are th
     }
     assert.ok(existsSync(path.join(stableDir, "slock.cmd")) && existsSync(path.join(stableDir, "slock.ps1")));
   } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// #154: a launch kept dormant for the agent's `raft proc` jobs ends
+// (next_launch) only once the next launch's stable entry carries its token;
+// a Worker's launch never ends it. Reverse-verified: drop the
+// `endAgentDormancy` after the stable entry write and the dormancy stays.
+test("#154: the next launch ends a dormant launch right after writing the stable entry; a Worker's launch does not", { skip: process.platform === "win32" }, async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "raft-stable-entry-dormant-"));
+  const ended: Array<{ cause: unknown; stableEntryToken: string }> = [];
+  const stableEntryToken = () => {
+    const wrapper = readFileSync(path.join(buildCliStableEntryDir(path.join(tmp, "home"), AGENT), "raft"), "utf8");
+    const tokenFile = /SLOCK_AGENT_PROXY_TOKEN_FILE='([^']+)'/.exec(wrapper)?.[1];
+    return tokenFile ? readFileSync(tokenFile, "utf8") : "";
+  };
+  installDormantLaunches({
+    hasRunningJob: () => true,
+    recordEvent: (name, attrs) => {
+      if (name === "daemon.agent.dormant.ended") ended.push({ cause: attrs.cause, stableEntryToken: stableEntryToken() });
+    },
+  });
+  try {
+    const cliPath = path.join(tmp, "fake-cli.cjs");
+    writeFileSync(cliPath, "", "utf8");
+    await prepareCliTransport({ ...makeCtx(tmp, "b5b6d993-old", cliPath), config: { runtime: "claude", serverUrl: "https://test.slock.dev", authToken: "", agentCredentialKey: "sk_agent_simons", agentCredentialId: "cred-old" } as never }, {}, "linux");
+    assert.equal(keepLaunchDormantForJobs({ agentId: AGENT, launchId: "b5b6d993-old", credentialIds: ["cred-old"], revoke: () => {}, host: "oar", reason: "cold_idle_recycle" }), true);
+
+    await prepareCliTransport({ ...makeCtx(tmp, "worker-w1-launch", cliPath), worker: { key: workerKey(AGENT, parseWorkerName("w1")!), cliStateDir: path.join(tmp, "w1") } } as never, {}, "linux");
+    assert.equal(isAgentDormant(AGENT), true, "a Worker's launch is not the agent's next one");
+
+    await prepareCliTransport(makeCtx(tmp, "360baf1f-new", cliPath, "sk_agent_next"), {}, "linux");
+    assert.equal(isAgentDormant(AGENT), false);
+    assert.equal(ended.length, 1);
+    assert.equal(ended[0]!.cause, "next_launch");
+    assert.ok(ended[0]!.stableEntryToken.startsWith("sap_"));
+    assert.equal(ended[0]!.stableEntryToken, stableEntryToken(), "the stable entry already carried the new launch's token");
+  } finally {
+    __resetDormantLaunchesForTest();
     rmSync(tmp, { recursive: true, force: true });
   }
 });

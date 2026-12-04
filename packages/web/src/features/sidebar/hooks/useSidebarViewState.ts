@@ -9,7 +9,7 @@ import { useExternalLimitGate } from "../../../components/channel/externalChanne
 import type { SidebarSortMode } from "../../../components/layout/sidebarSort";
 import { readSidebarJoinedChannelsOnly, writeSidebarJoinedChannelsOnly } from "../../../components/layout/sidebarChannelVisibility";
 import { canOpenSettingsTab } from "../../../components/settings/settingsNavigation";
-import type { SidebarCustomSection } from "../../../store/sidebarSections";
+import type { SidebarBulkMoveEntry, SidebarCustomSection } from "../../../store/sidebarSections";
 import { readSidebarCollapsedSections, readSidebarCustomSectionCollapsed } from "../../../components/layout/sidebarCollapsedSections";
 import type { SidebarCollapsedSections } from "../../../components/layout/sidebarCollapsedSections";
 import { shouldHideEmptySidebarSection } from "../../../components/layout/sidebarEmptySectionVisibility";
@@ -30,7 +30,6 @@ export function useSidebarViewState(data: SidebarData) {
   const {
     formatMessage, recencyActiveRef, allAgents, userId, serverId,
     sidebarOrder, customSections, updateSidebarOrder, sidebarDndActiveId, sidebarDndSourceContainerId,
-    externalChannelsEnabled,
   } = data;
 
   const [sectionCtxMenu, setSectionCtxMenu] = useState<SectionCtxMenu | null>(null);
@@ -38,7 +37,9 @@ export function useSidebarViewState(data: SidebarData) {
   const [sectionDialog, setSectionDialog] = useState<
     // `insertBefore`: the sectionOrder key of the section the menu was opened
     // on, so the new section lands right above it (task #34).
-    | { mode: "create"; moveItem?: SidebarMovableItem; insertBefore?: string }
+    // `moveEntries`: multi-select mode's New section, which creates the section
+    // with the ticked rows in it and has no second step.
+    | { mode: "create"; moveItem?: SidebarMovableItem; moveEntries?: readonly SidebarBulkMoveEntry[]; insertBefore?: string }
     | { mode: "edit"; section: SidebarCustomSection }
     // Step 2 of create: the section exists; pick conversations to move in.
     | { mode: "add"; sectionId: string; sectionName: string; initialKeys: string[] }
@@ -106,20 +107,18 @@ export function useSidebarViewState(data: SidebarData) {
   const canManageServer = capabilities.editServerSettings;
   // Shown for either visibility; Create Channel offers only the ones this person may create.
   const canCreateChannel = canCreateAnyChannel(capabilities);
-  // The Joint Channels / External section's create entries ("+", section and
-  // surface menus): with external_channels_v1 on they open Create Channel with
-  // External chosen, for whoever Create Channel offers External to (owners and
-  // admins); off, the Joint Channel dialog for federateChannels, as before.
+  // The External section's create entries ("+", section and surface menus)
+  // open Create Channel with External chosen, for whoever Create Channel
+  // offers External to (owners and admins).
   const externalChannelCreateAccess = useExternalChannelCreateAccess();
-  const canCreateJointChannel = externalChannelsEnabled ? externalChannelCreateAccess : capabilities.federateChannels;
+  const canCreateJointChannel = externalChannelCreateAccess;
   // A Free server whose one external channel is taken (cindyz, Warden): those
   // entries open the upgrade dialog instead (externalChannelSlot). Still being
   // read when clicked: Create Channel, which says so itself.
-  const gateExternalCreate = useExternalLimitGate(externalChannelsEnabled && externalChannelCreateAccess, "sidebar");
+  const gateExternalCreate = useExternalLimitGate(externalChannelCreateAccess, "sidebar");
   const canRegisterMachines = capabilities.registerMachines;
   const canViewBillingSettings = canOpenSettingsTab("billing", capabilities);
   const canViewAdministrationSettings = canOpenSettingsTab("administration", capabilities);
-  const canViewApplicationsSettings = canOpenSettingsTab("integrations", capabilities);
   // The single source of truth for which left-column surface is active.
   // Both Sidebar and LeftRail derive from useRailMode(), which reads the
   // URL — so the rail's highlighted button and the sidebar's content stay
@@ -204,9 +203,8 @@ export function useSidebarViewState(data: SidebarData) {
   // would otherwise unmount the source mid-drag and strand the gesture. Other
   // hidden empty sections stay hidden unless a section opts into being a drag
   // target. The main Channels section is intentionally exempt — its empty state
-  // carries the channel-discovery / onboarding hint. Joint Channels is exempt
-  // too while the user can create one: its header "+" is the only visible entry
-  // point to create a joint channel, so hiding it would strand the action.
+  // carries the channel-discovery / onboarding hint. External always hides
+  // when empty (`alwaysHide`); creating one stays in the surface menu.
   // `loading` is the section's own; a loading section that was empty the last
   // time it loaded here is treated as settled, so it stays hidden instead of
   // showing for the load and then going.
@@ -234,7 +232,7 @@ export function useSidebarViewState(data: SidebarData) {
     setArchiveConfirm, setLeaveConfirm, leaveConfirm, setShowUserMenu, showUserMenu, showServerMenu,
     setShowServerMenu, members, currentRole, capabilities, canManageServer, canCreateChannel,
     canCreateJointChannel, gateExternalCreate, canRegisterMachines, canViewBillingSettings,
-    canViewAdministrationSettings, canViewApplicationsSettings, railMode, showSettingsRail,
+    canViewAdministrationSettings, railMode, showSettingsRail,
     showComputersRail, showChatRail, railLabel, collapsed, setCollapsed, channelSortMode,
     jointChannelSortMode, dmSortMode, pinnedSortMode, openSortMenu, setOpenSortMenu, joinedChannelsOnly,
     hideEmptySections, updatePinnedSortMode, updateChannelSortMode, updateJointChannelSortMode,

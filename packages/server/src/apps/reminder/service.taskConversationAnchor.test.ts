@@ -2,8 +2,7 @@
  * Task v2 (L5): a resource receipt's expiry follow-up on a v2 task anchors on
  * the receipt line in the task's conversation. When it fires, the reminder
  * renders as the task (`#channel:#7`), not as a message ref, and links to the
- * task's dialog in its channel: in the legacy wake notice the owner agent gets
- * and in the fired reminder's summary.
+ * task's dialog in its channel in the fired reminder's summary.
  */
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -20,8 +19,7 @@ import * as taskService from "../../services/taskService";
 import { getTaskConversation } from "../../services/taskConversationService";
 import { fixturePasswordHash } from "../../test/integration/credentials";
 import { createApiTest } from "../../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../../test/integration/taskV2Flag";
-import { deliverLegacyReminderWake, fireReminder, toReminderSummaries } from "./service";
+import { fireReminder, toReminderSummaries } from "./service";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -40,7 +38,6 @@ test("a fired expiry follow-up anchored in a task conversation renders as #chann
   await addHuman(channel.id, owner!.id);
   const agent = await createAgent(server.id, `l5-agent-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
   await addAgent(channel.id, agent.id);
-  await enableTaskV2ConversationsForServer(server.id);
 
   const { tasks: [task] } = await taskService.createTasks(
     channel.id, "user", owner!.id, [{ title: "Create bucket", createsResource: true }], { initiatingServerId: server.id },
@@ -78,25 +75,7 @@ test("a fired expiry follow-up anchored in a task conversation renders as #chann
 
   const ref = `#${channel.name}:#${task!.taskNumber}`;
 
-  // The owner agent's wake notice: delivered into the task conversation as a
-  // sub-conversation, its first line naming the task (not a message id).
-  const deliveries: Array<{ agentId: string; payload: Record<string, unknown> }> = [];
-  const orchestrator = {
-    deliverMessage: async (agentId: string, payload: Record<string, unknown>) => {
-      deliveries.push({ agentId, payload });
-      return { status: "queued" as const };
-    },
-  };
-  assert.equal(await deliverLegacyReminderWake(orchestrator as never, fire.row), true);
-  assert.equal(deliveries.length, 1);
-  assert.equal(deliveries[0]!.agentId, agent.id);
-  assert.equal(deliveries[0]!.payload.channel_id, conversation.canonicalChannelId);
-  assert.equal(deliveries[0]!.payload.channel_type, "thread");
-  const [firstLine] = String(deliveries[0]!.payload.content).split("\n");
-  assert.ok(firstLine!.includes(` — ${ref} — "`), firstLine);
-  assert.ok(!firstLine!.includes(lineId.slice(0, 8)), "the task ref replaces the anchor message ref");
-
-  // The fired reminder's summary: the same ref, linking to the task dialog
+  // The fired reminder's summary: the task ref, linking to the task dialog
   // in its channel, scrolled to the receipt line.
   const previousAppUrl = process.env.APP_URL;
   process.env.APP_URL = "https://app.example.test";

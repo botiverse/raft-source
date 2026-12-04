@@ -1,18 +1,13 @@
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { eq } from "drizzle-orm";
-import { AGENT_USAGE_FEATURE_FLAG_KEY, type ActivityTurnSummary, runtimeReportsTurnTokens } from "@botiverse/raft-shared";
+import { type ActivityTurnSummary, runtimeReportsTurnTokens } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
-import { agents, agentUsageContext, agentUsageDaily, featureFlagRules, featureFlags, machines, servers, users } from "../db/schema";
+import { agents, agentUsageContext, agentUsageDaily, machines, servers, users } from "../db/schema";
 import { upsertAgentTurnSummaries } from "./agentActivityLogService";
 import { computerReportsUsage, netUsageBuckets, pruneAgentUsage, readAgentUsage } from "./agentUsageService";
 
-afterEach(async () => {
-  await closeTestDatabase();
-});
-
-async function seed(suffix: string, usageOn: boolean) {
+async function seed(suffix: string) {
   const db = getDb();
   const [owner] = await db.insert(users).values({
     id: `10000000-0000-4000-8000-${suffix.padStart(12, "0")}`,
@@ -30,10 +25,6 @@ async function seed(suffix: string, usageOn: boolean) {
   }).returning();
   const agentId = `30000000-0000-4000-8000-${suffix.padStart(12, "0")}`;
   await db.insert(agents).values({ id: agentId, serverId: server.id, name: `agent-${suffix}`, status: "active", model: "gpt-5", runtime: "codex" });
-  if (usageOn) {
-    await db.insert(featureFlags).values({ key: AGENT_USAGE_FEATURE_FLAG_KEY, randomizationUnit: "server", salt: "test", defaultEnabled: false }).onConflictDoNothing();
-    await db.insert(featureFlagRules).values({ flagKey: AGENT_USAGE_FEATURE_FLAG_KEY, stage: "server", priority: 0, decision: "allow", values: [server.id] });
-  }
   return { agentId, serverId: server.id, ownerId: owner.id };
 }
 
@@ -53,7 +44,7 @@ async function daily(agentId: string) {
 
 test("a turn's tokens are added once: the same summary sent twice counts once", async ({ db }) => {
   void db;
-  const { agentId } = await seed("501", true);
+  const { agentId } = await seed("501");
   const summary = turn(DAY1 - 5_000, DAY1, { input: 100, cacheRead: 900, output: 40, reasoningOutput: 10, model: "gpt-5", contextUsed: 1_000, contextWindow: 400_000 });
   await upsertAgentTurnSummaries(agentId, [{ turnKey: `daemon:${DAY1 - 5_000}`, summary }]);
   await upsertAgentTurnSummaries(agentId, [{ turnKey: `daemon:${DAY1 - 5_000}`, summary }]);
@@ -67,7 +58,7 @@ test("a turn's tokens are added once: the same summary sent twice counts once", 
 
 test("a rebuilt turn adds only what changed, and moves to its new day and model", async ({ db }) => {
   void db;
-  const { agentId } = await seed("502", true);
+  const { agentId } = await seed("502");
   const key = `daemon:${DAY1 - 5_000}`;
   await upsertAgentTurnSummaries(agentId, [
     { turnKey: key, summary: turn(DAY1 - 5_000, DAY1, { input: 100, output: 40, model: "gpt-5" }) },
@@ -81,19 +72,16 @@ test("a rebuilt turn adds only what changed, and moves to its new day and model"
   ]);
 });
 
-test("nothing is added while agent_usage_v0 is off, and a turn without tokens adds nothing", async ({ db }) => {
+test("a turn without tokens adds nothing", async ({ db }) => {
   void db;
-  const off = await seed("503", false);
-  await upsertAgentTurnSummaries(off.agentId, [{ turnKey: "daemon:1", summary: turn(DAY1 - 1, DAY1, { input: 5, output: 1 }) }]);
-  assert.deepEqual(await daily(off.agentId), []);
-  const on = await seed("504", true);
-  await upsertAgentTurnSummaries(on.agentId, [{ turnKey: "daemon:1", summary: turn(DAY1 - 1, DAY1) }]);
-  assert.deepEqual(await daily(on.agentId), []);
+  const { agentId } = await seed("504");
+  await upsertAgentTurnSummaries(agentId, [{ turnKey: "daemon:1", summary: turn(DAY1 - 1, DAY1) }]);
+  assert.deepEqual(await daily(agentId), []);
 });
 
 test("an older turn rebuilt later never moves the context reading back", async ({ db }) => {
   void db;
-  const { agentId } = await seed("505", true);
+  const { agentId } = await seed("505");
   await upsertAgentTurnSummaries(agentId, [{ turnKey: "daemon:2", summary: turn(DAY2 - 10, DAY2, { input: 1, contextUsed: 2_000 }) }]);
   await upsertAgentTurnSummaries(agentId, [{ turnKey: "daemon:1", summary: turn(DAY1 - 10, DAY1, { input: 1, contextUsed: 500 }) }]);
   const [context] = await getDb().select().from(agentUsageContext).where(eq(agentUsageContext.agentId, agentId));
@@ -102,7 +90,7 @@ test("an older turn rebuilt later never moves the context reading back", async (
 
 test("readAgentUsage answers rows in range, per-agent first days and the server's first day", async ({ db }) => {
   void db;
-  const { agentId, serverId } = await seed("506", true);
+  const { agentId, serverId } = await seed("506");
   await upsertAgentTurnSummaries(agentId, [
     { turnKey: "daemon:a", summary: turn(DAY1 - 10, DAY1, { input: 1, output: 2, model: "m" }) },
     { turnKey: "daemon:b", summary: turn(DAY2 - 10, DAY2, { input: 3, output: 4, model: "m" }) },
@@ -140,7 +128,7 @@ test("computerReportsUsage: 1.25.0 and newer report, prereleases of 1.25.0 count
 
 test("readAgentUsage says whether each agent's Computer can report usage, null without a Computer", async ({ db }) => {
   void db;
-  const { agentId, serverId, ownerId } = await seed("507", true);
+  const { agentId, serverId, ownerId } = await seed("507");
   const machine = async (name: string, computerVersion: string | null) => (await getDb().insert(machines)
     .values({ serverId, userId: ownerId, name, apiKeyHash: `hash-${name}`, computerVersion }).returning())[0]!.id;
   const agent = async (n: number, machineId: string | null) => {
@@ -165,7 +153,7 @@ test("readAgentUsage says whether each agent's Computer can report usage, null w
 
 test("readAgentUsage says whether each agent's runtime reports per-turn tokens, false for one that does not or an unknown agent", async ({ db }) => {
   void db;
-  const { agentId, serverId } = await seed("508", true);
+  const { agentId, serverId } = await seed("508");
   const agent = async (n: number, runtime: string) => {
     const id = `30000000-0000-4000-8000-0000005080${n}0`;
     await getDb().insert(agents).values({ id, serverId, name: `agent-508-${n}`, status: "active", model: "m", runtime });
@@ -202,7 +190,7 @@ test("netUsageBuckets keeps a never-reported count null and drops a bucket whose
 
 test("pruneAgentUsage deletes days older than 90 and keeps the rest", async ({ db }) => {
   void db;
-  const { agentId, serverId } = await seed("507", true);
+  const { agentId, serverId } = await seed("507");
   await getDb().insert(agentUsageDaily).values([
     { agentId, serverId, day: "2026-08-01", model: "m", inputNew: 1, turns: 1 },
     { agentId, serverId, day: "2026-11-01", model: "m", inputNew: 2, turns: 1 },

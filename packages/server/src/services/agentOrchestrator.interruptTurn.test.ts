@@ -40,12 +40,10 @@ test("task #25 step 2: the request goes to the daemon and its answer comes back 
   assert.deepEqual(h.sent, [{ type: "agent:interrupt-turn", agentId: "agent-1", requestId: relayed.request.requestId }]);
 });
 
-test("task #25 step 2: an older computer, an offline one and an agent without a computer are told apart without a request", async () => {
-  const old = harness(["agent:start", "agent:stop"]);
-  assert.deepEqual(await interrupt(old), { outcome: "computer_upgrade_required" });
+test("task #25 step 2: an offline computer and an agent without a computer are told apart without a request", async () => {
   const offline = harness(null);
   assert.deepEqual(await interrupt(offline), { outcome: "computer_offline" });
   const none = harness([DAEMON_CAPABILITY_INTERRUPT_TURN]);
   assert.deepEqual(await interrupt(none, null), { outcome: "not_running" });
-  assert.equal(old.sent.length + offline.sent.length + none.sent.length, 0);
+  assert.equal(offline.sent.length + none.sent.length, 0);
 });

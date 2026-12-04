@@ -470,11 +470,13 @@ const rereadsLeft = (views: MessageViews, scope: string) => views.current?.scope
  * revision (a new revision is a new scope, so it is read again), and its
  * buttons act through the same message view, each fallback page a link of it.
  */
-export function useAppLinkPreviews({ messageId, content, conversationId, enabled, target, seen, card = null }: {
+export function useAppLinkPreviews({ messageId, content, conversationId, enabled, batchedOnly = false, target, seen, card = null }: {
   messageId: string;
   content: string;
   conversationId: string;
   enabled: boolean;
+  /** Only the batched read answers for this message (a card message): without it (the flag off or not loaded yet), nothing is asked. */
+  batchedOnly?: boolean;
   target: RefObject<Element | null>;
   /**
    * Whether `target` has been on screen for this viewer, Server, message and
@@ -491,7 +493,7 @@ export function useAppLinkPreviews({ messageId, content, conversationId, enabled
   const server = useServerStore((s) => s.current?.id);
   const batched = useServerFeatureFlag(INTERACTIVE_LINK_CARDS_FEATURE_FLAG_KEY).enabled;
   const locale = htmlLangForLocale(useLocale().locale);
-  const active = enabled && !!viewer && !!server && (!!card || /https:\/\//.test(content));
+  const active = enabled && (batched || !batchedOnly) && !!viewer && !!server && (!!card || /https:\/\//.test(content));
   // The one host list the message's links are split on (with the Artifacts
   // it names, useMessageLinkCards): a new one when the server's arrives.
   const hosts = useArtifactAppHosts();

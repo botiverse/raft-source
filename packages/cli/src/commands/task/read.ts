@@ -1,7 +1,7 @@
 // `raft task read <ref> [--unread | --before <id|seq> | --after <id|seq> | --around <id|seq>] [--limit N]`
 // (task v2) — read a task's own conversation, with `raft message read`'s
 // window flags and output.
-// → GET /internal/agent-api/tasks/read
+// → GET /internal/agent-api/tasks/read (SDK: `tasks.read`, agentOps/tasks.ts)
 
 import type { Command } from "commander";
 

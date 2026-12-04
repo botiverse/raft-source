@@ -17,6 +17,11 @@ export interface ReadOnlyThreadData {
   loadOlder: () => void | Promise<void>;
 }
 
+export interface ThreadWindowChrome {
+  onOpenInMain: () => void;
+  onViewInChannel?: (locateParent: boolean) => void;
+}
+
 export interface ThreadPanelProps {
   /** Before the head's title (a host's control: task v2's collapse chevron when the thread shares its column). */
   headerLeading?: ReactNode;
@@ -28,6 +33,7 @@ export interface ThreadPanelProps {
   /** See AuthenticatedThreadPanel: "inset" when the host already draws the left divider. */
   edge?: "attached" | "inset";
   onClose?: () => void;
+  inWindow?: ThreadWindowChrome;
   threadIdentity?: {
     /** Null for a sub-conversation without a parent message: a task's own
      *  conversation (task v2), identified by `parentTaskId` instead. */
@@ -45,6 +51,10 @@ export interface ThreadPanelProps {
   onFocusedMessageConsumed?: () => void;
   onOpenProfile?: (kind: "agent" | "human", id: string) => void;
   showComposer?: boolean;
+  /** The conversation is read-only here (a historical joint task on a
+   *  participant server): the composer's place shows the disabled composer
+   *  with this notice, never the input, and its messages take no reactions. */
+  readOnlyComposerNotice?: ReactNode;
   overlayComposer?: boolean;
   mobilePage?: boolean;
   composerAutoFocus?: boolean;

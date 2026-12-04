@@ -486,6 +486,7 @@ export function mountFirstPartyAppPublicPages(
         next();
         return;
       }
+      // refusal-ok: plain-text 404 for a request that did not come through the app edge
       res.status(404).set({ "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" }).end("Not Found\n");
     });
     const names = new Set<string>();

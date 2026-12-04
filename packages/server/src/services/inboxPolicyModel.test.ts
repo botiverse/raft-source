@@ -1,5 +1,4 @@
-import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
+import { dbTestEveryCase as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 
 import { eq } from "drizzle-orm";
@@ -48,7 +47,6 @@ const LONG_TEXT = "x".repeat(160);
 const BASE_TIME = Date.UTC(2026, 5, 25, 0, 0, 0);
 
 async function initCurrentPolicyDatabase() {
-  await openTestDatabase("pglite://");
   await getDb()
     .update(featureFlags)
     .set({ defaultEnabled: true })
@@ -612,914 +610,874 @@ test("applyInboxPolicyFilterPageRows owns totals, offset, and hasMore over candi
 
 test("PGlite differential: getInboxItems SQL matches current pure policy projection", async () => {
   await initCurrentPolicyDatabase();
-  try {
-    const fixture = await seedPgliteInboxFixture();
-    const model: InboxPolicyModel = {
-      userId: fixture.owner.id,
-      channels: [
-        { id: fixture.general.id, name: fixture.general.name, type: "channel" },
-        { id: fixture.dm.id, name: fixture.dm.name, type: "dm" },
-        { id: fixture.thread.id, name: fixture.thread.name, type: "thread", parentMessageId: fixture.thread.parentMessageId ?? undefined },
-      ],
-      messages: fixture.messages.map(dbMessageToModel),
-      channelMemberUserIds: {
-        [fixture.general.id]: [fixture.owner.id, fixture.other.id],
-        [fixture.dm.id]: [fixture.owner.id, fixture.other.id],
+  const fixture = await seedPgliteInboxFixture();
+  const model: InboxPolicyModel = {
+    userId: fixture.owner.id,
+    channels: [
+      { id: fixture.general.id, name: fixture.general.name, type: "channel" },
+      { id: fixture.dm.id, name: fixture.dm.name, type: "dm" },
+      { id: fixture.thread.id, name: fixture.thread.name, type: "thread", parentMessageId: fixture.thread.parentMessageId ?? undefined },
+    ],
+    messages: fixture.messages.map(dbMessageToModel),
+    channelMemberUserIds: {
+      [fixture.general.id]: [fixture.owner.id, fixture.other.id],
+      [fixture.dm.id]: [fixture.owner.id, fixture.other.id],
+    },
+    lastReadSeqByChannel: {
+      [fixture.general.id]: fixture.messages[0]!.seq,
+      [fixture.dm.id]: fixture.messages[3]!.seq,
+    },
+    doneChannelIds: [],
+    threadFollows: [
+      {
+        threadChannelId: fixture.thread.id,
+        followerType: "user",
+        followerId: fixture.owner.id,
       },
-      lastReadSeqByChannel: {
-        [fixture.general.id]: fixture.messages[0]!.seq,
-        [fixture.dm.id]: fixture.messages[3]!.seq,
+    ],
+    mentionFacts: [
+      {
+        messageId: fixture.messages[1]!.id,
+        messageSeq: fixture.messages[1]!.seq,
+        channelId: fixture.general.id,
+        targetType: "user",
+        targetId: fixture.owner.id,
+        notifiableAtSend: true,
       },
-      doneChannelIds: [],
-      threadFollows: [
-        {
-          threadChannelId: fixture.thread.id,
-          followerType: "user",
-          followerId: fixture.owner.id,
-        },
-      ],
-      mentionFacts: [
-        {
-          messageId: fixture.messages[1]!.id,
-          messageSeq: fixture.messages[1]!.seq,
-          channelId: fixture.general.id,
-          targetType: "user",
-          targetId: fixture.owner.id,
-          notifiableAtSend: true,
-        },
-      ],
-    };
+    ],
+  };
 
-    for (const filter of ["all", "unread", "mentions"] as const) {
-      const actual = await getInboxItems(fixture.server.id, fixture.owner.id, { filter });
-      const expected = projectCurrentInboxPolicy(model, filter);
-      assert.deepEqual(inboxSummary(actual), projectionSummary(expected), `${filter} projection should match`);
-    }
-  } finally {
-    await closeTestDatabase();
+  for (const filter of ["all", "unread", "mentions"] as const) {
+    const actual = await getInboxItems(fixture.server.id, fixture.owner.id, { filter });
+    const expected = projectCurrentInboxPolicy(model, filter);
+    assert.deepEqual(inboxSummary(actual), projectionSummary(expected), `${filter} projection should match`);
   }
 });
 
 test("PGlite differential: joint multi-projection serving read matches legacy SQL", async () => {
   await initCurrentPolicyDatabase();
-  try {
-    const db = getDb();
-    const [ownerA] = await db.insert(users).values({
-      email: "joint-read-owner-a@test.com",
-      name: "JointReadOwnerA",
-      passwordHash: "x",
-      emailVerified: true,
-    }).returning();
-    const [ownerB] = await db.insert(users).values({
-      email: "joint-read-owner-b@test.com",
-      name: "JointReadOwnerB",
-      passwordHash: "x",
-      emailVerified: true,
-    }).returning();
-    const [serverA] = await db.insert(servers).values({
-      name: "Joint Read A",
-      slug: "joint-read-a",
-      ownerId: ownerA.id,
-    }).returning();
-    const [serverB] = await db.insert(servers).values({
-      name: "Joint Read B",
-      slug: "joint-read-b",
-      ownerId: ownerB.id,
-    }).returning();
-    await db.insert(serverMembers).values([
-      { serverId: serverA.id, userId: ownerA.id, role: "owner" },
-      { serverId: serverB.id, userId: ownerB.id, role: "owner" },
-    ]);
+  const db = getDb();
+  const [ownerA] = await db.insert(users).values({
+    email: "joint-read-owner-a@test.com",
+    name: "JointReadOwnerA",
+    passwordHash: "x",
+    emailVerified: true,
+  }).returning();
+  const [ownerB] = await db.insert(users).values({
+    email: "joint-read-owner-b@test.com",
+    name: "JointReadOwnerB",
+    passwordHash: "x",
+    emailVerified: true,
+  }).returning();
+  const [serverA] = await db.insert(servers).values({
+    name: "Joint Read A",
+    slug: "joint-read-a",
+    ownerId: ownerA.id,
+  }).returning();
+  const [serverB] = await db.insert(servers).values({
+    name: "Joint Read B",
+    slug: "joint-read-b",
+    ownerId: ownerB.id,
+  }).returning();
+  await db.insert(serverMembers).values([
+    { serverId: serverA.id, userId: ownerA.id, role: "owner" },
+    { serverId: serverB.id, userId: ownerB.id, role: "owner" },
+  ]);
 
-    const [canonical] = await db.insert(channels).values({
+  const [canonical] = await db.insert(channels).values({
+    serverId: serverA.id,
+    name: "joint-read-canonical",
+    type: "joint",
+  }).returning();
+  const [localA] = await db.insert(channels).values({
+    serverId: serverA.id,
+    name: "joint-read-local-a",
+    type: "joint",
+  }).returning();
+  const [localB] = await db.insert(channels).values({
+    serverId: serverB.id,
+    name: "joint-read-local-b",
+    type: "joint",
+  }).returning();
+  const [joint] = await db.insert(jointChannels).values({
+    canonicalChannelId: canonical.id,
+    createdByServerId: serverA.id,
+    createdByUserId: ownerA.id,
+  }).returning();
+  await db.insert(jointChannelServers).values([
+    {
+      jointChannelId: joint.id,
       serverId: serverA.id,
-      name: "joint-read-canonical",
-      type: "joint",
-    }).returning();
-    const [localA] = await db.insert(channels).values({
-      serverId: serverA.id,
-      name: "joint-read-local-a",
-      type: "joint",
-    }).returning();
-    const [localB] = await db.insert(channels).values({
+      localChannelId: localA.id,
+      role: "host",
+      status: "active",
+      joinedByUserId: ownerA.id,
+    },
+    {
+      jointChannelId: joint.id,
       serverId: serverB.id,
-      name: "joint-read-local-b",
-      type: "joint",
-    }).returning();
-    const [joint] = await db.insert(jointChannels).values({
-      canonicalChannelId: canonical.id,
-      createdByServerId: serverA.id,
-      createdByUserId: ownerA.id,
-    }).returning();
-    await db.insert(jointChannelServers).values([
-      {
-        jointChannelId: joint.id,
-        serverId: serverA.id,
-        localChannelId: localA.id,
-        role: "host",
-        status: "active",
-        joinedByUserId: ownerA.id,
-      },
-      {
-        jointChannelId: joint.id,
-        serverId: serverB.id,
-        localChannelId: localB.id,
-        role: "participant",
-        status: "active",
-        joinedByUserId: ownerB.id,
-      },
-    ]);
-    await db.insert(channelHumans).values([
-      { channelId: localA.id, userId: ownerA.id },
-      { channelId: localB.id, userId: ownerB.id },
-    ]);
+      localChannelId: localB.id,
+      role: "participant",
+      status: "active",
+      joinedByUserId: ownerB.id,
+    },
+  ]);
+  await db.insert(channelHumans).values([
+    { channelId: localA.id, userId: ownerA.id },
+    { channelId: localB.id, userId: ownerB.id },
+  ]);
 
-    const [fromA] = await db.insert(messages).values({
-      channelId: canonical.id,
-      senderType: "user",
-      senderId: ownerA.id,
-      content: "canonical message from A",
-      createdAt: new Date(BASE_TIME + 1_000),
-    }).returning();
-    const [fromB] = await db.insert(messages).values({
-      channelId: canonical.id,
-      senderType: "user",
-      senderId: ownerB.id,
-      content: "canonical message from B",
-      createdAt: new Date(BASE_TIME + 2_000),
-    }).returning();
+  const [fromA] = await db.insert(messages).values({
+    channelId: canonical.id,
+    senderType: "user",
+    senderId: ownerA.id,
+    content: "canonical message from A",
+    createdAt: new Date(BASE_TIME + 1_000),
+  }).returning();
+  const [fromB] = await db.insert(messages).values({
+    channelId: canonical.id,
+    senderType: "user",
+    senderId: ownerB.id,
+    content: "canonical message from B",
+    createdAt: new Date(BASE_TIME + 2_000),
+  }).returning();
 
-    await db.insert(messageMentions).values([
-      {
-        messageId: fromB.id,
-        messageSeq: fromB.seq,
-        serverId: serverA.id,
-        channelId: localA.id,
-        targetType: "user",
-        targetId: ownerA.id,
-        handleAtSendTime: "JointReadOwnerA",
-        notifiableAtSend: true,
-      },
-      {
-        messageId: fromA.id,
-        messageSeq: fromA.seq,
-        serverId: serverB.id,
-        channelId: localB.id,
-        targetType: "user",
-        targetId: ownerB.id,
-        handleAtSendTime: "JointReadOwnerB",
-        notifiableAtSend: true,
-      },
-    ]);
-    await recordInboxNotificationFacts([
-      {
-        receiverType: "user",
-        receiverId: ownerA.id,
-        serverId: serverA.id,
-        kind: "channel",
-        sourceChannelId: localA.id,
-        messageId: fromB.id,
-        messageSeq: fromB.seq,
-        activityAt: fromB.createdAt,
-        personalMention: true,
-        unreadEligible: true,
-      },
-      {
-        receiverType: "user",
-        receiverId: ownerB.id,
-        serverId: serverB.id,
-        kind: "channel",
-        sourceChannelId: localB.id,
-        messageId: fromA.id,
-        messageSeq: fromA.seq,
-        activityAt: fromA.createdAt,
-        personalMention: true,
-        unreadEligible: true,
-      },
-      {
-        receiverType: "user",
-        receiverId: ownerB.id,
-        serverId: serverB.id,
-        kind: "channel",
-        sourceChannelId: localB.id,
-        messageId: fromB.id,
-        messageSeq: fromB.seq,
-        activityAt: fromB.createdAt,
-        personalMention: false,
-        unreadEligible: false,
-      },
-    ]);
+  await db.insert(messageMentions).values([
+    {
+      messageId: fromB.id,
+      messageSeq: fromB.seq,
+      serverId: serverA.id,
+      channelId: localA.id,
+      targetType: "user",
+      targetId: ownerA.id,
+      handleAtSendTime: "JointReadOwnerA",
+      notifiableAtSend: true,
+    },
+    {
+      messageId: fromA.id,
+      messageSeq: fromA.seq,
+      serverId: serverB.id,
+      channelId: localB.id,
+      targetType: "user",
+      targetId: ownerB.id,
+      handleAtSendTime: "JointReadOwnerB",
+      notifiableAtSend: true,
+    },
+  ]);
+  await recordInboxNotificationFacts([
+    {
+      receiverType: "user",
+      receiverId: ownerA.id,
+      serverId: serverA.id,
+      kind: "channel",
+      sourceChannelId: localA.id,
+      messageId: fromB.id,
+      messageSeq: fromB.seq,
+      activityAt: fromB.createdAt,
+      personalMention: true,
+      unreadEligible: true,
+    },
+    {
+      receiverType: "user",
+      receiverId: ownerB.id,
+      serverId: serverB.id,
+      kind: "channel",
+      sourceChannelId: localB.id,
+      messageId: fromA.id,
+      messageSeq: fromA.seq,
+      activityAt: fromA.createdAt,
+      personalMention: true,
+      unreadEligible: true,
+    },
+    {
+      receiverType: "user",
+      receiverId: ownerB.id,
+      serverId: serverB.id,
+      kind: "channel",
+      sourceChannelId: localB.id,
+      messageId: fromB.id,
+      messageSeq: fromB.seq,
+      activityAt: fromB.createdAt,
+      personalMention: false,
+      unreadEligible: false,
+    },
+  ]);
 
-    const cutoffBeforeFixture = new Date(BASE_TIME - 1_000);
-    for (const filter of ["all", "unread", "mentions"] as const) {
-      const servingA = await getInboxItems(serverA.id, ownerA.id, { filter });
-      const legacyA = await getInboxItems(serverA.id, ownerA.id, { filter, historyCutoff: cutoffBeforeFixture });
-      assert.deepEqual(inboxSummary(servingA), inboxSummary(legacyA), `server A ${filter} projection should match legacy SQL`);
-      assert.deepEqual(inboxSummary(servingA).rows.map((row) => row.key), [`channel:${localA.id}`], `server A ${filter} must not show sibling projection`);
+  const cutoffBeforeFixture = new Date(BASE_TIME - 1_000);
+  for (const filter of ["all", "unread", "mentions"] as const) {
+    const servingA = await getInboxItems(serverA.id, ownerA.id, { filter });
+    const legacyA = await getInboxItems(serverA.id, ownerA.id, { filter, historyCutoff: cutoffBeforeFixture });
+    assert.deepEqual(inboxSummary(servingA), inboxSummary(legacyA), `server A ${filter} projection should match legacy SQL`);
+    assert.deepEqual(inboxSummary(servingA).rows.map((row) => row.key), [`channel:${localA.id}`], `server A ${filter} must not show sibling projection`);
 
-      const servingB = await getInboxItems(serverB.id, ownerB.id, { filter });
-      const legacyB = await getInboxItems(serverB.id, ownerB.id, { filter, historyCutoff: cutoffBeforeFixture });
-      assert.deepEqual(inboxSummary(servingB), inboxSummary(legacyB), `server B ${filter} projection should match legacy SQL`);
-      assert.deepEqual(inboxSummary(servingB).rows.map((row) => row.key), [`channel:${localB.id}`], `server B ${filter} must not show sibling projection`);
-    }
-  } finally {
-    await closeTestDatabase();
+    const servingB = await getInboxItems(serverB.id, ownerB.id, { filter });
+    const legacyB = await getInboxItems(serverB.id, ownerB.id, { filter, historyCutoff: cutoffBeforeFixture });
+    assert.deepEqual(inboxSummary(servingB), inboxSummary(legacyB), `server B ${filter} projection should match legacy SQL`);
+    assert.deepEqual(inboxSummary(servingB).rows.map((row) => row.key), [`channel:${localB.id}`], `server B ${filter} must not show sibling projection`);
   }
 });
 
 test("PGlite differential: read mentions stay in Mentions without unread badge", async () => {
   await initCurrentPolicyDatabase();
-  try {
-    const fixture = await seedPgliteReadMentionFixture();
-    const model: InboxPolicyModel = {
-      userId: fixture.owner.id,
-      channels: [{ id: fixture.channel.id, name: fixture.channel.name, type: "channel" }],
-      messages: fixture.messages.map(dbMessageToModel),
-      channelMemberUserIds: { [fixture.channel.id]: [fixture.owner.id, fixture.other.id] },
-      lastReadSeqByChannel: { [fixture.channel.id]: fixture.messages[0]!.seq },
-      doneChannelIds: [],
-      threadFollows: [],
-      mentionFacts: [
-        {
-          messageId: fixture.messages[0]!.id,
-          messageSeq: fixture.messages[0]!.seq,
-          channelId: fixture.channel.id,
-          targetType: "user",
-          targetId: fixture.owner.id,
-          notifiableAtSend: true,
-        },
-      ],
-    };
+  const fixture = await seedPgliteReadMentionFixture();
+  const model: InboxPolicyModel = {
+    userId: fixture.owner.id,
+    channels: [{ id: fixture.channel.id, name: fixture.channel.name, type: "channel" }],
+    messages: fixture.messages.map(dbMessageToModel),
+    channelMemberUserIds: { [fixture.channel.id]: [fixture.owner.id, fixture.other.id] },
+    lastReadSeqByChannel: { [fixture.channel.id]: fixture.messages[0]!.seq },
+    doneChannelIds: [],
+    threadFollows: [],
+    mentionFacts: [
+      {
+        messageId: fixture.messages[0]!.id,
+        messageSeq: fixture.messages[0]!.seq,
+        channelId: fixture.channel.id,
+        targetType: "user",
+        targetId: fixture.owner.id,
+        notifiableAtSend: true,
+      },
+    ],
+  };
 
-    for (const filter of ["all", "unread", "mentions"] as const) {
-      const actual = await getInboxItems(fixture.server.id, fixture.owner.id, { filter });
-      const expected = projectCurrentInboxPolicy(model, filter);
-      assert.deepEqual(inboxSummary(actual), projectionSummary(expected), `${filter} projection should match`);
-    }
-  } finally {
-    await closeTestDatabase();
+  for (const filter of ["all", "unread", "mentions"] as const) {
+    const actual = await getInboxItems(fixture.server.id, fixture.owner.id, { filter });
+    const expected = projectCurrentInboxPolicy(model, filter);
+    assert.deepEqual(inboxSummary(actual), projectionSummary(expected), `${filter} projection should match`);
   }
 });
 
 test("PGlite differential: notified public non-member mentions are mention-only rows", async () => {
   await initCurrentPolicyDatabase();
-  try {
-    const fixture = await seedPglitePublicNonMemberMentionFixture();
-    const model: InboxPolicyModel = {
-      userId: fixture.owner.id,
-      channels: [{ id: fixture.channel.id, name: fixture.channel.name, type: "channel" }],
-      messages: fixture.messages.map(dbMessageToModel),
-      channelMemberUserIds: { [fixture.channel.id]: [fixture.other.id] },
-      lastReadSeqByChannel: {},
-      doneChannelIds: [],
-      threadFollows: [],
-      mentionFacts: [
-        {
-          messageId: fixture.messages[0]!.id,
-          messageSeq: fixture.messages[0]!.seq,
-          channelId: fixture.channel.id,
-          targetType: "user",
-          targetId: fixture.owner.id,
-          notifiableAtSend: true,
-          notified: true,
-        },
-      ],
-    };
+  const fixture = await seedPglitePublicNonMemberMentionFixture();
+  const model: InboxPolicyModel = {
+    userId: fixture.owner.id,
+    channels: [{ id: fixture.channel.id, name: fixture.channel.name, type: "channel" }],
+    messages: fixture.messages.map(dbMessageToModel),
+    channelMemberUserIds: { [fixture.channel.id]: [fixture.other.id] },
+    lastReadSeqByChannel: {},
+    doneChannelIds: [],
+    threadFollows: [],
+    mentionFacts: [
+      {
+        messageId: fixture.messages[0]!.id,
+        messageSeq: fixture.messages[0]!.seq,
+        channelId: fixture.channel.id,
+        targetType: "user",
+        targetId: fixture.owner.id,
+        notifiableAtSend: true,
+        notified: true,
+      },
+    ],
+  };
 
-    for (const filter of ["all", "unread", "mentions"] as const) {
-      const actual = await getInboxItems(fixture.server.id, fixture.owner.id, { filter });
-      const expected = projectCurrentInboxPolicy(model, filter);
-      assert.deepEqual(inboxSummary(actual), projectionSummary(expected), `${filter} projection should match`);
-    }
-  } finally {
-    await closeTestDatabase();
+  for (const filter of ["all", "unread", "mentions"] as const) {
+    const actual = await getInboxItems(fixture.server.id, fixture.owner.id, { filter });
+    const expected = projectCurrentInboxPolicy(model, filter);
+    assert.deepEqual(inboxSummary(actual), projectionSummary(expected), `${filter} projection should match`);
   }
 });
 
 test("PGlite differential: a legacy mention fact with an unrestored tombstone stays mention-only", async () => {
   await initCurrentPolicyDatabase();
-  try {
-    const db = getDb();
-    const [owner] = await db.insert(users).values({
-      email: "thread-mention-owner@test.com",
-      name: "ThreadMentionOwner",
-      passwordHash: "x",
-      emailVerified: true,
-    }).returning();
-    const [other] = await db.insert(users).values({
-      email: "thread-mention-other@test.com",
-      name: "ThreadMentionOther",
-      passwordHash: "x",
-      emailVerified: true,
-    }).returning();
-    const [server] = await db.insert(servers).values({
-      name: "Thread Mention Diff",
-      slug: "thread-mention-diff",
-      ownerId: owner.id,
-    }).returning();
-    const [channel] = await db.insert(channels).values({
-      serverId: server.id,
-      name: "parent",
-      type: "channel",
-    }).returning();
-    await db.insert(channelHumans).values([
-      { channelId: channel.id, userId: owner.id },
-      { channelId: channel.id, userId: other.id },
-    ]);
-    await db.insert(userChannelInboxStates).values({
-      userId: owner.id,
-      channelId: channel.id,
-      doneAt: new Date(BASE_TIME + 1_250),
-    });
-    const [parent] = await db.insert(messages).values({
-      channelId: channel.id,
-      senderType: "user",
-      senderId: owner.id,
-      content: "parent message",
-      createdAt: new Date(BASE_TIME + 1_000),
-    }).returning();
-    const [thread] = await db.insert(channels).values({
-      serverId: server.id,
-      name: "thread",
-      type: "thread",
-      parentMessageId: parent.id,
-    }).returning();
-    const [ordinaryReply] = await db.insert(messages).values({
-      channelId: thread.id,
-      senderType: "user",
-      senderId: other.id,
-      content: "ordinary reply after unfollow",
-      createdAt: new Date(BASE_TIME + 2_000),
-    }).returning();
-    const [mentionReply] = await db.insert(messages).values({
-      channelId: thread.id,
-      senderType: "user",
-      senderId: other.id,
-      content: "direct mention after unfollow",
-      createdAt: new Date(BASE_TIME + 3_000),
-    }).returning();
+  const db = getDb();
+  const [owner] = await db.insert(users).values({
+    email: "thread-mention-owner@test.com",
+    name: "ThreadMentionOwner",
+    passwordHash: "x",
+    emailVerified: true,
+  }).returning();
+  const [other] = await db.insert(users).values({
+    email: "thread-mention-other@test.com",
+    name: "ThreadMentionOther",
+    passwordHash: "x",
+    emailVerified: true,
+  }).returning();
+  const [server] = await db.insert(servers).values({
+    name: "Thread Mention Diff",
+    slug: "thread-mention-diff",
+    ownerId: owner.id,
+  }).returning();
+  const [channel] = await db.insert(channels).values({
+    serverId: server.id,
+    name: "parent",
+    type: "channel",
+  }).returning();
+  await db.insert(channelHumans).values([
+    { channelId: channel.id, userId: owner.id },
+    { channelId: channel.id, userId: other.id },
+  ]);
+  await db.insert(userChannelInboxStates).values({
+    userId: owner.id,
+    channelId: channel.id,
+    doneAt: new Date(BASE_TIME + 1_250),
+  });
+  const [parent] = await db.insert(messages).values({
+    channelId: channel.id,
+    senderType: "user",
+    senderId: owner.id,
+    content: "parent message",
+    createdAt: new Date(BASE_TIME + 1_000),
+  }).returning();
+  const [thread] = await db.insert(channels).values({
+    serverId: server.id,
+    name: "thread",
+    type: "thread",
+    parentMessageId: parent.id,
+  }).returning();
+  const [ordinaryReply] = await db.insert(messages).values({
+    channelId: thread.id,
+    senderType: "user",
+    senderId: other.id,
+    content: "ordinary reply after unfollow",
+    createdAt: new Date(BASE_TIME + 2_000),
+  }).returning();
+  const [mentionReply] = await db.insert(messages).values({
+    channelId: thread.id,
+    senderType: "user",
+    senderId: other.id,
+    content: "direct mention after unfollow",
+    createdAt: new Date(BASE_TIME + 3_000),
+  }).returning();
 
-    await db.insert(threadFollows).values({
-      threadChannelId: thread.id,
-      followerType: "user",
-      followerId: owner.id,
-      parentMessageId: parent.id,
-      reason: "manual",
-      unfollowedAt: new Date(BASE_TIME + 1_500),
-    });
-    await db.insert(messageMentions).values({
+  await db.insert(threadFollows).values({
+    threadChannelId: thread.id,
+    followerType: "user",
+    followerId: owner.id,
+    parentMessageId: parent.id,
+    reason: "manual",
+    unfollowedAt: new Date(BASE_TIME + 1_500),
+  });
+  await db.insert(messageMentions).values({
+    messageId: mentionReply.id,
+    messageSeq: mentionReply.seq,
+    serverId: server.id,
+    channelId: thread.id,
+    targetType: "user",
+    targetId: owner.id,
+    handleAtSendTime: "ThreadMentionOwner",
+    notifiableAtSend: true,
+    notifiedAt: new Date(BASE_TIME + 3_500),
+    notifiedByType: "user",
+    notifiedById: other.id,
+    notifiedAction: "notify_only",
+  });
+  await recordInboxNotificationFacts([{
+    receiverType: "user",
+    receiverId: owner.id,
+    serverId: server.id,
+    kind: "thread",
+    sourceChannelId: thread.id,
+    messageId: mentionReply.id,
+    messageSeq: mentionReply.seq,
+    activityAt: mentionReply.createdAt,
+    personalMention: true,
+    unreadEligible: true,
+  }]);
+  const model: InboxPolicyModel = {
+    userId: owner.id,
+    channels: [
+      { id: channel.id, name: channel.name, type: "channel" },
+      { id: thread.id, name: thread.name, type: "thread", parentMessageId: parent.id },
+    ],
+    messages: [parent, ordinaryReply, mentionReply].map(dbMessageToModel),
+    channelMemberUserIds: { [channel.id]: [owner.id, other.id] },
+    lastReadSeqByChannel: {},
+    doneChannelIds: [channel.id],
+    threadFollows: [
+      {
+        threadChannelId: thread.id,
+        followerType: "user",
+        followerId: owner.id,
+        unfollowed: true,
+      },
+    ],
+    mentionFacts: [{
       messageId: mentionReply.id,
       messageSeq: mentionReply.seq,
-      serverId: server.id,
       channelId: thread.id,
       targetType: "user",
       targetId: owner.id,
-      handleAtSendTime: "ThreadMentionOwner",
       notifiableAtSend: true,
-      notifiedAt: new Date(BASE_TIME + 3_500),
-      notifiedByType: "user",
-      notifiedById: other.id,
-      notifiedAction: "notify_only",
-    });
-    await recordInboxNotificationFacts([{
-      receiverType: "user",
-      receiverId: owner.id,
-      serverId: server.id,
-      kind: "thread",
-      sourceChannelId: thread.id,
-      messageId: mentionReply.id,
-      messageSeq: mentionReply.seq,
-      activityAt: mentionReply.createdAt,
-      personalMention: true,
-      unreadEligible: true,
-    }]);
-    const model: InboxPolicyModel = {
-      userId: owner.id,
-      channels: [
-        { id: channel.id, name: channel.name, type: "channel" },
-        { id: thread.id, name: thread.name, type: "thread", parentMessageId: parent.id },
-      ],
-      messages: [parent, ordinaryReply, mentionReply].map(dbMessageToModel),
-      channelMemberUserIds: { [channel.id]: [owner.id, other.id] },
-      lastReadSeqByChannel: {},
-      doneChannelIds: [channel.id],
-      threadFollows: [
-        {
-          threadChannelId: thread.id,
-          followerType: "user",
-          followerId: owner.id,
-          unfollowed: true,
-        },
-      ],
-      mentionFacts: [{
-        messageId: mentionReply.id,
-        messageSeq: mentionReply.seq,
-        channelId: thread.id,
-        targetType: "user",
-        targetId: owner.id,
-        notifiableAtSend: true,
-        notified: true,
-      }],
-    };
+      notified: true,
+    }],
+  };
 
-    // This pins serving behavior for historical rows written before the send
-    // pipeline began reactivating direct mentions. Policy projection must not
-    // mutate persisted follow state on read: the legacy delivered mention is
-    // visible in All and Mentions, but not Unread.
-    // ref #proj-chat:ae265034
-    for (const filter of ["all", "unread", "mentions"] as const) {
-      const serving = await getInboxItems(server.id, owner.id, { filter });
-      const expected = projectCurrentInboxPolicy(model, filter);
-      assert.deepEqual(inboxSummary(serving), projectionSummary(expected), `serving ${filter} projection should match canonical policy`);
-    }
-
-    const mentions = await getInboxItems(server.id, owner.id, { filter: "mentions" });
-    const mentionThreadItem = mentions.items.find((item) => item.kind === "thread" && item.threadChannelId === thread.id);
-    assert.ok(mentionThreadItem, "unfollowed thread direct mention should create a Mentions notification row");
-    assert.equal(mentionThreadItem.unreadCount, 0, "mention-only row must not count the whole unfollowed thread as unread");
-    assert.equal(mentionThreadItem.firstUnreadMessageId, mentionReply.id);
-    const all = await getInboxItems(server.id, owner.id, { filter: "all" });
-    const allThreadItem = all.items.find((item) => item.kind === "thread" && item.threadChannelId === thread.id);
-    assert.ok(allThreadItem, "All includes delivered mention-only thread notifications");
-    assert.equal(allThreadItem.hasMention, true);
-    assert.equal(allThreadItem.unreadCount, 0);
-    assert.equal(
-      allThreadItem.firstUnreadMessageId,
-      mentionReply.id,
-      "mention-only All row anchors to the delivered mention",
-    );
-    assert.equal(
-      (await getInboxItems(server.id, owner.id, { filter: "unread" })).items.some((item) => item.kind === "thread" && item.threadChannelId === thread.id),
-      false,
-      "Unread excludes mention-only notifications because they do not count the whole thread as unread",
-    );
-  } finally {
-    await closeTestDatabase();
+  // This pins serving behavior for historical rows written before the send
+  // pipeline began reactivating direct mentions. Policy projection must not
+  // mutate persisted follow state on read: the legacy delivered mention is
+  // visible in All and Mentions, but not Unread.
+  // ref #proj-chat:ae265034
+  for (const filter of ["all", "unread", "mentions"] as const) {
+    const serving = await getInboxItems(server.id, owner.id, { filter });
+    const expected = projectCurrentInboxPolicy(model, filter);
+    assert.deepEqual(inboxSummary(serving), projectionSummary(expected), `serving ${filter} projection should match canonical policy`);
   }
+
+  const mentions = await getInboxItems(server.id, owner.id, { filter: "mentions" });
+  const mentionThreadItem = mentions.items.find((item) => item.kind === "thread" && item.threadChannelId === thread.id);
+  assert.ok(mentionThreadItem, "unfollowed thread direct mention should create a Mentions notification row");
+  assert.equal(mentionThreadItem.unreadCount, 0, "mention-only row must not count the whole unfollowed thread as unread");
+  assert.equal(mentionThreadItem.firstUnreadMessageId, mentionReply.id);
+  const all = await getInboxItems(server.id, owner.id, { filter: "all" });
+  const allThreadItem = all.items.find((item) => item.kind === "thread" && item.threadChannelId === thread.id);
+  assert.ok(allThreadItem, "All includes delivered mention-only thread notifications");
+  assert.equal(allThreadItem.hasMention, true);
+  assert.equal(allThreadItem.unreadCount, 0);
+  assert.equal(
+    allThreadItem.firstUnreadMessageId,
+    mentionReply.id,
+    "mention-only All row anchors to the delivered mention",
+  );
+  assert.equal(
+    (await getInboxItems(server.id, owner.id, { filter: "unread" })).items.some((item) => item.kind === "thread" && item.threadChannelId === thread.id),
+    false,
+    "Unread excludes mention-only notifications because they do not count the whole thread as unread",
+  );
 });
 
 test("PGlite differential: done channel state suppresses active inbox rows", async () => {
   await initCurrentPolicyDatabase();
-  try {
-    const fixture = await seedPgliteInboxFixture();
-    const db = getDb();
-    await db.insert(userChannelInboxStates).values({
-      userId: fixture.owner.id,
-      channelId: fixture.dm.id,
-      doneAt: new Date(BASE_TIME + 5_000),
-    });
+  const fixture = await seedPgliteInboxFixture();
+  const db = getDb();
+  await db.insert(userChannelInboxStates).values({
+    userId: fixture.owner.id,
+    channelId: fixture.dm.id,
+    doneAt: new Date(BASE_TIME + 5_000),
+  });
 
-    const model: InboxPolicyModel = {
-      userId: fixture.owner.id,
-      channels: [
-        { id: fixture.general.id, name: fixture.general.name, type: "channel" },
-        { id: fixture.dm.id, name: fixture.dm.name, type: "dm" },
-        { id: fixture.thread.id, name: fixture.thread.name, type: "thread", parentMessageId: fixture.thread.parentMessageId ?? undefined },
-      ],
-      messages: fixture.messages.map(dbMessageToModel),
-      channelMemberUserIds: {
-        [fixture.general.id]: [fixture.owner.id, fixture.other.id],
-        [fixture.dm.id]: [fixture.owner.id, fixture.other.id],
+  const model: InboxPolicyModel = {
+    userId: fixture.owner.id,
+    channels: [
+      { id: fixture.general.id, name: fixture.general.name, type: "channel" },
+      { id: fixture.dm.id, name: fixture.dm.name, type: "dm" },
+      { id: fixture.thread.id, name: fixture.thread.name, type: "thread", parentMessageId: fixture.thread.parentMessageId ?? undefined },
+    ],
+    messages: fixture.messages.map(dbMessageToModel),
+    channelMemberUserIds: {
+      [fixture.general.id]: [fixture.owner.id, fixture.other.id],
+      [fixture.dm.id]: [fixture.owner.id, fixture.other.id],
+    },
+    lastReadSeqByChannel: {
+      [fixture.general.id]: fixture.messages[0]!.seq,
+      [fixture.dm.id]: fixture.messages[3]!.seq,
+    },
+    doneChannelIds: [fixture.dm.id],
+    threadFollows: [
+      {
+        threadChannelId: fixture.thread.id,
+        followerType: "user",
+        followerId: fixture.owner.id,
       },
-      lastReadSeqByChannel: {
-        [fixture.general.id]: fixture.messages[0]!.seq,
-        [fixture.dm.id]: fixture.messages[3]!.seq,
+    ],
+    mentionFacts: [
+      {
+        messageId: fixture.messages[1]!.id,
+        messageSeq: fixture.messages[1]!.seq,
+        channelId: fixture.general.id,
+        targetType: "user",
+        targetId: fixture.owner.id,
+        notifiableAtSend: true,
       },
-      doneChannelIds: [fixture.dm.id],
-      threadFollows: [
-        {
-          threadChannelId: fixture.thread.id,
-          followerType: "user",
-          followerId: fixture.owner.id,
-        },
-      ],
-      mentionFacts: [
-        {
-          messageId: fixture.messages[1]!.id,
-          messageSeq: fixture.messages[1]!.seq,
-          channelId: fixture.general.id,
-          targetType: "user",
-          targetId: fixture.owner.id,
-          notifiableAtSend: true,
-        },
-      ],
-    };
+    ],
+  };
 
-    const actual = await getInboxItems(fixture.server.id, fixture.owner.id, { filter: "all" });
-    const expected = projectCurrentInboxPolicy(model, "all");
-    assert.deepEqual(inboxSummary(actual), projectionSummary(expected));
-  } finally {
-    await closeTestDatabase();
-  }
+  const actual = await getInboxItems(fixture.server.id, fixture.owner.id, { filter: "all" });
+  const expected = projectCurrentInboxPolicy(model, "all");
+  assert.deepEqual(inboxSummary(actual), projectionSummary(expected));
 });
 
 test("PGlite differential: server push mute does not suppress activity rows", async () => {
   await initCurrentPolicyDatabase();
-  try {
-    const fixture = await seedPgliteInboxFixture();
-    const db = getDb();
-    await db.insert(serverMembers).values({
-      serverId: fixture.server.id,
-      userId: fixture.owner.id,
-      role: "owner",
-      serverPushMode: "none",
-    });
+  const fixture = await seedPgliteInboxFixture();
+  const db = getDb();
+  await db.insert(serverMembers).values({
+    serverId: fixture.server.id,
+    userId: fixture.owner.id,
+    role: "owner",
+    serverPushMode: "none",
+  });
 
-    const model: InboxPolicyModel = {
-      userId: fixture.owner.id,
-      channels: [
-        { id: fixture.general.id, name: fixture.general.name, type: "channel" },
-        { id: fixture.dm.id, name: fixture.dm.name, type: "dm" },
-        { id: fixture.thread.id, name: fixture.thread.name, type: "thread", parentMessageId: fixture.thread.parentMessageId ?? undefined },
-      ],
-      messages: fixture.messages.map(dbMessageToModel),
-      channelMemberUserIds: {
-        [fixture.general.id]: [fixture.owner.id, fixture.other.id],
-        [fixture.dm.id]: [fixture.owner.id, fixture.other.id],
+  const model: InboxPolicyModel = {
+    userId: fixture.owner.id,
+    channels: [
+      { id: fixture.general.id, name: fixture.general.name, type: "channel" },
+      { id: fixture.dm.id, name: fixture.dm.name, type: "dm" },
+      { id: fixture.thread.id, name: fixture.thread.name, type: "thread", parentMessageId: fixture.thread.parentMessageId ?? undefined },
+    ],
+    messages: fixture.messages.map(dbMessageToModel),
+    channelMemberUserIds: {
+      [fixture.general.id]: [fixture.owner.id, fixture.other.id],
+      [fixture.dm.id]: [fixture.owner.id, fixture.other.id],
+    },
+    lastReadSeqByChannel: {
+      [fixture.general.id]: fixture.messages[0]!.seq,
+      [fixture.dm.id]: fixture.messages[3]!.seq,
+    },
+    doneChannelIds: [],
+    threadFollows: [
+      {
+        threadChannelId: fixture.thread.id,
+        followerType: "user",
+        followerId: fixture.owner.id,
       },
-      lastReadSeqByChannel: {
-        [fixture.general.id]: fixture.messages[0]!.seq,
-        [fixture.dm.id]: fixture.messages[3]!.seq,
+    ],
+    mentionFacts: [
+      {
+        messageId: fixture.messages[1]!.id,
+        messageSeq: fixture.messages[1]!.seq,
+        channelId: fixture.general.id,
+        targetType: "user",
+        targetId: fixture.owner.id,
+        notifiableAtSend: true,
       },
-      doneChannelIds: [],
-      threadFollows: [
-        {
-          threadChannelId: fixture.thread.id,
-          followerType: "user",
-          followerId: fixture.owner.id,
-        },
-      ],
-      mentionFacts: [
-        {
-          messageId: fixture.messages[1]!.id,
-          messageSeq: fixture.messages[1]!.seq,
-          channelId: fixture.general.id,
-          targetType: "user",
-          targetId: fixture.owner.id,
-          notifiableAtSend: true,
-        },
-      ],
-    };
+    ],
+  };
 
-    const actual = await getInboxItems(fixture.server.id, fixture.owner.id, { filter: "all" });
-    const expected = projectCurrentInboxPolicy(model, "all");
-    assert.deepEqual(inboxSummary(actual), projectionSummary(expected));
-  } finally {
-    await closeTestDatabase();
-  }
+  const actual = await getInboxItems(fixture.server.id, fixture.owner.id, { filter: "all" });
+  const expected = projectCurrentInboxPolicy(model, "all");
+  assert.deepEqual(inboxSummary(actual), projectionSummary(expected));
 });
 
 test("PGlite differential: muted ordinary traffic has no Inbox fact while channel catch-up stays cursor-owned", async () => {
   await initCurrentPolicyDatabase();
-  try {
-    const db = getDb();
-    const [owner] = await db.insert(users).values({
-      email: "muted-catchup-owner@test.com",
-      name: "MutedCatchupOwner",
-      passwordHash: "x",
-      emailVerified: true,
-    }).returning();
-    const [other] = await db.insert(users).values({
-      email: "muted-catchup-other@test.com",
-      name: "MutedCatchupOther",
-      passwordHash: "x",
-      emailVerified: true,
-    }).returning();
-    // Paid plan: the fixture's messages are dated in the past, and the sidebar
-    // unread chain drops free-plan conversations idle for more than 30 days.
-    const [server] = await db.insert(servers).values({
-      name: "Muted Catchup",
-      slug: "muted-catchup",
-      ownerId: owner.id,
-      plan: "pro",
-    }).returning();
-    await db.insert(serverMembers).values([
-      { serverId: server.id, userId: owner.id, role: "owner" },
-      { serverId: server.id, userId: other.id, role: "member" },
-    ]);
-    const [channel] = await db.insert(channels).values({
-      serverId: server.id,
-      name: "general",
-      type: "channel",
-    }).returning();
-    await db.insert(channelHumans).values([
-      { channelId: channel.id, userId: owner.id },
-      { channelId: channel.id, userId: other.id },
-    ]);
-    await db.insert(inboxTargetMuteStates).values({
-      receiverType: "user",
-      receiverId: owner.id,
-      serverId: server.id,
-      sourceChannelId: channel.id,
-      muteFromSeq: 1,
-    });
-    const [mutedMessage] = await db.insert(messages).values({
-      channelId: channel.id,
-      senderType: "user",
-      senderId: other.id,
-      content: "ordinary while muted",
-      createdAt: new Date(BASE_TIME + 1_000),
-    }).returning();
+  const db = getDb();
+  const [owner] = await db.insert(users).values({
+    email: "muted-catchup-owner@test.com",
+    name: "MutedCatchupOwner",
+    passwordHash: "x",
+    emailVerified: true,
+  }).returning();
+  const [other] = await db.insert(users).values({
+    email: "muted-catchup-other@test.com",
+    name: "MutedCatchupOther",
+    passwordHash: "x",
+    emailVerified: true,
+  }).returning();
+  // Paid plan: the fixture's messages are dated in the past, and the sidebar
+  // unread chain drops free-plan conversations idle for more than 30 days.
+  const [server] = await db.insert(servers).values({
+    name: "Muted Catchup",
+    slug: "muted-catchup",
+    ownerId: owner.id,
+    plan: "pro",
+  }).returning();
+  await db.insert(serverMembers).values([
+    { serverId: server.id, userId: owner.id, role: "owner" },
+    { serverId: server.id, userId: other.id, role: "member" },
+  ]);
+  const [channel] = await db.insert(channels).values({
+    serverId: server.id,
+    name: "general",
+    type: "channel",
+  }).returning();
+  await db.insert(channelHumans).values([
+    { channelId: channel.id, userId: owner.id },
+    { channelId: channel.id, userId: other.id },
+  ]);
+  await db.insert(inboxTargetMuteStates).values({
+    receiverType: "user",
+    receiverId: owner.id,
+    serverId: server.id,
+    sourceChannelId: channel.id,
+    muteFromSeq: 1,
+  });
+  const [mutedMessage] = await db.insert(messages).values({
+    channelId: channel.id,
+    senderType: "user",
+    senderId: other.id,
+    content: "ordinary while muted",
+    createdAt: new Date(BASE_TIME + 1_000),
+  }).returning();
 
-    const whileMuted = await getInboxItems(server.id, owner.id, { filter: "unread" });
-    assert.deepEqual(inboxSummary(whileMuted), {
-      totalCount: 0,
-      totalUnreadCount: 0,
-      rows: [],
-    });
-    assert.equal((await db.select().from(inboxNotificationFacts)).length, 0, "muted ordinary message must not create Activity facts");
-    assert.equal((await getUnreadCounts(server.id, owner.id))[channel.id], 1, "muted ordinary message remains channel catch-up unread");
+  const whileMuted = await getInboxItems(server.id, owner.id, { filter: "unread" });
+  assert.deepEqual(inboxSummary(whileMuted), {
+    totalCount: 0,
+    totalUnreadCount: 0,
+    rows: [],
+  });
+  assert.equal((await db.select().from(inboxNotificationFacts)).length, 0, "muted ordinary message must not create Activity facts");
+  assert.equal((await getUnreadCounts(server.id, owner.id))[channel.id], 1, "muted ordinary message remains channel catch-up unread");
 
-    // 2026-09-21 teardown: Activity derives live from canonical tables on
-    // both serving surfaces, so unmuting re-admits muted-window traffic to
-    // Inbox Unread (mute suppresses notification-time delivery, not history).
-    // Facts stay untouched — no write-side backfill happens on unmute.
-    await db.delete(inboxTargetMuteStates);
-    const afterUnmute = await getInboxItems(server.id, owner.id, { filter: "unread" });
-    assert.deepEqual(inboxSummary(afterUnmute), {
-      totalCount: 1,
-      totalUnreadCount: 1,
-      rows: [{
-        key: `channel:${channel.id}`,
-        unreadCount: 1,
-        hasMention: false,
-        firstUnreadMessageId: mutedMessage.id,
-      }],
-    });
-    assert.equal((await db.select().from(inboxNotificationFacts)).length, 0, "unmute must not backfill notification facts");
-    assert.equal((await getUnreadCounts(server.id, owner.id))[channel.id], 1, "unmute does not consume channel catch-up");
+  // 2026-09-21 teardown: Activity derives live from canonical tables on
+  // both serving surfaces, so unmuting re-admits muted-window traffic to
+  // Inbox Unread (mute suppresses notification-time delivery, not history).
+  // Facts stay untouched — no write-side backfill happens on unmute.
+  await db.delete(inboxTargetMuteStates);
+  const afterUnmute = await getInboxItems(server.id, owner.id, { filter: "unread" });
+  assert.deepEqual(inboxSummary(afterUnmute), {
+    totalCount: 1,
+    totalUnreadCount: 1,
+    rows: [{
+      key: `channel:${channel.id}`,
+      unreadCount: 1,
+      hasMention: false,
+      firstUnreadMessageId: mutedMessage.id,
+    }],
+  });
+  assert.equal((await db.select().from(inboxNotificationFacts)).length, 0, "unmute must not backfill notification facts");
+  assert.equal((await getUnreadCounts(server.id, owner.id))[channel.id], 1, "unmute does not consume channel catch-up");
 
-    await markRead(owner.id, channel.id, mutedMessage.seq);
-    const afterRead = await getInboxItems(server.id, owner.id, { filter: "unread" });
-    assert.deepEqual(inboxSummary(afterRead), {
-      totalCount: 0,
-      totalUnreadCount: 0,
-      rows: [],
-    });
-    assert.equal((await getUnreadCounts(server.id, owner.id))[channel.id] ?? 0, 0, "real read cursor clears channel catch-up");
-  } finally {
-    await closeTestDatabase();
-  }
+  await markRead(owner.id, channel.id, mutedMessage.seq);
+  const afterRead = await getInboxItems(server.id, owner.id, { filter: "unread" });
+  assert.deepEqual(inboxSummary(afterRead), {
+    totalCount: 0,
+    totalUnreadCount: 0,
+    rows: [],
+  });
+  assert.equal((await getUnreadCounts(server.id, owner.id))[channel.id] ?? 0, 0, "real read cursor clears channel catch-up");
 });
 
 test("PGlite: a mention past the mute lights a muted row with a pre-mute message without moving it; a mention-only muted row shows its mention", async () => {
   await initCurrentPolicyDatabase();
-  try {
-    const db = getDb();
-    const [owner] = await db.insert(users).values({
-      email: "muted-latest-owner@test.com",
-      name: "MutedLatestOwner",
-      passwordHash: "x",
-      emailVerified: true,
+  const db = getDb();
+  const [owner] = await db.insert(users).values({
+    email: "muted-latest-owner@test.com",
+    name: "MutedLatestOwner",
+    passwordHash: "x",
+    emailVerified: true,
+  }).returning();
+  const [other] = await db.insert(users).values({
+    email: "muted-latest-other@test.com",
+    name: "MutedLatestOther",
+    passwordHash: "x",
+    emailVerified: true,
+  }).returning();
+  const [server] = await db.insert(servers).values({
+    name: "Muted Latest",
+    slug: "muted-latest",
+    ownerId: owner.id,
+    plan: "pro",
+  }).returning();
+  await db.insert(serverMembers).values([
+    { serverId: server.id, userId: owner.id, role: "owner" },
+    { serverId: server.id, userId: other.id, role: "member" },
+  ]);
+  const [prefixed, mentionOnly, unmuted] = await db.insert(channels).values([
+    { serverId: server.id, name: "prefixed", type: "channel" },
+    { serverId: server.id, name: "mention-only", type: "channel" },
+    { serverId: server.id, name: "unmuted", type: "channel" },
+  ]).returning();
+  await db.insert(channelHumans).values([prefixed, mentionOnly, unmuted].flatMap((channel) => [
+    { channelId: channel!.id, userId: owner.id },
+    { channelId: channel!.id, userId: other.id },
+  ]));
+  const send = async (channelId: string, content: string, at: number) => {
+    const [row] = await db.insert(messages).values({
+      channelId,
+      senderType: "user",
+      senderId: other.id,
+      content,
+      createdAt: new Date(BASE_TIME + at),
     }).returning();
-    const [other] = await db.insert(users).values({
-      email: "muted-latest-other@test.com",
-      name: "MutedLatestOther",
-      passwordHash: "x",
-      emailVerified: true,
-    }).returning();
-    const [server] = await db.insert(servers).values({
-      name: "Muted Latest",
-      slug: "muted-latest",
-      ownerId: owner.id,
-      plan: "pro",
-    }).returning();
-    await db.insert(serverMembers).values([
-      { serverId: server.id, userId: owner.id, role: "owner" },
-      { serverId: server.id, userId: other.id, role: "member" },
-    ]);
-    const [prefixed, mentionOnly, unmuted] = await db.insert(channels).values([
-      { serverId: server.id, name: "prefixed", type: "channel" },
-      { serverId: server.id, name: "mention-only", type: "channel" },
-      { serverId: server.id, name: "unmuted", type: "channel" },
-    ]).returning();
-    await db.insert(channelHumans).values([prefixed, mentionOnly, unmuted].flatMap((channel) => [
-      { channelId: channel!.id, userId: owner.id },
-      { channelId: channel!.id, userId: other.id },
-    ]));
-    const send = async (channelId: string, content: string, at: number) => {
-      const [row] = await db.insert(messages).values({
-        channelId,
-        senderType: "user",
-        senderId: other.id,
-        content,
-        createdAt: new Date(BASE_TIME + at),
-      }).returning();
-      return row!;
+    return row!;
+  };
+  const mention = (row: typeof messages.$inferSelect) => db.insert(messageMentions).values({
+    messageId: row.id,
+    messageSeq: row.seq,
+    serverId: server.id,
+    channelId: row.channelId,
+    targetType: "user",
+    targetId: owner.id,
+    handleAtSendTime: "MutedLatestOwner",
+    notifiableAtSend: true,
+  });
+
+  // prefixed: one message before the mute, then an @mention past it.
+  const preMute = await send(prefixed!.id, "before the mute", 1_000);
+  const prefixedMention = await send(prefixed!.id, "@MutedLatestOwner past the mute", 5_000);
+  await mention(prefixedMention);
+  // mention-only: muted from its first message, an @mention only.
+  const onlyMention = await send(mentionOnly!.id, "@MutedLatestOwner in a muted channel", 3_000);
+  await mention(onlyMention);
+  // unmuted: an ordinary message between the two, its row unaffected.
+  const ordinary = await send(unmuted!.id, "ordinary", 4_000);
+  await db.insert(inboxTargetMuteStates).values([
+    { receiverType: "user", receiverId: owner.id, serverId: server.id, sourceChannelId: prefixed!.id, muteFromSeq: prefixedMention.seq },
+    { receiverType: "user", receiverId: owner.id, serverId: server.id, sourceChannelId: mentionOnly!.id, muteFromSeq: onlyMention.seq },
+  ]);
+
+  for (const filter of ["all", "mentions"] as const) {
+    const result = await getInboxItems(server.id, owner.id, { filter });
+    const row = (channelId: string) => {
+      const item = result.items.find((candidate) => candidate.kind === "channel" && candidate.channelId === channelId);
+      if (item?.kind !== "channel") throw new Error(`${filter}: row ${channelId} is not listed`);
+      return item;
     };
-    const mention = (row: typeof messages.$inferSelect) => db.insert(messageMentions).values({
-      messageId: row.id,
-      messageSeq: row.seq,
-      serverId: server.id,
-      channelId: row.channelId,
-      targetType: "user",
-      targetId: owner.id,
-      handleAtSendTime: "MutedLatestOwner",
-      notifiableAtSend: true,
-    });
-
-    // prefixed: one message before the mute, then an @mention past it.
-    const preMute = await send(prefixed!.id, "before the mute", 1_000);
-    const prefixedMention = await send(prefixed!.id, "@MutedLatestOwner past the mute", 5_000);
-    await mention(prefixedMention);
-    // mention-only: muted from its first message, an @mention only.
-    const onlyMention = await send(mentionOnly!.id, "@MutedLatestOwner in a muted channel", 3_000);
-    await mention(onlyMention);
-    // unmuted: an ordinary message between the two, its row unaffected.
-    const ordinary = await send(unmuted!.id, "ordinary", 4_000);
-    await db.insert(inboxTargetMuteStates).values([
-      { receiverType: "user", receiverId: owner.id, serverId: server.id, sourceChannelId: prefixed!.id, muteFromSeq: prefixedMention.seq },
-      { receiverType: "user", receiverId: owner.id, serverId: server.id, sourceChannelId: mentionOnly!.id, muteFromSeq: onlyMention.seq },
-    ]);
-
-    for (const filter of ["all", "mentions"] as const) {
-      const result = await getInboxItems(server.id, owner.id, { filter });
-      const row = (channelId: string) => {
-        const item = result.items.find((candidate) => candidate.kind === "channel" && candidate.channelId === channelId);
-        if (item?.kind !== "channel") throw new Error(`${filter}: row ${channelId} is not listed`);
-        return item;
-      };
-      const prefixedRow = row(prefixed!.id);
-      assert.equal(prefixedRow.hasMention, true, `${filter}: the mention past the mute lights the muted row`);
-      assert.equal(prefixedRow.lastMessageId, preMute.id, `${filter}: the muted row keeps its latest pre-mute message`);
-      assert.equal(prefixedRow.lastMessagePreview, "before the mute", `${filter}: preview stays pre-mute`);
-      assert.equal(String(prefixedRow.latestActivitySeq), String(preMute.seq), `${filter}: latestActivitySeq stays pre-mute`);
-      const onlyRow = row(mentionOnly!.id);
-      assert.equal(onlyRow.hasMention, true, `${filter}: the mention-only muted row is lit`);
-      assert.equal(onlyRow.lastMessageId, onlyMention.id, `${filter}: a muted row with no pre-mute message shows its mention`);
-      assert.equal(String(onlyRow.latestActivitySeq), String(onlyMention.seq), `${filter}: mention-only row is at its mention`);
-      if (filter === "all") {
-        assert.equal(row(unmuted!.id).lastMessageId, ordinary.id, "an unmuted row shows its latest message");
-        assert.deepEqual(
-          result.items.map((item) => (item.kind === "channel" ? item.channelId : null)),
-          [unmuted!.id, mentionOnly!.id, prefixed!.id],
-          "ordering: the muted row sits at its pre-mute message, the mention-only row at its mention",
-        );
-      } else {
-        assert.deepEqual(
-          result.items.map((item) => (item.kind === "channel" ? item.channelId : null)),
-          [mentionOnly!.id, prefixed!.id],
-          "Mentions ordering follows the same latest message",
-        );
-      }
+    const prefixedRow = row(prefixed!.id);
+    assert.equal(prefixedRow.hasMention, true, `${filter}: the mention past the mute lights the muted row`);
+    assert.equal(prefixedRow.lastMessageId, preMute.id, `${filter}: the muted row keeps its latest pre-mute message`);
+    assert.equal(prefixedRow.lastMessagePreview, "before the mute", `${filter}: preview stays pre-mute`);
+    assert.equal(String(prefixedRow.latestActivitySeq), String(preMute.seq), `${filter}: latestActivitySeq stays pre-mute`);
+    const onlyRow = row(mentionOnly!.id);
+    assert.equal(onlyRow.hasMention, true, `${filter}: the mention-only muted row is lit`);
+    assert.equal(onlyRow.lastMessageId, onlyMention.id, `${filter}: a muted row with no pre-mute message shows its mention`);
+    assert.equal(String(onlyRow.latestActivitySeq), String(onlyMention.seq), `${filter}: mention-only row is at its mention`);
+    if (filter === "all") {
+      assert.equal(row(unmuted!.id).lastMessageId, ordinary.id, "an unmuted row shows its latest message");
+      assert.deepEqual(
+        result.items.map((item) => (item.kind === "channel" ? item.channelId : null)),
+        [unmuted!.id, mentionOnly!.id, prefixed!.id],
+        "ordering: the muted row sits at its pre-mute message, the mention-only row at its mention",
+      );
+    } else {
+      assert.deepEqual(
+        result.items.map((item) => (item.kind === "channel" ? item.channelId : null)),
+        [mentionOnly!.id, prefixed!.id],
+        "Mentions ordering follows the same latest message",
+      );
     }
-  } finally {
-    await closeTestDatabase();
   }
 });
 
 test("PGlite: Done on a muted row holds past post-mute traffic; only an unread mention past the Done frontiers relights it, at its pre-mute position", async () => {
   await initCurrentPolicyDatabase();
-  try {
-    const db = getDb();
-    const [owner] = await db.insert(users).values({
-      email: "muted-done-owner@test.com",
-      name: "MutedDoneOwner",
-      passwordHash: "x",
-      emailVerified: true,
+  const db = getDb();
+  const [owner] = await db.insert(users).values({
+    email: "muted-done-owner@test.com",
+    name: "MutedDoneOwner",
+    passwordHash: "x",
+    emailVerified: true,
+  }).returning();
+  const [other] = await db.insert(users).values({
+    email: "muted-done-other@test.com",
+    name: "MutedDoneOther",
+    passwordHash: "x",
+    emailVerified: true,
+  }).returning();
+  const [server] = await db.insert(servers).values({
+    name: "Muted Done",
+    slug: "muted-done",
+    ownerId: owner.id,
+    plan: "pro",
+  }).returning();
+  await db.insert(serverMembers).values([
+    { serverId: server.id, userId: owner.id, role: "owner" },
+    { serverId: server.id, userId: other.id, role: "member" },
+  ]);
+  const [donePlain, doneMention, doneMentionOnly, atFrontier, unmuted, unmutedDone] = await db.insert(channels).values([
+    { serverId: server.id, name: "done-plain", type: "channel" },
+    { serverId: server.id, name: "done-mention", type: "channel" },
+    { serverId: server.id, name: "done-mention-only", type: "channel" },
+    { serverId: server.id, name: "at-frontier", type: "channel" },
+    { serverId: server.id, name: "unmuted", type: "channel" },
+    { serverId: server.id, name: "unmuted-done", type: "channel" },
+  ]).returning();
+  await db.insert(channelHumans).values([donePlain, doneMention, doneMentionOnly, atFrontier, unmuted, unmutedDone].flatMap((channel) => [
+    { channelId: channel!.id, userId: owner.id },
+    { channelId: channel!.id, userId: other.id },
+  ]));
+  const send = async (channelId: string, content: string, at: number) => {
+    const [row] = await db.insert(messages).values({
+      channelId,
+      senderType: "user",
+      senderId: other.id,
+      content,
+      createdAt: new Date(BASE_TIME + at),
     }).returning();
-    const [other] = await db.insert(users).values({
-      email: "muted-done-other@test.com",
-      name: "MutedDoneOther",
-      passwordHash: "x",
-      emailVerified: true,
-    }).returning();
-    const [server] = await db.insert(servers).values({
-      name: "Muted Done",
-      slug: "muted-done",
-      ownerId: owner.id,
-      plan: "pro",
-    }).returning();
-    await db.insert(serverMembers).values([
-      { serverId: server.id, userId: owner.id, role: "owner" },
-      { serverId: server.id, userId: other.id, role: "member" },
-    ]);
-    const [donePlain, doneMention, doneMentionOnly, atFrontier, unmuted, unmutedDone] = await db.insert(channels).values([
-      { serverId: server.id, name: "done-plain", type: "channel" },
-      { serverId: server.id, name: "done-mention", type: "channel" },
-      { serverId: server.id, name: "done-mention-only", type: "channel" },
-      { serverId: server.id, name: "at-frontier", type: "channel" },
-      { serverId: server.id, name: "unmuted", type: "channel" },
-      { serverId: server.id, name: "unmuted-done", type: "channel" },
-    ]).returning();
-    await db.insert(channelHumans).values([donePlain, doneMention, doneMentionOnly, atFrontier, unmuted, unmutedDone].flatMap((channel) => [
-      { channelId: channel!.id, userId: owner.id },
-      { channelId: channel!.id, userId: other.id },
-    ]));
-    const send = async (channelId: string, content: string, at: number) => {
-      const [row] = await db.insert(messages).values({
-        channelId,
-        senderType: "user",
-        senderId: other.id,
-        content,
-        createdAt: new Date(BASE_TIME + at),
-      }).returning();
-      return row!;
-    };
-    const mention = (row: typeof messages.$inferSelect) => db.insert(messageMentions).values({
-      messageId: row.id,
-      messageSeq: row.seq,
+    return row!;
+  };
+  const mention = (row: typeof messages.$inferSelect) => db.insert(messageMentions).values({
+    messageId: row.id,
+    messageSeq: row.seq,
+    serverId: server.id,
+    channelId: row.channelId,
+    targetType: "user",
+    targetId: owner.id,
+    handleAtSendTime: "MutedDoneOwner",
+    notifiableAtSend: true,
+  });
+  const mute = (channelId: string, muteFromSeq: number) => db.insert(inboxTargetMuteStates).values({
+    receiverType: "user", receiverId: owner.id, serverId: server.id, sourceChannelId: channelId, muteFromSeq,
+  });
+  // Done as the sequencer writes it: the member row and, for a public
+  // channel, the mention row at the frontier, the cursor at the frontier
+  // (unless the case needs an unread mention below it), and the broad
+  // done_at that the next message insert clears for everyone.
+  const markDone = async (channelId: string, frontier: number, opts: { moveCursor?: boolean } = {}) => {
+    await db.insert(inboxSuppressionStates).values((["channel", "public_channel_mention"] as const).map((targetKind) => ({
+      receiverType: "user" as const,
+      receiverId: owner.id,
       serverId: server.id,
-      channelId: row.channelId,
-      targetType: "user",
-      targetId: owner.id,
-      handleAtSendTime: "MutedDoneOwner",
-      notifiableAtSend: true,
-    });
-    const mute = (channelId: string, muteFromSeq: number) => db.insert(inboxTargetMuteStates).values({
-      receiverType: "user", receiverId: owner.id, serverId: server.id, sourceChannelId: channelId, muteFromSeq,
-    });
-    // Done as the sequencer writes it: the member row and, for a public
-    // channel, the mention row at the frontier, the cursor at the frontier
-    // (unless the case needs an unread mention below it), and the broad
-    // done_at that the next message insert clears for everyone.
-    const markDone = async (channelId: string, frontier: number, opts: { moveCursor?: boolean } = {}) => {
-      await db.insert(inboxSuppressionStates).values((["channel", "public_channel_mention"] as const).map((targetKind) => ({
-        receiverType: "user" as const,
-        receiverId: owner.id,
-        serverId: server.id,
-        targetKind,
-        targetChannelId: channelId,
-        sourceChannelId: channelId,
-        doneThroughSeq: frontier,
-        doneAt: new Date(BASE_TIME + 4_500),
-        writeSite: "test",
-      })));
-      await db.insert(userChannelInboxStates).values({ userId: owner.id, channelId, doneAt: null });
-      if (opts.moveCursor ?? true) {
-        await db.insert(userChannelReadCursors).values({ userId: owner.id, channelId, lastReadSeq: frontier });
-      }
-    };
-
-    // (a) muted + Done, then a plain message past the mute: stays hidden (its
-    // pre-mute message is a read mention, so Mentions would list it too).
-    const plainPreMute = await send(donePlain!.id, "@MutedDoneOwner before the mute", 1_000);
-    await mention(plainPreMute);
-    const plainPastMute = await send(donePlain!.id, "plain past the mute", 6_000);
-    await mute(donePlain!.id, plainPastMute.seq);
-    await markDone(donePlain!.id, plainPreMute.seq);
-
-    // (b) muted + Done, then a personal mention past the mute: listed at its
-    // pre-mute message.
-    const preMute = await send(doneMention!.id, "before the mute", 2_000);
-    const mentionPastDone = await send(doneMention!.id, "@MutedDoneOwner past the mute and Done", 7_000);
-    await mention(mentionPastDone);
-    await mute(doneMention!.id, mentionPastDone.seq);
-    await markDone(doneMention!.id, preMute.seq);
-
-    // (c) muted with no pre-mute message, Done through a plain post-mute
-    // message, then a mention: a mention-only row at its mention.
-    const onlyPlain = await send(doneMentionOnly!.id, "plain in a muted channel", 3_000);
-    const onlyMention = await send(doneMentionOnly!.id, "@MutedDoneOwner after Done", 8_000);
-    await mention(onlyMention);
-    await mute(doneMentionOnly!.id, onlyPlain.seq);
-    await markDone(doneMentionOnly!.id, onlyPlain.seq);
-
-    // (d) an unread mention at the mention frontier does not relight the row.
-    const frontierMention = await send(atFrontier!.id, "@MutedDoneOwner at the frontier", 3_500);
-    await mention(frontierMention);
-    await mute(atFrontier!.id, frontierMention.seq);
-    await markDone(atFrontier!.id, frontierMention.seq, { moveCursor: false });
-
-    const ordinary = await send(unmuted!.id, "ordinary", 4_000);
-    // (e) unmuted + Done with nothing after it: absent (the eligible_chats prefilter).
-    const unmutedDoneLast = await send(unmutedDone!.id, "unmuted then Done", 3_000);
-    await markDone(unmutedDone!.id, unmutedDoneLast.seq);
-
-    for (const filter of ["all", "mentions"] as const) {
-      const result = await getInboxItems(server.id, owner.id, { filter });
-      const channelIds = result.items.map((item) => (item.kind === "channel" ? item.channelId : null));
-      const row = (channelId: string) => {
-        const item = result.items.find((candidate) => candidate.kind === "channel" && candidate.channelId === channelId);
-        if (item?.kind !== "channel") throw new Error(`${filter}: row ${channelId} is not listed`);
-        return item;
-      };
-      assert.equal(channelIds.includes(donePlain!.id), false, `${filter}: a plain message past the mute does not reopen a Done muted row`);
-      assert.equal(channelIds.includes(atFrontier!.id), false, `${filter}: a mention at the mention frontier stays Done`);
-      assert.equal(channelIds.includes(unmutedDone!.id), false, `${filter}: an unmuted Done row stays Done`);
-      const relit = row(doneMention!.id);
-      assert.equal(relit.hasMention, true, `${filter}: the mention past Done lights the row`);
-      assert.equal(relit.lastMessageId, preMute.id, `${filter}: the relit row keeps its pre-mute message`);
-      assert.equal(relit.lastMessagePreview, "before the mute", `${filter}: preview stays pre-mute`);
-      assert.equal(String(relit.latestActivitySeq), String(preMute.seq), `${filter}: latestActivitySeq stays pre-mute`);
-      const only = row(doneMentionOnly!.id);
-      assert.equal(only.hasMention, true, `${filter}: the mention-only row is lit`);
-      assert.equal(only.unreadCount, 0, `${filter}: a mention-only row counts nothing`);
-      assert.equal(only.lastMessageId, onlyMention.id, `${filter}: the mention-only row shows its mention`);
-      if (filter === "all") {
-        assert.equal(row(unmuted!.id).lastMessageId, ordinary.id);
-        assert.deepEqual(
-          channelIds,
-          [doneMentionOnly!.id, unmuted!.id, doneMention!.id],
-          "ordering: the relit muted row sits at its pre-mute message, behind a newer unmuted row",
-        );
-        assert.equal(result.totalCount, 3);
-      } else {
-        assert.deepEqual(channelIds, [doneMentionOnly!.id, doneMention!.id]);
-      }
+      targetKind,
+      targetChannelId: channelId,
+      sourceChannelId: channelId,
+      doneThroughSeq: frontier,
+      doneAt: new Date(BASE_TIME + 4_500),
+      writeSite: "test",
+    })));
+    await db.insert(userChannelInboxStates).values({ userId: owner.id, channelId, doneAt: null });
+    if (opts.moveCursor ?? true) {
+      await db.insert(userChannelReadCursors).values({ userId: owner.id, channelId, lastReadSeq: frontier });
     }
-  } finally {
-    await closeTestDatabase();
+  };
+
+  // (a) muted + Done, then a plain message past the mute: stays hidden (its
+  // pre-mute message is a read mention, so Mentions would list it too).
+  const plainPreMute = await send(donePlain!.id, "@MutedDoneOwner before the mute", 1_000);
+  await mention(plainPreMute);
+  const plainPastMute = await send(donePlain!.id, "plain past the mute", 6_000);
+  await mute(donePlain!.id, plainPastMute.seq);
+  await markDone(donePlain!.id, plainPreMute.seq);
+
+  // (b) muted + Done, then a personal mention past the mute: listed at its
+  // pre-mute message.
+  const preMute = await send(doneMention!.id, "before the mute", 2_000);
+  const mentionPastDone = await send(doneMention!.id, "@MutedDoneOwner past the mute and Done", 7_000);
+  await mention(mentionPastDone);
+  await mute(doneMention!.id, mentionPastDone.seq);
+  await markDone(doneMention!.id, preMute.seq);
+
+  // (c) muted with no pre-mute message, Done through a plain post-mute
+  // message, then a mention: a mention-only row at its mention.
+  const onlyPlain = await send(doneMentionOnly!.id, "plain in a muted channel", 3_000);
+  const onlyMention = await send(doneMentionOnly!.id, "@MutedDoneOwner after Done", 8_000);
+  await mention(onlyMention);
+  await mute(doneMentionOnly!.id, onlyPlain.seq);
+  await markDone(doneMentionOnly!.id, onlyPlain.seq);
+
+  // (d) an unread mention at the mention frontier does not relight the row.
+  const frontierMention = await send(atFrontier!.id, "@MutedDoneOwner at the frontier", 3_500);
+  await mention(frontierMention);
+  await mute(atFrontier!.id, frontierMention.seq);
+  await markDone(atFrontier!.id, frontierMention.seq, { moveCursor: false });
+
+  const ordinary = await send(unmuted!.id, "ordinary", 4_000);
+  // (e) unmuted + Done with nothing after it: absent (the eligible_chats prefilter).
+  const unmutedDoneLast = await send(unmutedDone!.id, "unmuted then Done", 3_000);
+  await markDone(unmutedDone!.id, unmutedDoneLast.seq);
+
+  for (const filter of ["all", "mentions"] as const) {
+    const result = await getInboxItems(server.id, owner.id, { filter });
+    const channelIds = result.items.map((item) => (item.kind === "channel" ? item.channelId : null));
+    const row = (channelId: string) => {
+      const item = result.items.find((candidate) => candidate.kind === "channel" && candidate.channelId === channelId);
+      if (item?.kind !== "channel") throw new Error(`${filter}: row ${channelId} is not listed`);
+      return item;
+    };
+    assert.equal(channelIds.includes(donePlain!.id), false, `${filter}: a plain message past the mute does not reopen a Done muted row`);
+    assert.equal(channelIds.includes(atFrontier!.id), false, `${filter}: a mention at the mention frontier stays Done`);
+    assert.equal(channelIds.includes(unmutedDone!.id), false, `${filter}: an unmuted Done row stays Done`);
+    const relit = row(doneMention!.id);
+    assert.equal(relit.hasMention, true, `${filter}: the mention past Done lights the row`);
+    assert.equal(relit.lastMessageId, preMute.id, `${filter}: the relit row keeps its pre-mute message`);
+    assert.equal(relit.lastMessagePreview, "before the mute", `${filter}: preview stays pre-mute`);
+    assert.equal(String(relit.latestActivitySeq), String(preMute.seq), `${filter}: latestActivitySeq stays pre-mute`);
+    const only = row(doneMentionOnly!.id);
+    assert.equal(only.hasMention, true, `${filter}: the mention-only row is lit`);
+    assert.equal(only.unreadCount, 0, `${filter}: a mention-only row counts nothing`);
+    assert.equal(only.lastMessageId, onlyMention.id, `${filter}: the mention-only row shows its mention`);
+    if (filter === "all") {
+      assert.equal(row(unmuted!.id).lastMessageId, ordinary.id);
+      assert.deepEqual(
+        channelIds,
+        [doneMentionOnly!.id, unmuted!.id, doneMention!.id],
+        "ordering: the relit muted row sits at its pre-mute message, behind a newer unmuted row",
+      );
+      assert.equal(result.totalCount, 3);
+    } else {
+      assert.deepEqual(channelIds, [doneMentionOnly!.id, doneMention!.id]);
+    }
   }
 });
 

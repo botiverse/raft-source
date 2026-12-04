@@ -59,6 +59,7 @@ import type { AgentOrchestrator } from "./agentOrchestrator";
 import type { OwnerRouteRequest } from "./assistantOwnerActionCards";
 import type { IntegrationAuditEventInput } from "./integrationAuditService";
 import { assertActionCardNotExpired } from "./actionCardExpiry";
+import { preparedRequestOutcomeSentence as outcomeSentence, preparedRequestOutcomeWord as outcomeWord } from "./actionCardAgentStatus";
 import { delegableCardEntryForRoute, delegableSummaryTemplateFor, type DelegableCardEntry } from "./delegableCardRegistry";
 import type { DelegableViewer } from "./delegableSummaryTemplates";
 
@@ -204,18 +205,6 @@ export async function rebuildModel(entry: DelegableCardEntry, action: PreparedRe
 
 // ── The agent's one result kind ─────────────────────────────────────────────
 
-function outcomeSentence(outcome: PreparedRequestOutcome, person: string, code?: string): string {
-  switch (outcome) {
-    case "success": return `${person} confirmed it, and it ran.`;
-    case "refused": return `${person} confirmed it, but the request was refused (${code ?? "refused"}). The card is still open: ${person} can try again or decline it.`;
-    case "unknown": return `${person} confirmed it, but Raft didn't hear back in time, so it may have run. It won't run again; check with ${person} before you prepare it again.`;
-    case "changed_since_prepared": return "It changed since you prepared it (what it covers, or what its operation allows now), so it can't be confirmed as prepared. Nothing ran; prepare it again if it's still needed.";
-    case "declined": return `${person} declined it. Nothing ran.`;
-    case "expired": return `Nobody confirmed it within 30 days, so it expired. Nothing ran.`;
-    case "withdrawn": return "You withdrew it. Nothing ran.";
-  }
-}
-
 /**
  * Tells the agent that prepared the card how it ended (one result kind), as a
  * reply in the card's thread that @mentions it (postActionCardResultReply).
@@ -237,7 +226,7 @@ export async function replyToPreparer(input: {
     const stored = await storedMetadata(getDb(), input.messageId);
     const summary = preparedRequestSummaryText(input.action, storedActionCardSpecNames(stored?.presentation));
     const person = `@${input.action.addressee.handle}`;
-    const text = `your request card \`${input.messageId.slice(0, 8)}\` for ${person} (${input.action.operation}: ${summary}) ended ${input.outcome}${input.code ? ` (${input.code})` : ""}. ${outcomeSentence(input.outcome, person, input.code)}`;
+    const text = `your request card \`${input.messageId.slice(0, 8)}\` for ${person} (${input.action.operation}: ${summary}): ${outcomeWord(input.outcome)}. ${outcomeSentence(input.outcome, person, input.code)}`;
     const { postActionCardResultReply } = await import("./actionCardsService");
     await postActionCardResultReply({
       io: input.io,
@@ -787,7 +776,7 @@ export interface PersonCard {
 
 /** The card as the person acting on it reads it, after the checks every press takes (visible, operable, theirs, not past 30 days). */
 export async function cardForPerson(input: Pick<PersonCardInput, "messageId" | "serverId" | "userId">): Promise<PersonCard> {
-  const { assertActionCardWritableByUser } = await import("./actionCardsService");
+  const { assertActionCardConversationWritable, assertActionCardWritableByUser } = await import("./actionCardsService");
   const db = getDb();
   const [row] = await db.select({
     id: actionCards.id, payload: actionCards.payload, state: actionCards.state, freezeState: actionCards.freezeState, result: actionCards.result,
@@ -797,6 +786,8 @@ export async function cardForPerson(input: Pick<PersonCardInput, "messageId" | "
   }).from(actionCards).innerJoin(messages, eq(messages.id, actionCards.messageId)).where(eq(actionCards.messageId, input.messageId)).limit(1);
   if (!row || row.actionType !== PREPARED_REQUEST_ACTION_TYPE) throw new PreparedRequestCardError(404, "NOT_FOUND", "Card message not found");
   await assertActionCardWritableByUser({ messageId: input.messageId, channelId: row.channelId, serverId: input.serverId, userId: input.userId, executor: db });
+  // After the visibility check above, so a card this person can't see is never said to exist.
+  await assertActionCardConversationWritable(input);
   const action = row.payload as PreparedRequestAction;
   if (input.userId !== action.addressee.userId) {
     throw new PreparedRequestCardError(403, "NOT_ADDRESSEE", `Only @${action.addressee.handle} can decide on this request.`);
@@ -931,6 +922,21 @@ async function assertNoActiveConversionFence(tx: DatabaseExecutor, messageId: st
 }
 
 /**
+ * Why a request can't be withdrawn, in words, never its stored state: how it
+ * ended (an `expired` row whose result is changed_since_prepared ended that
+ * way, not by age; an `executed` one whose result is unknown may have run).
+ */
+function alreadyEndedMessage(state: string, result: unknown): string {
+  const outcome = typeof result === "object" && result !== null ? (result as { outcome?: unknown }).outcome : undefined;
+  switch (state) {
+    case "executed": return outcome === "unknown" ? "This request already ended: it may have run." : "This request already ended: it ran.";
+    case "declined": return "This request already ended: it was declined.";
+    case "expired": return outcome === "changed_since_prepared" ? "This request already ended: it can't be carried out as prepared." : "This request already ended: it expired.";
+    default: return "This request already ended.";
+  }
+}
+
+/**
  * The agent that prepared it withdraws it while it is open (not while someone
  * is confirming it). Its answer is the agent's receipt (no reply is posted):
  * the card as the agent reads it, and the result kind `withdrawn` with the
@@ -954,7 +960,7 @@ export async function withdrawPreparedRequestCard(input: { serverId: string; req
         suggestedNextAction: "Wait for its result: it comes to you as a reply in the card's thread.",
       });
     }
-    throw new ActionCardError(409, "NOT_WITHDRAWABLE", `This request already ended (${row.state})`, {
+    throw new ActionCardError(409, "NOT_WITHDRAWABLE", alreadyEndedMessage(row.state, row.result), {
       suggestedNextAction: "Its result came to you as a reply in the card's thread.",
     });
   }

@@ -203,7 +203,7 @@ export function useRememberRackCardShapes(cards: readonly DrawnRackCard[] | null
   const { userId, serverId } = useRememberedKey();
   useEffect(() => {
     if (cards === null || !serverId) return;
-    const shapes = cards.map(({ shape, machineId, usageProviders }) => ({
+    const shapes = cards.slice(0, RACK_PLACEHOLDER_MAX).map(({ shape, machineId, usageProviders }) => ({
       ...shape,
       modelLines: shape.offline ? 0 : usageProviders.filter((provider) => readRackUsageTwoLines(serverId, machineId, provider)).length,
     }));

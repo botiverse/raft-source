@@ -18,7 +18,7 @@ import {
 import { createApiTest } from "../test/integration/apiTest";
 import { fixturePasswordHash } from "../test/integration/credentials";
 import { getDb } from "../db/index";
-import { agentChannelReadCursors, agents, channelAgents, channels, featureFlags, users } from "../db/schema";
+import { agentChannelReadCursors, agents, channelAgents, channels, featureFlags, messageMentions, messages, users } from "../db/schema";
 import { createServer } from "../services/serverService";
 import { createAgent } from "../services/agentService";
 import {
@@ -200,7 +200,10 @@ test("the rows are the ones inbox check lists for the same conversations, newest
 
   const listed = await check(app.baseUrl, f.apiKey);
   assert.equal(listed.status, 200, listed.text);
-  assert.deepEqual(listed.body.rows.map((row: any) => row.target), [`#${f.general.name}`, `#${f.second.name}`, `dm:@${f.owner.name}`, `#${f.general.name}:${parent.id.slice(0, 8)}`]);
+  // The owner's DM has a person waiting on the agent: inbox check lists it first.
+  assert.deepEqual(listed.body.rows.map((row: any) => row.target), [`dm:@${f.owner.name}`, `#${f.general.name}`, `#${f.second.name}`, `#${f.general.name}:${parent.id.slice(0, 8)}`]);
+  assert.equal(listed.body.rows[0].waitingSince, new Date(dmMsg.createdAt).toISOString());
+  assert.deepEqual(listed.body.waiting, { conversations: 1, longestSince: new Date(dmMsg.createdAt).toISOString() });
 
   // Named oldest first: the answer is in the view's order all the same.
   const all = await rowsOf(app.baseUrl, f.apiKey, [
@@ -212,7 +215,14 @@ test("the rows are the ones inbox check lists for the same conversations, newest
   assert.equal(all.status, 200, all.text);
   // The list's rows, each with the channel id it answers (the list's own rows have none).
   assert.equal(listed.body.rows.some((row: any) => "channelId" in row), false);
-  const withId = listed.body.rows.map((row: any, index: number) => ({ ...row, channelId: [f.general.id, f.second.id, dm.id, thread.id][index] }));
+  // The answer keeps the view's order (newest activity first): the notice groups the rows itself.
+  const byTarget = new Map<string, any>(listed.body.rows.map((row: any) => [row.target, row]));
+  const withId = [
+    { ...(byTarget.get(`#${f.general.name}`)), channelId: f.general.id },
+    { ...(byTarget.get(`#${f.second.name}`)), channelId: f.second.id },
+    { ...(byTarget.get(`dm:@${f.owner.name}`)), channelId: dm.id },
+    { ...(byTarget.get(`#${f.general.name}:${parent.id.slice(0, 8)}`)), channelId: thread.id },
+  ];
   assert.deepEqual(all.body, { rows: withId, behind: 0, otherUnread: other(0, 0) });
   assert.equal(all.body.rows[0].lastReadSeq, generalMsg.seq, "the durable read position, as the list patches it");
 
@@ -506,7 +516,186 @@ test("asking moves no read position, is not the agent's progress, and is traced 
 
   const traced = trace.mock.calls.filter(([name]) => name === "server.agent_api.inbox_rows").map(([, attrs]) => attrs);
   assert.deepEqual(traced, [
-    { agent_id: f.agent.id, server_id: f.server.id, client_kind: "daemon", requested_count: 3, rows_count: 1, behind_count: 1, with_behind_mode: "off" },
-    { agent_id: f.agent.id, server_id: f.server.id, client_kind: "cli", requested_count: 3, rows_count: 1, behind_count: 1, with_behind_mode: "off" },
+    { agent_id: f.agent.id, server_id: f.server.id, client_kind: "daemon", requested_count: 3, rows_count: 1, behind_count: 1, with_behind_mode: "off", with_waiting_mode: "off", waiting_rows_count: 0, rows_waiting_count: 0 },
+    { agent_id: f.agent.id, server_id: f.server.id, client_kind: "cli", requested_count: 3, rows_count: 1, behind_count: 1, with_behind_mode: "off", with_waiting_mode: "off", waiting_rows_count: 0, rows_waiting_count: 0 },
   ]);
+});
+
+// The real case: an agent woke with 50+ unread conversations, agent
+// conversations all newer than a person's DM from 70 minutes ago and a
+// person's thread reply @mentioning the agent 16 minutes ago. The DM is the
+// oldest activity of all, so newest-first selection cut it at 50.
+test("people waiting on the agent are selected first, the longest wait first: inbox check's first page and the rows ask both keep them past the cap", async ({ app }) => {
+  const f = await seed("waiting");
+  const now = Date.now();
+  const dm = await findOrCreateDM(f.server.id, f.owner.id, f.agent.id);
+  assert.ok(dm);
+  const dmMsg = await createMessage(dm.id, "user", f.owner.id, "can you look at the release note?");
+  const parent = await createMessage(f.general.id, "user", f.owner.id, "release thread");
+  const thread = await getOrCreateThread(parent.id, f.owner.id, "user");
+  const reply = await createMessage(thread.id, "user", f.owner.id, `@${f.agent.name} is #16334 safe to ship?`);
+  await getDb().update(messages).set({ createdAt: new Date(now - 70 * 60_000) }).where(eq(messages.id, dmMsg.id));
+  await getDb().update(messages).set({ createdAt: new Date(now - 16 * 60_000) }).where(eq(messages.id, reply.id));
+  const mention = (message: { id: string; seq: number }, channelId: string) => ({
+    messageId: message.id, messageSeq: message.seq, serverId: f.server.id, channelId, targetType: "agent" as const, targetId: f.agent.id, handleAtSendTime: f.agent.name,
+  });
+  await getDb().insert(messageMentions).values(mention(reply, thread.id));
+  // 52 conversations with an agent's newer messages; every other one @mentions the agent: an agent's mention is no wait.
+  const agentRows: OwnedRow[] = [];
+  for (let index = 0; index < 52; index++) {
+    const message = await createMessage(f.second.id, "agent", f.other.id, `build ${index}`);
+    const targetId = randomUUID();
+    // The mention row names the channel its message is in (here every conversation's storage channel).
+    if (index % 2 === 0) await getDb().insert(messageMentions).values(mention(message, f.second.id));
+    agentRows.push(viewRow(f.agent.id, { targetId, storageChannelId: f.second.id, serverId: f.server.id, channelName: `airwing-${index}`, latestSeq: message.seq, mentionUnread: index % 2 === 0 ? 1 : 0, maxMentionSeq: index % 2 === 0 ? message.seq : null }));
+  }
+  stubView([
+    viewRow(f.agent.id, { targetId: dm.id, kind: "dm", serverId: f.server.id, channelName: dm.name, channelType: "dm", latestSeq: dmMsg.seq, unreadCount: 2 }),
+    viewRow(f.agent.id, {
+      targetId: thread.id, kind: "thread", serverId: f.server.id, channelName: "thread", channelType: "thread",
+      parentMessageId: parent.id, parentChannelId: f.general.id, parentChannelName: f.general.name, parentChannelType: "channel",
+      latestSeq: reply.seq, mentionUnread: 1, maxMentionSeq: reply.seq,
+    }),
+    ...agentRows,
+  ]);
+  const dmTarget = `dm:@${f.owner.name}`;
+  const threadTarget = `#${f.general.name}:${parent.id.slice(0, 8)}`;
+  const dmSince = new Date(now - 70 * 60_000).toISOString();
+  const threadSince = new Date(now - 16 * 60_000).toISOString();
+
+  // inbox check, a full page of 50: the two people first, the longest wait first, then the newest agent conversations.
+  const listed = await call(app.baseUrl, f.apiKey, "GET", "/inbox/conversations?items=true&limit=50", undefined, "cli");
+  assert.equal(listed.status, 200, listed.text);
+  const targets = listed.body.rows.map((row: any) => row.target);
+  assert.equal(targets.length, 50);
+  assert.deepEqual(targets.slice(0, 4), [dmTarget, threadTarget, "#airwing-51", "#airwing-50"]);
+  assert.deepEqual(listed.body.rows.slice(0, 2).map((row: any) => row.waitingSince), [dmSince, threadSince]);
+  assert.ok(listed.body.rows.slice(2).every((row: any) => row.waitingSince === undefined), "an agent's mention is not a wait");
+  assert.deepEqual(listed.body.waiting, { conversations: 2, longestSince: dmSince });
+  assert.equal(listed.body.hasMore, true);
+  // The next page goes on from the last agent conversation listed, by activity only: the people's
+  // rows show again there (a repeat is accepted; a drop is not).
+  const next = await call(app.baseUrl, f.apiKey, "GET", `/inbox/conversations?items=true&limit=50&before_seq=${listed.body.nextBeforeSeq}`, undefined, "cli");
+  assert.deepEqual(next.body.rows.map((row: any) => row.target), [dmTarget, threadTarget, "#airwing-3", "#airwing-2", "#airwing-1", "#airwing-0"]);
+  assert.equal(next.body.waiting, undefined, "the count is the first page's");
+
+  // The rows ask, naming the 50 newest agent conversations only (the cap): the people come back as waiting rows.
+  const named = agentRows.slice(2).map((row) => ({ channelId: row.targetId, newestSeq: row.latestSeq! }));
+  const asked = await call(app.baseUrl, f.apiKey, "POST", "/inbox/rows", { targets: named, withBehind: true, withWaiting: true });
+  assert.equal(asked.status, 200, asked.text);
+  assert.equal(asked.body.rows.length, 50);
+  assert.deepEqual(asked.body.waitingRows.map((row: any) => [row.target, row.channelId, row.waitingSince, row.unread]), [
+    [dmTarget, dm.id, dmSince, 2],
+    [threadTarget, thread.id, threadSince, 1],
+  ]);
+  // They are not summed into the older unread: only the two agent conversations not named are.
+  assert.deepEqual(asked.body.otherUnread, { conversations: 2, messages: 2, mentions: 1, dms: 0, waiting: 0 });
+  // Without `withWaiting` (an older Computer): today's answer, the people summed as before.
+  const old = await rowsOf(app.baseUrl, f.apiKey, named);
+  assert.equal(old.body.waitingRows, undefined);
+  assert.deepEqual(old.body.otherUnread, other(4, 5, 2, 1));
+});
+
+// Review follow-ups: a person's DM-thread reply without a mention, older than
+// the cap, is still a wait; the DM probe skips system lines and deleted
+// messages and never counts a DM whose only person message is deleted.
+test("a DM thread reply from a person is selected first though it is the oldest activity; the DM probe reads past a system line and ignores a deleted message", async ({ app }) => {
+  const f = await seed("dmthread");
+  const dm = await findOrCreateDM(f.server.id, f.owner.id, f.agent.id);
+  assert.ok(dm);
+  const parent = await createMessage(dm.id, "agent", f.agent.id, "here is the plan");
+  const thread = await getOrCreateThread(parent.id, f.owner.id, "user");
+  const systemFirst = await createMessage(thread.id, "user", "system", "someone joined", "system");
+  const reply = await createMessage(thread.id, "user", f.owner.id, "looks fine, one question");
+  // A second DM thread whose only person reply was deleted: nobody waits there.
+  const parent2 = await createMessage(dm.id, "agent", f.agent.id, "and another");
+  const thread2 = await getOrCreateThread(parent2.id, f.owner.id, "user");
+  const deleted = await createMessage(thread2.id, "user", f.owner.id, "never mind");
+  await getDb().update(messages).set({ deletedAt: new Date() }).where(eq(messages.id, deleted.id));
+  const agentRows: OwnedRow[] = [];
+  for (let index = 0; index < 52; index++) {
+    const message = await createMessage(f.second.id, "agent", f.other.id, `build ${index}`);
+    agentRows.push(viewRow(f.agent.id, { targetId: randomUUID(), storageChannelId: f.second.id, serverId: f.server.id, channelName: `airwing-${index}`, latestSeq: message.seq }));
+  }
+  const dmThreadRow = (threadId: string, parentId: string, latestSeq: number, firstUnreadSeq: number) => viewRow(f.agent.id, {
+    targetId: threadId, kind: "thread", serverId: f.server.id, channelName: "thread", channelType: "thread",
+    parentMessageId: parentId, parentChannelId: dm.id, parentChannelName: dm.name, parentChannelType: "dm",
+    latestSeq, firstUnreadSeq,
+  });
+  stubView([dmThreadRow(thread.id, parent.id, reply.seq, systemFirst.seq), dmThreadRow(thread2.id, parent2.id, deleted.seq, deleted.seq), ...agentRows]);
+  const threadTarget = `dm:@${f.owner.name}:${parent.id.slice(0, 8)}`;
+  const listed = await call(app.baseUrl, f.apiKey, "GET", "/inbox/conversations?items=true&limit=50", undefined, "cli");
+  assert.equal(listed.status, 200, listed.text);
+  assert.equal(listed.body.rows[0].target, threadTarget);
+  assert.equal(listed.body.rows[0].waitingSince, new Date(reply.createdAt).toISOString(), "the person's reply, not the system line before it");
+  assert.equal(listed.body.rows.some((row: any) => row.target === `dm:@${f.owner.name}:${parent2.id.slice(0, 8)}`), false, "the deleted reply's thread is no wait, and is past the page");
+  assert.deepEqual(listed.body.waiting, { conversations: 1, longestSince: new Date(reply.createdAt).toISOString() });
+  // The rows ask, naming only the agent conversations: the DM thread comes back as a waiting row.
+  const asked = await call(app.baseUrl, f.apiKey, "POST", "/inbox/rows", { targets: agentRows.slice(2).map((row) => ({ channelId: row.targetId, newestSeq: row.latestSeq! })), withBehind: true, withWaiting: true });
+  assert.deepEqual(asked.body.waitingRows.map((row: any) => row.target), [threadTarget]);
+});
+
+test("paging never drops a waiting conversation: past a full first page of them, the next page lists the rest", async ({ app }) => {
+  const f = await seed("paging");
+  const dm = await findOrCreateDM(f.server.id, f.owner.id, f.agent.id);
+  assert.ok(dm);
+  const rows: OwnedRow[] = [];
+  const targets: string[] = [];
+  for (let index = 0; index < 22; index++) {
+    const parent = await createMessage(dm.id, "agent", f.agent.id, `question ${index}`);
+    const thread = await getOrCreateThread(parent.id, f.owner.id, "user");
+    const reply = await createMessage(thread.id, "user", f.owner.id, `answer ${index}`);
+    rows.push(viewRow(f.agent.id, {
+      targetId: thread.id, kind: "thread", serverId: f.server.id, channelName: "thread", channelType: "thread",
+      parentMessageId: parent.id, parentChannelId: dm.id, parentChannelName: dm.name, parentChannelType: "dm", latestSeq: reply.seq,
+    }));
+    targets.push(`dm:@${f.owner.name}:${parent.id.slice(0, 8)}`);
+  }
+  stubView(rows);
+  const first = await call(app.baseUrl, f.apiKey, "GET", "/inbox/conversations?items=true&limit=20", undefined, "cli");
+  assert.equal(first.status, 200, first.text);
+  assert.deepEqual(first.body.rows.map((row: any) => row.target), targets.slice(0, 20), "the 20 longest waits, oldest first");
+  assert.equal(first.body.waiting.conversations, 22);
+  assert.equal(first.body.hasMore, true);
+  // The agent reads one of them, then pages on: the two the first page could not hold are still listed.
+  await markAgentLegacyRead(f.agent.id, rows[0]!.targetId, rows[0]!.latestSeq!);
+  const second = await call(app.baseUrl, f.apiKey, "GET", `/inbox/conversations?items=true&limit=20&before_seq=${first.body.nextBeforeSeq}`, undefined, "cli");
+  assert.equal(second.status, 200, second.text);
+  const listed = second.body.rows.map((row: any) => row.target);
+  assert.ok(listed.includes(targets[20]) && listed.includes(targets[21]), listed.join(", "));
+  assert.equal(listed.includes(targets[0]), false, "the one read stays read");
+});
+
+// Tenny, #wg-ax:#53 b4482e71: the waiting lookup only decides order, so a
+// failed read leaves the rows unmarked and the lists answer as before.
+test("a failed waiting lookup never fails the list it orders: inbox check and the rows ask answer, unmarked, and the failure is traced", async ({ app, onTestFinished }) => {
+  const f = await seed("waitfail");
+  const dm = await findOrCreateDM(f.server.id, f.owner.id, f.agent.id);
+  assert.ok(dm);
+  const dmMsg = await createMessage(dm.id, "user", f.owner.id, "are you there?");
+  stubView([viewRow(f.agent.id, { targetId: dm.id, kind: "dm", serverId: f.server.id, channelName: dm.name, channelType: "dm", latestSeq: dmMsg.seq, unreadCount: 1 })]);
+  const db = getDb();
+  const execute = db.execute.bind(db);
+  const probe = vi.spyOn(db, "execute").mockImplementation(((query: Parameters<typeof db.execute>[0]) => {
+    const text = (db as unknown as { dialect: { sqlToQuery(q: unknown): { sql: string } } }).dialect.sqlToQuery(query).sql;
+    if (text.includes("t(channel_id, after_seq, target_id)")) return Promise.reject(new Error("canceling statement due to statement timeout"));
+    return execute(query);
+  }) as typeof db.execute);
+  const trace = vi.spyOn(tracing, "recordTraceEvent");
+  onTestFinished(() => { probe.mockRestore(); trace.mockRestore(); });
+
+  const listed = await call(app.baseUrl, f.apiKey, "GET", "/inbox/conversations?items=true&limit=50", undefined, "cli");
+  assert.equal(listed.status, 200, listed.text);
+  assert.deepEqual(listed.body.rows.map((row: any) => [row.target, row.waitingSince]), [[`dm:@${f.owner.name}`, undefined]]);
+  assert.equal(listed.body.waiting, undefined);
+
+  const asked = await call(app.baseUrl, f.apiKey, "POST", "/inbox/rows", { targets: [{ channelId: dm.id, newestSeq: dmMsg.seq }], withWaiting: true });
+  assert.equal(asked.status, 200, asked.text);
+  assert.equal(asked.body.rows.length, 1);
+  assert.equal(asked.body.rows[0].waitingSince, undefined);
+
+  const failures = trace.mock.calls.filter(([name, attrs]) => name === "server.agent_inbox.waiting" && (attrs as any)?.failed === true);
+  assert.ok(failures.length >= 2, "each failed lookup is traced");
+  assert.match(String((failures[0]![1] as any).error), /statement timeout/);
+  assert.equal(typeof (failures[0]![1] as any).duration_ms, "number");
 });

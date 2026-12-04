@@ -24,7 +24,7 @@
  * challenge lists `recovery`: the step then offers Finish Reset, which says
  * what it removes before it answers `{ recovery: true }`.
  */
-import { Button, TextLink, TextSans } from "@botiverse/raft-ui";
+import { Button, TextLink } from "@botiverse/raft-ui";
 import { KeyRound } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
@@ -161,10 +161,10 @@ export default function SecondFactorSignInStep({ challenge, email: typedEmail, c
       body = await verifySecondFactorSignIn(challenge.challenge, { recovery: true }, codeVerifier);
     } catch (err) {
       setBusy(false);
-      const { code } = secondFactorFailureOf(err);
-      if (code === "challenge_expired") setEnded(formatMessage({ id: "auth.secondFactor.expired" }));
-      else if (code === "recovery_not_ready" || code === "recovery_not_found") setRecoveryFailure(formatMessage({ id: "auth.recovery.finishUnavailable" }));
-      else setRecoveryFailure(formatMessage({ id: "pages.login.failed" }));
+      const { code, sentence } = secondFactorFailureOf(err);
+      // challenge_expired (listed) ends the sign-in; the rest say the server's sentence (recovery_not_ready / _not_found only picked wording).
+      if (code === "challenge_expired") setEnded(sentence ?? formatMessage({ id: "auth.secondFactor.expired" }));
+      else setRecoveryFailure(sentence ?? formatMessage({ id: "pages.login.failed" }));
       return;
     }
     try {
@@ -283,9 +283,6 @@ export default function SecondFactorSignInStep({ challenge, email: typedEmail, c
         {!method ? (
           // Only a passkey is set up: it is the one way on, in the browser.
           <div className="stack-y-3">
-            <TextSans size="small" variant="muted" className="text-center">
-              {formatMessage({ id: "auth.secondFactor.passkeyInBrowserHint" })}
-            </TextSans>
             <Button type="button" size="xl" variant="accent" className="w-full gap-2" onClick={handlePasskeyInBrowser}>
               <KeyRound aria-hidden="true" />
               {formatMessage({ id: "auth.secondFactor.usePasskey" })}

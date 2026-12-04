@@ -1,15 +1,19 @@
 import { useSyncExternalStore } from "react";
 import { create } from "zustand";
 import api from "../api/client";
-import { currentTimeMs, EXTERNAL_AGENT_ONLINE_WINDOW_MS, isExternalAgentRuntime, normalizeActivity, normalizeActivityDetailKind } from "@botiverse/raft-shared";
+import { currentTimeMs, isExternalAgentRuntime, normalizeActivity, normalizeActivityDetailKind } from "@botiverse/raft-shared";
 import type { AgentActivity, AgentArchiveWorkspaceChoice, DescriptionLinkWarning, Readiness, AgentActivityDetailKind, AgentHostedRuntimeSummary, AgentBlockedReason, ExternalAgentDiagnosticsView, AgentRuntimeErrorState, RuntimeErrorCode, AgentRuntimeProviderKind, AgentStatus, CredentialHoldActivityDiagnostic, DeliveryConsumptionActivityDiagnostic, ReasoningEffort, RuntimeConfig, RuntimeFormDefinitionRef, ServerRole, SpawnFailureActivityDiagnostic, ToolStuckActivityDiagnostic, TrajectoryEntry, WakeCrashLoopActivityDiagnostic } from "@botiverse/raft-shared";
 import type { RuntimeFormV2SubmitRef } from "@botiverse/raft-runtime-form";
-import { useServerStore } from "./serverStore";
+import { bootListKey, noteFreshLoad, useServerStore } from "./serverStore";
 import { runtimeFormV2SubmitRequestConfig } from "../utils/runtimeFormV2ClientCapabilities";
 import { registerServerReset } from "./serverResetRegistry";
 import { agentActorRow, currentActorScope, registerLocalActorLookup, upsertActorsIfCurrent } from "./localTables/actorResolve";
 import { enFallback } from "../i18n/messages/enFallback";
 import { getActivityText } from "../utils/activity";
+import type { AgentAttention } from "../utils/activity";
+import { readinessAttentionDisplay, startFailureAttentionDisplay } from "./agentAttentionDisplay";
+import { displayActivityText, displayRunningWorkers } from "./agentRunningWorkers";
+import type { RunningWorkersDisplay } from "./agentRunningWorkers";
 import { agentBlockedState, agentHeldByOfflineComputer } from "../utils/agentBlockedState";
 import { isMachineOffline, useMachineStore } from "./machineStore";
 import { noteMachineOfflineRefusal } from "../utils/machineOfflineError";
@@ -22,6 +26,7 @@ import { emitStateViolationTrace } from "../utils/stateViolationTrace";
 import { emitStateTransitionTrace } from "../utils/stateTransitionTrace";
 import { applyAgentActivityEvent, makeActivityState, MAX_TRAJECTORY_ENTRIES } from "./events/agentActivityEvents";
 import { withTypedCarriers } from "./events/activityTypedCarriers";
+import type { DeliveryHoldCarrier, RunningWorkersCarrier } from "./events/activityTypedCarriers";
 import type {
   ActivityLogEntry,
   AgentActivityDomainState,
@@ -32,6 +37,7 @@ import type {
 } from "./events/agentActivityEvents";
 import { notifyAllChannelMembersChanged } from "./channelMemberEvents";
 import { loadForCurrentGeneration } from "./trajectoryLogLoad";
+import type { AgentActivityUpdate } from "./agentActivityUpdate";
 
 /** What `POST /agents/:id/interrupt-turn` reports for a stop that went through. */
 export type AgentTurnStopOutcome = "interrupted" | "restarted" | "not_running";
@@ -210,11 +216,12 @@ export interface AgentCreatedSummary {
 }
 
 export type { ExternalAgentSetupState, ExternalAgentStatus } from "./externalAgentStatus";
-export { externalSetupNeedsSignIn } from "./externalAgentStatus";
+export { externalSetupNeedsSignIn, isExternalAgentSeenOnline } from "./externalAgentStatus";
 import type { ExternalAgentStatus } from "./externalAgentStatus";
+import { isExternalAgentSeenOnline } from "./externalAgentStatus";
 
 /** Shape returned by the API — may include activity fields used to seed agentActivities. */
-type ApiAgent = Agent & Pick<AgentDisplayState, "activityErrorCode"> & { // activityErrorCode (#wg-rbac:#57): served with activity "error", to every viewer
+type ApiAgent = Agent & Pick<AgentDisplayState, "activityErrorCode"> & DeliveryHoldCarrier & RunningWorkersCarrier & { // activityErrorCode (#wg-rbac:#57): served with activity "error", to every viewer
   activity?: AgentActivity;
   activityKind?: AgentActivity;
   activityDetail?: string;
@@ -233,7 +240,7 @@ type ApiAgent = Agent & Pick<AgentDisplayState, "activityErrorCode"> & { // acti
 
 export type { ActivityLogEntry, AgentActivityState, TrajectoryLogEntry } from "./events/agentActivityEvents";
 
-export interface AgentDisplayState {
+export interface AgentDisplayState extends RunningWorkersDisplay {
   activity: AgentActivity;
   activityDetail: string;
   activityDetailKind: AgentActivityDetailKind;
@@ -254,32 +261,28 @@ export interface AgentDisplayState {
    * this is the moment before that arrives, or an agent the web hasn't loaded.
    */
   likelyOnline?: true;
+  attention?: AgentAttention; // #triage:#655: needs a person (agentAttentionDisplay.ts)
   activityErrorCode?: RuntimeErrorCode; // #wg-rbac:#57: the error's code, while the activity is an error
 }
 
-type AgentDisplayFallback = Pick<Agent, "status"> & Partial<Pick<Agent, "runtime" | "external" | "lastSeenAt" | "blockedReason" | "assistantPausedAt" | "machineId">>;
-
-/** Pure presence rule for external agents: seen within the online window. */
-export function isExternalAgentSeenOnline(lastSeenAt: string | null | undefined, nowMs: number): boolean {
-  if (!lastSeenAt) return false;
-  const seenMs = Date.parse(lastSeenAt);
-  if (Number.isNaN(seenMs)) return false;
-  return nowMs - seenMs < EXTERNAL_AGENT_ONLINE_WINDOW_MS;
-}
+type AgentDisplayFallback = Pick<Agent, "status"> & Partial<Pick<Agent, "runtime" | "external" | "lastSeenAt" | "blockedReason" | "assistantPausedAt" | "machineId" | "serverId" | "readiness" | "lastRuntimeError" | "model">>;
 
 /** The status words of each held state (`AgentDisplayState.blocked`). */
 const BLOCKED_STATUS_TEXT_IDS = {
   computer_too_old: "agent.status.computerTooOld",
   computer_access_revoked: "agent.status.computerAccessRevoked",
   computer_offline: "agent.status.computerOffline",
+  runtime_retired: "agent.status.runtimeRetired.changeRuntime",
 } as const satisfies Record<AgentBlockedState, keyof typeof enFallback>;
 
 export function resolveAgentDisplayState(
-  agent: (Pick<Agent, "status"> & Partial<Pick<Agent, "lastSeenAt" | "blockedReason" | "assistantPausedAt">>) | null | undefined,
+  agent: (Pick<Agent, "status"> & Partial<Pick<Agent, "lastSeenAt" | "blockedReason" | "assistantPausedAt" | "runtime" | "serverId" | "readiness" | "lastRuntimeError" | "model">>) | null | undefined,
   activityState: AgentActivityState | null | undefined,
   isExternal?: boolean,
   nowMs: number = currentTimeMs(),
   machineOffline = false,
+  /** The server the viewer is on, and their role there: another server's agent, or any agent to a Guest, shows its Workers as presence only. */
+  viewer: { id: string; role: ServerRole } | null | undefined = useServerStore.getState().current,
 ): AgentDisplayState {
   // A paused personal assistant (#10654) runs nothing until its owner starts
   // it: whatever its credential's recent presence or last activity says, it
@@ -328,11 +331,11 @@ export function resolveAgentDisplayState(
       lastSeenAt,
     };
   }
-  // Its Computer is too old to be sent agent work, or its access was revoked
-  // (reconciler step 15): say that, whatever the last activity was, instead of
+  // Its runtime is retired, its Computer is too old to be sent agent work, or its
+  // access was revoked (reconciler step 15): say that, whatever the last activity was, instead of
   // a generic "Offline". Error orange (a warning wash on chips): someone has to
   // act on the Computer or move the agent. An offline Computer (#triage:#206) is offline stone.
-  const blocked = agentBlockedState(agent?.blockedReason)
+  const blocked = agentBlockedState(agent?.blockedReason, agent?.runtime)
     ?? (agentHeldByOfflineComputer(agent, activityState, machineOffline) ? "computer_offline" : null);
   if (blocked) {
     return {
@@ -344,6 +347,8 @@ export function resolveAgentDisplayState(
       blocked,
     };
   }
+  const readinessHeld = readinessAttentionDisplay(agent, activityState); // #triage:#655
+  if (readinessHeld) return readinessHeld;
   if (!activityState && agent?.status === "active") {
     return {
       activity: "online",
@@ -359,12 +364,16 @@ export function resolveAgentDisplayState(
     ?? (agent?.status === "stopped" ? enFallback["activity.log.status.stopped"] : "");
   const detailKind = activityState?.detailKind
     ?? (agent?.status === "stopped" ? "stopped" : "none");
+  const startFailure = startFailureAttentionDisplay(agent, activityState, activity); // #triage:#655
+  if (startFailure) return startFailure;
+  const workers = displayRunningWorkers(agent, activityState, viewer);
   return {
     activity,
     activityDetail,
     activityDetailKind: detailKind,
-    activityText: getActivityText(activity, activityDetail, detailKind, activityState?.errorCode),
+    activityText: displayActivityText(activity, activityDetail, detailKind, activityState?.errorCode, workers),
     isOnline: activity !== "offline", ...(activityState?.errorCode ? { activityErrorCode: activityState.errorCode } : {}),
+    ...workers,
   };
 }
 
@@ -491,25 +500,7 @@ interface AgentState {
   applyAgentSeen: (agentId: string, lastSeenAt: string) => void;
   /** Seed `externalSeenAt` from channel roster rows (external agents only; never backwards). */
   seedExternalSeenFromRoster: (rows: ReadonlyArray<Pick<Agent, "id"> & Partial<Pick<Agent, "external" | "lastSeenAt">>>) => void;
-  updateActivity: (
-    agentId: string,
-    activity: string,
-    activityDetail?: string,
-    serverSeq?: number,
-    timestamp?: number,
-    joinKeys?: { launchId?: string; clientSeq?: number; probeId?: string },
-    activityKind?: string,
-    detailKind?: string,
-    traceJoin?: AgentActivityTraceJoin,
-    isHeartbeat?: boolean,
-    isRefreshOnly?: boolean,
-    deliveryConsumption?: DeliveryConsumptionActivityDiagnostic,
-    wakeCrashLoop?: WakeCrashLoopActivityDiagnostic,
-    spawnFailure?: SpawnFailureActivityDiagnostic,
-    toolStuck?: ToolStuckActivityDiagnostic,
-    credentialHold?: CredentialHoldActivityDiagnostic,
-    errorCode?: RuntimeErrorCode, // #wg-rbac:#57: the push's errorCode
-  ) => void;
+  updateActivity: (agentId: string, activity: string, options?: AgentActivityUpdate) => void;
   appendTrajectory: (
     agentId: string,
     entries: TrajectoryEntry[],
@@ -596,7 +587,7 @@ function nextActivityVersion(state: Pick<AgentState, "agentActivityVersions">, a
 }
 
 export function stripActivityFields(agent: ApiAgent): Agent {
-  const { activity: _a, activityKind: _ak, activityDetail: _d, activityDetailKind: _dk, deliveryConsumption: _dc, wakeCrashLoop: _wcl, spawnFailure: _sf, toolStuck: _ts, credentialHold: _ch, activityErrorCode: _aec, ...rest } = agent;
+  const { activity: _a, activityKind: _ak, activityDetail: _d, activityDetailKind: _dk, deliveryConsumption: _dc, wakeCrashLoop: _wcl, spawnFailure: _sf, toolStuck: _ts, credentialHold: _ch, deliveryHold: _dh, activityErrorCode: _aec, serviceTier: _st, runningWorkers: _rw, ...rest } = agent;
   return rest;
 }
 
@@ -979,9 +970,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           for (const a of locallyAddedAgents) {
             if (state.agentActivities[a.id]) {
               agentActivities[a.id] = state.agentActivities[a.id];
-              if (state.agentActivityTraceJoins[a.id]) {
-                agentActivityTraceJoins[a.id] = state.agentActivityTraceJoins[a.id];
-              }
+              if (state.agentActivityTraceJoins[a.id]) agentActivityTraceJoins[a.id] = state.agentActivityTraceJoins[a.id];
               agentActivityObservedAt[a.id] = state.agentActivityObservedAt[a.id] ?? snapshotObservedAt;
               agentActivityVersions[a.id] = state.agentActivityVersions[a.id] ?? 0;
             }
@@ -1000,6 +989,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         });
         // `/agents` is this server's directory: an agent without a serverId is its own.
         upsertActorsIfCurrent(actorScope, agents.map((agent) => agentActorRow(agent, serverId)));
+        noteFreshLoad(bootListKey.agents(serverId, epoch));
       } catch (err) {
         console.error("Failed to load agents:", err);
         if (useServerStore.getState().serverEpoch !== epoch) return;
@@ -1084,7 +1074,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       ...(opts.actionCardMessageId ? { actionCardMessageId: opts.actionCardMessageId } : {}),
       ...(opts.actionCardConfirmationVersion !== undefined ? { actionCardConfirmationVersion: opts.actionCardConfirmationVersion } : {}),
     }, runtimeFormV2SubmitRequestConfig(opts.formDefinitionRef));
-    const { activity: rawActivity, activityKind: rawActivityKind, activityDetail: rawDetail, activityDetailKind: rawDetailKind, deliveryConsumption: rawDeliveryConsumption, wakeCrashLoop: rawWakeCrashLoop, spawnFailure: rawSpawnFailure, credentialHold: rawCredentialHold, activityErrorCode: rawActivityErrorCode, ...rest } = data as ApiAgent;
+    const { activity: rawActivity, activityKind: rawActivityKind, activityDetail: rawDetail, activityDetailKind: rawDetailKind, deliveryConsumption: rawDeliveryConsumption, wakeCrashLoop: rawWakeCrashLoop, spawnFailure: rawSpawnFailure, credentialHold: rawCredentialHold, deliveryHold: rawDeliveryHold, activityErrorCode: rawActivityErrorCode, serviceTier: rawServiceTier, ...rest } = data as ApiAgent;
     const agent: Agent = rest;
     set((state) => ({
       // Upsert: a failed hosted Cindy converted to a computer Cindy comes back with her existing id.
@@ -1097,7 +1087,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           activity: normalizeActivity(rawActivityKind ?? rawActivity, agent.status),
           activityDetail: rawDetail || "",
           detailKind: normalizeActivityDetailKind(rawDetailKind),
-        }, { deliveryConsumption: rawDeliveryConsumption, wakeCrashLoop: rawWakeCrashLoop, spawnFailure: rawSpawnFailure, credentialHold: rawCredentialHold, activityErrorCode: rawActivityErrorCode }),
+        }, { deliveryConsumption: rawDeliveryConsumption, wakeCrashLoop: rawWakeCrashLoop, spawnFailure: rawSpawnFailure, credentialHold: rawCredentialHold, deliveryHold: rawDeliveryHold, activityErrorCode: rawActivityErrorCode, serviceTier: rawServiceTier }),
       },
       agentActivityTraceJoins: clearAgentActivityTraceJoin(state.agentActivityTraceJoins, agent.id),
       agentActivityObservedAt: {
@@ -1361,8 +1351,9 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     return next ? { externalSeenAt: next } : {};
   }),
 
-  updateActivity: (agentId, activity, activityDetail = "", serverSeq, timestamp = Date.now(), joinKeys, activityKind, detailKind, traceJoin, isHeartbeat, isRefreshOnly, deliveryConsumption, wakeCrashLoop, spawnFailure, toolStuck, credentialHold, errorCode) =>
+  updateActivity: (agentId, activity, options = {}) =>
     set((state) => {
+      const { activityDetail = "", serverSeq, timestamp = Date.now(), joinKeys, activityKind, detailKind, traceJoin, isHeartbeat, isRefreshOnly, deliveryConsumption, wakeCrashLoop, spawnFailure, toolStuck, credentialHold, errorCode, deliveryHold, serviceTier, runningWorkers } = options;
       const { state: next, transition } = applyAgentActivityEvent(pickAgentActivityDomainState(state), {
         kind: "patch:socket-activity",
         agentId,
@@ -1381,6 +1372,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         ...(spawnFailure ? { spawnFailure } : {}),
         ...(toolStuck ? { toolStuck } : {}),
         ...(credentialHold ? { credentialHold } : {}),
+        ...(deliveryHold ? { deliveryHold } : {}), ...(serviceTier ? { serviceTier } : {}), ...(runningWorkers ? { runningWorkers } : {}),
         ...(errorCode ? { activityErrorCode: errorCode } : {}),
       });
       traceAgentActivityTransition(state, transition, { activity, activityKind, detail: activityDetail, detailKind, joinKeys, traceJoin, isHeartbeat, isRefreshOnly });

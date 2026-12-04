@@ -75,7 +75,7 @@ export async function handleRequest(request: Request, env: TraceUploadWorkerEnv,
       // The sink's own error text stays in the server log, never in the response.
       const body = err instanceof OtlpSinkError
         ? { error: "Trace sink unavailable", reason: err.reason }
-        : { error: err.message };
+        : { error: err.message, ...(err.code ? { code: err.code } : {}) };
       return jsonResponse(body, err.status, headers);
     }
     // The client went away, or stalled into the server's request timeout,

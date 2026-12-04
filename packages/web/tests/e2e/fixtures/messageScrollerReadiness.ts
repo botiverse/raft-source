@@ -5,7 +5,7 @@ export const MESSAGE_SCROLLER_READINESS_TIMEOUT_MS = 5_000;
 
 const MAX_MATCHED_REQUESTS = 8;
 
-export type MessageScrollerReadinessConsumer = "unread-click-read" | "channel-task-board";
+export type MessageScrollerReadinessConsumer = "unread-click-read";
 export type MessageScrollerRequestKind = "dm-channels" | "channel" | "messages";
 export type MessageScrollerRenderStage =
   | "route-loading"

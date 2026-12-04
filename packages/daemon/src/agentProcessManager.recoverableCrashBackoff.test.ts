@@ -31,7 +31,9 @@ class FakeChild extends EventEmitter {
   readonly signalCode = null;
   readonly stdout = new EventEmitter();
   readonly stderr = new EventEmitter();
-  readonly stdin = { write: () => true };
+  /** What the daemon wrote to this process's stdin. */
+  readonly writes: string[] = [];
+  readonly stdin = { write: (chunk: unknown) => { this.writes.push(String(chunk)); return true; } };
   kill(): boolean {
     queueMicrotask(() => this.end(0));
     return true;
@@ -537,5 +539,69 @@ test("an explicit stop clears the quota backoff record of an agent on its own cr
     await hitWeeklyQuota(h, `agent:${AGENT}`);
     await h.manager.stopAgent(AGENT);
     expect(h.m.lifecycleRecords.getProviderLimit(`agent:${AGENT}`)).toBeUndefined();
+  });
+}, 20_000);
+
+// A wake start's prompt is only a notice naming the message, recorded as told
+// to the session (task #389). When that first turn fails on the quota with no
+// model output, the model never saw it: the backoff flush must name it again,
+// not only what arrived during the wait.
+const backoffFlushes = (h: Harness) => h.events.filter((event) => event.name === "daemon.agent.runtime_error_delivery_backoff.flush");
+
+async function wakeIntoQuota(h: Harness, firstTurn: ParsedEvent[] = []): Promise<void> {
+  await h.manager.startAgent(AGENT, promptConfig({ name: AGENT, displayName: AGENT }), message("the wake message"));
+  await settle(() => h.children.length > 0, 2_000);
+  await h.emit([{ kind: "session_init", sessionId: "session-new" }, ...firstTurn]);
+  await hitWeeklyQuota(h);
+  await h.emit([{ kind: "turn_end", sessionId: "session-new" }]);
+  expect(await h.manager.deliverMessage(AGENT, message("arrives during the quota wait"))).toBe(true);
+  await settle();
+  expect(backoffFlushes(h), "held inside the quota wait").toEqual([]);
+  await vi.advanceTimersByTimeAsync(HOUR_MS);
+  await settle();
+  expect(h.children.length, "the live process is told, not replaced").toBe(1);
+}
+
+test("a wake turn that fails on the quota with no model output is told again: the backoff flush names both messages", async () => {
+  await withManager(async (h) => {
+    await wakeIntoQuota(h);
+    expect(backoffFlushes(h).at(-1)?.attrs).toMatchObject({ mode: "idle", messages_count: 2, inbox_count: 2 });
+  });
+}, 20_000);
+
+test("a turn with model output that then fails on the quota keeps its tellings: the flush names only the new message", async () => {
+  await withManager(async (h) => {
+    await wakeIntoQuota(h, [{ kind: "text", text: "looking at the wake message" }]);
+    expect(h.events.some((event) => event.name === "daemon.agent.notice.untold_failed_turn")).toBe(false);
+    expect(backoffFlushes(h).at(-1)?.attrs).toMatchObject({ mode: "idle", messages_count: 1, inbox_count: 2 });
+  });
+}, 20_000);
+
+// Only a provider-limit backoff that outlives the turn end lets a failed turn's
+// tellings be forgotten. A refusal takes no backoff and an unclassified error's
+// backoff ends at the turn end, so forgetting would re-tell the wake message
+// at once from that turn end's own delivery: a paid loop (task #524).
+async function wakeIntoFailedTurn(h: Harness, error: ParsedEvent): Promise<void> {
+  await h.manager.startAgent(AGENT, promptConfig({ name: AGENT, displayName: AGENT }), message("the wake message"));
+  await settle(() => h.children.length > 0, 2_000);
+  await h.emit([{ kind: "session_init", sessionId: "session-new" }]);
+  const writesBefore = h.children.at(-1)!.writes.length;
+  await h.emit([error, { kind: "turn_end", sessionId: "session-new" }]);
+  await vi.advanceTimersByTimeAsync(60_000);
+  await settle();
+  expect(h.events.some((event) => event.name === "daemon.agent.notice.untold_failed_turn"), "nothing is forgotten").toBe(false);
+  expect(h.children.at(-1)!.writes.slice(writesBefore), "the turn end does not tell the wake message again").toEqual([]);
+  expect(h.children.length, "nor is the agent restarted").toBe(1);
+}
+
+test("a refusal with no model output keeps its tellings: the turn end does not re-deliver the wake message", async () => {
+  await withManager(async (h) => {
+    await wakeIntoFailedTurn(h, { kind: "error", message: "Claude declined to answer this request.", modelRefusal: true });
+  });
+}, 20_000);
+
+test("an unclassified runtime error with no model output keeps its tellings: the turn end does not re-deliver the wake message", async () => {
+  await withManager(async (h) => {
+    await wakeIntoFailedTurn(h, { kind: "error", message: "Error: deterministic tool failure" });
   });
 }, 20_000);

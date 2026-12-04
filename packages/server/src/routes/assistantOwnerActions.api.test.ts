@@ -146,10 +146,10 @@ test("refused before any handler runs: another agent, a route not in the table, 
   // Any agent key that is not a live assistant: exactly the 401 an agent key got on a web route before #19.
   const ordinary = await asAgent(app.baseUrl, f.ordinaryKey, "PATCH", path, { activityMuted: true });
   assert.equal(ordinary.status, 401);
-  assert.deepEqual(ordinary.body, { error: "Invalid or expired token", code: "auth_required" });
+  assert.deepEqual(ordinary.body, { error: "Invalid or expired token", code: "auth_required", errorCode: "auth_required" });
   const ordinaryElsewhere = await asAgent(app.baseUrl, f.ordinaryKey, "POST", `/api/channels/${f.design.id}/leave`, {});
   assert.equal(ordinaryElsewhere.status, 401);
-  assert.deepEqual(ordinaryElsewhere.body, { error: "Invalid or expired token", code: "auth_required" });
+  assert.deepEqual(ordinaryElsewhere.body, { error: "Invalid or expired token", code: "auth_required", errorCode: "auth_required" });
 
   // A live assistant on a route outside the table: 401, with the NOT_ALLOWED text (its context lists the table).
   const notInTable = await asAgent(app.baseUrl, f.apiKey, "POST", `/api/channels/${f.design.id}/leave`, {});
@@ -182,7 +182,7 @@ test("refused before any handler runs: another agent, a route not in the table, 
   await getDb().update(agents).set({ assistantPausedAt: new Date() }).where(eq(agents.id, f.assistant.id));
   const paused = await asAgent(app.baseUrl, f.apiKey, "PATCH", path, { activityMuted: true });
   assert.equal(paused.status, 401);
-  assert.deepEqual(paused.body, { error: "Invalid or expired token", code: "auth_required" });
+  assert.deepEqual(paused.body, { error: "Invalid or expired token", code: "auth_required", errorCode: "auth_required" });
 });
 
 test("the owner's own token works exactly as before, and the assistant's context lists its owner actions", async ({ app }) => {

@@ -5,7 +5,11 @@
 import {
   formatContinuationPaused,
   formatContinuationRefusal,
+  forwardAudienceContinuationAsk,
+  heldForwardContinuationAsk,
   heldSendContinuationAsk,
+  heldTaskWriteContinuationAsk,
+  threadTargetContinuationAsk,
   type ContinuationPausedOptions,
   type ContinuationPausedView,
   type ContinuationRefusalView,
@@ -60,6 +64,40 @@ export const formatContinuationPausedOutput = axSurface(
             preview: "Channel #ops (public): Release coordination. Post go/no-go here.\nEquivalent: raft channel info \"#ops\"",
             anywayOffered: false,
           }),
+          expiresAt: EXPIRES_AT,
+        }],
+      },
+      {
+        title: "a top-level message send right after reading one of its threads (the continuation pilot): where it goes, asked before anything is sent",
+        args: [{ id: "k7q2m3x9ab", ask: threadTargetContinuationAsk("#ops", "#ops:a1b2c3d4"), expiresAt: EXPIRES_AT }],
+      },
+      {
+        title: "a message forward that widens who can see the messages (the continuation pilot): asked first",
+        args: [{
+          id: "k7q2m3x9ab",
+          ask: forwardAudienceContinuationAsk([
+            { target: "#general", outsideSourceHumanCount: 3, outsideSourceAgentCount: 1, crossServer: false },
+            { target: "#partners", outsideSourceHumanCount: 0, outsideSourceAgentCount: 0, crossServer: true },
+          ]),
+          expiresAt: EXPIRES_AT,
+        }],
+      },
+      {
+        title: "a task write held for unread messages in the conversation it lands in (the continuation pilot; here a claim): don't claim it, or claim it as is",
+        args: [{
+          id: "k7q2m3x9ab",
+          ask: heldTaskWriteContinuationAsk("#ops:#7", { cardOnlyLead: null, preview: "1 unread message.\n├ Latest 1 ────────────────────────────\n│ richard 13:01  I'm on #7 already.\n└ ────────────────────────────────────────" }, "claim"),
+          expiresAt: EXPIRES_AT,
+        }],
+      },
+      {
+        title: "a message forward held for unread messages in a target (the continuation pilot): asked after the audience",
+        args: [{
+          id: "k7q2m3x9ab",
+          ask: heldForwardContinuationAsk([{
+            target: "#release",
+            held: { cardOnlyLead: null, preview: "1 unread message.\n├ Latest 1 ────────────────────────────\n│ richard 13:01  We already shipped it.\n└ ────────────────────────────────────────" },
+          }]),
           expiresAt: EXPIRES_AT,
         }],
       },

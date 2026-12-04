@@ -4,6 +4,7 @@ import { OctagonAlert, TriangleAlert } from "lucide-react";
 import {
   Banner,
   BannerDescription,
+  BannerTitle,
   Button,
   Dialog,
   DialogBody,
@@ -11,6 +12,7 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  helperText,
 } from "@botiverse/raft-ui";
 
 import { NarrowDialogContent } from "../ui/NarrowDialog";
@@ -90,13 +92,14 @@ export function TaskDeleteConfirmDialog({ open, onOpenChange, title, count, conf
           <Banner status="destructive" size="sm" role="note">
             <OctagonAlert aria-hidden />
             <BannerDescription id={consequenceId}>
-              {formatMessage({ id: "task.delete.confirmBody" }, { count })}
+              {helperText(formatMessage({ id: "task.delete.confirmBody" }, { count }), { why: "consequence", about: "task" })}
             </BannerDescription>
           </Banner>
           {error === null ? null : (
             <Banner status="warning" size="sm" role="alert" data-testid={`${testId}-error`}>
               <TriangleAlert aria-hidden />
-              <BannerDescription>{error}</BannerDescription>
+              {/* A failure is a status: its title ("Couldn't delete the task. Try again."). */}
+              <BannerTitle>{error}</BannerTitle>
             </Banner>
           )}
         </DialogBody>

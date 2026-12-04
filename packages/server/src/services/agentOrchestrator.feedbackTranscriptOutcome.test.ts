@@ -3,7 +3,6 @@
 // late-result correlation map is bounded (cap + TTL), checks that the late
 // result comes from the machine/agent/report it was asked of, and dedupes.
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { BasicTracer, MemoryTraceSink, type MachineToServerMessage } from "@botiverse/raft-shared";
 import { AgentOrchestrator } from "./agentOrchestrator";
@@ -16,7 +15,6 @@ const REPORT = "report-outcome-1";
 
 afterEach(async () => {
   vi.useRealTimers();
-  await closeTestDatabase();
 });
 
 function replicaStore(): ReplicaStateStore {
@@ -66,10 +64,16 @@ function setup(options: { machine?: string | null; sendFails?: boolean } = {}) {
     sent.push(msg);
   };
   const request = () => orch.collectFeedbackTranscript(AGENT, REPORT, { reportGeneratedAt: new Date().toISOString(), reportTimeSource: "server_request_received" });
+  // #132: a request that carries a diagnostics bundle; `settled` records each settle call.
+  const settled: Array<unknown> = [];
+  const requestWithBundle = () => orch.collectFeedbackTranscript(AGENT, REPORT, { reportGeneratedAt: new Date().toISOString(), reportTimeSource: "server_request_received" }, {
+    diagnosticsBundle: { scope: "full_bundle", from: "2026-11-24T08:00:00.000Z", to: "2026-11-24T09:01:00.000Z" },
+    onDiagnosticsBundleSettled: (outcome) => settled.push(outcome),
+  });
   // The same path a daemon frame takes after the WebSocket layer.
   const deliver = (machineId: string, msg: Record<string, unknown>) => orch.handleMachineMessage(machineId, msg as never);
   const spans = (name: string) => sink.getAllSpans().filter((s) => s.name === name);
-  return { orch, sink, sent, request, deliver, spans };
+  return { orch, sink, sent, request, requestWithBundle, settled, deliver, spans };
 }
 
 function typedResult(requestId: string, overrides: Record<string, unknown> = {}): MachineToServerMessage {
@@ -416,4 +420,85 @@ test("C2 a lookup that cannot be built never fails the request: it is sent witho
     await h.deliver(MACHINE, typedResult(String(h.sent[0]!.requestId)) as never);
     await pending;
   }
+});
+
+function bundleResult(requestId: string, overrides: Record<string, unknown> = {}): MachineToServerMessage {
+  return {
+    type: "agent:diagnostic:feedback_diagnostics_bundle_result",
+    agentId: AGENT,
+    feedbackReportId: REPORT,
+    requestId,
+    diagnosticsBundle: { status: "uploaded", traceBundleId: "bundle-zip-1", bytes: 1234, truncated: false },
+    ...overrides,
+  } as unknown as MachineToServerMessage;
+}
+
+test("B1 #132 the bundle settles once on its own result frame, after the transcript result; frames for another machine/agent/request or malformed ones do not settle it", async () => {
+  const h = setup();
+  const pending = h.requestWithBundle();
+  await vi.waitFor(() => assert.equal(h.sent.length, 1));
+  const requestId = String(h.sent[0]!.requestId);
+  await h.deliver(MACHINE, typedResult(requestId) as never);
+  await pending;
+  assert.deepEqual(h.settled, [], "the transcript result alone does not settle the bundle");
+
+  await h.deliver(OTHER_MACHINE, bundleResult(requestId) as never);
+  await h.deliver(MACHINE, bundleResult(requestId, { agentId: "someone-else" }) as never);
+  await h.deliver(MACHINE, bundleResult("other-request") as never);
+  await h.deliver(MACHINE, bundleResult(requestId, { diagnosticsBundle: { status: "made_up" } }) as never);
+  assert.deepEqual(h.settled, []);
+  const rejected = h.spans("server.feedback_diagnostics_bundle.outcome");
+  assert.equal(rejected.length, 1);
+  assert.equal(rejected[0]?.attrs?.invalid_outcome, true);
+
+  await h.deliver(MACHINE, bundleResult(requestId) as never);
+  await h.deliver(MACHINE, bundleResult(requestId) as never);
+  assert.equal(h.settled.length, 1, "settled exactly once");
+  assert.equal((h.settled[0] as { status?: string }).status, "uploaded");
+  const outcome = h.spans("server.feedback_diagnostics_bundle.outcome").at(-1);
+  assert.equal(outcome?.attrs?.source, "result_frame");
+  assert.equal(outcome?.attrs?.status, "uploaded");
+  assert.equal(outcome?.attrs?.trace_bundle_id, "bundle-zip-1");
+  assert.equal(outcome?.attrs?.request_id, requestId);
+});
+
+test("B2 #132 a final outcome already in the transcript result (quick refusal) settles the bundle", async () => {
+  const h = setup();
+  const pending = h.requestWithBundle();
+  await vi.waitFor(() => assert.equal(h.sent.length, 1));
+  const requestId = String(h.sent[0]!.requestId);
+  await h.deliver(MACHINE, typedResult(requestId, { diagnosticsBundle: { status: "busy", error: "another bundle" } }) as never);
+  await pending;
+  assert.equal(h.settled.length, 1);
+  assert.equal((h.settled[0] as { status?: string }).status, "busy");
+  assert.equal(h.spans("server.feedback_diagnostics_bundle.outcome")[0]?.attrs?.source, "transcript_result");
+  await h.deliver(MACHINE, bundleResult(requestId, { diagnosticsBundle: { status: "busy" } }) as never);
+  assert.equal(h.settled.length, 1, "the later frame does not settle again");
+});
+
+test("B3 #132 no machine / send failure settle with null; with no frame the wait ends after the in-flight TTL", async () => {
+  const none = setup({ machine: null });
+  await assert.rejects(none.requestWithBundle());
+  assert.deepEqual(none.settled, [null]);
+  assert.equal(none.spans("server.feedback_diagnostics_bundle.outcome")[0]?.attrs?.source, "machine_not_connected");
+
+  const failing = setup({ sendFails: true });
+  await assert.rejects(failing.requestWithBundle());
+  assert.deepEqual(failing.settled, [null]);
+  assert.equal(failing.spans("server.feedback_diagnostics_bundle.outcome")[0]?.attrs?.source, "send_failed");
+
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+  const h = setup();
+  const pending = h.requestWithBundle();
+  await vi.waitFor(() => assert.equal(h.sent.length, 1));
+  const requestId = String(h.sent[0]!.requestId);
+  const timedOut = assert.rejects(pending, /timed out/);
+  await vi.advanceTimersByTimeAsync(30_001);
+  await timedOut;
+  assert.deepEqual(h.settled, [], "the transcript timeout does not end the bundle wait");
+  await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
+  assert.deepEqual(h.settled, [null]);
+  assert.equal(h.spans("server.feedback_diagnostics_bundle.outcome")[0]?.attrs?.source, "timeout");
+  await h.deliver(MACHINE, bundleResult(requestId) as never);
+  assert.equal(h.settled.length, 1, "a frame after the timeout is ignored");
 });

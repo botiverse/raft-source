@@ -455,6 +455,25 @@ test("formatHistory: a default read whose window starts past the read position n
   assert.doesNotMatch(formatHistory("#ops", window(100), { around: "id500" }), /Unread before/);
 });
 
+test("formatHistory: a page the size budget cut says so on its continuation line, with the exact command", () => {
+  const messages = [{ seq: 123, id: "id123", createdAt: "2026-04-21T05:00:00.000Z", senderName: "x", content: "a" }];
+  const older = formatHistory("#x", { messages, has_older: true, has_newer: false, cut_for_size: "older" });
+  assert.equal(older.split("\n")[0], 'Page cut at 16 KB. Older: raft message read --target "#x" --before 123');
+  const around = formatHistory("#x", { messages, has_older: true, has_newer: true, cut_for_size: "both" }, { around: "123" });
+  assert.deepEqual(around.split("\n").slice(0, 2), [
+    'Page cut at 16 KB. Older: raft message read --target "#x" --before 123',
+    'Page cut at 16 KB. Newer: raft message read --target "#x" --after 123',
+  ]);
+  const unread = formatHistory("#x", { messages, has_older: true, has_newer: true, last_read_seq: 122, unread_after_seq: 122, read_through_seq: 123, model_seen_up_to_seq: 123, cut_for_size: "newer" }, { unread: true });
+  assert.match(unread, /^Page cut at 16 KB\. More unread remain\. Next: raft message read --target "#x" --unread$/m);
+  // A cut body alone stays unread: the next step reads it whole, not --unread again.
+  const cutBody = formatHistory("#x", { messages: [{ ...messages[0]!, id: "aaaabbbb-1111-4222-8333-444455556666", body_cut: true, body_next: 15_700 }], has_older: false, has_newer: true, last_read_seq: 122, unread_after_seq: 122, read_through_seq: 122, model_seen_up_to_seq: null }, { unread: true });
+  assert.equal(cutBody.split("\n").at(-1), "Next: read the rest to mark it read: raft message resolve aaaabbbb-1111-4222-8333-444455556666 --from 15700");
+  // Older Servers send no cut_for_size: the lines read as before, with no Code: line either way.
+  assert.equal(formatHistory("#x", { messages, has_older: true, has_newer: false }).split("\n")[0], 'Older: raft message read --target "#x" --before 123');
+  assert.doesNotMatch(older, /Code:/);
+});
+
 test("formatHistory: a read's --limit is carried into the Older:, Newer: and Unread before commands it prints", () => {
   const out = formatHistory("#ops", {
     messages: [{ seq: 500, id: "id500", createdAt: "2026-04-21T05:00:00.000Z", senderName: "x", content: "a" }],

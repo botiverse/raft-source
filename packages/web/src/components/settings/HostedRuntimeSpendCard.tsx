@@ -4,6 +4,7 @@ import { useIntl } from "react-intl";
 import { Card, CardContent, CardHeader, CardTitle, Spinner } from "@botiverse/raft-ui";
 import type { HostedRuntimeSpendView } from "@botiverse/raft-shared";
 import api from "../../api/client";
+import { hostedPanelHidden } from "../agent/hostedPanelRefusal";
 import Banner from "../ui/Banner";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
 import { formatUsdAmount } from "../../utils/usdAmount";
@@ -44,8 +45,8 @@ export function HostedRuntimeSpendCard() {
       if (!cancelled) setState({ kind: "ready", spend: data });
     }).catch((err: unknown) => {
       if (cancelled) return;
-      const status = (err as { response?: { status?: number } }).response?.status;
-      setState(status && status < 500 && status !== 429 && status !== 400 ? { kind: "hidden" } : { kind: "error" });
+      // A 400 is a bad range: a real error, shown.
+      setState(hostedPanelHidden(err, [400]) ? { kind: "hidden" } : { kind: "error" });
     });
     return () => { cancelled = true; };
   }, []);

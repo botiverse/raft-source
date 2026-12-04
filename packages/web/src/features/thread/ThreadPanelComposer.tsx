@@ -1,10 +1,10 @@
 import { useId } from "react";
-import type { RefObject } from "react";
+import type { ReactNode, RefObject } from "react";
 import { useIntl } from "react-intl";
-import { Button, TextLink, ThreadPanelFooter } from "@botiverse/raft-ui";
+import { Button, ThreadPanelFooter } from "@botiverse/raft-ui";
 import { JoinChannelIcon } from "@botiverse/ricons";
 import { OpenInAppRowSlot } from "../../components/deeplinks/OpenInAppRowSlot";
-import { composerHostClassName } from "../../components/message/composerHost";
+import { COMPOSER_EXPAND_CHAIN_CLASS, composerHostClassName } from "../../components/message/composerHost";
 import { AssistantOtterAnchor } from "../../assistant/AssistantOtter";
 import type { Agent } from "../../store/agentStore";
 import type { Channel } from "../../store/channelStore";
@@ -13,18 +13,17 @@ import type { Server } from "../../store/serverStore";
 import { MessageInput } from "../composer/MessageInput";
 import ReadOnlyComposer from "../../components/message/ReadOnlyComposer";
 import RemovedAppBotDmNotice from "../../components/message/RemovedAppBotDmNotice";
-import Banner from "../../components/ui/Banner";
-import SelectModeToolbar from "../../components/message/SelectModeToolbar";
+import { DeferredSelectModeToolbar as SelectModeToolbar } from "../../components/message/DeferredSelectModeToolbar";
 import type { SelectionShareHandlers } from "../../components/message/useSelectionShareHandlers";
 import type { ForwardAvailability } from "../../components/message/forwardSelectionUtils";
-import { PaywallShown } from "../../analytics/paywall";
 import { THREAD_CHROME_LAYER_CLASS_NAME } from "./threadPanelChrome";
+import { pendingThreadComposerChannelId } from "./threadComposerChannel";
 import { ExternalFrozenBanner } from "../channel/ChannelLimitBanners";
 
 /**
  * The panel's footer: the reply composer, or in its place the select-mode
- * toolbar, a guest's or a joint channel's read-only banner, a removed App
- * Bot's notice, or the Join button.
+ * toolbar, a guest's or a joint channel's read-only banner, a read-only
+ * conversation's notice, a removed App Bot's notice, or the Join button.
  */
 export function ThreadPanelComposer({
   toastFloorRef,
@@ -51,7 +50,6 @@ export function ThreadPanelComposer({
   selectableIds,
   selectableComplete,
   parentJointFeatureLocked,
-  parentExternalFrozen,
   openJointUpgrade,
   currentServer,
   parentDmAppBotRemoved,
@@ -60,7 +58,6 @@ export function ThreadPanelComposer({
   conversationKey,
   hideParentMessage,
   handleWillSend,
-  taskV2,
   ensureSurfaceThreadChannel,
   handleThreadChannelResolved,
   composerAutoFocus,
@@ -69,6 +66,7 @@ export function ThreadPanelComposer({
   parentMessage,
   handleJoinParentChannel,
   joiningParentChannel,
+  readOnlyComposerNotice,
 }: {
   toastFloorRef: (element: Element | null) => (() => void) | undefined;
   overlayComposer: boolean;
@@ -96,9 +94,8 @@ export function ThreadPanelComposer({
   selectableIds: readonly string[];
   /** False while some of the thread's messages are not loaded (SelectModeToolbar). */
   selectableComplete: boolean;
+  /** The free plan's external channel freeze locks the parent channel. */
   parentJointFeatureLocked: boolean;
-  /** The lock is the free plan's external channel freeze (its own message, no joint paywall). */
-  parentExternalFrozen: boolean;
   openJointUpgrade: () => void;
   currentServer: Server | null;
   parentDmAppBotRemoved: boolean;
@@ -107,7 +104,6 @@ export function ThreadPanelComposer({
   conversationKey: string;
   hideParentMessage: boolean;
   handleWillSend: () => Promise<void>;
-  taskV2: boolean;
   ensureSurfaceThreadChannel: () => Promise<string>;
   handleThreadChannelResolved: (resolvedThreadChannelId: string) => void;
   composerAutoFocus: boolean;
@@ -116,6 +112,8 @@ export function ThreadPanelComposer({
   parentMessage: Message | null;
   handleJoinParentChannel: () => void;
   joiningParentChannel: boolean;
+  /** The conversation is read-only here: the disabled composer with this notice, never the input (ThreadPanelProps). */
+  readOnlyComposerNotice?: ReactNode;
 }) {
   const { formatMessage } = useIntl();
   // The assistant's otter on this composer's frame (AssistantOtter), at 80%:
@@ -145,7 +143,7 @@ export function ThreadPanelComposer({
       data-testid={composerTestId}
     >
     <OpenInAppRowSlot />
-    <div className={`${threadChromeLayerClassName} min-w-0 w-full flex-1`}>
+    <div className={`${threadChromeLayerClassName} min-w-0 w-full flex-1 ${COMPOSER_EXPAND_CHAIN_CLASS}`}>
       {threadSelectScopedHere ? (
         <SelectModeToolbar
           channelId={selectModeChannelId}
@@ -164,21 +162,10 @@ export function ThreadPanelComposer({
           selectableIds={selectableIds}
           selectableComplete={selectableComplete}
         />
-      ) : parentJointFeatureLocked && parentExternalFrozen ? (
-        <ExternalFrozenBanner plan={currentServer?.plan} onUpgrade={openJointUpgrade} />
+      ) : readOnlyComposerNotice ? (
+        <ReadOnlyComposer notice={readOnlyComposerNotice} />
       ) : parentJointFeatureLocked ? (
-        <div className="bg-layer-canvas p-3">
-          <Banner intent="warning" className="justify-center text-center font-bold">
-            {formatMessage({ id: "message.chatPanel.jointLocked" })}{" "}
-            <PaywallShown gate="joint_channel_read_only" />
-            <TextLink
-              onClick={openJointUpgrade}
-              variant="strong"
-            >
-              {formatMessage({ id: currentServer?.plan === "free" ? "billing.upgradeToPro" : "message.chatPanel.viewBilling" })}
-            </TextLink>
-          </Banner>
-        </div>
+        <ExternalFrozenBanner plan={currentServer?.plan} onUpgrade={openJointUpgrade} />
       ) : parentDmAppBotRemoved && parentDmAgent ? (
         <ReadOnlyComposer notice={<RemovedAppBotDmNotice handle={parentDmAgent.name} />} />
       ) : parentLoungeReadOnly ? (
@@ -186,18 +173,19 @@ export function ThreadPanelComposer({
       ) : canReplyInParentThread ? (
         /* Thread message input — use parent channel members for @mention autocomplete */
         <MessageInput
-          channelId={threadChannelId ?? `pending-thread:${conversationKey}`}
+          channelId={threadChannelId ?? pendingThreadComposerChannelId(conversationKey)}
           placeholder={formatMessage({ id: hideParentMessage ? "message.threadPanel.taskComposerPlaceholder" : "message.threadPanel.composerPlaceholder" })}
           channelName={formatMessage({ id: "message.composer.threadChannelName" })}
           onWillSend={handleWillSend}
-          asTaskShortcutDisabled={taskV2}
+          asTaskShortcutDisabled
           resolveChannelId={threadChannelId ? undefined : ensureSurfaceThreadChannel}
           onChannelResolved={threadChannelId ? undefined : handleThreadChannelResolved}
-          migrateDraftFromChannelId={threadChannelId ? `pending-thread:${conversationKey}` : undefined}
+          migrateDraftFromChannelId={threadChannelId ? pendingThreadComposerChannelId(conversationKey) : undefined}
           mentionChannelId={threadMentionChannelId}
           isChannelThread={isChannelThreadInput}
           threadMessages={messages}
           autoFocus={composerAutoFocus}
+          expandable
           frameEdge={parentMessageId && parentChannelId
             ? (
               <AssistantOtterAnchor

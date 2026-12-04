@@ -145,6 +145,7 @@ function fakeOrchestrator(options: {
     reads,
     orchestrator: {
       runtimeAuthAvailability: async () => ({ state: "ok", connectionEpochId: null, runtimes: ["claude", "codex"], logoutRuntimes: ["claude", "codex"] }),
+      runtimeInstallAvailability: async () => "computer_upgrade_required",
       runtimeLimitResetAvailability: async () => options.codex ?? "ok",
       claudeLimitResetAvailability: async () => options.claude ?? "ok",
       redeemRuntimeLimitReset: async (machineId: string, provider: RuntimeAccountUsageProvider, idempotencyKey: string, kind?: RuntimeLimitResetKind, onboardingRequiredReason?: boolean) => {

@@ -26,7 +26,7 @@ function row(value: string, label: string): RuntimePickerRow {
   return { value, label, disabled: false, capabilityStatus: "available", ...runtimePickerGuidance(value, false, formatMessage) };
 }
 
-const { options } = groupRuntimePickerRows([row("claude", "Claude Code"), row("cursor", "Cursor CLI"), row("qoder", "Qoder")], {
+const { options } = groupRuntimePickerRows([row("claude", "Claude Code"), row("cursor", "Cursor"), row("qoder", "Qoder")], {
   showAll: false,
   selectedValue: "claude",
   formatMessage,
@@ -53,7 +53,7 @@ test("the list shows names, Recommended and Limited only; once Cursor is chosen 
   const claude = screen.getByRole("option", { name: "Claude Code Recommended" });
   assert.ok(within(claude).getByText("Recommended"));
   assert.ok(within(claude).queryByText("Limited") === null, "never both");
-  const cursor = screen.getByRole("option", { name: "Cursor CLI Limited" });
+  const cursor = screen.getByRole("option", { name: "Cursor Limited" });
   assert.ok(within(cursor).getByText("Limited"));
   assert.equal(cursor.getAttribute("aria-describedby"), null, "no description in the list");
   assert.ok(screen.getByRole("option", { name: "Qoder" }), "Qoder is its plain name");

@@ -5,21 +5,22 @@ import { Badge, Button, RadioGroup, RadioGroupItem, ScrollArea, Skeleton, TextLi
 import {
   DEFAULT_BILLING_INTERVAL,
   PRO_AGENT_SEAT_BLOCK_SIZE,
-  PRO_PACK_ANNUAL_DISCOUNT_PERCENT,
-  PRO_SEAT_ANNUAL_USD,
-  PRO_SEAT_MONTHLY_USD,
   currentTimeMs,
+  PRO_PRICING_RULES,
 } from "@botiverse/raft-shared";
-import type { BillingInterval, PrepaidOffer, PrepaidOfferPeriod, ProPrepaidMonths } from "@botiverse/raft-shared";
+import { useServerProPricing } from "./useServerProPricing";
+import type { BillingInterval, PrepaidOffer, PrepaidOfferPeriod, ProPrepaidMonths, ProPricing } from "@botiverse/raft-shared";
 import { subscribeLiveTime } from "../../hooks/liveTimeClock";
 import { useServerStore } from "../../store/serverStore";
 import type { BillingInfo } from "../../store/serverStore";
 import { getBillingSelectedTotalLabels } from "../../utils/billingPricedTotals";
+import { AlipayMark } from "./AlipayMark";
 import { HIGHLIGHT_VALUES, PRO_HIGHLIGHTS } from "./proHighlights";
 import type { ProHighlightKey } from "./proHighlights";
 import Banner from "../ui/Banner";
 import { SeatsBreakdown } from "./SeatsBreakdown";
 import { SETUP_PAPER, SETUP_PAPER_DOT_GRID, SETUP_STICKER_CARD } from "../onboarding/setupPaper";
+import { agentsTakeSeats } from "../../store/billingInfo";
 
 /**
  * The Pro offer and its checkout choices, shared by the onboarding Pro step and the
@@ -27,8 +28,6 @@ import { SETUP_PAPER, SETUP_PAPER_DOT_GRID, SETUP_STICKER_CARD } from "../onboar
  */
 
 const INTERVALS: BillingInterval[] = ["annual", "monthly"];
-/** Pro is for a team: never fewer than two seats, whatever the server holds today. */
-const MIN_PRO_SEATS = 2;
 
 // The option card from the RadioGroup page of the Raft Design System: the card draws the
 // choice (cyan "this item" when checked), keyboard focus rings the card.
@@ -45,9 +44,10 @@ function formatUsd(value: number): string {
   return Number.isInteger(value) ? String(value) : value.toFixed(2);
 }
 
-/** The price of one seat for one month, on this interval. */
-function monthlySeatUsd(interval: BillingInterval): string {
-  return interval === "annual" ? (PRO_SEAT_ANNUAL_USD / 12).toFixed(2) : formatUsd(PRO_SEAT_MONTHLY_USD);
+/** The price of one seat for one month, on this interval, under the server's pricing. */
+function monthlySeatUsd(interval: BillingInterval, pricing: ProPricing): string {
+  const rules = PRO_PRICING_RULES[pricing];
+  return interval === "annual" ? rules.annualMonthlyUsd.toFixed(2) : formatUsd(rules.monthlyUsd);
 }
 
 /** Paid once with Alipay: the period's price per seat, per month (Stripe holds it, in cents). */
@@ -56,9 +56,9 @@ function periodSeatMonthUsd(period: PrepaidOfferPeriod): string {
 }
 
 /** The same for an interval card; the offer has both periods or none. */
-function prepaidSeatMonthUsd(offer: PrepaidOffer, interval: BillingInterval): string {
+function prepaidSeatMonthUsd(offer: PrepaidOffer, interval: BillingInterval, pricing: ProPricing): string {
   const period = offer.periods.find((candidate) => candidate.months === prepaidMonthsFor(interval));
-  return period ? periodSeatMonthUsd(period) : monthlySeatUsd(interval);
+  return period ? periodSeatMonthUsd(period) : monthlySeatUsd(interval, pricing);
 }
 
 /**
@@ -82,7 +82,8 @@ function prepaidAnnualDiscountPercent(offer: PrepaidOffer): number {
 
 /**
  * Billing interval and seats for a Pro checkout. Seats count up from the minimum (the
- * people and agents already on the server, never fewer than two), so they can never
+ * seats the server already uses, never fewer than Pro's floor: two under seat_v1, one
+ * under person_v2), so they can never
  * drop below it, even when the minimum arrives after the choices are on screen.
  *
  * `prepaid.offer`: the Alipay offer (null until it loads, or when the dialog doesn't
@@ -98,10 +99,14 @@ const NO_LOAD = async () => {};
 
 export function useProCheckoutDraft(
   prepaid: { offer: PrepaidOffer | null; only: boolean; failed?: boolean } = { offer: null, only: false },
-  server?: { billing: BillingInfo | null },
+  server?: { id?: string; billing: BillingInfo | null },
 ) {
   const currentBilling = useServerStore((state) => state.billing);
+  const currentServerId = useServerStore((state) => state.current?.id);
   const billing = server ? server.billing : currentBilling;
+  // Null until the server says which pricing it is on: no price is quoted from a guess.
+  const pricing = useServerProPricing(server ? server.id : currentServerId, billing);
+  const rules = pricing ? PRO_PRICING_RULES[pricing] : null;
   const loadBilling = useServerStore((state) => state.loadBilling);
   const [billingInterval, setBillingInterval] = useState<BillingInterval>(DEFAULT_BILLING_INTERVAL);
   // Seats the owner added or removed from where the choices start.
@@ -119,17 +124,19 @@ export function useProCheckoutDraft(
   const offerState: "ready" | "loading" | "unavailable" = offer ? "ready" : prepaid.offer || prepaid.failed ? "unavailable" : "loading";
   const payment: CheckoutPayment = prepaid.only || (offer && paymentChoice === "alipay") ? "alipay" : "card";
   const usage = billing?.usage;
+  // Pro's floor: 2 seats under seat_v1, 1 person under person_v2 (task #proj-commercial:#35).
+  const minCheckoutSeats = rules?.minCheckoutSeats ?? 1;
   const usageMinimum = Math.ceil(usage?.universalSeats ?? 0);
   const alipayMinimum = payment === "alipay" ? offer?.minimumSeatQuantity ?? 0 : 0;
-  const minimumSeats = Math.max(MIN_PRO_SEATS, usageMinimum, alipayMinimum);
+  const minimumSeats = Math.max(minCheckoutSeats, usageMinimum, alipayMinimum);
   // Why the seats can't go lower, said beside them so the minimum never reads as Pro's
-  // price: the seats the server's people and agents already use (from two up), broken
-  // down as Plan & billing shows them; else Pro's floor of two. The Alipay offer's
+  // price: the seats the server already uses (from the floor up), broken down as
+  // Plan & billing shows them; else Pro's floor. The Alipay offer's
   // minimum is that same count read by the server; above what this page has read, it
   // is said without the older breakdown.
   const seatsInUse = usage && usageMinimum === minimumSeats
-    ? { used: usage.universalSeats, breakdown: { humans: usage.humans, agents: usage.agents } }
-    : alipayMinimum === minimumSeats && alipayMinimum > MIN_PRO_SEATS
+    ? { used: usage.universalSeats, breakdown: pricing ? { humans: usage.humans, agents: usage.agents, pricing } : null }
+    : alipayMinimum === minimumSeats && alipayMinimum > minCheckoutSeats
       ? { used: alipayMinimum, breakdown: null }
       : null;
   // A renewal starts at the seats it has (more than the minimum when some are free).
@@ -140,13 +147,9 @@ export function useProCheckoutDraft(
   const period: PrepaidOfferPeriod | null = offer?.periods.find((candidate) => candidate.months === months) ?? null;
   const total = payment === "alipay" && period
     ? { id: "prepaidPro.totalOnce" as const, amount: formatUsd((period.unitAmount * seats) / 100) }
-    : getBillingSelectedTotalLabels(
-      billingInterval,
-      seats,
-      PRO_SEAT_MONTHLY_USD,
-      PRO_SEAT_ANNUAL_USD,
-      formatUsd,
-    ).totalLabel;
+    : rules
+      ? getBillingSelectedTotalLabels(billingInterval, seats, rules.monthlyUsd, rules.annualUsd, formatUsd).totalLabel
+      : null;
 
   const onIntervalChange = useCallback((value: unknown) => {
     if (value === "annual" || value === "monthly") setBillingInterval(value);
@@ -158,9 +161,9 @@ export function useProCheckoutDraft(
 
   return {
     billingInterval, onIntervalChange, minimumSeats, seatsInUse, extraSeats, seats, total, onAddSeat, onRemoveSeat,
-    payment, onTogglePayment, months, prepaidOffer: offer, prepaidOnly: prepaid.only, period,
+    payment, onTogglePayment, months, prepaidOffer: offer, prepaidOnly: prepaid.only, period, pricing,
     // Seats the choices started at (the analytics' default), and whether there is something to pay.
-    defaultSeats: startSeats, offerState, ready: payment === "card" || period !== null,
+    defaultSeats: startSeats, offerState, ready: pricing !== null && (payment === "card" || period !== null),
   };
 }
 
@@ -172,12 +175,15 @@ export type ProCheckoutDraft = ReturnType<typeof useProCheckoutDraft>;
  */
 export function ProOfferPanel({
   billingInterval,
+  pricing,
   prepaidPeriod,
   pricePending = false,
   first,
   testIdPrefix,
 }: {
   billingInterval: BillingInterval;
+  /** The server's pricing, as the server resolved it; null until it says (no price shown). */
+  pricing: ProPricing | null;
   /** Paying once with Alipay: the sticker quotes the period's price per seat instead. */
   prepaidPeriod?: PrepaidOfferPeriod | null;
   /** Paying once before the offer's price is known: no price, rather than the card's. */
@@ -186,6 +192,8 @@ export function ProOfferPanel({
   testIdPrefix: string;
 }) {
   const { formatMessage } = useIntl();
+  // No price until there is one to quote: Alipay's period, or the server's pricing.
+  const pending = pricePending || (!prepaidPeriod && !pricing);
   const highlights = first
     ? [...PRO_HIGHLIGHTS.filter((highlight) => highlight.key === first), ...PRO_HIGHLIGHTS.filter((highlight) => highlight.key !== first)]
     : PRO_HIGHLIGHTS;
@@ -200,20 +208,20 @@ export function ProOfferPanel({
           <Badge appearance="solid" variant="accent" className="absolute -right-3 -top-3 rotate-[6deg]">
             {formatMessage({ id: "billing.pro" })}
           </Badge>
-          {pricePending ? (
+          {pending ? (
             <Skeleton variant="block" className="my-2 h-9 w-20" data-testid={`${testIdPrefix}-seat-price-pending`} />
           ) : (
             <p className="text-display tabular-nums text-foreground" data-testid={`${testIdPrefix}-seat-price`}>
               {formatMessage({ id: "layout.onboarding.proAmount" }, {
                 // Paid once, quoted per month like the subscription, so the sticker never outgrows its width.
-                amount: prepaidPeriod ? periodSeatMonthUsd(prepaidPeriod) : monthlySeatUsd(billingInterval),
+                amount: prepaidPeriod ? periodSeatMonthUsd(prepaidPeriod) : pricing ? monthlySeatUsd(billingInterval, pricing) : "",
               })}
             </p>
           )}
           <p className="text-footnote text-foreground-muted">
             {formatMessage({ id: "layout.onboarding.proPerSeatPerMonth" })}
           </p>
-          {pricePending ? null : (
+          {pending ? null : (
             <p className="text-footnote text-foreground-muted">
               {prepaidPeriod
                 ? formatMessage({ id: "prepaidPro.paidOnceFor" }, { months: prepaidPeriod.months })
@@ -270,13 +278,24 @@ export function ProCheckoutChoices({
 }) {
   const { formatMessage, formatDate, formatNumber } = useIntl();
   const formatSeats = (value: number) => formatNumber(value, { maximumFractionDigits: 1 });
-  const { billingInterval, onIntervalChange, minimumSeats, seatsInUse, extraSeats, seats, total, onAddSeat, onRemoveSeat, payment, prepaidOffer } = draft;
+  const { billingInterval, onIntervalChange, minimumSeats, seatsInUse, extraSeats, seats, total, onAddSeat, onRemoveSeat, payment, prepaidOffer, pricing } = draft;
   const alipay = payment === "alipay";
   // Whether a renewal's start has passed, from the live clock: the note changes when it does, on a page left open.
   const renewalStartsAt = prepaidOffer?.renewalStartsAt;
   const readRenewalStarted = () => (renewalStartsAt ? Date.parse(renewalStartsAt) < currentTimeMs() : false);
   const renewalStarted = useSyncExternalStore(subscribeLiveTime, readRenewalStarted, readRenewalStarted);
-  const annualDiscount = alipay && prepaidOffer ? prepaidAnnualDiscountPercent(prepaidOffer) : PRO_PACK_ANNUAL_DISCOUNT_PERCENT;
+  // Until the server says which pricing it is on (task #proj-commercial:#35), nothing is priced or counted.
+  if (!pricing || !total) {
+    return (
+      <div className="flex flex-col gap-4 px-6 py-5 sm:px-7">
+        {error ? <Banner intent="warning">{error}</Banner> : null}
+        <div className="grid gap-2.5 sm:grid-cols-2" aria-busy="true" data-testid={`${testIdPrefix}-pricing-loading`}>
+          {INTERVALS.map((interval) => <Skeleton key={interval} variant="block" className="h-16" />)}
+        </div>
+      </div>
+    );
+  }
+  const annualDiscount = alipay && prepaidOffer ? prepaidAnnualDiscountPercent(prepaidOffer) : PRO_PRICING_RULES[pricing].annualDiscountPercent;
   // Renewing before the offer is there (or when it can't be had): no price to choose or pay.
   if (alipay && !prepaidOffer) {
     return (
@@ -315,7 +334,7 @@ export function ProCheckoutChoices({
                 {formatMessage({ id: interval === "annual" ? "billing.yearly" : "billing.monthly" })}
               </span>
               <span className="whitespace-nowrap text-footnote text-foreground-muted">
-                {formatMessage({ id: "layout.onboarding.proPerSeatMonth" }, { amount: alipay && prepaidOffer ? prepaidSeatMonthUsd(prepaidOffer, interval) : monthlySeatUsd(interval) })}
+                {formatMessage({ id: "layout.onboarding.proPerSeatMonth" }, { amount: alipay && prepaidOffer ? prepaidSeatMonthUsd(prepaidOffer, interval, pricing) : monthlySeatUsd(interval, pricing) })}
               </span>
             </span>
             {interval === "annual" && annualDiscount > 0 ? (
@@ -342,7 +361,9 @@ export function ProCheckoutChoices({
                 {formatMessage({ id: "layout.onboarding.proSeatsHint" }, { min: minimumSeats })}
               </p>
               <p className="text-footnote text-foreground-hint">
-                {formatMessage({ id: "layout.onboarding.proSeatNote" }, { agentBlock: PRO_AGENT_SEAT_BLOCK_SIZE })}
+                {!agentsTakeSeats(pricing)
+                  ? formatMessage({ id: "layout.onboarding.proSeatNote.person" })
+                  : formatMessage({ id: "layout.onboarding.proSeatNote" }, { agentBlock: PRO_AGENT_SEAT_BLOCK_SIZE })}
               </p>
             </>
           )}
@@ -381,7 +402,7 @@ export function ProCheckoutChoices({
       </div>
       {/* What the seats in use are made of, under the whole row (cindyz, option 2). */}
       {seatsInUse?.breakdown ? (
-        <SeatsBreakdown humans={seatsInUse.breakdown.humans} agents={seatsInUse.breakdown.agents} className="-mt-1" testId={`${testIdPrefix}-seats-breakdown`} />
+        <SeatsBreakdown humans={seatsInUse.breakdown.humans} agents={seatsInUse.breakdown.agents} pricing={seatsInUse.breakdown.pricing} className="-mt-1" testId={`${testIdPrefix}-seats-breakdown`} />
       ) : null}
 
       {/* A renewal says where it starts; a first purchase's "paid once" is in its choice and its total. */}
@@ -415,6 +436,12 @@ export function ProCheckoutChoices({
             disabled={busy}
             data-testid={`${testIdPrefix}-payment-switch`}
           >
+            {alipay ? null : (
+              // Same box as raft-ui's leading text-link marks: centred on the cap height.
+              <span className="mr-0.5 inline-flex align-[calc(0.7em/2-0.857em/2)]">
+                <AlipayMark brand className="size-[0.857em]" />
+              </span>
+            )}
             {formatMessage({ id: alipay ? "prepaidPro.payByCardInstead" : "prepaidPro.preferAlipay" })}
           </TextLink>
         </div>

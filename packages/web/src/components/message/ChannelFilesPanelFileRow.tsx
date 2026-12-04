@@ -5,7 +5,7 @@ import {
   Button,
   FileRow,
 } from "@botiverse/raft-ui";
-import api from "../../api/client";
+import { downloadAttachmentById, useAttachmentDownloading } from "./downloadAttachment";
 import { isHeicImageMimeType } from "../../utils/imageMimeTypes";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
 import AvatarListRow from "../ui/AvatarListRow";
@@ -50,17 +50,6 @@ export function isPreviewableImage(file: ChannelFileEntry): boolean {
   return mimeType?.startsWith("image/") ?? false;
 }
 
-export async function downloadAttachment(file: ChannelFileEntry) {
-  const { data } = await api.get(`/attachments/${file.id}/url?disposition=attachment`);
-  const link = document.createElement("a");
-  link.href = data.url;
-  link.download = file.filename;
-  link.rel = "noopener";
-  link.style.display = "none";
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-}
 
 // Per-file row (task #709 oxlint slice): the row's click handlers close over
 // `file`, so they live here — memoized per row — instead of being recreated
@@ -90,8 +79,9 @@ export function ChannelFilesPanelFileRow({
     onOpenSource(file);
   }, [onOpenSource, file]);
   const handleDownload = useCallback(() => {
-    void downloadAttachment(file);
+    void downloadAttachmentById(file);
   }, [file]);
+  const downloading = useAttachmentDownloading(file.id);
   const previewButtonProps = useMemo(
     () => ({ "aria-label": formatMessage({ id: "message.channelFilesPanel.previewFile" }) }),
     [formatMessage],
@@ -116,6 +106,7 @@ export function ChannelFilesPanelFileRow({
             onClick={handleDownload}
             size="icon-md"
             variant="ghost"
+            loading={downloading}
             aria-label={formatMessage({ id: "message.channelFilesPanel.downloadFile" })}
             data-testid="channel-file-inline-download"
           >

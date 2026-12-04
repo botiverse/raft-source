@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { entryModuleId, startupCodeSplittingGroups } from "../scripts/startupChunkGroups";
+import { entryModuleId, pureWebBarrelsWithoutSideEffectsPlugin, startupCodeSplittingGroups } from "../scripts/startupChunkGroups";
 
 // A module graph as Vite names it: forward slashes, also on Windows.
 const modules: Record<string, { code: string; importedIds: string[] }> = {
@@ -192,4 +192,73 @@ test("on the web the app's slow-moving startup code (small workspace packages, g
   assert.equal(stable("/repo/packages/web/src/App.tsx", ctx), null);
   // Off the startup path it stays where the lazy page that imports it goes.
   assert.equal(stable("/repo/packages/runtime-form/src/lazyOnly.ts", ctx), null);
+});
+
+test("raft-ui's two-line side-effect + star-reexport wrapper barrel keeps lazy components out of vendor-raft-ui", () => {
+  const ui = "/repo/node_modules/.pnpm/@botiverse+raft-ui@1/node_modules/@botiverse/raft-ui/dist";
+  const graph: Record<string, { code: string; importedIds: string[] }> = {
+    "/repo/src/main.tsx": {
+      code: 'import { Button } from "@botiverse/raft-ui";\nButton();',
+      importedIds: [`${ui}/index.mjs`],
+    },
+    [`${ui}/index.mjs`]: {
+      code: 'import "./lib/drag-escape.mjs";\nexport * from "./index-exports.mjs";',
+      importedIds: [`${ui}/lib/drag-escape.mjs`, `${ui}/index-exports.mjs`],
+    },
+    [`${ui}/index-exports.mjs`]: {
+      code: 'import { Button } from "./components/button/button.mjs";\nimport { ChoiceList } from "./components/choice-list/choice-list.mjs";\nexport { Button, ChoiceList };',
+      importedIds: [`${ui}/components/button/button.mjs`, `${ui}/components/choice-list/choice-list.mjs`],
+    },
+    [`${ui}/lib/drag-escape.mjs`]: { code: "export function guard() {}", importedIds: [] },
+    [`${ui}/components/button/button.mjs`]: { code: "export function Button() {}", importedIds: [] },
+    [`${ui}/components/choice-list/choice-list.mjs`]: { code: "export function ChoiceList() {}", importedIds: [] },
+  };
+  const ctx = { getModuleInfo: (id: string) => (graph[id] ? { id, ...graph[id] } : null) };
+  const raftUi = startupCodeSplittingGroups("/repo/src/main.tsx").find((c) => c.debugName === "vendor-raft-ui")!
+    .name as (moduleId: string, context: typeof ctx) => string | null;
+  assert.equal(raftUi(`${ui}/lib/drag-escape.mjs`, ctx), "vendor-raft-ui");
+  assert.equal(raftUi(`${ui}/components/button/button.mjs`, ctx), "vendor-raft-ui");
+  assert.equal(raftUi(`${ui}/components/choice-list/choice-list.mjs`, ctx), null);
+});
+
+test("a workspace mixed module follows direct imports unconditionally but filters pure export-from targets by startup imports", () => {
+  const graph: Record<string, { code: string; importedIds: string[] }> = {
+    "/repo/packages/web/src/main.tsx": {
+      code: 'import { usedDirectly, usedReexport } from "../../shared/src/index";\nusedDirectly(); usedReexport();',
+      importedIds: ["/repo/packages/shared/src/index.ts"],
+    },
+    "/repo/packages/shared/src/index.ts": {
+      code: [
+        'import { helper } from "./helper";',
+        'export const usedDirectly = () => helper();',
+        'export { usedReexport } from "./used";',
+        'export * from "./lazyOnly";',
+      ].join("\n"),
+      importedIds: [
+        "/repo/packages/shared/src/helper.ts",
+        "/repo/packages/shared/src/used.ts",
+        "/repo/packages/shared/src/lazyOnly.ts",
+      ],
+    },
+    "/repo/packages/shared/src/helper.ts": { code: "export function helper() {}", importedIds: [] },
+    "/repo/packages/shared/src/used.ts": { code: "export function usedReexport() {}", importedIds: [] },
+    "/repo/packages/shared/src/lazyOnly.ts": { code: "export const BIG_LAZY_TABLE = [1, 2, 3];", importedIds: [] },
+  };
+  const ctx = { getModuleInfo: (id: string) => (graph[id] ? { id, ...graph[id] } : null) };
+  const appShell = startupCodeSplittingGroups("/repo/packages/web/src/main.tsx").find((c) => c.debugName === "app-shell")!
+    .name as (moduleId: string, context: typeof ctx) => string | null;
+  assert.equal(appShell("/repo/packages/shared/src/helper.ts", ctx), "app-shell");
+  assert.equal(appShell("/repo/packages/shared/src/used.ts", ctx), "app-shell");
+  assert.equal(appShell("/repo/packages/shared/src/lazyOnly.ts", ctx), null);
+});
+
+test("pureWebBarrelsWithoutSideEffectsPlugin marks multi-line pure web barrels side-effect free and ignores non-barrels", () => {
+  const plugin = pureWebBarrelsWithoutSideEffectsPlugin();
+  const transform = plugin.transform as { handler: (code: string) => { moduleSideEffects: boolean } | null };
+  assert.deepEqual(
+    transform.handler('export {\n  alpha,\n  beta,\n} from "./mod";\nexport * from "./other";'),
+    { moduleSideEffects: false },
+  );
+  assert.equal(transform.handler('import "./sideEffect";\nexport * from "./other";'), null);
+  assert.equal(transform.handler('export const x = 1;\nexport * from "./other";'), null);
 });

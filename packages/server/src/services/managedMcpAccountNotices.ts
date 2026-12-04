@@ -10,13 +10,13 @@
  *
  * Same delivery as managedMcpSignInNotice.ts / managedMcpSignedInBy.ts: `system_notice` outbox rows,
  * plain English with no copy key, after the write committed, best effort (never throws). The person
- * who acted is never told about their own act. A grant notice's event key is stable per Connection and
- * Agent (a move's per previous Connection, Agent and new Connection), so the outbox's
- * (receiver_id, event_key) uniqueness sends it once: giving, taking back and giving again the same
- * Agent does not tell the admins again.
+ * who acted is never told about their own act, and guests / departed / retired accounts never get
+ * server notices. A grant notice's event key is stable per Connection and Agent, so giving, taking
+ * back and giving again the same Agent does not re-notify admins; a move notice carries a unique
+ * key per write so repeat displacements (A → B → A → B) are never silently dropped.
  */
 import { randomUUID } from "node:crypto";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne } from "drizzle-orm";
 import { getDb } from "../db/index";
 import { agents, managedMcpServers, serverMembers, servers, users } from "../db/schema";
 import { serverRolesWithCapability } from "../lib/actorPermissions";
@@ -78,12 +78,17 @@ async function enqueueNotices(serverId: string, notices: Notice[]): Promise<numb
   return inserted.length;
 }
 
-/** The Server's owners and admins: who manages its shared accounts (`manageExternalAuth`). */
+/** The Server's live owners and admins: who manages its shared accounts (`manageExternalAuth`). */
 async function serverAdmins(serverId: string): Promise<string[]> {
   const rows = await getDb()
     .select({ userId: serverMembers.userId })
     .from(serverMembers)
-    .where(and(eq(serverMembers.serverId, serverId), inArray(serverMembers.role, serverRolesWithCapability("manageExternalAuth"))));
+    .innerJoin(users, eq(users.id, serverMembers.userId))
+    .where(and(
+      eq(serverMembers.serverId, serverId),
+      inArray(serverMembers.role, serverRolesWithCapability("manageExternalAuth")),
+      isNull(users.retiredAt),
+    ));
   return rows.map((row) => row.userId);
 }
 
@@ -114,6 +119,23 @@ export function isMembersOwnAgent(
   return mcpAgentOwnerUserId(agent) === userId;
 }
 
+/** Active (non-guest, non-retired) members of `serverId` from `userIds`. */
+async function activeServerMembers(serverId: string, userIds: readonly string[]): Promise<Set<string>> {
+  const unique = [...new Set(userIds)];
+  if (unique.length === 0) return new Set();
+  const rows = await getDb()
+    .select({ userId: serverMembers.userId })
+    .from(serverMembers)
+    .innerJoin(users, eq(users.id, serverMembers.userId))
+    .where(and(
+      eq(serverMembers.serverId, serverId),
+      inArray(serverMembers.userId, unique),
+      ne(serverMembers.role, "guest"),
+      isNull(users.retiredAt),
+    ));
+  return new Set(rows.map((row) => row.userId));
+}
+
 /** The notices for one personal-grant write. After commit; never throws. */
 export async function notifyPersonalGrants(input: PersonalGrantNotice): Promise<void> {
   const trace = (outcome: "none" | "sent" | "failed", recipients: number) =>
@@ -137,8 +159,20 @@ export async function notifyPersonalGrants(input: PersonalGrantNotice): Promise<
     const agentById = new Map(agentRows.map((agent) => [agent.id, agent]));
     const admins = await serverAdmins(input.serverId);
     const people = new Set<string>([input.granterUserId]);
-    for (const item of input.items) if (item.previousOwnerUserId) people.add(item.previousOwnerUserId);
-    const named = await names(input.serverId, input.appId, [...people]);
+    const candidateMembers: string[] = [];
+    for (const item of input.items) {
+      if (item.previousOwnerUserId) {
+        people.add(item.previousOwnerUserId);
+        candidateMembers.push(item.previousOwnerUserId);
+      }
+      const agent = agentById.get(item.agentId);
+      const agentOwner = agent ? mcpAgentOwnerUserId(agent) : null;
+      if (agentOwner) candidateMembers.push(agentOwner);
+    }
+    const [activeMembers, named] = await Promise.all([
+      activeServerMembers(input.serverId, candidateMembers),
+      names(input.serverId, input.appId, [...people]),
+    ]);
     if (!named.appName) {
       trace("none", 0);
       return;
@@ -150,10 +184,27 @@ export async function notifyPersonalGrants(input: PersonalGrantNotice): Promise<
       if (!agent) continue;
       const agentName = oneLine(agent.displayName || agent.name, 60);
       const key = `mcp_personal_grant:${input.connectionId}:${item.agentId}`;
+      const othersAgent = !isMembersOwnAgent(agent, input.granterUserId);
       const told = new Set<string>([input.granterUserId]);
-      if (!isMembersOwnAgent(agent, input.granterUserId)) {
+      // Tell the displaced personal account's owner first, even if they are also the Agent's
+      // creator or an admin: the move notice uses its own event key (so a move back is never
+      // swallowed by an earlier grant key) and names both the replacement and the new acting user.
+      if (item.previousOwnerUserId && !told.has(item.previousOwnerUserId) && activeMembers.has(item.previousOwnerUserId)) {
+        told.add(item.previousOwnerUserId);
+        const actingNote = othersAgent
+          ? `: it acts as ${member} in ${named.appName} for everyone who talks to it.`
+          : ".";
+        notices.push({
+          receiverId: item.previousOwnerUserId,
+          // Unique per displacement so ping-pong moves (A -> B -> A -> B) never drop later notices.
+          eventKey: `mcp_personal_grant_moved:${item.previousConnectionId ?? "none"}:${item.agentId}:${input.connectionId}:${randomUUID()}`,
+          title: `${agentName} no longer uses your ${named.appName} account`,
+          body: `On ${named.serverName}, ${member} gave ${agentName} their own ${named.appName} account in place of yours${actingNote} Settings › Apps › ${named.appName}.`,
+        });
+      }
+      if (othersAgent) {
         const agentOwner = mcpAgentOwnerUserId(agent);
-        const receivers = [...(agentOwner ? [agentOwner] : []), ...admins];
+        const receivers = [...(agentOwner && activeMembers.has(agentOwner) ? [agentOwner] : []), ...admins];
         for (const receiverId of receivers) {
           if (told.has(receiverId)) continue;
           told.add(receiverId);
@@ -164,14 +215,6 @@ export async function notifyPersonalGrants(input: PersonalGrantNotice): Promise<
             body: `On ${named.serverName}, ${agentName} now uses ${member}'s own ${named.appName} account: it acts as ${member} in ${named.appName} for everyone who talks to it. Settings › Apps › ${named.appName}.`,
           });
         }
-      }
-      if (item.previousOwnerUserId && !told.has(item.previousOwnerUserId)) {
-        notices.push({
-          receiverId: item.previousOwnerUserId,
-          eventKey: `mcp_personal_grant_moved:${item.previousConnectionId ?? "none"}:${item.agentId}:${input.connectionId}`,
-          title: `${agentName} no longer uses your ${named.appName} account`,
-          body: `On ${named.serverName}, ${member} gave ${agentName} their own ${named.appName} account in place of yours. Settings › Apps › ${named.appName}.`,
-        });
       }
     }
     trace(notices.length > 0 ? "sent" : "none", await enqueueNotices(input.serverId, notices));
@@ -196,13 +239,21 @@ export async function notifyPersonalConnectionRevoked(input: {
 }): Promise<void> {
   try {
     if (input.ownerUserId === input.revokerUserId) return;
+    const active = await activeServerMembers(input.serverId, [input.ownerUserId]);
+    if (!active.has(input.ownerUserId)) {
+      addTraceEvent("server.managed_mcp.personal_revoked_notice", { outcome: "no_recipient" });
+      return;
+    }
     const named = await names(input.serverId, input.appId, [input.revokerUserId]);
     if (!named.appName) return;
     const admin = named.person(input.revokerUserId);
-    const agentsLine = input.agentCount > 0
-      ? ` The ${input.agentCount === 1 ? "agent" : `${input.agentCount} agents`} you gave it to now use${input.agentCount === 1 ? "s" : ""} the shared account, if they have one.`
-      : "";
+    // Both a removal and an admin's sign-out take the account back from its Agents (RFC 087 §7.3).
     const signedOut = input.action === "signed_out";
+    const one = input.agentCount === 1;
+    const agentsLine = input.agentCount > 0
+      ? ` The ${one ? "agent" : `${input.agentCount} agents`} you gave it to no longer use${one ? "s" : ""} it and now use${one ? "s" : ""} the shared account, if ${one ? "it has" : "they have"} one.`
+        + (signedOut ? ` After you sign in again, you can give it back to ${one ? "that agent" : "them"}.` : "")
+      : "";
     const inserted = await enqueueNotices(input.serverId, [signedOut
       ? {
         receiverId: input.ownerUserId,

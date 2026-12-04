@@ -110,11 +110,17 @@ export const CLOSED_SERVER_PURGE_CLASSIFICATION = {
 
   // ── server_rows, in order: the agents' rows ──
   "agent_activity_events.agent_id": rows(),
+  // Worker timelines (docs/contracts/worker-events.md): by the server's agents; a kept channel's rows stay
+  // (they are pruned at 7 days anyway). `server_id` has no foreign key.
+  "agent_worker_events.agent_id": rows(cascade, { channels: ["channel_id"] }),
   "agent_api_idempotency_keys.agent_id": rows(),
+  "agent_app_notification_choices.agent_id": rows(),
   "agent_archives.server_id": rows(),
   "agent_archives.agent_id": via("agent_archives.server_id"),
   "agent_bootstrap_tokens.server_id": rows(),
   "agent_bootstrap_tokens.target_agent_id": via("agent_bootstrap_tokens.server_id"),
+  "agent_channel_mute_hints.agent_id": rows(cascade, { channels: ["channel_id"] }),
+  "agent_channel_unmute_windows.agent_id": rows(cascade, { channels: ["channel_id"] }),
   "agent_channel_read_cursors.agent_id": rows(cascade, { channels: ["channel_id"] }),
   "agent_focus_targets.agent_id": rows(cascade, { channels: ["channel_id"] }),
   "agent_config_change_events.server_id": rows(),
@@ -187,6 +193,8 @@ export const CLOSED_SERVER_PURGE_CLASSIFICATION = {
   // ── server_rows: the server's own settings, credentials and state ──
   "activity_sync_principal_authorities.server_id": rows(),
   "activity_sync_scopes.server_id": rows(),
+  // A channel's earlier names (services/channelNameHistory.ts); a kept channel's stay with it.
+  "channel_name_history.server_id": rows(cascade, { channels: ["channel_id"] }),
   // The Add Computer window's pairings (computerPairingService.ts): short-lived, nothing names them.
   "computer_pairings.server_id": rows(),
   "hosted_runtime_server_plans.server_id": rows(),
@@ -237,6 +245,7 @@ export const CLOSED_SERVER_PURGE_CLASSIFICATION = {
   "server_file_upload_usage_months.server_id": keep("billing"),
   "subscriptions.server_id": keep("billing"),
   "translation_quota_buckets.server_id": keep("billing"),
+  "voice_dictation_quota_buckets.server_id": keep("billing"),
 
   // ── Kept: audit ──
   "channel_membership_role_events.server_id": by("channels"),
@@ -252,6 +261,7 @@ export const CLOSED_SERVER_PURGE_CLASSIFICATION = {
   // ── Kept: with their channel or message ──
   "action_cards.server_id": by("channels"),
   "action_cards.requester_agent_id": by("channels"),
+  "agent_lounge_legacy_names.server_id": by("channels"),
   "agent_lounges.server_id": by("channels"),
   "agent_lounges.agent_id": by("channels", setNull),
   "attachment_upload_sessions.server_id": by("channels"),
@@ -373,7 +383,7 @@ export type ClosedServerPurgeKey = keyof typeof CLOSED_SERVER_PURGE_CLASSIFICATI
  */
 export const CLOSED_SERVER_PURGE_STEP_TABLES: Record<ClosedServerPurgeEarlierStep | ClosedServerPurgeRowStep, readonly string[]> = {
   apps: ["app_artifacts.items", "app_artifacts.blobs", "app_artifacts.search"],
-  channels: ["channels", "messages", "attachments", "tasks", "workflow_instances", "agent_lounges", "channel_server_connect_requests", "channel_external_invites", ...CLOSED_SERVER_PURGE_BRIDGE_TABLES],
+  channels: ["channels", "messages", "attachments", "tasks", "workflow_instances", "agent_lounges", "agent_lounge_legacy_names", "channel_server_connect_requests", "channel_external_invites", ...CLOSED_SERVER_PURGE_BRIDGE_TABLES],
   object_events: ["object_events", "object_inbox_states"],
   agents: ["agent_activity_summary_v2"],
   wechat_bridge: ["wechat_bridge_bindings", "wechat_bridge_attempts"],
@@ -454,9 +464,12 @@ export const CLOSED_SERVER_PURGE_CASCADES: Record<string, string> = {
   slack_verified_ingress_file_facts: "the files of a cleared channel's raw Slack events, with the events",
   oauth_app_webhook_configs: "a never-shared app's webhook config, with the app",
   oauth_app_permission_revisions: "a never-shared app's permission revisions, with the app",
+  app_installation_removals: "a never-shared app's records of its removed installations, with the app (no one is left to ask)",
+  app_card_executors: "who an installation's App knows through a card execute (#proj-apps:#130), with the installation or the app",
   oauth_app_link_previews: "a never-shared app's link-preview registration, with the app",
   oauth_app_card_encryption_kids: "the kids a never-shared app set card encryption keys under, with the app",
   oauth_app_text_revisions: "a never-shared app's text revisions, with the app",
+  app_release_notes: "a never-shared app's release notes, with the app",
   app_oauth_profiles: "a never-shared app's profile (it links the app root to the app), with the app",
   app_mcp_profiles: "an app's MCP profile bound to this server's managed MCP server: nothing to connect to",
   external_app_credentials: "the Slack install's credential, with the install (its token revoked at Slack first)",

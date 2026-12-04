@@ -16,7 +16,12 @@ import {
 function refreshEvent(
   refreshed: AuthRefreshOutcome,
   replayTrace?: AuthRefreshReplayTrace,
-  opts: { authRefreshAttemptId?: string; refreshToken?: unknown; userAgent?: string } = {},
+  opts: {
+    authRefreshAttemptId?: string;
+    refreshToken?: unknown;
+    userAgent?: string;
+    accessTokenTtlSeconds?: number;
+  } = {},
 ) {
   const sink = new MemoryTraceSink();
   const tracer = new BasicTracer({
@@ -45,13 +50,14 @@ test("normal rotation is stamped replayed_rotation=false", () => {
   const event = refreshEvent(
     { userId: "user-1", sessionId: "session-2", replayedRotation: false },
     undefined,
-    { authRefreshAttemptId: "arf_1234567890abcdef" },
+    { authRefreshAttemptId: "arf_1234567890abcdef", accessTokenTtlSeconds: 86_400 },
   );
   assert.equal(event?.attrs?.outcome, "rotated");
   assert.equal(event?.attrs?.replayed_rotation, false);
   assert.equal(event?.attrs?.auth_refresh_attempt_id, "arf_1234567890abcdef");
   assert.equal(event?.attrs?.user_id, "user-1");
   assert.equal(event?.attrs?.session_id, "session-2");
+  assert.equal(event?.attrs?.access_token_ttl_seconds, 86_400);
 });
 
 test("auth refresh attempt id header is scrubbed to the bounded opaque shape", () => {
@@ -91,7 +97,7 @@ test("rejected refresh (no session, grace expired/revoked) is stamped rejected",
   assert.equal(event?.attrs?.session_id, undefined);
 });
 
-test("session issuance trace records auth flow, user, and session id", () => {
+test("session issuance trace records auth flow, user, session id, and access_token_ttl_seconds", () => {
   const sink = new MemoryTraceSink();
   const tracer = new BasicTracer({
     sink,
@@ -107,14 +113,25 @@ test("session issuance trace records auth flow, user, and session id", () => {
       flow: "email_login",
       userId: "user-1",
       sessionId: "session-1",
+      accessTokenTtlSeconds: 900,
+    });
+    recordAuthSessionIssuedTrace({
+      flow: "sso_login",
+      userId: "user-2",
+      sessionId: "session-2",
+      accessTokenTtlSeconds: 86_400,
     });
   });
   span.end();
 
-  const event = sink.getAllSpans()[0]?.events.find((e) => e.name === "auth.session.issued");
-  assert.equal(event?.attrs?.flow, "email_login");
-  assert.equal(event?.attrs?.user_id, "user-1");
-  assert.equal(event?.attrs?.session_id, "session-1");
+  const events = sink.getAllSpans()[0]?.events.filter((e) => e.name === "auth.session.issued") ?? [];
+  assert.equal(events.length, 2);
+  assert.equal(events[0]?.attrs?.flow, "email_login");
+  assert.equal(events[0]?.attrs?.user_id, "user-1");
+  assert.equal(events[0]?.attrs?.session_id, "session-1");
+  assert.equal(events[0]?.attrs?.access_token_ttl_seconds, 900);
+  assert.equal(events[1]?.attrs?.flow, "sso_login");
+  assert.equal(events[1]?.attrs?.access_token_ttl_seconds, 86_400);
 });
 
 test("a rejected refresh records a keyed fingerprint and a requester class, never the token or User-Agent", () => {

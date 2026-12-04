@@ -1,7 +1,7 @@
 import { TriangleAlert } from "lucide-react";
 import { useMemo } from "react";
 import { useIntl } from "react-intl";
-import { Banner, BannerClose, BannerDescription, BannerTitle } from "@botiverse/raft-ui";
+import { Banner, BannerClose, BannerDescription, BannerTitle, helperText } from "@botiverse/raft-ui";
 import { descriptionLinkFixesOf } from "@botiverse/raft-shared";
 import type { DescriptionLinkFix, DescriptionLinkWarning } from "@botiverse/raft-shared";
 import type { MessageId } from "../../i18n/messages";
@@ -53,28 +53,31 @@ export function DescriptionLinkWarnings({ warnings, owner, onDismiss }: {
       <TriangleAlert />
       <BannerTitle>{formatMessage({ id: "profile.linkWarnings.title" }, { count: links.length })}</BannerTitle>
       <BannerDescription>
-        <ul className="stack-y-2">
-          {links.map(([url, about]) => (
-            <li key={url} className="stack-y-1" data-testid="description-link-warning">
-              {about.map((warning) => (
-                <p key={`${warning.code}:${warning.server?.id ?? ""}`} className="break-words">
-                  {formatMessage({ id: PROBLEM_ID[warning.code] }, {
-                    url,
-                    hasServer: warning.server ? "yes" : "no",
-                    server: warning.server?.name ?? "",
-                    who: whoCantRead(warning),
-                  })}
-                </p>
-              ))}
-              <ul className="list-disc stack-y-0.5 ps-4">
-                {descriptionLinkFixesOf(about.map((warning) => warning.code), owner).map((fix) => (
-                  <li key={fix}>{formatMessage({ id: fix === "public_copy" && owner === "agent" ? "profile.linkWarnings.fix.publicCopyServer" : FIX_ID[fix] })}</li>
+        {helperText(
+          <ul className="stack-y-2">
+            {links.map(([url, about]) => (
+              <li key={url} className="stack-y-1" data-testid="description-link-warning">
+                {about.map((warning) => (
+                  <p key={`${warning.code}:${warning.server?.id ?? ""}`} className="break-words">
+                    {formatMessage({ id: PROBLEM_ID[warning.code] }, {
+                      url,
+                      hasServer: warning.server ? "yes" : "no",
+                      server: warning.server?.name ?? "",
+                      who: whoCantRead(warning),
+                    })}
+                  </p>
                 ))}
-              </ul>
-            </li>
-          ))}
-          <li>{formatMessage({ id: owner === "agent" ? "profile.linkWarnings.reminderAgent" : "profile.linkWarnings.reminder" })}</li>
-        </ul>
+                <ul className="list-disc stack-y-0.5 ps-4">
+                  {descriptionLinkFixesOf(about.map((warning) => warning.code), owner).map((fix) => (
+                    <li key={fix}>{formatMessage({ id: fix === "public_copy" && owner === "agent" ? "profile.linkWarnings.fix.publicCopyServer" : FIX_ID[fix] })}</li>
+                  ))}
+                </ul>
+              </li>
+            ))}
+            <li>{formatMessage({ id: owner === "agent" ? "profile.linkWarnings.reminderAgent" : "profile.linkWarnings.reminder" })}</li>
+          </ul>,
+          { why: "audience", about: "description link" },
+        )}
       </BannerDescription>
       <BannerClose aria-label={formatMessage({ id: "profile.linkWarnings.dismiss" })} onClick={onDismiss} />
     </Banner>

@@ -374,13 +374,13 @@ test("an assistant takes no agent seat: a full server still creates one, and sea
       }
     };
     await fill();
-    const usageBefore = await getServerBillingUsage(getDb(), s.server.id);
+    const usageBefore = await getServerBillingUsage(getDb(), s.server.id, "seat_v1");
 
     const created = await call(app.baseUrl, s, "POST", { name: "Ada" });
     assert.equal(created.status, 201, JSON.stringify(created.body));
     const peerCreated = await call(app.baseUrl, s, "POST", { name: "Bea" }, s.peer.email);
     assert.equal(peerCreated.status, 201, JSON.stringify(peerCreated.body));
-    assert.deepEqual(await getServerBillingUsage(getDb(), s.server.id), usageBefore, "two assistants, no seat used");
+    assert.deepEqual(await getServerBillingUsage(getDb(), s.server.id, "seat_v1"), usageBefore, "two assistants, no seat used");
     assert.equal(await countAgents(s.server.id), usageBefore.agents);
     // The server is still full for an ordinary agent.
     await assert.rejects(

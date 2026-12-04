@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  getModelLabel,
-  getStaticRuntimeModelSourceSet,
   hasStaticRuntimeModelSource,
   isRuntimeModelDetectionErrorCode,
   isRuntimeModelDetectionLookupReason,
-  RUNTIME_MODELS,
   runtimeModelSourceOutcomeFromSet,
   sanitizeRuntimeModelUnavailable,
 } from "@botiverse/raft-shared";
+import {
+  getModelLabel,
+  getStaticRuntimeModelSourceSet,
+  RUNTIME_MODELS,
+} from "@botiverse/raft-shared/src/runtimeConfigEngine";
 import type {
   RuntimeModelCatalogCapability,
   RuntimeModelInfo,
@@ -141,7 +143,7 @@ export function projectBundledRuntimeModelSuggestions(runtime: string): RuntimeM
  * Provider-scoped Built-in/Pi forms continue to own their own catalogs.
  */
 export function runtimeModelFallbackOptions(runtime: string | undefined, source: RuntimeModelSourceState): RuntimeModelInfo[] {
-  if (!runtime || runtime === "builtin" || runtime === "pi"
+  if (!runtime || runtime === "builtin" || runtime === "pi" || runtime === "pi-sdk"
     || source.kind === "live" || source.kind === "loading" || source.kind === "idle") return [];
   return (RUNTIME_MODELS[runtime] ?? []).map((model) => ({ ...model, verified: "suggestion_only" }));
 }

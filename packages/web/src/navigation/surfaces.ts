@@ -6,7 +6,7 @@ import type { MobileTabId } from "../store/mobileNavStore";
  * (no query parameter does; old `?sidebarTab=` / `?tab=` are normalized away by
  * useRailLegacyRedirect).
  */
-export type RailMode = "search" | "activity" | "chat" | "members" | "computers" | "apps" | "tasks" | "settings" | "assistant" | "artifacts";
+export type RailMode = "search" | "activity" | "chat" | "members" | "computers" | "apps" | "tasks" | "settings" | "assistant" | "artifacts" | "app";
 
 /** What a place is checked against: the viewer's own assistant's DM, which shows the assistant page (MainLayout's DmRoute). */
 export interface PlaceContext {
@@ -66,9 +66,18 @@ const SURFACES: readonly SurfaceSpec[] = [
   { pattern: /^\/assistant(?:\/|$)/, rail: "assistant", phone: "chat", memorable: true, place: "/assistant" },
   { pattern: /^\/artifacts(?:\/|$)/, rail: "artifacts", phone: null, memorable: true, place: "/artifacts" },
   { pattern: /^\/apps(?:\/|$)/, rail: "apps", phone: null, memorable: true, place: "/apps" },
+  // An App opened from the rail into the main area (Raft Desktop, task #415 step 3): its own rail item is selected,
+  // none of Raft's. Not a place to come back to: the App page exists only on a shell that can show it.
+  { pattern: /^\/app\/[^/]+$/, rail: "app", phone: null, memorable: false },
   { pattern: /^\/(?:members(?:\/|$)|agent\/|human\/)/, rail: "members", phone: null, memorable: true, place: "/members" },
-  { pattern: /^\/computers\/this-device$/, rail: "computers", phone: null, memorable: true },
+  // This device is an item under Computers, as a computer's own page is: remembered as the list, so the rail
+  // always lands on Computers. Kept as itself, the rail sent a visitor back to This device, whose Back steps
+  // back through history, and the list could not be reached (#customer-support:#15).
+  { pattern: /^\/computers\/this-device$/, rail: "computers", phone: null, memorable: true, place: "/computers" },
   { pattern: /^\/(?:computers(?:\/|$)|computer\/|machine\/)/, rail: "computers", phone: null, memorable: true, place: "/computers", pageParams: ["filter"] },
+  // A feedback ticket and New feedback are items of the feedback list: remembered as the list, so Settings (and
+  // Feedback through it) opens the list, not the ticket last read or filed (#customer-support:#73).
+  { pattern: /^\/settings\/feedback\/.+$/, rail: "settings", phone: null, memorable: true, place: "/settings/feedback" },
   // Settings › Applications (or an old alias) redirects to Apps, and Delete
   // Account is no page to come back to (a cancelled deletion left it stuck loading).
   {
@@ -121,6 +130,8 @@ const TAB_HOMES: Record<RailMode, { home: string; alwaysHomeFor?: readonly ("gue
   settings: { home: "/settings/account" },
   assistant: { home: "/assistant" },
   artifacts: { home: "/artifacts" },
+  // No rail tab of Raft's lands on an App's page; asked for one, the Apps page.
+  app: { home: "/apps" },
 };
 
 /** Whether a stored value names a rail tab (storage may be corrupt, or written by a newer build). */

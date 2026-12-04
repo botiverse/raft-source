@@ -16,7 +16,7 @@ import { describeAssistantOwnerActions, type AssistantOwnerActionDescriptor } fr
 import { and, asc, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { afterAmbientTransaction } from "../db/ambientTransaction";
-import { agents, assistantOwnerNotes, assistantCheckState, assistantChecks, assistantDoorbells, assistantDoorbellSources, channelAgents, channelHumans, channels, inboxTargetMuteStates, jointChannelServers, messageReactions, messages, taskEvents, tasks, thirdPartyAgentEvents, users } from "../db/schema";
+import { agents, assistantOwnerNotes, assistantCheckState, assistantChecks, assistantDoorbells, assistantDoorbellSources, channelAgents, channelHumans, channels, inboxTargetMuteStates, jointChannelServers, messageReactions, messages, taskEvents, tasks, thirdPartyAgentEvents, userChannelReadCursors, users } from "../db/schema";
 import type { AgentOrchestrator } from "./agentOrchestrator";
 import { SYSTEM_ASSISTANT_APP } from "./agentAppEventsService";
 import type { InboxNotificationFactInput } from "./inboxNotificationService";
@@ -28,11 +28,13 @@ import { contactContext } from "./assistantContactRulesService";
 import { BRIEF_HOUR, BRIEF_LATEST_HOUR, localDay, localHour, nextBriefAt } from "./assistantBriefSchedule";
 import type { NeedsOwnerCounts } from "./assistantCheckFilter";
 import * as channelService from "./channelService";
+import { toAgentVisibleExternalSender } from "./externalAgentProvenance";
+import { loadExternalMessageAuthors } from "./externalProjectionService";
 import * as serverService from "./serverService";
 import { getActorServerRoleInServer } from "../lib/actorPermissions";
 import { evaluateFeatureFlag, PERSONAL_ASSISTANT_FEATURE_FLAG_KEY } from "./featureFlagService";
 import { ASSISTANT_OWNER_NOTES_MAX_LENGTH } from "./assistantInstructions";
-import { asServerId, EXTERNAL_AGENT_RUNTIME_ID, EXTERNAL_AGENT_RUNTIME_MODEL, formatDmPeerRef, NAME_MAX_LENGTH, type Tracer } from "@botiverse/raft-shared";
+import { asServerId, type AgentExternalSender, EXTERNAL_AGENT_RUNTIME_ID, EXTERNAL_AGENT_RUNTIME_MODEL, formatDmPeerRef, NAME_MAX_LENGTH, type Tracer } from "@botiverse/raft-shared";
 import { createAgent } from "./agentService";
 import { AssistantCannotUseComputerError } from "./computerAgents";
 import { getAgentRuntimeProviderAvailability } from "./agentRuntimeProviderFeature";
@@ -1180,7 +1182,8 @@ export function __setAssistantDoorbellDelivererForTests(deliverer: DoorbellDeliv
 // they already handled. Same reach as the other owner reads: conversations the
 // owner can see right now; DMs only while the owner lets the assistant read
 // them; never the assistant's own DM with the owner; never a message the
-// assistant sent for them.
+// assistant sent for them. Read items are facts about the owner's read marker
+// (where it is now, when it last changed), not a guess at what they saw.
 // ---------------------------------------------------------------------------
 
 export const ASSISTANT_OWNER_ACTIVITY_DEFAULT_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -1189,7 +1192,9 @@ export const ASSISTANT_OWNER_ACTIVITY_MAX_LIMIT = 100;
 export type OwnerActivityItem =
   | { kind: "message"; channelId: string; messageId: string; seq: number; at: string }
   | { kind: "reaction"; channelId: string; messageId: string; emoji: string; at: string }
-  | { kind: "task"; channelId: string; messageId: string; taskNumber: number; event: string; status: string | null; at: string };
+  | { kind: "task"; channelId: string; messageId: string; taskNumber: number; event: string; status: string | null; at: string }
+  /** The owner's read marker in a conversation as it is now; `at` is its last change (forward, rewind or mark-unread). */
+  | { kind: "read"; channelId: string; readThroughSeq: number; readThroughMessageId: string | null; markedUnread: boolean; at: string };
 
 export async function listOwnerActivity(input: {
   agentId: string;
@@ -1227,15 +1232,49 @@ export async function listOwnerActivity(input: {
       AND t.message_id IS NOT NULL
     ORDER BY e.created_at ASC
     LIMIT ${limit + 1}`);
+  // One row per conversation (the cursor's key): its latest state. A thread is
+  // its own channels row with its server's id, so the join covers threads.
+  const readRows = await db.execute(sql`
+    SELECT rc.channel_id, rc.last_read_seq, rc.marked_unread, rc.updated_at, rm.id AS message_id
+    FROM ${userChannelReadCursors} rc
+    JOIN ${channels} c ON c.id = rc.channel_id
+    LEFT JOIN LATERAL (
+      SELECT m.id FROM ${messages} m
+      WHERE m.channel_id = rc.channel_id AND m.seq = rc.last_read_seq AND m.deleted_at IS NULL
+      LIMIT 1
+    ) rm ON true
+    WHERE rc.user_id = ${input.ownerUserId}
+      AND rc.updated_at > ${input.since} AND c.server_id = ${input.serverId}
+    ORDER BY rc.updated_at ASC
+    LIMIT ${limit + 1}`);
   const iso = (value: unknown) => (value instanceof Date ? value : new Date(String(value))).toISOString();
-  const all: OwnerActivityItem[] = [
-    ...(sentRows.rows as Array<{ id: string; channel_id: string; seq: string; created_at: unknown }>)
+  const sources: OwnerActivityItem[][] = [
+    (sentRows.rows as Array<{ id: string; channel_id: string; seq: string; created_at: unknown }>)
       .map((row) => ({ kind: "message" as const, channelId: row.channel_id, messageId: row.id, seq: Number(row.seq), at: iso(row.created_at) })),
-    ...(reactionRows.rows as Array<{ message_id: string; channel_id: string; emoji: string; created_at: unknown }>)
+    (reactionRows.rows as Array<{ message_id: string; channel_id: string; emoji: string; created_at: unknown }>)
       .map((row) => ({ kind: "reaction" as const, channelId: row.channel_id, messageId: row.message_id, emoji: row.emoji, at: iso(row.created_at) })),
-    ...(taskRows.rows as Array<{ channel_id: string; message_id: string; task_number: number; event_type: string; status: string | null; created_at: unknown }>)
+    (taskRows.rows as Array<{ channel_id: string; message_id: string; task_number: number; event_type: string; status: string | null; created_at: unknown }>)
       .map((row) => ({ kind: "task" as const, channelId: row.channel_id, messageId: row.message_id, taskNumber: Number(row.task_number), event: row.event_type, status: row.status, at: iso(row.created_at) })),
+    (readRows.rows as Array<{ channel_id: string; last_read_seq: number | string; marked_unread: boolean; updated_at: unknown; message_id: string | null }>)
+      .map((row) => ({
+        kind: "read" as const,
+        channelId: row.channel_id,
+        readThroughSeq: Number(row.last_read_seq),
+        readThroughMessageId: row.message_id ?? null,
+        markedUnread: row.marked_unread === true,
+        at: iso(row.updated_at),
+      })),
   ];
+  // A source that filled its page may have more rows after its last one:
+  // return nothing later than that, so the next page (since = the last item)
+  // misses none of them.
+  let cutoff: string | null = null;
+  for (const items of sources) {
+    if (items.length <= limit) continue;
+    const last = items[items.length - 1]!.at;
+    if (cutoff === null || last < cutoff) cutoff = last;
+  }
+  const all = sources.flat();
 
   // Reach: what the owner can see now; DMs per the owner's switch; never the assistant's own DM.
   const channelIds = [...new Set(all.map((item) => item.channelId))];
@@ -1249,8 +1288,9 @@ export async function listOwnerActivity(input: {
   }
   const reachable = all
     .filter((item) => visible.has(item.channelId) && (!dmIds.has(item.channelId) || readableDm.get(item.channelId) === true))
+    .filter((item) => cutoff === null || item.at <= cutoff)
     .sort((a, b) => a.at.localeCompare(b.at));
-  return { items: reachable.slice(0, limit), hasMore: reachable.length > limit || all.length > limit * 3 };
+  return { items: reachable.slice(0, limit), hasMore: reachable.length > limit || cutoff !== null };
 }
 
 /** An owner-inbox row as the assistant reads it (`assistantOwnerInbox`) and as Raft's own check reads it. */
@@ -1265,6 +1305,13 @@ export type OwnerInboxRow = {
   hasMention: boolean;
   latestAt: string | null;
   latestSenderName: string | null;
+  /**
+   * The latest sender when it is not a Raft account, in the structured form
+   * (`external_sender` on a message): what `latestSenderName` was formed from.
+   * Null for a Raft account, a system message, or no author fact. Raft's own
+   * line for the owner names the author from this, not from the name.
+   */
+  latestExternalSender: AgentExternalSender | null;
   latestSenderId: string | null;
   latestSenderType: "human" | "agent" | "third_party_app" | "system" | null;
   latestPreview: string | null;
@@ -1344,6 +1391,26 @@ export async function listOwnerInboxRows(input: {
     ownerUserId,
     readable.flatMap((item) => channelService.isSubConversationInboxItem(item) ? [item] : []),
   );
+  // The assistant is an agent: the author of a latest message that is not a
+  // Raft account's reads as on every message an agent reads
+  // (toAgentVisibleExternalSender, from the message's frozen author fact),
+  // never as the other service's display name on its own. The inbox item's
+  // own name is what people read.
+  const latestOf = (item: typeof loaded.items[number]) => channelService.isSubConversationInboxItem(item)
+    ? { senderType: item.latestActivitySenderType, messageId: item.latestActivityMessageId, storedName: item.latestActivitySenderName }
+    : { senderType: item.lastMessageSenderType, messageId: item.lastMessageId, storedName: item.lastMessageSenderName };
+  const externalAuthors = await loadExternalMessageAuthors(readable.flatMap((item) => {
+    const latest = latestOf(item);
+    return latest.senderType === "external_projection" && latest.messageId ? [latest.messageId] : [];
+  }));
+  const latestSenderOf = (item: typeof loaded.items[number]): Pick<OwnerInboxRow, "latestSenderName" | "latestExternalSender"> => {
+    const latest = latestOf(item);
+    if (latest.senderType !== "external_projection") return { latestSenderName: latest.storedName ?? null, latestExternalSender: null };
+    const author = externalAuthors.get(latest.messageId);
+    if (!author) return { latestSenderName: null, latestExternalSender: null };
+    const sender = toAgentVisibleExternalSender(author);
+    return { latestSenderName: sender.name, latestExternalSender: sender.external_sender };
+  };
   const items: OwnerInboxRow[] = readable
     .map((item) => item.kind === "thread" || item.kind === "task"
       ? {
@@ -1362,7 +1429,7 @@ export async function listOwnerInboxRows(input: {
           unread: item.unreadCount,
           hasMention: item.hasMention,
           latestAt: item.lastActivityAt ?? null,
-          latestSenderName: item.latestActivitySenderName ?? null,
+          ...latestSenderOf(item),
           latestSenderId: item.latestActivitySenderId || null,
           latestSenderType: ownerInboxSenderType(item.latestActivitySenderType, item.latestActivitySenderId),
           latestPreview: item.latestActivityPreview ?? null,
@@ -1381,7 +1448,7 @@ export async function listOwnerInboxRows(input: {
           unread: item.unreadCount,
           hasMention: item.hasMention,
           latestAt: item.lastMessageAt ?? null,
-          latestSenderName: item.lastMessageSenderName ?? null,
+          ...latestSenderOf(item),
           latestSenderId: item.lastMessageSenderId || null,
           latestSenderType: ownerInboxSenderType(item.lastMessageSenderType, item.lastMessageSenderId),
           latestPreview: item.lastMessagePreview ?? null,

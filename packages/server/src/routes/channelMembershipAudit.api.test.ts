@@ -208,6 +208,7 @@ test("removing a person from a computed joint writes one event for the joint", a
     channelType: "joint",
     jointChannelId: x.jointChannelId,
     initiatingServerId: x.a.id,
+    jointAuthority: "host_owner_admin",
     hostServerId: x.a.id,
     actorRole: "owner",
   });

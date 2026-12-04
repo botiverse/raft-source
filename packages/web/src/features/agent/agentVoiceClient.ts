@@ -6,6 +6,7 @@ import api from "../../api/client";
 
 export type AgentVoiceSettings = { askable: boolean; callable: boolean };
 
+// refusal-ok: the voice routes' one neutral 404 (not this viewer's, or not offered here).
 function notFound(error: unknown): boolean {
   return (error as { response?: { status?: unknown } } | null)?.response?.status === 404;
 }

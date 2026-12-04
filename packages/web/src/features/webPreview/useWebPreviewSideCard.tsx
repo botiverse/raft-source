@@ -1,14 +1,16 @@
-import { useEffect, useMemo } from "react";
+import { Suspense, useEffect, useMemo } from "react";
 import { useIntl } from "react-intl";
 import { Globe } from "lucide-react";
 
 import type { ArtifactCardPlace, ArtifactSideCard } from "../../apps/artifacts";
-import { BrowserPanel } from "./BrowserPanel";
+import { deferredPanel } from "../../boot/deferredUi";
 import { browserOf, useBrowserTabsStore } from "./browserTabsStore";
 import { attachBrowserViews } from "./browserViews";
-import { useBrowserTabsList, useDesktopBrowserTabs } from "./useWebPreview";
-import { WebPreviewPanel } from "./WebPreviewPanel";
+import { desktopBrowserTabs, useBrowserTabsList } from "./useWebPreview";
 import { useWebPreviewStore, WEB_PREVIEW_MIN_WIDTH, webPreviewUrl } from "./webPreviewStore";
+
+const DeferredBrowserPanel = deferredPanel(() => import("./BrowserPanel").then((m) => ({ default: m.BrowserPanel })));
+const DeferredWebPreviewPanel = deferredPanel(() => import("./WebPreviewPanel").then((m) => ({ default: m.WebPreviewPanel })));
 
 /**
  * The page open beside `channelId`, as a card for the channel's side area in
@@ -17,7 +19,7 @@ import { useWebPreviewStore, WEB_PREVIEW_MIN_WIDTH, webPreviewUrl } from "./webP
  * expands in the row, keeps the column's width and covers the chat on a phone
  * the same way. Null where no page is open beside this conversation.
  *
- * In Raft Desktop on a shell with tabs (desktop_web_preview_view_v0) the card
+ * In Raft Desktop on a shell with tabs the card
  * is the conversation's built-in browser (BrowserPanel, browserTabsStore),
  * and `openedAt` is when it last came to the front. While this hook is
  * mounted for the conversation (its channel panel is on screen) the browser's
@@ -29,7 +31,7 @@ export function useWebPreviewSideCard(channelId: string | null | undefined, arti
   const { formatMessage } = useIntl();
   const page = useWebPreviewStore((s) => (channelId && s.page?.conversationId === channelId ? s.page : null));
   const openedAt = useWebPreviewStore((s) => s.openedAt);
-  const tabs = useDesktopBrowserTabs();
+  const tabs = desktopBrowserTabs();
   const conversationId = tabs && channelId ? channelId : null;
   useBrowserTabsList(tabs);
   useEffect(() => {
@@ -49,7 +51,9 @@ export function useWebPreviewSideCard(channelId: string | null | undefined, arti
         splitLabel,
         expanded: false,
         render: (place: ArtifactCardPlace) => (
-          <BrowserPanel bridge={tabs} conversationId={conversationId} covering={place.mode === "overlay"} artifactBehind={artifactBehind} />
+          <Suspense fallback={null}>
+            <DeferredBrowserPanel bridge={tabs} conversationId={conversationId} covering={place.mode === "overlay"} artifactBehind={artifactBehind} />
+          </Suspense>
         ),
       };
     }
@@ -61,7 +65,17 @@ export function useWebPreviewSideCard(channelId: string | null | undefined, arti
       minWidth: WEB_PREVIEW_MIN_WIDTH,
       splitLabel,
       expanded: false,
-      render: (place: ArtifactCardPlace) => <WebPreviewPanel key={page.url} page={page} covering={place.mode === "overlay"} />,
+      render: (place: ArtifactCardPlace) => (
+        <Suspense fallback={null}>
+          <DeferredWebPreviewPanel
+            key={page.url}
+            page={page}
+            covering={place.mode === "overlay"}
+            // Covering or floating over the conversation, the page's frame paints at the layer's cover tier (as an Artifact's).
+            frameLayer={place.mode === "overlay" || place.mode === "float" ? "cover" : "base"}
+          />
+        </Suspense>
+      ),
     };
   }, [artifactBehind, browserFrontAt, conversationId, formatMessage, openedAt, page, tabs]);
 }

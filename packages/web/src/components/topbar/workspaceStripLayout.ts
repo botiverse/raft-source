@@ -54,6 +54,29 @@ export function reorderAfterDrag(order: readonly string[], from: number, shift: 
 /** A single extra avatar reads as noise, not a switcher. */
 export const STRIP_MIN = 2;
 
+/** The widest name the slot reserves room for while the strip shows. */
+export const NAME_MAX_PX = 120;
+/** The narrowest the slot's name gets (a longer name truncates to it) before the strip hides instead. */
+export const NAME_MIN_PX = 72;
+
+/**
+ * The name's width in its slot: the longest name (`widestPx`), up to
+ * NAME_MAX_PX. Where that leaves less than STRIP_MIN avatars, the name gives
+ * up just what they are short of, down to NAME_MIN_PX: otherwise one long name
+ * somewhere in the list hid the strip with room to spare beside a short
+ * current name. `spanPx` is the width from where the name starts to the
+ * history controls' box. Like the rest, from the list alone, never from which
+ * workspace is current.
+ */
+export function stripNamePx(spanPx: number, widestPx: number, total: number, slotPx: number): number {
+  const full = Math.min(NAME_MAX_PX, widestPx);
+  if (total < STRIP_MIN) return full;
+  if (stripCapacity(stripFreePx(spanPx - full), total, slotPx) > 0) return full;
+  // What STRIP_MIN avatars leave of the span (stripFreePx, solved for the name).
+  const name = Math.floor(stripFreePx(spanPx) - STRIP_MIN * slotPx);
+  return name >= Math.min(NAME_MIN_PX, full) ? name : full;
+}
+
 /**
  * How many avatars fit in `freePx` (no fixed cap: the space decides), or 0
  * below STRIP_MIN. `slotPx` is one avatar button plus its gap, as rendered

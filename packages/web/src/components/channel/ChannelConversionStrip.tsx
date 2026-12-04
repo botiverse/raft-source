@@ -16,12 +16,11 @@ import {
   ProgressIndicator,
   ProgressTrack,
   Spinner,
+  helperText,
 } from "@botiverse/raft-ui";
 import { PopoverActions, PopoverBody } from "@botiverse/raft-ui/wip";
-import { EXTERNAL_CHANNELS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import ConfirmDialog from "../ConfirmDialog";
 import { useServerPermissions } from "../../hooks/useServerPermissions";
-import { useServerFeatureFlag } from "../../store/serverFeatureFlags";
 import { useChannelConversionController } from "./useChannelConversionController";
 import type { ChannelConversionController } from "./useChannelConversionController";
 
@@ -42,14 +41,12 @@ import type { ChannelConversionController } from "./useChannelConversionControll
  * - Done: the strip goes away by itself.
  *
  * Shown to whoever could follow the conversion in the channel details
- * before: who may federate channels, while external channels are on, on any
- * channel but #all.
+ * before: who may federate channels, on any channel but #all.
  */
 export function ChannelConversionStrip({ channelId, channelName }: { channelId: string; channelName: string }) {
   const { capabilities } = useServerPermissions();
-  const externalChannels = useServerFeatureFlag(EXTERNAL_CHANNELS_FEATURE_FLAG_KEY);
-  const enabled = Boolean(capabilities.federateChannels) && externalChannels.enabled && channelName !== "all";
-  const conversion = useChannelConversionController(channelId, channelName, enabled);
+  const enabled = Boolean(capabilities.federateChannels) && channelName !== "all";
+  const conversion = useChannelConversionController(channelId, enabled);
   if (!enabled || !conversion.inProgress) return null;
   return <ChannelConversionStatus channelName={channelName} conversion={conversion} />;
 }
@@ -168,7 +165,7 @@ export function ChannelConversionStatus({ channelName, conversion }: {
               >
                 <PopoverBody>
                   <PopoverTitle>{title}</PopoverTitle>
-                  <PopoverDescription>{formatMessage({ id: "channel.conversionStrip.description" })}</PopoverDescription>
+                  <PopoverDescription>{helperText(formatMessage({ id: "channel.conversionStrip.description" }), { why: "consequence", about: "channel conversion" })}</PopoverDescription>
                   <ConversionSteps stage={stage} paused={connectionWarning} />
                 </PopoverBody>
                 {cancel ? (
@@ -269,9 +266,9 @@ const CONVERSION_STAGES = [
 
 function conversionStageIndex(phase = ""): number {
   if (phase === "done") return CONVERSION_STAGES.length - 1;
-  if (phase === "verify") return 2;
-  if (["audience_cutover", "residual_cleanup", "finalize"].includes(phase)) return 3;
-  if (["prepare_tasks", "move_parent_messages", "prepare_threads", "move_thread_messages"].includes(phase)) return 1;
+  if (phase === "verify" || phase === "online_moved") return 2;
+  if (["audience_cutover", "residual_cleanup", "online_switched", "finalize"].includes(phase)) return 3;
+  if (["prepare_tasks", "move_parent_messages", "prepare_threads", "move_thread_messages", "online_prepare_threads", "online_move", "online_cancel"].includes(phase)) return 1;
   return 0;
 }
 
@@ -279,12 +276,20 @@ function conversionProgress(phase: string): number {
   switch (phase) {
     case "prepare": return 15;
     case "prepare_tasks": return 25;
-    case "move_parent_messages": return 45;
+    case "move_parent_messages":
+    case "online_prepare_threads":
+    case "online_move":
+    case "online_cancel":
+      return 45;
     case "prepare_threads": return 60;
     case "move_thread_messages": return 72;
-    case "verify": return 82;
+    case "verify":
+    case "online_moved":
+      return 82;
     case "audience_cutover": return 90;
-    case "residual_cleanup": return 95;
+    case "residual_cleanup":
+    case "online_switched":
+      return 95;
     case "finalize": return 98;
     case "done": return 100;
     default: return 10;
@@ -305,6 +310,7 @@ function uploadCountFromProgress(progress: ConversionProgress): number {
   return 1;
 }
 
+// refusal-ok: a job retained from before the server kept progress.errorCode and progress.uploadCount has only the sentence; both are read first when present.
 function uploadCountFromError(error: string | undefined): number {
   const match = error?.match(/because\s+(\d+)\s+attachment uploads?/i);
   const count = match ? Number(match[1]) : 0;
@@ -313,6 +319,7 @@ function uploadCountFromError(error: string | undefined): number {
 
 function isUploadsInFlightError(error: string | undefined, progress: ConversionProgress): boolean {
   return progress?.errorCode === "channel_conversion_uploads_in_flight"
+    // refusal-ok: sentence fallback for a job retained without progress.errorCode (older jobs).
     || /attachment upload(?: records)? .*in flight/i.test(error ?? "")
     || /attachment upload(?:s)? .*in progress/i.test(error ?? "")
     || /uploads? (?:are|is) still in flight/i.test(error ?? "");

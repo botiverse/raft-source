@@ -238,7 +238,7 @@ export function getTimezoneOptions(
 
 function isApiUnavailable(error: any) {
   const status = error?.response?.status;
-  return status === 404 || status === 501;
+  return status === 404 || status === 501; // refusal-ok: status only: route missing or not implemented.
 }
 
 function normalizeTimezone(timezone: string | null | undefined): string | null {

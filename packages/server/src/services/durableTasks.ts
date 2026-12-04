@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
-import { and, eq, inArray, lt, sql } from "drizzle-orm";
+import { and, eq, inArray, lt, lte, sql } from "drizzle-orm";
 import type { PgUpdateSetSource } from "drizzle-orm/pg-core";
 import { currentDate, noopTracer, setClockInterval, type Tracer } from "@botiverse/raft-shared";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { durableTasks } from "../db/schema";
 import { errorClassOf, runWithTraceSpan } from "../tracing/semanticTrace";
-import { durableTasksOpenGauge, durableTasksTotal } from "../metrics";
+import { durableTasksNeedsAttentionGauge, durableTasksOpenGauge, durableTasksTotal } from "../metrics";
 
 // RFC 073 durable tasks. A task row is written in the same transaction as the
 // state change that needs follow-up work; the originating request runs it
@@ -128,6 +128,37 @@ export async function createDurableTask<P>(
   return { task: task!, claimedBy, attempt: 1 };
 }
 
+/**
+ * Write a task in the caller's transaction claimed by nobody and due at once:
+ * for a producer that runs no inline attempt and leaves the task to its
+ * recovery loop (woken after the commit: startDurableTaskRecovery's wake).
+ * Stored as an inline create whose attempt deferred at once (attempts 1,
+ * max_attempts one over the definition's, lease_until now), so the budget and
+ * the backoff's deferral count stay exact (and attempts >= 1 holds).
+ */
+export async function enqueueDurableTask<P>(
+  executor: DatabaseExecutor,
+  input: { definition: DurableTaskSpec<P>; payload: P; now?: Date },
+): Promise<DurableTaskRow> {
+  const now = input.now ?? currentDate();
+  const [task] = await executor.insert(durableTasks)
+    .values({
+      kind: input.definition.kind,
+      payloadVersion: input.definition.payloadVersion,
+      payload: input.payload as unknown as Record<string, unknown>,
+      state: "open",
+      attempts: 1,
+      maxAttempts: input.definition.maxAttempts + 1,
+      claimedBy: null,
+      leaseUntil: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+    .returning();
+  durableTasksTotal.inc({ kind: input.definition.kind, outcome: "created" });
+  return task!;
+}
+
 function fenced(claim: DurableTaskClaim) {
   return and(
     eq(durableTasks.id, claim.task.id),
@@ -234,7 +265,18 @@ export async function runDurableTask(
       errorCode: permanent ? error.code : definition?.errorCode?.(error) ?? `ERROR_${errorClassOf(error)}`,
     };
   }
-  const outcome = await finishDurableTask(claim, result, clock(), definition?.backoffMs ?? durableTaskBackoffMs);
+  // Backoff counts real failures only. Every claim adds one to attempts and
+  // every deferral one to max_attempts, so the deferrals so far are
+  // max_attempts - definition.maxAttempts, and attempts minus them are the
+  // runs that did not defer (this failure included). A task that deferred a
+  // hundred times and then fails waits the first failure's backoff, not
+  // graphile's cap. Assumes max_attempts was copied from the definition at
+  // creation (no extra column): changing a live kind's maxAttempts makes the
+  // count approximate for its tasks open at the deploy, until they finish.
+  const deferrals = Math.max(0, claim.task.maxAttempts - (definition?.maxAttempts ?? claim.task.maxAttempts));
+  const failures = Math.max(1, claim.attempt - deferrals);
+  const backoff = definition?.backoffMs ?? durableTaskBackoffMs;
+  const outcome = await finishDurableTask(claim, result, clock(), () => backoff(failures));
   durableTasksTotal.inc({ kind, outcome });
   span.end(outcome === "succeeded" || outcome === "deferred" ? "ok" : "error", {
     attrs: { outcome, ...(result.ok ? {} : { error_code: result.errorCode }) },
@@ -245,7 +287,9 @@ export async function runDurableTask(
 /**
  * Recovery claim, one atomic statement: open tasks of known kinds whose lease
  * expired (a lost inline run, a crashed recovery attempt, or a retry that is
- * due). Tasks whose attempt budget is already spent go to needs_attention
+ * due). Due means lease_until <= now: a deferral of 0 ms (lease_until = the
+ * finish's now) is claimable by the very next claim, even in the same
+ * millisecond. Tasks whose attempt budget is already spent go to needs_attention
  * instead of being claimed.
  */
 export async function claimExpiredDurableTasks(input: {
@@ -258,13 +302,17 @@ export async function claimExpiredDurableTasks(input: {
   const kinds = input.registry.kinds();
   if (kinds.length === 0) return [];
   const db = getDb();
-  await db.update(durableTasks)
+  const exhausted = await db.update(durableTasks)
     .set({ state: "needs_attention", claimedBy: null, lastError: sql`coalesce(${durableTasks.lastError}, 'LEASE_EXPIRED')`, updatedAt: now })
     .where(and(
       eq(durableTasks.state, "open"),
-      lt(durableTasks.leaseUntil, now),
+      lte(durableTasks.leaseUntil, now),
       sql`${durableTasks.attempts} >= ${durableTasks.maxAttempts}`,
-    ));
+    ))
+    .returning({ kind: durableTasks.kind });
+  // The run that spent the budget never recorded its finish (it crashed, or
+  // its finish write failed): counted here, as runDurableTask counts its own.
+  for (const row of exhausted) durableTasksTotal.inc({ kind: row.kind, outcome: "needs_attention" });
   const claimToken = `${input.workerId}:${randomUUID()}`;
   // Callers claim one task and run it before claiming the next (default limit 1),
   // so a claimed task never waits behind others while its lease runs down.
@@ -276,7 +324,7 @@ export async function claimExpiredDurableTasks(input: {
         lease_until = ${new Date(now.getTime() + leaseMs)}, updated_at = ${now}
     WHERE id IN (
       SELECT id FROM ${durableTasks}
-      WHERE state = 'open' AND lease_until < ${now} AND kind IN ${kinds} AND attempts < max_attempts
+      WHERE state = 'open' AND lease_until <= ${now} AND kind IN ${kinds} AND attempts < max_attempts
       ORDER BY lease_until
       LIMIT ${input.limit ?? 1}
       FOR UPDATE SKIP LOCKED
@@ -302,19 +350,37 @@ export async function pruneDurableTasks(now: Date = currentDate()): Promise<numb
   return deleted.length;
 }
 
+// Kinds with an alert on needs_attention: observe exports 0 for them when there
+// are none, so a missing series means the exporter stopped, not a healthy queue
+// (AndyLok, #proj-apps:#111). Other kinds keep no series at 0.
+const ALERTED_NEEDS_ATTENTION_KINDS = new Set<string>();
+
+/** Export this kind's needs_attention gauge even at 0 (call once, at module load). */
+export function exportDurableTaskNeedsAttentionAtZero(kind: string): void {
+  ALERTED_NEEDS_ATTENTION_KINDS.add(kind);
+}
+
 export async function observeDurableTasks(now: Date = currentDate()): Promise<void> {
+  // needs_attention has no index: rows are kept until handled, and succeeded
+  // ones are pruned after DURABLE_TASK_RETENTION_MS, so the table stays small.
   const rows = await getDb().select({
     kind: durableTasks.kind,
-    active: sql<number>`count(*) FILTER (WHERE ${durableTasks.leaseUntil} >= ${now})::int`,
-    overdue: sql<number>`count(*) FILTER (WHERE ${durableTasks.leaseUntil} < ${now})::int`,
+    active: sql<number>`count(*) FILTER (WHERE ${durableTasks.state} = 'open' AND ${durableTasks.leaseUntil} >= ${now})::int`,
+    overdue: sql<number>`count(*) FILTER (WHERE ${durableTasks.state} = 'open' AND ${durableTasks.leaseUntil} < ${now})::int`,
+    needsAttention: sql<number>`count(*) FILTER (WHERE ${durableTasks.state} = 'needs_attention')::int`,
   })
     .from(durableTasks)
-    .where(eq(durableTasks.state, "open"))
+    .where(inArray(durableTasks.state, ["open", "needs_attention"]))
     .groupBy(durableTasks.kind);
   durableTasksOpenGauge.reset();
+  durableTasksNeedsAttentionGauge.reset();
+  for (const kind of ALERTED_NEEDS_ATTENTION_KINDS) durableTasksNeedsAttentionGauge.set({ kind }, 0);
   for (const row of rows) {
-    durableTasksOpenGauge.set({ kind: row.kind, lease: "active" }, row.active);
-    durableTasksOpenGauge.set({ kind: row.kind, lease: "overdue" }, row.overdue);
+    if (row.active + row.overdue > 0) {
+      durableTasksOpenGauge.set({ kind: row.kind, lease: "active" }, row.active);
+      durableTasksOpenGauge.set({ kind: row.kind, lease: "overdue" }, row.overdue);
+    }
+    if (row.needsAttention > 0) durableTasksNeedsAttentionGauge.set({ kind: row.kind }, row.needsAttention);
   }
 }
 
@@ -325,34 +391,57 @@ export function durableTasksEnabled(): boolean {
   return process.env[DURABLE_TASKS_ENABLED_ENV] === "true";
 }
 
-/** Recovery loop: on startup and every ~60s (jittered), claim and run expired tasks. */
+/**
+ * Recovery loop: on startup and every ~60s (jittered), claim and run expired
+ * tasks. `maintenanceIntervalMs`: prune and observe at most this often (a
+ * fast loop's passes would otherwise run them every few seconds); unset, after
+ * every pass, as before. `wake()`: run a pass now (a producer that enqueued a
+ * task after its commit); a pass already running claims again before it ends.
+ */
 export function startDurableTaskRecovery(input: {
   registry: DurableTaskRegistry;
   tracer?: Tracer;
   workerId?: string;
   intervalMs?: number;
   enabled?: boolean;
-}): { stop(): void } {
-  if (!(input.enabled ?? durableTasksEnabled())) return { stop() {} };
+  maintenanceIntervalMs?: number;
+}): { stop(): void; wake(): void } {
+  if (!(input.enabled ?? durableTasksEnabled())) return { stop() {}, wake() {} };
   const workerId = input.workerId ?? `server:${hostname()}`;
   let running = false;
   let stopped = false;
+  let woken = false;
+  let lastMaintenance = Number.NEGATIVE_INFINITY;
+  const maintain = async (always: boolean) => {
+    const now = performance.now();
+    const interval = input.maintenanceIntervalMs;
+    if (!always && interval !== undefined && now - lastMaintenance < interval) return;
+    lastMaintenance = now;
+    await pruneDurableTasks();
+    await observeDurableTasks();
+  };
   const recover = async () => {
-    if (running || stopped) return;
+    if (stopped) return;
+    if (running) { woken = true; return; }
     running = true;
     try {
+      woken = false;
       // One claim per iteration: claim, run, repeat until nothing is due.
       while (!stopped) {
         const [claim] = await claimExpiredDurableTasks({ workerId, registry: input.registry, limit: 1 });
         if (!claim) break;
         await runDurableTask(claim, input.registry, { tracer: input.tracer });
+        // Tasks that defer by 0 keep this loop busy for as long as they run (a conversion: hours):
+        // maintenance keeps its cadence inside it too.
+        if (input.maintenanceIntervalMs !== undefined) await maintain(false);
       }
-      await pruneDurableTasks();
-      await observeDurableTasks();
+      await maintain(input.maintenanceIntervalMs === undefined);
     } catch (error) {
       console.error("[DurableTasks] recovery failed", error);
     } finally {
       running = false;
+      // Woken while this pass ran (a task enqueued after its last claim): once more.
+      if (woken && !stopped) void recover();
     }
   };
   const baseMs = input.intervalMs ?? 60_000;
@@ -363,6 +452,9 @@ export function startDurableTaskRecovery(input: {
     stop() {
       stopped = true;
       clearInterval(timer as ReturnType<typeof setInterval>);
+    },
+    wake() {
+      void recover();
     },
   };
 }

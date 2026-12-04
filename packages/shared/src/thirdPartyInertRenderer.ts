@@ -15,6 +15,7 @@
  *   rendered here (docs/development/third-party-rendering.md).
  */
 
+import { foldAgentOneLineText } from "./agentMessageText";
 import { extractRaftRefTargets, type RaftRefTarget } from "./raftRefs";
 
 export type ThirdPartyInertTextField =
@@ -24,6 +25,7 @@ export type ThirdPartyInertTextField =
   | "description"
   | "when_to_use"
   | "data_access"
+  | "example"
   | "tool_result";
 
 export interface RenderThirdPartyInertTextInput {
@@ -36,6 +38,13 @@ export interface RenderThirdPartyInertDisclosureFieldInput extends RenderThirdPa
 }
 
 const MAX_INERT_TEXT_LENGTH = 4_000;
+
+/**
+ * Fields that are one line wherever they are written (an App's name is
+ * refused with a line break in it). Folded here as well, so a value stored
+ * before that rule, or by a path that missed it, still reads as one line.
+ */
+const ONE_LINE_FIELDS: ReadonlySet<ThirdPartyInertTextField> = new Set(["app_name", "developer_name", "publisher_name", "when_to_use", "example"]);
 
 function clampText(value: string): string {
   if (value.length <= MAX_INERT_TEXT_LENGTH) return value;
@@ -116,6 +125,7 @@ function neutralRaftRefLabel(target: RaftRefTarget): string {
       // must never contain `#` / `@`, whatever the live ref syntax becomes.
       if (target.channelName !== undefined) return `task:channel:${target.channelName}/${target.taskNumber}`;
       if (target.peerName !== undefined) return `task:dm:user:${target.peerName}/${target.taskNumber}`;
+      if (target.loungeAgentName !== undefined) return `task:lounge:user:${target.loungeAgentName}/${target.taskNumber}`;
       return `task:${target.taskNumber}`;
     case "message":
       return target.threadParentShortId
@@ -125,12 +135,21 @@ function neutralRaftRefLabel(target: RaftRefTarget): string {
       return target.threadParentShortId
         ? `dm:user:${target.peerName}:${target.threadParentShortId} msg=${target.messageId}`
         : `dm:user:${target.peerName} msg=${target.messageId}`;
+    case "lounge":
+      return `lounge:user:${target.agentName}`;
+    case "lounge-thread":
+      return `lounge:user:${target.agentName}:${target.threadShortId}`;
+    case "lounge-message":
+      return target.threadParentShortId
+        ? `lounge:user:${target.agentName}:${target.threadParentShortId} msg=${target.messageId}`
+        : `lounge:user:${target.agentName} msg=${target.messageId}`;
   }
 }
 
 export function renderThirdPartyInertText(input: RenderThirdPartyInertTextInput): string {
-  const raw = input.value ?? "";
-  return neutralizeRaftRefLiterals(escapeAgentMarkupLiterals(clampText(raw)));
+  const clamped = clampText(input.value ?? "");
+  const text = ONE_LINE_FIELDS.has(input.field) ? foldAgentOneLineText(clamped) : clamped;
+  return neutralizeRaftRefLiterals(escapeAgentMarkupLiterals(text));
 }
 
 /**

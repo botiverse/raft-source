@@ -1,4 +1,4 @@
-import { Input, Textarea, SegmentedControl, SegmentedControlItem, SegmentedControlLabel, Button, Separator, TextLink } from "@botiverse/raft-ui";
+import { Input, Textarea, SegmentedControl, SegmentedControlItem, SegmentedControlLabel, Button, Separator, TextLink, helperText } from "@botiverse/raft-ui";
 import { useCallback, useId, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { useIntl } from "react-intl";
@@ -7,10 +7,9 @@ import { Hash, Lock } from "lucide-react";
 import { isAgentInMemberLists, useAgentStore } from "../../store/agentStore";
 import { useChannelStore } from "../../store/channelStore";
 import { useServerStore } from "../../store/serverStore";
-import { useServerFeatureFlag } from "../../store/serverFeatureFlags";
 import { useAuthStore } from "../../store/authStore";
 import { openUpgradeDialog } from "../../store/upgradeDialogStore";
-import { validateNameReason, PLAN_CONFIG, getEffectiveLimits, EXTERNAL_CHANNELS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
+import { validateNameReason, PLAN_CONFIG, getEffectiveLimits } from "@botiverse/raft-shared";
 import type { ServerPlan } from "@botiverse/raft-shared";
 import { useAppNavigate } from "../../hooks/useAppNavigate";
 import { noteChannelNameTaken, useExternalInviteTracker } from "../../analytics/externalInvites";
@@ -27,7 +26,6 @@ import { ExternalChannelIcon } from "./channelKindIcon";
 import { isAddableToNewChannel } from "../../utils/channelLocalMembership";
 import { currentExternalSlotContext } from "./externalChannelSlot";
 import {
-  EXTERNAL_INVITE_MAX_EMAILS,
   NO_EMAILS_PREVIEW,
   previewExternalInvitesForNewChannel,
   sendInvitesAndConnectServers,
@@ -52,7 +50,7 @@ import type { ArchivedNameCollision } from "./archivedNameCollision";
 type Visibility = "public" | "private" | "external";
 
 /**
- * With external_channels_v1 on: step 1 names the channel and picks its
+ * Step 1 names the channel and picks its
  * visibility; step 2 adds people to it (design v5.0 E1, v4.9#1). For an
  * External channel, step 2 also offers "Your servers" (the viewer's other
  * servers they own or administer, as checkboxes: connected on confirm, no
@@ -163,10 +161,7 @@ export default function CreateChannelDialog({
     openUpgradeDialog("external_channel_free_limit", { surface: "create_channel", externalContext: currentExternalSlotContext() });
   }, [onClose]);
   const { capabilities } = useServerPermissions();
-  // external_channels_v1 off: the one-step dialog as it was, members and
-  // Create on the first screen (plan §2a: a flag-off Server sees no change).
-  // On: two steps for every visibility, External for owners and admins.
-  const twoStep = useServerFeatureFlag(EXTERNAL_CHANNELS_FEATURE_FLAG_KEY).enabled;
+  // Two steps for every visibility, External for owners and admins.
   // Each visibility is offered only to whoever may create it
   // (createPublicChannels / createPrivateChannels); External creates a private channel.
   const canCreatePublic = capabilities.createPublicChannels;
@@ -190,8 +185,8 @@ export default function CreateChannelDialog({
     if (value === "external") tracker.opened("create_channel_visibility");
   }, [externalChoosable, externalFreeLimit, tracker]);
   const serverName = useServerStore((s) => s.current?.name ?? "");
-  // External is only offered to owners and admins with external_channels_v1
-  // on; if that changes while the dialog is open, the choice falls back to Private.
+  // External is only offered to owners and admins; if that changes while the
+  // dialog is open, the choice falls back to Private.
   const external = visibility === "external" && externalChoosable;
   // External chosen at the free limit: shown selected, with the limit line, and nothing goes on.
   const externalAtLimit = visibility === "external" && externalFreeLimit;
@@ -226,7 +221,7 @@ export default function CreateChannelDialog({
         handle: agent.name,
         displayName: agent.displayName,
         description: agent.description,
-        media: <AvatarSlot context="sidebar-list" type="agent" agentAvatarUrl={agent.avatarUrl} />,
+        media: <AvatarSlot context="choice-row" type="agent" agentAvatarUrl={agent.avatarUrl} />,
         badge: agent.managedByAppInstallId
           ? <AppBadge className="shrink-0" appName={agent.managedByApp?.name} botName={agent.displayName || agent.name} />
           : undefined,
@@ -240,7 +235,7 @@ export default function CreateChannelDialog({
         displayName: member.displayName,
         description: member.description,
         sourceServerLabel: member.serverName || member.serverSlug,
-        media: <AvatarSlot context="sidebar-list" type="human" humanPlaceholder />,
+        media: <AvatarSlot context="choice-row" type="human" humanPlaceholder />,
       })),
     ], [allAgents, currentUser?.id, members]);
   const memberMatches = useMemberChoiceSearch(memberSearch, memberChoices);
@@ -322,13 +317,13 @@ export default function CreateChannelDialog({
         setStep("invite");
         // Step 2 has neither warning: a new channel has no earlier messages and is created private.
         tracker.reviewed({
-          emails: review.valid.length + review.alreadyMembers.length,
+          emails: review.valid.length + (review.guestsElsewhere?.length ?? 0) + review.alreadyMembers.length,
           servers: chosenServerIds.length,
           historyWarningShown: false,
           becomesPrivate: false,
         });
       } catch (err) {
-        setError(formatMessage({ id: externalInviteFailure(err).id }, { max: EXTERNAL_INVITE_MAX_EMAILS }));
+        setError(externalInviteFailure(err, formatMessage).text);
       } finally {
         submitInFlightRef.current = false;
         setSubmitting(false);
@@ -467,7 +462,6 @@ export default function CreateChannelDialog({
       >
         <ExternalInviteSteps
           channelId={createdExternal?.id ?? null}
-          serverName={serverName}
           willBecomePrivate={false}
           dismissLabel={formatMessage({ id: "channel.create.externalSkip" })}
           onDismiss={closeExternalReview}
@@ -575,7 +569,7 @@ export default function CreateChannelDialog({
 
   return (
     <DialogCard title={formatMessage({ id: "channel.create.title" })} onClose={onClose} narrow="sheet" testId="create-channel-dialog">
-        <form onSubmit={twoStep ? handleNext : handleSubmit} className="stack-y-4 md:pointer-fine:stack-y-3" data-testid="create-channel-details">
+        <form onSubmit={handleNext} className="stack-y-4 md:pointer-fine:stack-y-3" data-testid="create-channel-details">
           {atLimit && (
             <Banner intent="warning">
               {formatMessage(
@@ -619,13 +613,14 @@ export default function CreateChannelDialog({
           </FormField>
           <FormField
             label={formatMessage({ id: "channel.create.visibilityLabel" })}
-            hint={external ? formatMessage({ id: "channel.create.externalHint" }) : externalAtLimit ? (
+            hint={external ? helperText(formatMessage({ id: "channel.create.externalHint" }), { why: "audience", about: "external channel" }) : externalAtLimit ? helperText(
               <span id={externalHintId} data-testid="create-channel-external-free-limit">
                 {formatMessage({ id: "channel.create.externalFreeLimit" }, { server: serverName })}{" "}
                 <TextLink variant="strong" onClick={openExternalUpgrade}>
                   {formatMessage({ id: "channel.create.upgradeForMore" })}
                 </TextLink>
-              </span>
+              </span>,
+              { why: "recovery", about: "plan" },
             ) : undefined}
           >
             <SegmentedControl
@@ -663,7 +658,6 @@ export default function CreateChannelDialog({
               )}
             </SegmentedControl>
           </FormField>
-          {!twoStep && membersField}
           {bridgeEditor.available && !external && (
             <div>
               <Separator />
@@ -671,7 +665,7 @@ export default function CreateChannelDialog({
             </div>
           )}
           {/* DS Dialog actions: Cancel is ghost on the left, the one pink
-              button on the right: Next with two steps, else Create Channel. */}
+              button on the right: Next. */}
           <DialogCardFooter>
             <Button size="lg"
               variant="ghost"
@@ -682,7 +676,7 @@ export default function CreateChannelDialog({
               {formatMessage({ id: "settings.common.cancel" })}
             </Button>
             <DialogCommit>
-              {(inHead) => (twoStep ? (
+              {(inHead) => (
                 <Button size={inHead ? "md" : "lg"}
                   variant="primary"
                   type="submit"
@@ -692,15 +686,7 @@ export default function CreateChannelDialog({
                 >
                   {formatMessage({ id: "channel.externalInvite.dialog.next" })}
                 </Button>
-              ) : (
-                <Button size={inHead ? "md" : "lg"}
-                  variant="primary"
-                  type="submit"
-                  disabled={atLimit || submitting}
-                >
-                  {submitting ? formatMessage({ id: "channel.create.creating" }) : formatMessage({ id: "channel.create.submit" })}
-                </Button>
-              ))}
+              )}
             </DialogCommit>
           </DialogCardFooter>
         </form>

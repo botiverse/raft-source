@@ -1,4 +1,4 @@
-import { handlerTraceEvents } from "../test/handlerTraceEvents";
+import { handlerTraceEvents, waitForRequestSpans } from "../test/handlerTraceEvents";
 import { fillJointMembersFromChannelHumans } from "../test/jointMemberFill";
 import { accessTokenForTest, fixturePasswordHash, tokenForHuman } from "../test/integration/credentials";
 import { traceIdentityHash } from "../tracing/traceIdentity";
@@ -344,10 +344,10 @@ test("GET /messages/channel/:channelId records page-load phases and constant que
     completeThroughLatest: true,
   });
 
-  const span = sink.getAllSpans().find((candidate) =>
+  const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
     candidate.name === "server.http.request"
     && candidate.attrs?.route_pattern === "/api/messages/channel/:channelId",
-  );
+  ));
   assert.ok(span, "expected GET /api/messages/channel/:channelId root span");
   assert.equal(span.attrs?.caller_kind, "agent");
   assert.equal(span.attrs?.agent_id_present, true);
@@ -1376,7 +1376,7 @@ test("human message mentions cannot enumerate a hidden human directory", async (
     }),
   });
   assert.equal(orphanRes.status, 403);
-  assert.deepEqual(await orphanRes.json(), { error: "Not a member of this server" });
+  assert.deepEqual(await orphanRes.json(), { error: "Not a member of this server", code: "not_server_member", errorCode: "not_server_member" });
   assert.deepEqual(
     await db.select().from(messages).where(eq(messages.content, orphanContent)),
     [],
@@ -1490,9 +1490,9 @@ test("POST /messages returns the durable replay when its frontend Socket emit de
     const body = await response.json() as { id: string; randomId?: string | null };
     assert.equal(body.randomId, randomId);
     assert.equal((await db.select({ id: messages.id }).from(messages)).length, 1);
-    const degraded = sink.getAllSpans().flatMap((span) => span.events).find((event) =>
+    const [degraded] = await waitForRequestSpans(() => sink.getAllSpans().flatMap((span) => span.events).filter((event) =>
       event.name === "message_pipeline.frontend_socket_emit.degraded"
-    );
+    ));
     assert.ok(degraded);
     assert.deepEqual(degraded.attrs, {
       phase: "frontend_socket_emit",
@@ -1589,10 +1589,11 @@ test("POST /messages does not report a transaction-pending row as durable when a
         eq(messages.randomId, "thread-pending-001"),
       ));
     assert.equal(persisted.length, 1);
+    await sendRes.text();
 
-    const span = sink.getAllSpans().find((candidate) =>
+    const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
       candidate.events.some((event) => event.name === "message_pipeline.post_persist_side_effect.degraded")
-    );
+    ));
     assert.ok(span);
     const degradedIndex = span.events.findIndex((event) =>
       event.name === "message_pipeline.post_persist_side_effect.degraded"
@@ -3901,6 +3902,8 @@ test("agent reactions aggregate with human reactions without delivery side effec
     count: 1,
     reactorIds: [agent.id],
     reactorNames: [agent.displayName],
+    // What every agent read of a message carries: who reacted, by handle and kind.
+    reactors: [{ name: agent.name, kind: "agent" }],
   }]);
 
   const second = await addAgent();
@@ -4473,8 +4476,16 @@ test("reaction actor read names private, archived, short-id collision, wrong-ser
   });
   assert.equal(collision.status, 400);
 
-  const wrongServer = await fetch(`${app.baseUrl}/api/messages/eeeeeeee-1111-4111-8111-111111111111/reactions/actors?emoji=${encodeURIComponent("👍")}`, {
+  // A member of the message's server reaches it whatever the header names (serverFromResource)...
+  const staleHeader = await fetch(`${app.baseUrl}/api/messages/eeeeeeee-1111-4111-8111-111111111111/reactions/actors?emoji=${encodeURIComponent("👍")}`, {
     headers: authHeaders(ownerToken, otherServer.id),
+  });
+  assert.equal(staleHeader.status, 200);
+  // ...and for someone in the header's server only, that server's check answers the neutral 404.
+  const otherOnly = await seedUser("reaction-read-guard-other-only@slock.test", "reaction-read-guard-other-only");
+  await db.insert(serverMembers).values({ serverId: otherServer.id, userId: otherOnly.id, role: "member" }).onConflictDoNothing();
+  const wrongServer = await fetch(`${app.baseUrl}/api/messages/eeeeeeee-1111-4111-8111-111111111111/reactions/actors?emoji=${encodeURIComponent("👍")}`, {
+    headers: authHeaders(await tokenForHuman(otherOnly.email), otherServer.id),
   });
   assert.equal(wrongServer.status, 404);
 
@@ -4837,11 +4848,12 @@ test("GET /messages/search records success and failure diagnostics", async ({  }
       { headers: authHeaders(ownerToken, server.id) },
     );
     assert.equal(successRes.status, 200);
+    await successRes.text();
 
-    const successSpan = sink.getAllSpans().find((candidate) =>
+    const [successSpan] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
       candidate.name === "server.http.request"
       && candidate.attrs?.route_pattern === "/api/messages/search"
-    );
+    ));
     assert.ok(successSpan, "expected search request root span");
     const acceptedEvent = successSpan.events.find((event) => event.name === "message_search.request.accepted");
     assert.ok(acceptedEvent);
@@ -4895,11 +4907,12 @@ test("GET /messages/search records success and failure diagnostics", async ({  }
       { headers: authHeaders(ownerToken, server.id) },
     );
     assert.equal(failureRes.status, 500);
+    await failureRes.text();
 
-    const failureSpan = sink.getAllSpans().find((candidate) =>
+    const [failureSpan] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
       candidate.name === "server.http.request"
       && candidate.attrs?.route_pattern === "/api/messages/search"
-    );
+    ));
     assert.ok(failureSpan, "expected failed search request root span");
     const queryFailedEvent = failureSpan.events.find((event) => event.name === "message_search.query.failed");
     assert.ok(queryFailedEvent);
@@ -5109,6 +5122,68 @@ test("recent search collects text matches first only up to the recent cap; above
     const narrowed = await search(`&channelId=${channel.id}`);
     assert.doesNotMatch(narrowed, /\bFROM message_server_timeline t JOIN messages m ON m\.id = t\.message_id\b/, "no timeline walk");
     assert.match(narrowed, /\btext_matches AS MATERIALIZED \( SELECT t\.message_id AS id, t\.channel_id AS channel_id FROM message_server_timeline t\b/);
+  } finally {
+    __resetSearchServiceDepsForTests();
+    await app.close();
+  }
+});
+
+test("a low recent estimate collects first only when the counted matches are within the cap (prod 11-20: 462 estimated, 12k matched, 26.5 s)", async ({ app }) => {
+  try {
+    const owner = await seedUser("search-recent-count-owner@slock.test", "search-recent-count-owner");
+    const server = await createServer("Search Recent Count Server", "search-recent-count-server", owner.id);
+    const channel = await createChannel(server.id, "search-recent-count-channel");
+    await createMessage(channel.id, "user", owner.id, "recentcount searchable row");
+
+    const dialect = new PgDialect();
+    const executed: string[] = [];
+    const counts: string[] = [];
+    // The concentrated-term case: the estimate is far under the cap.
+    const estimate = 5;
+    let counted: number | Error = MESSAGE_SEARCH_RECENT_COLLECT_FIRST_TEXT_MATCH_LIMIT;
+    __setSearchServiceDepsForTests({
+      executeSearchSql: (async (statement: SQL, options?: { signal?: AbortSignal }) => {
+        const rendered = dialect.sqlToQuery(statement).sql.replace(/\s+/g, " ").trim();
+        if (rendered.startsWith("EXPLAIN (FORMAT JSON)")) {
+          return { rows: [{ "QUERY PLAN": [{ Plan: { "Node Type": "Bitmap Heap Scan", "Plan Rows": estimate } }] }] };
+        }
+        if (rendered.startsWith(`SELECT count(*)::int AS "matches"`)) {
+          counts.push(rendered);
+          if (counted instanceof Error) throw counted;
+          return { rows: [{ matches: counted }] };
+        }
+        executed.push(rendered);
+        return executeSearchSqlFromDb(statement, options);
+      }) as typeof executeSearchSqlFromDb,
+    });
+    const headers = authHeaders(await tokenForHuman(owner.email), server.id);
+    const search = async (channelFilter = "") => {
+      const res = await fetch(`${app.baseUrl}/api/messages/search?q=recentcount&sort=recent&limit=5${channelFilter}`, { headers });
+      assert.equal(res.status, 200);
+      assert.equal((await res.json() as { results: unknown[] }).results.length, 1);
+      return executed.at(-1) ?? "";
+    };
+    const walkShape = /\bFROM message_server_timeline t JOIN messages m ON m\.id = t\.message_id\b/;
+
+    // Counted at the cap: collect the matches first, as the estimate said.
+    assert.match(await search(), /\btext_matches AS MATERIALIZED\b/);
+    // The count reads only the timeline and stops at cap + 1.
+    assert.equal(counts.length, 1);
+    assert.match(counts[0], /\bFROM message_server_timeline t\b/);
+    assert.doesNotMatch(counts[0], /\bJOIN messages\b/);
+    assert.match(counts[0], /\bLIMIT \$\d+\b/);
+    // Counted one over: the estimate was wrong, walk instead.
+    counted = MESSAGE_SEARCH_RECENT_COLLECT_FIRST_TEXT_MATCH_LIMIT + 1;
+    const walked = await search();
+    assert.match(walked, walkShape);
+    assert.doesNotMatch(walked, /\btext_matches AS MATERIALIZED\b/);
+    // A failed count walks, like a failed estimate.
+    counted = new Error("count failed");
+    assert.match(await search(), walkShape);
+    // A channel filter has no budgeted walk: no count, the relevance cap decides.
+    const before = counts.length;
+    assert.match(await search(`&channelId=${channel.id}`), /\btext_matches AS MATERIALIZED\b/);
+    assert.equal(counts.length, before, "no count under a channel filter");
   } finally {
     __resetSearchServiceDepsForTests();
     await app.close();
@@ -6226,9 +6301,9 @@ test("POST /messages/forward records a destination mid-conversion as bounded fie
   const failed = body.results.find((result) => result.destinationChannelId === converting.id);
   assert.equal(failed?.status, "failed");
 
-  const event = sink.getAllSpans()
+  const [event] = await waitForRequestSpans(() => sink.getAllSpans()
     .flatMap((span) => span.events)
-    .find((candidate) => candidate.name === "messages.forward.destination.failed" && candidate.attrs?.code === failed?.code);
+    .filter((candidate) => candidate.name === "messages.forward.destination.failed" && candidate.attrs?.code === failed?.code));
   assert.ok(event, "the mid-conversion destination is recorded");
   assert.deepEqual(Object.keys(event.attrs ?? {}).sort(), ["code", "conversation_id_hash", "phase", "route_family"]);
   assert.equal(event.attrs?.conversation_id_hash, traceIdentityHash("conversation_id_hash", converting.id));
@@ -6302,10 +6377,10 @@ test("POST /messages/forward batches canonical destinations with truthful partia
     assert.deepEqual(firstBody.results.map((result) => result.status), ["success", "success", "failed"]);
     assert.equal(firstBody.results[2]?.code, "destination_unavailable");
     assert.equal(firstBody.results[2]?.error, "Could not forward to this target");
-    const firstForwardSpan = sink.getAllSpans().find((candidate) => (
+    const [firstForwardSpan] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) => (
       candidate.name === "server.http.request"
       && candidate.attrs?.route_pattern === "/api/messages/forward"
-    ));
+    )));
     assert.ok(firstForwardSpan);
     const deniedEvent = firstForwardSpan.events.find((event) => (
       event.name === "messages.forward.destination.failed"

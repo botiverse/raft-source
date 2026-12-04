@@ -65,9 +65,43 @@ const PI_EXCLUDED_PROVIDERS: Readonly<Record<string, string>> = {
  * Providers whose Raft env var is not Pi's only one. Anthropic: Pi also lists
  * ANTHROPIC_AUTH_TOKEN and ANTHROPIC_OAUTH_TOKEN; Raft has always materialized
  * the key as ANTHROPIC_API_KEY (and blocks the host's OAuth token).
+ *
+ * The Qwen Token Plan providers: pi 1.6.0 added a per-plan key variable ahead of
+ * the shared one each provider already read (`QWEN_TOKEN_PLAN_TEAM_API_KEY`
+ * before `QWEN_TOKEN_PLAN_API_KEY`, and so on for the CN and Individual plans).
+ * Raft keeps the shared variable it has always materialized, so no stored agent
+ * changes and the key still strips from agent Environments under the same name;
+ * the per-plan variables are blocked from the host so one set there cannot
+ * shadow Raft's key.
  */
 const PI_PROVIDER_ENV_OVERRIDES: Readonly<Record<string, { apiKeyEnvKey: string; blockedHostEnvKeys: readonly string[] }>> = {
   anthropic: { apiKeyEnvKey: "ANTHROPIC_API_KEY", blockedHostEnvKeys: ["ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_API_KEY"] },
+  "qwen-token-plan": {
+    apiKeyEnvKey: "QWEN_TOKEN_PLAN_API_KEY",
+    blockedHostEnvKeys: ["QWEN_TOKEN_PLAN_TEAM_API_KEY", "QWEN_TOKEN_PLAN_API_KEY"],
+  },
+  "qwen-token-plan-cn": {
+    apiKeyEnvKey: "QWEN_TOKEN_PLAN_CN_API_KEY",
+    blockedHostEnvKeys: ["QWEN_TOKEN_PLAN_TEAM_CN_API_KEY", "QWEN_TOKEN_PLAN_CN_API_KEY"],
+  },
+  "qwen-token-plan-individual": {
+    apiKeyEnvKey: "QWEN_TOKEN_PLAN_API_KEY",
+    blockedHostEnvKeys: ["QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY", "QWEN_TOKEN_PLAN_API_KEY"],
+  },
+  "qwen-token-plan-individual-cn": {
+    apiKeyEnvKey: "QWEN_TOKEN_PLAN_CN_API_KEY",
+    blockedHostEnvKeys: ["QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY", "QWEN_TOKEN_PLAN_CN_API_KEY"],
+  },
+};
+
+/**
+ * Providers whose Raft default model intentionally overrides Pi SDK's
+ * `defaultModelPerProvider` (per #oar-raft:d167aacf: DeepSeek defaults to
+ * Flash rather than Pro unless overridden). Value is the bare Pi model id
+ * under the provider and must exist in the provider's SDK catalog.
+ */
+const PI_PROVIDER_DEFAULT_MODEL_OVERRIDES: Readonly<Record<string, string>> = {
+  deepseek: "deepseek-flash",
 };
 
 /**
@@ -303,7 +337,7 @@ function buildModelList(
   if (defaultIdx < 0) {
     throw new Error(
       `Pi SDK no longer exposes default model ${providerId}/${defaultModelId}; ` +
-      "check @earendil-works/pi-coding-agent's defaultModelPerProvider.",
+      "check @earendil-works/pi-coding-agent's defaultModelPerProvider or PI_PROVIDER_DEFAULT_MODEL_OVERRIDES.",
     );
   }
   return list;
@@ -368,7 +402,7 @@ async function disqualification(
     return `API-key login asks ${prompts.count === 1 ? "one" : "more than one"} prompt (${prompts.kinds.join(", ")}), not just the key`;
   }
   if (Object.keys(modelsByProvider[provider.providerId] ?? {}).length === 0) return "no catalog models";
-  const defaultModelId = defaultModelPerProvider[provider.providerId];
+  const defaultModelId = PI_PROVIDER_DEFAULT_MODEL_OVERRIDES[provider.providerId] ?? defaultModelPerProvider[provider.providerId];
   if (!defaultModelId) return "no defaultModelPerProvider entry";
   const defaultModel = modelsByProvider[provider.providerId]?.[defaultModelId];
   if (!defaultModel?.api || !defaultModel.baseUrl) return `default model ${defaultModelId} has no API/base URL`;
@@ -421,9 +455,15 @@ async function buildProviders(): Promise<GeneratedProvider[]> {
     );
   }
 
+  for (const overrideProviderId of Object.keys(PI_PROVIDER_DEFAULT_MODEL_OVERRIDES)) {
+    if (!orderedIds.includes(overrideProviderId)) {
+      throw new Error(`PI_PROVIDER_DEFAULT_MODEL_OVERRIDES names ${overrideProviderId}, which is not a surfaced Pi provider; drop it`);
+    }
+  }
+
   const providers: GeneratedProvider[] = [];
   for (const providerId of orderedIds) {
-    const defaultModelId = defaultModelPerProvider[providerId]!;
+    const defaultModelId = PI_PROVIDER_DEFAULT_MODEL_OVERRIDES[providerId] ?? defaultModelPerProvider[providerId]!;
     const piEnvKeys = envKeysOf(providerId);
     const override = PI_PROVIDER_ENV_OVERRIDES[providerId];
     if (override && !piEnvKeys.includes(override.apiKeyEnvKey)) {

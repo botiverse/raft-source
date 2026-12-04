@@ -8,6 +8,7 @@ import {
   type ServerLabActor,
   type ServerLabMutationResult,
 } from "../services/serverLabService";
+import { refuse } from "../lib/refusal";
 
 const LAB_KEY_RE = /^[a-z0-9][a-z0-9_.-]{0,127}$/;
 
@@ -25,14 +26,11 @@ function parseMutationBody(req: Request, res: Response): {
 } | null {
   const body = bodyObject(req);
   if (typeof body.enabled !== "boolean") {
-    res.status(400).json({ error: "enabled must be a boolean", code: "invalid_enabled" });
+    refuse(res, 400, { code: "invalid_enabled", error: "enabled must be a boolean" });
     return null;
   }
   if (!Number.isSafeInteger(body.expectedVersion) || (body.expectedVersion as number) < 0) {
-    res.status(400).json({
-      error: "expectedVersion must be a non-negative safe integer",
-      code: "invalid_expected_version",
-    });
+    refuse(res, 400, { code: "invalid_expected_version", error: "expectedVersion must be a non-negative safe integer" });
     return null;
   }
   return { enabled: body.enabled, expectedVersion: body.expectedVersion as number };
@@ -76,14 +74,15 @@ export function sendServerLabError(res: Response, error: unknown): void {
   switch (error.code) {
     case "SERVER_NOT_FOUND":
     case "LAB_NOT_FOUND":
-      res.status(404).json({ error: error.message, code: error.code.toLowerCase() });
+      refuse(res, 404, { code: error.code.toLowerCase(), error: error.message });
       return;
     case "SERVER_MEMBERSHIP_REQUIRED":
     case "SERVER_OWNER_REQUIRED":
     case "SERVER_ADMIN_REQUIRED":
-      res.status(403).json({ error: error.message, code: error.code.toLowerCase() });
+      refuse(res, 403, { code: error.code.toLowerCase(), error: error.message });
       return;
     case "SERVER_LABS_VERSION_CONFLICT":
+      // refusal-ok: top-level currentVersion is the stale write's retry contract (serverLabs.api.test.ts reads it)
       res.status(409).json({
         error: error.message,
         code: error.code.toLowerCase(),
@@ -92,7 +91,7 @@ export function sendServerLabError(res: Response, error: unknown): void {
       return;
     case "SERVER_LABS_ACCESS_DISABLED":
     case "LAB_NOT_OPEN":
-      res.status(409).json({ error: error.message, code: error.code.toLowerCase() });
+      refuse(res, 409, { code: error.code.toLowerCase(), error: error.message });
       return;
   }
 
@@ -102,16 +101,16 @@ export function sendServerLabError(res: Response, error: unknown): void {
 function requireHumanServerScope(req: Request, res: Response): boolean {
   const serverId = routeParam(req, "id");
   if (!serverId) {
-    res.status(400).json({ error: "Server id is required", code: "server_id_required" });
+    refuse(res, 400, { code: "server_id_required", error: "Server id is required" });
     return false;
   }
   const headerServerId = req.headers["x-server-id"];
   if (typeof headerServerId !== "string" || !headerServerId) {
-    res.status(400).json({ error: "Missing X-Server-Id header", code: "server_scope_required" });
+    refuse(res, 400, { code: "server_scope_required", error: "Missing X-Server-Id header" });
     return false;
   }
   if (headerServerId !== serverId) {
-    res.status(403).json({ error: "Cross-server access is forbidden", code: "server_scope_forbidden" });
+    refuse(res, 403, { code: "server_scope_forbidden", error: "Cross-server access is forbidden" });
     return false;
   }
   return true;
@@ -146,7 +145,7 @@ serverLabsRouter.put("/:labKey", async (req, res) => {
   if (!requireHumanServerScope(req, res)) return;
   const labKey = routeParam(req, "labKey");
   if (!labKey || !LAB_KEY_RE.test(labKey)) {
-    res.status(400).json({ error: "Invalid lab key", code: "invalid_lab_key" });
+    refuse(res, 400, { code: "invalid_lab_key", error: "Invalid lab key" });
     return;
   }
   const body = parseMutationBody(req, res);
@@ -190,7 +189,7 @@ export async function patchAgentServerLabsAccess(req: Request, res: Response): P
 export async function putAgentServerLabEnrollment(req: Request, res: Response): Promise<void> {
   const labKey = routeParam(req, "labKey");
   if (!labKey || !LAB_KEY_RE.test(labKey)) {
-    res.status(400).json({ error: "Invalid lab key", code: "invalid_lab_key" });
+    refuse(res, 400, { code: "invalid_lab_key", error: "Invalid lab key" });
     return;
   }
   const body = parseMutationBody(req, res);

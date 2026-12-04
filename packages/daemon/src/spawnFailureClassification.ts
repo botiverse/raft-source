@@ -1,5 +1,4 @@
 import os from "node:os";
-import path from "node:path";
 import {
   boundedStartFailureMessage,
   getRuntimeDisplayName,
@@ -13,6 +12,7 @@ import {
   AgentEnvVarsNotAllowedError,
   OarOnlyStartError,
   RuntimeModelNotConfiguredError,
+  displayHostPath,
   isRuntimeModelNotFoundError,
   spawnFailureCodeOf,
   type SpawnFailureReason,
@@ -113,12 +113,37 @@ export function agentEnvVarsNotAllowedUserMessage(names: readonly string[], inva
  * stays out; anywhere else only as "its Pi agent folder".
  */
 export function displayHostDir(dir: string, home: string = os.homedir()): string {
-  if (!home) return "its Pi agent folder";
-  const relative = path.relative(home, dir);
-  const outside = relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
-  if (relative && !outside) return `~/${relative.split(path.sep).join("/")}`;
-  return "its Pi agent folder";
+  return displayHostPath(dir, "its Pi agent folder", home);
 }
+
+/**
+ * #proj-runtime:#118: a runtime's process that could not be started because
+ * its CLI is not on this Computer (a spawn of `command` by name that failed
+ * with ENOENT, and the name is on no directory of the spawn's PATH): what is
+ * missing and how to get it there, instead of "Crashed (exit code -2)".
+ */
+export function missingRuntimeCliText(runtimeId: string, command: string): string {
+  const label = getRuntimeDisplayName(runtimeId) || "This runtime";
+  const subject = /\bCLI$/.test(label) ? `The ${label}` : label;
+  const hint = RUNTIME_CLI_INSTALL_COMMANDS[runtimeId];
+  const install = hint ? `Install it (\`${hint}\`)` : "Install it";
+  // "Restart on this Computer's page in Raft": the action cursorSdkText.ts names (RESTART_ACTION).
+  return `${subject} isn't installed on this Computer: Raft couldn't find \`${command}\` on the PATH it starts agents with. ${install}, check that \`${command}\` runs in a new terminal, then use Restart on this Computer's page in Raft so it picks up the new PATH.`;
+}
+
+/**
+ * The command that installs a runtime's agent CLI on macOS or Linux, for
+ * missingRuntimeCliText. The same commands the web shows (web
+ * components/machine/runtimeInstallCommands.ts RUNTIME_INSTALL_COMMANDS),
+ * plus Cursor's documented installer for `cursor-agent`. A runtime without
+ * one gets no command.
+ */
+const RUNTIME_CLI_INSTALL_COMMANDS: Readonly<Record<string, string>> = {
+  claude: "npm install -g @anthropic-ai/claude-code",
+  codex: "npm install -g @openai/codex",
+  dsh: "npm install -g @deepseek-ai/dsh",
+  cursor: "curl https://cursor.com/install -fsS | bash",
+};
 
 /**
  * Map a launch failure to a stable reason + a user message. Raw detail stays
@@ -267,6 +292,15 @@ function classifySpawnFailureByCode(error: unknown): SpawnFailureClassification 
       // Reported by the daemon itself (`startTimeoutClassification`, a
       // reconciler step 12 hand-off), never thrown; an error carrying the
       // code keeps its own message.
+      return { reason, detail, userMessage: detail };
+    case "runtime_install_pending":
+      // #116: an OarOnlyStartError carries it (the OAR host's failHere for a
+      // Cursor SDK session while its SDK is installed), classified above;
+      // never thrown on its own.
+      return { reason, detail, userMessage: detail };
+    case "runtime_signed_out":
+      // #proj-runtime:#118: likewise only an OarOnlyStartError carries it (the
+      // OAR host's failHere for Cursor signed out with no Cursor CLI).
       return { reason, detail, userMessage: detail };
     case "provider_connection_materialization_failed":
       // Saved provider connections are removed: this daemon no longer throws

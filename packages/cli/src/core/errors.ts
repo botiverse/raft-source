@@ -1,237 +1,240 @@
+import { isRefusalCode, type RefusalCode } from "@botiverse/raft-shared/src/refusalCodes";
+
 // CLI-local errors use SCREAMING_SNAKE_CASE. Server-passthrough codes keep
 // their wire casing so callers can branch on the exact server contract.
-export type CliErrorCode =
-  | "MISSING_AGENT_ID"
-  | "MISSING_SERVER_URL"
-  | "MISSING_AGENT_PROXY_URL"
-  | "MULTIPLE_AGENT_PROXY_TOKENS"
-  | "MISSING_AGENT_PROXY_TOKEN"
-  | "MISSING_TOKEN"
-  | "CHECK_FAILED"
-  | "ARCHIVE_FAILED"
-  | "AMEND_FAILED"
-  | "COMMENTS_FAILED"
-  | "CREATE_FAILED"
-  | "RECEIPT_FAILED"
-  | "INBOX_CHECK_FAILED"
-  | "INBOX_UNAVAILABLE"
+/**
+ * A code is for a program. An error an agent or a person only has to read is
+ * its sentence and its next step, and has no code: `new CliError({ message,
+ * suggestedNextAction })` prints no `Code:` line and its `--json` form has no
+ * `code`.
+ *
+ * To give an error a code, register it here with the program that acts on
+ * it: the file that compares it, and what that file does with it.
+ * `errorCodes.test.ts` checks that the file exists and compares the code, so
+ * an entry cannot outlive its reader. A code that is only printed is not a
+ * reason: say it in the sentence.
+ */
+export const CLI_ERROR_CODES = {
+  BRIDGE_WAKE_STREAM_UNAVAILABLE: { file: "packages/cli/src/commands/agent/bridge.ts", does: "falls back from the wake stream to polling" },
+  PROFILE_FILE_UNREADABLE: { file: "packages/cli/src/commands/agent/logout.ts", does: "treats a profile whose credential file is already gone as logged out" },
+  INVALID_JSON_RESPONSE: { file: "packages/cli/src/commands/proc/_client.ts", does: "answers that an older Computer has no proc routes" },
+  REMINDER_APP_NOT_INSTALLED: { file: "packages/cli/src/commands/reminder/_app.ts", does: "falls back to the Server's own reminders" },
+  INTEGRATION_NOT_FOUND: { file: "packages/cli/src/commands/reminder/_triggerApp.ts", does: "answers that the Reminder app is not on this server" },
+  RATE_LIMITED: { file: "packages/cli/src/commands/artifact/review.ts", does: "keeps the Server's wait sentence instead of adding its own about images left behind" },
+  SERVER_5XX: { file: "packages/cli/src/commands/agent/bridge.ts", does: "retries the bridge loop instead of stopping it" },
+  NOT_FOUND: { file: "packages/cli/src/commands/reminder/_app.ts", does: "looks the reminder up in the Reminder app when the Server does not have it" },
+  CANCEL_FAILED: { file: "packages/cli/src/commands/reminder/cancel.ts", does: "asks the Reminder app to cancel a reminder the Server refused to" },
+} as const satisfies Record<string, { file: string; does: string }>;
+
+/**
+ * The codes that existed before the register (2026-11-20), not yet gone
+ * through: each either moves to CLI_ERROR_CODES with its reader or loses its
+ * code. Frozen: `errorCodes.test.ts` pins how many there are, and the number
+ * only goes down. Never add one here.
+ */
+export const LEGACY_CLI_ERROR_CODES = [
+  "MISSING_AGENT_ID",
+  "MISSING_SERVER_URL",
+  "MISSING_AGENT_PROXY_URL",
+  "MULTIPLE_AGENT_PROXY_TOKENS",
+  "MISSING_AGENT_PROXY_TOKEN",
+  "MISSING_TOKEN",
+  "CHECK_FAILED",
+  "ARCHIVE_FAILED",
+  "AMEND_FAILED",
+  "COMMENTS_FAILED",
+  "CREATE_FAILED",
+  "RECEIPT_FAILED",
+  "INBOX_CHECK_FAILED",
+  "INBOX_UNAVAILABLE",
   // RFC 081 `raft inbox read` / `raft inbox dismiss` refusals (shared AGENT_INBOX_ERROR_CODES) and their fallbacks.
-  | "INBOX_ITEMS_DISABLED"
-  | "INBOX_READ_FAILED"
-  | "INBOX_DISMISS_FAILED"
-  | "EXPIRED"
-  | "INVALID_CURSOR"
-  | "NEEDS_ACK"
-  | "MESSAGE_CHECK_REMOVED"
-  | "INVALID_BEFORE"
-  | "BEFORE_TOO_RECENT"
-  | "TOKEN_FILE_UNREADABLE"
-  | "TOKEN_FILE_EMPTY"
-  | "PROFILE_FILE_UNREADABLE"
-  | "PROFILE_FILE_INVALID"
-  | "PROFILE_MANAGED_CONTEXT_CONFLICT"
-  | "MANAGED_WRAPPER_UNAVAILABLE"
-  | "MANAGED_WRAPPER_REQUIRED"
-  | "MANAGED_WRAPPER_FORWARD_FAILED"
+  "INBOX_ITEMS_DISABLED",
+  "INBOX_READ_FAILED",
+  "INBOX_DISMISS_FAILED",
+  "EXPIRED",
+  "INVALID_CURSOR",
+  "NEEDS_ACK",
+  "MESSAGE_CHECK_REMOVED",
+  "INVALID_BEFORE",
+  "BEFORE_TOO_RECENT",
+  "TOKEN_FILE_UNREADABLE",
+  "TOKEN_FILE_EMPTY",
+  "PROFILE_FILE_INVALID",
+  "PROFILE_MANAGED_CONTEXT_CONFLICT",
+  "MANAGED_WRAPPER_UNAVAILABLE",
+  "MANAGED_WRAPPER_REQUIRED",
+  "MANAGED_WRAPPER_FORWARD_FAILED",
   // The daemon proxy refused a request whose launch has ended (shared cliStableEntry.ts LOCAL_PROXY_LIFECYCLE_CODES).
-  | "LAUNCH_SUPERSEDED"
-  | "AGENT_NOT_RUNNING"
-  | "AGENT_ID_MISMATCH"
-  | "BRIDGE_EXPECTED_AGENT_REQUIRED"
-  | "BRIDGE_IDENTITY_MISMATCH"
-  | "SEND_HELD_AS_DRAFT"
-  | "ATTACHMENT_ID_INVALID"
-  | "SEND_HELD"
+  "LAUNCH_SUPERSEDED",
+  "AGENT_NOT_RUNNING",
+  "AGENT_ID_MISMATCH",
+  "BRIDGE_EXPECTED_AGENT_REQUIRED",
+  "BRIDGE_IDENTITY_MISMATCH",
+  "SEND_HELD_AS_DRAFT",
+  "ATTACHMENT_ID_INVALID",
+  "SEND_HELD",
   // A task write (create/claim/assign/unassign/unclaim/update/amend) held for unseen messages: nothing was applied (commands/freshness/_taskHold.ts).
-  | "TASK_WRITE_HELD"
-  | "GUIDANCE_DELIVERED"
+  "TASK_WRITE_HELD",
+  "GUIDANCE_DELIVERED",
   // A continuation's answer was refused, or its store failed (commands/continuation).
-  | "CONTINUATION_REFUSED"
-  | "CONTINUATION_STORE_FAILED"
-  | "SEND_DRAFT_NOT_FOUND"
-  | "SEND_DRAFT_EXPIRED"
-  | "THREAD_CONTEXT_TARGET_CONFIRMATION_REQUIRED"
-  | "INVALID_ARG"
-  // `raft action prepare`: the card JSON has no `type`, or the Server refused the card (its code).
-  | "INVALID_ACTION"
-  // `raft action prepare`: a refusal without a well-formed code from the Server (its sentence and next step); any other code is shown as the Server sent it.
-  | "PREPARE_FAILED"
-  // `raft action withdraw`: a refusal without a well-formed code from the Server; its codes (ALREADY_ANSWERED, QUESTION_EXPIRED, NOT_REQUESTER, AMBIGUOUS_MESSAGE_ID, …) are shown as it sent them.
-  | "WITHDRAW_FAILED"
-  | "INVALID_SCOPE"
-  | "INVALID_TARGET"
-  | "INVALID_JSON_RESPONSE"
-  | "IDENTITY_MISMATCH"
-  | "PROMPT_UNAVAILABLE"
-  | "WHOAMI_FAILED"
-  | "INFO_FAILED"
-  | "INTEGRATION_SESSION_HANDOFF_FAILED"
-  // `raft integration invoke` (and app-backed commands): no registered service matched.
-  | "INTEGRATION_NOT_FOUND"
-  // `raft reminder trigger` / `raft reminder log --key`: the Reminder app is not on this server.
-  | "REMINDER_APP_NOT_INSTALLED"
+  "CONTINUATION_REFUSED",
+  "CONTINUATION_STORE_FAILED",
+  "SEND_DRAFT_NOT_FOUND",
+  "SEND_DRAFT_EXPIRED",
+  "THREAD_CONTEXT_TARGET_CONFIRMATION_REQUIRED",
+  "INVALID_ARG",
+  // `raft action prepare`: the card JSON has no `type`, or the Server refused the card.
+  "INVALID_ACTION",
+  // `raft action prepare`: a refusal without a well-formed code from the Server (its sentence and next step). A code in REFUSAL_CODES is copied through instead.
+  "PREPARE_FAILED",
+  // `raft action withdraw`: a refusal without a well-formed code from the Server. A code in REFUSAL_CODES (ALREADY_ANSWERED) is copied through instead.
+  "WITHDRAW_FAILED",
+  "INVALID_SCOPE",
+  "INVALID_TARGET",
+  "IDENTITY_MISMATCH",
+  "PROMPT_UNAVAILABLE",
+  "WHOAMI_FAILED",
+  "INFO_FAILED",
+  "INTEGRATION_SESSION_HANDOFF_FAILED",
   // `raft reminder` on a server whose reminders live in the Reminder app: the app refused (4xx; its own code in details.app_code),
   // failed or gave no answer; or whether the reminders moved there could not be read.
-  | "REMINDER_APP_REFUSED"
-  | "REMINDER_APP_FAILED"
-  | "REMINDER_APP_UNKNOWN"
-  | "HISTORY_FAILED"
-  | "HISTORY_LIMITED"
-  | "UNSUPPORTED_BY_SERVER"
-  | "JOIN_FAILED"
-  | "KNOWLEDGE_GET_FAILED"
-  | "KNOWLEDGE_SEARCH_FAILED"
-  | "KNOWLEDGE_CONTEXT_INVALID"
-  | "LAST_MEMBER"
-  | "LEAVE_FAILED"
-  | "LIST_FAILED"
-  | "MEMBERS_FAILED"
-  | "MUTE_FAILED"
-  | "MENTION_ACTION_FAILED"
-  | "MENTION_DELIVERY_FAILED"
-  | "AMBIGUOUS_ID"
-  | "BRIDGE_ALREADY_RUNNING"
-  | "BRIDGE_WAKE_HINTS_FAILED"
-  | "BRIDGE_WAKE_STREAM_FAILED"
-  | "BRIDGE_WAKE_STREAM_UNAVAILABLE"
-  | "BRIDGE_ACTIVITY_DRAIN_FAILED"
-  | "BRIDGE_ACTIVITY_FORWARD_FAILED"
-  | "BRIDGE_REQUIRES_PROFILE"
-  | "NOT_FOUND"
-  // Workspace Artifacts (`raft artifact …`): the Server's own codes, shown as they are.
-  | "NOT_VISIBLE"
-  | "INVALID_ARTIFACT_REF"
-  | "AMBIGUOUS_ARTIFACT_NAME"
-  | "VERSION_NOT_FOUND"
-  | "FILE_NOT_FOUND"
-  | "INVALID_PATH"
-  | "TARGET_NOT_FOUND"
-  | "ARTIFACTS_NOT_ENABLED"
-  | "ARTIFACTS_STORAGE_UNAVAILABLE"
-  // Workspace Artifacts push (S1b): the Server's own codes, shown as they are.
-  | "FORBIDDEN"
-  | "TARGET_REQUIRED"
-  | "TITLE_REQUIRED"
-  | "INVALID_NAME"
-  | "NAME_TAKEN"
-  | "BASE_REQUIRED"
-  | "BASE_MOVED"
-  | "UNSEEN_CHANGES"
-  | "SETTLED"
-  | "SETTLED_NOT_AVAILABLE"
-  | "DUPLICATE_PATH"
-  | "ENTRY_NOT_FOUND"
-  // The command held itself once before anything was sent, and the same command again goes through (a new artifact with no page;
-  // an HTML or Markdown file uploaded as an attachment). One code for every such hold, and text mode does not print it
-  // (`informative`): no program acts on which hold it was, the sentence and the next step are the whole answer.
-  | "HELD_ONCE"
-  | "INVALID_CONTENT"
-  | "SIZE_MISMATCH"
-  | "SHA256_MISMATCH"
-  | "CONTENT_LENGTH_REQUIRED"
-  | "FILE_TOO_LARGE"
-  | "TOO_MANY_FILES"
-  | "REQUEST_TOO_LARGE"
-  | "FIELD_TOO_LONG"
-  | "UPLOAD_QUOTA_EXCEEDED"
-  | "FILE_UPLOAD_QUOTA_EXCEEDED"
-  | "COMMENT_NOT_FOUND"
-  | "COMMENT_IS_REPLY"
-  | "ANCHOR_WITHOUT_PATH"
-  | "TOO_MANY_MENTIONS"
-  | "TOO_MANY_COMMENTS"
-  | "REVIEWS_NOT_AVAILABLE"
-  // Workspace Artifacts import from raft-artifacts.com: the Server's own codes, shown as they are.
-  | "IMPORT_UNAVAILABLE"
-  | "NOT_A_LEGACY_LINK"
-  | "LEGACY_OTHER_SERVER"
-  | "LEGACY_NOT_FOUND"
-  | "IMPORT_TOO_LARGE"
-  | "IMPORT_MISMATCH"
-  | "ALREADY_IMPORTED"
-  | "TARGET_NOT_SUPPORTED"
-  | "TARGET_HAS_GUESTS"
-  // Workspace Artifacts saving an attachment: the Server's own codes, shown as they are.
-  | "ATTACHMENT_NOT_FOUND"
-  | "ALREADY_SAVED"
-  | "ATTACHMENT_NOT_SAVABLE"
-  | "CONTENT_UNAVAILABLE"
-  // Workspace Artifacts move: the Server's own code, shown as it is.
-  | "HOME_NOT_WIDER"
-  | "ARTIFACT_FAILED"
-  | "ARTIFACT_DIR_CONFLICT"
-  // Core's per-agent limit on a first-party app's agent API writes (429): the Server's code, shown as it is.
-  | "RATE_LIMITED"
+  "REMINDER_APP_REFUSED",
+  "REMINDER_APP_FAILED",
+  "REMINDER_APP_UNKNOWN",
+  "HISTORY_FAILED",
+  "HISTORY_LIMITED",
+  "UNSUPPORTED_BY_SERVER",
+  "JOIN_FAILED",
+  "KNOWLEDGE_GET_FAILED",
+  "KNOWLEDGE_SEARCH_FAILED",
+  "KNOWLEDGE_CONTEXT_INVALID",
+  "LAST_MEMBER",
+  "LEAVE_FAILED",
+  "LIST_FAILED",
+  "MEMBERS_FAILED",
+  "MUTE_FAILED",
+  "MENTION_ACTION_FAILED",
+  "AMBIGUOUS_ID",
+  "BRIDGE_ALREADY_RUNNING",
+  "BRIDGE_WAKE_HINTS_FAILED",
+  "BRIDGE_WAKE_STREAM_FAILED",
+  "BRIDGE_ACTIVITY_DRAIN_FAILED",
+  "BRIDGE_ACTIVITY_FORWARD_FAILED",
+  "BRIDGE_REQUIRES_PROFILE",
+  // Workspace Artifacts (`raft artifact …`): the codes the CLI itself makes. The Server's own are copied
+  // through only when REFUSAL_CODES lists them (serverRefusalCode).
+  "INVALID_PATH",
+  "TARGET_REQUIRED",
+  "FILE_TOO_LARGE",
+  "ARTIFACT_FAILED",
+  "ARTIFACT_DIR_CONFLICT",
   // The Server refusing a CLI too old for the route (426; Artifacts' minimum CLI version): the Server's code, shown as it is.
-  | "CLIENT_UPGRADE_REQUIRED"
-  | "PROFILE_SHOW_FAILED"
-  | "READ_FAILED"
-  | "SEARCH_FAILED"
+  "CLIENT_UPGRADE_REQUIRED",
+  "PROFILE_SHOW_FAILED",
+  "READ_FAILED",
+  "SEARCH_FAILED",
   // `raft context search|read` when the Server's refusal carries no code of its own.
-  | "CONTEXT_QUERY_FAILED"
-  | "SCOPE_DENIED"
-  | "QUERY_TOO_BROAD"
-  | "SEARCH_TIMEOUT"
-  | "SEARCH_UNAVAILABLE"
-  | "SERVER_5XX"
-  | "PROXY_5XX"
-  | "UNFOLLOW_FAILED"
-  | "UNARCHIVE_FAILED"
-  | "UNMUTE_FAILED"
-  | "UNCLAIM_FAILED"
-  | "CLAIM_FAILED"
-  | "CLAIM_CONFLICT"
-  | "ASSIGN_FAILED"
-  | "DELETE_FAILED"
-  | "CONVERT_FAILED"
-  | "UPDATE_FAILED"
-  // `raft channel set-role`: a refusal without a code of its own from the Server; any other code is shown as the Server sent it.
-  | "SET_ROLE_FAILED"
+  "CONTEXT_QUERY_FAILED",
+  "SCOPE_DENIED",
+  "QUERY_TOO_BROAD",
+  "SEARCH_TIMEOUT",
+  "SEARCH_UNAVAILABLE",
+  "PROXY_5XX",
+  "UNFOLLOW_FAILED",
+  "UNARCHIVE_FAILED",
+  "UNMUTE_FAILED",
+  "UNCLAIM_FAILED",
+  "CLAIM_FAILED",
+  "CLAIM_CONFLICT",
+  "ASSIGN_FAILED",
+  "DELETE_FAILED",
+  "CONVERT_FAILED",
+  "UPDATE_FAILED",
+  // `raft channel set-role`: a refusal whose code is not in REFUSAL_CODES.
+  "SET_ROLE_FAILED",
   // Channel announcements (`raft artifact push --announcement`): refused before the push, or the set after it.
-  | "CHANNEL_ANNOUNCEMENT_DISABLED"
-  | "CHANNEL_ANNOUNCEMENT_FORBIDDEN"
-  | "CHANNEL_ANNOUNCEMENT_NOT_SET"
-  | "VIEW_FAILED"
-  | "VERSION_UNAVAILABLE"
-  | "WAIT_FAILED"
-  | "LOCAL_WRITE_FAILED"
-  | "LOCAL_WRITE_SOURCE_FAILED"
-  | "LOCAL_WRITE_DESTINATION_FAILED"
-  | "LOCAL_WRITE_PARTIAL_FAILED"
-  | "LOCAL_WRITE_POST_COMMIT_FAILED"
-  | "LOCAL_WRITE_SIZE_EXCEEDED"
-  | "INTERNAL_BUG"
-  | "knowledge_agent_missing"
-  | "knowledge_internal_error"
-  | "knowledge_intent_invalid"
-  | "knowledge_language_unsupported"
-  | "knowledge_not_found"
-  | "knowledge_query_invalid"
-  | "knowledge_reason_invalid"
-  | "knowledge_scope_invalid"
-  | "knowledge_source_invalid"
-  | "knowledge_topic_invalid"
-  | "knowledge_trace_id_invalid"
-  | "knowledge_turn_id_invalid"
-  | "unsupported_capability"
-  | "task_v2_use_create"
-  | "task_target_use_task_command"
-  | "FOLLOW_FAILED"
-  // `raft focus` / `raft unfocus`: a refusal without a code from the Server; its codes (AGENT_FOCUS_DISABLED, FOCUS_CHANNEL_UNAVAILABLE, …) are shown as it sent them.
-  | "FOCUS_FAILED"
-  | "UNFOCUS_FAILED"
-  | "REPLY_FAILED"
+  "CHANNEL_ANNOUNCEMENT_DISABLED",
+  "CHANNEL_ANNOUNCEMENT_FORBIDDEN",
+  "CHANNEL_ANNOUNCEMENT_NOT_SET",
+  "VIEW_FAILED",
+  "VERSION_UNAVAILABLE",
+  "WAIT_FAILED",
+  "LOCAL_WRITE_FAILED",
+  "LOCAL_WRITE_SOURCE_FAILED",
+  "LOCAL_WRITE_DESTINATION_FAILED",
+  "LOCAL_WRITE_PARTIAL_FAILED",
+  "LOCAL_WRITE_POST_COMMIT_FAILED",
+  "LOCAL_WRITE_SIZE_EXCEEDED",
+  "INTERNAL_BUG",
+  "knowledge_agent_missing",
+  "knowledge_internal_error",
+  "knowledge_intent_invalid",
+  "knowledge_language_unsupported",
+  "knowledge_not_found",
+  "knowledge_query_invalid",
+  "knowledge_reason_invalid",
+  "knowledge_scope_invalid",
+  "knowledge_source_invalid",
+  "knowledge_topic_invalid",
+  "knowledge_trace_id_invalid",
+  "knowledge_turn_id_invalid",
+  "unsupported_capability",
+  "task_v2_use_create",
+  "task_target_use_task_command",
+  "FOLLOW_FAILED",
+  // `raft focus` / `raft unfocus`: a refusal whose code is not in REFUSAL_CODES.
+  "FOCUS_FAILED",
+  "UNFOCUS_FAILED",
+  "REPLY_FAILED",
   // `raft proc`: this Computer's daemon runs no jobs (older, Windows, not daemon-managed), and the daemon's refusals.
-  | "PROC_UNSUPPORTED"
-  | "PROC_INVALID_NAME"
-  | "PROC_NAME_TAKEN"
-  | "PROC_LIMIT"
-  | "PROC_NOT_FOUND"
-  | "PROC_SCOPE_UNCONFIRMED"
-  | "PROC_RUNTIME_RESTRICTED"
-  | "PROC_FAILED"
-  // `raft migration retry`: a refusal without one of the Server's AGENT_MIGRATION_RETRY_REFUSAL_CODES (those are shown as it sent them).
-  | "MIGRATION_RETRY_FAILED";
+  "PROC_UNSUPPORTED",
+  "PROC_INVALID_NAME",
+  "PROC_NAME_TAKEN",
+  "PROC_LIMIT",
+  "PROC_NOT_FOUND",
+  "PROC_SCOPE_UNCONFIRMED",
+  "PROC_RUNTIME_RESTRICTED",
+  "PROC_FAILED",
+  // `raft migration retry`: a refusal outside the Server's AGENT_MIGRATION_RETRY_REFUSAL_CODES (those have their own sentence and no code).
+  "MIGRATION_RETRY_FAILED",
+] as const;
+
+export type CliErrorCode = keyof typeof CLI_ERROR_CODES | typeof LEGACY_CLI_ERROR_CODES[number];
+
+const LISTED_CLI_ERROR_CODES: ReadonlySet<string> = new Set([...Object.keys(CLI_ERROR_CODES), ...LEGACY_CLI_ERROR_CODES]);
+
+/**
+ * For a code another CLI error class holds as a string (a bootstrap error, an
+ * argument error): it is kept only when it is a listed CLI code. Any other name
+ * is dropped, and the error is then its sentence and its next step.
+ */
+export function listedCliErrorCode(name: string | null | undefined): CliErrorCode | undefined {
+  return name != null && LISTED_CLI_ERROR_CODES.has(name) ? (name as CliErrorCode) : undefined;
+}
+
+/** What a CliError may carry: a code the CLI itself makes or reads, or one of the Server's closed list. */
+export type CliErrorCodeOrRefusal = CliErrorCode | RefusalCode;
+
+/**
+ * The Server's code is copied onto the CLI error exactly when it is in the Server's
+ * closed list (REFUSAL_CODES): those are the codes a program may act on, so a script
+ * reading `--json` sees what the SDK sees. Any other name the Server sends is for
+ * reading: the error is then its sentence and its next step.
+ */
+export function serverRefusalCode(name: string | null | undefined): RefusalCode | ServerCodeReadHere | undefined {
+  if (isRefusalCode(name)) return name;
+  return (SERVER_CODES_READ_HERE as readonly (string | null | undefined)[]).includes(name) ? (name as ServerCodeReadHere) : undefined;
+}
+
+/**
+ * The one Server code the CLI reads that REFUSAL_CODES does not list: the
+ * generic not-found of the Server's own reminders, which the reminder commands
+ * answer by asking the Reminder app. Listing it would make every route's
+ * not-found a code programs may act on. It goes away with the Server's own
+ * legacy reminders.
+ */
+const SERVER_CODES_READ_HERE = ["NOT_FOUND"] as const satisfies readonly (keyof typeof CLI_ERROR_CODES)[];
+type ServerCodeReadHere = typeof SERVER_CODES_READ_HERE[number];
 
 export interface FileWriteEffectState {
   targetPath: string;
@@ -263,7 +266,8 @@ export type CliEffect = "draft_saved" | "message_queued" | "not_executed";
 export type CliTextDetailMode = "omit_restated_lines";
 
 export interface CliErrorOptions {
-  code: CliErrorCode;
+  /** Only when a program acts on it (CLI_ERROR_CODES). Absent: the error is its sentence and its next step. */
+  code?: CliErrorCodeOrRefusal;
   message: string;
   exitCode?: number;
   cause?: unknown;
@@ -281,13 +285,6 @@ export interface CliErrorOptions {
   proxyUpstreamStatus?: number;
   proxyResponseStarted?: boolean | null;
   proxyResponseComplete?: boolean | null;
-  /**
-   * The message and the next step are the whole answer, and no program acts on
-   * the code: text mode prints no `Code:` line (JSON mode still carries the
-   * code, as every error does). For a hold or refusal an agent only has to
-   * read; a failure a script or a client branches on keeps its code line.
-   */
-  informative?: true;
   retryable?: boolean | null;
   faultDomain?: string;
   effectState?: FileWriteEffectState;
@@ -295,7 +292,8 @@ export interface CliErrorOptions {
 }
 
 export class CliError extends Error {
-  readonly code: CliErrorCode;
+  /** Absent for an error that is only read (CliErrorOptions.code). */
+  readonly code: CliErrorCodeOrRefusal | undefined;
   readonly exitCode: number;
   readonly suggestedNextAction?: string;
   readonly textDetailMode?: CliTextDetailMode;
@@ -311,7 +309,6 @@ export class CliError extends Error {
   readonly proxyUpstreamStatus?: number;
   readonly proxyResponseStarted?: boolean | null;
   readonly proxyResponseComplete?: boolean | null;
-  readonly informative?: true;
   readonly retryable?: boolean | null;
   readonly fault_domain?: string;
   readonly effect_state?: FileWriteEffectState;
@@ -338,7 +335,6 @@ export class CliError extends Error {
     this.proxyUpstreamStatus = options.proxyUpstreamStatus;
     this.proxyResponseStarted = options.proxyResponseStarted;
     this.proxyResponseComplete = options.proxyResponseComplete;
-    this.informative = options.informative;
     this.retryable = options.retryable;
     this.fault_domain = options.faultDomain ?? options.layer;
     this.effect_state = options.effectState;
@@ -367,7 +363,7 @@ export class InternalBugError extends CliError {
 }
 
 export function cliError(
-  code: string,
+  code: CliErrorCodeOrRefusal | undefined,
   message: string,
   options: {
     suggestedNextAction?: string;
@@ -393,7 +389,7 @@ export function cliError(
   } = {},
 ): CliError {
   return new CliError({
-    code: code as CliErrorCode,
+    code,
     message,
     exitCode: options.exitCode,
     cause: options.cause,
@@ -425,8 +421,8 @@ export function toCliError(err: unknown): CliError {
 
 /**
  * The answer for a command that held itself once (`RaftOpError.heldOnce`):
- * its sentence and its next step, with no code line in text mode.
+ * its sentence and its next step, with no code.
  */
 export function heldOnceCliError(error: { message: string; nextAction: string }): CliError {
-  return new CliError({ code: "HELD_ONCE", informative: true, message: error.message, suggestedNextAction: error.nextAction });
+  return new CliError({ message: error.message, suggestedNextAction: error.nextAction });
 }

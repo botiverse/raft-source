@@ -9,7 +9,8 @@ import type { ArtifactFileTarget } from "./artifactSource";
 
 export const SHELL_IMAGE_TYPES: ReadonlySet<string> = new Set(ARTIFACT_INLINE_IMAGE_TYPES);
 
-function mimeOf(type: string): string {
+/** A content type without its parameters, lower case. */
+export function mimeOf(type: string): string {
   return type.split(";")[0]!.trim().toLowerCase();
 }
 

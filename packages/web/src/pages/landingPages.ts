@@ -50,11 +50,16 @@ export const loadSocialAuthCallbackPage = sharedModule(() => import("../componen
 // in, the step's loader is settled too, so a password sign-in's second step
 // opens without the loading line.
 export const loadPendingSecondFactorSignInStep = sharedModule(() => import("../components/auth/SignInPage").then((module) => ({ default: module.PendingSecondFactorSignInStep })));
+export const loadPendingDesktopSocialConsentStep = sharedModule(() => import("../components/auth/SignInPage").then((module) => ({ default: module.PendingDesktopSocialConsentStep })));
 export const loadSignInPage = sharedModule(() => import("../components/auth/SignInPage").then((module) => {
   void loadPendingSecondFactorSignInStep().catch(() => {});
   return { default: module.SignInPage };
 }));
 export const loadSsoAuthCallbackPage = sharedModule(() => import("../components/auth/SsoAuthCallbackPage").then((module) => ({ default: module.SsoAuthCallbackPage })));
+// The Public Server page: a server's address for someone who is not its member (a signed-out visitor,
+// or a signed-in one the server list does not name). A signed-in first screen never draws it.
+export const loadPublicServerPage = sharedModule(() => import("./PublicServerPage"));
+export const loadServerSelector = sharedModule(() => import("../components/auth/ServerSelector"));
 
 const ROUTES: ReadonlyArray<readonly [string, () => Promise<unknown>]> = [
   ["/login-with-raft/setup", loadHumanLoginSetupPage],
@@ -121,6 +126,25 @@ export function isPublicServerPath(pathname: string): boolean {
 
 /** The query parameters that open a landing page rather than sign-in (PARAMS, and an auth callback's): the boot script mirrors them. */
 export const LANDING_QUERY_PARAMS: readonly string[] = [...new Set([...PARAMS.map(([name]) => name), "auth_callback"])];
+
+/**
+ * Whether this load starts the Public Server page's code before it renders:
+ * with no stored session at a server's address (and none of the landing
+ * pages' query parameters, whose page App.tsx draws first). It is that
+ * visitor's first screen, so its code is asked for beside the first requests,
+ * not once the app has rendered. With a stored session the address is almost
+ * always a member's own server: the page loads if App.tsx comes to render it.
+ */
+export function startsPublicServerPageEarly(location: Pick<Location, "pathname" | "search">, hasStoredSession: boolean): boolean {
+  if (hasStoredSession || !isPublicServerPath(location.pathname)) return false;
+  const params = new URLSearchParams(location.search);
+  return !LANDING_QUERY_PARAMS.some((name) => params.has(name));
+}
+
+/** main.tsx: at boot, and when `/auth/me` answers that the stored session is gone (a failed start is retried when the page renders). */
+export function preloadPublicServerPageEarly(location: Pick<Location, "pathname" | "search">, hasStoredSession: boolean): void {
+  if (startsPublicServerPageEarly(location, hasStoredSession)) void loadPublicServerPage().catch(() => {});
+}
 
 /** The addresses whose page, signed out, is the sign-in page: the root (and `/login`). The boot script mirrors it. */
 export const SIGN_IN_PATHS: readonly string[] = ["/", "/login"];

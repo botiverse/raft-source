@@ -1,6 +1,10 @@
 import Ajv2020, { type ErrorObject, type ValidateFunction } from "ajv/dist/2020.js";
 import safeRegex from "safe-regex2";
 
+import { foldAgentOneLineText } from "@botiverse/raft-shared/src/agentCliSurface";
+
+import { ACTION_RESULT_CHILD_ENV, normalizeActionResult, type ActionResultKind } from "./childEnvContract";
+
 export const AGENT_MANIFEST_SCHEMA_V1 = "slock-agent-manifest.v1";
 export const RAFT_AGENT_MANIFEST_SCHEMA_V1 = "raft-agent-manifest.v1";
 
@@ -85,6 +89,8 @@ export type AgentManifestActionV1 = {
         action: string;
         input: Record<string, AgentManifestReadbackBindingV1>;
       };
+  /** `child_env`: the answer is env for a child process; only `raft integration exec` runs it. Any other kind: no command runs it (childEnvContract.ts). */
+  result?: ActionResultKind;
 };
 
 export type AgentManifestV1 = {
@@ -212,7 +218,8 @@ function requireEndpointPath(value: unknown, field: string): string {
   if (!endpointPath.startsWith("/") || endpointPath.startsWith("//")) {
     throw new Error(`${field} must be a relative service path`);
   }
-  if (/[\u0000-\u001f\u007f\\]/.test(endpointPath)) {
+  // C0, DEL, C1 (NEL is U+0085) and the Unicode line and paragraph separators.
+  if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029\\]/.test(endpointPath)) {
     throw new Error(`${field} must not contain control characters or backslashes`);
   }
   const staticPath = endpointPath.replace(/\{[A-Za-z][A-Za-z0-9_]*\}/g, "placeholder");
@@ -676,6 +683,7 @@ function normalizeAction(value: unknown, index: number): AgentManifestActionV1 {
       "idempotency",
       "readback",
       "rollback",
+      "result",
     ]),
     field,
   );
@@ -701,6 +709,15 @@ function normalizeAction(value: unknown, index: number): AgentManifestActionV1 {
     readback: normalizeReadback(value.readback, `${field}.readback`),
     rollback: normalizeRollback(value.rollback, `${field}.rollback`),
   };
+  const result = normalizeActionResult(value.result, `${field}.result`);
+  if (result) {
+    // A readback action is called with fields of this answer, and its failure
+    // quotes the answer: neither may carry credentials meant only for a child.
+    if (result === ACTION_RESULT_CHILD_ENV && action.readback.mode === "action") {
+      throw new Error(`${field}.result child_env cannot be combined with readback.mode action`);
+    }
+    action.result = result;
+  }
   if (action.endpoint.method === "GET" && effect !== "read") {
     throw new Error(`${field}.effect must be read for GET actions`);
   }
@@ -732,6 +749,10 @@ function assertActionReferences(actions: AgentManifestActionV1[]): void {
       const target = actionByName.get(action.readback.action);
       if (!target || target.effect !== "read" || target.name === action.name) {
         throw new Error(`action ${action.name} readback must reference another declared read action`);
+      }
+      if (target.result === ACTION_RESULT_CHILD_ENV) {
+        // A readback answer is compared and quoted in errors: never a child_env one.
+        throw new Error(`action ${action.name} readback must not reference the child_env action ${target.name}`);
       }
       readbackEdges.set(action.name, target.name);
       assertBindingTargets(action.readback.input, target, `action ${action.name} readback.input`);
@@ -782,7 +803,21 @@ function assertAcyclic(edges: Map<string, string>, label: string): void {
   }
 }
 
+/**
+ * A validation message names where the manifest is wrong, and that place can
+ * be a key the App wrote (an unknown field, a schema property, a `required`
+ * item): the message is kept to one line before it leaves this module.
+ */
 export function validateAgentManifestV1(value: unknown): AgentManifestV1 {
+  try {
+    return validateManifestV1(value);
+  } catch (error) {
+    if (error instanceof Error) error.message = foldAgentOneLineText(error.message);
+    throw error;
+  }
+}
+
+function validateManifestV1(value: unknown): AgentManifestV1 {
   if (!isRecord(value)) throw new Error("manifest must be a JSON object");
   assertKnownFields(
     value,

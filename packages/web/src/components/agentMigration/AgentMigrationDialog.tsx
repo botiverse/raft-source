@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, MouseEvent as ReactMouseEvent } from "react";
 import { useIntl } from "react-intl";
 import { getRuntimeDisplayName } from "@botiverse/raft-shared";
@@ -17,6 +17,8 @@ import {
 } from "@botiverse/raft-ui";
 import { Link } from "react-router-dom";
 import api from "../../api/client";
+import { trackAgentMigrationDialogClosed, trackAgentMigrationDialogOpened } from "../../analytics/agentMigrationDialog";
+import type { AgentMigrationDialogEntry, AgentMigrationDialogOutcome, AgentMigrationDialogSession } from "../../analytics/agentMigrationDialog";
 import { useServerStore } from "../../store/serverStore";
 import { useAuthStore } from "../../store/authStore";
 import { useServerPermissions } from "../../hooks/useServerPermissions";
@@ -32,6 +34,8 @@ import { orderMachinesLikeSidebar } from "../layout/sidebarMachineOrder";
 import { HostedModelChoice, hostedModelPickerShown, initialHostedModel, useHostedRuntimeModels } from "../agent/HostedModelChoice";
 import { isMigrationProPlanRequiredError } from "./billing";
 import type { MigrationErrorPresentation } from "./errors";
+import { parseMigrationTargetRuntimeNotReady } from "./errors";
+import { showToast } from "../toastBridge";
 import { migrationStartErrorPresentation, migrationTargetLabel } from "./presentation";
 import { MigrationErrorContent } from "./MigrationErrorContent";
 import { DialogActions, DialogCommit, NarrowDialogContent } from "../ui/NarrowDialog";
@@ -39,6 +43,8 @@ import { TargetComputerDetails } from "./TargetComputerDetails";
 import type { TargetComputerUsageDetails } from "./TargetComputerDetails";
 import { targetComputerInfoLine } from "./targetComputerInfo";
 import { TargetComputerList } from "./TargetComputerList";
+import { LeaveOutPicker } from "./LeaveOutPicker";
+import type { LeaveOutCandidate } from "./leaveOut";
 import type { TargetOption } from "./TargetComputerList";
 import { useLocalComputerIdentity } from "../machine/localComputer/localComputerStore";
 import { correlateSelfMachine } from "../machine/localComputer/localComputerLogic";
@@ -53,6 +59,8 @@ export interface MigrationStartResponse {
   /** `placed_without_source`: the agent had no Computer and is now on the target. */
   outcome?: "placed_without_source";
   deadlines?: Record<string, string>;
+  /** #proj-raft-computer:#135: the target's preflight answer, when it was asked (a move with a source). */
+  preflight?: { kind: string };
 }
 
 /** A move needs the target online; the server refuses any other (TARGET_COMPUTER_OFFLINE). */
@@ -64,16 +72,20 @@ function isTargetComputerSelectable(machine: Machine): boolean {
 const HOSTED_TARGET_CHOICE = "__cloud__";
 
 export function AgentMigrationDialog({
+  entry,
   agent,
   machines,
   sourceMachineId,
   placesWithoutSource: placesWithoutSourceProp = false,
   hostedAvailable = false,
   initialTarget,
+  leaveOutCandidates = null,
   onClose,
   onProRequired,
   onStarted,
 }: {
+  /** What opened it, for its product events (agent_migration_dialog_*). */
+  entry: AgentMigrationDialogEntry;
   agent: Agent;
   machines: Machine[];
   sourceMachineId: string | null;
@@ -83,6 +95,11 @@ export function AgentMigrationDialog({
   hostedAvailable?: boolean;
   /** Preselected target computer (Try Again after a failure); ignored when it is not offered. */
   initialTarget?: string | null;
+  /**
+   * The last move from this source was over the size limit: offer "Leave out
+   * this time" with these paths (migrationLeaveOutCandidates). Null: not offered.
+   */
+  leaveOutCandidates?: readonly LeaveOutCandidate[] | null;
   onClose: () => void;
   onProRequired: () => void;
   onStarted: (result: MigrationStartResponse) => Promise<void>;
@@ -168,6 +185,7 @@ export function AgentMigrationDialog({
       return {
         value: machine.id,
         label: machine.name,
+        ...(machine.description?.trim() ? { description: machine.description.trim() } : {}),
         ...(usage ? { usage } : {}),
         ...(info ? { info } : {}),
         ...(isTargetComputerSelectable(machine) ? {} : { disabled: true }),
@@ -201,7 +219,12 @@ export function AgentMigrationDialog({
     selectableTargetComputers.find((machine) => machine.id === initialTarget)?.id ?? selectableTargetComputers[0]?.id ?? "",
   );
   const [submitting, setSubmitting] = useState(false);
+  // The paths to leave out this time; sent only on a move to another computer.
+  const [leaveOut, setLeaveOut] = useState<string[]>([]);
   const [error, setError] = useState<MigrationErrorPresentation | null>(null);
+  // #proj-raft-computer:#135: the target the server said the agent could not answer on; the
+  // button then reads "Move anyway" for that target, and only a person's click sends the override.
+  const [notReady, setNotReady] = useState<{ targetId: string } | null>(null);
   const hostedSelected = offersHosted
     && (targetComputer === HOSTED_TARGET_CHOICE || selectableTargetComputers.length === 0);
   const selectedTargetComputer = hostedSelected
@@ -223,6 +246,32 @@ export function AgentMigrationDialog({
     ? formatMessage({ id: "agent.migration.hosted.targetName" })
     : machines.find((machine) => machine.id === selectedTargetComputer)?.name;
   const recoveryComputerId = error?.recoveryComputerId;
+  const moveAnyway = !hostedSelected && notReady !== null && notReady.targetId === selectedTargetComputer;
+  const offersLeaveOut = leaveOutCandidates !== null && !hostedSelected && !placesWithoutSource;
+
+  // Product events (agent_migration_dialog_*): every caller opens the dialog by
+  // mounting it (from a click, or a `?move=` link in Delete Account), so being
+  // displayed is the opening: recorded once on mount, the ref keeping a
+  // re-run of the effect (StrictMode) from sending it twice. The close is
+  // recorded by the handlers below, at most once per opening, with the
+  // targets on screen then: at mount the machine list and the caller's cloud
+  // gate (useHostedMigrationAvailable) may not have loaded yet.
+  const eventSession = useRef<AgentMigrationDialogSession | null>(null);
+  useEffect(() => {
+    if (eventSession.current) return;
+    eventSession.current = trackAgentMigrationDialogOpened(entry);
+  }, [entry]);
+  const closeTargetCount = selectableTargetComputers.length;
+  const trackClosed = useCallback((outcome: AgentMigrationDialogOutcome) => {
+    trackAgentMigrationDialogClosed(eventSession.current, outcome, error ? "start_error" : "choose_target", {
+      targetCount: closeTargetCount,
+      cloudOffered: offersHosted,
+    });
+  }, [error, closeTargetCount, offersHosted]);
+  const dismiss = useCallback(() => {
+    trackClosed("dismissed");
+    onClose();
+  }, [trackClosed, onClose]);
 
   const handleTargetComputerChange = useCallback((value: string) => setTargetComputer(value), []);
   const renderTargetDetails = useCallback((option: TargetOption) => {
@@ -249,15 +298,38 @@ export function AgentMigrationDialog({
     setSubmitting(true);
     setError(null);
     try {
+      // `preflight: "v1"`: this dialog reads TARGET_RUNTIME_NOT_READY and offers "Move anyway".
       const { data } = await api.post<MigrationStartResponse>(`/agents/${agent.id}/migrate`, hostedSelected
         ? { target: { kind: "hosted", ...(hostedModel ? { hostedModel } : {}) } }
-        : { targetComputer: selectedTargetComputer });
+        : {
+            targetComputer: selectedTargetComputer,
+            preflight: "v1",
+            ...(moveAnyway ? { preflightOverride: true } : {}),
+            ...(offersLeaveOut && leaveOut.length > 0 ? { leaveOut } : {}),
+          });
+      // The request was accepted: recorded before the caller's follow-up, which may close the dialog or fail.
+      trackClosed(data.outcome === "placed_without_source" ? "placed" : "started");
+      if (data.preflight?.kind === "unverified" && targetComputerName) {
+        // Not a refusal: said, so a silent agent after the move has an explanation.
+        showToast({
+          title: formatMessage({ id: "agent.migration.preflightUnverified" }, {
+            runtime: getRuntimeDisplayName(agent.runtime),
+            computer: targetComputerName,
+          }),
+          type: "info",
+        });
+      }
       await onStarted(data);
     } catch (err: unknown) {
       if (isMigrationProPlanRequiredError(err)) {
+        trackClosed("pro_required");
         onProRequired();
         return;
       }
+      const details = (err as { response?: { data?: { code?: string; details?: unknown } } } | null)?.response?.data;
+      // By the data: details that parse as a target runtime not ready (TARGET_RUNTIME_NOT_READY only names it).
+      const refused = parseMigrationTargetRuntimeNotReady(details?.details);
+      setNotReady(refused && !hostedSelected ? { targetId: selectedTargetComputer } : null);
       setError(migrationStartErrorPresentation(err, formatMessage, {
         sourceComputerName,
         targetComputerName,
@@ -270,14 +342,14 @@ export function AgentMigrationDialog({
   }
 
   const handleOpenChange = useCallback((open: boolean) => {
-    if (!open && !submitting) onClose();
-  }, [onClose, submitting]);
+    if (!open && !submitting) dismiss();
+  }, [dismiss, submitting]);
   // The Computers link navigates in place; a modified click opens it in a new
   // tab and keeps this dialog (and the chosen target) open.
   const closeOnPlainClick = useCallback((event: ReactMouseEvent) => {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-    onClose();
-  }, [onClose]);
+    dismiss();
+  }, [dismiss]);
 
   return (
     <Dialog open onOpenChange={handleOpenChange}>
@@ -329,6 +401,15 @@ export function AgentMigrationDialog({
                 />
               </Field>
             ) : null}
+            {offersLeaveOut && leaveOutCandidates ? (
+              <LeaveOutPicker
+                candidates={leaveOutCandidates}
+                sourceName={source}
+                value={leaveOut}
+                onValueChange={setLeaveOut}
+                disabled={submitting}
+              />
+            ) : null}
             {/* The one choice first; what happens next follows as the dialog's body text. */}
             {hostedSelected ? (
               // Said before starting: the move to the cloud is final once confirmed.
@@ -366,7 +447,7 @@ export function AgentMigrationDialog({
           <DialogActions as={DialogFooter}>
             <Button variant="ghost" size="lg"
               type="button"
-              onClick={onClose}
+              onClick={dismiss}
               disabled={submitting}
             >
               {formatMessage({ id: "agent.detail.cancel" })}
@@ -381,6 +462,8 @@ export function AgentMigrationDialog({
                 >
                   {submitting
                     ? formatMessage({ id: "agent.detail.starting" })
+                    : moveAnyway
+                      ? formatMessage({ id: "agent.migration.moveAnyway" })
                     : error?.recovery === "open_computers_and_retry"
                       ? formatMessage({ id: "agent.migration.error.tryAgain" })
                       : hostedSelected

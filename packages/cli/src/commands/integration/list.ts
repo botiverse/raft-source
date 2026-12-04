@@ -43,7 +43,7 @@ export const integrationListCommand = defineCommand(
     const client = ctx.createApiClient(agentContext);
     const res = await createAgentApiSurfaceClient(client).integrations.list();
     if (!res.ok || !res.data) {
-      throw apiFailureError(res, "INTEGRATION_LIST_FAILED");
+      throw apiFailureError(res, undefined);
     }
 
     if (opts.json) {

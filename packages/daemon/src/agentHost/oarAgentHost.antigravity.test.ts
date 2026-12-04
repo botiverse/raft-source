@@ -106,9 +106,33 @@ test("a model agy no longer confirms fails the start here as an unusable model, 
   }
 });
 
-test("only a gone model with a catalog that does not name it is a model-gone failure (any OAR runtime, e.g. Antigravity or Qoder)", () => {
+// #proj-runtime:#109: an empty catalog (signed out, network issue, or older CLI) is not evidence the model is gone.
+test("an empty agy model catalog falls back instead of failing as model_unsupported", async () => {
+  const emptyCatalog = Object.assign(new Error("Antigravity could not confirm model gemini-4-neon; native model=unreported, thought_level=unreported"), {
+    name: "ModelConfirmationError",
+    requested: "gemini-4-neon",
+    reported: null,
+    catalogSelectorIds: [],
+  });
+  const h = await harness({ deps: { ...antigravityDeps, openSession: async () => { throw emptyCatalog; } } });
+  try {
+    const outcome = await h.host.start(request({ config: antigravityConfig({ model: "gemini-4-neon" }) }));
+    assert.equal(outcome.kind, "fallback");
+    if (outcome.kind !== "fallback") return;
+    assert.equal(outcome.reason, "open_failed:ModelConfirmationError");
+    assert.equal(outcome.failHere, undefined, "falls back to legacy driver rather than blaming the model");
+    assert.equal(outcome.failHereReason, undefined);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("only a gone model with a non-empty catalog that does not name it is a model-gone failure (any OAR runtime, e.g. Antigravity or Qoder)", () => {
   const gone = (details: Record<string, unknown>) => Object.assign(new Error("x"), { name: "ModelConfirmationError", ...details });
-  assert.match(modelConfirmationFailure("antigravity", "m-1", gone({ requested: "m-1", catalogSelectorIds: [] }))!, /listed no models\.$/);
+  // Empty catalog says nothing about the model (signed out, network issue, or older CLI without ACP model options).
+  assert.equal(modelConfirmationFailure("antigravity", "m-1", gone({ requested: "m-1", catalogSelectorIds: [] })), null);
+  assert.equal(modelConfirmationFailure("antigravity", "m-1", gone({ requested: "m-1", catalogSelectorIds: ["", 123] })), null);
+  assert.equal(modelConfirmationFailure("qoder", "ultimate", gone({ requested: "ultimate", catalogSelectorIds: [] })), null);
   // Qoder also populates catalogSelectorIds on ModelConfirmationError (#oar-raft:#50 D8).
   const qoderGone = modelConfirmationFailure("qoder", "old-model", gone({ requested: "old-model", catalogSelectorIds: ["ultimate", "qfmodel"] }));
   assert.ok(qoderGone?.includes('no longer offers the model "old-model"'), String(qoderGone));

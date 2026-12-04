@@ -1,4 +1,5 @@
-import { allModelsUsageAccount, defaultRuntimeUsageAccount, getModelLabel, getRuntimeDisplayName, runtimeConfigModelValue } from "@botiverse/raft-shared";
+import { allModelsUsageAccount, defaultRuntimeUsageAccount, getRuntimeDisplayName, runtimeConfigCodexAccess } from "@botiverse/raft-shared";
+import { getModelLabel, runtimeConfigModelValue } from "@botiverse/raft-shared/src/runtimeConfigEngine";
 import type { ReasoningEffort, RuntimeAccountUsageSnapshot, RuntimeConfig } from "@botiverse/raft-shared";
 import {
   buildRuntimeConfig,
@@ -85,7 +86,7 @@ export interface BulkPlan {
 }
 
 /** Runtimes whose model list does not depend on per-agent provider state. */
-const BULK_UNSUPPORTED_RUNTIMES = new Set(["builtin", "pi", "kimi-sdk"]);
+const BULK_UNSUPPORTED_RUNTIMES = new Set(["builtin", "pi", "pi-sdk", "kimi-sdk"]);
 
 export function isBulkSelectableRuntime(runtime: string): boolean {
   return !BULK_UNSUPPORTED_RUNTIMES.has(runtime);
@@ -167,11 +168,16 @@ export function buildBulkAgentUpdate(agent: BulkPlanAgentInput, target: BulkMode
   // model stays (an effort-only change); another model starts at plain fast.
   const savedTier = keepFast && agent.runtimeConfig?.mode.kind === "fast" ? agent.runtimeConfig.mode.serviceTier : undefined;
   const keepTier = savedTier && runtimeConfigModelValue(agent.runtimeConfig!) === target.model ? savedTier : undefined;
+  // Task #113: a Codex agent staying on Codex keeps how Codex runs for it.
+  const codexAccess = agent.runtime === "codex" && target.runtime === "codex"
+    ? runtimeConfigCodexAccess(agent.runtimeConfig)
+    : undefined;
   const runtimeConfig = buildRuntimeConfig({
     runtime: target.runtime,
     model: target.model,
     customModelMode: false,
     fastMode: keepFast,
+    ...(codexAccess ? { codexAccess } : {}),
     ...(keepTier ? { serviceTier: keepTier } : {}),
     reasoningEffort: target.reasoningEffort,
     envVars,

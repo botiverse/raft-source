@@ -52,6 +52,7 @@ import {
   builtInPresetTypedModelReasons,
   PI_BUILTIN_PROVIDER_CONNECTION_PROBES,
   isBuiltInRuntimeProviderId,
+  isControlledRuntimeEnvKey,
   PI_BUILTIN_PROVIDER_ENV_KEYS,
   RUNTIME_MODELS,
   runtimeConfigToLaunchFields,
@@ -225,18 +226,6 @@ export interface PiSdkEventMappingState {
   responseCancelled: boolean;
   pendingTurnEnd: boolean;
   pendingProviderError: string | null;
-  /** The buffered error is an empty `finish_reason: error` stop right after committed tool results (task #triage:#431). */
-  pendingProviderErrorContinuable: boolean;
-  /** Role of the last message Pi ended, and so persisted, in this session. */
-  lastEndedMessageRole: string | null;
-  /** This daemon turn already continued once past such a stop; a second one surfaces. */
-  providerFinishErrorContinued: boolean;
-  /** Set at agent_settled when the session should continue past such a stop; the driver takes it. */
-  providerFinishErrorContinueRequested: boolean;
-  /** That continuation was requested and its run has not started (no agent_start yet). */
-  providerFinishErrorContinuationAwaitingStart: boolean;
-  /** Set at agent_settled when a second such stop in the turn is surfaced; the driver takes it (trace only). */
-  providerFinishErrorSurfacedSecond: boolean;
   providerErrorOwnedByCompaction: boolean;
   compactionTerminal: boolean;
   /** Counts this session's compactions; pi runs one at a time, so a start's id is its end's. */
@@ -261,12 +250,6 @@ export function createPiSdkEventMappingState(sessionId: string | null = null): P
     responseCancelled: false,
     pendingTurnEnd: false,
     pendingProviderError: null,
-    pendingProviderErrorContinuable: false,
-    lastEndedMessageRole: null,
-    providerFinishErrorContinued: false,
-    providerFinishErrorContinueRequested: false,
-    providerFinishErrorContinuationAwaitingStart: false,
-    providerFinishErrorSurfacedSecond: false,
     providerErrorOwnedByCompaction: false,
     compactionTerminal: false,
     compactionCycle: 0,
@@ -465,6 +448,40 @@ export async function buildPiSpawnEnv(ctx: SpawnContext): Promise<NodeJS.Process
 }
 
 /**
+ * Build the environment passed to Pi's `bash` tool (`createPiCommandTool`).
+ *
+ * When `exposeLaunchEnvToTools === false` (Built-in Pi), Raft scrubs every
+ * Built-in controlled provider/base-URL env key (case-insensitively, whether
+ * generated from the Provider form or inherited from the host) plus any
+ * launch-generated key absent from user-supplied `runtimeConfig.envVars`, while
+ * preserving user-configured Advanced environment variables (e.g.
+ * `DEEPSEEK_TOOL_API_KEY`, `HTTP_PROXY`) so they reach the tool as promised
+ * (#proj-runtime:#100).
+ */
+export function buildPiToolSpawnEnv(
+  spawnEnv: NodeJS.ProcessEnv,
+  runtimeConfig: RuntimeConfig,
+  launchEnvVars: Record<string, string> | null | undefined,
+  exposeLaunchEnvToTools: boolean | undefined,
+): NodeJS.ProcessEnv {
+  const toolSpawnEnv: NodeJS.ProcessEnv = { ...spawnEnv };
+  if (exposeLaunchEnvToTools !== false) return toolSpawnEnv;
+
+  const userKeys = new Set(Object.keys(runtimeConfig.envVars ?? {}));
+  const generatedOnlyKeysUpper = new Set(
+    Object.keys(launchEnvVars ?? {})
+      .filter((key) => !userKeys.has(key))
+      .map((key) => key.toUpperCase()),
+  );
+  for (const key of Object.keys(toolSpawnEnv)) {
+    if (isControlledRuntimeEnvKey("builtin", key) || generatedOnlyKeysUpper.has(key.toUpperCase())) {
+      delete toolSpawnEnv[key];
+    }
+  }
+  return toolSpawnEnv;
+}
+
+/**
  * A provider key goes into an HTTP header (`Authorization: Bearer <key>` or an
  * api-key header). A key with a pasted note or placeholder in it (e.g. Chinese
  * text) otherwise surfaces as Node's opaque "Cannot convert argument to a
@@ -512,7 +529,7 @@ export async function seedPiSessionModelRuntime(
   // reconciles cached/built-in catalog, composition and availability locally. Remote
   // freshness is the caller's separate concern, and we deliberately do not request it here.
   // Passing an options object is no longer possible — AuthOperationOptions is { signal? }.
-  if (runtimeConfig.runtime === "pi" && runtimeConfig.provider?.kind === "pi-builtin") {
+  if ((runtimeConfig.runtime === "pi" || runtimeConfig.runtime === "pi-sdk") && runtimeConfig.provider?.kind === "pi-builtin") {
     await setHeaderSafeRuntimeApiKey(
       modelRuntime,
       runtimeConfig.provider.providerId,
@@ -553,7 +570,7 @@ export function buildPiSessionCreateEnvPatch(
         ...Object.values(BUILTIN_RUNTIME_PROVIDER_ENV_KEYS),
         ...Object.values(BUILTIN_RUNTIME_GATEWAY_PROVIDER_ENV_KEYS),
       ])
-    : runtimeConfig.runtime === "pi" && runtimeConfig.provider?.kind === "pi-builtin"
+    : (runtimeConfig.runtime === "pi" || runtimeConfig.runtime === "pi-sdk") && runtimeConfig.provider?.kind === "pi-builtin"
       ? new Set([PI_BUILTIN_PROVIDER_ENV_KEYS[runtimeConfig.provider.providerId]])
       : new Set<string>();
   if (providerApiKeyEnvNames.size === 0) return envVars;
@@ -1056,6 +1073,32 @@ export function configureBuiltInPresetCustomModel(
 const PRESET_CUSTOM_MODEL_PROVIDER_BEFORE_SHARED_TRANSPORT: BuiltInRuntimeProviderId = "openrouter";
 
 /**
+ * The compat a user-supplied OpenAI-compatible gateway model gets. A gateway is
+ * not necessarily native OpenAI, so an unmatched model keeps portable defaults,
+ * and a matched one (endpoint + id, e.g. Qwen Token Plan) keeps the SDK entry's
+ * metadata. Pi decides the developer role by looking at the provider it is
+ * registered under, and a gateway is registered as `openai`, so for a matched
+ * entry that leaves the role unstated (pi 1.6.0 removed the explicit `false`
+ * from the Qwen entries) this states it from the endpoint: off api.openai.com
+ * the system role, so the payload stays portable.
+ */
+function gatewayCompletionsCompat(
+  baseUrl: string,
+  matchingModel: Model<Api> | undefined,
+): Model<"openai-completions">["compat"] {
+  const inherited = (matchingModel as Model<"openai-completions"> | undefined)?.compat;
+  if (!inherited) return { supportsDeveloperRole: false, supportsStore: false };
+  if (inherited.supportsDeveloperRole !== undefined) return inherited;
+  let openAIHost = false;
+  try {
+    openAIHost = new URL(baseUrl).hostname === "api.openai.com";
+  } catch {
+    openAIHost = false;
+  }
+  return openAIHost ? inherited : { ...inherited, supportsDeveloperRole: false };
+}
+
+/**
  * The compat settings every given catalog model has with the same value: what
  * the provider's transport needs (e.g. `maxTokensField`), never one model's
  * own settings. Undefined when they share none.
@@ -1128,16 +1171,7 @@ export function configureBuiltInGatewayCustomModel(
       contextWindow: modelLimits.contextWindow.value,
       maxTokens: modelLimits.maxTokens.value,
       ...(provider.api === "openai-completions"
-        ? {
-            // A user-supplied OpenAI-compatible endpoint is not necessarily
-            // native OpenAI. Keep unknown payloads portable, while preserving
-            // exact SDK metadata when endpoint + model match a known provider
-            // (for example Qwen Token Plan).
-            compat: (matchingModel as Model<"openai-completions"> | undefined)?.compat ?? {
-              supportsDeveloperRole: false,
-              supportsStore: false,
-            },
-          }
+        ? { compat: gatewayCompletionsCompat(gateway.baseUrl, matchingModel) }
         : matchingModel?.compat
           ? { compat: matchingModel.compat }
           : anthropicContract
@@ -1177,6 +1211,17 @@ function applyPiDaemonSettingsOverrides(settingsManager: SettingsManager): void 
   settingsManager.applyOverrides({ compaction: { enabled: PI_SDK_COMPACTION_ENABLED } });
 }
 
+function piExtensionLoadResult(services: AgentSessionServices): {
+  extensions: ReadonlyArray<unknown>;
+  errors: ReadonlyArray<{ path: string; error: string }>;
+} {
+  const result = services.resourceLoader?.getExtensions?.();
+  return {
+    extensions: result?.extensions ?? [],
+    errors: result?.errors ?? [],
+  };
+}
+
 function logPiServiceDiagnostics(context: string, services: AgentSessionServices): void {
   for (const diagnostic of services.diagnostics) {
     const message = `[pi-driver] ${context} diagnostic: ${diagnostic.message}`;
@@ -1185,6 +1230,12 @@ function logPiServiceDiagnostics(context: string, services: AgentSessionServices
     } else {
       console.warn(message);
     }
+  }
+  // #triage:#472 (PR #6198): Pi's createAgentSessionServices does not copy
+  // extension load failures into `services.diagnostics`; surface them so
+  // broken local extensions are never dropped silently.
+  for (const failure of piExtensionLoadResult(services).errors) {
+    console.warn("[pi-driver] %s extension load failed (%s): %s", context, failure.path, failure.error);
   }
 }
 
@@ -1202,10 +1253,12 @@ function piServiceDiagnosticTraceAttrs(services: AgentSessionServices): Record<s
       warning++;
     }
   }
+  const extensionLoadErrors = piExtensionLoadResult(services).errors.length;
   return {
     diagnostics_count: services.diagnostics.length,
     diagnostic_info_count: info,
     diagnostic_warning_count: warning,
+    extension_load_error_count: extensionLoadErrors,
   };
 }
 
@@ -1216,11 +1269,19 @@ function addPiServiceTraceEvent(
   attrs: Record<string, unknown> = {},
 ): void {
   const modelRegistry = new ModelRegistry(services.modelRuntime);
+  const extensions = piExtensionLoadResult(services);
   span?.addEvent(name, {
     available_models_count: modelRegistry.getAvailable().length,
     ...piServiceDiagnosticTraceAttrs(services),
     ...attrs,
   });
+  if (extensions.errors.length > 0) {
+    const eventPrefix = name.endsWith(".services_ready") ? name.slice(0, -".services_ready".length) : name;
+    span?.addEvent(`${eventPrefix}.extension_load_failed`, {
+      extension_load_error_count: extensions.errors.length,
+      extension_loaded_count: extensions.extensions.length,
+    });
+  }
 }
 
 export async function detectPiModels(
@@ -1676,13 +1737,9 @@ function mapPiMessageEndEvent(
   // Pi dispatches the finalized message object to its listeners once, then persists it.
   // Replaying that SDK event must not create another notice; no content/timestamp hash.
   if (message?.role === "assistant" && state.endedResponses.has(message)) return events;
-  const previousEndedRole = state.lastEndedMessageRole;
-  state.lastEndedMessageRole = typeof message?.role === "string" ? message.role : null;
-  let streamedOutput = false;
   if (message?.role === "assistant") {
     const observation = state.responseObservation ?? newPiResponseObservation();
     state.responseObservation = null;
-    streamedOutput = observation.text || observation.thinkingOrTool;
     state.endedResponses.add(message);
     if (message.stopReason === "stop" && !state.responseCancelled) {
       observePiResponseContent(observation, message.content);
@@ -1709,7 +1766,6 @@ function mapPiMessageEndEvent(
     // then wait for compaction_end as the authoritative recovery outcome.
     if (isContextOverflow(message as Parameters<typeof isContextOverflow>[0])) {
       state.pendingProviderError = null;
-      state.pendingProviderErrorContinuable = false;
       state.providerErrorOwnedByCompaction = true;
       return events;
     }
@@ -1717,75 +1773,9 @@ function mapPiMessageEndEvent(
     state.pendingProviderError = typeof message.errorMessage === "string" && message.errorMessage.trim()
       ? message.errorMessage.trim()
       : "Pi SDK assistant turn ended with an unknown provider error";
-    state.pendingProviderErrorContinuable = state.pendingProviderError === PI_PROVIDER_FINISH_REASON_ERROR
-      && previousEndedRole === "toolResult"
-      && !streamedOutput
-      && piResponseContentIsEmpty(message.content);
   }
 
   return events;
-}
-
-/**
- * pi-ai's text for an OpenAI-compatible `finish_reason: "error"` (pi-ai 1.5.2
- * `api/openai-completions.js` mapStopReason). Pi does not retry it, so a run that just committed
- * tool results stopped there with the work unfinished (task #triage:#431).
- *
- * REMOVE this continuation (shouldContinuePastProviderFinishError, continuePastProviderFinishError
- * and their state) once pi-ai retries this stop itself (`finish_reason: error` matched by its
- * RETRYABLE_PROVIDER_ERROR_PATTERN, `isRetryableAssistantError`) or Pi offers a public retry API
- * for it: Pi's own retry then omits the failed attempt and continues without the hidden note.
- */
-const PI_PROVIDER_FINISH_REASON_ERROR = "Provider finish_reason: error";
-
-/** `error_class` of the provider stop in the continuation trace (start failures carry their own class). */
-const PI_PROVIDER_FINISH_ERROR_CLASS = "provider_finish_reason_error";
-
-/** What the continuation adds to the model context: a hidden note, not a user turn in the transcript UI. */
-export const PI_PROVIDER_FINISH_ERROR_CONTINUE_MESSAGE = {
-  customType: "raft_provider_finish_error_continue",
-  content: "The previous response ended with a provider error before producing any output. Continue from the tool results above.",
-  display: false,
-};
-
-/** No text, thinking or tool call: the failed response had no effect to lose by continuing. */
-function piResponseContentIsEmpty(content: unknown): boolean {
-  const observation = newPiResponseObservation();
-  observePiResponseContent(observation, content);
-  return !observation.indeterminate && !observation.text && !observation.thinkingOrTool;
-}
-
-/**
- * agent_settled: continue past an empty `finish_reason: error` stop that came right after committed
- * tool results, once per daemon turn. The tool results stay in context and the failed empty
- * response is skipped by pi-ai's replay, so continuing re-runs no tool. The held turn_end comes
- * with the continuation's own settle; a second such stop in the turn surfaces as before.
- */
-function shouldContinuePastProviderFinishError(
-  event: Extract<AgentSessionEvent, { type: "agent_settled" }>,
-  state: PiSdkEventMappingState,
-): boolean {
-  return state.pendingProviderError === PI_PROVIDER_FINISH_REASON_ERROR
-    && state.pendingProviderErrorContinuable
-    && !state.providerFinishErrorContinued
-    && !event.aborted
-    && !state.responseCancelled;
-}
-
-/**
- * The continuation never started (the settled run's prompt rejected first, e.g. `_prepareRun`
- * found no model or key). Returns null when no continuation was waiting to start; otherwise the
- * held turn_end, which the caller emits after the start failure itself (its own message and
- * delivery_error/error kind, not the provider error it was continuing past).
- */
-function takeUnstartedPiProviderFinishErrorContinuation(state: PiSdkEventMappingState): ParsedEvent[] | null {
-  if (!state.providerFinishErrorContinuationAwaitingStart) return null;
-  state.providerFinishErrorContinuationAwaitingStart = false;
-  state.providerFinishErrorContinueRequested = false;
-  state.providerFinishErrorContinued = false;
-  if (!state.pendingTurnEnd) return [];
-  state.pendingTurnEnd = false;
-  return [{ kind: "turn_end", sessionId: state.sessionId || undefined }];
 }
 
 function piTerminalCausePhaseForSdkEvent(event: AgentSessionEvent): RuntimeTerminalCausePhase {
@@ -1832,7 +1822,6 @@ export function mapPiSdkEventToParsedEvents(
     case "agent_start":
       state.responseObservation = null;
       state.responseCancelled = false;
-      state.providerFinishErrorContinuationAwaitingStart = false;
       return events;
     case "turn_start":
     case "turn_end":
@@ -1869,21 +1858,6 @@ export function mapPiSdkEventToParsedEvents(
     case "agent_settled":
       state.responseObservation = null;
       if (event.aborted) state.responseCancelled = true;
-      if (shouldContinuePastProviderFinishError(event, state)) {
-        state.pendingProviderError = null;
-        state.pendingProviderErrorContinuable = false;
-        state.providerErrorOwnedByCompaction = false;
-        state.providerFinishErrorContinued = true;
-        state.providerFinishErrorContinueRequested = true;
-        state.providerFinishErrorContinuationAwaitingStart = true;
-        // turn_end stays pending for the continuation's settle.
-        return events;
-      }
-      if (state.providerFinishErrorContinued && state.pendingProviderError === PI_PROVIDER_FINISH_REASON_ERROR) {
-        state.providerFinishErrorSurfacedSecond = true;
-      }
-      state.providerFinishErrorContinued = false;
-      state.pendingProviderErrorContinuable = false;
       if (state.pendingProviderError) {
         events.push({ kind: "error", message: state.pendingProviderError });
         state.pendingProviderError = null;
@@ -2198,8 +2172,9 @@ export async function openPiAgentSessionForContext(
     // host extensions come in as explicit paths, resolved without the
     // workspace. Built-in takes them only when its owner opted in, and never
     // installs a missing package; the Pi runtime always, as it always has.
+    const loadLocalExtensions = runtimeConfig.runtime !== "builtin" || runtimeConfig.loadLocalPlugins === true;
     let localExtensionPaths: string[] = [];
-    if (runtimeConfig.runtime !== "builtin" || runtimeConfig.loadLocalPlugins === true) {
+    if (loadLocalExtensions) {
       const hostAgentDir = builtIn ? spawnEnv.PI_CODING_AGENT_DIR ?? getAgentDir() : agentDir;
       const hostSettings = SettingsManager.create(ctx.workingDirectory, hostAgentDir, { projectTrusted: false });
       const hostPackages = new DefaultPackageManager({
@@ -2426,12 +2401,7 @@ export async function openPiAgentSessionForContext(
     // provider call checks again (installProviderHttpClient).
     if (model) assertModelTransport(model);
 
-    const toolSpawnEnv = { ...spawnEnv };
-    if (opts.exposeLaunchEnvToTools === false) {
-      for (const key of Object.keys(launchRuntimeFields.envVars ?? {})) {
-        delete toolSpawnEnv[key];
-      }
-    }
+    const toolSpawnEnv = buildPiToolSpawnEnv(spawnEnv, runtimeConfig, launchPlan.envVars, opts.exposeLaunchEnvToTools);
 
     const managedMcpTools = await createManagedMcpPiTools({
       serverUrl: ctx.config.serverUrl,
@@ -2532,10 +2502,18 @@ export async function openPiAgentSessionForContext(
         }
       };
 
-      if (runtimeConfig.runtime === "builtin" && runtimeConfig.loadLocalPlugins === true) {
+      if (loadLocalExtensions) {
         try {
-          // Complete the SDK extension lifecycle, including session_start hooks.
-          await session.bindExtensions({ mode: "rpc" });
+          // Complete the SDK extension lifecycle (mode: "rpc", onError,
+          // session_start, resources_discover, MCP reporting) whenever host
+          // extensions are loaded — for both the Pi runtime and Built-in with
+          // loadLocalPlugins enabled (#proj-runtime:#82).
+          await session.bindExtensions({
+            mode: "rpc",
+            onError: (err) => {
+              console.warn("[%s] extension hook error (%s, %s): %s", logPrefix, err.extensionPath, err.event, err.error);
+            },
+          });
         } catch (error) {
           session.dispose();
           throw error;
@@ -2703,11 +2681,11 @@ export class PiSdkRuntimeSession implements RuntimeSession {
       if (event.kind === "turn_end") this.turnOrigin.endTurn();
     });
     this.events.on("exit", () => this.turnOrigin.close());
-    this.rotationConfig = resolvePiSessionRotationConfig(ctx.config.piSessionRotation, ctx.config.envVars);
+    this.rotationConfig = resolvePiSessionRotationConfig(ctx.config.envVars);
     const runtimeContext = ctx.config.runtimeContext;
     // Built-in runs the same Pi session and command tool, so it gets the same
     // tool facts; stalled recovery depends on them (task #1302).
-    this.toolExecutionObserver = (ctx.config.runtime === "pi" || ctx.config.runtime === "builtin")
+    this.toolExecutionObserver = (ctx.config.runtime === "pi" || ctx.config.runtime === "pi-sdk" || ctx.config.runtime === "builtin")
       && Boolean(runtimeContext?.serverId)
       && Boolean(runtimeContext?.machineId)
       && Boolean(ctx.launchId)
@@ -2793,8 +2771,15 @@ export class PiSdkRuntimeSession implements RuntimeSession {
       if (!this.didClose) this.emitRuntimeEvent({ kind: "provider_request", activity });
     }, this.providerCallTracker, this.anthropicRequests));
 
-    this.turnOrigin.beginTurn(input.origin);
-    this.launchPrompt(input.text);
+    if (this.session?.isStreaming) {
+      // A session_start extension hook may already have started a streaming run
+      // before start() submits the initial wake prompt (#proj-runtime:#82).
+      this.turnOrigin.beginTurn(null);
+      this.launchPromptAfterStreaming(input.text);
+    } else {
+      this.turnOrigin.beginTurn(input.origin);
+      this.launchPrompt(input.text);
+    }
     // Register the initial prompt before announcing readiness. The runtime
     // event is synchronous, and a zero-delay readiness-debt settlement may
     // enqueue a busy steer; FIFO setImmediate ordering must keep the initial
@@ -2837,14 +2822,6 @@ export class PiSdkRuntimeSession implements RuntimeSession {
           this.reportProviderRequestFailure(parsed.message);
         }
         this.emitRuntimeEvent(parsed, piTerminalCausePhaseForSdkEvent(event));
-      }
-      if (this.mappingState.providerFinishErrorContinueRequested) {
-        this.mappingState.providerFinishErrorContinueRequested = false;
-        this.continuePastProviderFinishError(session);
-      }
-      if (this.mappingState.providerFinishErrorSurfacedSecond) {
-        this.mappingState.providerFinishErrorSurfacedSecond = false;
-        this.emitProviderFinishErrorContinuationEvent("surfaced_second", PI_PROVIDER_FINISH_ERROR_CLASS);
       }
     });
     // task #1357 item 1: every session opened here (a start, a rotation's
@@ -3387,16 +3364,6 @@ export class PiSdkRuntimeSession implements RuntimeSession {
     delivery?: PiDeliveryRequest,
   ): void {
     const message = piErrorMessage(error);
-    // The settled run's prompt rejected before its continuation started: the failure is the
-    // continuation's. It surfaces with its own reason, then the turn it held ends. Never as a
-    // delivery_error: the input was delivered and its run (tools included) finished, and APM
-    // restores and redelivers an input on delivery_error, which would replay that work.
-    const heldTurnEnd = this.takeUnstartedProviderFinishErrorContinuation(error);
-    if (heldTurnEnd) {
-      this.emitRuntimeEvent({ kind: "error", message } satisfies ParsedEvent, phase);
-      for (const event of heldTurnEnd) this.emitRuntimeEvent(event);
-      return;
-    }
     if (delivery) {
       this.emitRuntimeEvent({
         kind: "delivery_error",
@@ -3412,54 +3379,6 @@ export class PiSdkRuntimeSession implements RuntimeSession {
       kind: "error",
       message,
     } satisfies ParsedEvent, phase);
-  }
-
-  /**
-   * Continue past an empty `finish_reason: error` stop (task #triage:#431). Called inside Pi's
-   * agent_settled emission, so Pi defers the new run until its listeners return and runs it before
-   * the settled prompt resolves: the daemon prompt stays in flight across the continuation.
-   */
-  private continuePastProviderFinishError(session: AgentSession): void {
-    // Removal point: see PI_PROVIDER_FINISH_REASON_ERROR (an upstream pi-ai retry for this stop, or
-    // a public Pi retry API, makes this whole continuation unnecessary).
-    this.emitProviderFinishErrorContinuationEvent("requested", PI_PROVIDER_FINISH_ERROR_CLASS);
-    void session.sendCustomMessage(PI_PROVIDER_FINISH_ERROR_CONTINUE_MESSAGE, { triggerTurn: true })
-      .catch((error: unknown) => {
-        // Only reached when Pi ran it at once instead of deferring it; a deferred failure rejects the
-        // settled prompt and reaches emitDeferredSdkCallFailure.
-        const heldTurnEnd = this.takeUnstartedProviderFinishErrorContinuation(error);
-        if (!heldTurnEnd || this.didClose) return;
-        this.emitRuntimeEvent({ kind: "error", message: piErrorMessage(error) });
-        for (const event of heldTurnEnd) this.emitRuntimeEvent(event);
-      });
-  }
-
-  /** The held turn_end of a continuation that never started (null when none was waiting), traced with the start failure's class. */
-  private takeUnstartedProviderFinishErrorContinuation(error: unknown): ParsedEvent[] | null {
-    const heldTurnEnd = takeUnstartedPiProviderFinishErrorContinuation(this.mappingState);
-    if (heldTurnEnd) this.emitProviderFinishErrorContinuationEvent("start_failed", safeDiagnosticErrorClass(error));
-    return heldTurnEnd;
-  }
-
-  private emitProviderFinishErrorContinuationEvent(
-    outcome: "requested" | "surfaced_second" | "start_failed",
-    errorClass: string,
-  ): void {
-    const sessionId = this.mappingState.sessionId || this.ctx.config.sessionId;
-    this.ctx.tracer?.emitEvent("daemon.pi.provider_finish_error.continued", {
-      surface: "daemon",
-      attrs: {
-        agentId: this.ctx.agentId,
-        launchId: this.ctx.launchId || undefined,
-        runtime: this.ctx.config.runtime,
-        ...this.providerModelTraceAttrs(),
-        // Written as a machine-scoped `session_id_hash` by the daemon's trace sink, never in the clear.
-        session_id: sessionId || undefined,
-        session_id_present: Boolean(sessionId),
-        outcome,
-        error_class: errorClass,
-      },
-    });
   }
 
   /**
@@ -3665,6 +3584,16 @@ export class PiDriver implements RuntimeDriver {
     });
   }
 
+}
+
+/**
+ * #proj-runtime:#124: Deprecated in-process Pi SDK driver for migrated legacy
+ * `runtime = "pi"` agents while `pi` transitions to the user-installed `pi` CLI.
+ * Shares the exact same in-process Pi SDK behavior, `~/.pi/agent` config, and
+ * `.pi-sessions/` storage as legacy `PiDriver`.
+ */
+export class PiSdkDriver extends PiDriver {
+  readonly id = "pi-sdk";
 }
 
 /**

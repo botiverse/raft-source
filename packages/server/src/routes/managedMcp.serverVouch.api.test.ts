@@ -147,11 +147,11 @@ test("the rule: vouched reaches every agent whatever the creator's role now; not
   const plain = await serviceApp(f, f.admin.id, `Plain ${f.suffix}`);
   const all = [f.ownersAgent.id, f.adminsAgent.id, f.membersAgent.id];
 
-  assert.deepEqual((await viewOf(app.baseUrl, f, vouched.id)).agentAccess, { allAgents: true, agentIds: all, exceptAgentIds: [] });
+  assert.deepEqual((await viewOf(app.baseUrl, f, vouched.id)).agentAccess, { allAgents: true, agentIds: all, exceptAgentIds: [], switchableAgentIds: [f.membersAgent.id] });
   const plainView = await viewOf(app.baseUrl, f, plain.id);
   assert.equal(plainView.serverVouched, false);
   assert.deepEqual(plainView.agentAccess,
-    { allAgents: false, agentIds: [f.adminsAgent.id], exceptAgentIds: [f.ownersAgent.id, f.membersAgent.id] },
+    { allAgents: false, agentIds: [f.adminsAgent.id], exceptAgentIds: [f.ownersAgent.id, f.membersAgent.id], switchableAgentIds: [f.membersAgent.id] },
     "an admin's App nobody vouched for: only the admin's own agents, though the admin has the authority");
   assert.equal(plainView.agentsSummary.off, 2);
   assert.equal(await grantOf(app.baseUrl, f, f.membersAgent.id, plain.id), "not_granted");
@@ -163,7 +163,7 @@ test("the rule: vouched reaches every agent whatever the creator's role now; not
   assert.equal(await grantOf(app.baseUrl, f, f.ownersAgent.id, vouched.id), "automatic");
   await getDb().delete(serverMembers).where(membership);
   const after = await viewOf(app.baseUrl, f, vouched.id);
-  assert.deepEqual(after.agentAccess, { allAgents: true, agentIds: all, exceptAgentIds: [] });
+  assert.deepEqual(after.agentAccess, { allAgents: true, agentIds: all, exceptAgentIds: [], switchableAgentIds: [f.membersAgent.id] });
   assert.equal(after.agentsSummary.off, 0);
   assert.equal(after.agentsSummary.usingDefault, 3);
   assert.equal((await describeManagedMcpDefaultImpact({ serverId: f.server.id, mcpServerId: vouched.id, connectionId: null })).offUnchanged, 0);
@@ -172,10 +172,25 @@ test("the rule: vouched reaches every agent whatever the creator's role now; not
   // A person's revoke excepts that agent from the vouch.
   await setManagedMcpAssignment({ serverId: f.server.id, userId: f.owner.id, agentId: f.ownersAgent.id, mcpServerId: vouched.id, enabled: false });
   const revoked = await viewOf(app.baseUrl, f, vouched.id);
-  assert.deepEqual(revoked.agentAccess, { allAgents: false, agentIds: [f.adminsAgent.id, f.membersAgent.id], exceptAgentIds: [f.ownersAgent.id] });
+  assert.deepEqual(revoked.agentAccess, { allAgents: false, agentIds: [f.adminsAgent.id, f.membersAgent.id], exceptAgentIds: [f.ownersAgent.id], switchableAgentIds: [f.membersAgent.id] });
   assert.equal(revoked.agentsSummary.off, 1);
   assert.equal(await grantOf(app.baseUrl, f, f.ownersAgent.id, vouched.id), "revoked");
   assert.equal((await describeManagedMcpDefaultImpact({ serverId: f.server.id, mcpServerId: vouched.id, connectionId: null })).offUnchanged, 1);
+});
+
+test("switchableAgentIds is the assignment route's rule: an owner or admin may switch every listed agent, a member only the agents they created", async ({ app }) => {
+  const f = await seed();
+  const target = await serviceApp(f, f.admin.id, `Switchable ${f.suffix}`);
+  const all = [f.ownersAgent.id, f.adminsAgent.id, f.membersAgent.id];
+  assert.deepEqual((await viewOf(app.baseUrl, f, target.id, f.admin.email)).agentAccess.switchableAgentIds, all);
+  assert.deepEqual((await viewOf(app.baseUrl, f, target.id, f.owner.email)).agentAccess.switchableAgentIds, all);
+  assert.deepEqual((await viewOf(app.baseUrl, f, target.id, f.member.email)).agentAccess.switchableAgentIds, [f.membersAgent.id]);
+  // What it says the member may switch, the route lets them switch; the others it refuses.
+  const put = async (agentId: string) => fetch(`${app.baseUrl}/api/mcp/agents/${agentId}/assignments/${target.id}`, {
+    method: "PUT", headers: await headersFor(f, f.member.email), body: JSON.stringify({ enabled: true }),
+  });
+  assert.equal((await put(f.membersAgent.id)).status, 200);
+  assert.equal((await put(f.ownersAgent.id)).status, 403);
 });
 
 test("PUT server-vouch: owners and admins in their own session, idempotent and audited; nobody else, no other Server's App", async ({ app }) => {
@@ -221,7 +236,7 @@ test("PUT server-vouch: owners and admins in their own session, idempotent and a
   assert.equal(await grantOf(app.baseUrl, f, f.adminsAgent.id, id), "not_granted");
   assert.equal(await grantOf(app.baseUrl, f, f.ownersAgent.id, id), "person");
   assert.deepEqual((await viewOf(app.baseUrl, f, id)).agentAccess,
-    { allAgents: false, agentIds: [f.ownersAgent.id, f.membersAgent.id], exceptAgentIds: [f.adminsAgent.id] });
+    { allAgents: false, agentIds: [f.ownersAgent.id, f.membersAgent.id], exceptAgentIds: [f.adminsAgent.id], switchableAgentIds: [f.membersAgent.id] });
 
   const events = await vouchEvents(id);
   assert.deepEqual(events.map((event) => [event.eventType, event.actorId, (event.metadata as { reason?: string }).reason]), [

@@ -2,6 +2,7 @@ import { AvatarBadge, Badge, Button, Card, CardContent, CardTitle, Skeleton, Sta
 import { Ellipsis, SaveStatus, SaveStatusError } from "@botiverse/raft-ui/wip";
 import type { AvatarBadgeOffset } from "@botiverse/raft-ui";
 import { useCallback, useId } from "react";
+import type { ReactNode } from "react";
 import { Check, TriangleAlert } from "lucide-react";
 import { useIntl } from "react-intl";
 import { ConnectedAppLogo } from "../../components/settings/ConnectedAppLogo";
@@ -39,8 +40,8 @@ export interface AppCardProps {
   app: AppView;
   variant?: "yours" | "discover";
   /**
-   * Who made an internal App ("Internal · made by {name}"): the caller
-   * resolves `app.createdByUserId`. Without it the line says "Internal".
+   * Who made an internal App ("Built in-house · by {name}"): the caller
+   * resolves `app.createdByUserId`. Without it the line says "Built in-house".
    */
   creatorName?: string | null;
   /**
@@ -61,6 +62,15 @@ export interface AppCardProps {
   addDisabled?: boolean;
   /** What this card's last Add failed with, under its text until the next Add. */
   addError?: string;
+  /**
+   * The App whose details are open beside the list: the card shows selected (raft-design States, "Selected:
+   * content": `info-soft`, no hover) and its cover button is the current one.
+   */
+  selected?: boolean;
+  /** Which App the card is, as the open details name it (`data-app-key`): where focus goes back when they close. */
+  appKey?: string;
+  /** The App's ⋮ (AppCardMenu: Add to / Remove from navigation bar), after the card's button. */
+  menu?: ReactNode;
   testId?: string;
 }
 
@@ -83,6 +93,9 @@ const CARD_CLASS = "@container/app-card relative";
 // The card shows its cover button's hover, press and focus (as a Marketplace
 // card with a control on it, MarketplaceListingRow).
 const CARD_OPEN_STATES_CLASS = "has-[[data-app-card-open]:hover]:overlay-subtle has-[[data-app-card-open]:active]:overlay-medium has-[[data-app-card-open]:focus-visible]:shadow-focus";
+// Open beside the list: selected, info-soft with no hover (as the Members tile and the Computers rack's open card);
+// its focus ring stays.
+const CARD_SELECTED_CLASS = "bg-info-soft has-[[data-app-card-open]:focus-visible]:shadow-focus";
 const CARD_GRID_CLASS = "grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 gap-y-2 @[360px]/app-card:grid-cols-[auto_minmax(0,1fr)_auto]";
 const CARD_BODY_CLASS = "flex min-w-0 flex-col gap-1";
 const CARD_NAME_LINE_CLASS = "flex min-w-0 items-center gap-2";
@@ -109,7 +122,7 @@ function AppCardAttentionDot() {
   );
 }
 
-export function AppCard({ app, variant = "yours", creatorName, onOpen, onAction, onAdd, adding = false, addDisabled = false, addError, testId }: AppCardProps) {
+export function AppCard({ app, variant = "yours", creatorName, onOpen, onAction, onAdd, adding = false, addDisabled = false, addError, selected = false, appKey, menu = null, testId }: AppCardProps) {
   const { formatMessage } = useIntl();
   const nameId = useId();
   const lineId = useId();
@@ -135,7 +148,7 @@ export function AppCard({ app, variant = "yours", creatorName, onOpen, onAction,
     );
   } else if (variant === "discover" && app.added) {
     trailing = (
-      <Text.Sans size="caption" variant="placeholder" render={<span />} className="inline-flex items-center gap-1" data-testid="app-card-added">
+      <Text.Sans size="caption" variant="note" render={<span />} className="inline-flex items-center gap-1" data-testid="app-card-added">
         <Check aria-hidden="true" size={14} />
         {formatMessage({ id: "apps.card.added" })}
       </Text.Sans>
@@ -159,7 +172,13 @@ export function AppCard({ app, variant = "yours", creatorName, onOpen, onAction,
   }
 
   return (
-    <Card className={onOpen ? `${CARD_CLASS} ${CARD_OPEN_STATES_CLASS}` : CARD_CLASS} data-testid={testId} data-state={action ?? "normal"}>
+    <Card
+      className={selected ? `${CARD_CLASS} ${CARD_SELECTED_CLASS}` : onOpen ? `${CARD_CLASS} ${CARD_OPEN_STATES_CLASS}` : CARD_CLASS}
+      data-testid={testId}
+      data-state={action ?? "normal"}
+      data-app-key={appKey}
+      data-selected={selected ? "" : undefined}
+    >
       {/* A button can't hold a button: this one, named after the App, covers
           the card and opens it; the card's own button sits above it. The text
           lets the pointer through to it. */}
@@ -169,6 +188,7 @@ export function AppCard({ app, variant = "yours", creatorName, onOpen, onAction,
           aria-label={app.name}
           aria-describedby={lineId}
           onClick={handleOpen}
+          aria-current={selected ? "true" : undefined}
           data-app-card-open
           className="absolute inset-0 rounded-[inherit] outline-none"
         />
@@ -207,7 +227,7 @@ export function AppCard({ app, variant = "yours", creatorName, onOpen, onAction,
             </SaveStatus>
           ) : null}
         </div>
-        {trailing ? <div className={`pointer-events-auto ${CARD_TRAILING_CLASS}`}>{trailing}</div> : null}
+        {trailing || menu ? <div className={`pointer-events-auto gap-1 ${CARD_TRAILING_CLASS}`}>{trailing}{menu}</div> : null}
       </CardContent>
     </Card>
   );

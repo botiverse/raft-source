@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { vi } from "vitest";
 
 import {
   authStatusBucket,
@@ -16,6 +17,8 @@ import {
   setAuthTraceFetchForTest,
   __resetAuthTraceForTest,
 } from "../src/utils/webAuthTrace";
+import { recordTraceDrops, takeTraceDropSnapshot } from "../src/utils/webTraceDropCounts";
+import { resetPrivacyModeForTests, setPrivacyMode } from "../src/store/privacyMode";
 
 test("authStatusBucket maps to the contract closed set", () => {
   assert.equal(authStatusBucket(401), "auth_401_403");
@@ -1024,3 +1027,346 @@ test("scheduled flushes reuse one attestation per server+principal until it near
     __resetAuthTraceForTest();
   }
 });
+
+test("scheduled flush keeps a batch that got no response or a 5xx, drops it on a 4xx, and gives up after 30 minutes (#triage:#563)", async () => {
+  __resetAuthTraceForTest({ traceUrl: "https://trace.example.test" });
+  setAuthTraceServerIdGetter(() => "server-abc");
+  setAuthTracePrincipalIdGetter(() => "user-a");
+  const ls = stubLocalStorage({ slock_access_token: "tok" });
+  let mode: "offline" | "ok" | 500 | 400 = "offline";
+  const sent: Array<{ names: string[]; ids: string[] }> = [];
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    setAuthTraceFetchForTest(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/scope-attestation")) {
+        return jsonResponse({ attestation: "att", expiresAt: new Date(now + 10 * 60 * 1000).toISOString() });
+      }
+      if (mode === "offline") throw new TypeError("Failed to fetch");
+      const body = JSON.parse(String(init?.body)) as { records: Array<{ name: string; traceId?: string; spanId?: string }> };
+      sent.push({ names: body.records.map((r) => r.name), ids: body.records.map((r) => `${r.traceId}:${r.spanId}`) });
+      return jsonResponse({ ok: true }, mode === "ok" ? 200 : mode);
+    });
+
+    // No response: the record stays queued and goes out unchanged later.
+    emitAuthTrace("slock.auth.boot_init");
+    await flushAuthTraces();
+    assert.equal(sent.length, 0);
+    mode = 500;
+    await flushAuthTraces();
+    assert.equal(sent.length, 1, "the kept record is sent on the next flush");
+    mode = "ok";
+    await flushAuthTraces();
+    assert.equal(sent.length, 2, "a 5xx keeps it too");
+    assert.deepEqual(sent[1], sent[0], "a resend keeps the same record ids");
+    await flushAuthTraces();
+    assert.equal(sent.length, 2, "after a 200 nothing is left to send");
+
+    // A 4xx drops the batch.
+    mode = 400;
+    emitAuthTrace("slock.auth.boot_init");
+    await flushAuthTraces();
+    mode = "ok";
+    await flushAuthTraces();
+    assert.equal(sent.length, 3, "a 4xx is not resent");
+
+    // Given up 30 minutes after its first failed send.
+    mode = "offline";
+    emitAuthTrace("slock.auth.boot_init");
+    await flushAuthTraces();
+    now += 29 * 60 * 1000;
+    await flushAuthTraces();
+    now += 2 * 60 * 1000;
+    await flushAuthTraces();
+    mode = "ok";
+    await flushAuthTraces();
+    assert.equal(sent.length, 3, "a record past 30 minutes since its first failure is dropped");
+  } finally {
+    Date.now = realNow;
+    ls.restore();
+    setAuthTraceFetchForTest(null);
+    setAuthTraceServerIdGetter(() => undefined);
+    setAuthTracePrincipalIdGetter(() => undefined);
+    __resetAuthTraceForTest();
+  }
+});
+
+test("scheduled retries back off 4 s, 15 s, 60 s, 5 min; a full batch during backoff waits; an unserializable record is dropped (#triage:#563)", async () => {
+  vi.useFakeTimers();
+  __resetAuthTraceForTest({ traceUrl: "https://trace.example.test" });
+  setAuthTraceServerIdGetter(() => "server-abc");
+  setAuthTracePrincipalIdGetter(() => "user-a");
+  const ls = stubLocalStorage({ slock_access_token: "tok" });
+  let offline = true;
+  let traceSends = 0;
+  try {
+    setAuthTraceFetchForTest(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/scope-attestation")) {
+        return jsonResponse({ attestation: "att", expiresAt: new Date(Date.now() + 10 * 60 * 1000).toISOString() });
+      }
+      traceSends += 1;
+      if (offline) throw new TypeError("Failed to fetch");
+      return jsonResponse({ ok: true });
+    });
+
+    emitAuthTrace("slock.auth.boot_init");
+    await flushAuthTraces();
+    assert.equal(traceSends, 1);
+
+    // A full batch while backing off waits for the retry timer instead of
+    // sending on every new record.
+    for (let i = 0; i < 120; i += 1) emitAuthTrace("slock.auth.boot_init");
+    await vi.advanceTimersByTimeAsync(0);
+    assert.equal(traceSends, 1, "no immediate send during backoff");
+
+    await vi.advanceTimersByTimeAsync(3_999);
+    assert.equal(traceSends, 1);
+    await vi.advanceTimersByTimeAsync(1);
+    assert.equal(traceSends, 2, "first retry after 4 s");
+    await vi.advanceTimersByTimeAsync(14_999);
+    assert.equal(traceSends, 2);
+    await vi.advanceTimersByTimeAsync(1);
+    assert.equal(traceSends, 3, "second retry after 15 s");
+    await vi.advanceTimersByTimeAsync(59_999);
+    assert.equal(traceSends, 3);
+    await vi.advanceTimersByTimeAsync(1);
+    assert.equal(traceSends, 4, "third retry after 60 s");
+    await vi.advanceTimersByTimeAsync(299_999);
+    assert.equal(traceSends, 4);
+    await vi.advanceTimersByTimeAsync(1);
+    assert.equal(traceSends, 5, "then every 5 minutes");
+
+    offline = false;
+    await vi.advanceTimersByTimeAsync(300_000);
+    assert.equal(traceSends, 6);
+    // Back online: the rest of the backlog follows on the normal 4 s cadence.
+    await vi.advanceTimersByTimeAsync(4_000);
+    assert.equal(traceSends, 7);
+    await vi.advanceTimersByTimeAsync(60_000);
+    assert.equal(traceSends, 7, "the backlog is drained");
+
+    // A record that cannot be serialized is a local failure, not "no response":
+    // its batch is dropped, not requeued where it would poison every later
+    // batch for 30 minutes.
+    emitAuthTrace("slock.auth.boot_init", { bad: BigInt(1) } as never);
+    await flushAuthTraces();
+    assert.equal(traceSends, 7, "nothing could be sent");
+    emitAuthTrace("slock.auth.boot_init");
+    await vi.advanceTimersByTimeAsync(60_000);
+    assert.equal(traceSends, 8, "the next record goes out on its own");
+  } finally {
+    vi.useRealTimers();
+    ls.restore();
+    setAuthTraceFetchForTest(null);
+    setAuthTraceServerIdGetter(() => undefined);
+    setAuthTracePrincipalIdGetter(() => undefined);
+    __resetAuthTraceForTest();
+  }
+});
+
+test("a record enqueued during a failing send does not shorten the next backoff (#triage:#563)", async () => {
+  vi.useFakeTimers();
+  __resetAuthTraceForTest({ traceUrl: "https://trace.example.test" });
+  setAuthTraceServerIdGetter(() => "server-abc");
+  setAuthTracePrincipalIdGetter(() => "user-a");
+  const ls = stubLocalStorage({ slock_access_token: "tok" });
+  let traceSends = 0;
+  let failInFlight: (() => void) | null = null;
+  try {
+    setAuthTraceFetchForTest(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/scope-attestation")) {
+        return jsonResponse({ attestation: "att", expiresAt: new Date(Date.now() + 10 * 60 * 1000).toISOString() });
+      }
+      traceSends += 1;
+      if (traceSends === 2) {
+        await new Promise<void>((resolve) => { failInFlight = resolve; });
+      }
+      throw new TypeError("Failed to fetch");
+    });
+
+    emitAuthTrace("slock.auth.boot_init");
+    await flushAuthTraces(); // fails: streak 1, retry in 4 s
+    await vi.advanceTimersByTimeAsync(4_000);
+    assert.equal(traceSends, 2, "the 4 s retry is in flight");
+    emitAuthTrace("slock.auth.boot_init"); // schedules a timer at the streak-1 delay (4 s)
+    failInFlight!();
+    await vi.advanceTimersByTimeAsync(14_999);
+    assert.equal(traceSends, 2, "the second retry waits 15 s, not the 4 s set during the send");
+    await vi.advanceTimersByTimeAsync(1);
+    assert.equal(traceSends, 3);
+  } finally {
+    vi.useRealTimers();
+    ls.restore();
+    setAuthTraceFetchForTest(null);
+    setAuthTraceServerIdGetter(() => undefined);
+    setAuthTracePrincipalIdGetter(() => undefined);
+    __resetAuthTraceForTest();
+  }
+});
+
+// --- slock.client_trace.dropped (#triage:#563, mobile twin #triage:#562) ---
+
+type DroppedEvent = { name: string; surface: string; type: string; attrs: Record<string, unknown> };
+interface DropFixture {
+  setMode(mode: "offline" | "ok" | 500): void;
+  /** Bodies of /api/web-traces sends that got a response. */
+  sent: Array<{ records: unknown[]; events: DroppedEvent[] }>;
+  advance(ms: number): void;
+  nowMs(): number;
+  setPrincipal(id: string): void;
+}
+
+function droppedEvents(body: { events: DroppedEvent[] } | undefined): DroppedEvent[] {
+  return (body?.events ?? []).filter((event) => event.name === "slock.client_trace.dropped");
+}
+
+function droppedSummary(body: { events: DroppedEvent[] } | undefined): Array<[unknown, unknown]> {
+  return droppedEvents(body).map((event) => [event.attrs.reason, event.attrs.dropped_count]);
+}
+
+async function withDropFixture(run: (fx: DropFixture) => Promise<void>): Promise<void> {
+  __resetAuthTraceForTest({ traceUrl: "https://trace.example.test" });
+  let principal = "user-a";
+  setAuthTraceServerIdGetter(() => "server-abc");
+  setAuthTracePrincipalIdGetter(() => principal);
+  const ls = stubLocalStorage({ slock_access_token: "tok" });
+  let mode: "offline" | "ok" | 500 = "offline";
+  const sent: DropFixture["sent"] = [];
+  // Fake only Date, so record timestamps (new Date()) and Date.now() share one clock.
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+  try {
+    setAuthTraceFetchForTest(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/scope-attestation")) {
+        return jsonResponse({ attestation: "att", expiresAt: new Date(Date.now() + 10 * 60 * 1000).toISOString() });
+      }
+      if (mode === "offline") throw new TypeError("Failed to fetch");
+      const body = JSON.parse(String(init?.body)) as { records: unknown[]; events?: DroppedEvent[] };
+      sent.push({ records: body.records, events: body.events ?? [] });
+      return jsonResponse({ ok: true }, mode === "ok" ? 200 : mode);
+    });
+    await run({
+      setMode: (next) => { mode = next; },
+      sent,
+      advance: (ms) => { vi.setSystemTime(Date.now() + ms); },
+      nowMs: () => Date.now(),
+      setPrincipal: (id) => { principal = id; },
+    });
+  } finally {
+    vi.useRealTimers();
+    ls.restore();
+    setAuthTraceFetchForTest(null);
+    setAuthTraceServerIdGetter(() => undefined);
+    setAuthTracePrincipalIdGetter(() => undefined);
+    __resetAuthTraceForTest();
+  }
+}
+
+/** One failed send (so new records wait for the backoff timer), then 600 more: 601 queued, 101 over the cap. */
+async function overfillRetryQueue(fx: DropFixture): Promise<void> {
+  fx.setMode("offline");
+  emitAuthTrace("slock.auth.boot_init");
+  await flushAuthTraces();
+  for (let i = 0; i < 600; i += 1) emitAuthTrace("slock.auth.boot_init");
+  fx.advance(10_000);
+  await flushAuthTraces(); // fails: 100 back + 501 queued, the oldest 101 over 500 are given up
+}
+
+test("queue_cap drops are reported once, as a web event, in the next accepted batch (#triage:#563)", () => withDropFixture(async (fx) => {
+  fx.setMode("ok");
+  emitAuthTrace("slock.auth.boot_init");
+  await flushAuthTraces();
+  assert.equal(fx.sent.length, 1);
+  assert.deepEqual(droppedEvents(fx.sent[0]), [], "nothing dropped: no event");
+
+  await overfillRetryQueue(fx);
+  fx.setMode("ok");
+  await flushAuthTraces();
+  const [event] = droppedEvents(fx.sent[1]);
+  assert.deepEqual(droppedSummary(fx.sent[1]), [["queue_cap", 101]]);
+  assert.equal(event?.type, "event");
+  assert.equal(event?.surface, "web");
+  const age = event?.attrs.oldest_dropped_age_s as number;
+  assert.equal(age, 10, "emitted 10 s before they were given up");
+  assert.equal(typeof event?.attrs.tabId, "string", "the usual web default attrs");
+
+  await flushAuthTraces();
+  assert.equal(fx.sent.length, 3);
+  assert.deepEqual(droppedEvents(fx.sent[2]), [], "reported once");
+}));
+
+test("aged_out drops are reported with reason aged_out; both reasons give two events (#triage:#563)", () => withDropFixture(async (fx) => {
+  for (let i = 0; i < 3; i += 1) emitAuthTrace("slock.auth.boot_init");
+  await flushAuthTraces();
+  fx.advance(31 * 60_000);
+  await flushAuthTraces(); // still offline, 31 min after the first failure: all 3 given up
+  emitAuthTrace("slock.auth.boot_init");
+  fx.setMode("ok");
+  await flushAuthTraces();
+  assert.deepEqual(droppedSummary(fx.sent[0]), [["aged_out", 3]]);
+  assert.equal(droppedEvents(fx.sent[0])[0]?.attrs.oldest_dropped_age_s, 31 * 60);
+
+  fx.setMode("offline");
+  emitAuthTrace("slock.auth.boot_init");
+  await flushAuthTraces();
+  fx.advance(31 * 60_000);
+  for (let i = 0; i < 600; i += 1) emitAuthTrace("slock.auth.boot_init");
+  await flushAuthTraces(); // the old record ages out; 99 back + 501 queued -> 100 over the cap
+  fx.setMode("ok");
+  await flushAuthTraces();
+  assert.deepEqual(droppedSummary(fx.sent[1]), [["aged_out", 1], ["queue_cap", 100]]);
+}));
+
+test("a failed send keeps the drop counts: the events are rebuilt on the next send, never requeued (#triage:#563)", () => withDropFixture(async (fx) => {
+  await overfillRetryQueue(fx);
+  fx.setMode(500);
+  await flushAuthTraces();
+  assert.deepEqual(droppedSummary(fx.sent[0]), [["queue_cap", 101]], "carried on the failed send");
+  fx.setMode("ok");
+  await flushAuthTraces();
+  assert.deepEqual(droppedSummary(fx.sent[1]), [["queue_cap", 101]], "regenerated, not lost or doubled");
+  assert.equal(fx.sent[1]?.events.length, 101, "the drop event is not requeued as a record");
+  await flushAuthTraces();
+  assert.deepEqual(droppedEvents(fx.sent[2]), [], "cleared after the accepted send");
+}));
+
+test("a principal change resets the drop counts: never reported under another account (#triage:#563)", () => withDropFixture(async (fx) => {
+  await overfillRetryQueue(fx);
+  fx.setPrincipal("user-b");
+  emitAuthTrace("slock.auth.verdict");
+  fx.setMode("ok");
+  await flushAuthTraces();
+  assert.equal(fx.sent.length, 1);
+  assert.deepEqual(droppedEvents(fx.sent[0]), [], "user-a's drops are not sent as user-b");
+
+  fx.setPrincipal("user-a");
+  emitAuthTrace("slock.auth.verdict");
+  await flushAuthTraces();
+  assert.deepEqual(droppedEvents(fx.sent[1]), [], "and were reset, not kept for user-a's return");
+}));
+
+test("privacy mode: drops are not counted while it is on, and earlier counts are cleared when it turns on (#triage:#563)", () => withDropFixture(async (fx) => {
+  try {
+    await overfillRetryQueue(fx);
+    resetPrivacyModeForTests();
+    setPrivacyMode(true);
+    recordTraceDrops("server-abc", "user-a", "aged_out", [fx.nowMs()], fx.nowMs());
+    assert.equal(takeTraceDropSnapshot("server-abc", "user-a"), null, "nothing counted, earlier counts cleared");
+
+    resetPrivacyModeForTests();
+    setPrivacyMode(false);
+    fx.setMode("ok");
+    emitAuthTrace("slock.auth.verdict");
+    await flushAuthTraces();
+    assert.equal(fx.sent.length, 1);
+    assert.deepEqual(droppedEvents(fx.sent[0]), [], "never sent later");
+  } finally {
+    resetPrivacyModeForTests();
+    setPrivacyMode(false);
+  }
+}));

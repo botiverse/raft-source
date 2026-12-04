@@ -18,6 +18,7 @@ import { focusField } from "@botiverse/porthole";
 import type { ArtifactFile, ArtifactViewerData } from "@botiverse/raft-shared";
 
 import Tooltip from "../../components/ui/Tooltip";
+import { ON_SHEET_SURFACE_CLASS } from "./artifactSheetSurface";
 import {
   COMPACT_LIST_BLEED,
   COMPACT_ROW,
@@ -125,7 +126,7 @@ export function ArtifactFilesPanel({ data, onClose, onDownloadAll, jump = null, 
       aria-labelledby={headingId}
       tabIndex={-1}
       inert={armed || undefined}
-      className="flex size-full min-h-0 flex-col bg-layer-card outline-none"
+      className={`flex size-full min-h-0 flex-col bg-layer-card outline-none ${ON_SHEET_SURFACE_CLASS}`}
       data-testid="artifact-files-panel"
     >
       <PanelHeader>

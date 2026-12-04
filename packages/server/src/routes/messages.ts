@@ -2,7 +2,7 @@ import { JointChannelAccessChangedError } from "../lib/channelActorPermissions";
 import { refuse, type RefusalInput } from "../lib/refusal";
 import { EMOJI_INVALID_REFUSAL } from "./agentRouteRefusals";
 import { DmPeerNotMemberError } from "../services/dmSendPolicy";
-import { hasSameConversationQuoteRef, isMessageCardMetadata, isSubConversationType } from "@botiverse/raft-shared";
+import { hasSameConversationQuoteRef, isMessageCardMetadata, isSubConversationType, stripLeadingBomIfString } from "@botiverse/raft-shared";
 import { attachResolvedInlineQuotesForViewer, resolveInlineQuotesMapForViewer } from "../services/quoteReplyService";
 import { listMessageCardRevisions } from "../services/messageCardService";
 import { getTaskForConversationChannel } from "../services/taskConversationService";
@@ -27,10 +27,11 @@ import { notePaywallHit } from "./paywallHit";
 import { getRequestHistoryWindow, getServerHistoryWindowForRead, humanHistoryLimitedError, isBehindHistoryWindow } from "../services/historyWindow";
 import { personLocalConversationId, resolveMessageResourceAccess } from "../services/messageResourceAccess";
 import type { AgentOrchestrator } from "../services/agentOrchestrator";
-import { failpoints, type ServerId, AGENT_API_MESSAGE_SEARCH_DEFAULT_LIMIT, AGENT_API_MESSAGE_SEARCH_MAX_LIMIT, FORWARD_TOO_MANY_MESSAGES_CODE, MAX_FORWARD_DESTINATIONS } from "@botiverse/raft-shared";
+import { PREFETCH_REQUEST_HEADER, PREFETCH_REQUEST_IDLE, failpoints, type ServerId, AGENT_API_MESSAGE_SEARCH_DEFAULT_LIMIT, AGENT_API_MESSAGE_SEARCH_MAX_LIMIT, FORWARD_TOO_MANY_MESSAGES_CODE, MAX_FORWARD_DESTINATIONS } from "@botiverse/raft-shared";
 import { addTraceEvent, createTraceDbQueryTracer, safeAddTraceEvent, tracePhase } from "../tracing/semanticTrace";
 import { traceRouteFailure } from "../tracing/routeFailure";
 import { traceIdentityHash } from "../tracing/traceIdentity";
+import { setRequestTraceErrorCode } from "../middleware/requestObservability";
 import {
   boundedUnexpectedForwardError,
   forwardCommitState,
@@ -50,6 +51,7 @@ import { sendJsonServerError } from "./errorResponse";
 import {
   executeMentionActionId,
   type MentionActionExecutionOptions,
+  type MentionAddMembershipNotice,
   type MentionActionKind,
   type MentionActionResult,
 } from "../services/mentionActionService";
@@ -85,6 +87,7 @@ import { projectSlackBridgeOutboundAdmissionFailure } from "../services/external
 import { getActorServerRoleInServer } from "../lib/actorPermissions";
 import { canView } from "../services/visibilityService";
 import { checkHumanPostAdmission, HUMAN_POST_REFUSALS } from "../services/humanPostAdmission";
+import { isTaskConversationReadOnlyById } from "../services/taskChannelSurface";
 import {
   forwardParentContent,
   listForwardConversationCandidates,
@@ -92,7 +95,7 @@ import {
   type ForwardConversationTarget,
 } from "../services/forwardConversationTargets";
 import { parseOptionalIanaTimezone } from "../lib/ianaTimezone";
-import { parseSyncHorizon, readSyncHorizon, SYNC_HORIZON_HEADER, SYNC_HORIZON_RESET_HEADER } from "../services/syncHorizon";
+import { parseSyncHorizon, readSyncStart, SYNC_HORIZON_HEADER, SYNC_HORIZON_RESET_HEADER, SYNC_SEQ_HEADER } from "../services/syncHorizon";
 import { parseOffsetQueryParam } from "../lib/offsetQueryParam";
 import { parseThreadPreviewChars, THREAD_PREVIEW_CHARS_PARAM } from "../services/threadReplyPreview";
 
@@ -162,6 +165,7 @@ messageRouter.get("/:messageId/mention-deliveries", async (req, res) => {
     const message = UUID_RE.test(messageId) ? await messageService.getMessage(messageId) : null;
     if (!message || message.senderType !== "user" || message.senderId !== req.userId
       || !await channelService.canUserAccessChannel(message.channelId, req.userId!, req.serverId!)) {
+      setRequestTraceErrorCode(res, "message_not_found");
       // refusal-ok: the mention delivery read answers a lookup status, not a refusal sentence (top-level status NOT_JOINABLE, as its 500 answers status LOOKUP_FAILED; messages.mentionDeliveries.api.test.ts pins the body)
       res.status(404).json({ status: "NOT_JOINABLE" });
       return;
@@ -319,6 +323,13 @@ function parseMentionActionResolutionIds(value: unknown): string[] {
     .slice(0, 100);
 }
 
+/** The codeless resolver refusals' `error_code` on the request span (the body stays codeless). */
+const MESSAGE_RESOURCE_ACCESS_TRACE_CODES = {
+  not_found: "message_not_found",
+  channel_not_found: "channel_not_found",
+  id_invalid: "message_id_invalid",
+} as const satisfies Record<Extract<Awaited<ReturnType<typeof resolveMessageResourceAccess>>, { kind: "no_access" }>["reason"], string>;
+
 async function loadVisibleMessageForUser(
   messageId: string,
   userId: string,
@@ -339,6 +350,7 @@ async function loadVisibleMessageForUser(
   // history window (a message behind it takes no reactions and shows none).
   const access = await resolveMessageResourceAccess({ messageId, serverId, actor: { type: "user", id: userId } });
   if (access.kind === "no_access") {
+    setRequestTraceErrorCode(res, MESSAGE_RESOURCE_ACCESS_TRACE_CODES[access.reason]);
     res.status(access.status).json({ error: access.error });
     return null;
   }
@@ -974,15 +986,131 @@ messageRouter.post("/:messageId/link-cards/read", linkCardReadLimiter, async (re
   }
 });
 
+/**
+ * Why GET /context/:messageId answered not found, on its request span only
+ * (event message_context.not_found): the client always gets the same bytes,
+ * missing and not-yours alike.
+ * `id_invalid` (400): the message id, or the `channelId`, is not an id;
+ * `missing`: no such row (a short id: no match in
+ * the asked conversation), or its conversation is gone; `wrong_channel`: the
+ * row exists, not in the asked conversation or its threads; `not_visible`: it
+ * was found where asked but this person may not read it there (`denied`:
+ * `cross_server`, another server's conversation, or `not_member`);
+ * `out_of_history`: behind the plan's history window (`history_limited`:
+ * the paywall body was sent; false for a row the paywall can't preview, a
+ * system or retracted message); `unclassified`: the trace's own row read
+ * failed (the 404 still goes out), or, with no `channelId` asked, the row
+ * exists yet no lookup found it (no known cause: `lookup_steps` and the row
+ * facts are the evidence).
+ * A retracted (deleted) message is no reason of its own: the context reads
+ * return it (its tombstone opens), so `row_deleted` is only a fact beside one.
+ */
+type MessageContextNotFoundReason = "id_invalid" | "missing" | "wrong_channel" | "not_visible" | "out_of_history" | "unclassified";
+type MessageContextDenied = "conversation_missing" | "cross_server" | "not_member";
+/**
+ * The context reads tried, in order, and what each found: `miss`, or `hit`
+ * with where (`here`: in the asked conversation, or none was asked;
+ * `elsewhere`: e.g. a reply in its thread) and whether the row is retracted.
+ */
+type MessageContextLookupStep = "in_channel" | "thread_reply" | "thread_parent" | "short_in_channel" | "short_thread_reply" | "short_thread_parent" | "any_channel";
+type MessageContextLookupOutcome = "miss" | "hit_here" | "hit_elsewhere" | "hit_deleted_here" | "hit_deleted_elsewhere";
+type MessageContextLookupRecord = Array<`${MessageContextLookupStep}=${MessageContextLookupOutcome}`>;
+/**
+ * The row by its full id, where the lookups found nothing (a short id has no
+ * server-wide read). One primary-key read whether or not the row exists, so a
+ * missing id and one elsewhere take the same reads.
+ */
+type MessageContextRowFacts =
+  | { found: false }
+  | { found: true; deleted: boolean; /** Its conversation against the asked one (a thread of it shows as other). */ conversation?: "requested" | "other" }
+  | { lookupFailed: true };
+function traceMessageContextNotFound(input: {
+  reason: MessageContextNotFoundReason;
+  messageId: string;
+  idKind: "uuid" | "short" | "invalid";
+  channelId: string | undefined;
+  plan?: string;
+  historyCutoffPresent?: boolean;
+  denied?: MessageContextDenied;
+  lookups?: MessageContextLookupRecord;
+  hiddenLookups?: MessageContextLookupRecord;
+  row?: MessageContextRowFacts;
+  /** The paywall body was sent (out_of_history with a preview). */
+  historyLimited?: boolean;
+}) {
+  const messageIdHash = traceIdentityHash("message_id_hash", input.messageId);
+  const conversationIdHash = input.channelId ? traceIdentityHash("conversation_id_hash", input.channelId) : null;
+  // Tracing must never change the answer: a failure here is a warning, the response still goes out.
+  safeAddTraceEvent("message_context.not_found", () => ({
+    ...(input.plan !== undefined ? { plan: input.plan } : {}),
+    ...(input.historyCutoffPresent !== undefined ? { history_cutoff_present: input.historyCutoffPresent } : {}),
+    history_limited: Boolean(input.historyLimited),
+    reason: input.reason,
+    id_kind: input.idKind,
+    channel_id_present: Boolean(input.channelId),
+    ...(input.denied ? { denied: input.denied } : {}),
+    ...(input.lookups ? { lookup_steps: input.lookups.join(",") } : {}),
+    ...(input.hiddenLookups ? { hidden_lookup_steps: input.hiddenLookups.join(",") } : {}),
+    ...(input.row && "lookupFailed" in input.row ? { row_lookup_failed: true } : {}),
+    ...(input.row && "found" in input.row ? { row_found: input.row.found } : {}),
+    ...(input.row && "deleted" in input.row ? { row_deleted: input.row.deleted } : {}),
+    ...(input.row && "conversation" in input.row && input.row.conversation ? { row_conversation: input.row.conversation } : {}),
+    ...(messageIdHash ? { message_id_hash: messageIdHash } : {}),
+    ...(conversationIdHash ? { conversation_id_hash: conversationIdHash } : {}),
+  }));
+}
+
+/**
+ * Only for the trace (the answer is the same): is there such a row at all, and
+ * is it in the asked conversation? Never throws: a failed read is recorded,
+ * and the caller's 404 still goes out.
+ */
+async function readRowFactsForTrace(messageId: string, requestedChannelId: string | undefined): Promise<MessageContextRowFacts> {
+  try {
+    const row = await messageService.getMessage(messageId);
+    if (!row) return { found: false };
+    return {
+      found: true,
+      deleted: Boolean(row.deletedAt),
+      ...(requestedChannelId ? { conversation: row.channelId === requestedChannelId ? "requested" as const : "other" as const } : {}),
+    };
+  } catch (err) {
+    console.warn("[messages] context not-found row read for the trace failed:", serializeErrorForLog(err));
+    return { lookupFailed: true };
+  }
+}
+
+/** The first of `steps` that finds the message, each step's outcome kept in `record`. */
+async function firstContextHit<T extends { channelId: string; targetMessageId: string; messages: ReadonlyArray<{ id: string; deletedAt?: unknown }> }>(
+  steps: ReadonlyArray<readonly [MessageContextLookupStep, () => Promise<T | null>]>,
+  requestedChannelId: string | undefined,
+  record: MessageContextLookupRecord,
+): Promise<T | null> {
+  for (const [step, read] of steps) {
+    const found = await read();
+    if (!found) {
+      record.push(`${step}=miss`);
+      continue;
+    }
+    const deleted = Boolean(found.messages.find((message) => message.id === found.targetMessageId)?.deletedAt);
+    const here = !requestedChannelId || found.channelId === requestedChannelId;
+    record.push(`${step}=hit${deleted ? "_deleted" : ""}_${here ? "here" : "elsewhere"}`);
+    return found;
+  }
+  return null;
+}
+
 messageRouter.get("/context/:messageId", async (req, res) => {
   // A malformed id (e.g. a permalink whose `msg=` swallowed the CJK text after
   // it) is a client error, not a uuid-cast 500.
   const looksLikeFullUuid = UUID_RE.test(req.params.messageId);
   if (!looksLikeFullUuid && !isMessageShortId(req.params.messageId)) {
+    traceMessageContextNotFound({ reason: "id_invalid", messageId: req.params.messageId, idKind: "invalid", channelId: undefined });
     refuse(res, 400, { code: "message_id_invalid", error: "Invalid message id" });
     return;
   }
   if (typeof req.query.channelId === "string" && !UUID_RE.test(req.query.channelId)) {
+    traceMessageContextNotFound({ reason: "id_invalid", messageId: req.params.messageId, idKind: looksLikeFullUuid ? "uuid" : "short", channelId: undefined });
     refuse(res, 400, { code: "channel_id_invalid", error: "Invalid channel id" });
     return;
   }
@@ -1016,11 +1144,18 @@ messageRouter.get("/context/:messageId", async (req, res) => {
     const contextChannelId = queryJointResolved?.kind === "joint"
       ? queryJointResolved.canonicalChannelId
       : queryJointThreadProjection?.canonicalThreadChannelId ?? channelId;
-    if (channelId && !contextChannelId) {
-      // The context route's one not-found (a missing message, one in a channel the caller can't read, another server's): all three answer the same bytes.
-      refuse(res, 404, HUMAN_MESSAGE_NOT_FOUND_REFUSAL);
-      return;
-    }
+    const lookups: MessageContextLookupRecord = [];
+    const hiddenLookups: MessageContextLookupRecord = [];
+    const traceNotFound = (reason: MessageContextNotFoundReason, facts: { denied?: MessageContextDenied; row?: MessageContextRowFacts; historyLimited?: boolean } = {}) => traceMessageContextNotFound({
+      reason, plan, channelId, ...facts,
+      ...(lookups.length ? { lookups } : {}),
+      ...(hiddenLookups.length ? { hiddenLookups } : {}),
+      messageId: req.params.messageId,
+      idKind: looksLikeFullUuid ? "uuid" : "short",
+      historyCutoffPresent: Boolean(historyCutoff),
+    });
+    // A conversation that is gone leaves the message nowhere to be read: missing.
+    const traceDenied = (denied: MessageContextDenied) => traceNotFound(denied === "conversation_missing" ? "missing" : "not_visible", { denied });
     const contextBefore = parseContextWindowSide(req.query.before);
     const contextAfter = parseContextWindowSide(req.query.after);
     const contextQueryOptions = {
@@ -1032,15 +1167,24 @@ messageRouter.get("/context/:messageId", async (req, res) => {
       cutoff: Date | undefined,
       before: typeof contextBefore = contextBefore,
       after: typeof contextAfter = contextAfter,
-    ) => channelId
-      ? looksLikeFullUuid
-        ? await messageService.getMessageContextInChannel(contextChannelId!, req.params.messageId, before, after, cutoff, contextQueryOptions)
-          ?? await messageService.getThreadReplyContextForParentChannel(contextChannelId!, req.params.messageId, before, after, cutoff, contextQueryOptions)
-          ?? await messageService.getThreadParentContextByThreadChannelIdForParentChannel(contextChannelId!, req.params.messageId, before, after, cutoff, contextQueryOptions)
-        : await messageService.getMessageContextByShortId(contextChannelId!, req.params.messageId, before, after, cutoff, contextQueryOptions)
-          ?? await messageService.getThreadReplyContextByShortIdForParentChannel(contextChannelId!, req.params.messageId, before, after, cutoff, contextQueryOptions)
-          ?? await messageService.getThreadParentContextByThreadChannelIdForParentChannel(contextChannelId!, req.params.messageId, before, after, cutoff, contextQueryOptions)
-      : await messageService.getMessageContext(req.params.messageId, before, after, cutoff, contextQueryOptions);
+      record: MessageContextLookupRecord = lookups,
+    ) => {
+      const id = req.params.messageId;
+      const steps = channelId
+        ? looksLikeFullUuid
+          ? [
+            ["in_channel", () => messageService.getMessageContextInChannel(contextChannelId!, id, before, after, cutoff, contextQueryOptions)],
+            ["thread_reply", () => messageService.getThreadReplyContextForParentChannel(contextChannelId!, id, before, after, cutoff, contextQueryOptions)],
+            ["thread_parent", () => messageService.getThreadParentContextByThreadChannelIdForParentChannel(contextChannelId!, id, before, after, cutoff, contextQueryOptions)],
+          ] as const
+          : [
+            ["short_in_channel", () => messageService.getMessageContextByShortId(contextChannelId!, id, before, after, cutoff, contextQueryOptions)],
+            ["short_thread_reply", () => messageService.getThreadReplyContextByShortIdForParentChannel(contextChannelId!, id, before, after, cutoff, contextQueryOptions)],
+            ["short_thread_parent", () => messageService.getThreadParentContextByThreadChannelIdForParentChannel(contextChannelId!, id, before, after, cutoff, contextQueryOptions)],
+          ] as const
+        : [["any_channel", () => messageService.getMessageContext(id, before, after, cutoff, contextQueryOptions)]] as const;
+      return firstContextHit(steps, contextChannelId, record);
+    };
     type FoundContext = NonNullable<Awaited<ReturnType<typeof findContext>>>;
     // Where the found message is read from, and whether this person may read
     // it there: the same answer for a message inside the window and one behind it.
@@ -1078,9 +1222,10 @@ messageRouter.get("/context/:messageId", async (req, res) => {
         .find((projection) => projection.serverId === req.serverId);
       if (localReadProjection) responseChannelId = localReadProjection.localChannelId;
       const channel = await channelService.getChannel(responseChannelId);
-      if (!channel || channel.serverId !== req.serverId) return { denied: "conversation" as const };
+      if (!channel) return { denied: "conversation_missing" as const };
+      if (channel.serverId !== req.serverId) return { denied: "cross_server" as const };
       const canAccess = await channelService.canUserAccessChannel(responseChannelId, req.userId!, req.serverId!);
-      if (!canAccess) return { denied: "message" as const };
+      if (!canAccess) return { denied: "not_member" as const };
       // Local ids only: a thread target names this server's projection of it.
       const projectedTarget = canonicalTarget?.kind === "thread"
         ? { ...canonicalTarget, channelId: queryJointResolved?.localChannelId ?? canonicalTarget.channelId, threadChannelId: responseChannelId }
@@ -1094,7 +1239,7 @@ messageRouter.get("/context/:messageId", async (req, res) => {
       // read is "older than the history window", not "not found", and the
       // history paywall centers on it (task #8, frames 4, 5, 8, 9).
       // Only its location is needed: no window around it.
-      const hiddenContext = historyCutoff ? await findContext(undefined, 0, 0) : null;
+      const hiddenContext = historyCutoff ? await findContext(undefined, 0, 0, hiddenLookups) : null;
       const hiddenAccess = hiddenContext ? await authorizeContext(hiddenContext) : null;
       const hiddenTarget = hiddenContext && hiddenAccess?.denied === null && historyCutoff
         ? await messageService.getHiddenTargetPreview(hiddenContext.channelId, hiddenContext.targetMessageId, historyCutoff, {
@@ -1102,12 +1247,8 @@ messageRouter.get("/context/:messageId", async (req, res) => {
           viewerServerId: req.serverId,
         })
         : null;
-      addTraceEvent("message_context.not_found", {
-        plan,
-        history_cutoff_present: Boolean(historyCutoff),
-        history_limited: Boolean(hiddenTarget),
-      });
       if (hiddenTarget && hiddenAccess?.denied === null) {
+        traceNotFound("out_of_history", { historyLimited: true });
         notePaywallHit(req, "history_30d");
         // Still a 404 for older clients, which treat it as not found.
         // refusal-ok: top-level channelId, targetMessageId, canonicalTarget and hiddenTarget place the history paywall on the hidden target (web hiddenHistoryStore.ts readHistoryLimitedError reads the last three); refuse() writes no top-level fields
@@ -1122,12 +1263,30 @@ messageRouter.get("/context/:messageId", async (req, res) => {
         });
         return;
       }
+      if (hiddenAccess?.denied) {
+        traceDenied(hiddenAccess.denied);
+      } else if (hiddenAccess) {
+        // Found where asked and readable, behind the window, but with no preview for the paywall
+        // (a system or retracted message): out of history, with the plain 404.
+        traceNotFound("out_of_history");
+      } else if (!looksLikeFullUuid) {
+        // A short id has no server-wide lookup: no match in the asked conversation.
+        traceNotFound("missing");
+      } else {
+        const row = await readRowFactsForTrace(req.params.messageId, contextChannelId);
+        traceNotFound(
+          // With no channelId every lookup searched everywhere, so a row that exists yet was missed has no known cause.
+          "lookupFailed" in row ? "unclassified" : !row.found ? "missing" : channelId ? "wrong_channel" : "unclassified",
+          { row },
+        );
+      }
       refuse(res, 404, HUMAN_MESSAGE_NOT_FOUND_REFUSAL);
       return;
     }
 
     const access = await authorizeContext(context);
     if (access.denied) {
+      traceDenied(access.denied);
       // A message whose conversation is missing, on another server or one the
       // caller can't read answers exactly like a missing message: with a
       // foreign `channelId` the lookup runs in that channel (short ids too),
@@ -1277,9 +1436,10 @@ messageRouter.get("/channel/:channelId", async (req, res) => {
     // (services/syncHorizon.ts): every transaction below it had finished, so
     // its rows were visible to this read. A client whose first history read
     // this is can start sync:resume from it instead of racing the socket's
-    // `sync:horizon` against this request. Keep this read BEFORE the page
+    // `sync:horizon` against this request, and with its seq (X-Sync-Seq) as
+    // its first lastSeq. Keep this read BEFORE the page
     // query: a horizon taken after it could pass rows the page never saw.
-    const startingHorizon = direction === "latest" ? await readSyncHorizon() : null;
+    const startingHorizon = direction === "latest" ? await readSyncStart() : null;
     const page = await tracePhase(
       () => messageService.listMessagesWithCoverage(storageChannelId, limit, beforeSeq, afterSeq, historyCutoff, {
         traceQuery: createTraceDbQueryTracer("messages.paged"),
@@ -1352,8 +1512,10 @@ messageRouter.get("/channel/:channelId", async (req, res) => {
           }),
         )
       : undefined;
-    // The cutoff did leave older messages out of what this person reads.
-    if (hiddenHistory) notePaywallHit(req, "history_30d");
+    // The cutoff did leave older messages out of what this person reads; not
+    // for a read sent ahead of any open (the web's idle prefetch): nobody saw
+    // the paywall then, and the open's own read records it.
+    if (hiddenHistory && req.get(PREFETCH_REQUEST_HEADER) !== PREFETCH_REQUEST_IDLE) notePaywallHit(req, "history_30d");
 
     // task #809 (inline replies cold path): thread summaries for THIS page's
     // parents ride the same response — the client must never need a second
@@ -1395,6 +1557,8 @@ messageRouter.get("/channel/:channelId", async (req, res) => {
       thread_summaries_count: Object.keys(threadSummariesByParentMessageId).length,
     });
     if (startingHorizon) res.setHeader(SYNC_HORIZON_HEADER, startingHorizon.horizon);
+    // The seq from the same statement: a fresh page starts sync:resume at (seq, horizon).
+    if (startingHorizon && startingHorizon.seq !== null) res.setHeader(SYNC_SEQ_HEADER, String(startingHorizon.seq));
     res.json({
       messages: messagesWithQuotes,
       threadSummariesByParentMessageId,
@@ -1669,7 +1833,6 @@ messageRouter.post("/forward", async (req, res) => {
           bundleMetadata: baseActionMetadata,
           requestId,
           randomId: parsedRandomId,
-          onPaywallHit: (kind) => notePaywallHit(req, kind),
           onPhase: (next) => { destinationPhase = next; },
         });
       } catch (error) {
@@ -1851,7 +2014,9 @@ async function createHumanMessage(
       refuse(res, 400, { code: "invalid_request", error: "Invalid message request body" });
       return;
     }
-    const { channelId, content, attachmentIds, asTask } = parsedBody;
+    const { channelId, attachmentIds, asTask } = parsedBody;
+    // A leading U+FEFF is not content: gone before the checks and the send.
+    const content = stripLeadingBomIfString(parsedBody.content);
     const randomId = parseRandomId(req.body.randomId);
     if (randomId === INVALID_RANDOM_ID) {
       refuse(res, 400, { code: "invalid_request", error: `randomId must be a non-empty string with at most ${MAX_RANDOM_ID_LENGTH} characters` });
@@ -1884,18 +2049,12 @@ async function createHumanMessage(
     const admission = await checkHumanPostAdmission(req.serverId!, userId, channelId);
     if (!admission.ok) {
       if (admission.refusal === "billing_read_only") {
-        if (admission.billing.reason === "joint_over_limit") notePaywallHit(req, "joint_channel_read_only");
         answerChannelBillingReadOnly(res, admission.billing);
         return;
       }
       const refusal = HUMAN_POST_REFUSALS[admission.refusal];
       refuse(res, refusal.status, { code: refusal.code, error: refusal.error });
       return;
-    }
-    const { channel } = admission;
-    // Agent Lounge: posting is joining (announced as POST /channels/:id/join does).
-    if (channel.type === "channel" && await channelService.ensureLoungeHumanMember(channelId, userId)) {
-      req.app.get("io")?.to(`server:${req.serverId}`).emit("channel:members-updated", { channelId });
     }
 
     // Fast typed rejection for an already-fenced source. The persistence
@@ -2024,6 +2183,33 @@ messageRouter.post("/mention-actions/execute", async (req, res) => {
     }
 
     const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator | undefined;
+    // The "@X was added to this channel." notice of each add that committed
+    // (private_mention_add_v0), broadcast as the Add members route does, as
+    // soon as its own add commits: a later row failing never loses it.
+    const membershipIo = req.app.get("io");
+    const noticeBroadcasts: Promise<void>[] = [];
+    const onMembershipNotice = (notice: MentionAddMembershipNotice) => {
+      if (!membershipIo || !agentOrchestrator) return;
+      // Every other server's copy of a joint channel re-reads its roster
+      // (the add has committed, whatever the broadcast does).
+      for (const localChannelId of notice.jointLocalChannelIds ?? []) {
+        if (localChannelId !== notice.channelId) membershipIo.to(`channel:${localChannelId}`).emit("channel:members-updated", { channelId: localChannelId });
+      }
+      // The joint-aware writer: a joint notice is already in canonical storage
+      // and goes to every server's copy; any other channel's as before.
+      noticeBroadcasts.push(messageService.broadcastSystemMessageToLocalSurfaces(membershipIo, agentOrchestrator, notice.channelId, notice.message.content, {
+        inboxFactPolicy: {
+          mode: "record",
+          producer: notice.target.type === "agent" ? "channel.agent_membership" : "channel.human_membership",
+          reason: `${notice.target.type} membership changes are shared channel activity`,
+          causalActor: { type: "user", id: notice.actorUserId },
+        },
+        ...(notice.target.type === "agent" && { historyOnlySubjects: [{ type: "agent" as const, id: notice.target.id, name: notice.target.name }] }),
+        persistedMessage: notice.message,
+      }).then(() => undefined, (err: unknown) => {
+        console.error(`[messages.mention-actions.execute] failed to broadcast the membership notice of ${notice.target.id}:`, err);
+      }));
+    };
     const executionOptions: MentionActionExecutionOptions = agentOrchestrator
       ? {
           notifyAgent: ({ messageId, targetId }) =>
@@ -2033,18 +2219,23 @@ messageRouter.post("/mention-actions/execute", async (req, res) => {
               targetId,
               { requireQueueReceipt: true, nonMemberMention: true },
             ),
+          onMembershipNotice,
         }
-      : {};
+      : { onMembershipNotice };
     const results: MentionActionResult[] = [];
-    for (const resolutionId of resolutionIds) {
-      results.push(await executeMentionActionId(
-        resolutionId,
-        serverId,
-        "user",
-        userId,
-        actionKind,
-        executionOptions,
-      ));
+    try {
+      for (const resolutionId of resolutionIds) {
+        results.push(await executeMentionActionId(
+          resolutionId,
+          serverId,
+          "user",
+          userId,
+          actionKind,
+          executionOptions,
+        ));
+      }
+    } finally {
+      await Promise.all(noticeBroadcasts);
     }
     if (agentOrchestrator && actionKind === "add") {
       await Promise.all(
@@ -2112,6 +2303,7 @@ messageRouter.get("/:messageId/reactions/actors", async (req, res) => {
     await channelService.assertChannelNotArchived(localChannelId);
     const localChannel = await channelService.getChannel(localChannelId);
     if (!localChannel) {
+      setRequestTraceErrorCode(res, "message_not_found");
       // refusal-ok: must stay byte-identical to loadVisibleMessageForUser's not-found for a missing or hidden message (the resolver's codeless 404, which historyWindow.byId.api.test.ts pins without a code); they move together
       res.status(404).json({ error: "Message not found" });
       return;
@@ -2216,12 +2408,16 @@ messageRouter.post("/:messageId/reactions", async (req, res) => {
       refuse(res, 403, REACTION_MEMBERSHIP_REQUIRED_HUMAN_REFUSAL);
       return;
     }
+    if (await isTaskConversationReadOnlyById(req.serverId!, localChannelId)) {
+      const refusal = HUMAN_POST_REFUSALS.joint_task_read_only;
+      refuse(res, refusal.status, { code: refusal.code, error: refusal.error });
+      return;
+    }
 
     await channelService.assertChannelNotArchived(localChannelId);
 
     const billingReadOnly = await getChannelBillingReadOnly(localChannelId, req.serverId!);
     if (billingReadOnly) {
-      if (billingReadOnly.reason === "joint_over_limit") notePaywallHit(req, "joint_channel_read_only");
       answerChannelBillingReadOnly(res, billingReadOnly);
       return;
     }
@@ -2297,12 +2493,16 @@ messageRouter.delete("/:messageId/reactions", async (req, res) => {
       refuse(res, 403, REACTION_MEMBERSHIP_REQUIRED_HUMAN_REFUSAL);
       return;
     }
+    if (await isTaskConversationReadOnlyById(req.serverId!, localChannelId)) {
+      const refusal = HUMAN_POST_REFUSALS.joint_task_read_only;
+      refuse(res, refusal.status, { code: refusal.code, error: refusal.error });
+      return;
+    }
 
     await channelService.assertChannelNotArchived(localChannelId);
 
     const billingReadOnly = await getChannelBillingReadOnly(localChannelId, req.serverId!);
     if (billingReadOnly) {
-      if (billingReadOnly.reason === "joint_over_limit") notePaywallHit(req, "joint_channel_read_only");
       answerChannelBillingReadOnly(res, billingReadOnly);
       return;
     }

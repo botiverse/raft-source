@@ -20,7 +20,7 @@
 // server-mode answer.
 //
 // Fixture: __fixtures__/oauthServerModeFrozen.json
-// sha256:  7b6e85944a023ac3c001d18b5ae1f50a55b7a3fb016600f94731b8ff2cb21dbd
+// sha256:  f6020f2ba76528a5d51d59fde67c8917a10c953e7f1333120dda36b2681a3aad
 // From phase 3a PR 1 on, a PR that changes the fixture is blocked (review
 // rule; the last test pins the sha256 above, so the change shows here too).
 // Reviewed changes: per-App RS256 agent tokens (Tenny's design) add the RS256
@@ -29,6 +29,11 @@
 // The Agent `owner_sub` claim (#proj-apps:#75, #15431, approved by Tenny) adds
 // "owner_sub" to discovery's claims_supported; a person's login never carries
 // it, so nothing else moved.
+// A person's Server-bound token names its installation (#proj-stamp:#174,
+// for Tenny's review): every login row whose App has an active installation
+// on S ends its token answer with "installation_id", the first new UUID after
+// the token body, so later UUIDs in those records move up by one; server-local
+// rows without an installation row did not change.
 //
 // Normalisation (Normaliser below), applied to request lines, header values,
 // bodies and the decoded ID token; everything else is kept byte for byte,

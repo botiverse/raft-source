@@ -64,6 +64,18 @@ export interface RunnerRecord {
   lifecycle: RunnerState;
   backoffUntil?: number;
   stopping: boolean;
+  /**
+   * Parked (`degraded`) because the server terminally rejected this runner's
+   * credential (health.json `terminalUnlinked`). Unlike a crash/config park,
+   * this one lifts itself once that marker is gone: setup/attach/adopt clear
+   * it when they write a new credential (see `releaseUnlinkedPark`).
+   */
+  parkedUnlinked?: boolean;
+  /**
+   * `apiKeyFingerprint` of the attachment key read when the service spawned
+   * this runner. Unset for runners the service did not spawn (adopted pids).
+   */
+  apiKeyFingerprint?: string;
 }
 
 /**
@@ -240,5 +252,25 @@ export function applyRunnerReset(rec: RunnerRecord): boolean {
   if (rec.lifecycle !== "degraded") return false;
   rec.lifecycle = "stopped";
   rec.backoffUntil = undefined;
+  rec.parkedUnlinked = undefined;
+  return true;
+}
+
+/**
+ * Un-park a runner that was parked only for a terminal unlink, once
+ * health.json no longer carries the marker (a new credential was written)
+ * and the server is not crash/config degraded. `degraded → stopped`, so the
+ * next reconcile spawns it with the new credential without a service
+ * restart. Returns true iff a transition was applied.
+ */
+export function releaseUnlinkedPark(
+  rec: RunnerRecord,
+  disk: { terminalUnlinked: boolean; degraded: boolean },
+): boolean {
+  if (rec.lifecycle !== "degraded" || rec.parkedUnlinked !== true) return false;
+  if (disk.terminalUnlinked || disk.degraded) return false;
+  rec.lifecycle = "stopped";
+  rec.backoffUntil = undefined;
+  rec.parkedUnlinked = undefined;
   return true;
 }

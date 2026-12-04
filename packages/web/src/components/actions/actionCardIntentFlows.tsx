@@ -17,7 +17,7 @@ import type { ComponentProps, ReactNode, RefObject } from "react";
 import { useIntl } from "react-intl";
 import type { IntlShape } from "react-intl";
 import { GENERAL_UPGRADE_GATE, PRO_AGENT_SEAT_BLOCK_SIZE, isActionCardReadOnlyInServer, isSafeOAuthReturnUrl, isUpgradeGate, seatsAddPurposeTenths } from "@botiverse/raft-shared";
-import type { ActionCardMetadata, ActionCardResult, ActionCardSpecIntent, SeatRequestOutcome, SeatsAddPurpose, StoredActionCardAction, UpgradeGate } from "@botiverse/raft-shared";
+import type { ActionCardMetadata, ActionCardResult, ActionCardSpecIntent, ProPricing, SeatRequestOutcome, SeatsAddPurpose, StoredActionCardAction, UpgradeGate } from "@botiverse/raft-shared";
 import api from "../../api/client";
 import { usePaywallShown } from "../../analytics/paywall";
 import { markAgentFeedbackSent } from "../../feedback/agentFeedbackSentFlag";
@@ -39,6 +39,7 @@ import type { ActionCardMutationResponse, useActionCardEvents } from "./actionCa
 import { deferredDialog, lazyDialog } from "../../boot/deferredUi";
 import type { FeedbackCardDialog as FeedbackCardDialogComponent } from "./FeedbackCardDialog";
 import type { InstallAppCardDialog as InstallAppCardDialogComponent } from "./InstallAppCardDialog";
+import { shownMarkExecutedRefusal } from "./markExecutedRefusal";
 
 // Dialogs a card opens on a click stay out of the first download (boot/deferredUi).
 const AddMembersDialog = deferredDialog(() => import("../channel/AddMembersDialog"));
@@ -258,6 +259,8 @@ export interface MarkActionCardExecuted {
    * a card of another type.
    */
   mcpConnectionGranted: () => Promise<void>;
+  /** An invite card's dialog sent or connected something (the server checks what); nothing for another type. */
+  externalInvites: () => Promise<void>;
 }
 
 /**
@@ -297,14 +300,8 @@ export function useMarkActionCardExecuted({ messageId, metadata, emitEvent, appl
       // authorized, and in that case nothing was created: the operator closed the dialog believing
       // the Agent can now use the MCP server, while the runtime keeps refusing it. Everything else
       // keeps the old behaviour -- the resource really does exist and the card catches up on refresh.
-      const refusal = err as { response?: { status?: number; data?: { error?: string; code?: string } } } | null;
-      const refusalCode = refusal?.response?.data?.code;
-      if (refusalCode === "MCP_CONNECTION_NOT_AUTHORIZED" || refusalCode === "MCP_CONNECTION_RESULT_MISMATCH") {
-        setError(
-          refusal?.response?.data?.error
-            ?? formatMessage({ id: "actionCard.executeFailed" }),
-        );
-      }
+      const shown = shownMarkExecutedRefusal(err);
+      if (shown) setError(shown.text ?? formatMessage({ id: "actionCard.executeFailed" }));
       // Don't surface other mark-executed failures — the resource is already
       // created. Worst case the card stays "prepared" until refresh.
       console.error("Failed to mark action card executed:", err);
@@ -344,7 +341,10 @@ export function useMarkActionCardExecuted({ messageId, metadata, emitEvent, appl
     // some managers and would otherwise leak through a message body.
     await markExecuted({ kind: "mcp-connection", mcpServerId: action.mcpServerId, agentId: action.agentId });
   }, [action, emitEvent, markExecuted]);
-  return useMemo(() => ({ channel, agent, channelMembers, agentMigration, mcpConnectionGranted }), [agent, agentMigration, channel, channelMembers, mcpConnectionGranted]);
+  const externalInvites = useCallback(async () => {
+    if (action.type === "channel:invite_external") await markExecuted({ kind: "external-invites", channelId: action.channel, addresses: action.addresses });
+  }, [action, markExecuted]);
+  return useMemo(() => ({ channel, agent, channelMembers, agentMigration, mcpConnectionGranted, externalInvites }), [agent, agentMigration, channel, channelMembers, externalInvites, mcpConnectionGranted]);
 }
 
 /** The `open` intents of Raft's create dialogs, with the card type each one prefills from (`metadata.action`). */
@@ -393,6 +393,11 @@ export function useActionCardCreateDialog({ messageId, metadata, dialogFunnel, m
   const migrateAgentId = action.type === "agent:migrate" ? action.agentId ?? null : null;
   const migrateAgent = useAgentStore((state) => (migrateAgentId
     ? state.agents.find((candidate) => candidate.id.toLowerCase() === migrateAgentId.toLowerCase() && !candidate.deletedAt) ?? null
+    : null));
+  // The agent that prepared the card, as this viewer's agents list names it (an agent:create card's proposed env vars say whose they are).
+  const requesterAgentId = metadata.requesterAgentId ?? null;
+  const requesterAgent = useAgentStore((state) => (requesterAgentId
+    ? state.agents.find((candidate) => candidate.id === requesterAgentId) ?? null
     : null));
   const machines = useMachineStore((state) => state.machines);
   const billingPlan = useServerStore((state) => state.billing?.plan);
@@ -458,6 +463,8 @@ export function useActionCardCreateDialog({ messageId, metadata, dialogFunnel, m
         prefilledHosting={action.hosting}
         prefilledHostedModel={action.model}
         prefilledRuntime={action.suggestedRuntime}
+        prefilledEnvVars={action.suggestedEnvVars}
+        prefilledEnvVarsProposer={requesterAgent ? requesterAgent.displayName || requesterAgent.name : undefined}
         actionCardMessageId={messageId}
         actionCardConfirmationVersion={metadata.confirmationVersion}
         onCreated={agentCreated}
@@ -485,6 +492,7 @@ export function useActionCardCreateDialog({ messageId, metadata, dialogFunnel, m
   } else if (isOpen && action.type === "agent:migrate" && migrateAgent) {
     dialog = (
       <AgentMigrationDialog
+        entry="action_card"
         agent={migrateAgent}
         machines={machines}
         sourceMachineId={migrateAgent.machineId ?? null}
@@ -624,18 +632,21 @@ export function useActionCardNativeConfirm({ messageId, metadata, dialogFunnel, 
 interface SeatRequestCheck {
   requesterAllowed: boolean;
   seatsShort: number;
+  /** The card's server's pricing, which the seats were counted under (the open server may be another); absent from an older server. */
+  pricing?: ProPricing;
 }
 
-/** The add-seats dialog's sum row for what a seat request is for, in the owner's words. */
-function seatRequestSumRow(formatMessage: FormatMessage, seats: number, purpose: SeatsAddPurpose, requesterName: string): Pick<AddSeatsNeed, "tenths" | "label"> {
-  const row = (label: string) => ({ tenths: seatsAddPurposeTenths(purpose), label });
+/** The add-seats dialog's sum row for what a seat request is for, in the owner's words, counted under the server's pricing. */
+function seatRequestSumRow(formatMessage: FormatMessage, seats: number, purpose: SeatsAddPurpose, requesterName: string, pricing: ProPricing): Pick<AddSeatsNeed, "tenths" | "label"> {
+  const tenths = seatsAddPurposeTenths(purpose, pricing);
+  const row = (label: string) => ({ tenths, label });
   switch (purpose.kind) {
     case "agent:create":
       return row(formatMessage({ id: "addSeats.createAgent.label" }, { name: purpose.name }));
     case "assistant:create":
       return row(formatMessage({ id: "addSeats.request.assistantLabel" }, { requester: requesterName }));
     case "invite":
-      return row(formatMessage({ id: "addSeats.invite.label" }, { count: seatsAddPurposeTenths(purpose) / PRO_AGENT_SEAT_BLOCK_SIZE }));
+      return row(formatMessage({ id: "addSeats.invite.label" }, { count: tenths / PRO_AGENT_SEAT_BLOCK_SIZE }));
     case "member:promote":
       return row(formatMessage({ id: "addSeats.promote.label" }, { name: purpose.name }));
     case "join":
@@ -671,7 +682,8 @@ export function useSeatRequestFlow({ messageId, metadata, canOperateCard, cardSe
 }): { start: () => Promise<void>; dialogs: ReactNode } {
   const { formatMessage } = useIntl();
   const loadBilling = useServerStore((state) => state.loadBilling);
-  const [seatsShortNow, setSeatsShortNow] = useState<number | null>(null);
+  // What the check counted: seats short, under the card's server's pricing.
+  const [shortNow, setShortNow] = useState<{ seats: number; pricing: ProPricing } | null>(null);
   const [sendBackName, setSendBackName] = useState<string | null>(null);
   const seatRequest = metadata.action.type === "seats:add" ? metadata.action : null;
   const seatPurpose = seatRequest?.purpose ?? null;
@@ -695,7 +707,7 @@ export function useSeatRequestFlow({ messageId, metadata, canOperateCard, cardSe
         await completeSeatRequest();
         return;
       }
-      setSeatsShortNow(check.seatsShort);
+      setShortNow({ seats: check.seatsShort, pricing: check.pricing ?? "seat_v1" });
     } catch (err) {
       setError(actionCardErrorText(err, formatMessage({ id: "actionCard.executeFailed" })));
     } finally {
@@ -703,9 +715,9 @@ export function useSeatRequestFlow({ messageId, metadata, canOperateCard, cardSe
     }
   }, [completeSeatRequest, formatMessage, loadBilling, messageId, setBusy, setError]);
 
-  const closeAddSeats = useCallback(() => setSeatsShortNow(null), []);
+  const closeAddSeats = useCallback(() => setShortNow(null), []);
   const handleSeatsAdded = useCallback(() => {
-    setSeatsShortNow(null);
+    setShortNow(null);
     setBusy(true);
     completeSeatRequest()
       .catch((err) => setError(actionCardErrorText(err, formatMessage({ id: "actionCard.executeFailed" }))))
@@ -717,13 +729,13 @@ export function useSeatRequestFlow({ messageId, metadata, canOperateCard, cardSe
   }, [messageId]);
 
   // The add-seats dialog, in the owner's words for what it's for.
-  const seatNeed: AddSeatsNeed | null = useMemo(() => (seatsShortNow === null || !seatRequest?.purpose ? null : {
-    ...seatRequestSumRow(formatMessage, seatRequest.seats, seatRequest.purpose, requesterName),
-    title: formatMessage({ id: "addSeats.request.title" }, { count: seatsShortNow, requester: requesterName }),
+  const seatNeed: AddSeatsNeed | null = useMemo(() => (shortNow === null || !seatRequest?.purpose ? null : {
+    ...seatRequestSumRow(formatMessage, seatRequest.seats, seatRequest.purpose, requesterName, shortNow.pricing),
+    title: formatMessage({ id: "addSeats.request.title" }, { count: shortNow.seats, requester: requesterName }),
     hint: formatMessage({ id: "addSeats.request.hint" }, { requester: requesterName, server: cardServerName, ...purposeCopyValues(seatRequest.purpose) }),
     resume: formatMessage({ id: "addSeats.request.resume" }, { requester: requesterName, ...purposeCopyValues(seatRequest.purpose) }),
     gate: seatGate,
-  }), [cardServerName, formatMessage, requesterName, seatGate, seatRequest, seatsShortNow]);
+  }), [cardServerName, formatMessage, requesterName, seatGate, seatRequest, shortNow]);
 
   const dialogs = (
     <>

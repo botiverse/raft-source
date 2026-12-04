@@ -1,5 +1,4 @@
-import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
+import { dbTestEveryCase as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { getDb } from "../db/index";
 import { users } from "../db/schema";
@@ -33,7 +32,6 @@ const ENV = {
 afterEach(async () => {
   resetProductFeedbackRouteBindingCacheForTest();
   setSharedRouteBindingStoreForTest(null);
-  await closeTestDatabase();
 });
 
 /** Redis as every task sees it: key → expiry. */
@@ -51,7 +49,6 @@ function memorySharedStore(nowMs: () => number = Date.now) {
 }
 
 async function seed(): Promise<void> {
-  await openTestDatabase("pglite://");
   await getDb().insert(users).values({
     id: USER_ID,
     email: "route-user@example.com",

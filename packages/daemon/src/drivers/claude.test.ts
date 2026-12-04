@@ -254,7 +254,7 @@ process.stdin.on("data", () => {
   }
 });
 
-// The answer tool (continuation_tool_v0) end to end through the driver: the
+// The answer tool (continuations_pilot_v0) end to end through the driver: the
 // launch's managed MCP server lists answer_continuation and the runtime gets
 // RAFT_CONTINUATION_TOOL only with the flag on; the tool runs this launch's
 // own `raft` wrapper (here over a fake CLI that prints what it was given),
@@ -326,7 +326,7 @@ async function withManagedMcp<T>(url: string, run: (client: Client) => Promise<T
   }
 }
 
-test("continuation_tool_v0 on: the launch lists answer_continuation, sets RAFT_CONTINUATION_TOOL, and the tool runs this launch's raft as this agent", async () => {
+test("continuations_pilot_v0 on: the launch lists answer_continuation, sets RAFT_CONTINUATION_TOOL, and the tool runs this launch's raft as this agent", async () => {
   const restoreFetch = mockCatalogFetch();
   const { tmp, capture } = await spawnWithAnswerTool(true);
   try {
@@ -347,7 +347,7 @@ test("continuation_tool_v0 on: the launch lists answer_continuation, sets RAFT_C
   }
 });
 
-test("continuation_tool_v0 off: no tool listed and no RAFT_CONTINUATION_TOOL", async () => {
+test("continuations_pilot_v0 off: no tool listed and no RAFT_CONTINUATION_TOOL", async () => {
   const restoreFetch = mockCatalogFetch();
   const { tmp, capture } = await spawnWithAnswerTool(false);
   try {
@@ -726,4 +726,44 @@ test("#proj-runtime:#41: claude driver stops one subagent with stop_task by its 
   assert.deepEqual(driver.parseLine(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: "raft-stop-task-1", response: {} } })), []);
   const ended = driver.parseLine(JSON.stringify({ type: "system", subtype: "task_notification", task_id: "a95d2fee03aad9ac2", tool_use_id: "toolu_spawn1", status: "stopped" }));
   assert.deepEqual(ended.map((event) => [event.kind, (event as { taskStatus?: string }).taskStatus]), [["subagent_progress", "stopped"]]);
+});
+
+test("#oar-raft:#67: ClaudeDriver auto-declines MCP elicitation control_request (form and url) and ignores unrelated lines", () => {
+  const driver = new ClaudeDriver();
+  const formLine = JSON.stringify({
+    type: "control_request",
+    request_id: "req-form-1",
+    request: {
+      subtype: "elicitation",
+      mcp_server_name: "probe",
+      message: "Confirm?",
+      mode: "form",
+      requested_schema: { type: "object", properties: { ok: { type: "boolean" } } },
+    },
+  });
+  const urlLine = JSON.stringify({
+    type: "control_request",
+    request_id: "req-url-2",
+    request: {
+      subtype: "elicitation",
+      mcp_server_name: "probe",
+      message: "Approve?",
+      mode: "url",
+      url: "https://example.com/a",
+      elicitation_id: "u1",
+    },
+  });
+  assert.deepEqual(JSON.parse(driver.encodeControlResponse(formLine)!), {
+    type: "control_response",
+    response: { subtype: "success", request_id: "req-form-1", response: { action: "decline" } },
+  });
+  assert.deepEqual(JSON.parse(driver.encodeControlResponse(urlLine)!), {
+    type: "control_response",
+    response: { subtype: "success", request_id: "req-url-2", response: { action: "decline" } },
+  });
+  assert.equal(driver.encodeControlResponse(JSON.stringify({ type: "control_request", request_id: "r3", request: { subtype: "can_use_tool" } })), null);
+  assert.equal(driver.encodeControlResponse(JSON.stringify({ type: "control_request", request_id: "", request: { subtype: "elicitation" } })), null);
+  assert.equal(driver.encodeControlResponse(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: "r4" } })), null);
+  assert.equal(driver.encodeControlResponse("not json with \"control_request\""), null);
+  assert.equal(driver.encodeControlResponse(JSON.stringify({ type: "system", subtype: "init" })), null);
 });

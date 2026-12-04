@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {
-  buildActionCardPresentation, buildActionCardSpec, parseActionCardSpec, withActionCardForms, type ActionCardAction, type ActionCardMetadata, type ActionCardSpecCard,
+  buildActionCardPresentation, buildActionCardSpec, parseActionCardSpec, withActionCardForms, type ActionCardMetadata, type ActionCardSpecCard, type StoredActionCardAction,
 } from "@botiverse/raft-shared";
 import { setActionCardFormHandlerForTest } from "./actionCardForms";
 import {
@@ -13,7 +13,7 @@ import {
 } from "./actionCardPresentation";
 
 const ALICE = "0b1e7c4e-1d2a-4f6b-9c3d-5e7f8a9b0c1d";
-const action: ActionCardAction = { type: "channel:create", name: "launch", visibility: "public", initialHumans: [ALICE] };
+const action: StoredActionCardAction = { type: "channel:create", name: "launch", visibility: "public", initialHumans: [ALICE] };
 
 function metadata(presentation: ActionCardMetadata["presentation"]): ActionCardMetadata {
   return { kind: "action-card", action, presentation, state: "prepared", result: null };
@@ -118,6 +118,29 @@ const FORMS = {
   },
 };
 const buttonsOf = (card: ActionCardSpecCard) => Object.entries(card.spec.elements).flatMap(([id, node]) => node.type === "Button" ? [{ id, action: node.props.action, label: node.props.label.text.en }] : []);
+
+test("a closed card is served to people as expired with who closed it, and read by an agent as closed; a declined one is expired for both", () => {
+  const closedBy = { userId: ALICE, handle: "alice" };
+  const stored: ActionCardMetadata = { ...metadata(actionCardPresentationFor(action)), state: "closed", closedAt: "2026-11-23T10:00:00.000Z", closedBy };
+  const served = withStoredActionCardSpec(stored);
+  assert.equal(served.state, "expired", "a state every released client knows");
+  assert.deepEqual([served.closedAt, served.closedBy], [stored.closedAt, closedBy], "what tells it from an expiry travels with it");
+  assert.equal(stored.state, "closed", "what is stored is not touched");
+  // An agent's view, from storage (prepare, withdraw) and from a read built for people (the message reads).
+  for (const source of [stored, served]) {
+    const read = withoutAgentHiddenActionCardSpec(source);
+    assert.equal(read.state, "closed");
+    assert.deepEqual(read.closedBy, closedBy);
+    assert.equal("card" in (read.presentation ?? {}), false);
+  }
+  assert.equal((messageWithoutAgentHiddenActionCardSpec({ id: "m1", actionMetadata: served }).actionMetadata as ActionCardMetadata).state, "closed");
+  // A card that expired stays expired for an agent, and a declined card is served expired to both, as before.
+  const expired: ActionCardMetadata = { ...metadata(actionCardPresentationFor(action)), state: "expired" };
+  assert.equal(withoutAgentHiddenActionCardSpec(withStoredActionCardSpec(expired)).state, "expired");
+  const declined: ActionCardMetadata = { ...metadata(actionCardPresentationFor(action)), state: "declined" };
+  assert.equal(withStoredActionCardSpec(declined).state, "expired");
+  assert.equal(withoutAgentHiddenActionCardSpec(withStoredActionCardSpec(declined)).state, "expired");
+});
 
 test("withActionCardForms: an execute with a confirm opens the form (the confirm goes); a card with no button gets one", () => {
   // No first-party builder sends a confirm now (the install card's dialog is the client's own, Q1):

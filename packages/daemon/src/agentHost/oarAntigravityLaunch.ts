@@ -23,25 +23,32 @@
 // once, losing its runtime context but not its memory or Raft history.
 
 import type { InstallationSnapshot } from "@botiverse/oar";
-import { hydrateRuntimeConfig, runtimeConfigToLaunchFields } from "@botiverse/raft-shared";
+import { getRuntimeDisplayName, hydrateRuntimeConfig, runtimeConfigToLaunchFields } from "@botiverse/raft-shared";
 import { prepareAntigravityEnvironment, resolveAntigravitySpawn } from "../drivers/index";
 import type { SpawnContext } from "../drivers/types";
 import { loadOarRuntime } from "../oarLoader";
 import { launchEnvOverlay } from "./oarGrokLaunch";
 import { OarLaunchDeclined, type OarLaunch } from "./oarLaunch";
+import { RuntimeInstallationSetupError } from "../spawnFailureErrors";
 
 /** A prepared Antigravity launch as an OAR launch. */
 export function antigravityOarLaunch(
   ctx: SpawnContext,
-  plan: { command: string; env: NodeJS.ProcessEnv },
+  plan: { command: string; env: NodeJS.ProcessEnv; version?: string },
   inherited: NodeJS.ProcessEnv = process.env,
 ): OarLaunch {
   const { model, reasoningEffort } = runtimeConfigToLaunchFields(hydrateRuntimeConfig(ctx.config));
   const resume = ctx.config.sessionId?.trim();
+  const version = plan.version?.trim();
   const pinned = Boolean(model) && model !== "default";
   return {
     runtimeId: "antigravity",
-    installation: { kind: "available", via: "executable", command: plan.command },
+    installation: {
+      kind: "available",
+      via: "executable",
+      command: plan.command,
+      ...(version ? { version } : {}),
+    },
     options: {
       cwd: ctx.workingDirectory,
       env: launchEnvOverlay(plan.env, inherited),
@@ -59,20 +66,21 @@ export function antigravityOarLaunch(
 }
 
 /**
- * Resolves the `agy` command OAR will launch: prefers OAR's own installation
- * probe (which checks `OAR_ANTIGRAVITY_BIN`, PATH, `%LOCALAPPDATA%\agy\bin\agy.exe`
- * on Windows / `~/.local/bin/agy` on POSIX, and rejects unsupported versions)
- * so Windows launches pass the actual executable/shim to OAR rather than a
- * node-host wrapper. Falls back to `resolveAntigravitySpawn` only when OAR
- * reports no installation.
+ * Resolves the `agy` executable and detected version OAR will launch: prefers
+ * OAR's own installation probe (which checks `OAR_ANTIGRAVITY_BIN`, PATH,
+ * `%LOCALAPPDATA%\agy\bin\agy.exe` on Windows / `~/.local/bin/agy` on POSIX,
+ * and rejects unsupported versions) so Windows launches pass the actual
+ * executable/shim to OAR rather than a node-host wrapper and turn/stall
+ * telemetry records `runtime_cli_version`. Falls back to
+ * `resolveAntigravitySpawn` only when OAR reports no installation.
  */
-export async function resolveAntigravityOarCommand(
+export async function resolveAntigravityOarInstallation(
   env: NodeJS.ProcessEnv,
   deps: {
     readInstallation?: (env: NodeJS.ProcessEnv) => Promise<InstallationSnapshot | null>;
     fallbackResolve?: () => string;
   } = {},
-): Promise<string> {
+): Promise<{ command: string; version?: string }> {
   let installation: InstallationSnapshot | null = null;
   try {
     installation = deps.readInstallation
@@ -82,16 +90,41 @@ export async function resolveAntigravityOarCommand(
     installation = null;
   }
   if (installation?.kind === "available" && installation.via === "executable") {
-    return installation.command;
+    const version = installation.version?.trim();
+    return {
+      command: installation.command,
+      ...(version ? { version } : {}),
+    };
+  }
+  // A setup problem (not agy, a failed readiness check, a host it cannot run on): the legacy host would launch the same executable, so the start fails saying so.
+  if (installation?.kind === "unsupported" && installation.code !== "version_unsupported") {
+    throw new RuntimeInstallationSetupError({
+      runtimeId: "antigravity",
+      displayName: getRuntimeDisplayName("antigravity"),
+      setupCode: installation.code,
+      setupReason: installation.reason,
+      ...("command" in installation ? { command: installation.command } : {}),
+    });
   }
   if (installation?.kind === "unsupported") {
-    throw new OarLaunchDeclined(`antigravity_installation_unsupported:${installation.code ?? "unsupported"}`);
+    throw new OarLaunchDeclined(`antigravity_installation_unsupported:${installation.code}`);
   }
-  return (deps.fallbackResolve ?? (() => resolveAntigravitySpawn([]).command))();
+  return { command: (deps.fallbackResolve ?? (() => resolveAntigravitySpawn([]).command))() };
+}
+
+/** Resolves only the `agy` command path OAR will launch. */
+export async function resolveAntigravityOarCommand(
+  env: NodeJS.ProcessEnv,
+  deps: {
+    readInstallation?: (env: NodeJS.ProcessEnv) => Promise<InstallationSnapshot | null>;
+    fallbackResolve?: () => string;
+  } = {},
+): Promise<string> {
+  return (await resolveAntigravityOarInstallation(env, deps)).command;
 }
 
 export async function prepareAntigravityOarLaunch(ctx: SpawnContext): Promise<OarLaunch> {
   const env = await prepareAntigravityEnvironment(ctx);
-  const command = await resolveAntigravityOarCommand(env);
-  return antigravityOarLaunch(ctx, { command, env });
+  const { command, version } = await resolveAntigravityOarInstallation(env);
+  return antigravityOarLaunch(ctx, { command, env, version });
 }

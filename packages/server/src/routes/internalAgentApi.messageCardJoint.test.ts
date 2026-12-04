@@ -37,11 +37,8 @@ import { createMessage } from "../services/messageService";
 import { applyMessageCardUpdate } from "../services/messageCardService";
 import { runChannelConversionJob, startChannelToJointConversion } from "../services/channelConversionService";
 import * as planService from "../services/planService";
-import { JOINT_CHANNEL_READ_ONLY_ERROR } from "../services/planService";
 import * as taskService from "../services/taskService";
 import { seedJointChannel } from "../test/integration/jointFixture";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
-import { enableExternalChannelsFlag } from "../test/externalInviteFixture";
 import { confirmOriginal, CONVERSATION, seedJointSlackCardEditPair, TS } from "../test/slackCardEditFixture";
 import { createSlackBridgeDatabaseOutboundRuntime } from "../services/slackBridgeDatabaseOutboundRuntime";
 import type { SlackBridgeProviderRuntime } from "../services/slackBridgeProviderRuntime";
@@ -325,29 +322,10 @@ test("an archived joint: 409 channel_archived as a send there; the archive is on
   assert.equal((await revisionsOf(peerCard.id)).length, 1);
 });
 
-test("a joint over its free-server limit (frozen): 403 with the send's body; writable again once it is not", async ({ app }) => {
-  const fx = await seedJointFixture();
-  const peerCard = await seedStoredCard(fx.joint.canonical.id, fx.peerAgent.id);
-  const body = { card: buildCard("Ready for testing") };
-  await getDb().update(jointChannels).set({ overLimitSince: new Date(Date.now() - 60 * 24 * 60 * 60_000) })
-    .where(eq(jointChannels.id, fx.joint.jointChannelId));
-
-  const sent = await sendText(app.baseUrl, fx.peerKey, `#${fx.name}`);
-  assert.equal(sent.status, 403, JSON.stringify(sent.body));
-  const refused = await updateCard(app.baseUrl, fx.peerKey, peerCard.id, body);
-  assert.equal(refused.status, 403, JSON.stringify(refused.body));
-  assert.deepEqual(refused.body, sent.body, "the send's refusal");
-  assert.deepEqual(refused.body, { error: JOINT_CHANNEL_READ_ONLY_ERROR, code: "channel_read_only", errorCode: "channel_read_only" });
-
-  await getDb().update(jointChannels).set({ overLimitSince: null }).where(eq(jointChannels.id, fx.joint.jointChannelId));
-  assert.equal((await updateCard(app.baseUrl, fx.peerKey, peerCard.id, body)).status, 200);
-});
-
 test("a free Peer frozen out of its external channels: 403 external_limit_frozen as its send; Host's side keeps updating", async ({ app }) => {
   const fx = await seedJointFixture();
   // Peer free, in two joints (external channels), its freeze time passed.
   await setPlan(fx.peer.id, "free");
-  await enableExternalChannelsFlag(fx.peer.id);
   const otherOwner = await seedHuman("other-host");
   const other = await serverWithCards("other", otherOwner.id);
   await setPlan(other.id, "founder");
@@ -433,8 +411,6 @@ test("a joint thread's card: updated through the sender's own local thread, the 
 
 test("a historical joint task's conversation, from the participant's side: 403 joint_task_read_only as a reply there", async ({ app }) => {
   const fx = await seedJointFixture();
-  await enableTaskV2ConversationsForServer(fx.host.id);
-  await enableTaskV2ConversationsForServer(fx.peer.id);
   const { tasks: [task] } = await taskService.createTasks(fx.joint.canonical.id, "user", fx.hostOwner.id, [{ title: "ship 1.19.0" }], { initiatingServerId: fx.host.id });
   // Peer's agent replies (text): the task's conversation, and Peer's local face of it.
   const replied = await call(app.baseUrl, fx.peerKey, "POST", "/tasks/reply", { channel: `#${fx.name}`, task_number: task!.taskNumber, content: "on it" });

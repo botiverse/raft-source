@@ -93,11 +93,11 @@ export async function emitTaskMutationToSurfaces(
 }
 
 /**
- * Task v2: lazily give a pre-v2 task its own conversation (flag read for the
- * initiating server; see taskConversationService.ensureTaskConversation) and,
+ * Task v2: lazily give a pre-v2 task its own conversation (see
+ * taskConversationService.ensureTaskConversation) and,
  * when this call created it, tell every surface showing the task
  * (`task:updated` carrying `conversationChannelId`). Returns the conversation,
- * or null when the flag is off / the task is unknown.
+ * or null when the task is unknown or its channel is gone.
  */
 export async function ensureTaskConversationAndBroadcast(
   io: SocketServer | null | undefined,
@@ -118,28 +118,42 @@ export async function broadcastCreatedTaskConversation(
   io: SocketServer | null | undefined,
   taskId: string,
 ): Promise<void> {
-  if (io) {
+  await broadcastTasksUpdated(io, [taskId], "conversation created");
+}
+
+/**
+ * After a commit that changed these tasks outside a task route (an agent's
+ * deletion released its claims, a conversation was created lazily): re-read
+ * each one and tell every surface showing it with one `task:updated`. A task
+ * gone since is skipped. Never throws; one task's failure does not stop the rest.
+ */
+export async function broadcastTasksUpdated(
+  io: Pick<SocketServer, "to"> | null | undefined,
+  taskIds: readonly string[],
+  why = "updated",
+): Promise<void> {
+  if (!io) return;
+  for (const taskId of new Set(taskIds)) {
     try {
       const row = await taskService.getLegacyTask(taskId);
-      if (row) {
-        const enriched = await taskService.enrichSingleLegacyTask(row);
-        for (const target of await getTaskRealtimeTargetsForStorageChannel(row.channelId)) {
-          const task = taskService.projectTaskToChannel(enriched, target.localChannel);
-          emitTaskUpdated(io, target, { channelId: target.channelId, task });
-        }
+      if (!row) continue;
+      const enriched = await taskService.enrichSingleLegacyTask(row);
+      for (const target of await getTaskRealtimeTargetsForStorageChannel(row.channelId)) {
+        const task = taskService.projectTaskToChannel(enriched, target.localChannel);
+        emitTaskUpdated(io, target, { channelId: target.channelId, task });
       }
     } catch (err) {
-      console.error(`[taskMutationBroadcast] task ${taskId}: conversation created, task:updated broadcast failed:`, err);
+      console.error(`[taskMutationBroadcast] task ${taskId}: ${why}, task:updated broadcast failed:`, err);
     }
   }
 }
 
 /**
- * Task v2: after a committed mutation of a pre-v2 task on a flag-on server,
+ * Task v2: after a committed mutation of a pre-v2 task,
  * give it its own conversation before the mutation is broadcast and printed,
  * so clients and agents are pointed at it. Returns the mutation with the
  * post-ensure row (carrying `conversationChannelId`); unchanged when nothing
- * was created or the flag is off. Never fails the already-committed mutation.
+ * was created. Never fails the already-committed mutation.
  */
 export async function withTaskConversationEnsured<T extends { row: taskService.TaskRow }>(
   result: T,

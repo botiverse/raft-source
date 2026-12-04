@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { heldAutoReadId, releaseAutoRead } from "../../store/autoReadHold";
+import { heldAutoReadId, isAutoReadHoldManual, releaseAutoRead } from "../../store/autoReadHold";
 import { dropActivityUnreadSnapshot } from "../../store/activityUnreadSnapshot";
 
 /**
@@ -22,13 +22,27 @@ let visit = 0;
 /** Keys that are not acting in a conversation: modifiers alone, moving focus away, closing. */
 const NOT_ACTING_KEYS = new Set(["Shift", "Control", "Alt", "Meta", "CapsLock", "Tab", "Escape"]);
 const LISTENER_OPTIONS = { capture: true, passive: true } as const;
-const ACTING_EVENTS = ["pointerdown", "keydown", "wheel", "touchstart"] as const;
+const ACTING_EVENTS = ["pointerdown", "keydown", "wheel", "touchstart", "click"] as const;
+
+/**
+ * Whether this event counts as acting for the current hold. A thread the
+ * person marked unread (a manual hold, threadUnreadHold) is not read by
+ * scrolling it: a wheel or a touch (a swipe starts with a touch pointerdown)
+ * does not count, a click (a tap ends in one; a pan never does) or a key does.
+ * Activity's own reopen hold counts a pointerdown, a key or a scroll.
+ */
+function countsAsActing(event: Event): boolean {
+  if (!isAutoReadHoldManual()) return event.type !== "click";
+  if (event.type === "wheel" || event.type === "touchstart") return false;
+  return !(event.type === "pointerdown" && (event as PointerEvent).pointerType === "touch");
+}
 
 // Acting in the reopened conversation (a click, a key, a scroll inside the
-// detail pane) reads it. Its header (close, back, menus), modifier keys and
-// Tab / Escape do not.
+// detail pane; countsAsActing) reads it. Its header (close, back, menus),
+// modifier keys and Tab / Escape do not.
 function act(event: Event) {
   if (heldAutoReadId() === null) return;
+  if (!countsAsActing(event)) return;
   const target = event.target;
   if (!(target instanceof Element) || !target.closest("[data-activity-detail]")) return;
   if (target.closest('[data-slot="panel-header"], [data-slot="panel-header-root"]')) return;

@@ -1,6 +1,6 @@
 import { parseAgentTaskRef, parseDmPeerRef } from "@botiverse/raft-shared";
 import * as assistantService from "../services/assistantService";
-import { resolveAppBotDmPeerUserId } from "../services/appBotIdentityService";
+import { resolveAppBotDmPeerUserId, resolveAppBotHandleDmPeer } from "../services/appBotIdentityService";
 import { type AppSubject, parseAppSubject } from "../services/appSubjectService";
 import { DmTargetResolutionError } from "../services/dmTargetResolutionError";
 import { and, eq } from "drizzle-orm";
@@ -9,9 +9,7 @@ import { getMemberRoleIncludingRetired } from "../services/serverService";
 import { tasks } from "../db/schema";
 import * as channelService from "../services/channelService";
 import { ensureTaskConversation, resolveLocalTaskConversationId } from "../services/taskConversationService";
-import { isTaskV2ConversationsEnabled } from "../services/taskConversationsGate";
 import { broadcastCreatedTaskConversation } from "../services/taskMutationBroadcast";
-import { taskUsesOwnConversation } from "../services/taskV2Mode";
 import { isHistoricalJointTaskReadOnly, resolveTaskChannelSurface } from "../services/taskChannelSurface";
 import type { Response } from "express";
 import { refuse } from "../lib/refusal";
@@ -30,24 +28,21 @@ export type ResolvedWritableAgentTarget =
   | null;
 
 /**
- * Task v2: the task conversation a task ref (`#channel:#7`, `dm:@peer:#7`)
- * names, as this agent's server sees it (a joint channel's local projection).
+ * Task v2: the task conversation a task ref (`#channel:#7`, `dm:@peer:#7`,
+ * `lounge:@agent:#7`) names, as this agent's server sees it (a joint channel's local projection).
  * This is how every message target — `message send`, `message read`, action
  * cards — reaches a task conversation, so daemons and CLIs from before task
  * v2, which copy the delivered target `#parent:#7`, keep working; newer CLIs
  * use `raft task reply|read` instead.
  *
- * - `{ kind: "conversation" }`: it exists (`create`: created now, lazily —
- *   for a v2 task whatever the flag, for a task from before task v2 on a
- *   server with task conversations).
- * - `{ kind: "pending" }` (`create: false`): no conversation yet, same rule.
+ * - `{ kind: "conversation" }`: it exists (`create`: created now, lazily,
+ *   also for a task from before task v2).
+ * - `{ kind: "pending" }` (`create: false`): no conversation yet.
  * - `"forbidden"` (`create`): the agent may not post in the task's channel.
  * - `"read-only"` (`create`): a historical joint task, from a participant
  *   workspace; `"archived"` (`create`): its channel is archived. Neither
  *   creates a conversation.
- * - null: no such task, or a pre-v2 task without a conversation on a server
- *   with task conversations off — the ref then keeps its pre-v2 answer (not
- *   found).
+ * - null: no such task.
  */
 export type AgentTaskRefConversation =
   | { kind: "conversation"; channelId: string; taskId: string; boardChannelId: string; ref: string; created: boolean }
@@ -89,14 +84,11 @@ export async function resolveAgentTaskRefConversation(
     storageChannelId = access.canonicalChannelId;
   }
   const [task] = await getDb()
-    .select({ id: tasks.id, conversationChannelId: tasks.conversationChannelId, ownConversation: tasks.ownConversation, createdAt: tasks.createdAt })
+    .select({ id: tasks.id, conversationChannelId: tasks.conversationChannelId, createdAt: tasks.createdAt })
     .from(tasks)
     .where(and(eq(tasks.channelId, storageChannelId), eq(tasks.taskNumber, parsed.taskNumber)))
     .limit(1);
   if (!task) return null;
-  // Per-task mode: a v2 task keeps its conversation whatever the flag; a
-  // pre-v2 task gets one only where the flag is on.
-  if (!taskUsesOwnConversation(task, await isTaskV2ConversationsEnabled(serverId))) return null;
   if (opts.create) {
     if (!await channelService.canAgentPostToChannel(board.channelId, agentId)) return "forbidden";
     // Before a conversation is created: a task that is read-only here, or one
@@ -146,8 +138,24 @@ export async function resolveWritableAgentTarget(
      * form is a target like any other unknown string.
      */
     appSubjectDm?: { credentialId: string | undefined };
+    /**
+     * The v2 send only, when the card says `for: "@<handle>"`
+     * (#proj-apps:#130): the target must be `dm:@<that handle>` and is
+     * resolved only by resolveAppBotForHandleDm's checks; every miss is null.
+     */
+    appBotForHandle?: { credentialId: string | undefined; handle: string };
+    /**
+     * The message send routes only: a thread target in a DM under the
+     * DMs-without-threads Lab is refused (DmTargetResolutionError
+     * DM_MAIN_TIMELINE_ONLY) unless its person already wrote in that thread.
+     */
+    agentSend?: boolean;
   } = {},
 ): Promise<ResolvedWritableAgentTarget> {
+  if (opts.appBotForHandle) {
+    const { person } = await resolveAppBotForHandleDm({ serverId, agentId, target, ...opts.appBotForHandle });
+    return person ? resolveWritableHumanDm(serverId, agentId, person.userId) : null;
+  }
   if (opts.appSubjectDm && target.startsWith(APP_SUBJECT_DM_TARGET_PREFIX)) {
     return resolveWritableAppSubjectDm(serverId, agentId, opts.appSubjectDm.credentialId, target);
   }
@@ -165,9 +173,12 @@ export async function resolveWritableAgentTarget(
 
   const isDmTarget = target.startsWith("dm:@") || target.startsWith("DM:@");
   const dmPeerPart = isDmTarget ? target.slice(4) : "";
-  const dmLastColon = dmPeerPart.lastIndexOf(":");
-  const isDmThread = isDmTarget && dmLastColon > 0 && /^[0-9a-f]+$/i.test(dmPeerPart.slice(dmLastColon + 1));
-  const dmPeerName = isDmThread ? dmPeerPart.slice(0, dmLastColon) : dmPeerPart;
+  // The one suffix rule (agentThreadTarget.parseThreadTarget): a short id or
+  // the root's full id. A loose hex test here once read `dm:@peer:<full id>`
+  // as a peer name.
+  const dmThread = isDmTarget ? parseThreadTarget(target) : null;
+  const isDmThread = dmThread?.kind === "dm";
+  const dmPeerName = dmThread?.kind === "dm" ? dmThread.peerName : dmPeerPart;
   // `~agent` / `~human` is the --peer-kind suffix; it never makes the reserved
   // reminders handle sendable.
   if (isDmTarget && dmPeerName.replace(/~(agent|human)$/i, "").toLowerCase() === AGENT_REMINDERS_DM_PEER) {
@@ -217,7 +228,7 @@ export async function resolveWritableAgentTarget(
     return dmChannel ? { channelId: dmChannel.id, type: "dm" } : null;
   }
 
-  const threadResult = await resolveOrCreateThreadTarget(serverId, agentId, target);
+  const threadResult = await resolveOrCreateThreadTarget(serverId, agentId, target, { agentSend: opts.agentSend });
   if (threadResult === "forbidden") return "forbidden";
   if (threadResult) return { channelId: threadResult, type: "thread" };
 
@@ -291,6 +302,43 @@ async function resolveWritableAppSubjectDm(
   return resolveWritableHumanDm(serverId, agentId, userId);
 }
 
+/**
+ * The handle a card's `for` names in the `"@<handle>"` form
+ * (#proj-apps:#130), or null when `for` is anything else (a `sub`, or not a
+ * string): only then does the send take the handle path.
+ */
+export function appBotForHandle(rawFor: unknown): string | null {
+  return typeof rawFor === "string" && rawFor.startsWith("@") ? rawFor.slice(1) : null;
+}
+
+/**
+ * `dm:@<handle>` from an App Bot whose card says `for: "@<handle>"`
+ * (#proj-apps:#130): the person, or null for every miss, which the send
+ * answers exactly as `dm:sub:` misses (404 `target_not_found`, the same body
+ * whatever the reason): the target is not a top-level DM by handle (a thread,
+ * a channel, `~agent`), its handle is not `for`'s (compared ignoring case),
+ * the caller is not a live App Bot, or the handle is not a current,
+ * non-guest, non-retired person of this Server (an agent, a guest, someone
+ * who left, a retired account, no one). `~human` may follow the handle.
+ * `installId`: the live Bot's installation once the request's shape passed
+ * (the send spends its new-DM budget on it, misses included), else null.
+ */
+export async function resolveAppBotForHandleDm(input: {
+  serverId: string;
+  agentId: string;
+  credentialId: string | undefined;
+  target: string;
+  handle: string;
+}): Promise<{ installId: string | null; person: { userId: string; handle: string } | null }> {
+  const miss = { installId: null, person: null };
+  if (!input.target.startsWith("dm:@") && !input.target.startsWith("DM:@")) return miss;
+  if (parseThreadTarget(input.target)?.kind === "dm") return miss;
+  const peer = parseDmPeerRef(input.target.slice(4));
+  if (!peer.ok || peer.peerKind === "agent") return miss;
+  if (input.handle.length === 0 || peer.peerName.toLowerCase() !== input.handle.toLowerCase()) return miss;
+  return await resolveAppBotHandleDmPeer({ serverId: input.serverId, agentId: input.agentId, credentialId: input.credentialId, handle: peer.peerName }) ?? miss;
+}
+
 /** Where a `raft message send --target` would land, for the typing line: the conversation and, for a thread reply, its root message. */
 export type AgentPostTargetPreview = { channelId: string; parentMessageId: string | null };
 
@@ -303,8 +351,9 @@ export const AGENT_POST_TARGET_PREVIEW_MAX_LENGTH = 512;
  * for anything it cannot resolve to exactly one conversation the agent may
  * post to now.
  *
- *   - `#chan`                       -> that channel (channel / private / #all)
- *   - `#chan:<id>`, `dm:@peer:<id>` -> the parent conversation plus the root
+ *   - `#chan`, `lounge:@agent`      -> that channel (channel / private / #all / a lounge)
+ *   - `#chan:<id>`, `dm:@peer:<id>`,
+ *     `lounge:@agent:<id>`          -> the parent conversation plus the root
  *                                      message (the thread may not exist yet)
  *   - `dm:@peer[~agent|~human]`     -> the EXISTING DM with that peer, else null
  *
@@ -341,12 +390,13 @@ async function previewAgentPostTargetUnchecked(
   }
 
   if (thread) {
-    const parent = thread.kind === "channel"
-      ? await channelService.resolveChannelByName(serverId, agentId, `#${thread.channelName}`)
-      : await channelService.resolveChannelByName(serverId, agentId, `dm:@${thread.peerName}`);
+    const parentRef = thread.kind === "channel" ? `#${thread.channelName}`
+      : thread.kind === "lounge" ? `lounge:@${thread.agentName}`
+      : `dm:@${thread.peerName}`;
+    const parent = await channelService.resolveChannelByName(serverId, agentId, parentRef);
     if (!parent || !isPreviewableConversationType(parent.type)) return null;
-    if (thread.kind === "channel" ? parent.type === "dm" : parent.type !== "dm") return null;
-    const parentMsg = await findThreadTargetParentMessage(serverId, parent.channelId, thread.shortId);
+    if (thread.kind === "dm" ? parent.type !== "dm" : parent.type === "dm") return null;
+    const parentMsg = await findThreadTargetParentMessage(serverId, parent.channelId, thread.shortId, thread.fullId);
     if (!parentMsg || parentMsg.channelId !== parent.channelId) return null;
     if (!await agentMayPostNow(parent.channelId, parent.type, agentId)) return null;
     return { channelId: parent.channelId, parentMessageId: parentMsg.id };

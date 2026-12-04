@@ -17,24 +17,32 @@
 // §3.3.1 redline: each per-server sk_computer_* lives only in its own
 // child's memory (loaded from `servers/<serverId>/runner.state.json`);
 // it is never read by the service, never logged, never printed.
+import { createTerminalRejectionConfirmer, type TerminalRejectionConfirmOptions } from "./terminalRejectionConfirm";
 import { readChannel } from "./lib/channelState";
 import { installSystemCaTrust } from "@botiverse/raft-shared/src/systemTrust";
 import { startServiceMemorySampler } from "./serviceMemory";
-import type { UpgradeStartParams, UpgradeStartResult } from "./lib/types";
+import type { UpgradePrefetchParams, UpgradeStartParams, UpgradeStartResult } from "./lib/types";
+import { prefetchUpgrade, upgradeDiskShortfall } from "./upgradePrefetch";
+import { exportReportIssueDiagnostics } from "./diagnosticsReportIssueExport";
 import { compareComputerVersions } from "./computerVersionOrder";
 import { readInstallerRepairHint } from "./installerRepairHint";
 import { probeUpgradeScope, upgradeScopeForReady } from "./upgradeScope";
 import { acknowledgeMigratedFrom, readMigratedFromForServer } from "./migratedFromMarker";
-import { installerArgs, launchInstallerDetached, scrubInstallerOperationEnv, readInstallerVersion, readLastRemoteUpgradeReceipt, REMOTE_UPGRADE_FAILURE_WATCH_MS, UNIT_ESCAPING_INSTALLER_VERSION, type InstallerDownloadStats, recordRemoteUpgradeLaunch, recordRemoteUpgradeRefusal, remoteUpgradeInstallerFailure, waitForRemoteUpgradeFailureReceipt, watchRemoteUpgradeOutcome,
+import { installerArgs, launchInstallerDetached, scrubInstallerOperationEnv, readInstallerVersion, readLastRemoteUpgradeReceipt, readRemoteUpgradeReceiptFor, REMOTE_UPGRADE_FAILURE_WATCH_MS, UNIT_ESCAPING_INSTALLER_VERSION, type InstallerDownloadStats, recordRemoteUpgradeLaunch, recordRemoteUpgradeRefusal, remoteUpgradeInstallerFailure, waitForRemoteUpgradeFailureReceipt, watchRemoteUpgradeOutcome,
   installerChannel,
 } from "./externalInstaller";
 import { clearUpgradeDrainRequests, waitForUpgradeDrain, writeUpgradeDrainRequest, type UpgradeDrainRunner } from "./upgradeDrain";
+import { readLiveInstallerClaim, writeInstallerClaim } from "./upgradeClaim";
 import { appendRemoteUpgradeStep, collectRemoteUpgradeSteps, noteServiceTransitionForRemoteUpgrade, upgradeErrorCode, type RemoteUpgradeStepRecord } from "./remoteUpgradeTrace";
 import {
   SUPERVISED_RELAUNCH_EXIT_CODE,
   UPGRADE_SAFE_KILL_MODES,
   clearSupervisorRecord,
   describeKillModeRequirement,
+  checkUnitExecStart,
+  describeUnmanagedExecStart,
+  managedServiceExecutables,
+  type UnitExecStartCheck,
   describeScopeUnavailable,
   runSystemdScopeProbe,
   type SystemdScopeProbe,
@@ -70,8 +78,10 @@ import {
   serverRunnerStopIntentPath,
   serverUpgradeDrainRequestPath,
   serverUpgradeDrainStatePath,
+  computerDir,
 } from "./paths";
 import {
+  formatServerSlugDisplay,
   listManagedServerIds,
   readServerAttachment,
 } from "./serverState";
@@ -84,8 +94,11 @@ import {
   markFatalConfig,
   markTerminalUnlinked,
   readTerminalUnlinked,
+  apiKeyFingerprint,
   emitRunnerStateTransition,
   classifyTerminalHandshakeRejection,
+  deletedServerAdvice,
+  isDeletedServerMarker,
 } from "./health";
 import {
   canSpawn,
@@ -93,6 +106,7 @@ import {
   exitTrigger,
   rehydrateRunnerRecord,
   applyRunnerReset,
+  releaseUnlinkedPark,
   clearExternalRunnerPidIfDead,
   RUNNER_TRIGGER,
   type RunnerRecord,
@@ -111,7 +125,7 @@ import {
   ServiceClientError,
 } from "./lib/types";
 import { resetService, resetRunner } from "./reset";
-import { clampComputerUpgradeDrain, currentDate, privacyModeFromEnv } from "@botiverse/raft-shared";
+import { clampComputerUpgradeDrain, COMPUTER_UPGRADE_DISK_FULL_CODE, COMPUTER_UPGRADE_PREFETCH_MIN_FREE_BYTES, currentDate, withComputerUpgradeInstallerReport, formatComputerUpgradeDiskFullReason, privacyModeFromEnv, type ComputerUpgradePrefetchResult } from "@botiverse/raft-shared";
 import { resolveSelfExec, selfExecHostFromProcess, type SelfExecHost } from "@botiverse/raft-shared/src/selfExec";
 import { liveSeaExecutablePath } from "./liveExecutable";
 export { executableFileIdentity, liveSeaExecutablePath } from "./liveExecutable";
@@ -149,6 +163,7 @@ import {
   isServiceConnectionLoss,
   performServiceSelfRestart,
   requestServiceRestartViaIpc,
+  requestServiceUpgradePrefetchViaIpc,
   requestServiceUpgradeStartViaIpc,
   type InFlightServiceControl,
   type ServiceSelfRestartControlDeps,
@@ -391,7 +406,7 @@ export interface ResidentCore {
 export interface ResidentLifecycleHooks {
   onConnect: () => void;
   onDisconnect: () => void;
-  onHandshakeRejected: (event: { statusCode: number; reason: string | null }) => void;
+  onHandshakeRejected: (event: { statusCode: number; reason: string | null; code?: string | null }) => void;
 }
 export type ResidentCoreFactory = (creds: {
   serverId: string;
@@ -494,11 +509,34 @@ export function residentPrivacyModeOrExit(
   }
 }
 
+/**
+ * An environment the daemon refuses to run with (`daemonStartupConfigRefusal`
+ * in the daemon core, e.g. the retired RAFT_DAEMON_OAR_HOST_DISABLED): a
+ * configuration error, not a crash, so exit EX_CONFIG before the core is
+ * built. The service keeps the server degraded until it is restarted, so the
+ * message says how.
+ */
+export function residentDaemonStartupRefusalOrExit(
+  refusal: string | null,
+  serverId: string,
+  exit: (code: number) => never = (code) => process.exit(code),
+): void {
+  if (!refusal) return;
+  process.stderr.write(
+    `raft-computer: ${refusal}\n` +
+      `  This server stays stopped until you fix that and run \`raft-computer restart ${serverId}\`.\n`,
+  );
+  exit(EX_CONFIG_EXIT_CODE);
+}
+
 const defaultCoreFactory: ResidentCoreFactory = async (creds, hooks) => {
   const privacyMode = residentPrivacyModeOrExit();
   // Run before the dynamic core import, which eager-loads pi (see ensureSeaRuntimePackageDir).
   await ensureSeaRuntimePackageDir();
-  let coreMod: { DaemonCore: new (o: DaemonCoreOptions) => ResidentCore };
+  let coreMod: {
+    DaemonCore: new (o: DaemonCoreOptions) => ResidentCore;
+    daemonStartupConfigRefusal: (env?: NodeJS.ProcessEnv) => string | null;
+  };
   try {
     coreMod = (await import("@botiverse/raft-daemon/core")) as typeof coreMod;
   } catch (err) {
@@ -519,6 +557,7 @@ const defaultCoreFactory: ResidentCoreFactory = async (creds, hooks) => {
     }
     throw err;
   }
+  residentDaemonStartupRefusalOrExit(coreMod.daemonStartupConfigRefusal(process.env), creds.serverId);
   // Tell the runner it is launched by a managed Computer so it reports the
   // Computer bundle version distinctly from the underlying daemon version.
   // Pass both identities explicitly; inherited environment is not identity.
@@ -582,6 +621,25 @@ const defaultCoreFactory: ResidentCoreFactory = async (creds, hooks) => {
     onComputerLifecycleReceipt: lifecycleBridge.acknowledgeReceipt,
     computerControlViaSupervisor: lifecycleBridge.supervisorMutationsAttested,
     computerServiceIpcUnreachable: lifecycleBridge.serviceIpcUnreachable,
+    // #132: a report-issue diagnostics bundle the server may ask for with a
+    // time window only; this runner's own server id is bound here, so only
+    // `servers/<creds.serverId>/` runner logs go in (diagnosticsReportIssueExport.ts).
+    exportComputerReportIssueDiagnostics: (window: { from: Date; to: Date }) => exportReportIssueDiagnostics(slockHome, creds.serverId, window),
+    // #140: only when this runner's live service is this same version (it
+    // answers `upgrade-prefetch`) and reachable; then the runner advertises
+    // the prefetch capability. Below 2 GiB free nothing is asked.
+    ...(lifecycleBridge.supervisorMutationsAttested && !lifecycleBridge.serviceIpcUnreachable
+      ? {
+          onComputerUpgradePrefetch: async (targetVersion: string, io: { readDiskAvailableBytes(path: string): Promise<number | null> }) => {
+            const home = resolveRaftHome();
+            const diskAvailableBytes = await io.readDiskAvailableBytes(computerDir(home)).catch(() => null);
+            if (diskAvailableBytes !== null && diskAvailableBytes < COMPUTER_UPGRADE_PREFETCH_MIN_FREE_BYTES) {
+              return { outcome: "skipped" as const, reason: "low_disk" as const, bytes: 0, durationMs: 0, targetVersion };
+            }
+            return requestServiceUpgradePrefetchViaIpc(home, { targetVersion, diskAvailableBytes });
+          },
+        }
+      : {}),
     // Managed-Computer remote control (server → WS → runner). This runner
     // is the service's in-process `__run` child, so:
     //   restart → ask the supervisor IPC seam to spawn a replacement service
@@ -623,18 +681,37 @@ const defaultCoreFactory: ResidentCoreFactory = async (creds, hooks) => {
         // installer that gives up without stopping this service leaves no
         // reconnect, so its receipt is relayed from here: the throw reaches
         // the daemon, which reports `computer:upgrade:done ok:false`.
-        await requestServiceUpgradeStartViaIpc(resolveRaftHome(), {
-          requestId: ctx.requestId,
-          originServerId: creds.serverId,
-          ...(ctx.targetVersion ? { targetVersion: ctx.targetVersion } : {}),
-          ...(ctx.drain ? { drain: ctx.drain } : {}),
-        });
+        // #140: the free space where the installer works, so the service
+        // can refuse an upgrade that would not fit (`disk_full`).
+        const diskAvailableBytes = await ctx.readDiskAvailableBytes?.(computerDir(resolveRaftHome())).catch(() => null) ?? null;
+        try {
+          await requestServiceUpgradeStartViaIpc(resolveRaftHome(), {
+            requestId: ctx.requestId,
+            originServerId: creds.serverId,
+            ...(ctx.targetVersion ? { targetVersion: ctx.targetVersion } : {}),
+            ...(ctx.drain ? { drain: ctx.drain } : {}),
+            ...(diskAvailableBytes !== null ? { diskAvailableBytes } : {}),
+          });
+        } catch (error) {
+          // A refusal the service recorded with a fixed code (`disk_full`)
+          // goes to the Server with that code, as an installer receipt would.
+          throw await withRefusalReceiptCode(resolveRaftHome(), ctx.requestId, ctx.targetVersion, error);
+        }
         // received / download / installer_spawned, while this runner is still connected.
         ctx.flushUpgradeSteps?.();
+        const reportUpgradeReceipt = ctx.reportUpgradeReceipt;
         const failure = await waitForRemoteUpgradeFailureReceipt(resolveRaftHome(), ctx.requestId, {
           ...(ctx.targetVersion ? { targetVersion: ctx.targetVersion } : {}),
           // A drained upgrade spawns its installer only after the drain.
           timeoutMs: REMOTE_UPGRADE_FAILURE_WATCH_MS + (ctx.drain?.deadlineMs ?? 0),
+          // `unresolved` is progress, not the end: the installer's supervisor
+          // may still finish or roll back (a recovery worker rewrites the
+          // receipt). Relay it now and keep watching for the final receipt,
+          // which the throw below reports; this runner may be stopped first,
+          // and then the successor's `ready` carries it.
+          ...(reportUpgradeReceipt
+            ? { onUnresolved: (receipt) => reportUpgradeReceipt(remoteUpgradeInstallerFailure(receipt)) }
+            : {}),
         });
         if (failure) throw remoteUpgradeInstallerFailure(failure);
         return;
@@ -657,6 +734,21 @@ const defaultCoreFactory: ResidentCoreFactory = async (creds, hooks) => {
     },
   });
 };
+
+/**
+ * #140: an upgrade-start refusal the service recorded as a receipt with a
+ * fixed code (its `disk_full` check) is relayed with that code, the same as
+ * an installer's receipt (remoteUpgradeInstallerFailure). Anything else is
+ * thrown as it came.
+ */
+export async function withRefusalReceiptCode(slockHome: string, requestId: string, targetVersion: string | undefined, error: unknown): Promise<unknown> {
+  // Only the refusal itself: the same request failing later another way
+  // (a retry after space was freed) must not borrow the old receipt's code.
+  if (!(error instanceof ServiceClientError) || error.code !== "UPGRADE_START_REJECTED") return error;
+  const receipt = await readRemoteUpgradeReceiptFor(slockHome, requestId, targetVersion).catch(() => null);
+  if (!receipt || receipt.outcome !== "failed" || receipt.code !== COMPUTER_UPGRADE_DISK_FULL_CODE || !receipt.reason || !error.message.includes(receipt.reason)) return error;
+  return withComputerUpgradeInstallerReport(error, { installerOutcome: "failed", installerCode: receipt.code });
+}
 
 /**
  * Classify a per-server daemon child exit so the service's restart
@@ -869,21 +961,62 @@ export async function handleRunnerExitForSupervisor({
   // Do not charge crash budget and do not retry: the same machine
   // credential will get the same 401 forever.
   if (exitClass === "unlinked-terminal") {
+    // Set only when the runner's marker says the server itself was deleted:
+    // the server's `/<slug>` for the detach advice.
+    let deletedServerLabel: string | null = null;
+    // Lift the park on a cleared marker only when one was really written:
+    // a failed health write must not turn into a 5s respawn-401 loop.
+    let markerWritten = false;
+    // The key this runner was spawned with (when the service spawned it).
+    const spawnedFingerprint = rec.apiKeyFingerprint;
+    let replacedKey = false;
     try {
       const attachment = await readServerAttachment(slockHome, serverId);
-      if (attachment && !(await readTerminalUnlinked(slockHome, serverId, attachment.serverMachineId))) {
-        await markTerminalUnlinked(slockHome, serverId, attachment.serverMachineId, null);
+      // Setup/attach/adopt may have written a new key while this runner was
+      // being rejected on the old one. That exit says nothing about the new
+      // key: do not mark it, and let the next reconcile spawn on it.
+      replacedKey = Boolean(
+        attachment && spawnedFingerprint && apiKeyFingerprint(attachment.apiKey) !== spawnedFingerprint,
+      );
+      if (attachment && !replacedKey) {
+        const marker = await readTerminalUnlinked(slockHome, serverId, attachment.serverMachineId, attachment.apiKey);
+        if (!marker) {
+          await markTerminalUnlinked(
+            slockHome, serverId, attachment.serverMachineId, null, undefined, undefined,
+            // Fingerprint only a key known to be the one this runner used.
+            spawnedFingerprint ? attachment.apiKey : null,
+          );
+        }
+        markerWritten = true;
+        if (isDeletedServerMarker(marker)) {
+          deletedServerLabel = formatServerSlugDisplay(attachment.serverSlug ?? null);
+        }
       }
     } catch {
       /* health logging best-effort */
     }
+    if (replacedKey) {
+      const prev = rec.lifecycle;
+      rec.lifecycle = "stopped";
+      rec.parkedUnlinked = undefined;
+      emitTransition(serverId, prev, "stopped", RUNNER_TRIGGER.exitUnlinked);
+      writeStderr(
+        `Service: server ${serverId} rejected this runner's previous credential; a new one was written since, ` +
+          `so the runner restarts on it.\n`,
+      );
+      scheduleReconcile(0);
+      return;
+    }
     const prev = rec.lifecycle;
     rec.lifecycle = "degraded";
+    if (markerWritten) rec.parkedUnlinked = true;
     emitTransition(serverId, prev, "degraded", RUNNER_TRIGGER.exitUnlinked);
     writeStderr(
-      `Service: server ${serverId} was unlinked/deleted server-side; ` +
-        `marked terminal, NOT auto-restarting. Run \`raft-computer setup ${serverId}\` ` +
-        `to recover/rebind, then verify with \`raft-computer status ${serverId}\`.\n`,
+      deletedServerLabel !== null
+        ? `Service: server ${serverId} was deleted; marked terminal, NOT auto-restarting. ${deletedServerAdvice(deletedServerLabel)}\n`
+        : `Service: server ${serverId} was unlinked/deleted server-side; ` +
+          `marked terminal, NOT auto-restarting. Run \`raft-computer setup ${serverId}\` ` +
+          `to recover/rebind, then verify with \`raft-computer status ${serverId}\`.\n`,
     );
     return;
   }
@@ -947,6 +1080,8 @@ export async function runResident(
     coreFactory?: ResidentCoreFactory;
     exit?: (code: number) => void;
     machineKeyRevokedStopDeadlineMs?: number;
+    /** How a `server_not_found` / `computer_machine_unlinked` rejection is confirmed before the runner stops (tests). */
+    terminalRejectionConfirm?: TerminalRejectionConfirmOptions;
     /** Seam for the one machine-id backfill per start (GET /internal/computer/self). */
     readComputerSelf?: ReadComputerSelf;
   } = {},
@@ -977,21 +1112,29 @@ export async function runResident(
   // One stop per runner: a signal during the revoked stop below must not
   // start a second one (or turn its exit 77 into 0), and vice versa.
   let stopping = false;
+  const confirmer = createTerminalRejectionConfirmer(deps.terminalRejectionConfirm);
   const hooks: ResidentLifecycleHooks = {
-    onConnect: () => { writeResidentConnectedMarker(markerPath); },
+    onConnect: () => {
+      confirmer.reset();
+      writeResidentConnectedMarker(markerPath);
+    },
     // A socket close (4004 `credential_revoked`, 4001 `computer_machine_unlinked`,
     // a deploy, a key rotation) is not proof of revocation: agents keep running
     // and the reconnect handshake decides (reconciler step 15, Q-6).
     onDisconnect: () => { try { clearResidentConnectedMarker(markerPath); } catch {} },
     onHandshakeRejected: (event) => {
-      const terminalReason = classifyTerminalHandshakeRejection(event.statusCode, event.reason);
+      const terminalReason = classifyTerminalHandshakeRejection(event.statusCode, event.reason, event.code ?? null);
       if (!terminalReason || stopping) return;
+      if (!confirmer.observe(terminalReason)) {
+        process.stderr.write(`raft-computer: server rejected this runner as ${terminalReason}; retrying to confirm before stopping ${a.serverId}.\n`);
+        return;
+      }
       stopping = true;
       process.stderr.write(`raft-computer: server rejected this runner as ${terminalReason}; marking ${a.serverId} terminal, stopping its agents and stopping retries.\n`);
       void stopAfterMachineKeyRevoked({
         core,
         reason: terminalReason,
-        markTerminal: () => markTerminalUnlinked(slockHome, a.serverId, a.serverMachineId, event.statusCode, terminalReason),
+        markTerminal: () => markTerminalUnlinked(slockHome, a.serverId, a.serverMachineId, event.statusCode, terminalReason, undefined, a.apiKey),
         exit,
         exitCode: COMPUTER_MACHINE_UNLINKED_EXIT_CODE,
         ...(deps.machineKeyRevokedStopDeadlineMs !== undefined ? { deadlineMs: deps.machineKeyRevokedStopDeadlineMs } : {}),
@@ -1132,6 +1275,11 @@ export interface RunServiceDeps {
   upgradeDrainRunnersFn?: () => UpgradeDrainRunner[];
   /** Reconciler step 13 seam: how the service waits for them (upgradeDrain.ts). */
   waitForUpgradeDrainFn?: typeof waitForUpgradeDrain;
+  /** #140 test seams: the prefetch, and the free-space check before an upgrade's installer is spawned. */
+  prefetchUpgradeFn?: typeof prefetchUpgrade;
+  upgradeDiskShortfallFn?: typeof upgradeDiskShortfall;
+  /** #140 dedupe: whether a spawned installer's process still exists (upgradeClaim.ts); tests. */
+  installerPidAliveFn?: (pid: number) => boolean;
   afterIpcReady?: (shutdown: () => Promise<void>) => void | Promise<void>;
 }
 
@@ -1176,7 +1324,10 @@ export async function runService(deps: RunServiceDeps = {}): Promise<void> {
   // installer's spawn (a drain included). A second one is answered
   // `already-running` (Tenny Q-G: a no-op). A restart is not refused by it:
   // it replaces the service (stop·kill), and the next service's startup
-  // recovery removes the drain request.
+  // recovery removes the drain request. #140: from the spawn on, the
+  // installer's claim on disk (upgradeClaim.ts) answers the same, in this
+  // service and the next, until the installer exits, writes its receipt, or
+  // its deadline passes.
   let inFlightUpgrade: { requestId: string; targetVersion?: string; channel?: string } | null = null;
   let kRecoveryChild: ChildProcess | null = null;
   // task #917: who owns this process's lifecycle. Under systemd (or an
@@ -1284,6 +1435,10 @@ export async function runService(deps: RunServiceDeps = {}): Promise<void> {
     runners.set(serverId, record);
     emitTransition(serverId, fromState, "starting", RUNNER_TRIGGER.spawn);
 
+    // The key this attempt runs on, so a late unlinked exit can tell whether
+    // the credential was replaced meanwhile (handleRunnerExitForSupervisor).
+    const spawnAttachment = await readServerAttachment(slockHome, serverId).catch(() => null);
+    record.apiKeyFingerprint = spawnAttachment ? apiKeyFingerprint(spawnAttachment.apiKey) : undefined;
     // A new attempt: a lock conflict the previous one hit is no longer current.
     await clearRunnerLockConflictMarker(serverRunnerLockConflictPath(slockHome, serverId)).catch(() => undefined);
     const logPath = serverRunnerLogPath(slockHome, serverId);
@@ -1388,6 +1543,21 @@ export async function runService(deps: RunServiceDeps = {}): Promise<void> {
         const ready = await markRunnerReadyIfConnected(id, existing);
         if (!ready) hasPendingReadyProbe = true;
       }
+      // Setup/attach/adopt clear the terminal unlink marker when they write a
+      // new credential; pick that up here so the runner comes back on the
+      // new key without a service restart.
+      if (existing?.lifecycle === "degraded" && existing.parkedUnlinked === true) {
+        const attachment = await readServerAttachment(slockHome, id).catch(() => null);
+        const disk = {
+          terminalUnlinked:
+            attachment === null ||
+            (await readTerminalUnlinked(slockHome, id, attachment.serverMachineId, attachment.apiKey).catch(() => null)) !== null,
+          degraded: await isDegraded(slockHome, id).catch(() => true),
+        };
+        if (releaseUnlinkedPark(existing, disk)) {
+          emitTransition(id, "degraded", "stopped", RUNNER_TRIGGER.reset);
+        }
+      }
       // Spawn-eligibility is the pure canSpawn(record, wanted, now): a runner
       // mid-backoff is crashed/stopped with a future backoffUntil and is
       // rejected here, so the periodic reconcile cannot race a scheduled
@@ -1407,11 +1577,15 @@ export async function runService(deps: RunServiceDeps = {}): Promise<void> {
   // A remote upgrade is the external installer, launched detached so it
   // outlives this service. The outcome is the installer's receipt and the
   // live readback, not this acknowledgement.
+  const installerClaimDeps = deps.installerPidAliveFn ? { pidAlive: deps.installerPidAliveFn } : {};
+  const runningInstaller = () => readLiveInstallerClaim(slockHome, installerClaimDeps);
   const upgradeStart = async (params: UpgradeStartParams): Promise<UpgradeStartResult> => {
-    if (inFlightUpgrade) {
-      // Q-G: a second upgrade while one is under way (draining) is a no-op;
-      // the same request again is answered as itself.
-      const current = inFlightUpgrade;
+    const current = inFlightUpgrade ?? runningInstaller();
+    if (current) {
+      // Q-G: a second upgrade while one is under way (draining, or its
+      // installer running) is a no-op; the same request again is answered as
+      // itself. The relay turns another request's id into
+      // UPGRADE_ALREADY_RUNNING, which the Server joins to this one.
       return {
         status: "already-running",
         upgradeId: current.requestId,
@@ -1427,6 +1601,29 @@ export async function runService(deps: RunServiceDeps = {}): Promise<void> {
       return result;
     } finally {
       if (releaseClaim && inFlightUpgrade === claim) inFlightUpgrade = null;
+    }
+  };
+  // #140: an upgrade downloaded ahead of time (upgradePrefetch.ts). One at a
+  // time (a second request while one runs is `already_running`), and never
+  // while an upgrade or a restart is under way (`busy`: the runner asks again
+  // later). Downloads only; nothing it fetches is run.
+  let prefetchRunning = false;
+  const serviceBusy = (): boolean => inFlightUpgrade !== null || inFlightControl !== null || runningInstaller() !== null;
+  const upgradePrefetch = async (params: UpgradePrefetchParams): Promise<ComputerUpgradePrefetchResult> => {
+    const targetVersion = typeof params?.targetVersion === "string" ? params.targetVersion : "";
+    const skipped = (reason: "busy" | "already_running"): ComputerUpgradePrefetchResult => ({ outcome: "skipped", reason, bytes: 0, durationMs: 0, targetVersion });
+    if (prefetchRunning) return skipped("already_running");
+    if (serviceBusy()) return skipped("busy");
+    prefetchRunning = true;
+    try {
+      return await (deps.prefetchUpgradeFn ?? prefetchUpgrade)({
+        slockHome,
+        targetVersion,
+        diskAvailableBytes: typeof params?.diskAvailableBytes === "number" ? params.diskAvailableBytes : null,
+        mayPrune: () => !serviceBusy(),
+      });
+    } finally {
+      prefetchRunning = false;
     }
   };
   /** The runners a drain waits for: every live runner of this service. */
@@ -1478,9 +1675,9 @@ export async function runService(deps: RunServiceDeps = {}): Promise<void> {
     // installer would read as "the service never stopped". Either way the
     // refusal is settled as this request's receipt so the server closes the
     // request now instead of waiting for its deadline (archer, #9526).
-    const refuseUpgrade = async (reason: string, errorCode: string): Promise<never> => {
+    const refuseUpgrade = async (reason: string, errorCode: "external_supervisor" | "systemd_unit_unmanaged_exec"): Promise<never> => {
       if (params.scope === "remote") {
-        await recordRemoteUpgradeRefusal(slockHome, { requestId: upgradeId, targetVersion: params.targetVersion, reason }).catch(() => undefined);
+        await recordRemoteUpgradeRefusal(slockHome, { requestId: upgradeId, targetVersion: params.targetVersion, reason, refusal: errorCode }).catch(() => undefined);
       }
       await traceStep({ step: "received", outcome: "failed", atMs: receivedAtMs, errorCode, supervisor });
       throw new ServiceClientError("UPGRADE_START_REJECTED", reason);
@@ -1493,12 +1690,45 @@ export async function runService(deps: RunServiceDeps = {}): Promise<void> {
       if (unitKillMode === null || !UPGRADE_SAFE_KILL_MODES.includes(unitKillMode)) {
         unsafeKillModeRefusal = describeKillModeRequirement(systemdSupervisor.unit, unitKillMode);
       }
+      // The installer never rewrites the user's unit: one that starts another
+      // copy of raft-computer (`Restart=always`) brings the old version back
+      // seconds after the upgrade, and the next `start` fails
+      // SERVICE_VERSION_SKEW. Refused before anything is downloaded or
+      // stopped. A unit that cannot be read, or that starts any program not
+      // named like our binary (a wrapper), is let through, as before, and
+      // logged without its command line.
+      const execStart = await checkUnitExecStart(
+        deps.systemctl ?? runSystemctl,
+        systemdSupervisor,
+        managedServiceExecutables(slockHome),
+      ).catch((error: unknown): UnitExecStartCheck => ({ kind: "unknown", detail: error instanceof Error ? error.message : String(error) }));
+      if (execStart.kind === "unknown") {
+        process.stderr.write(`Upgrade ${upgradeId}: could not tell which binary systemd unit ${systemdSupervisor.unit} starts (${execStart.detail}); continuing.\n`);
+      } else if (execStart.kind === "unmanaged") {
+        await refuseUpgrade(
+          describeUnmanagedExecStart(systemdSupervisor.unit, systemdSupervisor.scope, execStart.executable, execStart.managedPath),
+          "systemd_unit_unmanaged_exec",
+        );
+      }
     } else if (relaunchOnExit) {
       await refuseUpgrade(
         "The Computer service runs under an external supervisor (RAFT_COMPUTER_EXTERNAL_SUPERVISOR) that relaunches it on every exit, "
         + "so the installer cannot stop it for an upgrade. Upgrade from the host: stop the supervisor, run `raft-computer upgrade`, start it again.",
         "external_supervisor",
       );
+    }
+    // #140: an upgrade that would not fit on the disk is refused before
+    // anything is downloaded or stopped, with `disk_full` and how much space
+    // it needs (the runner read the free space; the package size is Hands').
+    // Unknown free space or package size refuses nothing.
+    if (params.scope === "remote" && params.targetVersion) {
+      const shortfall = await (deps.upgradeDiskShortfallFn ?? upgradeDiskShortfall)({ slockHome, targetVersion: params.targetVersion, diskAvailableBytes: params.diskAvailableBytes });
+      if (shortfall) {
+        const reason = formatComputerUpgradeDiskFullReason(shortfall);
+        await recordRemoteUpgradeRefusal(slockHome, { requestId: upgradeId, targetVersion: params.targetVersion, reason, refusal: "disk_full" }).catch(() => undefined);
+        await traceStep({ step: "received", outcome: "failed", atMs: receivedAtMs, errorCode: COMPUTER_UPGRADE_DISK_FULL_CODE, supervisor, reason });
+        throw new ServiceClientError("UPGRADE_START_REJECTED", reason);
+      }
     }
     // Which channels this machine follows (remoteUpgradeTrace.ts): the saved
     // release channel also when an exact version was asked, and the installer's
@@ -1606,6 +1836,12 @@ export async function runService(deps: RunServiceDeps = {}): Promise<void> {
         }
         throw error;
       }
+      // #140: the installer runs on after this answer; later requests are
+      // answered already-running until it is over (upgradeClaim.ts).
+      if (pid !== null) {
+        await writeInstallerClaim(slockHome, { requestId: upgradeId, ...(params.targetVersion ? { targetVersion: params.targetVersion } : channel ? { channel } : {}), installerPid: pid })
+          .catch((error: unknown) => process.stderr.write(`Upgrade ${upgradeId}: could not record the running installer (${error instanceof Error ? error.message : String(error)}).\n`));
+      }
       // With a drain the download step was traced when the drain began.
       if (!drain) await traceStep({ step: "download", outcome: download.cached ? "skipped" : "ok", atMs: downloadStartedAtMs, durationMs: Date.now() - downloadStartedAtMs, bytes: download.bytes ?? 0 });
       const spawnedAtMs = Date.now();
@@ -1702,6 +1938,7 @@ export async function runService(deps: RunServiceDeps = {}): Promise<void> {
       return result;
     },
     upgradeStart,
+    upgradePrefetch,
   };
   await deps.onMutationsReady?.(mutations);
   if (deps.stopAfterMutationsReady) return;
@@ -1755,10 +1992,11 @@ export async function runService(deps: RunServiceDeps = {}): Promise<void> {
   // daemon-upgrade-compat behavior depends on.
   for (const id of await listManagedServerIds(slockHome)) {
     const attachment = await readServerAttachment(slockHome, id);
-    const parked =
-      await isDegraded(slockHome, id) ||
-      (await readTerminalUnlinked(slockHome, id, attachment?.serverMachineId ?? null)) !== null;
-    runners.set(id, rehydrateRunnerRecord(id, parked));
+    const degraded = await isDegraded(slockHome, id);
+    const unlinked = (await readTerminalUnlinked(slockHome, id, attachment?.serverMachineId ?? null, attachment?.apiKey ?? null)) !== null;
+    const rec = rehydrateRunnerRecord(id, degraded || unlinked);
+    if (unlinked) rec.parkedUnlinked = true;
+    runners.set(id, rec);
   }
 
   // The stale-upgrade attestation at the end of the initial pass is strictly

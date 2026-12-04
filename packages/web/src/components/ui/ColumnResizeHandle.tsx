@@ -7,6 +7,8 @@ import { dragStep, releasedDragWidth } from "./columnDragRoom";
 import { markClipped, registerSeamColumn, startSeamDrag } from "./rowSeams";
 import type { SeamColumnEntry, SeamDrag } from "./rowSeams";
 import { useDomMeasureEffect } from "../../hooks/effectPrimitives";
+import { remeasureHostedFrames, suspendFramePointers } from "../layout/frameHost";
+import { isHTMLElementNode, resizeObserverOf, viewOf } from "../../utils/ownerDocument";
 import {
   commitColumnWidth,
   getColumnWidth,
@@ -84,7 +86,7 @@ export function findMainColumn(columnElement: HTMLElement): HTMLElement | null {
   for (let node: HTMLElement | null = columnElement; node?.parentElement; node = node.parentElement) {
     let found: HTMLElement | null = null;
     for (const sibling of Array.from(node.parentElement.children)) {
-      if (sibling === node || !(sibling instanceof HTMLElement) || !sibling.hasAttribute(MAIN_COLUMN_ATTRIBUTE)) continue;
+      if (sibling === node || !isHTMLElementNode(sibling) || !sibling.hasAttribute(MAIN_COLUMN_ATTRIBUTE)) continue;
       if (shownWidth(sibling) > 0 && (!found || shownWidth(sibling) > shownWidth(found))) found = sibling;
     }
     if (found) return found;
@@ -257,6 +259,7 @@ export default function ColumnResizeHandle({
   const snapRef = useRef(snap);
   snapRef.current = snap;
   const [dragging, setDragging] = useState(false);
+  useEffect(() => (dragging ? suspendFramePointers() : undefined), [dragging]);
   const handleRef = useRef<HTMLDivElement | null>(null);
   const fallbackColumnId = useId();
   const [columnElementId, setColumnElementId] = useState<string | undefined>(undefined);
@@ -270,7 +273,9 @@ export default function ColumnResizeHandle({
     if (!columnElement.id) columnElement.id = fallbackColumnId;
     setColumnElementId(columnElement.id);
     const unregister = outsideRow ? null : registerSeamColumn(columnElement, () => seamEntry.current!);
-    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => measure());
+    // The column's own window's observer (an object's own window: its layout is not the main window's).
+    const Observer = resizeObserverOf(columnElement);
+    const observer = Observer ? new Observer(() => measure()) : null;
     // The conversation can change width while the column does not (a window resize), so it is watched too.
     let observedMain: HTMLElement | null = null;
     const measure = () => {
@@ -327,11 +332,13 @@ export default function ColumnResizeHandle({
     }
     if (drag.seam) {
       drag.seam.move(clientX - drag.startX);
+      remeasureHostedFrames();
       return;
     }
     const next = Math.max(min, Math.min(drag.max, reach));
     // Until the seam moves, nothing new shows: a squeezed column keeps its remembered width.
     dragStep(drag, drag.startWidth, next, previewWidth);
+    remeasureHostedFrames();
   };
   const endDrag = () => {
     detachDrag.current?.();
@@ -379,16 +386,19 @@ export default function ColumnResizeHandle({
     const onEnd = (endEvent: globalThis.PointerEvent) => {
       if (endEvent.pointerId === pointerId) endDrag();
     };
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onEnd);
-    window.addEventListener("pointercancel", onEnd);
+    // The handle's own window: in an object's own window (an Artifact's), the pointer moves there, not in the
+    // main window this code runs in.
+    const view = viewOf(handleElement);
+    view.addEventListener("pointermove", onMove);
+    view.addEventListener("pointerup", onEnd);
+    view.addEventListener("pointercancel", onEnd);
     // The window losing focus can swallow the pointerup.
-    window.addEventListener("blur", endDrag);
+    view.addEventListener("blur", endDrag);
     detachDrag.current = () => {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onEnd);
-      window.removeEventListener("pointercancel", onEnd);
-      window.removeEventListener("blur", endDrag);
+      view.removeEventListener("pointermove", onMove);
+      view.removeEventListener("pointerup", onEnd);
+      view.removeEventListener("pointercancel", onEnd);
+      view.removeEventListener("blur", endDrag);
     };
   };
   // Capture can also end without a pointerup reaching the handle (the element moves, the window loses focus). A
@@ -449,7 +459,7 @@ export default function ColumnResizeHandle({
         data-dragging={dragging ? "true" : undefined}
         data-highlight={highlight}
         data-testid={testId}
-        className={`absolute top-0 bottom-0 z-control w-3 cursor-col-resize touch-none select-none outline-none pointer-coarse:w-6 before:pointer-events-none before:absolute before:bg-transparent before:transition-colors before:content-[''] ${SEAM_CLASS} ${(ownBorder ? OWN_BORDER_EDGE_CLASS : EDGE_CLASS)[edge]} ${visibleFrom ? VISIBLE_FROM_CLASS[visibleFrom] : ""} ${className}`.trim()}
+        className={`absolute top-0 bottom-0 z-control w-3 cursor-col-resize touch-none select-none outline-none pointer-coarse:w-6 before:pointer-events-none before:absolute before:bg-transparent before:content-[''] ${SEAM_CLASS} ${(ownBorder ? OWN_BORDER_EDGE_CLASS : EDGE_CLASS)[edge]} ${visibleFrom ? VISIBLE_FROM_CLASS[visibleFrom] : ""} ${className}`.trim()}
         onPointerDown={onPointerDown}
         onLostPointerCapture={onLostPointerCapture}
         onKeyDown={onKeyDown}

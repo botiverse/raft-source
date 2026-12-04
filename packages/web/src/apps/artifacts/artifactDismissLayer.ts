@@ -18,7 +18,10 @@ import { currentTimeMs } from "@botiverse/raft-shared";
  *   over typed words on that too: ArtifactCommentBox.)
  * - One card at a time: a card opening closes the card that was open ("replaced"), unless that
  *   one holds typed words. A press on the marker of the card that press just closed leaves it
- *   closed (`sameMarkAgain`).
+ *   closed (`sameMarkAgain`); a card closed by Raft's Esc, or anything opening, forgets that press.
+ * - One layer per window (useArtifactDismiss `dismissLayerOf`, by document): an object window's
+ *   cards are one at a time among themselves, and an Esc or a press in one window's page never
+ *   closes another window's.
  * - A key something inside already took (an edit box's Esc, an @ picker's) never also closes what
  *   is around it: an Esc that is `defaultPrevented` is nobody's here.
  *
@@ -29,19 +32,30 @@ import { currentTimeMs } from "@botiverse/raft-shared";
  *
  * What it hears: `press` (a click in Raft's own document, for what is drawn in the page's flow and
  * has no Popover or sheet to say so; those say it themselves, `useDismissable`'s `change`),
- * `pagePress` and `pageEscape` (artifactPageSignals: the one place the Artifact's page is heard
- * from), `escape` (Raft's own Esc, for the card on top). No listeners of its own: useArtifactDismiss
- * wires the document's.
+ * `externalPress` and `externalEscape` (externalLeave: a press, or an Esc nothing took, that what
+ * Raft draws but can't hear reported itself: the Artifact's page, Desktop's native browser view),
+ * `externalBlur` (this window blurring to the Artifact's frame, as a Popover of Raft's hears a
+ * press there), `escape` (Raft's own Esc, for the card on top). No listeners of its own:
+ * useArtifactDismiss wires the document's and `onExternalLeave`.
  *
  * What the page says is the page's word, and an agent wrote the page (Porthole THREAT_MODEL §6:
- * hints, never permissions). So neither signal from it ever closes anything over typed words, a
- * press in the page reaches only what says it hears one (`hearsPagePress`: today's press is a
- * guess a page can forge by taking the focus, so it closes only what a page could already close
- * that way before this layer), and the page's Esc is passed on only while Raft asked the page
- * for a pick or for text (ArtifactReviewContext). docs/development/workspace-artifacts.md, "What
- * a page can make Raft close", lists it all.
+ * hints, never permissions). So neither external signal ever closes anything over typed words. An
+ * external press reaches everything by default (`externalPress`): what opts out names its reason
+ * in the type (a phone's sheet: its scrim takes the tap). The page's Esc reaches every mode
+ * (`onEscape`, or `cancelled` while Raft asked the page for a pick or text), except in Mode C
+ * (`reviewing`) or under a modal layer (`isModalLayerOpen`).
+ * docs/development/workspace-artifacts.md, "What
+ * a page can make Raft close", lists it all; each surface's options are in
+ * artifactDismissSurfaces (ARTIFACT_DISMISS_SURFACES).
  */
-export type DismissBy = "press" | "pagePress" | "escape" | "pageEscape" | "replaced";
+export type DismissBy = "press" | "externalPress" | "escape" | "externalEscape" | "replaced";
+
+/**
+ * Whether a press outside Raft's document (an external leave: the Artifact's page) closes it while
+ * it holds no typed words. Closing is the default; staying open needs a reason, written where the
+ * surface is declared (artifactDismissSurfaces).
+ */
+export type ExternalPress = { close: true } | { close: false; reason: string };
 
 /** The rule: whether what `by` says closes something that holds typed words (`typed`) or not. */
 export function dismissRule(by: DismissBy, typed: boolean): "close" | "stay" {
@@ -52,7 +66,11 @@ export function dismissRule(by: DismissBy, typed: boolean): "close" | "stay" {
 /** Marks what holds words the person typed (ArtifactCommentBox's root). */
 export const TYPED_ATTRIBUTE = "data-artifact-typed";
 const TYPED = `[${TYPED_ATTRIBUTE}]`;
-/** How long after a press in the page closed a card its marker's own word (`activated`) can still be that same press. */
+/**
+ * How long after an external press closed a card another signal can still be that same press: its
+ * marker's own word (`activated`), or the other way the press is heard (the page's report, this
+ * window's blur).
+ */
 export const SAME_MARK_MS = 1000;
 
 export interface Dismissable {
@@ -70,11 +88,10 @@ export interface Dismissable {
   /** Whether presses outside reach it (default true). The find bar stays through them, as a browser's does. */
   presses?: boolean;
   /**
-   * Whether a press in the Artifact's page reaches it (default false). Only a thread's floating
-   * card and the composer at a selection or a picked block: what a page could already close by
-   * taking the focus before this layer. Nothing else gains that from the guess (Kirby).
+   * Whether an external press (externalLeave: a press in the Artifact's page) closes it while
+   * empty. Default: it does. Opting out names its reason (`{ close: false, reason }`).
    */
-  hearsPagePress?: boolean;
+  externalPress?: ExternalPress;
   /** Drawn in the page's flow, with no Popover or sheet around it to hear a press outside: the layer hears it. */
   inFlow?: boolean;
   /**
@@ -87,7 +104,22 @@ export interface Dismissable {
 
 export function createDismissLayer(now: () => number = currentTimeMs) {
   const entries: Dismissable[] = [];
-  let closedByPagePress: { mark: string; at: number } | null = null;
+  let closedByExternalPress: { mark: string; at: number } | null = null;
+  // One press in the page can be heard twice: as the page's own report (`externalPress`), and, with
+  // the focus coming from Raft's document, as this window's blur, which closes a raft-ui Popover as
+  // a press outside does (`externalBlur`, raft-design #1405). One is a message from the page and
+  // the other an event here, so they come in either order. Whichever comes first closes what is
+  // open and records the card it closed (`closedByExternalPress`); the other is then that same
+  // press, and must not forget the record before the marker's own word (`sameMarkAgain`). They are
+  // paired by sequence, however long React's close render took in between, but only within
+  // SAME_MARK_MS of the close: a blur no press comes with (a press in a frame inside the page) is
+  // waited on no longer than a marker's word is, and a later press is its own. Focus the keyboard
+  // moves into the page is no press, and never reaches here (useDismissable's `change`).
+  let closedByBlur = false;
+  let reportedJustClosed = false;
+  let lastBlurEvent: Event | null = null;
+  /** Whether an external press closed a marked card so recently that another signal can still be that same press. */
+  const closedJustNow = () => closedByExternalPress !== null && now() - closedByExternalPress.at < SAME_MARK_MS;
 
   const typedIn = (entry: Dismissable) => {
     const element = entry.element();
@@ -96,12 +128,21 @@ export function createDismissLayer(now: () => number = currentTimeMs) {
   /** One signal to one dismissable. True: it was its to answer (closed, or kept open over its words). */
   const signal = (entry: Dismissable, by: DismissBy, event: Event | null = null): boolean => {
     if (by === "escape" && event?.defaultPrevented) return false;
-    const pressed = by === "press" || by === "pagePress";
-    if ((pressed && entry.presses === false) || (by === "pagePress" && !entry.hearsPagePress)) return false;
+    const pressed = by === "press" || by === "externalPress";
+    if ((pressed && entry.presses === false) || (by === "externalPress" && entry.externalPress?.close === false)) return false;
     const typed = typedIn(entry);
     if ((pressed && entry.pressKeepsWords ? "close" : dismissRule(by, typed)) === "stay") return true;
-    if (by === "pagePress" && entry.mark) closedByPagePress = { mark: entry.mark, at: now() };
+    if (by === "externalPress" && entry.mark) closedByExternalPress = { mark: entry.mark, at: now() };
     entry.close(by, event);
+    // Closed by Raft's Esc: no press of the page's is the next one. Closing can move the focus
+    // into the page's frame (back to the card's marker), which a Popover of Raft's hears as a press
+    // there (`externalBlur`, re-entering here with this same card), and the record that made would
+    // swallow the person's next press on that marker. The pairing of that blur goes with it.
+    if (by === "escape") {
+      closedByExternalPress = null;
+      closedByBlur = false;
+      reportedJustClosed = false;
+    }
     return true;
   };
 
@@ -109,6 +150,11 @@ export function createDismissLayer(now: () => number = currentTimeMs) {
     signal,
     /** Open: a card takes the place of the card that was (one holding typed words stays). Returns its removal. */
     add(entry: Dismissable): () => void {
+      // Something opening (by the keyboard too, where no press in the page comes first): the press
+      // that closed a card is past, and that card's marker is heard again.
+      closedByExternalPress = null;
+      closedByBlur = false;
+      reportedJustClosed = false;
       if (entry.card) for (const other of [...entries]) if (other.card) signal(other, "replaced");
       entries.push(entry);
       return () => {
@@ -118,6 +164,8 @@ export function createDismissLayer(now: () => number = currentTimeMs) {
     },
     /** A click in Raft's own document: a press outside whatever is in the page's flow and doesn't hold its target. */
     press(event: Event): void {
+      closedByBlur = false;
+      reportedJustClosed = false;
       // A node of any window: an object window's are another realm's (#337 PR3).
       const raw = event.target;
       if (typeof raw !== "object" || raw === null || typeof (raw as { nodeType?: unknown }).nodeType !== "number") return;
@@ -130,29 +178,54 @@ export function createDismissLayer(now: () => number = currentTimeMs) {
         signal(entry, "press", event);
       }
     },
-    /** A press in the Artifact's page: outside everything of Raft's, heard by what says it hears one. */
-    pagePress(): void {
-      closedByPagePress = null;
-      for (const entry of [...entries]) signal(entry, "pagePress");
+    /** An external press, as its area reported it (the Artifact's page, Desktop's native browser view): outside everything of Raft's, heard by all that don't opt out. */
+    externalPress(): void {
+      // The blur that just closed a card was this press, heard first: nothing more to close, and its record stays.
+      const sameAsBlur = closedByBlur && closedJustNow();
+      closedByBlur = false;
+      reportedJustClosed = false;
+      if (sameAsBlur) return;
+      closedByExternalPress = null;
+      for (const entry of [...entries]) signal(entry, "externalPress");
+      reportedJustClosed = closedByExternalPress !== null;
+    },
+    /**
+     * This window blurred to the Artifact's frame, which a raft-ui Popover of Raft's takes as a
+     * press outside it (`event`: that blur; useDismissable's `change`): an external press heard
+     * from Raft's side, or the focus going into the page with no press at all. Every open Popover
+     * says it of the one blur, which is heard once.
+     */
+    externalBlur(event: Event): void {
+      if (event === lastBlurEvent) return;
+      lastBlurEvent = event;
+      // The press the page just reported, which closed a card, heard again: nothing more to close.
+      const sameAsReport = reportedJustClosed && closedJustNow();
+      reportedJustClosed = false;
+      if (sameAsReport) return;
+      closedByExternalPress = null;
+      for (const entry of [...entries]) signal(entry, "externalPress", event);
+      closedByBlur = closedByExternalPress !== null;
     },
     /** Raft's own Esc that nothing under the focus took: the card on top. False: no card, or not its key. */
     escape(event: Event): boolean {
       const top = entries.filter((entry) => entry.card).at(-1);
       return top ? signal(top, "escape", event) : false;
     },
-    /** Esc in the Artifact's page: whatever opened last. False: nothing is open. */
-    pageEscape(): boolean {
+    /** An external Esc (in the Artifact's page): whatever opened last. False: nothing is open. */
+    externalEscape(): boolean {
       const top = entries.at(-1);
-      return top ? signal(top, "pageEscape") : false;
+      return top ? signal(top, "externalEscape") : false;
     },
     /**
-     * A marker's own word that it was pressed (`activated`): true when that press, heard first as a
-     * press in the page, has just closed that marker's card, which then stays closed (once).
+     * A marker's own word that it was pressed (`activated`): true when that press, heard first as an
+     * external press, has just closed that marker's card, which then stays closed (once).
      */
     sameMarkAgain(mark: string): boolean {
-      const closed = closedByPagePress;
-      closedByPagePress = null;
-      return closed !== null && closed.mark === mark && now() - closed.at < SAME_MARK_MS;
+      const same = closedByExternalPress?.mark === mark && closedJustNow();
+      closedByExternalPress = null;
+      closedByBlur = false;
+      reportedJustClosed = false;
+      return same;
     },
     /** Whether anything is open (tests). */
     get size() { return entries.length; },

@@ -1,36 +1,69 @@
-import { and, asc, count, eq, isNull, min, sql } from "drizzle-orm";
+import { and, asc, count, eq, inArray, isNull, min, notInArray, sql } from "drizzle-orm";
 import { clearClockInterval, currentDate, noopTracer, setClockInterval, type Tracer } from "@botiverse/raft-shared";
-import { getDb } from "../db/index";
-import { marketplaceReviewOutbox } from "../db/schema";
+import { afterAmbientCommit } from "../db/ambientTransaction";
+import { getDb, type DatabaseTransaction } from "../db/index";
+import { MARKETPLACE_REVIEW_OUTBOX_KINDS, marketplaceReviewOutbox } from "../db/schema";
 import { marketplaceReviewOutboxOldestUndeliveredAgeSeconds, marketplaceReviewOutboxUndeliveredRows } from "../metrics";
 import { emitRemovedAppBots, type AppBotRemovalRuntime } from "../routes/appBotRemovalBroadcast";
 import { recordTraceEvent, withTraceRoot } from "../tracing/semanticTrace";
+import { emitAgentsRemovedFromDirectory } from "./appNotificationDeliveryService";
+import { deliverReleaseNoteDecision } from "./appReleaseNoteReviewNotices";
 import { announcePermissionUpdatesCommitted } from "./listChangedRealtime";
+import { broadcastTasksUpdated } from "./taskMutationBroadcast";
 
 // What follows a marketplace review decision outside the database
 // (#proj-apps:#50). The decision functions (marketplace_decide_publish_review,
-// marketplace_approve_permission_review) write one marketplace_review_outbox
+// marketplace_approve_permission_review, the home move and the release note
+// review entries) write one marketplace_review_outbox
 // row per side effect in the decision's own transaction. App Admin calls them
 // through its app_admin_* entries straight against Postgres (Raft's own review
 // routes were removed, #proj-apps task #19). This module sends the rows, as
 // those routes did after their commit:
 //
 //   app_bot_removed             an offline approval removed this bot:
-//                               `agent:deleted` to server:<id>, the
-//                               credential revocation signal, its held
-//                               activity forgotten (emitRemovedAppBots)
+//                               `agent.removed` queued for the Server's
+//                               installations, `agent:deleted` to
+//                               server:<id>, the credential revocation
+//                               signal, its held activity forgotten
+//                               (emitRemovedAppBots)
 //   permission_updates_changed  `permission-updates:changed` to server:<id>
+//   old_home_uninstall          App Admin moved the App's home away from this
+//                               Server and chose to remove its installation
+//                               there (install_id, only while it is still the
+//                               one there): Raft's own uninstall runs on it in the
+//                               row's savepoint (oauthService's
+//                               uninstallOAuthClientInstallAfterHomeMove, a
+//                               system uninstall with reason `home_moved`),
+//                               then, after the commit, the tasks its Bot had
+//                               claimed are told they are unclaimed
+//   release_note_decided        App Admin approved, rejected or took down a
+//                               release note (release_note_id): its writer is
+//                               told in the row's savepoint, a person by an
+//                               Activity notice, an agent by an inbox-only one
+//                               (appReleaseNoteReviewNotices.ts); a failing
+//                               notice is retried up to 3 times, then dropped
 //
 // The bot's credentials were already revoked by the decision itself; the
 // signal only closes streams that were open (they re-validate against the
 // database at their next heartbeat anyway).
 //
-// Delivery is at least once and in order per App: one App's rows go in `seq`
-// order under a transaction-scoped advisory lock on the App, each marked
+// Delivery is at least once and in order per App among the kinds this
+// version knows: one App's rows of those kinds go in `seq` order under a
+// transaction-scoped advisory lock on the App, each marked
 // delivered in that transaction after it is sent, and a row that fails stops
-// its App's later rows until it goes. A crash between a send and the commit
-// sends it again, which each kind tolerates (clients re-read; streams
-// re-validate). Every replica polls every 5 s.
+// its App's later rows until it goes. Each row is sent inside a savepoint, so
+// a row whose database writes fail (the agent.removed queued for
+// app_bot_removed) rolls back only those writes, and its attempt and error
+// are still recorded. A crash between a send and the commit sends it again,
+// which each kind tolerates (clients re-read; streams re-validate). Every
+// replica polls every 5 s.
+//
+// A row of a kind this version does not know (a newer version wrote it: the
+// replicas still on this version during a rolling deploy, or all of them after
+// a rollback) is skipped and left as it is: not sent, not marked delivered, no
+// attempt or error recorded, and it does not hold back its App's other rows. A
+// replica that knows the kind delivers it on its next poll. It still counts in
+// the backlog gauges, so one left behind by a rollback raises the stuck alert.
 
 /** Advisory lock class ("MRVO"); the object id is hashtext(client_id). */
 export const MARKETPLACE_REVIEW_OUTBOX_LOCK_CLASS = 0x4d52564f;
@@ -39,12 +72,18 @@ const DEFAULT_INTERVAL_MS = 5_000;
 const DEFAULT_APP_BATCH = 20;
 const DEFAULT_ROW_BATCH = 200;
 
-export type MarketplaceReviewOutboxRow = typeof marketplaceReviewOutbox.$inferSelect;
+/** A row as read: `kind` may be one a newer version wrote. */
+export type MarketplaceReviewOutboxRow = Omit<typeof marketplaceReviewOutbox.$inferSelect, "kind"> & { kind: string };
+
+/** Skipped rows named in one poll's log line, at most. */
+const SKIPPED_LOG_LIMIT = 20;
 
 /** Where each kind of row is sent. A sink that throws leaves the row (and its App's later rows) for the next pass. */
 export type MarketplaceReviewSideEffectSinks = {
   appBotRemoved(bot: { serverId: string; agentId: string }): Promise<void>;
   permissionUpdatesChanged(serverId: string): void;
+  /** An old home's uninstall released these tasks' claims (its Bot's): `task:updated` to their surfaces. */
+  tasksReleased?(taskIds: readonly string[]): Promise<void>;
 };
 
 /** The production sinks: the same calls the review routes made after their commit. */
@@ -52,29 +91,81 @@ export function marketplaceReviewSideEffectSinks(runtime: AppBotRemovalRuntime):
   return {
     appBotRemoved: (bot) => emitRemovedAppBots(runtime, [bot]),
     permissionUpdatesChanged: (serverId) => announcePermissionUpdatesCommitted([serverId]),
+    tasksReleased: (taskIds) => broadcastTasksUpdated(runtime.io, taskIds, "app bot uninstalled"),
   };
 }
 
-async function deliver(row: MarketplaceReviewOutboxRow, sinks: MarketplaceReviewSideEffectSinks): Promise<void> {
-  if (row.kind === "app_bot_removed") {
+type MarketplaceReviewOutboxKind = (typeof MARKETPLACE_REVIEW_OUTBOX_KINDS)[number];
+
+async function deliver(row: MarketplaceReviewOutboxRow, sinks: MarketplaceReviewSideEffectSinks, tx: DatabaseTransaction): Promise<void> {
+  // The drain reads only the kinds this version knows, so the cast holds; the
+  // `never` below makes a kind added to MARKETPLACE_REVIEW_OUTBOX_KINDS without
+  // a branch here a type error instead of a row that throws on every pass.
+  const kind = row.kind as MarketplaceReviewOutboxKind;
+  if (kind === "app_bot_removed") {
     if (!row.agentId) throw new Error("MARKETPLACE_REVIEW_OUTBOX_BOT_WITHOUT_AGENT");
+    // The other installations on its Server are told it left the Agent
+    // directory (agent.removed), queued in this row's savepoint. The
+    // decision ran in SQL and does not say whether the Bot was in the
+    // directory just before (a declined Bot was not): it is taken as listed.
+    // A send that fails after it rolls it back with the savepoint; the event
+    // is also named after this row, so the row going again never writes a
+    // second one.
+    await emitAgentsRemovedFromDirectory({
+      listedBefore: [row.agentId],
+      reason: "deleted",
+      occurredAt: row.createdAt,
+      eventId: () => row.id,
+    }, tx);
     await sinks.appBotRemoved({ serverId: row.serverId, agentId: row.agentId });
     return;
   }
-  if (row.kind === "permission_updates_changed") {
+  if (kind === "permission_updates_changed") {
     sinks.permissionUpdatesChanged(row.serverId);
     return;
   }
-  throw new Error(`MARKETPLACE_REVIEW_OUTBOX_UNKNOWN_KIND:${String(row.kind)}`);
+  if (kind === "old_home_uninstall") {
+    // The uninstall's writes are this row's savepoint's: a failure rolls them
+    // back and the row goes again. Repeating it after a crash finds nothing
+    // installed and changes nothing.
+    if (!row.installId) throw new Error("MARKETPLACE_REVIEW_OUTBOX_OLD_HOME_WITHOUT_INSTALL");
+    const { uninstallOAuthClientInstallAfterHomeMove } = await import("./oauthService");
+    const { releasedTaskIds } = await uninstallOAuthClientInstallAfterHomeMove(tx, {
+      serverId: row.serverId,
+      clientId: row.clientId,
+      installId: row.installId,
+    });
+    // Told once the drain commits (the tasks are read again then), as the
+    // uninstall route tells them after its own commit.
+    const tasksReleased = sinks.tasksReleased;
+    if (releasedTaskIds.length > 0 && tasksReleased) {
+      afterAmbientCommit(`marketplace-review-outbox:tasks:${row.id}`, () => void tasksReleased(releasedTaskIds));
+    }
+    return;
+  }
+  if (kind === "release_note_decided") {
+    // The note's writer is told (an Activity notice, or an agent's inbox-only
+    // notice). A failure fails the row on its first two passes; on the third
+    // it is logged and the row delivered without the notice, so it can't hold
+    // the App's later rows for long. A repeat after a crash adds nothing (one
+    // notice per note and decision).
+    await deliverReleaseNoteDecision(row, tx);
+    return;
+  }
+  const unhandled: never = kind;
+  throw new Error(`MARKETPLACE_REVIEW_OUTBOX_UNKNOWN_KIND:${String(unhandled)}`);
 }
 
 export type MarketplaceReviewOutboxAppResult = { clientId: string; delivered: number; failed: number; busy: boolean };
 
 /**
- * One App's undelivered rows, oldest first, under the App's advisory lock:
- * each is sent, then marked delivered in this transaction; the first that
- * fails records its error and ends the pass for this App. An App another
- * replica is draining is skipped as busy.
+ * One App's undelivered rows of the kinds this version knows, oldest first,
+ * under the App's advisory lock:
+ * each is sent inside a savepoint, then marked delivered in this transaction;
+ * the first that fails has its savepoint rolled back (what it wrote, not the
+ * rows before it), records its attempt and error, and ends the pass for this
+ * App. An App another replica is draining is skipped as busy. A row of a kind
+ * this version does not know is not read, so it is left untouched.
  */
 export async function drainMarketplaceReviewOutboxApp(input: {
   clientId: string;
@@ -87,15 +178,27 @@ export async function drainMarketplaceReviewOutboxApp(input: {
       sql`SELECT pg_catalog.pg_try_advisory_xact_lock(${MARKETPLACE_REVIEW_OUTBOX_LOCK_CLASS}, pg_catalog.hashtext(${clientId})) AS acquired`,
     );
     if (lock.rows[0]?.acquired !== true) return { clientId, delivered: 0, failed: 0, busy: true };
-    const rows = await tx.select().from(marketplaceReviewOutbox)
-      .where(and(eq(marketplaceReviewOutbox.clientId, clientId), isNull(marketplaceReviewOutbox.deliveredAt)))
+    // Skipping a kind this version does not know lets the App's later rows go
+    // before it: a future kind whose delivery depends on per-App order (that
+    // an earlier row of it was sent first, or that it is sent before a later
+    // row) must not rely on this skip; it needs every replica to know it
+    // before it is written.
+    const rows: MarketplaceReviewOutboxRow[] = await tx.select().from(marketplaceReviewOutbox)
+      .where(and(
+        eq(marketplaceReviewOutbox.clientId, clientId),
+        isNull(marketplaceReviewOutbox.deliveredAt),
+        inArray(marketplaceReviewOutbox.kind, MARKETPLACE_REVIEW_OUTBOX_KINDS),
+      ))
       .orderBy(asc(marketplaceReviewOutbox.seq))
       .limit(input.rowBatchSize ?? DEFAULT_ROW_BATCH);
     let delivered = 0;
     let failed = 0;
     for (const row of rows) {
       try {
-        await deliver(row, sinks);
+        // A savepoint: a failed SQL statement in deliver aborts only it, so
+        // the transaction can still record the failure below and commit the
+        // rows delivered before it.
+        await tx.transaction((savepoint) => deliver(row, sinks, savepoint));
       } catch (error) {
         await tx.update(marketplaceReviewOutbox).set({
           attempts: row.attempts + 1,
@@ -117,7 +220,11 @@ export async function drainMarketplaceReviewOutboxApp(input: {
 
 export type MarketplaceReviewOutboxDrainSummary = { apps: number; busy: number; delivered: number; failed: number };
 
-/** One poll: the Apps with undelivered rows, the one waiting longest first, each drained if no one else is. */
+/**
+ * One poll: the Apps with undelivered rows of the kinds this version knows,
+ * the one waiting longest first, each drained if no one else is. Rows of
+ * other kinds are left; the poll names the oldest of them in one log line.
+ */
 export async function drainMarketplaceReviewOutbox(input: {
   sinks: MarketplaceReviewSideEffectSinks;
   appBatchSize?: number;
@@ -126,10 +233,16 @@ export async function drainMarketplaceReviewOutbox(input: {
   const first = min(marketplaceReviewOutbox.seq);
   const pending = await getDb().select({ clientId: marketplaceReviewOutbox.clientId, first })
     .from(marketplaceReviewOutbox)
-    .where(isNull(marketplaceReviewOutbox.deliveredAt))
+    .where(and(isNull(marketplaceReviewOutbox.deliveredAt), inArray(marketplaceReviewOutbox.kind, MARKETPLACE_REVIEW_OUTBOX_KINDS)))
     .groupBy(marketplaceReviewOutbox.clientId)
     .orderBy(asc(first))
     .limit(input.appBatchSize ?? DEFAULT_APP_BATCH);
+  try {
+    await logSkippedMarketplaceReviewOutboxRows();
+  } catch (error) {
+    // Only the log line is lost; the Apps still drain.
+    console.warn("[MarketplaceReviewOutbox] skipped-row read failed:", error instanceof Error ? error.message : String(error));
+  }
   const summary: MarketplaceReviewOutboxDrainSummary = { apps: 0, busy: 0, delivered: 0, failed: 0 };
   for (const { clientId } of pending) {
     summary.apps += 1;
@@ -145,6 +258,23 @@ export async function drainMarketplaceReviewOutbox(input: {
     }
   }
   return summary;
+}
+
+/** The skipped rows last logged by this process, so an unchanged set (a rollback that stays) is not logged every poll. */
+let lastSkippedLogKey = "";
+
+/** One info line naming the oldest undelivered rows of kinds this version does not know, when that set changes (none: no line). */
+async function logSkippedMarketplaceReviewOutboxRows(): Promise<void> {
+  const skipped = await getDb().select({ id: marketplaceReviewOutbox.id, kind: sql<string>`${marketplaceReviewOutbox.kind}` })
+    .from(marketplaceReviewOutbox)
+    .where(and(isNull(marketplaceReviewOutbox.deliveredAt), notInArray(marketplaceReviewOutbox.kind, [...MARKETPLACE_REVIEW_OUTBOX_KINDS])))
+    .orderBy(asc(marketplaceReviewOutbox.seq))
+    .limit(SKIPPED_LOG_LIMIT);
+  const key = skipped.map((row) => `${row.kind}:${row.id}`).join(", ");
+  if (key === lastSkippedLogKey) return;
+  lastSkippedLogKey = key;
+  if (skipped.length === 0) return;
+  console.info("[MarketplaceReviewOutbox] left rows of kinds this version does not know:", key);
 }
 
 /** The oldest undelivered row at the last successful read (null: none), so a failed read keeps the age growing. */
@@ -166,6 +296,7 @@ export async function reportMarketplaceReviewOutboxBacklog(now: () => number = D
 
 export function resetMarketplaceReviewOutboxBacklogForTests(): void {
   oldestUndeliveredAt = null;
+  lastSkippedLogKey = "";
   marketplaceReviewOutboxOldestUndeliveredAgeSeconds.reset();
   marketplaceReviewOutboxUndeliveredRows.reset();
 }
@@ -190,8 +321,8 @@ export type MarketplaceReviewOutboxRetentionResult = {
  * delete rows delivered over the retention window ago, in small batches (by
  * the locked rows' ctid) until none is left or the time budget runs out.
  * Nothing reads a delivered row again. A row still undelivered is never
- * deleted, however old: it is the backlog the gauges and the alert watch, and
- * its App's later rows wait behind it.
+ * deleted, however old: it is the backlog the gauges and the alert watch, and,
+ * if its kind is one this version knows, its App's later rows wait behind it.
  *
  * No index serves delivered rows (idx_marketplace_review_outbox_undelivered
  * holds only the undelivered ones, which this must not touch), so a batch

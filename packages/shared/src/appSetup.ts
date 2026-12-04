@@ -1,4 +1,6 @@
+import { AGENT_BODY_LINE_SEPARATOR } from "./agentMessageText";
 import { isSafeOAuthReturnUrl } from "./oauthRedirect";
+import type { AppAgentAccessMode } from "./appAgentAccessMode";
 
 /** Configuration progress is separate from every installation permission. */
 export type AppSetupState = {
@@ -11,12 +13,47 @@ export type AppSetupState = {
 
 /**
  * Which of a Server's agents can use an App (Raft App or MCP App): the agents member lists show,
- * oldest first. `allAgents` when none is excepted. Ids only: no Connection, account or creator.
+ * oldest first. `allAgents` when none is excepted; never on an installation open to `selected`
+ * agents only, which is an explicit list even when every agent is on. Ids only: no Connection,
+ * account or creator.
  */
 export type AppAgentAccess = {
   allAgents: boolean;
   agentIds: string[];
   exceptAgentIds: string[];
+  /** The installation's range (an installed Raft App); absent for an App without one (MCP Apps). */
+  mode?: AppAgentAccessMode;
+  /**
+   * The agents a person turned off (a block), oldest agent first, as this viewer may see them
+   * (GET /integrations/marketplace and /integrations/clients; absent elsewhere and from an older
+   * server). Only the agents in `switchableAgentIds`: an owner or admin (manageExternalAuth) with
+   * `byUserId`, anyone else without it. For an owner or admin that is every listed agent (personal
+   * assistants are never listed here).
+   */
+  turnedOff?: AppAgentTurnedOff[];
+  /**
+   * The agents whose switch this viewer may flip, oldest agent first: exactly the agents
+   * `PUT /integrations/agents/:agentId/apps/:clientId` authorizes them for (the same rule,
+   * agentAppAccessActingAs). Every agent for an owner or admin (manageExternalAuth); anyone else
+   * the agents they created or whose personal assistant they own. Read with `turnedOff`; absent
+   * elsewhere and from an older server, which a client reads as none.
+   */
+  switchableAgentIds?: string[];
+};
+
+/** One agent a person turned off for an App (#proj-apps:#102). */
+export type AppAgentTurnedOff = {
+  agentId: string;
+  /** When it was turned off (ISO 8601). */
+  at: string;
+  /**
+   * Whoever turned it off is an owner or admin here now (manageExternalAuth): the agent's
+   * creator can't turn it back on (403 agent_access_blocked_by_admin). False for a person since
+   * demoted, gone or deleted.
+   */
+  byAdmin: boolean;
+  /** Who turned it off, for an owner or admin only; null when that account was deleted. */
+  byUserId?: string | null;
 };
 
 export class AppSetupValidationError extends Error {}
@@ -32,7 +69,8 @@ export function normalizeAppSetupUrl(raw: unknown): string | null {
 
 export function normalizeAppSetupDescription(raw: unknown): string | null {
   if (raw === null || raw === undefined || raw === "") return null;
-  if (typeof raw !== "string" || raw.length > 500 || /[\x00-\x1f\x7f]/.test(raw)) {
+  // Every line separator too: NEL and U+2028/U+2029 are not in \x00-\x1f.
+  if (typeof raw !== "string" || raw.length > 500 || /[\x00-\x1f\x7f]/.test(raw) || AGENT_BODY_LINE_SEPARATOR.test(raw)) {
     throw new AppSetupValidationError("setupDescription must be a single line of at most 500 characters");
   }
   return raw.trim() || null;

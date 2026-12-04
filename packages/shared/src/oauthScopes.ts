@@ -34,6 +34,17 @@ export const RAFT_OAUTH_SCOPE_CATALOG = {
     requiresResource: false,
     label: "Read the Server agent directory",
   },
+  // Which Computer each agent of `agent:read`'s directory runs on, and the
+  // people who own or attached it (#proj-vault-app:#20; oauth.ts `/agents`,
+  // oauthAgentDirectoryComputers.ts). Its own consent: people's ids and
+  // names were never part of `agent:read`. Not in discovery yet.
+  "agent_computer:read": {
+    phase: "agent_directory",
+    defaultAllowed: false,
+    publicDiscovery: false,
+    requiresResource: false,
+    label: "See which Computer each agent runs on and the people who own or attached it",
+  },
   "app:read": {
     phase: "app_directory",
     defaultAllowed: false,

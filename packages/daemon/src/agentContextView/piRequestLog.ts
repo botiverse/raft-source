@@ -113,7 +113,7 @@ export function piRequestDigest(shapeHash: string, paramsJson: string, messageHa
 
 /** The runtimes hosted in this daemon, whose context comes from this log. */
 export function isPiRequestLogRuntime(runtime: string | null | undefined): boolean {
-  return runtime === "pi" || runtime === "builtin";
+  return runtime === "pi" || runtime === "pi-sdk" || runtime === "builtin";
 }
 
 export interface PiRequestFacts {

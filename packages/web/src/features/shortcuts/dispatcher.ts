@@ -49,7 +49,8 @@ export interface LayerOptions {
   /**
    * "capture": before the page's own handlers see the key (window, capture phase), for a surface that must close
    * before the one under the focus hears Esc. Default "bubble": after them, so a focused field or menu that takes
-   * Esc itself (preventDefault) keeps it.
+   * Esc itself (preventDefault) keeps it. Either way an Esc goes to the innermost layer first: a capture layer under a
+   * bubble one with an Esc of its own (a menu opened over the panel) hears it after that one, in the bubble pass.
    */
   phase?: "capture" | "bubble";
   /** Takes Esc even when something under the focus already took it (defaultPrevented). */
@@ -74,6 +75,12 @@ const registrations = new Set<Registration>();
 const layers: Layer[] = [];
 /** Keys a layer already took, so the other phase's layers leave them. */
 const takenByLayer = new WeakSet<Event>();
+/**
+ * Escs the capture pass left to the bubble pass because a bubble layer with an Esc of its own was above every capture
+ * layer still to be asked (a menu opened over a docked panel): the bubble pass asks every layer, either phase, in
+ * stack order, so the innermost one takes it.
+ */
+const escapeLeftToBubble = new WeakSet<Event>();
 let installed = false;
 let recording = false;
 /**
@@ -215,15 +222,25 @@ function allowedInField(command: ShortcutCommand, combo: ShortcutCombo): boolean
  * Offers the key to the open layers of `phase`, innermost first, down to the first modal one; true when one took it.
  * The layers under a modal layer hear nothing, in either phase: a modal with no Esc of its own (a raft-ui Dialog,
  * useOverlayLayer) closes on Esc itself, and the Esc is left unprevented for it.
+ *
+ * An Esc goes to the innermost layer that takes it, whatever its phase: a capture layer (a docked panel) under a
+ * bubble layer with an Esc of its own (a menu opened over it) waits for the bubble pass, and is asked there after
+ * that layer, not before it.
  */
 function dispatchToLayers(event: KeyboardEvent, phase: "capture" | "bubble"): boolean {
   if (takenByLayer.has(event)) return true;
   const escape = event.key === "Escape";
   const doc = eventDocument(event);
+  const everyPhase = phase === "bubble" && escapeLeftToBubble.has(event);
   for (let index = layers.length - 1; index >= 0; index--) {
     const layer = layers[index]!;
     if (!ownedBy(layer.doc, doc)) continue;
-    if ((layer.phase ?? "bubble") === phase) {
+    const layerPhase = layer.phase ?? "bubble";
+    if (escape && phase === "capture" && layerPhase === "bubble" && layer.onEscape) {
+      escapeLeftToBubble.add(event);
+      return false;
+    }
+    if (layerPhase === phase || everyPhase) {
       if (!escape) {
         if (layer.onKey?.()(event) === true) {
           takenByLayer.add(event);

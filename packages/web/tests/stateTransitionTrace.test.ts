@@ -506,13 +506,6 @@ test("task domain store actions emit state transition traces", async () => {
     assert.equal(url, "/tasks/task-1");
     return { data: {} };
   });
-  vi.spyOn(api, "post").mockImplementation(async (url: string, body?: unknown) => {
-    if (url === "/tasks/convert-message") {
-      assert.deepEqual(body, { messageId: "message-convert" });
-      return { data: { task: fullTask({ id: "task-convert", messageId: "message-convert", taskNumber: 3 }) } };
-    }
-    throw new Error(`unexpected POST ${url}`);
-  });
 
   await useTaskStore.getState().loadTasks("channel-1");
   await useTaskStore.getState().loadServerTasks();
@@ -520,7 +513,6 @@ test("task domain store actions emit state transition traces", async () => {
   await useTaskStore.getState().claimTask("channel-1", "task-1");
   await useTaskStore.getState().unclaimTask("channel-1", "task-1");
   await useTaskStore.getState().deleteTask("channel-1", "task-1");
-  await useTaskStore.getState().convertMessage("message-convert");
   useTaskStore.getState().upsertTask(fullTask({ id: "task-upsert", messageId: "message-upsert", taskNumber: 4 }));
   useTaskStore.getState().removeTask("task-upsert");
 
@@ -532,7 +524,6 @@ test("task domain store actions emit state transition traces", async () => {
     "claim",
     "unclaim",
     "delete",
-    "convert-message",
     "upsert",
     "remove",
   ]);
@@ -554,11 +545,10 @@ test("task domain store actions emit state transition traces", async () => {
     outcome: "applied",
     entityId: "server-tasks",
   });
-  assert.equal(useTaskStore.getState().tasks[0]?.id, "task-convert");
+  assert.equal(useTaskStore.getState().tasks.some((task) => task.id === "task-upsert"), false);
   assert.equal(useTaskStore.getState().loading, false);
   assert.equal(useTaskStore.getState().serverLoading, false);
   assert.equal(useTaskStore.getState().serverTasks.some((task) => task.id === "task-server"), true);
-  assert.equal(useTaskStore.getState().taskMetadataByMessageId["message-convert"]?.taskNumber, 3);
   assert.deepEqual(records.map((record) => (record.attrs.meta as Record<string, unknown>).outcomeDetail), [
     "applied",
     "applied",
@@ -566,7 +556,6 @@ test("task domain store actions emit state transition traces", async () => {
     "claimed",
     "unclaimed",
     "deleted",
-    "converted",
     "todo",
     "removed",
   ]);

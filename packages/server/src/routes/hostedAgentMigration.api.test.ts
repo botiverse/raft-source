@@ -82,13 +82,16 @@ async function setup(baseUrl: string, slug: string, options: { hostedFlag?: bool
   return { server, source, agent, migrate, confirm };
 }
 
-function stubOrchestrator(app: { app: { get(k: string): unknown; set(k: string, v: unknown): void } }) {
+function stubOrchestrator(
+  app: { app: { get(k: string): unknown; set(k: string, v: unknown): void } },
+  options: { sourceStatus?: () => "online" | "offline"; sourceTransport?: () => { capabilities: string[] } | null } = {},
+) {
   const leases: Array<{ machineId: string; role: string; targetMachineId: string }> = [];
   const original = app.app.get("agentOrchestrator") as object;
   app.app.set("agentOrchestrator", {
     ...original,
-    getMachineStatus: async () => "online",
-    getMachineMigrationTransport: async () => ({ capabilities: [AGENT_MIGRATION_CAPABILITY] }),
+    getMachineStatus: async () => options.sourceStatus?.() ?? "online",
+    getMachineMigrationTransport: async () => options.sourceTransport ? options.sourceTransport() : ({ capabilities: [AGENT_MIGRATION_CAPABILITY] }),
     sendAgentMigrationTransportLease: async (machineId: string, message: { role: string; targetMachineId: string }) => {
       leases.push({ machineId, role: message.role, targetMachineId: message.targetMachineId });
     },
@@ -132,6 +135,32 @@ test("an agent that already had a hosted runtime record cannot move to hosted", 
     const res = await migrate({ target: { kind: "hosted" } });
     assert.equal(res.status, 409, await res.clone().text());
     assert.equal((await res.json() as { code: string }).code, "HOSTED_TARGET_ALREADY_USED");
+  });
+});
+
+test("hosted: an offline source is refused as offline, an online one without a transport as needing an update", async ({ app }) => {
+  await withEnv(async () => {
+    let sourceStatus: "online" | "offline" = "offline";
+    const leases = stubOrchestrator(app, { sourceStatus: () => sourceStatus, sourceTransport: () => null });
+    const { agent, migrate } = await setup(app.baseUrl, "hosted-source-offline");
+    const offline = await migrate({ target: { kind: "hosted" } });
+    assert.equal(offline.status, 409, await offline.clone().text());
+    assert.deepEqual(await offline.json(), {
+      error: "Source computer is not online",
+      code: "SOURCE_COMPUTER_OFFLINE",
+      details: { failureReason: "SOURCE_COMPUTER_OFFLINE" },
+    });
+
+    sourceStatus = "online";
+    const noTransport = await migrate({ target: { kind: "hosted" } });
+    assert.equal(noTransport.status, 422, await noTransport.clone().text());
+    assert.deepEqual(await noTransport.json(), {
+      error: "The agent's current Computer can't take part in a move right now. Make sure Raft Computer is up to date, then try again.",
+      code: "MIGRATION_RESUMABLE_CAPABILITY_REQUIRED",
+      details: { side: "source", reason: "capability_missing", failureReason: "MIGRATION_RESUMABLE_CAPABILITY_REQUIRED" },
+    });
+    assert.deepEqual(leases, []);
+    assert.equal((await getDb().select().from(agentMigrations).where(eq(agentMigrations.agentId, agent.id))).length, 0);
   });
 });
 

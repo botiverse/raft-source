@@ -1,4 +1,4 @@
-import { Banner, BannerDescription, Card, Button, CopyableCode, CopyableCodeAction, Separator, Spinner } from "@botiverse/raft-ui";
+import { Banner, BannerDescription, Card, Button, CopyableCode, CopyableCodeAction, Separator, Spinner, helperText } from "@botiverse/raft-ui";
 import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { RotateCcw, CircleCheck, TriangleAlert, Terminal, CircleArrowUp } from "lucide-react";
@@ -16,6 +16,7 @@ import { CommandCopyRoot } from "../../components/machine/CommandCopyRoot";
 import { DETAIL_HELP_CLASS_NAME, DETAIL_PROBLEM_CLASS_NAME, DETAIL_STEP_LABEL_CLASS_NAME, COMMAND_LINE_CLASS_NAME } from "./machineDetailClassNames";
 import type { CommandCopyTarget } from "./machineDetailTypes";
 import { terminalStatusCommandsFor } from "./machineDetailCommands";
+import { formatDiskSizeBytes } from "../../utils/fileSizePresentation";
 
 type UpgradeCard = ReturnType<typeof useComputerUpgradeCard>;
 
@@ -34,6 +35,7 @@ export function ComputerServiceActionsCard({
   upgradeRequest,
   requestOutcomeStillTrue,
   upgradeFailureHint,
+  upgradeDiskFull = null,
   handleRemoteUpgradeV2Click,
   computerFreshInstallCommands,
   statusCommand,
@@ -58,6 +60,8 @@ export function ComputerServiceActionsCard({
   upgradeRequest: UpgradeCard["upgradeRequest"];
   requestOutcomeStillTrue: UpgradeCard["requestOutcomeStillTrue"];
   upgradeFailureHint: UpgradeCard["upgradeFailureHint"];
+  /** The last web upgrade ran out of disk space (#140). */
+  upgradeDiskFull?: UpgradeCard["upgradeDiskFull"];
   handleRemoteUpgradeV2Click: UpgradeCard["startUpgrade"];
   computerFreshInstallCommands: ComputerCommands | null;
   statusCommand: ReactNode;
@@ -153,6 +157,13 @@ export function ComputerServiceActionsCard({
               ? upgradeRequest?.state === "failed" && upgradeRequest.autoRetry?.state === "scheduled"
                 // A download-step failure the server retries once by itself shortly.
                 ? formatMessage({ id: "machine.detail.upgradeStatus.failedRetryScheduled" }, { version: upgradeRequest.targetVersion })
+                : upgradeRequest?.state === "failed" && upgradeDiskFull
+                ? (upgradeDiskFull.neededBytes !== undefined && upgradeDiskFull.freeBytes !== undefined
+                  ? formatMessage({ id: "machine.detail.upgradeStatus.diskFull" }, {
+                    need: formatDiskSizeBytes(upgradeDiskFull.neededBytes, formatMessage),
+                    free: formatDiskSizeBytes(upgradeDiskFull.freeBytes, formatMessage),
+                  })
+                  : formatMessage({ id: "machine.detail.upgradeStatus.diskFullUnsized" }))
                 : upgradeRequest?.state === "failed"
                 ? formatMessage(
                     { id: "machine.detail.upgradeStatus.failed" },
@@ -231,7 +242,10 @@ export function ComputerServiceActionsCard({
                   <Banner status="warning" size="sm" data-testid="computer-upgrade-repair-hint">
                     <TriangleAlert />
                     <BannerDescription>
-                      {formatMessage({ id: "machine.detail.upgradeStatus.installerRepairHint" }, { version: cardState.version })}
+                      {helperText(
+                        formatMessage({ id: "machine.detail.upgradeStatus.installerRepairHint" }, { version: cardState.version }),
+                        { why: "recovery", about: "Raft Computer upgrade" },
+                      )}
                     </BannerDescription>
                   </Banner>
                   <ComputerManualInstall
@@ -248,13 +262,14 @@ export function ComputerServiceActionsCard({
                   to do around that same command; its steps include the
                   install command, which is also the repair, so it
                   replaces the repair banner when both apply. */}
-              {outcomeLine && cardState.kind === "oneClick" && (upgradeFailureHint || !recommendRepair) && (
+              {/* Out of disk space: freeing space is the way past it, the install command would fail the same way. */}
+              {outcomeLine && cardState.kind === "oneClick" && !upgradeDiskFull && (upgradeFailureHint || !recommendRepair) && (
                 <div className="mt-3">
                   {upgradeFailureHint ? (
                     <Banner status="warning" size="sm" data-testid="computer-upgrade-failure-hint">
                       <TriangleAlert />
                       <BannerDescription>
-                        <ComputerUpgradeFailureHintText hint={upgradeFailureHint} />
+                        {helperText(<ComputerUpgradeFailureHintText hint={upgradeFailureHint} />, { why: "recovery", about: "Raft Computer upgrade" })}
                       </BannerDescription>
                     </Banner>
                   ) : (

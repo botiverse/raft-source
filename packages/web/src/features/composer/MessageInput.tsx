@@ -2,7 +2,7 @@ import { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } fr
 import type { ChangeEvent } from "react";
 import { useIntl } from "react-intl";
 import { Send, Paperclip, ImagePlus } from "lucide-react";
-import { CheckboxIndicator, Composer, ComposerActions, ComposerAttachments, ComposerDropOverlay, ComposerDropOverlayLabel, ComposerIconButton, ComposerInput, ComposerRoot, ComposerSubmit, ComposerToolbar, ComposerToolbarLabel, Separator, Spinner } from "@botiverse/raft-ui";
+import { CheckboxIndicator, Composer, ComposerActions, ComposerAttachments, ComposerDropOverlay, ComposerDropOverlayLabel, ComposerIconButton, ComposerInput, ComposerRoot, ComposerSubmit, ComposerToolbar, ComposerToolbarLabel, Spinner } from "@botiverse/raft-ui";
 import { DndContext, closestCenter, PointerSensor, useSensor, useSensors } from "@dnd-kit/core";
 import type { DragEndEvent } from "@dnd-kit/core";
 import { SortableContext, horizontalListSortingStrategy, arrayMove } from "@dnd-kit/sortable";
@@ -20,6 +20,9 @@ import type { Channel } from "../../store/channelStore";
 import { useChannelFirstPageSettled } from "../../hooks/useChannelFirstPageSettled";
 import { useJoinDeferred } from "../../store/joinDeferred";
 import { useChannelMembers } from "../../hooks/useChannelMembers";
+import { useChannelAuthority } from "../../hooks/useChannelAuthority";
+import { useMentionStartedLatch } from "./useMentionStartedLatch";
+import { useMentionListTrace } from "./useMentionListTrace";
 import { readChannelConversionBlocked, useChannelConversionState } from "../../hooks/useChannelConversionState";
 import { notifyChannelMembersChanged } from "../../store/channelMemberEvents";
 import { notifyAttachmentUploadChanged, subscribeAttachmentUploadChanged } from "../../store/attachmentUploadEvents";
@@ -31,7 +34,6 @@ import { MentionSuggestionList } from "../../components/mention/MentionSuggestio
 import { useMentionPicker } from "../../components/mention/useMentionPicker";
 import { chatMentionGroups } from "../../components/message/chatMentionGroups";
 import { extractClipboardFiles, isFileReadable, materializePastedFiles } from "../../utils/clipboardFiles";
-import { insertPastedText } from "../../utils/pastedText";
 import Banner from "../../components/ui/Banner";
 import Tooltip from "../../components/ui/Tooltip";
 import { labelWithShortcut } from "../../components/ui/LabelWithShortcut";
@@ -39,18 +41,21 @@ import { matchesShortcut } from "../shortcuts/dispatcher";
 import { isShortcutOverridden } from "../shortcuts/overrides";
 import { useShortcutBinding } from "../shortcuts/useShortcutBinding";
 import { MOD_ENTER_SEND_SHORTCUT, composerEnterAction, isImeComposing, useComposerSendKey } from "./composerSendKey";
+import type { ComposerKeyboardEvent } from "./composerSendKey";
 import { ComposerSendKeyHint } from "./ComposerSendKeyHint";
 import api from "../../api/client";
-import { getApiErrorResponse } from "../../utils/apiErrorResponse";
+import { getApiErrorResponse, refusalSentenceOf } from "../../utils/apiErrorResponse";
 import {
   buildMentionCandidateGroupsFromRankedCandidates,
   channelAgentMentionCandidate,
   channelHumanMentionCandidate,
   isMemberScopedMentionChannel,
+  canAddFromPrivateMention,
+  mentionsServerWide,
 } from "../../components/message/mentionCandidates";
 import type { MentionCandidate } from "../../components/message/mentionCandidates";
 import { decideMessageAttachmentSelection } from "../../utils/messageAttachmentLimits";
-import { resolveAttachmentUploadLimits } from "../../utils/attachmentUploadLimit";
+import { currentServerIsFree, resolveAttachmentUploadLimits } from "../../utils/attachmentUploadLimit";
 import { attachmentRejectionPlan, notAttachedCopy } from "../../utils/attachmentLimitPresentation";
 import type { NotAttachedReason } from "../../utils/attachmentLimitPresentation";
 import { openUploadUpgrade, openUpgradeIfMonthUsedUp } from "../../utils/uploadUpgrade";
@@ -60,57 +65,57 @@ import { noteMonthlyUploadQuota } from "../../store/monthlyUploadQuotaStore";
 import { AttachmentUploadClientError, cancelAttachmentUploadSession, listActiveAttachmentUploads, uploadAttachmentFile } from "../../utils/directAttachmentUpload";
 import type { PreparedAttachmentFile } from "../../utils/attachmentImageResize";
 import { boundChannelResolve } from "./boundedChannelResolve";
-import type { AttachmentUploadRoute, RecoveryView } from "../../utils/directAttachmentUpload";
+import type { AttachmentUploadRoute, RecoveryView, UploadPhaseTimings } from "../../utils/directAttachmentUpload";
 import { reportAttachmentUploadFinished } from "../../utils/attachmentUploadOutcomeTrace";
 import { formatComposerUploadError } from "../../utils/attachmentUploadErrorPresentation";
 import { postLegacyAttachment } from "../../utils/legacyAttachmentUpload";
-import { SELECTED_TEXT_QUOTE_EVENT, appendQuoteToComposer } from "../../components/message/selectedTextQuote";
-import type { SelectedTextQuoteDetail } from "../../components/message/selectedTextQuote";
-import { QUOTE_REPLY_FEATURE_FLAG_KEY, useServerFeatureFlag } from "../../store/serverFeatureFlags";
-import { buildInlineQuoteSendArtifacts, buildPendingQuoteFromEvent, clearPendingComposerQuote, getPendingComposerQuote, setPendingComposerQuote, usePendingComposerQuote } from "./composerQuoteStore";
-import { ComposerQuoteBar } from "./ComposerQuoteBar";
+import { PRIVATE_MENTION_ADD_FEATURE_FLAG_KEY, useServerFeatureFlag } from "../../store/serverFeatureFlags";
+import { ComposerQuoteBlocks, ComposerQuoteCountBadge } from "./ComposerQuoteBlocks";
+import { useComposerQuoteController } from "./useComposerQuoteController";
 import { PendingMentionActionStrip } from "../../components/message/PendingMentionActionStrip";
+import { buildMentionMap } from "../../components/message/mentionLabel";
 import type { PendingMentionActionLocalState } from "../../components/message/PendingMentionActionStrip";
 import { createOptimisticMessageDraft } from "../../components/message/optimisticMessageDraft";
 import { CHANNEL_TRIGGER } from "../../components/message/autocompleteTriggers";
-import { COMPOSER_FULL_EDGE_CLASS } from "../../components/message/composerHost";
+import { COMPOSER_EXPANDED, COMPOSER_FULL_EDGE_CLASS } from "../../components/message/composerHost";
 import { registerComposerFocusTarget } from "../../components/message/composerFocusRequest";
 import { COMPOSER_SUGGESTION_MAX_RESULTS } from "../../utils/composerSuggestionSearch";
 import type { ComposerSuggestionSearchEntry } from "../../utils/composerSuggestionSearch";
 import { getSenderMentionInsertDetail, insertMentionAtCursor, SENDER_MENTION_INSERT_EVENT } from "../../components/message/senderMentionInsert";
+import { useOwnerDocument, useOwnerWindow } from "../../utils/ownerDocument";
+import { useObjectWindow } from "../objectWindows";
 import { useToastViewportFloor } from "../../components/toastViewportBottom";
+import { discardDraftAttachment } from "./discardDraftAttachment";
 import type { ComposerReference, PendingFile } from "./composerTypes";
+import { withComposerReference } from "./composerTypes";
 import { holdReload } from "../../utils/reloadHolds";
 import { adoptDraftPendingFiles, adoptFailedSendMentions, failedSendMentionsByDraftKey, getDraftPendingFiles, getDraftPendingFilesAuthScope, getDraftPendingFilesKey, markInterruptedUploads, mergeFailedSendMentions, saveDraftPendingFiles } from "./draftPendingFilesCache";
 import { formatMentionActionStatusNotice, mentionActionSucceeded, mentionStillAppears, mergeFailedSendIntoDraft, releaseSubmittedDraftIntent } from "./pendingMentionActions";
 import type { MentionUndoSnapshot, PendingMentionActionExecuteResponse } from "./pendingMentionActions";
 import { getPendingFileDisplayPreview, getPendingFileLocalPreview, isPreviewableImageFile, pendingFileWithResizedUpload, readLocalImageDimensions } from "./pendingFilePreview";
 import { ComposerFilePickers } from "./ComposerFilePickers";
-import { RecoverableUploadCancelButton } from "./RecoverableUploadCancelButton";
+import { RecoverableUploadsBanner } from "./RecoverableUploadsBanner";
+import { ComposerExpandButton } from "./ComposerExpandButton";
+import { useComposerExpand } from "./useComposerExpand";
 import { SortableAttachment } from "./SortableAttachment";
 import { UploadFailureBanner } from "./UploadFailureBanner";
 import { isDeadAttachmentSendError, markDeadAttachmentsForReupload } from "./deadAttachmentSend";
 import { isSendAlreadyEchoed } from "./echoedSend";
 import { preventSendButtonPointerDownBlur, preventTaskTogglePointerDownBlur, preventToolbarButtonPointerDownBlur } from "./composerPointerHandlers";
+import { useTouchSend } from "./useTouchSend";
 import { mayTakeFocus } from "../../utils/focusGuard";
 import { useComposerTaskModeTarget } from "./composerTaskMode";
+import { ComposerVoiceDictationControls } from "./ComposerVoiceDictationControls";
+import { DeferredComposerFormatBar as ComposerFormatBar, DeferredComposerVoiceDictationComposingOverlay as ComposerVoiceDictationComposingOverlay, DeferredComposerVoiceDictationNotice as ComposerVoiceDictationNotice } from "./DeferredComposerExtras";
+import { useComposerVoiceDictation } from "./useComposerVoiceDictation";
+import { ComposerLiveMarkdownInput } from "./ComposerLiveMarkdownInput";
+import { useComposerLiveMarkdown } from "./useComposerLiveMarkdown";
+import { useComposerFieldHandoff } from "./useComposerFieldHandoff";
 import { textDirection } from "../../utils/textDirection";
+import { isQuoteBlockField, textareaComposerField } from "./composerField";
+import type { ComposerField } from "./composerField";
+import { insertPastedText } from "./composerPaste";
 
-/**
- * Whether the current server is on Free, read when files are picked. Only the
- * Free per-file limit is one an upgrade lifts (Pro's is the ceiling). Pro's
- * 200 MB assumes direct upload is available (ATTACHMENT_DIRECT_UPLOAD_ENABLED
- * plus direct-upload storage); without it the served limit stays at the 90 MiB
- * multipart cap.
- */
-function currentServerIsFree(): boolean {
-  const { billing, current } = useServerStore.getState();
-  return (billing?.plan || current?.plan || "free") === "free";
-}
-/** The text a message carries with a composer reference: its own text, then the token on a line of its own. */
-function withComposerReference(content: string, reference: Pick<ComposerReference, "token"> | null | undefined): string {
-  return reference ? `${content.replace(/\s+$/, "")}\n\n${reference.token}` : content;
-}
 export function MessageInput({
   channelId,
   channelName,
@@ -144,6 +149,7 @@ export function MessageInput({
   plainText = false,
   frameEdge,
   composerReference,
+  expandable = false,
 }: {
   channelId: string;
   channelName: string;
@@ -222,8 +228,13 @@ export function MessageInput({
   frameEdge?: React.ReactNode;
   /** A reference appended to the next message sent (see ComposerReference). */
   composerReference?: ComposerReference | null;
+  /** A conversation's own composer (channel, DM, Lounge, thread, task): Expand grows it over the message list (#triage:#615). */
+  expandable?: boolean;
 }) {
   const { formatMessage } = useIntl();
+  const ownerDocument = useOwnerDocument();
+  const ownerWindow = useOwnerWindow();
+  const isObjectWindow = useObjectWindow() !== null;
   // A toast sits above the composer (toastViewportBottom.ts).
   const toastFloorRef = useToastViewportFloor();
   // Locale-stable handle to formatMessage for effects/callbacks that must read
@@ -265,33 +276,18 @@ export function MessageInput({
   const removeOptimisticMessage = useMessageStore((s) => s.removeOptimisticMessage);
   // Stryker disable next-line all: task-toggle default state is covered by MessageInput submit-contract tests outside this attachment-draft mutation slice.
   const [alsoCreateTask, setAlsoCreateTask] = useState(false);
+  // The active field (the box, or the quote segment the caret is in), all text access goes through it (composerField.ts);
+  // `textareaRef` is its textarea, for what only a textarea has (its height, the dictation underline over it).
+  const fieldRef = useRef<ComposerField | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const composerFrameRef = useRef<HTMLDivElement>(null);
+  const { canExpand, expanded, toggle: toggleExpand, collapse: collapseExpanded } = useComposerExpand({ enabled: expandable && variant === "full", channelId, frameRef: composerFrameRef });
+  const activeSendKey = expanded ? "mod_enter" : sendKey; // Expanded (#triage:#629): Enter is a new line, whatever the account's.
   /** The value the composer box last held as far as this code knows (see the
    *  layout effect that writes `content` into it). */
   const lastSyncedValueRef = useRef("");
-  // A finger's tap on Send (tasks #136, #161, stdrc). The tap itself must not
-  // move focus out of the textarea: on a phone that closes the keyboard, the
-  // layout moves under the finger, and the click the browser synthesizes
-  // after the touch lands somewhere else (it missed Send, then it opened the
-  // thread of the message that moved there). So the touch's end is
-  // prevented, which keeps focus where it is and synthesizes no click at all,
-  // and Send submits right there. Mouse and keyboard keep the plain click
-  // (pointerdown is still prevented, so a mouse press keeps focus too).
-  // After a tap the composer keeps focus (keepComposerFocused below), so
-  // nothing on the page moves at all.
-  const touchSendRef = useRef(false);
-  const handleSendTouchEnd = useCallback((e: React.TouchEvent<HTMLButtonElement>) => {
-    const button = e.currentTarget;
-    const touch = e.changedTouches[0];
-    if (!e.cancelable || !touch || button.disabled || !button.form) return;
-    const rect = button.getBoundingClientRect();
-    const inside = touch.clientX >= rect.left && touch.clientX <= rect.right && touch.clientY >= rect.top && touch.clientY <= rect.bottom;
-    if (!inside) return;
-    e.preventDefault();
-    touchSendRef.current = true;
-    button.form.requestSubmit(button);
-  }, []);
+  const touchSendRef = useRef(false); // set by a touch-end submit, read and cleared by handleSubmit
+  const handleSendTouchEnd = useTouchSend(touchSendRef);
   const contentRef = useRef(content);
   const pendingSenderMentionCursorRef = useRef<number | null>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
@@ -344,21 +340,21 @@ export function MessageInput({
   // holding what we last saw follows `content` (a send clearing it, a restored
   // draft, an inserted mention).
   useLayoutEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    if (el.value !== content) {
-      if (el.value !== lastSyncedValueRef.current) {
+    const input = fieldRef.current;
+    if (!input || isQuoteBlockField(input)) return;
+    const value = input.getValue();
+    if (value !== content) {
+      if (value !== lastSyncedValueRef.current) {
         // oxlint-disable-next-line react/immutability -- runs in the layout effect, after the callback declared further down exists. Neither can move to the other: the callback needs hooks declared after this effect, and this effect must stay ahead of the layout effect that restores the caret.
         adoptBypassedComposerValue();
         return;
       }
-      el.value = content;
+      input.setValue(content);
     }
-    lastSyncedValueRef.current = el.value;
+    lastSyncedValueRef.current = input.getValue();
   });
-  const composerTextareaRef = useCallback((node: HTMLTextAreaElement | null) => {
-    if (node && node !== textareaRef.current) lastSyncedValueRef.current = node.value;
-    textareaRef.current = node;
+  const composerFrameCallbackRef = useCallback((node: HTMLDivElement | null) => {
+    composerFrameRef.current = node;
     committedComposerOwnershipRef.current = node
       ? {
           channelId,
@@ -368,6 +364,28 @@ export function MessageInput({
         }
       : null;
   }, [channelId, draftPendingFilesAuthScope, draftPendingFilesCacheKey, migrateDraftFromChannelId]);
+  const bindActiveTextarea = useCallback((el: HTMLTextAreaElement | null) => {
+    textareaRef.current = el;
+    fieldRef.current = el ? textareaComposerField(el) : null;
+  }, []);
+  const fieldHandoff = useComposerFieldHandoff();
+  const composerTextareaRef = useCallback((node: HTMLTextAreaElement | null) => {
+    if (node && node !== textareaRef.current) lastSyncedValueRef.current = node.value;
+    if (!node && fieldRef.current && !isQuoteBlockField(fieldRef.current)) fieldHandoff.leave(fieldRef.current);
+    bindActiveTextarea(node);
+    if (node) fieldHandoff.arrive(textareaComposerField(node));
+  }, [bindActiveTextarea, fieldHandoff]);
+  const bindLiveMarkdownField = useCallback((field: ComposerField | null) => { if (field) { lastSyncedValueRef.current = field.getValue(); fieldHandoff.arrive(field); } else if (fieldRef.current) fieldHandoff.leave(fieldRef.current);
+    fieldRef.current = field ?? (textareaRef.current && textareaComposerField(textareaRef.current)); }, [fieldHandoff]);
+  const commitQuoteSerializedContent = useCallback((serialized: string) => {
+    contentRef.current = serialized;
+    setContent(serialized);
+  }, []);
+  const quoteCtrl = useComposerQuoteController({
+    channelId, onSendOverride, content, contentRef, fieldRef,
+    onBindTextarea: bindActiveTextarea, onCommitSerialized: commitQuoteSerializedContent, setContent, formatMessage,
+  });
+  const { resetBlocks: resetQuoteBlocks, replaceActiveTextBlock, getActiveTextValue, buildSendPayload: buildQuoteSendPayload, handleTextBlockChange: handleQuoteTextBlockChange, handleTextBlockKeyDown: handleQuoteTextBlockKeyDown } = quoteCtrl;
   const isCommittedComposerOwner = useCallback((targetChannelId: string, targetDraftCacheKey?: string) => {
     const owner = committedComposerOwnershipRef.current;
     if (!owner) return false;
@@ -389,6 +407,7 @@ export function MessageInput({
   const [selectedMentions, setSelectedMentions] = useState<MessageMention[]>([]);
   const selectedMentionsRef = useRef<MessageMention[]>([]);
   selectedMentionsRef.current = selectedMentions;
+  const liveMarkdown = useComposerLiveMarkdown({ expanded, segmented: quoteCtrl.isSegmented, plainText, ownerWindow });
   const mentionUndoSnapshotRef = useRef<MentionUndoSnapshot | null>(null);
   const [pendingMentionActions, setPendingMentionActions] = useState<PendingMentionAction[]>([]);
   const [unresolvedMentionHandles, setUnresolvedMentionHandles] = useState<string[]>([]);
@@ -574,14 +593,16 @@ export function MessageInput({
     resetAttachmentSelectionValidation,
   ]);
 
-  // Auto-focus on mount. Mobile is opt-in for hosts that already manage the keyboard viewport.
+  const initialAutoFocusDeferredRef = useRef(false);
+  // Defer only initial boot mount 1 rAF (deferUntilFirstPage) so first paint skips focus recalc; channel switches & threads focus immediately.
   useEffect(() => {
     // oxlint-disable-next-line react-doctor/no-event-handler -- YMNNE-family: pre-existing non-bug site grandfathered; rule now gates new code (see docs/frontend/render-cost-contract.md)
-    if (autoFocus && (autoFocusMode === "always" || window.matchMedia("(hover: hover)").matches)) {
-      // A composer that mounts late (channel still loading) leaves focus where the user put it.
-      if (mayTakeFocus(textareaRef.current)) textareaRef.current?.focus({ preventScroll: autoFocusMode === "desktop" });
-    }
-  }, [autoFocus, autoFocusMode, channelId]);
+    if (!autoFocus || (autoFocusMode !== "always" && !ownerWindow.matchMedia?.("(hover: hover)")?.matches)) return;
+    const focus = () => { initialAutoFocusDeferredRef.current = true; if (mayTakeFocus(fieldRef.current?.element ?? null)) fieldRef.current?.focus({ preventScroll: autoFocusMode === "desktop" }); };
+    if (!deferUntilFirstPage || initialAutoFocusDeferredRef.current || typeof ownerWindow.requestAnimationFrame !== "function") { focus(); return; }
+    const frameId = ownerWindow.requestAnimationFrame(focus);
+    return () => { ownerWindow.cancelAnimationFrame?.(frameId); };
+  }, [autoFocus, autoFocusMode, channelId, deferUntilFirstPage, ownerWindow]);
 
   useEffect(() => {
     pendingFilesRef.current = pendingFiles;
@@ -739,8 +760,11 @@ export function MessageInput({
   const agents = useAgentStore((s) => s.agents);
   const humans = useServerStore((s) => s.members);
   const currentServer = useServerStore((s) => s.current);
-  const { channelAgents, channelHumans, channelExternalMembers } = useChannelMembers(mentionChannelId || channelId, {
-    enabled: loadMentionMembers && secondaryLoadsReady,
+  // Starting a mention loads the members early: a private/joint @ list is only the roster (Hands f157b679).
+  const mentionStarted = useMentionStartedLatch(membershipChannelId, content);
+  const mentionMembersEnabled = loadMentionMembers && (secondaryLoadsReady || mentionStarted);
+  const { channelAgents, channelHumans, channelExternalMembers, loading: mentionMembersLoading } = useChannelMembers(membershipChannelId, {
+    enabled: mentionMembersEnabled,
   });
   const channels = useChannelStore((s) => s.channels);
   const dmChannels = useChannelStore((s) => s.dmChannels);
@@ -760,6 +784,7 @@ export function MessageInput({
     ? mentionScopeChannel.name
     : channelName;
 
+  const pendingMentionNames = useMemo(() => (pendingMentionActions.length > 0 ? buildMentionMap(agents, humans, channelAgents, channelHumans) : undefined), [pendingMentionActions.length, agents, humans, channelAgents, channelHumans]); // the sent message's names, for the strip
   // #channel autocomplete (state only — filtering done below); the @ picker is declared below its candidates.
   const channel = useAutocomplete(CHANNEL_TRIGGER, "#");
   // useAutocomplete returns a fresh object every render, but these are
@@ -773,6 +798,27 @@ export function MessageInput({
     for (const h of channelHumans) ids.add(h.id);
     return ids;
   }, [channelAgents, channelHumans]);
+
+  // Add from a mention in a private channel (private_mention_add_v0): whoever
+  // may add members here (the Add members button's rule) also gets the
+  // server's people and agents outside it, as the "not in this channel" group;
+  // the server resolves them for that person alone and offers Add only.
+  const privateMentionAddEnabled = useServerFeatureFlag(PRIVATE_MENTION_ADD_FEATURE_FLAG_KEY).enabled;
+  // Only a channel the store holds qualifies; the bare `{ type }` fallback never does.
+  const mentionAddChannel = mentionScopeChannel && "id" in mentionScopeChannel ? mentionScopeChannel : null;
+  // Asked only where it decides something: a private or joint scope with the flag on.
+  const mentionAddAuthority = useChannelAuthority(
+    privateMentionAddEnabled && isMemberScopedMentionChannel(mentionAddChannel) ? mentionAddChannel?.id : null,
+  );
+  const addFromPrivateMention = canAddFromPrivateMention({
+    enabled: privateMentionAddEnabled,
+    channel: mentionAddChannel,
+    authority: mentionAddAuthority,
+    currentUserId: currentUser?.id,
+    currentServerId: currentServer?.id,
+    channelHumans,
+    serverMembers: humans,
+  });
 
   // Build & filter mention candidates
   const allCandidates = useMemo(() => {
@@ -790,9 +836,11 @@ export function MessageInput({
         avatarUrl: currentUser.avatarUrl,
       });
     }
-    if (!memberScopedMentions) {
+    if (mentionsServerWide(mentionScopeChannel, addFromPrivateMention)) {
       for (const human of humans) {
         if (currentUser && human.userId === currentUser.id) continue;
+        // A Guest joins only its bound channel: not offered outside it (the server leaves it unresolved).
+        if (memberScopedMentions && human.role === "guest") continue;
         addCandidate({
           guest: human.role === "guest",
           id: human.userId,
@@ -850,7 +898,7 @@ export function MessageInput({
       });
     }
     return [...byKey.values()];
-  }, [currentUser, currentServer?.id, humans, agents, channelHumans, channelAgents, channelExternalMembers, mentionScopeChannel, formatMessage]);
+  }, [currentUser, currentServer?.id, humans, agents, channelHumans, channelAgents, channelExternalMembers, mentionScopeChannel, addFromPrivateMention, formatMessage]);
 
   // Stryker disable all: this block is React wiring from local candidate arrays into
   // the covered composer ranker/worker hook. The behavior surface is pinned by
@@ -867,6 +915,7 @@ export function MessageInput({
     prioritizeThreadParticipants: Boolean(isChannelThread),
   }), formatMessage), [channelMemberIds, isChannelThread, threadMessages, formatMessage]);
   const mention = useMentionPicker({ source: { local: allCandidates }, group: groupMentionCandidates });
+  useMentionListTrace({ channelId, show: mention.show, visible: mention.visible, candidateCount: allCandidates.length, mentionScope: mentionScopeChannel, membersLoaded: mentionMembersEnabled && !mentionMembersLoading });
   // The picker returns a fresh object every render, but these are
   // useCallback-stable — depend on the functions, not the wrapper.
   const { dismiss: dismissMentionPopover, buildInsert: buildMentionInsert, handleKeyDown: handleMentionKeyDown, detect: detectMentionTrigger } = mention;
@@ -922,48 +971,6 @@ export function MessageInput({
   // engines need a fresh measurement even when the draft and width stay put.
   useEffect(() => { scheduleAutoResize(); }, [messageBodyFontSize, scheduleAutoResize]);
 
-  const quoteReplyEnabled = useServerFeatureFlag(QUOTE_REPLY_FEATURE_FLAG_KEY).enabled;
-  const pendingQuote = usePendingComposerQuote(channelId);
-  const activePendingQuote = quoteReplyEnabled && !onSendOverride ? pendingQuote : null;
-  const handleClearPendingQuote = useCallback(() => {
-    clearPendingComposerQuote(channelId);
-  }, [channelId]);
-
-  // Selection-quote v0 (#proj-chat task #32) & Quote Reply v0 (#proj-chat task #34):
-  // When quote_reply_v0 is on and the event carries a source messageId, attach
-  // a structured pending quote to this composer; otherwise keep the legacy
-  // markdown `> ...` insertion.
-  useEffect(() => {
-    const handler = (e: Event) => {
-      const detail = (e as CustomEvent<SelectedTextQuoteDetail>).detail;
-      if (!detail || detail.channelId !== channelId) return;
-      // Focus now, inside the tap that quoted: iOS raises the keyboard only
-      // for a focus within the gesture (as the sender-mention insert does).
-      // The cursor moves to the end once the quote has rendered.
-      const textarea = textareaRef.current;
-      if (textarea && document.activeElement !== textarea) textarea.focus();
-      const pending = quoteReplyEnabled && !onSendOverride
-        ? buildPendingQuoteFromEvent(detail, formatMessage({ id: "message.author.userFallback" }))
-        : null;
-      if (pending) {
-        setPendingComposerQuote(channelId, pending);
-      } else if (detail.quote) {
-        setContent((prev) => appendQuoteToComposer(prev, detail.quote));
-      }
-      setTimeout(() => {
-        const el = textareaRef.current;
-        if (el) {
-          el.focus({ preventScroll: true });
-          const end = el.value.length;
-          el.setSelectionRange(end, end);
-        }
-        autoResize();
-      }, 0);
-    };
-    window.addEventListener(SELECTED_TEXT_QUOTE_EVENT, handler);
-    return () => window.removeEventListener(SELECTED_TEXT_QUOTE_EVENT, handler);
-  }, [channelId, autoResize, formatMessage, onSendOverride, quoteReplyEnabled]);
-
   // Stryker disable all: focused behavior tests cover sender-name insertion, channel guard, cursor placement, title, and mention dedupe; remaining mutants here are React callback/timer mechanics or jsdom-defensive branches.
   const handleSenderMentionInsert = useCallback((event: Event) => {
     const detail = getSenderMentionInsertDetail(event);
@@ -973,11 +980,11 @@ export function MessageInput({
     // native focus must be allowed to scroll the composer into the shrunken
     // visual viewport. The layout effect below restores only the cursor after
     // React commits, without causing a second scroll.
-    const textarea = textareaRef.current;
-    if (textarea && document.activeElement !== textarea) textarea.focus();
-    const currentContent = contentRef.current;
-    // Stryker disable next-line OptionalChaining: the handler only runs while the composer is mounted; no-textarea fallback is defensive.
-    const cursorPos = textareaRef.current?.selectionStart ?? currentContent.length;
+    const input = fieldRef.current;
+    if (input && !input.hasFocus()) input.focus();
+    const currentContent = getActiveTextValue();
+    // Stryker disable next-line OptionalChaining: the handler only runs while the composer is mounted; no-field fallback is defensive.
+    const cursorPos = fieldRef.current?.getSelection().start ?? currentContent.length;
     const { newContent, newCursor } = insertMentionAtCursor(currentContent, cursorPos, detail.mention.name);
     mentionUndoSnapshotRef.current = {
       beforeContent: currentContent,
@@ -987,15 +994,14 @@ export function MessageInput({
       afterCursor: newCursor,
     };
     pendingSenderMentionCursorRef.current = newCursor;
-    contentRef.current = newContent;
-    setContent(newContent);
+    replaceActiveTextBlock(newContent, newCursor);
     setSelectedMentions((prev) => {
       const without = prev.filter((item) => item.name !== detail.mention.name);
       return [...without, detail.mention];
     });
     mention.dismiss();
     channel.dismiss();
-  }, [channel, channelId, mention]);
+  }, [channel, channelId, getActiveTextValue, mention, replaceActiveTextBlock]);
   // Stryker restore all
 
   // Stryker disable all: cursor restoration is a DOM post-commit effect for a custom event; focused behavior tests assert the observable cursor result.
@@ -1003,10 +1009,10 @@ export function MessageInput({
     const cursor = pendingSenderMentionCursorRef.current;
     if (cursor === null) return;
     pendingSenderMentionCursorRef.current = null;
-    const textarea = textareaRef.current;
-    if (textarea) {
-      textarea.focus({ preventScroll: true });
-      textarea.setSelectionRange(cursor, cursor);
+    const input = fieldRef.current;
+    if (input) {
+      input.focus({ preventScroll: true });
+      input.setSelection({ start: cursor, end: cursor });
     }
     autoResize();
   }, [autoResize, content]);
@@ -1014,9 +1020,9 @@ export function MessageInput({
 
   // Stryker disable all: listener cleanup/deps prevent duplicate/stale DOM subscriptions across remounts, which this focused fixture cannot observe reliably.
   useEffect(() => {
-    window.addEventListener(SENDER_MENTION_INSERT_EVENT, handleSenderMentionInsert);
-    return () => window.removeEventListener(SENDER_MENTION_INSERT_EVENT, handleSenderMentionInsert);
-  }, [handleSenderMentionInsert]);
+    ownerWindow.addEventListener(SENDER_MENTION_INSERT_EVENT, handleSenderMentionInsert);
+    return () => ownerWindow.removeEventListener(SENDER_MENTION_INSERT_EVENT, handleSenderMentionInsert);
+  }, [handleSenderMentionInsert, ownerWindow]);
   // Stryker restore all
 
   // A notice above this composer that goes away hands focus here, the next
@@ -1024,14 +1030,14 @@ export function MessageInput({
   // frame takes it, not the field: hiding a notice is not starting to type,
   // and focusing the textarea would open a phone's keyboard. One Tab from
   // the frame reaches the field.
-  useEffect(() => registerComposerFocusTarget(channelId, () => composerFrameRef.current), [channelId]);
+  useEffect(() => (isObjectWindow ? undefined : registerComposerFocusTarget(channelId, () => composerFrameRef.current)), [channelId, isObjectWindow]);
 
   // Insert helpers — depend on stable functions + contentRef rather than the
   // per-render `mention`/`channel` wrappers so `onSelect` stays referentially
   // stable across ArrowUp/ArrowDown and keystrokes.
   const doInsertMention = useCallback((candidate: MentionCandidate) => {
-    const currentContent = textareaRef.current?.value ?? contentRef.current;
-    const cursorPos = textareaRef.current?.selectionStart ?? currentContent.length;
+    const currentContent = fieldRef.current?.getValue() ?? getActiveTextValue();
+    const cursorPos = fieldRef.current?.getSelection().start ?? currentContent.length;
     const insertion = buildMentionInsert(candidate.name, currentContent, cursorPos);
     const newCursor = insertion.newCursor;
     mentionUndoSnapshotRef.current = {
@@ -1041,8 +1047,7 @@ export function MessageInput({
       afterContent: insertion.newContent,
       afterCursor: insertion.newCursor,
     };
-    contentRef.current = insertion.newContent;
-    setContent(insertion.newContent);
+    replaceActiveTextBlock(insertion.newContent, newCursor);
     const selected: MessageMention = {
       type: candidate.type,
       id: candidate.id,
@@ -1053,18 +1058,17 @@ export function MessageInput({
       return [...without, selected];
     });
     dismissMentionPopover();
-    setTimeout(() => { textareaRef.current?.focus({ preventScroll: true }); textareaRef.current?.setSelectionRange(newCursor, newCursor); }, 0);
-  }, [buildMentionInsert, dismissMentionPopover]);
+    setTimeout(() => { fieldRef.current?.focus({ preventScroll: true }); fieldRef.current?.setSelection({ start: newCursor, end: newCursor }); }, 0);
+  }, [buildMentionInsert, dismissMentionPopover, getActiveTextValue, replaceActiveTextBlock]);
 
   const doInsertChannel = useCallback((ch: { name: string }) => {
-    const currentContent = textareaRef.current?.value ?? contentRef.current;
-    const cursorPos = textareaRef.current?.selectionStart ?? currentContent.length;
+    const currentContent = fieldRef.current?.getValue() ?? getActiveTextValue();
+    const cursorPos = fieldRef.current?.getSelection().start ?? currentContent.length;
     const { newContent, newCursor } = buildChannelInsert(ch.name, currentContent, cursorPos);
-    contentRef.current = newContent;
-    setContent(newContent);
+    replaceActiveTextBlock(newContent, newCursor);
     dismissChannelPopover();
-    setTimeout(() => { textareaRef.current?.focus({ preventScroll: true }); textareaRef.current?.setSelectionRange(newCursor, newCursor); }, 0);
-  }, [buildChannelInsert, dismissChannelPopover]);
+    setTimeout(() => { fieldRef.current?.focus({ preventScroll: true }); fieldRef.current?.setSelection({ start: newCursor, end: newCursor }); }, 0);
+  }, [buildChannelInsert, dismissChannelPopover, getActiveTextValue, replaceActiveTextBlock]);
 
   // File handling
   const startAttachmentUpload = useCallback(async (
@@ -1112,6 +1116,8 @@ export function MessageInput({
     // What is sent: a large photo becomes its resized copy before any byte goes out.
     let { file: uploadFile, preview: uploadPreview } = pending;
     let prepared: PreparedAttachmentFile | null = null;
+    const timings: UploadPhaseTimings = {};
+    const onProgress = (uploadProgress: number) => updatePendingFile((file) => ({ ...file, uploadProgress }));
     const reportFinished = (error?: unknown) => reportAttachmentUploadFinished({
       route,
       sizeBytes: uploadFile.size,
@@ -1119,6 +1125,7 @@ export function MessageInput({
       error,
       cancelled: controller.signal.aborted,
       resize: prepared,
+      timings,
     });
     try {
       const uploadChannelId = await resolveDeliveryChannelId(controller.signal);
@@ -1129,6 +1136,7 @@ export function MessageInput({
         clientRequestId: pending.uploadClientRequestId,
         previousSession: pending.directUploadSession,
         signal: controller.signal,
+        timings,
         onPreparedFile: (result) => {
           prepared = result;
           if (result.outcome !== "resized") return;
@@ -1140,22 +1148,17 @@ export function MessageInput({
           onResized?.(swap);
           if (replaced) URL.revokeObjectURL(replaced);
         },
-        onSession: (directUploadSession) => {
-          updatePendingFile((file) => ({ ...file, directUploadSession }));
-        },
-        onProgress: (uploadProgress) => {
-          updatePendingFile((file) => ({ ...file, uploadProgress }));
-        },
-        onRoute: (chosen) => {
-          route = chosen;
-        },
+        onSession: (directUploadSession) => updatePendingFile((file) => ({ ...file, directUploadSession })),
+        onProgress,
+        onRoute: (chosen) => { route = chosen; },
         legacyUpload: async (legacyFile) => {
           const uploaded = await postLegacyAttachment({
             api,
             channelId: uploadChannelId,
             file: legacyFile,
             signal: controller.signal,
-            onProgress: (uploadProgress) => updatePendingFile((file) => ({ ...file, uploadProgress })),
+            timings,
+            onProgress,
           });
           serverThumbnailUrl = uploaded.thumbnailUrl;
           return uploaded.id;
@@ -1350,7 +1353,7 @@ export function MessageInput({
       // iOS otherwise restores the textarea as the active element, leaves the
       // software keyboard open, and the new attachment row can push the
       // composer below the shrunken visual viewport.
-      textareaRef.current?.blur();
+      fieldRef.current?.blur();
       void addFiles(files, "picker");
     }
     e.currentTarget.value = "";
@@ -1363,23 +1366,21 @@ export function MessageInput({
     attachmentPickerChangeRef.current(e);
   }, []);
 
-  const removeFile = useCallback((index: number) => {
+  const discardsInFlight = useRef(new Set<string>());
+  const handleRemovePendingFile = useCallback(async (pendingId: string) => {
+    const removed = pendingFilesRef.current.find((file) => file.id === pendingId);
+    if (!removed || discardsInFlight.current.has(pendingId)) return;
     submittedDraftIntentRef.current = null;
-    setPendingFiles((prev) => {
-      const removed = prev[index];
-      if (removed) {
-        uploadControllersRef.current.get(removed.id)?.abort();
-        uploadControllersRef.current.delete(removed.id);
-        if (removed.directUploadSession) {
-          void cancelAttachmentUploadSession(api, removed.directUploadSession.uploadId)
-            .then(() => notifyAttachmentUploadChanged({ channelId, uploadId: removed.directUploadSession!.uploadId, kind: "canceled" }))
-            .catch(() => undefined);
-        }
-      }
-      if (removed?.preview) URL.revokeObjectURL(removed.preview);
-      return prev.filter((_, i) => i !== index);
-    });
-  }, [channelId]);
+    uploadControllersRef.current.get(pendingId)?.abort();
+    uploadControllersRef.current.delete(pendingId);
+
+    const updateDraft = (update: (files: PendingFile[]) => PendingFile[]) => {
+      if (isCommittedComposerOwner(channelId, draftPendingFilesCacheKey)) setPendingFiles(update);
+      else saveDraftPendingFiles(draftPendingFilesCacheKey, update(getDraftPendingFiles(draftPendingFilesCacheKey)));
+    };
+    if (!await discardDraftAttachment(removed, channelId, discardsInFlight.current, updateDraft, formatMessage)) return;
+    updateDraft(files => files.filter(file => file.id !== pendingId));
+  }, [channelId, draftPendingFilesCacheKey, formatMessage, isCommittedComposerOwner]);
 
   const retryFile = useCallback((id: string) => {
     const pending = pendingFilesRef.current.find((pf) => pf.id === id);
@@ -1412,9 +1413,7 @@ export function MessageInput({
     }
   }, []);
 
-  const handleChange = useCallback((e: React.ChangeEvent<HTMLTextAreaElement>) => {
-    const val = e.target.value;
-    const cursorPos = e.target.selectionStart;
+  const handleFieldChange = useCallback((val: string, cursorPos: number) => {
     const undoSnapshot = mentionUndoSnapshotRef.current;
     if (undoSnapshot && val !== undoSnapshot.afterContent) {
       mentionUndoSnapshotRef.current = null;
@@ -1436,48 +1435,72 @@ export function MessageInput({
     }
   }, [scheduleAutoResize, plainText, detectMentionTrigger, detectChannelTrigger, dismissChannelPopover]);
 
-  /** Takes text written into the box without an input event into `content`,
-   *  so it is neither overwritten nor ignored by Send (task #136). */
-  const adoptBypassedComposerValue = useCallback(() => {
-    const el = textareaRef.current;
-    if (!el || el.value === lastSyncedValueRef.current) return;
-    const val = el.value;
-    lastSyncedValueRef.current = val;
-    submittedDraftIntentRef.current = null;
-    setContent(val);
-    setSelectedMentions((prev) => prev.filter((selected) => mentionStillAppears(val, selected)));
-    scheduleAutoResize();
+  const handleChange = useCallback((e: React.ChangeEvent<HTMLTextAreaElement>) => handleFieldChange(e.target.value, e.target.selectionStart), [handleFieldChange]);
+  const syncPlainValue = useCallback((val: string) => {
+    lastSyncedValueRef.current = val; contentRef.current = val; submittedDraftIntentRef.current = null;
+    setContent(val); setSelectedMentions((prev) => prev.filter((s) => mentionStillAppears(val, s))); scheduleAutoResize();
   }, [scheduleAutoResize]);
+  /** Takes text written into the box without an input event into `content` (task #136). */
+  const adoptBypassedComposerValue = useCallback(() => {
+    const input = fieldRef.current;
+    if (input && !isQuoteBlockField(input) && input.getValue() !== lastSyncedValueRef.current) syncPlainValue(input.getValue());
+  }, [syncPlainValue]);
+  const syncVoiceDictationValue = useCallback((val: string, caret: number) => (quoteCtrl.isSegmented ? replaceActiveTextBlock(val, caret) : syncPlainValue(val)), [quoteCtrl.isSegmented, replaceActiveTextBlock, syncPlainValue]);
+  const getVoiceDictationTextarea = useCallback(() => textareaRef.current, []);
+  const getVoiceDictationValue = useCallback(() => (quoteCtrl.isSegmented ? getActiveTextValue() : (fieldRef.current?.getValue() ?? contentRef.current)), [getActiveTextValue, quoteCtrl.isSegmented]);
+  const voiceDictation = useComposerVoiceDictation({ channelId, variant, disabled: submitDisabled || conversionBlocked, maxLength, fieldRef, getValue: getVoiceDictationValue, syncComposerValue: syncVoiceDictationValue, onAfterCompositionEnd: adoptBypassedComposerValue, ownerWindow });
+
+  const handleSegmentedActiveTextChange = useCallback((val: string, cursorPos: number) => {
+    const undoSnapshot = mentionUndoSnapshotRef.current;
+    if (undoSnapshot && val !== undoSnapshot.afterContent) {
+      mentionUndoSnapshotRef.current = null;
+    }
+    submittedDraftIntentRef.current = null;
+    setSelectedMentions((prev) => prev.filter((selected) => mentionStillAppears(contentRef.current, selected)));
+    if (plainText) return;
+    const textBeforeCursor = val.slice(0, cursorPos);
+    if (detectMentionTrigger(textBeforeCursor, cursorPos)) {
+      dismissChannelPopover();
+    } else {
+      detectChannelTrigger(textBeforeCursor, cursorPos);
+    }
+  }, [plainText, detectMentionTrigger, detectChannelTrigger, dismissChannelPopover]);
+
+  const handleSegmentedTextChange = useCallback((blockId: string, value: string, cursorPos: number, el: HTMLTextAreaElement) => {
+    handleQuoteTextBlockChange(blockId, value, cursorPos, el, handleSegmentedActiveTextChange);
+  }, [handleQuoteTextBlockChange, handleSegmentedActiveTextChange]);
 
   // The box can change behind our back with no render to notice it, so Send
   // would stay disabled: check whenever the caret moves in it, it gains focus,
   // or an input method finishes.
   useEffect(() => {
     const onSelectionChange = () => {
-      if (document.activeElement === textareaRef.current) adoptBypassedComposerValue();
+      if (fieldRef.current?.hasFocus()) adoptBypassedComposerValue();
     };
-    document.addEventListener("selectionchange", onSelectionChange);
-    return () => document.removeEventListener("selectionchange", onSelectionChange);
-  }, [adoptBypassedComposerValue]);
+    ownerDocument.addEventListener("selectionchange", onSelectionChange);
+    return () => ownerDocument.removeEventListener("selectionchange", onSelectionChange);
+  }, [adoptBypassedComposerValue, ownerDocument]);
 
   // Handle pasting copied files from the OS clipboard into the attachment flow.
+  /** A paste of files attaches them; true when it carried any. */
+  const takePastedFiles = useCallback((data: DataTransfer | null) => {
+    const pastedFiles = extractClipboardFiles(data);
+    // Copied into memory now: the clipboard File can become unreadable once the event ends.
+    if (pastedFiles.length > 0) void materializePastedFiles(pastedFiles).then(({ files, unreadable }) => {
+      if (unreadable) setError(formatMessageRef.current({ id: "message.composer.fileUnreadable" }));
+      if (files.length > 0) addFiles(files, "paste");
+    });
+    return pastedFiles.length > 0;
+  }, [addFiles]);
   const handlePaste = useCallback((e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const pastedFiles = extractClipboardFiles(e.clipboardData);
-    if (pastedFiles.length > 0) {
-      e.preventDefault();
-      // Copied into memory now: the clipboard File can become unreadable once the event ends.
-      void materializePastedFiles(pastedFiles).then(({ files, unreadable }) => {
-        if (unreadable) setError(formatMessageRef.current({ id: "message.composer.fileUnreadable" }));
-        if (files.length > 0) addFiles(files, "paste");
-      });
-      return;
-    }
+    if (takePastedFiles(e.clipboardData)) { e.preventDefault(); return; }
     // Plain text goes in from the paste event itself (task #777). Chrome
     // reads the clipboard a second time to insert, and a dictation tool that
     // pastes then restores the old clipboard (Typeless) can swap it in
     // between: Chrome then inserts nothing and the sentence is lost.
-    if (insertPastedText(e.currentTarget, e.clipboardData)) e.preventDefault();
-  }, [addFiles]);
+    if (insertPastedText(textareaComposerField(e.currentTarget), e.clipboardData)) e.preventDefault();
+  }, [takePastedFiles]);
+  const handleEditorPaste = useCallback((e: ClipboardEvent) => takePastedFiles(e.clipboardData), [takePastedFiles]);
 
   // ── Drag-and-drop file upload ──────────────────────────────────────
   // tygg / cindyz 2026-05-06 #proj-uiux task #121:
@@ -1646,21 +1669,30 @@ export function MessageInput({
     return true;
   }, [isCommittedComposerOwner]);
 
-  const handleSubmit = useCallback(async (e: React.FormEvent | React.KeyboardEvent, options?: { forceAsTask?: boolean }) => {
+  const handleSubmit = useCallback(async (e: React.FormEvent | ComposerKeyboardEvent, options?: { forceAsTask?: boolean }) => {
     // Taken before any await: a tap on Send set it just before this submit.
     const sentByTouch = touchSendRef.current;
     touchSendRef.current = false;
     e.preventDefault();
-    if (submitDisabled || submitBusy || readChannelConversionBlocked(membershipChannelId)) return;
+    if (submitDisabled || submitBusy || voiceDictation.awaitingSubmitFinal || readChannelConversionBlocked(membershipChannelId)) return;
+    const waitDictation = voiceDictation.waitForPendingFinal(); if (waitDictation === false || (waitDictation && !(await waitDictation))) return; const flushedDictation = voiceDictation.endOnSubmit();
     // Send what the box shows. Text written into it without an input event
     // since the last sync (a dictation tool that writes without one) is not in
     // `content` yet; sending `content` alone would leave that text in the box
     // and the clear below would adopt it back together with what was just sent,
     // which then rode along with the next message (#triage:#501).
-    const boxValue = textareaRef.current?.value;
-    const sendContent = boxValue !== undefined && boxValue !== lastSyncedValueRef.current ? boxValue : content;
-    const hasContent = sendContent.trim().length > 0;
+    const boxValue = fieldRef.current?.getValue();
     const hasFiles = pendingFiles.length > 0;
+    const segmentedPayload = quoteCtrl.isSegmented
+      ? buildQuoteSendPayload(
+          formatMessage({ id: "message.composer.attachmentsOnlyBody" }, { count: pendingFiles.length }),
+          hasFiles,
+        )
+      : null;
+    const sendContent = segmentedPayload
+      ? segmentedPayload.serializedDraft
+      : (boxValue !== undefined && (flushedDictation || boxValue !== lastSyncedValueRef.current || lastSyncedValueRef.current !== content) ? boxValue : (flushedDictation ? contentRef.current : content));
+    const hasContent = segmentedPayload ? segmentedPayload.hasReplyText : sendContent.trim().length > 0;
     if (!hasContent && !hasFiles && !(allowEmptySubmit && onSendOverride)) return;
     const submitAsTask = alsoCreateTask || options?.forceAsTask === true;
     if (pendingFiles.some((pf) => pf.uploadStatus === "validating")) {
@@ -1689,16 +1721,12 @@ export function MessageInput({
     const mentionsToSend = selectedMentions.filter((selected) => mentionStillAppears(msg, selected));
     let filesToSend = [...pendingFiles];
     // Stryker disable all: source contract pins this stale-render duplicate-submit guard; the duplicate window is same-draft event replay before React state flush.
-    const submittedPendingQuote = quoteReplyEnabled && !onSendOverride ? getPendingComposerQuote(submittedComposerChannelId) : null;
     const submittedDraftIntent = JSON.stringify({
       channelId,
       content: msg,
       attachmentIds: filesToSend.map((file) => file.attachmentId ?? `pending:${file.id}`),
       submitAsTask,
       mentions: mentionsToSend.map((mention) => `${mention.type}:${mention.id}:${mention.name}`),
-      quote: submittedPendingQuote
-        ? { messageId: submittedPendingQuote.messageId, excerpt: submittedPendingQuote.excerpt }
-        : null,
     });
     if (submittedDraftIntentRef.current === submittedDraftIntent) {
       return;
@@ -1779,26 +1807,30 @@ export function MessageInput({
       submittedDraftIntentRef.current = releaseSubmittedDraftIntent(submittedDraftIntentRef.current, submittedDraftIntent);
       return;
     }
-    const submittedTextarea = textareaRef.current!;
+    const submittedInput = fieldRef.current;
     // Enter, and a finger's tap on Send, keep the keyboard up for the next
     // message (every chat app does); a mouse click on Send lets focus go.
     const keepComposerFocused = e.type === "keydown" || sentByTouch;
     // The box's text is taken (above): the clear below empties it rather than adopting it back.
-    lastSyncedValueRef.current = submittedTextarea.value;
+    if (submittedInput) lastSyncedValueRef.current = submittedInput.getValue();
+    voiceDictation.reportSubmitted(msg); resetQuoteBlocks();
     setContent("");
     setSelectedMentions([]);
     clearDraft(channelId);
-    if (submittedPendingQuote) clearPendingComposerQuote(submittedComposerChannelId);
     // Stryker disable next-line ArrayDeclaration: clearing the draft-pending cache is pinned by the remount/send DOM test; `setPendingFiles([])` also keeps the in-memory chip state clear.
     saveDraftPendingFiles(draftPendingFilesCacheKeyRef.current, []);
     setPendingFiles([]);
     dismissMentionPopover();
     dismissChannelPopover();
+    collapseExpanded();
     // Cancel the measurement queued by the last keystroke so it cannot run
     // after this clear and overwrite the height (task #513).
     cancelScheduledAutoResize();
-    submittedTextarea.style.height = "";
-    if (!keepComposerFocused) submittedTextarea.blur();
+    if (textareaRef.current) textareaRef.current.style.height = "";
+    if (submittedInput && !keepComposerFocused) submittedInput.blur();
+    if (segmentedPayload && keepComposerFocused) {
+      setTimeout(() => fieldRef.current?.focus({ preventScroll: true }), 0);
+    }
 
     // Override path (compact comment composer): the caller owns delivery and
     // list refresh; no optimistic row exists to reconcile. Failure restores
@@ -1821,24 +1853,21 @@ export function MessageInput({
           submittedComposerChannelId,
           submittedDraftPendingFilesCacheKey,
         );
-        if (isCurrentComposer && mayTakeFocus(submittedTextarea)) submittedTextarea.focus();
-        const response = getApiErrorResponse(err);
-        const errorMessage = response?.code === "peer_not_member"
-          ? formatMessage({ id: "message.composer.peerNotMember" })
-          : response?.error ?? formatMessage({ id: "message.composer.failedToSend" });
+        if (isCurrentComposer && submittedInput && mayTakeFocus(submittedInput.element)) submittedInput.focus();
+        // The server's sentence (peer_not_member only picked wording), else the generic line.
+        const errorMessage = refusalSentenceOf(err) ?? formatMessage({ id: "message.composer.failedToSend" });
         if (isCurrentComposer) setError(errorMessage);
       }
       return;
     }
 
     // Stryker disable next-line all: attachment-only fallback copy predates the stale-submit guard; this source oracle is not a DOM copy test.
-    const baseMessageContent = hasContent
-      ? textToSend
-      : formatMessage({ id: "message.composer.attachmentsOnlyBody" }, { count: filesToSend.length });
-    const { content: messageContent, optimisticResolvedQuotes } = buildInlineQuoteSendArtifacts(
-      submittedPendingQuote,
-      baseMessageContent,
-    );
+    const messageContent = segmentedPayload
+      ? withComposerReference(segmentedPayload.messageContent, sentReference)
+      : (hasContent
+          ? textToSend
+          : formatMessage({ id: "message.composer.attachmentsOnlyBody" }, { count: filesToSend.length }));
+    const optimisticResolvedQuotes = segmentedPayload?.optimisticResolvedQuotes;
     const optimisticDraft = createOptimisticMessageDraft();
     const optimisticId = optimisticDraft.id;
 
@@ -1923,26 +1952,22 @@ export function MessageInput({
         submittedComposerChannelId,
         submittedDraftPendingFilesCacheKey,
       );
-      if (submittedPendingQuote && !getPendingComposerQuote(submittedComposerChannelId)) {
-        setPendingComposerQuote(submittedComposerChannelId, submittedPendingQuote);
-      }
       const response = getApiErrorResponse(err);
       // A dead attachment id fails every resend: those files come back as failed uploads to re-upload.
       const restoredFiles = markDeadAttachmentsForReupload(filesToSend, response, formatMessage);
       if (isCurrentComposer) {
         setPendingFiles(restoredFiles);
-        if (mayTakeFocus(submittedTextarea)) submittedTextarea.focus();
+        const focusInput = fieldRef.current ?? submittedInput;
+        if (focusInput && mayTakeFocus(focusInput.element)) focusInput.focus();
       } else {
         saveDraftPendingFiles(
           submittedDraftPendingFilesCacheKey,
           restoredFiles,
         );
       }
-      const errorMessage = response?.code === "peer_not_member"
-        ? formatMessage({ id: "message.composer.peerNotMember" })
-        : isDeadAttachmentSendError(response)
-          ? formatMessage({ id: "message.composer.attachmentsNeedReupload" })
-          : response?.error ?? formatMessage({ id: "message.composer.failedToSendMessage" });
+      const errorMessage = isDeadAttachmentSendError(response)
+        ? formatMessage({ id: "message.composer.attachmentsNeedReupload" })
+        : refusalSentenceOf(err) ?? formatMessage({ id: "message.composer.failedToSendMessage" });
       if (isCurrentComposer) setError(errorMessage);
       console.error("Failed to send message:", err);
     }
@@ -1951,10 +1976,10 @@ export function MessageInput({
     allowEmptySubmit, onSendOverride, alsoCreateTask, formatMessage, channelId,
     composerReference, draftPendingFilesCacheKey, selectedMentions, resolveDeliveryChannelId,
     isCommittedComposerOwner, startAttachmentUpload, restoreFailedSendDraft,
-    clearDraft, dismissMentionPopover, dismissChannelPopover,
+    clearDraft, dismissMentionPopover, dismissChannelPopover, collapseExpanded,
     cancelScheduledAutoResize, onWillSend, addOptimisticMessage, currentUser,
     conversionBlockedMessage, sendMessage, onChannelResolved, setAlsoCreateTask,
-    removeOptimisticMessage, quoteReplyEnabled,
+    removeOptimisticMessage, quoteCtrl.isSegmented, buildQuoteSendPayload, resetQuoteBlocks, voiceDictation,
   ]);
 
   const clearPendingMentionActionRemovalTimers = useCallback((resolutionId?: string) => {
@@ -2127,9 +2152,6 @@ export function MessageInput({
     setDeliveryWarnings([]);
   }, []);
 
-  const handleRemovePendingFile = useCallback((pendingId: string) => {
-    removeFile(pendingFiles.findIndex((candidate) => candidate.id === pendingId));
-  }, [pendingFiles, removeFile]);
 
   const handlePreviewDraftImage = useCallback((attachmentId: string) => {
     openDraftImagePreview(attachmentId);
@@ -2172,15 +2194,15 @@ export function MessageInput({
     doInsertChannel(ch);
   }, [doInsertChannel]);
 
-  const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
+  const handleKeyDown = useCallback((e: ComposerKeyboardEvent) => {
     if (isImeComposing(e)) return;
+    if (voiceDictation.handleKeyDown(e)) return;
 
     const undoSnapshot = mentionUndoSnapshotRef.current;
-    if (undoSnapshot && matchesShortcut(e, "undo-mention") && contentRef.current === undoSnapshot.afterContent) {
+    if (undoSnapshot && matchesShortcut(e, "undo-mention") && getActiveTextValue() === undoSnapshot.afterContent) {
       e.preventDefault();
       mentionUndoSnapshotRef.current = null;
-      contentRef.current = undoSnapshot.beforeContent;
-      setContent(undoSnapshot.beforeContent);
+      replaceActiveTextBlock(undoSnapshot.beforeContent, undoSnapshot.beforeCursor);
       setSelectedMentions(undoSnapshot.beforeMentions);
       pendingSenderMentionCursorRef.current = undoSnapshot.beforeCursor;
       return;
@@ -2206,13 +2228,23 @@ export function MessageInput({
         return;
       }
     }
-    const action = composerEnterAction(e, sendKey, { sendAsTask: !asTaskShortcutDisabled && !isShortcutOverridden("send-as-task") });
+    const action = composerEnterAction(e, activeSendKey, { sendAsTask: !asTaskShortcutDisabled && !isShortcutOverridden("send-as-task") });
     if (action === "sendAsTask" || action === "send") {
       e.preventDefault();
       handleSubmit(e, action === "sendAsTask" ? { forceAsTask: true } : undefined);
     }
-  }, [handleMentionKeyDown, handleChannelKeyDown, filteredChannels, channel.index, doInsertMention, doInsertChannel, handleSubmit, asTaskShortcutDisabled, sendKey]);
+  }, [handleMentionKeyDown, handleChannelKeyDown, filteredChannels, channel.index, doInsertMention, doInsertChannel, handleSubmit, asTaskShortcutDisabled, activeSendKey, getActiveTextValue, replaceActiveTextBlock, voiceDictation]);
 
+  const handleSegmentedKeyDown = useCallback((blockId: string, blockIndex: number, e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    handleQuoteTextBlockKeyDown(blockId, blockIndex, e, handleKeyDown);
+  }, [handleQuoteTextBlockKeyDown, handleKeyDown]);
+
+
+  // The same box and draft either way; the caret stays in it.
+  const toggleExpanded = useCallback(() => {
+    toggleExpand();
+    fieldRef.current?.focus({ preventScroll: true });
+  }, [toggleExpand]);
 
   const toggleTaskModeWithoutBlur = useCallback((e: React.MouseEvent<HTMLElement>) => {
     e.preventDefault();
@@ -2221,9 +2253,9 @@ export function MessageInput({
   // A channel Tasks card's "+" (task v2): As task on, the cursor at the end of the input.
   const turnOnTaskMode = useCallback(() => {
     setAlsoCreateTask(true);
-    const textarea = textareaRef.current;
-    textarea?.focus();
-    textarea?.setSelectionRange(textarea.value.length, textarea.value.length);
+    const input = fieldRef.current;
+    const end = input?.getValue().length ?? 0;
+    input?.focus(); input?.setSelection({ start: end, end });
   }, []);
   useComposerTaskModeTarget(showTaskButton ? channelId : null, turnOnTaskMode);
 
@@ -2236,20 +2268,18 @@ export function MessageInput({
   const compactPendingFiles = pendingFiles.filter((pf) => pf.uploadStatus !== "error" || pf.notAttached);
   const freePlan = useServerStore((s) => (s.billing?.plan || s.current?.plan || "free") === "free");
   const sortablePendingFileIds = useMemo(() => compactPendingFiles.map((pf) => pf.id), [compactPendingFiles]);
-  const locallyOwnedUploadIds = new Set(pendingFiles.flatMap((file) => (
-    file.directUploadSession ? [file.directUploadSession.uploadId] : []
-  )));
-  const visibleRecoverableUploads = recoverableUploads.filter(
-    (upload) => !locallyOwnedUploadIds.has(upload.uploadId),
-  );
-  const composing = content.trim().length > 0 || pendingFiles.length > 0;
+  const visibleRecoverableUploads = useMemo(() => {
+    const locallyOwnedUploadIds = new Set(pendingFiles.flatMap((file) => (file.directUploadSession ? [file.directUploadSession.uploadId] : [])));
+    return recoverableUploads.filter((upload) => !locallyOwnedUploadIds.has(upload.uploadId));
+  }, [pendingFiles, recoverableUploads]);
+  const composing = quoteCtrl.hasReplyText || pendingFiles.length > 0;
   const canSubmit = composing || (allowEmptySubmit && Boolean(onSendOverride));
-  const submitBlocked = !canSubmit || hasValidatingAttachments || hasUploadingAttachments || hasFailedAttachments || submitDisabled || submitBusy || conversionBlocked;
+  const submitBlocked = !canSubmit || hasValidatingAttachments || hasUploadingAttachments || hasFailedAttachments || submitDisabled || submitBusy || voiceDictation.awaitingSubmitFinal || conversionBlocked;
   // Stryker disable next-line ConditionalExpression,LogicalOperator: spinner state is covered by MessageInput DOM tests; generated mutants hang tsx.
-  const showSubmitSpinner = submitBusy || hasValidatingAttachments || hasUploadingAttachments;
+  const showSubmitSpinner = submitBusy || voiceDictation.awaitingSubmitFinal || hasValidatingAttachments || hasUploadingAttachments;
   // As task on: the send button and the input say the next message becomes a task (screen readers too).
   const sendLabel = alsoCreateTask ? formatMessage({ id: "message.composer.sendAsTaskTooltip" }) : formatMessage({ id: "message.composer.send" });
-  const submitTitle = conversionBlocked ? conversionBlockedMessage : submitBusy
+  const submitTitle = conversionBlocked ? conversionBlockedMessage : (submitBusy || voiceDictation.awaitingSubmitFinal)
     ? formatMessage({ id: "message.composer.sending" })
     : submitDisabled
       ? submitDisabledReason ?? formatMessage({ id: "message.composer.sendDisabled" })
@@ -2261,22 +2291,21 @@ export function MessageInput({
             ? formatMessage({ id: "message.composer.removeNotAttached" })
             : hasFailedAttachments
               ? formatMessage({ id: "message.composer.retryFailedTitle" })
-              : submitTitleOverride ?? (sendKey === "mod_enter" ? labelWithShortcut(sendLabel, MOD_ENTER_SEND_SHORTCUT, formatMessage) : sendLabel);
-  const submitLabel = conversionBlocked ? conversionBlockedMessage : submitBusy
-    ? formatMessage({ id: "message.composer.sendingLabel" })
-    : submitDisabled
-      ? submitDisabledReason ?? formatMessage({ id: "message.composer.sendDisabled" })
-      : hasValidatingAttachments
-        ? formatMessage({ id: "message.composer.checkingAttachmentsAria" })
-        : hasUploadingAttachments
-          ? formatMessage({ id: "message.composer.uploadingAria" })
-          : hasNotAttached
-            ? formatMessage({ id: "message.composer.removeNotAttached" })
-            : hasFailedAttachments
-              ? formatMessage({ id: "message.composer.retryFailedTitle" })
-              : submitLabelOverride ?? sendLabel;
+              : submitTitleOverride ?? (activeSendKey === "mod_enter" ? labelWithShortcut(sendLabel, MOD_ENTER_SEND_SHORTCUT, formatMessage) : sendLabel);
+  const submitLabel = conversionBlocked ? conversionBlockedMessage : submitDisabled
+    ? submitDisabledReason ?? formatMessage({ id: "message.composer.sendDisabled" })
+    : showSubmitSpinner
+      ? submitLabelOverride ?? sendLabel
+      : hasNotAttached
+        ? formatMessage({ id: "message.composer.removeNotAttached" })
+        : hasFailedAttachments
+          ? formatMessage({ id: "message.composer.retryFailedTitle" })
+          : submitLabelOverride ?? sendLabel;
   // Stryker disable next-line ConditionalExpression: icon branch is covered by MessageInput DOM tests; generated JSX mutants hang tsx.
-  const submitIcon = showSubmitSpinner ? <Spinner size="sm" aria-label={formatMessage({ id: "common.loadingLabel" })} /> : <Send size={18} />;
+  const submitIcon = showSubmitSpinner ? <Spinner size="sm" aria-hidden role="presentation" aria-label={undefined} /> : <Send size={18} />;
+  const inputPlaceholder = placeholder ?? (alsoCreateTask
+    ? formatMessage({ id: "message.composer.messagePlaceholderAsTask" }, { channel: channelName })
+    : formatMessage({ id: "message.composer.messagePlaceholder" }, { channel: channelName }));
 
   return (
     <ComposerRoot
@@ -2291,7 +2320,8 @@ export function MessageInput({
       // on the panel colour so it covers the timeline it floats over.
       // Compact: the host docks it (COMPOSER_DOCK_CLASS) and owns the
       // surface around it.
-      className={variant === "compact" ? "relative flex min-w-0 w-full items-center" : `relative flex min-w-0 w-full items-center bg-layer-canvas ${COMPOSER_FULL_EDGE_CLASS}`}
+      className={variant === "compact" ? "relative flex min-w-0 w-full items-center" : `relative flex min-w-0 w-full items-center bg-layer-canvas ${COMPOSER_FULL_EDGE_CLASS} ${expanded ? COMPOSER_EXPANDED.root : ""}`}
+      data-composer-expanded={expanded ? "" : undefined}
     >
       {/* Drop overlay — only visible while a file drag is in progress over
           the composer area. Pointer-events are kept on so the overlay
@@ -2315,7 +2345,7 @@ export function MessageInput({
 
       {/* `relative`: the suggestion lists below anchor here, so they span the
           composer's own column (the frame's width), not the padded root. */}
-      <div className="relative flex w-full flex-col gap-2">
+      <div className={`relative flex w-full flex-col gap-2 ${expanded ? COMPOSER_EXPANDED.column : ""}`}>
         {/* Marked as the composer's notices: the assistant's otter lies on top of them (composerTopEdge). */}
         {activationBanner ? <div className="empty:hidden" data-composer-notices="">{activationBanner}</div> : null}
         {error && (
@@ -2366,51 +2396,14 @@ export function MessageInput({
             actionRemoving={pendingMentionActionRemoving}
             actionExecuting={pendingMentionActionExecuting}
             channelName={pendingMentionChannelName}
+            mentionMap={pendingMentionNames}
             onMarkAction={markPendingMentionAction}
             onAddAllActions={addAllPendingMentionActions}
             onDismissAction={dismissPendingMentionAction}
           />
         )}
 
-        {visibleRecoverableUploads.length > 0 && (
-          <Banner
-            intent="warning"
-            density="sm"
-            className="min-w-0 font-normal"
-            data-testid="composer-recoverable-uploads"
-          >
-            <div className="min-w-0 stack-y-2">
-              <div className="font-bold">
-                {formatMessage(
-                  { id: "message.composer.recoverableUploadsTitle" },
-                  { count: visibleRecoverableUploads.length },
-                )}
-              </div>
-              <div className="break-words">
-                {formatMessage({ id: "message.composer.recoverableUploadsDescription" })}
-              </div>
-              <ul className="stack-y-1.5">
-                {visibleRecoverableUploads.map((upload) => (
-                  <li key={upload.uploadId}>
-                    <Separator className="mb-1.5" />
-                    <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-                      <Tooltip content={upload.filename}>
-                        <span className="min-w-0 flex-1 truncate font-bold">
-                          {upload.filename}
-                        </span>
-                      </Tooltip>
-                      <RecoverableUploadCancelButton
-                        uploadId={upload.uploadId}
-                        filename={upload.filename}
-                        onCancel={cancelRecoverableUpload}
-                      />
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          </Banner>
-        )}
+        <RecoverableUploadsBanner uploads={visibleRecoverableUploads} onCancel={cancelRecoverableUpload} />
 
         {/* Pending attachments */}
         {compactPendingFiles.length > 0 && (
@@ -2460,6 +2453,7 @@ export function MessageInput({
             onRemove={handleRemovePendingFile}
           />
         ))}
+        {voiceDictation.enabled ? <ComposerVoiceDictationNotice {...voiceDictation.noticeProps} /> : null}
 
         {/* Composer shell — single bordered card holding the textarea AND
             the action toolbar. */}
@@ -2492,41 +2486,55 @@ export function MessageInput({
         {/* Always this box, with or without `frameEdge`: the frame must not
             remount (and lose the caret) when the edge comes or goes. */}
         <div
-          className="group/composer-frame relative"
+          className={`group/composer-frame relative ${expanded ? COMPOSER_EXPANDED.frameBox : ""}`}
           data-composer-frame-edge=""
           data-composing={composing ? "" : undefined}
         >
         {frameEdge}
         <Composer
-          ref={composerFrameRef}
+          ref={composerFrameCallbackRef}
           tabIndex={-1}
-          className="outline-none focus-visible:shadow-focus"
-          data-testid="composer-frame"
+          className={`outline-none focus-visible:shadow-focus ${expanded ? COMPOSER_EXPANDED.frame : ""}`}
+          data-testid="composer-frame" data-composer-autocomplete={mention.show ? "mention" : channel.show ? "channel" : undefined}
         >
-          {activePendingQuote ? (
-            <ComposerQuoteBar
-              pendingQuote={activePendingQuote}
-              onClear={handleClearPendingQuote}
+          {expanded ? <ComposerFormatBar fieldRef={fieldRef} onCollapse={toggleExpanded} /> : null}
+          {quoteCtrl.isSegmented ? (
+            <ComposerQuoteBlocks
+              controller={quoteCtrl}
+              textareaId={textareaId}
+              composerFontStyle={composerFontStyle}
+              placeholder={inputPlaceholder}
+              maxLength={maxLength}
+              onTextBlockChange={handleSegmentedTextChange}
+              onTextBlockKeyDown={handleSegmentedKeyDown}
+              onPaste={handlePaste}
+              onCompositionStart={voiceDictation.onCompositionStart} onCompositionEnd={voiceDictation.onCompositionEnd}
+              fill={expanded}
             />
-          ) : null}
-          <ComposerInput
-            id={textareaId}
-            data-testid="composer-textarea"
-            // Hebrew, Arabic: right to left from the first letter, skipping mentions (Hands 82e3ca69).
-            dir={textDirection(content) ?? "auto"}
-            style={composerFontStyle}
-            ref={composerTextareaRef}
-            onChange={handleChange}
-            onFocus={adoptBypassedComposerValue}
-            onCompositionEnd={adoptBypassedComposerValue}
-            onKeyDown={handleKeyDown}
-            onPaste={handlePaste}
-            placeholder={placeholder ?? (alsoCreateTask
-              ? formatMessage({ id: "message.composer.messagePlaceholderAsTask" }, { channel: channelName })
-              : formatMessage({ id: "message.composer.messagePlaceholder" }, { channel: channelName }))}
-            maxLength={maxLength}
-            rows={1}
-          />
+          ) : liveMarkdown ? (
+            <ComposerLiveMarkdownInput module={liveMarkdown} value={content} id={textareaId} placeholder={inputPlaceholder} maxLength={maxLength} style={composerFontStyle} mentions={selectedMentions} provisionalRange={voiceDictation.enabled ? voiceDictation.state.provisionalRange : null}
+              onField={bindLiveMarkdownField} onChange={handleFieldChange} onKeyDown={handleKeyDown} onPaste={handleEditorPaste} onCompositionStart={voiceDictation.onCompositionStart} onCompositionEnd={voiceDictation.onCompositionEnd} />
+          ) : (
+            <ComposerInput
+              id={textareaId}
+              data-testid="composer-textarea"
+              // Hebrew, Arabic: right to left from the first letter, skipping mentions (Hands 82e3ca69).
+              dir={textDirection(content) ?? "auto"}
+              style={composerFontStyle}
+              ref={composerTextareaRef}
+              onChange={handleChange}
+              onFocus={adoptBypassedComposerValue}
+              onCompositionStart={voiceDictation.onCompositionStart} onCompositionEnd={voiceDictation.onCompositionEnd}
+              onKeyDown={handleKeyDown}
+              onPaste={handlePaste}
+              placeholder={inputPlaceholder}
+              maxLength={maxLength}
+              rows={1}
+              className={expanded ? COMPOSER_EXPANDED.input : undefined}
+              wrapperClassName={expanded ? COMPOSER_EXPANDED.inputFrame : undefined}
+            />
+          )}
+          {voiceDictation.enabled && voiceDictation.state.provisionalRange && !liveMarkdown ? <ComposerVoiceDictationComposingOverlay getTextarea={getVoiceDictationTextarea} provisionalRange={voiceDictation.state.provisionalRange} textValue={content} /> : null}
           <ComposerToolbar>
             {variant === "compact" ? (
               <div />
@@ -2555,7 +2563,8 @@ export function MessageInput({
               </ComposerActions>
             )}
             <div className="flex items-center gap-2">
-              {sendKey === "mod_enter" && composing ? <ComposerSendKeyHint /> : null}
+              <ComposerQuoteCountBadge count={quoteCtrl.quoteCount} />
+              {!voiceDictation.isActive && (expanded || (sendKey === "mod_enter" && composing)) ? <ComposerSendKeyHint /> : null}
               {showTaskButton && (
                 <Tooltip content={sendAsTaskShortcut.combos[0] ? labelWithShortcut(formatMessage({ id: "message.composer.sendAsTaskTooltip" }), sendAsTaskShortcut.combos[0], formatMessage) : formatMessage({ id: "message.composer.sendAsTaskTooltip" })}>
                 {/* raft-ui's composer toolbar label (DS `rf-check` in the
@@ -2577,13 +2586,22 @@ export function MessageInput({
                 </ComposerToolbarLabel>
                 </Tooltip>
               )}
+              {canExpand && !expanded ? <ComposerExpandButton onExpand={toggleExpanded} /> : null}
+              {voiceDictation.enabled ? <ComposerVoiceDictationControls {...voiceDictation.controlProps} /> : null}
               <Tooltip content={submitTitle}>
               <ComposerSubmit
                 size="icon-md"
                 data-slot="button"
                 onPointerDown={preventSendButtonPointerDownBlur}
                 onTouchEnd={handleSendTouchEnd}
+                // focusableWhenDisabled: a blocked Send keeps hover, focus and
+                // touch, so the reason in its tooltip (uploading, sending, the
+                // channel's own reason) reaches the mouse, the keyboard and a
+                // press and hold (DS Tooltip › Touch screens). aria-disabled;
+                // the click submits nothing.
                 disabled={submitBlocked}
+                focusableWhenDisabled
+                aria-busy={showSubmitSpinner || undefined}
                 aria-label={submitLabel}
               >
                 {submitIcon}

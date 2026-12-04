@@ -187,6 +187,110 @@ export function replaceTokensInTree(
 }
 
 /**
+ * A token at a known place in the source, rather than one found by a pattern:
+ * `[start, end)` are offsets into the markdown source (JS string indices,
+ * UTF-16 code units), `source` the text the source must hold there.
+ */
+export interface SourceSpanToken {
+  start: number;
+  end: number;
+  source: string;
+  /** What the span becomes; `visibleText` is the span's text as parsed. */
+  replace: (visibleText: string) => PhrasingContent;
+}
+
+/**
+ * The part of a text node that comes from exactly `[span.start, span.end)` of
+ * the source, as value indices, or null when the node does not hold that
+ * whole span on its own.
+ */
+function valueRangeOfSpan(offsets: readonly number[], valueLength: number, span: SourceSpanToken, fromIndex: number): [number, number] | null {
+  const from = offsets.indexOf(span.start, fromIndex);
+  if (from === -1 || from >= valueLength) return null;
+  let to = from + 1;
+  while (to < valueLength && offsets[to]! < span.end) to += 1;
+  if (offsets[to]! < span.end) return null;
+  return [from, to];
+}
+
+function splitTextAtSpans(node: Text, file: VFile, spans: readonly SourceSpanToken[]): PhrasingContent[] | null {
+  const nodeStart = node.position?.start.offset;
+  const nodeEnd = node.position?.end.offset;
+  if (nodeStart === undefined || nodeEnd === undefined) return null;
+  const inside = spans
+    .filter((span) => span.start >= nodeStart && span.end <= nodeEnd)
+    .sort((left, right) => left.start - right.start);
+  if (inside.length === 0) return null;
+  const alignment = alignmentOf(node, file);
+  if (!alignment) return null;
+  const { value } = node;
+  const source = String(file.value);
+  const slice = (from: number, to: number): Text => ({
+    type: "text",
+    value: value.slice(from, to),
+    position: { start: pointAt(source, alignment.offsets[from]!), end: pointAt(source, alignment.offsets[to]!) },
+  });
+  const out: PhrasingContent[] = [];
+  let cursor = 0;
+  for (const span of inside) {
+    const range = valueRangeOfSpan(alignment.offsets, value.length, span, cursor);
+    if (!range) continue;
+    const [from, to] = range;
+    if (from > cursor) out.push(slice(cursor, from));
+    out.push(span.replace(value.slice(from, to)));
+    cursor = to;
+  }
+  if (out.length === 0) return null;
+  if (cursor < value.length) out.push(slice(cursor, value.length));
+  return out;
+}
+
+/**
+ * Replace the text at each span with the span's node, where the parsed tree
+ * has that exact piece of source as plain text: inside one text node, or as a
+ * whole inline code span. Only where the source holds `span.source` at the
+ * span; never inside code blocks, links or block quotes (quoted text repeats
+ * someone else's words), and never when the span crosses Markdown structure
+ * (emphasis, a link, a line break the parser made): such a span stays as
+ * parsed. Runs before the pattern matchers, so none of them sees that text.
+ */
+export function replaceSourceSpansInTree(tree: Root, file: VFile | undefined, spans: readonly SourceSpanToken[]): void {
+  if (file === undefined || spans.length === 0) return;
+  const source = String(file.value);
+  const live = spans.filter((span) => Number.isSafeInteger(span.start) && Number.isSafeInteger(span.end)
+    && span.start >= 0 && span.end > span.start && source.slice(span.start, span.end) === span.source);
+  if (live.length === 0) return;
+  const visit = (parent: Parent, inQuote: boolean) => {
+    if (SKIPPED_PARENTS.has(parent.type)) return;
+    for (const child of parent.children as Nodes[]) {
+      if (isParent(child)) visit(child, inQuote || child.type === "blockquote");
+    }
+    if (inQuote) return;
+    if (!parent.children.some((child) => child.type === "text" || child.type === "inlineCode")) return;
+    let changed = false;
+    const next: PhrasingContent[] = [];
+    for (const child of mergeAdjacentText(parent.children as PhrasingContent[])) {
+      if (child.type === "inlineCode") {
+        const span = live.find((candidate) => child.position?.start.offset === candidate.start
+          && child.position?.end.offset === candidate.end);
+        next.push(span ? span.replace(child.value) : child);
+        changed ||= Boolean(span);
+        continue;
+      }
+      const split = child.type === "text" ? splitTextAtSpans(child, file, live) : null;
+      if (split) {
+        next.push(...split);
+        changed = true;
+      } else {
+        next.push(child);
+      }
+    }
+    if (changed) parent.children = next as Parent["children"];
+  };
+  visit(tree, false);
+}
+
+/**
  * Replace each link node whose destination `toToken` recognises. Used for
  * `[label](<target>)` and `<scheme:target>` autolinks, which the parser has
  * already turned into links.

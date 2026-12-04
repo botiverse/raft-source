@@ -2,6 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { foldAgentOneLineText } from "@botiverse/raft-shared/src/agentCliSurface";
+
 import type { AgentContext } from "../../auth/env";
 import { resolveRaftHome } from "../../state/raftHome";
 import {
@@ -9,6 +11,7 @@ import {
   fetchWithCanonicalProxy,
   type FetchTransportCauseClass,
 } from "../../proxy";
+import { ACTION_RESULT_CHILD_ENV, normalizeActionResult, type ActionResultKind } from "./childEnvContract";
 import {
   AGENT_MANIFEST_SCHEMA_V1,
   RAFT_AGENT_MANIFEST_SCHEMA_V1,
@@ -73,6 +76,8 @@ export type AgentManifestActionV0 = {
   parameters?: Record<string, AgentManifestActionParameterV0>;
   returns?: Record<string, AgentManifestActionReturnV0>;
   response?: AgentManifestActionResponseV0;
+  /** `child_env`: the answer is env for a child process; only `raft integration exec` runs it. Any other kind: no command runs it (childEnvContract.ts). */
+  result?: ActionResultKind;
 };
 
 export type AgentManifestActionParameterV0 = {
@@ -281,6 +286,18 @@ function normalizeActionResponse(
   };
 }
 
+function normalizeV0ActionResult(
+  raw: Record<string, unknown>,
+  index: number,
+): { result?: ActionResultKind } {
+  const result = normalizeActionResult(raw.result, `actions[${index}].result`);
+  if (!result) return {};
+  if (result === ACTION_RESULT_CHILD_ENV && raw.response !== undefined) {
+    throw new Error(`actions[${index}].result child_env cannot be combined with actions[${index}].response`);
+  }
+  return { result };
+}
+
 function normalizeActions(value: unknown): AgentManifestActionV0[] | undefined {
   if (value === undefined) return undefined;
   if (!Array.isArray(value)) throw new Error("actions must be an array when present");
@@ -298,6 +315,7 @@ function normalizeActions(value: unknown): AgentManifestActionV0[] | undefined {
       parameters: normalizeActionFields(raw.parameters, `actions[${index}].parameters`),
       returns: normalizeActionReturns(raw.returns),
       response: normalizeActionResponse(raw.response),
+      ...normalizeV0ActionResult(raw, index),
     };
   });
 
@@ -432,7 +450,8 @@ export async function fetchAgentManifest(
   const contentType = response.headers.get("content-type") ?? "";
   if (contentType && !contentType.includes("application/json")) {
     throw new AgentManifestResponseFormatError(
-      `manifest response must be application/json (received ${contentType})`,
+      // The header is the App's: one line of it in the message.
+      `manifest response must be application/json (received ${foldAgentOneLineText(contentType)})`,
       { contentType, url: response.url },
     );
   }
@@ -471,7 +490,8 @@ export async function fetchAgentManifest(
     parsedJson = JSON.parse(raw);
   } catch (err) {
     throw new AgentManifestResponseFormatError(
-      `manifest response is not valid JSON: ${(err as Error).message}`,
+      // The parser's message quotes a piece of the App's body: one line of it.
+      `manifest response is not valid JSON: ${foldAgentOneLineText((err as Error).message)}`,
       { contentType: contentType || undefined, url: response.url },
     );
   }

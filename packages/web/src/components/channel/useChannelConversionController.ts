@@ -9,7 +9,7 @@ import type { ConversionAttemptBaseline, ConversionObservationToken } from "../.
 import { channelConversionState, conversionObservationResult, conversionResponseState } from "../../store/channelConversionState";
 import { useChannelConversionState } from "../../hooks/useChannelConversionState";
 import { reportConversionFailure } from "../../utils/conversionDiagnostics";
-import { jointConversionGuestRefusalMessage, jointFreeHostLimitMessage } from "../../utils/jointChannelLimit";
+import { jointConvertErrorText } from "../../utils/jointChannelLimit";
 import { useConversionObservationNotice } from "./useConversionObservationNotice";
 
 /**
@@ -55,7 +55,7 @@ function waitVisible(ms: number, onCancel: (cancel: () => void) => void): Promis
  * are. `enabled` is false for who may not see the strip: then nothing polls.
  */
 
-export function useChannelConversionController(channelId: string, channelName: string, enabled: boolean) {
+export function useChannelConversionController(channelId: string, enabled: boolean) {
   const { formatMessage } = useIntl();
   const { state: serverConversion, observationScope, pendingCommand, finishObservation } = useChannelConversionState(channelId, enabled);
   const serverCommand = serverConversion.command;
@@ -305,9 +305,7 @@ export function useChannelConversionController(channelId: string, channelName: s
       } else {
         finishObservation(command.token);
         setConnectionWarning(false);
-        setConvertError(jointConversionGuestRefusalMessage(err, channelName, formatMessage)
-          ?? jointFreeHostLimitMessage(err, formatMessage)
-          ?? (responseData?.error || formatMessage({ id: "channel.edit.failedConvertJoint" })));
+        setConvertError(jointConvertErrorText(err, formatMessage));
       }
     } finally {
       setConvertBusy(false);
@@ -322,7 +320,6 @@ export function useChannelConversionController(channelId: string, channelName: s
     convertChannelToJoint,
     markCanceledJob,
     channelId,
-    channelName,
     finishObservation,
     formatMessage,
   ]);

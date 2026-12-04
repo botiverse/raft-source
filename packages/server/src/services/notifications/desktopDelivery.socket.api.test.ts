@@ -9,7 +9,6 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { DESKTOP_NOTIFICATION_EVENT, parseDesktopNotificationV1, type DesktopNotificationV1 } from "@botiverse/raft-shared";
 import { createApiTest } from "../../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../../test/integration/taskV2Flag";
 import { headers, seedThreadFixture } from "../../routes/channels.api.fixtures";
 import { getDb } from "../../db/index";
 import { reminders } from "../../db/schema";
@@ -125,9 +124,8 @@ test("a thread reply that @mentions a follower reads as a mention on their deskt
   }
 });
 
-test("task, agent and reminder notifications reach every desktop socket of the recipient and no other socket", async ({ app }) => {
+test("agent and reminder notifications reach every desktop socket of the recipient and no other socket; a task status change reaches none", async ({ app }) => {
   const f = await seedThreadFixture(app.baseUrl);
-  await enableTaskV2ConversationsForServer(f.serverId);
   const { tasks: [task] } = await taskService.createTasks(f.parentChannelId, "user", f.ownerId, [{ title: "Fix login" }]);
   await ensureTaskConversation(task!.id);
   const agent = await createAgent(f.serverId, "ferris", { runtime: "claude", creatorType: "user", creatorId: f.ownerId });
@@ -143,9 +141,9 @@ test("task, agent and reminder notifications reach every desktop socket of the r
   try {
     await Promise.all(all.map((client) => client.ready));
 
-    // The task creator hears that someone started it; the actor (member B) does not.
+    // A status change is a state-change line: it notifies no person, the task's creator included (#wg-task-v2:#31).
+    // post() asserts the 200.
     await post(app.baseUrl, f.memberBToken, f.serverId, `/api/tasks/${task!.id}/status`, { status: "in_progress" }, "PATCH");
-    await until(() => desktops.every((client) => client.received.some((n) => n.kind === "task")));
     assert.equal(await postAgentActionRequiredNotice(app.io as never, app.app.get("agentOrchestrator") as never, {
       agentId: agent.id,
       notice: { kind: "runtime_error", requiredAction: "user_model_access" },
@@ -153,18 +151,14 @@ test("task, agent and reminder notifications reach every desktop socket of the r
     const firedAt = new Date().toISOString();
     await notifyReminderFired({ reminderId: reminder!.id, firedAt });
 
-    await until(() => desktops.every((client) => client.received.length >= 3));
+    await until(() => desktops.every((client) => client.received.length >= 2));
     await drainNotificationTasksForTests();
     await new Promise((r) => setTimeout(r, 150));
     const expectedReminderId = `reminder:${reminder!.id}:${firedAt}`;
     for (const client of desktops) {
       const kinds = client.received.map((n) => n.kind).sort();
-      assert.deepEqual(kinds, ["agent", "reminder", "task"], JSON.stringify(client.received.map((n) => [n.kind, n.id])));
+      assert.deepEqual(kinds, ["agent", "reminder"], JSON.stringify(client.received.map((n) => [n.kind, n.id])));
       assert.equal(client.received.find((n) => n.kind === "reminder")?.id, expectedReminderId);
-      const taskNotification = client.received.find((n) => n.kind === "task")!;
-      assert.equal(taskNotification.title, `#${task!.taskNumber} Fix login`);
-      assert.equal(taskNotification.mentioned, false, "a task event is not a mention");
-      assert.doesNotMatch(taskNotification.body, /mentioned you/);
       const agentNotification = client.received.find((n) => n.kind === "agent")!;
       assert.equal(agentNotification.mentioned, false);
       assert.doesNotMatch(agentNotification.body, /mentioned you/);

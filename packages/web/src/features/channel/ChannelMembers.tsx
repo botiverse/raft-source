@@ -1,7 +1,7 @@
-import { Badge, Button, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger, InputGroup, ScrollArea, InputGroupAddon, InputGroupInput, PanelAction, PanelHeader, Spinner } from "@botiverse/raft-ui";
-import { Suspense, useCallback, useMemo, useState } from "react";
+import { Badge, Button, InputGroup, ScrollArea, InputGroupAddon, InputGroupInput, PanelAction, PanelHeader, Spinner } from "@botiverse/raft-ui";
+import { Suspense, useCallback, useId, useMemo, useRef, useState } from "react";
 import { useIntl } from "react-intl";
-import { ArrowLeft, Bot, Users, Plus, Plug, Mail, UserPlus, X, Search, AlertTriangle } from "lucide-react";
+import { ArrowLeft, Users, Plug, Mail, UserPlus, X, Search, AlertTriangle } from "lucide-react";
 import { isAgentInMemberLists, useAgentStore } from "../../store/agentStore";
 import { useStoredChannel } from "../../store/useStoredChannel";
 import { useServerStore } from "../../store/serverStore";
@@ -9,6 +9,8 @@ import { useChannelMembers } from "../../hooks/useChannelMembers";
 import type { ChannelAgent, ChannelExternalMember, ChannelHuman } from "../../hooks/useChannelMembers";
 import { useProfileStore } from "../../store/profileStore";
 import { useServerPermissions } from "../../hooks/useServerPermissions";
+import { useChannelAuthority } from "../../hooks/useChannelAuthority";
+import { authorityAllows } from "../../store/channelAuthorityStore";
 import { useAuthStore } from "../../store/authStore";
 import AvatarSlot from "../../components/ui/AvatarSlot";
 import Banner from "../../components/ui/Banner";
@@ -38,6 +40,7 @@ import AddExternalMemberDialog from "../../components/channel/AddExternalMemberD
 import ExternalInviteRows from "../../components/channel/ExternalInviteRows";
 import { useChannelExternalInvites, useExternalInviteAccess, useExternalInviteManagement } from "../../components/channel/externalInvites";
 import { useAddExternalMemberEntry } from "../../components/channel/externalChannelSlot";
+import { useGuestConnectDialog } from "../../components/channel/useGuestConnectDialog";
 import { MemberPageSection } from "./MemberPageSection";
 import { handleLabel, memberMatches } from "./channelMemberText";
 import { groupsByViewerServer, jointMemberOrigin, rosterRoleTag, splitByViewerServer } from "./jointMemberGroups";
@@ -45,6 +48,7 @@ import { MemberRowName } from "./MemberRowName";
 import { AvatarOriginCorner } from "../../components/member/MemberLabelParts";
 import { ViewerServerGroupPage, ViewerServerGroupPanel } from "./ViewerServerGroups";
 import { OpenAgentSetup } from "./OpenAgentSetup";
+import { CreateAgentEntry } from "./CreateAgentEntry";
 import { lazyPanel } from "../../boot/deferredUi";
 
 const ProfilePanel = lazyPanel<ProfilePanelProps>(() => import("../../components/profile/ProfilePanel"));
@@ -166,6 +170,7 @@ export function ChannelMembers({
   const [adding, setAdding] = useState(false);
   const [showCreateAgent, setShowCreateAgent] = useState(false);
   const [showCreateExternalAgent, setShowCreateExternalAgent] = useState(false);
+  const createAgentEntryRef = useRef<HTMLButtonElement>(null);
   // Two-step contract (task #584): the create succeeded but the channel join
   // did not. The agent EXISTS on the server at this point — the banner + retry
   // exist so nobody "fixes" the failure by creating a same-named duplicate.
@@ -189,14 +194,17 @@ export function ChannelMembers({
       : [];
   const groupByViewerServer = groupsByViewerServer(currentChannel?.type, channelHumans, channelAgents);
   const totalParticipants = channelAgents.length + channelHumans.length + channelExternalMembers.length;
-  const { capabilities } = useServerPermissions();
+  // Hidden until the server has said (loading), never the viewer's own-server
+  // role in its place: in a joint channel that is another server's channel.
+  const authority = useChannelAuthority(currentChannel?.id);
+  const { capabilities } = useServerPermissions(); // server-level only (createAgents)
   const canAddChannelMembers = canUseChannelMemberAction({
     currentUserId,
     currentServerId,
     channelServerId: currentChannel?.serverId,
     channelHumans,
     serverMembers,
-    hasChannelMemberCapability: currentChannel?.channelCapabilities?.addChannelMembers === true,
+    hasChannelMemberCapability: authorityAllows(authority, "addChannelMembers"),
     isAllChannel,
   }) && !isArchived;
   const canRemoveChannelMembers = canUseChannelMemberAction({
@@ -205,7 +213,7 @@ export function ChannelMembers({
     channelServerId: currentChannel?.serverId,
     channelHumans,
     serverMembers,
-    hasChannelMemberCapability: currentChannel?.channelCapabilities?.removeChannelMembers ?? capabilities.removeChannelMembers,
+    hasChannelMemberCapability: authorityAllows(authority, "removeChannelMembers"),
     isAllChannel,
   }) && !isArchived;
 
@@ -373,7 +381,22 @@ export function ChannelMembers({
     }
   }, [adding, selectedKeys, addMembers, resetAddFlow, pendingJoinAgent]);
 
-  const showAddEntry = !membersLoading && canAddChannelMembers;
+  // A Guest of this channel: the same Add member opens Connect your servers (useGuestConnectDialog).
+  const guestConnect = useGuestConnectDialog(currentChannel, !canAddChannelMembers && !isArchived);
+  const showAddEntry = !membersLoading && (canAddChannelMembers || guestConnect.open !== null);
+  const openAddEntry = canAddChannelMembers ? openAddSection : guestConnect.open ?? openAddSection;
+  // A Guest's entry says what it does: it connects their server, it adds no one (cindyz, #wg-rbac:8e1cf96a).
+  const guestEntry = !canAddChannelMembers && guestConnect.open !== null;
+  const addEntryLabel = formatMessage({ id: guestEntry ? "channel.memberConnect.menuItem" : "agent.channelMembers.addMember" });
+  // Nobody left to add: every agent and person of the server is in the
+  // channel already (memberCandidates is empty). Add member says so in its
+  // tooltip and stays focusable, so the reason reaches the mouse, the
+  // keyboard and a press and hold (DS Tooltip › Touch screens).
+  const addEntryDisabled = canAddChannelMembers && !hasAvailable;
+  const addEntryReason = addEntryDisabled ? formatMessage({ id: "agent.channelMembers.addMemberNoneLeft" }) : null;
+  // The head's ＋ and the bottom bar's Add member can show together: one reason node each.
+  const headAddReasonId = useId();
+  const barAddReasonId = useId();
 
   const renderMemberActions = (
     targetType: "user" | "agent",
@@ -386,7 +409,7 @@ export function ChannelMembers({
       removeAction={removeAction}
       isArchived={isArchived}
       isAllChannel={isAllChannel}
-      roleCapabilitiesEnabled={currentChannel?.channelCapabilities?.changeChannelMemberRoles === true}
+      roleCapabilitiesEnabled={authorityAllows(authority, "changeChannelMemberRoles")}
       currentUserId={currentUserId}
       roleChangingKey={roleChangingKey}
       changeMemberRole={changeMemberRole}
@@ -431,7 +454,7 @@ export function ChannelMembers({
         agentFallbackActivity={agentStatusFallbackActivity(agent.status)}
         name={<MemberRowName name={agent.displayName || agent.name} origin={origin} localTags={<JointServerBadges labels={serverLabels} />} />}
         avatarCorner={<AvatarOriginCorner origin={origin} />}
-        secondary={<AgentActivityInfo agentId={agent.id} fallbackStatus={agent.status} />}
+        secondary={<AgentActivityInfo agentId={agent.id} fallbackStatus={agent.status} serverId={agent.serverId} />}
         onAvatarClick={!canOpenAgentProfiles || pageMode ? undefined : openAgentProfile}
         onRowClick={canOpenAgentProfiles && pageMode ? openAgentProfile : undefined}
         trailing={(
@@ -590,7 +613,7 @@ export function ChannelMembers({
     setShowCreateAgent(false);
   }, []);
 
-  // The sidebar Agents "+" menu's second item, in the same order (artin,
+  // The menu's second item, Connect an external agent (artin,
   // #wg-mobile:8697bb4a). Same create-then-join path as the hosted item.
   const handleOpenCreateExternalAgent = useCallback(() => {
     trackAgentCreateOpened("channel_members_external");
@@ -609,7 +632,7 @@ export function ChannelMembers({
       onClick={openAddExternalFromRow}
       disabled={adding}
       data-testid="add-member-external-entry"
-      className="flex w-full items-center gap-2.5 rounded-chip px-2.5 py-2 text-left text-foreground transition-colors enabled:hover:overlay-subtle disabled:cursor-not-allowed disabled:text-foreground-disabled"
+      className="flex w-full items-center gap-2.5 rounded-chip px-2.5 py-2 text-left text-foreground enabled:hover:overlay-subtle disabled:cursor-not-allowed disabled:text-foreground-disabled"
     >
       <span className="flex size-6 shrink-0 items-center justify-center rounded-sticker border-[1.5px] border-dashed border-foreground-hint text-foreground-hint">
         <Mail size={14} aria-hidden="true" />
@@ -629,8 +652,9 @@ export function ChannelMembers({
   // #1139), as the list's footer: pinned under the scrolling candidates (task
   // #99), not their last row. When the search has no hit the typed text
   // becomes the suggested name and the row steps up to the next action.
-  // ONE row opens a menu with the Members page agent "+" menu's items, in its
-  // order and with its icons (task #proj-raft-ui:#176): hosted, then external.
+  // ONE row opens a dialog to choose the Members page's ways to add an agent
+  // (CreateAgentEntry; cindyz, #triage:#619). Take over a local session stays
+  // out: it can't join the channel as promised.
   // Both items share one gate (createAgents); a computer or the plan limit is
   // the dialog's own business, which offers the way forward. Without the
   // permission the row is not drawn at all (cindyz, #wg-rbac:#76): a button the
@@ -641,48 +665,17 @@ export function ChannelMembers({
   );
   const createAgentFooter = capabilities.createAgents ? (
     <>
-    <DropdownMenu>
-      <DropdownMenuTrigger
-        disabled={adding}
-        data-testid="add-member-create-agent-entry"
-        render={(
-          <button
-            type="button"
-            className={`flex w-full items-center gap-2.5 rounded-chip px-2.5 py-2 text-left text-foreground transition-colors disabled:cursor-not-allowed disabled:text-foreground-disabled ${
-              createEntryPromoted ? "bg-brand-soft enabled:hover:overlay-subtle" : "enabled:hover:overlay-subtle"
-            }`}
-          >
-            <span className="flex size-6 shrink-0 items-center justify-center rounded-sticker border-[1.5px] border-dashed border-foreground-hint text-foreground-hint">
-              <Plus size={14} aria-hidden="true" />
-            </span>
-            <span className="flex min-w-0 flex-col">
-              <span className="truncate text-callout font-semibold">
-                {createEntryPromoted
-                  ? formatMessage({ id: "channel.addMembers.createAgentNamed" }, { name: createAgentPrefillName })
-                  : formatMessage({ id: "channel.addMembers.createAgent" })}
-              </span>
-              <span className="truncate text-caption text-foreground-hint">{createAgentAutoJoinLine}</span>
-            </span>
-          </button>
-        )}
-      />
-      <DropdownMenuContent
-        side="bottom"
-        align="start"
-        sideOffset={4}
-        aria-label={formatMessage({ id: "channel.addMembers.createAgent" })}
-        data-testid="add-member-create-agent-menu"
-      >
-        <DropdownMenuItem onClick={handleOpenCreateAgent} data-testid="add-member-create-agent-menu-hosted">
-          <Bot aria-hidden="true" />
-          {formatMessage({ id: "layout.sidebar.createAgent" })}
-        </DropdownMenuItem>
-        <DropdownMenuItem onClick={handleOpenCreateExternalAgent} data-testid="add-member-create-agent-menu-external">
-          <Plug aria-hidden="true" />
-          {formatMessage({ id: "layout.sidebar.createExternalAgent" })}
-        </DropdownMenuItem>
-      </DropdownMenuContent>
-    </DropdownMenu>
+    <CreateAgentEntry
+      entryRef={createAgentEntryRef}
+      disabled={adding}
+      promoted={createEntryPromoted}
+      label={createEntryPromoted
+        ? formatMessage({ id: "channel.addMembers.addAgentNamed" }, { name: createAgentPrefillName })
+        : formatMessage({ id: "channel.addMembers.addAgent" })}
+      autoJoinLine={createAgentAutoJoinLine}
+      onCreateAgent={handleOpenCreateAgent}
+      onConnectExternalAgent={handleOpenCreateExternalAgent}
+    />
     {addExternalMemberRow}
     </>
   ) : (
@@ -882,7 +875,7 @@ export function ChannelMembers({
                   type="button"
                   onClick={() => toggleCandidate(key)}
                   disabled={adding}
-                  className="inline-flex size-[18px] shrink-0 items-center justify-center rounded-sticker text-foreground-hint transition-colors hover:bg-fill-medium hover:text-foreground disabled:cursor-not-allowed disabled:text-foreground-disabled disabled:hover:bg-transparent"
+                  className="inline-flex size-[18px] shrink-0 items-center justify-center rounded-sticker text-foreground-hint hover:bg-fill-medium hover:text-foreground disabled:cursor-not-allowed disabled:text-foreground-disabled disabled:hover:bg-transparent"
                   aria-label={formatMessage({ id: "agent.channelMembers.deselectName" }, { name: memberName })}
                 >
                   <X size={14} />
@@ -955,17 +948,20 @@ export function ChannelMembers({
       {/* The last 32px icon button's icon box ends on the 20px margin. */}
       <div className={`flex shrink-0 items-center gap-1.5 ${ICON_SM_END_PULL}`}>
         {!showInPanelAddView && showAddEntry && (
-          <Tooltip content={formatMessage({ id: "agent.channelMembers.addMember" })}>
+          <Tooltip content={addEntryReason ?? addEntryLabel}>
             <Button size="icon-md" variant="ghost"
-              onClick={openAddSection}
-              disabled={!hasAvailable}
-              aria-label={formatMessage({ id: "agent.channelMembers.addMember" })}
+              onClick={openAddEntry}
+              disabled={addEntryDisabled}
+              focusableWhenDisabled
+              aria-label={addEntryLabel}
+              aria-describedby={addEntryReason ? headAddReasonId : undefined}
               data-testid="add-member-open"
             >
-              <UserPlus size={16} />
+              {guestEntry ? <Plug size={16} /> : <UserPlus size={16} />}
             </Button>
           </Tooltip>
         )}
+        {!showInPanelAddView && showAddEntry && addEntryReason ? <span id={headAddReasonId} className="sr-only">{addEntryReason}</span> : null}
       </div>
     </div>
   );
@@ -1182,19 +1178,24 @@ export function ChannelMembers({
       {!removeTarget && (showAddEntry || (!membersLoading && externalInviteAccess)) && (
         <div className="flex shrink-0 flex-col gap-2 border-t border-line-seam p-3">
           {showAddEntry && (
-            <Button
-              size="lg"
-              variant="outline"
-              type="button"
-              onClick={openAddSection}
-              disabled={!hasAvailable}
-              className="w-full"
-              data-testid="member-page-add"
-            >
-              <UserPlus size={14} />
-              {formatMessage({ id: "agent.channelMembers.addMember" })}
-            </Button>
+            <Tooltip content={addEntryReason} disabled={!addEntryReason}>
+              <Button
+                size="lg"
+                variant="outline"
+                type="button"
+                onClick={openAddEntry}
+                disabled={addEntryDisabled}
+                focusableWhenDisabled
+                aria-describedby={addEntryReason ? barAddReasonId : undefined}
+                className="w-full"
+                data-testid="member-page-add"
+              >
+                {guestEntry ? <Plug size={14} /> : <UserPlus size={14} />}
+                {addEntryLabel}
+              </Button>
+            </Tooltip>
           )}
+          {showAddEntry && addEntryReason ? <span id={barAddReasonId} className="sr-only">{addEntryReason}</span> : null}
           {/* design v5.0 A1: "Invite People Outside Acme" stays under Add
               Member and opens the same dialog as the Add Member row. */}
           {externalInviteAccess && (
@@ -1308,9 +1309,11 @@ export function ChannelMembers({
           autoJoinChannelName={currentChannel?.name}
           onCreated={handleCreatedAgent}
           onClose={handleCloseCreateAgent}
+          finalFocus={createAgentEntryRef}
         />
       )}
       {setupAgentId && <OpenAgentSetup key={setupAgentId} agentId={setupAgentId} />}
+      {guestConnect.dialog}
       {showAddExternal && externalInviteAccess && currentChannel && (currentChannel.type === "channel" || currentChannel.type === "private" || currentChannel.type === "joint") && (
         <AddExternalMemberDialog
           channelId={channelId}
@@ -1329,6 +1332,7 @@ export function ChannelMembers({
           autoJoinChannelName={currentChannel?.name}
           onCreated={handleCreatedExternalAgent}
           onClose={handleCloseCreateExternalAgent}
+          finalFocus={createAgentEntryRef}
         />
       )}
     </>

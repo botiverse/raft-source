@@ -1,3 +1,5 @@
+import { formatWorkerInboxReadEntry, formatWorkerInboxRow } from "@botiverse/raft-shared/src/agentText/workers";
+import { formatWorkerProgressPart, WORKER_ROW_PROGRESS_MAX_CHARS } from "@botiverse/raft-shared/src/agentText/workerCli";
 import {
   AGENT_INBOX_REMINDER_TARGET_PREFIX,
   agentInboxItemRowFromPendingTarget,
@@ -7,7 +9,12 @@ import {
   formatAgentInboxDismissedText,
   formatAgentInboxItemRow,
   formatAgentInboxReadText,
+  formatAgentInboxPeopleWaitingShort,
+  formatAgentInboxWaitSince,
   formatHint,
+  groupAgentInboxRows,
+  isAgentInboxWaitingRow,
+  layoutAgentInboxRowGroups,
   isThirdPartyEventsTarget,
   RAFT_HINTS,
 } from "@botiverse/raft-shared/src/agentCliSurface";
@@ -59,6 +66,9 @@ export const formatAgentInboxAppItems = axSurface(
 // ends with exactly one `Next:` line.
 // ---------------------------------------------------------------------------
 
+/** A `worker:<name>` row of the daemon's snapshot. */
+export type WorkerInboxRow = { target: string; unread: number; object: string; summary: string };
+
 export type InboxCheckInput = {
   view: AgentApiInboxView;
   before?: number;
@@ -67,6 +77,8 @@ export type InboxCheckInput = {
   pendingRows?: readonly AgentInboxTargetRow[];
   appItems?: readonly AgentInboxAppItem[];
   seals?: readonly AgentInboxSourceSeal[];
+  /** Worker v1, managed runners: one row per `worker:<name>` with unread items (its Workers' ends and reports), from the daemon. */
+  workerRows?: readonly WorkerInboxRow[];
   /** Managed runner whose daemon snapshot could not be read. */
   daemonError?: string;
   /**
@@ -85,12 +97,48 @@ function plural(n: number, one: string, many = `${one}s`): string {
 /** `next`: null for a row with nothing to run (inbox items on, the grouped pre-launch events row). */
 type RenderedRow = { lines: string[]; next: string | null };
 
+/**
+ * The rows in the inbox order (shared groupAgentInboxRows, as the wake-up
+ * notice lists them): people waiting on the agent first, the longest wait
+ * first, then everything else in list order; the two labels only when both
+ * groups have rows. `rendered`: every row, in that order (for `Next:`).
+ */
+function renderGroupedRows(rows: readonly AgentInboxItemRow[], nowMs: number, inboxRead: boolean): { lines: string[]; rendered: RenderedRow[]; waiting: number; labelled: boolean } {
+  const groups = groupAgentInboxRows(rows);
+  const renderedByRow = new Map(rows.map((row) => [row, renderRow(row, nowMs, inboxRead)] as const));
+  const lines = layoutAgentInboxRowGroups(groups, (row) => renderedByRow.get(row)!.lines);
+  return {
+    lines,
+    rendered: [...groups.waiting, ...groups.others].map((row) => renderedByRow.get(row)!),
+    waiting: groups.waiting.length,
+    labelled: groups.waiting.length > 0 && groups.others.length > 0,
+  };
+}
+
 // Rows render through the shared formatter (RFC 081 D16), the same one the
 // daemon's wake-up notice uses; this file only maps the data sources (the
 // server's durable list, the daemon's not-yet-delivered snapshot) onto its
 // row fields. `inboxRead`: the server lists inbox items, so every row is read
 // with `raft inbox read`.
+/**
+ * Worker v1: a conversation one of the agent's Workers holds (the Computer's
+ * proxy marks it `delegated`). It is not unread and has no read command:
+ * reading it would only move the agent's own read position. Verbatim from the
+ * reviewed surfaces page, with the Worker's object in brackets only when it
+ * is not the row's own target (a task's source thread); the Worker's latest
+ * progress line ends the row.
+ */
+function renderDelegatedRow(target: string, delegated: { worker: string; object: string; newCount: number; progress?: { text: string; ageMs: number } | null }): RenderedRow {
+  const progress = delegated.progress ? ` · ${formatWorkerProgressPart(delegated.progress, WORKER_ROW_PROGRESS_MAX_CHARS)}` : "";
+  const object = delegated.object.toLowerCase() === target.toLowerCase() ? "" : ` (${delegated.object})`;
+  return {
+    lines: [`${target} · with ${delegated.worker}${object} · ${delegated.newCount} new${progress}`, `  see: raft worker list "${delegated.object}"`],
+    next: null,
+  };
+}
+
 function renderRow(row: AgentInboxItemRow, nowMs: number, inboxRead: boolean): RenderedRow {
+  if (row.delegated) return renderDelegatedRow(row.target, row.delegated);
   const lines = formatAgentInboxItemRow(row, { nowMs, inboxRead });
   const read = agentInboxReadCommand(row.target, { inboxRead });
   const next = isThirdPartyEventsTarget(row.target)
@@ -124,6 +172,9 @@ function conversationRow(item: AgentApiInboxConversation, pending: AgentInboxTar
     notDelivered: pending?.pendingCount ?? 0,
     latestSender: latestSenderOf((isThirdPartyEventsTarget(item.target) ? pending?.latestSenderName : undefined) ?? item.latestSenderName),
     latestAt: item.latestAt,
+    ...(item.delegated ? { delegated: item.delegated } : {}),
+    ...(typeof item.waitingSince === "string" ? { waitingSince: item.waitingSince } : {}),
+    ...(item.waiting ? { waiting: item.waiting } : {}),
   };
 }
 
@@ -160,7 +211,27 @@ function formatHeader(input: InboxCheckInput, extraPending: readonly AgentInboxT
     return `Inbox: ${plural(totals.mentions, "conversation")} with unread mentions (of ${plural(totals.conversations, "unread conversation")}).`;
   }
   if (totals.conversations === 0) return nothing;
+  const waiting = formatWaitingHeaderPart(input, pending);
+  if (waiting) return `Inbox: ${plural(totals.conversations, "unread conversation")}; ${waiting}.`;
   return `Inbox: ${plural(totals.conversations, "unread conversation")} (${breakdown}).`;
+}
+
+/**
+ * `people waiting on you in 3 conversations, longest 1h 12m`: the Server's count of
+ * conversations where a person is waiting (first page), plus the
+ * daemon-pending ones it does not list yet; null when nobody is waiting (or
+ * a Server that does not tell, with nothing pending waiting).
+ */
+function formatWaitingHeaderPart(input: InboxCheckInput, pendingNotListedRows: readonly AgentInboxTargetRow[]): string | null {
+  if (input.before !== undefined) return null;
+  const pending = pendingNotListedRows.filter((row) => isAgentInboxWaitingRow({ target: row.target, waitingSince: row.waitingSince }));
+  const count = (input.list.waiting?.conversations ?? 0) + pending.length;
+  if (count === 0) return null;
+  const since = [input.list.waiting?.longestSince, ...pending.map((row) => row.waitingSince)]
+    .filter((value): value is string => typeof value === "string" && Number.isFinite(Date.parse(value)))
+    .sort((a, b) => Date.parse(a) - Date.parse(b))[0];
+  const longest = since ? formatAgentInboxWaitSince(since, input.nowMs) : null;
+  return `${formatAgentInboxPeopleWaitingShort(count)}${longest ? `, longest ${longest}` : ""}`;
 }
 
 function formatSealRegistryText(seals: readonly AgentInboxSourceSeal[], items: readonly AgentInboxAppItem[]): string {
@@ -226,6 +297,8 @@ function formatTrailer(input: InboxCheckInput, rows: readonly RenderedRow[]): st
 
 function formatDaemonSections(input: InboxCheckInput, appItems: readonly AgentInboxAppItem[]): string[] {
   const sections: string[] = [];
+  // Worker v1: each Worker's items are one row, like an app notice (read with `raft inbox read --target worker:<name>`).
+  if (input.workerRows?.length) sections.push(input.workerRows.flatMap((row) => formatWorkerInboxRow(row)).join("\n"));
   const appPart = formatAgentInboxAppItems(appItems);
   if (appPart) sections.push(appPart);
   // Seals are checked against every live daemon item, reminders included.
@@ -240,8 +313,11 @@ function formatDaemonError(input: InboxCheckInput): string | null {
     : null;
 }
 
-function formatPageHeader(input: InboxCheckInput, header: string, rows: readonly RenderedRow[]): string {
+/** `layout`: what renderGroupedRows printed; its labels say the order when both groups are there. */
+function formatPageHeader(input: InboxCheckInput, header: string, rows: readonly RenderedRow[], layout: { waiting: number; labelled: boolean }): string {
   if (rows.length === 0) return header;
+  if (layout.labelled) return header;
+  if (layout.waiting > 0) return `${header} Longest wait first.`;
   return header + (input.before === undefined ? " Newest activity first." : ` Activity before seq ${input.before}, newest first.`);
 }
 
@@ -251,13 +327,14 @@ function formatLegacyInboxCheckText(input: InboxCheckInput): string {
   const pendingByTarget = new Map((input.pendingRows ?? []).map((row) => [row.target, row]));
   const listed = new Set(list.items.map((item) => item.target));
   const extraPending = pendingNotListed(input, listed);
-  const rows: RenderedRow[] = [
-    ...extraPending.map((row) => renderRow(pendingOnlyRow(row), input.nowMs, false)),
-    ...list.items.map((item) => renderRow(conversationRow(item, pendingByTarget.get(item.target)), input.nowMs, false)),
-  ];
+  const layout = renderGroupedRows([
+    ...extraPending.map(pendingOnlyRow),
+    ...list.items.map((item) => conversationRow(item, pendingByTarget.get(item.target))),
+  ], input.nowMs, false);
+  const rows = layout.rendered;
 
-  const sections: string[] = [formatPageHeader(input, formatHeader(input, pendingNotListed(input, listed, "unread")), rows)];
-  if (rows.length > 0) sections.push(rows.flatMap((row) => row.lines).join("\n"));
+  const sections: string[] = [formatPageHeader(input, formatHeader(input, pendingNotListed(input, listed, "unread"), Boolean(input.workerRows?.length)), rows, layout)];
+  if (rows.length > 0) sections.push(layout.lines.join("\n"));
   const trailer = formatTrailer(input, rows);
   if (trailer.length > 0) sections.push(trailer.join("\n"));
   sections.push(...formatDaemonSections(input, input.appItems ?? []));
@@ -323,19 +400,16 @@ function formatItemsInboxCheckText(input: InboxCheckInput, itemRows: readonly Ag
   const pendingByTarget = new Map((input.pendingRows ?? []).map((row) => [row.target, row]));
   const listed = new Set([...itemRows.map((row) => row.target), ...list.items.map((item) => item.target)]);
   const extraPending = pendingNotListed(input, listed);
-  const rows: RenderedRow[] = [
-    ...extraPending.map((row) => renderRow(pendingOnlyRow(row), input.nowMs, true)),
-    ...itemRows.map((row) => renderRow(
-      row.kind === "conversation" ? { ...row, notDelivered: pendingByTarget.get(row.target)?.pendingCount ?? 0 } : row,
-      input.nowMs,
-      true,
-    )),
-  ];
+  const layout = renderGroupedRows([
+    ...extraPending.map(pendingOnlyRow),
+    ...itemRows.map((row): AgentInboxItemRow => (row.kind === "conversation" ? { ...row, notDelivered: pendingByTarget.get(row.target)?.pendingCount ?? 0 } : row)),
+  ], input.nowMs, true);
+  const rows = layout.rendered;
 
   const others = formatOtherItemsCount(itemRows, list.omitted);
-  const header = formatHeader(input, pendingNotListed(input, listed, "unread"), others !== "") + others;
-  const sections: string[] = [formatPageHeader(input, header, rows)];
-  if (rows.length > 0) sections.push(rows.flatMap((row) => row.lines).join("\n"));
+  const header = formatHeader(input, pendingNotListed(input, listed, "unread"), others !== "" || Boolean(input.workerRows?.length)) + others;
+  const sections: string[] = [formatPageHeader(input, header, rows, layout)];
+  if (rows.length > 0) sections.push(layout.lines.join("\n"));
   const trailer = formatTrailer(input, rows);
   const preLaunch = formatPreLaunchLine(list.preLaunch);
   if (preLaunch) trailer.push(preLaunch);
@@ -363,8 +437,9 @@ const EXAMPLE_NOW_MS = Date.parse("2026-09-25T12:00:00.000Z");
 
 const EXAMPLE_REMINDER_ID = "76d9397d-1111-4222-8333-444455556666";
 
-/** RFC 081 inbox items: one row of each kind. */
+/** RFC 081 inbox items: one row of each kind, and a task the agent holds (`waiting`). */
 const EXAMPLE_ITEM_ROWS: AgentApiInboxItemRow[] = [
+  { target: "#general:#7", kind: "conversation", conversationKind: "task", title: "Homepage hero copy", unread: 1, mentions: 0, latestSender: { name: "cody", type: "user" }, preview: null, previewTruncated: false, firstUnreadAt: "2026-09-25T11:50:00.000Z", latestAt: "2026-09-25T11:50:00.000Z", preLaunch: false, waiting: { since: "2026-09-25T10:00:00.000Z", via: "assign", assignedBy: { type: "user", id: "11111111-aaaa-4bbb-8ccc-000000000001", name: "cody" }, reason: "tighten the headline before the launch review" } },
   { target: "dm:@richard", kind: "conversation", conversationKind: "dm", unread: 3, mentions: 0, latestSender: { name: "richard", type: "user" }, preview: "can you look at the release notes before 5?", previewTruncated: false, firstUnreadAt: "2026-09-25T11:40:00.000Z", latestAt: "2026-09-25T11:48:00.000Z", preLaunch: false },
   { target: "app:stamp/pr-13754", kind: "app", objectRef: "pr-13754", app: { key: "stamp", name: "Stamp" }, related: { target: "#general:#7" }, unread: 2, latestSender: { name: "Stamp", type: "app" }, preview: "checks failed on 9ed73d5: unit-fast (cli) timed out after 20 minutes and", previewTruncated: true, firstUnreadAt: "2026-09-25T11:30:00.000Z", latestAt: "2026-09-25T11:35:00.000Z", preLaunch: false },
   { target: `reminder:${EXAMPLE_REMINDER_ID}`, kind: "reminder", app: { key: "system.reminder", name: "Reminder" }, ack: [{ app: "system.reminder", id: EXAMPLE_REMINDER_ID, revision: "2" }], unread: 1, latestSender: null, preview: "check the deploy", previewTruncated: false, firstUnreadAt: "2026-09-25T11:00:00.000Z", latestAt: "2026-09-25T11:00:00.000Z", preLaunch: false },
@@ -448,6 +523,18 @@ export type InboxReadInput = {
 
 // The page's text is shared with the SDK's `inbox.read` (packages/shared/src/agentInboxReadText.ts).
 function formatInboxReadText(input: InboxReadInput): string {
+  // Worker v1: a `worker:<name>` page, answered by the Computer: each item as the daemon wrote it.
+  if (input.response.kind === "worker") {
+    if (input.entries.length === 0) return `Nothing unread on ${input.response.target}.`;
+    return input.entries.map((entry) => formatWorkerInboxReadEntry({
+      target: input.response.target,
+      itemId: entry.message_id ?? "-",
+      createdAt: entry.timestamp ?? "",
+      head: entry.worker_item?.head ?? entry.content ?? "",
+      quote: entry.worker_item?.quote ?? null,
+      tail: entry.worker_item?.tail ?? null,
+    })).join("\n\n");
+  }
   return formatAgentInboxReadText(input);
 }
 
@@ -545,6 +632,120 @@ export const formatInboxDismissed = axSurface(
     examples: [
       { title: "one item", args: [{ dismissed: 1, conversations: 1, appItems: 0, skippedNeedsAck: 0, earliestActivityAt: "2026-08-02T18:00:00.000Z", remaining: 0 }] },
       { title: "--before, capped", args: [{ dismissed: 500, conversations: 480, appItems: 20, skippedNeedsAck: 2, earliestActivityAt: "2026-06-01T08:00:00.000Z", remaining: 37 }] },
+    ],
+  },
+);
+
+// ---------------------------------------------------------------------------
+// An agent's own choices about an App's notices (#proj-apps:#101, RFC 081
+// §15.6): `raft thread follow|unfollow --target "app:<app>/<ref>"` and
+// `raft inbox mute|unmute --target "app:<app>" [--category <id>]`.
+// ---------------------------------------------------------------------------
+
+/** `raft thread follow|unfollow --target "app:<app>/<ref>"`, the command a follow/unfollow result ends with. */
+export function appTopicFollowCommand(target: string, following: boolean): string {
+  return `raft thread ${following ? "follow" : "unfollow"} --target ${JSON.stringify(target)}`;
+}
+
+/** `raft inbox mute|unmute --target "app:<app>" [--category <id>]`. */
+export function appMuteCommand(target: string, category: string | null, muted: boolean): string {
+  const categoryFlag = category === null ? "" : ` --category ${JSON.stringify(category)}`;
+  return `raft inbox ${muted ? "mute" : "unmute"} --target ${JSON.stringify(target)}${categoryFlag}`;
+}
+
+/** `applied` is absent from a Server older than it: read as not applied. */
+type AppTopicFollowResult = { target: string; following: boolean; changed: boolean; applied?: boolean };
+type AppMuteResult = { target: string; category: string | null; muted: boolean; changed: boolean; applied?: boolean };
+
+/** Where the Server doesn't apply App choices yet (app_notification_wake_rules_v0 off, or an older Server): stored only. */
+const NOT_APPLIED = "This server doesn't apply it yet, so notices are listed and wake you as before for now.";
+
+/** The result line: its effect where applied; else saved, and not applied yet. */
+function appChoiceLine(input: { applied: boolean | undefined; changed: boolean; done: string; effect: string; already: string }): string {
+  if (!input.changed) return input.applied === true ? `${input.already} Nothing changed.` : `${input.already} Nothing changed. ${NOT_APPLIED}`;
+  return input.applied === true ? `${input.done}. ${input.effect}` : `Saved: ${input.done.charAt(0).toLowerCase()}${input.done.slice(1)}. ${NOT_APPLIED}`;
+}
+
+function formatAppTopicFollowedText(result: AppTopicFollowResult): string {
+  const target = foldAgentOneLineText(result.target);
+  if (result.following) {
+    return [
+      appChoiceLine({
+        applied: result.applied,
+        changed: result.changed,
+        done: `Following ${target}`,
+        effect: "Its new notices can wake you, unless you muted the App or their category.",
+        already: `Already following ${target}.`,
+      }),
+      `To stop: ${appTopicFollowCommand(target, false)}`,
+    ].join("\n");
+  }
+  return [
+    appChoiceLine({
+      applied: result.applied,
+      changed: result.changed,
+      done: `Unfollowed ${target}`,
+      effect: "It won't be listed any more; an @mention, review request or assignment from the App follows it again.",
+      already: `Already not following ${target}.`,
+    }),
+    `To follow it again: ${appTopicFollowCommand(target, true)}`,
+  ].join("\n");
+}
+
+export const formatAppTopicFollowed = axSurface(
+  "thread follow/unfollow of an App Topic (app:<app>/<ref>): what changed (or that it is saved but not applied yet), or that it already was so, and the command that reverses it.",
+  formatAppTopicFollowedText,
+  {
+    examples: [
+      { title: "unfollowed", args: [{ target: "app:stamp/pr-1", following: false, changed: true, applied: true }] },
+      { title: "followed", args: [{ target: "app:stamp/pr-1", following: true, changed: true, applied: true }] },
+      { title: "already not following", args: [{ target: "app:stamp/pr-1", following: false, changed: false, applied: true }] },
+      { title: "unfollowed, not applied yet", args: [{ target: "app:stamp/pr-1", following: false, changed: true, applied: false }] },
+    ],
+  },
+);
+
+function formatAppMutedText(result: AppMuteResult): string {
+  const target = foldAgentOneLineText(result.target);
+  const category = result.category === null ? null : foldAgentOneLineText(result.category);
+  const whole = category === null;
+  const what = whole ? target : `${target}'s ${JSON.stringify(category)} notices`;
+  if (result.muted) {
+    return [
+      appChoiceLine({
+        applied: result.applied,
+        changed: result.changed,
+        done: `Muted ${what}`,
+        effect: `${whole ? "Its notices are" : "They are"} still listed but don't wake you, even in Topics you follow; only an @mention gets through.`,
+        already: `${what} ${whole ? "was" : "were"} already muted.`,
+      }),
+      `To undo: ${appMuteCommand(target, category, false)}`,
+    ].join("\n");
+  }
+  return [
+    appChoiceLine({
+      applied: result.applied,
+      changed: result.changed,
+      done: `Unmuted ${what}`,
+      effect: whole
+        ? "Its notices can wake you again, except a category you muted on its own."
+        : "They can wake you again, unless the whole App is muted.",
+      already: `${what} ${whole ? "wasn't" : "weren't"} muted.`,
+    }),
+    `To mute again: ${appMuteCommand(target, category, true)}`,
+  ].join("\n");
+}
+
+export const formatAppMuted = axSurface(
+  "inbox mute/unmute of an App or one of its categories: what was muted and what that means (or that it is saved but not applied yet), or that it already was so, and the undo command.",
+  formatAppMutedText,
+  {
+    examples: [
+      { title: "whole App muted", args: [{ target: "app:stamp", category: null, muted: true, changed: true, applied: true }] },
+      { title: "one category muted", args: [{ target: "app:stamp", category: "merged", muted: true, changed: true, applied: true }] },
+      { title: "unmuted", args: [{ target: "app:stamp", category: null, muted: false, changed: true, applied: true }] },
+      { title: "already muted", args: [{ target: "app:stamp", category: null, muted: true, changed: false, applied: true }] },
+      { title: "muted, not applied yet", args: [{ target: "app:stamp", category: null, muted: true, changed: true, applied: false }] },
     ],
   },
 );

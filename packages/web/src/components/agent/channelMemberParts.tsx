@@ -5,6 +5,7 @@ import type { Agent } from "../../store/agentStore";
 import { formatAgentDisplayStateText } from "../../utils/activity";
 import Tooltip from "../ui/Tooltip";
 import { useAgentRuntimeSignInNeeded } from "./useAgentRuntimeSignInNeeded";
+import { useAgentRuntimeRetired } from "./useAgentRuntimeRetired";
 
 /**
  * Member-row parts the channel member list (ChannelMembers, loaded when the
@@ -19,9 +20,14 @@ export function agentStatusFallbackActivity(status: Agent["status"]): AgentActiv
   return status === "active" ? "online" : "offline";
 }
 
-export function AgentActivityInfo({ agentId, fallbackStatus }: { agentId: string; fallbackStatus: Agent["status"] }) {
+export function AgentActivityInfo({ agentId, fallbackStatus, serverId }: {
+  agentId: string;
+  fallbackStatus: Agent["status"];
+  /** The roster's server of the agent: another server's (a joint channel) reads its Workers as presence only. */
+  serverId?: string;
+}) {
   const intl = useIntl();
-  const displayState = useAgentDisplayState(agentId, { status: fallbackStatus });
+  const displayState = useAgentDisplayState(agentId, { status: fallbackStatus, serverId });
   // An App bot has no presence (it would read "Offline" forever): its row
   // carries the App badge after the name instead (ChannelMemberRow).
   const isAppBot = useAppBotAgent(agentId) !== null;
@@ -30,6 +36,9 @@ export function AgentActivityInfo({ agentId, fallbackStatus }: { agentId: string
   // the sentence on a second line in place of the daemon's (its full text on
   // hover). The row's Sign in is `AgentRuntimeSignInRowAction`, in its trailing slot.
   const signIn = useAgentRuntimeSignInNeeded(agentId, displayState);
+  // A retired runtime reads as its way out: "Change runtime", or "Computer
+  // update required" when its Computer is too old for the replacement.
+  const retired = useAgentRuntimeRetired(agentId, displayState);
   if (isAppBot) return null;
   if (signIn) {
     return (
@@ -43,7 +52,7 @@ export function AgentActivityInfo({ agentId, fallbackStatus }: { agentId: string
   }
   return (
     <div className="truncate text-caption text-foreground-hint">
-      {activityText}
+      {retired?.shortText ?? activityText}
     </div>
   );
 }

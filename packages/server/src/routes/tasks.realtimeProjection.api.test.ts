@@ -8,6 +8,7 @@ import { messages, users } from "../db/schema";
 import { addHuman, createChannel } from "../services/channelService";
 import { createServer } from "../services/serverService";
 import * as taskService from "../services/taskService";
+import { seedPreV2Tasks } from "../test/integration/preV2Task";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -129,7 +130,7 @@ test("canonical task claim emits only the task-board event, never a message row 
   const server = await createServer("Task Realtime Canonical", "task-realtime-canonical", owner.id);
   const channel = await createChannel(server.id, "task-realtime-canonical");
   await addHuman(channel.id, owner.id);
-  const { tasks: [task], hostMessages: [host] } = await taskService.createTasks(
+  const { tasks: [task], hostMessages: [host] } = await seedPreV2Tasks(
     channel.id,
     "user",
     owner.id,

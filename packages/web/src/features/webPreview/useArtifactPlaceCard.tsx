@@ -5,7 +5,7 @@ import { PanelHeadLeadContext } from "../../components/layout/appPanelHead";
 import { browserChipWidth } from "./browserHeadFit";
 import { browserOf, useBrowserTabsStore } from "./browserTabsStore";
 import { BrowserSwitchChip } from "./SwitchChip";
-import { useDesktopBrowserTabs } from "./useWebPreview";
+import { desktopBrowserTabs } from "./useWebPreview";
 import { useWebPreviewSideCard } from "./useWebPreviewSideCard";
 import { useWebPreviewStore } from "./webPreviewStore";
 
@@ -15,7 +15,7 @@ import { useWebPreviewStore } from "./webPreviewStore";
  * gives the other back. `closeWebPreview` is set while the web preview is the
  * one shown (a phone's header Back closes it first), else null.
  *
- * With Raft Desktop's built-in browser (desktop_web_preview_view_v0, a shell
+ * With Raft Desktop's built-in browser (a shell
  * with tabs) the place is the side window of "Browser + Artifact": the
  * browser or the Artifact in front, the other open behind it, and the one in
  * front leads its first row with the switch chip (SwitchChip) that brings the
@@ -31,7 +31,7 @@ export function useArtifactPlaceCard(
 ): { card: ArtifactSideCard | null; closeWebPreview: (() => void) | null } {
   const webPreviewCard = useWebPreviewSideCard(channelId, artifactCard !== null);
   const closePage = useWebPreviewStore((s) => s.close);
-  const tabs = useDesktopBrowserTabs();
+  const tabs = desktopBrowserTabs();
   const conversationId = tabs && channelId ? channelId : null;
   // How many tabs the conversation's browser holds (0: none open): the chip's room in the Artifact's head.
   const browserTabs = useBrowserTabsStore((s) => (conversationId ? browserOf(s, conversationId)?.tabs.length ?? 0 : 0));

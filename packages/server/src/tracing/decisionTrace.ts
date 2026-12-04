@@ -29,7 +29,7 @@ export interface DecisionEventInput<
 // noun of a bounded identifier or counter (message_id, message_count, path_kind, ...), never on
 // their own or as text (message, message_text, path, file_path). The key check is a second line
 // of defence: string values stay safe only through each contract's own validator.
-const FORBIDDEN_DECISION_ATTRIBUTE_KEY = /content|prompt|stack|url|token|secret|query|payload|body/i;
+const FORBIDDEN_DECISION_ATTRIBUTE_KEY = /content|prompt|stack|url|token|secret|query|payload|body|draft_?(?:before|after)|contact_?hints/i;
 const CONTENT_NOUN_KEY = /message|path/i;
 const BOUNDED_NOUN_SUFFIX = /_(id|id_hash|count|n|present|kind|type|seq|len|bucket)$/i;
 

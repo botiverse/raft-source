@@ -14,7 +14,7 @@ import EmptyState from "../components/ui/EmptyState";
 import { useLocation } from "react-router-dom";
 import MessageLinkUnavailable from "../components/deeplinks/MessageLinkUnavailable";
 import { OpenInAppOffers } from "../components/deeplinks/OpenInAppOffers";
-import { conversationPathOf, usePublicDeepLinksFlag } from "../components/deeplinks/deepLinksFlag";
+import { conversationPathOf } from "../components/deeplinks/deepLinksFlag";
 import { isMessageLinkLanding, isThreadMismatch, parseMessageLink } from "../utils/messageLinkLanding";
 import type { ReadOnlySenderProjection } from "../components/message/MessageItem";
 import type { OpenThreadRequest } from "../store/threadStore";
@@ -31,6 +31,7 @@ import SettingsSidebarList from "../components/settings/SettingsSidebarList";
 import type { SettingsTabId } from "../components/settings/settingsNavigation";
 import PublicServerChannelSidebar from "../components/server/PublicServerChannelSidebar";
 import PublicServerSidebarFrame from "../components/server/PublicServerSidebarFrame";
+import { PublicServerLoading } from "../components/server/PublicServerLoading";
 import { useMediaQuery } from "../hooks/effectPrimitives";
 import { useFocusRestore } from "../hooks/useFocusRestore";
 import { useTranslationBatch } from "../hooks/useTranslationBatch";
@@ -656,18 +657,15 @@ export default function PublicServerPage({
   // opens it once in. Only a link the preview can't show at all (a DM, a
   // channel that isn't public or doesn't exist, a thread naming another
   // channel) gets the shared "Message not found" state, with Join to View.
-  // A non-member can't read the server's flag, so this follows the
-  // before-login answer.
   const location = useLocation();
   const landedLink = isMessageLinkLanding(location.pathname, location.search)
     ? parseMessageLink(location.pathname, location.search)
     : null;
-  const deepLinksOn = usePublicDeepLinksFlag(landedLink !== null);
   const previewCanShowLink = landedLink !== null
     && landedLink.routeKind === "channel"
     && !isThreadMismatch(landedLink)
     && (readback?.channels ?? EMPTY_PUBLIC_CHANNELS).some((channel) => channel.id === landedLink.channelId);
-  const showLinkUnavailable = landedLink !== null && deepLinksOn && readback !== null && !previewCanShowLink;
+  const showLinkUnavailable = landedLink !== null && readback !== null && !previewCanShowLink;
   // Public Guest join is retired (#wg-rbac:#47): a signed-in visitor who is
   // not a member only reads; a signed-out one can sign in or register.
   const joinToView = authenticated ? undefined : onSignIn;
@@ -712,13 +710,7 @@ export default function PublicServerPage({
   </Banner>
   );
 
-  if (!readback && !error) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-layer-sidebar" data-testid="public-server-loading">
-        <Spinner size="lg" aria-label={formatMessage({ id: "common.loadingLabel" })} />
-      </div>
-    );
-  }
+  if (!readback && !error) return <PublicServerLoading />;
 
   return (
     // Same rui shell root as the signed-in MainLayout. It is what sets

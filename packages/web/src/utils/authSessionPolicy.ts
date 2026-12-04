@@ -1,15 +1,12 @@
+import { isSessionEndedStatus } from "./authErrors";
 import type { AuthRestoreState } from "./authRestoreMachine";
 import { getAuthVerdict } from "./authVerdict";
 import { authStatusBucket, emitAuthTrace, emitAuthTraceAndFlush } from "./webAuthTrace";
 
-export function shouldRetryLoadUserAfterError(status: number | undefined): boolean {
-  return status === 401 || status === 403;
-}
-
 let storedSessionRejected: () => void = () => {};
 
 /**
- * main.tsx: what starts the moment the boot's `/auth/me` answers 401/403 for
+ * main.tsx: what starts the moment the boot's `/auth/me` answers 401 for
  * the stored session (authStore loadUser), before the refresh that usually
  * confirms it is gone: the sign-in page's code (pages/landingPages.ts).
  */
@@ -22,13 +19,18 @@ export function noteStoredSessionRejected(): void {
   storedSessionRejected();
 }
 
+/**
+ * Anything but a 401 keeps the stored session: a 403 refuses one thing to a
+ * session that is still good. A 401 may only mean an expired access token,
+ * so loadUser refreshes and asks again.
+ */
 export function shouldKeepSessionAfterLoadUserFailure(status: number | undefined): boolean {
-  return status !== 401 && status !== 403;
+  return !isSessionEndedStatus(status);
 }
 
 /**
  * A failure with no answer from the server: the browser is offline, or the
- * request never came back (no response). A 401/403 or a 5xx is an answer.
+ * request never came back (no response). A 401, a 403 or a 5xx is an answer.
  * Such a restore failure lets the app show the last session from the device
  * (store/offlineSession.ts).
  */
@@ -41,7 +43,7 @@ export function isUnreachableFailure(err: unknown): boolean {
 // What asked for the refresh, so a failure's trace says where it came from
 // (#triage:1683c617). Protected API requests trace their own failures with
 // routeFamily "protected_request".
-export type RefreshTrigger = "boot_expired" | "load_user" | "socket_connect_error" | "socket_reconnect";
+export type RefreshTrigger = "boot_expired" | "load_user" | "socket_connect_error" | "socket_reconnect" | "proactive_age";
 
 export function shouldLogoutAfterRefreshFailure(params: {
   status: number | undefined;

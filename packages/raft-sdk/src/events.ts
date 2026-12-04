@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { AgentApiClient } from "@botiverse/raft-shared/src/agentApiClient";
 import type { AgentApiMessageEnvelope } from "@botiverse/raft-shared/src/agentApiMessageContract";
+import { parseAgentExternalSender } from "@botiverse/raft-shared/src/agentMessageText";
 
 export interface RaftEventsReceiveRequest {
   /** Numeric lower bound (exclusive). "latest" applies no numeric filter; it does not skip queued messages. */
@@ -35,6 +36,16 @@ export interface RaftEventExternalMessage {
   projection_id: string;
 }
 
+/**
+ * The author of a message that is not a Raft account: the service it was
+ * mirrored in from and that service's free-text display name. Never a Raft
+ * handle; `senderName` is then `+<source>:<display_name>`.
+ */
+export interface RaftEventExternalSender {
+  source: "slack" | "external";
+  display_name: string;
+}
+
 /** A projection of an inbox message, not a general lifecycle event. Missing legacy metadata stays absent. */
 export interface RaftEvent {
   type: "message";
@@ -51,6 +62,8 @@ export interface RaftEvent {
   parentChannelType?: string;
   attachments: RaftEventAttachment[];
   externalMessage?: RaftEventExternalMessage;
+  /** Set when the author is not a Raft account. */
+  externalSender?: RaftEventExternalSender;
 }
 
 export interface RaftEventsReceiveData {
@@ -99,6 +112,7 @@ const metadataSchema = z.object({
 
 function projectMessage(message: AgentApiMessageEnvelope): RaftEvent {
   const metadata = metadataSchema.parse(message);
+  const externalSender = parseAgentExternalSender(message.external_sender);
   const sender = message.sender_type ?? message.senderType;
   const senderType = sender === "human" || sender === "agent" || sender === "system" || sender === "third_party_app"
     ? sender : "unknown";
@@ -117,6 +131,7 @@ function projectMessage(message: AgentApiMessageEnvelope): RaftEvent {
     parentChannelType: message.parent_channel_type,
     attachments: metadata.attachments ?? [],
     externalMessage: message.external_message,
+    ...(externalSender ? { externalSender } : {}),
   };
 }
 

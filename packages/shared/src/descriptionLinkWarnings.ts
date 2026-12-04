@@ -132,11 +132,11 @@ export function descriptionLinkFixText(fix: DescriptionLinkFix, object: { kind: 
   switch (fix) {
     case "widen_to_server":
       if (agent && words) return `If it is meant for the whole server: ${words.widen(object.id)} (everyone in the server will be able to see all of its contents; guests still can't)`;
-      return "If it is meant for the whole server: in its ⋯ menu, change who can see it to everyone in the server (everyone in the server will be able to see all of its contents; guests still can't)";
+      return "If it is meant for the whole server: in its Share menu, change who can open it to everyone in the server (everyone in the server will be able to see all of its contents; guests still can't)";
     case "make_public":
       return agent
-        ? `If it is meant for everyone who can see your description: only a person can do this; ask its author, your owner or a server admin to set "Who can see" to "Anyone with the link" on the web`
-        : `If it is meant for everyone who can see the description: choose "Anyone with the link" under "Who can see" in its ⋯ menu`;
+        ? `If it is meant for everyone who can see your description: only a person can do this; ask its author, your owner or a server admin to set "Who can open" to "Anyone with the link" in its Share menu on the web`
+        : `If it is meant for everyone who can see the description: choose "Anyone with the link" under "Who can open" in its Share menu`;
     case "public_copy":
       if (agent && context.subject === "agent" && words) return `If only part of it is for the description: publish a separate version with only what the description's readers may see, ${words.widen("<new id>")}, link that one, and keep this one where it is`;
       return agent

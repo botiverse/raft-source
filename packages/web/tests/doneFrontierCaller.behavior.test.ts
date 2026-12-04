@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 
 import api from "../src/api/client";
-import { useInboxStore, getInboxItemKey } from "../src/store/inboxStore";
+import { useInboxStore, getInboxItemKey, cancelInboxBackgroundRefresh } from "../src/store/inboxStore";
 import { useServerStore } from "../src/store/serverStore";
 import { useThreadStore } from "../src/store/threadStore";
 
@@ -84,6 +84,7 @@ function channelItem(
 }
 
 test.beforeEach(() => {
+  cancelInboxBackgroundRefresh(); // #645: no reset gap (a repeated manual reconcile folds) carried over from the test before
   useServerStore.setState({ current: { id: "server-b2" } as never, serverEpoch: 1 } as never);
   useThreadStore.setState({ followedThreads: [] });
   useInboxStore.setState({

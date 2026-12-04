@@ -15,6 +15,7 @@ import type {
 import type { ApiResponse, BodyResponse } from "../../client";
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
+import { isAgentCredentialRefusal } from "../../core/apiFailure";
 import { CliError } from "../../core/errors";
 import { writeDiagnostic, writeText, NL, adoptCliReplyText } from "../../core/renderer";
 import { formatBridgeRecovered, formatBridgeStreamFallback, formatBridgeTransientFailure } from "./_format";
@@ -214,15 +215,19 @@ export const agentBridgeCommand = defineCommand(
           // `--once` is the debug/scripted single-shot: surface the error.
           if (options.once || classifyBridgeLoopError(err) === "fatal") {
             if (!(mode === "stream" && isWakeStreamUnavailable(err))) {
-              const errorCode = err instanceof CliError ? err.code : (err as Error)?.name ?? "Error";
+              const errorCode = (err instanceof CliError ? err.code : (err as Error)?.name) ?? "Error";
               const message = ((err as Error)?.message ?? String(err)).slice(0, 200);
               emit({ type: "bridge_fatal", errorCode, message });
-              await forwardBridgeFatalActivity({
-                sink: activitySink,
-                errorCode,
-                message,
-                emit,
-              });
+              // A refused agent key would be refused again on the report
+              // itself: send nothing more and exit 77 (#proj-raft-computer:#146).
+              if (!isAgentCredentialRefusal(err)) {
+                await forwardBridgeFatalActivity({
+                  sink: activitySink,
+                  errorCode,
+                  message,
+                  emit,
+                });
+              }
             }
             if (mode === "stream" && isWakeStreamUnavailable(err)) {
               mode = "poll";
@@ -242,7 +247,7 @@ export const agentBridgeCommand = defineCommand(
           replayPending = false;
           consecutiveFailures += 1;
           const delayMs = bridgeRetryDelayMs(consecutiveFailures, pollIntervalMs);
-          const errorCode = err instanceof CliError ? err.code : (err as Error)?.name ?? "Error";
+          const errorCode = (err instanceof CliError ? err.code : (err as Error)?.name) ?? "Error";
           const message = ((err as Error)?.message ?? String(err)).slice(0, 200);
           emit({ type: "bridge_retry", consecutiveFailures, delayMs, errorCode, message });
           // Visible degradation signal regardless of --json (D5: degrade
@@ -285,6 +290,13 @@ export const agentBridgeCommand = defineCommand(
           } catch (err) {
             // Reconciliation is a safety net; its own failures must not take
             // the bridge down. The main loop's retry path covers the server.
+            // A refused agent key is the exception: with a live stream the
+            // main loop sends nothing, so this peek would be refused again on
+            // every interval. Stop with exit 77 instead.
+            if (isAgentCredentialRefusal(err)) {
+              emit({ type: "bridge_fatal", errorCode: err.code, message: err.message.slice(0, 200) });
+              throw err;
+            }
             const message = ((err as Error)?.message ?? String(err)).slice(0, 200);
             emit({ type: "reconcile_failed", message });
           }
@@ -358,6 +370,7 @@ function createDaemonApiWakeHintStreamSource(client: WakeHintStreamClient, env: 
     const query = new URLSearchParams({ since: String(since) });
     const response = await client.streamWakeHints!(query);
     if (!response.ok) {
+      // refusal-ok: the local daemon's wake-hint stream, not the Raft Server; an older daemon has no code to send, its status is the signal.
       throw new CliError({
         code: response.status === 404 || response.status === 405 || response.status === 501
           ? "BRIDGE_WAKE_STREAM_UNAVAILABLE"

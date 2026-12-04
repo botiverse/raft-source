@@ -5,6 +5,8 @@ import { managedMcpAgentErrorMessage } from "./managedMcpAgentErrors";
 test("each common managed MCP failure reads as something the agent can do; anything else keeps its message", () => {
   assert.equal(managedMcpAgentErrorMessage("managed_mcp_oauth_required", { serverName: "Notion" }),
     "\"Notion\" is disconnected; someone who manages this server's integrations has to reconnect it in Raft. Tell the person who asked; retrying will not help until then.");
+  assert.equal(managedMcpAgentErrorMessage("managed_mcp_oauth_required", { serverName: "Notion", membersCanConnect: true }),
+    "\"Notion\" is disconnected; a Server owner/admin can reconnect a shared account, or a member of this Server (not a guest) can connect their own in Raft. Tell the person who asked; retrying will not help until then.");
   assert.match(managedMcpAgentErrorMessage("managed_mcp_auth_invalid", { serverName: "Linear" }) ?? "", /^"Linear" rejected the credentials Raft holds for it; .*update them in Raft\. Tell the person who asked/);
   assert.equal(managedMcpAgentErrorMessage("managed_mcp_assignment_stale", { serverName: "Docs", toolName: "search" }), "\"search\" is no longer offered by \"Docs\"; don't call it again. If you still need it, tell the person who asked.");
   assert.equal(managedMcpAgentErrorMessage("managed_mcp_unreachable", { serverName: "Docs" }),

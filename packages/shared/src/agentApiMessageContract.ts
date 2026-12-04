@@ -2,6 +2,7 @@ import { z } from "zod";
 import { lazySchema } from "./lazySchema";
 import { isSlackBridgedExternalProvider } from "./externalProjection";
 import type { AgentMessageCardMarker, MessageCardInput } from "./messageCard";
+import type { AgentMessageActionCardStatus } from "./agentMessageText";
 
 const optionalStringSchema = lazySchema("optionalStringSchema", () => z.string().trim().optional());
 const optionalStringArraySchema = lazySchema("optionalStringArraySchema", () => z.array(z.string().trim().min(1)).optional());
@@ -168,6 +169,10 @@ export const agentApiMessageSourceTaskSchema = lazySchema("agentApiMessageSource
   assignee_type: z.string().nullable().optional(),
   assignee_id: z.string().nullable().optional(),
   assignee_name: z.string().nullable().optional(),
+  /** `true` when the assignee's name is not a live account's own name (a deleted or retired person's, a nameless person's stand-in, a deleted agent's): text, never a handle. Absent otherwise, and from a Server older than the field. */
+  assignee_no_current_handle: z.boolean().optional(),
+  /** Owner-messages only (personal assistants): when the task last changed status, ISO. */
+  status_changed_at: z.string().nullable().optional(),
 }));
 
 export const agentApiTaskCurrentProjectionSchema = lazySchema("agentApiTaskCurrentProjectionSchema", () => passthroughObject({
@@ -181,6 +186,9 @@ export const agentApiTaskCurrentProjectionSchema = lazySchema("agentApiTaskCurre
   amended_by_type: z.enum(["user", "agent", "system"]).nullable().optional(),
   amendedByName: z.string().nullable().optional(),
   amended_by_name: z.string().nullable().optional(),
+  /** `true` when the editor's name is not a live account's own name (a deleted agent's, a retired person's, or none): text, never a handle. Absent otherwise, and from a Server older than the field. */
+  amendedByNoCurrentHandle: z.boolean().optional(),
+  amended_by_no_current_handle: z.boolean().optional(),
   source: z.literal("tasks_current_projection"),
 }));
 
@@ -205,6 +213,27 @@ export interface AgentApiExternalMessageProvenance {
   actor_kind: "human" | "guest" | "remote" | "bot" | "unknown";
   projection_id: string;
 }
+
+/**
+ * The author of a message that is not a Raft account (AgentExternalSender in
+ * agentMessageText.ts): someone mirrored in from another service. Set on every
+ * such message and on no other. `sender_name` / `senderName` is then
+ * `+<source>:<display name>` (`+slack:Cindy Z`), which is never a Raft handle;
+ * renderers print `slack:"Cindy Z"` from this field and never `@…`.
+ *
+ * The Server sends a closed set of sources: `slack`, or `external` for any
+ * other service. `source` is a string here so a later source still parses; a
+ * reader shows nothing special for one it does not know
+ * (parseAgentExternalSender). `display_name` is one line, without control or
+ * format characters or `@ # : + [ ] │ — – ―`, in Unicode NFKC, at most 80 code
+ * points
+ * (normalizeAgentExternalSenderDisplayName).
+ */
+const agentApiExternalSenderDescription = "Set when the message's author is not a Raft account (someone mirrored in from another service, such as Slack): { source, display_name }. source is \"slack\", or \"external\" for any other service. display_name is that service's free-text name, cleaned: one line, at most 80 characters, without control or format characters and without @ # : + [ ] (in any Unicode width), the quote marker │ and the dashes — – ―. sender_name is then \"+<source>:<display_name>\", never a Raft handle. Absent for every Raft sender.";
+export const agentApiExternalSenderSchema = lazySchema("agentApiExternalSenderSchema", () => z.object({
+  source: z.string(),
+  display_name: z.string(),
+}).describe(agentApiExternalSenderDescription));
 
 export const AGENT_API_EXTERNAL_MESSAGE_FORBIDDEN_AUTHORITY_FIELDS = [
   "agentSendKey", "agent_send_key", "searchText", "search_text", "searchVector", "search_vector",
@@ -236,8 +265,11 @@ export const agentApiMessageReactionSchema = lazySchema("agentApiMessageReaction
   emoji: z.string(),
   count: z.number().int().nonnegative(),
   reactors: z.array(passthroughObject({
-    /** The reactor's handle, written without `@`; a display name where there is no handle. */
+    /** The reactor's handle, written without `@`; for an `external` reactor `+<source>:<display name>`, which is never a handle. */
     name: z.string(),
+    external_sender: agentApiExternalSenderSchema.optional(),
+    /** `true` when `name` is not a live account's own name (a deleted agent's or nameless person's display name, a retired person's name): text, never a handle. Absent otherwise, and from a Server older than the field. */
+    no_current_handle: z.boolean().optional(),
     /** `human`, `agent`, or `external` (someone mirrored from another service, such as Slack). */
     kind: z.string(),
   })).optional(),
@@ -275,10 +307,13 @@ export const agentApiMessageEnvelopeSchema = lazySchema("agentApiMessageEnvelope
   posted_by: z.string().nullable().optional(),
   voiceCallId: z.string().nullable().optional(),
   external_message: agentApiExternalMessageProvenanceSchema.optional(),
+  external_sender: agentApiExternalSenderSchema.optional(),
   channel_type: optionalStringSchema,
   channel_name: optionalStringSchema,
   parent_channel_type: optionalStringSchema,
   parent_channel_name: optionalStringSchema,
+  // In an Agent Lounge (or a thread / task under one): its agent's current name; the target is `lounge:@<name>`.
+  lounge_agent_name: z.string().nullable().optional(),
   // The body keeps its leading blanks (a first line of indented code reads as
   // written); only trailing blanks go (most sends end with a line break).
   content: z.string().overwrite((text) => text.trimEnd()).optional(),
@@ -293,6 +328,9 @@ export const agentApiMessageEnvelopeSchema = lazySchema("agentApiMessageEnvelope
   task_assignee_type: z.string().nullable().optional(),
   taskAssigneeName: z.string().nullable().optional(),
   task_assignee_name: z.string().nullable().optional(),
+  /** `true` when the assignee's name is not a live account's own name (a deleted or retired person's, a nameless person's stand-in, a deleted agent's): text, never a handle. Absent otherwise, and from a Server older than the field. */
+  taskAssigneeNoCurrentHandle: z.boolean().optional(),
+  task_assignee_no_current_handle: z.boolean().optional(),
   taskCurrentProjection: agentApiTaskCurrentProjectionSchema.optional(),
   task_current_projection: agentApiTaskCurrentProjectionSchema.optional(),
   source_tasks: z.array(agentApiMessageSourceTaskSchema).optional(),
@@ -305,8 +343,26 @@ export const agentApiMessageEnvelopeSchema = lazySchema("agentApiMessageEnvelope
    * (§4.3; absent from an older Server).
    */
   message_card: z.object({ revision: z.number().int().positive(), updated_at: z.string(), text: z.string().optional() }).nullable().optional(),
+  /**
+   * An action card (`actionMetadata.kind === "action-card"`): its state in a
+   * word or two as `raft action view` says it (`open`, `answered`), with who
+   * ended it or whom it waits on (`detail`), and `own` when the reader is the
+   * agent that prepared it (`raft action view` takes only its own cards).
+   * Absent from an older Server and on every other message.
+   */
+  action_card: z.object({ state: z.string(), detail: z.string().optional(), own: z.boolean() }).nullable().optional(),
   /** The message's reactions, one entry per emoji in the order each was first used; empty or absent when it has none. */
   reactions: z.array(agentApiMessageReactionSchema).optional(),
+  /**
+   * A read page (history, task or inbox read) cut this message's body to fit
+   * the page (agentReadPage.ts): the content ends with a note naming
+   * `raft message resolve <id> --from <body_next>`. A row with it was not shown whole, so it is
+   * not counted as seen: the Server leaves the read position before it, and
+   * the Computer's and the CLI's ledgers skip it. Absent otherwise.
+   */
+  body_cut: z.literal(true).optional(),
+  /** With `body_cut`: the UTF-8 byte offset of the body where the cut stopped, the `from` of the resolve that reads the rest. */
+  body_next: z.number().int().positive().optional(),
 }).superRefine((value, ctx) => {
   if (!value.external_message) return;
   const senderTypes = [value.senderType, value.sender_type].filter((v): v is string => v !== undefined);
@@ -330,6 +386,8 @@ export const agentApiHeldFreshnessResponseSchema = lazySchema("agentApiHeldFresh
   ok: z.literal(true).optional(),
   state: z.literal("held"),
   outcome: z.literal("held").optional(),
+  /** A held send: the id of the conversation it was held in. Absent on older servers and on task writes. */
+  conversationId: z.string().uuid().optional(),
   subtype: z.literal("freshness").optional(),
   reason: z.string().optional(),
   decision: z.enum(["local_hold", "syncing_hold"]).optional(),
@@ -359,11 +417,35 @@ export const agentApiHeldFreshnessResponseSchema = lazySchema("agentApiHeldFresh
   peerCard: agentApiPeerCardSchema.optional(),
 }));
 
+/**
+ * An agent a write reached (a message's delivery, a task's assignee) that
+ * can't start, so it will not act on it until a person fixes that. Reason
+ * `runtime_retired` (`isRuntimeRetired`): its runtime is retired, the server
+ * refuses its starts, and what it is sent waits unread until its owner
+ * switches its runtime; `runtime` is that runtime's display name. Open set:
+ * a reason a client does not know still prints a generic "can't start right now" line.
+ */
+export const agentApiNotStartedAgentSchema = lazySchema("agentApiNotStartedAgentSchema", () => passthroughObject({
+  name: z.string(),
+  reason: z.string(),
+  runtime: z.string(),
+}));
+
+export type AgentApiNotStartedAgent = {
+  /** The agent's handle, without @. */
+  name: string;
+  reason: "runtime_retired" | (string & {});
+  /** The retired runtime's display name (e.g. "Kimi CLI"). */
+  runtime: string;
+};
+
 export const agentApiSendSentResponseSchema = lazySchema("agentApiSendSentResponseSchema", () => passthroughObject({
   ok: z.literal(true),
   state: z.literal("sent"),
   messageId: z.string(),
   messageSeq: optionalNumberSchema,
+  /** The id of the conversation the message went to: clients key what the model has seen by it. Absent on older servers. */
+  conversationId: z.string().uuid().optional(),
   /** Task v2: the target named a task conversation; newer CLIs reply with `raft task reply <ref>`. */
   taskCommandHint: optionalStringSchema,
   recentUnread: z.array(agentApiMessageEnvelopeSchema).optional(),
@@ -371,6 +453,8 @@ export const agentApiSendSentResponseSchema = lazySchema("agentApiSendSentRespon
   unresolvedMentionHandles: z.array(z.string()).optional(),
   /** Handles of the agents this message was delivered to, sorted; [] when none. Absent when not counted (Joint channel, older Server). */
   deliveredToAgents: z.array(z.string()).optional(),
+  /** Agents it reached that can't start (`agentApiNotStartedAgentSchema`); not in `deliveredToAgents`. Absent when none. */
+  notStartedAgents: z.array(agentApiNotStartedAgentSchema).optional(),
   attention: passthroughObject({
     driveByJoinedToPost: passthroughObject({
       reason: optionalStringSchema,
@@ -386,6 +470,14 @@ export const agentApiSendSentResponseSchema = lazySchema("agentApiSendSentRespon
   peerCard: agentApiPeerCardSchema.optional(),
   /** RFC 082: the card stored with the message (a send with `card`; a replay: its revision now). Absent: no card was stored (an older Server ignores `card` and posts the text). */
   messageCard: passthroughObject({ revision: z.number().int().positive() }).optional(),
+
+  /**
+   * A plain `#name` target whose name another channel had before it was
+   * renamed: that channel's current name (`#new`), which this agent can see.
+   * Present until the agent posts in the channel that has the name now. Absent
+   * on older Servers.
+   */
+  reusedNameNote: passthroughObject({ formerChannel: z.string() }).optional(),
 }));
 
 export const agentApiSendNotFoundResponseSchema = lazySchema("agentApiSendNotFoundResponseSchema", () => passthroughObject({
@@ -561,10 +653,14 @@ export interface AgentApiMessageEnvelope {
   /** The camelCase row field history reads carry; read as `posted_by: "voice_call"`. */
   voiceCallId?: string | null;
   external_message?: AgentApiExternalMessageProvenance;
+  /** The author is not a Raft account (agentApiExternalSenderSchema); `sender_name` is then `+<source>:<display name>`. */
+  external_sender?: { source: string; display_name: string };
   channel_type?: string;
   channel_name?: string;
   parent_channel_type?: string;
   parent_channel_name?: string;
+  /** In an Agent Lounge (or a thread / task under one): its agent's current name; the target is `lounge:@<name>`. */
+  lounge_agent_name?: string | null;
   content?: string;
   attachments?: AgentApiAttachmentEnvelope[];
   taskStatus?: string | null;
@@ -577,6 +673,9 @@ export interface AgentApiMessageEnvelope {
   task_assignee_type?: string | null;
   taskAssigneeName?: string | null;
   task_assignee_name?: string | null;
+  /** `true` when the assignee's name is not a live account's own name (a deleted or retired person's, a nameless person's stand-in, a deleted agent's): text, never a handle. Absent otherwise, and from a Server older than the field. */
+  taskAssigneeNoCurrentHandle?: boolean;
+  task_assignee_no_current_handle?: boolean;
   /** Task v2: every task hanging under this chat message (servers with task v2 conversations only). */
   source_tasks?: AgentApiMessageSourceTask[];
   /** Task v2: the message is in this task's own conversation (its target is the task ref `#channel:#7`). */
@@ -585,6 +684,8 @@ export interface AgentApiMessageEnvelope {
   replyCount?: number | null;
   /** RFC 082: set on a card message; `content` is its fallback text, `message_card.text` the card as markdown. */
   message_card?: AgentMessageCardMarker | null;
+  /** An action card's state as `raft action view` says it, and whether the reader prepared it (agentApiMessageEnvelopeSchema `action_card`). */
+  action_card?: AgentMessageActionCardStatus | null;
   /** The message's reactions, one entry per emoji; empty or absent when it has none. */
   reactions?: AgentApiMessageReaction[];
   [key: string]: unknown;
@@ -594,9 +695,17 @@ export interface AgentApiMessageEnvelope {
 export type AgentApiMessageReactorKind = "human" | "agent" | "external";
 
 export interface AgentApiMessageReactor {
-  /** The handle, written without `@`; a display name where there is no handle. */
+  /** The handle, written without `@`; for an `external` reactor `+<source>:<display name>`, which is never a handle. */
   name: string;
   kind: AgentApiMessageReactorKind | (string & {});
+  /** An `external` reactor's source and display name (agentApiExternalSenderSchema); printed `slack:"Cindy Z"`. */
+  external_sender?: { source: string; display_name: string };
+  /**
+   * `true` when `name` is not a live account's own name: a deleted agent's or a nameless person's display name
+   * (free text), a retired person's name. Such a name is text, never a handle: a reader counts the reactor and
+   * does not write the name as one. Absent otherwise, and from a Server older than the field.
+   */
+  no_current_handle?: boolean;
   [key: string]: unknown;
 }
 
@@ -616,6 +725,8 @@ export interface AgentApiMessageSourceTask {
   assignee_type?: string | null;
   assignee_id?: string | null;
   assignee_name?: string | null;
+  /** `true` when the assignee's name is not a live account's own name (a deleted or retired person's, a nameless person's stand-in, a deleted agent's): text, never a handle. Absent otherwise, and from a Server older than the field. */
+  assignee_no_current_handle?: boolean;
   [key: string]: unknown;
 }
 
@@ -671,6 +782,8 @@ export interface AgentApiSendSentResponse {
   unresolvedMentionHandles?: string[];
   /** Handles of the agents this message was delivered to, sorted; [] when none. Absent when not counted (Joint channel, older Server). */
   deliveredToAgents?: string[];
+  /** Agents it reached that can't start (`AgentApiNotStartedAgent`); not in `deliveredToAgents`. Absent when none. */
+  notStartedAgents?: AgentApiNotStartedAgent[];
   attention?: {
     driveByJoinedToPost?: {
       reason?: string;
@@ -688,6 +801,8 @@ export interface AgentApiSendSentResponse {
   peerCard?: AgentApiPeerCard;
   /** RFC 082: the card stored with the message (a send with `card`; a replay: its revision now). Absent: no card was stored (an older Server ignores `card` and posts the text). */
   messageCard?: { revision: number; [key: string]: unknown };
+  /** A plain `#name` target whose name another channel had before a rename: that channel's current name. */
+  reusedNameNote?: { formerChannel: string; [key: string]: unknown };
   [key: string]: unknown;
 }
 

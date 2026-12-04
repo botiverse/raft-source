@@ -25,6 +25,9 @@ for (const event of ["approved", "agent_credential", "computer_attach"] as const
 for (const requestKind of ["publish", "offline"] as const) {
   examples.push({ id: `app-${requestKind}`, label: `应用审核 · ${requestKind === "publish" ? "上架" : "下架"}`, html: email.renderAppReviewRequestEmailHtml({ requestKind, appName: "Launch Notes", clientKey: "preview-client", description: "A shared place for launch notes.", homepageUrl: "https://example.com", category: "Productivity & Collaboration", allowedScopes: ["openid", "profile"] }) });
 }
+for (const locale of ["en", "zh-cn"] as const) {
+  examples.push({ id: `app-admin-review-digest-${locale}`, label: `App Admin 审核摘要 · ${locale}`, html: email.renderAppAdminReviewDigestEmail({ locale, countedAt: new Date("2026-11-26T09:00:00Z"), queues: [{ queue: "publish", count: 3, oldestAt: new Date("2026-11-25T03:00:00Z") }, { queue: "permission", count: 1, oldestAt: new Date("2026-11-26T06:00:00Z") }, { queue: "action_endpoint", count: 1, oldestAt: new Date("2026-11-21T09:00:00Z") }, { queue: "release_note", count: 2, oldestAt: new Date("2026-11-26T08:40:00Z") }] }).html, note: "只有数量和等待时间，不含任何 App 写的内容。" });
+}
 for (const locale of email.MOBILE_APP_EMAIL_LOCALES) {
   examples.push({ id: `mobile-${locale}`, label: `移动端通知 · ${locale}`, html: email.renderMobileAppDownloadEmailHtml(locale, "https://example.com/unsubscribe?token=preview"), note: "仅调整已有模板，不改变活动启停状态。" });
 }

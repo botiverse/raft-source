@@ -6,7 +6,6 @@ import { and, eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import pg from "pg";
-import { EXTERNAL_CHANNELS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import * as schema from "../db/schema";
 import { channelExternalInvites, featureFlagRules, featureFlags, jointChannelServers, servers, users } from "../db/schema";
@@ -78,14 +77,6 @@ async function seedServer(label: string, plan: "free" | "pro", owner?: Awaited<R
   return { owner: owned, server };
 }
 
-async function enableExternalChannels(serverId: string) {
-  await getDb().insert(featureFlags)
-    .values({ key: EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, randomizationUnit: "server", salt: "test", defaultEnabled: false })
-    .onConflictDoNothing();
-  await getDb().insert(featureFlagRules).values({
-    id: randomUUID(), flagKey: EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, stage: "server", priority: 0, decision: "allow", values: [serverId],
-  });
-}
 
 async function activeOn(jointChannelId: string, serverId: string) {
   const rows = await getDb().select().from(jointChannelServers).where(and(
@@ -155,8 +146,6 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
         const target = await seedServer("t", "free", owner);
         const hostA = await seedServer("host-a", "pro");
         const hostB = await seedServer("host-b", "pro");
-        await enableExternalChannels(hostA.server.id);
-        await enableExternalChannels(hostB.server.id);
         // A: an ordinary joint invite to T. B: a joint channel with an external invite to T's owner.
         const a = await createJointChannel({
           hostServerId: hostA.server.id,
@@ -229,9 +218,7 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
       for (const first of ["guest accept", "joint accept"] as const) {
         const owner = await seedUser("t-owner");
         const target = await seedServer("t", "free", owner);
-        await enableExternalChannels(target.server.id);
         const hostA = await seedServer("host-a", "pro");
-        await enableExternalChannels(hostA.server.id);
         const a = await createJointChannel({
           hostServerId: hostA.server.id,
           createdByUserId: hostA.owner.id,

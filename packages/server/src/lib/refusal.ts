@@ -127,12 +127,17 @@ export function sentenceQuoting(values: readonly string[], quoted: string, witho
   return fits ? quoted : without;
 }
 
-/** Answer a refusal: the status, the envelope, Retry-After when the request may go again, and the trace's error code. */
-export function refuse(res: Response, status: RefusalStatus, input: RefusalInput): void {
+/**
+ * Answer a refusal: the status, the envelope, Retry-After when the request may
+ * go again, and the trace's error code. `beside`: top-level fields an
+ * existing contract adds next to the envelope, which stays as it is (an App
+ * refusal's `reason`, docs/raft-app/README.md "Refusal reasons").
+ */
+export function refuse(res: Response, status: RefusalStatus, input: RefusalInput, beside?: Readonly<Record<string, string>>): void {
   const body = refusalBody(input);
   setRequestTraceErrorCode(res, input.code);
   if (body.retryAfterSeconds !== undefined) res.setHeader("Retry-After", String(body.retryAfterSeconds));
-  res.status(status).json(body);
+  res.status(status).json(beside ? { ...body, ...beside } : body);
 }
 
 /**

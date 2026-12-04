@@ -85,7 +85,7 @@ const handoffProbeSchema = z.discriminatedUnion("status", [
   strictObject({ status: z.literal("lookup_failed"), reason_code: lookupFailureReasonSchema }),
 ]);
 
-const runtimeSchema = z.enum(["claude", "codex", "grok", "kimi", "kimi-sdk", "pi", "builtin", "other"]);
+const runtimeSchema = z.enum(["claude", "codex", "grok", "kimi", "kimi-sdk", "pi", "pi-sdk", "builtin", "other"]);
 const l0UnavailableSchema = strictObject({
   runtime: runtimeSchema,
   identity: strictObject({
@@ -112,6 +112,7 @@ const runtimeProbeShape: Record<Exclude<z.infer<typeof runtimeSchema>, "other">,
   kimi: { method: "kimi_sdk_index", kind: "directory" },
   "kimi-sdk": { method: "kimi_sdk_index", kind: "directory" },
   pi: { method: "pi_jsonl", kind: "file" },
+  "pi-sdk": { method: "pi_jsonl", kind: "file" },
   builtin: { method: "builtin_jsonl", kind: "file" },
 };
 

@@ -9,6 +9,7 @@ import { createApiTest } from "../test/integration/apiTest";
 import { enablePersonalAssistants, withHostedRuntime } from "../test/hostedAssistantFixture";
 import { addMember } from "../services/serverService";
 import { createServer, headers, seedUser } from "./channels.api.fixtures";
+import { unknownRouteBody } from "../lib/unknownRoute";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 const NO_AGENT = "00000000-0000-0000-0000-000000000000";
@@ -57,5 +58,18 @@ test("a percent-encoded id of another person's assistant is answered as no agent
     // The owner still reaches their assistant through an encoded id.
     const own = await answer(app.baseUrl, "GET", `/api/agents/${encodedIds[0]}`, s.owner.email, s.server.id);
     assert.equal(own.status, 200, own.body);
+  });
+});
+
+test("a by-id path no route takes echoes the id the caller sent, for a hidden assistant as for no agent", async ({ app }) => {
+  await withHostedRuntime(async () => {
+    const s = await seed(app.baseUrl);
+    // The gate rewrites the hidden assistant's id to NO_AGENT; the catch-all's `path` must not show that.
+    for (const id of [s.assistantId, randomUUID()]) {
+      const path = `/api/agents/${id}/no-such-subroute`;
+      const got = await answer(app.baseUrl, "GET", path, s.serverOwner.email, s.server.id);
+      assert.equal(got.status, 404, got.body);
+      assert.deepEqual(JSON.parse(got.body), unknownRouteBody(path), `${path} answers as the catch-all, with its own id`);
+    }
   });
 });

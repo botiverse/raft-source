@@ -3,10 +3,29 @@ import assert from "node:assert/strict";
 
 import argon2 from "argon2";
 import { and, eq } from "drizzle-orm";
+import { MOBILE_FCM_PROBE_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 
 import { getDb } from "../db/index";
-import { featureFlags, pushRegistrations, pushSubscriptions, servers, sessionFamilies, sessions, users, webPushPromptEvents } from "../db/schema";
+import { featureFlagRules, featureFlags, notificationOutbox, pushRegistrations, pushSubscriptions, servers, sessionFamilies, sessions, users, webPushPromptEvents } from "../db/schema";
+import { fcmReachabilityProbesTotal } from "../metrics";
 import { openTestApp } from "../test/integration/app";
+import { unknownRouteBody } from "../lib/unknownRoute";
+import { installFakeRedis } from "../test/fakeRedis";
+import {
+  ConfiguredFcmPushProvider,
+  FcmDeliveryError,
+  FcmRequestTimeoutError,
+  type FcmHttpClient,
+} from "../services/fcmPushProvider";
+import {
+  __resetFcmProbeLimitsForTests,
+  __setFcmProbeClockForTests,
+  FCM_PROBE_DAILY_LIMIT,
+  FCM_PROBE_DAILY_WINDOW_SECONDS,
+  FCM_PROBE_SHORT_LIMIT,
+  FCM_PROBE_SHORT_WINDOW_SECONDS,
+} from "../services/notifications/fcmProbe";
+import { __resetFcmPushProviderForTests, __setFcmPushProviderForTests } from "../services/notifications/transports/fcm";
 import { __resetWebPushRuntimeForTests, __setWebPushRuntimeForTests } from "../services/pushService";
 import { addMember, createServer } from "../services/serverService";
 
@@ -511,6 +530,7 @@ test("family revoke capability is unauthenticated, idempotent for 30 days, and t
       body: JSON.stringify({ capability: `${capability.slice(0, -1)}${capability.endsWith("x") ? "y" : "x"}` }),
     });
     assert.equal(invalid.status, 403);
+    assert.deepEqual(await invalid.json(), { error: "Invalid revoke capability", code: "push_revoke_capability_invalid", errorCode: "push_revoke_capability_invalid" });
     const malformed = await fetch(`${baseUrl}/api/push/family-revoke`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -858,6 +878,410 @@ test("the interaction rows follow Share usage data and the workspace switch; del
       ["web_push_prompt_shown", server.id],
     ], "workspace off: the diagnostic only; with no workspace named, the sharer's choice decides");
   } finally {
+    await close();
+  }
+});
+
+async function setMobileFcmProbeFlag(opts: { enabled: boolean; userIds?: string[] }) {
+  const db = getDb();
+  const values = {
+    enabled: true,
+    killSwitch: false,
+    defaultEnabled: opts.userIds ? false : opts.enabled,
+    randomizationUnit: "user" as const,
+    salt: "mobile-fcm-probe-test",
+  };
+  await db.insert(featureFlags)
+    .values({ key: MOBILE_FCM_PROBE_FEATURE_FLAG_KEY, ...values })
+    .onConflictDoUpdate({ target: featureFlags.key, set: values });
+  await db.delete(featureFlagRules).where(eq(featureFlagRules.flagKey, MOBILE_FCM_PROBE_FEATURE_FLAG_KEY));
+  if (opts.enabled && opts.userIds?.length) {
+    await db.insert(featureFlagRules).values({
+      flagKey: MOBILE_FCM_PROBE_FEATURE_FLAG_KEY,
+      stage: "user",
+      priority: 0,
+      decision: "allow",
+      values: opts.userIds,
+    });
+  }
+}
+
+async function probeMetricCount(status: string, reason: string): Promise<number> {
+  const metric = await fcmReachabilityProbesTotal.get();
+  const match = metric.values.find((entry) => entry.labels.status === status && entry.labels.reason === reason);
+  return match?.value ?? 0;
+}
+
+test("POST /push/registrations/:installationId/probe gates behind mobile_fcm_probe_v0, validates input, binds ownership/session, and sends direct NORMAL ttl=0s FCM probes", async () => {
+  const { baseUrl, close } = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+  try {
+    const owner = await seedVerifiedUser("probe-owner@slock.test", "probe-owner");
+    const other = await seedVerifiedUser("probe-other@slock.test", "probe-other");
+    const server = await createServer("Probe API", "probe-api", owner.id);
+    await addMember(server.id, other.id);
+
+    const ownerSessionA = await loginSession(baseUrl, owner.email);
+    const ownerSessionB = await loginSession(baseUrl, owner.email);
+    const otherSession = await loginSession(baseUrl, other.email);
+
+    const fcmToken = "fcm-probe-fid-1:APA91bProbeTestToken";
+    const probeId = "11111111-2222-4333-8444-555555555555";
+    const postProbe = (installationId: string, token: string | null, body: unknown = { probeId }) =>
+      fetch(`${baseUrl}/api/push/registrations/${encodeURIComponent(installationId)}/probe`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(body),
+      });
+
+    // Register Android FCM installation on ownerSessionA with alertsEnabled=false and osPermission=denied.
+    const regFcm = await fetch(`${baseUrl}/api/push/registrations`, {
+      method: "POST",
+      headers: headers(ownerSessionA.accessToken, server.id),
+      body: JSON.stringify({
+        installationId: "android-probe-1",
+        provider: "fcm",
+        env: "production",
+        topic: "build.raft.app",
+        deviceToken: fcmToken,
+        alertsEnabled: false,
+        osPermission: "denied",
+        appVersion: "1.25.0",
+      }),
+    });
+    assert.equal(regFcm.status, 200, await regFcm.clone().text());
+
+    // Register an APNs installation for the same user on ownerSessionA.
+    const regApns = await fetch(`${baseUrl}/api/push/registrations`, {
+      method: "POST",
+      headers: headers(ownerSessionA.accessToken, server.id),
+      body: JSON.stringify({
+        installationId: "ios-probe-1",
+        provider: "apns",
+        env: "production",
+        topic: "build.raft.app",
+        deviceToken: "apns-token-1",
+      }),
+    });
+    assert.equal(regApns.status, 200, await regApns.clone().text());
+
+    const httpRequests: Parameters<FcmHttpClient>[0][] = [];
+    __setFcmPushProviderForTests(new ConfiguredFcmPushProvider(
+      () => async (request) => {
+        httpRequests.push(request);
+        return { statusCode: 200, body: "{\"name\":\"projects/raft-mobile/messages/probe-1\"}" };
+      },
+      () => ({ projectId: "raft-mobile", getAccessToken: async () => "test-access-token" }),
+    ));
+
+    // 1. Unauthenticated -> 401.
+    assert.equal((await postProbe("android-probe-1", null)).status, 401);
+
+    // 2. Feature flag missing (default OFF) -> the unknown-route 404, identical to an older server.
+    const flagMissing = await postProbe("android-probe-1", ownerSessionA.accessToken);
+    assert.equal(flagMissing.status, 404);
+    assert.deepEqual(await flagMissing.json(), unknownRouteBody("/api/push/registrations/android-probe-1/probe"));
+    assert.equal(httpRequests.length, 0, "FCM must not be called when flag is off");
+
+    // Enable mobile_fcm_probe_v0 only for owner (user allow rule); other remains off -> 404.
+    await setMobileFcmProbeFlag({ enabled: true, userIds: [owner.id] });
+    const flagOffForOther = await postProbe("android-probe-1", otherSession.accessToken);
+    assert.equal(flagOffForOther.status, 404);
+    assert.deepEqual(await flagOffForOther.json(), unknownRouteBody("/api/push/registrations/android-probe-1/probe"));
+
+    // 3. Invalid probeId and installationId -> 400.
+    for (const badBody of [{}, { probeId: "" }, { probeId: "not-a-uuid" }, { probeId: 123 }, { probeId: ` ${probeId} ` }]) {
+      const res = await postProbe("android-probe-1", ownerSessionA.accessToken, badBody);
+      assert.equal(res.status, 400, `body ${JSON.stringify(badBody)} must be rejected`);
+      assert.equal((await res.json() as { code?: string }).code, "invalid_input");
+    }
+    const badInstall = await postProbe("bad install with spaces", ownerSessionA.accessToken);
+    assert.equal(badInstall.status, 400);
+    assert.equal((await badInstall.json() as { code?: string }).code, "invalid_input");
+
+    // 4. Ownership & session-family binding -> 404 (no existence leak).
+    // Enable flag for everyone so other's check hits ownership rather than flag gate.
+    await setMobileFcmProbeFlag({ enabled: true });
+    for (const [label, installId, token] of [
+      ["missing installation", "android-does-not-exist", ownerSessionA.accessToken],
+      ["other user", "android-probe-1", otherSession.accessToken],
+      ["same user different session family", "android-probe-1", ownerSessionB.accessToken],
+      ["APNs registration", "ios-probe-1", ownerSessionA.accessToken],
+    ] as const) {
+      const res = await postProbe(installId, token);
+      assert.equal(res.status, 404, `${label} must return 404`);
+      assert.equal((await res.json() as { code?: string }).code, "push_registration_not_found");
+    }
+    assert.equal(httpRequests.length, 0);
+
+    // 5. Happy path: no X-Server-Id required, alertsEnabled=false & osPermission=denied allowed,
+    // direct HTTP v1 send with NORMAL priority + ttl="0s", no outbox rows, counter incremented.
+    const sentBefore = await probeMetricCount("sent", "none");
+    const okRes = await postProbe("android-probe-1", ownerSessionA.accessToken, { probeId });
+    assert.equal(okRes.status, 200, await okRes.clone().text());
+    assert.deepEqual(await okRes.json(), { ok: true, probeId, status: "sent" });
+    assert.equal(httpRequests.length, 1);
+    assert.deepEqual(JSON.parse(httpRequests[0]!.body), {
+      message: {
+        fid: fcmToken,
+        data: { type: "probe", probeId },
+        android: { priority: "NORMAL", ttl: "0s" },
+      },
+    });
+    assert.equal((await getDb().select().from(notificationOutbox)).length, 0, "probe must never enqueue into notification_outbox");
+    assert.equal(await probeMetricCount("sent", "none"), sentBefore + 1);
+
+    // Access token refresh preserves sessionFamilyId, so probing still succeeds after refresh rotation.
+    const refreshed = await fetch(`${baseUrl}/api/auth/refresh`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ refreshToken: ownerSessionA.refreshToken }),
+    });
+    assert.equal(refreshed.status, 200);
+    const { accessToken: rotatedAccessToken } = await refreshed.json() as { accessToken: string };
+    const afterRefresh = await postProbe("android-probe-1", rotatedAccessToken, { probeId });
+    assert.equal(afterRefresh.status, 200);
+    assert.deepEqual(await afterRefresh.json(), { ok: true, probeId, status: "sent" });
+
+    // Revoked registration returns 404.
+    await getDb().update(pushRegistrations)
+      .set({ revokedAt: new Date(), userId: null, serverId: null })
+      .where(eq(pushRegistrations.installationId, "android-probe-1"));
+    const revokedRes = await postProbe("android-probe-1", ownerSessionA.accessToken, { probeId });
+    assert.equal(revokedRes.status, 404);
+    assert.equal((await revokedRes.json() as { code?: string }).code, "push_registration_not_found");
+  } finally {
+    __resetFcmPushProviderForTests();
+    __resetFcmProbeLimitsForTests();
+    __setFcmProbeClockForTests(null);
+    await close();
+  }
+});
+
+test("POST /push/registrations/:installationId/probe distinguishes provider_not_configured, transient errors, timeouts, and terminal token revocation", async () => {
+  const { baseUrl, close } = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+  try {
+    const owner = await seedVerifiedUser("probe-errors@slock.test", "probe-errors");
+    const server = await createServer("Probe Errors", "probe-errors", owner.id);
+    const session = await loginSession(baseUrl, owner.email);
+    await setMobileFcmProbeFlag({ enabled: true });
+
+    const register = (installationId: string, deviceToken: string) => fetch(`${baseUrl}/api/push/registrations`, {
+      method: "POST",
+      headers: headers(session.accessToken, server.id),
+      body: JSON.stringify({
+        installationId,
+        provider: "fcm",
+        env: "production",
+        topic: "build.raft.app",
+        deviceToken,
+      }),
+    });
+    const probe = (installationId: string, probeId: string) => fetch(`${baseUrl}/api/push/registrations/${installationId}/probe`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${session.accessToken}` },
+      body: JSON.stringify({ probeId }),
+    });
+    const readRow = async (installationId: string) =>
+      (await getDb().select().from(pushRegistrations).where(eq(pushRegistrations.installationId, installationId)))[0];
+
+    assert.equal((await register("android-err-1", "fid-err-1:APA91b")).status, 200);
+
+    // 1. Provider not configured -> not_sent provider_not_configured; does not burn rate limit.
+    let sendCalls = 0;
+    __setFcmPushProviderForTests({
+      isConfigured: () => false,
+      async send() {
+        sendCalls += 1;
+        return { status: "skipped", reason: "provider_not_configured" };
+      },
+    });
+    for (let i = 0; i < FCM_PROBE_SHORT_LIMIT + 1; i += 1) {
+      const pid = `00000000-0000-4000-8000-00000000000${i + 1}`;
+      const res = await probe("android-err-1", pid);
+      assert.equal(res.status, 200);
+      assert.deepEqual(await res.json(), {
+        ok: true,
+        probeId: pid,
+        status: "not_sent",
+        reason: "provider_not_configured",
+      });
+    }
+    assert.equal(sendCalls, 0);
+    assert.equal((await readRow("android-err-1"))?.revokedAt, null);
+
+    // 2. Transient 5xx + credential exchange failure -> not_sent provider_error, NOT revoked.
+    __setFcmPushProviderForTests({
+      isConfigured: () => true,
+      async send() {
+        throw new FcmDeliveryError("busy", { statusCode: 503, reason: "UNAVAILABLE" });
+      },
+    });
+    const transientRes = await probe("android-err-1", "10000000-0000-4000-8000-000000000001");
+    assert.equal(transientRes.status, 200);
+    assert.deepEqual(await transientRes.json(), {
+      ok: true,
+      probeId: "10000000-0000-4000-8000-000000000001",
+      status: "not_sent",
+      reason: "provider_error",
+    });
+    assert.equal((await readRow("android-err-1"))?.revokedAt, null);
+
+    __setFcmPushProviderForTests({
+      isConfigured: () => true,
+      async send() {
+        throw new FcmDeliveryError("sts 404", { statusCode: 404, reason: "credential_exchange_failed:not_found" });
+      },
+    });
+    const credFailRes = await probe("android-err-1", "10000000-0000-4000-8000-000000000002");
+    assert.equal(credFailRes.status, 200);
+    assert.deepEqual(await credFailRes.json(), {
+      ok: true,
+      probeId: "10000000-0000-4000-8000-000000000002",
+      status: "not_sent",
+      reason: "provider_error",
+    });
+    assert.equal((await readRow("android-err-1"))?.revokedAt, null, "credential exchange 404 must never revoke registration");
+
+    // 3. Timeout (both HTTP request timeout and credential exchange timeout) -> not_sent timeout, NOT revoked.
+    __setFcmPushProviderForTests({
+      isConfigured: () => true,
+      async send() {
+        throw new FcmRequestTimeoutError(5_000);
+      },
+    });
+    const timeoutRes = await probe("android-err-1", "10000000-0000-4000-8000-000000000003");
+    assert.equal(timeoutRes.status, 200);
+    assert.deepEqual(await timeoutRes.json(), {
+      ok: true,
+      probeId: "10000000-0000-4000-8000-000000000003",
+      status: "not_sent",
+      reason: "timeout",
+    });
+    assert.equal((await readRow("android-err-1"))?.revokedAt, null);
+
+    // 4. Terminal token error (UNREGISTERED) -> revokes registration + returns reRegister: true.
+    assert.equal((await register("android-err-2", "fid-dead:APA91b")).status, 200);
+    __setFcmPushProviderForTests({
+      isConfigured: () => true,
+      async send() {
+        throw new FcmDeliveryError("gone", { statusCode: 404, reason: "UNREGISTERED" });
+      },
+    });
+    const unregRes = await probe("android-err-2", "20000000-0000-4000-8000-000000000001");
+    assert.equal(unregRes.status, 200);
+    assert.deepEqual(await unregRes.json(), {
+      ok: true,
+      probeId: "20000000-0000-4000-8000-000000000001",
+      status: "not_sent",
+      reason: "token_unregistered",
+      reRegister: true,
+    });
+    const revoked = await readRow("android-err-2");
+    assert.ok(revoked?.revokedAt, "UNREGISTERED must revoke the registration");
+    assert.equal(revoked?.revokedReason, "UNREGISTERED");
+    assert.equal(revoked?.userId, null);
+    assert.equal(revoked?.revokedUserId, owner.id);
+
+    // Subsequent probe before re-registration returns 404.
+    const afterRevoke = await probe("android-err-2", "20000000-0000-4000-8000-000000000002");
+    assert.equal(afterRevoke.status, 404);
+    assert.equal((await afterRevoke.json() as { code?: string }).code, "push_registration_not_found");
+  } finally {
+    __resetFcmPushProviderForTests();
+    __resetFcmProbeLimitsForTests();
+    __setFcmProbeClockForTests(null);
+    await close();
+  }
+});
+
+test("POST /push/registrations/:installationId/probe enforces shared 3/10m and 12/24h rate limits via Redis", async () => {
+  const { baseUrl, close } = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+  const fakeRedis = installFakeRedis();
+  try {
+    fakeRedis.clock.now = 50_000_000;
+    __setFcmProbeClockForTests(() => fakeRedis.clock.now);
+
+    const owner = await seedVerifiedUser("probe-rate@slock.test", "probe-rate");
+    const server = await createServer("Probe Rate", "probe-rate", owner.id);
+    const session = await loginSession(baseUrl, owner.email);
+    await setMobileFcmProbeFlag({ enabled: true });
+
+    const reg = await fetch(`${baseUrl}/api/push/registrations`, {
+      method: "POST",
+      headers: headers(session.accessToken, server.id),
+      body: JSON.stringify({
+        installationId: "android-rate-1",
+        provider: "fcm",
+        env: "production",
+        topic: "build.raft.app",
+        deviceToken: "fid-rate-1:APA91b",
+      }),
+    });
+    assert.equal(reg.status, 200);
+
+    let fcmSendCount = 0;
+    __setFcmPushProviderForTests({
+      isConfigured: () => true,
+      async send() {
+        fcmSendCount += 1;
+        return { status: "sent" };
+      },
+    });
+
+    const probe = async (n: number) => {
+      const probeId = `30000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+      const res = await fetch(`${baseUrl}/api/push/registrations/android-rate-1/probe`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${session.accessToken}` },
+        body: JSON.stringify({ probeId }),
+      });
+      assert.equal(res.status, 200);
+      return { probeId, body: await res.json() as { ok: boolean; probeId: string; status: string; reason?: string; retryAfterSeconds?: number } };
+    };
+
+    // 3 probes in 10 minutes succeed; 4th is rate_limited and does not call FCM.
+    for (let i = 1; i <= FCM_PROBE_SHORT_LIMIT; i += 1) {
+      const { probeId, body } = await probe(i);
+      assert.deepEqual(body, { ok: true, probeId, status: "sent" });
+    }
+    const limitedShort = await probe(4);
+    assert.equal(limitedShort.body.status, "not_sent");
+    assert.equal(limitedShort.body.reason, "rate_limited");
+    assert.equal(limitedShort.body.retryAfterSeconds, FCM_PROBE_SHORT_WINDOW_SECONDS);
+    assert.equal(fcmSendCount, FCM_PROBE_SHORT_LIMIT);
+
+    // 3 more 10-minute bursts reach the 12/24h cap.
+    let seq = 5;
+    for (let burst = 2; burst <= FCM_PROBE_DAILY_LIMIT / FCM_PROBE_SHORT_LIMIT; burst += 1) {
+      fakeRedis.clock.now += FCM_PROBE_SHORT_WINDOW_SECONDS * 1000 + 1_000;
+      for (let i = 0; i < FCM_PROBE_SHORT_LIMIT; i += 1) {
+        const { probeId, body } = await probe(seq++);
+        assert.deepEqual(body, { ok: true, probeId, status: "sent" });
+      }
+    }
+    assert.equal(fcmSendCount, FCM_PROBE_DAILY_LIMIT);
+
+    // Next 10-minute window is still blocked by the 24h cap.
+    fakeRedis.clock.now += FCM_PROBE_SHORT_WINDOW_SECONDS * 1000 + 1_000;
+    const limitedDaily = await probe(seq++);
+    assert.equal(limitedDaily.body.status, "not_sent");
+    assert.equal(limitedDaily.body.reason, "rate_limited");
+    assert.ok((limitedDaily.body.retryAfterSeconds ?? 0) > FCM_PROBE_SHORT_WINDOW_SECONDS);
+    assert.equal(fcmSendCount, FCM_PROBE_DAILY_LIMIT);
+
+    // Past 24h window: allowed again.
+    fakeRedis.clock.now = 50_000_000 + FCM_PROBE_DAILY_WINDOW_SECONDS * 1000 + 1_000;
+    const afterDay = await probe(seq++);
+    assert.deepEqual(afterDay.body, { ok: true, probeId: afterDay.probeId, status: "sent" });
+    assert.equal(fcmSendCount, FCM_PROBE_DAILY_LIMIT + 1);
+  } finally {
+    fakeRedis.restore();
+    __resetFcmPushProviderForTests();
+    __resetFcmProbeLimitsForTests();
+    __setFcmProbeClockForTests(null);
     await close();
   }
 });

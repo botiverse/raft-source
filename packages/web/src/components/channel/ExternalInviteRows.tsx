@@ -8,9 +8,8 @@ import { showToast } from "../toastBridge";
 import Tooltip from "../ui/Tooltip";
 import { ChannelMemberRoleAndActions, ChannelMemberRow } from "./ChannelMemberList";
 import {
-  EXTERNAL_INVITE_MAX_EMAILS,
   externalInviteDaysLeft,
-  externalInviteErrorMessageId,
+  externalInviteErrorText,
   resendExternalInvite,
   revokeExternalInvite,
 } from "./externalInvites";
@@ -33,7 +32,7 @@ function ExternalInviteRow({
 }: {
   channelId: string;
   invite: ChannelExternalInvite;
-  /** Resending is a new send: external_channels_v1 must be on. */
+  /** Resending is a new send: the viewer must be able to invite (useExternalInviteAccess). */
   resendAvailable: boolean;
 }) {
   const { formatMessage } = useIntl();
@@ -60,7 +59,7 @@ function ExternalInviteRow({
       await action();
       showToast({ title: done, type: "success" });
     } catch (err) {
-      showToast({ title: formatMessage({ id: externalInviteErrorMessageId(err) }, { max: EXTERNAL_INVITE_MAX_EMAILS }), type: "warning" });
+      showToast({ title: externalInviteErrorText(err, formatMessage), type: "warning" });
     } finally {
       setBusy(false);
     }
@@ -84,7 +83,7 @@ function ExternalInviteRow({
     try {
       await revokeExternalInvite(channelId, invite.id);
     } catch (err) {
-      throw new Error(formatMessage({ id: externalInviteErrorMessageId(err) }, { max: EXTERNAL_INVITE_MAX_EMAILS }));
+      throw new Error(externalInviteErrorText(err, formatMessage));
     }
     showToast({ title: formatMessage({ id: "channel.externalInvite.withdrawn" }, { email: invite.email }), type: "success" });
   }, [channelId, formatMessage, invite.email, invite.id]);

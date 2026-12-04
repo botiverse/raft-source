@@ -28,7 +28,7 @@ import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { ComputerAttachClient } from "../apiClient";
-import { LEGACY_MACHINE_NOT_FOUND_MESSAGE } from "../lib/adoptLegacyResponse";
+import { LEGACY_MACHINE_NOT_FOUND_MESSAGE, legacyMachineMigratedMessage } from "../lib/adoptLegacyResponse";
 import { refreshUserSession } from "../lib/userSession";
 import {
   resolveRaftHome,
@@ -40,6 +40,7 @@ import {
 import { formatServerSlugDisplay, normalizeServerSlug } from "../serverState";
 import { resolveServerUrl, resolveServerUrlEnv } from "../serverUrl";
 import { ComputerServiceError } from "./errors";
+import { clearTerminalUnlinkedForNewCredential } from "../health";
 import { startedAfterRecord } from "@botiverse/raft-shared";
 import { isProcessAlive, readProcessStartTimeMsBeforeActing } from "../internal/process-primitives";
 
@@ -343,7 +344,8 @@ interface AdoptionLogIdentity {
 interface AdoptionCopy {
   invalidFailureReason: string;
   invalidMessage: string;
-  migratedMessage: string;
+  /** Said after the refusal's own sentence (legacyMachineMigratedMessage), e.g. the local legacy owner evidence. */
+  migratedContext?: string;
   authRequiredMessage: string;
   failedMessage: (code: string) => string;
   stopFailureRetryCommand: string;
@@ -409,7 +411,8 @@ async function completeAdoptionExchange(
   }
   if (result.status === "legacy_machine_key_migrated") {
     await appendAdoptionFailureLog(slockHome, log, startedAt, "legacy_machine_key_migrated");
-    throw new ComputerServiceError("LEGACY_MACHINE_KEY_MIGRATED", copy.migratedMessage);
+    const why = legacyMachineMigratedMessage(result, formatServerSlugDisplay(slugForServer));
+    throw new ComputerServiceError("LEGACY_MACHINE_KEY_MIGRATED", copy.migratedContext ? `${why} ${copy.migratedContext}` : why);
   }
   if (result.status === "legacy_machine_not_found") {
     await appendAdoptionFailureLog(slockHome, log, startedAt, "legacy_machine_not_found");
@@ -531,6 +534,8 @@ async function completeAdoptionExchange(
   // writeFile mode only applies on create; force 0o600 on the resume
   // (overwrite) path too so a rotated credential never widens perms.
   await chmod(file, 0o600);
+  // The marker was for the key the server rejected; this one was just issued.
+  await clearTerminalUnlinkedForNewCredential(slockHome, result.serverId);
 
   await appendAdoptionLog(slockHome, {
     ...log,
@@ -653,7 +658,7 @@ export async function adoptLegacy(
       copy: {
         invalidFailureReason: "legacy_key_invalid",
         invalidMessage: `Server rejected the legacy api key (unknown / wrong server / malformed). Local legacy owner evidence for this key: ${formatLegacyOwnerEvidence(slockHome, ownerEvidence)}. Verify the key came from this SLOCK_HOME and server, or use a fresh isolated SLOCK_HOME for a clean Computer setup.`,
-        migratedMessage: `This machine has already been adopted; the legacy key is no longer accepted. Local legacy owner evidence for this key: ${formatLegacyOwnerEvidence(slockHome, ownerEvidence)}. Use \`raft-computer attach\` to add another Computer attachment, or use a fresh isolated SLOCK_HOME for a clean setup.`,
+        migratedContext: `Local legacy owner evidence for this key: ${formatLegacyOwnerEvidence(slockHome, ownerEvidence)}.`,
         authRequiredMessage: `Your Computer user session was rejected by the server before legacy adoption. Local legacy owner evidence for this key: ${formatLegacyOwnerEvidence(slockHome, ownerEvidence)}. Run \`raft-computer setup /<server>\` in a terminal (with the same \`--server-url\` if not on production) to sign in again. No local Computer state was written.`,
         failedMessage: (code) =>
           `Adoption failed at server exchange (${code}). Local legacy owner evidence for this key: ${formatLegacyOwnerEvidence(slockHome, ownerEvidence)}. Confirm the user session is valid, the legacy key belongs to this server/SLOCK_HOME, and the server URL is correct. No local Computer state was written.`,
@@ -714,7 +719,7 @@ export async function adoptLegacyByFingerprint(
       copy: {
         invalidFailureReason: "legacy_fingerprint_invalid",
         invalidMessage: `Server rejected the selected legacy machine (unknown / wrong server / malformed fingerprint). Local legacy owner evidence for this candidate: ${formatLegacyOwnerEvidence(slockHome, ownerEvidence)}. Re-run setup and pick a currently listed legacy daemon, or choose fresh attach.`,
-        migratedMessage: `This machine has already been adopted. Local legacy owner evidence for this candidate: ${formatLegacyOwnerEvidence(slockHome, ownerEvidence)}. Use \`raft-computer attach\` to add another Computer attachment, or choose fresh attach in setup.`,
+        migratedContext: `Local legacy owner evidence for this candidate: ${formatLegacyOwnerEvidence(slockHome, ownerEvidence)}.`,
         authRequiredMessage: input.credential
           ? APPROVAL_REJECTED_MESSAGE
           : `Your Computer user session was rejected by the server before legacy adoption. Local legacy owner evidence for this candidate: ${formatLegacyOwnerEvidence(slockHome, ownerEvidence)}. Run \`raft-computer setup /<server>\` in a terminal to sign in again. No local Computer state was written.`,
@@ -772,7 +777,6 @@ export async function adoptLegacyByDaemonId(
       copy: {
         invalidFailureReason: "legacy_daemon_id_invalid",
         invalidMessage: "Server rejected the selected legacy machine row. Re-run setup and pick a currently listed legacy daemon, or choose fresh attach.",
-        migratedMessage: "This machine has already been adopted. Use `raft-computer attach` to add another Computer attachment, or choose fresh attach in setup.",
         authRequiredMessage: input.credential
           ? APPROVAL_REJECTED_MESSAGE
           : "Your Computer user session was rejected by the server before legacy adoption. Run `raft-computer setup /<server>` in a terminal to sign in again. No local Computer state was written.",

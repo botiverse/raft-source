@@ -17,12 +17,13 @@ import type { DesktopWebPreviewBridge, DesktopWebPreviewState } from "@botiverse
 
 import Tooltip from "../../components/ui/Tooltip";
 import { PanelHeadChromeContext, RowExpandAction } from "../../components/layout/appPanelHead";
+import { SiteDomain } from "./SiteDomain";
 
 /** The one tab's id (step 1 is a single tab). */
 const PAGE_TAB = "page";
 
 /**
- * The head of the desktop web preview view (desktop_web_preview_view_v0),
+ * The head of the desktop web preview view,
  * drawn as Remy's side-window prototype draws its External Site view on
  * Desktop: a tab row, then an address bar.
  * - Tab row (the panel head): the page's one tab (globe, the page title or
@@ -135,11 +136,12 @@ export function DesktopWebPreviewHead({
             <div
               aria-label={addressLabel}
               title={url}
-              className="min-w-0 flex-1 cursor-text truncate px-3 font-sans text-callout outline-none select-text"
+              className="flex min-w-0 flex-1 cursor-text px-3 font-sans text-callout outline-none select-text"
               data-testid="web-preview-address"
             >
-              <span className="font-bold text-foreground" data-testid="web-preview-host">{host}</span>
-              <span className="text-foreground-muted" data-testid="web-preview-path">{rest}</span>
+              {/* The path gives up its room first, the domain its start last (SiteDomain). */}
+              <span className="min-w-0" data-testid="web-preview-host"><SiteDomain host={host} className="font-bold text-foreground" /></span>
+              <span className="min-w-0 shrink-[9999] truncate text-foreground-muted" data-testid="web-preview-path">{rest}</span>
             </div>
           </InputGroup>
         </div>

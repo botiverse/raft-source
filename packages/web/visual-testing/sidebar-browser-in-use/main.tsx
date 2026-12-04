@@ -2,6 +2,7 @@ import { StrictMode } from "react";
 import ReactDOM from "react-dom/client";
 import {
   SidebarRoot,
+  SidebarSectionAttention,
   SidebarSectionControls,
   SidebarSectionCount,
   SidebarSectionEndChevron,
@@ -9,7 +10,6 @@ import {
   SidebarSectionTrailing,
 } from "@botiverse/raft-ui";
 import fixtureData from "../../../visual-testing/shared/fixtureData.json";
-import AttentionDot from "../../src/components/ui/AttentionDot";
 import { ChannelRow } from "../../src/features/sidebar/rows/ChannelRow";
 import { DmRow } from "../../src/features/sidebar/rows/DmRow";
 import { AgentDmRow } from "../../src/features/sidebar/rows/AgentDmRow";
@@ -108,7 +108,7 @@ function Section({ sectionKey, title, count, collapsed = false, browserInUse = n
           <SidebarSectionChevronIcon open={!collapsed} />
           <SidebarSectionTitle>{title}</SidebarSectionTitle>
           <SidebarSectionCount>{count}</SidebarSectionCount>
-          {collapsed && attention && <AttentionDot size="lg" className="ml-1" data-testid="case-section-attention" />}
+          {collapsed && attention && <SidebarSectionAttention data-testid="case-section-attention" />}
         </SidebarSectionToggle>
         <SidebarSectionTrailing className="hidden md:pointer-fine:flex"><SidebarSectionControls><SidebarSectionEndChevron /></SidebarSectionControls></SidebarSectionTrailing>
       </SidebarSectionHeader>
@@ -148,7 +148,7 @@ function CaseSidebar() {
           </Row>
           <Row name="dm-lounge">
             {/* An Agent Lounge's own row, with its unread count after the mark. */}
-            <AgentLoungeRow channelId="lounge-cindy" agentId={agent.id} title={`${agent.displayName}'s Lounge`} summaryUnread={2} summaryMentioned={false}
+            <AgentLoungeRow channelId="lounge-cindy" agentId={agent.id} title={`${agent.displayName}'s Lounge`} summaryUnread={2} summaryMentioned={false} listedByServer member={false}
               activityMuted={false} selected={false} className={sidebarItemClass(false, false)} onSelect={ignore} onContextMenu={ignore}
               makeLongPress={noLongPress} browserInUse={MUTED} />
           </Row>

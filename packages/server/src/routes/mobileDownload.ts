@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { getAppUrl } from "../config/appUrl";
+import { refuse } from "../lib/refusal";
 
 /**
  * Public redirect to the current mobile build.
@@ -306,14 +307,14 @@ mobileDownloadRouter.get("/", async (req, res) => {
       res.redirect(302, result.downloadUrl);
       return;
     case "no_active_release":
-      res.status(404).json({ error: "No build available yet", code: "no_active_release" });
+      refuse(res, 404, { code: "no_active_release", error: "No build available yet" });
       return;
     case "no_installable_build":
       // A release exists but carries no directly installable artifact (e.g.
       // store-only AAB). Distinct from an empty channel and from a
       // misconfiguration: the user-facing read is "nothing to install yet".
       console.warn("[mobile-download] active release has no installable artifact", { platform, detail: result.detail });
-      res.status(404).json({ error: "No installable build available yet", code: "no_installable_build" });
+      refuse(res, 404, { code: "no_installable_build", error: "No installable build available yet" });
       return;
     case "not_configured":
       console.error("[mobile-download] upstream configuration problem", { platform, detail: result.detail });

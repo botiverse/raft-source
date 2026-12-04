@@ -92,7 +92,8 @@ test("failed reminder log read never checks or acknowledges local Inbox", async 
   await assert.rejects(
     async () => { await Promise.resolve(reminderLogCommand.handler(ctx, { id: reminderId })); },
     (error: unknown) => {
-      assert.equal((error as { code?: string }).code, "LOG_FAILED");
+      assert.equal((error as { code?: string }).code, undefined);
+      assert.equal((error as { message?: string }).message, "Reminder not found");
       return true;
     },
   );

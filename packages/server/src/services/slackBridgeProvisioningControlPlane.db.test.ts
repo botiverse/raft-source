@@ -26,6 +26,7 @@ import {
   externalDeliveryOperatorDecisions,
   externalCardEditPairNotices,
   externalCardEditSyncs,
+  oauthClientInstalls,
   serverMembers,
 } from "../db/schema";
 import { refreshSlackCardEditPairNotices } from "./slackCardEditSync";
@@ -1117,4 +1118,42 @@ dbTest("card edit notices reach only the admins who can see the channel, one per
   assert.deepEqual(hidden.snapshot.rawHealth!.cardEditNotices, [], "an admin who cannot see the private channel does not get it");
   assert.ok(!JSON.stringify(hidden).includes(binding.id));
   assert.ok(!JSON.stringify(asked).includes("private card text"), "a notice never carries a card's content");
+});
+
+dbTest("connect confirms the App's current prompt text; a reconnect fills a missing confirmation and keeps an existing one (#raft-feature-flag:f5b32a84)", async ({ seed }) => {
+  const owner = await seed.human();
+  const server = await seed.server({ owner });
+  const { provider } = fakeProvider();
+  const controlPlane = createSlackBridgeProvisioningControlPlane({ db: getDb(), bootstrap: BOOTSTRAP, provider });
+  const as = () => ({ serverId: server.id, requestingUserId: owner.id, now: new Date() });
+  const install = async () => {
+    const [row] = await getDb().select().from(oauthClientInstalls).where(eq(oauthClientInstalls.serverId, server.id));
+    return row;
+  };
+
+  await controlPlane.connect(as());
+  const first = await install();
+  assert.ok(first.confirmedTextRevisionId, "a new install confirms the current text");
+  assert.equal(first.textConfirmedByUserId, owner.id);
+  assert.ok(first.textConfirmedAt);
+
+  // A row written before this fix (no confirmation): a reconnect fills it.
+  await getDb().update(oauthClientInstalls).set({ confirmedTextRevisionId: null, textConfirmedByUserId: null, textConfirmedAt: null })
+    .where(eq(oauthClientInstalls.id, first.id));
+  await controlPlane.connect(as());
+  const filled = await install();
+  assert.equal(filled.id, first.id);
+  assert.equal(filled.confirmedTextRevisionId, first.confirmedTextRevisionId);
+  assert.equal(filled.textConfirmedByUserId, owner.id);
+  assert.ok(filled.textConfirmedAt);
+
+  // An existing confirmation stays as it was: a reconnect confirms nothing on the admin's behalf.
+  const earlier = new Date("2026-01-01T00:00:00Z");
+  await getDb().update(oauthClientInstalls).set({ textConfirmedByUserId: null, textConfirmedAt: earlier })
+    .where(eq(oauthClientInstalls.id, first.id));
+  await controlPlane.connect(as());
+  const kept = await install();
+  assert.equal(kept.confirmedTextRevisionId, first.confirmedTextRevisionId);
+  assert.equal(kept.textConfirmedByUserId, null);
+  assert.equal(kept.textConfirmedAt?.toISOString(), earlier.toISOString());
 });

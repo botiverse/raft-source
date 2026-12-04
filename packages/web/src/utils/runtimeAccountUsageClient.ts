@@ -88,18 +88,31 @@ function requestKey(serverId: string, machineId: string, provider: RuntimeAccoun
   return `${serverId}\0${machineId}\0${provider}`;
 }
 
+export interface RuntimeAccountUsageCacheChange {
+  serverId: string;
+  machineId: string;
+  provider: RuntimeAccountUsageProvider;
+  value: RuntimeAccountUsageReadResult;
+}
+
 export class RuntimeAccountUsageClient {
   private readonly cache = new Map<string, { value: RuntimeAccountUsageReadResult; expiresAt: number }>();
   private readonly reads = new Map<string, Promise<RuntimeAccountUsageReadResult>>();
   private readonly refreshes = new Map<string, Promise<RuntimeAccountUsageRefreshResult>>();
   private readonly refreshStartedAt = new Map<string, number>();
-  private readonly listeners = new Set<() => void>();
+  private readonly listeners = new Set<(change: RuntimeAccountUsageCacheChange) => void>();
 
   constructor(
     private readonly getJson: GetJson,
     private readonly postJson: PostJson,
     private readonly now: () => number = Date.now,
   ) {}
+
+  /** Synchronously returns a non-expired cached read, or null when absent/stale. */
+  peek(serverId: string, machineId: string, provider: RuntimeAccountUsageProvider): RuntimeAccountUsageReadResult | null {
+    const cached = this.cache.get(requestKey(serverId, machineId, provider));
+    return cached && cached.expiresAt > this.now() ? cached.value : null;
+  }
 
   read(serverId: string, machineId: string, provider: RuntimeAccountUsageProvider): Promise<RuntimeAccountUsageReadResult> {
     const key = requestKey(serverId, machineId, provider);
@@ -110,7 +123,7 @@ export class RuntimeAccountUsageClient {
     const url = `/servers/${serverId}/machines/${machineId}/runtime-account-usage/${provider}`;
     const request = this.getJson(url).then((answer) => {
       const value = readResultOf(answer);
-      this.store(key, value);
+      this.store(serverId, machineId, provider, value);
       return value;
     }).finally(() => {
       if (this.reads.get(key) === request) this.reads.delete(key);
@@ -132,7 +145,14 @@ export class RuntimeAccountUsageClient {
     if (lastStartedAt !== undefined && this.now() - lastStartedAt < RUNTIME_ACCOUNT_USAGE_CLIENT_REFRESH_COOLDOWN_MS) {
       return Promise.resolve({ accepted: false, state: "cooldown" });
     }
-    this.refreshStartedAt.set(key, this.now());
+    const startedAt = this.now();
+    this.refreshStartedAt.set(key, startedAt);
+    // A refresh that brought back no reading (timed out, Computer offline,
+    // not sent, failed) gives its window back, as the server gives back its
+    // cooldown lock: Retry right after it asks again (#587 site 6).
+    const giveWindowBack = () => {
+      if (this.refreshStartedAt.get(key) === startedAt) this.refreshStartedAt.delete(key);
+    };
     const url = `/servers/${serverId}/machines/${machineId}/runtime-account-usage/${provider}/refresh`;
     const request = this.postJson(url, { reason }).then((reply) => {
       const result = withValidSnapshot(reply);
@@ -140,9 +160,13 @@ export class RuntimeAccountUsageClient {
       // `fresh` result carries the snapshot itself. Write it in the read-path
       // shape so the chip can render it in place and later reads reuse it.
       if (result.state === "fresh" && result.snapshot) {
-        this.store(key, { state: "fresh", snapshot: result.snapshot });
+        this.store(serverId, machineId, provider, { state: "fresh", snapshot: result.snapshot });
       }
+      if (result.state === "timeout" || result.state === "computer_offline") giveWindowBack();
       return result;
+    }, (error: unknown) => {
+      giveWindowBack();
+      throw error;
     }).finally(() => {
       if (this.refreshes.get(key) === request) this.refreshes.delete(key);
     });
@@ -150,39 +174,28 @@ export class RuntimeAccountUsageClient {
     return request;
   }
 
-  /** Milliseconds left before another refresh is allowed for this subject
-   *  (0 when the window is open). Drives the chip's disabled + countdown state
-   *  so a refused click is explained before it happens (task #704). */
-  refreshCooldownRemainingMs(
-    serverId: string,
-    machineId: string,
-    provider: RuntimeAccountUsageProvider,
-  ): number {
-    const lastStartedAt = this.refreshStartedAt.get(requestKey(serverId, machineId, provider));
-    if (lastStartedAt === undefined) return 0;
-    return Math.max(0, RUNTIME_ACCOUNT_USAGE_CLIENT_REFRESH_COOLDOWN_MS - (this.now() - lastStartedAt));
-  }
-
   /**
    * Calls `listener` whenever a read result lands in the cache (a read from
    * the server, or a manual refresh's snapshot), so a view drawn from cached
    * reads (the rack's usage meters) follows what a usage card just fetched.
    */
-  subscribe(listener: () => void): () => void {
+  subscribe(listener: (change: RuntimeAccountUsageCacheChange) => void): () => void {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
     };
   }
 
-  private store(key: string, value: RuntimeAccountUsageReadResult): void {
+  private store(serverId: string, machineId: string, provider: RuntimeAccountUsageProvider, value: RuntimeAccountUsageReadResult): void {
+    const key = requestKey(serverId, machineId, provider);
     this.cache.set(key, { value, expiresAt: this.now() + RUNTIME_ACCOUNT_USAGE_CLIENT_CACHE_MS });
-    for (const listener of this.listeners) listener();
+    const change: RuntimeAccountUsageCacheChange = { serverId, machineId, provider, value };
+    for (const listener of this.listeners) listener(change);
   }
 
   /** Puts a snapshot the Computer just read (after a limit reset) into the read cache, as a manual refresh does. */
   storeSnapshot(serverId: string, machineId: string, provider: RuntimeAccountUsageProvider, snapshot: RuntimeAccountUsageSnapshot): void {
-    this.store(requestKey(serverId, machineId, provider), { state: "fresh", snapshot });
+    this.store(serverId, machineId, provider, { state: "fresh", snapshot });
   }
 
   invalidate(serverId: string, machineId: string, provider: RuntimeAccountUsageProvider): void {

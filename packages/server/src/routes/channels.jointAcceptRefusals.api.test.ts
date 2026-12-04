@@ -3,11 +3,16 @@ import { createApiTest } from "../test/integration/apiTest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { vi } from "vitest";
+import { and, eq } from "drizzle-orm";
+import { getDb } from "../db/index";
+import { jointChannelInvites, jointChannelServers, servers } from "../db/schema";
+import { seedBoundGuest } from "../test/guestFixture";
+import { capturePaywallHits } from "../test/integration/paywallHits";
 
 import * as channelService from "../services/channelService";
 import { addHuman, archiveChannel, createChannel, unarchiveChannel } from "../services/channelService";
 import { addMember } from "../services/serverService";
-import { createServer, headers, seedUser } from "./channels.api.fixtures";
+import { createServer, headers, seedUser, fetchWithRetiredJointEntry } from "./channels.api.fixtures";
 
 // Accepting a joint invite answers nothing that tells the accepter more than
 // "this invite can't be accepted": a name an archived channel they can't see
@@ -17,10 +22,14 @@ import { createServer, headers, seedUser } from "./channels.api.fixtures";
 
 const test = createApiTest();
 
+async function jointInviteStatus(inviteId: string) {
+  return (await getDb().select({ status: jointChannelInvites.status }).from(jointChannelInvites).where(eq(jointChannelInvites.id, inviteId)))[0]?.status;
+}
+
 type Answer = { status: number; text: string };
 
 async function post(baseUrl: string, path: string, token: string, serverId: string, body?: unknown): Promise<Answer> {
-  const res = await fetch(`${baseUrl}/api/channels${path}`, {
+  const res = await fetchWithRetiredJointEntry(`${baseUrl}/api/channels${path}`, {
     method: "POST",
     headers: headers(token, serverId),
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -97,4 +106,41 @@ test("every not-found below accept and accept-many is the one invite-not-found a
     assert.deepEqual(await acceptMany(), reference, `accept-many on "${message}"`);
   }
   vi.restoreAllMocks();
+});
+
+test("JOINT_HOST: a Free host already in an external channel refuses a pending joint invite's accept (one and many) with free_external_limit on the host side, a paywall hit for a member of it", async ({ app }) => {
+  // The host's owner administers the invited server too: the refusal is their own server's limit.
+  const hostOwner = await seedUser("joint-accept-host-limit@slock.test", "joint-accept-host-limit");
+  const hostServer = await createServer("Joint Accept Host Limit", "joint-accept-host-limit", hostOwner.id);
+  const targetServer = await createServer("Joint Accept Host Limit Target", "joint-accept-host-limit-target", hostOwner.id);
+  await getDb().update(servers).set({ plan: "free" }).where(eq(servers.id, hostServer.id));
+  // Its one Free external channel: a Guest's channel.
+  const guest = await seedUser("joint-accept-host-limit-guest@slock.test", "joint-accept-host-limit-guest");
+  await seedBoundGuest({ serverId: hostServer.id, userId: guest.id });
+  // A joint invite sent before joint invites were retired, still pending.
+  const made = await channelService.createJointChannel({ hostServerId: hostServer.id, createdByUserId: hostOwner.id, name: "second-shared",
+    targetServerSlug: targetServer.slug, invitedPeople: [`@${hostOwner.name}`] });
+  const inviteId = made.invites[0]!.id;
+  const token = await tokenForHuman(hostOwner.email);
+  const paywall = capturePaywallHits(app);
+
+  const answers = {
+    one: await post(app.baseUrl, `/joint-invites/${inviteId}/accept`, token, targetServer.id),
+    many: await post(app.baseUrl, "/joint-invites/accept-many", token, targetServer.id, { inviteIds: [inviteId] }),
+  };
+  for (const route of ["one", "many"] as const) {
+    assert.equal(answers[route].status, 409, `${route}: ${answers[route].text}`);
+    const body = JSON.parse(answers[route].text) as { code?: string; limitSide?: string; limitServerId?: string };
+    assert.deepEqual({ code: body.code, side: body.limitSide, server: body.limitServerId },
+      { code: "free_external_limit", side: "host", server: hostServer.id }, route);
+  }
+  // One row: the second refusal of the same gate for the same person is deduplicated (recordPaywallHit).
+  await paywall.expect(1, "the refused accepts");
+  assert.deepEqual(paywall.hits().map((hit) => ({ gate: hit.properties.gate, limitSide: hit.properties.limit_side, serverId: hit.serverId })), [
+    { gate: "external_channel_free_limit", limitSide: "host", serverId: hostServer.id },
+  ]);
+  const connected = await getDb().select().from(jointChannelServers)
+    .where(and(eq(jointChannelServers.jointChannelId, made.jointChannel.id), eq(jointChannelServers.serverId, targetServer.id)));
+  assert.deepEqual(connected, [], "nothing connected");
+  assert.equal(await jointInviteStatus(inviteId), "pending");
 });

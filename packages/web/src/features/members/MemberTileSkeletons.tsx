@@ -24,7 +24,7 @@ export function AfterSkeletonDelay({ children }: { children: ReactNode }) {
  */
 export function MemberTileSkeletons({ count }: { count: number }) {
   return Array.from({ length: count }, (_, index) => (
-    <Card key={index} className={`${MEMBER_TILE_MIN_H} flex-row items-center gap-3 px-4 py-3 pointer-coarse:py-2`} aria-hidden>
+    <Card key={index} className={`${MEMBER_TILE_MIN_H} flex-row items-center gap-3 px-4 py-list-row-inset pointer-fine:py-3`} aria-hidden>
       <Skeleton variant="block" className="size-[35px] shrink-0" />
       {/* The name's body line. */}
       <span className="flex h-lh flex-1 items-center text-body"><Skeleton variant="line" className="w-28" /></span>

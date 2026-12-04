@@ -10,10 +10,12 @@ import {
   type EmailDelivery,
   parseAppReviewNotificationRecipients,
   renderAppReviewRequestEmailHtml,
+  renderAppAdminReviewDigestEmail,
   renderDeviceLoginEmailHtml,
   renderAccountDeletionEmail,
   renderSubscriptionEndingAfterDeletionEmail,
   renderExternalChannelInviteEmailHtml,
+  externalChannelInviteSubject,
   renderExternalConnectResultEmailHtml,
   renderInviteEmailHtml,
   renderJointChannelInviteEmailHtml,
@@ -73,6 +75,10 @@ function renderAllTemplates(): string[] {
       inviteId: "joint-invite-id",
     }),
     renderMobileAppDownloadEmailHtml(undefined, MOBILE_APP_UNSUBSCRIBE_URL),
+    renderAppAdminReviewDigestEmail({
+      queues: [{ queue: "publish", count: 2, oldestAt: new Date("2026-11-26T06:00:00Z") }],
+      countedAt: new Date("2026-11-26T09:00:00Z"),
+    }).html,
   ];
 }
 
@@ -550,6 +556,19 @@ test("the external channel invite email says both ways in, and both invite email
   const server = renderInviteEmailHtml("Ada Lin", "Acme", "invite-token");
   assert.match(server, />Accept invite</);
   for (const html of [external, server]) assert.doesNotMatch(html, />Accept Invite</);
+});
+
+test("a host member's external channel invite email says they are in the channel already, then offers connecting their server; never joining", () => {
+  const input = { inviterName: "Ada <i>", channelName: "launch", serverName: "Acme <b>", token: "t", expiresInDays: 14, sentToHostMember: true };
+  const html = renderExternalChannelInviteEmailHtml(input);
+  assert.match(html, /You're in <strong>#launch<\/strong> in <strong>Acme &lt;b&gt;<\/strong>\.<\/p>/);
+  assert.doesNotMatch(html, /added you|Ada/i, "never who added them (also sent to members who were in it)");
+  assert.match(html, /If your team uses Raft too, you can connect your server to bring in your teammates and agents\./);
+  assert.match(html, />Connect a server</);
+  assert.ok(html.indexOf("You're in <strong>") < html.indexOf("If your team uses"), "in the channel first, connecting second");
+  assert.doesNotMatch(html, /as a guest|invited you to|Accept invite/);
+  assert.equal(externalChannelInviteSubject(input), "You're in #launch in Acme <b>: connect your server on Raft");
+  assert.equal(externalChannelInviteSubject({ ...input, sentToHostMember: false }), "Ada <i> invited you to #launch in Acme <b> on Raft");
 });
 
 test("connect result emails: canceled in American spelling, and a failed connect offers another way in", () => {

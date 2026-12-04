@@ -46,6 +46,7 @@ import {
   claimAgentMigrationCancellationCleanup,
   completeAgentMigrationResumableUpload,
   completeAgentMigrationAutoStart,
+  isAutoStartFailedAfterArrival,
   createAgentMigrationLifecycleEvent,
   evaluateAgentMigrationTransferLeaseReady,
   getActiveAgentMigration,
@@ -2249,6 +2250,69 @@ test("auto-start reconciler terminalizes when deadline expires even before max a
   assert.ok(terminal);
   assert.equal(terminal.action, "terminal");
   assert.equal(terminal.migration.state, "failed");
+});
+
+test("an explicit start settles an arrived migration whose auto-start retries ran out", async ({ db }) => {
+
+  const { targetMachine, agent, migration } = await seedAutoStartFailedMigration();
+  await getDb().update(agentMigrations)
+    .set({ autoStartRetryAttempts: AGENT_MIGRATION_AUTO_START_MAX_RETRY_ATTEMPTS })
+    .where(eq(agentMigrations.id, migration.id));
+  const terminal = await claimAgentMigrationAutoStartRemediation({
+    workerId: "server-exhausted",
+    now: new Date("2026-07-05T14:05:00.000Z"),
+  });
+  assert.ok(terminal);
+  assert.equal(terminal.migration.state, "failed");
+  assert.equal(isAutoStartFailedAfterArrival(terminal.migration), true);
+
+  const completeInput = {
+    migrationId: migration.id,
+    agentId: agent.id,
+    targetMachineId: targetMachine.id,
+    now: new Date("2026-07-06T09:00:00.000Z"),
+  };
+  // Without the flag a failed row stays failed (the remediation worker and the arrival route never pass it).
+  await assert.rejects(() => completeAgentMigrationAutoStart(completeInput), /MIGRATION_NOT_STARTING/);
+
+  const completed = await completeAgentMigrationAutoStart({ ...completeInput, settleFailedAutoStart: true });
+  assert.equal(completed.state, "completed");
+  assert.equal(completed.failureReason, null);
+  assert.equal(completed.revision, terminal.migration.revision + 1);
+  assert.equal(completed.autoStartFailureStage, terminal.migration.autoStartFailureStage);
+  assert.equal(completed.autoStartFailureCode, terminal.migration.autoStartFailureCode);
+  assert.equal(isAutoStartFailedAfterArrival(completed), false);
+});
+
+test("an explicit start leaves an auto-start-failed migration alone once a newer migration exists", async ({ db }) => {
+
+  const { sourceMachine, targetMachine, agent, migration } = await seedAutoStartFailedMigration();
+  await getDb().update(agentMigrations)
+    .set({ autoStartRetryAttempts: AGENT_MIGRATION_AUTO_START_MAX_RETRY_ATTEMPTS })
+    .where(eq(agentMigrations.id, migration.id));
+  const terminal = await claimAgentMigrationAutoStartRemediation({
+    workerId: "server-exhausted",
+    now: new Date("2026-07-05T14:05:00.000Z"),
+  });
+  assert.equal(terminal?.migration.state, "failed");
+  await beginTestAgentMigration({
+    agentId: agent.id,
+    targetMachineId: sourceMachine.id,
+    now: new Date("2026-07-06T08:00:00.000Z"),
+  });
+
+  await assert.rejects(
+    () => completeAgentMigrationAutoStart({
+      migrationId: migration.id,
+      agentId: agent.id,
+      targetMachineId: targetMachine.id,
+      settleFailedAutoStart: true,
+      now: new Date("2026-07-06T09:00:00.000Z"),
+    }),
+    /MIGRATION_SUPERSEDED/,
+  );
+  const [after] = await getDb().select().from(agentMigrations).where(eq(agentMigrations.id, migration.id));
+  assert.equal(after?.state, "failed");
 });
 
 test("stale post-arrival auto-start dispatch is reclaimable exactly once", async ({ db }) => {

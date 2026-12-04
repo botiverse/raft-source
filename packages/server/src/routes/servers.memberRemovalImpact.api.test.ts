@@ -11,9 +11,9 @@ import { signInForTest } from "../test/integration/credentials";
 import { seedBoundGuest } from "../test/guestFixture";
 
 // GET /servers/:id/members/:memberId/removal-impact: what removing a member, or
-// leaving, takes offline (the Computers removeMemberInTransaction revokes and
-// the agents on them), for the remove-member and leave dialogs. Anyone the
-// remove route refuses gets that same answer.
+// leaving, involves (the Computers they are the Attached by of, which block it
+// until handed over or deleted, and the agents on them), for the remove-member
+// and leave dialogs. Anyone the remove route refuses gets that same answer.
 
 const test = createApiTest();
 
@@ -27,13 +27,17 @@ async function call(baseUrl: string, token: string, method: string, path: string
 }
 
 async function attachComputer(serverId: string, userId: string, name: string, extra: Partial<typeof computers.$inferInsert> = {}) {
+  return (await attachComputerRow(serverId, userId, name, extra)).machineId;
+}
+
+async function attachComputerRow(serverId: string, userId: string, name: string, extra: Partial<typeof computers.$inferInsert> = {}) {
   const { machine } = await registerMachine(serverId, userId, name);
   const material = await generateComputerApiKeyMaterial();
-  await getDb().insert(computers).values({
+  const [row] = await getDb().insert(computers).values({
     serverId, name, apiKeyHash: material.apiKeyHash, apiKeyPrefix: material.apiKeyPrefix, apiKeyHmac: material.apiKeyHmac,
     attachedByUserId: userId, machineId: machine.id, ...extra,
-  });
-  return machine.id;
+  }).returning({ id: computers.id });
+  return { computerId: row!.id, machineId: machine.id };
 }
 
 async function bindAgent(serverId: string, machineId: string, name: string, creator: { type: "user" | "agent"; id: string }, set: Partial<typeof agents.$inferInsert> = {}) {
@@ -45,7 +49,7 @@ async function bindAgent(serverId: string, machineId: string, name: string, crea
 const impactPath = (serverId: string, memberId: string) => `/api/servers/${serverId}/members/${memberId}/removal-impact`;
 const removePath = (serverId: string, memberId: string) => `/api/servers/${serverId}/members/${memberId}`;
 
-test("an admin sees what removing a member takes offline; the member sees the same about leaving", async ({ app, seed }) => {
+test("an admin sees what removing a member involves; the member sees the same about leaving", async ({ app, seed }) => {
   const owner = await seed.human();
   const person = await seed.human();
   const colleague = await seed.human();
@@ -54,8 +58,10 @@ test("an admin sees what removing a member takes offline; the member sees the sa
   const other = await seed.server({ owner, members: [person] });
   await getDb().insert(serverMembers).values({ serverId: server.id, userId: admin.id, role: "admin" });
 
-  const laptop = await attachComputer(server.id, person.id, "zeta-laptop");
-  const box = await attachComputer(server.id, person.id, "alpha-box");
+  const laptopRow = await attachComputerRow(server.id, person.id, "zeta-laptop");
+  const boxRow = await attachComputerRow(server.id, person.id, "alpha-box");
+  const laptop = laptopRow.machineId;
+  const box = boxRow.machineId;
   await bindAgent(server.id, laptop, "own-agent", { type: "user", id: person.id });
   await bindAgent(server.id, laptop, "colleague-agent", { type: "user", id: colleague.id });
   const parent = await bindAgent(server.id, box, "colleague-parent", { type: "user", id: colleague.id });
@@ -74,7 +80,15 @@ test("an admin sees what removing a member takes offline; the member sees the sa
   const colleagues = await attachComputer(server.id, colleague.id, "colleague-pc");
   await bindAgent(server.id, colleagues, "on-colleague-pc", { type: "user", id: person.id });
 
-  const expected = { computers: 2, agents: 4, othersAgents: 3, computerNames: ["alpha-box", "zeta-laptop"] };
+  const expected = {
+    computers: 2, agents: 4, othersAgents: 3, computerNames: ["alpha-box", "zeta-laptop"],
+    blocking: true,
+    attachedComputers: [
+      { id: boxRow.computerId, machineId: box, name: "alpha-box", agentCount: 2, othersAgentCount: 2 },
+      { id: laptopRow.computerId, machineId: laptop, name: "zeta-laptop", agentCount: 2, othersAgentCount: 1 },
+    ],
+    handedOverComputers: [],
+  };
   const asAdmin = await call(app.baseUrl, (await signInForTest(admin.id)).token, "GET", impactPath(server.id, person.id));
   assert.equal(asAdmin.status, 200, JSON.stringify(asAdmin.body));
   assert.deepEqual(asAdmin.body, expected);
@@ -94,10 +108,20 @@ test("names at most three Computers, by name; nothing attached reads as zero", a
   const { token } = await signInForTest(owner.id);
 
   const many = await call(app.baseUrl, token, "GET", impactPath(server.id, person.id));
-  assert.deepEqual(many.body, { computers: 4, agents: 0, othersAgents: 0, computerNames: ["a", "b", "c"] });
+  const body = many.body as { computerNames: string[]; blocking: boolean; attachedComputers: Array<{ name: string }> };
+  assert.deepEqual(
+    { computerNames: body.computerNames, blocking: body.blocking, listed: body.attachedComputers.map((computer) => computer.name) },
+    { computerNames: ["a", "b", "c"], blocking: true, listed: ["a", "b", "c", "d"] },
+    "every attached Computer is listed; three are named",
+  );
   const none = await call(app.baseUrl, token, "GET", impactPath(server.id, idle.id));
   assert.equal(none.status, 200);
-  assert.deepEqual(none.body, { computers: 0, agents: 0, othersAgents: 0, computerNames: [] });
+  assert.deepEqual(none.body, { computers: 0, agents: 0, othersAgents: 0, computerNames: [], blocking: false, attachedComputers: [], handedOverComputers: [] });
+
+  // A legacy machine they registered counts as going offline, but does not block.
+  await registerMachine(server.id, idle.id, "legacy-box");
+  const legacy = await call(app.baseUrl, token, "GET", impactPath(server.id, idle.id));
+  assert.deepEqual(legacy.body, { computers: 1, agents: 0, othersAgents: 0, computerNames: ["legacy-box"], blocking: false, attachedComputers: [], handedOverComputers: [] });
 });
 
 test("whoever the remove route refuses gets that same refusal", async ({ app, seed }) => {

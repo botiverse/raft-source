@@ -210,15 +210,21 @@ test("create uses the existing private submission endpoint and then opens its ti
 });
 
 test("transport exposes only the SDK closed error vocabulary", () => {
-  for (const [code, expected] of [
-    ["feedback_comment_conflict", "conflict"],
-    ["feedback_not_found", "not_found"],
-    ["feedback_rate_limited", "rate_limited"],
-    ["feedback_attachment_type_invalid", "invalid"],
+  // By status (refusal P3 B4: the codes only named the kind), with the code or in the old shape without one.
+  for (const [status, code, expected] of [
+    [409, "feedback_comment_conflict", "conflict"],
+    [404, "feedback_not_found", "not_found"],
+    [429, "feedback_rate_limited", "rate_limited"],
+    [400, "feedback_attachment_type_invalid", "invalid"],
+    [413, "feedback_attachment_too_large", "invalid"],
+    [403, "forbidden", "unauthorized"],
+    [503, "feedback_unavailable", "unavailable"],
   ] as const) {
-    const error = feedbackTransportError({ response: { data: { code } } });
-    assert.ok(error instanceof FeedbackTransportError);
-    assert.equal(error.code, expected);
+    for (const data of [{ code, error: "A sentence for the person." }, { error: code }]) {
+      const error = feedbackTransportError({ response: { status, data } });
+      assert.ok(error instanceof FeedbackTransportError);
+      assert.equal(error.code, expected);
+    }
   }
 });
 

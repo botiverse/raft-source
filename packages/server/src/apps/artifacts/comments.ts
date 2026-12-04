@@ -62,8 +62,10 @@ import {
   type AgentApiArtifactParams,
   type AgentApiArtifactSubscriptionResponse,
   type ArtifactCommentImage,
+  type ArtifactCommentPlace,
 } from "@botiverse/raft-shared";
 import { actorsByHandle } from "../../platform/actors";
+import type { AppTopicFollowAnswer, AppTopicFollowInput } from "../../platform/apps";
 import { jointServersOf, jointViewersOf } from "../../platform/visibility";
 import { getDb, type DatabaseExecutor } from "../../platform/db";
 import {
@@ -87,6 +89,7 @@ import {
   fail,
   fileNotFound,
   imageCountOf,
+  placeOf,
   imageNotClaimable,
   invalidPath,
   json,
@@ -98,6 +101,7 @@ import {
   readableVersion,
   readPositionOf,
   resolveVisibleItem,
+  resolveVisibleItemById,
   shownInFull,
   shownThrough,
   keepsOwnStateOn,
@@ -109,12 +113,12 @@ import {
   viewActor,
 } from "./apiCommon";
 import { announceObjectEvents } from "../../platform/activity";
-import { announceArtifactChanged } from "./live";
+import { announceArtifactChanged, clearArtifactAuthorWorking } from "./live";
 import { followerRecipients, recordArtifactEvent } from "./events";
 import { actorsWhoCanViewArtifact } from "./visibility";
 import { claimCommentImages, commentImagesPart } from "./commentImages";
 import { changeResolution, noteVersionFor, reopenThreadsOf, resolvableThread } from "./resolutions";
-import { autoSubscribe, dropPendingNotice, followersOf, noticeComment, sendQueued, type NotifiedAgent, type QueuedNotice } from "./notices";
+import { ARTIFACT_FOLLOWER_NOTICE_KEY, autoSubscribe, dropPendingNotice, followersOf, noticeComment, sendQueued, type NotifiedAgent, type QueuedNotice } from "./notices";
 import {
   artifactComments,
   artifactItems,
@@ -300,6 +304,54 @@ export async function resolveMentions(agent: ArtifactAgent, item: ArtifactItemRo
 }
 
 /**
+ * Auto-subscribe mentioned users who can see `item` now (standing in its server
+ * and seeing `item`, or in another participating server of its joint channel),
+ * skipping the author and anyone who cannot see `item` (Warden, #16338).
+ * When newly subscribed, advances their read position to `beforePosition`
+ * (just before the mentioning comment/review/edit) so the mention itself stays
+ * unread without turning prior history unread (Tenny, #16338).
+ */
+export async function autoSubscribeMentionedUsers(
+  tx: DatabaseExecutor,
+  item: ArtifactItemRow,
+  candidates: readonly ArtifactActorRef[],
+  author: ArtifactActorRef,
+  beforePosition: number,
+): Promise<void> {
+  const uniqueIds = [...new Set(
+    candidates
+      .filter((actor) => actor.type === "user" && !(author.type === "user" && author.id === actor.id))
+      .map((actor) => actor.id),
+  )];
+  if (uniqueIds.length === 0) return;
+  const users = uniqueIds.map((id) => ({ type: "user" as const, id }));
+  const inServer = await actorsWhoCanViewArtifact(
+    users.map((actor) => ({ ...actor, serverId: item.serverId })),
+    item,
+    { requireStanding: true },
+  );
+  const left = users.filter((_, index) => !inServer[index]);
+  const jointPeers = left.length === 0 || item.homeKind !== "conversation"
+    ? new Set<string>()
+    : new Set((await jointViewersOf({
+      id: item.id,
+      serverId: item.serverId,
+      homeKind: item.homeKind,
+      homeChannelId: item.homeChannelId,
+      author: { type: item.createdByType, id: item.createdById },
+    }, left, WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY)).keys());
+  for (let i = 0; i < users.length; i += 1) {
+    const user = users[i]!;
+    if (inServer[i] || jointPeers.has(`user:${user.id}`)) {
+      const newlySubscribed = await autoSubscribe(tx, item.id, user, "followed");
+      if (newlySubscribed && beforePosition > 0) {
+        await advanceReadPosition(user, item.id, beforePosition, tx);
+      }
+    }
+  }
+}
+
+/**
  * Step 2 of a comment, short of its version: text or images, the body's
  * length, the anchor's size, the path, `replyTo` a live comment of this
  * Artifact (whose file and place a reply without `path` takes), an anchor
@@ -309,7 +361,7 @@ export async function resolveMentions(agent: ArtifactAgent, item: ArtifactItemRo
 export async function checkCommentFields(
   item: ArtifactItemRow,
   fields: { body?: string; path?: string; anchor?: ArtifactCommentAnchor; replyTo?: string; images?: readonly string[] },
-): Promise<{ text: string; path: string | null; anchor: ArtifactCommentAnchor | null; images: readonly string[] }> {
+): Promise<{ text: string; path: string | null; anchor: ArtifactCommentAnchor | null; place: ArtifactCommentPlace | null; images: readonly string[] }> {
   const text = (fields.body ?? "").trim();
   const images = fields.images ?? [];
   // What the contract refused before images: a comment of nothing.
@@ -335,6 +387,8 @@ export async function checkCommentFields(
   if (fields.path !== undefined && !isWellFormedArtifactFilePath(fields.path)) throw new ArtifactApiFailure(invalidPath(fields.path));
   let path = fields.path ?? null;
   let anchor: ArtifactCommentAnchor | null = sentAnchor ?? null;
+  // An agent tells no page it was at (Porthole P155 is the web's): a reply has its thread's.
+  let place: ArtifactCommentPlace | null = null;
   if (fields.replyTo !== undefined) {
     const [parent] = await getDb().select().from(artifactComments)
       .where(and(liveComment(item.id), eq(artifactComments.id, fields.replyTo))).limit(1);
@@ -343,12 +397,13 @@ export async function checkCommentFields(
     if (fields.path === undefined) {
       path = parent!.path;
       anchor = sentAnchor ?? parent!.anchor ?? null;
+      place = parent!.place ?? null;
     }
   }
   if (anchor !== null && path === null) {
     refuse(400, { code: "ANCHOR_WITHOUT_PATH", error: "An anchor is a place in one file, so it needs that file's path: pass the path of the file the anchor is in, or leave the anchor out." });
   }
-  return { text, path, anchor, images };
+  return { text, path, anchor, place, images };
 }
 
 /** The version has the file a comment is on (none: on the whole Artifact), else 404 FILE_NOT_FOUND. */
@@ -392,6 +447,8 @@ export async function insertComment(tx: DatabaseExecutor, input: {
   version: ArtifactVersionRow;
   path: string | null;
   anchor: ArtifactCommentAnchor | null;
+  /** Where in the page its writer was (Porthole P155), as kept (readArtifactCommentPlace); null: none known. */
+  place: ArtifactCommentPlace | null;
   replyTo: string | null;
   body: string;
   /** Who the body mentions, as stored; `mentionedAgents` are the agents among them to tell (not the author). */
@@ -411,6 +468,7 @@ export async function insertComment(tx: DatabaseExecutor, input: {
     versionId: version.id,
     path: input.path,
     anchor: input.anchor,
+    place: input.place,
     replyTo: input.replyTo,
     authorType: author.type,
     authorId: author.id,
@@ -440,6 +498,7 @@ export async function insertComment(tx: DatabaseExecutor, input: {
     ],
   });
   const newlySubscribed = await autoSubscribe(tx, locked.id, author, "commented");
+  await autoSubscribeMentionedUsers(tx, locked, input.mentions, author, locked.lastPosition);
   const noticed = await noticeComment({ executor: tx, outbox: input.outbox, item: updated!, comment: comment!, mentioned: input.mentionedAgents, now, following, ...(input.quiet ? { quiet: input.quiet } : {}) });
   return { kind: "written", comment: comment!, version, newlySubscribed, eventId: event.id, ...noticed };
 }
@@ -450,42 +509,92 @@ export async function insertComment(tx: DatabaseExecutor, input: {
  * transaction: what is unread while following counts from when they started
  * (decision of 2026-10-26), so following never turns its whole history
  * unread. Their read position moves to the Artifact's last position, never
- * back, and core's Activity row with it (advanceReadPosition).
+ * back, and core's Activity row with it (advanceReadPosition). Answers
+ * whether the actor was not already following.
  */
-export async function follow(itemId: string, actor: ArtifactActorRef): Promise<void> {
-  await getDb().transaction(async (tx) => {
+export async function follow(itemId: string, actor: ArtifactActorRef): Promise<boolean> {
+  return getDb().transaction(async (tx) => {
     const [before] = await tx.select({ unsubscribedAt: artifactSubscriptions.unsubscribedAt }).from(artifactSubscriptions).where(and(
       eq(artifactSubscriptions.itemId, itemId),
       eq(artifactSubscriptions.actorType, actor.type),
       eq(artifactSubscriptions.actorId, actor.id),
     )).limit(1);
+    const wasFollowing = before !== undefined && before.unsubscribedAt === null;
     await tx.insert(artifactSubscriptions)
       .values({ itemId, actorType: actor.type, actorId: actor.id, reason: "followed" })
       .onConflictDoUpdate({
         target: [artifactSubscriptions.itemId, artifactSubscriptions.actorType, artifactSubscriptions.actorId],
         set: { unsubscribedAt: null },
       });
-    if (actor.type !== "user" || (before && before.unsubscribedAt === null)) return;
-    const [item] = await tx.select({ lastPosition: artifactItems.lastPosition }).from(artifactItems).where(eq(artifactItems.id, itemId)).limit(1);
-    if (item) await advanceReadPosition(actor, itemId, item.lastPosition, tx);
+    if (actor.type === "user" && !wasFollowing) {
+      const [item] = await tx.select({ lastPosition: artifactItems.lastPosition }).from(artifactItems).where(eq(artifactItems.id, itemId)).limit(1);
+      if (item) await advanceReadPosition(actor, itemId, item.lastPosition, tx);
+    }
+    return !wasFollowing;
   });
 }
 
 /**
- * Stop following, and drop what was waiting for an agent. The row stays
- * (with unsubscribed_at), so publishing or commenting doesn't follow it
- * again.
+ * Stop following, and drop follower notices waiting for an agent (its unread
+ * `following` `system.artifacts` notices in core's queue and any legacy
+ * pending_notices row; unread `@mention` notices stay). The subscription row
+ * stays (with unsubscribed_at), so publishing or commenting doesn't follow it
+ * again. Answers whether anything changed.
  */
-export async function unfollow(itemId: string, actor: ArtifactActorRef): Promise<void> {
-  await getDb().transaction(async (tx) => {
+export async function unfollow(itemId: string, actor: ArtifactActorRef, outbox?: ArtifactNoticeOutbox): Promise<boolean> {
+  const now = currentDate();
+  const { changed, pushEventId } = await getDb().transaction(async (tx) => {
+    const [before] = await tx.select({ unsubscribedAt: artifactSubscriptions.unsubscribedAt }).from(artifactSubscriptions).where(and(
+      eq(artifactSubscriptions.itemId, itemId),
+      eq(artifactSubscriptions.actorType, actor.type),
+      eq(artifactSubscriptions.actorId, actor.id),
+    )).limit(1);
+    const wasUnfollowed = before !== undefined && before.unsubscribedAt !== null;
     await tx.insert(artifactSubscriptions)
       .values({ itemId, actorType: actor.type, actorId: actor.id, reason: "followed", unsubscribedAt: sql`now()` })
       .onConflictDoUpdate({
         target: [artifactSubscriptions.itemId, artifactSubscriptions.actorType, artifactSubscriptions.actorId],
         set: { unsubscribedAt: sql`coalesce(${artifactSubscriptions.unsubscribedAt}, now())` },
       });
-    if (actor.type === "agent") await dropPendingNotice(tx, itemId, actor.id);
+    let withdrawn = 0;
+    let pushEventId: string | null = null;
+    if (actor.type === "agent") {
+      await dropPendingNotice(tx, itemId, actor.id);
+      if (outbox) {
+        const taken = await outbox.withdrawUnread(tx, { agentId: actor.id, objectRef: itemId, key: ARTIFACT_FOLLOWER_NOTICE_KEY, now });
+        withdrawn = taken.withdrawn;
+        pushEventId = taken.pushEventId;
+      }
+    }
+    return { changed: !wasUnfollowed || withdrawn > 0, pushEventId };
   });
+  if (pushEventId && outbox) await outbox.push(pushEventId);
+  return changed;
+}
+
+/**
+ * Core's `POST /inbox/app-follow` on `app:system.artifacts/<ref>` (RFC 081
+ * §15.10.5): the same follow state and visibility checks as `subscribe` and
+ * `unsubscribe`, resolved by id (`pt_…` or link short id, never a title),
+ * answering with the canonical `pt_…` `objectRef` that `inbox check` lists.
+ */
+export async function followArtifactTopicForCore(input: AppTopicFollowInput): Promise<AppTopicFollowAnswer> {
+  const { agent, objectRef, following, noticeOutbox } = input;
+  const result = await answer(async () => {
+    if (following) {
+      const item = await resolveVisibleItemById(viewActor(agent), objectRef, "write");
+      if (!(await takesPartIn(viewActor(agent), item))) return mayNotTakePart("follow it");
+      const changed = await follow(item.id, agentActor(agent));
+      return { kind: "ok" as const, objectRef: item.id, following: true, changed };
+    }
+    const item = await resolveVisibleItemById(viewActor(agent), objectRef, "read");
+    const changed = await keepsOwnStateOn(viewActor(agent), item)
+      ? await unfollow(item.id, agentActor(agent), noticeOutbox)
+      : false;
+    return { kind: "ok" as const, objectRef: item.id, following: false, changed };
+  });
+  if (result.kind === "error") return { kind: "error", status: result.status, body: result.body };
+  return result;
 }
 
 /** Whether the actor follows the Artifact now. */
@@ -519,6 +628,7 @@ export async function held(item: ArtifactItemRow, hold: CommentHold, what: "comm
         createdAt: comment.createdAt.toISOString(),
         ...excerptOf(comment.body),
         anchor: comment.anchor ?? null,
+        ...placeOf(comment),
         ...imageCountOf(comment),
       })),
       commentCount: hold.commentCount,
@@ -616,6 +726,7 @@ async function agentResolution(
         version: note!.version,
         path: root.path,
         anchor: root.anchor,
+        place: root.place,
         replyTo: root.id,
         body: note!.text,
         mentions: note!.mentions.stored,
@@ -667,7 +778,7 @@ export function createCommentOperations() {
       if (!(await takesPartIn(viewActor(agent), item))) return mayNotTakePart("comment on it");
 
       // Step 2.
-      const { text, path, anchor, images } = await checkCommentFields(item, body);
+      const { text, path, anchor, place, images } = await checkCommentFields(item, body);
       const current = await currentVersionOf(item);
       let version: ArtifactVersionRow | null = current;
       if (body.version !== undefined) {
@@ -711,6 +822,7 @@ export function createCommentOperations() {
           version: version!,
           path,
           anchor,
+          place,
           replyTo: body.replyTo ?? null,
           body: text,
           mentions: mentions.stored,
@@ -725,6 +837,9 @@ export function createCommentOperations() {
       await sendQueued(outbox, outcome.queued);
       await announceObjectEvents([outcome.eventId]);
       announceArtifactChanged(item.id, "comments");
+      if (item.createdByType === "agent" && agent.agentId === item.createdById) {
+        await clearArtifactAuthorWorking(item.id);
+      }
       const { comment } = outcome;
       const name = await namer(commentActors([comment]));
       return json<AgentApiArtifactCommentCreated>({
@@ -768,11 +883,11 @@ export function createCommentOperations() {
      * (with unsubscribed_at), so publishing or commenting doesn't follow it
      * again. Someone else (outside the server and its joint) never follows: nothing to stop.
      */
-    unsubscribe: (agent: ArtifactAgent, params: AgentApiArtifactParams): Promise<ArtifactApiResult<AgentApiArtifactSubscriptionResponse>> => answer(async () => {
+    unsubscribe: (agent: ArtifactAgent, params: AgentApiArtifactParams, outbox: ArtifactNoticeOutbox): Promise<ArtifactApiResult<AgentApiArtifactSubscriptionResponse>> => answer(async () => {
       // resolveVisibleItem checks the caller's flag first.
       // The agent's own state, resolved as a read: a closed server's Artifact (read-only) is unfollowed too.
       const item = await resolveVisibleItem(agent, params.artifact, "read");
-      if (await keepsOwnStateOn(viewActor(agent), item)) await unfollow(item.id, agentActor(agent));
+      if (await keepsOwnStateOn(viewActor(agent), item)) await unfollow(item.id, agentActor(agent), outbox);
       return json({ artifact: await artifactRef(item), following: false });
     }),
   };

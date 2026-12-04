@@ -8,11 +8,12 @@ import {
   MessageActionCardActionsNote,
   MessageActionCardContent,
   MessageActionCardHeader,
-  MessageActionCardHeaderDescription,
   MessageActionCardHeaderIcon,
   MessageActionCardHeaderTitle,
   MessageActionCardStatus,
   toast,
+  MessageActionCardHeaderMeta,
+  helperText,
 } from "@botiverse/raft-ui";
 import type { Message } from "../store/messageStore";
 import { useMyAssistant } from "./assistantClient";
@@ -86,7 +87,7 @@ export function WeChatConnectedNotice({ message, time }: {
             <span ref={titleRef} tabIndex={-1} data-testid="wechat-notice-title">
               {formatMessage({ id: "assistant.wechat.notice.title" })}
             </span>
-            <MessageActionCardHeaderDescription>{time}</MessageActionCardHeaderDescription>
+            <MessageActionCardHeaderMeta>{time}</MessageActionCardHeaderMeta>
           </MessageActionCardHeaderTitle>
           {ended ? (
             <MessageActionCardStatus variant="muted" data-testid="wechat-notice-ended">
@@ -97,7 +98,7 @@ export function WeChatConnectedNotice({ message, time }: {
         {live || pending ? (
           <MessageActionCardContent>
             <MessageActionCardActions>
-              <MessageActionCardActionsNote>{formatMessage({ id: "assistant.wechat.notice.note" })}</MessageActionCardActionsNote>
+              <MessageActionCardActionsNote>{helperText(formatMessage({ id: "assistant.wechat.notice.note" }), { why: "recovery", about: "WeChat connection" })}</MessageActionCardActionsNote>
               <Button
                 type="button"
                 size="md"

@@ -1,12 +1,13 @@
 import { fixturePasswordHash } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 /**
  * Task v2 report-back (#wg-task-v2:98488173): a request taken as a task
  * says so where it was asked.
  *  - a task created from a message leaves one line in that message's
- *    thread, and the message's sender follows the thread; the creator's own
- *    message too (a person's create and an agent's do not differ);
+ *    thread; the creator's own message too (a person's create and an agent's
+ *    do not differ). The line only labels the message: the sender does not
+ *    follow the thread for it, so it leaves no unread and no Activity row
+ *    (#wg-task-v2:885317c5);
  *  - a message may have any number of tasks (#wg-task-v2:458f336e): a second
  *    agent creating from it is not refused, and each task leaves its own line,
  *    which is what an agent about to create sees (the freshness hold) instead
@@ -18,7 +19,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 
 import { getDb } from "../db/index";
-import { channels, messages, serverMembers, tasks, threadFollows, users } from "../db/schema";
+import { channels, inboxNotificationFacts, messages, serverMembers, tasks, threadFollows, users } from "../db/schema";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { createAgent } from "../services/agentService";
 import { addAgent, addHuman, createChannel } from "../services/channelService";
@@ -107,7 +108,6 @@ async function setup(slug: string) {
   };
   const a = await mk("a");
   const b = await mk("b");
-  await enableTaskV2ConversationsForServer(server.id);
   return { owner, author, server, channel, a, b, board: `#${channel.name}` };
 }
 
@@ -119,7 +119,7 @@ async function sourceThreadLines(sourceId: string) {
   return { thread, lines: rows.map((row) => row.content) };
 }
 
-test("a task taken from someone else's message leaves one line in its thread, and the sender follows it", async ({ app }) => {
+test("a task taken from someone else's message leaves one line in its thread, and the sender does not follow it for that line", async ({ app }) => {
   const baseUrl = app.baseUrl;
   installRecordingOrchestrator(app.app);
   const fx = await setup("rb-line");
@@ -136,12 +136,19 @@ test("a task taken from someone else's message leaves one line in its thread, an
   assert.ok(thread, "the source message has a thread now");
   assert.equal(lines.length, 1, JSON.stringify(lines));
   assert.equal(lines[0], `📌 ${fx.a.agent.displayName || fx.a.agent.name} created #${fx.channel.name}:#${taskNumber} "Retry note" from this message`);
-  const [follow] = await getDb().select().from(threadFollows).where(and(
+  const follows = await getDb().select().from(threadFollows).where(and(
     eq(threadFollows.threadChannelId, thread.id),
     eq(threadFollows.followerType, "user"),
     eq(threadFollows.followerId, fx.author.id),
   ));
-  assert.equal(follow?.reason, "authored", "the sender follows the thread, as when a reply lands under their message");
+  assert.deepEqual(follows, [], "the line alone does not make the sender follow: no unread, no Activity row");
+  const [line] = await getDb().select({ id: messages.id, causalActorType: messages.causalActorType, causalActorId: messages.causalActorId }).from(messages).where(eq(messages.channelId, thread.id));
+  // The creator caused the line: like their own send, it is never unread for
+  // them, even when they already follow the thread (the unread rule skips a
+  // system message the reader caused).
+  assert.deepEqual([line!.causalActorType, line!.causalActorId], ["agent", fx.a.agent.id], "the line is the creator's own action");
+  const facts = await getDb().select().from(inboxNotificationFacts).where(eq(inboxNotificationFacts.messageId, line!.id));
+  assert.deepEqual(facts, [], "the line records no inbox facts: no Activity entry and no push for anyone");
 });
 
 test("a task made from the creator's own message leaves the same line in its thread", async ({ app }) => {

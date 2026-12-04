@@ -1,4 +1,4 @@
-import { Card, CardContent, CardDescription, CardHeader, CardLeading, CardTitle, CardTrailing, Separator, Skeleton } from "@botiverse/raft-ui";
+import { Card, CardContent, CardHeader, CardLeading, CardSubtitle, CardTitle, CardTrailing, Separator, Skeleton } from "@botiverse/raft-ui";
 import type { ReactNode } from "react";
 import { SkeletonTextBar } from "../../ui/Skeleton";
 import { CardHeading } from "../../../features/computer/CardHeading";
@@ -88,9 +88,9 @@ export function RackRowSkeleton({ view, shape = DEFAULT_CARD_SHAPE }: { view: Co
             <span className={NAME_CLASS}><SkeletonTextBar className="w-28" /></span>
           </CardTitle>
           <CardTrailing><div className="size-8 shrink-0" /></CardTrailing>
-          <CardDescription className={`col-span-2 flex min-w-0 items-baseline ${FACTS_CLASS}`}>
+          <CardSubtitle className={`col-span-2 flex min-w-0 items-baseline ${FACTS_CLASS}`}>
             <span className="min-w-0 truncate"><SkeletonTextBar className="w-36" /></span>
-          </CardDescription>
+          </CardSubtitle>
           <span className={`col-span-2 ${OWNER_CLASS}`}><SkeletonTextBar className="w-20" /></span>
         </CardHeader>
         <RackCardBodySkeleton shape={shape} />

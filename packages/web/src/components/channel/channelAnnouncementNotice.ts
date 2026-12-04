@@ -9,18 +9,22 @@ import type { ChannelAnnouncementNotice } from "@botiverse/raft-shared";
  * Release rules for 1.9". The stored text (English, `@handle`) is the record
  * agents and older clients read; null for any other system message.
  */
-export function channelAnnouncementNoticeLine(actionMetadata: unknown, formatMessage: IntlShape["formatMessage"]): string | null {
+export function channelAnnouncementNoticeLine(
+  actionMetadata: unknown,
+  formatMessage: IntlShape["formatMessage"],
+  options?: { isDm?: boolean },
+): string | null {
   const notice = readChannelAnnouncementNotice(actionMetadata);
-  return notice ? lineOf(notice, formatMessage) : null;
+  return notice ? lineOf(notice, formatMessage, options?.isDm === true) : null;
 }
 
-function lineOf(notice: ChannelAnnouncementNotice, formatMessage: IntlShape["formatMessage"]): string {
+function lineOf(notice: ChannelAnnouncementNotice, formatMessage: IntlShape["formatMessage"], isDm: boolean): string {
   const name = notice.actor.name ?? formatMessage({ id: "channel.announcement.someone" });
   if (notice.title === null) {
     switch (notice.change) {
-      case "set": return formatMessage({ id: "channel.announcement.event.setUntitled" }, { name });
-      case "replaced": return formatMessage({ id: "channel.announcement.event.replacedUntitled" }, { name });
-      case "removed": return formatMessage({ id: "channel.announcement.event.removedUntitled" }, { name });
+      case "set": return formatMessage({ id: isDm ? "channel.announcement.event.setUntitledDm" : "channel.announcement.event.setUntitled" }, { name });
+      case "replaced": return formatMessage({ id: isDm ? "channel.announcement.event.replacedUntitledDm" : "channel.announcement.event.replacedUntitled" }, { name });
+      case "removed": return formatMessage({ id: isDm ? "channel.announcement.event.removedUntitledDm" : "channel.announcement.event.removedUntitled" }, { name });
     }
   }
   const values = { name, title: notice.title };

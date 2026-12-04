@@ -3,6 +3,7 @@ import type { MachineToServerMessage, ServerToMachineMessage } from "@botiverse/
 import { RUNTIME_OUTCOME_OUTBOX_MESSAGE_TYPES } from "../runtimeOutcomeOutboxIngest";
 import { terminalOutboxWatermark } from "../terminalFailureBreaker";
 import { InMemoryTerminalFailureBreakerStore, TerminalFailureBreaker, terminalStateFromStored } from "../terminalFailureBreakerStore";
+import { seedRunningConnection } from "../test/machineConnectionFixture";
 import { AgentOrchestrator } from "./agentOrchestrator";
 
 // RFC 071 part 3, first slice: the orchestrator routes outbox frames to the
@@ -19,24 +20,7 @@ function makeOrchestrator(options: { enabled: boolean }) {
   const sent: ServerToMachineMessage[] = [];
   const store = new InMemoryTerminalFailureBreakerStore();
   const internals = orchestrator as unknown as Record<string, unknown> & { machineConnections: Map<string, unknown> };
-  internals.machineConnections.set(MACHINE, {
-    ws: {},
-    machineId: MACHINE,
-    serverId: SERVER,
-    principalKind: "computer",
-    connectionEpochId: "outbox-connection",
-    heartbeatTimer: null,
-    runtimeAccountUsageTimer: null,
-    lastPong: Date.now(),
-    lastIngressAt: Date.now(),
-    daemonVersion: "1.0.0",
-    capabilities: new Set<string>(),
-    runtimes: [],
-    migrationTransport: null,
-    shutdownIntent: null,
-    computerVersion: null,
-    daemonInstanceId: D1,
-  });
+  seedRunningConnection(orchestrator, MACHINE, SERVER, { connectionEpochId: "outbox-connection", daemonInstanceId: D1 });
   internals.validateMachineAgentMessage = async () => ({ id: AGENT, serverId: SERVER, machineId: MACHINE, sessionId: null });
   internals.sendToMachine = async (_machineId: string, message: ServerToMachineMessage) => {
     sent.push(message);

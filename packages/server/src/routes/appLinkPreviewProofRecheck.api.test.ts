@@ -193,7 +193,7 @@ test("another App proving the origin takes it over: the holder's registration is
   const put = await fetch(endpoint, { method: "PUT", headers: nextBasic, body: JSON.stringify(registration) });
   assert.equal(put.status, 200, await put.clone().text());
   assert.equal((await put.json()).registration.clientId, next.client.id);
-  assert.deepEqual(await (await fetch(endpoint, { headers: holder.basic })).json(), { registration: null });
+  assert.deepEqual(await (await fetch(endpoint, { headers: holder.basic })).json(), { registration: null, sourceInstallation: { state: "active", message: null } });
   assert.equal((await (await fetch(endpoint, { headers: nextBasic })).json()).registration.origin, origin);
   const rows = await db.select().from(oauthAppLinkPreviews).where(eq(oauthAppLinkPreviews.origin, origin));
   assert.deepEqual(rows.map((r) => r.clientId), [next.client.id]);

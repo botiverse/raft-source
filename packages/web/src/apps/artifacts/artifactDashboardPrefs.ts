@@ -70,7 +70,11 @@ export function readArtifactDashboardPrefs(raw: string | null): ArtifactDashboar
     parsed = null;
   }
   if (!isRecord(parsed)) return DEFAULT_PREFS;
-  const view = oneOf(ARTIFACT_DASHBOARD_VIEWS, parsed.view) ? parsed.view : DEFAULT_PREFS.view;
+  const view = parsed.view === "table"
+    ? "list"
+    : oneOf(ARTIFACT_DASHBOARD_VIEWS, parsed.view)
+      ? parsed.view
+      : DEFAULT_PREFS.view;
   const storedWidths = isRecord(parsed.widths) ? parsed.widths : {};
   const widths = { ...ARTIFACT_TABLE_DEFAULT_WIDTHS };
   for (const column of Object.keys(widths) as ArtifactTableSizedColumn[]) {

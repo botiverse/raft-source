@@ -104,7 +104,6 @@ async function seedRetiredBuiltInOAuthClient(input: {
     createdByUserId: input.createdByUserId,
     clientId: input.clientId,
     clientSecretHash: createHash("sha256").update(clientSecret).digest("hex"),
-    clientSecret,
     appType: "slock_builtin",
     enabled: true,
     publishStatus: "published",
@@ -134,7 +133,6 @@ async function seedOAuthClientWithSecret(input: {
     createdByUserId: input.createdByUserId,
     clientId: input.clientId,
     clientSecretHash: createHash("sha256").update(clientSecret).digest("hex"),
-    clientSecret: null,
     name: input.name,
     description: input.description ?? null,
     appType: "server_local",
@@ -379,6 +377,8 @@ test("GET /api/integration-logos releases its real upstream Agent socket when th
         assert.equal(response.status, 200);
         assert.equal(response.headers.get("content-type"), "image/webp");
         assert.equal(response.headers.get("cache-control"), "public, max-age=31536000, immutable");
+        // An App's logo is its bot's avatar and its `picture` in /api/oauth/apps.
+        assert.equal(response.headers.get("cross-origin-resource-policy"), "cross-origin");
       },
     );
   } finally {
@@ -591,7 +591,13 @@ test("App Notifications management exposes truthful state without replaying secr
     assert.deepEqual(pendingInstallerState.approved_groups, ["server"]);
     assert.deepEqual(pendingInstallerState.effective_events, ["server.config_updated", "server.plan_changed"]);
     assert.equal(pendingInstallerState.approval_required, true);
-    assert.equal((await mintGroups(["agent"])).status, 400, "declaration expansion alone cannot mint newly requested read authority");
+    const unapprovedMint = await mintGroups(["agent"]);
+    assert.equal(unapprovedMint.status, 403, "declaration expansion alone cannot mint newly requested read authority");
+    assert.deepEqual(await unapprovedMint.json(), {
+      code: "group_not_granted",
+      errorCode: "group_not_granted",
+      error: "Requested credential groups exceed effective installation authority",
+    });
     const oldAuthority = await mintGroups(["server"]);
     assert.equal(oldAuthority.status, 200, "previously approved access remains usable pending approval");
     const oldCredential = await oldAuthority.json() as { access_token: string };
@@ -902,12 +908,6 @@ test("POST /api/integrations/clients/:clientId/regenerate-secret rotates a regis
   assert.equal(oldAuth, null, "old client secret must stop authenticating after regeneration");
   const newAuth = await authenticateOAuthClient(client.clientId, rotated.clientSecret);
   assert.ok(newAuth, "new one-time client secret must authenticate");
-
-  const [stored] = await getDb()
-    .select({ clientSecret: oauthClients.clientSecret })
-    .from(oauthClients)
-    .where(eq(oauthClients.id, client.id));
-  assert.equal(stored?.clientSecret, null, "plaintext client secret must not be stored at rest");
 
   const rotateAuditRows = await getDb()
     .select({ eventType: integrationAuditEvents.eventType, metadata: integrationAuditEvents.metadata })
@@ -3600,7 +3600,7 @@ test("POST /api/integrations/clients/:clientId/install/bot creates and manages a
 
   // Billing exclusion
   const { getServerBillingUsage } = await import("../services/planService");
-  const usage = await getServerBillingUsage(getDb(), server.id);
+  const usage = await getServerBillingUsage(getDb(), server.id, "seat_v1");
   assert.equal(usage.agents, 0, "managed bot excluded from seat count");
 
   // List endpoint resolves the owning app (yezizp's "Unknown app" bug: the

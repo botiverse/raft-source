@@ -1,6 +1,5 @@
 import { fixturePasswordHash } from "../test/integration/credentials";
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { eq } from "drizzle-orm";
@@ -20,7 +19,6 @@ function hashToken(token: string): string {
 
 afterEach(async () => {
   resetOnboardingEmailJourneyTestOverrides();
-  await closeTestDatabase().catch(() => {});
 });
 
 test("verified social signup enqueues onboarding welcome when journey is enabled", async ({ db }) => {

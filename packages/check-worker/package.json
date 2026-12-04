@@ -14,10 +14,10 @@
   },
   "dependencies": {
     "@botiverse/raft-shared": "workspace:*",
-    "@cloudflare/puppeteer": "1.4.0"
+    "@cloudflare/puppeteer": "2.0.1"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "5.20260730.1",
+    "@cloudflare/workers-types": "5.20260921.1",
     "@types/node": "^25.5.0",
     "tsx": "^4.21.0",
     "typescript": "^6.0.3",

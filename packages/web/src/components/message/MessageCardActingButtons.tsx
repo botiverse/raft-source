@@ -156,7 +156,7 @@ export function MessageCardActingButtons({ acting, buttons, read, link }: {
   return (
     <div ref={row} className={actionRow({ className: "min-w-0" })} data-message-card-buttons="" data-message-card-actions={status ?? states[0]?.kind} aria-busy={pending || undefined}>
       {status ? (
-        <Text.Sans id={statusId} role="status" size="small" variant="muted" className="flex min-w-0 flex-wrap items-center gap-x-1.5" data-message-card-action-status={status}>
+        <Text.Sans id={statusId} role="status" size="small" variant="note" className="flex min-w-0 flex-wrap items-center gap-x-1.5" data-message-card-action-status={status}>
           {status === "pending" ? <Spinner size="xs" aria-hidden="true" /> : null}
           <span className="min-w-0 break-words">
             {status === "holding" ? formatMessage({ id: "message.appLink.action.holding" }) : status === "pending" ? formatMessage({ id: "message.appLink.action.working" }) : reasonText}
@@ -258,6 +258,7 @@ function ActingButton({ stored, variant, state, blocked, working, reason, descri
               onSecondary={onNotNow}
               title={formatMessage({ id: "message.messageCard.action.consent.title" }, { app: state.app.name })}
               body={formatMessage({ id: "message.messageCard.action.consent.body" }, { app: state.app.name })}
+              primaryLabel={formatMessage({ id: "message.messageCard.action.consent.allow" })}
               secondaryLabel={formatMessage({ id: "message.messageCard.action.consent.notNow" })}
             />
           </div>

@@ -18,6 +18,7 @@
  * punching through it.
  */
 import { memo, useMemo } from "react";
+import type { MouseEvent } from "react";
 import { useIntl } from "react-intl";
 import { Pencil } from "lucide-react";
 import {
@@ -42,6 +43,7 @@ import type { ServerMember } from "../../store/serverStore";
 import type { ThreadReplyPreview } from "../../store/threadRepliesReadModel";
 import { resolveMessageSenderMember } from "../../utils/messageSenderMember";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
+import { extractQuoteReplyPreviewText } from "@botiverse/raft-shared";
 import { messageCardFallbackText } from "../../utils/messageCardFallbackText";
 
 const MAX_INLINE_PREVIEWS = 3;
@@ -58,7 +60,7 @@ export interface InlineThreadRepliesProps {
   replyCount: number;
   unreadCount: number;
   hasDraft: boolean;
-  onOpenThread: () => void;
+  onOpenThread: (event: MouseEvent<HTMLButtonElement>) => void;
   channelParticipantAgentsById?: ReadonlyMap<string, Agent>;
   channelParticipantMembersById?: ReadonlyMap<string, ServerMember>;
 }
@@ -224,7 +226,7 @@ export const InlineThreadReplies = memo(function InlineThreadReplies({
               {reply.senderDisplayName || reply.senderName}
             </MessageRepliesItemSender>
             <MessageRepliesItemContent className={previewSizeClass}>
-              {messageCardFallbackText(reply.preview)}
+              {extractQuoteReplyPreviewText(messageCardFallbackText(reply.preview))}
             </MessageRepliesItemContent>
             <MessageRepliesItemTime
               dateTime={reply.createdAt}

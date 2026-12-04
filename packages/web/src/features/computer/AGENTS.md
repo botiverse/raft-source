@@ -65,7 +65,7 @@ model-provider dialogs. One component per file, named exports.
     `docs/contracts/runtime-auth.md` §6d).
   - `useRuntimeInstall.ts`, `RuntimeInstallDialog.tsx`, `RuntimeInstallOutcome.tsx`
     (state and copy in `runtimeInstallCopy.ts`): Install a runtime the Computer
-    does not have behind `runtime_install_button`, offered per runtime by the
+    does not have, offered per runtime by the
     runtime-auth read (`runtimeInstallOffered`: `runtimeInstall` and the
     Computer's `installableRuntimes`; the same people as Upgrade). On the
     "not installed" chip's card in `components/machine/MachineRuntimeChips.tsx`
@@ -95,8 +95,10 @@ model-provider dialogs. One component per file, named exports.
     (each with its owner, or No owner, and computer; the caller sends exactly
     that list). Copy: `machine.othersAgents.*`, `machine.forceUnbind.*`.
   - Computer owner v1 (#wg-rbac:#32): who Raft records as a Computer's owner
-    (`machine.ownerUserId` / `owner`, null = Public), display and transfer
-    only, no rights. `ComputerOwnerField.tsx` (the Computer page's Owner row:
+    (`machine.ownerUserId` / `owner`, null = Public), display and transfer,
+    and one right: with owners/admins, which runtimes Workers may use on the
+    Computer (below; on a Public Computer any non-Guest member).
+    `ComputerOwnerField.tsx` (the Computer page's Owner row:
     Transfer owner for the owner and owners/admins, Make it mine for whoever
     connected a Public Computer), `TransferComputerOwnerDialog.tsx` (the
     picker and the credentials warning), `ComputerOwnerLabel.tsx` (the rack's
@@ -104,6 +106,41 @@ model-provider dialogs. One component per file, named exports.
     `/servers/:id/machines/:machineId/owner`). Server rules:
     `packages/server/src/services/computerOwnerService.ts`. Copy:
     `machine.owner.*`.
+  - Runtimes for Workers (Worker v1 step 2): `MachineWorkerRuntimesSection.tsx`
+    (shown while `worker_v1` is on and the server sends the list; one raft-ui
+    Switch per reported runtime, applies at once, goes back with the failure
+    under its row; "Make it mine" through `useClaimComputer.ts`, the Owner
+    row's action), `store/machineWorkerRuntimes.ts` (the PUT, optimistic),
+    copy `machine.workerRuntimes.*`. The machine list's `workerRuntimesTurnedOn` (runtime ids), `canChangeWorkerRuntimes`
+    (the server's own decision for this viewer: show the switches disabled
+    when false) and `workerRuntimesChangeBy` (`owner_or_admin`: its `owner`
+    or an owner/admin; `any_member`: a Public Computer, say anyone here can
+    change it, with a "Make it mine" entry). Write: PUT
+    `/servers/:id/machines/:machineId/worker-runtimes` `{ runtimes }` (the
+    whole list), answering the machine; 403 `worker_runtimes_forbidden` says
+    who can. The list is cleared when the owner or the connector changes.
+    Server rules: `packages/server/src/services/computerSettingsService.ts`.
+  - Hand over a Computer (#599 PR B; 更换授权人), the designation half:
+    `useComputerHandover.ts` (GET / POST / DELETE
+    `/servers/:id/machines/:machineId/handover`, held by
+    `MachineInfoSection`), `ComputerHandoverButton.tsx` (Hand over beside
+    who it is attached by, for `canDesignate`; hidden below the handover
+    version), `HandOverComputerDialog.tsx` (owners and admins other than the
+    Attached by, as the server's fresh-attach rule; the runtime sign-in
+    warning naming the Computer), `ComputerHandoverNotice.tsx` (the pending
+    handover with Cancel handover or Decline, or "upgrade this Computer
+    first" with `COMPUTER_HANDOVER_MIN_COMPUTER_VERSION`). The Leave dialog's
+    `HandedOverComputersNote` (`components/member/MemberRemovalImpactNote.tsx`)
+    names the Computers you handed over. Server rules:
+    `packages/server/src/services/computerHandoverService.ts`. Copy:
+    `machine.handover.*`, `member.removalImpact.handedOver`. Test:
+    `tests/computerHandover.behavior.test.tsx`. The designee takes it over
+    with `raft-computer handover accept` on that machine: its device login is
+    a computer_migrate grant bound to the handover, which the device login
+    page shows as "Hand over <Computer> on <server> to you"
+    (`components/auth/deviceLoginApproval.ts` `handoverOf`; copy
+    `pages.deviceLogin.handover*`, `takeOver`); Add Computer's code field
+    leaves it to that page (`addComputerCode.ts`).
   - `raft proc` jobs (contract: `docs/contracts/proc-jobs.md`):
     `useMachineProcJobs.ts` (GET …/proc-jobs while the Computer is online,
     every 30 s and on focus, paused while hidden; `unknown` is not "no jobs"),

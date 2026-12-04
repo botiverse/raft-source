@@ -37,6 +37,7 @@ import {
   type ContinuationProgram,
   type ContinuationRecord,
   type ContinuationStore,
+  type JournalEntry,
   type JsonValue,
   type MaybePromise,
   type PausedContinuation,
@@ -64,17 +65,21 @@ export interface CliContinuationCommand<Args extends JsonValue = JsonValue, Resu
   /**
    * The original command line, to run again from scratch: what it read from
    * stdin is a placeholder, never the content (`raft message send --target
-   * "#x" <<'RAFTMSG'`, `<your message>`, `RAFTMSG`).
+   * "#x" <<'RAFTMSG'`, `<your message>`, `RAFTMSG`). `journal` is what the
+   * continuation has journaled so far (with the answer being run, if any),
+   * for a line that follows an earlier answer (the target the agent chose);
+   * empty when nothing ran.
    */
-  rerun(args: Args): string;
+  rerun(args: Args, journal: readonly JournalEntry[]): string;
   /**
    * A read-only command that shows whether the command already took effect
    * (`raft message read --target "#x"`), with no content either: it is also
    * rendered when a run starts and kept a day on the tombstone, so
    * RESULT_EXPIRED can name it after the record is gone. `args` is undefined
    * only for a tombstone that has no line: render a placeholder then.
+   * `journal` as for `rerun`.
    */
-  check(args: Args | undefined): string;
+  check(args: Args | undefined, journal: readonly JournalEntry[]): string;
   /** What the original call prints when it finishes. */
   renderResult(result: Result): CliReplyText;
   /**
@@ -82,8 +87,12 @@ export interface CliContinuationCommand<Args extends JsonValue = JsonValue, Resu
    * after the agent was shown it (a card it has now seen).
    */
   onPaused?(): Promise<void>;
-  /** Extra attrs on this command's `cli.continuation.created` spans: ids and flags only, never content. */
-  readonly createdSpanAttrs?: Readonly<Record<string, string | number | boolean>>;
+  /**
+   * Extra attrs on this command's `cli.continuation.created` spans: ids and
+   * flags only, never content. A function is read when the command paused
+   * (attrs that depend on which question it paused at).
+   */
+  readonly createdSpanAttrs?: Readonly<Record<string, string | number | boolean>> | (() => Readonly<Record<string, string | number | boolean>>);
 }
 
 /**
@@ -284,13 +293,14 @@ async function pause(
   // The launch offers the daemon's answer tool (RAFT_CONTINUATION_TOOL): the text names it instead of a `cont` line per option.
   const answerTool = continuationAnswerToolOffered(session.trace.env);
   writeText(session.io, formatContinuationPausedOutput({ id: continuation.id, ask: continuation.ask, expiresAt: continuation.expiresAt }, { answerTool }), NL);
+  const extra = typeof entry?.createdSpanAttrs === "function" ? entry.createdSpanAttrs() : entry?.createdSpanAttrs;
   emitContinuationCreated(session.trace, {
     id: continuation.id,
     rootId: chain.rootId,
     command: chain.command,
     ask: continuation.ask,
     expiresInMs: continuation.ask.expiresInMs ?? session.runtime.ttlMs,
-    ...(entry?.createdSpanAttrs ? { extra: entry.createdSpanAttrs } : {}),
+    ...(extra ? { extra } : {}),
   });
   await entry?.onPaused?.();
   throw new CliExit(CONTINUATION_PAUSED_EXIT_CODE);
@@ -311,10 +321,11 @@ export async function runContinuable<Args extends JsonValue, Result extends Json
   // steps before it (all in its journal) ran, and if none of them may have
   // written (none ran, or all were declared read-only), nothing was done.
   const unsaved = (operation: "read" | "write"): StoreFailedView => {
+    const journal = session.storeTrace.unsavedPause?.journal ?? [];
     const stepsMayHaveWritten = journalMayHaveTakenEffect(session.storeTrace.unsavedPause?.journal);
     return {
       code: "STORE_FAILED", id: null, operation, mayHaveTakenEffect: stepsMayHaveWritten,
-      rerun: safeLine(() => entry.rerun(args)), check: safeLine(() => entry.check(args)),
+      rerun: safeLine(() => entry.rerun(args, journal)), check: safeLine(() => entry.check(args, journal)),
     };
   };
   const outcome = await orStoreFailed(session, unsaved, () => start(entry.definition, { ...session.runtime, args }));
@@ -383,7 +394,7 @@ function hookLine(session: Session, command: string | undefined, render: (entry:
 }
 
 /** The refusal as the agent reads it: no args, no answer text. */
-function refusalView(session: Session, error: ContinuationError, typedChoice: string | undefined): ContinuationRefusalView {
+function refusalView(session: Session, error: ContinuationError, typedChoice: string | undefined, journal: readonly JournalEntry[]): ContinuationRefusalView {
   switch (error.code) {
     case "UNKNOWN":
     case "NOT_YOURS":
@@ -393,14 +404,14 @@ function refusalView(session: Session, error: ContinuationError, typedChoice: st
       return {
         code: "EXPIRED", id: error.id, createdAt: error.createdAt, expiresAt: error.expiresAt,
         mayHaveTakenEffect: error.mayHaveTakenEffect,
-        rerun: hookLine(session, error.command, (entry) => entry.rerun(error.args)),
+        rerun: hookLine(session, error.command, (entry) => entry.rerun(error.args, journal)),
         check: error.check,
       };
     case "RESULT_EXPIRED":
       return {
         code: "RESULT_EXPIRED", id: error.id, retentionMs: session.runtime.resultRetentionMs,
         // The line kept on the tombstone names the exact command; without one, the command's placeholder form.
-        check: error.check ?? hookLine(session, error.command, (entry) => entry.check(undefined)),
+        check: error.check ?? hookLine(session, error.command, (entry) => entry.check(undefined, [])),
       };
     // `check` comes from the runtime when an answer may have taken effect: the
     // command's own line (checkLine below), else the one a tombstone of the chain kept.
@@ -408,7 +419,7 @@ function refusalView(session: Session, error: ContinuationError, typedChoice: st
     case "REPLAY_DIVERGED":
       return {
         code: error.code, id: error.id, mayHaveTakenEffect: error.mayHaveTakenEffect,
-        rerun: hookLine(session, error.command, (entry) => entry.rerun(error.args)),
+        rerun: hookLine(session, error.command, (entry) => entry.rerun(error.args, journal)),
         check: error.check,
       };
     case "UNKNOWN_COMMAND":
@@ -455,24 +466,28 @@ export async function answerContinuation(
   const session = openSession(ctx, options, commands, true);
   // Read first, for what the spans need: which command, which chain, since when, and whether this call runs the answer.
   let before: ContinuationRecord | undefined;
+  // What the record journaled, and the answer it runs on: what a rerun or check line follows.
+  const journalOf = (record: ContinuationRecord | undefined): JournalEntry[] => (
+    record === undefined ? [] : [...record.journal, { kind: "ask", id: record.pending.askId, answer: record.answer ?? answer }]
+  );
   // Before this call's run started, no step of it ran: the same `cont` again is safe. After, one may have.
   const unsaved = (operation: "read" | "write"): StoreFailedView => {
     const known = before;
     return {
       code: "STORE_FAILED", id, operation, mayHaveTakenEffect: session.storeTrace.runStarted, rerun: null,
-      check: known === undefined ? null : hookLine(session, known.command, (entry) => entry.check(known.args)),
+      check: known === undefined ? null : hookLine(session, known.command, (entry) => entry.check(known.args, journalOf(known))),
     };
   };
   before = await orStoreFailed(session, unsaved, async () => session.store.get(id));
   const outcome = await orStoreFailed(session, unsaved, () => resume(id, answer, {
     ...session.runtime,
     commands: commands.map((command) => command.definition),
-    checkLine: (command, args) => hookLine(session, command, (entry) => entry.check(args)),
+    checkLine: (command, args) => hookLine(session, command, (entry) => entry.check(args, journalOf(before))),
   }));
 
   if (outcome.kind === "error") {
     const { error } = outcome;
-    refuse(session, refusalView(session, error, choice), {
+    refuse(session, refusalView(session, error, choice, journalOf(before)), {
       id,
       ...(error.code === "INVALID_ANSWER" ? { invalidAnswerCategory: error.category } : {}),
     });

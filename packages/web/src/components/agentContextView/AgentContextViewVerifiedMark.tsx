@@ -1,6 +1,6 @@
 import { useIntl } from "react-intl";
 import type { AgentContextViewSourceKind } from "@botiverse/raft-shared";
-import { Badge, Popover, PopoverContent, PopoverDescription, PopoverTrigger } from "@botiverse/raft-ui";
+import { Badge, Popover, PopoverContent, PopoverTrigger, Text } from "@botiverse/raft-ui";
 
 /**
  * The header's Verified tag (the caller puts it in `PanelStatus`, DS Panel:
@@ -26,7 +26,8 @@ export function AgentContextViewVerifiedMark({ source }: { source: AgentContextV
         {formatMessage({ id: "agentContextView.verified" })}
       </PopoverTrigger>
       <PopoverContent className="w-[280px] max-w-[calc(100vw-16px)] p-4" data-testid="agent-context-view-verified-card">
-        <PopoverDescription>{formatMessage({ id: source === "captured" ? "agentContextView.verified.tooltip.captured" : "agentContextView.verified.tooltip" })}</PopoverDescription>
+        {/* What "Verified" means: the badge's own explanation, the popover's body text (not helper text). */}
+        <Text.Sans size="small">{formatMessage({ id: source === "captured" ? "agentContextView.verified.tooltip.captured" : "agentContextView.verified.tooltip" })}</Text.Sans>
       </PopoverContent>
     </Popover>
   );

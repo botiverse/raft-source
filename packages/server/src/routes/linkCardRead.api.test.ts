@@ -935,8 +935,10 @@ test("the same 404s as the GET (other Server, no channel access, joint channel, 
   await seedBoundGuest({ serverId: fx.server.id, userId: guest.id }, db);
   await db.insert(oauthUserConsents).values({ serverId: fx.server.id, userId: guest.id, clientId: fx.client.id, scopes: ["openid", "profile"] });
   assert.deepEqual(await both({ ...fx.headers, Authorization: `Bearer ${await tokenForHuman(guest.email)}` }, fx.message.id), [404, 404], "a guest outside the channel");
-  const otherServer = await seed.server({ owner: fx.owner });
-  assert.deepEqual(await both({ ...fx.headers, "X-Server-Id": otherServer.id }, fx.message.id), [404, 404], "another Server");
+  // Someone in another Server only, with its header (a member of the message's Server is served by it: serverFromResource).
+  const stranger = await seed.human();
+  const otherServer = await seed.server({ owner: stranger });
+  assert.deepEqual(await both({ ...fx.headers, Authorization: `Bearer ${await tokenForHuman(stranger.email)}`, "X-Server-Id": otherServer.id }, fx.message.id), [404, 404], "another Server");
   const joint = await createChannel(fx.server.id, `joint-${randomUUID().slice(0, 8)}`, undefined, "joint");
   await addHuman(joint.id, fx.owner.id);
   const jointMessage = await createMessage(joint.id, "user", fx.owner.id, `${origin}/pr/3`);

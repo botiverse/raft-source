@@ -1075,6 +1075,53 @@ export const ACTION_CARD_MESSAGES = {
       "zh-cn": "已开始把 {agent} 迁移到 {to}，进度在 {agent} 的 Agent 页面查看。",
     },
   },
+  // The channel:invite_external card (card-only copy, no web id; #wg-rbac:#123):
+  // its title (by how many addresses it holds; none: connect your own
+  // servers; never the addresses themselves, Warden ca4a0ab4), and the line
+  // saying the agent's reason stays on the card. The channel is a reference.
+  // English only for now; other locales show English until they are translated.
+  "actionCard.title.inviteExternal.one": {
+    source: null,
+    branch: "one",
+    text: {
+      "en": "Invite {count} person to {channel}",
+    },
+  },
+  "actionCard.title.inviteExternal.other": {
+    source: null,
+    branch: "other",
+    text: {
+      "en": "Invite {count} people to {channel}",
+    },
+  },
+  "actionCard.title.connectOwnServers": {
+    source: null,
+    text: {
+      "en": "Connect your servers to {channel}",
+    },
+  },
+  "actionCard.inviteExternal.reasonNotEmailed": {
+    source: null,
+    text: {
+      "en": "Only the addresses go into the email. This reason stays here.",
+    },
+  },
+  // Done: the same words whether the person sent invites, connected servers
+  // or found everyone already in; the count is the card's own (anti-probe).
+  "actionCard.result.externalInvitesHandled.one": {
+    source: null,
+    branch: "one",
+    text: {
+      "en": "Handled · {count} address on the card",
+    },
+  },
+  "actionCard.result.externalInvitesHandled.other": {
+    source: null,
+    branch: "other",
+    text: {
+      "en": "Handled · {count} addresses on the card",
+    },
+  },
   // Card-only copy translated here: what the feedback card's form sends (its
   // values are the type and text; feedbackCardForm.ts and the dialog file the
   // sender's username and the card's server and agent with them, and no
@@ -2226,7 +2273,7 @@ export const ACTION_CARD_MESSAGES = {
   // Card-only (source null) until the web draws them: the web catalogs now
   // hold the frame's lines it draws (A′'s chooseFirst and writeFirst, Other's
   // placeholder, answeredBy, waiting (the not-addressee line),
-  // expired and withdrawn, and a paged sheet's page, back and next), and these
+  // expired, withdrawn and closed, and a paged sheet's page, back and next), and these
   // name them; the rest follow when the web draws them. Title, button and sheet title are one word
   // (Answer Question / Answer Questions); the sheet's submit is Answer alone.
   "actionCard.question.title.one": {
@@ -2650,6 +2697,32 @@ export const ACTION_CARD_MESSAGES = {
       "ja": "{agent} が質問を取り下げました。",
       "zh-cn": "{agent} 撤回了问题。",
       "zh-tw": "{agent} 撤回了問題。",
+    },
+  },
+  "actionCard.question.status.closed": {
+    source: "actionCard.question.status.closed",
+    text: {
+      "en": "Closed",
+      "es": "Cerrada",
+      "pt-br": "Fechada",
+      "ru": "Закрыт",
+      "ko": "닫힘",
+      "ja": "クローズ済み",
+      "zh-cn": "已关闭",
+      "zh-tw": "已關閉",
+    },
+  },
+  "actionCard.question.closedLine": {
+    source: "actionCard.question.closedLine",
+    text: {
+      "en": "{person} closed this question.",
+      "es": "{person} cerró esta pregunta.",
+      "pt-br": "{person} fechou esta pergunta.",
+      "ru": "Вопрос закрыт: {person}.",
+      "ko": "{person} 님이 질문을 닫았어요.",
+      "ja": "{person} が質問をクローズしました。",
+      "zh-cn": "{person} 关闭了问题。",
+      "zh-tw": "{person} 關閉了問題。",
     },
   },
   "actionCard.question.showAll": {

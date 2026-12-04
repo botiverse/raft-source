@@ -22,6 +22,7 @@ import {
   MessageActionCardPropertyLabel,
   MessageActionCardPropertyValue,
   MessageActionCardStatus,
+  helperText,
 } from "@botiverse/raft-ui";
 import { STORED_ACTION_CARD_ACTION_TYPES } from "@botiverse/raft-shared";
 import type { ActionCardMetadata } from "@botiverse/raft-shared";
@@ -87,11 +88,12 @@ function UnknownActionCard({ metadata }: { metadata: ActionCardMetadata }) {
   const isFrozen = metadata.state === "frozen";
   const knownType = (STORED_ACTION_CARD_ACTION_TYPES as readonly string[]).includes(metadata.action?.type);
   const [open, setOpen] = useState(false);
+  // Who acted on it (audience), or how to get a request that works (recovery).
   const description = isExecuted
-    ? metadata.executedByUserName ? <CommittedByLine metadata={metadata} /> : null
+    ? metadata.executedByUserName ? helperText(<CommittedByLine metadata={metadata} />, { why: "audience", about: "action card" }) : null
     : isExpired
-      ? expiredLine
-      : formatMessage({ id: knownType ? "actionCard.unknown.retired" : "actionCard.unknown.reload" });
+      ? expiredLine ? helperText(expiredLine, { why: "recovery", about: "action card" }) : null
+      : helperText(formatMessage({ id: knownType ? "actionCard.unknown.retired" : "actionCard.unknown.reload" }), { why: "recovery", about: "action card" });
   // The same words and tones as the spec card's status (ActionCardSpecCard).
   const status = isExecuted
     ? ({ variant: "success", id: "actionCard.done" } as const)

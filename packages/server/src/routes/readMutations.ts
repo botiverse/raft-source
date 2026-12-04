@@ -7,6 +7,7 @@ import {
   type ReadMutationPayload,
 } from "../services/readMutationSequencer";
 import { sendJsonServerError } from "./errorResponse";
+import { refuse } from "../lib/refusal";
 
 export const readMutationRouter: RouterType = Router();
 
@@ -59,12 +60,12 @@ function parsePayload(body: unknown): { mutationId: string; mutation: ReadMutati
 function sendReadMutationError(res: Response, error: unknown): boolean {
   if (isReadMutationFenceRefusal(error)) {
     // Task #93 line B: the admission fence refused after the request-level checks (membership removed or changed).
-    res.status(403).json({ error: error.message, code: "READ_MUTATION_FENCE_REFUSED" });
+    refuse(res, 403, { code: "READ_MUTATION_FENCE_REFUSED", error: error.message });
     return true;
   }
   if (!(error instanceof ReadMutationError)) return false;
   if (error.code === "MUTATION_ID_PAYLOAD_MISMATCH") {
-    res.status(409).json({ error: error.message, code: error.code });
+    refuse(res, 409, { code: error.code, error: error.message });
     return true;
   }
   const status = error.code === "SCOPE_NOT_FOUND" ? 404 : 400;

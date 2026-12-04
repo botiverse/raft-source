@@ -1,24 +1,22 @@
 import { useCallback, useId, useMemo } from "react";
 import type { KeyboardEvent, MouseEvent, ReactNode } from "react";
-// oxlint-disable-next-line react-doctor/no-flush-sync -- Reply draws and focuses its box within the tap: iOS Safari opens the keyboard only for a focus made during the tap event itself (focus plan rule 5 decision).
-import { flushSync } from "react-dom";
 import { useIntl } from "react-intl";
-import { MapPinOff, Reply } from "lucide-react";
+import { MapPinOff } from "lucide-react";
 import { Badge, Button } from "@botiverse/raft-ui";
 import { CommentCard, CommentCardMeta, CommentCardTrigger, CommentEntryAuthor, CommentEntryHeader, CommentEntryTime } from "@botiverse/raft-ui/wip";
 import type { ArtifactComment, ArtifactCommentId } from "@botiverse/raft-shared";
 
 import { formatRelativeTime } from "../../utils/relativeTime";
 import { isTextEditableElement } from "../../utils/keyboardShortcuts";
-import { AnchorMeta, ArtifactActorAvatar } from "./ArtifactActorParts";
+import { AnchorMeta, ArtifactActorAvatar, AtPage, CommentPage } from "./ArtifactActorParts";
 import ArtifactCommentBox from "./ArtifactCommentBox";
 import { CommentItem } from "./ArtifactCommentItem";
-import { ArtifactDismissableBox } from "./ArtifactDismissableBox";
 import { anchorOf } from "./artifactComments";
 import type { ArtifactCommentThread } from "./artifactComments";
 import { commentFirstLine, threadComments } from "./artifactCommentListOrder";
 import type { ArtifactCommentSort } from "./artifactCommentListOrder";
 import { useArtifactComments } from "./ArtifactCommentsContext";
+import { useArtifactPhoneTalk } from "./artifactPhoneTalkContext";
 import { useAnchorFound } from "./artifactAnchorStatus";
 import { PendingReplyDraft, usePendingReplies } from "./ArtifactPendingReplies";
 import { useReplyDraftOption } from "./useDraftOption";
@@ -50,10 +48,8 @@ export function ThreadCard({
   single,
   newIds,
   editing,
-  replying,
   replyOffered,
-  onReply,
-  onStopReplying,
+  onReplied,
   onEdit,
   onStopEditing,
   onDelete,
@@ -73,12 +69,10 @@ export function ThreadCard({
   /** The comments after the "New replies" divider (useArtifactCommentList `newIn`). */
   newIds: readonly ArtifactCommentId[];
   editing: ArtifactCommentId | null;
-  /** This card's reply box, when Reply opened it. */
-  replying: { replyTo: ArtifactComment; key: number } | null;
-  /** Whether Reply is offered (A, posted at once; B, Send or Save Draft). */
+  /** Whether a standing reply box is offered when this thread is selected (A/B, not C). */
   replyOffered: boolean;
-  onReply: (threadId: ArtifactCommentId, comment: ArtifactComment) => void;
-  onStopReplying: () => void;
+  /** Called once a reply posts from this card's standing box so the thread stays expanded. */
+  onReplied: (thread: ArtifactCommentThread) => void;
   onEdit: (id: ArtifactCommentId) => void;
   onStopEditing: (id: ArtifactCommentId, wanted?: () => boolean) => void;
   onDelete: (comment: ArtifactComment) => void;
@@ -93,6 +87,7 @@ export function ThreadCard({
 }) {
   const { formatMessage } = useIntl();
   const comments = useArtifactComments();
+  const talk = useArtifactPhoneTalk();
   const resolution = useThreadResolution(thread, onResolved);
   const anchor = anchorOf(thread.first);
   const pending = usePendingReplies(thread);
@@ -101,42 +96,62 @@ export function ThreadCard({
   const active = comments?.activeThreadId === thread.id;
   const setActive = comments?.setActiveThreadId;
   const activate = useCallback(() => setActive?.(thread.id), [setActive, thread.id]);
-  // Under a placeholder (the comment it answers is on an earlier page), a reply answers the first reply. Drawn and
-  // focused within the press (flushSync): iOS Safari opens the keyboard only for a focus made during the tap itself, and
-  // a Reply is the person asking to type, on touch too.
-  const reply = useCallback(() => flushSync(() => onReply(thread.id, thread.root ?? thread.first)), [onReply, thread.id, thread.root, thread.first]);
-  const replyTo = replying?.replyTo ?? null;
-  const replyMode = useMemo(() => (replyTo ? { kind: "new" as const, target: replyTo.target, replyTo } : null), [replyTo]);
-  const { draftOption } = useReplyDraftOption(replyTo);
+  const editingInThread = editing !== null && (thread.root?.id === editing || thread.replies.some((c) => c.id === editing));
+  const canReply = expanded && active && replyOffered && Boolean(comments?.data.capabilities.comment) && !editingInThread;
+  // Under a placeholder (the comment it answers is on an earlier page), a reply answers the first reply.
+  const replyTo = thread.root ?? thread.first;
+  const replyMode = useMemo(() => ({ kind: "new" as const, target: replyTo.target, replyTo }), [replyTo]);
+  const { draftOption } = useReplyDraftOption(canReply ? replyTo : null);
+  const onReplyPosted = useCallback((comment: ArtifactComment) => {
+    onReplied(thread);
+    if (!talk?.enabled) return;
+    talk.noteSentComment(comment.id);
+    talk.reportTalkEvent("sent", "list");
+  }, [onReplied, thread, talk]);
   const expand = useCallback((event: MouseEvent<HTMLButtonElement>) => {
     event.stopPropagation();
     onExpand(thread);
   }, [onExpand, thread]);
-  const collapse = useCallback(() => onCollapse(thread), [onCollapse, thread]);
-  // Esc collapses an expanded thread, unless a box (its own Esc), a menu or an input method took it first.
-  const keyDown = useCallback((event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key !== "Escape" || !expanded || single || event.defaultPrevented || isInputMethodKey(event)) return;
-    const target = event.target as Element;
-    if (!event.currentTarget.contains(target) || isTextEditableElement(target)) return;
-    event.preventDefault();
+  const collapse = useCallback((event: MouseEvent<HTMLButtonElement>) => {
     event.stopPropagation();
     onCollapse(thread);
-  }, [expanded, single, onCollapse, thread]);
+  }, [onCollapse, thread]);
+  // Esc collapses an expanded multi-comment thread, or deselects an active single-comment thread
+  // (closing its standing reply box so the list's foot box returns), unless a box, menu or IME took it first.
+  const keyDown = useCallback((event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== "Escape" || !expanded || event.defaultPrevented || isInputMethodKey(event)) return;
+    const target = event.target as Element;
+    if (!event.currentTarget.contains(target) || isTextEditableElement(target)) return;
+    if (!single) {
+      event.preventDefault();
+      event.stopPropagation();
+      onCollapse(thread);
+      return;
+    }
+    if (active) {
+      event.preventDefault();
+      event.stopPropagation();
+      setActive?.(null);
+    }
+  }, [expanded, single, active, onCollapse, setActive, thread]);
 
   // Where it is. Under the list's groups (Page order) the group says what it is on; without them, the line does.
+  // Then the page it was written at, where known (Porthole P155).
   const target = thread.first.target;
+  const page = thread.first.place;
+  const onPath = target.scope === "file" ? target.path : null;
   const inFile = sort === "updated" && manyFiles && target.scope === "file" ? target.path : null;
   const place = anchor ? (
     <span className="min-w-0 truncate">
       {inFile !== null
-        ? formatMessage({ id: "artifacts.comments.anchorInFile" }, { path: <span className="font-mono">{inFile}</span>, place: <AnchorMeta anchor={anchor} found={found} /> })
-        : <AnchorMeta anchor={anchor} found={found} />}
+        ? formatMessage({ id: "artifacts.comments.anchorInFile" }, { path: <span className="font-mono">{inFile}</span>, place: <AnchorMeta anchor={anchor} found={found} place={page} onPath={onPath} /> })
+        : <AnchorMeta anchor={anchor} found={found} place={page} onPath={onPath} />}
     </span>
   ) : sort === "updated" ? (
     target.scope === "file"
-      ? <span className="min-w-0 truncate font-mono">{target.path}</span>
-      : <span className="min-w-0 truncate">{formatMessage({ id: "artifacts.comments.groupArtifact" })}</span>
-  ) : null;
+      ? <span className="min-w-0 truncate"><AtPage place={page} onPath={onPath}><span className="font-mono">{target.path}</span></AtPage></span>
+      : <span className="min-w-0 truncate"><AtPage place={page}>{formatMessage({ id: "artifacts.comments.groupArtifact" })}</AtPage></span>
+  ) : page ? <span className="min-w-0 truncate"><CommentPage place={page} onPath={onPath} /></span> : null;
   const resolvedTag = resolution.resolved ? (
     <Badge appearance="outline" variant="success" className="shrink-0" data-testid="artifact-comment-resolved-tag">
       {formatMessage({ id: "artifacts.comments.resolvedTag" })}
@@ -156,7 +171,7 @@ export function ThreadCard({
   all.forEach((c, index) => {
     if (index === firstNew) {
       flush();
-      entries.push(<NewRepliesDivider key="new" count={newSet.size} />);
+      entries.push(<NewRepliesDivider key="new" count={newSet.size} wholeThread={index === 0} />);
     }
     if (expanded || (firstNew >= 0 && index >= firstNew)) {
       flush();
@@ -211,18 +226,8 @@ export function ThreadCard({
       {entries}
       {expanded ? pending.map((draft) => <PendingReplyDraft key={draft.id} draft={draft} thread={thread} />) : null}
       {expanded && resolution.resolved ? <ResolvedBy root={thread.root!} /> : null}
-      {!expanded ? null : replyMode && replying ? (
-        <ArtifactDismissableBox onDismiss={onStopReplying}>
-          <ArtifactCommentBox key={replying.key} mode={replyMode} draftOption={draftOption} onCancel={onStopReplying} onDone={onStopReplying} autoFocusKey={replying.key} />
-        </ArtifactDismissableBox>
-      ) : (replyOffered && comments?.data.capabilities.comment) || resolution.may || !single ? (
+      {expanded && (resolution.may || !single) ? (
         <div className="flex flex-wrap items-center gap-1">
-          {replyOffered && comments?.data.capabilities.comment ? (
-            <Button variant="ghost" size="md" onClick={reply} data-testid="artifact-comment-reply">
-              <Reply />
-              {formatMessage({ id: "artifacts.comments.reply" })}
-            </Button>
-          ) : null}
           <ResolveButton resolution={resolution} />
           {single ? null : (
             <Button variant="ghost" size="md" aria-expanded onClick={collapse} className="ms-auto text-foreground-muted" data-testid="artifact-comment-thread-collapse">
@@ -230,6 +235,16 @@ export function ThreadCard({
             </Button>
           )}
         </div>
+      ) : null}
+      {/* Selected thread always shows a standing reply box, matching the margin & popover cards (#proj-workspace:#447). */}
+      {canReply ? (
+        <ArtifactCommentBox
+          key={draftOption ? "drafts" : "post"}
+          mode={replyMode}
+          draftOption={draftOption}
+          onPosted={onReplyPosted}
+          inCard
+        />
       ) : null}
     </CommentCard>
   );
@@ -261,10 +276,13 @@ function OneLineEntry({ comment, highlight }: { comment: ArtifactComment; highli
   );
 }
 
-/** Where a thread's new comments start (new UI): a yellow rule either side of "New replies N". */
-function NewRepliesDivider({ count }: { count: number }) {
+/**
+ * Where a thread's new comments start (new UI): a yellow rule either side of "N new replies", or
+ * "N new comments" when the thread itself is new (its first comment is unseen).
+ */
+function NewRepliesDivider({ count, wholeThread }: { count: number; wholeThread: boolean }) {
   const { formatMessage } = useIntl();
-  const label = formatMessage({ id: "artifacts.comments.newReplies" }, { count });
+  const label = formatMessage({ id: wholeThread ? "artifacts.comments.newComments" : "artifacts.comments.newReplies" }, { count });
   return (
     <div role="separator" aria-label={label} className="flex items-center gap-2 py-0.5" data-testid="artifact-comment-new-divider">
       <span aria-hidden className="h-[1.5px] flex-1 bg-brand" />

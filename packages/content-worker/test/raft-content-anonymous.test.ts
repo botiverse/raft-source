@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import pdfjsPkg from "pdfjs-dist/package.json" with { type: "json" };
 import { FAMILY_ID, SERVER_ID, startRaftContent, USER_ID, type Published, type RaftContentApp } from "./raftContentHarness";
 import { samplePdf } from "./samplePdf";
+
+const PDFJS_VERSION = pdfjsPkg.version;
 
 /**
  * A signed-out visitor of a public Artifact (Raft's `/api/public/artifacts/:id/frame`): Raft asks
@@ -202,7 +205,7 @@ test("anonymous content is never shared-cacheable and is noindex", async (t) => 
     await app.publish({ "notes.md": "# Notes\n\n![dot](dot.svg)", "dot.svg": "<svg xmlns='http://www.w3.org/2000/svg'/>" }, { kind: "markdown", entry: "notes.md" }),
     await app.publish({ "report.pdf": samplePdf(["One"]) }, { kind: "pdf", entry: "report.pdf" }),
   ];
-  const paths = [["style.css", "app.js", "index.html", "missing.css"], ["notes.md", "notes.md.html", "dot.svg"], ["report.pdf", "report.pdf.html", "_raft-pdf/pdf.min.mjs"]];
+  const paths = [["style.css", "app.js", "index.html", "missing.css"], ["notes.md", "notes.md.html", "dot.svg"], ["report.pdf", "report.pdf.html"]];
   const responses: [string, Response][] = [];
   for (const [at, published] of versions.entries()) {
     const opened = await openAnonymous(app, published);
@@ -229,4 +232,11 @@ test("anonymous content is never shared-cacheable and is noindex", async (t) => 
     if (!name.startsWith("issue")) assert.match(response.headers.get("x-robots-tag") ?? "", /\bnoindex\b/, `${name}: x-robots-tag`);
     if (!response.bodyUsed) await response.body?.cancel();
   }
+
+  // Fixed build-time viewer assets (`/ _raft/static/…`, like `/__porthole/lib/`) carry no Artifact bytes and stay public + immutable + noindex.
+  const staticLib = await app.contentFetch(`${app.originOf(versions[2]!)}/_raft/static/pdfjs@${PDFJS_VERSION}/pdf.min.mjs`);
+  assert.equal(staticLib.status, 200);
+  assert.equal(staticLib.headers.get("cache-control"), "public, max-age=31536000, immutable");
+  assert.match(staticLib.headers.get("x-robots-tag") ?? "", /\bnoindex\b/);
+  await staticLib.body?.cancel();
 });

@@ -544,6 +544,33 @@ test("agent-api response contracts parse representative envelopes", () => {
       messageSeq: 2,
       unresolvedMentionHandles: [],
     },
+    messageForward: {
+      ok: true,
+      state: "sent",
+      source: {
+        channelId: "11111111-1111-4111-8111-111111111111",
+        target: "#proj-frontend",
+        channelType: "channel",
+        visibility: "public",
+        itemCount: 1,
+      },
+      results: [
+        {
+          target: "dm:@Artea",
+          canonicalTarget: "dm:@Artea",
+          channelId: "55555555-5555-4555-8555-555555555555",
+          status: "sent",
+          messageId: "77777777-7777-4777-8777-777777777777",
+          messageSeq: 42,
+          audience: {
+            outsideSourceHumanCount: 0,
+            outsideSourceAgentCount: 0,
+            crossServer: false,
+            expandsAudience: false,
+          },
+        },
+      ],
+    },
     messageResolve: {
       message: {
         message_id: "msg-1",
@@ -742,6 +769,8 @@ test("agent-api response contracts parse representative envelopes", () => {
     },
     inboxRead: { target: "app:stamp/pr-13754", kind: "app", entries: [{ id: "77777777-7777-4777-8777-777777777777", senderType: "third_party_app", senderName: "Stamp", content: "checks failed", mentioned: false }], unreadBefore: 3, remaining: 2, remainingCapped: false, consumed: false, nextCursor: null, app: { key: "stamp", name: "Stamp" }, related: { target: "#proj-workspace:#232" } },
     inboxDismiss: { dismissed: 2, conversations: 1, appItems: 1, skippedNeedsAck: 1, earliestActivityAt: "2026-11-01T00:00:00.000Z", remaining: 0 },
+    inboxAppFollow: { ok: true, target: "app:stamp/pr-13754", following: false, changed: true },
+    inboxAppMute: { ok: true, target: "app:stamp", category: "merged", muted: true, changed: true },
     inboxRows: { rows: [{ channelId: "11111111-1111-4111-8111-111111111111", target: "#proj-workspace", kind: "conversation", conversationKind: "channel", mentions: 0, lastReadSeq: 1199, activitySeq: 1203, unread: 3, latestSender: { name: "richard", type: "user" }, preview: "deploy is green", previewTruncated: false, firstUnreadAt: "2026-11-01T00:00:00.000Z", latestAt: "2026-11-01T00:05:00.000Z", preLaunch: false }], behind: 1, otherUnread: { conversations: 4, messages: 9, mentions: 1, dms: 2 } },
     serverUpdate: {
       id: "server-1",
@@ -1203,6 +1232,10 @@ test("agent-api response contracts parse representative envelopes", () => {
         recoveryCommand: "raft integration app rotate-secret --client drive9 --output <new-private-path>",
       },
     },
+    integrationAppReleaseNoteAdd: { app: { clientId: "client-uuid-1", clientKey: "drive9", clientName: "Drive9" }, note: { id: "1a2b3c4d-1111-4222-8333-444455556666", title: "Faster sync", body: "Sync now runs every minute.", createdAt: "2026-11-25T09:00:00.000Z", state: "pending_review", createdByType: "agent", rejectReason: null, reviewedAt: null, withdrawnAt: null, withdrawReason: null } },
+    integrationAppReleaseNoteList: { app: { clientId: "client-uuid-1", clientKey: "drive9", clientName: "Drive9" }, available: true, notes: [{ id: "1a2b3c4d-1111-4222-8333-444455556666", title: "Faster sync", body: "Sync now runs every minute.", createdAt: "2026-11-25T09:00:00.000Z", state: "pending_review", createdByType: "agent", rejectReason: null, reviewedAt: null, withdrawnAt: null, withdrawReason: null }], hasMore: false },
+    integrationAppReleaseNoteWithdraw: { app: { clientId: "client-uuid-1", clientKey: "drive9", clientName: "Drive9" }, note: { id: "1a2b3c4d-1111-4222-8333-444455556666", title: "Faster sync", body: "Sync now runs every minute.", createdAt: "2026-11-25T09:00:00.000Z", state: "withdrawn", createdByType: "agent", rejectReason: null, reviewedAt: null, withdrawnAt: "2026-11-25T10:00:00.000Z", withdrawReason: null }, alreadyWithdrawn: false },
+    integrationReleaseNotes: { app: { clientId: "client-uuid-1", clientKey: "drive9", clientName: "Drive9" }, available: true, notes: [{ id: "1a2b3c4d-1111-4222-8333-444455556666", title: "Faster sync", body: "Sync now runs every minute.", createdAt: "2026-11-25T09:00:00.000Z" }], hasMore: false },
     actionPrepare: {
       messageId: "msg-action-1",
       metadata: { kind: "action-card", state: "prepared" },
@@ -1211,6 +1244,8 @@ test("agent-api response contracts parse representative envelopes", () => {
       messageId: "msg-action-1",
       metadata: { kind: "action-card", state: "withdrawn" },
     },
+    actionList: { cards: [{ messageId: "1a2b3c4d-1111-4222-8333-444455556666", shortId: "1a2b3c4d", type: "question:ask", conversation: "#general", state: "open", waitsOn: "@alice", createdAt: "2026-10-30T09:00:00.000Z", withdrawable: true }] },
+    actionView: { messageId: "1a2b3c4d-1111-4222-8333-444455556666", shortId: "1a2b3c4d", readable: false, state: "withdrawn", withdrawable: true, open: false },
     actionOperations: { enabled: false, operations: [] },
     attachmentUpload: {
       id: "attachment-1",

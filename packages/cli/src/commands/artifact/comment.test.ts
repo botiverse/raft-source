@@ -96,7 +96,7 @@ test("follow and unfollow: PUT and DELETE, then where you stand and how to undo 
   assert.ok(off.stdout.endsWith("To follow it again: raft artifact follow pt_abc\n"), off.stdout);
 });
 
-test("comment: a link through --artifact, an extra argument refused, a hold shown with its code", async () => {
+test("comment: a link through --artifact, an extra argument refused, a hold shown by its sentence", async () => {
   const extra = await run(["artifact", "comment", "pt_abc", "LGTM"], "body", () => { throw new Error("no request expected"); });
   assert.ok(extra.stderr.includes("Unexpected argument: LGTM") && extra.stderr.includes("The comment goes on stdin"), extra.stderr);
 
@@ -122,7 +122,7 @@ test("comment: a link through --artifact, an extra argument refused, a hold show
   await program.parseAsync(["artifact", "comment", "--artifact", "https://app.raft.build/artifacts/pt_abc", "--path", "a.html"], { from: "user" }).catch(() => undefined);
   assert.deepEqual(requests, [`POST ${BASE}/pt_abc/comments`]);
   const err = stderr.join("");
-  assert.ok(err.includes("Held — not posted.") && err.includes("- v13 by @Tenny: a.html") && err.includes("Code: UNSEEN_CHANGES") && err.includes("run the same command again"), err);
+  assert.ok(err.includes("Held — not posted.") && err.includes("- v13 by @Tenny: a.html") && !err.includes("Code:") && err.includes("run the same command again"), err);
 });
 
 test("comment: over core's rate limit, the Server's sentence, when to retry, and the same command to run again with the comment on stdin; never retried", async () => {
@@ -277,7 +277,6 @@ test("comment --image: the Server refusing one image names which --image it was;
     const cut = await run(["artifact", "comment", "pt_abc", "--image", "./a.png"], "look", noRequest, () => ({ ok: false, status: 400, data: null, error: "x", errorCode: "SIZE_MISMATCH", errorBody: { error: "x", code: "SIZE_MISMATCH", details: { path: null, size: 12, actual: 8 } } }));
     assert.equal(cut.stderr, [
       "Error: --image ./a.png: The image didn't arrive whole (12 bytes sent, 8 received). Nothing was posted.",
-      "Code: SIZE_MISMATCH",
       "Next action: Run the same command again; if it's refused again, tell a human (it's a client bug).",
       "",
     ].join("\n"));
@@ -286,7 +285,6 @@ test("comment --image: the Server refusing one image names which --image it was;
     const storage = await run(["artifact", "comment", "pt_abc", "--image", "./a.png"], "look", noRequest, () => ({ ok: false, status: 503, data: null, error: unset, errorCode: "ARTIFACTS_STORAGE_UNAVAILABLE", errorBody: { error: unset, code: "ARTIFACTS_STORAGE_UNAVAILABLE" } }));
     assert.equal(storage.stderr, [
       `Error: --image ./a.png: ${unset} Nothing was posted.`,
-      "Code: ARTIFACTS_STORAGE_UNAVAILABLE",
       "Next action: Do what the error says.",
       "",
     ].join("\n"));

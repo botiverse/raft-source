@@ -442,6 +442,21 @@ describe("reconciler step 10a: the legacy close path acts on planExit", () => {
     }, { ...perTurn, launchedCliVersion: "9.9.9" });
   }, 30_000);
 
+  test("D6: a probe after a zero-evidence turn with nothing queued answers offline for that launch, not idle", async () => {
+    await withManager(async (h) => {
+      await h.manager.startAgent(AGENT, promptConfig({ name: AGENT, displayName: AGENT, sessionId: "session-1" }), message("the wake"), undefined, undefined, "launch-1");
+      await settle(() => h.children.length > 0, 2_000);
+      await h.cleanExit();
+      expect(plans(h).at(-1)).toMatchObject({ plan_kind: "zero_evidence_turn", plan_start: "next_wake" });
+      const shown = lastShown(h).activity;
+      expect(shown, "the exit is reported as a crash").toMatchObject({ launchId: "launch-1", detailKind: expect.not.stringMatching(/^idle$/) });
+
+      h.manager.respondToActivityProbe(AGENT, "probe-after-zero-evidence");
+      const probe = h.sent.find((msg) => msg.type === "agent:activity" && msg.probeId === "probe-after-zero-evidence");
+      expect(probe).toMatchObject({ launchId: "launch-1", detailKind: "runtime_unavailable" });
+    }, perTurn);
+  }, 20_000);
+
   test("D6: a turn with output clears the count, and a long-lived process never counts", async () => {
     await withManager(async (h) => {
       await startWithPending(h, "one");
@@ -482,7 +497,7 @@ describe("reconciler step 10a: the legacy close path acts on planExit", () => {
   test.each(["sent", "held"] as const)("D6: a send through the CLI (%s) is a sign the turn ran, with no event parsed", async (outcome) => {
     await withManager(async (h) => {
       await startWithPending(h, "one");
-      noteRaftMessageSendOutcome((h.m as any).agents.get(AGENT).runtimeTraceCounters, outcome);
+      noteRaftMessageSendOutcome((h.m as any).agents.get(AGENT).runtimeTraceCounters, { state: outcome });
       await h.cleanExit();
       expect(plans(h).at(-1)).toMatchObject({ plan_kind: "clean", crash_streak: 0 });
     }, perTurn);

@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { buildStatusReport, formatStatusReport, runStatus } from "./status";
+import { buildStatusReport, formatStatusReport, readStatusLocalFacts, runStatus, type StatusLocalFacts } from "./status";
 import { servicePidPath, serverConnectedMarkerPath } from "./paths";
 import { markFatalConfig, markTerminalUnlinked } from "./health";
 import { DEFAULT_SLOCK_SERVER_URL, LEGACY_PRODUCTION_SERVER_URL } from "./serverUrl";
@@ -431,7 +431,7 @@ test("status: terminal unlinked marker → health=unlinked, not generic disconne
       }),
     );
     await writeUnder(home, `servers/${SERVER_A}/runner.pid`, String(process.pid));
-    await markTerminalUnlinked(home, SERVER_A, `cm-${SERVER_A}`, 401);
+    await markTerminalUnlinked(home, SERVER_A, `cm-${SERVER_A}`, 401, "computer_revoked", Date.parse("2026-11-20T10:32:00.000Z"));
     const r = await buildStatusReport(home);
     const sa = r.servers.find((s) => s.serverId === SERVER_A);
     assert.ok(sa);
@@ -452,10 +452,121 @@ test("status: terminal unlinked marker → health=unlinked, not generic disconne
     }
     const out = lines.join("");
     assert.match(out, /\/alpha\s+unlinked\s+no\s+running \(pid \d+\)/);
-    assert.match(out, /server deleted\/unlinked this Computer or machine/);
-    assert.match(out, /raft-computer setup \/<serverSlug>/);
-    assert.match(out, /raft-computer status \/<serverSlug>/);
+    // The marker's real reason and time, not a generic "unlinked".
+    assert.match(out, /Disconnected: 2026-11-20T10:32:00\.000Z \(the server revoked this Computer's key, computer_revoked\)/);
+    assert.match(out, /Note: \/alpha refused this Computer's key on 2026-11-20 \(computer_revoked\)/);
+    assert.doesNotMatch(out, /computer_machine_unlinked/);
+    // Setup may already have been approved again: then restart; otherwise an owner or admin approves setup.
+    assert.match(out, /If an owner or admin has approved `raft-computer setup \/alpha` again since, run `raft-computer restart \/alpha`/);
+    assert.match(out, /Don't run attach/);
+    assert.doesNotMatch(out, /`raft-computer attach/);
     assert.doesNotMatch(out, /back up|move the stale/i);
+  });
+});
+
+test("status: nothing attached, but an earlier connection left a marker and an archive → says so, not \"run attach\"", async () => {
+  await withHome(async (home) => {
+    // What a revoked Computer leaves once setup archived its state: health.json and runner.state.json.unlinked-*.bak.
+    await markTerminalUnlinked(home, SERVER_A, `cm-${SERVER_A}`, 401, "computer_revoked", Date.parse("2026-11-20T10:32:00.000Z"));
+    const archive = `servers/${SERVER_A}/runner.state.json.unlinked-20261121T090000Z-ab12cd34.bak`;
+    await writeUnder(home, archive, JSON.stringify({
+      kind: "computer-attachment",
+      serverId: SERVER_A,
+      serverSlug: "aidoc",
+      serverMachineId: `cm-${SERVER_A}`,
+      apiKey: SECRET_KEY_A,
+      serverUrl: "https://api.example.test",
+    }));
+    const report = await buildStatusReport(home);
+    assert.equal(report.servers.length, 0);
+    const out = captureStatusLines(report, await readStatusLocalFacts(report));
+    assert.match(out, new RegExp(
+      `Attachments: {2}none now\\. This machine was previously attached to /aidoc \\(server ${SERVER_A}\\) as Computer cm-${SERVER_A}; ` +
+        "it was disconnected on 2026-11-20 \\(the server revoked this Computer's key, computer_revoked\\)\\. Old state archived at .*ab12cd34\\.bak\\.",
+    ));
+    assert.match(out, /Don't run attach.*approve `raft-computer setup \/aidoc` to reconnect it/);
+    assert.doesNotMatch(out, /`raft-computer attach/);
+    assert.equal(out.includes(SECRET_KEY_A), false, "the archived key is never printed");
+
+    // A truly new machine still gets the attach hint.
+    await rm(join(home, "computer"), { recursive: true, force: true });
+    const fresh = await buildStatusReport(home);
+    assert.match(captureStatusLines(fresh, await readStatusLocalFacts(fresh)), /Attachments: {2}none — run `raft-computer attach \/<serverSlug>`/);
+  });
+});
+
+test("status: a corrupt health.json marker (non-string time, unknown reason, control characters) is shown safely", async () => {
+  await withHome(async (home) => {
+    await writeUnder(home, `servers/${SERVER_A}/runner.state.json`, JSON.stringify({
+      kind: "computer-attachment",
+      serverId: SERVER_A,
+      serverSlug: "alpha",
+      serverMachineId: `cm-${SERVER_A}`,
+      apiKey: SECRET_KEY_A,
+      serverUrl: "https://api.example.test",
+    }));
+    await writeUnder(home, `servers/${SERVER_A}/health.json`, JSON.stringify({
+      crashes: [],
+      terminalUnlinked: { at: 12345, reason: "\u001b[31mevil", serverMachineId: `cm-${SERVER_A}`, statusCode: 401 },
+    }));
+    const unlinked = await buildStatusReport(home);
+    assert.equal(unlinked.servers[0]?.health, "unlinked");
+    const out = captureStatusLines(unlinked, await readStatusLocalFacts(unlinked));
+    assert.match(out, /Disconnected: time not recorded \(the server refused this Computer's key, reason not recorded\)/);
+    assert.match(out, /Note: \/alpha refused this Computer's key \(unknown\)/);
+    assert.equal(out.includes("\u001b"), false);
+
+    // The same marker on a server no longer attached: the history line copes too, and strips control characters.
+    await rm(join(home, "computer", "servers", SERVER_A, "runner.state.json"));
+    await writeUnder(home, `servers/${SERVER_A}/health.json`, JSON.stringify({
+      crashes: [],
+      terminalUnlinked: { at: "2026-11-20\u001b[2J", reason: 7, serverMachineId: "cm\u0007x", statusCode: 401 },
+    }));
+    const history = await buildStatusReport(home);
+    const historyOut = captureStatusLines(history, await readStatusLocalFacts(history));
+    assert.match(historyOut, /previously attached to server [^ ]+ as Computer cm x; it was disconnected on 2026-11-20 \(the server refused this Computer's key, reason not recorded\)/);
+    assert.equal(/[\u0000-\u0009\u000b-\u001f]/.test(historyOut), false);
+  });
+});
+
+test("status: server_not_found marker keeps health=unlinked but says the server was deleted and to detach", async () => {
+  await withHome(async (home) => {
+    await writeUnder(
+      home,
+      `servers/${SERVER_A}/runner.state.json`,
+      JSON.stringify({
+        kind: "computer-attachment",
+        serverId: SERVER_A,
+        serverSlug: "alpha",
+        serverMachineId: `cm-${SERVER_A}`,
+        apiKey: SECRET_KEY_A,
+        serverUrl: "https://api.example.test",
+        attachedAt: "2026-05-20T00:00:00.000Z",
+      }),
+    );
+    await markTerminalUnlinked(home, SERVER_A, `cm-${SERVER_A}`, 401, "server_not_found");
+    const r = await buildStatusReport(home);
+    const sa = r.servers.find((s) => s.serverId === SERVER_A);
+    // The JSON contract is unchanged: same health value, no new field.
+    assert.equal(sa?.health, "unlinked");
+    assert.equal(JSON.stringify(sa).includes("server_not_found"), false);
+
+    const lines: string[] = [];
+    const oldWrite = process.stdout.write;
+    process.stdout.write = ((chunk: string | Uint8Array) => {
+      lines.push(String(chunk));
+      return true;
+    }) as typeof process.stdout.write;
+    try {
+      await runStatus();
+    } finally {
+      process.stdout.write = oldWrite;
+    }
+    const out = lines.join("");
+    assert.match(out, /\/alpha\s+unlinked/);
+    assert.match(out, /The server \/alpha was deleted, so this Computer can no longer connect to it\./);
+    assert.match(out, /raft-computer detach \/alpha/);
+    assert.doesNotMatch(out, /raft-computer setup/);
   });
 });
 
@@ -531,7 +642,7 @@ async function writeRecordedRunner(home: string, serverId: string): Promise<void
   }));
 }
 
-function captureStatusLines(report: Awaited<ReturnType<typeof buildStatusReport>>): string {
+function captureStatusLines(report: Awaited<ReturnType<typeof buildStatusReport>>, facts?: StatusLocalFacts): string {
   const lines: string[] = [];
   const oldWrite = process.stdout.write;
   process.stdout.write = ((chunk: string | Uint8Array) => {
@@ -539,7 +650,7 @@ function captureStatusLines(report: Awaited<ReturnType<typeof buildStatusReport>
     return true;
   }) as typeof process.stdout.write;
   try {
-    formatStatusReport(report);
+    formatStatusReport(report, undefined, facts);
   } finally {
     process.stdout.write = oldWrite;
   }

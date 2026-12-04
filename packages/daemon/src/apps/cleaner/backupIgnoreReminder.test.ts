@@ -10,6 +10,10 @@ import {
   CLEANER_REMINDER_LARGEST_PREFIX,
   CLEANER_REMINDER_TOP_PATHS_PREFIX,
   backupIgnoreReminderSummary,
+  folderNamePrefix,
+  notAppliedLinesTexts,
+  prefixWildcardSuggestion,
+  prefixWildcardText,
   defaultMeasureWorkspaceDirectories,
   defaultScanWorkspaceRoot,
   largestDirectoryNames,
@@ -294,10 +298,12 @@ test("the summary names three at most and never counts the rest", () => {
   assert.deepEqual(backupIgnoreReminderSummary([], names), {
     summary: "Largest folders that still move: work/, data/, cache/.",
     namedCount: 3,
+    extrasShown: 0,
   });
   assert.deepEqual(backupIgnoreReminderSummary(["Disk is low (1.0 GiB free)."], { ...names, items: ["work/"] }), {
     summary: "Disk is low (1.0 GiB free). Largest folders that still move: work/.",
     namedCount: 1,
+    extrasShown: 0,
   });
 });
 
@@ -308,20 +314,24 @@ test("the names shown are always the first of the ranked list: one that does not
     assert.deepEqual(backupIgnoreReminderSummary([], { prefix, items: [long, "data/", "cache/"] }), {
       summary: CLEANER_BACKUP_IGNORE_REMINDER_GENERIC_SUMMARY,
       namedCount: 0,
+      extrasShown: 0,
     }, prefix);
     assert.deepEqual(backupIgnoreReminderSummary(["Disk is low (1.0 GiB free)."], { prefix, items: [long, "data/", "cache/"] }), {
       summary: "Disk is low (1.0 GiB free).",
       namedCount: 0,
+      extrasShown: 0,
     }, prefix);
     // The second does not fit: the first alone, not the first and the third.
     assert.deepEqual(backupIgnoreReminderSummary([], { prefix, items: ["work/", long, "cache/"] }), {
       summary: `${prefix}work/.`,
       namedCount: 1,
+      extrasShown: 0,
     }, prefix);
     // A name with a control character ends them the same way.
     assert.deepEqual(backupIgnoreReminderSummary([], { prefix, items: ["work/", "bad\u0007name/", "cache/"] }), {
       summary: `${prefix}work/.`,
       namedCount: 1,
+      extrasShown: 0,
     }, prefix);
     assert.deepEqual(backupIgnoreReminderSummary([], { prefix, items: ["bad\u0007name/", "work/"] }).namedCount, 0, prefix);
   }
@@ -404,3 +414,50 @@ test("namedFoldersStillMove: false only when each named folder is ignored, marke
     assert.equal(await namedFoldersStillMove(workspace, []), false);
   });
 });
+
+test("#27: extras ride after the names while they fit, the first fitting alternative each", () => {
+  const names = { prefix: CLEANER_REMINDER_LARGEST_PREFIX, items: ["wt-a/"] };
+  const wildcard = [prefixWildcardText({ line: "wt-*/", count: 12 })];
+  const notApplied = notAppliedLinesTexts(["data/[ab]", "x".repeat(40), "!keep"]);
+  assert.deepEqual(backupIgnoreReminderSummary([], names, null, [wildcard]), {
+    summary: "Largest folders that still move: wt-a/. wt-*/ matches 12 such folders.",
+    namedCount: 1,
+    extrasShown: 1,
+  });
+  // Too long with three lines: fewer are shown, never a cut sentence.
+  const both = backupIgnoreReminderSummary([], names, null, [wildcard, notApplied]);
+  assert.equal(both.extrasShown, 2);
+  assert.equal(both.summary, `Largest folders that still move: wt-a/. wt-*/ matches 12 such folders. Not applied (see the manual): "data/[ab]".`);
+  assert.ok(both.summary.length <= 120);
+  // Nothing else to say: the generic line, then the extras.
+  assert.equal(
+    backupIgnoreReminderSummary([], null, null, [notAppliedLinesTexts(["*"])]).summary,
+    `${CLEANER_BACKUP_IGNORE_REMINDER_GENERIC_SUMMARY} Not applied (see the manual): "*".`,
+  );
+  // The trailer keeps its room.
+  const trailer = "Then run raft migration retry to retry the move once.";
+  const withTrailer = backupIgnoreReminderSummary(["The last move failed: too large."], null, trailer, [notApplied]);
+  assert.ok(withTrailer.summary.endsWith(trailer));
+  assert.ok(withTrailer.summary.length <= 120);
+});
+
+test("#27: a long not-applied line is cut, so one of them always has room", () => {
+  const [three, two, one] = notAppliedLinesTexts(["a".repeat(100), "b", "c"]);
+  assert.equal(one, `Not applied (see the manual): "${"a".repeat(31)}…".`);
+  assert.ok(two!.length < three!.length);
+});
+
+test("#27: folder name prefixes and the prefix wildcard suggestion", () => {
+  assert.equal(folderNamePrefix("wt-ignore-glob"), "wt-");
+  assert.equal(folderNamePrefix("run12"), "run");
+  assert.equal(folderNamePrefix("data"), null);
+  assert.equal(folderNamePrefix("wt-"), null, "nothing after the separator");
+  const worktrees = ["wt-a", "wt-b", "wt-c", "data"];
+  assert.deepEqual(prefixWildcardSuggestion(["data/", "wt-b/"], worktrees), { line: "wt-*/", count: 3 });
+  assert.equal(prefixWildcardSuggestion(["wt-a/"], ["wt-a", "wt-b", "data"]), null, "too few siblings");
+  assert.equal(prefixWildcardSuggestion(["wt-a/"], worktrees, ["wt-keep"]), null, "would leave a kept folder behind");
+  assert.equal(prefixWildcardSuggestion(["repo/wt-a"], worktrees), null, "top-level names only");
+  assert.equal(prefixWildcardSuggestion(["[x-a/"], ["[x-a", "[x-b", "[x-c"]), null, "only a line the reader applies");
+  assert.deepEqual(prefixWildcardSuggestion(["run1/"], ["run1", "run2", "run30"]), { line: "run*/", count: 3 });
+});
+

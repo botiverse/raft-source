@@ -13,6 +13,7 @@ import { fakeArtifactSourceSlot } from "./fakeArtifactSourceSlot";
 import type { FakeAttachment, FakeAttachmentSavedEvent } from "./fakeArtifactSource";
 import type { ArtifactCard, ArtifactId, ArtifactReference, ArtifactVersionSummary, ArtifactViewerData } from "@botiverse/raft-shared";
 import type { ArtifactLinkTarget } from "./artifactLinks";
+import { reportOwnFollow } from "./artifactOwnFollows";
 import { artifactReaderScope } from "./artifactReaderScope";
 import { clearDashboardPages } from "./artifactDashboardCache";
 import { withoutViewerFrame } from "./artifactViewerFrame";
@@ -93,6 +94,17 @@ export async function deleteArtifactHere(id: ArtifactId): Promise<void> {
  */
 export async function renameArtifactHere(id: ArtifactId, title: string): Promise<ArtifactViewerData> {
   const next = await source.setTitle(id, title);
+  invalidateObjectSummary("artifact", id);
+  return next;
+}
+
+/**
+ * Follows or unfollows `id`, reports it to open home lists and viewers (`reportOwnFollow`),
+ * and invalidates summary cards so message cards reflect the new `following` state.
+ */
+export async function setArtifactFollowingHere(id: ArtifactId, following: boolean): Promise<{ following: boolean }> {
+  const next = await source.setFollowing(id, following);
+  reportOwnFollow(id, next.following);
   invalidateObjectSummary("artifact", id);
   return next;
 }
@@ -390,6 +402,15 @@ function coversArtifact(change: ObjectSummaryInvalidation, id: ArtifactId): bool
   return change.serverId === undefined || change.serverId === null || change.serverId === current;
 }
 
+/**
+ * The cards of `id`'s latest version on the page read it again (core's summaries: only that reference is forgotten,
+ * so its cards ask again in one request; pinned versions' stay kept). Nothing with a stand-in source, which keeps no
+ * summaries.
+ */
+export function rereadLatestArtifactCard(id: ArtifactId): void {
+  if (source.kind === "api") invalidateObjectSummaryRef(null, "artifact", artifactObjectRefOf({ id, version: null }));
+}
+
 /** Whether `doc` (the document the Artifact is drawn in: the main window's, or an object window's own) is hidden. */
 const pageHidden = (doc: Document | undefined) => typeof doc !== "undefined" && doc.visibilityState === "hidden";
 
@@ -443,7 +464,7 @@ export function useArtifactNewerVersion(card: Pick<ArtifactCard, "id" | "latestV
     };
     const ask = () => {
       if (pageHidden(doc)) return;
-      if (source.kind === "api") invalidateObjectSummaryRef(null, "artifact", artifactObjectRefOf({ id, version: null }));
+      if (source.kind === "api") rereadLatestArtifactCard(id);
       else read();
     };
     const onVisibility = () => {
@@ -454,7 +475,7 @@ export function useArtifactNewerVersion(card: Pick<ArtifactCard, "id" | "latestV
     });
     // Its live ping (objects/objectWatch.ts): a new version asks at once, as does a reconnect (one may have been missed).
     const unwatch = watchObject("artifact", id, (signal) => {
-      if (signal !== "comments") ask();
+      if (signal === "version" || signal === "resync") ask();
     });
     const timer = timers.setInterval(ask, ARTIFACT_LATEST_POLL_MS);
     doc?.addEventListener("visibilitychange", onVisibility);

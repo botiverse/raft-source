@@ -164,6 +164,7 @@ test("owners and admins read every live agent's moves, oldest first, mapped for 
     files: 42,
     failureKind: null,
     failureCode: null,
+    cannotRespond: null,
   });
   assert.deepEqual(body.migrations[1], {
     migrationRef: tooLarge.supportRef,
@@ -181,6 +182,7 @@ test("owners and admins read every live agent's moves, oldest first, mapped for 
     files: 900,
     failureKind: "too_large",
     failureCode: "JS_ZodError",
+    cannotRespond: null,
   });
   assert.deepEqual(body.migrations[2], {
     migrationRef: canceled.supportRef,
@@ -198,6 +200,7 @@ test("owners and admins read every live agent's moves, oldest first, mapped for 
     files: null,
     failureKind: null,
     failureCode: null,
+    cannotRespond: null,
   });
 
   // Over the limit, the newest are kept (still oldest first) and the cut is flagged.

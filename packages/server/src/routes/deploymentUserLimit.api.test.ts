@@ -11,7 +11,7 @@ import { createJoinLink } from "../services/inviteService";
 import { createServer, deleteServer } from "../services/serverService";
 import { setEditionForTest, useEdition } from "../test/edition";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableExternalChannelsFlag, seedUser, sha256 } from "../test/externalInviteFixture";
+import { seedUser, sha256 } from "../test/externalInviteFixture";
 import { seedBoundGuest } from "../test/guestFixture";
 
 // The Raft License's user limit (Part I §2; edition.ts HUMAN_USER_LIMIT,
@@ -102,7 +102,6 @@ async function acceptJoinLink(http: Http, server: Server, inviter: User, joiner:
 /** An external invite to a private channel of a new host server (owned by `hostOwner`) for `invitee`'s address. */
 async function seedExternalInvite(hostOwner: User, invitee: User): Promise<{ token: string; hostId: string }> {
   const host = await createServer("Host", `host-${randomUUID().slice(0, 8)}`, hostOwner.id);
-  await enableExternalChannelsFlag(host.id);
   const room = await createChannel(host.id, `room-${randomUUID().slice(0, 8)}`, undefined, "private", { type: "user", id: hostOwner.id });
   const token = randomBytes(32).toString("hex");
   await getDb().insert(channelExternalInvites).values({

@@ -7,6 +7,7 @@ import {
 import { getDb } from "../db/index";
 import { isShownUserAvatarUrl, isStoredServerScopedAvatarUrl } from "../services/avatarService";
 import { evaluateFeatureFlags } from "../services/featureFlagService";
+import { refuse } from "../lib/refusal";
 
 /**
  * Public server SEO (#proj-public-server-seo), step 1: the read-only API that
@@ -37,7 +38,7 @@ publicSearchRouter.use((req, res, next) => {
   // other method is refused here, before any lookup.
   if (req.method !== "GET" && req.method !== "HEAD") {
     res.set("Allow", "GET, HEAD");
-    res.status(405).json({ error: "Method not allowed" });
+    refuse(res, 405, { code: "method_not_allowed", error: "Method not allowed" });
     return;
   }
   next();
@@ -268,7 +269,7 @@ function senderColumns(alias: string, serverIdSql: SQL) {
 }
 
 function notFound(res: import("express").Response) {
-  res.status(404).json({ error: "Not found" });
+  refuse(res, 404, { code: "not_found", error: "Not found" });
 }
 
 // ── GET /servers/:serverPid ──────────────────────────────────────────────────

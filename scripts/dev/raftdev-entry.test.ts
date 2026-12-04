@@ -13,11 +13,17 @@ import { dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-import { computeOffset, janitorStopCommand, replicaServerPort, waitForQueryReady, webWindowCommand } from "./raftdev";
+import { computeOffset, janitorStopCommand, replicaServerPort, waitForQueryReady, webWindowCommand, workspaceComputerVersion } from "./raftdev";
 
 const projectDir = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 const raftdev = join(projectDir, "raftdev");
 const raftdevScript = join(projectDir, "scripts", "dev", "raftdev.ts");
+
+test("raftdev's daemon reports the workspace Computer version, so the server's version floor does not hold it", () => {
+  const version = workspaceComputerVersion(projectDir);
+  assert.equal(version, (JSON.parse(readFileSync(join(projectDir, "packages", "computer", "package.json"), "utf8")) as { version: string }).version);
+  assert.match(readFileSync(raftdevScript, "utf8"), /--computer-version \$\{shellQuote\(workspaceComputerVersion\(\)\)\}/);
+});
 
 test("the exact repository Node pin is at least the supported package engine floor", () => {
   const packageJson = JSON.parse(

@@ -29,6 +29,24 @@ export type AttentionHint = {
     k?: number;
     window_ms: number;
   };
+  /**
+   * Set only on a channel mute hint (#wg-ax:#51, shared channelMuteHint.ts):
+   * its facts. Additive; a Computer that does not know it ignores it and
+   * still prints `copy`.
+   */
+  channel_mute?: ChannelMuteHintFacts;
+};
+
+/** What a channel mute hint counted (channelMuteHint.ts). Counts only. */
+export type ChannelMuteHintFacts = {
+  /** Top-level messages in the channel since the agent's last post there, this one included. */
+  count: number;
+  /** The threshold it stands for: 10, 20, 40, 80, 160, then every 160. */
+  threshold: number;
+  /** 0 for 10 ... 4 for 160, 5 for 320, ... */
+  threshold_index: number;
+  /** Top-level messages until the next reminder. */
+  next_in: number;
 };
 
 export type AttentionDependencyOracleInput = {

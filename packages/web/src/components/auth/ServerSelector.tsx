@@ -6,7 +6,7 @@ import { useServerStore } from "../../store/serverStore";
 import type { Server } from "../../store/serverStore";
 import { useAuthStore } from "../../store/authStore";
 import Banner from "../ui/Banner";
-import { Input, Button, ListRowGroup, TextLink } from "@botiverse/raft-ui";
+import { Input, Button, helperText, ListRowGroup, TextLink } from "@botiverse/raft-ui";
 import CenteredCardFrame from "./CenteredCardFrame";
 import { AuthPageIntro } from "./AuthPageFrame";
 import FormField from "../ui/FormField";
@@ -15,6 +15,7 @@ import OnboardingCreateShell from "./OnboardingCreateShell";
 import ServerCreatePreview from "./ServerCreatePreview";
 import SignedInAs from "./SignedInAs";
 import { requestHostedOnboardingServerSwitch } from "../../embed/hostBridge";
+import { getServerViewsBridge } from "../../host/serverViews";
 import { ServerOptionCard } from "./ServerOptionCard";
 import { useServerNameAndSlug } from "./useServerNameAndSlug";
 import { DeploymentUserLimitText } from "../ui/DeploymentUserLimitText";
@@ -22,9 +23,10 @@ import { isDeploymentUserLimitRefusal } from "../../utils/deploymentUserLimit";
 
 interface ServerSelectorProps {
   onSelect: (server: Server) => void;
+  onDelegatedCreate?: () => void;
 }
 
-export default function ServerSelector({ onSelect }: ServerSelectorProps) {
+export default function ServerSelector({ onSelect, onDelegatedCreate }: ServerSelectorProps) {
   const { formatMessage } = useIntl();
   const servers = useServerStore((s) => s.servers);
   const createServer = useServerStore((s) => s.createServer);
@@ -98,6 +100,10 @@ export default function ServerSelector({ onSelect }: ServerSelectorProps) {
     setUserLimitRefused(false);
     try {
       const server = await createServer(name, slug);
+      if (getServerViewsBridge() && useServerStore.getState().current?.id !== server.id) {
+        onDelegatedCreate?.();
+        return;
+      }
       onSelect(server);
     } catch (err: any) {
       if (isDeploymentUserLimitRefusal(err)) {
@@ -150,7 +156,7 @@ export default function ServerSelector({ onSelect }: ServerSelectorProps) {
               )}
               <FormField
                 label={formatMessage({ id: "pages.serverSelector.serverNameLabel" })}
-                hint={formatMessage({ id: "pages.serverSelector.serverNameHelp" })}
+                hint={helperText(formatMessage({ id: "pages.serverSelector.serverNameHelp" }), { why: "audience", about: "server name" })}
                 htmlFor="server-create-name"
               >
                 <Input
@@ -165,7 +171,6 @@ export default function ServerSelector({ onSelect }: ServerSelectorProps) {
               </FormField>
               <FormField
                 label={formatMessage({ id: "pages.serverSelector.serverUrlLabel" })}
-                hint={formatMessage({ id: "pages.serverSelector.serverUrlHelp" })}
                 htmlFor="server-create-slug"
               >
                 <SlugInput

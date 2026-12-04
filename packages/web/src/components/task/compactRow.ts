@@ -55,8 +55,12 @@ export const COMPACT_ROW_BUTTON = `group ${COMPACT_ROW} outline-none hover:overl
  * included; the divider sits on the cell, at the list's divider inset (the
  * page's box: full bleed). Selected, or open beside the list, it takes the
  * cell's selected fill.
+ *
+ * Off-screen rows skip layout and paint via `content-visibility: auto` (with
+ * `auto` intrinsic sizing remembering measured heights once laid out) so
+ * pull-up load-more on long lists does not force O(N) full-list reflows.
  */
-export const COMPACT_ROW_SELECTABLE = "group/select relative isolate flex w-full min-w-0 items-stretch [-webkit-touch-callout:none] hover:overlay-subtle active:overlay-medium before:pointer-events-none before:absolute before:top-0 before:inset-x-[var(--compact-row-divider-inset,var(--compact-row-inset,0.75rem))] before:z-raised before:border-t before:border-line-hairline before:content-[''] first:before:hidden data-[selected]:bg-fill-cell-selected data-[current]:bg-fill-cell-selected";
+export const COMPACT_ROW_SELECTABLE = "group/select relative isolate flex w-full min-w-0 items-stretch [-webkit-touch-callout:none] [content-visibility:auto] [contain-intrinsic-block-size:auto_40px] hover:overlay-subtle active:overlay-medium before:pointer-events-none before:absolute before:top-0 before:inset-x-[var(--compact-row-divider-inset,var(--compact-row-inset,0.75rem))] before:z-raised before:border-t before:border-line-hairline before:content-[''] first:before:hidden data-[selected]:bg-fill-cell-selected data-[current]:bg-fill-cell-selected";
 
 /** The check box's gutter at the cell's inner start: 12px by touch, 8px with a mouse, a 20px slot. */
 export const COMPACT_ROW_SELECT_GUTTER = "flex shrink-0 items-center pl-3 md:pointer-fine:pl-2";

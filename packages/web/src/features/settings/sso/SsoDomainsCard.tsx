@@ -6,7 +6,7 @@ import { useIntl } from "react-intl";
 import ConfirmDialog from "../../../components/ConfirmDialog";
 import Banner from "../../../components/ui/Banner";
 import FormField from "../../../components/ui/FormField";
-import { addSsoDomain, removeSsoDomain, ssoErrorMessage, verifySsoDomain } from "./ssoApi";
+import { addSsoDomain, removeSsoDomain, ssoErrorCode, ssoErrorMessage, verifySsoDomain } from "./ssoApi";
 import type { SsoDomainView } from "./ssoApi";
 import { SsoDomainRow } from "./SsoDomainRow";
 
@@ -24,7 +24,6 @@ export function SsoDomainsCard({ serverId, domains, canManage, onDomainsChange }
   const { formatMessage } = useIntl();
   const [newDomain, setNewDomain] = useState("");
   const [adding, setAdding] = useState(false);
-  const [verifyingId, setVerifyingId] = useState<string | null>(null);
   const [removeTarget, setRemoveTarget] = useState<SsoDomainView | null>(null);
   const [error, setError] = useState("");
 
@@ -48,16 +47,18 @@ export function SsoDomainsCard({ serverId, domains, canManage, onDomainsChange }
     }
   }, [formatMessage, newDomain, onDomainsChange, serverId]);
 
-  const handleVerify = useCallback(async (domain: SsoDomainView) => {
-    setVerifyingId(domain.id);
-    setError("");
+  // The rows check unverified domains by themselves (#triage:#587 site 2);
+  // only a check someone pressed reports its failure here.
+  const handleVerify = useCallback(async (domain: SsoDomainView, manual: boolean) => {
+    if (manual) setError("");
     try {
       const checked = await verifySsoDomain(serverId, domain.id);
       onDomainsChange((current) => current.map((row) => (row.id === checked.id ? checked : row)));
     } catch (err) {
-      setError(ssoErrorMessage(err, formatMessage({ id: "settings.sso.failedVerifyDomain" })));
-    } finally {
-      setVerifyingId(null);
+      // Checked moments ago (the server's 10 s cooldown, e.g. a press right
+      // after the row checked itself): the row already shows that result.
+      if (ssoErrorCode(err) === "sso_domain_check_cooldown") return;
+      if (manual) setError(ssoErrorMessage(err, formatMessage({ id: "settings.sso.failedVerifyDomain" })));
     }
   }, [formatMessage, onDomainsChange, serverId]);
 
@@ -85,7 +86,6 @@ export function SsoDomainsCard({ serverId, domains, canManage, onDomainsChange }
             <SsoDomainRow
               key={domain.id}
               domain={domain}
-              verifying={verifyingId === domain.id}
               canManage={canManage}
               onVerify={handleVerify}
               onRequestRemove={setRemoveTarget}

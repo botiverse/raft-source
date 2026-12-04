@@ -144,7 +144,7 @@ function LoginPageForm({ onSwitchToRegister, onForgotPassword, accountLink, purp
       else await login(email, password);
     } catch (err: any) {
       const failed = formatMessage({ id: "pages.login.failed" });
-      const message = authServerErrorMessage(err, failed, formatMessage);
+      const message = authServerErrorMessage(err, failed);
       setError(message);
       // Only the bare "Sign-in failed" says nothing: its trace id lets us find what happened.
       setErrorTraceId(message === failed ? signInFailureTraceId(err) : null);

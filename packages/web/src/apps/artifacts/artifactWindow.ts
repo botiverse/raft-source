@@ -89,6 +89,15 @@ export function opensArtifactWindows(): boolean {
   return !(/Macintosh|Mac OS X/i.test(userAgent) && (nav.maxTouchPoints ?? 0) > 1);
 }
 
+/**
+ * Raft installed as a home-screen PWA on a phone or tablet (`isInstalledWebApp()`, not Raft Desktop, and not a
+ * computer where `opensArtifactWindows()` opens a window beside the app): `_blank` bounces out to the system browser
+ * (`raft-design` Navigation / `#proj-workspace:#399`), so Layer-1 "Open in new page" actions stay hidden there.
+ */
+export function isStandaloneMobileWebApp(): boolean {
+  return typeof window !== "undefined" && !isElectronDesktopShell() && isInstalledWebApp() && !opensArtifactWindows();
+}
+
 /** The label of an Open in new page action: "Open in new window" where it is one, else the surface's own (`inBrowser`). */
 export function artifactOpenLabelId<T extends string>(inBrowser: T): T | "artifacts.card.openInNewWindow" {
   return opensArtifactWindows() ? "artifacts.card.openInNewWindow" : inBrowser;

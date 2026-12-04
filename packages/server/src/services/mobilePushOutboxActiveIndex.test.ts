@@ -4,7 +4,6 @@
 // staging/prod and make the migration a no-op), and the table carries the
 // autovacuum / no-truncate options of migration 0359.
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
@@ -19,10 +18,6 @@ import {
 } from "../../scripts/mobile-push-outbox-active-index";
 
 const SERVER_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 test("migrations build the active-row index exactly as the create/verify scripts expect", async ({ db }) => {
   void db;

@@ -28,7 +28,9 @@ import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import { getDb } from "../db/index";
 import { agentCredentials, agents, computers, sessionFamilies } from "../db/schema";
 import { broadcastAgentCredentialRevocation, dropMachineConnectionEverywhere } from "../replicaRouter";
+import { computerRevocationCauseOf, computerRevocationColumns } from "./computerRevocationCause";
 import { newAuditOperationId, recordIntegrationAuditEvent } from "./integrationAuditService";
+import { liveDeviceSessionAgentCredential, liveDeviceSessionComputer } from "./securityRevokeSelection";
 
 export const DEVICE_LOGIN_REVOKED_REASON = "device_login_revoked";
 
@@ -44,16 +46,22 @@ const unique = (values: Array<string | null | undefined>): string[] =>
 /** Revokes every still-live key the family handed out, audits each, and returns what closing them reaches. */
 async function revokeDeviceSessionKeys(input: { familyId: string; userId: string; sessionRevokedReason: string | null; now: Date }): Promise<DeviceSessionKeyReach> {
   return await getDb().transaction(async (tx) => {
+    const operationId = newAuditOperationId();
     // Computers first: a runner mint in flight holds its Computer row FOR SHARE until it commits.
+    // Why, in the same write (#603): this person's sign-in, which held the key, was signed out.
     const keys = await tx
       .update(computers)
-      .set({ revokedAt: input.now, revokedReason: DEVICE_LOGIN_REVOKED_REASON })
-      .where(and(eq(computers.keyIssuedBySessionFamilyId, input.familyId), isNull(computers.revokedAt)))
+      .set({
+        revokedAt: input.now,
+        revokedReason: DEVICE_LOGIN_REVOKED_REASON,
+        ...computerRevocationColumns(computerRevocationCauseOf({ via: "device_login_revoked", sessionUserId: input.userId }), operationId),
+      })
+      .where(liveDeviceSessionComputer(input.familyId))
       .returning({ computerId: computers.id, computerName: computers.name, machineId: computers.machineId, serverId: computers.serverId });
     const credentials = await tx
       .update(agentCredentials)
       .set({ revokedAt: input.now, revokedReason: DEVICE_LOGIN_REVOKED_REASON })
-      .where(and(eq(agentCredentials.issuedBySessionFamilyId, input.familyId), isNull(agentCredentials.revokedAt)))
+      .where(liveDeviceSessionAgentCredential(input.familyId))
       .returning({ credentialId: agentCredentials.id, agentId: agentCredentials.agentId });
     if (keys.length === 0 && credentials.length === 0) return { agentIds: [], machineIds: [] };
 
@@ -71,7 +79,6 @@ async function revokeDeviceSessionKeys(input: { familyId: string; userId: string
       requester: { type: "human" as const, id: input.userId },
       subject: { type: "human" as const, id: input.userId },
     };
-    const operationId = newAuditOperationId();
     for (const credential of credentials) {
       await recordIntegrationAuditEvent({
         ...audit,

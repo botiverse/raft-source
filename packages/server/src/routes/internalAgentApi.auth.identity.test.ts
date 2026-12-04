@@ -3,6 +3,8 @@
 // directories and mute, profiles, joint channel joins, rosters.
 // Shared fixtures: ./internalAgentApi.auth.testkit.ts.
 import { createApiTest } from "../test/integration/apiTest";
+import { waitForRequestSpans } from "../test/handlerTraceEvents";
+import { vi } from "vitest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import argon2 from "argon2";
@@ -22,12 +24,15 @@ import {
   jointChannels,
   jointChannelServers,
   machines,
+  oauthClientInstalls,
   serverAgentMembers,
   serverMembers,
   servers as serversTable,
   users,
 } from "../db/schema";
 import { createAgent } from "../services/agentService";
+import { registerMachine } from "../services/machineService";
+import { createOAuthClient } from "../services/oauthService";
 import { placeAgentOnMachine } from "../test/agentMachineFixture";
 import { createChannel, addAgent, addHuman, getOrCreateThread } from "../services/channelService";
 import { createMessage } from "../services/messageService";
@@ -41,6 +46,18 @@ import {
   maskedResponse,
   fetchAgentProfile,
 } from "./internalAgentApi.auth.testkit";
+
+// Agents' roles are member or admin, both holding viewMachines: to check a
+// caller without it, this switch makes the capability check answer no.
+const viewMachinesDenied = vi.hoisted(() => ({ on: false }));
+vi.mock("../lib/actorPermissions", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../lib/actorPermissions")>();
+  return {
+    ...actual,
+    actorHasServerCapability: (actor: Parameters<typeof actual.actorHasServerCapability>[0], capability: Parameters<typeof actual.actorHasServerCapability>[1]) =>
+      viewMachinesDenied.on && capability === "viewMachines" ? false : actual.actorHasServerCapability(actor, capability),
+  };
+});
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -169,7 +186,7 @@ test("agent-api server info and channel membership use the bound runner identity
   });
   await assertCapabilityDenied(
     deniedUpdateChannel,
-    "Agent requires editChannelMetadata or changeChannelVisibility capability to update channels",
+    "Your role on this server doesn't let you change this channel.",
     "member agent channel update",
   );
   const [channelAfterDeniedUpdate] = await db
@@ -185,7 +202,7 @@ test("agent-api server info and channel membership use the bound runner identity
   });
   await assertCapabilityDenied(
     deniedRemoveMember,
-    "Agent requires removeChannelMembers capability to remove channel members",
+    "Your role on this server doesn't let you remove members from this channel.",
     "member agent channel remove-member",
   );
   const [ownerMembershipAfterDeniedRemove] = await db
@@ -201,7 +218,7 @@ test("agent-api server info and channel membership use the bound runner identity
   });
   await assertCapabilityDenied(
     deniedUpdateServer,
-    "Agent requires editServerSettings capability to edit the server profile",
+    "Your role on this server doesn't let you change this server's profile.",
     "member agent server update",
   );
   const [serverAfterDeniedUpdate] = await db
@@ -301,11 +318,11 @@ test("agent-api server info and channel membership use the bound runner identity
   assert.equal(updateServerBody.id, fixture.serverId);
   assert.equal(updateServerBody.name, "Agent API Renamed Server");
 
-  const createSpan = sink.getAllSpans().find((span) =>
+  const [createSpan] = await waitForRequestSpans(() => sink.getAllSpans().filter((span) =>
     span.name === "server.http.request"
     && span.attrs?.route_pattern === "/internal/agent-api/channels"
     && span.events.some((event) => event.name === "agent_channel_create.created")
-  );
+  ));
   assert.ok(createSpan, "expected agent-api channel create trace span");
   const traceEvents = new Map(createSpan.events.map((event) => [event.name, event]));
   assert.equal(traceEvents.get("agent_channel_create.request.started")?.attrs?.actor_server_match, true);
@@ -321,11 +338,11 @@ test("agent-api server info and channel membership use the bound runner identity
   assert.equal(createSpan.attrs?.agent_id_hash, agentHash);
   assert.equal(createSpan.attrs?.agent_id_present, true);
 
-  const addMemberSpan = sink.getAllSpans().find((span) =>
+  const [addMemberSpan] = await waitForRequestSpans(() => sink.getAllSpans().filter((span) =>
     span.name === "server.http.request"
     && span.attrs?.route_pattern === "/internal/agent-api/channels/:channelId/members"
     && span.events.some((event) => event.name === "agent_channel_member_add.added")
-  );
+  ));
   assert.ok(addMemberSpan, "expected agent-api channel add-member trace span");
   const addMemberEvents = new Map(addMemberSpan.events.map((event) => [event.name, event]));
   assert.equal(addMemberEvents.get("agent_channel_member_add.request.started")?.attrs?.actor_server_match, true);
@@ -337,11 +354,11 @@ test("agent-api server info and channel membership use the bound runner identity
   assert.equal(addMemberTraceEvents.some((event) => Object.values(event.attrs ?? {}).includes(targetHuman.id)), false);
   assert.equal(addMemberTraceEvents.some((event) => Object.values(event.attrs ?? {}).includes(peerAgent.id)), false);
 
-  const updateChannelSpan = sink.getAllSpans().find((span) =>
+  const [updateChannelSpan] = await waitForRequestSpans(() => sink.getAllSpans().filter((span) =>
     span.name === "server.http.request"
     && span.attrs?.route_pattern === "/internal/agent-api/channels/:channelId"
     && span.events.some((event) => event.name === "agent_channel_update.updated")
-  );
+  ));
   assert.ok(updateChannelSpan, "expected agent-api channel update trace span");
   const updateChannelEvents = new Map(updateChannelSpan.events.map((event) => [event.name, event]));
   assert.equal(updateChannelEvents.get("agent_channel_update.authorization.checked")?.attrs?.outcome, "allowed");
@@ -368,11 +385,11 @@ test("agent-api server info and channel membership use the bound runner identity
   );
   assert.equal(updateChannelTraceEvents.some((event) => Object.values(event.attrs ?? {}).includes(fixture.agentId)), false);
 
-  const removeMemberSpan = sink.getAllSpans().find((span) =>
+  const [removeMemberSpan] = await waitForRequestSpans(() => sink.getAllSpans().filter((span) =>
     span.name === "server.http.request"
     && span.attrs?.route_pattern === "/internal/agent-api/channels/:channelId/members"
     && span.events.some((event) => event.name === "agent_channel_member_remove.removed")
-  );
+  ));
   assert.ok(removeMemberSpan, "expected agent-api channel remove-member trace span");
   const removeMemberEvents = new Map(removeMemberSpan.events.map((event) => [event.name, event]));
   assert.equal(removeMemberEvents.get("agent_channel_member_remove.authorization.checked")?.attrs?.outcome, "allowed");
@@ -382,11 +399,11 @@ test("agent-api server info and channel membership use the bound runner identity
   assert.equal(removeMemberTraceEvents.some((event) => Object.values(event.attrs ?? {}).includes(fixture.agentId)), false);
   assert.equal(removeMemberTraceEvents.some((event) => Object.values(event.attrs ?? {}).includes(peerAgent.id)), false);
 
-  const updateServerSpan = sink.getAllSpans().find((span) =>
+  const [updateServerSpan] = await waitForRequestSpans(() => sink.getAllSpans().filter((span) =>
     span.name === "server.http.request"
     && span.attrs?.route_pattern === "/internal/agent-api/server"
     && span.events.some((event) => event.name === "agent_server_profile.updated")
-  );
+  ));
   assert.ok(updateServerSpan, "expected agent-api server update trace span");
   const updateServerEvents = new Map(updateServerSpan.events.map((event) => [event.name, event]));
   assert.equal(updateServerEvents.get("agent_server_profile.authorization.checked")?.attrs?.outcome, "allowed");
@@ -430,6 +447,67 @@ test("agent-api server info and channel members respect hidden human directory",
   assert.ok(memberListBody.agents?.some((candidate) => (
     candidate.name === "AgentApiAuthBot" && candidate.role === "member"
   )), "agent channel member rows should expose server role labels");
+});
+
+test("agent-api server info and user info show Computers (name, description, online) only to a caller with viewMachines, and only the agents serverInfo lists", async ({ app }) => {
+  const fixture = await seedAuthFixture();
+  const db = getDb();
+  await db.update(machines).set({ description: "Browser QA only.\nNo deploys from here." }).where(eq(machines.id, fixture.machineId));
+  const { machine: spare } = await registerMachine(fixture.serverId, fixture.ownerId, "agent-api-auth-spare");
+  const unplaced = await createAgent(fixture.serverId, `unplaced-${randomUUID().slice(0, 8)}`, { runtime: "claude", model: "sonnet" });
+  await placeAgentOnMachine(unplaced.id, null);
+  // An agent serverInfo does not list (a removed App Bot: its installation is
+  // not active) runs on the fixture's Computer: never listed under it.
+  const { client } = await createOAuthClient({ serverId: fixture.serverId, createdByUserId: fixture.ownerId, clientId: `computers-bot-${randomUUID().slice(0, 8)}`, name: "Computers Bot App", enableBot: true });
+  const [install] = await db.insert(oauthClientInstalls).values({ serverId: fixture.serverId, clientId: client.id, installedByUserId: fixture.ownerId, status: "suspended", botGrant: "pending" }).returning();
+  const hiddenBot = await createAgent(fixture.serverId, `hidden-bot-${randomUUID().slice(0, 8)}`, { runtime: "claude", model: "sonnet" });
+  await db.update(agentsTable).set({ managedByAppInstallId: install!.id }).where(eq(agentsTable.id, hiddenBot.id));
+  await placeAgentOnMachine(hiddenBot.id, fixture.machineId);
+  const orchestrator = app.app.get("agentOrchestrator") as Record<string, unknown>;
+  Object.assign(orchestrator, { getMachineStatus: async (machineId: string) => (machineId === fixture.machineId ? "online" : "offline") });
+
+  type Computer = { name: string; description: string | null; online: boolean; agents: string[] };
+  type ServerBody = { agents: Array<{ name: string; computer?: unknown }>; computers?: Computer[] | null };
+  const serverInfo = async () => {
+    const res = await fetch(`${app.baseUrl}/internal/agent-api/server`, { headers: jsonHeaders(fixture.agentApiKey) });
+    assert.equal(res.status, 200);
+    return await res.json() as ServerBody;
+  };
+  const userInfo = async (name: string) => {
+    const res = await fetch(`${app.baseUrl}/internal/agent-api/users/${encodeURIComponent(name)}/channels`, { headers: jsonHeaders(fixture.agentApiKey) });
+    const body = await res.json() as { user: Record<string, unknown> };
+    assert.equal(res.status, 200, JSON.stringify(body));
+    return body.user;
+  };
+
+  const allowed = await serverInfo();
+  assert.deepEqual(allowed.computers, [
+    { name: "agent-api-auth-machine", description: "Browser QA only.\nNo deploys from here.", online: true, agents: ["AgentApiAuthBot"] },
+    { name: spare.name, description: null, online: false, agents: [] },
+  ]);
+  assert.ok(!allowed.agents.some((agent) => agent.name === hiddenBot.name), "precondition: serverInfo does not list the removed Bot");
+  const computerOf = (body: ServerBody, name: string) => body.agents.find((agent) => agent.name === name)?.computer;
+  assert.deepEqual(computerOf(allowed, "AgentApiAuthBot"), { name: "agent-api-auth-machine", description: "Browser QA only.\nNo deploys from here.", online: true });
+  assert.equal(computerOf(allowed, unplaced.name), null);
+  // No other Computer fact goes out: no id, hostname, OS, usage, paths or owner.
+  const allowedText = JSON.stringify(allowed.computers) + JSON.stringify(allowed.agents.map((agent) => agent.computer));
+  for (const secret of [fixture.machineId, spare.id, fixture.ownerId, "hostname", "\"os\"", "userId", "owner"]) {
+    assert.ok(!allowedText.includes(secret), `no ${secret} in the Computer data`);
+  }
+  // user info's agent entry is its serverInfo entry.
+  assert.deepEqual(await userInfo("AgentApiAuthBot"), allowed.agents.find((agent) => agent.name === "AgentApiAuthBot"));
+  assert.equal((await userInfo(unplaced.name)).computer, null);
+
+  viewMachinesDenied.on = true;
+  try {
+    const denied = await serverInfo();
+    assert.equal(denied.computers, null);
+    assert.ok(denied.agents.every((agent) => !("computer" in agent)), "no agent carries a computer");
+    assert.ok(!JSON.stringify(denied).includes("agent-api-auth-spare"), "no Computer name anywhere");
+    assert.equal("computer" in (await userInfo("AgentApiAuthBot")), false);
+  } finally {
+    viewMachinesDenied.on = false;
+  }
 });
 
 test("agent profile lookup of a hidden human @handle answers exactly like a missing handle", async ({ app }) => {
@@ -544,6 +622,9 @@ test("agent-api channel mute is agent receiver-keyed and visible in server info"
     "mute receipt must not claim parent mute suppresses followed-thread delivery",
   );
   assert.match(muteBody.attention?.catchUp ?? "", /history/);
+  // Both mute requests' spans first, so the absence below is checked against them.
+  await waitForRequestSpans(() => sink.getAllSpans().filter((span) =>
+    span.name === "server.http.request" && String(span.attrs?.route_pattern ?? "").endsWith("/mute")), 2);
   const traceEventsAfterManualMute = sink.getAllSpans().flatMap((span) => span.events);
   assert.equal(
     traceEventsAfterManualMute.filter((event) => event.name === "attention_hint_accepted").length,
@@ -632,9 +713,10 @@ test("agent-api channel mute is agent receiver-keyed and visible in server info"
     }),
   });
   assert.equal(hintMute.status, 200);
-  const acceptedEvents = sink.getAllSpans()
+  await hintMute.text();
+  const acceptedEvents = await waitForRequestSpans(() => sink.getAllSpans()
     .flatMap((span) => span.events)
-    .filter((event) => event.name === "attention_hint_accepted");
+    .filter((event) => event.name === "attention_hint_accepted"));
   assert.equal(acceptedEvents.length, 1);
   assert.equal(acceptedEvents[0]?.attrs?.schema, "attention-dependency-hint.v1");
   assert.equal(acceptedEvents[0]?.attrs?.trigger, "M3");
@@ -651,8 +733,9 @@ test("an unknown agent key is traced by a hash of its prefix, never the key", as
     headers: { Authorization: `Bearer ${unknownKey}` },
   });
   assert.equal(res.status, 401);
+  await res.text();
 
-  const [span] = sink.getAllSpans().filter((candidate) => candidate.name === "server.http.request");
+  const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) => candidate.name === "server.http.request"));
   assert.ok(span);
   const lookup = span.events.find((event) => event.name === "agent_credential_auth.credential_lookup.finished");
   assert.equal(lookup?.attrs?.candidate_count, 0);
@@ -669,11 +752,12 @@ test("agent credential auth records phase traces", async ({ app }) => {
     headers: jsonHeaders(fixture.agentApiKey),
   });
   assert.equal(first.status, 200);
+  await first.text();
 
-  const spans = sink.getAllSpans().filter((span) =>
+  const spans = await waitForRequestSpans(() => sink.getAllSpans().filter((span) =>
     span.name === "server.http.request"
     && span.attrs?.route_pattern === "/internal/agent-api/server"
-  );
+  ));
   assert.equal(spans.length, 1);
   const [firstSpan] = spans;
   assert.ok(firstSpan);

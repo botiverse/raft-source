@@ -13,11 +13,13 @@ import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
 import { CliError, type CliErrorCode } from "../../core/errors";
 import { writeText, NL } from "../../core/renderer";
-import { formatMessages } from "./_format";
+import { formatMessages, formatResolveContinues, formatTarget } from "./_format";
+import { recordConsumedExactSeqs } from "./_consumedSeqState";
 import { elideSeenSenders } from "./_senderElision";
 
 interface ResolveOpts {
   forwarded?: string;
+  from?: string;
 }
 
 interface ResolveMessageData {
@@ -54,7 +56,7 @@ function mapResolveError(res: ApiResponse<unknown>): {
     return {
       code: "AMBIGUOUS_ID",
       message,
-      suggestedNextAction: "Use the full message UUID instead of the 8-character short id.",
+      suggestedNextAction: res.suggestedNextAction ?? "Use the full message UUID instead of the 8-character short id.",
     };
   }
   if (res.errorCode === "HISTORY_LIMITED") {
@@ -62,13 +64,15 @@ function mapResolveError(res: ApiResponse<unknown>): {
     // than the server plan's history window: the server's error says so.
     return { code: "HISTORY_LIMITED", message };
   }
+  // refusal-ok: a 404 is the honest "no such message, or not visible" (NOT_FOUND is the code the CLI reads, errors.ts).
   if (res.errorCode === "NOT_FOUND" || res.status === 404) {
     return {
       code: "NOT_FOUND",
       message,
-      suggestedNextAction: "Use raft message search to find the message, or raft message read --around only when you want nearby context rather than proof that this id exists.",
+      suggestedNextAction: res.suggestedNextAction ?? "Use raft message search to find the message, or raft message read --around only when you want nearby context rather than proof that this id exists.",
     };
   }
+  // refusal-ok: a 400 is the honest "this request can't be read"; its sentence and step are the Server's.
   if (res.errorCode === "INVALID_ARG" || res.status === 400) {
     // The Server's step, e.g. the forwarded message numbers this forward has.
     return { code: "INVALID_ARG", message, ...(res.suggestedNextAction ? { suggestedNextAction: res.suggestedNextAction } : {}) };
@@ -89,9 +93,15 @@ export const messageResolveCommand = defineCommand(
         flags: "--forwarded <n>",
         description: "Print forwarded message n of this forward whole (n as in \"Forwarded message n\")",
       },
+      {
+        flags: "--from <n>",
+        description: "Print the message's body from this point: the number a \"Message continues\" line printed",
+      },
     ],
     helpAfter:
-      "\nTo see the messages around it, use: raft message read --target <target> --around <id>\n",
+      "\nTo see the messages around it, use: raft message read --target <target> --around <id>\n" +
+      "A long body prints a page at a time; the last line names the read for the rest.\n" +
+      "The message printed to its end counts as read by you; when it is the next unread one in its conversation, your read position moves past it (not with --forwarded).\n",
   },
   async (ctx, rawId: string, opts: ResolveOpts = {}) => {
     const id = rawId?.trim();
@@ -109,11 +119,24 @@ export const messageResolveCommand = defineCommand(
       });
     }
 
+    const from = opts.from?.trim();
+    if (from !== undefined && !/^(0|[1-9][0-9]{0,9})$/.test(from)) {
+      throw new CliError({
+        message: "--from takes the number a \"Message continues\" line printed",
+        suggestedNextAction: `Read the message from its start: raft message resolve ${id}`,
+      });
+    }
+    if (from !== undefined && forwarded !== undefined) {
+      throw new CliError({ message: "--from and --forwarded don't go together: a forwarded message prints whole." });
+    }
+
     const agentContext = ctx.loadAgentContext();
     const client = ctx.createApiClient(agentContext);
+    // `from` is always sent (0 at first), so the Server pages the body for
+    // this CLI instead of noting in it that the rest can't be read.
     const res = await createAgentApiSurfaceClient(client).messages.resolve(
       { msgId: asMessageId(id) },
-      forwarded === undefined ? undefined : { forwarded },
+      forwarded === undefined ? { from: from ?? "0" } : { forwarded },
     );
     if (!res.ok) {
       const mapped = mapResolveError(res);
@@ -142,6 +165,19 @@ export const messageResolveCommand = defineCommand(
     }], agentContext.agentId);
     writeText(ctx.io, formatMessages(senders.messages), NL);
     await senders.settle(ctx.io);
+    // A body longer than a page: the read for the rest, and not seen yet.
+    const next = res.data?.body_page?.next;
+    if (typeof next === "number") {
+      writeText(ctx.io, formatResolveContinues(typeof message.message_id === "string" ? message.message_id : id, next), NL);
+      return;
+    }
+    // The whole message was printed: seen, by its exact seq (one message is
+    // no proof the ones before it were read), as the Computer books it. One
+    // forwarded message (`--forwarded`) is not the message.
+    const seq = (message as { seq?: unknown }).seq;
+    if (forwarded === undefined && typeof seq === "number" && Number.isInteger(seq) && seq > 0) {
+      recordConsumedExactSeqs(agentContext.agentId, { [formatTarget(message as Parameters<typeof formatTarget>[0])]: [seq] });
+    }
   },
 );
 

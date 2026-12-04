@@ -1,13 +1,13 @@
-import { Badge, Banner, BannerAction, BannerDescription, Status, Button, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger, IconTile, ListRow, ListRowBody, ListRowBottom, ListRowDescription, ListRowGroup, ListRowTitle, ListRowTop, Separator, Spinner, TextLink } from "@botiverse/raft-ui";
+import { Badge, Banner, BannerAction, BannerDescription, Status, Button, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger, IconTile, ListRow, ListRowBody, ListRowBottom, ListRowDescription, ListRowGroup, ListRowTitle, ListRowTop, Separator, TextLink, helperText } from "@botiverse/raft-ui";
 import { Meter, MeterHeader, MeterIndicator, MeterLabel, MeterTrack, MeterValue } from "@botiverse/raft-ui/wip";
 import CloseButton from "../ui/CloseButton";
-import { allModelsUsageAccount, currentTimeMs, getRuntimeDisplayName, isClaudeOAuthAppsWindow, RUNTIME_ACCOUNT_USAGE_TEMPORARILY_UNAVAILABLE_CODE, runtimeAuthSignsInPerProvider, runtimeAuthStatusOnly } from "@botiverse/raft-shared";
+import { allModelsUsageAccount, currentTimeMs, isPlausibleUsageResetAt, setClockTimeout, getRuntimeDisplayName, isClaudeOAuthAppsWindow, RUNTIME_ACCOUNT_USAGE_TEMPORARILY_UNAVAILABLE_CODE, runtimeAuthSignsInPerProvider, runtimeAuthStatusOnly } from "@botiverse/raft-shared";
 import type { Readiness, RuntimeAccountUsageProvider, RuntimeAccountUsageWindow, RuntimeAuthRuntime, RuntimeAuthSignedInProvider, RuntimeAuthStatus, RuntimeUpdateCheck } from "@botiverse/raft-shared";
 import { unsupportedReasonBadgeId, unsupportedReasonTextId } from "./runtimeUsageUnsupportedReason";
 import { formatReadiness, readinessBody, readinessHeading, readinessHolds } from "../../utils/readinessCopy";
-import { Ellipsis, TriangleAlert, KeyRound, ListChecks, LogIn, LogOut, Plus, RefreshCw, TimerReset, UserRound, X } from "lucide-react";
-import { Fragment, useCallback } from "react";
-import type { ReactNode } from "react";
+import { Ellipsis, TriangleAlert, KeyRound, ListChecks, LogIn, LogOut, Plus, TimerReset, UserRound, X } from "lucide-react";
+import { Fragment, useCallback, useLayoutEffect, useRef } from "react";
+import type { ReactNode, Ref } from "react";
 import { useIntl } from "react-intl";
 import type { IntlShape } from "react-intl";
 import { runtimeUsagePercentUsed } from "./bulkChangeModelPlan";
@@ -18,11 +18,12 @@ import { hasProviderKey } from "./runtimeProviderKey";
 import { RUNTIME_INSTALL_COMMANDS } from "./runtimeInstallCommands";
 import { RuntimeCredentialsNote } from "./RuntimeCredentialsNote";
 import { RackCommand } from "../../features/computer/RackCommand";
-import type { RuntimeAccountUsageReadResult, RuntimeAccountUsageRefreshResult } from "../../utils/runtimeAccountUsageClient";
+import type { RuntimeAccountUsageReadResult } from "../../utils/runtimeAccountUsageClient";
 import { runtimeAuthComputerSignsOut, runtimeAuthComputerSupports } from "../../utils/runtimeAuthClient";
 import type { RuntimeAuthView } from "../../utils/runtimeAuthClient";
-import { accountText, formatRuntimePlanHeading } from "../../features/computer/accountText";
+import { formatRuntimePlanHeading } from "../../features/computer/accountText";
 import { ICON_BAR_END_PULL } from "../ui/headEdges";
+import { RuntimeAuthHeaderBadge, RuntimeAuthHeaderLine } from "./RuntimeAuthHeader";
 import { RuntimeVersionLine } from "./RuntimeVersionLine";
 import { runtimeUsageWindowLabel } from "./runtimeUsageText";
 import type { RuntimeUpgradeState } from "../../features/computer/runtimeUpgradeOutcomeCopy";
@@ -37,10 +38,42 @@ import type { RuntimeUpgradeState } from "../../features/computer/runtimeUpgrade
  * what it acts on, and only while it means something: Upgrade in the version
  * line (a text link, gone once it has an outcome), a limit reset under the
  * account once a window is nearly used up, Sign out in the account's menu,
- * Refresh beside "Updated …". Resets left and credits are always shown.
+ * Check again beside "Updated …". Resets left and credits are always shown.
  */
 
-export type SurfaceRefreshState = RuntimeAccountUsageRefreshResult["state"] | "idle" | "requesting" | "unconfirmed";
+/**
+ * #587 site 6: the manual check's state. `checking`: Check again spins until
+ * the Computer answers. `timeout` / `failed`: the old numbers stay, the line
+ * says the check did not come back, Retry. `computer_offline`: no button.
+ */
+export type SurfaceCheckState = "idle" | "checking" | "timeout" | "failed" | "computer_offline";
+
+export interface SurfaceUsageCheck {
+  state: SurfaceCheckState;
+  /** The snapshot is over 2 minutes old, stale or missing (`usageCheckDue`): Check again is offered. */
+  due: boolean;
+  /** Counts a manual check's answers: each one flashes the "Updated …" line. */
+  answerFlash: number;
+  onCheck: () => void;
+  /** Raft's own read failed with nothing shown: read again. */
+  onRetryRead: () => void;
+}
+
+/** The text after or before "Updated …" for a manual check that did not come back, or an offline Computer. */
+function updatedLine(formatMessage: IntlShape["formatMessage"], state: SurfaceCheckState | undefined, updated: string): string {
+  if (state === "computer_offline") return formatMessage({ id: "machine.runtimeUsage.updatedComputerOffline" }, { updated });
+  if (state === "timeout") return formatMessage({ id: "machine.runtimeUsage.updatedCheckTimedOut" }, { updated });
+  if (state === "failed") return formatMessage({ id: "machine.runtimeUsage.updatedCheckFailed" }, { updated });
+  return formatMessage({ id: "machine.runtimeUsage.updated" }, { updated });
+}
+
+/** The same, with no snapshot to date. */
+function checkOutcomeText(formatMessage: IntlShape["formatMessage"], state: SurfaceCheckState | undefined): string | null {
+  if (state === "computer_offline") return formatMessage({ id: "machine.runtimeUsage.computerOffline" });
+  if (state === "timeout") return formatMessage({ id: "machine.runtimeUsage.checkTimedOut" });
+  if (state === "failed") return formatMessage({ id: "machine.runtimeUsage.checkFailed" });
+  return null;
+}
 
 /** `onCredits`: the account runs on credits once a window is used up (`usageOnCredits`); a full bar that says so. */
 function UsageWindowMeter({ window, onCredits }: { window: RuntimeAccountUsageWindow; onCredits: boolean }) {
@@ -52,7 +85,7 @@ function UsageWindowMeter({ window, onCredits }: { window: RuntimeAccountUsageWi
   const used = usedUp ? 100 : (window.usedRatio ?? 0) * 100;
   const percentUsed = runtimeUsagePercentUsed(window.usedRatio ?? 0);
   // Counted as the rack's cell counts it (rackReset: down, to the largest unit); one already passed says how long ago (usageResetText).
-  const reset = window.resetsAt
+  const reset = isPlausibleUsageResetAt(window.resetsAt)
     ? usageResetText(window.resetsAt, locale, currentTimeMs()) ?? formatMessage({ id: "machine.runtimeUsage.later" })
     : null;
   const valueText = usedUp
@@ -107,6 +140,9 @@ export function RuntimeUsageContents({
   accountMenu,
   accountActions,
   footerAction,
+  checkState,
+  answerFlash = 0,
+  footerRef,
 }: {
   result: RuntimeAccountUsageReadResult | null;
   loading: boolean;
@@ -117,17 +153,31 @@ export function RuntimeUsageContents({
   accountMenu?: ReactNode;
   /** Under the Computer's own account: what can be done about its limits (a reset), when it means something. */
   accountActions?: ReactNode;
-  /** Beside "Updated …" (Refresh); also drawn when there is nothing read yet. */
+  /** Beside "Updated …" (Check again, Retry); also drawn when there is nothing read yet. */
   footerAction?: ReactNode;
+  /** The card's manual check: a timeout, a failure or an offline Computer is said in the "Updated …" line. */
+  checkState?: SurfaceCheckState;
+  /** Changes on each manual check's answer: the "Updated …" line flashes. */
+  answerFlash?: number;
+  /** The "Updated …" line: where focus goes when Check again goes away under it. */
+  footerRef?: Ref<HTMLDivElement>;
 }) {
   const { formatMessage, locale } = useIntl();
+  const outcome = checkOutcomeText(formatMessage, checkState);
+  // The "Updated …" line's text (positioned, so it paints above the answer flash), or with nothing read, the outcome alone.
+  const updatedText = (text: string) => (
+    <span className="relative min-w-0 py-0.5 text-caption text-foreground-hint" data-testid="runtime-usage-updated">{text}</span>
+  );
   const bare = (body: ReactNode) => (
     <>
       {body}
-      {footerAction ? (
+      {footerAction || outcome ? (
         <>
           <Separator />
-          <div className="flex items-center justify-end gap-2 px-4 py-1.5">{footerAction}</div>
+          <div ref={footerRef} tabIndex={-1} className={`flex items-center gap-2 px-4 py-1.5 outline-none ${outcome ? "justify-between" : "justify-end"}`}>
+            {outcome ? updatedText(outcome) : null}
+            {footerAction}
+          </div>
         </>
       ) : null}
     </>
@@ -155,15 +205,17 @@ export function RuntimeUsageContents({
 
   const stale = result.state === "stale";
   return (
-    // A stale snapshot sits on the sunken surface under an orange-soft notice
-    // (ink text): recoverable, so warning, never red.
-    <div className={stale ? "bg-fill-muted" : undefined}>
+    // A stale snapshot: an orange-soft notice (ink text; recoverable, so
+    // warning, never red) over its accounts dimmed together (`opacity-dimmed`,
+    // as an offline Computer's rack card and the App's stale card dim; no
+    // sunken fill, no greyed texts). The notice and the footer stay at full strength.
+    <div>
       {stale && (
         <div className="border-b border-line-hairline bg-warning-soft px-4 py-2 text-caption font-bold text-foreground">
           {formatMessage({ id: "machine.runtimeUsage.stale" })}
         </div>
       )}
-      <div>
+      <div className={stale ? "opacity-dimmed" : undefined} data-testid="runtime-usage-accounts">
         {result.snapshot.accounts.map((account, index) => {
           const reauth = account.health === "reauth_required";
           const identity = account.maskedLabel ?? account.displayName;
@@ -262,15 +314,14 @@ export function RuntimeUsageContents({
         })}
       </div>
       <Separator />
-      <div className="flex items-center justify-between gap-2 px-4 py-1.5">
-        <span className="min-w-0 py-0.5 text-caption text-foreground-hint">
-          {metadata ?? formatMessage(
-            { id: "machine.runtimeUsage.updated" },
-            {
-              updated: formatRelativeTime(result.snapshot.collectedAt, locale) ?? formatMessage({ id: "machine.runtimeUsage.recently" }),
-            },
-          )}
-        </span>
+      <div ref={footerRef} tabIndex={-1} className="relative flex items-center justify-between gap-2 px-4 py-1.5 outline-none">
+        {/* Keyed by the answer: each manual check's answer restarts the flash, without remounting the button. */}
+        {answerFlash > 0 ? <span key={answerFlash} aria-hidden="true" className="usage-check-answer pointer-events-none absolute inset-0" data-testid="runtime-usage-answer-flash" /> : null}
+        {updatedText(metadata ?? updatedLine(
+          formatMessage,
+          checkState,
+          formatRelativeTime(result.snapshot.collectedAt, locale) ?? formatMessage({ id: "machine.runtimeUsage.recently" }),
+        ))}
         {footerAction}
       </div>
     </div>
@@ -304,78 +355,6 @@ export interface SurfaceAuth {
    * null (an older Computer or server): Upgrade as before.
    */
   update?: RuntimeUpdateCheck | null;
-}
-
-/**
- * The signed-in account named under the title, only when the usage block does
- * not already name the plan and email below. One rule for the line and the chip:
- * a card shows the account line or the "Signed in" chip, never both.
- */
-function headerAccountText(runtime: RuntimeAuthRuntime, status: RuntimeAuthStatus | null, usageShowsAccount: boolean): string | null {
-  if (runtimeAuthSignsInPerProvider(runtime) || hasProviderKey(runtime)) return null;
-  return status?.kind === "logged_in" && !usageShowsAccount ? accountText(status.account) : null;
-}
-
-/**
- * The runtime's sign-in state as a chip, at the end of the card's title line
- * (Kirby: where an account's "Used up" sits on its row), so the version line
- * stays the second line. A card with no usage (Qoder) and no account line says
- * it is signed in, as nothing else on it would.
- */
-function RuntimeAuthHeaderBadge({ runtime, status, usageShowsAccount, authOnly }: { runtime: RuntimeAuthRuntime; status: RuntimeAuthStatus | null; usageShowsAccount: boolean; authOnly: boolean }) {
-  const { formatMessage } = useIntl();
-  if (runtimeAuthSignsInPerProvider(runtime)) return null;
-  if (hasProviderKey(runtime)) {
-    // Presence only: configured or not; anything else (unknown, unavailable) says nothing.
-    if (status?.kind !== "logged_in" && status?.kind !== "logged_out") return null;
-    const configured = status.kind === "logged_in";
-    return (
-      <Badge appearance="soft" variant={configured ? "success" : "warning"} className="shrink-0" data-testid={configured ? "runtime-provider-configured" : "runtime-provider-not-configured"}>
-        <Status size="md" variant={configured ? "success" : "warning"} aria-hidden="true" />
-        {formatMessage({ id: configured ? "machine.runtimeAuth.provider.configured" : "machine.runtimeAuth.provider.notConfigured" })}
-      </Badge>
-    );
-  }
-  if (status?.kind === "logged_out") {
-    return (
-      // A soft chip in words, no pixel: a status light is for presence and
-      // task status, not for a runtime's sign-in (Raft DS Status), as the
-      // runtime chip says it.
-      <Badge appearance="soft" variant="warning" className="shrink-0" data-testid="runtime-auth-logged-out">
-        {formatMessage({ id: "machine.runtimeAuth.notSignedIn" })}
-      </Badge>
-    );
-  }
-  if (authOnly && status?.kind === "logged_in" && !headerAccountText(runtime, status, usageShowsAccount)) {
-    return (
-      <Badge appearance="soft" variant="success" className="shrink-0" data-testid="runtime-auth-logged-in">
-        {formatMessage({ id: "machine.runtimeAuth.signedIn" })}
-      </Badge>
-    );
-  }
-  return null;
-}
-
-/** The sign-in state in words under the title: Pi's "no providers", or the signed-in account when usage draws none. */
-function RuntimeAuthHeaderLine({ runtime, status, usageShowsAccount }: { runtime: RuntimeAuthRuntime; status: RuntimeAuthStatus | null; usageShowsAccount: boolean }) {
-  const { formatMessage } = useIntl();
-  if (runtimeAuthSignsInPerProvider(runtime)) {
-    // Its providers are listed below. None stored is no "signed out": a key in the
-    // Computer's environment or Pi's models.json may still sign it in, unseen here.
-    if (status?.kind !== "logged_out") return null;
-    return (
-      <div className="mt-1 text-callout text-foreground-muted" data-testid="runtime-auth-no-providers">
-        {formatMessage({ id: "machine.runtimeAuth.pi.noProviders" })}
-      </div>
-    );
-  }
-  const account = headerAccountText(runtime, status, usageShowsAccount);
-  if (!account) return null;
-  return (
-    <div className="mt-1 truncate text-callout font-bold text-foreground" data-testid="runtime-auth-account">
-      {account}
-    </div>
-  );
 }
 
 /**
@@ -568,9 +547,7 @@ export function RuntimeUsageSurface({
   result,
   loading,
   loadError,
-  refreshState,
-  cooldownLeftMs,
-  onRefresh,
+  check,
   onClose,
   auth,
   runtimeName,
@@ -600,11 +577,8 @@ export function RuntimeUsageSurface({
   result: RuntimeAccountUsageReadResult | null;
   loading: boolean;
   loadError: boolean;
-  refreshState: SurfaceRefreshState;
-  /** Task #704: ms left in the refresh window; > 0 disables the button and
-   *  replaces the refused-click copy with a countdown. */
-  cooldownLeftMs: number;
-  onRefresh: () => void;
+  /** #587 site 6: Check again, and how the last manual check ended. */
+  check: SurfaceUsageCheck;
   /** The close button; none on a card in place (the rack's list of cards). */
   onClose?: () => void;
 }) {
@@ -620,22 +594,8 @@ export function RuntimeUsageSurface({
     && auth.status?.kind === "logged_in" && !runtimeAuthSignsInPerProvider(auth.runtime) && !hasProviderKey(auth.runtime)
     && runtimeAuthComputerSupports(auth.view, auth.runtime) && runtimeAuthComputerSignsOut(auth.view, auth.runtime);
   const authAction = auth && !signOutInMenu ? runtimeAuthAction(auth, runtimeId, formatMessage) : null;
-  // Only a state worth saying: a refresh refused or unanswered, the Computer
-  // offline, or what the last limit reset did. One in flight says nothing:
-  // Refresh's spinner shows it.
-  const statusText = note
-    ?? (refreshState === "unconfirmed"
-        ? formatMessage({ id: "machine.runtimeUsage.refreshUnconfirmed" })
-      : refreshState === "timeout"
-        ? formatMessage({ id: "machine.runtimeUsage.refreshTimeout" })
-      : cooldownLeftMs > 0
-        ? formatMessage(
-            { id: "machine.runtimeUsage.refreshCooldownCountdown" },
-            { seconds: Math.ceil(cooldownLeftMs / 1000) },
-          )
-      : refreshState === "computer_offline"
-        ? formatMessage({ id: "machine.runtimeUsage.computerOffline" })
-        : null);
+  // What the last limit reset did, said once. How a check ended is said in the "Updated …" line.
+  const statusText = note;
   const accountMenu = signOutInMenu && auth ? (
     <DropdownMenu>
       <DropdownMenuTrigger
@@ -700,7 +660,7 @@ export function RuntimeUsageSurface({
       <Banner status="warning" size="sm" data-testid="runtime-limit-callout">
         <TriangleAlert aria-hidden="true" />
         <BannerDescription>
-          {formatMessage({ id: "machine.runtimeUsage.limitReset.calloutOnCredits" })}
+          {helperText(formatMessage({ id: "machine.runtimeUsage.limitReset.calloutOnCredits" }), { why: "consequence", about: "limit reset" })}
         </BannerDescription>
         <BannerAction>{limitButtons}</BannerAction>
       </Banner>
@@ -711,22 +671,54 @@ export function RuntimeUsageSurface({
   const accountActions = reauthSignIn && limitActions
     ? <div className="flex flex-col items-stretch gap-2">{reauthSignIn}{limitActions}</div>
     : reauthSignIn ?? limitActions;
-  const refreshButton = (
-    <Button size="md"
+  // #587 site 6: one ghost button at the end of the "Updated …" line, only
+  // while it means something. A snapshot under 2 minutes old has none; an
+  // offline Computer has none (pressing would not help). Raft's own read
+  // failing with nothing shown is Retry (read again); a manual check that did
+  // not come back is Retry; otherwise Check again. Checking spins in place.
+  const readFailed = loadError && !result;
+  const checkLabel = check.state === "timeout" || check.state === "failed" || readFailed
+    ? formatMessage({ id: "statusLine.retry" })
+    : formatMessage({ id: "statusLine.recheck" });
+  const showsCheck = check.state === "checking"
+    || ((!loading || result !== null) && check.state !== "computer_offline"
+      && (readFailed || check.state === "timeout" || check.state === "failed" || check.due));
+  // Check again goes away under focus (the answer made the snapshot new, or
+  // the Computer is offline): focus moves to the "Updated …" line, not the page.
+  const footerRef = useRef<HTMLDivElement>(null);
+  const checkFocusedRef = useRef(false);
+  // In the same commit as the removal, and only if focus really fell to the page.
+  useLayoutEffect(() => {
+    if (showsCheck || !checkFocusedRef.current) return;
+    checkFocusedRef.current = false;
+    if (document.activeElement === null || document.activeElement === document.body) footerRef.current?.focus();
+  }, [showsCheck]);
+  const noteCheckFocused = useCallback(() => { checkFocusedRef.current = true; }, []);
+  // Some browsers blur an element as it is removed: forget the focus only
+  // after this commit's hand-off above has had its look.
+  const noteCheckBlurred = useCallback(() => {
+    setClockTimeout(() => { checkFocusedRef.current = false; }, 0);
+  }, []);
+  // One live region, always in the tree: how a manual check ended, its success included.
+  const checkAnnouncement = checkOutcomeText(formatMessage, check.state)
+    ?? (check.answerFlash > 0 && check.state === "idle"
+      ? formatMessage({ id: "machine.runtimeUsage.updated" }, { updated: formatMessage({ id: "machine.runtimeUsage.recently" }) })
+      : null);
+  const checkButton = showsCheck ? (
+    <Button size="sm"
       variant="ghost"
       type="button"
-      onClick={onRefresh}
-      disabled={refreshState === "requesting" || cooldownLeftMs > 0}
+      onFocus={noteCheckFocused}
+      onBlur={noteCheckBlurred}
+      onClick={readFailed ? check.onRetryRead : check.onCheck}
+      loading={check.state === "checking"}
+      loadingLabel={formatMessage({ id: "statusLine.checking" })}
       className="-mr-2 shrink-0"
       data-testid="runtime-usage-refresh"
     >
-      {/* Waiting with no known end: the pixel spinner (Raft DS Loading), also while a requested read is awaited. */}
-      {refreshState === "requesting" || refreshState === "requested"
-        ? <Spinner size="xs" aria-hidden="true" />
-        : <RefreshCw size={16} aria-hidden="true" />}
-      {formatMessage({ id: "machine.runtimeUsage.refresh" })}
+      {checkLabel}
     </Button>
-  );
+  ) : null;
   const privateLine = <div className="px-4 pb-2.5 text-caption text-foreground-hint">{formatMessage({ id: "machine.runtimeUsage.private" })}</div>;
   return (
     <div data-testid={provider ? `runtime-usage-surface-${provider}` : `runtime-auth-surface-${runtimeId}`}>
@@ -756,8 +748,12 @@ export function RuntimeUsageSurface({
             loadError={loadError}
             accountMenu={accountMenu}
             accountActions={usageShowsAccount ? accountActions : null}
-            footerAction={refreshButton}
+            footerAction={checkButton}
+            checkState={check.state}
+            answerFlash={check.answerFlash}
+            footerRef={footerRef}
           />
+          <span className="sr-only" role="status" data-testid="runtime-usage-check-status">{checkAnnouncement}</span>
           {/* No own account drawn (nothing read yet): the limit and sign-in actions under the usage. */}
           {(!usageShowsAccount && accountActions) || authAction ? (
             <div className="flex flex-col items-start gap-2 border-t border-line-hairline px-4 py-2.5" data-testid="runtime-usage-actions">
@@ -772,6 +768,11 @@ export function RuntimeUsageSurface({
         </>
       ) : (
         <>
+          {provider === "antigravity" && !signedOut && result?.state === "unsupported" ? (
+            <p className="px-4 py-3 text-footnote text-foreground" data-testid="runtime-usage-unavailable-terms">
+              {formatMessage({ id: "machine.runtimeUsage.antigravityUnavailableByTerms" })}
+            </p>
+          ) : null}
           {auth ? <PerProviderRows auth={auth} /> : null}
           {authAction ? (
             <div className="flex flex-col items-stretch gap-1.5 px-4 py-2.5">

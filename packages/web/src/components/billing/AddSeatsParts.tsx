@@ -3,12 +3,14 @@ import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { Dialog, DialogClose, Separator, Spinner, TextLink, TextLinkExternalIcon } from "@botiverse/raft-ui";
 import { PRO_AGENT_SEAT_BLOCK_SIZE, seatTenths, seatsFromTenths } from "@botiverse/raft-shared";
+import type { ProPricing } from "@botiverse/raft-shared";
 import { FramedDialogContent } from "../ui/NarrowDialog";
 import SetupStepFrame from "../onboarding/SetupStepFrame";
 import { opensInNewTabAriaLabel } from "../ui/LeavingRaftMark";
 import { SETUP_PAPER, SETUP_PAPER_DOT_GRID, SETUP_STICKER_CARD } from "../onboarding/setupPaper";
 import BillingWaiting from "./BillingWaiting";
 import type { AddSeatsNeed } from "./AddSeatsDialog";
+import { agentsTakeSeats } from "../../store/billingInfo";
 
 // The add-seats dialog's frame and the pieces its halves share (AddSeatsDialog.tsx):
 // the owner's subscription half, the prepaid half (PrepaidSeatsPart.tsx) and the ask.
@@ -27,6 +29,7 @@ export function SeatsFrame({
   seats,
   humans,
   agents,
+  pricing,
   right,
   action,
   onOpenChange,
@@ -36,6 +39,7 @@ export function SeatsFrame({
   seats: number;
   humans: number;
   agents: number;
+  pricing: ProPricing;
   right: ReactNode;
   action: ReactNode;
   onOpenChange: (open: boolean) => void;
@@ -75,7 +79,7 @@ export function SeatsFrame({
             </>
           }
         >
-          <SeatSum humans={humans} agents={agents} seats={seats} need={need} />
+          <SeatSum humans={humans} agents={agents} seats={seats} need={need} pricing={pricing} />
           {right}
         </SetupStepFrame>
       </FramedDialogContent>
@@ -89,9 +93,17 @@ export function SeatsFrame({
  * past what was bought. It grows by kinds, not by seats, so 4 seats or 400
  * read the same.
  */
-export function SeatSum({ humans, agents, seats, need }: { humans: number; agents: number; seats: number; need: AddSeatsNeed }) {
+export function SeatSum({ humans, agents, seats, need, pricing }: {
+  humans: number;
+  agents: number;
+  seats: number;
+  need: AddSeatsNeed;
+  pricing: ProPricing;
+}) {
   const { formatMessage, formatNumber } = useIntl();
-  const usedTenths = seatTenths(humans, agents);
+  const usedTenths = seatTenths(humans, agents, pricing);
+  // Under person_v2 agents take no seat, so they are not part of the sum.
+  const agentsShown = agentsTakeSeats(pricing);
   const seatsNumber = (tenths: number) => formatNumber(seatsFromTenths(tenths), { maximumFractionDigits: 1 });
   return (
     <div className={`${SETUP_PAPER} flex flex-col justify-center gap-3 border-b border-line-seam px-6 py-5 sm:px-7 md:border-b-0 md:border-r`} data-testid={`${TEST_ID}-sum`}>
@@ -101,7 +113,7 @@ export function SeatSum({ humans, agents, seats, need }: { humans: number; agent
         <SumRow label={formatMessage({ id: "addSeats.bought" })} value={formatMessage({ id: "addSeats.boughtValue" }, { seats })} strong />
         <Separator className="my-2" />
         <SumRow label={formatMessage({ id: "addSeats.humansRow" }, { count: humans })} value={seatsNumber(humans * PRO_AGENT_SEAT_BLOCK_SIZE)} />
-        <SumRow label={formatMessage({ id: "addSeats.agentsRow" }, { count: agents })} value={seatsNumber(agents)} />
+        {agentsShown ? <SumRow label={formatMessage({ id: "addSeats.agentsRow" }, { count: agents })} value={seatsNumber(agents)} /> : null}
         <Separator className="my-2" />
         <SumRow label={formatMessage({ id: "addSeats.used" })} value={`${seatsNumber(usedTenths)}/${seats}`} strong />
         {/* Over what was bought: warning-soft, fixable (not pink: the commit is the screen's one pink thing). Plan & Billing adds seats for nothing in particular. */}
@@ -112,7 +124,7 @@ export function SeatSum({ humans, agents, seats, need }: { humans: number; agent
           </div>
         ) : null}
       </div>
-      <p className="relative text-footnote text-foreground-hint">{formatMessage({ id: "addSeats.sumNote" })}</p>
+      <p className="relative text-footnote text-foreground-hint">{formatMessage({ id: agentsShown ? "addSeats.sumNote" : "addSeats.sumNote.person" })}</p>
     </div>
   );
 }

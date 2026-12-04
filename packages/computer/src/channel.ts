@@ -205,6 +205,7 @@ export async function listChannelVersions(
     const body = await response.json().catch(() => null) as { code?: unknown } | null;
     const suffix = typeof body?.code === "string" ? ` (${body.code})` : "";
     throw new ComputerError(
+      // refusal-ok: Hands' version index, not Raft's wire.
       response.status === 409 ? "CHANNEL_VERSIONS_INVALID" : "CHANNEL_VERSIONS_UNAVAILABLE",
       `Hands could not provide the ${channel} version index${suffix}.`,
     );

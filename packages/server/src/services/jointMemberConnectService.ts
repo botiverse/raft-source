@@ -2,16 +2,18 @@
  * A channel member connects a server they own or administer to the channel,
  * with no host approval (#wg-rbac:#37, design "joint-member-connect-impl" v3;
  * cindyz fb29b618, 2d3e18d5, 60f86101, 38086073):
- * POST /api/channels/:id/connect-my-servers.
+ * POST /api/channels/:id/connect-my-servers; and one with no server of their
+ * own creates one and connects it, POST /api/channels/:id/connect-new-server
+ * (connectNewServerToChannel).
  *
  * Who: a person (never an agent) currently in the channel: a current member
  * of its joint (not queued for removal, entering through the copy they ask
  * from), or, on the host's private channel, a member of it; a Guest of the
  * host bound to the channel too, whose Guest seat ends once their server is
  * connected (they then enter through it). What: a server they own or
- * administer, as Your servers offers one (listConnectableServers). Where: the
- * host's external_channels_v1 on; otherwise, and for anyone not in the
- * channel, the route answers as an unknown channel.
+ * administer, as Your servers offers one (listConnectableServers), or a new
+ * one they create (exactly POST /api/servers' create, they its owner). For
+ * anyone not in the channel, either route answers as an unknown channel.
  * A public channel takes none (channel_not_invitable).
  *
  * The connection itself is externalInviteConnectService's (connectMemberServers,
@@ -20,12 +22,12 @@
  * before anything starts; the connection checks it all again under its locks.
  */
 import { and, eq, sql } from "drizzle-orm";
-import { asServerId, EXTERNAL_CHANNELS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
+import { asServerId } from "@botiverse/raft-shared";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { channelHumans, channels, jointChannelServers, serverMembers } from "../db/schema";
-import { connectMemberServers, type ExternalConnectDeps, type MultiConnectResult } from "./externalInviteConnectService";
+import { connectMemberServers, NewServerNotConnectedError, preflightNewServerConnect, type ExternalConnectDeps, type MultiConnectResult } from "./externalInviteConnectService";
+import { attributeJointLimit } from "./externalChannelLimitService";
 import { listConnectableServers, type ConnectableServer } from "./externalInviteService";
-import { evaluateFeatureFlag } from "./featureFlagService";
 import { isAllSystemChannel } from "./channelService";
 import {
   filterJointHumanMemberEntries,
@@ -60,11 +62,6 @@ export async function memberConnectHostServerId(channel: Pick<Channel, "id" | "s
   if (channel.type !== "joint") return channel.serverId;
   const scope = (await resolveJointHumanMembershipScopes({ serverId: asServerId(channel.serverId), localChannelIds: [channel.id] }, executor)).get(channel.id);
   return scope?.hostServerId ?? null;
-}
-
-/** external_channels_v1 on for the host: the one gate (#wg-rbac:#55; no flag of its own). */
-export async function memberConnectEnabled(hostServerId: string, userId: string): Promise<boolean> {
-  return (await evaluateFeatureFlag({ key: EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, serverId: hostServerId, userId })).enabled;
 }
 
 /**
@@ -140,7 +137,39 @@ function sqlMemberGeneration(jointChannelId: string, userId: string) {
  * only; the host's limit is not told.
  */
 export async function listMemberConnectableServers(entry: MemberConnectEntry, actorUserId: string): Promise<ConnectableServer[]> {
-  return (await listConnectableServers(entry.hostChannel, actorUserId)).filter((server) => server.canConnectDirectly);
+  return (await listMemberConnectOptions(entry, actorUserId)).servers;
+}
+
+/** A server the member only belongs to: they can't connect it, its owners or admins can (`approvers`, by name). */
+export interface MemberAskServer {
+  id: string;
+  name: string;
+  slug: string;
+  avatarUrl: string | null;
+  approvers: ConnectableServer["approvers"];
+}
+
+/**
+ * Connect your servers, on opening, both lists from one read: `servers`, the
+ * ones the member connects themselves (listMemberConnectableServers), and
+ * `askServers`, the ones they only belong to (a member, never a Guest), for
+ * "Ask Tom or Lena of Initech to connect it" (#wg-rbac:#120, Kirby's design
+ * #wg-rbac:#121). Read only: the POST still takes only servers they own or
+ * administer (server_admin_required). The approvers are that server's owners
+ * and admins, which the member already sees as a member of it; nothing about
+ * the server is told to the channel.
+ */
+export async function listMemberConnectOptions(
+  entry: MemberConnectEntry,
+  actorUserId: string,
+): Promise<{ servers: ConnectableServer[]; askServers: MemberAskServer[] }> {
+  const all = await listConnectableServers(entry.hostChannel, actorUserId);
+  return {
+    servers: all.filter((server) => server.canConnectDirectly),
+    askServers: all
+      .filter((server) => !server.canConnectDirectly && server.needsApproval)
+      .map(({ id, name, slug, avatarUrl, approvers }) => ({ id, name, slug, avatarUrl, approvers })),
+  };
 }
 
 export async function connectMyServersToChannel(
@@ -149,8 +178,48 @@ export async function connectMyServersToChannel(
   rawServerIds: unknown,
   deps: ExternalConnectDeps = {},
 ): Promise<MultiConnectResult> {
+  await refuseGuestWithComputer(entry, actorUserId);
+  return connectMemberServers({ hostChannel: entry.hostChannel, actorUserId, jointGeneration: entry.jointGeneration, rawServerIds, deps });
+}
+
+async function refuseGuestWithComputer(entry: MemberConnectEntry, actorUserId: string): Promise<void> {
   if (entry.guest && await countLiveComputersAttachedBy(getDb(), entry.hostChannel.serverId, actorUserId) > 0) {
     throw new MemberConnectRefusal(409, "guest_has_computer", "You have a computer attached to this channel's host server. Disconnect it there first, then connect your server.");
   }
-  return connectMemberServers({ hostChannel: entry.hostChannel, actorUserId, jointGeneration: entry.jointGeneration, rawServerIds, deps });
+}
+
+/**
+ * POST /api/channels/:id/connect-new-server: a member resolveMemberConnectEntry
+ * admitted, with no server of their own to connect, creates one (`create`:
+ * exactly POST /api/servers' create, the caller its owner) and connects it as
+ * connectMyServersToChannel connects one of theirs (no approval: they own it).
+ * Before anything is created: the Guest's Computer refusal, then the
+ * connection preflighted (preflightNewServerConnect, as the invite page's
+ * connect-new-server): a refusal there creates nothing. Creation commits in
+ * its own transaction, then the connect runs on its own self_connect
+ * operation. A refusal after creation (a race with the preflight, or anything
+ * thrown) leaves the caller the new empty server: NewServerNotConnectedError
+ * names it.
+ */
+export async function connectNewServerToChannel(
+  entry: MemberConnectEntry,
+  actorUserId: string,
+  create: () => Promise<{ id: string }>,
+  deps: ExternalConnectDeps = {},
+): Promise<{ serverId: string; result: MultiConnectResult }> {
+  await refuseGuestWithComputer(entry, actorUserId);
+  // The server is not created yet: a refusal of its side names no server.
+  await preflightNewServerConnect(entry.hostChannel).catch((err: unknown) => {
+    throw attributeJointLimit(err, { hostServerId: entry.hostChannel.serverId, connectingServerId: null });
+  });
+  const server = await create();
+  let result: MultiConnectResult;
+  try {
+    result = await connectMemberServers({ hostChannel: entry.hostChannel, actorUserId, jointGeneration: entry.jointGeneration, rawServerIds: [server.id], deps });
+  } catch (err) {
+    throw new NewServerNotConnectedError(server.id, err);
+  }
+  const [outcome] = result.servers;
+  if (!outcome || outcome.state === "refused") throw new NewServerNotConnectedError(server.id, outcome?.error);
+  return { serverId: server.id, result };
 }

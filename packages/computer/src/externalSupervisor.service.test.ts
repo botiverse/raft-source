@@ -26,11 +26,15 @@ function scopeProbe(answer: { code: number | null; stderr?: string }): { probe: 
   return { probe, scopes };
 }
 
-function systemctlAnswering(killMode: string): { runner: SystemctlRunner; calls: string[] } {
+function systemctlAnswering(killMode: string, execStart?: string): { runner: SystemctlRunner; calls: string[] } {
   const calls: string[] = [];
   const runner: SystemctlRunner = async (scope, args) => {
     calls.push(`${scope}:${args.join(" ")}`);
     if (args[0] === "show" && args[2] === "KillMode") return { code: 0, stdout: `${killMode}\n`, stderr: "" };
+    if (args[0] === "show" && args[2] === "ExecStart" && execStart !== undefined) {
+      if (!execStart.startsWith("/")) return { code: 0, stdout: `${execStart}\n`, stderr: "" };
+      return { code: 0, stdout: `{ path=${execStart} ; argv[]=${execStart} start --foreground ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n`, stderr: "" };
+    }
     return { code: 1, stdout: "", stderr: "unexpected" };
   };
   return { runner, calls };
@@ -90,7 +94,7 @@ test("task #917: under systemd with KillMode=control-group an installer older th
         },
       });
       assert.equal(exercised, true);
-      assert.deepEqual(calls, ["user:show -P KillMode raft-computer.service"]);
+      assert.deepEqual(calls, ["user:show -P KillMode raft-computer.service", "user:show -P ExecStart raft-computer.service"]);
       assert.deepEqual(await readSupervisorRecord(home), RECORD, "the service records who supervises it");
       const receipt = await readLastRemoteUpgradeReceipt(home);
       assert.equal(receipt?.targetVersion, "1.0.33");
@@ -336,5 +340,108 @@ test("task #917: an unsupervised service clears a stale supervisor record so a p
     await writeSupervisorRecord(home, RECORD);
     await runService({ stopAfterMutationsReady: true, detectSystemdSupervisorFn: async () => null, onMutationsReady: async () => undefined });
     assert.equal(await readSupervisorRecord(home), null);
+  });
+});
+
+/** RAFT_COMPUTER_INSTALL_DIR for the test: where the installer would put the binary. */
+async function withInstallDir<T>(dir: string, fn: () => Promise<T>): Promise<T> {
+  const old = process.env.RAFT_COMPUTER_INSTALL_DIR;
+  process.env.RAFT_COMPUTER_INSTALL_DIR = dir;
+  try {
+    return await fn();
+  } finally {
+    if (old === undefined) delete process.env.RAFT_COMPUTER_INSTALL_DIR; else process.env.RAFT_COMPUTER_INSTALL_DIR = old;
+  }
+}
+
+test("a systemd unit whose ExecStart runs another raft-computer than the installer's refuses the upgrade before anything runs, settled as the request's failed receipt", async () => {
+  await withServiceHome(async (home) => {
+    const bin = join(home, "bin");
+    await withInstallDir(bin, async () => {
+      const launch = vi.spyOn(externalInstaller, "launchInstallerDetached").mockResolvedValue(4321);
+      try {
+        await runService({
+          stopAfterMutationsReady: true,
+          detectSystemdSupervisorFn: async () => SYSTEM_RECORD,
+          systemctl: systemctlAnswering("process", "/opt/raft-old/raft-computer").runner,
+          onMutationsReady: async (mutations) => {
+            await assert.rejects(
+              () => mutations.upgradeStart!(remote("req-exec", "1.25.10")),
+              (err: unknown) => err instanceof ServiceClientError && err.code === "UPGRADE_START_REJECTED"
+                && err.message.includes("whose ExecStart starts /opt/raft-old/raft-computer")
+                && err.message.includes(`Change ExecStart in raft-computer.service to ${join(bin, "raft-computer")}`)
+                && err.message.includes("`systemctl daemon-reload`"),
+            );
+          },
+        });
+        assert.equal(launch.mock.calls.length, 0, "no installer is resolved, downloaded or spawned");
+        const receipt = await readLastRemoteUpgradeReceipt(home);
+        assert.equal(receipt?.outcome, "failed");
+        assert.match(receipt?.reason ?? "", /whose ExecStart starts \/opt\/raft-old\/raft-computer/);
+        const steps = (await collectRemoteUpgradeSteps(home, { serverId: "test-server" })).events;
+        assert.deepEqual(steps.map((event) => [event.step, event.outcome, event.errorCode]), [["received", "failed", "systemd_unit_unmanaged_exec"]]);
+      } finally {
+        launch.mockRestore();
+      }
+    });
+  });
+});
+
+test("a systemd unit that runs the installer's binary, or that cannot be read, lets the upgrade go on", async () => {
+  await withServiceHome(async (home) => {
+    const bin = join(home, "bin");
+    await withInstallDir(bin, async () => {
+      for (const [requestId, execStart] of [["req-managed", join(bin, "raft-computer")], ["req-unreadable", undefined]] as const) {
+        const launch = vi.spyOn(externalInstaller, "launchInstallerDetached").mockResolvedValue(4321);
+        try {
+          await runService({
+            stopAfterMutationsReady: true,
+            // Mocked pid 4321 may be live on the runner; the second request must not see the first one's claim as running.
+            installerPidAliveFn: () => false,
+            detectSystemdSupervisorFn: async () => RECORD,
+            systemctl: systemctlAnswering("process", execStart).runner,
+            onMutationsReady: async (mutations) => {
+              assert.deepEqual(await mutations.upgradeStart!(remote(requestId, "1.25.10")), { status: "started", upgradeId: requestId, targetVersion: "1.25.10" });
+            },
+          });
+          assert.equal(launch.mock.calls.length, 1, requestId);
+        } finally {
+          launch.mockRestore();
+        }
+      }
+    });
+  });
+});
+
+test("a unit that starts through xvfb-run, or whose ExecStart cannot be parsed, lets the upgrade go on and logs no command line", async () => {
+  await withServiceHome(async (home) => {
+    await withInstallDir(join(home, "bin"), async () => {
+      for (const [requestId, execStart] of [["req-xvfb", "/usr/bin/xvfb-run"], ["req-garbled", "argv[]=/opt/x --token=hunter2"]] as const) {
+        const launch = vi.spyOn(externalInstaller, "launchInstallerDetached").mockResolvedValue(4321);
+        const written: string[] = [];
+        let launches = 0;
+        const stderr = vi.spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => { written.push(String(chunk)); return true; });
+        try {
+          await runService({
+            stopAfterMutationsReady: true,
+            // Mocked pid 4321 may be live on the runner; the second request must not see the first one's claim as running.
+            installerPidAliveFn: () => false,
+            detectSystemdSupervisorFn: async () => RECORD,
+            systemctl: systemctlAnswering("process", execStart).runner,
+            onMutationsReady: async (mutations) => {
+              assert.deepEqual(await mutations.upgradeStart!(remote(requestId, "1.25.10")), { status: "started", upgradeId: requestId, targetVersion: "1.25.10" });
+            },
+          });
+          launches = launch.mock.calls.length;
+        } finally {
+          stderr.mockRestore();
+          launch.mockRestore();
+        }
+        assert.equal(launches, 1, requestId);
+        const line = written.find((text) => text.includes(`Upgrade ${requestId}: could not tell`));
+        assert.ok(line, `${requestId}: logged`);
+        assert.ok(!line.includes("--foreground") && !line.includes("hunter2") && !line.includes("argv"), `${requestId}: no command line in ${line}`);
+      }
+    });
   });
 });

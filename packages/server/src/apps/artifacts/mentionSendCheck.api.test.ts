@@ -27,7 +27,8 @@ import { createApiTest } from "../../test/integration/apiTest";
 import type { createSeed } from "../../test/integration/seed";
 import { __setArtifactR2StoreForTests, type ArtifactR2Store } from "./blobStore";
 import { seedJointChannel } from "../../test/integration/jointFixture";
-import { artifactComments, artifactItems } from "./schema";
+import { artifactComments, artifactItems, artifactSubscriptions } from "./schema";
+import { autoSubscribeMentionedUsers } from "./comments";
 import { __answerFlagForTests } from "../../services/deploymentAnsweredFlags";
 
 const test = createApiTest();
@@ -138,15 +139,17 @@ test("a person's web comment naming a person who can't see the Artifact is refus
   assert.equal((await getDb().select().from(objectEvents).where(and(eq(objectEvents.objectId, world.page), eq(objectEvents.eventKind, "comment")))).length, 0, "no event");
   assert.equal((await recipientRows(world, world.other.id)).length, 0, "no recipient row");
   assert.equal((await inboxStates(world, world.other.id)).length, 0, "no Activity row");
+  assert.equal((await getDb().select().from(artifactSubscriptions).where(and(eq(artifactSubscriptions.itemId, world.page), eq(artifactSubscriptions.actorType, "user"), eq(artifactSubscriptions.actorId, world.other.id)))).length, 0, "no follow row on refused comment");
   assert.deepEqual(await reaching(app, world, world.who.other), { rows: 0, mentionRows: 0, badge: 0 });
 
-  // Witness: naming the owner, who can see it, writes the comment and reaches them as a mention.
+  // Witness: naming the owner, who can see it, writes the comment, auto-follows them, and reaches them as a mention.
   const written = await call(app, "POST", path, world.who.reader, commentInput([text("see this "), mention(world.owner)]));
   assert.equal(written.status, 201, written.text);
   assert.equal((await inboxStates(world, world.owner.id)).length, 1);
+  assert.equal((await getDb().select().from(artifactSubscriptions).where(and(eq(artifactSubscriptions.itemId, world.page), eq(artifactSubscriptions.actorType, "user"), eq(artifactSubscriptions.actorId, world.owner.id)))).length, 1, "visible mentioned person auto-follows");
   assert.deepEqual(await reaching(app, world, world.who.owner), { rows: 1, mentionRows: 1, badge: 1 });
 
-  // An edit that adds them is refused the same way, and leaves the comment as it was.
+  // An edit that adds them is refused the same way, leaves the comment as it was, and creates no follow row.
   const commentId = asArtifactCommentId(written.body.comment.id as string);
   const edit = await call(app, "PATCH", artifactWebPaths.comment(world.page, commentId), world.who.reader, { body: [text("and "), mention(world.other)] });
   assert.equal(edit.status, 422, edit.text);
@@ -155,7 +158,13 @@ test("a person's web comment naming a person who can't see the Artifact is refus
   assert.deepEqual(row!.mentions, [{ type: "user", id: world.owner.id }]);
   assert.equal((await recipientRows(world, world.other.id)).length, 0);
   assert.equal((await inboxStates(world, world.other.id)).length, 0);
+  assert.equal((await getDb().select().from(artifactSubscriptions).where(and(eq(artifactSubscriptions.itemId, world.page), eq(artifactSubscriptions.actorType, "user"), eq(artifactSubscriptions.actorId, world.other.id)))).length, 0, "no follow row on edit mentioning unseen user");
   assert.deepEqual(await reaching(app, world, world.who.other), { rows: 0, mentionRows: 0, badge: 0 });
+
+  // Even at the internal writer boundary (e.g. concurrent narrowing before the item lock), autoSubscribeMentionedUsers skips anyone who cannot see the locked item.
+  const [itemRow] = await getDb().select().from(artifactItems).where(eq(artifactItems.id, world.page));
+  await getDb().transaction((tx) => autoSubscribeMentionedUsers(tx, itemRow!, [{ type: "user", id: world.other.id }], { type: "user", id: world.reader.id }, 0));
+  assert.equal((await getDb().select().from(artifactSubscriptions).where(and(eq(artifactSubscriptions.itemId, world.page), eq(artifactSubscriptions.actorType, "user"), eq(artifactSubscriptions.actorId, world.other.id)))).length, 0, "no follow row when user cannot see locked item");
 });
 
 test("an agent's @name of a person who can't see the Artifact keeps its text, reaches them nowhere (no Activity row shown, no badge) and is reported `cannot_see`; one who can sees it, `not_agent`", async ({ app, seed }) => {
@@ -165,6 +174,8 @@ test("an agent's @name of a person who can't see the Artifact keeps its text, re
   assert.equal(res.body.comment.body, `@${world.other.name} and @${world.reader.name}, have a look`, "the text keeps the name");
   assert.deepEqual(res.body.notNotified, [{ name: world.other.name, reason: "cannot_see" }, { name: world.reader.name, reason: "not_agent" }], "in the order written");
   assert.deepEqual(await reaching(app, world, world.who.other), { rows: 0, mentionRows: 0, badge: 0 }, "nothing reaches the person who can't see it");
+  assert.equal((await getDb().select().from(artifactSubscriptions).where(and(eq(artifactSubscriptions.itemId, world.page), eq(artifactSubscriptions.actorType, "user"), eq(artifactSubscriptions.actorId, world.other.id)))).length, 0, "unseen person gets no follow row");
+  assert.equal((await getDb().select().from(artifactSubscriptions).where(and(eq(artifactSubscriptions.itemId, world.page), eq(artifactSubscriptions.actorType, "user"), eq(artifactSubscriptions.actorId, world.reader.id)))).length, 1, "visible person auto-follows");
   // Witness: the reader, in the home, has the mention in Activity.
   assert.deepEqual(await reaching(app, world, world.who.reader), { rows: 1, mentionRows: 1, badge: 1 });
 });

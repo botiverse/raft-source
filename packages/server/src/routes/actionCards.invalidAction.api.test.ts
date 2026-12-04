@@ -32,6 +32,7 @@ import {
   ActionCardError,
   INTEGRATION_COMMAND_ACTION_TYPES,
   preparableActionCardTypes,
+  preparableActionCardTypesFor,
   prepareActionCard,
 } from "../services/actionCardsService";
 import { withHandsFeedbackConfigured, withoutHandsFeedback } from "../test/handsFeedbackStub";
@@ -103,16 +104,20 @@ async function refusedBody(response: Response): Promise<Refusal> {
   return await response.json() as Refusal;
 }
 
-test("the accepted card types are the schema's, less integration-command types and feedback:submit without Hands feedback", async ({ db }) => {
+test("the accepted card types are the schema's, less integration-command types, feedback:submit without Hands feedback, and channel:invite_external without its flag", async ({ db }) => {
   void db;
   const world = await seedWorld();
-  const preparable = schemaTypes().filter((type) => !INTEGRATION_COMMAND_ACTION_TYPES.has(type));
+  const preparable = schemaTypes().filter((type) => !INTEGRATION_COMMAND_ACTION_TYPES.has(type) && type !== "channel:invite_external");
   assert.ok(preparable.includes("channel:create"));
 
   await withHandsFeedbackConfigured(async () => {
-    // No card type has a flag any more: feedback:submit, question:ask and plan:upgrade are listed with no flag row at all.
+    // feedback:submit, question:ask and plan:upgrade are listed with no flag row at all; channel:invite_external
+    // only where its flag (external_invite_card_v0) is on for the server, which no row here turns on.
     assert.deepEqual(preparableActionCardTypes(), preparable);
+    assert.deepEqual(await preparableActionCardTypesFor(world.server.id), preparable);
     assert.ok(preparable.includes("plan:upgrade"));
+    const withInviteCards = schemaTypes().filter((type) => !INTEGRATION_COMMAND_ACTION_TYPES.has(type));
+    assert.deepEqual(preparableActionCardTypes({ externalInviteCards: true }), withInviteCards);
   });
 
   // Without Hands feedback (self-hosted, local) prepare refuses feedback:submit, so it is not offered; nothing else changes.

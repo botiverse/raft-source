@@ -79,3 +79,27 @@ test("decision helper allows message and path only as bounded identifiers or cou
     }), /undeclared or unsafe attribute/);
   }
 });
+
+test("decision helper rejects draftBefore/draft_before/draftAfter/draft_after/contactHints/contact_hints even when declared in contract", () => {
+  const voiceContract = {
+    name: "server.voice.decision",
+    actions: ["computed"] as const,
+    reasons: ["ok"] as const,
+    attributeKeys: ["draft_before", "draftBefore", "draft_after", "draftAfter", "contact_hints", "contactHints"] as const,
+    stringAttributeValidators: {
+      draft_before: () => true,
+      draftBefore: () => true,
+      draft_after: () => true,
+      draftAfter: () => true,
+      contact_hints: () => true,
+      contactHints: () => true,
+    },
+  };
+  for (const key of voiceContract.attributeKeys) {
+    assert.throws(() => buildDecisionEventAttrs(voiceContract, {
+      action: "computed",
+      reason: "ok",
+      attrs: { [key]: "SENSITIVE_VALUE" },
+    }), /undeclared or unsafe attribute/);
+  }
+});

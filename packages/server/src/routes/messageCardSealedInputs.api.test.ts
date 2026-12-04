@@ -202,7 +202,7 @@ test("happy path: the values are forwarded inline in the one execute request; th
   // Prepare (and so the confirmation dialog) never carries the values: refused if present.
   for (const extra of [{ sealed_inputs: sealedWith(secret) }, { inputs: { name } }]) {
     const refused = await call(watched, app.baseUrl, "prepare", alice, { handle: pressable.approve, claimed: { business_revision: "1" }, ...extra });
-    assert.deepEqual([refused.status, refused.body], [400, { error: "Invalid link card request", code: "INVALID_REQUEST" }]);
+    assert.deepEqual([refused.status, refused.body], [400, { error: "Invalid link card request", code: "INVALID_REQUEST", errorCode: "INVALID_REQUEST" }]);
   }
   const prepared = await call(watched, app.baseUrl, "prepare", alice, { handle: pressable.approve, claimed: { business_revision: "1" } });
   assert.equal(prepared.status, 200, prepared.text);

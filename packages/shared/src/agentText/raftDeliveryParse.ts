@@ -21,23 +21,47 @@
  * - `[Raft inbox notice: <header>` … a line `]` (formatAgentInboxNotice in
  *   inboxNotice.ts; `inboxWithHeader`): the opener itself says why the notice
  *   came, the rows follow, and nothing follows the bracket.
- * - `[Raft task notice: N tasks are waiting on you.` … `No change → no reply
+ * - `[Raft task notice: N tasks are waiting on you.` (or `…; M you created
+ *   have no assignee.`, or `M tasks you created have no assignee.`) … `No change → no reply
  *   needed.]` (formatIdleTaskReminderNotice in
  *   packages/shared/src/agentText/idleTaskReminder.ts), one task per line:
  *   `<ref> [<status>] <title> — <why>`.
  * - A message header `[target=… msg=… time=… type=…] @sender: body`, the
  *   body's continuation lines prefixed `  │ ` (formatIncomingMessage).
+ *   An author that is not a Raft account stands as `slack:"Cindy Z"` where
+ *   `@sender` would, in a header and in an inbox row's latest sender.
+ *   Under the body, attached frames (attachedFrames.ts: `[raft about …]`,
+ *   `[raft attachment …]`, `[raft task …]`, their `│` content lines and the
+ *   `Download:` / `Reply:` sentences) are the message's own: read into
+ *   `attached`, never into the body, and only under a header that says
+ *   `frames=1` (raftMessageHeaderHasFrames). Writers print both only behind
+ *   RAFT_MESSAGE_FRAMES_WRITING, which is off (attachedFramesWrite.ts). A
+ *   message whose header does not say it reads as it always has: its
+ *   description and suffixes inside `body`, and so is any `[raft …]` line
+ *   under it.
  * - Any other line starting `[Raft …]` (thread context, follow restored, a
  *   non-member notice, or a format this build doesn't know): a generic notice.
  * A known prefix whose body doesn't read as its format is a generic notice
  * too, never text inline. Everything between notices (the envelope's "New
  * message received:", "Respond as appropriate…") is a text segment.
+ *
+ * Nothing inside one of Raft's own blocks (raftBlocks.ts: the memory block, a
+ * wake panel section, the interrupted-turn note, a standing prompt update) is
+ * a notice: what stands there is quoted, so a line of it shaped like a
+ * message header or a `[Raft …]` opener stays text, and no notice before a
+ * block runs into it.
  */
+
+import { AGENT_BODY_CONTINUATION_PREFIX, AGENT_EXTERNAL_SENDER_SOURCES, parseAgentExternalSender, type AgentExternalSender } from "../agentMessageText";
+import { raftMessageHeaderHasFrames, readRaftAttached, type RaftAttached } from "./attachedFrames";
+import { linesInsideRaftBlocks, RAFT_BLOCK_TAG_LINE_RE } from "./raftBlocks";
 
 export type RaftInboxTarget = {
   target: string;
   pending: number | null;
   latestSender: string | null;
+  /** The latest sender when it is not a Raft account (`latestSender` is then null: it has no handle); absent otherwise. */
+  latestExternalSender?: AgentExternalSender;
   /** The latest message's preview, as the notice quoted it (unquoted here). */
   preview: string | null;
   mentioned: boolean;
@@ -68,8 +92,12 @@ export type RaftNoticeSegment = Range & (
     target: string | null;
     time: string | null;
     sender: string | null;
+    /** The sender when it is not a Raft account (`sender` is then null: it has no handle); absent otherwise. */
+    externalSender?: AgentExternalSender;
     /** The body as the sender wrote it (continuation prefixes removed). */
     body: string;
+    /** What the attached frames under the body say; absent when the header does not say `frames=1` (today's writing) or no frame follows. */
+    attached?: RaftAttached;
   }
   | { kind: "generic"; label: string }
 );
@@ -103,8 +131,12 @@ function lineEnd(line: Line): number {
 const MAX_NOTICE_LINES = 2_000;
 const MAX_NOTICE_CHARS = 64 * 1024;
 
-/** The text, its lines, and for each line the next line that opens a notice (or `lines.length`). */
-type Scan = { text: string; lines: readonly Line[]; nextOpener: readonly number[] };
+/**
+ * The text, its lines, for each line the next line that opens a notice or
+ * belongs to one of Raft's blocks (or `lines.length`), and which lines belong
+ * to a block (its tag lines included).
+ */
+type Scan = { text: string; lines: readonly Line[]; texts: readonly string[]; nextOpener: readonly number[]; inBlock: readonly boolean[] };
 
 /**
  * The last line a notice opened at line `index` may reach: before the next
@@ -155,6 +187,28 @@ const INBOX_HEADER = /^Inbox update: (?:(\d+) messages? pending)?/;
 const INBOX_ROW = /^(\S.*?) {2}pending: (\d+) messages?(.*)$/;
 const INBOX_PREVIEW = /^ {2}latest(?: @([^:]+))?: ("(?:[^"\\]|\\.)*")/;
 /**
+ * An author that is not a Raft account, as formatAgentExternalSenderText
+ * writes one: `slack:"Cindy Z"` (the source, then the display name as a JSON
+ * string). A formatter older than that field wrote `@+slack:Cindy Z` (`@`, then
+ * the sender name formatAgentExternalSenderName writes; the display name holds
+ * no colon). Both read as the structured author, never as a handle.
+ */
+const EXTERNAL_SOURCE = `(?:${AGENT_EXTERNAL_SENDER_SOURCES.join("|")})`;
+const EXTERNAL_SENDER_SOURCE = `(${EXTERNAL_SOURCE}:"(?:[^"\\\\]|\\\\.)*")`;
+const EXTERNAL_SENDER_PLAIN = `@\\+(${EXTERNAL_SOURCE}:[^:]+?)`;
+const INBOX_PREVIEW_EXTERNAL = new RegExp(`^ {2}latest (?:${EXTERNAL_SENDER_SOURCE}|${EXTERNAL_SENDER_PLAIN}): ("(?:[^"\\\\]|\\\\.)*")`);
+const INBOX_LATEST_EXTERNAL = new RegExp(`(?:^| · | )latest (?:sender )?(?:${EXTERNAL_SENDER_SOURCE}|${EXTERNAL_SENDER_PLAIN}(?= · |$))`);
+
+/** `slack:"Cindy Z"` (`quoted`) or the `slack:Cindy Z` of an older `@+slack:Cindy Z` (`plain`), as the author they name. */
+function externalSenderOf(quoted: string | undefined, plain?: string): AgentExternalSender | null {
+  const text = quoted ?? plain;
+  if (!text) return null;
+  const colon = text.indexOf(":");
+  const name = quoted ? unquote(text.slice(colon + 1)) : text.slice(colon + 1);
+  return name === null ? null : parseAgentExternalSender({ source: text.slice(0, colon), display_name: name });
+}
+
+/**
  * RFC 081 rows (#13788, behind its flag): `<target> · <part> · <part>…`, parts
  * in order and only when present: `N unread`, `mentions you` / `mentions you
  * Nx`, `N new, not yet delivered`, `latest @x` (contexts recorded before
@@ -181,11 +235,16 @@ function inboxRowV2(line: string): RaftInboxTarget | null {
     }
     return null;
   };
-  const latest = parts.map((part) => /^latest @(\S+)$/.exec(part)?.[1]).find((sender) => sender !== undefined);
+  const external = INBOX_LATEST_EXTERNAL.exec(row[2]!);
+  const latestExternalSender = external ? externalSenderOf(external[1], external[2]) : null;
+  const latest = latestExternalSender
+    ? undefined
+    : parts.map((part) => /^latest @(\S+)(?: \(agent\))?$/.exec(part)?.[1]).find((sender) => sender !== undefined);
   return {
     target: row[1]!.replace(/^task /, ""),
     pending: count(/^(\d+) unread$/) ?? count(/^(\d+) new, not yet delivered$/) ?? count(/^(\d+) pending$/) ?? count(/^(\d+) not in this list$/) ?? count(/^(\d+) messages? below$/),
     latestSender: latest ?? null,
+    ...(latestExternalSender ? { latestExternalSender } : {}),
     preview: null,
     mentioned: parts.some((part) => /^mentions you(?: \d+x)?$/.test(part)),
   };
@@ -206,8 +265,10 @@ function unquote(value: string): string | null {
  * `… unread from while you were away, in 1 target`, and
  * `… nothing new[, N task(s) waiting on you][, K reminder(s) not acked]`.
  */
-const INBOX_OPENER = /^\[Raft inbox notice: (?:(new since your last notice|unread from while you were away), in \d+ targets?|nothing new(?:, \d+ tasks? waiting on you)?(?:, \d+ reminders? not acked)?)$/;
+const INBOX_OPENER = /^\[Raft inbox notice: (?:(new since your last notice|unread from while you were away), in \d+ targets?(?:; (?:a person is waiting on you in 1 conversation|people are waiting on you in \d+ conversations))?|nothing new(?:, \d+ tasks? waiting on you)?(?:, \d+ reminders? not acked)?)$/;
 const INBOX_OLDER = /^Older unread: (\d+) messages? in (\d+) targets?\./;
+/** The notice's own lines between rows (agentInboxWaiting.ts): the two group labels and the line for waiting conversations it does not list. */
+const INBOX_NOT_A_ROW = /^(?:Waiting on you, longest first:|Everything else, newest first:|\d+ more conversations? where (?:a person is|people are) waiting: .*)$/;
 
 /**
  * A notice whose opener carries its header. Up to the first blank line every
@@ -250,6 +311,10 @@ function inboxWithHeader(scan: Scan, index: number, opener: RegExpExecArray): Fo
       older = { messages: Number(olderLine[1]), targets: Number(olderLine[2]) };
       continue;
     }
+    if (INBOX_NOT_A_ROW.test(text)) {
+      current = null;
+      continue;
+    }
     current = inboxRowV2(text) ?? (localSection ? null : { target: text.replace(/^task /, ""), pending: null, latestSender: null, preview: null, mentioned: false });
     if (current) targets.push(current);
   }
@@ -279,10 +344,13 @@ function inbox(scan: Scan, index: number): Found {
     const row = INBOX_ROW.exec(lines[at]!.text);
     if (row) {
       const details = row[3] ?? "";
+      const external = INBOX_LATEST_EXTERNAL.exec(details);
+      const latestExternalSender = external ? externalSenderOf(external[1], external[2]) : null;
       targets.push({
         target: row[1]!,
         pending: Number(row[2]),
-        latestSender: / latest sender @(\S+)/.exec(details)?.[1] ?? null,
+        latestSender: latestExternalSender ? null : / latest sender @(\S+)/.exec(details)?.[1] ?? null,
+        ...(latestExternalSender ? { latestExternalSender } : {}),
         preview: null,
         mentioned: details.includes("you were mentioned"),
       });
@@ -296,6 +364,14 @@ function inbox(scan: Scan, index: number): Found {
     const previewV2 = INBOX_PREVIEW_V2.exec(lines[at]!.text);
     if (previewV2 && targets.length > 0) {
       targets.at(-1)!.preview = unquote(previewV2[1]!);
+      continue;
+    }
+    const externalPreview = INBOX_PREVIEW_EXTERNAL.exec(lines[at]!.text);
+    if (externalPreview && targets.length > 0) {
+      const row = targets.at(-1)!;
+      row.preview = unquote(externalPreview[3]!);
+      const previewSender = row.latestExternalSender ?? externalSenderOf(externalPreview[1], externalPreview[2]);
+      if (previewSender) Object.assign(row, { latestSender: null, latestExternalSender: previewSender });
       continue;
     }
     const preview = INBOX_PREVIEW.exec(lines[at]!.text);
@@ -315,7 +391,9 @@ function inbox(scan: Scan, index: number): Found {
   };
 }
 
-const TASK_HEADER = /^\[Raft task notice: (\d+) tasks? (?:is|are) waiting on you\./;
+// `N task(s) waiting on you`, `N task(s) you created has/have no assignee`, or
+// both (`…waiting on you; M you created has/have no assignee`): the count is all listed.
+const TASK_HEADER = /^\[Raft task notice: (?:(\d+) tasks? (?:is|are) waiting on you(?:; (\d+) you created (?:has|have) no assignee)?|(\d+) tasks? you created (?:has|have) no assignee)\./;
 const TASK_LINE = /^(\S*#\d+) \[([a-z_]+)\] (.*?)(?: — (.*))?$/;
 
 function task(scan: Scan, index: number): Found {
@@ -341,7 +419,7 @@ function task(scan: Scan, index: number): Found {
   }
   if (last === -1 || (!header && tasks.length === 0)) return generic(scan, index);
   return {
-    segment: { kind: "task", count: header ? Number(header[1]) : null, tasks, start: lines[index]!.start, end: lineEnd(lines[last]!) },
+    segment: { kind: "task", count: header ? Number(header[1] ?? 0) + Number(header[2] ?? 0) + Number(header[3] ?? 0) : null, tasks, start: lines[index]!.start, end: lineEnd(lines[last]!) },
     next: last + 1,
   };
 }
@@ -354,7 +432,11 @@ const HEADER = /^\[(target=[^\]]*)\] ?(.*)$/;
  * body is then the rest of the line from the description on, never a guess.
  */
 const SENDER = /^@([^\s:]+)(?: \([^)]*\))?(?: — (.*)|: ?(.*))$/;
-const CONTINUATION = "  │ ";
+/** The same, for an author that is not a Raft account: `slack:"Cindy Z"` stands where `@name` would. */
+const SENDER_EXTERNAL = new RegExp(`^${EXTERNAL_SENDER_SOURCE}(?: \\([^)]*\\))?(?: — (.*)|: ?(.*))$`);
+/** The older `@+slack:Cindy Z: body`: the display name holds no colon, so it ends at the first one. */
+const SENDER_EXTERNAL_PLAIN = new RegExp(`^${EXTERNAL_SENDER_PLAIN}: ?(.*)$`);
+const CONTINUATION = AGENT_BODY_CONTINUATION_PREFIX;
 
 /** `key=value` pairs; a value runs to the next ` key=` (a time holds a space). */
 function headerFields(source: string): RaftField[] {
@@ -364,28 +446,52 @@ function headerFields(source: string): RaftField[] {
   return fields;
 }
 
+const CATCHUP_SKIPPED_EARLIER_LINE = /^\d+ earlier messages? here weren't sent and now counts? as read\./;
+
 function startsNotice(line: string): boolean {
   return line.startsWith("[target=") || line.startsWith("[Raft ");
 }
 
-function message(lines: readonly Line[], index: number): Found | null {
+function message(scan: Scan, index: number): Found | null {
+  const { lines, inBlock } = scan;
   const line = lines[index]!;
   const header = HEADER.exec(line.text);
   if (!header) return null;
   let last = index;
   while (last + 1 < lines.length) {
     const next = lines[last + 1]!.text;
-    if (next.trim() === "" || startsNotice(next) || next.startsWith("Respond as appropriate")) break;
+    if (next.trim() === "" || inBlock[last + 1] || startsNotice(next) || next.startsWith("Respond as appropriate") || CATCHUP_SKIPPED_EARLIER_LINE.test(next)) break;
     last++;
   }
   const fields = headerFields(header[1]!);
   const field = (key: string) => fields.find((entry) => entry.key === key)?.value ?? null;
   const rest = header[2] ?? "";
-  const sender = SENDER.exec(rest);
-  const bodyLines = [sender ? (sender[2] ?? sender[3] ?? "") : rest];
-  for (let at = index + 1; at <= last; at++) {
+  const external = SENDER_EXTERNAL.exec(rest);
+  const plain = external ? null : SENDER_EXTERNAL_PLAIN.exec(rest);
+  const externalSender = external ? externalSenderOf(external[1]) : plain ? externalSenderOf(undefined, plain[1]) : null;
+  const sender = externalSender ? null : SENDER.exec(rest);
+  const externalBody = external ? external[2] ?? external[3] ?? "" : plain ? plain[2] ?? "" : null;
+  const bodyLines = [externalSender && externalBody !== null ? externalBody : sender ? (sender[2] ?? sender[3] ?? "") : rest];
+  let attached: RaftAttached | undefined;
+  // The header alone says whether the lines under it may be frames.
+  const framed = raftMessageHeaderHasFrames(line.text);
+  // Inside the pretty-printed JSON under `payload:`: `{`, then indented lines. Any other line (its `}` too) is outside it.
+  let payload: "label" | "open" | null = null;
+  for (let at = index + 1; at <= last;) {
+    // No frame stands inside a payload's JSON. A run stops at the first line that is not a frame's; that line is body.
+    const run = framed && payload !== "open" ? readRaftAttached(scan.texts, at, { sender: sender ? `@${sender[1]!}` : null, until: last + 1, into: attached }) : null;
+    if (run) {
+      attached = run.attached;
+      at = run.end;
+      payload = null;
+      continue;
+    }
     const text = lines[at]!.text;
+    if (payload === "label" && text === "{") payload = "open";
+    else if (payload === "open" && text.startsWith("  ")) payload = "open";
+    else payload = text === "payload:" ? "label" : null;
     bodyLines.push(text.startsWith(CONTINUATION) ? text.slice(CONTINUATION.length) : text);
+    at++;
   }
   return {
     segment: {
@@ -394,7 +500,9 @@ function message(lines: readonly Line[], index: number): Found | null {
       target: field("target"),
       time: field("time"),
       sender: sender ? sender[1]! : null,
+      ...(externalSender ? { externalSender } : {}),
       body: bodyLines.join("\n"),
+      ...(attached ? { attached } : {}),
       start: line.start,
       end: lineEnd(lines[last]!),
     },
@@ -403,8 +511,9 @@ function message(lines: readonly Line[], index: number): Found | null {
 }
 
 function noticeAt(scan: Scan, index: number): Found | null {
+  if (scan.inBlock[index]) return null;
   const line = scan.lines[index]!.text;
-  if (line.startsWith("[target=")) return message(scan.lines, index);
+  if (line.startsWith("[target=")) return message(scan, index);
   if (line.startsWith("[Raft inbox notice:")) return inbox(scan, index);
   if (line.startsWith("[Raft task notice:")) return task(scan, index);
   if (line.startsWith("[Raft ")) return generic(scan, index);
@@ -415,12 +524,18 @@ function noticeAt(scan: Scan, index: number): Found | null {
 export function parseRaftDelivery(text: string): RaftDelivery | null {
   if (!text.includes("[target=") && !text.includes("[Raft ")) return null;
   const lines = splitLines(text);
+  const texts = lines.map((line) => line.text);
+  const inBlock = linesInsideRaftBlocks(texts);
+  // A closing tag line with no opening one above it is Raft's line too.
+  lines.forEach((line, index) => {
+    if (RAFT_BLOCK_TAG_LINE_RE.test(line.text)) inBlock[index] = true;
+  });
   const nextOpener = new Array<number>(lines.length);
   for (let index = lines.length - 1, next = lines.length; index >= 0; index--) {
     nextOpener[index] = next;
-    if (startsNotice(lines[index]!.text)) next = index;
+    if (inBlock[index] || startsNotice(lines[index]!.text)) next = index;
   }
-  const scan: Scan = { text, lines, nextOpener };
+  const scan: Scan = { text, lines, texts, nextOpener, inBlock };
   const segments: RaftNoticeSegment[] = [];
   let textStart: number | null = null;
   const flush = (until: number) => {

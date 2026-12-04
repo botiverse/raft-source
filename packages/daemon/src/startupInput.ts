@@ -42,6 +42,8 @@ export type ThreadJoinContextProjector = (
 export interface StartupInputRequest {
   driver: RuntimeDriver;
   runtimeConfig: AgentConfig;
+  /** The host's clock: how long a person has been waiting in the notice's rows (inbox items on). */
+  nowMs?: number;
   /** A native session is resumed, or a recycled one keeps the resume ladder. */
   isResume: boolean;
   /**
@@ -174,7 +176,7 @@ export function planStartupInput(request: StartupInputRequest): StartupInputPlan
   );
   const resumeCatchupProjection = request.projectThreadJoinContexts(resumeCatchupInputMessages);
   const startingInboxProjection = request.projectThreadJoinContexts(startingInboxMessages);
-  const inboxOptions = inboxUpdateRenderOptions(runtimeConfig);
+  const inboxOptions = inboxUpdateRenderOptions(runtimeConfig, request.nowMs);
   // The release notice is part of the standing prompt; when that reaches the
   // session (natively or in this input), the input need not repeat it.
   const standingPromptCarriesControl = (nativeStandingPrompt && standingPromptReachesSession) || standingPromptInFirstInput;

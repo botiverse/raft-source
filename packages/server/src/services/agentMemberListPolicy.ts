@@ -81,6 +81,15 @@ export function headcountAgent(agent: KindColumns = agents): SQL<boolean> {
  * #proj-apps 1a58dba7). An ordinary agent always passes; a managed Bot passes
  * only while its binding and its installation are active.
  *
+ * So an installation turning `suspended` drops its Bot from the Agent
+ * directory (inAppAgentDirectory builds on this). The only runtime write of
+ * `suspended` today is the Slack Bridge disconnect
+ * (slackBridgeProvisioningControlPlane.ts), whose installation has no Bot (its
+ * App is created without enable_bot and installed without a bot grant); the
+ * rest are test fixtures. A path added later that suspends an installation
+ * with a Bot must also emit `agent.removed` for it, in its transaction
+ * (emitAgentsRemovedFromDirectory, appNotificationDeliveryService.ts).
+ *
  * Not for history: message senders, open DMs and the Bot's own profile by id
  * keep resolving it, so old messages still show it with its Bot badge.
  */

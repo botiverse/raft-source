@@ -3,6 +3,7 @@ import { and, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 
 import { getAppUrl } from "../config/appUrl";
 import { agentConfigValues, recordAgentConfigChange } from "./agentConfigChangeEvents";
+import { releaseDeletedAgentTaskClaims } from "./agentService";
 import {
   agentCredentials,
   agents,
@@ -20,11 +21,13 @@ import {
   mintAgentCredential,
   type AgentCapability,
 } from "./agentCredentialService";
-import { emitAppInstallationNotificationEvent } from "./appNotificationDeliveryService";
+import { emitAgentsRemovedFromDirectory, emitAppInstallationNotificationEvent } from "./appNotificationDeliveryService";
+import { appAgentDirectoryIdsAmong } from "./appOutboundProjectionService";
 import { type AppSubject, resolveAppSubjectToUserId } from "./appSubjectService";
 import { recordIntegrationAuditEvent } from "./integrationAuditService";
 import { oauthClientIsUserManagedPredicate } from "./oauthClientManagementPolicy";
-import { isAssistantReservedAgentHandle } from "./principalHandleService";
+import { createFixedWindowCounter, type FixedWindowAdmission } from "./fixedWindowRateLimit";
+import { handleKeyColumns, isAssistantReservedAgentHandle } from "./principalHandleService";
 
 // ─── Design-v3 contract ───────────────────────────────────────────────────────
 // One App has at most one live Bot per installation; the binding (not the
@@ -225,6 +228,8 @@ export async function createManagedAppBot(
     .values({
       serverId: input.serverId,
       name: handle,
+      // Derived from the client id, not chosen: compared with new handles, held in no unique index.
+      ...handleKeyColumns(handle, { exempt: true }),
       displayName: client.name,
       // The bot's avatar IS its App's logo (agentService.syncAppBotAvatarsToLogo
       // keeps it so on every logo write); set here at insert time.
@@ -640,6 +645,17 @@ async function nextBotGeneration(
   return (row?.max ?? 0) + 1;
 }
 
+/**
+ * The installation's Bot while it is in its Server's Agent directory, read
+ * under the installation lock before a change that can take it out: the
+ * change then announces it gone (agent.removed). A disabled Bot is not in it.
+ */
+async function listedBotOf(executor: DatabaseExecutor, installId: string): Promise<string[]> {
+  const bound = await executor.select({ agentId: appBotBindings.agentId }).from(appBotBindings)
+    .where(and(eq(appBotBindings.installId, installId), sql`${appBotBindings.state} != 'uninstalled'`));
+  return appAgentDirectoryIdsAmong(bound.map((row) => row.agentId), executor);
+}
+
 /** Mark a binding disabled (e.g. install suspended or bot capability revoked). */
 export async function disableManagedAppBot(
   executor: DatabaseExecutor,
@@ -650,6 +666,7 @@ export async function disableManagedAppBot(
   // Posting holds the same rows through message commit.
   await executor.select({ id: oauthClientInstalls.id }).from(oauthClientInstalls)
     .where(eq(oauthClientInstalls.id, input.installId)).limit(1).for("update");
+  const listedBefore = await listedBotOf(executor, input.installId);
   await executor
     .update(appBotBindings)
     .set({ state: "disabled", disabledAt: now, updatedAt: now })
@@ -664,18 +681,31 @@ export async function disableManagedAppBot(
     .set({ botStatusText: null, updatedAt: now })
     .where(eq(oauthClientInstalls.id, input.installId));
   await revokeManagedAppBotCredentials(executor, input.installId, "bot_disabled", now);
+  await emitAgentsRemovedFromDirectory({ listedBefore, reason: "unlisted", occurredAt: now }, executor);
+}
+
+/** What a committed uninstallManagedAppBot still owes its caller's clients. */
+export interface UninstalledManagedAppBotEffects {
+  /**
+   * Tasks the Bot had claimed, released as deleteAgent releases a deleted
+   * agent's (agentService.releaseDeletedAgentTaskClaims). After its commit
+   * the caller tells every surface showing them
+   * (taskMutationBroadcast.broadcastTasksUpdated).
+   */
+  releasedTaskIds: string[];
 }
 
 /** Permanently unbind the Bot (install deleted / explicit uninstall). */
 export async function uninstallManagedAppBot(
   executor: DatabaseExecutor,
   input: { installId: string; now?: Date },
-): Promise<void> {
+): Promise<UninstalledManagedAppBotEffects> {
   const now = input.now ?? new Date();
   // Some callers tombstone the binding before deleting the install. Lock the
   // install first so that order agrees with concurrent joint-channel posting.
   await executor.select({ id: oauthClientInstalls.id }).from(oauthClientInstalls)
     .where(eq(oauthClientInstalls.id, input.installId)).limit(1).for("update");
+  const listedBefore = await listedBotOf(executor, input.installId);
   const [row] = await executor
     .update(appBotBindings)
     .set({ state: "uninstalled", uninstalledAt: now, updatedAt: now })
@@ -692,7 +722,14 @@ export async function uninstallManagedAppBot(
       .set({ deletedAt: now, updatedAt: now })
       .where(eq(agents.id, row.agentId));
     await revokeManagedAppBotCredentials(executor, input.installId, "bot_uninstalled", now);
+    // Every caller deletes the installation next: its own queued delivery is
+    // suppressed at send, so the other installations on its Server get it.
+    await emitAgentsRemovedFromDirectory({ listedBefore, reason: "deleted", occurredAt: now }, executor);
+    // Its claims go with it, as a deleted agent's do: otherwise its tasks stay
+    // claimed by a deleted agent nobody can unclaim.
+    return { releasedTaskIds: await releaseDeletedAgentTaskClaims(executor, row.agentId, now) };
   }
+  return { releasedTaskIds: [] };
 }
 
 /** Revoke all live credentials for a managed bot's agent(s). */
@@ -955,14 +992,12 @@ export async function issueManagedAppBotCredential(
  * null. Null for every miss, and the callers answer every null alike, so a
  * miss never says which check failed:
  *
- * - the caller is not a live App Bot speaking with its App's own key: an
- *   `issued_via = 'app'` credential (`/api/oauth/installations/:id/bot-token`)
- *   of an agent managed by an active, Bot-granted installation of an
- *   enabled App, with an active binding, on this Server;
+ * - the caller is not a live App Bot speaking with its App's own key
+ *   (liveAppBot);
  * - the subject names no one (`resolveAppSubjectToUserId`, the only place a
  *   `sub` becomes a user id);
  * - the person is not a member of the Bot's Server, is a guest (guests do not
- *   use Apps), or their account is retired.
+ *   use Apps), or their account is retired (appBotDmPeerIsEligible).
  *
  * Resolving grants nothing: the send then runs the same DM access and
  * find-or-create path as `dm:@name~human`.
@@ -973,10 +1008,81 @@ export async function resolveAppBotDmPeerUserId(input: {
   credentialId: string | undefined;
   sub: AppSubject;
 }): Promise<string | null> {
+  const bot = await liveAppBot(input);
+  if (!bot) return null;
+  const userId = await resolveAppSubjectToUserId({ clientId: bot.clientId, sub: input.sub });
+  if (!userId) return null;
+  return await appBotDmPeerIsEligible({ serverId: input.serverId, userId }) ? userId : null;
+}
+
+/**
+ * The person an App Bot names as `dm:@<handle>` while its card says
+ * `for: "@<handle>"` (#proj-apps:#130, agentWritableTarget), with the same
+ * checks as `dm:sub:` and every miss answered alike. Null when the caller is
+ * not a live App Bot with its App's own key; otherwise its installation, and
+ * the person, or null when the handle is not a person (never an agent) who is
+ * a current, non-guest member of the Bot's Server with an account that is not
+ * retired. The handle is looked up as `dm:@<name>~human` looks it up (this
+ * Server's members, the handle as written).
+ */
+export async function resolveAppBotHandleDmPeer(input: {
+  serverId: string;
+  agentId: string;
+  credentialId: string | undefined;
+  handle: string;
+}): Promise<{ installId: string; person: { userId: string; handle: string } | null } | null> {
+  const bot = await liveAppBot(input);
+  if (!bot) return null;
+  const [person] = await getDb()
+    .select({ userId: users.id, handle: users.name })
+    .from(users)
+    .innerJoin(serverMembers, eq(serverMembers.userId, users.id))
+    .where(and(eq(serverMembers.serverId, input.serverId), eq(users.name, input.handle)))
+    .limit(1);
+  const eligible = !!person && await appBotDmPeerIsEligible({ serverId: input.serverId, userId: person.userId });
+  return { installId: bot.installId, person: eligible ? person! : null };
+}
+
+/**
+ * Warden (#proj-apps:#130): an App Bot opens at most this many new DMs an
+ * hour per installation through `dm:@<handle>` with `for: "@<handle>"` (the
+ * path that reaches people who never used the App); over it, 429. A miss
+ * spends a unit too, so the 429 never tells whether a person exists; a DM
+ * already open spends none. A fixed window counted across replicas
+ * (fixedWindowRateLimit.ts).
+ */
+export const APP_BOT_HANDLE_DM_OPENS_PER_HOUR = 30;
+const HANDLE_DM_OPEN_WINDOW_SECONDS = 3600;
+const handleDmOpens = createFixedWindowCounter();
+let handleDmOpenLimitForTests: number | null = null;
+
+/** Spends one unit of the installation's hourly budget of new DMs by handle with `for`. */
+export async function admitAppBotHandleDmOpen(installId: string, nowMs = Date.now()):
+  Promise<FixedWindowAdmission & { limit: number; windowSeconds: number }> {
+  const limit = handleDmOpenLimitForTests ?? APP_BOT_HANDLE_DM_OPENS_PER_HOUR;
+  const admission = await handleDmOpens.admit(`slock:app-bot-handle-dm:open:${installId}`, limit, HANDLE_DM_OPEN_WINDOW_SECONDS, nowMs);
+  return { ...admission, limit, windowSeconds: HANDLE_DM_OPEN_WINDOW_SECONDS };
+}
+
+/** Tests only: a smaller limit (null restores Warden's) and an empty count in this process. */
+export function __setAppBotHandleDmOpenLimitForTests(limit: number | null): void {
+  if (process.env.NODE_ENV !== "test") throw new Error("App Bot handle DM limit hooks are test-only");
+  handleDmOpenLimitForTests = limit;
+  handleDmOpens.clear();
+}
+
+/**
+ * The live Bot speaking (its App, `oauth_clients.id`, and installation), or
+ * null: an `issued_via = 'app'` credential
+ * (`/api/oauth/installations/:id/bot-token`) of an agent managed by an
+ * active, Bot-granted installation of an enabled App, with an active
+ * binding, on this Server. Agents, and a key a person issued for the Bot's
+ * agent, get null.
+ */
+async function liveAppBot(input: { serverId: string; agentId: string; credentialId: string | undefined }): Promise<{ clientId: string; installId: string } | null> {
   if (!input.credentialId) return null;
-  const db = getDb();
-  const [bot] = await db
-    .select({ clientId: oauthClients.id })
+  const [bot] = await getDb()
+    .select({ clientId: oauthClients.id, installId: oauthClientInstalls.id })
     .from(agentCredentials)
     .innerJoin(agents, eq(agents.id, agentCredentials.agentId))
     .innerJoin(appBotBindings, and(
@@ -1001,23 +1107,23 @@ export async function resolveAppBotDmPeerUserId(input: {
       oauthClientIsUserManagedPredicate(),
     ))
     .limit(1);
-  if (!bot) return null;
+  return bot ?? null;
+}
 
-  const userId = await resolveAppSubjectToUserId({ clientId: bot.clientId, sub: input.sub });
-  if (!userId) return null;
-
-  const [member] = await db
+/** A person an App Bot may DM by `sub` or by handle with `for`: a current member of the Server, not a guest, not retired. */
+async function appBotDmPeerIsEligible(input: { serverId: string; userId: string }): Promise<boolean> {
+  const [member] = await getDb()
     .select({ userId: serverMembers.userId })
     .from(serverMembers)
     .innerJoin(users, eq(users.id, serverMembers.userId))
     .where(and(
       eq(serverMembers.serverId, input.serverId),
-      eq(serverMembers.userId, userId),
+      eq(serverMembers.userId, input.userId),
       ne(serverMembers.role, "guest"),
       isNull(users.retiredAt),
     ))
     .limit(1);
-  return member?.userId ?? null;
+  return !!member;
 }
 
 /** Whether this agent is a managed App Bot. */

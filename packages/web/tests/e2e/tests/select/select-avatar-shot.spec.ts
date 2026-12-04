@@ -20,7 +20,17 @@ test("share screenshot keeps pixel, uploaded, and fallback avatar cases", async 
   // the pixel case. The seeded agent has no custom avatar, so production's
   // default PixelAvatar path is exercised instead of a hand-built div that
   // could pass while the real component regresses.
+  //
+  // The seed channel is shared: whatever this agent posted last (a previous
+  // attempt of this test, another spec) would make the new message a
+  // continuation row, which by design has no avatar. Post one owner message
+  // first so the agent message always opens its own sender group.
   const pixelMessageContent = `select-avatar-pixel-${Date.now()}`;
+  const groupBreak = await request.post(`${seedState.urls.api}/api/messages`, {
+    headers: { Authorization: `Bearer ${login.accessToken}`, "X-Server-Id": seedState.server.id },
+    data: { channelId: seedState.channel.id, content: `${pixelMessageContent}-group-break` },
+  });
+  expect(groupBreak.ok()).toBe(true);
   await seedAgentMessages(
     seedState,
     seedState.externalAgent.id,
@@ -33,6 +43,12 @@ test("share screenshot keeps pixel, uploaded, and fallback avatar cases", async 
     has: page.getByText(pixelMessageContent, { exact: true }),
   }).last().getAttribute("id");
   if (!pixelMessageId) throw new Error("agent-authored pixel message row was not mounted");
+  // The row can mount before /api/agents (loaded on socket connect) has
+  // answered; until then the sender is unknown and the row draws the person
+  // placeholder. Wait for the agent avatar to resolve before reading it.
+  await expect(
+    page.locator(`[id="${pixelMessageId}"] [data-avatar-kind="agent"] img[data-agent-pixel-avatar]`),
+  ).toBeVisible();
 
   const result = await page.evaluate(async ({ avatarPng, pixelMessageId }) => {
     const { captureSelectedMessages } = window.__SLOCK_E2E__!;

@@ -17,6 +17,7 @@ import { ARTIFACT_PLACE_HOMES, CHOSEN_BOLD } from "./artifactDashboardParts";
 import type { ArtifactPlace, ArtifactPlaceHome } from "./artifactDashboardParts";
 import { conversationLabel, conversationName } from "./artifactHomeWords";
 import { useArtifactServerName } from "./artifactServerName";
+import { HostLoungeIcon, useHostLoungeTitle, useHostLoungeTitles } from "./artifactShareHost";
 import { artifactSource } from "./artifactSource";
 import { useFilterChoices } from "./useFilterChoices";
 import type { FilterChoicesSource } from "./useFilterChoices";
@@ -42,14 +43,16 @@ import type { FilterChoicesSource } from "./useFilterChoices";
  * that failure too: there is no list to stand in for it.
  */
 
+// As the server's `q`: a channel is written with its #, which no name has.
+function conversationMatches({ name, peerDisplayName }: ArtifactDashboardConversation, words: string): boolean {
+  const bare = words.replace(/^#/, "");
+  return name.toLocaleLowerCase().includes(bare) || (peerDisplayName ?? "").toLocaleLowerCase().includes(bare);
+}
+
 const CONVERSATIONS: FilterChoicesSource<ArtifactDashboardConversation> = {
   ask: (q) => artifactSource().dashboardConversations({ q }).then(({ conversations }) => conversations),
   keyOf: (conversation) => conversation.id,
-  // As the server's `q`: a channel is written with its #, which no name has.
-  matches: ({ name, peerDisplayName }, words) => {
-    const bare = words.replace(/^#/, "");
-    return name.toLocaleLowerCase().includes(bare) || (peerDisplayName ?? "").toLocaleLowerCase().includes(bare);
-  },
+  matches: conversationMatches,
 };
 
 const homeValue = (home: ArtifactPlaceHome) => `home:${home}`;
@@ -59,7 +62,14 @@ export function ArtifactConversationFilter({ value, onChange, testId }: { value:
   const server = useArtifactServerName();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const { rows, phase, answer, retry } = useFilterChoices(open, query, CONVERSATIONS);
+  // A Lounge by its agent's name, never its reserved slug: named, and matched as it is loaded, by its title.
+  // (The server's `q` still searches the stored name, so its answer to an agent's name leaves the Lounge out.)
+  const loungeTitleOf = useHostLoungeTitles();
+  const matchesNow = useCallback((conversation: ArtifactDashboardConversation, words: string) => {
+    const loungeTitle = conversation.type === "dm" ? null : loungeTitleOf(conversation.id);
+    return loungeTitle ? loungeTitle.toLocaleLowerCase().includes(words.replace(/^#/, "")) : conversationMatches(conversation, words);
+  }, [loungeTitleOf]);
+  const { rows, phase, answer, retry } = useFilterChoices(open, query, CONVERSATIONS, matchesNow);
 
   const homeLabel = useCallback((home: ArtifactPlaceHome) => (
     home === "public" ? formatMessage({ id: "artifacts.scope.public" }) : formatMessage({ id: "artifacts.scope.server" }, server)
@@ -72,8 +82,9 @@ export function ArtifactConversationFilter({ value, onChange, testId }: { value:
     const home = ARTIFACT_PLACE_HOMES.find((candidate) => homeValue(candidate) === choice);
     if (home) return homeLabel(home);
     const conversation = rows.find((row) => row.id === choice) ?? (value?.kind === "conversation" ? value.conversation : null);
-    return conversation ? conversationLabel(conversation) : "";
-  }, [homeLabel, rows, value]);
+    if (!conversation) return "";
+    return (conversation.type === "dm" ? null : loungeTitleOf(conversation.id)) ?? conversationLabel(conversation);
+  }, [homeLabel, loungeTitleOf, rows, value]);
 
   // Only what the list offered goes on. The whole conversation is kept: the button names it when the list has moved on.
   const change = useCallback((next: string | null) => {
@@ -103,7 +114,7 @@ export function ArtifactConversationFilter({ value, onChange, testId }: { value:
       testId={testId}
       icon={value === null ? <DirectMessageIcon aria-hidden width={14} height={14} />
         : value.kind === "home" ? <HomeMark home={value.home} />
-          : <ConversationMark conversation={value.conversation} />}
+          : <ConversationMark conversation={value.conversation} lounge={value.conversation.type !== "dm" && loungeTitleOf(value.conversation.id) !== null} />}
       name={formatMessage({ id: "artifacts.dashboard.conversation.label" })}
       value={chosen}
       valueLabel={valueLabel}
@@ -153,7 +164,8 @@ function HomeMark({ home }: { home: ArtifactPlaceHome }) {
 }
 
 /** A lock, a #, or a DM's peer: on its row and on the button. Decoration: the name says which. */
-function ConversationMark({ conversation }: { conversation: ArtifactDashboardConversation }) {
+function ConversationMark({ conversation, lounge = false }: { conversation: ArtifactDashboardConversation; lounge?: boolean }) {
+  if (lounge) return <HostLoungeIcon aria-hidden size={14} />;
   if (conversation.type === "private") return <Lock aria-hidden size={14} />;
   if (conversation.type !== "dm") return <Hash aria-hidden size={14} />;
   return conversation.peer ? <ArtifactActorAvatar actor={conversation.peer} context="picker-trigger" /> : <DirectMessageIcon aria-hidden width={14} height={14} />;
@@ -161,14 +173,16 @@ function ConversationMark({ conversation }: { conversation: ArtifactDashboardCon
 
 /** A DM with an agent is told by the agent's face (#250: no "agent" beside the name). */
 function ConversationRow({ conversation, testId }: { conversation: ArtifactDashboardConversation; testId: string }) {
+  // A Lounge by its agent's name, never its reserved slug.
+  const loungeTitle = useHostLoungeTitle(conversation.type === "dm" ? null : conversation.id);
   return (
     <ComboboxItem value={conversation.id} className={CHOSEN_BOLD} data-testid={`${testId}-item`} data-conversation={conversation.id}>
       <span className="flex min-w-0 items-center gap-1.5">
         {/* The option is named by the name. */}
         <span aria-hidden className="flex size-4 shrink-0 items-center justify-center">
-          <ConversationMark conversation={conversation} />
+          <ConversationMark conversation={conversation} lounge={loungeTitle !== null} />
         </span>
-        <span className="truncate">{conversationName(conversation)}</span>
+        <span className="truncate">{loungeTitle ?? conversationName(conversation)}</span>
       </span>
       <ComboboxItemIndicator />
     </ComboboxItem>

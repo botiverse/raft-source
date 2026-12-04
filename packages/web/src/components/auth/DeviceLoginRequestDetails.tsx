@@ -4,6 +4,7 @@ import { useIntl } from "react-intl";
 import { currentTimeMs } from "@botiverse/raft-shared";
 import { subscribeLiveTime } from "../../hooks/liveTimeClock";
 import Banner from "../ui/Banner";
+import { handoverOf } from "./deviceLoginApproval";
 import type { DeviceLoginRequest } from "./deviceLoginApproval";
 
 /**
@@ -33,11 +34,15 @@ export function DeviceLoginRequestDetails({ request, extraFacts }: { request: De
         {formatMessage({
           id: !grant
             ? "pages.deviceLogin.phishingWarning"
+            : handoverOf(grant) !== undefined ? "pages.deviceLogin.handoverPhishingWarning"
             : migrate ? "pages.deviceLogin.migratePhishingWarning"
               : attach ? "pages.deviceLogin.attachPhishingWarning" : "pages.deviceLogin.agentKeyPhishingWarning",
         })}
         {loopback ? (
           <span className="mt-2 block">{formatMessage({ id: "pages.deviceLogin.loopbackSameComputer" })}</span>
+        ) : null}
+        {handoverOf(grant)?.registrantMoves ? (
+          <span className="mt-2 block" data-testid="device-login-handover-registrant">{formatMessage({ id: "pages.deviceLogin.handoverRegistrant" })}</span>
         ) : null}
       </Banner>
 

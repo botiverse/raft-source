@@ -45,6 +45,7 @@ import {
 import { LoginSetupHeader } from "../features/login-with-raft/LoginSetupHeader";
 import type { AvailableServerClient, LoginClientSummary } from "../features/login-with-raft/loginClientSummary";
 import { authorizationErrorRedirectUrl, isAppNotAvailableError, isLoginModeChangedError } from "../features/login-with-raft/loginErrors";
+import { lookUpClientOnServers } from "../features/login-with-raft/clientLookups";
 import { AccountLoginRefusalBanner } from "../features/login-with-raft/AccountLoginRefusalBanner";
 import { APP_DETAILS_CARD_CLASS, FIELD_HELP_CLASS, FIELD_LABEL_CLASS, LOGIN_STATUS_CLASS, TITLE_CLASS } from "../features/login-with-raft/loginSetupClassNames";
 import { useAccountAuthorization } from "../features/login-with-raft/useAccountAuthorization";
@@ -182,22 +183,16 @@ export default function HumanLoginSetupPage() {
     let cancelled = false;
     setClientLoading(true);
 
-    void Promise.all(candidateServers.map((server) =>
-      api.get("/oauth/clients/lookup", {
-        params: {
-          client_id: clientId,
-          server_id: server.id,
-          scope: scopes.join(" "),
-        },
-      }).then((res): ServerLookup => ({
-        status: "ok",
-        server,
-        client: res.data as LoginClientSummary,
-      })).catch((err: unknown): ServerLookup => ({
-        status: isAppNotAvailableError(err) ? "notAvailable" : "failed",
-        server,
-      }))
-    )).then((lookups) => {
+    // One request for every Server (up to 50 a request), each Server's answer as its own lookup's.
+    void lookUpClientOnServers(
+      { clientId, scope: scopes.join(" ") },
+      candidateServers.map((server) => server.id),
+    ).then((outcomes) => outcomes.map((outcome, index): ServerLookup => {
+      const server = candidateServers[index]!;
+      return outcome.status === "ok"
+        ? { status: "ok", server, client: outcome.data as LoginClientSummary }
+        : { status: outcome.status, server };
+    })).then((lookups) => {
       if (cancelled) return;
       // In the desktop sheet, the App registered with another return address than the request's is not this App.
       const results = lookups.map((result): ServerLookup => (

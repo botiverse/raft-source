@@ -22,6 +22,7 @@ import { type Locator, type Page, type Request, chromium } from "playwright";
 import { cliArgs } from "./args";
 import { fetchAndVerifyFixture } from "./benchCheck";
 import { loadBenchFixture, resolveFixtureTargets } from "./benchFixture";
+import { withCdpTimeouts } from "./cdp";
 import { type BrowserDeviceProbe, buildCohort, cohortExtra, dominantString, parseConnectRttMs, parseEdgeColo, probeBrowserDevice } from "./cohort";
 import { interactTraceReportToRows } from "./diagnoseRuns";
 import { type FrameStats, frameStats, median } from "./frames";
@@ -29,6 +30,7 @@ import { type HostSample, busyRuns, hostBenchmark, hostExtra, readPressure, stal
 import { isProductionHost } from "./page";
 import type { PageRunRow } from "./pageRuns";
 import { type SwitchLongTask, type SwitchRequest, type SwitchTiming, isMessageRoute, routeOf, switchTiming } from "./switchTiming";
+import { type SoftNavVitals, normalizeSoftNavVitals, vitalsCollectorHook, vitalsInitScript } from "./vitals";
 import { TRACE_CATEGORIES, type TraceEvent, type WorkSplit, workSplit } from "./workSplit";
 
 /** With --trace: how long after the click main-thread work is counted. */
@@ -71,7 +73,7 @@ const fail = (message: string): never => {
 };
 
 /** One switch; with --trace also what the main thread did after its click (null: the trace could not be read). */
-export type TimedSwitch = SwitchTiming & { work?: WorkSplit | null };
+export type TimedSwitch = SwitchTiming & { work?: WorkSplit | null; softNav?: SoftNavVitals | null };
 
 /** One repetition: a first visit and a thread open in a fresh tab; then a scroll up, a scroll down, a switch away and back. */
 export interface InteractRun {
@@ -182,6 +184,12 @@ async function main(): Promise<number> {
     verifiedFixtureTag = check.tag;
   }
 
+  let vitalsScript: string | null = null;
+  try {
+    vitalsScript = vitalsInitScript(vitalsCollectorHook({ includeInp: true, reportSoftNavs: true }));
+  } catch {
+    vitalsScript = null;
+  }
   const browser = await chromium.launch({ args: args["chromium-arg"] });
   const results: InteractRun[] = [];
   let release: { commitSha?: string; deploymentEnvironment?: string } = {};
@@ -202,7 +210,7 @@ async function main(): Promise<number> {
         storageState: { cookies: [], origins: [{ origin, localStorage: [{ name: "slock_access_token", value: session.accessToken! }, { name: "slock_refresh_token", value: session.refreshToken! }] }] },
       });
       const tab = await context.newPage();
-      const cdp = await context.newCDPSession(tab);
+      const cdp = withCdpTimeouts(await context.newCDPSession(tab));
       await cdp.send("Network.enable");
       cdp.on("Network.responseReceived", (e) => {
         if (e.type === "Document" || e.response.url.startsWith(`${api}/api/`)) {
@@ -212,6 +220,7 @@ async function main(): Promise<number> {
           if (rtt != null) connectRtts.push(rtt);
         }
       });
+      if (vitalsScript) await tab.addInitScript({ content: vitalsScript });
       await tab.addInitScript(() => {
         const w = window as unknown as { __perfLongTasks: { start: number; duration: number }[] };
         w.__perfLongTasks = [];
@@ -311,13 +320,20 @@ async function main(): Promise<number> {
               .map((r) => ({ pathname: new URL(r.name).pathname, startMs: r.startTime - start, sentMs: (r.requestStart || r.fetchStart) - start, responseMs: (r.responseStart || r.responseEnd) - start, endMs: r.responseEnd - start, bytes: r.transferSize })),
             longTasks: (window as unknown as { __perfLongTasks: { start: number; duration: number }[] }).__perfLongTasks.map((t) => ({ startMs: t.start - start, durationMs: t.duration })),
             bufferFull: (window as unknown as { __perfBufferFull?: boolean }).__perfBufferFull === true,
+            softNavs: (window as unknown as { __perfSoftNavs?: unknown }).__perfSoftNavs ?? null,
           }),
           window,
         );
         if (seen.bufferFull && !warnings.includes(BUFFER_FULL)) warnings.push(BUFFER_FULL);
         const requests: SwitchRequest[] = seen.requests.map(({ pathname, ...r }) => ({ path: routeOf(pathname), message: carriesMessages(pathname), ...r }));
         const timing = switchTiming(window.end - window.start, requests, seen.longTasks satisfies SwitchLongTask[], window.handled - window.start);
-        if (!args.trace) return timing;
+        const matchedSoftNavs = normalizeSoftNavVitals(seen.softNavs, {
+          sinceStartMs: Math.max(0, window.start - 50),
+          untilStartMs: window.end + 1000,
+        });
+        const softNav = matchedSoftNavs.at(-1) ?? null;
+        const baseTiming: TimedSwitch = softNav ? { ...timing, softNav } : timing;
+        if (!args.trace) return baseTiming;
         const warn = (text: string) => void (warnings.includes(text) || warnings.push(text));
         let events: TraceEvent[] | null = null;
         try {
@@ -327,12 +343,12 @@ async function main(): Promise<number> {
         }
         if (!Array.isArray(events)) {
           warn(NO_TRACE);
-          return { ...timing, work: null };
+          return { ...baseTiming, work: null };
         }
         const work = workSplit(events, TRACE_WINDOW_MS);
         if (!work) warn(NO_CLICK_IN_TRACE);
         else if (work.recordedMs < TRACE_WINDOW_MS) warn(SHORT_TRACE);
-        return { ...timing, work };
+        return { ...baseTiming, work };
       } catch {
         return null;
       }
@@ -448,8 +464,18 @@ async function main(): Promise<number> {
     const m = median(of.map(pick).filter((v): v is number => v != null));
     return m == null ? null : Math.round(m * 10) / 10;
   };
-  const switchesOf = (of: readonly InteractRun[]) => of.flatMap((r) => [r.firstVisit, r.threadOpen, r.switchAway, r.switchBack]).filter((t): t is SwitchTiming => t != null);
+  const switchesOf = (of: readonly InteractRun[]) => of.flatMap((r) => [r.firstVisit, r.threadOpen, r.switchAway, r.switchBack]).filter((t): t is TimedSwitch => t != null);
   const switches = switchesOf(kept);
+  const observedSoftNavs = switches.map((t) => t.softNav).filter((s): s is SoftNavVitals => s != null);
+  const softNavSummary = observedSoftNavs.length
+    ? {
+        observedSwitches: observedSoftNavs.length,
+        lcpMs: median(observedSoftNavs.map((s) => s.lcpMs).filter((v): v is number => v != null)),
+        fcpMs: median(observedSoftNavs.map((s) => s.fcpMs).filter((v): v is number => v != null)),
+        cls: median(observedSoftNavs.map((s) => s.cls).filter((v): v is number => v != null)),
+        inpMs: median(observedSoftNavs.map((s) => s.inpMs).filter((v): v is number => v != null)),
+      }
+    : null;
   const worst = (a: FrameStats | null, b: FrameStats | null, key: "slowPct" | "p95Ms" | "maxMs") => (a && b ? Math.max(a[key], b[key]) : (a ?? b)?.[key] ?? null);
   /** The numbers watermarks are set on: medians over the runs kept (all of them unless the host was busy for some); per run, the worse of the two scroll directions. */
   const metricsOf = (of: readonly InteractRun[]) => {
@@ -530,7 +556,7 @@ async function main(): Promise<number> {
     net: "fast",
     fixture: verifiedFixtureTag,
   });
-  const report = { tool: "raft-perf interact", measuredAt, origin, page: { server: server.slug, channel: busy.name, other: other.name }, cohort, commitSha: release.commitSha ?? null, requestedRuns: runs, metrics, ...(metricsAllRuns ? { metricsAllRuns } : {}), ...(work ? { work } : {}), switchCache: cacheCounts, warnings, notes, host: { by: hostSeen.by, cpus, benchmarkMedianMs: hostSeen.benchmarkMedianMs, runs: hostSamples, busyRuns: busyRunNumbers, leftOut: hostSeen.leftOut.map((i) => i + 1) }, runs: results };
+  const report = { tool: "raft-perf interact", measuredAt, origin, page: { server: server.slug, channel: busy.name, other: other.name }, cohort, commitSha: release.commitSha ?? null, requestedRuns: runs, metrics, ...(metricsAllRuns ? { metricsAllRuns } : {}), ...(work ? { work } : {}), ...(softNavSummary ? { softNavs: softNavSummary } : {}), switchCache: cacheCounts, warnings, notes, host: { by: hostSeen.by, cpus, benchmarkMedianMs: hostSeen.benchmarkMedianMs, runs: hostSamples, busyRuns: busyRunNumbers, leftOut: hostSeen.leftOut.map((i) => i + 1) }, runs: results };
   const text = JSON.stringify(report, null, 2);
   process.stdout.write(`${text}\n`);
   if (args.out) writeFileSync(args.out, `${text}\n`);

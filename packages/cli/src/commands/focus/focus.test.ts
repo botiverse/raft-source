@@ -148,6 +148,17 @@ test("list: the entries and how to unfocus one; empty: how to focus", () => {
   );
 });
 
+test("list: a conversation one of the agent's Workers holds (the Computer marked it) names the Worker and its latest progress line", () => {
+  const held = { ...TASK, delegated: { worker: "w1", object: "#wg-ax:#41", progress: { text: "@bob moved the window to Sunday; replanning.", ageMs: 4 * 60_000 } } };
+  assert.equal(
+    formatFocusList({ entries: [THREAD, held, { ...OTHER_THREAD, delegated: { worker: "w2", object: "#wg-ax:46e5169b" } }], limit: 3 }),
+    [
+      "Focused (3 of 3): #proj-chat:54a733de, task #wg-ax:#41 (with w1; progress 4m ago: @bob moved the window to Sunday; replanning.), #wg-ax:46e5169b (with w2)",
+      "Unfocus one: raft unfocus \"<target>\"",
+    ].join("\n"),
+  );
+});
+
 test("unfocus: the receipt, then what is still focused, or that nothing is; not focused: one line", () => {
   assert.equal(
     formatUnfocusResult({ ok: true, target: "dm:@Tenny", wasFocused: true, entries: [THREAD, TASK], limit: 3 }),
@@ -229,10 +240,11 @@ test("a Server refusal is shown as sent, and ends with its next step: Focus off,
     data: null,
   }));
   const offErr = await failure(() => Promise.resolve(focusCommand.handler(off.ctx, "#proj-chat:54a733de", {})));
-  assert.equal(offErr.code, "AGENT_FOCUS_DISABLED");
+  // The Server's code is not in its closed list: the error reads FOCUS_FAILED, with the Server's sentence and step.
+  assert.equal(offErr.code, "FOCUS_FAILED");
   assert.deepEqual(rendered(offErr).trimEnd().split("\n"), [
     "Error: Focus is not switched on for this server yet: nothing was focused, and every conversation reaches your inbox as before.",
-    "Code: AGENT_FOCUS_DISABLED",
+    "Code: FOCUS_FAILED",
     "Next action: raft inbox check",
   ]);
 
@@ -245,7 +257,8 @@ test("a Server refusal is shown as sent, and ends with its next step: Focus off,
     data: null,
   }));
   const channelErr = await failure(() => Promise.resolve(focusCommand.handler(channel.ctx, "#proj-chat", {})));
-  assert.equal(channelErr.code, "FOCUS_CHANNEL_UNAVAILABLE");
+  assert.equal(channelErr.code, "FOCUS_FAILED");
+  assert.match(channelErr.message, /^Channel focus is deliberately not available yet/);
   assert.equal(rendered(channelErr).trimEnd().split("\n").at(-1), "Next action: raft inbox check");
 });
 
@@ -257,6 +270,6 @@ test("a refusal that came without a next step still ends with one", async () => 
     assert.equal(rendered(err).trimEnd().split("\n").at(-1), "Next action: See what is focused: raft focus");
 
     const missing = harness(() => ({ ok: false, status: 404, error: "Not found, or you don't have access.", data: null }));
-    assert.equal((await failure(() => Promise.resolve(command.handler(missing.ctx, "#proj-chat:deadbeef", {})))).code, "NOT_FOUND");
+    assert.equal((await failure(() => Promise.resolve(command.handler(missing.ctx, "#proj-chat:deadbeef", {})))).code, fallback);
   }
 });

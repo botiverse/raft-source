@@ -26,7 +26,7 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { ContextUsageCapability, RawEvent, ToolOutputPart } from "@botiverse/oar";
-import { isMutatingCommand, isRaftMessageReaderCommand, maskSecrets, parseMessageChunks, parseSentMessage, pathsIn, todoItems, type PanelTodoItem } from "../wakeBriefingPanel";
+import { isMutatingCommand, isRaftMessageReaderCommand, maskSecrets, messageChunkCutLength, parseMessageChunks, parseSentMessage, pathsIn, todoItems, type PanelTodoItem } from "../wakeBriefingPanel";
 
 export const SESSION_SUMMARY_VERSION = 1;
 const MAX_MESSAGES = 25;
@@ -131,6 +131,11 @@ function iso(ms: number): string {
 
 function cut(text: string, max: number): string {
   return text.length <= max ? text : `${text.slice(0, max)}\n[… cut at ${max} characters]`;
+}
+
+/** A received message cut at MESSAGE_MAX_CHARS: as `cut`, but an attached frame the cut falls in is left out whole. */
+function cutReceived(raw: string): string {
+  return raw.length <= MESSAGE_MAX_CHARS ? raw : `${raw.slice(0, messageChunkCutLength(raw, MESSAGE_MAX_CHARS))}\n[… cut at ${MESSAGE_MAX_CHARS} characters]`;
 }
 
 export function emptySessionSummary(runtime: string, sessionId: string, nowMs: number): SessionSummary {
@@ -261,6 +266,8 @@ export class SessionSummaryRecorder {
     private readonly now: () => number,
     /** OAR's `contextUsage` declaration for the session's installation; null or absent when unknown. */
     contextUsage: ContextUsageCapability | null = null,
+    /** #proj-runtime:#93: gate disk writes until a fresh/recycled session produces real model progress. */
+    private readonly canFlush: () => boolean = () => true,
   ) {
     this.summary = summaryForSession(store.read(agentId), runtime, sessionId, now(), contextUsage);
   }
@@ -372,6 +379,7 @@ export class SessionSummaryRecorder {
 
   /** Rewrite the file now (turn end, session end). A failed write never reaches the session. */
   flush(): void {
+    if (!this.canFlush()) return;
     this.summary.updatedAt = iso(this.now());
     this.store.write(this.agentId, this.summary);
   }
@@ -385,7 +393,7 @@ export class SessionSummaryRecorder {
         at: message.ts,
         target: /^\[target=(\S+)/.exec(message.raw)?.[1] ?? null,
         msgId: message.msgId,
-        raw: cut(message.raw, MESSAGE_MAX_CHARS),
+        raw: cutReceived(message.raw),
       });
     }
   }

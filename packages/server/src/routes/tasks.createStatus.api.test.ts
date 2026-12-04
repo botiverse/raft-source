@@ -1,11 +1,9 @@
 import { fixturePasswordHash } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 /**
  * A task's status can be chosen when it is created (stdrc 2026-10-31
  * #wg-task-v2 bb4f4de7; raft-design #926 Create Task): `todo` or
- * `in_progress`, and on a server with task conversations `backlog`
- * (`TASK_CREATE_STATUSES`), for every task of the create, on
+ * `in_progress` or `backlog` (`TASK_CREATE_STATUSES`), for every task of the create, on
  * the Agent API and the web route. In Review, Done and Closed can't be chosen
  * (400 `task_create_status_not_allowed`). No status needs an assignee.
  * Omitted, creation behaves as before: self-assignment starts the work,
@@ -131,17 +129,15 @@ async function createdEventStatuses(channelId: string, taskNumbers: number[]) {
 test("agent-api task create without status keeps today's default", async ({ app }) => {
   const { agent, member, channel, apiKey, board } = await setup("cs-default");
 
-  const self = await agentCreate(app.baseUrl, apiKey, { channel: board, tasks: [{ title: "mine now" }], assignee: `@${agent.name}` });
+  const self = await agentCreate(app.baseUrl, apiKey, { channel: board, tasks: [{ title: "mine now", source_message_id: await agentSource({ channel, agent }, "mine now") }], assignee: `@${agent.name}` });
   assert.equal(self.status, 200, JSON.stringify(self.body));
   assert.deepEqual(self.body.tasks.map(shape), [{ status: "in_progress", claimedById: agent.id, claimedAt: "stamped" }]);
-  assert.equal(self.body.assignmentReceipt?.state, "started");
 
-  const other = await agentCreate(app.baseUrl, apiKey, { channel: board, tasks: [{ title: "theirs" }], assignee: `@${member.name}` });
+  const other = await agentCreate(app.baseUrl, apiKey, { channel: board, tasks: [{ title: "theirs", source_message_id: await agentSource({ channel, agent }, "theirs") }], assignee: `@${member.name}` });
   assert.equal(other.status, 200, JSON.stringify(other.body));
   assert.deepEqual(other.body.tasks.map(shape), [{ status: "todo", claimedById: member.id, claimedAt: null }]);
-  assert.equal(other.body.assignmentReceipt?.state, "assigned");
 
-  const open = await agentCreate(app.baseUrl, apiKey, { channel: board, tasks: [{ title: "anyone" }] });
+  const open = await agentCreate(app.baseUrl, apiKey, { channel: board, tasks: [{ title: "anyone", source_message_id: await agentSource({ channel, agent }, "anyone") }] });
   assert.equal(open.status, 200, JSON.stringify(open.body));
   assert.deepEqual(open.body.tasks.map(shape), [{ status: "todo", claimedById: null, claimedAt: null }]);
 
@@ -156,7 +152,7 @@ test("agent-api task create with status todo and yourself as assignee reserves i
 
   const later = await agentCreate(app.baseUrl, apiKey, {
     channel: board,
-    tasks: [{ title: "later one" }, { title: "later two" }],
+    tasks: [{ title: "later one", source_message_id: await agentSource({ channel, agent }, "later one") }, { title: "later two", source_message_id: await agentSource({ channel, agent }, "later two") }],
     assignee: `@${agent.name}`,
     status: "todo",
   });
@@ -165,8 +161,6 @@ test("agent-api task create with status todo and yourself as assignee reserves i
     { status: "todo", claimedById: agent.id, claimedAt: null },
     { status: "todo", claimedById: agent.id, claimedAt: null },
   ]);
-  // Not started, so the receipt does not say "started".
-  assert.equal(later.body.assignmentReceipt?.state, "assigned");
   assert.deepEqual(
     await createdEventStatuses(channel.id, later.body.tasks.map((task) => task.taskNumber)),
     ["todo", "todo"],
@@ -174,28 +168,25 @@ test("agent-api task create with status todo and yourself as assignee reserves i
 });
 
 test("agent-api task create with status in_progress and someone else as assignee starts it for them", async ({ app }) => {
-  const { member, channel, apiKey, board } = await setup("cs-start-other");
+  const { agent, member, channel, apiKey, board } = await setup("cs-start-other");
 
   const started = await agentCreate(app.baseUrl, apiKey, {
     channel: board,
-    tasks: [{ title: "already underway" }],
+    tasks: [{ title: "already underway", source_message_id: await agentSource({ channel, agent }, "already underway") }],
     assignee: `@${member.name}`,
     status: "in_progress",
   });
   assert.equal(started.status, 200, JSON.stringify(started.body));
   assert.deepEqual(started.body.tasks.map(shape), [{ status: "in_progress", claimedById: member.id, claimedAt: "stamped" }]);
-  // It is still their assignment: "started" would say they started it.
-  assert.equal(started.body.assignmentReceipt?.state, "assigned");
   assert.deepEqual(await createdEventStatuses(channel.id, [started.body.tasks[0]!.taskNumber]), ["in_progress"]);
 });
 
 test("agent-api task create with status in_progress and no assignee creates an unassigned in_progress task", async ({ app }) => {
-  const { channel, apiKey, board } = await setup("cs-start-open");
+  const { agent, channel, apiKey, board } = await setup("cs-start-open");
 
-  const open = await agentCreate(app.baseUrl, apiKey, { channel: board, tasks: [{ title: "moving, nobody on it" }], status: "in_progress" });
+  const open = await agentCreate(app.baseUrl, apiKey, { channel: board, tasks: [{ title: "moving, nobody on it", source_message_id: await agentSource({ channel, agent }, "moving, nobody on it") }], status: "in_progress" });
   assert.equal(open.status, 200, JSON.stringify(open.body));
   assert.deepEqual(open.body.tasks.map(shape), [{ status: "in_progress", claimedById: null, claimedAt: null }]);
-  assert.equal(open.body.assignmentReceipt, undefined);
   assert.deepEqual(await createdEventStatuses(channel.id, [open.body.tasks[0]!.taskNumber]), ["in_progress"]);
 });
 
@@ -205,7 +196,7 @@ test("agent-api task create refuses a status a task can't start in, and creates 
   for (const status of ["in_review", "done", "closed"]) {
     const refused = await agentCreate(app.baseUrl, apiKey, {
       channel: board,
-      tasks: [{ title: `as ${status}` }],
+      tasks: [{ title: `as ${status}`, source_message_id: await agentSource({ channel, agent }, `as ${status}`) }],
       assignee: `@${agent.name}`,
       status,
     });
@@ -217,63 +208,61 @@ test("agent-api task create refuses a status a task can't start in, and creates 
 });
 
 test("agent-api task create counts status in the retry key's request", async ({ app }) => {
-  const { channel, apiKey, board } = await setup("cs-idem");
+  const { agent, channel, apiKey, board } = await setup("cs-idem");
   const idempotencyKey = randomUUID();
+  const source = await agentSource({ channel, agent }, "keyed");
 
-  const first = await agentCreate(app.baseUrl, apiKey, { channel: board, tasks: [{ title: "keyed" }], status: "in_progress", idempotencyKey });
+  const first = await agentCreate(app.baseUrl, apiKey, { channel: board, tasks: [{ title: "keyed", source_message_id: source }], status: "in_progress", idempotencyKey });
   assert.equal(first.status, 200, JSON.stringify(first.body));
-  const replay = await agentCreate(app.baseUrl, apiKey, { channel: board, tasks: [{ title: "keyed" }], status: "in_progress", idempotencyKey });
+  const replay = await agentCreate(app.baseUrl, apiKey, { channel: board, tasks: [{ title: "keyed", source_message_id: source }], status: "in_progress", idempotencyKey });
   assert.equal(replay.status, 200, JSON.stringify(replay.body));
   assert.deepEqual(replay.body.tasks.map((task) => task.taskNumber), first.body.tasks.map((task) => task.taskNumber));
 
-  const changed = await agentCreate(app.baseUrl, apiKey, { channel: board, tasks: [{ title: "keyed" }], status: "todo", idempotencyKey });
+  const changed = await agentCreate(app.baseUrl, apiKey, { channel: board, tasks: [{ title: "keyed", source_message_id: source }], status: "todo", idempotencyKey });
   assert.equal(changed.status, 409, JSON.stringify(changed.body));
   assert.equal(changed.body.code, "idempotency_key_reused");
   assert.equal((await getDb().select().from(tasks).where(eq(tasks.channelId, channel.id))).length, 1);
 });
 
-for (const taskV2 of [false, true]) {
-  test(`web task create takes a status for every task (task v2 ${taskV2 ? "on" : "off"})`, async ({ app }) => {
-    const { owner, server, channel } = await setup(taskV2 ? "cs-web-v2" : "cs-web");
-    if (taskV2) await enableTaskV2ConversationsForServer(server.id);
-    const token = await login(app.baseUrl, owner.email);
+test("web task create takes a status for every task", async ({ app }) => {
+  const { owner, server, channel } = await setup("cs-web-v2");
+  const token = await login(app.baseUrl, owner.email);
 
-    const plain = await webCreate(app.baseUrl, token, server.id, channel.id, { tasks: [{ title: "default" }] });
-    assert.equal(plain.status, 200, JSON.stringify(plain.body));
-    assert.deepEqual(plain.body.tasks.map(shape), [{ status: "todo", claimedById: null, claimedAt: null }]);
+  const plain = await webCreate(app.baseUrl, token, server.id, channel.id, { tasks: [{ title: "default" }] });
+  assert.equal(plain.status, 200, JSON.stringify(plain.body));
+  assert.deepEqual(plain.body.tasks.map(shape), [{ status: "todo", claimedById: null, claimedAt: null }]);
 
-    const moving = await webCreate(app.baseUrl, token, server.id, channel.id, {
-      tasks: [{ title: "moving one" }, { title: "moving two" }],
-      status: "in_progress",
-    });
-    assert.equal(moving.status, 200, JSON.stringify(moving.body));
-    assert.deepEqual(moving.body.tasks.map(shape), [
-      { status: "in_progress", claimedById: null, claimedAt: null },
-      { status: "in_progress", claimedById: null, claimedAt: null },
-    ]);
-    assert.deepEqual(
-      await createdEventStatuses(channel.id, moving.body.tasks.map((task) => task.taskNumber)),
-      ["in_progress", "in_progress"],
-    );
-
-    const explicitTodo = await webCreate(app.baseUrl, token, server.id, channel.id, { tasks: [{ title: "todo" }], status: "todo" });
-    assert.equal(explicitTodo.status, 200, JSON.stringify(explicitTodo.body));
-    assert.equal(explicitTodo.body.tasks[0]!.status, "todo");
-
-    for (const status of ["done", "in_review", "closed", 7]) {
-      const refused = await webCreate(app.baseUrl, token, server.id, channel.id, { tasks: [{ title: "refused" }], status });
-      assert.equal(refused.status, 400, JSON.stringify(refused.body));
-      assert.equal(refused.body.code, "task_create_status_not_allowed");
-    }
-    assert.equal(
-      (await getDb().select().from(tasks).where(eq(tasks.channelId, channel.id))).length,
-      4,
-      "a refused status creates nothing",
-    );
+  const moving = await webCreate(app.baseUrl, token, server.id, channel.id, {
+    tasks: [{ title: "moving one" }, { title: "moving two" }],
+    status: "in_progress",
   });
-}
+  assert.equal(moving.status, 200, JSON.stringify(moving.body));
+  assert.deepEqual(moving.body.tasks.map(shape), [
+    { status: "in_progress", claimedById: null, claimedAt: null },
+    { status: "in_progress", claimedById: null, claimedAt: null },
+  ]);
+  assert.deepEqual(
+    await createdEventStatuses(channel.id, moving.body.tasks.map((task) => task.taskNumber)),
+    ["in_progress", "in_progress"],
+  );
 
-// ── Backlog: task v2 only, created without a reason, moved into with an optional one ──
+  const explicitTodo = await webCreate(app.baseUrl, token, server.id, channel.id, { tasks: [{ title: "todo" }], status: "todo" });
+  assert.equal(explicitTodo.status, 200, JSON.stringify(explicitTodo.body));
+  assert.equal(explicitTodo.body.tasks[0]!.status, "todo");
+
+  for (const status of ["done", "in_review", "closed", 7]) {
+    const refused = await webCreate(app.baseUrl, token, server.id, channel.id, { tasks: [{ title: "refused" }], status });
+    assert.equal(refused.status, 400, JSON.stringify(refused.body));
+    assert.equal(refused.body.code, "task_create_status_not_allowed");
+  }
+  assert.equal(
+    (await getDb().select().from(tasks).where(eq(tasks.channelId, channel.id))).length,
+    4,
+    "a refused status creates nothing",
+  );
+});
+
+// ── Backlog: created without a reason, moved into with an optional one ──
 
 async function agentUpdateStatus(baseUrl: string, apiKey: string, body: unknown) {
   const res = await fetch(`${baseUrl}/internal/agent-api/tasks/update-status`, {
@@ -320,23 +309,8 @@ async function waitForTaskLine(taskId: string, line: string) {
   assert.fail(`no line in the task's conversation: ${line}`);
 }
 
-test("agent-api task create in backlog: flag on it parks the task, assigned or not, with no start; flag off it is refused and creates nothing", async ({ app }) => {
-  const off = await setup("cs-backlog-off");
-  for (const assignee of [undefined, `@${off.agent.name}`]) {
-    const refused = await agentCreate(app.baseUrl, off.apiKey, {
-      channel: off.board,
-      tasks: [{ title: "not now" }],
-      status: "backlog",
-      ...(assignee && { assignee }),
-    });
-    assert.equal(refused.status, 400, JSON.stringify(refused.body));
-    assert.equal(refused.body.code, "task_create_status_not_allowed");
-    assert.match(refused.body.error ?? "", /can't be created as backlog on a server without task conversations/);
-  }
-  assert.deepEqual(await getDb().select().from(tasks).where(eq(tasks.channelId, off.channel.id)), []);
-
+test("agent-api task create in backlog parks the task, assigned or not, with no start", async ({ app }) => {
   const on = await setup("cs-backlog-on");
-  await enableTaskV2ConversationsForServer(on.server.id);
   const open = await agentCreate(app.baseUrl, on.apiKey, { channel: on.board, tasks: [{ title: "not now", source_message_id: await agentSource(on, "not now") }], status: "backlog" });
   assert.equal(open.status, 200, JSON.stringify(open.body));
   assert.deepEqual(open.body.tasks.map(shape), [{ status: "backlog", claimedById: null, claimedAt: null }]);
@@ -347,16 +321,8 @@ test("agent-api task create in backlog: flag on it parks the task, assigned or n
   assert.equal((await taskRow(on.channel.id, open.body.tasks[0]!.taskNumber)).ownConversation, true, "a task created in backlog is a task v2 task");
 });
 
-test("web task create in backlog: flag off refused like an invalid status, flag on created", async ({ app }) => {
-  const off = await setup("cs-backlog-web-off");
-  const offToken = await login(app.baseUrl, off.owner.email);
-  const refused = await webCreate(app.baseUrl, offToken, off.server.id, off.channel.id, { tasks: [{ title: "not now" }], status: "backlog" });
-  assert.equal(refused.status, 400, JSON.stringify(refused.body));
-  assert.equal(refused.body.code, "task_create_status_not_allowed");
-  assert.deepEqual(await getDb().select().from(tasks).where(eq(tasks.channelId, off.channel.id)), []);
-
+test("web task create in backlog creates it in backlog", async ({ app }) => {
   const on = await setup("cs-backlog-web-on");
-  await enableTaskV2ConversationsForServer(on.server.id);
   const onToken = await login(app.baseUrl, on.owner.email);
   const created = await webCreate(app.baseUrl, onToken, on.server.id, on.channel.id, { tasks: [{ title: "not now" }], status: "backlog" });
   assert.equal(created.status, 200, JSON.stringify(created.body));
@@ -366,7 +332,6 @@ test("web task create in backlog: flag off refused like an invalid status, flag 
 test("agent-api task update into backlog: the reason is on the event and in the line, exactly; without one the line has none", async ({ app }) => {
   const fx = await setup("cs-backlog-move");
   const { agent, channel, server, apiKey, board } = fx;
-  await enableTaskV2ConversationsForServer(server.id);
   const source = await agentSource(fx, "with and without");
   const created = await agentCreate(app.baseUrl, apiKey, { channel: board, tasks: [{ title: "with", source_message_id: source }, { title: "without", source_message_id: source }] });
   const [withReason, withoutReason] = created.body.tasks;
@@ -395,7 +360,6 @@ test("agent-api task update into backlog: the reason is on the event and in the 
 test("agent-api and web task update refuse a reason with any other status, and change nothing", async ({ app }) => {
   const fx = await setup("cs-backlog-reason");
   const { owner, channel, server, apiKey, board } = fx;
-  await enableTaskV2ConversationsForServer(server.id);
   const created = await agentCreate(app.baseUrl, apiKey, { channel: board, tasks: [{ title: "stays todo", source_message_id: await agentSource(fx, "stays todo") }] });
   const { taskNumber } = created.body.tasks[0]!;
 
@@ -413,7 +377,6 @@ test("agent-api and web task update refuse a reason with any other status, and c
 
 test("web task update into backlog takes a reason; a move out takes none and leaves it behind", async ({ app }) => {
   const { owner, channel, server } = await setup("cs-backlog-web-move");
-  await enableTaskV2ConversationsForServer(server.id);
   const token = await login(app.baseUrl, owner.email);
   const created = await webCreate(app.baseUrl, token, server.id, channel.id, { tasks: [{ title: "park me" }] });
   const { taskNumber } = created.body.tasks[0]!;
@@ -430,24 +393,3 @@ test("web task update into backlog takes a reason; a move out takes none and lea
   assert.deepEqual(await lastStatusPayload(row.id), { from: "backlog", to: "todo", forced: false });
 });
 
-test("backlog on a pre-v2 task where the flag is off: refused like an invalid status on both routes, nothing written", async ({ app }) => {
-  const { owner, channel, server, apiKey, board } = await setup("cs-backlog-legacy");
-  const created = await agentCreate(app.baseUrl, apiKey, { channel: board, tasks: [{ title: "old" }] });
-  const { taskNumber } = created.body.tasks[0]!;
-  const row = await taskRow(channel.id, taskNumber);
-  assert.equal(row.ownConversation, false);
-
-  const agentRefused = await agentUpdateStatus(app.baseUrl, apiKey, { channel: board, task_number: taskNumber, status: "backlog", reason: "later" });
-  assert.equal(agentRefused.status, 400, JSON.stringify(agentRefused.body));
-  assert.equal(agentRefused.body.code, "task_status_not_available");
-  assert.match(agentRefused.body.error ?? "", /^valid status is required \(todo, in_progress, in_review, done, closed\)/);
-
-  const token = await login(app.baseUrl, owner.email);
-  const webRefused = await webUpdateStatus(app.baseUrl, token, server.id, row.id, { status: "backlog" });
-  assert.equal(webRefused.status, 400, JSON.stringify(webRefused.body));
-  assert.equal(webRefused.body.code, "task_status_not_available");
-
-  const after = await taskRow(channel.id, taskNumber);
-  assert.equal(after.status, "todo");
-  assert.equal(after.revision, row.revision, "no write");
-});

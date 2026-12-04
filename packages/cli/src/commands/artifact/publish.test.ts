@@ -14,7 +14,7 @@ import type { AgentContext } from "../../auth/env";
 import type { CliIo } from "../../core/io";
 import { buildRaftProgram } from "../../program";
 import { opError } from "@botiverse/raft-shared/src/agentCliSurface";
-import { CliExit } from "../../core/errors";
+import { CliError, CliExit } from "../../core/errors";
 import { PULL_DIR_NAME_MAX, pullDirName } from "./_dir";
 import { artifactCliError } from "./_shared";
 import { mapConcurrently } from "./pull";
@@ -61,7 +61,12 @@ async function run(argv: string[], handler: Handler, options: { now?: () => numb
     ...(options.now ? { now: options.now } : {}),
     loadAgentContext: () => agentContext,
     createApiClient: () => ({
-      request: async <T>(method: string, path: string, body?: unknown) => { requests.push({ method, path, body }); return reply<T>(method, path, body); },
+      request: async <T>(method: string, path: string, body?: unknown) => {
+        // The continuation pilot's flag, read when a push is held (pushContinuation.test.ts): off here, and not counted.
+        if (path === "/internal/agent-api/context") return { ok: true, status: 200, data: {}, error: null, errorCode: null } as ApiResponse<T>;
+        requests.push({ method, path, body });
+        return reply<T>(method, path, body);
+      },
       requestBinary: async (method: string, path: string): Promise<BinaryResponse> => {
         requests.push({ method, path });
         const r = handler(method, path);
@@ -281,7 +286,7 @@ test("push: no changes says so; a new directory needs --target; both without a r
   }
 });
 
-test("push --target a task ref: refused as a task that can't be a home, with the task's conversation as the target to use; nothing written", async () => {
+test("push --target a task ref: sent as given, homed in the task's channel, and receipt prints raft task reply heredoc", async () => {
   const root = mkdtempSync(join(tmpdir(), "raft-artifact-task-"));
   const dir = join(root, "report");
   try {
@@ -289,28 +294,45 @@ test("push --target a task ref: refused as a task that can't be a home, with the
     writeFileSync(join(dir, "index.html"), "<h1>report</h1>");
     const r = await run(["artifact", "push", dir, "--target", "#wg-ax:#26", "--title", "Report"], (_m, path, body) => {
       assert.equal(path, `${BASE}/push`);
-      assert.equal((body as { target?: string }).target, "#wg-ax:#26", "sent as given: the Server decides");
-      return { status: 404, errorBody: { error: "That target is a task, and a task can't be an artifact's home: use the task's conversation (its channel or DM), or the thread the task came from, as the target.", code: "TARGET_NOT_FOUND", details: { target: "#wg-ax:#26" } } };
+      assert.equal((body as { target?: string }).target, "#wg-ax:#26", "sent as given: the Server resolves to parent conversation");
+      return {
+        status: 201,
+        data: {
+          artifact: { ...summary, id: "pt_task", title: "Report", currentVersion: 1, home: { kind: "conversation", conversation: { id: "c-wg-ax", type: "channel", target: "#wg-ax" } } },
+          version: { number: 1, filesFromYou: ["index.html"], deleted: [], base: null, previous: null, merged: [] },
+          unseen: { otherComments: 0 },
+          notified: [],
+          replayed: false,
+          unchanged: false,
+        },
+      };
     });
-    assert.ok(r.error !== null, "exits nonzero");
-    assert.ok(r.stderr.includes("Code: TARGET_NOT_FOUND"), r.stderr);
-    assert.ok(r.stderr.includes(`"#wg-ax:#26" is a task, and a task can't be an artifact's home.`), r.stderr);
-    assert.ok(r.stderr.includes(`Push it into the task's conversation, #wg-ax, or into the thread the task came from (#wg-ax:<message id>): raft artifact push "${dir}" --target "#wg-ax"`), r.stderr);
-    assert.ok(!r.stderr.includes("that you can see") && !r.stderr.includes("server info"), r.stderr);
-    assert.equal(existsSync(join(dir, ".raft-artifact.json")), false, "no state written");
+    assert.equal(r.error, null, String(r.error));
+    assert.ok(r.stdout.includes(`Its home is #wg-ax, so anyone who can see #wg-ax can open it. Nothing was posted in task #wg-ax:#26; post the link there when it's ready:\nraft task reply "#wg-ax:#26" <<'RAFTMSG'\n<what to look at>: ${summary.url}\nRAFTMSG\n`), r.stdout);
+    assert.equal(existsSync(join(dir, ".raft-artifact.json")), true, "state written");
+
+    // --announcement still refuses a task ref locally (only channels and DMs carry announcements).
+    const annDir = join(root, "ann");
+    mkdirSync(annDir);
+    writeFileSync(join(annDir, "index.html"), "<h1>ann</h1>");
+    const ann = await run(["artifact", "push", annDir, "--target", "#wg-ax:#26", "--title", "Ann", "--announcement"], () => {
+      throw new Error("no request expected");
+    });
+    assert.ok(ann.error !== null, "exits nonzero");
+    assert.ok(ann.stderr.includes("Code: INVALID_TARGET"), ann.stderr);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("push: BASE_MOVED keeps the directory as it was and names the way forward", async () => {
+test("push: a base that moved keeps the directory as it was and names the way forward", async () => {
   const { root, dir } = pulledDir();
   try {
     await run(["artifact", "pull", "pt_abc", "--dir", dir], serveV12);
     writeFileSync(join(dir, "tech.html"), "tech mine");
     const r = await run(["artifact", "push", dir], () => ({ status: 409, errorBody: { error: "base moved", code: "BASE_MOVED", details: { base: 12, current: 13, overlaps: [{ path: "tech.html", setting: null, version: 13, author: { type: "agent", name: "Tenny" } }] } } }));
     assert.ok(r.error !== null, "exits nonzero");
-    assert.ok(r.stderr.includes("Code: BASE_MOVED"), r.stderr);
+    assert.ok(!r.stderr.includes("Code:"), r.stderr);
     assert.ok(r.stderr.includes("Not pushed: since v12, others changed what you changed: tech.html (v13 by @Tenny). The current version is v13."), r.stderr);
     assert.ok(r.stderr.includes("raft artifact pull pt_abc --dir <new dir>"), r.stderr);
     assert.equal(JSON.parse(readFileSync(join(dir, ".raft-artifact.json"), "utf8")).version, 12, "the base stays");
@@ -319,37 +341,36 @@ test("push: BASE_MOVED keeps the directory as it was and names the way forward",
   }
 });
 
-test("push: a refusal code this CLI doesn't know (a newer Server) shows the Server's sentence as sent, its code as the Code line, and a step to the latest version", async () => {
+test("push: a refusal code this CLI doesn't know (a newer Server) shows the Server's sentence as sent, no Code line, and a step to the latest version", async () => {
   const { root, dir } = pulledDir();
   try {
     await run(["artifact", "pull", "pt_abc", "--dir", dir], serveV12);
     writeFileSync(join(dir, "tech.html"), "tech mine");
     const r = await run(["artifact", "push", dir], () => ({ status: 400, errorBody: { error: "A newer rule refused this push: give it what the rule asks for, then push again.", code: "SOMETHING_NEWER" } }));
     assert.ok(r.error !== null, "exits nonzero");
-    const latest = "Next action: Change what the error says, then run the same command again. If it doesn't say what to change, this Raft CLI may be older than the Raft Server: ask the person who connected this computer, or a server owner or admin, to update its Raft Computer to the latest version.";
+    const latest = "Next action: Change what the error says, then run the same command again. If it doesn't say what to change, this Raft CLI may be older than the Raft Server: ask the person who attached this Computer, or a server owner or admin, to update its Raft Computer to the latest version.";
     assert.equal(r.stderr, [
       "Error: A newer rule refused this push: give it what the rule asks for, then push again.",
-      "Code: SOMETHING_NEWER",
       "Retryable: no",
       latest,
       "",
     ].join("\n"));
 
-    // No sentence from the Server (or not one line): the code, and that nothing explained it.
+    // No sentence from the Server (or not one line): the sentence names the code, and that nothing explained it.
     const bare = await run(["artifact", "push", dir], () => ({ status: 400, errorBody: { error: "two\nlines", code: "SOMETHING_NEWER" } }));
-    assert.ok(bare.stderr.startsWith("Error: The Raft Server refused the request (SOMETHING_NEWER) and sent no explanation.\nCode: SOMETHING_NEWER\n"), bare.stderr);
+    assert.ok(bare.stderr.startsWith("Error: The Raft Server refused the request (SOMETHING_NEWER) and sent no explanation.\n"), bare.stderr);
     assert.ok(bare.stderr.includes(`${latest}\n`), bare.stderr);
 
     // The Server's own next step, when it sends one, is kept (this harness's client drops it, so the mapping is checked directly).
     const generic = opError("HTTP_ERROR");
     const stepped = artifactCliError({ ok: false, state: "error", next: null, text: "", error: { ...generic, status: 400, serverCode: "SOMETHING_NEWER", nextAction: "Add --title, then push again." } });
-    assert.equal(stepped.code, "SOMETHING_NEWER");
+    assert.equal(stepped.code, undefined);
     assert.equal(stepped.message, "The Raft Server refused the request (SOMETHING_NEWER) and sent no explanation.");
     assert.equal(stepped.suggestedNextAction, "Add --title, then push again.");
 
     // A 404 shows the Server's sentence too, and keeps its own step.
     const missing = await run(["artifact", "push", dir], () => ({ status: 404, errorBody: { error: "Not found, or you don't have access.", code: "SOMETHING_GONE" } }));
-    assert.ok(missing.stderr.startsWith("Error: Not found, or you don't have access.\nCode: SOMETHING_GONE\n"), missing.stderr);
+    assert.ok(missing.stderr.startsWith("Error: Not found, or you don't have access.\n"), missing.stderr);
     assert.ok(missing.stderr.includes("Next action: Check the target spelling"), missing.stderr);
     assert.equal(JSON.parse(readFileSync(join(dir, ".raft-artifact.json"), "utf8")).version, 12, "the base stays");
   } finally {
@@ -583,7 +604,6 @@ test("push a new directory needs a title: --title, else its page's <title>; neit
     assert.equal(refused.requests.length, 0);
     assert.ok(refused.stderr.startsWith([
       "Error: A new artifact needs a title: none was given, and its entry page index.html has no <title>.",
-      "Code: TITLE_REQUIRED",
     ].join("\n")), refused.stderr);
     assert.ok(refused.stderr.includes("Next action: Add --title with a title people will recognise, or give index.html a <title>, then push again."), refused.stderr);
     assert.ok(!existsSync(join(bare, ".raft-artifact.json")));
@@ -886,7 +906,7 @@ test("push: an upload refused because the server's file storage isn't set up say
     });
     assert.ok(r.error !== null, "exits nonzero");
     // A deliberate 503: the Server's sentence (apiCommon STORAGE_UNAVAILABLE_ERROR), not "Retry in a moment".
-    assert.equal(r.stderr, `Error: ${unset}\nCode: ARTIFACTS_STORAGE_UNAVAILABLE\nNext action: Do what the error says.\n`);
+    assert.equal(r.stderr, `Error: ${unset}\nNext action: Do what the error says.\n`);
     assert.ok(!existsSync(join(dir, ".raft-artifact.json")), "nothing pushed, nothing recorded");
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -963,12 +983,16 @@ test("push --announcement: checks the channel first, pushes, then sets the annou
   });
 });
 
-test("push --announcement is refused before any push: announcements off, no right to set it, a DM target, a pulled directory", async () => {
+test("push --announcement is refused before any push: announcements off, no right to set it, a thread target, a pulled directory", async () => {
   await withNewDir(async (dir) => {
     const off = await run(["artifact", "push", dir, "--target", "#ops", "--title", "Rules", "--announcement"], (method, path) => (method === "GET" && path === "/internal/agent-api/server" ? opsEntry({}) : {}));
     assert.ok(off.stderr.includes("Code: CHANNEL_ANNOUNCEMENT_DISABLED"), off.stderr);
     assert.ok(off.stderr.includes("Channel announcements are not turned on for this server. Nothing was pushed."), off.stderr);
     assert.ok(!off.requests.some((req) => req.path === `${BASE}/push`), "nothing pushed");
+
+    const dmOff = await run(["artifact", "push", dir, "--target", "dm:@alice", "--title", "Rules", "--announcement"], (method, path) => (method === "GET" && path === "/internal/agent-api/server" ? opsEntry({}) : {}));
+    assert.ok(dmOff.stderr.includes("Code: CHANNEL_ANNOUNCEMENT_DISABLED"), dmOff.stderr);
+    assert.ok(!dmOff.requests.some((req) => req.path === `${BASE}/push`), "nothing pushed in DM when off");
 
     const forbidden = await run(["artifact", "push", dir, "--target", "#ops", "--title", "Rules", "--announcement"], (method, path) => (method === "GET" && path === "/internal/agent-api/server" ? opsEntry({ announcement: null, channelCapabilities: { editChannelMetadata: false } }) : {}));
     assert.ok(forbidden.stderr.includes("Code: CHANNEL_ANNOUNCEMENT_FORBIDDEN"), forbidden.stderr);
@@ -976,14 +1000,41 @@ test("push --announcement is refused before any push: announcements off, no righ
     assert.ok(forbidden.stderr.includes(`raft channel update --target "#ops" --announcement <artifact>`), forbidden.stderr);
     assert.ok(!forbidden.requests.some((req) => req.path === `${BASE}/push`));
 
-    const dm = await run(["artifact", "push", dir, "--target", "dm:@alice", "--title", "Rules", "--announcement"], () => ({}));
-    assert.ok(dm.stderr.includes("Code: INVALID_TARGET"), dm.stderr);
-    assert.deepEqual(dm.requests, []);
+    const thread = await run(["artifact", "push", dir, "--target", "dm:@alice:12345678", "--title", "Rules", "--announcement"], () => ({}));
+    assert.ok(thread.stderr.includes("Code: INVALID_TARGET"), thread.stderr);
+    assert.deepEqual(thread.requests, []);
 
     writeFileSync(join(dir, ".raft-artifact.json"), JSON.stringify({ artifact: "pt_abc", title: "Proto", version: 12, files: {} }));
     const pulled = await run(["artifact", "push", dir, "--announcement"], () => ({}));
     assert.ok(pulled.stderr.includes("Code: INVALID_ARG"), pulled.stderr);
     assert.deepEqual(pulled.requests, []);
+  });
+});
+
+test("push --announcement into a DM: pushes into dm:@peer and sets the DM's announcement", async () => {
+  await withNewDir(async (dir) => {
+    const dmPushed = {
+      status: 201,
+      data: {
+        ...pushed.data,
+        artifact: {
+          ...pushed.data.artifact,
+          home: { kind: "conversation", conversation: { id: "dm-alice", type: "dm", target: "dm:@alice" } },
+        },
+      },
+    };
+    const r = await run(["artifact", "push", dir, "--target", "dm:@alice", "--title", "Rules", "--announcement"], (method, path, body) => {
+      if (method === "GET" && path === "/internal/agent-api/server") return opsEntry({ announcement: null });
+      if (path === `${BASE}/push`) return dmPushed;
+      if (method === "PATCH" && path === "/internal/agent-api/channels/dm-alice") {
+        assert.deepEqual(body, { announcement: "pt_new" });
+        return { data: { id: "dm-alice", name: "dm:internal", type: "dm", target: "dm:@alice", announcement: { artifactId: "pt_new", title: "Rules", version: 1, updatedAt: "2026-11-10T07:12:00.000Z" } } };
+      }
+      return {};
+    });
+    assert.equal(r.error, null, r.stderr);
+    assert.deepEqual(r.requests.filter((req) => req.method !== "PUT").map((req) => `${req.method} ${req.path}`), ["GET /internal/agent-api/server", `POST ${BASE}/push`, "PATCH /internal/agent-api/channels/dm-alice"]);
+    assert.ok(r.stdout.endsWith("It is now the announcement of dm:@alice.\n"), r.stdout);
   });
 });
 
@@ -1003,6 +1054,20 @@ test("push --announcement: a set the Server refuses after the push says the arti
   });
 });
 
+test("push --announcement: a set that throws after the push (a transport failure, a proxy 5xx) still reports the push first", async () => {
+  await withNewDir(async (dir) => {
+    const r = await run(["artifact", "push", dir, "--target", "#ops", "--title", "Rules", "--announcement"], (method, path) => {
+      if (method === "GET" && path === "/internal/agent-api/server") return opsEntry({ announcement: null, channelCapabilities: { editChannelMetadata: true } });
+      if (path === `${BASE}/push`) return pushed;
+      if (method === "PATCH") throw new CliError({ code: "SERVER_5XX", message: "The local agent proxy could not reach the Server." });
+      return {};
+    });
+    assert.ok(r.error !== null, "exits nonzero");
+    assert.ok(r.stdout.startsWith(`Pushed "Rules" (pt_new) as v1`), `the push is reported: ${r.stdout}`);
+    assert.ok(r.stderr.includes("The local agent proxy could not reach the Server."), r.stderr);
+  });
+});
+
 test("push to an artifact that is a channel's announcement, without the right to set it: the Server's reason and the copy to push instead", async () => {
   const { root, dir } = pulledDir();
   try {
@@ -1013,7 +1078,7 @@ test("push to an artifact that is a channel's announcement, without the right to
       return serveV12(method, path);
     });
     assert.ok(r.error !== null, "exits nonzero");
-    assert.ok(r.stderr.includes("Code: CHANNEL_ANNOUNCEMENT_PUSH_FORBIDDEN"), r.stderr);
+    assert.ok(!r.stderr.includes("Code:"), r.stderr);
     assert.ok(r.stderr.includes("This artifact is the announcement of #ops, so only its owner (one of its channel admins) or a server owner or admin can push a new version. Nothing was pushed."), r.stderr);
     assert.ok(r.stderr.includes(`Next action: Ask one of them to push it, or copy the folder and push the copy as a new artifact: raft artifact push <copy> --target "#ops" --title "<title>"`), r.stderr);
     assert.equal(JSON.parse(readFileSync(join(dir, ".raft-artifact.json"), "utf8")).version, 12, "the base stays");

@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useIntl } from "react-intl";
 import { RefreshCw, ScanText } from "lucide-react";
-import { Spinner } from "@botiverse/raft-ui";
+import { ContextMenuItem, ContextMenuItemLabel, Spinner } from "@botiverse/raft-ui";
 import ContextMenuDivider from "../ui/ContextMenuDivider";
-import MenuItem from "../ui/MenuItem";
 import { reportContextViewClicked, reportContextViewMenuOpened } from "../../utils/contextViewTrace";
 import type { ContextViewMenuStatus } from "../../utils/contextViewTrace";
 import { loadAgentContextViewStatus, useAgentContextViewStatus } from "./agentContextViewStatus";
@@ -70,13 +69,10 @@ export function ViewContextMenuGroup({ agentId, onOpen }: { agentId: string; onO
     return (
       <>
         <ContextMenuDivider />
-        <MenuItem
-          icon={<ScanText size={14} />}
-          onClick={handleOpen}
-          data-testid="message-context-view-context"
-        >
-          {formatMessage({ id: "message.messageItem.viewContext" })}
-        </MenuItem>
+        <ContextMenuItem onClick={handleOpen} data-testid="message-context-view-context">
+          <ScanText />
+          <ContextMenuItemLabel>{formatMessage({ id: "message.messageItem.viewContext" })}</ContextMenuItemLabel>
+        </ContextMenuItem>
       </>
     );
   }
@@ -85,16 +81,14 @@ export function ViewContextMenuGroup({ agentId, onOpen }: { agentId: string; onO
     return (
       <>
         <ContextMenuDivider />
-        <MenuItem
-          icon={<RefreshCw size={14} />}
-          trailing={retrying ? <Spinner size="sm" aria-hidden="true" /> : undefined}
-          disabled={retrying}
-          onClick={handleRetry}
-          data-testid="message-context-view-retry"
-        >
-          <span className="block truncate">{formatMessage({ id: "message.messageItem.viewContextRetry" })}</span>
-          <span className="block truncate text-xs text-foreground-muted">{formatMessage({ id: "message.messageItem.viewContextCheckFailed" })}</span>
-        </MenuItem>
+        <ContextMenuItem disabled={retrying} onClick={handleRetry} data-testid="message-context-view-retry">
+          <RefreshCw />
+          <ContextMenuItemLabel>
+            <span className="block truncate">{formatMessage({ id: "message.messageItem.viewContextRetry" })}</span>
+            <span className="block truncate text-xs text-foreground-muted">{formatMessage({ id: "message.messageItem.viewContextCheckFailed" })}</span>
+          </ContextMenuItemLabel>
+          {retrying ? <Spinner size="sm" aria-hidden="true" /> : null}
+        </ContextMenuItem>
       </>
     );
   }

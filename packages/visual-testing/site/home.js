@@ -1355,6 +1355,56 @@
       addonBody.appendChild(table);
       return;
     }
+    if (addonTab === "components") {
+      var cd = entry.componentDiff;
+      if (!cd) {
+        addonBody.appendChild(el("div", "sb-addon-empty", "No component boxes for this pair: one side exported no <case>.components.json."));
+        return;
+      }
+      var leftName = pairDef.leftLabel || "Left";
+      var rightName = pairDef.rightLabel || "Right";
+      if (pairDefs.length > 1) addonBody.appendChild(el("div", "sb-mtable-title", pairDef.label));
+      addonBody.appendChild(el("div", "sb-ai-meta",
+        "Paired by name, then top-to-bottom order. " + cd.pairedBoxes + " boxes paired (" + cd.pairedNames + " names); " +
+        cd.differing + " differ by more than " + cd.toleranceDp + " " + cd.unit + ". " +
+        leftName + " exported " + cd.leftBoxes + " boxes, " + rightName + " " + cd.rightBoxes + "."));
+      function sizeText(b) { return Math.round(b.width) + " × " + Math.round(b.height); }
+      function deltaText(v) { return v > 0 ? "+" + v : String(v); }
+      if (cd.rows && cd.rows.length) {
+        var ctable = el("table", "sb-mtable");
+        var chead = document.createElement("tr");
+        ["Component", leftName + " w × h", rightName + " w × h", "Δw", "Δh", "Δx", "Δy"].forEach(function (label) { chead.appendChild(el("th", null, label)); });
+        ctable.appendChild(chead);
+        cd.rows.forEach(function (row) {
+          var tr = document.createElement("tr");
+          tr.appendChild(el("td", null, row.name));
+          tr.appendChild(el("td", "num", sizeText(row.left)));
+          tr.appendChild(el("td", "num", sizeText(row.right)));
+          ["width", "height", "x", "y"].forEach(function (key) {
+            var value = row.delta[key];
+            tr.appendChild(el("td", "num" + (Math.abs(value) > cd.toleranceDp ? " different" : ""), deltaText(value)));
+          });
+          ctable.appendChild(tr);
+        });
+        addonBody.appendChild(ctable);
+      } else if (cd.pairedBoxes) {
+        addonBody.appendChild(el("div", "sb-addon-empty", "All paired components match within " + cd.toleranceDp + " " + cd.unit + "."));
+      }
+      if (cd.countMismatch && cd.countMismatch.length) {
+        addonBody.appendChild(el("div", "sb-ai-label", "Different counts"));
+        var cul = document.createElement("ul");
+        cd.countMismatch.forEach(function (row) { cul.appendChild(el("li", null, row.name + ": " + leftName + " " + row.left + ", " + rightName + " " + row.right)); });
+        addonBody.appendChild(cul);
+      }
+      function nameList(label, names, total) {
+        if (!names || !names.length) return;
+        addonBody.appendChild(el("div", "sb-ai-label", label + " (" + (total || names.length) + ")"));
+        addonBody.appendChild(el("div", "sb-ai-muted", names.join(", ") + ((total || 0) > names.length ? ", …" : "")));
+      }
+      nameList("Only " + leftName + " (no matching name on " + rightName + ")", cd.leftOnly, cd.leftOnlyCount);
+      nameList("Only " + rightName, cd.rightOnly, cd.rightOnlyCount);
+      return;
+    }
     if (addonTab === "variant") {
       if (!item.variants || !item.variants.length) {
         addonBody.appendChild(el("div", "sb-addon-empty", "No variant metadata declared for this case."));
@@ -1467,7 +1517,7 @@
   }
   function buildAddons(item) {
     addonTabbar.innerHTML = "";
-    [["metrics", "Metrics"], ["ai", "AI"], ["variant", "Variant"], ["info", "Info"]].forEach(function (entry) {
+    [["metrics", "Metrics"], ["components", "Components"], ["ai", "AI"], ["variant", "Variant"], ["info", "Info"]].forEach(function (entry) {
       var button = el("button", "sb-addon-tab", entry[1]);
       button.type = "button";
       if (entry[0] === addonTab) button.classList.add("active");

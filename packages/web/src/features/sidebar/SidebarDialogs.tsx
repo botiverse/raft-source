@@ -1,5 +1,4 @@
 import { CreateChannelDialog } from "../../components/channel/DeferredCreateChannelDialog";
-import { CreateJointChannelDialog } from "../../components/channel/DeferredCreateJointChannelDialog";
 import ConfirmDialog from "../../components/ConfirmDialog";
 import LeaveChannelConfirmDialog from "../../components/channel/LeaveChannelConfirmDialog";
 import { AgentArchiveDialog } from "../../components/agentArchive/AgentArchiveDialog";
@@ -10,7 +9,7 @@ import type { SidebarViewState } from "./hooks/useSidebarViewState";
 import type { SidebarMenuActions } from "./hooks/useSidebarMenuActions";
 
 /**
- * The Sidebar's dialogs: create channel / joint channel, the delete, archive
+ * The Sidebar's dialogs: create channel (also with External chosen), the delete, archive
  * and leave confirmations, and the custom-section dialogs.
  */
 export function SidebarDialogs({ data, view, menuActions }: {
@@ -19,7 +18,7 @@ export function SidebarDialogs({ data, view, menuActions }: {
   menuActions: SidebarMenuActions;
 }) {
   const {
-    formatMessage, allAgents, showCreateChannel, showCreateJointChannel, externalChannelsEnabled,
+    formatMessage, allAgents, showCreateChannel, showCreateJointChannel,
   } = data;
   const {
     sectionDialog, deleteSectionConfirm, deleteConfirm, archiveConfirm, leaveConfirm, canCreateJointChannel,
@@ -38,18 +37,14 @@ export function SidebarDialogs({ data, view, menuActions }: {
         />
       )}
 
-      {/* The Joint Channels / External section's create entries: with
-          external_channels_v1 on, Create Channel with External chosen;
-          off, the Joint Channel dialog. */}
-      {showCreateJointChannel && canCreateJointChannel && (externalChannelsEnabled ? (
+      {/* The External section's create entries: Create Channel with External chosen. */}
+      {showCreateJointChannel && canCreateJointChannel && (
         <CreateChannelDialog
           prefilledVisibility="external"
           inviteEntry={showCreateJointChannel}
           onClose={closeCreateJointChannelDialog}
         />
-      ) : (
-        <CreateJointChannelDialog onClose={closeCreateJointChannelDialog} />
-      ))}
+      )}
 
       {deleteConfirm?.type === "agent" && (() => {
         const agent = allAgents.find((candidate) => candidate.id === deleteConfirm.id);
@@ -101,7 +96,8 @@ export function SidebarDialogs({ data, view, menuActions }: {
         <SidebarSectionDialog
           title={formatMessage({ id: "layout.sidebar.newSectionTitle" })}
           submitLabel={formatMessage({ id: "layout.sidebar.createSectionAndAdd" })}
-          stepLabel={formatMessage({ id: "layout.sidebar.createSectionStep" })}
+          // Multi-select mode's New section has no second step: the rows are chosen already.
+          stepLabel={sectionDialog.moveEntries ? undefined : formatMessage({ id: "layout.sidebar.createSectionStep" })}
           onSubmit={submitCreateSection}
           onClose={closeSectionDialog}
         />

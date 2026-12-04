@@ -17,6 +17,25 @@ export const RAFT_CLI_STABLE_ENTRY = "stable_entry";
 export const CLI_STABLE_ENTRY_DIRNAME = "current";
 
 /**
+ * #154: set by the daemon proxy (only it: a caller's own copy is always
+ * stripped) on a request a `raft proc` job made through the stable entry
+ * after its agent's session ended idle, while the agent has no session (the
+ * ended launch's credential is kept "dormant" for its jobs). The Server then
+ * shows no unseen context, holds nothing and moves no read position.
+ */
+export const RAFT_NO_SESSION_HEADER = "X-Raft-No-Session";
+
+/**
+ * #154: the Server's 409 for a no-session request (RAFT_NO_SESSION_HEADER)
+ * while it sees the agent with a live launch: the request is not served as
+ * an ordinary one (that would show the job unseen messages and move the
+ * agent's read state). The daemon proxy sends it once more on the agent's
+ * live launch when it has one; otherwise the job gets the refusal, which
+ * says to send the same request again.
+ */
+export const NO_SESSION_LAUNCH_LIVE_CODE = "no_session_launch_live";
+
+/**
  * The daemon proxy's answers for a request it can no longer serve, and the
  * CLI codes it shows for them. Never names the newer launch or where its
  * credential lives: only the stable entry.

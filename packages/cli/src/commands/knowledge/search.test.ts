@@ -287,3 +287,27 @@ test("formatKnowledgeSearchResults stays quiet for plain matches and old servers
   assert.doesNotMatch(legacy, /matched:/);
   assert.match(legacy, /reminder — Reminders/);
 });
+
+test("knowledge search prints the offline recovery page when the request throws", async () => {
+  const { io, stdout } = memoryIo();
+  const ctx = createCommandContext({
+    io,
+    loadAgentContext: () => agentContext,
+    createApiClient: () => ({ request: async () => { throw new TypeError("fetch failed"); } }) as any,
+  });
+  await assert.rejects(
+    async () => {
+      await knowledgeSearchCommand.handler(ctx, "preview", {
+        intent: "Safely preview a change before merge",
+        reason: "Need the recommended preview workflow now",
+      });
+    },
+    (err: unknown) => {
+      assert.ok(err instanceof CliError);
+      assert.equal(err.code, undefined);
+      assert.match(err.message, /Could not get Manual search results for "preview" from the Raft server \(fetch failed\)/);
+      return true;
+    },
+  );
+  assert.match(stdout.join(""), /^# When Raft can't be reached/);
+});

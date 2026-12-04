@@ -104,8 +104,10 @@ Feedback) render from there.
   Share usage data (`components/settings/UsageDataSettings`), sign-out and
   Delete Account, last); `AccountSignOutSection.tsx`;
   `AppLoginsSection.tsx` (Apps signed in to with the Raft account, RFC 079
-  phase 3a: one `AppLoginRow.tsx` each with Revoke → confirm; renders only
-  while `GET /me/app-logins` lists one; calls in `appLoginsApi.ts`);
+  phase 3a, and Apps that know the person through a card they pressed,
+  `kind: "card"`, #proj-apps:#130: one `AppLoginRow.tsx` each with Revoke →
+  confirm; renders only while `GET /me/app-logins` lists one; calls in
+  `appLoginsApi.ts`);
   `SignedInDevicesSection.tsx` (the person's own sign-ins, server
   routes/mySessions.ts: one `SignedInDeviceRow.tsx` each, This device first
   with no action; Sign out per row and Sign out of all other devices open
@@ -244,12 +246,40 @@ Feedback) render from there.
 - `about/`: Settings › About. Entry `AboutSection.tsx` (version and source
   link, desktop and mobile downloads, workspace). The Feedback tab is
   `components/settings/LazyAboutFeedbackDialog.tsx`.
+- `appAuthorizations/`: Settings › App authorizations (App detail v6;
+  formerly Authorized accounts), what the member gave Apps on this server, at
+  `/settings/app-authorizations` (tab id `authorized-accounts`, kept for
+  product events; the old `/settings/authorized-accounts` redirects). Every
+  member opens it, a guest too (`canViewAppAuthorizations`); it is in the
+  sidebar's "On <server>" group. Entry `AppAuthorizationsTab.tsx`: Connected
+  accounts (`authorizedAccounts/`, below) while the Server flag
+  `mcp_personal_accounts` is on and never for a guest
+  (`canViewAuthorizedAccounts`; a link waits for the flag), then
+  `LinkPreviewSwitches.tsx`, the viewer's own link previews, one switch per
+  App they answered for (`GET /integrations/link-preview-consents`; on is
+  `POST /integrations/clients/:id/link-preview-consent`, off
+  `.../link-preview-decline`, through `linkPreviewConsentStore`; the switch
+  is `components/settings/useLinkPreviewSwitch.ts`, which an installed App's
+  details use too). A guest's
+  `/settings/applications` opens it (the host shell too).
+- `authorizedAccounts/`: App authorizations' accounts (RFC 087, Q5), the
+  MCP App accounts signed in for the server's agents; the Apps page toolbar
+  links to the page while the flag is on. Entry `AuthorizedAccountsTab.tsx` (reads
+  `GET /mcp/accounts`); `AuthorizedAccountsSections.tsx` (Connected accounts,
+  the viewer's own; admins also Shared accounts and Members' accounts, where
+  Disconnect is the only action); `AuthorizedAccountRow.tsx`, `AuthorizedAccountSignInRow.tsx`
+  (a row with its own App's sign-in); `authorizedAccountsView.ts` (pure). It
+  reuses the App detail's parts in `components/settings/mcpApps/` (the agent
+  faces, the Edit agents dialog with the account agent picker, the API calls).
 - Settings › Shared links (`shared-links/`) was removed with Share to X on
   2026-11-09; `/settings/shared-links` falls back to Account like any unknown
   tab. Existing public share links: docs/contracts/share-artifacts.md.
-- A panel's own logic belongs to its feature: Settings › Applications renders
-  `features/apps/IntegrationsSection.tsx`, and the App parts live in
-  `features/apps/connected-apps/`.
+- A panel's own logic belongs to its feature: the App parts live in
+  `features/apps/` (the Apps page). Settings › Applications, a second Apps
+  list with a link-preview row, was removed (#wg-apps-ux:#32):
+  `/settings/applications` (and `/mcp`, `/mcp-servers`, `/integrations`)
+  opens the Apps page, a guest's App authorizations, in the native host
+  shell too (SettingsRoute in `components/layout/MainLayout.tsx`).
 - `shared/` keeps no state and calls no API.
 - Tests live in `packages/web/tests/` (`settings*`, plus each panel's own:
   `serverAdmin.i18n`, `settingsAdministration.contract`,
@@ -265,6 +295,7 @@ Feedback) render from there.
   `sidebarSectionContextMenu`; Search: `settingsSearch`, `settingsSearchMatch`,
   `settingsSearchAnchors`, `settingsSectionLink` (in `features/settings/tests/`);
   About: `desktopDownload`,
-  `mobileAppSettingsSection`; Labs: `serverLabsSettings`; Language & Region:
+  `mobileAppSettingsSection`; App authorizations: `authorizedAccounts.behavior`,
+  `managedMcpSettings.contract`; Labs: `serverLabsSettings`; Language & Region:
   `settingsLanguage.i18n`, `displayLanguageLoop`, `timeFormatting`). Run named
   files with `pnpm --filter @botiverse/raft-web test:dom <files>`.

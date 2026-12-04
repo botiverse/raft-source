@@ -126,7 +126,7 @@ export default function ExternalIdentityPreviewCard({
             data-testid={testId}
             data-avatar-kind="external"
             data-avatar-source={avatarUrl ? "external-avatar" : "placeholder"}
-            className="mt-0.5 shrink-0 self-start rounded-sticker border-0 bg-transparent p-0 outline-none transition-[filter] duration-75 hover:brightness-90 focus-visible:shadow-focus"
+            className="mt-0.5 shrink-0 self-start rounded-sticker border-0 bg-transparent p-0 outline-none group/avatar-trigger focus-visible:shadow-focus"
           >
             <AvatarSlot
               context="panel-header"

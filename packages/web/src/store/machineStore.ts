@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import api from "../api/client";
 import { withSecondFactorStepUp } from "../components/settings/secondFactorStepUp";
-import { coalesce, useServerStore } from "./serverStore";
+import { bootListKey, coalesce, noteFreshLoad, useServerStore } from "./serverStore";
 import { registerServerReset } from "./serverResetRegistry";
 import { purgeStoredMachineKeys } from "./machineKeyStorage";
 import { emitStateTransitionTrace } from "../utils/stateTransitionTrace";
@@ -16,7 +16,7 @@ import type {
 import type { CreatorSummary } from "./agentStore";
 import type { AcceptedComputerUpgrade } from "../utils/computerUpgradeInFlight";
 import { currentTimeMs, normalizeComputerReleaseNotes } from "@botiverse/raft-shared";
-import type { ComputerReadiness, ReadinessAttention, ComputerInstallerRepairHint, ComputerUpgradeScopeUnavailable, ComputerReleaseNotes, ComputerUpgradeFailureHint, ComputerVersionGate, MachineDiskStatus, MachineMemoryStatus } from "@botiverse/raft-shared";
+import type { ComputerReadiness, ReadinessAttention, ComputerInstallerRepairHint, ComputerUpgradeScopeUnavailable, ComputerReleaseNotes, ComputerRevocation, ComputerUpgradeDiskFull, ComputerUpgradeFailureHint, ComputerVersionGate, MachineDiskStatus, MachineMemoryStatus, MachineListRefusalFields, MachineWorkerRuntimesFields } from "@botiverse/raft-shared";
 
 export interface MachineRuntimeDetection {
   status: "pending" | "complete" | "incomplete";
@@ -25,7 +25,7 @@ export interface MachineRuntimeDetection {
   updatedAtMs?: number;
 }
 
-export interface Machine {
+export interface Machine extends MachineListRefusalFields, MachineWorkerRuntimesFields {
   id: string;
   name: string;
   description: string | null;
@@ -94,6 +94,10 @@ export interface Machine {
   // connector (`creator`, `userId`); display and transfer only, no rights.
   ownerUserId?: string | null;
   owner?: CreatorSummary | null;
+  // #603: a machine whose Computers are all revoked: when, why and (as this
+  // viewer may see them) who. Null/absent for a live Computer, a legacy row
+  // never adopted, or an older server: then the page shows it as before.
+  revocation?: ComputerRevocation | null;
   // For a managed Computer: its own `@botiverse/raft-computer` version (0.0.x),
   // reported by the Computer and shown instead of the underlying daemon
   // version. Null/absent until reported.
@@ -140,6 +144,9 @@ export interface Machine {
   // upgrade instead. Absent / null = allowed or unknown: as before.
   upgradeScope?: ComputerUpgradeScopeUnavailable | null;
   lastHeartbeat: string | null;
+  // When the server last refused this machine on connect for being below the
+  // Computer version floor (or reporting no version); absent = older server.
+  versionRefusedAt?: string | null;
   createdAt: string;
 }
 
@@ -150,6 +157,8 @@ export interface MachineWorkspaceEntry {
   fileCount: number;
   /** Reported by daemons from 1.0.46; older daemons only use `~/.slock/agents/`. */
   displayPath?: string;
+  /** The Computer stopped counting before the end (its file cap or time budget): size and count are lower bounds. */
+  partial?: boolean;
   status: "active" | "stopped" | "deleted" | "orphan";
   agentName: string | null;
   agentStatus: string | null;
@@ -170,6 +179,8 @@ export interface MachineUpgradeRequest {
   resolvedAt: string | null;
   /** A failure only the install command on the machine gets past; absent on older servers. */
   failureHint?: ComputerUpgradeFailureHint | null;
+  /** #140: the upgrade failed for lack of disk space; absent on older servers. */
+  diskFull?: ComputerUpgradeDiskFull | null;
   /** When the server gives up on the request (ISO), drain wait included; absent on older servers. */
   deadlineAt?: string;
   /**
@@ -246,6 +257,9 @@ interface MachineState {
   /** Per-machine workspace scan results */
   machineWorkspaces: Record<string, MachineWorkspaceEntry[]>;
   machineWorkspacesLoading: Record<string, boolean>;
+  /** Per-machine: the last workspace scan failed (the list shown, if any, is
+   *  the one before it). Cleared when a scan succeeds. */
+  machineWorkspacesError: Record<string, boolean>;
   /** Per-machine Computer operation progress (upgrade/restart) */
   computerOperationProgress: Record<string, ComputerOperationProgress | null>;
   /** Per-machine web Upgrade click in flight: the target version, from the
@@ -341,6 +355,10 @@ export function isMachineOffline(machines: readonly Machine[], machineId: string
   return machines.find((machine) => machine.id === machineId)?.status === "offline";
 }
 
+// The workspace scan each machine has out, so a second press or pull waits
+// on it instead of sending another (scanMachineWorkspaces).
+const workspaceScansInFlight = new Map<string, Promise<void>>();
+
 export const useMachineStore = create<MachineState>((set, get) => {
   const dispatchMachineEvent = (event: MachineEvent): MachineTransition => {
     const current = get();
@@ -379,6 +397,7 @@ export const useMachineStore = create<MachineState>((set, get) => {
     addMachineIntent: "default",
     machineWorkspaces: {},
     machineWorkspacesLoading: {},
+    machineWorkspacesError: {},
     computerOperationProgress: {},
     setComputerOperation: (machineId, progress) => {
       dispatchMachineEvent({ kind: "operation-set", machineId, progress });
@@ -453,6 +472,7 @@ export const useMachineStore = create<MachineState>((set, get) => {
             latestComputerVersion,
           });
           set({ latestComputerReleaseNotes, loading: false, loadStatus: "loaded", loadError: false, computerOfflineFromRefusal: {} });
+          noteFreshLoad(bootListKey.machines(serverId, epoch));
         } catch (err) {
           console.error("Failed to load machines:", err);
           if (useServerStore.getState().serverEpoch !== epoch) return;
@@ -655,35 +675,61 @@ export const useMachineStore = create<MachineState>((set, get) => {
 
     setShowAddMachine: (show, intent = "default") => set({ showAddMachine: show, addMachineIntent: show ? intent : "default" }),
 
-    scanMachineWorkspaces: async (machineId: string) => {
+    scanMachineWorkspaces: (machineId: string) => {
       const serverId = useServerStore.getState().current?.id;
-      if (!serverId) return;
+      if (!serverId) return Promise.resolve();
+      // A scan walks every agent workspace on the Computer: while one is out,
+      // a second press or pull starts nothing and waits on that one (#587
+      // site 7).
+      const inFlight = workspaceScansInFlight.get(machineId);
+      if (inFlight && get().machineWorkspacesLoading[machineId]) return inFlight;
       set((state) => ({
         machineWorkspacesLoading: {
           ...state.machineWorkspacesLoading,
           [machineId]: true,
         },
       }));
-      try {
-        const { data } = await api.get(
-          `/servers/${serverId}/machines/${machineId}/workspaces`,
-        );
-        set((state) => ({
-          machineWorkspaces: { ...state.machineWorkspaces, [machineId]: data },
-          machineWorkspacesLoading: {
-            ...state.machineWorkspacesLoading,
-            [machineId]: false,
-          },
-        }));
-      } catch (err) {
-        console.error("Failed to scan workspaces:", err);
-        set((state) => ({
-          machineWorkspacesLoading: {
-            ...state.machineWorkspacesLoading,
-            [machineId]: false,
-          },
-        }));
-      }
+      // An answer from the server the person has since left is dropped.
+      const sameServer = () => useServerStore.getState().current?.id === serverId;
+      const scan = (async () => {
+        try {
+          const { data } = await api.get(
+            // Every scan here is a person's Refresh: not the Computer's cached answer.
+            `/servers/${serverId}/machines/${machineId}/workspaces?refresh=1`,
+          );
+          if (!sameServer()) return;
+          set((state) => ({
+            machineWorkspaces: { ...state.machineWorkspaces, [machineId]: data },
+            machineWorkspacesLoading: {
+              ...state.machineWorkspacesLoading,
+              [machineId]: false,
+            },
+            machineWorkspacesError: {
+              ...state.machineWorkspacesError,
+              [machineId]: false,
+            },
+          }));
+        } catch (err) {
+          console.error("Failed to scan workspaces:", err);
+          if (!sameServer()) return;
+          set((state) => ({
+            machineWorkspacesLoading: {
+              ...state.machineWorkspacesLoading,
+              [machineId]: false,
+            },
+            machineWorkspacesError: {
+              ...state.machineWorkspacesError,
+              [machineId]: true,
+            },
+          }));
+        }
+      })();
+      workspaceScansInFlight.set(machineId, scan);
+      // The scan never rejects (both outcomes are handled above).
+      void scan.then(() => {
+        if (workspaceScansInFlight.get(machineId) === scan) workspaceScansInFlight.delete(machineId);
+      });
+      return scan;
     },
 
     deleteMachineWorkspace: async (
@@ -744,6 +790,7 @@ registerServerReset(() =>
     addMachineIntent: "default",
     machineWorkspaces: {},
     machineWorkspacesLoading: {},
+    machineWorkspacesError: {},
     computerOperationProgress: {},
     computerUpgradeSubmitting: {},
     computerUpgradeAccepted: {},

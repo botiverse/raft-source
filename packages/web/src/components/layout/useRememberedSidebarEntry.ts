@@ -8,7 +8,7 @@ import { readSidebarEntryShown, sidebarEntryShown, writeSidebarEntryShown } from
 import type { SidebarEntryRow } from "./sidebarSectionRowCounts";
 
 /**
- * Whether an entry that depends on a late answer (Drafts, Assistant) shows:
+ * Whether an entry that depends on a late answer (Assistant) shows:
  * the answer once known (null until then), and until then whatever was shown
  * the last time it was known on this server (sidebarSectionRowCounts), so the
  * entry is there from the outset instead of pushing everything below it down

@@ -52,8 +52,8 @@ test("the refusal is recognised by its code, and the external invite page maps i
   assert.equal(isDeploymentUserLimitRefusal(refusal()), true);
   assert.equal(isDeploymentUserLimitRefusal(refusal("human_seat_limit_reached")), false);
   assert.equal(isDeploymentUserLimitRefusal(new Error("network")), false);
-  assert.deepEqual(inviteeErrorMessage(refusal(), "guest", null), { id: "deploymentUserLimit.refused", upgrade: false });
-  assert.deepEqual(inviteeErrorMessage(refusal(), "newServer", null), { id: "deploymentUserLimit.refused", upgrade: false });
+  assert.deepEqual(inviteeErrorMessage(refusal(), "guest", null), { text: null, id: "deploymentUserLimit.refused", upgrade: false });
+  assert.deepEqual(inviteeErrorMessage(refusal(), "newServer", null), { text: null, id: "deploymentUserLimit.refused", upgrade: false });
 });
 
 function renderRegister(locale: Locale, deploymentUserLimitReached: boolean) {

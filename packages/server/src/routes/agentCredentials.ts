@@ -87,6 +87,7 @@ import { addTraceEvent } from "../tracing/semanticTrace";
 import { isAgentFindableBy } from "../services/agentMemberListPolicy";
 import { resolveActorContext, userCanActOnAgentResource } from "../lib/actorPermissions";
 import { sendJsonServerError } from "./errorResponse";
+import { refuse } from "../lib/refusal";
 import { refuseWithoutRecentSecondFactor } from "./secondFactor";
 import { enforceAgentCredentialMintRate } from "../services/agentCredentialMintLimits";
 import { and, eq, isNull } from "drizzle-orm";
@@ -101,22 +102,22 @@ import { FencedAuthorizationDeniedError, ServerMembershipRevokedError, withActor
 // (one branch is one DB roundtrip slower) is a separate concern, not
 // addressed here.
 function respondAgentMissing(res: Response): void {
-  res.status(404).json({ error: "Agent not found", code: "agent_missing" });
+  refuse(res, 404, { code: "agent_missing", error: "Agent not found" });
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function respondAgentNotExternal(res: Response): void {
-  res.status(400).json({
-    error: "Credentials can only be issued for external agents; a managed agent's credentials come from its computer",
+  refuse(res, 400, {
     code: "agent_not_external",
+    error: "Credentials can only be issued for external agents; a managed agent's credentials come from its computer",
   });
 }
 
 function respondReplacesCredentialInvalid(res: Response): void {
-  res.status(400).json({
-    error: "replacesCredentialId must be the id of one of this agent's credentials",
+  refuse(res, 400, {
     code: "replaces_credential_invalid",
+    error: "The credential to replace isn't one of this agent's credentials. Choose one of its credentials, or issue a new one without replacing any.",
   });
 }
 
@@ -129,9 +130,9 @@ async function authorizedAgent(req: Request<{ id: string }>, res: Response) {
   const actor = await resolveActorContext(agent.serverId, "user", req.userId!);
   if (actor.serverRole === null) { respondAgentMissing(res); return null; }
   if (!userCanActOnAgentResource(actor.serverRole, req.userId!, agent, "issueAgentCredentials")) {
-    res.status(403).json({
-      error: "The `issueAgentCredentials` capability or human creator authority is required to manage agent credentials",
+    refuse(res, 403, {
       code: "insufficient_role",
+      error: "Only this agent's creator or a server owner or admin can manage its credentials.",
     });
     return null;
   }
@@ -173,9 +174,9 @@ function respondFencedCredentialError(error: unknown, res: Response): boolean {
     return true;
   }
   if (error instanceof FencedAuthorizationDeniedError) {
-    res.status(403).json({
-      error: "The `issueAgentCredentials` capability or human creator authority is required to manage agent credentials",
+    refuse(res, 403, {
       code: "insufficient_role",
+      error: "Only this agent's creator or a server owner or admin can manage its credentials.",
     });
     return true;
   }
@@ -221,7 +222,7 @@ export async function revokeAgentCredentialHandler(req: Request<{ id: string; cr
       return outcome !== null;
     });
     if (!revoked) {
-      res.status(404).json({ error: "Credential not found", code: "credential_missing" });
+      refuse(res, 404, { code: "credential_missing", error: "Credential not found" });
       return;
     }
     // After commit: close this agent's open streams on every replica now.
@@ -240,9 +241,9 @@ export async function agentCredentialsHandler(
   res: Response,
 ): Promise<void> {
   if (!isDeviceAuthSurfaceEnabled()) {
-    res.status(404).json({
-      error: "Device login (and the agent credential mint surface that depends on it) is not enabled",
+    refuse(res, 404, {
       code: "device_login_disabled",
+      error: "Device login (and the agent credential mint surface that depends on it) is not enabled",
     });
     return;
   }
@@ -274,7 +275,7 @@ export async function agentCredentialsHandler(
 
     const requested = resolveRequestedAgentCapabilities(body.scopes, DEFAULT_EXTERNAL_AGENT_CAPABILITIES);
     if (!requested.ok) {
-      res.status(400).json({ error: requested.error, code: requested.code });
+      refuse(res, 400, { code: requested.code, error: requested.error });
       return;
     }
     const scopes = requested.scopes;
@@ -291,9 +292,9 @@ export async function agentCredentialsHandler(
     let name: string | null = null;
     if (body.name !== undefined && body.name !== null) {
       if (typeof body.name !== "string" || body.name.length > 200) {
-        res.status(400).json({
-          error: "name must be a string up to 200 chars",
+        refuse(res, 400, {
           code: "name_invalid",
+          error: "A credential's name must be text of at most 200 characters.",
         });
         return;
       }
@@ -427,7 +428,7 @@ export async function agentCredentialsHandler(
     }
     if (respondFencedCredentialError(err, res)) return;
     if (err instanceof Error && err.message === "agent_missing") {
-      res.status(404).json({ error: "Agent not found", code: "agent_missing" });
+      refuse(res, 404, { code: "agent_missing", error: "Agent not found" });
       return;
     }
     if (err instanceof Error && err.message === "agent_not_external") {

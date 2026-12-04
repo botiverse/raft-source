@@ -19,6 +19,7 @@ import { AgentRuntimeProviderError } from "../services/agentRuntimeProviderServi
 import { getAgentRuntimeProviderAvailability } from "../services/agentRuntimeProviderFeature";
 import { getHostedRuntimeModels } from "../services/hostedAgentModelService";
 import { addTraceEvent } from "../tracing/semanticTrace";
+import { refuse } from "../lib/refusal";
 
 export const agentRuntimeProviderRouter: RouterType = Router();
 
@@ -38,11 +39,11 @@ export function sendAgentRuntimeProviderError(res: Response, error: AgentRuntime
 async function creatorProviderKind(req: Request, res: Response): Promise<AgentRuntimeProviderKind | null> {
   const kind = req.params.kind;
   if (!isAgentRuntimeProviderKind(kind)) {
-    res.status(404).json({ error: "Unknown runtime provider", code: "agent_runtime_provider_unknown" });
+    refuse(res, 404, { code: "agent_runtime_provider_unknown", error: "Unknown runtime provider" });
     return null;
   }
   if (!await actorHasServerCapabilityInServer(req.serverId!, "user", req.userId!, "createAgents")) {
-    res.status(403).json({ error: "createAgents capability required", code: "agent_runtime_provider_forbidden" });
+    refuse(res, 403, { code: "agent_runtime_provider_forbidden", error: "createAgents capability required" });
     return null;
   }
   return kind;
@@ -68,7 +69,7 @@ agentRuntimeProviderRouter.get("/:kind/models", async (req, res, next) => {
     res.setHeader("Cache-Control", "no-store");
     const availability = await getAgentRuntimeProviderAvailability(req.serverId!, kind);
     if (!availability.available) {
-      res.status(404).json({ error: "Cloud agents are not available on this server", code: "agent_runtime_provider_unavailable" });
+      refuse(res, 404, { code: "agent_runtime_provider_unavailable", error: "Cloud agents are not available on this server" });
       return;
     }
     const result = await getHostedRuntimeModels(req.serverId!, kind);

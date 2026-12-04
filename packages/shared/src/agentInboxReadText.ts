@@ -9,6 +9,9 @@ import type {
   AgentApiInboxReadEntry,
   AgentApiInboxReadResponse,
 } from "./agentApiContract";
+import { AGENT_INBOX_READ_MAX_BYTES } from "./agentApiContract";
+import { formatAgentReadPageCutReason, formatAgentReadWholeCommand, onlyBodyCut } from "./agentReadPage";
+import { RAFT_MESSAGE_FRAMES_WRITING } from "./agentText/attachedFrames";
 import { foldAgentOneLineText, formatAgentMessageLine, formatAgentMessageTarget, formatAgentReactorName, type AgentMessageLike } from "./agentMessageText";
 import { formatHint, RAFT_HINTS, type RaftHint, type RaftHintStyle } from "./agentOps/hint";
 import { toAgentMessageLike } from "./agentOps/message";
@@ -155,7 +158,7 @@ export function inboxReadExpiredRefusal(target: string): { message: string; next
 }
 
 /** One page of one inbox item: the entries as message lines; how many are left and the command for them only when some are. */
-export function formatAgentInboxReadText(input: AgentInboxReadInput, style: RaftHintStyle = "cli"): string {
+export function formatAgentInboxReadText(input: AgentInboxReadInput, style: RaftHintStyle = "cli", frames: boolean = RAFT_MESSAGE_FRAMES_WRITING): string {
   const { response } = input;
   const entries = inboxReadEntriesWithTarget(response, input.entries);
   const target = response.target;
@@ -174,7 +177,7 @@ export function formatAgentInboxReadText(input: AgentInboxReadInput, style: Raft
   const source = formatReadSource(response);
   if (source) head.push(source);
   const body = entries.flatMap((entry) => [
-    formatAgentMessageLine(entry, style),
+    formatAgentMessageLine(entry, style, { frames }),
     ...(entry.ack ? [`  ack: ${formatHint(RAFT_HINTS.reminderAck({ id: entry.ack.id, revision: entry.ack.revision }), style)}`] : []),
   ]);
   // App events print one line each (no payload); the full data of one is a
@@ -185,8 +188,13 @@ export function formatAgentInboxReadText(input: AgentInboxReadInput, style: Raft
     next = response.nextCursor
       ? `Next: ${formatHint(RAFT_HINTS.inboxRead({ target, cursor: response.nextCursor }), style)}`
       : "Next: ack each revision once handled (the ack: lines above).";
+  } else if (onlyBodyCut(entries)) {
+    // Its body was cut and it stays unread, so the same read would print it
+    // again: reading it whole marks it read, and the next read goes on.
+    next = `Next: ${formatAgentReadWholeCommand(entries[0]!)}`;
   } else if (response.remaining > 0 && !response.consumed) {
-    next = `Next: run the same command for the rest: ${formatHint(RAFT_HINTS.inboxRead({ target }), style)}`;
+    const reason = response.cut_for_size ? `${formatAgentReadPageCutReason(AGENT_INBOX_READ_MAX_BYTES)} ` : "";
+    next = `${reason}Next: run the same command for the rest: ${formatHint(RAFT_HINTS.inboxRead({ target }), style)}`;
   }
   const tail = [fullData, next].filter((line): line is string => line !== null);
   return [head.join("\n"), body.join("\n"), tail.join("\n")].filter((block) => block.length > 0).join("\n\n");

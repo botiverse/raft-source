@@ -1,3 +1,4 @@
+import type { IntlShape } from "react-intl";
 import type { ArtifactActor, ArtifactComment, ArtifactCommentDraftId, ArtifactCommentImage, ArtifactCommentPart, ObjectFileId } from "@botiverse/raft-shared";
 
 import type { MentionCandidate } from "../../components/mention";
@@ -58,7 +59,7 @@ export type BoxError =
   | { kind: "draftLimit"; limit: number }
   | { kind: "tooLong"; limit: number | null }
   | { kind: "mentionNotVisible"; actors: Array<{ type: string; id: string }> }
-  | { kind: "tooManyMentions"; limit: number }
+  | { kind: "said"; text: string }
   | { kind: "failed"; draft: boolean };
 
 /** A picked candidate as the Artifact actor its mention names (the audience offers only people and agents). */
@@ -73,3 +74,25 @@ export function actorOf(candidate: MentionCandidate): ArtifactActor {
 }
 
 export const mentionOptionTestId = (candidate: MentionCandidate) => `artifact-mention-option-${candidate.id}`;
+
+/** Human-readable inline error message for `ArtifactCommentBox` (`role="alert"`). */
+export function formatCommentBoxError(
+  error: BoxError,
+  formatMessage: IntlShape["formatMessage"],
+  invalidNames: { names: string; count: number },
+): string {
+  switch (error.kind) {
+    case "draftLimit":
+      return formatMessage({ id: "artifacts.review.draftLimit" }, { limit: error.limit });
+    case "tooLong":
+      return error.limit
+        ? formatMessage({ id: "artifacts.comments.errorTooLong" }, { limit: error.limit })
+        : formatMessage({ id: "artifacts.comments.errorTooLongNoLimit" });
+    case "mentionNotVisible":
+      return formatMessage({ id: "artifacts.comments.errorMentionNotVisible" }, invalidNames);
+    case "said":
+      return error.text;
+    case "failed":
+      return formatMessage({ id: error.draft ? "artifacts.review.draftFailed" : "artifacts.comments.errorFailed" });
+  }
+}

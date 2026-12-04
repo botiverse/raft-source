@@ -216,6 +216,16 @@ test("Built-in Kimi provider defaults mirror Pi internal defaults independent of
   assert.notEqual(PI_BUILTIN_PROVIDER_MODELS.moonshotai[0]?.id, PI_BUILTIN_PROVIDER_DEFAULT_MODELS.moonshotai);
 });
 
+test("Built-in DeepSeek provider defaults to Flash rather than Pro (#oar-raft:d167aacf)", () => {
+  const deepseekModels = PI_BUILTIN_PROVIDER_MODELS.deepseek;
+  assert.equal(PI_BUILTIN_PROVIDER_DEFAULT_MODELS.deepseek, "deepseek/deepseek-flash");
+  assert.equal(getDefaultModel("builtin"), "deepseek/deepseek-flash");
+  assert.equal(deepseekModels[0]?.id, "deepseek/deepseek-v4-pro");
+  assert.notEqual(deepseekModels[0]?.id, PI_BUILTIN_PROVIDER_DEFAULT_MODELS.deepseek);
+  assert.ok(deepseekModels.some((model) => model.id === "deepseek/deepseek-flash"));
+  assert.ok(deepseekModels.some((model) => model.id === "deepseek/deepseek-v4-pro"));
+});
+
 test("Built-in Xiaomi MiMo provider is generated from the Pi model catalog", () => {
   const xiaomiModels = PI_BUILTIN_PROVIDER_MODELS.xiaomi;
 
@@ -279,4 +289,21 @@ test("Antigravity has no bundled models: a model only the Computer lists is left
     runtimeConfig: { version: 1, runtime: "antigravity", model: { kind: "preset", id: "default" }, mode: { kind: "default" }, reasoningEffort: null, envVars: null },
   });
   assert.ok(parsed.ok, "a stored agy default still parses");
+});
+
+test("DeepSeek Harness has fallback/default models so forms and getDefaultModel never fall back to empty or Claude sonnet", () => {
+  assert.deepEqual(
+    RUNTIME_MODELS.dsh.map((model) => model.id),
+    ["default", "deepseek-official/deepseek-flash", "deepseek-official/deepseek-v4-pro"],
+  );
+  assert.equal(getDefaultModel("dsh"), "default");
+  assert.deepEqual(allowedReasoningEffortsForModel("dsh", "default"), []);
+  assert.deepEqual(allowedReasoningEffortsForModel("dsh", "deepseek-official/deepseek-flash"), ["low", "high", "max"]);
+  assert.deepEqual(allowedReasoningEffortsForModel("dsh", "deepseek-official/deepseek-v4-pro"), ["low", "high", "max"]);
+  assert.ok(parseRuntimeConfig({
+    runtimeConfig: { version: 1, runtime: "dsh", model: { kind: "preset", id: "default" }, mode: { kind: "default" }, reasoningEffort: null, envVars: null },
+  }).ok);
+  assert.ok(parseRuntimeConfig({
+    runtimeConfig: { version: 1, runtime: "dsh", model: { kind: "preset", id: "deepseek-official/deepseek-flash" }, mode: { kind: "default" }, reasoningEffort: "high", envVars: null },
+  }).ok);
 });

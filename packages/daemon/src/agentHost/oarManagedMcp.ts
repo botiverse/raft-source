@@ -16,13 +16,18 @@
 //   (stdin). Grok declares `mcpCapabilities.http`.
 // - qwen (where OAR declares `"http"` in `mcpTransports`: 0.26.0 and later):
 //   the stream-json `initialize` control request's `mcpServers` (stdin).
-// - pi (#oar-raft:#48): OAR's Pi RPC writes `mcpServers` to a `0600`
-//   `config.json` in a private temporary directory (`OAR_PI_RPC_DIRECTORY`)
-//   for the session's lifetime. Unlike Qoder (which never had managed MCP),
-//   Pi already exposed managed MCP tools in-process; the token is loopback-
-//   only, per-launch, revoked when the launch cleans up, and scoped strictly
-//   to this agent's assigned tools. Follow-up in OAR to unlink `config.json`
-//   and unset `OAR_PI_RPC_DIRECTORY` after the RPC extension loads it.
+// - qoder: OAR's `--mcp-config` document over a 0600 FIFO in a private
+//   temporary directory, removed once Qoder has read it (Windows: a 0600 file
+//   removed after `initialize`). OAR declares no `mcpServerCredentials`
+//   refusal, which from OAR 0.125.0 means it verified the credential's
+//   isolation (#1047); that answer, not a Raft list, admits it.
+// - claude (#oar-raft:#48, #oar-raft:#64): OAR's `--mcp-config` document over
+//   a 0600 FIFO in a private temporary directory on POSIX, or a private 0600
+//   temporary file deleted immediately after the `initialize` handshake on
+//   Windows/non-FIFO platforms (OAR 0.130.0 #1160).
+// - pi (#oar-raft:#48, #oar-raft:#64): OAR 0.130.0 (#1161) passes Pi RPC's
+//   startup config and `mcpServers` one-shot in memory over a private fd 3
+//   pipe (`servePiRpcPipe`), never writing MCP credentials to disk.
 //
 // The transport is verified (stdin, never argv or env). What a runtime then
 // writes to its own disk is verified only for some: OAR found agy storing
@@ -37,11 +42,6 @@
 //
 // Not attached through `mcpServers`:
 //
-// - qoder: OAR writes `mcpServers` to a 0600 `--mcp-config` file in a private
-//   temporary directory for the process's lifetime. The agent runs as the same
-//   OS user, so it could read the token there. Qoder had no managed MCP
-//   before, and Raft does not put the token in a file the agent can read for a
-//   runtime that never had one. Qoder stays without managed MCP.
 // - antigravity: OAR refuses an entry carrying `headers` or `env`
 //   (`refusedSessionOptions.mcpServerCredentials`): `agy` writes session MCP
 //   entries in plain text to its conversation database, which outlives the
@@ -77,7 +77,7 @@ export function managedMcpSessionOptions(
 
 /**
  * The launch's managed MCP proxy for a runtime that has had no managed MCP
- * before (grok, qwen), registered only when the agent has managed MCP tools
+ * before (grok, qwen, qoder), registered only when the agent has managed MCP tools
  * and `admit` (a runtime's own condition) agrees. Otherwise nothing is
  * registered and no token is minted: the agent launches as before, without
  * an empty extra server. Registered under the launch, so the host's launch

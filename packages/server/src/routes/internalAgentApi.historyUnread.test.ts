@@ -5,6 +5,8 @@ import { randomUUID } from "node:crypto";
 
 import { eq } from "drizzle-orm";
 
+import { RAFT_CLIENT_CAPABILITIES_HEADER, RESOLVE_BODY_PAGES_CAPABILITY } from "@botiverse/raft-shared";
+
 import { getDb } from "../db/index";
 import { messages, users } from "../db/schema";
 import { openTestApp } from "../test/integration/app";
@@ -68,12 +70,21 @@ async function seedFixture() {
       .where(eq(messages.id, message.id));
     return message;
   };
-  return { apiKey: credential.apiKey, post };
+  return { apiKey: credential.apiKey, post, channelId: channel.id, ownerId: owner.id, serverId: server.id };
 }
 
-async function read(baseUrl: string, apiKey: string, query: string) {
+/**
+ * A client that reads a long body to its end (the current CLI and SDK). The
+ * reads below send it unless a test is about a client that does not
+ * (`legacy`: every CLI before it).
+ */
+function capable(apiKey: string): Record<string, string> {
+  return { Authorization: `Bearer ${apiKey}`, [RAFT_CLIENT_CAPABILITIES_HEADER]: RESOLVE_BODY_PAGES_CAPABILITY };
+}
+
+async function read(baseUrl: string, apiKey: string, query: string, opts: { legacy?: boolean } = {}) {
   const res = await fetch(`${baseUrl}/internal/agent-api/history?channel=${encodeURIComponent("#ax-unread")}&${query}`, {
-    headers: { Authorization: `Bearer ${apiKey}` },
+    headers: opts.legacy ? { Authorization: `Bearer ${apiKey}` } : capable(apiKey),
   });
   const body = await res.json() as Record<string, unknown>;
   const contents = Array.isArray(body.messages)
@@ -101,6 +112,13 @@ test("--unread reads from the read position and moves it, without a seq from the
   const empty = await unread();
   assert.deepEqual(empty.contents, []);
   assert.equal(empty.body.unread_after_seq, Number(two.seq));
+  // Every page names the conversation by id, an empty one and a `consume=false`
+  // one too (the Computer's first-touch check), so the Computer can file what
+  // its model saw by id, whatever spelling the agent typed.
+  assert.equal(first.body.conversation_id, fx.channelId);
+  assert.equal(empty.body.conversation_id, fx.channelId);
+  const peek = await read(app.baseUrl, fx.apiKey, "limit=3&consume=false");
+  assert.equal(peek.body.conversation_id, fx.channelId);
 
   // Two new messages. An `--after` read of only the newest does not move the
   // read position (it would skip "three"), so `--unread` must still return both.
@@ -309,4 +327,274 @@ test("deferred check: one per agent and conversation; a newer read replaces the 
   assert.deepEqual(newer.advanced, [12]);
   assert.deepEqual(newer.outcomes, [{ outcome: "advanced", attrs: { from_seq: 10, to_seq: 12 } }]);
   assert.equal(pendingDeferredReadAdvanceCount(), before);
+});
+
+// The read page budget (AGENT_READ_PAGE_MAX_BYTES, agentReadPage.ts): a page
+// is cut to what the agent's runtime shows whole, before anything is marked
+// read, so the rows returned are the rows marked read.
+
+const PAGE_BYTES = 16_000;
+/** The page's printed size, as the Server measures it (the CLI's row form). */
+function printedBytes(body: Record<string, unknown>): number {
+  return (body.messages as Array<{ content: string }>).reduce((sum, m) => sum + Buffer.byteLength(m.content, "utf8"), 0);
+}
+
+test("page budget: --unread keeps the oldest rows, says cut_for_size=newer, and marks only those read", async ({ onTestFinished }) => {
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+  onTestFinished(() => app.close());
+  const fx = await seedFixture();
+  const rows = [];
+  for (const letter of ["a", "b", "c"]) rows.push(await fx.post(letter.repeat(7_000)));
+
+  const first = await read(app.baseUrl, fx.apiKey, "unread=true");
+  assert.equal(first.status, 200);
+  assert.deepEqual(first.contents.map((c) => c[0]), ["a", "b"], "two 7,000-byte rows fit 16 KB, a third would not");
+  assert.equal(first.body.cut_for_size, "newer");
+  assert.equal(first.body.has_newer, true);
+  assert.equal(first.body.read_through_seq, Number(rows[1]!.seq), "the read position moves over the returned rows only");
+  assert.ok(printedBytes(first.body) < PAGE_BYTES);
+
+  const second = await read(app.baseUrl, fx.apiKey, "unread=true");
+  assert.deepEqual(second.contents.map((c) => c[0]), ["c"]);
+  assert.equal(second.body.cut_for_size, undefined, "nothing cut: no field");
+});
+
+test("page budget: a latest or --before page keeps its newest rows; --around keeps the anchor and trims both sides", async ({ onTestFinished }) => {
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+  onTestFinished(() => app.close());
+  const fx = await seedFixture();
+  const rows = [];
+  for (const letter of ["a", "b", "c", "d", "e"]) rows.push(await fx.post(letter.repeat(5_000)));
+
+  const latest = await read(app.baseUrl, fx.apiKey, "limit=50");
+  assert.deepEqual(latest.contents.map((c) => c[0]), ["c", "d", "e"]);
+  assert.equal(latest.body.cut_for_size, "older");
+  assert.equal(latest.body.has_older, true);
+  assert.equal(latest.body.model_seen_up_to_seq, null, "a gapped page books no high-water mark");
+
+  const before = await read(app.baseUrl, fx.apiKey, `before=${Number(rows[4]!.seq)}`);
+  assert.deepEqual(before.contents.map((c) => c[0]), ["b", "c", "d"]);
+  assert.equal(before.body.cut_for_size, "older");
+
+  const around = await read(app.baseUrl, fx.apiKey, `around=${Number(rows[2]!.seq)}`);
+  assert.deepEqual(around.contents.map((c) => c[0]), ["b", "c", "d"]);
+  assert.equal(around.body.cut_for_size, "both");
+  assert.equal(around.body.has_older, true);
+  assert.equal(around.body.has_newer, true);
+});
+
+test("page budget: one message over the page alone comes back with its body cut, body_cut, and stays unread until it is read whole", async ({ onTestFinished }) => {
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+  onTestFinished(() => app.close());
+  const fx = await seedFixture();
+  const big = await fx.post("中".repeat(20_000));
+  const next = await fx.post("after the big one");
+
+  const first = await read(app.baseUrl, fx.apiKey, "unread=true");
+  assert.equal(first.status, 200);
+  const [row] = first.body.messages as Array<{ content: string; body_cut?: boolean; body_next?: number; seq: number }>;
+  assert.equal(row!.body_cut, true);
+  assert.ok(Buffer.byteLength(row!.content, "utf8") < PAGE_BYTES);
+  assert.match(row!.content, new RegExp(`\\n\\[Message cut at 16 KB: [\\d,]+ of 60,000 bytes shown\\. Read the rest to mark it read: raft message resolve ${big.id} --from ${row!.body_next}\\]$`));
+  assert.equal(typeof row!.body_next, "number");
+  assert.equal(first.body.model_seen_up_to_seq, null, "nothing seen");
+  assert.equal(first.body.read_through_seq, 0, "the read position stays before it");
+
+  // It blocks --unread: the same cut message again.
+  const again = await read(app.baseUrl, fx.apiKey, "unread=true");
+  assert.equal(again.body.unread_after_seq, 0, "still unread");
+  assert.equal((again.body.messages as Array<{ seq: number }>)[0]!.seq, Number(big.seq));
+
+  // Read whole (resolve, a page at a time): only the page that reaches the end moves the read position through it.
+  type Resolved = { message: { content: string }; body_page?: { from: number; next: number | null; total_bytes: number } };
+  const resolve = async (id: string, query = ""): Promise<Resolved> => {
+    const res = await fetch(`${app.baseUrl}/internal/agent-api/messages/${id}/resolve${query}`, { headers: capable(fx.apiKey) });
+    assert.equal(res.status, 200);
+    return await res.json() as Resolved;
+  };
+  // Without a from, a paging client gets the first page; it is not the message, so nothing is read.
+  const firstPage = await resolve(big.id);
+  assert.ok(Buffer.byteLength(firstPage.message.content, "utf8") < PAGE_BYTES);
+  assert.equal(firstPage.body_page?.from, 0);
+  assert.equal(typeof firstPage.body_page?.next, "number");
+  assert.equal((await read(app.baseUrl, fx.apiKey, "unread=true&consume=false")).body.unread_after_seq, 0, "a first page is not the message");
+  // The cut note goes on where the cut stopped: from there to the end is the rest of the body.
+  const cutNext = row!.body_next as number;
+  const fromCut = await resolve(big.id, `?from=${cutNext}`);
+  assert.ok(row!.content.startsWith("中".repeat(cutNext / 3)));
+  assert.equal(fromCut.message.content.length > 0, true);
+  assert.equal((await read(app.baseUrl, fx.apiKey, "unread=true&consume=false")).body.unread_after_seq, 0, "not to the end yet");
+  // A from inside a character is refused, in words that say which offsets work.
+  const bad = await fetch(`${app.baseUrl}/internal/agent-api/messages/${big.id}/resolve?from=1`, { headers: capable(fx.apiKey) });
+  assert.equal(bad.status, 400);
+  assert.match(JSON.stringify(await bad.json()), /from=1 is not where a character of this message's body starts: use 0, or the number a resolve of it or its cut note printed\./);
+  // Paging from 0: the pages join into the whole body.
+  const pages: string[] = [];
+  let from: number | null = 0;
+  while (from !== null) {
+    const page = await resolve(big.id, `?from=${from}`);
+    assert.ok(Buffer.byteLength(page.message.content, "utf8") < PAGE_BYTES);
+    assert.equal(page.body_page?.from, from);
+    pages.push(page.message.content);
+    if (page.body_page?.next !== null) {
+      assert.equal((await read(app.baseUrl, fx.apiKey, "unread=true&consume=false")).body.unread_after_seq, 0, "not read before its last page");
+    }
+    from = page.body_page?.next ?? null;
+  }
+  assert.ok(pages.length >= 4);
+  assert.equal(pages.join(""), "中".repeat(20_000));
+  const afterResolve = await read(app.baseUrl, fx.apiKey, "unread=true");
+  assert.equal(afterResolve.body.unread_after_seq, Number(big.seq), "read through the resolved message");
+  assert.deepEqual(afterResolve.contents, ["after the big one"]);
+  assert.equal(Number(next.seq) > Number(big.seq), true);
+});
+
+test("resolve books a message read only when nothing unread from others is before it", async ({ onTestFinished }) => {
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+  onTestFinished(() => app.close());
+  const fx = await seedFixture();
+  await fx.post("one");
+  const own = await fx.post("mine", { own: true });
+  const three = await fx.post("three");
+  const resolve = (id: string) => fetch(`${app.baseUrl}/internal/agent-api/messages/${id}/resolve`, { headers: capable(fx.apiKey) });
+  const position = async () => (await read(app.baseUrl, fx.apiKey, "unread=true&consume=false")).body.unread_after_seq;
+
+  // "one" is unread before "three": resolving "three" leaves the position.
+  assert.equal((await resolve(three.id)).status, 200);
+  assert.equal(await position(), 0);
+  // Resolving the agent's own message never moves it.
+  assert.equal((await resolve(own.id)).status, 200);
+  assert.equal(await position(), 0);
+});
+
+test("resolve of a message too recent to have settled moves the read position once it settles", async ({ onTestFinished }) => {
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+  onTestFinished(() => app.close());
+  onTestFinished(setReadPositionSettleMsForTests(300));
+  const fx = await seedFixture();
+  const fresh = await fx.post("just now", { fresh: true });
+  const res = await fetch(`${app.baseUrl}/internal/agent-api/messages/${fresh.id}/resolve?from=0`, { headers: capable(fx.apiKey) });
+  assert.equal(res.status, 200);
+  const position = async () => (await read(app.baseUrl, fx.apiKey, "unread=true&consume=false")).body.unread_after_seq;
+  assert.equal(await position(), 0, "not settled yet: not moved at once");
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  assert.equal(await position(), Number(fresh.seq), "the deferred check moved it");
+});
+
+test("page budget: the 600-line limit cuts a page of few bytes", async ({ onTestFinished }) => {
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+  onTestFinished(() => app.close());
+  const fx = await seedFixture();
+  const lines = Array.from({ length: 250 }, () => "x").join("\n");
+  for (let i = 0; i < 3; i += 1) await fx.post(lines);
+  const page = await read(app.baseUrl, fx.apiKey, "unread=true");
+  assert.equal(page.contents.length, 2, "2 rows of 250 lines fit 600, a third would not");
+  assert.equal(page.body.cut_for_size, "newer");
+  assert.ok(printedBytes(page.body) < 4_000, "far under 16 KB: the lines cut it");
+});
+
+test("page budget: --unread with the agent's own messages before and after a cut row moves only through the ones before it, until it is read whole", async ({ onTestFinished }) => {
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+  onTestFinished(() => app.close());
+  const fx = await seedFixture();
+  const ownBefore = await fx.post("mine before", { own: true });
+  const big = await fx.post("w".repeat(40_000));
+  await fx.post("mine after", { own: true });
+  await fx.post("from someone else after");
+
+  const first = await read(app.baseUrl, fx.apiKey, "unread=true");
+  const rows = first.body.messages as Array<{ seq: number; body_cut?: boolean }>;
+  assert.deepEqual(rows.map((row) => [row.seq, row.body_cut ?? false]), [[Number(big.seq), true]], "own rows are not printed");
+  assert.equal(first.body.read_through_seq, Number(ownBefore.seq), "through the own row before it, not the cut row or past it");
+  assert.equal(first.body.has_newer, true);
+
+  const again = await read(app.baseUrl, fx.apiKey, "unread=true");
+  assert.equal((again.body.messages as Array<{ seq: number }>)[0]!.seq, Number(big.seq));
+
+  let from: number | null = 0;
+  while (from !== null) {
+    const res: Response = await fetch(`${app.baseUrl}/internal/agent-api/messages/${big.id}/resolve?from=${from}`, { headers: capable(fx.apiKey) });
+    from = ((await res.json()) as { body_page?: { next: number | null } }).body_page?.next ?? null;
+  }
+  const after = await read(app.baseUrl, fx.apiKey, "unread=true");
+  assert.equal(after.body.unread_after_seq, Number(big.seq));
+  assert.deepEqual(after.contents, ["from someone else after"]);
+});
+
+test("resolve --forwarded reads one forwarded message and books nothing", async ({ onTestFinished }) => {
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+  onTestFinished(() => app.close());
+  const fx = await seedFixture();
+  const source = await fx.post("a forwarded body");
+  const forward = await createMessage(fx.channelId, "user", fx.ownerId, "Forwarded 1 message", "chat", undefined, {
+    actionMetadata: {
+      kind: "forwarded-bundle",
+      version: 1,
+      forwardedItems: [{
+        index: 0,
+        sourceServerId: fx.serverId,
+        sourceTargetId: fx.channelId,
+        sourceMessageId: source.id,
+        sourceMessageSeq: source.seq,
+        sourceTargetSnapshot: { id: fx.channelId, type: "channel", label: "#ax-unread", labelVisibility: "public" },
+        sourceAuthorSnapshot: { type: "user", id: fx.ownerId, name: "owner", uniqueName: "owner" },
+        sourceCreatedAt: new Date().toISOString(),
+        contentSnapshot: "a forwarded body",
+        attachmentSnapshots: [],
+        attachmentPolicy: "excluded",
+        provenanceState: "available",
+      }],
+    },
+  });
+  await getDb().update(messages).set({ createdAt: new Date(Date.now() - 120_000) }).where(eq(messages.id, forward.id));
+  // Read through the source, so the forward is the next unread message.
+  await read(app.baseUrl, fx.apiKey, "unread=true&limit=1");
+  const position = async () => (await read(app.baseUrl, fx.apiKey, "unread=true&consume=false")).body.unread_after_seq;
+  assert.equal(await position(), Number(source.seq));
+
+  const one = await fetch(`${app.baseUrl}/internal/agent-api/messages/${forward.id}/resolve?forwarded=1`, { headers: capable(fx.apiKey) });
+  assert.equal(one.status, 200, await one.clone().text());
+  assert.equal(((await one.json()) as { forwarded?: { number: number } }).forwarded?.number, 1);
+  assert.equal(await position(), Number(source.seq), "one forwarded message is not the message");
+  // The forward itself, read whole: now it is read.
+  assert.equal((await fetch(`${app.baseUrl}/internal/agent-api/messages/${forward.id}/resolve?from=0`, { headers: capable(fx.apiKey) })).status, 200);
+  assert.equal(await position(), Number(forward.seq));
+  // forwarded and from together are refused.
+  assert.equal((await fetch(`${app.baseUrl}/internal/agent-api/messages/${forward.id}/resolve?forwarded=1&from=0`, { headers: capable(fx.apiKey) })).status, 400);
+});
+
+// Every CLI before RESOLVE_BODY_PAGES_CAPABILITY sends no from and declares
+// nothing: it gets a message over a whole page whole and marked read, as
+// before, or nothing could ever read it to the end (#proj-runtime:#62).
+
+test("a client without the body-pages capability: --unread returns a message over 16 KB whole and moves the read position past it", async ({ onTestFinished }) => {
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+  onTestFinished(() => app.close());
+  const fx = await seedFixture();
+  const big = await fx.post("中".repeat(20_000));
+  await fx.post("after it");
+  const page = await read(app.baseUrl, fx.apiKey, "unread=true", { legacy: true });
+  const rows = page.body.messages as Array<{ seq: number; content: string; body_cut?: boolean; body_next?: number }>;
+  assert.equal(rows[0]!.seq, Number(big.seq));
+  assert.equal(rows[0]!.content, "中".repeat(20_000), "whole");
+  assert.equal(rows[0]!.body_cut, undefined);
+  assert.equal(rows[0]!.body_next, undefined);
+  // The page is still cut between rows: the next row waits for the next read.
+  assert.equal(page.body.cut_for_size, "newer");
+  assert.equal(page.body.read_through_seq, Number(big.seq), "read");
+  const next = await read(app.baseUrl, fx.apiKey, "unread=true", { legacy: true });
+  assert.deepEqual(next.contents, ["after it"]);
+});
+
+test("a client without the body-pages capability: resolve without from returns the whole body and books it", async ({ onTestFinished }) => {
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+  onTestFinished(() => app.close());
+  const fx = await seedFixture();
+  const big = await fx.post("中".repeat(20_000));
+  const res = await fetch(`${app.baseUrl}/internal/agent-api/messages/${big.id}/resolve`, { headers: { Authorization: `Bearer ${fx.apiKey}` } });
+  assert.equal(res.status, 200);
+  const body = await res.json() as { message: { content: string }; body_page?: unknown };
+  assert.equal(body.message.content, "中".repeat(20_000));
+  assert.equal(body.body_page, undefined);
+  assert.equal((await read(app.baseUrl, fx.apiKey, "unread=true&consume=false", { legacy: true })).body.unread_after_seq, Number(big.seq));
 });

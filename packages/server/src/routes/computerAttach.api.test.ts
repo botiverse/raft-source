@@ -8,6 +8,7 @@ import argon2 from "argon2";
 import { and, eq } from "drizzle-orm";
 
 import { getDb } from "../db/index";
+import { unknownRouteBody } from "../lib/unknownRoute";
 import { users, computers, onboardingEmailJourneys } from "../db/schema";
 import { openTestApp } from "../test/integration/app";
 import { accessTokenForTest } from "../test/integration/credentials";
@@ -88,7 +89,9 @@ test("attach surface is NOT mounted when gate explicitly disabled", async () => 
       headers: jsonHeaders({ Authorization: `Bearer ${bearer}` }),
       body: JSON.stringify({ serverSlug: randomUUID() }),
     });
+    // The catch-all answers: the Computer reads its code as "attach is off".
     assert.equal(res.status, 404);
+    assert.deepEqual(await res.json(), unknownRouteBody("/api/computer/attach"));
   });
 });
 

@@ -1,6 +1,5 @@
 import { fixturePasswordHash, tokenForHuman } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 import { seedBoundGuest } from "../test/guestFixture";
 import { seedJointChannel } from "../test/integration/jointFixture";
 /**
@@ -113,7 +112,6 @@ async function fixture(slug: string) {
     await addHuman(channel.id, owner.id);
     await addHuman(channel.id, member.id);
   }
-  await enableTaskV2ConversationsForServer(server.id);
   const sourceMessage = await createMessage(source.id, "user", owner.id, "the forwarded decision");
   const ownerToken = await tokenForHuman(owner.email);
   const memberToken = await tokenForHuman(member.email);

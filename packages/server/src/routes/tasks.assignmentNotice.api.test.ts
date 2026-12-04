@@ -1,8 +1,7 @@
 import { fixturePasswordHash } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 /**
- * Task v2 (flag on): "assignment reaches the assignee, the same for people and
+ * Task v2: "assignment reaches the assignee, the same for people and
  * agents, and makes them follow" (decided 2026-10-21, reply-design §9.1).
  *
  * Every path that hands a task to someone other than the actor posts ONE
@@ -10,13 +9,13 @@ import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Fl
  * mentions the new assignee: a person gets a personal-mention inbox entry, an
  * agent is woken with `mentioned: true` — and the assignee follows the
  * conversation (reason `assigned`). Self-assignment / claim notifies nobody.
- * Flag off: the pre-v2 line in the host message's thread, exactly as before.
  * Also pins the v2 claim-by-message rules (one task / several tasks / none).
  */
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 
 import { and, eq, inArray } from "drizzle-orm";
+import { RAFT_HINTS, TASK_HANDOFF_TO_PERSON_NOTE } from "@botiverse/raft-shared";
 
 import { getDb } from "../db/index";
 import {
@@ -98,8 +97,8 @@ function humanHeaders(token: string, serverId: string) {
   return { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "X-Server-Id": serverId };
 }
 
-/** Owner (task creator) + member + two agents in one public channel, one task (v2 unless `taskV2: false`). */
-async function setup(slug: string, opts: { taskV2?: boolean } = {}) {
+/** Owner (task creator) + member + two agents in one public channel, one task. */
+async function setup(slug: string) {
   const db = getDb();
   const owner = await seedUser(`${slug}-owner`);
   const member = await seedUser(`${slug}-member`);
@@ -112,13 +111,10 @@ async function setup(slug: string, opts: { taskV2?: boolean } = {}) {
   const helper = await createAgent(server.id, `${slug}-helper-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
   await addAgent(channel.id, agent.id);
   await addAgent(channel.id, helper.id);
-  // task_v2_conversations_v0 is default off: the task's discussion is then
-  // the thread of its visible host message (pre-v2); on, its own conversation.
-  if (opts.taskV2 !== false) await enableTaskV2ConversationsForServer(server.id);
-  const { tasks: [task], hostMessages: [host] } = await taskService.createTasks(
+  const { tasks: [task] } = await taskService.createTasks(
     channel.id, "user", owner.id, [{ title: `${slug} task` }],
   );
-  return { owner, member, agent, helper, server, channel, task: task!, host: host ?? null };
+  return { owner, member, agent, helper, server, channel, task: task! };
 }
 
 async function agentKey(agentId: string) {
@@ -140,7 +136,7 @@ async function agentPost(baseUrl: string, apiKey: string, path: string, body: un
   return { status: res.status, body: await res.json() as any };
 }
 
-/** The task's conversation (v2) or its host message's thread (flag off). */
+/** The task's conversation, or a pre-v2 task's host message thread. */
 async function discussionId(task: { id: string }) {
   const [row] = await getDb().select().from(tasks).where(eq(tasks.id, task.id));
   if (row?.conversationChannelId) return row.conversationChannelId;
@@ -176,8 +172,7 @@ async function mentionRows(messageId: string) {
 }
 
 test("web assign to a person (v2): one mentioning line in the task conversation, an inbox entry, the assignee follows", async ({ app }) => {
-  const { owner, member, server, channel, task, host } = await setup("wah-on");
-  assert.equal(host, null, "a task v2 task has no host message");
+  const { owner, member, server, channel, task } = await setup("wah-on");
   assert.deepEqual(await messageService.listMessages(channel.id, 50), [], "creating it posted nothing in the channel");
   installRecordingOrchestrator(app.app);
   const ownerToken = await login(app.baseUrl, owner.email);
@@ -266,29 +261,6 @@ test("web assign on a v2 task without a conversation yet: the line creates it; c
   assert.equal((await lifecycleNotices(task)).length, 1);
 });
 
-test("web assign to a person, flag off: the pre-v2 line in the host message thread — no mention, no follow", async ({ app }) => {
-  const { owner, member, server, task, host } = await setup("wah-off", { taskV2: false });
-  assert.equal(host!.messageType, "chat");
-  installRecordingOrchestrator(app.app);
-  const ownerToken = await login(app.baseUrl, owner.email);
-  const res = await fetch(`${app.baseUrl}/api/tasks/${task.id}/assignee`, {
-    method: "PATCH",
-    headers: humanHeaders(ownerToken, server.id),
-    body: JSON.stringify({ assignee: { type: "user", id: member.id } }),
-  });
-  assert.equal(res.status, 200, await res.clone().text());
-  const [notice] = await waitFor("assignment notice", async () => {
-    const rows = await lifecycleNotices(task);
-    return rows.length > 0 ? rows : null;
-  });
-  assert.equal(notice!.content.endsWith(`to ${member.displayName}`), true, notice!.content);
-  assert.equal(notice!.systemSubtype, "task.lifecycle_thread");
-  assert.deepEqual(await mentionRows(notice!.id), []);
-  assert.deepEqual(await followRows(task, "user", member.id), []);
-  const [row] = await getDb().select().from(tasks).where(eq(tasks.id, task.id));
-  assert.equal(row!.conversationChannelId, null);
-});
-
 test("web assign to an agent: the agent is woken once with mentioned:true and follows", async ({ app }) => {
   const { owner, agent, helper, server, task } = await setup("web-assign-agent");
   const deliveries = installRecordingOrchestrator(app.app);
@@ -352,6 +324,85 @@ test("agent assign: a person gets the mention, another agent is woken; both foll
   assert.equal(toNotice[0]!.payload.mentioned, true);
   assert.deepEqual((await followRows(task, "agent", helper.id)).map((row) => row.reason), ["assigned"]);
   assert.equal((await lifecycleNotices(task)).length, 2);
+});
+
+// #wg-task-v2:#29 (xxchan): a change involves who made it, who held the task and who holds it now.
+test("reassigning someone else's task names who held it, notifies them once, and records them on the line", async ({ app }) => {
+  const { owner, member, agent, helper, server, task, channel } = await setup("reassign-three");
+  const deliveries = installRecordingOrchestrator(app.app);
+  const ownerToken = await login(app.baseUrl, owner.email);
+  const assignTo = (assignee: { type: "user" | "agent"; id: string }, reason: string) => fetch(`${app.baseUrl}/api/tasks/${task.id}/assignee`, {
+    method: "PATCH",
+    headers: humanHeaders(ownerToken, server.id),
+    body: JSON.stringify({ assignee, reason }),
+  });
+
+  // The owner hands it to the bot, then (someone else's task now) to the helper.
+  assert.equal((await assignTo({ type: "agent", id: agent.id }, "Draft it")).status, 200);
+  await waitFor("first line", async () => (await lifecycleNotices(task)).length === 1);
+  assert.equal((await assignTo({ type: "agent", id: helper.id }, "Helper instead")).status, 200);
+  const notice = await waitFor("reassignment line", async () => (await lifecycleNotices(task)).find((row) => row.content.includes(" reassigned ")) ?? null);
+  assert.equal(notice.content, `📌 ${owner.displayName} reassigned #${task.taskNumber} "reassign-three task" from @${agent.name} to @${helper.name}: Helper instead`);
+  assert.deepEqual(
+    (await mentionRows(notice.id)).map((row) => [row.targetType, row.targetId]).sort(),
+    [["agent", agent.id], ["agent", helper.id]].sort(),
+    "the new assignee and the one it was taken from",
+  );
+  await waitFor("both woken", async () => [agent.id, helper.id].every((id) => deliveries.some((d) => d.agentId === id && d.payload.message_id === notice.id)));
+  await settle();
+  const woken = deliveries.filter((d) => d.payload.message_id === notice.id);
+  assert.deepEqual(woken.map((d) => d.agentId).sort(), [agent.id, helper.id].sort(), "each woken once");
+  assert.ok(woken.every((d) => d.payload.mentioned === true));
+  const metadata = notice.actionMetadata as { previousAssignee?: { type: string; id: string }; assignee?: { id: string } };
+  assert.deepEqual([metadata.previousAssignee?.type, metadata.previousAssignee?.id], ["agent", agent.id]);
+  assert.equal(metadata.assignee?.id, helper.id);
+  assert.deepEqual((await followRows(task, "agent", agent.id)).map((row) => row.reason), ["assigned"], "the former assignee keeps following");
+
+  // The helper hands its own task on: two people, the line as before; the new holder is recorded as previous.
+  const key = await agentKey(helper.id);
+  const own = await agentPost(app.baseUrl, key, "tasks/assign", {
+    channel: `#${channel.name}`, task_number: task.taskNumber, assignee: `@${member.name}`, reason: "Your call",
+  });
+  assert.equal(own.status, 200, JSON.stringify(own.body));
+  const handed = await waitFor("own hand-off line", async () => (await lifecycleNotices(task)).find((row) => row.content.endsWith(": Your call")) ?? null);
+  assert.match(handed.content, new RegExp(` assigned #${task.taskNumber} ".*" to @${member.name}: Your call$`));
+  assert.deepEqual((await mentionRows(handed.id)).map((row) => [row.targetType, row.targetId]), [["user", member.id]], "only the new assignee");
+  assert.equal((handed.actionMetadata as { previousAssignee?: { id: string } }).previousAssignee?.id, helper.id);
+});
+
+test("releasing someone else's task records who held it, not who released it (web and agent paths)", async ({ app }) => {
+  const { owner, member, agent, helper, server, task, channel } = await setup("release-other");
+  installRecordingOrchestrator(app.app);
+  const ownerToken = await login(app.baseUrl, owner.email);
+  const memberToken = await login(app.baseUrl, member.email);
+  const assignToBot = () => fetch(`${app.baseUrl}/api/tasks/${task.id}/assignee`, {
+    method: "PATCH",
+    headers: humanHeaders(ownerToken, server.id),
+    body: JSON.stringify({ assignee: { type: "agent", id: agent.id } }),
+  });
+  const releaseLines = async () => (await lifecycleNotices(task)).filter((row) => row.content.startsWith("🔓 "));
+  type Party = { type?: string; id?: string };
+  const partiesOf = (row: { actionMetadata: unknown }) => {
+    const metadata = row.actionMetadata as { actor?: Party; previousAssignee?: Party | null; assignee?: Party | null };
+    return { actor: [metadata.actor?.type, metadata.actor?.id], previous: [metadata.previousAssignee?.type, metadata.previousAssignee?.id], assignee: metadata.assignee };
+  };
+
+  // Web: the member releases the bot's task.
+  assert.equal((await assignToBot()).status, 200);
+  await waitFor("bot holds it", async () => (await lifecycleNotices(task)).length === 1);
+  const web = await fetch(`${app.baseUrl}/api/tasks/${task.id}/unclaim`, { method: "PATCH", headers: humanHeaders(memberToken, server.id) });
+  assert.equal(web.status, 200, await web.text());
+  const webLine = await waitFor("web release line", async () => (await releaseLines()).find((row) => partiesOf(row).actor[1] === member.id) ?? null);
+  assert.deepEqual(partiesOf(webLine), { actor: ["user", member.id], previous: ["agent", agent.id], assignee: null });
+
+  // Agent: the helper releases the bot's task.
+  assert.equal((await assignToBot()).status, 200);
+  await waitFor("bot holds it again", async () => (await lifecycleNotices(task)).length === 3);
+  const key = await agentKey(helper.id);
+  const viaAgent = await agentPost(app.baseUrl, key, "tasks/unclaim", { channel: `#${channel.name}`, task_number: task.taskNumber });
+  assert.equal(viaAgent.status, 200, JSON.stringify(viaAgent.body));
+  const agentLine = await waitFor("agent release line", async () => (await releaseLines()).find((row) => partiesOf(row).actor[1] === helper.id) ?? null);
+  assert.deepEqual(partiesOf(agentLine), { actor: ["agent", helper.id], previous: ["agent", agent.id], assignee: null });
 });
 
 test("self-assignment and claim notify nobody", async ({ app }) => {
@@ -427,28 +478,23 @@ test("claim by message id on a task v2 server: never executes; names the tasks b
   assert.ok(rows.every((row) => row.claimedById === null), "a refused claim claims nothing");
 });
 
-test("claim by message id on a pre-v2 server: converts the message and claims it, as before", async ({ app }) => {
-  const { owner, agent, channel } = await setup("cbm-off", { taskV2: false });
-  installRecordingOrchestrator(app.app);
-  const key = await agentKey(agent.id);
-  const plain = await createMessage(channel.id, "user", owner.id, "please do this");
-  const byPlain = await agentPost(app.baseUrl, key, "tasks/claim", { channel: `#${channel.name}`, message_ids: [plain.id] });
-  assert.equal(byPlain.status, 200, JSON.stringify(byPlain.body));
-  assert.equal(byPlain.body.results[0].success, true);
-  const [converted] = await getDb().select().from(tasks).where(eq(tasks.messageId, plain.id));
-  assert.equal(converted!.claimedById, agent.id, "the message itself is the task's host");
-});
-
 test("agent hand-off with a reason: the reason ends the line, rides on the event and the line's structure", async ({ app }) => {
   const { member, agent, task, channel } = await setup("handoff-reason");
   installRecordingOrchestrator(app.app);
   const key = await agentKey(agent.id);
-  const reason = "Your call: ship Friday or Monday?";
+  const reason = "Your call: should the invite page show every recipient address? We recommend showing all. Both options: https://app.raft.build/artifacts/abcd1234 — reply A or B in the task.";
 
   const res = await agentPost(app.baseUrl, key, "tasks/assign", {
     channel: `#${channel.name}`, task_number: task.taskNumber, assignee: `@${member.name}`, reason: `  ${reason}\n`,
   });
   assert.equal(res.status, 200, JSON.stringify(res.body));
+  // Handed to a person: a nudge to add what the reason lacks, with the reply step.
+  assert.deepEqual(res.body.handoff, {
+    note: TASK_HANDOFF_TO_PERSON_NOTE,
+    // The reply step is the shared hint, so it follows RAFT_HINTS.taskReply
+    // (its tasks.reply op and content fill since #16519).
+    next: JSON.parse(JSON.stringify(RAFT_HINTS.taskReply(res.body.taskRef))),
+  });
   const [notice] = await waitFor("hand-off line", async () => {
     const rows = await lifecycleNotices(task);
     return rows.length > 0 ? rows : null;
@@ -463,6 +509,42 @@ test("agent hand-off with a reason: the reason ends the line, rides on the event
 
   const events = await getDb().select().from(taskEvents).where(and(eq(taskEvents.taskId, task.id), eq(taskEvents.eventType, "assignee_changed")));
   assert.equal(events.at(-1)!.payload.reason, reason);
+});
+
+test("agent hand-off to another agent with a reason: no hand-off nudge (only a hand-off to a person gets it)", async ({ app }) => {
+  const { agent, helper, task, channel } = await setup("handoff-to-agent");
+  installRecordingOrchestrator(app.app);
+  const key = await agentKey(agent.id);
+
+  const res = await agentPost(app.baseUrl, key, "tasks/assign", {
+    channel: `#${channel.name}`, task_number: task.taskNumber, assignee: `@${helper.name}`, reason: "Review the retry change in #16500.",
+  });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.equal(res.body.handoff, undefined);
+  // The helper can start: no notStartedAgents.
+  assert.equal(res.body.notStartedAgents, undefined);
+});
+
+test("agent assign / create --assignee to an agent on a retired runtime: the answer says it can't start", async ({ app }) => {
+  const { agent, server, task, channel } = await setup("assign-retired");
+  const retired = await createAgent(server.id, `assign-retired-kimi-${randomUUID().slice(0, 6)}`, { runtime: "kimi" });
+  await addAgent(channel.id, retired.id);
+  installRecordingOrchestrator(app.app);
+  const key = await agentKey(agent.id);
+  const notStarted = [{ name: retired.name, reason: "runtime_retired", runtime: "Kimi CLI" }];
+
+  const assigned = await agentPost(app.baseUrl, key, "tasks/assign", {
+    channel: `#${channel.name}`, task_number: task.taskNumber, assignee: `@${retired.name}`, reason: "Review the retry change in #16500.",
+  });
+  assert.equal(assigned.status, 200, JSON.stringify(assigned.body));
+  assert.deepEqual(assigned.body.notStartedAgents, notStarted);
+
+  const source = await createMessage(channel.id, "agent", agent.id, "someone should review the retry change");
+  const created = await agentPost(app.baseUrl, key, "tasks", {
+    channel: `#${channel.name}`, tasks: [{ title: "review the retry change", source_message_id: source.id }], assignee: `@${retired.name}`,
+  });
+  assert.equal(created.status, 200, JSON.stringify(created.body));
+  assert.deepEqual(created.body.notStartedAgents, notStarted);
 });
 
 test("agent hand-off from a client that offers a reason: without one it is refused, naming --reason; taking it yourself needs none", async ({ app }) => {
@@ -487,6 +569,7 @@ test("agent hand-off from a client that offers a reason: without one it is refus
     channel: `#${channel.name}`, task_number: task.taskNumber, assignee: `@${agent.name}`, reason: "",
   });
   assert.equal(self.status, 200, JSON.stringify(self.body));
+  assert.equal(self.body.handoff, undefined, "taking it yourself is no hand-off to a person");
 
   const selfWithReason = await agentPost(app.baseUrl, key, "tasks/assign", {
     channel: `#${channel.name}`, task_number: task.taskNumber, assignee: `@${agent.name}`, reason: "mine now",

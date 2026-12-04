@@ -32,6 +32,7 @@ import {
   TasksPanelRoot,
   ScrollArea,
   TasksPanelToolbar,
+  helperText,
 } from "@botiverse/raft-ui";
 import { FitToolbar, FitToolbarButton, FitToolbarGroup, FitToolbarPicker } from "@botiverse/raft-ui/wip";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -41,9 +42,7 @@ import { ChevronDown, Columns3, Hash, LayoutList, ListTodo, Plus, User as UserIc
 import { useTaskStore } from "../../store/taskStore";
 import type { Task, TaskStatus } from "../../store/taskStore";
 import { useThreadStore } from "../../store/threadStore";
-import { TASK_V2_CONVERSATIONS_FLAG_KEY, useServerFeatureFlag } from "../../store/serverFeatureFlags";
 import { openTaskConversationDialog } from "./useOpenTask";
-import { opensAsTaskConversation } from "../../utils/taskConversation";
 import { useLegacyTaskPanelStore } from "../../store/legacyTaskPanelStore";
 import { useProfileStore } from "../../store/profileStore";
 import { useChannelStore } from "../../store/channelStore";
@@ -710,6 +709,12 @@ export function ChannelFilterChip({
 }
 
 /**
+ * The status board from before task v2. The app no longer mounts it (the
+ * Tasks page, TasksPage, and the channel Tasks card, ChannelTasksPanel,
+ * replaced it); the visual cases `components.tasks.panel.states` and
+ * `components.tasks.toolbar-row.*` still render it, and its exported parts
+ * (BoardColumn, the filter chips, TaskCardSkeleton) are the Tasks page's.
+ *
  * Server-wide Tasks page (no `channelId`) and channel-scoped Task tab
  * (`channelId` provided) share the same panel implementation so the user sees
  * one Board/List view, one card style, one drag-drop affordance regardless of
@@ -756,7 +761,6 @@ export default function TasksPanel({ channelId }: TasksPanelProps = {}) {
   const currentUserId = useAuthStore((s) => s.user?.id);
   const { capabilities } = useServerPermissions();
   const canManageServer = capabilities.deleteAnyTask;
-  const openThread = useThreadStore((s) => s.openThread);
   const closeThread = useThreadStore((s) => s.closeThread);
   const threadPanelOpen = useThreadStore((s) => !!s.openParentMessageId);
   const closeProfile = useProfileStore((s) => s.closeProfile);
@@ -931,19 +935,15 @@ export default function TasksPanel({ channelId }: TasksPanelProps = {}) {
   const hasIdentityFilter = selectedCreators.length > 0 || selectedAssignees.length > 0;
   const hasAnyFilter = selectedChannelIds.length > 0 || hasIdentityFilter;
 
-  // Task v2: a task opens on its own conversation, keyed by the task.
-  const taskV2 = useServerFeatureFlag(TASK_V2_CONVERSATIONS_FLAG_KEY).enabled;
-
   const sortedTasks = useMemo(() => sortTasks(filteredTasks), [filteredTasks]);
   // in_review is retired for task v2 (#wg-task-v2:f7043517): no empty lane for
-  // it; a pre-v2 task still in it keeps its lane so it stays reachable. Backlog
-  // is task v2 only, the other way round: no empty lane for it with the flag off.
+  // it; a pre-v2 task still in it keeps its lane so it stays reachable.
   const groupedTasks = useMemo(() => {
     return STATUS_ORDER.map((status) => ({
       status,
       tasks: sortedTasks.filter((task) => task.status === status),
-    })).filter(({ status, tasks }) => tasks.length > 0 || status !== (taskV2 ? "in_review" : "backlog"));
-  }, [sortedTasks, taskV2]);
+    })).filter(({ status, tasks }) => tasks.length > 0 || status !== "in_review");
+  }, [sortedTasks]);
 
   // While the tasks load, the board or list is drawn with its lanes (the
   // lanes groupedTasks shows, plus a hidden one that had cards last time),
@@ -970,9 +970,9 @@ export default function TasksPanel({ channelId }: TasksPanelProps = {}) {
     loaded: laneCounts,
   });
   const loadingLanes = useMemo(() => STATUS_ORDER
-    .filter((status) => status !== (taskV2 ? "in_review" : "backlog") || (rememberedLaneCounts[status] ?? 0) > 0)
+    .filter((status) => status !== "in_review" || (rememberedLaneCounts[status] ?? 0) > 0)
     .map((status) => ({ status, tasks: [] as Task[], placeholders: taskLanePlaceholders(rememberedLaneCounts[status]) })),
-  [rememberedLaneCounts, taskV2]);
+  [rememberedLaneCounts]);
   const lanes: { status: TaskStatus; tasks: Task[]; placeholders?: number }[] = loading ? loadingLanes : groupedTasks;
 
   // A server with zero ACTIVE tasks still has its backlog/done/closed lanes
@@ -1094,23 +1094,11 @@ export default function TasksPanel({ channelId }: TasksPanelProps = {}) {
       return;
     }
     closeLegacyTask();
-    // Stryker disable all: typed thread payload shape is covered by openThread payload/source contracts.
-    // `intent: "task"` is required, not decorative. The host decides modal-vs-side-panel
-    // from the declared intent; a task opened from the board without it falls through to a
-    // plain side thread with no title, status or assignee — the task disappears into its
-    // own discussion. It used to be carried implicitly by the `/tasks` route test, which
-    // never matched the in-channel Tasks tab.
-    if (opensAsTaskConversation(task, taskV2)) {
-      // Task v2: the task dialog on the task's own conversation — for a task
-      // made the v2 way whatever the flag says (its messageId is no message).
-      openTaskConversationDialog(task);
-      return;
-    }
-    void openThread({ parentChannelId: task.channelId, parentMessageId: task.messageId, intent: "task" });
-    // Stryker restore all
-  }, [closeProfile, closeThread, closeLegacyTask, openLegacyTask, openThread, taskV2]);
+    // Task v2: the task dialog on the task's own conversation.
+    openTaskConversationDialog(task);
+  }, [closeProfile, closeThread, closeLegacyTask, openLegacyTask]);
 
-  const boardDrag = useTaskBoardDrag({ tasks, taskV2, currentUserId, canManageServer });
+  const boardDrag = useTaskBoardDrag({ tasks, currentUserId, canManageServer });
   const { activeTaskId, activeTask, blockedReasons } = boardDrag;
 
   const clearAllLabel = formatMessage({ id: "task.panel.clearAll" });
@@ -1251,10 +1239,10 @@ export default function TasksPanel({ channelId }: TasksPanelProps = {}) {
             icon={<ListTodo size={36} />}
             title={hasAnyFilter ? formatMessage({ id: "emptyState.noTasksFiltered" }) : formatMessage({ id: "emptyState.noTasksTitle" })}
             description={hasAnyFilter
-              ? formatMessage({ id: "task.filter.noMatchHint" })
+              ? helperText(formatMessage({ id: "task.filter.noMatchHint" }), { why: "recovery", about: "task filter" })
               : isChannelMode
-                ? formatMessage({ id: "task.panel.createWithNewTask" })
-                : formatMessage({ id: "task.panel.serverWideExcluded" })}
+                ? undefined
+                : helperText(formatMessage({ id: "task.panel.serverWideExcluded" }), { why: "consequence", about: "task board" })}
           />
         ) : viewMode === "board" ? (
           <TaskDndProvider

@@ -1,10 +1,11 @@
 import { SidebarItemIcon } from "@botiverse/raft-ui";
 import { FeedbackIcon } from "@botiverse/ricons";
 import { useCallback, useMemo } from "react";
-import { User, FileText, BookOpenText, Keyboard, ArrowLeftRight, Bell, Building2, Languages, Palette, Type, CreditCard, Shield, BadgeInfo, FlaskConical, AppWindow, BellDot } from "lucide-react";
+import { User, FileText, BookOpenText, Keyboard, ArrowLeftRight, Bell, Building2, Languages, Palette, Type, CreditCard, Shield, BadgeInfo, FlaskConical, BellDot, KeyRound } from "lucide-react";
 import { useServerStore } from "../../../store/serverStore";
+import { useRailPlaceUnavailableOn } from "../../../store/railPlacesStore";
 import { isComputerOpen } from "../../../utils/computerPanel";
-import { settingsTabIdForRouteSlug } from "../../../components/settings/settingsNavigation";
+import { canViewAppAuthorizations, settingsRouteSlugForTab, settingsTabIdForRouteSlug } from "../../../components/settings/settingsNavigation";
 import type { SettingsSidebarGroup } from "../../../components/settings/SettingsSidebarList";
 import { canUseRaftBench } from "../../../raftbench/access";
 import { BenchIcon } from "../../../raftbench/BenchIcon";
@@ -25,7 +26,6 @@ export function useSidebarRoute(mobileInline: boolean | undefined, data: Sidebar
   } = data;
   const {
     currentRole, canViewBillingSettings, canViewAdministrationSettings,
-    canViewApplicationsSettings,
   } = view;
   const { openComputerId } = rowHandlers;
 
@@ -35,13 +35,16 @@ export function useSidebarRoute(mobileInline: boolean | undefined, data: Sidebar
   // Stryker restore all
 
   // Stryker disable all: route selection is browser-smoke verified.
-  const isChannelSelected = (id: string) => location.pathname === `${pathBase}/channel/${id}`;
-  const isDmSelected = (id: string) => location.pathname === `${pathBase}/dm/${id}`;
+  // An App place's empty state over the main area (RailPlaceUnavailable): the conversation under it isn't what is
+  // on screen, so its row isn't selected, as nothing on the rail is.
+  const covered = useRailPlaceUnavailableOn(useServerStore((s) => s.current?.id));
+  const isChannelSelected = (id: string) => !covered && location.pathname === `${pathBase}/channel/${id}`;
+  const isDmSelected = (id: string) => !covered && location.pathname === `${pathBase}/dm/${id}`;
   const backToSettingsFromComputers = useCallback(() => {
     navigate(`${pathBase}/settings`);
   }, [navigate, pathBase]);
   // The computer open in the side panel, or on a phone its own page.
-  const isMachineSelected = (machineId: string) => isComputerOpen(machineId, {
+  const isMachineSelected = (machineId: string) => !covered && isComputerOpen(machineId, {
     pathname: location.pathname,
     pathBase,
     openComputerId,
@@ -73,6 +76,7 @@ export function useSidebarRoute(mobileInline: boolean | undefined, data: Sidebar
   // to Account (SettingsRoute renders Account content there), so Account
   // stays highlighted.
   const settingsTabFromPath: string | null = (() => {
+    if (covered) return null;
     if (location.pathname.replace(/\/$/, "") === `${pathBase}/raftbench`) return "raftbench";
     if (isComputersRoute) return "computers";
     if (isReleaseNotesRoute) return "release-notes";
@@ -121,6 +125,16 @@ export function useSidebarRoute(mobileInline: boolean | undefined, data: Sidebar
                 : undefined,
               onClick: () => navigate(`${pathBase}/settings/server-notifications`),
             },
+            // What the member gave Apps here: the accounts they connected and their own link
+            // previews. A guest too, who sees only the link previews.
+            ...(canViewAppAuthorizations(currentRole)
+              ? [{
+                id: "authorized-accounts",
+                label: formatMessage({ id: "settings.tabs.appAuthorizations" }),
+                icon: <SidebarItemIcon><KeyRound /></SidebarItemIcon>,
+                onClick: () => navigate(`${pathBase}/settings/${settingsRouteSlugForTab("authorized-accounts")}`),
+              }]
+              : []),
           ],
         }] : []),
         {
@@ -139,12 +153,8 @@ export function useSidebarRoute(mobileInline: boolean | undefined, data: Sidebar
             ...(slackBridgeEnabled
               ? [{ id: "im-bridges", label: formatMessage({ id: "settings.tabs.imBridges" }), icon: <SidebarItemIcon><ArrowLeftRight /></SidebarItemIcon>, onClick: () => navigate(`${pathBase}/settings/im-bridges`) }]
               : []),
-            ...(canViewApplicationsSettings && currentRole === "guest"
-              // The server's Apps have their own page, the Rail's Apps (#proj-apps
-              // task #22), and are not in Settings. A guest has no Apps page:
-              // their Apps here holds only their own link previews.
-              ? [{ id: "integrations", label: formatMessage({ id: "settings.tabs.integrations" }), icon: <SidebarItemIcon><AppWindow /></SidebarItemIcon>, onClick: () => navigate(`${pathBase}/settings/applications`) }]
-              : []),
+            // The server's Apps have their own page, the Rail's Apps (#proj-apps task #22), and are
+            // not in Settings. A guest's own link previews are in App authorizations.
             ...(labsUiEnabled
               ? [{ id: "labs", label: formatMessage({ id: "settings.tabs.labs" }), icon: <SidebarItemIcon><FlaskConical /></SidebarItemIcon>, onClick: () => navigate(`${pathBase}/settings/labs`) }]
               : []),
@@ -166,7 +176,6 @@ export function useSidebarRoute(mobileInline: boolean | undefined, data: Sidebar
       ]
     : [], [
     canViewAdministrationSettings,
-    canViewApplicationsSettings,
     canViewBillingSettings,
     currentRole,
     formatMessage,

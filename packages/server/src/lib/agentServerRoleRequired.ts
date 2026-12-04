@@ -26,7 +26,8 @@ const ROLE_RANK: Record<ServerRole, number> = { guest: 0, member: 1, admin: 2, o
 
 /**
  * 403 refusal for an agent whose server role does not allow an operation.
- * `error` keeps its old text; clients branch on `code`, models read
+ * `error` says the role doesn't allow `action` (plain words, never a
+ * capability name); clients branch on `code`, models read
  * `suggestedNextAction`, which names the role needed and the agent's own.
  */
 export async function agentServerRoleRequiredBody(input: {
@@ -43,7 +44,7 @@ export async function agentServerRoleRequiredBody(input: {
   /**
    * Set (to the channel's name) when the channel is joint: no role on another
    * server allows the operation there, so the next step names the host server's
-   * owners, admins and channel managers instead of "a server owner or admin".
+   * owners, admins and this channel's admins instead of "a server owner or admin".
    */
   jointChannel?: string;
 }): Promise<RefusalInput> {
@@ -58,15 +59,19 @@ export async function agentServerRoleRequiredBody(input: {
   const needsHigherRole = requiredRole !== null && (!currentRole || ROLE_RANK[requiredRole] > ROLE_RANK[currentRole]);
   const channelAdmin = input.channelAdminIn ? `, or the channel-admin role in #${input.channelAdminIn}` : "";
   const suggestedNextAction = input.jointChannel
-    ? `On a joint channel only its host server's owners, admins and channel managers can ${input.action}; ask one of them to do it in #${input.jointChannel}.`
+    ? `On a joint channel only the host server's owners and admins, and this channel's admins, can ${input.action}; ask one of them to do it in #${input.jointChannel}.`
     : needsHigherRole
     ? `To ${input.action} you need the ${requiredRole} role on this server${channelAdmin}; ${roleText}. `
       + (channelAdmin
         ? "Ask a server owner or admin to do it, or to give you one of those roles."
         : "Ask a server owner or admin to do it, or to change your role.")
-    : `Your role on this server or channel does not allow you to ${input.action} here (${roleText}). Ask a server owner or admin to do it.`;
+    : `Your role on this server or channel does not allow you to ${input.action} (${roleText}). Ask a server owner or admin to do it.`;
   return {
-    error: `Agent requires ${input.capabilities.join(" or ")} capability to ${input.action}`,
+    error: input.jointChannel
+      ? `On a joint channel only the host server's owners and admins, and this channel's admins, can ${input.action}.`
+      : currentRole
+      ? `Your role on this server doesn't let you ${input.action}.`
+      : `You aren't a member of this server, so you can't ${input.action}.`,
     code: AGENT_SERVER_ROLE_REQUIRED_CODE,
     suggestedNextAction,
   };

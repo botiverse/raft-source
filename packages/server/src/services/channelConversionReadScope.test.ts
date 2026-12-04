@@ -92,7 +92,8 @@ dbTest("message history consumes resolved ids as an indexable predicate", async 
   // The page and its coverage bounds are one statement; the page and each
   // bound read the channel through the equality predicate.
   assert.equal(coverageSql.length, 1);
-  assert.equal(coverageSql[0]!.match(/where "messages"\."channel_id" = \$\d+/g)?.length, 3);
+  // (A person's history: each also leaves out agents-only kinds.)
+  assert.equal(coverageSql[0]!.match(/where \("messages"\."channel_id" = \$\d+ and \("messages"\."system_subtype" IS NULL/g)?.length, 3);
   // Each bound is a plain max() subquery (one backward index probe); a max()
   // with a FILTER clause would read the channel's whole index.
   assert.equal(coverageSql[0]!.match(/\(select max\("seq"\) from "messages" where/g)?.length, 2);
@@ -134,15 +135,16 @@ dbTest("message context previous/next consume resolved ids as an indexable predi
   });
 
   assert.equal(aroundLimit1?.targetMessageId, target.id);
+  // (By default the around read leaves out agents-only kinds.)
   assert.deepEqual(aroundLimit1?.messages.map((row) => row.id), [target.id]);
   assert.match(
     previousSql,
-    /where \("messages"\."channel_id" = \$1 and "messages"\."seq" < \$2\) order by "messages"\."seq" desc limit \$3/,
+    /where \("messages"\."channel_id" = \$1 and "messages"\."seq" < \$2 and \("messages"\."system_subtype" IS NULL OR [^)]*\)\)\) order by "messages"\."seq" desc limit \$\d+/,
   );
   assert.doesNotMatch(previousSql, /channel_id" IN \( SELECT/);
   assert.match(
     nextSql,
-    /where \("messages"\."channel_id" = \$1 and "messages"\."seq" > \$2\) order by "messages"\."seq" limit \$3/,
+    /where \("messages"\."channel_id" = \$1 and "messages"\."seq" > \$2 and \("messages"\."system_subtype" IS NULL OR [^)]*\)\)\) order by "messages"\."seq" limit \$\d+/,
   );
   assert.doesNotMatch(nextSql, /channel_id" IN \( SELECT/);
 

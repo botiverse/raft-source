@@ -6,8 +6,7 @@
 // NO KEY UPDATE) -> SG's earlier copy -> servers H, SG (FOR SHARE, id order)
 // -> G's member row on H (FOR UPDATE) -> G's on SG (FOR KEY SHARE) ->
 // membership flags -> every J (sorted, the seat removal's and the
-// connection's together); external_channels_v1's share lock is the last
-// (revalidateUnderLocks).
+// connection's together).
 //
 // Each competitor runs both ways round: paused inside the self_connect (its
 // member rows held, or every J held) while the competitor starts, and the
@@ -29,10 +28,9 @@ import { channelExternalInvites, computers, jointChannelMembers, jointChannelSer
 import { openTestApp } from "../test/integration/app";
 import { createSeed } from "../test/integration/seed";
 import { installRisingWaveReadReferences } from "../test/risingWaveReadReference";
-import { skipJointRealPg, withJointRealPgDatabase } from "../test/jointRealPgDatabase";
+import { createJointRealPgClient, skipJointRealPg, withJointRealPgDatabase } from "../test/jointRealPgDatabase";
 import { installQueryPauseHook, pauseQuery, uninstallQueryPauseHook } from "../test/pgQueryPause";
 import { setJointFlags } from "../test/jointSourceExitScenario";
-import { enableExternalChannelsFlag } from "../test/externalInviteFixture";
 import { seedBoundGuest } from "../test/guestFixture";
 import { acceptJointChannelInvite, addHuman, createJointChannel, getChannel } from "./channelService";
 import { attachComputer } from "./computerCredentialService";
@@ -133,7 +131,6 @@ async function seedWorld(db: Database, label: string, options: { secondJoint?: b
     await addHuman(other.pLocal, g.id);
     await addHuman(other.pLocal, y.id);
   }
-  await enableExternalChannelsFlag(h.id);
   // G accepted an emailed invite as a Guest of H's copy (the real path), so its retry is a real competitor.
   const token = randomBytes(32).toString("hex");
   await db.insert(channelExternalInvites).values({ channelId: main.hLocal, hostServerId: h.id, email: g.email.toLowerCase(),
@@ -249,7 +246,7 @@ test.skipIf(skipJointRealPg)("against the host promoting the Guest: either order
     assert.equal((await state(db, w)).seat, null, "the seat ended first; the promotion found no member");
 
     const w2 = await seedWorld(db, "mc-promote-b");
-    const promoter = new pg.Client({ connectionString: url, application_name: "mc-promoter" });
+    const promoter = createJointRealPgClient({ connectionString: url, application_name: "mc-promoter" }, "mc-promoter");
     await promoter.connect();
     try {
       // The promotion's own order (servers FOR UPDATE, then the member row), held open.

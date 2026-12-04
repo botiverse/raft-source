@@ -119,8 +119,7 @@ export function AppearanceSection({ publicSurface = false }: { publicSurface?: b
           title alone, in two groups by topic, 12px apart (cindyz, 2026-11-10,
           #proj-raft-ui:4ae1a74e): the message font size and the preview it changes, then the
           switches for what the app shows. The preview belongs to the font size (ListRow ›
-          attached: no hairline between them). Where they are stored is said once, under the
-          groups, not on each row. */}
+          attached: no hairline between them). */}
       <div className="stack-y-3" data-testid="appearance-settings">
         <ListRowGroup className="@container" data-testid="appearance-font-size-group">
           <ListRow id="message-font-size" variant="plain" interactive={false} className="@max-lg:flex-wrap">
@@ -210,9 +209,6 @@ export function AppearanceSection({ publicSurface = false }: { publicSurface?: b
           </ListRow>
           <HowWebLinksOpenSetting />
         </ListRowGroup>
-        <p className="px-4 text-footnote text-foreground-hint" data-testid="appearance-saved-on-device">
-          {formatMessage({ id: "settings.appearance.savedOnDevice" })}
-        </p>
       </div>
         <ComposerSendKeySetting />
         <AssistantOtterSettingsSection />

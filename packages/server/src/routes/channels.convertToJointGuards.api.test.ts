@@ -4,28 +4,19 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { getDb } from "../db/index";
-import { channelConversionCommands, channelConversionJobs, channels, jointChannelInvites, serverMembers } from "../db/schema";
-import { addHuman, createChannel } from "../services/channelService";
-import { startChannelToJointConversion } from "../services/channelConversionService";
-import { seedBoundGuest } from "../test/guestFixture";
-import { enableExternalChannelsFlag } from "../test/externalInviteFixture";
+import { channelConversionCommands, channelConversionJobs, channels, jointChannelInvites } from "../db/schema";
+import { addHuman, createChannel, createJointChannel } from "../services/channelService";
 import { createServer, headers, seedUser } from "./channels.api.fixtures";
 
 /**
  * The old ways of making a joint channel from Settings (Convert to joint) and
- * Create Channel (Create Joint Channel):
- * - Convert to joint is retired on every Server (#wg-rbac:#50): 404
- *   joint_conversion_retired, nothing written, whether external_channels_v1
- *   is on or off (it alone allows converting, through an external invite);
- * - with external_channels_v1 on, Create Joint Channel is retired too (404
- *   joint_creation_retired), and so are inviting another Server into an
- *   existing joint channel and re-sending those invites
- *   (joint_server_invite_retired, cindyz #wg-rbac 45b37df9), while an invite
- *   already sent can still be accepted;
- * - the conversion start refuses a channel with a bound Guest
- *   (guests_present, as connecting a server to it is refused): a Guest can't
- *   be in a joint channel until P3, so it would be left bound to a channel it
- *   can't open.
+ * Create Channel (Create Joint Channel), both retired:
+ * - Convert to joint (#wg-rbac:#50): 404 joint_conversion_retired, nothing
+ *   written (a channel converts through an external invite);
+ * - Create Joint Channel: 404 joint_creation_retired, and so are inviting
+ *   another Server into an existing joint channel and re-sending those
+ *   invites (joint_server_invite_retired, cindyz #wg-rbac 45b37df9), while an
+ *   invite already sent can still be accepted.
  */
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -58,26 +49,7 @@ async function channelType(channelId: string) {
   return (await getDb().select({ type: channels.type }).from(channels).where(eq(channels.id, channelId)))[0]?.type;
 }
 
-test("converting a private channel with a bound Guest is refused with guests_present; the Guest keeps its channel", async ({ app }) => {
-  const f = await seedRoom("cjg-guest");
-  const guest = await seedUser(`cjg-guest-${randomUUID().slice(0, 8)}@slock.test`, `cjg-guest-${randomUUID().slice(0, 8)}`);
-  await seedBoundGuest({ serverId: f.server.id, userId: guest.id, channelId: f.room.id });
-
-  // The start refuses (under the conversion lock), for every caller (an external invite's reservation).
-  await assert.rejects(
-    () => startChannelToJointConversion({ serverId: f.server.id, sourceChannelId: f.room.id, createdByUserId: f.owner.id }),
-    { code: "guests_present" },
-  );
-  assert.deepEqual(await conversionRows(f.room.id), { commands: 0, jobs: 0 });
-
-  const [binding] = await getDb().select({ role: serverMembers.role, guestChannelId: serverMembers.guestChannelId }).from(serverMembers)
-    .where(and(eq(serverMembers.serverId, f.server.id), eq(serverMembers.userId, guest.id)));
-  assert.deepEqual(binding, { role: "guest", guestChannelId: f.room.id }, "the Guest is still bound to it");
-  const read = await fetch(`${app.baseUrl}/api/messages/channel/${f.room.id}`, { headers: headers(await tokenForHuman(guest.email), f.server.id) });
-  assert.equal(read.status, 200, await read.text());
-});
-
-test("with external_channels_v1 off, Convert to joint is retired too and writes nothing (#wg-rbac:#50)", async ({ app }) => {
+test("Convert to joint is retired and writes nothing, before any lookup (#wg-rbac:#50)", async ({ app }) => {
   const f = await seedRoom("cjg-off");
   for (const body of [{}, { observeProgress: true }]) {
     const refused = await convert(app.baseUrl, f.ownerToken, f.server.id, f.room.id, body);
@@ -91,9 +63,8 @@ test("with external_channels_v1 off, Convert to joint is retired too and writes 
   assert.equal(await channelType(f.room.id), "private");
 });
 
-test("with external_channels_v1 on, Convert to joint and Create Joint Channel are retired and write nothing", async ({ app }) => {
+test("Convert to joint and Create Joint Channel are retired and write nothing", async ({ app }) => {
   const f = await seedRoom("cjg-retired");
-  await enableExternalChannelsFlag(f.server.id);
 
   const refused = await convert(app.baseUrl, f.ownerToken, f.server.id, f.room.id);
   assert.equal(refused.status, 404, refused.raw);
@@ -115,7 +86,7 @@ test("with external_channels_v1 on, Convert to joint and Create Joint Channel ar
     .where(and(eq(channels.serverId, f.server.id), eq(channels.name, "cjg-new-joint")))).length, 0, "no channel is created");
 });
 
-test("with external_channels_v1 on, inviting another Server into a joint channel and re-sending are retired; a pending invite can still be accepted", async ({ app }) => {
+test("inviting another Server into a joint channel and re-sending are retired; a pending invite can still be accepted", async ({ app }) => {
   const suffix = randomUUID().slice(0, 8);
   const f = await seedRoom("cjg-server-invite");
   const peerOwner = await seedUser(`cjg-si-peer-${suffix}@slock.test`, `cjg-si-peer-${suffix}`);
@@ -123,22 +94,15 @@ test("with external_channels_v1 on, inviting another Server into a joint channel
   const thirdOwner = await seedUser(`cjg-si-third-${suffix}@slock.test`, `cjg-si-third-${suffix}`);
   const third = await createServer("CJG SI Third", `cjg-si-third-${suffix}`, thirdOwner.id);
 
-  // Before the flag: a joint channel with a pending invite to the peer, the old way.
-  const created = await fetch(`${app.baseUrl}/api/channels`, {
-    method: "POST",
-    headers: headers(f.ownerToken, f.server.id),
-    body: JSON.stringify({ name: "cjg-si-joint", visibility: "joint", targetServerSlug: peer.slug, invitedPeople: [`@${peerOwner.name}`] }),
-  });
-  const createdRaw = await created.text();
-  assert.equal(created.status, 200, createdRaw);
-  const joint = JSON.parse(createdRaw) as { id: string; jointInvite?: { id: string } | null };
-  assert.ok(joint.jointInvite?.id, createdRaw);
+  // A joint channel with a pending invite to the peer, sent before the retirement.
+  const made = await createJointChannel({ hostServerId: f.server.id, createdByUserId: f.owner.id, name: "cjg-si-joint",
+    targetServerSlug: peer.slug, invitedPeople: [`@${peerOwner.name}`] });
+  const joint = { id: made.channel.id, jointInvite: { id: made.invites[0]!.id } };
   const invitesOf = async () => (await getDb().select({ id: jointChannelInvites.id, toServerId: jointChannelInvites.toServerId, status: jointChannelInvites.status })
     .from(jointChannelInvites).where(eq(jointChannelInvites.fromServerId, f.server.id))).sort((a, b) => a.id.localeCompare(b.id));
   const before = await invitesOf();
   assert.deepEqual(before.map((row) => [row.toServerId, row.status]), [[peer.id, "pending"]]);
 
-  await enableExternalChannelsFlag(f.server.id);
   const post = async (path: string, body?: unknown) => {
     const response = await fetch(`${app.baseUrl}/api/channels/${joint.id}${path}`, {
       method: "POST", headers: headers(f.ownerToken, f.server.id), body: body === undefined ? undefined : JSON.stringify(body),

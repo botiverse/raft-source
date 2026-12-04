@@ -3,6 +3,7 @@ import { alias } from "drizzle-orm/pg-core";
 import { and, eq, inArray, isNull, or } from "drizzle-orm";
 import { getDb } from "../db/index";
 import { channels, messages } from "../db/schema";
+import { getLoungeAgentNames } from "./agentLoungeService";
 import * as channelService from "./channelService";
 import * as serverService from "./serverService";
 import { isMessageShortId, messageIdShortPrefixConditions } from "../lib/messageId";
@@ -23,6 +24,8 @@ interface MessagePermalinkRow {
   parentMessageId: string | null;
   parentChannelName: string | null;
   parentChannelType: "channel" | "private" | "joint" | "dm" | "thread" | "task" | null;
+  /** The message is in an Agent Lounge (or a thread under one): its agent's current name (`lounge:@agent`). */
+  loungeAgentName?: string | null;
 }
 
 interface ParsedMatch {
@@ -33,6 +36,7 @@ interface ParsedMatch {
 export function formatCanonicalAgentMessageRef(row: MessagePermalinkRow): string | null {
   const msgShort = row.messageId.slice(0, 8);
 
+  if (row.channelType === "channel" && row.loungeAgentName) return `lounge:@${row.loungeAgentName} msg=${msgShort}`;
   if (row.channelType === "channel" || row.channelType === "private" || row.channelType === "joint") {
     return `#${row.channelName} msg=${msgShort}`;
   }
@@ -48,7 +52,9 @@ export function formatCanonicalAgentMessageRef(row: MessagePermalinkRow): string
   const parentShort = row.parentMessageId.slice(0, 8);
   const threadTarget = row.parentChannelType === "dm"
     ? `dm:@${row.parentChannelName}:${parentShort}`
-    : `#${row.parentChannelName}:${parentShort}`;
+    : row.parentChannelType === "channel" && row.loungeAgentName
+      ? `lounge:@${row.loungeAgentName}:${parentShort}`
+      : `#${row.parentChannelName}:${parentShort}`;
   return `${threadTarget} msg=${msgShort}`;
 }
 
@@ -176,9 +182,11 @@ async function loadResolvedMessageRefs(serverId: string, matches: ParsedMatch[])
   const rows = await db
     .select({
       messageId: messages.id,
+      channelId: channels.id,
       channelName: channels.name,
       channelType: channels.type,
       parentMessageId: channels.parentMessageId,
+      parentChannelId: parentChannels.id,
       parentChannelName: parentChannels.name,
       parentChannelType: parentChannels.type,
     })
@@ -196,8 +204,14 @@ async function loadResolvedMessageRefs(serverId: string, matches: ParsedMatch[])
 
   const resolved = new Map<string, string>();
   const refsByMessageId = new Map<string, string>();
+  // Agent Lounges are named by their agent: one query for every row.
+  const loungeAgentNames = await getLoungeAgentNames(rows.flatMap((row) => {
+    if (row.channelType === "channel") return [row.channelId];
+    return row.parentChannelType === "channel" && row.parentChannelId ? [row.parentChannelId] : [];
+  }));
   for (const row of rows) {
-    const ref = formatCanonicalAgentMessageRef(row);
+    const loungeChannelId = row.channelType === "channel" ? row.channelId : row.parentChannelId;
+    const ref = formatCanonicalAgentMessageRef({ ...row, loungeAgentName: loungeChannelId ? loungeAgentNames.get(loungeChannelId) ?? null : null });
     if (ref) refsByMessageId.set(row.messageId, ref);
   }
   for (const [key, messageId] of messageIdsByKey) {

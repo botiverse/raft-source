@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useRef } from "react";
 import type { KeyboardEvent, RefObject } from "react";
 import { useIntl } from "react-intl";
-import { Field, FieldDescription, FieldError, FieldLabel, Input } from "@botiverse/raft-ui";
+import { Field, FieldDescription, FieldError, FieldLabel, Input, helperText } from "@botiverse/raft-ui";
 import type { MessageCardForm, MessageCardFormField } from "@botiverse/raft-shared";
 import { isImeComposing } from "../../features/shortcuts/match";
 import { linkCardFormFieldMax, linkCardSecretInsertFits } from "./linkCardForm";
@@ -130,7 +130,7 @@ function FormField({ field, app, problem, inputs, disabled, onSubmit, onTooLong 
       )}
       {secret ? (
         <FieldDescription data-link-card-form-secret-notice="">
-          {formatMessage({ id: "message.appLink.action.form.secretNotice" }, { app })}
+          {helperText(formatMessage({ id: "message.appLink.action.form.secretNotice" }, { app }), { why: "audience", about: "secret field" })}
         </FieldDescription>
       ) : null}
       {error ? <FieldError match>{error}</FieldError> : null}

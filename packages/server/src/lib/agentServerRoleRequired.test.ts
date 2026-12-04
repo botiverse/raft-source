@@ -14,14 +14,14 @@ describe("agentServerRoleRequiredBody", () => {
       serverId: "s1",
       agentId: "a1",
       capabilities: ["editServerSettings"],
-      action: "edit the server profile",
+      action: "change this server's profile",
     });
     expect(getActorServerRoleInServer).toHaveBeenCalledWith("s1", "agent", "a1");
     expect(body).toEqual({
-      error: "Agent requires editServerSettings capability to edit the server profile",
+      error: "Your role on this server doesn't let you change this server's profile.",
       code: AGENT_SERVER_ROLE_REQUIRED_CODE,
       suggestedNextAction:
-        "To edit the server profile you need the admin role on this server; your role is member. Ask a server owner or admin to do it, or to change your role.",
+        "To change this server's profile you need the admin role on this server; your role is member. Ask a server owner or admin to do it, or to change your role.",
     });
   });
 
@@ -31,10 +31,10 @@ describe("agentServerRoleRequiredBody", () => {
       serverId: "s1",
       agentId: "a1",
       capabilities: ["editChannelMetadata", "createPublicChannels"],
-      action: "update channels",
+      action: "change this channel",
     });
     expect(body.suggestedNextAction).toBe(
-      "To update channels you need the member role on this server; your role is guest. Ask a server owner or admin to do it, or to change your role.",
+      "To change this channel you need the member role on this server; your role is guest. Ask a server owner or admin to do it, or to change your role.",
     );
   });
 
@@ -45,11 +45,12 @@ describe("agentServerRoleRequiredBody", () => {
       serverId: "s1",
       agentId: "a1",
       capabilities: ["addChannelMembers"],
-      action: "add channel members",
+      action: "add members to this channel",
     });
     expect(body.suggestedNextAction).toBe(
-      "Your role on this server or channel does not allow you to add channel members here (your role is member). Ask a server owner or admin to do it.",
+      "Your role on this server or channel does not allow you to add members to this channel (your role is member). Ask a server owner or admin to do it.",
     );
+    expect(body.error).toBe("Your role on this server doesn't let you add members to this channel.");
   });
 
   it("says so when the agent is not a server member", async () => {
@@ -60,6 +61,7 @@ describe("agentServerRoleRequiredBody", () => {
       capabilities: ["createPublicChannels"],
       action: "create channels",
     });
+    expect(body.error).toBe("You aren't a member of this server, so you can't create channels.");
     expect(body.suggestedNextAction).toContain("you are not a member of this server");
   });
 
@@ -72,12 +74,13 @@ describe("agentServerRoleRequiredBody", () => {
         serverId: "s1",
         agentId: "a1",
         capabilities: ["archiveChannels"],
-        action: "archive channels",
+        action: "archive this channel",
         jointChannel: "shared-ops",
       });
       expect(body.code).toBe(AGENT_SERVER_ROLE_REQUIRED_CODE);
+      expect(body.error).toBe("On a joint channel only the host server's owners and admins, and this channel's admins, can archive this channel.");
       expect(body.suggestedNextAction).toBe(
-        "On a joint channel only its host server's owners, admins and channel managers can archive channels; ask one of them to do it in #shared-ops.",
+        "On a joint channel only the host server's owners and admins, and this channel's admins, can archive this channel; ask one of them to do it in #shared-ops.",
       );
     }
   });

@@ -68,9 +68,11 @@ Phase 0 does not auto-migrate data. When `SLOCK_HOME` points away from `$HOME/.s
 Use separate roots for prod/staging/play when you need separate app-level user-data roots so credentials, daemon internals, logs, traces, workspaces, and caches do not mix:
 
 ```bash
-SLOCK_HOME="$HOME/.slock-prod" slock-daemon --server-url https://api.slock.ai --api-key "$PROD_MACHINE_KEY"
-SLOCK_HOME="$HOME/.slock-staging" slock-daemon --server-url https://staging-api.slock.ai --api-key "$STAGING_MACHINE_KEY"
+SLOCK_HOME="$HOME/.slock-prod" raft-computer attach <server-slug> --server-url https://api.raft.build
+SLOCK_HOME="$HOME/.slock-staging" raft-computer attach <server-slug> --server-url "$STAGING_SERVER_URL"
 ```
+
+The standalone `slock-daemon` is retired, and `api.slock.ai` is the old address: use `https://api.raft.build`.
 
 Optional shell aliases:
 

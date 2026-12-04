@@ -1,10 +1,15 @@
+import { forgetChannelMuteHintState } from "./channelMuteHintState";
+import {
+  forgetAgentChannelUnmuteWindows,
+  pruneAgentChannelUnmuteWindowsThrough,
+  recordAgentChannelUnmuteWindow,
+} from "./channelUnmuteWindow";
 import { markAgentProgress } from "./agentProgressMarks";
 import { readSlackBotMentionAuthority } from "./slackBotMentionAuthority";
-import { acquireFeatureFlagReadLock, evaluateFeatureFlag } from "./featureFlagService";
-import { getComputedJointHumanPublicRowsForScopes, getComputedJointHumanPublicRows, getJointHumanDeliveryRows, resolveJointHumanEntrySql } from "./jointHumanMembershipAccess";
+import { getComputedJointHumanPublicRowsForScopes, getComputedJointHumanPublicRows, getJointHumanDeliveryRows, jointEntryIdentitySql, jointHumanCurrentSourceSql, resolveJointHumanEntrySql } from "./jointHumanMembershipAccess";
 import { assertJointReconnectReady } from "./jointMembershipDeparture";
 import { filterJointActiveEntries, filterJointHostSidesEmpty, filterJointPendingRemovalEntries, jointMembershipRemovalPendingSql } from "./jointHumanMembershipAccess";
-import { channelActorHasCapability, jointAuthorityManagesChannel, resolveChannelActorContext, lockComputedJointActor, resolveChannelActorContextsMany, type ChannelActorContext } from "../lib/channelActorPermissions";
+import { channelActorHasCapability, JointChannelAccessChangedError, jointAuthorityManagesChannel, jointRemovesAnyMember, resolveChannelActorContext, lockComputedJointActor, managedBotCanUseJointEntry, resolveChannelActorContextsMany, type ChannelActorContext } from "../lib/channelActorPermissions";
 import { channelRemovalAudit, isJointMember, jointOfLocalChannel, recordChannelMembershipsEnded, removalActorContext, removalActorUserId, type ChannelRemovalActor } from "./channelMembershipAudit";
 import { jointConversationFamilySql, resolveJointHumanMembershipScopes, filterJointHumanMemberEntries } from "./jointHumanMembershipAccess";
 import { assertJointUsersLocked, JointActorUnavailableError, lockJointActorFirst, lockJointHumanAdmissionSource, lockJointUsersFirst, lockJointHumanMembershipChannel, prepareJointHumanMembershipMirror, withJointUsersGuessed } from "./jointHumanMembershipMirror";
@@ -52,25 +57,25 @@ import { getActivityReadSourceOverride } from "./activityReadSource";
 import {
   listSlackPairHeadsForHealth, SLACK_PAIR_HEAD_BATCH_SIZE, slackPairOutboundHold, type SlackPairOutboundHold,
 } from "./slackBridgePairQueue";
-import { agentLounges, agentMigrationReceiptChannels, agentPrivateSurfaces, channelLastPosts, channelLastPostsBackfill, channels, channelAgents, channelHumans, dmChannelIdentities, agents, users, serverMembers, messages, userChannelReadCursors, userChannelInboxStates, userChannelDisplayPrefs, inboxTargetMuteStates, inboxSuppressionStates, agentChannelReadCursors, servers, threadFollows, agentActivityEvents, tasks, taskEvents, jointChannels, jointChannelServers, jointChannelInvites, readMutationAuthorities, channelMembershipRoleEvents, serverAgentMembers, externalMessageAuthorFacts, externalProjectionAvatarArtifacts, externalActorProjections, externalAddressabilityProjections, externalAppInstalls, externalAppRegistrations, externalChannelBindings, channelExternalInvites } from "../db/schema";
+import { agentLounges, agentMigrationReceiptChannels, agentPrivateSurfaces, channelLastPosts, channelNameHistory, channelLastPostsBackfill, channels, channelAgents, channelHumans, dmChannelIdentities, agents, users, serverMembers, messages, userChannelReadCursors, userChannelInboxStates, userChannelDisplayPrefs, inboxTargetMuteStates, inboxSuppressionStates, agentChannelReadCursors, servers, threadFollows, agentActivityEvents, agentWorkerEvents, tasks, taskEvents, jointChannels, jointChannelServers, jointChannelInvites, readMutationAuthorities, channelMembershipRoleEvents, serverAgentMembers, externalMessageAuthorFacts, externalProjectionAvatarArtifacts, externalActorProjections, externalAddressabilityProjections, externalAppInstalls, externalAppRegistrations, externalChannelBindings, channelExternalInvites, messageMentions, inboxNotificationFacts } from "../db/schema";
 import { gt, gte, lt, not } from "drizzle-orm";
-import { AgentLoungeImmutableError, AgentLoungeOutsiderError, isAgentLoungeChannel, isLoungeOutsiderAgent, loungeSummariesForAgents, notAgentLoungeChannel } from "./agentLoungeService";
-import { acquireServerAdmissionLocks, acquireServerLock, getHistoryCutoff, getServerPlan, JOINT_HOST_LOCK_NAMESPACE, isChannelReadOnlyByBillingFeature, lockServerResourceInTransaction, withServerLock, withServerResourceLock } from "./planService";
+import { activeLegacyLoungeChannelId, AgentLoungeHumanMemberError, AgentLoungeImmutableError, AgentLoungeOutsiderError, cachedLoungeChannelIdsInServer, getLoungeAgentIds, getLoungeAgentName, getLoungeAgentNames, isAgentLoungeChannel, isLoungeOutsiderAgent, listListedLoungesInServer, loungeSummariesForAgents, notAgentLoungeChannel, resolveLoungeChannelIdByAgentName, withLoungeAgentIds, type AgentLoungeDmSummary } from "./agentLoungeService";
+import { acquireServerAdmissionLocks, acquireServerLock, getAgentHistoryCutoff, getHistoryCutoff, getServerPlan, JOINT_HOST_LOCK_NAMESPACE, isChannelReadOnlyByBillingFeature, lockServerResourceInTransaction, withServerLock, withServerResourceLock } from "./planService";
 import { HISTORY_PREVIEW_CHARS, historyLimitedPreview } from "./historyPreview";
-import { assertCanUnarchiveExternalChannel, assertJointParticipantCanConnect } from "./externalChannelLimitService";
+import { assertCanUnarchiveExternalChannel, assertJointHostCanConnect, assertJointParticipantCanConnect } from "./externalChannelLimitService";
 import { reconcileExternalFreezesForChannel, reconcileExternalFreezesForJointConnect, reconcileServerExternalFreeze, reconcileServerExternalFreezes } from "./externalChannelFreezeService";
-import { assertFreeHostCanConnectFirstServer, assertJointAdmission, type ReleasingGuest, freeServerIds, preflightFreeHostJointCapacity, reconcileJointOverLimit, reconcileJointOverLimitFor, refreshJointEntitlementsBeforeAdmission } from "./jointChannelLimitService";
-import { getJointLimitStatesForJoints, resolveParentJointId } from "./jointChannelLimitState";
+import { assertHostCanConnectFirstServer, assertJointAdmission, type ReleasingGuest, freeServerIds, preflightHostJointCapacity, refreshJointEntitlementsBeforeAdmission } from "./jointChannelLimitService";
+import { resolveParentJointId } from "./jointChannelLimitState";
 import { getExternalFreezeAtForChannels } from "./externalChannelFreezeState";
-import { DEPRECATED_GRAVATAR_HASH, asServerId, EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, MAX_JOINT_CHANNEL_SERVERS, PLAN_CONFIG, activityMuteSupportedFor, currentDate, currentTimeMs, formatInboxScopeCorruptionLine, getEffectiveLimits, makeInboxScopeReadFrontier, type AgentActivity, type InboxScopeCursorCorruption, type InboxScopeReadFrontier, type ServerId, type ServerPlan, type TraceAttributes, type TrajectoryEntry, CHANNEL_MANAGEMENT_CAPABILITIES, canAddChannelMembers, canGuestPostToChannel, canGuestReadChannel, channelSupportsRoles, getChannelAdminBasis, hasEffectiveChannelCapability, type ChannelRole, type ServerRole } from "@botiverse/raft-shared";
+import { AGENT_LOUNGE_SLUG_PREFIX, isAgentLoungeSlug, DEPRECATED_GRAVATAR_HASH, asServerId, MAX_JOINT_CHANNEL_SERVERS, PLAN_CONFIG, activityMuteSupportedFor, currentDate, currentTimeMs, formatInboxScopeCorruptionLine, getEffectiveLimits, makeInboxScopeReadFrontier, type AgentActivity, type InboxScopeCursorCorruption, type InboxScopeReadFrontier, type ServerId, type ServerPlan, type TraceAttributes, type TrajectoryEntry, CHANNEL_MANAGEMENT_CAPABILITIES, canAddChannelMembers, canGuestPostToChannel, canGuestReadChannel, channelSupportsRoles, getChannelAdminBasis, hasEffectiveChannelCapability, type ChannelRole, type ServerRole } from "@botiverse/raft-shared";
 import { actorRoleHasServerCapability } from "../lib/actorPermissions";
-import { RAFT_TASK_REF_SEPARATOR, formatDmPeerRef, formatRaftChannelTaskRef, isSubConversationType, parseDmPeerRef, type DmPeerKind, type MarkUnreadOutcome, type InboxBackend } from "@botiverse/raft-shared";
+import { RAFT_REF_USER_NAME_PATTERN, RAFT_TASK_REF_SEPARATOR, extractQuoteReplyPreviewText, formatDmPeerRef, formatRaftChannelTaskRef, isSubConversationType, parseDmPeerRef, type DmPeerKind, type MarkUnreadOutcome, type InboxBackend, type TaskWaitingOnYou } from "@botiverse/raft-shared";
 import { DmTargetResolutionError } from "./dmTargetResolutionError";
 import { untracedDbQuery, type DbQueryTracer } from "../tracing/dbQueryTrace";
-import { MESSAGE_SHORT_ID_RE, uuidShortIdRange } from "../lib/messageId";
+import { MESSAGE_SHORT_ID_RE, UUID_RE as UUID_SHAPE_RE, uuidShortIdRange } from "../lib/messageId";
 import { createConcurrencyLimiter } from "../lib/mapWithConcurrency";
 import { sqlUuidOrNull } from "../db/sqlUuid";
-import { addTraceEvent, errorClassOf } from "../tracing/semanticTrace";
+import { addTraceEvent, errorClassOf, withTraceChildSpan } from "../tracing/semanticTrace";
 import { queryFailureReason, queryFailureTraceAttrs } from "../tracing/queryTrace";
 import {
   risingWaveInboxFailureAttrs,
@@ -94,7 +99,9 @@ import {
   type ReadMutationAck,
 } from "./readMutationSequencer";
 import { isActivityPromotionSuppressedByMute } from "./inboxMutePolicy";
-import { inboxPersonalMentionSql, inboxRowMessageCountsUnreadSql, taskConversationUnreadMessageSql } from "./inboxUnreadEligibility";
+import { INBOX_NOISE_SYSTEM_SUBTYPES, inboxPersonalMentionSql, inboxRowMessageCountsUnreadSql, messageCountsAsUnreadActivitySql, chatRowPeopleMovingMessageSql, peopleActivityMessageSql, peopleRowMovingMessageSql, taskConversationUnreadMessageSql, taskRowPeopleActivityMessageSql } from "./inboxUnreadEligibility";
+import { messageVisibleToPeopleSql } from "./systemMessageBornReadRegistry";
+import { peopleActivityRowsEnabled } from "./peopleActivityRows";
 import {
   clearChannelDoneSuppression,
   clearFollowedThreadSuppressionForAll,
@@ -123,10 +130,14 @@ import {
   listInstalledApps as listInstalledRapApps,
 } from "./rapRegistryStore";
 import { withChannelWriterFence, assertChannelWritableInTransaction } from "./channelConversionFenceService";
+import { conversionRevokedScopeByServer, conversionRevokedScopeIds } from "./conversionRevokedScope";
+import { RefusalError } from "../lib/refusal";
 import { onlineMoveCanonicalForRootSql, onlineMoveOtherChannelSql, onlineMoveSourceForChannelSql, type OnlineMovePair } from "./channelConversionReadScope";
 import { announceJointInvitesChanged, announceJointInvitesForJoints, coalesceListChanges } from "./listChangedRealtime";
 import { ActionCardConversionFrozenError, assertActionCardWritableInTransaction } from "./actionCardConversionService";
 import { truncateThreadReplyPreview } from "./threadReplyPreview";
+import { taskWaitingForReader, type TaskWaitingRowRef } from "./taskWaitingOnYou";
+import { AGENT_INBOX_WAITING_SCAN_MAX, bestEffortAgentInboxWaiting, isAgentInboxDmRow, orderAgentInboxWaitingRows, readAgentInboxWaiting, type AgentInboxWaiting } from "./agentInboxWaiting";
 
 interface ChannelServiceOptions {
   executor?: DatabaseExecutor;
@@ -189,13 +200,6 @@ export type JointChannelMetadata = {
   jointPeerStatus?: "pending" | "active" | null;
   jointServers?: JointServerMetadata[];
   jointPendingInvites?: JointPendingInviteMetadata[];
-  jointBillingLocked?: boolean | null;
-  /**
-   * Contract v0.3 §18.8: set while the parent joint is over its free-server
-   * cap. Before this time the joint is in its grace period; at or after it the
-   * joint is read-only (`jointBillingLocked`). Null when within the cap.
-   */
-  jointOverLimitGraceEndsAt?: string | null;
   /**
    * The viewing server's external channel freeze, on its external channels
    * (ordinary ones too): from this time its side of the channel is
@@ -537,6 +541,9 @@ async function createChannelWithExecutor(
   if (name === SYSTEM_ALL_CHANNEL_KEY) {
     throw new Error('Channel name "all" is reserved');
   }
+  if (isAgentLoungeSlug(name)) {
+    throw new Error(`Channel names starting with "${AGENT_LOUNGE_SLUG_PREFIX}" are reserved`);
+  }
 
   // Check plan quota. Joint projections are intentionally not counted against
   // ordinary public/private channel quota; they are invite-mediated shared
@@ -570,6 +577,8 @@ async function createChannelWithExecutor(
     }
     throw new ChannelNameTakenError(name);
   }
+  // A lounge's pre-slug name stays its own (agents and old daemons reply to it).
+  if (await activeLegacyLoungeChannelId(serverId, name, executor)) throw new ChannelNameTakenError(name);
 
   const [channel] = await executor.insert(channels).values({
     serverId,
@@ -709,7 +718,7 @@ async function createJointChannelUncoalesced(input: CreateJointChannelInput) {
   // A joint nobody has joined yet does not use the free host's slot, so
   // creating is not capped; the invites it sends are. Answer now rather than
   // when an invitee accepts (that accept is the authoritative check).
-  await preflightFreeHostJointCapacity(input.hostServerId, now, { audience: "host" });
+  await preflightHostJointCapacity(input.hostServerId, now, { audience: "host" });
 
   // The users rows this creation names (the creator, the initial members, the
   // invitees), first (lockJointUsersFirst), before the host's lock and every
@@ -990,7 +999,7 @@ async function inviteServerToJointChannelUncoalesced(input: InviteServerToJointC
     if (preJoint) {
       // Only the host's own admin is told the host's plan (#wg-rbac:#61). Another
       // server inviting means one has joined, which the preflight skips: never refused today.
-      await preflightFreeHostJointCapacity(preJoint.hostServerId, now, {
+      await preflightHostJointCapacity(preJoint.hostServerId, now, {
         audience: preJoint.hostServerId === input.fromServerId ? "host" : "outsider",
         excludeJointId: preParentJointId,
       });
@@ -1673,22 +1682,29 @@ async function acceptJointChannelInviteWithEntitlements(
         now,
       });
     }
-    // The first other server to connect makes this joint use the host's free
-    // slot: the one authoritative free-host check (JOINT_HOST lock, then the
-    // joint row lock, under this server's ns-3 lock).
-    await assertFreeHostCanConnectFirstServer(tx, parentJointId ?? invite.jointChannelId, input.targetServerId, now);
-    // Accepting counts active participants plus this server, so an old free
-    // invite cannot push a joint that is already over past the cap (§18.8).
-    // A host with external channels on lifts that cap; a free server newly
-    // connecting is then held to one external channel instead.
-    await assertJointAdmission(tx, parentJointId, { kind: "accept", serverId: input.targetServerId }, now,
-      options.releasingGuest ? { releasingGuest: options.releasingGuest } : {});
+    // The external channel rule first (Tenny), both halves, before the
+    // host's hosting limit: the host is held to one external channel as on
+    // every other connect path, and so is a free server newly connecting.
+    // They read under both servers' admission locks, taken first.
+    await assertJointHostCanConnect(tx, {
+      parentJointId: parentJointId ?? invite.jointChannelId,
+      targetServerId: input.targetServerId,
+      now,
+    });
     await assertJointParticipantCanConnect(tx, {
       parentJointId: parentJointId ?? invite.jointChannelId,
       targetServerId: input.targetServerId,
       priorLocalChannelId: priorProjection?.localChannelId,
       now,
     });
+    // The first other server to connect makes this joint use the host's
+    // hosting slot: the one authoritative hosting check (JOINT_HOST lock, then
+    // the joint row lock, under this server's ns-3 lock).
+    await assertHostCanConnectFirstServer(tx, parentJointId ?? invite.jointChannelId, input.targetServerId, now);
+    // Accepting counts active participants plus this server against the
+    // joint's one party cap.
+    await assertJointAdmission(tx, parentJointId, { kind: "accept", serverId: input.targetServerId }, now,
+      options.releasingGuest ? { releasingGuest: options.releasingGuest } : {});
 
     if (priorProjection?.status === "disconnected") await tx.update(channels).set({deletedAt:now})
       .where(eq(channels.id,priorProjection.localChannelId));
@@ -1764,7 +1780,6 @@ async function acceptJointChannelInviteWithEntitlements(
     const mirrorAccepted = await prepareJointHumanMembershipMirror(tx, { channelIds: [projection.id] }, "join");
     await mirrorAccepted.apply([joinerUserId], { actorUserId: input.acceptedByUserId });
     await recordCreationSource();
-    if (parentJointId) await reconcileJointOverLimit(tx, parentJointId, now);
     // This accept connected the server (an accept that found it connected
     // returned above): one event on the host, naming the host's own copy. A
     // host with no active copy (it disconnected itself, external channels
@@ -2315,6 +2330,7 @@ async function attachLastMessageSummary<T extends { id: string }>(
           WHEN length(latest.normalized_content) > 140 THEN left(latest.normalized_content, 139) || '…'
           ELSE latest.normalized_content
         END AS "lastMessagePreview",
+        latest.quote_candidate_content AS "quoteCandidateContent",
         COALESCE(
           NULLIF(sender_user.display_name, ''),
           sender_user.name,
@@ -2336,9 +2352,14 @@ async function attachLastMessageSummary<T extends { id: string }>(
           -- not guard the cast, since SQL does not fix the order of AND terms.
           ${sqlUuidOrNull(sql.raw("m.sender_id"))} AS sender_uuid,
           m.created_at,
-          btrim(regexp_replace(m.content, '\\s+', ' ', 'g')) AS normalized_content
+          btrim(regexp_replace(m.content, '\\s+', ' ', 'g')) AS normalized_content,
+          CASE
+            WHEN strpos(m.content, 'msg=') > 0 AND strpos(m.content, '>') > 0 THEN left(m.content, 8000)
+            ELSE NULL
+          END AS quote_candidate_content
         FROM messages m
         WHERE m.channel_id = input_channels.channel_id
+          AND ${messageVisibleToPeopleSql(sql`m.system_subtype`)}
         ORDER BY m.created_at DESC, m.seq DESC
         LIMIT 1
       ) latest ON TRUE
@@ -2356,17 +2377,34 @@ async function attachLastMessageSummary<T extends { id: string }>(
         channelId: string;
         lastMessageAt: Date | string | null;
         lastMessagePreview: string | null;
+        quoteCandidateContent: string | null;
         lastMessageSenderName: string | null;
-      }>).map((row) => ({
-        channelId: row.channelId,
-        lastMessageAt: row.lastMessageAt instanceof Date
+      }>).map((row) => {
+        const lastMessageAt = row.lastMessageAt instanceof Date
           ? row.lastMessageAt
           : row.lastMessageAt
             ? new Date(row.lastMessageAt)
-            : null,
-        lastMessagePreview: row.lastMessagePreview,
-        lastMessageSenderName: row.lastMessageSenderName,
-      }))
+            : null;
+        let lastMessagePreview = row.lastMessagePreview;
+        if (row.quoteCandidateContent != null) {
+          const cleaned = extractQuoteReplyPreviewText(row.quoteCandidateContent).replace(/\s+/g, " ").trim();
+          if (!cleaned) {
+            lastMessagePreview = null;
+          } else {
+            const maxChars = historyCutoff && lastMessageAt && lastMessageAt.getTime() <= historyCutoff.getTime()
+              ? HISTORY_PREVIEW_CHARS
+              : 140;
+            const chars = Array.from(cleaned);
+            lastMessagePreview = chars.length > maxChars ? `${chars.slice(0, maxChars - 1).join("")}…` : cleaned;
+          }
+        }
+        return {
+          channelId: row.channelId,
+          lastMessageAt,
+          lastMessagePreview,
+          lastMessageSenderName: row.lastMessageSenderName,
+        };
+      })
     ),
     (latestRows) => ({
       [countAttrName]: channelIds.length,
@@ -2412,7 +2450,6 @@ async function attachJointOnlyMetadata<T extends { id: string; type: string; ser
       jointPeerStatus: null,
       jointServers: [],
       jointPendingInvites: [],
-      jointBillingLocked: null,
     }));
   }
 
@@ -2446,7 +2483,6 @@ async function attachJointOnlyMetadata<T extends { id: string; type: string; ser
       jointPeerStatus: null,
       jointServers: [],
       jointPendingInvites: [],
-      jointBillingLocked: null,
     }));
   }
 
@@ -2485,15 +2521,7 @@ async function attachJointOnlyMetadata<T extends { id: string; type: string; ser
       eq(jointChannelInvites.status, "pending"),
     ));
 
-  const billingLockedByLocalId = new Map<string, boolean>();
-  const graceEndsAtByLocalId = new Map<string, string | null>();
   const limitNow = currentDate();
-  const limitStates = await getJointLimitStatesForJoints(db, jointIds, limitNow);
-  for (const projection of projections) {
-    const state = limitStates.get(projection.jointChannelId) ?? null;
-    billingLockedByLocalId.set(projection.localChannelId, state?.readOnly ?? false);
-    graceEndsAtByLocalId.set(projection.localChannelId, state?.graceEndsAt?.toISOString() ?? null);
-  }
   const freeServers = await freeServerIds(db, [...new Set([
     ...activeServers.map((server) => server.serverId),
     ...pendingInvites.map((invite) => invite.toServerId),
@@ -2512,8 +2540,7 @@ async function attachJointOnlyMetadata<T extends { id: string; type: string; ser
         jointPeerStatus: null,
         jointServers: [],
         jointPendingInvites: [],
-        jointBillingLocked: null,
-      };
+        };
     }
 
     const projection = projectionByLocalId.get(row.id);
@@ -2578,8 +2605,6 @@ async function attachJointOnlyMetadata<T extends { id: string; type: string; ser
       jointPeerStatus: activePeer ? "active" : pendingPeer ? "pending" : null,
       jointServers,
       jointPendingInvites,
-      jointBillingLocked: projection ? billingLockedByLocalId.get(projection.localChannelId) ?? false : null,
-      jointOverLimitGraceEndsAt: projection ? graceEndsAtByLocalId.get(projection.localChannelId) ?? null : null,
     };
   });
 }
@@ -3045,9 +3070,9 @@ export class ExternalMembersKeepPrivateError extends Error {
 /**
  * Of `channelIds`, those with an external relation (#wg-rbac:#16): a Guest
  * bound to the channel, or an open external invite to it (pending,
- * awaiting approval or connecting, not expired). One statement for the whole
- * list (both sides are indexed by channel). Not gated by external_channels_v1:
- * a channel that is already external stays so with the flag off.
+ * awaiting approval or connecting, not expired; a member's invite only once
+ * it is no longer just pending). One statement for the whole
+ * list (both sides are indexed by channel).
  */
 export async function channelIdsWithExternalRelation(
   channelIds: readonly string[],
@@ -3064,6 +3089,11 @@ export async function channelIdsWithExternalRelation(
         // Every open status (OPEN_EXTERNAL_INVITE_STATUSES), self_connecting included.
         inArray(channelExternalInvites.status, ["pending", "awaiting_approval", "connecting", "self_connecting"]),
         gt(channelExternalInvites.expiresAt, sql`now()`),
+        // A member's invite (sent_to_host_member) waiting to be used names
+        // nobody outside the host: a send of only those leaves a public
+        // channel public. Once a connection is asked for or under way with
+        // it, it is a relation like any other.
+        sql`NOT (${channelExternalInvites.sentToHostMember} AND ${channelExternalInvites.status} = 'pending')`,
       )),
   );
   return new Set(rows.map((row) => row.channelId));
@@ -3138,7 +3168,15 @@ export async function updateChannel(
   const channel = await getChannel(channelId, { executor: db });
   if (!channel) throw new Error("Channel not found");
   if (!REGULAR_CHANNEL_TYPES.includes(channel.type as RegularChannelType) && channel.type !== "joint") {
-    throw new Error("Cannot edit DM channels");
+    const dmAnnouncementOnly = channel.type === "dm"
+      && updates.announcementArtifactId !== undefined
+      && updates.name === undefined
+      && updates.description === undefined
+      && updates.type === undefined
+      && updates.guestVisible === undefined;
+    if (!dmAnnouncementOnly) {
+      throw new Error("Cannot edit DM channels");
+    }
   }
   if (channel.type === "joint" && updates.type !== undefined) {
     throw new Error(JOINT_VISIBILITY_FIXED_MESSAGE);
@@ -3159,6 +3197,9 @@ export async function updateChannel(
   }
   if (!isAllSystemChannel(channel) && updates.name === SYSTEM_ALL_CHANNEL_KEY) {
     throw new Error('Channel name "all" is reserved');
+  }
+  if (updates.name !== undefined && updates.name !== channel.name && isAgentLoungeSlug(updates.name)) {
+    throw new Error(`Channel names starting with "${AGENT_LOUNGE_SLUG_PREFIX}" are reserved`);
   }
   const allSystemVisibilityUpdate = isAllSystemChannel(channel)
     && updates.type !== undefined
@@ -3201,6 +3242,10 @@ export async function updateChannel(
         }
         throw new Error(`Channel name "${updates.name}" is already taken`);
       }
+      // A lounge's pre-slug name stays its own (agents and old daemons reply to it).
+      if (await activeLegacyLoungeChannelId(projectionChannel.serverId, updates.name, db)) {
+        throw new Error(`Channel name "${updates.name}" is already taken`);
+      }
     }
   }
 
@@ -3234,6 +3279,16 @@ export async function updateChannel(
       .set(setValues)
       .where(inArray(channels.id, projectionIds));
 
+    // Each renamed projection's earlier name on its own server, so a `#old`
+    // target can name the channel's new name (services/channelNameHistory.ts).
+    if (updates.name !== undefined && updates.name !== channel.name) {
+      const renamed = (jointProjections.length > 0 ? jointProjections.map((projection) => projection.channel) : [channel])
+        .filter((row) => row.name !== updates.name);
+      if (renamed.length > 0) {
+        await tx.insert(channelNameHistory).values(renamed.map((row) => ({ serverId: row.serverId, oldName: row.name, channelId: row.id })));
+      }
+    }
+
     if (allSystemVisibilityUpdate && updates.type === "private") {
       await Promise.all([
         tx.delete(channelHumans).where(eq(channelHumans.channelId, channelId)),
@@ -3248,7 +3303,9 @@ export async function updateChannel(
     const [updated] = await tx.select().from(channels).where(eq(channels.id, channelId));
 
     if (channel.type === "channel" && updated.type === "private") {
-      await pruneThreadFollowsOutsideParentMembership(channelId, tx);
+      const subConversationIds = await subConversationIdsOfParent(channelId, tx);
+      await pruneThreadFollowsOutsideParentMembership(channelId, subConversationIds, tx);
+      await retireOutsiderMentionAdmissions(channelId, subConversationIds, tx);
     }
 
     return updated;
@@ -3558,6 +3615,26 @@ export async function getJointThreadProjectionByLocalThread(
 ): Promise<JointThreadProjection | null> {
   const [projection] = await listActiveJointThreadProjectionRows({ localThreadChannelId, serverId }, executor);
   return projection ?? null;
+}
+
+/**
+ * Whether some Server holds this channel as its face of a Joint conversation:
+ * a joint_channel_servers row names it, whatever that row's or its joint's
+ * status. Only Joint faces have such a row (an ordinary thread or task
+ * conversation never does; a cancelled conversion deletes its rows), so a
+ * sub-conversation it names whose projection does not resolve
+ * (getJointThreadProjectionByLocalThread: disconnected, closed, or a corrupt
+ * anchor) is not an ordinary conversation to fall back to.
+ */
+export async function isJointConversationFace(
+  channelId: string,
+  executor: DatabaseExecutor = getDb(),
+): Promise<boolean> {
+  const [row] = await executor.select({ localChannelId: jointChannelServers.localChannelId })
+    .from(jointChannelServers)
+    .where(eq(jointChannelServers.localChannelId, channelId))
+    .limit(1);
+  return Boolean(row);
 }
 
 export async function getActiveJointThreadProjectionsByCanonicalThread(
@@ -3875,16 +3952,14 @@ export async function canUserSeeHumanThroughJointChannel(serverId: string, reque
 // parent membership. Only parent visibility tightening needs a durable snapshot
 // cleanup so historical public followers outside the private member set stop
 // carrying stale attention state.
-async function pruneThreadFollowsOutsideParentMembership(
-  parentChannelId: string,
-  executor: DatabaseExecutor,
-) {
-  const start = currentTimeMs();
-  // The parent's live threads (parent message in the channel) and Task v2
-  // conversations (parent on the row), resolved once through their indexes.
-  // Matching each follow against them in the DELETE (EXISTS ... OR EXISTS)
-  // read every follow of the type: all of thread_follows (~2.3M rows), 6-9 s
-  // on production (#triage:#142).
+/**
+ * The parent's live threads (parent message in the channel) and Task v2
+ * conversations (parent on the row), resolved once through their indexes.
+ * Matching each follow against them in the DELETE (EXISTS ... OR EXISTS) read
+ * every follow of the type: all of thread_follows (~2.3M rows), 6-9 s on
+ * production (#triage:#142).
+ */
+async function subConversationIdsOfParent(parentChannelId: string, executor: DatabaseExecutor): Promise<string[]> {
   const scope = await executor.execute<{ id: string }>(sql`
     SELECT parent_threads.id
     FROM ${channels} parent_threads
@@ -3900,7 +3975,15 @@ async function pruneThreadFollowsOutsideParentMembership(
       AND task_conversations.deleted_at IS NULL
       AND task_conversations.parent_channel_id = ${parentChannelId}
   `);
-  const scopeIds = scope.rows.map((row) => row.id);
+  return scope.rows.map((row) => row.id);
+}
+
+async function pruneThreadFollowsOutsideParentMembership(
+  parentChannelId: string,
+  scopeIds: readonly string[],
+  executor: DatabaseExecutor,
+) {
+  const start = currentTimeMs();
   const inScope = sql`${threadFollows.threadChannelId} = ANY(${`{${scopeIds.join(",")}}`}::uuid[])`;
   const userResult = scopeIds.length === 0 ? { rows: [] } : await executor.execute(sql`
     DELETE FROM ${threadFollows}
@@ -3932,6 +4015,82 @@ async function pruneThreadFollowsOutsideParentMembership(
     user_row_count: userResult.rows.length,
     agent_row_count: agentResult.rows.length,
     row_count: userResult.rows.length + agentResult.rows.length,
+    scope_count: scopeIds.length,
+    duration_ms: currentTimeMs() - start,
+  });
+}
+
+/**
+ * A notified outsider @mention (message_mentions.notified_at, set by the
+ * mention-action notify of a public channel) is the recorded admission that
+ * lets someone outside the channel see that mention: the RisingWave mention
+ * view (rw_inbox_mention_v7, infra/risingwave/sql/078-task-conversations.sql)
+ * and the sidebar summary built on it admit it without re-checking the
+ * channel's visibility. Going private voids that verdict for everyone outside
+ * the member set, so it is retired here, in the visibility transaction, for
+ * the channel and its threads and task conversations, together with the inbox
+ * fact the notify recorded; the views drop the row through CDC. Members keep
+ * their mentions. Bounded: one index-only probe per conversation
+ * (idx_message_mentions_channel_notified_targets, which carries the target, so
+ * membership is tested without a heap fetch; LATERAL + OFFSET 0 keeps the
+ * per-conversation lookup, as discoverConversionResiduePrincipals), only the
+ * outsiders' notified rows are fetched and touched, and the facts are deleted
+ * by their unique key.
+ */
+async function retireOutsiderMentionAdmissions(
+  parentChannelId: string,
+  subConversationIds: readonly string[],
+  executor: DatabaseExecutor,
+) {
+  const start = currentTimeMs();
+  const scopeIds = [parentChannelId, ...subConversationIds];
+  // The outsiders are found on idx_message_mentions_channel_notified_targets
+  // alone (channel, target, id of every notified mention), and only their rows
+  // are fetched to be updated. The membership test stays inside the lateral:
+  // in the UPDATE's WHERE it would read target_type/target_id from the heap
+  // row, which PostgreSQL fetches by primary key for every candidate first
+  // (941 fetches, 1.8 s of 2.5 s cold on #wg-rbac:#114's channel).
+  const result = await executor.execute<{ mentionRowCount: number; factRowCount: number }>(sql`
+    WITH retired AS (
+      UPDATE ${messageMentions} mm
+         SET notified_at = NULL, notified_by_type = NULL, notified_by_id = NULL, notified_action = NULL
+        FROM (
+          SELECT hit.id
+            FROM unnest(${sql.param(scopeIds)}::uuid[]) AS scope(id)
+           CROSS JOIN LATERAL (
+             SELECT m.id FROM ${messageMentions} m
+              WHERE m.channel_id = scope.id AND m.notified_at IS NOT NULL
+                AND NOT EXISTS (
+                  SELECT 1 FROM ${channelHumans} ch
+                   WHERE m.target_type = 'user' AND ch.channel_id = ${parentChannelId}::uuid AND ch.user_id = m.target_id
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM ${channelAgents} ca
+                   WHERE m.target_type = 'agent' AND ca.channel_id = ${parentChannelId}::uuid AND ca.agent_id = m.target_id
+                )
+             OFFSET 0
+           ) hit
+        ) candidate
+       WHERE mm.id = candidate.id
+         AND mm.notified_at IS NOT NULL
+      RETURNING mm.target_type, mm.target_id, mm.channel_id, mm.message_id
+    ), retired_facts AS (
+      DELETE FROM ${inboxNotificationFacts} f
+       USING retired r
+       WHERE f.receiver_type = r.target_type
+         AND f.receiver_id = r.target_id
+         AND f.source_channel_id = r.channel_id
+         AND f.message_id = r.message_id
+      RETURNING 1
+    )
+    SELECT (SELECT count(*) FROM retired)::int AS "mentionRowCount",
+           (SELECT count(*) FROM retired_facts)::int AS "factRowCount"
+  `);
+  const counts = result.rows[0];
+  addTraceEvent("message_mentions.outsider_admissions_retired", {
+    phase: "channel_visibility.private_conversion",
+    mention_row_count: Number(counts?.mentionRowCount ?? 0),
+    fact_row_count: Number(counts?.factRowCount ?? 0),
     scope_count: scopeIds.length,
     duration_ms: currentTimeMs() - start,
   });
@@ -4314,9 +4473,7 @@ export interface EndedChannelGuest {
  * P3: archiving a joint channel closes it to external people as an ordinary
  * channel's archive does (closeArchivedChannelToExternalPeople), on every
  * projection it archived: open invites are revoked and each Guest bound to a
- * projection leaves that projection's server. A membership write, so it does
- * not read the host's external_channels_v1 (jointEntryIdentitySql's rule).
- * The bound Guests' member rows are already locked, before J
+ * projection leaves that projection's server. The bound Guests' member rows are already locked, before J
  * (lockBoundJointGuestMemberships).
  */
 async function closeArchivedJointToExternalPeople(
@@ -4868,9 +5025,8 @@ async function deleteChannelInTransaction(
 export const TASK_UNASSIGN_REASON_JOINT_DISCONNECTED = "joint_channel_disconnected";
 
 /**
- * With external_channels_v1 on for the host server, the host's copy of a joint
- * channel can't be disconnected: its owner/admins may only remove the other servers
- * (disconnectParticipantServerByHost, behind the same flag).
+ * The host's copy of a joint channel can't be disconnected: its owner/admins
+ * may only remove the other servers (disconnectParticipantServerByHost).
  */
 export class JointHostDisconnectError extends Error {
   readonly code = "host_cannot_disconnect";
@@ -4881,7 +5037,7 @@ export class JointHostDisconnectError extends Error {
 
 /**
  * A projection with bound Guests is not disconnected (P3, Cody/Tenny on PR
- * #13205), whatever external_channels_v1 says: the disconnect would delete
+ * #13205): the disconnect would delete
  * the channel the Guests are bound to and strand them. Remove them first.
  */
 export class JointGuestsPresentError extends Error {
@@ -4959,6 +5115,46 @@ async function disconnectJointProjectionInTransaction(
       .where(and(inArray(channels.id, threadCopies.map((copy) => copy.localChannelId)), isNull(channels.deletedAt)));
   }
 
+  // And its copies of the joint's task conversations (a canonical task
+  // conversation's parent is the canonical channel), the same way: left
+  // active, RisingWave's projection mapping (status = 'active') kept mapping
+  // them to the canonical conversation after the disconnect (#wg-rbac:#115).
+  const canonicalTaskConversation = alias(channels, "canonical_task_conversation");
+  const taskCopies = await tx
+    .select({ jointTaskId: jointChannelServers.jointChannelId, localChannelId: jointChannelServers.localChannelId })
+    .from(jointChannelServers)
+    .innerJoin(jointChannels, eq(jointChannels.id, jointChannelServers.jointChannelId))
+    .innerJoin(canonicalTaskConversation, eq(canonicalTaskConversation.id, jointChannels.canonicalChannelId))
+    .where(and(
+      eq(canonicalTaskConversation.parentChannelId, projection.canonicalChannelId),
+      eq(canonicalTaskConversation.type, "task"),
+      eq(jointChannelServers.serverId, serverId),
+      eq(jointChannelServers.status, "active"),
+    ));
+  if (taskCopies.length > 0) {
+    await tx.update(jointChannelServers)
+      .set({ status: "disconnected", disconnectedByUserId, disconnectedAt: now })
+      .where(and(
+        inArray(jointChannelServers.jointChannelId, taskCopies.map((copy) => copy.jointTaskId)),
+        eq(jointChannelServers.serverId, serverId),
+        eq(jointChannelServers.status, "active"),
+      ));
+    await tx.update(channels)
+      .set({ deletedAt: now })
+      .where(and(inArray(channels.id, taskCopies.map((copy) => copy.localChannelId)), isNull(channels.deletedAt)));
+  }
+
+  // This server's agents' Worker timelines of the joint (docs/contracts/worker-events.md):
+  // the conversation is no longer theirs to show. Its copies and the joint's own channels.
+  const jointIds = [projection.jointChannelId, ...threadCopies.map((copy) => copy.jointThreadId), ...taskCopies.map((copy) => copy.jointTaskId)];
+  const localIds = [channelId, projection.canonicalChannelId, ...threadCopies.map((copy) => copy.localChannelId), ...taskCopies.map((copy) => copy.localChannelId)];
+  const jointOwn = await tx.select({ id: jointChannels.canonicalChannelId }).from(jointChannels).where(inArray(jointChannels.id, jointIds));
+  // One id list: idx_agent_worker_events_channel serves it (no scan inside this transaction's 5 s).
+  await tx.delete(agentWorkerEvents).where(and(
+    eq(agentWorkerEvents.serverId, serverId),
+    inArray(agentWorkerEvents.channelId, [...new Set([...localIds, ...jointOwn.map((row) => row.id)])]),
+  ));
+
   // The departure this starts settles the assignees the disconnect made
   // unreachable (jointMembershipDeparture.ts, reason joint_channel_disconnected).
   // AFTER the two updates above and inside the same transaction: it reads this
@@ -4969,8 +5165,6 @@ async function disconnectJointProjectionInTransaction(
   // other side if it is left alone. Before the joint row write below
   // (ADMISSION_LOCK_ORDER rule 4).
   await reconcileExternalFreezesForChannel(tx, { serverId, jointChannelId: projection.jointChannelId, now, clearOnly: true });
-  // A free participant leaving can bring the joint back within the cap.
-  await reconcileJointOverLimitFor(tx, projection.jointChannelId, now);
 }
 
 /** An actor retired or being deleted (JointActorUnavailableError) answers as an unknown channel. */
@@ -5044,9 +5238,7 @@ export async function disconnectJointChannel(
     const context = await resolveChannelActorContext(channel.serverId, channelId, "user", disconnectedByUserId, tx);
     if (context?.jointAuthority && (!context.canAccessChannel || !context.jointAuthority.inherited)) throw new Error("Channel capability required");
     // A projection's role is fixed when it is created; nothing has been written yet.
-    if (projection.role === "host" && (await evaluateFeatureFlag({ key: EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, serverId: channel.serverId, userId: disconnectedByUserId }, tx)).enabled) {
-      throw new JointHostDisconnectError();
-    }
+    if (projection.role === "host") throw new JointHostDisconnectError();
     await disconnectJointProjectionInTransaction(tx, { channelId, serverId: channel.serverId, projection, disconnectedByUserId, now });
     // As the host's disconnect of a participant writes them (byHost: true):
     // one event on each of the two servers, each naming its own copy, in
@@ -5108,13 +5300,11 @@ export function __setHostDisconnectBeforeLocksHookForTests(hook: ((hostChannelId
 }
 
 /**
- * The host's owner/admin disconnects a participant server from a joint channel
- * (external_channels_v1, evaluated for the host): the participant's
- * projection goes exactly as its own disconnect would take it
- * (disconnectJointProjectionInTransaction), with the host's admin recorded as
- * who disconnected it, and one `channel.server_disconnected` audit event on
- * each of the two servers in the same commit. A flag that is off answers as an
- * unknown channel ("Channel not found"), so the feature stays hidden.
+ * The host's owner/admin disconnects a participant server from a joint
+ * channel: the participant's projection goes exactly as its own disconnect
+ * would take it (disconnectJointProjectionInTransaction), with the host's
+ * admin recorded as who disconnected it, and one `channel.server_disconnected`
+ * audit event on each of the two servers in the same commit.
  *
  * Lock order, all before the first J lock (identity/resource rows -> flag
  * share locks -> J, jointHumanMembershipAccess.ts acquireJointSourceExitFlagReadLock):
@@ -5145,12 +5335,8 @@ export function __setHostDisconnectBeforeLocksHookForTests(hook: ((hostChannelId
  *    the member row) can't interleave.
  * 5. lockComputedJointActor (the same server/member rows again, the
  *    source-exit flag, J) and the mirror's own J.
- * 6. external_channels_v1's share lock, last and evaluated under it, as the
- *    connect paths take it (revalidateUnderLocks): one order for that lock
- *    and J everywhere. (The retired joint_member_connect_v1's lock sat before
- *    J; #wg-rbac:#55.)
  * Then everything is re-read: both projections, the participant server not
- * deleted, the flag, the actor's role and that they can open the host's copy.
+ * deleted, the actor's role and that they can open the host's copy.
  */
 export async function disconnectParticipantServerByHost(
   hostChannelId: string,
@@ -5205,7 +5391,7 @@ export async function disconnectParticipantServerByHost(
 
     const before = await readProjections();
     // The order is the function comment's; every row lock precedes the first J lock.
-    // Retired or being deleted (lockJointActorFirst): as the flag off, the neutral refusal.
+    // Retired or being deleted (lockJointActorFirst): the neutral refusal.
     await lockJointActorFirst(tx, actorUserId).catch(unusableActorAsNotFound);
     await tx.execute(sql`SELECT id FROM servers WHERE id IN (${hostServerId}::uuid, ${targetServerId}::uuid) ORDER BY id FOR KEY SHARE`);
     await lockJointHumanMembershipChannel(tx, hostChannelId, "no key update");
@@ -5213,17 +5399,10 @@ export async function disconnectParticipantServerByHost(
     await tx.execute(sql`SELECT id FROM servers WHERE id=${hostServerId}::uuid FOR SHARE`);
     await tx.execute(sql`SELECT user_id FROM server_members WHERE server_id=${hostServerId}::uuid AND user_id=${actorUserId}::uuid FOR SHARE`);
     await lockComputedJointActor({ serverId: hostServerId, channelId: hostChannelId, actorType: "user", actorId: actorUserId }, tx);
-    // Last, after J, as every other holder takes it (revalidateUnderLocks,
-    // ADMISSION_LOCK_ORDER rule 5): a rule or kill-switch write then queues
-    // behind this transaction and never between its flag lock and its J.
-    await acquireFeatureFlagReadLock(tx, EXTERNAL_CHANNELS_FEATURE_FLAG_KEY);
 
-    // Under the locks: the joint, both projections, the flag and the actor's authority as they now are.
+    // Under the locks: the joint, both projections and the actor's authority as they now are.
     const { host, targetChannelId } = await readProjections();
     if (targetChannelId !== before.targetChannelId) throw new JointServerNotConnectedError();
-    if (!(await evaluateFeatureFlag({ key: EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, serverId: hostServerId, userId: actorUserId }, tx)).enabled) {
-      throw new Error("Channel not found");
-    }
     const context = await resolveChannelActorContext(hostServerId, hostChannelId, "user", actorUserId, tx);
     // Still an owner/admin of the host, still able to open its copy.
     if (!context || !actorRoleHasServerCapability(context.serverRole, "federateChannels") || !context.canAccessChannel) {
@@ -5363,6 +5542,13 @@ export interface ChannelMemberRemoval {
    * owns the transaction runs finishRemovedMember after commit.
    */
   endedGuestMembership?: { serverId: string; effects: RemovedMemberEffects };
+  /**
+   * #wg-rbac:#133 rule 2: another server's own owner/admin removed one of its
+   * own people from its side of a joint channel, and the person stays in the
+   * channel through these servers (their live sources there, by name). Only
+   * that server's side of their membership ended. Absent otherwise.
+   */
+  stillInChannelThrough?: Array<{ id: string; name: string }>;
 }
 
 async function deletePrivateChannelIfEmpty(channelId: string, db: DatabaseExecutor = getDb(), lastMember: LastPrivateMember = "delete"): Promise<boolean> {
@@ -5401,6 +5587,31 @@ export async function getMessageStorageChannelIdWithExecutor(executor: DatabaseE
     .where(eq(channels.id, channelId))
     .limit(1);
   return channel ? resolveStorageFromRoute(executor, channelId, channel) : channelId;
+}
+
+/**
+ * getMessageStorageChannelIdWithExecutor for a writer about to insert there.
+ * A Joint face whose projection does not resolve (isJointConversationFace:
+ * its canonical root lost the thread_id anchor, or the projection is gone)
+ * would otherwise store in the face itself, outside the Joint, past any
+ * Joint posting check that walks up from it (the face has no parent pointer).
+ * It is refused instead, with the answer a sender whose Joint access changed
+ * gets, before the writer writes anything.
+ */
+export async function getMessageStorageChannelIdForWrite(executor: DatabaseExecutor, channelId: string): Promise<string> {
+  const [channel] = await executor
+    .select(storageRouteColumns)
+    .from(channels)
+    .where(eq(channels.id, channelId))
+    .limit(1);
+  if (!channel) return channelId;
+  const storageChannelId = await resolveStorageFromRoute(executor, channelId, channel);
+  if (storageChannelId === channelId && isSubConversationType(channel.type)
+    && await isJointConversationFace(channelId, executor)) {
+    addTraceEvent("message_storage.joint_face.unresolved_refused", { target_type: channel.type });
+    throw new JointChannelAccessChangedError();
+  }
+  return storageChannelId;
 }
 
 /**
@@ -5448,7 +5659,8 @@ async function resolveStorageFromRoute(
  * a lock: locks the local channel row FOR KEY SHARE, then resolves on `tx`
  * (getMessageStorageChannelIdWithExecutor: a joint channel projection stores
  * in its canonical channel, a joint thread projection in its canonical
- * thread, anything else in itself). Every message writer calls it inside its
+ * thread, anything else in itself; a Joint face whose projection does not
+ * resolve is refused: getMessageStorageChannelIdForWrite). Every message writer calls it inside its
  * insert transaction and inserts into the id it returns, never into an id it
  * resolved before the transaction.
  *
@@ -5473,7 +5685,7 @@ export async function lockAndResolveMessageStorage(tx: DatabaseExecutor, localCh
   // the transaction it waited for just changed. The next statement's
   // snapshot sees it.
   await tx.select({ id: channels.id }).from(channels).where(eq(channels.id, localChannelId)).for("key share");
-  return getMessageStorageChannelIdWithExecutor(tx, localChannelId);
+  return getMessageStorageChannelIdForWrite(tx, localChannelId);
 }
 
 /**
@@ -5602,7 +5814,12 @@ export async function addAgent(channelId: string, agentId: string, options: Chan
     .values({ channelId, agentId, role: options.role ?? "member" })
     .onConflictDoNothing()
     .returning({ agentId: channelAgents.agentId });
-  if (inserted.length > 0) await startReadPositionAtJoin(db, "agent", agentId, channelId);
+  if (inserted.length > 0) {
+    await startReadPositionAtJoin(db, "agent", agentId, channelId);
+    // Channel mute hint (#wg-ax:#51): a (re)joined member's count starts again.
+    await forgetChannelMuteHintState(agentId, channelId, db);
+    await forgetAgentChannelUnmuteWindows(agentId, channelId, db);
+  }
   return inserted.length > 0;
 }
 
@@ -5639,15 +5856,19 @@ export async function removeAgent(channelId: string, agentId: string, executor?:
     {
       const target = await getJointAgentRemovalChannel(channelId, agentId, db);
       if (actor && (!channelActorHasCapability(actor, "removeChannelMembers", "agent")
-        || (!actor.jointAuthority?.isHostEntry && target && target.serverId !== actor.serverId))) throw new Error("Channel capability required");
+        || (!jointRemovesAnyMember(actor) && target && target.serverId !== actor.serverId))) throw new Error("Channel capability required");
       if (!target) return { channelDeleted: false };
       const scope = (await resolveJointHumanMembershipScopes({ localChannelIds: [channelId] }, db)).get(channelId)!;
       await db.execute(sql`DELETE FROM channel_agents WHERE agent_id=${agentId}::uuid
         AND channel_id IN (${jointConversationFamilySql(scope.jointId)})`);
+      await forgetAgentChannelUnmuteWindows(agentId, target.id, db);
       return { channelDeleted: false };
     }
   }
   await db.delete(channelAgents).where(and(eq(channelAgents.channelId, channelId), eq(channelAgents.agentId, agentId)));
+  // Channel mute hint (#wg-ax:#51): no count is kept for a channel the agent left.
+  await forgetChannelMuteHintState(agentId, channelId, db);
+  await forgetAgentChannelUnmuteWindows(agentId, channelId, db);
   return { channelDeleted: await deletePrivateChannelIfEmpty(channelId, db, lastMember) };
 }
 
@@ -5822,7 +6043,9 @@ export async function getAgentChannels(agentId: string, viewerUserId: string) {
       )
     )
     .orderBy(asc(channels.name));
-  return attachActivityMuteState(rows, "agent", agentId);
+  // `loungeAgentId`: a Lounge is a public channel on the wire; the profile
+  // draws it with the Lounge glyph rather than a channel's #.
+  return attachActivityMuteState(await withLoungeAgentIds(rows), "agent", agentId);
 }
 
 let lastPostsBackfilledAt = 0;
@@ -5885,8 +6108,15 @@ async function visibleAgentDirectoryRows(serverId: string, agentId: string, scop
     .orderBy(asc(channels.createdAt));
 
   const jointContexts = await resolveChannelActorContextsMany(serverId,list.filter(row=>row.type==="joint").map(row=>row.id),"agent",agentId,db);
+  // An App Bot has no server_agent_members row, so the resolver above never
+  // admits it to a joint channel; it is in one exactly when it may post there
+  // (managedBotCanUseJointEntry, the send path's check, without locks).
+  const [identity] = await db.select({ installId: agents.managedByAppInstallId }).from(agents).where(eq(agents.id, agentId)).limit(1);
   for (const channel of list) {
-    if (channel.type === "joint" && !jointContexts.get(channel.id)?.canAccessChannel) joinedSet.delete(channel.id);
+    if (channel.type !== "joint" || jointContexts.get(channel.id)?.canAccessChannel) continue;
+    if (identity?.installId && joinedSet.has(channel.id)
+      && await managedBotCanUseJointEntry({ serverId, channelId: channel.id, agentId }, db, { lock: false })) continue;
+    joinedSet.delete(channel.id);
   }
   // Agent Lounge: another agent's lounge is readable but never listed (not
   // guided there, #proj-chat:30a58e4d); its own agent is a member and sees it.
@@ -6058,6 +6288,7 @@ export type DMChannel = {
   type: string;
   description: string | null;
   createdAt: Date;
+  hasAnnouncement?: boolean;
   lastMessageAt?: Date | null;
   lastMessagePreview?: string | null;
   lastMessageSenderName?: string | null;
@@ -6088,6 +6319,7 @@ async function selectDMWithAgentPeer(channelId: string): Promise<DMChannel | nul
       type: channels.type,
       description: channels.description,
       createdAt: channels.createdAt,
+      hasAnnouncement: sql<boolean>`${channels.announcementArtifactId} is not null`.as("has_announcement"),
       peerId: agents.id,
       peerName: agents.name,
       peerDisplayName: agents.displayName,
@@ -6118,6 +6350,7 @@ export async function getReadableDMChannelForUser(channelId: string, currentUser
       type: channels.type,
       description: channels.description,
       createdAt: channels.createdAt,
+      hasAnnouncement: sql<boolean>`${channels.announcementArtifactId} is not null`.as("has_announcement"),
       peerId: channelAgents.agentId,
       peerName: sql<string>`COALESCE(${agents.name}, ${channels.name}, 'Agent')`,
       peerDisplayName: agents.displayName,
@@ -6179,6 +6412,7 @@ export async function getReadableDMChannelForUser(channelId: string, currentUser
       type: channels.type,
       description: channels.description,
       createdAt: channels.createdAt,
+      hasAnnouncement: sql<boolean>`${channels.announcementArtifactId} is not null`.as("has_announcement"),
       peerId: agents.id,
       peerName: agents.name,
       peerDisplayName: agents.displayName,
@@ -6294,6 +6528,7 @@ async function selectDMWithUserPeer(
     type: ch.type,
     description: ch.description,
     createdAt: ch.createdAt,
+    hasAnnouncement: ch.announcementArtifactId !== null,
     peerType: "user",
     peerId: peer.id,
     peerName: peer.name,
@@ -6762,6 +6997,7 @@ export async function listDMChannels(
       type: channels.type,
       description: channels.description,
       createdAt: channels.createdAt,
+      hasAnnouncement: sql<boolean>`${channels.announcementArtifactId} is not null`.as("has_announcement"),
       peerId: agents.id,
       peerName: agents.name,
       peerDisplayName: agents.displayName,
@@ -6790,6 +7026,7 @@ export async function listDMChannels(
       type: channels.type,
       description: channels.description,
       createdAt: channels.createdAt,
+      hasAnnouncement: sql<boolean>`${channels.announcementArtifactId} is not null`.as("has_announcement"),
       peerId: users.id,
       peerName: users.name,
       peerDisplayName: users.displayName,
@@ -6818,6 +7055,7 @@ export async function listDMChannels(
       type: channels.type,
       description: channels.description,
       createdAt: channels.createdAt,
+      hasAnnouncement: sql<boolean>`${channels.announcementArtifactId} is not null`.as("has_announcement"),
       peerId: users.id,
       peerName: users.name,
       peerDisplayName: users.displayName,
@@ -6892,7 +7130,11 @@ export async function listDMChannels(
       "dm_channels_count",
       await historyCutoffPending,
     )),
-    limit(() => loungeSummariesForAgents(allDMs.filter((dm) => dm.peerType === "agent").map((dm) => dm.peerId), userId)),
+    limit(() => loungeSummariesForAgents(
+      allDMs.filter((dm) => dm.peerType === "agent").map((dm) => dm.peerId),
+      userId,
+      (loungeIds) => loungeUnreadForUser(serverId, userId, loungeIds, traceQuery),
+    )),
   ]);
   const allDmsWithLastMessageSummary = allDMs.map((dm, index) => {
     const lounge = dm.peerType === "agent" ? lounges.get(dm.peerId) : undefined;
@@ -7117,10 +7359,9 @@ export async function listAgentToAgentDMsForAgent(serverId: string, agentId: str
 /**
  * P3 (guests in joint channels): of `candidates`, the joint channel a Guest of
  * `serverId` enters. Only its bound channel can qualify, and only when that is
- * the HOST's own projection, the host has external_channels_v1 on, no removal
- * of the guest is pending, and the guest is a current joint member: its
- * joint_channel_members row through the host entry
- * (filterJointHumanMemberEntries). Flag off: nothing, exactly as before P3.
+ * the HOST's own projection, no removal of the guest is pending, and the
+ * guest is a current joint member: its joint_channel_members row through the
+ * host entry (filterJointHumanMemberEntries).
  */
 export async function filterGuestJointEntries(
   serverId: string,
@@ -7131,7 +7372,7 @@ export async function filterGuestJointEntries(
 ): Promise<Set<string>> {
   if (!guestChannelId || !candidates.some((channel) => channel.id === guestChannelId && channel.type === "joint")) return new Set();
   const scope = (await resolveJointHumanMembershipScopes({ serverId: asServerId(serverId), localChannelIds: [guestChannelId] }, db)).get(guestChannelId);
-  if (!scope || !scope.guestEntryEnabled || scope.entryServerId !== scope.hostServerId) return new Set();
+  if (!scope || scope.entryServerId !== scope.hostServerId) return new Set();
   if ((await filterJointPendingRemovalEntries([scope], "user", userId, db)).has(guestChannelId)) return new Set();
   return filterJointHumanMemberEntries([scope], userId, db);
 }
@@ -7557,17 +7798,6 @@ export async function hasPriorChannelRelationship(
 }
 
 /**
- * Agent Lounge: a human's first post joins them (canUserPostToChannel already
- * let them post). True when it joined them; false for any other channel or an
- * existing member.
- */
-export async function ensureLoungeHumanMember(channelId: string, userId: string): Promise<boolean> {
-  if (!await isAgentLoungeChannel(channelId)) return false;
-  if (await isChannelHuman(channelId, userId)) return false;
-  return addHuman(channelId, userId);
-}
-
-/**
  * Add a human user to a channel (inserts into channelHumans). `actorUserId`:
  * the person who added them (themselves for a self-join), recorded as who
  * admitted them when this makes them a joint member; none when no person did.
@@ -7620,10 +7850,11 @@ export async function addHuman(channelId: string, userId: string, options: Chann
   if (member.role === "guest" && options.role === "admin") {
     throw new Error("Guests can't be channel admins");
   }
-  // Agent Lounge: Guests never take part, and nobody manages it as channel admin.
-  if (channel.type === "channel" && (member.role === "guest" || options.role === "admin")
-    && await isAgentLoungeChannel(channelId, db)) {
-    throw new Error(member.role === "guest" ? "Guests cannot join an agent's lounge" : "An agent's lounge has no channel admins");
+  // Agent Lounge: nobody but its agent is a member (people post there
+  // without joining, canUserPostToChannel); Guests never take part.
+  if (channel.type === "channel" && await isAgentLoungeChannel(channelId, db)) {
+    if (member.role === "guest") throw new Error("Guests cannot join an agent's lounge");
+    throw new AgentLoungeHumanMemberError();
   }
   if (isAllSystemChannel(channel)) {
     if (member.role === "guest") {
@@ -7912,6 +8143,55 @@ export async function changeChannelMembershipRole(input: {
 }
 
 /**
+ * #wg-rbac:#133 rule 2, under J (prepareJointHumanMembershipMirror): end the
+ * person's current sources of joint `jointId` through `serverId` (its side of
+ * their membership), then answer the other servers that still keep them in,
+ * by name: as a server departure decides who stays (jointHumanMembershipMirror
+ * "revalidate"), a live source there with source exit on (`sourceExit`), else
+ * that server's entry identity on an active copy (jointEntryIdentitySql).
+ * Empty: nothing keeps them in, and the caller removes them from the channel
+ * as any removal does.
+ */
+async function endJointEntrySide(
+  tx: DatabaseExecutor,
+  input: { jointId: string; serverId: string; userId: string; sourceExit: boolean },
+): Promise<{ endedSources: number; keptThrough: Array<{ id: string; name: string }> }> {
+  const ended = await tx.execute(sql`UPDATE joint_channel_admissions a SET ended_at=now()
+    FROM joint_channel_members m
+    WHERE m.joint_channel_id=a.joint_channel_id AND m.user_id=a.user_id AND m.generation=a.generation
+      AND a.joint_channel_id=${input.jointId}::uuid AND a.user_id=${input.userId}::uuid
+      AND a.server_id=${input.serverId}::uuid AND a.ended_at IS NULL RETURNING a.server_id`);
+  const keeps = input.sourceExit
+    ? jointHumanCurrentSourceSql(sql`${input.jointId}::uuid`, sql`${input.userId}::uuid`, sql`s.id`)
+    : sql`EXISTS (SELECT 1 FROM joint_channel_servers p
+        JOIN channels c ON c.id=p.local_channel_id AND c.server_id=p.server_id AND c.type='joint' AND c.deleted_at IS NULL
+        JOIN server_members sm ON sm.server_id=p.server_id AND sm.user_id=${input.userId}::uuid AND ${jointEntryIdentitySql("sm", "p")}
+        WHERE p.joint_channel_id=${input.jointId}::uuid AND p.server_id=s.id AND p.status='active')`;
+  const kept = await tx.execute<{ id: string; name: string }>(sql`SELECT s.id, s.name FROM servers s
+    WHERE s.id<>${input.serverId}::uuid AND s.deleted_at IS NULL
+      AND s.id IN (SELECT server_id FROM joint_channel_servers WHERE joint_channel_id=${input.jointId}::uuid AND status='active')
+      AND ${keeps}
+    ORDER BY s.name, s.id`);
+  return { endedSources: ended.rows.length, keptThrough: kept.rows.map((row) => ({ id: row.id, name: row.name })) };
+}
+
+/**
+ * The host's copy of the joint behind `channelId`, when `channelId` is
+ * another server's copy and `userId` is a Guest of the host bound to the
+ * host's copy (P3): such a removal ends the Guest's host seat, which only
+ * the host's copy does (removeHuman's Guest branch). Null otherwise.
+ */
+export async function jointHostGuestCopy(channelId: string, userId: string, db: DatabaseExecutor = getDb()): Promise<{ serverId: string; channelId: string } | null> {
+  const result = await db.execute<{ serverId: string; channelId: string }>(sql`SELECT host.server_id AS "serverId", host.local_channel_id AS "channelId"
+    FROM joint_channel_servers entry
+    JOIN joint_channel_servers host ON host.joint_channel_id=entry.joint_channel_id AND host.role='host' AND host.status='active'
+    JOIN server_members sm ON sm.server_id=host.server_id AND sm.user_id=${userId}::uuid AND sm.role='guest'
+      AND sm.guest_channel_id=host.local_channel_id
+    WHERE entry.local_channel_id=${channelId}::uuid AND entry.status='active' AND entry.role<>'host'`);
+  return result.rows[0] ?? null;
+}
+
+/**
  * Remove a human from a channel. #all never has explicit human membership.
  * `removedBy` is required (ChannelRemovalActor): the person themselves, the
  * person or agent acting on channel authority, or the system. A call without
@@ -7995,6 +8275,35 @@ export async function removeHuman(channelId: string, userId: string, removedBy: 
   }
   // A joint channel is audited once per joint, whichever copy the removal came through.
   const joint = channel?.type === "joint" ? await jointOfLocalChannel(db, channelId) : null;
+  // A host Guest's removal ends its host seat: only through the host's copy
+  // (the routes send it there, #wg-rbac:#133), never from another copy.
+  if (joint && actor && await jointHostGuestCopy(channelId, userId, db)) throw new Error("Channel capability required");
+  // #wg-rbac:#133 rule 2: without the host's authority, another server's own
+  // owner/admin removes only its own people, and only its side of their
+  // membership: their sources through this server end; if they still came in
+  // through another server (the host, say) they stay in the channel.
+  if (channel && joint && actor?.jointAuthority && mirrorHumans.coversChannel(channelId)
+    && !(actor.actorType === "user" && actor.actorId === userId) && !jointRemovesAnyMember(actor)) {
+    // The target's member row on this server was locked FOR SHARE with the
+    // actor's (lockComputedJointActor humanSubjectIds).
+    const own = await db.execute(sql`SELECT 1 FROM server_members WHERE server_id=${actor.serverId}::uuid
+      AND user_id=${userId}::uuid AND role<>'guest'`);
+    if (!own.rows.length) throw new Error("Channel capability required");
+    const sourceExit = (await resolveJointHumanMembershipScopes({ localChannelIds: [channelId] }, db)).get(channelId)?.sourceExit === true;
+    const { endedSources, keptThrough: stillInChannelThrough } = await endJointEntrySide(db, { jointId: joint.jointChannelId, serverId: actor.serverId, userId, sourceExit });
+    if (stillInChannelThrough.length > 0) {
+      // Audited only when this server's side had something to end.
+      if (endedSources > 0) {
+        await recordChannelMembershipsEnded(db, {
+          ...channelRemovalAudit(userId, actor),
+          targetUserId: userId,
+          memberships: [{ serverId: channel.serverId, channelId, channelType: channel.type, joint }],
+          keptThroughServerIds: stillInChannelThrough.map((server) => server.id),
+        });
+      }
+      return { channelDeleted: false, stillInChannelThrough };
+    }
+  }
   const wasJointMember = joint ? await isJointMember(db, joint.jointChannelId, userId) : false;
   const deleted = await db.delete(channelHumans).where(
     and(eq(channelHumans.channelId, channelId), eq(channelHumans.userId, userId))
@@ -9600,6 +9909,11 @@ export async function resolveAgentFacingChannelRef(
   // Task creation is top-level-only. Do not manufacture a #thread-name target
   // for an invalid historical row; that string is not part of the target DSL.
   if (isSubConversationType(channel.type)) return null;
+  if (channel.type === "channel") {
+    // An Agent Lounge is addressed by its agent's current name.
+    const loungeAgentName = await getLoungeAgentName(channelId);
+    if (loungeAgentName) return `lounge:@${loungeAgentName}`;
+  }
   if (channel.type !== "dm") return `#${channel.name}`;
   // The agent's own private reminder conversation (no peer, no identity row).
   if (await getAgentPrivateSurfaceKind(agentId, channelId) === "reminders") return `dm:@${AGENT_REMINDERS_DM_PEER}`;
@@ -9801,11 +10115,14 @@ async function resolveAgentFacingTaskChannelRefs(
     }
   }
 
+  // Agent Lounges are addressed by their agent's current name: one query for all of them.
+  const loungeAgentNames = await getLoungeAgentNames(visible.filter((channel) => channel.type === "channel").map((channel) => channel.id));
   const dmIds: string[] = [];
   for (const channel of visible) {
     if (channel.type === "dm") { dmIds.push(channel.id); continue; }
     if (channel.type === "joint" && !accessibleJointIds.has(channel.id)) continue;
-    refs.set(channel.id, `#${channel.name}`);
+    const loungeAgentName = loungeAgentNames.get(channel.id);
+    refs.set(channel.id, loungeAgentName ? `lounge:@${loungeAgentName}` : `#${channel.name}`);
   }
   if (dmIds.length > 0) {
     for (const [channelId, ref] of await resolveAgentFacingDmRefs(serverId, agentId, dmIds)) refs.set(channelId, ref);
@@ -9993,12 +10310,23 @@ export async function canUserPostToChannel(channelId: string, userId: string): P
   }
 
   // Agent Lounge: any non-guest human of the Server may post (Guests returned
-  // above); the first post joins them (ensureLoungeHumanMember).
+  // above), without joining: nobody but its agent is a member
+  // (agentLoungeService). Its threads recurse here (above).
   if (channel.type === "channel" && await isAgentLoungeChannel(channelId)) {
-    return isServerHumanMember(channel.serverId, userId);
+    return canHumanPostInAgentLounge(channel.serverId, userId);
   }
 
   return isChannelHuman(channelId, userId);
+}
+
+/**
+ * canUserPostToChannel's rule for an Agent Lounge of `serverId`, which does
+ * not depend on the lounge: a non-guest person of that Server (a Guest never
+ * gets here from canUserPostToChannel). Callers listing many lounges ask it
+ * once (listListedLoungesWithoutDm).
+ */
+async function canHumanPostInAgentLounge(serverId: string, userId: string): Promise<boolean> {
+  return isServerHumanMember(serverId, userId);
 }
 
 /**
@@ -10079,7 +10407,12 @@ export async function canAgentPostToChannel(channelId: string, agentId: string, 
     return canAgentPostToChannel(parentMsg.channelId, agentId, options);
   }
 
-  return isChannelAgent(channelId, agentId, getDb(), options);
+  if (await isChannelAgent(channelId, agentId, getDb(), options)) return true;
+  // Agent Lounge: any live agent of its Server posts there without being a
+  // member (checked above: isServerAgent; an assistant answered above), as
+  // any non-guest person does (canUserPostToChannel). Its threads and task
+  // conversations recurse here. Membership stays its agent's alone.
+  return channel.type === "channel" && channel.deletedAt === null && await isAgentLoungeChannel(channelId);
 }
 
 /**
@@ -10109,13 +10442,19 @@ export async function canAgentPostToChannel(channelId: string, agentId: string, 
  */
 export function parseChannelRef(
   channelRef: string,
-): { baseRef: string; threadShortId: string | null } {
+): { baseRef: string; threadShortId: string | null; threadFullId?: string } {
+  // The suffix is a message's short id (8 hex) or its full id: agents see
+  // full ids in message envelopes and paste them. A full id resolves by its
+  // first 8 characters and is then matched exactly (resolveThreadByShortId).
   const withSuffix = (prefix: string, rest: string) => {
     const lastColon = rest.lastIndexOf(":");
     if (lastColon > 0) {
-      const shortId = rest.slice(lastColon + 1);
-      if (MESSAGE_SHORT_ID_RE.test(shortId)) {
-        return { baseRef: `${prefix}${rest.slice(0, lastColon)}`, threadShortId: shortId };
+      const suffix = rest.slice(lastColon + 1);
+      if (MESSAGE_SHORT_ID_RE.test(suffix)) {
+        return { baseRef: `${prefix}${rest.slice(0, lastColon)}`, threadShortId: suffix };
+      }
+      if (UUID_SHAPE_RE.test(suffix)) {
+        return { baseRef: `${prefix}${rest.slice(0, lastColon)}`, threadShortId: suffix.slice(0, 8).toLowerCase(), threadFullId: suffix.toLowerCase() };
       }
     }
     return { baseRef: `${prefix}${rest}`, threadShortId: null };
@@ -10126,7 +10465,18 @@ export function parseChannelRef(
   if (channelRef.startsWith("#")) {
     return withSuffix("#", channelRef.slice(1));
   }
+  if (isLoungeChannelRef(channelRef)) {
+    return withSuffix(LOUNGE_REF_PREFIX, channelRef.slice(LOUNGE_REF_PREFIX.length));
+  }
   return { baseRef: channelRef, threadShortId: null };
+}
+
+const LOUNGE_REF_PREFIX = "lounge:@";
+const RAFT_LOUNGE_AGENT_NAME_RE = new RegExp(`^${RAFT_REF_USER_NAME_PATTERN}$`, "u");
+
+/** `lounge:@agent` (any case of the prefix): an Agent Lounge, named by its agent's current name. */
+export function isLoungeChannelRef(channelRef: string): boolean {
+  return channelRef.slice(0, LOUNGE_REF_PREFIX.length).toLowerCase() === LOUNGE_REF_PREFIX;
 }
 
 export async function resolveChannelByName(
@@ -10137,7 +10487,7 @@ export async function resolveChannelByName(
   const db = getDb();
 
   // Single source for the suffix rule -- see parseChannelRef.
-  const { baseRef, threadShortId } = parseChannelRef(channelRef);
+  const { baseRef, threadShortId, threadFullId } = parseChannelRef(channelRef);
 
   // DM or DM thread: dm:@peer or dm:@peer:shortid (also legacy DM:@)
   if (channelRef.startsWith("DM:@") || channelRef.startsWith("dm:@")) {
@@ -10149,7 +10499,7 @@ export async function resolveChannelByName(
       if (!parsedPeer.ok && parsedPeer.reason === "unknown_peer_kind") {
         throw DmTargetResolutionError.invalidPeerKind(rawPeer, parsedPeer.suffix);
       }
-      const thread = await resolveThreadByShortId(serverId, agentId, threadShortId);
+      const thread = await resolveThreadByShortId(serverId, agentId, threadShortId, threadFullId);
       // An explicit kind is a claim about which DM the thread lives in: a
       // thread under the agent Twin's DM is not `dm:@Twin~human:<id>`.
       if (thread && parsedPeer.ok && parsedPeer.peerKind) {
@@ -10161,10 +10511,26 @@ export async function resolveChannelByName(
     return resolveDMByPeerName(serverId, agentId, baseRef.slice(4));
   }
 
+  // Agent Lounge or a thread in it: lounge:@agent or lounge:@agent:shortid.
+  // The agent is named by its current name; a lounge is a public channel.
+  if (isLoungeChannelRef(channelRef)) {
+    const agentName = baseRef.slice(LOUNGE_REF_PREFIX.length);
+    if (!RAFT_LOUNGE_AGENT_NAME_RE.test(agentName)) return null;
+    const loungeChannelId = await resolveLoungeChannelIdByAgentName(serverId, agentName);
+    if (!loungeChannelId) return null;
+    if (threadShortId) {
+      const thread = await resolveThreadByShortId(serverId, agentId, threadShortId, threadFullId);
+      // The thread must be in that lounge, not anywhere the short id matches.
+      if (!thread || await getThreadParentChannelId(thread.channelId) !== loungeChannelId) return null;
+      return thread;
+    }
+    return { channelId: loungeChannelId, type: "channel" };
+  }
+
   // Channel or channel thread: #name or #name:shortid
   if (channelRef.startsWith("#")) {
     if (threadShortId) {
-      return resolveThreadByShortId(serverId, agentId, threadShortId);
+      return resolveThreadByShortId(serverId, agentId, threadShortId, threadFullId);
     }
     const rest = baseRef.slice(1);
     // Plain channel lookup
@@ -10183,7 +10549,13 @@ export async function resolveChannelByName(
           isNull(channels.deletedAt)
         )
       );
-    if (!channel) return null;
+    if (!channel) {
+      // A lounge's pre-slug name (agents hold it in context and memory, old
+      // daemons rebuild it). No channel can take that name, so it cannot point
+      // anywhere else.
+      const loungeId = await activeLegacyLoungeChannelId(serverId, rest, db);
+      return loungeId ? { channelId: loungeId, type: "channel" } : null;
+    }
     if (isAllSystemChannel(channel) && !isEnabledAllChannel(channel)) {
       return null;
     }
@@ -10222,12 +10594,14 @@ export async function resolveChannelByName(
 async function resolveThreadByShortId(
   serverId: string,
   agentId: string,
-  shortId: string
+  shortId: string,
+  /** The target named a full id: only a thread of that exact message, or that exact thread channel. */
+  fullId?: string,
 ): Promise<{ channelId: string; type: "thread" } | null> {
   const db = getDb();
   const threadName = `thread-${shortId}`;
-  const [channel] = await db
-    .select({ id: channels.id })
+  const named = await db
+    .select({ id: channels.id, parentMessageId: channels.parentMessageId })
     .from(channels)
     .where(
       and(
@@ -10237,6 +10611,17 @@ async function resolveThreadByShortId(
         isNull(channels.deletedAt)
       )
     );
+  // A full id must be that thread's root. A joint channel's local thread keeps
+  // no parent message of its own: its root is the canonical thread's.
+  const rootOf = async (row: { id: string; parentMessageId: string | null }) =>
+    row.parentMessageId ?? (await getJointThreadProjectionByLocalThread(row.id, serverId))?.canonicalParentMessageId ?? null;
+  let channel: { id: string } | undefined = named[0];
+  if (fullId) {
+    channel = undefined;
+    for (const row of named) {
+      if (await rootOf(row) === fullId) { channel = row; break; }
+    }
+  }
   if (channel) {
     if (!await canAgentAccessChannel(channel.id, agentId)) return null;
     return { channelId: channel.id, type: "thread" };
@@ -10259,6 +10644,7 @@ async function resolveThreadByShortId(
     )
     .limit(2);
   if (candidates.length !== 1) return null;
+  if (fullId && candidates[0].id !== fullId) return null;
   if (!await canAgentAccessChannel(candidates[0].id, agentId)) return null;
   return { channelId: candidates[0].id, type: "thread" };
 }
@@ -10761,6 +11147,11 @@ function toChannelFileEntry(r: Record<string, unknown>): ChannelFileEntry {
 
 // ── Thread support ───────────────────────────────────────
 
+// Thread reply counts and last-reply times leave out agents-only kinds
+// (SYSTEM_MESSAGE_AUDIENCE) for every reader: what people are shown, and an
+// agent's count matches theirs.
+const peopleSeeThreadReply = messageVisibleToPeopleSql(sql`m.system_subtype`);
+
 type CanonicalThreadRow = {
   threadChannelId: string;
   storageThreadChannelId: string;
@@ -10788,11 +11179,13 @@ async function listCanonicalThreadsForParentMessages(
       SELECT count(*)::int AS reply_count
       FROM messages m
       WHERE m.channel_id = c.id
+        AND ${peopleSeeThreadReply}
     ) stats ON TRUE
     LEFT JOIN LATERAL (
       SELECT m.created_at AS last_reply_at
       FROM messages m
       WHERE m.channel_id = c.id
+        AND ${peopleSeeThreadReply}
       ORDER BY m.created_at DESC
       LIMIT 1
     ) latest ON TRUE
@@ -10831,11 +11224,13 @@ async function listCanonicalThreadsForChannelParentMessages(
       SELECT count(*)::int AS reply_count
       FROM messages m
       WHERE m.channel_id = c.id
+        AND ${peopleSeeThreadReply}
     ) stats ON TRUE
     LEFT JOIN LATERAL (
       SELECT m.created_at AS last_reply_at
       FROM messages m
       WHERE m.channel_id = c.id
+        AND ${peopleSeeThreadReply}
       ORDER BY m.created_at DESC
       LIMIT 1
     ) latest ON TRUE
@@ -10870,11 +11265,13 @@ async function listCanonicalThreadsForChannel(channelId: string): Promise<Canoni
       SELECT count(*)::int AS reply_count
       FROM messages m
       WHERE m.channel_id = c.id
+        AND ${peopleSeeThreadReply}
     ) stats ON TRUE
     LEFT JOIN LATERAL (
       SELECT m.created_at AS last_reply_at
       FROM messages m
       WHERE m.channel_id = c.id
+        AND ${peopleSeeThreadReply}
       ORDER BY m.created_at DESC
       LIMIT 1
     ) latest ON TRUE
@@ -11138,8 +11535,9 @@ async function createOnlineMoveThreadInTransaction(
   }
   if (!thread) throw new Error("Canonical thread not found");
   if (thread.serverId !== canonicalChannel.serverId) {
-    // A plain thread from before the move: the start turns those joint, so
-    // only a row it could not see would get here. Leave it as it is.
+    // A plain thread from before the move, not paired yet: an
+    // online_prepare_threads batch turns it joint (its replies until then
+    // are stored in it and moved later). Leave it as it is.
     return { canonicalThreadId: thread.id, localThreadChannelId: thread.id, serverId: thread.serverId, created };
   }
   const [insertedJoint] = await tx.insert(jointChannels).values({
@@ -11161,9 +11559,35 @@ async function createOnlineMoveThreadInTransaction(
   return { canonicalThreadId: thread.id, localThreadChannelId: local.localThreadChannelId, serverId: canonicalChannel.serverId, created: created || local.created };
 }
 
+/** The refusal for a thread asked under a message that is itself in a thread or task conversation. */
+export const NESTED_THREAD_UNSUPPORTED_REFUSAL = {
+  code: "nested_thread_unsupported",
+  error: "Cannot create a thread inside a thread",
+} as const;
+
+/**
+ * getOrCreateThread was asked for a NEW thread under a message that sits in a
+ * sub-conversation (a thread, or a task's own conversation): threads never
+ * nest (#wg-rbac:#105). A RefusalError, so a route that lets it through
+ * answers `nested_thread_unsupported`; callers with a sensible target (the
+ * containing conversation) redirect before calling instead.
+ */
+export class NestedThreadUnsupportedError extends RefusalError {
+  constructor() {
+    super(400, { ...NESTED_THREAD_UNSUPPORTED_REFUSAL });
+    this.name = "NestedThreadUnsupportedError";
+  }
+}
+
 /**
  * Find or create a thread channel for a parent message.
  * Thread = channel with type="thread" and parentMessageId set.
+ *
+ * Threads never nest: a parent message in a thread or task conversation gets
+ * no new thread (NestedThreadUnsupportedError). A legacy nested thread that
+ * already exists for such a parent (rows from before this guard; no
+ * migration) is still returned, unchanged: refusing it would strand its
+ * replies for the reads that resolve them, and returning it creates nothing.
  *
  * This function never writes thread_follows rows. Follow rows are written only by:
  *   - the reply-broadcast path in messageService (sender → 'replied', parent author → 'authored';
@@ -11230,7 +11654,15 @@ export async function getOrCreateThread(
       })
       .from(channels)
       .where(eq(channels.id, parentMsg.channelId));
-    if (!parentChannel) throw new Error("Parent channel not found");
+    // Gone between the two reads: the parent moved (a cancel's final
+    // transaction moved it back and removed the canonical channel). Start over.
+    if (!parentChannel) {
+      if (attempt >= 3) throw new Error("Parent channel not found");
+      continue;
+    }
+    // Threads never nest. Checked on every attempt: a parent that moved is
+    // read again here before its thread is made.
+    if (isSubConversationType(parentChannel.type)) throw new NestedThreadUnsupportedError();
     const routeChannelId = parentChannel.onlineSourceId
       ?? (parentChannel.type === "channel" || parentChannel.type === "private" ? parentMsg.channelId : null);
 
@@ -11311,6 +11743,12 @@ async function insertOrTakeJointThread(input: {
   return winner.id;
 }
 
+/**
+ * getOrCreateThread through a conversation the caller sees (a joint
+ * channel's local face). Every path ends in getOrCreateThread, so a parent in
+ * a thread or task conversation is refused there the same way
+ * (NestedThreadUnsupportedError) unless a legacy nested thread exists.
+ */
 export async function getOrCreateThreadForChannel(
   parentChannelId: string,
   parentMessageId: string,
@@ -11341,9 +11779,16 @@ export async function getOrCreateThreadForChannel(
       }
       const thread = await getOrCreateThread(parentMessageId, creatorId, creatorType);
       const [projection] = await listActiveJointThreadProjectionRows({ canonicalThreadChannelId: thread.id, serverId: parentChannel.serverId });
-      return projection
-        ? { id: projection.localThreadChannelId, serverId: parentChannel.serverId, parentMessageId, created: thread.created, canonicalThreadChannelId: thread.id }
-        : { ...thread, canonicalThreadChannelId: thread.id };
+      if (projection) {
+        return { id: projection.localThreadChannelId, serverId: parentChannel.serverId, parentMessageId, created: thread.created, canonicalThreadChannelId: thread.id };
+      }
+      // The move's switch committed while the thread was made (the channel is
+      // joint now): the thread was made as any joint channel's is, a canonical
+      // thread whose host face comes on its first open. Open it as the joint
+      // channel it now is, instead of answering the canonical thread itself.
+      const [now] = await db.select({ type: channels.type }).from(channels).where(eq(channels.id, parentChannelId));
+      if (now?.type === "joint") return getOrCreateThreadForChannel(parentChannelId, parentMessageId, creatorId, creatorType);
+      return { ...thread, canonicalThreadChannelId: thread.id };
     }
     if (!parentMsg || parentMsg.channelId !== parentChannelId) {
       throw new Error("Parent message not found");
@@ -11503,6 +11948,13 @@ export async function getThreadSummaries(
       participant_rows_count: rows.rows.length,
     }),
   ));
+  // The Activity row's unread rule for this person (own messages, the
+  // system lines they caused, history-only, noise and agents-only kinds do
+  // not count), so the chip and its first-unread anchor agree with Activity
+  // and never point at a row they cannot read.
+  const threadUnreadForUser = opts?.userId
+    ? inboxRowMessageCountsUnreadSql({ message: sql`m`, userId: opts.userId, muteFromSeq: sql`NULL::bigint`, isTaskConversation: sql`false` })
+    : sql`TRUE`;
   const unreadRowsPending = !opts?.userId ? null : limit(() => traceQuery(
     "channel_threads.unread_by_threads",
     () => db.execute(sql`
@@ -11535,6 +11987,7 @@ export async function getThreadSummaries(
         WHERE tf.thread_channel_id IS NOT NULL
           AND m.channel_id = input_threads.storage_thread_id
           AND m.seq > COALESCE(rc.last_read_seq, 0)
+          AND ${threadUnreadForUser}
         ORDER BY m.seq ASC
         LIMIT 1
       ) first_unread ON true
@@ -11544,6 +11997,7 @@ export async function getThreadSummaries(
         WHERE tf.thread_channel_id IS NOT NULL
           AND m.channel_id = input_threads.storage_thread_id
           AND m.seq > COALESCE(rc.last_read_seq, 0)
+          AND ${threadUnreadForUser}
       ) unread ON true
     `),
     (rows) => ({
@@ -12081,6 +12535,8 @@ export async function getFollowedThreadStatsFromPostgres(
   historyCutoff: Date | undefined,
   traceQuery: DbQueryTracer,
   postgresReason: FollowedThreadStatsPostgresReason | "none",
+  /** people_activity_rows_v0 for the reader's server (thread rows; a task row reads the people predicate either way). */
+  fullRule: boolean,
   executor: DatabaseExecutor = getDb(),
 ): Promise<FollowedThreadStatsRow[]> {
   const cutoffCondition = historyCutoff ? sql` AND m.created_at > ${historyCutoff}` : sql``;
@@ -12092,7 +12548,7 @@ export async function getFollowedThreadStatsFromPostgres(
   const threadUnreadPredicate = sql`m.seq > COALESCE(rc.last_read_seq, 0)
               AND NOT (m.sender_type = 'user' AND m.sender_id = ${userId})
               AND NOT COALESCE(m.message_type = 'system' AND m.causal_actor_type = 'user' AND m.causal_actor_id = ${userId}::text, FALSE)
-              AND (m.system_subtype IS NULL OR m.system_subtype NOT IN ('channel.self_unfollow_thread', 'task.deleted_summary'))`;
+              AND ${messageCountsAsUnreadActivitySql(sql`m`, "user")}`;
   // Task conversations (the only threads of a "task_conversation" read): replies
   // are chat messages, not lifecycle lines -- the task row's and Activity's count.
   // Their unread is on the same basis (taskConversationUnreadMessageSql), so
@@ -12103,6 +12559,14 @@ export async function getFollowedThreadStatsFromPostgres(
   const unreadPredicate = postgresReason === "task_conversation"
     ? sql`${threadUnreadPredicate} AND ${taskConversationUnreadMessageSql(sql`m`, sql`true`)}`
     : threadUnreadPredicate;
+  // A person's task row (step 2c): its latest activity (time, preview) is its
+  // latest people activity, else its first message (taskRowPeopleActivityMessageSql).
+  // A thread row (#319): its latest message that is not a quiet line for them
+  // (peopleRowMovingMessageSql), or with people_activity_rows_v0 on (#321) its
+  // latest people activity; none, and the row reads as one with no reply.
+  const latestSeqExpr = postgresReason === "task_conversation"
+    ? sql`COALESCE(max(m.seq) FILTER (WHERE ${peopleActivityMessageSql(sql`m`, userId)}), min(m.seq))`
+    : sql`max(m.seq) FILTER (WHERE ${peopleRowMovingMessageSql(sql`m`, userId, fullRule)})`;
 
   const statsRows = await traceQuery(
     "channels.followed_threads_stats_by_threads",
@@ -12120,7 +12584,7 @@ export async function getFollowedThreadStatsFromPostgres(
           input_threads.storage_thread_id,
           ${replyCountExpr}::int AS reply_count,
           count(m.id) FILTER (WHERE ${unreadPredicate})::int AS unread_count,
-          max(m.seq) AS latest_seq,
+          ${latestSeqExpr} AS latest_seq,
           min(m.seq) FILTER (WHERE ${unreadPredicate}) AS first_unread_seq
         FROM input_threads
         LEFT JOIN user_channel_read_cursors rc
@@ -12183,6 +12647,7 @@ async function getFollowedThreadStatsRows(
         : historyCutoff
           ? "history_cutoff"
           : "authority_transaction",
+      await peopleActivityRowsEnabled(serverId, executor),
       executor,
     );
   }
@@ -12195,7 +12660,7 @@ async function getFollowedThreadStatsRows(
   // cutoff; getFollowedThreads enforces it by blanking the latest reply's
   // preview when that reply is before the cutoff.
   if (threads.some((thread) => thread.activityUpperBoundSeq != null)) {
-    return getFollowedThreadStatsFromPostgres(userId, threads, historyCutoff, traceQuery, "activity_upper_bound");
+    return getFollowedThreadStatsFromPostgres(userId, threads, historyCutoff, traceQuery, "activity_upper_bound", await peopleActivityRowsEnabled(serverId));
   }
 
   const override = getActivityReadSourceOverride();
@@ -13040,6 +13505,8 @@ async function loadFollowedTaskConversations(
     historyCutoff,
     traceQuery,
     "task_conversation",
+    // A task row reads the people predicate in both flag states.
+    false,
     db,
   );
   const readStates = await attachReadState(
@@ -13695,9 +14162,10 @@ export type InboxFilter = "all" | "unread" | "mentions" | "unread_mentions";
 
 /**
  * Activity row scope. "dms" keeps DMs and threads under DMs; "no_dms" is the
- * exact complement (RFC 074 assistant reads); omitted = everything.
+ * exact complement (RFC 074 assistant reads); "tasks" keeps task conversation
+ * rows (`kind = 'task'`, #proj-workspace:#444); omitted = everything.
  */
-export type InboxScope = "dms" | "no_dms";
+export type InboxScope = "dms" | "no_dms" | "tasks";
 
 export function isDmScopedInboxItem(item: InboxItem): boolean {
   return isSubConversationInboxItem(item) ? item.parentChannelType === "dm" : item.channelType === "dm";
@@ -13716,6 +14184,7 @@ function nonDmScopeSqlPredicate(alias: SQL): SQL {
 function inboxScopeSqlPredicate(scope: InboxScope | undefined, alias: SQL): SQL {
   if (scope === "dms") return dmScopeSqlPredicate(alias);
   if (scope === "no_dms") return nonDmScopeSqlPredicate(alias);
+  if (scope === "tasks") return sql`AND ${alias}."kind" = 'task'`;
   return sql``;
 }
 
@@ -13859,6 +14328,11 @@ export type TaskConversationInboxItem = Omit<ThreadInboxItem, "kind" | "parentMe
   parentMessageId: null;
   taskId: string | null;
   taskTitle: string | null;
+  /**
+   * The task waits on the reader (taskWaitingOnYou.ts): set by getInboxItems
+   * where task_waiting_on_you_v0 is on; absent when it does not wait.
+   */
+  waiting?: TaskWaitingOnYou;
 };
 
 /** A thread or a task conversation row: both are keyed by `threadChannelId`. */
@@ -14042,6 +14516,7 @@ export async function getDoneInboxItems(
   const historyCutoff = opts.historyCutoff;
   const searchPattern = opts.q ? `%${opts.q}%` : null;
   const sortDirection = opts.sort === "asc" ? sql`ASC` : sql`DESC`;
+  const peopleFullRule = await peopleActivityRowsEnabled(serverId);
 
   // Resolve the caller's local server namespace to canonical message storage
   // before reading messages. In particular, a joint channel's local projection
@@ -14090,6 +14565,9 @@ export async function getDoneInboxItems(
         FROM ${messages} m
         WHERE m.channel_id = COALESCE(joint.canonical_channel_id, c.id)
           ${historyCutoff ? sql`AND m.created_at >= ${historyCutoff}` : sql``}
+          -- A quiet line is not the person's latest activity unless it mentions them (#319);
+          -- with people_activity_rows_v0 on, nor any line that is not people activity (#321).
+          AND ${chatRowPeopleMovingMessageSql(sql`m`, userId, sql`COALESCE(joint.canonical_channel_id, c.id)`, peopleFullRule)}
         ORDER BY m.seq DESC
         LIMIT 1
       ) latest ON true
@@ -14221,6 +14699,7 @@ export async function getUnfollowedInboxItems(
     channelId?: string;
     /** Activity "Pinned" scope: only threads whose parent channel is one of these ids. */
     pinnedChannelIds?: readonly string[];
+    scope?: InboxScope;
     q?: string;
     sort?: "asc" | "desc";
     traceQuery?: DbQueryTracer;
@@ -14230,9 +14709,10 @@ export async function getUnfollowedInboxItems(
   const limit = Math.min(Math.max(opts.limit ?? 30, 1), 100);
   const offset = Math.max(opts.offset ?? 0, 0);
   const fetchLimit = limit + offset + 1;
-  const { threads: followedThreads } = await loadFollowedThreads(serverId, userId, opts.historyCutoff, {
+  const maxRows = opts.scope ? Math.max(fetchLimit * 3, 200) : fetchLimit;
+  const { threads: followedThreads, rowCapHit } = await loadFollowedThreads(serverId, userId, opts.historyCutoff, {
     state: "unfollowed",
-    maxRows: fetchLimit,
+    maxRows,
     channelId: opts.channelId,
     parentChannelIds: opts.pinnedChannelIds,
     q: opts.q,
@@ -14241,11 +14721,19 @@ export async function getUnfollowedInboxItems(
     executor: opts.executor,
     includeTaskConversations: true,
   });
-  const combined = followedThreads.map(unfollowedThreadInboxItem);
+  const allCombined = followedThreads.map(unfollowedThreadInboxItem);
+  const combined = opts.scope === "dms"
+    ? allCombined.filter(isDmScopedInboxItem)
+    : opts.scope === "no_dms"
+      ? allCombined.filter((item) => !isDmScopedInboxItem(item))
+      : opts.scope === "tasks"
+        ? allCombined.filter((item) => item.kind === "task")
+        : allCombined;
   const page = combined.slice(offset, offset + limit);
+  const scanTruncated = Boolean(opts.scope) && (rowCapHit === true || followedThreads.length >= maxRows);
   return {
     items: page,
-    hasMore: combined.length > offset + limit,
+    hasMore: combined.length > offset + limit || scanTruncated,
     totalCount: null,
   };
 }
@@ -14693,7 +15181,26 @@ function getRisingWavePoolTraceAttrs(): TraceAttributes {
 // did. message_seq is NOT NULL and denormalized from messages.seq.
 // arm is 0 for that latest (pre-mute) message P, 1 for the mention a row with
 // no pre-mute message shows (RisingWave: no muted-prefix row, mention_only).
-function legacyChatLatestActivityMessageSql(userId: string, storageChannelId: SQL, muteFromSeq: SQL): SQL {
+//
+// `rowKind` (step 2c, #319): "chat" (a channel or DM row), or a text SQL
+// expression of the row's kind (the page's rows). P skips the messages that
+// do not move a person's row. A task row: P is the latest message that is
+// activity for them, else the first (taskRowPeopleActivityMessageSql). A
+// channel or DM row: P skips quiet lines that do not mention them, else the
+// first message (chatRowPeopleMovingMessageSql). A thread row: the same, with
+// no first-message fallback (a thread row without P reads its parent).
+// `fullRule` (people_activity_rows_v0 for the reader's server, #321): channel,
+// DM and thread rows skip every message that is not people activity, as a
+// task row does.
+function legacyChatLatestActivityMessageSql(userId: string, storageChannelId: SQL, muteFromSeq: SQL, fullRule: boolean, rowKind: "chat" | SQL = "chat"): SQL {
+  const chatRow = chatRowPeopleMovingMessageSql(sql`m`, userId, storageChannelId, fullRule);
+  // A static channel/DM read (the big list) gets the chat predicate alone, so
+  // its plan has no CASE: NOT quiet_for_people settles ordinary messages.
+  const moving = rowKind === "chat" ? chatRow : sql`(CASE ${rowKind}
+              WHEN 'task' THEN ${taskRowPeopleActivityMessageSql(sql`m`, userId, storageChannelId)}
+              WHEN 'thread' THEN ${peopleRowMovingMessageSql(sql`m`, userId, fullRule)}
+              ELSE ${chatRow}
+            END)`;
   return sql`
         SELECT latest.id, latest.content, latest.sender_type, latest.sender_id, latest.created_at, latest.seq, latest.arm
         FROM (
@@ -14701,6 +15208,7 @@ function legacyChatLatestActivityMessageSql(userId: string, storageChannelId: SQ
           FROM messages m
           WHERE m.channel_id = ${storageChannelId}
             AND (${muteFromSeq} IS NULL OR m.seq < ${muteFromSeq})
+            AND ${moving}
           ORDER BY m.seq DESC
           LIMIT 1)
           UNION ALL
@@ -14815,7 +15323,7 @@ function legacyChatActivityPresentSql(userId: string, cutoffAndMm: SQL): SQL {
 const RISINGWAVE_DM_SCOPE_PREDICATE =
   "(i.channel_type = 'dm' OR (i.kind IN ('thread', 'task') AND i.parent_channel_type = 'dm'))";
 
-function buildRisingWaveInboxItemsServingQuery(
+export function buildRisingWaveInboxItemsServingQuery(
   limit: number,
   offset: number,
   version = getRisingWaveInboxItemsServingVersion(),
@@ -14848,6 +15356,8 @@ function buildRisingWaveInboxItemsServingQuery(
     sourceStateIdsParam?: number;
     /** Bind index (varchar[]): thread rows below these parents are left out of rows, groups and totals. */
     excludeThreadParentsParam?: number;
+    /** Conversations an online conversion's switch cut the receiver off from (conversionRevokedScopeIds): no row of theirs, root or sub-conversation. */
+    excludeRevokedParam?: number;
     /**
      * Bind index (varchar[]): conversations marked unread (no count). The Unread
      * filter lists them too; they add a row to its totals and 0 to its counts.
@@ -14893,9 +15403,11 @@ function buildRisingWaveInboxItemsServingQuery(
     : `AND ${mentionOnlyExpr} = false`;
   // Parents the receiver can no longer see (getInboxItemsFromRisingWave checks
   // them in Postgres). A NULL parent compares unknown and is kept.
-  const excludedThreadParentPredicate = opts.excludeThreadParentsParam
+  const excludedThreadParentPredicate = (opts.excludeThreadParentsParam
     ? `AND (i.kind NOT IN ('thread', 'task') OR NOT COALESCE(i.parent_channel_id = ANY($${opts.excludeThreadParentsParam}::varchar[]), false))`
-    : "";
+    : "") + (opts.excludeRevokedParam
+    ? ` AND NOT COALESCE(i.channel_id = ANY($${opts.excludeRevokedParam}::varchar[]) OR i.parent_channel_id = ANY($${opts.excludeRevokedParam}::varchar[]), false)`
+    : "");
   // Activity "Pinned" scope. SYNC REQUIRED with pinnedScopeSqlPredicate
   // (canonical Postgres) and isPinnedScopedInboxItem (unfollowed merge).
   const pinnedScopePredicate = opts.pinnedChannelIdsParam
@@ -14965,6 +15477,7 @@ function buildRisingWaveInboxItemsServingQuery(
         AND ($4::timestamptz IS NULL OR i.activity_at > $4::timestamptz)
         AND (COALESCE($7::text, '') <> 'dms' OR ${RISINGWAVE_DM_SCOPE_PREDICATE})
         AND (COALESCE($7::text, '') <> 'no_dms' OR NOT COALESCE(${RISINGWAVE_DM_SCOPE_PREDICATE}, false))
+        AND (COALESCE($7::text, '') <> 'tasks' OR i.kind = 'task')
         ${pinnedScopePredicate}
         ${activeMentionOnlyPredicate}
         ${excludedThreadParentPredicate}
@@ -15117,6 +15630,7 @@ ${sourceStateCtes}`
         ${filterMentionOnlyPredicate}
         AND (COALESCE($7::text, '') <> 'dms' OR ${RISINGWAVE_DM_SCOPE_PREDICATE})
         AND (COALESCE($7::text, '') <> 'no_dms' OR NOT COALESCE(${RISINGWAVE_DM_SCOPE_PREDICATE}, false))
+        AND (COALESCE($7::text, '') <> 'tasks' OR i.kind = 'task')
         ${pinnedScopePredicate}
         ${excludedThreadParentPredicate}
         ${filteredRowIdsPredicate}
@@ -15291,6 +15805,10 @@ async function getInboxItemsFromRisingWave(
   // Whether the last read answered from rw_inbox_serving_v9 (the generation
   // with the first-mention columns), not a transition fallback.
   let servedFirstMention = false;
+  // Conversations an online conversion's switch cut the user off from, while
+  // the views may not have caught up (conversionRevokedScopeIds): left out in
+  // the query (rows, groups, page and totals agree), and again from the rows.
+  const revoked = await conversionRevokedScopeIds(opts.executor ?? getDb(), [serverId], { kind: "user", id: userId });
   const readPage = (excludedThreadParentIds: readonly string[]) => {
     const params = [...queryParams];
     const bind = (value: unknown) => params.push(value);
@@ -15300,6 +15818,7 @@ async function getInboxItemsFromRisingWave(
     const sourceStateIdsParam = sourceStateIds ? bind(sourceStateIds) : undefined;
     const excludeThreadParentsParam = excludedThreadParentIds.length > 0 ? bind([...excludedThreadParentIds]) : undefined;
     const markedScopeIdsParam = markedForFilter ? bind(markedForFilter) : undefined;
+    const excludeRevokedParam = revoked.size > 0 ? bind([...revoked]) : undefined;
     // The transition builds the text once per generation it tries; the last
     // build is the one that answered.
     const query = (resolved: (view: string) => string) => {
@@ -15315,6 +15834,7 @@ async function getInboxItemsFromRisingWave(
         sourceStateIdsParam,
         excludeThreadParentsParam,
         markedScopeIdsParam,
+        excludeRevokedParam,
       });
     };
     return opts.traceQuery(
@@ -15390,6 +15910,15 @@ async function getInboxItemsFromRisingWave(
       excluded_thread_parent_count: invisibleParents.length,
     });
     read = await readPage(invisibleParents);
+  }
+  if (revoked.size > 0) {
+    const kept = read.result.rows.filter((row) => !revoked.has(String(row.channelId))
+      && !(row.parentChannelId != null && revoked.has(String(row.parentChannelId)))
+      && !(row.threadChannelId != null && revoked.has(String(row.threadChannelId))));
+    if (kept.length !== read.result.rows.length) {
+      addTraceEvent("inbox.rw.conversion_revoked_rows_dropped", { dropped_count: read.result.rows.length - kept.length });
+      read = { ...read, result: { ...read.result, rows: kept } };
+    }
   }
   if (servedFirstMention) {
     await resolveRisingWaveMentionOnlyAnchors(client, userId, read.result.rows, opts.traceQuery);
@@ -15967,13 +16496,37 @@ async function getActivityUnreadTotalsBatchFromRisingWave(
   );
   const totalRows = read.result.rows.filter((row) => row.parentChannelId == null);
   const parentRows = read.result.rows.filter((row) => row.parentChannelId != null);
-  const invisibleParents = new Set(await findInvisibleThreadParentChannelIds(
+  // Conversations an online conversion's switch cut the user off from
+  // (conversionRevokedScopeIds): their threads are taken out below as an
+  // invisible parent's are, and their own rows' unread with them, read from
+  // the serving view only when there is one.
+  const revokedByServer = await conversionRevokedScopeByServer(getDb(), serverIds, { kind: "user", id: userId });
+  const revoked = new Set([...revokedByServer.values()].flatMap((ids) => [...ids]));
+  const invisibleParents = new Set([...await findInvisibleThreadParentChannelIds(
     userId,
     parentRows.map((row) => String(row.parentChannelId)),
     traceQuery,
     getDb(),
-  ));
+  ), ...parentRows.map((row) => String(row.parentChannelId)).filter((id) => revoked.has(id))]);
   const hiddenUnreadByServer = new Map<string, number>();
+  if (revoked.size > 0) {
+    const revokedRead = await queryRisingWaveInbox<{ serverId: string; unreadCount: number }>(client, `SELECT
+         i.server_id AS "serverId",
+         CAST(SUM(i.unread_count) AS INT) AS "unreadCount"
+       FROM ${UNIFIED_CHAIN_VIEWS.serving} i
+       WHERE i.receiver_id = $1
+         AND i.receiver_type = 'user'
+         AND i.server_id = ANY($2)
+         AND i.kind NOT IN ('thread', 'task')
+         AND NOT i.mention_only
+         AND i.unread_count > 0
+         AND i.channel_id = ANY($3)
+       GROUP BY i.server_id`, [userId, [...revokedByServer.keys()], [...revoked]]);
+    for (const row of revokedRead.result.rows) {
+      const serverId = String(row.serverId);
+      hiddenUnreadByServer.set(serverId, (hiddenUnreadByServer.get(serverId) ?? 0) + Number(row.unreadCount));
+    }
+  }
   for (const row of parentRows) {
     if (!invisibleParents.has(String(row.parentChannelId))) continue;
     const serverId = String(row.serverId);
@@ -16106,6 +16659,7 @@ async function getUnifiedActivityAllInboxItems(
   const needed = offset + limit + 1;
   const active = await getInboxItems(serverId, userId, {
     ...opts,
+    omitTaskWaiting: true,
     includeUnfollowedThreads: false,
     internalLimitCap: needed,
     filter: "all",
@@ -16135,7 +16689,9 @@ async function getUnifiedActivityAllInboxItems(
     ? allUnfollowed.filter(isDmScopedInboxItem)
     : opts.scope === "no_dms"
       ? allUnfollowed.filter((item) => !isDmScopedInboxItem(item))
-      : allUnfollowed;
+      : opts.scope === "tasks"
+        ? allUnfollowed.filter((item) => item.kind === "task")
+        : allUnfollowed;
   const pinnedChannelIdSet = opts.pinnedChannelIds ? new Set(normalizePinnedChannelIds(opts.pinnedChannelIds)) : null;
   const scopedUnfollowed = pinnedChannelIdSet
     ? dmScopedUnfollowed.filter((item) => isPinnedScopedInboxItem(item, pinnedChannelIdSet))
@@ -16241,10 +16797,33 @@ export type InboxItemsQuery = NonNullable<Parameters<typeof getInboxItems>[2]>;
 export async function getInboxItems(
   serverId: string,
   userId: string,
-  opts: Parameters<typeof readInboxItems>[2] = {},
+  opts: Parameters<typeof readInboxItems>[2] & {
+    /** Internal: the Activity All compositor's own read; it marks the merged page once. */
+    omitTaskWaiting?: boolean;
+  } = {},
 ): Promise<InboxItemsResult> {
-  const result = await readInboxItems(serverId, userId, opts);
-  return opts.historyCutoff ? cutInboxPreviewsBehindWindow(result, opts.historyCutoff, opts.executor ?? getDb()) : result;
+  const { omitTaskWaiting, ...readOpts } = opts;
+  const read = await readInboxItems(serverId, userId, readOpts);
+  const result = readOpts.historyCutoff ? await cutInboxPreviewsBehindWindow(read, readOpts.historyCutoff, readOpts.executor ?? getDb()) : read;
+  // Not inside a caller's transaction (an authority read): the flag read takes its own connection.
+  return omitTaskWaiting || readOpts.executor ? result : withTaskWaitingOnInboxItems(serverId, userId, result);
+}
+
+/** Marks the page's task rows that wait on the reader (taskWaitingOnYou.ts); every other row as it is. */
+async function withTaskWaitingOnInboxItems(serverId: string, userId: string, result: InboxItemsResult): Promise<InboxItemsResult> {
+  const rows = result.items.flatMap((item) => (item.kind === "task" && item.taskId
+    ? [{ taskId: item.taskId, localParentChannelId: item.parentChannelId }]
+    : []));
+  if (rows.length === 0) return result;
+  const waiting = await taskWaitingForReader(getDb(), { serverId, reader: { type: "user", id: userId }, rows });
+  if (waiting.size === 0) return result;
+  return {
+    ...result,
+    items: result.items.map((item) => {
+      const found = item.kind === "task" && item.taskId ? waiting.get(item.taskId) : undefined;
+      return found ? { ...item, waiting: found } : item;
+    }),
+  };
 }
 
 async function cutInboxPreviewsBehindWindow(
@@ -16414,6 +16993,10 @@ async function readInboxItems(
     };
   }
 
+  // The canonical Postgres read: people_activity_rows_v0 for the reader's
+  // server picks the thread, channel and DM row rule (#321). RisingWave picks
+  // its own variant (Ray's `_full` views) once they exist.
+  const peopleFullRule = await peopleActivityRowsEnabled(serverId, opts.executor);
   const legacyActivityChannelFilterPredicate = channelId
     ? sql`AND CASE
         WHEN activity."kind" IN ('thread', 'task') THEN activity."parentChannelId"
@@ -16624,7 +17207,7 @@ async function readInboxItems(
         lm.created_at AS "activityAt",
         false AS "isOutsiderMention"
       FROM eligible_chats c
-      INNER JOIN LATERAL (${legacyChatLatestActivityMessageSql(userId, sql`c.storage_channel_id`, sql`c.mute_from_seq`)}
+      INNER JOIN LATERAL (${legacyChatLatestActivityMessageSql(userId, sql`c.storage_channel_id`, sql`c.mute_from_seq`, peopleFullRule)}
       ) lm ON true
       WHERE ${legacyChatActivityPresentSql(userId, legacyCutoffAndMm)}
       UNION ALL
@@ -16652,11 +17235,17 @@ async function readInboxItems(
         SELECT m.created_at
         FROM messages m
         WHERE m.channel_id = t.storage_channel_id
+          -- A person's task row: its time is its latest people activity (step 2c);
+          -- a thread row's skips quiet lines that do not mention them (#319).
+          AND (CASE WHEN t.conversation_kind = 'task'
+            THEN ${taskRowPeopleActivityMessageSql(sql`m`, userId, sql`t.storage_channel_id`)}
+            ELSE ${peopleRowMovingMessageSql(sql`m`, userId, peopleFullRule)} END)
         ORDER BY m.seq DESC
         LIMIT 1
       ) latest_reply ON true
       -- A task conversation shows once it has a message (its creator follows it
-      -- from creation), as in the RisingWave chain.
+      -- from creation), as in the RisingWave chain. The first message always
+      -- qualifies (taskRowPeopleActivityMessageSql), so presence is unchanged.
       WHERE t.conversation_kind = 'thread' OR latest_reply.created_at IS NOT NULL
       UNION ALL
       -- Notified outsider public-channel mentions: a user @-mentioned in a
@@ -16872,7 +17461,7 @@ async function readInboxItems(
         (p."isOutsiderMention" OR COALESCE(latest_message.arm = 1, false)) AS "mentionOnly",
         p."activityAt"
       FROM page p
-      LEFT JOIN LATERAL (${legacyChatLatestActivityMessageSql(userId, sql`p."storageChannelId"`, sql`p."muteFromSeq"`)}
+      LEFT JOIN LATERAL (${legacyChatLatestActivityMessageSql(userId, sql`p."storageChannelId"`, sql`p."muteFromSeq"`, peopleFullRule, sql`p."kind"`)}
       ) latest_message ON true
       LEFT JOIN LATERAL (
         SELECT m.id
@@ -17257,7 +17846,7 @@ async function readInboxItems(
         c.id::text AS "mentionSourceChannelId",
         lm.created_at AS "activityAt"
       FROM eligible_chats c
-      INNER JOIN LATERAL (${legacyChatLatestActivityMessageSql(userId, sql`c.storage_channel_id`, sql`c.mute_from_seq`)}
+      INNER JOIN LATERAL (${legacyChatLatestActivityMessageSql(userId, sql`c.storage_channel_id`, sql`c.mute_from_seq`, peopleFullRule)}
       ) lm ON true
       LEFT JOIN LATERAL (
         SELECT m.id
@@ -17456,6 +18045,11 @@ async function readInboxItems(
           m.created_at AS last_reply_at
         FROM messages m
         WHERE m.channel_id = t.storage_channel_id
+          -- A person's task row: its time and preview are its latest people activity (step 2c);
+          -- a thread row's skips quiet lines that do not mention them (#319).
+          AND (CASE WHEN t.conversation_kind = 'task'
+            THEN ${taskRowPeopleActivityMessageSql(sql`m`, userId, sql`t.storage_channel_id`)}
+            ELSE ${peopleRowMovingMessageSql(sql`m`, userId, peopleFullRule)} END)
         ORDER BY m.seq DESC
         LIMIT 1
       ) latest ON true
@@ -17692,11 +18286,45 @@ async function readInboxItems(
   };
 }
 
+/**
+ * A Done's ack plus the frontier it was admitted at (`doneThroughActivitySeq`,
+ * a canonical decimal in the row's latestActivitySeq space): what the
+ * `activity_done:updated` event names as the Done position.
+ */
+export type DoneMutationAck = ReadMutationAck & { doneThroughActivitySeq: string };
+
+/**
+ * The Done write as an `inbox.done.mutation` child span of its request
+ * (#proj-o11y:#53: an Activity row marked Done that comes back). Attributes:
+ * `target_kind` (channel | thread); `frontier_lt_latest`, the admitted frontier
+ * was behind the conversation's latest seq at admission (the Done covers less
+ * than is there, so the row stays active and shows again); `was_unread`, the
+ * Done moved the person's read cursor (they had not read through the frontier);
+ * `terminal_state`. Booleans and enums only.
+ */
+function traceDoneMutation(
+  targetKind: "channel" | "thread",
+  latestSeqExact: string | null,
+  frontier: bigint,
+  write: () => Promise<ReadMutationAck>,
+): Promise<ReadMutationAck> {
+  const frontierLtLatest = latestSeqExact != null && frontier < BigInt(latestSeqExact);
+  return withTraceChildSpan("inbox.done.mutation", { surface: "server", kind: "internal" }, write, {
+    onSuccess: (ack) => ({
+      target_kind: targetKind,
+      frontier_lt_latest: frontierLtLatest,
+      was_unread: ack.scopes.some((scope) => scope.changed),
+      terminal_state: ack.terminalState,
+    }),
+    onError: () => ({ target_kind: targetKind, frontier_lt_latest: frontierLtLatest }),
+  });
+}
+
 export async function markChannelInboxDone(
   userId: string,
   channelId: string,
   throughActivitySeq: unknown,
-): Promise<ReadMutationAck> {
+): Promise<DoneMutationAck> {
   // Released clients that predate bounded Done omit the frontier entirely.
   // Snapshot their canonical latest once at admission, then feed that exact S
   // through the unchanged strict guard and durable worker recheck. Explicit
@@ -17713,7 +18341,7 @@ export async function markChannelInboxDone(
     channelId,
     throughActivitySeq: admittedThroughActivitySeq,
   });
-  const ack = await executeCompatibilityReadMutation({
+  const ack = await traceDoneMutation("channel", target.latestSeqExact, frontier, () => executeCompatibilityReadMutation({
     serverId: target.serverId,
     principalId: userId,
     mutation: {
@@ -17722,11 +18350,11 @@ export async function markChannelInboxDone(
       scopeId: channelId,
       throughSeq: frontier.toString(),
     },
-  });
+  }));
   if (ack.terminalReason === "done_frontier_beyond_latest") {
     throw new DoneFrontierBeyondLatestError(channelId, frontier.toString(), null);
   }
-  return ack;
+  return { ...ack, doneThroughActivitySeq: frontier.toString() };
 }
 
 /** Restore a channel or DM from durable Done history to the active Inbox. */
@@ -17795,7 +18423,7 @@ export async function markConversationReadLatest(serverId: string, userId: strin
   return { markedCount: scopes.filter((scope) => scope.changed).length, scopes };
 }
 
-export type ThreadFollowReason = "replied" | "authored" | "mentioned" | "manual" | "assigned" | "saved";
+export type ThreadFollowReason = "replied" | "authored" | "mentioned" | "manual" | "assigned" | "saved" | "dm_participant";
 
 /**
  * Write thread attention state. Ordinary auto-follow callers intentionally do
@@ -17826,13 +18454,8 @@ export async function recordThreadFollow(
   } = {},
 ) {
   const db = opts.executor ?? getDb();
-  // Agent Lounge: following is subscribing, and other agents never subscribe
-  // there. Skipped, not refused: an automatic follow (say, of a message's
-  // author whose lounge binding was released) must not fail the post that
-  // triggered it. The agent route refuses with a reason before calling this.
-  if (followerType === "agent" && await isLoungeOutsiderAgent(threadChannelId, followerId, db)) {
-    return;
-  }
+  // An Agent Lounge's threads are followed like any public channel's, by
+  // people and agents alike (agentLoungeService).
   const reactivateUnfollowed = opts.reactivateUnfollowed ?? false;
   const preserveExistingReason = opts.preserveExistingReason ?? false;
   const result = await db.execute(sql`
@@ -17924,6 +18547,38 @@ export async function recordThreadFollow(
   }
   // Not inside a caller's transaction: a client reloading before the commit would still read "stopped following".
   if (followerType === "agent" && row?.reactivated === true && !opts.executor) noteAgentThreadFollowResumed(threadChannelId);
+}
+
+/**
+ * Agent Lounge: whoever posts a top-level message in a lounge (a person, or
+ * an agent other than the lounge's own) follows that message's thread
+ * (reason 'authored'), created now if it has none, so the lounge agent's
+ * reply there reaches them: top-level messages reach only the lounge's agent
+ * (agentLoungeService). Nothing for any other channel, for the lounge's own
+ * agent (it gets the same follow when someone first replies), or for a
+ * system message. Idempotent: an existing follow is kept as it is (the first
+ * reply's 'authored' follow then changes nothing). Answers the thread
+ * followed, or null.
+ */
+export async function followLoungeRootAuthor(message: {
+  id: string;
+  channelId: string;
+  senderType: string;
+  senderId: string;
+  messageType: string;
+}): Promise<string | null> {
+  if (message.messageType !== "chat") return null;
+  if (message.senderType !== "user" && message.senderType !== "agent") return null;
+  const lounges = await getLoungeAgentIds([message.channelId]);
+  if (!lounges.has(message.channelId)) return null;
+  if (message.senderType === "agent" && lounges.get(message.channelId) === message.senderId) return null;
+  const thread = await getOrCreateThreadForChannel(message.channelId, message.id, message.senderId, message.senderType);
+  // Not a reactivation: an author who unfollowed (a replay of this send) stays unfollowed.
+  await recordThreadFollow(message.senderType, message.senderId, thread.id, message.id, "authored", {
+    preserveExistingReason: true,
+    joinedThroughSeq: "latest",
+  });
+  return thread.id;
 }
 
 /** Follow a thread manually (user). */
@@ -18220,7 +18875,7 @@ export async function markThreadDone(
   userId: string,
   threadChannelId: string,
   throughActivitySeq: unknown,
-): Promise<ReadMutationAck> {
+): Promise<DoneMutationAck> {
   let admittedThroughActivitySeq = throughActivitySeq;
   if (throughActivitySeq === undefined) {
     legacyDoneFrontierFallbacksTotal.inc({ target_kind: "thread" });
@@ -18230,7 +18885,7 @@ export async function markThreadDone(
     threadChannelId,
     throughActivitySeq: admittedThroughActivitySeq,
   });
-  const ack = await executeCompatibilityReadMutation({
+  const ack = await traceDoneMutation("thread", target.latestSeqExact, frontier, () => executeCompatibilityReadMutation({
     serverId: target.serverId,
     principalId: userId,
     mutation: {
@@ -18239,11 +18894,11 @@ export async function markThreadDone(
       scopeId: threadChannelId,
       throughSeq: frontier.toString(),
     },
-  });
+  }));
   if (ack.terminalReason === "done_frontier_beyond_latest") {
     throw new DoneFrontierBeyondLatestError(threadChannelId, frontier.toString(), null);
   }
-  return ack;
+  return { ...ack, doneThroughActivitySeq: frontier.toString() };
 }
 
 export type DeletedThreadDoneReceipt = {
@@ -18311,8 +18966,13 @@ export async function undoneThread(userId: string, threadChannelId: string) {
   const sourceChannelId = await getMessageStorageChannelId(threadChannelId);
 }
 
-/** Clear doneAt for all followers of a thread (called when new message arrives). */
-export async function clearThreadDoneForAll(threadChannelId: string) {
+/**
+ * Clear doneAt for all followers of a thread (called when new message arrives).
+ * `followers: "agents"` (#321: a line that is not people activity, where
+ * people_activity_rows_v0 is on): only agents' rows come back, as before for
+ * them; people's Done rows and their suppression stay.
+ */
+export async function clearThreadDoneForAll(threadChannelId: string, followers: "all" | "agents" = "all") {
   const db = getDb();
   await db.transaction(async (tx) => {
     await tx.update(threadFollows)
@@ -18321,8 +18981,9 @@ export async function clearThreadDoneForAll(threadChannelId: string) {
         eq(threadFollows.threadChannelId, threadChannelId),
         isNotNull(threadFollows.doneAt),
         isNull(threadFollows.unfollowedAt),
+        followers === "agents" ? eq(threadFollows.followerType, "agent") : undefined,
       ));
-    await clearFollowedThreadSuppressionForAll({ threadChannelId, executor: tx });
+    if (followers === "all") await clearFollowedThreadSuppressionForAll({ threadChannelId, executor: tx });
   });
 }
 
@@ -18354,7 +19015,7 @@ export async function markRead(
   return result;
 }
 
-async function getMessageStorageChannelId(channelId: string): Promise<string> {
+export async function getMessageStorageChannelId(channelId: string): Promise<string> {
   const channel = await getChannel(channelId);
   if (!channel) return channelId;
   if (isSubConversationType(channel.type)) {
@@ -18446,36 +19107,94 @@ export async function setInboxTargetActivityMuteState(opts: {
   }
 
   if (!opts.activityMuted) {
-    const [state] = await db
-      .insert(inboxTargetMuteStates)
-      .values({
-        receiverType: opts.receiverType,
-        receiverId: opts.receiverId,
-        serverId: opts.serverId,
-        sourceChannelId: opts.sourceChannelId,
-        activityMuted: false,
-        muteFromSeq: null,
-        prefsVersion: 1,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .onConflictDoUpdate({
-        target: [
-          inboxTargetMuteStates.receiverType,
-          inboxTargetMuteStates.receiverId,
-          inboxTargetMuteStates.sourceChannelId,
-        ],
-        set: {
+    const storageChannelId = opts.receiverType === "agent"
+      ? await getMessageStorageChannelId(opts.sourceChannelId)
+      : opts.sourceChannelId;
+    const unmutedState = await db.transaction(async (tx) => {
+      const [locked] = await tx
+        .select({
+          activityMuted: inboxTargetMuteStates.activityMuted,
+          muteFromSeq: inboxTargetMuteStates.muteFromSeq,
+          pushMuted: inboxTargetMuteStates.pushMuted,
+          prefsVersion: inboxTargetMuteStates.prefsVersion,
+        })
+        .from(inboxTargetMuteStates)
+        .where(and(
+          eq(inboxTargetMuteStates.receiverType, opts.receiverType),
+          eq(inboxTargetMuteStates.receiverId, opts.receiverId),
+          eq(inboxTargetMuteStates.sourceChannelId, opts.sourceChannelId),
+        ))
+        .for("update")
+        .limit(1);
+      const lockedState = readActivityMuteState(locked);
+      if (!lockedState.activityMuted) {
+        return { ...lockedState, changed: false };
+      }
+      // Channel mute hint (#wg-ax:#51): an unmuted agent's count starts again (it received nothing while muted).
+      if (opts.receiverType === "agent") {
+        await forgetChannelMuteHintState(opts.receiverId, opts.sourceChannelId, tx);
+        // #wg-ax:#59: prune stale windows already covered by the read cursor
+        // and record [muteFromSeq, latestSeq] atomically inside the unmute
+        // transaction — never DELETE on hot send/read/ack paths.
+        const [[cursorRow], latestSeq] = await Promise.all([
+          tx
+            .select({ lastReadSeq: sql<string>`COALESCE(${agentChannelReadCursors.lastReadSeq8}, CAST(${agentChannelReadCursors.lastReadSeq} AS BIGINT))::text` })
+            .from(agentChannelReadCursors)
+            .where(and(
+              eq(agentChannelReadCursors.agentId, opts.receiverId),
+              eq(agentChannelReadCursors.channelId, opts.sourceChannelId),
+            ))
+            .limit(1),
+          lockedState.muteFromSeq != null
+            ? latestSeqAcrossOnlineMove(tx, storageChannelId)
+            : Promise.resolve(0),
+        ]);
+        const lastReadSeq = cursorRow ? Number(cursorRow.lastReadSeq) : 0;
+        if (lastReadSeq > 0) {
+          await pruneAgentChannelUnmuteWindowsThrough(opts.receiverId, opts.sourceChannelId, lastReadSeq, tx);
+        }
+        if (lockedState.muteFromSeq != null) {
+          const fromSeq = Math.max(1, lockedState.muteFromSeq);
+          if (latestSeq >= fromSeq && latestSeq > lastReadSeq) {
+            await recordAgentChannelUnmuteWindow(opts.receiverId, opts.sourceChannelId, fromSeq, latestSeq, tx);
+          }
+        }
+      }
+      const [state] = await tx
+        .insert(inboxTargetMuteStates)
+        .values({
+          receiverType: opts.receiverType,
+          receiverId: opts.receiverId,
           serverId: opts.serverId,
+          sourceChannelId: opts.sourceChannelId,
           activityMuted: false,
           muteFromSeq: null,
-          prefsVersion: sql`${inboxTargetMuteStates.prefsVersion} + 1`,
+          prefsVersion: 1,
+          createdAt: now,
           updatedAt: now,
-        },
-      })
-      .returning({
-        prefsVersion: inboxTargetMuteStates.prefsVersion,
-      });
+        })
+        .onConflictDoUpdate({
+          target: [
+            inboxTargetMuteStates.receiverType,
+            inboxTargetMuteStates.receiverId,
+            inboxTargetMuteStates.sourceChannelId,
+          ],
+          set: {
+            serverId: opts.serverId,
+            activityMuted: false,
+            muteFromSeq: null,
+            prefsVersion: sql`${inboxTargetMuteStates.prefsVersion} + 1`,
+            updatedAt: now,
+          },
+        })
+        .returning({
+          prefsVersion: inboxTargetMuteStates.prefsVersion,
+        });
+      return { activityMuted: false, muteFromSeq: null, prefsVersion: state.prefsVersion, changed: true };
+    });
+    if (!unmutedState.changed) {
+      return unmutedState;
+    }
     recordInboxMuteStateTrace("inbox.mute_state.write", {
       receiverType: opts.receiverType,
       receiverId: opts.receiverId,
@@ -18484,7 +19203,7 @@ export async function setInboxTargetActivityMuteState(opts: {
       muteFromSeq: null,
       reason: "unmuted",
     });
-    return { activityMuted: false, muteFromSeq: null, prefsVersion: state.prefsVersion, changed: true };
+    return unmutedState;
   }
 
   // An assistant DM's automatic row (mute_from_seq 0) reads as unmuted, so a
@@ -18875,7 +19594,18 @@ async function loadConversationUnreadSummaryRows(
     }),
   );
   recordInboxBackendSelected("rw_mv", "channel_unread", "none", CONVERSATION_UNREAD_CONTRACT_VERSION);
-  return read.rows;
+  // A conversation the user was cut off from by an online conversion's
+  // switch, served by a view that has not caught up yet (or by a leftover
+  // mention): dropped, count, mention flags and all (conversionRevokedScopeIds).
+  return dropConversionRevokedRows(read.rows, await conversionRevokedScopeIds(getDb(), [serverId], { kind: "user", id: userId }));
+}
+
+/** Rows of a view read whose conversation (or a thread's parent) the principal was cut off from (conversionRevokedScopeIds). */
+function dropConversionRevokedRows<T extends { targetId: string; parentChannelId?: string | null }>(rows: T[], revoked: ReadonlySet<string>): T[] {
+  if (revoked.size === 0) return rows;
+  const kept = rows.filter((row) => !revoked.has(row.targetId) && !(row.parentChannelId && revoked.has(row.parentChannelId)));
+  if (kept.length !== rows.length) addTraceEvent("inbox.rw.conversion_revoked_rows_dropped", { dropped_count: rows.length - kept.length });
+  return kept;
 }
 
 /**
@@ -18889,12 +19619,207 @@ export async function getUnreadCounts(
   opts?: UnreadCountOptions,
 ): Promise<Record<string, number>> {
   const traceQuery = opts?.traceQuery ?? untracedDbQuery;
-  const rows = await loadConversationUnreadSummaryRows(serverId, userId, false, traceQuery);
+  const rows = await foldLoungeUnreadToFollowedThreads(serverId, await loadConversationUnreadSummaryRows(serverId, userId, false, traceQuery), traceQuery);
   const counts: Record<string, number> = {};
   for (const row of rows) {
     if (row.subscribed && row.unreadCount > 0) counts[row.targetId] = row.unreadCount;
   }
   return counts;
+}
+
+/**
+ * Agent Lounge: lounge channel id -> what its entry for a person counts, for
+ * `loungeChannelIds`: unreadCount = the unread of the lounge's threads they
+ * follow (not done; the conversation unread view's thread rows), plus, only
+ * while they are its member (channel_humans), the lounge's own top-level
+ * unread (the number GET /channels/unread gives it); mentionCount = the same
+ * split for unread @mentions. Task conversations keep their own count, as for
+ * any channel. One read of the unread view and at most one of thread parents
+ * for the whole list. A lounge with nothing is absent. A failure of the read
+ * answers nothing (traced) rather than failing the list it rides on.
+ */
+export async function loungeUnreadForUser(
+  serverId: string,
+  userId: string,
+  loungeChannelIds: readonly string[],
+  traceQuery: DbQueryTracer = untracedDbQuery,
+): Promise<Map<string, { unreadCount: number; mentionCount: number }>> {
+  const ids = new Set(loungeChannelIds);
+  const out = new Map<string, { unreadCount: number; mentionCount: number }>();
+  if (ids.size === 0) return out;
+  try {
+    const rows = await loadConversationUnreadSummaryRows(serverId, userId, false, traceQuery);
+    const add = (loungeId: string, unreadCount: number, mentionCount: number) => {
+      if (unreadCount <= 0 && mentionCount <= 0) return;
+      const current = out.get(loungeId) ?? { unreadCount: 0, mentionCount: 0 };
+      out.set(loungeId, { unreadCount: current.unreadCount + unreadCount, mentionCount: current.mentionCount + mentionCount });
+    };
+    const threadRows = rows.filter((row) => row.kind === "thread" && row.subscribed && (row.unreadCount > 0 || row.mentionUnread > 0));
+    const parentByThread = threadRows.length > 0
+      ? await loadLocalThreadParentChannelIds(serverId, threadRows.map((row) => row.targetId), traceQuery)
+      : new Map<string, string>();
+    for (const row of threadRows) {
+      const loungeId = parentByThread.get(row.targetId);
+      if (loungeId && ids.has(loungeId)) add(loungeId, row.unreadCount, row.mentionUnread);
+    }
+    // A member's own top-level unread (a non-member has only mention-only or `hasNew` rows, never counted).
+    for (const row of rows) {
+      if (row.kind === "channel" && row.subscribed && ids.has(row.targetId)) add(row.targetId, row.unreadCount, row.mentionUnread);
+    }
+  } catch (error) {
+    addTraceEvent("agent_lounge.unread.failed", { error_class: errorClassOf(error), lounge_count: ids.size });
+    return new Map();
+  }
+  return out;
+}
+
+/** A lounge listed for a person with no DM row with its agent: GET /channels/dm?include=lounges. */
+export type ListedLoungeWithoutDm = {
+  agentId: string;
+  peerType: "agent";
+  peerName: string;
+  peerDisplayName: string | null;
+  peerDescription: string | null;
+  peerAvatarUrl: string | null;
+  lounge: AgentLoungeDmSummary & { canPost: boolean };
+};
+
+/**
+ * The lounges listed for `userId` (agentLoungeService.listListedLoungesInServer)
+ * whose agent is not among `dmAgentIds` (the agents of their DM rows, which
+ * carry their lounge themselves), with the agent's display fields as a DM row
+ * has them. None for a Guest. Two queries plus loungeUnreadForUser's.
+ */
+export async function listListedLoungesWithoutDm(
+  serverId: string,
+  userId: string,
+  dmAgentIds: readonly string[],
+  traceQuery: DbQueryTracer = untracedDbQuery,
+  deps: { listLounges?: typeof listListedLoungesInServer } = {},
+): Promise<ListedLoungeWithoutDm[]> {
+  // The DM list is the app's root list: a failure here answers no lounges (traced), never fails it.
+  try {
+    return await listListedLoungesWithoutDmUnguarded(serverId, userId, dmAgentIds, traceQuery, deps.listLounges ?? listListedLoungesInServer);
+  } catch (error) {
+    addTraceEvent("agent_lounge.listed_without_dm.failed", { error_class: errorClassOf(error) });
+    return [];
+  }
+}
+
+async function listListedLoungesWithoutDmUnguarded(
+  serverId: string,
+  userId: string,
+  dmAgentIds: readonly string[],
+  traceQuery: DbQueryTracer,
+  listLounges: typeof listListedLoungesInServer,
+): Promise<ListedLoungeWithoutDm[]> {
+  const role = await resolveHumanServerRole(serverId, userId);
+  if (role === null || role === "guest") return [];
+  const skip = new Set(dmAgentIds);
+  const rows = (await listLounges(serverId, userId)).filter((row) => !skip.has(row.agent.id));
+  if (rows.length === 0) return [];
+  const unread = await loungeUnreadForUser(serverId, userId, rows.map((row) => row.channelId), traceQuery);
+  // One rule for posting (canUserPostToChannel's lounge branch, asked once:
+  // it is the same for every lounge of the Server), and an archived lounge
+  // takes no post, as GET /agents/:id/lounge answers.
+  const mayPost = await canHumanPostInAgentLounge(serverId, userId);
+  return rows.map((row) => ({
+    agentId: row.agent.id,
+    peerType: "agent" as const,
+    peerName: row.agent.name,
+    peerDisplayName: row.agent.displayName,
+    peerDescription: row.agent.description,
+    peerAvatarUrl: row.agent.avatarUrl,
+    lounge: {
+      channelId: row.channelId,
+      joined: row.joined,
+      canPost: mayPost && !row.archived,
+      listed: true,
+      unreadCount: unread.get(row.channelId)?.unreadCount ?? 0,
+      mentionCount: unread.get(row.channelId)?.mentionCount ?? 0,
+    },
+  }));
+}
+
+/**
+ * Agent Lounge: a person's unread for a lounge is the unread of the lounge's
+ * threads they follow, plus its own top-level unread only while they are its
+ * member (from before open posting; the migration ends that), the formula of
+ * loungeUnreadForUser. Top-level messages otherwise never count (they reach
+ * only its agent, agentLoungeService). Each lounge's own rows (a member's
+ * subscribed row, a mention-only row, the public `hasNew` row) are replaced
+ * by one subscribed row whose unreadCount, mentionUnread and totalMentions
+ * are the sums over its followed threads' rows and that member row (task
+ * conversations keep their own entry, as for any channel); none when those
+ * add up to nothing. The thread rows stay as they are. No query on a server
+ * without lounges (cachedLoungeChannelIdsInServer); otherwise at most one,
+ * for the parents of unread followed threads.
+ */
+async function foldLoungeUnreadToFollowedThreads(
+  serverId: string,
+  rows: ConversationUnreadRow[],
+  traceQuery: DbQueryTracer,
+): Promise<ConversationUnreadRow[]> {
+  const threadRows = rows.filter((row) => row.kind === "thread" && row.subscribed && (row.unreadCount > 0 || row.totalMentions > 0));
+  const hasChannelRow = rows.some((row) => row.kind === "channel");
+  if (threadRows.length === 0 && !hasChannelRow) return rows;
+  // One of the hottest reads: a server without lounges (nearly all) costs no
+  // query here (a per-process copy, LOUNGE_IDS_CACHE_TTL_MS old at most).
+  const serverLoungeIds = await cachedLoungeChannelIdsInServer(serverId);
+  if (serverLoungeIds.size === 0) return rows;
+  const parentByThread = threadRows.length > 0
+    ? await loadLocalThreadParentChannelIds(serverId, threadRows.map((row) => row.targetId), traceQuery)
+    : new Map<string, string>();
+  const loungeIds = new Set(
+    [...rows.filter((row) => row.kind === "channel").map((row) => row.targetId), ...parentByThread.values()]
+      .filter((id) => serverLoungeIds.has(id)),
+  );
+  if (loungeIds.size === 0) return rows;
+  const totals = new Map<string, { unreadCount: number; mentionUnread: number; totalMentions: number }>();
+  for (const row of threadRows) {
+    const loungeId = parentByThread.get(row.targetId);
+    if (!loungeId || !loungeIds.has(loungeId)) continue;
+    const total = totals.get(loungeId) ?? { unreadCount: 0, mentionUnread: 0, totalMentions: 0 };
+    total.unreadCount += row.unreadCount;
+    total.mentionUnread += row.mentionUnread;
+    total.totalMentions += row.totalMentions;
+    totals.set(loungeId, total);
+  }
+  const kept: ConversationUnreadRow[] = [];
+  const ownRow = new Map<string, ConversationUnreadRow>();
+  for (const row of rows) {
+    if (row.kind === "channel" && loungeIds.has(row.targetId)) {
+      // The lounge's read state rides on its own row (a subscribed one first).
+      if (!row.hasNew && (!ownRow.has(row.targetId) || row.subscribed)) ownRow.set(row.targetId, row);
+      if (row.subscribed && !row.hasNew) {
+        const total = totals.get(row.targetId) ?? { unreadCount: 0, mentionUnread: 0, totalMentions: 0 };
+        total.unreadCount += row.unreadCount;
+        total.mentionUnread += row.mentionUnread;
+        total.totalMentions += row.totalMentions;
+        totals.set(row.targetId, total);
+      }
+      continue;
+    }
+    kept.push(row);
+  }
+  for (const [loungeId, total] of totals) {
+    if (total.unreadCount <= 0 && total.totalMentions <= 0) continue;
+    const own = ownRow.get(loungeId);
+    kept.push({
+      serverId,
+      targetId: loungeId,
+      kind: "channel",
+      subscribed: true,
+      ...total,
+      hasNew: false,
+      latestSeq: own?.latestSeq ?? null,
+      latestMessageId: own?.latestMessageId ?? null,
+      cursorPresent: own?.cursorPresent ?? false,
+      lastReadSeq: own?.lastReadSeq ?? null,
+      readStateVersion: own?.readStateVersion ?? null,
+    });
+  }
+  return kept;
 }
 
 function readStateRowFromConversationUnreadRow(row: ConversationUnreadRow): UnreadSummaryReadStateRow {
@@ -18919,7 +19844,7 @@ export async function getUnreadSummary(
   opts?: UnreadCountOptions,
 ): Promise<Record<string, ChannelUnreadSummaryEntry>> {
   const traceQuery = opts?.traceQuery ?? untracedDbQuery;
-  const rows = await loadConversationUnreadSummaryRows(serverId, userId, true, traceQuery);
+  const rows = await foldLoungeUnreadToFollowedThreads(serverId, await loadConversationUnreadSummaryRows(serverId, userId, true, traceQuery), traceQuery);
   const marked = await loadMarkedUnreadScopes(serverId, userId, traceQuery);
 
   const summary: Record<string, ChannelUnreadSummaryEntry> = {};
@@ -19154,6 +20079,17 @@ export async function getSidebarUnreadSummaryCounts(
   for (const row of read.rows) {
     if (row.serverId in counts) counts[row.serverId] = row.unreadCount;
   }
+  // A server with a conversation the user was cut off from by an online
+  // conversion's switch (conversionRevokedScopeIds): its total is the sum of
+  // its per-conversation rows with that conversation left out, so a view not
+  // caught up yet adds nothing for it.
+  const revoked = await conversionRevokedScopeByServer(getDb(), uniqueServerIds, { kind: "user", id: userId });
+  for (const serverId of revoked.keys()) {
+    if (!(serverId in counts) || counts[serverId] === 0) continue;
+    const rows = await loadConversationUnreadSummaryRows(serverId, userId, false, traceQuery);
+    counts[serverId] = rows.filter((row) => row.subscribed && row.kind !== "thread" && row.kind !== "task" && row.unreadCount > 0)
+      .reduce((total, row) => total + row.unreadCount, 0);
+  }
   recordInboxBackendSelected("rw_mv", "sidebar_summary", "none", CONVERSATION_UNREAD_CONTRACT_VERSION);
   return counts;
 }
@@ -19246,9 +20182,10 @@ export async function markAgentOwnSendRead(agentId: string, channelId: string, s
         WHERE m.channel_id = ${storageChannelId}
           AND m.seq > cursor_now.seq
           AND m.seq < ${seq}
-          AND NOT (m.sender_type = 'agent' AND m.sender_id = ${agentId}::text)
+          AND (NOT (m.sender_type = 'agent' AND m.sender_id = ${agentId}::text)
+            OR (m.sender_type = 'agent' AND m.sender_id = ${agentId}::text AND m.voice_call_id IS NOT NULL AND m.agent_send_key LIKE 'voice-call:%:record'))
           AND NOT COALESCE(m.message_type = 'system' AND m.causal_actor_type = 'agent' AND m.causal_actor_id = ${agentId}::text, FALSE)
-          AND (m.system_subtype IS NULL OR m.system_subtype NOT IN ('channel.self_unfollow_thread', 'task.deleted_summary'))
+          AND ${messageCountsAsUnreadActivitySql(sql`m`, "agent", { type: "agent", id: agentId })}
       )
       -- During an online move (channel_conversion_online_move_v1) the root's
       -- rows are in it and its canonical channel: the other one too (NULL,
@@ -19258,9 +20195,10 @@ export async function markAgentOwnSendRead(agentId: string, channelId: string, s
         WHERE m.channel_id = ${onlineMoveOtherChannelSql(sql`${storageChannelId}::uuid`)}
           AND m.seq > cursor_now.seq
           AND m.seq < ${seq}
-          AND NOT (m.sender_type = 'agent' AND m.sender_id = ${agentId}::text)
+          AND (NOT (m.sender_type = 'agent' AND m.sender_id = ${agentId}::text)
+            OR (m.sender_type = 'agent' AND m.sender_id = ${agentId}::text AND m.voice_call_id IS NOT NULL AND m.agent_send_key LIKE 'voice-call:%:record'))
           AND NOT COALESCE(m.message_type = 'system' AND m.causal_actor_type = 'agent' AND m.causal_actor_id = ${agentId}::text, FALSE)
-          AND (m.system_subtype IS NULL OR m.system_subtype NOT IN ('channel.self_unfollow_thread', 'task.deleted_summary'))
+          AND ${messageCountsAsUnreadActivitySql(sql`m`, "agent", { type: "agent", id: agentId })}
       )
       ON CONFLICT (agent_id, channel_id) DO UPDATE SET
         last_read_seq = EXCLUDED.last_read_seq,
@@ -19530,7 +20468,9 @@ export async function listAgentFollowedThreads(
  * through a membership or an active follow; admitted-stream unread, or a mention
  * unread beyond the admitted stream -- a mention after a mute pierces it),
  * and thread rows only when the agent can receive the thread (parent access, thread
- * and parent not deleted). The app reads these rows; it does not re-filter them.
+ * and parent not deleted). The app reads these rows; it does not re-filter them,
+ * except to keep the counts inside the plan's history window
+ * (withoutCountsBehindHistoryCutoff: the view gates that per conversation only).
  * `target_id` is the agent-facing channel (a joint channel's LOCAL projection);
  * `storage_channel_id` is where its messages live.
  */
@@ -19569,6 +20509,8 @@ export interface AgentInboxChainRow {
    */
   taskNumber?: number | null;
   taskTitle?: string | null;
+  /** Task conversations only: the task's id (added with its number and title). */
+  taskId?: string | null;
 }
 
 export type AgentInboxChainSelection =
@@ -19606,9 +20548,23 @@ export type AgentInboxChainReadOptions = {
   kind?: AgentInboxChainRow["kind"];
   beforeSeq?: number;
   mentionsOnly?: boolean;
+  /**
+   * Where a person may be waiting beyond the DM rows (agentInboxWaiting.ts):
+   * rows with an unread mention, and threads / task conversations in a DM.
+   */
+  waitingCandidates?: boolean;
   limit?: number;
   /** Only these targets (agent-facing channel ids), still only the agent's own rows. */
   targetIds?: readonly string[];
+  /** The agent's history cutoff when the caller already read it (null: none); otherwise read here. */
+  historyCutoff?: Date | null;
+  /**
+   * A listed page: every row it read is recounted, even past
+   * HISTORY_CUTOFF_RECOUNT_CAP, so a listed row never keeps aged counts. Its
+   * limit bounds it (page + 1 + pulled rows, at most twice a page + 1, plus the
+   * agent's unaddressable DMs hidden from the page, which are not bounded).
+   */
+  recountWholePage?: boolean;
 };
 
 /** Read one agent's rows from the agent inbox view. Throws on query failure. */
@@ -19617,6 +20573,19 @@ export async function readAgentInboxChainRows(
   agentId: string,
   opts: AgentInboxChainReadOptions = {},
 ): Promise<AgentInboxChainRow[]> {
+  return (await readAgentInboxChainPage(pool, agentId, opts)).rows;
+}
+
+/**
+ * readAgentInboxChainRows, plus `examined`: the rows the read covered before
+ * the history window dropped any (withoutCountsBehindHistoryCutoff), what a
+ * page pages on from, so a dropped row does not hide the rows after it.
+ */
+async function readAgentInboxChainPage(
+  pool: NonNullable<ReturnType<typeof getRisingWavePool>>,
+  agentId: string,
+  opts: AgentInboxChainReadOptions,
+): Promise<{ rows: AgentInboxChainRow[]; examined: AgentInboxChainRow[] }> {
   const values: unknown[] = [agentId];
   const where = ["agent_id = $1"];
   if (opts.kind !== undefined) {
@@ -19628,6 +20597,7 @@ export async function readAgentInboxChainRows(
     where.push(`activity_seq < $${values.length}`);
   }
   if (opts.mentionsOnly) where.push("mention_unread > 0");
+  if (opts.waitingCandidates) where.push("(mention_unread > 0 OR (kind IN ('thread', 'task') AND parent_channel_type = 'dm'))");
   if (opts.targetIds !== undefined) {
     values.push([...opts.targetIds]);
     where.push(`target_id = ANY($${values.length})`);
@@ -19672,8 +20642,201 @@ export async function readAgentInboxChainRows(
     activitySeq: Number(row.activity_seq),
     joinedAt: new Date(row.joined_at as string | Date),
   }));
-  await attachAgentInboxTaskIdentity(rows);
-  return rows;
+  // Conversations an online conversion's switch cut the agent off from (an
+  // off-server agent removed with it), while the view has not caught up:
+  // dropped (conversionRevokedScopeIds).
+  const kept = rows.length === 0 ? rows
+    : dropConversionRevokedRows(rows, await conversionRevokedScopeIds(getDb(), [...new Set(rows.map((row) => row.serverId))], { kind: "agent", id: agentId }));
+  const windowed = (await withoutCountsBehindHistoryCutoff(agentId, kept, opts.historyCutoff, opts.recountWholePage === true))
+    // The window can take a row's mentions while it still offers unread.
+    .filter((row) => !opts.mentionsOnly || row.mentionUnread > 0);
+  await attachAgentInboxTaskIdentity(windowed);
+  return { rows: windowed, examined: kept };
+}
+
+/**
+ * At most this many rows are recounted per call (withoutCountsBehindHistoryCutoff),
+ * newest activity first; the rest keep the view's counts, which is the behaviour
+ * before the recount. Tenny's bound (#triage:#666): the totals and the resume
+ * unread counts pass every row an agent has. AndyLok's re-time on the
+ * production replica: at 300 rows the cost was the per-row probe (1.3-2.1 ms
+ * cold each), 0.40-0.65 s cold; 100 rows is expected near 0.15-0.2 s cold for
+ * the probe, plus the window scans (at most HISTORY_CUTOFF_WINDOW_SCAN_CAP
+ * messages each, measured near zero on the agents timed). A listed page is
+ * recounted whole (recountWholePage), and so are the waiting rows pulled onto
+ * it. Most Free agents have fewer subscriptions (p90 44, p99 291, max 4,007),
+ * so only the agents above 100 rows can still be over-counted, on their oldest
+ * rows, in the totals and resume counts.
+ */
+const HISTORY_CUTOFF_RECOUNT_CAP = 100;
+/**
+ * At most this many window messages are read per recounted row (Tenny's
+ * second bound, #triage:#666): a busy channel read before the cutoff would
+ * otherwise scan its whole 30-day window. The scan takes the window's oldest
+ * messages first (by created_at), so the first unread is the window's first
+ * (as long as created_at follows seq: see the Residual below). A scan that
+ * stops before the row's latest_seq counts only the unread among the messages
+ * it read, at most this many (100: the sidebar shows 99+ above 99), which can
+ * be far fewer than the row has. If it found none (e.g. the agent's own lines),
+ * the row keeps the view's first unread, which can be aged, and the view's
+ * unread, at most this many, so a conversation with real unread further in is
+ * never dropped. A scan that stops before the row's max_mention_seq keeps the
+ * view's mentions (aged ones included), so a mention further into the window
+ * is never lost. Equal created_at at the limit is cut arbitrarily (no seq
+ * tie-break, to keep the index's own order).
+ */
+const HISTORY_CUTOFF_WINDOW_SCAN_CAP = 100;
+let historyCutoffRecountCap = HISTORY_CUTOFF_RECOUNT_CAP;
+let historyCutoffWindowScanCap = HISTORY_CUTOFF_WINDOW_SCAN_CAP;
+
+export const __testHistoryCutoffRecountCap = {
+  set(cap: number, windowScanCap = HISTORY_CUTOFF_WINDOW_SCAN_CAP) {
+    if (process.env.NODE_ENV !== "test") throw new Error("the history cutoff recount cap is test-only");
+    historyCutoffRecountCap = cap;
+    historyCutoffWindowScanCap = windowScanCap;
+  },
+  reset() {
+    historyCutoffRecountCap = HISTORY_CUTOFF_RECOUNT_CAP;
+    historyCutoffWindowScanCap = HISTORY_CUTOFF_WINDOW_SCAN_CAP;
+  },
+};
+
+/**
+ * The plan's history cutoff on the chain's counts (#triage:#666). The chain
+ * gates a Free server's history per conversation only (rw_target_eligible_v1:
+ * one recent message keeps the row), so a row's unread and mentions also count
+ * messages older than the window, which neither resume catch-up nor
+ * `raft message read` delivers. Here, with the agent's cutoff (the catch-up's:
+ * getAgentHistoryCutoff: the agent's server's plan, one query), each row loses those, its
+ * first unread moves into the window, and a row left offering nothing is
+ * dropped, as the view would not list it. No cutoff: one plan read (agent joined
+ * to server), nothing else.
+ *
+ * Bounded (Tenny's review: the inbox read is a hot path on the primary). Per
+ * row, one index probe finds the newest message at or before the cutoff
+ * (idx_messages_channel_created_at, LIMIT 1). A row read past it costs nothing
+ * more. A row whose read position is below it is not counted from the read
+ * position: one pass over the channel's messages created after the cutoff
+ * (the window, oldest first, at most HISTORY_CUTOFF_WINDOW_SCAN_CAP messages)
+ * counts its unread, first unread and mentions,
+ * inside the row's own seq range (above the read position, up to its
+ * latest_seq / max_mention_seq). That pass is ordered by created_at (the
+ * order of idx_messages_channel_created_at) and limited, with no seq qual in
+ * it, so it is meant to be an index range scan that stops at the limit (see
+ * HISTORY_CUTOFF_WINDOW_SCAN_CAP for what a row that fills it shows). Bounding by
+ * latest_seq keeps a muted row's prefix
+ * (rw_inbox_muted_prefix_v2: latest_seq stops before mute_from_seq) and
+ * leaves out what the chain has not reached yet; the counts never exceed the
+ * view's. A mention is looked up per window message
+ * (idx_message_mentions_unique), never from all the agent's mentions.
+ * At most HISTORY_CUTOFF_RECOUNT_CAP rows per call, newest activity first;
+ * rows past it keep the view's counts.
+ * Residual: a message dated before the cutoff but stored after the row's read
+ * position (an external projection's), in a row whose boundary is not past
+ * the read position, stays counted (counts only, never content); inside a
+ * filled window scan, such a message can also make the scan look complete, so
+ * a row whose only unread lie past the scan is dropped. The cutoff is
+ * the agent's server's plan for every row, as resume catch-up applies it. The
+ * unread rule is the chain's own (rw_inbox_normal_v5's FILTER,
+ * 075-inbox-cursor-decouple.sql), not the transport rule. The real fix is a
+ * per-message window in the chain (#proj-data:#13), which deletes this.
+ */
+async function withoutCountsBehindHistoryCutoff(agentId: string, rows: AgentInboxChainRow[], known?: Date | null, wholePage = false): Promise<AgentInboxChainRow[]> {
+  if (rows.length === 0) return rows;
+  const cutoff = known === undefined ? await getAgentHistoryCutoff(agentId) : known ?? undefined;
+  if (!cutoff) return rows;
+  // Capped (HISTORY_CUTOFF_RECOUNT_CAP), newest activity first; a listed page is bounded by its own limit.
+  const candidates = rows.filter((row) => UUID_TEXT_RE.test(row.storageChannelId))
+    .sort((a, b) => b.activitySeq - a.activitySeq)
+    .slice(0, wholePage ? undefined : historyCutoffRecountCap);
+  if (candidates.length === 0) return rows;
+  const targets = sql.join(candidates.map((row) => sql`(${row.targetId}::text, ${row.storageChannelId}::uuid, ${row.lastReadSeq}::bigint, ${row.latestSeq}::bigint, ${row.mentionUnread > 0 ? row.maxMentionSeq : null}::bigint)`), sql`, `);
+  // SYNC: rw_inbox_normal_v5 / rw_inbox_muted_prefix_v2's unread FILTER (075).
+  const chainUnread = sql`NOT (${messages.senderType} = 'agent' AND ${messages.senderId} = ${agentId})
+    AND NOT COALESCE(${messages.messageType} = 'system' AND ${messages.causalActorType} = 'agent' AND ${messages.causalActorId} = ${agentId}, FALSE)
+    AND (${messages.systemSubtype} IS NULL OR ${messages.systemSubtype} NOT IN (${sql.join(INBOX_NOISE_SYSTEM_SUBTYPES.map((subtype) => sql`${subtype}`), sql`, `)}))`;
+  const result = await getDb().execute(sql`
+    SELECT t.target_id, c.window_unread, c.first_unread_seq, c.window_mentions, c.scanned, c.scanned_to,
+      t.latest AS latest, t.max_mention AS max_mention
+    FROM (VALUES ${targets}) AS t(target_id, storage_id, last_read, latest, max_mention)
+    CROSS JOIN LATERAL (
+      SELECT ${messages.seq} AS boundary FROM ${messages}
+      WHERE ${messages.channelId} = t.storage_id AND ${messages.createdAt} <= ${cutoff}
+      ORDER BY ${messages.createdAt} DESC, ${messages.seq} DESC LIMIT 1
+    ) AS b
+    CROSS JOIN LATERAL (
+      SELECT COUNT(*)::int AS scanned, MAX(w.seq) AS scanned_to,
+        COUNT(*) FILTER (WHERE w.seq > t.last_read AND w.counts AND w.seq <= t.latest)::int AS window_unread,
+        MIN(w.seq) FILTER (WHERE w.seq > t.last_read AND w.counts AND w.seq <= t.latest) AS first_unread_seq,
+        -- SYNC: rw_inbox_mention_v7's mention_unread FILTER (078).
+        -- No mention on the row (max_mention NULL): no per-message lookup at all.
+        COUNT(*) FILTER (WHERE CASE WHEN t.max_mention IS NULL OR w.seq <= t.last_read OR w.seq > t.max_mention THEN FALSE ELSE EXISTS (
+          SELECT 1 FROM ${messageMentions} AS mm
+          WHERE mm.message_id = w.id AND mm.target_type = 'agent' AND mm.target_id = ${agentId}::uuid
+            AND mm.message_seq > t.last_read AND mm.message_seq <= t.max_mention
+            AND (mm.notifiable_at_send OR mm.notified_at IS NOT NULL)) END)::int AS window_mentions
+      FROM (
+        -- The window by time, oldest first, bounded (HISTORY_CUTOFF_WINDOW_SCAN_CAP).
+        -- No seq qual and the index's own order (idx_messages_channel_created_at).
+        SELECT ${messages.id} AS id, ${messages.seq} AS seq, (${chainUnread}) AS counts
+        FROM ${messages}
+        WHERE ${messages.channelId} = t.storage_id AND ${messages.createdAt} > ${cutoff}
+        ORDER BY ${messages.createdAt}
+        LIMIT ${historyCutoffWindowScanCap}
+      ) AS w
+    ) AS c
+    WHERE b.boundary > t.last_read`);
+  if (result.rows.length === 0) return rows;
+  const windowOf = new Map((result.rows as Array<{ target_id: string; window_unread: number; first_unread_seq: unknown; window_mentions: number; scanned: number; scanned_to: unknown; latest: unknown; max_mention: unknown }>)
+    .map((row) => {
+      // The scan filled (HISTORY_CUTOFF_WINDOW_SCAN_CAP) before the row's own range ended.
+      const full = Number(row.scanned) >= historyCutoffWindowScanCap;
+      const scannedTo = toNullableNumber(row.scanned_to) ?? 0;
+      const stoppedBefore = (seq: number | null) => full && seq !== null && scannedTo < seq;
+      return [row.target_id, {
+        unread: Number(row.window_unread),
+        mentions: Number(row.window_mentions),
+        firstUnreadSeq: toNullableNumber(row.first_unread_seq),
+        unreadCut: stoppedBefore(toNullableNumber(row.latest)),
+        mentionsCut: stoppedBefore(toNullableNumber(row.max_mention)),
+      }];
+    }));
+  return rows.flatMap((row) => {
+    const inWindow = windowOf.get(row.targetId);
+    if (!inWindow) return [row];
+    // The scan stopped before the row's latest without finding an unread: what is
+    // further in is not known, so the row keeps the view's first unread and its
+    // unread, at most the scan cap, rather than being dropped.
+    const unknownUnread = inWindow.unreadCut && inWindow.unread === 0;
+    const unreadCount = unknownUnread ? Math.min(row.unreadCount, historyCutoffWindowScanCap) : Math.min(row.unreadCount, inWindow.unread);
+    const firstUnreadSeq = unreadCount === 0 ? null : unknownUnread ? row.firstUnreadSeq : inWindow.firstUnreadSeq;
+    // The scan stopped before the row's newest mention: keep the view's mentions.
+    const mentionUnread = inWindow.mentionsCut ? row.mentionUnread : Math.min(row.mentionUnread, inWindow.mentions);
+    const maxMentionSeq = mentionUnread > 0 ? row.maxMentionSeq : null;
+    // SYNC: rw_agent_inbox_v7 (078): which row is offered, and what it offers.
+    const piercingMention = mentionUnread > 0 && (maxMentionSeq ?? 0) > (row.latestSeq ?? 0);
+    if (!(row.subscribed && unreadCount > 0) && !(mentionUnread > 0 && (!row.subscribed || piercingMention))) return [];
+    return [{
+      ...row,
+      unreadCount,
+      firstUnreadSeq,
+      mentionUnread,
+      maxMentionSeq,
+      offeredUnread: row.subscribed ? unreadCount + (piercingMention ? 1 : 0) : mentionUnread,
+    }];
+  });
+}
+
+/**
+ * The servers the conversations `targetIds` are on (their channel rows, by
+ * primary key): where a conversion that cut an agent off from them runs. Not
+ * the agent's own server: an agent of another server in a channel here is
+ * cut off by this server's conversion (conversionRevokedScopeIds).
+ */
+async function conversationServerIds(targetIds: readonly string[]): Promise<string[]> {
+  const ids = [...new Set(targetIds)].filter((id) => UUID_TEXT_RE.test(id));
+  if (ids.length === 0) return [];
+  return [...new Set((await getDb().select({ serverId: channels.serverId }).from(channels).where(inArray(channels.id, ids))).map((row) => row.serverId))];
 }
 
 /**
@@ -19686,7 +20849,7 @@ async function attachAgentInboxTaskIdentity(rows: AgentInboxChainRow[]): Promise
     .filter((id) => UUID_TEXT_RE.test(id));
   if (conversationIds.length === 0) return;
   const taskRows = await getDb()
-    .select({ conversationId: channels.id, taskNumber: tasks.taskNumber, title: tasks.title })
+    .select({ conversationId: channels.id, taskId: tasks.id, taskNumber: tasks.taskNumber, title: tasks.title })
     .from(channels)
     .innerJoin(tasks, eq(tasks.id, channels.taskId))
     .where(inArray(channels.id, conversationIds));
@@ -19696,34 +20859,57 @@ async function attachAgentInboxTaskIdentity(rows: AgentInboxChainRow[]): Promise
     const task = byConversation.get(row.targetId);
     row.taskNumber = task?.taskNumber ?? null;
     row.taskTitle = task?.title ?? null;
+    row.taskId = task?.taskId ?? null;
   }
 }
 
 export type AgentInboxTotals = { conversations: number; dms: number; mentions: number };
 
 /**
- * The agent's inbox totals, counted in the view. `messages` is the sum of
- * `offered_unread`, the number each listed row shows as its unread. Throws on
+ * The agent's inbox totals, counted in the view, or, with a history cutoff
+ * (Free) or a conversion that cut the agent off, from its rows kept inside the
+ * window (readAgentInboxChainRows). `messages` is the sum of `offered_unread`,
+ * the number each listed row shows as its unread. `historyCutoff`: the
+ * agent's cutoff when the caller already read it (null: none). Throws on
  * query failure.
  */
 export async function readAgentInboxChainTotals(
   pool: NonNullable<ReturnType<typeof getRisingWavePool>>,
   agentId: string,
+  historyCutoff?: Date | null,
 ): Promise<AgentInboxTotals & { messages: number }> {
+  // Per server of the conversations (the rows' server_id: where a conversion
+  // that cut the agent off runs, which for an agent of another server is not
+  // its own), summed below.
   const read = await queryRisingWaveInbox(pool, `SELECT
+      server_id,
       count(*) AS conversations,
       count(*) FILTER (WHERE kind = 'dm') AS dms,
       count(*) FILTER (WHERE mention_unread > 0) AS mentions,
       COALESCE(sum(offered_unread), 0) AS messages
     FROM ${UNIFIED_CHAIN_VIEWS.agentInbox}
-    WHERE agent_id = $1`, [agentId]);
-  const row = read.result.rows[0] ?? {};
-  return {
-    conversations: Number(row.conversations ?? 0),
-    dms: Number(row.dms ?? 0),
-    mentions: Number(row.mentions ?? 0),
-    messages: Number(row.messages ?? 0),
-  };
+    WHERE agent_id = $1
+    GROUP BY server_id`, [agentId]);
+  const serverIds = [...new Set(read.result.rows.map((entry) => entry.server_id).filter((id): id is string => typeof id === "string"))];
+  // Cut off from a conversation by an online conversion's switch, or on a
+  // server with a history cutoff: counted from the agent's rows, that
+  // conversation left out and the counts kept inside the window
+  // (readAgentInboxChainRows).
+  const [revoked, cutoff] = await Promise.all([
+    conversionRevokedScopeIds(getDb(), serverIds, { kind: "agent", id: agentId }),
+    read.result.rows.length === 0 ? undefined : historyCutoff !== undefined ? historyCutoff ?? undefined : getAgentHistoryCutoff(agentId),
+  ]);
+  if (revoked.size > 0 || cutoff) {
+    const rows = await readAgentInboxChainRows(pool, agentId, { historyCutoff: cutoff ?? null });
+    return {
+      conversations: rows.length,
+      dms: rows.filter((entry) => entry.kind === "dm").length,
+      mentions: rows.filter((entry) => entry.mentionUnread > 0).length,
+      messages: rows.reduce((total, entry) => total + entry.offeredUnread, 0),
+    };
+  }
+  const sum = (key: "conversations" | "dms" | "mentions" | "messages") => read.result.rows.reduce((total, entry) => total + Number(entry[key] ?? 0), 0);
+  return { conversations: sum("conversations"), dms: sum("dms"), mentions: sum("mentions"), messages: sum("messages") };
 }
 
 /**
@@ -19755,10 +20941,13 @@ export async function readAgentInboxChainTargetSeqs(
   const pool = getRisingWaveInboxPool();
   if (!pool) return null;
   if (targetIds.length === 0) return [];
+  // A target an online conversion's switch cut the agent off from: no row and
+  // no progress of its own (conversionRevokedScopeIds), whatever the view says.
+  const revoked = await conversionRevokedScopeIds(getDb(), await conversationServerIds(targetIds), { kind: "agent", id: agentId });
   const read = await queryRisingWaveInbox(pool, `SELECT target_id, latest_seq, max_mention_seq, last_read_seq
     FROM ${UNIFIED_CHAIN_VIEWS.agentInbox}
     WHERE agent_id = $1 AND target_id = ANY($2)`, [agentId, [...targetIds]]);
-  const rows = read.result.rows.map((row): AgentInboxChainSeqRow => ({
+  const rows = read.result.rows.filter((row) => !revoked.has(String(row.target_id))).map((row): AgentInboxChainSeqRow => ({
     targetId: String(row.target_id),
     latestSeq: toNullableNumber(row.latest_seq),
     maxMentionSeq: toNullableNumber(row.max_mention_seq),
@@ -19769,9 +20958,10 @@ export async function readAgentInboxChainTargetSeqs(
   const found = new Set(rows.map((row) => row.targetId));
   const missing = [...new Set(targetIds)].filter((targetId) => !found.has(targetId));
   if (missing.length === 0) return rows;
-  const targetRead = await queryRisingWaveInbox(pool, `SELECT target_id, latest_seq
+  const readable = missing.filter((targetId) => !revoked.has(targetId));
+  const targetRead = readable.length === 0 ? { result: { rows: [] as Array<Record<string, unknown>> } } : await queryRisingWaveInbox(pool, `SELECT target_id, latest_seq
     FROM rw_target_latest_v4
-    WHERE target_id = ANY($1)`, [missing]);
+    WHERE target_id = ANY($1)`, [readable]);
   const targetLatest = new Map(targetRead.result.rows.map((row) => [String(row.target_id), toNullableNumber(row.latest_seq)] as const));
   return [...rows, ...missing.map((targetId): AgentInboxChainSeqRow => ({
     targetId,
@@ -19788,35 +20978,64 @@ const AGENT_UNREAD_SUMMARY_MAX_TARGETS = 20;
 /**
  * The resume prompt lists unread targets one line each; an agent following
  * thousands of threads (prod max 13,906) would get a prompt of thousands of lines.
- * Keep DMs (and DM threads) first, then the targets with the most unread, and
- * fold the rest into one line that says how many were left out. The daemon
- * renders every entry as "- <label>: <n> unread", so the folded line reads
- * naturally without a daemon change.
+ * Keep the targets a person is waiting on first (`waiting`: their unread DM,
+ * or their unread message @mentioning the agent; agentInboxWaiting.ts), then
+ * DMs (and DM threads), then the targets with the most unread, and fold the
+ * rest into one line that says how many were left out and in how many of
+ * them people are waiting (they are never only summed). The daemon renders
+ * every entry as "- <label>: <n> unread", so the folded line reads naturally
+ * without a daemon change. The summary prints no wait times.
  */
 export function capAgentUnreadSummary(
   counts: Record<string, number>,
   max = AGENT_UNREAD_SUMMARY_MAX_TARGETS,
+  waiting: ReadonlySet<string> = new Set(),
 ): Record<string, number> {
   const entries = Object.entries(counts);
-  if (entries.length <= max) return counts;
+  const anyWaiting = entries.some(([target]) => waiting.has(target));
+  if (entries.length <= max && !anyWaiting) return counts;
   entries.sort(([a, na], [b, nb]) => {
+    const waitA = waiting.has(a) ? 0 : 1;
+    const waitB = waiting.has(b) ? 0 : 1;
     const dmA = a.startsWith("dm:") ? 0 : 1;
     const dmB = b.startsWith("dm:") ? 0 : 1;
-    return dmA - dmB || nb - na || a.localeCompare(b);
+    return waitA - waitB || dmA - dmB || nb - na || a.localeCompare(b);
   });
+  if (entries.length <= max) return Object.fromEntries(entries);
   const kept = entries.slice(0, max);
   const rest = entries.slice(max);
   const folded = rest.reduce((sum, [, n]) => sum + n, 0);
+  const restWaiting = rest.filter(([target]) => waiting.has(target)).length;
+  const waitingNote = restWaiting === 0
+    ? ""
+    : `, ${restWaiting === 1 ? "1 of them where a person is waiting" : `${restWaiting} of them where people are waiting`}`;
   return {
     ...Object.fromEntries(kept),
-    [`(${rest.length} more conversations — run \`raft inbox check\` to list them)`]: folded,
+    [`(${rest.length} more conversations${waitingNote} — run \`raft inbox check\` to list them)`]: folded,
   };
+}
+
+/** For the resume summary: the targets (as getAgentUnreadCounts names them) where a person is waiting on the agent. */
+export async function getAgentUnreadWaitingTargets(
+  agentId: string,
+  chain: AgentInboxChainRow[],
+  resolvedDmRefs?: ReadonlyMap<string, string>,
+): Promise<Set<string>> {
+  // Only an order hint for the summary: never fails the resume catch-up.
+  return bestEffortAgentInboxWaiting("resume", async () => {
+    const dmRefs = resolvedDmRefs ?? await resolveAgentInboxDmRefs(agentId, chain);
+    const offered = chain.filter((row) => row.offeredUnread > 0 && (row.kind !== "dm" || dmRefs.has(row.targetId)));
+    const waiting = await readAgentInboxWaiting(agentId, offered);
+    return new Set(offered.filter((row) => waiting.has(row.targetId)).map((row) => formatAgentInboxTarget(row, dmRefs)));
+  }, new Set<string>());
 }
 
 /**
  * The agent-facing `dm:@peer` ref of every DM the rows name (DM rows, and the
  * parent DM of DM threads). A DM with no addressable peer (e.g. the single-member
- * migration receipt DM) has no entry.
+ * migration receipt DM) has no entry. Also the `lounge:@agent` ref of every
+ * Agent Lounge the rows name (a lounge row, the parent lounge of a thread or
+ * task row), in one more query; any other channel has no entry.
  */
 export async function resolveAgentInboxDmRefs(
   agentId: string,
@@ -19836,6 +21055,11 @@ export async function resolveAgentInboxDmRefs(
   for (const [serverId, ids] of byServer) {
     for (const [channelId, ref] of await resolveAgentFacingDmRefs(serverId, agentId, [...ids])) refs.set(channelId, ref);
   }
+  const loungeCandidateIds = rows.flatMap((row) => {
+    if (row.kind === "channel") return row.channelType === "channel" ? [row.targetId] : [];
+    return (row.kind === "thread" || row.kind === "task") && row.parentChannelType === "channel" && row.parentChannelId ? [row.parentChannelId] : [];
+  });
+  for (const [channelId, agentName] of await getLoungeAgentNames(loungeCandidateIds)) refs.set(channelId, `lounge:@${agentName}`);
   return refs;
 }
 
@@ -19938,8 +21162,9 @@ export async function resolveAgentFacingDmPeerFace(
 /**
  * THE target of an agent inbox row, in the delivery target DSL (what
  * `raft message send/read --target` takes and live delivery prints):
- * `#chan`, `#chan:<parent short id>`, `dm:@peer`, `dm:@peer:<parent short id>`;
- * a task conversation (task v2) is its task ref `#chan:#7` / `dm:@peer:#7`
+ * `#chan`, `#chan:<parent short id>`, `dm:@peer`, `dm:@peer:<parent short id>`,
+ * an Agent Lounge `lounge:@agent[:<parent short id>]`;
+ * a task conversation (task v2) is its task ref `#chan:#7` / `dm:@peer:#7` / `lounge:@agent:#7`
  * (what `raft task read/reply` take).
  * The resume summary and `raft inbox check` both label rows with it.
  */
@@ -19951,6 +21176,8 @@ export function formatAgentInboxTarget(row: AgentInboxChainRow, dmRefs: Readonly
       // The DM ref may carry a `~agent`/`~human` suffix, so append rather than reformat.
       return `${parentRef}${RAFT_TASK_REF_SEPARATOR}${row.taskNumber}`;
     }
+    const loungeRef = loungeRefOf(row.parentChannelId, dmRefs);
+    if (loungeRef) return `${loungeRef}${RAFT_TASK_REF_SEPARATOR}${row.taskNumber}`;
     return formatRaftChannelTaskRef(row.parentChannelName, row.taskNumber);
   }
   if (row.kind === "thread" && row.parentMessageId && row.parentChannelName) {
@@ -19959,16 +21186,25 @@ export function formatAgentInboxTarget(row: AgentInboxChainRow, dmRefs: Readonly
       const parentRef = (row.parentChannelId ? dmRefs.get(row.parentChannelId) : undefined) ?? `dm:@${row.parentChannelName}`;
       return `${parentRef}:${shortId}`;
     }
+    const loungeRef = loungeRefOf(row.parentChannelId, dmRefs);
+    if (loungeRef) return `${loungeRef}:${shortId}`;
     return `#${row.parentChannelName}:${shortId}`;
   }
-  return `#${row.channelName}`;
+  return loungeRefOf(row.targetId, dmRefs) ?? `#${row.channelName}`;
+}
+
+/** The `lounge:@agent` ref resolveAgentInboxDmRefs found for this channel, if it is a lounge. */
+function loungeRefOf(channelId: string | null, refs: ReadonlyMap<string, string>): string | null {
+  const ref = channelId ? refs.get(channelId) : undefined;
+  return ref?.startsWith("lounge:@") ? ref : null;
 }
 
 /**
  * Unread counts for the conversations an agent will be offered on resume, from
  * the unified chain's rows (read once for this resume by
  * selectAgentInboxChainRows). Returns target -> offered unread. The chain gates
- * the free-plan history window per target (rw_target_eligible_v1), not per message.
+ * the free-plan history window per target (rw_target_eligible_v1); the read
+ * keeps the counts inside it per message (withoutCountsBehindHistoryCutoff).
  * A DM with no addressable peer is skipped, as in listAgentInbox: no target opens it.
  */
 export async function getAgentUnreadCounts(
@@ -20044,6 +21280,13 @@ export type AgentInboxConversation = {
   activitySeq: number;
   latestSenderName: string | null;
   latestAt: string | null;
+  /** A person is waiting on the agent here since then (agentInboxWaiting.ts); absent (or null) when nobody is. */
+  waitingSince?: string | null;
+  /**
+   * Task conversations: the task waits on the agent (taskWaitingOnYou.ts),
+   * where task_waiting_on_you_v0 is on; absent when it does not.
+   */
+  waiting?: TaskWaitingOnYou;
 };
 
 export type AgentInboxList = {
@@ -20052,6 +21295,8 @@ export type AgentInboxList = {
   hasMore: boolean;
   nextBeforeSeq: number | null;
   totals: AgentInboxTotals;
+  /** The first page: the conversations a person is waiting on (all listed first on it, up to the page size) and the longest wait. */
+  waiting?: { conversations: number; longestSince: string } | null;
 };
 
 /**
@@ -20130,10 +21375,18 @@ export async function listAgentInboxWithShownTargets(
   if (!pool) throw new AgentInboxUnavailableError("Agent inbox source is not configured");
   let totals: AgentInboxTotals;
   let dmRows: AgentInboxChainRow[];
+  let mentionRows: AgentInboxChainRow[];
+  // The history cutoff once for every read of this request (one plan query).
+  let historyCutoff: Date | null;
   try {
-    [totals, dmRows] = await Promise.all([
-      readAgentInboxChainTotals(pool, agentId),
-      readAgentInboxChainRows(pool, agentId, { kind: "dm" }),
+    historyCutoff = (await getAgentHistoryCutoff(agentId)) ?? null;
+    [totals, dmRows, mentionRows] = await Promise.all([
+      readAgentInboxChainTotals(pool, agentId, historyCutoff),
+      readAgentInboxChainRows(pool, agentId, { kind: "dm", historyCutoff }),
+      // The first page: where a person may be waiting beyond it (the DM rows are read above).
+      opts.beforeSeq === undefined
+        ? bestEffortAgentInboxWaiting("candidates", () => readAgentInboxChainRows(pool, agentId, { waitingCandidates: true, limit: AGENT_INBOX_WAITING_SCAN_MAX, historyCutoff }), [] as AgentInboxChainRow[])
+        : Promise.resolve([] as AgentInboxChainRow[]),
     ]);
   } catch (error) {
     throw new AgentInboxUnavailableError("Agent inbox source read failed", { cause: error });
@@ -20151,21 +21404,63 @@ export async function listAgentInboxWithShownTargets(
     mentions: totals.mentions - unaddressable.filter((row) => row.mentionUnread > 0).length,
   };
 
-  let rows: AgentInboxChainRow[];
+  // The conversations a person is waiting on (agentInboxWaiting.ts), from the
+  // DM rows and the newest rows with an unread mention or in a DM thread: the
+  // first page lists them first, the longest wait first, at most a page of
+  // them, and leaves them out of its newest-activity rows. A later page
+  // (`--before`) lists by activity only, so a waiting row the first page
+  // could not hold is listed there (one it held may be listed again: a
+  // repeat, never a drop, as the set can change between the pages).
+  const firstPage = opts.beforeSeq === undefined;
+  const waitingCandidates = !firstPage ? [] : await bestEffortAgentInboxWaiting("read_positions", () => withDurableAgentReadPositions(agentId, [...new Map([...dmRows, ...mentionRows]
+    .filter((row) => !hidden.has(row.targetId) && (opts.view !== "mentions" || row.mentionUnread > 0))
+    .filter((row) => row.mentionUnread > 0 || isAgentInboxDmRow(row))
+    .map((row) => [row.targetId, row])).values()]), [] as AgentInboxChainRow[]);
+  const candidateWaiting = await readAgentInboxWaiting(agentId, waitingCandidates, historyCutoff);
+  // The candidates' own reads recount only their newest rows (HISTORY_CUTOFF_RECOUNT_CAP),
+  // so the rows pulled onto the page (at most a page) are recounted here; a row
+  // already recounted comes out the same.
+  const toPull = orderAgentInboxWaitingRows(waitingCandidates, candidateWaiting).slice(0, opts.limit);
+  let pulled: AgentInboxChainRow[];
   try {
-    rows = await readAgentInboxChainRows(pool, agentId, {
+    pulled = (await withoutCountsBehindHistoryCutoff(agentId, toPull, historyCutoff, true))
+      // As readAgentInboxChainPage: the window can take a row's mentions while it still offers unread.
+      .filter((row) => opts.view !== "mentions" || row.mentionUnread > 0);
+  } catch (error) {
+    throw new AgentInboxUnavailableError("Agent inbox source read failed", { cause: error });
+  }
+  const pulledIds = new Set(pulled.map((row) => row.targetId));
+  // A pulled row the recount left offering nothing (in this view) is not waiting,
+  // and not listed: the page's own copy is counted from the older chain read position.
+  const droppedPulled = new Set(toPull.filter((row) => !pulledIds.has(row.targetId)).map((row) => row.targetId));
+
+  let rows: AgentInboxChainRow[];
+  let examined: AgentInboxChainRow[];
+  try {
+    ({ rows, examined } = await readAgentInboxChainPage(pool, agentId, {
       beforeSeq: opts.beforeSeq,
       mentionsOnly: opts.view === "mentions",
-      // One past the page says whether there is more; the hidden DMs may take slots.
-      limit: opts.limit + 1 + hidden.size,
-    });
+      historyCutoff,
+      // One past the page says whether there is more; the hidden DMs and the rows pulled forward may take slots.
+      limit: opts.limit + 1 + hidden.size + pulledIds.size,
+      recountWholePage: true,
+    }));
   } catch (error) {
     throw new AgentInboxUnavailableError("Agent inbox source read failed", { cause: error });
   }
   // The durable read position wins over the trailing chain: a conversation the
   // agent just read through is not listed (and not counted) as unread.
   const visibleRows = rows.filter((row) => !hidden.has(row.targetId));
+  // What the read covered, rows the history window dropped included: paging goes on from these.
+  const examinedRows = examined.filter((row) => !hidden.has(row.targetId));
   const durableRows = await withDurableAgentReadPositions(agentId, visibleRows);
+  // The page's own rows too (a DM thread is neither a DM row nor, without a
+  // mention, a mention row): marked, and listed where they are.
+  const candidateIds = new Set(waitingCandidates.map((row) => row.targetId));
+  const pageWaiting = await readAgentInboxWaiting(agentId, durableRows.filter((row) => !candidateIds.has(row.targetId)), historyCutoff);
+  const waiting = new Map([...candidateWaiting, ...pageWaiting]);
+  const waitingRows = orderAgentInboxWaitingRows([...new Map([...waitingCandidates, ...durableRows].map((row) => [row.targetId, row])).values()], waiting)
+    .filter((row) => !droppedPulled.has(row.targetId));
   const kept = new Set(durableRows.map((row) => row.targetId));
   const readThrough = visibleRows.filter((row) => !kept.has(row.targetId));
   if (readThrough.length > 0) {
@@ -20175,32 +21470,51 @@ export async function listAgentInboxWithShownTargets(
       mentions: Math.max(0, totals.mentions - readThrough.filter((row) => row.mentionUnread > 0).length),
     };
   }
-  const candidates = durableRows;
-  const page = candidates.slice(0, opts.limit);
+  const candidates = durableRows.filter((row) => !pulledIds.has(row.targetId) && !droppedPulled.has(row.targetId));
+  const lead = pulled;
+  const fill = candidates.slice(0, opts.limit - lead.length);
+  const page = [...lead, ...fill];
   // More exists whenever the read itself overflowed the page: rows dropped as
   // read-through must not hide the conversations after them.
-  const hasMore = candidates.length > page.length || visibleRows.length > opts.limit;
+  const hasMore = candidates.length > fill.length || examinedRows.filter((row) => !pulledIds.has(row.targetId)).length > fill.length;
 
-  const items = await agentInboxConversations(agentId, page, dmRefs);
+  const taskWaiting = await taskWaitingForReader(getDb(), {
+    serverId,
+    reader: { type: "agent", id: agentId },
+    rows: agentInboxTaskWaitingRefs(page),
+  });
+  const items = await agentInboxConversations(agentId, page, dmRefs, waiting, taskWaiting);
   const shownTargets = new Map<string, Array<{ channelId: string; latestSeq: number }>>();
   page.forEach((row, index) => {
     if (row.offeredUnread <= 0 || row.latestSeq === null) return;
     const target = items[index]!.target;
     shownTargets.set(target, [...(shownTargets.get(target) ?? []), { channelId: row.targetId, latestSeq: row.latestSeq }]);
   });
-  // An empty page (every row read through) still pages on from the rows it examined.
-  const last = page.at(-1) ?? visibleRows.slice(0, opts.limit).at(-1);
+  // An empty page (every row read through) still pages on from the rows it examined. A page of
+  // waiting rows only pages on from the top of the activity rows (keyset: activity_seq < before).
+  const last = fill.at(-1) ?? (lead.length > 0 ? undefined : examinedRows.slice(0, opts.limit).at(-1));
+  const nextBeforeSeq = !hasMore ? null : last ? last.activitySeq : candidates[0] ? candidates[0].activitySeq + 1 : null;
+  const longest = waitingRows[0] ? waiting.get(waitingRows[0].targetId) : undefined;
   return {
     list: {
       view: opts.view,
       items,
-      hasMore,
-      nextBeforeSeq: hasMore && last ? last.activitySeq : null,
+      hasMore: nextBeforeSeq !== null,
+      nextBeforeSeq,
       totals,
+      // Only when someone is waiting: a list with nobody waiting reads as before, byte for byte.
+      ...(firstPage && longest ? { waiting: { conversations: waitingRows.length, longestSince: longest.at } } : {}),
     },
     shownTargets,
     pageRows: page,
   };
+}
+
+/** The task rows of `rows`, as taskWaitingForReader takes them. */
+function agentInboxTaskWaitingRefs(rows: readonly AgentInboxChainRow[]): TaskWaitingRowRef[] {
+  return rows.flatMap((row) => (row.kind === "task" && row.taskId && row.parentChannelId
+    ? [{ taskId: row.taskId, localParentChannelId: row.parentChannelId }]
+    : []));
 }
 
 /**
@@ -20212,8 +21526,12 @@ async function agentInboxConversations(
   agentId: string,
   rows: readonly AgentInboxChainRow[],
   dmRefs: Map<string, string>,
+  /** The rows a person is waiting on (readAgentInboxWaiting), by target id. */
+  waiting: ReadonlyMap<string, AgentInboxWaiting> = new Map(),
+  /** The tasks that wait on the agent (taskWaitingForReader), by task id. */
+  taskWaiting: ReadonlyMap<string, TaskWaitingOnYou> = new Map(),
 ): Promise<AgentInboxConversation[]> {
-  for (const [channelId, ref] of await resolveAgentInboxDmRefs(agentId, rows.filter((row) => row.kind === "thread" || row.kind === "task"))) {
+  for (const [channelId, ref] of await resolveAgentInboxDmRefs(agentId, rows.filter((row) => row.kind === "thread" || row.kind === "task" || row.kind === "channel"))) {
     dmRefs.set(channelId, ref);
   }
   const latestBySeq = await getAgentInboxLatestMessages(rows.map((row) => row.activitySeq).filter((seq) => seq > 0));
@@ -20231,6 +21549,8 @@ async function agentInboxConversations(
       activitySeq: row.activitySeq,
       latestSenderName: latest?.senderName ?? null,
       latestAt: latest?.createdAt ?? null,
+      ...(waiting.has(row.targetId) ? { waitingSince: waiting.get(row.targetId)!.at } : {}),
+      ...(row.kind === "task" && row.taskId && taskWaiting.has(row.taskId) ? { waiting: taskWaiting.get(row.taskId)! } : {}),
     };
   });
 }
@@ -20238,8 +21558,8 @@ async function agentInboxConversations(
 /**
  * `POST /inbox/rows`: the inbox entries of the conversations the agent's
  * Computer names, each exactly as `raft inbox check` would list it, newest
- * activity first. Every count is the view's (rw_agent_inbox_v7); nothing is
- * counted in Postgres.
+ * activity first. Every count is the view's (rw_agent_inbox_v7), kept inside
+ * the plan's history window by readAgentInboxChainRows.
  *
  * The names are untrusted: they only narrow the agent's own rows
  * (`agent_id = $1 AND target_id = ANY(...)`; `target_id` is a lowercase
@@ -20281,13 +21601,26 @@ export async function listAgentInboxRowsForTargets(
      * its row's `activity_seq`, or that has no row.
      */
     withBehind?: boolean;
+    /**
+     * Also answer the conversations not named where a person is waiting on
+     * the agent (`waitingItems`, the longest wait first, at most
+     * `maxWaiting`), left out of `otherUnread`, whose `waiting` counts the
+     * rest of them. (The named rows carry `waitingSince` either way.)
+     */
+    withWaiting?: boolean;
+    maxWaiting?: number;
+    /** The agent's server: where task_waiting_on_you_v0 is read and task rows say `waiting` (as `inbox check`). Unset: no task row does. */
+    serverId?: string;
   } = {},
 ): Promise<{
   items: AgentInboxConversation[];
   /** The chain rows behind `items`, in the same order. */
   pageRows: AgentInboxChainRow[];
+  /** `withWaiting`: the waiting conversations that were not named, and their chain rows, in the same order. */
+  waitingItems?: AgentInboxConversation[];
+  waitingPageRows?: AgentInboxChainRow[];
   behind: number;
-  otherUnread: { conversations: number; messages: number; mentions: number; dms: number };
+  otherUnread: { conversations: number; messages: number; mentions: number; dms: number; waiting?: number };
 }> {
   const pool = getRisingWaveInboxPool();
   if (!pool) throw new AgentInboxUnavailableError("Agent inbox source is not configured");
@@ -20298,11 +21631,18 @@ export async function listAgentInboxRowsForTargets(
   let totals: Awaited<ReturnType<typeof readAgentInboxChainTotals>>;
   let dmRows: AgentInboxChainRow[];
   let targetRows: AgentInboxChainRow[];
+  let mentionRows: AgentInboxChainRow[];
+  // The history cutoff once for every read of this request (one plan query).
+  let historyCutoff: Date | null;
   try {
-    [totals, dmRows, targetRows] = await Promise.all([
-      readAgentInboxChainTotals(pool, agentId),
-      readAgentInboxChainRows(pool, agentId, { kind: "dm" }),
-      readAgentInboxChainRows(pool, agentId, { targetIds: [...newestSeqByTarget.keys()] }),
+    historyCutoff = (await getAgentHistoryCutoff(agentId)) ?? null;
+    [totals, dmRows, targetRows, mentionRows] = await Promise.all([
+      readAgentInboxChainTotals(pool, agentId, historyCutoff),
+      readAgentInboxChainRows(pool, agentId, { kind: "dm", historyCutoff }),
+      readAgentInboxChainRows(pool, agentId, { targetIds: [...newestSeqByTarget.keys()], historyCutoff }),
+      options.withWaiting
+        ? bestEffortAgentInboxWaiting("candidates", () => readAgentInboxChainRows(pool, agentId, { waitingCandidates: true, limit: AGENT_INBOX_WAITING_SCAN_MAX, historyCutoff }), [] as AgentInboxChainRow[])
+        : Promise.resolve([] as AgentInboxChainRow[]),
     ]);
   } catch (error) {
     throw new AgentInboxUnavailableError("Agent inbox source read failed", { cause: error });
@@ -20320,13 +21660,38 @@ export async function listAgentInboxRowsForTargets(
   // about the newer message the view has not seen.
   const caughtUp = named.filter((row) => row.activitySeq >= (newestSeqByTarget.get(row.targetId) ?? Infinity));
   const pageRows = await withDurableAgentReadPositions(agentId, options.withBehind ? named : caughtUp);
+  // `withWaiting`: the conversations not named where a person is waiting
+  // (agentInboxWaiting.ts), from the DM rows read above and the newest rows
+  // with an unread mention; at most `maxWaiting` listed, the rest counted.
+  const namedIds = new Set(named.map((row) => row.targetId));
+  const hiddenIds = new Set(hidden.map((row) => row.targetId));
+  const unnamed = options.withWaiting
+    ? await bestEffortAgentInboxWaiting("read_positions", () => withDurableAgentReadPositions(agentId, [...new Map([...dmRows, ...mentionRows]
+      .filter((row) => !namedIds.has(row.targetId) && !hiddenIds.has(row.targetId) && !newestSeqByTarget.has(row.targetId))
+      .filter((row) => row.mentionUnread > 0 || isAgentInboxDmRow(row))
+      .map((row) => [row.targetId, row])).values()]), [] as AgentInboxChainRow[])
+    : [];
+  // Named rows say whether a person waits there whatever the ask, as `inbox check` lists them.
+  const waiting = await readAgentInboxWaiting(agentId, [...pageRows, ...unnamed], historyCutoff);
+  const unnamedWaiting = orderAgentInboxWaitingRows(unnamed, waiting);
+  const waitingPageRows = unnamedWaiting.slice(0, options.maxWaiting ?? unnamedWaiting.length);
   // The view has one row per conversation, so a conversation named twice is taken off once.
-  const notOther = [...hidden, ...named];
+  const notOther = [...hidden, ...named, ...waitingPageRows];
   const other = (total: number, of: (row: AgentInboxChainRow) => number) =>
     Math.max(0, total - notOther.reduce((sum, row) => sum + of(row), 0));
+  const taskWaiting = options.serverId
+    ? await taskWaitingForReader(getDb(), {
+      serverId: options.serverId,
+      reader: { type: "agent", id: agentId },
+      rows: agentInboxTaskWaitingRefs([...pageRows, ...waitingPageRows]),
+    })
+    : new Map<string, TaskWaitingOnYou>();
   return {
-    items: await agentInboxConversations(agentId, pageRows, dmRefs),
+    items: await agentInboxConversations(agentId, pageRows, dmRefs, waiting, taskWaiting),
     pageRows,
+    ...(options.withWaiting
+      ? { waitingItems: await agentInboxConversations(agentId, waitingPageRows, dmRefs, waiting, taskWaiting), waitingPageRows }
+      : {}),
     // With the rows that are behind answered too, a named conversation
     // without a row is behind as well: the view knows of nothing unread there
     // and has not seen the asker's newest message.
@@ -20336,6 +21701,7 @@ export async function listAgentInboxRowsForTargets(
       messages: other(totals.messages, (row) => row.offeredUnread),
       mentions: other(totals.mentions, (row) => (row.mentionUnread > 0 ? 1 : 0)),
       dms: other(totals.dms, (row) => (row.kind === "dm" ? 1 : 0)),
+      ...(options.withWaiting ? { waiting: unnamedWaiting.length - waitingPageRows.length } : {}),
     },
   };
 }
@@ -20357,7 +21723,8 @@ export async function readAgentInboxChainRowsForDismiss(
   try {
     if ("targetIds" in opts) {
       const wanted = new Set(opts.targetIds);
-      rows = wanted.size === 0 ? [] : (await readAgentInboxChainRows(pool, agentId)).filter((row) => wanted.has(row.targetId));
+      // Only the named rows are read (and recounted), not every row the agent has.
+      rows = wanted.size === 0 ? [] : (await readAgentInboxChainRows(pool, agentId, { targetIds: [...wanted] })).filter((row) => wanted.has(row.targetId));
     } else {
       rows = await readAgentInboxChainRows(pool, agentId, { beforeSeq: opts.beforeSeq, limit: opts.limit });
     }

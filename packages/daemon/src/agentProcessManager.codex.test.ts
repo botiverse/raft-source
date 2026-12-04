@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { transcriptsOf } from "./testing/agentTranscriptService";
+import { reportsOf } from "./testing/agentReportsService";
 import { assertBodyOnlyInInboxPreview, assertNoMatchOutsideInboxPreview } from "./testing/inboxPreview";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, mkdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -25,10 +28,16 @@ import { type AxSurfaceText,
   MODEL_SEEN_MAX_ITEMS_PER_REPORT,
 } from "@botiverse/raft-shared";
 import { AgentProcessManager, DecisionErrorWindow, resolveRuntimeSessionRef, type RuntimeProcessGate } from "./agentProcessManager";
+import { runtimeProfilesOf } from "./testing/agentRuntimeProfileService";
+import { workspacesOf } from "./testing/agentWorkspaceService";
+import { providerLimitsOf } from "./testing/providerLimitLedgerService";
+import { serverStartsOf } from "./testing/serverStartLedgerService";
+import { sessionStateOf } from "./testing/agentSessionState";
 import { OUTBOX_NORMAL_CAP, RuntimeOutcomeOutbox, nodeOutboxFs } from "./runtimeOutcomeOutbox";
 import { subscribeDaemonLogs } from "./logger";
 import { buildRuntimeErrorActivityDiagnostic } from "./runtimeErrorDiagnostics";
-import { installDaemonFetchMockForTests } from "./daemonFetch";
+import { missingRuntimeCliText } from "./spawnFailureClassification";
+import { installDaemonFetchMockForTests, setDaemonFetchImplForTests } from "./daemonFetch";
 import { installManagedRunnerCredentialFetch } from "./testing/managedRunnerCredentialFetch";
 import {
   LAUNCH_RUNTIME_READINESS_TRANSITION_SPAN,
@@ -2341,7 +2350,7 @@ test("explicit start seeds an idle fallback config for later delivery recovery",
     assert.ok(cached, "expected an explicit start to keep a fallback config");
     assert.equal(cached.sessionId, "session-1");
     assert.equal(cached.config.sessionId, "session-1");
-    assert.deepEqual(manager.getIdleAgentSessionIds(), []);
+    assert.deepEqual(reportsOf(manager).getIdleAgentSessionIds(), []);
   });
 });
 
@@ -2970,7 +2979,7 @@ test("buildSpawnConfig keeps a server PATH and a machine-level default PATH, ref
     assert.equal(driver.spawnCalls.length, 1);
     assert.equal(driver.spawnCalls[0]?.config.envVars?.PATH, "/machine/bin:/usr/bin");
 
-    const built = await manager.buildSpawnConfig("agent-2", makeConfig({ runtime: "codex", envVars: { Path: "/server/bin" } }));
+    const built = await sessionStateOf(manager).buildSpawnConfig("agent-2", makeConfig({ runtime: "codex", envVars: { Path: "/server/bin" } }));
     assert.equal(built.envVars?.Path, "/server/bin");
   }, {
     defaultAgentEnvVarsProvider: async () => ({ PATH: "/machine/bin:/usr/bin" }),
@@ -3044,7 +3053,7 @@ test("start while already running rebinds launchId for future lifecycle reports"
 
     assert.equal(driver.spawnCalls.length, 1, "duplicate guarded start must not spawn a second process");
     assert.equal(manager.getAgentLaunchId("agent-1"), "launch-B");
-    assert.equal(manager.getAgentRuntimeProfileReport("agent-1")?.launchId, "launch-B");
+    assert.equal(runtimeProfilesOf(manager).report("agent-1")?.launchId, "launch-B");
     assert.ok(
       sent.some((msg) => msg.type === "agent:status" && msg.status === "active" && msg.launchId === "launch-B"),
       "expected active status to be re-sent with the new launch id",
@@ -3254,7 +3263,7 @@ test("start while startup is in progress rebinds launchId once the process is re
     assert.equal(driver.spawnCalls[0]?.launchId, "launch-B", "spawned runtime context must use the latest server launch id");
     assert.equal(driver.spawnCalls[0]?.config.sessionId, "session-B", "spawned runtime config must use the latest start config");
     assert.equal(manager.getAgentLaunchId("agent-1"), "launch-B");
-    assert.equal(manager.getAgentRuntimeProfileReport("agent-1")?.launchId, "launch-B");
+    assert.equal(runtimeProfilesOf(manager).report("agent-1")?.launchId, "launch-B");
     assert.ok(
       sent.some((msg) => msg.type === "agent:status" && msg.status === "active" && msg.launchId === "launch-B"),
       "expected active status to use the latest server launch id",
@@ -3453,7 +3462,7 @@ test("start while already queued rebinds queued item to latest launchId before d
     assert.equal(driver.spawnCalls.length, 1, "queued rebind must not spawn twice");
     assert.equal(driver.spawnCalls[0]?.launchId, "launch-B", "dequeued runtime context must use the latest server launch id");
     assert.equal(manager.getAgentLaunchId("agent-1"), "launch-B");
-    assert.equal(manager.getAgentRuntimeProfileReport("agent-1")?.launchId, "launch-B");
+    assert.equal(runtimeProfilesOf(manager).report("agent-1")?.launchId, "launch-B");
     assert.ok(
       sent.some((msg) => msg.type === "agent:status" && msg.status === "active" && msg.launchId === "launch-B"),
       "expected active status to use the latest server launch id",
@@ -3565,14 +3574,14 @@ test("codex profile transcript uses configured CODEX_HOME root", async () => {
     driver.processes[0].stdout.emit("data", Buffer.from("session-init\n"));
     await flush();
 
-    assert.deepEqual(manager.getAgentRuntimeProfileReport("agent-1")?.facts.sessionRef, {
+    assert.deepEqual(runtimeProfilesOf(manager).report("agent-1")?.facts.sessionRef, {
       label: sessionId,
       path: sessionPath,
       runtime: "codex",
       reachable: true,
     });
 
-    const transcript = await manager.getSessionTranscript("agent-1");
+    const transcript = await transcriptsOf(manager).getSessionTranscript("agent-1");
     assert.equal(transcript.reachable, true);
     assert.equal(transcript.path, sessionPath);
     assert.match(transcript.transcript ?? "", /codex-home-session/);
@@ -3608,7 +3617,7 @@ test("custom Claude provider runtime profile session refs use daemon handoff whe
       `claude-${sessionId}.jsonl`,
     );
 
-    const sessionRef = manager.getAgentRuntimeProfileReport("agent-1")?.facts.sessionRef;
+    const sessionRef = runtimeProfilesOf(manager).report("agent-1")?.facts.sessionRef;
     assert.ok(sessionRef && typeof sessionRef === "object", "sessionRef should resolve to a ref object");
     assert.deepEqual(
       { label: sessionRef.label, path: sessionRef.path, runtime: sessionRef.runtime, reachable: sessionRef.reachable },
@@ -6139,6 +6148,32 @@ test("runtime telemetry sidecar spans include daemon and computer version scope"
   });
 });
 
+test("the turn span counts the sends into the conversation its delivered message came from, a thread of it included", async () => {
+  const { sink, tracer, traceId } = makeDeterministicTracer();
+
+  await withManager(async ({ driver, manager }) => {
+    await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1" }), makeMessage("wake in general", { message_id: "wake-1" }));
+    const proxy = (manager as any).createAgentProxyInboxCoordinator("agent-1");
+
+    driver.parsedLines.set("turn-end", [{ kind: "turn_end", sessionId: "session-1" }]);
+    // Into the delivered conversation, by the id the Server answered with.
+    proxy.recordSendOutcome({ state: "sent", messageId: "s-1", conversationId: "channel-1", target: "#general" });
+    // Into a thread of it: the thread's own id, matched by its parent's target.
+    proxy.recordSendOutcome({ state: "sent", messageId: "s-2", conversationId: "thread-channel-9", target: "#general:abcd1234" });
+    // Elsewhere, and a held draft: neither counts toward the delivered conversation.
+    proxy.recordSendOutcome({ state: "sent", messageId: "s-3", conversationId: "channel-2", target: "#random" });
+    proxy.recordSendOutcome({ state: "held" });
+    driver.processes[0].stdout.emit("data", Buffer.from("turn-end\n"));
+    await flush();
+
+    const span = traceRows(sink, traceId).find((candidate) => candidate.name === "daemon.runtime.turn");
+    assert.equal(span?.attrs?.outcome, "turn-completed");
+    assert.equal(span?.attrs?.runtime_raft_messages_sent_count, 3);
+    assert.equal(span?.attrs?.runtime_raft_messages_sent_to_delivered_count, 2);
+    assert.equal(span?.attrs?.runtime_raft_message_sends_held_count, 1);
+  }, { tracer });
+});
+
 test("runtime tracing records normal tool continuation through turn completion", async () => {
   const { sink, tracer, traceId } = makeDeterministicTracer();
 
@@ -6198,6 +6233,8 @@ test("the turn span carries the turn's tokens and the sends the Raft proxy saw",
     assert.equal(span?.attrs?.runtime_raft_message_send_attempts_count, 0);
     assert.equal(span?.attrs?.runtime_raft_messages_sent_count, 1);
     assert.equal(span?.attrs?.runtime_raft_message_sends_held_count, 1);
+    // A start with no delivered message: which conversations it was for is unknown, so no count rather than a 0.
+    assert.equal(Object.hasOwn(span?.attrs ?? {}, "runtime_raft_messages_sent_to_delivered_count"), false);
     assert.equal(span?.attrs?.input_tokens, 500);
     assert.equal(span?.attrs?.cache_read_tokens, 2_500);
     assert.equal(span?.attrs?.output_tokens, 100);
@@ -9352,7 +9389,7 @@ test("task #917: a billing delivery rejection stops redelivery, keeps the messag
     // 4. the message has a visible fate: held in the inbox for the credential
     const kept = (manager as any).agents.get("agent-1").inbox as AgentMessage[];
     assert.deepEqual(kept.map((m: AgentMessage) => m.message_id), [message.message_id]);
-    assert.equal((manager as any).providerLimitLedger.hasAnyInvalid(), true);
+    assert.equal(providerLimitsOf(manager).ledger.hasAnyInvalid(), true);
 
     // 3. the user sees billing, not input size
     const errorEvent = findLastActivity(sent, "error");
@@ -9389,7 +9426,7 @@ test("task #917: repeated non-billing turn/start rejections trip the same-finger
       assert.equal((manager as any).agents.has("agent-1"), false);
       // Reconciler step 12 (row C11): handed to the server at the trip; the message stays unread there.
       assert.equal(((manager as any).startingInboxes.values("agent-1") ?? []).length, 0, "the server holds the message for its next start");
-      assert.equal((manager as any).lastStartFailures.get("agent-1")?.spawnFailure?.reason, "runtime_spawn_failed");
+      assert.equal(serverStartsOf(manager).lastStartFailure("agent-1")?.spawnFailure?.reason, "runtime_spawn_failed");
       const errorEvent = findLastActivity(sent, "error");
       assert.ok(errorEvent && errorEvent.type === "agent:activity");
       assert.match(errorEvent.detail, /Runtime stopped after 3 repeated runtime errors/);
@@ -9883,7 +9920,7 @@ test("codex fail point retires sticky terminal runtime errors without delivery c
     assert.deepEqual(driver.processes[0].killedSignals, ["SIGTERM"]);
     // Reconciler step 12: no terminal record; the agent is the server's, with no cooldown left.
     assert.equal((manager as any).lifecycleRecords.terminalFailures.has("agent-1"), false);
-    assert.match((manager as any).lastStartFailures.get("agent-1")?.detail ?? "", /Synthetic sticky terminal runtime failure/);
+    assert.match(serverStartsOf(manager).lastStartFailure("agent-1")?.detail ?? "", /Synthetic sticky terminal runtime failure/);
     assert.equal((manager as any).lifecycleRecords.activeSpawnFailBackoffs.has("agent-1"), false);
   }, {
     driver,
@@ -9937,7 +9974,7 @@ test("codex fail point injects an input-too-large sticky failure: the session is
     );
     await waitFor(() => driver.spawnCalls.length === 2, "the new session starts with the carried delivery");
     assert.equal(driver.spawnCalls[1].config.sessionId ?? null, null, "on a new session");
-    assert.equal((manager as any).lastStartFailures.has("agent-1"), false, "not handed to the server as model_unsupported");
+    assert.equal(serverStartsOf(manager).lastStartFailure("agent-1"), undefined, "not handed to the server as model_unsupported");
     assert.equal(
       sent.some((msg) => msg.type === "agent:activity" && (msg as { spawnFailure?: { reason?: string } }).spawnFailure?.reason === "model_unsupported"),
       false,
@@ -10066,7 +10103,7 @@ test("provider 403 errors with explicit auth evidence still ask for user reauth 
     await flush();
 
     assert.deepEqual(driver.processes[0].killedSignals, []);
-    assert.equal((manager as any).providerLimitLedger.hasAnyInvalid(), true, "the credential is invalid instead");
+    assert.equal(providerLimitsOf(manager).ledger.hasAnyInvalid(), true, "the credential is invalid instead");
 
     const errorEvent = findLastActivity(sent, "error");
     assert.ok(errorEvent && errorEvent.type === "agent:activity");
@@ -10119,7 +10156,7 @@ test("codex terminal model errors are not masked by turn_end or clean close", as
     // Reconciler step 12: no terminal record keeps the queued work here; it stays unread on the server, which owns the next start.
     assert.equal((manager as any).startingInboxes.has("agent-1"), false, "queued work is left to the server");
     assert.equal((manager as any).lifecycleRecords.terminalFailures.has("agent-1"), false, "no terminal record");
-    assert.equal((manager as any).lastStartFailures.get("agent-1")?.spawnFailure?.reason, "runtime_spawn_failed", "reported as a failed start (this server does not count model_unsupported)");
+    assert.equal(serverStartsOf(manager).lastStartFailure("agent-1")?.spawnFailure?.reason, "runtime_spawn_failed", "reported as a failed start (this server does not count model_unsupported)");
     assert.deepEqual(driver.processes[0].killedSignals, ["SIGTERM"], "terminal runtime errors should stop the stale process");
     const cleanupSpan = traceRows(sink).find((span) =>
       span.name === "daemon.agent.terminal_runtime_error.cleanup"
@@ -11231,6 +11268,45 @@ test("crash activity detail includes signal and spawn error context", async () =
   });
 });
 
+// #proj-runtime:#118: a runtime CLI that is not on this Computer (the spawn
+// by name failed with ENOENT) reads as that, not "Crashed (exit code -2)".
+// Teeth: drop `missingRuntimeCliDetail` in actOnExitPlan -> RED.
+test.skipIf(process.platform === "win32")("a spawn whose CLI is on no PATH directory says the CLI isn't installed; any other ENOENT stays a crash", async () => {
+  const spawnEnoent = (command: string) => Object.assign(new Error(`spawn ${command} ENOENT`), { code: "ENOENT", errno: -2, syscall: `spawn ${command}`, path: command });
+  await withManager(async ({ driver, sent, manager }) => {
+    await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1" }));
+    driver.processes[0].emit("error", spawnEnoent("raft-test-missing-cli"));
+    driver.processes[0].close(-2, null);
+    await flush();
+    const offline = findLastActivity(sent, "offline");
+    assert.ok(offline && offline.type === "agent:activity");
+    assert.equal(offline.detailKind, "runtime_crashed");
+    assert.equal(offline.detail, missingRuntimeCliText("codex", "raft-test-missing-cli"));
+    assert.equal(offline.detail, "The Codex CLI isn't installed on this Computer: Raft couldn't find `raft-test-missing-cli` on the PATH it starts agents with. Install it (`npm install -g @openai/codex`), check that `raft-test-missing-cli` runs in a new terminal, then use Restart on this Computer's page in Raft so it picks up the new PATH.");
+  });
+  // On the PATH after all (the ENOENT was something else, such as a missing working directory): the crash text stays.
+  await withManager(async ({ driver, sent, manager }) => {
+    await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1" }));
+    driver.processes[0].emit("error", spawnEnoent("sh"));
+    driver.processes[0].close(-2, null);
+    await flush();
+    const offline = findLastActivity(sent, "offline");
+    assert.ok(offline && offline.type === "agent:activity");
+    assert.equal(offline.detail, "Crashed (exit code -2)");
+  });
+});
+
+test("the missing-CLI sentence names a runtime with its article only when its display name ends in CLI", () => {
+  assert.equal(
+    missingRuntimeCliText("cursor", "cursor-agent"),
+    "Cursor isn't installed on this Computer: Raft couldn't find `cursor-agent` on the PATH it starts agents with. Install it (`curl https://cursor.com/install -fsS | bash`), check that `cursor-agent` runs in a new terminal, then use Restart on this Computer's page in Raft so it picks up the new PATH.",
+  );
+  assert.equal(
+    missingRuntimeCliText("antigravity", "agy"),
+    "The Antigravity CLI isn't installed on this Computer: Raft couldn't find `agy` on the PATH it starts agents with. Install it, check that `agy` runs in a new terminal, then use Restart on this Computer's page in Raft so it picks up the new PATH.",
+  );
+});
+
 test("daemon crash log includes stderr that arrives after exit but before close", async () => {
   await withManager(async ({ driver, manager }) => {
     await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1" }));
@@ -11647,7 +11723,7 @@ test("codex repeated same-fingerprint capacity closes fence before a fourth rest
     assert.ok(sent.some((msg) => msg.type === "agent:status" && msg.agentId === "agent-1" && msg.status === "inactive"));
     // Reconciler step 12 (row C11): no terminal record; a failed start the server pauses on.
     assert.equal((manager as any).lifecycleRecords.terminalFailures.has("agent-1"), false);
-    const fencedFailure = (manager as any).lastStartFailures.get("agent-1");
+    const fencedFailure = serverStartsOf(manager).lastStartFailure("agent-1");
     assert.ok(fencedFailure);
     assert.match(fencedFailure.detail, /Runtime stopped after 3 repeated runtime errors with the same fingerprint/);
     assert.match(fencedFailure.detail, /Selected model is at capacity/);
@@ -11711,8 +11787,7 @@ test("task #1315: five varying-fingerprint 404s in one runtime stop it once, han
     assert.ok(sent.some((msg) => msg.type === "agent:status" && msg.agentId === "agent-1" && msg.status === "inactive"));
     // Reconciler step 12 (row C11): no terminal record; a failed start the server pauses on.
     assert.equal(manager.lifecycleRecords.terminalFailures.has("agent-1"), false);
-    const failure = manager.lastStartFailures.get("agent-1");
-    assert.match(failure.detail, /5 consecutive "not found" \(HTTP 404\) runtime errors/);
+    assert.match(serverStartsOf(manager).lastStartFailure("agent-1")?.detail ?? "", /5 consecutive "not found" \(HTTP 404\) runtime errors/);
     assert.equal(manager.lifecycleRecords.idleRestartSnapshots.has("agent-1"), false);
     assert.equal(manager.lifecycleRecords.activeSpawnFailBackoffs.has("agent-1"), false);
     assert.equal(manager.lifecycleRecords.getRuntimeErrorClassFence("agent-1"), undefined, "the count starts over at the trip");
@@ -11842,7 +11917,7 @@ test("codex repeated same-fingerprint provider stream failures fence idle restar
       await waitFor(settled, label);
     };
     const restartCached = () => Boolean((manager as any).lifecycleRecords.idleRestartSnapshots.get("agent-1"));
-    const fenced = () => Boolean((manager as any).lastStartFailures.get("agent-1"));
+    const fenced = () => Boolean(serverStartsOf(manager).lastStartFailure("agent-1"));
 
     await emitStreamErrorAndClose(0, restartCached, "first failure settles with an idle restart");
     assert.ok((manager as any).lifecycleRecords.idleRestartSnapshots.get("agent-1"), "first same-fingerprint failure should stay wakeable");
@@ -11868,7 +11943,7 @@ test("codex repeated same-fingerprint provider stream failures fence idle restar
     assert.equal((manager as any).lifecycleRecords.idleRestartSnapshots.has("agent-1"), false, "fenced same-fingerprint failure must not cache another idle restart");
     // Reconciler step 12 (row C11): no terminal record; a failed start the server pauses on.
     assert.equal((manager as any).lifecycleRecords.terminalFailures.has("agent-1"), false);
-    const fencedFailure = (manager as any).lastStartFailures.get("agent-1");
+    const fencedFailure = serverStartsOf(manager).lastStartFailure("agent-1");
     assert.ok(fencedFailure);
     assert.match(fencedFailure.detail, /Runtime stopped after 3 repeated runtime errors with the same fingerprint/);
     assert.match(fencedFailure.detail, /stream closed before response\.completed/);
@@ -12182,103 +12257,13 @@ test("Pi replay rejection from assistant continuation falls back to a cold start
   });
 });
 
-test("missing Gemini resume session on stderr falls back to a cold start", async () => {
-  await withManager(async ({ driver, sent, manager }) => {
-    const wakeMessage = makeMessage("please handle this Gemini wake");
-    const missingSessionId = "dccb084d-718e-4608-886d-cc00cbaf766e";
-
-    await manager.startAgent(
-      "agent-1",
-      makeConfig({ runtime: "gemini", sessionId: missingSessionId }),
-      wakeMessage,
-      undefined,
-      undefined,
-      "launch-1",
-    );
-    assert.equal(driver.spawnCalls.length, 1);
-
-    driver.processes[0].stderr.emit(
-      "data",
-      Buffer.from(
-        `Error resuming session: Invalid session identifier "${missingSessionId}".\n` +
-        "Searched for sessions in C:\\Users\\tenny\\.gemini\\tmp\\agent-1\\chats.\n" +
-        "Use --list-sessions to see available sessions, then use --resume {number}, --resume {uuid}, or --resume latest.\n",
-      ),
-    );
-    driver.processes[0].exit(42);
-    driver.processes[0].close(42);
-    await waitFor(() => driver.spawnCalls.length === 2, "missing Gemini session cold restart");
-
-    assert.equal(driver.spawnCalls.length, 2);
-    assert.equal(driver.spawnCalls[1].config.sessionId, null);
-    assert.match(afterStartupMemoryBlock(afterFreshSessionStandingPrompt(driver.spawnCalls[1])), /^\[Raft inbox notice:/);
-    assertBodyOnlyInInboxPreview(driver.spawnCalls[1].prompt, /please handle this Gemini wake/);
-    assert.ok(
-      sent.some((msg) =>
-        msg.type === "agent:activity" &&
-        msg.detailKind === "runtime_unavailable" &&
-        projectFactActivity(msg) === "offline" &&
-        /Stored Gemini CLI session missing; cold-starting a new session/i.test(msg.detail) &&
-        msg.entries?.some((entry) =>
-          entry.kind === "text" &&
-          /earlier runtime context may not be restored/i.test(entry.text),
-        ),
-      ),
-    );
-    assert.equal(
-      sent.some((msg) => msg.type === "agent:activity" && msg.detailKind === "runtime_crashed"),
-      false,
-    );
-
-    await manager.stopAgent("agent-1");
-  }, {
-    driver: new FakeCodexDriver({ id: "gemini" }),
-  });
-});
-
-test("Gemini invalid-session stderr without the cached session id does not cold-start", async () => {
-  await withManager(async ({ driver, sent, manager }) => {
-    await manager.startAgent(
-      "agent-1",
-      makeConfig({ runtime: "gemini", sessionId: "cached-session-id" }),
-      makeMessage("please handle this Gemini wake"),
-      undefined,
-      undefined,
-      "launch-1",
-    );
-    assert.equal(driver.spawnCalls.length, 1);
-
-    driver.processes[0].stderr.emit(
-      "data",
-      Buffer.from('Error resuming session: Invalid session identifier "different-session-id".\n'),
-    );
-    driver.processes[0].exit(42);
-    driver.processes[0].close(42);
-    await flush();
-    await flush();
-
-    assert.equal(driver.spawnCalls.length, 1);
-    assert.equal(
-      sent.some((msg) =>
-        msg.type === "agent:activity" &&
-        projectFactActivity(msg) === "working" &&
-        /cold-starting a new session/i.test(msg.detail),
-      ),
-      false,
-    );
-    assert.ok(findLastActivity(sent, "offline"));
-  }, {
-    driver: new FakeCodexDriver({ id: "gemini" }),
-  });
-});
-
 test("scanAllWorkspaces uses the configured dataDir consistently", async () => {
   await withManager(async ({ manager, dataDir }) => {
     const workspaceDir = path.join(dataDir, "agent-1");
     await mkdir(workspaceDir, { recursive: true });
     await writeFile(path.join(workspaceDir, "MEMORY.md"), "# test\n");
 
-    const workspaces = await manager.scanAllWorkspaces();
+    const workspaces = await workspacesOf(manager).scanAllWorkspaces();
     assert.equal(workspaces.length, 1);
     assert.equal(workspaces[0]?.directoryName, "agent-1");
     assert.equal(workspaces[0]?.fileCount, 1);
@@ -12300,22 +12285,22 @@ test("getFileTree hides dotfiles by default and includes safe hidden files on re
     await writeFile(path.join(workspaceDir, ".gitignore"), "node_modules\n");
     await writeFile(path.join(workspaceDir, ".env"), "TOKEN=secret\n");
 
-    const defaultFiles = await manager.getFileTree("agent-1");
+    const defaultFiles = await workspacesOf(manager).getFileTree("agent-1");
     assert.deepEqual(defaultFiles.map((file) => file.name), ["MEMORY.md"]);
 
-    const withHidden = await manager.getFileTree("agent-1", undefined, true);
+    const withHidden = await workspacesOf(manager).getFileTree("agent-1", undefined, true);
     assert.deepEqual(withHidden.map((file) => file.name), [".git", ".env", ".gitignore", "MEMORY.md"]);
     assert.equal(withHidden.find((file) => file.name === ".git")?.isHidden, true);
     assert.equal(withHidden.some((file) => file.name === ".slock-runtime"), false);
     assert.equal(withHidden.some((file) => file.name === ".ssh"), false);
     assert.equal(withHidden.some((file) => file.name === ".raft"), false);
 
-    assert.deepEqual(await manager.getFileTree("agent-1", ".git"), []);
-    const hiddenGitFiles = await manager.getFileTree("agent-1", ".git", true);
+    assert.deepEqual(await workspacesOf(manager).getFileTree("agent-1", ".git"), []);
+    const hiddenGitFiles = await workspacesOf(manager).getFileTree("agent-1", ".git", true);
     assert.deepEqual(hiddenGitFiles.map((file) => file.name), ["config"]);
-    assert.deepEqual(await manager.getFileTree("agent-1", ".ssh", true), []);
-    assert.deepEqual(await manager.getFileTree("agent-1", ".slock-runtime", true), []);
-    assert.deepEqual(await manager.getFileTree("agent-1", ".raft/profiles", true), []);
+    assert.deepEqual(await workspacesOf(manager).getFileTree("agent-1", ".ssh", true), []);
+    assert.deepEqual(await workspacesOf(manager).getFileTree("agent-1", ".slock-runtime", true), []);
+    assert.deepEqual(await workspacesOf(manager).getFileTree("agent-1", ".raft/profiles", true), []);
   });
 });
 
@@ -12328,11 +12313,11 @@ test("readFile enforces sensitive, image, and binary preview policy", async () =
     await writeFile(path.join(workspaceDir, "archive.zip"), Buffer.from([0x50, 0x4b]));
 
     await assert.rejects(
-      () => manager.readFile("agent-1", ".env"),
+      () => workspacesOf(manager).readFile("agent-1", ".env"),
       /Preview is disabled for sensitive workspace files/,
     );
 
-    const image = await manager.readFile("agent-1", "image.png");
+    const image = await workspacesOf(manager).readFile("agent-1", "image.png");
 
     assert.equal(image.binary, true);
     assert.equal(image.mimeType, "image/png");
@@ -12340,7 +12325,7 @@ test("readFile enforces sensitive, image, and binary preview policy", async () =
     assert.equal(image.size, 4);
     assert.equal(image.content, "iVBORw==");
 
-    const archive = await manager.readFile("agent-1", "archive.zip");
+    const archive = await workspacesOf(manager).readFile("agent-1", "archive.zip");
 
     assert.equal(archive.binary, true);
     assert.equal(archive.content, null);
@@ -12402,6 +12387,92 @@ test("visible delivery consume records id-only messages as model-seen without tr
     }), false);
   });
 });
+
+// A held send's rows reach the model as previews cut at 160 code points
+// (THREAD_WINDOW_PREVIEW_CHARS). Seen means written to the model in full: with
+// held_cut_preview_unseen_v0 on, a cut row is not consumed, its queued copy
+// stays to be handed over in full, and the identical rerun is not held again
+// for it. Off, every held row counts as seen (today's behaviour).
+for (const flagOn of [true, false]) {
+  test(`a held send's cut preview ${flagOn ? "stays queued, and the rerun is not held for it" : "counts as seen with the flag off"}`, async () => {
+    await withManager(async ({ manager }) => {
+      await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1", heldCutPreviewUnseen: flagOn }));
+      // The proxy reaches the local fake Server below through the guarded
+      // baseline transport (loopback is open); withManager restores its mock.
+      setDaemonFetchImplForTests(undefined);
+      const ap = (manager as any).agents.get("agent-1");
+      const shortRow = makeMessage("short and whole", { message_id: "held-short", seq: 41 });
+      const longRow = makeMessage("x".repeat(12_000), { message_id: "held-long", seq: 42 });
+      ap.inbox.push(shortRow, longRow);
+      const heldRow = (message: AgentMessage) => ({
+        id: message.message_id,
+        seq: message.seq,
+        channel_type: "channel",
+        channel_name: "general",
+        sender_name: "richard",
+        sender_type: "human",
+        content: message.content,
+        createdAt: "2026-03-24T10:00:00.000Z",
+      });
+      const forwarded: Array<{ path: string; body: Record<string, unknown> }> = [];
+      const server = http.createServer((req, res) => {
+        if (req.method === "GET") {
+          res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ messages: [] }));
+          return;
+        }
+        let raw = "";
+        req.on("data", (chunk) => { raw += chunk; });
+        req.on("end", () => {
+          forwarded.push({ path: req.url ?? "", body: JSON.parse(raw) as Record<string, unknown> });
+          const answer = forwarded.length === 1
+            ? { state: "held", seenUpToSeq: 42, newMessageCount: 2, heldMessages: [heldRow(shortRow), heldRow(longRow)] }
+            : { state: "sent", messageId: "own-43", messageSeq: 43 };
+          res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(answer));
+        });
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      try {
+        const address = server.address();
+        assert.ok(address && typeof address === "object");
+        const handle = await registerAgentCredentialProxy({
+          agentId: "agent-1",
+          launchId: `launch-held-cut-${flagOn}`,
+          serverUrl: `http://127.0.0.1:${address.port}`,
+          apiKey: "sk_agent_server_side",
+          activeCapabilities: "send,read",
+          inboxCoordinator: (manager as any).createAgentProxyInboxCoordinator("agent-1"),
+        });
+        const send = async (path: string) => {
+          const res = await fetch(`${handle.proxyUrl}${path}`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${handle.proxyToken}`, "content-type": "application/json" },
+            body: JSON.stringify({ target: "#general", content: "my reply" }),
+          });
+          assert.equal(res.status, 200);
+          return (await res.json() as { state?: string }).state;
+        };
+        const queuedIds = () => (manager as any).pendingVisibleMessages("agent-1", "#general").map((m: AgentMessage) => m.message_id);
+
+        assert.equal(await send("/internal/agent-api/v2/send"), "held", "the Server holds the send");
+        assert.deepEqual(queuedIds(), flagOn ? ["held-long"] : [], flagOn
+          ? "the whole row is seen; the cut one stays queued, to be handed over in full"
+          : "flag off: every held row counts as seen, as before");
+
+        // The identical rerun, through the route the daemon's own freshness check holds on.
+        assert.equal(await send("/internal/agent-api/send"), "sent", "the rerun is not held again for the cut row");
+        assert.equal(forwarded.length, 2, "the daemon forwarded the rerun instead of holding it");
+        assert.deepEqual(queuedIds(), flagOn ? ["held-long"] : [], "the rerun's preflight did not consume the cut row");
+        if (flagOn) {
+          assert.ok((forwarded[1]!.body.seenExactSeqs as number[] | undefined)?.includes(42), "the rerun attests the cut row it was shown");
+          assert.equal((manager as any).isVisibleMessageModelSeen("agent-1", "#general", { message_id: "held-long", seq: 42 }), false, "the cut row is not model-seen for delivery");
+        }
+        unregisterAgentCredentialProxyForLaunch({ agentId: "agent-1", launchId: `launch-held-cut-${flagOn}` });
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    });
+  });
+}
 
 // glimpse G0: under passive AX the daemon scopes freshness evidence exactly like
 // the CLI, by the context id it plans before the spawn and replaces at every
@@ -13190,6 +13261,157 @@ test("broadcastActivity fails closed before send on unknown detailKind", async (
     );
     assert.ok(dropped, "unknown detailKind drop must be trace-visible");
   }, { tracer });
+});
+
+type SentActivity = Extract<MachineToServerMessage, { type: "agent:activity" }>;
+const sentActivities = (sent: MachineToServerMessage[]): SentActivity[] =>
+  sent.filter((msg): msg is SentActivity => msg.type === "agent:activity");
+
+async function runCleanTurnAndExit(driver: any, index: number): Promise<void> {
+  driver.parsedLines.set("turn-end", [{ kind: "turn_end", sessionId: "session-1" }]);
+  driver.processes[index].stdout.emit("data", Buffer.from("turn-end\n"));
+  await flush();
+  driver.processes[index].exit(0);
+  driver.processes[index].close(0);
+  await flush();
+}
+
+test("post-exit launch id: the Process idle frame after a planned exit carries the exited launch's id", async () => {
+  await withManager(async ({ driver, sent, manager }) => {
+    await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1" }), undefined, undefined, undefined, "launch-1");
+    await runCleanTurnAndExit(driver, 0);
+
+    assert.equal((manager as any).agents.has("agent-1"), false);
+    const activities = sentActivities(sent);
+    const idle = activities.filter((msg) => msg.detail === "Process idle").at(-1);
+    assert.ok(idle, "expected the post-exit Process idle frame");
+    assert.equal(idle.launchId, "launch-1");
+    // Sequenced after the launch's earlier frames, so the server never drops it as stale.
+    const earlier = activities.filter((msg) => msg !== idle && msg.launchId === "launch-1");
+    assert.ok(earlier.length > 0);
+    assert.ok(earlier.every((msg) => (msg.clientSeq ?? 0) < (idle.clientSeq ?? 0)));
+  });
+});
+
+test("post-exit launch id: a probe answer after a clean exit is idle and carries the last launch id", async () => {
+  await withManager(async ({ driver, sent, manager }) => {
+    await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1" }), undefined, undefined, undefined, "launch-1");
+    await runCleanTurnAndExit(driver, 0);
+    assert.equal((manager as any).lifecycleRecords.idleRestartSnapshots.has("agent-1"), true);
+    const lastSeqBefore = Math.max(...sentActivities(sent).map((msg) => msg.clientSeq ?? 0));
+
+    manager.respondToActivityProbe("agent-1", "probe-after-exit");
+
+    const probe = sentActivities(sent).find((msg) => msg.probeId === "probe-after-exit");
+    assert.ok(probe, "expected a probe answer");
+    assert.equal(probe.launchId, "launch-1");
+    assert.equal(projectFactActivity(probe), "online");
+    assert.equal(probe.detailKind, "idle");
+    assert.equal(probe.detail, "Process idle");
+    assert.ok((probe.clientSeq ?? 0) > lastSeqBefore);
+  });
+});
+
+test("post-exit launch id: a probe answer after a crash is not running and carries the last launch id", async () => {
+  await withManager(async ({ driver, sent, manager }) => {
+    await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1" }), undefined, undefined, undefined, "launch-1");
+    // Exit before the turn boundary: a crash, never a healthy idle runtime.
+    driver.processes[0].exit(0);
+    driver.processes[0].close(0);
+    await flush();
+
+    manager.respondToActivityProbe("agent-1", "probe-after-crash");
+
+    const probe = sentActivities(sent).find((msg) => msg.probeId === "probe-after-crash");
+    assert.ok(probe, "expected a probe answer");
+    assert.equal(probe.launchId, "launch-1");
+    assert.equal(projectFactActivity(probe), "offline");
+    assert.equal(probe.detailKind, "runtime_unavailable");
+  });
+});
+
+test("post-exit launch id: a probe answer after a stop is not running and carries the stopped launch id", async () => {
+  await withManager(async ({ sent, manager }) => {
+    await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1" }), undefined, undefined, undefined, "launch-1");
+    await manager.stopAgent("agent-1", { wait: true });
+
+    const stopped = sentActivities(sent).filter((msg) => msg.detail === "Stopped").at(-1);
+    assert.equal(stopped?.launchId, "launch-1");
+    manager.respondToActivityProbe("agent-1", "probe-after-stop");
+
+    const probe = sentActivities(sent).find((msg) => msg.probeId === "probe-after-stop");
+    assert.ok(probe, "expected a probe answer");
+    assert.equal(probe.launchId, "launch-1");
+    assert.equal(projectFactActivity(probe), "offline");
+    assert.equal(probe.detailKind, "runtime_unavailable");
+  });
+});
+
+async function failQueuedContinuation(newerStartPending: boolean): Promise<SentActivity | undefined> {
+  const driver = new FakeCodexDriver({ id: "claude", supportsStdinNotification: true, busyDeliveryMode: "direct" });
+  let idle: SentActivity | undefined;
+  await withManager(async ({ manager, sent }) => {
+    await manager.startAgent("agent-1", makeConfig({ runtime: "claude" }), undefined, undefined, undefined, "launch-1");
+    driver.parsedLines.set("turn-end", [{ kind: "turn_end" }]);
+    driver.processes[0].stdout.emit("data", Buffer.from("turn-end\n"));
+    await flush();
+    assert.equal(manager.deliverMessage("agent-1", makeMessage("queued between turn_end and close")), true);
+
+    // The continuation's start fails; with `newerStartPending`, a newer start is already under way.
+    const starts = (manager as any).agentStarts;
+    (manager as any).startAgent = async () => {
+      if (newerStartPending) starts.markStarting("agent-1");
+      throw new Error("continuation spawn failed");
+    };
+    const startIndex = sent.length;
+    driver.processes[0].exit(0);
+    driver.processes[0].close(0);
+    await flush();
+    idle = sentActivities(sent.slice(startIndex)).filter((msg) => msg.detail === "Process idle").at(-1);
+    if (newerStartPending) starts.clearStarting("agent-1");
+  }, { driver });
+  return idle;
+}
+
+test("post-exit launch id: a failed queued continuation reports idle for the exited launch", async () => {
+  const idle = await failQueuedContinuation(false);
+  assert.ok(idle, "expected the Process idle frame after the failed continuation");
+  assert.equal(idle.launchId, "launch-1");
+});
+
+test("post-exit launch id: a failed queued continuation never stamps the old id while a newer start is pending", async () => {
+  const idle = await failQueuedContinuation(true);
+  assert.ok(idle, "expected the Process idle frame after the failed continuation");
+  assert.equal(idle.launchId, undefined);
+});
+
+test("post-exit launch id: after a new launch, frames and probe answers carry the new id", async () => {
+  await withManager(async ({ driver, sent, manager }) => {
+    await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1" }), undefined, undefined, undefined, "launch-1");
+    await runCleanTurnAndExit(driver, 0);
+    const startIndex = sent.length;
+
+    await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1" }), undefined, undefined, undefined, "launch-2");
+    await runCleanTurnAndExit(driver, 1);
+    manager.respondToActivityProbe("agent-1", "probe-after-second-exit");
+
+    const afterStart = sentActivities(sent.slice(startIndex));
+    assert.ok(afterStart.length > 0);
+    assert.equal(afterStart.some((msg) => msg.launchId === "launch-1"), false, "no frame of the new launch carries the old id");
+    assert.equal(afterStart.filter((msg) => msg.detail === "Process idle").at(-1)?.launchId, "launch-2");
+    assert.equal(afterStart.find((msg) => msg.probeId === "probe-after-second-exit")?.launchId, "launch-2");
+  });
+});
+
+test("post-exit launch id: an agent that never launched answers a probe without a launch id", async () => {
+  await withManager(async ({ sent, manager }) => {
+    manager.respondToActivityProbe("agent-never", "probe-never");
+
+    const probe = sentActivities(sent).find((msg) => msg.probeId === "probe-never");
+    assert.ok(probe, "expected a probe answer");
+    assert.equal(probe.launchId, undefined);
+    assert.equal(probe.detailKind, "runtime_unavailable");
+  });
 });
 
 test("respondToActivityProbe emits daemon.agent.activity.produced trace with exact join attrs", async () => {
@@ -14686,7 +14908,7 @@ function startOutcomeFrames(sent: MachineToServerMessage[]): StartOutcomeFrame[]
 
 /** A server `agent:start` as DaemonCore delivers it: the launch is accepted, then started. */
 function serverStart(manager: AgentProcessManager, agentId: string, config: AgentConfig, launchId: string, extra: { resumeMessages?: AgentMessage[]; catchupBatchId?: string } = {}) {
-  manager.noteServerStartAccepted(agentId, launchId);
+  serverStartsOf(manager).noteServerStartAccepted(agentId, launchId);
   return manager.startAgent(agentId, config, undefined, undefined, undefined, launchId, false, extra.resumeMessages, undefined, undefined, extra.catchupBatchId);
 }
 
@@ -14752,7 +14974,7 @@ test("RFC 071 admission: with a spawn hanging, 33 starts each get exactly one fi
     for (let i = 1; i <= 32; i += 1) {
       const launchId = `launch-${i}`;
       // As DaemonCore does: a start refused at admission never reaches the process manager.
-      if (!manager.noteServerStartAccepted("agent-1", launchId)) {
+      if (!serverStartsOf(manager).noteServerStartAccepted("agent-1", launchId)) {
         refused.push(launchId);
         continue;
       }
@@ -15531,7 +15753,7 @@ test("RFC 071 held start: the context never arrives; a stop completes at once, n
   outbox.onDisconnected(); // this connection's capability is unknown
   try {
     await withManager(async ({ driver, sent, manager }) => {
-      assert.equal(manager.noteServerStartAccepted("agent-1", "launch-held"), true);
+      assert.equal(serverStartsOf(manager).noteServerStartAccepted("agent-1", "launch-held"), true);
       const started = manager.startAgent("agent-1", makeConfig(), makeMessage("wake while held"), undefined, undefined, "launch-held");
       await waitFor(() => outbox.heldCapabilityWaits() === 1, "the start is held");
       assert.equal(startSlots(manager).starting, true);
@@ -15559,7 +15781,7 @@ for (const how of ["outbox stop", "manager stopAll"] as const) {
       await withManager(async ({ driver, sent, manager }) => {
         const started: Array<Promise<unknown>> = [];
         for (const agentId of ["agent-1", "agent-2"]) {
-          assert.equal(manager.noteServerStartAccepted(agentId, `launch-${agentId}`), true);
+          assert.equal(serverStartsOf(manager).noteServerStartAccepted(agentId, `launch-${agentId}`), true);
           started.push(manager.startAgent(agentId, makeConfig(), undefined, undefined, undefined, `launch-${agentId}`));
         }
         await waitFor(() => outbox.heldCapabilityWaits() === 2, "both held");
@@ -15611,7 +15833,7 @@ test("RFC 071 held start vs the runtime start-up timeout: a start held longer th
   process.env.SLOCK_DAEMON_RUNTIME_START_TIMEOUT_MS = "40";
   try {
     await withManager(async ({ driver, sent, manager }) => {
-      assert.equal(manager.noteServerStartAccepted("agent-1", "launch-slow"), true);
+      assert.equal(serverStartsOf(manager).noteServerStartAccepted("agent-1", "launch-slow"), true);
       const started = manager.startAgent("agent-1", makeConfig(), undefined, undefined, undefined, "launch-slow");
       await waitFor(() => outbox.heldCapabilityWaits() === 1, "held");
       await new Promise((resolve) => setTimeout(resolve, 150));
@@ -15646,7 +15868,7 @@ test("RFC 071 old server, full queue: a start is not stranded for lack of room; 
       outbox.onServerContext(false);
       const queued = outbox.state("agent-1").entries.length;
       assert.equal(outbox.startDecision("agent-1"), null, "no human start can come from an old server: not refused");
-      assert.equal(manager.noteServerStartAccepted("agent-1", "launch-srv"), true);
+      assert.equal(serverStartsOf(manager).noteServerStartAccepted("agent-1", "launch-srv"), true);
       await manager.startAgent("agent-1", makeConfig(), makeMessage("wake"), undefined, undefined, "launch-srv");
       assert.equal(driver.spawnCalls.length, 1, "the launch spawns");
       assert.deepEqual(startOutcomesFor(sent, "launch-srv"), [], "no not_spawned result");
@@ -15987,7 +16209,7 @@ function statusFrames(sent: MachineToServerMessage[]) {
   return sent.filter((msg): msg is Extract<MachineToServerMessage, { type: "agent:status" }> => msg.type === "agent:status");
 }
 
-const SPAWN_ERROR_CONTEXT = { spawnErrorCapable: true, connectionEpochId: "epoch-1" };
+const SPAWN_ERROR_CONTEXT = { spawnErrorCapable: true };
 
 test("task #365: an EACCES spawn on a capable server settles not_spawned/spawn_error and never reports a process", { skip: process.platform === "win32" }, async () => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "slock-spawn-error-"));
@@ -16013,7 +16235,7 @@ test("task #365: on a server without the capability the same EACCES keeps today'
   try {
     const driver = new NonExecutableSpawnDriver(await nonExecutableFile(dataDir));
     await withManager(async ({ manager, sent }) => {
-      manager.setServerStartContext({ spawnErrorCapable: false, connectionEpochId: null });
+      manager.setServerStartContext({ spawnErrorCapable: false });
       await serverStart(manager, "agent-1", makeConfig(), "launch-old-server");
       await waitFor(() => processExitedFrames(sent).length === 1, "the crash path reports an exit");
       assert.equal(processSpawnedFrames(sent).length, 1, "today's path still reports the spawn");
@@ -16161,7 +16383,7 @@ test("task #1277: a stop that lands while the driver is spawning is not committe
     outbox.onDisconnected();
     try {
       await withManager(async ({ manager, sent }) => {
-        manager.noteServerStartAccepted("agent-1", "launch-ref");
+        serverStartsOf(manager).noteServerStartAccepted("agent-1", "launch-ref");
         const held = manager.startAgent("agent-1", makeConfig({ sessionId: "session-1" }), undefined, undefined, undefined, "launch-ref");
         await waitFor(() => outbox.heldCapabilityWaits() === 1, "the start is held");
         await manager.stopAgent("agent-1");

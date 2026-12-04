@@ -5,7 +5,7 @@
  * components/auth/secondFactorSignIn.ts.
  */
 import api from "../../api/client";
-import { getApiErrorResponse } from "../../utils/apiErrorResponse";
+import { getApiErrorResponse, refusalSentenceOf } from "../../utils/apiErrorResponse";
 import { otherRpsOf, rpBody } from "../auth/passkeyRpGroups";
 import type { PasskeyRpGroup, StartedPasskeyAssertion } from "../auth/passkeyRpGroups";
 import { parseMethods } from "../auth/secondFactorSignIn";
@@ -172,7 +172,14 @@ export async function reauthenticateWithPassword(password: string): Promise<void
 
 export interface SecondFactorFailure {
   status?: number;
+  /**
+   * `code` only: the second-factor routes have always sent `{ error: <sentence>,
+   * code }` (server SecondFactorError), and reading a code sent as `error`
+   * would change what the step-up gates do. Compare with listed codes only.
+   */
   code?: string;
+  /** The refusal's own sentence for a person to read (refusalSentenceOf), else null: show a short local line. */
+  sentence: string | null;
   /** ISO time, on `second_factor_locked` and `reauth_locked`. */
   lockedUntil?: string;
   /** On `step_up_required`: what the person can answer with. */
@@ -185,6 +192,7 @@ export function secondFactorFailureOf(err: unknown): SecondFactorFailure {
   return {
     status: response?.status,
     code: response?.code,
+    sentence: refusalSentenceOf(err),
     lockedUntil: typeof data?.lockedUntil === "string" ? data.lockedUntil : undefined,
     methods: parseMethods(data?.methods),
   };

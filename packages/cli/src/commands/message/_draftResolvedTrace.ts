@@ -80,7 +80,8 @@ export function traceTargetKind(target: string): CliTraceTargetKind {
   if (parseAgentTaskRef(target)) return "task";
   if (getParentTargetForThread(target) !== null) return "thread";
   if (target.startsWith("dm:")) return "dm";
-  if (target.startsWith("#")) return "channel";
+  // An Agent Lounge is a channel addressed by its agent.
+  if (target.startsWith("#") || target.startsWith("lounge:@")) return "channel";
   return "unknown";
 }
 

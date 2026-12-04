@@ -26,6 +26,7 @@ import { AgentProcessManager } from "./agentProcessManager";
 import { installDaemonFetchMockForTests } from "./daemonFetch";
 import type { RuntimeDriver, SpawnContext, SpawnResult, ParsedEvent } from "./drivers/index";
 import { releaseAgentManagerForTests } from "./testing/agentManagerTeardown";
+import { runtimeProfilesOf } from "./testing/agentRuntimeProfileService";
 
 class FakeChildProcess extends EventEmitter {
   stdout = new EventEmitter();
@@ -192,7 +193,7 @@ test("a busy process rebound on another model runs its turn out, is stopped at t
     assert.equal(ctx.driver.processes.length, 1, "a rebind, not a second process");
     assert.equal(child.killed, false, "not under a running turn");
     assert.equal(ap.config.model, "opus", "the config already names the new model");
-    assert.equal(ctx.manager.getAgentRuntimeProfileReport("agent-busy")?.facts.model, "sonnet", "the runtime profile reports what is running");
+    assert.equal(runtimeProfilesOf(ctx.manager).report("agent-busy")?.facts.model, "sonnet", "the runtime profile reports what is running");
 
     emitTurnEnd(ctx, "agent-busy");
     assert.equal(child.kills, 1, "stopped at the turn end, with an empty inbox");
@@ -215,7 +216,7 @@ test("a busy process rebound on another model runs its turn out, is stopped at t
     assert.equal(ctx.driver.spawnCalls.length, 2);
     assert.equal(ctx.driver.spawnCalls[1]!.config.model, "opus");
     assert.equal(ctx.driver.spawnCalls[1]!.config.sessionId, null);
-    assert.equal(ctx.manager.getAgentRuntimeProfileReport("agent-busy")?.facts.model, "opus");
+    assert.equal(runtimeProfilesOf(ctx.manager).report("agent-busy")?.facts.model, "opus");
     const next = (ctx.manager as any).agents.get("agent-busy");
     next.sessionId = "session-agent-busy-2";
     (ctx.manager as any).commitApmIdleState("agent-busy", next, true);

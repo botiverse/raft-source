@@ -89,7 +89,7 @@ test("a trigger after a request went out sends a newer one, and the older answer
   fireNext();
   assert.deepEqual(sent, ["req-1", "req-2"]);
   assert.equal(refresh.acceptReply(reply("req-1"), "server-1"), null);
-  assert.deepEqual(refresh.acceptReply(reply("req-2", "server-1", { taskConversations: true }), "server-1"), { taskConversations: true });
+  assert.deepEqual(refresh.acceptReply(reply("req-2", "server-1", { vaultApp: true }), "server-1"), { vaultApp: true });
 });
 
 test("reset (disconnect) cancels the delay and forgets the outstanding request", () => {
@@ -145,44 +145,40 @@ test("notice: an app turned off says its command no longer works", () => {
 
 test("notice: several changes in one sentence, apps first", () => {
   expect(formatServerFeaturesNotice(
-    { taskConversations: true, vaultApp: true, enabledApps: [] },
+    { vaultApp: true, enabledApps: [] },
     { reminderApp: true, enabledApps: ["artifacts"] },
   )).toMatchInlineSnapshot(`
-    "Raft notice: this server's features changed: Artifacts turned on (\`raft artifact\`); Task conversations turned off for new tasks (a task that already has a conversation keeps it); reminders moved to the Reminder app (\`raft reminder\` commands now work with it); your instructions no longer cover the Vault app. Your standing instructions now describe what is available here; where your notes (MEMORY.md and the rest) say otherwise, follow the instructions and update the notes. No reply is needed.
+    "Raft notice: this server's features changed: Artifacts turned on (\`raft artifact\`); reminders moved to the Reminder app (\`raft reminder\` commands now work with it); your instructions no longer cover the Vault app. Your standing instructions now describe what is available here; where your notes (MEMORY.md and the rest) say otherwise, follow the instructions and update the notes. No reply is needed.
 
     "
   `);
   expect(formatServerFeaturesNotice(
     { reminderApp: true, enabledApps: [] },
-    { taskConversations: true, enabledApps: [] },
+    { vaultApp: true, enabledApps: [] },
   )).toMatchInlineSnapshot(`
-    "Raft notice: this server's features changed: Task conversations turned on (a task has its own conversation: \`raft task reply\`); new reminders use \`raft reminder schedule\` again (the ones made in the Reminder app stay there). Your standing instructions now describe what is available here; where your notes (MEMORY.md and the rest) say otherwise, follow the instructions and update the notes. No reply is needed.
+    "Raft notice: this server's features changed: new reminders use \`raft reminder schedule\` again (the ones made in the Reminder app stay there); your instructions now cover asking for credentials through the Vault app. Your standing instructions now describe what is available here; where your notes (MEMORY.md and the rest) say otherwise, follow the instructions and update the notes. No reply is needed.
 
     "
   `);
 });
 
-test("notice: instruction-only changes are named as such; sub-agents only where the runtime renders them", () => {
-  expect(formatServerFeaturesNotice({ enabledApps: [] }, { vaultApp: true, subagentDelegation: true, enabledApps: [] }, { supportsSubagents: true })).toMatchInlineSnapshot(`
-    "Raft notice: this server's features changed: your instructions now cover asking for credentials through the Vault app; your instructions now cover working through sub-agents. Your standing instructions now describe what is available here; where your notes (MEMORY.md and the rest) say otherwise, follow the instructions and update the notes. No reply is needed.
+test("notice: instruction-only changes are named as such; the retired subagentDelegation field is never named", () => {
+  expect(formatServerFeaturesNotice({ enabledApps: [] }, { vaultApp: true, subagentDelegation: true, enabledApps: [] })).toMatchInlineSnapshot(`
+    "Raft notice: this server's features changed: your instructions now cover asking for credentials through the Vault app. Your standing instructions now describe what is available here; where your notes (MEMORY.md and the rest) say otherwise, follow the instructions and update the notes. No reply is needed.
 
     "
   `);
-  expect(describeAgentServerFeatureChanges({ vaultApp: true, subagentDelegation: true }, {}, { runtime: { supportsSubagents: true } })).toEqual([
+  expect(describeAgentServerFeatureChanges({ vaultApp: true, subagentDelegation: true }, {})).toEqual([
     "your instructions no longer cover the Vault app",
-    "your instructions no longer cover working through sub-agents",
-  ]);
-  expect(describeAgentServerFeatureChanges({}, { vaultApp: true, subagentDelegation: true })).toEqual([
-    "your instructions now cover asking for credentials through the Vault app",
   ]);
 });
 
 // `dm_reply_placement_prompt` (#triage:#540): instructions only, for every runtime.
 test("notice: the DM reply placement rule is named as an instruction-only change, both ways", () => {
-  expect(describeAgentServerFeatureChanges({ taskConversations: true }, { taskConversations: true, dmReplyPlacement: true })).toEqual([
+  expect(describeAgentServerFeatureChanges({}, { dmReplyPlacement: true })).toEqual([
     "your instructions now cover where to confirm and report work asked for in a DM with one person",
   ]);
-  expect(describeAgentServerFeatureChanges({ taskConversations: true, dmReplyPlacement: true }, { taskConversations: true }, { runtime: { supportsSubagents: true } })).toEqual([
+  expect(describeAgentServerFeatureChanges({ dmReplyPlacement: true }, {})).toEqual([
     "your instructions no longer cover where to confirm and report work asked for in a DM with one person",
   ]);
   assert.equal(formatServerFeaturesNotice({ dmReplyPlacement: true, enabledApps: [] }, { dmReplyPlacement: true, enabledApps: [] }), null);
@@ -190,7 +186,6 @@ test("notice: the DM reply placement rule is named as an instruction-only change
 
 test("notice: nothing an agent would notice gives none", () => {
   assert.equal(formatServerFeaturesNotice({ subagentDelegation: true, passiveAx: true, piSessionRotation: true }, {}), null);
-  assert.equal(formatServerFeaturesNotice({ subagentDelegation: true }, {}, { supportsSubagents: false }), null, "a runtime without sub-agents never had that section");
   assert.equal(formatServerFeaturesNotice({ enabledApps: ["artifacts", "future-app"] }, { enabledApps: ["artifacts"] }), null, "an app this build has no entry for");
   assert.equal(formatServerFeaturesNotice({ enabledApps: [] }, {}), null);
 });
@@ -207,42 +202,56 @@ test("notice: an app entry without a name is not named; one without a command is
   );
 });
 
-test("restart: a key restarts only a runtime it changes something for", () => {
-  const plain = { supportsSubagents: false, rotatesSessions: false };
-  const claude = { supportsSubagents: true, rotatesSessions: false };
-  const pi = { supportsSubagents: false, rotatesSessions: true };
-  for (const key of ["enabledApps", "taskConversations", "dmReplyPlacement", "reminderApp", "vaultApp", "passiveAx"] as const) {
-    assert.equal(serverFeatureChangeNeedsRestart([key], plain), true, key);
+test("restart: a key restarts only when it changes something for the live session", () => {
+  for (const key of ["enabledApps", "dmReplyPlacement", "reminderApp", "vaultApp", "passiveAx"] as const) {
+    assert.equal(serverFeatureChangeNeedsRestart([key]), true, key);
   }
-  assert.equal(serverFeatureChangeNeedsRestart(["subagentDelegation"], plain), false);
-  assert.equal(serverFeatureChangeNeedsRestart(["subagentDelegation"], claude), true);
-  assert.equal(serverFeatureChangeNeedsRestart(["piSessionRotation"], claude), false);
-  assert.equal(serverFeatureChangeNeedsRestart(["piSessionRotation"], pi), true);
-  assert.equal(serverFeatureChangeNeedsRestart(["piSessionRotation", "subagentDelegation"], plain), false);
-  assert.equal(serverFeatureChangeNeedsRestart(["piSessionRotation", "enabledApps"], plain), true, "any key that matters is enough");
-  // #proj-runtime:#54: both wake recycle flags are read at idle checks and the next start, never by a running session.
-  for (const key of ["wakeRecycleOar", "wakeRecycleTierGate", "wakeRecycleWarm"] as const) {
-    assert.equal(serverFeatureChangeNeedsRestart([key], claude), false, key);
-    assert.equal(serverFeatureChangeNeedsRestart([key], pi), false, key);
+  // Always true from current Servers and read by nothing (retired flags, kept
+  // for older Computers).
+  for (const key of ["taskConversations", "subagentDelegation", "piSessionRotation", "wakeRecycleOar", "wakeRecycleTierGate"] as const) {
+    assert.equal(serverFeatureChangeNeedsRestart([key]), false, key);
   }
-  assert.equal(serverFeatureChangeNeedsRestart([], claude), false);
+  assert.equal(serverFeatureChangeNeedsRestart(["piSessionRotation", "subagentDelegation"]), false);
+  assert.equal(serverFeatureChangeNeedsRestart(["piSessionRotation", "enabledApps"]), true, "any key that matters is enough");
+  // #proj-runtime:#54: remaining wake recycle flag is read at turn end and the next start, never by a running session.
+  // #triage:#657: the recycle row flag is read when a recycled start is applied.
+  for (const key of ["wakeRecycleWarm", "wakeRecycleActivityEntry"] as const) {
+    assert.equal(serverFeatureChangeNeedsRestart([key]), false, key);
+  }
+  assert.equal(serverFeatureChangeNeedsRestart([]), false);
   // The answer tool is fixed for a launch when it registers its managed MCP endpoint: a change waits for the next start.
-  assert.equal(serverFeatureChangeNeedsRestart(["continuationTool"], claude), false);
-  assert.equal(describeAgentServerFeatureChanges({}, { continuationTool: true }, { runtime: claude }).length, 0);
+  assert.equal(serverFeatureChangeNeedsRestart(["continuationTool"]), false);
+  assert.equal(describeAgentServerFeatureChanges({}, { continuationTool: true }).length, 0);
   // Focus is read when a delivery is shown: turning it on or off restarts no agent.
-  assert.equal(serverFeatureChangeNeedsRestart(["agentFocus"], claude), false);
-  assert.equal(serverFeatureChangeNeedsRestart(["agentFocus"], pi), false);
+  assert.equal(serverFeatureChangeNeedsRestart(["agentFocus"]), false);
   // The wake-up notice's rows ask is decided by the daemon at each notice: a flip never restarts a session.
-  for (const runtime of [plain, claude, pi]) assert.equal(serverFeatureChangeNeedsRestart(["inboxNoticeServerRows"], runtime), false);
-  assert.equal(describeAgentServerFeatureChanges({}, { inboxNoticeServerRows: true }, { runtime: claude }).length, 0);
+  assert.equal(serverFeatureChangeNeedsRestart(["inboxNoticeServerRows"]), false);
+  assert.equal(describeAgentServerFeatureChanges({}, { inboxNoticeServerRows: true }).length, 0);
   assert.deepEqual(readAgentServerFeatures({ inboxNoticeServerRows: true, inboxItems: true }), { inboxNoticeServerRows: true, inboxItems: true });
+  // Read at each held response: a flip never restarts a session.
+  assert.equal(serverFeatureChangeNeedsRestart(["heldCutPreviewUnseen"]), false);
+  assert.deepEqual(readAgentServerFeatures({ heldCutPreviewUnseen: true }), { heldCutPreviewUnseen: true });
+  // Worker v1 is read when a Worker starts: a flip never restarts the agent's own session, nor is announced to it.
+  assert.equal(serverFeatureChangeNeedsRestart(["workerV1"]), false);
+  assert.equal(describeAgentServerFeatureChanges({}, { workerV1: true }).length, 0);
+  assert.deepEqual(readAgentServerFeatures({ workerV1: true }), { workerV1: true });
 });
 
 
 test("turning View Context on or off never restarts a session and is not announced to the agent", () => {
-  for (const runtime of [{ supportsSubagents: true, rotatesSessions: true }, { supportsSubagents: false, rotatesSessions: false }]) {
-    expect(serverFeatureChangeNeedsRestart(["agentContextView"], runtime)).toBe(false);
-  }
+  expect(serverFeatureChangeNeedsRestart(["agentContextView"])).toBe(false);
   expect(changedAgentServerFeatureKeys({}, { agentContextView: true })).toEqual(["agentContextView"]);
-  expect(describeAgentServerFeatureChanges({}, { agentContextView: true }, { runtime: { supportsSubagents: true } })).toEqual([]);
+  expect(describeAgentServerFeatureChanges({}, { agentContextView: true })).toEqual([]);
+});
+
+test("workerRuntimes (Worker v1 step 2): read in its shape or dropped, compared as a value, and a change never restarts a session or is announced", () => {
+  const workerRuntimes = { serverAllows: ["codex", "claude"], ownerTurnedOn: ["codex"], owner: null };
+  assert.deepEqual(readAgentServerFeatures({ workerV1: true, workerRuntimes }), { workerV1: true, workerRuntimes: { serverAllows: ["claude", "codex"], ownerTurnedOn: ["codex"], owner: null } });
+  assert.deepEqual(readAgentServerFeatures({ workerV1: true, workerRuntimes: { serverAllows: ["codex"] } }), { workerV1: true }, "a bad shape is dropped: only the parent's runtime");
+  assert.deepEqual(readAgentServerFeatures({ workerRuntimes: true }), {});
+  const turnedOff = { workerRuntimes: { serverAllows: ["claude", "codex"], ownerTurnedOn: [], owner: null } };
+  assert.deepEqual(changedAgentServerFeatureKeys({ workerRuntimes }, turnedOff), ["workerRuntimes"]);
+  assert.deepEqual(changedAgentServerFeatureKeys({ workerRuntimes }, { workerRuntimes: { serverAllows: ["claude", "codex", "codex"], ownerTurnedOn: ["codex"], owner: null } }), [], "order and duplicates are no change");
+  assert.equal(serverFeatureChangeNeedsRestart(["workerRuntimes"]), false, "the owner turning a runtime on or off must not restart the Computer's agents");
+  assert.deepEqual(describeAgentServerFeatureChanges({ workerRuntimes, enabledApps: [] }, { ...turnedOff, enabledApps: [] }), [], "the legacy host's restart notice does not name it");
 });

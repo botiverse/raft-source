@@ -12,9 +12,10 @@
 // container entrypoint, runit) opt in with RAFT_COMPUTER_EXTERNAL_SUPERVISOR=1
 // and get the exit-and-relaunch contract without any systemctl delegation.
 import { spawn } from "node:child_process";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
-import { serviceRunDir } from "./paths";
+import { computerDir, serviceRunDir } from "./paths";
 
 /** Opt-in for supervisors other than systemd: "I relaunch you when you exit". */
 export const EXTERNAL_SUPERVISOR_ENV_VAR = "RAFT_COMPUTER_EXTERNAL_SUPERVISOR";
@@ -104,7 +105,7 @@ const SYSTEMCTL_TIMEOUT_MS = 15_000;
 /** Run `program args` with a bound; never a shell. A kill on the bound says so in stderr. */
 function runBounded(program: string, args: string[]): Promise<SystemctlResult> {
   return new Promise((resolve) => {
-    const child = spawn(program, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(program, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     let stdout = "";
     let stderr = "";
     let timedOut = false;
@@ -310,6 +311,98 @@ export function describeKillModeRequirement(unit: string, killMode: string | nul
     + "A remote upgrade launches the installer inside that unit's control group, and systemd would kill it together with the "
     + "service when the installer stops the service. Set `KillMode=process` in the unit's [Service] section, run "
     + "`systemctl daemon-reload` (with `--user` for a user unit), restart the unit, then retry the upgrade.";
+}
+
+/**
+ * The executables of a unit's `ExecStart=`, from `systemctl show -P ExecStart`:
+ * one `{ path=/home/u/.local/bin/raft-computer ; argv[]=… ; … }` block per
+ * line, one line per command line (systemd has already expanded `%h` and
+ * stripped `-`/`@`). Only the `path=` field opening a block is read, so an
+ * argument that itself contains ` path=/x ;` is never taken for one. Empty
+ * when the text has none: the caller treats that as unreadable.
+ */
+export function parseExecStartPaths(text: string): string[] {
+  return text.split("\n").flatMap((line) => {
+    const match = /^\s*\{\s*path=([^;\s][^;]*?)\s*;/u.exec(line);
+    return match && match[1]!.startsWith("/") ? [match[1]!] : [];
+  });
+}
+
+/**
+ * Basenames of our own binary: the installed carrier and a K slot's artifact.
+ * Only an `ExecStart` that runs one of these from somewhere the installer
+ * does not manage is another copy of Raft Computer. Anything else (a wrapper
+ * such as `env`, a shell, `xvfb-run`, `flock`, `tini`) may run any binary,
+ * which is not known from `ExecStart`, so it is not refused.
+ */
+const OWN_BINARY_BASENAMES: ReadonlySet<string> = new Set(["raft-computer", "artifact.bin"]);
+
+/**
+ * The paths the installer manages, so an upgrade replaces what they run:
+ * `RAFT_COMPUTER_BINARY` when set (the installer installs exactly there), the
+ * install location (`RAFT_COMPUTER_INSTALL_DIR`, else `~/.local/bin`)
+ * `/raft-computer`, and anything in the K slots under this Computer home
+ * (`computer/k/`). Read from this service's own environment: the detached
+ * installer is launched with it (launchInstallerDetached), so it is what the
+ * installer honours, `EnvironmentFile=` included. The first binary is the
+ * one named in a refusal.
+ */
+export function managedServiceExecutables(slockHome: string, env: NodeJS.ProcessEnv = process.env, userHome: string = os.homedir()): { binaries: string[]; slotRoot: string } {
+  const installDir = env.RAFT_COMPUTER_INSTALL_DIR?.trim() || path.join(userHome, ".local", "bin");
+  const binary = env.RAFT_COMPUTER_BINARY?.trim();
+  const binaries = [...(binary ? [path.resolve(binary)] : []), path.resolve(installDir, "raft-computer")];
+  return { binaries: [...new Set(binaries)], slotRoot: path.join(path.resolve(computerDir(slockHome)), "k") };
+}
+
+export type UnitExecStartCheck =
+  | { kind: "managed"; executable: string }
+  | { kind: "unmanaged"; executable: string; managedPath: string }
+  | { kind: "unknown"; detail: string };
+
+/**
+ * Whether the unit this service runs under starts a binary the upgrade
+ * replaces. Raft never rewrites a user's own unit
+ * (docs/contracts/computer-os-manager-retirement.md), so one whose
+ * `ExecStart` names another copy of `raft-computer` brings that copy back
+ * after the upgrade (`Restart=always`): the new version starts, then systemd
+ * restarts the old one and the next `start` fails `SERVICE_VERSION_SKEW`.
+ * Symlinks are followed on both sides. Only an executable named like our
+ * binary (OWN_BINARY_BASENAMES) outside the managed paths is `unmanaged`;
+ * `unknown` when the unit cannot be read or parsed, or starts any other
+ * program: not refused. `detail` never quotes ExecStart's text or argv.
+ */
+export async function checkUnitExecStart(
+  runner: SystemctlRunner,
+  record: Pick<ExternalSupervisorRecord, "scope" | "unit">,
+  managed: { binaries: string[]; slotRoot: string },
+  resolveRealPath: (p: string) => Promise<string> = realpath,
+): Promise<UnitExecStartCheck> {
+  const execStart = await showUnitProperty(runner, record.scope, record.unit, "ExecStart");
+  if (execStart === null) return { kind: "unknown", detail: "systemctl show -P ExecStart failed" };
+  const executables = parseExecStartPaths(execStart);
+  if (executables.length === 0) return { kind: "unknown", detail: `ExecStart could not be parsed (${execStart.length} characters)` };
+  const real = async (p: string) => { try { return await resolveRealPath(p); } catch { return path.resolve(p); } };
+  const managedReal = new Set([...managed.binaries.map((p) => path.resolve(p)), ...await Promise.all(managed.binaries.map(real))]);
+  const slotRoots = [path.resolve(managed.slotRoot), await real(managed.slotRoot)];
+  const inSlots = (p: string) => slotRoots.some((root) => p === root || p.startsWith(`${root}${path.sep}`));
+  for (const executable of executables) {
+    const resolved = await real(executable);
+    const isManaged = managedReal.has(path.resolve(executable)) || managedReal.has(resolved) || inSlots(path.resolve(executable)) || inSlots(resolved);
+    if (isManaged) continue;
+    if (!OWN_BINARY_BASENAMES.has(path.basename(executable)) && !OWN_BINARY_BASENAMES.has(path.basename(resolved))) {
+      return { kind: "unknown", detail: `ExecStart starts ${path.basename(executable)}, not a Raft Computer binary` };
+    }
+    return { kind: "unmanaged", executable, managedPath: managed.binaries[0]! };
+  }
+  return { kind: "managed", executable: executables[0]! };
+}
+
+/** The refusal when the unit starts a binary the upgrade does not replace. */
+export function describeUnmanagedExecStart(unit: string, scope: SupervisorScope, executable: string, managedPath: string): string {
+  const manager = scope === "user" ? "systemctl --user" : "systemctl";
+  return `The Computer service runs under systemd unit ${unit}, whose ExecStart starts ${executable}. `
+    + `An upgrade installs the new version at ${managedPath} and does not change the unit, so systemd would bring the old version back after the upgrade. `
+    + `Change ExecStart in ${unit} to ${managedPath} (keep its arguments), run \`${manager} daemon-reload\` and \`${manager} restart ${unit}\`, then retry the upgrade.`;
 }
 
 export interface SupervisorOomPolicy {

@@ -8,8 +8,10 @@ import {
   asRuntimeAuthLoginId,
   currentTimeMs,
   isRuntimeAuthRuntime,
+  runtimeAuthLastAccountsRecordSchema,
   runtimeAuthStatusReportSchema,
   runtimeUpdatesSchema,
+  type RuntimeAuthLastAccountsRecord,
   type RuntimeAuthLoginId,
   type RuntimeAuthRuntime,
   type RuntimeAuthStatusReport,
@@ -40,6 +42,8 @@ const UPGRADABLE_PREFIX = "slock:runtime-upgradable:v1";
 const INSTALLABLE_PREFIX = "slock:runtime-installable:v1";
 /** Upgrade on the web: each upgradable runtime's update check, kept apart from the status for the same reason. */
 const UPDATES_PREFIX = "slock:runtime-updates:v1";
+/** Remembered last accounts on `logged_out`, kept apart from the status so older replicas' strict `logged_out` schema stays valid during rolling deploys. */
+const LAST_ACCOUNTS_PREFIX = "slock:runtime-auth-last-accounts:v1";
 const PROVIDER_REQUESTS_PREFIX = "slock:runtime-auth-provider-requests:v1";
 const CLAUDE_LIMIT_RESET_REQUESTS_PREFIX = "slock:claude-limit-reset-requests:v1";
 /**
@@ -50,7 +54,13 @@ const CLAUDE_LIMIT_RESET_REQUESTS_PREFIX = "slock:claude-limit-reset-requests:v1
 export const CLAUDE_LIMIT_RESET_REQUEST_LIMIT = 10;
 /** Provider list reads allowed per (person, Computer) in the login window: one per dialog open. */
 export const RUNTIME_AUTH_PROVIDER_LIST_REQUEST_LIMIT = 30;
-const STATUS_TTL_SECONDS = 24 * 60 * 60;
+export const STATUS_TTL_SECONDS = 24 * 60 * 60;
+/**
+ * #proj-runtime:#126: throttle interval for refreshing the 24h TTL of
+ * per-Computer runtime-auth / installable / upgradable / updates / last-accounts
+ * keys while the Computer remains online (4x inside the 24h window).
+ */
+export const STATUS_TTL_KEEPALIVE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const LOGIN_TTL_SECONDS = Math.ceil(RUNTIME_AUTH_LOGIN_TTL_MS / 1000);
 const STARTS_WINDOW_SECONDS = Math.ceil(RUNTIME_AUTH_LOGIN_START_WINDOW_MS / 1000);
 
@@ -84,6 +94,8 @@ export interface RuntimeAuthStoreBackend {
   delIfEquals(key: string, value: string): Promise<void>;
   /** Increments the counter, starting its TTL on the first increment; returns the new count. */
   incrementWindow(key: string, ttlSeconds: number): Promise<number>;
+  /** Extends the TTL on existing keys without creating or resurrecting missing keys. */
+  expireMany?(keys: readonly string[], ttlSeconds: number): Promise<void>;
 }
 
 type LocalEntry = { value: string; expiresAtMs: number };
@@ -124,6 +136,14 @@ const localBackend: RuntimeAuthStoreBackend = {
     localEntries.set(key, { value: String(next), expiresAtMs });
     return next;
   },
+  async expireMany(keys, ttlSeconds) {
+    const expiresAtMs = currentTimeMs() + ttlSeconds * 1_000;
+    for (const key of keys) {
+      if (localGet(key) === null) continue;
+      const entry = localEntries.get(key);
+      if (entry) entry.expiresAtMs = expiresAtMs;
+    }
+  },
 };
 
 const INCREMENT_WINDOW_LUA = `
@@ -156,6 +176,16 @@ const redisBackend: RuntimeAuthStoreBackend = {
   async incrementWindow(key, ttlSeconds) {
     return Number(await getRedis().eval(INCREMENT_WINDOW_LUA, 1, key, String(ttlSeconds)));
   },
+  async expireMany(keys, ttlSeconds) {
+    if (keys.length === 0) return;
+    const pipeline = getRedis().pipeline();
+    for (const key of keys) pipeline.expire(key, ttlSeconds);
+    const results = await pipeline.exec();
+    if (!results) throw new Error("redis pipeline exec returned null");
+    for (const [err] of results) {
+      if (err) throw err;
+    }
+  },
 };
 
 const routingBackend: RuntimeAuthStoreBackend = {
@@ -165,6 +195,7 @@ const routingBackend: RuntimeAuthStoreBackend = {
   del: (key) => (isRedisAvailable() ? redisBackend : localBackend).del(key),
   delIfEquals: (key, value) => (isRedisAvailable() ? redisBackend : localBackend).delIfEquals(key, value),
   incrementWindow: (key, ttl) => (isRedisAvailable() ? redisBackend : localBackend).incrementWindow(key, ttl),
+  expireMany: (keys, ttl) => (isRedisAvailable() ? redisBackend : localBackend).expireMany!(keys, ttl),
 };
 
 export type RuntimeAuthStartOutcome =
@@ -177,6 +208,8 @@ export function mintRuntimeAuthLoginId(): RuntimeAuthLoginId {
 }
 
 export class RuntimeAuthService {
+  private readonly lastKeepaliveMs = new Map<string, number>();
+
   constructor(
     private readonly backend: RuntimeAuthStoreBackend = routingBackend,
     private readonly now: () => number = currentTimeMs,
@@ -184,6 +217,32 @@ export class RuntimeAuthService {
 
   async recordStatus(machineId: string, report: RuntimeAuthStatusReport): Promise<void> {
     await this.backend.set(`${STATUS_PREFIX}:${machineId}`, JSON.stringify(report), STATUS_TTL_SECONDS);
+    this.lastKeepaliveMs.set(machineId, this.now());
+  }
+
+  /**
+   * #proj-runtime:#126: extend the 24h TTL on all per-Computer status/capability
+   * keys while the Computer stays online, throttled to once every
+   * `STATUS_TTL_KEEPALIVE_INTERVAL_MS` (6h). Offline Computers stop ticking and
+   * still expire naturally after 24h.
+   */
+  async touchOnlineMachineStatus(machineId: string): Promise<boolean> {
+    if (!this.backend.expireMany) return false;
+    const now = this.now();
+    const last = this.lastKeepaliveMs.get(machineId);
+    if (last !== undefined && now - last < STATUS_TTL_KEEPALIVE_INTERVAL_MS) return false;
+    await this.backend.expireMany(machineStatusKeys(machineId), STATUS_TTL_SECONDS);
+    this.lastKeepaliveMs.set(machineId, now);
+    return true;
+  }
+
+  /** Drop throttle state when a Computer disconnects so offline machines hold no map entries. */
+  forgetMachineKeepalive(machineId: string): void {
+    this.lastKeepaliveMs.delete(machineId);
+  }
+
+  clearKeepaliveStateForTests(): void {
+    this.lastKeepaliveMs.clear();
   }
 
   /** Upgrade on the web: the runtimes whose own updater this Computer runs, from its last report that said. */
@@ -220,6 +279,28 @@ export class RuntimeAuthService {
       return parsed.success ? parsed.data : {};
     } catch {
       return {};
+    }
+  }
+
+  /** Remembered last accounts per runtime, keyed to the report's `collectedAt`. Deletes the key when empty. */
+  async recordLastAccounts(machineId: string, record: RuntimeAuthLastAccountsRecord): Promise<void> {
+    const key = `${LAST_ACCOUNTS_PREFIX}:${machineId}`;
+    if (Object.keys(record.runtimes).length === 0) {
+      await this.backend.del(key);
+      return;
+    }
+    await this.backend.set(key, JSON.stringify(record), STATUS_TTL_SECONDS);
+  }
+
+  /** The remembered last accounts `recordLastAccounts` kept; null when absent or unreadable. */
+  async getLastAccounts(machineId: string): Promise<RuntimeAuthLastAccountsRecord | null> {
+    const raw = await this.backend.get(`${LAST_ACCOUNTS_PREFIX}:${machineId}`);
+    if (!raw) return null;
+    try {
+      const parsed = runtimeAuthLastAccountsRecordSchema.safeParse(JSON.parse(raw));
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
     }
   }
 
@@ -283,11 +364,13 @@ export class RuntimeAuthService {
    * running, nothing else bounds it) has the login start limit too, and so
    * has an upgrade (`upgrade`: it runs the runtime's own updater there) and
    * an install (`install`: its own installer). An install's plan, read each
-   * time Install is pressed and running nothing, has the list limit, counted apart.
+   * time Install is pressed and running nothing, has the list limit, counted apart,
+   * and so has a migration preflight (`migration_preflight`, #proj-raft-computer:#135:
+   * one read-only status query on the target Computer per migration start).
    */
-  async allowProviderRequest(kind: "list" | "connect" | "logout" | "upgrade" | "install" | "install_plan", userId: string, machineId: string): Promise<boolean> {
+  async allowProviderRequest(kind: "list" | "connect" | "logout" | "upgrade" | "install" | "install_plan" | "migration_preflight", userId: string, machineId: string): Promise<boolean> {
     const count = await this.backend.incrementWindow(`${PROVIDER_REQUESTS_PREFIX}:${kind}:${userId}:${machineId}`, STARTS_WINDOW_SECONDS);
-    return count <= (kind === "list" || kind === "install_plan" ? RUNTIME_AUTH_PROVIDER_LIST_REQUEST_LIMIT : RUNTIME_AUTH_LOGIN_START_LIMIT);
+    return count <= (kind === "list" || kind === "install_plan" || kind === "migration_preflight" ? RUNTIME_AUTH_PROVIDER_LIST_REQUEST_LIMIT : RUNTIME_AUTH_LOGIN_START_LIMIT);
   }
 
   /** Counts one Claude limit-reset read or redeem; false once the person is over the limit on this Computer. */
@@ -345,10 +428,21 @@ function activeKey(machineId: string, runtime: RuntimeAuthRuntime): string {
   return `${ACTIVE_PREFIX}:${machineId}:${runtime}`;
 }
 
+function machineStatusKeys(machineId: string): readonly string[] {
+  return [
+    `${STATUS_PREFIX}:${machineId}`,
+    `${UPGRADABLE_PREFIX}:${machineId}`,
+    `${INSTALLABLE_PREFIX}:${machineId}`,
+    `${UPDATES_PREFIX}:${machineId}`,
+    `${LAST_ACCOUNTS_PREFIX}:${machineId}`,
+  ];
+}
+
 export const runtimeAuthService = new RuntimeAuthService();
 
 export function __clearRuntimeAuthLocalStoreForTests(): void {
   localEntries.clear();
+  runtimeAuthService.clearKeepaliveStateForTests();
 }
 
 /** Every key and value in the in-process store, for tests that prove what it never holds. */

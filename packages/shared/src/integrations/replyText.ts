@@ -61,3 +61,15 @@ export function formatAppReplyTextBlock(reply: AppReplyText, afterCut: string = 
   }
   return lines;
 }
+
+/**
+ * An App's answer printed as data: Raft's own label line (`result:` in the
+ * CLI), then the answer (its text as it came, or its JSON indented) with every
+ * line behind `  │ `, the first too. The App wrote it, so none of its lines
+ * starts at column 0, where Raft's own lines stand; removing the prefix gives
+ * the answer back. The CLI (`raft integration invoke`) and the SDK
+ * (`integrations.call`) print an answer through this one function.
+ */
+export function formatAppResultLines(answer: string, label: string = "result:"): string[] {
+  return [label, `${AGENT_BODY_CONTINUATION_PREFIX}${indentAgentBodyContinuationLines(answer)}`];
+}

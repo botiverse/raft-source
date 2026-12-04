@@ -67,6 +67,7 @@ import {
   fail,
   fileNotFound,
   imageCountOf,
+  placeOf,
   invalidPath,
   json,
   liveComment,
@@ -215,7 +216,14 @@ export function createArtifactAgentApi() {
       if (query.cursor !== undefined && !cursor) return invalidListCursor();
       const target = query.target === undefined ? null : await resolveConversationTarget(agent, query.target);
       if (query.target !== undefined && !target) return targetNotFound({ target: query.target });
-      const echo = target ? { target: target.target, conversationId: target.conversationId, homeFromThread: target.homeFromThread } : null;
+      const echo = target
+        ? {
+          target: target.target,
+          conversationId: target.conversationId,
+          homeFromThread: target.homeFromThread,
+          ...(target.homeFromTask ? { homeFromTask: target.homeFromTask } : {}),
+        }
+        : null;
 
       // Visibility is in the statement (visibleArtifactsSql), never a filter
       // after LIMIT: a page holds only what the agent can see.
@@ -358,6 +366,7 @@ export function createArtifactAgentApi() {
             createdAt: comment.createdAt.toISOString(),
             ...excerptOf(comment.body),
             anchor: comment.anchor ?? null,
+            ...placeOf(comment),
             ...imageCountOf(comment),
           })),
           commentsCursor: unseen.commentCount > unseen.comments.length ? positionCursor(unseen.after) : null,

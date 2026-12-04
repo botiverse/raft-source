@@ -63,7 +63,7 @@ test("a version's summary (its note and changed files) reads the details route, 
 
   answer = () => ({ status: 404, data: { error: "no such version", code: "VERSION_NOT_FOUND" } });
   await assert.rejects(apiArtifactSource.versionSummary!({ id: ID, version: 3 }), (error: unknown) => {
-    assert.deepEqual(error, { status: 404, code: "VERSION_NOT_FOUND" });
+    assert.deepEqual(error, { status: 404, code: "VERSION_NOT_FOUND", sentence: "no such version" });
     return true;
   });
 });
@@ -73,11 +73,22 @@ test("an HTTP error is the contract's {status, code, details}; anything else is 
   await assert.rejects(
     apiArtifactSource.postComment(ID, { body: [{ type: "text", text: "x" }] } as never),
     (error: unknown) => {
-      assert.deepEqual(error, { status: 400, code: "FIELD_TOO_LONG", details: { field: "body", limit: 8000 } });
+      assert.deepEqual(error, { status: 400, code: "FIELD_TOO_LONG", details: { field: "body", limit: 8000 }, sentence: "too long" });
       return true;
     },
   );
   assert.deepEqual(requests.at(-1), { method: "POST", url: `/artifacts/${ID}/comments`, data: { body: [{ type: "text", text: "x" }] }, responseType: undefined });
+  // Refusal P3 B4 (#wg-ax:#13): the old shape (a code sent as error) carries no sentence; nor does a 5xx.
+  answer = () => ({ status: 400, data: { error: "FIELD_TOO_LONG", code: "FIELD_TOO_LONG" } });
+  await assert.rejects(apiArtifactSource.postComment(ID, { body: [{ type: "text", text: "x" }] } as never), (error: unknown) => {
+    assert.deepEqual(error, { status: 400, code: "FIELD_TOO_LONG" });
+    return true;
+  });
+  answer = () => ({ status: 500, data: { error: "Failed to post the comment" } });
+  await assert.rejects(apiArtifactSource.postComment(ID, { body: [{ type: "text", text: "x" }] } as never), (error: unknown) => {
+    assert.deepEqual(error, { status: 500, code: "HTTP_ERROR" });
+    return true;
+  });
 
   answer = () => { throw new Error("offline"); };
   await assert.rejects(apiArtifactSource.presence(ID), /offline/);
@@ -177,7 +188,7 @@ test("S5: save, the saves of attachments on screen, the share audience and share
   // Core's message limit answers 429 without a code: still RATE_LIMITED.
   answer = () => ({ status: 429, data: { error: "Too many messages, please slow down" } });
   await assert.rejects(apiArtifactSource.share(ID, input), (error: unknown) => {
-    assert.deepEqual(error, { status: 429, code: "RATE_LIMITED" });
+    assert.deepEqual(error, { status: 429, code: "RATE_LIMITED", sentence: "Too many messages, please slow down" });
     return true;
   });
 });
@@ -245,7 +256,7 @@ test("open asks its route with no X-Server-Id, whichever server is current; the 
 
   answer = () => ({ status: 404, data: { error: "not visible", code: "NOT_VISIBLE" } });
   await assert.rejects(apiArtifactSource.open({ id: ID, version: null }), (error: unknown) => {
-    assert.deepEqual(error, { status: 404, code: "NOT_VISIBLE" });
+    assert.deepEqual(error, { status: 404, code: "NOT_VISIBLE", sentence: "not visible" });
     return true;
   });
   useServerStore.setState(useServerStore.getInitialState(), true);
@@ -322,13 +333,13 @@ test("S8: drafts are listed, made, edited and deleted one route each, and discar
 test("S8: a draft's refusals keep their code and details: 409 DRAFT_LIMIT { limit }, 404 DRAFT_NOT_FOUND", async () => {
   answer = () => ({ status: 409, data: { error: "too many drafts", code: "DRAFT_LIMIT", details: { limit: 50 } } });
   await assert.rejects(apiArtifactSource.createReviewDraft(ID, { version: 1, target: { scope: "artifact" }, body: [] }), (error: unknown) => {
-    assert.deepEqual(error, { status: 409, code: "DRAFT_LIMIT", details: { limit: 50 } });
+    assert.deepEqual(error, { status: 409, code: "DRAFT_LIMIT", details: { limit: 50 }, sentence: "too many drafts" });
     return true;
   });
   answer = () => ({ status: 404, data: { error: "no such draft", code: "DRAFT_NOT_FOUND" } });
   for (const write of [() => apiArtifactSource.editReviewDraft(ID, DRAFT, []), () => apiArtifactSource.deleteReviewDraft(ID, DRAFT)]) {
     await assert.rejects(write(), (error: unknown) => {
-      assert.deepEqual(error, { status: 404, code: "DRAFT_NOT_FOUND" });
+      assert.deepEqual(error, { status: 404, code: "DRAFT_NOT_FOUND", sentence: "no such draft" });
       return true;
     });
   }
@@ -393,4 +404,29 @@ test("S8: one review's comments are the comments route with `review`", async () 
   answer = () => ({ status: 200, data: { comments: [], olderCursor: null } });
   await apiArtifactSource.getComments(ID, { review: "r_1" });
   assert.equal(requests[0].url, `/artifacts/${ID}/comments?review=r_1`);
+});
+
+test("#421: sendReviewDraft posts to /review/drafts/:draftId/send, resolves 422 `rejected`, and throws 404/409", async () => {
+  const comment = { id: "c_solo", body: [{ type: "text", text: "solo" }] };
+  answer = () => ({ status: 201, data: { status: "ok", comment, notified: [] } });
+  assert.deepEqual(await apiArtifactSource.sendReviewDraft(ID, DRAFT), { status: "ok", comment, notified: [] });
+  assert.deepEqual(requests[0] && { method: requests[0].method, url: requests[0].url, data: requests[0].data }, {
+    method: "POST",
+    url: `/artifacts/${ID}/review/drafts/${DRAFT}/send`,
+    data: undefined,
+  });
+
+  answer = () => ({ status: 422, data: { status: "rejected", draftId: DRAFT, code: "COMMENT_NOT_FOUND", error: "deleted" } });
+  assert.deepEqual(await apiArtifactSource.sendReviewDraft(ID, DRAFT), {
+    status: "rejected",
+    draftId: DRAFT,
+    code: "COMMENT_NOT_FOUND",
+    error: "deleted",
+  });
+
+  answer = () => ({ status: 404, data: { code: "DRAFT_NOT_FOUND", error: "gone" } });
+  await assert.rejects(apiArtifactSource.sendReviewDraft(ID, DRAFT), (error: unknown) => {
+    assert.deepEqual(error, { status: 404, code: "DRAFT_NOT_FOUND" });
+    return true;
+  });
 });

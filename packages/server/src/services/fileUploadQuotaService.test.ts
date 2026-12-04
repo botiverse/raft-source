@@ -1,5 +1,5 @@
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
+import { openTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
@@ -17,10 +17,6 @@ import {
   withFileUploadQuota,
 } from "./fileUploadQuotaService";
 
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 async function seedUser(label: string) {
   const [user] = await getDb().insert(users).values({
@@ -185,7 +181,7 @@ test("AppSumo upload quota exceeded response names the AppSumo plan and Plan & b
       assert.equal(body.error, FILE_UPLOAD_APPSUMO_QUOTA_EXCEEDED_MESSAGE, reader);
       assert.equal(
         body.suggestedNextAction,
-        `Ask the server owner to review the AppSumo plan and monthly usage in Settings > Plan & billing: https://app.example.test/s/${server.slug}/settings/billing`,
+        `Ask the server owner to review the AppSumo plan and storage usage in Settings > Plan & billing: https://app.example.test/s/${server.slug}/settings/billing`,
         reader,
       );
     }

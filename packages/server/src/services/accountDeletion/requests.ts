@@ -377,10 +377,13 @@ export async function findSoleMemberServers(executor: DatabaseExecutor, userId: 
 }
 
 /**
- * The person's own Computers (`daemons.user_id`) still attached, in servers
- * not deleted. Removing a Computer deletes its `daemons` row; revoking its key
- * soft-revokes its `computers` rows (`revoked_at`) and keeps the machine. So a
- * machine is attached while its row exists, the cleanup has not revoked it
+ * The person's Computers still attached, in servers not deleted: their own
+ * (`daemons.user_id`), and the ones they are the Attached by of on someone
+ * else's machine (a live `computers` row with their `attached_by_user_id`;
+ * the request revokes it, revokeComputersOfDeletedAccount). Removing a
+ * Computer deletes its `daemons` row; revoking its key soft-revokes its
+ * `computers` rows (`revoked_at`) and keeps the machine. So one of their own
+ * machines is attached while its row exists, the cleanup has not revoked it
  * (`api_key_hash` 'revoked:...'), and it has a live `computers` row or none at
  * all (a legacy `sk_machine_*` machine, attached by its own key). Each with the
  * live agents bound to it (`agents.daemon_id`).
@@ -396,13 +399,15 @@ export async function findAttachedComputers(executor: DatabaseExecutor, userId: 
   }).from(machines)
     .innerJoin(servers, eq(servers.id, machines.serverId))
     .where(and(
-      eq(machines.userId, userId),
       isNull(servers.deletedAt),
       sql`${machines.apiKeyHash} not like 'revoked:%'`,
-      sql`(
-        not exists (select 1 from ${computers} where ${computers.machineId} = ${machineId})
-        or exists (select 1 from ${computers} where ${computers.machineId} = ${machineId} and ${computers.revokedAt} is null)
-      )`,
+      or(
+        and(eq(machines.userId, userId), sql`(
+          not exists (select 1 from ${computers} where ${computers.machineId} = ${machineId})
+          or exists (select 1 from ${computers} where ${computers.machineId} = ${machineId} and ${computers.revokedAt} is null)
+        )`),
+        attachedByPersonSql(machineId, userId),
+      ),
     ))
     .orderBy(servers.name, machines.name, machines.id);
   if (rows.length === 0) return [];
@@ -429,6 +434,11 @@ export async function findAttachedComputers(executor: DatabaseExecutor, userId: 
     server: { id: row.serverId, name: row.serverName, slug: row.serverSlug },
     agents: byMachine.get(row.id) ?? [],
   }));
+}
+
+/** The machine in the query has a live Computer the person is the Attached by of. */
+function attachedByPersonSql(machineId: SQL, userId: string): SQL {
+  return sql`exists (select 1 from ${computers} where ${computers.machineId} = ${machineId} and ${computers.revokedAt} is null and ${computers.attachedByUserId} = ${userId})`;
 }
 
 /**
@@ -476,16 +486,18 @@ export async function othersAgentsWithOwnerNotifiedAt(userId: string, list: Othe
 }
 
 /**
- * Locks every machine row of the person (`daemons.user_id`) FOR UPDATE, in id
- * order, before the request checks what is bound to them: a concurrent bind
+ * Locks every machine row of the person (`daemons.user_id`), and every machine
+ * they are the Attached by of a live Computer on, FOR UPDATE, in id order,
+ * before the request checks what is bound to them: a concurrent bind
  * of an agent to one of them (its `agents.daemon_id` foreign key check takes
  * FOR KEY SHARE on the machine row) either committed before this lock, so the
  * check sees it, or waits until the request has committed and the machine's
  * key is revoked.
  */
 async function lockOwnMachines(tx: DatabaseExecutor, userId: string): Promise<void> {
+  const machineId = sql`${sql.identifier("daemons")}.${sql.identifier("id")}`;
   await tx.select({ id: machines.id }).from(machines)
-    .where(eq(machines.userId, userId))
+    .where(or(eq(machines.userId, userId), attachedByPersonSql(machineId, userId)))
     .orderBy(machines.id)
     .for("update");
 }
@@ -595,7 +607,8 @@ export async function revokeComputersOfDeletedAccount(
     .where(and(eq(machines.userId, userId), isNull(computers.revokedAt)))
     .orderBy(computers.id);
   for (const computer of onTheirMachines) {
-    const result = await revokeComputerKeyInTransaction(tx, { computerId: computer.id, by: { via: "web_session_revoked", trigger: "account_deletion_requested" }, now });
+    // Recorded as their account's deletion, about them (#603): the Computer row's `account_deleted`, subject the person deleting it.
+    const result = await revokeComputerKeyInTransaction(tx, { computerId: computer.id, by: { via: "web_session_revoked", trigger: "account_deletion_requested", sessionUserId: userId }, now });
     for (const agentId of result?.reach.agentIds ?? []) reach.agentIds.add(agentId);
     for (const machineId of result?.reach.machineIds ?? []) reach.machineIds.add(machineId);
   }
@@ -787,9 +800,13 @@ export async function requestAccountDeletionInTransaction(tx: DatabaseExecutor, 
 
 /**
  * The forced request's step (artin/Tenny, #triage:d10ace06): someone else's
- * agents still on the person's live Computers (all of them named in
- * `forceAgentIds`, checked under the machine lock) are unbound and stopped,
- * not deleted. One audit record per server they are in, written to that
+ * agents still on the person's own machines' live Computers (all of them
+ * named in `forceAgentIds`, checked under the machine lock) are unbound and
+ * stopped, not deleted. Those on a Computer the person attached on someone
+ * else's machine are named too (the person sees what stops) but stay bound
+ * and offline when it is revoked (Tenny, 2026-11-23): the machine is not the
+ * person's to clear, and its owner, the server's owners and admins, and the
+ * agents' creators are told (computerDetachedNotices.ts). One audit record per server they are in, written to that
  * server (its owners and admins see it on its audit page; Tenny, Warden),
  * naming only that server's agents and machines. Their owners are told after
  * commit.
@@ -799,7 +816,10 @@ async function unbindForcedAgents(
   input: { userId: string; actorUserId: string | null; source: "self" | "ops"; agents: OthersAgentOnComputer[]; now: Date },
 ): Promise<UnboundOthersAgent[]> {
   if (input.agents.length === 0) return [];
-  const machineIds = [...new Set(input.agents.map((agent) => agent.computer.id))];
+  const listedMachineIds = [...new Set(input.agents.map((agent) => agent.computer.id))];
+  const machineIds = (await tx.select({ id: machines.id }).from(machines)
+    .where(and(inArray(machines.id, listedMachineIds), eq(machines.userId, input.userId)))).map((row) => row.id);
+  if (machineIds.length === 0) return [];
   const unbound = new Set(await unbindAndStopAgents(tx, { machineIds, agentIds: input.agents.map((agent) => agent.id), now: input.now, release: "forced_by_computer_owner" }));
   const agentsUnbound = input.agents.filter((agent) => unbound.has(agent.id));
   const byServer = new Map<string, OthersAgentOnComputer[]>();
@@ -830,8 +850,8 @@ export type AccountDeletionEffectDeps = {
   cancelSubscriptionAtPeriodEnd?: (serverId: string, userId: string, stripeSubscriptionId: string, requestId: string) => Promise<AccountDeletionSubscriptionSnapshot | null>;
   /** Tells the owner of someone else's agent the request unbound (a system notice); absent where there is no socket server. */
   noticeUnboundAgent?: (agent: UnboundOthersAgent & { ownerUserId: string }) => Promise<unknown>;
-  /** Tells the owners of the agents on a Computer the request revoked on someone else's machine (computerDetachedNotices.ts); absent where there is no socket server. */
-  noticeDetachedComputers?: (computers: readonly DetachedComputer[], departedUserId: string) => Promise<unknown>;
+  /** Tells the server's owners and admins, and the agents' creators, about a Computer the request revoked on someone else's machine (computerDetachedNotices.ts); absent where there is no socket server. */
+  noticeDetachedComputers?: (computers: readonly DetachedComputer[], departedUserId: string, departedName: string) => Promise<unknown>;
 };
 
 async function bestEffort(what: string, userId: string, run: () => Promise<unknown>): Promise<boolean> {
@@ -867,7 +887,7 @@ export async function runAccountDeletionRequestedEffects(effects: AccountDeletio
   }
   const detached = effects.detachedComputers ?? [];
   if (detached.length > 0) {
-    if (deps.noticeDetachedComputers) await bestEffort("telling the owners of agents on the revoked Computers", userId, () => deps.noticeDetachedComputers!(detached, userId));
+    if (deps.noticeDetachedComputers) await bestEffort("telling the owners of agents on the revoked Computers", userId, () => deps.noticeDetachedComputers!(detached, userId, effects.name));
     else console.error(`[account-deletion] no notifier to tell the owners of agents on ${detached.length} revoked Computer(s) of ${userId}`);
   }
   const cancel = deps.cancelSubscriptionAtPeriodEnd ?? cancelSubscriptionForAccountDeletion;

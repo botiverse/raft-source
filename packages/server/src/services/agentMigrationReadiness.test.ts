@@ -1,6 +1,5 @@
 import { test } from "vitest";
 import { dbTest } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { AGENT_MIGRATION_MAX_ARCHIVE_ENTRIES, MAX_AGENT_MIGRATION_TRANSPORT_BYTES } from "@botiverse/raft-shared";
@@ -26,10 +25,6 @@ import {
 } from "./agentMigrationReadiness";
 import { registerMachine } from "./machineService";
 import { createServer } from "./serverService";
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 const LIMITS = { maxBytes: MAX_AGENT_MIGRATION_TRANSPORT_BYTES, maxEntries: AGENT_MIGRATION_MAX_ARCHIVE_ENTRIES };
 const T = (minute: number) => new Date(Date.UTC(2026, 10, 1, 0, minute));

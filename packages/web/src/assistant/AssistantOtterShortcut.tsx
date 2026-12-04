@@ -19,7 +19,7 @@ import { useShortcut } from "../features/shortcuts/useShortcut";
 import { useShortcutBinding } from "../features/shortcuts/useShortcutBinding";
 import "../features/shortcuts/shortcutAccountBridge";
 import { isTypingTarget } from "./assistantOtterKeys";
-import { AssistantPageOtter } from "./AssistantOtter";
+import { DeferredAssistantPageOtter as AssistantPageOtter } from "./DeferredAssistantOtter";
 import { useMyAssistant } from "./assistantClient";
 import { isOtterHiddenForNow, setOtterHiddenForNow, useOtterVisibleSetting } from "./assistantOtterState";
 

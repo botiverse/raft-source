@@ -78,6 +78,8 @@ export const messageMarkdownSanitizeSchema: RehypeSanitizeOptions = {
       "dataTaskRef",
       "dataThreadRef", "dataThreadParent", "dataThreadParentName", "dataThreadParentType",
       "dataRaftRefKind", "dataRaftRefTarget",
+      // `[label](<lounge:@agent>)`: the author's label stands in for the Lounge's title.
+      ["dataRaftRefLabelled", "true"],
     ],
     code: [
       ...(defaultSchema.attributes?.code || []),

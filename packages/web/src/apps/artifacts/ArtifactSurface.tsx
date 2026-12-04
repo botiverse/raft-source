@@ -9,7 +9,9 @@ import { artifactFileType } from "@botiverse/raft-shared";
 import type { ArtifactCommentId, ArtifactViewerData } from "@botiverse/raft-shared";
 
 import Tooltip from "../../components/ui/Tooltip";
+import { useFrameHost } from "../../components/layout/frameHost";
 import { isElementNode, resizeObserverOf } from "../../utils/ownerDocument";
+import { ArtifactFrameHostContext, useArtifactFrameHostSlot } from "./artifactFrameHostContext";
 import { trackArtifactViewerAction } from "./artifactAnalytics";
 import { isEscapeTakenElsewhere, isInputMethodKey } from "./artifactInputMethodKey";
 import ArtifactCommentBubble from "./ArtifactCommentBubble";
@@ -30,9 +32,9 @@ import { keyboardSheetStyle, useSoftKeyboardBox } from "./artifactSoftKeyboard";
 import { useArtifactDisplayReport } from "./useArtifactDisplayReport";
 import { useCommentWritesOnArtifact } from "./artifactCommentWrites";
 import { ArtifactMarkdownMargin } from "./ArtifactMarkdownMargin";
-import { MARKDOWN_MARGIN_WIDTH_PX, useMarginEntries, useMarginOrphaned } from "./artifactMarginEntries";
+import { useMarginEntries, useMarginOrphaned } from "./artifactMarginEntries";
 import { useArtifactFind, useArtifactFindKeyDown } from "./artifactFind";
-import { ArtifactFindAction, ArtifactFindBar, ArtifactFindProvider } from "./ArtifactFindBar";
+import { ArtifactFindBar, ArtifactFindProvider } from "./ArtifactFindBar";
 import { ArtifactLoadingArea } from "./ArtifactLoadingSplash";
 import { PAGE_GROUND_CLASS, useMarkdownPageGround } from "./artifactPageGround";
 import { useShownCutsAtClipEdge } from "./artifactShownFile";
@@ -40,6 +42,8 @@ import { useArtifactPresence } from "./ArtifactPresence";
 import { ArtifactReviewProvider, useArtifactReview } from "./ArtifactReviewContext";
 import ArtifactReviewPanel from "./ArtifactReviewPanel";
 import { ArtifactReviewBar, ArtifactReviewHeaderActions, ArtifactReviewLayer, CommentCountNumber } from "./ArtifactReviewParts";
+import { ArtifactTouchSelectionToolbar } from "./ArtifactSelectionComposer";
+import { ArtifactPhoneTalkBar, ArtifactPhoneTalkComposer, ArtifactPhoneTalkProvider } from "./ArtifactPhoneTalkBar";
 import { followsLatest } from "./artifactFollowLatest";
 import { offersForkInRaft } from "./artifactForkInRaft";
 import { readsInOwnServer } from "./artifactOwnServer";
@@ -50,59 +54,15 @@ import type { ArtifactNewerVersion } from "./artifactSource";
 import { ArtifactNewVersionNotice, ArtifactPinnedVersionNotice, ArtifactVersionHistorySheet } from "./ArtifactVersionHistory";
 import type { PickVersion } from "./ArtifactVersionHistory";
 import { ArtifactViewerDialogs, ArtifactViewerMenu, useArtifactViewerActions } from "./ArtifactViewerMenu";
+import { ArtifactShareButton, ArtifactShareSheet } from "./ArtifactShareMenu";
 import { useCopyArtifactLink } from "./artifactCopyLink";
 import type { ArtifactMenuFold, ArtifactViewerActions } from "./ArtifactViewerMenu";
 import type { ArtifactCommentsOpening } from "./artifactViewerStore";
 
 /**
- * The Artifact surface: everything a reader can DO with an Artifact, in one
- * place, for both shells that show one: the in-app viewer card
- * (ArtifactViewer) and the Artifact's own page (ArtifactStandalonePage,
- * every link). A shell decides only how it is laid out (its header, Back or
- * close, width, folding, how a version is picked) and places these parts;
- * what is offered comes from here, decided by the Artifact's `capabilities`
- * and the `workspace_artifacts_v0` flag (inside the providers and parts),
- * never by which shell draws it. So a feature added here is on both.
- *
- * - ArtifactSurfaceProvider: the comments (ArtifactCommentsProvider) and
- *   comment mode (ArtifactReviewProvider), the ⋯ menu's writes and dialogs'
- *   state (useArtifactViewerActions), presence (one read), the version
- *   history sheet, the content's box (Doesn't display well here measures it).
- * - ArtifactSurfaceActions: the header's actions (actions only: raft-design
- *   panel.md's order, shown buttons, then ⋯; the shell adds close): comment
- *   mode's controls (ArtifactReviewHeaderActions: on an HTML page the split
- *   button, whose ▾ has Show All Comments and Doesn't display well here; on a
- *   page with no block to pick one Comments button), the Comments toggle (only
- *   where comment mode isn't offered; never for another server's reader,
- *   readsInOwnServer), Find
- *   in page where the page may be searched (artifactFind), Copy link where the shell has room,
- *   Fork in Raft on another server's public Artifact (Send to conversation as
- *   a visible button, #proj-workspace:#140), and ⋯ (ArtifactViewerMenu: send where
- *   Fork in Raft isn't, visibility, rename, versions, download and follow (both
- *   a member of its own server's only),
- *   Doesn't display well here wherever there is no Comment ▾ to hold it (the
- *   list's own box, useArtifactDisplayReport), delete; in groups).
- * - The header's title, version tag and meta line: ArtifactSurfaceHead; the
- *   details behind a desktop head's title: ArtifactDetailsTitle.
- * - The Files panel (ArtifactFilesPanel, #proj-workspace:#239): every file of
- *   the version shown, opened from ⋯'s Files (or the page's `?panel=files`),
- *   in the comment list's place (the side column, or a bottom sheet as `fit`
- *   says); one of the two at a time: opening either closes the other. A framed page's link to a
- *   file of its set that isn't a page opens it there, at that file's row (`openFile`, #256).
- * - "Linked from" (#proj-workspace:#336 step 2; ArtifactBacklinks): what links to it, read once per
- *   Artifact (ArtifactBacklinksProvider), as a strip at the content's foot outside a frame, or a block
- *   under content Raft draws (ArtifactContent), and the head's chip (ArtifactSurfaceHead).
- * - ArtifactSurfaceMain: under the header: the find bar (ArtifactFindBar), a newer
- *   version's (useArtifactNewerVersion: it asks, without moving the read
- *   position, while the page is visible; useFollowLatest shows it at once
- *   instead where nothing holds the reader) or else the pinned version's, the content with the comment list (beside it, over it, or a
- *   bottom sheet, as the shell's `fit` says) or comment mode's review, the
- *   drafts' bar at the content's foot, the selection/draft layer, a marker's card, the version
- *   history sheet and ⋯'s dialogs.
- * - useArtifactSurfaceKeyDown: Esc, for the element that handles it (the
- *   shell's Panel, `[data-artifact-focus]`): a comment's card first, then the
- *   comment list, then comment mode (its box, out of B, out of C), then
- *   the shell's own (the viewer closes); and Cmd/Ctrl+F, the find bar.
+ * The Artifact surface: shared state, actions, comments, comment mode, backlinks, files panel,
+ * version notices, phone talk bar (#proj-mobile:#366), and dialogs for both shells (`ArtifactViewer`
+ * and `ArtifactStandalonePage`) so capabilities and behavior stay aligned across shells.
  */
 
 /** Which shell draws it: names its test ids, and leaves out of ⋯ what makes no sense there (ArtifactViewerMenu). */
@@ -126,13 +86,19 @@ interface ArtifactSurfaceState {
   actions: ArtifactViewerActions;
   kind: ArtifactSurfaceKind;
   phone: boolean;
+  /** Phone talk-bar layout (#proj-mobile:#366): 5-control head, bottom talk bar, Details backlinks row. */
+  talkBar: boolean;
   fit: ArtifactCommentsFit;
   presence: ReturnType<typeof useArtifactPresence>;
   /**
-   * The meta line's scope label, a button on both shells whether it has visibility options or
-   * only says who can see it: where a narrowing dialog gives focus back.
+   * The `Who can open` Select trigger inside the open Share Popover or phone Share Drawer:
+   * where narrowing/public confirmations return focus (#proj-workspace:#375).
    */
-  chipRef: RefObject<HTMLButtonElement | null>;
+  shareScopeRef: RefObject<HTMLButtonElement | null>;
+  /** Share button in the header: fallback focus target when Share closed before a dialog finished. */
+  shareRef: RefObject<HTMLButtonElement | null>;
+  shareOpen: boolean;
+  setShareOpen: (open: boolean) => void;
   /** ⋯: where focus goes back when the comment list closes and nothing within the surface opened it. */
   menuRef: RefObject<HTMLButtonElement | null>;
   versionsOpen: boolean;
@@ -167,23 +133,23 @@ function useSurface(): ArtifactSurfaceState {
 }
 
 /**
- * For a shell's own header (and its parts, ArtifactSurfaceHead, ArtifactDetailsTitle): the data shown (with this
- * reader's writes), the layout (`phone`), presence (one read), the scope chip's ref, the version pick, the
- * version list's and the Files panel's state (the page's `?panel=versions`,
+ * For a shell's own header (and its parts, ArtifactSurfaceHead, ArtifactDetailsTitle, ArtifactShareMenu): the data
+ * shown (with this reader's writes), the layout (`phone`), presence (one read), Share's state and refs, the version
+ * pick, the version list's and the Files panel's state (the page's `?panel=versions`,
  * `?panel=files` and `#panel=`, artifactPageOpening), and ⋯'s actions (the page's `?fork=1` opens Fork in
  * Raft's dialog).
  */
-export function useArtifactSurface(): Pick<ArtifactSurfaceState, "data" | "versionsOpen" | "setVersionsOpen" | "filesOpen" | "setFilesOpen" | "actions" | "phone" | "presence" | "chipRef" | "pickVersion"> {
+export function useArtifactSurface(): Pick<ArtifactSurfaceState, "data" | "kind" | "versionsOpen" | "setVersionsOpen" | "filesOpen" | "setFilesOpen" | "shareOpen" | "setShareOpen" | "shareRef" | "shareScopeRef" | "actions" | "phone" | "talkBar" | "presence" | "pickVersion"> {
   return useSurface();
 }
 
 const commentsPanelId = (kind: ArtifactSurfaceKind) => `artifact-${kind}-comments`;
 const filesPanelId = (kind: ArtifactSurfaceKind) => `artifact-${kind}-files`;
 const commentsToggleId = (kind: ArtifactSurfaceKind) => `artifact-${kind}-comments-toggle`;
-/** What opens the list: the Comments toggle, or, with comment mode, the Comment button's ▾ or (no block to pick) the Comments button. */
-const commentsOpener = (kind: ArtifactSurfaceKind) => `[data-testid='${commentsToggleId(kind)}'], [data-testid='artifact-review-comment-menu'], [data-testid='artifact-review-write']`;
+/** What shows and hides the list: the header's Comments toggle (comment mode's, where it is offered). */
+const commentsOpener = (kind: ArtifactSurfaceKind) => `[data-testid='${commentsToggleId(kind)}'], [data-testid='artifact-review-comments']`;
 
-export function ArtifactSurfaceProvider({ data, shownKey, onDeleted, kind, phone, fit, onPickVersion, onShowLatest, review = null, landOn = null, listOn = null, children }: {
+export function ArtifactSurfaceProvider({ data, shownKey, onDeleted, kind, phone, talkBar = phone, fit, onPickVersion, onShowLatest, review = null, landOn = null, listOn = null, initialShareOpen = false, children }: {
   /** The viewer data loaded for the version shown. */
   data: ArtifactViewerData;
   /** The version shown (and attempt): a write answered for another is dropped (useArtifactViewerActions). */
@@ -193,6 +159,8 @@ export function ArtifactSurfaceProvider({ data, shownKey, onDeleted, kind, phone
   kind: ArtifactSurfaceKind;
   /** Laid out as on a phone (the window's width; the App's web view at any width). */
   phone: boolean;
+  /** Phone talk-bar layout (#proj-mobile:#366): defaults to `phone`; false in Desktop mode or `hostHead` split-pane. */
+  talkBar?: boolean;
   /** Where the open comment list goes: the shell's layout. */
   fit: ArtifactCommentsFit;
   /** Show another version (null: the latest): the shell decides how (its own state, or the address). */
@@ -209,6 +177,8 @@ export function ArtifactSurfaceProvider({ data, shownKey, onDeleted, kind, phone
   landOn?: ArtifactCommentId | null;
   /** Opened on its comments (ArtifactCommentsProvider). */
   listOn?: ArtifactCommentsOpening | null;
+  /** Open the Share sheet on mount (used by visual-testing fixtures). */
+  initialShareOpen?: boolean;
   children: ReactNode;
 }) {
   // The ⋯ menu's writes over the data loaded; what they changed is the data shown, everywhere below.
@@ -218,7 +188,7 @@ export function ArtifactSurfaceProvider({ data, shownKey, onDeleted, kind, phone
     <ArtifactCommentsProvider data={view} review={review} landOn={landOn} listOn={listOn}>
       <ArtifactListComposeProvider>
         <ArtifactReviewProvider>
-          <SurfaceState data={view} actions={actions} kind={kind} phone={phone} fit={fit} onPickVersion={onPickVersion} onShowLatest={onShowLatest}>
+          <SurfaceState data={view} actions={actions} kind={kind} phone={phone} talkBar={talkBar} fit={fit} onPickVersion={onPickVersion} onShowLatest={onShowLatest} initialShareOpen={initialShareOpen}>
             {children}
           </SurfaceState>
         </ArtifactReviewProvider>
@@ -227,21 +197,25 @@ export function ArtifactSurfaceProvider({ data, shownKey, onDeleted, kind, phone
   );
 }
 
-function SurfaceState({ data, actions, kind, phone, fit, onPickVersion, onShowLatest, children }: {
+function SurfaceState({ data, actions, kind, phone, talkBar, fit, onPickVersion, onShowLatest, initialShareOpen, children }: {
   data: ArtifactViewerData;
   actions: ArtifactViewerActions;
   kind: ArtifactSurfaceKind;
   phone: boolean;
+  talkBar: boolean;
   fit: ArtifactCommentsFit;
   onPickVersion: PickVersion;
   onShowLatest: () => void;
+  initialShareOpen: boolean;
   children: ReactNode;
 }) {
-  // One presence read per opening, for the meta line under the title.
+  // One presence read per opening, for the details popover (and legacy hostShell toolbar).
   const presence = useArtifactPresence(data.card.id);
-  const chipRef = useRef<HTMLButtonElement | null>(null);
+  const shareScopeRef = useRef<HTMLButtonElement | null>(null);
+  const shareRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLButtonElement | null>(null);
   const [versionsOpen, setVersionsOpen] = useState(false);
+  const [shareOpen, setShareOpen] = useState(initialShareOpen);
   const pageRef = useRef<HTMLDivElement | null>(null);
   // The sheet is the phone's; leaving the phone layout closes it, so it doesn't come back on its own.
   if (versionsOpen && !phone) setVersionsOpen(false);
@@ -290,19 +264,22 @@ function SurfaceState({ data, actions, kind, phone, fit, onPickVersion, onShowLa
   }, []);
   const closeComments = useCallback((root: Element | null) => {
     setCommentsOpen?.(false);
-    // Back to what opened it: the Comments toggle, the Comment button's ▾, or ⋯ where the toggle is folded into it.
+    // Back to the Comments toggle that shows it, or ⋯ where the toggle is folded into it.
     (root?.querySelector<HTMLElement>(commentsOpener(kind)) ?? menuRef.current)?.focus();
   }, [setCommentsOpen, kind]);
+  const openVersions = useCallback(() => setVersionsOpen(true), []);
   const value = useMemo<ArtifactSurfaceState>(() => ({
-    data, actions, kind, phone, fit, presence, chipRef, menuRef, versionsOpen, setVersionsOpen, filesOpen, setFilesOpen, closeFiles, filesJump, openFile, pickVersion, showLatest, followLatest: onShowLatest, closeComments, pageRef,
-  }), [data, actions, kind, phone, fit, presence, versionsOpen, filesOpen, setFilesOpen, closeFiles, filesJump, openFile, pickVersion, showLatest, onShowLatest, closeComments]);
+    data, actions, kind, phone, talkBar, fit, presence, shareScopeRef, shareRef, shareOpen, setShareOpen, menuRef, versionsOpen, setVersionsOpen, filesOpen, setFilesOpen, closeFiles, filesJump, openFile, pickVersion, showLatest, followLatest: onShowLatest, closeComments, pageRef,
+  }), [data, actions, kind, phone, talkBar, fit, presence, shareOpen, versionsOpen, filesOpen, setFilesOpen, closeFiles, filesJump, openFile, pickVersion, showLatest, onShowLatest, closeComments]);
   // Find in page: the bar's state for this opening; the frame offers its page through the frame's context.
   return (
     <SurfaceContext.Provider value={value}>
       <ArtifactFindProvider>
         {/* "Linked from" (#proj-workspace:#336 step 2): one read per Artifact, for the head's chip and the content's strip or block. */}
         <ArtifactBacklinksProvider data={data} phone={phone}>
-          <ArtifactPageForkProvider data={data} openFork={actions.openFork}>{children}</ArtifactPageForkProvider>
+          <ArtifactPhoneTalkProvider data={data} enabled={talkBar} presence={presence ?? null} onOpenVersions={openVersions}>
+            <ArtifactPageForkProvider data={data} openFork={actions.openFork}>{children}</ArtifactPageForkProvider>
+          </ArtifactPhoneTalkProvider>
         </ArtifactBacklinksProvider>
       </ArtifactFindProvider>
     </SurfaceContext.Provider>
@@ -376,7 +353,7 @@ function useTrackedCommentsOpen(setPanelOpen: ((open: boolean) => void) | undefi
   }, [setPanelOpen]);
 }
 
-/** Comment mode's head controls as ⋯ items (ArtifactMenuFold `review`), where `folded`; the ▾'s `reportDisplay` too. */
+/** Comment mode's head controls as ⋯ items (ArtifactMenuFold `review`), where `folded`; with them `reportDisplay`, where given. */
 function useReviewMenuFold(folded: boolean, reportDisplay: (() => void) | null): ArtifactMenuFold["review"] {
   const { formatMessage } = useIntl();
   const review = useArtifactReview();
@@ -394,7 +371,7 @@ function useReviewMenuFold(folded: boolean, reportDisplay: (() => void) | null):
     onToggle: (pressed: boolean) => (pressed ? enterCommenting?.() : done?.()),
     showAllLabel: formatMessage({ id: "artifacts.comments.showAll" }, { count }),
     onShowAll: () => setCommentsOpen(true),
-    retry: draftsFailed && reloadDrafts ? { label: formatMessage({ id: "artifacts.review.draftsLoadFailedRetry" }), onSelect: reloadDrafts } : null,
+    retry: draftsFailed && reloadDrafts ? { label: formatMessage({ id: "artifacts.review.draftsLoadFailedRetry" }), description: formatMessage({ id: "artifacts.review.draftsNotLoaded" }), onSelect: reloadDrafts } : null,
     reportDisplay: reportDisplay ? { label: formatMessage({ id: "artifacts.menu.displayReport" }), onSelect: reportDisplay } : null,
   } : null), [count, done, draftsFailed, enterCommenting, folded, formatMessage, reloadDrafts, setCommentsOpen, status, reportDisplay]);
 }
@@ -403,69 +380,65 @@ function useReviewMenuFold(folded: boolean, reportDisplay: (() => void) | null):
  * The header's actions, in the shell's PanelActions (before its own: the
  * viewer's Expand and close). The shell says how much room there is:
  */
-export function ArtifactSurfaceActions({ compact, commentsInMenu, copyLinkHere, reviewInMenu = false, findInMenuHere = false, forkInMenuHere = false, scopeInMenu = false }: {
-  /** A compact header (a phone's): Find in page and Fork in Raft folded into ⋯. */
+export function ArtifactSurfaceActions({ compact, commentsInMenu, shareWithLabel = false, copyLinkHere, shareInMenuHere = false, reviewInMenu = false, forkInMenuHere = false, beforeMenu = null }: {
+  /** A compact header (a phone's): Fork in Raft folded into ⋯. */
   compact: boolean;
   /** The Comments toggle in ⋯, not here. */
   commentsInMenu: boolean;
-  /** Copy link here; else in ⋯. */
+  /** Wide desktop headers (standalone page, Desktop mini-window) show `[ <ScopeIcon> Share ]`; narrow/phone headers show icon-only Share (#375). */
+  shareWithLabel?: boolean;
+  /** Standalone quick Copy link icon button beside Share on wide desktop headers (#375). */
   copyLinkHere: boolean;
+  /** Share folded into ⋯ when a narrow phone header has no room for it (#375). */
+  shareInMenuHere?: boolean;
   /** Comment mode's controls in ⋯, not here (a head with no room for them; #189 rule 6). */
   reviewInMenu?: boolean;
-  /** Find in page in ⋯ also where the header isn't compact (a phone's head with no room for it; #189 rule 6). */
-  findInMenuHere?: boolean;
   /** Fork in Raft in ⋯ also where the header isn't compact (a narrow column; a phone's head with no room for it). */
   forkInMenuHere?: boolean;
-  /** The visibility chip folded into ⋯ (ArtifactSurfaceMeta's `scopeInMenu`). */
-  scopeInMenu?: boolean;
+  /** Shown shell action placed right before ⋯ (panel.md's order: shown buttons, then ⋯). */
+  beforeMenu?: ReactNode;
 }) {
   const { formatMessage } = useIntl();
-  const { data, actions, kind, phone, fit, menuRef, pickVersion, setVersionsOpen, setFilesOpen, pageRef } = useSurface();
+  const { data, actions, kind, phone, talkBar, fit, shareRef, setShareOpen, menuRef, pickVersion, setVersionsOpen, setFilesOpen, pageRef } = useSurface();
   const comments = useArtifactComments();
   const setCommentsOpen = useTrackedCommentsOpen(comments?.setPanelOpen);
-  // Where comment mode is offered, Show All Comments is the Comment button's ▾, shown at every width: no Comments toggle.
-  const modeOffered = useArtifactReview()?.canComment ?? false;
-  // The Comment button's ▾ (and Doesn't display well here in it) is the split's, on a page with blocks to pick; where
-  // the page has none, the head's one Comments button opens the list (useCommentWritesOnArtifact) and the report is ⋯'s.
+  const review = useArtifactReview();
+  // On phone talk-bar layout (#proj-mobile:#366), comments live in the bottom talk bar instead of the header.
+  const modeOffered = !talkBar && (review?.canComment ?? false);
   const writes = useCommentWritesOnArtifact();
-  const splitShown = modeOffered && writes === null;
-  // Another server's reader has no comments to read (the server answers them none): no Comments toggle, here or in ⋯;
-  // the page's own comment button offers Fork in Raft instead (useArtifactPageForkAsk).
-  const toggle = comments !== null && !modeOffered && readsInOwnServer(data.card);
+  const pickShown = modeOffered && writes === null;
+  const toggle = !talkBar && comments !== null && !modeOffered && readsInOwnServer(data.card);
   const commentsOpen = comments?.panelOpen ?? false;
-  // The one comment control carries the count (as the Comment button's ▾ does where comment mode is offered).
+  // The one comment control carries the count (as comment mode's Comments toggle does where it is offered).
   const commentsNumber = comments ? commentCount(comments) : 0;
   const commentsLabel = comments ? formatMessage({ id: "artifacts.comments.toggle" }, { count: commentsNumber }) : "";
   const copyLink = useCopyArtifactLink(data.card, kind);
   const copyLabel = formatMessage({ id: "artifacts.menu.copyLink" });
   const openVersions = useCallback(() => setVersionsOpen(true), [setVersionsOpen]);
   const openFiles = useCallback(() => setFilesOpen(true), [setFilesOpen]);
+  const openShareFromMenu = useCallback(() => {
+    trackArtifactViewerAction("share_open");
+    setShareOpen(true);
+  }, [setShareOpen]);
   const reportDisplay = useArtifactDisplayReport(pageRef);
-  const reviewFold = useReviewMenuFold(reviewInMenu && modeOffered, splitShown ? reportDisplay : null);
-  // Another server's public Artifact: Send to conversation is the header's Fork in Raft, not in ⋯ (#proj-workspace:#140).
+  const reviewFold = useReviewMenuFold(reviewInMenu && modeOffered, pickShown ? reportDisplay : null);
+  // Another server's public Artifact: Send to conversation is the header's Fork in Raft, not in Share (#proj-workspace:#140).
   const fork = offersForkInRaft(data.card);
   const forkLabel = formatMessage({ id: "artifacts.fork.inRaft" });
   // A compact header (the viewer's narrow card) folds it into ⋯ as its first item: a long label (es, pt-br)
   // never squeezes the title; so does a head with no room for it (#189 rule 6: the last own action, the first to fold).
   const forkInMenu = fork && (compact || forkInMenuHere);
   const { openFork } = actions;
-  // Find in page, where the page shown may be searched: after the comment controls, folding before them.
-  const find = useArtifactFind();
-  const findOffered = find?.offered ?? false;
-  const findInMenu = findOffered && (compact || findInMenuHere);
-  const findLabel = formatMessage({ id: "artifacts.find.open" });
-  const openFind = find?.openBar;
   const fold = useMemo<ArtifactMenuFold | null>(() => {
     const comments = toggle && commentsInMenu ? { open: commentsOpen, label: commentsLabel, onOpenChange: setCommentsOpen } : null;
-    const findItem = findInMenu && openFind ? { label: findLabel, onSelect: openFind } : null;
     const forkItem = forkInMenu ? { label: forkLabel, onSelect: openFork } : null;
-    return comments || findItem || forkItem || reviewFold || scopeInMenu
-      ? { comments, find: findItem, fork: forkItem, review: reviewFold, scope: scopeInMenu }
+    return comments || forkItem || reviewFold
+      ? { comments, fork: forkItem, review: reviewFold }
       : null;
-  }, [toggle, commentsInMenu, commentsOpen, commentsLabel, setCommentsOpen, findInMenu, findLabel, openFind, forkInMenu, forkLabel, openFork, reviewFold, scopeInMenu]);
+  }, [toggle, commentsInMenu, commentsOpen, commentsLabel, setCommentsOpen, forkInMenu, forkLabel, openFork, reviewFold]);
   return (
     <>
-      {reviewFold ? null : <ArtifactReviewHeaderActions onReportDisplay={reportDisplay} />}
+      {reviewFold || talkBar ? null : <ArtifactReviewHeaderActions />}
       {toggle && !commentsInMenu ? (
         <Tooltip content={commentsLabel}>
           <PanelToggleAction
@@ -480,7 +453,7 @@ export function ArtifactSurfaceActions({ compact, commentsInMenu, copyLinkHere, 
           </PanelToggleAction>
         </Tooltip>
       ) : null}
-      {findInMenu ? null : <ArtifactFindAction testId={`artifact-${kind}-find`} />}
+      {shareInMenuHere ? null : <ArtifactShareButton showLabel={shareWithLabel} testId={`artifact-${kind}-share`} triggerRef={shareRef} />}
       {copyLinkHere ? (
         <Tooltip content={copyLabel}>
           <PanelAction aria-label={copyLabel} onClick={copyLink} data-testid={`artifact-${kind}-copy-link`}>
@@ -489,27 +462,25 @@ export function ArtifactSurfaceActions({ compact, commentsInMenu, copyLinkHere, 
         </Tooltip>
       ) : null}
       {fork && !forkInMenu ? (
-        // The one pink action here (Raft DS › Button: a labelled `md` Button is a panel header's), before ⋯.
         <Button type="button" variant="primary" size="md" className="shrink-0" onClick={openFork} data-testid={`artifact-${kind}-fork`}>
           {forkLabel}
         </Button>
       ) : null}
+      {beforeMenu}
       <ArtifactViewerMenu
         data={data}
         surface={kind}
-        visibility={actions.visibility}
         following={actions.following}
         onToggleFollow={actions.toggleFollow}
         onDelete={actions.askDelete}
-        onSend={fork ? null : actions.openShare}
-        onCopyLink={copyLinkHere ? null : copyLink}
-        onEmbed={actions.embed}
+        onCopyLink={copyLink}
+        onShare={shareInMenuHere ? openShareFromMenu : null}
         onRename={actions.rename?.start ?? null}
         settle={actions.settle}
         onPickVersion={pickVersion}
         onOpenVersions={openVersions}
         onOpenFiles={openFiles}
-        onReportDisplay={splitShown ? null : reportDisplay}
+        onReportDisplay={reviewFold?.reportDisplay ? null : reportDisplay}
         fold={fold}
         triggerRef={menuRef}
         phone={phone}
@@ -572,8 +543,12 @@ export function ArtifactSurfaceMain({ switching, failedVersion = null, onRetry }
   failedVersion?: number | "latest" | null;
   onRetry?: () => void;
 }) {
-  const { data, actions, pickVersion, showLatest, versionsOpen, setVersionsOpen, phone, chipRef, menuRef } = useSurface();
+  const { data, actions, pickVersion, showLatest, versionsOpen, setVersionsOpen, phone, shareScopeRef, shareRef, menuRef } = useSurface();
   const backToLatest = useCallback(() => pickVersion(null), [pickVersion]);
+  const resolveFinalFocus = useCallback(
+    () => shareScopeRef.current ?? shareRef.current ?? menuRef.current,
+    [shareScopeRef, shareRef, menuRef],
+  );
   const newer = useArtifactNewerVersion(data.card);
   const following = useFollowLatest(newer, switching, failedVersion);
   // Also what the new version's strip leaves in its place while it waits for the version's note.
@@ -586,7 +561,8 @@ export function ArtifactSurfaceMain({ switching, failedVersion = null, onRetry }
         : pinnedNotice}
       <SurfaceBody switching={switching} />
       <ArtifactVersionHistorySheet data={data} open={versionsOpen && phone} onOpenChange={setVersionsOpen} onPick={pickVersion} />
-      <ArtifactViewerDialogs data={data} actions={actions} finalFocus={chipRef} menuFocus={menuRef} />
+      <ArtifactShareSheet />
+      <ArtifactViewerDialogs data={data} actions={actions} finalFocus={resolveFinalFocus} menuFocus={menuRef} />
     </>
   );
 }
@@ -612,7 +588,7 @@ function useNarrowerThan(element: HTMLElement | null, width: number, measure: bo
 /** The content and, when it is open, the comment list (or comment mode's review) as `fit` says; a marker's card and comment mode's layer. */
 function SurfaceBody({ switching }: { switching: boolean }) {
   const { formatMessage } = useIntl();
-  const { data, kind, phone, fit, closeComments, filesOpen, closeFiles, filesJump, openFile, pageRef } = useSurface();
+  const { data, kind, phone, talkBar, fit, filesOpen, closeFiles, filesJump, openFile, pageRef } = useSurface();
   const comments = useArtifactComments();
   const download = useArtifactDownload(data);
   const downloadAll = download?.all ? download.download : null;
@@ -650,38 +626,61 @@ function SurfaceBody({ switching }: { switching: boolean }) {
     setMarginShown(margin);
   }, [setMarginShown, margin]);
   useEffect(() => () => setMarginShown?.(false), [setMarginShown]);
-  const close = useCallback(() => closeComments(element?.closest("[data-artifact-focus]") ?? null), [closeComments, element]);
   // The element that handles Esc: where comment mode's box gives focus when it closes, and what a marker's card stays within.
   const surfaceElement = useCallback(() => element?.closest<HTMLElement>("[data-artifact-focus]") ?? null, [element]);
   const boundary = surfaceElement();
   // `data-find-offered`: whether Find in page is offered here yet (a framed page's lazily loaded frame
-  // registers its find target once it mounts, artifactFind `offered`), so a test reads the header and ⋯
-  // once it has settled rather than racing the frame. Read nowhere else.
+  // registers its find target once it mounts, artifactFind `offered`), so a test waits for the frame's
+  // find target to settle rather than racing the frame. Read nowhere else.
   const findOffered = useArtifactFind()?.offered ?? false;
   const cut = useShownCutsAtClipEdge(data) && !switching && !column && !margin; // Alone in the body: no splash or side column.
+  const frameHost = useFrameHost();
+  const parentSlot = useArtifactFrameHostSlot();
+  const liftOverlays = frameHost !== null && parentSlot.layer === "cover";
+  const floatingControls = useMemo(
+    () => (
+      <>
+        {/* Comment mode's and the drafts' bar (desktop), and a touch selection's Comment toolbar (#423, #366). */}
+        <ArtifactReviewBar kind={data.card.kind} hidden={talkBar} />
+        <ArtifactTouchSelectionToolbar talkBar={talkBar} />
+      </>
+    ),
+    [data.card.kind, talkBar],
+  );
+  const frameSlotState = useMemo(
+    () => ({
+      layer: parentSlot.layer,
+      occluded: parentSlot.occluded || Boolean(column && cover),
+      overlay: liftOverlays ? floatingControls : parentSlot.overlay,
+    }),
+    [column, cover, floatingControls, liftOverlays, parentSlot.layer, parentSlot.occluded, parentSlot.overlay],
+  );
   return (
     <div ref={setElement} className="relative flex min-h-0 flex-1" data-comments={column ? (cover ? "cover" : "beside") : undefined} data-find-offered={findOffered} data-clip-edge={cut ? "cut" : undefined} data-testid={`artifact-${kind}-layout`}>
       {/* The content the comment list beside it takes its width from (ColumnResizeHandle MAIN_COLUMN_ATTRIBUTE), and under its box "Linked from"'s strip, outside a frame. */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col" inert={(column && cover) || undefined} data-main-column="">
         <div ref={setPage} className="relative flex min-h-0 min-w-0 flex-1 flex-col" data-testid={`artifact-${kind}-body`}>
           {/* Another version loading: the opening's splash (the shell's ArtifactSplashScope counts from the pick). */}
-          {switching ? <ArtifactLoadingArea kind={data.card.kind} testId={`artifact-${kind}-switching`} /> : <ArtifactContent data={data} onOpenFile={openFile} />}
-          {/* Comment mode's and the drafts' bar, floating at the content's foot. */}
-          <ArtifactReviewBar kind={data.card.kind} />
+          <ArtifactFrameHostContext.Provider value={frameSlotState}>
+            {switching ? <ArtifactLoadingArea kind={data.card.kind} testId={`artifact-${kind}-switching`} /> : <ArtifactContent data={data} onOpenFile={openFile} />}
+          </ArtifactFrameHostContext.Provider>
+          {liftOverlays ? null : floatingControls}
         </div>
-        {switching ? null : <ArtifactBacklinksFoot />}
+        {switching ? null : <ArtifactBacklinksFoot hideStrip={talkBar} />}
+        {switching ? null : <ArtifactPhoneTalkBar author={data.card.author} variant="page" />}
       </div>
       {margin ? (
-        // Beside the page, in the layout: the margin's cards scroll with the passages they are about.
-        <aside
-          className={`shrink-0 ${PAGE_GROUND_CLASS[ground]}`}
-          style={{ width: MARKDOWN_MARGIN_WIDTH_PX }}
-          data-ground={ground}
-          aria-label={formatMessage({ id: "artifacts.comments.margin.label" })}
-          data-testid={`artifact-${kind}-margin`}
+        // Beside the page, sharing ArtifactSideColumn's resize handle and persisted width (#proj-workspace:#447).
+        <ArtifactSideColumn
+          id={`artifact-${kind}-margin`}
+          cover={false}
+          borderless
+          className={PAGE_GROUND_CLASS[ground]}
+          ariaLabel={formatMessage({ id: "artifacts.comments.margin.label" })}
+          dataGround={ground}
         >
           <ArtifactMarkdownMargin page={page} />
-        </aside>
+        </ArtifactSideColumn>
       ) : null}
       {column && filesOpen ? (
         // The Files panel in the comment list's place (one of the two at a time), over comment mode's review too.
@@ -692,12 +691,13 @@ function SurfaceBody({ switching }: { switching: boolean }) {
         // Beside the content, its width dragged on its seam (ArtifactSideColumn); or over it where narrow.
         <ArtifactSideColumn id={commentsPanelId(kind)} cover={cover}>
           {/* Show All Comments in C puts the list over the pending review until it is closed. */}
-          {reviewing && !listOpen ? <ArtifactReviewPanel /> : <ArtifactCommentsPanel onClose={close} />}
+          {reviewing && !listOpen ? <ArtifactReviewPanel /> : <ArtifactCommentsPanel />}
         </ArtifactSideColumn>
       ) : null}
       {fit === "sheet" ? <CommentsSheet /> : null}
       {fit === "sheet" ? <FilesSheet downloadAll={downloadAll} /> : null}
       <ArtifactReviewLayer viewer={surfaceElement} />
+      <ArtifactPhoneTalkComposer author={data.card.author} viewer={surfaceElement} />
       <ArtifactCommentBubble boundary={boundary} />
     </div>
   );
@@ -724,7 +724,7 @@ function FilesSheet({ downloadAll }: { downloadAll: (() => void) | null }) {
     <Drawer open={filesOpen} onOpenChange={change}>
       {/* The panel's own header (title, ×) is the sheet's: no DrawerHeader over it. */}
       <DrawerContent aria-label={formatMessage({ id: "artifacts.files.title" })} onKeyDown={onKeyDown} data-testid={`${filesPanelId(kind)}-sheet`}>
-        <div className="flex max-h-[70dvh] min-h-0 flex-col">
+        <div className="flex max-h-[max(70dvh,15rem)] min-h-0 flex-col">
           <ArtifactFilesPanel data={data} onClose={close} onDownloadAll={downloadAll} jump={filesJump} closeOnOpen />
         </div>
       </DrawerContent>
@@ -735,7 +735,7 @@ function FilesSheet({ downloadAll }: { downloadAll: (() => void) | null }) {
 /** The comment list as a bottom sheet (a phone), as a document's comments are there. */
 function CommentsSheet() {
   const { formatMessage } = useIntl();
-  const { kind } = useSurface();
+  const { kind, talkBar } = useSurface();
   const comments = useArtifactComments();
   const setPanelOpen = comments?.setPanelOpen;
   // The sheet gives focus back itself (to the toggle that had it), so closing it only closes it.
@@ -766,14 +766,20 @@ function CommentsSheet() {
       {/* The list's own header (title, ×) is the sheet's: no DrawerHeader over it. */}
       <DrawerContent
         aria-label={formatMessage({ id: "artifacts.comments.title" })}
-        initialFocus={initialFocus}
+        initialFocus={talkBar ? false : initialFocus}
         onKeyDown={onKeyDown}
         data-testid={`${commentsPanelId(kind)}-sheet`}
         data-above-keyboard={up || undefined}
         style={keyboardStyle}
       >
-        {/* 70dvh while the keyboard is down; with it up, shrunk to the sheet's capped height (min-h-0). */}
-        <div ref={sheetRef} className="flex h-[70dvh] min-h-0 flex-col">
+        {/*
+          70dvh while the keyboard is down; with it up, shrunk to the sheet's capped height (min-h-0). Never less than
+          the sheet's own least height (raft-ui's 16rem, less its 1rem handle): in a short viewport, a phone on its
+          side or a page the keyboard resized (Android), 70dvh alone ends above the sheet's foot, a blank band under
+          a list squeezed to nothing (#proj-workspace:#403). A height, not a flex basis: the panel fills it by
+          `height: 100%`, which needs a definite height in every engine.
+        */}
+        <div ref={sheetRef} className="flex h-[max(70dvh,15rem)] min-h-0 flex-col">
           <ArtifactCommentsPanel onClose={close} />
         </div>
       </DrawerContent>

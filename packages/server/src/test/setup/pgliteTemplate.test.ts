@@ -10,6 +10,7 @@ import {
   templateFileName,
   templateMode,
 } from "./pgliteTemplate";
+import { closeTestDatabase, openTestDatabase, openTestPglite } from "../integration/database";
 
 const base = {
   journal: '{"entries":[]}',
@@ -77,5 +78,23 @@ test("pruning keeps three templates (current first, then newest) and drops stale
     ]);
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a restored template is the migrated database as it was, not a WAL replay of it", async () => {
+  // The build checkpoints before dumping (#proj-dev-trace:#5). Without it every restore replays the
+  // migration WAL at startup (about a quarter of the restore) and comes up with sequences pushed
+  // past their source by the values Postgres logs ahead (__drizzle_migrations_id_seq 792 vs 781).
+  await openTestDatabase();
+  try {
+    const client = openTestPglite();
+    assert.ok(client, "an in-memory test database exposes its PGlite");
+    const { rows } = await client.query<{ applied: number; last: number }>(
+      `SELECT (SELECT count(*)::int FROM "__drizzle_migrations") AS applied,
+              (SELECT last_value::int FROM "__drizzle_migrations_id_seq") AS last`,
+    );
+    assert.equal(rows[0]?.last, rows[0]?.applied);
+  } finally {
+    await closeTestDatabase();
   }
 });

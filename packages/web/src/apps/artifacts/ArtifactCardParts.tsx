@@ -3,7 +3,7 @@ import { useIntl } from "react-intl";
 import { FileCode, FileImage, FileQuestion, FileSpreadsheet, FileText, FileVideo } from "lucide-react";
 import type { ArtifactHome, ArtifactKind } from "@botiverse/raft-shared";
 
-import { artifactHomeWords } from "./artifactHomeWords";
+import { artifactHomeWords, useLoungeNamedHome } from "./artifactHomeWords";
 import { useArtifactServerName } from "./artifactServerName";
 
 /**
@@ -21,9 +21,9 @@ export function artifactKindIcon(kind: ArtifactKind): ReactNode {
   return <FileText />;
 }
 
-/** Where it lives, in words (artifactHomeWords), for the lists of cards: the home page's rows, search hits, link previews. */
-export function useArtifactHomeText(): (home: ArtifactHome, fromAnotherServer?: boolean) => string {
+/** Where one home lives, in words (artifactHomeWords), for the lists of cards: the home page's rows, search hits, link previews. */
+export function useArtifactHomeText(home: ArtifactHome, fromAnotherServer = false): string {
   const { formatMessage } = useIntl();
   const server = useArtifactServerName();
-  return (home, fromAnotherServer = false) => artifactHomeWords(formatMessage, home, server, fromAnotherServer);
+  return artifactHomeWords(formatMessage, useLoungeNamedHome(home), server, fromAnotherServer);
 }

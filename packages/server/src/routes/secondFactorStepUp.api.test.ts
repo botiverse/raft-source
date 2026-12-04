@@ -559,7 +559,7 @@ const humanAuthorize = (path: string) => async (_seed: Seed, baseUrl: string, p:
  * first, then widens its scopes (an update waiting for approval).
  */
 const marketplaceAppsOf = new WeakMap<Person, Map<string, Promise<{ id: string; token?: string }>>>();
-function marketplaceAppOf(seed: Seed, p: Person, purpose: "install" | "invite" | "grant" | "bot") {
+function marketplaceAppOf(seed: Seed, p: Person, purpose: "install" | "invite" | "grant" | "bot" | "range") {
   let mine = marketplaceAppsOf.get(p);
   if (!mine) marketplaceAppsOf.set(p, mine = new Map());
   let made = mine.get(purpose);
@@ -578,9 +578,11 @@ function marketplaceAppOf(seed: Seed, p: Person, purpose: "install" | "invite" |
         return { id: client.id, token: share!.token };
       }
       await getDb().update(oauthClients).set({ publishStatus: "published", humanMarketplaceVisible: true }).where(eq(oauthClients.id, client.id));
-      if (purpose === "grant" || purpose === "bot") {
+      if (purpose === "grant" || purpose === "bot" || purpose === "range") {
         assert.ok(await installMarketplaceOAuthClient({
           serverId: p.serverId, clientId: client.id, installedByUserId: p.human.id, expected: { scopes: ["openid", "profile"], groups: [], textRevisionId: null },
+          // An installation open to selected agents only, to open to all.
+          ...(purpose === "range" ? { agentAccess: "selected" as const } : {}),
         }));
       }
       if (purpose === "grant") {
@@ -594,7 +596,10 @@ function marketplaceAppOf(seed: Seed, p: Person, purpose: "install" | "invite" |
 }
 
 async function installOf(p: Person, clientId: string) {
-  const [install] = await getDb().select({ status: oauthClientInstalls.status, approvedScopes: oauthClientInstalls.approvedScopes, botGrant: oauthClientInstalls.botGrant })
+  const [install] = await getDb().select({
+    id: oauthClientInstalls.id, status: oauthClientInstalls.status, approvedScopes: oauthClientInstalls.approvedScopes, botGrant: oauthClientInstalls.botGrant,
+    agentAccess: oauthClientInstalls.agentAccess,
+  })
     .from(oauthClientInstalls).where(and(eq(oauthClientInstalls.serverId, p.serverId), eq(oauthClientInstalls.clientId, clientId)));
   return install ?? null;
 }
@@ -655,6 +660,19 @@ const APPROVALS: ApprovalRoute[] = [
       return call(baseUrl, "PUT", `/api/integrations/marketplace/${id}/install/app-notifications/grant`, token, await expectedAppPermissionsBody(id), { "X-Server-Id": p.serverId });
     },
     sideEffects: async (seed, _baseUrl, p) => (await installOf(p, (await marketplaceAppOf(seed, p, "grant")).id))?.approvedScopes,
+  },
+  {
+    name: "PUT /api/integrations/installs/:installId/agent-access (to all)",
+    error: "Confirm it's you with your second step before opening this app to every agent.",
+    send: async (seed, baseUrl, p, token) => {
+      const install = (await installOf(p, (await marketplaceAppOf(seed, p, "range")).id))!;
+      const path = `/api/integrations/installs/${install.id}/agent-access`;
+      const preview = await call(baseUrl, "GET", `${path}?mode=all`, token, undefined, { "X-Server-Id": p.serverId });
+      return call(baseUrl, "PUT", path, token, {
+        mode: "all", expected: { turningOn: preview.body.turningOn, stayingOff: preview.body.stayingOff },
+      }, { "X-Server-Id": p.serverId });
+    },
+    sideEffects: async (seed, _baseUrl, p) => (await installOf(p, (await marketplaceAppOf(seed, p, "range")).id))?.agentAccess,
   },
   {
     name: "POST /api/integrations/clients/:clientId/install/bot (grant)",
@@ -727,6 +745,23 @@ test("refusing an app's access request needs no verified sign-in", async ({ app,
   assert.equal(denied.status, 200, JSON.stringify(denied.body));
   const [row] = await getDb().select({ status: oauthAccessRequests.status }).from(oauthAccessRequests).where(eq(oauthAccessRequests.id, requestId));
   assert.equal(row!.status, "denied");
+});
+
+test("narrowing an installation to selected agents needs no verified sign-in", async ({ app, seed }) => {
+  const p = await person(seed, true);
+  const { id } = await marketplaceAppOf(seed, p, "install");
+  assert.ok(await installMarketplaceOAuthClient({
+    serverId: p.serverId, clientId: id, installedByUserId: p.human.id, expected: { scopes: ["openid", "profile"], groups: [], textRevisionId: null },
+  }));
+  const install = (await installOf(p, id))!;
+  const path = `/api/integrations/installs/${install.id}/agent-access`;
+  const preview = await call(app.baseUrl, "GET", `${path}?mode=selected`, p.session.token, undefined, { "X-Server-Id": p.serverId });
+  assert.equal(preview.status, 200, JSON.stringify(preview.body));
+  const narrowed = await call(app.baseUrl, "PUT", path, p.session.token, {
+    mode: "selected", expected: { turningOff: preview.body.turningOff, stayingOn: preview.body.stayingOn },
+  }, { "X-Server-Id": p.serverId });
+  assert.equal(narrowed.status, 200, JSON.stringify(narrowed.body));
+  assert.equal((await installOf(p, id))?.agentAccess, "selected");
 });
 
 test("uninstalling an app and removing its bot need no verified sign-in", async ({ app, seed }) => {

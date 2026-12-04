@@ -188,6 +188,8 @@ test("self returns this Computer's own row and its own machine's agent count onl
       machineName: res.body?.computer?.machineName,
       agentCount: 2,
     },
+    // No handover is pending (#599 PR B).
+    pendingHandover: null,
   });
   assert.equal(typeof res.body?.computer?.machineName, "string");
   assert.deepEqual(Object.keys(res.body?.computer ?? {}).sort(), ["agentCount", "computerId", "computerName", "machineId", "machineName", "serverId"]);
@@ -213,7 +215,9 @@ test("detach revokes this Computer's key and its machine's runner keys, closes t
   }
 
   const laptopAuth = await findComputerByApiKeyWithReason(laptop.apiKey);
-  assert.deepEqual(laptopAuth, { ok: false, reason: "computer_revoked" });
+  assert.equal(laptopAuth.ok, false);
+  assert.equal(!laptopAuth.ok && laptopAuth.reason, "computer_revoked");
+  assert.equal(!laptopAuth.ok && laptopAuth.subject?.computerId, laptop.computerId, "the refusal names the revoked Computer (#16380)");
   assert.equal((await findComputerByApiKeyWithReason(desktop.apiKey)).ok, true, "the person's other Computer is untouched");
   const creds = await getDb().select({ id: agentCredentials.id, revokedAt: agentCredentials.revokedAt, revokedReason: agentCredentials.revokedReason })
     .from(agentCredentials)

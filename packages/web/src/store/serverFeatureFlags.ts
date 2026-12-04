@@ -35,24 +35,30 @@
  *   re-read on return, whatever the age of the last answer.
  */
 import {
+  WORKER_V1_FEATURE_FLAG_KEY,
   AGENT_CONTEXT_VIEW_FEATURE_FLAG_KEY,
-  AGENT_USAGE_FEATURE_FLAG_KEY,
   AGENT_VOICE_FEATURE_FLAG_KEY,
   PRO_SEAT_ADD_FEATURE_FLAG_KEY,
   PRO_PREPAID_FEATURE_FLAG_KEY,
   AGENT_MIGRATION_HOSTED_FEATURE_FLAG_KEY,
   APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY,
   INTERACTIVE_LINK_CARDS_FEATURE_FLAG_KEY,
+  MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY,
+  PEOPLE_ACTIVITY_ROWS_FEATURE_FLAG_KEY,
   ANTIPROTON_HOSTED_RUNTIME_FEATURE_FLAG_KEY,
   CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY,
   CLAUDE_LIMIT_RESET_FEATURE_FLAG_KEY,
-  EXTERNAL_CHANNELS_FEATURE_FLAG_KEY,
+  DM_MAIN_TIMELINE_LAB_FEATURE_FLAG_KEY,
   HUMAN_AVATAR_BUILDER_FEATURE_FLAG_KEY,
+  PRIVATE_MENTION_ADD_FEATURE_FLAG_KEY,
   PUBLIC_SERVER_FEATURE_FLAG_KEY,
-  QUOTE_REPLY_FEATURE_FLAG_KEY,
   REFERRAL_SOURCE_PROMPT_FEATURE_FLAG_KEY,
   SERVER_LABS_UI_FEATURE_FLAG_KEY,
+  TASK_WAITING_ON_YOU_FEATURE_FLAG_KEY,
+  TO_ANSWER_LIST_FEATURE_FLAG_KEY,
   SLACK_BRIDGE_FEATURE_FLAG_KEYS,
+  VOICE_DICTATION_FEATURE_FLAG_KEY,
+  VOICE_FEEDBACK_SAMPLE_FLAG_KEY,
   WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY,
   clearClockTimeout,
   currentRandomUnit,
@@ -77,74 +83,14 @@ export const RAFTBENCH_OVERVIEW_FLAG_KEY = "raftbench_overview_v0";
 export const PERSONAL_ASSISTANT_FLAG_KEY = "personal_assistant";
 
 /**
- * Task v2 (#wg-task-v2): tasks own their conversation, hang under a source
- * message (many per message), and open as cards beside the messages from the
- * channel header. Per server, on in /botiverse and /raft first. Default off:
- * the Chat | Tasks | Files tabs and the single task chip stay as they are.
- * Same key as the server's TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY.
+ * Chat object windows (#proj-workspace:#377): in Raft Desktop (with
+ * facts.objectWindows), channels, DMs and threads can open in standalone object
+ * windows (features/objectWindows). Web (desktop renderer) only: the server
+ * stores and evaluates the flag and reads it nowhere. Server-scoped, default
+ * off, no rules (migration chat_object_window_flag). Off, or in a browser:
+ * existing in-window navigation, as before.
  */
-export const TASK_V2_CONVERSATIONS_FLAG_KEY = "task_v2_conversations_v0";
-
-/**
- * Deep links v1 (#proj-mobile): the in-app browser guide, the desktop-browser
- * "Open in Raft Desktop" banner, and the
- * shared "Message not found" landing for a message link. Default off: none of
- * it shows. Also answerable before login (the guide on a signed-out page in
- * WeChat reads it through useDeepLinksFlag's public read).
- */
-export const DEEP_LINKS_FLAG_KEY = "deep_links_v1";
-
-/**
- * Drafts (artin, #triage:#127): the sidebar row beside Saved, and its page,
- * listing every unsent composer draft. Default off; seeded on for the
- * botiverse and raft servers only. Off, the row and /drafts are gone; drafts
- * themselves are still kept by the composer.
- */
-export const DRAFTS_SECTION_FLAG_KEY = "drafts_section_v0";
-
-/**
- * Web preview (stdrc, #proj-workspace:a351cd82): a card message's Button with
- * `open: "beside"` opens its page in a sandboxed frame in the channel's side
- * area (features/webPreview) instead of a new tab. Web only: the server
- * stores and evaluates it and reads it nowhere (the card's `open` is stored
- * whatever it says). Server-scoped, default off, no rules (migration
- * web_preview_flag). Off: every card button opens a new tab, as before.
- */
-export const WEB_PREVIEW_FLAG_KEY = "web_preview_v0";
-/**
- * Desktop web preview view: in Raft Desktop (a shell with
- * raftDesktop.webPreview), the web preview panel shows its page in a real
- * browser view the shell lays over the panel (an Electron WebContentsView in
- * its own session partition, apps/desktop main/webPreviewView.ts) instead of
- * the sandboxed frame most sites refuse. Web (desktop renderer) only: the
- * server stores and evaluates it and reads it nowhere. Server-scoped, default
- * off, no rules (migration desktop_web_preview_view_flag). Off, or in a
- * browser: the frame, as before.
- */
-export const DESKTOP_WEB_PREVIEW_VIEW_FLAG_KEY = "desktop_web_preview_view_v0";
-/**
- * Artifact mini window (#337): in Raft Desktop (a shell with
- * facts.objectWindows), an Artifact opened from the Artifacts home or "Open in
- * new window" opens in an object window of its own (features/objectWindows: a
- * native window the main window's web app renders into) instead of the viewer
- * over the page. Web (desktop renderer) only: the server stores and evaluates
- * it and reads it nowhere. Server-scoped, default off, no rules (migration
- * artifact_mini_window_flag; on in staging by the default-on policy). Off, or
- * in a browser: the viewer, as before.
- */
-export const ARTIFACT_MINI_WINDOW_FLAG_KEY = "artifact_mini_window_v0";
-/**
- * Sign in with Raft in Raft Desktop's built-in browser (security design B,
- * Tenny 2026-11-13): a page there that sends the person to Raft's authorize
- * address gets Raft's consent in the app's own window
- * (features/desktopBrowserSignIn) instead of a stopped navigation, and no
- * second Raft sign-in. Web (desktop renderer) only: it arms the shell
- * (apps/desktop main/webPreviewRaftSignIn.ts); the server stores and
- * evaluates it and reads it nowhere. Server-scoped, default off, no rules
- * (migration desktop_browser_raft_sign_in_flag). Off: that navigation is
- * stopped, as before.
- */
-export const DESKTOP_BROWSER_RAFT_SIGN_IN_FLAG_KEY = "desktop_browser_raft_sign_in_v0";
+export const CHAT_OBJECT_WINDOW_FLAG_KEY = "chat_object_window_v0";
 
 /**
  * Agent Lounge v0 (#proj-chat:30a58e4d): an agent's Lounge (zh 会客厅), the
@@ -193,7 +139,64 @@ export const INBOX_MESSAGE_INPLACE_FLAG_KEY = "inbox_message_inplace_v1";
  */
 export const INBOX_ROW_POSITION_FLAG_KEY = "inbox_row_position_v1";
 
-export { HUMAN_AVATAR_BUILDER_FEATURE_FLAG_KEY, PRO_SEAT_ADD_FEATURE_FLAG_KEY, PRO_PREPAID_FEATURE_FLAG_KEY, APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY, INTERACTIVE_LINK_CARDS_FEATURE_FLAG_KEY, QUOTE_REPLY_FEATURE_FLAG_KEY, REFERRAL_SOURCE_PROMPT_FEATURE_FLAG_KEY };
+/**
+ * Idle prefetch of unread conversations (navigation/idleUnreadPrefetch.ts):
+ * while the app is idle, the latest page of up to 5 unread conversations of
+ * the current server is read and kept, so opening one is a re-visit (its
+ * cached page shown at once, refreshed by its own read). Web only: the server
+ * stores and evaluates it and reads it nowhere. Server-scoped, default off, no
+ * rules (migration idle_unread_prefetch_web_flag). Off: nothing is read ahead.
+ */
+export const IDLE_UNREAD_PREFETCH_FLAG_KEY = "idle_unread_prefetch_web";
+
+/**
+ * The person's places on the desktop rail (task #415, steps 2 and 3): the rail
+ * reads the person's own list on this server (railPlacesStore) with More,
+ * Edit navigation bar, Move up / Move down / Remove, Apps as places, and an
+ * App opened from the rail into the main area (/app/:clientId); Add to / Remove
+ * from navigation bar on the Apps page and an App's details. Web only: the
+ * server keeps serving and storing the list (`places` on sidebar-order) and
+ * reads the flag nowhere. Server-scoped, code-only (no row: off in production;
+ * on in staging through default-on, not an exception). Off, or while it loads:
+ * the rail of v1.38.3 (SortableRailTabs, the account's one order, drag to
+ * reorder), nothing else of the list anywhere, and the stored list untouched.
+ */
+export const RAIL_PLACES_FLAG_KEY = "rail_places_v0";
+
+/**
+ * Which one action a phone's conversation head shows beside ⋯ (artin, 2026-11-25, after Nova's comparison
+ * #proj-analytics:#57; task #proj-raft-ui:#306). The flag the mobile App reads too (its
+ * PhoneConversationHeaderActionConfig): its `variant` is the order to try, comma-separated (`tasks,details`: Tasks,
+ * Details where the head has no Tasks), headFit `parsePhoneHeadOrder`. Server-scoped, default off. Off, or with no
+ * variant the head knows: Search, as before (#16464).
+ */
+export const MOBILE_PHONE_HEADER_ACTION_FLAG_KEY = "mobile_phone_header_action_v0";
+
+/**
+ * The expanded composer's live Markdown editor (#triage:#671, step 1 of
+ * #triage:#668): Markdown source drawn as it will be sent (CodeMirror 6,
+ * features/composer/liveMarkdown*), loaded when the composer expands, on
+ * devices with a fine pointer only. Web only, code-only (no row), and kept
+ * off on staging's default-on too (featureFlagDefaultPolicy) until the
+ * real-device input method and dictation tests pass; turning it on is a
+ * human's call. Off: the textarea, as before. The text kept and sent is the
+ * same Markdown either way.
+ */
+export const COMPOSER_LIVE_MARKDOWN_FLAG_KEY = "composer_live_markdown_v0";
+
+export {
+  DM_MAIN_TIMELINE_LAB_FEATURE_FLAG_KEY,
+  HUMAN_AVATAR_BUILDER_FEATURE_FLAG_KEY,
+  MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY,
+  PRIVATE_MENTION_ADD_FEATURE_FLAG_KEY,
+  PRO_SEAT_ADD_FEATURE_FLAG_KEY,
+  PRO_PREPAID_FEATURE_FLAG_KEY,
+  APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY,
+  INTERACTIVE_LINK_CARDS_FEATURE_FLAG_KEY,
+  REFERRAL_SOURCE_PROMPT_FEATURE_FLAG_KEY,
+  VOICE_DICTATION_FEATURE_FLAG_KEY,
+  VOICE_FEEDBACK_SAMPLE_FLAG_KEY,
+};
 
 const SERVER_FEATURE_FLAG_REGISTRY = {
   // View Context (shared agentContextView.ts). The web reads it for
@@ -202,9 +205,6 @@ const SERVER_FEATURE_FLAG_REGISTRY = {
   agentContextView: AGENT_CONTEXT_VIEW_FEATURE_FLAG_KEY,
   agentLounge: AGENT_LOUNGE_FLAG_KEY,
   agentMigrationHosted: AGENT_MIGRATION_HOSTED_FEATURE_FLAG_KEY,
-  // Agent token usage (#proj-o11y:#36): the agent panel's Usage tab, for
-  // whoever sees Activity. Off: no tab, and GET /agent-usage answers 404.
-  agentUsage: AGENT_USAGE_FEATURE_FLAG_KEY,
   // Raft voice (shared agentSideAsk.ts): the agent panel's Voice section, for
   // whoever may edit the agent (ask / call switches and who asked), and the
   // Call buttons (an agent DM's head, the agent's profile). Off: neither, and
@@ -221,45 +221,76 @@ const SERVER_FEATURE_FLAG_REGISTRY = {
   // use one kind), where the Computer also advertises the Claude driver. Off:
   // nothing new on the card; the server refuses Claude resets too.
   claudeLimitReset: CLAUDE_LIMIT_RESET_FEATURE_FLAG_KEY,
-  deepLinks: DEEP_LINKS_FLAG_KEY,
-  // External channel invites (#wg-rbac:#16), read for the channel's host
-  // Server: Add External Member, the Invited group, the External sidebar label.
-  // Also the one gate of a member connecting their own server (Connected
-  // servers' ⋯) and of the host disconnecting another server (#wg-rbac:#55).
-  externalChannels: EXTERNAL_CHANNELS_FEATURE_FLAG_KEY,
-  draftsSection: DRAFTS_SECTION_FLAG_KEY,
+  // DMs without threads, a Lab (#proj-chat:#49): no "Reply in thread" in the
+  // viewer's DMs with agents (MessageItem); an existing thread still opens
+  // from its replies badge. Off: as before.
+  dmMainTimelineLab: DM_MAIN_TIMELINE_LAB_FEATURE_FLAG_KEY,
   // Built pixel avatars for people: "Build an avatar" in the avatar edit menu
   // (HumanAvatarEditMenu), read for the current server. Off: Upload a photo
   // only. A stored built avatar draws whatever this reads.
   humanAvatarBuilder: HUMAN_AVATAR_BUILDER_FEATURE_FLAG_KEY,
+  idleUnreadPrefetch: IDLE_UNREAD_PREFETCH_FLAG_KEY,
   inboxReadInPlace: INBOX_READ_INPLACE_FLAG_KEY,
   inboxMessageInPlace: INBOX_MESSAGE_INPLACE_FLAG_KEY,
   inboxRowPosition: INBOX_ROW_POSITION_FLAG_KEY,
   // Interactive link cards (RFC 076): App links read in one batched v2 read
   // per message (components/message/useAppLinkPreviews.ts). Off: the GET.
   interactiveLinkCards: INTERACTIVE_LINK_CARDS_FEATURE_FLAG_KEY,
+  // MCP App accounts (RFC 087): members open an MCP App's detail, with their
+  // own accounts in it (features/apps/IntegrationsSection, R15), the
+  // Connected accounts section of Settings › App authorizations, and the
+  // Apps page's link to that page. Off: only App managers open an App's
+  // detail; App authorizations still opens, with Link previews alone.
+  mcpPersonalAccounts: MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY,
+  // Add from a mention in a private channel (#triage:#626): whoever may add
+  // members there sees the server's people and agents outside it in the @
+  // list (features/composer/MessageInput). Off: members only, as before; the
+  // server then resolves among members only too.
+  privateMentionAdd: PRIVATE_MENTION_ADD_FEATURE_FLAG_KEY,
   raftbenchOverview: RAFTBENCH_OVERVIEW_FLAG_KEY,
+  // The person's places on the desktop rail (task #415): see RAIL_PLACES_FLAG_KEY.
+  railPlaces: RAIL_PLACES_FLAG_KEY,
+  // The action beside ⋯ on a phone's conversation head (useChannelHeadToggles): see MOBILE_PHONE_HEADER_ACTION_FLAG_KEY.
+  phoneHeaderAction: MOBILE_PHONE_HEADER_ACTION_FLAG_KEY,
   personalAssistant: PERSONAL_ASSISTANT_FLAG_KEY,
+  // A person's thread, channel and DM rows by the whole people predicate
+  // (shared peopleRowMessageMoves `fullRule`, #proj-raft-ui:#321): read
+  // outside React by both live paths (store/quietLine.ts peopleActivityRowsOn).
+  // Off: only quiet lines leave those rows, as before.
+  peopleActivityRows: PEOPLE_ACTIVITY_ROWS_FEATURE_FLAG_KEY,
   // Adding Pro seats in place from Create Agent, Invite and Guest → member.
   proSeatAdd: PRO_SEAT_ADD_FEATURE_FLAG_KEY,
   // Prepaid Pro paid once with Alipay (task #19): its choice in the upgrade dialog.
   proPrepaid: PRO_PREPAID_FEATURE_FLAG_KEY,
-  // Quote Reply v0 (#proj-chat:#34): structured jumpable quote replies.
-  // Off: selection quote inserts plain Markdown `> ...` as before.
-  quoteReply: QUOTE_REPLY_FEATURE_FLAG_KEY,
   // "How did you hear about Raft?" asked once of a new account outside the
   // owner setup survey (components/onboarding/ReferralSourcePrompt). Off: no card.
   referralSourcePrompt: REFERRAL_SOURCE_PROMPT_FEATURE_FLAG_KEY,
-  taskV2Conversations: TASK_V2_CONVERSATIONS_FLAG_KEY,
   publicServer: PUBLIC_SERVER_FEATURE_FLAG_KEY,
   serverLabsUi: SERVER_LABS_UI_FEATURE_FLAG_KEY,
   slackBridge: SLACK_BRIDGE_FEATURE_FLAG_KEYS.master,
-  webPreview: WEB_PREVIEW_FLAG_KEY,
-  desktopWebPreviewView: DESKTOP_WEB_PREVIEW_VIEW_FLAG_KEY,
-  // An Artifact in an object window of its own in Raft Desktop (#337).
-  artifactMiniWindow: ARTIFACT_MINI_WINDOW_FLAG_KEY,
-  desktopBrowserRaftSignIn: DESKTOP_BROWSER_RAFT_SIGN_IN_FLAG_KEY,
+  // "Waiting on you" on a task's Activity row (shared taskWaitingOnYou.ts): the
+  // server marks the rows (`waiting`); the web reads the flag only to re-read a
+  // listed task row when `task:updated` hands the task to the reader
+  // (utils/taskWaiting.ts). Off: no row carries it, and nothing is re-read.
+  taskWaitingOnYou: TASK_WAITING_ON_YOU_FEATURE_FLAG_KEY,
+  // Activity's "To answer" filter (#triage:#654; store/toAnswerStore.ts): the
+  // cards waiting on the person. Off: no menu choice, a kept choice reads as
+  // All, and nothing is fetched.
+  toAnswerList: TO_ANSWER_LIST_FEATURE_FLAG_KEY,
+  // The expanded composer's live Markdown editor: see COMPOSER_LIVE_MARKDOWN_FLAG_KEY.
+  composerLiveMarkdown: COMPOSER_LIVE_MARKDOWN_FLAG_KEY,
+  // Channels, DMs and threads in object windows of their own (#proj-workspace:#377).
+  chatObjectWindow: CHAT_OBJECT_WINDOW_FLAG_KEY,
+  // Composer voice dictation (#raft-feature-flag:#24): server-scoped, default off, non-guest members only.
+  voiceDictation: VOICE_DICTATION_FEATURE_FLAG_KEY,
+  // Internal-only voice dictation bad-case sample opt-in (#wg-call:#6): server-scoped, default off.
+  voiceFeedbackSample: VOICE_FEEDBACK_SAMPLE_FLAG_KEY,
   workspaceArtifacts: WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY,
+  // Worker v1 (docs/contracts/worker-snapshot.md): the agent page's Activity
+  // tab titles its sub-agents view "Workers" and lists the agent's Workers
+  // first, with Stop. Off: the view exactly as before, and the Workers routes
+  // answer 404.
+  workerV1: WORKER_V1_FEATURE_FLAG_KEY,
 } as const;
 
 export const REGISTERED_SERVER_FEATURE_FLAG_KEYS = Object.freeze(
@@ -277,7 +308,7 @@ export type ServerFeatureFlagState =
   | "undetermined";
 
 type FeatureFlagEvaluateResponse = {
-  evaluations: Array<{ key: string; enabled: boolean }>;
+  evaluations: Array<{ key: string; enabled: boolean; variant?: string }>;
 };
 
 export type ServerFeatureFlagSnapshot = Readonly<{
@@ -285,13 +316,18 @@ export type ServerFeatureFlagSnapshot = Readonly<{
   resolved: boolean;
   resolution: ServerFeatureFlagResolution;
   values: Readonly<Record<string, boolean>>;
+  /** The variant of each flag on that has one (the rule's that turned it on, else the flag's default), trimmed. */
+  variants: Readonly<Record<string, string>>;
 }>;
+
+const NO_VARIANTS: Readonly<Record<string, string>> = Object.freeze({});
 
 const noServerSnapshot: ServerFeatureFlagSnapshot = Object.freeze({
   serverId: null,
   resolved: false,
   resolution: "loading",
   values: Object.freeze({}),
+  variants: NO_VARIANTS,
 });
 
 /** How old a server's last evaluation may get before the page coming back re-reads it. */
@@ -305,6 +341,8 @@ const labDerivedValues = new Map<string, Readonly<Record<string, boolean>>>();
 const evaluatedAt = new Map<string, number>();
 /** Per server: keys the re-read on return turned off; consumers that showed them on keep them. */
 const heldOnKeys = new Map<string, ReadonlySet<string>>();
+/** Per server: the variant each held key had while on, which its consumers keep reading with it. */
+const heldVariants = new Map<string, Readonly<Record<string, string>>>();
 const listeners = new Set<() => void>();
 let generation = 0;
 let retryBackoffMs = 250;
@@ -323,6 +361,7 @@ function unresolvedSnapshot(serverId: string): ServerFeatureFlagSnapshot {
     resolved: false,
     resolution: "loading",
     values: disabledValues(),
+    variants: NO_VARIANTS,
   });
   snapshots.set(serverId, created);
   return created;
@@ -331,6 +370,7 @@ function unresolvedSnapshot(serverId: string): ServerFeatureFlagSnapshot {
 function publish(snapshot: ServerFeatureFlagSnapshot): void {
   if (!snapshot.serverId) return;
   heldOnKeys.delete(snapshot.serverId);
+  heldVariants.delete(snapshot.serverId);
   snapshots.set(snapshot.serverId, applyLabDerivedValues(snapshot));
   for (const listener of listeners) listener();
 }
@@ -345,17 +385,28 @@ function publishReRead(snapshot: ServerFeatureFlagSnapshot): void {
   const previous = snapshots.get(snapshot.serverId);
   const next = applyLabDerivedValues(snapshot);
   const held = new Set(heldOnKeys.get(snapshot.serverId));
+  const variants: Record<string, string> = { ...heldVariants.get(snapshot.serverId) };
   let changed = previous?.resolution !== next.resolution;
   for (const key of REGISTERED_SERVER_FEATURE_FLAG_KEYS) {
     const on = next.values[key] === true;
+    // A flag that stays on with another variant is a change too (it applies at once, as off -> on does).
+    if (on && previous?.values[key] === true && previous.variants[key] !== next.variants[key]) changed = true;
     if ((previous?.values[key] === true) === on) continue;
     changed = true;
-    if (on) held.delete(key);
-    else held.add(key);
+    if (on) {
+      held.delete(key);
+      delete variants[key];
+    } else {
+      held.add(key);
+      const variant = previous?.variants[key];
+      if (variant) variants[key] = variant;
+    }
   }
   if (!changed) return;
   if (held.size > 0) heldOnKeys.set(snapshot.serverId, held);
   else heldOnKeys.delete(snapshot.serverId);
+  if (Object.keys(variants).length > 0) heldVariants.set(snapshot.serverId, Object.freeze(variants));
+  else heldVariants.delete(snapshot.serverId);
   snapshots.set(snapshot.serverId, next);
   for (const listener of listeners) listener();
 }
@@ -372,6 +423,7 @@ function applyLabDerivedValues(snapshot: ServerFeatureFlagSnapshot): ServerFeatu
       ...snapshot.values,
       ...derived,
     }),
+    variants: snapshot.variants,
   });
 }
 
@@ -407,9 +459,12 @@ async function evaluateRegisteredServerFeatureFlags(
   const values = Object.fromEntries(
     REGISTERED_SERVER_FEATURE_FLAG_KEYS.map((key) => [key, false]),
   );
+  const variants: Record<string, string> = {};
   for (const evaluation of response.data.evaluations) {
     if (Object.hasOwn(values, evaluation.key)) {
       values[evaluation.key] = evaluation.enabled === true;
+      const variant = typeof evaluation.variant === "string" ? evaluation.variant.trim() : "";
+      if (evaluation.enabled === true && variant) variants[evaluation.key] = variant;
     }
   }
   return Object.freeze({
@@ -417,6 +472,7 @@ async function evaluateRegisteredServerFeatureFlags(
     resolved: true,
     resolution: "resolved",
     values: Object.freeze(values),
+    variants: Object.freeze(variants),
   });
 }
 
@@ -426,6 +482,7 @@ function undeterminedSnapshot(serverId: string): ServerFeatureFlagSnapshot {
     resolved: true,
     resolution: "undetermined",
     values: disabledValues(),
+    variants: NO_VARIANTS,
   });
 }
 
@@ -605,6 +662,7 @@ export function publishServerFeatureFlagValuesFromLabsReadback(
     resolved: snapshot.resolved,
     resolution: snapshot.resolution,
     values: Object.freeze(values),
+    variants: snapshot.variants,
   }));
 }
 
@@ -633,7 +691,13 @@ export function readServerFeatureFlag(
 export function useServerFeatureFlag(
   key: RegisteredServerFeatureFlagKey,
   options: { prefetch?: boolean; serverId?: string | null } = {},
-): { resolved: boolean; enabled: boolean; state: ServerFeatureFlagState } {
+): {
+  resolved: boolean;
+  enabled: boolean;
+  state: ServerFeatureFlagState;
+  /** The flag's variant (held on: the one it had while on); null where it has none. Read it only while `enabled`. */
+  variant: string | null;
+} {
   const currentServerId = useServerStore((state) => state.current?.id ?? null);
   // A page that acts on a Server other than the current one (an install
   // target picked on the page) reads that Server's flags.
@@ -656,11 +720,14 @@ export function useServerFeatureFlag(
   const held = !live && !!serverId && shownOn.current === consumer
     && heldOnKeys.get(serverId)?.has(key) === true;
   shownOn.current = live || held ? consumer : null;
+  // Off and not held, `enabled` is false and this is not read; held, it is the variant the flag had while on.
+  const variant = (live ? snapshot.variants[key] : serverId ? heldVariants.get(serverId)?.[key] : undefined) ?? null;
 
   return {
     resolved: snapshot.resolved,
     enabled: live || held,
     state: held ? "enabled" : readServerFeatureFlagState(serverId, key),
+    variant,
   };
 }
 
@@ -673,6 +740,7 @@ export function resetServerFeatureFlagsForSession(): void {
   labDerivedValues.clear();
   evaluatedAt.clear();
   heldOnKeys.clear();
+  heldVariants.clear();
   for (const listener of listeners) listener();
 }
 
@@ -686,14 +754,19 @@ export function setServerFeatureFlagForTests(
   serverId: string,
   key: RegisteredServerFeatureFlagKey,
   enabled: boolean,
+  variant?: string,
 ): void {
   const snapshot = getServerFeatureFlagSnapshot(serverId);
   const values = Object.freeze({ ...snapshot.values, [key]: enabled });
+  const variants: Record<string, string> = { ...snapshot.variants };
+  delete variants[key];
+  if (enabled && variant) variants[key] = variant;
   publish(Object.freeze({
     serverId,
     resolved: true,
     resolution: "resolved",
     values,
+    variants: Object.freeze(variants),
   }));
 }
 
@@ -704,6 +777,7 @@ export function resolveServerFeatureFlagsForTests(serverId: string): void {
     resolved: true,
     resolution: "resolved",
     values: getServerFeatureFlagSnapshot(serverId).values,
+    variants: getServerFeatureFlagSnapshot(serverId).variants,
   }));
 }
 

@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { eq, sql } from "drizzle-orm";
-import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
+import { dbTestEveryCase as test } from "../test/integration/dbTest";
 import { getDb } from "../db/index";
 import { slackAttachmentPlanRollout } from "../db/schema";
 import { applySlackAttachmentFallbackDeployment, parseSlackAttachmentFallbackDeployment } from "./slackAttachmentFallbackDeployment";
@@ -14,8 +13,6 @@ function config(enabled: boolean, generation: number) {
     SLACK_BRIDGE_ATTACHMENT_FALLBACK_VERIFIED_RELEASE: "a".repeat(40), SLACK_BRIDGE_ATTACHMENT_FALLBACK_VERIFIED_BY: "@test-verifier" });
   assert.ok(result); return result;
 }
-beforeEach(async () => { await openTestDatabase(); });
-afterEach(async () => { await closeTestDatabase(); });
 
 test("deployment configuration is absent by default and rejects incomplete activation", () => {
   assert.equal(parseSlackAttachmentFallbackDeployment({}), undefined);

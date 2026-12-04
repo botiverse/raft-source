@@ -28,6 +28,8 @@ const { selectChannelWindowMeta, useMessageStore } = await import("../src/store/
 const { __setStateTransitionEmitterForTest } = await import("../src/utils/stateTransitionTrace");
 const { default: api } = await import("../src/api/client");
 const { cancelInboxBackgroundRefresh } = await import("../src/store/inboxStore");
+// Each re-read here stands for one after the reset gap (#triage:#618, inboxResetGate.ts).
+await import("../src/store/inboxResetGate").then(({ setInboxResetGapForTests }) => setInboxResetGapForTests(0));
 const { COUNTED_IDS_PER_ROW, inboxCountedIdsSizeForTests } = await import("../src/store/inboxCountedIds");
 
 const originalGet = api.get.bind(api);
@@ -242,6 +244,8 @@ test("a system line counts on a thread row as the server counts it", () => {
     ["caused by me", { systemSubtype: "task.status_changed", causalActorType: "user", causalActorId: ME }, 0],
     ["an agent's self-unfollow", { systemSubtype: "channel.self_unfollow_thread", causalActorType: null, causalActorId: null }, 0],
     ["a deleted task's summary", { systemSubtype: "task.deleted_summary", causalActorType: null, causalActorId: null }, 0],
+    ["history only (countsUnread false)", { systemSubtype: "channel.agent_membership", causalActorType: "user", causalActorId: "user-2", countsUnread: false }, 0],
+    ["the same notice, counting", { systemSubtype: "channel.agent_membership", causalActorType: "user", causalActorId: "user-2", countsUnread: true }, 1],
     ["without its provenance", {}, 0],
     ["on a task conversation's row", { systemSubtype: "task.status_changed", causalActorType: "agent", causalActorId: "agent-1", task: true }, 0],
   ];

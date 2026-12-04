@@ -7,7 +7,7 @@ import * as schema from "../db/schema";
 import { openTestApp } from "../test/integration/app";
 import { createSeed } from "../test/integration/seed";
 import { connected } from "../test/jointHumanMembershipScenarios";
-import { skipJointRealPg, withJointRealPgDatabase } from "../test/jointRealPgDatabase";
+import { createJointRealPgClient, createJointRealPgPool, skipJointRealPg, withJointRealPgDatabase } from "../test/jointRealPgDatabase";
 import { installRisingWaveReadReferences } from "../test/risingWaveReadReference";
 import { lockForwardAuthorityChannels } from "./attachmentForwardService";
 import { getOrCreateThreadForChannel } from "./channelService";
@@ -52,17 +52,16 @@ async function bounded<T>(promise: Promise<T>, label: string, ms = 15_000): Prom
 test.skipIf(skipJointRealPg)("a send into a Joint thread and a forward into it lock parent then thread, in either interleaving", async () => {
   await withJointRealPgDatabase("joint_thread_send_forward_lock_order", async (databaseUrl) => {
     installRisingWaveReadReferences();
-    const app = await openTestApp(databaseUrl, 0, { taskV2ConversationsFlagDefaultEnabled: true });
+    const app = await openTestApp(databaseUrl, 0);
     const pools: pg.Pool[] = [];
     const connection = (name: string) => {
       const url = new URL(databaseUrl);
       url.searchParams.set("application_name", name);
-      const pool = new pg.Pool({ connectionString: url.toString(), max: 1 });
-      pool.on("error", () => {});
+      const pool = createJointRealPgPool({ connectionString: url.toString(), max: 1 }, name);
       pools.push(pool);
       return drizzle(pool, { schema });
     };
-    const observer = new pg.Client({ connectionString: databaseUrl });
+    const observer = createJointRealPgClient({ connectionString: databaseUrl }, "joint-thread-forward-observer");
     await observer.connect();
     const waitUntilQueued = async (applicationName: string, label: string) => {
       const deadline = Date.now() + 10_000;

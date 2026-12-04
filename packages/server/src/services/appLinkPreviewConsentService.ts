@@ -4,7 +4,7 @@ import { getDb, type DatabaseExecutor } from "../db";
 import { oauthAppLinkPreviews, oauthClientInstalls, oauthClients, oauthLinkPreviewDeclines, oauthUserConsents, serverMembers, servers } from "../db/schema";
 import { coversLinkPreviewScopes, LINK_PREVIEW_SCOPES, onServerOrEveryServer } from "./appLinkPreviewService";
 import { recordIntegrationAuditEvent } from "./integrationAuditService";
-import { grantAccountOAuthUserConsent, isAccountLoginEnabledFor } from "./oauthAccountLogin";
+import { createAccountLoginGateChecker, evaluateAccountLoginGate, grantAccountOAuthUserConsent } from "./oauthAccountLogin";
 import { grantOAuthUserConsent, validateOAuthScopesForClient, type OAuthUserConsentSource } from "./oauthService";
 
 // A person's answer to an App's first-view link-preview prompt, for
@@ -42,13 +42,25 @@ type Viewer = { serverId: string; userId: string; clientId: string };
  */
 async function lockPromptedApp(tx: DatabaseExecutor, input: Viewer) {
   // The mode read here holds to commit: the switch locks this row FOR UPDATE.
-  const [app] = await tx.select({ id: oauthClients.id, name: oauthClients.name, icon: oauthClients.logoUrl, key: oauthClients.clientId, allowedScopes: oauthClients.allowedScopes,
-    loginMode: oauthClients.loginMode })
+  const [app] = await tx.select({
+    id: oauthClients.id,
+    name: oauthClients.name,
+    icon: oauthClients.logoUrl,
+    key: oauthClients.clientId,
+    allowedScopes: oauthClients.allowedScopes,
+    loginMode: oauthClients.loginMode,
+    accountLoginSuspendedAt: oauthClients.accountLoginSuspendedAt,
+  })
     .from(oauthClients).where(and(eq(oauthClients.id, input.clientId), eq(oauthClients.enabled, true))).for("key share");
   if (!app) return null;
   // An account-mode App's answer is the account-mode row, which does not
-  // exist while the kill switch is off for the person: no answer, as a guest.
-  if (app.loginMode === "account" && !await isAccountLoginEnabledFor(input.userId, tx)) return null;
+  // exist while the global or per-App kill switch stops it: no answer, as a guest.
+  if (app.loginMode === "account" && !(await evaluateAccountLoginGate({
+    userId: input.userId,
+    clientRecordId: app.id,
+    accountLoginSuspendedAt: app.accountLoginSuspendedAt,
+    surface: "link_preview_consent",
+  }, tx)).allowed) return null;
   const [installed] = await tx.select({ id: oauthClientInstalls.id }).from(serverMembers)
     .innerJoin(servers, and(eq(servers.id, serverMembers.serverId), isNull(servers.deletedAt)))
     .innerJoin(oauthClientInstalls, and(eq(oauthClientInstalls.serverId, serverMembers.serverId), eq(oauthClientInstalls.clientId, app.id), eq(oauthClientInstalls.status, "active")))
@@ -154,10 +166,6 @@ export async function declineLinkPreviews(input: Viewer): Promise<DeclineLinkPre
  */
 export async function listLinkPreviewChoices(input: { serverId: string; userId: string }) {
   const app = { id: oauthClients.id, name: oauthClients.name, icon: oauthClients.logoUrl };
-  // While the kill switch is off for the viewer, the rows for every Server are
-  // not listed (they cannot be answered); a decline for every Server still
-  // keeps an earlier per-Server consent out of `allowed`, as it stops it.
-  const accountLoginOn = await isAccountLoginEnabledFor(input.userId);
   // Where the viewer can change an account-mode App's choice: the App actively installed here, the viewer no guest here (D7).
   const answerableHere = exists(getDb().select({ one: sql`1` }).from(oauthClientInstalls)
     .innerJoin(serverMembers, and(eq(serverMembers.serverId, oauthClientInstalls.serverId), eq(serverMembers.userId, input.userId)))
@@ -165,13 +173,20 @@ export async function listLinkPreviewChoices(input: { serverId: string; userId: 
       ne(serverMembers.role, "guest"))));
   // This Server's rows, and an account-mode App's rows for every Server (only it holds those), listed where they can be changed.
   const countsHere = (serverIdColumn: typeof oauthUserConsents.serverId | typeof oauthLinkPreviewDeclines.serverId) => and(
-    accountLoginOn ? onServerOrEveryServer(serverIdColumn, input.serverId) : eq(serverIdColumn, input.serverId),
+    onServerOrEveryServer(serverIdColumn, input.serverId),
     or(ne(oauthClients.loginMode, "account"), answerableHere),
   );
   // Within each App, the row for every Server first.
   const everyServerFirst = (serverIdColumn: typeof oauthUserConsents.serverId | typeof oauthLinkPreviewDeclines.serverId) => sql`${serverIdColumn} ASC NULLS FIRST`;
-  const [allowed, declined] = await Promise.all([
-    getDb().select({ app, scopes: oauthUserConsents.scopes, source: oauthUserConsents.source, grantedAt: oauthUserConsents.grantedAt })
+  const [rawAllowed, rawDeclined] = await Promise.all([
+    getDb().select({
+      app,
+      scopes: oauthUserConsents.scopes,
+      source: oauthUserConsents.source,
+      grantedAt: oauthUserConsents.grantedAt,
+      rowServerId: oauthUserConsents.serverId,
+      accountLoginSuspendedAt: oauthClients.accountLoginSuspendedAt,
+    })
       .from(oauthUserConsents)
       .innerJoin(oauthClients, eq(oauthClients.id, oauthUserConsents.clientId))
       .innerJoin(oauthAppLinkPreviews, eq(oauthAppLinkPreviews.clientId, oauthClients.id))
@@ -181,14 +196,35 @@ export async function listLinkPreviewChoices(input: { serverId: string; userId: 
           eq(oauthLinkPreviewDeclines.userId, oauthUserConsents.userId), eq(oauthLinkPreviewDeclines.clientId, oauthUserConsents.clientId),
           onServerOrEveryServer(oauthLinkPreviewDeclines.serverId, input.serverId))))))
       .orderBy(asc(oauthClients.name), asc(oauthClients.id), everyServerFirst(oauthUserConsents.serverId)),
-    getDb().select({ app, declinedAt: oauthLinkPreviewDeclines.declinedAt })
+    getDb().select({
+      app,
+      declinedAt: oauthLinkPreviewDeclines.declinedAt,
+      rowServerId: oauthLinkPreviewDeclines.serverId,
+      accountLoginSuspendedAt: oauthClients.accountLoginSuspendedAt,
+    })
       .from(oauthLinkPreviewDeclines)
       .innerJoin(oauthClients, eq(oauthClients.id, oauthLinkPreviewDeclines.clientId))
       .innerJoin(oauthAppLinkPreviews, eq(oauthAppLinkPreviews.clientId, oauthClients.id))
       .where(and(eq(oauthLinkPreviewDeclines.userId, input.userId), countsHere(oauthLinkPreviewDeclines.serverId)))
       .orderBy(asc(oauthClients.name), asc(oauthClients.id), everyServerFirst(oauthLinkPreviewDeclines.serverId)),
   ]);
-  return { allowed: firstPerApp(allowed), declined: firstPerApp(declined) };
+  // While the global or per-App kill switch stops an account-mode App, its rows
+  // for every Server are omitted (they cannot be answered); any pre-switch
+  // per-Server row behind it stays, and a decline for every Server still keeps
+  // an earlier per-Server consent out of `allowed` above.
+  const checkGate = createAccountLoginGateChecker(input.userId, "link_preview_list");
+  const keepVisible = async <T extends { app: { id: string }; rowServerId: string | null; accountLoginSuspendedAt: Date | null }>(rows: T[]) => {
+    const kept: Array<Omit<T, "rowServerId" | "accountLoginSuspendedAt">> = [];
+    for (const { rowServerId, accountLoginSuspendedAt, ...rest } of rows) {
+      if (rowServerId === null && !(await checkGate({ id: rest.app.id, accountLoginSuspendedAt })).allowed) continue;
+      kept.push(rest);
+    }
+    return firstPerApp(kept);
+  };
+  return {
+    allowed: await keepVisible(rawAllowed),
+    declined: await keepVisible(rawDeclined),
+  };
 }
 
 function firstPerApp<T extends { app: { id: string } }>(rows: T[]): T[] {

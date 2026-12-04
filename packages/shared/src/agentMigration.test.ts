@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import {
   MAX_AGENT_MIGRATION_EXCLUDED_REGENERABLE_COUNT,
   MAX_AGENT_MIGRATION_SKIPPED_UNREADABLE_PATHS,
+  MAX_AGENT_MIGRATION_IGNORE_LINE_CHARS,
+  MAX_AGENT_MIGRATION_IGNORE_LINES_NOT_APPLIED_LISTED,
   MAX_AGENT_MIGRATION_TRANSPORT_BYTES,
   MAX_AGENT_MIGRATION_TRANSFER_BYTES,
   MAX_AGENT_MIGRATION_TRANSFER_FILE_COUNT,
@@ -130,3 +132,24 @@ test("migration transfer summary: skippedUnreadable is bounded and names no more
     assert.equal(agentMigrationTransferSummarySchema.safeParse({ ...VALID_SUMMARY, skippedUnreadable }).success, false, JSON.stringify(skippedUnreadable));
   }
 });
+
+test("migration transfer summary: ignoreLinesNotApplied is bounded, strict, and names no more lines than it counts", () => {
+  const line = { source: "agentFile", line: "data/[ab]", reason: "pattern" };
+  const withLines = { ...VALID_SUMMARY, ignoreLinesNotApplied: { count: 12, lines: [line, { ...line, source: "legacyFile", line: "**/x" }] } };
+  assert.deepEqual(agentMigrationTransferSummarySchema.parse(withLines), withLines);
+  for (const ignoreLinesNotApplied of [
+    { count: 0, lines: [] },
+    { count: 1, lines: [] },
+    { count: 1, lines: [line, line] },
+    { count: 30, lines: Array.from({ length: MAX_AGENT_MIGRATION_IGNORE_LINES_NOT_APPLIED_LISTED + 1 }, () => line) },
+    { count: 1, lines: [{ ...line, line: "x".repeat(MAX_AGENT_MIGRATION_IGNORE_LINE_CHARS + 1) }] },
+    { count: 1, lines: [{ ...line, line: "" }] },
+    { count: 1, lines: [{ ...line, reason: "other" }] },
+    { count: 1, lines: [{ ...line, source: "otherFile" }] },
+    { count: 1, lines: [{ ...line, extra: true }] },
+    { count: 1, lines: [line], extra: true },
+  ]) {
+    assert.equal(agentMigrationTransferSummarySchema.safeParse({ ...VALID_SUMMARY, ignoreLinesNotApplied }).success, false, JSON.stringify(ignoreLinesNotApplied));
+  }
+});
+

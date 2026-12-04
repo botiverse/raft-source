@@ -81,6 +81,7 @@ const CARD_REFUSAL_SENTENCE_MAX_CHARS = 1000;
 export function messageCardFailure<K extends AgentApiRouteKey>(result: Extract<AgentApiClientResult<K>, { ok: false }>): RaftFailure {
   const failure = failureFromClientResult(result);
   const { error } = result;
+  // refusal-ok: status classes only (a non-429 4xx is not retryable); the sentence is the Server's.
   if (error.kind !== "http" || error.status < 400 || error.status >= 500 || error.status === 429) return failure;
   if (!error.errorCode || !CARD_REFUSAL_CODES.has(error.errorCode)) return failure;
   const sentence = error.message.trim();

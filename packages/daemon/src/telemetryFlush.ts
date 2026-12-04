@@ -10,9 +10,10 @@ import { clearClockTimeout, setClockTimeout, type MachineToServerMessage } from 
 
 /**
  * A start failure as the server sees it: the `agent:activity` frame carrying
- * `spawnFailure`. Both hosts send it (the legacy manager's
- * `reportStartFailure`, and the OAR host's own) through the core's one
- * agent-frame route, so that route is the single point that covers both.
+ * `spawnFailure`. Both hosts send it (the server-start ledger's
+ * `reportStartFailure` on the legacy host's channel, and the OAR host's own)
+ * through the core's one agent-frame route, so that route is the single point
+ * that covers both.
  */
 export function isStartFailureFrame(msg: MachineToServerMessage): boolean {
   return msg.type === "agent:activity" && msg.spawnFailure !== undefined;

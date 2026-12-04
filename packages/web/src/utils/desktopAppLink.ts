@@ -1,5 +1,5 @@
 import { isDesktopDeepLinkPathname } from "@botiverse/raft-shared";
-import { isHostShell } from "../embed";
+import { isRaftNativeWebView } from "../embed/nativeWebView";
 import { isInstalledWebApp } from "./clientPlatformHint";
 import { detectDesktopOs } from "./desktopDownload";
 import { isElectronDesktopShell } from "./desktopShell";
@@ -32,7 +32,7 @@ type NavigatorLike = Parameters<typeof detectDesktopOs>[0];
 export function canOpenInDesktopApp(
   nav: NavigatorLike = typeof navigator === "undefined" ? undefined : navigator,
 ): boolean {
-  if (isElectronDesktopShell() || isHostShell()) return false;
+  if (isElectronDesktopShell() || isRaftNativeWebView()) return false;
   // The desktop builds of WeChat, Feishu and DingTalk block custom schemes.
   if (isEmbeddedBrowserUserAgent(nav?.userAgent)) return false;
   return detectDesktopOs(nav) !== null;

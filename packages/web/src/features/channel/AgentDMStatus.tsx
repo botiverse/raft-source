@@ -6,6 +6,7 @@ import { formatAgentDisplayStateText } from "../../utils/activity";
 import { useToolStuckText, visibleToolStuck } from "../../components/agent/AgentToolStuckNotice";
 import { AgentComputerOfflineStatusLink } from "../../components/agent/AgentComputerOfflineStatusLink";
 import { useAgentRuntimeSignInNeeded } from "../../components/agent/useAgentRuntimeSignInNeeded";
+import { useAgentRuntimeRetired } from "../../components/agent/useAgentRuntimeRetired";
 import { RuntimeSignInAction } from "../../components/machine/RuntimeSignInAction";
 import { useMediaQuery } from "../../hooks/effectPrimitives";
 
@@ -24,24 +25,29 @@ export function AgentDMStatus({ agentId }: { agentId: string }) {
   // A phone's header (below md) has room only for "Sign-in needed"; the
   // runtime is named in the sentence on hover/press (Cat, PR #15282).
   const wide = useMediaQuery("(min-width: 768px)", true);
-  if (signIn && !toolStuckText) {
+  // A retired runtime: "Kimi CLI is no longer supported" ("Change runtime" on a phone) on the
+  // error light, the sentence on hover; the DM's notice above the composer
+  // repeats it with Change runtime (AgentRuntimeRetiredNotice).
+  const retired = useAgentRuntimeRetired(agentId, displayState);
+  const held = retired ?? (signIn && !toolStuckText ? signIn : null);
+  if (held) {
     return (
       <>
-        <StatusDot presence="error" title={signIn.detail} />
-        <Tooltip content={signIn.detail}>
-          <span className="min-w-0 flex-1 max-w-fit truncate font-mono text-mono-meta text-foreground-hint" data-testid="agent-dm-status-sign-in-needed">
-            {wide ? signIn.fullText : signIn.shortText}
+        <StatusDot presence="error" title={held.detail} />
+        <Tooltip content={held.detail}>
+          <span className="min-w-0 flex-1 max-w-fit truncate font-mono text-mono-meta text-foreground-hint" data-testid={retired ? "agent-dm-status-runtime-retired" : "agent-dm-status-sign-in-needed"}>
+            {wide ? held.fullText : held.shortText}
           </span>
         </Tooltip>
         {/* The sentence for a screen reader and the keyboard (the tooltip is hover only). */}
-        <span className="sr-only" data-testid="agent-dm-status-sign-in-detail">{signIn.detail}</span>
-        <RuntimeSignInAction machineId={signIn.machineId} runtimeId={signIn.runtimeId} testId="agent-dm-status-sign-in" />
+        <span className="sr-only" data-testid={retired ? "agent-dm-status-runtime-retired-detail" : "agent-dm-status-sign-in-detail"}>{held.detail}</span>
+        {!retired && signIn && <RuntimeSignInAction machineId={signIn.machineId} runtimeId={signIn.runtimeId} testId="agent-dm-status-sign-in" />}
       </>
     );
   }
   return (
     <>
-      <StatusDot activity={displayState.activity} external={displayState.isExternal && !displayState.isOnline} title={activityText} />
+      <StatusDot activity={displayState.activity} runningWorkers={displayState.runningWorkers} external={displayState.isExternal && !displayState.isOnline} title={activityText} />
       {/* Computer offline (#triage:#206) or Computer update required: the words open that Computer. */}
       <Tooltip content={activityText}>
       {!toolStuckText && (displayState.blocked === "computer_offline" || displayState.blocked === "computer_too_old") ? (

@@ -1,6 +1,7 @@
 import {
   Children,
   Component,
+  Suspense,
   isValidElement,
   memo,
   useMemo,
@@ -30,8 +31,13 @@ import { transparentImageBackgroundClass } from "../../utils/imagePreviewStyles"
 import CodeBlock, { extractCodeBlockText } from "./CodeBlock";
 import { markdownSanitizeSchema, MARKDOWN_EXTRA_HREF_PROTOCOLS } from "./markdownSanitizeSchema";
 import { CustomProtocolLink, isCustomProtocolHref } from "./CustomProtocolLink";
-import { MermaidDiagram } from "../mermaid/MermaidDiagram";
+import { lazyDeferred } from "../../boot/deferredUi";
 import { readMermaidSource } from "../mermaid/mermaidSource";
+
+// Keep mermaid's viewer, ImageZoom, and raft-ui Lightbox out of the startup
+// bundle: fenced ```mermaid blocks are rare on cold boot and fall back to
+// BaseCodePre while the chunk resolves.
+const MermaidDiagram = lazyDeferred(() => import("../mermaid/MermaidDiagram").then((mod) => ({ default: mod.MermaidDiagram })));
 import { remarkDisableIndentedCode } from "./remarkDisableIndentedCode";
 import { remarkRaftMath } from "./remarkRaftMath";
 import { InlineMath } from "./InlineMath";
@@ -398,7 +404,11 @@ const MERMAID_MARKDOWN_COMPONENTS: Components = {
   pre: ({ children }) => {
     const mermaidSource = readMermaidSource(children);
     if (mermaidSource !== null) {
-      return <MermaidDiagram code={mermaidSource} />;
+      return (
+        <Suspense fallback={<BaseCodePre>{children}</BaseCodePre>}>
+          <MermaidDiagram code={mermaidSource} />
+        </Suspense>
+      );
     }
     const mathSource = readMathSource(children);
     if (mathSource !== null) return <DisplayMath source={mathSource} />;

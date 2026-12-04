@@ -8,22 +8,40 @@ import type {
 
 /**
  * Agent Lounge v0: a Lounge's own sidebar row (Direct Messages, or Pinned),
- * from the Lounge the store holds and / or the summary its agent's DM row
- * carried. `listed`: you joined it or were mentioned there, the rule for a
- * row in Direct Messages (agentLoungeSidebarEntry); a pinned Lounge shows
- * either way.
+ * from the Lounge the store holds and / or what the DM list said of it: the
+ * summary its agent's DM row carried, or its entry among the Lounges of
+ * agents this person has no DM with. `listed`: the rule for a row in Direct Messages (the server's
+ * `listed`, or you were mentioned there; from an older server, you joined
+ * it: isAgentLoungeListed); a pinned Lounge shows either way.
  */
 export interface SidebarLoungeEntry {
   channelId: string;
   agentId: string;
   /** "{Name}'s Lounge". */
   title: string;
-  /** The Lounge row the store holds, when it holds one (mute, membership). */
+  /** The agent's face as the DM list gave it (its DM row's peer, or the Lounge's entry of an agent with no DM), for an agent the directory does not have. */
+  peerAvatarUrl: string | null;
+  /** The Lounge row the store holds, when it holds one (a mute stored before, archived). */
   channel: Channel | undefined;
   createdAt: string;
+  /** What its unread is worked out from (agentLoungeUnread; this entry is its LoungeUnreadSource). */
   summaryUnread: number;
   summaryMentioned: boolean;
+  listedByServer: boolean;
+  member: boolean;
   listed: boolean;
+}
+
+/**
+ * Agent Lounge v0, default entry: an agent whose sidebar row stands for its
+ * Lounge as well as its DM (flag on, not a Guest, the agent offers a Lounge).
+ * The row opens the Lounge (made on the first click when `entry` is unknown),
+ * counts both conversations' unread and is selected in either. `entry`: the
+ * agent's Lounge as the sidebar knows it, if it knows one.
+ */
+export interface SidebarAgentLounge {
+  agentId: string;
+  entry: SidebarLoungeEntry | undefined;
 }
 
 export type PinnedDisplayItem =

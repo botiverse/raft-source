@@ -347,6 +347,7 @@ export function captureShellEnv(
           stdio: ["ignore", "ignore", "ignore"],
           detached: true,
           ...(deps.spawnEnv ? { env: deps.spawnEnv } : {}),
+          windowsHide: true,
         });
       } catch (error) {
         settle({

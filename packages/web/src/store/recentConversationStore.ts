@@ -1,11 +1,16 @@
 import { currentTimeMs } from "@botiverse/raft-shared";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
-import type { StateStorage } from "zustand/middleware";
 import {
   normalizeRecentConversationIds,
   pushRecentConversation,
 } from "../features/search/recentConversations";
+import {
+  createSafeLocalStorage,
+  isScopeKeyForUser,
+  onUserLocalStoreForgotten,
+  pruneMultiUserScopedStore,
+} from "./userLocalStore";
 
 // Per server+user list of the conversations the user opened, most recent
 // first. Feeds the desktop ⌘K overlay's empty state (task #113). Same shape and
@@ -14,37 +19,14 @@ import {
 
 const RECENT_CONVERSATION_STORE_KEY = "raft:recent-conversations-store:v1";
 const RECENT_CONVERSATION_SCOPE_LIMIT = 32;
-
-function localStorageOrNull(): Storage | null {
-  try {
-    return typeof globalThis.localStorage === "undefined" ? null : globalThis.localStorage;
-  } catch {
-    return null;
-  }
-}
-
-const dynamicLocalStorage: StateStorage = {
-  getItem: (name) => {
-    try {
-      return localStorageOrNull()?.getItem(name) ?? null;
-    } catch {
-      return null;
-    }
+let suppressPersist = false;
+const baseStorage = createSafeLocalStorage();
+const dynamicLocalStorage = {
+  getItem: (name: string) => baseStorage.getItem(name),
+  setItem: (name: string, value: string) => {
+    if (!suppressPersist) baseStorage.setItem(name, value);
   },
-  setItem: (name, value) => {
-    try {
-      localStorageOrNull()?.setItem(name, value);
-    } catch {
-      // Storage denial or quota pressure must not interfere with navigation.
-    }
-  },
-  removeItem: (name) => {
-    try {
-      localStorageOrNull()?.removeItem(name);
-    } catch {
-      // Fail-open, see setItem.
-    }
-  },
+  removeItem: (name: string) => baseStorage.removeItem(name),
 };
 
 interface RecentConversationScope {
@@ -55,6 +37,7 @@ interface RecentConversationScope {
 interface RecentConversationState {
   scopes: Record<string, RecentConversationScope>;
   recordVisit: (scopeKey: string, channelId: string, visitedAt?: number) => void;
+  forgetUser: (userId: string) => void;
 }
 
 export function getRecentConversationScopeKey(
@@ -90,7 +73,7 @@ function normalizeScopes(rawScopes: unknown): Record<string, RecentConversationS
 export const EMPTY_RECENT_CONVERSATION_IDS: readonly string[] = Object.freeze([]);
 
 export const useRecentConversationStore = create<RecentConversationState>()(persist(
-  (set) => ({
+  (set, get) => ({
     scopes: {},
     recordVisit: (scopeKey, channelId, visitedAt = currentTimeMs()) => set((state) => {
       const current = state.scopes[scopeKey]?.channelIds ?? [];
@@ -104,6 +87,19 @@ export const useRecentConversationStore = create<RecentConversationState>()(pers
         }),
       };
     }),
+    forgetUser: (userId) => {
+      const entries = Object.entries(get().scopes);
+      const kept = entries.filter(([scopeKey]) => !isScopeKeyForUser(scopeKey, userId));
+      if (kept.length !== entries.length) {
+        suppressPersist = true;
+        try {
+          set({ scopes: Object.fromEntries(kept) });
+        } finally {
+          suppressPersist = false;
+        }
+      }
+      pruneMultiUserScopedStore(RECENT_CONVERSATION_STORE_KEY, userId);
+    },
   }),
   {
     name: RECENT_CONVERSATION_STORE_KEY,
@@ -115,3 +111,7 @@ export const useRecentConversationStore = create<RecentConversationState>()(pers
     }),
   },
 ));
+
+onUserLocalStoreForgotten((userId) => {
+  useRecentConversationStore.getState().forgetUser(userId);
+});

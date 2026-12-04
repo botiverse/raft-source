@@ -376,62 +376,6 @@
     "reason": "OnboardingAgentSection select option shows agents as @name protocol handles."
   },
   {
-    "path": "src/generated/reactionSpriteManifest.ts",
-    "rule": "formatjs/no-literal-string-in-object",
-    "source": "\"Check mark\"",
-    "count": 1,
-    "classification": "legacy",
-    "reason": "Generated reaction sprite label; ReactionGlyph uses coordinates only and is aria-hidden, so production UI never shows this string."
-  },
-  {
-    "path": "src/generated/reactionSpriteManifest.ts",
-    "rule": "formatjs/no-literal-string-in-object",
-    "source": "\"Eyes\"",
-    "count": 1,
-    "classification": "legacy",
-    "reason": "Generated reaction sprite label unused at runtime; UI reads sprite coordinates only."
-  },
-  {
-    "path": "src/generated/reactionSpriteManifest.ts",
-    "rule": "formatjs/no-literal-string-in-object",
-    "source": "\"Face with tears of joy\"",
-    "count": 1,
-    "classification": "legacy",
-    "reason": "Generated reaction sprite label unused at runtime; UI reads sprite coordinates only."
-  },
-  {
-    "path": "src/generated/reactionSpriteManifest.ts",
-    "rule": "formatjs/no-literal-string-in-object",
-    "source": "\"Fire\"",
-    "count": 1,
-    "classification": "legacy",
-    "reason": "Generated reaction sprite label unused at runtime; UI reads sprite coordinates only."
-  },
-  {
-    "path": "src/generated/reactionSpriteManifest.ts",
-    "rule": "formatjs/no-literal-string-in-object",
-    "source": "\"Heart\"",
-    "count": 1,
-    "classification": "legacy",
-    "reason": "Generated reaction sprite label unused at runtime; UI reads sprite coordinates only."
-  },
-  {
-    "path": "src/generated/reactionSpriteManifest.ts",
-    "rule": "formatjs/no-literal-string-in-object",
-    "source": "\"Party popper\"",
-    "count": 1,
-    "classification": "legacy",
-    "reason": "Generated reaction sprite label unused at runtime; UI reads sprite coordinates only."
-  },
-  {
-    "path": "src/generated/reactionSpriteManifest.ts",
-    "rule": "formatjs/no-literal-string-in-object",
-    "source": "\"Thumbs up\"",
-    "count": 1,
-    "classification": "legacy",
-    "reason": "Generated reaction sprite label unused at runtime; UI reads sprite coordinates only."
-  },
-  {
     "path": "src/pages/PaletteAuditPage.tsx",
     "rule": "formatjs/no-literal-string-in-jsx",
     "source": "@stdrc",
@@ -658,7 +602,7 @@
   {
     "path": "src/utils/runtimeConfigForm.ts",
     "rule": "raft-i18n/no-literal-return-prose",
-    "source": "\"Cursor CLI does not expose a per-agent API URL flag or env var. Configure provider routing in Cursor itself.\"",
+    "source": "\"Cursor does not expose a per-agent API URL flag or env var. Configure provider routing in Cursor itself.\"",
     "count": 1,
     "classification": "legacy",
     "reason": "runtimeApiUrlUnsupportedCopy is referenced only by unit tests; RuntimeConfig UI does not mount this explanation."

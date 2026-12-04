@@ -2,7 +2,6 @@ import type { MachineToServerMessage } from "@botiverse/raft-shared";
 import type { AgentApiRequestBodyByRoute, AgentApiResponseByRoute } from "@botiverse/raft-shared/src/agentApiContract";
 import type { AgentOrchestrator } from "./services/agentOrchestrator";
 import { REMINDER_DUE_NOTIFICATION_CLASS, REMINDER_INBOX_APP_ID } from "./apps/reminder/sourceAck";
-import { handleLegacyReminderFireAttempt } from "./apps/reminder/legacyFireAttempt";
 import { handleReminderFireRequest } from "./apps/reminder/fireRequest";
 import { handleReminderSourceAck } from "./apps/reminder/sourceAck";
 import {
@@ -57,12 +56,6 @@ export interface BuiltInMachineMessageDispatch {
 export function resolveBuiltInMachineMessageDispatch(
   message: MachineToServerMessage,
 ): BuiltInMachineMessageDispatch | null {
-  if (message.type === "reminder.fire_attempt") {
-    return {
-      agentId: message.agentId,
-      handle: (context) => handleLegacyReminderFireAttempt(message, context),
-    };
-  }
   if (message.type === "reminder.fire_request") {
     return {
       agentId: message.agentId,

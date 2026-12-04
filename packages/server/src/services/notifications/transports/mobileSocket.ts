@@ -69,12 +69,18 @@ export interface NotificationPushSocketPayload {
    * `titleKey` joins the (translated) subtitle itself.
    */
   localization?: NotificationLocalization;
+  /**
+   * Ephemeral per-send random UUID for sampled end-to-end push delivery
+   * observability (`trace_sample.mobile.push_delivery`, #proj-mobile:#405).
+   * Absent when unsampled.
+   */
+  deliveryId?: string;
 }
 
 export function mobileSocketPayload(
   built: BuiltNotification,
   appUrl: string,
-  extra: { testId?: string; phoneAlert?: boolean } = {},
+  extra: { testId?: string; phoneAlert?: boolean; deliveryId?: string } = {},
 ): NotificationPushSocketPayload {
   const { envelope, mobile, push } = built;
   return {
@@ -113,6 +119,7 @@ export function mobileSocketPayload(
     ...(extra.testId ? { testId: extra.testId } : {}),
     ...(extra.phoneAlert !== undefined ? { phoneAlert: extra.phoneAlert } : {}),
     ...(push.localization ? { localization: push.localization } : {}),
+    ...(extra.deliveryId ? { deliveryId: extra.deliveryId } : {}),
   };
 }
 

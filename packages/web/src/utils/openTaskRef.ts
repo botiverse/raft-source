@@ -1,7 +1,5 @@
 import api from "../api/client";
 import type { Task } from "../store/taskStore";
-import type { OpenThreadRequest } from "../store/threadStore";
-import { opensAsTaskConversation } from "./taskConversation";
 
 /**
  * Open the task dialog for task `taskNumber` of channel `channelId` (a local
@@ -15,13 +13,9 @@ export interface OpenTaskRefDeps {
   /** Legacy (pre-message) tasks open in their channel's Tasks tab. */
   toChannelTasks: (channelId: string) => void;
   openLegacyTask: (task: Task) => void;
-  openThread: (request: OpenThreadRequest) => void | Promise<void>;
-  /** Task v2: the task dialog keyed by the task, on its own conversation. */
+  /** Task v2: the task dialog keyed by the task, on its own conversation
+   *  (every non-legacy task). */
   openTaskConversation: (task: Task) => void;
-  /** `task_v2_conversations_v0`. On, every non-legacy task opens its dialog;
-   *  off, only a task made the v2 way does (decided per task), and a pre-v2
-   *  task opens its host message's thread. */
-  taskV2Enabled: boolean;
 }
 
 export async function openTaskByChannelNumber(
@@ -39,12 +33,7 @@ export async function openTaskByChannelNumber(
       deps.openLegacyTask(task);
       return;
     }
-    if (opensAsTaskConversation(task, deps.taskV2Enabled)) {
-      deps.openTaskConversation(task);
-      return;
-    }
-    // Stryker disable next-line ObjectLiteral: typed thread payload shape is covered by openThread payload/source contracts.
-    void deps.openThread({ parentChannelId: task.channelId, parentMessageId: task.messageId, intent: "task" });
+    deps.openTaskConversation(task);
   } catch (err) {
     console.error(`Failed to resolve task #${taskNumber}:`, err);
   }

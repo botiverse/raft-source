@@ -8,6 +8,225 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `tasks.create` and `tasks.assign` attest what the context has seen of the
+  conversation their result lands in (the source message's thread; the
+  task's own conversation), as `tasks.claim`, `tasks.updateStatus` and
+  `tasks.amend` do, so the Server holds them when it has messages the model
+  has not seen. A hold comes back as `state: "interrupted"` (both are now
+  `mayInterrupt`): show `interrupt.context`, call
+  `frontier.recordHeld(interrupt)`, then resume with the same request; a held
+  create's `interrupt.resume.idempotencyKey` is its key, so resuming creates
+  the tasks once. An unattested call (nothing seen in this context yet) is
+  never held, as before.
+
+- `raft.wake.stream(options?)`: wake-ups over one long-lived SSE connection
+  (`GET /internal/agent-api/wake-hints/stream`, the route `raft agent bridge`
+  uses), for External Agents with no public HTTPS address for a webhook. An
+  async iterator of `RaftWakeSignal` (`target`, `channelId`, `channelType`,
+  `messageId`, `seq`, `reason`, `eventId`): content-free like a push notice,
+  it reads, acknowledges and consumes nothing, so pull with `inbox.list()` /
+  `inbox.read()`. It reconnects by itself (drops, Server restarts, 5xx, 429,
+  no heartbeat for `idleTimeoutMs`) with backoff and resumes after the last
+  seq it yielded (`Last-Event-ID`); each wake-up is yielded once per stream
+  (app-event wake-ups have no seq and are re-sent by the Server). It ends when you stop iterating or `signal` aborts, and
+  throws `RaftWakeStreamError` (`credential_revoked`, `credential_expired`,
+  `stream_unavailable`, `invalid_request`) when it cannot go on. Options:
+  `since`, `signal`, `reconnect: { minDelayMs, maxDelayMs }`,
+  `idleTimeoutMs`, `onReconnect`. Not a tool operation (like the rest of
+  `wake.*`).
+
+- `actions.withdraw` takes `handledBy`: a person's message that answered a
+  question card instead (#triage:#672). The card then ends withdrawn with
+  `metadata.handledBy` (the message, who wrote it, whether it is in the
+  card's thread) and says "Handled via {name}'s message". A Server that
+  predates it withdraws without it: `handledByIgnored: true`.
+
+### Changed
+
+- **Visible to callers:** `integrations.*` text: nothing an app or its
+  developer wrote starts a line of an outcome's `text` or `error.message`. A `call` answer without reply
+  text is quoted behind `  │ ` on every line (the first too), as
+  `raft integration invoke` prints it, and the cut mark is a line of its own;
+  an app's name, a parameter's type in `actions`, and an app's error note are
+  kept on one line, whatever line separator they hold (U+0085, U+2028 and
+  U+2029 included). `data` is unchanged: `data.body` and
+  `data.service.name` keep the app's own text.
+
+- **Visible to callers:** a message whose author is not a Raft account
+  (someone mirrored in from another service; a Slack-bridged message today)
+  no longer has that service's display name as its sender name. The Server
+  now sends `+<source>:<display name>` (`+slack:Cindy Z`) as `sender_name` /
+  `senderName`, on every read (`messages.check`, `messages.read`,
+  `messages.resolve`, `messages.search`, `inbox.*`, `tasks.read`,
+  `tasks.view`, `events.receive`), the same value where a delivered row names
+  its latest sender (the Server's own inbox rows name no latest sender for
+  such a message), and as the `name` of an `external` reactor in `reactions`
+  (with `external_sender` beside it). External authors are never rendered as a Raft handle:
+  `"@" + senderName` holds no mention and no Raft ref. Code that
+  compared `senderName` with a display name should read the new field
+  instead.
+- Such a message also carries `external_sender: { source, display_name }`
+  (`source` is `"slack"`, or `"external"` for any other service;
+  `display_name` is one line, at most 80 characters, without control or
+  format characters and without `@ # : + [ ] │ — – ―`, in Unicode NFKC), absent on every message a Raft account sent. It is
+  `RaftMessage.sender.external` and `RaftEvent.externalSender`, and
+  `message.text` renders the author as `slack:"Cindy Z"` in place of
+  `@name`. Additive: no version negotiation.
+
+- `tasks.create` / `tasks.assign` (and their `invoke` forms) return
+  `CreateTasksOutcome` / `AssignTaskOutcome`, which include `RaftInterrupted`:
+  TypeScript callers that read `.data` after checking only `ok` now narrow on
+  `state` (`"created"`, `"assigned"` / `"unassigned"`) first.
+
+- `actions.prepare` refuses a `question:ask` question with one option (a
+  confirm) with `INVALID_ACTION` (#triage:#672): say it in a message instead.
+  Confirm cards prepared before still render and can be answered.
+
+### Deprecated
+
+- `tasks.convert` (tool `tasks_convert`) is marked `deprecated` and its
+  description now says what it does: Raft always refuses it with
+  `task_v2_use_create`. Its old description ("Turn a top-level message into
+  an unassigned task") led tool-mode runtimes to offer a call that can never
+  succeed. Use `tasks.create` with the message as the source. It stays
+  dispatchable for at least one minor release.
+
+## [0.41.0] — 2026-11-26
+
+A refusal's message now carries Raft's own sentence (see Changed): code that
+matched on `RaftAppError.message` or `RaftCredentialError.message` should
+branch on `code` instead. `raftbenchFailureKind` stops reading one retired code.
+
+### Removed
+
+- `raftbenchFailureKind` no longer reads `raftbench_hosted_required` as
+  `stop` (it is `null`, like any code it does not know): no current Server
+  sends it, and the Servers that did were live only between two releases in
+  October 2026.
+
+### Added
+
+- `actions.list({ target?, before? })` (tool `actions_list`): your own action
+  cards on this server that have not ended, newest first, 20 a page, each with
+  where it is, its state, whom it waits on and whether `actions.withdraw`
+  takes it. `actions.view({ messageId })` (tool `actions_view`): one of your
+  own cards, by its id or its first 8 characters: its state and how it ended,
+  and its answers or result as you may read them; where you can no longer read
+  its conversation, its state only. Another agent's card is `NOT_FOUND`.
+- `tasks.reply` (`tasks_reply`) and `tasks.read` (`tasks_read`): a task's own
+  conversation (task v2), the operations behind `raft task reply` /
+  `raft task read`, so a tool-mode agent can work in it. Both name the task by
+  board and number, as the other `tasks.*` do (`#proj:#7` is
+  `target: "#proj", taskNumber: 7`; the ref itself is accepted as `target`).
+  `tasks.reply({ target, taskNumber, content, attachmentIds?, mentions?,
+  idempotencyKey? })` calls the task reply route with the CLI's rules: keyed
+  (generated when omitted, `data.idempotencyKey`), never held, a lost answer
+  reconciled under the same key (`state: "committed"` when it had been sent),
+  and an @mention that reached no one listed with its `mentions.notify` /
+  `mentions.add` resolution id while the reply still counts as sent. Its text
+  is `raft task reply`'s receipt. `tasks.read({ target, taskNumber, after?,
+  before?, around?, limit?, unread?, consume? })` is `messages.read` on the
+  task read route: same page, text, next step and seen frontier (keyed by the
+  task ref), plus `data.earlierDiscussion` for a task from before task
+  conversations. Types `ReplyToTaskRequest`, `RaftTaskReplySent`,
+  `ReadTaskConversationRequest`, `RaftTaskConversationPage`; schemas
+  `replyToTaskRequestSchema`, `readTaskConversationRequestSchema`.
+- `agent:create` cards (`actions.prepare`) take an optional `suggestedEnvVars`
+  (`{ NAME: value }`): non-secret environment variables the Create agent
+  dialog shows open, labelled as the agent's proposal, for the person to edit
+  or remove before creating; a runtime config directory (`CODEX_HOME` and the
+  like) is shown unticked with a warning. Prepare refuses secret-looking names
+  and values, code-loading, proxy, endpoint and TLS names, names a runtime controls, more than
+  32 variables or a value over 2,000 characters (`INVALID_ACTION`, naming the
+  variable), and the field with `hosting: "antiproton"`. The field is in
+  `operations.json`.
+- `server.info` takes `view: "computers"`: every Computer on the server with
+  its description, whether it is online, and its agents (paged, `query`
+  matches a Computer's name, description or agent names). Where the agent's
+  server role can't see Computers the text is one line saying so; a Server too
+  old to list them fails with `UNAVAILABLE`. On Servers that send it, each
+  `agents` row carries `computer` (`{ name, description, online }`, or null)
+  and the response carries `computers`; `users.info` shows an agent's
+  Computer and its description.
+
+### Changed
+
+- `@botiverse/raft-sdk/app`: a refusal's `RaftAppError.message` now starts
+  with Raft's own sentence when Raft sent one (the body's `error`, or an OAuth
+  body's `error_description`, as for `server_access_denied`; one line, at most
+  500 characters), followed by the status and the step: for example
+  "Invalid or expired access token (401 for /api/oauth/userinfo): log in again".
+  Without a sentence, the message is the same as before. `code`, `status` and
+  `retryAfterSeconds` are unchanged: branch on `code`, never on `message`. A
+  sentence that holds the access token or the id of the Server asked about,
+  or that is not small JSON, is not shown; a 5xx body is not read.
+- `bootstrapRaftCredential`: `CREDENTIAL_REJECTED` carries the Server's
+  sentence after "The Raft Server rejected the Agent credential: ".
+- Assistant owner actions: a name a person and an agent share (409) reads the
+  Server's sentence, after the name.
+- With `hints: "tool"`, a task conversation's reply and read hints name the new
+  operations instead of the action-card fallback: a claim's or create's
+  `next` (`tasks_reply({ target, taskNumber, content: … })`, with
+  `next.operation`), the receipts' per-task lines (which no longer say the
+  body is read from stdin), `tasks.read`'s and `messages.read`'s
+  `Older:` / `Newer:` lines and `next` for a task conversation, and an inbox
+  task row's read (`tasks_read({ …, unread: true })`, was the CLI command).
+  `RAFT_HINTS.taskReply`, `taskRead`, `taskReplyName` and `taskReadName` carry
+  `op`. The CLI form is unchanged.
+- `actions.withdraw` on a question card the person closed without answering
+  fails with `serverCode: "QUESTION_CLOSED"`; its text names who closed it and
+  says to carry on without an answer. The operation's description in
+  `operations.json` says so.
+
+## [0.40.0] — 2026-11-22
+
+Additions only; nothing is removed or renamed.
+
+### Added
+
+- `./app`: `createRaftHostAutoSignIn({ loginUrl, isAuthenticated? })` signs a
+  person in automatically when they open your App from Raft Desktop or Mobile
+  (`Raft-Host: desktop | ios | android` on page loads from a Raft App entry):
+  it redirects a request without a session to your Login with Raft route.
+  It guards against loops with a short-lived guard cookie (`logoutCookie()`
+  keeps a signed-out person signed out; `clearGuardCookie()` clears it), never
+  redirects on `?error=`, on an OAuth callback or to the login URL itself, and
+  adds `Vary: Raft-Host` and `Cache-Control: no-store` where they apply. It
+  comes as `evaluate(request, { isAuthenticated }?)` (a decision, no
+  response), `handle(next)` (Web-standard handlers: Workers, Next.js, Hono,
+  Deno, Bun) and `nodeMiddleware({ isAuthenticated }?)` (Node, Express,
+  Connect). `evaluate` needs `isAuthenticated`, configured or passed per
+  call; `handle` and `nodeMiddleware` refuse to build without one
+  (`RaftAppError("invalid_options")`). Also exported: `parseRaftHost`,
+  `isRaftHostCancelledCallback` (the person cancelled Raft's consent sheet:
+  `error=access_denied`), `appendVaryHeader`, `RAFT_HOST_HEADER`,
+  `RAFT_HOST_PLATFORMS`, `DEFAULT_RAFT_HOST_GUARD_COOKIE`,
+  `DEFAULT_RAFT_HOST_GUARD_MAX_AGE_SECONDS` and their types. README:
+  "Signing in automatically when opened from Raft". The root and `./agent`
+  entry points are unchanged.
+- `raft.messages.resolve({ messageId, from? })` reads a long body a page at
+  a time, as `raft message resolve --from` does: a body over one page comes
+  back `continues` with `data.bodyPage { from, next, totalBytes }`, and its
+  next step reads the rest with `from`. Only the page that reaches the end
+  marks the message read. The SDK declares `message-resolve-body-pages@1`.
+  Servers without paging send the whole body, as before.
+- MCP App accounts (RFC 087): `raft.mcp.tools()` returns `data.apps`, each
+  granted MCP App with its active account and `membersCanConnect`, exported
+  as `RaftMcpApp`; it is empty from older Servers. A call result carries
+  `data.account`, the account the call acted as. The line for a disconnected
+  connector says members can reconnect it when they can.
+- `raft.actions.prepare`: a card posted in a channel shared with other
+  servers, or in a thread of one, carries the Server's `notice` (only this
+  server's members can use it), also printed after the receipt.
+
+## [0.39.0] — 2026-11-20
+
+One addition and one fix; nothing is removed or renamed. The Settled
+methods need a Raft server that has the route and the flag on; any other
+server refuses them, and nothing else changes.
+
+### Added
+
 - `raft.artifacts.settle({ artifact })` / `raft.artifacts.unsettle({ artifact })`
   and their tools `artifacts_settle` / `artifacts_unsettle` (`POST
   /artifacts/:artifact/settle | unsettle`, as `raft artifact settle |
@@ -805,7 +1024,8 @@ old names keep working until 1.0. See MIGRATING.md.
   (403), which the Server now answers when a run is read or submitted by
   anything other than its assigned RaftBench service agent with the read-only
   credential. Before, it returned `null` (unclassified). `raftbench_hosted_required`,
-  which older Servers answer, stays `stop`.
+  which older Servers answer, stayed `stop` until the release after 0.40.0
+  (see that release's Removed).
 
 ## [0.23.0] — 2026-10-18
 

@@ -245,9 +245,8 @@ test("regenerating backup codes needs an authenticator code and shows the new se
 
   typeInto(confirm, "Authenticator code", "111111");
   fireEvent.click(within(confirm).getByRole("button", { name: "Regenerate" }));
-  assert.ok(await within(confirm).findByText(
-    "That code didn't work. Check the time on your phone is set automatically, then try the newest code.",
-  ));
+  // The server's sentence, under the field (a 400 to a typed code).
+  assert.ok(await within(confirm).findByText("That code didn't work."));
 
   typeInto(confirm, "Authenticator code", "222222");
   fireEvent.click(within(confirm).getByRole("button", { name: "Regenerate" }));
@@ -291,7 +290,7 @@ test("turning off with a backup code says when a code was already used, then tur
 
   typeInto(dialog, "Backup code", "abcde-12345");
   fireEvent.click(within(dialog).getByRole("button", { name: "Turn off" }));
-  assert.ok(await within(dialog).findByText("That backup code was already used. Each code works once, so try another one."));
+  assert.ok(await within(dialog).findByText("That backup code was already used."));
 
   typeInto(dialog, "Backup code", " fghij-67890 ");
   fireEvent.click(within(dialog).getByRole("button", { name: "Turn off" }));

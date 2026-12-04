@@ -1,5 +1,4 @@
-import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
+import { dbTestEveryCase as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
@@ -34,7 +33,8 @@ import {
 } from "./managedMcpService";
 
 // RFC 087 §5: which account an Agent's MCP call uses. A member's personal Connection given to the
-// Agent first (ready, for this endpoint, its owner still a member), else the admin layer as before
+// Agent, while its owner is still a member, decides alone: ready and for this endpoint it is used,
+// otherwise login_required (never a shared account meanwhile). Without one, the admin layer as before
 // (a pin: its shared Connection only, never the default; no pin: the default), else login_required.
 // Every row is checked on the call (which key is sent) and against the other readers of the same
 // decision: the Agent's Apps tab, the Connect-card check and the runtime snapshot.
@@ -43,11 +43,9 @@ const originalCredentialKey = process.env.SLOCK_MCP_CREDENTIAL_KEY;
 
 beforeEach(async () => {
   process.env.SLOCK_MCP_CREDENTIAL_KEY = Buffer.alloc(32, 13).toString("base64");
-  await openTestDatabase("pglite://");
 });
 
 afterEach(async () => {
-  await closeTestDatabase();
   if (originalCredentialKey === undefined) delete process.env.SLOCK_MCP_CREDENTIAL_KEY;
   else process.env.SLOCK_MCP_CREDENTIAL_KEY = originalCredentialKey;
 });
@@ -165,16 +163,50 @@ test("⭐ resolution table (§5): personal first, then the admin layer, then log
   assert.equal(await resolve(f.server.id, pinned.id, docs), "alice-key", "personal ready → personal, over the pin");
   assert.equal(await admittedMcpConnectionId(f.db, f.server.id, followsDefault.id, docs.id), alices.id);
 
-  // ⭐ Personal expired: each falls back to its own shared account.
+  // ⭐ Personal expired: refused, waiting on its owner; never the shared account below it (#proj-apps:#120).
   await expire(alices.id);
-  assert.equal(await resolve(f.server.id, followsDefault.id, docs), "Docs-team", "personal expired → the default");
-  assert.equal(await resolve(f.server.id, pinned.id, docs), "ops-key", "personal expired → the shared pin");
+  assert.equal(await resolve(f.server.id, followsDefault.id, docs), "managed_mcp_login_required", "personal expired → refused, not the default");
+  assert.equal(await resolve(f.server.id, pinned.id, docs), "managed_mcp_login_required", "personal expired → refused, not the shared pin");
   await ready(alices.id);
 
-  // Personal authorized for another endpoint: never sent, falls back.
+  // Personal authorized for another endpoint: never sent, and refused rather than replaced.
   await f.db.update(managedMcpCredentials).set({ authorizedEndpointUrl: "https://elsewhere.example.test/mcp" }).where(eq(managedMcpCredentials.id, alices.id));
-  assert.equal(await resolve(f.server.id, followsDefault.id, docs), "Docs-team", "personal for another endpoint → the default");
+  assert.equal(await resolve(f.server.id, followsDefault.id, docs), "managed_mcp_login_required", "personal for another endpoint → refused, not the default");
   await f.db.update(managedMcpCredentials).set({ authorizedEndpointUrl: ENDPOINT }).where(eq(managedMcpCredentials.id, alices.id));
+
+  // ⭐ Personal signed out (tokens gone, grant kept), or a sign-in under way: refused too.
+  await f.db.update(managedMcpCredentials).set({ authStatus: "needs_auth", authorizedEndpointUrl: null, encryptedHeaders: null }).where(eq(managedMcpCredentials.id, alices.id));
+  assert.equal(await resolve(f.server.id, followsDefault.id, docs), "managed_mcp_login_required", "personal signed out → refused, not the default");
+  assert.equal(await resolve(f.server.id, pinned.id, docs), "managed_mcp_login_required", "personal signed out → refused, not the shared pin");
+  await f.db.update(managedMcpCredentials).set({ authStatus: "pending" }).where(eq(managedMcpCredentials.id, alices.id));
+  assert.equal(await resolve(f.server.id, followsDefault.id, docs), "managed_mcp_login_required", "personal signing in → refused, not the default");
+  await f.db.update(managedMcpCredentials).set({
+    authStatus: "ready", authorizedEndpointUrl: ENDPOINT, encryptedHeaders: encryptManagedMcpHeaders({ "X-Api-Key": "alice-key" }),
+  }).where(eq(managedMcpCredentials.id, alices.id));
+  assert.equal(await resolve(f.server.id, followsDefault.id, docs), "alice-key", "signed in again → personal");
+
+  // ⭐ The refusal names whose sign-in it waits on, and is worded for the agent.
+  await expire(alices.id);
+  const refusal = await executeManagedMcpCall(f.server.id, followsDefault.id, {
+    mcpServerId: docs.id, toolName: "search", arguments: {}, expectedConfigVersion: docs.configVersion, expectedAssignmentVersion: 1,
+  }, async () => { throw new Error("never sent"); }).then(() => null, (error: unknown) => error);
+  assert.ok(refusal instanceof ManagedMcpServiceError);
+  assert.equal(refusal.code, "managed_mcp_login_required");
+  assert.equal(refusal.agentFacing, true);
+  assert.equal(refusal.waitsOnPersonalOwner, true, "no Connect card: only its owner can fix it");
+  assert.match(refusal.message, new RegExp(`@${f.alice.name}'s personal account, which needs signing in again`, "u"));
+  assert.match(refusal.message, /will not use another account/u);
+  await ready(alices.id);
+
+  // ⭐ The grant gone (its owner or an admin took it back): the shared layer again, as nothing is assigned.
+  const takenBack = await f.agent();
+  await f.give(takenBack.id, docs.id, alices.id, f.alice);
+  await f.pinRow(takenBack.id, docs.id, ops.id);
+  await expire(alices.id);
+  assert.equal(await resolve(f.server.id, takenBack.id, docs), "managed_mcp_login_required", "grant kept → refused");
+  await f.db.delete(managedMcpPersonalGrants).where(eq(managedMcpPersonalGrants.agentId, takenBack.id));
+  assert.equal(await resolve(f.server.id, takenBack.id, docs), "ops-key", "grant taken back → the shared pin");
+  await ready(alices.id);
 
   // ⭐ The owner turned into a guest, left, or was retired: falls back; back as a member, personal again.
   await seedBoundGuest({ serverId: f.server.id, userId: f.alice.id });
@@ -289,8 +321,11 @@ test("admission names the account kind it used", () => {
   };
   assert.deepEqual(admitManagedMcpCall({ ...base, personal: { ...connection("mine", "personal"), ownerIsMember: true } }),
     { allowed: true, credentialId: "mine", accountKind: "personal" });
+  // An unusable personal account whose owner is still a member: refused, never the shared one.
   assert.deepEqual(admitManagedMcpCall({ ...base, personal: { ...connection("mine", "personal", { authStatus: "expired" }), ownerIsMember: true } }),
-    { allowed: true, credentialId: "team", accountKind: "shared" });
+    { allowed: false, reason: "login_required" });
+  assert.deepEqual(admitManagedMcpCall({ ...base, personal: { ...connection("mine", "personal"), audienceMatches: false, ownerIsMember: true } }),
+    { allowed: false, reason: "login_required" });
   assert.deepEqual(admitManagedMcpCall({ ...base, personal: { ...connection("mine", "personal"), ownerIsMember: false } }),
     { allowed: true, credentialId: "team", accountKind: "shared" });
   assert.deepEqual(admitManagedMcpCall({ ...base, sharedAccess: false, personal: null }), { allowed: false, reason: "login_required" });

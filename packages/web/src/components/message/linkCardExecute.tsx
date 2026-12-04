@@ -582,7 +582,7 @@ async function readStatus(viewerKey: string, operationId: string): Promise<Statu
     ({ data } = await api.post("/link-cards/status", { operation_id: operationId }, languageHeaders()));
   } catch (error) {
     const status = httpStatus(error);
-    // Not this viewer's on this Server (any more): forget it.
+    // Not this viewer's on this Server (any more): forget it. refusal-ok: status only (404 gone, 429 later).
     if (status === 404) { closeOperation(viewerKey, operationId, false); return { kind: "closed" }; }
     if (status === 429) return { kind: "later", afterMs: retryAfterSeconds(error) * 1000 };
     return { kind: "open" };
@@ -1009,6 +1009,8 @@ async function actionFailed(context: PressContext, error: unknown, phase: "prepa
     return;
   }
   const forget = () => { if (request) forgetRecord(viewerKey, { clientRequestId: request.clientRequestId }); };
+  // refusal-ok: by status, as the link card execute contract answers (410 the card changed: read it
+  // again; 409 another run holds it, VIEW_PENDING listed; 429 wait; 404 not offered to this viewer).
   if (status === 410) {
     forget();
     showWarning(format, "message.appLink.action.stale");

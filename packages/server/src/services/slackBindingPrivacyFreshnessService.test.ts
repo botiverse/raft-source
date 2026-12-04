@@ -2,8 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 
-import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
+import { dbTestEveryCase as test } from "../test/integration/dbTest";
 import { getDb } from "../db/index";
 import {
   channels,
@@ -28,9 +27,6 @@ import {
 import type { SlackBridgeProviderRuntime } from "./slackBridgeProviderRuntime";
 
 const NOW = new Date("2026-09-14T12:00:00.000Z");
-
-beforeEach(async () => openTestDatabase("pglite://"));
-afterEach(async () => closeTestDatabase());
 
 async function seedPublicBinding() {
   const [owner] = await getDb().insert(users).values({

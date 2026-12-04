@@ -5,6 +5,8 @@
 // → POST /internal/agent-api/tasks
 //   body: { channel, tasks: [{title, description?, source_message_id?}, ...], assignee?, status? }
 
+import { randomUUID } from "node:crypto";
+
 import type { Command } from "commander";
 import type { AgentApiTaskCreateBody } from "@botiverse/raft-shared";
 import { TASK_CREATE_STATUSES, isTaskCreateStatus } from "@botiverse/raft-shared/src/agentCliSurface";
@@ -18,6 +20,7 @@ import { writeText, adoptCliReplyText } from "../../core/renderer";
 import { PEER_KIND_OPTION, requireTargetAlias, type TargetAliasOpts } from "../_target";
 import { formatTasksCreated } from "./_format";
 import { exitIfHeldTaskWrite } from "../freshness/_taskHold";
+import { defineTaskWrite, runTaskWrite, taskWriteGuidanceAsks, taskWriteFlags } from "./_taskWriteContinuation";
 
 interface CreateOpts extends TargetAliasOpts {
   title?: string[];
@@ -27,6 +30,38 @@ interface CreateOpts extends TargetAliasOpts {
   status?: string;
   createsResource?: boolean;
 }
+
+/** `raft task create`'s request and what it prints for the response; held in the continuation pilot, a question (_taskWriteContinuation.ts). */
+export const TASK_CREATE_WRITE = defineTaskWrite({
+  name: "task create",
+  action: "task_create",
+  verb: "create",
+  send: (ctx, agentContext, body: AgentApiTaskCreateBody) => createAgentApiSurfaceClient(ctx.createApiClient(agentContext)).tasks.create(body),
+  finish(ctx, agentId, body, res) {
+    if (!res.ok) {
+      const rateLimited = rateLimitedResponseError(res);
+      if (rateLimited) throw rateLimited;
+      const code = res.status >= 500 ? "SERVER_5XX" : "CREATE_FAILED";
+      // A refusal's next step (e.g. `task_source_required`: the create with its source).
+      throw cliError(code, res.error ?? `HTTP ${res.status}`, res.suggestedNextAction ? { suggestedNextAction: res.suggestedNextAction } : {});
+    }
+    if (!res.data) {
+      throw cliError("INVALID_JSON_RESPONSE", "Agent API taskCreate returned an empty response body");
+    }
+    exitIfHeldTaskWrite(ctx, agentId, "task_create", body, res.data);
+    writeText(ctx.io, adoptCliReplyText(formatTasksCreated(body.channel, res.data) + "\n"));
+  },
+  rerun: (body) => `raft task create ${taskWriteFlags([
+    ["--target", body.channel],
+    ["--message-id", body.tasks[0]?.source_message_id],
+    ...body.tasks.map((task) => ["--title", task.title] as const),
+    ["--description", body.tasks.length === 1 ? body.tasks[0]?.description : undefined],
+    ["--assignee", body.assignee],
+    ["--status", body.status],
+    ["--creates-resource", body.tasks.some((task) => task.creates_resource === true)],
+  ])}`,
+  check: (body) => `raft task list ${taskWriteFlags([["--target", body?.channel ?? "<channel>"]])}`,
+});
 
 export const taskCreateCommand = defineCommand(
   {
@@ -62,6 +97,8 @@ export const taskCreateCommand = defineCommand(
         description: "Require a structured resource receipt and expiry follow-up before completion",
       },
     ],
+    // In the continuation pilot, a run whose guidance is new asks whether to run (task/_taskWriteContinuation.ts).
+    guidanceAsk: taskWriteGuidanceAsks,
     guidance: [
       "Assignment and status (each applies to every --title):",
       "  --assignee: self-assignment starts work; someone else gets reserved todo work. It must resolve uniquely and be able to claim here, else no task is created.",
@@ -102,6 +139,10 @@ export const taskCreateCommand = defineCommand(
 
     const body: AgentApiTaskCreateBody = {
       channel,
+      // This create's own key, sent by every attempt of it (a held one asks,
+      // then sends the same request again): the Server creates the tasks once
+      // per key and answers a repeat with the first response.
+      idempotencyKey: randomUUID(),
       tasks: titles.map((title) => ({
         title,
         ...(description ? { description } : {}),
@@ -118,21 +159,7 @@ export const taskCreateCommand = defineCommand(
       body.assignee = `@${assignee.slice(1).trim()}`;
     }
     const agentContext = ctx.loadAgentContext();
-    const client = ctx.createApiClient(agentContext);
-    const agentApi = createAgentApiSurfaceClient(client);
-    const res = await agentApi.tasks.create(body);
-    if (!res.ok) {
-      const rateLimited = rateLimitedResponseError(res);
-      if (rateLimited) throw rateLimited;
-      const code = res.status >= 500 ? "SERVER_5XX" : "CREATE_FAILED";
-      // A refusal's next step (e.g. `task_source_required`: the create with its source).
-      throw cliError(code, res.error ?? `HTTP ${res.status}`, res.suggestedNextAction ? { suggestedNextAction: res.suggestedNextAction } : {});
-    }
-    if (!res.data) {
-      throw cliError("INVALID_JSON_RESPONSE", "Agent API taskCreate returned an empty response body");
-    }
-    exitIfHeldTaskWrite(ctx, agentContext.agentId, "task_create", body, res.data);
-    writeText(ctx.io, adoptCliReplyText(formatTasksCreated(channel, res.data) + "\n"));
+    await runTaskWrite(ctx, agentContext, TASK_CREATE_WRITE, body);
   },
 );
 

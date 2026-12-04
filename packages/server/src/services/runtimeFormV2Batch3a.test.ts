@@ -68,6 +68,8 @@ test("codex and grok forms: fields by kind, capabilities, effort labels", () => 
         ["fastMode", "boolean", false, false],
         // #wg-runtime-form:#31: mutually exclusive with fastMode per model (withCodexSpeedVisibility).
         ["speed", "dependent_select", false, false],
+        // Task #113: static select, All Access ("full") by default.
+        ["codexAccess", "select", false, false],
         ["envVars", "string_map", false, true],
       ],
       capabilities: ["select.custom_value"],
@@ -393,7 +395,22 @@ test("edit values round-trip the stored config: preset, custom model, fast mode,
     assert.equal("fastMode" in values, config.runtime === "codex", config.runtime);
     assertSameAsLegacy(submitted(config.runtime, values, { editing: true, existing: config }), config, JSON.stringify(config));
   }
-  assert.deepEqual(runtimeFormValuesFromRuntimeConfig(stored[1]!), { model: "my-org/custom", reasoningEffort: "low", fastMode: false, speed: "", envVars: {} });
+  assert.deepEqual(runtimeFormValuesFromRuntimeConfig(stored[1]!), { model: "my-org/custom", reasoningEffort: "low", fastMode: false, speed: "", codexAccess: "full", envVars: {} });
+});
+
+test("task #113: the Codex access select maps to runtimeConfig.codexAccess; All Access stores nothing; an edit without the field keeps the stored choice", () => {
+  assert.equal("codexAccess" in submitted("codex", { model: "gpt-5.5" }), false);
+  assert.equal("codexAccess" in submitted("codex", { model: "gpt-5.5", codexAccess: "full" }), false);
+  assert.equal(submitted("codex", { model: "gpt-5.5", codexAccess: "auto" }).codexAccess, "auto");
+  assert.equal(submitted("codex", { model: "gpt-5.5", codexAccess: "inherit" }).codexAccess, "inherit");
+  assert.deepEqual(buildRuntimeConfigFromFormValues("codex", { model: "m", codexAccess: "danger-full-access" }), { ok: false, issue: { code: "invalid_codex_access", pointer: "/formValues/codexAccess" } });
+  const auto = normalized("codex", { model: "gpt-5.5", codexAccess: "auto" });
+  assert.equal(runtimeFormValuesFromRuntimeConfig(auto)?.codexAccess, "auto");
+  // An edit that sends no codexAccess keeps the stored one; an explicit "full" clears it.
+  assert.equal(submitted("codex", { model: "gpt-5.5" }, { editing: true, existing: auto }).codexAccess, "auto");
+  assert.equal("codexAccess" in submitted("codex", { model: "gpt-5.5", codexAccess: "full" }, { editing: true, existing: auto }), false);
+  // Other runtimes have no such field and never produce one.
+  assert.equal("codexAccess" in submitted("grok", { model: "grok-4.5", codexAccess: "auto" }), false);
 });
 
 test("codex/grok submit errors point at the field", () => {

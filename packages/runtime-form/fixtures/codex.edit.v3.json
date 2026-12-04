@@ -29,6 +29,11 @@
         "title": "Speed",
         "x-optionSource": "speed"
       },
+      "codexAccess": {
+        "type": "string",
+        "title": "Access",
+        "x-optionSource": "codexAccess"
+      },
       "envVars": {
         "type": "object",
         "title": "Environment Variables",
@@ -44,6 +49,7 @@
       "reasoningEffort",
       "fastMode",
       "speed",
+      "codexAccess",
       "envVars"
     ],
     "layout": {
@@ -101,6 +107,24 @@
       "speed": {
         "label": "Speed",
         "hint": "Speeds this model offers on this computer's Codex account. Faster speeds use more of your plan."
+      },
+      "codexAccess": {
+        "label": "Access",
+        "hint": "Changing it restarts a running agent in a new session: it loses the conversation it is in, but keeps its workspace and memory files.",
+        "choices": {
+          "full": {
+            "label": "All Access (default)",
+            "description": "Codex runs with full access, as today."
+          },
+          "auto": {
+            "label": "Auto",
+            "description": "Codex can write only inside this agent's workspace (and a few folders Raft needs). It can still read the rest of this computer and use the network, so this doesn't separate agents from each other. Background jobs (raft proc) don't work. A git repository at the workspace root can't commit; clone repositories into a folder inside the workspace instead."
+          },
+          "inherit": {
+            "label": "Use this Computer's Codex config",
+            "description": "Codex follows the config.toml in this agent's Codex home: its own CODEX_HOME if you set one in its environment variables, otherwise ~/.codex of the Computer's owner. The agent can usually edit that file, so don't rely on it as a limit: choose Auto to have Raft keep Codex inside the workspace. If the config makes Codex ask for approval, the request is declined (Raft has no one to ask), unless Codex's auto-reviewer is on. Background jobs (raft proc) don't work."
+          }
+        }
       },
       "envVars": {
         "label": "Environment Variables",
@@ -160,6 +184,14 @@
       "pointer": "/speed",
       "dependsOn": "/model"
     },
+    "codexAccess": {
+      "protocolVersion": 1,
+      "runtimeId": "codex",
+      "schemaVersion": "codex.create.v1",
+      "sourceId": "codexAccess",
+      "kind": "select",
+      "pointer": "/codexAccess"
+    },
     "reasoningEffort": {
       "protocolVersion": 1,
       "runtimeId": "codex",
@@ -175,6 +207,7 @@
     "reasoningEffort": "high",
     "fastMode": true,
     "speed": "priority",
+    "codexAccess": "full",
     "envVars": {
       "EXAMPLE_FLAG": "1"
     }

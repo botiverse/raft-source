@@ -12,8 +12,11 @@
 // release until account mode ships.
 import { fetchWithoutRedirect } from "@botiverse/raft-shared/src/fetchWithoutRedirect";
 import { asServerId, type ServerId } from "@botiverse/raft-shared/src/brandedIds";
+import { showableRefusalSentence } from "@botiverse/raft-shared/src/refusal";
+import { LOOPBACK_HOSTS, RaftAppError, type RaftAppErrorCode } from "./appError";
+import { smallJsonRefusalBody } from "./refusalBody";
 
-export type { ServerId };
+export { RaftAppError, type RaftAppErrorCode, type ServerId };
 
 // RFC 086 §5.3: opening a card form's sealed SecretInput values, and sealing
 // them as a client does. Pure functions, no client involved; the one
@@ -25,58 +28,34 @@ export {
   type SealedInputsDelivery, type SealedInputsPrivateJwk, type SealedInputsPublicJwk, type SealedInputsRefusal, type SealInputsOptions,
 } from "@botiverse/raft-shared/src/sealedInputs";
 
+// #proj-workspace:#358: App-entry auto sign-in when opened inside Raft Desktop / Mobile (`Raft-Host`).
+export {
+  appendVaryHeader,
+  createRaftHostAutoSignIn,
+  DEFAULT_RAFT_HOST_GUARD_COOKIE,
+  DEFAULT_RAFT_HOST_GUARD_MAX_AGE_SECONDS,
+  isRaftHostCancelledCallback,
+  parseRaftHost,
+  RAFT_HOST_HEADER,
+  RAFT_HOST_PLATFORMS,
+  type RaftHostAutoSignIn,
+  type RaftHostAutoSignInDecision,
+  type RaftHostAutoSignInOptions,
+  type RaftHostContinueReason,
+  type RaftHostHeaders,
+  type RaftHostLoginContext,
+  type RaftHostNodeRequestLike,
+  type RaftHostNodeResponseLike,
+  type RaftHostPlatform,
+  type RaftHostRequestLike,
+} from "./hostAutoSignIn";
+
 /** The public Raft API origin the Raft Apps guide gives. */
 const DEFAULT_BASE_URL = "https://api.raft.build";
 
 // A Server id exactly as Raft returns it. The server refuses anything else
 // (a slug, upper case) with its one 403; the SDK refuses it before asking.
 const SERVER_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-
-export type RaftAppErrorCode =
-  /** 403: this token cannot be used for that Server. Raft never says why or names a Server. */
-  | "server_access_denied"
-  /** 401: the access token is missing, invalid or expired, or the login lost its Server. Log in again. */
-  | "unauthorized"
-  /** 400: Raft found the request malformed. */
-  | "invalid_request"
-  /**
-   * 429: too many requests with this token. Wait `retryAfterSeconds` (from
-   * Retry-After, at least 1), then make the same call again; the refused one
-   * changed nothing. The SDK never retries on its own.
-   */
-  | "rate_limited"
-  /** Any other HTTP answer that is not a success. */
-  | "http_error"
-  /** A success whose body is not the documented shape. */
-  | "invalid_response"
-  /** fetch itself failed; `cause` holds its error. */
-  | "network_error"
-  /** `forServer` was given something that is not a Server id. No request was made. */
-  | "invalid_server_id"
-  /** `createRaftAppClient` options are unusable. No request was made. */
-  | "invalid_options";
-
-/**
- * Every failure of this client. `message` is the SDK's own text: it never
- * carries the access token, a response body or a Server's id, slug or name.
- */
-export class RaftAppError extends Error {
-  readonly name = "RaftAppError";
-
-  constructor(
-    readonly code: RaftAppErrorCode,
-    message: string,
-    /** The HTTP status of a refusal (the HTTP codes above); null for the others. */
-    readonly status: number | null = null,
-    options?: { cause?: unknown; retryAfterSeconds?: number },
-  ) {
-    super(message, options?.cause === undefined ? undefined : { cause: options.cause });
-    if (options?.retryAfterSeconds !== undefined) (this as { retryAfterSeconds?: number }).retryAfterSeconds = options.retryAfterSeconds;
-  }
-
-  /** `rate_limited` only: whole seconds to wait before the same call (at least 1). */
-  declare readonly retryAfterSeconds?: number;
-}
 
 /** The longest wait the client reports: Raft's windows are a minute; a larger value is a proxy's or junk. */
 const MAX_RETRY_AFTER_SECONDS = 3600;
@@ -223,7 +202,7 @@ export function createRaftAppClient(options: CreateRaftAppClientOptions): RaftAp
     } catch (cause) {
       throw new RaftAppError("network_error", `Could not reach Raft for ${where}`, null, { cause });
     }
-    if (!response.ok) throw await refusal(response, where);
+    if (!response.ok) throw await refusal(response, where, serverId === undefined ? [accessToken] : [accessToken, serverId]);
     try {
       return await response.json();
     } catch {
@@ -273,9 +252,6 @@ export function createRaftAppClient(options: CreateRaftAppClientOptions): RaftAp
 
 type Endpoint = "userinfo" | "servers" | "serverinfo" | "membership" | "agents";
 
-/** Hosts a baseUrl may reach over plain HTTP (URL.hostname keeps IPv6 brackets). */
-const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
-
 function requireBaseUrl(value: string): string {
   let parsed: URL;
   try {
@@ -297,52 +273,56 @@ function requireBaseUrl(value: string): string {
   return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "");
 }
 
-// A 403 body is read only for its error code, and no other body is read;
-// none of it reaches the error.
-async function refusal(response: Response, where: string): Promise<RaftAppError> {
+/**
+ * Raft's own words for a refusal: the body's `error` when it is a sentence,
+ * else its OAuth `error_description` (where `error` is a code, as in
+ * `server_access_denied`); one showable line (showableRefusalSentence), else
+ * null. Nothing else of the body is read. A sentence holding the access
+ * token or the id of the Server asked about is dropped.
+ */
+async function refusalWords(response: Response, withheld: readonly string[]): Promise<{ sentence: string | null; code: unknown }> {
+  const body = await smallJsonRefusalBody(response);
+  if (!isRecord(body)) return { sentence: null, code: undefined };
+  const sentence = showableRefusalSentence(body.error, withheld) ?? showableRefusalSentence(body.error_description, withheld);
+  return { sentence, code: body.error };
+}
+
+// The body is read only for Raft's sentence and the 403's error code
+// (refusalWords); the message is that sentence, then the status and what to do.
+async function refusal(response: Response, where: string, withheld: readonly string[]): Promise<RaftAppError> {
   const { status } = response;
-  // Best effort: a fetch other than the platform's (node-fetch, cross-fetch)
-  // may give a body without cancel(), or one that throws; the answer is the
-  // RaftAppError either way.
-  if (status !== 403) {
-    try {
-      await response.body?.cancel?.();
-    } catch {
-      // nothing to release
-    }
-  }
+  const { sentence, code } = await refusalWords(response, withheld);
   if (status === 401) {
-    return new RaftAppError("unauthorized", `Raft refused the access token (401) for ${where}: log in again`, status);
+    return new RaftAppError("unauthorized", sentence
+      ? `${sentence} (401 for ${where}): log in again`
+      : `Raft refused the access token (401) for ${where}: log in again`, status);
   }
   if (status === 400) {
-    return new RaftAppError("invalid_request", `Raft found the request to ${where} malformed (400)`, status);
+    return new RaftAppError("invalid_request", sentence
+      ? `${sentence} (400 for ${where})`
+      : `Raft found the request to ${where} malformed (400)`, status);
   }
   if (status === 429) {
     const retryAfterSeconds = retryAfterSecondsOf(response.headers.get("retry-after"));
+    const wait = `Retry in ${retryAfterSeconds} second${retryAfterSeconds === 1 ? "" : "s"}`;
     return new RaftAppError(
       "rate_limited",
-      `Raft is rate-limiting requests to ${where} (429). Retry in ${retryAfterSeconds} second${retryAfterSeconds === 1 ? "" : "s"}`,
+      sentence ? `${sentence} (429 for ${where}). ${wait}` : `Raft is rate-limiting requests to ${where} (429). ${wait}`,
       status,
       { retryAfterSeconds },
     );
   }
-  if (status === 403) {
-    let code: unknown;
-    try {
-      const body: unknown = await response.json();
-      code = isRecord(body) ? body.error : undefined;
-    } catch {
-      code = undefined;
-    }
-    if (code === "server_access_denied") {
-      return new RaftAppError(
-        "server_access_denied",
-        `This access token cannot be used for ${where} on that Server (403 server_access_denied)`,
-        status,
-      );
-    }
+  // refusal-ok: OAuth error envelope: `error` is the code (server_access_denied), its words are `error_description`.
+  if (status === 403 && code === "server_access_denied") {
+    return new RaftAppError(
+      "server_access_denied",
+      sentence
+        ? `${sentence} (403 server_access_denied for ${where})`
+        : `This access token cannot be used for ${where} on that Server (403 server_access_denied)`,
+      status,
+    );
   }
-  return new RaftAppError("http_error", `Raft answered HTTP ${status} for ${where}`, status);
+  return new RaftAppError("http_error", sentence ? `${sentence} (HTTP ${status} for ${where})` : `Raft answered HTTP ${status} for ${where}`, status);
 }
 
 function invalidResponse(where: string): RaftAppError {

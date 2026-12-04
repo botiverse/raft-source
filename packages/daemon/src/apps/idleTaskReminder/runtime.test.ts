@@ -241,6 +241,12 @@ test("the background task count is passed through", async () => {
   const none = harness();
   await none.idle();
   assert.equal(none.asks[0]?.backgroundTasks, 0, "0 for a runtime that reports none");
+  assert.equal(none.asks[0]?.runningWorkers, undefined, "no Workers: no field");
+
+  // Worker v1: its running Workers and what each holds.
+  const withWorker = harness({ facts: () => facts({ runningWorkers: [{ name: "w1", object: "#eng:#7", since: "2026-11-25T09:40:00.000Z" }] }) });
+  await withWorker.idle();
+  assert.deepEqual(withWorker.asks[0]?.runningWorkers, [{ name: "w1", object: "#eng:#7", since: "2026-11-25T09:40:00.000Z" }]);
 });
 
 test("at most one ask per agent is in flight", async () => {

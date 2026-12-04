@@ -15,18 +15,20 @@ import {
   readinessViewerForRole,
   serverFactsForComputer,
   type ComputerReadinessInputs,
+  type ComputerServerFactInput,
+  type ReadinessOwnedAgent,
 } from "./runtimeReadinessService";
 
 const NOW = 10_000_000;
 const verify = (key: string): ReadinessFact => ({ resource: { kind: "login", key }, code: "verification_required", behaviour: "blocked", since: 5_000 });
-const online = { online: true, lastSeenAtMs: 9_900_000, outage: null as { state: "pending" | "notified"; sinceMs: number } | null, upgrade: null as { requestedAtMs: number; deadlineAtMs: number } | null, managed: true, versionHeld: false, managedByDesktop: false, confirmedRuntimes: ["claude", "codex"] };
+const online: ComputerServerFactInput = { online: true, lastSeenAtMs: 9_900_000, outage: null, upgrade: null, managed: true, versionHeld: false, managedByDesktop: false, confirmedRuntimes: ["claude", "codex"] };
 
 const onMachineLogin = { id: "a1", name: "ada", runtime: "claude", model: "sonnet", creatorType: "user", creatorId: "agent-owner", ownerUserId: "agent-owner" };
 const alsoOnMachineLogin = { id: "a3", name: "bo", runtime: "claude", model: "opus", creatorType: "user", creatorId: "someone", ownerUserId: "someone" };
 const ownHome = { id: "a2", name: "cy", runtime: "claude", model: "sonnet", envVars: { HOME: "/srv/a2" }, creatorType: "user", creatorId: "agent-owner", ownerUserId: "agent-owner" };
 const onCodex = { id: "a4", name: "di", runtime: "codex", model: "gpt", creatorType: "user", creatorId: "agent-owner", ownerUserId: "agent-owner" };
 
-function computer(server: Partial<typeof online> = {}, daemonFacts: ReadinessFact[] = []): ComputerReadinessInputs {
+function computer(server: Partial<ComputerServerFactInput> = {}, daemonFacts: ReadinessFact[] = []): ComputerReadinessInputs {
   return { server: { ...online, ...server }, ownerUserIds: ["computer-owner", "connector"], ownerName: "Olive", daemonFacts };
 }
 
@@ -250,4 +252,84 @@ test("the remembered notices stay bounded: older than the window out, then the n
   const kept = pruneReadinessNotified(many, NOW);
   assert.equal(Object.keys(kept).length, READINESS_NOTIFIED_MAX_KEYS);
   assert.ok("k0" in kept && !(`k${READINESS_NOTIFIED_MAX_KEYS}` in kept));
+});
+
+test("#proj-runtime:#121: model_unavailable flags closed-catalog retired models with stale-catalog, empty-catalog, and live-session guards", () => {
+  const agySetAt = new Date(NOW - 60_000);
+  const freshCatalogAt = new Date(NOW - 10_000).toISOString();
+  const staleCatalogAt = new Date(NOW - 120_000).toISOString();
+  const offered = [
+    { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen" },
+    { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash" },
+  ];
+  const muse: ReadinessOwnedAgent = {
+    id: "muse", runtime: "antigravity", model: "gemini-4-neon",
+    runtimeConfig: null, reasoningEffort: null, envVars: null,
+    creatorType: "user", creatorId: "agent-owner", modelSetAt: agySetAt,
+  };
+  const flex: ReadinessOwnedAgent = {
+    id: "flex", runtime: "antigravity", model: "gemini-4-hydrogen-xhigh",
+    runtimeConfig: null, reasoningEffort: null, envVars: null,
+    creatorType: "user", creatorId: "agent-owner", modelSetAt: agySetAt,
+  };
+  const claudeCustom: ReadinessOwnedAgent = {
+    id: "claude-custom", runtime: "claude", model: "my-custom-bedrock-id",
+    runtimeConfig: null, reasoningEffort: null, envVars: null,
+    creatorType: "user", creatorId: "agent-owner", modelSetAt: agySetAt,
+  };
+  const freshComputer = computer({
+    confirmedRuntimes: ["antigravity", "claude"],
+    modelCatalog: { runtimes: { antigravity: { models: offered, updatedAt: freshCatalogAt }, claude: { models: [{ id: "sonnet", label: "Sonnet" }], updatedAt: freshCatalogAt } } },
+  });
+  const owner = { userId: "agent-owner", isServerAdmin: false };
+  const member = { userId: "member", isServerAdmin: false };
+
+  // Cold retired Antigravity model -> blocked with model_unavailable for owner, trimmed to fix for member.
+  const cold = agentReadinessForViewer(muse, freshComputer, owner, NOW, "Agnes", { hasLiveSession: false });
+  assert.equal(cold.state, "blocked");
+  assert.equal(cold.primary?.code, "model_unavailable");
+  assert.deepEqual(cold.primary?.params, { model: "gemini-4-neon" });
+  assert.equal(cold.actor, "agent_owner");
+  assert.equal(cold.actorName, "Agnes");
+  const coldMember = agentReadinessForViewer(muse, freshComputer, member, NOW, "Agnes", { hasLiveSession: false });
+  assert.deepEqual(coldMember, { state: "blocked", primary: null, scope: null, actor: "agent_owner", actorName: "Agnes", action: "fix", also: [] });
+
+  // Live warm session -> advisory (never blocked), trimmed to READY for non-privileged member.
+  const warm = agentReadinessForViewer(muse, freshComputer, owner, NOW, "Agnes", { hasLiveSession: true });
+  assert.equal(warm.state, "advisory");
+  assert.equal(warm.primary?.code, "model_unavailable");
+  assert.equal(agentReadinessForViewer(muse, freshComputer, member, NOW, "Agnes", { hasLiveSession: true }).state, "ready");
+
+  // Effort-suffixed model matching base catalog entry -> ready.
+  assert.equal(agentReadinessForViewer(flex, freshComputer, owner, NOW).state, "ready");
+
+  // Open-catalog runtime (Claude) -> never blocked by catalog absence.
+  assert.equal(agentReadinessForViewer(claudeCustom, freshComputer, owner, NOW).state, "ready");
+
+  // Condition 1: stale catalog (updatedAt <= agent.modelSetAt) or missing timestamp -> unknown (ready).
+  const staleComputer = computer({ confirmedRuntimes: ["antigravity"], modelCatalog: { runtimes: { antigravity: { models: offered, updatedAt: staleCatalogAt } } } });
+  assert.equal(agentReadinessForViewer(muse, staleComputer, owner, NOW).state, "ready");
+  const noTimeComputer = computer({ confirmedRuntimes: ["antigravity"], modelCatalog: { runtimes: { antigravity: { models: offered, updatedAt: "" } } } });
+  assert.equal(agentReadinessForViewer(muse, noTimeComputer, owner, NOW).state, "ready");
+  assert.equal(agentReadinessForViewer({ ...muse, modelSetAt: null }, freshComputer, owner, NOW).state, "ready");
+
+  // Empty or absent catalog -> unknown (ready).
+  const emptyComputer = computer({ confirmedRuntimes: ["antigravity"], modelCatalog: { runtimes: { antigravity: { models: [], updatedAt: freshCatalogAt } } } });
+  assert.equal(agentReadinessForViewer(muse, emptyComputer, owner, NOW).state, "ready");
+  assert.equal(agentReadinessForViewer(muse, computer({ confirmedRuntimes: ["antigravity"] }), owner, NOW).state, "ready");
+
+  // Default / auto / empty model -> ready.
+  for (const model of ["", "default", "auto"]) {
+    assert.equal(agentReadinessForViewer({ ...muse, model }, freshComputer, owner, NOW).state, "ready", model);
+  }
+
+  // Computer attention includes cold retired agent and skips live warm session.
+  const owners = new Map([["agent-owner", "Agnes"]]);
+  const attnCold = computerAttentionForViewer(freshComputer, [muse, flex], null, { userId: "computer-owner", isServerAdmin: false }, NOW, owners);
+  assert.equal(attnCold.count, 1);
+  assert.equal(attnCold.items[0]?.code, "model_unavailable");
+  assert.equal(attnCold.items[0]?.action, "change_model");
+  assert.deepEqual(attnCold.items[0]?.agentIds, ["muse"]);
+  const attnWarm = computerAttentionForViewer(freshComputer, [muse, flex], null, { userId: "computer-owner", isServerAdmin: false }, NOW, owners, new Set(["muse"]));
+  assert.equal(attnWarm.count, 0);
 });

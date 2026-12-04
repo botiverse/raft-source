@@ -13,9 +13,13 @@ import { fetchWithRunnerCredential } from "./runnerCredentialRenewal";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import {
+  formatManagedMcpAccountChangeNotice,
+  formatManagedMcpAccountLabel,
+  type ManagedMcpAgentAccount,
   type ManagedMcpCallRequest,
   type ManagedMcpCallResult,
   type ManagedMcpRuntimeSnapshot,
+  type ManagedMcpRuntimeTool,
 } from "@botiverse/raft-shared";
 import { applyLoopbackNoProxyEnv } from "./loopbackNoProxy";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -81,6 +85,51 @@ type ProxyState = {
 const registrations = new Map<string, Registration>();
 /** Each registration's answer_continuation calls in flight, by JSON-RPC request id (for `notifications/cancelled`). */
 const inFlightAnswers = new WeakMap<Registration, Map<string, AbortController>>();
+/** Last observed account per App for each registration (RFC 087 §8, O5: surface mid-session fallback). */
+const lastAccountByRegistration = new WeakMap<Registration, Map<string, ManagedMcpAgentAccount>>();
+
+const RAFT_APPS_RESERVED_ID = "7a17a995-0000-4000-8000-000000000000";
+
+function lastAccountsOf(
+  registration: Registration,
+  options: { seedMissing?: boolean; syncFromSnapshot?: boolean } = {},
+): Map<string, ManagedMcpAgentAccount> {
+  let map = lastAccountByRegistration.get(registration);
+  if (!map) {
+    map = new Map();
+    lastAccountByRegistration.set(registration, map);
+  }
+  if (options.seedMissing || options.syncFromSnapshot) {
+    for (const app of registration.snapshot.apps ?? []) {
+      if (!app.account) continue;
+      if (options.syncFromSnapshot || !map.has(app.mcpServerId)) {
+        map.set(app.mcpServerId, app.account);
+      }
+    }
+  }
+  return map;
+}
+
+function accountDescriptionSuffix(account: ManagedMcpAgentAccount | null | undefined): string {
+  // Shared is the default; only mark personal accounts in tool descriptions (Sage AX).
+  if (!account || account.kind !== "personal") return "";
+  return ` (${formatManagedMcpAccountLabel(account)})`;
+}
+
+function resolveAccountTarget(
+  snapshot: ManagedMcpRuntimeSnapshot,
+  tool: Pick<ManagedMcpRuntimeTool, "mcpServerId" | "serverName">,
+  args: Record<string, unknown> | undefined,
+): { trackingKey: string; serverName: string } {
+  if (tool.mcpServerId !== RAFT_APPS_RESERVED_ID) {
+    const matched = snapshot.apps?.find((app) => app.mcpServerId === tool.mcpServerId);
+    return { trackingKey: tool.mcpServerId, serverName: matched?.serverName ?? tool.serverName };
+  }
+  const rawApp = typeof args?.app === "string" ? args.app.trim() : "";
+  if (!rawApp) return { trackingKey: tool.mcpServerId, serverName: tool.serverName };
+  const matched = snapshot.apps?.find((app) => app.mcpServerId === rawApp || app.serverName === rawApp);
+  return { trackingKey: matched?.mcpServerId ?? rawApp, serverName: matched?.serverName ?? rawApp };
+}
 
 function inFlightAnswersOf(registration: Registration): Map<string, AbortController> {
   let inFlight = inFlightAnswers.get(registration);
@@ -325,7 +374,7 @@ async function requestAgentApi<T>(input: {
   }));
   const payload = (await response.json().catch(() => null)) as
     | T
-    | { error?: unknown; code?: unknown; connectionRequested?: unknown; suggestedNextAction?: unknown }
+    | { error?: unknown; code?: unknown; connectionRequested?: unknown; membersCanConnect?: unknown; suggestedNextAction?: unknown }
     | null;
   if (!response.ok) {
     // The Server's own sentence plus what happens next. Previously this surfaced only
@@ -340,9 +389,11 @@ async function requestAgentApi<T>(input: {
         : `Raft MCP gateway request failed: HTTP ${response.status}`;
     const connectionRequested =
       (payload as { connectionRequested?: unknown } | null)?.connectionRequested === true;
+    const membersCanConnect =
+      (payload as { membersCanConnect?: unknown } | null)?.membersCanConnect === true;
     const agentWorded =
       typeof (payload as { suggestedNextAction?: unknown } | null)?.suggestedNextAction === "string";
-    throw new Error(managedMcpRefusalGuidance({ message, code, connectionRequested, agentWorded }));
+    throw new Error(managedMcpRefusalGuidance({ message, code, connectionRequested, membersCanConnect, agentWorded }));
   }
   return payload as T;
 }
@@ -409,17 +460,23 @@ function createMcpServer(registration: Registration): Server {
       );
       nativeTools = [];
     }
+    const appById = new Map((registration.snapshot.apps ?? []).map((app) => [app.mcpServerId, app]));
+    // Sync the model-visible baseline to what tools/list just reported (RFC 087 §8, O5).
+    lastAccountsOf(registration, { syncFromSnapshot: true });
     return {
       tools: [
-        ...nativeTools.map(({ nativeName, tool }) => ({
-          name: nativeName,
-          ...(tool.title ? { title: tool.title } : {}),
-          description: tool.description
-            ? `${tool.description}\n\nManaged MCP source: ${tool.serverName} / ${tool.toolName}.`
-            : `Call ${tool.toolName} on ${tool.serverName}.`,
-          inputSchema: tool.inputSchema,
-          ...(tool.annotations ? { annotations: tool.annotations } : {}),
-        })),
+        ...nativeTools.map(({ nativeName, tool }) => {
+          const accountSuffix = accountDescriptionSuffix(appById.get(tool.mcpServerId)?.account);
+          return {
+            name: nativeName,
+            ...(tool.title ? { title: tool.title } : {}),
+            description: tool.description
+              ? `${tool.description}\n\nManaged MCP source: ${tool.serverName} / ${tool.toolName}${accountSuffix}.`
+              : `Call ${tool.toolName} on ${tool.serverName}${accountSuffix}.`,
+            inputSchema: tool.inputSchema,
+            ...(tool.annotations ? { annotations: tool.annotations } : {}),
+          };
+        }),
         // Daemon-local, unprefixed: a catalog tool is always `r<sha8>_...`, so the names cannot meet.
         ...(registration.continuationRunner ? [continuationAnswerToolDefinition()] : []),
       ],
@@ -472,6 +529,8 @@ function createMcpServer(registration: Registration): Server {
         captured: capturedOrigin,
         expectedProcessInstanceId: registration.processInstanceId,
       });
+      const trackedAccounts = lastAccountsOf(registration);
+      const target = resolveAccountTarget(registration.snapshot, tool, request.params.arguments);
       const result = await registration.callTool({
         mcpServerId: tool.mcpServerId,
         toolName: tool.toolName,
@@ -480,7 +539,31 @@ function createMcpServer(registration: Registration): Server {
         expectedAssignmentVersion: tool.assignmentVersion,
         ...(origin ? { origin } : {}),
       });
-      return result as CallToolResult;
+      if (!result.account) return result as CallToolResult;
+      const previousAccount = trackedAccounts.get(target.trackingKey);
+      const nextAccount: ManagedMcpAgentAccount = result.account.kind === "personal" && previousAccount?.kind === "personal" && previousAccount.authorizedBy
+        ? previousAccount
+        : { kind: result.account.kind };
+      trackedAccounts.set(target.trackingKey, nextAccount);
+      const content = previousAccount && previousAccount.kind !== result.account.kind
+        ? [
+            ...result.content,
+            {
+              type: "text" as const,
+              text: formatManagedMcpAccountChangeNotice({
+                serverName: target.serverName,
+                previous: previousAccount,
+                currentKind: result.account.kind,
+              }),
+            },
+          ]
+        : result.content;
+      return {
+        content,
+        isError: result.isError,
+        ...(result.structuredContent ? { structuredContent: result.structuredContent } : {}),
+        _meta: { raftAccount: result.account },
+      } as CallToolResult;
     } catch (error) {
       return toolError(error);
     }
@@ -605,6 +688,8 @@ export async function registerManagedMcpRuntimeProxy(
   const state = await ensureProxy();
   const token = randomBytes(32).toString("base64url");
   registrations.set(token, input);
+  // Seed baseline from the initial snapshot before any tools/call reload can overwrite registration.snapshot.
+  lastAccountsOf(input, { seedMissing: true });
   const serverNameSuffix = token.replace(/[^a-zA-Z0-9]/g, "").slice(0, 6);
   return {
     // Alphanumeric and launch-unique keeps every supported runtime's config

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import "./helpers/domSetup";
 import { createMessageWindowHarness, flushAsyncWork } from "./messageWindowHarness";
-import { CONTEXT_LOAD_FAILED_ERROR, CONTEXT_NOT_FOUND_ERROR } from "../src/store/messageStore";
+import { CONTEXT_LOAD_FAILED_ERROR, CONTEXT_NOT_FOUND_ERROR, useMessageStore } from "../src/store/messageStore";
+import { __resetMessageNotFoundTraceForTest, __setMessageNotFoundEmitterForTest, captureMessageNotFoundBoot, noteMessageOpenIntent } from "../src/utils/messageNotFoundTrace";
 import type { Message } from "../src/store/messageStore";
 
 /**
@@ -52,4 +54,88 @@ test("a 500, a timeout or no network is a failed read, not a not-found", async (
     assert.equal(error, CONTEXT_LOAD_FAILED_ERROR);
     assert.deepEqual(ids, ["m-1", "m-2"], "the newest messages still load");
   }
+});
+
+// slock.message_not_found (bug #555): the store's own reads report, the shown jump and the silent
+// remembered-position open alike, on the failed request's trace id.
+test("a jump's 404 and a remembered position's 404 are reported, with the request's trace id", async () => {
+  const seen: Array<{ attrs: Record<string, unknown>; traceId?: string }> = [];
+  __setMessageNotFoundEmitterForTest((_name, attrs, options) => seen.push({ attrs, traceId: options.traceId }));
+  const traceId = "c".repeat(32);
+  const notFound = { response: { status: 404, data: { code: "message_not_found" }, headers: { "x-trace-id": traceId } } };
+  const h = createMessageWindowHarness();
+  try {
+    h.enqueueContextPages(Promise.reject(notFound));
+    h.enqueueChannelPages([message(1)]);
+    await h.loadMessageContext(CHANNEL_ID, "m-target");
+    await flushAsyncWork();
+    assert.equal(useMessageStore.getState().contextNotFoundTraceId, traceId, "the toast and the landed link's page show it");
+
+    h.enqueueContextPages(Promise.reject(notFound));
+    h.enqueueChannelPages([message(1)]);
+    await h.loadMessageWindowSilent(CHANNEL_ID, "m-remembered");
+    await flushAsyncWork();
+  } finally {
+    h.restore();
+    __setMessageNotFoundEmitterForTest(null);
+    __resetMessageNotFoundTraceForTest();
+  }
+  assert.deepEqual(seen.map(({ attrs, traceId: id }) => [attrs.surface, attrs.trigger, attrs.shown, attrs.cause, id]), [
+    ["chat_window", "url_restore", true, "http_404", traceId],
+    ["remembered_window", "remembered_scroll", false, "http_404", traceId],
+  ]);
+});
+
+// Bug #555: only an address the app knows it replayed by itself (here: this page was reloaded on it) opens at
+// the latest messages without the toast. An open it can't tell (`other`: no noted action, not the reloaded
+// address) and a person's jump still say so.
+test("a reloaded address whose message is gone opens at the latest quietly; an open it can't tell, or a person's, still says so", async () => {
+  const seen: Array<Record<string, unknown>> = [];
+  __setMessageNotFoundEmitterForTest((_name, attrs) => seen.push(attrs));
+  const notFound = { response: { status: 404, data: { code: "message_not_found" } } };
+  const at = (messageId: string) => window.history.replaceState(null, "", `/s/acme/channel/${CHANNEL_ID}?msg=${messageId}`);
+  at("m-gone");
+  vi.spyOn(performance, "getEntriesByType").mockReturnValue([{ type: "reload" }] as unknown as PerformanceEntryList);
+  captureMessageNotFoundBoot();
+  const h = createMessageWindowHarness();
+  const jump = async (messageId: string) => {
+    at(messageId);
+    h.enqueueContextPages(Promise.reject(notFound));
+    h.enqueueChannelPages([message(1), message(2)]);
+    await h.loadMessageContext(CHANNEL_ID, messageId);
+    await flushAsyncWork();
+  };
+  try {
+    useMessageStore.setState({ pendingNotFoundToast: false });
+    await jump("m-gone");
+    assert.deepEqual(h.snapshot(CHANNEL_ID).messageIds, ["m-1", "m-2"], "the latest messages");
+    assert.equal(useMessageStore.getState().pendingNotFoundToast, false, "reload: no toast");
+    assert.equal(useMessageStore.getState().contextLoadError, CONTEXT_NOT_FOUND_ERROR, "the window still knows the target is gone");
+    // A replay does not cancel a toast already pending.
+    useMessageStore.setState({ pendingNotFoundToast: true });
+    await jump("m-gone");
+    assert.equal(useMessageStore.getState().pendingNotFoundToast, true, "an earlier pending toast stays");
+
+    useMessageStore.setState({ pendingNotFoundToast: false });
+    await jump("m-other");
+    assert.equal(useMessageStore.getState().pendingNotFoundToast, true, "can't tell (other): the toast");
+
+    useMessageStore.setState({ pendingNotFoundToast: false });
+    noteMessageOpenIntent("m-gone", "search");
+    await jump("m-gone");
+    assert.equal(useMessageStore.getState().pendingNotFoundToast, true, "a person's action: the toast");
+  } finally {
+    h.restore();
+    vi.restoreAllMocks();
+    __setMessageNotFoundEmitterForTest(null);
+    __resetMessageNotFoundTraceForTest();
+    useMessageStore.setState({ pendingNotFoundToast: false });
+    window.history.replaceState(null, "", "/");
+  }
+  assert.deepEqual(seen.map((attrs) => [attrs.trigger_kind, attrs.trigger, attrs.restore_kind, attrs.shown]), [
+    ["replay", "url_restore", "reload", false],
+    ["replay", "url_restore", "reload", false],
+    ["replay", "url_restore", "other", true],
+    ["user_action", "search", undefined, true],
+  ]);
 });

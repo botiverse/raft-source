@@ -2,7 +2,7 @@ import { create } from "zustand";
 
 import { fetchServerTaskCounts, fetchServerTaskPage, serverTaskFilterParams } from "../components/task/tasksPage/tasksPageApi";
 import type { ServerTaskBoardFilters, ServerTaskCounts } from "../components/task/tasksPage/tasksPageApi";
-import { LANE_PAGE_SIZE, sortKeyOf } from "../components/task/tasksPage/tasksPageModel";
+import { lanePageSizeFor, sortKeyOf } from "../components/task/tasksPage/tasksPageModel";
 import type { LaneReadState, LaneSpec } from "../components/task/tasksPage/tasksPageModel";
 import { registerServerReset } from "./serverResetRegistry";
 import { useServerStore } from "./serverStore";
@@ -151,12 +151,13 @@ export const useTasksPageStore = create<TasksPageState>((set, get) => ({
     };
     set((state) => ({ lanes: { ...state.lanes, [lane.key]: { ...current, ...marks, loading: true, failed: false } } }));
     try {
+      const pageSize = lanePageSizeFor(lane.detail);
       const page = await ingestServerTaskQueryPage(() => fetchServerTaskPage({
         filters: lane.filters,
         sort: lane.sort,
         // A re-read of a lane read further than its first page reads as far again,
         // so it neither shrinks under the reader nor jumps the scroll.
-        limit: restart ? Math.min(SERVER_PAGE_MAX, Math.max(LANE_PAGE_SIZE, current.ids.length)) : LANE_PAGE_SIZE,
+        limit: restart ? Math.min(SERVER_PAGE_MAX, Math.max(pageSize, current.ids.length)) : pageSize,
         cursor: firstPage ? null : current.nextCursor,
         detail: lane.detail,
       }));
@@ -205,6 +206,7 @@ export const useTasksPageStore = create<TasksPageState>((set, get) => ({
       // channel left the board): read the lane again from its start. On a
       // first page it is the request itself: failed, not retried on its own.
       const status = (err as { response?: { status?: number } })?.response?.status;
+      // refusal-ok: status only: a 400 on a next page is its cursor refused.
       const startOver = status === 400 && !firstPage;
       set((state) => ({
         lanes: {
@@ -266,8 +268,10 @@ export const useTasksPageStore = create<TasksPageState>((set, get) => ({
 
   evictCompletedSince: (since) => {
     // Keys carry the filters' query string (laneKey, countsKey). A read in flight under it lands in no lane shown.
-    const marker = new URLSearchParams({ completed_since: since }).toString();
-    const keep = <T>(entries: Record<string, T>) => Object.fromEntries(Object.entries(entries).filter(([key]) => !key.includes(marker)));
+    const completedMarker = new URLSearchParams({ completed_since: since }).toString();
+    const mineMarker = new URLSearchParams({ mine_done_since: since }).toString();
+    const keep = <T>(entries: Record<string, T>) =>
+      Object.fromEntries(Object.entries(entries).filter(([key]) => !key.includes(completedMarker) && !key.includes(mineMarker)));
     set((state) => ({ lanes: keep(state.lanes), counts: keep(state.counts) }));
     pruneCoveredLiveChanges(get().lanes);
   },

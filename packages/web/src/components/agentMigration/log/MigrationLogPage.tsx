@@ -7,9 +7,9 @@ import {
   Badge, Button, ContextMenu, ContextMenuContent,
   ContextMenuItem, ContextMenuLabel, ContextMenuSeparator, ContextMenuTrigger, DescriptionDetails, DescriptionItem, DescriptionList,
   DescriptionTerm, Drawer, DrawerBody, DrawerContent, DrawerHeader, DrawerTitle, DropdownMenu, DropdownMenuContent, DropdownMenuItem,
-  DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger, EmptyState, EmptyStateActions, EmptyStateContent, EmptyStateDescription,
+  DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger, EmptyState, EmptyStateActions, EmptyStateContent,
   EmptyStateIcon, EmptyStateTitle, ListRow, ListRowBody, ListRowBottom, ListRowDescription, ListRowGroup, ListRowMeta, ListRowTitle,
-  ListRowTop, Popover, PopoverContent, ScrollArea, SegmentedControl, SegmentedControlItem, SegmentedControlLabel, Skeleton, toast,
+  ListRowTop, Popover, PopoverContent, ScrollArea, SegmentedControl, SegmentedControlItem, SegmentedControlLabel, Skeleton, toast, useOverflowEdges,
 } from "@botiverse/raft-ui";
 import type { PopoverProps } from "@botiverse/raft-ui";
 import { FilterChip, FilterChipLabel, FilterChipRemove } from "@botiverse/raft-ui/wip";
@@ -34,7 +34,7 @@ import { MigrationLogSearch, MigrationLogTable } from "./MigrationLogTable";
 import { OutcomeBadge } from "./OutcomeBadge";
 import { ProfileNameLink } from "./ProfileNameLink";
 import { ListFilter, OutcomeFilter, TimeFilter } from "./MigrationLogFilters";
-import { FADE_MASK, useCoarsePointer, useIsDesktop, useScrollOverflow, useWindowWidth } from "./viewport";
+import { useCoarsePointer, useIsDesktop, useWindowWidth } from "./viewport";
 import { useShortcutLayer } from "../../../features/shortcuts/useShortcutLayer";
 
 type Point = { x: number; y: number };
@@ -111,6 +111,7 @@ export function MigrationLogPage() {
     try {
       setData((await api.get<AgentMigrationLogResponse>("/agent-migrations/log")).data);
     } catch (err) {
+      // refusal-ok: status only: a 403 is the log not this viewer's to read.
       setFailed(isAxiosError(err) && err.response?.status === 403 ? "forbidden" : "error");
     }
   }, []);
@@ -283,12 +284,11 @@ export function MigrationLogPage() {
     agentName(e.agentId), e.sourceMachineName, e.targetMachineName,
     ...[nodeById.get(e.sourceMachineId), nodeById.get(targetNode(e))].flatMap((n) => (n ? [n.code, nodeName(n)] : [])),
   ]) : shown), [logView, shown, searchQuery, agentName, nodeById, nodeName]);
-  const filterRow = useScrollOverflow(!desktop, JSON.stringify(filters) + logView);
+  // As before, a vertical wheel scrolls the log, not the sticky filter row.
+  const filterRow = useOverflowEdges<HTMLDivElement>({ enabled: !desktop, wheel: false });
   // Nothing drawn, though there are moves: canceled ones aren't drawn (only successes and failures are).
   const nothingDrawn = shown.length > 0 && cells.length === 0;
   const skeletonStyle = useMemo(() => ({ width: chartSize, height: chartSize }), [chartSize]);
-  const filterMask = FADE_MASK[filterRow.overflow];
-  const filterMaskStyle = useMemo(() => ({ maskImage: filterMask, WebkitMaskImage: filterMask }), [filterMask]);
   const filterControls = (
     <>
       {logView === "table" ? <MigrationLogSearch value={query} onChange={setQuery} onClear={clearSearch} inputRef={searchRef} className={desktop ? "w-64" : "w-48 shrink-0"} /> : null}
@@ -344,16 +344,14 @@ export function MigrationLogPage() {
         </div>
       ) : (
         <ScrollArea
-          ref={filterRow.ref}
+          ref={filterRow}
           orientation="horizontal"
           overscroll="contain"
           size="small"
           trigger="scroll"
           tabIndex={-1}
-          className="sticky top-0 z-chrome bg-layer-canvas"
+          className="sticky top-0 z-chrome bg-layer-canvas mask-fade-x"
           contentClassName="flex items-center gap-2 px-4 py-2"
-          data-overflow={filterRow.overflow}
-          style={filterMaskStyle}
           data-testid="migration-log-filters"
         >
           {filterControls}
@@ -395,12 +393,12 @@ export function MigrationLogPage() {
           ) : !entries.length ? (
             <EmptyState className="py-16">
               <EmptyStateIcon><Repeat aria-hidden /></EmptyStateIcon>
-              <EmptyStateContent><EmptyStateTitle>{t({ id: "agent.migrationLog.empty.noneTitle" })}</EmptyStateTitle><EmptyStateDescription>{t({ id: "agent.migrationLog.empty.noneBody" })}</EmptyStateDescription></EmptyStateContent>
+              <EmptyStateContent><EmptyStateTitle>{t({ id: "agent.migrationLog.empty.noneTitle" })}</EmptyStateTitle></EmptyStateContent>
             </EmptyState>
           ) : !shown.length ? (
             <EmptyState className="py-16">
               <EmptyStateIcon><SearchX aria-hidden /></EmptyStateIcon>
-              <EmptyStateContent><EmptyStateTitle>{t({ id: "agent.migrationLog.empty.filteredTitle" })}</EmptyStateTitle><EmptyStateDescription>{t({ id: "agent.migrationLog.empty.filteredBody" })}</EmptyStateDescription></EmptyStateContent>
+              <EmptyStateContent><EmptyStateTitle>{t({ id: "agent.migrationLog.empty.filteredTitle" })}</EmptyStateTitle></EmptyStateContent>
               <EmptyStateActions><Button variant="outline" size="md" onClick={clearFilters}>{t({ id: "agent.migrationLog.filter.clearAll" })}</Button></EmptyStateActions>
             </EmptyState>
           ) : logView === "table" ? (
@@ -438,7 +436,7 @@ export function MigrationLogPage() {
                     />
                   </ContextMenuTrigger>
                   {menuTarget ? (
-                    <ContextMenuContent className="w-60">
+                    <ContextMenuContent className="min-w-60">
                       <TargetMenu target={menuTarget} act={act} Item={ContextMenuItem} Label={ContextMenuLabel} Separator={ContextMenuSeparator} />
                     </ContextMenuContent>
                   ) : null}
@@ -446,7 +444,7 @@ export function MigrationLogPage() {
                 {/* Press and hold, or the ContextMenu key: the same items as right-click and ⋯, at the finger or the item. */}
                 <DropdownMenu open={Boolean(actions)} onOpenChange={closeActions}>
                   {actions && actionsAnchor ? (
-                    <DropdownMenuContent anchor={actionsAnchor} align="start" side="bottom" className="w-60" data-testid="migration-log-actions-menu">
+                    <DropdownMenuContent anchor={actionsAnchor} align="start" side="bottom" className="min-w-60" data-testid="migration-log-actions-menu">
                       <TargetMenu target={actions.target} act={act} Item={DropdownMenuItem} Label={DropdownMenuLabel} Separator={DropdownMenuSeparator} />
                     </DropdownMenuContent>
                   ) : null}
@@ -653,7 +651,7 @@ function TargetMoreMenu({ target, act, side, autoFocus = false }: { target: Chor
   return (
     <DropdownMenu>
       <DropdownMenuTrigger render={trigger} />
-      <DropdownMenuContent align="end" side={side} className="w-60">
+      <DropdownMenuContent align="end" side={side} className="min-w-60">
         <TargetMenu target={target} act={act} Item={DropdownMenuItem} Label={DropdownMenuLabel} Separator={DropdownMenuSeparator} />
       </DropdownMenuContent>
     </DropdownMenu>
@@ -814,7 +812,7 @@ function Side({ filters, shown, single, nodeById, agentName, agentLink, avatarOf
                     : t({ id: "agent.migrationLog.fmt.route" }, { from: nodeById.get(e.sourceMachineId)?.code, to: nodeById.get(targetNode(e))?.code }), e, personLink)}
                 </ListRowDescription>
                 {/* Under "Failed moves" every row is a failure, so the tag only shows in mixed lists. */}
-                {failures.length ? null : <OutcomeBadge outcome={e.outcome} />}
+                {failures.length ? null : <OutcomeBadge outcome={e.outcome} cannotRespond={e.cannotRespond} />}
               </ListRowBottom>
             </ListRowBody>
           </ListRow>
@@ -855,7 +853,7 @@ function SelectedAgentRow({ id, shown, nodeById, agentName, agentLink, avatarOf,
           <ListRowBottom><ListRowDescription wrap><Chain single={journey(shown, id)} nodeById={nodeById} /></ListRowDescription></ListRowBottom>
         </ListRowBody>
       </ContextMenuTrigger>
-      <ContextMenuContent className="w-56">
+      <ContextMenuContent className="min-w-56">
         <ContextMenuLabel>{agentName(id)}</ContextMenuLabel>
         <ContextMenuItem onClick={onlyAgent}><ListFilterIcon />{t({ id: "agent.migrationLog.menu.onlyAgent" }, { name: agentName(id) })}</ContextMenuItem>
         <ContextMenuItem onClick={removeAgent}><UserMinus />{t({ id: "agent.migrationLog.menu.removeAgent" })}</ContextMenuItem>

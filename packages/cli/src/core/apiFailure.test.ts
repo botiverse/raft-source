@@ -91,19 +91,19 @@ test("upstream_http_response without a numeric upstream status still names the d
 test("an explicit caller or upstream next action still wins over the default", () => {
   const upstream = apiFailureError(
     { ...proxyFailure({ failureClass: "upstream_http_response", upstreamStatus: 503 }), suggestedNextAction: "Retry after the server reports healthy." },
-    "X",
+    undefined,
   );
   assert.equal(upstream.suggestedNextAction, "Retry after the server reports healthy.");
   const caller = apiFailureError(
     proxyFailure({ failureClass: "upstream_http_response", upstreamStatus: 503 }),
-    "X",
+    undefined,
     { suggestedNextAction: "Caller-specific guidance." },
   );
   assert.equal(caller.suggestedNextAction, "Caller-specific guidance.");
 });
 
 test("non-proxy 5xx gets no default next action", () => {
-  const err = apiFailureError({ status: 502, error: "bad gateway", errorCode: null, suggestedNextAction: null, proxy: null }, "X");
+  const err = apiFailureError({ status: 502, error: "bad gateway", errorCode: null, suggestedNextAction: null, proxy: null }, undefined);
   assert.equal(err.code, "SERVER_5XX");
   assert.equal(err.suggestedNextAction, undefined);
 });

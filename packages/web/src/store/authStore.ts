@@ -1,6 +1,7 @@
 import { assertAccountLinkCompleted } from "../utils/pendingAccountLink";
 import { afterFirstScreen } from "../boot/deferredUi";
 import { markBootMilestone, markBootTokenRefreshedFirst } from "../boot/bootTiming";
+import { consumeCompletedBootRefresh, readAlreadyRotatedBootTokens } from "../boot/bootRefresh";
 import type { PendingAccountLink } from "../utils/pendingAccountLink";
 import type { DescriptionLinkWarning, StoredComposerSendKey, StoredShortcutOverrides } from "@botiverse/raft-shared";
 import { create } from "zustand";
@@ -12,7 +13,6 @@ import {
   shouldKeepSessionAfterLoadUserFailure,
   shouldLogoutAfterRefreshFailure,
   shouldLogoutAfterPostRefreshLoadUserFailure,
-  shouldRetryLoadUserAfterError,
   isUnreachableFailure, noteStoredSessionRejected,
 } from "../utils/authSessionPolicy";
 import type { RefreshTrigger } from "../utils/authSessionPolicy";
@@ -30,15 +30,17 @@ import {
 import { clearSlockdevManualLogout, markSlockdevManualLogout } from "../utils/devMode";
 import { useServerStore } from "./serverStore";
 import { isAccountDeletionPending, isAccountDeletionPendingError, markAccountDeletionPending } from "./accountDeletionPending";
+import { restoreRefusalOf } from "./restoreRefusal";
 import { markOnboardingProfileError } from "../utils/onboardingProfileError";
 import {
   deriveInitialAuthRestoreState,
   nextAuthRestoreState,
-  nextAuthRestoreStateAfterExternalTokenSync,
 } from "../utils/authRestoreMachine";
 import type { AuthRestoreState, AuthRestoreEvent } from "../utils/authRestoreMachine";
+import { bumpLoadUserEpoch, clearUnpurgedPersonId, installAuthCrossTabSync, readPreviousPersonId, reconcileIncomingAccountId, reconcileStoredTokens, startLoadUserEpoch } from "./authCrossTabSync";
 import { updateAuthRuntimeSnapshot } from "../utils/authSessionRuntime";
 import { emitHostEvent } from "../embed/hostBridge";
+import { notifyRootServerSignedOut } from "../host/serverViews";
 import {
   emitAuthTrace,
   emitAuthTraceAndFlush,
@@ -61,7 +63,6 @@ import { resetRwFreshness } from "./rwFreshness";
 import { resetActorResolve, setActorScopeUserIdGetter } from "./localTables/actorResolve";
 import { forgetLocalUser } from "./localTables/persistence";
 import { forgetDrafts } from "./draftStorage";
-import "./besideMemory"; // forgets what was open beside conversations with the drafts (onDraftsForgotten)
 import { forgetActionCardFormDrafts } from "./actionCardFormDrafts";
 import { sanitizeAppLocalReturnPath } from "@botiverse/raft-shared";
 import { readSecondFactorChallenge, startSecondFactorSignIn } from "../components/auth/secondFactorSignIn";
@@ -124,6 +125,8 @@ interface AuthState {
   restoreState: AuthRestoreState;
   /** The last failed restore got no answer (offline, a network error; isUnreachableFailure): store/offlineSession.ts. */
   restoreUnreachable: boolean;
+  /** The last failed restore's 403 sentence (store/restoreRefusal.ts): shown, session kept, no auto-retry; new tokens clear it. */
+  restoreRefusal: string | null;
 
   /**
    * Password sign-in. `"secondFactor"`: two-step verification is on for the
@@ -282,9 +285,13 @@ type AuthStoreGet = () => AuthState;
 
 /** A restore that failed transiently: the stored session is kept and retried (AppShell). */
 function restoreTransientFailure(get: AuthStoreGet, err: unknown): Partial<AuthState> {
+  if (get().restoreState === "authenticated" && get().user !== null) {
+    return { initialized: true, restoreUnreachable: false };
+  }
   return {
     initialized: true,
     restoreUnreachable: isUnreachableFailure(err),
+    restoreRefusal: restoreRefusalOf(err),
     restoreState: transitionRestore(get().restoreState, {
       type: "RESTORE_TRANSIENT_FAILURE",
       hasStoredSession: !!(get().accessToken && get().refreshToken),
@@ -303,7 +310,11 @@ function restoreTransientFailure(get: AuthStoreGet, err: unknown): Partial<AuthS
  */
 export function refreshExpiredTokenAtBoot(): Promise<boolean> {
   const { accessToken, refreshToken } = useAuthStore.getState();
-  if (!accessToken || !refreshToken || !isAccessTokenExpired(accessToken, Date.now())) return Promise.resolve(false);
+  if (!accessToken || !refreshToken) return Promise.resolve(false);
+  if (!isAccessTokenExpired(accessToken, Date.now())) {
+    if (consumeCompletedBootRefresh(refreshToken)) markBootTokenRefreshedFirst();
+    return Promise.resolve(false);
+  }
   markBootTokenRefreshedFirst();
   return useAuthStore.getState().refreshAccessToken("boot_expired").catch(() => false);
 }
@@ -312,6 +323,7 @@ export function refreshExpiredTokenAtBoot(): Promise<boolean> {
 // every restore transition it causes is attached to that span.
 async function restoreUserWithinLoadUserSpan(set: AuthStoreSet, get: AuthStoreGet): Promise<void> {
   emitAuthBootInitTraceOnce();
+  const isStale = startLoadUserEpoch(() => get().accessToken);
   const { accessToken } = get();
   if (!accessToken) {
     set({
@@ -323,9 +335,9 @@ async function restoreUserWithinLoadUserSpan(set: AuthStoreSet, get: AuthStoreGe
     });
     return;
   }
-  set({
-    restoreState: transitionRestore(get().restoreState, { type: "RESTORE_STARTED" }),
-  });
+  if (get().restoreState !== "authenticated" || get().user === null) {
+    set({ restoreState: transitionRestore(get().restoreState, { type: "RESTORE_STARTED" }) });
+  }
   // The access token lives 15 minutes, so most boots after a break hold an
   // expired one: /auth/me with it is a certain 401, then refresh, then a
   // retry (40% of prod boots, +1.4s p50). Refresh first instead. Any refresh
@@ -337,48 +349,56 @@ async function restoreUserWithinLoadUserSpan(set: AuthStoreSet, get: AuthStoreGe
     } catch {
       // Transient: the /auth/me path below retries as before.
     }
+    if (isStale()) return;
   }
   try {
     markBootMilestone("auth_sent");
     const { data } = await api.get("/auth/me");
+    if (isStale()) return;
     seedMessageBodyFontSizeFromProfile(data.preferredMessageBodyFontSize);
-    if (get().user?.id !== data.id) useAnnouncementStore.getState().reset();
+    reconcileIncomingAccountId(get(), data.id);
     set({
       user: data,
       initialized: true,
       restoreUnreachable: false,
+      restoreRefusal: null,
       restoreState: transitionRestore(get().restoreState, { type: "RESTORE_SUCCEEDED" }),
     });
     markBootMilestone("auth");
     // Boot: not needed for the first screen (boot/deferredUi).
     afterFirstScreen(() => reportBrowserTimezoneObservation(data));
   } catch (err: any) {
+    if (isStale()) return;
     const status = err?.response?.status as number | undefined;
     // Deletion scheduled: its page stands in for the shell, no refresh (store/accountDeletionPending.ts).
     if (isAccountDeletionPendingError(err)) return void set({ initialized: true });
-    // Non-auth failures should not force logout.
+    // Only a 401 can end the session. A 403 keeps it and shows its sentence
+    // (SSO_REQUIRED's while api/client.ts leaves for that Server's sign-in).
     if (shouldKeepSessionAfterLoadUserFailure(status)) return void set(restoreTransientFailure(get, err));
     noteStoredSessionRejected(); // Likely signed out: sign-in's code starts now (main.tsx), beside the refresh.
     // Token might be expired. Try refresh.
-    if (!shouldRetryLoadUserAfterError(status)) return void set(restoreTransientFailure(get, err));
 
     try {
       const refreshed = await get().refreshAccessToken("load_user");
+      if (isStale()) return;
       if (refreshed) {
         try {
           markBootMilestone("auth_sent");
           const { data } = await api.get("/auth/me");
+          if (isStale()) return;
           seedMessageBodyFontSizeFromProfile(data.preferredMessageBodyFontSize);
-          if (get().user?.id !== data.id) useAnnouncementStore.getState().reset();
+          reconcileIncomingAccountId(get(), data.id);
           set({
             user: data,
             initialized: true,
             restoreUnreachable: false,
+            restoreRefusal: null,
             restoreState: transitionRestore(get().restoreState, { type: "RESTORE_SUCCEEDED" }),
           });
           markBootMilestone("auth");
           afterFirstScreen(() => reportBrowserTimezoneObservation(data));
         } catch (meErr: any) {
+          if (isStale()) return;
           const meStatus = meErr?.response?.status as number | undefined;
           if (shouldLogoutAfterPostRefreshLoadUserFailure({
             status: meStatus,
@@ -397,6 +417,7 @@ async function restoreUserWithinLoadUserSpan(set: AuthStoreSet, get: AuthStoreGe
         get().logout("terminal_verdict");
       }
     } catch (refreshErr) {
+      if (isStale()) return;
       // Transient refresh failure. Keep session and let later calls retry.
       set(restoreTransientFailure(get, refreshErr));
     }
@@ -420,6 +441,7 @@ type PasswordSignInBody = { user: User; accessToken: string; refreshToken: strin
  */
 function applyPasswordSignIn(set: AuthStoreSet, get: AuthStoreGet, data: PasswordSignInBody, pendingLink?: PendingAccountLink): void {
   if (pendingLink) assertAccountLinkCompleted(data, pendingLink);
+  bumpLoadUserEpoch();
   // Signing in on purpose retires the "I logged out" suppression.
   clearSlockdevManualLogout();
   // Signed in to an existing account: a later sign-up in this tab is not the landing campaign's.
@@ -430,7 +452,7 @@ function applyPasswordSignIn(set: AuthStoreSet, get: AuthStoreGet, data: Passwor
   // account deletion): nothing to do, as the first 403 `account_deletion_pending` still shows the page (api/client.ts).
   if (data.accountDeletion?.status === "scheduled") markAccountDeletionPending(data.accountDeletion.scheduledFor);
   seedMessageBodyFontSizeFromProfile(data.user.preferredMessageBodyFontSize);
-  if (get().user?.id !== data.user.id) useAnnouncementStore.getState().reset();
+  reconcileIncomingAccountId(get(), data.user.id);
   set({
     user: data.user,
     accessToken: data.accessToken,
@@ -438,6 +460,7 @@ function applyPasswordSignIn(set: AuthStoreSet, get: AuthStoreGet, data: Passwor
     loading: false,
     initialized: true,
     restoreUnreachable: false,
+    restoreRefusal: null,
     restoreState: transitionRestore(get().restoreState, { type: "LOGIN_SUCCEEDED" }),
   });
   reportBrowserTimezoneObservation(data.user);
@@ -450,6 +473,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   loading: false,
   initialized: false,
   restoreUnreachable: false,
+  restoreRefusal: null,
   restoreState: deriveInitialAuthRestoreState(
     !!(localStorage.getItem("slock_access_token") && localStorage.getItem("slock_refresh_token")),
   ),
@@ -495,11 +519,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     set({ loading: true });
     try {
       const { data } = await api.post("/auth/register", { email, password, ...legalAcceptance, ...landingBody(returnTo), ...signupCampaignBody() });
+      bumpLoadUserEpoch();
       clearSignupCampaign();
       localStorage.setItem("slock_access_token", data.accessToken);
       localStorage.setItem("slock_refresh_token", data.refreshToken);
       seedMessageBodyFontSizeFromProfile(data.user.preferredMessageBodyFontSize);
-      if (get().user?.id !== data.user.id) useAnnouncementStore.getState().reset();
+      reconcileIncomingAccountId(get(), data.user.id);
       set({
         user: data.user,
         accessToken: data.accessToken,
@@ -549,6 +574,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   },
 
   logout: (trigger: LogoutTrigger = "explicit_user_logout") => {
+    bumpLoadUserEpoch();
+    const personToForget = readPreviousPersonId(signedInPersonId(get()));
     emitAuthTraceAndFlush("slock.auth.session_cleared", {
       clearSessionCaller: "logout",
       logoutTrigger: trigger,
@@ -571,7 +598,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     // see (→ a "server not found" page before it corrected itself) and, for someone who
     // has no servers at all, showed an empty "Choose server" screen instead of the
     // create-your-first-server step they had stopped on.
-    useServerStore.setState({ servers: [], current: null, loading: true });
+    useServerStore.getState().clearCurrent();
+    useServerStore.setState({ servers: [], current: null, loading: true, serverUnreadCounts: {} });
     // Stryker disable next-line all: logout wiring is pinned by a source contract; cache reset behavior is covered in serverFeatureFlags.test.ts.
     resetServerFeatureFlagsForSession();
     resetServerLabsSettingsForSession();
@@ -579,13 +607,15 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     resetActorResolve();
     useAnnouncementStore.getState().reset();
     // Their local tables too, in memory and on the device.
-    forgetLocalUser(signedInPersonId(get()));
+    forgetLocalUser(personToForget);
     // Their unsent composer drafts too, before the next person's composer can read them.
-    forgetDrafts(signedInPersonId(get()));
+    forgetDrafts(personToForget);
     // And their half-answered form sheets (question cards), kept in this tab.
     forgetActionCardFormDrafts();
+    clearUnpurgedPersonId(null);
     localStorage.removeItem("slock_access_token");
     localStorage.removeItem("slock_refresh_token");
+    authTokenSync.publishCleared();
     clearSignupCampaign(); // however they signed in: the next account in this tab is not their campaign link's
     // Task #164: the saved unread counts and Activity rows are this person's;
     // the next one to sign in on this browser must not see them.
@@ -598,8 +628,10 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       refreshToken: null,
       initialized: true,
       restoreUnreachable: false,
+      restoreRefusal: null,
       restoreState: transitionRestore(get().restoreState, { type: "LOGOUT" }),
     });
+    notifyRootServerSignedOut();
     // Signal a host-embedded WebView, if any, that the user COMPLETED logout.
     //
     // Gated to `explicit_user_logout` deliberately (@MingQi review r4 #1). Other
@@ -629,15 +661,11 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       loadUserSpan.end(restored ? "ok" : "error", { routeFamily: "bootstrap", hasStoredSession, restoreState });
     }
   },
-
-
   refreshAccessToken: async (trigger) => {
     try {
-      const tokens = await refreshTokensWithDedupe();
-      set({
-        accessToken: tokens.accessToken,
-        refreshToken: tokens.refreshToken,
-      });
+      const rotated = trigger === "boot_expired" ? readAlreadyRotatedBootTokens(get().refreshToken, (t) => isAccessTokenExpired(t, Date.now())) : null;
+      const tokens = rotated ?? await refreshTokensWithDedupe();
+      set({ accessToken: tokens.accessToken, refreshToken: tokens.refreshToken });
       return true;
     } catch (err: any) {
       const status = err?.response?.status as number | undefined;
@@ -654,16 +682,14 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   },
 
   setTokens: (accessToken, refreshToken) => {
-    if (accessTokenSubject(get().accessToken) !== accessTokenSubject(accessToken)) {
-      useAnnouncementStore.getState().reset();
-      // Another person in this tab: the previous one's half-written answers do not stay on the device.
-      forgetActionCardFormDrafts();
-    }
+    const knownSwitch = reconcileStoredTokens(get(), accessToken);
     localStorage.setItem("slock_access_token", accessToken);
     localStorage.setItem("slock_refresh_token", refreshToken);
     set({
+      ...(knownSwitch ? { user: null } : {}),
       accessToken,
       refreshToken,
+      restoreRefusal: null,
       restoreState: transitionRestore(get().restoreState, { type: "TOKENS_STORED" }),
     });
   },
@@ -753,33 +779,7 @@ setAuthTracePrincipalIdGetter(() => (
   accessTokenSubject(localStorage.getItem("slock_access_token")) ?? undefined
 ));
 
-authTokenSync.subscribe((tokens) => {
-  const current = useAuthStore.getState();
-  if (accessTokenSubject(current.accessToken) !== accessTokenSubject(tokens.accessToken)) {
-    useAnnouncementStore.getState().reset();
-    // Another person signed in on another tab: the previous one's local tables go.
-    forgetLocalUser(signedInPersonId(current));
-    forgetDrafts(signedInPersonId(current));
-    forgetActionCardFormDrafts();
-  }
-  useAuthStore.setState((state) => {
-    if (
-      state.accessToken === tokens.accessToken
-      && state.refreshToken === tokens.refreshToken
-    ) {
-      return state;
-    }
-    localStorage.setItem("slock_access_token", tokens.accessToken);
-    localStorage.setItem("slock_refresh_token", tokens.refreshToken);
-    updateSocketAuthFromStorage();
-    return {
-      ...state,
-      accessToken: tokens.accessToken,
-      refreshToken: tokens.refreshToken,
-      restoreState: nextAuthRestoreStateAfterExternalTokenSync(state.restoreState),
-    };
-  });
-});
+installAuthCrossTabSync(useAuthStore, signedInPersonId, transitionRestore);
 
 /**
  * Apply a native-host rotation without ever importing a refresh token into the

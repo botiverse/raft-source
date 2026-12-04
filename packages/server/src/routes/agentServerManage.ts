@@ -41,7 +41,7 @@ export async function assertAgentCanManageServerProfile(input: {
       reason: "capability_required",
       status_code: 403,
     });
-    return { ok: false, status: 403, refusal: await agentServerRoleRequiredBody({ serverId, agentId: actor.id, capabilities: ["editServerSettings"], action: "edit the server profile" }) };
+    return { ok: false, status: 403, refusal: await agentServerRoleRequiredBody({ serverId, agentId: actor.id, capabilities: ["editServerSettings"], action: "change this server's profile" }) };
   }
   return null;
 }
@@ -60,16 +60,16 @@ export async function updateServerProfileForAgent(input: {
   if (payload.name !== undefined) {
     if (typeof payload.name !== "string") {
       addTraceEvent("agent_server_profile.validation.failed", { reason: "invalid_name_type" });
-      return { ok: false, status: 400, refusal: { code: "server_name_invalid", error: "Name must be a string" } };
+      return { ok: false, status: 400, refusal: { code: "server_name_invalid", error: "The server's new name must be text." } };
     }
     const trimmed = payload.name.trim();
     if (!trimmed) {
       addTraceEvent("agent_server_profile.validation.failed", { reason: "empty_name" });
-      return { ok: false, status: 400, refusal: { code: "server_name_invalid", error: "Name is required" } };
+      return { ok: false, status: 400, refusal: { code: "server_name_invalid", error: "The server's new name can't be empty." } };
     }
     if (trimmed.length > 100) {
       addTraceEvent("agent_server_profile.validation.failed", { reason: "name_too_long" });
-      return { ok: false, status: 400, refusal: { code: "server_name_invalid", error: "Name must be 100 characters or fewer" } };
+      return { ok: false, status: 400, refusal: { code: "server_name_invalid", error: "The server's new name can be at most 100 characters." } };
     }
     updates.name = trimmed;
   }
@@ -77,14 +77,14 @@ export async function updateServerProfileForAgent(input: {
   if (payload.hideHumansFromMembers !== undefined) {
     if (typeof payload.hideHumansFromMembers !== "boolean") {
       addTraceEvent("agent_server_profile.validation.failed", { reason: "invalid_hide_humans_type" });
-      return { ok: false, status: 400, refusal: { code: "server_hide_humans_invalid", error: "hideHumansFromMembers must be a boolean" } };
+      return { ok: false, status: 400, refusal: { code: "server_hide_humans_invalid", error: "Raft couldn't read whether to hide the human directory from members. Send true or false." } };
     }
     updates.hideHumansFromMembers = payload.hideHumansFromMembers;
   }
 
   if (updates.name === undefined && updates.hideHumansFromMembers === undefined) {
     addTraceEvent("agent_server_profile.validation.failed", { reason: "empty_update" });
-    return { ok: false, status: 400, refusal: { code: "server_update_empty", error: "At least one field is required" } };
+    return { ok: false, status: 400, refusal: { code: "server_update_empty", error: "This request changes nothing on the server. Give it a new name, or say whether to hide the human directory from members." } };
   }
 
   const updated = await serverService.updateServerProfile(input.serverId, updates, {

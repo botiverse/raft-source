@@ -5,6 +5,7 @@ export type RaftOAuthScopeId =
   | "profile"
   | "email"
   | "agent:read"
+  | "agent_computer:read"
   | "app:read"
   | "identity"
   | "agent:event:write"
@@ -80,6 +81,12 @@ export const OAUTH_SCOPE_PRESENTATION: Record<RaftOAuthScopeId, OAuthScopePresen
     copyId: "oauth.scope.agentRead.copy",
     requiresResource: false,
   },
+  "agent_computer:read": {
+    scope: "agent_computer:read",
+    tier: "agent_directory",
+    copyId: "oauth.scope.agentComputerRead.copy",
+    requiresResource: false,
+  },
   "app:read": {
     scope: "app:read",
     tier: "app_directory",
@@ -128,6 +135,32 @@ export function normalizeVisibleOAuthScopes(scopes: readonly string[] | null | u
 export function normalizeDeclaredOAuthScopes(scopes: readonly string[] | null | undefined): RaftOAuthScopeId[] {
   const visible = normalizeVisibleOAuthScopes(scopes);
   return visible.length > 0 ? visible : [...DEFAULT_DECLARED_OAUTH_SCOPES];
+}
+
+/** The scopes the App editor has a control for (DeclaredScopesPicker rebuilds its value from these alone). */
+const EDITOR_CONTROLLED_SCOPES: ReadonlySet<string> = new Set<string>([
+  ...IDENTITY_OAUTH_SCOPES,
+  ...OPTIONAL_IDENTITY_OAUTH_SCOPES,
+  ...AGENT_DIRECTORY_OAUTH_SCOPES,
+  ...APP_DIRECTORY_OAUTH_SCOPES,
+  ...AGENT_INBOUND_OAUTH_SCOPES,
+]);
+
+/**
+ * The allowed scopes a save of the App editor sends: what the editor holds, plus each scope the App already had
+ * that the editor has no control for (`agent:voice`, `agent:action_request:write`, `agent_computer:read`: not public; any scope this web
+ * doesn't know yet). The editor shows those nowhere, so a save must never drop them (#proj-apps:#118). `original`
+ * null or empty (the defaults): nothing to keep.
+ */
+export function editorAllowedScopesToSave(edited: readonly string[], original: readonly string[] | null | undefined): string[] {
+  const result = [...edited];
+  const sent = new Set(edited);
+  for (const scope of original ?? []) {
+    if (EDITOR_CONTROLLED_SCOPES.has(scope) || sent.has(scope)) continue;
+    sent.add(scope);
+    result.push(scope);
+  }
+  return result;
 }
 
 export function hasAgentInboundOAuthScope(scopes: readonly string[]): boolean {

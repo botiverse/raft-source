@@ -16,7 +16,7 @@ import { fixturePasswordHash, tokenForHuman } from "../test/integration/credenti
 // runtime-account rule) see a report or may ask for one; anyone else gets
 // `not_visible` and the Computer is asked nothing. A refresh goes at most
 // once per Computer in 30 s (later ones get the stale answer, `refreshing`);
-// an older Computer is `unsupported`; the flag off is 404. A fake token in a
+// an older Computer is `unsupported`; the flag off answers as an unknown route. A fake token in a
 // report never comes back out.
 // RED proofs: answer the read before canSeeComputerRuntimeAccounts and the
 // bystander gets the report; drop tryClaimRefresh and the second refresh is
@@ -138,14 +138,23 @@ test("who sees it: the attacher, an owner and an admin; a member gets not_visibl
   assert.equal((await routes(app.baseUrl, server.id, randomUUID()).read(tokens.owner)).status, 404);
 });
 
-test("flag off: both routes are 404 computer_checks_disabled", async ({ app }) => {
+test("flag off: both routes answer as a path no route takes, before the Computer is looked up", async ({ app }) => {
   const { server, machine, tokens } = await seedComputer("cc-off");
   const fake = fakeOrchestrator({ enabled: false });
   app.app.set("agentOrchestrator", fake.orchestrator);
-  const api = routes(app.baseUrl, server.id, machine.id);
-  for (const res of [await api.read(tokens.attacher), await api.refresh(tokens.attacher)]) {
-    assert.equal(res.status, 404);
-    assert.equal(((await res.json()) as { code: string }).code, "computer_checks_disabled");
+  const headers = { Authorization: `Bearer ${tokens.attacher}`, "X-Server-Id": server.id, "Content-Type": "application/json" };
+  const answer = async (path: string, init: RequestInit = {}) => {
+    const res = await fetch(`${app.baseUrl}${path}`, { ...init, headers });
+    const { path: ownPath, ...body } = (await res.json()) as Record<string, unknown>;
+    assert.equal(ownPath, path);
+    return { status: res.status, cacheControl: res.headers.get("cache-control"), body };
+  };
+  for (const machineId of [machine.id, randomUUID()]) {
+    const base = `/api/servers/${server.id}/machines/${machineId}`;
+    const unknown = await answer(`${base}/no-such-route`);
+    assert.equal(unknown.status, 404);
+    assert.deepEqual(await answer(`${base}/computer-checks`), unknown);
+    assert.deepEqual(await answer(`${base}/computer-checks/refresh`, { method: "POST", body: "{}" }), await answer(`${base}/no-such-route`, { method: "POST", body: "{}" }));
   }
   assert.deepEqual(fake.refreshes, []);
 });

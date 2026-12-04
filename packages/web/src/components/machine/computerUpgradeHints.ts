@@ -1,5 +1,5 @@
 import { compareComputerVersions, isComputerSemver } from "@botiverse/raft-shared";
-import type { ComputerUpgradeUnitFailureHint } from "@botiverse/raft-shared";
+import type { ComputerUpgradeDiskFull, ComputerUpgradeUnitFailureHint } from "@botiverse/raft-shared";
 import type { MachineUpgradeRequest } from "../../store/machineStore";
 
 /**
@@ -23,6 +23,8 @@ export interface ComputerUpgradeHints {
   upgradeFailureHint: ComputerUpgradeUnitFailureHint | null;
   /** Recommend the install command (the repair) over the offered one-click Upgrade, which stays. */
   recommendRepair: boolean;
+  /** The last web upgrade ran out of disk space (#140): say so instead of the generic failure, no install command. Absent otherwise. */
+  diskFull?: ComputerUpgradeDiskFull;
 }
 
 /**
@@ -42,12 +44,13 @@ export function computerUpgradeHints(input: {
 }): ComputerUpgradeHints {
   if (!input.oneClick) return { upgradeFailureHint: null, recommendRepair: false };
   const request = input.upgradeRequest;
-  const failureHint = request
+  const stillTrue = Boolean(request
     && request.state === "failed"
     && upgradeRequestOutcomeStillTrue(request, input.computerVersion)
-    && (request.observedVersion === null || request.observedVersion === input.computerVersion)
-    ? request.failureHint ?? null
-    : null;
+    && (request.observedVersion === null || request.observedVersion === input.computerVersion));
+  // Freeing space is the way past it; the install command would fail the same way.
+  if (stillTrue && request?.diskFull) return { upgradeFailureHint: null, recommendRepair: false, diskFull: request.diskFull };
+  const failureHint = stillTrue ? request?.failureHint ?? null : null;
   if (!failureHint) return { upgradeFailureHint: null, recommendRepair: input.installerRepairHint };
   switch (failureHint.reason) {
     case "earlier_recovery_pending":

@@ -12,7 +12,7 @@ import { randomUUID } from "node:crypto";
 import { and, asc, eq } from "drizzle-orm";
 import { artifactWebPaths, asArtifactCommentId, asArtifactId, type AgentMessage, type ArtifactAgentAppEvent, type ArtifactId } from "@botiverse/raft-shared";
 import { getDb } from "../../db/index";
-import { objectEventRecipients, objectEvents, objectInboxStates, thirdPartyAgentEvents } from "../../db/schema";
+import { agents, objectEventRecipients, objectEvents, objectInboxStates, thirdPartyAgentEvents } from "../../db/schema";
 import { accessTokenForTest } from "../../test/integration/credentials";
 import { createAgent } from "../../services/agentService";
 import { AGENT_API_KEY_HMAC_SECRET_ENV, mintAgentCredential } from "../../services/agentCredentialService";
@@ -75,7 +75,7 @@ async function seedWorld(seed: ReturnType<typeof createSeed>, app: App) {
   assert.equal(published.status, 201, JSON.stringify(published.body));
   const as = async (userId: string) => ({ token: await accessTokenForTest(userId), serverId: server.id });
   return {
-    owner, reader, manager, agentA, agentB, agentC, keys, delivered,
+    server, owner, reader, manager, priv, agentA, agentB, agentC, keys, delivered,
     site: asArtifactId(published.body.artifact.id as string),
     who: { owner: await as(owner.id), reader: await as(reader.id), manager: await as(manager.id) },
   };
@@ -323,24 +323,52 @@ test("a person's thread: resolving it records comment_resolved for them and ping
   }
 });
 
-test("the person who manages an agent author resolves and reopens as its author would; one who manages a different agent is refused", async ({ app, seed }) => {
+test("a personal assistant's owner resolves and reopens on its Artifact; an ordinary agent's creator and another member are refused", async ({ app, seed }) => {
   const world = await seedWorld(seed, app);
-  const thread = await threadByB(app, world);
-  // The reader made C, not A (the Artifact's author): neither the thread's author, nor A's manager.
-  const other = await webResolve(app, world.who.reader, world.site, thread);
+  const plainThread = await threadByB(app, world);
+  // Plain agent A was created by `manager` (no assistantOwnerUserId): `manager` does NOT manage A's Artifact.
+  assert.equal((await webResolve(app, world.who.manager, world.site, plainThread)).status, 403);
+  assert.equal((await webResolve(app, world.who.reader, world.site, plainThread)).status, 403);
+
+  // Personal assistant of `manager` (created by `reader`): `manager` resolves and reopens in a public channel; `reader` is refused.
+  const pub = await createChannel(world.server.id, `rs-pub-${label()}`);
+  for (const human of [world.manager, world.reader]) await addHuman(pub.id, human.id);
+  await addAgent(pub.id, world.agentB.id);
+  const assistant = await createAgent(world.server.id, `rs-pa-${label()}`, { runtime: "claude", model: "sonnet", creatorType: "user", creatorId: world.reader.id });
+  await getDb().update(agents).set({ assistantOwnerUserId: world.manager.id }).where(eq(agents.id, assistant.id));
+  const { createPublishOperations } = await import("./publish");
+  const { asArtifactId, asServerId } = await import("@botiverse/raft-shared");
+  const paPub = await createPublishOperations().publish(
+    { agentId: assistant.id, serverId: asServerId(world.server.id) },
+    { target: `#${pub.name}`, title: "PA Site", files: [{ path: "index.html", content: "<h1>pa</h1>" }, { path: "a.html", content: "a1" }] },
+    {
+      queue: async () => ({ eventId: randomUUID(), created: true }),
+      push: async () => {},
+      withdraw: async () => {},
+      withdrawUnread: async () => ({ withdrawn: 0, pushEventId: null }),
+      queueInboxOnly: async () => [],
+    },
+  );
+  assert.equal(paPub.kind, "json");
+  const paSite = asArtifactId((paPub.body as { artifact: { id: string } }).artifact.id);
+  const posted = await comment(app, world.keys.b, paSite, { body: "Put states side by side.", path: "a.html" });
+  assert.equal(posted.status, 201);
+  const thread = posted.body.comment.id as string;
+  world.delivered.length = 0;
+
+  const other = await webResolve(app, world.who.reader, paSite, thread);
   assert.equal(other.status, 403, JSON.stringify(other.body));
   assert.ok(other.body.error.includes("or whoever manages it, when it's an agent"), other.body.error);
-  assert.equal((await webReopen(app, world.who.reader, world.site, thread)).status, 403);
-  // The manager made A.
-  const resolved = await webResolve(app, world.who.manager, world.site, thread);
+  assert.equal((await webReopen(app, world.who.reader, paSite, thread)).status, 403);
+
+  const resolved = await webResolve(app, world.who.manager, paSite, thread);
   assert.equal(resolved.status, 200, JSON.stringify(resolved.body));
   assert.equal(resolved.body.changed, true);
   assert.equal(resolved.body.comment.resolvedBy.id, world.manager.id);
   assert.equal((await resolvesQueuedTo(world.agentB.id))[0]?.event.reason, "your_comment_resolved", "the thread's author is told");
   assert.deepEqual(noticesTo(world, world.agentB.id), [], "queued, never pushed");
-  const reopened = await webReopen(app, world.who.manager, world.site, thread);
+  const reopened = await webReopen(app, world.who.manager, paSite, thread);
   assert.equal(reopened.status, 200, JSON.stringify(reopened.body));
   assert.equal(reopened.body.comment.resolvedAt, null);
-  // Still refused for the reader after it changed hands.
-  assert.equal((await webResolve(app, world.who.reader, world.site, thread)).status, 403);
+  assert.equal((await webResolve(app, world.who.reader, paSite, thread)).status, 403);
 });

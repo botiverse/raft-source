@@ -163,6 +163,28 @@ export function userCanActOnAgentResource(
 }
 
 /**
+ * Who a person acts as on an agent's access to an App (#proj-apps:#102):
+ * `admin` with manageExternalAuth (a server owner or admin), else `creator`
+ * when they may still manage this agent's App access as its creator or a
+ * personal assistant's owner (userCanActOnAgentResource); null when they may
+ * not. A creator does not reopen what an owner or admin turned off.
+ *
+ * The one authorization for an agent's switch (the PUT, approve, deny, revoke
+ * routes' agentAccessAuthority) and for the switches an App's `agentAccess`
+ * says the viewer may flip (`switchableAgentIds`), so the two cannot differ.
+ */
+export function agentAppAccessActingAs(
+  callerRole: ServerRole | null | undefined,
+  userId: string,
+  agent: AgentResourceAuthoritySubject,
+): "admin" | "creator" | null {
+  // No role here (removed, or never a member): nothing, even for an agent they created.
+  if (!callerRole) return null;
+  if (!userCanActOnAgentResource(callerRole, userId, agent, "manageExternalAuth")) return null;
+  return hasServerCapability(callerRole, "manageExternalAuth") ? "admin" : "creator";
+}
+
+/**
  * Default-deny visibility rule for everything beyond an agent's public Profile
  * tab: only the agent's human creator and users whose current server role has
  * `editAgents` (owner / admin) may see its private surfaces (workspace,
@@ -305,4 +327,36 @@ export async function canHumanOperateAgentReadState(
 ): Promise<ReadStateDelegationDecision> {
   const callerServerRole = await getActorServerRoleInServer(serverId, "user", userId);
   return decideReadStateDelegation({ callerServerRole, userId, agent });
+}
+
+/**
+ * Worker v1 step 2 (Warden, Tenny; #wg-rbac): who may change which runtimes
+ * Workers may use on a Computer (`computer_settings.workerRuntimes`).
+ *
+ * - An agent credential: never (`forbidden`): a person's decision.
+ * - Not a member of the Computer's server, or a member who may not see its
+ *   Computers (no `viewMachines`: a Guest): `not_visible`, answered as a
+ *   missing Computer, with no existence signal.
+ * - An owned Computer (its Owner still a member of the server): the Owner,
+ *   and the server's owners and admins.
+ * - A Public Computer (no Owner, or one who is no longer a member): any
+ *   human member who may see it (never a Guest).
+ *
+ * The connector (who attached it) has no right of its own here. The caller
+ * reads `actorRole` and `owner` inside the write's transaction, the member
+ * rows locked before the machine row.
+ */
+export type WorkerRuntimesChangeDecision = "allowed" | "not_visible" | "forbidden";
+
+export function decideWorkerRuntimesChange(input: {
+  actorType: ActorContextType;
+  actorUserId: string;
+  actorRole: ServerRole | null | undefined;
+  /** The Computer's Owner while still a member of its server; null: Public. */
+  ownerUserId: string | null;
+}): WorkerRuntimesChangeDecision {
+  if (input.actorType !== "user") return "forbidden";
+  if (!input.actorRole || !hasServerCapability(input.actorRole, "viewMachines") || isGuestRole(input.actorRole)) return "not_visible";
+  if (input.ownerUserId === null) return "allowed";
+  return input.ownerUserId === input.actorUserId || isAdminOrOwner(input.actorRole) ? "allowed" : "forbidden";
 }

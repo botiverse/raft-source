@@ -6,7 +6,7 @@
 import type { Request } from "express";
 import { asServerId, type PaywallGate, type PaywallLimitSide } from "@botiverse/raft-shared";
 import type { AppPaywallHit } from "../platform/apps";
-import { AttributedJointChannelLimitError, ExternalChannelLimitError } from "../services/externalChannelLimitService";
+import { ExternalChannelLimitError } from "../services/externalChannelLimitService";
 import { getServerPlan } from "../services/planService";
 import { getProductEventSink } from "../services/productEventIngest";
 import { recordPaywallHit, type PaywallHitUsage } from "../services/serverProductEvents";
@@ -59,8 +59,7 @@ export function noteAppPaywallHit(req: Request, hit: AppPaywallHit | undefined, 
 /**
  * The paywall a limit refusal that names whose limit it is stands for, and
  * the server it is counted for: the Free plan's one external channel
- * (`free_external_limit`), or a joint's Free-server cap refusing an external
- * invite's connection. Null for a refusal that is no plan's (a full channel),
+ * (`free_external_limit`). Null for a refusal that is no plan's (a full channel),
  * for one that names no server (a connecting server not created yet) and for
  * anything else. A joint's hosting limits are not counted from here (the
  * host's own routes do, sendJointLimitError).
@@ -68,9 +67,6 @@ export function noteAppPaywallHit(req: Request, hit: AppPaywallHit | undefined, 
 function limitRefusalPaywall(err: unknown): { gate: PaywallGate; serverId: string; limitSide?: PaywallLimitSide } | null {
   if (err instanceof ExternalChannelLimitError) {
     return err.code === "free_external_limit" ? { gate: "external_channel_free_limit", serverId: err.limitServerId, limitSide: err.limitSide } : null;
-  }
-  if (err instanceof AttributedJointChannelLimitError && err.code === "joint_free_server_limit" && err.limitServerId) {
-    return { gate: "joint_channel_free_cap", serverId: err.limitServerId };
   }
   return null;
 }

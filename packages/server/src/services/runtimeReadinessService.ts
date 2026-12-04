@@ -24,13 +24,18 @@
 
 import { openAgentRowSecretsIsolated } from "./agentSecretCrypto";
 import {
+  DAEMON_CAPABILITY_RUNTIME_PI_SDK,
   agentReadinessChain,
   composeReadiness,
   composeReadinessAttention,
+  isModelOfferedInClosedCatalog,
   trimReadinessAttentionForViewer,
+  type AgentActivity,
+  type MachineRuntimeModelCatalog,
   type ReadinessAttention,
   readinessLoginKey,
   runtimeAuthRuntimeFor,
+  runtimeHasClosedModelCatalog,
   runtimeReadinessChain,
   sameReadinessResource,
   sharedCredentialsAuthRuntime,
@@ -43,10 +48,12 @@ import {
 } from "@botiverse/raft-shared";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { getDb, type DatabaseExecutor } from "../db/index";
-import { agents, computerOutageOccurrences, computerReadinessReports, computers, computerUpgradeRequests, machines, serverMembers, users } from "../db/schema";
+import { agentConfigChangeEvents, agents, computerOutageOccurrences, computerReadinessReports, computers, computerUpgradeRequests, machines, serverMembers, users } from "../db/schema";
 import { mapWithConcurrency } from "../lib/mapWithConcurrency";
 import { computerOutageIsOpen } from "./computerOutageNotificationService";
 import { agentFindableBy, type AgentFinder } from "./agentMemberListPolicy";
+import { machineRuntimeModelCatalogService } from "./machineRuntimeModelCatalogService";
+import { effectiveMachineRuntimesForServer } from "./machineRuntimeAvailability";
 
 // ── Server facts ──
 
@@ -80,6 +87,12 @@ export interface ComputerServerFactInput {
    * that never reports detection is unknown, never missing (Archer #5).
    */
   confirmedRuntimes: readonly string[] | null;
+  /**
+   * Latest model lists reported by the Computer per runtime
+   * (`MachineRuntimeModelCatalogService`). Absent or empty for a runtime means
+   * unknown, never unavailable.
+   */
+  modelCatalog?: MachineRuntimeModelCatalog | null;
 }
 
 /** A planned restart that has not come back this long after the last heartbeat is offline. */
@@ -122,7 +135,105 @@ export function serverFactsForComputer(input: ComputerServerFactInput, neededRun
 
 // ── Composition ──
 
-export type ReadinessAgentInput = RuntimeConfigHydrationInput & { id: string; runtime: string };
+export type ReadinessAgentInput = RuntimeConfigHydrationInput & {
+  id: string;
+  runtime: string;
+  /**
+   * When this agent's model/runtime config was last set (latest
+   * `agent_config_change_events.changed_at`, else `agents.created_at`);
+   * never `agents.updated_at` (which changes on every status write).
+   * Absent = unknown for the stale-catalog guard.
+   */
+  modelSetAt?: Date | string | null;
+};
+
+/** True when an agent currently has a live warm session (not cold/offline/errored). */
+export function isLiveSessionActivity(activity: AgentActivity | null | undefined): boolean {
+  return activity === "online" || activity === "working" || activity === "thinking";
+}
+
+function parseTimestampMs(value: Date | string | null | undefined): number | null {
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  if (typeof value === "string" && value.length > 0) {
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  return null;
+}
+
+/**
+ * Latest config-change timestamp (`runtime` / `model` / `reasoningEffort`) per
+ * agent from `agent_config_change_events`. Callers fall back to `agents.createdAt`
+ * for agents with no recorded change event (e.g. created before the table existed).
+ */
+export async function loadAgentModelSetAt(
+  agentIds: readonly string[],
+  executor: DatabaseExecutor = getDb(),
+): Promise<Map<string, Date>> {
+  const byAgent = new Map<string, Date>();
+  const uniqueIds = [...new Set(agentIds)];
+  if (uniqueIds.length === 0) return byAgent;
+  const rows = await executor.select({
+    agentId: agentConfigChangeEvents.agentId,
+    changedAt: sql<Date | string | null>`max(${agentConfigChangeEvents.changedAt})`,
+  })
+    .from(agentConfigChangeEvents)
+    .where(inArray(agentConfigChangeEvents.agentId, uniqueIds))
+    .groupBy(agentConfigChangeEvents.agentId);
+  for (const row of rows) {
+    const ms = parseTimestampMs(row.changedAt);
+    if (ms !== null) byAgent.set(row.agentId, new Date(ms));
+  }
+  return byAgent;
+}
+
+/**
+ * #proj-runtime:#121: derive a `model_unavailable` readiness fact when an
+ * online Computer's fresh reported catalog for a strict closed-catalog runtime
+ * no longer offers the agent's explicit configured model.
+ *
+ * Five strict guards (zero false positives):
+ * 1. Computer is online.
+ * 2. Runtime declares `closedModelCatalog: true` in `RUNTIMES`.
+ * 3. Agent has an explicit model (non-empty, not "default" / "auto").
+ * 4. Computer has a non-empty reported catalog slice for that runtime with a
+ *    parseable `updatedAt` strictly newer than the agent's `modelSetAt` (a stale
+ *    catalog never blocks a newer model choice, and status writes never clear it).
+ * 5. The configured model matches no listed catalog entry (`id === model` or
+ *    effort-suffixed `model.startsWith(id + "-")`).
+ *
+ * While a warm session is live, emits `advisory` so a working agent does not
+ * read as broken; when no session is running, emits `blocked`.
+ */
+export function agentModelUnavailableFact(
+  agent: ReadinessAgentInput,
+  computer: Pick<ComputerServerFactInput, "online" | "modelCatalog">,
+  options?: { hasLiveSession?: boolean },
+): ReadinessFact | null {
+  if (!computer.online) return null;
+  if (!runtimeHasClosedModelCatalog(agent.runtime)) return null;
+  const model = typeof agent.model === "string" ? agent.model.trim() : "";
+  if (!model || model === "default" || model === "auto") return null;
+  const slice = computer.modelCatalog?.runtimes?.[agent.runtime];
+  if (!slice || slice.models.length === 0) return null;
+  const catalogUpdatedAtMs = parseTimestampMs(slice.updatedAt);
+  const modelSetAtMs = parseTimestampMs(agent.modelSetAt);
+  if (catalogUpdatedAtMs === null || modelSetAtMs === null || catalogUpdatedAtMs <= modelSetAtMs) {
+    return null;
+  }
+  const offeredIds = slice.models.map((entry) => entry.id);
+  if (isModelOfferedInClosedCatalog(model, offeredIds)) return null;
+  return {
+    resource: { kind: "model", key: agentLoginKey(agent), model },
+    code: "model_unavailable",
+    behaviour: options?.hasLiveSession ? "advisory" : "blocked",
+    since: catalogUpdatedAtMs,
+    params: { model },
+  };
+}
 
 /** The login an agent depends on: its Computer's machine login for its runtime, else its own (the daemon's rule). */
 export function agentLoginKey(agent: ReadinessAgentInput): string {
@@ -332,7 +443,12 @@ export interface ComputerReadinessInputs {
  */
 export async function loadComputerReadinessInputs(
   machineIds: readonly string[],
-  orchestrator: { getMachineStatus(machineId: string): Promise<"online" | "offline">; getMachineRuntimeDetection(machineId: string): Promise<{ status: string } | null>; isMachineAgentWorkHeld(machineId: string): Promise<boolean> },
+  orchestrator: {
+    getMachineStatus(machineId: string): Promise<"online" | "offline">;
+    getMachineRuntimeDetection(machineId: string): Promise<{ status: string } | null>;
+    isMachineAgentWorkHeld(machineId: string): Promise<boolean>;
+    machineCapabilityIfKnown?(machineId: string, capability: string): Promise<boolean | null>;
+  },
   versionHeld?: ReadonlySet<string>,
   executor: DatabaseExecutor = getDb(),
 ): Promise<Map<string, ComputerReadinessInputs>> {
@@ -379,11 +495,18 @@ export async function loadComputerReadinessInputs(
   const managed = new Set(managedRows.map((row) => row.machineId));
   const outages = new Map(outageRows.map((row) => [row.machineId, { state: row.state as "pending" | "notified", sinceMs: row.firstOfflineAt.getTime() }]));
   await mapWithConcurrency(rows, 16, async (row) => {
-    const [status, detection, held] = await Promise.all([
+    const [status, detection, held, modelCatalog, piSdkCapable] = await Promise.all([
       orchestrator.getMachineStatus(row.id),
       orchestrator.getMachineRuntimeDetection(row.id).catch(() => null),
       versionHeld ? Promise.resolve(versionHeld.has(row.id)) : orchestrator.isMachineAgentWorkHeld(row.id).catch(() => false),
+      machineRuntimeModelCatalogService.read(row.id).catch(() => null),
+      Array.isArray(row.runtimes) && row.runtimes.includes("pi") && !row.runtimes.includes("pi-sdk") && orchestrator.machineCapabilityIfKnown
+        ? orchestrator.machineCapabilityIfKnown(row.id, DAEMON_CAPABILITY_RUNTIME_PI_SDK).catch(() => null)
+        : Promise.resolve(null),
     ]);
+    const confirmedRuntimes = detection?.status === "complete"
+      ? (effectiveMachineRuntimesForServer(row.runtimes ?? [], { legacyPiSdkCompat: piSdkCapable === false }) ?? [])
+      : null;
     result.set(row.id, {
       server: {
         online: status === "online",
@@ -393,7 +516,8 @@ export async function loadComputerReadinessInputs(
         managed: managed.has(row.id),
         versionHeld: held,
         managedByDesktop: row.installKind === "electron",
-        confirmedRuntimes: detection?.status === "complete" ? row.runtimes ?? [] : null,
+        confirmedRuntimes,
+        modelCatalog,
       },
       ownerUserIds: [row.ownerUserId, row.userId],
       ownerName: names.get(row.ownerUserId ?? row.userId) ?? null,
@@ -464,8 +588,14 @@ export function agentReadinessForViewer(
   viewer: ReadinessViewer,
   nowMs: number,
   agentOwnerName?: string | null,
+  options?: { hasLiveSession?: boolean },
 ): Readiness {
-  const facts = [...serverFactsForComputer(computer.server, [agent.runtime], nowMs), ...computer.daemonFacts];
+  const modelFact = agentModelUnavailableFact(agent, computer.server, options);
+  const facts = [
+    ...serverFactsForComputer(computer.server, [agent.runtime], nowMs),
+    ...(modelFact ? [modelFact] : []),
+    ...computer.daemonFacts,
+  ];
   const composed = composeAgentReadiness(agent, facts, nowMs);
   const readiness = composed.state === "blocked" || composed.state === "waiting" ? withActorName(composed, viewer, computer.ownerName, agentOwnerName) : composed;
   const agentOwnerUserId = readinessAgentOwnerUserId(agent);
@@ -517,10 +647,20 @@ export async function loadReadinessAgentsByMachine(machineIds: readonly string[]
     creatorType: agents.creatorType,
     creatorId: agents.creatorId,
     assistantOwnerUserId: agents.assistantOwnerUserId,
+    createdAt: agents.createdAt,
   }).from(agents).where(and(inArray(agents.machineId, [...new Set(machineIds)]), isNull(agents.deletedAt), agentFindableBy(finder)));
-  for (const { machineId, ...agent } of rows) {
+  const closedCatalogAgentIds = rows
+    .filter((row) => runtimeHasClosedModelCatalog(row.runtime))
+    .map((row) => row.id);
+  const modelSetAtByAgent = closedCatalogAgentIds.length > 0
+    ? await loadAgentModelSetAt(closedCatalogAgentIds, executor)
+    : new Map<string, Date>();
+  for (const { machineId, createdAt, ...agent } of rows) {
     if (!machineId) continue;
-    byMachine.set(machineId, [...(byMachine.get(machineId) ?? []), openAgentRowSecretsIsolated(agent)]);
+    const modelSetAt = runtimeHasClosedModelCatalog(agent.runtime)
+      ? (modelSetAtByAgent.get(agent.id) ?? createdAt)
+      : null;
+    byMachine.set(machineId, [...(byMachine.get(machineId) ?? []), { ...openAgentRowSecretsIsolated(agent), modelSetAt }]);
   }
   return byMachine;
 }
@@ -537,8 +677,14 @@ export function computerAttentionForViewer(
   viewer: ReadinessViewer,
   nowMs: number,
   agentOwnerNames: ReadonlyMap<string, string> = new Map(),
+  liveAgentIds?: ReadonlySet<string>,
 ): ReadinessAttention {
-  const facts = [...serverFactsForComputer(computer.server, computerAgents.map((agent) => agent.runtime), nowMs), ...computer.daemonFacts];
+  const modelFacts: ReadinessFact[] = [];
+  for (const agent of computerAgents) {
+    const fact = agentModelUnavailableFact(agent, computer.server, { hasLiveSession: liveAgentIds?.has(agent.id) === true });
+    if (fact) modelFacts.push(fact);
+  }
+  const facts = [...serverFactsForComputer(computer.server, computerAgents.map((agent) => agent.runtime), nowMs), ...modelFacts, ...computer.daemonFacts];
   const attention = composeReadinessAttention({
     facts,
     agents: computerAgents.map((agent) => ({ id: agent.id, chain: agentReadinessChain({ agentId: agent.id, runtime: agent.runtime, loginKey: agentLoginKey(agent), model: agent.model }) })),

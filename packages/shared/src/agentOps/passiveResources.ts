@@ -27,7 +27,7 @@
 //   context (or after the version moved) and a short form, or nothing,
 //   after that.
 
-import { foldAgentOneLineText } from "../agentMessageText";
+import { foldAgentOneLineText, formatAgentSenderRef, type AgentExternalSender } from "../agentMessageText";
 import { agentChannelRef, channelVisibility } from "../agentText/server";
 import { formatHint, RAFT_HINTS, type RaftHintStyle } from "./hint";
 
@@ -195,7 +195,9 @@ export function elideSeenSenderDescriptions<T>(
 export interface ThreadWindowMessage {
   seq?: number;
   sender?: string | null;
-  /** ISO time, shown as UTC `HH:MM`. */
+  /** The sender is not a Raft account (the message's `external_sender`, narrowed); the preview then reads `slack:"Cindy Z"`, never `@…`. */
+  externalSender?: AgentExternalSender | null;
+  /** ISO time, shown as UTC `MM-DD HH:MMZ`. */
   timestamp?: string | null;
   content?: string | null;
   /** Files attached to it: the preview names how many, and the window then points to the read. */
@@ -232,13 +234,22 @@ function threadWindowPreviewPoints(message: ThreadWindowMessage): string[] {
   return Array.from(foldAgentOneLineText(message.content ?? ""));
 }
 
+/**
+ * Whether the window's preview of `message` is the whole message: its text is
+ * not cut and it has no attachments (the preview only counts them). Only such
+ * a preview may count as the message having been read.
+ */
+export function threadWindowPreviewIsWhole(message: ThreadWindowMessage): boolean {
+  return threadWindowPreviewPoints(message).length <= THREAD_WINDOW_PREVIEW_CHARS && (message.attachmentCount ?? 0) === 0;
+}
+
 function threadWindowPreview(message: ThreadWindowMessage): string {
   const points = threadWindowPreviewPoints(message);
   const shown = points.slice(0, THREAD_WINDOW_PREVIEW_CHARS).join("");
   const hidden = points.length - Math.min(points.length, THREAD_WINDOW_PREVIEW_CHARS);
   const date = message.timestamp ? new Date(message.timestamp) : null;
-  const time = date && !Number.isNaN(date.getTime()) ? date.toISOString().slice(11, 16) : "";
-  const head = [message.sender ? `@${message.sender}` : "", time].filter(Boolean).join(" ");
+  const time = date && !Number.isNaN(date.getTime()) ? `${date.toISOString().slice(5, 10)} ${date.toISOString().slice(11, 16)}Z` : "";
+  const head = [message.sender ? formatAgentSenderRef(message.sender, message.externalSender) : "", time].filter(Boolean).join(" ");
   const marker = hidden > 0 ? `…⟨${hidden} more chars⟩` : "";
   const files = message.attachmentCount ?? 0;
   const attached = files > 0 ? `${shown || marker ? " " : ""}⟨${files} attachment${files === 1 ? "" : "s"}⟩` : "";

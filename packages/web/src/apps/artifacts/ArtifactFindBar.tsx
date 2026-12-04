@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import type { ChangeEvent, FocusEvent, KeyboardEvent, ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { ChevronDown, ChevronUp, Search, X } from "lucide-react";
-import { Button, InputGroup, InputGroupAddon, InputGroupInput, PanelAction } from "@botiverse/raft-ui";
+import { Button, InputGroup, InputGroupAddon, InputGroupInput } from "@botiverse/raft-ui";
 
 import Tooltip from "../../components/ui/Tooltip";
 import { focusLost } from "../../utils/focusGuard";
@@ -11,7 +11,7 @@ import { isInputMethodKey } from "./artifactInputMethodKey";
 import { useDismissable } from "./useArtifactDismiss";
 
 /**
- * Find in page's state for one opening (artifactFind): the bar, its header button and the keys read it
+ * Find in page's state for one opening (artifactFind): the bar and the keys (`⌘F / Ctrl+F`) read it
  * (useArtifactFind), and the frame inside offers its page to it (useArtifactFindFrame). The surface's
  * (ArtifactSurface) and the public page's (PublicArtifactPage).
  */
@@ -21,25 +21,6 @@ export function ArtifactFindProvider({ children }: { children: ReactNode }) {
     <ArtifactFindFrameContext value={frame}>
       <ArtifactFindContext value={find}>{children}</ArtifactFindContext>
     </ArtifactFindFrameContext>
-  );
-}
-
-/**
- * Find in page's header button (artifactFind): where a page that may be searched is shown, it
- * opens the bar and puts the cursor in its field. Where the header has no room, ⋯ holds it
- * instead (ArtifactSurfaceActions).
- */
-export function ArtifactFindAction({ testId }: { testId: string }) {
-  const { formatMessage } = useIntl();
-  const find = useArtifactFind();
-  if (!find?.offered) return null;
-  const label = formatMessage({ id: "artifacts.find.open" });
-  return (
-    <Tooltip content={label}>
-      <PanelAction aria-label={label} aria-expanded={find.open} onClick={find.openBar} data-testid={testId}>
-        <Search />
-      </PanelAction>
-    </Tooltip>
   );
 }
 
@@ -88,7 +69,7 @@ export function ArtifactFindBar() {
   // On the dismissal layer (artifactDismissLayer) for Esc in the Artifact's page, where the bar's
   // own key handler can't hear it: the bar goes, the focus staying in the page. Presses leave it,
   // as a browser's find bar. (Heard only where the page reports Esc: artifactPageSignals.)
-  useDismissable(open, { presses: false, element: () => barRef.current, close: () => close?.() });
+  useDismissable(open, { surface: "find-bar", element: () => barRef.current, close: () => close?.() });
   const closeHere = useCallback(() => {
     // The field goes with the bar: focus stays in the surface, which takes its keys (Esc, Cmd/Ctrl+F).
     field.current?.closest<HTMLElement>("[data-artifact-focus]")?.focus();

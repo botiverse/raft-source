@@ -31,6 +31,7 @@ const BASE: AppView = {
   origin: "marketplace",
   publisherName: "Linear",
   listedByRaft: false,
+  endpointHost: null,
   createdByUserId: null,
   reach: null,
   added: true,

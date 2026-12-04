@@ -9,7 +9,10 @@
  * focuses the first item (End and Up the last). Returns null for any other
  * key, or for Left and Right outside the row.
  */
-const ITEM_SELECTOR = "[role='menuitem']:not([disabled]):not([aria-disabled='true'])";
+import { isHTMLElementNode } from "../../utils/ownerDocument";
+
+/** An item of the message menu that can take the focus: raft-ui marks a disabled item `aria-disabled`, a button `disabled`. */
+export const MESSAGE_MENU_ITEM_SELECTOR = "[role='menuitem']:not([disabled]):not([aria-disabled='true'])";
 const ROW_SELECTOR = "[data-message-affordance='reaction-quick-row']";
 
 export function nextMessageMenuItem(
@@ -18,12 +21,12 @@ export function nextMessageMenuItem(
   key: string,
 ): HTMLElement | null {
   if (!["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Home", "End"].includes(key)) return null;
-  const items = [...menu.querySelectorAll<HTMLElement>(ITEM_SELECTOR)];
+  const items = [...menu.querySelectorAll<HTMLElement>(MESSAGE_MENU_ITEM_SELECTOR)];
   if (items.length === 0) return null;
   const inRow = (el: Element) => Boolean(el.closest(ROW_SELECTOR));
   // One stop per row: the row is represented by its first reaction.
   const stops = items.filter((el, i) => !inRow(el) || i === 0 || !inRow(items[i - 1]!));
-  const current = active instanceof HTMLElement ? items.indexOf(active) : -1;
+  const current = isHTMLElementNode(active) ? items.indexOf(active) : -1;
 
   if (key === "Home") return stops[0]!;
   if (key === "End") return stops[stops.length - 1]!;

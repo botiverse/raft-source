@@ -2,6 +2,7 @@ import { useLayoutEffect } from "react";
 import type { RefObject } from "react";
 import type { DesktopPaneFocus } from "@botiverse/raft-shared";
 
+import { isSecondaryServerView } from "../../host/serverViews";
 import { getDesktopBridge } from "../../utils/desktopBridge";
 
 /**
@@ -50,6 +51,7 @@ function frameOf(node: Node | null): PaneFrame | null {
 function tell(next: PaneFrame | null): void {
   if (same(reported, next)) return;
   reported = next === null ? null : { ...next };
+  if (isSecondaryServerView()) return;
   getDesktopBridge()?.paneFocus?.set(reported);
 }
 

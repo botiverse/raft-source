@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { Router, type Router as ExpressRouter } from 'express';
+import { refuse } from '../lib/refusal';
 import { and, asc, desc, eq, isNotNull, or, sql } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
 import { getDb } from '../db/index';
@@ -45,10 +46,10 @@ const firstRevision = alias(releaseNoteRevisions, 'first_revision');
 releaseNotesRouter.get('/', async (req, res, next) => {
   try {
     const localeParam = parseLocale(req.query.locale);
-    if (!localeParam.ok) { res.status(400).json({code: 'invalid_locale'}); return; }
+    if (!localeParam.ok) { refuse(res, 400, {code: 'invalid_locale', error: 'locale must be a language tag such as en or zh-CN, or left out.'}); return; }
     const limit = req.query.limit === undefined ? 20 : Number(req.query.limit);
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
-      res.status(400).json({code: 'invalid_limit'}); return;
+      refuse(res, 400, {code: 'invalid_limit', error: 'limit must be a whole number from 1 to 100.'}); return;
     }
     let after: {date: string; first: string; id: string} | undefined;
     if (req.query.cursor !== undefined) {
@@ -57,7 +58,7 @@ releaseNotesRouter.get('/', async (req, res, next) => {
         after = JSON.parse(Buffer.from(req.query.cursor, 'base64url').toString('utf8'));
         if (!after || !/^\d{4}-\d{2}-\d{2}$/.test(after.date) || !/^[0-9a-f-]{36}$/.test(after.id)
           || typeof after.first !== 'string' || Number.isNaN(Date.parse(after.first))) throw new Error();
-      } catch { res.status(400).json({code: 'invalid_cursor'}); return; }
+      } catch { refuse(res, 400, {code: 'invalid_cursor', error: 'This cursor is not one the list returned. Send the nextCursor from the last page, or start again without one.'}); return; }
     }
     // Microsecond ISO text, so the cursor compares exactly (a JS Date would drop to ms).
     const firstPublishedAt = sql<string>`to_char(${firstRevision.publishedAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
@@ -112,9 +113,9 @@ releaseNotesRouter.get('/', async (req, res, next) => {
 releaseNotesRouter.get('/:releaseId', async (req, res, next) => {
   try {
     const localeParam = parseLocale(req.query.locale);
-    if (!localeParam.ok) { res.status(400).json({code: 'invalid_locale'}); return; }
+    if (!localeParam.ok) { refuse(res, 400, {code: 'invalid_locale', error: 'locale must be a language tag such as en or zh-CN, or left out.'}); return; }
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(req.params.releaseId)) {
-      res.status(400).json({code: 'invalid_release_id'}); return;
+      refuse(res, 400, {code: 'invalid_release_id', error: 'The release id must be a UUID.'}); return;
     }
     const db = getDb();
     const [row] = await db.select({
@@ -126,7 +127,7 @@ releaseNotesRouter.get('/:releaseId', async (req, res, next) => {
       eq(releaseNotes.id, releaseNoteRevisions.releaseId),
       eq(releaseNotes.currentRevision, releaseNoteRevisions.revision),
     )).where(and(eq(releaseNotes.id, req.params.releaseId), isNotNull(releaseNotes.currentRevision))).limit(1);
-    if (!row) { res.status(404).json({code: 'not_found'}); return; }
+    if (!row) { refuse(res, 404, {code: 'not_found', error: 'No published release has this id.'}); return; }
     const {retractedAt, ...publicRow} = row;
     const entries = retractedAt ? [] : await db.select({entryId: releaseNoteRevisionItems.entryId,
       type: releaseNoteRevisionItems.type, text: releaseNoteRevisionItems.text,

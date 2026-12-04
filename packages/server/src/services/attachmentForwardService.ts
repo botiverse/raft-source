@@ -1,12 +1,15 @@
+import { insertMessageBody } from "./messageBodyWriter";
 import { lockAssistantDelegatedMessageAuthority } from "./assistantDelegatedMessageAuthority";
 import { assertDmHumanPeersAreMembers } from "./dmSendPolicy";
 import { randomUUID, createHash } from "node:crypto";
-import { and, asc, eq, inArray, isNotNull, notInArray } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, notInArray } from "drizzle-orm";
 import { currentDate, isSubConversationType, type ForwardedBundleAttachmentSnapshot } from "@botiverse/raft-shared";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import {
+  agents,
   attachmentObjects,
   attachments,
+  channelAgents,
   channelHumans,
   channels,
   jointChannels,
@@ -19,7 +22,7 @@ import { buildSearchText } from "./searchTokenizer";
 import { withChannelWriterFence } from "./channelConversionFenceService";
 import { addAttachmentObjectHoldsWithExecutor } from "./attachmentObjectHoldService";
 import { lockJointPostingAuthority } from "../lib/channelActorPermissions";
-import { lockAndResolveMessageStorage } from "./channelService";
+import { isAllSystemChannel, isEnabledAllChannel, lockAndResolveMessageStorage } from "./channelService";
 import { lockOrdinaryMessageExternalDeliveryAdmission } from "./externalDeliveryOutboxService";
 import { classifyOrdinaryMessageExternalProjection } from "./ordinaryMessageExternalProjection";
 import { mayAssistantReadOwnerConversation, readableOwnerDmPolicy } from "./assistantDmScope";
@@ -116,15 +119,21 @@ export async function persistForwardBundle(input: {
    * channel's, as for a reply; the conversation itself has no membership.
    */
   destinationParentChannelId?: string | null;
+  /** Defaults to `"user"` (web + assistant-as-owner). `"agent"` is an ordinary agent forwarding under its own identity (#wg-ax:#47). */
+  senderType?: "user" | "agent";
   senderId: string;
   content: string;
   randomId: string;
   sourceMessageIds: string[];
   requestServerId: string;
   metadata: InternalForwardBundleMetadata;
-  /** RFC 077: an assistant forwarded this for its owner (`senderId`). */
+  /** RFC 077: an assistant forwarded this for its owner (`senderId`). Only valid with `senderType: "user"`. */
   delegatedByAgentId?: string;
 }): Promise<{ message: typeof messages.$inferSelect; replayed: boolean }> {
+  const senderType = input.senderType ?? "user";
+  if (senderType === "agent" && input.delegatedByAgentId) {
+    throw new Error("Agent native forwards cannot carry delegatedByAgentId");
+  }
   const fingerprint = fingerprintForward({
     destinationChannelId: input.destinationRequestChannelId,
     sourceMessageIds: input.sourceMessageIds,
@@ -132,8 +141,25 @@ export async function persistForwardBundle(input: {
   });
 
   return withChannelWriterFence(input.destinationRequestChannelId, async (tx) => {
+    if (senderType === "agent") {
+      // Lock the agent row BEFORE messages / channels / channel_agents so this
+      // transaction matches deleteAgent's global order (agents -> messages ->
+      // channels -> channel_agents) and cannot deadlock when forwarding to/from
+      // a DM while deleteAgent soft-deletes the agent and its DMs.
+      // FOR SHARE matches lockJointPostingAuthority so concurrent forwards by
+      // the same agent do not serialize against each other.
+      const [liveAgent] = await tx.select({ id: agents.id, assistantOwnerUserId: agents.assistantOwnerUserId })
+        .from(agents)
+        .where(and(
+          eq(agents.id, input.senderId),
+          eq(agents.serverId, input.requestServerId),
+          isNull(agents.deletedAt),
+        )).limit(1).for("share");
+      if (!liveAgent || liveAgent.assistantOwnerUserId) throw new ForwardPersistenceError("authority_changed");
+    }
+
     const [existing] = await tx.select().from(messages).where(and(
-      eq(messages.senderType, "user"),
+      eq(messages.senderType, senderType),
       eq(messages.senderId, input.senderId),
       eq(messages.randomId, input.randomId),
     )).limit(1).for("update");
@@ -174,7 +200,7 @@ export async function persistForwardBundle(input: {
     // local root, not the destination: a Joint thread's local face carries no
     // parent pointer, so a walk up from it would stop before the joint row.
     if (destination && postingScope?.type === "joint") {
-      await lockJointPostingAuthority(postingScope.id, "user", input.senderId, tx);
+      await lockJointPostingAuthority(postingScope.id, senderType, input.senderId, tx);
     }
     const jointAuthorityChannelIds = authorityChannels
       .filter((channel) => channel.type === "joint")
@@ -194,7 +220,9 @@ export async function persistForwardBundle(input: {
       ))
       .for("update");
     const activeJointByLocalId = new Map(activeJointRows.map((row) => [row.localChannelId, row]));
-    if (input.delegatedByAgentId) {
+    if (senderType === "agent") {
+      // Agent row was already locked FOR SHARE and verified at transaction start.
+    } else if (input.delegatedByAgentId) {
       // The delegation fence takes Server -> member -> Agent before channel
       // membership rows. In particular, do not take member before Server.
       await lockAssistantDelegatedMessageAuthority(tx, {
@@ -210,17 +238,22 @@ export async function persistForwardBundle(input: {
         )).limit(1).for("share");
       if (serverMember.length !== 1) throw new ForwardPersistenceError("authority_changed");
     }
-    const memberships = await tx.select().from(channelHumans).where(and(
-      eq(channelHumans.userId, input.senderId),
-      inArray(channelHumans.channelId, authorityChannelIds),
-    )).for("update");
-    const joinedChannelIds = new Set(memberships.map((membership) => membership.channelId));
+    const joinedChannelIds = senderType === "agent"
+      ? new Set((await tx.select({ channelId: channelAgents.channelId }).from(channelAgents).where(and(
+        eq(channelAgents.agentId, input.senderId),
+        inArray(channelAgents.channelId, authorityChannelIds),
+      )).for("update")).map((membership) => membership.channelId))
+      : new Set((await tx.select({ channelId: channelHumans.channelId }).from(channelHumans).where(and(
+        eq(channelHumans.userId, input.senderId),
+        inArray(channelHumans.channelId, authorityChannelIds),
+      )).for("update")).map((membership) => membership.channelId));
     for (const sourceChannelId of input.metadata.sourceAuthorityChannelIds) {
       const channel = channelById.get(sourceChannelId);
       if (
         !channel
         || channel.serverId !== input.requestServerId
         || channel.deletedAt
+        || (isAllSystemChannel(channel) && !isEnabledAllChannel(channel))
         || (channel.type !== "channel" && !joinedChannelIds.has(channel.id))
         || (channel.type === "joint" && !activeJointByLocalId.has(channel.id))
         || (channel.name === "all" && channel.type !== "channel")
@@ -231,7 +264,7 @@ export async function persistForwardBundle(input: {
     // RFC 077: an assistant forwarding for its owner reads its sources as the
     // delegated actor (buildForwardedBundleMetadata); re-checked here, so a
     // DM switch turned off since then refuses a DM source.
-    if (input.delegatedByAgentId) {
+    if (senderType === "user" && input.delegatedByAgentId) {
       const policy = await readableOwnerDmPolicy({ agentId: input.delegatedByAgentId, serverId: input.requestServerId, ownerUserId: input.senderId });
       for (const sourceChannelId of input.metadata.sourceAuthorityChannelIds) {
         if (!await mayAssistantReadOwnerConversation(policy, channelById.get(sourceChannelId)!)) {
@@ -250,7 +283,8 @@ export async function persistForwardBundle(input: {
       || postingScope.archivedAt
       || isSubConversationType(destination.type) !== (destinationParentChannelId !== null)
       || isSubConversationType(postingScope.type)
-      || (postingScope.name !== "all" && !joinedChannelIds.has(postingScope.id))
+      || (isAllSystemChannel(postingScope) && !isEnabledAllChannel(postingScope))
+      || (!isEnabledAllChannel(postingScope) && !joinedChannelIds.has(postingScope.id))
       || (postingScope.name === "all" && postingScope.type !== "channel")
       || (postingScope.type === "joint" && (destinationParentChannelId
         // A joint thread: its storage is the canonical thread, checked by the
@@ -336,7 +370,7 @@ export async function persistForwardBundle(input: {
           messageId: null,
           pendingChannelId: destinationStorageChannelId,
           createdById: input.senderId,
-          createdByType: "user",
+          createdByType: senderType,
           messagePosition: messagePosition++,
           channelId: destinationStorageChannelId,
           uploaderId: object.uploaderId,
@@ -376,21 +410,21 @@ export async function persistForwardBundle(input: {
         : input.destinationRequestChannelId,
       requestedChannelId: input.destinationRequestChannelId,
       canonicalConversationId: destinationStorageChannelId,
-      decision: classifyOrdinaryMessageExternalProjection({ senderType: "user", messageType: "chat", actionMetadata: publicMetadata }),
+      decision: classifyOrdinaryMessageExternalProjection({ senderType, messageType: "chat", actionMetadata: publicMetadata }),
     });
     if (postingScope.type === "dm") {
-      await assertDmHumanPeersAreMembers(tx, destinationStorageChannelId, "user", input.senderId);
+      await assertDmHumanPeersAreMembers(tx, destinationStorageChannelId, senderType, input.senderId);
     }
-    const insertRows = await tx.insert(messages).values({
+    const insertRows = await insertMessageBody(tx, {
       channelId: destinationStorageChannelId,
-      senderType: "user",
+      senderType,
       senderId: input.senderId,
       randomId: input.randomId,
       content: input.content,
       messageType: "chat",
       searchText: buildSearchText(input.content),
       actionMetadata: publicMetadata,
-      ...(input.delegatedByAgentId ? { delegatedByAgentId: input.delegatedByAgentId } : {}),
+      ...(senderType === "user" && input.delegatedByAgentId ? { delegatedByAgentId: input.delegatedByAgentId } : {}),
     }).onConflictDoNothing().returning();
     const [message] = insertRows;
     if (!message) {

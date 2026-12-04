@@ -1156,7 +1156,7 @@ function choiceIssue(field: ActionCardSpecChoiceField, provided: boolean, value:
 /** 422 from execute when a submitted form fails its checks. */
 export const ACTION_CARD_FORM_INVALID_STATUS = 422;
 export const ACTION_CARD_FORM_INVALID_ERROR_CODE = "FORM_INVALID";
-export interface ActionCardFormInvalidBody { error: string; errorCode: typeof ACTION_CARD_FORM_INVALID_ERROR_CODE; issues: ActionCardFormIssue[] }
+export interface ActionCardFormInvalidBody { error: string; code: typeof ACTION_CARD_FORM_INVALID_ERROR_CODE; errorCode: typeof ACTION_CARD_FORM_INVALID_ERROR_CODE; issues: ActionCardFormIssue[] }
 
 /**
  * 422 from execute (and mark-executed) when a form card is completed without
@@ -1165,7 +1165,7 @@ export interface ActionCardFormInvalidBody { error: string; errorCode: typeof AC
  */
 export const ACTION_CARD_FORM_REQUIRED_STATUS = 422;
 export const ACTION_CARD_FORM_REQUIRED_ERROR_CODE = "FORM_REQUIRED";
-export interface ActionCardFormRequiredBody { error: string; errorCode: typeof ACTION_CARD_FORM_REQUIRED_ERROR_CODE }
+export interface ActionCardFormRequiredBody { error: string; code: typeof ACTION_CARD_FORM_REQUIRED_ERROR_CODE; errorCode: typeof ACTION_CARD_FORM_REQUIRED_ERROR_CODE }
 
 /**
  * 409 from execute when a request with `form` reaches a card that is already
@@ -1175,4 +1175,4 @@ export interface ActionCardFormRequiredBody { error: string; errorCode: typeof A
  */
 export const ACTION_CARD_ALREADY_EXECUTED_STATUS = 409;
 export const ACTION_CARD_ALREADY_EXECUTED_ERROR_CODE = "ALREADY_EXECUTED";
-export interface ActionCardAlreadyExecutedBody { error: string; errorCode: typeof ACTION_CARD_ALREADY_EXECUTED_ERROR_CODE; metadata: ActionCardMetadata }
+export interface ActionCardAlreadyExecutedBody { error: string; code: typeof ACTION_CARD_ALREADY_EXECUTED_ERROR_CODE; errorCode: typeof ACTION_CARD_ALREADY_EXECUTED_ERROR_CODE; metadata: ActionCardMetadata }

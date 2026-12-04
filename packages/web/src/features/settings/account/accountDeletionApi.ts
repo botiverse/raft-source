@@ -423,7 +423,7 @@ export async function cancelAccountDeletionByLink(token: AccountDeletionCancelTo
   } catch (err) {
     const response = getApiErrorResponse(err);
     if (response?.status === 400 && response.code === "account_deletion_token_invalid") return "invalid";
-    // The route not deployed (or off): the unknown-route 404.
+    // The route not deployed (or off): the unknown-route 404. refusal-ok: status only.
     if (response?.status === 404) return "invalid";
     return "failed";
   }

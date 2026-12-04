@@ -11,7 +11,7 @@ import { useMessageStore } from "../../store/messageStore";
 import { useMachineStore } from "../../store/machineStore";
 import { useServerStore } from "../../store/serverStore";
 import SectionEyebrow from "../ui/SectionEyebrow";
-import { Badge, Banner, BannerDescription, Button, Card, DescriptionDetails, DescriptionItem, DescriptionList, DescriptionTerm, Input, InputGroup, InputGroupAddon, InputGroupInput, ScrollArea, SegmentedControl, Spinner, ListRow, ListRowBody, ListRowGroup, ListRowIcon, ListRowMeta, ListRowTitle, TextLink } from "@botiverse/raft-ui";
+import { Badge, Banner, BannerDescription, Button, Card, DescriptionDetails, DescriptionItem, DescriptionList, DescriptionTerm, Input, InputGroup, InputGroupAddon, InputGroupInput, ScrollArea, SegmentedControl, Spinner, ListRow, ListRowBody, ListRowGroup, ListRowIcon, ListRowMeta, ListRowTitle, TextLink, helperText } from "@botiverse/raft-ui";
 import {
   dirBasename,
   getHandoffBridge,
@@ -383,7 +383,7 @@ export default function HandoffCreateFlow({ onClose, onStateChange }: {
         {selected.activeRecently && (
           <Banner status="warning" className="mb-3">
             <BannerDescription>
-              {formatMessage({ id: "handoff.wizard.activeWarning" }, { tool: TOOL_LABEL[selected.tool] })}
+              {helperText(formatMessage({ id: "handoff.wizard.activeWarning" }, { tool: TOOL_LABEL[selected.tool] }), { why: "consequence", about: "session" })}
             </BannerDescription>
           </Banner>
         )}
@@ -429,7 +429,7 @@ export default function HandoffCreateFlow({ onClose, onStateChange }: {
         {excerptFailed && (
           <Banner status="warning" className="mb-2">
             <BannerDescription>
-              {formatMessage({ id: "handoff.wizard.excerptFailed" })}
+              {helperText(formatMessage({ id: "handoff.wizard.excerptFailed" }), { why: "consequence", about: "briefing" })}
             </BannerDescription>
           </Banner>
         )}
@@ -454,7 +454,7 @@ export default function HandoffCreateFlow({ onClose, onStateChange }: {
         {createError && (
           <Banner status="warning" className="mb-3">
             <BannerDescription>
-              {createError}
+              {helperText(createError, { why: "recovery", about: "handoff" })}
             </BannerDescription>
           </Banner>
         )}
@@ -508,7 +508,7 @@ export default function HandoffCreateFlow({ onClose, onStateChange }: {
       {searchIncomplete && (
         <Banner status="warning" className="mb-3" data-testid="handoff-search-incomplete">
           <BannerDescription>
-            {formatMessage({ id: "handoff.searchIncomplete" })}
+            {helperText(formatMessage({ id: "handoff.searchIncomplete" }), { why: "consequence", about: "session search" })}
           </BannerDescription>
         </Banner>
       )}

@@ -81,17 +81,49 @@ test("a deferred module must keep a chunk of its own outside the first download"
     () => validateEntryChunkStructure({ manifest, chunks: chunks(), deferred: ["src/components/Gone.tsx"] }),
     /deferred module src\/components\/Gone\.tsx has no chunk of its own/,
   );
+  // A deferred module also statically imported by another lazy chunk is emitted as a shared chunk
+  // referenced in `dynamicImports`, with no source-path key in Vite's manifest; it passes only
+  // while outside the entry's initial closure.
+  const sharedLazyManifest = {
+    ...manifest,
+    "_app-shell-BBBBBBBB.js": {
+      ...manifest["_app-shell-BBBBBBBB.js"],
+      dynamicImports: ["_SharedLazy-EEEEEEEE.js"],
+    },
+    "_SharedLazy-EEEEEEEE.js": { file: "assets/SharedLazy-EEEEEEEE.js", name: "SharedLazy" },
+  };
+  assert.doesNotThrow(() =>
+    validateEntryChunkStructure({
+      manifest: sharedLazyManifest,
+      chunks: chunks({ "assets/SharedLazy-EEEEEEEE.js": "export const x = 1;" }),
+      deferred: ["src/components/SharedLazy.tsx"],
+    }),
+  );
 });
 
 test("the deferred modules are found in src/ with their files", async () => {
   const { findDeferredModules } = await import("../scripts/check-entry-chunk-structure");
   const found: string[] = await findDeferredModules(new URL("..", import.meta.url).pathname);
   assert.ok(found.includes("src/features/agent/CreateAgentDialog.tsx"), found.join(", "));
-  assert.ok(found.includes("src/components/task/TasksPanel.tsx"), found.join(", "));
+  assert.ok(found.includes("src/components/task/tasksPage/TasksPage.tsx"), found.join(", "));
   // Through one inline wrapper arrow: lazyDeferred(() => importHandledLocally(() => import("./ArtifactViewer"))).
   assert.ok(found.includes("src/apps/artifacts/ArtifactViewer.tsx"), found.join(", "));
   // lazyPanel inline, and named loaders (landing pages, setup steps).
-  assert.ok(found.includes("src/components/window/ThreadWindowRoute.tsx"), found.join(", "));
+  assert.ok(found.includes("src/pages/PaletteAuditPage.tsx"), found.join(", "));
   assert.ok(found.includes("src/pages/HumanLoginSetupPage.tsx"), found.join(", "));
+  // The Public Server page: one static import (App.tsx) would put it back in the first download.
+  assert.ok(found.includes("src/pages/PublicServerPage.tsx"), found.join(", "));
   assert.ok(found.includes("src/components/onboarding/ServerSetupSurveyStep.tsx"), found.join(", "));
+  assert.ok(found.includes("src/components/layout/AppObjectWindows.tsx"), found.join(", "));
+  assert.ok(found.includes("src/apps/artifacts/ArtifactActivityViewer.tsx"), found.join(", "));
+  assert.ok(found.includes("src/apps/artifacts/ArtifactsDashboard.tsx"), found.join(", "));
+  assert.ok(found.includes("src/apps/artifacts/PublicArtifactPage.tsx"), found.join(", "));
+  assert.ok(found.includes("src/apps/artifacts/ArtifactObjectWindow.tsx"), found.join(", "));
+  assert.ok(found.includes("src/features/thread/ThreadPanel.tsx"), found.join(", "));
+  // Deferred action card, connect-servers dialog, side web-preview panels, and Pi Built-in model labels.
+  assert.ok(found.includes("src/components/actions/ActionCard.tsx"), found.join(", "));
+  assert.ok(found.includes("src/components/channel/ConnectYourServersDialog.tsx"), found.join(", "));
+  assert.ok(found.includes("src/features/webPreview/BrowserPanel.tsx"), found.join(", "));
+  assert.ok(found.includes("src/features/webPreview/WebPreviewPanel.tsx"), found.join(", "));
+  assert.ok(found.includes("src/utils/builtinModelLabels.ts"), found.join(", "));
 });

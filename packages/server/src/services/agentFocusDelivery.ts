@@ -115,9 +115,26 @@ function withFocusTags(messages: readonly AgentMessage[], focusedChannelIds: Rea
   return changed ? out : messages;
 }
 
-/** `messages` with no Focus tag and no `focus_change` (copies where one was set). For a message that is stored, or that goes to an agent with no Computer. */
+/**
+ * `messages` with no Focus tag, no `focus_change` and no `focus_decided`
+ * (copies where one was set). For a message that is stored, or that goes to
+ * an agent with no Computer: a re-send of a stored payload decides again.
+ */
 export function withoutFocusTags(messages: readonly AgentMessage[]): readonly AgentMessage[] {
-  return withFocusTags(messages, NONE);
+  const untagged = withFocusTags(messages, NONE);
+  if (!untagged.some((message) => message.focus_decided !== undefined)) return untagged;
+  return untagged.map(withoutFocusDecided);
+}
+
+/**
+ * `message` without `focus_decided` (a copy when it was set), its tag and
+ * `focus_change` kept. The mark only tells the owner replica not to decide
+ * again; it never leaves the Server (#wg-ax:#72).
+ */
+export function withoutFocusDecided(message: AgentMessage): AgentMessage {
+  if (message.focus_decided === undefined) return message;
+  const { focus_decided: _decided, ...rest } = message;
+  return rest;
 }
 
 /**
@@ -144,7 +161,8 @@ export async function stampFocus(input: {
   agentId: string;
   serverId: string | null | undefined;
   messages: readonly AgentMessage[];
-  machineCapable: () => boolean | Promise<boolean>;
+  /** Null (unknown: the Computer is connected nowhere) tags nothing, as false does. */
+  machineCapable: () => boolean | null | Promise<boolean | null>;
 }): Promise<readonly AgentMessage[]> {
   return withFocusTags(input.messages, await focusedConversations(input));
 }

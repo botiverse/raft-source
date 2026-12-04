@@ -4,8 +4,8 @@ import api from "../../api/client";
 import { parseMethods } from "./secondFactorSignIn";
 import type { SignInSecondFactorMethod } from "./secondFactorSignIn";
 import { deviceLoginRedirect, isLoopbackCallbackUrl } from "../../pages/deviceLoginRedirect";
-import { grantChoices, isKnownGrant, locatorOf } from "./deviceLoginApproval";
-import type { DeviceLoginFailure, DeviceLoginRequest, GrantOutcome, RequestLocator } from "./deviceLoginApproval";
+import { grantChoices, handoverOf, isKnownGrant, locatorOf } from "./deviceLoginApproval";
+import type { DeviceLoginFailure, DeviceLoginGrant, DeviceLoginRequest, GrantOutcome, RequestLocator } from "./deviceLoginApproval";
 
 // Checking and approving one device login (POST /auth/device/describe, then
 // /auth/device/approve with describe's approvalTicket), the same steps and
@@ -52,6 +52,9 @@ export function useDeviceLoginApproval(initialStep: () => DeviceLoginStep = () =
 
   const showFailure = useCallback((err: DeviceLoginFailure, fallbackId: FallbackId) => {
     const code = err.response?.data?.code ?? null;
+    // refusal-ok: these codes only pick wording and are not listed. The server's sentence for them
+    // is generic (deviceAuth.ts), and user_code_invalid and request_invalid share the 404, so the
+    // status can't stand in for them either. Needs server: per-code sentences, then show them.
     if (code === "user_code_invalid") {
       fail(formatMessage({ id: "pages.deviceLogin.codeInvalid" }), code);
     } else if (code === "request_invalid") {
@@ -115,7 +118,7 @@ export function useDeviceLoginApproval(initialStep: () => DeviceLoginStep = () =
         const picked = grant && pick ? grantChoices(grant).find((choice) => choice.id === pick) : undefined;
         setStep({
           kind: "approved",
-          outcome: grant && picked ? { kind: grant.kind, requesterName: grant.machineName, pickedName: picked.label } : null,
+          outcome: grant && picked ? grantOutcome(grant, picked.label) : null,
         });
       }
       // Loopback: back to the program on this computer, with the code (approved) or the denial.
@@ -205,3 +208,13 @@ export function useDeviceLoginApproval(initialStep: () => DeviceLoginStep = () =
 }
 
 export type DeviceLoginApproval = ReturnType<typeof useDeviceLoginApproval>;
+
+function grantOutcome(grant: DeviceLoginGrant, pickedName: string): GrantOutcome {
+  const handover = handoverOf(grant);
+  return {
+    kind: grant.kind,
+    requesterName: grant.machineName,
+    pickedName,
+    ...(handover ? { handoverComputerName: handover.computerName } : {}),
+  };
+}

@@ -13,8 +13,10 @@ import {
   __resetAgentCredentialProxyForTest,
   registerAgentCredentialProxy,
   unregisterAgentCredentialProxiesForAgent,
+  setAgentProxyWorkerScope,
   unregisterAgentCredentialProxyForLaunch,
 } from "./agentCredentialProxy";
+import { parseWorkerName, workerKey } from "./worker/workerIdentity";
 
 const AGENT = "agent-simons";
 const OLD_LAUNCH = "b5b6d993-0000-4000-8000-000000000001";
@@ -192,5 +194,45 @@ test("a token the proxy never issued keeps its invalid-token answer", async () =
     const response = await fetch(`${launch.proxyUrl}/internal/agent-api/server`, { headers: { Authorization: "Bearer sap_never_issued" } });
     assert.equal(response.status, 401);
     assert.equal((await response.json() as { code?: string }).code, "invalid_agent_proxy_token");
+  });
+});
+
+test("a Worker's registration is its own: never its parent's newest launch, its stable entry, or its cleanup", async () => {
+  await withUpstream(async (serverUrl, seen) => {
+    const parent = await register(serverUrl, OLD_LAUNCH, "sk_agent_old");
+    const key = workerKey(AGENT, parseWorkerName("w1")!);
+    // Registered after the parent's, on the parent's credential, speaking as the parent.
+    // Scoped as any Worker (worker/workerScope.ts): `raft manual` (knowledge) carries no conversation.
+    setAgentProxyWorkerScope({
+      scopeFor: (owner) => owner === key
+        ? { worker: { holdings: [{ mode: "full", object: { kind: "thread", target: "#general:aaaa1111" } as never }], workerName: "w1", parentHandle: "tenny", sawMessageInScope: () => false, sawArtifact: () => false, sawAttachment: () => false, ownCard: () => false, recordShown: () => {}, recordArtifact: () => {}, recordCard: () => {} } }
+        : { parent: { holderOf: () => null, heldByWorker: () => null } },
+    });
+    const worker = await registerAgentCredentialProxy({
+      agentId: AGENT,
+      workerKey: key,
+      launchId: "worker-w1-launch",
+      serverUrl,
+      apiKey: "sk_agent_old",
+      activeCapabilities: "read",
+      stableEntryPath: null,
+    });
+    await cli(parent.proxyUrl, parent.proxyToken, { entry: "stable_entry" }).request("GET", "/internal/agent-api/server");
+    assert.deepEqual(seen.at(-1), { authorization: "Bearer sk_agent_old", launchId: OLD_LAUNCH, entry: "stable_entry", agentId: AGENT });
+    await cli(worker.proxyUrl, worker.proxyToken, { entry: "stable_entry" }).request("GET", "/internal/agent-api/knowledge?topic=index");
+    assert.deepEqual(seen.at(-1), { authorization: "Bearer sk_agent_old", launchId: "worker-w1-launch", entry: "stable_entry", agentId: AGENT });
+
+    // The parent's cleanup leaves the Worker's registration, and the Worker's leaves the parent's.
+    assert.equal(unregisterAgentCredentialProxiesForAgent(AGENT), 1);
+    await cli(worker.proxyUrl, worker.proxyToken).request("GET", "/internal/agent-api/knowledge?topic=index");
+    assert.equal(seen.at(-1)?.launchId, "worker-w1-launch");
+    const relaunched = await register(serverUrl, NEW_LAUNCH, "sk_agent_new");
+    assert.equal(unregisterAgentCredentialProxiesForAgent(key), 1);
+    await cli(relaunched.proxyUrl, relaunched.proxyToken, { entry: "stable_entry" }).request("GET", "/internal/agent-api/server");
+    assert.equal(seen.at(-1)?.launchId, NEW_LAUNCH);
+    // An ended Worker's transport says it has ended (Worker v1), never that its parent runs on.
+    const ended = await cliFailure(cli(worker.proxyUrl, worker.proxyToken));
+    assert.deepEqual([ended.code, ended.message], [undefined, "You have ended. End your turn now."]);
+    setAgentProxyWorkerScope(null);
   });
 });

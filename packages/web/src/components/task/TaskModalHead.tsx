@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
-import { ChevronRight } from "lucide-react";
+import { ChevronRight, TextAlignStart } from "lucide-react";
 import { authorizeTaskAction } from "@botiverse/raft-shared";
-import { Button, DescriptionList, PanelSection, Separator } from "@botiverse/raft-ui";
+import { DescriptionList, PanelSection, Separator } from "@botiverse/raft-ui";
 
 import type { Task } from "../../store/taskStore";
 import SectionEyebrow from "../ui/SectionEyebrow";
@@ -15,7 +15,6 @@ import { TaskHeadEditButton, TaskHeadFieldEditor } from "./TaskHeadEditor";
 import type { TaskHeadEditField } from "./TaskHeadEditor";
 import TaskProperties, { PropertyRow } from "./TaskProperties";
 import TaskSourceRow from "./TaskSourceRow";
-import { TASK_V2_CONVERSATIONS_FLAG_KEY, useServerFeatureFlag } from "../../store/serverFeatureFlags";
 import { useTaskDialogTitleId } from "./taskDialogTitle";
 
 /**
@@ -68,45 +67,46 @@ function descriptionExceedsCollapsedHeight(element: HTMLElement): boolean {
 /** The head's title: a heading, at most three lines. */
 const TASK_HEAD_TITLE_CLASS = "line-clamp-3 min-w-0 flex-1 break-words text-headline font-semibold text-foreground";
 
-/** The property rows a task conversation's head has, in order (TaskProperties with its source and trailing rows). */
-const SKELETON_PROPERTY_LABELS = [
-  "task.properties.status",
-  "task.properties.assignee",
-  "task.source.label",
-  "task.properties.createdBy",
-  "task.properties.createdAt",
+/**
+ * The property rows a task conversation's head has, in order (TaskProperties
+ * with its source row), each with a bar about as wide as a typical value: the
+ * status chip, the assignee, the source message (sender, preview and time, the
+ * widest fact, up to the inline list's cap), a name. The rows wrap as the
+ * loaded ones do (DescriptionList inline), so they break where those do.
+ */
+const SKELETON_PROPERTIES = [
+  { id: "task.properties.status", bar: "w-16" },
+  { id: "task.properties.assignee", bar: "w-20" },
+  { id: "task.source.label", bar: "w-72" },
+  { id: "task.properties.createdBy", bar: "w-20" },
 ] as const;
 
 /**
- * The head while the task loads: the loaded head's section, a two-line title
- * in the title's own type, a row where the description or its Add button goes,
- * the property rows with their labels and a bar for each value, and the History
- * toggle, so the conversation below starts where it will once the task is in.
+ * The head while the task loads, in a typical task's layout (a one-line
+ * title, no description): the loaded head's section, the title's line in its
+ * own type, the property rows with their labels and a bar for each value, and
+ * the History toggle, so the conversation below starts where it will once the
+ * task is in.
  */
-export function TaskModalHeadSkeleton({ divider = true }: { divider?: boolean }) {
+export function TaskModalHeadSkeleton() {
   const { formatMessage } = useIntl();
   return (
     <>
       <PanelSection className="border-t-0 bg-layer-canvas" aria-hidden="true" data-testid="task-conversation-loading">
         <div className="mb-2">
-          <div className={TASK_HEAD_TITLE_CLASS}><SkeletonTextBar className="w-full" /></div>
-          <div className={TASK_HEAD_TITLE_CLASS}><SkeletonTextBar className="w-1/2" /></div>
+          <div className={TASK_HEAD_TITLE_CLASS}><SkeletonTextBar className="w-3/5" /></div>
         </div>
-        {/* The description, or (none, and the reader can edit: most tasks) the Add a description button's row. */}
-        <div className="mb-3 flex h-8 items-center text-subhead"><SkeletonTextBar className="w-40" /></div>
         <DescriptionList direction="inline">
-          {SKELETON_PROPERTY_LABELS.map((id) => (
-            // One property a line, as the loaded rows are (each value is wider
-            // than a short bar, so two never share a line in the head's column).
-            <PropertyRow key={id} className="basis-full" label={formatMessage({ id })}>
-              <SkeletonTextBar className="w-24" />
+          {SKELETON_PROPERTIES.map(({ id, bar }) => (
+            <PropertyRow key={id} label={formatMessage({ id })}>
+              <SkeletonTextBar className={bar} />
             </PropertyRow>
           ))}
         </DescriptionList>
         {/* TaskProperties' History toggle, always under the rows. */}
-        <div className="pt-4"><SectionEyebrow as="div" className="flex w-full items-center gap-1"><span>{formatMessage({ id: "task.properties.history" })}</span><ChevronRight size={14} aria-hidden="true" /></SectionEyebrow></div>
+        <div className="pt-2"><SectionEyebrow as="div" className="flex w-full items-center gap-1"><span>{formatMessage({ id: "task.properties.history" })}</span><ChevronRight size={14} aria-hidden="true" /></SectionEyebrow></div>
       </PanelSection>
-      {divider ? <Separator /> : null}
+      <Separator />
     </>
   );
 }
@@ -118,17 +118,16 @@ export default function TaskModalHead({ task, propertyRows, divider = true, onOp
   onOpenProfile?: (kind: "agent" | "human", id: string) => void;
   /** Task v2 dialog: Source and the facts after Created by go into the
    *  properties list itself (reply-design §6), replacing the quoted Source. */
-  propertyRows?: { sourceRow?: ReactNode; trailingRows?: ReactNode };
-  /** The hairline under the head. Off where nothing sits flat under it: on a
-   *  phone, where the head is the conversation's first row and the first
-   *  message follows as the rows follow one another, and in the panel pulled
-   *  down from the bar, whose edge is its shadow. */
+  propertyRows?: { sourceRow?: ReactNode; trailingRows?: ReactNode; createdAt?: string };
+  /** The hairline under the head. As the conversation's first row it is the
+   *  rule under a thread's root (stdrc, #wg-task-v2:795535c1). Off where
+   *  nothing sits flat under it: in the panel pulled down from the bar, whose
+   *  edge is its shadow. */
   divider?: boolean;
 }) {
   const { formatMessage } = useIntl();
   // The task dialog is named by this title (TaskDialogShell).
   const dialogTitleId = useTaskDialogTitleId();
-  const taskV2 = useServerFeatureFlag(TASK_V2_CONVERSATIONS_FLAG_KEY).enabled;
   const descriptionRef = useRef<HTMLParagraphElement | null>(null);
   const [descriptionExpansion, setDescriptionExpansion] = useState({ key: "", expanded: false });
   const [descriptionOverflow, setDescriptionOverflow] = useState({ key: "", collapsible: false });
@@ -250,6 +249,19 @@ export default function TaskModalHead({ task, propertyRows, divider = true, onOp
                 testId="task-modal-title-edit"
               />
             ) : null}
+            {/* No description: Add a description sits beside the title's
+                pencil, shown as the pencil is, instead of a row of its own.
+                Almost every task has none, and that row took the reading
+                room above the conversation (cindyz, #wg-task-v2:37dd627b). */}
+            {!description && canEdit && descriptionLoaded && editingField === null ? (
+              <TaskHeadEditButton
+                label={formatMessage({ id: "task.amend.addDescription" })}
+                onClick={openDescriptionEditor}
+                buttonRef={addDescriptionRef}
+                testId="task-modal-add-description"
+                icon={<TextAlignStart aria-hidden />}
+              />
+            ) : null}
           </div>
         )}
 
@@ -295,31 +307,14 @@ export default function TaskModalHead({ task, propertyRows, divider = true, onOp
               />
             ) : null}
           </div>
-        ) : canEdit && descriptionLoaded && editingField === null ? (
-          <div className="mb-3">
-            {/* A ghost button, not a link: it needs a hit area on a phone,
-                where the dialog is the whole screen. Pulled left by its
-                padding so its words line up with the title's. */}
-            <Button
-              ref={addDescriptionRef}
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="-ml-3"
-              onClick={openDescriptionEditor}
-              data-testid="task-modal-add-description"
-            >
-              {formatMessage({ id: "task.amend.addDescription" })}
-            </Button>
-          </div>
         ) : null}
 
         {propertyRows ? (
-          <TaskProperties task={task} sourceRow={propertyRows.sourceRow} trailingRows={propertyRows.trailingRows} assigneeAsPerson onOpenProfile={onOpenProfile} />
+          <TaskProperties task={task} sourceRow={propertyRows.sourceRow} trailingRows={propertyRows.trailingRows} createdAt={propertyRows.createdAt} compact assigneeAsPerson onOpenProfile={onOpenProfile} />
         ) : (
           <>
             <TaskProperties task={task} />
-            {taskV2 ? <TaskSourceRow task={task} /> : null}
+            <TaskSourceRow task={task} />
           </>
         )}
       </PanelSection>

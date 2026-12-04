@@ -22,11 +22,15 @@ type SlotChannelFields = Pick<Channel, "id" | "name" | "type" | "serverId" | "ar
 
 /**
  * A live channel of the current server that holds its slot as the client
- * sees it, by the server's rule (externalChannelsOfServerSql and the open
- * invites, externalInviteFreeLimitReached): a Guest or an open external
- * invite (`hasExternalRelation`), joint or not, or a joint channel another
- * server is active in (one with only a pending server and neither is not
- * external yet; without the list, it is taken to be).
+ * sees it, by the server's rule (externalChannelsOfServerSql,
+ * externalInviteFreeLimitReached): a Guest (`hasExternalRelation`), joint or
+ * not, or a joint channel another server is active in (one with only a
+ * pending server and neither is not external yet; without the list, it is
+ * taken to be). The server no longer counts open invites (cindyz), but
+ * `hasExternalRelation` does not tell an open invite from a Guest, so a
+ * channel with only an open invite is still taken to hold it here: its own
+ * Invite People Outside skips the gate (the preview then answers), and the
+ * upgrade dialog names a channel only when exactly one such is known.
  */
 export function holdsExternalSlot(channel: SlotChannelFields, serverId: string | null | undefined): boolean {
   if (!serverId || channel.archivedAt || (channel.serverId && channel.serverId !== serverId)) return false;
@@ -43,8 +47,7 @@ export function holdsExternalSlot(channel: SlotChannelFields, serverId: string |
  * channel the client knows of, as "#name"; none known (a private channel
  * the viewer isn't in, data not loaded) or more than one (which holds it is
  * not for the client to say), the gate's own words. `exceptChannelId`: the
- * channel the Upgrade was met in, never the one holding it. The availability
- * answer names no channel, so never `openInvite`.
+ * channel the Upgrade was met in, never the one holding it.
  */
 export function externalSlotContext(
   channels: readonly SlotChannelFields[],

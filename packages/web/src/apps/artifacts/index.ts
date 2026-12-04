@@ -21,7 +21,7 @@ export { artifactActivityComment, artifactActivityExcerpt, artifactActivityImage
 export { rememberArtifactCard, useArtifactOpenIntent } from "./artifactOpenIntent";
 export type { ArtifactActivityRowParts } from "./artifactActivityRow";
 /** The viewer of an Artifact opened from its Activity row, in Activity's main area; loaded only when one opens. */
-export const loadArtifactActivityViewer = () => import("./ArtifactActivityViewer");
+export { loadArtifactActivityViewer } from "./artifactRouteLoaders";
 export type { ArtifactActivityViewerProps } from "./ArtifactActivityViewer";
 export { ARTIFACT_CARD_MIN_WIDTH, ArtifactCoverViewer, useArtifactClosed, useArtifactHeaderBack, useArtifactHost, useArtifactShell, useArtifactSideCard, useShellArtifactCard } from "./ArtifactSideCard";
 export type { ArtifactCardPlace, ArtifactSideCard } from "./ArtifactSideCard";
@@ -35,19 +35,20 @@ export { usePhoneHistoryEntry } from "./artifactPhoneHistory";
 export { backPastArtifactFrame } from "./artifactFrameBack";
 export type { ArtifactAttachmentContext, ArtifactAttachmentInput } from "./ArtifactAttachment";
 export { artifactLinkSendNoteKey, setArtifactShareHost } from "./artifactShareHost";
+export { requestArtifactHostOpen } from "./artifactPageOpening";
 /** "Send to conversation": an Artifact as what core's Forward dialog forwards. */
 export { useArtifactForward } from "./ArtifactForward";
 export type { ArtifactForward } from "./ArtifactForward";
 /** Who can be @mentioned on an Artifact: the object audience behind core's mention picker. */
-export { artifactMentionCandidates } from "./artifactMentionCandidates";
+export { artifactMentionCandidates, artifactMentionUsesApi } from "./artifactMentionCandidates";
 /** A conversation's own Artifacts in its Files tab (#proj-workspace:#59): their list and one row each. */
 export { openConversationArtifact, useConversationArtifacts } from "./conversationArtifacts";
 /** A channel's announcement (its strip, its details row): opened beside the channel, whether it is open there, and its kind (the row's icon). */
 export { openChannelAnnouncement, useArtifactOpenBeside, useChannelAnnouncementKind } from "./conversationArtifacts";
 export type { ConversationArtifactsView } from "./conversationArtifacts";
 export type { ArtifactForwardDialogProps, ArtifactForwardTarget, ArtifactLinkSendDialogProps, ArtifactHostConversation, ArtifactMessagePlace, ArtifactOpenMessageOptions, ArtifactPerson, ArtifactShareHost, ArtifactUploadLimitsHost } from "./artifactShareHost";
-/** The Artifacts home page (S7), loaded only on its route. */
-export const loadArtifactsDashboard = () => import("./ArtifactsDashboard");
+/** The Artifacts home page (S7), loaded early on direct `/artifacts` visits and shared with ArtifactsRoute. */
+export { loadArtifactsDashboard, preloadArtifactsDashboardForRoute } from "./artifactDashboardChunk";
 export type { ArtifactsDashboardProps } from "./ArtifactsDashboard";
 /** The Artifacts group of core's search (`GET /api/search`): its row, and where a hit opens. */
 export { ArtifactSearchHit } from "./ArtifactSearchHit";
@@ -64,7 +65,7 @@ export type { ArtifactPermalinkProps } from "./ArtifactPermalink";
 /** What the canonical link shows until it knows what to show ("Loading Artifact"): the boot shell, the app's boot and the page's own wait. */
 export { default as ArtifactLinkLoading } from "./ArtifactLinkLoading";
 /** The canonical link's page for a visitor who is not signed in, when the Artifact is public; loaded only on its route. */
-export const loadPublicArtifactPage = () => import("./PublicArtifactPage");
+export { loadPublicArtifactPage } from "./artifactRouteLoaders";
 export type { PublicArtifactPageProps } from "./PublicArtifactPage";
 /** Whether this workspace has Workspace Artifacts on (workspace_artifacts_v0); core reads it to decide what a guest shell offers. */
 export { useWorkspaceArtifactsEnabled } from "./useWorkspaceArtifactsEnabled";
@@ -72,8 +73,15 @@ export { useWorkspaceArtifactsEnabled } from "./useWorkspaceArtifactsEnabled";
 export { openArtifactOverDialog, useArtifactViewerStore } from "./artifactViewerStore";
 export type { ArtifactAddressedPlaces } from "./artifactViewerStore";
 /**
- * The Artifact mini window (Raft Desktop, artifact_mini_window_v0; #337 PR3): the layout mounts the kind's
- * registration beside the object windows' host, and an Artifact's Activity row opens another window on Cmd/Ctrl-click.
+ * The Artifact mini window (Raft Desktop; #337 PR3, #367): the layout mounts the kind's
+ * registration beside the object windows' host, and an Artifact's Activity row opens/raises its window on Cmd/Ctrl-click.
  */
-export { ArtifactObjectWindows } from "./ArtifactObjectWindow";
+export { loadArtifactObjectWindows } from "./artifactRouteLoaders";
 export { openActivityRowInAnotherWindow, useArtifactMiniWindows } from "./artifactWindowOpening";
+/**
+ * The comment cards' one dismissal rule (artifactDismissLayer, ARTIFACT_DISMISS_SURFACES), for core's attachment comment
+ * margin, which follows it: a surface on the layer, and the mark on what holds typed words.
+ */
+export { useDismissable } from "./useArtifactDismiss";
+export { TYPED_ATTRIBUTE } from "./artifactDismissLayer";
+export { formatNameList } from "./artifactNameList";

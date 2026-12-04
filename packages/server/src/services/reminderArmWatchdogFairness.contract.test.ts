@@ -1,5 +1,4 @@
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 
 import { getDb } from "../db/index";
@@ -38,10 +37,6 @@ import { startReminderArmWatchdog, type ReminderArmWatchdogClock } from "./remin
  * to keep failing for the whole test; a fix that reached the tail only by first
  * repairing the head would pass while leaving the starvation intact.
  */
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 const FIXED_NOW = new Date("2026-04-20T12:00:00.000Z");
 const FIXED_CLOCK: TimeProvider = { now: () => FIXED_NOW };

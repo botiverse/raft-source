@@ -2,7 +2,7 @@
 // → POST /internal/agent-api/channels/:channelId/mute|unmute
 
 import type { Command } from "commander";
-import type { AgentApiResponseByRoute } from "@botiverse/raft-shared";
+import { formatChannelMuteResult } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { defineCommand, registerCliCommand } from "../../core/command";
@@ -11,37 +11,12 @@ import { CliError } from "../../core/errors";
 import { writeText, adoptCliReplyText } from "../../core/renderer";
 import { parseRegularChannelTarget } from "./leave";
 
+export { formatChannelMuteResult };
+
 type ChannelMuteAction = "mute" | "unmute";
-type AgentChannelMuteResponse = AgentApiResponseByRoute["channelMute"];
 
 interface ChannelMuteOpts {
   target?: string;
-}
-
-function formatSeq(value: number | null | undefined): string {
-  return value == null ? "none" : String(value);
-}
-
-export function formatChannelMuteResult(target: string, result: AgentChannelMuteResponse): string {
-  const lines = [
-    `${result.activityMuted ? "Muted" : "Unmuted"} ${target}.`,
-    `Activity muted: ${result.activityMuted ? "yes" : "no"}`,
-    `Mute from seq: ${formatSeq(result.muteFromSeq)}`,
-  ];
-
-  if (result.attention?.ordinaryActivity) lines.push(result.attention.ordinaryActivity);
-  if (result.attention?.stillArrives?.length) {
-    lines.push("Still arrives:");
-    for (const item of result.attention.stillArrives) lines.push(`- ${item}`);
-  }
-  if (result.attention?.threadBoundary) lines.push(result.attention.threadBoundary);
-  if (result.attention?.catchUp) lines.push(result.attention.catchUp);
-  if (result.attention?.unmuteCommand) lines.push(`To unmute: ${result.attention.unmuteCommand}`);
-  if (result.attention?.unmuteApi) lines.push(`Agent API: ${result.attention.unmuteApi}`);
-  if (result.attention?.muteCommand) lines.push(`To mute: ${result.attention.muteCommand}`);
-  if (result.attention?.muteApi) lines.push(`Agent API: ${result.attention.muteApi}`);
-
-  return lines.join("\n");
 }
 
 function makeChannelMuteCommand(action: ChannelMuteAction) {

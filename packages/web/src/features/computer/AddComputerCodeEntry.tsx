@@ -1,4 +1,4 @@
-import { Button, Input, TextLink } from "@botiverse/raft-ui";
+import { Button, Input, TextLink, helperText } from "@botiverse/raft-ui";
 import { CircleCheck } from "lucide-react";
 import { useIntl } from "react-intl";
 import Banner from "../../components/ui/Banner";
@@ -79,7 +79,7 @@ export function AddComputerCodeEntry({ entry, serverName, onOpenDevicePage }: {
         <form onSubmit={submit} className="stack-y-3 mt-2" data-testid="add-machine-code-entry">
           <FormField
             label={formatMessage({ id: "machine.add.code.label" })}
-            hint={formatMessage({ id: "machine.add.code.hint" })}
+            hint={helperText(formatMessage({ id: "machine.add.code.hint" }), { why: "recovery", about: "device code" })}
           >
             {/* A device code is machine text: Space Mono, as on the device login page. */}
             <Input

@@ -191,6 +191,41 @@ export interface ActivityChangedEvent {
   serverId: string;
   /** What changed: `object` for object rows. */
   source: "object";
+  /**
+   * #triage:#645, optional (older servers send none; older clients ignore
+   * it): why. `event` an object event naming the person; `done` / `undone` /
+   * `read` their own write on one object row (`object`); `read_all` their
+   * Mark all read marked object rows; `forgotten` rows went with a deleted
+   * object.
+   */
+  cause?: ActivityChangedCause;
+  /** #triage:#645, optional: the one object row the change is about (`done` / `undone` / `read`), named as on the row and on `activity_done:updated`. */
+  object?: { objectKind: string; objectId: string };
+  /**
+   * #triage:#645, optional: the `X-Raft-Client-Request-Id` of the write that
+   * made the change (`done` / `undone` / `read` / `read_all`), as the client
+   * sent it. The tab that sent it already shows the write and may skip the
+   * frame; every other tab and device reads Activity as before.
+   */
+  requestId?: string;
+}
+
+/** A client treats a missing or unknown cause (a later server's) as today: read Activity again. */
+export type ActivityChangedCause = "event" | "done" | "undone" | "read" | "read_all" | "forgotten";
+
+/**
+ * #triage:#645: an id the client makes per write (at most
+ * ACTIVITY_CLIENT_REQUEST_ID_MAX_CHARS of `[A-Za-z0-9_-]`), echoed as
+ * `requestId` on the `activity:changed` it causes. A header, so a server
+ * that does not know it ignores it. Anything else is ignored, not refused.
+ */
+export const ACTIVITY_CLIENT_REQUEST_ID_HEADER = "X-Raft-Client-Request-Id";
+export const ACTIVITY_CLIENT_REQUEST_ID_MAX_CHARS = 64;
+
+/** The header's value when it is a usable request id, else undefined. */
+export function parseActivityClientRequestId(value: unknown): string | undefined {
+  const raw = Array.isArray(value) ? value[0] : value;
+  return typeof raw === "string" && raw.length > 0 && raw.length <= ACTIVITY_CLIENT_REQUEST_ID_MAX_CHARS && /^[A-Za-z0-9_-]+$/.test(raw) ? raw : undefined;
 }
 
 /** The core routes that act on an object row, for the signed-in person in the request's server (X-Server-Id). */

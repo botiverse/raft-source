@@ -11,7 +11,6 @@ import { writeChannelInboxSuppression } from "../services/inboxSuppressionWriter
 import { logInboxRowChanged } from "../services/messageChangeLog";
 import * as taskService from "../services/taskService";
 import { createTaskConversationsInTransaction } from "../services/taskConversationService";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 import { createMessage } from "../services/messageService";
 import { SYNC_INBOX_ROWS_FEATURE_FLAG_KEY, SYNC_INBOX_STAGING_HELD_FEATURE_FLAG_KEY } from "../services/featureFlagService";
 import { parseSyncChangesCursor } from "../services/syncChanges";
@@ -810,7 +809,6 @@ test("a task's status change reads its conversation's row (the ?ids= row, if any
   const owner = await seed.human();
   const server = await seed.server({ owner });
   const channel = await seed.channel({ server, members: [owner] });
-  await enableTaskV2ConversationsForServer(server.id);
   const { tasks: [task] } = await taskService.createTasks(channel.id, "user", owner.id, [{ title: "Sync the status" }]);
   assert.ok(task);
   const created = await createTaskConversationsInTransaction(db, { tasks: [{ id: task.id, channelId: channel.id }], storageChannel: { id: channel.id, serverId: server.id, type: "channel" }, initiatingServerId: server.id });

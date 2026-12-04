@@ -73,11 +73,12 @@ async function seed(app: { baseUrl: string }) {
   });
   assert.equal(token.status, 200, await token.clone().text());
   const accessToken = (await token.json() as { access_token: string }).access_token;
+  // With a relation, so the only warnings are the object's (no step-3 relation warning).
   const send = async (body: Record<string, unknown>) => {
     const res = await fetch(`${app.baseUrl}/api/oauth/agent-events`, {
       method: "POST",
       headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ kind: "notification", summary: "checks failed on 3f4b1fd4", ...body }),
+      body: JSON.stringify({ kind: "notification", summary: "checks failed on 3f4b1fd4", relation: "author", ...body }),
     });
     return { status: res.status, body: await res.json() as any };
   };

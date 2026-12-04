@@ -38,6 +38,7 @@ const EXPECTED: Record<StoredActionCardActionType, ActionCardSecondFactorRule["s
   "agent:create": "none",
   "agent:migrate": "none",
   "channel:add_member": "none",
+  "channel:invite_external": "none",
   "feedback:submit": "none",
   "plan:upgrade": "none",
   "seats:add": "none",

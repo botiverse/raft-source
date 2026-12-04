@@ -50,6 +50,7 @@ import {
 import { requestAccountDeletion } from "../services/accountDeletion/requests";
 import { USER_FOREIGN_KEY_CLASSIFICATION, USER_NO_FOREIGN_KEY_PERSONAL_TABLES, type UserForeignKeyClassification } from "../services/accountDeletion/tableClassification";
 import { createAgent } from "../services/agentService";
+import { handleKeyColumns, isPersonHandleConfusable } from "../services/principalHandleService";
 import { deleteStoredUserAvatarIfUnused, isUserAvatarHashStillShown } from "../services/avatarService";
 import { agentHandedOverNoticeText } from "../services/agentActionRequiredNoticeService";
 import { __setEmailDeliveryObserverForTests, type EmailDelivery } from "../services/emailService";
@@ -202,6 +203,27 @@ test("a due account is retired and scrubbed, its receipt written, the request co
     assert.notEqual(again.id, human.id);
   } finally {
     emails.stop();
+  }
+});
+
+test("a deleted account's confusable keys go with its handle: the row holds none, and new people may take look-alikes of the old handle", async ({ seed }) => {
+  const t = randomUUID().replace(/[^a-f]/g, "").slice(0, 6).padEnd(6, "x");
+  const oldHandle = `lvan${t}`;
+  const human = await seed.human({ name: oldHandle, ...handleKeyColumns(oldHandle) });
+  assert.equal(await isPersonHandleConfusable(getDb(), `Ivan${t}`), true, "before deletion the look-alike is refused");
+  await dueRequest(human);
+  await runAccountDeletionCleanup({ deps: externalCalls().deps });
+
+  const after = await userRow(human.id);
+  assert.equal(after.name, deletedUserHandle(human.id));
+  assert.deepEqual([after.handleKeyA, after.handleKeyB, after.handleKeysExempt], [null, null, false]);
+
+  const legal = { acceptTerms: true, termsVersion: CURRENT_LEGAL_ACCEPTANCE.termsVersion, privacyVersion: CURRENT_LEGAL_ACCEPTANCE.privacyVersion };
+  // Ivan (capital I) matches the old handle by key B, LVAN by key A.
+  for (const name of [`Ivan${t}`, `LVAN${t}`]) {
+    const created = await createUser(`${name.toLowerCase()}-${randomUUID().slice(0, 8)}@example.test`, "password123", name, legal);
+    const [row] = await getDb().select().from(users).where(eq(users.id, created.id));
+    assert.equal(row!.handleKeysExempt, false, `${name} holds its own keys`);
   }
 });
 

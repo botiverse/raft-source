@@ -176,7 +176,11 @@ const FIXTURES = fileURLToPath(new URL("../fixtures/", import.meta.url));
 const fixture = (name: string) => JSON.parse(readFileSync(`${FIXTURES}${name}`, "utf8")) as Record<string, unknown>;
 const codex = parseRuntimeFormV2(fixture("codex.form.json"))!;
 const codexEdit = parseRuntimeFormV2(fixture("codex.edit.json"))!;
-const codexSources = (name: string): RuntimeFormV2Sources => ({ model: fixture(name) as RuntimeFormV2Sources[string] });
+const codexSources = (name: string): RuntimeFormV2Sources => ({
+  model: fixture(name) as RuntimeFormV2Sources[string],
+  // Task #113: the static Codex access select every Codex form names.
+  codexAccess: fixture("codex.option-source.codex-access.json") as RuntimeFormV2Sources[string],
+});
 
 test("select.custom_value: a combobox; any non-empty typed value is valid, required still needs one", () => {
   const sources = codexSources("codex.option-source.live.json");
@@ -188,7 +192,7 @@ test("select.custom_value: a combobox; any non-empty typed value is valid, requi
   assert.deepEqual(validateRuntimeFormV2(codex, sources, { ...values, model: "  " }), { model: "required" });
   assert.equal(runtimeFormV2Submission(codex, { ...values, model: " my-org/typed " }, sources).model, "my-org/typed");
   // Without the flag the same unlisted value is not a choice.
-  const strict = { model: { ...sources.model!, customValueAllowed: undefined } } as RuntimeFormV2Sources;
+  const strict = { ...sources, model: { ...sources.model!, customValueAllowed: undefined } } as RuntimeFormV2Sources;
   assert.deepEqual(validateRuntimeFormV2(codex, strict, { ...values, model: "my-org/typed" }), { model: "not_a_choice" });
 });
 

@@ -59,7 +59,6 @@ const entry = (id: string, over: Partial<InstalledConnectedApp> = {}): Installed
   editable: false,
   official: false,
   allowedScopes: [],
-  grantedScopes: [],
   category: "Other",
   publishStatus: "published",
   ...over,
@@ -156,7 +155,7 @@ test("Yours lists every App once: today's Installed list, the services, then the
     ["service", "wiki"],
     ["built", "own-draft"],
   ]);
-  assert.deepEqual(apps.map((app) => app.view.origin), ["marketplace", "shared", "internal", "marketplace", "internal", "internal"]);
+  assert.deepEqual(apps.map((app) => app.view.origin), ["marketplace", "shared", "internal", "marketplace", "url", "internal"]);
   assert.equal(new Set(apps.map((app) => app.key)).size, apps.length);
 });
 
@@ -164,9 +163,11 @@ test("the origin filter keeps the Apps from that origin, in their order", () => 
   const apps = mixed();
   const ids = (origin: Parameters<typeof filterYoursApps>[2], search = "") => filterYoursApps(apps, search, origin).map((app) => app.app.id);
   assert.deepEqual(ids("all"), ["tracker", "ledger", "own-installed", "notion", "wiki", "own-draft"]);
-  assert.deepEqual(ids("internal"), ["own-installed", "wiki", "own-draft"]);
+  assert.deepEqual(ids("internal"), ["own-installed", "own-draft"]);
   assert.deepEqual(ids("shared"), ["ledger"]);
   assert.deepEqual(ids("marketplace"), ["tracker", "notion"]);
+  // A service someone connected by its MCP server address is its own source (R12).
+  assert.deepEqual(ids("url"), ["wiki"]);
   // With the search: name, description, maker and client id, as today's lists.
   assert.deepEqual(ids("internal", " OWN "), ["own-installed", "own-draft"]);
   assert.deepEqual(ids("all", "acme"), ["tracker", "ledger"]);

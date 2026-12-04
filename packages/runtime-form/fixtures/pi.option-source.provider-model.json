@@ -37,7 +37,7 @@
     ]
   },
   "defaultValueByValue": {
-    "deepseek": "deepseek/deepseek-v4-pro"
+    "deepseek": "deepseek/deepseek-flash"
   },
   "customValueAllowedByValue": {
     "deepseek": false

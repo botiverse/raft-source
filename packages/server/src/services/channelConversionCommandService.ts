@@ -7,9 +7,10 @@ import { channelConversionCommands } from "../db/schema";
 import { JointActorUnavailableError, lockJointUsersFirst } from "./jointHumanMembershipMirror";
 import {
   ChannelConversionBusyError, ChannelConversionError, startChannelToJointConversion, retryChannelConversionJob,
-  cancelChannelConversionJob, getChannelConversionJob,
+  cancelChannelConversionJob, getChannelConversionJob, runOnlineMoveJob,
   type ChannelConversionPrivacyRevalidator,
 } from "./channelConversionService";
+import { ensureChannelConversionTask, wakeChannelConversionTasks } from "./channelConversionTasks";
 
 type CommandRow = typeof channelConversionCommands.$inferSelect;
 export type ChannelConversionCommandId = string & { readonly __channelConversionCommandId: unique symbol };
@@ -91,15 +92,23 @@ export async function executeConversionCommand(id: string, wait = true,
     if (!command || command.status !== "pending") return command ?? null;
     try {
       const job = await tx.transaction(async (operation) => {
-        if (command.kind === "start") {
-          if (requesterUnavailable) throw new ChannelConversionError("This account is being deleted", "requester_unavailable");
-          const started = await startChannelToJointConversion({ serverId: command.serverId, sourceChannelId: command.sourceChannelId,
-            createdByUserId: command.requestedByUserId, transaction: operation, tracePreJobPhase,
-            revalidateExternalPrivacy });
-          return started.status === "failed" ? await retryChannelConversionJob(started.id, operation) : started;
-        }
-        if (!command.jobId) throw new ChannelConversionError("Conversion job not found", "job_not_found");
-        return command.kind === "retry" ? await retryChannelConversionJob(command.jobId, operation) : await cancelChannelConversionJob(command.jobId, operation);
+        const settled = await (async () => {
+          if (command.kind === "start") {
+            if (requesterUnavailable) throw new ChannelConversionError("This account is being deleted", "requester_unavailable");
+            const started = await startChannelToJointConversion({ serverId: command.serverId, sourceChannelId: command.sourceChannelId,
+              createdByUserId: command.requestedByUserId, transaction: operation, tracePreJobPhase,
+              revalidateExternalPrivacy });
+            return started.status === "failed" ? await retryChannelConversionJob(started.id, operation) : started;
+          }
+          if (!command.jobId) throw new ChannelConversionError("Conversion job not found", "job_not_found");
+          return command.kind === "retry" ? await retryChannelConversionJob(command.jobId, operation) : await cancelChannelConversionJob(command.jobId, operation);
+        })();
+        // The job's durable task (channelConversionTasks.ts), in the
+        // transaction that started or re-armed it, under its conversion lock:
+        // one for its epoch unless one is open. The lane is woken once the
+        // command committed (runConversionCommand, the worker's pass).
+        await ensureChannelConversionTask(operation, settled.id);
+        return settled;
       });
       const [completed] = await tx.update(channelConversionCommands).set({ status: "completed", jobId: job.id, updatedAt: new Date() })
         .where(eq(channelConversionCommands.id, id)).returning();
@@ -135,7 +144,23 @@ export async function runConversionCommand(input: Parameters<typeof admitConvers
   }
   const job = await getChannelConversionJob(result.jobId);
   if (!job) throw new ChannelConversionError("Conversion job not found", "job_not_found");
-  return job;
+  // U1: an online move's first batch (forward after a start, back after a
+  // cancel) runs right after the command committed, not in its transaction;
+  // the job's task drives the rest. A failure here leaves it to the task.
+  // The lane is woken after that batch, not before: woken at the commit, its
+  // slice would race the batch here for the job's lock (one of them busy).
+  try {
+    if (job.status === "running" && (job.phase === "online_prepare_threads" || job.phase === "online_move" || job.phase === "online_cancel")) {
+      try {
+        return (await runOnlineMoveJob(job.id, { maxBatches: 1 })) ?? job;
+      } catch (error) {
+        console.warn("[ChannelConversionCommand] online move batch after the command failed; the job's task resumes it", { jobId: job.id, error });
+      }
+    }
+    return job;
+  } finally {
+    wakeChannelConversionTasks();
+  }
 }
 
 export async function runConversionCommandWorkerPass(
@@ -146,6 +171,7 @@ export async function runConversionCommandWorkerPass(
     .where(eq(channelConversionCommands.status, "pending")).orderBy(asc(channelConversionCommands.createdAt)).limit(8);
   for (const row of rows) {
     const command = await executeConversionCommand(row.id, false, undefined, revalidateExternalPrivacy);
+    if (command?.status === "completed") wakeChannelConversionTasks();
     if (command && command.status !== "pending") await onSettled?.(command.sourceChannelId);
   }
   return rows.length;

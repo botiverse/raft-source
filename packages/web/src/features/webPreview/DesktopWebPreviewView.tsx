@@ -1,10 +1,11 @@
 import { useEffect, useRef } from "react";
 import type { DesktopWebPreviewBridge } from "@botiverse/raft-shared";
 
+import { NATIVE_BROWSER_ATTRIBUTE } from "../../utils/externalLeave";
 import { useNativeViewPlaceholder } from "./useNativeViewPlaceholder";
 
 /**
- * The desktop web preview view (desktop_web_preview_view_v0): in Raft
+ * The desktop web preview view: in Raft
  * Desktop the page shows in a real browser view the shell lays over this
  * placeholder (apps/desktop main/webPreviewView.ts), since most sites refuse
  * to be framed. The placeholder reports its box (CSS px, relative to the
@@ -35,6 +36,7 @@ export function DesktopSiteView({ bridge, url, title }: { bridge: DesktopWebPrev
       aria-label={title}
       role="region"
       data-testid="web-preview-native"
+      {...{ [NATIVE_BROWSER_ATTRIBUTE]: "" }}
       data-covered={covered ? "" : undefined}
     >
       {snapshot ? (

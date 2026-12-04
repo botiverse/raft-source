@@ -1,5 +1,7 @@
+import { isAutoReadHeld } from "./autoReadHold";
 import { useMessageStore } from "./messageStore";
 import type { Message } from "./messageStore";
+import { focusedCompanionThreadChannelIds } from "./openThreadReadSaved";
 import { useThreadStore } from "./threadStore";
 import { isShownReadIn, threadConversationsOnScreenIn } from "./threadUnreadLocal";
 
@@ -7,10 +9,13 @@ import { isShownReadIn, threadConversationsOnScreenIn } from "./threadUnreadLoca
  * Which thread-like conversations are in front of the person, and what a live
  * reply in one does to its unread (#triage:#157). Every place outside the
  * thread store that counts a live reply asks here, so they agree: "if I can
- * see it, it's read". The rules themselves live in threadUnreadLocal.
+ * see it, it's read". Includes focused companion object-window thread panels (#377).
  */
 export function threadConversationsOnScreen(): string[] {
-  return threadConversationsOnScreenIn(useThreadStore.getState());
+  const base = threadConversationsOnScreenIn(useThreadStore.getState());
+  const companion = focusedCompanionThreadChannelIds();
+  if (companion.length === 0) return base;
+  return [...new Set([...base, ...companion])];
 }
 
 /**
@@ -19,12 +24,21 @@ export function threadConversationsOnScreen(): string[] {
  * acts in it, so its replies count like anywhere else.
  */
 export function isConversationShownRead(channelId: string): boolean {
-  return isShownReadIn(useThreadStore.getState(), channelId);
+  if (isAutoReadHeld(channelId)) return false;
+  if (isShownReadIn(useThreadStore.getState(), channelId)) return true;
+  return focusedCompanionThreadChannelIds().includes(channelId);
 }
 
 export function isOwnMessage(message: Pick<Message, "senderType" | "senderId"> | null | undefined): boolean {
   const currentUserId = useMessageStore.getState().currentUserId;
   return !!message && message.senderType === "user" && !!currentUserId && message.senderId === currentUserId;
+}
+
+/** A live reply that mentions the person: it lights the @ of its thread, and of the row that counts the thread. */
+export function replyMentionsCurrentUser(reply: Pick<Message, "mentions"> | null | undefined): boolean {
+  const currentUserId = useMessageStore.getState().currentUserId;
+  if (!reply || !currentUserId) return false;
+  return (reply.mentions ?? []).some((mention) => mention.type === "user" && mention.id === currentUserId);
 }
 
 /**

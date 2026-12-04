@@ -1,6 +1,5 @@
 import { fixturePasswordHash } from "../test/integration/credentials";
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { eq } from "drizzle-orm";
 import { getDb } from "../db/index";
@@ -34,7 +33,6 @@ async function getJourneysForUser(userId: string) {
 afterEach(async () => {
   __setEmailDeliveryObserverForTests(null);
   resetOnboardingEmailJourneyTestOverrides();
-  await closeTestDatabase().catch(() => {});
 });
 
 test("both onboarding deliveries use only a usable display name, never a username fallback", async ({ db }) => {

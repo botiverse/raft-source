@@ -1,28 +1,23 @@
-import { deferredDialog, deferredPanel } from "../../boot/deferredUi";
-import { PanelLoading } from "../../components/layout/PanelLoading";
-import { COMPOSER_EDGE_CLASS, composerHostClassName, END_FADE_ABOVE_COMPOSER, TIMELINE_END_ABOVE_COMPOSER, TIMELINE_START_ABOVE_ROW, TIMELINE_ROW_INSET } from "../../components/message/composerHost";
+import { deferredDialog } from "../../boot/deferredUi";
+import { COMPOSER_EDGE_CLASS, COMPOSER_EXPAND_CHAIN_CLASS, COMPOSER_EXPANDED_LIST_STRIP_CLASS, composerHostClassName, END_FADE_ABOVE_COMPOSER, TIMELINE_END_ABOVE_COMPOSER, TIMELINE_START_ABOVE_ROW, TIMELINE_ROW_INSET } from "../../components/message/composerHost";
 import CloseButton from "../../components/ui/CloseButton";
 import { Suspense, useContext, useEffect, useId, useLayoutEffect, useRef, useState, useMemo, useCallback } from "react";
-import type { ComponentType, ReactNode } from "react";
+import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
-import { Paperclip, ListTodo, ArrowDown, X } from "lucide-react";
+import { ArrowDown, PanelsTopLeft, X } from "lucide-react";
 import { useChannelHeadToggles } from "./useChannelHeadToggles";
 import type { HeadToggleSurface } from "./useChannelHeadToggles";
+import { openHeaderProfile, resolveWindowHeadProfile } from "./openHeaderProfile";
 import { ChatPanelNoChannel } from "./ChatPanelNoChannel";
 import {
   Badge,
-  ConversationPanelBody,
   ConversationPanelContent,
   ConversationPanelFooter,
   ConversationPanelRoot,
-  ConversationPanelTabs,
+  PanelAction,
+  PanelMeta,
   PanelTitle,
-  SortableTabsList,
-  SortableTabsTab,
-  Tabs,
-  TabsLabel,
   toast,
-  useOrderedTabs,
   Button,
   MessageListEndFade,
   PanelNotice,
@@ -36,7 +31,7 @@ import { MessageIcon, JoinChannelIcon } from "@botiverse/ricons";
 import { MessageListJumpPill } from "@botiverse/raft-ui/wip";
 import SOSDialog from "../../components/message/SOSDialog";
 import { LoungeUnarchiveAction } from "./LoungeUnarchiveAction";
-import ChannelTasksPanel from "../../components/task/ChannelTasksPanel";
+import { DeferredChannelTasksPanel as ChannelTasksPanel } from "../../components/task/DeferredChannelTasksPanel";
 import { useChannelSideCardStore } from "../../store/channelSideCardStore";
 import { trackChannelTabSelected, trackConversationHeaderAction } from "../../analytics/entries";
 import type { ChannelSideCard } from "../../store/channelSideCardStore";
@@ -46,7 +41,7 @@ import { useChannelPrefs } from "./useChannelPrefs";
 import { LoungeAvatar } from "../../components/agent/LoungeAvatar";
 import type { Channel } from "../../store/channelStore";
 import { slackSyncHeaderState } from "../../components/channel/slackSyncHeaderState";
-import { canToggleActivityMute, matchesActivityMuteState, matchesMessageDisplayPrefsState } from "../../store/channelDomain";
+import { canReactInChannel, canToggleActivityMute, matchesActivityMuteState, matchesMessageDisplayPrefsState } from "../../store/channelDomain";
 import {
   CONTEXT_BEYOND_HISTORY_ERROR,
   CONTEXT_NOT_FOUND_ERROR,
@@ -59,7 +54,7 @@ import type {
 } from "../../store/messageStore";
 import { isRemovedAppBot, useAgentStore } from "../../store/agentStore";
 import { useServerStore } from "../../store/serverStore";
-import { PLAN_CONFIG, getEffectiveLimits } from "@botiverse/raft-shared";
+import { PLAN_CONFIG, getEffectiveLimits, isSubConversationType } from "@botiverse/raft-shared";
 import type { ServerPlan } from "@botiverse/raft-shared";
 import { CHAT_TAB_QUERY_PARAM, useAppNavigate, useMobileBack } from "../../hooks/useAppNavigate";
 import { useContentSlotBack } from "../../components/layout/contentSlotBack";
@@ -67,6 +62,8 @@ import { useConversationSearchParams } from "./useConversationSearchParams";
 import { useRetireJump } from "../../hooks/useRetireJump";
 import { findLocatedMessageRow, useKeyboardJumpFocus } from "../../hooks/useKeyboardJumpFocus";
 import { useServerPermissions } from "../../hooks/useServerPermissions";
+import { useChannelAuthority } from "../../hooks/useChannelAuthority";
+import { CHANNEL_MANAGE_ENTRY_CAPABILITIES, knownCapabilities } from "../../store/channelAuthorityStore";
 import { useChannelFirstPageSettled } from "../../hooks/useChannelFirstPageSettled";
 import { useJoinDeferred } from "../../store/joinDeferred";
 import { rosterHumanAsMember } from "../../utils/rosterHumanAsMember";
@@ -82,23 +79,20 @@ import { useVisibleMessageWindowStore, VisibleMessageTranslations } from "../../
 import type { OpenThreadRequest } from "../../store/threadStore";
 import Banner from "../../components/ui/Banner";
 import HistoryLimitBanner from "../../components/message/HistoryLimitBanner";
-import HistoryPaywall from "../../components/message/HistoryPaywall";
+import { DeferredHistoryPaywall as HistoryPaywall } from "../../components/message/DeferredHistoryPaywall";
 import { historyPaywallPlace } from "../../components/message/historyPaywallLabels";
 import { useHiddenTarget } from "../../store/hiddenHistoryStore";
 import { showToast } from "../../components/toastBridge";
-import { useProfileStore } from "../../store/profileStore";
+import { noteMessageOpenIntent } from "../../utils/messageNotFoundTrace";
 import MessageItem, { buildMentionMap } from "../../components/message/MessageItem";
 import HistoryTopState from "../../components/message/HistoryTopState";
 import { MessageInput } from "../composer/MessageInput";
 import type { ComposerReference } from "../composer/composerTypes";
 import MessageTimeline from "../../components/message/MessageTimeline";
-import type {
-  MessageTimelineHandle,
-  MessageTimelineLeadingRow,
-  MessageTimelineSource,
-} from "../../components/message/MessageTimeline";
+import type { MessageTimelineHandle, MessageTimelineLeadingRow, MessageTimelineSource } from "../../components/message/MessageTimeline";
 import { useToastViewportFloor } from "../../components/toastViewportBottom";
-import SelectModeToolbar, { SELECT_MODE_LIST_RESERVE_CLASS, SelectModeListEnd, useExitSelectionReturningFocus } from "../../components/message/SelectModeToolbar";
+import { DeferredSelectModeToolbar as SelectModeToolbar, SelectModeListEnd } from "../../components/message/DeferredSelectModeToolbar";
+import { SELECT_MODE_LIST_RESERVE_CLASS, useExitSelectionReturningFocus } from "../../components/message/selectModeHelpers";
 import { SelectShareLightbox } from "../../components/message/DeferredSelectShareLightbox";
 import type { ValidatedScreenshot } from "../../utils/screenshotBudget";
 import { buildSelectedMessagePermalinks, formatCopyLinksToast, formatForwardSelectionBlockedMessage, forwardAvailability, getForwardableMessages } from "../../components/message/forwardSelectionUtils";
@@ -118,23 +112,19 @@ import EmptyState from "../../components/ui/EmptyState";
 import { useLocation } from "react-router-dom";
 import MessageLinkUnavailable from "../../components/deeplinks/MessageLinkUnavailable";
 import { OpenInAppRowSlot } from "../../components/deeplinks/OpenInAppRowSlot";
-import { ChannelAnnouncementStrip } from "../../components/channel/ChannelAnnouncementStrip";
-import { ChannelConversionStrip } from "../../components/channel/ChannelConversionStrip";
+import { ChannelAnnouncementStrip, ChannelAnnouncementStripPlaceholder } from "../../components/channel/ChannelAnnouncementStrip";
+import { DeferredChannelConversionStrip as ChannelConversionStrip } from "../../components/channel/DeferredChannelConversionStrip";
 import { CHANNEL_ANNOUNCEMENT_ROW_ID } from "../../components/channel/channelAnnouncementParts";
-import { useChannelAnnouncement } from "../../store/channelAnnouncementStore";
-import { conversationPathOf, useLandedMessageLink } from "../../components/deeplinks/deepLinksFlag";
+import { useChannelAnnouncement, useChannelAnnouncementPending } from "../../store/channelAnnouncementStore";
+import { conversationPathOf, landedMessageLink } from "../../components/deeplinks/deepLinksFlag";
 import AvatarSlot from "../../components/ui/AvatarSlot";
 import { ChannelIcon } from "../../components/channel/channelKindIcon";
 import { selectChannelTaskBucket, useTaskStore } from "../../store/taskStore";
 import type { Task } from "../../store/taskStore";
-import { isTaskV2Task } from "../../utils/taskConversation";
 import ChannelFilesCard from "../../components/message/ChannelFilesCard";
-import { ChannelFilesPanel } from "../../components/message/DeferredChannelFilesPanel";
-import { TASK_V2_CONVERSATIONS_FLAG_KEY, useServerFeatureFlag } from "../../store/serverFeatureFlags";
 import { activeAreaSection, ChannelSideFloatSlot, SideArtifactPortal, SideSectionPortal, useSideSections } from "../../components/task/ChannelSideArea";
 import type { SideAreaArtifact } from "../../components/task/ChannelSideArea";
 import { getHistoryTopState, historyBoundaryVariant } from "../../utils/historyTopState";
-import { touchDragRegion } from "../../utils/touchDragRegion";
 import { useShortcut } from "../shortcuts/useShortcut";
 import ThreadPanelSystemMessageGroupDisclosure from "../../components/message/ThreadPanelSystemMessageGroupDisclosure";
 import { buildSystemMessageRenderStates, foldedSystemMessageIds } from "../../components/message/systemMessageGrouping";
@@ -155,26 +145,31 @@ import NotificationActivationBanner, {
   isNotificationActivationComposerEligible,
 } from "../../components/message/NotificationActivationBanner";
 import type { ForwardDelivery } from "../../components/message/ForwardComposerDialog";
-import type { TasksPanelProps } from "../../components/task/TasksPanel";
 import { resolveAgentDmProfileSource } from "../../components/layout/agentDmProfileSource";
 import { resolveDmPeerAvatarFromDirectory } from "../../components/layout/dmPeerAvatar";
-import HostedCindyFailedBanner from "../../components/agent/HostedCindyFailedBanner";
+import { AgentDmComposerNotices } from "../../components/agent/AgentDmComposerNotices";
 import { AgentTypingLine, AgentTypingListEnd, END_FADE_UNDER_AGENT_TYPING_LINE_CLASS } from "../../components/message/AgentTypingLine";
 import { AgentContextViewSectionSlot } from "../../components/agentContextView/AgentContextViewSlots";
 import { useAgentSideSectionOpen } from "../../components/agent/agentSideSectionOpen";
-import { isJointChannelReadOnly, jointChannelGraceEndsAt, useRerenderAtJointDeadline } from "../../utils/jointChannelLimit";
+import { isExternalFreezeActive, useRerenderAtJointDeadline } from "../../utils/jointChannelLimit";
 import { ChannelLimitLockedBanner, ExternalFreezeNotice } from "./ChannelLimitBanners";
 import { openChannelWindow, openLatestChannelWindow } from "../../store/channelWindowOpen";
+import { useOwnerDocument } from "../../utils/ownerDocument";
+import { useObjectWindow } from "../objectWindows";
 import { MessagesLoading } from "../../boot/bootSkeletons";
 import { useChatPanelViewSwitch } from "./useChatPanelViewSwitch";
 import { AssistantPausedNotice } from "../../assistant/AssistantPaused";
-import { AssistantOtterAnchor } from "../../assistant/AssistantOtter";
+import { DeferredAssistantOtterAnchor as AssistantOtterAnchor } from "../../assistant/DeferredAssistantOtter";
 import RemovedAppBotDmNotice from "../../components/message/RemovedAppBotDmNotice";
-import { agentOffersLounge, useAgentLoungeEnabled, useLoungeAgentName, useOpenAgentLounge } from "../../components/agent/agentLounge";
+import { agentOffersLounge, formatLoungeTitle, useAgentLoungeEnabled, useLoungeAgentName, useOpenLoungeRoom } from "../../components/agent/agentLounge";
+import { useRememberAgentConversationSide } from "../../components/agent/agentConversationSideMemory";
+import { AgentConversationHeading } from "./AgentConversationHeading";
+import { AgentConversationMenu } from "./AgentConversationMenu";
+import type { AgentConversationSide } from "./AgentConversationHeading";
 import ReadOnlyComposer from "../../components/message/ReadOnlyComposer";
 import AgentActivitySubscription from "../../components/agent/AgentActivitySubscription";
 import { ChatPanelMessageRenderScope } from "./ChatPanelMessageRenderScope";
-import { normalizeActivityMuteSettings, normalizeMessageDisplaySettings, resolveChatPanelQueryFocusMessageId, WORKING_ID_SEPARATOR } from "./chatPanelHelpers";
+import { chatPanelSearchParamsFor, getThreadParentMessageIdFromParam, normalizeActivityMuteSettings, normalizeMessageDisplaySettings, resolveChatPanelQueryFocusMessageId, urlNamesAnotherConversation, WORKING_ID_SEPARATOR } from "./chatPanelHelpers";
 import { ActivityMutedBadge } from "./ActivityMutedBadge";
 import { ChannelSlackSyncBadge } from "./ChannelSlackSyncBadge";
 import { AgentDMStatus } from "./AgentDMStatus";
@@ -183,7 +178,6 @@ import { useShortcutLayer } from "../../features/shortcuts/useShortcutLayer";
 import { copyTextToClipboard } from "../../utils/selectMarkdown";
 
 const ForwardComposerDialog = deferredDialog(() => import("../../components/message/ForwardComposerDialog"));
-const TasksPanel = deferredPanel<TasksPanelProps>(() => import("../../components/task/TasksPanel"));
 // Workspace Artifacts' "Send to conversation" lists this server's conversations through core (S5).
 installArtifactShareHost();
 installArtifactAttachmentSavedStandIn();
@@ -191,8 +185,6 @@ installArtifactSessionScope();
 
 // Stable empty-prop bag for the mobile back button (task #709).
 const CHAT_MOBILE_BACK_PROPS = { "data-testid": "chat-mobile-back" } as const;
-
-type ChatPanelTab = "chat" | "tasks" | "files";
 
 // The activity-mute error banner persists until dismissed, so store the stable
 // message key (not a formatted string) and resolve it at render time — otherwise
@@ -205,11 +197,13 @@ type MessageDisplayPrefsErrorKey =
   | "message.chatPanel.loadMessageDisplayPrefsError"
   | "message.chatPanel.collapseLongMessagesError";
 const SELECTION_TOAST_OPTIONS = { icon: false, dismissible: false } as const;
-type PanelTabItem<T extends string> = {
-  id: T;
-  label: string;
-  icon: ComponentType<{ size?: number; className?: string }>;
-};
+const EMPTY_SEARCH_PARAMS = new URLSearchParams();
+
+/** A thread's reply `msg` (not its parent, not in this channel's window) whose focus retired (rightPanelUrlSync). */
+function isRetiredThreadReply(msg: string, threadParam: string, channelId: string): boolean {
+  return msg !== getThreadParentMessageIdFromParam(threadParam)
+    && !useMessageStore.getState().channelMessages[channelId]?.some((message) => message.id === msg);
+}
 
 export function ChatPanel({
   channel,
@@ -223,6 +217,8 @@ export function ChatPanel({
   // Stryker restore all
   composerReference,
   ownsUrl = true,
+  inWindow,
+  openThreadParentMessageId,
   onOpenThread,
   onOpenProfile,
   onSearchChannel,
@@ -243,25 +239,21 @@ export function ChatPanel({
    * tab are that page's, so this panel neither reads nor writes them.
    */
   ownsUrl?: boolean;
+  /** Chat object window chrome: omits repeated title/icon, routes local side cards, and replaces Expand with Open in main window. */
+  inWindow?: {
+    onOpenInMain: () => void;
+    onSwitchAgentSide?: (side: AgentConversationSide) => void;
+    sideCards?: { tasks: boolean; files: boolean; onToggle: (card: ChannelSideCard) => void };
+  };
+  /** Parent message ID open in an independent container thread pane (e.g. Chat object window). */
+  openThreadParentMessageId?: string | null;
   onOpenThread?: (request: OpenThreadRequest) => void;
   onOpenProfile?: (kind: "agent" | "human", id: string) => void;
   onSearchChannel?: (channelId: string) => void;
 }) {
   // A toast sits above this panel's footer: the composer or the bar in its place (toastViewportBottom.ts).
   const toastFloorRef = useToastViewportFloor();
-  const { formatMessage, formatDate } = useIntl();
-  // Task v2 moves Tasks and Files out of the tab row into cards opened from
-  // the header; without the flag the three tabs stay exactly as they were.
-  const taskV2 = useServerFeatureFlag(TASK_V2_CONVERSATIONS_FLAG_KEY).enabled;
-  const chatPanelTabs = useMemo<PanelTabItem<ChatPanelTab>[]>(() => taskV2
-    ? [
-      { id: "chat", icon: MessageIcon, label: formatMessage({ id: "message.chatPanel.tabChat" }) },
-    ]
-    : [
-      { id: "chat", icon: MessageIcon, label: formatMessage({ id: "message.chatPanel.tabChat" }) },
-      { id: "tasks", icon: ListTodo, label: formatMessage({ id: "message.chatPanel.tabTasks" }) },
-      { id: "files", icon: Paperclip, label: formatMessage({ id: "message.chatPanel.tabFiles" }) },
-    ], [formatMessage, taskV2]);
+  const { formatMessage } = useIntl();
   // Keep locale-bound formatMessage out of effect/handler deps: effects that
   // load activity-mute state or reset selection must NOT re-run on a language
   // switch (that would clobber in-flight state). Render + the tab-label memo use
@@ -290,16 +282,27 @@ export function ChatPanel({
   // The timeline's visible window feeds translation through a store read by
   // <VisibleMessageTranslations>, so scrolling never re-renders this panel.
   const translationWindow = useVisibleMessageWindowStore();
+  const ownerDocument = useOwnerDocument();
+  const isObjectWindow = useObjectWindow() !== null;
+  const effectiveOwnsUrl = ownsUrl && !isObjectWindow;
+  const companionLoadOptions = useMemo(
+    () => (isObjectWindow ? { takeCurrent: false as const, ownerDocument } : undefined),
+    [isObjectWindow, ownerDocument],
+  );
   const loadMessageContext = useMessageStore((s) => s.loadMessageContext);
   const loadOlderMessages = useMessageStore((s) => s.loadOlderMessages);
   const loadNewerMessages = useMessageStore((s) => s.loadNewerMessages);
-  const highlightedMessageId = useMessageStore((s) => s.highlightedMessageId);
-  const highlightNonce = useMessageStore((s) => s.highlightNonce);
+  const [localHighlight, setLocalHighlight] = useState<{ id: string; nonce: number } | null>(null);
+  const storeHighlightedMessageId = useMessageStore((s) => s.highlightedMessageId);
+  const storeHighlightNonce = useMessageStore((s) => s.highlightNonce);
+  const highlightedMessageId = isObjectWindow ? (localHighlight?.id ?? null) : storeHighlightedMessageId;
+  const highlightNonce = isObjectWindow ? (localHighlight?.nonce ?? 0) : storeHighlightNonce;
   const transientFocusRequest = useMessageStore((s) => s.transientFocusRequest);
   const consumeTransientFocusRequest = useMessageStore((s) => s.consumeTransientFocusRequest);
   const setHighlightedMessageId = useMessageStore((s) => s.setHighlightedMessageId);
   const exitContextWindow = useMessageStore((s) => s.exitContextWindow);
   const setNearBottom = useMessageStore((s) => s.setNearBottom);
+  const markChannelReadIfFocused = useMessageStore((s) => s.markChannelReadIfFocused);
   // Narrow subscription: only the current channel's unread count, not the whole
   // unreadCounts Record. The reducer rebuilds that Record (new ref) on every
   // `message:new`, so subscribing to it re-rendered ChatPanel on every inbound
@@ -311,12 +314,15 @@ export function ChatPanel({
   const { scope: historyPaywallScope, channelName: historyPaywallChannel } = historyPaywallPlace(channel);
   // A jump's target behind the window (the context route's history_limited
   // answer): the paywall centers on it, at the top of the list (task #8).
+  const isSubConversation = isSubConversationType(channel?.type);
   const hiddenTarget = useHiddenTarget(channelId);
   const showsHiddenTarget = contextLoadError === CONTEXT_BEYOND_HISTORY_ERROR && hiddenTarget !== null;
   const openHiddenTargetReplies = useCallback(() => {
-    if (!channelId || !hiddenTarget) return;
-    void useThreadStore.getState().openThread({ parentChannelId: channelId, parentMessageId: hiddenTarget.target.id });
-  }, [channelId, hiddenTarget]);
+    if (!channelId || !hiddenTarget || isSubConversation) return;
+    const request: OpenThreadRequest = { parentChannelId: channelId, parentMessageId: hiddenTarget.target.id };
+    if (onOpenThread) onOpenThread(request);
+    else void useThreadStore.getState().openThread(request);
+  }, [channelId, hiddenTarget, isSubConversation, onOpenThread]);
   // A jump to a message that is not there (or not for this reader): say so
   // where it is seen, not in a notice at the top of a list scrolled to the
   // bottom. Once per jump: the store's flag is taken here.
@@ -326,8 +332,8 @@ export function ChatPanel({
   // list, the same words for deleted and not-yours, instead of the toast over
   // the newest messages. Moving around inside the app keeps the toast.
   const location = useLocation();
-  const landedLink = useLandedMessageLink(location.pathname, location.search);
-  const landedLinkTarget = landedLink.enabled && landedLink.target?.channelId === channelId ? landedLink.target : null;
+  const landedLink = isObjectWindow ? null : landedMessageLink(location.pathname, location.search);
+  const landedLinkTarget = landedLink?.channelId === channelId ? landedLink : null;
   // Only the server's final answer (400/403/404); a failed read (5xx,
   // offline) keeps the toast and the newest messages, as before.
   const showLinkUnavailable = landedLinkTarget !== null && contextLoadError === CONTEXT_NOT_FOUND_ERROR;
@@ -355,15 +361,19 @@ export function ChatPanel({
   const holdForLandedLink = !landedSettledRef.current && !landedHoldExpired;
   useChatPanelViewSwitch(channelId, { unavailable: showLinkUnavailable, held: holdForLandedLink, loading, hasMessages: shouldShowMessageTimeline });
   useEffect(() => {
-    if (!pendingNotFoundToast || !useMessageStore.getState().pendingNotFoundToast) return;
+    if (isObjectWindow || !pendingNotFoundToast || !useMessageStore.getState().pendingNotFoundToast) return;
     useMessageStore.setState({ pendingNotFoundToast: false });
     if (showLinkUnavailable) return;
+    // The failed context read's trace id (bug #555): the warning toast gets no recent-failure id of its own.
+    const traceId = useMessageStore.getState().contextNotFoundTraceId;
     showToast({
       title: formatMessage({ id: "message.chatPanel.messageNotFound" }),
       description: formatMessage({ id: "message.chatPanel.messageNotFoundHint" }),
       type: "warning",
+      ...(traceId ? { data: { traceId } } : {}),
     });
-  }, [pendingNotFoundToast, formatMessage, showLinkUnavailable]);
+  }, [pendingNotFoundToast, formatMessage, isObjectWindow, showLinkUnavailable]);
+  const contextNotFoundTraceId = useMessageStore((s) => s.contextNotFoundTraceId);
   // Upgraded while this channel was cut (server:plan-updated): the paywall
   // goes and the older messages load above, no reload (task #8, frame 12).
   const historyPlan = useServerStore((s) => s.billing?.plan || s.current?.plan);
@@ -403,7 +413,7 @@ export function ChatPanel({
   const setChannelMessageDisplayPrefsState = useChannelStore((s) => s.setMessageDisplayPrefsState);
   const currentServer = useServerStore((s) => s.current);
   const billing = useServerStore((s) => s.billing);
-  const loadBilling = useServerStore((s) => s.loadBilling);
+  const ensureBilling = useServerStore((s) => s.ensureBilling);
   const serverSlug = currentServer?.slug;
   const routeMobileBack = useMobileBack(serverSlug ? `/s/${serverSlug}` : "/");
   // Opened from Activity on a phone (pushed over its list): Back returns to that list. A Guest's channel is its
@@ -412,33 +422,19 @@ export function ChatPanel({
   const channelMobileBack = contentSlotBack ?? (currentServer?.role === "guest" ? undefined : routeMobileBack);
   const nav = useAppNavigate();
   // oxlint-disable-next-line react-doctor/no-event-handler -- not an event: ownsUrl is fixed per host (the page's conversation, or the popover's DM) and only picks which params the panel reads.
-  const [searchParams, setSearchParams] = useConversationSearchParams(ownsUrl);
+  const [searchParams, setSearchParams] = useConversationSearchParams(effectiveOwnsUrl);
   const [forwardComposer, setForwardComposer] = useState<{
     messages: Message[];
     skippedCount: number;
     nestedForwardCount: number;
   } | null>(null);
-  const channelPanelTabOrder = useServerStore((s) => s.sidebarOrder.channelPanelTabOrder);
-  const updateSidebarOrder = useServerStore((s) => s.updateSidebarOrder);
-  const orderedTabs = useOrderedTabs(chatPanelTabs, channelPanelTabOrder);
-  const visibleTabs = useMemo(
-    () => {
-      // Threads only have the chat surface — no per-thread tasks or files
-      // boards (stdrc msg=71334a2d 2026-05-27).
-      // oxlint-disable-next-line react-doctor/no-event-handler -- YMNNE-family: pre-existing non-bug site grandfathered; rule now gates new code (see docs/frontend/render-cost-contract.md)
-      if (channel?.type === "thread") return orderedTabs.filter((tab) => tab.id === "chat");
-      return orderedTabs;
-    },
-    [channel?.type, orderedTabs],
-  );
-
-  // Keyed on the server id: the server object is replaced on unrelated
-  // updates, which used to re-fetch billing each time.
+  // After the first page settles (never competing with the chat render), on every open: ensureBilling
+  // keeps this server's recent billing instead of re-reading it; plan changes come via server:plan-updated.
   const currentServerId = currentServer?.id ?? null;
   useEffect(() => {
-    if (!currentServerId) return;
-    void loadBilling();
-  }, [currentServerId, loadBilling]);
+    if (!currentServerId || !channelFirstPageSettled) return;
+    void ensureBilling();
+  }, [channelFirstPageSettled, currentServerId, ensureBilling]);
 
   const activityMuteSupported =
     !!channelId &&
@@ -448,7 +444,9 @@ export function ChatPanel({
   // WIDER type contract than Activity mute: the server accepts every
   // non-thread channel (DM included — only threads are rejected, they are
   // managed by the parent). Membership is still required for non-DM channels,
-  // same as before; DMs are only ever visible to their participants.
+  // same as before; DMs are only ever visible to their participants. A Lounge
+  // too: the server answers 404 to someone who is not its member, so a
+  // person, who is not one, is not offered the setting there.
   const messageDisplayPrefsSupported =
     !!channelId &&
     channel?.type !== "thread" &&
@@ -515,6 +513,7 @@ export function ChatPanel({
 
     // oxlint-disable-next-line react-doctor/no-adjust-state-on-prop-change
     setMessageDisplayPrefsLoading(true);
+    if (!channelFirstPageSettled) return;
     api.get(`/channels/${channelId}/message-display-settings`)
       .then((res) => {
         if (canceled) return;
@@ -532,66 +531,38 @@ export function ChatPanel({
     return () => {
       canceled = true;
     };
-  }, [messageDisplayPrefsSupported, joinDeferred, channelId, setChannelMessageDisplayPrefsState]);
+  }, [channelFirstPageSettled, messageDisplayPrefsSupported, joinDeferred, channelId, setChannelMessageDisplayPrefsState]);
 
-  const reorderTabs = useCallback((nextOrder: ChatPanelTab[]) => {
-    void updateSidebarOrder({ channelPanelTabOrder: nextOrder });
-  }, [updateSidebarOrder]);
-  // Stryker disable next-line ArrowFunction,ArrayDeclaration: sortable tab value mirrors visibleTabs; source contract and browser validation cover the raft-ui composition.
-  const visibleTabIds = useMemo(() => visibleTabs.map((tab) => tab.id), [visibleTabs]);
-  const defaultTab = visibleTabs[0]?.id ?? "chat";
-  const queryTab = searchParams.get(CHAT_TAB_QUERY_PARAM);
-  const legacyTab = searchParams.get("tab");
-  const activeTab = (
-    visibleTabs.some((tab) => tab.id === queryTab)
-      ? queryTab
-      : queryTab === null && visibleTabs.some((tab) => tab.id === legacyTab)
-        ? legacyTab
-        : defaultTab
-  ) as ChatPanelTab;
-  // Stryker disable next-line ConditionalExpression,LogicalOperator,BooleanLiteral,EqualityOperator: this only hides redundant one-tab chrome; tab behavior is covered by browser validation.
-  const showPanelTabs = !hideHeader && visibleTabs.length > 1;
-  // Stryker disable all: raft-ui tab child composition is visual wiring covered by browser validation, not by the focused mutation corpus.
-  const visibleTabButtons = visibleTabs.map((tab) => {
-    const Icon = tab.icon;
-    return (
-      <SortableTabsTab
-        key={tab.id}
-        value={tab.id}
-        data-testid={`panel-tab-${tab.id}`}
-      >
-        <Icon />
-        <TabsLabel>{tab.label}</TabsLabel>
-      </SortableTabsTab>
-    );
-  });
-  const threadParam = searchParams.get("thread");
-  const rawQueryFocusMessageId = searchParams.get("msg");
-  const queryFocusMessageId = resolveChatPanelQueryFocusMessageId(searchParams);
-  const setActiveTab = useCallback((tab: ChatPanelTab) => {
-    // Merge with the live document query, not this component's render snapshot.
-    // A thread can open before this callback re-renders; a snapshot-based write
-    // would drop `thread=` and the MainLayout URL→store effect would close it.
+  const queryTab = isObjectWindow ? null : searchParams.get(CHAT_TAB_QUERY_PARAM);
+  const threadParam = isObjectWindow ? null : searchParams.get("thread");
+  // The URL's `msg` only when the URL is this channel's (#triage:#555); companion object windows never read main URL params.
+  const focusSearchParams = isObjectWindow ? EMPTY_SEARCH_PARAMS : chatPanelSearchParamsFor(location.pathname, searchParams, channelId);
+  const rawQueryFocusMessageId = focusSearchParams.get("msg");
+  const queryFocusMessageId = resolveChatPanelQueryFocusMessageId(focusSearchParams);
+  // A Search/Activity slot showing its next row before the router commits that
+  // row's `open=`/`msg=`: the channel loads once the URL is its own, not first
+  // at its latest page and again around the message.
+  const urlCatchingUp = effectiveOwnsUrl && urlNamesAnotherConversation(location.pathname, searchParams, channelId);
+  // Closing a card drops an old `?chatTab=tasks|files` link's tab (the
+  // removed tabs) so it does not reopen the card. Merge with the live document
+  // query, not this component's render snapshot: a thread can open before this
+  // callback re-renders, and a snapshot-based write would drop `thread=`.
+  const clearChatTabParam = useCallback(() => {
+    if (isObjectWindow) return;
     setSearchParams((prev) => {
       const next = new URLSearchParams(prev);
-      if (tab === defaultTab) next.delete(CHAT_TAB_QUERY_PARAM);
-      else next.set(CHAT_TAB_QUERY_PARAM, tab);
+      next.delete(CHAT_TAB_QUERY_PARAM);
       const legacyTab = next.get("tab");
       if (legacyTab === "chat" || legacyTab === "tasks") next.delete("tab");
       return next;
     }, { replace: true });
-  }, [defaultTab, setSearchParams]);
-  // A click on the header's Chat / Tasks / Files (without task v2).
-  const selectHeaderTab = useCallback((tab: ChatPanelTab) => {
-    trackChannelTabSelected(tab, "header_tabs", false);
-    setActiveTab(tab);
-  }, [setActiveTab]);
+  }, [isObjectWindow, setSearchParams]);
   // The archived banner opens the same settings drawer as the header.
   const [overflowOpen, setOverflowOpen] = useState(false);
   const openOverflow = useCallback(() => {
-    if (channel) prepareChannelDetailsOpen(channel.id);
+    if (channel) prepareChannelDetailsOpen(channel.id, { focusSideCard: !isObjectWindow });
     setOverflowOpen(true);
-  }, [channel]);
+  }, [channel, isObjectWindow]);
   const openBillingSettings = useCallback(() => nav.toSettings("billing"), [nav]);
   const [showSOSDialog, setShowSOSDialog] = useState(false);
   const [newMessageCount, setNewMessageCount] = useState(0);
@@ -608,28 +579,21 @@ export function ChatPanel({
   const transientFocusRequestRef = useRef(transientFocusRequest);
   transientFocusRequestRef.current = transientFocusRequest;
   const { capabilities } = useServerPermissions();
-  const effectiveChannelCapabilities = channel?.channelCapabilities ?? capabilities;
-  const canManageChannels = Boolean(
-    effectiveChannelCapabilities.editChannelMetadata
-    || effectiveChannelCapabilities.changeChannelVisibility
-    || effectiveChannelCapabilities.archiveChannels
-    || effectiveChannelCapabilities.deleteChannels
-    || effectiveChannelCapabilities.addChannelMembers
-    || effectiveChannelCapabilities.removeChannelMembers
-    || effectiveChannelCapabilities.changeChannelMemberRoles
-    || effectiveChannelCapabilities.federateChannels
-  );
+  // What the server says the viewer may do here; nothing while it loads (the entries stay hidden). A DM has none.
+  const effectiveChannelCapabilities = knownCapabilities(useChannelAuthority(channel && channel.type !== "dm" ? channel.id : null));
+  const canManageChannels = CHANNEL_MANAGE_ENTRY_CAPABILITIES.some((capability) => effectiveChannelCapabilities[capability] === true);
   // Channel announcements (#proj-chat:#29, channel_announcement_v0): the strip
   // right above the timeline (not where the header is hidden: an embedded
   // conversation). Who may change it gets Announcement settings in its menu.
   const channelAnnouncement = useChannelAnnouncement(hideHeader || !channel ? null : channel.id, channel?.type);
-  const canEditAnnouncement = Boolean(effectiveChannelCapabilities.editChannelMetadata) && !channel?.archivedAt;
+  const channelAnnouncementPending = useChannelAnnouncementPending(hideHeader || !channel ? null : channel.id, channel?.type);
+  const canEditAnnouncement = (channel?.type === "dm" ? true : Boolean(effectiveChannelCapabilities.editChannelMetadata)) && !channel?.archivedAt;
   const openAnnouncementSettings = useCallback(() => {
-    if (channel) prepareChannelDetailsOpen(channel.id);
+    if (channel) prepareChannelDetailsOpen(channel.id, { focusSideCard: !isObjectWindow });
     setOverflowOpen(true);
     // At its row: the details mount it on open.
-    setTimeout(() => document.getElementById(CHANNEL_ANNOUNCEMENT_ROW_ID)?.scrollIntoView({ block: "nearest" }), 0);
-  }, [channel]);
+    setTimeout(() => ownerDocument.getElementById(CHANNEL_ANNOUNCEMENT_ROW_ID)?.scrollIntoView({ block: "nearest" }), 0);
+  }, [channel, isObjectWindow, ownerDocument]);
   const focusMessageId = queryFocusMessageId;
   // The channel-load effect below reads the URL-derived thread/focus values
   // through refs so a `thread=`-only URL change never appears in its
@@ -645,20 +609,21 @@ export function ChatPanel({
   // temporary channel permalink flash before paint without reloading or moving
   // the channel.
   useLayoutEffect(() => {
-    if (!threadParam) return;
+    if (isObjectWindow || !threadParam) return;
     setHighlightedMessageId(null);
-  }, [setHighlightedMessageId, threadParam]);
+  }, [isObjectWindow, setHighlightedMessageId, threadParam]);
 
   // While mounted, this panel can own the current channel (and its live
-  // auto-read); when another chat that took it over unmounts (the assistant
-  // popover closing), it is handed back here (#triage:#483).
+  // auto-read); companion object windows register their own ownerDocument.
   useEffect(() => {
     if (!channelId) return;
     return claimChatReadOwner(channelId, {
+      ownerDocument,
+      ownsMainWindow: !isObjectWindow,
       isNearBottom: () => isNearBottomRef.current,
-      reopen: () => void openChannelWindow(channelId, focusMessageIdRef.current),
+      reopen: () => void openChannelWindow(channelId, focusMessageIdRef.current, companionLoadOptions),
     });
-  }, [channelId]);
+  }, [channelId, companionLoadOptions, isObjectWindow, ownerDocument]);
 
   // Load messages on channel switch. Channel-switch reset of scroll-position
   // UI state (translation/nearBottom/atBottom/newMessageCount) + async load.
@@ -671,15 +636,33 @@ export function ChatPanel({
   // different part of the context window, then open another thread. Reloading
   // here would replace their current channel window with the tail. A channel
   // change or an actual `msg=` change remains a channel-load intent.
+  // A `msg` leaving the URL together with its thread (rightPanelUrlSync drops a
+  // thread's reply, or its parent on a retarget, #triage:#555), or a thread
+  // reply's leaving as its focus retires (not the parent, not in this channel's
+  // window), is no channel intent: the channel stays where it is.
+  // `committedThreadParamRef` is the previous commit's `thread=` (the effect
+  // after this one updates it).
+  const channelLoadRef = useRef<{ channelId: string; msg: string | null } | null>(null);
+  const committedThreadParamRef = useRef(threadParam);
   // oxlint-disable-next-line react-doctor/no-cascading-set-state
   useEffect(() => {
-    if (!channelId) return;
+    if (!channelId || urlCatchingUp) return;
+    const lastLoad = channelLoadRef.current;
+    channelLoadRef.current = { channelId, msg: rawQueryFocusMessageId };
+    if (
+      lastLoad?.channelId === channelId
+      && lastLoad.msg !== null
+      && rawQueryFocusMessageId === null
+      && committedThreadParamRef.current !== null
+      && (committedThreadParamRef.current !== threadParamRef.current
+        || isRetiredThreadReply(lastLoad.msg, committedThreadParamRef.current, channelId))
+    ) return;
     translationWindow.set([]);
     initialLoadRef.current = true;
     prevMessageCountRef.current = 0;
     isNearBottomRef.current = true;
     // oxlint-disable-next-line react-doctor/no-adjust-state-on-prop-change
-    setNearBottom(true);
+    if (!isObjectWindow) setNearBottom(true);
     // oxlint-disable-next-line react-doctor/no-adjust-state-on-prop-change
     setNewMessageCount(0);
     // oxlint-disable-next-line react-doctor/no-adjust-state-on-prop-change
@@ -690,6 +673,7 @@ export function ChatPanel({
     // dependency list (see the comment above this effect).
     void rawQueryFocusMessageId;
     if (
+      !isObjectWindow &&
       !threadParamRef.current &&
       !focusMessageIdRef.current &&
       pendingTransientFocus?.channelId === channelId &&
@@ -700,30 +684,33 @@ export function ChatPanel({
       // request from immediately triggering a normal tail reload.
       return;
     }
-    // The linked message's window, the remembered scroll position's (the
-    // primitive's persistKey path picks the saved id up as the
-    // initialTopMostItemIndex on mount; the "silent" load skips the highlight
-    // flash so the resume reads as a return to the parked spot), or the
-    // latest page; joins the same load if the route preload already started it.
-    void openChannelWindow(channelId, focusMessageIdRef.current);
+    void openChannelWindow(channelId, focusMessageIdRef.current, companionLoadOptions);
   }, [
     channelId,
+    companionLoadOptions,
+    isObjectWindow,
     rawQueryFocusMessageId,
     setNearBottom,
     translationWindow,
+    urlCatchingUp,
   ]);
+  useEffect(() => {
+    committedThreadParamRef.current = threadParam;
+  }, [threadParam]);
 
   useEffect(() => {
-    if (!channelId || threadParam || queryFocusMessageId) return;
+    if (isObjectWindow || !channelId || threadParam || queryFocusMessageId) return;
     if (!transientFocusRequest || transientFocusRequest.channelId !== channelId) return;
     if (transientFocusRequest.nonce === handledTransientFocusNonceRef.current) return;
 
     handledTransientFocusNonceRef.current = transientFocusRequest.nonce;
     consumeTransientFocusRequest(transientFocusRequest.nonce);
-    loadMessageContext(channelId, transientFocusRequest.messageId);
+    loadMessageContext(channelId, transientFocusRequest.messageId, companionLoadOptions);
   }, [
     channelId,
+    companionLoadOptions,
     consumeTransientFocusRequest,
+    isObjectWindow,
     loadMessageContext,
     queryFocusMessageId,
     threadParam,
@@ -760,7 +747,10 @@ export function ChatPanel({
   const channelJump = highlightedMessageLoaded && highlightedMessageId ? `${highlightedMessageId}:${highlightNonce}` : null;
   const channelLocated = useLocated(channelJump);
   const locatedMessageId = channelLocated ? highlightedMessageId : null;
-  const retireHighlight = useCallback(() => setHighlightedMessageId(null), [setHighlightedMessageId]);
+  const retireHighlight = useCallback(() => {
+    if (isObjectWindow) setLocalHighlight(null);
+    else setHighlightedMessageId(null);
+  }, [isObjectWindow, setHighlightedMessageId]);
   useRetireJump(channelJump, retireHighlight);
   useKeyboardJumpFocus(
     highlightedMessageId ? `${highlightedMessageId}:${highlightNonce}` : null,
@@ -768,7 +758,7 @@ export function ChatPanel({
     // Opening a reply jumps to its parent here and to the reply in the
     // thread (Saved, a thread hit): the reply is where the person went, so
     // the channel leaves focus to the thread while that jump is on.
-    () => (useThreadStore.getState().focusedMessageId ? null : findLocatedMessageRow(highlightedMessageId)),
+    () => (!isObjectWindow && useThreadStore.getState().focusedMessageId ? null : findLocatedMessageRow(highlightedMessageId, ownerDocument)),
   );
 
   // Handle new messages: scroll-to-bottom is owned by the primitive's
@@ -790,24 +780,16 @@ export function ChatPanel({
     prevMessageCountRef.current = messages.length;
   }, [messages]);
 
-  // Scroll to bottom when switching back to chat tab
-  const prevActiveTabRef = useRef(activeTab);
-  useEffect(() => {
-    const wasOtherTab = prevActiveTabRef.current !== "chat";
-    prevActiveTabRef.current = activeTab;
-    if (wasOtherTab && activeTab === "chat" && messages.length > 0 && !hasNewer) {
-      requestAnimationFrame(() => {
-        timelineRef.current?.scrollToBottom();
-      });
-    }
-  }, [activeTab, hasNewer, messages.length]);
-
   const handleAtBottomStateChange = useCallback((atBottom: boolean) => {
     isNearBottomRef.current = atBottom;
     setAtBottom(atBottom);
-    setNearBottom(atBottom);
+    if (isObjectWindow) {
+      if (atBottom && channelId) markChannelReadIfFocused(channelId, ownerDocument);
+    } else {
+      setNearBottom(atBottom);
+    }
     if (atBottom) setNewMessageCount(0);
-  }, [setNearBottom]);
+  }, [channelId, isObjectWindow, markChannelReadIfFocused, ownerDocument, setNearBottom]);
 
   const scrollToBottom = useCallback(() => {
     timelineRef.current?.scrollToBottom();
@@ -815,6 +797,7 @@ export function ChatPanel({
   }, []);
 
   const clearFocusedMessageParam = useCallback(() => {
+    if (isObjectWindow) return;
     setSearchParams((previous) => {
       const next = new URLSearchParams(previous);
       // `msg` is the current permalink/search anchor. Clean the old `message`
@@ -824,7 +807,7 @@ export function ChatPanel({
       next.delete("message");
       return next;
     }, { replace: true });
-  }, [setSearchParams]);
+  }, [isObjectWindow, setSearchParams]);
 
   // "Back to bottom" while in a context window (newer messages not loaded).
   // Clears focus, exits the context window in the store (so the list stops
@@ -834,13 +817,14 @@ export function ChatPanel({
   // bottom is not the channel's (#triage:#296), whatever commits meanwhile.
   const handleBackToBottom = useCallback(() => {
     if (!channelId) return;
-    setHighlightedMessageId(null);
+    if (isObjectWindow) setLocalHighlight(null);
+    else setHighlightedMessageId(null);
     setNewMessageCount(0);
-    if (focusMessageId) {
+    if (!isObjectWindow && focusMessageId) {
       clearFocusedMessageParam();
     }
     exitContextWindow(channelId);
-    const load = openLatestChannelWindow(channelId);
+    const load = openLatestChannelWindow(channelId, companionLoadOptions);
     bottomIntentRef.current = load;
     void load.then(() => {
       if (bottomIntentRef.current !== load) return;
@@ -848,30 +832,31 @@ export function ChatPanel({
       const state = useMessageStore.getState();
       const meta = selectChannelWindowMeta(state, channelId);
       // Another window opened meanwhile (a jump, another channel): not ours to scroll.
-      if (state.currentChannelId !== channelId || meta.loading || meta.hasNewer) return;
+      if ((!isObjectWindow && state.currentChannelId !== channelId) || meta.loading || meta.hasNewer) return;
       // After the store's commit: the latest page is what the list shows now.
       requestAnimationFrame(() => {
         timelineRef.current?.scrollToBottom();
       });
     });
-  }, [channelId, clearFocusedMessageParam, exitContextWindow, focusMessageId, setHighlightedMessageId]);
+  }, [channelId, clearFocusedMessageParam, companionLoadOptions, exitContextWindow, focusMessageId, isObjectWindow, setHighlightedMessageId]);
 
   const handleWillSend = useCallback(async () => {
     if (!channelId) return;
     if (hasNewer || focusMessageId) {
-      clearFocusedMessageParam();
+      if (!isObjectWindow) clearFocusedMessageParam();
       exitContextWindow(channelId);
-      setHighlightedMessageId(null);
+      if (isObjectWindow) setLocalHighlight(null);
+      else setHighlightedMessageId(null);
     }
     timelineRef.current?.armFollowOnNextAppend();
     isNearBottomRef.current = true;
     setAtBottom(true);
-    setNearBottom(true);
+    if (!isObjectWindow) setNearBottom(true);
     setNewMessageCount(0);
     requestAnimationFrame(() => {
       timelineRef.current?.scrollToBottom();
     });
-  }, [channelId, clearFocusedMessageParam, exitContextWindow, focusMessageId, hasNewer, setHighlightedMessageId, setNearBottom]);
+  }, [channelId, clearFocusedMessageParam, exitContextWindow, focusMessageId, hasNewer, isObjectWindow, setHighlightedMessageId, setNearBottom]);
 
   const loadOlderForChannel = useCallback(() => {
     if (!channelId) return Promise.resolve();
@@ -1004,12 +989,13 @@ export function ChatPanel({
   const threadSummaries = useThreadStore((s) => s.summaries);
 
   const supportsChannelTasks = channel !== null && channel.type !== "thread";
+  const supportsSideCards = supportsChannelTasks && (!isObjectWindow || Boolean(inWindow?.sideCards));
   // Workspace Artifacts (F41): the viewer is a card in this channel's side
-  // column, above Tasks and Files (ChannelSideColumn). Only the channel
-  // column hosts it (not a thread, not an embedded panel).
-  const hostsArtifacts = supportsChannelTasks && !hideHeader;
+  // column, above Tasks and Files (ChannelSideColumn). Only the main
+  // channel column hosts it (not a thread, not an embedded panel, not an object window).
+  const hostsArtifacts = supportsSideCards && !isObjectWindow && !hideHeader;
   const artifactHostChannelId = hostsArtifacts && channel ? channel.id : null;
-  // The Artifact's place shows the Artifact or a web preview, whichever was opened last (web_preview_v0).
+  // The Artifact's place shows the Artifact or a web preview, whichever was opened last.
   const artifactViewerCard = useArtifactSideCard(artifactHostChannelId);
   const { card: artifactSideCard, closeWebPreview } = useArtifactPlaceCard(artifactHostChannelId, artifactViewerCard);
   // Opened from this channel's thread where the channel isn't on screen (the
@@ -1049,12 +1035,14 @@ export function ChatPanel({
   // The cards no longer step aside for a thread: they are the cards column of
   // the right-side grid and keep a place at every width (ChannelSideArea).
   const setSideCardOpen = useChannelSideCardStore((s) => s.setCardOpen);
-  const tasksCardOpen = taskV2 && supportsChannelTasks && (storedSideCards.tasks || queryTab === "tasks");
-  const filesCardOpen = taskV2 && supportsChannelTasks && (storedSideCards.files || queryTab === "files");
+  const windowSideCards = isObjectWindow ? inWindow?.sideCards : undefined;
+  const tasksCardOpen = supportsSideCards && (windowSideCards ? windowSideCards.tasks : storedSideCards.tasks || queryTab === "tasks");
+  const filesCardOpen = supportsSideCards && (windowSideCards ? windowSideCards.files : storedSideCards.files || queryTab === "files");
   const closeCard = useCallback((card: ChannelSideCard) => {
+    if (windowSideCards) { if (windowSideCards[card]) windowSideCards.onToggle(card); return; }
     setSideCardOpen(card, false);
-    if (queryTab === card) setActiveTab("chat");
-  }, [queryTab, setActiveTab, setSideCardOpen]);
+    if (queryTab === card) clearChatTabParam();
+  }, [clearChatTabParam, queryTab, setSideCardOpen, windowSideCards]);
   // The card's own close (channel_tab_selected side_card_close); the phone's
   // Back closes cards through closeCard and is not an entry.
   const closeTasksCard = useCallback(() => {
@@ -1089,10 +1077,10 @@ export function ChatPanel({
   // narrow panel) makes them and the composer inert, never what covers them.
   // An expanded Artifact takes the whole row instead, as Focus Mode does: the
   // row hides the channel (index.css `data-artifact-expanded`).
-  const agentSectionOpen = useAgentSideSectionOpen(channelId, phoneLayout);
-  const sideColumnOpen = tasksCardOpen || filesCardOpen || artifactSideCard !== null || agentSectionOpen;
+  const agentSectionOpen = useAgentSideSectionOpen(isObjectWindow ? null : channelId, phoneLayout);
+  const sideColumnOpen = !isObjectWindow && (tasksCardOpen || filesCardOpen || artifactSideCard !== null || agentSectionOpen);
   const panelBodyRef = artifactHostRef;
-  const sideCovering = useSideSections((s) => s.placement.floating.length > 0 && s.placement.floatMode === "overlay");
+  const sideCovering = useSideSections((s) => !isObjectWindow && s.placement.floating.length > 0 && s.placement.floatMode === "overlay");
   const sideColumnCovering = sideColumnOpen && sideCovering;
   // What the side area needs to place the Artifact (its viewer is rendered here, through its portal).
   const artifactSection = useMemo<SideAreaArtifact | null>(() => (artifactSideCard ? {
@@ -1107,14 +1095,16 @@ export function ChatPanel({
   }, [closeCard]);
   const toggleTasksCard = useCallback((surface: HeadToggleSurface, compact: boolean) => {
     trackChannelTabSelected("tasks", surface, tasksCardOpen, compact);
-    if (tasksCardOpen) closeCard("tasks");
+    if (windowSideCards) windowSideCards.onToggle("tasks");
+    else if (tasksCardOpen) closeCard("tasks");
     else setSideCardOpen("tasks", true);
-  }, [closeCard, setSideCardOpen, tasksCardOpen]);
+  }, [closeCard, setSideCardOpen, tasksCardOpen, windowSideCards]);
   const toggleFilesCard = useCallback((surface: HeadToggleSurface, compact: boolean) => {
     trackChannelTabSelected("files", surface, filesCardOpen, compact);
-    if (filesCardOpen) closeCard("files");
+    if (windowSideCards) windowSideCards.onToggle("files");
+    else if (filesCardOpen) closeCard("files");
     else setSideCardOpen("files", true);
-  }, [closeCard, filesCardOpen, setSideCardOpen]);
+  }, [closeCard, filesCardOpen, setSideCardOpen, windowSideCards]);
   // The Artifact's recent menu: "All Artifacts in …" opens (or brings forward) the Files card, as the header's paperclip.
   const showFilesCard = useCallback(() => setSideCardOpen("files", true), [setSideCardOpen]);
 
@@ -1140,11 +1130,10 @@ export function ChatPanel({
     const map = new Map<string, Task[]>();
     if (!supportsChannelTasks) return map;
     for (const t of channelTasks) {
-      // The message a task hangs under; tasks from before task v2 hang under
-      // their host message. A channel-only task hangs under none. A task made
-      // the v2 way hangs under its source whatever the flag says (its
-      // `messageId` is only the task id, never a message).
-      const anchor = (taskV2 || isTaskV2Task(t)) && t.sourceMessageId !== undefined ? t.sourceMessageId : t.messageId;
+      // The message a task hangs under: its source. A channel-only task hangs
+      // under none; a DTO without `sourceMessageId` (older server) under its
+      // host message.
+      const anchor = t.sourceMessageId !== undefined ? t.sourceMessageId : t.messageId;
       if (!anchor) continue;
       const list = map.get(anchor);
       if (list) list.push(t);
@@ -1152,7 +1141,7 @@ export function ChatPanel({
     }
     for (const list of map.values()) list.sort((a, b) => a.taskNumber - b.taskNumber);
     return map;
-  }, [channelTasks, supportsChannelTasks, taskV2]);
+  }, [channelTasks, supportsChannelTasks]);
   // A message may carry several tasks (task v2). The single-task chip keeps
   // reading the first; the list reads them all.
   const taskByMessageId = useMemo(() => {
@@ -1160,18 +1149,6 @@ export function ChatPanel({
     for (const [messageId, list] of tasksByMessageId) map.set(messageId, list[0]);
     return map;
   }, [tasksByMessageId]);
-  // The task list under a message: every message's tasks under task v2; with
-  // the flag off only where a task made the v2 way hangs (it keeps working the
-  // v2 way), so a pre-v2 task keeps its single footer chip as before.
-  const taskListsByMessageId = useMemo(() => {
-    if (taskV2) return tasksByMessageId;
-    const map = new Map<string, Task[]>();
-    for (const [messageId, list] of tasksByMessageId) {
-      if (list.some(isTaskV2Task)) map.set(messageId, list);
-    }
-    return map;
-  }, [tasksByMessageId, taskV2]);
-
   const messageSource = useMemo<MessageTimelineSource>(() => ({
     messages,
     hasOlder: hasMore,
@@ -1240,23 +1217,28 @@ export function ChatPanel({
   const handleJumpToParentMessage = useCallback((messageId: string) => {
     if (!channelId) return;
     if (messages.some((message) => message.id === messageId)) {
-      setHighlightedMessageId(messageId);
+      if (isObjectWindow) setLocalHighlight((prev) => ({ id: messageId, nonce: (prev?.nonce ?? 0) + 1 }));
+      else setHighlightedMessageId(messageId);
       return;
     }
-    return loadMessageContext(channelId, messageId).then(() => ({
-      historyLimited: selectChannelWindowMeta(useMessageStore.getState(), channelId).contextLoadError === CONTEXT_BEYOND_HISTORY_ERROR,
-    }));
-  }, [channelId, loadMessageContext, messages, setHighlightedMessageId]);
+    noteMessageOpenIntent(messageId, "user_link");
+    return loadMessageContext(channelId, messageId, companionLoadOptions).then(() => {
+      const { contextLoadError: loadError } = selectChannelWindowMeta(useMessageStore.getState(), channelId);
+      if (isObjectWindow && !loadError) {
+        setLocalHighlight((prev) => ({ id: messageId, nonce: (prev?.nonce ?? 0) + 1 }));
+      }
+      return { historyLimited: loadError === CONTEXT_BEYOND_HISTORY_ERROR };
+    });
+  }, [channelId, companionLoadOptions, isObjectWindow, loadMessageContext, messages, setHighlightedMessageId]);
   const preserveChannelAnchorForThreadOpen = useCallback(() => {
     timelineRef.current?.preserveAnchorOnNextLayoutChange();
   }, []);
 
   const isGuest = currentServer?.role === "guest";
   // A Guest reacts in its own channel like a member (matrix §1); it can read
-  // no other channel, so `joined` decides it as for everyone.
-  const canReactInChannel = !readOnly
-    && !channel?.archivedAt
-    && (channel?.type === "dm" || channel?.type === "thread" || channel?.joined === true);
+  // no other channel, so `joined` decides it as for everyone. In a Lounge,
+  // which has no members among people, whoever may post reacts (canReactInChannel).
+  const canReactInThisChannel = !readOnly && canReactInChannel(channel);
   // #693 DM read status (artin, option C): only the DM's last message, and only
   // at the live edge — in a context window (`hasNewer`) the last loaded message
   // is not the conversation's last. MessageItem still gates on own sender and
@@ -1299,7 +1281,7 @@ export function ChatPanel({
                   key={originalMessage.id}
                   message={originalMessage}
                   linkedTask={taskByMessageId.get(originalMessage.id)}
-                  linkedTasks={taskListsByMessageId.get(originalMessage.id)}
+                  linkedTasks={tasksByMessageId.get(originalMessage.id)}
                   mentionMap={mentionMap}
                   channels={channels}
                   previewSenderAgent={originalMessage.senderType === "agent" ? agentById.get(originalMessage.senderId) : undefined}
@@ -1312,9 +1294,10 @@ export function ChatPanel({
                   mentionComposerChannelId={channel?.id ?? originalMessage.channelId}
                   hideThreadActions
                   onBeforeOpenThread={preserveChannelAnchorForThreadOpen}
+                  openThreadParentMessageId={openThreadParentMessageId}
                   onOpenThread={onOpenThread}
                   onOpenProfile={onOpenProfile}
-                  canReact={canReactInChannel}
+                  canReact={canReactInThisChannel}
                   located={originalMessage.id === locatedMessageId}
                 />
               );
@@ -1344,7 +1327,7 @@ export function ChatPanel({
           <MessageItem
             message={msg}
             linkedTask={taskByMessageId.get(msg.id)}
-            linkedTasks={taskListsByMessageId.get(msg.id)}
+            linkedTasks={tasksByMessageId.get(msg.id)}
             mentionMap={mentionMap}
             channels={channels}
             previewSenderAgent={msg.senderType === "agent" ? agentById.get(msg.senderId) : undefined}
@@ -1355,10 +1338,12 @@ export function ChatPanel({
             threadSummary={threadSummaries[msg.id]}
             parentChannelId={channel?.id || ""}
             mentionComposerChannelId={channel?.id ?? msg.channelId}
+            hideThreadActions={isSubConversation}
             onBeforeOpenThread={preserveChannelAnchorForThreadOpen}
+            openThreadParentMessageId={openThreadParentMessageId}
             onOpenThread={onOpenThread}
             onOpenProfile={onOpenProfile}
-            canReact={canReactInChannel}
+            canReact={canReactInThisChannel}
             groupState={groupState}
             followedBy={followedBy}
             showDmReadStatus={msg.id === dmReadStatusMessageId}
@@ -1367,7 +1352,7 @@ export function ChatPanel({
         </div>
       </>
     );
-  }, [agentById, canReactInChannel, channel?.id, channelId, channels, dmReadStatusMessageId, topHistoryState, expandedSystemMessageGroups, externalById, locatedMessageId, memberById, mentionMap, messageRenderScope, messages, messageGrouping, onOpenProfile, onOpenThread, preserveChannelAnchorForThreadOpen, systemMessageRenderStates, taskByMessageId, taskListsByMessageId, threadSummaries, toggleSystemMessageGroup]);
+  }, [agentById, canReactInThisChannel, channel?.id, channelId, channels, dmReadStatusMessageId, topHistoryState, expandedSystemMessageGroups, externalById, isSubConversation, locatedMessageId, memberById, mentionMap, messageRenderScope, messages, messageGrouping, onOpenProfile, onOpenThread, openThreadParentMessageId, preserveChannelAnchorForThreadOpen, systemMessageRenderStates, taskByMessageId, tasksByMessageId, threadSummaries, toggleSystemMessageGroup]);
 
   // The list's one leading row: the history boundary (with the context-jump
   // banners). Keyed by its variant, so it is a row of the timeline like the
@@ -1384,7 +1369,7 @@ export function ChatPanel({
     <div className={`${TIMELINE_ROW_INSET} ${TIMELINE_START_ABOVE_ROW}`}>
       {/* The target behind the window: the paywall centers on it. */}
       {showsHiddenTarget && channelId ? (
-        <HistoryPaywall channelId={channelId} scope={historyPaywallScope} channelName={historyPaywallChannel} mode="target" onOpenReplies={openHiddenTargetReplies} />
+        <HistoryPaywall channelId={channelId} scope={historyPaywallScope} channelName={historyPaywallChannel} mode="target" onOpenReplies={isSubConversation ? undefined : openHiddenTargetReplies} />
       ) : topHistoryState === "history_limited" && channelId ? (
         <HistoryPaywall channelId={channelId} scope={historyPaywallScope} channelName={historyPaywallChannel} />
       ) : (
@@ -1396,7 +1381,7 @@ export function ChatPanel({
         />
       )}
     </div>
-  ), [channelId, hasMore, historyLimited, historyPaywallChannel, historyPaywallScope, loadingOlder, openHiddenTargetReplies, showsHiddenTarget, topHistoryState]);
+  ), [channelId, hasMore, historyLimited, historyPaywallChannel, historyPaywallScope, isSubConversation, loadingOlder, openHiddenTargetReplies, showsHiddenTarget, topHistoryState]);
 
   // The list ends a section step above the composer's frame (raft-ui
   // timeline rhythm): TIMELINE_END_ABOVE_COMPOSER here, plus the composer's
@@ -1446,15 +1431,11 @@ export function ChatPanel({
     return !writableIds.has(channel.id);
   }, [channel, maxChannels, allChannels]);
 
-  // Agent Lounge v0: the Lounge button on an agent DM's header, and a
-  // Lounge's name (its agent's). Hooks, so above the early return.
+  // Agent Lounge v0: the avatar's Lounge / Private chat menu in an agent DM's head and
+  // its Lounge's, and a Lounge's name (its agent's). Hooks, so above the early return.
   const loungeEnabled = useAgentLoungeEnabled();
-  const openAgentLounge = useOpenAgentLounge();
-  const loungeAgentName = useLoungeAgentName(channel?.loungeAgentId ? channel : null);
-  const loungeDmAgentId = channel?.type === "dm" && channel.peerType === "agent" ? channel.peerId ?? null : null;
-  const handleOpenLounge = useCallback(() => {
-    if (loungeDmAgentId) void openAgentLounge(loungeDmAgentId);
-  }, [loungeDmAgentId, openAgentLounge]);
+  const loungeAgentName = useLoungeAgentName(channel?.loungeAgentId);
+  useOpenLoungeRoom(channel);
 
   // Selection store hooks must be declared before the early-return so the
   // hook order is stable across renders.
@@ -1470,7 +1451,7 @@ export function ChatPanel({
     channelType: channel?.type,
     joined: channel?.joined,
     archived: !!channel?.archivedAt,
-    jointLocked: isJointChannelReadOnly(channel),
+    jointLocked: isExternalFreezeActive(channel),
     quotaReadOnly: isReadOnlyByQuota,
     selectMode: !!channel && selectModeActive && selectModeChannelId === channel.id,
   });
@@ -1578,26 +1559,18 @@ export function ChatPanel({
     setForwardComposer({ messages: forwardable, skippedCount: 0, nestedForwardCount });
   }, []);
 
-  const copySelectedLinks = useCallback((): Promise<boolean> => {
-    if (!channel || !serverSlug) return Promise.resolve(false);
-    const { messages: selected, unresolvedCount } = gatherSelectedMessagesWithMeta({
-      channelMessages: messagesBelongToChannel ? messages : [],
-    });
-    if (unresolvedCount > 0) {
-      showUnresolvedSelectionToast(unresolvedCount);
-      return Promise.resolve(false);
-    }
+  const copySelectedLinks = useCallback(async (): Promise<boolean> => {
+    if (!channel || !serverSlug) return false;
+    const { messages: selected, unresolvedCount } = gatherSelectedMessagesWithMeta({ channelMessages: messagesBelongToChannel ? messages : [] });
+    if (unresolvedCount > 0) { showUnresolvedSelectionToast(unresolvedCount); return false; }
     const links = buildSelectedMessagePermalinks({ serverSlug, channel, messages: selected });
-    return copyTextToClipboard(links.join("\n"), formatMessageRef.current).then(() => {
+    try {
+      await copyTextToClipboard(links.join("\n"), formatMessageRef.current);
       toast.success(formatCopyLinksToast(links.length, formatMessageRef.current), SELECTION_TOAST_OPTIONS);
       return true;
-    }).catch(() => {
-      toast.error(formatMessageRef.current({ id: "message.chatPanel.clipboardBlocked" }), SELECTION_TOAST_OPTIONS);
-      return false;
-    });
+    } catch { toast.error(formatMessageRef.current({ id: "message.chatPanel.clipboardBlocked" }), SELECTION_TOAST_OPTIONS); return false; }
   }, [channel, serverSlug, messagesBelongToChannel, messages, showUnresolvedSelectionToast]);
 
-  useRerenderAtJointDeadline(channel?.type === "joint" ? channel.jointOverLimitGraceEndsAt : null);
   useRerenderAtJointDeadline(channel?.externalFreezeAt);
 
   // On a phone the header's Search opens this conversation's own search, a
@@ -1680,15 +1653,20 @@ export function ChatPanel({
 
   // A DM peer's face: the live agent / member directory once it knows them (a reset included), else the DM's snapshot.
   const dmPeerAvatar = useMemo(() => resolveDmPeerAvatarFromDirectory(channel ?? {}, agents, members), [channel, agents, members]);
-  // The head always fits (#189 rule 6): its own buttons (Search, an agent DM's Call and Lounge, Tasks, Files, Settings) fold into ⋯.
-  // The Lounge button: an agent DM's that offers one; the icon: a channel's that is not a Lounge (channelHeaderIcon).
+  // The head always fits (#189 rule 6): its own buttons (Search, an agent DM's Call, Tasks, Files, Settings) fold into ⋯.
+  // The avatar's menu: an agent DM's and its Lounge's, for an agent that offers one; the icon: a channel's that is not a Lounge (channelHeaderIcon).
   const headDmAgent = channel?.type === "dm" && channel.peerType === "agent" && channel.peerId ? agents.find((agent) => agent.id === channel.peerId) : undefined;
-  const { cardToggles, containerProps: headContainerProps, toggles: headToggles, fold: headFold, compact: headCompact } = useChannelHeadToggles({ cards: taskV2 && supportsChannelTasks, tasksOpen: tasksCardOpen, filesOpen: filesCardOpen, onToggleTasks: toggleTasksCard, onToggleFiles: toggleFilesCard, onOpenLounge: handleOpenLounge, callAgent: headDmAgent ?? null, lounge: !!(headDmAgent && loungeEnabled && agentOffersLounge(headDmAgent)), icon: !!channel && channel.type !== "dm" && (channel.type === "thread" || !channel.loungeAgentId), phone: phoneLayout });
+  const switchAgent = loungeEnabled ? headDmAgent ?? (channel?.type !== "thread" && channel?.loungeAgentId ? agents.find((agent) => agent.id === channel.loungeAgentId) : undefined) : undefined;
+  const conversationSide = switchAgent && agentOffersLounge(switchAgent) ? (channel?.type === "dm" ? "private" : "lounge") : null;
+  // The side shown is the one the agent's sidebar row reopens next time (agentConversationSideMemory).
+  useRememberAgentConversationSide(switchAgent?.id, conversationSide);
+  const headProfile = useMemo(() => (inWindow ? resolveWindowHeadProfile({ channel, onOpenProfile }) : null), [channel, inWindow, onOpenProfile]);
+  const { cardToggles, containerProps: headContainerProps, toggles: headToggles, fold: headFold, primary: headPrimary, compact: headCompact } = useChannelHeadToggles({ cards: supportsSideCards, channel, tasksOpen: tasksCardOpen, filesOpen: filesCardOpen, onToggleTasks: toggleTasksCard, onToggleFiles: toggleFilesCard, callAgent: headDmAgent ?? null, profile: headProfile, conversationMenu: !!conversationSide, icon: !inWindow && !!channel && channel.type !== "dm" && (channel.type === "thread" || !channel.loungeAgentId), phone: phoneLayout, inWindow: Boolean(inWindow) });
   const openDetailsFromTitle = useCallback(() => {
     if (!overflowOpen) trackConversationHeaderAction("open_details", "title", "channel", headCompact);
     openOverflow();
   }, [headCompact, openOverflow, overflowOpen]);
-  if (!channel) return <ChatPanelNoChannel onBack={onMobileBack ?? routeMobileBack} backAlwaysVisible={Boolean(contentSlotBack)} />;
+  if (!channel) return <ChatPanelNoChannel onBack={inWindow ? undefined : (onMobileBack ?? routeMobileBack)} backAlwaysVisible={Boolean(!inWindow && contentSlotBack)} />;
 
   const isDM = channel.type === "dm";
   // Thread surfaces (rendered in /search col-3 as a "normal channel surface"
@@ -1716,10 +1694,10 @@ export function ChatPanel({
   const dmAppBotRemoved = isRemovedAppBot(dmAgent);
   const isRegularChannel = !isDM;
   // Agent Lounge v0: a public channel on the wire that belongs to one agent.
-  // Like a DM there is nothing to join first (the first post joins you, the
-  // server does it) and no channel management; it is named after its agent.
+  // Like a DM there is nothing to join (a person is not a member of it: who
+  // may post is `canPost`) and no channel management; it is named after its agent.
   const isLounge = isRegularChannel && !isThread && !!channel.loungeAgentId;
-  const loungeTitle = isLounge ? formatMessage({ id: "agent.lounge.title" }, { name: loungeAgentName }) : "";
+  const loungeTitle = isLounge ? formatLoungeTitle(formatMessage, loungeAgentName) : "";
   const conversationName = isDM ? `@${displayName}` : isLounge ? loungeTitle : `#${channel.name}`;
   const loungeReadOnly = isLounge && channel.canPost === false;
   // Joinable = a surface whose membership is gated by join/leave. DM and thread
@@ -1731,10 +1709,7 @@ export function ChatPanel({
     && currentServer?.role === "member"
     && currentServer.hideHumansFromMembers;
   const isArchived = !!channel.archivedAt;
-  const isJointChannelFeatureLocked = isJointChannelReadOnly(channel);
-  // Contract v0.3 §18.8: shown to every member during the over-limit grace so
-  // members can relay it to admins who are not in this channel.
-  const jointOverLimitGraceEndsAt = jointChannelGraceEndsAt(channel);
+  const isJointChannelFeatureLocked = isExternalFreezeActive(channel);
   // `joined` is tri-state: `true` (member), `false` (not member), `undefined`
   // (membership not yet hydrated). The bottom CTA must distinguish these:
   // joined → composer, not joined → Join CTA, unknown → render nothing so we
@@ -1765,6 +1740,20 @@ export function ChatPanel({
       {activityMuted && <ActivityMutedBadge />}
     </div>
   ) : undefined;
+  // An agent DM's or its Lounge's name row, with who can see it under it, and before it the avatar that is the menu of the agent's two conversations.
+  const sideAgentName = isLounge ? loungeAgentName ?? loungeTitle : displayName;
+  const wrapAgentTitle = (row?: ReactNode) => conversationSide ? (
+    <AgentConversationHeading agentName={sideAgentName} side={conversationSide}>{row}</AgentConversationHeading>
+  ) : <div className="flex min-w-0 flex-1 items-center gap-2">{row}</div>;
+  const agentConversationMenu = conversationSide && switchAgent ? <AgentConversationMenu agentId={switchAgent.id} agentName={sideAgentName} side={conversationSide} compact={headCompact} onSelectSide={inWindow?.onSwitchAgentSide} onOpenProfile={headProfile?.onOpen} /> : null;
+  const agentDmStatusBadges = (dmAgent?.managedByAppInstallId || channel.peerId || activityMuted) ? (
+    <>
+      {dmAgent?.managedByAppInstallId
+        ? <AppBadge className="shrink-0" appName={dmAgent.managedByApp?.name} botName={displayName} />
+        : channel.peerId && <AgentDMStatus agentId={channel.peerId} />}
+      {activityMuted && <ActivityMutedBadge />}
+    </>
+  ) : undefined;
   const bottomButtonCount = hasNewer ? currentUnreadCount : newMessageCount;
   const showBottomButton = hasNewer || !atBottom || newMessageCount > 0;
   const handleBottomButton = hasNewer ? handleBackToBottom : scrollToBottom;
@@ -1787,7 +1776,7 @@ export function ChatPanel({
       onSearch={handleSearchCurrentChannel}
       middleActions={cardToggles.nodes}
       middleItems={cardToggles.items}
-      fold={headFold}
+      fold={headFold} primary={headPrimary}
       conversation="channel"
       compact={headCompact}
       activityMute={overflowActivityMute}
@@ -1812,7 +1801,7 @@ export function ChatPanel({
       onSearch={handleSearchCurrentChannel}
       middleActions={headToggles.nodes}
       middleItems={headToggles.items}
-      fold={headFold}
+      fold={headFold} primary={headPrimary}
       conversation={isDM ? "dm" : "channel"}
       compact={headCompact}
       activityMute={overflowActivityMute}
@@ -1829,14 +1818,14 @@ export function ChatPanel({
           stack so the title never competes with long descriptions. */}
       {!hideHeader && (
       <PanelHeader
-        onMobileBack={headerMobileBack}
+        onMobileBack={inWindow ? undefined : headerMobileBack}
         mobileBackProps={CHAT_MOBILE_BACK_PROPS}
         backButtonVisibility={contentSlotBack ? "always" : "responsive"}
-        icon={channelHeaderIcon}
+        icon={inWindow ? undefined : channelHeaderIcon}
         containerProps={headContainerProps}
         iconTone="location"
-        iconAlwaysVisible={isRegularChannel && !isLounge}
-        title={isRegularChannel && !isLounge ? (
+        iconAlwaysVisible={!inWindow && isRegularChannel && !isLounge}
+        title={inWindow ? undefined : isRegularChannel && !isLounge ? (
           isJoinableChannel ? (
             /* The channel's name opens its details too, as in other chat apps (raft-design channel.md). */
             <button
@@ -1850,51 +1839,65 @@ export function ChatPanel({
             </button>
           ) : channel.name
         ) : undefined}
-        titleSuffix={regularTitleSuffix}
-        subtitle={channelSubtitle}
-        subtitleMultiline={isRegularChannel && !isLounge}
+        titleSuffix={inWindow ? undefined : regularTitleSuffix}
+        subtitle={inWindow ? undefined : channelSubtitle}
+        subtitleMultiline={!inWindow && isRegularChannel && !isLounge}
         subtitleClassName="empty:hidden"
         titleSlot={
-          isAgentDM ? (
-            <div className="flex min-w-0 items-center gap-3">
+          inWindow ? (
+            isAgentDM ? (
+              <div className="flex min-w-0 items-center gap-3 md:flex-1">
+                {channel.peerId ? <AgentActivitySubscription agentIdKey={channel.peerId} /> : null}
+                {agentConversationMenu}
+                {wrapAgentTitle(agentDmStatusBadges)}
+              </div>
+            ) : isLounge ? (
+              <div className="flex min-w-0 items-center gap-3 md:flex-1" data-testid="lounge-header">
+                {agentConversationMenu}
+                {wrapAgentTitle(activityMuted ? <ActivityMutedBadge /> : undefined)}
+              </div>
+            ) : isUserDM ? (
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                {activityMuted && <ActivityMutedBadge />}
+              </div>
+            ) : (
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                {channelSubtitle ? <PanelMeta render={<div />} className="min-w-0 truncate">{channelSubtitle}</PanelMeta> : null}
+                {regularTitleSuffix}
+              </div>
+            )
+          ) : isAgentDM ? (
+            <div className="flex min-w-0 items-center gap-3 md:flex-1">
               {/* The agent's live activity in detail while its DM is open. */}
               {channel.peerId ? <AgentActivitySubscription agentIdKey={channel.peerId} /> : null}
-              <button
-                onClick={() => channel.peerId && useProfileStore.getState().openProfile("agent", channel.peerId, { openSource: "channel" })}
-                className="shrink-0 rounded-sticker outline-none transition-[filter] duration-75 hover:brightness-90 focus-visible:shadow-focus"
-              >
-                <AvatarSlot context="panel-header" type="agent" agentAvatarUrl={dmAvatarUrl} />
-              </button>
-              <div className="flex min-w-0 flex-1 items-center gap-2">
+              {agentConversationMenu ?? (
+                <button onClick={() => openHeaderProfile("agent", channel.peerId, "dm", headCompact)} className="shrink-0 rounded-sticker outline-none group/avatar-trigger focus-visible:shadow-focus">
+                  <AvatarSlot context="panel-header" type="agent" agentAvatarUrl={dmAvatarUrl} />
+                </button>
+              )}
+              {wrapAgentTitle(<>
                 <Tooltip content={displayName}><PanelTitle render={<span className="min-w-0 truncate" />}>{displayName}</PanelTitle></Tooltip>
-                {/* An App bot has no presence (it would read "offline" forever): its
-                    header carries the App badge instead, as its messages do. */}
-                {dmAgent?.managedByAppInstallId
-                  ? <AppBadge className="shrink-0" appName={dmAgent.managedByApp?.name} botName={displayName} />
-                  : channel.peerId && <AgentDMStatus agentId={channel.peerId} />}
-                {activityMuted && <ActivityMutedBadge />}
-              </div>
+                {agentDmStatusBadges}
+              </>)}
             </div>
           ) : isLounge ? (
-            <div className="flex min-w-0 items-center gap-3" data-testid="lounge-header">
-              {/* A Lounge is drawn with its agent's face and the Lounge mark in the corner (LoungeAvatar). */}
-              <button
-                onClick={() => channel.loungeAgentId && useProfileStore.getState().openProfile("agent", channel.loungeAgentId, { openSource: "channel" })}
-                className="shrink-0 rounded-sticker outline-none transition-[filter] duration-75 hover:brightness-90 focus-visible:shadow-focus"
-                aria-label={loungeAgentName}
-              >
-                <LoungeAvatar agentId={channel.loungeAgentId} context="panel-header" />
-              </button>
-              <div className="flex min-w-0 flex-1 items-center gap-2">
+            <div className="flex min-w-0 items-center gap-3 md:flex-1" data-testid="lounge-header">
+              {/* A Lounge is drawn with its agent's face and the Lounge mark in the corner (LoungeAvatar); the avatar opens the profile, or is the menu of the agent's two conversations. */}
+              {agentConversationMenu ?? (
+                <button onClick={() => openHeaderProfile("agent", channel.loungeAgentId, "channel", headCompact)} className="shrink-0 rounded-sticker outline-none group/avatar-trigger focus-visible:shadow-focus" aria-label={loungeAgentName ?? loungeTitle}>
+                  <LoungeAvatar agentId={channel.loungeAgentId} context="panel-header" />
+                </button>
+              )}
+              {wrapAgentTitle(<>
                 <Tooltip content={loungeTitle}><PanelTitle render={<span className="min-w-0 truncate" />}>{loungeTitle}</PanelTitle></Tooltip>
                 {activityMuted && <ActivityMutedBadge />}
-              </div>
+              </>)}
             </div>
           ) : isUserDM ? (
             <div className="flex min-w-0 items-center gap-3">
               <button
-                onClick={() => channel.peerId && useProfileStore.getState().openProfile("human", channel.peerId, { openSource: "channel" })}
-                className="shrink-0 rounded-sticker outline-none transition-[filter] duration-75 hover:brightness-90 focus-visible:shadow-focus"
+                onClick={() => openHeaderProfile("human", channel.peerId, "dm", headCompact)}
+                className="shrink-0 rounded-sticker outline-none group/avatar-trigger focus-visible:shadow-focus"
               >
                 <AvatarSlot
                   context="panel-header"
@@ -1909,15 +1912,32 @@ export function ChatPanel({
             </div>
           ) : undefined
         }
-        // The conversation's Expand (#189 rule 5) last: it has no Close.
-        actions={<>{channelHeaderActions}<RowExpandAction region="conversation" /></>}
+        // The conversation's Expand (#189 rule 5) last: it has no Close; inside a Chat object window it is replaced by Open in main window.
+        actions={(
+          <>
+            {channelHeaderActions}
+            {inWindow ? (
+              <Tooltip content={formatMessage({ id: "objectWindow.openInMain" })}>
+                <PanelAction
+                  aria-label={formatMessage({ id: "objectWindow.openInMain" })}
+                  onClick={inWindow.onOpenInMain}
+                  data-testid="chat-window-open-in-main"
+                >
+                  <PanelsTopLeft />
+                </PanelAction>
+              </Tooltip>
+            ) : (
+              <RowExpandAction region="conversation" conversation={isDM ? "dm" : "channel"} compact={headCompact} />
+            )}
+          </>
+        )}
       />
       )}
 
       <ConversationPanelContent>
 
-      {/* Agent Lounge v0: who is here, always on top of the conversation. */}
-      {isLounge && (
+      {/* Agent Lounge v0: who is here, on top of the conversation (with the head's avatar menu, the line under its name says it). */}
+      {isLounge && !conversationSide && (
         <PanelNotice status="info" data-testid="lounge-audience-notice">
           <PanelNoticeContent>{formatMessage({ id: "agent.lounge.audienceNotice" })}</PanelNoticeContent>
         </PanelNotice>
@@ -1953,26 +1973,6 @@ export function ChatPanel({
         </PanelNotice>
       )}
 
-      {/* Chat/Tasks tab bar — hidden when there's only one tab (e.g. thread
-          surface only has Chat) to avoid an empty-looking single-tab strip. */}
-      {showPanelTabs && (
-        <ConversationPanelTabs render={<Tabs<ChatPanelTab> value={activeTab} onValueChange={selectHeaderTab} />} ref={touchDragRegion}>
-          <SortableTabsList<ChatPanelTab>
-            value={visibleTabIds}
-            onReorder={reorderTabs}
-          >
-            {visibleTabButtons}
-          </SortableTabsList>
-        </ConversationPanelTabs>
-      )}
-
-      {!taskV2 && activeTab === "tasks" ? (
-        <ConversationPanelBody className="flex flex-col">
-          <Suspense fallback={<PanelLoading label={formatMessage({ id: "layout.main.loading" })} />}><TasksPanel channelId={channel.id} /></Suspense>
-        </ConversationPanelBody>
-      ) : !taskV2 && activeTab === "files" ? (
-        <ConversationPanelBody className="flex flex-col"><ChannelFilesPanel channel={channel} /></ConversationPanelBody>
-      ) : (
         <div ref={panelBodyRef} className="relative flex min-h-0 flex-1" {...(artifactHostChannelId ? { [WEB_PREVIEW_HOST_ATTRIBUTE]: artifactHostChannelId } : null)}>
         {/* The conversation the side cards take their width from (ColumnResizeHandle MAIN_COLUMN_ATTRIBUTE). */}
         <div ref={conversationColumnRef} className="flex min-h-0 min-w-0 flex-1 flex-col" data-main-column="" inert={sideColumnCovering || undefined}>
@@ -1984,20 +1984,23 @@ export function ChatPanel({
           {channelAnnouncement && !showLinkUnavailable ? (
             <ChannelAnnouncementStrip
               channelId={channel.id}
-              announcement={channelAnnouncement}
+              announcement={channelAnnouncement} compact={headCompact} conversation={isDM ? "dm" : "channel"}
               onOpenSettings={canEditAnnouncement ? openAnnouncementSettings : undefined}
             />
+          ) : channelAnnouncementPending && !showLinkUnavailable ? (
+            <ChannelAnnouncementStripPlaceholder key={channel.id} />
           ) : null}
           {/* Messages — virtualized.
               stdrc 2026-05-02 #proj-uiux:95e25b5b e33f2924: main panel
               整个 white 底，messages scroller 也跟上 — the whole chat column
               is DS paper (bg-layer-canvas) from header to composer. */}
           <div
-            className={`relative flex-1 overflow-hidden bg-layer-canvas ${selectModeListEnd ? SELECT_MODE_LIST_RESERVE_CLASS : ""}`}
+            className={`relative flex-1 overflow-hidden bg-layer-canvas ${COMPOSER_EXPANDED_LIST_STRIP_CLASS} ${selectModeListEnd ? SELECT_MODE_LIST_RESERVE_CLASS : ""}`}
             data-testid="message-content-surface"
+            data-composer-list-strip=""
           >
             {showLinkUnavailable && landedLinkTarget ? (
-              <MessageLinkUnavailable backTo={conversationPathOf(landedLinkTarget)} />
+              <MessageLinkUnavailable backTo={conversationPathOf(landedLinkTarget)} traceId={contextNotFoundTraceId} />
             ) : holdForLandedLink ? (
               <MessagesLoading testId="landed-link-pending" label={formatMessage({ id: "message.chatPanel.loading" })} />
             ) : loading && !shouldShowMessageTimeline ? (
@@ -2063,6 +2066,7 @@ export function ChatPanel({
               <ThreadUnreadJumpPill
                 channelId={channel.id}
                 onJumpToMessage={handleJumpToParentMessage}
+                onOpenThread={onOpenThread}
                 bottomButton={bottomButton} selectToHere={selectToHere}
                 loadedRange={threadJumpLoadedRange}
                 loadedMessageIds={threadJumpLoadedMessageIds}
@@ -2082,16 +2086,6 @@ export function ChatPanel({
             <ConversationPanelFooter ref={toastFloorRef} className={composerHostClassName(overlayComposer)}>
           <OpenInAppRowSlot />
           {!readOnly && !isArchived && <ExternalFreezeNotice channel={channel} />}
-          {jointOverLimitGraceEndsAt && !readOnly && !isArchived && (
-            <div className={`bg-layer-canvas ${COMPOSER_EDGE_CLASS} pt-2`}>
-              <Banner intent="warning" className="justify-center text-center font-bold" data-testid="joint-over-limit-grace-banner">
-                {formatMessage(
-                  { id: "message.chatPanel.jointOverLimitGrace" },
-                  { deadline: formatDate(new Date(jointOverLimitGraceEndsAt), { dateStyle: "medium", timeStyle: "short" }) },
-                )}
-              </Banner>
-            </div>
-          )}
           {/* A paused personal assistant (#10654): the owner can still write;
               the notice says it won't reply until they start it. */}
           {dmAgent?.assistantPausedAt && !readOnly && !isArchived && (
@@ -2123,7 +2117,7 @@ export function ChatPanel({
               </Banner>
             </div>
           ) : isJointChannelFeatureLocked ? (
-            <ChannelLimitLockedBanner channel={channel} plan={plan} />
+            <ChannelLimitLockedBanner plan={plan} />
           ) : isReadOnlyByQuota ? (
             <div className="bg-layer-canvas p-3">
               <Banner intent="warning" className="justify-center text-center font-bold">
@@ -2158,13 +2152,13 @@ export function ChatPanel({
               />
               </div>
             ) : (
-              <div className="flex flex-col gap-2">
+              <div className={`flex flex-col gap-2 ${COMPOSER_EXPAND_CHAIN_CLASS}`}>
                 {/* Notices above the composer keep its frame's edge, so each
                     is as wide as the frame (on a phone the activation banner
                     sits inside MessageInput, on the same edge). Hidden while
                     empty, so it adds no gap of its own. */}
                 <div className={`flex flex-col gap-2 empty:hidden ${COMPOSER_EDGE_CLASS}`} data-testid="composer-notices" data-composer-notices="">
-                  {dmAgent ? <HostedCindyFailedBanner agent={dmAgent} /> : null}
+                  {dmAgent ? <AgentDmComposerNotices agent={dmAgent} /> : null}
                   {primaryComposerEligible && !isMobileComposer ? (
                     <NotificationActivationBanner placement="desktop" composerChannelId={channel.id} />
                   ) : null}
@@ -2175,14 +2169,14 @@ export function ChatPanel({
                   channelName={conversationName}
                   // Task v2 too: a task is a message sent As task, in a channel or a DM (never a thread's composer).
                   showTaskButton={supportsChannelTasks && allowTasks}
-                  asTaskShortcutDisabled={taskV2 && !(supportsChannelTasks && allowTasks)}
+                  asTaskShortcutDisabled={!(supportsChannelTasks && allowTasks)}
                   autoFocus={composerAutoFocus}
                   onWillSend={handleWillSend}
                   activationBanner={primaryComposerEligible && isMobileComposer
                     ? <NotificationActivationBanner placement="mobile" composerChannelId={channel.id} />
                     : undefined}
                   frameEdge={<AssistantOtterAnchor hostId={otterHostId} channelId={channel.id} />}
-                  composerReference={composerReference}
+                  composerReference={composerReference} expandable
                 />
               </div>
             )
@@ -2201,26 +2195,25 @@ export function ChatPanel({
         </div>
         {/* Tasks and Files: rendered here, placed by MainLayout's ChannelSideArea
             (in the row, or floating or covering this panel through the slot). */}
-        {tasksCardOpen ? (
+        {!isObjectWindow && tasksCardOpen ? (
           <SideSectionPortal section="tasks" title={formatMessage({ id: "task.panel.heading" })}>
             <ChannelTasksPanel key={channel.id} channelId={channel.id} onClose={closeTasksCard} />
           </SideSectionPortal>
         ) : null}
-        {filesCardOpen ? (
+        {!isObjectWindow && filesCardOpen ? (
           <SideSectionPortal section="files" title={formatMessage({ id: "message.chatPanel.tabFiles" })}>
             <ChannelFilesCard key={channel.id} channel={channel} onClose={closeFilesCard} />
           </SideSectionPortal>
         ) : null}
-        <AgentContextViewSectionSlot channelId={channel.id} />
+        {!isObjectWindow ? <AgentContextViewSectionSlot channelId={channel.id} /> : null}
         {/* The open Artifact (F41): a section of the side area for now, never of the stored layout. */}
-        {artifactSideCard && artifactSection ? (
-          <ArtifactConversationProvider conversationId={channel.id} name={conversationName} onShowAll={taskV2 && supportsChannelTasks ? showFilesCard : undefined}>
+        {!isObjectWindow && artifactSideCard && artifactSection ? (
+          <ArtifactConversationProvider conversationId={channel.id} name={conversationName} onShowAll={supportsSideCards ? showFilesCard : undefined}>
             <SideArtifactPortal title={artifactSideCard.label} artifact={artifactSection} render={artifactSideCard.render} />
           </ArtifactConversationProvider>
         ) : null}
-        {sideColumnOpen ? <ChannelSideFloatSlot /> : null}
+        {!isObjectWindow && sideColumnOpen ? <ChannelSideFloatSlot /> : null}
         </div>
-      )}
 
       </ConversationPanelContent>
 
@@ -2230,6 +2223,8 @@ export function ChatPanel({
             sourceMessages={forwardComposer.messages}
             sourceChannel={channel}
             orderByChannelActivity
+            // A Lounge's forward source is named after its agent, not by its reserved slug.
+            sourceLabel={isLounge ? loungeTitle : undefined}
             skippedCount={forwardComposer.skippedCount}
             nestedForwardCount={forwardComposer.nestedForwardCount}
             onClose={closeForwardComposer}

@@ -2,7 +2,7 @@ import type { RuntimeAccountUsageSnapshot, RuntimeLimitResetIdempotencyKey, Runt
 import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { RuntimeUsageSurface } from "../../src/components/machine/RuntimeUsageSurface";
-import type { SurfaceClaudeLimitReset } from "../../src/components/machine/RuntimeUsageSurface";
+import type { SurfaceClaudeLimitReset, SurfaceUsageCheck } from "../../src/components/machine/RuntimeUsageSurface";
 import { ClaudeLimitResetConfirmDialog, ClaudeLimitResetsDialog } from "../../src/features/computer/ClaudeLimitResetsDialog";
 import { claudeLimitResetKeptNote, claudeLimitResetNote } from "../../src/features/computer/claudeLimitResetCopy";
 import type { MessageId } from "../../src/i18n/messages/en";
@@ -71,6 +71,8 @@ const RATE_LIMITED_CLIENT = client(async () => {
 
 function noop() {}
 
+const IDLE_CHECK: SurfaceUsageCheck = { state: "idle", due: true, answerFlash: 0, onCheck: noop, onRetryRead: noop };
+
 const WALL_ACTIONS: SurfaceClaudeLimitReset = { atFiveHourLimit: true, canUse: true, onOpen: noop };
 const BELOW_ACTIONS: SurfaceClaudeLimitReset = { atFiveHourLimit: false, canUse: true, onOpen: noop };
 const VIEW_ONLY_ACTIONS: SurfaceClaudeLimitReset = { atFiveHourLimit: false, canUse: false, onOpen: noop };
@@ -99,9 +101,7 @@ function Card({ atWall, note, actions }: { atWall: boolean; note: string | null;
         result={atWall ? AT_WALL : BELOW}
         loading={false}
         loadError={false}
-        refreshState="idle"
-        cooldownLeftMs={0}
-        onRefresh={noop}
+        check={IDLE_CHECK}
         auth={null}
         runtimeName="Claude Code"
         limitReset={null}

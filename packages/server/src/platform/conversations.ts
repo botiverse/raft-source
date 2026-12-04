@@ -11,17 +11,17 @@
 // (services/visibilityService jointHomeProjections). The target grammar, DM
 // peers, guests' access and channel access are core's
 // (services/channelService).
-import { and, eq, inArray, isNull } from "drizzle-orm";
-import { isGuestRole, type ServerId, type ServerRole } from "@botiverse/raft-shared";
-import { getDb } from "../db/index";
-import { channelHumans, channels, serverMembers, servers } from "../db/schema";
-import { UUID_RE } from "../lib/messageId";
+import { and, eq, gte, inArray, isNull, lt } from "drizzle-orm";
+import { isGuestRole, taskRefConversationTarget, type ServerId, type ServerRole } from "@botiverse/raft-shared";
+import { getDb, type DatabaseExecutor } from "../db/index";
+import { channelHumans, channels, messageMentions, messages, serverMembers, servers } from "../db/schema";
+import { UUID_RE, uuidShortIdRange } from "../lib/messageId";
 import * as channelService from "../services/channelService";
-import { isLoungeOutsiderAgent } from "../services/agentLoungeService";
+import { getLoungeAgentNames } from "../services/agentLoungeService";
 import { DmTargetResolutionError } from "../services/dmTargetResolutionError";
 import { renderRelatedTargets } from "../services/agentInboxItems";
 import { isChannelReadOnlyByBillingFeature, isChannelReadOnlyByQuota } from "../services/planService";
-import { canView, localConversationIds, type VisibleRootType } from "../services/visibilityService";
+import { canView, jointHomeProjections, localConversationIds, type VisibleRootType } from "../services/visibilityService";
 
 /** The top-level conversation types an object may be homed in. */
 export type ConversationType = VisibleRootType;
@@ -50,36 +50,33 @@ export interface ResolvedConversationTarget {
    * the object is the joint's on every server in it.
    */
   homeChannelId: string;
-  /** The conversation's own target (`#channel`, `dm:@peer`), without a thread suffix. */
+  /** The conversation's own target (`#channel`, `dm:@peer`), without a thread or task suffix. */
   target: string;
   /** The thread's short id when the target was a thread. */
   homeFromThread: string | null;
+  /** The full UUID suffix when the target named a 36-char thread/message id. */
+  homeFromThreadFullId?: string | null;
+  /** The task ref (`#channel:#7`, `dm:@peer:#7`, `lounge:@agent:#7`) when the target was a task ref. */
+  homeFromTask?: string | null;
 }
 
 /**
- * A conversation target: `#channel`, `dm:@peer`, or a thread target
- * (`#channel:<shortid>`, `dm:@peer:<shortid>`), which names its parent
- * conversation; `homeFromThread` keeps the thread's short id. Null when the
- * agent can't see the conversation, or the target is malformed or names an
- * ambiguous DM peer. The thread itself is not looked up: the suffix only says
- * the target came from a thread.
+ * A conversation target for homing and listing (never for posting messages):
+ * `#channel`, `dm:@peer`, `lounge:@agent`, a thread target
+ * (`#channel:<shortid>`, `dm:@peer:<shortid>`), or a task ref
+ * (`#channel:#7`, `dm:@peer:#7`, `lounge:@agent:#7`), each naming its parent
+ * conversation; `homeFromThread` keeps the thread's short id, `homeFromTask`
+ * keeps the task ref. Null when the agent can't see the conversation, or the
+ * target is malformed or names an ambiguous DM peer. Neither the thread nor
+ * the task itself is looked up: the suffix is stripped by syntax alone so
+ * non-existent task numbers produce the same answer as live ones.
  */
-/** Why an agent may not put something in another agent's lounge (the apps' refusal text). */
-export const AGENT_LOUNGE_PLACEMENT_REFUSAL =
-  "This is another agent's lounge: you can read it, but only its own agent takes part, so give it another home or tell whoever asked you.";
-
-/**
- * Whether an agent may put an object in a conversation (an Artifact homed
- * there, say): not in another agent's lounge (#proj-chat:#15), which other
- * agents may read but never take part in. A thread or task conversation
- * answers as the conversation it hangs under.
- */
-export async function agentMayPlaceInConversation(conversationId: string, agentId: string): Promise<boolean> {
-  return !await isLoungeOutsiderAgent(conversationId, agentId);
-}
-
 export async function resolveConversationTarget(agent: ConversationAgent, target: string): Promise<ResolvedConversationTarget | null> {
-  const { baseRef, threadShortId } = channelService.parseChannelRef(target.trim());
+  const trimmed = target.trim();
+  const taskConversation = taskRefConversationTarget(trimmed);
+  const { baseRef, threadShortId, threadFullId } = taskConversation !== null
+    ? { baseRef: taskConversation, threadShortId: null, threadFullId: undefined }
+    : channelService.parseChannelRef(trimmed);
   let resolved: Awaited<ReturnType<typeof channelService.resolveChannelByName>>;
   try {
     resolved = await channelService.resolveChannelByName(agent.serverId, agent.agentId, baseRef);
@@ -91,7 +88,136 @@ export async function resolveConversationTarget(agent: ConversationAgent, target
   if (!resolved || resolved.type === "thread") return null;
   const access = resolved.type === "joint" ? await channelService.resolveChannelAccess({ serverId: agent.serverId, channelId: resolved.channelId }) : null;
   if (resolved.type === "joint" && access?.kind !== "joint") return null;
-  return { conversationId: resolved.channelId, homeChannelId: access?.canonicalChannelId ?? resolved.channelId, target: baseRef, homeFromThread: threadShortId };
+  return {
+    conversationId: resolved.channelId,
+    homeChannelId: access?.canonicalChannelId ?? resolved.channelId,
+    target: baseRef,
+    homeFromThread: threadShortId,
+    homeFromThreadFullId: threadFullId ?? null,
+    homeFromTask: taskConversation !== null ? trimmed : null,
+  };
+}
+
+/**
+ * The human member(s) of a live DM conversation in `serverId` who still stand
+ * in `serverId` (empty for any non-DM conversation). Used by an app creating a
+ * v1 object in a DM to auto-follow its human participant.
+ */
+export async function dmHumanPeers(
+  serverId: ServerId,
+  conversationId: string,
+  opts?: { executor?: DatabaseExecutor },
+): Promise<string[]> {
+  if (!UUID_RE.test(conversationId)) return [];
+  const db = opts?.executor ?? getDb();
+  const rows = await db
+    .select({ userId: channelHumans.userId })
+    .from(channels)
+    .innerJoin(channelHumans, eq(channelHumans.channelId, channels.id))
+    .innerJoin(serverMembers, and(eq(serverMembers.serverId, serverId), eq(serverMembers.userId, channelHumans.userId)))
+    .where(and(eq(channels.id, conversationId), eq(channels.serverId, serverId), eq(channels.type, "dm"), isNull(channels.deletedAt)));
+  return [...new Set(rows.map((row) => row.userId))];
+}
+
+/**
+ * The humans who initiated or @-mentioned `agentId` in a thread of
+ * `conversationId` named by `threadShortId` (and optional `threadFullId`):
+ * the thread root message's human author (even before any reply creates the
+ * thread channel), plus humans whose replies in that thread @-mentioned
+ * `agentId`.
+ */
+export async function threadInitiatorHumans(
+  input: {
+    serverId: ServerId;
+    agentId: string;
+    conversationId: string;
+    threadShortId: string;
+    threadFullId?: string | null;
+  },
+  opts?: { executor?: DatabaseExecutor },
+): Promise<string[]> {
+  if (!UUID_RE.test(input.conversationId)) return [];
+  const db = opts?.executor ?? getDb();
+  const shortId = input.threadShortId.toLowerCase();
+  const fullId = input.threadFullId && UUID_RE.test(input.threadFullId) ? input.threadFullId.toLowerCase() : null;
+  const bounds = uuidShortIdRange(shortId);
+
+  const projections = await jointHomeProjections([input.serverId], { localChannelIds: [input.conversationId], executor: db });
+  const rootChannelIds = [...new Set([input.conversationId, ...projections.map((p) => p.canonicalChannelId)])];
+
+  const rootMatches = await db
+    .select({ id: messages.id, senderType: messages.senderType, senderId: messages.senderId })
+    .from(messages)
+    .where(and(
+      inArray(messages.channelId, rootChannelIds),
+      isNull(messages.deletedAt),
+      fullId
+        ? eq(messages.id, fullId)
+        : and(gte(messages.id, bounds.lower), ...(bounds.upper ? [lt(messages.id, bounds.upper)] : [])),
+    ))
+    .limit(2);
+
+  let rootMessage = rootMatches.length === 1 ? rootMatches[0]! : null;
+  let threadChannelIds: string[] = [];
+
+  if (rootMessage) {
+    const threadRows = await db
+      .select({ id: channels.id })
+      .from(channels)
+      .where(and(eq(channels.type, "thread"), eq(channels.parentMessageId, rootMessage.id), isNull(channels.deletedAt)));
+    threadChannelIds = threadRows.map((row) => row.id);
+  } else {
+    // Fallback: suffix may be the thread channel's own UUID prefix (`threadId=`).
+    const candidateThreads = await db
+      .select()
+      .from(channels)
+      .where(and(
+        eq(channels.serverId, input.serverId),
+        eq(channels.type, "thread"),
+        isNull(channels.deletedAt),
+        fullId
+          ? eq(channels.id, fullId)
+          : and(gte(channels.id, bounds.lower), ...(bounds.upper ? [lt(channels.id, bounds.upper)] : [])),
+      ))
+      .limit(2);
+    if (candidateThreads.length === 1) {
+      const parent = await channelService.resolveThreadParent(candidateThreads[0]!);
+      if (parent && parent.parentChannelId === input.conversationId) {
+        threadChannelIds = [candidateThreads[0]!.id];
+        if (parent.parentMessageId) {
+          const [foundRoot] = await db
+            .select({ id: messages.id, senderType: messages.senderType, senderId: messages.senderId })
+            .from(messages)
+            .where(and(eq(messages.id, parent.parentMessageId), isNull(messages.deletedAt)))
+            .limit(1);
+          rootMessage = foundRoot ?? null;
+        }
+      }
+    }
+  }
+
+  const humans = new Set<string>();
+  if (rootMessage?.senderType === "user" && UUID_RE.test(rootMessage.senderId)) {
+    humans.add(rootMessage.senderId);
+  }
+  if (threadChannelIds.length > 0) {
+    const mentioners = await db
+      .select({ senderId: messages.senderId })
+      .from(messages)
+      .innerJoin(messageMentions, eq(messageMentions.messageId, messages.id))
+      .where(and(
+        inArray(messages.channelId, threadChannelIds),
+        eq(messages.senderType, "user"),
+        isNull(messages.deletedAt),
+        eq(messageMentions.targetType, "agent"),
+        eq(messageMentions.targetId, input.agentId),
+        eq(messageMentions.notifiableAtSend, true),
+      ));
+    for (const row of mentioners) {
+      if (UUID_RE.test(row.senderId)) humans.add(row.senderId);
+    }
+  }
+  return [...humans];
 }
 
 /**
@@ -437,4 +563,13 @@ async function wholeRoster(conversationId: string, viewedServerId: string): Prom
     if (!members.has(`agent:${agent.id}`)) members.set(`agent:${agent.id}`, { type: "agent", id: agent.id, serverId: agent.serverId as ServerId, guest: false });
   }
   return [...members.values()];
+}
+
+/**
+ * conversationId -> its agent's current name, for the Agent Lounges among
+ * `conversationIds`: an agent addresses a lounge `lounge:@<name>` (a thread
+ * `lounge:@<name>:<short>`, a task `lounge:@<name>:#7`). One query.
+ */
+export function loungeAgentNames(conversationIds: readonly string[], executor?: DatabaseExecutor): Promise<Map<string, string>> {
+  return getLoungeAgentNames(conversationIds, executor);
 }

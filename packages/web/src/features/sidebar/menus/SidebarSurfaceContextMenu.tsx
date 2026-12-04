@@ -1,8 +1,7 @@
-import { Plus, GitBranch, FolderPlus } from "lucide-react";
+import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuItemLabel, ContextMenuSeparator } from "@botiverse/raft-ui";
+import { Plus, FolderPlus } from "lucide-react";
 import { ExternalChannelIcon } from "../../../components/channel/channelKindIcon";
-import { AnchoredMenuPopover } from "../../../components/ui/AnchoredMenuPopover";
-import ContextMenuDivider from "../../../components/ui/ContextMenuDivider";
-import MenuItem from "../../../components/ui/MenuItem";
+import { ANCHORED_MENU_CLASS, cancelUnmanagedPopoverDismiss, useAnchorHiddenCloseRef } from "../../../components/ui/useAnchorHiddenClose";
 import DismissBackdrop from "../../../components/ui/DismissBackdrop";
 import { stopSidebarContextMenuPropagation } from "../sidebarContextMenu";
 import type { SidebarData } from "../hooks/useSidebarData";
@@ -20,51 +19,46 @@ export function SidebarSurfaceContextMenu({ data, view, sync, menuActions }: {
   sync: SidebarSync;
   menuActions: SidebarMenuActions;
 }) {
-  const { formatMessage, externalChannelsEnabled } = data;
+  const { formatMessage } = data;
   const { sidebarSurfaceCtxMenu, canManageServer, canCreateJointChannel } = view;
   const { closeSidebarSurfaceCtx } = sync;
   const {
     createChannelFromSurfaceMenu, createJointChannelFromSurfaceMenu, createSectionFromSurfaceMenu,
   } = menuActions;
+  const anchorHiddenRef = useAnchorHiddenCloseRef(sidebarSurfaceCtxMenu?.anchor, closeSidebarSurfaceCtx);
   return (
     <>
       {sidebarSurfaceCtxMenu && (
         <>
           <DismissBackdrop onDismiss={closeSidebarSurfaceCtx} trapContextMenu />
-          <AnchoredMenuPopover
-            open
-            anchor={sidebarSurfaceCtxMenu.anchor}
-            onAnchorHidden={closeSidebarSurfaceCtx}
-            role="menu"
-            aria-label={formatMessage({ id: "layout.sidebar.sidebarOptionsAria" })}
-            data-testid="sidebar-surface-context-menu"
-            className="w-60"
-            onMouseDown={stopSidebarContextMenuPropagation}
-          >
-            {canManageServer && (
-              <MenuItem
-                icon={<Plus size={14} />}
-                onClick={createChannelFromSurfaceMenu}
-              >
-                {formatMessage({ id: "layout.sidebar.createChannel" })}
-              </MenuItem>
-            )}
-            {canCreateJointChannel && (
-              <MenuItem
-                icon={externalChannelsEnabled ? <ExternalChannelIcon size={14} /> : <GitBranch size={14} />}
-                onClick={createJointChannelFromSurfaceMenu}
-              >
-                {formatMessage({ id: externalChannelsEnabled ? "layout.sidebar.createExternalChannel" : "layout.sidebar.createJointChannel" })}
-              </MenuItem>
-            )}
-            {(canManageServer || canCreateJointChannel) && <ContextMenuDivider />}
-            <MenuItem
-              icon={<FolderPlus size={14} />}
-              onClick={createSectionFromSurfaceMenu}
+          <ContextMenu open onOpenChange={cancelUnmanagedPopoverDismiss}>
+            <ContextMenuContent
+              ref={anchorHiddenRef}
+              anchor={sidebarSurfaceCtxMenu.anchor}
+              aria-label={formatMessage({ id: "layout.sidebar.sidebarOptionsAria" })}
+              data-testid="sidebar-surface-context-menu"
+              className={`min-w-60 max-w-(--available-width) ${ANCHORED_MENU_CLASS}`}
+              onMouseDown={stopSidebarContextMenuPropagation}
             >
-              {formatMessage({ id: "layout.sidebar.newSectionMenu" })}
-            </MenuItem>
-          </AnchoredMenuPopover>
+              {canManageServer && (
+                <ContextMenuItem onClick={createChannelFromSurfaceMenu}>
+                  <Plus />
+                  <ContextMenuItemLabel>{formatMessage({ id: "layout.sidebar.createChannel" })}</ContextMenuItemLabel>
+                </ContextMenuItem>
+              )}
+              {canCreateJointChannel && (
+                <ContextMenuItem onClick={createJointChannelFromSurfaceMenu}>
+                  <ExternalChannelIcon />
+                  <ContextMenuItemLabel>{formatMessage({ id: "layout.sidebar.createExternalChannel" })}</ContextMenuItemLabel>
+                </ContextMenuItem>
+              )}
+              {(canManageServer || canCreateJointChannel) && <ContextMenuSeparator />}
+              <ContextMenuItem onClick={createSectionFromSurfaceMenu}>
+                <FolderPlus />
+                <ContextMenuItemLabel>{formatMessage({ id: "layout.sidebar.newSectionMenu" })}</ContextMenuItemLabel>
+              </ContextMenuItem>
+            </ContextMenuContent>
+          </ContextMenu>
         </>
       )}
     </>

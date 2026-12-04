@@ -4,10 +4,10 @@ import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // A rateLimit({...}) without keyGenerator falls back to express-rate-limit's
-// default, which keys on req.ip: in production that is the CloudFront edge, so
-// the bucket is shared by everyone behind it and clientIpForRateLimit (and its
-// TRUST_CLOUDFRONT_VIEWER_HEADERS switch) never applies. Every limiter must say
-// what it keys on.
+// default, which keys on req.ip: for a request through CloudFront that is the
+// edge, so the bucket is shared by everyone behind it and clientIpForRateLimit
+// (the ingress rule, lib/requestIngress.ts) never applies. Every limiter must
+// say what it keys on.
 const SRC = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 function sourceFiles(dir: string): string[] {
@@ -44,9 +44,9 @@ test("every rateLimit({...}) declares its keyGenerator", () => {
 });
 
 test("no rateLimit({...}) keys on req.ip directly", () => {
-  // `req.ip` is the CloudFront edge in production, so an explicit
-  // `ipKeyGenerator(req.ip ...)` has the same shared-bucket problem as the
-  // default and silently ignores TRUST_CLOUDFRONT_VIEWER_HEADERS.
+  // `req.ip` is the CloudFront edge for a request through CloudFront, so an
+  // explicit `ipKeyGenerator(req.ip ...)` has the same shared-bucket problem as
+  // the default and silently ignores the ingress rule.
   const direct = sourceFiles(SRC).flatMap((file) =>
     rateLimitOptionBodies(readFileSync(file, "utf8"))
       .filter(({ body }) => /\breq\.ip\b/.test(body))

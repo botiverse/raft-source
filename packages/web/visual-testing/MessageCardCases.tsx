@@ -2,14 +2,15 @@ import { MessageCardBody } from "../src/components/message/MessageCardBody";
 import { readMessageCard } from "../src/components/message/messageCardRead";
 
 // RFC 082 v2.0 (§4.8) card messages for Kirby's review: the card header (three
-// tags, light and dark), Fields on a phone-width card, and a Markdown block
-// with a list and a quote. The real MessageCardBody, reading each card through
+// tags, light and dark), Fields on a phone-width card, a disabled button with
+// its reason on a phone-width card, and a Markdown block with a list and a quote. The real MessageCardBody, reading each card through
 // the shared stored-card schema as the web reads a message (`?case=…`).
 
 export const MESSAGE_CARD_CASE_IDS = [
   "components.message-card.header",
   "components.message-card.header.dark",
   "components.message-card.fields.phone",
+  "components.message-card.disabled-button.phone",
   "components.message-card.markdown",
 ] as const;
 
@@ -76,8 +77,23 @@ const MARKDOWN_CARD = {
   },
 };
 
+// A button the sender disabled with a reason, beside one that works: the reason is the disabled button's tooltip,
+// opened on a phone by a press and hold (raft-ui 0.104.0); the button keeps its disabled look.
+const DISABLED_BUTTON_CARD = {
+  version: 1,
+  header: { title: "Release 1.20.1 to production", tags: [{ text: "Waiting", tone: "warning" }] },
+  root: "root",
+  elements: {
+    root: column(["note", "approve", "open"]),
+    note: text("Two reviewers have to approve before the rollout starts."),
+    approve: { type: "Button", props: { label: "Approve rollout", action: { kind: "navigate", url: "https://deploy.example.test/approve" }, disabledReason: "Only release managers can approve" } },
+    open: { type: "Button", props: { label: "Open release", action: { kind: "navigate", url: "https://deploy.example.test/releases/1.20.1" } } },
+  },
+};
+
 function cardsFor(caseId: string): unknown[] {
   if (caseId === "components.message-card.fields.phone") return [FIELDS_CARD];
+  if (caseId === "components.message-card.disabled-button.phone") return [DISABLED_BUTTON_CARD];
   if (caseId === "components.message-card.markdown") return [MARKDOWN_CARD];
   return HEADER_CARDS;
 }

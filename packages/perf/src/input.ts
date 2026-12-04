@@ -22,6 +22,7 @@ import { chromium } from "playwright";
 import { cliArgs } from "./args";
 import { fetchAndVerifyFixture } from "./benchCheck";
 import { loadBenchFixture, resolveFixtureTargets } from "./benchFixture";
+import { withCdpTimeouts } from "./cdp";
 import {
   type BrowserDeviceProbe,
   buildCohort,
@@ -186,7 +187,7 @@ async function main(): Promise<number> {
       });
       const page = await context.newPage();
       try {
-        const cdp = await context.newCDPSession(page);
+        const cdp = withCdpTimeouts(await context.newCDPSession(page));
         await cdp.send("Network.enable");
         cdp.on("Network.responseReceived", (e) => {
           if (e.type === "Document" || e.response.url.startsWith(`${api}/api/`)) {

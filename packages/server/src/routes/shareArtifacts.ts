@@ -200,6 +200,7 @@ shareArtifactRouter.post("/message-selection", (_req, res) => {
 shareArtifactPublicRouter.get("/:id.png", async (req, res) => {
   try {
     if (!isCanonicalUuid(req.params.id)) {
+      // refusal-ok: the public share image route answers plain text to browsers and crawlers, not the JSON envelope
       res.status(404).send("Not found");
       return;
     }
@@ -215,6 +216,7 @@ shareArtifactPublicRouter.get("/:id.png", async (req, res) => {
       .where(eq(shareArtifacts.id, req.params.id))
       .limit(1);
     if (!artifact) {
+      // refusal-ok: the public share image route answers plain text to browsers and crawlers, not the JSON envelope
       res.status(404).send("Not found");
       return;
     }
@@ -248,6 +250,7 @@ shareArtifactPublicRouter.get("/:id.png", async (req, res) => {
 shareArtifactPublicRouter.get("/:id", async (req, res) => {
   try {
     if (!isCanonicalUuid(req.params.id)) {
+      // refusal-ok: the public share page answers plain text to browsers and card crawlers, not the JSON envelope
       res.status(404).send("Not found");
       return;
     }
@@ -263,6 +266,7 @@ shareArtifactPublicRouter.get("/:id", async (req, res) => {
       .where(eq(shareArtifacts.id, req.params.id))
       .limit(1);
     if (!artifact) {
+      // refusal-ok: the public share page answers plain text to browsers and card crawlers, not the JSON envelope
       res.status(404).send("Not found");
       return;
     }

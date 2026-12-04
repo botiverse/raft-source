@@ -50,11 +50,33 @@ function findStoreTask(state: ReturnType<typeof useTaskStore.getState>, channelI
     ?? state.serverTasks.find(matches);
 }
 
-function fetchRefTask(key: string, channelId: string, taskNumber: number): Promise<void> {
+/** Resolves once the channel's task list read (`GET /tasks/channel/:id`) is not in flight. */
+function channelListSettled(channelId: string): Promise<void> {
+  if (useTaskStore.getState().loadingByChannelId[channelId] !== true) return Promise.resolve();
+  return new Promise((resolve) => {
+    const unsubscribe = useTaskStore.subscribe((state) => {
+      if (state.loadingByChannelId[channelId] === true) return;
+      unsubscribe();
+      resolve();
+    });
+  });
+}
+
+/**
+ * Reads the ref's task by number, unless the channel's own task list, read at
+ * the same time (opening a channel reads it while its messages' refs render),
+ * turns out to hold it: then the store's copy shows and nothing is sent. The
+ * first await lets the page's effects of the same commit start that list read
+ * (a parent's effects run after its children's).
+ */
+export function fetchRefTask(key: string, channelId: string, taskNumber: number): Promise<void> {
   const pending = inFlightRefs.get(key);
   if (pending) return pending;
-  const request = api.get(`/tasks/channel/${channelId}/number/${taskNumber}`)
-    .then(({ data }) => {
+  const request = Promise.resolve()
+    .then(() => channelListSettled(channelId))
+    .then(async () => {
+      if (findStoreTask(useTaskStore.getState(), channelId, taskNumber)) return;
+      const { data } = await api.get(`/tasks/channel/${channelId}/number/${taskNumber}`);
       const task = (data as { task?: Task } | undefined)?.task;
       if (!task) throw new Error("no task");
       fetchedRefs.set(key, task);

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ComponentProps } from "react";
 
 import { en as EN_MESSAGES } from "../src/i18n/messages/en";
@@ -26,9 +26,11 @@ import {
   Input,
   Skeleton,
   ListRowGroup,
+  helperText,
 } from "@botiverse/raft-ui";
 import LoginPage from "../src/components/auth/LoginPage";
 import { AgentDetailPanel } from "../src/features/agent/AgentDetailPanel";
+import { setPrivacyMode } from "../src/store/privacyMode";
 import { CreateAgentDialog } from "../src/features/agent/CreateAgentDialog";
 import { ChannelMembers } from "../src/features/channel/ChannelMembers";
 import CreateChannelDialog from "../src/components/channel/CreateChannelDialog";
@@ -62,10 +64,19 @@ import { VisualMessageRow } from "./VisualMessageRow";
 import SelectSharePreviewPrototype from "./SelectSharePreviewPrototype";
 import { FILE_VIEWER_CASE_IDS, FileViewerCase } from "./FileViewerCases";
 import { MESSAGE_CARD_CASE_IDS, MessageCardCase } from "./MessageCardCases";
+import { AppLinkInRaftCase, isAppLinkInRaftCase } from "./AppLinkInRaftCases";
+import { QUOTE_CHIPS_CASE_IDS, QuoteChipsCase } from "./QuoteChipsCases";
 import { ACTION_CARD_CASE_IDS, ActionCardCase } from "./ActionCardCases";
+import { MCP_ACCOUNT_AGENT_PICKER_CASE_IDS, McpAccountAgentPickerCase } from "./McpAccountAgentPickerCases";
+import { MCP_APP_ACCOUNTS_CASE_IDS, McpAppAccountsCase } from "./McpAppAccountsCases";
+import { MCP_CONNECT_ACCOUNT_CASE_IDS, McpConnectAccountDialogCase } from "./McpConnectAccountDialogCases";
+import { MCP_APP_REMOVE_CASE_ID, McpAppRemoveCase } from "./McpAppRemoveCases";
+import { AGENT_MCP_APP_ROWS_CASE_IDS, AgentMcpAppRowsCase, MCP_AGENT_ACCOUNT_DRAWER_CASE_IDS, McpAgentAccountDrawerCase } from "./McpAgentAccountDrawerCases";
+import { AUTHORIZED_ACCOUNTS_CASE_IDS, AuthorizedAccountsCase } from "./AuthorizedAccountsCases";
 import { ASSISTANT_OTTER_CASE_IDS, AssistantOtterCase } from "./AssistantOtterCases";
 import { EXTERNAL_AGENT_CREATE_CASE_IDS, ExternalAgentCreateCase } from "./ExternalAgentCreateCases";
 import { isRuntimePickerHintsCase, RuntimePickerHintsCase } from "./RuntimePickerHintCases";
+import { isRuntimeRetiredCase, RuntimeRetiredCase } from "./RuntimeRetiredCases";
 import { RUNTIME_FORM_CASE_IDS, RuntimeFormCase } from "./RuntimeFormCases";
 import { EXTERNAL_AGENT_PAGE_CASE_IDS, ExternalAgentPageCase } from "./ExternalAgentPageCases";
 import { AGENT_CONTEXT_VIEW_CASE_IDS, AgentContextViewCase } from "./AgentContextViewCases";
@@ -74,8 +85,21 @@ import { AGENT_NOW_CARD_CASE_IDS, AgentNowCardCase } from "./AgentNowCardCases";
 import { APP_CARD_CASE_IDS, AppCardCase } from "./AppCardCases";
 import { CHANNEL_CONVERSION_STRIP_CASE_IDS, ChannelConversionStripCase } from "./ChannelConversionStripCases";
 import { APPS_YOURS_CASE_IDS, AppsYoursCase } from "./AppsYoursCases";
+import { APP_DETAIL_CASE_IDS, AppDetailCase } from "./AppDetailCases";
+import { APP_LOGO_CASE_IDS, AppLogoCase } from "./AppLogoCases";
+import { AGENT_ACCESS_CASE_IDS, AgentAccessCase } from "./AgentAccessCases";
 import { APPS_DISCOVER_CASE_IDS, APPS_DISCOVER_CASE_PATH, AppsDiscoverCase } from "./AppsDiscoverCases";
 import { ARTIFACT_FILTER_CASE_IDS, ArtifactFilterCase } from "./ArtifactFilterCases";
+import { ARTIFACT_TILE_CASE_IDS, ArtifactTileCase } from "./ArtifactTileCases";
+import { ARTIFACT_COMMENTS_SHEET_CASE_IDS, ArtifactCommentsSheetCase } from "./ArtifactCommentsSheetCases";
+import { ARTIFACT_COMMENT_VOICE_CASE_IDS, ArtifactCommentVoiceCase } from "./ArtifactCommentVoiceCases";
+import { ARTIFACT_SHARE_SHEET_CASE_IDS, ArtifactShareSheetCase } from "./ArtifactShareSheetCases";
+import { ARTIFACT_LONG_POPUP_CASE_IDS, ArtifactLongPopupCase } from "./ArtifactLongPopupCases";
+import { WARNING_BESIDE_DANGER_CASE_ID, WarningBesideDangerCase } from "./WarningBesideDangerCases";
+import { RUNTIME_USAGE_STALE_CASE_IDS, RuntimeUsageStaleCase } from "./RuntimeUsageStaleCases";
+import { ATTENTION_DOT_CASE_IDS, AttentionDotCase } from "./AttentionDotCases";
+import { SELECTION_BAR_SUBMENU_CASE_IDS, SelectionBarSubmenuCase } from "./SelectionBarSubmenuCases";
+import { DESKTOP_DOWNLOAD_TOAST_CASE_IDS, DesktopDownloadToastCase } from "./DesktopDownloadToastCases";
 import {
   AGENT_VOICE_CALL_CASE_ID,
   AGENT_VOICE_CALL_OVER_COMPOSER_CASE_ID,
@@ -83,12 +107,23 @@ import {
   AgentVoiceCallCase,
   liveVoiceCallFixture,
 } from "./AgentVoiceCallCases";
+import { VOICE_DICTATION_CASE_ID, VoiceDictationCase } from "./VoiceDictationCases";
+import { LIVE_MARKDOWN_CASE_ID, LiveMarkdownEditorCase } from "./LiveMarkdownEditorCases";
+import { RUNTIME_MODEL_UPGRADE_CASE_ID, RuntimeModelUpgradeCase } from "./RuntimeModelUpgradeCases";
 import { AgentVoiceCallCard } from "../src/features/agent/AgentVoiceCallCard";
 import { COMPUTERS_RACK_CASE_PATH, ComputersRackCase, isComputersRackCase } from "./ComputersRackCases";
 import { MIGRATION_LOG_CASE_PATH, MigrationLogCase, isMigrationLogCase, migrationLogCaseParams } from "./MigrationLogCases";
+import { AgentMigrationSectionCase, isAgentMigrationSectionCase } from "./AgentMigrationSectionCases";
+import { AgentRunningWorkersCase, isAgentRunningWorkersCase } from "./AgentRunningWorkersCases";
+import { TaskWaitingOnYouCase, isTaskWaitingOnYouCase } from "./TaskWaitingOnYouCases";
+import { ToAnswerCase, isToAnswerCase } from "./ToAnswerCases";
+import { ThreadOriginalPullDownCase, isThreadOriginalPullDownCase } from "./ThreadOriginalPullDownCases";
+import { ComputerWorkerRuntimesCase, isComputerWorkerRuntimesCase } from "./ComputerWorkerRuntimesCases";
+import { AgentWorkerObservabilityCase, isAgentWorkerObservabilityCase } from "./AgentWorkerObservabilityCases";
 import { isOpenInAppOfferCase, OPEN_IN_APP_OFFER_CASE_PATH, OpenInAppOfferCase } from "./OpenInAppOfferCases";
 import { WideShellCase, isWideShellCase, wideShellCaseRoute } from "./WideShellCases";
 import { GuestSavedCase, guestSavedCaseRoute, isGuestSavedCase } from "./GuestSavedCases";
+import { RailPlacesCase, isRailPlacesCase, railPlacesCaseRoute } from "./RailPlacesCases";
 import { STATUS_STYLES } from "../src/components/task/taskStatusUi";
 import { SettingsPanel } from "../src/components/settings/SettingsPanel";
 import { IntegrationsSection } from "../src/features/apps/IntegrationsSection";
@@ -99,6 +134,8 @@ import { useAuthStore } from "../src/store/authStore";
 import { useAgentStore } from "../src/store/agentStore";
 import { useChannelStore } from "../src/store/channelStore";
 import type { Channel } from "../src/store/channelStore";
+import { writeChannelAuthorityAnswers } from "../src/store/channelAuthorityStore";
+import { nextPatchSeq } from "../src/store/channelDomain";
 import { useInboxStore } from "../src/store/inboxStore";
 import { useMachineStore } from "../src/store/machineStore";
 import type { Machine } from "../src/store/machineStore";
@@ -167,7 +204,9 @@ const VISUAL_DISABLED_SELECT_OPTIONS: readonly VisualSelectOption[] = [
   { value: "codex", label: "Codex" },
 ];
 
-type ComposerVisualCase = {
+const VISUAL_DESCRIPTION_HINT = helperText("Shown in channel discovery.", { why: "audience", about: "channel" });
+
+export type ComposerVisualCase = {
   id: string;
   visualCaseAttr: string;
   draft: string;
@@ -278,7 +317,7 @@ const COMPOSER_CASES: Record<string, ComposerVisualCase> = {
   },
 };
 
-const VISUAL_CHANNEL_ID = fxChannels.composerHost.id;
+export const VISUAL_CHANNEL_ID = fxChannels.composerHost.id;
 const VISUAL_MACHINE_ID = fxPrimaryMachine.id;
 
 
@@ -462,11 +501,6 @@ const CREATE_AGENT_CASES: Record<string, CreateAgentVisualCase> = {
   },
   "components.members.create-agent.claude-dialog": {
     id: "components.members.create-agent.claude-dialog",
-    runtime: "claude",
-    machineRuntimes: ["claude", "codex"],
-  },
-  "components.members.create-agent.claude-custom-provider-dialog": {
-    id: "components.members.create-agent.claude-custom-provider-dialog",
     runtime: "claude",
     machineRuntimes: ["claude", "codex"],
   },
@@ -670,6 +704,11 @@ type HomeChannelListVisualCase = {
 const HOME_CHANNEL_LIST_CASES: Record<string, HomeChannelListVisualCase> = {
   "screens.home.channel-list": { id: "screens.home.channel-list" },
   "screens.home.channel-list.dark": { id: "screens.home.channel-list.dark" },
+  // The same Home root with a sidebar context menu open (the case's interactions open it).
+  "screens.home.channel-list.row-menu": { id: "screens.home.channel-list.row-menu" },
+  "screens.home.channel-list.row-menu.dark": { id: "screens.home.channel-list.row-menu.dark" },
+  "screens.home.channel-list.section-menu": { id: "screens.home.channel-list.section-menu" },
+  "screens.home.channel-list.section-menu.dark": { id: "screens.home.channel-list.section-menu.dark" },
 };
 
 const DIRECT_CASES: Record<string, DirectVisualCase> = {
@@ -777,6 +816,28 @@ const DIRECT_CASES: Record<string, DirectVisualCase> = {
     id: "components.thread.message-menu.task",
     kind: "thread-message-menu",
   },
+  // The default message with its menu (or its sender name's) open in the dark theme or a desktop window
+  // (the case's interactions open it).
+  "components.thread.message-menu.default.dark": {
+    id: "components.thread.message-menu.default.dark",
+    kind: "thread-message-menu",
+  },
+  "components.thread.message-menu.default.wide": {
+    id: "components.thread.message-menu.default.wide",
+    kind: "thread-message-menu",
+  },
+  "components.thread.message-menu.default.wide.dark": {
+    id: "components.thread.message-menu.default.wide.dark",
+    kind: "thread-message-menu",
+  },
+  "components.thread.message-menu.sender.wide": {
+    id: "components.thread.message-menu.sender.wide",
+    kind: "thread-message-menu",
+  },
+  "components.thread.message-menu.sender.wide.dark": {
+    id: "components.thread.message-menu.sender.wide.dark",
+    kind: "thread-message-menu",
+  },
   "components.thread.message-share.selection": {
     id: "components.thread.message-share.selection",
     kind: "thread-message-share-selection",
@@ -849,12 +910,38 @@ const DIRECT_CASES: Record<string, DirectVisualCase> = {
     id: "components.home.search.channel-dropdown",
     kind: "search",
   },
+  // The search results with a channel result's right-click menu open (the case's interactions open it).
+  "components.home.search.results.channel-menu": {
+    id: "components.home.search.results.channel-menu",
+    kind: "search",
+  },
+  "components.home.search.results.channel-menu.dark": {
+    id: "components.home.search.results.channel-menu.dark",
+    kind: "search",
+  },
+  "components.home.search.results.channel-menu.wide": {
+    id: "components.home.search.results.channel-menu.wide",
+    kind: "search",
+  },
+  "components.home.search.results.channel-menu.wide.dark": {
+    id: "components.home.search.results.channel-menu.wide.dark",
+    kind: "search",
+  },
   "components.home.saved.results": {
     id: "components.home.saved.results",
     kind: "saved-results",
   },
   "components.home.activity.results": {
     id: "components.home.activity.results",
+    kind: "activity-results",
+  },
+  // The same list with a row's context menu open (the case's interactions open it).
+  "components.home.activity.results.row-menu": {
+    id: "components.home.activity.results.row-menu",
+    kind: "activity-results",
+  },
+  "components.home.activity.results.row-menu.dark": {
+    id: "components.home.activity.results.row-menu.dark",
     kind: "activity-results",
   },
   "components.message.external-identity-detail": {
@@ -918,7 +1005,7 @@ export function requestedContentLang(): string {
   return visualCase?.locale || fixtureData.locale.language;
 }
 
-function primeVisualStores(caseConfig: ComposerVisualCase) {
+export function primeVisualStores(caseConfig: ComposerVisualCase) {
   const visualAgents = [
     {
       id: fxCindy.id,
@@ -1225,6 +1312,8 @@ function primeCreateAgentStores(caseConfig: CreateAgentVisualCase) {
 }
 
 function primeAgentDetailStores(caseId = "") {
+  // What production's client config answers; until it does, the profile holds back Report issue.
+  setPrivacyMode(false);
   const wantsBuiltinRuntime = caseId === "screens.members.agent-detail.runtime-builtin";
   const fxAgent = fixtureData.agents[AGENT_DETAIL_CASES[caseId]?.agentKey ?? "productUx"];
   const agentMachineId = machineIdForFixtureAgent(fxAgent);
@@ -2112,13 +2201,6 @@ function primeDirectVisualStores(caseId?: string) {
         type: "channel",
         createdAt: fxTimes.entityCreatedAtIso,
         joined: true,
-        // The add-member entry is gated on this capability
-        // (canUseChannelMemberAction -> hasChannelMemberCapability). Scoped to
-        // the one case that clicks it: granting it to every direct case would
-        // add an add-member affordance to unrelated channel captures.
-        ...(caseId === "components.channel.members.add-panel"
-          ? { channelCapabilities: { addChannelMembers: true } }
-          : {}),
       },
       {
         id: fxChannels.androidArtifacts.id,
@@ -2134,6 +2216,13 @@ function primeDirectVisualStores(caseId?: string) {
     loading: false,
     dmsLoading: false,
   });
+  // The add-member entry is gated on the viewer's authority
+  // (useChannelAuthority -> hasChannelMemberCapability). Scoped to the one case
+  // that clicks it: granting it to every direct case would add an add-member
+  // affordance to unrelated channel captures.
+  if (caseId === "components.channel.members.add-panel") {
+    writeChannelAuthorityAnswers([{ id: fxChannels.design.id, channelCapabilities: { addChannelMembers: true } }], nextPatchSeq());
+  }
   useAgentStore.setState({
     agents: visualAgents,
     agentActivities: {
@@ -2357,6 +2446,7 @@ function visualRoutePathForCase(caseId: string): { path: string; params?: Record
   if (isOpenInAppOfferCase(caseId)) return { path: OPEN_IN_APP_OFFER_CASE_PATH };
   if (isWideShellCase(caseId)) return wideShellCaseRoute(caseId);
   if (isGuestSavedCase(caseId)) return guestSavedCaseRoute(caseId);
+  if (isRailPlacesCase(caseId)) return railPlacesCaseRoute(caseId);
   if (HOME_LOADING_CASES[caseId] || HOME_CHANNEL_LIST_CASES[caseId]) {
     return { path: `/s/${fxServer.slug}` };
   }
@@ -2472,28 +2562,62 @@ export default function VisualTestingCases() {
   if (caseId === "screens.feedback-sdk.detail.narrow") return <FeedbackSdkTrial detail narrow />;
   if ((FILE_VIEWER_CASE_IDS as readonly string[]).includes(caseId)) return <FileViewerCase caseId={caseId} />;
   if ((MESSAGE_CARD_CASE_IDS as readonly string[]).includes(caseId)) return <MessageCardCase caseId={caseId} />;
+  if (isAppLinkInRaftCase(caseId)) return <AppLinkInRaftCase caseId={caseId} />;
+  if ((QUOTE_CHIPS_CASE_IDS as readonly string[]).includes(caseId)) return <QuoteChipsCase caseId={caseId as (typeof QUOTE_CHIPS_CASE_IDS)[number]} />;
   if ((ACTION_CARD_CASE_IDS as readonly string[]).includes(caseId)) return <ActionCardCase caseId={caseId as (typeof ACTION_CARD_CASE_IDS)[number]} />;
+  if ((MCP_ACCOUNT_AGENT_PICKER_CASE_IDS as readonly string[]).includes(caseId)) return <McpAccountAgentPickerCase caseId={caseId as (typeof MCP_ACCOUNT_AGENT_PICKER_CASE_IDS)[number]} />;
+  if ((MCP_APP_ACCOUNTS_CASE_IDS as readonly string[]).includes(caseId)) return <McpAppAccountsCase caseId={caseId as (typeof MCP_APP_ACCOUNTS_CASE_IDS)[number]} />;
+  if ((MCP_CONNECT_ACCOUNT_CASE_IDS as readonly string[]).includes(caseId)) return <McpConnectAccountDialogCase caseId={caseId as (typeof MCP_CONNECT_ACCOUNT_CASE_IDS)[number]} />;
+  if ((MCP_AGENT_ACCOUNT_DRAWER_CASE_IDS as readonly string[]).includes(caseId)) return <McpAgentAccountDrawerCase caseId={caseId as (typeof MCP_AGENT_ACCOUNT_DRAWER_CASE_IDS)[number]} />;
+  if ((AGENT_MCP_APP_ROWS_CASE_IDS as readonly string[]).includes(caseId)) return <AgentMcpAppRowsCase caseId={caseId as (typeof AGENT_MCP_APP_ROWS_CASE_IDS)[number]} />;
+  if ((AUTHORIZED_ACCOUNTS_CASE_IDS as readonly string[]).includes(caseId)) return <AuthorizedAccountsCase caseId={caseId as (typeof AUTHORIZED_ACCOUNTS_CASE_IDS)[number]} />;
   if ((ASSISTANT_OTTER_CASE_IDS as readonly string[]).includes(caseId)) return <AssistantOtterCase caseId={caseId} />;
   if ((EXTERNAL_AGENT_CREATE_CASE_IDS as readonly string[]).includes(caseId)) return <ExternalAgentCreateCase caseId={caseId} />;
   if (RUNTIME_FORM_CASE_IDS.includes(caseId)) return <RuntimeFormCase caseId={caseId} />;
   if (isRuntimePickerHintsCase(caseId)) return <RuntimePickerHintsCase caseId={caseId} />;
+  if (isRuntimeRetiredCase(caseId)) return <RuntimeRetiredCase caseId={caseId} />;
   if ((EXTERNAL_AGENT_PAGE_CASE_IDS as readonly string[]).includes(caseId)) return <ExternalAgentPageCase caseId={caseId} />;
   if ((AGENT_CONTEXT_VIEW_CASE_IDS as readonly string[]).includes(caseId)) return <AgentContextViewCase caseId={caseId} />;
   if ((AGENT_ACTIVITY_LOG_CASE_IDS as readonly string[]).includes(caseId)) return <AgentActivityLogCase caseId={caseId} />;
   if ((AGENT_NOW_CARD_CASE_IDS as readonly string[]).includes(caseId)) return <AgentNowCardCase caseId={caseId} />;
   if ((ARTIFACT_FILTER_CASE_IDS as readonly string[]).includes(caseId)) return <ArtifactFilterCase caseId={caseId} />;
+  if ((ARTIFACT_TILE_CASE_IDS as readonly string[]).includes(caseId)) return <ArtifactTileCase caseId={caseId} />;
+  if ((ARTIFACT_COMMENTS_SHEET_CASE_IDS as readonly string[]).includes(caseId)) return <ArtifactCommentsSheetCase caseId={caseId as (typeof ARTIFACT_COMMENTS_SHEET_CASE_IDS)[number]} />;
+  if ((ARTIFACT_COMMENT_VOICE_CASE_IDS as readonly string[]).includes(caseId)) return <ArtifactCommentVoiceCase caseId={caseId as (typeof ARTIFACT_COMMENT_VOICE_CASE_IDS)[number]} />;
+  if ((ARTIFACT_SHARE_SHEET_CASE_IDS as readonly string[]).includes(caseId)) return <ArtifactShareSheetCase caseId={caseId as (typeof ARTIFACT_SHARE_SHEET_CASE_IDS)[number]} />;
+  if ((ARTIFACT_LONG_POPUP_CASE_IDS as readonly string[]).includes(caseId)) return <ArtifactLongPopupCase caseId={caseId as (typeof ARTIFACT_LONG_POPUP_CASE_IDS)[number]} />;
+  if (caseId === WARNING_BESIDE_DANGER_CASE_ID) return <WarningBesideDangerCase />;
+  if ((RUNTIME_USAGE_STALE_CASE_IDS as readonly string[]).includes(caseId)) return <RuntimeUsageStaleCase caseId={caseId} />;
+  if ((ATTENTION_DOT_CASE_IDS as readonly string[]).includes(caseId)) return <AttentionDotCase caseId={caseId as (typeof ATTENTION_DOT_CASE_IDS)[number]} />;
+  if ((SELECTION_BAR_SUBMENU_CASE_IDS as readonly string[]).includes(caseId)) return <SelectionBarSubmenuCase caseId={caseId as (typeof SELECTION_BAR_SUBMENU_CASE_IDS)[number]} />;
+  if ((DESKTOP_DOWNLOAD_TOAST_CASE_IDS as readonly string[]).includes(caseId)) return <DesktopDownloadToastCase caseId={caseId as (typeof DESKTOP_DOWNLOAD_TOAST_CASE_IDS)[number]} />;
   if ((APP_CARD_CASE_IDS as readonly string[]).includes(caseId)) return <AppCardCase caseId={caseId} />;
   if ((CHANNEL_CONVERSION_STRIP_CASE_IDS as readonly string[]).includes(caseId)) return <ChannelConversionStripCase caseId={caseId} />;
   if (APPS_YOURS_CASE_IDS.includes(caseId)) return <AppsYoursCase caseId={caseId} primeShell={primeNavigationVisualStores} />;
+  if (APP_DETAIL_CASE_IDS.includes(caseId)) return <AppDetailCase caseId={caseId} primeShell={primeNavigationVisualStores} />;
+  if (caseId === MCP_APP_REMOVE_CASE_ID) return <McpAppRemoveCase primeShell={primeNavigationVisualStores} />;
+  if (APP_LOGO_CASE_IDS.includes(caseId)) return <AppLogoCase caseId={caseId} primeShell={primeNavigationVisualStores} />;
+  if (AGENT_ACCESS_CASE_IDS.includes(caseId)) return <AgentAccessCase caseId={caseId} primeShell={primeNavigationVisualStores} />;
   if (APPS_DISCOVER_CASE_IDS.includes(caseId)) return <AppsDiscoverCase caseId={caseId} primeShell={primeNavigationVisualStores} />;
   if (caseId === AGENT_VOICE_CALL_CASE_ID) return <AgentVoiceCallCase />;
   if (caseId === AGENT_VOICE_CALL_PHONE_CASE_ID) return <AgentVoiceCallCase phone />;
   if (caseId === AGENT_VOICE_CALL_OVER_COMPOSER_CASE_ID) return <VoiceCallOverComposerCase />;
+  if (caseId === VOICE_DICTATION_CASE_ID) return <VoiceDictationCase />;
+  if (caseId === LIVE_MARKDOWN_CASE_ID) return <LiveMarkdownEditorCase />;
+  if (caseId === RUNTIME_MODEL_UPGRADE_CASE_ID) return <RuntimeModelUpgradeCase />;
   if (isComputersRackCase(caseId)) return <ComputersRackCase caseId={caseId} primeShell={primeNavigationVisualStores} />;
   if (isMigrationLogCase(caseId)) return <MigrationLogCase caseId={caseId} primeShell={primeNavigationVisualStores} />;
+  if (isAgentMigrationSectionCase(caseId)) return <AgentMigrationSectionCase caseId={caseId} />;
+  if (isAgentRunningWorkersCase(caseId)) return <AgentRunningWorkersCase caseId={caseId} />;
+  if (isTaskWaitingOnYouCase(caseId)) return <TaskWaitingOnYouCase caseId={caseId} />;
+  if (isToAnswerCase(caseId)) return <ToAnswerCase caseId={caseId} />;
+  if (isThreadOriginalPullDownCase(caseId)) return <ThreadOriginalPullDownCase caseId={caseId} />;
+  if (isComputerWorkerRuntimesCase(caseId)) return <ComputerWorkerRuntimesCase caseId={caseId} />;
+  if (isAgentWorkerObservabilityCase(caseId)) return <AgentWorkerObservabilityCase caseId={caseId} />;
   if (isOpenInAppOfferCase(caseId)) return <OpenInAppOfferCase caseId={caseId} primeShell={primeNavigationVisualStores} />;
-  if (isWideShellCase(caseId)) return <WideShellCase caseId={caseId} primeShell={primeNavigationVisualStores} />;
+  if (isWideShellCase(caseId)) return <WideShellCase caseId={caseId} primeShell={primeHomeChannelListStores} />;
   if (isGuestSavedCase(caseId)) return <GuestSavedCase caseId={caseId} primeShell={primeNavigationVisualStores} />;
+  if (isRailPlacesCase(caseId)) return <RailPlacesCase caseId={caseId} primeShell={primeNavigationVisualStores} />;
 
   const authCase = AUTH_CASES[caseId];
   if (authCase) return <AuthVisualCaseView caseConfig={authCase} />;
@@ -3652,7 +3776,7 @@ function DirectVisualCaseView({ caseConfig }: { caseConfig: DirectVisualCase }) 
             <FormField label="Email" htmlFor="visual-email">
               <Input id="visual-email" value="cindy@slock.ai" readOnly required />
             </FormField>
-            <FormField label="Description" optional hint="Shown in channel discovery.">
+            <FormField label="Description" optional hint={VISUAL_DESCRIPTION_HINT}>
               <Input value="Visual parity fixture" readOnly />
             </FormField>
             <FormField label="Server Name" size="compact" error="Name is required">
@@ -4698,10 +4822,18 @@ function clickWhenReady(testId: string, then?: () => void) {
 function ChannelDrawerVisualCaseView({ caseConfig }: { caseConfig: DirectVisualCase }) {
   const params = useMemo(() => new URLSearchParams(window.location.search), []);
   const channel = useMemo(() => primeChannelDrawerVisualStores(params), [params]);
+  // Pressed once: StrictMode runs the effect twice, and a second press of the gear or of the ⋮'s item, a toggle,
+  // would close the details the first one opened.
+  const pressed = useRef(false);
   useEffect(() => {
-    clickWhenReady("channel-overflow-trigger", () => {
+    if (pressed.current) return;
+    pressed.current = true;
+    const openMembers = () => {
       if (params.get("view") === "members") clickWhenReady("channel-overflow-members-entry");
-    });
+    };
+    // On a phone the head is Search and ⋮: the details' entry is the ⋮'s last item, not a gear of its own.
+    if (window.matchMedia("(max-width: 767px)").matches) clickWhenReady("channel-header-overflow-trigger", () => clickWhenReady("channel-header-overflow-settings", openMembers));
+    else clickWhenReady("channel-overflow-trigger", openMembers);
   }, [params]);
 
   return (

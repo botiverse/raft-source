@@ -32,7 +32,9 @@ import AvatarSlot from "../ui/AvatarSlot";
 import { useServerStore } from "../../store/serverStore";
 import type { Server } from "../../store/serverStore";
 import type { ShortcutCombo } from "../../utils/keyboardShortcuts";
+import { switchOrNavigateServer } from "../../host/serverViews";
 import { getServerSwitcherTarget } from "../../utils/serverSwitcherNavigation";
+import { navigateToServerInPlace } from "../../navigation/serverSwitch";
 import { STRIP_DRAG_THRESHOLD_PX, reorderAfterDrag, stripItems } from "./workspaceStripLayout";
 import { WorkspaceStripButton, workspaceInitial } from "./WorkspaceStripButton";
 import { WorkspaceStripCurrentMark } from "./WorkspaceStripCurrentMark";
@@ -105,7 +107,11 @@ export function WorkspaceStrip({ count: n, shortcutModifier = null, otherUnread 
 
   const onPick = useCallback((server: Server) => {
     if (dragging.current || justDragged.current || server.id === currentId) return;
-    navigate(getServerSwitcherTarget(server.slug));
+    switchOrNavigateServer({
+      server,
+      currentServerId: currentId,
+      navigateInPlace: () => navigateToServerInPlace(server, getServerSwitcherTarget(server.slug), navigate),
+    });
   }, [currentId, navigate]);
   const onDragStart = useCallback((event: DragStartEvent) => {
     dragging.current = true;

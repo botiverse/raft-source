@@ -336,3 +336,25 @@ test("#69: after a restart what ended holds nobody; another runner's later findi
   assert.equal(cleared, 1);
   b!.store.close();
 });
+
+test("incident: this runner's own file holds a 3-day-old verification finding: after attach no agent is held and the file forgets it; a fresh one still holds", () => {
+  const day = 24 * 60 * 60_000;
+  const file = runnerFile();
+  const before = new ProviderLimitLedger();
+  const first = open(file, before, () => 1_000);
+  before.recordInvalid("shared:claude", verification(1_000), { host: "legacy", agentId: "a1" });
+  before.recordInvalid("agent:a2", verification(1_000 + 3 * day - 60_000), { host: "legacy", agentId: "a2" });
+  first.close();
+
+  const now = 1_000 + 3 * day;
+  const after = new ProviderLimitLedger();
+  const second = open(file, after, () => now);
+  assert.equal(after.invalidFor("shared:claude", null), undefined, "the 3-day-old finding holds no one");
+  assert.equal(after.invalidFor(providerLimitCredentialKey("migrated", claudeOnMachineLogin), "sonnet"), undefined);
+  assert.equal(after.invalidFor("agent:a2", null)?.code, "verification_required", "a finding of a minute ago still holds");
+  const doc = readJson(file) as { credentials: Record<string, unknown>; ended?: unknown };
+  assert.deepEqual(Object.keys(doc.credentials), ["agent:a2"]);
+  assert.equal(doc.ended, undefined, "no end for the other runners: an old finding is no evidence the sign-in works");
+  assert.deepEqual(second.report().facts.map((fact) => ("key" in fact.resource ? fact.resource.key : null)), ["agent:a2"]);
+  second.close();
+});

@@ -53,7 +53,7 @@ test("OarAgentHost.supports gates Pi on platform and piRpcAvailable", async () =
   try {
     assert.deepEqual(linuxOk.host.supports(request({ config: piConfig() })), { ok: true });
     assert.deepEqual(darwinOk.host.supports(request({ config: piConfig() })), { ok: true });
-    assert.deepEqual(win32.host.supports(request({ config: piConfig() })), { ok: false, reason: "platform_unsupported" });
+    assert.deepEqual(win32.host.supports(request({ config: piConfig() })), { ok: true });
     assert.deepEqual(noRpc.host.supports(request({ config: piConfig() })), { ok: false, reason: "pi_rpc_unavailable" });
     // Built-in is never hosted on OAR.
     assert.deepEqual(linuxOk.host.supports(request({ config: makeConfig({ runtime: "builtin" }) })), { ok: false, reason: "runtime_not_hosted:builtin" });

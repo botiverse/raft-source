@@ -2,6 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import type { RefObject } from "react";
 import type { DesktopWebPreviewBounds, DesktopWebPreviewHideOptions } from "@botiverse/raft-shared";
 
+import { getDesktopBridge } from "../../utils/desktopBridge";
+import { emitExternalLeave } from "../../utils/externalLeave";
+import { docOf, viewOf } from "../../utils/ownerDocument";
+import { openNativeViewHole } from "./nativeViewHole";
+import type { NativeViewHole } from "./nativeViewHole";
+import { overlayCovers } from "./webPreviewOverlayDom";
 import { useOverlayCovers } from "./webPreviewOverlays";
 
 /** What a placeholder needs of the shell: the single view's bridge, or the tabs' (both have these). */
@@ -10,6 +16,8 @@ export interface NativeViewPlacement {
   setVisible(visible: boolean, options?: DesktopWebPreviewHideOptions): Promise<string | null>;
   /** Absent on older shells: hiding there snapshots and hides at once. */
   capture?(): Promise<string | null>;
+  /** The shell raises the page above the view instead of hiding it (DesktopWebPreviewBridge.raisesPage). */
+  raisesPage?: true;
 }
 
 function isStill(image: unknown): image is string {
@@ -31,27 +39,39 @@ function painted(): Promise<void> {
 }
 
 /**
- * The placeholder a native view of the shell is laid over
- * (desktop_web_preview_view_v0): reports its box (CSS px, relative to the
- * window; the shell applies the page zoom) whenever it resizes, the window
- * resizes or anything scrolls, and keeps the overlay rule: the native view
+ * The placeholder a native view of the shell is laid over: reports its box
+ * (CSS px, relative to the window; the shell applies the page zoom) whenever
+ * it resizes, the window resizes or anything scrolls, and keeps the overlay rule: the native view
  * draws above every DOM layer, so while a raft-ui overlay overlaps the
  * placeholder (webPreviewOverlays.ts) the view hides and the placeholder
  * shows the still the shell took of it. On shells that can capture without
  * hiding, the view hides only once that still is painted, so the placeholder
- * is never blank in between (#proj-deskop:#15). Returns whether it is covered and
- * that still. `stillKey` names the page the still is of (the tab): a still
- * of another one is never shown.
+ * is never blank in between (#proj-deskop:#15). Where the shell raises the
+ * page instead (`raisesPage`: Canary's page-view main window,
+ * #proj-desktop:#16) nothing hides and no still is taken: the page cuts a
+ * hole in its own layers over the placeholder (nativeViewHole.ts), then the
+ * shell puts it above the view, so the overlay draws over the live page;
+ * when the overlay goes the shell lowers the page first, then the hole
+ * closes. Returns whether it is covered and that still. `stillKey` names the
+ * page the still is of (the tab): a still of another one is never shown.
+ * `native`: whether a view lies under the placeholder now (an empty tab has
+ * none and shows its own content there: no hole is cut over it).
  */
 export function useNativeViewPlaceholder(
   placeholderRef: RefObject<HTMLElement | null>,
   view: NativeViewPlacement,
   stillKey = "",
+  native = true,
 ): { covered: boolean; snapshot: string | null } {
   const [still, setStill] = useState<{ key: string; image: string } | null>(null);
   // The still is taken when the overlay comes, of the page showing then: the key only labels it.
   const stillKeyRef = useRef(stillKey);
   stillKeyRef.current = stillKey;
+  const elementRef = useRef<HTMLElement | null>(null);
+  // The raise path (`raisesPage`): the hole while one is cut, and whether the shell was last asked to raise.
+  const holeRef = useRef<NativeViewHole | null>(null);
+  const raisedRef = useRef(false);
+  const raiseRequestRef = useRef(0);
 
   // The placeholder's box → the view's bounds. A resize (the placeholder's
   // own or the window's) reports at once: the layout is fresh then, and
@@ -60,6 +80,7 @@ export function useNativeViewPlaceholder(
   // which can come many times a frame, still report once a frame.
   useEffect(() => {
     const element = placeholderRef.current;
+    elementRef.current = element;
     if (!element) return;
     let frame = 0;
     const send = () => {
@@ -67,6 +88,7 @@ export function useNativeViewPlaceholder(
       frame = 0;
       const rect = element.getBoundingClientRect();
       view.setBounds({ x: rect.left, y: rect.top, width: rect.width, height: rect.height });
+      holeRef.current?.update();
     };
     const schedule = () => {
       if (!frame) frame = requestAnimationFrame(send);
@@ -87,9 +109,49 @@ export function useNativeViewPlaceholder(
 
   // The overlay rule: hidden (with its still shown here) while an overlay overlaps.
   const covered = useOverlayCovers(placeholderRef);
+  // Tracks the last reported visibility state: `"init"` means nothing has been shown yet, so an initial DOM overlap
+  // (detected synchronously in effect via overlayCovers before useOverlayCovers catches up) hides without capturing.
+  const visibilityStateRef = useRef<"init" | "shown" | "hidden">("init");
   useEffect(() => {
+    const coveredNow = covered || (elementRef.current !== null && overlayCovers(elementRef.current));
     let current = true;
-    if (covered && view.capture) {
+    if (view.raisesPage === true) {
+      const request = ++raiseRequestRef.current;
+      const closeHole = () => {
+        holeRef.current?.close();
+        holeRef.current = null;
+      };
+      if (coveredNow) {
+        visibilityStateRef.current = "hidden";
+        // The hole first, while the view still lies above it (nothing of it shows), painted, then the page goes up.
+        const element = elementRef.current;
+        if (native && element && !holeRef.current) holeRef.current = openNativeViewHole(element);
+        if (!native) closeHole();
+        raisedRef.current = true;
+        void painted().then(() => {
+          if (raiseRequestRef.current === request) return view.setVisible(false, { raise: true });
+        }).catch(() => {});
+      } else {
+        visibilityStateRef.current = "shown";
+        raisedRef.current = false;
+        // The page down first (the view above it again), then the hole closes: neither shows.
+        const after = () => {
+          if (raiseRequestRef.current === request) closeHole();
+        };
+        void view.setVisible(true).then(after, after);
+      }
+      // No still on this path: nothing is ever set to show.
+      return;
+    }
+    if (coveredNow && visibilityStateRef.current === "init") {
+      visibilityStateRef.current = "hidden";
+      void view.setVisible(false, { snapshot: false }).then(() => {
+        if (current) setStill(null);
+      }, () => {});
+    } else if (coveredNow && visibilityStateRef.current === "hidden") {
+      // Already hid on covered mount before useOverlayCovers updated `covered`; avoid a duplicate hide or capture.
+    } else if (coveredNow && view.capture) {
+      visibilityStateRef.current = "hidden";
       // Still first, view after: capture (the view keeps showing), paint the still here, then hide.
       const key = stillKeyRef.current;
       void view.capture().catch(() => null).then(async (image) => {
@@ -106,11 +168,13 @@ export function useNativeViewPlaceholder(
         // Hidden even without a still (the capture failed): the overlay must not stay under the view.
         await view.setVisible(false, { snapshot: false });
       }).catch(() => {});
-    } else if (covered) {
+    } else if (coveredNow) {
+      visibilityStateRef.current = "hidden";
       void view.setVisible(false).then((image) => {
         if (current) setStill(isStill(image) ? { key: stillKeyRef.current, image } : null);
       }, () => {});
     } else {
+      visibilityStateRef.current = "shown";
       void view.setVisible(true).then(() => {
         if (current) setStill(null);
       }, () => {});
@@ -118,7 +182,34 @@ export function useNativeViewPlaceholder(
     return () => {
       current = false;
     };
-  }, [view, covered]);
+  }, [view, covered, native]);
+
+  // Unmounted (or another view) while raised: the hole goes with the placeholder, and the view hides as it would
+  // have under a still, which lowers the page too (nothing is left for it to be above).
+  useEffect(() => () => {
+    if (!view.raisesPage) return;
+    raiseRequestRef.current += 1;
+    holeRef.current?.close();
+    holeRef.current = null;
+    if (raisedRef.current) void view.setVisible(false, { snapshot: false }).catch(() => {});
+    raisedRef.current = false;
+    visibilityStateRef.current = "init";
+  }, [view]);
+
+  // A press inside the shell's native browser view never reaches this document: emit an external
+  // leave (`area: "native-browser"`, `kind: "press"`, as the shell reports it) while this
+  // placeholder is uncovered and connected (#proj-workspace:#385).
+  useEffect(() => {
+    if (covered) return;
+    const onLeave = getDesktopBridge()?.webPreview?.onLeave;
+    if (!onLeave) return;
+    return onLeave((kind) => {
+      const element = elementRef.current;
+      if (!element || !element.isConnected) return;
+      const doc = docOf(element);
+      emitExternalLeave({ area: "native-browser", kind, host: element, view: viewOf(doc) });
+    });
+  }, [covered]);
 
   return { covered, snapshot: covered && still && still.key === stillKey ? still.image : null };
 }

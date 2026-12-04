@@ -3,11 +3,9 @@
 
 import { useLayoutEffect, useRef, useState } from "react";
 import type { RefObject } from "react";
-import { STRIP_BUTTON_PX, STRIP_GAP_PX, stripFreePx } from "./workspaceStripLayout";
+import { NAME_MAX_PX, STRIP_BUTTON_PX, STRIP_GAP_PX, stripFreePx, stripNamePx } from "./workspaceStripLayout";
 import { searchBaseWidth } from "./useElasticSearch";
 
-/** The current-name text cap while the strip shows (AppTopBar's max-w). */
-export const NAME_MAX_PX = 120;
 /**
  * Fallback chrome around the name (no button to measure, e.g. jsdom): the
  * raft-ui WorkspaceButton's padding (10 each side) + the avatar (27) + the
@@ -94,17 +92,18 @@ function measureSwitcherFloor(button: HTMLElement, label: HTMLElement | null, pu
 /**
  * Layout of the name + strip, as a function of the workspace LIST only (never
  * of which workspace is current), so switching moves nothing: the name slot is
- * as wide as the longest name (capped at NAME_MAX_PX), and the strip starts
+ * as wide as the longest name (stripNamePx: capped, and less where the strip
+ * would not fit otherwise), and the strip starts
  * after that slot, so no avatar shifts when the current workspace changes.
  *
  * `free`: width the avatars may use between the slot's end and the history
  * controls (see stripFreePx). `slotPx`: width reserved for the name button
- * while the strip shows. `floorPx`: the switcher's narrowest width (see
+ * while the strip shows; `namePx`: the name's own cap in it. `floorPx`: the switcher's narrowest width (see
  * switcherFloorPx). `avatarSlotPx`: one strip avatar and its gap, as rendered
  * (the region's slot probe, WorkspaceStripSlotProbe).
  */
-export function useStripLayout(nameRef: RefObject<HTMLElement | null>, names: readonly StripLayoutName[], searchRef?: RefObject<HTMLElement | null>): { free: number; slotPx: number; floorPx: number; avatarSlotPx: number } {
-  const [layout, setLayout] = useState({ free: 0, slotPx: 0, floorPx: NAME_CHROME_PX, avatarSlotPx: STRIP_BUTTON_PX + STRIP_GAP_PX });
+export function useStripLayout(nameRef: RefObject<HTMLElement | null>, names: readonly StripLayoutName[], searchRef?: RefObject<HTMLElement | null>): { free: number; slotPx: number; namePx: number; floorPx: number; avatarSlotPx: number } {
+  const [layout, setLayout] = useState({ free: 0, slotPx: 0, namePx: NAME_MAX_PX, floorPx: NAME_CHROME_PX, avatarSlotPx: STRIP_BUTTON_PX + STRIP_GAP_PX });
   // A public workspace's label is its name plus the globe; both are facts of
   // the list, so the slot still never depends on which workspace is current.
   const namesKey = names.map((n) => `${n.publicPageLive ? "1" : "0"}${n.name}`).join("\n");
@@ -126,7 +125,6 @@ export function useStripLayout(nameRef: RefObject<HTMLElement | null>, names: re
         ctx.font = getComputedStyle(text).font;
         widest = Math.max(widest, widestLabelPx(namesRef.current, (t) => ctx.measureText(t).width));
       }
-      const nameSlotPx = Math.min(NAME_MAX_PX, widest);
       // The button's chrome around the text: everything in the raft-ui
       // WorkspaceButton but the name (padding, border, avatar, gaps, chevron).
       // The button has one shape whether the strip shows or not (avatar, name,
@@ -137,7 +135,6 @@ export function useStripLayout(nameRef: RefObject<HTMLElement | null>, names: re
       if (button && label) {
         chromePx = Math.ceil(button.getBoundingClientRect().width - label.getBoundingClientRect().width);
       }
-      const slotRight = name.getBoundingClientRect().left + chromePx + nameSlotPx;
       // The history controls are the region's last item (ml-auto). Use the
       // region's right edge minus their width, NOT their current position:
       // when a resize leaves the old (wider) strip overflowing, the controls
@@ -154,15 +151,18 @@ export function useStripLayout(nameRef: RefObject<HTMLElement | null>, names: re
       const search = searchRef?.current;
       const taken = search ? Math.max(0, (search.getBoundingClientRect().width - searchBaseWidth(window.innerWidth)) / 2) : 0;
       const limit = region.getBoundingClientRect().right + taken - regionPaddingRight - (history ? history.getBoundingClientRect().width : 0);
-      const free = stripFreePx(limit - slotRight);
-      const slotPx = chromePx + nameSlotPx;
-      const live = label?.querySelector("[data-testid='public-page-globe']") != null;
-      const floorPx = button ? measureSwitcherFloor(button, label, live) : NAME_CHROME_PX;
       // The avatar's width as raft-ui renders it at this density (32 by
       // touch, 34 with a mouse); counting a fixed 32 let a strip that only
       // fit 32px avatars push ‹ › past their region.
       const avatarSlotPx = (probe?.getBoundingClientRect().width || STRIP_BUTTON_PX) + STRIP_GAP_PX;
-      setLayout((prev) => (prev.free === free && prev.slotPx === slotPx && prev.floorPx === floorPx && prev.avatarSlotPx === avatarSlotPx ? prev : { free, slotPx, floorPx, avatarSlotPx }));
+      // From where the name's text starts.
+      const span = limit - name.getBoundingClientRect().left - chromePx;
+      const namePx = stripNamePx(span, widest, namesRef.current.length, avatarSlotPx);
+      const free = stripFreePx(span - namePx);
+      const slotPx = chromePx + namePx;
+      const live = label?.querySelector("[data-testid='public-page-globe']") != null;
+      const floorPx = button ? measureSwitcherFloor(button, label, live) : NAME_CHROME_PX;
+      setLayout((prev) => (prev.free === free && prev.slotPx === slotPx && prev.namePx === namePx && prev.floorPx === floorPx && prev.avatarSlotPx === avatarSlotPx ? prev : { free, slotPx, namePx, floorPx, avatarSlotPx }));
     };
     measure();
     const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);

@@ -188,7 +188,7 @@ export async function searchChannels(input: CoreSearchInput): Promise<CoreSearch
   const items = page.map((entry, index): ChannelSearchHit => {
     const meta = joint[index]!;
     const frozen = meta.externalFreezeAt != null && Date.parse(meta.externalFreezeAt) <= now;
-    const readOnly = meta.jointBillingLocked === true || frozen || quotaReadOnly.has(entry.id);
+    const readOnly = frozen || quotaReadOnly.has(entry.id);
     return {
       id: entry.id,
       name: entry.row.name,

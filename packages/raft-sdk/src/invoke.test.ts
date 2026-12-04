@@ -30,6 +30,8 @@ function fakeServer(options: { holdSends?: boolean } = {}) {
       }
       return Response.json({ ok: true, state: "sent", messageId: "m-1", messageSeq: 1202 });
     }
+    if (p === "/tasks/read") return Response.json({ target: "#general:#3", messages: [sample(1200), sample(1201)], has_more: false, has_older: false, has_newer: false, last_read_seq: 1199, model_seen_up_to_seq: 1201 });
+    if (p === "/tasks/reply") return Response.json({ ok: true, state: "sent", messageId: "m-2", messageSeq: 1203 });
     if (p === "/tasks/assign") return Response.json({ ok: true, revision: 2, assignee: (body as { assignee?: string | null } | undefined)?.assignee ?? null });
     return Response.json({ error: "not in this fake" }, { status: 500 });
   }) as typeof fetch;
@@ -128,6 +130,23 @@ test("a read from code is forced to consume:false and records nothing in the fro
   assert.deepEqual(raft.frontier.attestation("#general"), { seenUpToSeq: 1201, seenExactSeqs: [] });
 });
 
+test("tasks.read from code is forced to consume:false too; from the model it records under the task ref; tasks.reply posts by board and number", async () => {
+  const server = fakeServer();
+  const raft = raftOn(server);
+  const page = await raft.invoke("tasks.read", { target: "#general", taskNumber: 3, consume: true }, { origin: "code" });
+  assert.equal(page.ok && page.state, "page");
+  assert.equal(server.calls[0]?.path, "/internal/agent-api/tasks/read?channel=%23general&task_number=3&consume=false");
+  assert.deepEqual(raft.frontier.snapshot(), { version: 1, targets: {}, aliases: {} });
+  await raft.invoke("tasks.read", { target: "#general", taskNumber: 3 });
+  assert.equal(server.calls.at(-1)?.path, "/internal/agent-api/tasks/read?channel=%23general&task_number=3");
+  assert.deepEqual(raft.frontier.attestation("#general:#3"), { seenUpToSeq: 1201, seenExactSeqs: [] });
+
+  const reply = await raft.invoke("tasks.reply", { target: "#general", taskNumber: 3, content: "on it", idempotencyKey: "k-r" });
+  assert.equal(reply.ok && reply.state, "sent");
+  assert.deepEqual(server.calls.at(-1), { method: "POST", path: "/internal/agent-api/tasks/reply", body: { channel: "#general", task_number: 3, content: "on it", idempotencyKey: "k-r" } });
+  assert.equal(reply.text, "Reply sent to #general:#3. Message ID: m-2");
+});
+
 test("the runtime treats the tool-schema spellings the same: a seq as a string", async () => {
   const asNumber = fakeServer();
   await raftOn(asNumber).invoke("messages.read", { target: "#general", around: 12345 });
@@ -203,7 +222,7 @@ test("artifacts.move with to: anyone-with-link, as a model calls it, is refused 
     "INVALID_REQUEST",
     "FORBIDDEN",
     "Only a person can turn on link sharing (anyone with the link can then open it).",
-    `Ask a person who manages it to choose "Anyone with the link" under "Who can see" in its ⋯ menu on the web. To let the whole server see it: artifacts_move({ artifact: "pt_abc", to: "server" })`,
+    `Ask a person who manages it to choose "Anyone with the link" under "Who can open" in its Share menu on the web. To let the whole server see it: artifacts_move({ artifact: "pt_abc", to: "server" })`,
   ]);
   // `public`, that home's name on the wire, is refused as any value `to` doesn't take.
   const wire = await raftOn(server, { hints: "tool" }).invoke("artifacts.move", { artifact: "pt_abc", to: "public" });

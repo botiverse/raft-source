@@ -19,8 +19,20 @@ import type { BoardStatus, ServerTaskBoardFilters, ServerTaskRelation, ServerTas
 
 export type TasksPageTab = "mine" | "all";
 
-/** First page of a lane, and each page after it. */
+/** First page of a full-card (board) lane, and each page after it. */
 export const LANE_PAGE_SIZE = 20;
+
+/**
+ * First page of a summary (list) lane, and each page after it: compact rows
+ * are ~40px tall without descriptions, so 20 rows leaves a 900px viewport
+ * immediately triggering a second waterfall request; 40 rows fills ~2 screens
+ * in one read and halves scroll-more round trips.
+ */
+export const SUMMARY_LANE_PAGE_SIZE = 40;
+
+export function lanePageSizeFor(detail: "summary" | "full"): number {
+  return detail === "summary" ? SUMMARY_LANE_PAGE_SIZE : LANE_PAGE_SIZE;
+}
 
 /** The relations that make a task the person's (exclusive on the server, in this order). */
 export const MINE_RELATIONS: readonly ServerTaskRelation[] = ["assigned_to_me", "created_by_me", "from_my_message"];
@@ -48,8 +60,24 @@ export const STALE_AFTER_MS = 3 * 24 * 60 * 60 * 1000;
 /** The server takes a search this long at most (`q`): longer, from the address too, it is cut there. */
 export const TASK_SEARCH_MAX_LENGTH = 200;
 
-export function recentDoneSince(now: number = Date.now()): string {
-  return new Date(now - RECENT_DONE_MS).toISOString();
+const MINUTE_MS = 60 * 1000;
+const BOOT_TASKS_DONE_SINCE_GLOBAL = "__raftBootTasksDoneSince";
+const BOOT_TASKS_DONE_SINCE_TTL_MS = 60_000;
+
+export function recentDoneSince(now?: number): string {
+  // When called without an explicit clock (live page mount), reuse the boot
+  // script's minute-floored instant if it ran within the last 60s so crossing
+  // a UTC minute boundary between HTML parse and React mount still hits the
+  // `<head>` boot prefetch.
+  if (now === undefined) {
+    const boot = (globalThis as Record<string, unknown>)[BOOT_TASKS_DONE_SINCE_GLOBAL] as { s?: unknown; t?: unknown } | undefined;
+    if (boot && typeof boot.s === "string" && typeof boot.t === "number" && Date.now() - boot.t >= 0 && Date.now() - boot.t <= BOOT_TASKS_DONE_SINCE_TTL_MS) {
+      return boot.s;
+    }
+  }
+  const clock = now ?? Date.now();
+  const floored = Math.floor(clock / MINUTE_MS) * MINUTE_MS;
+  return new Date(floored - RECENT_DONE_MS).toISOString();
 }
 
 /** The toolbar's filters and the search, as the page holds them (useTasksPageParams). */

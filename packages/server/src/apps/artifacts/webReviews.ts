@@ -63,20 +63,27 @@ import {
   asArtifactCommentId,
   asObjectFileId,
   currentDate,
+  readArtifactCommentPlace,
   type ArtifactCommentDraft,
   type ArtifactCommentImage,
+  type ArtifactReviewDraftSent,
   type ArtifactReviewRejected,
   type ArtifactReviewSubmitted,
   type ArtifactWebCommentInput,
   type ArtifactWebReviewDrafts,
   type ArtifactWebReviewDraftSaved,
 } from "@botiverse/raft-shared";
+import { announceObjectEvents } from "../../platform/activity";
 import { getDb, type DatabaseExecutor } from "../../platform/db";
-import { currentVersionOf, json, readableVersion, versionNumbers, type ArtifactApiEmpty, type ArtifactApiJson, type ArtifactNoticeOutbox } from "./apiCommon";
-import { requestDigest, reviewByKey, reviewComments, submitReview, type ReviewComment } from "./reviews";
+import { currentVersionOf, json, liveComment, readableVersion, readPositionOf, readsAsOutsider, takePartForbiddenError, versionNumbers, type ArtifactApiEmpty, type ArtifactApiJson, type ArtifactNoticeOutbox } from "./apiCommon";
+import { insertComment, newCommentId } from "./comments";
+import { announceArtifactChanged } from "./live";
+import { sendQueued } from "./notices";
+import { REPLY_GONE_ERROR, requestDigest, reviewByKey, reviewComments, submitReview, VERSION_GONE_ERROR, type ReviewComment } from "./reviews";
 import { claimCommentImages, draftImagesPart, moveDraftImages, releasedImagesGone, releaseImages } from "./commentImages";
-import { artifactCommentDrafts, artifactVersions, type ArtifactCommentDraftRow, type ArtifactCommentRow, type ArtifactItemRow, type ArtifactReviewRow } from "./schema";
-import { checkWebComment, requireTakesPart, type CheckedWebComment } from "./webComments";
+import { artifactCommentDrafts, artifactComments, artifactItems, artifactVersions, type ArtifactCommentDraftRow, type ArtifactCommentRow, type ArtifactItemRow, type ArtifactReviewRow } from "./schema";
+import { canViewArtifacts } from "./visibility";
+import { checkWebComment, requireTakesPart, webCommentCreated, type CheckedWebComment } from "./webComments";
 import {
   actorsOfComments,
   answerWeb,
@@ -141,12 +148,14 @@ const ownDrafts = (reader: ArtifactWebReader, itemId: string, now: Date) => and(
 const draftNotFound = (): never => refuse(404, { code: "DRAFT_NOT_FOUND", error: "That draft isn't there any more (it may have been posted, deleted or expired): reload the review drafts." });
 
 /** A stored draft as the comment input it was saved from (its images by id: they are its own already). */
-function inputOf(row: Pick<ArtifactCommentDraftRow, "version" | "path" | "anchor" | "body" | "replyTo" | "images">): ArtifactWebCommentInput {
+function inputOf(row: Pick<ArtifactCommentDraftRow, "version" | "path" | "anchor" | "place" | "body" | "replyTo" | "images">): ArtifactWebCommentInput {
   const anchor = row.anchor === null ? null : webCommentAnchorSchema.safeParse(row.anchor);
+  const place = readArtifactCommentPlace(row.place);
   return {
     body: row.body,
     version: row.version,
     target: row.path === null ? { scope: "artifact" } : { scope: "file", path: row.path, anchor: anchor?.success ? anchor.data : null },
+    ...(place === null ? {} : { place }),
     replyTo: row.replyTo === null ? null : asArtifactCommentId(row.replyTo),
     ...(row.images.length === 0 ? {} : { images: row.images.map((image) => asObjectFileId(image.fileId)) }),
   };
@@ -170,17 +179,21 @@ function asCommentInput(rawBody: unknown): unknown {
 /** Drafts as the web reads them, names filled in, in one profile lookup. */
 async function webDrafts(rows: readonly ArtifactCommentDraftRow[]): Promise<ArtifactCommentDraft[]> {
   const actorOf = await profiler(rows.flatMap((row) => row.body.flatMap((part) => (part.type === "mention" ? [part.actor] : []))));
-  return rows.map((row) => ({
-    id: asArtifactCommentDraftId(row.id),
-    version: row.version,
-    target: inputOf(row).target,
-    body: row.body.map((part) => (part.type === "text" ? part : { type: "mention" as const, actor: actorOf(part.actor) })),
-    replyTo: row.replyTo === null ? null : asArtifactCommentId(row.replyTo),
-    ...(row.images.length === 0 ? {} : { images: row.images.map((image) => ({ ...image })) }),
-    createdAt: row.createdAt.toISOString(),
-    updatedAt: row.updatedAt.toISOString(),
-    expiresAt: new Date(row.updatedAt.getTime() + TTL_MS).toISOString(),
-  }));
+  return rows.map((row) => {
+    const { target, place } = inputOf(row);
+    return {
+      id: asArtifactCommentDraftId(row.id),
+      version: row.version,
+      target,
+      ...(place ? { place } : {}),
+      body: row.body.map((part) => (part.type === "text" ? part : { type: "mention" as const, actor: actorOf(part.actor) })),
+      replyTo: row.replyTo === null ? null : asArtifactCommentId(row.replyTo),
+      ...(row.images.length === 0 ? {} : { images: row.images.map((image) => ({ ...image })) }),
+      createdAt: row.createdAt.toISOString(),
+      updatedAt: row.updatedAt.toISOString(),
+      expiresAt: new Date(row.updatedAt.getTime() + TTL_MS).toISOString(),
+    };
+  });
 }
 
 /** What a draft row keeps of a checked input: the input as sent. */
@@ -190,6 +203,8 @@ function storedOf(checked: CheckedWebComment) {
     version: input.version,
     path: input.target.scope === "file" ? input.target.path : null,
     anchor: input.target.scope === "file" && input.target.anchor !== null ? { type: input.target.anchor.type, data: { ...input.target.anchor.data } } : null,
+    // As kept (checkWebComment); a reply draft keeps none: it takes its thread's when posted.
+    place: input.place ?? null,
     body: input.body,
     replyTo: input.replyTo,
   };
@@ -376,6 +391,92 @@ export function createWebReviewOperations() {
       return { kind: "empty" as const };
     }),
 
+    /**
+     * Send one review draft on its own as a single comment (#421): re-checked
+     * now as a comment (a refusal answers 422 `rejected` naming the draft,
+     * keeping it and every other draft), then under the item's lock its images
+     * move from `draft:<draftId>` to `comment:<commentId>` and only this draft
+     * row is deleted; Activity and notices fire once after commit.
+     */
+    sendReviewDraft: (reader: ArtifactWebReader, id: string, draftId: string, outbox: ArtifactNoticeOutbox): Promise<ArtifactApiJson<ArtifactReviewDraftSent> | ArtifactWebApiError> => answerWeb(async () => {
+      const item = await itemFor(reader, id);
+      const now = currentDate();
+      const draft = await ownDraft(reader, item, draftId, now);
+      let checked: CheckedWebComment;
+      try {
+        checked = await checkWebComment(reader, item, inputOf(draft));
+      } catch (error) {
+        if (!(error instanceof ArtifactWebFailure)) throw error;
+        return rejected(draft.id, error);
+      }
+      const author = readerActor(reader);
+      const viewer = readerViewActor(reader);
+      const outcome = await getDb().transaction(async (tx) => {
+        const [locked] = await tx.select().from(artifactItems).where(eq(artifactItems.id, item.id)).for("update");
+        if (!locked || locked.deletedAt || locked.revokedAt || !(await canViewArtifacts(viewer, [locked], { executor: tx }))[0]) {
+          return { kind: "gone" as const };
+        }
+        if (readsAsOutsider(reader.serverId, locked)) {
+          refuse(403, { code: "FORBIDDEN", error: takePartForbiddenError("comment on it or follow it") });
+        }
+        const [held] = await tx.select().from(artifactCommentDrafts)
+          .where(and(ownDrafts(reader, locked.id, now), eq(artifactCommentDrafts.id, draft.id)))
+          .for("update");
+        if (!held) return { kind: "missing" as const };
+        if (held.updatedAt.getTime() !== draft.updatedAt.getTime()) {
+          refuse(409, { code: "DRAFTS_CHANGED", error: "Your review drafts changed while this draft was being sent, so nothing was posted: check the draft, then send again." });
+        }
+        if (checked.replyTo !== null) {
+          const [parent] = await tx.select({ id: artifactComments.id }).from(artifactComments)
+            .where(and(liveComment(locked.id), eq(artifactComments.id, checked.replyTo))).limit(1);
+          if (!parent) return { kind: "refused" as const, code: "COMMENT_NOT_FOUND" as const, error: REPLY_GONE_ERROR };
+        }
+        const [liveVersion] = await tx.select({ id: artifactVersions.id }).from(artifactVersions)
+          .where(and(readableVersion(locked.id), eq(artifactVersions.id, checked.version.id))).limit(1);
+        if (!liveVersion) return { kind: "refused" as const, code: "VERSION_NOT_FOUND" as const, error: VERSION_GONE_ERROR, version: checked.version.number };
+
+        const commentId = newCommentId();
+        if (held.images.length > 0) await moveDraftImages(tx, locked.id, held.id, commentId);
+        const written = await insertComment(tx, {
+          outbox,
+          locked,
+          id: commentId,
+          author,
+          readPosition: await readPositionOf(author, locked.id, tx),
+          version: checked.version,
+          path: checked.path,
+          anchor: checked.anchor,
+          place: checked.place,
+          replyTo: checked.replyTo,
+          body: checked.body.text,
+          mentions: checked.body.stored,
+          mentionedAgents: checked.body.agentsToTell,
+          images: held.images.map((image) => ({ ...image })),
+          now,
+        });
+        await tx.delete(artifactCommentDrafts).where(eq(artifactCommentDrafts.id, held.id));
+        return { kind: "written" as const, written };
+      });
+      if (outcome.kind === "gone") return webNotVisible();
+      if (outcome.kind === "missing") return draftNotFound();
+      if (outcome.kind === "refused") {
+        if (outcome.code === "COMMENT_NOT_FOUND") {
+          return rejected(draft.id, new ArtifactWebFailure(webFail(404, { code: outcome.code, error: outcome.error })));
+        }
+        const current = await currentVersionOf(item);
+        return rejected(draft.id, new ArtifactWebFailure(webFail(404, {
+          code: outcome.code,
+          error: outcome.error,
+          ...(current ? { details: { version: outcome.version, currentVersion: current.number } } : {}),
+        })));
+      }
+      await sendQueued(outbox, outcome.written.queued);
+      await announceObjectEvents([outcome.written.eventId]);
+      announceArtifactChanged(item.id, "comments");
+      const created = await webCommentCreated(item, outcome.written.comment, checked.version.number, outcome.written.told);
+      return json<ArtifactReviewDraftSent>({ status: "ok", ...created }, 201);
+    }),
+
     submitReview: (reader: ArtifactWebReader, id: string, rawBody: unknown, outbox: ArtifactNoticeOutbox): Promise<ArtifactApiJson<ArtifactReviewSubmitted> | ArtifactWebApiError> => answerWeb(async () => {
       // Step 1.
       const item = await itemFor(reader, id);
@@ -418,6 +519,7 @@ export function createWebReviewOperations() {
         version: entry.version,
         path: entry.path,
         anchor: entry.anchor,
+        place: entry.place,
         replyTo: entry.replyTo,
         body: entry.body.text,
         mentions: entry.body.stored,

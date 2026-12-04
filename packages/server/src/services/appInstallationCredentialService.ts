@@ -7,6 +7,7 @@ import {
   oauthClientInstalls,
   oauthClients,
   servers,
+  type OAuthClientLoginMode,
 } from "../db/schema";
 import * as integrationAuditService from "./integrationAuditService";
 import {
@@ -19,14 +20,14 @@ import { oauthClientIsUserManagedPredicate } from "./oauthClientManagementPolicy
 
 export const APP_INSTALLATION_TOKEN_AUDIENCE = "raft:app-installation-api";
 export const APP_INSTALLATION_TOKEN_TTL_MS = 10 * 60 * 1000;
-const TOKEN_PREFIX = "raft_installation_";
+export const APP_INSTALLATION_TOKEN_PREFIX = "raft_installation_";
 
 function hashInstallationToken(token: string): string {
   return createHash("sha256").update(token).digest("hex");
 }
 
 function generateInstallationToken(): string {
-  return `${TOKEN_PREFIX}${randomBytes(32).toString("base64url")}`;
+  return `${APP_INSTALLATION_TOKEN_PREFIX}${randomBytes(32).toString("base64url")}`;
 }
 
 function difference(left: readonly string[], right: readonly string[]): string[] {
@@ -48,10 +49,23 @@ export type VerifiedAppInstallationCredential = {
 export type ActiveAppInstallationDiscovery = {
   installationId: string;
   serverId: string;
+  /** This App's own Login with Raft mode (`"server"` | `"account"`), read with the installation. */
+  loginMode: OAuthClientLoginMode;
   /** The Server's URL slug and display name now (read with the installation, never cached). */
   serverSlug: string;
   serverName: string;
 };
+
+export const APP_INSTALLATION_GROUP_NOT_GRANTED_CODE = "group_not_granted" as const;
+
+export class AppInstallationGroupNotGrantedError extends Error {
+  readonly code = APP_INSTALLATION_GROUP_NOT_GRANTED_CODE;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "AppInstallationGroupNotGrantedError";
+  }
+}
 
 export class AppInstallationDiscoveryInvariantError extends Error {
   constructor() {
@@ -74,6 +88,7 @@ export async function discoverActiveAppInstallation(input: {
   const rows = await dbOrTx.select({
     installationId: oauthClientInstalls.id,
     serverId: oauthClientInstalls.serverId,
+    loginMode: oauthClients.loginMode,
     serverSlug: servers.slug,
     serverName: servers.name,
   }).from(oauthClientInstalls)
@@ -85,6 +100,9 @@ export async function discoverActiveAppInstallation(input: {
       eq(oauthClientInstalls.status, "active"),
       eq(oauthClients.enabled, true),
       oauthClientIsUserManagedPredicate(),
+      // A deleted Server's installations are gone for the App
+      // (`installation_removed`), though their rows wait for the purge.
+      isNull(servers.deletedAt),
     ))
     .limit(2);
 
@@ -103,6 +121,12 @@ export async function mintAppInstallationCredential(input: {
   const audience = input.audience ?? APP_INSTALLATION_TOKEN_AUDIENCE;
   if (audience !== APP_INSTALLATION_TOKEN_AUDIENCE) {
     throw new AppOutboundPermissionError("Unsupported installation credential audience");
+  }
+  const requestedGroups = input.requestedGroups === undefined
+    ? undefined
+    : normalizeAppOutboundGroups(input.requestedGroups);
+  if (requestedGroups !== undefined && requestedGroups.length === 0) {
+    throw new AppOutboundPermissionError("groups must contain at least one group");
   }
 
   return dbOrTx.transaction(async (tx) => {
@@ -129,14 +153,12 @@ export async function mintAppInstallationCredential(input: {
       approvedGroups: row.installation.approvedGroups,
       subscribedEvents: row.installation.subscribedEvents,
     });
-    const groups = input.requestedGroups === undefined
-      ? effective.groups
-      : normalizeAppOutboundGroups(input.requestedGroups);
+    const groups = requestedGroups ?? effective.groups;
     if (difference(groups, effective.groups).length > 0) {
-      throw new AppOutboundPermissionError("Requested credential groups exceed effective installation authority");
+      throw new AppInstallationGroupNotGrantedError("Requested credential groups exceed effective installation authority");
     }
     if (groups.length === 0) {
-      throw new AppOutboundPermissionError("Installation has no effective read groups");
+      throw new AppInstallationGroupNotGrantedError("Installation has no effective read groups");
     }
 
     const token = generateInstallationToken();
@@ -191,7 +213,7 @@ export async function verifyAppInstallationCredential(
   audience = APP_INSTALLATION_TOKEN_AUDIENCE,
   dbOrTx: ReturnType<typeof getDb> = getDb(),
 ): Promise<VerifiedAppInstallationCredential | null> {
-  if (!token.startsWith(TOKEN_PREFIX) || token.length <= TOKEN_PREFIX.length) return null;
+  if (!token.startsWith(APP_INSTALLATION_TOKEN_PREFIX) || token.length <= APP_INSTALLATION_TOKEN_PREFIX.length) return null;
   const now = currentDate();
   const [row] = await dbOrTx.select({
     tokenId: oauthAppInstallationTokens.id,

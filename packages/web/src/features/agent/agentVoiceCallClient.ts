@@ -4,7 +4,7 @@
 // so a renewal or a hang-up still reaches it after the person moves to
 // another server mid-call.
 import { asAgentVoiceCallId } from "@botiverse/raft-shared";
-import type { AgentVoiceCallId, AgentVoiceCallRefusalCode } from "@botiverse/raft-shared";
+import type { AgentVoiceCallFeedbackRequest, AgentVoiceCallId, AgentVoiceCallRefusalCode } from "@botiverse/raft-shared";
 import api from "../../api/client";
 
 /** Why a call didn't start or didn't connect, as the call window says it. */
@@ -67,4 +67,17 @@ export async function renewAgentVoiceCallToken(agentId: string, callId: AgentVoi
 
 export async function hangUpAgentVoiceCall(agentId: string, callId: AgentVoiceCallId, serverId: string): Promise<void> {
   await api.post(`/agents/${encodeURIComponent(agentId)}/voice/calls/${encodeURIComponent(callId)}/hang-up`, {}, onServer(serverId));
+}
+
+export async function submitAgentVoiceCallFeedback(
+  agentId: string,
+  callId: AgentVoiceCallId,
+  serverId: string,
+  payload: AgentVoiceCallFeedbackRequest,
+): Promise<void> {
+  await api.post(
+    `/agents/${encodeURIComponent(agentId)}/voice/calls/${encodeURIComponent(callId)}/feedback`,
+    payload,
+    onServer(serverId),
+  );
 }

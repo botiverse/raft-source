@@ -3,13 +3,12 @@ import type { ResolvedInlineQuote } from "@botiverse/raft-shared";
 export type QuoteReplyAuthorType = ResolvedInlineQuote["author"]["type"];
 
 /**
- * Selection-quote v0 (#proj-chat task #32) & Quote Reply v0 (#proj-chat task #34).
+ * Selection-quote (#proj-chat task #32) & Quote Reply (#proj-chat task #34).
  *
- * When `quote_reply_v0` is off on the current server, quoting highlighted text
- * wraps it as a markdown blockquote (`> ...`) and appends it to the target
- * composer draft. When `quote_reply_v0` is on and `source` carries `messageId`,
+ * When `source` carries `messageId` (and the composer does not override send),
  * the target composer attaches a structured, jumpable pending quote that
- * serializes as `> <excerpt>\n> msg=<shortId>` on send.
+ * serializes as `> <excerpt>\n> msg=<shortId>` on send; otherwise quoting
+ * highlighted text falls back to appending a plain markdown blockquote (`> ...`).
  */
 
 export const SELECTED_TEXT_QUOTE_EVENT = "slock:selected-text-quote";
@@ -25,9 +24,9 @@ export interface SelectedTextQuoteSource {
 export interface SelectedTextQuoteDetail {
   /** Composer channelId the quote should land in. */
   channelId: string;
-  /** Markdown blockquote (no surrounding blank lines), used when quote_reply_v0 is off. */
+  /** Markdown blockquote (no surrounding blank lines), used as plain fallback when no structured quote is attached. */
   quote: string;
-  /** Raw selected text (or whole-message excerpt), used when quote_reply_v0 is on. */
+  /** Raw selected text (or whole-message excerpt) for structured quote replies. */
   rawText?: string;
   /** Source message metadata for structured jumpable quote replies. */
   source?: SelectedTextQuoteSource;

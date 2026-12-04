@@ -4,8 +4,8 @@
   "sourceCommit": "04e85a21e3fd5fb01ff7e1c7083636cb1353be50",
   "nodeVersion": "v24.21.0",
   "shardCount": 6,
-  "totalFiles": 78,
-  "totalDurationMsLocal": 433423,
+  "totalFiles": 77,
+  "totalDurationMsLocal": 423410,
   "maxFileDurationMsLocal": 23284,
   "profileVerdict": "failed_but_timed",
   "profileFailureReasons": [
@@ -113,11 +113,6 @@
       "profileStatus": "passed"
     },
     {
-      "file": "tests/e2e/tests/task/channel-task-board-view.spec.ts",
-      "durationMs": 7123,
-      "profileStatus": "passed"
-    },
-    {
       "file": "tests/e2e/tests/list-toolbars/channel-tasks.spec.ts",
       "durationMs": 7000,
       "profileStatus": "passed"
@@ -125,11 +120,6 @@
     {
       "file": "tests/e2e/tests/list-toolbars/members.spec.ts",
       "durationMs": 6800,
-      "profileStatus": "passed"
-    },
-    {
-      "file": "tests/e2e/tests/thread/task-status-sync-from-main-panel.spec.ts",
-      "durationMs": 6748,
       "profileStatus": "passed"
     },
     {
@@ -198,6 +188,11 @@
       "profileStatus": "passed"
     },
     {
+      "file": "tests/e2e/tests/thread/focused-link-late-banner.spec.ts",
+      "durationMs": 3200,
+      "profileStatus": "passed"
+    },
+    {
       "file": "tests/e2e/tests/search/empty-escape-routing.spec.ts",
       "durationMs": 4165,
       "profileStatus": "passed"
@@ -253,6 +248,11 @@
       "profileStatus": "passed"
     },
     {
+      "file": "tests/e2e/tests/app-upgrade-link.spec.ts",
+      "durationMs": 3000,
+      "profileStatus": "passed"
+    },
+    {
       "file": "tests/e2e/tests/agents/agent-detail-visibility.spec.ts",
       "durationMs": 2879,
       "profileStatus": "passed"
@@ -280,11 +280,6 @@
     {
       "file": "tests/e2e/tests/image-lightbox-backdrop.spec.ts",
       "durationMs": 2404,
-      "profileStatus": "passed"
-    },
-    {
-      "file": "tests/e2e/tests/thread/task-status-sync.spec.ts",
-      "durationMs": 2342,
       "profileStatus": "passed"
     },
     {
@@ -479,7 +474,7 @@
     },
     {
       "shard": 4,
-      "expectedDurationMs": 75344,
+      "expectedDurationMs": 66254,
       "files": [
         "tests/e2e/tests/auth/login.spec.ts",
         "tests/e2e/tests/composer-drag-drop.spec.ts",
@@ -491,16 +486,15 @@
         "tests/e2e/tests/search/archived-channel-search.spec.ts",
         "tests/e2e/tests/sidebar/removed-dm-menu-actions.spec.ts",
         "tests/e2e/tests/sidebar/unread-click-read.spec.ts",
-        "tests/e2e/tests/thread/search-lazy-hydration.spec.ts",
-        "tests/e2e/tests/thread/task-status-sync-from-main-panel.spec.ts",
-        "tests/e2e/tests/thread/task-status-sync.spec.ts"
+        "tests/e2e/tests/thread/search-lazy-hydration.spec.ts"
       ]
     },
     {
       "shard": 5,
-      "expectedDurationMs": 70041,
+      "expectedDurationMs": 73041,
       "files": [
         "tests/e2e/tests/agents/agent-detail-visibility.spec.ts",
+        "tests/e2e/tests/app-upgrade-link.spec.ts",
         "tests/e2e/tests/auth/register.spec.ts",
         "tests/e2e/tests/channel/mention-popover-channel-switch.spec.ts",
         "tests/e2e/tests/composer-paste-text.spec.ts",
@@ -516,7 +510,7 @@
     },
     {
       "shard": 6,
-      "expectedDurationMs": 72441,
+      "expectedDurationMs": 68518,
       "files": [
         "tests/e2e/tests/channel/chat-realtime.smoke.spec.ts",
         "tests/e2e/tests/image-lightbox-backdrop.spec.ts",
@@ -528,9 +522,9 @@
         "tests/e2e/tests/public-server-parity.spec.ts",
         "tests/e2e/tests/select/select-avatar-shot.spec.ts",
         "tests/e2e/tests/short-channel-anchor.spec.ts",
-        "tests/e2e/tests/task/channel-task-board-view.spec.ts",
         "tests/e2e/tests/thread/maximize.spec.ts",
-        "tests/e2e/tests/thread/watcher-realtime.spec.ts"
+        "tests/e2e/tests/thread/watcher-realtime.spec.ts",
+        "tests/e2e/tests/thread/focused-link-late-banner.spec.ts"
       ]
     }
   ]

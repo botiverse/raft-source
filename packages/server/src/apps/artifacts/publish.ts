@@ -35,8 +35,7 @@
 //    takes it back to Working, so unless this push's reader was told of the
 //    settle that stands (settled_holds names it), it is held: 409 SETTLED,
 //    nothing published, and the hold records that the reader was told, so the
-//    same request again goes through (only while artifact_settled_v0 is on
-//    for the Artifact's server);
+//    same request again goes through;
 // 5. bytes: listed blobs this server lacks answer 200 `{ missing }`; inline
 //    files are stored. New bytes (not those the server has) count against
 //    the server's monthly file upload quota, the attachments' one: no room
@@ -104,6 +103,7 @@ import {
   currentDate,
   isWellFormedArtifactFilePath,
   RAFT_HINTS,
+  taskRefConversationTarget,
   type AgentApiArtifactMergedChange,
   type AgentApiArtifactPublishBody,
   type AgentApiArtifactPublished,
@@ -115,9 +115,10 @@ import {
   type AgentApiArtifactUploadParams,
   type ServerId,
 } from "@botiverse/raft-shared";
-import { AGENT_LOUNGE_PLACEMENT_REFUSAL, agentMayPlaceInConversation, resolveConversationTarget } from "../../platform/conversations";
+import { dmHumanPeers, resolveConversationTarget, threadInitiatorHumans } from "../../platform/conversations";
 import { getDb, type DatabaseExecutor } from "../../platform/db";
-import { checkFileUploadQuota, FileUploadQuotaExceededError } from "../../platform/fileUploadQuota";
+import { checkArtifactStorageReuse, checkFileUploadQuota, FileUploadQuotaExceededError } from "../../platform/fileUploadQuota";
+import { agentManagerOf } from "../../platform/visibility";
 import {
   advanceReadPosition,
   agentActor,
@@ -130,6 +131,7 @@ import {
   fail,
   fileUploadQuotaRefusal,
   imageCountOf,
+  placeOf,
   invalidPath,
   json,
   liveComment,
@@ -161,10 +163,10 @@ import {
   type QuotaCardPlace,
 } from "./apiCommon";
 import { byteSizeBucket, countBucket, withAppSpan } from "../../platform/tracing";
-import { presentBlobs, storeBlob, unreferencedBytes } from "./blobs";
+import { deleteClaimedBlobs, presentBlobs, storeBlob, unreferencedBytes, type BlobClaim } from "./blobs";
 import { artifactR2Store } from "./blobStore";
 import { announceObjectEvents } from "../../platform/activity";
-import { announceArtifactChanged } from "./live";
+import { announceArtifactChanged, clearArtifactAuthorWorking } from "./live";
 import { recordVersionCheck, versionCheckOf } from "./checks";
 import { fillVersionExcerpt } from "./excerpt";
 import { followerRecipients, recordArtifactEvent } from "./events";
@@ -187,8 +189,9 @@ import { mayPublish, retitleItem, storedTitle } from "./rename";
 import { scrollLockWarnings } from "./scrollLock";
 import { indexArtifactSearch } from "./search";
 import { nextVersionNumber, recordToldOfSettle, toldOfSettle } from "./settle";
-import { settledEnabled, settledOf, type SettledState } from "./settledState";
+import { settledOf, type SettledState } from "./settledState";
 import { answerAttrs, answerStatus } from "./trace";
+import { canViewArtifacts } from "./visibility";
 
 /** One file this request lists, with its bytes when they came inline. */
 interface ListedFile {
@@ -568,7 +571,7 @@ async function evaluateVersion(
     }
     // Settled (#334): this version would take it back to Working; held once per reader and settle.
     const standing = settledOf(item);
-    if (standing && !(await toldOfSettle(executor, publisher.reader, item, standing)) && await settledEnabled(item.serverId, { executor })) {
+    if (standing && !(await toldOfSettle(executor, publisher.reader, item, standing))) {
       return { kind: "settled", settled: standing, next: await nextVersionNumber(executor, item.id) };
     }
     const elsewhere = touchedPaths.length > 0 ? and(isNotNull(artifactComments.path), notInArray(artifactComments.path, touchedPaths))! : isNotNull(artifactComments.path);
@@ -671,7 +674,12 @@ function missingOf(request: PublishRequest, evaluation: Extract<Evaluation, { ki
 }
 
 /** A new Artifact's home: publishing creates into a conversation. */
-type NewHome = Extract<ArtifactHomeRef, { kind: "conversation" }>;
+type NewHome = Extract<ArtifactHomeRef, { kind: "conversation" }> & {
+  /** Local conversation id in `publisher.serverId` (for DM peer & thread lookups when `channelId` is a joint's canonical channel). */
+  conversationId?: string;
+  /** Thread suffix from `target` when creating from a thread (`#channel:shortid`). */
+  fromThread?: { shortId: string; fullId?: string | null } | null;
+};
 
 /** What a publish writes to: a new version of an item (or its title alone), or a new item with its title. */
 type PublishTarget = { existing: ArtifactItemRow } | { home: NewHome; title: string };
@@ -705,29 +713,25 @@ function quotaCardPlace(publisher: Publisher, target: PublishTarget): QuotaCardP
  * the upgrade card in the Artifact's home conversation (quotaCardPlace) where
  * the agent can post one.
  */
-async function storeBytes(publisher: Publisher, request: PublishRequest, evaluation: Extract<Evaluation, { kind: "ok" }>, target: PublishTarget): Promise<ArtifactApiResult<AgentApiArtifactPublishResponse> | null> {
+async function storeBytes(publisher: Publisher, request: PublishRequest, evaluation: Extract<Evaluation, { kind: "ok" }>, target: PublishTarget, claims: BlobClaim[]): Promise<ArtifactApiResult<AgentApiArtifactPublishResponse> | null> {
   const present = await presentBlobs(publisher.serverId, request.listed.map((file) => file.sha256));
-  const listed = request.listed.filter((file) => file.inline === null);
-  const missing = missingOf({ ...request, listed }, evaluation, present);
-  const card = quotaCardPlace(publisher, target);
-  if (missing.length > 0) {
-    const declared = new Map(listed.map((file) => [file.sha256, file.size]));
-    const refused = await monthlyQuotaRefusal(publisher, missing.reduce((sum, sha256) => sum + (declared.get(sha256) ?? 0), 0), "artifact_publish", card);
-    if (refused) return refused;
-    return json<AgentApiArtifactPublishResponse>({ missing }, 200);
-  }
   const changed = new Set(evaluation.changed);
-  const toStore = request.listed.filter((file) => file.inline !== null && changed.has(file.path) && !present.has(file.sha256));
-  if (toStore.length === 0) return null;
+  const changedFiles = request.listed.filter(file => changed.has(file.path));
+  const newFiles = changedFiles.filter(file => !present.has(file.sha256));
+  const newByHash = new Map(newFiles.map(file => [file.sha256, file]));
+  const reusedHashes = [...new Set(changedFiles.filter(file => present.has(file.sha256)).map(file => file.sha256))];
+  const card = quotaCardPlace(publisher, target);
+  const refused = await monthlyQuotaRefusal(publisher, [...newByHash.values()].reduce((sum, file) => sum + (file.inline?.length ?? file.size), 0), "artifact_publish", card, reusedHashes);
+  if (refused) return refused;
+  const missing = [...new Set(newFiles.filter(file => file.inline === null).map(file => file.sha256))];
+  if (missing.length) return json<AgentApiArtifactPublishResponse>({ missing }, 200);
+  if (!newByHash.size) return null;
   const store = artifactR2Store();
   if (!store) return storageUnavailable();
-  const unstored = new Map(toStore.map((file) => [file.sha256, file.inline!.length]));
-  const refused = await monthlyQuotaRefusal(publisher, [...unstored.values()].reduce((sum, size) => sum + size, 0), "artifact_publish", card);
-  if (refused) return refused;
-  for (const file of toStore) {
-    const stored = await storeBlob(store, publisher.serverId, file.sha256, file.inline!);
+  for (const file of newByHash.values()) {
+    const stored = await storeBlob(store, publisher.serverId, file.sha256, file.inline!, { onClaim: claim => claims.push(claim) });
     if (stored.kind === "quota_exceeded") return uploadQuotaExceeded(stored.used, stored.limit);
-    if (stored.kind === "file_upload_quota_exceeded") return fileUploadQuotaRefusal(publisher.serverId, stored.error, "artifact_publish", card);
+    if (stored.kind === "file_upload_quota_exceeded") throw stored.error;
   }
   return null;
 }
@@ -769,19 +773,29 @@ type Committed =
   | NotWritten;
 
 /**
+ * The raw upload's place: the agent, and no conversation (it names no
+ * Artifact), so no card; the refusal is still counted for the upload dialog
+ * (task #25).
+ */
+function rawUploadCardPlace(agent: ArtifactAgent): QuotaCardPlace {
+  return { agentId: agent.agentId, channelId: null, subject: "files" };
+}
+
+/**
  * `bytes` new bytes don't fit in the server's monthly file upload quota: its
  * refusal, before anything is stored or read (storeBlob decides for real).
  * `card`: where its upgrade card belongs (fileUploadQuotaRefusal); the raw
- * upload has none, since it names no Artifact.
+ * upload's has no conversation, since it names no Artifact.
  */
 async function monthlyQuotaRefusal(
   caller: { serverId: ServerId },
   bytes: number,
   via: "artifact_publish" | "artifact_upload",
   card?: QuotaCardPlace,
+  reusedHashes?: readonly string[],
 ): Promise<ArtifactApiError | null> {
   try {
-    await checkFileUploadQuota(caller.serverId, bytes);
+    await checkFileUploadQuota(caller.serverId, bytes, reusedHashes);
     return null;
   } catch (error) {
     if (error instanceof FileUploadQuotaExceededError) return fileUploadQuotaRefusal(caller.serverId, error, via, card);
@@ -810,11 +824,11 @@ function publishSpanAttrs(body: AgentApiArtifactPublishBody): Record<string, str
   };
 }
 
-/** The kind of place a publish `target` names, never the place: a task ref is refused as a home, so it is told apart. */
+/** The kind of place a publish `target` names, never the place: a task ref homes in its parent conversation and is tracked separately. */
 function targetKindOf(target: unknown): string {
   if (typeof target !== "string") return "other";
   const t = target.trim();
-  if (/^#[^:\s]+:#\d+$/.test(t) || /^dm:@[^:\s]+:#\d+$/.test(t)) return "task";
+  if (taskRefConversationTarget(t) !== null) return "task";
   if (/^dm:@[^:\s]+:[0-9a-f-]{8,}$/i.test(t)) return "dm_thread";
   if (/^dm:@/.test(t)) return "dm";
   if (/^#[^:\s]+:[0-9a-f-]{8,}$/i.test(t)) return "thread";
@@ -897,9 +911,9 @@ export function createPublishOperations() {
    * what it shows), or 200 `unchanged`: the current version already is what
    * this request would make.
    */
-  /** The answer's `wasSettled` (#334): the settle the new version ended, while Settled is on for the Artifact's server. */
-  async function wasSettledOf(item: ArtifactItemRow, settled: SettledState | null): Promise<AgentApiArtifactSettled | null> {
-    if (!settled || !(await settledEnabled(item.serverId))) return null;
+  /** The answer's `wasSettled` (#334): the settle the new version ended. */
+  async function wasSettledOf(settled: SettledState | null): Promise<AgentApiArtifactSettled | null> {
+    if (!settled) return null;
     const name = await namer([settled.by]);
     return { by: name(settled.by), at: settled.at.toISOString(), version: settled.version };
   }
@@ -967,6 +981,7 @@ export function createPublishOperations() {
           createdAt: comment.createdAt.toISOString(),
           ...excerptOf(comment.body),
           anchor: comment.anchor ?? null,
+          ...placeOf(comment),
           ...imageCountOf(comment),
         })),
         commentCount: evaluation.count,
@@ -1099,6 +1114,7 @@ export function createPublishOperations() {
       }
       checkResult(evaluation);
 
+      await checkArtifactStorageReuse(tx, publisher.serverId, request.listed.map(file => file.sha256));
       const present = await presentBlobs(publisher.serverId, request.listed.map((file) => file.sha256), { executor: tx, lock: true });
       const missing = missingOf(request, evaluation, present);
       if (missing.length > 0) return { kind: "missing", missing };
@@ -1194,14 +1210,38 @@ export function createPublishOperations() {
       const from = await readPositionOf(publisher.reader, item.id, tx) ?? 0;
       const seen = await shownThrough(tx, publisher.reader, item.id, from, position, new Set(), { allVersions: true });
       if (seen > from) await advanceReadPosition(publisher.reader, item.id, seen, tx);
-      // For the Artifact's followers (the publisher left out by the platform); the same followers its notices go to.
+      if (!("existing" in input.target) && actor.type === "agent") {
+        const localConversationId = input.target.home.conversationId ?? input.target.home.channelId;
+        const fromThread = input.target.home.fromThread ?? null;
+        const [ownerId, dmUsers, threadUsers] = await Promise.all([
+          agentManagerOf({ id: actor.id, serverId: publisher.serverId }, { executor: tx }),
+          dmHumanPeers(publisher.serverId, localConversationId, { executor: tx }),
+          fromThread
+            ? threadInitiatorHumans(
+                {
+                  serverId: publisher.serverId,
+                  agentId: actor.id,
+                  conversationId: localConversationId,
+                  threadShortId: fromThread.shortId,
+                  threadFullId: fromThread.fullId ?? null,
+                },
+                { executor: tx },
+              )
+            : Promise.resolve([] as string[]),
+        ]);
+        const candidates = [...new Set([ownerId, ...dmUsers, ...threadUsers].filter((uid): uid is string => Boolean(uid)))];
+        for (const userId of candidates) {
+          const [sees] = await canViewArtifacts({ type: "user", id: userId, serverId: publisher.serverId }, [updated!], { executor: tx });
+          if (sees) await autoSubscribe(tx, item.id, { type: "user", id: userId }, "followed");
+        }
+      }
+      // For the Artifact's followers (the publisher left out by the platform, v1 involved humans included); the same followers its notices go to.
       const following = await followersOf(tx, item.id);
       const event = await recordArtifactEvent(tx, {
         item: updated!,
         eventKind: "version",
         actor,
-        // A version that ended a settle says so only while Settled is on for the Artifact's server.
-        data: { position, version: version!.number, ...(wasSettled && await settledEnabled(updated!.serverId, { executor: tx }) ? { wasSettled: wasSettled.version } : {}) },
+        data: { position, version: version!.number, ...(wasSettled ? { wasSettled: wasSettled.version } : {}) },
         recipients: followerRecipients(updated!, following),
       });
       const newlySubscribed = await autoSubscribe(tx, item.id, actor, "published");
@@ -1267,20 +1307,34 @@ export function createPublishOperations() {
     } else {
       evaluation = evaluateNew(request, target.title);
     }
-    if (evaluation) {
-      checkResult(evaluation);
-      const refused = await storeBytes(publisher, request, evaluation, target);
-      if (refused) return refused;
+    const claims: BlobClaim[] = [];
+    let committed: Committed;
+    try {
+      if (evaluation) {
+        checkResult(evaluation);
+        const refused = await storeBytes(publisher, request, evaluation, target, claims);
+        if (refused) return refused;
+      }
+      committed = await commit({ publisher, request, digest, outbox, target, assistantAgentId: door.assistantAgentId });
+    } catch (error) {
+      if (!(error instanceof FileUploadQuotaExceededError)) throw error;
+      // Capacity can change after preflight. Only return storage occupied by
+      // this push's inline blobs that no version or concurrent uploader claimed.
+      if (error.summary.appsumo && claims.length) {
+        const store = artifactR2Store();
+        if (store) await deleteClaimedBlobs(store, publisher.serverId, claims);
+      }
+      return fileUploadQuotaRefusal(publisher.serverId, error, "artifact_publish", quotaCardPlace(publisher, target));
     }
-
-    // Step 6.
-    const committed = await commit({ publisher, request, digest, outbox, target, assistantAgentId: door.assistantAgentId });
     switch (committed.kind) {
       case "published": {
         await sendQueued(outbox, committed.queued);
         await announceObjectEvents([committed.eventId]);
         // Open pages of it offer the new version at once (live.ts).
         announceArtifactChanged(committed.item.id, "version");
+        if (committed.item.createdByType === "agent" && publisher.actor.type === "agent" && publisher.actor.id === committed.item.createdById) {
+          await clearArtifactAuthorWorking(committed.item.id);
+        }
         // A public Artifact's new current version: its signed-out text, in the background (publicText.ts).
         if (committed.item.homeKind === "public") fillPublicText(committed.item, committed.version, { entry: inlineEntryOf(request, committed.evaluation) });
         // Pages held to one screen or holding frames, and copies of common libraries (scrollLock.ts), a Markdown entry's excerpt (excerpt.ts), and its links to other Artifacts in place of the last version's (references.ts): beside the answer, best effort, bounded in bytes and time.
@@ -1291,7 +1345,7 @@ export function createPublishOperations() {
           fillArtifactReferences(committed.item, { version: committed.version, inline: inlineFilesOf(request, committed.evaluation) }),
         ]);
         const check = pushCheckOf(committed.check);
-        const wasSettled = await wasSettledOf(committed.item, committed.wasSettled);
+        const wasSettled = await wasSettledOf(committed.wasSettled);
         return json<AgentApiArtifactPublishResponse>({ ...answered, ...(warnings.length > 0 ? { warnings } : {}), ...(check ? { check } : {}), ...(wasSettled ? { wasSettled } : {}) }, 201);
       }
       case "retitled":
@@ -1323,13 +1377,18 @@ export function createPublishOperations() {
           });
         }
         const resolved = await resolveConversationTarget(agent, body.target);
-        if (!resolved) return targetNotFound({ target: body.target }, "push");
-        // Agent Lounge: another agent's lounge is readable, not a place to put things.
-        if (!await agentMayPlaceInConversation(resolved.conversationId, agent.agentId)) {
-          return fail(403, { code: "FORBIDDEN", error: AGENT_LOUNGE_PLACEMENT_REFUSAL, details: { target: body.target } });
-        }
+        if (!resolved) return targetNotFound({ target: body.target });
         // A joint's home is its canonical channel, the same on every server in it.
-        return { home: { kind: "conversation", channelId: resolved.homeChannelId } };
+        return {
+          home: {
+            kind: "conversation",
+            channelId: resolved.homeChannelId,
+            conversationId: resolved.conversationId,
+            fromThread: resolved.homeFromThread
+              ? { shortId: resolved.homeFromThread, fullId: resolved.homeFromThreadFullId ?? null }
+              : null,
+          },
+        };
       },
     }),
 
@@ -1368,7 +1427,7 @@ export function createPublishOperations() {
           return uploadQuotaExceeded(used, AGENT_API_ARTIFACT_MAX_UNREFERENCED_UPLOAD_BYTES);
         }
         // No upgrade card: an upload is bytes by sha256, of no Artifact or conversation yet.
-        const refused = await monthlyQuotaRefusal(agent, size, "artifact_upload");
+        const refused = await monthlyQuotaRefusal(agent, size, "artifact_upload", rawUploadCardPlace(agent));
         if (refused) return refused;
       }
 
@@ -1395,7 +1454,7 @@ export function createPublishOperations() {
       }
       const stored = await storeBlob(store, agent.serverId, actual, bytes);
       if (stored.kind === "quota_exceeded") return uploadQuotaExceeded(stored.used, stored.limit);
-      if (stored.kind === "file_upload_quota_exceeded") return fileUploadQuotaRefusal(agent.serverId, stored.error, "artifact_upload");
+      if (stored.kind === "file_upload_quota_exceeded") return fileUploadQuotaRefusal(agent.serverId, stored.error, "artifact_upload", rawUploadCardPlace(agent));
       return { kind: "empty" as const };
     }),
   };

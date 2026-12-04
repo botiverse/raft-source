@@ -62,6 +62,20 @@ test("createSystemAppAgentEvent writes the queued system row inside the caller's
     wakeCoalescedAt: null,
     // #15643: system app events always wake; only POST /api/oauth/agent-events can ask for inbox delivery.
     delivery: "wake",
+    // #16611: no title, topic, relation, state or category on a system app event.
+    title: null,
+    titleTruncated: false,
+    objectTitle: null,
+    objectTitleTruncated: false,
+    relation: null,
+    objectState: null,
+    category: null,
+    // #16612: no platform wake rule applied (app_notification_wake_rules_v0).
+    wakeRule: null,
+    wakeFollow: null,
+    wakePierced: false,
+    shadowWakeRule: null,
+    shadowWakeOutcome: null,
   });
   assert.deepEqual(event, row);
 });

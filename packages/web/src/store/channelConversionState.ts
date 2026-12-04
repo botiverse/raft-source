@@ -1,5 +1,5 @@
-import { conversionStateBlocksSending, projectConversionState } from "@botiverse/raft-shared";
-import type { ChannelConversionState } from "@botiverse/raft-shared";
+import { conversionStateBlocksSending, isActiveChannelConversionJob, projectConversionState } from "@botiverse/raft-shared";
+import type { ChannelConversionJobView, ChannelConversionState } from "@botiverse/raft-shared";
 import type { Channel } from "./channelStore";
 import type { ConversionAttemptBaseline, PendingConversionCommand } from "./conversionObservationStore";
 
@@ -24,6 +24,12 @@ function isLaterCommand(state: ChannelConversionState, pending: PendingConversio
     || (pending.previousCommandId !== undefined && command.id !== pending.previousCommandId));
 }
 
+function isCurrentNonBlockingJob(job: ChannelConversionJobView | null, pending: PendingConversionCommand): boolean {
+  if (!isActiveChannelConversionJob(job) || job?.blocksSending !== false) return false;
+  if (pending.kind === "start") return job.id !== pending.baseline?.id;
+  return pending.jobId === job.id;
+}
+
 /** A request without a conclusive receipt remains an observation, not a made-up
  * server job. Retain the existing local correlation across refresh/response loss. */
 export function isChannelConversionBlocked(channel: Channel | undefined, pending: PendingConversionCommand | null): boolean {
@@ -31,6 +37,7 @@ export function isChannelConversionBlocked(channel: Channel | undefined, pending
   const { job, command } = state;
   if (conversionStateBlocksSending(state)) return true;
   if (!pending) return false;
+  if (isCurrentNonBlockingJob(job, pending)) return false;
   if (command?.id === pending.token && command.status === "failed") return false;
   // New projections include historical terminal jobs. Those cannot resolve a
   // new Start while its request might still be waiting to reach admission.

@@ -1,4 +1,4 @@
-import { fixturePasswordHash } from "../test/integration/credentials";
+import { fixturePasswordHash, tokenForHuman } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
 // #bug-triage task #31 (follow-up to #29 / #10325): a joint (cross-server)
 // thread is reached on each server through a local projection that carries no
@@ -7,13 +7,17 @@ import { createApiTest } from "../test/integration/apiTest";
 // runs the freshness gate and when it labels a message for an agent.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
+import { BasicTracer, MemoryTraceSink } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import { channelAgents, channels, jointChannels, jointChannelServers, messages, users } from "../db/schema";
 import { createServer } from "../services/serverService";
 import { createAgent } from "../services/agentService";
-import { addHuman, getOrCreateThreadForChannel } from "../services/channelService";
-import { createMessage } from "../services/messageService";
+import { addAgent, addHuman, createChannel, getOrCreateThread, getOrCreateThreadForChannel } from "../services/channelService";
+import { broadcastAndDeliver, createMessage } from "../services/messageService";
+import { JointChannelAccessChangedError } from "../lib/channelActorPermissions";
+import { withTraceRoot } from "../tracing/semanticTrace";
+import { withChannelDelivery } from "../test/orchestratorStub";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import * as attestedSendService from "../services/attestedSendService";
 import { resolveAgentVisibleMessagePayload } from "./internal";
@@ -138,4 +142,63 @@ test("a joint thread message resolves with its parent channel and parent short i
   assert.equal(payload.channel_name, fx.root.id.slice(0, 8), "a thread is named by its parent message short id");
   assert.equal(payload.parent_channel_name, fx.localName, "the parent is this server's projection of the joint channel");
   assert.equal(payload.parent_channel_type, "channel");
+});
+
+// A Joint thread's projection is anchored on its canonical root's thread_id
+// (jointThreadProjectionRowsQuery). A root that lost it (corrupt data; every
+// thread creator stamps it) left the local face looking like an ordinary
+// thread: the send skipped lockJointPostingAuthority and stored in the face.
+test("a send into a Joint thread face whose canonical root lost its thread_id is refused and stores nothing", async ({ app }) => {
+  const fx = await seedJointThread();
+  const db = getDb();
+  const orchestrator = withChannelDelivery({ deliverMessage: async () => undefined }) as any;
+  const agentSendTo = (channelId: string, content: string) => broadcastAndDeliver(app.io, orchestrator, {
+    channelId, senderType: "agent", senderId: fx.agentId, senderName: "JointThreadBot", content,
+  });
+  await db.update(messages).set({ threadId: null }).where(eq(messages.id, fx.root.id));
+
+  const sink = new MemoryTraceSink();
+  await assert.rejects(
+    withTraceRoot(new BasicTracer({ sink }), "test.send", { surface: "server", kind: "server" }, () =>
+      agentSendTo(fx.localThreadId, "into a face without its anchor")),
+    JointChannelAccessChangedError,
+  );
+  const refused = sink.getAllSpans().flatMap((span) => span.events)
+    .find((event) => event.name === "message_pipeline.joint_face.unresolved_refused");
+  assert.deepEqual(refused?.attrs, { sender_type: "agent", target_type: "thread" });
+  const stored = await db.select({ id: messages.id }).from(messages)
+    .where(inArray(messages.channelId, [fx.localThreadId, fx.canonicalThreadId]));
+  assert.deepEqual(stored, [], "nothing is stored in the face or the canonical thread");
+
+  // The routes refuse it before the send: the web's channel access check and
+  // the agent API's reply-target resolution read the same projection.
+  const [owner] = await db.select({ email: users.email }).from(users).where(eq(users.id, fx.ownerId));
+  const viaWeb = await fetch(`${app.baseUrl}/api/messages`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${await tokenForHuman(owner!.email)}`, "X-Server-Id": fx.serverId, "Content-Type": "application/json" },
+    body: JSON.stringify({ channelId: fx.localThreadId, content: "into a face without its anchor, from the web" }),
+  });
+  assert.equal(viaWeb.status, 404, await viaWeb.text());
+  const viaApi = await agentSend(app.baseUrl, fx.apiKey, {
+    target: `#${fx.localName}:${fx.localThreadId.slice(0, 8)}`,
+    content: "into a face without its anchor, via the API",
+  });
+  assert.equal(viaApi.status, 404, JSON.stringify(viaApi.body));
+  assert.deepEqual(await db.select({ id: messages.id }).from(messages)
+    .where(inArray(messages.channelId, [fx.localThreadId, fx.canonicalThreadId])), []);
+
+  // An ordinary thread on the same server is unaffected.
+  const ordinary = await createChannel(fx.serverId, `ordinary-${randomUUID().slice(0, 8)}`);
+  await addAgent(ordinary.id, fx.agentId);
+  const ordinaryRoot = await createMessage(ordinary.id, "user", fx.ownerId, "ordinary root");
+  const ordinaryThread = await getOrCreateThread(ordinaryRoot.id, fx.ownerId, "user");
+  const sent = await agentSendTo(ordinaryThread.id, "ordinary thread reply");
+  const [row] = await db.select({ channelId: messages.channelId }).from(messages).where(eq(messages.id, sent.id));
+  assert.equal(row?.channelId, ordinaryThread.id);
+
+  // The anchor restored, the same face sends again (into the canonical thread).
+  await db.update(messages).set({ threadId: fx.canonicalThreadId }).where(eq(messages.id, fx.root.id));
+  const repaired = await agentSendTo(fx.localThreadId, "after the repair");
+  const [repairedRow] = await db.select({ channelId: messages.channelId }).from(messages).where(eq(messages.id, repaired.id));
+  assert.equal(repairedRow?.channelId, fx.canonicalThreadId);
 });

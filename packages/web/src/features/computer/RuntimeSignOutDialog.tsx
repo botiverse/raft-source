@@ -5,6 +5,7 @@ import { useIntl } from "react-intl";
 import type { MessageId } from "../../i18n/messages/en";
 import { useAgentStore } from "../../store/agentStore";
 import { runtimeAuthRequestError } from "../../utils/runtimeAuthClient";
+import { refusalSentenceOf } from "../../utils/apiErrorResponse";
 import type { RuntimeAuthClient } from "../../utils/runtimeAuthClient";
 import ConfirmDialog from "../../components/ConfirmDialog";
 import { useComputerName } from "./useComputerName";
@@ -43,7 +44,8 @@ function logoutRequestMessageId(error: unknown): MessageId {
   if (code === "computer_offline") return "machine.runtimeAuth.error.computerOffline";
   if (code === "computer_upgrade_required") return "machine.runtimeAuth.upgradeRequired";
   if (code === "computer_not_attached") return "machine.runtimeAuth.notAttached";
-  if (code === "computer_timeout" || status === 504) return "machine.runtimeAuth.signOut.timedOut";
+  // refusal-ok: a 504 is the Computer not answering in time (computer_timeout only names it).
+  if (status === 504) return "machine.runtimeAuth.signOut.timedOut";
   if (status === 403) return "machine.runtimeAuth.error.forbidden";
   return "machine.runtimeAuth.signOut.failed";
 }
@@ -89,7 +91,7 @@ export function RuntimeSignOutDialog({
     try {
       result = await client.logout(serverId, machineId, runtime, provider?.id);
     } catch (error) {
-      throw new Error(formatMessage({ id: logoutRequestMessageId(error) }, { runtime: runtimeName, computer }));
+      throw new Error(refusalSentenceOf(error) ?? formatMessage({ id: logoutRequestMessageId(error) }, { runtime: runtimeName, computer }));
     } finally {
       client.invalidate(serverId, machineId);
     }

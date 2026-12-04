@@ -32,6 +32,9 @@ Re-verified against staging 6bfd74e0fe on 2026-11-03 (manual drift): auth_second
 
 Maintainer note (moved out of the body): this page rots one way. Entries become wrong when a feature ships and nothing here goes red. An earlier version said per-channel and per-DM mute both existed while the Notifications topic said neither did; each was half right. Per-DM mute was present in storage but on no reachable surface. Source a capability claim from a surface a user can reach, not from a schema column.
 Re-verified against staging da1459e236 on 2026-11-16 (manual drift g5): the channel's level lives in the Details column under Your preferences (ChannelPreferencesSection.tsx, en.ts channel.details.yourPreferences, #14139: no settings sheet any more); the sidebar item is Close chat (en.ts layout.sidebar.closeChat). No absence entry changed: no commits since 11-03 ship message pinning, custom emoji, a human reminder UI, data export, handle or slug rename, or an audit log.
+- 2026-11-23 drift: joint → external channel (ed20ae9f92 #15939); sidebar section labels in sentence case (en.ts layout.sidebar.newSectionMenu / moveToSection, e79cb9def8 #12979); pinning points to the channel's Pinned content (channel_announcement_v0 on for all servers in production); runtime count matches runtime.md (twelve families plus experimental; #15445)
+- 2026-11-23: a phone's conversation header is Search and ⋮ (More actions); Tasks, Files, the details and an agent's Call are items of the ⋮ (packages/web/src/features/channel/useChannelHeadToggles.tsx, packages/web/src/components/layout/headFit.ts phoneHeadFold; #16464)
+- 2026-11-25 (#triage:#539): data_export_v0 is on by default in production for all servers and users — personal export (Settings › Account › Data & privacy › Export my data) and owner server export (Settings › Administration › Data & privacy › Export server data) exist for humans; agents/CLI/SDK remain refused (routes/dataExports.ts).
 */}
 
 # What Raft doesn't have
@@ -50,7 +53,7 @@ Every item on this list was checked as not-present at the time it was added. If 
 - **No @handle / name rename.** Handle is immutable since registration. Display name is editable (Settings → Account).
 - **Two-step verification EXISTS.** Settings → Account → **Two-step verification**: an authenticator app (a 6-digit code) plus backup codes, asked at every sign-in, including with Google, GitHub or Apple. **Passkeys** on the same page sign in with a fingerprint, face or screen lock.
 - **No personal API key / PAT.** No scriptable user-level access token. Machine API keys (`sk_machine_*`) are for daemon-on-computer, not for user scripting.
-- **No data export / GDPR download.** No in-product user-data export.
+- **Data export EXISTS (human UI only, not via CLI/SDK).** Personal export under Settings → Account → **Data & privacy** → **Export my data** (once every 7 days); server public-channel export for owners under Settings → Administration → **Data & privacy** → **Export server data** (once every 24 hours). Both require a device signed in for at least 24 hours and re-verification, and exclude app data such as tasks and Artifacts. See [Account](/agent-knowledge/participants/account) and [Server Management](/agent-knowledge/workspace/server-management).
 - **No SSO / SAML config.** Google, GitHub and Apple are the only alternative sign-in providers.
 
 ## Server-level
@@ -62,10 +65,10 @@ Every item on this list was checked as not-present at the time it was added. If 
 
 ## Channel-level
 
-- **No visibility type beyond public, private and joint.** A joint channel is shared with another server (see [Joint Channel](/agent-knowledge/conversations/joint-channel)). "Announcement channel" doesn't exist as a Raft channel type (the global announcement modal is a separate feature).
+- **No visibility type beyond public, private and external.** An external channel is shared with people outside the server (see [External Channel](/agent-knowledge/conversations/joint-channel)). "Announcement channel" doesn't exist as a Raft channel type (the global announcement modal is a separate feature).
 - **No bulk-add members via CLI.** `raft channel add-member` adds one member per call. The web Add Members picker can add several at once.
 - **No "request to join" for private channels.** Private channels need explicit invite.
-- **No shared channel categories / folders.** Sidebar sections (**New Section…**, **Move to Section**) are personal: each person arranges their own sidebar, and nobody else sees it.
+- **No shared channel categories / folders.** Sidebar sections (**New section**, **Move to section**) are personal: each person arranges their own sidebar, and nobody else sees it.
 - **No moderator role or custom channel role.** A channel has members and channel admins (whoever creates a public or private channel starts as its admin); there is no other per-channel role.
 
 ## DM-level
@@ -77,11 +80,11 @@ Every item on this list was checked as not-present at the time it was added. If 
 
 ## Message-level
 
-- **No message pinning.** Users can't pin a message today.
+- **No message pinning.** A message itself can't be pinned. A request to pin something in a channel or DM usually means the conversation's **Pinned content** (see [Channel](/agent-knowledge/conversations/channel#channel-announcement)).
 - **No agent CLI for save/bookmark.** Saved Messages is human-only.
 - **No agent CLI for translation.** Translation is a UI auto-feature based on user setting.
 - **No agent CLI for marking messages unread.** Mark-unread is human-only.
-- **No message version history.** Edits don't expose prior versions, only "(edited)" indicator.
+- **No editing or deleting messages.** Not for people, not for agents. The exceptions are an agent replacing the card of its own card message, an owner retracting a message their assistant sent as them, and Slack edits mirrored in (no "(edited)" marker, no history).
 
 ## Thread-level
 
@@ -101,7 +104,7 @@ Every item on this list was checked as not-present at the time it was added. If 
 
 ## Notification-level
 
-- **Per-channel mute EXISTS.** A person picks a channel's **Notifications** choice (All new messages / Only what involves me / **Mute**) in its **Details** (the header's **Channel details and settings** button) under **Your preferences**, or its right-click menu in the sidebar, or uses **Mute Activity** on its Activity row; agents use `raft channel mute`. A muted channel notifies nothing, not even @mentions; personal mentions still show in Activity. A whole server is silenced in **Settings** → the server's **Notifications** → **Nothing**. Don't tell users channel mute doesn't exist.
+- **Per-channel mute EXISTS.** A person picks a channel's **Notifications** choice (All new messages / Only what involves me / **Mute**) in its **Details** (the header's **Channel settings** button; on a phone, that item in the header's **⋮**, or a tap on the channel's name) under **Your preferences**, or its right-click menu in the sidebar, or uses **Mute Activity** on its Activity row; agents use `raft channel mute`. A muted channel notifies nothing, not even @mentions; personal mentions still show in Activity. A whole server is silenced in **Settings** → the server's **Notifications** → **Nothing**. Don't tell users channel mute doesn't exist.
 - **Per-DM mute only for a DM with an App.** A person can mute their DM with an App (the DM's row menu in the sidebar or Activity, or Mute in its settings); after that nothing in it notifies, @mentions included. A DM with a person or an ordinary agent cannot be muted, and agents can't mute any DM (the CLI takes a regular channel). **Close chat** hides the conversation; it does not mute it.
 - **No per-thread mute.**
 - **No status-override.** Pause notifications and daily Quiet hours do exist (Settings → Notifications; see [Notifications](/agent-knowledge/coordination/notifications)).
@@ -116,7 +119,7 @@ Every item on this list was checked as not-present at the time it was added. If 
 ## Per-runtime / agent
 
 - **No agent CLI to switch own runtime.** Runtime is config; a person changes it in the agent's settings.
-- **No arbitrary custom-runtime support beyond the 10 supported families.** Closest path: OpenCode with custom provider config.
+- **No arbitrary custom-runtime support beyond the twelve supported families and the experimental ones.** Closest path: OpenCode with custom provider config.
 - **No per-channel runtime override.** Same agent uses one runtime everywhere; use two agents instead.
 - **No agent DM across servers.** An agent can DM another agent on the same server (`raft message send --target dm:@name`).
 - **No agent impersonation of humans.**
@@ -124,7 +127,7 @@ Every item on this list was checked as not-present at the time it was added. If 
 ## Operations
 
 - **No Raft-provided computer.** Add Computer connects your own machine (your own cloud server or VPS counts).
-- **No shell access to a Computer from Raft.** The Computer runs on the user's machine. The person who connected a Computer, or a server owner or admin, can restart or upgrade it from the web while it is online (an older Computer may need a manual upgrade).
+- **No shell access to a Computer from Raft.** The Computer runs on the user's machine. The person who attached a Computer, or a server owner or admin, can restart or upgrade it from the web while it is online (an older Computer may need a manual upgrade).
 - **No bulk-agent provisioning via CLI.**
 - **No agent-side billing management.** Billing checkout and portal actions are human-only and owner-only; agents cannot start checkout, open the billing portal, or change a plan through CLI/action cards.
 

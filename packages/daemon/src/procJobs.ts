@@ -133,7 +133,8 @@ import {
   type RuntimeProcessRecord,
 } from "./drivers/runtimeProcessLedger";
 import { ambientProcessEnv } from "./processEnvPatch";
-import { runtimeRunsWithFullAccess } from "./procRuntimeAccess";
+import { CODEX_ACCESS_PROC_REFUSALS, runtimeRunsWithFullAccess } from "./procRuntimeAccess";
+import type { CodexAccess } from "@botiverse/raft-shared";
 
 export { PROC_JOB_LEDGER_FILE };
 
@@ -182,7 +183,8 @@ const PER_SESSION_ENV = [
 ] as const;
 
 export type ProcScope = "none" | "agent" | "created";
-export type ProcStopReason = "agent" | "force" | "owner_stop" | "agent_deleted" | "migrated" | "uninstall" | "memory_limit";
+/** `codex_access` (task #113): the agent now runs Codex sandboxed or under its own config, so its full-access jobs stop. */
+export type ProcStopReason = "agent" | "force" | "owner_stop" | "agent_deleted" | "migrated" | "uninstall" | "memory_limit" | "codex_access";
 
 /**
  * The job stop an `agent:stop` brings, from its optional `reason` (read as an
@@ -259,7 +261,7 @@ export interface ProcJobManagerOptions {
   cgroup?: ProcCgroupDeps;
   /** The process listing a caller's parent chain is read from (tests replace it). */
   tree?: ProcessTreeDeps;
-  /** The agent's runtime processes, from the runtime ledger (`AgentProcessManager.runtimeProcessesForAgent`). */
+  /** The agent's runtime processes, from the runtime ledger (`RuntimeProcessLedgerService.runtimeProcessesForAgent`). */
   runtimeRoots?: (agentId: string) => readonly ProcRuntimeRoot[];
   /** A new job's memory cap in bytes, null for none; read at each start. Default: `PROC_MEMORY_MAX_DEFAULT_BYTES`. */
   memoryMaxBytes?: () => number | null;
@@ -273,6 +275,11 @@ export interface ProcJobManagerOptions {
   onOwnerStop?: (job: ProcJobRecord) => void;
   /** The jobs changed (a start, an exit, a stop, adoption): called on every ledger write. */
   onChange?: () => void;
+  /**
+   * #154: a job of `agentId` was found exited (its child's exit, an adopted
+   * job gone at the sweep, a stop): once per job, after its record says so.
+   */
+  onJobExited?: (agentId: string) => void;
 }
 
 export interface ProcScopeUnitOps {
@@ -299,6 +306,8 @@ export interface ProcStartInput {
   stableEntryDir: string | null;
   /** The calling launch's runtime id (`claude`, `codex`, ...); null when the launch didn't say. */
   runtime: string | null;
+  /** Task #113: the calling launch's Codex access choice; absent or null is All Access. */
+  codexAccess?: CodexAccess | null;
   /** The calling launch, when it has an id. */
   launchId: string | null;
 }
@@ -325,7 +334,10 @@ export function procJobLogPath(machineDir: string, agentId: string, name: string
 /** Every refusal that leaves the agent no `raft proc` way ends with the one thing it can do instead. */
 const PROC_FALLBACK = "start it with nohup inside your own process group and stop it with kill -- -<pgid>";
 
-export function procRuntimeRestrictedMessage(runtime: string | null): string {
+export function procRuntimeRestrictedMessage(runtime: string | null, codexAccess?: CodexAccess | null): string {
+  if (runtime === "codex" && codexAccess) {
+    return CODEX_ACCESS_PROC_REFUSALS[codexAccess];
+  }
   const named = runtime && /^[a-z0-9-]{1,40}$/.test(runtime) ? `This agent's runtime (${runtime})` : "This agent's runtime";
   return `${named} isn't known to run with full access, and a job would run with more access than the agent has, so this Computer won't start it; ${PROC_FALLBACK}`;
 }
@@ -808,6 +820,19 @@ export class ProcJobManager {
     return false;
   }
 
+  /** #154: whether `agentId` has a job in state "running" (jobs are never restarted: none is ever "about to run"). */
+  hasRunningJobs(agentId: string): boolean {
+    for (const job of this.jobs.values()) if (job.agentId === agentId && job.state === "running") return true;
+    return false;
+  }
+
+  /** Running jobs' roots (the proxy's caller check maps a caller back to its agent). */
+  runningJobRoots(): Array<{ pid: number; startIdentity: string | null; agentId: string }> {
+    return [...this.jobs.values()]
+      .filter((job) => job.state === "running")
+      .map((job) => ({ pid: job.pid, startIdentity: job.startIdentity, agentId: job.agentId }));
+  }
+
   private userSystemdEnabled(): boolean {
     return this.options.userSystemd === undefined ? this.platform === "linux" : this.options.userSystemd !== false;
   }
@@ -1039,6 +1064,11 @@ export class ProcJobManager {
       adopted: job.adopted,
       run_ms: Math.max(0, job.exitedAtMs - job.startedAtMs),
     });
+    try {
+      this.options.onJobExited?.(job.agentId);
+    } catch {
+      // The caller's: never the job manager's problem.
+    }
   }
 
   /** Keep the newest exited records per agent. */
@@ -1120,9 +1150,14 @@ export class ProcJobManager {
         `The Computer can't enter the working directory ${input.cwd}; run the command from a directory it can enter, or pass --cwd`,
       );
     }
-    if (!runtimeRunsWithFullAccess(input.runtime)) {
-      this.trace("daemon.proc.start_refused", { agentId, code: "proc_runtime_restricted", runtime_known: Boolean(input.runtime) }, "error");
-      return failure(403, "proc_runtime_restricted", procRuntimeRestrictedMessage(input.runtime));
+    if (!runtimeRunsWithFullAccess(input.runtime, input.codexAccess)) {
+      this.trace("daemon.proc.start_refused", {
+        agentId,
+        code: "proc_runtime_restricted",
+        runtime_known: Boolean(input.runtime),
+        ...(input.codexAccess ? { codex_access: input.codexAccess } : {}),
+      }, "error");
+      return failure(403, "proc_runtime_restricted", procRuntimeRestrictedMessage(input.runtime, input.codexAccess));
     }
     const scope = await decideJobScope({
       callerPid: input.callerPid,
@@ -1403,6 +1438,8 @@ export interface ProcEndpointRequest {
   /** The serving launch's id and runtime, as the daemon registered them (never the caller's word). */
   launchId: string | null;
   runtime: string | null;
+  /** Task #113: the serving launch's Codex access choice, as the daemon registered it; absent or null is All Access. */
+  codexAccess?: CodexAccess | null;
   method: string;
   pathname: string;
   query: URLSearchParams;
@@ -1465,6 +1502,7 @@ export async function handleProcRequest(manager: ProcJobManager | null, request:
         ...(body.data.callerPid !== undefined ? { callerPid: body.data.callerPid } : {}),
         stableEntryDir: request.stableEntryPath ? path.dirname(request.stableEntryPath) : null,
         runtime: request.runtime,
+        ...(request.codexAccess ? { codexAccess: request.codexAccess } : {}),
         launchId: request.launchId,
       });
       if (!result.ok) return errorResponse(result);

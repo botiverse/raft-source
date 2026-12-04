@@ -1,6 +1,5 @@
 import { fixturePasswordHash } from "../test/integration/credentials";
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { and, eq } from "drizzle-orm";
 import { getDb } from "../db/index";
@@ -74,7 +73,6 @@ afterEach(async () => {
   } else {
     process.env.MOBILE_APP_EMAIL_UNSUBSCRIBE_SECRET = ORIGINAL_UNSUBSCRIBE_SECRET;
   }
-  await closeTestDatabase().catch(() => {});
 });
 
 beforeEach(() => {

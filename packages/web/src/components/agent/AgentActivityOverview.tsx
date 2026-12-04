@@ -20,10 +20,12 @@ import {
   Text,
   TextLink,
   PanelScrollViewport,
+  helperText,
 } from "@botiverse/raft-ui";
 import { MessageIcon } from "@botiverse/ricons";
 import type { Presence } from "@botiverse/raft-ui";
 import { Ellipsis } from "@botiverse/raft-ui/wip";
+import { extractQuoteReplyPreviewText } from "@botiverse/raft-shared";
 import type {
   ActivityActionKind,
   ActivityTurnAppEventsView,
@@ -50,6 +52,7 @@ import { OperatorEventLines } from "./ActivityOperatorEvents";
 import { interleaveOperatorEvents } from "./operatorEventsTimeline";
 import type { MessageId } from "../../i18n/messages";
 import InlineMarkdownPreview from "../markdown/InlineMarkdownPreview";
+import { messageCardFallbackText } from "../../utils/messageCardFallbackText";
 import { ConnectedAppLogo } from "../settings/ConnectedAppLogo";
 import { readHistoryLimitedError } from "../../store/hiddenHistoryStore";
 import { OlderMessageNotice } from "../message/HistoryWindowNotices";
@@ -452,7 +455,7 @@ function SentMessageRow({ messageId }: { messageId: string }) {
       >
         <MessageIcon width={14} height={14} aria-hidden="true" className="mt-0.5 shrink-0 text-foreground-hint" />
         <ListRowBody>
-          <ListRowDescription wrap className="line-clamp-2 text-footnote text-foreground" title={loaded?.content}>
+          <ListRowDescription wrap className="line-clamp-2 text-footnote text-foreground" title={loaded ? extractQuoteReplyPreviewText(messageCardFallbackText(loaded.content)) : undefined}>
             {loaded
               ? <InlineMarkdownPreview markdown={loaded.content} />
               : state.status === "older" ? <OlderMessageNotice surface="agent_activity" testId="activity-overview-sent-older" withIcon={false} />
@@ -874,7 +877,7 @@ export default function AgentActivityOverview({
         className="flex flex-1 flex-col items-center justify-center"
         icon={<History size={36} />}
         title={formatMessage({ id: "activity.overview.empty.title" })}
-        description={formatMessage({ id: machineId ? "activity.overview.empty.upgradeDesc" : "activity.overview.empty.externalDesc" })}
+        description={machineId ? helperText(formatMessage({ id: "activity.overview.empty.upgradeDesc" }), { why: "recovery", about: "activity overview" }) : undefined}
         action={(
           <div className="flex flex-wrap justify-center gap-2">
             {machineId ? (

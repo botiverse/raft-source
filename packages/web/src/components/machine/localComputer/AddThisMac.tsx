@@ -7,7 +7,7 @@
 // connect step. No confirmation: the button starts it.
 import { useCallback, useMemo } from "react";
 import { useIntl } from "react-intl";
-import { Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Step, Steps } from "@botiverse/raft-ui";
+import { Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Step, Steps, helperText } from "@botiverse/raft-ui";
 import type { LocalComputerHost } from "./useLocalComputerHost";
 import { ThisDeviceSetupFlow } from "./AddThisDeviceFlow";
 import { setupForServer, startAddThisComputer, useAddThisComputerStore } from "./addThisComputerStore";
@@ -56,7 +56,7 @@ export function AddThisMac({ host, serverSlug, serverName, onStart, errorText, t
     <Card variant="inset" data-testid={testId} data-phase={phase}>
       <CardHeader>
         <CardTitle>{formatMessage({ id: mac ? "computerHost.thisDevice.empty.titleMac" : "computerHost.thisDevice.empty.titleOther" })}</CardTitle>
-        <CardDescription>{formatMessage({ id: "computerHost.thisDevice.empty.body" })}</CardDescription>
+        <CardDescription>{helperText(formatMessage({ id: "computerHost.thisDevice.empty.body" }), { why: "audience", about: "this computer" })}</CardDescription>
       </CardHeader>
       <CardContent>
         {finished ? (

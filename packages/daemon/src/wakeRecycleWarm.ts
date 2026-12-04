@@ -63,21 +63,30 @@ export function resolveWarmRecycleConfig(
 export type WarmRecycleHost = "legacy" | "oar";
 
 /**
+ * Runtimes temporarily excluded from warm wake recycle (#oar-raft:#58,
+ * #proj-runtime:#92): Antigravity's `invoke_subagent` closes its tool call
+ * before `turn_ended` and OAR currently emits no sub-agent task events for
+ * `antigravity`, so a 2-minute quiet warm stop can kill a live sub-agent.
+ * Cold wake recycle (`WAKE_RECYCLE_ENABLED_RUNTIMES`) is unaffected.
+ */
+export const WARM_RECYCLE_EXCLUDED_RUNTIMES: ReadonlySet<string> = new Set(["antigravity"]);
+
+/**
  * Whether the next start can read this runtime's resume facts on this host,
  * so the stop is answered by a recycle: Claude through its transcript (legacy
  * host); on the OAR host a session whose summary supplies them, by OAR's
- * `contextUsage` declaration for its installation, while `wake_recycle_oar` is
- * on (`summarySuppliesResumeFacts`; `contextUsage` is read only there). Every
- * other session (Built-in, Kimi, Pi on its legacy driver, an installation OAR
- * declares no context size for, such as Qoder's) is never marked.
+ * `contextUsage` declaration for its installation (`summarySuppliesResumeFacts`;
+ * `contextUsage` is read only there), excluding `WARM_RECYCLE_EXCLUDED_RUNTIMES`.
+ * Every other session (Built-in, Kimi, Pi on its legacy driver, an installation
+ * OAR declares no context size for, such as Qoder's) is never marked.
  */
 export function warmRecycleCoversRuntime(
   host: WarmRecycleHost,
   runtime: string,
-  config: Pick<AgentConfig, "wakeRecycleOar">,
   contextUsage?: ContextUsageCapability | null,
 ): boolean {
-  return host === "legacy" ? runtimeSessionTranscriptReadable(runtime) : summarySuppliesResumeFacts(config, runtime, contextUsage);
+  if (WARM_RECYCLE_EXCLUDED_RUNTIMES.has(runtime)) return false;
+  return host === "legacy" ? runtimeSessionTranscriptReadable(runtime) : summarySuppliesResumeFacts(runtime, contextUsage);
 }
 
 /** `quiet`: stopped after the quiet period with no delivery; `ceiling`: stopped at once. */

@@ -1,5 +1,4 @@
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { eq } from "drizzle-orm";
 
@@ -28,10 +27,6 @@ import {
 } from "./systemMessageBornReadRegistry";
 import { withChannelDelivery } from "../test/orchestratorStub";
 
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 function createIoStub() {
   const roomChain = {
@@ -323,6 +318,7 @@ const CHANNEL_BORN_READ_PRODUCERS: readonly RequiresCausalActorProducer[] = [
   "agent.server_role_changed",
   "agent.runtime_action_required",
   "channel.agent_membership",
+  "channel.agent_admin_role",
   "channel.human_membership",
   "channel.rename",
   "channel.announcement",
@@ -501,21 +497,70 @@ test("action-card result reply born-reads the confirming human while the mention
 // `causalActor` is a compile error, not a runtime one.
 // ---------------------------------------------------------------------------
 
+// An agents-only born-read kind (SYSTEM_MESSAGE_AUDIENCE): the human actor
+// gets no fact at all (it is no person's activity), the agent stays unread.
+test("born-read agents-only producer \"agent.server_role_hint\" records no human fact and keeps the agent unread", async ({ db }) => {
+  const { owner, member, agent, channel } = await seedSurface();
+  const system = await broadcastSystemMessage(createIoStub(), agentOrchestratorStub, channel.id, "agents-only hint", {
+    inboxFactPolicy: {
+      mode: "record",
+      producer: "agent.server_role_hint",
+      reason: "paired coverage for the agents-only hint",
+      causalActor: { type: "user", id: owner.id },
+    },
+  });
+  const facts = await getDb().select().from(inboxNotificationFacts).where(eq(inboxNotificationFacts.messageId, system.id));
+  assert.deepEqual(facts.filter((fact) => fact.receiverType === "user"), [], `no human fact (actor ${owner.id}, member ${member.id})`);
+  assert.equal(facts.find((fact) => fact.receiverType === "agent" && fact.receiverId === agent.id)?.unreadEligible, true);
+});
+
+// Worker v1 (docs/contracts/worker-events.md): a Worker's ended record. Its
+// writer stores it counts_unread false with the agent as causal actor, and
+// publishes it with no inbox fact at all: nobody's unread, the agent's own
+// included (design 12.0 item 9). Through the registry's ordinary path
+// (history-only, the flag off: born-read) its actor is born-read as well.
+test("history-only producer \"worker.ended\": its writer leaves no fact for anyone and counts for no one; the registry path born-reads its agent", async ({ db }) => {
+  const { owner, member, agent, channel } = await seedSurface();
+  const { publishWorkerEndedRecord, writeWorkerEndedRecord } = await import("./workerEndedRecord");
+  const plan = { channelId: channel.id, content: `Worker w1 of @${agent.name} finished (ran 5m): done, @${member.name} please look`, agentId: agent.id };
+  const message = await db.transaction((tx) => writeWorkerEndedRecord(tx, plan));
+  await publishWorkerEndedRecord(createIoStub() as never, agentOrchestratorStub, plan, message);
+  assert.deepEqual([message.countsUnread, message.causalActorType, message.causalActorId, message.systemSubtype], [false, "agent", agent.id, "worker.ended"]);
+  assert.deepEqual(await getDb().select().from(inboxNotificationFacts).where(eq(inboxNotificationFacts.messageId, message.id)), [], `no fact (owner ${owner.id}, member ${member.id}, agent ${agent.id})`);
+
+  const viaRegistry = await broadcastSystemMessage(createIoStub(), agentOrchestratorStub, channel.id, "a Worker ended", {
+    inboxFactPolicy: {
+      mode: "record",
+      producer: "worker.ended",
+      reason: "paired born-read coverage for worker.ended",
+      causalActor: { type: "agent", id: agent.id },
+    },
+  });
+  const facts = await getDb().select().from(inboxNotificationFacts).where(eq(inboxNotificationFacts.messageId, viaRegistry.id));
+  assert.ok(!facts.some((fact) => fact.receiverType === "agent" && fact.receiverId === agent.id && fact.unreadEligible), "its own agent is born-read");
+});
+
 // Completeness gate: every registry "born-read" producer must have a paired
 // suppression test in this file. A new born-read producer without coverage
 // fails here (belt to the registry's compile-time forced-declaration).
 // ---------------------------------------------------------------------------
 const COVERED_BORN_READ_PRODUCERS = new Set<ProductionSystemMessageProducer>([
   ...CHANNEL_BORN_READ_PRODUCERS,
+  // Agents-only: no human fact at all (test above the gate).
+  "agent.server_role_hint",
   "task.lifecycle_thread",
   "action_card.result_reply",
   "assistant.delegated_receipt",
   "assistant.stopped_by_admin",
+  "worker.ended",
 ]);
 
-test("every registry born-read producer has paired suppression coverage in this file", () => {
+// A history-only producer is born-read where system_messages_history_only is
+// off (every test here: no allow rule), so it needs the same coverage; the
+// flag-on behaviour is covered in systemMessageHistoryOnly.test.ts.
+test("every registry born-read (and history-only) producer has paired suppression coverage in this file", () => {
   const bornRead = (Object.entries(SYSTEM_MESSAGE_BORN_READ_CLASSIFICATION) as [ProductionSystemMessageProducer, string][])
-    .filter(([, classification]) => classification === "born-read")
+    .filter(([, classification]) => classification === "born-read" || classification === "history-only")
     .map(([producer]) => producer);
   assert.ok(bornRead.length > 0, "expected at least one born-read producer in the registry");
   for (const producer of bornRead) {

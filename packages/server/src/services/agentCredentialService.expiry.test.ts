@@ -1,10 +1,9 @@
 // #wg-rbac:#27 runner credential expiry, at the credential lookup: a key whose
-// `expires_at` has passed is refused as `expired` (not `invalid`) on the HMAC
+// `expires_at` has passed is refused as `expired` (not `unknown`/`revoked`) on the HMAC
 // path and on the argon2 path, from the first lookup after it passes (there is
 // no auth cache to outlive it), and only once the key itself verified and
 // nothing else refuses it. The wake-hint stream's re-check says the same.
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import argon2 from "argon2";
@@ -32,7 +31,6 @@ const HOUR = 60 * 60_000;
 afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
-  await closeTestDatabase();
 });
 
 async function seedRunner() {
@@ -82,7 +80,7 @@ test("HMAC path: an expired key is refused as expired, without argon2; an unexpi
   assert.equal(await findAgentCredentialByApiKey(expired.apiKey), null, "the null-returning lookup refuses it too");
   assert.equal(verify.mock.calls.length, 0, "both took the HMAC path");
   // A key that does not verify says nothing about expiry.
-  assert.deepEqual(await authenticateAgentApiKey(wrongKeySamePrefix(expired.apiKey)), { ok: false, reason: "invalid" });
+  assert.deepEqual(await authenticateAgentApiKey(wrongKeySamePrefix(expired.apiKey)), { ok: false, reason: "unknown" });
 });
 
 test("argon2 path: an expired credential without an HMAC is refused as expired", async ({ db }) => {
@@ -96,7 +94,7 @@ test("argon2 path: an expired credential without an HMAC is refused as expired",
 
   assert.deepEqual(await authenticateAgentApiKey(minted.apiKey), { ok: false, reason: "expired" });
   assert.equal(verify.mock.calls.length, 1, "verified by argon2");
-  assert.deepEqual(await authenticateAgentApiKey(wrongKeySamePrefix(minted.apiKey)), { ok: false, reason: "invalid" });
+  assert.deepEqual(await authenticateAgentApiKey(wrongKeySamePrefix(minted.apiKey)), { ok: false, reason: "unknown" });
 });
 
 test("no cached result outlives expires_at: the same key is refused from the first lookup after it passes", async ({ db }) => {
@@ -120,25 +118,41 @@ test("no cached result outlives expires_at: the same key is refused from the fir
   assert.deepEqual(await authenticateAgentApiKey(minted.apiKey), { ok: false, reason: "expired" });
 });
 
-test("a revoked, expired key is refused as invalid, not expired (revocation is never renewed)", async ({ db }) => {
+test("a revoked, expired key is refused as revoked, not expired (revocation is never renewed)", async ({ db }) => {
   void db;
   vi.stubEnv(AGENT_API_KEY_HMAC_SECRET_ENV, SECRET);
   const { ownerId, agentId, machineId } = await seedRunner();
   const minted = await mintRunner(agentId, machineId, new Date(Date.now() - 1000));
   await revokeAgentCredential({ agentId, credentialId: minted.credentialId, revokedByUserId: ownerId, reason: "test" });
-  assert.deepEqual(await authenticateAgentApiKey(minted.apiKey), { ok: false, reason: "invalid" });
+  const verify = vi.spyOn(argon2, "verify");
+  assert.deepEqual(await authenticateAgentApiKey(minted.apiKey), { ok: false, reason: "revoked" });
+  assert.equal(verify.mock.calls.length, 0, "told revoked by HMAC alone");
+  // Only the exact key learns it was revoked: one character off is unknown.
+  assert.deepEqual(await authenticateAgentApiKey(wrongKeySamePrefix(minted.apiKey)), { ok: false, reason: "unknown" });
   assert.equal(await agentCredentialStreamState(minted.credentialId), "invalid");
 });
 
-test("an expired key whose agent left its Machine, or was deleted, is refused as invalid", async ({ db }) => {
+test("a revoked key without an HMAC reads as unknown: no argon2 runs on revoked rows", async ({ db }) => {
+  void db;
+  const { ownerId, agentId, machineId } = await seedRunner();
+  // Minted while the secret was unset: the row has no HMAC.
+  const minted = await mintRunner(agentId, machineId, null);
+  await revokeAgentCredential({ agentId, credentialId: minted.credentialId, revokedByUserId: ownerId, reason: "test" });
+  vi.stubEnv(AGENT_API_KEY_HMAC_SECRET_ENV, SECRET);
+  const verify = vi.spyOn(argon2, "verify");
+  assert.deepEqual(await authenticateAgentApiKey(minted.apiKey), { ok: false, reason: "unknown" });
+  assert.equal(verify.mock.calls.length, 0);
+});
+
+test("an expired key whose agent left its Machine, or was deleted, is refused as revoked", async ({ db }) => {
   void db;
   vi.stubEnv(AGENT_API_KEY_HMAC_SECRET_ENV, SECRET);
   const { agentId, machineId } = await seedRunner();
   const minted = await mintRunner(agentId, machineId, new Date(Date.now() - 1000));
   await getDb().update(agents).set({ machineId: null }).where(eq(agents.id, agentId));
-  assert.deepEqual(await authenticateAgentApiKey(minted.apiKey), { ok: false, reason: "invalid" });
+  assert.deepEqual(await authenticateAgentApiKey(minted.apiKey), { ok: false, reason: "revoked" });
   await getDb().update(agents).set({ machineId, deletedAt: new Date() }).where(eq(agents.id, agentId));
-  assert.deepEqual(await authenticateAgentApiKey(minted.apiKey), { ok: false, reason: "invalid" });
+  assert.deepEqual(await authenticateAgentApiKey(minted.apiKey), { ok: false, reason: "revoked" });
 });
 
 test("a credential with no expires_at never expires", async ({ db }) => {

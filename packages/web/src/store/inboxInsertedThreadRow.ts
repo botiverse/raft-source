@@ -58,6 +58,8 @@ export type ThreadInsertInput = {
   followed: FollowedThread | undefined;
   parent: KnownParentChannel | undefined;
   viewerId: string | null;
+  /** people_activity_rows_v0 for the reader's server (quietLine.ts peopleActivityRowsOn); absent: off. */
+  peopleActivityRows?: boolean;
 };
 
 /** The row, and the per-row rule's state for it: its last known position, with this reply applied above it. */
@@ -83,13 +85,13 @@ export function buildInsertedThreadRow(input: ThreadInsertInput): InsertedThread
   if (followed.parentInHistory !== true) return { refused: "parent_history" };
   if (!parent || parent.id !== context.parentChannelId || parent.type !== context.parentChannelType || parent.archivedAt) return { refused: "parent_unknown" };
   const own = message.senderType === "user" && !!viewerId && message.senderId === viewerId;
-  // My own reply with mentions may add a mention_action row (as the position rule).
+  // My own reply with mentions: still refused for an unlisted thread (#triage:#645 applies it in place on a listed row; the server produces no mention_action rows, so this guard can go in a follow-up).
   if (own && (message.mentions ?? []).length > 0) return { refused: "own_mentions" };
   if (message.messageType === "system") return { refused: "system" };
   // The loaded messages' projection already set this thread's unread: not the entry's.
   if (live.loaded) return { refused: "loaded" };
   if (!viewerId) return { refused: "unjudged" };
-  const verdict = activityLiveUnread(message as unknown as ActivityUnreadMessage, { type: "user", id: viewerId }, { rowKind: "thread", threadFollowed: true, readOnArrival: !live.counts });
+  const verdict = activityLiveUnread(message as unknown as ActivityUnreadMessage, { type: "user", id: viewerId }, { rowKind: "thread", threadFollowed: true, readOnArrival: !live.counts }, { peopleActivityRows: input.peopleActivityRows === true });
   if (verdict.counts === null || !verdict.moves) return { refused: "unjudged" };
   const base = followed.latestActivitySeq;
   if (!isCanonicalActivitySeq(base)) return { refused: "no_position" };
@@ -168,7 +170,7 @@ export function inboxRowPlaceAt(item: InboxItem): number {
  * older than it (a new reply: the top). Null when it sorts below every
  * loaded row and more rows follow: its place is past the loaded window.
  */
-export function insertedRowIndex(items: readonly InboxItem[], row: ThreadInboxItem, hasMore: boolean): number | null {
+export function insertedRowIndex(items: readonly InboxItem[], row: InboxItem, hasMore: boolean): number | null {
   const at = inboxRowPlaceAt(row);
   if (at === Number.NEGATIVE_INFINITY) return null;
   const index = items.findIndex((other) => inboxRowPlaceAt(other) < at);

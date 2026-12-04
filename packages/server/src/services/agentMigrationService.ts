@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { watchMigrationLanding } from "./agentMigrationLanding";
 import { AssistantCannotUseComputerError, findAccessRevokedMachineIds, lockMachineIfTakesAgents, lockMachineTakingAgents } from "./computerAgents";
 import { recordIntegrationAuditEvent, serverAuditContextMetadata } from "./integrationAuditService";
 import { revokeRunnerCredentialsOffMachine } from "./agentCredentialService";
@@ -35,6 +36,8 @@ import {
   type AgentMigrationTransferProgress,
   type AgentMigrationTransferSummary,
   type AgentMigrationUpdatedPayload,
+  type AgentMigrationLeaveOutRecord,
+  type AgentMigrationUserIgnoreAdditions,
   type ServerRole,
   type ServerToMachineMessage,
 } from "@botiverse/raft-shared";
@@ -52,6 +55,7 @@ import {
   channels,
   machines,
   raftbenchServiceAgents,
+  users,
 } from "../db/schema";
 import { createAgentLifecycleEvent, type AgentLifecycleEvent } from "./agentLifecycleEvents";
 import { bumpAgentConfigRevision } from "./agentConfigRevision";
@@ -228,6 +232,12 @@ interface BeginAgentMigrationBaseInput {
    * unique index idx_agent_migrations_retry_of keeps it to one retry.
    */
   agentRetry?: { retryOfMigrationId: string; triggeredByAgentId: string };
+  /**
+   * Paths the starter chose to leave out (the start route checked them with
+   * readAgentMigrationLeaveOut and the source's AGENT_MIGRATION_SOURCE_USER_IGNORE_CAPABILITY).
+   * Stored on the row; every source lease carries them (sourceLeaseUserIgnoreAdditions).
+   */
+  leaveOut?: AgentMigrationLeaveOutRecord;
 }
 
 export type BeginAgentMigrationInput = BeginAgentMigrationBaseInput & (
@@ -1926,6 +1936,7 @@ async function insertAgentMigration(
         initiatedByUserId: input.initiatedByUserId ?? null,
         retryOfMigrationId: input.agentRetry?.retryOfMigrationId ?? null,
         triggeredByAgentId: input.agentRetry?.triggeredByAgentId ?? null,
+        userIgnoreAdditions: input.leaveOut ?? null,
         prepDeadlineAt: deadlines.prepDeadlineAt,
         transferDeadlineAt: deadlines.transferDeadlineAt,
         arrivalDeadlineAt: deadlines.arrivalDeadlineAt,
@@ -2014,6 +2025,29 @@ export function sourceDrainUntil(migration: Pick<AgentMigrationRow, "prepDeadlin
   if (migration.sourceQuiescedAt) return null;
   const untilMs = migration.prepDeadlineAt.getTime() - DEFAULT_PREP_DEADLINE_MS;
   return untilMs > migration.createdAt.getTime() ? new Date(untilMs) : null;
+}
+
+/**
+ * The `userIgnoreAdditions` of a migration's source lease: the paths its
+ * starter chose to leave out, with the starter's name as it reads now (the
+ * comment line the source writes above them). Null when none were chosen.
+ * Every source lease send (start, re-provision, reconnect) adds it
+ * (AgentOrchestrator.sendAgentMigrationTransportLease); the source counts
+ * lines its file already has as already present.
+ */
+export async function sourceLeaseUserIgnoreAdditions(migrationId: string): Promise<AgentMigrationUserIgnoreAdditions | null> {
+  const [row] = await getDb()
+    .select({ leaveOut: agentMigrations.userIgnoreAdditions, name: users.name, displayName: users.displayName })
+    .from(agentMigrations)
+    .leftJoin(users, eq(users.id, agentMigrations.initiatedByUserId))
+    .where(eq(agentMigrations.id, migrationId))
+    .limit(1);
+  if (!row?.leaveOut || row.leaveOut.paths.length === 0) return null;
+  return {
+    paths: row.leaveOut.paths,
+    addedBy: row.displayName?.trim() || row.name || "",
+    addedAt: row.leaveOut.addedAt,
+  };
 }
 
 function buildTransportLeaseDelivery(input: {
@@ -3040,6 +3074,11 @@ export async function markAgentMigrationTargetImportArrived(input: {
   });
 }
 
+/** Arrived (the agent is already on the target), then auto-start retries ran out. Only a later start can finish it. */
+export function isAutoStartFailedAfterArrival(row: Pick<AgentMigrationRow, "state" | "failureReason" | "arrivedAt">): boolean {
+  return row.state === "failed" && row.failureReason === "auto_start_failed" && row.arrivedAt !== null;
+}
+
 export async function completeAgentMigrationAutoStart(input: {
   migrationId: string;
   agentId: string;
@@ -3047,10 +3086,13 @@ export async function completeAgentMigrationAutoStart(input: {
   remediationLeaseId?: string | null;
   now?: Date;
   actorFence?: AgentMigrationActorFence;
+  /** An explicit start on the target also settles a row whose auto-start retries ran out (see isAutoStartFailedAfterArrival). */
+  settleFailedAutoStart?: boolean;
 }, receiptHooks: AgentMigrationReceiptEnqueueHooks = {}): Promise<AgentMigrationRow> {
   const db = getDb();
   const now = input.now ?? currentDate();
-  return await db.transaction(async (tx) => {
+  let transitioned = false;
+  const result = await db.transaction(async (tx) => {
     if (input.actorFence) await lockAgentMigrationActorAuthority(tx, input.agentId, input.actorFence);
     const [row] = await tx.select().from(agentMigrations).where(eq(agentMigrations.id, input.migrationId)).limit(1);
     if (!row || row.agentId !== input.agentId || row.targetMachineId !== input.targetMachineId) {
@@ -3059,8 +3101,23 @@ export async function completeAgentMigrationAutoStart(input: {
     // Completion means the agent runs on the target. Source cleanup is tracked
     // separately (source_workspace_archive_*) and retried in the background.
     if (row.state === "completed" && await isAgentHeldByTarget(tx, row)) return row;
-    if (row.state !== "starting") throw new Error("MIGRATION_NOT_STARTING");
+    // Auto-start retries end in failed/auto_start_failed, but the agent already moved at arrival. A later start on the
+    // target finishes the move, so settle the row; the failure stage/code stay on it as a note.
+    const settlesFailedAutoStart = Boolean(input.settleFailedAutoStart)
+      && isAutoStartFailedAfterArrival(row)
+      && !input.remediationLeaseId;
+    if (row.state !== "starting" && !settlesFailedAutoStart) throw new Error("MIGRATION_NOT_STARTING");
     if (!await isAgentHeldByTarget(tx, row)) throw new Error("MIGRATION_SOURCE_MACHINE_MISMATCH");
+    if (settlesFailedAutoStart) {
+      // A failed row is outside the one-active-migration index: settle it only while it is still the agent's newest
+      // migration by creation (a later source-archive write can make an older row look latest by updated_at).
+      const [newest] = await tx.select({ id: agentMigrations.id })
+        .from(agentMigrations)
+        .where(eq(agentMigrations.agentId, row.agentId))
+        .orderBy(desc(agentMigrations.createdAt), desc(agentMigrations.id))
+        .limit(1);
+      if (newest?.id !== row.id) throw new Error("MIGRATION_SUPERSEDED");
+    }
 
     if (input.remediationLeaseId) {
       const ownsLiveLease =
@@ -3086,7 +3143,9 @@ export async function completeAgentMigrationAutoStart(input: {
       .where(and(
         eq(agentMigrations.id, row.id),
         eq(agentMigrations.revision, row.revision),
-        eq(agentMigrations.state, "starting"),
+        settlesFailedAutoStart
+          ? and(eq(agentMigrations.state, "failed"), eq(agentMigrations.failureReason, "auto_start_failed"))
+          : eq(agentMigrations.state, "starting"),
         ...(input.remediationLeaseId
           ? [
               eq(agentMigrations.autoStartRemediationLeaseId, input.remediationLeaseId),
@@ -3097,8 +3156,12 @@ export async function completeAgentMigrationAutoStart(input: {
       .returning();
     if (!updated) throw new Error("MIGRATION_CONCURRENT_UPDATE");
     await enqueueAgentMigrationCompletedReceipt(tx, updated, now, receiptHooks);
+    transitioned = true;
     return updated;
   });
+  // #proj-raft-computer:#135: watched until its first completed turn on the target (agentMigrationLanding.ts).
+  if (transitioned) await watchMigrationLanding(result, now.getTime());
+  return result;
 }
 
 export async function recordAgentMigrationAutoStartFailure(input: {
@@ -3488,6 +3551,59 @@ export async function requestAgentMigrationCancellation(input: {
     if (!updated) throw new Error("MIGRATION_CONCURRENT_UPDATE");
     await enqueueAgentMigrationCanceledReceipt(tx, updated, now);
     return { migration: updated, disposition, dispatch: "required" };
+  });
+}
+
+/**
+ * The profile shows an ended move between computers that failed until someone
+ * closes it. Only a terminal failed/aborted Computer-target row without a
+ * cancel needing attention can be closed (the web's endedComputerMigration
+ * "failed"); moves to the cloud keep their own view.
+ */
+export function isAgentMigrationNoticeDismissible(row: AgentMigrationRow): boolean {
+  return (row.state === "failed" || row.state === "aborted")
+    && isComputerTargetMigration(row)
+    && !row.cancelNeedsAttentionAt;
+}
+
+/**
+ * Close the agent's latest migration card (POST /api/agents/:id/migration/dismiss).
+ * Guarded like a cancel: the ref must still be the agent's latest migration
+ * (MIGRATION_SUPERSEDED otherwise, so a stale click cannot hide a newer row) and
+ * the revision the person saw must be current (MIGRATION_REVISION_STALE). A row
+ * already closed is returned unchanged. Writes only notice_dismissed_at and the
+ * revision; updatedAt stays the time the migration last changed.
+ */
+export async function dismissAgentMigrationNotice(input: {
+  agentId: string;
+  migrationRef: string;
+  expectedRevision: number;
+  now?: Date;
+  actorFence?: AgentMigrationActorFence;
+}): Promise<{ migration: AgentMigrationRow; changed: boolean }> {
+  const db = getDb();
+  const now = input.now ?? currentDate();
+  return await db.transaction(async (tx) => {
+    // The fence locks the agent row, which every migration start also takes,
+    // so no newer migration can appear between the latest read and the write.
+    if (input.actorFence) await lockAgentMigrationActorAuthority(tx, input.agentId, input.actorFence);
+    const latest = await getLatestAgentMigration(input.agentId, tx, now);
+    if (!latest || latest.supportRef !== input.migrationRef) throw new Error("MIGRATION_SUPERSEDED");
+    const [row] = await tx.select()
+      .from(agentMigrations)
+      .where(eq(agentMigrations.id, latest.id))
+      .for("update")
+      .limit(1);
+    if (!row) throw new Error("MIGRATION_SUPERSEDED");
+    if (row.noticeDismissedAt) return { migration: row, changed: false };
+    if (!isAgentMigrationNoticeDismissible(row)) throw new Error("MIGRATION_NOT_DISMISSIBLE");
+    if (row.revision !== input.expectedRevision) throw new Error("MIGRATION_REVISION_STALE");
+    const [updated] = await tx.update(agentMigrations)
+      .set({ noticeDismissedAt: now, revision: row.revision + 1 })
+      .where(and(eq(agentMigrations.id, row.id), eq(agentMigrations.revision, input.expectedRevision)))
+      .returning();
+    if (!updated) throw new Error("MIGRATION_CONCURRENT_UPDATE");
+    return { migration: updated, changed: true };
   });
 }
 

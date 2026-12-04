@@ -1,5 +1,4 @@
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
@@ -30,10 +29,6 @@ import { createAgent } from "./agentService";
 import { registerMachine } from "./machineService";
 import { createServer } from "./serverService";
 
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 test("real Server authority refuses an early Computer request, then commits before one mint/wake", async ({ db }) => {
 

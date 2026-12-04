@@ -1,5 +1,4 @@
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { eq } from "drizzle-orm";
 import { getDb } from "../db/index";
@@ -22,7 +21,6 @@ import { withChannelDelivery } from "../test/orchestratorStub";
 afterEach(async () => {
   __resetMessageServiceDepsForTests();
   await drainSenderReadReceiptsForTests();
-  await closeTestDatabase();
 });
 
 function createIo() {

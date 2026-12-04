@@ -52,7 +52,8 @@ export type UpgradeGate = (typeof UPGRADE_GATES)[number];
  * person's action in the web app) or `plan_downgraded` (a state people see
  * after a downgrade); those stay with the web's upgrade dialog only (Tenny).
  * The external channel gates are here since the external channel rules apply
- * to every server (external_channels_v1 on since 2026-11-18). The four
+ * to every server (since 2026-11-18; the external_channels_v1 flag is
+ * retired). The four
  * `joint_channel_*` gates stay accepted, so a CLI with an older bundled schema
  * is not refused, but the manual no longer lists them and their card says what
  * the external channel gates say (Tenny, Warden, #proj-commercial:#28).

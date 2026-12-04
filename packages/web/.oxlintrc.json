@@ -45,6 +45,18 @@
     // the rule "off" in recommended.json until its apps have moved; slock has.
     "raft-ui/no-raw-z-index": "error",
 
+    // raft-ui 0.103.0 adds raft-ui/no-muted-text to recommended.json as an
+    // error: grey text is helper text, a HelperText in an explanation slot
+    // (https://raft-design.botiverse.build/content/writing/#helper-text).
+    // slock had about 1,300 hand-written muted/hint text colours when it
+    // upgraded, too many for the upgrade PR, so the rule is off here and
+    // scripts/check-muted-text-debt.ts (chained into `lint`) holds them to
+    // scripts/muted-text-debt-baseline.json: the colours the rule would report,
+    // the `// raft-ui: muted` escapes and `as never`/`as any` casts on
+    // explanation-slot children may only go down. Turn this to "error" once
+    // the baseline is empty.
+    "raft-ui/no-muted-text": "off",
+
     // Task #709 (Artea): no new function/object/array identities as JSX props
     // on components (native DOM elements are exempt), and complete hook deps.
     // No inline disables: hoist, memoise, or split into a child component.

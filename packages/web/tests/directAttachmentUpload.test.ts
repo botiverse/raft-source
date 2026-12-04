@@ -10,6 +10,7 @@ import {
   AttachmentUploadTimeoutError,
   cancelAttachmentUploadSession,
   uploadAttachmentFile,
+  uploadTransferClock,
 } from "../src/utils/directAttachmentUpload";
 import { __setUploadFallbackEmitterForTest } from "../src/utils/attachmentUploadFallbackTrace";
 import {
@@ -21,6 +22,7 @@ import {
 } from "../src/utils/directPutFailureTrace";
 import type {
   AttachmentUploadApi,
+  UploadPhaseTimings,
 } from "../src/utils/directAttachmentUpload";
 
 type ApiCall = Readonly<{ method: string; url: string; body?: unknown }>;
@@ -1164,4 +1166,224 @@ test("by default the shared upload leaves files outside the resize rule unchange
   });
   assert.deepEqual(prepared, ["not_eligible"]);
   assert.equal(legacyFiles[0], original);
+});
+
+test("a direct upload records where its time went: preparing, sending the body, waiting for the store (#triage:#560)", async () => {
+  vi.useFakeTimers({ now: 1_000_000 });
+  try {
+    const { api } = makeApi({ capabilities, create: [created], complete: [completed] });
+    const timings: UploadPhaseTimings = {};
+    await uploadAttachmentFile({
+      api,
+      file: fileOf(8),
+      channelId: "channel-1",
+      clientRequestId: "request-timing",
+      legacyUpload: async () => "must-not-run",
+      timings,
+      prepareFile: async (file) => {
+        vi.setSystemTime(Date.now() + 40);
+        return { file, outcome: "not_eligible", originalBytes: file.size };
+      },
+      requestImpl: async (config) => {
+        vi.setSystemTime(Date.now() + 700);
+        config.onUploadProgress?.({ loaded: 4, total: 8 } as never);
+        vi.setSystemTime(Date.now() + 800);
+        config.onUploadProgress?.({ loaded: 8, total: 8 } as never);
+        vi.setSystemTime(Date.now() + 250);
+        return { status: 200 };
+      },
+    });
+    assert.deepEqual(timings, { prepareMs: 40, controlMs: 0, requestBodyMs: 1_500, responseWaitMs: 250 });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+/** Wraps an api so each call takes `costs[label]` ms of (fake) system time, answered or not. */
+function slowApi(api: AttachmentUploadApi, costs: Readonly<Record<"capability" | "create" | "complete" | "status", number>>) {
+  const spend = (label: keyof typeof costs) => vi.setSystemTime(Date.now() + costs[label]);
+  const timed: AttachmentUploadApi = {
+    async get(url, config) {
+      spend(url === "/attachments/upload-capabilities" ? "capability" : "status");
+      return api.get(url, config);
+    },
+    async post(url, body, config) {
+      spend(url.endsWith("/complete") ? "complete" : "create");
+      return api.post(url, body, config);
+    },
+    delete: (url) => api.delete(url),
+  };
+  return timed;
+}
+
+describe("control_ms: time in the upload's control calls", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ now: 5_000_000 });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  test("on legacy it is the capability probe alone", async () => {
+    const { api } = makeApi({ capabilities });
+    const timings: UploadPhaseTimings = {};
+    await uploadAttachmentFile({
+      api: slowApi(api, { capability: 90, create: 0, complete: 0, status: 0 }),
+      file: fileOf(3),
+      channelId: "channel-1",
+      clientRequestId: "request-control-legacy",
+      timings,
+      prepareFile: async (file) => {
+        vi.setSystemTime(Date.now() + 15);
+        return { file, outcome: "not_eligible", originalBytes: file.size };
+      },
+      legacyUpload: async () => {
+        vi.setSystemTime(Date.now() + 2_000);
+        return "legacy-attachment";
+      },
+    });
+    assert.equal(timings.controlMs, 90);
+    assert.equal(timings.prepareMs, 15);
+  });
+
+  test("on direct it sums the first attempt of capability, create and complete; a complete retry and its back-off are left out", async () => {
+    const { api } = makeApi({
+      capabilities,
+      create: [created],
+      complete: [
+        responseError(409, { code: "UPLOAD_VERIFICATION_IN_PROGRESS", message: "verifying", retryable: true, retryAfterMs: 400 }),
+        completed,
+      ],
+    });
+    const timings: UploadPhaseTimings = {};
+    const slept: number[] = [];
+    await uploadAttachmentFile({
+      api: slowApi(api, { capability: 30, create: 60, complete: 110, status: 0 }),
+      file: fileOf(8),
+      channelId: "channel-1",
+      clientRequestId: "request-control-direct",
+      timings,
+      legacyUpload: async () => "must-not-run",
+      sleep: async (ms) => {
+        slept.push(ms);
+        vi.setSystemTime(Date.now() + ms);
+      },
+      requestImpl: async (config) => {
+        vi.setSystemTime(Date.now() + 1_000);
+        config.onUploadProgress?.({ loaded: 8, total: 8 } as never);
+        return { status: 200 };
+      },
+    });
+    assert.deepEqual(slept, [400]);
+    assert.equal(timings.controlMs, 30 + 60 + 110);
+    assert.equal(timings.requestBodyMs, 1_000);
+  });
+
+  test("recovering a previous session is left out: status and its completes are not control time", async () => {
+    const notFound = () => responseError(404, { code: "UPLOAD_OBJECT_NOT_FOUND", message: "missing", retryable: true });
+    const { api, calls } = makeApi({
+      capabilities,
+      status: [{ uploadId: "upload-0", state: "pending" }],
+      create: [created],
+      // Recovery's complete tries three times and finds nothing; then the new session completes.
+      complete: [notFound(), notFound(), notFound(), completed],
+    });
+    const timings: UploadPhaseTimings = {};
+    await uploadAttachmentFile({
+      api: slowApi(api, { capability: 30, create: 60, complete: 110, status: 500 }),
+      file: fileOf(8),
+      channelId: "channel-1",
+      clientRequestId: "request-control-recovery",
+      previousSession: { uploadId: "upload-0" },
+      timings,
+      legacyUpload: async () => "must-not-run",
+      sleep: async (ms) => {
+        vi.setSystemTime(Date.now() + ms);
+      },
+      requestImpl: async () => ({ status: 200 }),
+    });
+    assert.equal(calls.filter((call) => call.method === "GET" && call.url.includes("upload-0")).length, 1);
+    assert.equal(calls.filter((call) => call.url.endsWith("/complete")).length, 4);
+    assert.equal(timings.controlMs, 30 + 60 + 110);
+  });
+
+  test("a failed capability probe falls back to legacy and counts the probe's time", async () => {
+    __setUploadFallbackEmitterForTest(() => undefined);
+    try {
+      const { api } = makeApi({ capabilities: responseError(500, { code: "INTERNAL", message: "boom" }) });
+      const timings: UploadPhaseTimings = {};
+      const attachmentId = await uploadAttachmentFile({
+        api: slowApi(api, { capability: 45, create: 0, complete: 0, status: 0 }),
+        file: fileOf(8),
+        channelId: "channel-1",
+        clientRequestId: "request-control-capability-fails",
+        timings,
+        legacyUpload: async () => {
+          vi.setSystemTime(Date.now() + 1_000);
+          return "legacy-attachment";
+        },
+      });
+      assert.equal(attachmentId, "legacy-attachment");
+      assert.equal(timings.controlMs, 45);
+    } finally {
+      __setUploadFallbackEmitterForTest(null);
+    }
+  });
+
+  test("a failed control call still counts the time it took", async () => {
+    const { api } = makeApi({
+      capabilities,
+      create: [responseError(500, { code: "INTERNAL", message: "boom" })],
+    });
+    const timings: UploadPhaseTimings = {};
+    await assert.rejects(uploadAttachmentFile({
+      api: slowApi(api, { capability: 25, create: 70, complete: 0, status: 0 }),
+      file: fileOf(8),
+      channelId: "channel-1",
+      clientRequestId: "request-control-create-fails",
+      timings,
+      legacyUpload: async () => "must-not-run",
+    }));
+    assert.equal(timings.controlMs, 95);
+  });
+
+  test("an upload that ends while preparing reaches no control call", async () => {
+    const { api, calls } = makeApi({ capabilities });
+    const controller = new AbortController();
+    const timings: UploadPhaseTimings = {};
+    await assert.rejects(uploadAttachmentFile({
+      api,
+      file: fileOf(8),
+      channelId: "channel-1",
+      clientRequestId: "request-control-prepare-cancelled",
+      signal: controller.signal,
+      timings,
+      prepareFile: async (file) => {
+        vi.setSystemTime(Date.now() + 50);
+        controller.abort();
+        return { file, outcome: "not_eligible", originalBytes: file.size };
+      },
+      legacyUpload: async () => "must-not-run",
+    }));
+    assert.deepEqual(calls, []);
+    assert.deepEqual(timings, { prepareMs: 50 });
+  });
+});
+
+test("the transfer clock starts over per attempt and leaves out a phase the attempt never reached", () => {
+  let now = 0;
+  const timings: UploadPhaseTimings = { prepareMs: 5, requestBodyMs: 900, responseWaitMs: 100 };
+  const lost = uploadTransferClock(timings, () => now);
+  assert.deepEqual(timings, { prepareMs: 5 });
+  now = 300;
+  lost.answered();
+  assert.deepEqual(timings, { prepareMs: 5 }, "an answer without a last byte is not a response wait");
+  const retry = uploadTransferClock(timings, () => now);
+  now = 500;
+  retry.bodySent();
+  now = 650;
+  retry.bodySent();
+  now = 700;
+  retry.answered();
+  assert.deepEqual(timings, { prepareMs: 5, requestBodyMs: 200, responseWaitMs: 200 });
 });

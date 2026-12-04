@@ -1,3 +1,5 @@
+import { raftOneLineValue } from "./agentText/attachedFramesWrite";
+
 const PRODUCER_FACT_TEXT_RE = /\bproducerFactId=([A-Za-z0-9_:/-]+)/g;
 const TEXT_LINEAGE_RE = /(?:\s*\[producerFactId=[^\]]+\]|\n?Lineage: producerFactId=[^\n]+\.?)/g;
 const PRODUCER_FACT_TEXT_LABEL = "producerFactId";
@@ -60,8 +62,14 @@ export function stripSurfaceProducerFactLineage<T>(surface: T): T {
   return surface;
 }
 
+/**
+ * The id as a line prints it. One that holds a line break prints `?`
+ * (raftOneLineValue): the bracket and the `Lineage:` line are Raft's own, and
+ * the rest of such an id would start a line of its own.
+ */
 function normalizeProducerFactId(producerFactId: string | null | undefined): string {
-  return typeof producerFactId === "string" ? producerFactId.trim() : "";
+  const id = typeof producerFactId === "string" ? producerFactId.trim() : "";
+  return id ? raftOneLineValue(id) : "";
 }
 
 function collectProducerFactIds(surface: unknown, ids: Set<string>, seen: Set<unknown>): void {

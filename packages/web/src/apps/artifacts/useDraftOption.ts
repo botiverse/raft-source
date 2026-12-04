@@ -1,7 +1,7 @@
 import { useCallback, useMemo } from "react";
 import { useIntl } from "react-intl";
 import { ARTIFACT_DRAFT_MAX_PER_ARTIFACT } from "@botiverse/raft-shared";
-import type { ArtifactComment, ArtifactCommentPart, ObjectFileId } from "@botiverse/raft-shared";
+import type { ArtifactComment, ArtifactCommentPart, ArtifactCommentPlace, ObjectFileId } from "@botiverse/raft-shared";
 
 import type { ArtifactCommentBoxDraftOption } from "./ArtifactCommentBox";
 import type { ArtifactCommentTarget } from "./ArtifactCommentsContext";
@@ -30,10 +30,13 @@ export function useDraftOption(onSave: ((body: ArtifactCommentPart[], images: Ob
   } : null), [offered, onSave, draftCount, full, submitting, formatMessage]);
 }
 
-/** Save Draft at a place the box knows (a file's lines or rows, a page's place, the whole Artifact). */
-export function useDraftOptionAt(target: ArtifactCommentTarget): ArtifactCommentBoxDraftOption | null {
+/**
+ * Save Draft at a place the box knows (a file's lines or rows, a page's place, the whole Artifact), with where in the
+ * page the reader was (`pagePlace`, Porthole P155) when the box knows it, read as it is saved.
+ */
+export function useDraftOptionAt(target: ArtifactCommentTarget, pagePlace?: () => ArtifactCommentPlace | null): ArtifactCommentBoxDraftOption | null {
   const addDraftAt = useArtifactReview()?.addDraftAt;
-  const onSave = useCallback((body: ArtifactCommentPart[], images: ObjectFileId[]) => addDraftAt!(target, body, images), [addDraftAt, target]);
+  const onSave = useCallback((body: ArtifactCommentPart[], images: ObjectFileId[]) => addDraftAt!(target, body, images, pagePlace?.() ?? null), [addDraftAt, target, pagePlace]);
   return useDraftOption(addDraftAt ? onSave : null);
 }
 

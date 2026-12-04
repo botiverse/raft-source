@@ -28,6 +28,8 @@ export type AgentVoiceCallee = { id: string; name: string; avatarUrl: string | n
 export type AgentVoiceCaption = { id: string; mine: boolean; text: string; final: boolean };
 
 export type AgentVoiceCall = {
+  /** Server-minted call id once placed; used for post-call feedback (#wg-call:#6). */
+  callId?: AgentVoiceCallId | null;
   agent: AgentVoiceCallee;
   serverId: string;
   phase: AgentVoiceCallPhase;
@@ -196,7 +198,7 @@ export const useAgentVoiceCallStore = create<AgentVoiceCallState>((set, get) => 
       finish(s, { problem: "failed" }); // not a grant the browser can join with
       return;
     }
-    update(s, { phase: "connecting" });
+    update(s, { phase: "connecting", callId });
     try {
       const { joinRoom } = await import("@holtjs/live-client");
       const room = await joinRoom({
@@ -289,6 +291,7 @@ export const useAgentVoiceCallStore = create<AgentVoiceCallState>((set, get) => 
       session = s;
       set({
         call: {
+          callId: null,
           agent,
           serverId,
           phase: "starting",

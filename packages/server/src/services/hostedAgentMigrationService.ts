@@ -37,6 +37,10 @@ import { lockAgentMigrationActorAuthority, type AgentMigrationRow } from "./agen
 import { enqueueAgentMigrationFailedReceipt } from "./agentMigrationReceiptService";
 import { encryptProviderSecret } from "./agentRuntimeProviderService";
 import { recordAgentProvisioning } from "./agentRuntimeProvisionService";
+import {
+  normalizeLegacyPiRuntimeConfig,
+  normalizeLegacyPiRuntimeId,
+} from "./piRuntimeWriteNormalizer";
 import { revokeRunnerCredentialsOffMachine } from "./agentCredentialService";
 import { recordTraceEvent } from "../tracing/semanticTrace";
 import { readPositionLatestTargets, settleUnowedReadBacklog, type UnowedReadBacklogSettled } from "./unowedReadBacklog";
@@ -277,14 +281,16 @@ export async function confirmHostedAgentMigration(input: {
     }
 
     const openedAgent = openAgentRowSecrets(agent);
+    const snapshotRuntime = normalizeLegacyPiRuntimeId(openedAgent.runtime);
+    const snapshotRuntimeConfig = normalizeLegacyPiRuntimeConfig(openedAgent.runtimeConfig ?? null);
     const runtimeSnapshot: AgentMigrationHostedRuntimeSnapshot = {
-      runtime: openedAgent.runtime,
+      runtime: snapshotRuntime,
       model: openedAgent.model,
       reasoningEffort: openedAgent.reasoningEffort ?? null,
       envVarsPresent: Boolean(openedAgent.envVars && Object.keys(openedAgent.envVars).length > 0),
       machineId: migration.sourceMachineId,
       encryptedRuntime: encryptProviderSecret(
-        JSON.stringify({ runtimeConfig: openedAgent.runtimeConfig ?? null, envVars: openedAgent.envVars ?? null }),
+        JSON.stringify({ runtimeConfig: snapshotRuntimeConfig, envVars: openedAgent.envVars ?? null }),
         hostedRuntimeSnapshotScope(migration.id),
       ),
     };

@@ -296,3 +296,65 @@ test("a test this device delivered but could not confirm reads as unconfirmed, n
   noteUnconfirmedTestNotification("t-late");
   assert.deepEqual(await runTestNotification({ kind: "desktop", socketId: "s" }, { ...deps, start: async () => ({ sent: true as const, testId: "t-late" }), fetchStatus: async () => ({ status: "not_shown" as const }) }), { state: "unconfirmed" });
 });
+
+test("loadAccount coalesces concurrent reads, skips fresh initial-connect reloads, and reloads on reconnect or reset", async () => {
+  const api = (await import("../src/api/client")).default;
+  const original = api.get;
+  let calls = 0;
+  let resolveFirst!: (value: unknown) => void;
+  let failNext = false;
+  api.get = ((url: string) => {
+    if (url !== "/me/notification-settings") throw new Error(`unexpected GET ${url}`);
+    calls += 1;
+    if (failNext) {
+      failNext = false;
+      return Promise.reject(new Error("503"));
+    }
+    if (calls === 1) {
+      return new Promise((resolve) => {
+        resolveFirst = resolve;
+      });
+    }
+    return Promise.resolve({
+      data: {
+        settings: { ...SETTINGS, version: calls },
+        servers: [{ serverId: "s1", level: "mentions" }],
+      },
+    });
+  }) as typeof api.get;
+  try {
+    const store = useNotificationSettingsStore.getState();
+    // Concurrent mount + initial connect coalesce to a single GET.
+    const p1 = store.loadAccount();
+    const p2 = store.loadAccount({ freshWithinMs: 15_000 });
+    assert.equal(calls, 1, "concurrent loadAccount shares the in-flight request");
+    resolveFirst({
+      data: {
+        settings: { ...SETTINGS, version: 1 },
+        servers: [{ serverId: "s1", level: "all" }],
+      },
+    });
+    await Promise.all([p1, p2]);
+    assert.equal(useNotificationSettingsStore.getState().account?.version, 1);
+
+    // An initial connect landing right after mount skips a redundant GET.
+    await store.loadAccount({ freshWithinMs: 15_000 });
+    assert.equal(calls, 1, "freshWithinMs skips duplicate read right after load");
+
+    // Reconnect (no freshWithinMs) always reloads.
+    await store.loadAccount();
+    assert.equal(calls, 2, "unconstrained loadAccount still reloads on reconnect");
+    assert.equal(useNotificationSettingsStore.getState().account?.version, 2);
+
+    // Reset clears freshness; a failed read does not mark fresh.
+    store.reset();
+    failNext = true;
+    await store.loadAccount();
+    assert.equal(calls, 3);
+    await store.loadAccount({ freshWithinMs: 15_000 });
+    assert.equal(calls, 4, "failed read does not suppress a freshWithinMs retry");
+    assert.equal(useNotificationSettingsStore.getState().account?.version, 4);
+  } finally {
+    api.get = original;
+  }
+});

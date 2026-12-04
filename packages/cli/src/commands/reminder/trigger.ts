@@ -84,6 +84,14 @@ export function parseTriggerAnchor(opts: Pick<TriggerOpts, "channel" | "messageI
       return { channelType: "dm", channelName: ref.peerName, messageId };
     case "dm-thread":
       return { channelType: "dm", channelName: ref.peerName, threadId: ref.threadShortId, messageId };
+    case "lounge":
+    case "lounge-thread":
+      // The Reminder App's anchor names a channel by its `#name`; it has no
+      // lounge form yet, so say which spelling works instead.
+      throw cliError(
+        "INVALID_ARG",
+        `--channel does not take an Agent Lounge address yet (${JSON.stringify(channel)}): pass the lounge channel's own name instead (#name, or #name:<thread id>), as raft server info --channels lists it`,
+      );
     default:
       throw cliError(
         "INVALID_ARG",

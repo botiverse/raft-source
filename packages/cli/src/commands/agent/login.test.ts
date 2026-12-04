@@ -185,9 +185,9 @@ test("non-TTY login explains input before waiting and rejects empty input withou
     assert.equal(stdout.join(""), "");
     input.end(ending);
     await rejected;
-    assert.match(stderr.join(""), /AGENT_TOKEN_REQUIRED/);
+    assert.doesNotMatch(stderr.join(""), /^Code:/m);
     assert.match(stderr.join(""), /No agent token was received on stdin/);
-    assert.doesNotMatch(stderr.join(""), /CREDENTIAL_CHECK_FAILED|INVALID_AGENT_TOKEN/);
+    assert.doesNotMatch(stderr.join(""), /Could not verify the token|did not accept the token|valid agent token/);
     await assert.rejects(readFile(path.join(profileDir, "credential.json")), { code: "ENOENT" });
   }
 });
@@ -241,7 +241,17 @@ for (const scenario of ["revoked", "wrong-agent", "malformed", "server-error", "
     else await assert.rejects(readFile(file), { code: "ENOENT" });
     assert.deepEqual(requests, scenario === "existing-mismatch" ? [] : ["GET /internal/agent-api/"]);
     assert.doesNotMatch([...stdout, ...stderr].join(""), /sk_agent_|device\/authorize/);
-    assert.match(stderr.join(""), /INVALID_AGENT_TOKEN|AGENT_IDENTITY_MISMATCH|CREDENTIAL_CHECK_FAILED|PROFILE_ALREADY_EXISTS/);
+    // Each refusal is its sentence; none carries a code.
+    assert.match(stderr.join(""), {
+      "revoked": /Error: The server did not accept the token\. The profile was not changed\./,
+      "server-error": /Error: The server did not accept the token\. The profile was not changed\./,
+      "wrong-agent": /Error: This token belongs to a different agent\. The profile was not changed\./,
+      "malformed": /Error: The server returned an invalid identity response\. The profile was not changed\./,
+      "redirect": /Error: Could not verify the token with this server\. The profile was not changed\./,
+      "existing-mismatch": /Error: Profile 'agent-1' is already bound to a different agent or server at /,
+      "existing-unreachable": /Error: Could not verify the existing credential for profile 'agent-1' because the server is unreachable\./,
+    }[scenario]);
+    assert.doesNotMatch(stderr.join(""), /^Code:/m);
   });
 }
 
@@ -589,7 +599,8 @@ test("login wait refuses a key for a different agent and leaves the profile unch
   await writeFile(file, original, { mode: 0o600 });
   const result = await runLogin(["wait", "--server", serverUrl, "--agent", GRANT_AGENT_ID, "--device-code", "dev-grant", "--profile-dir", profileDir]);
   assert.ok(result.error);
-  assert.match(result.stderr, /AGENT_IDENTITY_MISMATCH/);
+  assert.match(result.stderr, /The approval gave a key for a different agent/);
+  assert.doesNotMatch(result.stderr, /^Code:/m);
   assert.match(result.stderr, /The profile was not changed/);
   assert.equal(await readFile(file, "utf8"), original);
   assert.ok(!(result.stdout + result.stderr).includes("sk_agent_granted"), "the refused key is never printed");
@@ -606,7 +617,8 @@ for (const scenario of [
       : { status: scenario.status, body: { code: scenario.code } });
     const result = await runLogin(["wait", "--server", serverUrl, "--agent", GRANT_AGENT_ID, "--device-code", "dev-grant", "--profile-dir", profileDir]);
     assert.ok(result.error);
-    assert.match(result.stderr, new RegExp(scenario.code));
+    // The Server's code (not in its closed list) is not shown: the sentence says which refusal it was.
+    assert.doesNotMatch(result.stderr, new RegExp(`${scenario.code}|^Code:`, "m"));
     assert.match(result.stderr, scenario.copy);
     assert.deepEqual(await readdir(profileDir), []);
   });

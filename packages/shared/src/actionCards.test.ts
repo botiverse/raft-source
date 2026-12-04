@@ -10,6 +10,9 @@ import {
   actionCardActionCrossFieldIssue,
   actionCardActionSchema,
   actionCardExpiresAt,
+  ACTION_CARD_ISSUE_TRACE_RULES,
+  actionCardIssueTraceField,
+  actionCardIssueTraceRule,
   actionCardSchemaIssues,
   actionCardSchemaTypes,
   buildActionCardPresentation,
@@ -38,6 +41,7 @@ import {
   type ActionCardState,
   type QuestionAskAction,
 } from "./actionCards";
+import { seatsAddPurposeTenths } from "./index";
 import { agentApiActionPrepareBodySchema } from "./agentApiContract";
 import { prepareActionCardRequestSchema } from "./agentOps/actions";
 import { BILLING_ENTRIES, PAYWALL_GATES } from "./productEvents";
@@ -74,7 +78,7 @@ test("action cards: Marketplace install binds the exact app, requester, and scop
   });
   assert.equal(parsed.success, true);
   assert.equal((ACTION_CARD_ACTION_TYPES as readonly string[]).includes("integration:install_marketplace_app"), true);
-  if (!parsed.success) return;
+  if (!parsed.success || parsed.data.type !== "integration:install_marketplace_app") return;
   const presentation = buildActionCardPresentation(parsed.data);
   assert.equal(presentation.confirmLabel, "Install App");
   assert.equal(presentation.genericApprovalAllowed, true);
@@ -448,7 +452,7 @@ test("action cards: an invalid card's issues are short reasons by field, never a
   const parsed = actionCardActionSchema.safeParse(withExtra);
   assert.equal(parsed.success, false);
   const extra = parsed.success ? [] : actionCardSchemaIssues(withExtra, parsed.error);
-  assert.deepEqual(extra, [{ path: "a, b, c and 1 more", message: PLAN_UPGRADE_EXTRA_FIELDS_MESSAGE }]);
+  assert.deepEqual(extra, [{ path: "a, b, c and 1 more", message: PLAN_UPGRADE_EXTRA_FIELDS_MESSAGE, rule: "unknown_key" }]);
   const [longType] = issuesOf({ type: "t".repeat(500) });
   assert.ok(longType!.length < 100, longType);
   // One string: trailing periods folded, then the accepted types.
@@ -456,6 +460,94 @@ test("action cards: an invalid card's issues are short reasons by field, never a
     formatInvalidActionCardNextStep(extra, ["channel:create", "plan:upgrade"]),
     'Fix these fields and run it again: a, b, c and 1 more: plan:upgrade takes only "reason" and an optional "gate". Remove the other fields. Card types this server accepts: channel:create, plan:upgrade.',
   );
+});
+
+test("action cards: each refused field names the rule it broke, from a fixed list (invalid_rule, #triage:#653)", () => {
+  const question = { id: "go", kind: "single", text: "Ship it?", options: [{ value: "yes", label: "Yes" }, { value: "no", label: "No" }] };
+  const card = (patch: Record<string, unknown>, questions: unknown[] = [{ ...question, ...patch }]) => ({ type: "question:ask", to: "@alice", questions });
+  const ruleOf = (input: unknown) => {
+    const parsed = actionCardActionSchema.safeParse(input);
+    assert.equal(parsed.success, false);
+    const [first] = parsed.success ? [] : actionCardSchemaIssues(input, parsed.error);
+    assert.ok(first);
+    assert.equal(actionCardIssueTraceRule(first), first.rule, "a schema issue carries its rule");
+    return `${actionCardIssueTraceField(first)} ${actionCardIssueTraceRule(first)}`;
+  };
+  const options = (value: string) => ({ options: [{ value, label: "A" }, { value: "no", label: "No" }] });
+  // Too long vs a wrong character: the two ways an id or a value is refused.
+  assert.equal(ruleOf(card({ id: "a".repeat(QUESTION_ASK_LIMITS.id + 1) })), "questions.id too_long");
+  assert.equal(ruleOf(card({ id: "approve-prod" })), "questions.id pattern");
+  assert.equal(ruleOf(card({ id: "Approve" })), "questions.id pattern");
+  assert.equal(ruleOf(card({ id: `approve prod ${"w".repeat(QUESTION_ASK_LIMITS.id)}` })), "questions.id pattern", "a wrong character wins over the length");
+  assert.equal(ruleOf(card({ id: "" })), "questions.id empty");
+  assert.equal(ruleOf(card(options("v".repeat(QUESTION_ASK_LIMITS.optionValue + 1)))), "questions.options.value too_long");
+  assert.equal(ruleOf(card(options("admins and members"))), "questions.options.value pattern");
+  assert.equal(ruleOf(card(options("其他"))), "questions.options.value pattern");
+  assert.equal(ruleOf(card(options(""))), "questions.options.value empty");
+  assert.equal(ruleOf(card(options("other"))), "questions.options.value reserved");
+  assert.equal(ruleOf(card({ id: "constructor" })), "questions.id reserved");
+  assert.equal(ruleOf({ ...card({}), ref: "r".repeat(65) }), "ref too_long");
+  // Plain text: too long, empty after trimming, a control character.
+  assert.equal(ruleOf(card({ text: "x".repeat(121) })), "questions.text too_long");
+  assert.equal(ruleOf(card({ description: "x".repeat(QUESTION_ASK_LIMITS.description + 1) })), "questions.description too_long");
+  assert.equal(ruleOf(card({ text: "  " })), "questions.text empty");
+  assert.equal(ruleOf(card({ text: "a\u0007b" })), "questions.text pattern");
+  // Across fields: twice, missing.
+  assert.equal(ruleOf(card({}, [question, question])), "questions.id duplicate");
+  assert.equal(ruleOf(card({ options: [{ value: "a", label: "A" }, { value: "a", label: "B" }] })), "questions.options duplicate");
+  assert.equal(ruleOf(card({ options: undefined })), "questions.options required");
+  // Shape: missing, wrong type, a field the card doesn't take, anything else.
+  assert.equal(ruleOf(card({ text: undefined })), "questions.text required");
+  assert.equal(ruleOf(card({ required: "yes" })), "questions.required wrong_type");
+  assert.equal(ruleOf(card({ hint: "x" })), "unknown_key unknown_key");
+  assert.equal(ruleOf(card({ kind: "choice" })), "questions.kind other");
+  assert.equal(ruleOf(card({}, [])), "questions empty");
+  assert.equal(ruleOf({ ...card({}), to: "   " }), "to empty", "trimmed first");
+  assert.equal(ruleOf({ type: 7 }), "type wrong_type");
+  assert.equal(ruleOf({}), "type required");
+  assert.equal(ruleOf({ type: "question:asks" }), "type other");
+  // Every rule named is one of the fixed list.
+  assert.deepEqual([...ACTION_CARD_ISSUE_TRACE_RULES], ["too_long", "empty", "pattern", "reserved", "duplicate", "required", "wrong_type", "unknown_key", "other"]);
+  assert.equal(actionCardIssueTraceRule({ path: "x", message: "made elsewhere" }), "other");
+});
+
+test("action cards: a question card's field too long says how long it is, and a question's text where the rest goes (#triage:#653)", () => {
+  // The first-try refusals agents met most: the whole explanation in a question's text, then an id or a value over 16.
+  const card = (question: Record<string, unknown>) => ({
+    type: "question:ask",
+    to: "@alice",
+    questions: [{ id: "go", kind: "single", text: "Ship it?", options: [{ value: "yes", label: "Yes" }, { value: "no", label: "No" }], ...question }],
+  });
+  const issuesOf = (input: unknown) => {
+    const parsed = actionCardActionSchema.safeParse(input);
+    assert.equal(parsed.success, false);
+    return parsed.success ? [] : actionCardSchemaIssues(input, parsed.error).map((issue) => `${issue.path}: ${issue.message}`);
+  };
+  assert.deepEqual(issuesOf(card({ text: "x".repeat(130) })), [
+    'questions.0.text: question text: 1-120 characters of plain text (this one is 130 characters); keep the question itself here and put the background in its "description" (up to 300), the card\'s "reason" (up to 300) or the message you post with the card',
+  ]);
+  // Code points, not UTF-16 units: 121 emoji are 121 characters.
+  assert.match(issuesOf(card({ text: "🙂".repeat(121) }))[0]!, /\(this one is 121 characters\)/);
+  // Empty text says only the bound: there is nothing to move elsewhere.
+  assert.deepEqual(issuesOf(card({ text: "  " })), ["questions.0.text: question text: 1-120 characters of plain text"]);
+  assert.deepEqual(issuesOf(card({ id: "approve_production_database_write" })), [
+    'questions.0.id: a question id starts with a-z, then up to 31 of a-z A-Z 0-9 _, no "-" (this one is 33 characters); a short code such as "window", while the "text" carries the words',
+  ]);
+  assert.deepEqual(issuesOf(card({ id: "go-now" })), ['questions.0.id: a question id starts with a-z, then up to 31 of a-z A-Z 0-9 _, no "-"; a short code such as "window", while the "text" carries the words']);
+  assert.deepEqual(issuesOf(card({ options: [{ value: "admins_and_members_of_this_server", label: "Admins" }, { value: "no", label: "No" }] })), [
+    'questions.0.options.0.value: an option value is 1-32 of A-Z a-z 0-9 _ . : - (this one is 33 characters); a short code such as "tue_am", while the "label" carries the words',
+  ]);
+  assert.deepEqual(issuesOf(card({ options: [{ value: "yes", label: "y".repeat(45) }, { value: "no", label: "No" }] })), [
+    "questions.0.options.0.label: option label: 1-40 characters of plain text (this one is 45 characters)",
+  ]);
+  // A description is as long as the card's reason, so its refusal points to the message (#triage:#653).
+  assert.deepEqual(issuesOf(card({ description: "d".repeat(312) })), [
+    "questions.0.description: question description: 1-300 characters of plain text (this one is 312 characters); keep what the person needs to answer here and put the rest in the message you post with the card",
+  ]);
+  // A value outside the charset (a space, CJK) gets the rule and what a value is, without a length note.
+  assert.deepEqual(issuesOf(card({ options: [{ value: "周二", label: "Tue" }, { value: "no", label: "No" }] })), [
+    'questions.0.options.0.value: an option value is 1-32 of A-Z a-z 0-9 _ . : -; a short code such as "tue_am", while the "label" carries the words',
+  ]);
 });
 
 // ---------------------------------------------------------------------------
@@ -534,7 +626,7 @@ test("question:ask: each field's bounds (QUESTION_ASK_LIMITS), in code points af
   const options = (n: number) => Array.from({ length: n }, (_, i) => ({ value: `o${i}`, label: `O${i}` }));
   const questions = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `q${i}`, kind: "text", text: "?" }));
   assert.deepEqual({ ...L.questions, options: L.options, text: L.text, description: L.description, optionLabel: L.optionLabel, placeholder: L.placeholder, reason: L.reason, id: L.id, optionValue: L.optionValue, shown: L.shownAnswer },
-    { min: 1, max: 4, options: { min: 1, max: 4 }, text: 120, description: 120, optionLabel: 40, placeholder: 40, reason: 300, id: 16, optionValue: 16, shown: 50 });
+    { min: 1, max: 4, options: { min: 1, max: 4 }, text: 120, description: 300, optionLabel: 40, placeholder: 40, reason: 300, id: 32, optionValue: 32, shown: 50 });
   const cases: [string, unknown, boolean][] = [
     [`text ${L.text}`, withQuestion(0, { text: long(L.text) }), true],
     [`text ${L.text + 1}`, withQuestion(0, { text: long(L.text + 1) }), false],
@@ -651,7 +743,7 @@ test("question:ask: a client that does not know it sees For and each question as
   assert.deepEqual(buildActionCardPresentation(unresolved).displayItems[0], { key: "For", value: "@tenny" });
 });
 
-test("question:ask: the result, the withdrawn state and the refusals are additive protocol", () => {
+test("question:ask: the result, the withdrawn and closed states and the refusals are additive protocol", () => {
   const result: ActionCardResult = {
     kind: "question-answers",
     ref: "deploy-window-1030",
@@ -662,9 +754,14 @@ test("question:ask: the result, the withdrawn state and the refusals are additiv
   const state: ActionCardState = "withdrawn";
   const metadata: Pick<ActionCardMetadata, "state" | "withdrawnAt" | "result"> = { state, withdrawnAt: "2026-10-30T11:00:00Z", result: null };
   assert.equal(metadata.state, "withdrawn");
+  // Closed by a person who may answer it, without an answer: who and when, as an answer's answeredBy.
+  const closed: Pick<ActionCardMetadata, "state" | "closedAt" | "closedBy" | "result"> = {
+    state: "closed", closedAt: "2026-10-30T11:00:00Z", closedBy: { userId: "0f1e2d3c-4b5a-4968-8776-655443322110", handle: "tenny" }, result: null,
+  };
+  assert.equal(closed.state, "closed");
   assert.equal(result.kind, "question-answers");
   assert.deepEqual(QUESTION_CARD_ERROR_CODES, {
-    notAddressee: "NOT_ADDRESSEE", expired: "QUESTION_EXPIRED", withdrawn: "QUESTION_WITHDRAWN", alreadyAnswered: "ALREADY_ANSWERED", tooManyOpen: "TOO_MANY_OPEN_QUESTIONS",
+    notAddressee: "NOT_ADDRESSEE", expired: "QUESTION_EXPIRED", withdrawn: "QUESTION_WITHDRAWN", alreadyAnswered: "ALREADY_ANSWERED", closed: "QUESTION_CLOSED", tooManyOpen: "TOO_MANY_OPEN_QUESTIONS",
     rateLimited: "QUESTION_RATE_LIMITED", cardTooLarge: "CARD_TOO_LARGE",
   });
   assert.equal(QUESTION_CARD_TOO_LARGE_STATUS, 400);
@@ -792,4 +889,18 @@ test("agent:create suggestedRuntime: an optional runtime id, kept as written; no
   assert.match(actionCardActionCrossFieldIssue(hosted)?.message ?? "", /hosting: "antiproton".*leave out suggestedRuntime/);
   // The mobile App's V2 copy drops it, as it drops hosting and model.
   assert.equal(ACTION_CARD_ACTION_KEYS.suggestedRuntime, "v2-drops");
+});
+
+test("a seat request counts what it's for under the server's pricing: an agent takes a tenth on seat_v1 and nothing on person_v2", () => {
+  const agent = { kind: "agent:create", name: "scout" } as const;
+  const assistant = { kind: "assistant:create" } as const;
+  const invite = { kind: "invite" as const, emails: ["Grace@lumen.test", "grace@lumen.test ", "alan@lumen.test"] };
+  assert.equal(seatsAddPurposeTenths(agent, "seat_v1"), 1);
+  assert.equal(seatsAddPurposeTenths(assistant, "seat_v1"), 1);
+  assert.equal(seatsAddPurposeTenths(agent, "person_v2"), 0, "an agent's request asks for no seat under person_v2");
+  assert.equal(seatsAddPurposeTenths(assistant, "person_v2"), 0);
+  for (const pricing of ["seat_v1", "person_v2"] as const) {
+    assert.equal(seatsAddPurposeTenths(invite, pricing), 20, "a person is a seat either way, one per address");
+    assert.equal(seatsAddPurposeTenths({ kind: "join", userId: "00000000-0000-4000-8000-000000000001", name: "Ada" }, pricing), 10);
+  }
 });

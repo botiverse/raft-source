@@ -256,7 +256,10 @@ test("#33: the hold expires — a row the server still serves after the cap is s
     await useInboxStore.getState().refreshInbox();
     assert.deepEqual(visibleKeys(), [], "still held at the exact cap");
     vi.setSystemTime(Date.now() + 1);
-    await useInboxStore.getState().refreshInbox();
+    // #triage:#645: a manual refresh this soon after the last one folds into the trailing read at the gap's end.
+    const repeat = useInboxStore.getState().refreshInbox();
+    await vi.advanceTimersByTimeAsync(INBOX_BACKGROUND_REFRESH_INTERVAL_MS);
+    await repeat;
     assert.deepEqual(visibleKeys(), [getInboxItemKey(done)]);
     assert.equal(useInboxStore.getState().totalCount, 1);
     assert.equal(useInboxStore.getState().totalUnreadCount, 1);

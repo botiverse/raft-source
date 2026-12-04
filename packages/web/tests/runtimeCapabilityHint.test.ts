@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createIntl } from "react-intl";
 import { RUNTIME_RAFT_CAPABILITIES, RUNTIMES } from "@botiverse/raft-shared";
 import { mergedMessages } from "../src/i18n/messages";
-import { isLimitedRuntime, runtimeCapabilityHintId, runtimePickerGuidance } from "../src/utils/runtimeCapabilityHint";
+import { isAntigravityOrchestratorModel, isLimitedRuntime, runtimeCapabilityHintId, runtimeModelHintId, runtimePickerGuidance } from "../src/utils/runtimeCapabilityHint";
 import { flatRuntimePickerOptions, groupRuntimePickerRows } from "../src/components/agent/runtimePickerOptions";
 
 const intl = createIntl({ locale: "en", messages: mergedMessages("en") });
@@ -21,7 +21,7 @@ const EXPECTED: Record<string, { recommended: true } | { limited?: true; hint: s
   qwen: { limited: true, hint: "runtime.capabilityHint.noSteeringCompactionUnreported" },
   cursor: { limited: true, hint: "runtime.capabilityHint.noSteeringNoSubagents" },
   opencode: { limited: true, hint: "runtime.capabilityHint.noSteeringNoSubagentsCompactionUnreported" },
-  dsh: { hint: "runtime.capabilityHint.noSubagentsCompactionUnreported" },
+  dsh: {},
 };
 
 test("every non-deprecated runtime gets Recommended, or Limited and/or its expected hint, or nothing", () => {
@@ -47,7 +47,7 @@ test("every non-deprecated runtime gets Recommended, or Limited and/or its expec
 });
 
 test("Limited is exactly the runtimes without mid-turn steering; never a recommended one, nor one Raft doesn't know", () => {
-  const limited = Object.keys(RUNTIME_RAFT_CAPABILITIES).filter(isLimitedRuntime).sort();
+  const limited = Object.keys(RUNTIME_RAFT_CAPABILITIES).filter((id) => isLimitedRuntime(id)).sort();
   assert.deepEqual(limited, ["copilot", "cursor", "gemini", "opencode", "qwen"]);
   assert.equal(isLimitedRuntime("claude"), false);
   assert.equal(isLimitedRuntime("codex"), false);
@@ -78,7 +78,7 @@ test("a runtime the server lists as deprecated keeps its deprecated label alone"
 test("picker options carry Recommended, Limited and the hint (for the field's description, not the option's) in grouped and flat lists", () => {
   const rows = [
     { value: "claude", label: "Claude Code", disabled: false, capabilityStatus: "available" as const, ...runtimePickerGuidance("claude", false, formatMessage) },
-    { value: "cursor", label: "Cursor CLI", disabled: false, capabilityStatus: "available" as const, ...runtimePickerGuidance("cursor", false, formatMessage) },
+    { value: "cursor", label: "Cursor", disabled: false, capabilityStatus: "available" as const, ...runtimePickerGuidance("cursor", false, formatMessage) },
   ];
   const cursorHint = runtimePickerGuidance("cursor", false, formatMessage).hint;
   for (const options of [groupRuntimePickerRows(rows, { showAll: false, selectedValue: "claude", formatMessage }).options, flatRuntimePickerOptions(rows)]) {
@@ -86,5 +86,80 @@ test("picker options carry Recommended, Limited and the hint (for the field's de
       ["claude", true, false, undefined, undefined],
       ["cursor", false, true, cursorHint, undefined],
     ]);
+  }
+});
+
+test("#proj-runtime:#94: live raftCapabilities drive Limited and hints, and Recommended runtimes show hints only for machine-reported gaps", () => {
+  // OpenCode on OAR steers mid-turn -> Limited badge clears and hint updates automatically.
+  const opencodeOar = runtimePickerGuidance("opencode", false, formatMessage, {
+    midTurnSteering: true,
+    subagents: false,
+    compactionReported: false,
+    source: "machine",
+  });
+  assert.equal(opencodeOar.limited, undefined);
+  assert.equal(
+    opencodeOar.hint,
+    formatMessage({ id: "runtime.capabilityHint.noSubagentsCompactionUnreported" }),
+  );
+
+  // Recommended runtime on default fallback keeps Recommended badge alone (no hint).
+  const codexDefault = runtimePickerGuidance("codex", false, formatMessage, {
+    midTurnSteering: true,
+    subagents: true,
+    compactionReported: false,
+    source: "default",
+  });
+  assert.deepEqual(codexDefault, { recommended: true });
+
+  // Recommended runtime whose Computer explicitly reports a missing capability keeps Recommended AND shows the hint.
+  const codexOldComputer = runtimePickerGuidance("codex", false, formatMessage, {
+    midTurnSteering: true,
+    subagents: true,
+    compactionReported: false,
+    source: "machine",
+  });
+  assert.deepEqual(codexOldComputer, {
+    recommended: true,
+    hint: formatMessage({ id: "runtime.capabilityHint.compactionUnreported" }),
+  });
+
+  // Recommended runtime with all capabilities reported by machine stays hint-free.
+  const claudeComplete = runtimePickerGuidance("claude", false, formatMessage, {
+    midTurnSteering: true,
+    subagents: true,
+    compactionReported: true,
+    source: "machine",
+  });
+  assert.deepEqual(claudeComplete, { recommended: true });
+
+  // Deprecated runtime keeps only its deprecated label even when machine reports gaps.
+  const deprecatedMachine = runtimePickerGuidance("gemini", true, formatMessage, {
+    midTurnSteering: false,
+    subagents: false,
+    compactionReported: false,
+    source: "machine",
+  });
+  assert.deepEqual(deprecatedMachine, {});
+});
+
+test("#oar-raft:#59: Antigravity Orchestrator models get a mid-task reply hint; single models and other runtimes get none", () => {
+  for (const model of [
+    "gemini-pro-orchestrator",
+    "gemini-pro-orchestrator-neon",
+    "gemini-pro-orchestrator-argon",
+    "gemini-pro-orchestrator-g1-pro",
+    "GEMINI-PRO-ORCHESTRATOR-NEON",
+    "Orchestrator (Neon)",
+    "Orchestrator",
+  ]) {
+    assert.equal(isAntigravityOrchestratorModel(model), true, model);
+    assert.equal(runtimeModelHintId("antigravity", model), "runtime.modelHint.antigravityOrchestrator", model);
+    assert.equal(runtimeModelHintId("codex", model), null, `non-antigravity: ${model}`);
+    assert.equal(runtimeModelHintId(undefined, model), null, `undefined runtime: ${model}`);
+  }
+  for (const model of ["", "default", "gemini-4-neon", "gemini-4-hydrogen", "claude-opus-5-5", "my-orchestrator-helper"]) {
+    assert.equal(isAntigravityOrchestratorModel(model), false, model);
+    assert.equal(runtimeModelHintId("antigravity", model), null, model);
   }
 });

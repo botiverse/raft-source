@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { ArrowDownUp, CircleDot, Columns3, LayoutList, Plus, User as UserIcon, UserCircle2, X } from "lucide-react";
@@ -61,7 +61,7 @@ type OpenFilter = "channel" | "status" | "creator" | "assignee" | null;
  * +, the scope to a Select, the sort and the view into ⋯, and last an empty
  * search to its button. Both tabs take every filter.
  */
-export function TasksPageToolbar({ tab, onTabChange, tabCounts, query, onQueryChange, filters, setChannelIds, setStatuses, setCreators, setAssignees, onClearFilters, sort, onSortChange, view, onViewChange, onNewTask, className, toolbarRef }: {
+export const TasksPageToolbar = memo(function TasksPageToolbar({ tab, onTabChange, tabCounts, query, onQueryChange, filters, setChannelIds, setStatuses, setCreators, setAssignees, onClearFilters, sort, onSortChange, view, onViewChange, onNewTask, className, toolbarRef }: {
   tab: TasksPageTab;
   onTabChange: (tab: TasksPageTab) => void;
   tabCounts: Record<TasksPageTab, number | null>;
@@ -253,7 +253,7 @@ export function TasksPageToolbar({ tab, onTabChange, tabCounts, query, onQueryCh
       </FitToolbar>
     </div>
   );
-}
+});
 
 /**
  * The search as typed: shown at once, read (put in the address, `?q=`) once

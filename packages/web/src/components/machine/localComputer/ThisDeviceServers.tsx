@@ -20,6 +20,7 @@ import {
   ListRowGroup,
   ListRowTitle,
   Text,
+  helperText,
 } from "@botiverse/raft-ui";
 import type { Machine } from "../../../store/machineStore";
 import { useServerStore } from "../../../store/serverStore";
@@ -188,13 +189,13 @@ export function ThisDeviceServers({ host, machine, currentServer, onAdd }: {
         </ListRowGroup>
       )}
       {error ? (
-        <Text.Sans size="caption" variant="muted" role="alert" className="mt-2 block">{localComputerErrorMessage(error, intl)}</Text.Sans>
+        <Text.Sans size="caption" role="alert" className="mt-2 block">{localComputerErrorMessage(error, intl)}</Text.Sans>
       ) : null}
       {confirming ? (
         <ThisDeviceConfirm
           testId="this-device-disconnect-confirm"
           title={formatMessage({ id: "computerHost.thisDevice.disconnect.title" }, { server: confirming.name })}
-          body={formatMessage({ id: "computerHost.thisDevice.disconnect.body" }, { server: confirming.name })}
+          body={helperText(formatMessage({ id: "computerHost.thisDevice.disconnect.body" }, { server: confirming.name }), { why: "consequence", about: "computer" })}
           confirmLabel={formatMessage({ id: "computerHost.thisDevice.disconnect.confirm" })}
           onConfirm={disconnect}
           onClose={closeConfirm}

@@ -1,4 +1,6 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { noteMessageOpenIntent } from "../utils/messageNotFoundTrace";
+import type { MessageOpenIntent } from "../utils/messageNotFoundTrace";
 import { useLocation, useNavigate, useNavigationType } from "react-router-dom";
 import type { NavigateOptions } from "react-router-dom";
 import { searchEntryState } from "../features/search/searchOverlayLocation";
@@ -459,6 +461,8 @@ export function useMobileBack(
 export const SIDEBAR_TAB_QUERY_PARAM = "sidebarTab";
 
 export const CHAT_TAB_QUERY_PARAM = "chatTab";
+/** Opens the agent page's runtime editor (Change runtime from a retired runtime's notice). */
+export const AGENT_EDIT_RUNTIME_QUERY_PARAM = "editRuntime";
 export type ChatTabQueryValue = "chat" | "tasks" | "files";
 
 interface NavOptions {
@@ -479,6 +483,13 @@ interface MessageNavOptions {
    * channel-settings prompt lets it go (never, if that prompt keeps the page).
    */
   onNavigated?: () => void;
+  /**
+   * What the person did to ask for this message (slock.message_not_found's
+   * trigger); an in-app link unless said. `null`: no person asked here (an
+   * automatic redirect), so nothing is noted and a not-found keeps what led
+   * to the address it replaced (useTaskConversationRedirect).
+   */
+  via?: MessageOpenIntent | null;
 }
 
 interface ComputersNavOptions {
@@ -562,6 +573,7 @@ export function useAppNavigate() {
     // the URL won't change, so nothing would re-run; jump to it again in
     // place, as the first click did (#triage:#157).
     const toMessagePath = (path: string, channelId: string, messageId: string, opts?: MessageNavOptions) => {
+      if (opts?.via !== null) noteMessageOpenIntent(messageId, opts?.via ?? "user_link");
       const here = liveLocationRef.current();
       if (`${here.pathname}${here.search}` !== path) return guardedNavigate(path, messageNavigateOptions(channelId, opts), opts?.onNavigated);
       beginViewSwitchToPath(path);
@@ -593,11 +605,14 @@ export function useAppNavigate() {
       messageId: string,
       routeKind: MessagePermalinkRouteKind = "channel",
       opts?: MessageNavOptions,
-    ) => guardedNavigate(
-      buildMessagePath(base, channelId, messageId, { routeKind, threadParentMessageId: parentMessageId }),
-      messageNavigateOptions(channelId, opts),
-      opts?.onNavigated,
-    ),
+    ) => {
+      if (opts?.via !== null) noteMessageOpenIntent(messageId, opts?.via ?? "thread_focus");
+      return guardedNavigate(
+        buildMessagePath(base, channelId, messageId, { routeKind, threadParentMessageId: parentMessageId }),
+        messageNavigateOptions(channelId, opts),
+        opts?.onNavigated,
+      );
+    },
     /**
      * A task's own conversation (task v2), opened over the channel the task
      * lives in: the `task=<channel>:task:<taskId>` slot rightPanelUrlSync
@@ -617,6 +632,8 @@ export function useAppNavigate() {
     ),
     toAgent: (agentId: string) => guardedNavigate(`${base}/agent/${agentId}`),
     toAgentWorkspace: (agentId: string) => guardedNavigate(`${base}/agent/${agentId}?agentTab=workspace`),
+    /** The agent's page with its runtime editor open (AgentDetailPanel reads the parameter once). */
+    toAgentRuntimeSettings: (agentId: string) => guardedNavigate(`${base}/agent/${agentId}?${AGENT_EDIT_RUNTIME_QUERY_PARAM}=1`),
     /** A computer: its side panel beside the card wall, or its own page (computerPanel.ts). */
     toComputer: (machineId: string) => guardedNavigate(currentComputerPath(base, machineId)),
     /** @deprecated use toComputer */

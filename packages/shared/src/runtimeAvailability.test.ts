@@ -6,6 +6,10 @@ import {
   getSetupRuntimeOptions,
   isRuntimeDeprecated,
   isRuntimeExperimental,
+  isRuntimeRetired,
+  formatRetiredRuntimeAgentLine,
+  RETIRED_RUNTIME_IDS,
+  retiredRuntimeNeedsComputerUpdate,
   RUNTIMES,
   runtimeAvailabilitySuffix,
   type RuntimeInfo,
@@ -70,13 +74,15 @@ test("unsupported runtimes say '(coming soon)' regardless of binary/report", () 
 });
 
 test("deprecated runtimes stay known but are hidden from new/setup/display option helpers", () => {
-  assert.deepEqual(RUNTIMES.filter((runtime) => runtime.deprecated).map((runtime) => runtime.id), ["kimi", "copilot", "gemini"]);
+  assert.deepEqual(RUNTIMES.filter((runtime) => runtime.deprecated).map((runtime) => runtime.id), ["kimi", "copilot", "gemini", "pi-sdk"]);
   assert.deepEqual(getCreatableRuntimeOptions().filter((runtime) => runtime.deprecated).map((runtime) => runtime.id), []);
   assert.deepEqual(getSetupRuntimeOptions().filter((runtime) => runtime.deprecated).map((runtime) => runtime.id), []);
   assert.deepEqual(getMachineRuntimeDisplayOptions().filter((runtime) => runtime.deprecated).map((runtime) => runtime.id), []);
 
   assert.equal(getExistingAgentRuntimeOptions("claude").some((runtime) => runtime.id === "gemini"), false);
   assert.equal(getExistingAgentRuntimeOptions("gemini").some((runtime) => runtime.id === "gemini"), true);
+  assert.equal(getExistingAgentRuntimeOptions("claude").some((runtime) => runtime.id === "pi-sdk"), false);
+  assert.equal(getExistingAgentRuntimeOptions("pi-sdk").some((runtime) => runtime.id === "pi-sdk"), true);
 });
 
 test("Antigravity is not deprecated: offered for new agents, switches, setup and display", () => {
@@ -100,4 +106,36 @@ for (const runtimeId of ["copilot"]) {
 
 test("Antigravity CLI, Qwen Code, Qoder and DeepSeek Harness are experimental; no other runtime is", () => {
   assert.deepEqual(RUNTIMES.filter((runtime) => isRuntimeExperimental(runtime.id)).map((runtime) => runtime.id).sort(), ["antigravity", "dsh", "qoder", "qwen"]);
+});
+
+test("retired runtimes are exactly the old Kimi CLI, Gemini CLI and Copilot CLI, each also deprecated; Kimi Code is not retired", () => {
+  assert.deepEqual([...RETIRED_RUNTIME_IDS], ["kimi", "gemini", "copilot"]);
+  for (const id of RETIRED_RUNTIME_IDS) {
+    assert.equal(isRuntimeRetired(id), true, id);
+    assert.equal(isRuntimeDeprecated(id), true, `${id} is deprecated too`);
+  }
+  for (const runtime of RUNTIMES.filter((r) => !(RETIRED_RUNTIME_IDS as readonly string[]).includes(r.id))) {
+    assert.equal(isRuntimeRetired(runtime.id), false, runtime.id);
+  }
+  assert.equal(isRuntimeRetired(null), false);
+  assert.equal(isRuntimeRetired(undefined), false);
+});
+
+test("the line another agent reads about a retired-runtime agent", () => {
+  assert.equal(
+    formatRetiredRuntimeAgentLine("scout", "Gemini CLI"),
+    "@scout can't start: Gemini CLI is no longer supported. Its owner has to switch its runtime; until then, what you send waits unread.",
+  );
+});
+
+test("update the Computer first only when it is too old for the suggested replacement (Kimi Code), as the pickers' (update computer) says", () => {
+  // A Computer that reports no Kimi Code predates it (in-process: every Computer that has it reports it).
+  assert.equal(retiredRuntimeNeedsComputerUpdate("kimi", ["kimi", "claude"]), true);
+  assert.equal(retiredRuntimeNeedsComputerUpdate("kimi", ["kimi", "kimi-sdk"]), false);
+  // Antigravity not reported may just not be installed: never "too old".
+  assert.equal(retiredRuntimeNeedsComputerUpdate("gemini", ["gemini"]), false);
+  // No suggested replacement, no Computer, or no report: not decided.
+  assert.equal(retiredRuntimeNeedsComputerUpdate("copilot", ["copilot"]), false);
+  assert.equal(retiredRuntimeNeedsComputerUpdate("kimi", null), false);
+  assert.equal(retiredRuntimeNeedsComputerUpdate("kimi", undefined), false);
 });

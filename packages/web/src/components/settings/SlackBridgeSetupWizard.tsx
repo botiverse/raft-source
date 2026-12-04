@@ -1,8 +1,7 @@
 import { ComboboxSelect } from "@botiverse/raft-ui/wip";
-import { useCallback, useEffect, useMemo, useReducer, useState } from "react";
-import { AlertTriangle, CheckCircle2, Plus, RefreshCw } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
+import { AlertTriangle, Plus } from "lucide-react";
 import { useIntl } from "react-intl";
-import { SLACK_BRIDGE_PREFLIGHT_CHECK_IDS } from "@botiverse/raft-shared";
 import {
   Badge,
   Button,
@@ -27,19 +26,35 @@ import {
 import type {
   SlackBridgeChannelPair,
   SlackBridgeHealthAction,
-  SlackBridgeProvisioningFailureReason,
-  SlackBridgeHealthReason,
   SlackBridgeHealthState,
-  SlackBridgePreflightCheckId,
   SlackBridgeProvisioningProvider,
   SlackBridgeProvisioningView,
   SlackBridgeSetupSnapshot,
   SlackBridgeSetupStage,
 } from "./slackBridgeProvisioning";
-import { SLACK_BRIDGE_FAILURE_REASON_MESSAGE_ID, slackBridgeErrorMessageId } from "./slackBridgeErrors";
+import { slackBridgeErrorMessageId } from "./slackBridgeErrors";
 import { RemovePairButton } from "./RemovePairButton";
 import { slackPairWaitingReasonId } from "../channel/slackSyncHeaderState";
-import { SlackAttachmentSourceBanner, SlackCardEditNoticeBanner } from "./SlackBridgeNoticeBanners";
+import {
+  DeliveryRetryButton,
+  InboundIsolationNotice,
+  PairInvalidNote,
+  SlackAttachmentSourceBanner,
+  SlackCardEditNoticeBanner,
+  SlackChannelsReadFailed,
+} from "./SlackBridgeNoticeBanners";
+import { channelPairKey, HEALTH_REASON_ID, healthNoticesWaiting, membershipRecovery } from "./slackBridgeHealth";
+import { useStatusRecheck } from "../../hooks/useStatusRecheck";
+import {
+  noteSlackBridgeRead,
+  readSlackBridge,
+  slackBridgeReadWaitMs,
+  waitSlackBridgeFloor,
+  withSlackBridgeCheckTimeout,
+} from "./slackBridgeReadFloor";
+import { useSlackChannelListRead } from "./useSlackChannelListRead";
+import { AuthorizerMissingNotice, PreflightResults } from "./SlackBridgePreflightResults";
+import type { StatusBadgeVariant } from "./SlackBridgePreflightResults";
 
 type SlackBridgeDisplayStage = "connect" | "channels" | "health";
 
@@ -61,30 +76,6 @@ const HEALTH_LABEL_ID: Record<SlackBridgeHealthState, MessageId> = {
   disconnected: "settings.slackBridge.health.disconnected",
 };
 
-const HEALTH_REASON_ID: Record<SlackBridgeHealthReason, MessageId> = {
-  healthy: "settings.slackBridge.reason.healthy",
-  install_missing: "settings.slackBridge.reason.installMissing",
-  oauth_pending: "settings.slackBridge.reason.oauthPending",
-  reauth_required: "settings.slackBridge.reason.reauthRequired",
-  install_disconnected: "settings.slackBridge.reason.installDisconnected",
-  install_revoked: "settings.slackBridge.reason.installRevoked",
-  install_quarantined: "settings.slackBridge.reason.installQuarantined",
-  credential_missing: "settings.slackBridge.reason.credentialMissing",
-  credential_persist_unknown: "settings.slackBridge.reason.credentialPersistUnknown",
-  credential_revoked: "settings.slackBridge.reason.credentialRevoked",
-  binding_required: "settings.slackBridge.reason.bindingRequired",
-  binding_paused: "settings.slackBridge.reason.bindingPaused",
-  binding_revoked: "settings.slackBridge.reason.bindingRevoked",
-  binding_quarantined: "settings.slackBridge.reason.bindingQuarantined",
-  audience_mismatch: "settings.slackBridge.reason.audienceMismatch",
-  audience_unavailable: "settings.slackBridge.reason.audienceUnavailable",
-  connection_failed: "settings.slackBridge.reason.connectionFailed",
-  scope_mismatch: "settings.slackBridge.reason.scopeMismatch",
-  verification_required: "settings.slackBridge.reason.verificationRequired",
-  delivery_blocked: "settings.slackBridge.reason.deliveryBlocked",
-  pair_waiting: "settings.slackBridge.pairWaitingDescription",
-};
-
 const HEALTH_ACTION_ID: Record<SlackBridgeHealthAction, MessageId> = {
   none: "settings.slackBridge.action.none",
   connect: "settings.slackBridge.action.connect",
@@ -97,37 +88,16 @@ const HEALTH_ACTION_ID: Record<SlackBridgeHealthAction, MessageId> = {
   resume_binding: "settings.slackBridge.action.resumeBinding",
   repair_binding: "settings.slackBridge.action.repairBinding",
   repair_audience: "settings.slackBridge.action.repairAudience",
-  retry_verification: "settings.slackBridge.action.retryVerification",
+  // #587 site 12 renamed this action to Check again; name it the same way.
+  retry_verification: "statusLine.recheck",
   retry_delivery: "settings.slackBridge.retryDelivery",
 };
-
-const PREFLIGHT_LABEL_ID: Record<SlackBridgePreflightCheckId, MessageId> = {
-  oauth: "settings.slackBridge.preflight.oauth",
-  endpoint: "settings.slackBridge.preflight.endpoint",
-  scope: "settings.slackBridge.preflight.scope",
-  audience: "settings.slackBridge.preflight.audience",
-};
-
-const PREFLIGHT_STATE_ID: Record<"passed" | "failed" | "unverified", MessageId> = {
-  passed: "settings.slackBridge.check.passed",
-  failed: "settings.slackBridge.check.failed",
-  unverified: "settings.slackBridge.check.unverified",
-};
-
-/** Raft Design System status chips: ok is lime, a problem is orange, neutral or unknown is stone. */
-type StatusBadgeVariant = "success" | "warning" | "muted";
 
 const HEALTH_BADGE_VARIANT: Record<SlackBridgeHealthState, StatusBadgeVariant> = {
   connected: "success",
   degraded: "warning",
   unverified: "muted",
   disconnected: "warning",
-};
-
-const PREFLIGHT_STATE_BADGE_VARIANT: Record<"passed" | "failed" | "unverified", StatusBadgeVariant> = {
-  passed: "success",
-  failed: "warning",
-  unverified: "muted",
 };
 
 /**
@@ -166,38 +136,6 @@ function displayStage(stage: SlackBridgeSetupStage): SlackBridgeDisplayStage {
   return "channels";
 }
 
-/**
- * A connection authorized before Raft recorded who authorized it cannot prove
- * that its private channels are visible to that person, so their pairs stop
- * verifying (Channel audience fails) and retrying cannot help. Say so where the
- * failure shows, with the one action that fixes it.
- */
-function AuthorizerMissingNotice({ canReauthorize, busy, onReauthorize }: {
-  canReauthorize: boolean;
-  busy: boolean;
-  onReauthorize: () => void;
-}) {
-  const { formatMessage } = useIntl();
-  return (
-    <Banner
-      intent="warning"
-      density="sm"
-      withIcon
-      title={formatMessage({ id: "settings.slackBridge.authorizerMissingTitle" })}
-      actions={canReauthorize ? (
-        <Button size="md" variant="default" disabled={busy} onClick={onReauthorize} data-testid="slack-bridge-authorizer-missing-reauthorize">
-          {formatMessage({ id: "settings.slackBridge.reauthorize" })}
-        </Button>
-      ) : undefined}
-      data-testid="slack-bridge-authorizer-missing"
-    >
-      {formatMessage({ id: canReauthorize
-        ? "settings.slackBridge.authorizerMissingDescription"
-        : "settings.slackBridge.authorizerMissingReadOnly" })}
-    </Banner>
-  );
-}
-
 function StepRail({ stage }: { stage: SlackBridgeSetupStage }) {
   const { formatMessage } = useIntl();
   const current = displayStage(stage);
@@ -211,142 +149,14 @@ function StepRail({ stage }: { stage: SlackBridgeSetupStage }) {
   );
 }
 
-function PreflightResults({
-  preflight,
-  passed,
-  failureMessageId = "settings.slackBridge.preflightNotPassed",
-}: {
-  preflight: NonNullable<SlackBridgeSetupSnapshot["preflight"]>;
-  passed: boolean;
-  failureMessageId?: MessageId;
-}) {
-  const { formatMessage } = useIntl();
-  const checks = new Map(preflight.checks.map((check) => [check.id, check.state]));
-  return (
-    <div className="mt-3 stack-y-3">
-      {passed ? (
-        <Banner intent="success" density="sm" role="status" icon={<CheckCircle2 size={16} />}>
-          {formatMessage({ id: "settings.slackBridge.preflightPassed" })}
-        </Banner>
-      ) : (
-        <Banner intent="warning" density="sm" icon={<AlertTriangle size={16} />}>
-          {formatMessage({ id: failureMessageId })}
-        </Banner>
-      )}
-      <ul className="grid gap-2 sm:grid-cols-2">
-        {SLACK_BRIDGE_PREFLIGHT_CHECK_IDS.map((checkId) => {
-          const state = checks.get(checkId) ?? "unverified";
-          return (
-            <li key={checkId} className="flex min-h-11 items-center justify-between gap-3 rounded-control border border-line-hairline px-3 py-2">
-              <span className="min-w-0 text-callout font-semibold text-foreground">{formatMessage({ id: PREFLIGHT_LABEL_ID[checkId] })}</span>
-              <Badge appearance="soft" variant={PREFLIGHT_STATE_BADGE_VARIANT[state]}>
-                {formatMessage({ id: PREFLIGHT_STATE_ID[state] })}
-              </Badge>
-            </li>
-          );
-        })}
-      </ul>
-    </div>
-  );
-}
-
-function channelPairKey(pair: { raftChannelId: string; slackChannelId: string }): string {
-  return `${pair.raftChannelId}:${pair.slackChannelId}`;
-}
-
-/** A saved pair that no longer matches current channel authority. */
-function PairInvalidNote({ reason }: { reason: SlackBridgeProvisioningFailureReason }) {
-  const { formatMessage } = useIntl();
-  return (
-    <span className="block text-footnote font-normal text-warning-strong" data-testid="slack-bridge-pair-invalid">
-      {formatMessage(
-        { id: "settings.slackBridge.pairNoLongerValid" },
-        { reason: formatMessage({ id: SLACK_BRIDGE_FAILURE_REASON_MESSAGE_ID[reason] }) },
-      )}
-    </span>
-  );
-}
-
-type StalledDelivery = NonNullable<NonNullable<SlackBridgeSetupSnapshot["rawHealth"]>["outboundDeliveries"]>[number];
-
-function DeliveryRetryButton({ delivery, onRetry, disabled, channelName }: {
-  delivery: StalledDelivery;
-  onRetry: (delivery: StalledDelivery) => void;
-  disabled: boolean;
-  channelName: string;
-}) {
-  const { formatMessage } = useIntl();
-  const retry = useCallback(() => onRetry(delivery), [delivery, onRetry]);
-  return (
-    <div className="min-w-0 max-w-full stack-y-2">
-      <div className="text-callout [overflow-wrap:anywhere]">{formatMessage({ id: "settings.slackBridge.retryChannel" }, { channel: channelName })}</div>
-      <Button size="md" variant="outline" disabled={disabled || delivery.retryRequested} onClick={retry}>
-        {formatMessage({ id: delivery.retryRequested ? "settings.slackBridge.retryDeliveryRequested" : "settings.slackBridge.retryDelivery" })}
-      </Button>
-    </div>
-  );
-}
-
-function InboundReplayButton({ bindingId, bindingEpoch, eventId, reason, busy, onReplay }: {
-  bindingId: string; bindingEpoch: number; eventId?: string; reason?: string; busy: boolean;
-  onReplay: (event: { bindingId: string; bindingEpoch: number; eventId?: string; reason?: string }) => void;
-}) {
-  const { formatMessage } = useIntl();
-  const replay = useCallback(() => onReplay(eventId
-    ? { bindingId, bindingEpoch, eventId }
-    : { bindingId, bindingEpoch, reason }), [bindingId, bindingEpoch, eventId, reason, onReplay]);
-  return <Button className={eventId ? "ml-2" : undefined} size="md" variant="outline" disabled={busy} onClick={replay}>
-    {formatMessage({ id: eventId ? "settings.slackBridge.inboundReplay" : "settings.slackBridge.inboundReplayBatch" })}
-  </Button>;
-}
-
-function InboundIsolationNotice({ snapshot, channelNames, canManage, busy, onReplayInbound }: {
-  snapshot: SlackBridgeSetupSnapshot;
-  channelNames: Map<string, string>;
-  canManage: boolean;
-  busy: boolean;
-  onReplayInbound?: (event: { bindingId: string; bindingEpoch: number; eventId?: string; reason?: string }) => void;
-}) {
-  const { formatDate, formatMessage } = useIntl();
-  const health = snapshot.rawHealth;
-  if (!health || (!health.inboundIsolated?.length && !health.inboundIsolatedSummary?.count)) return null;
-  return <Banner className="mt-4" intent="warning" density="sm" withIcon
-    title={formatMessage({ id: "settings.slackBridge.inboundHeldTitle" })} data-testid="slack-inbound-isolated">
-    <p>{formatMessage({ id: "settings.slackBridge.inboundHeldDescription" })}</p>
-    {health.inboundIsolatedSummary && <p>{formatMessage({ id: "settings.slackBridge.inboundHeldSummary" }, {
-      count: health.inboundIsolatedSummary.count,
-      undisplayed: health.inboundIsolatedSummary.undisplayed,
-    })}{health.inboundIsolatedSummary.oldestFirstFailureAt && <> {formatMessage({ id: "settings.slackBridge.inboundHeldOldest" })} <time dateTime={health.inboundIsolatedSummary.oldestFirstFailureAt}>{formatDate(health.inboundIsolatedSummary.oldestFirstFailureAt, { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" })}</time></>}</p>}
-    {canManage && onReplayInbound && (health.inboundIsolatedGroups ?? []).map(group => <div key={`${group.bindingId}:${group.reason}`}>
-      {formatMessage({ id: "settings.slackBridge.inboundHeldGroup" }, {
-        channel: channelNames.get(group.raftChannelId) ?? formatMessage({ id: "settings.slackBridge.raftChannel" }),
-        reason: formatMessage({ id: group.reason === "bot_sync_disabled" ? "settings.slackBridge.inboundHeldBotDisabled" : group.reason === "bot_outbound_pending" ? "settings.slackBridge.inboundHeldOutbound" : group.reason === "bot_identity_pending" || group.reason === "actor_identity_pending" ? "settings.slackBridge.inboundHeldIdentity" : "settings.slackBridge.inboundHeldFormat" }),
-        count: group.count,
-      })} <InboundReplayButton bindingId={group.bindingId} bindingEpoch={group.bindingEpoch} reason={group.reason} busy={busy} onReplay={onReplayInbound} />
-    </div>)}
-    <ul className="mt-3 stack-y-2">
-      {(health.inboundIsolated ?? []).map((event) => <li key={event.eventId} className="min-w-0 max-w-full">
-        <span>{formatMessage({ id: "settings.slackBridge.inboundHeldItem" }, {
-          channel: channelNames.get(event.raftChannelId) ?? formatMessage({ id: "settings.slackBridge.raftChannel" }),
-          reason: formatMessage({ id: event.reason === "bot_sync_disabled" ? "settings.slackBridge.inboundHeldBotDisabled" : event.reason === "bot_outbound_pending" ? "settings.slackBridge.inboundHeldOutbound" : event.reason === "bot_identity_pending" || event.reason === "actor_identity_pending"
-            ? "settings.slackBridge.inboundHeldIdentity" : "settings.slackBridge.inboundHeldFormat" }),
-        })}</span>
-        {event.heldAt && <time className="ml-2" dateTime={event.heldAt}>{formatDate(event.heldAt,
-          { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" })}</time>}
-        {canManage && onReplayInbound && <InboundReplayButton bindingId={event.bindingId} bindingEpoch={event.bindingEpoch}
-          eventId={event.eventId} busy={busy} onReplay={onReplayInbound} />}
-      </li>)}
-    </ul>
-  </Banner>;
-}
-
 function HealthPanel({
   snapshot,
   channelNames,
   canManage,
   onManage,
   busy,
-  onRefresh,
+  checking,
+  onRecheck,
   onRetryDelivery,
   onReplayInbound,
 }: {
@@ -355,7 +165,8 @@ function HealthPanel({
   canManage: boolean;
   onManage: () => void;
   busy: boolean;
-  onRefresh: () => void;
+  checking: boolean;
+  onRecheck: () => void;
   onRetryDelivery?: (delivery: { bindingId: string; bindingEpoch: number; deliveryId: string; providerAttempts: number }) => void;
   onReplayInbound?: (event: { bindingId: string; bindingEpoch: number; eventId?: string; reason?: string }) => void;
 }) {
@@ -379,19 +190,31 @@ function HealthPanel({
   const mentionCleanupPending = mentionSync?.state === "synced" && mentionSync.slackError === "cleanup_pending";
   const mentionSyncHint = mentionCleanupPending ? "settings.slackBridge.mentionCleanupPending"
     : mentionSync ? mentionSyncHintId(mentionSync.slackError) : null;
-  const mappedChannelsWithAccessIssues = snapshot.channelPairs
-    .map((pair) => snapshot.slackChannels.find((channel) => channel.id === pair.slackChannelId))
-    .filter((channel): channel is NonNullable<typeof channel> => channel?.isMember !== true);
-  const channelsMissingMembership = mappedChannelsWithAccessIssues
-    .filter((channel) => channel.isMember === false);
-  const hasUnknownMembership = mappedChannelsWithAccessIssues
-    .some((channel) => channel.isMember === undefined);
-  const showMembershipRecovery = health.reason === "audience_mismatch"
-    && mappedChannelsWithAccessIssues.length > 0;
+  const {
+    show: showMembershipRecovery,
+    missing: channelsMissingMembership,
+    unknown: hasUnknownMembership,
+  } = membershipRecovery(snapshot);
+  // Check again goes away with its notice when access is back: if it had
+  // focus, focus moves to the health status (which then reads the new
+  // state), not the page.
+  const statusRef = useRef<HTMLDivElement>(null);
+  const recheckFocusedRef = useRef(false);
+  useLayoutEffect(() => {
+    if (showMembershipRecovery || !recheckFocusedRef.current) return;
+    recheckFocusedRef.current = false;
+    if (document.activeElement === null || document.activeElement === document.body) statusRef.current?.focus();
+  }, [showMembershipRecovery]);
+  const noteRecheckFocused = useCallback(() => { recheckFocusedRef.current = true; }, []);
+  // Some browsers blur an element as it is removed: forget the focus only
+  // after the hand-off above has had its look.
+  const noteRecheckBlurred = useCallback(() => {
+    setTimeout(() => { recheckFocusedRef.current = false; }, 0);
+  }, []);
   return (
     <div className="border-t border-line-hairline pt-4" data-testid="slack-bridge-health">
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0">
+        <div ref={statusRef} tabIndex={-1} className="min-w-0 rounded-control" data-testid="slack-bridge-health-status">
           <SectionEyebrow as="div">{formatMessage({ id: "settings.slackBridge.healthLabel" })}</SectionEyebrow>
           <Badge className="mt-2" appearance="soft" variant={HEALTH_BADGE_VARIANT[health.state]}>
             {formatMessage({ id: HEALTH_LABEL_ID[health.state] })}
@@ -448,16 +271,26 @@ function HealthPanel({
             <Button size="md" variant="ghost" onClick={toggleInviteHelp}>
               {formatMessage({ id: "settings.slackBridge.showInviteSteps" })}
             </Button>
-            <Button size="md" variant="outline" disabled={busy} onClick={onRefresh}>
-              <RefreshCw size={16} />
-              {formatMessage({ id: "settings.slackBridge.refreshAndRecheck" })}
+            {/* #587 site 10: the page also looks by itself when the person
+                comes back from Slack; a press waits out the same minute. */}
+            <Button
+              size="md"
+              variant="ghost"
+              disabled={busy}
+              loading={checking}
+              loadingLabel={formatMessage({ id: "statusLine.checking" })}
+              onClick={onRecheck}
+              onFocus={noteRecheckFocused}
+              onBlur={noteRecheckBlurred}
+              data-testid="slack-bridge-membership-recheck"
+            >
+              {formatMessage({ id: "statusLine.recheck" })}
             </Button>
           </div>
           {showInviteHelp && (
             <ol className="mt-3 list-decimal stack-y-1 pl-5">
               <li>{formatMessage({ id: "settings.slackBridge.inviteStepOpen" })}</li>
               <li>{formatMessage({ id: "settings.slackBridge.inviteStepInvite" })}</li>
-              <li>{formatMessage({ id: "settings.slackBridge.inviteStepReturn" })}</li>
             </ol>
           )}
         </Banner>
@@ -479,24 +312,21 @@ function HealthPanel({
           </ul>
         </Banner>
       )}
-      <SlackAttachmentSourceBanner issues={rawHealth.attachmentSourceIssues} channelNames={channelNames.raft} busy={busy} onRefresh={onRefresh} />
+      <SlackAttachmentSourceBanner issues={rawHealth.attachmentSourceIssues} channelNames={channelNames.raft} />
       <SlackCardEditNoticeBanner notices={rawHealth.cardEditNotices} channelNames={channelNames.raft} />
       {(rawHealth.outboundDeliveries?.length ?? 0) > 0 && (
         <Banner className="mt-4" intent="warning" density="sm" withIcon
           title={formatMessage({ id: "settings.slackBridge.reason.deliveryBlocked" })}
           data-testid="slack-delivery-recovery">
           <p>{formatMessage({ id: "settings.slackBridge.retryDeliveryDescription" })}</p>
-          <div className="mt-3 flex flex-wrap gap-2">
-            {canManage && onRetryDelivery && rawHealth.outboundDeliveries?.map((delivery) => {
+          {canManage && onRetryDelivery && <div className="mt-3 flex flex-wrap gap-2">
+            {rawHealth.outboundDeliveries?.map((delivery) => {
               const binding = rawHealth.bindings.find((candidate) => candidate.id === delivery.bindingId);
               return <DeliveryRetryButton key={delivery.deliveryId} delivery={delivery} onRetry={onRetryDelivery}
                 disabled={busy || binding?.state !== "active"}
                 channelName={channelNames.raft.get(delivery.raftChannelId) ?? formatMessage({ id: "settings.slackBridge.raftChannel" })} />;
             })}
-            <Button size="md" variant="ghost" disabled={busy} onClick={onRefresh}>
-              {formatMessage({ id: "settings.slackBridge.refreshAndRecheck" })}
-            </Button>
-          </div>
+          </div>}
         </Banner>
       )}
       <InboundIsolationNotice snapshot={snapshot} channelNames={channelNames.raft} canManage={canManage}
@@ -592,7 +422,9 @@ type WizardAction =
   | { type: "confirm_disconnect" }
   | { type: "cancel_disconnect" }
   | { type: "edit_mappings" }
-  | { type: "refresh_view"; view: SlackBridgeProvisioningView };
+  | { type: "refresh_view"; view: SlackBridgeProvisioningView }
+  | { type: "checked"; view: SlackBridgeProvisioningView; manual: boolean }
+  | { type: "slack_channels"; view: SlackBridgeProvisioningView };
 
 const INITIAL_WIZARD_STATE: WizardState = {
   view: null,
@@ -685,6 +517,31 @@ function wizardReducer(state: WizardState, action: WizardAction): WizardState {
       }
       return wizardReducer(state, { type: "view", view: action.view });
     }
+    case "checked": {
+      // A look the page took (or Check again) changes what it shows, not
+      // what the person is doing: an open disconnect confirmation stays,
+      // and a look the page took by itself leaves an error on show.
+      const next = wizardReducer(state, { type: "refresh_view", view: action.view });
+      return action.manual
+        ? { ...next, disconnectConfirmed: state.disconnectConfirmed }
+        : { ...next, disconnectConfirmed: state.disconnectConfirmed, error: state.error, partialSuccess: state.partialSuccess };
+    }
+    case "slack_channels": {
+      // #587 site 11: the channel menu's own read. Only the Slack channel
+      // list changes; the pairs being chosen and the edit's baseline stay.
+      // A stage that moved meanwhile is a different page: show it.
+      const current = state.view?.kind === "ready" ? state.view.snapshot : null;
+      const next = action.view.snapshot;
+      if (!current || current.stage !== next.stage) return wizardReducer(state, { type: "checked", view: action.view, manual: false });
+      const slackChannelId = next.slackChannels.some((channel) => channel.id === state.slackChannelId && channel.isMember === true)
+        ? state.slackChannelId
+        : next.slackChannels.find((channel) => channel.isMember === true)?.id ?? "";
+      return {
+        ...state,
+        view: { kind: "ready", snapshot: { ...current, slackChannels: next.slackChannels } },
+        slackChannelId,
+      };
+    }
   }
 }
 
@@ -712,10 +569,21 @@ export default function SlackBridgeSetupWizard({
     mappingBaseline,
   } = state;
 
+  // Bumped by every request the person starts: a health check that was
+  // already out when one starts doesn't overwrite its answer.
+  const requestRevision = useRef(0);
+  const busyRef = useRef(busy);
+  useEffect(() => { busyRef.current = busy; }, [busy]);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
   useEffect(() => {
     let active = true;
     dispatch({ type: "start" });
-    void provider.load()
+    void readSlackBridge(provider)
       .then((next) => {
         if (active) dispatch({ type: "view", view: next });
       })
@@ -740,6 +608,9 @@ export default function SlackBridgeSetupWizard({
   }, [snapshot]);
 
   const mutate = useCallback(async (operation: () => Promise<SlackBridgeProvisioningView>) => {
+    requestRevision.current++;
+    // These requests make the server call Slack too: they start the floor.
+    noteSlackBridgeRead();
     dispatch({ type: "start" });
     try {
       dispatch({ type: "view", view: await operation() });
@@ -752,16 +623,8 @@ export default function SlackBridgeSetupWizard({
     }
   }, []);
 
-  const refresh = useCallback(async () => {
-    dispatch({ type: "start" });
-    try {
-      dispatch({ type: "refresh_view", view: await provider.load() });
-    } catch {
-      dispatch({ type: "error" });
-    }
-  }, [provider]);
-
   const connectAndAuthorize = useCallback(async () => {
+    requestRevision.current++;
     dispatch({ type: "start" });
     try {
       const connected = await provider.connect();
@@ -778,6 +641,7 @@ export default function SlackBridgeSetupWizard({
   }, [onOAuthRedirect, provider]);
 
   const authorize = useCallback(() => {
+    requestRevision.current++;
     dispatch({ type: "start" });
     void provider.beginOAuth()
       .then((result) => {
@@ -813,7 +677,11 @@ export default function SlackBridgeSetupWizard({
       : finishSlackBridgeSetup({ provider, pairs }));
   }, [editingMappings, mappingBaseline, mutate, pairs, provider]);
 
-  const startEditingMappings = useCallback(() => dispatch({ type: "edit_mappings" }), []);
+  const startEditingMappings = useCallback(() => {
+    // An automatic read already out doesn't swap the edit's baseline.
+    requestRevision.current++;
+    dispatch({ type: "edit_mappings" });
+  }, []);
   const confirmDisconnect = useCallback(() => dispatch({ type: "confirm_disconnect" }), []);
   const cancelDisconnect = useCallback(() => dispatch({ type: "cancel_disconnect" }), []);
 
@@ -876,15 +744,49 @@ export default function SlackBridgeSetupWizard({
     if (provider.replayInbound) void mutate(() => provider.replayInbound!(event));
   }, [mutate, provider]);
 
+  // #587 site 12: a verify press shows its own loading state ("Verifying…",
+  // or "Checking…" for a bridge already in use) until the answer lands. Never
+  // run by itself: verifying and enabling are one request, and the page
+  // doesn't enable the bridge on the person's behalf.
+  const [verifying, setVerifying] = useState(false);
+  const verify = useCallback(async (operation: () => Promise<SlackBridgeProvisioningView>) => {
+    setVerifying(true);
+    try {
+      await mutate(operation);
+    } finally {
+      setVerifying(false);
+    }
+  }, [mutate]);
+
   const retryFinishSetup = useCallback(() => {
-    void mutate(() => verifyAndEnableSlackBridge(provider));
-  }, [mutate, provider]);
+    void verify(() => verifyAndEnableSlackBridge(provider));
+  }, [verify, provider]);
 
   const enableBridge = useCallback(() => {
-    void mutate(() => preflightPassed
+    void verify(() => preflightPassed
       ? provider.enable()
       : verifyAndEnableSlackBridge(provider));
-  }, [mutate, preflightPassed, provider]);
+  }, [verify, preflightPassed, provider]);
+
+  // When the verify button that had focus goes (the step passed, or moved,
+  // or Check again moved into a new failure notice), focus moves to the
+  // bridge's title, not the page.
+  const titleRef = useRef<HTMLHeadingElement>(null);
+  const verifyFocusedRef = useRef(false);
+  const stage = snapshot?.stage;
+  const hasPreflight = !!snapshot?.preflight;
+  useLayoutEffect(() => {
+    if (!verifyFocusedRef.current) return;
+    if (document.activeElement !== null && document.activeElement !== document.body) return;
+    verifyFocusedRef.current = false;
+    titleRef.current?.focus();
+  }, [stage, hasPreflight]);
+  const noteVerifyFocused = useCallback(() => { verifyFocusedRef.current = true; }, []);
+  // Some browsers blur an element as it is removed: forget the focus only
+  // after the hand-off above has had its look.
+  const noteVerifyBlurred = useCallback(() => {
+    setTimeout(() => { verifyFocusedRef.current = false; }, 0);
+  }, []);
 
   const disconnect = useCallback(() => {
     void mutate(() => provider.disconnect!(disconnectConnectionEpoch));
@@ -894,6 +796,7 @@ export default function SlackBridgeSetupWizard({
   // OAuth callback); disconnecting revokes them. Offered wherever disconnect is.
   const canReauthorize = canDisconnect && snapshot?.stage !== "oauth" && !!provider.beginReauthorization;
   const reauthorize = useCallback(() => {
+    requestRevision.current++;
     dispatch({ type: "start" });
     void provider.beginReauthorization!()
       .then((result) => {
@@ -906,6 +809,76 @@ export default function SlackBridgeSetupWizard({
   // The pairs-editing area keeps its own hint; elsewhere the notice carries the action.
   const showAuthorizerMissing = !!snapshot?.needsSlackReauthorization
     && (snapshot.stage === "enable" || (snapshot.stage === "health" && !editingMappings));
+
+  // #587 site 10: while a health notice waits on Slack, look again when the
+  // person comes back to the tab, at most once a minute per tab (Slack's
+  // shared quota, see slackBridgeReadFloor). Check again waits out the same
+  // minute. A look the page takes by itself is silent: a failure keeps what
+  // is shown, and it skips while one of the person's requests is out.
+  const check = useCallback(async (manual: boolean) => {
+    // Taken before Check again waits out the minute: a request the person
+    // starts meanwhile has its own answer, and this check gives way to it.
+    const revision = requestRevision.current;
+    if (manual) await waitSlackBridgeFloor(slackBridgeReadWaitMs());
+    else if (slackBridgeReadWaitMs() > 0) return;
+    // The person left the page, or started a request of their own, while
+    // Check again waited out the minute.
+    if (!mounted.current || busyRef.current || requestRevision.current !== revision) return;
+    try {
+      const next = await withSlackBridgeCheckTimeout(readSlackBridge(provider));
+      if (requestRevision.current === revision) dispatch({ type: "checked", view: next, manual });
+    } catch {
+      if (manual && requestRevision.current === revision) dispatch({ type: "error" });
+    }
+  }, [provider]);
+  const healthWaiting = snapshot?.stage === "health" && !editingMappings && healthNoticesWaiting(snapshot);
+  const { checking, recheck } = useStatusRecheck({ check, waiting: healthWaiting, enabled: healthWaiting });
+
+  const readSlackChannels = useCallback(async () => {
+    // Not while one of the person's requests is out: its answer is the page.
+    if (busyRef.current) return false;
+    const revision = requestRevision.current;
+    const next = await readSlackBridge(provider);
+    if (requestRevision.current !== revision || busyRef.current) return false;
+    dispatch({ type: "slack_channels", view: next });
+    return true;
+  }, [provider]);
+  const slackChannelInput = useRef<HTMLInputElement>(null);
+  const focusSlackChannelInput = useCallback(() => slackChannelInput.current, []);
+  const choosingChannels = canManage
+    && (snapshot?.stage === "channels" || (snapshot?.stage === "health" && editingMappings));
+  const slackChannelRead = useSlackChannelListRead({ read: readSlackChannels, enabled: choosingChannels });
+
+  // A bridge already in use that fails its checks: Check again, in the
+  // failure. It runs the checks again; only if they pass and every binding is
+  // still active in that fresh answer does it confirm the bridge (enable()),
+  // which the server needs before it shows Health. A bridge paused elsewhere
+  // meanwhile is not switched back on.
+  const recheckInFailure = canManage && existingActiveBridge && !preflightPassed;
+  const recheckBridge = useCallback(() => {
+    void verify(async () => {
+      const checked = await provider.runPreflight();
+      const bindings = checked.snapshot.rawHealth?.bindings ?? [];
+      const stillInUse = bindings.length > 0 && bindings.every((binding) => binding.state === "active");
+      if (!isSlackBridgePreflightPassed(checked.snapshot.preflight) || !stillInUse) return checked;
+      return provider.enable();
+    });
+  }, [verify, provider]);
+  const checkAgain = (
+    <Button
+      variant="ghost"
+      size="md"
+      disabled={busy && !verifying}
+      loading={verifying}
+      loadingLabel={formatMessage({ id: "statusLine.checking" })}
+      onClick={recheckBridge}
+      onFocus={noteVerifyFocused}
+      onBlur={noteVerifyBlurred}
+      data-testid="slack-bridge-verify-recheck"
+    >
+      {formatMessage({ id: "statusLine.recheck" })}
+    </Button>
+  );
 
   if (busy && !view) {
     return <Card className="p-4 text-callout text-foreground-muted">{formatMessage({ id: "settings.slackBridge.loading" })}</Card>;
@@ -927,7 +900,7 @@ export default function SlackBridgeSetupWizard({
         <div className="min-w-0">
           <SectionEyebrow as="div">{formatMessage({ id: "settings.slackBridge.eyebrow" })}</SectionEyebrow>
           {/* The title and the step rail say it; each step keeps its own setup line (setup steps are out of scope for cuts). */}
-          <h3 className="mt-1 text-headline text-foreground">{formatMessage({ id: "settings.slackBridge.title" })}</h3>
+          <h3 ref={titleRef} tabIndex={-1} className="mt-1 rounded-control text-headline text-foreground" data-testid="slack-bridge-title">{formatMessage({ id: "settings.slackBridge.title" })}</h3>
         </div>
         {!canManage && (
           <Badge appearance="soft" variant="muted">
@@ -946,7 +919,6 @@ export default function SlackBridgeSetupWizard({
       {snapshot.stage === "connect" && (
         <div className="border-t border-line-hairline pt-4">
           <div className="text-subhead font-semibold text-foreground">{formatMessage({ id: "settings.slackBridge.connectTitle" })}</div>
-          <p className="mt-1 text-footnote text-foreground-muted">{formatMessage({ id: "settings.slackBridge.connectDescription" })}</p>
           {canManage && (
             <Button className="mt-3" variant="accent" size="md" disabled={busy} onClick={connectAndAuthorize}>
               {formatMessage({ id: "settings.slackBridge.connect" })}
@@ -958,7 +930,6 @@ export default function SlackBridgeSetupWizard({
       {snapshot.stage === "oauth" && (
         <div className="border-t border-line-hairline pt-4">
           <div className="text-subhead font-semibold text-foreground">{formatMessage({ id: "settings.slackBridge.oauthTitle" })}</div>
-          <p className="mt-1 text-footnote text-foreground-muted">{formatMessage({ id: "settings.slackBridge.oauthDescription" })}</p>
           {canManage && (
             <Button
               className="mt-3"
@@ -1016,12 +987,18 @@ export default function SlackBridgeSetupWizard({
                 size="compact"
               >
                 <ComboboxSelect
+                  ref={slackChannelInput}
                   value={slackChannelId || null}
                   onValueChange={selectSlackChannel}
+                  onOpenChange={slackChannelRead.onMenuOpenChange}
                   options={slackChannelOptions}
                   aria-label={formatMessage({ id: "settings.slackBridge.slackChannel" })}
+                  aria-describedby={slackChannelRead.failed ? "slack-bridge-channels-read-failed" : undefined}
+                  status={slackChannelRead.failed ? "warning" : undefined}
                   placeholder={formatMessage({ id: "settings.slackBridge.searchChannels" })}
                   emptyContent={formatMessage({ id: "settings.slackBridge.noMatchingChannels" })}
+                  loading={slackChannelRead.reading && slackChannelRead.menuOpen}
+                  loadingContent={formatMessage({ id: "settings.slackBridge.readingChannels" })}
                   disabled={busy}
                   showArrow
                   autoHighlight
@@ -1041,12 +1018,12 @@ export default function SlackBridgeSetupWizard({
                   <Plus size={16} />
                   {formatMessage({ id: "settings.slackBridge.addPair" })}
                 </Button>
-                <Button size="md" variant="ghost" disabled={busy} onClick={refresh}>
-                  <RefreshCw size={16} />
-                  {formatMessage({ id: "settings.slackBridge.refreshChannels" })}
-                </Button>
               </div>
             </div>
+          )}
+          {canManage && slackChannelRead.failed && (
+            <SlackChannelsReadFailed id="slack-bridge-channels-read-failed" retrying={slackChannelRead.retrying}
+              disabled={busy} onRetry={slackChannelRead.retry} returnFocusTo={focusSlackChannelInput} />
           )}
           <ul className="stack-y-2" aria-label={formatMessage({ id: "settings.slackBridge.selectedPairs" })}>
             {pairs.map((pair) => {
@@ -1100,7 +1077,17 @@ export default function SlackBridgeSetupWizard({
             <PreflightResults preflight={snapshot.preflight} passed={preflightPassed} />
           )}
           {canManage && (
-            <Button className="mt-3" variant="accent" size="md" disabled={busy} onClick={retryFinishSetup}>
+            <Button
+              className="mt-3"
+              variant="accent"
+              size="md"
+              disabled={busy && !verifying}
+              loading={verifying}
+              loadingLabel={formatMessage({ id: "settings.slackBridge.verifying" })}
+              onClick={retryFinishSetup}
+              onFocus={noteVerifyFocused}
+              onBlur={noteVerifyBlurred}
+            >
               {formatMessage({ id: "settings.slackBridge.retryFinishSetup" })}
             </Button>
           )}
@@ -1113,22 +1100,26 @@ export default function SlackBridgeSetupWizard({
             <AuthorizerMissingNotice canReauthorize={canReauthorize} busy={busy} onReauthorize={reauthorize} />
           )}
           {snapshot.preflight ? (
-            <PreflightResults preflight={snapshot.preflight} passed={preflightPassed} failureMessageId={preflightFailureMessageId} />
+            <PreflightResults preflight={snapshot.preflight} passed={preflightPassed} failureMessageId={preflightFailureMessageId}
+              failureAction={recheckInFailure ? checkAgain : undefined} />
           ) : (
-            <Banner intent="warning" density="sm" icon={<AlertTriangle size={16} />}>
+            <Banner intent="warning" density="sm" icon={<AlertTriangle size={16} />} actions={recheckInFailure ? checkAgain : undefined}>
               {formatMessage({ id: preflightFailureMessageId })}
             </Banner>
           )}
-          {canManage && (
+          {canManage && !recheckInFailure && (
             <div className="flex justify-end">
               <Button
                 variant={showAuthorizerMissing ? "outline" : "accent"}
                 size="md"
-                disabled={busy}
+                disabled={busy && !verifying}
+                loading={verifying}
+                loadingLabel={formatMessage({ id: "settings.slackBridge.verifying" })}
                 onClick={enableBridge}
+                onFocus={noteVerifyFocused}
+                onBlur={noteVerifyBlurred}
               >
-                {formatMessage({ id: existingActiveBridge
-                  ? "settings.slackBridge.action.retryVerification" : "settings.slackBridge.retryFinishSetup" })}
+                {formatMessage({ id: "settings.slackBridge.retryFinishSetup" })}
               </Button>
             </div>
           )}
@@ -1147,7 +1138,8 @@ export default function SlackBridgeSetupWizard({
           canManage={canManage}
           onManage={startEditingMappings}
           busy={busy}
-          onRefresh={refresh}
+          checking={checking}
+          onRecheck={recheck}
           onRetryDelivery={provider.retryDelivery ? retryDelivery : undefined}
           onReplayInbound={provider.replayInbound ? replayInbound : undefined}
         />

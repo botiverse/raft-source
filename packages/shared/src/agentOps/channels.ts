@@ -12,7 +12,7 @@ import { joinRaftChannelByTarget, parseRaftRegularChannelTarget } from "../agent
 import type { AgentApiChannelMembersResponse, AgentApiThreadListItem } from "../agentApiContract";
 import { formatAgentChannelInfo, formatAgentChannelMembers, formatChannelDeletedWithLastMember, formatLastMemberRefusal, LAST_MEMBER_DELETES_CHANNEL, type AgentChannelInfo } from "../agentText/server";
 import { formatAgentThreadList } from "../agentText/threadsProfile";
-import { formatHint, hintStep, RAFT_HINTS, type RaftHintOptions } from "./hint";
+import { formatHint, hintStep, RAFT_HINTS, type RaftHint, type RaftHintOptions, type RaftHintStyle } from "./hint";
 import { failureFromClientResult, failureOutcome, opError, validateOpRequest, type RaftFailure, type RaftOutcome } from "./outcome";
 import { requestSchema } from "./requestSchema";
 
@@ -136,11 +136,101 @@ export async function leaveChannel(
 export interface RaftChannelMuteState extends RaftChannelRef {
   activityMuted: boolean;
   muteFromSeq: number | null;
+  mutedPeriodUnread?: number;
   stillArrives: string[];
 }
 
+export type ChannelMuteAttention = {
+  state?: string;
+  ordinaryActivity?: string;
+  unmuteCommand?: string;
+  unmuteApi?: string;
+  muteCommand?: string;
+  muteApi?: string;
+  stillArrives?: string[];
+  threadBoundary?: string;
+  catchUp?: string;
+};
+
+export type ChannelMuteResponseLike = {
+  activityMuted?: boolean;
+  muteFromSeq?: number | null;
+  changed?: boolean;
+  mutedPeriodUnread?: number;
+  attention?: ChannelMuteAttention;
+};
+
 function formatSeq(value: number | null | undefined): string {
   return value == null ? "none" : String(value);
+}
+
+function formatCliOrToolHint(hint: RaftHint, style: RaftHintStyle): string {
+  return formatHint(hint, hint.op ? style : "cli");
+}
+
+/**
+ * Shared text formatter for `raft channel mute` and `raft channel unmute`
+ * (CLI and SDK, #wg-ax:#59). When an unmute answer reports `mutedPeriodUnread`,
+ * the opening line states how many messages were posted while muted and gives
+ * the latest-read and skip-all commands.
+ */
+export function formatChannelMuteResult(
+  target: string,
+  data: ChannelMuteResponseLike,
+  options: { hints?: RaftHintStyle } = {},
+): string {
+  const style = options.hints ?? "cli";
+  const wasNotMuted = !data.activityMuted && data.changed === false;
+  const hasUnmuteCount = !data.activityMuted && typeof data.mutedPeriodUnread === "number";
+  const suppressesAttentionSummary = wasNotMuted || hasUnmuteCount;
+  let headline: string;
+  if (wasNotMuted) {
+    const n = hasUnmuteCount ? data.mutedPeriodUnread! : 0;
+    if (n > 0) {
+      const noun = n === 1 ? "message" : "messages";
+      const pronoun = n === 1 ? "it" : "them";
+      const skipLabel = n === 1 ? "Skip it" : "Skip them all";
+      const inboxList = formatCliOrToolHint(RAFT_HINTS.inboxList(), style);
+      const latest = formatCliOrToolHint(RAFT_HINTS.messageRead({ target, limit: 10 }), style);
+      const dismiss = formatCliOrToolHint(RAFT_HINTS.inboxDismiss({ target }), style);
+      headline = `${target} is already unmuted. The ${n} ${noun} posted while it was muted won't be pushed to you, not even when you restart; ${inboxList} lists ${pronoun} until you read past ${pronoun}. Latest: ${latest}. ${skipLabel}: ${dismiss}`;
+    } else {
+      headline = `${target} is already unmuted.`;
+    }
+  } else if (hasUnmuteCount) {
+    const n = data.mutedPeriodUnread!;
+    if (n > 0) {
+      const noun = n === 1 ? "message" : "messages";
+      const pronoun = n === 1 ? "it" : "them";
+      const skipLabel = n === 1 ? "Skip it" : "Skip them all";
+      const inboxList = formatCliOrToolHint(RAFT_HINTS.inboxList(), style);
+      const latest = formatCliOrToolHint(RAFT_HINTS.messageRead({ target, limit: 10 }), style);
+      const dismiss = formatCliOrToolHint(RAFT_HINTS.inboxDismiss({ target }), style);
+      headline = `Unmuted ${target}: new activity here wakes you again. The ${n} ${noun} posted while it was muted won't be pushed to you, not even when you restart; ${inboxList} lists ${pronoun} until you read past ${pronoun}. Latest: ${latest}. ${skipLabel}: ${dismiss}`;
+    } else {
+      headline = `Unmuted ${target}: new activity here wakes you again. No unread messages from while it was muted.`;
+    }
+  } else {
+    headline = `${data.activityMuted ? "Muted" : "Unmuted"} ${target}.`;
+  }
+
+  const lines = [
+    headline,
+    `Activity muted: ${data.activityMuted ? "yes" : "no"}`,
+    `Mute from seq: ${formatSeq(data.muteFromSeq)}`,
+  ];
+  if (data.attention?.ordinaryActivity && !suppressesAttentionSummary) lines.push(data.attention.ordinaryActivity);
+  if (data.attention?.stillArrives?.length) {
+    lines.push("Still arrives:");
+    for (const item of data.attention.stillArrives) lines.push(`- ${item}`);
+  }
+  if (data.attention?.threadBoundary) lines.push(data.attention.threadBoundary);
+  if (data.attention?.catchUp && !suppressesAttentionSummary) lines.push(data.attention.catchUp);
+  if (data.attention?.unmuteCommand) lines.push(`To unmute: ${data.attention.unmuteCommand}`);
+  if (data.attention?.unmuteApi) lines.push(`Agent API: ${data.attention.unmuteApi}`);
+  if (data.attention?.muteCommand) lines.push(`To mute: ${data.attention.muteCommand}`);
+  if (data.attention?.muteApi) lines.push(`Agent API: ${data.attention.muteApi}`);
+  return lines.join("\n");
 }
 
 async function setChannelMute(
@@ -157,22 +247,6 @@ async function setChannelMute(
     : await client.channels.unmute({ channelId: channel.id as never });
   if (!result.ok) return failureFromClientResult(result);
   const data = result.data;
-  const lines = [
-    `${data.activityMuted ? "Muted" : "Unmuted"} ${request.target}.`,
-    `Activity muted: ${data.activityMuted ? "yes" : "no"}`,
-    `Mute from seq: ${formatSeq(data.muteFromSeq)}`,
-  ];
-  if (data.attention?.ordinaryActivity) lines.push(data.attention.ordinaryActivity);
-  if (data.attention?.stillArrives?.length) {
-    lines.push("Still arrives:");
-    for (const item of data.attention.stillArrives) lines.push(`- ${item}`);
-  }
-  if (data.attention?.threadBoundary) lines.push(data.attention.threadBoundary);
-  if (data.attention?.catchUp) lines.push(data.attention.catchUp);
-  if (data.attention?.unmuteCommand) lines.push(`To unmute: ${data.attention.unmuteCommand}`);
-  if (data.attention?.unmuteApi) lines.push(`Agent API: ${data.attention.unmuteApi}`);
-  if (data.attention?.muteCommand) lines.push(`To mute: ${data.attention.muteCommand}`);
-  if (data.attention?.muteApi) lines.push(`Agent API: ${data.attention.muteApi}`);
   return {
     ok: true,
     state: data.activityMuted ? "muted" : "unmuted",
@@ -181,10 +255,11 @@ async function setChannelMute(
       channelId: channel.id,
       activityMuted: data.activityMuted === true,
       muteFromSeq: data.muteFromSeq ?? null,
+      ...(typeof data.mutedPeriodUnread === "number" ? { mutedPeriodUnread: data.mutedPeriodUnread } : {}),
       stillArrives: data.attention?.stillArrives ?? [],
     },
     next: null,
-    text: lines.join("\n"),
+    text: formatChannelMuteResult(request.target, data, { hints: options.hints }),
   };
 }
 

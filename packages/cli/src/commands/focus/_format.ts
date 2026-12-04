@@ -5,6 +5,7 @@
 
 import type { AgentApiResponseByRoute } from "@botiverse/raft-shared";
 import { foldAgentOneLineText, formatHint, parseAgentTaskRef, RAFT_HINTS } from "@botiverse/raft-shared/src/agentCliSurface";
+import { formatWorkerProgressPart, WORKER_ROW_PROGRESS_MAX_CHARS } from "@botiverse/raft-shared/src/agentText/workerCli";
 
 type FocusEntry = AgentApiResponseByRoute["focusList"]["entries"][number];
 type FocusListing = Pick<AgentApiResponseByRoute["focusList"], "entries" | "limit">;
@@ -15,10 +16,21 @@ export function focusTargetLabel(target: string): string {
   return parseAgentTaskRef(oneLine) ? `task ${oneLine}` : oneLine;
 }
 
+/**
+ * An entry as the list names it: one of the agent's Workers holds it (the
+ * Computer marked it `delegated`): `task #proj:#7 (with w1; progress 4m ago: …)`.
+ */
+function focusEntryLabel(entry: FocusEntry): string {
+  const label = focusTargetLabel(entry.target);
+  const held = entry.delegated;
+  if (!held) return label;
+  return `${label} (with ${held.worker}${held.progress ? `; ${formatWorkerProgressPart(held.progress, WORKER_ROW_PROGRESS_MAX_CHARS)}` : ""})`;
+}
+
 /** `Focused (2 of 3): a, b`, or null when nothing is focused. */
 function focusedLine({ entries, limit }: FocusListing): string | null {
   if (entries.length === 0) return null;
-  return `Focused (${entries.length} of ${limit}): ${entries.map((entry) => focusTargetLabel(entry.target)).join(", ")}`;
+  return `Focused (${entries.length} of ${limit}): ${entries.map(focusEntryLabel).join(", ")}`;
 }
 
 function evictedLine(entry: FocusEntry): string {

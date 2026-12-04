@@ -143,13 +143,13 @@ export function sidebarSkeletonRows(remembered: number | null, fallback: number)
   return remembered ?? fallback;
 }
 
-// Whether each entry row that appears only once an answer arrives (Drafts:
-// its server flag; Assistant: the assistant API) was shown the last time it
+// Whether each entry row that appears only once an answer arrives (Assistant:
+// the assistant API) was shown the last time it
 // was known on this server, so on the next start it is drawn from the outset
 // instead of pushing everything below it down when the answer lands.
 // `slock:sidebarEntry:{userId}:{serverId}:{entry}` = "1" | "0".
 
-export type SidebarEntryRow = "drafts" | "assistant";
+export type SidebarEntryRow = "assistant";
 
 const ENTRY_STORAGE_PREFIX = "slock:sidebarEntry";
 

@@ -76,7 +76,7 @@ test("supports(): OpenCode runs here from 1.18.30 (1.x) and 2.0.27 (2.x), below 
   }
   const windows = await harness({ deps: { ...opencodeDeps(), platform: "win32" } });
   try {
-    assert.deepEqual(windows.host.supports(request({ config: opencodeConfig() })), { ok: false, reason: "platform_unsupported" });
+    assert.deepEqual(windows.host.supports(request({ config: opencodeConfig() })), { ok: true });
   } finally {
     await windows.cleanup();
   }

@@ -53,6 +53,11 @@ const FIXTURES: Record<ActionCardActionType, { action: StoredActionCardAction; r
     // The person also added bob in the dialog, so the result lists who was added.
     result: { kind: "channel-members", channelId: ID.general, channelName: "general", addedHumanIds: [ID.alice, ID.bob], addedAgentIds: [ID.scout] },
   },
+  "channel:invite_external": {
+    // As the card's message holds it: the channel's id and how many addresses, never the addresses.
+    action: { type: "channel:invite_external", channel: ID.general, addresses: 2, draftHint: "They are the launch contacts Sam named above." },
+    result: { kind: "external-invites", channelId: ID.general, addresses: 2 },
+  },
   "integration:approve_agent_login": {
     action: { type: "integration:approve_agent_login", requestId: ID.request, agentId: ID.scout, agentName: "scout", clientId: ID.client, clientKey: "stamp", clientName: "Stamp", scopes: ["identity:read", "messages:read"], draftHint: "scout wants to sign in to Stamp." },
     result: { kind: "agent-integration-login", requestId: ID.request, agentId: ID.scout, agentName: "scout", clientId: ID.client, clientKey: "stamp", clientName: "Stamp", scopes: ["identity:read"], grantId: null },
@@ -147,6 +152,7 @@ test("each type's header icon is the one the web shows for it (ActionCardSpecCar
     "agent:create": "bot", // Bot
     "agent:migrate": "bot", // Bot
     "channel:add_member": "user_plus", // UserPlus
+    "channel:invite_external": "user_plus", // UserPlus
     "integration:approve_agent_login": "key", // KeyRound
     "integration:install_marketplace_app": "package", // Package
     "integration:register_app": "app", // AppWindow
@@ -248,24 +254,24 @@ const EVIL = "https://evil.example/x";
 test("no button ever navigates to a URL, whatever URLs an agent or App put on the card", () => {
   const urls: Record<ActionCardActionType, { action: StoredActionCardAction; result: ActionCardResult | null }> = {
     ...FIXTURES,
-    "channel:create": { action: { ...FIXTURES["channel:create"].action, description: EVIL, draftHint: EVIL } as ActionCardAction, result: FIXTURES["channel:create"].result },
+    "channel:create": { action: { ...FIXTURES["channel:create"].action, description: EVIL, draftHint: EVIL } as StoredActionCardAction, result: FIXTURES["channel:create"].result },
     "integration:install_marketplace_app": {
-      action: { ...FIXTURES["integration:install_marketplace_app"].action, setupUrl: EVIL, setupDescription: EVIL, clientName: EVIL, draftHint: EVIL } as ActionCardAction,
+      action: { ...FIXTURES["integration:install_marketplace_app"].action, setupUrl: EVIL, setupDescription: EVIL, clientName: EVIL, draftHint: EVIL } as StoredActionCardAction,
       result: { ...FIXTURES["integration:install_marketplace_app"].result!, setupUrl: EVIL, clientName: EVIL } as ActionCardResult,
     },
     "integration:register_app": {
-      action: { ...FIXTURES["integration:register_app"].action, returnUrl: EVIL, homepageUrl: EVIL, agentManifestUrl: EVIL, setupUrl: EVIL, setupDescription: EVIL, name: EVIL } as ActionCardAction,
+      action: { ...FIXTURES["integration:register_app"].action, returnUrl: EVIL, homepageUrl: EVIL, agentManifestUrl: EVIL, setupUrl: EVIL, setupDescription: EVIL, name: EVIL } as StoredActionCardAction,
       result: { ...FIXTURES["integration:register_app"].result!, returnUrl: EVIL, homepageUrl: EVIL, agentManifestUrl: EVIL, setupUrl: EVIL, clientName: EVIL } as ActionCardResult,
     },
     "integration:update_app_registration": {
-      action: { ...FIXTURES["integration:update_app_registration"].action, returnUrl: EVIL, homepageUrl: EVIL, agentManifestUrl: EVIL, setupUrl: EVIL } as ActionCardAction,
+      action: { ...FIXTURES["integration:update_app_registration"].action, returnUrl: EVIL, homepageUrl: EVIL, agentManifestUrl: EVIL, setupUrl: EVIL } as StoredActionCardAction,
       result: { kind: "integration-app-registration", mode: "update", clientId: ID.client, clientKey: "reminder", clientName: EVIL, returnUrl: EVIL, homepageUrl: EVIL, agentManifestUrl: EVIL, setupUrl: EVIL, scopes: [] },
     },
     "integration:approve_agent_login": {
-      action: { ...FIXTURES["integration:approve_agent_login"].action, clientName: EVIL } as ActionCardAction,
+      action: { ...FIXTURES["integration:approve_agent_login"].action, clientName: EVIL } as StoredActionCardAction,
       result: { ...FIXTURES["integration:approve_agent_login"].result!, clientName: EVIL } as ActionCardResult,
     },
-    "feedback:submit": { action: { ...FIXTURES["feedback:submit"].action, message: EVIL } as ActionCardAction, result: FIXTURES["feedback:submit"].result },
+    "feedback:submit": { action: { ...FIXTURES["feedback:submit"].action, message: EVIL } as StoredActionCardAction, result: FIXTURES["feedback:submit"].result },
     "plan:upgrade": { action: { type: "plan:upgrade", reason: EVIL }, result: null },
     "agent:migrate": { action: { ...FIXTURES["agent:migrate"].action, suggestedComputer: EVIL, draftHint: EVIL } as StoredActionCardAction, result: FIXTURES["agent:migrate"].result },
   };
@@ -283,19 +289,20 @@ test("no button ever navigates to a URL, whatever URLs an agent or App put on th
 
 test("agent and App text never becomes a template: braces in it stay plain text", () => {
   const fuzz = "{x} {{y}} } {z";
-  const actions: ActionCardAction[] = [
+  const actions: StoredActionCardAction[] = [
     { type: "channel:create", name: fuzz, visibility: "public", description: fuzz, draftHint: fuzz },
     { type: "agent:create", name: fuzz, description: fuzz, hosting: "antiproton", model: fuzz, draftHint: fuzz },
     { type: "channel:add_member", channel: fuzz, humans: [fuzz], draftHint: fuzz },
-    { ...FIXTURES["integration:approve_agent_login"].action, agentName: fuzz, clientName: fuzz, clientKey: fuzz, scopes: [fuzz], draftHint: fuzz } as ActionCardAction,
-    { ...FIXTURES["integration:install_marketplace_app"].action, agentName: fuzz, clientName: fuzz, setupDescription: fuzz, installScopes: [fuzz], installGroups: [fuzz], draftHint: fuzz } as ActionCardAction,
+    { ...FIXTURES["integration:approve_agent_login"].action, agentName: fuzz, clientName: fuzz, clientKey: fuzz, scopes: [fuzz], draftHint: fuzz } as StoredActionCardAction,
+    { ...FIXTURES["integration:install_marketplace_app"].action, agentName: fuzz, clientName: fuzz, setupDescription: fuzz, installScopes: [fuzz], installGroups: [fuzz], draftHint: fuzz } as StoredActionCardAction,
     { type: "integration:register_app", name: fuzz, clientKey: fuzz, returnUrl: fuzz, setupDescription: fuzz, scopes: [], draftHint: fuzz },
     { type: "integration:update_app_registration", clientKey: fuzz, name: fuzz, setupDescription: fuzz, draftHint: fuzz },
     { type: "integration:recover_app_owner", clientKey: fuzz, targetAgent: fuzz, draftHint: fuzz },
-    { ...FIXTURES["integration:connect_mcp"].action, draftHint: fuzz } as ActionCardAction,
+    { ...FIXTURES["integration:connect_mcp"].action, draftHint: fuzz } as StoredActionCardAction,
     { type: "feedback:submit", feedbackType: "idea", message: fuzz, draftHint: fuzz },
     { type: "plan:upgrade", reason: fuzz, gate: "joint_channel_host_limit" },
     { type: "agent:migrate", suggestedComputer: fuzz, draftHint: fuzz },
+    { type: "channel:invite_external", channel: fuzz, addresses: 20, draftHint: fuzz },
   ];
   const results: ActionCardResult[] = [
     { kind: "channel", id: fuzz, name: fuzz },
@@ -320,7 +327,7 @@ test("agent and App text never becomes a template: braces in it stay plain text"
  * their maximum, scope and group ids of `scope` characters, names of `name`
  * and agent prose of `prose` CJK characters (3 bytes each), all 7 locales.
  */
-function biggest(name: number, prose: number, scope: number, groups: number): Record<ActionCardActionType, { action: ActionCardAction; result: ActionCardResult | null; ctx: ActionCardSpecBuildContext }> {
+function biggest(name: number, prose: number, scope: number, groups: number): Record<ActionCardActionType, { action: StoredActionCardAction; result: ActionCardResult | null; ctx: ActionCardSpecBuildContext }> {
   const many = (prefix: string, n: number) => Array.from({ length: n }, (_, i) => `${prefix}${i.toString(16).padStart(4, "0")}-1d2a-4f6b-9c3d-5e7f8a9b0c1d`);
   const humans = many("0b1e", 64);
   const agentIds = many("2d3a", 64);
@@ -371,7 +378,12 @@ function biggest(name: number, prose: number, scope: number, groups: number): Re
     "feedback:submit": { action: { type: "feedback:submit", feedbackType: "idea", message: text(10_000), draftHint: text(2000) }, result: FIXTURES["feedback:submit"].result },
     "plan:upgrade": { action: { type: "plan:upgrade", reason: text(200), gate: "history_30d" }, result: null },
     "agent:migrate": { action: { ...FIXTURES["agent:migrate"].action, draftHint: text(2000) }, result: FIXTURES["agent:migrate"].result },
-  } as Record<ActionCardActionType, { action: ActionCardAction; result: ActionCardResult | null }>;
+    "channel:invite_external": {
+      // The card holds the count, never the addresses (Warden ca4a0ab4): its biggest is the longest reason.
+      action: { type: "channel:invite_external", channel: ID.general, addresses: 20, draftHint: text(2000) },
+      result: FIXTURES["channel:invite_external"].result,
+    },
+  } as Record<ActionCardActionType, { action: StoredActionCardAction; result: ActionCardResult | null }>;
   return Object.fromEntries(Object.entries(big).map(([type, fixture]) => [type, { ...fixture, ctx }])) as ReturnType<typeof biggest>;
 }
 const cardBytes = (card: ActionCardSpecCard) => new TextEncoder().encode(JSON.stringify(card)).length;
@@ -1188,9 +1200,10 @@ test("the gate measures the card in every state with the real builders, and name
   assert.equal(measured.threshold, QUESTION_CARD_SIZE_THRESHOLD);
   assert.equal(QUESTION_CARD_SIZE_THRESHOLD, 20_890, "24576 less 15%");
   assert.ok(measured.ok);
-  assert.deepEqual(Object.keys(measured.states).sort(), ["answered", "expired", "unanswered", "withdrawn"]);
+  assert.deepEqual(Object.keys(measured.states).sort(), ["answered", "closed", "expired", "unanswered", "withdrawn"]);
   assert.equal(measured.bytes, Math.max(...Object.values(measured.states)));
   assert.equal(measured.states.withdrawn, measured.states.unanswered, "the frame paints withdrawn and expired");
+  assert.equal(measured.states.closed, measured.states.unanswered, "and closed");
   // The unanswered state is the card prepare would store, names at their longest.
   assert.ok(measured.states.unanswered >= storedBytes(QUESTION, { ...AGENT_CTX, names }));
   assert.deepEqual(measured.perQuestion.map((each) => each.id), ["window", "envs", "notes"]);
@@ -1214,22 +1227,28 @@ test("the gate: max-length English passes, and every state it can reach is withi
   assert.ok(storedBytes(action, { ...AGENT_CTX, names, result: all }) <= measured.bytes);
 });
 
-test("the gate: every field at its limit passes, in Chinese and in emoji (an answered card keeps no form); over the threshold is refused, naming each question", () => {
+test("the gate: every field at its limit passes in Chinese (an answered card keeps no form); in emoji it is refused, naming each question", () => {
   // At 4 questions of 4 options, with no form on an answered card (PR2), the largest state of any
-  // schema-valid card is the unanswered one, and even every field at its limit in emoji (4 bytes a
-  // character) fits under the gate. CARD_TOO_LARGE stays as the backstop (Raft's copy may grow).
-  for (const char of ["名", "😀"]) {
+  // schema-valid card is the unanswered one, and every field at its limit in Chinese (3 bytes a
+  // character) fits under the gate. With descriptions of 300 (#triage:#653), every field at its
+  // limit in emoji (4 bytes) does not: CARD_TOO_LARGE refuses it and names the questions to shorten,
+  // though it would still fit the 24 KiB a card may take.
+  for (const char of ["名"]) {
     const action = maxQuestion(char);
     const measured = measureQuestionCard(action, AGENT_CTX);
     assert.ok(measured.ok, `${char}: ${JSON.stringify(measured.states)}`);
     assert.ok(measured.states.answered < measured.states.unanswered, `${char}: answered without its form is smaller: ${JSON.stringify(measured.states)}`);
-    for (const answer of [{ kind: "choice", selected: ["o0".padEnd(16, "v")], other: char.repeat(500) }, { kind: "skipped" }] as ActionCardQuestionAnswer[]) {
+    for (const answer of [{ kind: "choice", selected: ["o0".padEnd(QUESTION_ASK_LIMITS.optionValue, "v")], other: char.repeat(500) }, { kind: "skipped" }] as ActionCardQuestionAnswer[]) {
       const bytes = storedBytes(action, { ...AGENT_CTX, result: doneWith(Object.fromEntries(action.questions.map((each) => [each.id, answer]))) });
       assert.ok(bytes <= ACTION_CARD_SPEC_LIMITS.maxBytes && bytes <= measured.bytes, `${char}: ${bytes}`);
     }
   }
   // Over a threshold: refused, with what each question costs.
   const emoji = measureQuestionCard(maxQuestion("😀"), AGENT_CTX);
+  assert.equal(emoji.ok, false, `😀: ${JSON.stringify(emoji.states)}`);
+  assert.equal(emoji.perQuestion.length, QUESTION_ASK_LIMITS.questions.max);
+  assert.ok(emoji.bytes <= ACTION_CARD_SPEC_LIMITS.maxBytes, `😀: ${emoji.bytes} still fits a card`);
+  assert.ok(measureQuestionCard(maxQuestion("😀", { description: 120 }), AGENT_CTX).ok, "😀 with descriptions of 120 fits, as before");
   const refused = measureQuestionCard(maxQuestion("😀"), AGENT_CTX, emoji.bytes - 1);
   assert.equal(refused.ok, false);
   assert.equal(refused.threshold, emoji.bytes - 1);

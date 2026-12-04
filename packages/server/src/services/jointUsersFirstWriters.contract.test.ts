@@ -42,8 +42,8 @@ const MEMBERSHIP_COLUMNS: Partial<Record<keyof typeof JOINT_WRITE_TABLES, readon
 const WRITERS: Record<string, string> = {
   // ── covered: these run inside a guarded entry point's transaction (40) ──
   "services/externalInviteConnectService.ts#connectJointChannel#channelExternalInvites": "covered:yourServersJoint",
-  "services/externalInviteConnectService.ts#reserveConnection#channelExternalInvites": "covered:yourServersPrivate",
-  // Also run by yourServersPrivate (reserveConnection), users-first too.
+  "services/externalInviteConnectService.ts#reserveInTransaction#channelExternalInvites": "covered:yourServersPrivate",
+  // Also run by yourServersPrivate (reserveConnection, reserveInTransaction), users-first too.
   "services/channelConversionService.ts#startConversionInTransaction#channelConversionJobs": "covered:convertToJoint",
   "services/externalInviteConnectService.ts#selfConnectInTransaction#channelExternalInvites": "covered:selfConnect",
   "services/externalInviteConnectService.ts#reopenEndedOwnSource#jointChannelAdmissions": "covered:yourServersJoint",
@@ -86,13 +86,16 @@ const WRITERS: Record<string, string> = {
   "services/mentionActionService.ts#executeMentionActionForRow#channelHumans": "covered:mentionAdd",
   // The worker's audience cutover, finalize in one transaction: the source channel's people locked (no acting person).
   "services/channelConversionAudience.ts#audienceCutover#channelHumans": "covered:conversionFinalize",
+  // Also the last step of an online move's switch (conversionOnlineSwitch, handOffExternalConnect): source state only, no users FK.
   "services/channelConversionAudience.ts#resolveJointCreationSources#channelExternalInvites": "covered:conversionFinalize",
   // Under withLockedChannelActorCapability (the actor and humanSubjectIds first). Also run in its own
-  // transaction (a self-join, onboarding, the lounge: the person and the adder locked first) and by the
+  // transaction (a self-join, onboarding: the person and the adder locked first) and by the
   // Guest accept (guestAccept), users-first too.
   "services/channelService.ts#addHuman#channelHumans": "covered:channelAddHuman",
   // Also run in its own transaction (a self-leave: channelLeave) and by the agent API under the same wrapper.
   "services/channelService.ts#removeHuman#channelHumans": "covered:channelRemoveHuman",
+  // #wg-rbac:#133 rule 2: ends the entry's sources inside removeHuman's transaction, under J.
+  "services/channelService.ts#endJointEntrySide#jointChannelAdmissions": "covered:channelRemoveHuman",
   // The archiver and the bound Guests (guessed, re-read under the channel lock, restart on a new one). Also
   // run by the agent's archive (the same wrapper) and the joint host-side archive task (no actor: only locked).
   "services/externalInviteService.ts#revokeOpenInvitesForArchivedChannel#channelExternalInvites": "covered:archiveChannel",
@@ -120,9 +123,11 @@ const WRITERS: Record<string, string> = {
   "services/externalInboundWorkerService.ts#resolveTargetChannel#jointChannelServers": "exempt: an external thread's structural copy (inbound worker); names no user",
   "services/channelConversionPhaseContext.ts#advance#channelConversionJobs": "exempt: the conversion worker's progress; names no user",
   "services/channelConversionPreparation.ts#prepare#jointChannelServers": "exempt: the conversion worker's structural copies; names no user",
-  "services/channelConversionPreparation.ts#prepareCanonicalThreads#jointChannelServers": "exempt: the conversion's structural copies (worker phase or online-move start); names no user",
+  "services/channelConversionPreparation.ts#prepareCanonicalThreads#jointChannelServers": "exempt: the conversion's structural copies (worker phase or online_prepare_threads batch); names no user",
+  "services/channelConversionOnlineMover.ts#runOnlineThreadsBatch#channelConversionJobs": "exempt: an online_prepare_threads batch's job progress and phase; names no user",
   "services/channelConversionPreparation.ts#prepareTaskConversationProjections#jointChannelServers": "exempt: the conversion worker's structural copies; names no user",
   "services/channelConversionService.ts#rollbackConversionToSource#jointChannelServers": "exempt: the conversion worker's rollback; names no user",
+  "services/channelConversionService.ts#restoreThreadsSetBased#jointChannelServers": "exempt: the conversion worker's rollback (the online cancel's thread restore, rollbackConversionToSource's step); names no user",
   "services/channelConversionService.ts#markJobFailed#channelConversionJobs": "exempt: the conversion worker's job state; names no user",
   // Invite and request state: status and connection state only (lapsed, rested, settled, retried, withdrawn, expired, revoked by an admin); clearing a connect user column to null checks no key.
   "services/externalInviteConnectService.ts#lapseInvite#channelExternalInvites": "exempt: invite state only",

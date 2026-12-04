@@ -105,6 +105,40 @@ test("prepare refuses an unknown, deprecated or flag-off runtime, naming the off
   assert.match(hosted.message, /suggestedRuntime/);
 });
 
+// agent:create's suggestedEnvVars (shared actionCardSuggestedEnvVars.ts): the
+// card is visible to everyone in the conversation and only proposes; prepare
+// refuses each class naming the variable, why, and what to do instead.
+test("prepare keeps non-secret suggestedEnvVars and refuses code-loading, routing, controlled and secret ones", async ({ app }) => {
+  stubOrchestrator(app);
+  const { prepare, refusal } = await seedServer();
+  const card = await prepare({ suggestedEnvVars: { CODEX_HOME: "/Users/x/.codex", TEAM: "growth" } });
+  assert.deepEqual(card.metadata.action.type === "agent:create" && card.metadata.action.suggestedEnvVars, { CODEX_HOME: "/Users/x/.codex", TEAM: "growth" });
+
+  const cases: Array<[Record<string, string>, RegExp]> = [
+    [{ path: "/opt/bin" }, /suggestedEnvVars\.path: changes which programs run on the agent's Computer, so a card can't propose it\. Leave it out; if the agent needs it, the person sets it themselves in the Create agent dialog/],
+    [{ LD_PRELOAD: "/x.so" }, /suggestedEnvVars\.LD_PRELOAD: changes which programs run/],
+    [{ Https_Proxy: "http://p" }, /suggestedEnvVars\.Https_Proxy: decides where the agent's traffic and credentials go/],
+    [{ OPENAI_BASE_URL: "https://gw" }, /suggestedEnvVars\.OPENAI_BASE_URL: decides where/],
+    [{ ANTHROPIC_CUSTOM_MODEL_OPTION: "m" }, /suggestedEnvVars\.ANTHROPIC_CUSTOM_MODEL_OPTION: is set by Raft from the runtime's own settings/],
+    [{ OPENAI_API_KEY: "x" }, /suggestedEnvVars\.OPENAI_API_KEY: looks like a secret; card contents are visible to everyone in the conversation\. Leave it out; the person enters secret values privately in the Create agent dialog/],
+    [{ TEAM: "sk-proj-abc123" }, /suggestedEnvVars\.TEAM: the value looks like a credential/],
+    [{ "1BAD": "x" }, /suggestedEnvVars: "1BAD" is not an environment variable name/],
+  ];
+  for (const [suggestedEnvVars, expected] of cases) {
+    const refused = await refusal({ suggestedEnvVars });
+    assert.deepEqual([refused.status, refused.code], [400, "INVALID_ACTION"], JSON.stringify(suggestedEnvVars));
+    assert.match(refused.message, expected);
+    assert.doesNotMatch(refused.message, /sk-proj-abc123/, "a value is never echoed");
+  }
+  const many = await refusal({ suggestedEnvVars: Object.fromEntries(Array.from({ length: 33 }, (_, i) => [`VAR_${i}`, "v"])) });
+  assert.match(many.message, /suggestedEnvVars: has 33 variables; a card proposes at most 32/);
+
+  // A cloud agent takes no environment variables.
+  const hosted = await refusal({ hosting: "antiproton", suggestedEnvVars: { TEAM: "growth" } });
+  assert.equal(hosted.code, "INVALID_ACTION");
+  assert.match(hosted.message, /suggestedEnvVars: agent:create with hosting: "antiproton" makes a cloud agent, which takes no environment variables; leave out suggestedEnvVars/);
+});
+
 test("prepare refuses an agent:create description longer than a new agent's may be (#triage:#541)", async ({ app }) => {
   stubOrchestrator(app);
   const { prepare, refusal } = await seedServer();

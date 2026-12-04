@@ -6,6 +6,22 @@ export const APP_NOTIFICATION_GROUPS = ["server", "agent", "channel", "computer"
 export const APP_AGENT_REMINDER_WRITE_GROUP = "agent_reminder_write" satisfies AppNotificationGroup;
 export type AppNotificationGroup = (typeof APP_NOTIFICATION_GROUPS)[number];
 
+export function isAppNotificationGroup(group: string): group is AppNotificationGroup {
+  return (APP_NOTIFICATION_GROUPS as readonly string[]).includes(group);
+}
+
+/**
+ * Stored group names as this server reads them: only the groups that exist,
+ * in their stored order. A name no longer a group (`agent_runtime_control`,
+ * removed 2026-11-26, #proj-apps:#105) may still sit in an App's declaration,
+ * a pending revision or an installation's grant; it is ignored where stored
+ * data is read, never an error, while a new declaration of it is refused as
+ * any unknown group.
+ */
+export function knownAppNotificationGroups(groups: readonly string[]): AppNotificationGroup[] {
+  return groups.filter(isAppNotificationGroup);
+}
+
 /**
  * What an App Notification is about (its `subject.type`). `installation` is
  * the receiving App's own installation and nothing else.
@@ -44,6 +60,8 @@ export const APP_NOTIFICATION_EVENT_REGISTRY = {
   "agent.profile_updated": { subject: "agent", groups: ["agent"] },
   "agent.runtime_changed": { subject: "agent", groups: ["agent"] },
   "agent.model_changed": { subject: "agent", groups: ["agent"] },
+  // The Agent left its Server's Agent directory (the agent read now 404s).
+  "agent.removed": { subject: "agent", groups: ["agent"] },
   "channel.member_added": { subject: "channel", groups: ["channel"] },
   "channel.member_removed": { subject: "channel", groups: ["channel"] },
   "channel.config_updated": { subject: "channel", groups: ["channel"] },

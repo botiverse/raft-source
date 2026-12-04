@@ -9,6 +9,8 @@
 
 // task #1123: the reason enum is the wire contract now, so it lives in shared;
 // re-exported here so daemon call sites keep their import path.
+import os from "node:os";
+import path from "node:path";
 import { SPAWN_FAILURE_REASONS as SHARED_SPAWN_FAILURE_REASONS, type AgentStartNotSpawnedReason, type SpawnFailureReason } from "@botiverse/raft-shared";
 export type { SpawnFailureReason } from "@botiverse/raft-shared";
 
@@ -197,6 +199,67 @@ export class AgentEnvVarsNotAllowedError extends Error {
     this.runtimeId = input.runtimeId;
     this.names = input.names;
     this.invalidNameCount = invalidNameCount;
+  }
+}
+
+/**
+ * OAR refuses the runtime's installation for a reason an update does not fix
+ * (OAR 0.126): the executable found is not the vendor's CLI
+ * (`unrecognized_executable`), it failed its readiness check
+ * (`readiness_failed`), or this host cannot run it (`unsupported_platform`,
+ * `unsupported_node_version`, `unsupported_host`, `dependency_missing`). A
+ * `runtime_config_invalid`: retrying does not fix it, a person does
+ * (`installationSetupUserMessage` says what).
+ */
+export class RuntimeInstallationSetupError extends RuntimeConfigInvalidError {
+  readonly setupCode: string;
+  readonly setupReason: string;
+  /** The executable OAR located, when it located one. */
+  readonly command?: string;
+
+  constructor(input: { runtimeId: string; displayName: string; setupCode: string; setupReason: string; command?: string }) {
+    super({ runtimeId: input.runtimeId, message: installationSetupUserMessage(input.displayName, input) });
+    this.name = "RuntimeInstallationSetupError";
+    this.setupCode = input.setupCode;
+    this.setupReason = input.setupReason;
+    if (input.command) this.command = input.command;
+  }
+}
+
+/**
+ * A path on the Computer as everyone who sees the agent's error may read it
+ * (Tenny's 1.28.0 review): under the Computer user's home as `~/…`, so the
+ * user name stays out; anywhere else (or the home itself) `outside`.
+ */
+export function displayHostPath(target: string, outside: string, home: string = os.homedir()): string {
+  if (!home) return outside;
+  const relative = path.relative(home, target);
+  const isOutside = relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
+  if (relative && !isOutside) return `~/${relative.split(path.sep).join("/")}`;
+  return outside;
+}
+
+/** A located command for the owner's sentence: `~/…` under home, else only its file name (never a path naming a user). */
+function displayCommand(command: string | undefined, home?: string): string {
+  if (!command) return "the executable found";
+  return displayHostPath(command, `\`${path.basename(command)}\``, home);
+}
+
+/**
+ * The owner's sentence for an installation setup problem, by OAR's code.
+ * Every viewer of the agent reads it: the command is shown home-relative
+ * (displayCommand); the raw path goes only to the start error text and traces.
+ */
+export function installationSetupUserMessage(label: string, problem: { setupCode: string; setupReason: string; command?: string }, home?: string): string {
+  const restart = "then restart the agent.";
+  const where = displayCommand(problem.command, home);
+  switch (problem.setupCode) {
+    case "unrecognized_executable":
+      return `${label} at ${where} isn't ${label}'s own CLI (another program with the same name?). Install ${label}'s CLI on this Computer or put it first on PATH, ${restart}`;
+    case "readiness_failed":
+      return `${label}'s readiness check failed on this Computer${problem.command ? ` (${where})` : ""}: ${problem.setupReason}. Fix or reinstall it, ${restart}`;
+    default:
+      return `${label} can't run on this Computer: ${problem.setupReason}. Fix that, ${restart}`;
   }
 }
 

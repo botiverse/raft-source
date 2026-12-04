@@ -258,10 +258,32 @@ export class RuntimeNotificationState {
    * A point in the told history: a message told after it has a later mark.
    * Taken when the daemon decides to stop an idle runtime, so what is told to
    * the dying process after that is not mistaken for something the agent saw
-   * and chose to leave (see `hasContributedMessage`'s `toldBy`).
+   * and chose to leave (see `hasContributedMessage`'s `toldBy`). Also taken
+   * at each turn's start, for `forgetContributedSince`.
    */
   contributionMark(): number {
     return this.contributionSeq;
+  }
+
+  /**
+   * Un-tells what was told after `mark` (`contributionMark`): a turn that
+   * failed without model output (a provider quota error) never showed its
+   * notices to the model, so the next delivery names those messages again.
+   * The last notice was written after the mark too, so it no longer counts
+   * as a duplicate. Returns how many identities were forgotten.
+   */
+  forgetContributedSince(mark: number): number {
+    if (this.contributionSeq <= mark) return 0;
+    this.lastNoticeFingerprint = null;
+    this.lastNoticeSessionId = null;
+    let forgotten = 0;
+    for (const [identity, toldAt] of [...this.contributedIdentities]) {
+      if (toldAt > mark) {
+        this.contributedIdentities.delete(identity);
+        forgotten += 1;
+      }
+    }
+    return forgotten;
   }
 
   /** `toldBy`: count it only if it was told at or before that mark (`contributionMark`). */

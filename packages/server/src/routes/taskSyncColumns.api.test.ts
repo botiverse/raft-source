@@ -3,7 +3,6 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 import * as taskService from "../services/taskService";
 
 // The task trigger (0710_change_log_tasks.sql) logs a change only for the
@@ -73,7 +72,6 @@ const TASK_ROW_FIELDS: Record<string, { columns: string[] } | { elsewhere: strin
 test("every field of the synced task row is accounted for, and every column it reads is logged by the trigger", async ({ seed, http }) => {
   const owner = await seed.human();
   const server = await seed.server({ owner });
-  await enableTaskV2ConversationsForServer(server.id);
   const channel = await seed.channel({ server, members: [owner] });
   const { tasks: [task] } = await taskService.createTasks(channel.id, "user", owner.id, [{ title: "Account for every field" }]);
   const res = await http.as(owner, server).get(`/api/tasks/channel/${channel.id}`);

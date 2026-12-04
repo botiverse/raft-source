@@ -43,7 +43,13 @@ const errorStatus = (error: unknown) => (typeof error === "object" && error !== 
  * can go to its first row (ArtifactFilterCombobox); the list with no search keeps
  * its place, as an answer there only refreshes what is on screen.
  */
-export function useFilterChoices<T>(open: boolean, query: string, source: FilterChoicesSource<T>) {
+export function useFilterChoices<T>(
+  open: boolean,
+  query: string,
+  source: FilterChoicesSource<T>,
+  /** In place of `source.matches`, for a match that follows other state (the source stays put, so it isn't asked again). */
+  matchesNow?: FilterChoicesSource<T>["matches"],
+) {
   const [state, dispatch] = useReducer(choicesReducer<T>, { status: "ok", answeredFor: null, rows: [], base: [], answers: 0, attempt: 0 });
   const words = query.trim();
   const settled = useDebouncedValue(words, SEARCH_DEBOUNCE_MS);
@@ -54,6 +60,7 @@ export function useFilterChoices<T>(open: boolean, query: string, source: Filter
     const current = ++asked.current;
     source.ask(settled).then(
       (rows) => { if (asked.current === current) dispatch({ type: "answered", q: settled, rows }); },
+      // refusal-ok: a 404 is the choices' route missing (an older Server): the filter stops asking.
       (error: unknown) => { if (asked.current === current) dispatch({ type: "refused", q: settled, missing: errorStatus(error) === 404 }); },
     );
   }, [open, settled, missing, state.attempt, source]);
@@ -63,7 +70,8 @@ export function useFilterChoices<T>(open: boolean, query: string, source: Filter
     if (phase === "ok") return state.rows;
     const known = new Map([...state.rows, ...state.base].map((row) => [source.keyOf(row), row]));
     const lower = words.toLocaleLowerCase();
-    return [...known.values()].filter((row) => source.matches(row, lower));
-  }, [phase, state.rows, state.base, words, source]);
+    const matches = matchesNow ?? source.matches;
+    return [...known.values()].filter((row) => matches(row, lower));
+  }, [phase, state.rows, state.base, words, source, matchesNow]);
   return { rows, phase, answer: phase === "ok" && words !== "" ? state.answers : null, retry };
 }

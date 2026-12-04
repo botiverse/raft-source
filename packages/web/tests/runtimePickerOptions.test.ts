@@ -155,7 +155,7 @@ test("a runtime briefly disabled while its form loads stays under Ready", () => 
 test("a row the person can pick is never hidden, whatever its capability says", () => {
   const rows: RuntimePickerRow[] = [
     ...ROWS,
-    { value: "cursor", label: "Cursor CLI", disabled: false, capabilityStatus: "not_installed" },
+    { value: "cursor", label: "Cursor", disabled: false, capabilityStatus: "not_installed" },
   ];
   const { options } = grouped(rows, false);
   assert.ok(options.some((option) => option.value === "cursor" && option.group === "Ready on this computer"));

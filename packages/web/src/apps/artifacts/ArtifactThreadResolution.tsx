@@ -28,7 +28,7 @@ export function ResolveButton({ resolution }: { resolution: ThreadResolution }) 
       loadingLabel={label}
       data-testid={resolution.resolved ? "artifact-comment-reopen" : "artifact-comment-resolve"}
     >
-      {resolution.resolved ? <ReopenTaskIcon /> : <SquareCheckBig />}
+      {resolution.resolved ? <ReopenTaskIcon data-icon="inline-start" /> : <SquareCheckBig data-icon="inline-start" />}
       {label}
     </Button>
   );

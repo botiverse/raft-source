@@ -6,9 +6,9 @@ import type { InboxFilter, InboxScope } from "./inboxStore";
  * the same list. Only the menu's choices are kept; anything else stored
  * (an old or hand-edited value) reads as All.
  */
-export type ActivityFilterChoice = "all" | "unread" | "mentions" | "pinned" | "saved" | "artifacts";
+export type ActivityFilterChoice = "all" | "unread" | "mentions" | "toAnswer" | "pinned" | "saved" | "tasks" | "artifacts";
 
-export const ACTIVITY_FILTER_CHOICES: readonly ActivityFilterChoice[] = ["all", "unread", "mentions", "pinned", "saved", "artifacts"];
+export const ACTIVITY_FILTER_CHOICES: readonly ActivityFilterChoice[] = ["all", "unread", "mentions", "toAnswer", "pinned", "saved", "tasks", "artifacts"];
 
 const STORAGE_PREFIX = "raft.activity.filter.";
 
@@ -39,9 +39,14 @@ export function writeActivityFilterChoice(serverId: string | null | undefined, c
   }
 }
 
-/** Pinned, Saved and Artifacts are scopes over All, not read filters: the store keeps the two apart. */
+/**
+ * Pinned, Saved, Tasks and Artifacts are scopes over All, not read filters: the
+ * store keeps the two apart. To answer (#triage:#654) is not an inbox list at
+ * all (its own store, store/toAnswerStore): the inbox keeps All under it.
+ */
 export function inboxStateForActivityFilter(choice: ActivityFilterChoice): { filter: InboxFilter; scope: InboxScope | null } {
-  return choice === "pinned" || choice === "saved" || choice === "artifacts" ? { filter: "all", scope: choice } : { filter: choice, scope: null };
+  if (choice === "toAnswer") return { filter: "all", scope: null };
+  return choice === "pinned" || choice === "saved" || choice === "tasks" || choice === "artifacts" ? { filter: "all", scope: choice } : { filter: choice, scope: null };
 }
 
 /** The menu's choice for the store's list; a filter the menu doesn't offer (Unread mentions) reads as its nearest, Mentions. */
@@ -49,4 +54,13 @@ export function activityFilterOf(filter: InboxFilter, scope: InboxScope | null):
   if (scope) return scope;
   if (filter === "unread_mentions") return "mentions";
   return filter;
+}
+
+/**
+ * The choice Activity shows: a kept "To answer" only while `to_answer_list` is
+ * on for the server; off (or not yet read), the list under it, All. Every
+ * other choice is the inbox store's own (activityFilterOf).
+ */
+export function shownActivityFilter(inboxChoice: ActivityFilterChoice, toAnswerChosen: boolean, toAnswerOn: boolean): ActivityFilterChoice {
+  return toAnswerChosen && toAnswerOn ? "toAnswer" : inboxChoice;
 }

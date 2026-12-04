@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { hydrateRuntimeConfig, parseRuntimeConfig, runtimeConfigToLaunchFields, type AgentConfig } from "@botiverse/raft-shared";
+import { hydrateRuntimeConfig, parseRuntimeConfig, runtimeConfigCodexAccess, runtimeConfigToLaunchFields, type AgentConfig } from "@botiverse/raft-shared";
 
 /**
  * Reconciler step 7: an agent's runtime spec, the part of its config a
@@ -17,7 +17,7 @@ import { hydrateRuntimeConfig, parseRuntimeConfig, runtimeConfigToLaunchFields, 
  * - `runtime`: the launch runtime.
  * - `model`: the launch model.
  * - `runtime_config`: the launch mode, reasoning effort, Built-in `loadLocalPlugins`,
- *   and custom model limits.
+ *   custom model limits, and Codex `codexAccess` (task #113).
  * - `env`: the agent's own env vars (the provider's generated ones are `provider`).
  * - `provider`: the provider (its kind, preset, URL and key) and the Claude
  *   command.
@@ -121,6 +121,8 @@ function runtimeSpecComponents(config: AgentConfig): Record<RuntimeSpecComponent
         mode: launch.mode,
         reasoningEffort: launch.reasoningEffort,
         loadLocalPlugins: hydrated.runtime === "builtin" && hydrated.loadLocalPlugins === true ? true : undefined,
+        // Task #113: how Codex runs is fixed at launch; absent (All Access) keeps the hash.
+        codexAccess: runtimeConfigCodexAccess(hydrated),
         modelLimits: hydrated.model.kind === "custom"
           ? { contextWindow: hydrated.model.contextWindow, maxOutputTokens: hydrated.model.maxOutputTokens }
           : undefined,

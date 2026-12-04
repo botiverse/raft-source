@@ -47,9 +47,9 @@ test("agy's model picker becomes the live list; the current model carries its th
       default: "gemini-3.8-flash",
     },
   });
-  // The listing reads the sign-in a launch uses: SSH_* removed, as the launch does.
+  // The listing reads the sign-in a launch uses: SSH_* removed and auto-update disabled, as the launch does.
   const [options] = listModels.options;
-  assert.deepEqual(options?.env, { NO_COLOR: "1", SSH_CLIENT: null, SSH_CONNECTION: null, SSH_TTY: null });
+  assert.deepEqual(options?.env, { NO_COLOR: "1", SSH_CLIENT: null, SSH_CONNECTION: null, SSH_TTY: null, AGY_CLI_DISABLE_AUTO_UPDATE: "true" });
   assert.equal(existsSync(options!.cwd!), false, "the private directory is removed afterwards");
 });
 

@@ -23,6 +23,7 @@
 import type { Dispatcher } from "undici";
 import {
   FORWARDED_RESOLVE_CAPABILITY,
+  RESOLVE_BODY_PAGES_CAPABILITY,
   guideAppCapabilities,
   MANUAL_CONTEXT_CAPABILITY,
   PLAN_UPGRADE_CARD_CAPABILITY,
@@ -32,10 +33,14 @@ import {
   RAFT_CLI_STABLE_ENTRY,
   RAFT_CLIENT_CAPABILITIES_HEADER,
   RAFT_CLIENT_VERSION_HEADER,
+  opError,
+  scopeDeniedSentence,
+  WORKER_SCOPE_REFUSED_CODE,
 } from "@botiverse/raft-shared/src/agentCliSurface";
+import { CliError } from "./core/errors";
 import { buildAgentApiEventsPath } from "./agentApiPath";
 import type { AgentContext } from "./auth/env";
-import { apiFailureError, localProxyLifecycleError } from "./core/apiFailure";
+import { agentCredentialRefusedError, apiFailureError, localProxyLifecycleError } from "./core/apiFailure";
 import { isHttpRedirect, requestJsonOverHttp, type JsonTransportInit, type TransportResponse } from "./httpTransport";
 import { buildFetchDispatcher, describeFetchFailure, fetchWithDispatcher } from "./proxy";
 import {
@@ -60,6 +65,7 @@ const CLI_CLIENT_CAPABILITIES = [
   PLAN_UPGRADE_CARD_CAPABILITY,
   INBOX_ITEMS_CAPABILITY,
   FORWARDED_RESOLVE_CAPABILITY,
+  RESOLVE_BODY_PAGES_CAPABILITY,
   REMINDER_APP_CLI_CAPABILITY,
   ...guideAppCapabilities(),
 ].join(",");
@@ -301,22 +307,24 @@ export class ApiClient {
           }
           | null;
         // 403 with `requiredScope` is the agent-permission deny shape from
-        // requireAgentScope middleware. Rewrite the wire error into something
-        // the agent can act on. An authorized human must inspect the scope
-        // grant; the old profile Permissions tab no longer exists.
-        if (res.status === 403 && body?.requiredScope) {
+        // requireAgentScope middleware (kept as it is: the CLI reads the scope).
+        // The Server's sentence is shown as sent, with the scope it names
+        // (shared scopeDeniedSentence, as the SDK's operations read it), then
+        // the step in the same line: many commands print only `error`. The
+        // step is the Server's when it sends one, else the SDK's own.
+        const scopeDenied = scopeDeniedSentence(res.status, body);
+        if (scopeDenied !== null) {
           errorCode = "SCOPE_DENIED";
-          error =
-            `Permission denied. This agent lacks the \`${body.requiredScope}\` ` +
-            `capability, so this command can't run. Ask an authorized human to ` +
-            `inspect or update this agent's scope grant through the API.`;
+          const step = (body?.suggestedNextAction ?? body?.suggested_next_action)?.trim() || opError("SCOPE_DENIED").nextAction;
+          error = `${scopeDenied}. ${step}`;
         } else {
           // Contract-shaped errors (attachment upload sessions) carry
           // `{ code, message }` with no `error`.
           error = body?.error ?? body?.message ?? `HTTP ${res.status}`;
           errorCode = body?.errorCode ?? body?.code ?? null;
         }
-        const suggestedNextAction = body?.suggestedNextAction ?? body?.suggested_next_action;
+        // A scope deny carries its step in `error` (above), so it is not printed twice.
+        const suggestedNextAction = scopeDenied !== null ? undefined : body?.suggestedNextAction ?? body?.suggested_next_action;
         return {
           ok: res.ok,
           status: res.status,
@@ -339,6 +347,20 @@ export class ApiClient {
       throw apiFailureError(response, "CHECK_FAILED");
     }
     this.throwLaunchLifecycleRefusal(response);
+    this.throwAgentCredentialRefusal(response);
+  }
+
+  // #proj-o11y:#47: the Server will not take this agent's key again (revoked,
+  // unknown, or refused so often it is no longer checked). No command can do
+  // anything with it, so every command stops the same way, not retryable, with
+  // its own exit status for whatever restarts `raft` in a loop.
+  private throwAgentCredentialRefusal(response: Parameters<typeof agentCredentialRefusedError>[0]): void {
+    if (!this.usesAgentApiSurface()) return;
+    const refused = agentCredentialRefusedError(response, {
+      clientMode: this.ctx.clientMode,
+      ...(this.ctx.profileSlug ? { profileSlug: this.ctx.profileSlug } : {}),
+    });
+    if (refused) throw refused;
   }
 
   // The launch this CLI ran from has ended (or the agent has none): no
@@ -347,6 +369,13 @@ export class ApiClient {
     if (this.ctx.clientMode !== "managed-runner") return;
     const lifecycle = localProxyLifecycleError(response);
     if (lifecycle) throw lifecycle;
+    // Worker v1: the proxy refused a Worker's request outside its object, or a
+    // parent's write into a delegated one. Its text (the reason, then `Next:`)
+    // is printed as it is, the same from every command; nothing reached the
+    // Server, and no program acts on it, so it has no code.
+    if (response.status === 403 && response.errorCode === WORKER_SCOPE_REFUSED_CODE && response.error) {
+      throw new CliError({ message: response.error });
+    }
   }
 
   private fetchWithTransportTrace(url: URL, pathname: string, init: ProxyAwareRequestInit): Promise<Response> {
@@ -560,6 +589,7 @@ export class ApiClient {
           suggestedNextAction,
           errorBody: parsed,
         });
+        this.throwAgentCredentialRefusal({ status: res.status, errorCode, errorBody: parsed });
       } else {
         error = `HTTP ${res.status}`;
       }

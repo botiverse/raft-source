@@ -54,7 +54,7 @@ process.stdout.write(hostKind);
 `;
 
 function run(command: string, args: string[], cwd?: string) {
-  return spawnSync(command, args, { cwd, encoding: "utf8", timeout: 180_000 });
+  return spawnSync(command, args, { cwd, encoding: "utf8", timeout: 180_000, windowsHide: true });
 }
 
 /**

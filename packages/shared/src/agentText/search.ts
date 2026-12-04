@@ -3,7 +3,8 @@
 // registration and pins the bytes with its snapshot tests).
 
 import { AGENT_API_MESSAGE_SEARCH_DEFAULT_LIMIT, AGENT_API_MESSAGE_SEARCH_MAX_LIMIT } from "../agentApiContract";
-import { AGENT_BODY_CONTINUATION_PREFIX, foldAgentOneLineText, formatAgentPostedByHeaderField, formatAgentTaskCurrentProjection, indentAgentBodyContinuationLines, type AgentMessageTaskCurrentProjectionLike } from "../agentMessageText";
+import { RAFT_HEADER_UNPRINTABLE, raftDelegatedBySlot } from "./attachedFramesWrite";
+import { AGENT_BODY_CONTINUATION_PREFIX, foldAgentOneLineText, formatAgentExternalSenderText, formatAgentPostedByHeaderField, formatAgentTaskCurrentProjection, indentAgentBodyContinuationLines, parseAgentExternalSender, type AgentMessageTaskCurrentProjectionLike } from "../agentMessageText";
 import { formatHint, formatHintFlag, RAFT_HINTS, type RaftHintStyle } from "../agentOps/hint";
 import { RAFT_MENTION_LEFT_BOUNDARY_PATTERN, RAFT_REF_CHANNEL_NAME_PATTERN, RAFT_REF_USER_NAME_PATTERN } from "../raftRefs";
 
@@ -15,7 +16,11 @@ export interface AgentSearchResultLike {
   channelName?: string;
   parentChannelType?: string;
   parentChannelName?: string;
+  /** In an Agent Lounge (or a thread under one): its agent's current name. */
+  loungeAgentName?: string | null;
   senderName?: string;
+  /** The author is not a Raft account (shared AgentExternalSender); `Sender:` then reads `slack:"Cindy Z"`. */
+  external_sender?: unknown;
   senderType?: string;
   /** RFC 077: an assistant sent this for its owner (the sender); shown as on message lines. */
   delegated_by?: { name: string } | null;
@@ -87,11 +92,13 @@ function renderSearchSource(result: AgentSearchResultLike): string {
     if (result.parentChannelType === "dm") {
       return `dm:${neutralizeAgentRaftRefLiterals(result.parentChannelName ?? "unknown")}:${shortId}`;
     }
+    if (result.loungeAgentName) return `lounge:${neutralizeAgentRaftRefLiterals(result.loungeAgentName)}:${shortId}`;
     return `thread:${neutralizeAgentRaftRefLiterals(result.parentChannelName ?? "unknown")}:${shortId}`;
   }
   if (result.channelType === "dm") {
     return `dm:${neutralizeAgentRaftRefLiterals(result.channelName ?? "unknown")}`;
   }
+  if (result.loungeAgentName) return `lounge:${neutralizeAgentRaftRefLiterals(result.loungeAgentName)}`;
   return `channel:${neutralizeAgentRaftRefLiterals(result.channelName ?? "unknown")}`;
 }
 
@@ -338,9 +345,15 @@ export function formatAgentSearchResults(
   const formatted = data.results.map((result) => {
     const ref = `msg:${result.id}`;
     const content = result.content ?? result.snippet ?? "";
-    const sender = neutralizeAgentRaftRefLiterals(foldAgentOneLineText(result.senderName ?? "unknown"));
+    // An author that is not a Raft account reads `slack:"Cindy Z"`, from the structured field only.
+    const externalSender = parseAgentExternalSender(result.external_sender);
+    const sender = neutralizeAgentRaftRefLiterals(externalSender
+      ? formatAgentExternalSenderText(externalSender)
+      : foldAgentOneLineText(result.senderName ?? "unknown"));
     const senderType = result.senderType ? ` (${result.senderType})` : "";
-    const delegated = result.delegated_by?.name ? ` delegated_by=@${neutralizeAgentRaftRefLiterals(result.delegated_by.name)}` : "";
+    // A handle or `?`, as in a message header (raftDelegatedBySlot): a name with a space in it would add fields of its own to this line.
+    const delegatedBy = raftDelegatedBySlot(result.delegated_by?.name)[0];
+    const delegated = delegatedBy ? ` delegated_by=${delegatedBy.legal ? `@${neutralizeAgentRaftRefLiterals(result.delegated_by!.name)}` : RAFT_HEADER_UNPRINTABLE}` : "";
     const postedBy = formatAgentPostedByHeaderField(result.posted_by);
     const taskProjection = formatAgentTaskCurrentProjection(result.taskCurrentProjection, result.taskNumber, renderAgentSearchPreviewText, "below").trimStart();
     return [

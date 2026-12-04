@@ -1,5 +1,5 @@
 import { Meter, MeterIndicator, MeterTrack } from "@botiverse/raft-ui/wip";
-import { currentTimeMs } from "@botiverse/raft-shared";
+import { currentTimeMs, isPlausibleUsageResetAt } from "@botiverse/raft-shared";
 import type { RuntimeAccountUsageWindow } from "@botiverse/raft-shared";
 import { useIntl } from "react-intl";
 import { usageResetText } from "./rack/rackResetText";
@@ -24,7 +24,7 @@ function UsageWindowLine({ window }: { window: RuntimeUsageListWindow }) {
   }
   const usedUp = windowUsedUp(window);
   const percent = usedUp ? 100 : runtimeUsagePercentUsed(window.usedRatio ?? 0);
-  const reset = window.resetsAt
+  const reset = isPlausibleUsageResetAt(window.resetsAt)
     ? usageResetText(window.resetsAt, locale, currentTimeMs()) ?? formatMessage({ id: "machine.runtimeUsage.later" })
     : null;
   const onCredits = window.onCredits === true;

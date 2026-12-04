@@ -1,6 +1,6 @@
 import { Pin, PinOff } from "lucide-react";
 import { useIntl } from "react-intl";
-import MenuItem from "../ui/MenuItem";
+import { ContextMenuItem, ContextMenuItemLabel } from "@botiverse/raft-ui";
 
 export default function ChannelPinMenuItem({
   isPinned,
@@ -18,11 +18,9 @@ export default function ChannelPinMenuItem({
   const resolvedUnpinLabel = unpinLabel ?? formatMessage({ id: "layout.sidebar.unpin" });
 
   return (
-    <MenuItem
-      icon={isPinned ? <PinOff size={14} /> : <Pin size={14} />}
-      onClick={onToggle}
-    >
-      {isPinned ? resolvedUnpinLabel : resolvedPinLabel}
-    </MenuItem>
+    <ContextMenuItem onClick={onToggle}>
+      {isPinned ? <PinOff /> : <Pin />}
+      <ContextMenuItemLabel>{isPinned ? resolvedUnpinLabel : resolvedPinLabel}</ContextMenuItemLabel>
+    </ContextMenuItem>
   );
 }

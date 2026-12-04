@@ -1,6 +1,5 @@
 import { fixturePasswordHash } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 /**
  * Task v2 coverage gap C4 — a task in a DM, end to end on the server. The
  * task ref of a DM board is `dm:@peer:#7` (RFC 078 "Task reference"), and the
@@ -127,7 +126,6 @@ test("C4 a task in a DM: assignment, agent reply and web reply follow the thread
   const server = await createServer("DM tasks", `dm-tasks-${randomUUID()}`, person.id);
   const agent = await createAgent(server.id, `dm-agent-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
   const bystander = await createAgent(server.id, `dm-bystander-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
-  await enableTaskV2ConversationsForServer(server.id);
   const dm = await findOrCreateDM(server.id, person.id, agent.id);
   assert.ok(dm, "the DM exists");
   const deliveries = installRecordingOrchestrator(app.app);

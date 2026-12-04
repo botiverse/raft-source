@@ -98,7 +98,8 @@ export function MemberChoiceList<T>({
     // ChoiceList's own match, used only until the people search answers.
     searchText: [choice.displayName, choice.handle, choice.description].filter(Boolean).join(" "),
     media: choice.media,
-    description: choice.lines,
+    // Data about the member (their description, that adding failed): the row's meta, not helper text.
+    meta: choice.lines,
     group: choice.kind,
   })), [choices]);
   const groups = useMemo(() => [

@@ -18,7 +18,22 @@ interface LeaveOpts {
 
 type ChannelLeaveResponse = AgentApiResponseByRoute["channelLeave"];
 
+/**
+ * An Agent Lounge address (`lounge:@agent`, `lounge:@agent:<thread>`) given to
+ * a `raft channel` command: refused with what does work there, rather than
+ * the generic "must be '#channel'" every caller prints for other forms.
+ */
+export function refuseLoungeChannelTarget(target: string): void {
+  if (!/^lounge:@/iu.test(target.trim())) return;
+  throw new CliError({
+    code: "INVALID_TARGET",
+    message: `raft channel commands do not take an Agent Lounge address (${target.trim()}). To read or post there, use raft message read / raft message send --target "${target.trim()}".`,
+  });
+}
+
+/** `#name` → `name`; null for any other form. Throws for a lounge address (refuseLoungeChannelTarget). */
 export function parseRegularChannelTarget(target: string): string | null {
+  refuseLoungeChannelTarget(target);
   if (!target.startsWith("#")) return null;
   if (target.includes(":")) return null;
   const name = target.slice(1).trim();

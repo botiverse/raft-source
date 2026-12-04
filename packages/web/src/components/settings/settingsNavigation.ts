@@ -12,6 +12,7 @@ import {
   User,
   AppWindow,
   BellDot,
+  KeyRound,
 } from "lucide-react";
 import { FeedbackIcon } from "@botiverse/ricons";
 import type { ComponentType, SVGProps } from "react";
@@ -22,6 +23,7 @@ const IM_BRIDGES_LABEL = "IM Bridges";
 // The on-screen titles come from SETTINGS_TAB_TITLE_ID; these are the legacy English fields.
 const THEME_LABEL = "Theme";
 const SERVER_NOTIFICATIONS_LABEL = "Notifications";
+const APP_AUTHORIZATIONS_LABEL = "App authorizations";
 
 /** A lucide or raft-ui icon component. */
 type SettingsTabIcon = ComponentType<SVGProps<SVGSVGElement>>;
@@ -38,6 +40,12 @@ export const SETTINGS_TABS = [
   { id: "billing", label: "Plan & Billing", title: "Plan & Billing", icon: CreditCard },
   { id: "administration", label: "Administration", title: "Administration", icon: Shield },
   { id: "im-bridges", label: IM_BRIDGES_LABEL, title: IM_BRIDGES_LABEL, icon: ArrowLeftRight },
+  // App authorizations, at /settings/app-authorizations: what the member gave Apps on this server,
+  // the accounts they connected (RFC 087, Server flag `mcp_personal_accounts`) and their own link
+  // previews. The id is the page's first name, kept for product events (SETTINGS_PAGE_TABS).
+  { id: "authorized-accounts", label: APP_AUTHORIZATIONS_LABEL, title: APP_AUTHORIZATIONS_LABEL, icon: KeyRound },
+  // Applications: no page any more (#wg-apps-ux:#32). Its slugs stay so old links resolve, and
+  // SettingsRoute sends them to the Apps page (a guest's, to App authorizations).
   { id: "integrations", label: "Applications", title: "Applications", icon: AppWindow },
   { id: "labs", label: "Labs", title: "Labs", icon: FlaskConical },
   { id: "about", label: "About", title: "About", icon: BadgeInfo },
@@ -66,12 +74,31 @@ export function canOpenSettingsTab(
 }
 
 /**
- * Everyone opens Applications, a guest too: it holds each person's own
- * link-preview answers (LinkPreviewConsentsRow). The server's Apps, MCP Apps
- * included, and everything that manages or lists them, are not for guests.
+ * The server's Apps, MCP Apps included, and everything that manages or lists
+ * them, are not for guests (no Apps page); a guest's own link previews are in
+ * App authorizations.
  */
 export function canViewServerApplications(role: ServerRole | null | undefined): boolean {
   return role !== "guest";
+}
+
+/**
+ * Settings › App authorizations: every member of the server, a guest too (their
+ * own link previews are there). Without a role (not a member) a link to it opens
+ * Account.
+ */
+export function canViewAppAuthorizations(role: ServerRole | null | undefined): boolean {
+  return role != null;
+}
+
+/**
+ * App authorizations' Connected accounts (RFC 087, Q5): every non-guest member
+ * while the Server flag `mcp_personal_accounts` is on. A guest has no MCP Apps
+ * (canViewServerApplications); with the flag off the page has only the link
+ * previews.
+ */
+export function canViewAuthorizedAccounts(role: ServerRole | null | undefined, personalAccountsFlag: boolean): boolean {
+  return personalAccountsFlag && role != null && canViewServerApplications(role);
 }
 
 export const SETTINGS_LABEL_BY_ID: Record<SettingsTabId, string> = Object.fromEntries(
@@ -102,6 +129,7 @@ export const SETTINGS_TAB_TITLE_ID: Record<SettingsTabId, MessageId> = {
   billing: "settings.tabs.billingHeader",
   administration: "settings.tabs.administration",
   "im-bridges": "settings.tabs.imBridges",
+  "authorized-accounts": "settings.tabs.appAuthorizations",
   integrations: "settings.tabs.integrations",
   feedback: "settings.about.feedbackWorkspaceTitle",
 };
@@ -119,6 +147,7 @@ const SETTINGS_ROUTE_ALIASES: Readonly<Record<string, SettingsTabId>> = {
   labs: "labs",
   moderation: "administration",
   "server-labs": "labs",
+  "app-authorizations": "authorized-accounts",
 };
 
 export function settingsTabIdForRouteSlug(slug: string | undefined): SettingsTabId | null {
@@ -132,6 +161,7 @@ export function settingsTabIdForRouteSlug(slug: string | undefined): SettingsTab
 
 export function settingsRouteSlugForTab(tab: SettingsTabId): string {
   if (tab === "integrations") return "applications";
+  if (tab === "authorized-accounts") return "app-authorizations";
   return tab;
 }
 
@@ -140,8 +170,11 @@ export function isSettingsApplicationsSlug(slug: string | undefined): boolean {
   return settingsTabIdForRouteSlug(slug) === "integrations";
 }
 
+/** Old settings slugs, each redirected to its tab's own; `authorized-accounts` is App authorizations' first one. */
+const LEGACY_SETTINGS_SLUGS: ReadonlySet<string> = new Set(["integrations", "browser", "moderation", "mcp", "mcp-servers", "authorized-accounts"]);
+
 export function legacySettingsRouteRedirectSlug(slug: string | undefined): string | null {
-  if (slug !== "integrations" && slug !== "browser" && slug !== "moderation" && slug !== "mcp" && slug !== "mcp-servers") return null;
+  if (!slug || !LEGACY_SETTINGS_SLUGS.has(slug)) return null;
   const tab = settingsTabIdForRouteSlug(slug);
   return tab ? settingsRouteSlugForTab(tab) : null;
 }

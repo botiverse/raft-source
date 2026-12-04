@@ -23,8 +23,10 @@ import {
   RUNTIME_AUTH_RUNTIMES,
   isOpencodeLiteralApiKey,
   isPiLiteralApiKey,
+  mergeRuntimeAuthLastAccounts,
   parseRuntimeAuthProviderConnectInput,
   runtimeAuthChoosesOAuthMethod,
+  runtimeAuthLastAccountsRecordSchema,
   runtimeAuthLoginRegionFits,
   runtimeAuthLoginResultSchema,
   runtimeAuthLogoutResultSchema,
@@ -40,6 +42,7 @@ import {
   runtimeAuthStatusOnly,
   runtimeAuthStatusReportSchema,
   runtimeAuthSupports,
+  stripRuntimeAuthLastAccounts,
 } from "./runtimeAuth";
 
 describe("runtime auth runtimes", () => {
@@ -100,8 +103,7 @@ describe("runtime auth runtimes", () => {
     const agy = DAEMON_CAPABILITY_RUNTIME_AUTH_ANTIGRAVITY;
     const pi = DAEMON_CAPABILITY_RUNTIME_AUTH_PI;
     const grok = DAEMON_CAPABILITY_RUNTIME_AUTH_GROK;
-    assert.deepEqual(runtimeAuthRuntimesOfComputer([]), []);
-    assert.deepEqual(runtimeAuthRuntimesOfComputer([v2, qwen, agy]), [], "V2 alone is no runtime auth");
+    assert.deepEqual(runtimeAuthRuntimesOfComputer([]), ["claude", "codex"], "every supported Computer signs in the V1 runtimes");
     assert.deepEqual(runtimeAuthRuntimesOfComputer([auth]), ["claude", "codex"]);
     assert.deepEqual(runtimeAuthRuntimesOfComputer([auth, agy]), ["claude", "codex"], "Antigravity needs V2 too");
     assert.deepEqual(runtimeAuthRuntimesOfComputer([auth, v2]), ["claude", "codex", "kimi", "qoder"], "a Computer from before Qwen Code drops its requests");
@@ -128,7 +130,7 @@ describe("runtime auth runtimes", () => {
     const qwen = DAEMON_CAPABILITY_RUNTIME_AUTH_QWEN_PROVIDER;
     const agy = DAEMON_CAPABILITY_RUNTIME_AUTH_ANTIGRAVITY;
     const agyLogout = DAEMON_CAPABILITY_RUNTIME_AUTH_ANTIGRAVITY_LOGOUT;
-    assert.deepEqual(runtimeAuthLogoutRuntimesOfComputer([]), []);
+    assert.deepEqual(runtimeAuthLogoutRuntimesOfComputer([]), ["claude", "codex"]);
     assert.deepEqual(runtimeAuthLogoutRuntimesOfComputer([auth, agyLogout]), ["claude", "codex"]);
     assert.deepEqual(runtimeAuthLogoutRuntimesOfComputer([auth, v2, qwen]), ["claude", "codex", "kimi"], "no sign-out for Qoder or Qwen Code");
     assert.deepEqual(runtimeAuthLogoutRuntimesOfComputer([auth, v2, qwen, agy]), ["claude", "codex", "kimi"], "signs Antigravity in, but cannot log it out");
@@ -216,6 +218,60 @@ describe("runtimeAuthStatusReportSchema", () => {
 
   it("still refuses a known runtime's malformed status", () => {
     assert.equal(runtimeAuthStatusReportSchema.safeParse({ collectedAt, runtimes: { kimi: { kind: "signed_in" } } }).success, false);
+  });
+
+  it("reads logged_out.lastAccount, rejects unmasked emails or empty objects, and strips/merges by collectedAt", () => {
+    const runtimes = {
+      claude: { kind: "logged_out" as const, lastAccount: { maskedLabel: "a****@example.com" } },
+      grok: { kind: "logged_out" as const, lastAccount: { displayName: "Ada" } },
+      codex: { kind: "logged_out" as const },
+    };
+    const report = runtimeAuthStatusReportSchema.parse({ collectedAt, runtimes });
+    assert.deepEqual(report.runtimes, runtimes);
+
+    // Raw email without mask marker or empty lastAccount must be rejected.
+    assert.equal(runtimeAuthStatusReportSchema.safeParse({
+      collectedAt,
+      runtimes: { claude: { kind: "logged_out", lastAccount: { maskedLabel: "ada@example.com" } } },
+    }).success, false);
+    assert.equal(runtimeAuthStatusReportSchema.safeParse({
+      collectedAt,
+      runtimes: { claude: { kind: "logged_out", lastAccount: {} } },
+    }).success, false);
+
+    // Strip for rolling-deploy storage, then merge back only when collectedAt matches and runtime stays logged_out.
+    const { statusReport, lastAccounts } = stripRuntimeAuthLastAccounts(report);
+    assert.deepEqual(statusReport.runtimes, {
+      claude: { kind: "logged_out" },
+      grok: { kind: "logged_out" },
+      codex: { kind: "logged_out" },
+    });
+    assert.deepEqual(lastAccounts, {
+      collectedAt,
+      runtimes: {
+        claude: { maskedLabel: "a****@example.com" },
+        grok: { displayName: "Ada" },
+      },
+    });
+    assert.deepEqual(mergeRuntimeAuthLastAccounts(statusReport, lastAccounts), report);
+    assert.deepEqual(
+      mergeRuntimeAuthLastAccounts(statusReport, { ...lastAccounts, collectedAt: "2026-10-29T09:00:00.000Z" }),
+      statusReport,
+      "stale collectedAt is ignored",
+    );
+    const loggedInNow = { collectedAt, runtimes: { claude: { kind: "logged_in" as const } } };
+    assert.deepEqual(mergeRuntimeAuthLastAccounts(loggedInNow, lastAccounts), loggedInNow, "never attached to logged_in");
+
+    // Stored record schema drops unknown runtimes and malformed entries without losing valid ones.
+    const parsedRecord = runtimeAuthLastAccountsRecordSchema.parse({
+      collectedAt,
+      runtimes: {
+        claude: { maskedLabel: "a****@example.com" },
+        grok: { maskedLabel: "raw@example.com" },
+        someFutureRuntime: { maskedLabel: "x****@example.com" },
+      },
+    });
+    assert.deepEqual(parsedRecord, { collectedAt, runtimes: { claude: { maskedLabel: "a****@example.com" } } });
   });
 
   it("reads each runtime's update check, without a source, a path or a runtime it does not know", () => {
@@ -350,6 +406,24 @@ describe("Grok agents and the Computer's shared sign-in", () => {
     assert.equal(sharedCredentialsAuthRuntime({ runtime: "grok", model: "default", envVars: { GROK_HOME: "/srv/grok" } }), null);
     assert.equal(sharedCredentialsAuthRuntime({ runtime: "grok", model: "default", envVars: { HOME: "/srv/home" } }), null);
     assert.equal(sharedCredentialsAuthRuntime({ runtime: "grok", model: "default", envVars: { XAI_API_KEY: "xai-1" } }), null);
+  });
+});
+
+describe("Kimi Code agents and the Computer's shared sign-in", () => {
+  it("run on the shared sign-in unless KIMI_CODE_HOME, HOME, API key, model or OAuth-host overrides give one its own", () => {
+    assert.equal(sharedCredentialsAuthRuntime({ runtime: "kimi-sdk", model: "default" }), "kimi");
+    for (const [key, value] of [
+      ["KIMI_CODE_HOME", "/srv/kimi"],
+      ["HOME", "/srv/home"],
+      ["KIMI_API_KEY", "sk-kimi-1"],
+      ["KIMI_MODEL_NAME", "custom-model"],
+      ["KIMI_MODEL_API_KEY", "sk-model-1"],
+      ["KIMI_CODE_BASE_URL", "https://api.kimi.example/coding/v1"],
+      ["KIMI_CODE_OAUTH_HOST", "https://auth.kimi.example"],
+      ["KIMI_OAUTH_HOST", "https://auth.kimi.example"],
+    ] as const) {
+      assert.equal(sharedCredentialsAuthRuntime({ runtime: "kimi-sdk", model: "default", envVars: { [key]: value } }), null, key);
+    }
   });
 });
 

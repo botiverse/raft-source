@@ -17,6 +17,10 @@ type VisualCaseEntry = {
   form: string;
   sources: Record<string, string>;
   state?: string;
+  // The choice field a picker case opens (and the query typed into its search).
+  // The page draws the form closed; the capture opens it
+  // (packages/visual-testing/tests/react-provider.spec.ts openRuntimeFormPicker).
+  picker?: { field: string; query?: string };
 };
 
 type CaseState = {

@@ -104,7 +104,7 @@ export function resolveTaskAddress(refArg: string | undefined, opts: TaskAddress
   if (!ref) {
     throw new CliError({
       code: "INVALID_TARGET",
-      message: `--target must be a channel ('#channel') or a DM ('dm:@peer') holding the task board; got ${target}`,
+      message: `--target must be a channel ('#channel'), a DM ('dm:@peer') or an Agent Lounge ('lounge:@agent') holding the task board; got ${target}`,
     });
   }
   return { channel: target, taskNumber: number, ref };

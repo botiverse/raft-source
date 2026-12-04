@@ -661,3 +661,27 @@ for (const variant of ["built-in", "pi (observed operations)"] as const) {
     },
   );
 }
+
+test("#proj-runtime:#100: createPiCommandTool does not resurrect process.env keys omitted from toolSpawnEnv", async () => {
+  const secretKey = "RAFT_TEST_SCRUBBED_HOST_SECRET";
+  const keptKey = "RAFT_TEST_EXPLICIT_TOOL_ENV";
+  const prevSecret = process.env[secretKey];
+  process.env[secretKey] = "host-secret-must-stay-deleted";
+  try {
+    const scrubbedEnv: NodeJS.ProcessEnv = { ...process.env, [keptKey]: "visible-to-tool" };
+    delete scrubbedEnv[secretKey];
+    const tool = createPiCommandTool(process.cwd(), scrubbedEnv, { platform: process.platform });
+    const command = process.platform === "win32"
+      ? `Write-Output "KEPT=$env:${keptKey}|SCRUBBED=$env:${secretKey}"`
+      : `printf 'KEPT=%s|SCRUBBED=%s\n' "\${${keptKey}:-}" "\${${secretKey}:-}"`;
+    const result = await tool.execute("call-scrub-check", { command });
+    const text = result.content
+      .filter((block): block is { type: "text"; text: string } => block.type === "text")
+      .map((block) => block.text)
+      .join("\n");
+    assert.equal(text.trim(), "KEPT=visible-to-tool|SCRUBBED=");
+  } finally {
+    if (prevSecret === undefined) delete process.env[secretKey];
+    else process.env[secretKey] = prevSecret;
+  }
+});

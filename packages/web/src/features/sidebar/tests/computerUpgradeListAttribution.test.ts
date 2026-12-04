@@ -45,12 +45,12 @@ test("desktop Computers rail attention stays separate from each row's single ful
       os: "darwin",
       daemonVersion: "1.0.0",
       isComputer: true,
-      computerVersion: "1.0.49",
+      computerVersion: "1.0.53",
       computerUpgradeAvailable: true,
       lastHeartbeat: null,
       createdAt: new Date(0).toISOString(),
     } as Machine],
-    latestComputerVersion: "1.0.50",
+    latestComputerVersion: "1.0.54",
     loadStatus: "loaded",
   });
 
@@ -98,11 +98,11 @@ test("mobile Computers list renders one full-state row dot with its target versi
     os: "darwin",
     daemonVersion: "1.0.0",
     isComputer: true,
-    computerVersion: "1.0.49",
+    computerVersion: "1.0.53",
     computerUpgradeAvailable: true,
     computerBroadcastPolicy: {
       eligibility: "eligible",
-      targetVersion: "1.0.50",
+      targetVersion: "1.0.54",
       targetRole: "independent_bugfix",
       migrationClass: "seamless",
       policyRevision: "policy-mobile",
@@ -133,7 +133,7 @@ test("mobile Computers list renders one full-state row dot with its target versi
   assert.ok(row);
   assert.equal(row.querySelectorAll('[data-testid^="computer-status-dot-"]').length, 1);
   assert.equal(row.querySelector<HTMLElement>(`[data-testid="computer-status-dot-${machine.id}"]`)?.getAttribute("data-presence"), "error");
-  assert.match(row.textContent ?? "", /→ v1\.0\.50/);
+  assert.match(row.textContent ?? "", /→ v1\.0\.54/);
   await React.act(async () => root.unmount());
   container.remove();
 });
@@ -164,7 +164,7 @@ test("ComputerRow renders only when its machine exists and carries the row statu
     return { container, root };
   };
 
-  useMachineStore.setState({ machines: [], latestComputerVersion: "1.0.50" });
+  useMachineStore.setState({ machines: [], latestComputerVersion: "1.0.54" });
   const missing = await renderRow("missing-computer");
   assert.equal(missing.container.textContent, "");
   await React.act(async () => missing.root.unmount());
@@ -182,11 +182,11 @@ test("ComputerRow renders only when its machine exists and carries the row statu
     os: "darwin",
     daemonVersion: "0.68.0",
     isComputer: true,
-    computerVersion: "1.0.49",
+    computerVersion: "1.0.53",
     computerUpgradeAvailable: true,
     computerBroadcastPolicy: {
       eligibility: "eligible",
-      targetVersion: "1.0.50",
+      targetVersion: "1.0.54",
       targetRole: "independent_bugfix",
       migrationClass: "seamless",
       policyRevision: "policy-test-v1",
@@ -201,7 +201,7 @@ test("ComputerRow renders only when its machine exists and carries the row statu
   assert.ok(present.container.querySelector(`[data-testid="computer-list-item-${computer.id}"]`));
   assert.ok(present.container.querySelector(`[data-testid="computer-status-dot-${computer.id}"]`));
   assert.match(present.container.textContent ?? "", /Studio Computer/);
-  assert.match(present.container.textContent ?? "", /v1\.0\.50/);
+  assert.match(present.container.textContent ?? "", /v1\.0\.54/);
   await React.act(async () => present.root.unmount());
   present.container.remove();
 });
@@ -237,7 +237,7 @@ test("ComputerRow keeps exactly one icon dot across managed and legacy status co
     os: "darwin",
     daemonVersion: "0.68.0",
     isComputer: true,
-    computerVersion: "1.0.50",
+    computerVersion: "1.0.54",
     computerUpgradeAvailable: false,
     lastHeartbeat: "2026-07-07T13:00:00.000Z",
     createdAt: "2026-07-07T12:00:00.000Z",
@@ -246,11 +246,11 @@ test("ComputerRow keeps exactly one icon dot across managed and legacy status co
     ...baseComputer,
     id: "computer-upgrade",
     name: "Upgrade Computer",
-    computerVersion: "1.0.49",
+    computerVersion: "1.0.53",
     computerUpgradeAvailable: true,
     computerBroadcastPolicy: {
       eligibility: "eligible",
-      targetVersion: "1.0.50",
+      targetVersion: "1.0.54",
       targetRole: "independent_bugfix",
       migrationClass: "seamless",
       policyRevision: "policy-test-v1",
@@ -292,7 +292,7 @@ test("ComputerRow keeps exactly one icon dot across managed and legacy status co
       legacyOnline,
       legacyOffline,
     ],
-    latestComputerVersion: "1.0.50",
+    latestComputerVersion: "1.0.54",
   });
 
   const normal = await renderRow(baseComputer.id);
@@ -330,7 +330,7 @@ test("ComputerRow keeps exactly one icon dot across managed and legacy status co
   assert.equal(offlineUpgradeDot?.getAttribute("title"), null);
   assert.ok(offlineUpgradeDot?.hasAttribute("data-base-ui-tooltip-trigger"));
   // The run label still says Offline, right before the update fact.
-  assert.match(offlineUpgrade.container.textContent ?? "", /Offline→ v1\.0\.50/);
+  assert.match(offlineUpgrade.container.textContent ?? "", /Offline→ v1\.0\.54/);
   assert.equal(offlineUpgrade.container.querySelectorAll('[data-testid^="computer-status-dot-"]').length, 1);
   await React.act(async () => offlineUpgrade.root.unmount());
   offlineUpgrade.container.remove();

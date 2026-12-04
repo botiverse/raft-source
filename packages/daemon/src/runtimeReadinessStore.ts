@@ -46,7 +46,7 @@ import {
   type RuntimeReadinessReport,
 } from "@botiverse/raft-shared";
 import { logger } from "./logger";
-import type { ProviderLimitChange, ProviderLimitCredentialKey, ProviderLimitLedger } from "./providerLimitLedger";
+import { CREDENTIAL_INVALID_HOLD_MAX_MS, type ProviderLimitChange, type ProviderLimitCredentialKey, type ProviderLimitLedger } from "./providerLimitLedger";
 
 /** Atomic replace: write a private temp file, then rename over the target; a failed write leaves the old file. */
 function writeJsonFileAtomic(file: string, contents: unknown): void {
@@ -82,13 +82,16 @@ function isSharedKey(key: string): boolean {
 export const SHARED_LOGIN_SYNC_INTERVAL_MS = 10_000;
 
 /**
- * How old another runner's finding may be and still be taken over. A runner
+ * How old another runner's finding (or, at attach, this runner's own) may be
+ * and still be taken over. A runner
  * that is gone (its server detached, its key rotated) leaves its directory
  * behind, with whatever it last saw: without a bound, a login fixed long ago
  * would hold a new runner's agents before any of them made a call. Past it,
  * this runner finds out by itself, at the cost of one call. Ends have no bound.
+ * #proj-runtime:#107: the ledger's own hold bound (CREDENTIAL_INVALID_HOLD_MAX_MS),
+ * so a finding that expired here is not taken back from another runner's file.
  */
-export const SHARED_LOGIN_FINDING_MAX_AGE_MS = 24 * 60 * 60_000;
+export const SHARED_LOGIN_FINDING_MAX_AGE_MS = CREDENTIAL_INVALID_HOLD_MAX_MS;
 
 /** The file, read leniently: an entry this build cannot use is left out. */
 export function readRuntimeReadinessFile(file: string): {
@@ -186,10 +189,24 @@ export class RuntimeReadinessStore {
     this.bumpSeq();
   }
 
-  /** Puts the stored facts back into `ledger` (holding their agents again) and mirrors its changes from now on. */
+  /**
+   * Puts the stored facts back into `ledger` (holding their agents again) and
+   * mirrors its changes from now on. A fact of this runner's own recorded
+   * longer than SHARED_LOGIN_FINDING_MAX_AGE_MS ago is not put back (the
+   * bound the other runners' findings have): it is dropped from the file, so
+   * a sign-in fixed long ago (an agent that moved here, a runner that was
+   * down for days) holds no one before a call says it is still refused. It
+   * leaves no end for the other runners: it is no evidence that it ended.
+   */
   attach(ledger: ProviderLimitLedger): void {
     this.unsubscribe?.();
     this.ledger = ledger;
+    const freshFrom = this.now() - SHARED_LOGIN_FINDING_MAX_AGE_MS;
+    for (const [key, entry] of [...this.credentials]) {
+      if (entry.recordedAt >= freshFrom) continue;
+      logger.info(`[Daemon] runtime readiness: a ${entry.state} finding on a ${isSharedKey(key) ? "machine" : "agent"} login older than the hold bound is not restored`);
+      this.set(key, null);
+    }
     this.applyToLedger(() => {
       for (const [key, entry] of this.credentials) {
         const invalidReason = credentialInvalidReasonFor(entry.state);
@@ -333,11 +350,13 @@ export class RuntimeReadinessStore {
     if (change.kind === "invalid_released") {
       const current = this.credentials.get(change.key);
       if (!current || change.record.code !== current.state) return;
-      if (isSharedKey(change.key)) {
+      // #107: an expired record is no evidence it ended: dropped, no end for the other runners.
+      if (change.cause !== "expired" && isSharedKey(change.key)) {
         // Kept for the other runners. Strictly after the finding it ends: at
         // the same instant a finding wins, and a copy of this finding in
         // another runner's file would then never end.
-        const cause: RuntimeReadinessEndCause = change.cause === "model_changed" ? "model_output" : change.cause;
+        // A passed trial is a call that worked, as model output is (older runners know no other cause).
+        const cause: RuntimeReadinessEndCause = change.cause === "model_changed" || change.cause === "trial_passed" ? "model_output" : change.cause;
         this.ended.set(change.key, { at: Math.max(change.evidenceAtMs ?? this.now(), current.recordedAt + 1), cause });
       }
       this.set(change.key, null);

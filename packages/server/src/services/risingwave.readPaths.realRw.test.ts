@@ -763,7 +763,20 @@ test.skipIf(!configured)("agent inbox readers: chain rows, paged list, unread co
     limit: 5,
     beforeSeq: page.nextBeforeSeq ?? undefined,
   });
-  assert.equal(next.items.length, 1, "keyset paging by activity_seq");
+  // Both mentions come from a person, so both conversations are waiting (the joint one's
+  // mention row is filed under the sender's local channel, which the probe reads too); the
+  // first page (limit 1) leads with the longest wait, #general. Later pages list by activity
+  // only (keyset activity_seq < before): the row the first page pulled forward may come
+  // again, and none is dropped.
+  assert.equal(page.waiting?.conversations, 2, "the first page knows who is waiting");
+  assert.ok(page.items[0]!.waitingSince, "the first page leads with the waiting row");
+  const firstTarget = page.items[0]!.target;
+  const nextTargets = next.items.map((item) => item.target);
+  // Page 1 held only the pulled row, so page 2 starts from the top of the activity rows: both mentions.
+  assert.equal(next.items.length, 2, "keyset paging by activity_seq from the top of the activity rows");
+  assert.equal(new Set(nextTargets).size, 2);
+  assert.ok(nextTargets.includes(firstTarget), "the pulled-forward row repeats");
+  assert.equal(new Set([firstTarget, ...nextTargets]).size, 2, "the two pages cover both mentions, nothing else");
 });
 
 test.skipIf(!configured)("a task conversation is a sub-conversation: Activity, sidebar, totals and agent inbox list it with its task (078)", async () => {

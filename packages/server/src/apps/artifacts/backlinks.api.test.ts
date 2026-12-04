@@ -46,8 +46,9 @@ import {
   type AgentApiArtifactReadResponse,
 } from "@botiverse/raft-shared";
 import { getDb } from "../../db/index";
-import { messages, objectReferences } from "../../db/schema";
+import { channels, jointChannels, jointChannelServers, messages, objectReferences, servers, tasks } from "../../db/schema";
 import { replaceReferences } from "../../platform/references";
+import { openOrCreateAgentLounge } from "../../services/agentLoungeService";
 import { createAgent } from "../../services/agentService";
 import { AGENT_API_KEY_HMAC_SECRET_ENV, mintAgentCredential } from "../../services/agentCredentialService";
 import { addAgent, addHuman, createChannel, findOrCreateDM, getOrCreateThread } from "../../services/channelService";
@@ -55,6 +56,7 @@ import { __answerFlagForTests } from "../../services/deploymentAnsweredFlags";
 import { WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY } from "../../services/featureFlagService";
 import { drainMessageReferencesForTests, writeMessageReferences } from "../../services/messageReferences";
 import { createMessage } from "../../services/messageService";
+import { createTaskConversationsInTransaction } from "../../services/taskConversationService";
 import { accessTokenForTest } from "../../test/integration/credentials";
 import { createApiTest } from "../../test/integration/apiTest";
 import type { createSeed } from "../../test/integration/seed";
@@ -253,6 +255,208 @@ test("discussions: the messages the reader can read (not a private channel's, no
   assert.ok(Array.from(excerpt).length <= 120 && excerpt.endsWith("…") && !excerpt.includes("\n"), excerpt);
 });
 
+test("discussions are counted by discussion (a thread once); a thread's reply says the message its thread hangs off; excerpts leave the Artifact's own bare address out (#401)", async ({ app, seed }) => {
+  const world = await seedWorld(seed);
+  const target = await insertArtifact(world, world.pub.id);
+  // A thread whose first message doesn't link the target, three replies that do.
+  const root = (await createMessage(world.pub.id, "user", world.owner.id, "I want a **calm** place to write")).id;
+  const thread = await getOrCreateThread(root, world.owner.id, "user");
+  const first = await say(world, thread.id, `the first draft is here: ${linkTo(target)}`, minutesAgo(60));
+  const second = await say(world, thread.id, `v2 pushed to ${linkTo(target)} with the review's fixes`, minutesAgo(50));
+  const onlyLink = await say(world, thread.id, linkTo(target), minutesAgo(40));
+  // A thread whose first message links it too, and a message outside any thread.
+  const linkingRoot = await say(world, world.pub.id, `[the draft](${linkTo(target)}) is up for review`, minutesAgo(30));
+  const linkingThread = await getOrCreateThread(linkingRoot, world.owner.id, "user");
+  const agree = await say(world, linkingThread.id, `agreed, see ${linkTo(target)}`, minutesAgo(20));
+  const alone = await say(world, world.pub.id, `also ${linkTo(target)}`, minutesAgo(10));
+
+  const { discussions } = (await backlinksAs(app, world.who.reader, target)).body as ArtifactWebBacklinks;
+  assert.deepEqual(messageIds(discussions), [alone, agree, linkingRoot, onlyLink, second, first], "the page is still the messages, newest first");
+  assert.equal(discussions.total, 3, "three discussions: the two threads, the message alone");
+  assert.equal(discussions.capped, false);
+  const byId = new Map(discussions.items.map((message) => [message.messageId as string, message]));
+  assert.equal(byId.get(first)!.excerpt, "the first draft is here", "the address and the colon that led up to it are left out");
+  assert.equal(byId.get(second)!.excerpt, "v2 pushed to with the review's fixes");
+  assert.equal(byId.get(onlyLink)!.excerpt, "", "a message that is only the address says nothing else");
+  assert.equal(byId.get(linkingRoot)!.excerpt, "the draft is up for review", "a link with words keeps its words");
+  for (const id of [first, second, onlyLink]) {
+    const reply = byId.get(id)!;
+    assert.equal(reply.threadRootId, root);
+    assert.deepEqual(reply.threadRoot, { excerpt: "I want a calm place to write" });
+  }
+  assert.equal(byId.get(agree)!.threadRootId, linkingRoot);
+  assert.equal(byId.get(agree)!.threadRoot?.excerpt, "the draft is up for review");
+  assert.equal(byId.get(alone)!.threadRoot, undefined);
+  assert.equal(byId.get(linkingRoot)!.threadRoot, undefined);
+
+  // The thread's first message retracted: its replies are still listed, no longer saying it.
+  await getDb().update(messages).set({ deletedAt: new Date() }).where(eq(messages.id, root));
+  const after = (await backlinksAs(app, world.who.reader, target)).body as ArtifactWebBacklinks;
+  assert.equal(after.discussions.total, 3);
+  const afterFirst = after.discussions.items.find((message) => message.messageId === first)!;
+  assert.equal(afterFirst.threadRootId, root);
+  assert.equal(afterFirst.threadRoot, undefined);
+});
+
+test("original message merged into web discussions (#426): marked in place, prepended when absent (attachment / edited / past page limit), deduplicated in union count, visibility-gated", async ({ app, seed }) => {
+  const world = await seedWorld(seed);
+
+  // 1. Origin already in the linking page: pinned first with `isOrigin: true`, never duplicated or double-counted.
+  const linkedTarget = await insertArtifact(world, world.pub.id);
+  const originMsg = await say(world, world.pub.id, `origin post: ${linkTo(linkedTarget)}`, minutesAgo(30));
+  const laterMsg = await say(world, world.pub.id, `follow-up: ${linkTo(linkedTarget)}`, minutesAgo(10));
+  await getDb().update(artifactItems).set({ originMessageId: originMsg, originVia: "link" }).where(eq(artifactItems.id, linkedTarget));
+
+  const linkedAns = (await backlinksAs(app, world.who.reader, linkedTarget)).body as ArtifactWebBacklinks;
+  assert.deepEqual(messageIds(linkedAns.discussions), [originMsg, laterMsg], "origin is always pinned first");
+  assert.equal(linkedAns.discussions.total, 2);
+  assert.equal(linkedAns.discussions.items[0]!.isOrigin, true);
+  assert.equal(linkedAns.discussions.items[1]!.isOrigin, undefined);
+
+  // 2. Origin saved from an attachment (no link in text, 0 other links): prepended with `isOrigin: true`, total = 1.
+  const attachTarget = await insertArtifact(world, world.pub.id);
+  const attachMsg = (await createMessage(world.pub.id, "user", world.owner.id, "uploading spec pdf")).id;
+  await getDb().update(artifactItems).set({ originMessageId: attachMsg, originVia: "attachment" }).where(eq(artifactItems.id, attachTarget));
+
+  const attachOnly = (await backlinksAs(app, world.who.reader, attachTarget)).body as ArtifactWebBacklinks;
+  assert.deepEqual(messageIds(attachOnly.discussions), [attachMsg]);
+  assert.equal(attachOnly.discussions.total, 1);
+  assert.equal(attachOnly.discussions.items[0]!.isOrigin, true);
+  assert.equal(attachOnly.discussions.items[0]!.excerpt, "uploading spec pdf");
+
+  // Agent read's `linkedFrom` stays link-only (it reports `origin` separately).
+  const { key } = await agentIn(world.server.id, [world.pub.id]);
+  const agentAttach = (await linkedFromAs(app, key, attachTarget))!;
+  assert.equal(agentAttach.discussions.total, 0);
+  assert.deepEqual(agentAttach.discussions.items, []);
+
+  // 3. Attachment origin is a thread root and a reply in the SAME thread links the Artifact: union discussion count stays 1!
+  const threadReply = await getOrCreateThread(attachMsg, world.owner.id, "user");
+  const replyLink = await say(world, threadReply.id, `reviewing ${linkTo(attachTarget)}`, minutesAgo(5));
+  const sameThread = (await backlinksAs(app, world.who.reader, attachTarget)).body as ArtifactWebBacklinks;
+  assert.deepEqual(messageIds(sameThread.discussions), [attachMsg, replyLink]);
+  assert.equal(sameThread.discussions.total, 1, "origin root + reply in same thread count as 1 discussion");
+  assert.equal(sameThread.discussions.items[0]!.isOrigin, true);
+  assert.equal(sameThread.discussions.items[1]!.isOrigin, undefined);
+
+  // 4. Origin edited to drop the link: still prepended with `isOrigin: true` and counted once.
+  const editedTarget = await insertArtifact(world, world.pub.id);
+  const editedOrigin = await say(world, world.pub.id, `initial ${linkTo(editedTarget)}`, minutesAgo(20));
+  await getDb().update(artifactItems).set({ originMessageId: editedOrigin, originVia: "share" }).where(eq(artifactItems.id, editedTarget));
+  await getDb().update(messages).set({ content: "link removed after edit" }).where(eq(messages.id, editedOrigin));
+  const editedAns = (await backlinksAs(app, world.who.reader, editedTarget)).body as ArtifactWebBacklinks;
+  assert.deepEqual(messageIds(editedAns.discussions), [editedOrigin]);
+  assert.equal(editedAns.discussions.total, 1);
+  assert.equal(editedAns.discussions.items[0]!.isOrigin, true);
+  assert.equal(editedAns.discussions.items[0]!.excerpt, "link removed after edit");
+
+  // 5. Origin older than ARTIFACT_BACKLINKS_PAGE_LIMIT (51 linking messages): prepended at index 0, total stays 51 (no double-count).
+  const pagedTarget = await insertArtifact(world, world.pub.id);
+  const totalCount = ARTIFACT_BACKLINKS_PAGE_LIMIT + 1;
+  const base = Date.now() - totalCount * 1000;
+  const rows = await getDb().insert(messages).values(Array.from({ length: totalCount }, (_, index) => ({
+    channelId: world.pub.id, senderType: "user" as const, senderId: world.owner.id,
+    content: `#${index} ${linkTo(pagedTarget)}`, createdAt: new Date(base + index * 1000),
+  }))).returning({ id: messages.id });
+  await getDb().insert(objectReferences).values(rows.map((row) => ({
+    serverId: world.server.id, sourceKind: "message", sourceId: row.id, position: 0,
+    targetKind: "artifact", targetId: pagedTarget, targetDetail: { href: linkTo(pagedTarget), bare: true },
+  })));
+  const oldestOrigin = rows[0]!.id;
+  await getDb().update(artifactItems).set({ originMessageId: oldestOrigin, originVia: "link" }).where(eq(artifactItems.id, pagedTarget));
+  const pagedAns = (await backlinksAs(app, world.who.reader, pagedTarget)).body as ArtifactWebBacklinks;
+  assert.equal(pagedAns.discussions.total, totalCount, "origin already counted in SQL is not double-counted");
+  assert.equal(pagedAns.discussions.items.length, ARTIFACT_BACKLINKS_PAGE_LIMIT);
+  assert.equal(pagedAns.discussions.items[0]!.messageId, oldestOrigin);
+  assert.equal(pagedAns.discussions.items[0]!.isOrigin, true);
+
+  // 6. Origin in a private channel the reader cannot see (or retracted): hidden and uncounted for reader, visible for owner.
+  const secretOriginTarget = await insertArtifact(world, world.pub.id);
+  const secretOriginMsg = (await createMessage(world.secret.id, "user", world.owner.id, "private attachment")).id;
+  await getDb().update(artifactItems).set({ originMessageId: secretOriginMsg, originVia: "attachment" }).where(eq(artifactItems.id, secretOriginTarget));
+  const asReader = (await backlinksAs(app, world.who.reader, secretOriginTarget)).body as ArtifactWebBacklinks;
+  assert.deepEqual(asReader.discussions, { items: [], total: 0, capped: false });
+  const asOwner = (await backlinksAs(app, world.who.owner, secretOriginTarget)).body as ArtifactWebBacklinks;
+  assert.deepEqual(messageIds(asOwner.discussions), [secretOriginMsg]);
+  assert.equal(asOwner.discussions.total, 1);
+  assert.equal(asOwner.discussions.items[0]!.isOrigin, true);
+
+  await getDb().update(messages).set({ deletedAt: new Date() }).where(eq(messages.id, secretOriginMsg));
+  const afterRetract = (await backlinksAs(app, world.who.owner, secretOriginTarget)).body as ArtifactWebBacklinks;
+  assert.deepEqual(afterRetract.discussions, { items: [], total: 0, capped: false });
+
+  // 7. Empty-text attachment origin falls back to v1's entry filename with `originVia: "attachment"` and `linksIt: false`;
+  // an attachment origin whose text also links the Artifact preserves `originVia: "attachment"` with `linksIt: true`;
+  // bare-link share origin keeps `excerpt: ""` with `originVia: "share"` and `linksIt: true`.
+  const emptyAttachTarget = await insertArtifact(world, world.pub.id);
+  await getDb().update(artifactVersions).set({ entry: "spec.pdf" }).where(eq(artifactVersions.itemId, emptyAttachTarget));
+  const emptyAttachMsg = (await createMessage(world.pub.id, "user", world.owner.id, "")).id;
+  await getDb().update(artifactItems).set({ originMessageId: emptyAttachMsg, originVia: "attachment" }).where(eq(artifactItems.id, emptyAttachTarget));
+  const emptyAttachAns = (await backlinksAs(app, world.who.reader, emptyAttachTarget)).body as ArtifactWebBacklinks;
+  assert.deepEqual(messageIds(emptyAttachAns.discussions), [emptyAttachMsg]);
+  assert.equal(emptyAttachAns.discussions.items[0]!.excerpt, "spec.pdf");
+  assert.equal(emptyAttachAns.discussions.items[0]!.originVia, "attachment");
+  assert.equal(emptyAttachAns.discussions.items[0]!.linksIt, false);
+
+  const linkingAttachTarget = await insertArtifact(world, world.pub.id);
+  const linkingAttachMsg = await say(world, world.pub.id, linkTo(linkingAttachTarget), minutesAgo(3));
+  await getDb().update(artifactItems).set({ originMessageId: linkingAttachMsg, originVia: "attachment" }).where(eq(artifactItems.id, linkingAttachTarget));
+  const linkingAttachAns = (await backlinksAs(app, world.who.reader, linkingAttachTarget)).body as ArtifactWebBacklinks;
+  assert.deepEqual(messageIds(linkingAttachAns.discussions), [linkingAttachMsg]);
+  assert.equal(linkingAttachAns.discussions.items[0]!.originVia, "attachment");
+  assert.equal(linkingAttachAns.discussions.items[0]!.linksIt, true);
+
+  const bareShareTarget = await insertArtifact(world, world.pub.id);
+  const bareShareMsg = await say(world, world.pub.id, linkTo(bareShareTarget), minutesAgo(2));
+  await getDb().update(artifactItems).set({ originMessageId: bareShareMsg, originVia: "share" }).where(eq(artifactItems.id, bareShareTarget));
+  const bareShareAns = (await backlinksAs(app, world.who.reader, bareShareTarget)).body as ArtifactWebBacklinks;
+  assert.deepEqual(messageIds(bareShareAns.discussions), [bareShareMsg]);
+  assert.equal(bareShareAns.discussions.items[0]!.excerpt, "");
+  assert.equal(bareShareAns.discussions.items[0]!.originVia, "share");
+  assert.equal(bareShareAns.discussions.items[0]!.linksIt, true);
+
+  // 8. Joint channel origin: message lives in peer server's canonical joint channel, visible via this server's active projection.
+  const [canonicalJoint] = await getDb().insert(channels).values({
+    serverId: world.peer.id,
+    name: `joint-storage-${label()}`,
+    type: "channel",
+  }).returning();
+  const [localJoint] = await getDb().insert(channels).values({
+    serverId: world.server.id,
+    name: `joint-local-${label()}`,
+    type: "joint",
+  }).returning();
+  const [jointRecord] = await getDb().insert(jointChannels).values({
+    canonicalChannelId: canonicalJoint!.id,
+    createdByServerId: world.peer.id,
+  }).returning();
+  await getDb().insert(jointChannelServers).values({
+    jointChannelId: jointRecord!.id,
+    serverId: world.server.id,
+    localChannelId: localJoint!.id,
+    role: "participant",
+    status: "active",
+  });
+  await addHuman(localJoint!.id, world.reader.id);
+  const jointOriginTarget = await insertArtifact(world, world.pub.id);
+  const jointOriginMsg = (await createMessage(canonicalJoint!.id, "user", world.peerUser.id, "shared across joint channel")).id;
+  await getDb().update(artifactItems).set({ originMessageId: jointOriginMsg, originVia: "attachment" }).where(eq(artifactItems.id, jointOriginTarget));
+  const jointAns = (await backlinksAs(app, world.who.reader, jointOriginTarget)).body as ArtifactWebBacklinks;
+  assert.deepEqual(messageIds(jointAns.discussions), [jointOriginMsg]);
+  assert.equal(jointAns.discussions.total, 1);
+  assert.equal(jointAns.discussions.items[0]!.conversationId, localJoint!.id, "joint origin maps to reader's local projection");
+  assert.equal(jointAns.discussions.items[0]!.isOrigin, true);
+
+  // 9. History window cutoff: on a Free server (30-day window), an origin message older than 30 days is hidden and uncounted.
+  await getDb().update(servers).set({ plan: "free" }).where(eq(servers.id, world.server.id));
+  const oldOriginTarget = await insertArtifact(world, world.pub.id);
+  const oldOriginMsg = (await createMessage(world.pub.id, "user", world.owner.id, "from 45 days ago")).id;
+  await getDb().update(messages).set({ createdAt: new Date(Date.now() - 45 * 24 * 60 * 60 * 1000) }).where(eq(messages.id, oldOriginMsg));
+  await getDb().update(artifactItems).set({ originMessageId: oldOriginMsg, originVia: "attachment" }).where(eq(artifactItems.id, oldOriginTarget));
+  const cutoffAns = (await backlinksAs(app, world.who.reader, oldOriginTarget)).body as ArtifactWebBacklinks;
+  assert.deepEqual(cutoffAns.discussions, { items: [], total: 0, capped: false });
+});
+
 test("a reader outside the Artifact's server is told of no messages, and of none of its server's Artifacts", async ({ app, seed }) => {
   const world = await seedWorld(seed);
   const target = await insertArtifact(world, world.pub.id);
@@ -360,6 +564,66 @@ test("agent read: `linkedFrom` lists what links it as the agent sees it, each me
     documents: { items: [], total: 0, capped: false },
     discussions: { items: [], total: 0, capped: false },
   });
+});
+
+test("task conversations (#409): web backlinks preserve task identity & local task channel, and agent linkedFrom formats #channel:#N, dm:@peer:#N, and lounge:@agent:#N", async ({ app, seed }) => {
+  const world = await seedWorld(seed);
+  const { agent, key } = await agentIn(world.server.id, [world.pub.id]);
+  const loungeHost = await createAgent(world.server.id, `loungehost${label()}`, { runtime: "claude", model: "sonnet" });
+  const { channel: lounge } = await openOrCreateAgentLounge(world.server.id, loungeHost.id);
+  const dm = (await findOrCreateDM(world.server.id, world.owner.id, agent.id))!;
+  const target = await insertArtifact(world, world.pub.id);
+
+  const seedTask = async (storageChannel: { id: string; type: string }, taskNumber: number, title: string) => {
+    const src = (await createMessage(storageChannel.id, "user", world.owner.id, `source ${taskNumber}`)).id;
+    const [row] = await getDb().insert(tasks).values({
+      channelId: storageChannel.id,
+      taskNumber,
+      title,
+      status: "in_progress",
+      createdByType: "user",
+      createdById: world.owner.id,
+      sourceMessageId: src,
+      messageId: src,
+    }).returning();
+    const convs = await createTaskConversationsInTransaction(getDb(), {
+      tasks: [row!],
+      storageChannel: { id: storageChannel.id, serverId: world.server.id, type: storageChannel.type },
+      initiatingServerId: world.server.id,
+    });
+    return { task: row!, conversationChannelId: convs.get(row!.id)!.canonicalChannelId };
+  };
+
+  const pubTask = await seedTask(world.pub, 375, "Review Artifact Share menu");
+  const dmTask = await seedTask(dm, 7, "DM follow-up");
+  const loungeTask = await seedTask(lounge, 9, "Lounge triage");
+
+  const inPubTask1 = await say(world, pubTask.conversationChannelId, `first review: ${linkTo(target)}`, minutesAgo(40));
+  const inPubTask2 = await say(world, pubTask.conversationChannelId, `second review: ${linkTo(target)}`, minutesAgo(30));
+  const inDmTask = await say(world, dmTask.conversationChannelId, `dm task link: ${linkTo(target)}`, minutesAgo(20));
+  const inLoungeTask = await say(world, loungeTask.conversationChannelId, `lounge task link: ${linkTo(target)}`, minutesAgo(10));
+
+  const webAnswer = (await backlinksAs(app, world.who.reader, target)).body as ArtifactWebBacklinks;
+  // Reader sees #pub and the Lounge (non-guest server member), not the owner↔agent DM.
+  assert.deepEqual(messageIds(webAnswer.discussions), [inLoungeTask, inPubTask2, inPubTask1]);
+  assert.equal(webAnswer.discussions.total, 3, "each linking message in a task conversation counts 1:1 with web discussions");
+  assert.deepEqual(webAnswer.discussions.items.map((m) => ({ conversationId: m.conversationId, task: m.task })), [
+    { conversationId: lounge.id, task: { taskId: loungeTask.task.id, taskNumber: 9, conversationChannelId: loungeTask.conversationChannelId } },
+    { conversationId: world.pub.id, task: { taskId: pubTask.task.id, taskNumber: 375, conversationChannelId: pubTask.conversationChannelId } },
+    { conversationId: world.pub.id, task: { taskId: pubTask.task.id, taskNumber: 375, conversationChannelId: pubTask.conversationChannelId } },
+  ]);
+
+  const agentLinked = (await linkedFromAs(app, key, target))!;
+  assert.equal(agentLinked.discussions.total, 4);
+  const [loungeShown, dmShown, pubShown2, pubShown1] = agentLinked.discussions.items;
+  assert.equal(loungeShown!.target, `lounge:@${loungeHost.name}:#9`);
+  assert.equal(loungeShown!.messageId, inLoungeTask);
+  assert.match(dmShown!.target, new RegExp(`^dm:@${world.owner.name}(?:~human)?:#7$`));
+  assert.equal(dmShown!.messageId, inDmTask);
+  assert.equal(pubShown2!.target, `#${world.pub.name}:#375`);
+  assert.equal(pubShown2!.messageId, inPubTask2);
+  assert.equal(pubShown1!.target, `#${world.pub.name}:#375`);
+  assert.equal(pubShown1!.messageId, inPubTask1);
 });
 
 test("agent read: `linkedFrom` lists the newest few of each group and counts them all; an agent outside the Artifact's server is told of no messages", async ({ app, seed }) => {

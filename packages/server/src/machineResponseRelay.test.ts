@@ -48,7 +48,7 @@ async function orchestratorRoundtrip(store: MachineReplyStore, relays = pair(sto
     if (message.type === "machine:runtime_models:detect") {
       await b.handleMachineMessage(machineId, {
         type: "machine:runtime_models:result", requestId: message.requestId,
-        models: [{ id: "kimi-code/k3", label: "K3", supportedReasoningEfforts: ["high"] }],
+        outcome: { kind: "live", value: { models: [{ id: "kimi-code/k3", label: "K3", supportedReasoningEfforts: ["high"] }], default: undefined } },
       });
     } else if (message.type === "machine:migration:source_workspace_archive") {
       await b.handleMachineMessage(machineId, {
@@ -80,7 +80,7 @@ test("local connection keeps model authority and bypasses Redis reply storage", 
   a.send = async (machineId, message) => {
     if (message.type === "machine:runtime_models:detect") {
       a.emit(`machine:response:${machineId}`, { type: "machine:runtime_models:result", requestId: message.requestId,
-        models: [{ id: "model", label: "Model" }] });
+        outcome: { kind: "live", value: { models: [{ id: "model", label: "Model" }], default: undefined } } });
     }
   };
   assert.equal((await a.detectMachineRuntimeModels("local", "kimi-sdk")).kind, "live");

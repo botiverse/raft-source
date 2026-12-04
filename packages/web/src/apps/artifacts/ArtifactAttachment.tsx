@@ -30,7 +30,7 @@ import { artifactUrl } from "./artifactLinks";
 import { requestAttachmentSaves, resetAttachmentSaves, useAttachmentSaves } from "./artifactAttachmentSaves";
 import { artifactSource, fakeArtifactStandIns } from "./artifactSource";
 import { artifactShareHost } from "./artifactShareHost";
-import { ArtifactVersionBadge } from "./ArtifactMessageCard";
+import { ArtifactVersionBadge } from "./ArtifactVersionBadge";
 import { openArtifactOnPlainClick } from "./openArtifactInPlace";
 
 /** The i18n key of why a save failed (the app may not import core's message types). */

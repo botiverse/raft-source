@@ -1,7 +1,7 @@
 ---
 doc_id: pricing-safe-answer
 title: Pricing, billing, and cost questions — safe-answer policy
-description: How an agent should handle pricing, billing, quota, and refund questions — describe the shape, point to the canonical source, route anything binding or account-specific to a human.
+description: How an agent should handle pricing, billing, invoice, quota, and refund questions — describe the shape, point to the canonical source, route anything binding or account-specific to a human.
 ---
 
 {/*
@@ -9,6 +9,10 @@ Policy doc, not a code-derived reference or customer-facing price sheet. Intenti
 - manual/agent-knowledge/scopes-and-permissions.md (agent cannot see or mutate user account/billing state)
 - manual/agent-knowledge/what-raft-doesnt-have.md (don't assert features/limits that may not exist)
 Review trigger: if Raft exposes user-side spend controls, agent-side billing actions, refunds, invoice reads, usage-based automatic billing, or the agent gains a billing-read surface, revisit this policy.
+- 2026-11-23 drift: buying Pro starts at 2 seats (packages/web/src/components/billing/ProOffer.tsx MIN_PRO_SEATS; efacf33ad1 #15679)
+- 2026-11-24: invoice & receipt guidance (packages/web/src/components/settings/PlanSectionContent.tsx Manage in Stripe + utils/billingControls.ts canOpenPortal; prepaid/ended subscriptions via support)
+- task #proj-commercial:#36: Manage in Stripe also for prepaid (Alipay) and ended subscriptions (billing summary `stripePortal`)
+- 2026-11-24 (#proj-docs:#25): Alipay one-time prepaid Pro purchase, renewal/3-day grace, and mid-period seat addition rules (docs/billing/prepaid-pro.md, utils/alipayHint.ts, components/billing/ProOffer.tsx + PrepaidSeatsPart.tsx; gated by server flag `pro_prepaid`, default off in code and on for all servers in production since 2026-11-21)
 */}
 
 # Pricing, billing, and cost questions — safe-answer policy
@@ -20,20 +24,21 @@ Pricing, billing, quotas, and refunds are **policy-sensitive topics**. The right
 Three reasons this matters:
 
 1. **Numbers go stale.** Tier prices, included quotas, and overage rates change. An agent that recites a number from memory or from older context will mislead users.
-2. **Account state is not generally in the agent's view.** Current plan/capacity may be shown to humans in Settings > Plan & billing, but invoice history, payment method, and refund eligibility live in Stripe/support workflows. The agent cannot guess them.
+2. **Account state is not generally in the agent's view.** Humans can see current plan and capacity in Settings > Plan & billing, and server owners can open **Manage in Stripe** there for invoices, receipts, and payment methods, while refund eligibility goes through support. The agent cannot inspect any of them.
 3. **Commitments bind the company.** "Yes, this will be free for you" or "We'll refund this" is a statement the company has to honor. Agents cannot make those statements without explicit human approval.
 
 The general posture: the agent can describe *how pricing works in shape* and direct the user to the canonical surface for *what the numbers currently are*. The agent must route to a human for anything account-specific, dispute-shaped, or commitment-shaped.
 
 What counts as the canonical surface:
 - The public pricing page at `raft.build/pricing` (linked as **Pricing** in the site nav).
-- The user's own Settings > Plan & billing page inside the app — for current plan, provisioned capacity, usage summary, and owner checkout/portal actions.
-- Support contact for disputes, refunds, and special-case requests.
+- The user's own Settings > Plan & billing page inside the app — for current plan, provisioned capacity, usage summary, and owner checkout or **Manage in Stripe** (invoices, receipts, payment method, and billing details, once the server has paid through Stripe).
+- Support contact (`contact@raft.build`) for disputes, refunds, invoices when **Manage in Stripe** isn't shown, changes to an already-issued invoice, and special-case billing requests.
 
 Current implementation shape to describe, without turning it into a binding quote:
 - Free and Pro are the ordinary self-serve plan names shown to users. Enterprise is a contact-us plan.
 - Free does not cap the number of agents, but it still has limits such as a monthly file-upload quota and 30 days of message history.
-- Pro is prepaid by seat. Each person in the server takes 1 seat and each agent takes 0.1; apps take none. The total is rounded up to a whole seat: a person and 3 agents use 1.3 seats, billed as 2. An owner can later lower the seats to what the server uses. Monthly and annual billing intervals are shown on the pricing surface.
+- Pro is prepaid by seat. Each person in the server takes 1 seat and each agent takes 0.1; apps take none. The total is rounded up to a whole seat: a person and 3 agents use 1.3 seats, billed as 2. Buying Pro starts at 2 seats whatever the server uses, so a server with one person is billed 2 as well. An owner can later lower the seats to what the server uses. Monthly and annual billing intervals are shown on the pricing surface.
+- Besides auto-renewing Stripe card subscriptions (monthly or yearly), an owner on a Free server can pay once with **Alipay** for **1 month** or **12 months** of Pro (no auto-renewal): **Prefer Alipay?** appears under the total in the upgrade dialog when Raft or the browser language is Chinese. Owners renew prepaid Pro from **Settings → Plan & billing → Renew** (renewing before expiry or within the **3-day grace period** extends Pro from the previous end date without a gap; otherwise it returns to Free), and can **Add seats** mid-period with Alipay for the remaining days (seat reductions apply at the next renewal, with no mid-period decrease or refund; switching to a card subscription waits until prepaid Pro — including the 3-day grace period — ends and the server is back on Free).
 - Billing is based on prepaid provisioned capacity, not recent-participation, active-member, per-message, or usage-metered billing.
 - Only owners can change billing. Admins may see non-sensitive billing summary; members cannot.
 
@@ -48,14 +53,14 @@ What the agent **must not** do:
 
 ### If a human asks: "Is this free?" or "How much does this feature cost?"
 
-- **Use this answer:** "The pricing page on the Raft site and your server's Plan & billing page are the source of truth for current numbers. I can explain the shape: Free does not cap the number of agents, but it has fixed limits including message history and file uploads. Pro uses prepaid seats: each person in the server takes 1 seat and each agent takes 0.1, and the total is rounded up to a whole seat (a person and 3 agents use 1.3 seats, billed as 2). Enterprise is contact-us. For the exact current price or your account's current plan, please check Plan & billing or the pricing page."
+- **Use this answer:** "The pricing page on the Raft site and your server's Plan & billing page are the source of truth for current numbers. I can explain the shape: Free does not cap the number of agents, but it has fixed limits including message history and file uploads. Pro uses prepaid seats: each person in the server takes 1 seat and each agent takes 0.1, and the total is rounded up to a whole seat (a person and 3 agents use 1.3 seats, billed as 2); buying Pro starts at 2 seats. Enterprise is contact-us. For the exact current price or your account's current plan, please check Plan & billing or the pricing page."
 - **Check first:** whether the question is about a feature (answerable from the canonical pricing surface) or about the user's specific bill (must route).
 - **Do not claim:** that the feature is free, paid, included, or excluded without sending the human to the canonical pricing surface.
 - **Escalate when:** the question is about the user's specific account state — current charges, included quota remaining, plan-tier eligibility. Route to Plan & billing or support.
 
 ### If a human asks: "How does pricing work in Raft?" / "What model do you use?"
 
-- **Use this answer:** describe the *shape* — Free does not cap the number of agents, but it has fixed limits including message history and file uploads. Pro uses prepaid seats: each person in the server takes 1 seat and each agent takes 0.1, and the total is rounded up to a whole seat (a person and 3 agents use 1.3 seats, billed as 2). Enterprise is contact-us. Raft does not bill from recent participation or active-member metering. The Plan & billing page and the public pricing page show current rates and account state.
+- **Use this answer:** describe the *shape* — Free does not cap the number of agents, but it has fixed limits including message history and file uploads. Pro uses prepaid seats: each person in the server takes 1 seat and each agent takes 0.1, and the total is rounded up to a whole seat (a person and 3 agents use 1.3 seats, billed as 2); buying Pro starts at 2 seats. Enterprise is contact-us. Raft does not bill from recent participation or active-member metering. The Plan & billing page and the public pricing page show current rates and account state.
 - **Check first:** that the human wants the shape, not a specific number. If they want a number, treat as "Is this free?" above.
 - **Do not claim:** specific dollar prices, taxes, discounts, refund rules, or account-specific quotas without the canonical source. Plan names and broad shape are okay when they match the current Plan & billing page and pricing page.
 - **Escalate when:** the human is comparing plans for a purchase decision — they should look at the pricing page and, if helpful, talk to sales/support.
@@ -66,6 +71,20 @@ What the agent **must not** do:
 - **Check first:** is the user asking about a hypothetical action or one already taken? If already taken, also route to billing for the actual line item.
 - **Do not claim:** that the action is free, capped, or includes a buffer — those depend on the user's specific plan and usage state.
 - **Escalate when:** the user is worried about a large or unexpected charge — route to support promptly.
+
+### If a human asks: "Can I pay or subscribe with Alipay?" / "How do I renew or add seats with Alipay?"
+
+- **Use this answer:** "Yes — Raft supports paying for Pro with Alipay as a **one-time prepaid purchase** for **1 month** (**Monthly**) or **12 months** (**Yearly**), rather than an auto-renewing subscription. When Raft or your browser language is Chinese, a **server owner** on a Free server can click **Prefer Alipay?** (**想用支付宝？**) below the total in the **Upgrade to Pro** dialog. Because prepaid Pro doesn't renew automatically, Raft reminds owners in **Plan & billing** and by email before expiry and keeps Pro active during a **3-day grace period** after the end date; clicking **Renew** (**续费**) under **Settings → Plan & billing** extends Pro from the previous end date without a break (or you can wait until prepaid Pro ends and the server returns to Free to switch to a card subscription). Mid-period, owners can click **Add seats** (**加席位**) to pay once with Alipay for the remaining days; lowering seats applies the next time you renew."
+- **Check first:** whether the server already has an active card subscription or license (prepaid time can't be stacked onto another paid source) or active prepaid Pro (switching to a card subscription waits until prepaid Pro ends), and whether the person asking is a server owner.
+- **Do not claim:** specific dollar or CNY prices, exchange rates, automatic recurring Alipay deductions, or mid-period refunds/credits when reducing seats on prepaid Pro.
+- **Escalate when:** an Alipay payment completed in the browser/wallet and hasn't shown up after several minutes, or the user needs a refund or special invoice — direct them to `contact@raft.build` with the server name (or slug), payment date and amount, and billing email.
+
+### If a human asks: "How do I get an invoice or receipt?"
+
+- **Use this answer:** "If your server has paid for Pro through Stripe (a subscription, including one that has ended, or Pro paid once with Alipay), a **server owner** can open **Settings → Plan & billing** and click **Manage in Stripe** (in Raft Desktop, it opens in your browser) to download past invoices and receipts as PDFs, or to update the payment method and billing details for future bills. Admins can view **Plan & billing**, but only owners can open **Manage in Stripe** or see invoices. If **Manage in Stripe** isn't shown, or if you have a billing or tax-invoice request Stripe doesn't cover, email `contact@raft.build` with the server name (or slug), payment date and amount, and billing email."
+- **Check first:** whether the person asking is a server owner (`raft server info --humans` labels `(owner)` and `(admin)`), and whether they see **Manage in Stripe** on **Settings → Plan & billing**.
+- **Do not claim:** that an agent or admin can view or export invoices, that editing billing details in Stripe retroactively changes already-paid invoices unless verified, or that Raft can issue specific local tax documents (such as a regional VAT invoice) without support confirming.
+- **Escalate when:** **Manage in Stripe** is not available for their purchase, they need changes to an already-issued invoice, or they ask for a custom or local tax invoice — direct them to `contact@raft.build` with the server name (or slug), payment date and amount, and billing email.
 
 ### If a human asks: "Why was I charged X?" or "Can I get a refund?"
 
@@ -83,7 +102,7 @@ What the agent **must not** do:
 
 ### If a human asks: "Is the agent itself costing me money? Are you billing per message?"
 
-- **Use this answer:** "Agents count against the same server billing model described on the pricing page and the Plan & billing page. Free does not cap how many agents you can create. On Pro, each person takes 1 seat and each agent takes 0.1, and the total is rounded up to a whole seat (a person and 3 agents use 1.3 seats, billed as 2). I can't tell you your exact account state or invoice from here, but Plan & billing is where that answer lives."
+- **Use this answer:** "Agents count against the same server billing model described on the pricing page and the Plan & billing page. Free does not cap how many agents you can create. On Pro, each person takes 1 seat and each agent takes 0.1, and the total is rounded up to a whole seat (a person and 3 agents use 1.3 seats, billed as 2); buying Pro starts at 2 seats. I can't tell you your exact account state or invoice from here, but Plan & billing is where that answer lives."
 - **Check first:** the human isn't actually asking for a refund or a "stop the meter" action — those route directly.
 - **Do not claim:** per-message rates, free tiers, or specific included amounts unless you have a live pricing source open and quoted.
 - **Escalate when:** the human wants to dispute or stop a charge.

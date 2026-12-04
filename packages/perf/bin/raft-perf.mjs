@@ -20,12 +20,15 @@ const COMMANDS = {
   diagnose: "../src/diagnose.ts",
   "diagnose-backfill": "../src/diagnoseBackfill.ts",
   interact: "../src/interact.ts",
+  paginate: "../src/paginate.ts",
   input: "../src/input.ts",
   resize: "../src/resize.ts",
   soak: "../src/soak.ts",
   ab: "../src/ab.ts",
   advise: "../src/advise.ts",
   graph: "../src/graph.ts",
+  desktop: "../src/desktop.ts",
+  "desktop-update": "../src/desktopUpdate.ts",
   snapshot: "../src/snapshot.ts",
   diff: "../src/diff.ts",
   "deploy-record": "../src/deployRecord.ts",
@@ -44,6 +47,7 @@ Commands:
   measure            paired on/off page measurement with a Wilcoxon verdict
   load               time to a page's own content (public or signed-in, shell + ready milestones), driven by a project config
   interact           scroll, channel switch and thread open metrics
+  paginate           pull-up / infinite-scroll list pagination latency (scroll->req, API, resp->paint, trace work-split)
   input              real typing and click INP latency (populates perf.page_runs.inp_ms)
   resize             viewport resize sweep measuring jank, CLS, and forced layout
   soak               long-lived multi-round switch/scroll JS heap and DOM node retention slope
@@ -51,6 +55,8 @@ Commands:
   suite              declarative multi-step collection runner (replaces external shell glue)
   advise             findings valued and ranked on the time ledger
   graph              module and package breakdown of a Vite/Rolldown build
+  desktop            Desktop-exclusive main/frontend/ASAR budgets, web-only residue redline, and cross-version update payload diffs
+  desktop-update     Desktop update & launch profiler: verify/swap/launch timings, 6-stage waterfall, --trace-startup multi-process analyzer, --cpu-prof & macOS unified-log daemons
   snapshot           first-screen files and brotli sizes of a deployed origin
   diff               compare two first-screen snapshots (growth and cache invalidation)
   deploy-record      Markdown summary of a deploy's first screen and module diff

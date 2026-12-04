@@ -73,33 +73,6 @@ export function projectTaskMessageUpdated(
   return projectMessageSocketPayload(row, senderName);
 }
 
-export function projectTaskMessageNew(
-  row: TaskMessageUpdateRow,
-  senderName: string,
-) {
-  return projectMessageSocketPayload(row, senderName);
-}
-
-function projectTaskMessageRowToTarget(
-  row: TaskMessageUpdateRow,
-  target: TaskRealtimeTarget,
-): TaskMessageUpdateRow {
-  return row.channelId === target.channelId ? row : { ...row, channelId: target.channelId };
-}
-
-export function emitTaskMessageNew(
-  io: SocketServer,
-  target: TaskRealtimeTarget,
-  row: TaskMessageUpdateRow,
-  senderName: string,
-) {
-  // message-realtime-producer: task-message.new.projector
-  io.to(`channel:${target.channelId}`).emit(
-    "message:new",
-    projectTaskMessageNew(projectTaskMessageRowToTarget(row, target), senderName),
-  );
-}
-
 export function emitTaskMessageUpdated(
   io: SocketServer,
   row: TaskMessageUpdateRow,
@@ -124,7 +97,7 @@ export function emitTaskCreated(
 }
 
 export function emitTaskUpdated(
-  io: SocketServer,
+  io: Pick<SocketServer, "to">,
   target: TaskRealtimeTarget,
   payload: { channelId: string; task: unknown },
 ) {

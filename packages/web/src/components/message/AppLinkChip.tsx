@@ -1,5 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef } from "react";
 import type { KeyboardEvent, MouseEvent, ReactNode } from "react";
+import { loadedModule } from "../../boot/sharedModule";
+import { loadLinkCardActions } from "./linkCardActionsChunk";
 import { useIntl } from "react-intl";
 import { FileText, FileX, Link as LinkIcon } from "lucide-react";
 import {
@@ -18,6 +20,7 @@ import {
   PreviewCardTrigger,
   Text,
   toast,
+  helperText,
 } from "@botiverse/raft-ui";
 import {
   PopoverActions,
@@ -35,7 +38,6 @@ import type { LinkPreviewAnswerStatus, LinkPreviewApp } from "../../store/linkPr
 import { useServerStore } from "../../store/serverStore";
 import Tooltip from "../ui/Tooltip";
 import { KEEP_END, KeptEnd } from "./CardElements";
-import { LinkCardActions, LinkCardConfirmDialog } from "./LinkCardActions";
 import { AppLinkIcon } from "./AppLinkIcon";
 import { LinkCardBoundary } from "./LinkCardBoundary";
 import { LinkCardElements } from "./LinkCardElements";
@@ -45,12 +47,25 @@ import { appLinkChipTitle } from "./useAppLinkPreviews";
 import type { AppLinkResult } from "./useAppLinkPreviews";
 import { useMessageLinkCard } from "./useMessageLinkCards";
 import type { ObjectLinkCard } from "./useMessageLinkCards";
-import { webLinkProps } from "../../features/webPreview/webLinkRouting";
+import {
+  clearOverlaySuppressOnBlur,
+  consumeOverlayFinalFocus,
+  createOverlayDismissState,
+  dismissOverlayForBrowser,
+  handleOverlayDismissOpenChange,
+  markOverlayPointerEnter,
+  markOverlayPointerLeave,
+  registerWebPreviewOverlayDismisser,
+} from "../../features/webPreview/webLinkOpen";
+import type { OverlayDismissState } from "../../features/webPreview/webLinkOpen";
+import { appTabLinkProps, webLinkProps } from "../../features/webPreview/webLinkRouting";
 
 // The v1 card's read-only body (json-render) loads with its first v1 card:
 // plain chips and v2 cards never need it, so it stays out of the startup
 // bundle (raft-perf graph, #proj-frontend:649d69de).
 const AppLinkCardV1Body = lazy(() => import("./AppLinkCardV1Body").then((module) => ({ default: module.AppLinkCardV1Body })));
+const LazyLinkCardActions = lazy(() => loadLinkCardActions().then((module) => ({ default: module.LinkCardActions })));
+const LazyLinkCardConfirmDialog = lazy(() => loadLinkCardActions().then((module) => ({ default: module.LinkCardConfirmDialog })));
 
 /** The plain text of a Markdown link's rendered children (a hast element). */
 export function markdownLinkText(node: unknown): string {
@@ -140,10 +155,11 @@ export function DeletedObjectChip({ title, url }: { title: string; url: string }
 /**
  * The element a chip or button renders as to open `href` in a new tab; `label` mirrors its visible words. A content
  * link (webLinkProps: where it opens is the link router's decision, as a message's own link), unless `outside`: a
- * step that must happen in the person's browser (connecting an account).
+ * step that must happen in the person's browser (connecting an account). `app`: the link of a card Raft got from the
+ * App (appTabLinkProps: in Raft Desktop it opens as the App's tab).
  */
-function newTabLink(href: string, label: string, outside = false) {
-  return <a href={href} target="_blank" rel="noopener noreferrer" aria-label={label} {...(outside ? null : webLinkProps)} />;
+function newTabLink(href: string, label: string, outside = false, app = false) {
+  return <a href={href} target="_blank" rel="noopener noreferrer" aria-label={label} {...(outside ? null : webLinkProps)} {...(app && !outside ? appTabLinkProps : null)} />;
 }
 
 /** A first-party chip's link: a page of Raft's, followed in this tab unless `onClick` opens it in place. */
@@ -217,7 +233,7 @@ function AppLinkInlineChip({ label, href, children }: { label: string; href: str
   const chipRef = useRef<HTMLAnchorElement>(null);
   useEffect(() => takeFocusAfterAllow(href, chipRef.current), [href]);
   return (
-    <MessageReferenceChip ref={chipRef} variant="info" capped render={newTabLink(href, label)} data-app-link-chip="inline" data-app-link-chip-url={href}>
+    <MessageReferenceChip ref={chipRef} variant="info" capped render={newTabLink(href, label, false, true)} data-app-link-chip="inline" data-app-link-chip-url={href}>
       {children}
     </MessageReferenceChip>
   );
@@ -362,11 +378,28 @@ function AppLinkHoverCard({ chip, label, href, open, kind, confirmFor, owner, ch
 }) {
   const chipRef = useRef<HTMLAnchorElement>(null);
   const cardRef = useRef<HTMLDivElement>(null);
+  const previewActionsRef = useRef<{ close: () => void; unmount: () => void } | null>(null);
+  const overlayStateRef = useRef<OverlayDismissState>(createOverlayDismissState());
   // Closed (Escape, or the pointer leaving) with focus in it: focus goes back
-  // to the chip instead of being dropped with the card.
-  const returnFocus = useCallback((open: boolean) => {
-    const active = document.activeElement;
-    if (!open && active && cardRef.current?.contains(active)) chipRef.current?.focus();
+  // to the chip instead of being dropped with the card, except when dismissed
+  // to open a native browser tab beside the conversation.
+  const handleOpenChange = useCallback((nextOpen: boolean, eventDetails: { cancel: () => void }) => {
+    handleOverlayDismissOpenChange(nextOpen, eventDetails, overlayStateRef.current, () => {
+      const active = document.activeElement;
+      if (active && cardRef.current?.contains(active)) chipRef.current?.focus();
+    });
+  }, []);
+  useEffect(() => registerWebPreviewOverlayDismisser((from) => {
+    dismissOverlayForBrowser(from, chipRef.current, cardRef.current, overlayStateRef.current, previewActionsRef.current);
+  }), []);
+  const handlePointerEnter = useCallback(() => {
+    markOverlayPointerEnter(overlayStateRef.current);
+  }, []);
+  const handlePointerLeave = useCallback(() => {
+    markOverlayPointerLeave(overlayStateRef.current);
+  }, []);
+  const handleBlur = useCallback(() => {
+    clearOverlaySuppressOnBlur(overlayStateRef.current);
   }, []);
   useEffect(() => takeFocusAfterAllow(href, chipRef.current), [href]);
   const intoCard = useCallback((event: KeyboardEvent) => {
@@ -386,13 +419,17 @@ function AppLinkHoverCard({ chip, label, href, open, kind, confirmFor, owner, ch
   }, []);
   return (
     <>
-    <PreviewCard onOpenChange={returnFocus}>
+    <PreviewCard actionsRef={previewActionsRef} onOpenChange={handleOpenChange}>
       <PreviewCardTrigger
         ref={chipRef}
         render={kind === "object-unavailable"
           ? <MessageReferenceUnavailable className="cursor-pointer" render={open ? inRaftLink(open, label) : newTabLink(href, label)} />
-          : <MessageReferenceChip variant="info" capped render={open ? inRaftLink(open, label) : newTabLink(href, label)} />}
+          // Only an App's card chip is the App's own link (not connect_account: Raft has no card for it).
+          : <MessageReferenceChip variant="info" capped render={open ? inRaftLink(open, label) : newTabLink(href, label, false, kind === "card")} />}
         onKeyDown={intoCard}
+        onPointerEnter={handlePointerEnter}
+        onPointerLeave={handlePointerLeave}
+        onBlur={handleBlur}
         data-app-link-chip={kind}
         data-app-link-chip-url={href}
       >
@@ -404,7 +441,14 @@ function AppLinkHoverCard({ chip, label, href, open, kind, confirmFor, owner, ch
         {children}
       </PreviewCardContent>
     </PreviewCard>
-    {confirmFor ? <LinkCardConfirmDialog result={confirmFor} owner={owner} finalFocus={chipRef} /> : null}
+    {confirmFor ? (() => {
+      const CardConfirmDialog = loadedModule(loadLinkCardActions)?.LinkCardConfirmDialog ?? LazyLinkCardConfirmDialog;
+      return (
+        <Suspense fallback={null}>
+          <CardConfirmDialog result={confirmFor} owner={owner} finalFocus={chipRef} />
+        </Suspense>
+      );
+    })() : null}
     </>
   );
 }
@@ -432,7 +476,14 @@ function AppLinkCardBody({ result, owner }: { result: Extract<AppLinkResult, { k
         ) : null}
       </PreviewCardBody>
       {/* v2 (RFC 076): the card's buttons, in PreviewCardActions. */}
-      {result.cardV2 ? <LinkCardActions result={result} owner={owner} /> : null}
+      {result.cardV2 ? (() => {
+        const CardActions = loadedModule(loadLinkCardActions)?.LinkCardActions ?? LazyLinkCardActions;
+        return (
+          <Suspense fallback={null}>
+            <CardActions result={result} owner={owner} />
+          </Suspense>
+        );
+      })() : null}
     </>
   );
 }
@@ -465,7 +516,7 @@ function AppLinkConnectBody({ result }: { result: Extract<AppLinkResult, { kind:
     <>
       <PreviewCardBody>
         <PreviewCardTitle>{formatMessage({ id: "message.appLink.connect.title" }, { app: result.app.name })}</PreviewCardTitle>
-        <Text.Sans size="small" variant="muted">{formatMessage({ id: "message.appLink.connect.description" }, { app: result.app.name })}</Text.Sans>
+        <Text.Sans size="small" variant="muted">{helperText(formatMessage({ id: "message.appLink.connect.description" }, { app: result.app.name }), { why: "recovery", about: "link preview" })}</Text.Sans>
       </PreviewCardBody>
       {connectHref ? (
         <PreviewCardActions>
@@ -524,6 +575,24 @@ function AppLinkConsentChip({ result, href, domain }: { result: Extract<AppLinkR
   const status = useLinkPreviewConsentStore((s) => s.status[linkPreviewAppKey(viewerKey, result.app.id)]);
   const chipRef = useRef<HTMLButtonElement>(null);
   const askRef = useRef<HTMLDivElement>(null);
+  const popoverActionsRef = useRef<{ close: () => void; unmount: () => void } | null>(null);
+  const overlayStateRef = useRef<OverlayDismissState>(createOverlayDismissState());
+  const handleOpenChange = useCallback((nextOpen: boolean, eventDetails: { cancel: () => void }) => {
+    handleOverlayDismissOpenChange(nextOpen, eventDetails, overlayStateRef.current);
+  }, []);
+  useEffect(() => registerWebPreviewOverlayDismisser((from) => {
+    dismissOverlayForBrowser(from, chipRef.current, askRef.current, overlayStateRef.current, popoverActionsRef.current);
+  }), []);
+  const handlePointerEnter = useCallback(() => {
+    markOverlayPointerEnter(overlayStateRef.current);
+  }, []);
+  const handlePointerLeave = useCallback(() => {
+    markOverlayPointerLeave(overlayStateRef.current);
+  }, []);
+  const handleBlur = useCallback(() => {
+    clearOverlaySuppressOnBlur(overlayStateRef.current);
+  }, []);
+  const consumeFinalFocus = useCallback(() => consumeOverlayFinalFocus(overlayStateRef.current), []);
   const allow = useCallback((app: LinkPreviewApp) => {
     const { hadFocus, root } = answeringFrom(chipRef.current, askRef.current);
     void useLinkPreviewConsentStore.getState().allow(viewerKey, app).then((answer) => {
@@ -547,12 +616,15 @@ function AppLinkConsentChip({ result, href, domain }: { result: Extract<AppLinkR
     });
   }, [formatMessage, href, viewerKey]);
   return (
-    <Popover>
+    <Popover actionsRef={popoverActionsRef} onOpenChange={handleOpenChange}>
       <PopoverTrigger
         ref={chipRef}
         openOnHover
         delay={80}
         closeDelay={40}
+        onPointerEnter={handlePointerEnter}
+        onPointerLeave={handlePointerLeave}
+        onBlur={handleBlur}
         render={<MessageReferenceChip variant="muted" capped render={<button type="button" />} />}
         data-app-link-chip="consent"
         data-app-link-chip-url={href}
@@ -561,7 +633,12 @@ function AppLinkConsentChip({ result, href, domain }: { result: Extract<AppLinkR
         <MessageReferenceLabel>{appLinkShortAddress(result.url)}</MessageReferenceLabel>
       </PopoverTrigger>
       {/* An item popover (raft-ui size="item"): the 400px of the item card it stands in for, never wider than the screen. */}
-      <PopoverContent ref={askRef} size="item" data-app-link-preview="">
+      <PopoverContent
+        ref={askRef}
+        size="item"
+        finalFocus={consumeFinalFocus}
+        data-app-link-preview=""
+      >
         <div className="p-2 pb-0">
           <LinkPreviewConsentPrompt app={result.app} state={promptState(status)} onAllow={allow} onDecline={decline} />
         </div>

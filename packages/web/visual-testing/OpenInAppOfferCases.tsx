@@ -3,7 +3,6 @@ import { Route, Routes } from "react-router-dom";
 import MainLayout from "../src/components/layout/MainLayout";
 import { resetDesktopPlatformsForTest } from "../src/components/settings/DesktopDownloadOptions";
 import { useAuthStore } from "../src/store/authStore";
-import { DEEP_LINKS_FLAG_KEY, setServerFeatureFlagForTests } from "../src/store/serverFeatureFlags";
 import { captureMessageLinkLanding } from "../src/utils/messageLinkLanding";
 import fixtureData from "../../visual-testing/shared/fixtureData.json";
 
@@ -33,7 +32,6 @@ const ALL_AVAILABLE = { mac: { status: "available" }, linux: { status: "availabl
 
 function prime(caseId: OpenInAppOfferCaseId, primeShell: () => void) {
   primeShell();
-  setServerFeatureFlagForTests(fixtureData.server.id, DEEP_LINKS_FLAG_KEY, true);
   resetDesktopPlatformsForTest(async () => ALL_AVAILABLE);
   if (caseId.endsWith(".desktop-used")) {
     useAuthStore.setState((state) => ({ user: state.user ? { ...state.user, usedDesktopAppRecently: true } : state.user }));

@@ -70,6 +70,11 @@ test("the schema rejects what it should", () => {
   assert.equal(validate({ ...predicate, steps: [{ act: "read", seq: 1 }] }), false, "steps on a predicate case");
   assert.equal(validate({ ...predicate, expect: { reread: true } }), false, "a predicate case without a verdict");
   assert.equal(validate({ ...predicate, status: "pending-product-decision" }), false, "pending without a decision (and with expect)");
+  const verdict = { counts: false, mention: false, moves: false };
+  assert.equal(validate({ ...predicate, expect: { ...predicate.expect, flagOn: { people_activity_rows_v0: { verdict } } } }), true, "control: a flag-on verdict");
+  assert.equal(validate({ ...predicate, expect: { ...predicate.expect, flagOn: { some_other_flag_v0: { verdict } } } }), false, "a flag-on verdict for a flag loaders do not drive");
+  assert.equal(validate({ ...predicate, expect: { ...predicate.expect, flagOn: {} } }), false, "an empty flagOn");
+  assert.equal(validate({ ...position, expect: { reread: false, flagOn: { people_activity_rows_v0: { verdict } } } }), false, "a flag-on verdict on a position case");
 });
 
 for (const { value } of cases) {

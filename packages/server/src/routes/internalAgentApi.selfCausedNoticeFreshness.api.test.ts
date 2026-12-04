@@ -3,17 +3,17 @@ import { createApiTest } from "../test/integration/apiTest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 
-import { and, eq, gt, max } from "drizzle-orm";
+import { and, eq, max } from "drizzle-orm";
 
 import { getDb } from "../db/index";
-import { channels, inboxNotificationFacts, messages, tasks, users } from "../db/schema";
+import { inboxNotificationFacts, messages, users } from "../db/schema";
 import { createServer } from "../services/serverService";
 import { createAgent } from "../services/agentService";
 import { placeAgentOnMachine } from "../test/agentMachineFixture";
-import { addAgent, addHuman, createChannel } from "../services/channelService";
+import { addAgent, addHuman, createChannel, getOrCreateThread } from "../services/channelService";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { registerMachine } from "../services/machineService";
-import { broadcastSystemMessage } from "../services/messageService";
+import { broadcastSystemMessage, createMessage, type CausalActor } from "../services/messageService";
 import * as attestedSendService from "../services/attestedSendService";
 
 // Send freshness must not hold an agent's send on a system notice the server
@@ -118,10 +118,6 @@ function agentHeaders(apiKey: string) {
   return { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" };
 }
 
-function userHeaders(f: Fixture) {
-  return { Authorization: `Bearer ${f.ownerToken}`, "Content-Type": "application/json", "X-Server-Id": f.serverId };
-}
-
 async function postJson(url: string, headers: Record<string, string>, body: Record<string, unknown>): Promise<SendResult> {
   const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(body) });
   return { status: res.status, body: await res.json() as any };
@@ -139,106 +135,9 @@ function sendViaLegacyRoute(baseUrl: string, f: Fixture, body: Record<string, un
   return postJson(`${baseUrl}/internal/agent/${f.agentId}/send`, agentHeaders(f.machineApiKey), body);
 }
 
-async function taskRow(f: Fixture, title: string) {
-  const [row] = await getDb().select().from(tasks).where(and(eq(tasks.channelId, f.channelId), eq(tasks.title, title)));
-  assert.ok(row?.messageId, `task ${title} must exist with a host message`);
-  const [host] = await getDb().select().from(messages).where(eq(messages.id, row.messageId));
-  return { id: row.id, taskNumber: row.taskNumber, messageId: row.messageId, hostSeq: host.seq };
-}
-
-async function agentCreateTask(baseUrl: string, f: Fixture, title: string) {
-  const res = await fetch(`${baseUrl}/internal/agent-api/tasks`, {
-    method: "POST",
-    headers: agentHeaders(f.agentApiKey),
-    body: JSON.stringify({ channel: `#${f.channelName}`, tasks: [{ title }] }),
-  });
-  assert.ok(res.status < 300, `agent task create failed ${res.status}: ${await res.text()}`);
-  return taskRow(f, title);
-}
-
-async function humanCreateTask(baseUrl: string, f: Fixture, title: string) {
-  const res = await fetch(`${baseUrl}/api/tasks/channel/${f.channelId}`, {
-    method: "POST",
-    headers: userHeaders(f),
-    body: JSON.stringify({ tasks: [{ title }] }),
-  });
-  assert.equal(res.status, 200, `human task create failed: ${await res.text()}`);
-  return taskRow(f, title);
-}
-
-async function agentCloseTask(baseUrl: string, f: Fixture, taskNumber: number) {
-  const res = await fetch(`${baseUrl}/internal/agent-api/tasks/update-status`, {
-    method: "POST",
-    headers: agentHeaders(f.agentApiKey),
-    body: JSON.stringify({ channel: `#${f.channelName}`, task_number: taskNumber, status: "closed" }),
-  });
-  assert.equal(res.status, 200, `agent update-status failed: ${await res.text()}`);
-}
-
-async function humanCloseTask(baseUrl: string, f: Fixture, taskId: string) {
-  const res = await fetch(`${baseUrl}/api/tasks/${taskId}/status`, {
-    method: "PATCH",
-    headers: userHeaders(f),
-    body: JSON.stringify({ status: "closed" }),
-  });
-  assert.equal(res.status, 200, `human status change failed: ${await res.text()}`);
-}
-
 async function globalMaxSeq(): Promise<number> {
   const [row] = await getDb().select({ m: max(messages.seq) }).from(messages);
   return Number(row?.m ?? 0);
-}
-
-async function waitFor<T>(label: string, fn: () => Promise<T | null | undefined>, timeoutMs = 10_000): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const value = await fn();
-    if (value) return value;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  throw new Error(`timed out waiting for ${label}`);
-}
-
-/** Task notices are produced asynchronously after the task request returns. */
-async function waitForNotice(channelId: () => Promise<string | null>, subtype: string, afterSeq: number): Promise<Notice> {
-  return waitFor(`${subtype} notice`, async () => {
-    const id = await channelId();
-    if (!id) return null;
-    const [row] = await getDb().select().from(messages).where(and(
-      eq(messages.channelId, id),
-      eq(messages.messageType, "system"),
-      eq(messages.systemSubtype, subtype),
-      gt(messages.seq, afterSeq),
-    ));
-    return row ?? null;
-  });
-}
-
-async function threadChannelIdFor(parentMessageId: string): Promise<string | null> {
-  const [row] = await getDb().select({ id: channels.id }).from(channels).where(eq(channels.parentMessageId, parentMessageId));
-  return row?.id ?? null;
-}
-
-async function agentFacts(agentId: string, messageId: string) {
-  return waitFor("agent inbox fact", async () => {
-    const rows = await getDb().select().from(inboxNotificationFacts).where(and(
-      eq(inboxNotificationFacts.receiverType, "agent"),
-      eq(inboxNotificationFacts.receiverId, agentId),
-      eq(inboxNotificationFacts.messageId, messageId),
-    ));
-    return rows.length > 0 ? rows : null;
-  }, 2_000);
-}
-
-/** Agent creates a task and its channel summary lands, so it cannot interleave later. */
-async function agentTaskSettled(baseUrl: string, f: Fixture, title: string) {
-  const task = await agentCreateTask(baseUrl, f, title);
-  await waitForNotice(async () => f.channelId, "task.created_summary", task.hostSeq);
-  return task;
-}
-
-function threadTarget(f: Fixture, hostMessageId: string) {
-  return `#${f.channelName}:${hostMessageId.slice(0, 8)}`;
 }
 
 function assertSent(result: SendResult) {
@@ -258,12 +157,54 @@ function assertCausalActor(notice: Notice, type: "user" | "agent" | null, id: st
   assert.equal(notice.causalActorId, id);
 }
 
+/** A system notice of the given kind, recorded as caused by `causalActor`. */
+async function causedNotice(app: any, channelId: string, producer: string, causalActor: CausalActor): Promise<Notice> {
+  return broadcastSystemMessage(
+    app.app.get("io"),
+    app.app.get("agentOrchestrator"),
+    channelId,
+    `${causalActor.type}-caused ${producer}`,
+    {
+      inboxFactPolicy: {
+        mode: "record",
+        producer: producer as any,
+        reason: "self-caused notice freshness regression",
+        causalActor,
+      },
+    },
+  );
+}
+
+/** A system notice recorded as caused by the fixture agent, of the given kind. */
+function selfCausedNotice(app: any, f: Fixture, channelId: string, producer: string): Promise<Notice> {
+  return causedNotice(app, channelId, producer, { type: "agent", id: f.agentId });
+}
+
+/** A system notice recorded as caused by the fixture's human owner. */
+function humanCausedNotice(app: any, f: Fixture, channelId: string, producer: string): Promise<Notice> {
+  return causedNotice(app, channelId, producer, { type: "user", id: f.ownerId });
+}
+
+/** A thread under a message in the fixture channel, and its send target. */
+async function seedThread(f: Fixture) {
+  const parent = await createMessage(f.channelId, "user", f.ownerId, "a thread starts here");
+  const thread = await getOrCreateThread(parent.id, f.ownerId, "user");
+  return { threadId: thread.id, target: `#${f.channelName}:${parent.id.slice(0, 8)}` };
+}
+
+async function agentFacts(agentId: string, messageId: string) {
+  return getDb().select().from(inboxNotificationFacts).where(and(
+    eq(inboxNotificationFacts.receiverType, "agent"),
+    eq(inboxNotificationFacts.receiverId, agentId),
+    eq(inboxNotificationFacts.messageId, messageId),
+  ));
+}
+
 // ---- channel target, POST /internal/agent-api/send ----
 
 test("channel: agent has seen the human-caused notice -> sent", async ({ app }) => {
   const f = await seedFixture(app.baseUrl);
-  const task = await humanCreateTask(app.baseUrl, f, "channel baseline task");
-  await waitForNotice(async () => f.channelId, "task.created_summary", task.hostSeq);
+  await humanCausedNotice(app, f, f.channelId, "task.created_summary");
 
   assertSent(await sendViaAgentApi(app.baseUrl, f, {
     target: `#${f.channelName}`, content: "baseline", seenUpToSeq: await globalMaxSeq(),
@@ -272,37 +213,37 @@ test("channel: agent has seen the human-caused notice -> sent", async ({ app }) 
 
 test("channel: human-caused task.created_summary after boundary -> held", async ({ app }) => {
   const f = await seedFixture(app.baseUrl);
-  const task = await humanCreateTask(app.baseUrl, f, "channel human task");
-  const notice = await waitForNotice(async () => f.channelId, "task.created_summary", task.hostSeq);
+  const boundary = await globalMaxSeq();
+  const notice = await humanCausedNotice(app, f, f.channelId, "task.created_summary");
+  assertCausalActor(notice, "user", f.ownerId);
 
-  // Boundary = the task host message, so only the notice is unseen.
   assertHeldOnly(await sendViaAgentApi(app.baseUrl, f, {
-    target: `#${f.channelName}`, content: "control", seenUpToSeq: task.hostSeq,
+    target: `#${f.channelName}`, content: "control", seenUpToSeq: boundary,
   }), notice);
 });
 
-test("channel: agent's own task.created_summary after boundary -> sent", async ({ app }) => {
+test("channel: agent's own task.created_summary after boundary -> sent, and is never unread for it", async ({ app }) => {
   const f = await seedFixture(app.baseUrl);
-  const task = await agentCreateTask(app.baseUrl, f, "channel own task");
-  const notice = await waitForNotice(async () => f.channelId, "task.created_summary", task.hostSeq);
+  const boundary = await globalMaxSeq();
+  const notice = await selfCausedNotice(app, f, f.channelId, "task.created_summary");
   assertCausalActor(notice, "agent", f.agentId);
   const facts = await agentFacts(f.agentId, notice.id);
   assert.deepEqual(facts.map((fact) => fact.unreadEligible), [false]);
 
   assertSent(await sendViaAgentApi(app.baseUrl, f, {
-    target: `#${f.channelName}`, content: "own notice", seenUpToSeq: task.hostSeq,
+    target: `#${f.channelName}`, content: "own notice", seenUpToSeq: boundary,
   }));
 });
 
 test("channel: another agent's self-caused notice after boundary -> held", async ({ app }) => {
   const f = await seedFixture(app.baseUrl);
   const peer = await seedPeerAgent(f);
-  const task = await agentCreateTask(app.baseUrl, peer, "channel peer task");
-  const notice = await waitForNotice(async () => f.channelId, "task.created_summary", task.hostSeq);
+  const boundary = await globalMaxSeq();
+  const notice = await selfCausedNotice(app, peer, f.channelId, "task.created_summary");
   assertCausalActor(notice, "agent", peer.agentId);
 
   assertHeldOnly(await sendViaAgentApi(app.baseUrl, f, {
-    target: `#${f.channelName}`, content: "peer notice", seenUpToSeq: task.hostSeq,
+    target: `#${f.channelName}`, content: "peer notice", seenUpToSeq: boundary,
   }), notice);
 });
 
@@ -328,83 +269,60 @@ test("channel: system notice with no recorded causal actor after boundary -> hel
 
 test("thread: agent has seen the human-caused lifecycle notice -> sent", async ({ app }) => {
   const f = await seedFixture(app.baseUrl);
-  const task = await agentTaskSettled(app.baseUrl, f, "thread baseline task");
-  const boundary = await globalMaxSeq();
-  await humanCloseTask(app.baseUrl, f, task.id);
-  await waitForNotice(() => threadChannelIdFor(task.messageId), "task.lifecycle_thread", boundary);
+  const thread = await seedThread(f);
+  await humanCausedNotice(app, f, thread.threadId, "task.lifecycle_thread");
 
   assertSent(await sendViaAgentApi(app.baseUrl, f, {
-    target: threadTarget(f, task.messageId), content: "baseline", seenUpToSeq: await globalMaxSeq(),
+    target: thread.target, content: "baseline", seenUpToSeq: await globalMaxSeq(),
   }));
 });
 
 test("thread: human-caused task.lifecycle_thread after boundary -> held", async ({ app }) => {
   const f = await seedFixture(app.baseUrl);
-  const task = await agentTaskSettled(app.baseUrl, f, "thread human close task");
+  const thread = await seedThread(f);
   const boundary = await globalMaxSeq();
-  await humanCloseTask(app.baseUrl, f, task.id);
-  const notice = await waitForNotice(() => threadChannelIdFor(task.messageId), "task.lifecycle_thread", boundary);
+  const notice = await humanCausedNotice(app, f, thread.threadId, "task.lifecycle_thread");
   assertCausalActor(notice, "user", f.ownerId);
 
   assertHeldOnly(await sendViaAgentApi(app.baseUrl, f, {
-    target: threadTarget(f, task.messageId), content: "control", seenUpToSeq: boundary,
+    target: thread.target, content: "control", seenUpToSeq: boundary,
   }), notice);
 });
 
-test("thread: agent's own task.lifecycle_thread after boundary -> sent (its response names the task)", async ({ app }) => {
+test("thread: agent's own task.lifecycle_thread after boundary -> sent", async ({ app }) => {
   const f = await seedFixture(app.baseUrl);
-  const task = await agentTaskSettled(app.baseUrl, f, "thread own close task");
+  const thread = await seedThread(f);
   const boundary = await globalMaxSeq();
-  await agentCloseTask(app.baseUrl, f, task.taskNumber);
-  const notice = await waitForNotice(() => threadChannelIdFor(task.messageId), "task.lifecycle_thread", boundary);
+  const notice = await selfCausedNotice(app, f, thread.threadId, "task.lifecycle_thread");
   assertCausalActor(notice, "agent", f.agentId);
 
   assertSent(await sendViaAgentApi(app.baseUrl, f, {
-    target: threadTarget(f, task.messageId), content: "own notice", seenUpToSeq: boundary,
+    target: thread.target, content: "own notice", seenUpToSeq: boundary,
   }));
 });
 
 test("thread: agent's own exempt-kind notice in the thread after boundary -> sent", async ({ app }) => {
   const f = await seedFixture(app.baseUrl);
-  const task = await agentTaskSettled(app.baseUrl, f, "thread own exempt task");
-  // Create the thread with a human close, then mark everything so far as seen.
-  await humanCloseTask(app.baseUrl, f, task.id);
-  const threadId = await waitFor("task thread", () => threadChannelIdFor(task.messageId));
-  await waitForNotice(async () => threadId, "task.lifecycle_thread", task.hostSeq);
+  const thread = await seedThread(f);
+  // An earlier human-caused notice in the thread, already seen.
+  await humanCausedNotice(app, f, thread.threadId, "task.lifecycle_thread");
   const boundary = await globalMaxSeq();
-  const notice = await selfCausedNotice(app, f, threadId, "agent.join_channel");
+  const notice = await selfCausedNotice(app, f, thread.threadId, "agent.join_channel");
+  assertCausalActor(notice, "agent", f.agentId);
 
   assertSent(await sendViaAgentApi(app.baseUrl, f, {
-    target: threadTarget(f, task.messageId), content: "own exempt notice", seenUpToSeq: boundary,
+    target: thread.target, content: "own exempt notice", seenUpToSeq: boundary,
   }));
-  assertCausalActor(notice, "agent", f.agentId);
 });
 
 // ---- notice kind allowlist, channel target ----
-
-/** A system notice recorded as caused by the fixture agent, of the given kind. */
-async function selfCausedNotice(app: any, f: Fixture, channelId: string, producer: string): Promise<Notice> {
-  return broadcastSystemMessage(
-    app.app.get("io"),
-    app.app.get("agentOrchestrator"),
-    channelId,
-    `self-caused ${producer}`,
-    {
-      inboxFactPolicy: {
-        mode: "record",
-        producer: producer as any,
-        reason: "self-caused notice kind allowlist regression",
-        causalActor: { type: "agent", id: f.agentId },
-      },
-    },
-  );
-}
 
 // Pinned here, not read from the production list: dropping a kind from the
 // allowlist must fail its case below instead of silently removing it.
 const EXPECTED_EXEMPT_KINDS = [
   "agent.join_channel",
   "channel.agent_membership",
+  "channel.agent_admin_role",
   "channel.human_membership",
   "channel.archive",
   "channel.unarchive",
@@ -450,15 +368,14 @@ for (const producer of ["channel.rename", "test.self_caused_unlisted_kind"]) {
 
 test("v2 send: human-caused notice holds, agent's own notice does not", async ({ app }) => {
   const f = await seedFixture(app.baseUrl);
-  const humanTask = await humanCreateTask(app.baseUrl, f, "v2 human task");
-  const humanNotice = await waitForNotice(async () => f.channelId, "task.created_summary", humanTask.hostSeq);
+  const humanBoundary = await globalMaxSeq();
+  const humanNotice = await humanCausedNotice(app, f, f.channelId, "task.created_summary");
   assertHeldOnly(await sendViaAgentApiV2(app.baseUrl, f, {
-    target: `#${f.channelName}`, content: "v2 control", seenUpToSeq: humanTask.hostSeq,
+    target: `#${f.channelName}`, content: "v2 control", seenUpToSeq: humanBoundary,
   }), humanNotice);
 
   const ownBoundary = await globalMaxSeq();
-  const ownTask = await agentCreateTask(app.baseUrl, f, "v2 own task");
-  const ownNotice = await waitForNotice(async () => f.channelId, "task.created_summary", ownTask.hostSeq);
+  const ownNotice = await selfCausedNotice(app, f, f.channelId, "task.created_summary");
   assertCausalActor(ownNotice, "agent", f.agentId);
   assertSent(await sendViaAgentApiV2(app.baseUrl, f, {
     target: `#${f.channelName}`, content: "v2 own notice", seenUpToSeq: ownBoundary,
@@ -467,17 +384,17 @@ test("v2 send: human-caused notice holds, agent's own notice does not", async ({
 
 test("legacy /internal/agent/:id/send: human-caused notice holds, agent's own notice does not", async ({ app }) => {
   const f = await seedFixture(app.baseUrl);
-  const humanTask = await humanCreateTask(app.baseUrl, f, "legacy human task");
-  const humanNotice = await waitForNotice(async () => f.channelId, "task.created_summary", humanTask.hostSeq);
+  const humanBoundary = await globalMaxSeq();
+  const humanNotice = await humanCausedNotice(app, f, f.channelId, "task.created_summary");
   assertHeldOnly(await sendViaLegacyRoute(app.baseUrl, f, {
-    target: `#${f.channelName}`, content: "legacy control", seenUpToSeq: humanTask.hostSeq,
+    target: `#${f.channelName}`, content: "legacy control", seenUpToSeq: humanBoundary,
   }), humanNotice);
 
   const ownBoundary = await globalMaxSeq();
-  const ownTask = await agentCreateTask(app.baseUrl, f, "legacy own task");
-  const ownNotice = await waitForNotice(async () => f.channelId, "task.created_summary", ownTask.hostSeq);
+  const ownNotice = await selfCausedNotice(app, f, f.channelId, "task.created_summary");
   assertCausalActor(ownNotice, "agent", f.agentId);
   assertSent(await sendViaLegacyRoute(app.baseUrl, f, {
     target: `#${f.channelName}`, content: "legacy own notice", seenUpToSeq: ownBoundary,
   }));
 });
+

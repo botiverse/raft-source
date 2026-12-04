@@ -21,7 +21,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@botiverse/raft-ui";
-import type { ButtonProps } from "@botiverse/raft-ui";
+import type { ButtonProps, HelperText } from "@botiverse/raft-ui";
 import SectionEyebrow from "../../ui/SectionEyebrow";
 
 /** A section title that opens and closes the content below it. */
@@ -81,7 +81,7 @@ export function TechnicalDetails({ text }: { text: string }) {
  */
 export function ThisDeviceConfirm({ title, body, confirmLabel, confirmVariant = "warning", onConfirm, secondary, onClose, testId }: {
   title: string;
-  body: ReactNode;
+  body: HelperText;
   confirmLabel: string;
   confirmVariant?: ButtonProps["variant"];
   onConfirm: () => void;

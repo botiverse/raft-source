@@ -690,6 +690,7 @@ test("keeps drag stable when Pinned appears while crossing Joint to custom", asy
   const runId = Date.now();
   const sourceChannel = seedState.channel;
   const customSectionId = `empty-drop-zone-${runId}`;
+  const fakeJointId = "7f0a7f0a-0000-4000-8000-000000000031";
   const initialSidebarOrder = await getSidebarOrder(request, seedState, login.accessToken);
 
   await patchSidebarOrder(request, seedState, login.accessToken, {
@@ -724,12 +725,19 @@ test("keeps drag stable when Pinned appears while crossing Joint to custom", asy
   await page.route(/\/api\/channels\?[^/]*$/, async (route) => {
     const response = await route.fetch();
     const channels = await response.json() as Array<Record<string, unknown> & { id: string }>;
+    // One external channel, so the External (joint) section is drawn: an empty
+    // one is hidden (it offers no "+" of its own), even to an owner.
+    const source = channels.find((channel) => channel.id === sourceChannel.id) ?? channels[0];
     await route.fulfill({
       response,
-      json: channels.filter((channel) => channel.type !== "joint"),
+      json: [
+        ...channels.filter((channel) => channel.type !== "joint"),
+        { ...source, id: fakeJointId, name: `joint-transit-${runId}`, type: "joint", joined: true, archivedAt: null },
+      ],
     });
   });
-  await page.route("**/api/channels/dm", async (route) => {
+  // By pattern, as the channel list above: the DM list is asked with a query (`?include=lounges`).
+  await page.route(/\/api\/channels\/dm(\?|$)/, async (route) => {
     if (route.request().method() !== "GET") {
       await route.continue();
       return;
@@ -757,8 +765,7 @@ test("keeps drag stable when Pinned appears while crossing Joint to custom", asy
   await expect(sourceItem).toBeVisible();
   await expect(customSection).toBeVisible();
   await expect(pinnedSection).toHaveCount(0);
-  // The owner can create joint channels, so the empty Joint Channels section
-  // keeps its "+" entry point even with hide-empty-sections on.
+  // The External (joint) section holds its one channel; Pinned is empty and hidden.
   await expect(jointSection).toBeVisible();
   await expect(dmsSection).toHaveCount(0);
 
@@ -1002,7 +1009,7 @@ test("creates a personal section and moves a channel into it", async ({ page, re
   });
   const sidebarMenu = page.getByRole("menu", { name: "Sidebar options" });
   await expect(sidebarMenu.getByRole("menuitem", { name: "Create channel" })).toBeVisible();
-  await expect(sidebarMenu.getByRole("menuitem", { name: "Create joint channel" })).toBeVisible();
+  await expect(sidebarMenu.getByRole("menuitem", { name: "Create external channel" })).toBeVisible();
   await expect(sidebarMenu.getByRole("menuitem", { name: "New section" })).toBeVisible();
   await expect(sidebarMenu.getByRole("menuitem", { name: "Manage sections…" })).toHaveCount(0);
   await expect(sidebarMenu.getByRole("menuitem", { name: "Move to section" })).toHaveCount(0);
@@ -1040,8 +1047,16 @@ test("creates a personal section and moves a channel into it", async ({ page, re
   const moveToSection = page.getByRole("menuitem", { name: "Move to section" });
   await moveToSection.hover();
   await expect(page.getByRole("menu", { name: "Move to section" })).toBeVisible();
-  await page.getByRole("menuitem", { name: "Pin", exact: true }).hover();
+  // Base UI's submenu safePolygon sets `pointer-events: none` on the parent menu popup
+  // until the pointer leaves the trigger, so Playwright's pre-move `.hover()` hit-test
+  // deadlocks. Move the pointer onto Pin as a real user does, wait for the submenu to
+  // close, and assert Pin passes actionability hit-testing again.
+  const pinItem = page.getByRole("menuitem", { name: "Pin", exact: true });
+  const pinBox = await pinItem.boundingBox();
+  if (!pinBox) throw new Error("Pin menu item is not measurable");
+  await page.mouse.move(pinBox.x + pinBox.width / 2, pinBox.y + pinBox.height / 2, { steps: 6 });
   await expect(page.getByRole("menu", { name: "Move to section" })).toBeHidden();
+  await pinItem.hover();
   await page.keyboard.press("Escape");
   await patchSidebarOrder(request, seedState, login.accessToken, {
     pinned: [{ kind: "channel", id: pinnedAnchor.id }],

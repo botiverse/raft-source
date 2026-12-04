@@ -1,4 +1,4 @@
-import { InputGroup, InputGroupAddon, InputGroupInput, Button } from "@botiverse/raft-ui";
+import { InputGroup, InputGroupAddon, InputGroupInput, Button, Text } from "@botiverse/raft-ui";
 import { useCallback, useId, useState } from "react";
 import type { ChangeEvent } from "react";
 import { useIntl } from "react-intl";
@@ -59,7 +59,7 @@ export default function SidebarSectionDialog({
   );
 
   return (
-    <DialogCard title={title} titleId={titleId} description={stepLabel} onClose={onClose} closeOnBackdrop layer={layer} maxWidthClass={conversations || stepLabel ? "max-w-[448px]" : "max-w-[400px]"}
+    <DialogCard title={title} titleId={titleId} onClose={onClose} closeOnBackdrop layer={layer} maxWidthClass={conversations || stepLabel ? "max-w-[448px]" : "max-w-[400px]"}
       // On a phone: the name alone (new section, step 1) is the centred card
       // (it moves up with the keyboard); with the conversation picker (edit)
       // it is the sheet.
@@ -72,13 +72,15 @@ export default function SidebarSectionDialog({
         }}
         className="flex flex-col gap-5"
       >
+        {/* Where the reader is in the two steps: data, not helper text. */}
+        {stepLabel ? <Text.Sans size="small" variant="note" className="-mt-3">{stepLabel}</Text.Sans> : null}
         <div className="flex flex-col gap-1.5">
           <div className="font-sans text-footnote font-semibold text-foreground">
             {formatMessage({ id: "layout.sidebar.sectionName" })}
           </div>
           <InputGroup>
-            <InputGroupAddon className="p-0">
-            <SidebarSectionEmojiPicker value={emoji} onChange={setEmoji} />
+            <InputGroupAddon>
+              <SidebarSectionEmojiPicker value={emoji} onChange={setEmoji} />
             </InputGroupAddon>
             <InputGroupInput
               autoFocus

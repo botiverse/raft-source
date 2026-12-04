@@ -77,7 +77,7 @@ test("move: --to anyone-with-link is a person's step and any other --to (public 
   const toLink = await run(["artifact", "move", "pt_abc", "--to", "anyone-with-link"], noRequest);
   assert.equal(toLink.requests.length, 0);
   assert.ok(toLink.stderr.includes("Only a person can turn on link sharing (anyone with the link can then open it)."), toLink.stderr);
-  assert.ok(toLink.stderr.includes(`Ask a person who manages it to choose "Anyone with the link" under "Who can see" in its ⋯ menu on the web. To let the whole server see it: raft artifact move pt_abc --to server`), toLink.stderr);
+  assert.ok(toLink.stderr.includes(`Ask a person who manages it to choose "Anyone with the link" under "Who can open" in its Share menu on the web. To let the whole server see it: raft artifact move pt_abc --to server`), toLink.stderr);
   assert.ok(toLink.stderr.includes("Code: FORBIDDEN"), toLink.stderr);
 
   // `public`, that home's name on the wire, is no value of --to: refused as any other.

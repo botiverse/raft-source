@@ -3,7 +3,8 @@
 // The rule, the locks and the refusals are the web route's
 // (PATCH /api/channels/:id/members/:targetType/:memberId/role): both call
 // channelService.changeChannelMembershipRole, with the agent as the requester,
-// and both deliver through deliverChannelMembershipRoleChange.
+// and both deliver through deliverChannelMembershipRoleChange, then tell an
+// agent whose role changed (postChannelAdminRoleNotice).
 
 import type { Server as SocketServer } from "socket.io";
 import { RAFT_HINTS, type AgentApiChannelMemberRoleBody, type AgentApiChannelMemberRoleResponse } from "@botiverse/raft-shared";
@@ -13,6 +14,8 @@ import * as agentService from "../services/agentService";
 import * as channelService from "../services/channelService";
 import * as serverService from "../services/serverService";
 import { deliverChannelMembershipRoleChange } from "../services/channelMembershipRoleOutbox";
+import { postChannelAdminRoleNotice } from "../services/channelAdminRoleNotice";
+import type { AgentOrchestrator } from "../services/agentOrchestrator";
 import { AGENT_CHANNEL_NOT_FOUND_REFUSAL } from "./agentRouteRefusals";
 
 export type AgentChannelMemberRoleResult =
@@ -66,6 +69,7 @@ export async function setChannelMemberRoleForAgent(input: {
   serverId: string;
   body: AgentApiChannelMemberRoleBody;
   io?: SocketServer;
+  agentOrchestrator?: AgentOrchestrator;
 }): Promise<AgentChannelMemberRoleResult> {
   const { agentId, serverId, body, io } = input;
   const resolved = await channelService.resolveChannelByName(serverId, agentId, body.target);
@@ -120,7 +124,12 @@ export async function setChannelMemberRoleForAgent(input: {
     }
     throw err;
   }
-  if (result.changed) await deliverChannelMembershipRoleChange(io, channel, result);
+  if (result.changed) {
+    await deliverChannelMembershipRoleChange(io, channel, result);
+    await postChannelAdminRoleNotice(io, input.agentOrchestrator, {
+      serverId, channel, requester: { type: "agent", id: agentId }, change: result,
+    });
+  }
   return {
     ok: true,
     body: {

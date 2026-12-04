@@ -95,7 +95,7 @@ export default function ChannelDescription({ description }: { description: strin
             target="_blank"
             rel="noopener noreferrer"
             {...webLinkProps}
-            className="rounded-[2px] underline decoration-[1.5px] decoration-foreground-hint underline-offset-[3px] outline-none transition-colors hover:text-foreground hover:decoration-current focus-visible:text-foreground focus-visible:shadow-focus"
+            className="rounded-[2px] underline decoration-[1.5px] decoration-foreground-hint underline-offset-[3px] outline-none hover:text-foreground hover:decoration-current focus-visible:text-foreground focus-visible:shadow-focus"
           >
             {segment.value}
           </a>

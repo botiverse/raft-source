@@ -130,8 +130,14 @@ async function waitForAdvisoryWaiter(pool: pg.Pool, timeoutMs = 3_000): Promise<
   throw new Error("the competing session never queued on the conversion lock");
 }
 
+/**
+ * Advisory waiters in this test's own database. pg_locks is instance-wide, and CI
+ * runs the other real-PG files of the step in parallel against the same server
+ * (each in its own database), so an unscoped count sees their waiters too.
+ */
 async function pendingAdvisoryWaiters(pool: pg.Pool): Promise<number> {
-  const result = await pool.query<{ n: string }>(`SELECT count(*)::text AS n FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`);
+  const result = await pool.query<{ n: string }>(`SELECT count(*)::text AS n FROM pg_locks
+    WHERE locktype = 'advisory' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`);
   return Number(result.rows[0]?.n ?? 0);
 }
 

@@ -26,14 +26,15 @@ export type LinkPreviewPromptState = "idle" | "allowing" | "declining" | "failed
  * The first-view question in the link-card slot under a message: may this App
  * show previews of its links here? Built on MessageEmbed like the card it
  * replaces, and smaller than one. It names the App and says what allowing
- * tells it; nothing about the link itself. A neutral request: Allow is the
- * ink-bordered button, Don't Allow the frameless one, neither pink nor orange.
+ * tells it; nothing about the link itself. A neutral request: Show previews is
+ * the ink-bordered button, Keep plain links the frameless one, neither pink
+ * nor orange. Each button names what it does (App detail v6).
  *
  * A card message's acting button asks the same question in its own words
- * (RFC 086; MessageCardActingButtons.tsx): `title` and `body` replace the
- * link-preview wording, and `secondaryLabel` with `onSecondary` replace Don't
- * Allow with a button that records nothing ("Not now"). Without them the
- * prompt is the link-preview one, unchanged.
+ * (RFC 086; MessageCardActingButtons.tsx): `title`, `body` and `primaryLabel`
+ * replace the link-preview wording, and `secondaryLabel` with `onSecondary`
+ * replace Keep plain links with a button that records nothing ("Not now").
+ * Without them the prompt is the link-preview one, unchanged.
  */
 export function LinkPreviewConsentPrompt({
   app,
@@ -42,6 +43,7 @@ export function LinkPreviewConsentPrompt({
   onDecline,
   title,
   body,
+  primaryLabel,
   secondaryLabel,
   onSecondary,
 }: {
@@ -51,6 +53,8 @@ export function LinkPreviewConsentPrompt({
   onDecline: (app: LinkPreviewApp) => void;
   title?: ReactNode;
   body?: ReactNode;
+  /** In place of Show previews: the question `title` asks has its own answer. */
+  primaryLabel?: string;
   secondaryLabel?: string;
   /** In place of declining: the secondary button only calls this (nothing is saved, so it never loads). */
   onSecondary?: () => void;
@@ -96,7 +100,9 @@ export function LinkPreviewConsentPrompt({
           disabled={state === "declining"}
           onClick={allow}
         >
-          {formatMessage({ id: state === "failed" ? "message.linkPreviewPrompt.retry" : "message.linkPreviewPrompt.allow" })}
+          {state === "failed"
+            ? formatMessage({ id: "message.linkPreviewPrompt.retry" })
+            : primaryLabel ?? formatMessage({ id: "message.linkPreviewPrompt.allow" })}
         </Button>
         <Button
           focusableWhenDisabled

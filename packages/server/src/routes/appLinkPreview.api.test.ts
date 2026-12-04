@@ -19,6 +19,7 @@ import { __setPreviewHttpForTests, LINK_PREVIEW_VERSION_2_DROPPED_EVENT, MAX_IN_
 import { getOidcJwks } from "../services/oidcService";
 import { z } from "zod";
 import { appLinkPreviewResponseSchema } from "@botiverse/raft-shared/src/appLinkPreview";
+import { waitForRequestSpans } from "../test/handlerTraceEvents";
 
 const test = createApiTest();
 const originalKey = process.env.RAFT_OIDC_SIGNING_PRIVATE_KEY;
@@ -54,8 +55,10 @@ test("App registers its verified domain; viewer-bound callback renders only for 
   assert.equal(put.status, 200, await put.clone().text());
   const read = (h = headers) => fetch(`${app.baseUrl}/api/messages/${message.id}/app-link-previews`, { headers: h });
   assert.equal((await read(otherHeaders)).status, 404); assert.equal(callbacks, 0);
-  const otherServer = await seed.server({ owner });
-  assert.equal((await read({ ...headers, 'X-Server-Id': otherServer.id })).status, 404); assert.equal(callbacks, 0);
+  // Someone in another Server only, with its header (a member of the message's Server is served by it: serverFromResource).
+  const stranger = await seed.human();
+  const otherServer = await seed.server({ owner: stranger });
+  assert.equal((await read({ Authorization: `Bearer ${await tokenForHuman(stranger.email)}`, 'X-Server-Id': otherServer.id })).status, 404); assert.equal(callbacks, 0);
   // Not consented yet: a prompt for the App, and no callback.
   const prompt = { url: 'https://preview.example.test/pr/1', app: { id: client.id, name: 'Preview App', icon: null } };
   assert.deepEqual(await (await read()).json(), { previews: [], prompts: [prompt], appIcons: {} }); assert.equal(callbacks, 0);
@@ -76,6 +79,53 @@ test("App registers its verified domain; viewer-bound callback renders only for 
   assert.deepEqual(await (await read()).json(), { previews: [], prompts: [{ ...prompt, app: { ...prompt.app, icon: '/api/integration-logos/preview-fixture/logo.webp' } }], appIcons: {} }); assert.equal(callbacks, 2);
   const removed = await fetch(`${app.baseUrl}/api/oauth/link-preview`, { method: 'DELETE', headers: clientHeaders }); assert.equal(removed.status, 204);
   assert.equal((await db.select().from(oauthAppLinkPreviews)).length, 0);
+});
+
+// #proj-apps:#115: registration alone creates no installation on a server_local
+// App's own Server, and without an active one nothing shows there. The gate
+// stays; the readback (GET and PUT) says so and who must act.
+test("the link-preview readback says whether previews can show on the App's own Server, and who must act when they can't", async ({ app, db, seed }) => {
+  process.env.RAFT_OIDC_SIGNING_PRIVATE_KEY = generateKeyPairSync('ec', { namedCurve: 'prime256v1' }).privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+  const owner = await seed.human(); const server = await seed.server({ owner }); const channel = await seed.channel({ server, members: [owner] });
+  const message = await seed.message({ channel, author: owner, content: 'See https://preview.example.test/pr/1' });
+  const { client, clientSecret } = await createOAuthClient({ serverId: server.id, createdByUserId: owner.id, clientId: 'preview-source', name: 'Source App' });
+  await db.insert(oauthUserConsents).values({ serverId: server.id, userId: owner.id, clientId: client.id, scopes: ['openid','profile'] });
+  let callbacks = 0;
+  __setPreviewHttpForTests(async (_url, body) => { if (!body) return { client_id: client.clientId }; callbacks++; return card; });
+  const basic = { Authorization: 'Basic ' + Buffer.from(`${client.clientId}:${clientSecret}`).toString('base64'), 'Content-Type': 'application/json' };
+  const endpoint = `${app.baseUrl}/api/oauth/link-preview`;
+  const get = async () => (await fetch(endpoint, { headers: basic })).json();
+  const put = async () => {
+    const response = await fetch(endpoint, { method: 'PUT', headers: basic, body: JSON.stringify(registration) });
+    assert.equal(response.status, 200, await response.clone().text());
+    return response.json();
+  };
+  const viewer = { Authorization: `Bearer ${await tokenForHuman(owner.email)}`, 'X-Server-Id': server.id };
+  const previews = async () => (await fetch(`${app.baseUrl}/api/messages/${message.id}/app-link-previews`, { headers: viewer })).json();
+
+  const noInstallation = { state: 'no_installation', message: "Link previews and card buttons are off on this server until an owner or admin saves this App's permissions once (Apps → Yours → Source App). Ask one of them." };
+  assert.deepEqual((await get()).sourceInstallation, noInstallation, 'before any registration too');
+  const registered = await put();
+  assert.equal(registered.registration.clientId, client.id, 'registration is unchanged beside it');
+  assert.deepEqual(registered.sourceInstallation, noInstallation);
+  assert.deepEqual((await get()).sourceInstallation, noInstallation);
+  // The gate is unchanged: no installation, no preview, no prompt, no callback.
+  assert.deepEqual(await previews(), { previews: [], prompts: [], appIcons: {} }); assert.equal(callbacks, 0);
+
+  const [installation] = await db.insert(oauthClientInstalls).values({ clientId: client.id, serverId: server.id, installedByUserId: owner.id }).returning();
+  assert.deepEqual((await get()).sourceInstallation, { state: 'active', message: null });
+  assert.deepEqual((await put()).sourceInstallation, { state: 'active', message: null });
+  assert.equal((await previews()).previews[0].title, 'Private PR'); assert.equal(callbacks, 1);
+
+  await db.update(oauthClientInstalls).set({ status: 'suspended' }).where(eq(oauthClientInstalls.id, installation.id));
+  const inactive = { state: 'installation_inactive', message: 'Link previews and card buttons are off on this server: an owner or admin turned this App off (Apps → Yours → Source App). Ask one of them to turn it back on.' };
+  assert.deepEqual((await get()).sourceInstallation, inactive);
+  assert.deepEqual((await put()).sourceInstallation, inactive);
+  assert.deepEqual(await previews(), { previews: [], prompts: [], appIcons: {} }); assert.equal(callbacks, 1);
+
+  // A shared or published App is installed Server by Server: nothing to say about its source.
+  await db.update(oauthClients).set({ appType: 'third_party_global' }).where(eq(oauthClients.id, client.id));
+  assert.deepEqual((await get()).sourceInstallation, { state: 'not_applicable', message: null });
 });
 
 // Only a bare link can become the App's chip (protocol v3.2.3 addendum 5 §1),
@@ -349,7 +399,7 @@ test("a refused preview read records why on its trace, with the message hashed, 
     method: 'POST', headers: { ...outsiderHeaders, 'Content-Type': 'application/json' }, body: JSON.stringify({ view_instance_id: randomUUID(), capabilities: [], locale: 'en' }),
   });
   assert.equal(hidden.status, 404); assert.deepEqual(await hidden.json(), { error: 'Message not found', code: 'message_not_found', errorCode: 'message_not_found' });
-  const recorded = refusals();
+  const recorded = await waitForRequestSpans(refusals, 2);
   assert.equal(recorded[0]?.route_action, 'app_link_previews'); assert.equal(recorded[0]?.preview_refusal, 'not_found');
   assert.equal(recorded[1]?.route_action, 'link_cards_read'); assert.equal(recorded[1]?.preview_refusal, 'not_visible');
   const traced = JSON.stringify(sink.getAllSpans()) + JSON.stringify(sink.getAllLogEvents());

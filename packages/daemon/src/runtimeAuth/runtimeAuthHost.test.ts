@@ -51,6 +51,7 @@ function loginId(suffix: string): RuntimeAuthLoginId {
 
 function harness(runtime: Partial<Runtime>, options: {
   serverReads?: readonly RuntimeAuthRuntime[] | null;
+  serverReadsLastAccount?: boolean;
   platform?: NodeJS.Platform;
   /** OAR's provider facade for Qwen Code; none by default. */
   providerAuth?: Partial<QwenProviderAuth>;
@@ -95,6 +96,7 @@ function harness(runtime: Partial<Runtime>, options: {
     recordEvent: (name, attrs) => events.push({ name, attrs }),
     now: () => 1_000,
     serverReads: () => (options.serverReads === undefined ? RUNTIME_AUTH_RUNTIMES : options.serverReads),
+    ...(options.serverReadsLastAccount !== undefined ? { serverReadsLastAccount: () => options.serverReadsLastAccount! } : {}),
     platform: options.platform ?? "linux",
     ...(options.onCredentialsChanged ? { onCredentialsChanged: options.onCredentialsChanged } : {}),
     ...(options.piAuth ? {
@@ -346,7 +348,7 @@ test("browser_suppression_unavailable reaches the web as an unsupported installa
 
 test("a CLI OAR finds too old reads version_unsupported (the web offers the update); any other unusable installation stays unsupported_installation", async () => {
   const tooOld = { kind: "unsupported", code: "version_unsupported", via: "executable", command: "/usr/local/bin/agy", reason: "needs agy 1.5.0", installedVersion: "1.4.2", requiredVersion: "1.5.0" } as const;
-  for (const [snapshot, reason] of [[tooOld, "version_unsupported"], [{ kind: "unsupported", reason: "unrecognized build" }, "unsupported_installation"]] as const) {
+  for (const [snapshot, reason] of [[tooOld, "version_unsupported"], [{ kind: "unsupported", code: "unrecognized_executable", via: "executable", command: "/usr/local/bin/agy", reason: "unrecognized build" }, "unsupported_installation"]] as const) {
     let ran = false;
     const { host, sent, settle } = harness({
       installation: async () => snapshot,
@@ -585,7 +587,8 @@ test("DeepSeek Harness has no status query (OAR has none): OAR's real installati
   const previous = process.env.OAR_DSH_BIN;
   const withVersion = async (name: string, version: string) => {
     const bin = path.join(root, name);
-    await writeFile(bin, `#!${process.execPath}\nprocess.stdout.write(${JSON.stringify(`${version}\n`)});\n`, { mode: 0o755 });
+    // OAR 0.126 accepts a dsh only when its --help names DeepSeek Harness.
+    await writeFile(bin, `#!${process.execPath}\nprocess.stdout.write(process.argv.includes("--help") ? "Usage: dsh [options]\\n" : ${JSON.stringify(`${version}\n`)});\n`, { mode: 0o755 });
     process.env.OAR_DSH_BIN = bin;
   };
   const host = (platform: NodeJS.Platform) => new RuntimeAuthHost({
@@ -625,7 +628,7 @@ test("Antigravity's status is agy's own (OAR authStatus), read without the SSH s
   });
   const report = await host.collectStatus(RUNTIME_AUTH_RUNTIMES, ["antigravity"]);
   assert.deepEqual(report.runtimes.antigravity, { kind: "logged_out" });
-  assert.deepEqual(seen, [{ timeoutMs: RUNTIME_AUTH_STATUS_TIMEOUT_MS, env: { SSH_CLIENT: null, SSH_CONNECTION: null, SSH_TTY: null } }]);
+  assert.deepEqual(seen, [{ timeoutMs: RUNTIME_AUTH_STATUS_TIMEOUT_MS, env: { SSH_CLIENT: null, SSH_CONNECTION: null, SSH_TTY: null, AGY_CLI_DISABLE_AUTO_UPDATE: "true" } }]);
   assert.deepEqual(loads, ["antigravity"]);
   assert.deepEqual(Object.keys(RUNTIME_AUTH_OAR_ENV.antigravity ?? {}).sort(), Object.keys(ANTIGRAVITY_ENV_OVERRIDES).sort(), "the same variables its agents are started without");
 
@@ -657,7 +660,7 @@ test("Antigravity's login relays the Google link and the paste step; the pasted 
   host.submitCode(id, LANDING_URL);
   await settle();
   assert.equal(answered, LANDING_URL, "the landing address reached agy's prompt as pasted");
-  assert.deepEqual(options, { openBrowser: false, env: { SSH_CLIENT: null, SSH_CONNECTION: null, SSH_TTY: null } }, "no browser opens on the Computer; signed in where its agents read");
+  assert.deepEqual(options, { openBrowser: false, env: { SSH_CLIENT: null, SSH_CONNECTION: null, SSH_TTY: null, AGY_CLI_DISABLE_AUTO_UPDATE: "true" } }, "no browser opens on the Computer; signed in where its agents read");
   const result = sent.find((message) => message.type === "machine:runtime_auth:login:result") as { result: unknown } | undefined;
   assert.deepEqual(result?.result, { kind: "logged_in" });
   assert.ok(sent.some((message) => message.type === "machine:runtime_auth:status"), "a fresh status follows the login");
@@ -668,7 +671,41 @@ test("Antigravity's login relays the Google link and the paste step; the pasted 
   assert.deepEqual(rescans, ["antigravity"], "the account decides which models agy offers: its day-long cached list is detected again");
 });
 
-const AGY_ENV = { SSH_CLIENT: null, SSH_CONNECTION: null, SSH_TTY: null };
+const AGY_ENV = { SSH_CLIENT: null, SSH_CONNECTION: null, SSH_TTY: null, AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
+
+test("Antigravity's login on Windows (OAR: browser_suppression_unavailable) retries once with openBrowser: true and completes the web paste flow", async () => {
+  const seenOptions: unknown[] = [];
+  let answered: string | null = null;
+  const { host, sent, events, settle, rescans } = harness({
+    authStatus: async () => ({ kind: "logged_in", source: "agy models" }),
+    login: async (_installation, interaction, loginOptions) => {
+      seenOptions.push(loginOptions);
+      if ((loginOptions as { openBrowser?: boolean } | undefined)?.openBrowser === false) {
+        return { kind: "unsupported", reason: "browser_suppression_unavailable", detail: "agy opens its own browser and this machine cannot replace its launcher; allow local browser opening" };
+      }
+      interaction.onEvent({ kind: "auth_url", url: GOOGLE_URL, instructions: "Open this URL and sign in with Google, then paste the code the page shows (or its full address)." });
+      answered = await interaction.prompt({ kind: "manual_code", message: "Paste the authorization code, or the full URL of the page you land on after signing in" });
+      return { kind: "logged_in" };
+    },
+  }, { platform: "win32" });
+  const id = loginId("agywin");
+  host.startLogin(id, "antigravity");
+  await settle();
+  assert.deepEqual(seenOptions, [
+    { openBrowser: false, env: AGY_ENV },
+    { openBrowser: true, env: AGY_ENV },
+  ], "tries suppressed browser first, then retries once with openBrowser: true keeping SSH env stripped");
+  assert.deepEqual(sent.map((message) => message.type), ["machine:runtime_auth:login:event", "machine:runtime_auth:login:event"]);
+
+  host.submitCode(id, LANDING_URL);
+  await settle();
+  assert.equal(answered, LANDING_URL);
+  const result = sent.find((message) => message.type === "machine:runtime_auth:login:result") as { result: unknown } | undefined;
+  assert.deepEqual(result?.result, { kind: "logged_in" });
+  assert.deepEqual(rescans, ["antigravity"]);
+  assert.ok(!JSON.stringify(sent).includes("google-auth-code-secret"));
+  assert.ok(!JSON.stringify(events).includes("google-auth-code-secret"));
+});
 
 test("Antigravity's logout (OAR 0.98) runs agy's own, without the SSH session, and reports the status after", async () => {
   const seen: unknown[] = [];
@@ -810,17 +847,77 @@ test("Grok's login relays the device code and its accounts.x.ai link, asks nothi
   assert.ok(!JSON.stringify(events).includes("accounts.x.ai"), "nor the link");
 });
 
-test("Grok's login on Windows (OAR: browser_suppression_unavailable) answers unsupported, as other runtimes' do there", async () => {
-  const { host, sent, settle } = harness({
-    authStatus: async () => ({ kind: "logged_out", source: "grok models" }),
-    // OAR's own words (0.99 runtimes/grok/auth.js).
-    login: async () => ({ kind: "unsupported", reason: "browser_suppression_unavailable", detail: "OAR has not verified that Grok honours BROWSER on Windows; allow local browser opening" }),
+test("Grok's login on Windows (OAR: browser_suppression_unavailable) retries once with openBrowser: true, and maps persistent unsupported cleanly", async () => {
+  const seenOptions: unknown[] = [];
+  const ok = harness({
+    authStatus: async () => ({ kind: "logged_in", source: "grok models", account: { method: "grok.com" } }),
+    login: async (_installation, interaction, loginOptions) => {
+      seenOptions.push(loginOptions);
+      if ((loginOptions as { openBrowser?: boolean } | undefined)?.openBrowser === false) {
+        return { kind: "unsupported", reason: "browser_suppression_unavailable", detail: "OAR has not verified that Grok honours BROWSER on Windows; allow local browser opening" };
+      }
+      interaction.onEvent({ kind: "device_code", userCode: "WXYZ-1234", verificationUri: GROK_DEVICE_URL });
+      return { kind: "logged_in" };
+    },
   }, { platform: "win32" });
-  host.startLogin(loginId("grokwin"), "grok");
-  await settle();
-  const result = sent.find((message) => message.type === "machine:runtime_auth:login:result") as { result: { kind: string; reason?: string } } | undefined;
+  ok.host.startLogin(loginId("grokwin-ok"), "grok");
+  await ok.settle();
+  assert.deepEqual(seenOptions, [{ openBrowser: false }, { openBrowser: true }]);
+  const okResult = ok.sent.find((message) => message.type === "machine:runtime_auth:login:result") as { result: { kind: string } } | undefined;
+  assert.equal(okResult?.result.kind, "logged_in");
+
+  // If the retry still returns browser_suppression_unavailable, do not loop; map to unsupported_installation.
+  let calls = 0;
+  const stillUnsupported = harness({
+    authStatus: async () => ({ kind: "logged_out", source: "grok models" }),
+    login: async () => {
+      calls += 1;
+      return { kind: "unsupported", reason: "browser_suppression_unavailable", detail: "still unavailable" };
+    },
+  }, { platform: "win32" });
+  stillUnsupported.host.startLogin(loginId("grokwin-fail"), "grok");
+  await stillUnsupported.settle();
+  assert.equal(calls, 2, "retried at most once");
+  const result = stillUnsupported.sent.find((message) => message.type === "machine:runtime_auth:login:result") as { result: { kind: string; reason?: string } } | undefined;
   assert.equal(result?.result.kind, "unsupported");
   assert.equal(result?.result.reason, "unsupported_installation", "the web's existing unsupported copy");
+
+  // Guard 1: never retry if the first call already emitted a login event.
+  let emittedCalls = 0;
+  const alreadyEmitted = harness({
+    authStatus: async () => ({ kind: "logged_out", source: "grok models" }),
+    login: async (_installation, interaction) => {
+      emittedCalls += 1;
+      interaction.onEvent({ kind: "device_code", userCode: "WXYZ-1234", verificationUri: GROK_DEVICE_URL });
+      return { kind: "unsupported", reason: "browser_suppression_unavailable", detail: "late refusal" };
+    },
+  }, { platform: "win32" });
+  alreadyEmitted.host.startLogin(loginId("grokwin-emitted"), "grok");
+  await alreadyEmitted.settle();
+  assert.equal(emittedCalls, 1, "does not retry after emitting an event");
+  const emittedResult = alreadyEmitted.sent.find((message) => message.type === "machine:runtime_auth:login:result") as { result: { kind: string; reason?: string } } | undefined;
+  assert.equal(emittedResult?.result.kind, "unsupported");
+  assert.equal(emittedResult?.result.reason, "unsupported_installation");
+
+  // Guard 2: if cancelled while the first call is pending, skip the openBrowser: true retry and report cancelled.
+  let cancelCalls = 0;
+  let resolveFirst!: (value: { kind: "unsupported"; reason: "browser_suppression_unavailable"; detail: string }) => void;
+  const cancelledBeforeRetry = harness({
+    authStatus: async () => ({ kind: "logged_out", source: "agy models" }),
+    login: async () => {
+      cancelCalls += 1;
+      return new Promise((resolve) => { resolveFirst = resolve; });
+    },
+  }, { platform: "win32" });
+  const cancelId = loginId("agywin-cancel");
+  cancelledBeforeRetry.host.startLogin(cancelId, "antigravity");
+  await cancelledBeforeRetry.settle();
+  cancelledBeforeRetry.host.cancelLogin(cancelId);
+  resolveFirst({ kind: "unsupported", reason: "browser_suppression_unavailable", detail: "allow local browser opening" });
+  await cancelledBeforeRetry.settle();
+  assert.equal(cancelCalls, 1, "does not retry with openBrowser: true after cancellation");
+  const cancelResult = cancelledBeforeRetry.sent.find((message) => message.type === "machine:runtime_auth:login:result") as { result: { kind: string } } | undefined;
+  assert.deepEqual(cancelResult?.result, { kind: "cancelled" });
 });
 
 test("Grok's logout runs grok's own with one bound that covers OAR's `grok models` re-read (OAR 0.100) inside the relay", async () => {
@@ -1021,7 +1118,7 @@ test("Qwen Code is never run on Windows: status, providers and connect answer un
 test("Qwen Code's provider facade is never started on a too-old or a bundled installation", async () => {
   const cases = [
     [{ kind: "unsupported", code: "version_unsupported", via: "executable", command: "/usr/local/bin/qwen", reason: "too old" }, "version_unsupported"],
-    [{ kind: "unsupported", reason: "unrecognized" }, "unsupported_installation"],
+    [{ kind: "unsupported", code: "readiness_failed", via: "executable", command: "/usr/local/bin/qwen", reason: "unrecognized" }, "unsupported_installation"],
     [{ kind: "available", via: "bundled" }, "unsupported_installation"],
   ] as const;
   for (const [snapshot, reason] of cases) {
@@ -1491,4 +1588,45 @@ test("when pi's localhost callback wins, its paste prompt closes: a late paste i
   const result = sent.find((message) => message.type === "machine:runtime_auth:login:result") as { result: { kind: string } } | undefined;
   assert.equal(result?.result.kind, "logged_in");
   assert.ok(events.some((event) => event.name === "daemon.runtime_auth.login.code_dropped"), "the late paste reached no prompt");
+});
+
+test("logged_out.lastAccount masks email on the daemon, falls back to displayName only without email, stays off traces, and is omitted for older servers (#oar-raft:#42)", async () => {
+  const withEmail = harness(
+    { authStatus: async () => ({ kind: "logged_out", source: "claude auth status --json", lastAccount: { email: "ada.lovelace@example.com", displayName: "Ada Lovelace" } }) },
+    { serverReads: ["claude"], serverReadsLastAccount: true },
+  );
+  await withEmail.host.reportStatus("test", ["claude"]);
+  const report = withEmail.sent.find((m) => m.type === "machine:runtime_auth:status");
+  assert.ok(report && report.type === "machine:runtime_auth:status");
+  assert.deepEqual(report.report.runtimes.claude, {
+    kind: "logged_out",
+    lastAccount: { maskedLabel: "ada****elace@example.com" },
+  });
+  assert.ok(!JSON.stringify(withEmail.sent).includes("ada.lovelace@example.com"), "raw email never crosses the wire");
+  assert.ok(!JSON.stringify(withEmail.sent).includes("Ada Lovelace"), "displayName omitted when masked email is present");
+  assert.ok(!JSON.stringify(withEmail.events).includes("example.com"), "never in traces");
+
+  const displayOnly = harness(
+    { authStatus: async () => ({ kind: "logged_out", source: "claude auth status --json", lastAccount: { email: "not-an-email", displayName: "  Ada  " } }) },
+    { serverReads: ["claude"], serverReadsLastAccount: true },
+  );
+  const displayReport = await displayOnly.host.collectStatus(["claude"], ["claude"]);
+  assert.deepEqual(displayReport.runtimes.claude, {
+    kind: "logged_out",
+    lastAccount: { displayName: "Ada" },
+  });
+
+  const unusable = harness(
+    { authStatus: async () => ({ kind: "logged_out", source: "claude auth status --json", lastAccount: { email: "not-an-email", displayName: "bad\nname" } }) },
+    { serverReads: ["claude"], serverReadsLastAccount: true },
+  );
+  const unusableReport = await unusable.host.collectStatus(["claude"], ["claude"]);
+  assert.deepEqual(unusableReport.runtimes.claude, { kind: "logged_out" }, "unmaskable email + control-char displayName drops lastAccount");
+
+  const olderServer = harness(
+    { authStatus: async () => ({ kind: "logged_out", source: "claude auth status --json", lastAccount: { email: "ada.lovelace@example.com" } }) },
+    { serverReads: ["claude"], serverReadsLastAccount: false },
+  );
+  const olderReport = await olderServer.host.collectStatus(["claude"], ["claude"]);
+  assert.deepEqual(olderReport.runtimes.claude, { kind: "logged_out" }, "older servers reject lastAccount on strict logged_out");
 });

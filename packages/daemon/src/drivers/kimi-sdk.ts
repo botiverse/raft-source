@@ -712,6 +712,28 @@ export function kimiToolBaseEnv(input: {
   };
 }
 
+/**
+ * Prepares Kimi Code's per-agent CLI transport and tool base environment
+ * (shared by legacy in-process `KimiSdkDriver` and OAR `prepareKimiOarLaunch`).
+ */
+export async function prepareKimiCliTransport(
+  ctx: SpawnContext,
+  prepareTransportImpl: typeof prepareCliTransport = prepareCliTransport,
+): Promise<{ slockDir: string; slockHome: string; wrapperPath: string; spawnEnv: Record<string, string> }> {
+  const cliTransport = await prepareTransportImpl(ctx, { NO_COLOR: "1" });
+  const baseEnv = kimiToolBaseEnv({
+    spawnEnv: cliTransport.spawnEnv,
+    slockDir: cliTransport.slockDir,
+    slockHome: cliTransport.slockHome,
+  });
+  return {
+    slockDir: cliTransport.slockDir,
+    slockHome: cliTransport.slockHome,
+    wrapperPath: cliTransport.wrapperPath,
+    spawnEnv: baseEnv,
+  };
+}
+
 export async function createKimiAgentSessionForContext(
   ctx: SpawnContext,
   sessionId: string,

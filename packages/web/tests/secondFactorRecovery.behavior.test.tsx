@@ -200,7 +200,7 @@ test("a rate-limited request says so without saying anything about the account",
   await signInWithPassword();
   await click("Can't use any of these?");
   await click("Reset by email");
-  await screen.findByText("Too many requests. Try again later.");
+  await screen.findByText("Too many requests. Please try again later.");
   assert.ok(screen.queryByText(SENT) === null);
 });
 
@@ -230,7 +230,7 @@ test("a ready reset is finished only after the screen says what it removes, and 
 test("a reset that can't be finished any more says so and keeps the sign-in", async () => {
   stubPosts({
     "/auth/login": [() => challengeBody(["totp", "recovery"])],
-    "/auth/second-factor/verify": [fail(409, { code: "recovery_not_found" })],
+    "/auth/second-factor/verify": [fail(409, { code: "recovery_not_found", error: "This reset can't be finished now. Use your second step, or start a new reset." })],
   });
   renderLogin();
   await signInWithPassword();
@@ -238,10 +238,25 @@ test("a reset that can't be finished any more says so and keeps the sign-in", as
   await screen.findByRole("heading", { name: "Finish the reset" });
   await click("Finish reset");
 
-  await screen.findByText("This reset can't be finished now: it was cancelled, has lapsed, or isn't ready yet. Use your second step, or start a new reset.");
+  await screen.findByText("This reset can't be finished now. Use your second step, or start a new reset.");
   assert.equal(useAuthStore.getState().user, null);
   await click("Back");
   await screen.findByLabelText("Authenticator code");
+});
+
+test("a reset that can't be finished, in the old shape (the code as error): the generic line, the sign-in kept", async () => {
+  stubPosts({
+    "/auth/login": [() => challengeBody(["totp", "recovery"])],
+    "/auth/second-factor/verify": [fail(409, { error: "recovery_not_found" })],
+  });
+  renderLogin();
+  await signInWithPassword();
+  await click("Finish reset");
+  await screen.findByRole("heading", { name: "Finish the reset" });
+  await click("Finish reset");
+
+  await screen.findByText("Sign-in failed");
+  assert.equal(useAuthStore.getState().user, null);
 });
 
 test("without a ready reset the step offers no Finish Reset", async () => {

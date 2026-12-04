@@ -20,6 +20,7 @@ import type { AgentApiClient } from "../agentApiClient";
 import { formatAgentInboxHint, formatAgentMessageTarget, formatAgentMessages } from "../agentMessageText";
 import { AGENT_INBOX_READ_MAX_ENTRIES, type AgentApiInboxItemRow, type AgentApiInboxListResponse, type AgentApiInboxReadResponse } from "../agentApiContract";
 import { agentInboxReadCommand, formatAgentInboxItemRow } from "../agentInboxItemRow";
+import { formatAgentInboxPeopleWaitingShort, formatAgentInboxWaitSince, groupAgentInboxRows, layoutAgentInboxRowGroups, orderAgentInboxRows } from "../agentInboxWaiting";
 import { formatAgentInboxReadText, inboxReadExpiredRefusal, type AgentInboxReadEntry } from "../agentInboxReadText";
 import { projectRaftMessages, sortBySeq, toAgentMessageLike, type RaftMessage } from "./message";
 import { failureFromClientResult, failureOutcome, validateOpRequest, type RaftNextStep, type RaftOutcome } from "./outcome";
@@ -308,6 +309,8 @@ export interface RaftInboxListing {
   preLaunch?: AgentApiInboxListResponse["preLaunch"];
   /** With `items`: app items and reminders past the caps, not listed, or null. */
   omitted?: AgentApiInboxListResponse["omitted"];
+  /** The first page: how many conversations a person is waiting on the agent in, and the longest wait; absent when nobody is. */
+  waiting?: { conversations: number; longestSince: string };
 }
 
 function openHint(item: { target: string; lastReadSeq: number }) {
@@ -316,7 +319,7 @@ function openHint(item: { target: string; lastReadSeq: number }) {
 
 function listingNext(listing: RaftInboxListing, style: RaftHintStyle): RaftNextStep | null {
   if (listing.items) {
-    const item = listing.items[0];
+    const item = orderAgentInboxRows(listing.items)[0];
     if (!item) return null;
     return hintStep("read_item", RAFT_HINTS.inboxRead({ target: item.target }), "Read the first item: what it gives out is read.", style, { target: item.target });
   }
@@ -342,7 +345,8 @@ function plural(n: number, one: string, many = `${one}s`): string {
  * style. Rows render through the shared formatter (D16), so the list reads
  * the same in the CLI, the wake-up notice and here.
  */
-function itemsListingText(listing: RaftInboxListing, items: readonly RaftInboxItem[], style: RaftHintStyle, nowMs: number): string {
+function itemsListingText(listing: RaftInboxListing, listed: readonly RaftInboxItem[], style: RaftHintStyle, nowMs: number): string {
+  let items = listed;
   const t = listing.totals;
   const apps = items.filter((row) => row.kind === "app" || row.kind === "app_fallback").length + (listing.omitted?.app ?? 0);
   const reminders = items.filter((row) => row.kind === "reminder").length + (listing.omitted?.reminder ?? 0);
@@ -355,12 +359,19 @@ function itemsListingText(listing: RaftInboxListing, items: readonly RaftInboxIt
       : `Inbox: ${plural(t.mentions, "conversation")} with unread mentions (of ${plural(t.conversations, "unread conversation")}).`;
   } else if (t.conversations === 0) {
     head = others.length > 0 ? "Inbox: no unread conversations." : "Inbox: nothing unread.";
+  } else if (listing.waiting && listing.waiting.conversations > 0) {
+    const longest = formatAgentInboxWaitSince(listing.waiting.longestSince, nowMs);
+    head = `Inbox: ${plural(t.conversations, "unread conversation")}; ${formatAgentInboxPeopleWaitingShort(listing.waiting.conversations)}${longest ? `, longest ${longest}` : ""}.`;
   } else {
     head = `Inbox: ${plural(t.conversations, "unread conversation")} (${breakdown}).`;
   }
   if (others.length > 0) head += ` ${others.join(", ")}.`;
-  if (items.length > 0) head += " Newest activity first.";
-  const rows = items.flatMap((row) => formatAgentInboxItemRow(row, { nowMs, hints: style, inboxRead: true }));
+  // People waiting on the agent first, as `raft inbox check` and the wake-up notice list them (groupAgentInboxRows).
+  const groups = groupAgentInboxRows(items);
+  const labelled = groups.waiting.length > 0 && groups.others.length > 0;
+  if (items.length > 0 && !labelled) head += groups.waiting.length > 0 ? " Longest wait first." : " Newest activity first.";
+  const rows = layoutAgentInboxRowGroups(groups, (row) => formatAgentInboxItemRow(row, { nowMs, hints: style, inboxRead: true }));
+  items = [...groups.waiting, ...groups.others];
   const trailer: string[] = [];
   if (listing.hasMore && listing.nextBeforeSeq !== null) {
     const more = RAFT_HINTS.inboxList({ ...(listing.view === "mentions" ? { view: "mentions" as const } : {}), before: listing.nextBeforeSeq });
@@ -447,6 +458,7 @@ export async function listInbox(
           items: data.rows.map((row) => ({ ...row, readCommand: agentInboxReadCommand(row.target, { style, inboxRead: true }) })),
           preLaunch: data.preLaunch ?? null,
           omitted: data.omitted ?? null,
+          ...(data.waiting ? { waiting: data.waiting } : {}),
         }
       : {}),
   };

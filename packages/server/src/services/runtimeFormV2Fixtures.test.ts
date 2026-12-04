@@ -168,6 +168,8 @@ const batch3bFixtures = async (): Promise<Record<string, unknown>> => ({
   }),
   "claude.option-source.provider.json": await staticOptionSource("claude", "provider"),
   "claude.option-source.auth-type.json": await staticOptionSource("claude", "authType"),
+  // Task #113: the static Codex access select.
+  "codex.option-source.codex-access.json": await staticOptionSource("codex", "codexAccess"),
   "claude.option-source.fallback.json": await nonLiveOptionSource("claude", { kind: "error", retryable: true, code: "computer_offline" }),
   // Claude Code's own list on this Computer: a disabled model with its reason
   // in `unavailableOptions` (never `options`).

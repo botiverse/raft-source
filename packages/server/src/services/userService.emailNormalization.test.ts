@@ -1,14 +1,9 @@
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { getDb } from "../db/index";
 import { passwordResets, users } from "../db/schema";
 import { requestPasswordReset } from "./userService";
 
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 test("forgot-password lookup normalizes input before lookup", async ({ db: database }) => {
 

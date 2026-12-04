@@ -31,7 +31,7 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream, createWriteStream, existsSync, readFileSync } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, readFileSync, realpathSync } from "node:fs";
 import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -45,12 +45,14 @@ import {
   SEA_ASSET_CLI,
   SEA_ASSET_BEDROCK,
   SEA_ASSET_CLI_UNDICI,
+  SEA_ASSET_CURSOR_CHILD,
   SEA_ASSET_FULL,
   SEA_ASSET_KIMI,
   SEA_ASSET_LITE,
   SEA_CLI_LAZY_ASSETS,
   SEA_LAZY_ASSETS,
   SEA_LITE_EXTERNAL,
+  assertCursorChildBundle,
   seaLoaderSource,
 } from "./seaEntries.mjs";
 import {
@@ -295,6 +297,47 @@ async function bundleCliUndiciCjs({ workDir }) {
   return outfile;
 }
 
+// The Cursor SDK child (`__cursor-child`, seaEntries.mjs SEA_CURSOR_CHILD_ENTRY):
+// the daemon's cursorChildEntry.ts and OAR's runCursorChild alone, so a
+// session child does not hold the Computer bundle. OAR's child imports the
+// SDK with `import(specifier)` from a variable (the SDK's file URL on disk);
+// in CJS output esbuild could lower that to `require`, which in a SEA resolves
+// built-ins only, so dynamic import is declared supported and
+// assertCursorChildBundle checks the emitted source still has a native
+// `import(` and no `@cursor/sdk` import or require of its own.
+async function bundleCursorChildCjs({ workDir, minify = true }) {
+  const { build } = await import("esbuild");
+  const outfile = join(workDir, "cursor-child-bundle.cjs");
+  const result = await build({
+    stdin: {
+      contents: `import { runCursorChildEntry } from "./src/cursorChildEntry.ts";\nrunCursorChildEntry();\n`,
+      resolveDir: DAEMON_ROOT,
+      sourcefile: "cursor-child-entry.ts",
+      loader: "ts",
+    },
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    target: "node20",
+    supported: { "dynamic-import": true },
+    outfile,
+    metafile: true,
+    define: { "import.meta.url": "__slockImportMetaUrl" },
+    banner: { js: `const __slockImportMetaUrl = require("node:url").pathToFileURL(process.execPath).href;` },
+    alias: { "@cursor/sdk": SEA_UNREACHABLE_ALIASES["@cursor/sdk"] },
+    minifyWhitespace: minify,
+    logLevel: "info",
+  });
+  const foreign = bundledInputs(result).filter((input) => /^packages\//.test(input) && !/^packages\/daemon\/(src\/cursorChild(Entry|Argv)\.ts|cursor-child-entry\.ts)$/.test(input));
+  if (foreign.length > 0) {
+    throw new Error(`${SEA_ASSET_CURSOR_CHILD} pulled in Raft code beyond the child entry: ${foreign.slice(0, 5).join(", ")}`);
+  }
+  const source = await readFile(outfile, "utf8");
+  assertCursorChildBundle(source, SEA_ASSET_CURSOR_CHILD);
+  if (minify) await finalizeSeaBundleSource(outfile, SEA_ASSET_CURSOR_CHILD);
+  return outfile;
+}
+
 // Every SEA bundle stays resident as one V8 source string. Make it Latin-1 so
 // V8 stores it one byte per character (latin1Source.mjs), and fail the build
 // if anything above U+00FF is left. The compile check runs the escaped source
@@ -309,6 +352,7 @@ async function finalizeSeaBundleSource(outfile, label) {
       : insideRanges(regexLiteralRanges(original, createRequire(join(COMPUTER_ROOT, "package.json"))("typescript")));
   const { source, escaped } = escapeNonLatin1(original, label, mayRewrite);
   assertLatin1Source(source, label);
+  assertNoRelativeRequire(source, label);
   vm.compileFunction(source, ["exports", "require", "module", "__filename", "__dirname"], { filename: label });
   if (escaped > 0) await writeFile(outfile, source);
   console.log(`[build] ${label}: ${source.length} chars, Latin-1 (${escaped} escaped)`);
@@ -346,12 +390,47 @@ const SEA_SOURCE_ALIASES = {
 // languages only".
 const SEA_UNREACHABLE_ALIASES = {
   "highlight.js/lib/index.js": join(HERE, "sea-empty-module.cjs"),
-  // #oar-raft:#10: a SEA never advertises Cursor on OAR (no node_modules for
-  // the SDK's native binaries, and OAR cannot start its child from a SEA). The
-  // daemon never imports the SDK (OAR's child does, from a resolved file URL);
-  // this keeps a future import from pulling it into the bundle.
+  // #oar-raft:#10: the SEA does not ship the SDK (no node_modules for its
+  // native binaries). The daemon never imports it; OAR's child (here the
+  // `__cursor-child` asset) imports it from a file URL at run time. This keeps
+  // a future import from pulling it into a bundle.
   "@cursor/sdk": join(HERE, "sea-empty-module.cjs"),
 };
+
+// Packages whose `main` is a UMD wrapper: the factory takes `require` as a
+// parameter, so esbuild cannot follow its relative requires and leaves them in
+// the bundle, where a SEA's `require` resolves only built-ins and throws "No
+// such built-in module: ./impl/format" when the code first runs
+// (#proj-raft-computer:#151: OAR's opencode launch fell back on 1.25.10-1.25.15).
+// Bundle their ESM entry (`module`) instead. assertNoRelativeRequire catches
+// the next such package at build time.
+function seaUmdEsmAliases() {
+  // OAR's package exports don't list package.json; its directory (real path,
+  // so pnpm's sibling node_modules resolve) is where jsonc-parser is found.
+  const fromOar = createRequire(join(realpathSync(join(DAEMON_ROOT, "node_modules", "@botiverse", "oar")), "package.json"));
+  const jsoncDir = dirname(fromOar.resolve("jsonc-parser/package.json"));
+  const { module: esmEntry } = JSON.parse(readFileSync(join(jsoncDir, "package.json"), "utf8"));
+  if (!esmEntry) throw new Error("jsonc-parser has no ESM entry (package.json `module`) to bundle instead of its UMD main");
+  return { "jsonc-parser": join(jsoncDir, esmEntry) };
+}
+
+// A relative `require` left in a SEA bundle can never resolve (the SEA has no
+// module tree), so it fails only when that code path first runs on a user's
+// Computer. esbuild renames a shadowed `require` (`require4`), hence `\d*`.
+function assertNoRelativeRequire(source, label) {
+  for (const match of source.matchAll(/\b(require\d*)\(\s*["'`](\.\.?\/[^"'`]*)["'`]\s*\)/g)) {
+    const [call, name] = match;
+    // A `require` made by createRequire(<url>) resolves against that URL at
+    // runtime (and the call sites guard a SEA), so it is not a leftover.
+    const before = source.slice(Math.max(0, match.index - 400), match.index);
+    if (new RegExp(`\\b${name}\\s*=\\s*(?:\\(0,\\s*)?[\\w$.]*createRequire\\)?\\(`).test(before)) continue;
+    throw new Error(
+      `${label}: unresolvable relative require left in the SEA bundle: ${call} ` +
+        `(near: ${before.slice(-120).replace(/\s+/g, " ")}). ` +
+        `Usually a UMD package main; bundle its ESM entry (seaUmdEsmAliases).`,
+    );
+  }
+}
 
 // Each lazily loaded package (seaEntries.mjs SEA_LAZY_ASSETS) is replaced in
 // computer.cjs by a shim that fetches it from its own asset on first use. A
@@ -361,6 +440,12 @@ const SEA_UNREACHABLE_ALIASES = {
 const SEA_LAZY_ASSET_SHIMS = {
   "@botiverse/kimi-code-sdk": join(HERE, "sea-lazy-kimi.cjs"),
   "@aws-sdk/client-bedrock-runtime": join(HERE, "sea-lazy-bedrock.cjs"),
+  // pi-ai 1.6.1's Bedrock stream resolves an AWS SSO profile through
+  // `defaultProvider` (upstream #12353), so the credential chain
+  // (credential-provider-node -> credential-provider-http / nested-clients)
+  // travels with the Bedrock stream instead of sitting in the main bundle and
+  // reaching back into this asset for `@smithy/node-http-handler`.
+  "@aws-sdk/credential-provider-node": join(HERE, "sea-lazy-bedrock.cjs"),
   "@smithy/node-http-handler": join(HERE, "sea-lazy-bedrock.cjs"),
 };
 // What each of those assets bundles, and where its packages resolve from: the
@@ -372,7 +457,7 @@ const SEA_LAZY_ASSET_SHIMS = {
 const SEA_LAZY_ASSET_PACKAGES = {
   [SEA_ASSET_KIMI]: { packages: ["@botiverse/kimi-code-sdk"], resolveFrom: () => DAEMON_ROOT },
   [SEA_ASSET_BEDROCK]: {
-    packages: ["@aws-sdk/client-bedrock-runtime", "@smithy/node-http-handler"],
+    packages: ["@aws-sdk/client-bedrock-runtime", "@aws-sdk/credential-provider-node", "@smithy/node-http-handler"],
     resolveFrom: () => realpath(join(DAEMON_ROOT, "node_modules", "@earendil-works", "pi-ai")),
     // The alias sends every import of these (common) packages to this asset,
     // built from pi-ai's copies: another importer, even a dynamic one, would
@@ -589,7 +674,7 @@ async function bundleCjs({ version, daemonVersion, cliVersion, buildSha, workDir
     // Leave node: builtins external (the runtime provides them).
     packages: undefined,
     outfile,
-    alias: { ...SEA_SOURCE_ALIASES, ...SEA_UNREACHABLE_ALIASES, ...SEA_LAZY_ASSET_SHIMS },
+    alias: { ...SEA_SOURCE_ALIASES, ...SEA_UNREACHABLE_ALIASES, ...SEA_LAZY_ASSET_SHIMS, ...seaUmdEsmAliases() },
   });
   const lazyInputs = lazyPackageInputs(result, SEA_LAZY_PACKAGE_NAMES);
   if (lazyInputs.length > 0) {
@@ -645,7 +730,7 @@ async function copyPhotonWasmSidecar(outDir) {
   console.log(`[build] photon wasm: ${outWasm} (${digest})`);
 }
 
-async function makeBlob({ loaderPath, bundlePath, liteBundlePath, kimiBundlePath, bedrockBundlePath, cliBundlePath, cliUndiciBundlePath, workDir, nodeVersion }) {
+async function makeBlob({ loaderPath, bundlePath, liteBundlePath, kimiBundlePath, bedrockBundlePath, cliBundlePath, cliUndiciBundlePath, cursorChildBundlePath, workDir, nodeVersion }) {
   const hostMajor = process.versions.node.split(".")[0];
   const targetMajor = String(nodeVersion).split(".")[0];
   if (hostMajor !== targetMajor) {
@@ -671,6 +756,7 @@ async function makeBlob({ loaderPath, bundlePath, liteBundlePath, kimiBundlePath
           [SEA_ASSET_BEDROCK]: bedrockBundlePath,
           [SEA_ASSET_CLI]: cliBundlePath,
           [SEA_ASSET_CLI_UNDICI]: cliUndiciBundlePath,
+          [SEA_ASSET_CURSOR_CHILD]: cursorChildBundlePath,
         },
       },
       null,
@@ -900,7 +986,7 @@ function smokeNativeBinary({ outBinary, platform, arch, version, daemonVersion, 
         `${oarResult.stderr || oarResult.stdout || oarResult.error}`,
     );
   }
-  console.log(`[verify] ${outBinary} OAR host runtimes loaded`);
+  console.log(`[verify] ${outBinary} OAR host runtimes loaded, Cursor child answered through __cursor-child`);
 
   // The agent CLI path runs from its own embedded asset (seaCliEntry.ts).
   const cliResult = spawnSync(outBinary, ["__cli", "--version"], {
@@ -1014,9 +1100,10 @@ async function main() {
   const liteBundlePath = await bundleLiteCjs({ version, daemonVersion, cliVersion, buildSha, workDir, minify: !noMinify });
   const kimiBundlePath = await bundleLazyAssetCjs({ asset: SEA_ASSET_KIMI, workDir, minify: !noMinify });
   const bedrockBundlePath = await bundleLazyAssetCjs({ asset: SEA_ASSET_BEDROCK, workDir, minify: !noMinify });
+  const cursorChildBundlePath = await bundleCursorChildCjs({ workDir, minify: !noMinify });
   if (bundleOnly) {
     console.log(
-      `[build] bundle-only contract passed: ${bundlePath}, ${liteBundlePath}, ${kimiBundlePath}, ${bedrockBundlePath}${noMinify ? " (unminified, not shippable)" : ""}`,
+      `[build] bundle-only contract passed: ${bundlePath}, ${liteBundlePath}, ${kimiBundlePath}, ${bedrockBundlePath}, ${cursorChildBundlePath}${noMinify ? " (unminified, not shippable)" : ""}`,
     );
     return;
   }
@@ -1032,6 +1119,7 @@ async function main() {
       [SEA_ASSET_BEDROCK]: bedrockBundlePath,
       [SEA_ASSET_CLI]: cliBundlePath,
       [SEA_ASSET_CLI_UNDICI]: cliUndiciBundlePath,
+      [SEA_ASSET_CURSOR_CHILD]: cursorChildBundlePath,
     },
   });
   const officialNode = await downloadOfficialNode({ platform, arch, nodeVersion, workDir });
@@ -1043,6 +1131,7 @@ async function main() {
     bedrockBundlePath,
     cliBundlePath,
     cliUndiciBundlePath,
+    cursorChildBundlePath,
     workDir,
     nodeVersion,
   });

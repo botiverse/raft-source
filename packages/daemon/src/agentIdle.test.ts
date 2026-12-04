@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { agentNotIdleReason, agentNotRunnableReason, agentStopWaitReason, type AgentIdleFacts, type AgentRunnableFacts } from "./agentIdle";
 
-const IDLE: AgentIdleFacts = { turnEnded: true, backgroundTasks: 0, unconsumedStdin: 0, queuedInputPending: false, untoldInbox: false, trackedMentionOpen: false };
+const IDLE: AgentIdleFacts = { turnEnded: true, backgroundTasks: 0, liveWorkers: 0, unconsumedStdin: 0, queuedInputPending: false, untoldInbox: false, trackedMentionOpen: false };
 
 test("idle only when the turn ended, no background task runs, and nothing waits to be read", () => {
   assert.equal(agentNotIdleReason(IDLE), null);
@@ -15,7 +15,7 @@ test("idle only when the turn ended, no background task runs, and nothing waits 
 });
 
 test("a running turn is reported first, then background work, then deliveries", () => {
-  const busy: AgentIdleFacts = { turnEnded: false, backgroundTasks: 2, unconsumedStdin: 1, queuedInputPending: true, untoldInbox: true, trackedMentionOpen: true };
+  const busy: AgentIdleFacts = { turnEnded: false, backgroundTasks: 2, liveWorkers: 0, unconsumedStdin: 1, queuedInputPending: true, untoldInbox: true, trackedMentionOpen: true };
   assert.equal(agentNotIdleReason(busy), "agent_busy");
   assert.equal(agentNotIdleReason({ ...busy, turnEnded: true }), "background_tasks");
   assert.equal(agentNotIdleReason({ ...busy, turnEnded: true, backgroundTasks: 0 }), "delivery_in_flight");
@@ -100,4 +100,43 @@ test("stop-wait: a runnable agent waits as idle says; one that cannot run is not
   assert.deepEqual(agentStopWaitReason({ ...IDLE, backgroundTasks: 1, unconsumedStdin: 1 }, dead, quiet), { notIdle: "background_tasks", notRunnable: null, settled: null });
   // No live process: no turn can be in flight.
   assert.deepEqual(agentStopWaitReason({ ...IDLE, turnEnded: false }, { ...RUNNABLE, processAlive: false }), { notIdle: null, notRunnable: "process_not_alive", settled: "agent_busy" });
+});
+
+// Worker v1: a live Worker runs on the agent's session's credential, so a
+// recycle or idle stop (which ends the session) waits for it, and so does a
+// config change's spec restart (ignoreBackgroundTasks) until its cap
+// (ignoreWorkers), when it takes it back.
+test("a live Worker keeps its parent from being idle, after its own turn and background work, unless Workers are ignored", () => {
+  assert.equal(agentNotIdleReason({ ...IDLE, liveWorkers: 1 }), "workers_running");
+  assert.equal(agentNotIdleReason({ ...IDLE, liveWorkers: 1, backgroundTasks: 1 }), "background_tasks");
+  assert.equal(agentNotIdleReason({ ...IDLE, liveWorkers: 1, untoldInbox: true }), "workers_running");
+  assert.equal(agentNotIdleReason({ ...IDLE, liveWorkers: 1, untoldInbox: true }, { ignoreUntoldInbox: true }), "workers_running", "a drain's quiet waits for Workers");
+  assert.equal(agentNotIdleReason({ ...IDLE, liveWorkers: 1 }, { ignoreBackgroundTasks: true }), "workers_running", "ignoring background tasks does not ignore Workers");
+  assert.equal(agentNotIdleReason({ ...IDLE, liveWorkers: 1, backgroundTasks: 1 }, { ignoreBackgroundTasks: true }), "workers_running");
+  assert.equal(agentNotIdleReason({ ...IDLE, liveWorkers: 1 }, { ignoreWorkers: true }), null);
+  assert.equal(agentNotIdleReason({ ...IDLE, liveWorkers: 1, backgroundTasks: 1 }, { ignoreWorkers: true }), "background_tasks", "ignoring Workers does not ignore background tasks");
+  // A stop-wait waits for them as for background tasks while the parent can run, not once its process is gone.
+  const runnable: AgentRunnableFacts = { processAlive: true, credentialInvalid: true, quotaExhausted: false, runtimeMismatch: false };
+  assert.equal(agentStopWaitReason({ ...IDLE, liveWorkers: 1 }, runnable).notIdle, "workers_running");
+  assert.equal(agentStopWaitReason({ ...IDLE, liveWorkers: 1 }, { ...runnable, processAlive: false }).notIdle, null);
+});
+
+// #wg-agent-migration:#23: a parent whose own credential is used up or rejected
+// has Workers on that same credential: they cannot run either, so a drain does
+// not wait out its deadline for them. One on another runtime's sign-in still waits.
+test("stop-wait: Workers on the parent's credential are not waited for once that credential cannot run", () => {
+  const quota = { ...RUNNABLE, quotaExhausted: true };
+  const rejected = { ...RUNNABLE, credentialInvalid: true };
+  const quiet = { ignoreUntoldInbox: true };
+  const ownWorkers = { ...IDLE, liveWorkers: 2, crossRuntimeWorkers: 0 };
+  assert.deepEqual(agentStopWaitReason(ownWorkers, quota, quiet), { notIdle: null, notRunnable: "quota_exhausted", settled: "workers_running" });
+  assert.deepEqual(agentStopWaitReason(ownWorkers, rejected, quiet), { notIdle: null, notRunnable: "credential_invalid", settled: "workers_running" });
+  assert.deepEqual(agentStopWaitReason({ ...ownWorkers, untoldInbox: true, unconsumedStdin: 1 }, quota), { notIdle: null, notRunnable: "quota_exhausted", settled: "workers_running" }, "the clauses after Workers settle too");
+  assert.equal(agentStopWaitReason(ownWorkers, RUNNABLE, quiet).notIdle, "workers_running", "a runnable parent waits");
+  assert.equal(agentStopWaitReason(ownWorkers, { ...RUNNABLE, runtimeMismatch: true }, quiet).notIdle, "workers_running", "a runtime mismatch is not the credential's");
+  assert.equal(agentStopWaitReason({ ...ownWorkers, crossRuntimeWorkers: 1 }, quota, quiet).notIdle, "workers_running", "a Worker on another runtime's sign-in may still run");
+  assert.equal(agentStopWaitReason({ ...IDLE, liveWorkers: 1 }, quota, quiet).notIdle, "workers_running", "unknown cross-runtime count: wait");
+  // Earlier clauses keep their wait: a turn in flight, background tasks.
+  assert.equal(agentStopWaitReason({ ...ownWorkers, turnEnded: false }, quota, quiet).notIdle, "agent_busy");
+  assert.equal(agentStopWaitReason({ ...ownWorkers, backgroundTasks: 1 }, quota, quiet).notIdle, "background_tasks");
 });

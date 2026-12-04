@@ -4,10 +4,12 @@ import {
   AGENT_API_MESSAGE_SEARCH_MAX_LIMIT,
   buildSearchSnippet,
   clearClockTimeout,
+  extractQuoteReplyPreviewText,
   SEARCH_SNIPPET_WIDTH_AFTER_HIT,
   SEARCH_SNIPPET_WIDTH_BEFORE_HIT,
   searchSnippetCharWidth,
   setClockTimeout,
+  stripQuoteReplyRefsForPreview,
 } from "@botiverse/raft-shared";
 import { sql, type SQL } from "drizzle-orm";
 import { executeSearchSql, getDb, isSearchQueryAbortedError } from "../db/index";
@@ -17,8 +19,8 @@ import { traceQuerySpan } from "../tracing/queryTrace";
 import { evaluateFeatureFlag, SEARCH_JOINT_CONVERSATION_WALK_FEATURE_FLAG_KEY } from "./featureFlagService";
 import { tokenizeSearchText } from "./searchTokenizer";
 import { historyLimitedPreview } from "./historyPreview";
-import { legacyAgentProvenance } from "./externalAgentProvenance";
-import type { AgentVisibleExternalMessageProvenance, ServerId } from "@botiverse/raft-shared";
+import { legacyAgentProvenance, toAgentVisibleExternalSender } from "./externalAgentProvenance";
+import type { AgentExternalSender, AgentVisibleExternalMessageProvenance, ServerId } from "@botiverse/raft-shared";
 import {
   intersectVisibleRoots,
   uuidArray,
@@ -44,6 +46,12 @@ export interface MessageSearchResult {
   senderName: string;
   senderAvatarUrl: string | null;
   externalMessage: AgentVisibleExternalMessageProvenance | null;
+  /**
+   * Agent search only, on a message whose author is not a Raft account:
+   * `senderName` is then `+<source>:<display name>` and this is the structured
+   * author (toAgentVisibleExternalSender). A person's search keeps the display name.
+   */
+  externalSender?: AgentExternalSender;
   channelName: string;
   /** "task": a task v2 conversation hit (its parent channel is parentChannel*). */
   channelType: "channel" | "private" | "joint" | "dm" | "thread" | "task";
@@ -297,6 +305,25 @@ export { SEARCH_SNIPPET_WIDTH_AFTER_HIT, SEARCH_SNIPPET_WIDTH_BEFORE_HIT, search
 
 export function buildSnippet(content: string, queryTokens: string[]): string {
   return buildSearchSnippet(content, queryTokens);
+}
+
+/**
+ * Human-facing search snippet: hides Quote Reply `> msg=<id>` refs and leads
+ * with the author's reply when it matches (or when no text query is given),
+ * while falling back to the cleaned quote + reply when a hit lives only inside
+ * the quoted excerpt. Agent search keeps `buildSnippet` verbatim.
+ */
+export function buildHumanSearchSnippet(content: string, queryTokens: string[]): string {
+  if (!content.includes("msg=") || !content.includes(">")) {
+    return buildSearchSnippet(content, queryTokens);
+  }
+  const replyPreview = extractQuoteReplyPreviewText(content);
+  if (queryTokens.length === 0) {
+    return buildSearchSnippet(replyPreview, queryTokens);
+  }
+  const lowerReply = replyPreview.toLowerCase();
+  const hitsReply = queryTokens.some((token) => token.length > 0 && lowerReply.includes(token.toLowerCase()));
+  return buildSearchSnippet(hitsReply ? replyPreview : stripQuoteReplyRefsForPreview(content), queryTokens);
 }
 
 /** Hidden is created_at <= cutoff, the complement of the window (services/historyWindow.ts). */
@@ -607,19 +634,27 @@ export function buildSearchCandidateCtes(params: SearchCandidateCtesParams): SQL
     // or task conversation of a visible conversation that the viewer cannot
     // see is still dropped. The lane's key is the true root (two levels up,
     // 0764, so a thread nested in a thread or task conversation is reached)
-    // while visibility still decides per channel. Bounded by the window like
-    // the host lane, so the ANY() form is fine here; the frontier walks the
-    // index per conversation (buildMessageSearchJointWalkFrontierSql). Each
-    // lane keeps its first offset + limit + 1 rows; one ORDER BY merges them
-    // as the walk orders.
+    // while visibility still decides per channel. One branch per conversation,
+    // like the frontier (buildMessageSearchJointWalkFrontierSql): each reads
+    // idx_message_server_timeline_conversation_created newest first and the
+    // Merge Append stops once LIMIT rows are out. `conversation_id = ANY(...)`
+    // instead plans a bitmap scan of the whole window plus a sort, fetching
+    // the message of every match first (PG 17; prod replica 11-25, viewer
+    // with 60 joint conversations, 'the': 12.6k pages, 4.0 s cold, instead of
+    // 2.4k). Each branch keeps its first offset + limit + 1 rows; one ORDER BY
+    // merges them as the walk orders.
     const laneLimit = sql`LIMIT ${params.offset + params.limit + 1}`;
+    const lanes = [
+      hostLane,
+      ...jointConversationIds.map((conversationId) => sql`t.conversation_id = ${conversationId}::uuid`),
+    ].map((laneFilter) => sql`(${walkLane(laneFilter, laneLimit)})`);
     return sql`
       search_candidates AS (
         SELECT lanes.*
         FROM (
-          (${walkLane(hostLane, laneLimit)})
+          ${sql.join(lanes, sql`
           UNION ALL
-          (${walkLane(sql`t.conversation_id = ANY(${uuidArray(jointConversationIds)})`, laneLimit)})
+          `)}
         ) lanes
         ORDER BY lanes."createdAt" DESC, lanes."id" DESC
         LIMIT ${params.limit + 1}
@@ -886,6 +921,8 @@ function buildSearchFilters(params: MessageSearchStatementParams): SearchFilters
           AND mm.server_id = ${params.serverId}
           AND mm.target_type = ${params.mentionTarget.targetType}
           AND mm.target_id = ${params.mentionTarget.targetId}
+          -- A mention that reached its target, as messages read it (#626).
+          AND (mm.notifiable_at_send OR mm.notified_at IS NOT NULL)
       )`
     : sql``;
   const afterFilter = params.after
@@ -1470,6 +1507,10 @@ async function searchMessages(
      * only: a person's search stays as it is (cindyz, task #24, 2026-11-12).
      */
     countOlderHidden?: boolean;
+    /** Human search only: clean Quote Reply `> msg=<id>` refs in snippets/parent previews; agent search stays verbatim. */
+    humanPreview?: boolean;
+    /** Agent search only: an author that is not a Raft account reads as agents read one (MessageSearchResult.externalSender). */
+    agentVisibleSenders?: boolean;
   },
   query: string,
   /**
@@ -1616,27 +1657,70 @@ async function searchMessages(
   // first and a denser one walks the server timeline under the row budget;
   // with one the relevance cap decides, as the channel walk has no budget.
   // A failed probe walks. A cursor continues a timeline walk.
+  // The estimate cannot see a term concentrated in one server (it multiplies
+  // the server's share by the term's corpus frequency): prod 11-20 replica, a
+  // ~90k-row server, five of its common words all estimated 462 against
+  // 2.9k..20k+ actual matches, and collecting 12k of them took 26.5 s. So a
+  // within-limit estimate is only admitted after counting the matches it
+  // would collect, up to the limit + 1 (timeline only, stops at the cap:
+  // 7-19 ms warm, ~225 ms cold at the cap, 5-26 ms cold for a few hundred);
+  // over it walks. A failed count walks, like a failed estimate.
   let recentPlanEstimatedTextMatchRows: number | undefined;
+  let recentPlanCountedTextMatchRows: number | undefined;
+  const countRecentCollectFirstMatches = async (tsQuery: SQL, serverIds: readonly string[], signal: AbortSignal): Promise<number> =>
+    traceQuerySpan({
+      queryName: "messages.search.recent_text_match_count",
+      phase: "recent_collect_first_cap",
+      dbSystem: "postgresql",
+      attrs: {
+        search_text_present: true,
+        search_text_match_source: MESSAGE_SEARCH_TEXT_MATCH_SOURCE,
+        search_text_match_server_count: serverIds.length,
+        recent_collect_first_text_match_limit: MESSAGE_SEARCH_RECENT_COLLECT_FIRST_TEXT_MATCH_LIMIT,
+        probe_timeout_ms: MESSAGE_SEARCH_BREADTH_PROBE_TIMEOUT_MS,
+      },
+      successAttrs: (count) => ({ counted_text_match_rows: count }),
+    }, async () => {
+      const counted = await deps.executeSearchSql<{ matches: number | string }>(buildMessageSearchServerTextMatchCountSql({
+        tsQuery,
+        serverIds,
+        timelineChannelScopeFilter: timelineTextMatchChannelScopeFilter,
+        timelineRangeFilter,
+        cap: MESSAGE_SEARCH_RECENT_COLLECT_FIRST_TEXT_MATCH_LIMIT,
+      }), { signal });
+      return Number(counted.rows[0]?.matches ?? 0);
+    });
   const chooseRecentPlan = async (tsQuery: SQL): Promise<MessageSearchRecentPlan> => {
     if (walkFrom) return "server_timeline_walk";
     const timelineWalkAvailable = !membershipParams.channelId;
     const abort = createBreadthProbeAbort(membershipParams.signal);
-    let estimate: Awaited<ReturnType<typeof probeTextMatchEstimate>>;
     try {
-      estimate = await probeTextMatchEstimate(tsQuery, abort.signal);
-    } catch (error) {
-      if (membershipParams.signal?.aborted) throw error;
-      return timelineWalkAvailable ? "server_timeline_walk" : "walk";
+      let estimate: Awaited<ReturnType<typeof probeTextMatchEstimate>>;
+      try {
+        estimate = await probeTextMatchEstimate(tsQuery, abort.signal);
+      } catch (error) {
+        if (membershipParams.signal?.aborted) throw error;
+        return timelineWalkAvailable ? "server_timeline_walk" : "walk";
+      }
+      recentPlanEstimatedTextMatchRows = estimate.estimatedTextMatchRows;
+      if (!timelineWalkAvailable) {
+        return estimate.relevanceVerdict === "within_limit" ? "text_matches_first" : "walk";
+      }
+      if (chooseMessageSearchRecentPlan(estimate.estimatedTextMatchRows) === "walk" || !textMatchServerIds) {
+        return "server_timeline_walk";
+      }
+      try {
+        recentPlanCountedTextMatchRows = await countRecentCollectFirstMatches(tsQuery, textMatchServerIds, abort.signal);
+      } catch (error) {
+        if (membershipParams.signal?.aborted) throw error;
+        return "server_timeline_walk";
+      }
+      return recentPlanCountedTextMatchRows > MESSAGE_SEARCH_RECENT_COLLECT_FIRST_TEXT_MATCH_LIMIT
+        ? "server_timeline_walk"
+        : "text_matches_first";
     } finally {
       abort.cleanup();
     }
-    recentPlanEstimatedTextMatchRows = estimate.estimatedTextMatchRows;
-    if (timelineWalkAvailable) {
-      return chooseMessageSearchRecentPlan(estimate.estimatedTextMatchRows) === "walk"
-        ? "server_timeline_walk"
-        : "text_matches_first";
-    }
-    return estimate.relevanceVerdict === "within_limit" ? "text_matches_first" : "walk";
   };
   // The last row one walk lane may read (null: no more than the budget remain).
   const loadWalkFrontier = async (lane: "server" | "joint_conversations", statement: SQL): Promise<MessageSearchWalkPosition | null> => {
@@ -1735,6 +1819,9 @@ async function searchMessages(
             ...(recentPlanEstimatedTextMatchRows === undefined
               ? {}
               : { recent_plan_estimated_text_match_rows: recentPlanEstimatedTextMatchRows }),
+            ...(recentPlanCountedTextMatchRows === undefined
+              ? {}
+              : { recent_plan_counted_text_match_rows: recentPlanCountedTextMatchRows }),
           }
           : {}),
         ...(walkWindow
@@ -1913,15 +2000,20 @@ async function searchMessages(
     ...(relevanceFallback ? { relevanceFallback: "too_broad" as const } : {}),
     results: visibleRows.map(({ walkCreatedAt: _walkCreatedAt, parentMessageCreatedAt, externalIdentityKind, ...row }) => ({
       ...row,
+      ...(requestedParams.agentVisibleSenders ? agentVisibleExternalSearchSender(row) : {}),
       externalMessage: row.externalMessage ? legacyAgentProvenance(row.externalMessage, externalIdentityKind) ?? null : null,
       // A hit inside the window whose thread starts behind it: the first
       // message keeps a 40-character preview, as in Activity and the saved list
       // (services/historyPreview.ts; cindyz, #proj-commercial task #8).
       parentMessageContent: isParentBehindHistory(parentMessageCreatedAt, requestedParams.historyCutoff)
         ? historyLimitedPreview(row.parentMessageContent)
-        : row.parentMessageContent,
+        : requestedParams.humanPreview && row.parentMessageContent
+          ? extractQuoteReplyPreviewText(row.parentMessageContent)
+          : row.parentMessageContent,
       seq: normalizeSeq(row.seq),
-      snippet: buildSnippet(row.content, queryTokens),
+      snippet: requestedParams.humanPreview
+        ? buildHumanSearchSnippet(row.content, queryTokens)
+        : buildSnippet(row.content, queryTokens),
       createdAt: normalizeCreatedAt(row.createdAt),
       channelArchivedAt: normalizeNullableTimestamp(row.channelArchivedAt),
       parentChannelArchivedAt: normalizeNullableTimestamp(row.parentChannelArchivedAt),
@@ -2191,7 +2283,16 @@ export async function searchMessagesForUser(params: MessageSearchServiceParams &
   return searchVisibleConversations(
     params.allowedRootChannelIds ? intersectVisibleRoots(visible, params.allowedRootChannelIds) : visible,
     params,
+    { humanPreview: true },
   );
+}
+
+/** An agent search hit by an author that is not a Raft account: the sender as agents read one. */
+function agentVisibleExternalSearchSender(row: Pick<MessageSearchResult, "senderName" | "externalMessage">): Partial<Pick<MessageSearchResult, "senderName" | "externalSender">> {
+  if (!row.externalMessage) return {};
+  // The provenance's own provider names the source: the two cannot differ.
+  const sender = toAgentVisibleExternalSender({ provider: row.externalMessage.provider, displayName: row.senderName });
+  return { senderName: sender.name, externalSender: sender.external_sender };
 }
 
 export async function searchMessagesForAgent(params: MessageSearchServiceParams & {
@@ -2200,14 +2301,14 @@ export async function searchMessagesForAgent(params: MessageSearchServiceParams 
   return searchVisibleConversations(
     await resolveSearchServiceDeps().visibleRootChannelIds({ type: "agent", id: params.agentId, serverId: params.serverId as ServerId }),
     params,
-    { countOlderHidden: true },
+    { countOlderHidden: true, agentVisibleSenders: true },
   );
 }
 
 async function searchVisibleConversations(
   roots: VisibleRoots,
   params: MessageSearchServiceParams,
-  options: { countOlderHidden?: boolean } = {},
+  options: { countOlderHidden?: boolean; humanPreview?: boolean; agentVisibleSenders?: boolean } = {},
 ): Promise<MessageSearchPage> {
   // A joint conversation's messages are filtered in its canonical storage;
   // an online move's in its root or its canonical channel, both.
@@ -2237,6 +2338,8 @@ async function searchVisibleConversations(
       signal: params.signal,
       jointStorageChannelIds: jointStorageRootIds(roots),
       countOlderHidden: options.countOlderHidden,
+      humanPreview: options.humanPreview,
+      agentVisibleSenders: options.agentVisibleSenders,
     },
     params.query,
     buildVisibleConversationRowCheckSql(roots),

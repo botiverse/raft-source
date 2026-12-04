@@ -2,29 +2,23 @@
 // (task v2) — reply in a task's own conversation; the body is read from
 // stdin, as with `raft message send`. The first reply to a task from before
 // task v2 creates its conversation.
-// → POST /internal/agent-api/tasks/reply
+// → POST /internal/agent-api/tasks/reply (SDK: `tasks.reply`, agentOps/tasks.ts)
 
 import { randomUUID } from "node:crypto";
 import type { Command } from "commander";
 import type { AgentApiStructuredMention } from "@botiverse/raft-shared";
 import {
-  formatAgentTaskReplySent,
-  formatAgentDeliveredToAgentsLine,
-  normalizeAgentDeliveredToAgents,
+  formatAgentTaskReplyCommitted,
+  formatAgentTaskReplyReceipt,
   structuredRaftMentionStillAppears,
 } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
-import { CliError, cliError } from "../../core/errors";
+import { CliError, cliError, listedCliErrorCode } from "../../core/errors";
 import { adoptCliReplyText, writeJson, writeText, NL } from "../../core/renderer";
 import { apiFailureError } from "../_apiFailure";
-import {
-  formatPendingMentionActions,
-  normalizePendingMentionActions,
-  normalizeUnresolvedMentionHandles,
-} from "../mention/_format";
 import {
   classifyMessageSendOutcome,
   isPreResponseTransportAmbiguity,
@@ -58,9 +52,9 @@ async function readReply(stdin: NodeJS.ReadableStream, address: TaskAddress): Pr
     return await resolveSendContent(stdin);
   } catch (err) {
     if (err instanceof SendContentError && err.code === "MISSING_CONTENT") {
-      throw cliError("MISSING_CONTENT", missingReplyContent(address.ref), { cause: err });
+      throw cliError(undefined, missingReplyContent(address.ref), { cause: err });
     }
-    if (err instanceof SendContentError) throw cliError(err.code, err.message, { cause: err });
+    if (err instanceof SendContentError) throw cliError(listedCliErrorCode(err.code), err.message, { cause: err });
     throw err;
   }
 }
@@ -103,13 +97,13 @@ export const taskReplyCommand = defineCommand(
       // Checked before stdin is consumed, so a bad id costs no reply body.
       attachmentIds = normalizeAttachmentIdFlags(opts.attachmentId ?? [], address.channel);
     } catch (err) {
-      if (err instanceof SendContentError) throw cliError(err.code, err.message, { cause: err });
+      if (err instanceof SendContentError) throw cliError(listedCliErrorCode(err.code), err.message, { cause: err });
       throw err;
     }
     const content = await readReply(ctx.io.stdin ?? process.stdin, address);
     for (const mention of mentions) {
       if (!structuredRaftMentionStillAppears(content, mention.name)) {
-        throw cliError("MENTION_NOT_IN_CONTENT", `Structured mention @${mention.name} is not present in the reply body.`);
+        throw cliError(undefined, `Structured mention @${mention.name} is not present in the reply body.`);
       }
     }
 
@@ -153,6 +147,7 @@ export const taskReplyCommand = defineCommand(
       }
     }
     if (!res) throw cliError("INVALID_JSON_RESPONSE", "Agent API taskReply did not return a response");
+    // refusal-ok: a 404 is the honest "not found, or not visible"; the message and step are the Server's.
     if (!res.ok) throw apiFailureError(res, res.status === 404 ? "NOT_FOUND" : "REPLY_FAILED");
     if (!res.data) throw cliError("INVALID_JSON_RESPONSE", "Agent API taskReply returned an empty response body");
 
@@ -165,24 +160,12 @@ export const taskReplyCommand = defineCommand(
       writeJson(ctx.io, outcome.data);
       return;
     }
+    // The receipt text is shared with the SDK's tasks.reply (agentText/tasks.ts).
     if (outcome.kind === "committed") {
-      writeText(ctx.io, adoptCliReplyText(
-        `${formatAgentTaskReplySent(address.ref, outcome.data.messageId)}\n`
-        + "The original response was lost, so delivery details are unavailable; the reply was not sent twice.",
-      ), NL);
+      writeText(ctx.io, adoptCliReplyText(formatAgentTaskReplyCommitted(address.ref, outcome.data.messageId)), NL);
       return;
     }
-    const data = outcome.data;
-    const pendingMentionActions = normalizePendingMentionActions(data);
-    const unresolvedMentionHandles = normalizeUnresolvedMentionHandles(data);
-    const undelivered = pendingMentionActions.length + unresolvedMentionHandles.length;
-    const mentionSection = undelivered > 0
-      ? `${formatPendingMentionActions(pendingMentionActions, { source: "send", unresolvedMentionHandles }).trimEnd()}\n\n`
-      : "";
-    const deliveredLine = formatAgentDeliveredToAgentsLine(normalizeAgentDeliveredToAgents(data));
-    writeText(ctx.io, adoptCliReplyText(
-      `${mentionSection}${formatAgentTaskReplySent(address.ref, data.messageId, undelivered > 0)}${deliveredLine ? `\n${deliveredLine}` : ""}`,
-    ), NL);
+    writeText(ctx.io, adoptCliReplyText(formatAgentTaskReplyReceipt(address.ref, outcome.data)), NL);
   },
 );
 

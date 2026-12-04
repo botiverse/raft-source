@@ -1,10 +1,14 @@
-import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Dispatch, SetStateAction } from "react";
 import type { IntlShape } from "react-intl";
 import { isAutoReadHeld } from "../../store/autoReadHold";
 import { useReadReceiptStore } from "../../store/readReceiptStore";
 import { useThreadStore } from "../../store/threadStore";
-import { captureReceiverPrivateIngressContext, isReceiverPrivateIngressContextCurrent, isRetryableReadError, useMessageStore } from "../../store/messageStore";
+import { canAutoMarkDocumentRead, captureReceiverPrivateIngressContext, isReceiverPrivateIngressContextCurrent, isRetryableReadError, useMessageStore } from "../../store/messageStore";
+import { hasOpenThreadPanel, hasReadyOpenThreadPanel } from "../../store/openThreadReadSaved";
+import { noteSkippedSeenRead } from "../../store/seenReadCatchUp";
+import { useOwnerDocument } from "../../utils/ownerDocument";
+import { useObjectWindow } from "../objectWindows";
 import type { Message } from "../../store/messageStore";
 import { getSocket } from "../../api/socket";
 import { noteOutlineMessage } from "../../store/messageOutlineStore";
@@ -14,6 +18,8 @@ import { coerceWireMessageSeq } from "../../store/wireMessageSeq";
 import api from "../../api/client";
 import { clearHiddenTarget, readHistoryLimitedError, recordHiddenHistory, recordHiddenTarget, useHiddenTarget } from "../../store/hiddenHistoryStore";
 import { showToast } from "../../components/toastBridge";
+import { captureMessageNotFoundLocation, isReplayedMessageNotFound, reportMessageNotFound } from "../../utils/messageNotFoundTrace";
+import { traceIdFromError } from "../../utils/requestTraceId";
 import type { MessageTimelineHandle, MessageTimelineSource } from "../../components/message/MessageTimeline";
 import { createTimelinePageGuard } from "../../components/message/timelinePageGuard";
 import { useReadReceiptHydrate } from "../../hooks/useReadReceiptHydrate";
@@ -34,6 +40,9 @@ import { useThreadViewSwitch } from "./useThreadViewSwitch";
 // oxlint-disable react-doctor/no-adjust-state-on-prop-change, react-doctor/no-derived-state, react-doctor/no-event-handler
 export function useThreadTimeline({
   threadChannelId,
+  explicitThreadChannelId,
+  resolving,
+  resolveFailed,
   parentMessageId,
   parentTaskId,
   focusedMessageId,
@@ -46,6 +55,10 @@ export function useThreadTimeline({
   formatMessage,
 }: {
   threadChannelId: string | null;
+  /** Defined (`string | null`) when an independent host owns resolution instead of `threadStore.openThreadChannelId`. */
+  explicitThreadChannelId?: string | null;
+  resolving?: boolean;
+  resolveFailed?: boolean;
   parentMessageId: string | null;
   parentTaskId: string | null;
   focusedMessageId: string | null;
@@ -67,6 +80,10 @@ export function useThreadTimeline({
   const [resolvedFocus, setResolvedFocus] = useState<{ from: string; to: string } | null>(null);
 
   // `messages` declared earlier so useSelectionShareHandlers can read it.
+  const messagesRef = useRef(messages);
+  useLayoutEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
   const [loading, setLoading] = useState(false);
   // The replies' first page failed to load (not "not found": a read that
   // failed). Retry stamps when it was pressed, which runs the loader again.
@@ -74,7 +91,11 @@ export function useThreadTimeline({
   const [repliesRetryAt, setRepliesRetryAt] = useState<number | null>(null);
   // The thread channel the replies are loaded for: `web.view.switch` ends once they show (useThreadViewSwitch).
   const [repliesFor, setRepliesFor] = useState<string | null>(null);
-  useThreadViewSwitch({ parentMessageId, parentTaskId, isTaskModalSurface }, { threadChannelId, repliesFor, loading, failed: repliesLoadFailed });
+  useThreadViewSwitch(
+    { parentMessageId, parentTaskId, isTaskModalSurface },
+    { threadChannelId, repliesFor, loading, failed: repliesLoadFailed, hasReplies: messages.length > 0 },
+    resolving !== undefined || resolveFailed !== undefined ? { resolving, resolveFailed } : undefined,
+  );
   const replyRegionRef = useRef<HTMLDivElement>(null);
   // The reply skeleton's 1-second wait counts from the click that opened the
   // thread (threadStore.openedAt, shared by the resolve shell and the reply
@@ -114,6 +135,8 @@ export function useThreadTimeline({
   const [focusTargetMissing, setFocusTargetMissing] = useState(false);
   // The focused reply is behind the history window: the paywall centers on it (task #8, frames 8, 9).
   const [hiddenTargetFocus, setHiddenTargetFocus] = useState(false);
+  const ownerDocument = useOwnerDocument();
+  const isObjectWindow = useObjectWindow() !== null;
   const [newMessageCount, setNewMessageCount] = useState(0);
   const [atBottom, setAtBottom] = useState(true);
   const timelineRef = useRef<MessageTimelineHandle>(null);
@@ -134,13 +157,20 @@ export function useThreadTimeline({
     hasNewerRef.current = hasNewer;
   }, [hasNewer]);
 
+  const explicitThreadChannelIdRef = useRef(explicitThreadChannelId);
+  useLayoutEffect(() => {
+    explicitThreadChannelIdRef.current = explicitThreadChannelId;
+  }, [explicitThreadChannelId]);
   const isCurrentThread = useCallback((candidateThreadChannelId: string) => {
+    if (explicitThreadChannelId !== undefined) {
+      return explicitThreadChannelIdRef.current === candidateThreadChannelId;
+    }
     const state = useThreadStore.getState();
     return state.openThreadChannelId === candidateThreadChannelId
       // A task conversation's identity lives in the task dialog's slot, and so
       // does a message thread opened in the task dialog (no task id).
       || ((parentTaskId !== null || isTaskModalSurface) && state.taskModal?.threadChannelId === candidateThreadChannelId);
-  }, [parentTaskId, isTaskModalSurface]);
+  }, [explicitThreadChannelId, parentTaskId, isTaskModalSurface]);
 
   const loadLatestThreadMessages = useCallback(async (nextThreadChannelId: string) => {
     const ingressContext = captureReceiverPrivateIngressContext(
@@ -230,12 +260,14 @@ export function useThreadTimeline({
 
     // Merge-only handler for task and action-card field updates (no new-message-count bump).
     const updateHandler = (msg: MessageUpdatePatch) => {
-      if (msg.channelId !== threadChannelId) return;
+      if (msg.channelId !== threadChannelId) return false;
+      const matched = messagesRef.current.some((m) => m.id === msg.id);
       try {
         setMessages((prev) => mergeThreadMessageUpdates(prev, [coerceWireMessageSeq(msg)]));
       } catch (error) {
         console.error("[MessageV2] rejected malformed thread message:updated", msg.id, error);
       }
+      return matched;
     };
     // Live (`message:updated`) and the sync log's `message` change both arrive through applyMessageUpdated.
     const unsubscribeUpdates = subscribeMessageUpdated(updateHandler);
@@ -274,10 +306,21 @@ export function useThreadTimeline({
       onReply: noteOutlineMessage,
     });
 
-    // Clear unread count for this thread in the followed threads list, unless
-    // Activity reopened it on its own: then it stays unread until the person
-    // acts in it (autoReadHold).
-    if (!isAutoReadHeld(threadChannelId)) useThreadStore.getState().clearThreadUnread(threadChannelId);
+    // Clear unread count for this thread in the followed threads list only when
+    // this panel's window is actually visible and focused (and not held by Activity).
+    if (!isAutoReadHeld(threadChannelId)) {
+      if (!isObjectWindow || canAutoMarkDocumentRead(ownerDocument, "thread")) {
+        useThreadStore.getState().clearThreadUnread(threadChannelId);
+      } else {
+        noteSkippedSeenRead(threadChannelId, () => {
+          if (!hasOpenThreadPanel(threadChannelId)) return true;
+          if (isAutoReadHeld(threadChannelId)) return false;
+          if (!hasReadyOpenThreadPanel(threadChannelId)) return false;
+          useThreadStore.getState().clearThreadUnread(threadChannelId);
+          return true;
+        });
+      }
+    }
 
     // Join socket room for thread channel
     socket.emit("join:channel", threadChannelId);
@@ -298,15 +341,28 @@ export function useThreadTimeline({
     const ingressContext = prefetched?.ingressContext ?? captureReceiverPrivateIngressContext(
       useMessageStore.getState().currentUserId,
     );
-    const fallbackToLatestThreadMessages = () => {
+    const requestLocation = captureMessageNotFoundLocation();
+    // `error`: the context read's 4xx; none when a 200 lacked the reply (a local miss).
+    const fallbackToLatestThreadMessages = (error?: unknown) => {
+      // Keeps the focus from waiting on a reply that will never load.
       setFocusTargetMissing(true);
+      // An address the app knows it replayed by itself (reload, restored tab,
+      // desktop resume, Back/Forward, server switch): nobody asked for this
+      // reply just now, so the thread opens at its latest replies without a
+      // word (bug #555). An open it can't tell (`other`) keeps the toast.
+      const replayed = isReplayedMessageNotFound(initialFocusId ?? null, requestLocation);
+      reportMessageNotFound({ surface: "thread_focus", messageId: initialFocusId ?? null, shown: !replayed, prefetched: !!prefetched, location: requestLocation, ...(error !== undefined ? { error } : {}) });
+      const traceId = error !== undefined ? traceIdFromError(error) : null;
       // Not behind the window (the route says so with history_limited): the
       // reply is not there, or not for this reader.
-      showToast({
-        title: formatMessage({ id: "message.chatPanel.messageNotFound" }),
-        description: formatMessage({ id: "message.chatPanel.messageNotFoundHint" }),
-        type: "warning",
-      });
+      if (!replayed) {
+        showToast({
+          title: formatMessage({ id: "message.chatPanel.messageNotFound" }),
+          description: formatMessage({ id: "message.chatPanel.messageNotFoundHint" }),
+          type: "warning",
+          ...(traceId ? { data: { traceId } } : {}),
+        });
+      }
       void loadLatestThreadMessages(threadChannelId).catch((error: unknown) => {
         if (!cancelled) endRepliesLoad(error);
       });
@@ -416,7 +472,7 @@ export function useThreadTimeline({
             return;
           }
           if (isRetryableReadError(error)) endRepliesLoad(error);
-          else fallbackToLatestThreadMessages();
+          else fallbackToLatestThreadMessages(error);
           return;
         }
         endRepliesLoad(error);
@@ -432,7 +488,7 @@ export function useThreadTimeline({
       // Out of the room, its scope_read events stop: the next open loads read receipts again.
       useReadReceiptStore.getState().forgetScopeFreshness(threadChannelId);
     };
-  }, [threadChannelId, parentMessageId, coerceThreadIngress, focusedMessageId, formatMessage, loadLatestThreadMessages, resetPageGuards, persistLiveRead, noteUnseenLiveReply, setMessages]);
+  }, [threadChannelId, parentMessageId, ownerDocument, isObjectWindow, coerceThreadIngress, focusedMessageId, formatMessage, loadLatestThreadMessages, resetPageGuards, persistLiveRead, noteUnseenLiveReply, setMessages]);
   // Effect deps stay narrow on purpose: the focused id is captured at thread-open
   // time and clearing it later must not restart the loader. useEffectEvent gives the effect
   // the latest closure without widening the dep list.

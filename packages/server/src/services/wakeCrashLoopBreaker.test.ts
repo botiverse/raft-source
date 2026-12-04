@@ -872,6 +872,27 @@ test("#proj-raft-computer:#48 (step 4b): a credential restored lifts only a bloc
 
 });
 
+test("a sign-in trial that passed keeps the notice: the same refusal after it sends no second DM; a turn's model output resets it", async () => {
+  /** Refused, owner told, lifted with `releaseCause`, then the next automatic start refuses the same way. */
+  const refusalAfterRelease = async (releaseCause: "trial_passed" | "expired" | "model_output") => {
+    const b = new WakeCrashLoopBreaker(new InMemoryWakeCrashLoopStateStore());
+    await b.recordStart("agent-1", "launch-1", 1_000);
+    const first = await b.recordActionRequired("agent-1", { launchId: "launch-1", reason: "user_reauth", fingerprint: "f", nowMs: 1_500 });
+    assert.equal(first.notify, true, releaseCause);
+    await b.markActionRequiredNotified("agent-1", "f");
+    assert.equal(await b.liftForCredentialRestored("agent-1", "user_reauth", releaseCause), true, releaseCause);
+    assert.equal(await b.isCatchupOwed("agent-1"), true, releaseCause);
+    await b.recordStart("agent-1", "launch-2", 2_000);
+    const again = await b.recordActionRequired("agent-1", { launchId: "launch-2", reason: "user_reauth", fingerprint: "f", nowMs: 2_500 });
+    assert.equal(again.outcome, "blocked", releaseCause);
+    return again.notify;
+  };
+  assert.equal(await refusalAfterRelease("trial_passed"), false, "nothing changed: the owner already knows");
+  // #proj-runtime:#107: the daemon's record expired (6 h, no evidence): the same refusal after it is no news either.
+  assert.equal(await refusalAfterRelease("expired"), false, "an expiry changed nothing either");
+  assert.equal(await refusalAfterRelease("model_output"), true, "the credential worked for real: a new refusal is news");
+});
+
 test("step 4b: a restored sign-in (user_reauth) also lifts a start's runtime_login_required block; plan access or billing restored does not", async () => {
   const startLogin = new WakeCrashLoopBreaker(new InMemoryWakeCrashLoopStateStore());
   await startLogin.recordStart("agent-1", "launch-1", 1_000);
@@ -1117,4 +1138,61 @@ describe("step 12 follow-up: a repeated-failure pause tells the owner once when 
     await breaker.recordStart("agent-1", "h-1", 1e9, { human: true });
     assert.equal(await breaker.markPauseRetryCapNotified("agent-1"), false, "the post raced a recovery: not recorded");
   });
+});
+
+test("#116 starts that fail while the Computer installs the runtime (runtime_install_pending) never count toward the pause", async () => {
+  const breaker = new WakeCrashLoopBreaker(new InMemoryWakeCrashLoopStateStore(), NO_JITTER);
+  // Many messages during one install: each automatic wake fails the same way.
+  for (let i = 1; i <= 3 * START_FAILURE_THRESHOLD; i += 1) {
+    await breaker.recordStart("agent-1", `launch-${i}`, i);
+    const failed = await breaker.recordStartFailure("agent-1", { launchId: `launch-${i}`, reason: "runtime_install_pending", nowMs: i });
+    assert.equal(failed.outcome, "not_counted");
+    assert.equal(failed.blocked, false);
+    assert.equal(failed.startFailureCount, 0);
+  }
+  assert.equal(await breaker.automaticWakeHold("agent-1", 1_000), null, "automatic wakes still start the agent");
+
+  // They do not reset or end anything either: ordinary failures around them still count.
+  for (let i = 1; i < START_FAILURE_THRESHOLD; i += 1) {
+    await breaker.recordStart("agent-1", `real-${i}`, 2_000 + i);
+    await breaker.recordStartFailure("agent-1", { launchId: `real-${i}`, reason: "runtime_spawn_failed", nowMs: 2_000 + i });
+    await breaker.recordStart("agent-1", `install-${i}`, 3_000 + i);
+    await breaker.recordStartFailure("agent-1", { launchId: `install-${i}`, reason: "runtime_install_pending", nowMs: 3_000 + i });
+  }
+  await breaker.recordStart("agent-1", "real-last", 5_000);
+  const last = await breaker.recordStartFailure("agent-1", { launchId: "real-last", reason: "runtime_spawn_failed", nowMs: 5_000 });
+  assert.equal(last.outcome, "blocked");
+  assert.equal(last.startFailureCount, START_FAILURE_THRESHOLD);
+});
+
+// #proj-runtime:#118: Cursor signed out on a Computer with no Cursor CLI fails
+// every automatic wake the same way until someone signs in. Teeth: drop
+// `runtime_signed_out` from UNCOUNTED_SPAWN_FAILURE_REASONS -> RED.
+test("#118 starts that fail waiting for a sign-in (runtime_signed_out) never pause the agent; the first start after the sign-in runs", async () => {
+  const breaker = new WakeCrashLoopBreaker(new InMemoryWakeCrashLoopStateStore(), NO_JITTER);
+  for (let i = 1; i <= 3 * START_FAILURE_THRESHOLD; i += 1) {
+    await breaker.recordStart("agent-1", `launch-${i}`, i);
+    const failed = await breaker.recordStartFailure("agent-1", { launchId: `launch-${i}`, reason: "runtime_signed_out", nowMs: i });
+    assert.equal(failed.outcome, "not_counted");
+    assert.equal(failed.blocked, false);
+    assert.equal(failed.startFailureCount, 0);
+  }
+  assert.equal(await breaker.automaticWakeHold("agent-1", 1_000), null, "the wake after the sign-in starts the agent");
+  await breaker.recordStart("agent-1", "signed-in", 2_000);
+  assert.deepEqual(await breaker.recordStartSucceeded("agent-1", "signed-in"), { changed: false, unpaused: false }, "nothing to lift");
+});
+
+test("#116 an install-pending failure of a self-retrying pause's try does not end the self-retry", () => {
+  const paused: WakeCrashLoopEpisodeState = {
+    ...freshWakeCrashLoopEpisode(1),
+    blocked: true,
+    needsActionReason: "runtime_start_timeout",
+    lastStartLaunchId: "launch-try",
+    pauseRetryLaunchId: "launch-try",
+    pauseRetryAtMs: 5_000,
+    pauseRetryCooldownMs: 1_000,
+  };
+  const applied = applyWakeCrashLoopStartFailure(paused, { launchId: "launch-try", reason: "runtime_install_pending", nowMs: 1 });
+  assert.equal(applied.outcome, "not_counted");
+  assert.equal(applied.state, paused);
 });

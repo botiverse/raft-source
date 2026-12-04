@@ -1,5 +1,4 @@
-import { LeaveChannelIcon, LeaveJointChannelIcon, LeavePrivateChannelIcon } from "@botiverse/ricons";
-import type { ReactNode, SVGProps } from "react";
+import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
 import type { Channel } from "../../store/channelStore";
 import { useServerStore } from "../../store/serverStore";
@@ -46,24 +45,35 @@ export function ChannelKindIcon({
   className,
   onPublicPage = false,
   external = false,
+  slack = false,
 }: {
   type: Channel["type"];
   size?: number;
   className?: string;
   /** Anyone can read this channel on the server's public page (server public
-   *  and channel visible to Guests): the # carries a small globe, the same
-   *  mark as Public access in settings (cindyz, #wg-rbac:cbca4ee7). */
+   *  and channel visible to Guests): Lucide's globe. */
   onPublicPage?: boolean;
-  /** It has a guest, a guest server or an open invite (Q12 A: the sidebar's
-   *  External section, isSidebarExternalSectionChannel): the lock + arrow out,
-   *  for a public, private or joint channel alike. Without it a joint channel
-   *  keeps the branch. Surfaces don't set it by hand: channelKindIconProps /
-   *  ChannelIcon choose it from the channel. */
+  /** It has a guest, a guest server or an open invite (Q12 A,
+   *  isExternalMembersChannel): Lucide's two people, with the corner lock when
+   *  the channel is private. Without it a joint channel keeps the branch.
+   *  Surfaces don't set it by hand: channelKindIconProps / ChannelIcon choose
+   *  it from the channel. */
   external?: boolean;
+  /** Connected to Slack (stdrc, #proj-raft-ui:5609bab0): the Slack mark, with
+   *  the corner lock when the channel is private. */
+  slack?: boolean;
 }) {
-  if (external && (type === "channel" || type === "private" || type === "joint")) return <ExternalChannelGlyph size={size} className={className} />;
-  if (type === "private") return <SinglePathIcon name="lock" d={LOCK_PATH} size={size} className={className} />;
+  // The icon answers "who can read what I write here" (raft-design channel.md,
+  // stdrc 2026-11-21, #proj-raft-ui:5609bab0): the glyph is the widest group
+  // that can (the web, Slack, people outside, the server, members), and the
+  // corner holds only the lock, for a channel private in the server.
+  const isPrivate = type === "private";
   if (type === "channel" && onPublicPage) return <PublicChannelGlyph size={size} className={className} />;
+  if (slack && (type === "channel" || type === "private" || type === "joint")) {
+    return <SlackChannelGlyph private={isPrivate} size={size} className={className} />;
+  }
+  if (external && (type === "channel" || type === "private" || type === "joint")) return <ExternalChannelGlyph private={isPrivate} size={size} className={className} />;
+  if (isPrivate) return <SinglePathIcon name="lock" d={LOCK_PATH} size={size} className={className} />;
   if (type === "joint") return <SinglePathIcon name="git-branch" d={GIT_BRANCH_PATH} size={size} className={className} />;
   if (type === "channel") return <SinglePathIcon name="hash" d={HASH_PATH} size={size} className={className} />;
   return null;
@@ -76,31 +86,69 @@ export function ChannelKindIcon({
 const HASH_PATH = "M4 9h16M4 15h16M10 3 8 21M16 3l-2 18";
 const LOCK_PATH = "M5 11h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2ZM7 11V7a5 5 0 0 1 10 0v4";
 const GIT_BRANCH_PATH = "M15 6a9 9 0 0 0-9 9V3M21 6a3 3 0 1 1-6 0a3 3 0 1 1 6 0M9 18a3 3 0 1 1-6 0a3 3 0 1 1 6 0";
+// lucide's globe and users-round, the same way.
+const GLOBE_PATH = "M2 12a10 10 0 1 0 20 0a10 10 0 1 0-20 0M12 2a14.5 14.5 0 0 0 0 20a14.5 14.5 0 0 0 0-20M2 12h20";
+const USERS_PATH = "M18 21a8 8 0 0 0-16 0M5 8a5 5 0 1 0 10 0a5 5 0 1 0-10 0M22 20c0-3.37-2-6.5-4-8a5 5 0 0 0-.45-8.3";
+
+/*
+ * The glyphs with the corner lock are built as the channel action icons are
+ * (ricons icons.md, Join / Leave): the glyph at full size and in place, the
+ * lock in the bottom-right corner (x and y 14 to 22, Lucide's own corner lock),
+ * and the glyph cut 1.6 short of the lock, its cut ends rounded (stdrc,
+ * #proj-raft-ui:5609bab0: one construction for every icon). Each is drawn as a
+ * filled outline in one path (lines of 2 on the 24 grid, outlined), so a row
+ * still draws one <svg> with one child.
+ */
 
 /**
- * An external channel: one with Guests, guest servers or pending external
- * invites (cindyz 10-30, #wg-rbac:0829b5df, option A right; Q12 A): lucide's
- * lock, shrunk into the top-left cells, with an arrow pointing out of the
- * bottom-right corner, the same construction as the # + globe. One glyph, one
- * variant: external channels are always private.
+ * A private external channel: Lucide's two people with the corner lock. An
+ * external channel is one with Guests, guest servers or pending external
+ * invites (cindyz 10-30, #wg-rbac:0829b5df; Q12 A).
  */
-const EXTERNAL_CHANNEL_PATH = "M3 9.5h9a1.5 1.5 0 0 1 1.5 1.5v0M3 9.5a1.5 1.5 0 0 0-1.5 1.5v5A1.5 1.5 0 0 0 3 17.5h5.5M4.5 9.5V6.5a3.5 3.5 0 0 1 7 0v3M13 21 21 13M15.5 13H21v5.5";
+const EXTERNAL_PRIVATE_CHANNEL_PATH = "M18.54 9.88 18.53 10.03 18.58 10.23 18.66 10.35 18.83 10.47 19.95 10.81 20.20 10.76 20.39 10.61 20.58 10.21 20.77 9.65 20.95 8.76 21.00 7.85 20.91 6.96 20.76 6.31 20.46 5.51 20.03 4.73 19.64 4.20 19.02 3.54 18.30 2.99 17.84 2.74 17.64 2.71 17.40 2.71 17.03 2.85 16.75 3.11 16.58 3.46 16.56 3.85 16.65 4.13 16.81 4.37 17.54 4.91 17.84 5.18 18.11 5.48 18.54 6.14 18.78 6.71 18.89 7.09 18.97 7.49 19.00 7.89 18.99 8.29 18.94 8.69 18.85 9.08ZM4.01 8.34 4.07 8.94 4.27 9.77 4.48 10.35 4.74 10.88 5.06 11.41 5.46 11.92 5.88 12.36 6.36 12.77 5.65 13.12 4.93 13.56 4.27 14.06 3.65 14.62 3.08 15.25 2.71 15.73 2.26 16.41 1.87 17.15 1.53 17.97 1.22 19.03 1.07 19.89 1.00 20.97 1.06 21.34 1.23 21.64 1.54 21.89 1.86 21.99 2.20 21.98 2.48 21.88 2.71 21.70 2.91 21.42 2.99 21.14 3.01 20.56 3.09 19.91 3.28 19.05 3.58 18.22 3.86 17.63 4.09 17.25 4.47 16.71 4.90 16.21 5.37 15.75 6.06 15.21 6.82 14.76 7.43 14.49 8.26 14.22 9.12 14.06 10.00 14.00 10.87 14.05 11.74 14.22 12.62 14.48 12.86 14.44 13.02 14.32 13.69 13.22 13.72 12.98 13.64 12.77 14.16 12.33 14.73 11.69 15.11 11.15 15.50 10.40 15.73 9.78 15.88 9.18 15.99 8.34 15.99 7.68 15.93 7.07 15.81 6.51 15.63 5.93 15.39 5.37 15.10 4.84 14.76 4.34 14.36 3.88 13.93 3.47 13.44 3.09 12.94 2.77 12.05 2.36 11.49 2.19 10.89 2.07 10.28 2.01 9.68 2.01 9.07 2.07 8.48 2.20 7.93 2.37 7.37 2.61 6.84 2.90 6.34 3.24 5.88 3.64 5.47 4.07 5.09 4.56 4.76 5.07 4.49 5.62 4.29 6.17 4.06 7.12 4.01 7.72ZM6.05 7.39 6.13 6.99 6.25 6.61 6.41 6.23 6.61 5.88 6.84 5.55 7.11 5.24 7.71 4.72 8.05 4.51 8.42 4.33 8.80 4.19 9.19 4.08 9.80 4.01 10.21 4.01 10.61 4.05 11.01 4.13 11.39 4.25 11.77 4.41 12.12 4.61 12.45 4.84 12.76 5.11 13.28 5.71 13.49 6.05 13.67 6.42 13.81 6.80 13.92 7.19 13.99 7.80 13.99 8.21 13.95 8.61 13.75 9.38 13.59 9.76 13.40 10.11 13.17 10.44 12.90 10.75 12.61 11.03 12.29 11.28 11.76 11.59 11.38 11.75 11.00 11.87 10.60 11.95 10.20 11.99 9.79 11.99 9.39 11.95 8.62 11.75 8.24 11.59 7.89 11.40 7.56 11.17 7.25 10.90 6.97 10.61 6.72 10.29 6.41 9.76 6.25 9.38 6.13 9.00 6.05 8.60 6.01 8.20 6.01 7.79ZM20.97 14.56 20.89 14.19 20.66 13.61 20.46 13.29 20.23 12.99 19.96 12.73 19.55 12.44 19.22 12.26 18.87 12.13 18.50 12.04 18.13 12.00 17.75 12.01 17.13 12.13 16.67 12.31 16.34 12.50 16.04 12.73 15.77 12.99 15.54 13.29 15.34 13.61 15.19 13.95 15.08 14.32 15.00 14.94 15.00 16.00 14.61 16.04 14.36 16.11 14.04 16.25 13.68 16.50 13.56 16.62 13.29 16.96 13.06 17.52 13.00 18.00 13.01 21.13 13.08 21.56 13.21 21.88 13.34 22.11 13.62 22.44 13.96 22.71 14.12 22.79 14.44 22.92 14.87 22.99 21.00 23.00 21.48 22.94 21.88 22.79 22.11 22.66 22.44 22.38 22.71 22.04 22.79 21.88 22.92 21.56 22.99 21.13 23.00 18.00 22.94 17.52 22.71 16.96 22.44 16.62 22.32 16.50 22.04 16.29 21.64 16.11 21.39 16.04 21.00 16.00 21.00 15.00ZM17.03 14.75 17.19 14.41 17.36 14.23 17.58 14.10 17.81 14.02 18.06 14.00 18.31 14.05 18.53 14.16 18.81 14.41 18.97 14.75 19.00 15.03 19.00 16.00 17.00 16.00 17.00 15.03ZM15.01 18.01 20.99 18.01 20.99 20.99 15.01 20.99Z";
 
-export function ExternalChannelIcon({ size = CHANNEL_KIND_ICON_SIZE, className }: { size?: number; className?: string }) {
-  return <SinglePathIcon name="external-channel" d={EXTERNAL_CHANNEL_PATH} size={size} className={className} />;
+/** People outside the server can read it: two people, with the corner lock when it is private. */
+export function ExternalChannelIcon({ private: isPrivate = false, size = CHANNEL_KIND_ICON_SIZE, className }: { private?: boolean; size?: number; className?: string }) {
+  return isPrivate
+    ? <SinglePathIcon name="external-channel" d={EXTERNAL_PRIVATE_CHANNEL_PATH} filled size={size} className={className} />
+    : <SinglePathIcon name="external-channel" d={USERS_PATH} size={size} className={className} />;
 }
 
-/** A lucide-style stroke icon in one path; keeps lucide's classes, which tests and styles select. */
-function SinglePathIcon({ name, d, size, className }: { name: string; d: string; size: number; className?: string }) {
+// The Slack mark at the size of Lucide's glyphs (x and y 3 to 21), and with
+// the corner lock for a private Slack channel.
+const SLACK_PATH = "M11.51 4.77 11.42 4.28 11.20 3.84 10.87 3.47 10.57 3.25 10.12 3.06 9.63 3.00 9.14 3.06 8.79 3.20 8.47 3.39 8.13 3.74 7.93 4.05 7.80 4.40 7.73 4.89 7.73 6.78 11.52 6.78ZM16.20 4.40 16.12 4.17 15.95 3.84 15.80 3.64 15.53 3.39 15.21 3.20 14.98 3.10 14.50 3.00 14.25 3.00 13.88 3.06 13.65 3.14 13.32 3.32 13.13 3.47 12.87 3.74 12.68 4.05 12.58 4.28 12.52 4.52 12.48 4.89 12.48 9.63 12.52 10.00 12.68 10.46 12.95 10.87 13.32 11.20 13.77 11.42 14.13 11.50 14.50 11.51 14.86 11.45 15.21 11.32 15.53 11.13 15.80 10.87 16.01 10.57 16.17 10.23 16.25 9.87 16.27 9.63 16.27 4.89ZM4.40 7.80 4.17 7.88 3.84 8.05 3.64 8.20 3.39 8.47 3.14 8.90 3.04 9.26 3.00 9.50 3.00 9.75 3.06 10.12 3.14 10.35 3.32 10.68 3.47 10.87 3.74 11.13 4.05 11.32 4.28 11.42 4.52 11.48 4.89 11.52 9.63 11.52 10.00 11.48 10.46 11.32 10.87 11.05 11.20 10.68 11.42 10.23 11.50 9.87 11.51 9.50 11.45 9.14 11.32 8.79 11.13 8.47 10.87 8.20 10.57 7.99 10.23 7.83 9.87 7.75 9.63 7.73 4.89 7.73ZM19.23 11.51 19.72 11.42 20.05 11.26 20.45 10.96 20.75 10.57 20.94 10.12 21.00 9.63 20.96 9.26 20.80 8.79 20.61 8.47 20.26 8.13 19.95 7.93 19.60 7.80 19.11 7.73 17.22 7.73 17.22 11.52ZM4.77 12.49 4.28 12.58 3.84 12.80 3.47 13.13 3.25 13.43 3.06 13.88 3.00 14.37 3.06 14.86 3.20 15.21 3.39 15.53 3.74 15.87 4.05 16.07 4.40 16.20 4.89 16.27 6.78 16.27 6.78 12.48ZM19.60 16.20 19.83 16.12 20.16 15.95 20.36 15.80 20.61 15.53 20.80 15.21 20.90 14.98 21.00 14.50 20.98 14.13 20.94 13.88 20.80 13.54 20.68 13.32 20.53 13.13 20.26 12.87 19.95 12.68 19.72 12.58 19.48 12.52 19.11 12.48 14.37 12.48 14.00 12.52 13.54 12.68 13.13 12.95 12.80 13.32 12.58 13.77 12.50 14.13 12.49 14.50 12.55 14.86 12.68 15.21 12.87 15.53 13.13 15.80 13.43 16.01 13.77 16.17 14.13 16.25 14.37 16.27 19.11 16.27ZM7.80 19.60 7.93 19.95 8.05 20.16 8.20 20.36 8.47 20.61 8.68 20.75 9.02 20.90 9.50 21.00 9.87 20.98 10.12 20.94 10.46 20.80 10.68 20.68 10.87 20.53 11.13 20.26 11.32 19.95 11.42 19.72 11.48 19.48 11.52 19.11 11.52 14.37 11.48 14.00 11.32 13.54 11.05 13.13 10.68 12.80 10.23 12.58 9.87 12.50 9.50 12.49 9.14 12.55 8.79 12.68 8.47 12.87 8.20 13.13 7.99 13.43 7.83 13.77 7.75 14.13 7.73 14.37 7.73 19.11ZM12.49 19.23 12.58 19.72 12.74 20.05 13.04 20.45 13.43 20.75 13.88 20.94 14.37 21.00 14.74 20.96 15.21 20.80 15.53 20.61 15.87 20.26 16.07 19.95 16.20 19.60 16.27 19.11 16.27 17.22 12.48 17.22Z";
+const SLACK_LOCK_PATH = "M11.46 4.42 11.31 4.04 11.06 3.66 10.76 3.38 10.37 3.15 9.98 3.03 9.52 3.00 9.12 3.07 8.69 3.25 8.39 3.46 8.14 3.73 7.94 4.04 7.80 4.39 7.73 4.90 7.73 6.28 7.79 6.52 7.96 6.70 8.19 6.78 11.02 6.78 11.25 6.72 11.43 6.56 11.52 6.33 11.52 4.88ZM15.51 11.13 15.79 10.89 16.00 10.59 16.17 10.22 16.25 9.86 16.27 4.90 16.23 4.54 16.13 4.18 15.96 3.85 15.72 3.57 15.44 3.33 15.11 3.15 14.76 3.04 14.39 3.00 14.02 3.03 13.52 3.20 13.24 3.38 13.05 3.54 12.73 3.96 12.59 4.27 12.52 4.51 12.48 4.90 12.48 9.62 12.52 9.98 12.67 10.45 12.94 10.86 13.24 11.14 13.67 11.38 14.14 11.50 14.64 11.50 15.11 11.37ZM17.30 10.18 17.43 10.32 17.61 10.40 18.35 10.41 18.80 10.47 19.48 10.65 20.12 10.91 20.27 10.92 20.41 10.90 20.59 10.79 20.69 10.66 20.85 10.37 20.94 10.10 21.00 9.61 20.98 9.36 20.90 9.03 20.75 8.69 20.52 8.37 20.17 8.06 19.82 7.87 19.49 7.77 19.22 7.74 17.57 7.76 17.44 7.82 17.33 7.92 17.26 8.04 17.22 8.19 17.22 9.91 17.24 10.05ZM4.04 7.94 3.75 8.12 3.57 8.28 3.25 8.69 3.14 8.92 3.04 9.24 3.01 9.77 3.06 10.10 3.15 10.36 3.26 10.59 3.46 10.86 3.85 11.21 4.15 11.37 4.39 11.45 4.90 11.52 9.62 11.52 9.98 11.48 10.45 11.33 10.89 11.04 11.21 10.66 11.37 10.36 11.45 10.13 11.51 9.77 11.50 9.39 11.42 9.03 11.27 8.69 11.06 8.39 10.79 8.14 10.48 7.94 10.13 7.80 9.62 7.73 4.88 7.73 4.42 7.79ZM4.30 12.58 3.93 12.74 3.57 13.03 3.31 13.34 3.11 13.75 3.01 14.14 3.01 14.60 3.11 15.00 3.31 15.41 3.48 15.63 3.75 15.88 4.07 16.08 4.42 16.20 4.88 16.26 6.28 16.27 6.43 16.24 6.56 16.18 6.72 16.00 6.78 15.77 6.78 12.98 6.76 12.84 6.70 12.70 6.52 12.54 6.33 12.48 4.78 12.49ZM7.98 20.04 8.28 20.43 8.69 20.75 9.15 20.94 9.39 20.99 9.73 21.00 10.25 20.89 10.69 20.67 10.95 20.46 11.12 20.27 11.37 19.82 11.40 19.66 11.40 17.89 11.52 17.03 11.52 14.38 11.48 14.02 11.33 13.55 11.04 13.11 10.66 12.79 10.36 12.63 10.13 12.55 9.77 12.49 9.39 12.50 9.03 12.58 8.69 12.73 8.39 12.94 8.14 13.21 7.94 13.52 7.80 13.87 7.73 14.38 7.73 19.12 7.79 19.58ZM20.92 14.32 20.81 13.95 20.60 13.50 20.39 13.19 20.14 12.90 19.86 12.65 19.55 12.44 19.22 12.26 18.62 12.07 18.25 12.01 17.87 12.00 17.50 12.04 17.13 12.13 16.67 12.31 16.34 12.50 16.04 12.73 15.77 12.99 15.54 13.29 15.34 13.61 15.19 13.95 15.08 14.32 15.00 14.94 15.00 16.00 14.61 16.04 14.36 16.11 14.04 16.25 13.68 16.50 13.56 16.62 13.29 16.96 13.06 17.52 13.00 18.00 13.01 21.13 13.08 21.56 13.21 21.88 13.34 22.11 13.62 22.44 13.96 22.71 14.12 22.79 14.44 22.92 14.87 22.99 21.00 23.00 21.48 22.94 21.88 22.79 22.11 22.66 22.44 22.38 22.71 22.04 22.79 21.88 22.92 21.56 22.99 21.13 23.00 18.00 22.94 17.52 22.71 16.96 22.44 16.62 22.32 16.50 22.04 16.29 21.64 16.11 21.39 16.04 21.00 16.00 21.00 14.94ZM17.07 14.63 17.19 14.41 17.36 14.23 17.69 14.05 18.06 14.00 18.31 14.05 18.53 14.16 18.81 14.41 18.97 14.75 19.00 15.03 19.00 16.00 17.00 16.00 17.00 15.03ZM15.01 18.01 20.99 18.01 21.00 18.07 20.99 20.99 15.01 20.99Z";
+
+/**
+ * A channel connected to Slack (stdrc, #proj-raft-ui:5609bab0): the Slack mark,
+ * with the corner lock when it is private. One glyph, a native tooltip and a
+ * screen-reader phrase, like the other glyphs with a meaning of their own.
+ */
+function SlackChannelGlyph({ private: isPrivate, size, className }: { private: boolean; size: number; className?: string }) {
+  const { formatMessage } = useIntl();
+  return (
+    <MeaningfulGlyph label={formatMessage({ id: isPrivate ? "channel.slackConnectedPrivate" : "channel.slackConnected" })}>
+      <SinglePathIcon name="slack-channel" d={isPrivate ? SLACK_LOCK_PATH : SLACK_PATH} filled size={size} className={className} />
+    </MeaningfulGlyph>
+  );
+}
+
+/**
+ * A lucide-style icon in one path; keeps lucide's classes, which tests and
+ * styles select. `filled`: the path is an outlined drawing (lines of 2
+ * already outlined), filled and not stroked.
+ */
+function SinglePathIcon({ name, d, size, className, filled = false }: { name: string; d: string; size: number; className?: string; filled?: boolean }) {
   return (
     <svg
       xmlns="http://www.w3.org/2000/svg"
       width={size}
       height={size}
       viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={2}
+      fill={filled ? "currentColor" : "none"}
+      fillRule={filled ? "evenodd" : undefined}
+      stroke={filled ? "none" : "currentColor"}
+      strokeWidth={filled ? undefined : 2}
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"
@@ -111,33 +159,14 @@ function SinglePathIcon({ name, d, size, className }: { name: string; d: string;
   );
 }
 
-/** The external glyph with its meaning as text, like the # + globe (one glyph, a native tooltip, a screen-reader phrase). */
-function ExternalChannelGlyph({ size, className }: { size: number; className?: string }) {
+/** The external glyph with its meaning as text, like the globe (one glyph, a native tooltip, a screen-reader phrase). */
+function ExternalChannelGlyph({ private: isPrivate, size, className }: { private: boolean; size: number; className?: string }) {
   const { formatMessage } = useIntl();
   return (
-    <MeaningfulGlyph label={formatMessage({ id: "channel.externalMembers" })}>
-      <ExternalChannelIcon size={size} className={className} />
+    <MeaningfulGlyph label={formatMessage({ id: isPrivate ? "channel.externalMembersPrivate" : "channel.externalMembers" })}>
+      <ExternalChannelIcon private={isPrivate} size={size} className={className} />
     </MeaningfulGlyph>
   );
-}
-
-/**
- * Leave, drawn on the channel's own kind glyph with a minus (raft-ui action
- * icons): # for a public channel, the lock for a private one, the branch for
- * a joint one. Icon audit v7: one meaning, one icon, so Leave is not LogOut
- * (that is signing out of Raft).
- */
-export function LeaveChannelKindIcon({
-  type,
-  size,
-  className,
-}: {
-  type: Channel["type"] | undefined;
-  size: number;
-  className?: string;
-}) {
-  const Icon = type === "private" ? LeavePrivateChannelIcon : type === "joint" ? LeaveJointChannelIcon : LeaveChannelIcon;
-  return <Icon width={size} height={size} className={className} />;
 }
 
 /**
@@ -148,7 +177,7 @@ function PublicChannelGlyph({ size, className }: { size: number; className?: str
   const { formatMessage } = useIntl();
   return (
     <MeaningfulGlyph label={formatMessage({ id: "channel.publicPageReadable" })}>
-      <HashGlobeIcon size={size} className={className} />
+      <GlobeIcon size={size} className={className} />
     </MeaningfulGlyph>
   );
 }
@@ -164,37 +193,7 @@ function MeaningfulGlyph({ label, children }: { label: string; children: ReactNo
   );
 }
 
-/**
- * One glyph, not two stacked icons (cindyz): lucide's # with its bottom-right
- * cell given over to a larger Globe (circle, meridian, equator); the hash
- * strokes stop short of it, so the two read as one mark at 14px. Every stroke
- * is 2 units, like lucide's own #: a thinner globe stroke rendered as grey
- * partial pixels with solid dots where lines cross (cindyz: crossings looked
- * darker).
- */
-function HashGlobeIcon({ size, ...props }: { size: number } & Omit<SVGProps<SVGSVGElement>, "ref">) {
-  return (
-    <svg
-      xmlns="http://www.w3.org/2000/svg"
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={2}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden
-      data-on-public-page=""
-      {...props}
-    >
-      <line x1="2.5" x2="15" y1="8" y2="8" />
-      <line x1="2.5" x2="8" y1="14" y2="14" />
-      <line x1="8.5" x2="7" y1="2.5" y2="17" />
-      <line x1="13.5" x2="13" y1="2.5" y2="8" />
-      <circle cx="16.5" cy="16.5" r="6.5" />
-      <path d="M16.5 10a9 9 0 0 0 0 13 9 9 0 0 0 0-13" />
-      <path d="M10 16.5h13" />
-    </svg>
-  );
+/** Lucide's globe: anyone on the web can read the channel. */
+function GlobeIcon({ size, className }: { size: number; className?: string }) {
+  return <SinglePathIcon name="globe" d={GLOBE_PATH} size={size} className={className} />;
 }

@@ -52,7 +52,6 @@ export default function AgentUnavailablePanel({ onClose }: { onClose?: () => voi
           className="flex flex-1 flex-col justify-center"
           icon={<TriangleAlert size={36} />}
           title={formatMessage({ id: "agent.detail.unavailableTitle" })}
-          description={formatMessage({ id: "agent.detail.unavailableDescription" })}
           data-testid="agent-unavailable-panel"
         />
       </RowRegionBody>

@@ -114,6 +114,7 @@ export function reminderAppFailure(error: unknown, opts: { write: boolean }): un
 }
 
 /** True when the app answered that the reminder does not exist (or is not this agent's). */
+// refusal-ok: reminder_not_found is listed; a 404 alone is the app's honest "no such reminder".
 export function isReminderAppNotFound(error: unknown): error is AppReplyTextError {
   return error instanceof AppReplyTextError && (error.appCode === "reminder_not_found" || error.httpStatus === 404);
 }
@@ -183,7 +184,7 @@ export async function legacyThenApp(
   try {
     await legacy();
   } catch (legacyError) {
-    if (!(legacyError instanceof CliError && notFoundCodes.includes(legacyError.code)) || id.length < 8) throw legacyError;
+    if (!(legacyError instanceof CliError && notFoundCodes.includes(legacyError.code ?? "")) || id.length < 8) throw legacyError;
     try {
       await viaApp();
     } catch (appError) {

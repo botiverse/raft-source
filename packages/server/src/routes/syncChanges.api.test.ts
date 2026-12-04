@@ -12,6 +12,8 @@ import { __setSyncLateCapForTests } from "../services/syncHorizon";
 import { __setSyncScopedRowsCapForTests } from "../services/syncChanges";
 import { seedBoundGuest } from "../test/guestFixture";
 import { SYNC_CHANGES_API_FEATURE_FLAG_KEY } from "../services/featureFlagService";
+import { AgentOrchestrator } from "../services/agentOrchestrator";
+import type { ReplicaStateStore } from "../services/replicaStateStore";
 
 // GET /api/sync/changes (services/syncChanges.ts): the change_log rows after a
 // cursor, scoped to the viewer, each upsert rebuilt as its list endpoint's
@@ -501,6 +503,119 @@ test("machine, sidebar_order and server_order: the endpoint bodies; machines onl
   assert.deepEqual(guestReset.reset?.snapshots, SYNC_SNAPSHOT_NAMES.filter((name) => name !== "machines" && name !== "server_members"));
   const memberReset = await sync(memberClient, round.cursor);
   assert.deepEqual(memberReset.reset?.snapshots, [...SYNC_SNAPSHOT_NAMES]);
+});
+
+/**
+ * Machine presence as Redis keeps it (the owner replica key, the status
+ * version), in memory: a connect and a disconnect commit to it, and the
+ * machine list reads it back.
+ */
+function presenceStore(): ReplicaStateStore {
+  const owners = new Map<string, string>();
+  let registrations = 0;
+  let statusVersion = 0;
+  return {
+    isAvailable: () => true,
+    registerMachineReplica: async (machineId) => {
+      const generation = `generation-${++registrations}`;
+      owners.set(machineId, generation);
+      return generation;
+    },
+    restoreMachineReplicaGeneration: async (machineId, generation) => { owners.set(machineId, generation); },
+    unregisterMachineReplica: async (machineId, expectedGeneration) => {
+      if (expectedGeneration === undefined || owners.get(machineId) === expectedGeneration) owners.delete(machineId);
+    },
+    refreshMachineReplica: async () => {},
+    hasMachineReplica: async (machineId) => owners.has(machineId),
+    getMachineReplicaOwner: async (machineId) => (owners.has(machineId) ? "sync-test-replica" : null),
+    bumpMachineStatusVersion: async () => ++statusVersion,
+    getMachineStatusVersion: async () => statusVersion,
+    acquireWakeLock: async () => true,
+    releaseWakeLock: async () => {},
+    setAgentActivity: async () => {},
+    getAgentActivity: async () => null,
+    setAgentRuntimeError: async () => {},
+    getAgentRuntimeError: async () => null,
+    setAgentContextViewAvailability: async () => {},
+    getAgentContextViewAvailability: async () => null,
+    clearAgentContextViewAvailability: async () => {},
+    getWakeCrashLoopState: async () => null,
+    compareAndSetWakeCrashLoopState: async () => true,
+    setMachineMeta: async () => {},
+    getMachineMeta: async () => null,
+    clearMachineMeta: async () => {},
+  };
+}
+
+/** The orchestrator's clock: its timers wait for `runTimers` (the disconnect grace), its heartbeats never run. */
+function heldTimersClock() {
+  let held: Array<() => void> = [];
+  return {
+    now: () => Date.now(),
+    scheduleRepeated: () => null,
+    cancelRepeated: () => {},
+    setTimeout: (run: () => void) => {
+      held.push(run);
+      return run;
+    },
+    clearTimeout: (timer: unknown) => { held = held.filter((run) => run !== timer); },
+    runTimers: () => {
+      const due = held;
+      held = [];
+      for (const run of due) run();
+    },
+  };
+}
+
+// Online status is in Redis, not in `daemons`, so no trigger sees it: the
+// orchestrator logs a machine row at each transition it pushes
+// (services/machineChangeLog.ts), and a client that missed the push (the app
+// in the background) learns it from its next pull.
+test("a machine's online and offline transitions reach a client that missed the push: the pull's row carries the status", async ({ seed, db, app, http }) => {
+  const owner = await seed.human();
+  const server = await seed.server({ owner });
+  const [machine] = await db.insert(machines).values({
+    serverId: server.id, userId: owner.id, name: "status-machine", apiKeyHash: `status-machine-${server.id}`, runtimes: [],
+  }).returning();
+  const clock = heldTimersClock();
+  const orchestrator = new AgentOrchestrator(presenceStore(), clock);
+  app.app.set("agentOrchestrator", orchestrator);
+  const client = http.as(owner, server);
+  const pulledStatus = (round: SyncChangesResponse) => {
+    const change = round.changes.find((c) => c.entity === "machine" && c.id === machine!.id);
+    return change?.op === "upsert" ? (change.row as { status?: string }).status : undefined;
+  };
+  try {
+    const start = await sync(client);
+
+    // The daemon's socket opens: routes/daemon.ts registers it.
+    const ws = { readyState: 1, send: () => {}, close: () => {} };
+    await orchestrator.registerMachine(machine!.id, server.id, ws as never);
+    const online = await sync(client, start.cursor);
+    assert.equal(pulledStatus(online), "online", JSON.stringify(brief(online.changes)));
+
+    // It closes. Within the grace a reconnect would undo it: no push, no row.
+    ws.readyState = 3;
+    await orchestrator.handleMachineDisconnect(machine!.id, ws as never, { cause: "socket_close", closeCode: 1006 });
+    const inGrace = await sync(client, online.cursor);
+    assert.ok(!inGrace.changes.some((c) => c.entity === "machine"), JSON.stringify(brief(inGrace.changes)));
+
+    // The grace ends: the offline push, then its row, off this call.
+    clock.runTimers();
+    const offline = await vi.waitFor(async () => {
+      const round = await sync(client, online.cursor);
+      assert.ok(round.changes.some((c) => c.entity === "machine" && c.id === machine!.id), JSON.stringify(brief(round.changes)));
+      return round;
+    }, { timeout: 5_000 });
+    assert.equal(pulledStatus(offline), "offline", JSON.stringify(brief(offline.changes)));
+
+    // Back online: a reconnect is logged like the first connect.
+    await orchestrator.registerMachine(machine!.id, server.id, { readyState: 1, send: () => {}, close: () => {} } as never);
+    const again = await sync(client, offline.cursor);
+    assert.equal(pulledStatus(again), "online", JSON.stringify(brief(again.changes)));
+  } finally {
+    await orchestrator.shutdown();
+  }
 });
 
 /** A Guest is bound to a channel of its own (never one a test asserts it loses); a member has no binding. */

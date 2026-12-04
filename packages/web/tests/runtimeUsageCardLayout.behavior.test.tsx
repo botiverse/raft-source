@@ -70,6 +70,8 @@ function card(options: {
   noUsage?: boolean;
   locale?: "en" | "zh-cn";
   canAct?: boolean;
+  /** The snapshot is past its staleAfter: the card's stale state. */
+  stale?: boolean;
 } = {}) {
   const auth: SurfaceAuth = {
     runtime: "codex",
@@ -88,12 +90,10 @@ function card(options: {
         runtimeId="codex"
         runtimeVersion="0.170.0"
         provider={options.noUsage ? null : "codex"}
-        result={options.noUsage ? null : { state: "fresh", snapshot: snapshot(options.accounts ?? [account(0.56)]) }}
+        result={options.noUsage ? null : { state: options.stale ? "stale" : "fresh", snapshot: snapshot(options.accounts ?? [account(0.56)]) }}
         loading={false}
         loadError={false}
-        refreshState="idle"
-        cooldownLeftMs={0}
-        onRefresh={() => {}}
+        check={{ state: "idle", due: true, answerFlash: 0, onCheck: () => {}, onRetryRead: () => {} }}
         auth={auth}
         runtimeName="Codex CLI"
         limitReset={options.limitReset ?? null}
@@ -103,7 +103,7 @@ function card(options: {
   );
 }
 
-test("a healthy card: no action row, no OK chip, resets left and credits always shown, Refresh beside Updated", () => {
+test("a healthy card: no action row, no OK chip, resets left and credits always shown, Check again beside Updated", () => {
   card();
   assert.equal(screen.queryByTestId("runtime-usage-actions") === null, true, "no action row");
   assert.equal(screen.queryByTestId("runtime-account-health") === null, true, "a healthy account needs no word");
@@ -216,10 +216,26 @@ test("with no own account drawn (nothing read yet), Sign out and the reset stay 
 test("signed out: the Not signed in tag and one full-width Sign in, no sentence repeating them (xxchan, #oar-raft msg=4fb971ed)", () => {
   card({ status: { kind: "logged_out" } });
   assert.equal(screen.queryByTestId("runtime-auth-signed-out-impact") === null, true);
+  assert.equal(screen.queryByTestId("runtime-auth-last-account") === null, true);
   assert.equal(screen.getByTestId("runtime-auth-sign-in").textContent, "Sign in to Codex CLI");
   assert.equal(screen.queryByRole("meter") === null, true, "no empty usage block");
   // "Not signed in" ends the title line, so the version line stays the second line (Kirby).
   assert.ok(screen.getByTestId("runtime-usage-title").parentElement?.contains(screen.getByTestId("runtime-auth-logged-out")));
+});
+
+test("signed out with lastAccount shows the last signed-in email or displayName in en and zh-cn (#oar-raft:#42)", () => {
+  card({ status: { kind: "logged_out", lastAccount: { maskedLabel: "x*****n@botiverse.dev" } } });
+  assert.equal(screen.getByTestId("runtime-auth-last-account").textContent, "Last signed in as x*****n@botiverse.dev");
+  assert.equal(screen.getByTestId("runtime-auth-logged-out").textContent, "Signed out");
+  assert.equal(screen.getByTestId("runtime-auth-sign-in").textContent, "Sign in to Codex CLI");
+  cleanup();
+
+  card({ locale: "zh-cn", status: { kind: "logged_out", lastAccount: { maskedLabel: "x*****n@botiverse.dev" } } });
+  assert.equal(screen.getByTestId("runtime-auth-last-account").textContent, "上次登录：x*****n@botiverse.dev");
+  cleanup();
+
+  card({ status: { kind: "logged_out", lastAccount: { displayName: "Ada" } } });
+  assert.equal(screen.getByTestId("runtime-auth-last-account").textContent, "Last signed in as Ada");
 });
 
 test("no credits left reads orange in the facts line", () => {
@@ -331,9 +347,7 @@ function dshCard(status: RuntimeAuthStatus, canAct = true) {
         result={null}
         loading={false}
         loadError={false}
-        refreshState="idle"
-        cooldownLeftMs={0}
-        onRefresh={() => {}}
+        check={{ state: "idle", due: true, answerFlash: 0, onCheck: () => {}, onRetryRead: () => {} }}
         auth={{ runtime: "dsh", status, view, onSignIn: () => {}, onSignOut: () => {}, onConnectProvider: () => {}, onSignOutProvider: () => {}, upgrade: null, update: null }}
         runtimeName="DeepSeek Harness"
         limitReset={null}
@@ -383,4 +397,22 @@ test("reauth: the tag and Sign in under the account, no sentence repeating the t
   card({ accounts: [account(0.56, { health: "error" })] });
   assert.equal(screen.getByTestId("runtime-account-health").textContent, "error");
   assert.equal(screen.queryByText("Couldn't read usage.") === null, true);
+});
+
+test("stale: the accounts dim together under a full-strength notice, no sunken fill, the footer undimmed (#proj-mobile:5a898db3)", () => {
+  card({ stale: true });
+  const accounts = screen.getByTestId("runtime-usage-accounts");
+  // The offline rack card's and the App's (mobile #6050) dim: the whole block, never greyed texts one by one.
+  assert.equal(accounts.classList.contains("opacity-dimmed"), true, "the accounts are dimmed");
+  const notice = screen.getByText("Out of date");
+  assert.equal(accounts.contains(notice), false, "the notice is not under the dim");
+  assert.equal(accounts.contains(screen.getByTestId("runtime-usage-refresh")), false, "Check again is not under the dim");
+  const surface = accounts.parentElement;
+  assert.ok(surface);
+  assert.equal(surface.className.includes("bg-fill-muted"), false, "no sunken surface");
+  assert.equal(screen.getByTestId("runtime-account-plan").className.includes("text-foreground-muted"), false, "data text keeps the body colour");
+  cleanup();
+
+  card();
+  assert.equal(screen.getByTestId("runtime-usage-accounts").classList.contains("opacity-dimmed"), false, "a fresh card is not dimmed");
 });

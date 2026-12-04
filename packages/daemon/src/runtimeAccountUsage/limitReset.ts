@@ -144,6 +144,7 @@ function unsupportedReasonOf(reason: LimitResetUnsupportedReason): WireUnsupport
     case "consent_required":
       return reason;
     case "reset_id_required":
+    case "print_mode_disabled":
       return "capability_unavailable";
     // OAR 0.110: the installed CLI is older than the one with this
     // capability. On the wire (and to older servers) that is the same

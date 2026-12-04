@@ -18,7 +18,7 @@ const TABLE: Row[] = [
   ["raft", "shell", "*", "*", "*", "default"],
   ["scheme", "shell", "*", "*", "*", "default"],
   ["web-credentials", "shell", "*", "*", "*", "default"],
-  // Raft's own UI, a web page, no built-in browser here (a web browser, the flag off, no conversation): as before.
+  // Raft's own UI, a web page, no built-in browser here (a web browser, no conversation): as before.
   ["web", "shell", "*", "*", false, "default"],
   // Raft's own UI, a web page, the built-in browser available.
   ["web", "shell", "plain", "beside", true, "browser-tab new-foreground"],

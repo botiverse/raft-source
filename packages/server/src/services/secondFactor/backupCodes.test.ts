@@ -3,8 +3,7 @@ import argon2 from "argon2";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 
-import { dbTest } from "../../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../../test/integration/database";
+import { dbTestEveryCase as dbTest } from "../../test/integration/dbTest";
 import { getDb } from "../../db/index";
 import { userBackupCodes, users } from "../../db/schema";
 import {
@@ -15,8 +14,6 @@ import {
   normalizeBackupCode,
   replaceBackupCodes,
 } from "./backupCodes";
-
-afterEach(async () => { await closeTestDatabase(); });
 
 const NOW = new Date("2026-10-31T12:00:00Z");
 
@@ -39,7 +36,6 @@ test("codes read XXXXX-XXXXX and are typed back loosely", () => {
 });
 
 dbTest("a set of 10 is stored only as hashes; each code works once; a new set replaces the old", async () => {
-  await openTestDatabase("pglite://");
   const userId = await seedUser();
   const otherId = await seedUser();
   const codes = await replaceBackupCodes(userId);
@@ -68,7 +64,6 @@ dbTest("a set of 10 is stored only as hashes; each code works once; a new set re
 });
 
 dbTest("two uses of the same code at once: exactly one wins", async () => {
-  await openTestDatabase("pglite://");
   const userId = await seedUser();
   const [code] = await replaceBackupCodes(userId);
   const results = await Promise.all([consumeBackupCode(getDb(), userId, code!, NOW), consumeBackupCode(getDb(), userId, code!, NOW), consumeBackupCode(getDb(), userId, code!, NOW)]);
@@ -77,7 +72,6 @@ dbTest("two uses of the same code at once: exactly one wins", async () => {
 });
 
 dbTest("replacing the codes hashes them one at a time: never more than one argon2 hash in flight (OOM on staging, #wg-rbac:#69)", async () => {
-  await openTestDatabase("pglite://");
   const userId = await seedUser();
   const real = argon2.hash.bind(argon2);
   let inFlight = 0;
@@ -103,7 +97,6 @@ dbTest("replacing the codes hashes them one at a time: never more than one argon
 });
 
 dbTest("backup codes are hashed with argon2id at OWASP's minimum, and codes hashed with the old default still verify (#wg-rbac:#69)", async () => {
-  await openTestDatabase("pglite://");
   const userId = await seedUser();
   const codes = await replaceBackupCodes(userId, NOW);
   const rows = await getDb().select({ codeHash: userBackupCodes.codeHash }).from(userBackupCodes).where(eq(userBackupCodes.userId, userId));

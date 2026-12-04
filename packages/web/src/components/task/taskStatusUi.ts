@@ -2,7 +2,6 @@ import type { TaskStatusId } from "@botiverse/raft-ui";
 import type { MessageId } from "../../i18n/messages";
 import { TASK_STATUSES, authorizeTaskAction } from "@botiverse/raft-shared";
 import type { Task, TaskStatus } from "../../store/taskStore";
-import { opensAsTaskConversation } from "../../utils/taskConversation";
 
 /**
  * The task-status vocabulary — the app's canonical status set. This module owns
@@ -80,14 +79,15 @@ export function canEditTaskStatus(
   return authorizeTaskAction({ action: "change_status", canReadChannel: true, canWriteChannel, readOnlyReason: task.readOnlyReason });
 }
 
-export function getTaskStatusOptions(task: Task, _currentUserId: string | undefined, _canManageServer: boolean, taskV2: boolean) {
+export function getTaskStatusOptions(task: Task, _currentUserId: string | undefined, _canManageServer: boolean) {
   const current = task.status;
-  const v2Task = opensAsTaskConversation(task, taskV2);
+  // Every task but a legacy one (no message at all) is a task v2 task.
+  const v2Task = !task.isLegacy;
   // in_review is retired for task v2 (#wg-task-v2:f7043517): the server stores
   // in_progress when asked for it. A task still in it keeps it as its current option.
   const retiredInReview = v2Task && current !== "in_review";
-  // Backlog is task v2 only: the server refuses it on a pre-v2 task with the flag
-  // off (task_status_not_available). A task already in it keeps it, as above.
+  // Backlog is task v2 only: not offered on a legacy task. A task already in it
+  // keeps it, as above.
   const noBacklog = !v2Task && current !== "backlog";
   // Every other status, from any status, for members and admins alike: the server
   // has no transition table (taskService.getTaskStatusTransitionError).

@@ -33,7 +33,6 @@ export function RuntimeInstallDialog({
   const { formatMessage } = useIntl();
   const runtime = getRuntimeDisplayName(runtimeId);
   const manual = plan.kind === "unsupported";
-  const sourceLabel = formatMessage({ id: "machine.runtimeInstall.source" });
   return (
     <ConfirmDialog
       title={formatMessage({ id: manual ? "machine.runtimeInstall.manual.title" : "machine.runtimeInstall.confirm.title" }, { runtime })}
@@ -47,24 +46,7 @@ export function RuntimeInstallDialog({
           </p>
           {manual && plan.detail ? <p data-testid="runtime-install-detail">{plan.detail}</p> : null}
           {manual ? <p>{formatMessage({ id: "machine.runtimeInstall.manual.steps" }, { computer: machineName })}</p> : null}
-          <CodeBlock className="flex min-w-0 max-w-full flex-col">
-            <CodeBlockBody>
-              <CodeBlockPre className="whitespace-pre-wrap wrap-break-word" data-testid="runtime-install-steps">
-                {plan.steps.join("\n")}
-              </CodeBlockPre>
-            </CodeBlockBody>
-          </CodeBlock>
-          {plan.source ? (
-            <span className="text-footnote">
-              <TextLink
-                render={<a href={plan.source} target="_blank" rel="noopener noreferrer" aria-label={opensInNewTabAriaLabel(formatMessage, sourceLabel)} />}
-                data-testid="runtime-install-source"
-              >
-                {sourceLabel}
-                <TextLinkExternalIcon label={formatMessage({ id: "common.opensInNewTab" })} />
-              </TextLink>
-            </span>
-          ) : null}
+          <RuntimeInstallSteps steps={plan.steps} source={plan.source} testIdPrefix="runtime-install" />
         </div>
       )}
       confirmLabel={formatMessage({ id: manual ? "machine.runtimeInstall.manual.close" : "machine.runtimeInstall.action" })}
@@ -75,5 +57,37 @@ export function RuntimeInstallDialog({
       onConfirm={manual ? onClose : onConfirm}
       onClose={onClose}
     />
+  );
+}
+
+/**
+ * The plan's steps in a raft-ui CodeBlock and the vendor's page, as the
+ * confirm and the manual dialog show them, and under a failed install for
+ * the person to run by hand (`<prefix>-steps`, `<prefix>-source`).
+ */
+export function RuntimeInstallSteps({ steps, source, testIdPrefix }: { steps: readonly string[]; source?: string; testIdPrefix: string }) {
+  const { formatMessage } = useIntl();
+  const sourceLabel = formatMessage({ id: "machine.runtimeInstall.source" });
+  return (
+    <>
+      <CodeBlock className="flex min-w-0 max-w-full flex-col">
+        <CodeBlockBody>
+          <CodeBlockPre className="whitespace-pre-wrap wrap-break-word" data-testid={`${testIdPrefix}-steps`}>
+            {steps.join("\n")}
+          </CodeBlockPre>
+        </CodeBlockBody>
+      </CodeBlock>
+      {source ? (
+        <span className="text-footnote">
+          <TextLink
+            render={<a href={source} target="_blank" rel="noopener noreferrer" aria-label={opensInNewTabAriaLabel(formatMessage, sourceLabel)} />}
+            data-testid={`${testIdPrefix}-source`}
+          >
+            {sourceLabel}
+            <TextLinkExternalIcon label={formatMessage({ id: "common.opensInNewTab" })} />
+          </TextLink>
+        </span>
+      ) : null}
+    </>
   );
 }

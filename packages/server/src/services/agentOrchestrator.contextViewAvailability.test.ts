@@ -5,7 +5,6 @@
  * and the real handler; the machine socket and the replica store are stubbed.
  */
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 
 import {
@@ -19,10 +18,6 @@ import { agents, machines, serverMembers, servers, users } from "../db/schema";
 import { parseAgentContextViewAvailabilityRecord } from "../replicaRouter";
 import { AgentOrchestrator } from "./agentOrchestrator";
 import { redisReplicaStateStore, type AgentContextViewAvailabilityRecord, type ReplicaStateStore } from "./replicaStateStore";
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 async function seed(slug: string) {
   const db = getDb();

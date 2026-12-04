@@ -22,9 +22,6 @@ export type Outcome = { kind: "moved" } | { kind: "sign_in_again" } | { kind: "f
 /** Sends the request; "moved" once another phase took over, the scheduled confirmation included. */
 export type Submit = (proof: AccountDeletionProof) => Promise<Outcome>;
 
-/** The failures the existing step-up copy words (a wrong password, a lock); anything else is "couldn't delete". */
-const STEP_UP_FAILURE_CODES = new Set(["password_incorrect", "reauth_locked", "second_factor_locked"]);
-
 /**
  * Every sign-in is gone once the deletion is scheduled: sign out the way Sign
  * Out does. That logout (explicit_user_logout) is also what tells a host shell,
@@ -40,13 +37,14 @@ export function signOutAfterDeletion(): void {
 export function useStepFailure() {
   const { formatMessage } = useIntl();
   const describeStepUp = useFailureCopy();
-  return useCallback((outcome: Outcome | null, answer: "password" | "totp"): { failure: FailureCopy; signInAgain: boolean } => {
+  return useCallback((outcome: Outcome | null, answer: "password" | "totp" | "email_code"): { failure: FailureCopy; signInAgain: boolean } => {
     if (!outcome || outcome.kind === "moved") return { failure: {}, signInAgain: false };
     if (outcome.kind === "sign_in_again") return { failure: {}, signInAgain: true };
-    const code = secondFactorFailureOf(outcome.err).code;
-    if (code === "email_code_invalid") return { failure: { field: formatMessage({ id: "accountDeletion.emailCodeInvalid" }) }, signInAgain: false };
-    if (code && STEP_UP_FAILURE_CODES.has(code)) return { failure: describeStepUp(outcome.err, answer), signInAgain: false };
-    return { failure: { banner: formatMessage({ id: "accountDeletion.failed" }) }, signInAgain: false };
+    const failure = secondFactorFailureOf(outcome.err);
+    // refusal-ok, by status and data: a 400 or 401 is what was typed refused (email_code_invalid,
+    // password_incorrect), `lockedUntil` a lock; both said as every step-up says them.
+    if (failure.lockedUntil || failure.status === 400 || failure.status === 401) return { failure: describeStepUp(outcome.err, answer), signInAgain: false };
+    return { failure: { banner: failure.sentence ?? formatMessage({ id: "accountDeletion.failed" }) }, signInAgain: false };
   }, [describeStepUp, formatMessage]);
 }
 

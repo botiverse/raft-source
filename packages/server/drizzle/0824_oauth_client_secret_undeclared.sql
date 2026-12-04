@@ -1,0 +1,18 @@
+-- Retire oauth_clients.client_secret (#proj-stamp:#177), step 1 of 2: this
+-- release no longer declares the column (so this migration's snapshot no
+-- longer has it), and nothing in it reads or writes it. The column held an
+-- App's client secret as plaintext; every path has written null to it for a
+-- long time and authentication only ever checks client_secret_hash. Production
+-- has no non-null value left (Tenny, 2026-11-27: 213 rows, 0 non-null), so
+-- there is nothing to clear or rotate.
+--
+-- The column stays: the release serving now and the rollback image still
+-- declare it, so they name it in every INSERT and plain SELECT on the table
+-- (docs/operations/aws-ecs-canary-release.md; a DROP COLUMN they reference is
+-- a NO-GO). It is nullable with no default, so this release's INSERTs, which
+-- omit it, still work. A later release drops it, once no serving or rollback
+-- image declares it, with `ALTER TABLE "oauth_clients" DROP COLUMN IF EXISTS
+-- "client_secret"` and `-- schema-snapshot: unchanged`.
+--
+-- No trigger, view or constraint names the column.
+SELECT 1;

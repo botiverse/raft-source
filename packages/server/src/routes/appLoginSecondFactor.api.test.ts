@@ -170,7 +170,7 @@ test("an approver family revoked between approval and exchange passes nothing on
   const before = await families();
 
   const refused = await post(app.baseUrl, "/api/auth/app-login/complete", { code, codeVerifier: verifier });
-  assert.deepEqual(refused, { status: 410, body: { error: "App login code could not be exchanged", code: "code_expired" } });
+  assert.deepEqual(refused, { status: 410, body: { error: "This code has expired. Start again from the app.", code: "code_expired" } });
   assert.deepEqual(await families(), before, "no session was issued");
 });
 

@@ -104,6 +104,8 @@ export const USER_FOREIGN_KEY_CLASSIFICATION = {
   "agent_runtime_approval_cards.user_id": del,
   // Raft voice calls (#14860): the caller's call rows, which hold the call's transcript until it is posted.
   "agent_voice_calls.caller_user_id": del,
+  // Composer voice dictation (#raft-feature-flag:#24): per-user daily permit quota buckets.
+  "voice_dictation_quota_buckets.user_id": del,
   "paid_lifecycle_journeys.user_id": del,
   "appsumo_redemption_claims.user_id": del, // only claims not redeemed: a consumed one is the license's audit
   "user_analytics_ids.user_id": del,
@@ -185,6 +187,17 @@ export const USER_FOREIGN_KEY_CLASSIFICATION = {
   "computer_upgrade_requests.requested_by_user_id": setNull,
   "computers.attached_by_user_id": setNull,
   "computers.revoked_by_user_id": setNull,
+  // #603: whose departure revoked it (the person who attached it); a record only.
+  "computers.revoked_subject_user_id": setNull,
+  // Hand over a Computer (#599 PR B): a designation the person made, was asked
+  // to take, or was the Attached by of goes with them (CASCADE, deleted at
+  // cleanup). The durable record is the audit trail (computer.handover_* and
+  // computer.attacher_changed), not these rows. Who canceled one is only a
+  // pointer on a row that outlives them: SET NULL.
+  "computer_attacher_handovers.from_user_id": del,
+  "computer_attacher_handovers.to_user_id": del,
+  "computer_attacher_handovers.created_by": del,
+  "computer_attacher_handovers.canceled_by_user_id": setNull,
   // Computer owner v1: the person's owned Computers become Public (audited), on every server.
   "daemons.owner_user_id": { ...setNull, action: "clear_computer_ownership" },
   "device_authorizations.approved_by_user_id": setNull,

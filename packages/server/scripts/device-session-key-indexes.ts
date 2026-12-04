@@ -24,7 +24,28 @@ export type DeviceSessionKeyIndexSpec = TaskConversationIndexSpec & {
   requiredColumn?: string;
   /** As PostMigrationIndexSpec.keys: the key list pg_get_indexdef prints, checked after the build. */
   keys?: string;
+  /**
+   * Run on its own (autocommit) right before each build, for a UNIQUE index
+   * whose table may hold rows that violate it: closes them, so the build
+   * cannot fail on them. Idempotent; never run when the index exists and is valid.
+   */
+  beforeCreateSql?: string;
 };
+
+/**
+ * #140: closes all but the newest open upgrade request of each machine row
+ * (`failed`, reason `duplicate_open_request`), the same statement as migration
+ * computer_upgrade_requests_one_open, before the unique index is built.
+ */
+export const CLOSE_DUPLICATE_OPEN_UPGRADE_REQUESTS_SQL = `
+UPDATE "computer_upgrade_requests" AS r
+  SET outcome = 'failed', reason = 'duplicate_open_request', resolved_at = now()
+  FROM (
+    SELECT id, row_number() OVER (PARTITION BY machine_id ORDER BY requested_at DESC, id DESC) AS n
+    FROM "computer_upgrade_requests" WHERE outcome IS NULL
+  ) AS d
+  WHERE r.id = d.id AND d.n > 1 AND r.outcome IS NULL
+`;
 
 export const DEVICE_SESSION_KEY_INDEXES: readonly DeviceSessionKeyIndexSpec[] = [
   {
@@ -752,6 +773,128 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS "idx_oauth_agent_auto_grant_blocks_clien
 CREATE INDEX CONCURRENTLY IF NOT EXISTS "idx_channels_thread_server_name"
   ON "channels" USING btree ("server_id", "name")
   WHERE type = 'thread' AND deleted_at IS NULL
+`,
+  },
+  {
+    // A channel's upload reservations (migration attachment_reservation_intent_channel_indexes):
+    // the online move's mover read the whole table in every batch.
+    name: "idx_attachment_upload_reservations_channel",
+    table: "attachment_upload_reservations",
+    unique: false,
+    columns: ["channel_id"],
+    predicate: null,
+    createSql: `
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "idx_attachment_upload_reservations_channel"
+  ON "attachment_upload_reservations" USING btree ("channel_id")
+`,
+  },
+  {
+    // A channel's transfer intents (migration attachment_reservation_intent_channel_indexes).
+    name: "idx_attachment_transfer_intents_channel",
+    table: "attachment_transfer_intents",
+    unique: false,
+    columns: ["channel_id"],
+    predicate: null,
+    createSql: `
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "idx_attachment_transfer_intents_channel"
+  ON "attachment_transfer_intents" USING btree ("channel_id")
+`,
+  },
+  {
+    // A channel's notified mentions (migration message_mentions_channel_notified_index):
+    // retiring outsiders' mentions when a channel goes private. ~7.3M rows on
+    // production (about 45% of mentions), roughly 330 MB; 0626, a partial
+    // index of the same kind on this table, took 3-4 minutes (Arkbriar 72b09d90).
+    name: "idx_message_mentions_channel_notified",
+    table: "message_mentions",
+    unique: false,
+    columns: ["channel_id", "id"],
+    predicate: "(notified_at IS NOT NULL)",
+    createSql: `
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "idx_message_mentions_channel_notified"
+  ON "message_mentions" USING btree ("channel_id", "id")
+  WHERE notified_at IS NOT NULL
+`,
+  },
+  {
+    // A channel's notified mentions with their target (migration
+    // message_mentions_channel_notified_targets_index): the outsider retirement
+    // tests membership on the index alone. Same ~7.3M rows as the (channel_id, id)
+    // index above, roughly 1.5x its 369 MB.
+    name: "idx_message_mentions_channel_notified_targets",
+    table: "message_mentions",
+    unique: false,
+    columns: ["channel_id", "target_type", "target_id", "id"],
+    predicate: "(notified_at IS NOT NULL)",
+    createSql: `
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "idx_message_mentions_channel_notified_targets"
+  ON "message_mentions" USING btree ("channel_id", "target_type", "target_id", "id")
+  WHERE notified_at IS NOT NULL
+`,
+  },
+  {
+    // A channel's open action cards by root (migration action_card_root_channel):
+    // the conversion freeze's candidates (#wg-rbac:#100). ~7K open of ~30K rows.
+    name: "idx_action_cards_prepared_root_channel",
+    table: "action_cards",
+    unique: false,
+    columns: ["root_channel_id"],
+    predicate: "(state = 'prepared'::text)",
+    createSql: `
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "idx_action_cards_prepared_root_channel"
+  ON "action_cards" USING btree ("root_channel_id")
+  WHERE state = 'prepared'
+`,
+  },
+  {
+    // Open action cards whose root is not known (migration action_card_root_channel):
+    // the freeze reads them by its full conditions. Small once backfilled.
+    name: "idx_action_cards_prepared_unknown_root",
+    table: "action_cards",
+    unique: false,
+    columns: ["id"],
+    requiredColumn: "root_channel_id",
+    predicate: "((state = 'prepared'::text) AND (root_channel_id IS NULL))",
+    createSql: `
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "idx_action_cards_prepared_unknown_root"
+  ON "action_cards" USING btree ("id")
+  WHERE state = 'prepared' AND root_channel_id IS NULL
+`,
+  },
+  {
+    // Card messages by the channel they name (migration action_card_root_channel):
+    // the freeze's channel:add_member candidates. An expression key only, so
+    // `columns` is empty and `keys` holds it. Few rows, but the build reads all
+    // of messages (25 GB on production).
+    name: "idx_messages_action_named_channel",
+    table: "messages",
+    unique: false,
+    columns: [],
+    requiredColumn: "action_metadata",
+    predicate: "(((action_metadata -> 'action'::text) ->> 'channel'::text) IS NOT NULL)",
+    keys: "(((action_metadata -> 'action'::text) ->> 'channel'::text))",
+    createSql: `
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "idx_messages_action_named_channel"
+  ON "messages" USING btree (((action_metadata -> 'action') ->> 'channel'))
+  WHERE ((action_metadata -> 'action') ->> 'channel') IS NOT NULL
+`,
+  },
+  {
+    // #140: at most one open upgrade request per machine row (migration
+    // computer_upgrade_requests_one_open). About 4,600 rows on production.
+    // Open duplicates are closed right before the build (the previous
+    // release's check-then-insert can still race while it runs).
+    name: "idx_computer_upgrade_requests_one_open",
+    table: "computer_upgrade_requests",
+    unique: true,
+    columns: ["machine_id"],
+    requiredColumn: "joined_request_id",
+    predicate: "(outcome IS NULL)",
+    beforeCreateSql: CLOSE_DUPLICATE_OPEN_UPGRADE_REQUESTS_SQL,
+    createSql: `
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS "idx_computer_upgrade_requests_one_open"
+  ON "computer_upgrade_requests" USING btree ("machine_id")
+  WHERE outcome IS NULL
 `,
   },
 ];

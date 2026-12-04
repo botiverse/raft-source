@@ -161,6 +161,20 @@ test("client targets apply before FIFO and exclude requests that do not state a 
   assert.equal((await load({ platform: "android", buildNumber: 11400009, buildType: "play" }))[0].id, global.id);
 });
 
+test("appMinBuilds hold back only old builds of the named App; web, desktop and other Apps still see it", async ({ db }) => {
+  const [user] = await db.insert(users).values({ email: "app-floor@test.invalid", name: "app-floor", displayName: "Floor", passwordHash: "test" }).returning();
+  const [floored, global] = await db.insert(announcements).values([
+    { title: "Floored", pages: [{ body: "F" }], status: "published", startsAt: new Date("2026-01-01"), audience: validateAnnouncementAudience({ type: "all", appMinBuilds: { android: 11500000, ios: 200 } }) },
+    { title: "Global", pages: [{ body: "All" }], status: "published", startsAt: new Date("2026-02-01") },
+  ]).returning();
+  const load = (client?: AnnouncementClient) => listUndismissedForUser(user.id, undefined, undefined, undefined, undefined, client);
+  assert.equal((await load())[0].id, floored.id, "web and desktop are not held back");
+  assert.equal((await load({ platform: "harmonyos", buildNumber: 1 }))[0].id, floored.id, "an App with no floor is not held back");
+  assert.equal((await load({ platform: "android", buildNumber: 11500000 }))[0].id, floored.id, "at the floor");
+  assert.equal((await load({ platform: "android", buildNumber: 11499999 }))[0].id, global.id, "below the floor");
+  assert.equal((await load({ platform: "ios" }))[0].id, global.id, "an App that states no build");
+});
+
 test("devices: desktop-only and mobile-only rows reach only their platforms; absent = both", async ({ db }) => {
   const [user] = await db.insert(users).values({ email: "devices@test.invalid", name: "devices", displayName: "Devices", passwordHash: "test" }).returning();
   const [desktopOnly, mobileOnly, both] = await db.insert(announcements).values([

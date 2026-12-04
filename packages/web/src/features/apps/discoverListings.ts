@@ -30,3 +30,8 @@ export function discoverListingParams(filters: Pick<AppsFilters, "category">, q:
     ...(cursor ? { cursor } : {}),
   };
 }
+
+/** The App a listing's details are open for (its card's `data-app-key`): a Raft App's record id, a connected service's listing id. */
+export function discoverListingAppKey(listing: DiscoverListing): string {
+  return listing.kind === "app" ? listing.app.id : listing.id;
+}

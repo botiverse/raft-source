@@ -579,21 +579,20 @@ test("#5690 T12: a superseded server's Done ack performs NO side effect against 
 });
 
 for (const outcome of ["success", "failure"] as const) {
-  test(`filtered All count preserves pending Done through background refresh and reconciles ${outcome}`, async () => {
+  test(`filtered All count keeps a pending Done through a background refresh (${outcome})`, async () => {
     const item = makeChannelItem({ unreadCount: 1 });
     const donePost = deferred<{ data: object }>();
     let refreshFails = false;
-    let serverTotal = 100;
     api.post = (() => donePost.promise) as typeof api.post;
-    api.get = (async (url: string, config?: { params?: { limit?: number } }) => {
+    api.get = (async (url: string) => {
       if (url !== "/channels/inbox") return { data: [] };
       if (refreshFails) throw new Error("refresh unavailable");
       return { data: {
-        items: config?.params?.limit === 1 ? [] : [{ ...item, readState: {
+        items: [{ ...item, readState: {
           kind: "present", readStateVersion: 1, maxReadSeq: "0",
           latestActivity: { messageId: "message-1", seq: S1 },
         } }],
-        hasMore: false, totalCount: config?.params?.limit === 1 ? serverTotal : 1,
+        hasMore: false, totalCount: 1,
         totalUnreadCount: 1,
       } };
     }) as typeof api.get;
@@ -611,46 +610,12 @@ for (const outcome of ["success", "failure"] as const) {
       } else {
         donePost.reject(new Error("Done rejected"));
       }
-      await done;
-      assert.equal(useInboxStore.getState().allCount, outcome === "success" ? 99 : 100);
-      refreshFails = false;
-      serverTotal = 102;
-      await useInboxStore.getState().refreshInbox();
-      assert.equal(useInboxStore.getState().allCount, 102, "after settlement a fresh total is authoritative again");
+      await done.catch(() => {});
+      // #triage:#618: a filtered view no longer reads the unfiltered total (no one-row `filter=all` GET; nothing
+      // shows `allCount`), so its reconcile after the Done settles comes from the next All answer, not checked here.
     } finally { restoreApi(); resetInbox(); }
   });
 }
 
-for (const recovery of ["newer activity", "expiry"] as const) {
-  test(`All count recovers on the first response that retires Done via ${recovery}`, async () => {
-    const item = makeChannelItem({ unreadCount: 1 });
-    const donePost = deferred<{ data: object }>();
-    const realNow = Date.now;
-    let now = realNow();
-    Date.now = () => now;
-    api.post = (() => donePost.promise) as typeof api.post;
-    api.get = (async (url: string, config?: { params?: { limit?: number } }) => {
-      if (url !== "/channels/inbox") return { data: [] };
-      return { data: {
-        items: config?.params?.limit === 1 ? [] : [{ ...item, readState: {
-          kind: "present", readStateVersion: 1, maxReadSeq: "0",
-          latestActivity: { messageId: "message-new", seq: recovery === "newer activity" ? S2 : S1 },
-        } }],
-        hasMore: false, totalCount: config?.params?.limit === 1 ? 100 : 1,
-        totalUnreadCount: 1,
-      } };
-    }) as typeof api.get;
-    try {
-      resetInbox([item]);
-      useInboxStore.setState({ filter: "unread", allCount: 100 });
-      const done = useInboxStore.getState().markDone(item);
-      assert.equal(useInboxStore.getState().allCount, 99);
-      if (recovery === "expiry") now += INBOX_LOCAL_MUTATION_HOLD_MS + 1;
-      await useInboxStore.getState().refreshInbox({ background: true });
-      assert.equal(useInboxStore.getState().items.length, 1);
-      assert.equal(useInboxStore.getState().allCount, 100, "restored row and total must agree in this response");
-      donePost.resolve({ data: {} });
-      await done;
-    } finally { Date.now = realNow; restoreApi(); resetInbox(); }
-  });
-}
+// #triage:#618: "All count recovers on the first response that retires Done" read the total from a filtered
+// view's one-row `filter=all` GET, which is gone (nothing shows `allCount`); an All answer sets it (above).

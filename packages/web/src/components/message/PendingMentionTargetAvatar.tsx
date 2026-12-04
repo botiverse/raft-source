@@ -1,14 +1,13 @@
 import type { PendingMentionAction } from "../../store/messageStore";
 import AvatarSlot from "../ui/AvatarSlot";
 import { AgentAvatar } from "../agent/PixelAvatar";
-import { pendingMentionTargetLabel } from "./PendingMentionActionStripRow";
 
-function pendingMentionTargetInitial(action: PendingMentionAction): string {
-  const label = pendingMentionTargetLabel(action).replace(/^@/, "").trim();
-  return (label[0] || "?").toUpperCase();
+/** The initial of the name the row shows (its `label`, pendingMentionTargetLabel). */
+function pendingMentionTargetInitial(label: string): string {
+  return (label.replace(/^@/, "").trim()[0] || "?").toUpperCase();
 }
 
-export function PendingMentionTargetAvatar({ action }: { action: PendingMentionAction }) {
+export function PendingMentionTargetAvatar({ action, label }: { action: PendingMentionAction; label: string }) {
   if ((action.targetType === "agent" || action.targetType === "user") && action.targetAvatarUrl) {
     return (
       <span data-testid="pending-mention-target-avatar">
@@ -29,7 +28,7 @@ export function PendingMentionTargetAvatar({ action }: { action: PendingMentionA
       className="absolute left-0 top-0"
       data-testid="pending-mention-target-initial"
     >
-      <AvatarSlot context="compact-list" type="app" appInitials={pendingMentionTargetInitial(action)} />
+      <AvatarSlot context="compact-list" type="app" appInitials={pendingMentionTargetInitial(label)} />
     </span>
   );
 }

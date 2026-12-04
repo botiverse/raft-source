@@ -13,12 +13,12 @@ import { fixturePasswordHash, tokenForHuman } from "../test/integration/credenti
 import { onlineMoveCanonicalForRoot } from "./channelConversionReadScope";
 import {
   cancelChannelConversionJob, ChannelConversionError, getChannelConversionJob, retryChannelConversionJob,
-  runChannelConversionJob, startChannelToJointConversion,
+  runChannelConversionJob, runOnlineMoveJob, startChannelToJointConversion,
 } from "./channelConversionService";
-import { runChannelConversionWorkerPass } from "./channelConversionWorker";
-import { addAgent, addHuman, createChannel, getMessageStorageChannelIdWithExecutor, getOrCreateThread, getOrCreateThreadForChannel } from "./channelService";
+import { addAgent, addHuman, createChannel, getJointThreadProjectionByLocalThread, getMessageStorageChannelIdWithExecutor, getOrCreateThread, getOrCreateThreadForChannel } from "./channelService";
 import { CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY } from "./featureFlagService";
-import { createMessage } from "./messageService";
+import { broadcastAndDeliver, createMessage } from "./messageService";
+import { withChannelDelivery } from "../test/orchestratorStub";
 import {
   __resetSearchServiceDepsForTests, __setSearchServiceDepsForTests, MESSAGE_SEARCH_RECENT_COLLECT_FIRST_TEXT_MATCH_LIMIT,
   searchMessagesForUser,
@@ -26,9 +26,12 @@ import {
 import { createServer as createServerService } from "./serverService";
 import { createTaskConversationsInTransaction, ensureTaskConversation } from "./taskConversationService";
 import { retractDelegatedMessage } from "./assistantSendAsOwnerService";
+import { prepareOnlineMoveThreads, startOnlineMoveWithThreadsPrepared } from "../test/onlineMoveFixture";
 
-// channel_conversion_online_move_v1, step 3: the start prepares everything in
-// its own transaction and leaves the job in `online_move` with no fence, so
+// channel_conversion_online_move_v1, step 3: the start prepares the channel's
+// own pair in its own transaction and leaves the job in
+// `online_prepare_threads` (its threads and task conversations are paired in
+// batches, then `online_move`) with no fence, so
 // the channel keeps taking writes (new root messages in the canonical
 // channel, thread replies in the canonical thread). Lock and timeout
 // behaviour is in channelConversionOnlineMove.realPg.test.ts.
@@ -91,6 +94,15 @@ async function seed(prefix: string, opts: { onlineMove?: boolean } = {}) {
   return { owner, member, server, agent: agent!, channel, parent, thread, reply, task: task!, taskConversationId, taskReply };
 }
 
+/** Runs an online move's mover (no throttle) until it leaves the phases a batch drives: online_moved, or canceled. */
+async function driveOnlineMove(jobId: string) {
+  for (let pass = 0; pass < 50; pass += 1) {
+    const job = await runOnlineMoveJob(jobId, { throttleMs: 0, stopBefore: "switch" });
+    if (!job || job.status !== "running" || (job.phase !== "online_prepare_threads" && job.phase !== "online_move" && job.phase !== "online_cancel")) return job!;
+  }
+  throw new Error("online move did not settle");
+}
+
 async function activeFences(sourceChannelId: string) {
   return getDb().select().from(channelConversionFences).where(and(
     eq(channelConversionFences.sourceChannelId, sourceChannelId), eq(channelConversionFences.status, "active"),
@@ -126,9 +138,15 @@ test("flag off: a start fences the source as before", async ({ app }) => {
   assert.equal(await onlineMoveCanonicalForRoot(getDb(), f.channel.id), null);
 });
 
-test("flag on: the start prepares the canonical channel, threads, task conversations and numbering inline, and admits writers", async ({ app }) => {
+test("flag on: the start prepares the canonical channel and numbering inline and admits writers; online_prepare_threads pairs the threads and task conversations", async ({ app }) => {
   const f = await seed(`online-start-${randomUUID().slice(0, 8)}`);
-  const job = await startChannelToJointConversion({ serverId: f.server.id, sourceChannelId: f.channel.id, createdByUserId: f.owner.id });
+  const started = await startChannelToJointConversion({ serverId: f.server.id, sourceChannelId: f.channel.id, createdByUserId: f.owner.id });
+  assert.equal(started.phase, "online_prepare_threads");
+  assert.equal(started.progress.threadsPrepared, 0);
+  // The start pairs nothing but the channel itself.
+  assert.equal(await canonicalThreadOf(f.parent.id).then((row) => row?.id), f.thread.id, "the start leaves the thread as it is");
+  assert.deepEqual(await getDb().select().from(jointChannelServers).where(inArray(jointChannelServers.localChannelId, [f.thread.id, f.taskConversationId])), []);
+  const job = await prepareOnlineMoveThreads(started.id);
   assert.equal(job.phase, "online_move");
   assert.equal(job.status, "running");
   assert.ok(job.canonicalChannelId && job.jointChannelId);
@@ -167,19 +185,19 @@ test("flag on: the start prepares the canonical channel, threads, task conversat
     `${f.thread.id}>${canonicalThread.id}:host`,
     `${f.taskConversationId}>${task!.conversationChannelId}:host`,
   ]));
-  assert.equal(job.progress.preparedThreads, 1);
-  assert.equal(job.progress.preparedTaskConversations, 1);
+  assert.equal(job.progress.threadsPrepared, 2, "one thread and one task conversation");
+  assert.equal(typeof job.progress.threadsPreparedAt, "string");
   assert.equal(typeof job.progress.onlineMovePreparedAt, "string");
   const ledger = await getDb().select({ phase: channelConversionPhaseLedger.phase, batchKey: channelConversionPhaseLedger.batchKey, sourceCount: channelConversionPhaseLedger.sourceCount })
     .from(channelConversionPhaseLedger).where(eq(channelConversionPhaseLedger.jobId, job.id));
-  assert.deepEqual(ledger.find((row) => row.phase === "online_move" && row.batchKey === "prepared"), { phase: "online_move", batchKey: "prepared", sourceCount: 2 });
+  assert.deepEqual(ledger.find((row) => row.phase === "online_prepare_threads" && row.batchKey === "prepared"), { phase: "online_prepare_threads", batchKey: "prepared", sourceCount: 0 });
+  assert.deepEqual(ledger.find((row) => row.phase === "online_prepare_threads" && row.batchKey === "threads:0"), { phase: "online_prepare_threads", batchKey: "threads:0", sourceCount: 2 });
+  assert.deepEqual(ledger.find((row) => row.phase === "online_prepare_threads" && row.batchKey === "prepared_all"), { phase: "online_prepare_threads", batchKey: "prepared_all", sourceCount: 2 });
   assert.ok(ledger.some((row) => row.phase === "prepare"), "today's prepare phase is recorded");
   assert.ok(ledger.some((row) => row.phase === "prepare_tasks"), "today's prepare_tasks phase is recorded");
 
-  // Nothing runs it until the mover lands; a repeated start answers it; it cannot be retried.
-  await runChannelConversionWorkerPass();
+  // The phase runner leaves it to the mover; a repeated start answers it; it cannot be retried.
   assert.equal((await runChannelConversionJob(job.id)).phase, "online_move");
-  assert.equal((await getChannelConversionJob(job.id))!.updatedAt.getTime(), job.updatedAt.getTime(), "the worker leaves it alone");
   assert.equal((await startChannelToJointConversion({ serverId: f.server.id, sourceChannelId: f.channel.id, createdByUserId: f.owner.id })).id, job.id);
   await assert.rejects(retryChannelConversionJob(job.id), (error: unknown) => error instanceof ChannelConversionError && error.code === "channel_conversion_retry_not_allowed");
 
@@ -199,9 +217,64 @@ test("flag on: the start prepares the canonical channel, threads, task conversat
   assert.ok(newTask.taskNumber > 7, `numbered past the source's 7, got ${newTask.taskNumber}`);
 });
 
+// The start gives the source's threads and task conversations their
+// joint_channel_servers rows while their parents (messages, tasks) are still
+// in the source. The send path's refusal of a Joint face without a resolved
+// projection (messageService.broadcastAndDeliver) must not catch them: their
+// projection resolves through the online move's route at every step.
+test("flag on: sends into the source's thread and task conversation land in canonical at every step of the move, the switch and a cancel", async ({ app }) => {
+  const orchestrator = withChannelDelivery({ deliverMessage: async () => undefined }) as any;
+  const sendAs = (owner: { id: string; name: string }, channelId: string, content: string) =>
+    broadcastAndDeliver(app.io, orchestrator, { channelId, senderType: "user", senderId: owner.id, senderName: owner.name, content });
+  const expectLands = async (f: Awaited<ReturnType<typeof seed>>, step: string, threadTarget: string, taskTarget: string) => {
+    for (const [kind, localId, canonicalId] of [["thread", f.thread.id, threadTarget], ["task conversation", f.taskConversationId, taskTarget]] as const) {
+      const sent = await sendAs(f.owner, localId, `${kind} reply, ${step}`);
+      assert.equal(await channelOf(sent.id), canonicalId, `${step}: the ${kind} reply lands in ${canonicalId === localId ? "the local conversation" : "canonical"}`);
+    }
+  };
+
+  const f = await seed(`online-face-send-${randomUUID().slice(0, 8)}`);
+  const started = await startChannelToJointConversion({ serverId: f.server.id, sourceChannelId: f.channel.id, createdByUserId: f.owner.id });
+  assert.equal(started.phase, "online_prepare_threads");
+  // Not paired yet: the local conversations take the reply (moved later).
+  await expectLands(f, "before their pair", f.thread.id, f.taskConversationId);
+  const job = await prepareOnlineMoveThreads(started.id);
+  const canonicalThread = (await canonicalThreadOf(f.parent.id))!;
+  const [task] = await getDb().select().from(tasks).where(eq(tasks.id, f.task.id));
+  const canonicalTaskConversation = task!.conversationChannelId!;
+  assert.equal(await channelOf(f.parent.id), f.channel.id, "the parent has not moved");
+  assert.equal(task!.channelId, f.channel.id, "the task has not moved");
+  assert.equal((await getJointThreadProjectionByLocalThread(f.thread.id))?.canonicalThreadChannelId, canonicalThread.id);
+  assert.equal((await getJointThreadProjectionByLocalThread(f.taskConversationId))?.canonicalThreadChannelId, canonicalTaskConversation);
+  await expectLands(f, "before anything moved", canonicalThread.id, canonicalTaskConversation);
+
+  await runOnlineMoveJob(job.id, { throttleMs: 0, maxBatches: 1, stopBefore: "switch" });
+  await expectLands(f, "after one batch", canonicalThread.id, canonicalTaskConversation);
+  assert.equal((await driveOnlineMove(job.id)).phase, "online_moved");
+  assert.equal(await channelOf(f.parent.id), job.canonicalChannelId, "the parent moved");
+  await expectLands(f, "moved, before the switch", canonicalThread.id, canonicalTaskConversation);
+  const switched = await runOnlineMoveJob(job.id, { throttleMs: 0 });
+  assert.equal(switched?.state, "succeeded", `${switched?.status}/${switched?.phase}`);
+  await expectLands(f, "after the switch", canonicalThread.id, canonicalTaskConversation);
+
+  // A cancel: still canonical while the mover turns back; the local
+  // conversations once it finished (their joint rows are gone).
+  const g = await seed(`online-face-cancel-${randomUUID().slice(0, 8)}`);
+  const gJob = await startOnlineMoveWithThreadsPrepared({ serverId: g.server.id, sourceChannelId: g.channel.id, createdByUserId: g.owner.id });
+  const gThread = (await canonicalThreadOf(g.parent.id))!;
+  const [gTask] = await getDb().select().from(tasks).where(eq(tasks.id, g.task.id));
+  await runOnlineMoveJob(gJob.id, { throttleMs: 0, maxBatches: 1, stopBefore: "switch" });
+  assert.equal((await cancelChannelConversionJob(gJob.id)).phase, "online_cancel");
+  await expectLands(g, "cancel started", gThread.id, gTask!.conversationChannelId!);
+  await runOnlineMoveJob(gJob.id, { throttleMs: 0, maxBatches: 1, stopBefore: "switch" });
+  await expectLands(g, "cancel, one batch back", gThread.id, gTask!.conversationChannelId!);
+  assert.equal((await driveOnlineMove(gJob.id)).status, "canceled");
+  await expectLands(g, "canceled", g.thread.id, g.taskConversationId);
+});
+
 test("flag on: cancel of an online move undoes the prepared threads, task conversations and numbering and returns the route to the source", async ({ app }) => {
   const f = await seed(`online-cancel-${randomUUID().slice(0, 8)}`);
-  const job = await startChannelToJointConversion({ serverId: f.server.id, sourceChannelId: f.channel.id, createdByUserId: f.owner.id });
+  const job = await startOnlineMoveWithThreadsPrepared({ serverId: f.server.id, sourceChannelId: f.channel.id, createdByUserId: f.owner.id });
   const canonicalId = job.canonicalChannelId!;
   const canonicalThread = (await canonicalThreadOf(f.parent.id))!;
   const token = await tokenForHuman(f.owner.email);
@@ -210,9 +283,12 @@ test("flag on: cancel of an online move undoes the prepared threads, task conver
   const taskSend = await send(app.baseUrl, token, f.server.id, { channelId: f.channel.id, content: "task during the move", asTask: true });
   const [newTask] = await getDb().select().from(tasks).where(or(eq(tasks.sourceMessageId, taskSend.id), eq(tasks.messageId, taskSend.id)));
 
-  const canceled = await cancelChannelConversionJob(job.id);
+  const turned = await cancelChannelConversionJob(job.id);
+  assert.equal(turned.phase, "online_cancel", "a cancel turns the mover around; the route stays canonical");
+  assert.equal(await onlineMoveCanonicalForRoot(getDb(), f.channel.id), job.canonicalChannelId);
+  const canceled = await driveOnlineMove(job.id);
   assert.equal(canceled.status, "canceled");
-  assert.equal(canceled.phase, "done", "the job left online_move in the cancel's transaction");
+  assert.equal(canceled.phase, "done", "the job left the online phases in the cancel's final transaction");
   assert.equal(await onlineMoveCanonicalForRoot(getDb(), f.channel.id), null);
   assert.equal(await getMessageStorageChannelIdWithExecutor(getDb(), f.channel.id), f.channel.id, "the route is the source again");
 
@@ -347,6 +423,7 @@ test("flag on: a thread started during the move, on a new or an old message, is 
   assert.equal(threadsOnParent.length, 2, "one canonical thread per parent, no stray plain thread");
 
   await cancelChannelConversionJob(job.id);
+  assert.equal((await driveOnlineMove(job.id)).status, "canceled");
   for (const [label, parentId] of [["new", newMessage.id], ["old", oldMessage.id]] as const) {
     const { localId, canonicalId, replyId } = opened.get(label)!;
     const [local] = await getDb().select().from(channels).where(eq(channels.id, localId));
@@ -394,6 +471,7 @@ test("flag on: a task conversation started during the move (an old task's, a new
   }
 
   await cancelChannelConversionJob(job.id);
+  assert.equal((await driveOnlineMove(job.id)).status, "canceled");
   for (const [label, task] of [["old", oldTask!], ["new", newTask!]] as const) {
     const { localId, canonicalId, replyId } = started.get(label)!;
     const [taskRow] = await getDb().select().from(tasks).where(eq(tasks.id, task.id));
@@ -412,7 +490,7 @@ test("flag on: send-as-task during the move is still refused to a non-member of 
   await getDb().insert(serverMembers).values({ serverId: f.server.id, userId: outsider.id, role: "member" });
   await getDb().update(channels).set({ type: "private" }).where(eq(channels.id, f.channel.id));
   const job = await startChannelToJointConversion({ serverId: f.server.id, sourceChannelId: f.channel.id, createdByUserId: f.owner.id });
-  assert.equal(job.phase, "online_move");
+  assert.equal(job.phase, "online_prepare_threads");
   const tasksBefore = await getDb().select({ id: tasks.id }).from(tasks).where(inArray(tasks.channelId, [f.channel.id, job.canonicalChannelId!]));
   const res = await fetch(`${app.baseUrl}/api/messages`, {
     method: "POST",

@@ -182,7 +182,7 @@ test("a provider quota reading from the daemon's ProviderQuotaState reaches the 
   const providerQuota = new ProviderQuotaState({ now: () => Date.now(), recordEvent: () => {} });
   const { runtime, delivered } = productionRuntime({ memoryBytes: 1, providerQuota });
   try {
-    // What Claude's rate_limit_event records for the agent (AgentProcessManager.providerQuota.observe).
+    // What Claude's rate_limit_event records for the agent (ProviderLimitLedgerService.providerQuota.observe).
     providerQuota.observe("owner-a", "claude", { status: "allowed_warning", utilization: 0.95, rateLimitType: "five_hour" });
     // A readiness update makes the cleaner evaluate urgent signals at once.
     runtime.noteMigrationReadiness("owner-a", undefined);

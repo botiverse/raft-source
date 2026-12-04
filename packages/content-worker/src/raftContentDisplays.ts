@@ -9,7 +9,7 @@
  * the same `sandbox` (P099). No popups, no top navigation: links go to the
  * host through `openLink`, which Raft opens in a new tab with `noopener`.
  *
- * Porthole 0.17.2 (0.12 from Tenny, 2026-10-26), for `comments` (P090, P108,
+ * Porthole 0.22.0 (0.12 from Tenny, 2026-10-26), for `comments` (P090, P108,
  * P109: `comments.open(anchor, { draft })` opens Raft's composer at the page's
  * anchor; the page never reads or posts a comment) and the comment mode's
  * annotations (P112, P115-P117; P118 is the web's React binding only; 0.14.3's
@@ -34,7 +34,11 @@
  * annotations': a comment's highlight and marker ride the document's scroll, moved by a scroll
  * timeline in the shell's layer, where they trailed the text until the scroll event was heard;
  * 0.16.0's P149: no proof of a click is asked of a page's calls but `copyText`'s, and nested
- * pages and the focus guard are removed, so the nested notes above are history).
+ * pages and the focus guard are removed, so the nested notes above are history; 0.20.0's P157:
+ * real frame `press` on capture `pointerdown` and unhandled `escape` on next-task `keydown`, both
+ * host hints per THREAT_MODEL §6; 0.21.0's P158: host-controlled `touchSelection` (`porthole/touch-selection`)
+ * guard inside coarse-pointer framed documents, keeping inputs and contenteditable selectable; 0.22.0's
+ * P159: zero-lag annotation scrolling via CSS Custom Highlight API + document-coordinate marker layer).
  * The shell is this Worker's, so its
  * `@botiverse/porthole` upgrades first and Raft's web (packages/web), which
  * mounts these frames, follows; the web is never ahead

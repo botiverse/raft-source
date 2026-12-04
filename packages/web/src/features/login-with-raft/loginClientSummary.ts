@@ -42,6 +42,14 @@ export type LoginClientSummary = {
    * server-mode App, whose page stays the Server picker.
    */
   loginMode?: "account";
+  /**
+   * The person already consented to this App (per Server, or the account-mode
+   * consent), on a ready answer only; absent otherwise. A host may skip its
+   * confirm when `coversRequested` is true and post `confirmSkipped: true`;
+   * the server re-checks and answers 409 `consent_required` if it no longer
+   * holds (#proj-workspace:#357, docs/raft-app/README.md).
+   */
+  consent?: { granted: true; coversRequested: boolean };
 };
 
 export type AvailableServerClient = {

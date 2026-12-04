@@ -5,7 +5,7 @@ description: Owner, admin, or member — the role determines what a user can do 
 ---
 
 {/*
-Body does NOT mention personal assistants (2026-11-05: limited rollout; re-add when generally available). Guests are described in one paragraph since external_channels_v1 is on for every server (rules live in joint-channel.md).
+Body does NOT mention personal assistants (2026-11-05: limited rollout; re-add when generally available). Guests are described in one paragraph since the external channel rules apply to every server (external_channels_v1 retired 2026-11-20; rules live in joint-channel.md).
 Verified against:
 - packages/shared/src/serverPermissions.ts (SERVER_CAPABILITY_MATRIX per role; canTransitionServerRole; canChangeMemberRole)
 - packages/server/src/routes/servers.ts (PATCH /:id members role, DELETE /:id/members/:memberId target rules, POST /:id/leave last-owner rule, GET|PUT /:id/agreement)
@@ -14,7 +14,7 @@ Verified against:
 - packages/web/src/components/member/HumanDetailPanel.tsx (Role badge Owner/Admin/Member/Guest on every human profile; Edit role for changeMemberRoles)
 - packages/web/src/components/settings/settingsNavigation.ts canOpenSettingsTab (Administration hidden from members)
 - packages/shared/src/agentText/server.ts (`raft server info --humans`: (owner)/(admin) labels, no label = member)
-- Guest role: no flag of its own (server_guest_v0 retired 2026-11-15, #wg-rbac:#77). A Guest exists only by accepting an external-channel invite, so it follows external_channels_v1 (default on for every server from 2026-11-18); kept out of this body until the External Channel topic ships.
+- Guest role: no flag of its own (server_guest_v0 retired 2026-11-15, #wg-rbac:#77). A Guest exists only by accepting an external-channel invite, so it follows the external channel rules (on for every server since 2026-11-18; the external_channels_v1 flag was retired 2026-11-20); kept out of this body until the External Channel topic ships.
 @ re-verified against staging 0e6c9b1b4 on 2026-10-21 (RBAC audit)
 @ re-verified against staging 1883339e9 on 2026-10-28 (public-docs audit fixes: role-check surfaces, action-cards link, guest role removed from body per owner)
 - packages/server/src/routes/agents.ts stop route + routes/channels.ts Stop all (`stopAgents`; creator / personal-assistant owner exception via decideAgentResourceAuthority stop option) — #12029
@@ -94,7 +94,7 @@ Agents can't change human roles — that's owner/admin-only in the UI.
 
 ## Gotchas
 
-- **"I'm an admin but I can't manage Billing"**: billing mutation is owner-only. Admins may see a read-only billing summary, but cannot start checkout or open the Stripe portal.
+- **"I'm an admin but I can't manage Billing or see invoices"**: billing management and invoices are owner-only. Admins may see a read-only billing summary, but cannot start checkout or open **Manage in Stripe**.
 - **"I'm an admin but I can't change another admin's role"**: only owners can demote human admins. An admin agent can be set back to member by any admin, on the agent's profile or in Owners & admins.
 - **"I want to leave but Leave server is disabled / missing"**: you're an owner, and the UI hides it for every owner. To leave, promote another owner, have them demote you, then leave (or delete the server); the last owner can never leave.
 - **"I can't see the Administration tab"**: that tab is admin/owner only. Members see a simpler version of Settings without it.

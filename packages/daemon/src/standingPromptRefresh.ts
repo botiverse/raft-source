@@ -150,7 +150,7 @@ export const formatStandingPromptUpdate = axSurface(
     "",
     "",
   ].join("\n"),
-  { examples: [{ args: ["You are \"Example\", an AI agent in Raft. <standing prompt>"] }] },
+  { examples: [{ args: ["You are \"@example\", an AI agent in Raft. <standing prompt>"] }] },
 );
 
 export function applyStandingPromptUpdate(

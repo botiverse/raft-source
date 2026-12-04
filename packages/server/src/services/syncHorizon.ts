@@ -43,6 +43,7 @@
 
 import { sql, type SQL } from "drizzle-orm";
 import { getDb } from "../db/index";
+import { serializeErrorForLog } from "../tracing/safeErrorLog";
 import { UUID_RE } from "../lib/messageId";
 
 /** The most late rows one sync read returns; above it the read signals a reset. */
@@ -75,6 +76,12 @@ export function parseSyncHeldIds(value: unknown): string[] | null {
 
 /** HTTP response header carrying the horizon (decimal xid8). */
 export const SYNC_HORIZON_HEADER = "X-Sync-Horizon";
+/**
+ * HTTP response header carrying the seq the latest page's horizon goes with
+ * (decimal; readSyncStart `seq`): a client whose first history read this is
+ * starts its first catch-up at (this seq, that horizon).
+ */
+export const SYNC_SEQ_HEADER = "X-Sync-Seq";
 /** HTTP response header set to "1" when the late rows exceeded the cap and were dropped. */
 export const SYNC_HORIZON_RESET_HEADER = "X-Sync-Horizon-Reset";
 
@@ -132,6 +139,82 @@ export async function readSyncHorizon(): Promise<SyncHorizonSnapshot> {
   const row = result.rows[0] as { horizon?: unknown; xmax?: unknown } | undefined;
   const horizon = syncHorizonFromDatabase(row?.horizon);
   return { horizon, snapshotXidSpan: snapshotXidSpan(horizon, row?.xmax) };
+}
+
+export type SyncStartSnapshot = SyncHorizonSnapshot & {
+  /**
+   * The last value handed out by messages.seq's sequence, read in the same
+   * statement just after the horizon was taken; null when it is not known
+   * (none handed out yet, no privilege to read it, a value that does not
+   * parse, or the statement failed). With the horizon H it is a start
+   * position (S, H) for a client that already holds what it needs of the rows
+   * committed before H (a fresh page load: its open channel's latest page was
+   * read after H):
+   *   - a row with seq > S was allocated after this statement, so after H: the
+   *     page arm (seq > S) returns it once its transaction finishes;
+   *   - a row with seq <= S whose transaction had not finished at H has
+   *     insert_xid >= H (every xid below H had finished, and a transaction
+   *     that had none yet gets a later one): the late arm (seq <= S,
+   *     insert_xid >= H) returns it;
+   *   - a row with seq <= S and insert_xid < H (or NULL) had committed before
+   *     H, so a later read of its channel sees it. Other channels' rows of
+   *     that kind are exactly the old messages the catch-up must not replay.
+   * The argument holds for any S. messages_seq_seq has no CACHE clause
+   * (CACHE 1), so its last value is the newest seq handed out, and the first
+   * catch-up replays nothing committed before H; with a larger cache, values
+   * another session holds could still be handed out at or below S, which the
+   * late arm covers the same way. messages.seq is one bigserial for all
+   * servers, and a client's lastSeq is compared with seqs of every channel it
+   * receives (joint channels' rows included, whose server_id is another
+   * server's), so a global value is the scope that matches: a per-server
+   * max(seq) would be smaller (more replay) and needs a scan on joint rows.
+   */
+  seq: number | null;
+};
+
+/**
+ * The latest page's starting horizon and, in the same statement, the seq it
+ * goes with (SyncStartSnapshot.seq). The seq is an optimization: reading it
+ * never fails the horizon. pg_sequence_last_value needs SELECT or USAGE on
+ * the sequence (nextval alone can run on UPDATE), so it is evaluated only
+ * under has_sequence_privilege; a statement that fails anyway falls back to
+ * the horizon alone. Primary only (see readSyncHorizon).
+ *
+ * Load-bearing outside this file (Tenny, #triage:#553): a fresh page starts
+ * its resume at (S, H), so a row with seq <= S that committed before H is
+ * never replayed. That is safe only while both of these hold; moving either
+ * read breaks it:
+ * 1. The latest page itself is read from the PRIMARY after this statement
+ *    (routes/messages.ts -> messageService.listMessagesWithCoverage uses
+ *    getDb), so the open channel's rows committed before H are in the page.
+ *    Moving that read to a replica could miss them.
+ * 2. Unread counts and the inbox are loaded at `rooms:joined` (web
+ *    socketBridge.ts), not at boot, so other channels' rows committed before
+ *    H are counted by that later read, not by the resume. Moving those loads
+ *    to boot (before the page's snapshot) would drop them from both.
+ */
+export async function readSyncStart(): Promise<SyncStartSnapshot> {
+  try {
+    const result = await getDb().execute(sql`
+      SELECT pg_snapshot_xmin(s.snap)::text AS "horizon", pg_snapshot_xmax(s.snap)::text AS "xmax",
+        CASE WHEN q.seq IS NOT NULL AND has_sequence_privilege(q.seq, 'SELECT,USAGE')
+          THEN pg_sequence_last_value(q.seq)::text END AS "seq"
+      FROM (SELECT pg_current_snapshot() AS snap) s,
+        (SELECT pg_get_serial_sequence('messages', 'seq')::regclass AS seq) q
+    `);
+    const row = result.rows[0] as { horizon?: unknown; xmax?: unknown; seq?: unknown } | undefined;
+    const horizon = syncHorizonFromDatabase(row?.horizon);
+    return { horizon, seq: syncSeqFromDatabase(row?.seq), snapshotXidSpan: snapshotXidSpan(horizon, row?.xmax) };
+  } catch (err) {
+    console.warn("[syncHorizon] sync start seq unavailable:", serializeErrorForLog(err));
+    return { ...(await readSyncHorizon()), seq: null };
+  }
+}
+
+/** The producing adapter for SyncStartSnapshot.seq: a positive safe integer PostgreSQL printed, else null. */
+export function syncSeqFromDatabase(value: unknown): number | null {
+  const seq = typeof value === "string" && DECIMAL_RE.test(value) ? Number(value) : NaN;
+  return Number.isSafeInteger(seq) && seq > 0 ? seq : null;
 }
 
 /**

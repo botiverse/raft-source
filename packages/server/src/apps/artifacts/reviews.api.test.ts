@@ -257,6 +257,38 @@ test("a draft at an element keeps its section (Porthole P152), cleaned as a comm
   assert.deepEqual(rows.map((row) => row.anchor), [kept, annotation()]);
 });
 
+test("a draft keeps where in the page its writer was (Porthole P155 `place`, its page as a file of the version), through an edit and into the posted review; malformed parts left out; a reply draft takes its thread's when posted", async ({ app, seed }) => {
+  const world = await seedWorld(seed, app);
+  const element = { type: "annotation", data: { kind: "element", label: "h2 Plans", selectors: [{ type: "CssSelector", value: "#plans" }] } };
+  const atElement = await draft(app, world, world.who.reader, input([text("too many tiers")], { target: { scope: "file", path: "a.html", anchor: element }, place: { page: "./a.html", hash: "#plans", scroll: { x: 0, y: 120 } } }));
+  assert.equal(atElement.status, 201, JSON.stringify(atElement.body));
+  assert.deepEqual(atElement.body.draft.place, { page: "a.html", hash: "#plans" });
+  const onWhole = await draft(app, world, world.who.reader, input([text("reads well")], { target: { scope: "artifact" }, place: { page: "./b.html", hash: "not a hash" } }));
+  assert.equal(onWhole.status, 201, JSON.stringify(onWhole.body));
+  assert.deepEqual(onWhole.body.draft.place, { page: "b.html" });
+  const without = await draft(app, world, world.who.reader, input([text("no place")], { place: "./a.html" }));
+  assert.equal(without.status, 201, JSON.stringify(without.body));
+  assert.equal(without.body.draft.place, undefined);
+  const listed = await web(app, "GET", artifactWebPaths.reviewDrafts(world.site), world.who.reader);
+  assert.deepEqual(listed.body.drafts.map((d: { place?: unknown }) => d.place), [{ page: "a.html", hash: "#plans" }, { page: "b.html" }, undefined]);
+  const edited = await web(app, "PATCH", artifactWebPaths.reviewDraft(world.site, atElement.body.draft.id), world.who.reader, { body: [text("two tiers?")] });
+  assert.equal(edited.status, 200, JSON.stringify(edited.body));
+  assert.deepEqual(edited.body.draft.place, { page: "a.html", hash: "#plans" });
+  const res = await submit(app, world, world.who.reader);
+  assert.equal(res.status, 201, JSON.stringify(res.body));
+  assert.deepEqual(res.body.comments.map((comment: { place?: unknown }) => comment.place), [{ page: "a.html", hash: "#plans" }, { page: "b.html" }, undefined]);
+  const rows = (await commentsOf(world.site)).sort((a, b) => a.position - b.position);
+  assert.deepEqual(rows.map((row) => row.place), [{ page: "a.html", hash: "#plans" }, { page: "b.html" }, null]);
+
+  // A reply draft keeps none of its own: posted, it has its thread's.
+  const reply = await draft(app, world, world.who.reader, input([text("+1")], { target: { scope: "artifact" }, replyTo: rows[0]!.id, place: { page: "./c.html" } }));
+  assert.equal(reply.status, 201, JSON.stringify(reply.body));
+  assert.equal(reply.body.draft.place, undefined);
+  const replied = await submit(app, world, world.who.reader);
+  assert.equal(replied.status, 201, JSON.stringify(replied.body));
+  assert.deepEqual(replied.body.comments[0].place, { page: "a.html", hash: "#plans" });
+});
+
 // ---- submitting from the web ---------------------------------------------------------
 
 test("submit: every draft becomes a comment in order, the summary last on the whole Artifact, the drafts go; one event and one notice per recipient; the same clientKey answers it again", async ({ app, seed }) => {
@@ -778,4 +810,67 @@ test("agent review with an idempotencyKey: the same request again answers the sa
   await agentCall(app, "GET", `/artifacts/${world.site}`, world.keys.c);
   assert.equal((await agentReview(app, world.keys.c, world.site, request)).status, 201);
   assert.equal((await reviewsOf(world.site)).length, 2);
+});
+
+test("sending one draft on its own (#421): posts only that draft as a single comment (one comment event and notice, no review row), keeps remaining drafts, refuses repeats/other authors with 404 DRAFT_NOT_FOUND, answers 422 rejected when stale, and re-checks live visibility", async ({ app, seed }) => {
+  const world = await seedWorld(seed, app);
+  const root = await web(app, "POST", artifactWebPaths.comments(world.site), world.who.owner, input([text("parent comment")], { replyTo: null }));
+  assert.equal(root.status, 201, JSON.stringify(root.body));
+  world.delivered.length = 0;
+
+  const d1Res = await draft(app, world, world.who.reader, input(
+    [text("ship this "), mention(world.agentB, "agent")],
+    { target: { scope: "file", path: "a.html", anchor: { type: "lines", data: { start: 1, end: 2 } } }, place: { page: "./a.html", hash: "#top" } },
+  ));
+  assert.equal(d1Res.status, 201, JSON.stringify(d1Res.body));
+  const d1 = d1Res.body.draft;
+
+  const d2Res = await draft(app, world, world.who.reader, input(
+    [text("reply kept for later")],
+    { target: { scope: "artifact" }, replyTo: root.body.comment.id },
+  ));
+  assert.equal(d2Res.status, 201, JSON.stringify(d2Res.body));
+  const d2 = d2Res.body.draft;
+
+  // Another member cannot send the reader's draft; an outsider cannot see the Artifact.
+  const otherTry = await web(app, "POST", artifactWebPaths.reviewDraftSend(world.site, d1.id), world.who.owner);
+  assert.deepEqual([otherTry.status, otherTry.body.code], [404, "DRAFT_NOT_FOUND"]);
+  const outTry = await web(app, "POST", artifactWebPaths.reviewDraftSend(world.site, d1.id), world.who.outsider);
+  assert.deepEqual([outTry.status, outTry.body.code], [404, "NOT_VISIBLE"]);
+
+  // Send only d1: 201 single comment (no reviewId), d2 stays in reviewDrafts, 1 comment event (beyond root's) and 0 review events/rows.
+  const sent = await web(app, "POST", artifactWebPaths.reviewDraftSend(world.site, d1.id), world.who.reader);
+  assert.equal(sent.status, 201, JSON.stringify(sent.body));
+  assert.equal(sent.body.status, "ok");
+  assert.equal(sent.body.comment.reviewId, undefined);
+  assert.deepEqual(sent.body.comment.target, { scope: "file", path: "a.html", anchor: { type: "lines", data: { start: 1, end: 2 } } });
+  assert.deepEqual(sent.body.comment.place, { page: "a.html", hash: "#top" });
+  assert.equal(sent.body.comment.body[1].actor.id, world.agentB.id);
+
+  const remaining = await web(app, "GET", artifactWebPaths.reviewDrafts(world.site), world.who.reader);
+  assert.equal(remaining.status, 200);
+  assert.deepEqual(remaining.body.drafts.map((entry: { id: string }) => entry.id), [d2.id]);
+  assert.equal((await reviewsOf(world.site)).length, 0, "single draft send writes no review row");
+  assert.equal((await eventsOf(world.site, "review")).length, 0, "single draft send writes no review event");
+  assert.equal((await eventsOf(world.site, "comment")).length, 2, "root comment + this single draft comment");
+  assert.deepEqual(noticesTo(world, world.agentB.id).map((notice) => notice.reason), ["mentioned"]);
+  assert.deepEqual(noticesTo(world, world.agentA.id).map((notice) => notice.reason), ["subscribed"]);
+
+  // Repeating send on an already-sent draft returns 404 DRAFT_NOT_FOUND and never duplicates the comment.
+  const repeat = await web(app, "POST", artifactWebPaths.reviewDraftSend(world.site, d1.id), world.who.reader);
+  assert.deepEqual([repeat.status, repeat.body.code], [404, "DRAFT_NOT_FOUND"]);
+  assert.equal((await commentsOf(world.site)).length, 2);
+
+  // If the parent comment of d2 is deleted before sending d2, send answers 422 rejected naming d2 and keeps d2.
+  const delRoot = await web(app, "DELETE", artifactWebPaths.comment(world.site, root.body.comment.id), world.who.owner);
+  assert.equal(delRoot.status, 204);
+  const stale = await web(app, "POST", artifactWebPaths.reviewDraftSend(world.site, d2.id), world.who.reader);
+  assert.equal(stale.status, 422, JSON.stringify(stale.body));
+  assert.deepEqual([stale.body.status, stale.body.draftId, stale.body.code], ["rejected", d2.id, "COMMENT_NOT_FOUND"]);
+  assert.equal((await draftsOf(world.site)).length, 1, "rejected draft stays saved");
+
+  // Losing access to #priv refuses send with 404 NOT_VISIBLE.
+  await removeHuman(world.priv.id, world.reader.id, { self: true });
+  const lost = await web(app, "POST", artifactWebPaths.reviewDraftSend(world.site, d2.id), world.who.reader);
+  assert.deepEqual([lost.status, lost.body.code], [404, "NOT_VISIBLE"]);
 });

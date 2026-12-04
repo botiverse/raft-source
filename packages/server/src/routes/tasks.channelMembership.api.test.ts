@@ -10,7 +10,6 @@ import { createMessage } from "../services/messageService";
 import { createServer } from "../services/serverService";
 import * as taskService from "../services/taskService";
 import { ensureTaskConversation } from "../services/taskConversationService";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -76,12 +75,21 @@ test("public channel tasks are readable but immutable for server humans who have
   });
   assert.equal(createRes.status, 403, `expected create 403, got ${createRes.status}`);
 
+  // The retired convert route still checks write access before its task v2
+  // refusal: a reader is refused as a reader, a member is told to create.
   const convertRes = await fetch(`${app.baseUrl}/api/tasks/convert-message`, {
     method: "POST",
     headers,
     body: JSON.stringify({ messageId: message.id }),
   });
   assert.equal(convertRes.status, 403, `expected convert 403, got ${convertRes.status}`);
+  const ownerConvert = await fetch(`${app.baseUrl}/api/tasks/convert-message`, {
+    method: "POST",
+    headers: authHeaders(await tokenForHuman(owner.email), server.id),
+    body: JSON.stringify({ messageId: message.id }),
+  });
+  assert.equal(ownerConvert.status, 409, `expected member convert 409, got ${ownerConvert.status}`);
+  assert.equal(((await ownerConvert.json()) as { code?: string }).code, "task_v2_use_create");
 });
 
 test("private channel tasks are not readable by server humans outside the channel", async ({ app }) => {
@@ -145,7 +153,6 @@ test("create and convert answer a private channel, its thread or task conversati
     { serverId: server.id, userId: member.id, role: "member" },
     { serverId: server.id, userId: outsider.id, role: "member" },
   ]).onConflictDoNothing();
-  await enableTaskV2ConversationsForServer(server.id);
   const channel = await createChannel(server.id, "hidden-create", undefined, "private");
   await addHuman(channel.id, owner.id);
   await addHuman(channel.id, member.id);
@@ -178,6 +185,7 @@ test("create and convert answer a private channel, its thread or task conversati
   assert.equal((await create(thread.id, memberHeaders)).status, 409);
   assert.equal((await create(conversation.canonicalChannelId, memberHeaders)).status, 409);
 
+  // The retired convert route checks access before its task v2 refusal.
   const missingConvert = await answer(await convert(randomUUID()));
   assert.equal(missingConvert.status, 404);
   assert.deepEqual(await answer(await convert(message.id)), missingConvert, "convert of a hidden message answers like a missing one");
@@ -185,6 +193,9 @@ test("create and convert answer a private channel, its thread or task conversati
   assert.deepEqual(await answer(await convert(conversationMessage.id)), missingConvert, "convert of a message in a hidden task conversation answers like a missing one");
   // A member who can read it gets the thread refusal, not a 500.
   assert.equal((await convert(conversationMessage.id, memberHeaders)).status, 409);
+  const memberConvert = await convert(message.id, memberHeaders);
+  assert.equal(memberConvert.status, 409);
+  assert.equal(((await memberConvert.json()) as { code?: string }).code, "task_v2_use_create", "a member who can read it is told to create instead");
 
   assert.equal((await taskService.listTasks(channel.id)).length, 1, "nothing was created");
 });

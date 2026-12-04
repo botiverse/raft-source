@@ -20,13 +20,15 @@ import { fitBrowserHead, GRIP_ROOM } from "./browserHeadFit";
 import { browserOf, browserTabLabel, useBrowserTabsStore } from "./browserTabsStore";
 import { hasBrowserFind } from "./browserViews";
 import { DesktopBrowserView } from "./DesktopBrowserView";
+import { useNewTabApps, useNewTabRecent } from "./newTabData";
+import { NewTabPage } from "./NewTabPage";
 import { ArtifactSwitchChip } from "./SwitchChip";
 
 const GRIP_ROOM_STYLE = { minWidth: GRIP_ROOM };
 
 /**
- * The built-in browser beside the conversation (Raft Desktop,
- * desktop_web_preview_view_v0, a shell with tabs), in the side window's
+ * The built-in browser beside the conversation (Raft Desktop, a shell with
+ * tabs), in the side window's
  * place: a tab row (the switch chip while the conversation's Artifact is open
  * behind it, the tabs, New tab, then the row's Expand and Close), an address
  * row for the tab in front, the find row while a search of its page is open
@@ -64,11 +66,18 @@ export function BrowserPanel({ bridge, conversationId, covering, artifactBehind 
   const [measureHead, headWidth] = useHeadWidth();
   const [measureFront, frontWidth] = useHeadWidth();
   const artifactTitle = useOpenArtifactTitle(artifactBehind ? conversationId : null);
+  const newTabApps = useNewTabApps();
+  const newTabRecent = useNewTabRecent(conversationId);
   const panelRef = useRef<HTMLElement | null>(null);
-  // Focus moves into the panel when the browser opens; Close and Esc give it back to what opened it.
+  const hasBrowser = Boolean(browser);
+  // Focus moves into the panel when the browser opens unless a child (such as BrowserAddressBar on a new tab)
+  // already claimed focus during mount; Close and Esc give it back to what opened it (#proj-workspace:#445).
   useEffect(() => {
-    panelRef.current?.focus();
-  }, []);
+    if (!hasBrowser) return;
+    const panel = panelRef.current;
+    if (!panel || panel.contains(panel.ownerDocument.activeElement)) return;
+    panel.focus();
+  }, [hasBrowser]);
   // The panel is the browser pane's frame (paneFocus.ts): with the focus anywhere in it, the new-tab page and the
   // address row included, the shell's browser keys act on the tab in front (Cmd+R, Cmd+W: the tab, never the app).
   usePaneFrame(panelRef, "browser", conversationId, frontId);
@@ -80,7 +89,7 @@ export function BrowserPanel({ bridge, conversationId, covering, artifactBehind 
     // for a shell that predates it (none of these keys is a menu accelerator, so they reach the page there).
     const apple = isApplePlatform(navigator.platform);
     const mod = apple ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
-    const letter = mod && !event.altKey ? event.key.toLowerCase() : "";
+    const letter = mod && !event.altKey ? (event.key?.toLowerCase() ?? "") : "";
     const f3 = !apple && event.key === "F3" && !event.ctrlKey && !event.metaKey && !event.altKey;
     if (canFind && frontId !== null && frontHasPage && ((letter === "f" && !event.shiftKey) || letter === "g" || f3)) {
       // The next or previous match with no search to step through is left alone: the key is someone else's.
@@ -119,7 +128,7 @@ export function BrowserPanel({ bridge, conversationId, covering, artifactBehind 
       aria-label={activeLabel ? formatMessage({ id: "webPreview.panelLabel" }, { host: activeLabel }) : formatMessage({ id: "webPreview.browser" })}
       tabIndex={-1}
       onKeyDown={handleKeyDown}
-      className="flex size-full min-h-0 flex-col outline-none keyboard:focus-visible:outline-2 keyboard:focus-visible:outline-solid keyboard:focus-visible:-outline-offset-2 keyboard:focus-visible:outline-foreground"
+      className="relative flex size-full min-h-0 flex-col outline-none keyboard:focus-visible:after:pointer-events-none keyboard:focus-visible:after:absolute keyboard:focus-visible:after:inset-0 keyboard:focus-visible:after:z-chrome keyboard:focus-visible:after:rounded-[inherit] keyboard:focus-visible:after:ring-2 keyboard:focus-visible:after:ring-inset keyboard:focus-visible:after:ring-foreground keyboard:focus-visible:after:content-['']"
       data-testid="web-preview"
       data-side-card-focus=""
     >
@@ -170,15 +179,16 @@ export function BrowserPanel({ bridge, conversationId, covering, artifactBehind 
       ) : null}
       <RowRegionBody>
         {/* A page is full-bleed: cut on a hard line where a clipped column ends (index.css Rule 2). */}
-        <div className="min-h-0 flex-1 overflow-hidden" data-clip-edge={active.url === null ? undefined : "cut"}>
+        <div className="min-h-0 flex-1 overflow-hidden" data-clip-edge={active.url === null && !active.askedUrl ? undefined : "cut"}>
           <DesktopBrowserView bridge={bridge} conversationId={conversationId} tabId={active.id} title={activeLabel ?? formatMessage({ id: "webPreview.newTab" })}>
-            {active.url === null ? (
+            {active.url === null && !active.askedUrl && (newTabApps.length > 0 || newTabRecent.length > 0) ? (
+              <NewTabPage apps={newTabApps} recent={newTabRecent} conversationId={conversationId} tabId={active.id} />
+            ) : active.url === null && !active.askedUrl ? (
               <div className="flex size-full items-center justify-center px-(--column-margin)" data-testid="web-preview-empty-tab">
                 <EmptyState
                   icon={<Globe size={36} />}
                   title={formatMessage({ id: "webPreview.newTab" })}
                   titleHeading="h3"
-                  description={formatMessage({ id: "webPreview.emptyTabDescription" })}
                 />
               </div>
             ) : undefined}

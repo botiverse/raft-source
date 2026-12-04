@@ -37,7 +37,7 @@
       "caseId": "components.settings.account.page",
       "area": "log-out copy: 'this browser' vs 'this device'",
       "direction": "platform-difference",
-      "note": "React says 'Sign out of this browser' (web-appropriate); Android says 'Sign out on this device' (mobile-appropriate) in both the log-out subtitle and the confirm message. Both are correct for their platform — never align. Landed in android via task #381 (PR #147). Everything else in this case aligns.",
+      "note": "React says 'this browser' (web-appropriate: subtitle 'Only this browser.', confirm 'Sign out of this browser?'); Android says 'Sign out on this device' (mobile-appropriate) in both the log-out subtitle and the confirm message. Both are correct for their platform — never align. Landed in android via task #381 (PR #147). Everything else in this case aligns.",
       "declaredBy": "artin",
       "declaredAt": "2026-07-06"
     },
@@ -149,6 +149,33 @@
       "note": "Chrome trims full-width CJK punctuation (text-spacing-trim: normal); Compose renders each full-width punctuation at a full em, so lines wrap differently. Accepted by artin 2026-11-05.",
       "declaredBy": "artin",
       "declaredAt": "2026-11-05"
+    },
+    {
+      "caseId": "components.home.activity.results",
+      "area": "activity row excerpt: two reserved lines (phone) vs one",
+      "direction": "platform-difference",
+      "appliesTo": "baselineOnly",
+      "note": "The phone app reserves two excerpt lines per row so all rows are the same height (mobile #3653); artin kept this when phone rows took the web's compact spacing (mobile #5123). The web is compact (one line) at every width; the app's wide layout matches it.",
+      "declaredBy": "artin",
+      "declaredAt": "2026-11-20"
+    },
+    {
+      "caseId": "components.tasks.panel.states",
+      "area": "empty status groups in the list view (Backlog/Closed at 0)",
+      "direction": "platform-difference",
+      "appliesTo": "baselineOnly",
+      "note": "Web TasksPanel lists every status group, folded ones included, even when empty. The app's list hides empty groups to avoid a wall of empty headers (artin, mobile 3aac9e5f, SharedTasksPage.kt), as the web's own Tasks section beside a conversation does. Production Tasks pages on both platforms are the v2 Mine/All list, which has no status groups.",
+      "declaredBy": "artin",
+      "declaredAt": "2026-05-24"
+    },
+    {
+      "caseId": "components.home.search.results",
+      "area": "Free plan notice above the results",
+      "direction": "platform-difference",
+      "appliesTo": "baselineOnly",
+      "note": "The captures' clock (2026-06-19) is before the Free plan's trial ended (TRIAL_END_DATE, 2026-06-23), so the web shows no 30-day notice; the app's notice reads the plan alone. Today both show it: a difference of the test clock, not of the products.",
+      "declaredBy": "sindresorhus",
+      "declaredAt": "2026-11-22"
     }
   ]
 }

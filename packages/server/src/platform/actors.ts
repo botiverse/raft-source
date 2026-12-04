@@ -260,6 +260,33 @@ export async function isPlatformOwnerOrAdmin(userId: string, opts?: { executor?:
 }
 
 /**
+ * Every Raft platform owner or admin now (isPlatformOwnerOrAdmin: a human
+ * owner or admin of Botiverse, an account not retired, the server not
+ * deleted), with what an email to them needs, by id. The people who may
+ * decide App Admin's reviews (marketplace_review_require_decider). Agents are
+ * never members, so never here. Read only.
+ */
+export async function platformOwnersAndAdmins(opts?: { executor?: DatabaseExecutor }): Promise<Array<{
+  id: string;
+  email: string;
+  name: string;
+  displayName: string | null;
+  displayLanguage: string | null;
+}>> {
+  return (opts?.executor ?? getDb()).select({
+    id: users.id,
+    email: users.email,
+    name: users.name,
+    displayName: users.displayName,
+    displayLanguage: users.displayLanguage,
+  }).from(serverMembers)
+    .innerJoin(users, eq(users.id, serverMembers.userId))
+    .innerJoin(servers, eq(servers.id, serverMembers.serverId))
+    .where(platformOwnerOrAdmin(sql`true`))
+    .orderBy(asc(users.id));
+}
+
+/**
  * A person named by id, email or handle (`users.name`) who is a Raft platform
  * owner or admin now (isPlatformOwnerOrAdmin), with their handle; null for
  * anyone else (no such person, not in Botiverse or another role there, a
@@ -281,6 +308,24 @@ export async function agentServers(agentIds: readonly string[], opts?: { executo
   if (agentIds.length === 0) return new Map();
   const rows = await (opts?.executor ?? getDb()).select({ id: agents.id, serverId: agents.serverId }).from(agents).where(inArray(agents.id, [...new Set(agentIds)]));
   return new Map(rows.map((row) => [row.id, asServerId(row.serverId)]));
+}
+
+/** What an agent is: an ordinary agent, a person's personal assistant, or an App's bot (managed by an App installation). */
+export type AgentKind = "agent" | "personal_assistant" | "app_bot";
+
+/** Each of these live (not deleted) agents' own server and kind, by id; absent for a deleted agent or no such agent. Read only. */
+export async function liveAgentKinds(agentIds: readonly string[], opts?: { executor?: DatabaseExecutor }): Promise<Map<string, { serverId: ServerId; kind: AgentKind }>> {
+  if (agentIds.length === 0) return new Map();
+  const rows = await (opts?.executor ?? getDb()).select({
+    id: agents.id,
+    serverId: agents.serverId,
+    assistantOwnerUserId: agents.assistantOwnerUserId,
+    managedByAppInstallId: agents.managedByAppInstallId,
+  }).from(agents).where(and(inArray(agents.id, [...new Set(agentIds)]), isNull(agents.deletedAt)));
+  return new Map(rows.map((row) => [row.id, {
+    serverId: asServerId(row.serverId),
+    kind: row.assistantOwnerUserId ? "personal_assistant" : row.managedByAppInstallId ? "app_bot" : "agent",
+  }]));
 }
 
 /** The live (not retired) human owners of the server now, by id. Read only. */

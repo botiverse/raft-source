@@ -176,7 +176,7 @@ test("agent inbox projection groups pending messages by target without content",
   ] as any));
 
   assert.equal(rows.length, 2);
-  assert.deepEqual(Object.keys(rows[0]).sort(), [...AGENT_INBOX_TARGET_ROW_KEYS].filter((key) => key !== "attentionHint" && key !== "suppressedCount").sort());
+  assert.deepEqual(Object.keys(rows[0]).sort(), [...AGENT_INBOX_TARGET_ROW_KEYS].filter((key) => key !== "attentionHint" && key !== "suppressedCount" && key !== "waitingSince" && key !== "latestExternalSender").sort());
   assert.equal(rows[0].target, "#proj-aiax:12345678");
   assert.equal(rows[0].pendingCount, 2);
   assert.equal(rows[0].firstPendingMsgId, "aaaaaaaa-0000-4000-8000-000000000000");
@@ -293,7 +293,7 @@ test("agent inbox projection renders explicit structured M2 attention hint", () 
   assert.equal(rows[0]?.attentionHint?.trigger, "M2");
   assert.equal(rows[0]?.attentionHint?.scope, "#proj-runtime");
   assert.equal(rows[0]?.attentionHint?.thresholds.K, 12);
-  assert.deepEqual(Object.keys(rows[0] ?? {}).sort(), [...AGENT_INBOX_TARGET_ROW_KEYS].filter((key) => key !== "suppressedCount").sort());
+  assert.deepEqual(Object.keys(rows[0] ?? {}).sort(), [...AGENT_INBOX_TARGET_ROW_KEYS].filter((key) => key !== "suppressedCount" && key !== "waitingSince" && key !== "latestExternalSender").sort());
   const delta = formatAgentInboxDelta(rows, { totalPendingMessages: 12 });
   assert.match(delta, /attention_hint=/);
   assert.match(delta, /"schema":"attention-dependency-hint\.v1"/);
@@ -538,4 +538,27 @@ test("RFC 081: thirdPartyEventInboxItemTarget accepts only a well-formed app: ta
     assert.equal(read(bad), null, JSON.stringify(bad));
   }
   assert.notEqual(read(`app:${"k".repeat(508)}`), null);
+});
+
+test("a person waiting: the oldest held message from a person in a DM or @mentioning the agent; never an agent's", () => {
+  const base = { channel_id: "c-1", channel_name: "general", channel_type: "channel", sender_type: "human", sender_name: "artea" };
+  const rows = projectAgentInboxSnapshot([
+    // #general: an agent's mention, then a person's message that is no mention, then a person's mention.
+    { ...base, seq: 1, message_id: "m-1", sender_type: "agent", sender_name: "builder", mentioned: true, personal_mention: true, timestamp: "2026-11-23T10:00:00.000Z" },
+    { ...base, seq: 2, message_id: "m-2", timestamp: "2026-11-23T10:30:00.000Z" },
+    // A task assignment by a person: `mentioned` without `personal_mention` is no wait.
+    { ...base, seq: 3, message_id: "m-3", mentioned: true, timestamp: "2026-11-23T11:00:00.000Z" },
+    { ...base, seq: 4, message_id: "m-4", mentioned: true, personal_mention: true, timestamp: "2026-11-23T11:44:00.000Z" },
+    { ...base, seq: 5, message_id: "m-5", mentioned: true, personal_mention: true, timestamp: "2026-11-23T11:50:00.000Z" },
+    // A person's DM thread reply.
+    { channel_id: "t-1", channel_name: "thread-aaaabbbb", channel_type: "thread", parent_channel_name: "amida", parent_channel_type: "dm", sender_type: "human", sender_name: "amida", seq: 6, message_id: "m-5b", timestamp: "2026-11-23T10:48:00.000Z" },
+    // An agent's DM.
+    { channel_id: "d-1", channel_name: "builder", channel_type: "dm", sender_type: "agent", sender_name: "builder", seq: 7, message_id: "m-6", timestamp: "2026-11-23T09:00:00.000Z" },
+  ] as any);
+  const waiting = Object.fromEntries(rows.map((row) => [row.target, row.waitingSince ?? null]));
+  assert.deepEqual(waiting, {
+    "#general": "2026-11-23T11:44:00.000Z",
+    "dm:@amida:aaaabbbb": "2026-11-23T10:48:00.000Z",
+    "dm:@builder": null,
+  });
 });

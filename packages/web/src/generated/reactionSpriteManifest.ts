@@ -4,7 +4,6 @@ export interface ReactionSpriteItem {
   id: string;
   emoji: string;
   aliases?: readonly string[];
-  label: string;
   x: number;
   y: number;
   width: number;
@@ -22,13 +21,12 @@ export interface ReactionSpriteManifest {
 export const REACTION_SPRITE_MANIFEST = {
   version: 1,
   spritePath: "/reactions/reaction-sprite.svg",
-  spriteWidth: 168,
+  spriteWidth: 192,
   spriteHeight: 24,
   items: [
     {
       id: "thumbs_up",
       emoji: "👍",
-      label: "Thumbs up",
       x: 0,
       y: 0,
       width: 24,
@@ -40,7 +38,6 @@ export const REACTION_SPRITE_MANIFEST = {
       aliases: [
         "❤"
       ],
-      label: "Heart",
       x: 24,
       y: 0,
       width: 24,
@@ -49,7 +46,6 @@ export const REACTION_SPRITE_MANIFEST = {
     {
       id: "party_popper",
       emoji: "🎉",
-      label: "Party popper",
       x: 48,
       y: 0,
       width: 24,
@@ -58,7 +54,6 @@ export const REACTION_SPRITE_MANIFEST = {
     {
       id: "eyes",
       emoji: "👀",
-      label: "Eyes",
       x: 72,
       y: 0,
       width: 24,
@@ -67,7 +62,6 @@ export const REACTION_SPRITE_MANIFEST = {
     {
       id: "fire",
       emoji: "🔥",
-      label: "Fire",
       x: 96,
       y: 0,
       width: 24,
@@ -76,7 +70,6 @@ export const REACTION_SPRITE_MANIFEST = {
     {
       id: "joy",
       emoji: "😂",
-      label: "Face with tears of joy",
       x: 120,
       y: 0,
       width: 24,
@@ -85,8 +78,15 @@ export const REACTION_SPRITE_MANIFEST = {
     {
       id: "check_mark",
       emoji: "✅",
-      label: "Check mark",
       x: 144,
+      y: 0,
+      width: 24,
+      height: 24
+    },
+    {
+      id: "beers",
+      emoji: "🍻",
+      x: 168,
       y: 0,
       width: 24,
       height: 24

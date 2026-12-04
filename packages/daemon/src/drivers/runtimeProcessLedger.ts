@@ -145,6 +145,11 @@ export class RuntimeProcessLedger {
     return [...this.records.values()].filter((record) => record.agentId === agentId);
   }
 
+  /** Every recorded runtime process (the proxy's caller check maps a caller to its launch). */
+  allRecords(): RuntimeProcessRecord[] {
+    return [...this.records.values()];
+  }
+
   /**
    * OAR keeps its runtimes' pids to itself: after a session opened, every
    * group-leading child of this daemon not recorded yet is recorded for the

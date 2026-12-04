@@ -1,35 +1,46 @@
 import { APPSUMO_PLAN_LIMITS, type AppSumoEntitlement } from "./appsumoPlans";
+import { isSingleScriptHandle } from "./handleScript";
+import { NAME_REGEX } from "./nameRegex";
+import { handleConfusableKeys } from "./handleSkeleton";
+export { isSingleScriptHandle } from "./handleScript";
+export { confusableSkeleton, handleConfusableKeys, handlesAreConfusable, type HandleConfusableKeys } from "./handleSkeleton";
 export { AI_TRAINING_CRAWLERS, aiTrainingCrawlerRobotsLines } from "./aiTrainingCrawlers";
 export { APPSUMO_PLAN_LIMITS, isAppSumoTier } from "./appsumoPlans";
 export type { AppSumoTier, AppSumoEntitlement, AppSumoPlanLimits } from "./appsumoPlans";
 export { normalizeAppSetupUrl, normalizeAppSetupDescription, projectAppSetup, asAppSetupInstallationId, AppSetupValidationError } from "./appSetup";
-export type { AppAgentAccess, AppSetupState, AppSetupInstallationId } from "./appSetup";
-export { validateAnnouncementAudience, matchesAnnouncementAudience, matchesAnnouncementClient, asAnnouncementRecipientUserId, ANNOUNCEMENT_AUDIENCE_MAX_IDS, ANNOUNCEMENT_AUDIENCE_MAX_CLIENTS, ANNOUNCEMENT_CLIENT_PLATFORMS, validateAnnouncementAudienceRules, matchesAnnouncementRules, matchesAnnouncementDevices, announcementDeviceOf, ANNOUNCEMENT_DEVICES, announcementRuleFlagKeys, announcementRulesNeedComputers, computerVersionBelow, ANNOUNCEMENT_COMPUTER_ACTIVE_DAYS, ANNOUNCEMENT_RULE_MAX_GROUPS, ANNOUNCEMENT_RULE_MAX_CONDITIONS, ANNOUNCEMENT_RULE_ROLES, ANNOUNCEMENT_RULE_PLANS, ANNOUNCEMENT_RULE_PLATFORMS, ANNOUNCEMENT_RULE_TIME_OPS, ANNOUNCEMENT_RULE_MAX_DAYS } from "../announcement-audience";
-export type { AnnouncementAudience, AnnouncementClient, AnnouncementClientPlatform, AnnouncementClientTarget, AnnouncementDeliveryScope, AnnouncementAudienceSnapshot, AnnouncementRecipientUserId, AnnouncementAudienceRules, AnnouncementConditionGroup, AnnouncementCondition, AnnouncementRuleContext, AnnouncementRulePlatform, AnnouncementRuleMatch, AnnouncementDevice } from "../announcement-audience";
+export type { AppAgentAccess, AppAgentTurnedOff, AppSetupState, AppSetupInstallationId } from "./appSetup";
+export { validateAnnouncementAudience, matchesAnnouncementAudience, matchesAnnouncementClient, matchesAnnouncementAppMinBuilds, missingAnnouncementAppMinBuilds, asAnnouncementRecipientUserId, ANNOUNCEMENT_AUDIENCE_MAX_IDS, ANNOUNCEMENT_AUDIENCE_MAX_CLIENTS, ANNOUNCEMENT_CLIENT_PLATFORMS, validateAnnouncementAudienceRules, matchesAnnouncementRules, matchesAnnouncementDevices, announcementDeviceOf, ANNOUNCEMENT_DEVICES, announcementRuleFlagKeys, announcementRulesNeedComputers, computerVersionBelow, ANNOUNCEMENT_COMPUTER_ACTIVE_DAYS, ANNOUNCEMENT_RULE_MAX_GROUPS, ANNOUNCEMENT_RULE_MAX_CONDITIONS, ANNOUNCEMENT_RULE_ROLES, ANNOUNCEMENT_RULE_PLANS, ANNOUNCEMENT_RULE_PLATFORMS, ANNOUNCEMENT_RULE_TIME_OPS, ANNOUNCEMENT_RULE_MAX_DAYS } from "../announcement-audience";
+export type { AnnouncementAudience, AnnouncementAppMinBuilds, AnnouncementClient, AnnouncementClientPlatform, AnnouncementClientTarget, AnnouncementDeliveryScope, AnnouncementAudienceSnapshot, AnnouncementRecipientUserId, AnnouncementAudienceRules, AnnouncementConditionGroup, AnnouncementCondition, AnnouncementRuleContext, AnnouncementRulePlatform, AnnouncementRuleMatch, AnnouncementDevice } from "../announcement-audience";
+import type { AgentMessageCatchupSkippedEarlier, WorkerHandedNote } from "./agentMessageText";
 import type { DescriptionLinkWarning } from "./descriptionLinkWarnings";
 import type { ActivityTurnSummary, ActivityTurnTrigger } from "./activityTurnSummary";
+import type { SeatsAddPurpose } from "./actionCards";
+import type { FeedbackDiagnosticsBundleOutcome, FeedbackDiagnosticsBundleRequest } from "./feedbackDiagnosticsBundle";
+import type { AgentInboxItemPushedRow } from "./agentInboxItemRow";
 import type { AnnouncementContent, AnnouncementPresentation } from "../announcement-presentation";
 export { validateAnnouncementPresentation } from "../announcement-presentation";
 export type { AnnouncementContent, AnnouncementPresentation } from "../announcement-presentation";
 // Shared types for Slock — used by server, web, and machine (daemon process)
 
 import { makeIsMember } from "./typeGuards";
-import { EXTERNAL_AGENT_RUNTIME_DISPLAY_NAME, EXTERNAL_AGENT_RUNTIME_ID, EXTERNAL_AGENT_RUNTIME_MODEL, RUNTIMES, RuntimeInfo } from "./runtimeCatalog";
-import { currentDate } from "./clock";
 import {
-  PI_BUILTIN_PROVIDER_API_KEY_ENV_KEYS_GENERATED,
-  PI_BUILTIN_PROVIDER_BLOCKED_HOST_ENV_KEYS_GENERATED,
-  PI_BUILTIN_PROVIDER_CONNECTION_PROBES_GENERATED,
-  PI_BUILTIN_PROVIDER_DEFAULT_MODELS_GENERATED,
-  PI_BUILTIN_PROVIDER_MODELS_GENERATED,
-  PI_BUILTIN_ALL_REASONING_PROVIDER_IDS_GENERATED,
-  PI_BUILTIN_UNIFORM_TRANSPORT_PROVIDER_IDS_GENERATED,
-} from "./piBuiltinModels.generated";
+  EXTERNAL_AGENT_RUNTIME_DISPLAY_NAME,
+  EXTERNAL_AGENT_RUNTIME_ID,
+  EXTERNAL_AGENT_RUNTIME_MODEL,
+  RUNTIMES,
+  type ReportedRuntimeHostCapabilities,
+  type ResolvedRuntimeRaftCapabilities,
+  type RuntimeInfo,
+} from "./runtimeCatalog";
+import { currentDate } from "./clock";
 export { builtInModelSuccessor } from "./piBuiltinModelSuccessors";
-import { formatRuntimeProviderModelLabel } from "./runtimeProviderDisplay";
-import { hydrateLegacyRuntimeConfigWithTrace } from "./runtimeConfigLegacy";
+import type { BuiltInRuntimeAnyProviderId, BuiltInRuntimeGatewayProviderId, BuiltInRuntimeProviderId } from "./runtimeConfigEngine";
+import type { ClaudeCustomProviderAuthType, CodexAccess, KnownReasoningEffort, ReasoningEffort, RuntimeReasoningEffort, RUNTIME_CONFIG_VERSION } from "./runtimeConfigPrimitives";
+export * from "./runtimeConfigPrimitives";
+export { STATIC_RUNTIME_MODEL_SOURCE_IDS, STATIC_RUNTIME_MODEL_SOURCE_VERIFICATION, hasStaticRuntimeModelSource, getStaticNonBuiltinModelLabel } from "./staticRuntimeModels";
+export * from "./runtimeConfigEngine";
 import type { AttentionHint } from "./attentionDependencyOracle";
-import type { AgentSenderOriginWire } from "./agentMessageText";
+import type { AgentExternalSender, AgentSenderOriginWire } from "./agentMessageText";
 import type { ReadinessCode, RuntimeReadinessReport } from "./readiness";
 import type { EXTERNAL_AGENT_ACTIVITY_LEGACY_STATUS_VALUES, RaftAgentStatus } from "./agentStatusStandard";
 import type { EXTERNAL_AGENT_ACTIVITY_DRAIN_SCHEMA, EXTERNAL_AGENT_ACTIVITY_EVENT_SCHEMA, EXTERNAL_AGENT_ACTIVITY_INGEST_SCHEMA } from "./externalAgentActivity";
@@ -70,6 +81,13 @@ export {
   MAX_AGENT_MIGRATION_TRANSFER_BYTES,
   MAX_AGENT_MIGRATION_EXCLUDED_REGENERABLE_COUNT,
   MAX_AGENT_MIGRATION_SKIPPED_UNREADABLE_PATHS,
+  MAX_AGENT_MIGRATION_IGNORE_LINES_NOT_APPLIED_COUNT,
+  MAX_AGENT_MIGRATION_IGNORE_LINES_NOT_APPLIED_LISTED,
+  MAX_AGENT_MIGRATION_IGNORE_LINE_CHARS,
+  AGENT_MIGRATION_IGNORE_LINE_NOT_APPLIED_REASONS,
+  type AgentMigrationIgnoreLineNotAppliedReason,
+  AGENT_MIGRATION_IGNORE_LINE_SOURCES,
+  type AgentMigrationIgnoreLineSource,
   AGENT_MIGRATION_SOURCE_BUILD_PHASES,
   agentMigrationSourceBuildProgressReportSchema,
   AGENT_MIGRATION_SOURCE_DRAIN_WAITING_FOR,
@@ -80,6 +98,11 @@ export {
   agentMigrationUpdatedPayloadSchema,
   AGENT_MIGRATION_TARGET_KINDS,
   AGENT_MIGRATION_HOSTED_SKIP_REASONS,
+  AGENT_MIGRATION_CANNOT_RESPOND_REASONS,
+  agentMigrationPreflightShown,
+  agentMigrationCannotRespondShown,
+  type AgentMigrationPreflightShown,
+  type AgentMigrationCannotRespondReason,
   type AgentMigrationSourceBuildProgress,
   type AgentMigrationSourceDrain,
   type AgentMigrationSourceDrainRecord,
@@ -131,8 +154,7 @@ import type { DisplayLocale } from "./displayLocales";
 import type { ProcJobStopOutcome, ProcJobsSnapshot } from "./procJobsSnapshot";
 import type { ComputerChecksEnabled, ComputerChecksReport } from "./computerChecks";
 import type { RuntimeAccountUsageAccountHome, RuntimeAccountUsageProvider, RuntimeAccountUsageSnapshot, RuntimeLimitResetIdempotencyKey, RuntimeLimitResetKind, RuntimeLimitResetResult, RuntimeLimitResetsReadResult } from "./runtimeAccountUsage";
-import { RUNTIME_ACCOUNT_USAGE_AGENT_IDS_MAX, RUNTIME_ACCOUNT_USAGE_ACCOUNT_HOMES_MAX, RUNTIME_ACCOUNT_USAGE_API_KEY_ENV, runtimeAccountUsageFolderEnvNames, type RuntimeAccountUsageFolderProvider } from "./runtimeAccountUsage";
-import { RUNTIME_AUTH_RUNTIMES, RUNTIME_AUTH_V1_RUNTIMES, RUNTIME_AUTH_V2_RUNTIMES, runtimeAuthRuntimeFor, runtimeAuthSupports } from "./runtimeAuth";
+import { RUNTIME_AUTH_RUNTIMES, RUNTIME_AUTH_V1_RUNTIMES, RUNTIME_AUTH_V2_RUNTIMES, runtimeAuthSupports } from "./runtimeAuth";
 import type {
   RuntimeAuthLoginEvent,
   RuntimeAuthLoginId,
@@ -146,21 +168,15 @@ import type {
 } from "./runtimeAuth";
 import type { RuntimeUpgradeResult } from "./runtimeUpgrade";
 import type { RuntimeInstallPlan, RuntimeInstallResult } from "./runtimeInstall";
+import type { RuntimePreflightResult } from "./runtimePreflight";
 import type { RuntimeModelCatalogEntry } from "./runtimeModelCatalog";
 import type { AgentVisibleExternalMessageProvenance } from "./externalProjection";
 import type { AgentMessageCardMarker } from "./messageCard";
 import type { FeedbackTranscriptLookupOutcome, FeedbackTranscriptOutcomeObjectPlan, FeedbackTranscriptUploadOutcome } from "./feedbackTranscriptOutcome";
 
 // Joint channel limits (contract v0.3 §18.6). Servers include the host and
-// unexpired pending invite targets; the free-server cap uses the same billing
-// projection as every other paid gate (`canUseProBillingFeatures`).
+// unexpired pending invite targets.
 export const MAX_JOINT_CHANNEL_SERVERS = 30;
-export const MAX_JOINT_CHANNEL_FREE_SERVERS = 2;
-/** A Free server may host this many Joint Channels that another server has joined. */
-export const MAX_FREE_SERVER_HOSTED_JOINT_CHANNELS = 1;
-// §18.8: a joint that goes over the free-server cap after joining stays
-// writable for this long, then becomes read-only until back within the cap.
-export const JOINT_CHANNEL_OVER_LIMIT_GRACE_MS = 3 * 24 * 60 * 60 * 1000;
 
 export type AgentMessageSenderType = "human" | "agent" | "system" | "third_party_app";
 
@@ -170,6 +186,12 @@ export interface AgentThreadContextMessage {
   sender_description?: string | null;
   /** Where an outside sender is from, set in place of the withheld description (AgentSenderOrigin); absent otherwise. */
   sender_origin?: AgentSenderOriginWire;
+  /**
+   * The author is not a Raft account (a Slack-bridged message today): its
+   * source and display name (AgentExternalSender). `sender_name` is then
+   * `+<source>:<display name>`, never a Raft handle. Absent for every Raft sender.
+   */
+  external_sender?: AgentExternalSender;
   /** IANA zone the human sender's browser reported (web sends); null otherwise. */
   sender_timezone?: string | null;
   /** RFC 077: the personal assistant that sent this as its owner (the sender). */
@@ -207,6 +229,10 @@ export type AgentMessageSourceTask = {
   assignee_type: "human" | "agent" | null;
   assignee_id: string | null;
   assignee_name: string | null;
+  /** `true` when the assignee's name is not a live account's own name (a deleted or retired person's, a nameless person's stand-in, a deleted agent's): text, never a handle. Absent otherwise, and from a Server older than the field. */
+  assignee_no_current_handle?: boolean;
+  /** Owner-messages only: when the task last changed status (its newest created / status_changed / reopened / closed event), ISO. */
+  status_changed_at?: string | null;
 };
 
 /**
@@ -243,6 +269,12 @@ export interface AgentMessage {
   sender_description?: string | null;
   /** Where an outside sender is from, set in place of the withheld description (AgentSenderOrigin); absent otherwise. */
   sender_origin?: AgentSenderOriginWire;
+  /**
+   * The author is not a Raft account (a Slack-bridged message today): its
+   * source and display name (AgentExternalSender). `sender_name` is then
+   * `+<source>:<display name>`, never a Raft handle. Absent for every Raft sender.
+   */
+  external_sender?: AgentExternalSender;
   /** IANA zone the human sender's browser reported (web sends); null otherwise. */
   sender_timezone?: string | null;
   /** RFC 077: the personal assistant that sent this as its owner (the sender). */
@@ -265,6 +297,13 @@ export interface AgentMessage {
   /** True only when this delivered message directly mentioned the receiving agent. */
   mentioned?: boolean;
   /**
+   * True when the message @mentions the receiving agent by name. `mentioned`
+   * is also set for a task assignment without one; this is not. Absent from
+   * a Server that does not send it. A person waits on the agent only on a
+   * personal mention (or a DM): agentInboxWaiting.ts.
+   */
+  personal_mention?: boolean;
+  /**
    * True only for notify-only mention delivery to a recipient who was not
    * added to the target. Renderers must show the honest reply limitation
    * without changing the persisted message content.
@@ -272,6 +311,14 @@ export interface AgentMessage {
   non_member_mention?: boolean;
   /** For thread messages: the parent channel name (e.g. "general") or peer name for DM threads */
   parent_channel_name?: string;
+  /**
+   * The message is in an Agent Lounge (or a thread / task conversation under
+   * one): the lounge's agent's current name. Renderers then address it
+   * `lounge:@<name>` (`lounge:@<name>:<short>`, `lounge:@<name>:#7`); the
+   * lounge channel's `#name` still resolves. Absent elsewhere; older daemons
+   * ignore it and keep printing `#name`.
+   */
+  lounge_agent_name?: string;
   /** For thread messages: the parent channel ID */
   parent_channel_id?: string;
   /** For thread messages: the parent channel type ("channel", "private", "joint", or "dm") */
@@ -284,6 +331,8 @@ export interface AgentMessage {
   task_assignee_type?: "human" | "agent" | null;
   task_assignee_id?: string | null;
   task_assignee_name?: string | null;
+  /** `true` when the assignee's name is not a live account's own name (a deleted or retired person's, a nameless person's stand-in, a deleted agent's): text, never a handle. Absent otherwise, and from a Server older than the field. */
+  task_assignee_no_current_handle?: boolean;
   /**
    * Latest mutable task text for an amended task host message. The immutable
    * `content` above remains the original message and must never be rewritten.
@@ -296,12 +345,18 @@ export interface AgentMessage {
     amended_at: string | null;
     amended_by_type: "user" | "agent" | "system" | null;
     amended_by_name: string | null;
+    /**
+     * `true` when `amended_by_name` is not a live account's own name: a deleted agent's (its handle may be another
+     * agent's now), a retired person's, or the editor has no name. Such a name is text, never a handle: a reader does
+     * not write it as one. Absent otherwise, for a system edit, and from a Server older than the field.
+     */
+    amended_by_no_current_handle?: boolean;
     source: "tasks_current_projection";
   };
   /**
    * Task v2: every task whose source message is this chat message, ascending
-   * by number. Set only on servers with task v2 conversations
-   * (`task_v2_conversations_v0`); renderers then show
+   * by number. Set by Servers with task v2 conversations (older Servers
+   * may leave it out); renderers then show
    * `[tasks #2 in_progress @cody, #4 todo]` instead of the single-task bracket.
    */
   source_tasks?: AgentMessageSourceTask[];
@@ -335,11 +390,39 @@ export interface AgentMessage {
    */
   focused?: true;
   /**
+   * Worker v1, set by the daemon only (never the Server): the note a Worker
+   * left when it ended waiting on someone (`raft worker end --waiting-on`),
+   * on the next message of its object that reaches the parent, once. The
+   * renderer prints it under the message (agentText/workers.ts).
+   */
+  worker_note?: { worker: string; endedAt: string; text: string };
+  /** Worker v1, set by the daemon only: a message of the thread a task was asked in, while that task is with a Worker. */
+  worker_source?: { worker: string; task: string; since?: string };
+  /** Worker v1, set by the daemon only: a person's message its Worker did not answer in time, handed back to the parent (formatWorkerHandedLine). */
+  worker_handed?: WorkerHandedNote;
+  /** Worker v1, set by the daemon only: a person's message a Worker took and ended without answering, handed back (formatWorkerUnansweredLine). */
+  worker_unanswered?: { worker: string };
+  /**
    * Focus: this delivery made Raft focus its conversation by itself. Only on
    * a message that is also `focused`. Advisory (see AgentFocusChange). Older
    * daemons ignore it.
    */
   focus_change?: AgentFocusChange;
+  /**
+   * Focus, Server-internal: the replica that handed this delivery on (to the
+   * replica that owns the agent's Computer) already decided whether it
+   * auto-focuses its conversation, whether or not it focused anything, so
+   * the receiving replica only decides the tag (#wg-ax:#72). Never stored;
+   * older Servers and daemons ignore it.
+   */
+  focus_decided?: true;
+  /**
+   * #wg-ax:#60: set on the first delivered message of a conversation in a
+   * newest-first cold-start catch-up batch when earlier unread rows in that
+   * conversation were skipped (and now count as read). Only sent to Computers
+   * advertising `DAEMON_CAPABILITY_CATCHUP_NEWEST_FIRST_V1`.
+   */
+  catchup_skipped_earlier?: AgentMessageCatchupSkippedEarlier;
   /** Internal trace context for daemon-injected synthetic control messages. Not rendered to the agent. */
   traceparent?: string;
   /**
@@ -380,6 +463,23 @@ export interface AgentMessage {
      * included (they are never pushed). Absent from older servers.
      */
     inbox_item_unread?: number;
+    /**
+     * RFC 081 §15.3 (#proj-apps:#101), with `inbox_item_target`: what the
+     * wake-up's row for that item shows of this event. Set only where
+     * app_notification_wake_rules_v0 is on for the server and the event
+     * carries a title; absent otherwise and from older servers, and the row
+     * reads as before.
+     */
+    inbox_item_row?: AgentInboxItemPushedRow;
+    /**
+     * With `inbox_item_target`, on a push to the daemon only: the conversation
+     * the event is about (the app's `object.conversation`, Stamp's PR opened
+     * from a Worker), as the agent addresses it now (`#ch:#7`,
+     * `#ch:abcd1234`, `dm:@peer`), set only while the agent can open it on
+     * its own server. The daemon hands the notice to the agent's Worker that
+     * holds exactly that conversation. Absent otherwise and from older servers.
+     */
+    related_target?: string;
     expires_at: string;
     source: {
       /** Public OAuth client id / app key, stable for display and integrations. */
@@ -409,9 +509,12 @@ export interface AgentMessage {
 
 export * from "./privacyMode";
 export * from "./observedFailureSummary";
+export * from "./feedbackDiagnosticsBundle";
 export * from "./agentNameGenerator";
 export * from "./agentEnvVarPolicy";
+export * from "./actionCardSuggestedEnvVars";
 export * from "./agentTyping";
+export * from "./agentLoungeSlug";
 export * from "./appNameReservation";
 export * from "./agentModelLimits";
 export * from "./runtimeErrorVisibility";
@@ -421,12 +524,16 @@ export * from "./diagnosticRedaction";
 export * from "./feedbackMachineEvidence";
 export * from "./machineDuplicateConnection";
 export * from "./computerUpgradeDrain";
+export * from "./computerUpgradePrefetch";
 export * from "./feedbackTranscriptOutcome";
 export * from "./feedbackAgentEventTail";
 export * from "./scopeAttestationBudget";
 export * from "./activityMute";
 export * from "./inboxRefreshTrigger";
+export * from "./prefetchRequest";
 export * from "./railTabOrder";
+export * from "./railPlaces";
+export * from "./railBrowserOwner";
 export * from "./assistantOtterShortcut";
 export * from "./composerSendKey";
 export * from "./shortcutOverrides";
@@ -481,13 +588,27 @@ export * from "./featureFlags";
 export * from "./quoteReply";
 export * from "./traceSampling";
 export * from "./featuresChanged";
+export * from "./toAnswer";
+export * from "./computerSettings";
 export * from "./agentContextView";
 export * from "./agentSideAsk";
 export * from "./agentContextEntries";
 export * from "./agentContextViewStatus";
 export * from "./agentContextViewGrant";
 export * from "./upgradeGates";
-export * from "./productEvents";
+export * from "./upgradeLinkApps";
+export * from "./productEventConstants";
+export {
+  PRODUCT_EVENT_REGISTRY,
+  isProductEventName,
+  validateProductEvent,
+} from "./productEvents";
+export type {
+  ProductEventName,
+  ProductEventProperties,
+  ProductEventRejection,
+  ProductEventValidation,
+} from "./productEvents";
 export * from "./integrationServiceCatalog";
 export * from "./externalProjection";
 export * from "./slackBridgeDelivery";
@@ -517,6 +638,8 @@ export {
 } from "./messageForward";
 export * from "./agentApiDescription";
 export * from "./agentMessageText";
+export * from "./messageContentBom";
+export * from "./agentReadPage";
 export * from "./agentOps/index";
 export * from "./refusal";
 export * from "./refusalCodes";
@@ -525,6 +648,8 @@ export * from "./agentApiRawClient";
 export * from "./agentApiClient";
 export * from "./agentApiMessageClient";
 export * from "./daemonApiContract";
+export * from "./workerScopeRefusal";
+export * from "./workerLaunchId";
 export * from "./authRefreshTiming";
 export * from "./socketHandshakeErrors";
 export * from "./safeReturnPath";
@@ -536,14 +661,19 @@ export * from "./agentInbox";
 export * from "./agentInboxProjection";
 export * from "./agentInboxApp";
 export * from "./agentInboxItemRow";
+export * from "./agentInboxWaiting";
 export * from "./attentionDependencyOracle";
+export * from "./channelMuteHint";
 export * from "./runtimeProviderDisplay";
 export * from "./runtimeAccountUsage";
 export * from "./machineOperation";
 export * from "./agentVoiceCall";
+export * from "./voiceDictation";
+export * from "./voiceFeedback";
 export * from "./runtimeAuth";
 export * from "./runtimeUpgrade";
 export * from "./runtimeInstall";
+export * from "./runtimePreflight";
 export * from "./readiness";
 export * from "./systemAttention";
 export * from "./runtimeModelCatalog";
@@ -561,7 +691,9 @@ export * from "./oauthRedirect";
 export * from "./oauthClientCategories";
 export * from "./agentTokenSigningAlg";
 export * from "./agentTokenType";
+export * from "./appAgentAccessMode";
 export * from "./appNotifications";
+export * from "./appAgentEventFields";
 export * from "./desktopNotifications";
 export * from "./notifications";
 export type * from "./desktopBridge";
@@ -578,6 +710,9 @@ export * from "./requestOriginHeaders";
 export * from "./cliStableEntry";
 export * from "./procJobs";
 export * from "./procJobsSnapshot";
+export * from "./workersSnapshot";
+export * from "./workerEvents";
+export * from "./workerHoldings";
 export * from "./computerChecks";
 export * from "./processStartTime";
 export * from "./capabilityInventories";
@@ -585,8 +720,9 @@ export * from "./capabilityInventories";
 // ── Reminders (contract types) ────────────────────────────────────────────────
 // Server DB owns lifecycle/recurrence. The Computer keeps a durable, versioned
 // local mirror and owns due-time delivery into typed Agent Inbox. It reports
-// `armed` after durable installation and asynchronously reports `fire_receipt`
-// after local item+wake; neither due-time path creates a Raft message.
+// `armed` after durable installation and asks the Server to authorize each due
+// occurrence (`fire_request`) before local item+wake; the due-time path never
+// creates a Raft message.
 
 // `migrated`: moved to the Reminder App by the legacy import (never fires again
 // here; the reminder lives on in the app).
@@ -744,9 +880,9 @@ export interface AgentMigrationTransportReady {
   protocol?: string | null;
   capabilities?: string[] | null;
   /**
-   * Transfer runs alive in this daemon process. Only meaningful when
-   * `capabilities` includes AGENT_MIGRATION_CAPABILITY: then a pre-flip
-   * migration missing here means its run was lost (e.g. restart).
+   * Transfer runs alive in this daemon process: a pre-flip migration missing
+   * here means its run was lost (e.g. restart). Every Computer at or above the
+   * version floor sends it with AGENT_MIGRATION_CAPABILITY.
    */
   activeLeases?: Array<{ migrationId: string; transportGeneration: string; role: AgentMigrationTransferRole }>;
   observedAt: string;
@@ -801,8 +937,6 @@ export interface AgentModelSeenItem {
 /** Most conversations one `agent:model-seen` report may carry; the Server ignores the rest, the daemon splits. */
 export const MODEL_SEEN_MAX_ITEMS_PER_REPORT = 50;
 
-export const DAEMON_CAPABILITY_MODEL_SEEN_BOUNDARY = "agent:model-seen-boundary";
-
 /**
  * Task v2: the daemon attests what the model has seen of a source message's
  * thread on `POST /tasks` with a `source_message_id` (`0` when it never read
@@ -831,12 +965,18 @@ export const SERVER_CAPABILITY_TURN_ENDED_V1 = "agent:turn-ended-v1";
  */
 export const SERVER_CAPABILITY_TASK_WRITE_LANDING_V1 = "agent:task-write-landing-v1";
 /**
+ * #154: the Server reads `X-Raft-No-Session` (RAFT_NO_SESSION_HEADER) on a
+ * send or task reply: no freshness or card hold, no unseen context, no read
+ * position moved, and the post is no send-hold baseline. A daemon forwards a
+ * no-session send only to a Server that says so (others: refused locally).
+ */
+export const SERVER_CAPABILITY_NO_SESSION_SEND_V1 = "agent:no-session-send-v1";
+/**
  * Idle task reminder (#wg-task-v2:#9): the Server answers
  * `POST /internal/agent-api/tasks/idle-nudge` (agent API `taskIdleNudge`). A
  * daemon asks it on an agent's Working→Idle edge only when the Server says so;
- * an older Server is never called. Always advertised: the per-server
- * `task_v2_conversations_v0` flag (shared with task v2) decides, server-side, whether anything is sent
- * (`send: false`, reason `disabled`, while it is off).
+ * an older Server is never called. Always advertised; the Server decides
+ * whether anything is sent.
  */
 export const SERVER_CAPABILITY_IDLE_TASK_REMINDER_V1 = "agent:idle-task-reminder-v1";
 /**
@@ -879,7 +1019,7 @@ export const DAEMON_CAPABILITY_INTERRUPT_SUBAGENT = "agent:interrupt-subagent";
 /**
  * task #17: the daemon reports runtime auth status and answers
  * `machine:runtime_auth:*` (web login / logout for a Computer's runtimes).
- * Without it the web shows no login or logout buttons for this Computer.
+ * Every supported Computer (>= 1.0.53) sends it, so it is no longer checked.
  */
 export const DAEMON_CAPABILITY_RUNTIME_AUTH = "machine:runtime-auth";
 /**
@@ -996,7 +1136,7 @@ const runtimeAuthRuntimeLists = new Map<string, readonly RuntimeAuthRuntime[]>()
 
 /** The runtimes a Computer signs in and out (or connects a provider for) from the web, from its `ready` capabilities. */
 export function runtimeAuthRuntimesOfComputer(capabilities: readonly string[]): readonly RuntimeAuthRuntime[] {
-  if (!capabilities.includes(DAEMON_CAPABILITY_RUNTIME_AUTH)) return [];
+  // Every supported Computer (>= 1.0.53) has DAEMON_CAPABILITY_RUNTIME_AUTH.
   if (!capabilities.includes(DAEMON_CAPABILITY_RUNTIME_AUTH_V2)) return RUNTIME_AUTH_V1_RUNTIMES;
   const added = new Set(RUNTIME_AUTH_OPTIONAL_CAPABILITIES.filter(([, capability]) => capabilities.includes(capability)).map(([runtime]) => runtime));
   const key = [...added].join(",");
@@ -1056,6 +1196,15 @@ export const SERVER_CAPABILITY_RUNTIME_INSTALL_V1 = "machine:runtime-install-v1"
  * strict schema would refuse the whole report.
  */
 export const SERVER_CAPABILITY_RUNTIME_UPDATE_CHECK_V1 = "machine:runtime-update-check-v1";
+/**
+ * Server capability (on `machine:context.capabilities`): the server's status
+ * report schema reads `lastAccount` on a `logged_out` runtime (OAR's
+ * remembered identity after an expired sign-in, e.g. Claude Code / Grok /
+ * Antigravity). A Computer includes `lastAccount` only when the server
+ * advertises this; an older server's strict `logged_out` schema would refuse
+ * the whole report.
+ */
+export const SERVER_CAPABILITY_RUNTIME_AUTH_LAST_ACCOUNT_V1 = "machine:runtime-auth-last-account-v1";
 /**
  * Server capability (on `machine:context.capabilities`): the server's
  * runtime-usage snapshot schema reads `accounts[].limitResetsAvailable`. A
@@ -1169,6 +1318,14 @@ export const DAEMON_CAPABILITY_RUNTIME_HOST_OAR_CODEX = "runtime-host:oar:codex"
  */
 export const DAEMON_CAPABILITY_RUNTIME_HOST_OAR_GROK = "runtime-host:oar:grok";
 /**
+ * #proj-raft-computer:#152 (daemon capability, on `ready.capabilities`): this
+ * Windows daemon's OAR host can run Grok Build (`grok agent stdio`). Kept
+ * separate from `runtime-host:oar:grok` so Windows Grok rolls out behind
+ * `agent_runtime_oar_grok_windows` (default off) without disturbing
+ * Linux/macOS `agent_runtime_oar_grok` routing.
+ */
+export const DAEMON_CAPABILITY_RUNTIME_HOST_OAR_GROK_WIN32 = "runtime-host:oar:grok:win32";
+/**
  * #oar-raft:#10 (daemon capability, on `ready.capabilities`): this daemon's
  * OAR host can run Cursor through the Cursor SDK (`@cursor/sdk`, in a Node
  * child per session). Advertised only on Linux, outside the single-file (SEA)
@@ -1178,30 +1335,53 @@ export const DAEMON_CAPABILITY_RUNTIME_HOST_OAR_GROK = "runtime-host:oar:grok";
 export const DAEMON_CAPABILITY_RUNTIME_HOST_OAR_CURSOR = "runtime-host:oar:cursor";
 /**
  * (daemon capability, on `ready.capabilities`): this daemon's OAR host can run
- * OpenCode (`opencode acp`: 1.x from 1.18.30, 2.x from 2.0.27, below 3).
- * Advertised on Linux and macOS (the OAR host runs only Codex on Windows).
- * The server asks for the OAR host for OpenCode only with this and its
- * `runtime-host:oar:opencode` capability (code-side flag retired, #oar-raft:#46),
- * so older Computers and Windows keep the legacy driver.
+ * OpenCode (`opencode acp`: 1.x from 1.18.30, 2.x from 2.0.27, below 3) by
+ * default without a server flag (code-side flag retired on Linux/macOS,
+ * #oar-raft:#46). Advertised on Linux and macOS; Windows advertises
+ * `runtime-host:oar:opencode:win32` instead so Windows rolls out behind its
+ * own server flag first (#oar-raft:#64).
  */
 export const DAEMON_CAPABILITY_RUNTIME_HOST_OAR_OPENCODE = "runtime-host:oar:opencode";
 /**
- * #oar-raft:#48 (daemon capability, on `ready.capabilities`): this daemon's
- * OAR host can run Pi through OAR's subprocess RPC runtime (`projectTrusted: false`).
- * Advertised on Linux and macOS outside SEA builds where Pi's `rpc-entry` resolves.
- * The server asks for the OAR host for Pi only with this and its
- * `agent_runtime_oar_pi` flag on, so older Computers keep the legacy driver.
+ * #oar-raft:#64 (daemon capability, on `ready.capabilities`): this Windows
+ * daemon's OAR host can run OpenCode (`opencode acp`: 1.x from 1.18.30, 2.x
+ * from 2.0.27, below 3). Kept separate from `runtime-host:oar:opencode` so
+ * Windows OpenCode rolls out behind `agent_runtime_oar_opencode_windows`
+ * (default off, 10% canary) without disturbing Linux/macOS default-on routing.
+ */
+export const DAEMON_CAPABILITY_RUNTIME_HOST_OAR_OPENCODE_WIN32 = "runtime-host:oar:opencode:win32";
+/**
+ * #oar-raft:#48, #oar-raft:#64 (daemon capability, on `ready.capabilities`):
+ * this daemon's OAR host can run Pi through OAR's subprocess RPC runtime
+ * (`projectTrusted: false`). Advertised on Linux, macOS, and Windows outside
+ * SEA and packaged Electron builds where Pi's `rpc-entry` resolves. The server
+ * asks for the OAR host for Pi only with this and its `agent_runtime_oar_pi`
+ * flag on, so older Computers keep the legacy driver.
  */
 export const DAEMON_CAPABILITY_RUNTIME_HOST_OAR_PI = "runtime-host:oar:pi";
 /**
- * #oar-raft:#48 (daemon capability, on `ready.capabilities`): this daemon's
- * OAR host can run Claude Code through OAR's generic launch path. Advertised on
- * Linux and macOS (never Windows until verified on a real machine). The server
- * asks for the OAR host for Claude only with this and its
- * `agent_runtime_oar_claude` flag on (default off), so older Computers keep the
- * legacy driver.
+ * #oar-raft:#48, #oar-raft:#64 (daemon capability, on `ready.capabilities`):
+ * this daemon's OAR host can run Claude Code through OAR's generic launch
+ * path. Advertised on Linux, macOS, and Windows (Windows launches with
+ * credentialed managed MCP or continuations decline back to legacy
+ * ClaudeDriver until OAR verifies regular-file MCP handoff on Windows). The
+ * server asks for the OAR host for Claude only with this and its
+ * `agent_runtime_oar_claude` flag on (default off), so older Computers keep
+ * the legacy driver.
  */
 export const DAEMON_CAPABILITY_RUNTIME_HOST_OAR_CLAUDE = "runtime-host:oar:claude";
+/**
+ * #oar-raft:#66 (daemon capability, on `ready.capabilities`): this daemon's
+ * OAR host is on a target with a pinned standalone native Kimi Code binary
+ * (`isKimiNativeSupportedTarget`: linux-x64/arm64, darwin-arm64/x64,
+ * win32-x64). Advertised on supported targets even before the binary is
+ * downloaded so `agent_runtime_oar_kimi` can route the first Kimi start to OAR,
+ * which triggers a non-blocking single-flight install while that start runs on
+ * in-process `kimi-sdk` (#oar-raft:#65). The server asks for the OAR host for
+ * `kimi-sdk` only with this and its `agent_runtime_oar_kimi` flag on (default
+ * off).
+ */
+export const DAEMON_CAPABILITY_RUNTIME_HOST_OAR_KIMI = "runtime-host:oar:kimi";
 /**
  * #proj-runtime:#67 (daemon capability, on `ready.capabilities`): this
  * daemon's turn-end compaction (`AgentConfig.turnEndCompaction`) resets its
@@ -1213,6 +1393,18 @@ export const DAEMON_CAPABILITY_RUNTIME_HOST_OAR_CLAUDE = "runtime-host:oar:claud
  * `turn_end_compaction` flag says.
  */
 export const DAEMON_CAPABILITY_TURN_END_COMPACTION_V2 = "turn-end-compaction:v2";
+/**
+ * #oar-raft:#58 (daemon capability, on `ready.capabilities`): this daemon's
+ * warm wake recycle (`AgentConfig.wakeRecycleWarm`) includes the
+ * `#proj-runtime:#87` outside-turn / background-task guards (#16004) and
+ * excludes `antigravity` until OAR/daemon track `invoke_subagent` background
+ * sub-agents (#proj-runtime:#92). Older Computers obey `wakeRecycleWarm`
+ * without those guards, so the server sends `wakeRecycleWarm` (at
+ * `agent:start`, `agent:config` and in `server:features`) only to a
+ * connection that advertised this; every other daemon stays off whatever the
+ * `wake_recycle_warm` flag says.
+ */
+export const DAEMON_CAPABILITY_WAKE_RECYCLE_WARM_V2 = "wake-recycle-warm:v2";
 /**
  * #proj-runtime:#80 (daemon capability, on `ready.capabilities`): the daemon
  * builds unified constructed initial context (warm panel from prior OAR session
@@ -1277,6 +1469,28 @@ export const DAEMON_CAPABILITY_AGENT_CONFIG_INTERRUPT = "agent:config-interrupt-
 export const DAEMON_CAPABILITY_CODEX_SERVICE_TIER_V1 = "agent:runtime-config-service-tier-v1";
 
 /**
+ * Task #113 (daemon capability, on `ready.capabilities`): the daemon reads
+ * `runtimeConfig.codexAccess` and launches Codex in that mode (Auto: Codex's
+ * workspace-write sandbox; inherit: the agent's own Codex config), or refuses
+ * the start; it never falls back to full access. The Server stores a
+ * codexAccess value for an agent, and starts or moves such an agent, only on a
+ * Computer that advertises this: an older daemon would drop the field and run
+ * with full access.
+ */
+export const DAEMON_CAPABILITY_CODEX_ACCESS_V1 = "codex-access:v1";
+
+/**
+ * #proj-runtime:#124 (daemon capability, on `ready.capabilities`): the daemon
+ * registers the deprecated in-process `pi-sdk` driver alongside `pi` and
+ * `builtin`. When a migrated `runtime = "pi-sdk"` agent targets an older
+ * Computer that does not advertise this capability, the Server transparently
+ * dispatches `"pi"` on the wire (`agent:start`, `agent:config`, and
+ * `machine:runtime_models:detect`, never on OAR) because older daemons run
+ * `"pi"` on the same in-process Pi SDK driver.
+ */
+export const DAEMON_CAPABILITY_RUNTIME_PI_SDK = "runtime:pi-sdk";
+
+/**
  * Focus (daemon capability, on `ready.capabilities`): the daemon reads
  * `AgentConfig.agentFocus` and `AgentMessage.focused`. The server sends
  * either only to a Computer that advertised this, so the `agent_focus_v0`
@@ -1293,6 +1507,15 @@ export const DAEMON_CAPABILITY_AGENT_FOCUS_V1 = "agent:focus-v1";
  * catch-up (#1221): it stays owed for the next start.
  */
 export const DAEMON_CAPABILITY_CONTROL_START_CATCHUP_V1 = "agent:control-start-catchup-v1";
+
+/**
+ * #wg-ax:#60: the daemon renders `AgentMessage.catchup_skipped_earlier` directly
+ * above the first delivered message of a conversation in cold-start catch-up.
+ * The server uses newest-first catch-up selection only for a Computer that
+ * advertises this; older daemons keep oldest-first so earlier unread rows are
+ * never silently marked read without telling the agent.
+ */
+export const DAEMON_CAPABILITY_CATCHUP_NEWEST_FIRST_V1 = "agent:catchup-newest-first-v1";
 
 /**
  * The runner credential ids a `ready` frame says the daemon holds, or null
@@ -1380,6 +1603,14 @@ export const SERVER_CAPABILITY_MIGRATION_IGNORED_PARTIAL_V1 = "migration:ignored
  * unreadable files either way.
  */
 export const SERVER_CAPABILITY_MIGRATION_SKIPPED_UNREADABLE_V1 = "migration:skipped-unreadable-v1";
+/**
+ * Server capability (on `machine:context.capabilities`): the server accepts
+ * `transferSummary.ignoreLinesNotApplied` (shared agentMigration.ts) in a
+ * migration control manifest and names those lines in the receipt. A Computer
+ * includes that field only when the Server advertises this; the lines are not
+ * applied either way.
+ */
+export const SERVER_CAPABILITY_MIGRATION_IGNORE_LINES_NOT_APPLIED_V1 = "migration:ignore-lines-not-applied-v1";
 /**
  * Server capability (on `machine:context.capabilities`): the server accepts
  * `userIgnoreAdditions` (the receipt, ./agentMigrationUserIgnore) in a migration
@@ -1514,6 +1745,52 @@ export function computerUpgradeInstallerReportOfReceipt(receipt: ComputerLastUpg
   });
 }
 
+/**
+ * #140 upgrade dedupe: the Computer service answered a web upgrade with
+ * `already-running`, another request's installer is still running on the
+ * machine (the service keeps its claim until that installer exits or writes
+ * its receipt). The daemon sends `code: upgrade_already_running` with the
+ * running request on `computer:upgrade:done`; a Server that knows it marks
+ * the later request as joined to the running one, which it then follows.
+ * Older Servers settle it failed, as before this existed.
+ */
+export const COMPUTER_UPGRADE_ALREADY_RUNNING_CODE = "upgrade_already_running";
+
+export interface ComputerUpgradeAlreadyRunning {
+  /** The request whose installer is running. */
+  runningRequestId: string;
+  /** Its exact target, when it asked for one. */
+  runningTargetVersion?: string;
+}
+
+const COMPUTER_UPGRADE_ALREADY_RUNNING_KEY = "computerUpgradeAlreadyRunning";
+
+/** Bounded, plain: a request id is a UUID; a version is checked by the Server against its own target. */
+function boundedToken(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 && value.length <= 128 && /^[A-Za-z0-9._+-]+$/u.test(value) ? value : null;
+}
+
+/** The running request from a `computer:upgrade:done` (or a thrown error's report), validated, else null. */
+export function parseComputerUpgradeAlreadyRunning(value: { runningRequestId?: unknown; runningTargetVersion?: unknown } | null | undefined): ComputerUpgradeAlreadyRunning | null {
+  const runningRequestId = boundedToken(value?.runningRequestId);
+  if (!runningRequestId) return null;
+  const runningTargetVersion = boundedToken(value?.runningTargetVersion);
+  return { runningRequestId, ...(runningTargetVersion ? { runningTargetVersion } : {}) };
+}
+
+/** As withComputerUpgradeInstallerReport: the relay's `already-running` rides on the error it throws to the daemon. */
+export function withComputerUpgradeAlreadyRunning<E extends Error>(error: E, running: ComputerUpgradeAlreadyRunning): E {
+  Object.defineProperty(error, COMPUTER_UPGRADE_ALREADY_RUNNING_KEY, { value: running, enumerable: false });
+  return error;
+}
+
+/** The running request a thrown error carries (withComputerUpgradeAlreadyRunning), validated, else null. */
+export function computerUpgradeAlreadyRunningOfError(error: unknown): ComputerUpgradeAlreadyRunning | null {
+  if (typeof error !== "object" || error === null) return null;
+  const running = (error as Record<string, unknown>)[COMPUTER_UPGRADE_ALREADY_RUNNING_KEY];
+  return typeof running === "object" && running !== null ? parseComputerUpgradeAlreadyRunning(running) : null;
+}
+
 const COMPUTER_UPGRADE_INSTALLER_REPORT_KEY = "computerUpgradeInstallerReport";
 
 /**
@@ -1549,7 +1826,9 @@ export function computerUpgradeInstallerReportOfError(error: unknown): ComputerU
  *     (raft-computer-installer receipt code `earlier_recovery_pending`).
  * `unit` / `killMode` / `scope` only when the reason names them.
  * A web bundle older than `earlier_recovery_pending` renders an unknown
- * reason with the generic systemd-unit copy until it reloads.
+ * reason with the generic systemd-unit copy until it reloads, so a new kind
+ * of failure that needs other advice gets its own field instead (`disk_full`:
+ * `upgradeRequest.diskFull`, ComputerUpgradeDiskFull).
  */
 export type ComputerUpgradeFailureHint = ComputerUpgradeUnitFailureHint | { reason: "earlier_recovery_pending" };
 /** The failure hints about the systemd unit the Computer runs under. */
@@ -1726,6 +2005,12 @@ export type AgentWakeRefusedReason =
    * matches the server's start refusals. Older daemons log it as unknown.
    */
   | "computer_access_revoked"
+  /**
+   * The agent's runtime is retired (`isRuntimeRetired`): no start, human or
+   * automatic, until its owner switches its runtime. The wake's item stays
+   * waiting. Older daemons log it as an unknown reason.
+   */
+  | "runtime_retired"
   /** task #1119: automatic wakes are paused after consecutive early exits; a human start lifts it. */
   | "wake_crash_loop_blocked"
   /**
@@ -1800,7 +2085,7 @@ export type ServerToMachineMessage =
    *  - `humanStart`: an explicit human start (RFC 071 §5 E3). The daemon's
    *    local refusal of automatic starts does not apply to it.
    */
-  | { type: "agent:start"; agentId: string; config: AgentConfig; wakeMessage?: AgentMessage; wakeMessageTransient?: boolean; resumeMessages?: AgentMessage[]; unreadSummary?: Record<string, number>; resumePrompt?: string; launchId?: string; startDispatchId?: string; traceparent?: string; catchupBatchId?: string; breakerGeneration?: number; takeoverEpoch?: number; humanStart?: boolean; /** Additive (task #365): the connection the server claimed this automatic start against; the daemon refuses it on any other connection. */ connectionEpochId?: string; /** Additive (reconciler step 11): the server's revision of `config`; an `agent:config` at or below it is stale. Absent on older servers. */ configRevision?: number; /** Additive: the open tasks the agent holds, sent only on a start that resumes its session with no wake message and no resume prompt, so the daemon's resume input does not tell an agent with unfinished work to stop. Older daemons ignore it; absent = today's behaviour. */ openTasks?: AgentStartOpenTasks }
+  | { type: "agent:start"; agentId: string; config: AgentConfig; wakeMessage?: AgentMessage; wakeMessageTransient?: boolean; resumeMessages?: AgentMessage[]; unreadSummary?: Record<string, number>; resumePrompt?: string; launchId?: string; startDispatchId?: string; traceparent?: string; catchupBatchId?: string; breakerGeneration?: number; takeoverEpoch?: number; humanStart?: boolean; /** Additive (task #365): the connection the server claimed this automatic start against; the daemon refuses it on any other connection. */ connectionEpochId?: string; /** Additive (reconciler step 11): the server's revision of `config`; an `agent:config` at or below it is stale. Absent on older servers. */ configRevision?: number; /** Additive: the open tasks the agent holds, sent only on a start that resumes its session with no wake message and no resume prompt, so the daemon's resume input does not tell an agent with unfinished work to stop. Older daemons ignore it; absent = today's behaviour. */ openTasks?: AgentStartOpenTasks; /** Additive: a Worker's untaken end reports (workerEvents.ts AgentStartWorkerEndReport), only to a daemon with DAEMON_CAPABILITY_WORKER_END_REPORT. */ workerEndReports?: import("./workerEvents").AgentStartWorkerEndReport[] }
   /**
    * Reconciler step 11 (`DAEMON_CAPABILITY_AGENT_CONFIG_PUSH`): the agent's
    * current config, for a daemon that runs or starts it. `revision` grows
@@ -1839,6 +2124,28 @@ export type ServerToMachineMessage =
    */
   | { type: "machine:proc_job:stop"; requestId: string; agentId: string; name: string; stoppedBy: string | null }
   /**
+   * Worker v1 (docs/contracts/worker-snapshot.md): a person's Stop of one of
+   * an agent's Workers from its Workers panel. Named by the agent and the
+   * Worker's name only. `stoppedBy`: that person's handle, filled in by the
+   * server from the signed-in person; null when it is not a valid handle.
+   * Sent only to a daemon with DAEMON_CAPABILITY_WORKER_STOP.
+   */
+  | { type: "agent:worker:stop"; requestId: string; agentId: string; worker: string; stoppedBy: string | null }
+  /**
+   * Worker v1 observability (docs/contracts/worker-events.md): the answer to
+   * `agent:worker:events`: per Worker launch, the highest seq kept (strict
+   * `workerEventsAckSchema`). The daemon forgets those events.
+   */
+  | { type: "agent:worker:events:ack"; acks: import("./workerEvents").WorkerEventsAck }
+  /**
+   * Worker v1 observability: people's messages an agent's Workers (or the
+   * agent after a hand-back) were waiting to answer no longer wait: the
+   * message was deleted (`messageIds`, how `deleted`), or the agent is out of
+   * these channels (removed, left, the channel archived; `channelIds`, how
+   * `agent_left`). Sent only to a daemon with DAEMON_CAPABILITY_WORKER_WAIT_SIGNALS.
+   */
+  | { type: "agent:worker:waits:end"; agentId: string; how: "deleted" | "agent_left"; messageIds?: string[]; channelIds?: string[] }
+  /**
    * Answer to a daemon `agent:wake:request` (task #1103). `dispatched` means
    * the Server issued its ordinary `agent:start` for this agent; `refused` is
    * terminal for this request and carries why, so the daemon can surface it
@@ -1857,6 +2164,12 @@ export type ServerToMachineMessage =
   // DAEMON_CAPABILITY_COMPUTER_UPGRADE_DRAIN_V1) waits for the agents to
   // finish their current work before the installer runs; see ./computerUpgradeDrain.
   | { type: "computer:upgrade"; operationId?: string; requestId?: string; targetVersion?: string; drain?: import("./computerUpgradeDrain").ComputerUpgradeDrainRequest }
+  /**
+   * #140: download this upgrade while idle, run nothing, answer nothing.
+   * Only to a Computer advertising COMPUTER_CAPABILITY_UPGRADE_PREFETCH_V1;
+   * see ./computerUpgradePrefetch.
+   */
+  | import("./computerUpgradePrefetch").ComputerUpgradePrefetchMessage
   | { type: "computer:lifecycle:receipt"; operationId: string; phase: "shutdown" | "ready" }
   /**
    * "On this computer" checks (DAEMON_CAPABILITY_COMPUTER_CHECKS only;
@@ -1885,6 +2198,12 @@ export type ServerToMachineMessage =
       type: "agent:diagnostic:feedback_transcript"; agentId: string; feedbackReportId: string; requestId: string; feedbackReportGeneratedAt?: string; feedbackReportTimeSource?: FeedbackTranscriptReportTimeSource; includeMachineLogTail?: boolean;
       /** Additive; older daemons ignore it. See FeedbackTranscriptSessionLookup. */
       sessionLookup?: FeedbackTranscriptSessionLookup;
+      /**
+       * #132: the machine OWNER asked for the Computer diagnostics bundle. Only
+       * `{ scope, from, to }` (see feedbackDiagnosticsBundle.ts); never a path.
+       * Sent only to daemons advertising DAEMON_CAPABILITY_FEEDBACK_DIAGNOSTICS_BUNDLE.
+       */
+      diagnosticsBundle?: FeedbackDiagnosticsBundleRequest;
     }
   /**
    * Ask the daemon to re-emit current activity ground-truth for an agent.
@@ -1900,7 +2219,11 @@ export type ServerToMachineMessage =
    * Introduced 2026-05-02 #engineering:72283cf7 task #340 (#1).
    */
   | { type: "agent:activity_probe"; agentId: string; probeId: string; purpose: "sweep" | "manual" }
-  | { type: "machine:workspace:scan" }
+  /**
+   * `requestId` (server 2026-11+): echoed on the result, so an answer meets its own request.
+   * `refresh`: a person asked; the daemon skips its cached answer (daemons before it always scan).
+   */
+  | { type: "machine:workspace:scan"; requestId?: string; refresh?: boolean }
   | { type: "machine:workspace:delete"; directoryName: string }
   /**
    * `force`: bypass the daemon's model-list cache (a form's refresh action).
@@ -2020,9 +2343,22 @@ export type ServerToMachineMessage =
    * DAEMON_CAPABILITY_RUNTIME_INSTALL: run the runtime's own installer on this
    * Computer (a person confirmed the plan; never sent on its own). Only the
    * runtime: what runs is OAR's. Answered by `:install:result`; after an
-   * install the daemon re-detects its runtimes.
+   * install the daemon re-detects its runtimes. `failureReason`: the server
+   * (and the page that asked: the server sets this only when the page's
+   * request says so) reads a `failed` result's `reason`; a Computer sends it
+   * only when this is set (runtimeInstallResultSchema). `outputTail`: the
+   * same for a `failed` result's redacted `outputTail` (an older Computer
+   * ignores the field and sends none).
    */
-  | { type: "machine:runtime:install"; requestId: string; runtime: RuntimeAuthRuntime }
+  | { type: "machine:runtime:install"; requestId: string; runtime: RuntimeAuthRuntime; failureReason?: true; outputTail?: true }
+  /**
+   * DAEMON_CAPABILITY_RUNTIME_PREFLIGHT (#proj-raft-computer:#135): whether an
+   * agent on `runtime` (a Raft runtime id) and `model`, signed in with this
+   * Computer's own login, could answer here; asked before a person moves the
+   * agent here. Read only: no session, no model request, no usage read.
+   * Answered by `:preflight:result`.
+   */
+  | { type: "machine:runtime:preflight"; requestId: string; runtime: string; model?: string }
   /**
    * DAEMON_CAPABILITY_RUNTIME_AUTH_QWEN_PROVIDER: the model providers a
    * runtime with `connect_provider` (Qwen Code) offers on this Computer, for
@@ -2100,6 +2436,12 @@ export type ServerToMachineMessage =
        * Absent or false: the source sends the summary without it.
        */
       targetAcceptsSkippedUnreadable?: boolean;
+      /**
+       * Source lease only: the target Computer accepts `ignoreLinesNotApplied`
+       * in the transfer summary (AGENT_MIGRATION_TARGET_IGNORE_LINES_NOT_APPLIED_CAPABILITY).
+       * Absent or false: the source sends the summary without it.
+       */
+      targetAcceptsIgnoreLinesNotApplied?: boolean;
       /**
        * Source lease only (Computer 1.0.63+, AGENT_MIGRATION_SOURCE_USER_IGNORE_CAPABILITY):
        * paths the user picked to leave behind. Read it with
@@ -2288,11 +2630,15 @@ export type CredentialInvalidReason = (typeof CREDENTIAL_INVALID_REASONS)[number
 /**
  * Why the daemon stopped counting the credential invalid: the credentials
  * changed (web login, provider connect), a turn on it produced model output,
- * a person stopped the agent (Retry, restart), or the agent's model changed
- * (`user_model_access` only). Trace data on the server: a cause it does not
+ * a person stopped the agent (Retry, restart), the agent's model changed
+ * (`user_model_access` only), or the daemon's trial of the sign-in (its
+ * account-usage read) found it working (`trial_passed`), or the record
+ * expired (`expired`, #proj-runtime:#107: every credential hold ends after
+ * `CREDENTIAL_INVALID_HOLD_MAX_MS` without fresh evidence; no evidence it
+ * works, the next real request decides). Trace data on the server: a cause it does not
  * know (a newer daemon) still lifts, reported as `other`.
  */
-export const CREDENTIAL_RESTORED_RELEASE_CAUSES = ["credentials_changed", "model_output", "explicit_stop", "model_changed"] as const;
+export const CREDENTIAL_RESTORED_RELEASE_CAUSES = ["credentials_changed", "model_output", "explicit_stop", "model_changed", "trial_passed", "expired"] as const;
 export type CredentialRestoredReleaseCause = (typeof CREDENTIAL_RESTORED_RELEASE_CAUSES)[number];
 
 export type CredentialRestoredMessage = Extract<MachineToServerMessage, { type: "agent:credential:restored" }>;
@@ -2453,8 +2799,34 @@ export const SPAWN_FAILURE_REASONS = [
   // same error N times, N crashes in a row) and gave the agent back. Sent only
   // to a server that advertises SERVER_CAPABILITY_STICKY_FAILURE_REASONS_V1.
   "runtime_repeated_failure",
+  // #116: the start needs a runtime the Computer is still installing (the
+  // Cursor SDK on a Linux single-file Computer), or whose install failed and
+  // is retried later; the agent's session is kept and the Computer asks for
+  // the start again once the install is ready. Not counted toward
+  // START_FAILURE_THRESHOLD (UNCOUNTED_SPAWN_FAILURE_REASONS). An older server
+  // drops the typed carrier for a reason it does not know, so it does not
+  // count it either; the daemon's text still shows.
+  "runtime_install_pending",
+  // #proj-runtime:#118: the runtime needs a sign-in on the Computer that only
+  // a person can give, and nothing else there can run the agent instead (the
+  // Cursor SDK signed out on a Computer with no Cursor CLI). The start says
+  // how to sign in. Not counted toward START_FAILURE_THRESHOLD
+  // (UNCOUNTED_SPAWN_FAILURE_REASONS): once signed in, the next automatic
+  // wake starts the agent, with no pause to lift first. An older server drops
+  // the typed carrier for a reason it does not know, so it does not count it
+  // either; the daemon's text still shows.
+  "runtime_signed_out",
 ] as const;
 export type SpawnFailureReason = (typeof SPAWN_FAILURE_REASONS)[number];
+
+/**
+ * #116: start failures that say the Computer is not ready yet rather than that
+ * the start failed: the server's wake breaker does not count them, so several
+ * messages during one install never pause automatic wakes.
+ * #proj-runtime:#118: nor while the runtime waits for a person's sign-in
+ * (`runtime_signed_out`): signing in is enough, no pause to lift after it.
+ */
+export const UNCOUNTED_SPAWN_FAILURE_REASONS: readonly SpawnFailureReason[] = ["runtime_install_pending", "runtime_signed_out"];
 
 /**
  * task #1242 — how the daemon's PATH lookup ended when a start failed with
@@ -2588,6 +2960,308 @@ export function isCredentialHoldReason(value: unknown): value is CredentialHoldR
  */
 export interface CredentialHoldActivityDiagnostic {
   reason: CredentialHoldReason;
+}
+
+/**
+ * Why the daemon holds an agent's deliveries (it delivers nothing to it until
+ * the hold ends): its credential is counted invalid (`credential_invalid`:
+ * rejected sign-in, plan without the model, exhausted balance), or a
+ * provider limit on its credential is waiting out (`provider_limit`).
+ */
+export const DELIVERY_HOLD_REASONS = ["credential_invalid", "provider_limit"] as const;
+export type DeliveryHoldReason = (typeof DELIVERY_HOLD_REASONS)[number];
+
+/** Which provider limit holds the deliveries: a used-up quota, or a short rate-limit backoff. */
+export const PROVIDER_LIMIT_HOLD_KINDS = ["quota_exhausted", "transient_rate_limit"] as const;
+export type ProviderLimitHoldKind = (typeof PROVIDER_LIMIT_HOLD_KINDS)[number];
+
+export function isDeliveryHoldReason(value: unknown): value is DeliveryHoldReason {
+  return typeof value === "string" && (DELIVERY_HOLD_REASONS as readonly string[]).includes(value);
+}
+
+export function isProviderLimitHoldKind(value: unknown): value is ProviderLimitHoldKind {
+  return typeof value === "string" && (PROVIDER_LIMIT_HOLD_KINDS as readonly string[]).includes(value);
+}
+
+/**
+ * Typed carrier on every `agent:activity` frame (idle, working, heartbeat,
+ * probe reply) a daemon advertising DAEMON_CAPABILITY_DELIVERY_HOLD_V1 sends
+ * while it holds the agent's deliveries; such a daemon's frame without it
+ * means "not held". Unlike `credentialHold` it is not tied to a detail kind,
+ * so a working frame does not end it. `since`: when the hold's record was
+ * made (daemon clock, ms). `untilMs`: when a provider-limit wait ends (the
+ * reported reset when the provider gave one). `detail` is optional so a
+ * reader that does not know a newer daemon's sub-reason still shows the hold.
+ * Never error text, account or credential data.
+ */
+export type DeliveryHoldActivityDiagnostic =
+  | { reason: "credential_invalid"; detail?: CredentialHoldReason; since: number }
+  | {
+    reason: "provider_limit";
+    detail?: ProviderLimitHoldKind;
+    untilMs?: number;
+    since: number;
+    /**
+     * #proj-runtime:#106: the model whose own window is used up (Claude's
+     * per-model window, e.g. "Fable"): only that model's agents are held.
+     * Absent: the limit is the whole sign-in's (or unknown).
+     */
+    model?: string;
+    /** #proj-runtime:#106: the limiting window, when the provider named it (`PROVIDER_LIMIT_WINDOWS`). */
+    window?: ProviderLimitWindow;
+    /** #proj-runtime:#106: the reset the provider reported (epoch ms, daemon clock); `untilMs` may wait a little past it. */
+    resetsAtMs?: number;
+  };
+
+/**
+ * #proj-runtime:#106: the provider limit windows a delivery hold names
+ * (Claude Code's `rateLimitType` values). A reader drops one it does not
+ * know and keeps the hold.
+ */
+export const PROVIDER_LIMIT_WINDOWS = ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "seven_day_overage_included", "overage"] as const;
+export type ProviderLimitWindow = (typeof PROVIDER_LIMIT_WINDOWS)[number];
+
+export function isProviderLimitWindow(value: unknown): value is ProviderLimitWindow {
+  return typeof value === "string" && (PROVIDER_LIMIT_WINDOWS as readonly string[]).includes(value);
+}
+
+/** Longest `deliveryHold.model` kept (a display name such as "Fable"); a longer one is dropped. */
+export const DELIVERY_HOLD_MODEL_MAX_LENGTH = 64;
+
+/**
+ * The shortest `transient_rate_limit` wait the daemon states as a delivery
+ * hold. A shorter rate-limit backoff (a few seconds after a 429) is no
+ * "can't respond" news: stating it would re-state every agent on a shared
+ * sign-in at its start and end, to every member, and flash the status.
+ * `quota_exhausted` and `credential_invalid` holds are always stated.
+ */
+export const DELIVERY_HOLD_TRANSIENT_MIN_MS = 60_000;
+
+/**
+ * Whether a daemon states this hold (`deliveryHold`): always, except a
+ * `transient_rate_limit` whose whole wait (`untilMs - since`) is shorter
+ * than DELIVERY_HOLD_TRANSIENT_MIN_MS. Decided on the whole wait, not the
+ * time left, so a stated hold stays stated until it ends.
+ */
+export function isStatedDeliveryHold(hold: DeliveryHoldActivityDiagnostic): boolean {
+  if (hold.reason !== "provider_limit" || hold.detail !== "transient_rate_limit") return true;
+  return hold.untilMs !== undefined && hold.untilMs - hold.since >= DELIVERY_HOLD_TRANSIENT_MIN_MS;
+}
+
+/**
+ * Daemon capability (on `ready.capabilities`): every activity frame states
+ * the agent's delivery hold (`deliveryHold`, absent: not held). The server
+ * reads the field only from a daemon that advertises it, and keeps it across
+ * its own writes; an older daemon only sends `credentialHold` on idle frames.
+ */
+export const DAEMON_CAPABILITY_DELIVERY_HOLD_V1 = "agent:delivery-hold-v1";
+
+function finiteMs(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+/**
+ * Parse an untrusted `deliveryHold` (wire or stored JSON). An unknown reason
+ * or a missing `since` is no hold (null); an unknown `detail` or `window` is
+ * dropped and the hold kept; `untilMs`, `model`, `window` and `resetsAtMs`
+ * are kept only on a provider limit.
+ */
+export function parseDeliveryHoldActivityDiagnostic(value: unknown): DeliveryHoldActivityDiagnostic | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const since = finiteMs(record.since);
+  if (since === undefined) return null;
+  if (record.reason === "credential_invalid") {
+    return { reason: "credential_invalid", ...(isCredentialHoldReason(record.detail) ? { detail: record.detail } : {}), since };
+  }
+  if (record.reason === "provider_limit") {
+    const untilMs = finiteMs(record.untilMs);
+    const resetsAtMs = finiteMs(record.resetsAtMs);
+    const model = typeof record.model === "string" ? record.model.trim() : "";
+    return {
+      reason: "provider_limit",
+      ...(isProviderLimitHoldKind(record.detail) ? { detail: record.detail } : {}),
+      ...(untilMs !== undefined ? { untilMs } : {}),
+      since,
+      ...(model && model.length <= DELIVERY_HOLD_MODEL_MAX_LENGTH ? { model } : {}),
+      ...(isProviderLimitWindow(record.window) ? { window: record.window } : {}),
+      ...(resetsAtMs !== undefined ? { resetsAtMs } : {}),
+    };
+  }
+  return null;
+}
+
+/**
+ * #proj-runtime:#108: a daemon-side wait that has lasted long enough to tell
+ * the agent's owner, stated on every `agent:activity` frame while it lasts
+ * (absent: none). The server tells the owner once per agent and key
+ * (`wake_loop_parked`: the message; `config_waiting`: the launch) and
+ * ignores a kind it does not know. Ids, counts and times only.
+ * - `wake_loop_parked`: the daemon's wake-loop guard stopped offering one
+ *   message (it started turns in a row with no progress) and the trial
+ *   offer at the park's end made no progress either. `parks`: how many
+ *   times it was parked (>= 2); `untilMs`: the next trial (daemon clock).
+ * - `config_waiting`: a runtime spec restart (a changed config) has waited
+ *   `heldMs` for the agent's current turn to end (`reason` `agent_busy`).
+ */
+export type AgentWaitNoticeDiagnostic =
+  | { kind: "wake_loop_parked"; messageId: string; parks: number; untilMs: number }
+  | { kind: "config_waiting"; gate: "spec_restart"; reason: string; heldMs: number; since: number };
+
+/** Longest id or reason kept from a `waitNotice`; a longer one makes it no notice. */
+export const AGENT_WAIT_NOTICE_TOKEN_MAX_LENGTH = 128;
+
+function waitNoticeToken(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 && value.length <= AGENT_WAIT_NOTICE_TOKEN_MAX_LENGTH ? value : undefined;
+}
+
+/** Parse an untrusted `waitNotice`. An unknown kind or a missing field is no notice (null). */
+export function parseAgentWaitNoticeDiagnostic(value: unknown): AgentWaitNoticeDiagnostic | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  if (record.kind === "wake_loop_parked") {
+    const messageId = waitNoticeToken(record.messageId);
+    const untilMs = finiteMs(record.untilMs);
+    const parks = typeof record.parks === "number" && Number.isInteger(record.parks) && record.parks >= 1 ? record.parks : undefined;
+    if (!messageId || untilMs === undefined || parks === undefined) return null;
+    return { kind: "wake_loop_parked", messageId, parks, untilMs };
+  }
+  if (record.kind === "config_waiting") {
+    const reason = waitNoticeToken(record.reason);
+    const heldMs = finiteMs(record.heldMs);
+    const since = finiteMs(record.since);
+    if (record.gate !== "spec_restart" || !reason || heldMs === undefined || since === undefined) return null;
+    return { kind: "config_waiting", gate: "spec_restart", reason, heldMs, since };
+  }
+  return null;
+}
+
+/**
+ * Daemon capability (on `ready.capabilities`): this daemon acks
+ * `agent:deliver` (`agent:delivery:ack`) only once the agent's runtime took
+ * the input. An older daemon acks on custody: when it has the message, which
+ * may then wait behind a delivery hold. The server reads the hold frames
+ * (`agent:delivery:hold`, `agent:delivery:pending`, a held rejection) only
+ * from a daemon advertising it.
+ */
+export const DAEMON_CAPABILITY_DELIVER_ACK_ON_TAKE_V1 = "agent:deliver-ack-on-take-v1";
+
+/**
+ * Server capability (on `machine:context.capabilities`): the server reads a
+ * capable daemon's (DAEMON_CAPABILITY_DELIVER_ACK_ON_TAKE_V1)
+ * `agent:delivery:hold`, `agent:delivery:pending` and
+ * `agent:delivery:rejected` with `reason: "held"`: while the agent is held
+ * it keeps the agent's deliveries in its own inbox, a held rejection returns
+ * the delivery to it (no start), and a pending delivery the daemon keeps
+ * renewing is never re-sent. A daemon sends those only to a server that
+ * advertises this. See docs/contracts/agent-delivery-hold.md.
+ */
+export const SERVER_CAPABILITY_DELIVERY_HOLD_V1 = "agent:delivery-hold-server-v1";
+
+/**
+ * How often a daemon renews `agent:delivery:pending` for a delivery it still
+ * holds for the runtime (a long turn). The server re-sends a pending delivery
+ * only once renewals stop: AGENT_DELIVERY_PENDING_LAPSE_MS after the last.
+ */
+export const AGENT_DELIVERY_PENDING_RENEW_MS = 10 * 60_000;
+/** Without a renewal for this long, the server treats a pending delivery as lost and re-sends it. */
+export const AGENT_DELIVERY_PENDING_LAPSE_MS = 30 * 60_000;
+
+/** The two states of an `agent:delivery:hold` frame. */
+export const AGENT_DELIVERY_HOLD_STATES = ["held", "released"] as const;
+export type AgentDeliveryHoldState = (typeof AGENT_DELIVERY_HOLD_STATES)[number];
+
+export type AgentDeliveryHoldMessage = Extract<MachineToServerMessage, { type: "agent:delivery:hold" }>;
+
+/**
+ * #proj-runtime:#106: why a daemon ended a stated hold (`releaseCause` on a
+ * `released` frame):
+ * - `ledger`: the daemon's limit ledger released it on evidence (model
+ *   output, a sign-in change, a usage read with room, a redeemed reset);
+ * - `trial_passed`: a held delivery tried on the sign-in went through;
+ * - `wait_ended`: the wait ran out with no evidence (the legacy host's backoff);
+ * - `stopped`: a person stopped or retried the agent;
+ * - `left`: the agent left the host (a stop, a move, the process gone);
+ * - `superseded`: another hold on another sign-in took its place;
+ * - `other`: a cause this server does not know (a newer daemon's).
+ * Only `ledger` and `trial_passed` are evidence of recovery.
+ */
+export const AGENT_DELIVERY_HOLD_RELEASE_CAUSES = ["ledger", "trial_passed", "wait_ended", "stopped", "left", "superseded", "other"] as const;
+export type AgentDeliveryHoldReleaseCause = (typeof AGENT_DELIVERY_HOLD_RELEASE_CAUSES)[number];
+
+/**
+ * Whether a `released` frame is evidence the agent can reply again. A frame
+ * without `releaseCause` (a daemon before #106) counts as evidence, as
+ * before; see the known residual in docs/contracts/agent-delivery-hold.md.
+ */
+export function isDeliveryHoldReleaseEvidence(releaseCause: AgentDeliveryHoldReleaseCause | null): boolean {
+  return releaseCause === null || releaseCause === "ledger" || releaseCause === "trial_passed";
+}
+
+/**
+ * The server's reading of an untrusted `agent:delivery:hold` frame: null
+ * without an agent, a known state or a known reason (`DELIVERY_HOLD_REASONS`,
+ * the values of `deliveryHold.reason`). `untilMs` is kept only on a provider
+ * limit; times must be finite and not negative, else they are dropped.
+ * `releaseCause` is read only on `released`.
+ */
+export function parseAgentDeliveryHoldMessage(msg: unknown): {
+  agentId: string;
+  launchId: string | null;
+  state: AgentDeliveryHoldState;
+  reason: DeliveryHoldReason;
+  untilMs: number | null;
+  nextTrialAtMs: number | null;
+  /** `released` only; null when absent (an older daemon); an unknown value reads as `other`. */
+  releaseCause: AgentDeliveryHoldReleaseCause | null;
+} | null {
+  if (!msg || typeof msg !== "object" || Array.isArray(msg)) return null;
+  const candidate = msg as Record<string, unknown>;
+  if (candidate.type !== "agent:delivery:hold") return null;
+  if (typeof candidate.agentId !== "string" || !candidate.agentId) return null;
+  const state = AGENT_DELIVERY_HOLD_STATES.find((each) => each === candidate.state);
+  if (!state || !isDeliveryHoldReason(candidate.reason)) return null;
+  const reason = candidate.reason;
+  return {
+    agentId: candidate.agentId,
+    launchId: typeof candidate.launchId === "string" && candidate.launchId ? candidate.launchId : null,
+    state,
+    reason,
+    untilMs: reason === "provider_limit" ? finiteMs(candidate.untilMs) ?? null : null,
+    nextTrialAtMs: finiteMs(candidate.nextTrialAtMs) ?? null,
+    releaseCause: state !== "released" || typeof candidate.releaseCause !== "string"
+      ? null
+      : AGENT_DELIVERY_HOLD_RELEASE_CAUSES.find((each) => each === candidate.releaseCause) ?? "other",
+  };
+}
+
+/**
+ * Why the daemon refused an `agent:deliver` (`agent:delivery:rejected`):
+ * - `no_process`: no running process and no cached config to wake it (task
+ *   #1113); the server falls back to an `agent:start` carrying the message.
+ * - `held`: the agent's deliveries are held (`agent:delivery:hold`); the
+ *   server must not start the agent for it, and keeps the delivery in its
+ *   own inbox until the hold ends. A server that does not read it treats
+ *   every rejection as `no_process`, so a daemon sends it only to a server
+ *   advertising SERVER_CAPABILITY_DELIVERY_HOLD_V1.
+ */
+export const AGENT_DELIVERY_REJECTED_REASONS = ["no_process", "held"] as const;
+export type AgentDeliveryRejectedReason = (typeof AGENT_DELIVERY_REJECTED_REASONS)[number];
+
+export function isAgentDeliveryRejectedReason(value: unknown): value is AgentDeliveryRejectedReason {
+  return typeof value === "string" && (AGENT_DELIVERY_REJECTED_REASONS as readonly string[]).includes(value);
+}
+
+/**
+ * Whether two holds are the same state (absent equals absent): reason,
+ * detail, end, and a provider limit's model, window and reset. `since` is not compared: the same rejection recorded again
+ * moves it without changing what holds the agent, and is no news.
+ */
+export function sameDeliveryHold(a: DeliveryHoldActivityDiagnostic | null | undefined, b: DeliveryHoldActivityDiagnostic | null | undefined): boolean {
+  if (!a || !b) return !a && !b;
+  if (a.reason !== b.reason || a.detail !== b.detail) return false;
+  if (a.reason !== "provider_limit" || b.reason !== "provider_limit") return true;
+  return a.untilMs === b.untilMs && a.model === b.model && a.window === b.window && a.resetsAtMs === b.resetsAtMs;
 }
 /** Tier-2 (task #272) machine log tail outcome, reported beside the transcript result. Absent from older daemons. */
 export interface FeedbackMachineLogTailOutcome {
@@ -2930,7 +3604,9 @@ export type MachineToServerMessage =
   | { type: "agent:interrupt-subagent:result"; agentId: string; requestId: string; outcome: AgentSubagentInterruptOutcome }
   /** The answer to `machine:proc_job:stop`. */
   | { type: "machine:proc_job:stop:result"; requestId: string; agentId: string; name: string; outcome: ProcJobStopOutcome }
-  | { type: "agent:activity"; agentId: string; activity?: string; activityKind?: AgentActivityKind; detail: string; detailKind?: AgentActivityDetailKind; entries?: DaemonTrajectoryEntry[]; launchId?: string; daemonInstanceId?: string; probeId?: string; clientSeq?: number; producerFactId?: string; observedAtMs?: number; isHeartbeat?: boolean; runtimeError?: RuntimeErrorActivityDiagnostic; deliveryConsumption?: DeliveryConsumptionActivityDiagnostic; spawnFailure?: SpawnFailureActivityDiagnostic; providerRequest?: import("./providerRequestActivity").ProviderRequestActivity; toolStuck?: ToolStuckActivityDiagnostic; credentialHold?: CredentialHoldActivityDiagnostic }
+  /** The answer to `agent:worker:stop`. */
+  | { type: "agent:worker:stop:result"; requestId: string; agentId: string; worker: string; outcome: import("./workersSnapshot").WorkerStopOutcome }
+  | { type: "agent:activity"; agentId: string; activity?: string; activityKind?: AgentActivityKind; detail: string; detailKind?: AgentActivityDetailKind; entries?: DaemonTrajectoryEntry[]; launchId?: string; daemonInstanceId?: string; probeId?: string; clientSeq?: number; producerFactId?: string; observedAtMs?: number; isHeartbeat?: boolean; runtimeError?: RuntimeErrorActivityDiagnostic; deliveryConsumption?: DeliveryConsumptionActivityDiagnostic; spawnFailure?: SpawnFailureActivityDiagnostic; providerRequest?: import("./providerRequestActivity").ProviderRequestActivity; toolStuck?: ToolStuckActivityDiagnostic; credentialHold?: CredentialHoldActivityDiagnostic; deliveryHold?: DeliveryHoldActivityDiagnostic; /** Additive (#proj-runtime:#108): a wait the owner is told about (AgentWaitNoticeDiagnostic); older servers ignore it. */ waitNotice?: AgentWaitNoticeDiagnostic; /** Additive: the session's reported live service tier (e.g. `default`, `priority`, `fast`); older servers ignore it. */ serviceTier?: string }
   /** Agent typing line: see `./agentTyping` (`AgentSendIntentFrame`). */
   | import("./agentTyping").AgentSendIntentFrame
   | { type: "agent:session"; agentId: string; sessionId: string; launchId?: string }
@@ -2949,7 +3625,18 @@ export type MachineToServerMessage =
    * agent and the inbox item, so a duplicate fire or a resend after reconnect
    * carries the same id and the Server can replay its outcome.
    */
-  | { type: "agent:wake:request"; agentId: string; wakeRequestId: string; reason: "app_inbox_notice"; appId: string; sourceRef: { kind: string; id: string; revision?: string }; pendingAppItems: number; traceparent?: string }
+  /**
+   * task #1103: the daemon asks for an ordinary start of an agent it cannot
+   * start itself (the Server owns the config). `app_inbox_notice`: an app
+   * Inbox item is due. `runtime_installed` (#116): a start failed while the
+   * agent's runtime was being installed on this Computer, with work waiting,
+   * and the install has now settled (ready, or failed: that start then says
+   * what failed, through an uncounted `runtime_install_pending`); `appId` / `sourceRef` then name the runtime
+   * (`computer.runtime_installed`, `{ kind: "runtime" }`), not an app. Older
+   * servers read every reason as an app-inbox wake, which starts the agent
+   * the same way.
+   */
+  | { type: "agent:wake:request"; agentId: string; wakeRequestId: string; reason: "app_inbox_notice" | "runtime_installed"; appId: string; sourceRef: { kind: string; id: string; revision?: string }; pendingAppItems: number; traceparent?: string }
   /**
    * `processInstanceId` (RFC 071 §4.3 rule 2, optional): the registered
    * process that now carries `launchId`. Set only when `queueState` is
@@ -3076,9 +3763,8 @@ export type MachineToServerMessage =
    * Message bodies the daemon itself put in front of the model (startup
    * catch-up, wake with thread context, full-body stdin delivery), reported
    * once the runtime showed it took the input. The Server moves the agent's
-   * read position over them only where they join it without a gap. Sent with
-   * or without `agent:model-seen-boundary`; that capability additionally
-   * means pulls are reported elsewhere (design-model-seen-boundary).
+   * read position over them only where they join it without a gap. Pulls
+   * and receive-acks always advance the read position as well.
    */
   | { type: "agent:model-seen"; agentId: string; launchId?: string; items: AgentModelSeenItem[] }
   /**
@@ -3135,7 +3821,27 @@ export type MachineToServerMessage =
    * `agent:start` that carries this message. Keyed like the delivery ack
    * (deliveryId, else agentId+seq) so duplicates are idempotent.
    */
-  | { type: "agent:delivery:rejected"; agentId: string; seq: number; deliveryId?: string; reason: "no_process"; mentionDelivery?: MentionDeliveryIdentitySnapshot; traceparent?: string }
+  | { type: "agent:delivery:rejected"; agentId: string; seq: number; deliveryId?: string; reason: AgentDeliveryRejectedReason; mentionDelivery?: MentionDeliveryIdentitySnapshot; traceparent?: string }
+  /**
+   * The daemon began (`held`) or ended (`released`) holding the agent's
+   * deliveries, for `reason` (the values of `deliveryHold.reason`).
+   * `untilMs`: when a provider-limit wait ends, if known. `nextTrialAtMs`:
+   * when the daemon next tries a held delivery, if it does: the server then
+   * sends it the oldest held delivery as the trial. `releaseCause`
+   * (#proj-runtime:#106, `released` only): why the hold ended; only
+   * `ledger` and `trial_passed` are evidence the agent can reply again.
+   * An older server ignores the type. See docs/contracts/agent-delivery-hold.md.
+   */
+  | { type: "agent:delivery:hold"; agentId: string; launchId?: string; state: AgentDeliveryHoldState; reason: DeliveryHoldReason; untilMs?: number; nextTrialAtMs?: number; releaseCause?: AgentDeliveryHoldReleaseCause }
+  /**
+   * The daemon holds this delivery (keyed like the ack: deliveryId, else
+   * agentId+seq) and has not handed it to the runtime yet (the agent is in a
+   * turn). Sent when it arrives and again every AGENT_DELIVERY_PENDING_RENEW_MS
+   * while it waits; the ack follows once the runtime takes it. Only from a
+   * DAEMON_CAPABILITY_DELIVER_ACK_ON_TAKE_V1 daemon, to a server advertising
+   * SERVER_CAPABILITY_DELIVERY_HOLD_V1; an older server ignores the type.
+   */
+  | { type: "agent:delivery:pending"; agentId: string; seq: number; deliveryId?: string; traceparent?: string }
   | { type: "agent:workspace:file_tree"; agentId: string; files: FileNode[]; dirPath?: string; includeHidden?: boolean }
   | { type: "agent:workspace:file_content"; agentId: string; requestId: string; content: string | null; binary: boolean; size?: number; mimeType?: string; encoding?: "utf-8" | "base64" }
   /**
@@ -3156,13 +3862,30 @@ export type MachineToServerMessage =
   | { type: "agent:diagnostic:session_transcript_result"; agentId: string; requestId: string; runtime: string; sessionId: string; reachable: boolean; path: string | null; fallbackReason?: string; transcript: string | null; sizeBytes: number; truncated: boolean; redacted: boolean; tier: string; error?: string }
   | {
       type: "agent:diagnostic:feedback_transcript_result"; agentId: string; feedbackReportId: string; requestId: string; traceBundleId?: string; reachable: boolean; fallbackReason?: string; error?: string; transcriptWindow?: FeedbackTranscriptWindow; machineLogTail?: FeedbackMachineLogTailOutcome; machineEvidence?: FeedbackMachineEvidenceOutcome;
+      /**
+       * #132; additive, absent from older daemons. Present only when the
+       * bundle had already finished (typically a quick refusal) when the
+       * transcript was ready: the transcript result never waits for it. The
+       * final outcome always comes in `agent:diagnostic:feedback_diagnostics_bundle_result`.
+       */
+      diagnosticsBundle?: FeedbackDiagnosticsBundleOutcome;
       // task #1228 ① (additive; absent from older daemons, ignored by older servers).
       outcomeVersion?: 1;
       lookup?: FeedbackTranscriptLookupOutcome;
       upload?: FeedbackTranscriptUploadOutcome;
       outcomeObject?: FeedbackTranscriptOutcomeObjectPlan;
     }
-  | { type: "machine:workspace:scan_result"; directories: WorkspaceDirectoryInfo[] }
+  /**
+   * #132: the diagnostics bundle's FINAL outcome for one feedback transcript
+   * request, sent exactly once after it finished (packing plus a 10 MiB upload
+   * often outlasts the server's 30 s wait for the transcript result). Only
+   * from daemons advertising DAEMON_CAPABILITY_FEEDBACK_DIAGNOSTICS_BUNDLE and
+   * only for a request that carried `diagnosticsBundle`; older servers ignore
+   * the type. Untrusted like every frame: read with readFeedbackDiagnosticsBundleOutcome.
+   */
+  | { type: "agent:diagnostic:feedback_diagnostics_bundle_result"; agentId: string; feedbackReportId: string; requestId: string; diagnosticsBundle: FeedbackDiagnosticsBundleOutcome }
+  /** `requestId`: the request's, echoed; absent from daemons before it and on an answer to a request without one. */
+  | { type: "machine:workspace:scan_result"; directories: WorkspaceDirectoryInfo[]; requestId?: string }
   | { type: "machine:workspace:delete_result"; directoryName: string; success: boolean }
   | {
       type: "machine:migration:source_workspace_archive_result";
@@ -3226,6 +3949,8 @@ export type MachineToServerMessage =
   | { type: "machine:runtime:install_plan:result"; requestId: string; result: RuntimeInstallPlan }
   /** The outcome's kind and version only: never the installer's output. */
   | { type: "machine:runtime:install:result"; requestId: string; result: RuntimeInstallResult }
+  /** One of five kinds and a usage limit's end only: never an account or a credential. */
+  | { type: "machine:runtime:preflight:result"; requestId: string; result: RuntimePreflightResult }
   | { type: "machine:runtime_auth:providers:result"; requestId: string; result: RuntimeAuthProvidersResult }
   | { type: "machine:runtime_auth:connect_provider:result"; requestId: string; result: RuntimeAuthProviderConnectResult }
   /**
@@ -3280,6 +4005,22 @@ export type MachineToServerMessage =
    */
   | { type: "machine:proc_jobs:snapshot"; snapshot: ProcJobsSnapshot }
   /**
+   * Worker v1: every live Worker of every agent the daemon runs (never a
+   * brief, a directory, a pid or a message; strict schema
+   * `workersSnapshotSchema`; in privacy mode no rule, progress line or task
+   * title). Sent on connect, within ~2 s of a change, every 15 s while any
+   * Worker lives, else every 5 minutes (docs/contracts/worker-snapshot.md).
+   * Servers that predate it ignore the unknown type.
+   */
+  | { type: "machine:workers:snapshot"; snapshot: import("./workersSnapshot").WorkersSnapshotWire }
+  /**
+   * Worker v1 observability (docs/contracts/worker-events.md): Workers'
+   * timeline events, numbered per launch, at most 200 per frame (each strict
+   * `workerEventSchema`). Sent only to a server with
+   * SERVER_CAPABILITY_WORKER_EVENTS_V1, again until acked.
+   */
+  | { type: "agent:worker:events"; frame: import("./workerEvents").WorkerEventsFrame }
+  /**
    * "On this computer" checks (docs/contracts/computer-checks.md): one
    * round, only the checks this server enabled (`computer:checks:config`),
    * the owner's local switch applied. Sent only after a refresh from a
@@ -3329,10 +4070,10 @@ export type MachineToServerMessage =
    * of waiting out its deadline; the same receipt is also written to disk and
    * relayed on the next `ready`. Older servers ignore the type.
    */
-  | { type: "computer:upgrade:done"; requestId: string; ok: boolean; reason?: string; code?: string; /** ComputerUpgradeInstallerReport: the installer receipt's outcome and fixed codes, when the failure is an installer receipt; absent on older Computers. Read through parseComputerUpgradeInstallerReport. */ installerOutcome?: ComputerUpgradeInstallerOutcome; installerCode?: string; installerDiagnosticCode?: string }
+  | { type: "computer:upgrade:done"; requestId: string; ok: boolean; reason?: string; code?: string; /** ComputerUpgradeInstallerReport: the installer receipt's outcome and fixed codes, when the failure is an installer receipt; absent on older Computers. Read through parseComputerUpgradeInstallerReport. */ installerOutcome?: ComputerUpgradeInstallerOutcome; installerCode?: string; installerDiagnosticCode?: string; /** #140, with `code: upgrade_already_running` (ComputerUpgradeAlreadyRunning): the request whose installer is already running on the machine. Read through parseComputerUpgradeAlreadyRunning; absent on older Computers, ignored by older Servers. */ runningRequestId?: string; runningTargetVersion?: string }
   /** Reconciler step 13: a drained web upgrade's progress (./computerUpgradeDrain). Sent only for a request that carried `drain`. */
   | import("./computerUpgradeDrain").ComputerUpgradeDrainingMessage
-  | { type: "ready"; capabilities?: string[]; /** RFC 069 §8: this daemon process's generation. */ daemonInstanceId?: string; /** RFC 071 outbox: agents whose outcome storage is unreliable; `agent:runtime-outcome-v1` does not apply to them. */ runtimeOutcomeUnreliableAgents?: string[]; /** task #1268: omitted entirely while `runtimeDetection.status` is "pending" (a pending ready carries no inventory); otherwise this round's detected runtime ids. */ runtimes?: string[]; runtimeVersions?: Record<string, string>; /** task #1268: absent on daemons that detect synchronously before ready (= complete). */ runtimeDetection?: RuntimeDetectionReport; runningAgents: string[]; hostname?: string; os?: string; /** Set only on WSL (`os` still says `linux`); absent on older daemons and other hosts. */ osVariant?: "wsl1" | "wsl2"; /** Coarse kind of machine for the Computer icon, classified on the machine (the model it comes from is not sent); absent when unknown and on older daemons. */ deviceClass?: DeviceClass; /** Cloud / VM platform recognized on the machine; absent when not recognized and on older daemons. */ hostProvider?: HostProvider; /** OS name and version, e.g. "Ubuntu 26.04" (Linux `/etc/os-release`); absent when unknown and on older daemons. */ osRelease?: string; /** os-release `ID` ("ubuntu"), for a distribution icon; absent when unknown and on older daemons. */ osId?: string; /** os-release `ID_LIKE` ("rhel", "fedora"), fallback for the icon; absent when empty. */ osIdLike?: string[]; /** How the daemon itself runs (DAEMON_INSTALL_KINDS); absent when unknown and on older daemons. */ installKind?: DaemonInstallKind; /** COMPUTER_MIGRATED_FROM: on the first ready to each server after Raft Desktop moved this Computer from its embedded one; absent otherwise and on older daemons. */ migratedFrom?: ComputerMigratedFrom; /** Whether an executable `node` is on the daemon's PATH (no path is sent); absent on older daemons. */ nodeOnPath?: boolean; daemonVersion?: string; computerVersion?: string; migrationTransport?: AgentMigrationTransportReady; lifecycleAcks?: ComputerLifecycleExecutionAck[]; lastUpgradeReceipt?: ComputerLastUpgradeReceipt; /** #proj-raft-computer task #38: this machine's CURRENT `sk_machine_*` key was found in a legacy file inside an agent workspace (removed since), so an agent may have read it. Fingerprint = first 16 hex of sha256(key), never the key; the server keeps it only while it is still the stored key. Absent on older daemons and when nothing was found. */ legacyCredentialExposure?: LegacyCredentialExposureReport; /** #proj-raft-computer task #34: advisory, the installer state looks like it needs a repair run on the machine (COMPUTER_INSTALLER_REPAIR_HINT_REASONS); never blocks a web upgrade. Absent when there is nothing to hint and on older Computers. */ installerRepairHint?: ComputerInstallerRepairHint ; /** Explicit refusal of the transient scope a web upgrade's installer needs (ComputerUpgradeScopeUnavailable): the server refuses the web upgrade with `scope_unavailable` and the web hides Upgrade. Absent = allowed or unknown (and on older Computers); a later ready without it clears it. */ upgradeScope?: ComputerUpgradeScopeUnavailable; /** #wg-rbac:#27: with DAEMON_CAPABILITY_RUNNER_CREDENTIAL_RECONCILE_V1 (always then, possibly empty), the runner credential ids (`AgentConfig.agentCredentialId`) the daemon holds as it builds this frame; read it through `readyRunnerCredentialIds`. Absent on older daemons. */ runnerCredentialIds?: string[]; /** Reconciler step 11d: with DAEMON_CAPABILITY_AGENT_CONFIG_PUSH, the highest config revision the daemon applied (`agent:config` `revision` or `agent:start` `configRevision`) for each agent in `runningAgents` whose revision it knows; the server re-sends the agent's config when its own revision is newer (a push lost on the way). An agent without an entry is not compared. Absent on older daemons. */ runningAgentConfigRevisions?: Record<string, number> };
+  | { type: "ready"; capabilities?: string[]; /** RFC 069 §8: this daemon process's generation. */ daemonInstanceId?: string; /** RFC 071 outbox: agents whose outcome storage is unreliable; `agent:runtime-outcome-v1` does not apply to them. */ runtimeOutcomeUnreliableAgents?: string[]; /** task #1268: omitted entirely while `runtimeDetection.status` is "pending" (a pending ready carries no inventory); otherwise this round's detected runtime ids. */ runtimes?: string[]; runtimeVersions?: Record<string, string>; /** #proj-runtime:#94: per-runtime capabilities reported by the Computer for each host route (`legacy` / `oar`) it can run on this machine/CLI version. Absent on older Computers (server falls back to the shared default table). */ runtimeCapabilities?: Record<string, ReportedRuntimeHostCapabilities>; /** task #1268: absent on daemons that detect synchronously before ready (= complete). */ runtimeDetection?: RuntimeDetectionReport; runningAgents: string[]; hostname?: string; os?: string; /** Set only on WSL (`os` still says `linux`); absent on older daemons and other hosts. */ osVariant?: "wsl1" | "wsl2"; /** Coarse kind of machine for the Computer icon, classified on the machine (the model it comes from is not sent); absent when unknown and on older daemons. */ deviceClass?: DeviceClass; /** Cloud / VM platform recognized on the machine; absent when not recognized and on older daemons. */ hostProvider?: HostProvider; /** OS name and version, e.g. "Ubuntu 26.04" (Linux `/etc/os-release`); absent when unknown and on older daemons. */ osRelease?: string; /** os-release `ID` ("ubuntu"), for a distribution icon; absent when unknown and on older daemons. */ osId?: string; /** os-release `ID_LIKE` ("rhel", "fedora"), fallback for the icon; absent when empty. */ osIdLike?: string[]; /** How the daemon itself runs (DAEMON_INSTALL_KINDS); absent when unknown and on older daemons. */ installKind?: DaemonInstallKind; /** COMPUTER_MIGRATED_FROM: on the first ready to each server after Raft Desktop moved this Computer from its embedded one; absent otherwise and on older daemons. */ migratedFrom?: ComputerMigratedFrom; /** Whether an executable `node` is on the daemon's PATH (no path is sent); absent on older daemons. */ nodeOnPath?: boolean; daemonVersion?: string; computerVersion?: string; migrationTransport?: AgentMigrationTransportReady; lifecycleAcks?: ComputerLifecycleExecutionAck[]; lastUpgradeReceipt?: ComputerLastUpgradeReceipt; /** #proj-raft-computer task #38: this machine's CURRENT `sk_machine_*` key was found in a legacy file inside an agent workspace (removed since), so an agent may have read it. Fingerprint = first 16 hex of sha256(key), never the key; the server keeps it only while it is still the stored key. Absent on older daemons and when nothing was found. */ legacyCredentialExposure?: LegacyCredentialExposureReport; /** #proj-raft-computer task #34: advisory, the installer state looks like it needs a repair run on the machine (COMPUTER_INSTALLER_REPAIR_HINT_REASONS); never blocks a web upgrade. Absent when there is nothing to hint and on older Computers. */ installerRepairHint?: ComputerInstallerRepairHint ; /** Explicit refusal of the transient scope a web upgrade's installer needs (ComputerUpgradeScopeUnavailable): the server refuses the web upgrade with `scope_unavailable` and the web hides Upgrade. Absent = allowed or unknown (and on older Computers); a later ready without it clears it. */ upgradeScope?: ComputerUpgradeScopeUnavailable; /** #wg-rbac:#27: with DAEMON_CAPABILITY_RUNNER_CREDENTIAL_RECONCILE_V1 (always then, possibly empty), the runner credential ids (`AgentConfig.agentCredentialId`) the daemon holds as it builds this frame; read it through `readyRunnerCredentialIds`. Absent on older daemons. */ runnerCredentialIds?: string[]; /** Reconciler step 11d: with DAEMON_CAPABILITY_AGENT_CONFIG_PUSH, the highest config revision the daemon applied (`agent:config` `revision` or `agent:start` `configRevision`) for each agent in `runningAgents` whose revision it knows; the server re-sends the agent's config when its own revision is newer (a push lost on the way). An agent without an entry is not compared. Absent on older daemons. */ runningAgentConfigRevisions?: Record<string, number> };
 
 export type MachineShutdownReason =
   | "computer_stop"
@@ -3360,7 +4101,6 @@ export interface AgentRuntimeContext {
   workspacePath?: string | null;
 }
 
-export const RUNTIME_CONFIG_VERSION = 1 as const;
 
 export type RuntimeId =
   | "builtin"
@@ -3375,6 +4115,7 @@ export type RuntimeId =
   | "gemini"
   | "opencode"
   | "pi"
+  | "pi-sdk"
   | "qwen"
   | "qoder"
   | "dsh"
@@ -3391,18 +4132,6 @@ export type ClaudeRuntimeProviderConfig = // Runtime-scoped; provider kinds from
   | { kind: "default" }
   | { kind: "custom"; apiUrl: string; apiKey: string; authType?: ClaudeCustomProviderAuthType };
 
-/**
- * How a Claude custom provider sends `apiKey`: `api_key` (absent too) as
- * ANTHROPIC_API_KEY (`x-api-key`), `auth_token` as ANTHROPIC_AUTH_TOKEN
- * (`Authorization: Bearer`). The key stays in `apiKey` either way, so a
- * Computer that predates this field still sees a complete custom provider and
- * isolates it; it just sends the key as `x-api-key`.
- */
-export type ClaudeCustomProviderAuthType = "api_key" | "auth_token";
-
-export function claudeCustomProviderAuthEnvKey(authType: ClaudeCustomProviderAuthType | undefined): "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN" {
-  return authType === "auth_token" ? "ANTHROPIC_AUTH_TOKEN" : "ANTHROPIC_API_KEY";
-}
 
 /**
  * Pi runtime provider config.
@@ -3448,64 +4177,7 @@ export type BuiltInRuntimeProviderConfig =
       supportsImageInput?: boolean;
     };
 
-export const BUILTIN_RUNTIME_PROVIDER_ENV_KEYS = PI_BUILTIN_PROVIDER_API_KEY_ENV_KEYS_GENERATED;
-export type BuiltInRuntimeProviderId = keyof typeof BUILTIN_RUNTIME_PROVIDER_ENV_KEYS;
-
-export const BUILTIN_RUNTIME_PROVIDERS = Object.entries(BUILTIN_RUNTIME_PROVIDER_ENV_KEYS).map(([id, envKey]) => ({ id, envKey })) as
-  ReadonlyArray<{ id: BuiltInRuntimeProviderId; envKey: typeof BUILTIN_RUNTIME_PROVIDER_ENV_KEYS[BuiltInRuntimeProviderId] }>;
-
-export const PI_BUILTIN_PROVIDER_ENV_KEYS: Record<string, string> = {
-  deepseek: BUILTIN_RUNTIME_PROVIDER_ENV_KEYS.deepseek,
-};
-
-export const BUILTIN_RUNTIME_PROVIDER_BLOCKED_HOST_ENV_KEYS = Array.from(new Set(
-  Object.values(PI_BUILTIN_PROVIDER_BLOCKED_HOST_ENV_KEYS_GENERATED).flat(),
-)) as readonly string[];
-
-export const BUILTIN_RUNTIME_GATEWAY_PROVIDERS = [
-  { id: "openai-compatible", envKey: "OPENAI_API_KEY", baseUrlEnvKey: "OPENAI_BASE_URL" },
-  { id: "anthropic-compatible", envKey: "ANTHROPIC_API_KEY", baseUrlEnvKey: "ANTHROPIC_BASE_URL" },
-] as const;
-
-export type BuiltInRuntimeGatewayProviderId = typeof BUILTIN_RUNTIME_GATEWAY_PROVIDERS[number]["id"];
-export type BuiltInRuntimeAnyProviderId = BuiltInRuntimeProviderId | BuiltInRuntimeGatewayProviderId;
-
-export const BUILTIN_RUNTIME_GATEWAY_PROVIDER_ENV_KEYS: Record<BuiltInRuntimeGatewayProviderId, string> =
-  Object.fromEntries(BUILTIN_RUNTIME_GATEWAY_PROVIDERS.map((provider) => [provider.id, provider.envKey])) as Record<BuiltInRuntimeGatewayProviderId, string>;
-
-export const BUILTIN_RUNTIME_GATEWAY_PROVIDER_BASE_URL_ENV_KEYS: Record<BuiltInRuntimeGatewayProviderId, string> =
-  Object.fromEntries(BUILTIN_RUNTIME_GATEWAY_PROVIDERS.map((provider) => [provider.id, provider.baseUrlEnvKey])) as Record<BuiltInRuntimeGatewayProviderId, string>;
-
-export const BUILTIN_RUNTIME_CONTROLLED_ENV_KEYS = Array.from(new Set([
-  ...Object.values(BUILTIN_RUNTIME_PROVIDER_ENV_KEYS),
-  ...Object.values(BUILTIN_RUNTIME_GATEWAY_PROVIDER_ENV_KEYS),
-  ...Object.values(BUILTIN_RUNTIME_GATEWAY_PROVIDER_BASE_URL_ENV_KEYS),
-])) as readonly string[];
-
-export const BUILTIN_RUNTIME_HOST_PROVIDER_ENV_SCRUB_KEYS = Array.from(new Set([
-  ...BUILTIN_RUNTIME_CONTROLLED_ENV_KEYS,
-  ...BUILTIN_RUNTIME_PROVIDER_BLOCKED_HOST_ENV_KEYS,
-])) as readonly string[];
-
-/**
- * Per-provider model list shown when the user picks a Pi builtin provider in
- * the create-agent UI. Sourced from `piBuiltinModels.generated.ts` which is
- * auto-generated from `@earendil-works/pi-ai`'s `getModels(provider)` (run
- * `pnpm --filter @botiverse/raft-daemon generate:pi-builtin-models`).
- *
- * Model `id` is the full Pi-style `<provider>/<model>` string so it composes
- * with the existing model-label rendering in detectPiModelsFromRegistry.
- * Entries are sorted by the generator's newer/stronger-first heuristic; the
- * provider default is emitted separately in `PI_BUILTIN_PROVIDER_DEFAULT_MODELS`
- * so display order does not become default authority.
- *
- * The generator is locked in as the source of truth: a CI gate
- * (`pnpm --filter @botiverse/raft-daemon check:pi-builtin-models-fresh`)
- * regenerates and fails on any diff, so we can't drift from the SDK.
- */
-export const PI_BUILTIN_PROVIDER_MODELS = PI_BUILTIN_PROVIDER_MODELS_GENERATED;
-export const PI_BUILTIN_PROVIDER_DEFAULT_MODELS = PI_BUILTIN_PROVIDER_DEFAULT_MODELS_GENERATED;
-export const PI_BUILTIN_PROVIDER_CONNECTION_PROBES = PI_BUILTIN_PROVIDER_CONNECTION_PROBES_GENERATED;
+// Built-in provider env keys and Pi generated model tables live in ./runtimeConfigEngine.
 
 export type RuntimeModelConfig =
   | { kind: "preset"; id: string }
@@ -3522,9 +4194,6 @@ export type RuntimeModelConfig =
       maxOutputTokens?: number;
     };
 
-/** #proj-runtime:#50: bounds for a custom model's declared limits, in tokens. */
-export const CUSTOM_MODEL_CONTEXT_WINDOW_MAX = 10_000_000;
-export const CUSTOM_MODEL_MAX_OUTPUT_TOKENS_MAX = 1_000_000;
 
 export type RuntimeModeConfig =
   | { kind: "default" }
@@ -3554,7 +4223,7 @@ export type ClaudeRuntimeConfig = RuntimeConfigBase & {
 };
 
 export type PiRuntimeConfig = RuntimeConfigBase & {
-  runtime: "pi";
+  runtime: "pi" | "pi-sdk";
   provider?: PiRuntimeProviderConfig;
   command?: never;
 };
@@ -3568,7 +4237,25 @@ export type BuiltInRuntimeConfig = RuntimeConfigBase & {
   command?: never;
 };
 
-export type ProviderlessRuntimeId = Exclude<RuntimeId, "builtin" | "claude" | "pi">; // Providerless in v1.
+/**
+ * How a Codex agent runs (task #113). Absent: All Access, the default
+ * (`sandbox_mode = "danger-full-access"`, approvals never). `auto`: Codex's own
+ * `workspace-write` sandbox, approvals never, network on. `inherit`: Raft sets
+ * no sandbox/approval override, so Codex follows the config.toml in the agent's
+ * effective CODEX_HOME. No value is stored for All Access. Only the `codex`
+ * runtime accepts it; a Computer must advertise
+ * DAEMON_CAPABILITY_CODEX_ACCESS_V1 before the Server stores or starts it.
+ */
+// CODEX_ACCESS_VALUES / isCodexAccess / runtimeConfigCodexAccess: runtimeConfigPrimitives.ts.
+export type CodexRuntimeConfig = RuntimeConfigBase & {
+  runtime: "codex";
+  provider?: never;
+  command?: never;
+  /** Task #113: absent is All Access. */
+  codexAccess?: CodexAccess;
+};
+
+export type ProviderlessRuntimeId = Exclude<RuntimeId, "builtin" | "claude" | "pi" | "pi-sdk" | "codex">; // Providerless in v1.
 
 export type ProviderlessRuntimeConfig = RuntimeConfigBase & {
   runtime: ProviderlessRuntimeId;
@@ -3580,6 +4267,7 @@ export type RuntimeConfig = // Persisted source of truth; validate before derivi
   | BuiltInRuntimeConfig
   | ClaudeRuntimeConfig
   | PiRuntimeConfig
+  | CodexRuntimeConfig
   | ProviderlessRuntimeConfig;
 
 export interface AgentConfig {
@@ -3709,11 +4397,15 @@ export interface AgentConfig {
    */
   constructedWakeContext?: boolean;
   /**
-   * Server-evaluated `subagent_delegation_prompt` feature flag. When true, a
-   * daemon driver that declares sub-agent support adds the "Working through
-   * sub-agents" section to the standing prompt. Absent or false means off;
-   * older servers never send it, and drivers without sub-agent support ignore
-   * it, so the prompt stays byte-identical to the ungated one.
+   * The "Working through sub-agents" section of the standing prompt, which a
+   * daemon driver that declares sub-agent support renders. Formerly the
+   * server-evaluated `subagent_delegation_prompt` feature flag, retired on
+   * 2026-11-24.
+   *
+   * Always true from current servers; kept for older daemons, which treat
+   * absent or false as off; do not remove until no supported daemon reads it.
+   * Current daemons ignore the field: the section is always on for a runtime
+   * that can start sub-agents.
    */
   subagentDelegation?: boolean;
   /**
@@ -3758,35 +4450,40 @@ export interface AgentConfig {
    */
   passiveAx?: boolean;
   /**
-   * Server-evaluated `pi_session_rotation` feature flag (pi#10642: pi keeps a
-   * session's compacted-away history in memory). When true, a pi or Built-in
-   * runtime may rotate its session file after a compaction (same session id,
-   * new file from the latest compaction). Absent or false means off; older
-   * servers never send it, and other runtimes ignore it. The daemon's local
-   * `RAFT_PI_SESSION_ROTATION=0` stays an off switch and cannot turn it on.
+   * pi session rotation (pi#10642: pi keeps a session's compacted-away history
+   * in memory). Formerly the server-evaluated `pi_session_rotation` feature
+   * flag, retired on 2026-11-25.
+   *
+   * Always true from current servers; kept for older daemons, which treat
+   * absent or false as off; do not remove until no supported daemon reads it.
+   * Current daemons ignore the field: pi and Built-in runtimes rotate by
+   * default, and `RAFT_PI_SESSION_ROTATION=0` stays a local off switch.
    */
   piSessionRotation?: boolean;
   /**
-   * Server-evaluated `wake_recycle_oar` feature flag (#proj-runtime:#54,
-   * RFC 070 for the OAR host). When true, the daemon's OAR host gives wake
-   * recycle the context size and last activity of Codex, Grok, OpenCode,
-   * Cursor, Qwen and Antigravity sessions from its session summary, and stops such a session once it is cold idle
-   * (idle past the gap, context past the threshold, nothing open), so the
-   * next wake starts a fresh session with a briefing instead of resuming the
-   * whole context. Absent or false means off (today's behaviour); older
-   * servers never send it and older daemons ignore it. The daemon's local
-   * `RAFT_WAKE_RECYCLE=0` stays an off switch and cannot turn it on.
+   * Wake recycle on the OAR host (#proj-runtime:#54, RFC 070 for the OAR
+   * host). Formerly the server-evaluated `wake_recycle_oar` feature flag,
+   * retired on 2026-11-27.
+   *
+   * Always true from current servers; kept for older daemons, which treat
+   * absent or false as off; do not remove until no supported daemon reads it.
+   * Current daemons ignore the field: the OAR host always reads summary resume
+   * facts and stops cold idle sessions for supported runtimes whose OAR
+   * installation declares `contextUsage.tokens`, and `RAFT_WAKE_RECYCLE=0`
+   * stays a local off switch.
    */
   wakeRecycleOar?: boolean;
   /**
-   * Server-evaluated `wake_recycle_tier_gate` feature flag (#proj-runtime:#54
-   * phase 2, RFC 070). When true, wake recycle and the cold-idle stop gate on
-   * the cache tier the session last wrote: a session whose last cache write
-   * was the 5-minute tier counts as cold after the short gap (12 minutes by
-   * default) instead of the hour, and once a session with a known tier is
-   * past its gate the context floor is 64k instead of 128k. Sessions with no
-   * known tier (Codex, Grok, Pi) keep today's thresholds. Absent or false
-   * means off; older servers never send it and older daemons ignore it.
+   * Wake recycle cache-tier gate (#proj-runtime:#54 phase 2, RFC 070).
+   * Formerly the server-evaluated `wake_recycle_tier_gate` feature flag,
+   * retired on 2026-11-25.
+   *
+   * Always true from current servers; kept for older daemons, which treat
+   * absent or false as off; do not remove until no supported daemon reads it.
+   * Current daemons ignore the field: wake recycle and the cold-idle stop
+   * always gate on the cache tier the session last wrote (5-minute tier cold
+   * after 12 minutes; 64k floor once past the hour). Sessions with no known
+   * tier keep the 1-hour / 128k thresholds.
    */
   wakeRecycleTierGate?: boolean;
   /**
@@ -3818,11 +4515,25 @@ export interface AgentConfig {
    * two quiet minutes; at once past 500k), and the next start gives it a
    * fresh session with a briefing whatever the gap. Only for runtimes whose
    * resume facts the daemon reads (Claude; Codex, Grok, OpenCode, Cursor, Qwen
-   * and Antigravity on the OAR host while `wakeRecycleOar` is on). Absent or false means off; older servers
-   * never send it and older daemons ignore it. The daemon's local
-   * `RAFT_WAKE_RECYCLE=0` stays an off switch and cannot turn it on.
+   * and Pi on the OAR host; `antigravity` is
+   * excluded from warm recycle while keeping cold wake recycle, #oar-raft:#58).
+   * Absent or false means off; older servers never send it and older daemons
+   * ignore it. Sent (here and in `server:features`) only to a daemon that
+   * advertised DAEMON_CAPABILITY_WAKE_RECYCLE_WARM_V2 on its connection. The
+   * daemon's local `RAFT_WAKE_RECYCLE=0` stays an off switch and cannot turn it
+   * on.
    */
   wakeRecycleWarm?: boolean;
+  /**
+   * Server-evaluated `wake_recycle_activity_entry` feature flag (task
+   * #triage:#657, RFC 070). When true, a start that retires the prior session
+   * at a wake (cold or warm recycle) shows one `system` Activity Log entry at
+   * the start of the turn the fresh session opens, saying the context was
+   * rebuilt and whether the recycle was cold or warm. Changes nothing the
+   * agent sees. Absent or false means off; older servers never send it and
+   * older daemons ignore it.
+   */
+  wakeRecycleActivityEntry?: boolean;
   /**
    * Installed-app discovery catalog (task #319). The daemon renders these
    * entries into the agent's system prompt so the agent knows which apps
@@ -3863,23 +4574,24 @@ export interface AgentConfig {
    */
   vaultApp?: boolean;
   /**
-   * Server-evaluated `task_v2_conversations_v0` flag. When true, the prompt's
-   * Tasks section teaches task conversations (`raft task reply/read/view`,
-   * refs `#channel:#7`). Absent or false keeps the historical text.
+   * Task conversations (task v2). Always true from current Servers: task v2
+   * is the only implementation. Kept for older Computers, whose prompt
+   * teaches task conversations only when it is true; new code must not read
+   * it (the prompt always teaches them).
    */
   taskConversations?: boolean;
   /**
    * Server-evaluated `dm_reply_placement_prompt` feature flag. When true, the
    * task-conversations Tasks section of the standing prompt adds the DM rule:
    * in a DM with one person, confirm and report on the DM's own timeline
-   * rather than in a thread or the task's conversation. Prompt text only, and
-   * only beside `taskConversations`. Absent or false means off; older servers
+   * rather than in a thread or the task's conversation. Prompt text only.
+   * Absent or false means off; older servers
    * never send it and older daemons ignore it, so the prompt stays
    * byte-identical to the ungated one.
    */
   dmReplyPlacement?: boolean;
   /**
-   * Server-evaluated `continuation_tool_v0` flag. When true and the runtime is
+   * Server-evaluated `continuations_pilot_v0` flag. When true and the runtime is
    * in CONTINUATIONS_PILOT_RUNTIMES, the daemon adds its local
    * `answer_continuation` tool to the launch's managed MCP server and sets
    * RAFT_CONTINUATION_TOOL in the runtime's environment, so a paused command
@@ -3907,6 +4619,31 @@ export interface AgentConfig {
    * daemons ignore it.
    */
   inboxNoticeServerRows?: boolean;
+  /**
+   * Server-evaluated `held_cut_preview_unseen_v0` flag. When true, a hold's
+   * context counts as seen only for the rows its window shows whole: a row
+   * whose preview was cut stays queued and reaches the model in full. Read at
+   * each held response, so a change never restarts a session. Absent or
+   * false means off: every held row counts as seen; older servers never send
+   * it and older daemons ignore it.
+   */
+  heldCutPreviewUnseen?: boolean;
+  /**
+   * Server-evaluated `worker_v1` flag: the daemon may start Workers (long-
+   * running runtime processes a parent agent delegates one conversation to,
+   * on its Computer). Off or absent: it refuses to start one. Older servers
+   * never send it and older daemons ignore it.
+   */
+  workerV1?: boolean;
+  /**
+   * Worker v1 step 2, per (Server, Computer): the runtimes other than the
+   * agent's own that its Workers here may run on (`WorkerRuntimesFeature`,
+   * featuresChanged.ts), sent beside `workerV1`. Absent (an older Server, or
+   * a bad value): its Workers run only on its own runtime. Read only when a
+   * Worker starts or is listed: a change never restarts the agent. Older
+   * daemons ignore it.
+   */
+  workerRuntimes?: import("./featuresChanged").WorkerRuntimesFeature;
   /**
    * The ids of the first-party apps (the Server's app registry, such as
    * `artifacts`) whose feature flag is on for this Server, in registry order.
@@ -4049,6 +4786,12 @@ export interface WorkspaceDirectoryInfo {
    * which only ever used `~/.slock/agents/`.
    */
   displayPath?: string;
+  /**
+   * The scan stopped before counting all of it (its file cap or time
+   * budget): size and file count are lower bounds. Absent when complete, and
+   * from daemons before the bounded scan (#triage:#592).
+   */
+  partial?: boolean;
 }
 
 /** A Claude Code skill (slash command) from SKILL.md */
@@ -4217,6 +4960,7 @@ export const VALID_ACTIVITIES = new Set<AgentActivityKind>(AGENT_ACTIVITIES);
 // Runtime catalog (RuntimeInfo, RUNTIMES, display names, external runtime): its own
 // dependency-light module so SDK bundles can render runtime labels without this index.
 export * from "./runtimeCatalog";
+export * from "./runtimeSupportMatrix";
 
 // ── Agent Trajectory ──
 
@@ -4340,6 +5084,8 @@ export interface SubagentLineage {
     parentToolUseId?: string;
     /** Declared subagent role (e.g. "Explore"), a bounded label, never content. */
     subagentType?: string;
+    /** Model reported in effect for this subagent (bounded id, omitted when unknown). */
+    model?: string;
     /** Claude `system` task-lifecycle envelope id (task_started/task_progress/…). */
     taskId?: string;
     /**
@@ -4532,6 +5278,13 @@ export interface RuntimeSelectionOption {
    * clients that do not know it ignore it.
    */
   runtimeFormV2?: RuntimeFormV2Marker;
+  /**
+   * #proj-runtime:#94: resolved Raft capabilities for this runtime on this
+   * Computer and server (`source: "machine" | "default"`). Opt-in via
+   * `X-Raft-Client-Capabilities: runtime-options-capabilities@1` so released
+   * mobile apps (1.12, 1.13) with strict decoders keep the pre-existing keys.
+   */
+  raftCapabilities?: ResolvedRuntimeRaftCapabilities;
 }
 
 export interface RuntimeFormV2Marker {
@@ -4543,7 +5296,7 @@ export interface RuntimeFormV2Marker {
  * Additive only: it goes up when a field is added, never for a removal or a
  * rename. Clients ignore keys they do not know.
  */
-export const SERVER_RUNTIME_CATALOG_VERSION = 1;
+export const SERVER_RUNTIME_CATALOG_VERSION = 2;
 
 /** Where a catalog entry's `models` list stands against the Computer's own detection. */
 export type ServerRuntimeCatalogModelsSource =
@@ -4578,6 +5331,12 @@ export interface ServerRuntimeCatalogEntry {
    * kind is a new entry, so an old client never mistakes it for another.
    */
   forms: ServerRuntimeCatalogForm[];
+  /**
+   * #proj-runtime:#94: server-default Raft capabilities resolved from this
+   * server's route switches (`source: "default"`). Clients picking a specific
+   * Computer prefer `option.raftCapabilities` from `/runtime-options`.
+   */
+  raftCapabilities?: ResolvedRuntimeRaftCapabilities;
 }
 
 export type ServerRuntimeCatalogForm =
@@ -4968,258 +5727,7 @@ export function runtimeModelSourceOutcomeFromSet(
     : { kind: "no_models" };
 }
 
-/**
- * Runtimes whose bundled catalog is the runtime's declared closed source, not
- * a fallback for failed machine detection. Keep this list narrow: every other
- * runtime must prove availability from its Computer or report a non-live
- * outcome.
- */
-export const STATIC_RUNTIME_MODEL_SOURCE_IDS = [
-  "claude",
-  "copilot",
-  "gemini",
-] as const;
-
-/**
- * Verification applied by each declared static source when the daemon stamps
- * its catalog. The server also uses this contract when adapting an old daemon
- * that can only report `error: "unsupported"` for these runtimes.
- */
-export const STATIC_RUNTIME_MODEL_SOURCE_VERIFICATION = {
-  claude: "launchable",
-  copilot: "launchable",
-  gemini: "suggestion_only",
-} as const satisfies Record<
-  (typeof STATIC_RUNTIME_MODEL_SOURCE_IDS)[number],
-  NonNullable<RuntimeModelInfo["verified"]>
->;
-
-export function hasStaticRuntimeModelSource(runtimeId: string): boolean {
-  return (STATIC_RUNTIME_MODEL_SOURCE_IDS as readonly string[]).includes(runtimeId);
-}
-
-/** Effort levels every listed Claude Code model accepts (`claude --effort`); never `ultra`. */
-const CLAUDE_REASONING_EFFORTS: ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];
-
-export const RUNTIME_MODELS: Record<string, RuntimeModelInfo[]> = {
-  [EXTERNAL_AGENT_RUNTIME_ID]: [
-    { id: EXTERNAL_AGENT_RUNTIME_MODEL, label: EXTERNAL_AGENT_RUNTIME_DISPLAY_NAME },
-  ],
-  builtin: Object.values(PI_BUILTIN_PROVIDER_MODELS)
-    .flat()
-    .map((model) => ({ id: model.id, label: model.label || formatRuntimeProviderModelLabel(model.id), verified: "launchable" as const })),
-  claude: [
-    // Claude Code takes `--effort low|medium|high|xhigh|max`, and every current
-    // Claude model accepts `max`. Haiku 4.5 takes no effort at all, and the `haiku`
-    // alias may still resolve to it, so both keep the base set; Claude Code drops an
-    // effort a model does not take, and Opus/Sonnet 4.6 run `xhigh` as `high`
-    // (OAR probe, #oar-raft 2026-10-14). Per-model levels should come from Claude
-    // Code's own model list (`supportedEffortLevels`) rather than this table.
-    { id: "opus", label: "Claude Opus", supportedReasoningEfforts: CLAUDE_REASONING_EFFORTS },
-    { id: "fable", label: "Claude Fable", supportedReasoningEfforts: CLAUDE_REASONING_EFFORTS },
-    { id: "sonnet", label: "Claude Sonnet", supportedReasoningEfforts: CLAUDE_REASONING_EFFORTS },
-    { id: "haiku", label: "Claude Haiku" },
-    { id: "claude-opus-5-5", label: "Claude Opus 5.5", supportedReasoningEfforts: CLAUDE_REASONING_EFFORTS },
-    { id: "claude-opus-5", label: "Claude Opus 5", supportedReasoningEfforts: CLAUDE_REASONING_EFFORTS },
-    { id: "claude-opus-4-8", label: "Claude Opus 4.8", supportedReasoningEfforts: CLAUDE_REASONING_EFFORTS },
-    { id: "claude-opus-4-7", label: "Claude Opus 4.7", supportedReasoningEfforts: CLAUDE_REASONING_EFFORTS },
-    { id: "claude-opus-4-6", label: "Claude Opus 4.6", supportedReasoningEfforts: CLAUDE_REASONING_EFFORTS },
-    { id: "claude-fable-5-2", label: "Claude Fable 5.2", supportedReasoningEfforts: CLAUDE_REASONING_EFFORTS },
-    { id: "claude-fable-5-1", label: "Claude Fable 5.1", supportedReasoningEfforts: CLAUDE_REASONING_EFFORTS },
-    { id: "claude-fable-5", label: "Claude Fable 5", supportedReasoningEfforts: CLAUDE_REASONING_EFFORTS },
-    { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", supportedReasoningEfforts: CLAUDE_REASONING_EFFORTS },
-    { id: "claude-sonnet-5", label: "Claude Sonnet 5", supportedReasoningEfforts: CLAUDE_REASONING_EFFORTS },
-    { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", supportedReasoningEfforts: CLAUDE_REASONING_EFFORTS },
-    { id: "claude-haiku-5-5", label: "Claude Haiku 5.5", supportedReasoningEfforts: CLAUDE_REASONING_EFFORTS },
-    { id: "claude-haiku-4-5", label: "Claude Haiku 4.5" },
-  ],
-  codex: [
-    // Order and per-model reasoning metadata follow upstream Codex's bundled
-    // catalog (codex-rs/models-manager/models.json, rust-v0.169.1): picker
-    // priority, `default_reasoning_level`, `supported_reasoning_levels`.
-    {
-      id: "gpt-6.2-sol",
-      label: "GPT-6.2 Sol",
-      supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
-      defaultReasoningEffort: "low",
-      verified: "launchable",
-    },
-    {
-      id: "gpt-6.2-astra",
-      label: "GPT-6.2 Astra",
-      supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
-      defaultReasoningEffort: "low",
-      verified: "launchable",
-    },
-    {
-      id: "gpt-6.1-sol",
-      label: "GPT-6.1 Sol",
-      supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
-      defaultReasoningEffort: "low",
-      verified: "launchable",
-    },
-    {
-      id: "gpt-6-astra",
-      label: "GPT-6-Astra",
-      supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
-      defaultReasoningEffort: "low",
-      verified: "launchable",
-    },
-    {
-      id: "gpt-6-sol",
-      label: "GPT-6 Sol",
-      supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
-      defaultReasoningEffort: "medium",
-      verified: "launchable",
-    },
-    {
-      id: "gpt-6-luna",
-      label: "GPT-6 Luna",
-      supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
-      defaultReasoningEffort: "medium",
-      verified: "launchable",
-    },
-    {
-      id: "gpt-5.6-sol",
-      label: "GPT-5.6 Sol",
-      supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
-      defaultReasoningEffort: "medium",
-      verified: "launchable",
-    },
-    {
-      id: "gpt-5.6-terra",
-      label: "GPT-5.6 Terra",
-      supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
-      defaultReasoningEffort: "medium",
-      verified: "launchable",
-    },
-    {
-      id: "gpt-5.6-luna",
-      label: "GPT-5.6 Luna",
-      supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
-      defaultReasoningEffort: "medium",
-      verified: "launchable",
-    },
-    { id: "gpt-5.5", label: "GPT-5.5" },
-    { id: "gpt-5.4", label: "GPT-5.4" },
-    { id: "gpt-5.3-codex", label: "GPT-5.3 Codex" },
-    { id: "gpt-5.3-codex-spark", label: "GPT-5.3 Codex Spark" },
-    { id: "gpt-5.2-codex", label: "GPT-5.2 Codex" },
-    { id: "gpt-5.2", label: "GPT-5.2" },
-    { id: "gpt-5.1-codex-max", label: "GPT-5.1 Codex Max" },
-    { id: "gpt-5.1-codex", label: "GPT-5.1 Codex" },
-    { id: "gpt-5-codex", label: "GPT-5 Codex" },
-    { id: "gpt-5", label: "GPT-5" },
-  ],
-  grok: [
-    {
-      id: "grok-4.5",
-      label: "Grok 4.5",
-      supportedReasoningEfforts: ["high", "medium", "low"],
-      defaultReasoningEffort: "high",
-      verified: "launchable",
-    },
-    // New choice without changing the bundled default; live detection owns availability.
-    { id: "grok-4.6", label: "Grok 4.6", verified: "suggestion_only" },
-    {
-      id: "grok-composer-2.5-fast",
-      label: "Composer 2.5",
-      verified: "launchable",
-    },
-  ],
-  // No bundled list: the models are the Computer's `agy` login's (OAR
-  // listModels), and one must be chosen (#oar-raft:#25). The old "AGY
-  // configured default" (`default`, no model passed) is gone from pickers;
-  // agents that stored it keep running (getDefaultModel, the daemon's launch).
-  antigravity: [],
-  copilot: [
-    { id: "gpt-5.4", label: "GPT-5.4" },
-    { id: "gpt-5.2", label: "GPT-5.2" },
-    { id: "claude-4-sonnet", label: "Claude 4 Sonnet" },
-    { id: "claude-4.5-sonnet", label: "Claude 4.5 Sonnet" },
-  ],
-  cursor: [
-    { id: "composer-2-fast", label: "Composer 2 Fast" },
-    { id: "composer-2", label: "Composer 2" },
-    { id: "auto", label: "Auto" },
-  ],
-  gemini: [
-    { id: "default", label: "Configured Default / Auto", verified: "suggestion_only" },
-    { id: "gemini-3.1-pro-preview", label: "Gemini 3.1 Pro (Preview)" },
-    { id: "gemini-3-flash-preview", label: "Gemini 3 Flash (Preview)" },
-    { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro" },
-    { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash" },
-  ],
-  opencode: [
-    { id: "default", label: "Configured Default / Auto", verified: "suggestion_only" },
-    { id: "deepseek/deepseek-v4-pro", label: formatRuntimeProviderModelLabel("deepseek/deepseek-v4-pro"), verified: "suggestion_only" },
-    { id: "openrouter/anthropic/claude-opus-4.5", label: formatRuntimeProviderModelLabel("openrouter/anthropic/claude-opus-4.5"), verified: "suggestion_only" },
-    { id: "fusecode/opus[1m]", label: formatRuntimeProviderModelLabel("fusecode/opus[1m]"), verified: "suggestion_only" },
-  ],
-  pi: [
-    { id: "default", label: "Configured Default / Auto", verified: "suggestion_only" },
-  ],
-  // Kimi CLI resolves model keys from each user's local config, so the safest
-  // built-in option is to defer to whatever default model the CLI already uses.
-  kimi: [
-    { id: "default", label: "Configured Default" },
-  ],
-  // kimi-sdk runs the Kimi Code SDK in-process. The daemon's
-  // `detectKimiSdkModels()` reads the live model list from the user's
-  // `<kimiHome>/config.toml` (populated by `kimi login` from Moonshot's
-  // `/models` endpoint) and reports it to the server, so the picker reflects
-  // whatever the user has actually provisioned — including new rollouts
-  // (e.g. K2.7) without a daemon bump.
-  //
-  // This static entry is explanatory/default-seeding metadata plus ONE bounded
-  // exception: the create-form option source may offer it as the managed
-  // default when the machine reports missing_config (the normal first-install
-  // shape — nothing provisioned yet). An empty grant (no_models) or a detector
-  // error remains a typed non-live source and must never make this entry
-  // selectable. Keeping one entry prevents getDefaultModel("kimi-sdk") from
-  // falling through to Claude's "sonnet".
-  "kimi-sdk": [
-    { id: "kimi-code/kimi-for-coding", label: "Kimi for Coding (default)", verified: "launchable" },
-  ],
-};
-
-/** Return a declared static catalog with daemon-equivalent verification. */
-export function getStaticRuntimeModelSourceSet(
-  runtimeId: string,
-): RuntimeModelSet | undefined {
-  if (!hasStaticRuntimeModelSource(runtimeId)) return undefined;
-
-  const runtime = runtimeId as (typeof STATIC_RUNTIME_MODEL_SOURCE_IDS)[number];
-  const verified = STATIC_RUNTIME_MODEL_SOURCE_VERIFICATION[runtime];
-  return {
-    models: (RUNTIME_MODELS[runtime] ?? []).map((model) => ({
-      ...model,
-      verified: model.verified ?? verified,
-    })),
-  };
-}
-
-/**
- * The model id an Antigravity agent stored before a model was required
- * (#oar-raft:#25): agy chooses (the daemon passes no model). Never offered;
- * a form that loads it asks for a model, and a save refuses it.
- */
-export const ANTIGRAVITY_AGY_CHOOSES_MODEL = "default";
-
-/** Get the default model ID for a runtime. */
-export function getDefaultModel(runtimeId: string): string {
-  // An Antigravity agent stored before a model was required ran on agy's own
-  // choice (`default`, no model passed); it keeps doing so, never "sonnet".
-  if (runtimeId === "antigravity") return ANTIGRAVITY_AGY_CHOOSES_MODEL;
-  const models = RUNTIME_MODELS[runtimeId];
-  return models?.[0]?.id ?? "sonnet";
-}
-
-/** Get a model's display label. Falls back to the raw model ID. */
-export function getModelLabel(runtimeId: string, modelId: string): string {
-  const models = RUNTIME_MODELS[runtimeId];
-  return models?.find((m) => m.id === modelId)?.label ?? modelId;
-}
+// Static and full runtime model catalogs live in ./staticRuntimeModels and ./runtimeConfigEngine.
 
 /**
  * What a daemon needs to find an agent's session file when it holds nothing
@@ -5354,1189 +5862,9 @@ export type RuntimeConfigParseResult =
   | { ok: true; config: RuntimeConfig; trace: RuntimeConfigParseTraceAttrs }
   | { ok: false; error: string; trace: RuntimeConfigParseTraceAttrs };
 
-const CONTROLLED_RUNTIME_ENV_KEYS: Record<string, readonly string[]> = {
-  // Built-in owns all provider credential/base-url env keys for its launch
-  // plan. Scrub both keys we materialize and host provider keys Pi may read
-  // directly, including defensive aliases such as ANTHROPIC_OAUTH_TOKEN.
-  builtin: BUILTIN_RUNTIME_HOST_PROVIDER_ENV_SCRUB_KEYS,
-  claude: ["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_CUSTOM_MODEL_OPTION"],
-  // Raft sets no Codex endpoint. Current Codex ignores this variable, but
-  // older builds point the built-in OpenAI provider at it, where a ChatGPT
-  // login on the computer would follow (#proj-raft-computer:38b688ec).
-  codex: ["OPENAI_BASE_URL"],
-  // Pi-runtime builtin-provider env vars (e.g. DEEPSEEK_API_KEY). Owned by
-  // PiRuntimeProviderConfig.pi-builtin → buildLaunchPlan, not by
-  // user-supplied envVars: reading from PI_BUILTIN_PROVIDER_ENV_KEYS keeps
-  // this list in sync as new providers are added.
-  pi: Object.values(PI_BUILTIN_PROVIDER_ENV_KEYS),
-};
+// Runtime config parsing, hydration, launch plans, and credential/usage env helpers live in ./runtimeConfigEngine.
 
-const RUNTIME_CONFIG_FIELDS = [
-  "version",
-  "runtime",
-  "provider",
-  "model",
-  "mode",
-  "reasoningEffort",
-  "envVars",
-  "command",
-  "hostUserState",
-  "loadLocalPlugins",
-] as const;
-const MODEL_CONFIG_FIELDS = ["kind", "id", "name", "contextWindow", "maxOutputTokens"] as const;
-const MODE_CONFIG_FIELDS = ["kind", "serviceTier"] as const;
-const CLAUDE_DEFAULT_PROVIDER_FIELDS = ["kind"] as const;
-const CLAUDE_CUSTOM_PROVIDER_FIELDS = ["kind", "apiUrl", "apiKey", "authType"] as const;
-const PI_DEFAULT_PROVIDER_FIELDS = ["kind"] as const;
-const PI_BUILTIN_PROVIDER_FIELDS = ["kind", "providerId", "apiKey"] as const;
-const BUILTIN_PRESET_PROVIDER_FIELDS = ["kind", "providerId", "apiKey"] as const;
-const BUILTIN_GATEWAY_PROVIDER_FIELDS = ["kind", "providerId", "baseUrl", "apiKey", "supportsImageInput"] as const;
-const BUILTIN_CONNECTION_PROVIDER_FIELDS = ["kind", "connectionId"] as const;
-const UNKNOWN_PROVIDER_FIELDS = ["kind"] as const;
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function unknownFieldCount(record: Record<string, unknown>, knownFields: readonly string[]): number {
-  const known = new Set(knownFields);
-  return Object.keys(record).filter((key) => !known.has(key)).length;
-}
-
-function hasUnknownFields(record: Record<string, unknown>, knownFields: readonly string[]): boolean {
-  return unknownFieldCount(record, knownFields) > 0;
-}
-
-function providerKnownFieldsFor(runtime: string | undefined, provider: Record<string, unknown>): readonly string[] {
-  const kind = typeof provider.kind === "string" ? provider.kind : undefined;
-  if (runtime === "builtin") {
-    if (kind === "preset" || kind === "managed") return BUILTIN_PRESET_PROVIDER_FIELDS;
-    if (kind === "gateway") return BUILTIN_GATEWAY_PROVIDER_FIELDS;
-    if (kind === "connection") return BUILTIN_CONNECTION_PROVIDER_FIELDS;
-  }
-  if (runtime === "claude") {
-    if (kind === "default") return CLAUDE_DEFAULT_PROVIDER_FIELDS;
-    if (kind === "custom") return CLAUDE_CUSTOM_PROVIDER_FIELDS;
-  }
-  if (runtime === "pi") {
-    if (kind === "default") return PI_DEFAULT_PROVIDER_FIELDS;
-    if (kind === "pi-builtin") return PI_BUILTIN_PROVIDER_FIELDS;
-  }
-  return UNKNOWN_PROVIDER_FIELDS;
-}
-
-function providerKind(config: RuntimeConfig): string {
-  return config.provider?.kind ?? "none";
-}
-
-function providerKeyPresent(config: RuntimeConfig): boolean {
-  if (config.runtime === "builtin") {
-    // Hydration may omit provider when private runtimeConfig was stripped.
-    return Boolean(config.provider && config.provider.kind !== "connection" && config.provider.apiKey.length > 0);
-  }
-  if (config.runtime === "claude") return config.provider?.kind === "custom" && config.provider.apiKey.length > 0;
-  if (config.runtime === "pi") return config.provider?.kind === "pi-builtin" && config.provider.apiKey.length > 0;
-  return false;
-}
-
-function builtInSelectionTraceAttrs(config: RuntimeConfig): Pick<RuntimeConfigParseTraceAttrs, "provider_id" | "model_id" | "model_kind" | "base_url_present" | "base_url_host_class"> {
-  if (config.runtime !== "builtin") return {};
-  // Match runtimeConfigLegacy: member projections / agent:created can strip
-  // private runtimeConfig, so Built-in may hydrate without provider. Trace
-  // attrs must fail soft — never throw on read paths.
-  const provider = config.provider;
-  return {
-    ...(provider && provider.kind !== "connection" ? { provider_id: provider.providerId } : {}),
-    model_kind: config.model.kind,
-    ...(config.model.kind === "preset" ? { model_id: config.model.id } : {}),
-    ...(provider?.kind === "gateway"
-      ? {
-          base_url_present: true,
-          base_url_host_class: classifyBuiltInGatewayBaseUrlHost(provider.baseUrl),
-        }
-      : {}),
-  };
-}
-
-export function isBuiltInRuntimeProviderId(value: string): value is BuiltInRuntimeProviderId {
-  return Object.prototype.hasOwnProperty.call(BUILTIN_RUNTIME_PROVIDER_ENV_KEYS, value);
-}
-
-export function isBuiltInRuntimeGatewayProviderId(value: string): value is BuiltInRuntimeGatewayProviderId {
-  return Object.prototype.hasOwnProperty.call(BUILTIN_RUNTIME_GATEWAY_PROVIDER_ENV_KEYS, value);
-}
-
-/**
- * Built-in preset providers whose Model field also accepts a typed model id
- * that is not in Pi's catalog, and whose limits are explicit overrides for any
- * model, listed ones included (task #10, #wg-runtime-form): every provider
- * whose catalog models all share one transport (api, base URL, static
- * headers; computed by the generator), which a typed id then runs on, plus
- * OpenRouter, whose catalog mixes its Anthropic and OpenAI endpoints (a typed
- * id keeps the transport of its first catalog entry, as it always has). A stored
- * custom name is the provider's own API id (`moonshotai/kimi-k2.6` on
- * OpenRouter, `qwen4-preview` on Qwen Token Plan), never Raft's `provider/`
- * catalog value (normalizeBuiltInPresetCustomModel). A Computer that runs such
- * a model reports the provider in its Built-in catalog's
- * `customModelProviderIds`; an older Computer's parser rejects the config, so
- * the server checks that first.
- */
-export const BUILTIN_RUNTIME_CUSTOM_MODEL_PRESET_PROVIDER_IDS: readonly BuiltInRuntimeProviderId[] = [
-  ...new Set<BuiltInRuntimeProviderId>(["openrouter", ...PI_BUILTIN_UNIFORM_TRANSPORT_PROVIDER_IDS_GENERATED]),
-];
-
-export function isBuiltInRuntimeCustomModelPresetProviderId(value: string): boolean {
-  return (BUILTIN_RUNTIME_CUSTOM_MODEL_PRESET_PROVIDER_IDS as readonly string[]).includes(value);
-}
-
-/**
- * Whether a typed model id outside Pi's catalog runs with reasoning on, so a
- * reasoning effort applies to it: on a provider every catalog model of which
- * reasons (computed by the generator), and on OpenRouter, whose typed ids
- * always have. Elsewhere (OpenAI, whose catalog has non-reasoning models)
- * nothing tells, so it runs without, and the form refuses an effort for it.
- */
-export function builtInPresetTypedModelReasons(providerId: string): boolean {
-  return providerId === "openrouter"
-    || (PI_BUILTIN_ALL_REASONING_PROVIDER_IDS_GENERATED as readonly string[]).includes(providerId);
-}
-
-function normalizeEnvVars(envVars: unknown): Record<string, string> | null {
-  if (!isPlainRecord(envVars)) return null;
-  const normalized: Record<string, string> = {};
-  for (const [key, value] of Object.entries(envVars)) {
-    if (typeof key === "string" && typeof value === "string") {
-      normalized[key] = value;
-    }
-  }
-  return Object.keys(normalized).length > 0 ? normalized : null;
-}
-
-const RUNTIME_CONFIG_ENV_KEY_REGEX = /^[A-Za-z_][A-Za-z0-9_]*$/;
-
-function parseStrictEnvVars(value: unknown): Record<string, string> | null | string {
-  if (value === undefined || value === null) return null;
-  if (!isPlainRecord(value)) return "runtimeConfig.envVars must be an object";
-  const normalized: Record<string, string> = {};
-  for (const [key, envValue] of Object.entries(value)) {
-    if (typeof envValue !== "string") return "runtimeConfig.envVars keys and values must be strings";
-    if (!RUNTIME_CONFIG_ENV_KEY_REGEX.test(key)) {
-      return `Invalid runtimeConfig.envVars key "${key}": must match [A-Za-z_][A-Za-z0-9_]*`;
-    }
-    if (key.includes("\0") || envValue.includes("\0")) {
-      return "runtimeConfig.envVars keys and values must not contain null bytes";
-    }
-    normalized[key] = envValue;
-  }
-  return Object.keys(normalized).length > 0 ? normalized : null;
-}
-
-export function getControlledRuntimeEnvKeys(runtime: string): readonly string[] {
-  return CONTROLLED_RUNTIME_ENV_KEYS[runtime] ?? [];
-}
-
-export function stripControlledRuntimeEnvVars(
-  runtime: string,
-  envVars: Record<string, string> | null | undefined,
-): Record<string, string> | null {
-  const normalized = normalizeEnvVars(envVars);
-  if (!normalized) return null;
-  for (const key of Object.keys(normalized)) {
-    if (isControlledRuntimeEnvKey(runtime, key)) delete normalized[key];
-  }
-  return Object.keys(normalized).length > 0 ? normalized : null;
-}
-
-/**
- * Whether `key` is one of the runtime's own env keys, in any case: Windows
- * reads env names case-insensitively, so `Anthropic_Base_Url` would still
- * reach the runtime as its base URL.
- */
-export function isControlledRuntimeEnvKey(runtime: string, key: string): boolean {
-  const upper = key.toUpperCase();
-  return getControlledRuntimeEnvKeys(runtime).some((controlled) => controlled.toUpperCase() === upper);
-}
-
-function isPresetRuntimeModel(runtime: string, model: string): boolean {
-  return (RUNTIME_MODELS[runtime] ?? []).some((candidate) => candidate.id === model);
-}
-
-/**
- * task #10: the provider's own model id (the "Pi id") for a Built-in catalog id
- * of a preset provider that takes a typed model: the catalog id minus exactly
- * one leading `<provider>/` (Raft's namespace). `openrouter/moonshotai/kimi-k2.6`
- * is `moonshotai/kimi-k2.6`; `openrouter/openrouter/auto` is `openrouter/auto`.
- */
-export function builtInPresetProviderModelId(providerId: string, catalogId: string): string {
-  const prefix = `${providerId}/`;
-  return catalogId.startsWith(prefix) ? catalogId.slice(prefix.length) : catalogId;
-}
-
-/**
- * Whether a provider's own API ids can begin with its Raft id, so that an
- * unlisted `<provider>/<x>` may be one of them: true when its catalog lists
- * such an id (OpenRouter's `openrouter/auto`, Raft's
- * `openrouter/openrouter/auto`). Elsewhere (`qwen3.8-max` on Qwen Token Plan)
- * a leading `<provider>/` is only ever Raft's namespace.
- */
-function builtInProviderApiIdsMayCarryProviderPrefix(providerId: string): boolean {
-  const ownPrefix = `${providerId}/${providerId}/`;
-  return (PI_BUILTIN_PROVIDER_MODELS[providerId] ?? []).some((candidate) => candidate.id.startsWith(ownPrefix));
-}
-
-/**
- * task #10: how every write path stores a typed model on a preset provider
- * that takes one (BUILTIN_RUNTIME_CUSTOM_MODEL_PRESET_PROVIDER_IDS). Two
- * steps, and the model a name means never depends on its limits:
- *
- * 1. Resolve `custom.name` to the provider's API id (the "Pi id"), ignoring
- *    limits:
- *    - a name that is itself a listed API id (`<provider>/<name>` is a catalog
- *      id) IS that API id, unchanged: `openrouter/auto` (Pi lists
- *      `openrouter/openrouter/auto`), `moonshotai/kimi-k2.6`, `auto`,
- *      `qwen3.8-max`;
- *    - else a name that is a listed catalog id is Raft's form: exactly one
- *      `<provider>/` comes off (`openrouter/openrouter/auto` ->
- *      `openrouter/auto`, `qwen-token-plan/qwen3.8-max` -> `qwen3.8-max`);
- *    - else (unlisted) the name is the API id the user gave, kept as typed.
- *      On OpenRouter an unlisted `openrouter/<x>/<y>` could be an OpenRouter
- *      id or a mistyped Raft id; nothing can tell.
- *    Where the provider's own ids never start with `<provider>/`
- *    (builtInProviderApiIdsMayCarryProviderPrefix: every provider but
- *    OpenRouter) a leading `<provider>/` is only ever Raft's namespace, so
- *    every one comes off first: `qwen-token-plan/qwen4-preview` and
- *    `qwen4-preview` both store `qwen4-preview`, and
- *    `qwen-token-plan/qwen-token-plan/qwen3.8-max` is `qwen3.8-max` at once
- *    (stripping one per read would change it again on the next).
- * 2. Then the limits decide only how it is stored: a listed API id without a
- *    limit is its preset (`<provider>/<API id>`); with a limit (an explicit
- *    override of the catalog's value) it is a custom model named by its API
- *    id; an unlisted id is custom. So the provider only ever sees its own id,
- *    never Raft's namespace, a stored config parses to itself, and clearing
- *    the limits gives the preset of the same model.
- *
- * The parser applies it to a direct preset; a saved preset connection's
- * provider is known only to the server, which applies it once it has
- * resolved the connection.
- */
-export function normalizeBuiltInPresetCustomModel(
-  providerId: string,
-  model: Extract<RuntimeModelConfig, { kind: "custom" }>,
-): RuntimeModelConfig {
-  const prefix = `${providerId}/`;
-  let apiId = model.name;
-  if (!builtInProviderApiIdsMayCarryProviderPrefix(providerId)) {
-    // A bare prefix is not an id: kept as typed rather than emptied.
-    while (apiId.startsWith(prefix) && apiId.length > prefix.length) apiId = apiId.slice(prefix.length);
-  } else if (!isBuiltInProviderModel(providerId, `${prefix}${apiId}`) && isBuiltInProviderModel(providerId, apiId)) {
-    apiId = builtInPresetProviderModelId(providerId, apiId);
-  }
-  if (!isBuiltInProviderModel(providerId, `${prefix}${apiId}`)) return apiId === model.name ? model : { ...model, name: apiId };
-  const limited = model.contextWindow !== undefined || model.maxOutputTokens !== undefined;
-  return limited ? { ...model, name: apiId } : { kind: "preset", id: `${prefix}${apiId}` };
-}
-
-function isBuiltInProviderModel(providerId: string, modelId: string): boolean {
-  return (PI_BUILTIN_PROVIDER_MODELS[providerId] ?? []).some((candidate) => candidate.id === modelId);
-}
-
-function customProviderConfigError(provider: { apiUrl: string; apiKey: string }): string | null {
-  if (!provider.apiUrl.trim()) return "runtimeConfig.provider.apiUrl is required";
-  if (!provider.apiKey.trim()) return "runtimeConfig.provider.apiKey is required";
-  let parsed: URL;
-  try {
-    parsed = new URL(provider.apiUrl);
-  } catch {
-    return "runtimeConfig.provider.apiUrl must be a valid URL";
-  }
-  if (parsed.username || parsed.password) {
-    return "runtimeConfig.provider.apiUrl must not contain credentials";
-  }
-  return null;
-}
-
-function builtInGatewayProviderConfigError(provider: { baseUrl: string; apiKey: string }): string | null {
-  if (!provider.baseUrl.trim()) return "runtimeConfig.provider.baseUrl is required";
-  if (!provider.apiKey.trim()) return "runtimeConfig.provider.apiKey is required";
-  let parsed: URL;
-  try {
-    parsed = new URL(provider.baseUrl);
-  } catch {
-    return "runtimeConfig.provider.baseUrl must be a valid URL";
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return "runtimeConfig.provider.baseUrl must use http:// or https://";
-  }
-  if (parsed.username || parsed.password) {
-    return "runtimeConfig.provider.baseUrl must not contain credentials";
-  }
-  return null;
-}
-
-function classifyBuiltInGatewayBaseUrlHost(baseUrl: string): BuiltInRuntimeGatewayBaseUrlHostClass {
-  let hostname = "";
-  try {
-    hostname = new URL(baseUrl).hostname.toLowerCase();
-  } catch {
-    return "public";
-  }
-  if (hostname === "localhost" || hostname === "::1" || hostname === "[::1]" || hostname.startsWith("127.")) return "localhost";
-  const ipv4 = hostname.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
-  if (ipv4) {
-    const octets = ipv4.slice(1).map((part) => Number(part));
-    const [a, b] = octets;
-    if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254)) return "private";
-  }
-  if (
-    hostname === "0.0.0.0"
-    || hostname === "::"
-    || hostname.startsWith("fc")
-    || hostname.startsWith("fd")
-    || hostname.startsWith("fe80:")
-  ) {
-    return "private";
-  }
-  return "public";
-}
-
-function isKnownReasoningEffort(value: unknown): value is KnownReasoningEffort {
-  return (
-    value === "off"
-    || value === "minimal"
-    || value === "low"
-    || value === "medium"
-    || value === "high"
-    || value === "xhigh"
-    || value === "max"
-    || value === "ultra"
-  );
-}
-
-function runtimeConfigError(reason: RuntimeConfigParseReason, error: string, runtime?: string, providerKindValue?: string): RuntimeConfigParseResult {
-  return {
-    ok: false,
-    error,
-    trace: {
-      outcome: "rejected",
-      ...(runtime ? { runtime } : {}),
-      ...(providerKindValue ? { provider_kind: providerKindValue } : {}),
-      reason,
-    },
-  };
-}
-
-function parseStrictModelConfig(runtime: string, value: unknown): RuntimeModelConfig | string {
-  if (!isPlainRecord(value)) return "runtimeConfig.model must be an object";
-  if (hasUnknownFields(value, MODEL_CONFIG_FIELDS)) return "runtimeConfig.model contains unknown fields";
-  if (value.kind === "custom") {
-    if (typeof value.name !== "string" || !value.name.trim()) return "runtimeConfig.model.name is required";
-    const limits = parseCustomModelLimits(runtime, value);
-    if (typeof limits === "string") return limits;
-    return { kind: "custom", name: value.name.trim(), ...limits };
-  }
-  if (value.contextWindow !== undefined || value.maxOutputTokens !== undefined) {
-    return "runtimeConfig.model limits are only for a custom model";
-  }
-  if (value.kind === "preset") {
-    return typeof value.id === "string" && value.id.trim()
-      ? { kind: "preset", id: value.id.trim() }
-      : "runtimeConfig.model.id is required";
-  }
-  return "runtimeConfig.model.kind is invalid";
-}
-
-/** A custom model's optional declared limits (#proj-runtime:#50); null/absent: not set. */
-export function parseCustomModelLimits(
-  runtime: string,
-  value: Record<string, unknown>,
-): { contextWindow?: number; maxOutputTokens?: number } | string {
-  const contextWindow = value.contextWindow ?? undefined;
-  const maxOutputTokens = value.maxOutputTokens ?? undefined;
-  if (contextWindow === undefined && maxOutputTokens === undefined) return {};
-  if (runtime !== "builtin") return "runtimeConfig.model limits are only for the builtin runtime";
-  if (contextWindow !== undefined && (!Number.isSafeInteger(contextWindow) || (contextWindow as number) <= 0 || (contextWindow as number) > CUSTOM_MODEL_CONTEXT_WINDOW_MAX)) {
-    return `runtimeConfig.model.contextWindow must be a positive integer up to ${CUSTOM_MODEL_CONTEXT_WINDOW_MAX}`;
-  }
-  if (maxOutputTokens !== undefined && (!Number.isSafeInteger(maxOutputTokens) || (maxOutputTokens as number) <= 0 || (maxOutputTokens as number) > CUSTOM_MODEL_MAX_OUTPUT_TOKENS_MAX)) {
-    return `runtimeConfig.model.maxOutputTokens must be a positive integer up to ${CUSTOM_MODEL_MAX_OUTPUT_TOKENS_MAX}`;
-  }
-  if (contextWindow !== undefined && maxOutputTokens !== undefined && (maxOutputTokens as number) > (contextWindow as number)) {
-    return "runtimeConfig.model.maxOutputTokens must not exceed contextWindow";
-  }
-  return {
-    ...(contextWindow !== undefined ? { contextWindow: contextWindow as number } : {}),
-    ...(maxOutputTokens !== undefined ? { maxOutputTokens: maxOutputTokens as number } : {}),
-  };
-}
-
-function parseStrictModeConfig(value: unknown): RuntimeModeConfig | string {
-  if (value === undefined || value === null) return { kind: "default" };
-  if (!isPlainRecord(value)) return "runtimeConfig.mode must be an object";
-  if (hasUnknownFields(value, MODE_CONFIG_FIELDS)) return "runtimeConfig.mode contains unknown fields";
-  if (value.kind !== "default" && value.kind !== "fast") return "runtimeConfig.mode.kind is invalid";
-  if (value.serviceTier === undefined) return { kind: value.kind };
-  if (value.kind !== "fast") return "runtimeConfig.mode.serviceTier is only valid with fast mode";
-  if (!isRuntimeServiceTierId(value.serviceTier)) return "runtimeConfig.mode.serviceTier is invalid";
-  return { kind: "fast", serviceTier: value.serviceTier };
-}
-
-/** The reason a start refuses a Built-in config with no provider (the strict parser's words). */
-const BUILTIN_RUNTIME_PROVIDER_REQUIRED_REASON = "runtimeConfig.provider is required for runtime: builtin";
-
-function parseStrictProviderConfig(
-  runtime: string,
-  value: unknown,
-): BuiltInRuntimeProviderConfig | ClaudeRuntimeProviderConfig | PiRuntimeProviderConfig | string | undefined {
-  if (value === undefined || value === null) {
-    if (runtime === "claude" || runtime === "pi") return { kind: "default" };
-    if (runtime === "builtin") return BUILTIN_RUNTIME_PROVIDER_REQUIRED_REASON;
-    return undefined;
-  }
-  if (!isPlainRecord(value)) return "runtimeConfig.provider must be an object";
-  const rawKind = typeof value.kind === "string" ? value.kind : undefined;
-  if (runtime === "builtin") {
-    // Saved provider connections are removed: a write can no longer bind one.
-    // (Hydration still reads a stored one, so a Computer on an older config
-    // keeps parsing it.)
-    if (rawKind === "connection") return "runtimeConfig.provider.kind connection was removed; choose a provider and its API key";
-    if (rawKind === "preset") {
-      if (hasUnknownFields(value, providerKnownFieldsFor(runtime, value))) return "runtimeConfig.provider contains unknown fields";
-      if (typeof value.providerId !== "string" || !value.providerId.trim()) return "runtimeConfig.provider.providerId is required";
-      if (typeof value.apiKey !== "string" || !value.apiKey.trim()) return "runtimeConfig.provider.apiKey is required";
-      const providerId = value.providerId.trim();
-      if (!isBuiltInRuntimeProviderId(providerId)) {
-        return `runtimeConfig.provider.providerId ${providerId} is not a known Built-in provider`;
-      }
-      return { kind: "preset", providerId, apiKey: value.apiKey.trim() };
-    }
-    if (rawKind === "gateway") {
-      if (hasUnknownFields(value, providerKnownFieldsFor(runtime, value))) return "runtimeConfig.provider contains unknown fields";
-      if (typeof value.providerId !== "string" || !value.providerId.trim()) return "runtimeConfig.provider.providerId is required";
-      if (typeof value.baseUrl !== "string" || !value.baseUrl.trim()) return "runtimeConfig.provider.baseUrl is required";
-      if (typeof value.apiKey !== "string" || !value.apiKey.trim()) return "runtimeConfig.provider.apiKey is required";
-      if (value.supportsImageInput !== undefined && typeof value.supportsImageInput !== "boolean") {
-        return "runtimeConfig.provider.supportsImageInput must be a boolean";
-      }
-      const providerId = value.providerId.trim();
-      if (!isBuiltInRuntimeGatewayProviderId(providerId)) {
-        return `runtimeConfig.provider.providerId ${providerId} is not a known Built-in gateway provider`;
-      }
-      const provider = {
-        kind: "gateway" as const,
-        providerId,
-        baseUrl: value.baseUrl.trim(),
-        apiKey: value.apiKey.trim(),
-        ...(value.supportsImageInput === undefined
-          ? {}
-          : { supportsImageInput: value.supportsImageInput }),
-      };
-      const error = builtInGatewayProviderConfigError(provider);
-      if (error) return error;
-      return provider;
-    }
-    if (rawKind === "default" || rawKind === "custom" || rawKind === "pi-builtin") {
-      return "runtimeConfig.provider is not supported for runtime: builtin";
-    }
-    return "runtimeConfig.provider.kind is invalid";
-  }
-  if (runtime === "claude") {
-    if (rawKind === "default") {
-      return hasUnknownFields(value, providerKnownFieldsFor(runtime, value))
-        ? "runtimeConfig.provider contains unknown fields"
-        : { kind: "default" };
-    }
-    if (rawKind === "custom") {
-      if (hasUnknownFields(value, providerKnownFieldsFor(runtime, value))) return "runtimeConfig.provider contains unknown fields";
-      if (typeof value.apiUrl !== "string" || !value.apiUrl.trim()) return "runtimeConfig.provider.apiUrl is required";
-      if (typeof value.apiKey !== "string" || !value.apiKey.trim()) return "runtimeConfig.provider.apiKey is required";
-      if (value.authType !== undefined && value.authType !== "api_key" && value.authType !== "auth_token") {
-        return "runtimeConfig.provider.authType must be api_key or auth_token";
-      }
-      const provider = {
-        kind: "custom" as const,
-        apiUrl: value.apiUrl.trim(),
-        apiKey: value.apiKey.trim(),
-        ...(value.authType === "auth_token" ? { authType: "auth_token" as const } : {}),
-      };
-      const error = customProviderConfigError(provider);
-      if (error) return error;
-      return provider;
-    }
-    if (rawKind === "pi-builtin") return "runtimeConfig.provider is not supported for runtime: claude";
-    return "runtimeConfig.provider.kind is invalid";
-  }
-  if (runtime === "pi") {
-    if (rawKind === "default") {
-      return hasUnknownFields(value, providerKnownFieldsFor(runtime, value))
-        ? "runtimeConfig.provider contains unknown fields"
-        : { kind: "default" };
-    }
-    if (rawKind === "pi-builtin") {
-      if (hasUnknownFields(value, providerKnownFieldsFor(runtime, value))) return "runtimeConfig.provider contains unknown fields";
-      if (typeof value.providerId !== "string" || !value.providerId.trim()) return "runtimeConfig.provider.providerId is required";
-      if (typeof value.apiKey !== "string" || !value.apiKey.trim()) return "runtimeConfig.provider.apiKey is required";
-      if (!Object.prototype.hasOwnProperty.call(PI_BUILTIN_PROVIDER_ENV_KEYS, value.providerId.trim())) {
-        return `runtimeConfig.provider.providerId ${value.providerId.trim()} is not a known Pi builtin provider`;
-      }
-      return { kind: "pi-builtin", providerId: value.providerId.trim(), apiKey: value.apiKey.trim() };
-    }
-    if (rawKind === "custom") return "runtimeConfig.provider is not supported for runtime: pi";
-    return "runtimeConfig.provider.kind is invalid";
-  }
-  return `runtimeConfig.provider is not supported for runtime: ${runtime}`;
-}
-
-type ReasoningEffortParseResult =
-  | { ok: true; value: RuntimeReasoningEffort | null }
-  | { ok: false; error: string };
-
-function parseStrictReasoningEffortConfig(runtime: string, value: unknown): ReasoningEffortParseResult {
-  if (value === undefined || value === null) return { ok: true, value: null };
-  if (!REASONING_EFFORT_RUNTIMES.has(runtime)) {
-    return { ok: false, error: `runtimeConfig.reasoningEffort is not supported for runtime: ${runtime}` };
-  }
-  if (
-    typeof value !== "string"
-    || !value
-    || value.trim() !== value
-    || value.includes("\0")
-    // Kimi Code owns its effort strings (its own "off" among them); every other
-    // runtime uses the shared set, where off/minimal are Pi-only.
-    || (runtime !== "kimi-sdk" && (!isKnownReasoningEffort(value) || !isReasoningEffortOfferedOnRuntime(runtime, value)))
-  ) {
-    return { ok: false, error: `Invalid reasoning effort: ${value}` };
-  }
-  return { ok: true, value };
-}
-
-function composeRuntimeConfig(input: {
-  runtime: string;
-  provider?: BuiltInRuntimeProviderConfig | ClaudeRuntimeProviderConfig | PiRuntimeProviderConfig;
-  model: RuntimeModelConfig;
-  mode: RuntimeModeConfig;
-  reasoningEffort?: RuntimeReasoningEffort | null;
-  envVars?: Record<string, string> | null;
-  command?: string | null;
-  loadLocalPlugins?: boolean;
-}): RuntimeConfig {
-  const base = {
-    version: RUNTIME_CONFIG_VERSION,
-    model: input.model,
-    mode: input.mode,
-    reasoningEffort: input.reasoningEffort ?? null,
-    envVars: input.envVars ?? null,
-  };
-  if (input.runtime === "builtin") {
-    return {
-      ...base,
-      runtime: "builtin",
-      provider: input.provider as BuiltInRuntimeProviderConfig,
-      hostUserState: "forbidden",
-      ...(input.loadLocalPlugins !== undefined ? { loadLocalPlugins: input.loadLocalPlugins } : {}),
-    };
-  }
-  if (input.runtime === "claude") {
-    return {
-      ...base,
-      runtime: "claude",
-      provider: input.provider as ClaudeRuntimeProviderConfig | undefined,
-      ...(input.command ? { command: input.command } : {}),
-    };
-  }
-  if (input.runtime === "pi") {
-    return {
-      ...base,
-      runtime: "pi",
-      provider: input.provider as PiRuntimeProviderConfig | undefined,
-    };
-  }
-  return {
-    ...base,
-    runtime: input.runtime as ProviderlessRuntimeId,
-  };
-}
-
-export function hydrateRuntimeConfig(input: RuntimeConfigHydrationInput): RuntimeConfig {
-  return hydrateRuntimeConfigWithTrace(input).config;
-}
-
-/**
- * Reconstruct a complete current RuntimeConfig for read/launch paths from the
- * persisted structured runtimeConfig plus older agent columns
- * (`runtime`/`model`/`reasoningEffort`/`envVars`). "Hydrate" here means filling
- * the canonical object from storage-era shapes; it is not the strict write
- * validator. Current create/update requests must use parseRuntimeConfig.
- */
-export function hydrateRuntimeConfigWithTrace(input: RuntimeConfigHydrationInput): { config: RuntimeConfig; trace: RuntimeConfigParseTraceAttrs } {
-  return hydrateLegacyRuntimeConfigWithTrace(input, {
-    runtimeConfigVersion: RUNTIME_CONFIG_VERSION,
-    runtimeModels: RUNTIME_MODELS,
-    runtimeConfigFields: RUNTIME_CONFIG_FIELDS,
-    modelConfigFields: MODEL_CONFIG_FIELDS,
-    modeConfigFields: MODE_CONFIG_FIELDS,
-    getDefaultModel,
-    builtinProviderEnvKeys: BUILTIN_RUNTIME_PROVIDER_ENV_KEYS,
-    builtinGatewayProviderEnvKeys: BUILTIN_RUNTIME_GATEWAY_PROVIDER_ENV_KEYS,
-    piBuiltinProviderEnvKeys: PI_BUILTIN_PROVIDER_ENV_KEYS,
-    providerKnownFieldsFor,
-    stripControlledRuntimeEnvVars,
-    composeRuntimeConfig,
-  });
-}
-
-export function parseRuntimeConfig(input: RuntimeConfigHydrationInput): RuntimeConfigParseResult {
-  const raw = input.runtimeConfig;
-  if (raw === undefined || raw === null) {
-    const config = hydrateRuntimeConfig(input);
-    if (config.runtime === "builtin") {
-      return runtimeConfigError("invalid_provider", BUILTIN_RUNTIME_PROVIDER_REQUIRED_REASON, config.runtime, providerKind(config));
-    }
-    const providerError = config.runtime === "claude" && config.provider?.kind === "custom"
-      ? customProviderConfigError(config.provider)
-      : null;
-    if (providerError) return runtimeConfigError(reasonForValidationError(providerError), providerError, config.runtime, providerKind(config));
-    const reasoningEffort = parseStrictReasoningEffortConfig(config.runtime, config.reasoningEffort);
-    if (!reasoningEffort.ok) {
-      return runtimeConfigError(reasonForValidationError(reasoningEffort.error), reasoningEffort.error, config.runtime, providerKind(config));
-    }
-    return {
-      ok: true,
-      config,
-      trace: { outcome: "accepted", runtime: config.runtime, provider_kind: providerKind(config), ...builtInSelectionTraceAttrs(config) },
-    };
-  }
-  if (!isPlainRecord(raw)) return runtimeConfigError("not_object", "runtimeConfig must be an object");
-  if (hasUnknownFields(raw, RUNTIME_CONFIG_FIELDS)) {
-    return runtimeConfigError(
-      "unknown_field",
-      "runtimeConfig contains unknown fields",
-      typeof raw.runtime === "string" ? raw.runtime : undefined,
-      isPlainRecord(raw.provider) && typeof raw.provider.kind === "string" ? raw.provider.kind : undefined,
-    );
-  }
-  if (raw.version !== RUNTIME_CONFIG_VERSION) {
-    return runtimeConfigError("unsupported_version", "runtimeConfig version is unsupported");
-  }
-  const runtime = typeof raw.runtime === "string" ? raw.runtime.trim() : "";
-  if (!runtime) return runtimeConfigError("missing_runtime", "runtimeConfig.runtime is required");
-  // Installed mobile clients (kotlinx.serialization with encodeDefaults and
-  // explicit nulls) send every optional field, unset ones as `null`. An
-  // explicit null means "not set", exactly like an omitted key, so it must not
-  // fail validation; any other non-boolean value is still refused, and a null
-  // never turns local extensions on.
-  const hostUserState = raw.hostUserState === null ? undefined : raw.hostUserState;
-  const loadLocalPlugins = raw.loadLocalPlugins === null ? undefined : raw.loadLocalPlugins;
-  if (runtime === "builtin" && hostUserState !== undefined && hostUserState !== "forbidden") {
-    return runtimeConfigError("unknown_field", "runtimeConfig.hostUserState must be forbidden for runtime: builtin", runtime);
-  }
-
-  if (loadLocalPlugins !== undefined && (runtime !== "builtin" || typeof loadLocalPlugins !== "boolean")) {
-    return runtimeConfigError("unknown_field", "runtimeConfig.loadLocalPlugins must be a boolean for runtime: builtin", runtime);
-  }
-
-  const parsedModel = parseStrictModelConfig(runtime, raw.model);
-  if (typeof parsedModel === "string") return runtimeConfigError("invalid_model", parsedModel, runtime);
-  let model: RuntimeModelConfig = parsedModel;
-
-  const mode = parseStrictModeConfig(raw.mode);
-  if (typeof mode === "string") return runtimeConfigError("invalid_mode", mode, runtime);
-  if (mode.kind === "fast" && !RUNTIME_FAST_MODE_RUNTIMES.has(runtime)) {
-    return runtimeConfigError("unsupported_fast_mode", `runtimeConfig.mode is not supported for runtime: ${runtime}`, runtime);
-  }
-  if (mode.kind === "fast" && mode.serviceTier !== undefined && !RUNTIME_SERVICE_TIER_RUNTIMES.has(runtime)) {
-    return runtimeConfigError("unsupported_fast_mode", `runtimeConfig.mode.serviceTier is not supported for runtime: ${runtime}`, runtime);
-  }
-
-  const rawProviderKind = isPlainRecord(raw.provider) && typeof raw.provider.kind === "string" ? raw.provider.kind : undefined;
-  const provider = parseStrictProviderConfig(runtime, raw.provider);
-  if (typeof provider === "string") {
-    const reason: RuntimeConfigParseReason = provider.includes("not supported")
-      ? "cross_runtime_provider"
-      : provider.includes("unknown fields")
-        ? "unknown_field"
-        : "invalid_provider";
-    return runtimeConfigError(reason, provider, runtime, rawProviderKind);
-  }
-  if (runtime === "builtin" && provider?.kind === "preset") {
-    if (model.kind === "custom" && isBuiltInRuntimeCustomModelPresetProviderId(provider.providerId)) {
-      model = normalizeBuiltInPresetCustomModel(provider.providerId, model);
-    }
-    if (model.kind === "custom" && !isBuiltInRuntimeCustomModelPresetProviderId(provider.providerId)) {
-      const result = runtimeConfigError("invalid_model", "runtimeConfig.model.kind custom is not supported for runtime: builtin", runtime, rawProviderKind);
-      return { ...result, trace: { ...result.trace, provider_id: provider.providerId, model_kind: model.kind } };
-    }
-    if (model.kind === "preset" && !isBuiltInProviderModel(provider.providerId, model.id)) {
-      const result = runtimeConfigError("invalid_model", `runtimeConfig.model.id is not supported for Built-in provider ${provider.providerId}`, runtime, rawProviderKind);
-      return { ...result, trace: { ...result.trace, provider_id: provider.providerId, model_kind: model.kind, model_id: model.id } };
-    }
-  }
-  if (runtime === "builtin" && provider?.kind === "gateway" && model.kind !== "custom") {
-    const result = runtimeConfigError("invalid_model", "runtimeConfig.model.kind preset is not supported for Built-in gateway providers", runtime, rawProviderKind);
-    return {
-      ...result,
-      trace: {
-        ...result.trace,
-        provider_id: provider.providerId,
-        model_kind: model.kind,
-        ...(model.kind === "preset" ? { model_id: model.id } : {}),
-        base_url_present: true,
-        base_url_host_class: classifyBuiltInGatewayBaseUrlHost(provider.baseUrl),
-      },
-    };
-  }
-
-  const envVars = parseStrictEnvVars(raw.envVars);
-  if (typeof envVars === "string") {
-    return runtimeConfigError("invalid_env_vars", envVars, runtime, rawProviderKind);
-  }
-
-  let command: string | undefined;
-  if (raw.command !== undefined && raw.command !== null) {
-    if (runtime !== "claude") {
-      return runtimeConfigError("unsupported_command", `runtimeConfig.command is not supported for runtime: ${runtime}`, runtime, rawProviderKind);
-    }
-    if (typeof raw.command !== "string" || !raw.command.trim()) {
-      return runtimeConfigError("invalid_command", "runtimeConfig.command is required", runtime, rawProviderKind);
-    }
-    command = raw.command.trim();
-    if (command.includes("\0")) {
-      return runtimeConfigError("invalid_command", "runtimeConfig.command must not contain null bytes", runtime, rawProviderKind);
-    }
-  }
-
-  const reasoningEffort = parseStrictReasoningEffortConfig(runtime, raw.reasoningEffort ?? input.reasoningEffort ?? null);
-  if (!reasoningEffort.ok) {
-    return runtimeConfigError(reasonForValidationError(reasoningEffort.error), reasoningEffort.error, runtime, rawProviderKind);
-  }
-  // Fail-closed per-model gate (task #496): max/ultra are Codex-GPT-5.6-only
-  // (declared via `supportedReasoningEfforts`). Drop an effort a KNOWN preset model
-  // doesn't allow, so e.g. Claude + ultra normalizes to null instead of persisting
-  // / launching an invalid combo. The UI picker already hides it; this guards the
-  // API/daemon path (Jianwei's fail-closed point). Custom models pass through —
-  // their capability is unknown, so we don't over-restrict them.
-  const gatedReasoningEffort = runtime !== "kimi-sdk" && reasoningEffort.value !== null
-    && isKnownReasoningEffort(reasoningEffort.value) && model.kind === "preset"
-    && !isReasoningEffortAllowedForModel(runtime, model.id, reasoningEffort.value)
-    ? null
-    : reasoningEffort.value;
-
-  const config = composeRuntimeConfig({
-    runtime,
-    provider,
-    model,
-    mode,
-    reasoningEffort: gatedReasoningEffort,
-    loadLocalPlugins: loadLocalPlugins as boolean | undefined,
-    envVars: stripControlledRuntimeEnvVars(runtime, envVars),
-    command,
-  });
-  return {
-    ok: true,
-    config,
-    trace: { outcome: "accepted", runtime: config.runtime, provider_kind: providerKind(config), ...builtInSelectionTraceAttrs(config) },
-  };
-}
-
-export function runtimeConfigModelValue(config: RuntimeConfig): string {
-  return config.model.kind === "custom" ? config.model.name : config.model.id;
-}
-
-/**
- * The config as it launches: a saved fast mode on a model that no longer runs
- * fast launches at the standard speed rather than failing
- * (RUNTIME_FAST_MODE_UNSUPPORTED_MODELS). The saved config is left as it is.
- */
-export function runtimeConfigForLaunch(config: RuntimeConfig): RuntimeConfig {
-  if (config.mode.kind !== "fast" || runtimeModelSupportsFastMode(config.runtime, runtimeConfigModelValue(config))) return config;
-  return { ...config, mode: { kind: "default" } };
-}
-
-/**
- * The config without a named fast tier, for a daemon that predates
- * DAEMON_CAPABILITY_CODEX_SERVICE_TIER_V1: it launches the primary fast tier
- * either way, and its strict parse stays readable. Same object when there is
- * none.
- */
-export function runtimeConfigWithoutServiceTier(config: RuntimeConfig): RuntimeConfig {
-  if (config.mode.kind !== "fast" || config.mode.serviceTier === undefined) return config;
-  return { ...config, mode: { kind: "fast" } };
-}
-
-function reasonForValidationError(error: string): RuntimeConfigParseReason {
-  if (error.includes("provider is not supported") || error.includes("provider.kind")) return "cross_runtime_provider";
-  if (error.includes("mode is not supported")) return "unsupported_fast_mode";
-  if (error.includes("mode.kind")) return "invalid_mode";
-  if (error.includes("reasoningEffort is not supported")) return "unsupported_reasoning_effort";
-  if (error.includes("Invalid reasoning effort")) return "invalid_reasoning_effort";
-  if (error.includes("command is not supported")) return "unsupported_command";
-  if (error.includes("command")) return "invalid_command";
-  if (error.includes("model")) return "invalid_model";
-  return "invalid_provider";
-}
-
-export function runtimeConfigSource(config: RuntimeConfig): RuntimeConfigSource {
-  if (config.runtime === "builtin") return "agent_config";
-  if (config.runtime === "claude") {
-    return config.provider?.kind === "custom" ? "agent_config" : "host_claude_config";
-  }
-  if (config.runtime === "pi") {
-    return config.provider?.kind === "pi-builtin" ? "agent_config" : "local_pi_config";
-  }
-  return config.provider ? "agent_config" : "host_runtime_config";
-}
-
-/**
- * A Built-in config whose stored row lost its provider. The strict parser
- * refuses it ("runtimeConfig.provider is required for runtime: builtin"), but
- * hydration is lenient and the type's `provider` promise is not kept on the
- * wire (runtimeConfigLegacy.ts), so readers of a hydrated config check here.
- */
-export function isBuiltInRuntimeConfigMissingProvider(config: RuntimeConfig): boolean {
-  return config.runtime === "builtin" && (config as { provider?: unknown }).provider == null;
-}
-
-export function buildLaunchPlan(config: RuntimeConfig): LaunchPlan {
-  // Compatibility bridge for existing runtime drivers: RuntimeConfig is the
-  // persisted source of truth, while drivers still consume flat launch fields
-  // plus env vars. Never infer provider/model/mode semantics back from this
-  // LaunchPlan; re-parse or hydrate RuntimeConfig instead.
-  const normalized = config;
-  const generatedEnvVars: Record<string, string> = {};
-  // A provider-less Built-in row emits no provider env; the start refuses it
-  // (agentOrchestrator), and cache/config reads must not throw on it.
-  if (normalized.runtime === "builtin" && !isBuiltInRuntimeConfigMissingProvider(normalized)) {
-    if (normalized.provider.kind === "preset") {
-      const envKey = BUILTIN_RUNTIME_PROVIDER_ENV_KEYS[normalized.provider.providerId];
-      if (envKey) generatedEnvVars[envKey] = normalized.provider.apiKey;
-    }
-    if (normalized.provider.kind === "gateway") {
-      const apiKeyEnvKey = BUILTIN_RUNTIME_GATEWAY_PROVIDER_ENV_KEYS[normalized.provider.providerId];
-      const baseUrlEnvKey = BUILTIN_RUNTIME_GATEWAY_PROVIDER_BASE_URL_ENV_KEYS[normalized.provider.providerId];
-      if (apiKeyEnvKey) generatedEnvVars[apiKeyEnvKey] = normalized.provider.apiKey;
-      if (baseUrlEnvKey) generatedEnvVars[baseUrlEnvKey] = normalized.provider.baseUrl;
-    }
-    // A managed connection is resolved server-side for an exact launch. The
-    // shared projection deliberately emits no credential or provider env.
-  }
-  if (normalized.runtime === "claude") {
-    if (normalized.provider?.kind === "custom") {
-      generatedEnvVars.ANTHROPIC_BASE_URL = normalized.provider.apiUrl;
-      generatedEnvVars[claudeCustomProviderAuthEnvKey(normalized.provider.authType)] = normalized.provider.apiKey;
-    }
-    if (normalized.model.kind === "custom") {
-      generatedEnvVars.ANTHROPIC_CUSTOM_MODEL_OPTION = normalized.model.name;
-    }
-  }
-  if (normalized.runtime === "pi" && normalized.provider?.kind === "pi-builtin") {
-    const envKey = PI_BUILTIN_PROVIDER_ENV_KEYS[normalized.provider.providerId];
-    if (envKey) generatedEnvVars[envKey] = normalized.provider.apiKey;
-  }
-  const envVars = {
-    ...(normalized.envVars ?? {}),
-    ...generatedEnvVars,
-  };
-  return { // Compatibility output for launch paths only; persist/re-parse RuntimeConfig for decisions instead of inferring config semantics back from env vars.
-    runtime: normalized.runtime,
-    model: runtimeConfigModelValue(normalized),
-    mode: runtimeConfigForLaunch(normalized).mode,
-    configSource: runtimeConfigSource(normalized),
-    reasoningEffort: normalized.reasoningEffort ?? null,
-    envVars: Object.keys(envVars).length > 0 ? envVars : null,
-    ...(normalized.command ? { command: normalized.command } : {}),
-    trace: {
-      outcome: "materialized",
-      runtime: normalized.runtime,
-      provider_kind: providerKind(normalized),
-      ...builtInSelectionTraceAttrs(normalized),
-      config_source: runtimeConfigSource(normalized),
-      provider_key_present: providerKeyPresent(normalized),
-      ...(providerKeyPresent(normalized) ? { provider_key_source: "runtime_config_plaintext" as const } : {}),
-      env_key_count: Object.keys(envVars).length,
-    },
-  };
-}
-
-export function runtimeConfigToLaunchFields(config: RuntimeConfig): RuntimeConfigLaunchFields {
-  const { trace: _, configSource: _configSource, ...launchFields } = buildLaunchPlan(config);
-  return launchFields;
-}
-
-/**
- * The env vars that move a runtime's credential store away from the one a
- * Computer's web login writes (the daemon runs that login in its own
- * environment, which an agent inherits). `HOME` moves every runtime's default
- * store. Qoder and Qwen Code have no override Raft knows of: only `HOME`
- * counts for them.
- */
-/**
- * Env vars that give an agent its own credentials instead of the machine's
- * shared sign-in: a credential home (QWEN_HOME moves ~/.qwen; Qoder's
- * QODER(CN)_CONFIG_DIR_NAME renames ~/.qoder) or a key passed directly.
- */
-const RUNTIME_CREDENTIAL_HOME_ENV: Readonly<Record<RuntimeAuthRuntime, readonly string[]>> = {
-  // ANTHROPIC_API_KEY is not here: Raft scrubs it from a Claude agent's env
-  // (CONTROLLED_RUNTIME_ENV_KEYS); an own key is a custom provider instead.
-  claude: ["CLAUDE_CONFIG_DIR", "ANTHROPIC_AUTH_TOKEN"],
-  codex: ["CODEX_HOME", "OPENAI_API_KEY"],
-  kimi: ["KIMI_CODE_HOME"],
-  qoder: ["QODER_CONFIG_DIR_NAME", "QODERCN_CONFIG_DIR_NAME", "QODER_PERSONAL_ACCESS_TOKEN"],
-  qwen: ["QWEN_HOME"],
-  // agy keeps its sign-in under $GEMINI_HOME/antigravity-cli/ (or a keyring it detects).
-  antigravity: ["GEMINI_HOME"],
-  // Pi's sign-ins are <agent dir>/auth.json; an agent with its own dir reads its own.
-  pi: ["PI_CODING_AGENT_DIR"],
-  // Grok keeps its sign-in in $GROK_HOME/auth.json (~/.grok by default). That
-  // Grok Build reads XAI_API_KEY as a credential is assumed, not verified: an
-  // agent with one is treated as on its own credential to be safe.
-  grok: ["GROK_HOME", "XAI_API_KEY"],
-  // OpenCode keeps its sign-ins under $XDG_DATA_HOME/opencode (~/.local/share
-  // by default); an agent with its own data dir reads its own.
-  opencode: ["XDG_DATA_HOME"],
-  // DeepSeek Harness resolves its key (the `DEEPSEEK_API_KEY` reference) from
-  // $DSH_HOME/.credentials.yaml (~/.dsh by default) first, then the
-  // environment. An agent with its own DSH_HOME reads its own store; one with
-  // its own DEEPSEEK_API_KEY runs on it unless the Computer's dsh has a key
-  // saved, which Raft cannot tell, so it is treated as on its own credential.
-  dsh: ["DSH_HOME", "DEEPSEEK_API_KEY"],
-};
-
-/**
- * #proj-raft-computer:#46: the runtime whose machine-shared sign-in this agent
- * runs on, or null when it runs on none: a runtime Raft cannot sign in from
- * the web, an agent with its own provider (a Claude custom provider's key),
- * or one whose own env vars point the runtime at another credential home. A
- * web login or provider connect for that runtime on the agent's Computer
- * changes this agent's credentials; for any other agent it changes nothing.
- * The daemon and the server apply this same rule.
- */
-export function sharedCredentialsAuthRuntime(input: RuntimeConfigHydrationInput): RuntimeAuthRuntime | null {
-  const authRuntime = runtimeAuthRuntimeFor(input.runtime || "claude");
-  if (!authRuntime) return null;
-  const config = hydrateRuntimeConfig(input);
-  if (config.provider && config.provider.kind !== "default") return null;
-  const agentEnv = runtimeConfigToLaunchFields(config).envVars ?? {};
-  for (const name of ["HOME", ...RUNTIME_CREDENTIAL_HOME_ENV[authRuntime]]) {
-    const value = agentEnv[name];
-    if (typeof value === "string" && value.trim().length > 0) return null;
-  }
-  return authRuntime;
-}
-
-/**
- * The env that points an agent's runtime at its own account folder for
- * `provider` (Codex, Claude), for the Computer's per-folder usage read: only
- * `HOME` and the folder key (CODEX_HOME / CLAUDE_CONFIG_DIR), as the agent
- * sets them. Null for an agent on another runtime, on its own (non-default)
- * provider, with an API key (OPENAI_API_KEY / ANTHROPIC_AUTH_TOKEN; no
- * signed-in account), or setting neither: it reads the default account.
- */
-export function runtimeAccountUsageAccountHomeEnv(provider: RuntimeAccountUsageFolderProvider, input: RuntimeConfigHydrationInput): Record<string, string> | null {
-  if (runtimeAuthRuntimeFor(input.runtime || "claude") !== provider) return null;
-  const config = hydrateRuntimeConfig(input);
-  if (config.provider && config.provider.kind !== "default") return null;
-  const agentEnv = runtimeConfigToLaunchFields(config).envVars ?? {};
-  const set = (name: string): string | null => {
-    const value = agentEnv[name];
-    return typeof value === "string" && value.trim().length > 0 ? value : null;
-  };
-  if (set(RUNTIME_ACCOUNT_USAGE_API_KEY_ENV[provider])) return null;
-  const env: Record<string, string> = {};
-  for (const name of runtimeAccountUsageFolderEnvNames(provider)) {
-    const value = set(name);
-    if (value !== null) env[name] = value;
-  }
-  return Object.keys(env).length > 0 ? env : null;
-}
-
-/**
- * A refresh's `accountHomes` for `provider` from the agents on a Computer:
- * every agent with an account folder env (`runtimeAccountUsageAccountHomeEnv`),
- * agents with the same env in one entry. Deterministic (entries by env, ids
- * sorted) and bounded (RUNTIME_ACCOUNT_USAGE_ACCOUNT_HOMES_MAX entries,
- * RUNTIME_ACCOUNT_USAGE_AGENT_IDS_MAX ids each). Empty when none has one.
- */
-export function runtimeAccountUsageAccountHomes(
-  provider: RuntimeAccountUsageFolderProvider,
-  agents: Iterable<RuntimeConfigHydrationInput & { id: string }>,
-): RuntimeAccountUsageAccountHome[] {
-  const byEnv = new Map<string, RuntimeAccountUsageAccountHome>();
-  for (const agent of agents) {
-    const env = runtimeAccountUsageAccountHomeEnv(provider, agent);
-    if (!env) continue;
-    const key = JSON.stringify(Object.entries(env).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
-    const entry = byEnv.get(key) ?? { agentIds: [], env };
-    entry.agentIds.push(agent.id);
-    byEnv.set(key, entry);
-  }
-  return [...byEnv.entries()]
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-    .slice(0, RUNTIME_ACCOUNT_USAGE_ACCOUNT_HOMES_MAX)
-    .map(([, entry]) => ({ agentIds: [...new Set(entry.agentIds)].sort().slice(0, RUNTIME_ACCOUNT_USAGE_AGENT_IDS_MAX), env: entry.env }));
-}
-
-// ── Reasoning Effort ──
-
-export type KnownReasoningEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
-/**
- * Persisted agent-row reasoning values remain the closed, database-backed
- * vocabulary. Runtime-owned vocabularies live inside RuntimeConfig instead.
- */
-export type ReasoningEffort = KnownReasoningEffort;
-export type RuntimeReasoningEffort = ReasoningEffort | (string & {});
-
-export const REASONING_EFFORTS: { id: KnownReasoningEffort; label: string }[] = [
-  { id: "off", label: "No reasoning" },
-  { id: "minimal", label: "Minimal" },
-  { id: "low", label: "Low" },
-  { id: "medium", label: "Medium" },
-  { id: "high", label: "High" },
-  { id: "xhigh", label: "Extra high" },
-  { id: "max", label: "Max" },
-  { id: "ultra", label: "Ultra" },
-];
-
-/**
- * The reasoning efforts available to any reasoning-capable model that does NOT
- * declare an explicit `supportedReasoningEfforts` gate. `max`/`ultra` are opt-in
- * only — a model must declare them (Codex GPT-5.6+ declares both; Claude models
- * declare `max`, never `ultra`); they must never leak to models that inherit this
- * base set (e.g. a custom model id). tygg/stdrc 2026-07-10 task #496.
- */
-export const BASE_REASONING_EFFORTS: readonly ReasoningEffort[] = ["low", "medium", "high", "xhigh"];
-
-/**
- * Pi and Built-in Pi offer every Pi thinking level for every model; Pi maps a
- * level a model does not take to one it does (`clampThinkingLevel`), so no
- * per-model list is kept (xxchan, #proj-runtime:980f40ee).
- */
-export const PI_REASONING_EFFORTS: readonly ReasoningEffort[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-const PI_REASONING_EFFORT_RUNTIMES: ReadonlySet<string> = new Set(["pi", "builtin"]);
-
-/**
- * `off` and `minimal` are Pi thinking levels: in the shared vocabulary they
- * are offered and accepted on Pi runtimes only, whatever a model list
- * declares. Kimi Code is outside this rule: it owns its own effort strings.
- */
-export function isReasoningEffortOfferedOnRuntime(runtime: string, effort: string): boolean {
-  return (effort !== "off" && effort !== "minimal") || PI_REASONING_EFFORT_RUNTIMES.has(runtime);
-}
-
-/** The efforts a model that declares none offers: Pi's full set on Pi runtimes, else BASE. */
-export function defaultReasoningEffortsForRuntime(runtime: string): readonly ReasoningEffort[] {
-  return PI_REASONING_EFFORT_RUNTIMES.has(runtime) ? PI_REASONING_EFFORTS : BASE_REASONING_EFFORTS;
-}
-
-/**
- * Whether a model that declares no efforts still offers the runtime's base set
- * in the pickers (the v2 form, the bulk change). Antigravity does not: agy's
- * thought levels are per model and it can only apply a level the Computer
- * listed for that model (OAR `listModels` reads them for the current model only).
- * Nor does DeepSeek Harness: OAR lists each model's own efforts (none for a
- * model without reasoning), and dsh refuses one it does not support.
- */
-export function runtimeOffersUndeclaredReasoningEfforts(runtime: string): boolean {
-  return runtime !== "antigravity" && runtime !== "dsh";
-}
-
-/**
- * Efforts the agents.reasoning_effort column and the agent API carry. `off` and
- * `minimal` (Pi only) live in runtimeConfig alone, so agent-facing responses
- * never show older CLIs a value their schema rejects.
- */
-export type LegacyColumnReasoningEffort = Exclude<KnownReasoningEffort, "off" | "minimal">;
-export const LEGACY_COLUMN_REASONING_EFFORTS: readonly LegacyColumnReasoningEffort[] = ["low", "medium", "high", "xhigh", "max", "ultra"];
-
-/**
- * The reasoning efforts a model actually allows: its declared
- * `supportedReasoningEfforts` when present, else the base set. Single source of
- * truth for the picker (UI) and the persist/launch gate (backend), so `max`/
- * `ultra` cannot appear or be accepted for a model that doesn't declare them.
- */
-export function allowedReasoningEffortsForModel(runtime: string, modelId: string): readonly string[] {
-  const known = RUNTIME_MODELS[runtime]?.find((m) => m.id === modelId);
-  const supported = known?.supportedReasoningEfforts;
-  if (runtime === "kimi-sdk") return supported ?? [];
-  if (supported && supported.length > 0) return supported;
-  // A catalog model that declares none, on a runtime that applies only listed
-  // levels, allows none. A model
-  // only the Computer lists is not in this static catalog: the v2 submit checks
-  // it against the live list (reconcileWithLiveModels).
-  if (known && !runtimeOffersUndeclaredReasoningEfforts(runtime)) return [];
-  return defaultReasoningEffortsForRuntime(runtime);
-}
-
-
-/** Whether `effort` is allowed for the model — used to gate/normalize backend input. */
-export function isReasoningEffortAllowedForModel(runtime: string, modelId: string, effort: ReasoningEffort): boolean {
-  return allowedReasoningEffortsForModel(runtime, modelId).includes(effort);
-}
-
-/**
- * Runtimes that support configurable reasoning effort. Antigravity's is agy's
- * thought level, and DeepSeek Harness's its model's reasoning effort, each
- * offered only for a model whose levels the Computer lists (OAR `listModels`)
- * and passed as the OAR session's `effort`.
- */
-export const REASONING_EFFORT_RUNTIMES = new Set(["builtin", "claude", "codex", "grok", "antigravity", "copilot", "pi", "kimi-sdk", "dsh"]);
-
-/** Runtimes that support the shared fast-mode launch variant. */
-export const RUNTIME_FAST_MODE_RUNTIMES = new Set(["claude", "codex"]);
-
-/**
- * #wg-runtime-form:#27: fast-mode runtimes whose fast mode can name a tier
- * (`mode.serviceTier`), chosen from the model's `serviceTierChoices`.
- */
-export const RUNTIME_SERVICE_TIER_RUNTIMES = new Set(["codex"]);
-
-/** Codex's primary fast tier: what fast mode launches when no tier is named. */
-export const CODEX_PRIMARY_FAST_SERVICE_TIER = "priority";
-
-/** A runtime-native service tier id as Raft stores and forwards it (Codex: `priority`, `ultrafast`). */
-export const RUNTIME_SERVICE_TIER_ID_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
-
-export function isRuntimeServiceTierId(value: unknown): value is string {
-  return typeof value === "string" && RUNTIME_SERVICE_TIER_ID_PATTERN.test(value);
-}
-
-/**
- * Codex tiers that are not a faster speed: the explicit `default` opt-out and
- * the slower, cheaper `flex`. Never offered as a fast-mode choice.
- */
-export const CODEX_NON_FAST_SERVICE_TIERS: ReadonlySet<string> = new Set(["default", "flex"]);
-
-/**
- * A runtime-written tier name or description as every form viewer reads it:
- * one line, no control, bidi or zero-width characters, at most `max` chars.
- */
-export function runtimeServiceTierText(value: unknown, max: number): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const text = value
-    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  return text ? (text.length > max ? `${text.slice(0, max - 1)}…` : text) : undefined;
-}
-
-/**
- * Models a fast-mode runtime does not run fast. Claude Code 2.1.316: fast mode
- * for Opus 4.8 is deprecated (2026-10-30) and removed on 2026-11-30, after
- * which a fast request for it fails instead of falling back to the standard
- * speed. Matched on the configured model id: the `opus` alias resolves to a
- * current model.
- */
-const RUNTIME_FAST_MODE_UNSUPPORTED_MODELS: Partial<Record<string, ReadonlySet<string>>> = {
-  claude: new Set(["claude-opus-4-8"]),
-};
-
-/**
- * Whether `runtime` runs `modelId` in fast mode; an empty id is the runtime's
- * default model. A trailing variant tag (Claude Code's `[1m]` context window)
- * names the same model.
- */
-export function runtimeModelSupportsFastMode(runtime: string, modelId: string): boolean {
-  const baseId = modelId.trim().replace(/\[[^\]]*\]$/, "");
-  return RUNTIME_FAST_MODE_RUNTIMES.has(runtime) && !RUNTIME_FAST_MODE_UNSUPPORTED_MODELS[runtime]?.has(baseId);
-}
+// ── Reasoning Effort & Fast Mode (re-exported from runtimeConfigPrimitives / runtimeConfigEngine) ──
 
 // ── Task Board ──
 
@@ -6556,9 +5884,7 @@ export function runtimeModelSupportsFastMode(runtime: string, modelId: string): 
  *    表示的是关掉并且不准备做了"
  *
  * `backlog` is "not now": work someone created or parked and doesn't plan to
- * do now (raft-design decision 0042). It is not active work. Task v2 only: a
- * write that asks for it on a pre-v2 task, or on a server without
- * `task_v2_conversations_v0`, is refused like an invalid status. Moving a task
+ * do now (raft-design decision 0042). It is not active work. Moving a task
  * into it takes an optional reason (`checkTaskStatusReason`).
  */
 export type TaskStatus = "backlog" | "todo" | "in_progress" | "in_review" | "done" | "closed";
@@ -6570,6 +5896,7 @@ export * from "./taskCreateStatus";
 export * from "./taskStatusReason";
 export * from "./taskAssignReason";
 export * from "./taskAssignmentNotice";
+export * from "./taskWaitingOnYou";
 export const isTaskStatus = (s: string): s is TaskStatus =>
   (TASK_STATUSES as readonly string[]).includes(s);
 
@@ -6601,7 +5928,7 @@ export interface TaskInfo {
   conversationReplyCount?: number;
   /**
    * Task v2: true when the conversation is the thread of a hidden task anchor
-   * (created on a server with task_v2_conversations_v0, or backfilled); false
+   * (created as a task v2 task, or backfilled); false
    * when it is the thread of a visible chat message (pre-v2 / converted).
    */
   conversationAnchored?: boolean;
@@ -6722,6 +6049,8 @@ export interface CapacityLimitDetail {
   nextUsage: number;
   humans: number;
   agents: number;
+  /** The pricing `usage` is counted under (task #proj-commercial:#35); older servers leave it out (seat_v1). */
+  pricing?: ProPricing;
 }
 
 import {
@@ -6802,6 +6131,54 @@ export const PRO_PACK_AGENT_SEATS = PRO_AGENT_SEAT_BLOCK_SIZE;
 export const PRO_PACK_MONTHLY_USD = PRO_SEAT_MONTHLY_USD;
 export const PRO_PACK_ANNUAL_MONTHLY_USD = PRO_SEAT_ANNUAL_MONTHLY_USD;
 export const PRO_PACK_ANNUAL_USD = PRO_SEAT_ANNUAL_USD;
+
+/**
+ * Which Pro pricing applies (task #proj-commercial:#35, cindyz 2026-11-23):
+ * `seat_v1` is a seat per person plus a tenth of a seat per agent, $10 a seat;
+ * `person_v2` is a seat per person only, $20 a person, and agents take no seat.
+ * Only the server resolves it (Tenny, #proj-commercial:#35): a Stripe
+ * subscription by the Price it is on, AppSumo always seat_v1, anything else by
+ * the configured switch time (`PRO_PERSON_PRICING_AT`, proPricingConfig.ts).
+ * Clients take it from the billing summary. Every
+ * seat and price helper requires it, so no caller falls back to the old rules
+ * by omission.
+ */
+export type ProPricing = "seat_v1" | "person_v2";
+
+export interface ProPricingRules {
+  /** Tenths of a seat one agent takes: 1 (a tenth) or 0 (none). A person always takes 10. */
+  agentSeatTenths: 0 | 1;
+  monthlyUsd: number;
+  /** The annual price per seat, per month. */
+  annualMonthlyUsd: number;
+  annualUsd: number;
+  annualDiscountPercent: number;
+  /** Fewest seats a new subscription buys on the web (the server floors at 1). */
+  minCheckoutSeats: number;
+}
+
+export const PRO_PRICING_RULES: Readonly<Record<ProPricing, Readonly<ProPricingRules>>> = {
+  seat_v1: {
+    agentSeatTenths: 1,
+    monthlyUsd: PRO_SEAT_MONTHLY_USD,
+    annualMonthlyUsd: PRO_SEAT_ANNUAL_MONTHLY_USD,
+    annualUsd: PRO_SEAT_ANNUAL_USD,
+    annualDiscountPercent: PRO_PACK_ANNUAL_DISCOUNT_PERCENT,
+    minCheckoutSeats: 2,
+  },
+  person_v2: {
+    agentSeatTenths: 0,
+    monthlyUsd: 20,
+    annualMonthlyUsd: 17.6,
+    annualUsd: 211.2,
+    annualDiscountPercent: 12,
+    minCheckoutSeats: 1,
+  },
+};
+
+export function isProPricing(value: unknown): value is ProPricing {
+  return value === "seat_v1" || value === "person_v2";
+}
 
 // ── Prepaid Pro (task #19, #proj-commercial) ──
 // Paid once (Alipay; Stripe has no Alipay subscriptions without an invite), no
@@ -6924,8 +6301,12 @@ function nonNegativeInteger(value: number): number {
   return Math.max(0, Math.ceil(value));
 }
 
-export function calculateProPackQuantity(provisionedHumans: number, provisionedAgents: number): number {
-  return Math.max(1, Math.ceil(nonNegativeInteger(provisionedHumans) + nonNegativeInteger(provisionedAgents) * PRO_AGENT_SEAT_FRACTION));
+export function calculateProPackQuantity(
+  provisionedHumans: number,
+  provisionedAgents: number,
+  pricing: ProPricing,
+): number {
+  return Math.max(1, Math.ceil(seatTenths(provisionedHumans, provisionedAgents, pricing) / PRO_AGENT_SEAT_BLOCK_SIZE));
 }
 
 /**
@@ -6934,8 +6315,28 @@ export function calculateProPackQuantity(provisionedHumans: number, provisionedA
  * point: 1 human and 19 agents sum to 2.9000000000000004, so one more agent
  * came to 3.0000000000000004 and was refused 3 seats it fits exactly.
  */
-export function seatTenths(humans: number, agents: number): number {
-  return nonNegativeInteger(humans) * PRO_AGENT_SEAT_BLOCK_SIZE + nonNegativeInteger(agents);
+export function seatTenths(humans: number, agents: number, pricing: ProPricing): number {
+  return nonNegativeInteger(humans) * PRO_AGENT_SEAT_BLOCK_SIZE
+    + nonNegativeInteger(agents) * PRO_PRICING_RULES[pricing].agentSeatTenths;
+}
+
+/**
+ * The seats a purpose takes, in tenths, as the server counts them under the
+ * server's pricing: a person 10; an agent 1 under seat_v1 and none under
+ * person_v2 (PRO_PRICING_RULES), so an agent's request never asks for a seat
+ * there.
+ */
+export function seatsAddPurposeTenths(purpose: SeatsAddPurpose, pricing: ProPricing): number {
+  switch (purpose.kind) {
+    case "agent:create":
+    case "assistant:create":
+      return PRO_PRICING_RULES[pricing].agentSeatTenths;
+    case "invite":
+      return new Set(purpose.emails.map((email) => email.trim().toLowerCase())).size * 10;
+    case "member:promote":
+    case "join":
+      return 10;
+  }
 }
 
 /** Tenths back to seats, the nearest double to the decimal (29 → 2.9). */
@@ -6974,6 +6375,8 @@ export interface SeatJoinSeatUsage {
   seats: number;
   humans: number;
   agents: number;
+  /** The pricing the seats are counted under; older servers leave it out (seat_v1). */
+  pricing?: ProPricing;
 }
 
 export interface SeatJoinBlocksResponse {
@@ -6994,22 +6397,24 @@ export function calculateAgentSeatBlockQuantity(agentSeats: number): number {
 export function calculateProSeatPrice(
   humanSeatQuantity: number,
   agentSeatQuantity: number,
-  billingInterval: BillingInterval = DEFAULT_BILLING_INTERVAL,
+  billingInterval: BillingInterval,
+  pricing: ProPricing,
 ): BillingPriceSummary {
+  const rules = PRO_PRICING_RULES[pricing];
   const humans = Math.max(1, nonNegativeInteger(humanSeatQuantity));
   const requestedAgents = nonNegativeInteger(agentSeatQuantity);
-  const agentBlocks = calculateAgentSeatBlockQuantity(requestedAgents);
-  const seatQuantity = calculateProPackQuantity(humans, requestedAgents);
-  const provisionedAgents = seatQuantity * PRO_AGENT_SEAT_BLOCK_SIZE;
-  const unitMonthlyUsd = billingInterval === "annual" ? PRO_SEAT_ANNUAL_MONTHLY_USD : PRO_SEAT_MONTHLY_USD;
-  const monthlyUsd = seatQuantity * unitMonthlyUsd;
+  const agentBlocks = rules.agentSeatTenths === 0 ? 0 : calculateAgentSeatBlockQuantity(requestedAgents);
+  const seatQuantity = calculateProPackQuantity(humans, requestedAgents, pricing);
+  const provisionedAgents = rules.agentSeatTenths === 0 ? requestedAgents : seatQuantity * PRO_AGENT_SEAT_BLOCK_SIZE;
+  const unitMonthlyUsd = billingInterval === "annual" ? rules.annualMonthlyUsd : rules.monthlyUsd;
+  const monthlyUsd = roundUsd(seatQuantity * unitMonthlyUsd);
   return {
     billingInterval,
     monthlyUsd,
     annualUsd: billingInterval === "annual"
-      ? seatQuantity * PRO_SEAT_ANNUAL_USD
+      ? roundUsd(seatQuantity * rules.annualUsd)
       : null,
-    discountPercent: billingInterval === "annual" ? PRO_PACK_ANNUAL_DISCOUNT_PERCENT : 0,
+    discountPercent: billingInterval === "annual" ? rules.annualDiscountPercent : 0,
     baseMonthlyUsd: monthlyUsd,
     overageMonthlyUsd: 0,
     seatQuantity,
@@ -7020,15 +6425,25 @@ export function calculateProSeatPrice(
   };
 }
 
-export function calculateProPrice(packQuantity: number, billingInterval: BillingInterval = DEFAULT_BILLING_INTERVAL): BillingPriceSummary {
+/** Cents-exact dollars: 3 × 17.6 is 52.800000000000004 in floating point. */
+function roundUsd(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+export function calculateProPrice(
+  packQuantity: number,
+  billingInterval: BillingInterval,
+  pricing: ProPricing,
+): BillingPriceSummary {
+  const rules = PRO_PRICING_RULES[pricing];
   const seatQuantity = Math.max(1, nonNegativeInteger(packQuantity));
-  const unitMonthlyUsd = billingInterval === "annual" ? PRO_SEAT_ANNUAL_MONTHLY_USD : PRO_SEAT_MONTHLY_USD;
-  const monthlyUsd = seatQuantity * unitMonthlyUsd;
+  const unitMonthlyUsd = billingInterval === "annual" ? rules.annualMonthlyUsd : rules.monthlyUsd;
+  const monthlyUsd = roundUsd(seatQuantity * unitMonthlyUsd);
   return {
     billingInterval,
     monthlyUsd,
-    annualUsd: billingInterval === "annual" ? seatQuantity * PRO_SEAT_ANNUAL_USD : null,
-    discountPercent: billingInterval === "annual" ? PRO_PACK_ANNUAL_DISCOUNT_PERCENT : 0,
+    annualUsd: billingInterval === "annual" ? roundUsd(seatQuantity * rules.annualUsd) : null,
+    discountPercent: billingInterval === "annual" ? rules.annualDiscountPercent : 0,
     baseMonthlyUsd: monthlyUsd,
     overageMonthlyUsd: 0,
     seatQuantity,
@@ -7039,8 +6454,8 @@ export function calculateProPrice(packQuantity: number, billingInterval: Billing
   };
 }
 
-export function calculateProMonthlyPrice(packQuantity: number): BillingPriceSummary {
-  return calculateProPrice(packQuantity, "monthly");
+export function calculateProMonthlyPrice(packQuantity: number, pricing: ProPricing): BillingPriceSummary {
+  return calculateProPrice(packQuantity, "monthly", pricing);
 }
 
 function getTrialFreeLimits(now: Date): PlanLimits {
@@ -7079,20 +6494,26 @@ export function getBillingCapacity(entitlement: BillingEntitlementProjection, no
   }
 }
 
-export function getBillingUsage(humans: number, agents: number): BillingUsage {
+export function getBillingUsage(humans: number, agents: number, pricing: ProPricing): BillingUsage {
   const safeHumans = nonNegativeInteger(humans);
   const safeAgents = nonNegativeInteger(agents);
   return {
     humans: safeHumans,
     agents: safeAgents,
-    universalSeats: seatsFromTenths(seatTenths(safeHumans, safeAgents)),
+    universalSeats: seatsFromTenths(seatTenths(safeHumans, safeAgents, pricing)),
   };
 }
 
+/**
+ * Whether one more human or agent fits. `usage` must come from
+ * `getBillingUsage` with the same `pricing`. Under `person_v2` an agent takes
+ * no seat. A plan with a finite agent limit still checks its agent count.
+ */
 export function getBillingCapacityLimitState(
   capacity: BillingCapacity,
   usage: BillingUsage,
   kind: BillingCapacityKind,
+  pricing: ProPricing,
 ): BillingCapacityLimitState {
   if (kind === "human" && capacity.maxHumans !== -1 && usage.humans + 1 > capacity.maxHumans) {
     return {
@@ -7112,10 +6533,10 @@ export function getBillingCapacityLimitState(
       nextUsage: usage.agents + 1,
     };
   }
-  if (capacity.maxUniversalSeats !== -1) {
+  const addedTenths = kind === "human" ? PRO_AGENT_SEAT_BLOCK_SIZE : PRO_PRICING_RULES[pricing].agentSeatTenths;
+  if (capacity.maxUniversalSeats !== -1 && addedTenths > 0) {
     // In tenths, so 2.9 seats used + one agent fits 3 seats exactly.
-    const nextTenths = Math.round(usage.universalSeats * PRO_AGENT_SEAT_BLOCK_SIZE)
-      + (kind === "human" ? PRO_AGENT_SEAT_BLOCK_SIZE : 1);
+    const nextTenths = Math.round(usage.universalSeats * PRO_AGENT_SEAT_BLOCK_SIZE) + addedTenths;
     const nextUniversalSeats = seatsFromTenths(nextTenths);
     if (nextTenths > capacity.maxUniversalSeats * PRO_AGENT_SEAT_BLOCK_SIZE) {
       return {
@@ -7174,27 +6595,74 @@ export const ALL_CHANNEL_TEAM_THRESHOLD = 3;
 
 // ── Name Validation ──
 
-/**
- * Regex for valid `name` fields (user, agent, channel).
- * Must start with a letter; rest can be letters, digits, underscore, hyphen.
- * Disallows: pure numbers, leading digits, spaces, @, #, and other special characters.
- */
-export const NAME_REGEX = /^[\p{L}][\p{L}\p{N}_-]*$/u;
+export { NAME_REGEX };
 export const NAME_MIN_LENGTH = 1;
 export const NAME_MAX_LENGTH = 32;
-export const RESERVED_AGENT_NAMES = [
-  "all",
-  "human",
-  "humans",
-  "agent",
-  "agents",
-  "here",
-  "idle",
-  "busy",
-  "system",
+/**
+ * Who may not take a reserved handle: `everyone` (people and agents) or
+ * `people` only.
+ */
+export type ReservedHandleScope = "everyone" | "people";
+
+/**
+ * Handles no NEW or RENAMED person or agent may take (an existing account
+ * keeps its handle), compared by confusable key A (handleSkeleton.ts), so
+ * `Adrnin` and `r00t` are refused as `admin` and `root` are. One list for
+ * people and agents (#wg-rbac:#137 rule 2):
+ * - everyone: mention keywords (`@all`, `@here`, ...), `dm:@reminders`, and
+ *   platform names (`raft`, `system`, `official`, `staff`, `slack`, `external`).
+ * - people only: role names. A person's handle is global and shown without
+ *   context, so `@admin` reads as this server's administrator; an agent's is
+ *   chosen in its server and shown with its kind and owner, so `security`
+ *   describes its job.
+ */
+export const RESERVED_HANDLES: Readonly<Record<string, ReservedHandleScope>> = {
+  all: "everyone",
+  human: "everyone",
+  humans: "everyone",
+  agent: "everyone",
+  agents: "everyone",
+  here: "everyone",
+  idle: "everyone",
+  busy: "everyone",
+  system: "everyone",
   // `dm:@reminders` names each agent's private reminder conversation.
-  "reminders",
-] as const;
+  reminders: "everyone",
+  raft: "everyone",
+  official: "everyone",
+  staff: "everyone",
+  slack: "everyone",
+  external: "everyone",
+  admin: "people",
+  administrator: "people",
+  owner: "people",
+  root: "people",
+  support: "people",
+  security: "people",
+  moderator: "people",
+};
+
+/** Whose handle is being chosen: a person's (users.name) or an agent's (agents.name). */
+export type HandlePrincipal = "person" | "agent";
+
+let reservedHandleKeys: Map<string, ReservedHandleScope> | null = null;
+
+/**
+ * True when a person (or an agent) may not choose this handle: it imitates a
+ * reserved name in that principal's scope. Compared by key A, and by key B
+ * lowercased (skeleton first, then case), so a capital I standing in for l
+ * (`officiaI`, `SIack`) is caught as well; a reserved name has no case of its
+ * own, so the I/L false positive key B avoids between two handles does not
+ * apply here.
+ */
+export function isReservedHandle(name: string, principal: HandlePrincipal): boolean {
+  reservedHandleKeys ??= new Map(
+    Object.entries(RESERVED_HANDLES).map(([reserved, scope]) => [handleConfusableKeys(reserved).a, scope]),
+  );
+  const keys = handleConfusableKeys(name);
+  const scopes = [reservedHandleKeys.get(keys.a), reservedHandleKeys.get(keys.b.toLowerCase())];
+  return scopes.some((scope) => scope === "everyone" || (scope === "people" && principal === "person"));
+}
 
 /** Validate a name and return an error message, or null if valid.
  *  Pass `minLength` to override the default minimum (e.g. 5 for user/server names). */
@@ -7210,7 +6678,17 @@ export type NameValidationReason =
   | { code: "required" }
   | { code: "tooShort"; minLength: number }
   | { code: "tooLong"; maxLength: number }
-  | { code: "pattern" };
+  | { code: "pattern" }
+  /** Letters from more than one script (UTS #39 Highly Restrictive); only handles are checked, see validateHandleReason. */
+  | { code: "mixedScript" }
+  /** A reserved handle or one confusable with it (isReservedHandle); `handle` is the name as given, lowercased. */
+  | { code: "reserved"; handle: string }
+  /**
+   * Confusable with an existing handle in scope (handleSkeleton.ts): only the
+   * server can tell. Says nothing about which handle, so it reveals no account
+   * the chooser cannot see.
+   */
+  | { code: "confusable" };
 
 export function validateNameReason(
   name: string,
@@ -7224,13 +6702,8 @@ export function validateNameReason(
   return null;
 }
 
-/**
- * English-sentence form, for server responses and unmigrated callers. Built on
- * validateNameReason so the two can never disagree about what is valid.
- */
-export function validateName(name: string, label = "Name", minLength = NAME_MIN_LENGTH): string | null {
-  const reason = validateNameReason(name, minLength);
-  if (!reason) return null;
+/** The English sentence for a name-validation reason, for server responses. */
+function nameReasonSentence(reason: NameValidationReason, label: string): string {
   switch (reason.code) {
     case "required":
       return `${label} is required`;
@@ -7240,33 +6713,63 @@ export function validateName(name: string, label = "Name", minLength = NAME_MIN_
       return `${label} must be at most ${reason.maxLength} characters`;
     case "pattern":
       return `${label} must start with a letter and can only contain letters, numbers, hyphens, and underscores`;
+    case "mixedScript":
+      return `${label} must use letters from one script only (Latin may be combined with Chinese, Japanese or Korean)`;
+    case "reserved":
+      return `${label} @${reason.handle} is reserved. Choose another name.`;
+    case "confusable":
+      return `${label} is too similar to an existing name. Choose another name.`;
   }
 }
 
-export function isReservedAgentName(name: string): boolean {
-  const normalized = name.trim().replace(/^@/, "").toLowerCase();
-  return (RESERVED_AGENT_NAMES as readonly string[]).includes(normalized);
+/**
+ * English-sentence form, for server responses and unmigrated callers. Built on
+ * validateNameReason so the two can never disagree about what is valid.
+ */
+export function validateName(name: string, label = "Name", minLength = NAME_MIN_LENGTH): string | null {
+  const reason = validateNameReason(name, minLength);
+  return reason ? nameReasonSentence(reason, label) : null;
 }
 
-export type AgentNameValidationReason =
-  | NameValidationReason
-  | { code: "reserved"; handle: string };
+/**
+ * A NEW or RENAMED human or agent handle (users.name, agents.name): the name
+ * rules plus one script per handle (handleScript.ts, UTS #39 Highly
+ * Restrictive), so `@оwner` with a Cyrillic о cannot be registered beside
+ * `@owner`. Channel and other names keep validateNameReason. Existing handles
+ * are never rechecked: call this only where a handle is chosen.
+ */
+export function validateHandleReason(
+  name: string,
+  minLength = NAME_MIN_LENGTH,
+): NameValidationReason | null {
+  const reason = validateNameReason(name, minLength);
+  if (reason) return reason;
+  if (!isSingleScriptHandle(name.trim())) return { code: "mixedScript" };
+  return null;
+}
 
-export function validateAgentNameReason(name: string): AgentNameValidationReason | null {
+/** English-sentence form of validateHandleReason, for server responses. */
+export function validateHandle(name: string, label = "Name", minLength = NAME_MIN_LENGTH): string | null {
+  const reason = validateHandleReason(name, minLength);
+  return reason ? nameReasonSentence(reason, label) : null;
+}
+
+/** English sentence for a reason, e.g. a server-side confusable refusal. */
+export function nameValidationSentence(reason: NameValidationReason, label = "Name"): string {
+  return nameReasonSentence(reason, label);
+}
+
+export function validateAgentNameReason(name: string): NameValidationReason | null {
   if (name.trim().length === 0) return { code: "required" };
-  if (isReservedAgentName(name)) {
+  if (isReservedHandle(name, "agent")) {
     return { code: "reserved", handle: name.trim().replace(/^@/, "").toLowerCase() };
   }
-  return validateNameReason(name);
+  return validateHandleReason(name);
 }
 
 export function validateAgentName(name: string, label = "Agent name"): string | null {
   const reason = validateAgentNameReason(name);
-  if (!reason) return null;
-  if (reason.code === "reserved") {
-    return `${label} @${reason.handle} is reserved. Choose another name.`;
-  }
-  return validateName(name, label);
+  return reason ? nameReasonSentence(reason, label) : null;
 }
 
 // ── Announcements ──
@@ -7386,34 +6889,30 @@ export function compareComputerVersions(left: string, right: string): number {
   return 0;
 }
 
-/**
- * Oldest Computer the web drives a remote upgrade v2 (task #873) on. v2 itself
- * landed in 1.0.37, but from 1.0.37–1.0.44 the old service's own upgrade path
- * proved unreliable in production: over 24 h (2026-10-18) 4 of 11 web upgrades
- * from ≤1.0.44 never took effect (acknowledged, then silent until the deadline,
- * or rolled back), against 11 of 11 from ≥1.0.45. Older Computers are not
- * driven from the web; the web shows a one-time hint to upgrade locally instead.
- */
-export const COMPUTER_REMOTE_UPGRADE_MIN_VERSION = "1.0.45";
-
 /** null when the version is unknown; otherwise whether the web may drive an
- *  upgrade. Full SemVer, fail-closed: a version that is not SemVer is not
- *  supported, and a prerelease sorts below its release (1.0.45-rc.1 is below
- *  1.0.45). The server projection and the upgrade route's guard both use this. */
+ *  upgrade: at or above the built-in floor (COMPUTER_VERSION_FLOOR, release
+ *  part only, as the server judges it). A Computer below it is refused at
+ *  connect and its owner re-runs the install command instead. Fail-closed: a
+ *  version that is not SemVer is not supported. The server projection and the
+ *  upgrade route's guard both use this. */
 export function isRemoteUpgradeSupported(version: string | null | undefined): boolean | null {
   const trimmed = version?.trim();
   if (!trimmed) return null;
   if (!isComputerSemver(trimmed)) return false;
-  return compareComputerVersions(trimmed, COMPUTER_REMOTE_UPGRADE_MIN_VERSION) >= 0;
+  const release = (value: string) => value.split("+", 1)[0]!.split("-", 1)[0]!;
+  return compareComputerVersions(release(trimmed), release(COMPUTER_VERSION_FLOOR.minVersion)) >= 0;
 }
 
 // ── Computer version floor (quarantine) ──
 //
-// Below the floor, and once the deadline has passed, the server keeps a
-// Computer's connection but sends it no agent work (no agent:start, deliveries
-// held) until it reconnects on a supported version. Before the deadline the
-// gate is shown as a hint only. Upgrade and Computer control commands are
-// never held: upgrading is the way out.
+// Below the built-in floor (COMPUTER_VERSION_FLOOR) the server refuses the
+// Computer on its `ready`; its owner re-runs the install command from the
+// Computer page, which keeps the same Computer and its agents. Below a raised
+// floor (a deployment's, always at or above the built-in one) and once its
+// deadline has passed, the server keeps the connection but sends it no agent
+// work (no agent:start, deliveries held) until it reconnects on a supported
+// version; before the deadline the gate is a hint only. Upgrade and Computer
+// control commands are never held there: upgrading is the way out.
 
 export type ComputerVersionGateReason = "computer_version_unsupported" | "computer_version_unknown";
 
@@ -7421,10 +6920,12 @@ export type ComputerVersionGateReason = "computer_version_unsupported" | "comput
  * Why the agent list says an agent is not run (`blockedReason`): its Computer
  * is held below the version floor, or (reconciler step 15, B15) its Computer's
  * access was revoked: the agent stays bound to it and gets no wakes until it
- * is moved or the Computer is attached again. Additive: a client that does not
- * know a value shows the agent's ordinary state.
+ * is moved or the Computer is attached again; or its runtime is retired
+ * (`isRuntimeRetired`): the server refuses every start until its owner switches
+ * its runtime. Additive: a client that does not know a value shows the agent's
+ * ordinary state.
  */
-export type AgentBlockedReason = ComputerVersionGateReason | "computer_access_revoked";
+export type AgentBlockedReason = ComputerVersionGateReason | "computer_access_revoked" | "runtime_retired";
 
 export interface ComputerVersionGate {
   /** `computer_version_unknown`: the Computer reported no (SemVer) version. */
@@ -7440,14 +6941,20 @@ export interface ComputerVersionFloorPolicy {
   minVersion: string;
   /** ISO time after which the floor is enforced; null = hint only. */
   enforceAt: string | null;
-  /** Emergency stop: false keeps every gate a hint. */
+  /** Rollout of `minVersion` past `enforceAt`; false keeps the gate a hint above `alwaysEnforcedMinVersion`. */
   enforcementEnabled: boolean;
+  /**
+   * A Computer below this release, or with no (SemVer) version, is always
+   * enforced, whatever `enforceAt` and `enforcementEnabled` say. Not above
+   * `minVersion`. Absent: only `enforceAt` and `enforcementEnabled` decide.
+   */
+  alwaysEnforcedMinVersion?: string;
 }
 
 /**
  * The gate for one Computer, or null when it is at or above the floor. The
  * comparison uses the release (major.minor.patch) only, so a prerelease or
- * staging build of the floor version (1.0.47-rc.1) is not gated.
+ * staging build of the floor version (1.0.53-rc.1) is not gated.
  */
 export function evaluateComputerVersionGate(
   version: string | null | undefined,
@@ -7460,11 +6967,14 @@ export function evaluateComputerVersionGate(
   const release = (value: string) => value.split("+", 1)[0]!.split("-", 1)[0]!;
   if (known && compareComputerVersions(release(trimmed), release(policy.minVersion)) >= 0) return null;
   const enforceAtMs = policy.enforceAt ? Date.parse(policy.enforceAt) : NaN;
+  const always = policy.alwaysEnforcedMinVersion;
+  const belowAlwaysEnforced = always !== undefined && isComputerSemver(always)
+    && (!known || compareComputerVersions(release(trimmed), release(always)) < 0);
   return {
     reason: known ? "computer_version_unsupported" : "computer_version_unknown",
     minVersion: policy.minVersion,
     enforcedAt: Number.isFinite(enforceAtMs) ? new Date(enforceAtMs).toISOString() : null,
-    enforced: policy.enforcementEnabled && Number.isFinite(enforceAtMs) && nowMs >= enforceAtMs,
+    enforced: belowAlwaysEnforced || (policy.enforcementEnabled && Number.isFinite(enforceAtMs) && nowMs >= enforceAtMs),
   };
 }
 
@@ -7472,32 +6982,56 @@ export function evaluateComputerVersionGate(
  * The Computer version floor (#proj-o11y, 2026-10-19). Change the floor or its
  * enforcement date here and nowhere else.
  *
- * - `minVersion`: the oldest Computer that gets no outdated notice. Between
- *   COMPUTER_REMOTE_UPGRADE_MIN_VERSION and this floor a Computer is asked to
- *   upgrade (the web's one-click upgrade still works there); below
- *   COMPUTER_REMOTE_UPGRADE_MIN_VERSION, or with no version at all, it needs a
- *   reinstall because the web cannot drive its upgrade.
+ * - `minVersion`: the oldest Computer the server accepts and the web
+ *   upgrades. Below it, or with no version at all, a Computer is refused at
+ *   connect and needs its install command re-run (same Computer, same agents).
  * - `enforcedAt`: ISO time from which Computers below the floor stop running
  *   agents; null while no date is set.
  *
- * The web's fallback for servers that do not send a per-machine `versionGate`
- * yet (see evaluateComputerVersionGate); keep it equal to the server's default
- * floor.
+ * `minVersion` is also the server's built-in floor
+ * (computerVersionFloorService): always refused there, whatever the
+ * deployment's env or the enforcement flag say, because the server keeps no
+ * compatibility code for older Computers. Here it is the web's fallback for
+ * servers that do not send a per-machine `versionGate` yet (see
+ * evaluateComputerVersionGate).
  */
 export const COMPUTER_VERSION_FLOOR: { readonly minVersion: string; readonly enforcedAt: string | null } = {
-  minVersion: "1.0.47",
+  minVersion: "1.0.53",
   enforcedAt: null,
 };
 
 /**
+ * How recent a refusal at `ready` (machines.versionRefusedAt) counts as "its
+ * owner still runs it": the machine list then sends an offline machine's
+ * `refusedComputerVersion`, and the web shows the reinstall notice and the
+ * Notification Center's `computer-reinstall` entry.
+ * A machine nobody has run for longer is left out. Not the agent hold (the
+ * server's MACHINE_VERSION_REFUSAL_HOLD_MS, 24 h).
+ */
+export const COMPUTER_VERSION_REFUSED_RECENTLY_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** Machine list item fields about a refusal at `ready` (additive). */
+export interface MachineListRefusalFields {
+  /**
+   * The version an OFFLINE machine was refused with at `ready` within
+   * COMPUTER_VERSION_REFUSED_RECENTLY_MS, else null; absent from older
+   * servers (server refusedComputerVersionOf). Only the reinstall notice
+   * reads it (computerVersionTier, noticeComputerVersion); `computerVersion`
+   * stays the running version, null while offline.
+   */
+  refusedComputerVersion?: string | null;
+}
+
+/**
  * Where a reported Computer version sits against a floor (default
  * COMPUTER_VERSION_FLOOR.minVersion), the way evaluateComputerVersionGate
- * judges it (release part only, so 1.0.47-rc.1 meets a 1.0.47 floor).
+ * judges it (release part only, so 1.0.53-rc.1 meets a 1.0.53 floor).
  * `unreported`: no version (very old Computers never send one; callers decide
  * whether "none yet" is final). `unparseable`: a version that is not SemVer
- * (the server gates it as computer_version_unknown). Below the floor, a version
- * the web can still upgrade (COMPUTER_REMOTE_UPGRADE_MIN_VERSION) is `upgrade`,
- * an older one `reinstall`. A floor that is not SemVer falls back to the default.
+ * (the server gates it as computer_version_unknown). Below a raised floor but
+ * at or above the built-in one (the web can still upgrade it) is `upgrade`;
+ * below the built-in floor `reinstall` (re-run the install command). A floor
+ * that is not SemVer falls back to the default.
  */
 export type ComputerVersionFloorStanding = "current" | "upgrade" | "reinstall" | "unreported" | "unparseable";
 
@@ -7511,7 +7045,7 @@ export function getComputerVersionFloorStanding(
   const floor = isComputerSemver(minVersion) ? minVersion : COMPUTER_VERSION_FLOOR.minVersion;
   const release = (value: string) => value.split("+", 1)[0]!.split("-", 1)[0]!;
   if (compareComputerVersions(release(trimmed), release(floor)) >= 0) return "current";
-  return compareComputerVersions(trimmed, COMPUTER_REMOTE_UPGRADE_MIN_VERSION) < 0 ? "reinstall" : "upgrade";
+  return isRemoteUpgradeSupported(trimmed) ? "upgrade" : "reinstall";
 }
 
 // ── Server system notification feed ──
@@ -7680,11 +7214,13 @@ export {
 } from "./tracing/stateTransitionTrace";
 
 export {
+  LOCAL_MESSAGE_PATCH_SOURCES,
   STATE_VIOLATION_JOIN_FIELDS,
   STATE_VIOLATION_KEY_FIELDS,
   STATE_VIOLATION_KINDS,
   STATE_VIOLATION_META_FIELDS,
   buildStateViolationTraceAttrs,
+  type LocalMessagePatchSource,
   type StateViolationKind,
   type StateViolationTraceAttrs,
   type StateViolationTraceInput,
@@ -7692,6 +7228,23 @@ export {
   type StateViolationTraceKey,
   type StateViolationTraceMeta,
 } from "./tracing/stateViolationTrace";
+
+export {
+  DESKTOP_WINDOW_RECOVERY_EVENT_KINDS,
+  DESKTOP_WINDOW_RECOVERY_FAMILY,
+  DESKTOP_WINDOW_RECOVERY_QUEUE_MAX_AGE_MS,
+  DESKTOP_WINDOW_RECOVERY_QUEUE_MAX_RECORDS,
+  DESKTOP_WINDOW_RECOVERY_REASONS,
+  buildDesktopWindowRecoveryAttrs,
+  parseDesktopWindowRecoveryQueue,
+  sanitizeDesktopWindowRecoveryEventKind,
+  sanitizeDesktopWindowRecoveryReason,
+  serializeDesktopWindowRecoveryQueue,
+  type DesktopWindowRecoveryAttrs,
+  type DesktopWindowRecoveryEventKind,
+  type DesktopWindowRecoveryReason,
+  type PersistedDesktopWindowRecoveryItem,
+} from "./tracing/desktopWindowRecoveryTrace";
 
 // ── Signup survey ──
 //
@@ -7821,6 +7374,8 @@ export * from "./channelConversionState";
 export * from "./providerRequestActivity";
 
 export * from "./appWhenToUse";
+export * from "./appProfile";
+export * from "./appReleaseNotes";
 
 export * from "./raftbenchContract";
 
@@ -7839,11 +7394,12 @@ export {
 } from "./artifactExcerptBlocks";
 export type { ArtifactExcerptBlock, ArtifactExcerptListItem, ArtifactExcerptSpan } from "./artifactExcerptBlocks";
 export { ARTIFACT_CHECKED_KINDS, ARTIFACT_DRAFT_MAX_PER_ARTIFACT, ARTIFACT_DRAFT_TTL_DAYS, ARTIFACT_DRAFT_WARN_AFTER_DAYS, ARTIFACT_EXCERPT_MAX_CHARS, ARTIFACT_FRAMED_KINDS, ARTIFACT_INLINE_IMAGE_TYPES, ARTIFACT_PAGE_ANCHOR_MAX_LABEL, ARTIFACT_PAGE_ANCHOR_MAX_QUOTE, ARTIFACT_PAGE_ANCHOR_NAME, ARTIFACT_PAGE_DRAFT_MAX, ARTIFACT_PAGE_TEXT_UNSEEN, asArtifactCommentDraftId, asArtifactCommentId, asArtifactId, asArtifactReviewId, isArtifactCheckedKind, isArtifactFramedKind, isArtifactPageText } from "./workspaceArtifacts";
+export { ARTIFACT_COMMENT_PLACE_LIMITS, artifactCommentPagePath, artifactCommentPlaceHash, artifactCommentPlaceText, keepArtifactCommentPlace, readArtifactCommentPlace } from "./artifactCommentPlace";
 export { ARTIFACT_ANCHOR_CONTEXT_LIMITS, artifactAnchorContextSchema, artifactAnchorJsonBytes, cleanArtifactAnchorContextText, fitArtifactAnchorContext, keepArtifactAnchorContext } from "./artifactAnchorContext";
 export { ARTIFACT_LEGACY_HOSTS, ARTIFACT_LINK_FIXED_HOSTS, artifactLinkId, artifactPagePath, isArtifactName, parseArtifactId, parseArtifactRef, parseLegacyArtifactLink, type ParseArtifactRefOptions, type ParsedArtifactRef, type ParsedLegacyArtifactLink } from "./artifactRef";
 export { ARTIFACT_SHORT_ID_LENGTH, decodeArtifactShortId, encodeArtifactShortId } from "./artifactShortId";
 export { ARTIFACT_FILE_NAME_MAX_CHARS, artifactDefaultEntry, artifactDownloadFileName, artifactFileType, artifactFramedPagePath, artifactSafeFileName, artifactTitleFromFileName, artifactTitleFromHtml, type ArtifactFileType } from "./artifactFiles";
-export { isGitPathSegment, isWellFormedArtifactFilePath } from "./artifactFilePath";
+export { isGitPathSegment, isWellFormedArtifactFilePath, replaceForbiddenArtifactFilePathChars } from "./artifactFilePath";
 export { appEnabledPerEnv, enabledAppsEnvValue, RAFT_ENABLED_APPS_ENV } from "./enabledAppsEnv";
 export * from "./agentApiArtifactsContract";
 export * from "./agentApiArtifactChecksContract";
@@ -7869,11 +7425,45 @@ export {
   type ReactionAgentAppEvent,
   type ReactionAgentNotice,
 } from "./reactionAgentNotice";
+export {
+  APP_ACCESS_NOTICE_APP_NAME_MAX_CHARS,
+  APP_ACCESS_NOTICE_CHANGES,
+  APP_ACCESS_NOTICE_KIND,
+  APP_ACCESS_NOTICE_SCOPES_MAX,
+  APP_ACCESS_NOTICE_TTL_MS,
+  APP_ACCESS_NOTICES_APP_ID,
+  APP_ACCESS_NOTICES_SYSTEM_APP,
+  appAccessAgentNoticeSchema,
+  appAccessNoticeAppName,
+  appAccessNoticeObjectRef,
+  formatAppAccessNoticeSummary,
+  type AppAccessAgentAppEvent,
+  type AppAccessAgentNotice,
+  type AppAccessNoticeChange,
+} from "./appAccessAgentNotice";
+export {
+  RELEASE_NOTE_NOTICES_APP_ID,
+  RELEASE_NOTE_NOTICES_SYSTEM_APP,
+  RELEASE_NOTE_REVIEW_DECISION_OF_CAUSE,
+  RELEASE_NOTE_REVIEW_DECISIONS,
+  RELEASE_NOTE_REVIEW_NOTICE_APP_NAME_MAX_CHARS,
+  RELEASE_NOTE_REVIEW_NOTICE_KIND,
+  RELEASE_NOTE_REVIEW_NOTICE_TTL_MS,
+  formatReleaseNoteReviewNoticeSummary,
+  releaseNoteReviewAgentNoticeSchema,
+  releaseNoteReviewHumanNotice,
+  releaseNoteReviewNoticeAppName,
+  releaseNoteReviewNoticeObjectRef,
+  type ReleaseNoteReviewAgentAppEvent,
+  type ReleaseNoteReviewAgentNotice,
+  type ReleaseNoteReviewDecision,
+} from "./appReleaseNoteReviewNotice";
 export type {
   ArtifactActor,
   ArtifactShownActor,
   ArtifactAnnotationAnchor,
   ArtifactAnnotationAnchorContext,
+  ArtifactCommentPlace,
   ArtifactPageAnchor,
   ArtifactCapabilities,
   ArtifactCard,
@@ -7894,9 +7484,11 @@ export type {
   ArtifactHome,
   ArtifactId,
   ArtifactKind,
+  ArtifactMessageTask,
   ArtifactNoticeReason,
   ArtifactOrigin,
   ArtifactOriginVia,
+  ArtifactAgentWorking,
   ArtifactPresence,
   ArtifactPreview,
   ArtifactReference,
@@ -7933,6 +7525,7 @@ export type {
   ArtifactDashboardSection,
   ArtifactDashboardWaiting,
   ArtifactLinkTarget,
+  ArtifactReviewDraftSent,
   ArtifactReviewRejected,
   ArtifactReviewSubmitted,
   ArtifactSearchHit,
@@ -8054,8 +7647,11 @@ export type {
 } from "./productFeedbackUnread";
 export { FEEDBACK_REPORT_SESSION_RECORD_EVENT } from "./feedbackReportSessionRecord";
 export type { FeedbackReportSessionRecordEvent } from "./feedbackReportSessionRecord";
-export { ACTIVITY_CHANGED_EVENT, OBJECT_ACTIVITY_ERROR_CODES, objectActivityWebPaths } from "./activityObjectsContract";
+export { ACTIVITY_DONE_UPDATED_EVENT } from "./activityDoneEvent";
+export type { ActivityDoneRowKind, ActivityDoneUpdatedEvent } from "./activityDoneEvent";
+export { ACTIVITY_CHANGED_EVENT, ACTIVITY_CLIENT_REQUEST_ID_HEADER, ACTIVITY_CLIENT_REQUEST_ID_MAX_CHARS, OBJECT_ACTIVITY_ERROR_CODES, objectActivityWebPaths, parseActivityClientRequestId } from "./activityObjectsContract";
 export type {
+  ActivityChangedCause,
   ActivityChangedEvent,
   ObjectActivityAck,
   ObjectActivityDoneInput,
@@ -8082,9 +7678,16 @@ export * from "./syncChanges";
 
 export { PI_RESPONSE_NOTICE_TITLE, PI_RESPONSE_NOTICE_TEXT, piResponseNoticeKind, type PiResponseNoticeKind } from "./piResponseNotice";
 export { MEMBER_REMOVAL_IMPACT_MAX_COMPUTER_NAMES } from "./memberRemovalImpact";
-export type { MemberRemovalImpact } from "./memberRemovalImpact";
+export type { MemberAttachedComputer, MemberHandedOverComputer, MemberRemovalImpact } from "./memberRemovalImpact";
+export { COMPUTER_HANDOVER_MIN_COMPUTER_VERSION, COMPUTER_HANDOVER_MIN_COMPUTER_VERSION_COMPARED } from "./computerHandover";
+export type { ComputerHandoverPerson, ComputerHandoverState, ComputerHandoverView } from "./computerHandover";
+export { COMPUTER_REVOKED_VIAS, computerRevocationDepartureReason, isComputerRevokedVia } from "./computerRevocation";
+export type { ComputerRevocation, ComputerRevocationDepartureReason, ComputerRevokedVia } from "./computerRevocation";
+export { SECURITY_REVOKE_PREVIEW_ACTIONS, isEmptySecurityRevokePreview, securityRevokePreviewTotals } from "./securityRevokePreview";
+export type { SecurityRevokePreview, SecurityRevokePreviewAction, SecurityRevokePreviewComputer, SecurityRevokePreviewTotals } from "./securityRevokePreview";
 export { descriptionPieces, descriptionUrls, type DescriptionPiece } from "./descriptionLinks";
 export { bareLinkBeforeFullWidthPunctuation, FULL_WIDTH_PUNCTUATION } from "./bareLinkEnd";
+export { CJK_EMPHASIS_CASES } from "./markdownCjkEmphasisCases";
 export {
   DESCRIPTION_AUDIENCE_REMINDER,
   DESCRIPTION_LINK_UNREADABLE,

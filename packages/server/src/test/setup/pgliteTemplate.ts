@@ -13,7 +13,7 @@ import { readMigrationSources } from "../../db/pgliteMigrations";
 // database from it. See src/test/integration/README.md.
 
 /** Bump when the template's build or restore contract changes. */
-export const TEMPLATE_FORMAT_VERSION = 1;
+export const TEMPLATE_FORMAT_VERSION = 2; // 2: checkpointed before the dump
 export const TEMPLATE_PROVIDE_KEY = "pgliteTemplatePath";
 export const TEMPLATE_ENV = "RAFT_TEST_PGLITE_TEMPLATE";
 export const TEMPLATE_KEEP = 3;

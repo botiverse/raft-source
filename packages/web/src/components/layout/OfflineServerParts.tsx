@@ -1,7 +1,7 @@
 import { memo } from "react";
 import { useIntl } from "react-intl";
 import { Info } from "lucide-react";
-import { Banner, BannerDescription, BannerTitle, SidebarItem, SidebarItemChannelIcon, SidebarItemContent, SidebarItemTitle } from "@botiverse/raft-ui";
+import { Banner, BannerDescription, BannerTitle, SidebarItem, SidebarItemChannelIcon, SidebarItemContent, SidebarItemTitle, helperText } from "@botiverse/raft-ui";
 import type { Channel } from "../../store/channelStore";
 import type { Server } from "../../store/serverStore";
 import { ChannelKindIcon } from "../channel/channelKindIcon";
@@ -64,7 +64,8 @@ export function OfflineReasonNotice() {
     <div className="px-3 pt-2" data-testid="offline-reason-notice">
       <Banner status="info" size="sm">
         <Info />
-        <BannerDescription>{formatMessage({ id: "layout.offline.indicator" })}</BannerDescription>
+        {/* A status (offline, reconnecting by itself), not helper text: the banner's title. */}
+        <BannerTitle>{formatMessage({ id: "layout.offline.indicator" })}</BannerTitle>
       </Banner>
     </div>
   );
@@ -83,7 +84,7 @@ export function OfflineMessagesNotice() {
       <Banner status="info">
         <Info />
         <BannerTitle>{formatMessage({ id: "layout.offline.title" })}</BannerTitle>
-        <BannerDescription>{formatMessage({ id: "layout.offline.messagesUnavailable" })}</BannerDescription>
+        <BannerDescription>{helperText(formatMessage({ id: "layout.offline.messagesUnavailable" }), { why: "recovery", about: "messages" })}</BannerDescription>
       </Banner>
     </div>
   );

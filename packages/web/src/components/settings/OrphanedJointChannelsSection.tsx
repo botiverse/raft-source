@@ -4,14 +4,12 @@ import { useIntl } from "react-intl";
 import { GitBranch, Unplug } from "lucide-react";
 import { Button, Card, IconTile } from "@botiverse/raft-ui";
 
-import { EXTERNAL_CHANNELS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 
 import api from "../../api/client";
 import { useServerPermissions } from "../../hooks/useServerPermissions";
 import { useChannelStore } from "../../store/channelStore";
-import { useServerFeatureFlag } from "../../store/serverFeatureFlags";
 import { useServerStore } from "../../store/serverStore";
-import { jointDisconnectGuestRefusalMessage } from "../../utils/jointChannelLimit";
+import { orphanedJointDisconnectErrorText } from "../../utils/jointChannelLimit";
 import ConfirmDialog from "../ConfirmDialog";
 import { showToast } from "../toastBridge";
 import Banner from "../ui/Banner";
@@ -35,8 +33,6 @@ function OrphanedJointChannelsSectionContent({ serverId }: { serverId: string | 
   const canFederate = capabilities.federateChannels;
   const disconnectJointChannel = useChannelStore((state) => state.disconnectJointChannel);
   const currentServerName = useServerStore((state) => state.current?.name ?? "");
-  // With external channels on, the host can't disconnect its own copy (host_cannot_disconnect).
-  const hostCannotDisconnect = useServerFeatureFlag(EXTERNAL_CHANNELS_FEATURE_FLAG_KEY).enabled;
   const [connections, setConnections] = useState<JointConnection[] | null>(null);
   const [confirming, setConfirming] = useState<JointConnection | null>(null);
   const [error, setError] = useState("");
@@ -59,9 +55,10 @@ function OrphanedJointChannelsSectionContent({ serverId }: { serverId: string | 
 
   const orphaned = useMemo(
     () => (connections ?? [])
-      .filter((connection) => connection.memberCount === 0 && !(hostCannotDisconnect && connection.role === "host"))
+      // The host can't disconnect its own copy (host_cannot_disconnect).
+      .filter((connection) => connection.memberCount === 0 && connection.role !== "host")
       .sort((left, right) => left.name.localeCompare(right.name)),
-    [connections, hostCannotDisconnect],
+    [connections],
   );
 
   const openConfirm = useCallback(
@@ -82,12 +79,7 @@ function OrphanedJointChannelsSectionContent({ serverId }: { serverId: string | 
       setConnections((current) => current?.filter((connection) => connection.channelId !== channelId) ?? null);
       showToast({ title: formatMessage({ id: "channel.edit.disconnectedToast" }, { server: currentServerName, channel: confirming.name }), type: "success" });
     } catch (err: unknown) {
-      const axiosError = err as { response?: { data?: { error?: string } } };
-      setError(
-        jointDisconnectGuestRefusalMessage(err, confirming.name, formatMessage)
-          || axiosError.response?.data?.error
-          || formatMessage({ id: "settings.orphanedJointChannels.failedDisconnect" }),
-      );
+      setError(orphanedJointDisconnectErrorText(err, formatMessage));
     }
   }, [confirming, disconnectJointChannel, currentServerName, formatMessage]);
 

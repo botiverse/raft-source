@@ -124,10 +124,9 @@ export interface RuntimeAuthView {
    */
   runtimeUpdates?: RuntimeUpdates;
   /**
-   * Install a runtime that is not on this Computer from here (behind
-   * runtime_install_button): present only when the server offers it, the
-   * viewer may act (the same people as Upgrade) and the Computer runs a
-   * runtime's installer. Absent: no Install.
+   * Install a runtime that is not on this Computer from here: present only
+   * when the server offers it, the viewer may act (the same people as Upgrade)
+   * and the Computer runs a runtime's installer. Absent: no Install.
    */
   runtimeInstall?: true;
   /**
@@ -410,11 +409,14 @@ export class RuntimeAuthClient {
   /**
    * Runs the runtime's own installer on the Computer (the person confirmed
    * its plan) and answers its outcome, checked here. Only the runtime is
-   * sent. The Computer re-detects its runtimes afterwards on its own.
+   * named; `failureReason: true` says this page reads a `failed` result's
+   * OAR reason (runtimeInstallCopy), `outputTail: true` its redacted last
+   * lines of output (RuntimeInstallOutcome; answered to this person only).
+   * The Computer re-detects its runtimes afterwards on its own.
    */
   async installRuntime(serverId: string, machineId: string, runtime: RuntimeAuthRuntime): Promise<RuntimeInstallResult> {
     const url = `/servers/${encodeURIComponent(serverId)}/machines/${encodeURIComponent(machineId)}/runtimes/${runtime}/install`;
-    const answer = await this.postWaitingOnComputer<{ result?: unknown } | null>(serverId, url, {}, RUNTIME_INSTALL_RELAY_BUDGET_MS);
+    const answer = await this.postWaitingOnComputer<{ result?: unknown } | null>(serverId, url, { failureReason: true, outputTail: true }, RUNTIME_INSTALL_RELAY_BUDGET_MS);
     const parsed = runtimeInstallResultSchema.safeParse(answer?.result);
     if (!parsed.success) throw new RuntimeAuthMalformedResponseError();
     return parsed.data;

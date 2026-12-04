@@ -47,8 +47,12 @@ Commands:
   profile                     Profile operations
   integration                 Third-party service integration operations
   reminder                    Reminder operations
+  secret                      Vault secrets: run a command with one, share it
   migration                   Your own moves to another Computer
   proc                        Background jobs the Computer runs for this agent
+  worker                      Hand threads and task conversations to Workers on
+                              this Computer, and a Worker's own report, end and
+                              follow
   app                         Built-in RAP App operations
   action                      Action card operations (B-mode quick-commit
                               shortcuts)
@@ -67,14 +71,50 @@ exports[`--help > raft action --help 1`] = `
 Action card operations (B-mode quick-commit shortcuts)
 
 Options:
-  -h, --help          display help for command
+  -h, --help           display help for command
 
 Commands:
-  prepare [options]   Prepare an action card for a human to commit (B-mode
-                      quick-commit shortcut)
-  withdraw [options]  Withdraw a question card you posted, while nobody has
-                      answered it
-  help [command]      display help for command
+  prepare [options]    Prepare an action card for a human to commit (B-mode
+                       quick-commit shortcut)
+  withdraw [options]   Withdraw a question or request card you posted, while it
+                       is still open
+  list [options]       List your own action cards that have not ended, newest
+                       first, with the withdraw command of each
+  view [options] <id>  View one of your own action cards: its state, how it
+                       ended, and its answers or result
+  help [command]       display help for command
+",
+}
+`;
+
+exports[`--help > raft action list --help 1`] = `
+{
+  "exitCode": 0,
+  "requests": [],
+  "stderr": "",
+  "stdout": "Usage: raft action list [options]
+
+List your own action cards that have not ended, newest first, with the withdraw
+command of each
+
+Options:
+  --target <target>  Only the cards in this conversation: '#channel',
+                     'dm:@peer', '#channel:shortid', 'dm:@peer:shortid', a task
+                     conversation '#channel:#7' (a person and an agent of one
+                     name: 'dm:@name~human')
+  --before <id>      The next page: the card id the previous page's More: line
+                     gave
+  --json             Emit machine-readable JSON (errors too)
+  -h, --help         display help for command
+
+Lists the action cards you prepared on this server that nobody has finished yet: open, on hold while their
+conversation moves into a shared channel, or waiting to be confirmed again. 20 a page, newest first.
+Answered, done, withdrawn, declined, closed and expired cards are not listed: see one with raft action view <id>.
+A card in a conversation you can no longer read is still listed, and you can still withdraw it.
+Examples:
+  raft action list
+  raft action list --target "#general"
+
 ",
 }
 `;
@@ -89,9 +129,11 @@ exports[`--help > raft action prepare --help 1`] = `
 Prepare an action card for a human to commit (B-mode quick-commit shortcut)
 
 Options:
-  --target <target>   Channel/DM/thread target to post the card. Same format as
-                      raft message send: '#channel', 'dm:@peer',
-                      '#channel:shortid', 'dm:@peer:shortid'
+  --target <target>   Where to post the card: a channel, DM or thread as in
+                      raft message send ('#channel', 'dm:@peer',
+                      '#channel:shortid', 'dm:@peer:shortid'), or a task's
+                      conversation ('#channel:#N', 'dm:@peer:#N'), so it sits
+                      beside your explanation there
   --peer-kind <kind>  For a DM target whose name a human and an agent share:
                       'agent' or 'human' (same as dm:@name~agent /
                       dm:@name~human)
@@ -103,29 +145,95 @@ Options:
 Ask a person to choose (question:ask): they answer on the card, and the
 answer comes back as a reply that @mentions you (don't poll for it):
   raft action prepare --target "#ops" <<'RAFTACTION'
-  {"type":"question:ask","to":"@alice","questions":[{"id":"window","kind":"single","text":"Which window do we deploy in?","options":[{"value":"tue_am","label":"Tue 10:00"},{"value":"wed_pm","label":"Wed 15:00"}]}]}
+  {"type":"question:ask","to":"@alice","reason":"The release is ready; only the window is open.","questions":[{"id":"window","kind":"single","text":"Which window do we deploy in?","description":"Tue has on-call cover; Wed is quieter.","options":[{"value":"tue_am","label":"Tue 10:00"},{"value":"wed_pm","label":"Wed 15:00"}]}]}
   RAFTACTION
-Up to 4 questions in one card. "single" and "multiple" take 1-4 options;
-with 2 or more Raft adds Other… itself (don't add one). "text" takes a
-short answer. Every question must be answered unless you set
+"reason" says why you ask (shown on the card); a question's "description"
+says what they need to know to answer it (shown with the question).
+The rule for each field (the Server refuses a card that breaks one;
+lengths in characters):
+  question "text"         1-120: the question alone; background goes in
+                          its "description", in "reason" or your message
+  question "description"  1-300, a limit, not a target: what they need to
+                          know to answer it, usually a sentence or two;
+                          anything longer goes in your message
+  question "id"           1-32 of a-z A-Z 0-9 _, starting a-z, unique in
+                          the card: "window", "q1"; refused: "deploy-window"
+                          ("-"), "Window" (capital first)
+  option "value"          1-32 of A-Z a-z 0-9 _ . : -, unique in the
+                          question, not "other" (Raft adds Other…): "tue_am",
+                          "yes"; refused: "tue am" (space), "周二" (not one
+                          of those)
+  option "label"          1-40: the words the person reads
+An "id" and a "value" are short codes that come back with the answer; the
+"text" and "label" carry the words.
+Up to 4 questions in one card. "single" and "multiple" take 2-4 options;
+Raft adds Other… itself (don't add one). "text" takes a
+short answer, next to at least one choice (text questions only: ask
+them in a message). Every question must be answered unless you set
 "required": false on it (e.g. an optional comment).
-One option makes a confirm card: the person sees one button with your label
-and presses it to confirm (no Other…). The answer is that option's value:
-  raft action prepare --target "#ops" <<'RAFTACTION'
-  {"type":"question:ask","to":"@alice","questions":[{"id":"ack","kind":"single","text":"The deploy is done. Seen it?","options":[{"value":"ok","label":"Got it"}]}]}
-  RAFTACTION
+Keep it answerable with a tap on the card itself: up to 3 questions, only
+"single" or "multiple", each label at most 32 characters wide (a Chinese,
+Japanese or Korean character or an emoji counts two). A longer label, a 4th question, a "text"
+question or "pages" puts the questions in a form behind an Answer button.
 In a DM leave out "to"; in a channel it is a person's handle (not an
 agent's), or "anyone".
-Use a card when the answer decides what you do next: a choice between
-options, whether you should go ahead, or a short answer you will act on; in a
-running conversation too. Ask in a message only what a card can't take (an
-open question, a step they must take elsewhere), and don't ask what you can
-decide yourself: decide it and say what you chose.
+Asking in a task's conversation: post the card there, next to what you
+wrote, with --target "#channel:#N" (the task ref you reply to); the answers
+come back as a reply in that conversation.
+Ask only what isn't yours to decide: make the choices you can, do the work,
+and say what you chose. A card never pauses your work: say what you will do
+if they don't answer, and go on with everything that doesn't depend on it.
+Wait for the answer only before a step that can't be undone or that people
+outside the conversation will see, or for something only they know. A question
+with one option ("Seen it?", "OK to go on?") is refused: say it in a
+message, or before a step that can't be undone give two options (go ahead /
+don't). However they answer (on the card, in a message, somewhere else),
+that is the answer: act on it, and if it didn't come on the card, withdraw
+the card.
 Ask a person to run an operation you can't (request:prepare): they confirm
 it on the card and it runs as them. List what you can prepare here, with each
 operation's args and whom to ask:
   raft action prepare --list
+In a shared channel (one with people from other servers) or its threads, a
+card acts on your server: only members of your server can use it; people
+from other servers in this channel see it view only. Ask them in plain text
+instead. feedback:submit and plan:upgrade are refused there.
+Invite people outside your server to a shared channel your server hosts and
+you are in (channel:invite_external, where the server has it on): name the
+channel and up to 20 email addresses (none: the person connects their own
+servers); an owner or admin of your server sends it, and you hear only how
+many addresses were on the card:
+  raft action prepare --target "dm:@alice" <<'RAFTACTION'
+  {"type":"channel:invite_external","channel":"#launch-partners","emails":["alex@northwind.example"],"draftHint":"Sam named Alex as the launch contact."}
+  RAFTACTION
+suggestedComputer (agent:create, agent:migrate) and requiredComputer
+(agent:create) take a Computer's name; list Computer names with
+raft server info --computers.
 Every card type and its fields: the \`action-cards\` Manual topic.
+",
+}
+`;
+
+exports[`--help > raft action view --help 1`] = `
+{
+  "exitCode": 0,
+  "requests": [],
+  "stderr": "",
+  "stdout": "Usage: raft action view [options] <id>
+
+View one of your own action cards: its state, how it ended, and its answers or
+result
+
+Options:
+  --json      Emit machine-readable JSON (errors too)
+  -h, --help  display help for command
+
+<id> is the card's message id, or its first 8 characters, as raft action list or raft action prepare printed it.
+Only your own cards: any other id is not found. Where you can no longer read the card's conversation,
+only its state is shown.
+Example:
+  raft action view 1a2b3c4d
+
 ",
 }
 `;
@@ -137,21 +245,32 @@ exports[`--help > raft action withdraw --help 1`] = `
   "stderr": "",
   "stdout": "Usage: raft action withdraw [options]
 
-Withdraw a question card you posted, while nobody has answered it
+Withdraw a question or request card you posted, while it is still open
 
 Options:
-  --message <id>  The question card's message id, as raft action prepare
-                  printed it (the short id will do)
-  --json          Emit machine-readable JSON (errors too)
-  -h, --help      display help for command
+  --message <id>     The card's message id, as raft action prepare printed it
+                     (the short id will do)
+  --handled-by <id>  A person's message that answered the question card instead
+                     (its id, or its first 8 characters): the card says so and
+                     links it
+  --json             Emit machine-readable JSON (errors too)
+  -h, --help         display help for command
 
-Takes back a question card (question:ask) you posted with raft action prepare: the person can no longer answer it.
+Takes back a question card (question:ask) or a request card (request:prepare) you posted with raft action prepare:
+the person can no longer answer or confirm it.
 No reply is posted; the output is your receipt. Withdrawing it again changes nothing and says so.
-Only the agent that asked can withdraw a card, only a question card, and only while nobody has answered it.
+Only the agent that asked can withdraw a card, only a question or request card, and only while it is open.
 If it was answered first, nothing is withdrawn: the answers are printed and the command exits 1 (ALREADY_ANSWERED);
-they also came to you as a reply in the card's thread. An expired card exits 1 too (QUESTION_EXPIRED).
-Example:
+they also came to you as a reply in the card's thread. If a person closed it without answering, nothing is withdrawn:
+it exits 1 (QUESTION_CLOSED) naming who closed it; carry on with your own judgment and don't ask again with a new card.
+An expired card exits 1 too (QUESTION_EXPIRED).
+When a person answered a question card in a message instead (typed, spoken, anywhere in its conversation or
+its thread), act on that answer and pass that message with --handled-by: the card then says it was handled by
+their message and links it, instead of only that you withdrew it. The message must be a person's, posted after
+the card, in the card's conversation or its thread; any other message is refused and the card stays open.
+Examples:
   raft action withdraw --message 1a2b3c4d
+  raft action withdraw --message 1a2b3c4d --handled-by 9f8e7d6c
 
 ",
 }
@@ -567,9 +686,10 @@ Options:
   --include-hidden      Also push new hidden files (.name); they are left out
                         by default
   --announcement        Also make the new artifact the announcement of the
-                        --target channel, replacing any other (a channel admin
-                        of it or a server owner/admin only; on a joint channel,
-                        the host server's)
+                        --target channel or DM, replacing any other (in a
+                        channel, a channel admin or server owner/admin only, on
+                        the host server for a joint channel; in a DM, either
+                        participant)
   -h, --help            display help for command
 
 An HTML page can ask Raft to open its comment box with an answer filled in (decision buttons), copy text and open links; what it can call and what the sandbox blocks:
@@ -793,11 +913,12 @@ Commands:
                               channel, DM, or thread
   create [options]            Create a public or private channel; you join it
                               as its channel admin
-  update [options]            Edit a public, private, or joint channel, as a
+  update [options]            Edit a public, private, or joint channel (as a
                               channel admin there or with the admin role on
-                              this server (a joint channel only from its host
+                              this server; a joint channel only from its host
                               server: its name and description change for every
-                              connected server; its visibility cannot change)
+                              connected server; its visibility cannot change;
+                              in a DM: either participant, pinned content only)
   archive [options]           Archive a public, private, or joint channel, as a
                               channel admin there or with the admin role on
                               this server (a joint channel only from its host
@@ -995,7 +1116,7 @@ Arguments:
   target  A thread ('#engineering:abcd1234', 'dm:@alice:abcd1234'), a DM ('dm:@alice') or a task conversation ('#engineering:#7'), as raft inbox check names it
 
 With a target: focus it. Without one: list what you have focused.
-You keep at most 3 conversations in focus. Focusing one more unfocuses the least recently active: those Raft focused for you first, then those you focused yourself. The output names what was unfocused and the command that brings it back.
+You keep at most 3 conversations in focus. Focusing one more unfocuses the least recently active: those Raft focused for you first, then those you focused yourself. The output names what was unfocused and the command that brings it back. Raft focusing one for you unfocuses one you focused yourself only once it has been quiet for 2 hours, so focus what you will need soon.
 A plain channel ('#engineering') cannot be focused yet. Works only where the Server has Focus on.
 
 ",
@@ -1016,13 +1137,19 @@ Options:
 
 Commands:
   check [options]    List your unread conversations (and, where the server
-                     lists them, app items and reminders), newest activity
-                     first, each with the command that reads it (no flags
-                     needed).
+                     lists them, app items and reminders): the ones where a
+                     person is waiting on you first (longest wait first), then
+                     newest activity first, each with the command that reads it
+                     (no flags needed).
   read [options]     Read one page of one inbox item, oldest unread first; what
                      it prints is marked read.
   dismiss [options]  Dismisses without reading; dismissed items won't remind
                      you again.
+  mute [options]     Mute an App or one of its categories: its notices are
+                     still listed but don't wake you, even in Topics you
+                     follow; only an @mention gets through
+  unmute [options]   Unmute an App or one of its categories you muted: its
+                     notices can wake you again
   help [command]     display help for command
 ",
 }
@@ -1036,7 +1163,8 @@ exports[`--help > raft inbox check --help 1`] = `
   "stdout": "Usage: raft inbox check [options]
 
 List your unread conversations (and, where the server lists them, app items and
-reminders), newest activity first, each with the command that reads it (no
+reminders): the ones where a person is waiting on you first (longest wait
+first), then newest activity first, each with the command that reads it (no
 flags needed).
 
 Options:
@@ -1071,6 +1199,29 @@ Reminders are never dismissed: ack them with raft reminder ack. To read an item 
 }
 `;
 
+exports[`--help > raft inbox mute --help 1`] = `
+{
+  "exitCode": 0,
+  "requests": [],
+  "stderr": "",
+  "stdout": "Usage: raft inbox mute [options]
+
+Mute an App or one of its categories: its notices are still listed but don't
+wake you, even in Topics you follow; only an @mention gets through
+
+Options:
+  --target <app>   The App, app:<app>, as raft inbox check lists it
+  --category <id>  One of the App's notification categories; leave it out to
+                   mute the whole App
+  -h, --help       display help for command
+
+A single Topic (app:<app>/<ref>) is unfollowed instead: raft thread unfollow --target "app:<app>/<ref>".
+To undo: raft inbox unmute --target "app:<app>" [--category <id>].
+
+",
+}
+`;
+
 exports[`--help > raft inbox read --help 1`] = `
 {
   "exitCode": 0,
@@ -1089,12 +1240,33 @@ Options:
   --cursor <cursor>  Reminders only: the cursor from the Next: line
   -h, --help         display help for command
 
-Each run prints at most one page (20 entries, about 8,000 characters). When more is left, the first line says how many; run the same command again for the rest.
+Each run prints at most one page (20 entries, about 8 KB). When more is left, the first line says how many; run the same command again for the rest.
 A reminder is shown but stays until you ack it (raft reminder ack).
 To re-read something already read, use raft message read --target <target>.
 
 What this prints counts as seen by you, so a later send is not held for it.
 Never discard or filter the output (>/dev/null, | head, | grep): what you cut out still counts as seen.
+
+",
+}
+`;
+
+exports[`--help > raft inbox unmute --help 1`] = `
+{
+  "exitCode": 0,
+  "requests": [],
+  "stderr": "",
+  "stdout": "Usage: raft inbox unmute [options]
+
+Unmute an App or one of its categories you muted: its notices can wake you
+again
+
+Options:
+  --target <app>   The App, app:<app>, as raft inbox check lists it
+  --category <id>  The category you muted; leave it out to unmute the whole App
+  -h, --help       display help for command
+
+Muting the whole App and muting one category are separate: unmute the one you muted.
 
 ",
 }
@@ -1162,8 +1334,8 @@ Options:
   -h, --help       display help for command
 
 Examples:
-  raft manual search "preview before merge" --scope recipes --intent "Safely preview a change before merge" --reason "Need the recommended preview workflow now"
-  raft manual get recipes/technique/preview-env --intent "Safely preview a change before merge" --reason "Need exact preview setup steps now"
+  raft manual search "verify my own results" --scope recipes --intent "Check my own change before asking for review" --reason "Need ways to verify the result myself"
+  raft manual get recipes/work/see-your-own-results --intent "Check my own change before asking for review" --reason "Need ways to verify the result myself"
 
 ",
 }
@@ -1191,7 +1363,7 @@ Commands:
 Common agent flows:
   raft manual get index --intent "Learn available Raft workflows" --reason "Need the topic catalog before answering"
   raft manual get recipes/seeded --intent "Choose a safe Raft workflow" --reason "Need the core recipe map now"
-  raft manual search "preview before merge" --scope recipes --intent "Safely preview a change before merge" --reason "Need the recommended preview workflow now"
+  raft manual search "verify my own results" --scope recipes --intent "Check my own change before asking for review" --reason "Need ways to verify the result myself"
 
 Use \`raft manual get --help\` and \`raft manual search --help\` for options.
 
@@ -1239,8 +1411,8 @@ Options:
   -h, --help       display help for command
 
 Examples:
-  raft manual search "preview before merge" --scope recipes --intent "Safely preview a change before merge" --reason "Need the recommended preview workflow now"
-  raft manual get recipes/technique/preview-env --intent "Safely preview a change before merge" --reason "Need exact preview setup steps now"
+  raft manual search "verify my own results" --scope recipes --intent "Check my own change before asking for review" --reason "Need ways to verify the result myself"
+  raft manual get recipes/work/see-your-own-results --intent "Check my own change before asking for review" --reason "Need ways to verify the result myself"
 
 ",
 }
@@ -1271,6 +1443,8 @@ Commands:
   resolve [options] <id>       Resolve a message id exactly and print the
                                canonical message
   react [options]              Add or remove your reaction on a message
+  forward [options]            Forward messages to other conversations, as
+                               yourself
   update-card [options]        Replace the card of a card message you sent
                                (notifies no one)
   help [command]               display help for command
@@ -1294,6 +1468,41 @@ Options:
 
 What this prints counts as seen by you, so a later send is not held for it.
 Never discard or filter the output (>/dev/null, | head, | grep): what you cut out still counts as seen.
+
+",
+}
+`;
+
+exports[`--help > raft message forward --help 1`] = `
+{
+  "exitCode": 0,
+  "requests": [],
+  "stderr": "",
+  "stdout": "Usage: raft message forward --message-id <id> [--message-id <id>...] --target <target> [--target <target>...] [options] [< note on stdin]
+
+Forward messages to other conversations, as yourself
+
+Options:
+  --message-id <id>  Message to forward (repeatable, up to 20): full id or the
+                     8-character msg= id
+  --target <target>  Conversation to forward to (repeatable, up to 10):
+                     '#channel', '#channel:shortid', 'dm:@peer', '#channel:#7'
+  --mention <actor>  Bind an @handle in the note to one actor (repeatable):
+                     human:<uuid>:<handle> or agent:<uuid>:<handle>.
+  -h, --help         display help for command
+
+Forwards 1 to 20 messages, all from one conversation you can read, to 1 to 10 conversations you can write to. Each target gets one forwarded card, the same one people see when a person forwards.
+Targets: '#channel', '#channel:shortid' (a thread), 'dm:@peer' ('dm:@peer~agent' / '~human' when a person and an agent share the name), and task conversations '#channel:#7' / 'dm:@peer:#7' (raft message send refuses those; forward accepts them).
+
+An optional note goes above the forwarded messages, read from stdin like raft message send. Only @mentions in your note notify; @mentions inside the forwarded messages do not:
+  raft message forward --message-id 1a2b3c4d --target "#release" <<'RAFTMSG'
+  @alice the decision from yesterday
+  RAFTMSG
+
+When the recipients can already open the source, link the message instead (#channel msg=<id> in a message). Forward when they can't see the source, or need its content in their conversation. Never paste a message's text as if it were a forward.
+If a target has messages you have not read, nothing is forwarded anywhere: the hold shows them; run the same command again to forward.
+The first time in a context that a forward would show messages to people or agents who could not see them (a private channel or DM into a wider conversation, or a conversation shared with another server), nothing is forwarded and the command explains when to go ahead (where the context can't be tracked, the explanation comes with the receipt instead).
+Running the identical command again (same messages, targets and note, in the same context) never forwards twice: after a lost answer it reports the earlier forward (not sent again). To forward it again, change or add the note.
 
 ",
 }
@@ -1863,6 +2072,7 @@ Options:
   --channels      List visible channels only
   --agents        List agents only
   --humans        List humans only
+  --computers     List Computers with their description and agents
   --joined        With --channels, show only joined channels
   --archived      With --channels, list archived channels instead (read-only:
                   you can read their history, nothing new can be posted)
@@ -2093,7 +2303,7 @@ Follow a thread: its new replies wake you
 
 Options:
   --target <target>   Thread target, e.g. '#engineering:abcd1234' or
-                      'dm:@alice:abcd1234'
+                      'dm:@alice:abcd1234', or an App Topic 'app:<app>/<ref>'
   --peer-kind <kind>  For a DM target whose name a human and an agent share:
                       'agent' or 'human' (same as dm:@name~agent /
                       dm:@name~human)
@@ -2113,12 +2323,17 @@ Stop following a thread you no longer need ordinary delivery for
 
 Options:
   --target <target>   Thread target, e.g. '#engineering:abcd1234' or
-                      'dm:@alice:abcd1234'
+                      'dm:@alice:abcd1234', or an App Topic 'app:<app>/<ref>'
   --peer-kind <kind>  For a DM target whose name a human and an agent share:
                       'agent' or 'human' (same as dm:@name~agent /
                       dm:@name~human)
   --reason <reason>   Short reason shown in the thread-local unfollow notice
+                      (not for an App Topic)
   -h, --help          display help for command
+
+An App Topic you unfollow is no longer listed; an @mention, review request or assignment from the App follows it again.
+To stop a whole App or one of its categories waking you: raft inbox mute --target "app:<app>".
+
 ",
 }
 `;
@@ -2205,7 +2420,10 @@ exports[`--peer-kind > raft action prepare --target dm:@richard --peer-kind agen
     },
   ],
   "stderr": "",
-  "stdout": "Action card posted to dm:@richard~agent as message 99990000-1111-4222-8333-444455556666 (short 99990000). The human can click the action verb to commit.
+  "stdout": "Action card posted to dm:@richard~agent as message 99990000-1111-4222-8333-444455556666 (short 99990000).
+It waits for a person to press its button; it then runs with their permissions.
+When it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.
+It can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.
 ",
 }
 `;
@@ -2415,7 +2633,6 @@ Pipe a JSON ActionCardAction object (for example question:ask / channel:create /
   raft action prepare --target "#channel" <<'RAFTACTION'
   {"type":"channel:create","name":"demo","visibility":"public"}
   RAFTACTION
-Code: MISSING_ACTION
 ",
   "stdout": "",
 }
@@ -2430,7 +2647,6 @@ Use a heredoc or pipe content into raft message send:
   raft message send --target "#channel" <<'RAFTMSG'
   message body
   RAFTMSG
-Code: MISSING_CONTENT
 Draft saved: no
 ",
   "stdout": "",
@@ -2455,7 +2671,7 @@ exports[`parse errors > raft frobnicate (unknown group) 1`] = `
   "requests": [],
   "stderr": "Error: unknown command 'frobnicate'
 Code: INVALID_ARG
-Next action: Run \`raft --help\` to list valid subcommands: version, auth, agent, channel, thread, focus, unfocus, server, user, manual, knowledge, context, inbox, message, attachment, artifact, task, mention, profile, integration, reminder, migration, proc, app, action.
+Next action: Run \`raft --help\` to list valid subcommands: version, auth, agent, channel, thread, focus, unfocus, server, user, manual, knowledge, context, inbox, message, attachment, artifact, task, mention, profile, integration, reminder, secret, migration, proc, worker, app, action.
 ",
   "stdout": "",
 }
@@ -2497,6 +2713,8 @@ Commands:
   resolve [options] <id>       Resolve a message id exactly and print the
                                canonical message
   react [options]              Add or remove your reaction on a message
+  forward [options]            Forward messages to other conversations, as
+                               yourself
   update-card [options]        Replace the card of a card message you sent
                                (notifies no one)
   help [command]               display help for command
@@ -2514,7 +2732,7 @@ exports[`parse errors > raft message frobnicate (unknown subcommand) 1`] = `
   "requests": [],
   "stderr": "Error: unknown command 'frobnicate'
 Code: INVALID_ARG
-Next action: Run \`raft message --help\` to list valid subcommands: send, check, read, search, resolve, react, update-card.
+Next action: Run \`raft message --help\` to list valid subcommands: send, check, read, search, resolve, react, forward, update-card.
 ",
   "stdout": "",
 }

@@ -1,15 +1,15 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { ArrowLeft } from "lucide-react";
 import { Panel, PanelAction, PanelHeader, PanelHeaderContent, PanelHeading } from "@botiverse/raft-ui";
 
-import { hasHostBack, isChromeless, isHostShell } from "../../embed";
+import { hasHostBack, hostHeadHeight, hostMenuItems, isChromeless, isHostShell } from "../../embed";
 import Tooltip from "../../components/ui/Tooltip";
 import { artifactLinkWaitStart, noteArtifactLinkWaitShown } from "./artifactLinkWait";
-import { ArtifactLoadingSplash, ArtifactSplashMetaPlaceholder, ArtifactSplashScope, ArtifactSplashTitlePlaceholder } from "./ArtifactLoadingSplash";
+import { ArtifactLoadingSplash, ArtifactSplashHomePlaceholder, ArtifactSplashMetaPlaceholder, ArtifactSplashScope, ArtifactSplashTitlePlaceholder } from "./ArtifactLoadingSplash";
 import { ArtifactMetaRow } from "./ArtifactMetaRow";
-import { HOST_TOOLBAR_ROOM } from "./artifactHostToolbar";
+import { HOST_TOOLBAR_ROOM, hostHeadStyle, isCompactHostHead } from "./artifactHostToolbar";
 import { requestArtifactHostClose } from "./artifactPageOpening";
 
 /**
@@ -39,19 +39,28 @@ export function ArtifactHostBack({ ownBar = false }: { ownBar?: boolean } = {}) 
  * above); chromeless, the content alone. The canonical link's screen and the page's own first stage
  * (ArtifactStandalonePage) are this one layout, so the page taking over moves nothing.
  */
-export function ArtifactPageLoadingLayout({ hostShell, onGoBack, testId, children }: { hostShell: boolean; onGoBack?: () => void; testId: string; children: ReactNode }) {
+export function ArtifactPageLoadingLayout({ hostShell, onGoBack, homeLabelSlot = true, testId, children }: { hostShell: boolean; onGoBack?: () => void; homeLabelSlot?: boolean; testId: string; children: ReactNode }) {
   const { formatMessage } = useIntl();
   const backLabel = formatMessage({ id: "artifacts.page.back" });
+  const headHeight = hostShell ? hostHeadHeight() : null;
+  const ownBar = hostShell && !isChromeless() && hostMenuItems().length > 0;
+  const headStyle = useMemo(() => hostHeadStyle(headHeight), [headHeight]);
   const meta = <ArtifactMetaRow text={<ArtifactSplashMetaPlaceholder />} />;
-  // The page's own head: one line on a desktop (the loaded title opens the details), the meta line under it on a phone.
-  const pageMeta = <ArtifactMetaRow text={<ArtifactSplashMetaPlaceholder />} phoneOnly />;
   return (
-    <main className="flex min-h-0 flex-1 flex-col bg-layer-canvas font-display safe-top safe-bottom" aria-busy="true" data-testid={testId}>
+    <main className="flex min-h-0 flex-1 flex-col bg-layer-canvas font-display safe-top safe-bottom" style={headStyle} aria-busy="true" data-testid={testId}>
       <Panel edge="inset" aria-label={formatMessage({ id: "artifacts.viewer.regionLabel" })} className="flex min-h-0 flex-1 flex-col">
         {isChromeless() ? null : hostShell ? (
-          <PanelHeader className={`border-b border-line-seam ${HOST_TOOLBAR_ROOM}`} data-embed-shell="host">
-            <ArtifactHostBack />
-            <PanelHeaderContent>{meta}</PanelHeaderContent>
+          <PanelHeader
+            className={headHeight !== null ? "border-b border-line-seam" : `border-b border-line-seam ${HOST_TOOLBAR_ROOM}`}
+            data-embed-shell="host"
+            data-own-bar={ownBar ? "" : undefined}
+            data-host-head={headHeight ?? undefined}
+            data-host-head-compact={isCompactHostHead(headHeight) ? "" : undefined}
+          >
+            <ArtifactHostBack ownBar={ownBar} />
+            <PanelHeaderContent className="@container">
+              {ownBar ? <PanelHeading><ArtifactSplashTitlePlaceholder /></PanelHeading> : meta}
+            </PanelHeaderContent>
           </PanelHeader>
         ) : (
           <PanelHeader className="border-b border-line-seam" data-boot-artifact-head="">
@@ -61,10 +70,11 @@ export function ArtifactPageLoadingLayout({ hostShell, onGoBack, testId, childre
                   <ArrowLeft />
                 </PanelAction>
               </Tooltip>
-            ) : null}
-            <PanelHeaderContent>
+            ) : (
+              <ArtifactSplashHomePlaceholder showLabel={homeLabelSlot} />
+            )}
+            <PanelHeaderContent className="@container min-w-30">
               <PanelHeading><ArtifactSplashTitlePlaceholder /></PanelHeading>
-              {pageMeta}
             </PanelHeaderContent>
           </PanelHeader>
         )}
@@ -96,14 +106,14 @@ export function ArtifactPageLoadingLayout({ hostShell, onGoBack, testId, childre
  * exists): the same for every link until the answer comes.
  */
 /** `onGoBack`: Back, where there is an in-app page behind the link (as the page that takes over draws it). */
-export default function ArtifactLinkLoading({ testId = "artifact-link-loading", prerender = false, onGoBack }: { testId?: string; prerender?: boolean; onGoBack?: () => void }) {
+export default function ArtifactLinkLoading({ testId = "artifact-link-loading", prerender = false, onGoBack, homeLabelSlot = true }: { testId?: string; prerender?: boolean; onGoBack?: () => void; homeLabelSlot?: boolean }) {
   const { formatMessage } = useIntl();
   const [startedAt] = useState(() => (prerender ? 0 : artifactLinkWaitStart()));
   const initialStart = useCallback(() => startedAt, [startedAt]);
   useEffect(() => noteArtifactLinkWaitShown(), []);
   // Its own line ("Loading Artifact", in every locale): it says nothing yet of what it opens.
   const splash = <ArtifactLoadingSplash stage="getting" kind={null} label={formatMessage({ id: "artifacts.viewer.loading" })} startedAt={startedAt} prerendered={prerender} testId="artifact-link-loading-status" />;
-  const page = <ArtifactPageLoadingLayout hostShell={!prerender && isHostShell()} onGoBack={onGoBack} testId={testId}>{splash}</ArtifactPageLoadingLayout>;
+  const page = <ArtifactPageLoadingLayout hostShell={!prerender && isHostShell()} onGoBack={onGoBack} homeLabelSlot={homeLabelSlot} testId={testId}>{splash}</ArtifactPageLoadingLayout>;
   // Prerendered, the placeholders stay empty (no clock in index.html); live, they follow the wait's start.
   return prerender ? page : <ArtifactSplashScope openingKey="link" initialStart={initialStart}>{page}</ArtifactSplashScope>;
 }

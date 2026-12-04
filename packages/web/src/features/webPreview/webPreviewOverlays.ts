@@ -1,13 +1,16 @@
 import { useCallback, useSyncExternalStore } from "react";
 import type { RefObject } from "react";
 
+import { overlayCovers } from "./webPreviewOverlayDom";
+
+export { OVERLAY_PORTAL_SELECTOR, overlayCovers } from "./webPreviewOverlayDom";
+
 /**
- * The overlay rule of the desktop web preview view
- * (desktop_web_preview_view_v0): the shell's native view always draws above
- * the page, so a raft-ui popover, menu, select, tooltip, preview card,
- * dialog, drawer, lightbox or toast that overlaps the panel's placeholder
- * would be hidden under it. While one does, the panel hides the view and
- * shows a still of the page in its place, then shows the view again.
+ * The overlay rule of the desktop web preview view: the shell's native view
+ * always draws above the page, so a raft-ui popover, menu, select, tooltip,
+ * preview card, dialog, drawer, lightbox or toast that overlaps the panel's
+ * placeholder would be hidden under it. While one does, the panel hides the
+ * view and shows a still of the page in its place, then shows the view again.
  *
  * How it is found: raft-ui marks the portal container of every overlay with
  * `data-raft-ui-overlay` (its isInsideOverlay contract). An overlay counts
@@ -18,35 +21,8 @@ import type { RefObject } from "react";
  * (a popup is positioned after it mounts). Overlays not drawn by raft-ui
  * (an app's own createPortal) are not seen.
  */
-export const OVERLAY_PORTAL_SELECTOR = "[data-raft-ui-overlay]";
-const OPEN_SURFACE_SELECTOR = "[data-open], [data-ending-style], [data-slot='toast']";
 /** The second look, after the overlay's positioner has placed it. */
 const SETTLE_RECHECK_MS = 120;
-
-interface Box {
-  left: number;
-  top: number;
-  right: number;
-  bottom: number;
-}
-
-function intersects(a: Box, b: Box): boolean {
-  return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
-}
-
-/** Whether an open raft-ui overlay's surface overlaps `target` (an overlay containing `target` itself does not count). */
-export function overlayCovers(target: Element, doc: Document = target.ownerDocument): boolean {
-  const box = target.getBoundingClientRect();
-  if (box.width <= 0 || box.height <= 0) return false;
-  for (const portal of doc.querySelectorAll(OVERLAY_PORTAL_SELECTOR)) {
-    if (portal.contains(target)) continue;
-    for (const surface of portal.querySelectorAll(OPEN_SURFACE_SELECTOR)) {
-      const rect = surface.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0 && intersects(rect, box)) return true;
-    }
-  }
-  return false;
-}
 
 /**
  * Whether an open raft-ui overlay overlaps the element in `ref` (re-checked
@@ -74,12 +50,14 @@ export function useOverlayCovers(ref: RefObject<Element | null>): boolean {
       attributes: true,
       attributeFilter: ["data-open", "data-ending-style", "data-raft-ui-overlay"],
     });
+    // On first render ref.current was null so read() returned false; check right after mount if already covered.
+    if (ref.current && overlayCovers(ref.current)) onChange();
     return () => {
       observer.disconnect();
       if (frame) cancelAnimationFrame(frame);
       clearTimeout(settle);
     };
-  }, []);
+  }, [ref]);
   const read = useCallback(() => (ref.current ? overlayCovers(ref.current) : false), [ref]);
   return useSyncExternalStore(subscribe, read, () => false);
 }

@@ -39,9 +39,8 @@ import {
 import {
 } from "../services/inboxNotificationService";
 import { mintAgentCredential } from "../services/agentCredentialService";
-import { createServer, installFakeIo, recordTestInboxFact, seedThreadFixture, headers, seedUser, fetchInboxAll } from "./channels.api.fixtures";
-import { emitJointLimitStateChange } from "./channels";
-import { onJointLimitStateChanged, reconcileJointsForServer } from "../services/jointChannelLimitService";
+import { createServer, installFakeIo, recordTestInboxFact, seedThreadFixture, headers, seedUser, fetchInboxAll, fetchWithRetiredJointEntry } from "./channels.api.fixtures";
+import { waitForRequestSpans } from "../test/handlerTraceEvents";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -65,7 +64,7 @@ test("GET /api/channels/:id/threads scopes joint summaries before local projecti
   const hostToken = await tokenForHuman(hostOwner.email);
   const targetToken = await tokenForHuman(targetOwner.email);
 
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -132,10 +131,10 @@ test("GET /api/channels/:id/threads scopes joint summaries before local projecti
   );
   assert.equal(scopedBody[parentTwo.id], undefined);
 
-  const span = sink.getAllSpans().find((candidate) =>
+  const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
     candidate.name === "server.http.request"
     && candidate.attrs?.route_pattern === "/api/channels/:id/threads",
-  );
+  ));
   assert.ok(span, "expected GET /api/channels/:id/threads root span");
   const dbEvents = span.events.filter((event) => event.name === "db.query.finished");
   const dbEventByQuery = new Map(dbEvents.map((event) => [event.attrs?.query_name, event]));
@@ -720,7 +719,7 @@ test("joint channels are listed and fetched only for explicit members", async ({
   const joinedToken = await tokenForHuman(joined.email);
   const nonMemberToken = await tokenForHuman(nonMember.email);
 
-  const joinedList = await fetch(`${app.baseUrl}/api/channels`, {
+  const joinedList = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     headers: headers(joinedToken, server.id),
   });
   assert.equal(joinedList.status, 200);
@@ -730,7 +729,7 @@ test("joint channels are listed and fetched only for explicit members", async ({
     "joined members should see the joint channel projection",
   );
 
-  const nonMemberList = await fetch(`${app.baseUrl}/api/channels`, {
+  const nonMemberList = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     headers: headers(nonMemberToken, server.id),
   });
   assert.equal(nonMemberList.status, 200);
@@ -812,7 +811,7 @@ test("joint channel create uses directed person invites and target invitee accep
   };
   let createRes: Response;
   try {
-    createRes = await fetch(`${app.baseUrl}/api/channels`, {
+    createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
       method: "POST",
       headers: headers(hostToken, hostServer.id),
       body: JSON.stringify({
@@ -897,24 +896,6 @@ test("joint channel create uses directed person invites and target invitee accep
   assert.equal(inviteRow.fromServerId, hostServer.id);
   assert.equal(inviteRow.toServerId, targetServer.id);
   assert.equal(inviteRow.invitedUserId, targetOwner.id);
-
-  const resendEmailLogs: string[] = [];
-  console.log = (...args: unknown[]) => {
-    resendEmailLogs.push(args.map(String).join(" "));
-  };
-  let resendRes: Response;
-  try {
-    resendRes = await fetch(`${app.baseUrl}/api/channels/${hostProjection.id}/joint-invite/resend`, {
-      method: "POST",
-      headers: headers(hostToken, hostServer.id),
-    });
-  } finally {
-    console.log = originalConsoleLog;
-  }
-  assert.equal(resendRes.status, 200);
-  assert.deepEqual(await resendRes.json(), { ok: true, resentCount: 2 });
-  assert.ok(resendEmailLogs.some((log) => log.includes(`To: ${targetOwner.email}`)), "resend should email the first pending invitee");
-  assert.ok(resendEmailLogs.some((log) => log.includes(`To: ${targetSecondAdmin.email}`)), "resend should email every pending directed invitee");
 
   const targetMemberInvites = await fetch(`${app.baseUrl}/api/channels/joint-invites`, {
     headers: headers(targetMemberToken, targetServer.id),
@@ -1005,7 +986,7 @@ test("joint channel create uses directed person invites and target invitee accep
   const secondAcceptBody = await secondAcceptRes.json() as { id: string; joined?: boolean };
   assert.equal(secondAcceptBody.id, targetProjection.id, "second invitee should join the existing target projection");
   assert.equal(secondAcceptBody.joined, true);
-  const secondAdminList = await fetch(`${app.baseUrl}/api/channels`, {
+  const secondAdminList = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     headers: headers(targetSecondAdminToken, targetServer.id),
   });
   assert.equal(secondAdminList.status, 200);
@@ -1024,7 +1005,7 @@ test("joint channel create uses directed person invites and target invitee accep
   assert.equal(targetResolved?.role, "participant");
   await addHuman(targetProjection.id, hostOwner.id);
 
-  const targetMemberList = await fetch(`${app.baseUrl}/api/channels`, {
+  const targetMemberList = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     headers: headers(targetMemberToken, targetServer.id),
   });
   assert.equal(targetMemberList.status, 200);
@@ -1398,7 +1379,7 @@ test("joint create connects directly without email when the inviter administers 
   const adminToken = await tokenForHuman(admin.email);
 
   const events = installFakeIo(app.app);
-  const { result: createRes, emailLogs } = await captureInviteEmails(() => fetch(`${app.baseUrl}/api/channels`, {
+  const { result: createRes, emailLogs } = await captureInviteEmails(() => fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(adminToken, hostServer.id),
     body: JSON.stringify({
@@ -1435,10 +1416,6 @@ test("joint create connects directly without email when the inviter administers 
     .where(and(eq(jointChannelServers.jointChannelId, invite!.jointChannelId), eq(jointChannelServers.serverId, targetServer.id)));
   assert.equal(targetProjection?.status, "active");
   assert.ok(await isChannelHuman(targetProjection!.localChannelId, admin.id), "the admin joins the target projection");
-  assert.ok(
-    events.some((event) => event.room === `user:${admin.id}:server:${targetServer.id}` && event.event === "channel:updated"),
-    "the target projection reaches the admin's sockets on the target server",
-  );
 
   const pending = await fetch(`${app.baseUrl}/api/channels/joint-invites`, { headers: headers(adminToken, targetServer.id) });
   assert.deepEqual((await pending.json() as { invites: unknown[] }).invites, []);
@@ -1451,7 +1428,7 @@ test("a joint thread reply reaches a two-server follower once per server room, e
   const targetServer = await createServer("Joint Thread Two Server Target", "joint-thread-two-server-target", admin.id);
   const adminToken = await tokenForHuman(admin.email);
 
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(adminToken, hostServer.id),
     body: JSON.stringify({
@@ -1526,7 +1503,7 @@ test("joint same-admin is opt-in, inviter-only and re-checks target authority", 
   const adminToken = await tokenForHuman(admin.email);
 
   // Without the confirmation flag a self-invite keeps the email flow.
-  const { result: unconfirmedRes, emailLogs: unconfirmedEmails } = await captureInviteEmails(() => fetch(`${app.baseUrl}/api/channels`, {
+  const { result: unconfirmedRes, emailLogs: unconfirmedEmails } = await captureInviteEmails(() => fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(adminToken, hostServer.id),
     body: JSON.stringify({ name: "same-admin-unconfirmed", visibility: "joint", targetServerSlug: adminTarget.slug, invitedPeople: [admin.email] }),
@@ -1537,7 +1514,7 @@ test("joint same-admin is opt-in, inviter-only and re-checks target authority", 
   assert.equal(unconfirmed.jointInvite.status, "pending");
 
   // The flag never applies to someone else: they are emailed as before.
-  const { result: otherRes, emailLogs: otherEmails } = await captureInviteEmails(() => fetch(`${app.baseUrl}/api/channels`, {
+  const { result: otherRes, emailLogs: otherEmails } = await captureInviteEmails(() => fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(adminToken, hostServer.id),
     body: JSON.stringify({
@@ -1552,7 +1529,7 @@ test("joint same-admin is opt-in, inviter-only and re-checks target authority", 
   assert.equal(other.jointInvite.status, "pending");
 
   // The flag does not grant authority: a plain member of the target is rejected.
-  const { result: memberRes, emailLogs: memberEmails } = await captureInviteEmails(() => fetch(`${app.baseUrl}/api/channels`, {
+  const { result: memberRes, emailLogs: memberEmails } = await captureInviteEmails(() => fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(adminToken, hostServer.id),
     body: JSON.stringify({
@@ -1585,7 +1562,7 @@ test("joint server invite connects directly when the inviter administers the new
   await addMember(thirdServer.id, admin.id, "admin");
   const adminToken = await tokenForHuman(admin.email);
 
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(adminToken, hostServer.id),
     body: JSON.stringify({ name: "same-admin-invite-room", visibility: "joint", targetServerSlug: peerServer.slug, invitedPeople: [peer.email] }),
@@ -1593,7 +1570,7 @@ test("joint server invite connects directly when the inviter administers the new
   assert.equal(createRes.status, 200);
   const hostProjection = await createRes.json() as { id: string };
 
-  const { result: inviteRes, emailLogs } = await captureInviteEmails(() => fetch(`${app.baseUrl}/api/channels/${hostProjection.id}/joint-invites`, {
+  const { result: inviteRes, emailLogs } = await captureInviteEmails(() => fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels/${hostProjection.id}/joint-invites`, {
     method: "POST",
     headers: headers(adminToken, hostServer.id),
     body: JSON.stringify({ targetServerSlug: thirdServer.slug, invitedPeople: [`@${admin.name}`], sameAdmin: true }),
@@ -1620,7 +1597,7 @@ test("joint channel create can invite multiple target servers in the initial req
   const thirdServer = await createServer("Joint Create Multi Third", "joint-create-multi-third", thirdOwner.id);
   const hostToken = await tokenForHuman(hostOwner.email);
 
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -1660,7 +1637,7 @@ test("joint channel create rejects more than thirty total servers", async ({ app
 
   // Contract v0.3 §18.6: 30 servers including the host, so 30 invite targets
   // is one too many. Parsing rejects before any target is resolved.
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -1685,7 +1662,7 @@ test("joint channel create rejects oversized directed invitee arrays", async ({ 
   const targetServer = await createServer("Joint Create Invitee Cap Target", "joint-create-invitee-cap-target", targetOwner.id);
   const hostToken = await tokenForHuman(hostOwner.email);
 
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -2155,7 +2132,7 @@ test("joint channel threads use per-server local thread projections over canonic
     const targetToken = await tokenForHuman(targetOwner.email);
     const targetMemberToken = await tokenForHuman(targetMember.email);
 
-    const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+    const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
       method: "POST",
       headers: headers(hostToken, hostServer.id),
       body: JSON.stringify({
@@ -2878,7 +2855,7 @@ test("joint channel peer-side top-level sends use the sender projection authorit
   const hostToken = await tokenForHuman(hostOwner.email);
   const targetToken = await tokenForHuman(targetOwner.email);
 
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -2998,7 +2975,7 @@ test("late joint invite accept backfills existing local thread projections for t
   const hostToken = await tokenForHuman(hostOwner.email);
   const targetToken = await tokenForHuman(targetOwner.email);
 
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -3123,7 +3100,7 @@ test("joint channel invites can add a third active server to the shared canonica
   const targetToken = await tokenForHuman(targetOwner.email);
   const thirdToken = await tokenForHuman(thirdOwner.email);
 
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -3143,7 +3120,7 @@ test("joint channel invites can add a third active server to the shared canonica
   assert.equal(acceptTargetRes.status, 200);
   const targetProjection = await acceptTargetRes.json() as { id: string };
 
-  const oversizedInviteesRes = await fetch(`${app.baseUrl}/api/channels/${targetProjection.id}/joint-invites`, {
+  const oversizedInviteesRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels/${targetProjection.id}/joint-invites`, {
     method: "POST",
     headers: headers(targetToken, targetServer.id),
     body: JSON.stringify({
@@ -3156,7 +3133,7 @@ test("joint channel invites can add a third active server to the shared canonica
   assert.match(oversizedInviteesBody.error, /maximum of 20 invited people/);
 
   // Only the host invites servers (computed joint membership).
-  const inviteThirdRes = await fetch(`${app.baseUrl}/api/channels/${hostProjection.id}/joint-invites`, {
+  const inviteThirdRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels/${hostProjection.id}/joint-invites`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -3249,7 +3226,7 @@ test("joint channel invites can add a third active server to the shared canonica
     );
   }
 
-  const inviteFourthRes = await fetch(`${app.baseUrl}/api/channels/${hostProjection.id}/joint-invites`, {
+  const inviteFourthRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels/${hostProjection.id}/joint-invites`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -3287,7 +3264,7 @@ test("joint channel create requires an invite server slug", async ({ app }) => {
   const server = await createServer("Joint Required Host", "joint-required-host", owner.id);
   const token = await tokenForHuman(owner.email);
 
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(token, server.id),
     body: JSON.stringify({
@@ -3308,7 +3285,7 @@ test("joint channel create requires at least one invited person", async ({ app }
   const targetServer = await createServer("Joint Required Person Target", "joint-required-person-target", targetOwner.id);
   const hostToken = await tokenForHuman(hostOwner.email);
 
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -3331,7 +3308,7 @@ test("joint channel create rejects missing target invitees before writing joint 
   const targetServer = await createServer("Joint Missing Invitee Target", "joint-missing-invitee-target", targetOwner.id);
   const hostToken = await tokenForHuman(hostOwner.email);
 
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -3383,7 +3360,7 @@ test("joint channel invitee errors carry the invitee itself, independent of the 
   // "dupe@slock.test" and the failure lands at index 1 of the deduped list —
   // index 2 of what the client submitted. `invitee` names the rejected person
   // regardless, which is why clients must read it instead of the index.
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -3412,7 +3389,7 @@ test("joint channel create only allows target server admins as invited people", 
   await addMember(targetServer.id, targetMember.id);
   const hostToken = await tokenForHuman(hostOwner.email);
 
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -3432,7 +3409,7 @@ test("joint channel create only allows target server admins as invited people", 
 
   // A member and an unknown address get the same answer, so an inviter on
   // another server cannot tell whether an email belongs to the target's members.
-  const unknownRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const unknownRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -3473,7 +3450,7 @@ test("joint channel create rejects invalid target servers with a stable code", a
   const hostServer = await createServer("Joint Invalid Target Host", "joint-invalid-target-host", hostOwner.id);
   const hostToken = await tokenForHuman(hostOwner.email);
 
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -3502,7 +3479,7 @@ test("joint channel create permanently allows one Free channel and Pro channels 
     await getDb().update(serversTable).set({ plan: "free" }).where(eq(serversTable.id, hostServer.id));
     const hostToken = await tokenForHuman(hostOwner.email);
 
-    const trialAllowedRes = await fetch(`${app.baseUrl}/api/channels`, {
+    const trialAllowedRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
       method: "POST",
       headers: headers(hostToken, hostServer.id),
       body: JSON.stringify({
@@ -3516,7 +3493,7 @@ test("joint channel create permanently allows one Free channel and Pro channels 
 
     await getDb().update(serversTable).set({ plan: "pro" }).where(eq(serversTable.id, hostServer.id));
 
-    const allowedRes = await fetch(`${app.baseUrl}/api/channels`, {
+    const allowedRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
       method: "POST",
       headers: headers(hostToken, hostServer.id),
       body: JSON.stringify({
@@ -3533,7 +3510,7 @@ test("joint channel create permanently allows one Free channel and Pro channels 
 });
 
 
-test("a Free host whose joint another server joined gets a stable 403 on accept, invite and create, naming the joint", async () => {
+test("a Free host whose joint another server joined: an accept, also of a joint created after, is refused by the external channel rule (409 free_external_limit, host side)", async () => {
   const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true, clock: { now: () => new Date("2040-01-01T00:00:00Z") } });
   try {
     const hostOwner = await seedUser("joint-free-host@slock.test", "joint-free-host");
@@ -3544,7 +3521,7 @@ test("a Free host whose joint another server joined gets a stable 403 on accept,
     const yServer = await createServer("Joint Free Y", "joint-free-y", yOwner.id);
     await getDb().update(serversTable).set({ plan: "free" }).where(eq(serversTable.id, hostServer.id));
     const hostToken = await tokenForHuman(hostOwner.email);
-    const create = (name: string, target: { slug: string }, invitee: string) => fetch(`${app.baseUrl}/api/channels`, {
+    const create = (name: string, target: { slug: string }, invitee: string) => fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
       method: "POST",
       headers: headers(hostToken, hostServer.id),
       body: JSON.stringify({ name, visibility: "joint", targetServerSlug: target.slug, invitedPeople: [invitee] }),
@@ -3565,90 +3542,25 @@ test("a Free host whose joint another server joined gets a stable 403 on accept,
     assert.equal((await acceptAs(a.jointInvite.id, await tokenForHuman(xOwner.email), xServer.id)).status, 200);
 
     const acceptB = await acceptAs(b.jointInvite.id, await tokenForHuman(yOwner.email), yServer.id);
-    assert.equal(acceptB.status, 403);
-    assert.equal((await acceptB.json() as { code?: string }).code, "joint_channel_free_limit_reached");
+    // The host's external channel rule comes before its hosting limit.
+    assert.equal(acceptB.status, 409);
+    const acceptBody = await acceptB.json() as { code?: string; limitSide?: string; limitServerId?: string };
+    assert.deepEqual({ code: acceptBody.code, side: acceptBody.limitSide, server: acceptBody.limitServerId },
+      { code: "free_external_limit", side: "host", server: hostServer.id });
 
-    const inviteFromB = await fetch(`${app.baseUrl}/api/channels/${b.id}/joint-invites`, {
-      method: "POST",
-      headers: headers(hostToken, hostServer.id),
-      body: JSON.stringify({ targetServerSlug: xServer.slug, invitedPeople: [xOwner.email] }),
-    });
-    assert.equal(inviteFromB.status, 403);
-    const inviteBody = await inviteFromB.json() as { code?: string; blockingChannel?: { name: string } };
-    assert.equal(inviteBody.code, "joint_channel_free_limit_reached");
-    assert.deepEqual(inviteBody.blockingChannel, { name: "free-joint-a" });
-
-    const createC = await create("free-joint-c", yServer, yOwner.email);
-    assert.equal(createC.status, 403);
-    const createBody = await createC.json() as { code?: string; blockingChannel?: { name: string } };
-    assert.equal(createBody.code, "joint_channel_free_limit_reached");
-    assert.deepEqual(createBody.blockingChannel, { name: "free-joint-a" });
+    // The Free hosting limit is retired (#wg-rbac:559b3fff): a new joint is
+    // only pending, and its first accept meets the same external channel rule.
+    const createC = await create("free-joint-c", xServer, xOwner.email);
+    assert.equal(createC.status, 200);
+    const c = await createC.json() as { id: string; jointInvite: { id: string } };
+    const acceptC = await acceptAs(c.jointInvite.id, await tokenForHuman(xOwner.email), xServer.id);
+    assert.equal(acceptC.status, 409);
+    assert.equal((await acceptC.json() as { code?: string }).code, "free_external_limit");
   } finally {
     await app.close();
   }
 });
 
-
-test("concurrent invites from two participant servers cannot push a joint past two free servers", async () => {
-  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true, clock: { now: () => new Date("2040-01-01T00:00:00Z") } });
-  try {
-    const hostOwner = await seedUser("joint-race-host@slock.test", "joint-race-host");
-    const paidOwner = await seedUser("joint-race-paid@slock.test", "joint-race-paid");
-    const freeXOwner = await seedUser("joint-race-free-x@slock.test", "joint-race-free-x");
-    const freeYOwner = await seedUser("joint-race-free-y@slock.test", "joint-race-free-y");
-    const hostServer = await createServer("Joint Race Host", "joint-race-host", hostOwner.id);
-    const paidServer = await createServer("Joint Race Paid", "joint-race-paid", paidOwner.id);
-    const freeXServer = await createServer("Joint Race Free X", "joint-race-free-x", freeXOwner.id);
-    const freeYServer = await createServer("Joint Race Free Y", "joint-race-free-y", freeYOwner.id);
-    for (const serverId of [hostServer.id, freeXServer.id, freeYServer.id]) {
-      await getDb().update(serversTable).set({ plan: "free" }).where(eq(serversTable.id, serverId));
-    }
-    await getDb().update(serversTable).set({ plan: "founder" }).where(eq(serversTable.id, paidServer.id));
-    const hostToken = await tokenForHuman(hostOwner.email);
-    const paidToken = await tokenForHuman(paidOwner.email);
-
-    const createRes = await fetch(`${app.baseUrl}/api/channels`, {
-      method: "POST",
-      headers: headers(hostToken, hostServer.id),
-      body: JSON.stringify({
-        name: "joint-race-room",
-        visibility: "joint",
-        targetServerSlug: paidServer.slug,
-        invitedPeople: [paidOwner.email],
-      }),
-    });
-    assert.equal(createRes.status, 200);
-    const hostProjection = await createRes.json() as { id: string; jointInvite: { id: string } };
-    const acceptRes = await fetch(`${app.baseUrl}/api/channels/joint-invites/${hostProjection.jointInvite.id}/accept`, {
-      method: "POST",
-      headers: headers(paidToken, paidServer.id),
-    });
-    assert.equal(acceptRes.status, 200);
-    const paidProjection = await acceptRes.json() as { id: string };
-
-    // One free server (the host) so far. Each invite alone fits; together
-    // they would make three. The parent joint row lock serializes them
-    // (§18.7; only the host invites servers).
-    const responses = await Promise.all([
-      fetch(`${app.baseUrl}/api/channels/${hostProjection.id}/joint-invites`, {
-        method: "POST",
-        headers: headers(hostToken, hostServer.id),
-        body: JSON.stringify({ targetServerSlug: freeXServer.slug, invitedPeople: [freeXOwner.email] }),
-      }),
-      fetch(`${app.baseUrl}/api/channels/${hostProjection.id}/joint-invites`, {
-        method: "POST",
-        headers: headers(hostToken, hostServer.id),
-        body: JSON.stringify({ targetServerSlug: freeYServer.slug, invitedPeople: [freeYOwner.email] }),
-      }),
-    ]);
-    assert.deepEqual(responses.map((response) => response.status).sort(), [200, 403]);
-    const rejected = responses.find((response) => response.status === 403);
-    assert.ok(rejected);
-    assert.equal((await rejected.json() as { code?: string }).code, "joint_free_server_limit");
-  } finally {
-    await app.close();
-  }
-});
 
 
 test("accepting a Pro-hosted Joint Channel does not consume a Free target's permanent host allowance", async () => {
@@ -3665,7 +3577,7 @@ test("accepting a Pro-hosted Joint Channel does not consume a Free target's perm
     const hostToken = await tokenForHuman(hostOwner.email);
     const targetToken = await tokenForHuman(targetOwner.email);
 
-    const allowedRes = await fetch(`${app.baseUrl}/api/channels`, {
+    const allowedRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
       method: "POST",
       headers: headers(hostToken, hostServer.id),
       body: JSON.stringify({
@@ -3691,7 +3603,7 @@ test("accepting a Pro-hosted Joint Channel does not consume a Free target's perm
       { [hostServer.id]: "paid", [targetServer.id]: "free" },
     );
 
-    const targetCreateRes = await fetch(`${app.baseUrl}/api/channels`, {
+    const targetCreateRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
       method: "POST",
       headers: headers(targetToken, targetServer.id),
       body: JSON.stringify({
@@ -3749,7 +3661,7 @@ test("joint projection delivers the addChannelMembers capability to its members"
   await fillJointMembersFromChannelHumans();
 
   const token = await tokenForHuman(owner.email);
-  const response = await fetch(`${app.baseUrl}/api/channels`, { headers: headers(token, server.id) });
+  const response = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, { headers: headers(token, server.id) });
   const raw = await response.text();
   assert.equal(response.status, 200, raw);
   const list = JSON.parse(raw) as Array<Record<string, any>>;
@@ -3777,7 +3689,7 @@ test("joint channel create and invite accept existing server slugs shorter than 
   const hostToken = await tokenForHuman(hostOwner.email);
   const targetToken = await tokenForHuman(targetOwner.email);
 
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -3797,7 +3709,7 @@ test("joint channel create and invite accept existing server slugs shorter than 
   });
   assert.equal(acceptRes.status, 200);
 
-  const inviteRes = await fetch(`${app.baseUrl}/api/channels/${hostProjection.id}/joint-invites`, {
+  const inviteRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels/${hostProjection.id}/joint-invites`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -3833,7 +3745,7 @@ test("every route that changes a joint channel notifies every active participant
   const events = installFakeIo(app.app);
 
   const post = async (path: string, token: string, serverId: string, body?: unknown, method = "POST") => {
-    const res = await fetch(`${app.baseUrl}/api/channels${path}`, {
+    const res = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels${path}`, {
       method,
       headers: headers(token, serverId),
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -3851,10 +3763,11 @@ test("every route that changes a joint channel notifies every active participant
     for (const id of projectionIds) assert.ok(updated.has(id), `${step}: projection ${id} was not sent channel:updated`);
   };
 
+  // Made as the retired create route did (no event of its own).
   const host = await post("", hostToken, hostServer.id, {
     name: "notify-room", visibility: "joint", targetServerSlug: secondServer.slug, invitedPeople: [`@${secondOwner.name}`],
   });
-  notified([host.id], "create");
+  events.splice(0);
 
   const second = await post(`/joint-invites/${host.jointInvite!.id}/accept`, secondToken, secondServer.id);
   notified([host.id, second.id], "accept");
@@ -3862,7 +3775,7 @@ test("every route that changes a joint channel notifies every active participant
   const thirdInvite = await post(`/${host.id}/joint-invites`, hostToken, hostServer.id, {
     targetServerSlug: thirdServer.slug, invitedPeople: [`@${thirdOwner.name}`],
   });
-  notified([host.id, second.id], "invite");
+  events.splice(0);
   const third = await post(`/joint-invites/${thirdInvite.jointInvite!.id}/accept`, thirdToken, thirdServer.id);
   const all = [host.id, second.id, third.id];
   notified(all, "accept third");
@@ -3875,27 +3788,15 @@ test("every route that changes a joint channel notifies every active participant
   await post(`/${host.id}/unarchive`, hostToken, hostServer.id);
   notified(all, "unarchive");
 
-  // Limit change from a background observer (billing sync here; the sweep uses
-  // the same listener). server.ts wires the listener the same way.
-  onJointLimitStateChanged((parentJointId) => emitJointLimitStateChange(app.app.get("io"), parentJointId));
-  try {
-    const fourthInvite = await post(`/${host.id}/joint-invites`, hostToken, hostServer.id, {
-      targetServerSlug: fourthServer.slug, invitedPeople: [`@${fourthOwner.name}`],
-    });
-    const fourth = await post(`/joint-invites/${fourthInvite.jointInvite!.id}/accept`, fourthToken, fourthServer.id);
-    events.splice(0);
-    await getDb().update(serversTable).set({ plan: "free" }).where(eq(serversTable.id, thirdServer.id));
-    await reconcileJointsForServer(thirdServer.id);
-    notified([...all, fourth.id], "going over the limit");
-
-    // Disconnecting the extra free server brings the joint back within the
-    // limit; the servers that stay must hear about it (peng,
-    // #proj-joint-channel:a17703a2 cf2427a8).
-    await post(`/${third.id}/disconnect`, thirdToken, thirdServer.id);
-    notified([host.id, second.id, fourth.id], "disconnect");
-  } finally {
-    onJointLimitStateChanged(null);
-  }
+  // A server disconnecting: the servers that stay must hear about it (peng,
+  // #proj-joint-channel:a17703a2 cf2427a8).
+  const fourthInvite = await post(`/${host.id}/joint-invites`, hostToken, hostServer.id, {
+    targetServerSlug: fourthServer.slug, invitedPeople: [`@${fourthOwner.name}`],
+  });
+  const fourth = await post(`/joint-invites/${fourthInvite.jointInvite!.id}/accept`, fourthToken, fourthServer.id);
+  events.splice(0);
+  await post(`/${third.id}/disconnect`, thirdToken, thirdServer.id);
+  notified([host.id, second.id, fourth.id], "disconnect");
 });
 
 test("GET /api/channels/:id/threads resolves joint thread projections in one read, not one per thread", async ({ app }) => {
@@ -3907,7 +3808,7 @@ test("GET /api/channels/:id/threads resolves joint thread projections in one rea
   const targetServer = await createServer("Joint Batch Target", `joint-batch-target-${tag}`, targetOwner.id);
   const hostToken = await tokenForHuman(hostOwner.email);
   const targetToken = await tokenForHuman(targetOwner.email);
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({ name: `joint-batch-${tag}`, visibility: "joint", targetServerSlug: targetServer.slug, invitedPeople: [`@${targetOwner.name}`] }),
@@ -3967,82 +3868,6 @@ test("GET /api/channels/:id/threads resolves joint thread projections in one rea
   assert.equal(many.lookups, few.lookups, `projection lookups: 2 threads ${few.lookups}, 8 threads ${many.lookups}`);
 });
 
-test("joint invites spend an hourly budget of invited people per person, refused ones included", async ({ app }) => {
-  const suffix = randomUUID().slice(0, 8);
-  const hostOwner = await seedUser(`joint-budget-host-${suffix}@slock.test`, `joint-budget-host-${suffix}`);
-  const targetOwner = await seedUser(`joint-budget-target-${suffix}@slock.test`, `joint-budget-target-${suffix}`);
-  const hostServer = await createServer("Joint Budget Host", `joint-budget-host-${suffix}`, hostOwner.id);
-  const targetServer = await createServer("Joint Budget Target", `joint-budget-target-${suffix}`, targetOwner.id);
-  const hostToken = await tokenForHuman(hostOwner.email);
-  const create = (body: Record<string, unknown>) => fetch(`${app.baseUrl}/api/channels`, {
-    method: "POST",
-    headers: headers(hostToken, hostServer.id),
-    body: JSON.stringify(body),
-  });
-  const people = (count: number, label: string) => Array.from({ length: count }, (_, index) => `${label}-${index}@slock.test`);
-
-  // Trying addresses one batch after another: refusals count too.
-  for (const batch of ["a", "b", "c"]) {
-    const res = await create({ name: `budget-${batch}`, visibility: "joint", targetServerSlug: targetServer.slug, invitedPeople: people(20, batch) });
-    assert.equal(res.status, 400, await res.clone().text());
-    assert.equal((await res.json() as { code: string }).code, "joint_invitee_unavailable");
-  }
-  const spent = await create({ name: "budget-d", visibility: "joint", targetServerSlug: targetServer.slug, invitedPeople: [`@${targetOwner.name}`] });
-  assert.equal(spent.status, 429);
-  assert.ok(Number(spent.headers.get("retry-after")) > 0);
-  const body = await spent.json() as { code: string; retryAfterSeconds: number };
-  assert.equal(body.code, "joint_invite_rate_limited");
-  assert.ok(body.retryAfterSeconds > 0);
-
-  // Inviting a server into an existing joint channel draws on the same budget;
-  // an ordinary channel does not.
-  const ordinary = await create({ name: "budget-ordinary", visibility: "public" });
-  assert.equal(ordinary.status, 200, await ordinary.clone().text());
-  const { id: ordinaryId } = await ordinary.json() as { id: string };
-  const invite = await fetch(`${app.baseUrl}/api/channels/${ordinaryId}/joint-invites`, {
-    method: "POST",
-    headers: headers(hostToken, hostServer.id),
-    body: JSON.stringify({ targetServerSlug: targetServer.slug, invitedPeople: [`@${targetOwner.name}`] }),
-  });
-  assert.equal(invite.status, 429);
-});
-
-test("a joint invite resend spends the same budget, one unit per pending invitee, and a refused resend changes nothing", async ({ app }) => {
-  const suffix = randomUUID().slice(0, 8);
-  const hostOwner = await seedUser(`joint-resend-budget-host-${suffix}@slock.test`, `joint-resend-budget-host-${suffix}`);
-  const targetOwner = await seedUser(`joint-resend-budget-target-${suffix}@slock.test`, `joint-resend-budget-target-${suffix}`);
-  const targetAdmin = await seedUser(`joint-resend-budget-admin-${suffix}@slock.test`, `joint-resend-budget-admin-${suffix}`);
-  const hostServer = await createServer("Joint Resend Budget Host", `joint-resend-host-${suffix}`, hostOwner.id);
-  const targetServer = await createServer("Joint Resend Budget Target", `joint-resend-target-${suffix}`, targetOwner.id);
-  await addMember(targetServer.id, targetAdmin.id, "admin");
-  const hostToken = await tokenForHuman(hostOwner.email);
-  const created = await fetch(`${app.baseUrl}/api/channels`, {
-    method: "POST",
-    headers: headers(hostToken, hostServer.id),
-    body: JSON.stringify({ name: "resend-budget", visibility: "joint", targetServerSlug: targetServer.slug, invitedPeople: [targetOwner.email, `@${targetAdmin.name}`] }),
-  });
-  assert.equal(created.status, 200, await created.clone().text());
-  const { id: channelId } = await created.json() as { id: string };
-  const resend = () => fetch(`${app.baseUrl}/api/channels/${channelId}/joint-invite/resend`, { method: "POST", headers: headers(hostToken, hostServer.id) });
-
-  // 2 invited, 2 resent: 4 of the budget spent; then leave room for one more person only.
-  const ok = await resend();
-  assert.equal(ok.status, 200, await ok.clone().text());
-  assert.deepEqual(await ok.json(), { ok: true, resentCount: 2 });
-  assert.equal((await admitJointInvite(hostOwner.id, JOINT_INVITE_RATE_LIMIT_MAX_PEOPLE - 5)).admitted, true);
-  const before = await getDb().select({ id: jointChannelInvites.id, expiresAt: jointChannelInvites.expiresAt }).from(jointChannelInvites)
-    .where(and(eq(jointChannelInvites.fromServerId, hostServer.id), eq(jointChannelInvites.status, "pending")));
-  assert.equal(before.length, 2);
-
-  const refused = await resend();
-  assert.equal(refused.status, 429, await refused.clone().text());
-  assert.ok(Number(refused.headers.get("retry-after")) > 0);
-  assert.equal((await refused.json() as { code: string }).code, "joint_invite_rate_limited");
-  const after = await getDb().select({ id: jointChannelInvites.id, expiresAt: jointChannelInvites.expiresAt }).from(jointChannelInvites)
-    .where(and(eq(jointChannelInvites.fromServerId, hostServer.id), eq(jointChannelInvites.status, "pending")));
-  assert.deepEqual(after.map((row) => row.expiresAt.getTime()).sort(), before.map((row) => row.expiresAt.getTime()).sort(), "a refused resend does not renew the invites");
-});
-
 test("joint-invites:changed: create, resend, a same-admin connect and accept each ping the invitee's sockets on the invited server once, after commit; a rollback pings nothing", async ({ app }) => {
   const host = await seedUser("joint-ping-host@slock.test", "joint-ping-host");
   const peer = await seedUser("joint-ping-peer@slock.test", "joint-ping-peer");
@@ -4060,7 +3885,7 @@ test("joint-invites:changed: create, resend, a same-admin connect and accept eac
   const take = () => frames.splice(0);
   const ping = (userId: string, serverId: string) => `user:${userId}:server:${serverId} ${JSON.stringify({ serverId })}`;
   try {
-    const created = await fetch(`${app.baseUrl}/api/channels`, {
+    const created = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
       method: "POST",
       headers: headers(hostToken, hostServer.id),
       body: JSON.stringify({ name: "ping-room", visibility: "joint", targetServerSlug: peerServer.slug, invitedPeople: [peer.email] }),
@@ -4069,8 +3894,8 @@ test("joint-invites:changed: create, resend, a same-admin connect and accept eac
     const projection = await created.json() as { id: string; jointInvites: Array<{ id: string }> };
     assert.deepEqual(take(), [ping(peer.id, peerServer.id)], "created: the invitee on the invited server, not the inviter");
 
-    const resent = await fetch(`${app.baseUrl}/api/channels/${projection.id}/joint-invite/resend`, { method: "POST", headers: headers(hostToken, hostServer.id) });
-    assert.equal(resent.status, 200, await resent.clone().text());
+    // A resend (the service; its route is retired) pings too, after commit.
+    await resendPendingJointChannelInvites({ localChannelId: projection.id, fromServerId: hostServer.id, requestedByUserId: host.id });
     assert.deepEqual(take(), [ping(peer.id, peerServer.id)], "resent");
 
     await assert.rejects(getDb().transaction(async () => {
@@ -4080,7 +3905,7 @@ test("joint-invites:changed: create, resend, a same-admin connect and accept eac
     assert.deepEqual(take(), [], "a rolled-back resend pings nothing");
 
     // The invite and its same-admin accept commit apart, in one request: one ping.
-    const sameAdmin = await fetch(`${app.baseUrl}/api/channels/${projection.id}/joint-invites`, {
+    const sameAdmin = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels/${projection.id}/joint-invites`, {
       method: "POST",
       headers: headers(hostToken, hostServer.id),
       body: JSON.stringify({ targetServerSlug: thirdServer.slug, invitedPeople: [`@${host.name}`], sameAdmin: true }),
@@ -4108,7 +3933,7 @@ test("joint-invites:changed: a pending invite's source copy disconnecting pings 
   const secondToken = await tokenForHuman(second.email);
   const thirdToken = await tokenForHuman(third.email);
   const call = async <T,>(path: string, token: string, serverId: string, body?: unknown, method = "POST") => {
-    const res = await fetch(`${app.baseUrl}/api/channels${path}`, { method, headers: headers(token, serverId), ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    const res = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels${path}`, { method, headers: headers(token, serverId), ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
     assert.equal(res.status, 200, await res.clone().text());
     return await res.json() as T;
   };
@@ -4162,7 +3987,7 @@ test("joint thread: a two-projection parent author follows, and is notified on, 
   const authorToken = await tokenForHuman(author.email);
   const replierToken = await tokenForHuman(replier.email);
 
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(authorToken, hostServer.id),
     body: JSON.stringify({
@@ -4268,7 +4093,7 @@ async function jointRoomWithAuthorOnSecondServer(app: { baseUrl: string }, slug:
   const targetServer = await createServer(`${slug} target`, `${slug}-target`, targetOwner.id);
   const hostToken = await tokenForHuman(hostOwner.email);
   const targetToken = await tokenForHuman(targetOwner.email);
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({ name: `${slug}-room`, visibility: "joint", targetServerSlug: targetServer.slug, invitedPeople: [`@${targetOwner.name}`] }),

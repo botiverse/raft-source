@@ -32,7 +32,6 @@ import { appEnabledOn, appEnabledOnLiveServers, liveServers } from "./flags";
 import {
   agentManagerOf as agentManagerOfService,
   agentsManagedBy as agentsManagedByService,
-  agentsCreatedBy as agentsCreatedByService,
   assertNeverViewActor,
   canActorsViewHomedObject,
   canAnonymousViewHomedObjects,
@@ -41,6 +40,8 @@ import {
   canManageHomedObjectActionsWithStanding,
   canView,
   canViewHomedObjects,
+  homeMatchesServerAudience as homeMatchesServerAudienceService,
+  liveAssistantOwners as liveAssistantOwnersService,
   jointHomeProjections,
   jointHomeRecords,
   isFullMemberOfOwnServer as actorIsFullMemberOfOwnServer,
@@ -195,10 +196,11 @@ export interface KeptJointManagement {
  * more (Tenny, architecture; Warden, RBAC): it is shown in the joint, so it
  * is moderated by whoever manages the joint channel, from the host's side
  * (lib/channelActorPermissions managesJointChannel: a host owner/admin or
- * the host's appointed channel manager, in the channel; the roster's
- * manager). The actor's own server's active copy of the joint is asked, so
- * another participant's owner or admin, or a manager appointed on another
- * server's copy, manages nothing. Which actions that allows, and for whom
+ * the host's appointed channel manager, in the channel, from whichever copy
+ * they are in through on their own full session (#wg-rbac:#133); the
+ * roster's manager). The actor's own server's active copy of the joint is
+ * asked, so another participant's owner or admin without host standing, or a
+ * manager appointed on another server's copy, manages nothing. Which actions that allows, and for whom
  * (people, agents), is the app's. Answers the copy it manages through (the
  * caller records it), or null: a live server's object, any other home (a
  * thread or task conversation under the joint is none), a delegated actor.
@@ -575,8 +577,8 @@ export function canManageObjectActionsWithStanding(
 
 /**
  * The person who manages a live agent of the server, by user id (the owner of
- * a personal assistant, otherwise its human creator: the same rule as
- * canManageObject's); null when it has none (an agent made by an agent).
+ * a personal assistant: the same rule as canManageObject's); null when it has
+ * none (any agent that is not a personal assistant).
  */
 export function agentManagerOf(agent: { id: string; serverId: ServerId }, opts?: { executor?: DatabaseExecutor }): Promise<string | null> {
   return agentManagerOfService(agent.id, agent.serverId, opts);
@@ -584,16 +586,26 @@ export function agentManagerOf(agent: { id: string; serverId: ServerId }, opts?:
 
 /**
  * agentManagerOf turned the other way: the live agents of the server a
- * person manages, by id (their personal assistant, and the agents they made
- * that are no one's assistant: canManageObject's manager rule). One query.
+ * person manages, by id (their personal assistant: canManageObject's manager
+ * rule). One query.
  */
 export function agentsManagedBy(user: { id: string; serverId: ServerId }, opts?: { executor?: DatabaseExecutor }): Promise<string[]> {
   return agentsManagedByService(user.id, user.serverId, opts);
 }
 
-/** The live agents of the user's server it created (services/visibilityService agentsCreatedBy): "my agents" for what counts as made by me. One query. */
-export function agentsCreatedBy(user: { id: string; serverId: ServerId }, opts?: { executor?: DatabaseExecutor }): Promise<string[]> {
-  return agentsCreatedByService(user.id, user.serverId, opts);
+/** Live personal assistants and their human owners (services/visibilityService liveAssistantOwners). */
+export function liveAssistantOwners(opts?: { serverId?: ServerId; executor?: DatabaseExecutor }): Promise<Array<{ agentId: string; serverId: ServerId; ownerUserId: string }>> {
+  return liveAssistantOwnersService(opts);
+}
+
+/**
+ * Whether moving `object` from its current `home` to `{ kind: "server", serverId: object.serverId }`
+ * keeps the exact same human viewers (services/visibilityService homeMatchesServerAudience):
+ * every non-guest member of `object.serverId` already sees `home`, no other
+ * server's people see it, and no guest of `object.serverId` can read `home`.
+ */
+export function homeMatchesServerAudience(object: HomedObject, opts?: { executor?: DatabaseExecutor }): Promise<boolean> {
+  return homeMatchesServerAudienceService(object, opts);
 }
 
 /**

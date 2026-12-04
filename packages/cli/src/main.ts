@@ -23,8 +23,8 @@
 //   raft manual get <topic>
 //   raft manual search <keywords>
 //   raft context search/read
-//   raft inbox check/read/dismiss
-//   raft message send/check/read/search/resolve/react/update-card
+//   raft inbox check/read/dismiss/mute/unmute
+//   raft message send/check/read/search/resolve/react/forward/update-card
 //   raft attachment upload/view
 //   raft task list/create/claim/unclaim/assign/unassign/update/amend/history/convert/delete
 //   raft mention pending/notify/invite
@@ -34,6 +34,7 @@
 //   raft action prepare/withdraw
 //   raft migration retry
 //   raft proc start/list/logs/stop
+//   raft worker start/list/send/stop/report/end/follow
 
 import { CliError } from "./core/errors";
 import { defaultCliIo } from "./core/io";

@@ -105,20 +105,15 @@ test("task create: a thread reply given as the source names the thread's root me
   assert.deepEqual(notes, ["Source: the thread's root message msg=root5678 (you gave a reply in its thread, msg=reply123)."]);
 });
 
-test("raftCliGuide: task conversations are taught only on flag-on servers", () => {
+test("raftCliGuide: task conversations are taught", () => {
   const identity = { handle: "a", displayName: "A" };
-  const off = buildRaftCliGuideSections({ audience: "managed-runner", identity });
-  const on = buildRaftCliGuideSections({ audience: "managed-runner", identity, taskConversations: true });
-  assert.doesNotMatch(off.tasks + off.communication + off.formattingMentionsChannels, /raft task reply|#channel:#7/);
-  assert.match(off.communication, /`raft task convert`, `raft task delete`\./);
+  const on = buildRaftCliGuideSections({ audience: "managed-runner", identity });
   assert.match(on.communication, /`raft task view`, `raft task reply`, `raft task read`, `raft task follow`, `raft task unfollow`/);
   assert.doesNotMatch(on.communication, /raft task convert/);
   assert.match(on.tasks, /Reply with `raft task reply "#channel:#7" <<'RAFTMSG'`/);
   assert.match(on.tasks, /`raft message send` and `raft message read` refuse task refs\./);
   assert.match(on.formattingMentionsChannels, /- #engineering:#7 — links to task 7 of #engineering/);
-  const manual = buildRaftCliGuideMarkdown();
-  assert.doesNotMatch(manual, /raft task reply/, "the generated manual is the flag-off guide");
-  assert.match(buildRaftCliGuideMarkdown(undefined, { taskConversations: true }), /raft task reply "#channel:#7"/);
+  assert.match(buildRaftCliGuideMarkdown(), /raft task reply "#channel:#7"/);
 });
 
 test("task view: a source behind the plan's history window reads as Raft's note, not as the sender's words; so does an empty discussion", () => {
@@ -146,8 +141,9 @@ test("task view: a source behind the plan's history window reads as Raft's note,
 test("task v2 report-back hints: tool style names task view in prose; one source thread target per message", () => {
   const claimed = formatAgentClaimResults("#general", { results: [{ taskNumber: 7, success: true, taskRef: "#general:#7" }] }, "tool");
   assert.match(claimed, /Answer the person who asked where they spoke \(.*\); viewing the task shows who created it and its source\.$/);
-  // The new line only: the pre-existing reply line's tool-mode fallback is not this change's.
-  assert.doesNotMatch(claimed.split("\n\n").at(-1)!, /actions_prepare/);
+  // The reply line names the tasks_reply tool (no action-card fallback, no stdin).
+  assert.match(claimed, /Follow up in each task's conversation:\n#general:#7 → tasks_reply\(\{ target: "#general", taskNumber: 7, content: … \}\)\n/);
+  assert.doesNotMatch(claimed, /actions_prepare|stdin/);
   const moved = formatAgentTaskStatusUpdated(7, "in_review", "#general:#7", "tool");
   assert.match(moved, /viewing the task shows who created it and its source\.$/);
   assert.doesNotMatch(moved, /actions_prepare/);
@@ -183,4 +179,36 @@ test("formatAgentTaskStatusUpdated: a task v2 task asked for in_review was store
   const stored = formatAgentTaskStatusUpdated(7, "in_review", null, "cli", "in_review");
   assert.equal(stored, "#7 moved to in_review.");
   assert.match(formatAgentTaskStatusUpdated(7, "done", "#general:#7", "cli", "done"), /^#general:#7 moved to done\.\n\nNot sent the result yet\? /);
+});
+
+test("done with the server's resultTo: the send to the source message's thread, its writer @mentioned (notifications step 2)", () => {
+  assert.equal(
+    formatAgentTaskStatusUpdated(7, "done", "#general:#7", "cli", "done", { target: "#general:abcd1234", requester: "alice" }),
+    "#general:#7 moved to done.\n\nNot sent the result yet? Send it to @alice, in the thread of the message the task came from:\nraft message send --target \"#general:abcd1234\" <<<'@alice <the result>'",
+  );
+  // A DM board: the thread under the DM message.
+  assert.equal(
+    formatAgentTaskStatusUpdated(3, "done", "dm:@bob:#3", "cli", "done", { target: "dm:@bob:abcd1234", requester: "bob" }),
+    "dm:@bob:#3 moved to done.\n\nNot sent the result yet? Send it to @bob, in the thread of the message the task came from:\nraft message send --target \"dm:@bob:abcd1234\" <<<'@bob <the result>'",
+  );
+  // No one to @mention (a malformed resultTo): a send that reaches no one is never printed; the task view line is.
+  assert.match(formatAgentTaskStatusUpdated(3, "done", "dm:@bob:#3", "cli", "done", { target: "dm:@bob:abcd1234", requester: "" }), /raft task view "dm:@bob:#3"$/);
+  // A name cannot start a line.
+  const folded = formatAgentTaskStatusUpdated(7, "done", "#general:#7", "cli", "done", { target: "#general:abcd1234", requester: "al\nice" });
+  assert.equal(folded.split("\n").length, 4, folded);
+  // Tool style: the operation with its target and content.
+  const tool = formatAgentTaskStatusUpdated(7, "done", "#general:#7", "tool", "done", { target: "#general:abcd1234", requester: "alice" });
+  assert.match(tool, /Send it to @alice, in the thread of the message the task came from:\nmessages_send\(\{ target: "#general:abcd1234".*@alice <the result>/s);
+  assert.doesNotMatch(tool, /raft message send/);
+  // Only done prints it; an older server without resultTo keeps the task view line.
+  assert.equal(formatAgentTaskStatusUpdated(7, "in_progress", "#general:#7", "cli", "in_progress", { target: "#general:abcd1234", requester: "alice" }), "#general:#7 moved to in_progress.");
+  assert.match(formatAgentTaskStatusUpdated(7, "done", "#general:#7", "cli", "done", null), /raft task view "#general:#7"$/);
+});
+
+test("lounge task refs: lounge:@agent:#7 formats from and parses to the lounge", () => {
+  const ref = formatAgentTaskRef("lounge:@ops", 7);
+  assert.equal(ref, "lounge:@ops:#7");
+  assert.deepEqual(parseAgentTaskRef(ref!), { ref: "lounge:@ops:#7", target: "lounge:@ops", taskNumber: 7 });
+  assert.equal(parseAgentTaskRef("lounge:@ops"), null);
+  assert.equal(formatAgentMessageTarget({ channel_type: "thread", channel_name: "#7", parent_channel_type: "channel", parent_channel_name: "ops-lounge", task_conversation_number: 7, lounge_agent_name: "ops" }), "lounge:@ops:#7");
 });

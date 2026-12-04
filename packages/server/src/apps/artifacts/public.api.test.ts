@@ -1153,11 +1153,13 @@ test("with rows stored, every Artifact a visitor may not see is still the one 40
 // ---- limits --------------------------------------------------------------------
 
 limitedTest("each route is limited per client address: 429 past it, another address has its own budget, a credential no other", async ({ app, seed }) => {
-  vi.stubEnv("TRUST_CLOUDFRONT_VIEWER_HEADERS", "true");
+  // Through our CloudFront (its origin secret), so the viewer address is the client's (lib/requestIngress.ts).
+  const originSecret = "0123456789abcdef0123456789abcdef";
+  vi.stubEnv("ORIGIN_VERIFY_HEADER_VALUES", originSecret);
   const world = await seedWorld(seed);
   const worker = await startWorker();
   try {
-    const from = (ip: string, extra: Record<string, string> = {}) => ({ "CloudFront-Viewer-Address": `${ip}:443`, ...extra });
+    const from = (ip: string, extra: Record<string, string> = {}) => ({ "CloudFront-Viewer-Address": `${ip}:443`, "X-Origin-Verify": originSecret, ...extra });
     const a = from("203.0.113.10");
     assert.equal((await view(app.baseUrl, world.open.item.id, a)).status, 200);
     // A refused lookup spends the budget too: the limit is ahead of the lookup.
@@ -1383,4 +1385,13 @@ test("og-image.png: returns an inline 1200x630 PNG with no-store/noindex for pub
     assert.equal(hiddenRes.status, 404);
     assert.equal(await hiddenRes.text(), first404);
   }
+});
+
+test("index.md: sanitizes legacy stored paths containing Unicode line/paragraph separators", async ({ app, seed }) => {
+  const world = await seedWorld(seed);
+  const legacy = await publicWith(world, "plan\u2028part\u2029.md", "hello");
+  const res = await markdown(app.baseUrl, legacy.item.id);
+  assert.equal(res.status, 200);
+  assert.ok(res.text.includes("[plan_part_.md]("), res.text);
+  assert.equal(/[\u2028\u2029]/.test(res.text), false, res.text);
 });

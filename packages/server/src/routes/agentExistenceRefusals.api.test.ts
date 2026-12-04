@@ -64,8 +64,11 @@ test("an App asking for an agent on a Server it isn't available on learns nothin
     assert.deepEqual(await ask(outside.client, outside.clientSecret, { agentName: s.ordinary.name }), missingByName, "an existing agent by name");
     assert.deepEqual(await ask(outside.client, outside.clientSecret, { agentId: s.ordinary.id }), missingById, "an existing agent by id");
 
-    // On its own Server an App still gets the request; a personal assistant is answered as no agent.
-    assert.equal((await ask(inside.client, inside.clientSecret, { agentId: s.ordinary.id })).status, 200);
+    // On its own Server an App still gets the request, which says why it waits (roles only).
+    const pending = await ask(inside.client, inside.clientSecret, { agentId: s.ordinary.id });
+    assert.equal(pending.status, 200);
+    assert.deepEqual(JSON.parse(pending.body).waitingOn, { reason: "needs_approval", clearedBy: ["server_admins"] });
+    // A personal assistant is answered as no agent.
     assert.deepEqual(await ask(inside.client, inside.clientSecret, { agentId: s.assistantId }), await ask(inside.client, inside.clientSecret, { agentId: randomUUID() }));
   });
 });

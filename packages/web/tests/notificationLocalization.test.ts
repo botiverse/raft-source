@@ -36,6 +36,9 @@ test("a key renders in the shown locale with its positional args", () => {
   assert.equal(localizeNotificationKey("push.body.sender_attachments", ["Ann", "3"]), "Ann：添付ファイルを 3 件送信しました");
   setShownLocale("zh-cn");
   assert.equal(localizeNotificationKey("push.subtitle.dm_server", ["Acme"]), "私信 · Acme");
+  // An Agent Lounge reads as the web's lounge title (agent.lounge.title).
+  assert.equal(localizeNotificationKey("push.title.lounge", ["Tenny"]), "Tenny 的会客厅");
+  assert.equal(localizeNotificationKey("push.subtitle.lounge_server", ["Tenny", "Acme"]), "Tenny 的会客厅 · Acme");
   // An arg is a name: never parsed as a message.
   assert.equal(localizeNotificationKey("push.preview.sender_only.message", ["{1} <b>"]), "{1} <b> 发来一条消息");
 });

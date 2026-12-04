@@ -1,11 +1,12 @@
 import { useEffect, useState, useCallback, useMemo, useRef } from "react";
-import type { AgentActivity, ChannelAdminBasis, ChannelRole, RuntimeErrorCode, ServerRole } from "@botiverse/raft-shared";
+import type { AgentActivity, ChannelAdminBasis, ChannelRole, DeliveryHoldActivityDiagnostic, RuntimeErrorCode, ServerRole } from "@botiverse/raft-shared";
 import type { Agent } from "../store/agentStore";
 import { useAgentStore } from "../store/agentStore";
 import api from "../api/client";
 import type { ChannelMemberServer } from "../utils/channelLocalMembership";
 import { getSocket } from "../api/socket";
 import { notifyChannelMembersChanged, subscribeChannelMembersChanged } from "../store/channelMemberEvents";
+import { showStillInChannelToast } from "../components/channel/stillInChannelToast";
 import { agentActorRow, currentActorScope, humanActorRow, upsertActorsIfCurrent } from "../store/localTables/actorResolve";
 
 // oxlint-disable react-doctor/no-event-handler -- effect-as-subscription bridge (subscribeChannelMembersChanged); structure pinned by channelMemberEvents.test.ts, cannot inline-disable inside. YMNNE-family grandfathered; rule gates new code elsewhere. See docs/frontend/render-cost-contract.md.
@@ -44,6 +45,10 @@ export type ChannelAgent = Agent & {
   activityDetail?: string;
   /** #wg-rbac:#57: the error's code while `activity` is "error". */
   activityErrorCode?: RuntimeErrorCode;
+  deliveryHold?: DeliveryHoldActivityDiagnostic;
+  serviceTier?: string;
+  /** Its Workers working (another server's agent: 1 for some, never the count). */
+  runningWorkers?: number;
   serverRole?: ServerRole | null;
   channelRole?: ChannelRole | null;
   effectiveChannelRole?: "admin" | "member";
@@ -131,8 +136,8 @@ function hydrateChannelAgentActivities(agents: ChannelAgent[]) {
   seedExternalSeenFromRoster(agents);
   for (const agent of agents) {
     if (typeof agent.activity === "string") {
-      // #wg-rbac:#57: the roster's code, so a member's status reads its catalog copy.
-      updateActivity(agent.id, agent.activity, agent.activityDetail || "", undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, agent.activityErrorCode);
+      // #wg-rbac:#57: the roster's code, hold, live serviceTier and running Workers, so channel hydration never wipes them.
+      updateActivity(agent.id, agent.activity, { activityDetail: agent.activityDetail || "", errorCode: agent.activityErrorCode, deliveryHold: agent.deliveryHold, serviceTier: agent.serviceTier, runningWorkers: agent.runningWorkers });
     }
   }
 }
@@ -289,13 +294,16 @@ export function useChannelMembers(channelId: string, { enabled = true }: { enabl
 
   const removeHuman = useCallback(async (userId: string) => {
     try {
-      await api.delete(`/channels/${channelId}/members/user/${userId}`);
+      const person = channelHumans.find((human) => human.id === userId);
+      const { data } = await api.delete(`/channels/${channelId}/members/user/${userId}`);
+      // A joint channel may keep them in through another server: say so (#wg-rbac:#133).
+      showStillInChannelToast(data, person ? person.displayName || person.name : null);
       notifyChannelMembersChanged(channelId);
       await loadMembers();
     } catch (err) {
       console.error(`Failed to remove human ${userId} from channel ${channelId}:`, err);
     }
-  }, [channelId, loadMembers]);
+  }, [channelId, channelHumans, loadMembers]);
 
   const changeMemberRole = useCallback(async (
     targetType: "user" | "agent",

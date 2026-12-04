@@ -14,7 +14,8 @@ export interface ThreadRouteTarget {
 export interface ThreadRefIntent {
   serverSlug: string;
   parentChannelName: string;
-  parentChannelType?: "channel" | "dm";
+  /** `lounge`: an Agent Lounge a `lounge:@agent` ref resolved to, found by `parentChannelId`. */
+  parentChannelType?: "channel" | "dm" | "lounge";
   parentChannelId?: string | null;
   shortId: string;
   focusedMessageId?: string | null;
@@ -224,6 +225,13 @@ export function findThreadRefParentChannel(
   channels: ThreadRefChannel[],
 ): ThreadRefChannel | null {
   if (intent.serverSlug !== currentServerSlug) return null;
+  if (intent.parentChannelType === "lounge") {
+    // A Lounge is in no channel list by name (its name is a reserved slug).
+    // `lounge:@agent` resolution named it by id; on the wire it is a public
+    // channel, so its id and that type are all the thread route needs.
+    if (!intent.parentChannelId) return null;
+    return { id: intent.parentChannelId, name: intent.parentChannelName, type: "channel" };
+  }
   const candidates = channels.filter((channel) =>
     (intent.parentChannelType === "dm"
       ? channel.type === "dm"
@@ -245,7 +253,7 @@ export function isThreadRefParentChannelUnlisted(
   currentServerSlug: string,
   channels: ThreadRefChannel[],
 ): boolean {
-  if (intent.serverSlug !== currentServerSlug || intent.parentChannelType === "dm") return false;
+  if (intent.serverSlug !== currentServerSlug || intent.parentChannelType === "dm" || intent.parentChannelType === "lounge") return false;
   const name = intent.parentChannelName.toLowerCase();
   return !channels.some((channel) =>
     (channel.type === "channel" || channel.type === "private" || channel.type === "joint")

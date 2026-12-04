@@ -4,7 +4,7 @@ import { eq } from "drizzle-orm";
 import { fixturePasswordHash, tokenForHuman } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
 import { getDb } from "../db/index";
-import { oauthAccessRequests, oauthAccessTokens, oauthClientInstalls, oauthClients, oauthGrants, serverMembers, users } from "../db/schema";
+import { oauthAccessRequests, oauthAccessTokens, oauthAgentAutoGrantBlocks, oauthClientInstalls, oauthClients, oauthGrants, serverMembers, users } from "../db/schema";
 import { createServer } from "../services/serverService";
 import { createAgent } from "../services/agentService";
 import {
@@ -90,6 +90,18 @@ test("an installed app's login scopes are approved as installed; scopes added la
 
   const widened = await ask(["openid", "profile", "agent:notification:write"]);
   assert.equal(widened.status, "pending", "a scope added after install must wait for a person");
+  // It says why, which scopes, and that only an owner/admin clears it (even for the agent's creator).
+  assert.deepEqual(widened.waitingOn, { reason: "scope_not_approved", clearedBy: ["server_admins"], scopes: ["agent:notification:write"] });
+  // Asking for less while the agent is turned off reuses the wider waiting request: the
+  // answer describes that request, which no one can approve before the update.
+  // (A person's revoke: the grant the positive control made ends, and a block stays.)
+  await getDb().update(oauthGrants).set({ revokedAt: new Date(), revokedByUserId: owner.id }).where(eq(oauthGrants.agentId, agent.id));
+  await getDb().insert(oauthAgentAutoGrantBlocks).values({ agentId: agent.id, clientId: client.id, serverId: server.id, blockedByUserId: owner.id });
+  const narrower = await ask(["openid", "profile"]);
+  assert.equal(narrower.status, "pending");
+  assert.equal(narrower.request.id, widened.request.id);
+  assert.deepEqual(narrower.waitingOn, widened.waitingOn);
+  await getDb().delete(oauthAgentAutoGrantBlocks).where(eq(oauthAgentAutoGrantBlocks.agentId, agent.id));
 
   const state = await getAppNotificationInstallationState({ clientId: client.id, serverId: server.id });
   assert.ok(state);
@@ -106,7 +118,9 @@ test("an installed app's login scopes are approved as installed; scopes added la
   assert.deepEqual(approved.approvedScopes, ["openid", "profile", "agent:notification:write"]);
   const after = await getAppNotificationInstallationState({ clientId: client.id, serverId: server.id });
   assert.equal(after?.approvalRequired, false);
-  assert.equal((await ask(["openid", "profile", "agent:notification:write"])).status, "approved");
+  const granted = await ask(["openid", "profile", "agent:notification:write"]);
+  assert.equal(granted.status, "approved");
+  assert.equal("waitingOn" in granted, false);
 });
 
 test("no person can grant an agent a scope the installation has not approved, by approving, granting, reuse or exchange", async ({ app }) => {
@@ -122,7 +136,7 @@ test("no person can grant an agent a scope the installation has not approved, by
   const widened = await ask(widenedSet);
   assert.equal(widened.status, "pending");
   await assert.rejects(
-    approveAccessRequest({ serverId: server.id, requestId: widened.request.id, resolvedByUserId: owner.id, remember: true }),
+    approveAccessRequest({ serverId: server.id, requestId: widened.request.id, resolvedByUserId: owner.id, remember: true, actingAs: "admin" }),
     (error: unknown) => error instanceof AgentScopeNotApprovedError
       && JSON.stringify(error.unapprovedScopes) === JSON.stringify(["agent:notification:write"]),
   );
@@ -145,7 +159,7 @@ test("no person can grant an agent a scope the installation has not approved, by
   // Granting on the agent's behalf is refused too, and the picker offers only
   // what the installation approved.
   await assert.rejects(
-    grantAgentAccessOnBehalf({ serverId: server.id, agentId: agent.id, clientId: client.id, scopes: widenedSet, grantedByUserId: owner.id }),
+    grantAgentAccessOnBehalf({ serverId: server.id, agentId: agent.id, clientId: client.id, scopes: widenedSet, grantedByUserId: owner.id, actingAs: "admin" }),
     (error: unknown) => error instanceof AgentAccessGrantError && error.status === 400,
   );
   assert.deepEqual((await listGrantableAgentApps(server.id)).find((row) => row.clientId === client.id)?.scopes, approvedSet);
@@ -170,7 +184,7 @@ test("no person can grant an agent a scope the installation has not approved, by
   // Once a server admin approves the App's permission update, the same
   // approval goes through.
   await getDb().update(oauthClientInstalls).set({ approvedScopes: widenedSet }).where(eq(oauthClientInstalls.id, install.id));
-  const approved = await approveAccessRequest({ serverId: server.id, requestId: widened.request.id, resolvedByUserId: owner.id, remember: true });
+  const approved = await approveAccessRequest({ serverId: server.id, requestId: widened.request.id, resolvedByUserId: owner.id, remember: true, actingAs: "admin" });
   assert.equal(approved.request.status, "approved");
 });
 

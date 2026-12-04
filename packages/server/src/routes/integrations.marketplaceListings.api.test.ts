@@ -202,11 +202,12 @@ test("GET /api/integrations/marketplace keeps its App array; listings carry the 
     "id", "serverId", "clientId", "appType", "publishStatus", "category", "dataAccessSummary", "publishRejectionReason",
     "name", "description", "whenToUse", "homepageUrl", "returnUrl", "agentManifestUrl", "setupUrl", "setupDescription",
     "setupRevision", "allowedScopes", "logoUrl", "humanMarketplaceVisible", "enableBot", "createdByUserId", "createdAt",
-    "updatedAt", "promptTextRevisionId", "promptTextPendingRevisionId", "installationId", "installedAt", "installStatus",
+    "updatedAt", "promptTextRevisionId", "promptTextPendingRevisionId", "notificationCategories", "privacyPolicyUrl", "supportUrl",
+    "examples", "installationId", "installedAt", "installStatus",
     "botGrant", "publisherName", "publisherServerName", "privateShared", "appNotificationGroups", "appNotificationEvents",
     "appNotificationReviewPending", "appNotificationPendingRevisionId", "appNotificationPendingGroups",
     "appNotificationPendingEvents", "official", "purpose", "permissionApprovalRequired", "promptTextConfirmationRequired",
-    "marketplaceInstallBadge", "uninstalledHereAt", "needsAdminReview", "agentAccess",
+    "marketplaceInstallBadge", "uninstalledHereAt", "agentAccessDefault", "needsAdminReview", "agentAccess",
   ]);
   assert.equal(array.some((client) => "kind" in client || "installCount" in client), false, "no listing fields leak into the array");
   assert.equal(alpha.uninstalledHereAt, null, "no one here ever uninstalled Alpha");

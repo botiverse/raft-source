@@ -6,6 +6,7 @@ import {
   currentTimeMs,
   FIRST_PARTY_APP_GUIDE_ENTRIES,
   normalizeAgentServerFeatures,
+  readWorkerRuntimesFeature,
   setClockTimeout,
   type AgentServerFeatureKey,
   type AgentServerFeatures,
@@ -128,20 +129,24 @@ export class ServerFeaturesRefresh {
  * The known server features of a wire value, each in its expected shape: a
  * boolean only when `true`, `inboxItemsLaunchAt` only as a string beside
  * `inboxItems: true`, `enabledApps` only as an array of strings. Null when the
- * value is not an object. Unknown fields are dropped.
+ * value is not an object. Unknown fields are dropped, and so is a
+ * `workerRuntimes` of any other shape (`readWorkerRuntimesFeature`): its
+ * Workers then run only on the agent's own runtime.
  */
 export function readAgentServerFeatures(value: unknown): AgentServerFeatures | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const raw = value as Record<string, unknown>;
   const features: AgentServerFeatures = {};
   for (const key of AGENT_SERVER_FEATURE_KEYS) {
-    if (key === "enabledApps" || key === "inboxItemsLaunchAt") continue;
+    if (key === "enabledApps" || key === "inboxItemsLaunchAt" || key === "workerRuntimes") continue;
     if (raw[key] === true) features[key] = true;
   }
   if (features.inboxItems === true && typeof raw.inboxItemsLaunchAt === "string") features.inboxItemsLaunchAt = raw.inboxItemsLaunchAt;
   if (Array.isArray(raw.enabledApps)) {
     features.enabledApps = raw.enabledApps.filter((appId): appId is string => typeof appId === "string");
   }
+  const workerRuntimes = readWorkerRuntimesFeature(raw.workerRuntimes);
+  if (workerRuntimes) features.workerRuntimes = workerRuntimes;
   return features;
 }
 
@@ -151,51 +156,44 @@ export function changedAgentServerFeatureKeys(before: AgentServerFeatures, after
   const right = normalizeAgentServerFeatures(after);
   return AGENT_SERVER_FEATURE_KEYS.filter((key) => key === "enabledApps"
     ? left.enabledApps.join("\n") !== right.enabledApps.join("\n")
-    : left[key] !== right[key]);
-}
-
-/**
- * What a runtime makes of the server features (the restart decision):
- * `supportsSubagents` from the driver (RuntimeDriver.supportsSubagents: it
- * renders the sub-agent section), `rotatesSessions` from the running session
- * (RuntimeSession.rotateSessionIfDue: pi, Built-in).
- */
-export interface ServerFeaturesRuntimeFacts {
-  supportsSubagents: boolean;
-  rotatesSessions: boolean;
+    : key === "workerRuntimes"
+      ? JSON.stringify(left.workerRuntimes ?? null) !== JSON.stringify(right.workerRuntimes ?? null)
+      : left[key] !== right[key]);
 }
 
 /**
  * Whether a running session must be restarted to pick up `changedKeys`
- * (against what it started with). `subagentDelegation` changes only the
- * prompt of a runtime that can start sub-agents, `piSessionRotation` only a
- * session that rotates; every other key changes the standing prompt
- * (`enabledApps`, `taskConversations`, `dmReplyPlacement`, `reminderApp`,
- * `vaultApp`) or what the
- * spawn publishes to the CLI (`passiveAx`) for every runtime; `agentContextView`
- * changes only what the daemon keeps and answers, never the session, and
- * `wakeRecycleOar` only what the OAR host decides when the session is idle
- * and at the next start, `wakeRecycleTierGate` likewise for both hosts, and
- * `turnEndCompaction` and `wakeRecycleWarm` only what a turn end (and, for
- * the second, the next start) decides, `silentTurnEnd` only what the OAR
- * host decides at a turn's long silence, and `continuationTool` only what the
- * next launch offers (the answer tool, fixed for a launch with its token),
- * `agentFocus` only how a later delivery is shown, and
- * `inboxNoticeServerRows` only how the daemon builds the next wake-up notice. A key that does not need a restart
- * still updates the config the next spawn reads.
+ * (against what it started with). Keys that change the standing prompt
+ * (`enabledApps`, `dmReplyPlacement`, `reminderApp`, `vaultApp`, `inboxItems`,
+ * `inboxItemsLaunchAt`) or what the spawn publishes to the CLI (`passiveAx`)
+ * need a restart; `agentContextView` changes only what the daemon keeps and
+ * answers, never the session; `turnEndCompaction` and
+ * `wakeRecycleWarm` only what a turn end (and, for the second, the next start)
+ * decides; `silentTurnEnd` only what the OAR host decides at a turn's long
+ * silence; `wakeRecycleActivityEntry` only what a recycled start shows in the
+ * Activity Log; `continuationTool` only what the next launch offers (the answer
+ * tool, fixed for a launch with its token); `agentFocus` only how a later
+ * delivery is shown; `inboxNoticeServerRows` only how the daemon builds the
+ * next wake-up notice; `heldCutPreviewUnseen` only what the daemon books from
+ * a held response; `workerV1` only whether the next Worker of the agent may
+ * start; `workerRuntimes` only what the next Worker may run on; and `taskConversations`, `subagentDelegation`, `piSessionRotation`,
+ * `wakeRecycleOar` and `wakeRecycleTierGate` nothing (retired, kept for older Computers). A key
+ * that does not need a restart still updates the config the next spawn reads.
  */
 export function serverFeatureChangeNeedsRestart(
   changedKeys: readonly AgentServerFeatureKey[],
-  runtime: ServerFeaturesRuntimeFacts,
 ): boolean {
   return changedKeys.some((key) => {
-    if (key === "subagentDelegation") return runtime.supportsSubagents;
-    if (key === "piSessionRotation") return runtime.rotatesSessions;
+    // Read by nothing: always true from current Servers (pi session rotation is
+    // always on, gated only by RAFT_PI_SESSION_ROTATION=0), sent for older Computers.
+    if (key === "piSessionRotation") return false;
     // View Context state lives in the daemon (index, captured requests), not in the prompt or the spawn.
     if (key === "agentContextView") return false;
-    // Read by the OAR host's cold-idle check and at the next start's recycle decision, never by a running session.
+    // Read by nothing: always true from current Servers (OAR wake recycle is
+    // always on, gated only by RAFT_WAKE_RECYCLE=0), sent for older Computers.
     if (key === "wakeRecycleOar") return false;
-    // Read by the cold-idle checks and the next start's recycle decision (both hosts), never by a running session.
+    // Read by nothing: always true from current Servers (the cache-tier gate is
+    // always on), sent for older Computers.
     if (key === "wakeRecycleTierGate") return false;
     // Read at each turn end by both hosts, never baked into a running session.
     if (key === "turnEndCompaction") return false;
@@ -203,12 +201,27 @@ export function serverFeatureChangeNeedsRestart(
     if (key === "wakeRecycleWarm") return false;
     // Read by the OAR host when a turn's 60-minute silence is reached, never baked into a running session.
     if (key === "silentTurnEnd") return false;
+    // Read when a start's recycle is applied (both hosts), to show an Activity Log entry; never by the session.
+    if (key === "wakeRecycleActivityEntry") return false;
     // Read when a launch registers its managed MCP endpoint (the answer tool and its env var): the next start.
     if (key === "continuationTool") return false;
     // Read when a delivery is shown, never baked into a running session.
     if (key === "agentFocus") return false;
     // Read by the daemon each time it builds a wake-up notice (whether it asks the Server for its rows), never by the session.
     if (key === "inboxNoticeServerRows") return false;
+    // Read at each held response, never by the session.
+    if (key === "heldCutPreviewUnseen") return false;
+    // Read when a Worker starts (worker/workerHost.ts), never by the agent's own session.
+    if (key === "workerV1") return false;
+    // Read when a Worker starts or `raft worker runtimes` lists them, never by the agent's own session:
+    // the Computer's owner turning a runtime on or off must not restart its agents.
+    if (key === "workerRuntimes") return false;
+    // Read by nothing: always true from current Servers (task v2 is the only
+    // implementation), sent for older Computers.
+    if (key === "taskConversations") return false;
+    // Read by nothing: always true from current Servers (the sub-agent section
+    // follows only the runtime's support), sent for older Computers.
+    if (key === "subagentDelegation") return false;
     return true;
   });
 }
@@ -223,39 +236,22 @@ export function serverFeatureChangeNeedsRestart(
 export function serverFeaturesDrift(
   startedWith: AgentServerFeatures,
   desired: AgentServerFeatures,
-  runtime: ServerFeaturesRuntimeFacts,
 ): AgentServerFeatureKey[] {
   const changed = changedAgentServerFeatureKeys(startedWith, desired);
-  return serverFeatureChangeNeedsRestart(changed, runtime) ? changed : [];
-}
-
-/** What the notice needs to know about the runtime it goes to. */
-export interface ServerFeaturesNoticeRuntime {
-  /** The driver renders the sub-agent section (RuntimeDriver.supportsSubagents). */
-  supportsSubagents: boolean;
+  return serverFeatureChangeNeedsRestart(changed) ? changed : [];
 }
 
 /**
  * The boolean features an agent is told about, with the phrase for each
- * direction; `appliesTo` leaves out a runtime whose prompt the key does not
- * change. Every key that restarts an agent's process for its prompt is named
- * here, so such a restart never goes unexplained. `passiveAx` and
- * `piSessionRotation` change how the daemon runs the agent, not its
- * instructions, and are not named.
+ * direction. Every key that restarts an agent's process for its prompt is named
+ * here, so such a restart never goes unexplained. `passiveAx` changes how the
+ * daemon runs the agent, not its instructions, and is not named.
  */
 const NAMED_BOOLEAN_FEATURES: readonly {
   key: AgentServerFeatureKey;
   on: string;
   off: string;
-  appliesTo?: (runtime: ServerFeaturesNoticeRuntime) => boolean;
 }[] = [
-  // Per-task mode (server taskConversationsGate.ts): the flag decides how new
-  // tasks are made; a task that has its conversation keeps it either way.
-  {
-    key: "taskConversations",
-    on: "Task conversations turned on (a task has its own conversation: `raft task reply`)",
-    off: "Task conversations turned off for new tasks (a task that already has a conversation keeps it)",
-  },
   // The bundled CLI's `raft reminder` follows the flag (features.reminderApp):
   // the same commands now call the Reminder app.
   {
@@ -270,14 +266,6 @@ const NAMED_BOOLEAN_FEATURES: readonly {
     on: "your instructions now cover asking for credentials through the Vault app",
     off: "your instructions no longer cover the Vault app",
   },
-  // The "Working through sub-agents" section (drivers/systemPrompt.ts), which
-  // only a runtime that can start sub-agents renders.
-  {
-    key: "subagentDelegation",
-    on: "your instructions now cover working through sub-agents",
-    off: "your instructions no longer cover working through sub-agents",
-    appliesTo: (runtime) => runtime.supportsSubagents,
-  },
   // The DM rule in the Tasks section (shared raftCliGuide.ts,
   // `dm_reply_placement_prompt`): only the instructions change.
   {
@@ -291,15 +279,14 @@ const NAMED_BOOLEAN_FEATURES: readonly {
  * What changed between the features a session last ran with (`before`) and
  * the ones it starts with now (`after`), as the notice's phrases: first-party
  * apps first (in `table` order; an app without a `name` is not named), then
- * the named booleans that change this runtime's prompt. Empty when nothing an
+ * the named booleans. Empty when nothing an
  * agent would notice changed.
  */
 export function describeAgentServerFeatureChanges(
   before: AgentServerFeatures,
   after: AgentServerFeatures,
-  options: { runtime?: ServerFeaturesNoticeRuntime; table?: readonly FirstPartyAppGuideEntry[] } = {},
+  options: { table?: readonly FirstPartyAppGuideEntry[] } = {},
 ): string[] {
-  const runtime = options.runtime ?? { supportsSubagents: false };
   const left = normalizeAgentServerFeatures(before);
   const right = normalizeAgentServerFeatures(after);
   const phrases: string[] = [];
@@ -311,7 +298,6 @@ export function describeAgentServerFeatureChanges(
     if (wasOn && !isOn) phrases.push(entry.command ? `${entry.name} turned off (\`${entry.command}\` no longer works here)` : `${entry.name} turned off`);
   }
   for (const feature of NAMED_BOOLEAN_FEATURES) {
-    if (feature.appliesTo && !feature.appliesTo(runtime)) continue;
     const wasOn = left[feature.key] === true;
     const isOn = right[feature.key] === true;
     if (wasOn !== isOn) phrases.push(isOn ? feature.on : feature.off);
@@ -320,17 +306,17 @@ export function describeAgentServerFeatureChanges(
 }
 
 export const formatServerFeaturesNotice = axSurface(
-  "Notice in an agent's first input, right before its wake or catch-up content, after the server's feature flags changed what it can use or its instructions since its session last ran (server:features); null when nothing that runtime's agent would notice changed.",
-  (before: AgentServerFeatures, after: AgentServerFeatures, runtime: ServerFeaturesNoticeRuntime = { supportsSubagents: false }): string | null => {
-    const phrases = describeAgentServerFeatureChanges(before, after, { runtime });
+  "Notice in an agent's first input, right before its wake or catch-up content, after the server's feature flags changed what it can use or its instructions since its session last ran (server:features); null when nothing an agent would notice changed.",
+  (before: AgentServerFeatures, after: AgentServerFeatures): string | null => {
+    const phrases = describeAgentServerFeatureChanges(before, after);
     if (phrases.length === 0) return null;
     return `Raft notice: this server's features changed: ${phrases.join("; ")}. Your standing instructions now describe what is available here; where your notes (MEMORY.md and the rest) say otherwise, follow the instructions and update the notes. No reply is needed.\n\n`;
   },
   {
     examples: [
-      { title: "an app on, a feature off", args: [{ taskConversations: true, enabledApps: [] }, { enabledApps: ["artifacts"] }] },
+      { title: "an app on, a feature off", args: [{ vaultApp: true, enabledApps: [] }, { enabledApps: ["artifacts"] }] },
       { title: "an app off", args: [{ enabledApps: ["artifacts"] }, { enabledApps: [] }] },
-      { title: "instructions only, on a runtime with sub-agents", args: [{ enabledApps: [] }, { vaultApp: true, subagentDelegation: true, enabledApps: [] }, { supportsSubagents: true }] },
+      { title: "instructions only", args: [{ enabledApps: [] }, { vaultApp: true, enabledApps: [] }] },
       { title: "nothing an agent would notice", args: [{ passiveAx: true, enabledApps: [] }, { enabledApps: [] }] },
     ],
   },

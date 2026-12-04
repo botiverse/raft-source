@@ -11,7 +11,6 @@ import {
   DialogContent,
   EmptyState,
   EmptyStateContent,
-  EmptyStateDescription,
   EmptyStateIcon,
   EmptyStateTitle,
   MessageItem,
@@ -37,6 +36,8 @@ import {
   PanelTitle,
   Skeleton,
   Spinner,
+  helperText,
+  BannerTitle,
 } from "@botiverse/raft-ui";
 import { AGENT_CONTEXT_VIEW_DEFAULT_RETENTION_DAYS, getRuntimeDisplayName } from "@botiverse/raft-shared";
 import type { AgentContextViewSourceKind, AgentContextViewTooLargeCause } from "@botiverse/raft-shared";
@@ -101,11 +102,6 @@ const EMPTY_TITLE: Record<EmptyReason, MessageId> = {
   no_session: "agentContextView.noSession.title",
   no_computer: "agentContextView.noComputer.title",
 };
-const EMPTY_SENTENCE: Record<EmptyReason, MessageId> = {
-  unsupported_runtime: "agentContextView.unsupportedRuntime",
-  no_session: "agentContextView.noSession",
-  no_computer: "agentContextView.noComputer",
-};
 const EMPTY_ICON: Record<EmptyReason, ReactNode> = {
   unsupported_runtime: <CircleSlash />,
   no_session: <FileClock />,
@@ -118,7 +114,7 @@ function TheMessage({ view }: { view: OpenAgentContextView }) {
   const { formatMessageTime } = useTimeFormatter();
   // The host conversation: a channel, or an agent's Lounge (named after its agent).
   const host = useStoredChannel(view.hostChannelId);
-  const hostLoungeTitle = useLoungeTitle(host?.loungeAgentId, host?.name);
+  const hostLoungeTitle = useLoungeTitle(host?.loungeAgentId);
   const channelName = host?.type === "channel" && !hostLoungeTitle ? host.name : undefined;
   return (
     <div className="pt-3 pb-1" data-testid="agent-context-view-message">
@@ -260,7 +256,11 @@ export function AgentContextViewBody({ view }: { view: OpenAgentContextView }) {
               <PanelSection className="border-t-0 pt-2">
                 <Banner status="warning" data-testid={`agent-context-view-${state.reason}`}>
                   <TriangleAlert />
-                  <BannerDescription>{formatMessage({ id: bannerCopy(state) }, values)}</BannerDescription>
+                  {/* A way to recover (try again, update Raft Computer) is helper text; a reason it can't be shown,
+                      with nothing to do about it, is the banner's status line. */}
+                  {state.retry || state.reason === "old_daemon" || state.reason === "newer_session_format"
+                    ? <BannerDescription>{helperText(formatMessage({ id: bannerCopy(state) }, values), { why: "recovery", about: "agent context" })}</BannerDescription>
+                    : <BannerTitle>{formatMessage({ id: bannerCopy(state) }, values)}</BannerTitle>}
                   {state.retry ? (
                     <BannerAction>
                       <Button variant="default" size="md" onClick={retry} loading={pending} disabled={pending} data-testid="agent-context-view-retry">
@@ -279,7 +279,6 @@ export function AgentContextViewBody({ view }: { view: OpenAgentContextView }) {
                   <EmptyStateContent>
                     <EmptyStateIcon>{EMPTY_ICON[state.reason]}</EmptyStateIcon>
                     <EmptyStateTitle render={<h3>{formatMessage({ id: EMPTY_TITLE[state.reason] })}</h3>} />
-                    <EmptyStateDescription>{formatMessage({ id: EMPTY_SENTENCE[state.reason] }, values)}</EmptyStateDescription>
                   </EmptyStateContent>
                 </EmptyState>
               </div>

@@ -44,6 +44,7 @@ import { currentTimeMs } from "@botiverse/raft-shared";
 import { clearPidfileAt, isProcessAlive, readPidfileAt } from "../internal/process-primitives";
 import { findLiveServicePid, serviceEndpointAnswers, type ServicePidIdentityDeps } from "../internal/service-pid-fallback";
 import {
+  EX_CONFIG_EXIT_CODE,
   PARENT_LOCK_HELD_ENV_VAR,
   readServiceVersionEvidence,
   runService,
@@ -60,13 +61,14 @@ import {
   serviceLogPath,
   serviceVersionPath,
 } from "../paths";
-import { listAttachedServerIds, readServerAttachment, setServerManaged } from "../serverState";
-import { isDegraded, readTerminalUnlinked } from "../health";
+import { formatServerSlugDisplay, listAttachedServerIds, readServerAttachment, setServerManaged } from "../serverState";
+import { deletedServerAdvice, isDegraded, isDeletedServerMarker, readFatalConfig, readTerminalUnlinked } from "../health";
 import { resetRunner } from "../reset";
 import type { ComputerApiEvent } from "../lib/events";
 import { ComputerServiceError } from "./errors";
 import { COMPUTER_VERSION } from "../version";
-import { hasUnlinkedComputerHandshake, readRunnerLogTail } from "../internal/runner-log-diagnostics";
+import { hasDeletedServerHandshake, hasUnlinkedComputerHandshake, readRunnerLogTail } from "../internal/runner-log-diagnostics";
+import { describeLocalComputerHistory, readLocalComputerHistory, readPriorServerConnection } from "../localHistory";
 import { collectMachineFacts } from "../machineFacts";
 import { machineReadiness, type MachineReadinessReason, type StartReadinessReport } from "../machineReadiness";
 import { clearRunnerLockConflictMarker, lockOwnerCheckCommand } from "../runnerLockConflict";
@@ -359,7 +361,19 @@ async function clearDegradedRecoveryStateForStart(
   }
 }
 
-function buildTerminalUnlinkedMessage(slockHome: string, serverId: string, label: string): string {
+function buildTerminalUnlinkedMessage(
+  slockHome: string,
+  serverId: string,
+  label: string,
+  deletedServerLabel: string | null = null,
+): string {
+  if (deletedServerLabel !== null) {
+    return (
+      `Cannot start ${label}: the server rejected the saved Computer runner state as server_not_found. ` +
+      `${deletedServerAdvice(deletedServerLabel)} ` +
+      `Diagnostics are available in ${serverRunnerLogReadFallback(slockHome, serverId)[0]} if support asks for them.`
+    );
+  }
   return (
     `Cannot start ${label}: the server rejected the saved Computer runner state as computer_machine_unlinked. ` +
     `The server has unlinked or deleted this Computer/machine, so retrying would keep failing. ` +
@@ -379,13 +393,20 @@ async function selectStartableTargets(
   slockHome: string,
   serverIds: string[],
   input: StartInput,
-): Promise<{ startable: string[]; unlinked: string[] }> {
+): Promise<{ startable: string[]; unlinked: string[]; deletedServerLabels: Record<string, string> }> {
   const startable: string[] = [];
   const unlinked: string[] = [];
+  // Unlinked servers whose marker says the server itself was deleted, with
+  // the `/<slug>` that `raft-computer detach` takes.
+  const deletedServerLabels: Record<string, string> = {};
   for (const serverId of serverIds) {
     const attachment = await readServerAttachment(slockHome, serverId);
-    if (await readTerminalUnlinked(slockHome, serverId, attachment?.serverMachineId ?? null)) {
+    const marker = await readTerminalUnlinked(slockHome, serverId, attachment?.serverMachineId ?? null, attachment?.apiKey ?? null);
+    if (marker) {
       unlinked.push(serverId);
+      if (isDeletedServerMarker(marker)) {
+        deletedServerLabels[serverId] = formatServerSlugDisplay(attachment?.serverSlug ?? null);
+      }
     } else {
       startable.push(serverId);
     }
@@ -395,10 +416,10 @@ async function selectStartableTargets(
     const label = input.serverId === serverId ? input.serverLabel ?? serverId : serverId;
     throw new ComputerServiceError(
       "COMPUTER_MACHINE_UNLINKED",
-      buildTerminalUnlinkedMessage(slockHome, serverId, label),
+      buildTerminalUnlinkedMessage(slockHome, serverId, label, deletedServerLabels[serverId] ?? null),
     );
   }
-  return { startable, unlinked };
+  return { startable, unlinked, deletedServerLabels };
 }
 
 /**
@@ -492,6 +513,13 @@ function describeNotReady(reason: MachineReadinessReason): string {
   }
 }
 
+/** The last `raft-computer: <reason>` line a runner wrote before exiting EX_CONFIG (residentDaemonStartupRefusalOrExit). */
+function lastStartupRefusalLine(logTail: string): string | null {
+  const lines = logTail.split(/\r?\n/).filter((line) => line.startsWith("raft-computer: "));
+  const last = lines.at(-1)?.slice("raft-computer: ".length).trim();
+  return last ? last : null;
+}
+
 async function buildTimeoutMessage(
   slockHome: string,
   serverIds: string[],
@@ -502,9 +530,32 @@ async function buildTimeoutMessage(
   const missing = serverIds.filter((id) => !ready.has(id));
   for (const serverId of missing) {
     const logTail = await readRunnerLogTail(serverRunnerLogReadFallback(slockHome, serverId));
+    const label = input.serverId === serverId ? input.serverLabel ?? serverId : serverId;
+    if (hasDeletedServerHandshake(logTail)) {
+      const attachment = await readServerAttachment(slockHome, serverId);
+      const deletedServerLabel = attachment?.serverSlug ? formatServerSlugDisplay(attachment.serverSlug) : label;
+      return (
+        `Timed out waiting for ${label} to start because the server rejected this Computer as server_not_found. ` +
+        `${deletedServerAdvice(deletedServerLabel)} Inspect ${serviceLogPath(slockHome)} and ` +
+        `${serverRunnerLogReadFallback(slockHome, serverId)[0]} for details.`
+      );
+    }
+    // The runner exited EX_CONFIG (e.g. the daemon refusing the retired
+    // RAFT_DAEMON_OAR_HOST_DISABLED): the service keeps it degraded and does
+    // not restart it, so name the refusal instead of a generic timeout. Under
+    // the external installer this is the candidate start failing (one rollback,
+    // kept in the installer's start-failure diagnostic), not a crash to retry.
+    if (await readFatalConfig(slockHome, serverId)) {
+      const refusal = lastStartupRefusalLine(logTail);
+      return (
+        `${label} refused to start on its configuration (exit ${EX_CONFIG_EXIT_CODE}) and is not restarted` +
+        (refusal ? `: ${refusal}` : ".") +
+        ` Fix that, then run \`raft-computer restart ${serverId}\`. Inspect ` +
+        `${serverRunnerLogReadFallback(slockHome, serverId)[0]} for details.`
+      );
+    }
     if (!hasUnlinkedComputerHandshake(logTail)) continue;
 
-    const label = input.serverId === serverId ? input.serverLabel ?? serverId : serverId;
     return (
       `Timed out waiting for ${label} to start because the server rejected this Computer as ` +
       `computer_machine_unlinked. The server has unlinked or deleted this Computer/machine; ` +
@@ -573,15 +624,23 @@ async function startInner(input: StartInput, options: StartOptions = {}): Promis
   const attached = await listAttachedServerIds(slockHome);
   options.signal?.throwIfAborted?.();
   if (attached.length === 0) {
+    // A machine that was attached before is not new: attach would strand its agents on the old machine.
+    const history = await readLocalComputerHistory(slockHome);
     throw new ComputerServiceError(
       "NO_ATTACHMENT",
-      "No server attachments yet. Run `raft-computer attach /<serverSlug>` first.",
+      history
+        ? `No server attachments now. ${describeLocalComputerHistory(history)}`
+        : "No server attachments yet. Run `raft-computer attach /<serverSlug>` first.",
     );
   }
   if (input.serverId && !attached.includes(input.serverId)) {
+    // That server was attached before: attaching it again would strand its agents on the old machine.
+    const prior = await readPriorServerConnection(slockHome, input.serverId);
     throw new ComputerServiceError(
       "NOT_ATTACHED",
-      `Not attached to server ${input.serverId}. Run \`raft-computer attach ${input.serverId}\` first or omit the argument.`,
+      prior
+        ? `Not attached to server ${input.serverId} now. ${describeLocalComputerHistory({ servers: [prior], adoptionLogPath: null })}`
+        : `Not attached to server ${input.serverId}. Run \`raft-computer attach ${input.serverId}\` first or omit the argument.`,
     );
   }
 
@@ -598,13 +657,13 @@ async function startInner(input: StartInput, options: StartOptions = {}): Promis
     foreground: !!input.foreground,
   });
 
-  const { startable: managedTargets, unlinked } = await selectStartableTargets(
+  const { startable: managedTargets, unlinked, deletedServerLabels } = await selectStartableTargets(
     slockHome,
     requestedTargets,
     input,
   );
   if (unlinked.length > 0) {
-    emit(options, { kind: "start.skipped_unlinked", serverIds: unlinked });
+    emit(options, { kind: "start.skipped_unlinked", serverIds: unlinked, deletedServerLabels });
   }
   options.signal?.throwIfAborted?.();
 

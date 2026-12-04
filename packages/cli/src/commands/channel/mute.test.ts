@@ -55,6 +55,75 @@ test("channel mute output carries self-explaining attention details", () => {
   assert.match(output, /To unmute: raft channel unmute #engineering/);
 });
 
+test("[#wg-ax:#59] channel unmute output reports muted-period count with latest/dismiss commands, or nothing posted", () => {
+  const withBacklog = formatChannelMuteResult("#ch", {
+    activityMuted: false,
+    muteFromSeq: null,
+    mutedPeriodUnread: 30,
+    attention: {
+      state: "unmuted",
+      ordinaryActivity: "Future ordinary activity for #ch wakes you again. Messages from the muted period are not pushed.",
+      catchUp: "should not duplicate headline",
+      muteCommand: "raft channel mute #ch",
+    },
+  });
+  assert.equal(
+    withBacklog.split("\n")[0],
+    "Unmuted #ch: new activity here wakes you again. The 30 messages posted while it was muted won't be pushed to you, not even when you restart; raft inbox check lists them until you read past them. Latest: raft message read --target \"#ch\" --limit 10. Skip them all: raft inbox dismiss --target \"#ch\"",
+  );
+  assert.doesNotMatch(withBacklog, /should not duplicate headline/);
+  assert.doesNotMatch(withBacklog, /Future ordinary activity for #ch wakes you again/);
+
+  const single = formatChannelMuteResult("#ch", {
+    activityMuted: false,
+    muteFromSeq: null,
+    mutedPeriodUnread: 1,
+    attention: { state: "unmuted" },
+  });
+  assert.equal(
+    single.split("\n")[0],
+    "Unmuted #ch: new activity here wakes you again. The 1 message posted while it was muted won't be pushed to you, not even when you restart; raft inbox check lists it until you read past it. Latest: raft message read --target \"#ch\" --limit 10. Skip it: raft inbox dismiss --target \"#ch\"",
+  );
+
+  const empty = formatChannelMuteResult("#ch", {
+    activityMuted: false,
+    changed: true,
+    muteFromSeq: null,
+    mutedPeriodUnread: 0,
+    attention: { state: "unmuted" },
+  });
+  assert.equal(
+    empty.split("\n")[0],
+    "Unmuted #ch: new activity here wakes you again. No unread messages from while it was muted.",
+  );
+
+  const neverMuted = formatChannelMuteResult("#ch", {
+    activityMuted: false,
+    changed: false,
+    muteFromSeq: null,
+    attention: {
+      state: "unmuted",
+      ordinaryActivity: "#ch is already unmuted.",
+      muteCommand: "raft channel mute #ch",
+    },
+  });
+  assert.equal(neverMuted.split("\n")[0], "#ch is already unmuted.");
+  assert.doesNotMatch(neverMuted, /No unread messages from while it was muted/);
+  assert.equal(neverMuted.split("\n").filter((line) => line === "#ch is already unmuted.").length, 1);
+
+  const alreadyUnmutedWithBacklog = formatChannelMuteResult("#ch", {
+    activityMuted: false,
+    changed: false,
+    muteFromSeq: null,
+    mutedPeriodUnread: 2,
+    attention: { state: "unmuted" },
+  });
+  assert.equal(
+    alreadyUnmutedWithBacklog.split("\n")[0],
+    "#ch is already unmuted. The 2 messages posted while it was muted won't be pushed to you, not even when you restart; raft inbox check lists them until you read past them. Latest: raft message read --target \"#ch\" --limit 10. Skip them all: raft inbox dismiss --target \"#ch\"",
+  );
+});
+
 test("channel mute command resolves channel and calls agent mute endpoint", async () => {
   const { io, stdout, stderr } = memoryIo();
   const requests: Array<{ method: string; path: string }> = [];

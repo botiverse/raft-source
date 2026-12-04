@@ -1,53 +1,59 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useIntl } from "react-intl";
+import { isRailBrowserOwner, railBrowserOwner } from "@botiverse/raft-shared";
 import type { DesktopWebPreviewRaftSignInBridge } from "@botiverse/raft-shared";
 
 import { lazyDialog } from "../../boot/deferredUi";
+import { showToast } from "../../components/toastBridge";
 import { useAuthStore } from "../../store/authStore";
-import {
-  DESKTOP_BROWSER_RAFT_SIGN_IN_FLAG_KEY,
-  prefetchServerFeatureFlags,
-  readServerFeatureFlag,
-  subscribeServerFeatureFlags,
-} from "../../store/serverFeatureFlags";
+import { useRailPlacesStore } from "../../store/railPlacesStore";
 import { useServerStore } from "../../store/serverStore";
+import { afterShownPageLoads, shownBrowserOwner } from "../webPreview/browserViews";
 import { getDesktopBridge } from "../../utils/desktopBridge";
-import { desktopBrowserSignInRequest, isRegisteredReturnAddress, lookUpRegisteredReturnAddresses } from "./desktopBrowserSignInRequest";
+import { desktopBrowserSignInRequest, isRegisteredReturnAddress, lookUpSignInAppFirst, registeredReturnAddresses } from "./desktopBrowserSignInRequest";
+import { approveWithoutConfirm, firstSignInLookupServer, signInDecidedBy, signInSkipTarget } from "./desktopBrowserSignInSkip";
 import type { DesktopBrowserSignInRequest } from "./desktopBrowserSignInRequest";
+import type { SignInLookup } from "./desktopBrowserSignInSkip";
 
-// Only a desktop shell with the feature on ever opens it (and it brings the whole setup page): not in the shell bundle.
+// Only a desktop shell with the bridge ever opens it (and it brings the whole setup page): not in the shell bundle.
 const DesktopBrowserSignInSheet = lazyDialog(() => import("./DesktopBrowserSignInSheet").then((module) => ({ default: module.DesktopBrowserSignInSheet })));
-
-const notOnServer = () => false;
-
-/**
- * Whether desktop_browser_raft_sign_in_v0 is on for the Server, as the last
- * evaluation says. Not useServerFeatureFlag: that keeps a flag on for a
- * mounted reader after it is turned off, and this host is always mounted, so
- * turning the flag off would not reach it until the app restarted.
- */
-function useSignInFlag(serverId: string | null): boolean {
-  useEffect(() => {
-    void prefetchServerFeatureFlags(serverId);
-  }, [serverId]);
-  const read = useCallback(() => readServerFeatureFlag(serverId, DESKTOP_BROWSER_RAFT_SIGN_IN_FLAG_KEY), [serverId]);
-  return useSyncExternalStore(subscribeServerFeatureFlags, read, notOnServer);
-}
 
 interface ShownRequest extends DesktopBrowserSignInRequest {
   /** Who was signed in, and which Server showed, when it arrived. */
   accountId: string;
   serverId: string | null;
+  /** The App whose page in the main area asked (an App opened from the rail), by its name; null: a page beside a conversation. */
+  railApp: string | null;
+}
+
+/**
+ * The App in the main area whose page shows now (a rail-owned browser, railBrowserOwner), by the name its place has,
+ * or `fallback` where its place isn't read; null where the page showing is beside a conversation, or none shows. Only
+ * a page that shows can ask to sign in (the shell's rule), so this is the App that asked.
+ */
+function railAppAsking(fallback: string | null): string | null {
+  const owner = shownBrowserOwner();
+  if (!isRailBrowserOwner(owner)) return null;
+  const places = useRailPlacesStore.getState().snapshot;
+  const app = places?.placeableApps.find((each) => railBrowserOwner(places.serverId, each.clientId) === owner);
+  return app?.name ?? fallback;
 }
 
 function SignInHost({ bridge }: { bridge: DesktopWebPreviewRaftSignInBridge }) {
+  const { formatMessage } = useIntl();
+  // The toast is worded in the language at the time of the sign-in; read through a ref so the listener stays put.
+  const formatRef = useRef(formatMessage);
+  useEffect(() => {
+    formatRef.current = formatMessage;
+  }, [formatMessage]);
   const accountId = useAuthStore((state) => state.user?.id ?? null);
   // Signed out for certain: the session was read and there is none (not "still loading", not "server unreachable").
   const signedOut = useAuthStore((state) => state.initialized && !state.user && !state.accessToken && !state.refreshToken);
-  const serverId = useServerStore((state) => state.current?.id ?? null);
-  const enabled = useSignInFlag(serverId);
   const [shown, setShown] = useState<ShownRequest | null>(null);
   /** The request whose App is being looked up before anything is shown, if any. */
   const checking = useRef<string | null>(null);
+  /** A sign-in toast waiting for the page it signed in to load (afterShownPageLoads), cancelled on unmount. */
+  const toastWait = useRef<(() => void) | null>(null);
 
   // Listening before the shell is armed: no request can arrive unheard.
   useEffect(() => {
@@ -65,18 +71,48 @@ function SignInHost({ bridge }: { bridge: DesktopWebPreviewRaftSignInBridge }) {
       // One request at a time: the shell has ended the one before (`onClosed`), so only the newest is looked up.
       checking.current = request.requestId;
       const serverId = useServerStore.getState().current?.id ?? null;
-      const serverIds = useServerStore.getState().servers.map((server) => server.id);
-      // Before anything shows: the request must name the return address the App is registered with.
-      void lookUpRegisteredReturnAddresses(request, serverIds).then((registered) => {
+      const servers = useServerStore.getState().servers;
+      // Before anything shows: the request must name the return address the App is registered with. The Server the
+      // decision prefers (the one the request names, else the conversation's) is asked first, and where its answer
+      // alone decides as every Server's would, no other is asked: the slowest of many Servers gates nothing then.
+      const first = firstSignInLookupServer(request, servers, serverId);
+      const decides = (lookup: SignInLookup) => signInDecidedBy(request, lookup, servers, serverId);
+      void lookUpSignInAppFirst(request, servers.map((server) => server.id), first, decides).then(async (lookups) => {
         // Ended by the shell, or replaced, while the App was looked up.
         if (checking.current !== request.requestId) return;
-        checking.current = null;
-        if (!isRegisteredReturnAddress(request.returnUrl, registered) || useAuthStore.getState().user?.id !== account) {
+        if (!isRegisteredReturnAddress(request.returnUrl, registeredReturnAddresses(lookups)) || useAuthStore.getState().user?.id !== account) {
+          checking.current = null;
           // No sheet, no name: the shell forgets it, its tab says so and raises nothing for a while.
           refuse(request.requestId);
           return;
         }
-        setShown({ ...request, accountId: account, serverId });
+        // Already consented to, for everything it asks, where the sheet would sign in (#proj-workspace:#357): approved
+        // without the sheet. The server checks the consent again; any refusal or failure shows the sheet instead.
+        const skip = signInSkipTarget(request, lookups, servers, serverId);
+        if (skip) {
+          const url = await approveWithoutConfirm(request, skip);
+          if (checking.current !== request.requestId) return;
+          if (url && useAuthStore.getState().user?.id === account) {
+            checking.current = null;
+            bridge.complete(request.requestId, url);
+            // Once the page it signed in has loaded: a toast over the page shows a still of it for the toast's life,
+            // and taken now that still is the page on its way, blank (afterShownPageLoads).
+            toastWait.current?.();
+            toastWait.current = afterShownPageLoads(() => {
+              toastWait.current = null;
+              showToast({ type: "success", title: formatRef.current({ id: "desktopBrowserSignIn.signedInWithoutAsking" }, { app: skip.name }) });
+            });
+            return;
+          }
+        }
+        checking.current = null;
+        if (useAuthStore.getState().user?.id !== account) {
+          refuse(request.requestId);
+          return;
+        }
+        // The App's name as Raft registered it, where its place in the main area isn't read.
+        const registered = lookups.find((lookup) => typeof lookup.client.name === "string")?.client.name;
+        setShown({ ...request, accountId: account, serverId, railApp: railAppAsking(registered ?? null) });
       });
     });
     const offClosed = bridge.onClosed((requestId) => {
@@ -87,23 +123,26 @@ function SignInHost({ bridge }: { bridge: DesktopWebPreviewRaftSignInBridge }) {
       offRequest();
       offClosed();
       checking.current = null;
+      toastWait.current?.();
+      toastWait.current = null;
     };
   }, [bridge]);
 
-  // Whoever is signed in, with the flag on or off, and before arming: an account that follows another with no
-  // signed-out state in between (on a Server where the flag is off it is never armed) must not find the apps of the
-  // one before still signed in. The shell empties the browser's storage when its record names another account.
+  // Whoever is signed in, before arming: an account that follows another with no signed-out state in between must
+  // not find the apps of the one before still signed in. The shell empties the browser's storage when its record
+  // names another account.
   useEffect(() => {
     if (accountId) bridge.account?.(accountId);
   }, [accountId, bridge]);
 
+  // Armed while someone is signed in, on every Server; disarmed when nobody is, or before the next account is armed.
   useEffect(() => {
-    if (!enabled || !accountId) return;
+    if (!accountId) return;
     bridge.arm(accountId);
     return () => bridge.disarm();
-  }, [accountId, bridge, enabled]);
+  }, [accountId, bridge]);
 
-  // Every sign-out, whether or not the flag is on now: the shell empties the browser's storage if this feature ever served it.
+  // Every sign-out: the shell empties the browser's storage if this feature ever served it.
   useEffect(() => {
     if (signedOut) bridge.signedOut();
   }, [bridge, signedOut]);
@@ -125,6 +164,7 @@ function SignInHost({ bridge }: { bridge: DesktopWebPreviewRaftSignInBridge }) {
       key={shown.requestId}
       request={shown}
       preferredServerId={shown.serverId}
+      railApp={shown.railApp}
       onResult={handleResult}
       onClose={handleClose}
     />
@@ -133,11 +173,14 @@ function SignInHost({ bridge }: { bridge: DesktopWebPreviewRaftSignInBridge }) {
 
 /**
  * Raft Desktop: "Sign in with Raft" pressed on a page of the built-in browser
- * finishes here, without a second Raft sign-in (desktop_browser_raft_sign_in_v0).
- * Mounted once in the app. It tells the shell who is signed in (`account`,
- * whatever the flag says), when the feature is on for that account (`arm`)
- * and when nobody is signed in (`signedOut`), and
- * shows the consent sheet for each request the shell raises. In a browser, or
+ * finishes here, without a second Raft sign-in.
+ * Mounted once in the app. It tells the shell who is signed in (`account`),
+ * arms it for that account (`arm`, before which no request is raised) and
+ * tells it when nobody is signed in (`signedOut`), and
+ * shows the consent sheet for each request the shell raises, unless the person
+ * already consented to that App for everything it asks, where the sheet would
+ * sign them in: that one is approved without the sheet, and a toast says so
+ * (desktopBrowserSignInSkip.ts). In a browser, or
  * on a shell without `webPreview.raftSignIn`, it is nothing.
  */
 export function DesktopBrowserSignInHost() {

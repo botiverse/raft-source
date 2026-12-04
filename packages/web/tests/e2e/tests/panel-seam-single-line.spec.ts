@@ -1,7 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { loginViaApi } from "../fixtures/auth";
 import { waitForSeedState } from "../fixtures/seedState";
-import { dismissOwnerOnboarding } from "../fixtures/session";
 
 // #proj-frontend task #741: where two panes meet there is exactly one line.
 // A pane whose left side is already bounded (by the sidebar, or by a modal
@@ -34,37 +33,4 @@ test("settings: the sidebar owns the seam; the settings panel draws no left edge
   expect(seam.paneX).toBeCloseTo(seam.sidebarX, 0);
   expect(seam.sidebarRight).toBeGreaterThan(0);
   expect(seam.paneLeft).toBe(0);
-});
-
-test("task sheet: the modal frame owns its left edge; the thread inside draws none", async ({ page, request }) => {
-  const seed = await waitForSeedState();
-  const login = await loginViaApi(request, seed);
-  await dismissOwnerOnboarding(request, seed, login.accessToken);
-  const headers = { Authorization: `Bearer ${login.accessToken}`, "X-Server-Id": seed.server.id };
-
-  const parent = await request.post(`${seed.urls.api}/api/messages`, {
-    headers,
-    data: { channelId: seed.channel.id, content: `seam task ${Date.now()}` },
-  });
-  expect(parent.ok()).toBeTruthy();
-  const { id: messageId } = await parent.json() as { id: string };
-  const converted = await request.post(`${seed.urls.api}/api/tasks/convert-message`, { headers, data: { messageId } });
-  expect(converted.ok()).toBeTruthy();
-
-  await page.setViewportSize({ width: 1440, height: 900 });
-  await page.goto(`/s/${seed.server.slug}/channel/${seed.channel.id}`);
-  const card = page.locator(`#message-${messageId}`).first();
-  await card.scrollIntoViewIfNeeded();
-  await card.getByTestId("message-task-badge").click();
-
-  const modal = page.getByTestId("task-thread-modal");
-  await expect(modal).toBeVisible();
-  const threadRoot = modal.locator('[data-slot="thread-panel-root"]');
-  await expect(threadRoot).toBeVisible();
-  // The raft dialog frame draws its seam as a 1px ring (box-shadow), not a
-  // border; the thread inside draws neither.
-  await expect(modal).toHaveAttribute("data-slot", "dialog-surface");
-  expect(await modal.evaluate((el) => getComputedStyle(el).boxShadow)).toMatch(/0px 0px 0px 1px/);
-  await expect(threadRoot).toHaveCSS("border-left-width", "0px");
-  expect(await threadRoot.evaluate((el) => getComputedStyle(el).boxShadow)).not.toMatch(/0px 0px 0px 1px/);
 });

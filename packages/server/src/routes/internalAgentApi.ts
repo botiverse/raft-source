@@ -1,14 +1,19 @@
+import { recordChannelMutedAfterHint } from "../services/channelMuteHint";
+import { isVoiceCallRecordForAgent } from "../services/inboxUnreadEligibility";
+import { countAgentMutedPeriodUnreadForChannels } from "../services/channelUnmuteWindow";
 import { markAgentProgress } from "../services/agentProgressMarks";
-import { AGENT_LOUNGE_OUTSIDER_REFUSAL, isLoungeOutsiderAgent } from "../services/agentLoungeService";
+import { listNotStartedAgents } from "../services/notStartedAgents";
+import { AGENT_LOUNGE_JOIN_REFUSAL, AGENT_LOUNGE_REMINDER_REFUSAL, getLoungeAgentNames, isLoungeOutsiderAgent } from "../services/agentLoungeService";
 import { wakeForEventsMergedSinceHandover } from "../services/appItemWakeCoalescing";
 import { renderAgentFacingContents } from "../services/agentFacingContent";
 import { JointChannelAccessChangedError } from "../lib/channelActorPermissions";
 import { DmPeerNotMemberError } from "../services/dmSendPolicy";
 import { AGENT_CONTEXT_READ_DEFAULT_LIMIT, AGENT_CONTEXT_SEARCH_DEFAULT_LIMIT, channelSupportsRoles, CONTINUATIONS_PILOT_FEATURE_FLAG_KEY, CONTINUATIONS_PILOT_RUNTIMES, RAFT_CLIENT_VERSION_HEADER, raftbenchFindingsQuerySchema, type AgentContextQuery } from "@botiverse/raft-shared";
 import { hasRaftbenchReaderGrant, readFindings } from "../raftbench/readers";
-import { AGENT_GATED_WRITES, agentTaskWriteKey, agentWriteTaskNumber, agentTaskThreadTarget, formatAgentTaskCommandHint, type AgentGatedTaskWriteAction, formatAgentTaskRef, formatAgentTaskRefTail, formatHint, isSubConversationType, parseAgentTaskRef, RAFT_HINTS, TASK_TARGET_USE_TASK_COMMAND_ERROR_CODE, type AgentApiHistoryQuery } from "@botiverse/raft-shared";
+import { AGENT_GATED_WRITES, agentTaskWriteKey, agentWriteTaskNumber, agentTaskThreadTarget, formatAgentTaskCommandHint, type AgentGatedTaskWriteAction, formatAgentTaskRef, formatAgentTaskRefTail, formatHint, isSubConversationType, parseAgentTaskRef, RAFT_HINTS, TASK_TARGET_USE_TASK_COMMAND_ERROR_CODE, stripLeadingBomIfString, type AgentApiHistoryQuery } from "@botiverse/raft-shared";
 import { AGENT_API_ARTIFACT_MAX_REVIEW_COMMENTS, raftbenchContextQuerySchema, raftbenchReportSchema } from "@botiverse/raft-shared";
-import { checkTaskAssignReason, checkTaskCreateStatus, checkTaskStatusReason, isTaskCreateStatus, TASK_ASSIGN_REASON_REQUIRED, TASK_ASSIGN_REASON_REQUIRED_MESSAGE, TASK_ASSIGN_REASON_UNCHANGED, TASK_ASSIGN_REASON_UNCHANGED_MESSAGE } from "@botiverse/raft-shared";
+import { NO_SESSION_LAUNCH_LIVE_CODE, RAFT_NO_SESSION_HEADER } from "@botiverse/raft-shared";
+import { checkTaskAssignReason, checkTaskCreateStatus, checkTaskStatusReason, isTaskCreateStatus, TASK_ASSIGN_REASON_REQUIRED, TASK_ASSIGN_REASON_REQUIRED_MESSAGE, TASK_ASSIGN_REASON_UNCHANGED, TASK_ASSIGN_REASON_UNCHANGED_MESSAGE, TASK_HANDOFF_TO_PERSON_NOTE } from "@botiverse/raft-shared";
 import { readContext as readRaftbenchContext, submitReport as submitRaftbenchReport, RaftbenchError } from "../raftbench/service";
 import { getAppInstallationSetup } from "../services/appSetupService";
 import { issueAgentAudienceJwt, AgentAudienceJwtError } from "../services/agentAudienceJwtService";
@@ -77,7 +82,6 @@ import {
   AGENT_API_ATTACHMENT_DOWNLOAD_URL_UNAVAILABLE_RESPONSE,
   ATTENTION_HINT_COPY_VERSION,
   ATTENTION_HINT_SCHEMA,
-  DAEMON_CAPABILITY_MODEL_SEEN_BOUNDARY,
   EXTERNAL_AGENT_ACTIVITY_INGEST_SCHEMA,
   AGENT_TURN_ENDED_MAX_SHOWN_TARGETS,
   AGENT_TURN_ENDED_OUTCOMES,
@@ -88,16 +92,19 @@ import {
   RAFT_AGENT_STATUS_VALUES,
   RAFT_CLIENT_CAPABILITIES_HEADER,
   hasForwardedResolveCapability,
+  hasResolveBodyPagesCapability,
   hasInboxItemsCapability,
   hasReminderAppCliCapability,
   buildApmFreshnessDecisionProducerFactId,
   agentApiContract,
   getAgentApiResponseKind,
   type AgentApiAttachmentCommentsResponse,
+  type AgentMessageActionCardStatus,
   type AgentApiFeedbackLocatorListQuery,
   type AgentApiContractRoute,
   type AgentApiHeldFreshnessResponse,
   type AgentApiTaskWriteUnseen,
+  type AgentApiTaskResultTo,
   type AgentApiMessageEnvelope,
   type AgentApiRequestBodyByRoute,
   type AgentApiRequestParamsByRoute,
@@ -132,7 +139,6 @@ import {
   type ReminderStatus,
   type ServerId,
   type TaskStatus,
-  failpoints,
   AGENT_API_MESSAGE_SEARCH_DEFAULT_LIMIT,
   AGENT_API_MESSAGE_SEARCH_MAX_LIMIT,
   AGENT_API_INBOX_DEFAULT_LIMIT,
@@ -140,6 +146,17 @@ import {
   type AgentApiInboxListQuery,
   type AgentApiInboxListResponse,
   type AgentApiHistoryResponse,
+  AGENT_INBOX_READ_MAX_BYTES,
+  AGENT_READ_PAGE_BUDGET,
+  agentReadTextSize,
+  cutAgentReadBody,
+  fitAgentReadPage,
+  formatAgentHistoryMessageLine,
+  formatAgentMessageLine,
+  pageAgentReadBody,
+  type AgentMessageLike,
+  type AgentReadPageCut,
+  type AgentReadRowSize,
   AGENT_API_ASSISTANT_INBOX_DEFAULT_LIMIT,
   AGENT_API_ASSISTANT_INBOX_MAX_LIMIT,
   AGENT_API_ASSISTANT_MESSAGES_DEFAULT_LIMIT,
@@ -170,6 +187,7 @@ import { recordExternalTurnEndSnapshot, takeExternalTurnEndSnapshot } from "../s
 import { isAssistantWeChatActive, recordAssistantTurnTriggers } from "../services/wechatTurn";
 import { markWeChatMirrorInTransaction } from "../services/wechatMirrorDecision";
 import { recordIntegrationAuditEvent, recordIntegrationAuditEventBestEffort } from "../services/integrationAuditService";
+import { clearAgentWorkingObjects } from "../services/agentObjectWorking";
 import { shownSnapshotTargets } from "../services/turnEndUnreadSnapshot";
 import { settleUnowedReadBacklog } from "../services/unowedReadBacklog";
 import * as assistantService from "../services/assistantService";
@@ -179,6 +197,7 @@ import * as assistantOwnerSettingsService from "../services/assistantOwnerSettin
 import * as assistantNotifyService from "../services/assistantNotifyService";
 import * as assistantSendAsOwnerService from "../services/assistantSendAsOwnerService";
 import * as assistantForwardAsOwnerService from "../services/assistantForwardAsOwnerService";
+import * as agentForwardService from "../services/agentForwardService";
 import { assistantReachesApp } from "../services/assistantRouteAllowlist";
 import { publishOwnerArtifact, readOwnerArtifact } from "../services/assistantOwnerArtifacts";
 import { publishOwnerArtifactAsOwner } from "../services/assistantOwnerArtifactAsOwner";
@@ -195,6 +214,8 @@ import * as idempotentAgentApiService from "../services/agentApiIdempotencyServi
 import * as attachmentCommentService from "../services/attachmentCommentService";
 import { renderAgentCommentScopedContent } from "../services/attachmentCommentAnchorLabel";
 import * as channelService from "../services/channelService";
+import { renamedChannelTarget, reusedChannelNameNote } from "../services/channelNameHistory";
+import { withThreadReplyCounts } from "./historyThreadMetadata";
 import { agentRefusalBody } from "../lib/agentServerRoleRequired";
 import { readPositionSettleMs, scheduleDeferredReadAdvance, settledReadThroughSeq } from "../services/readPositionSettle";
 import { commitAgentInboxLatePending, recordAgentInboxAck, recordAgentInboxLatePending } from "../services/agentInboxLateRows";
@@ -202,6 +223,7 @@ import { commitAgentInboxLatePending, recordAgentInboxAck, recordAgentInboxLateP
 /** Rows the deferred read-advance check scans in (fromSeq, toSeq]; a history page is at most 100. */
 const DEFERRED_READ_ADVANCE_SCAN_LIMIT = 500;
 import { CHANNEL_NOT_FOUND_BODY } from "./channelAccessDenial";
+import { agentMessageActionCardStatus } from "../services/actionCardAgentStatus";
 import * as messageService from "../services/messageService";
 import { AgentContextQueryRateLimiter, handleAgentContextQuery } from "../services/agentContextQueryApi";
 import {
@@ -218,16 +240,20 @@ import {
   type MessageCardRefusal,
   type MessageCardSend,
 } from "../services/messageCardService";
+import { admitAppBotHandleDmOpen } from "../services/appBotIdentityService";
 import {
-  admitMessageCardActionsSend, assertMessageCardActionsAllowed, MessageCardActionsRefusedError, messageCardSenderApp, resolveMessageCardFor,
+  admitMessageCardActionsSend, assertMessageCardActionsAllowed, MessageCardActionsRefusedError, messageCardMemberHandle, messageCardSenderApp, resolveMessageCardFor,
 } from "../services/messageCardActionService";
 import {
   isMessageCardMetadata, MESSAGE_CARD_ERROR_CODES, messageCardActingButtons, messageCardForUser, refusalSentenceProblem, type MessageCard, type MessageCardActions,
+  type AgentMessageSourceTask,
 } from "@botiverse/raft-shared";
 import {
   loadCanonicalTaskFactsByMessageId,
   refreshQueuedAgentTaskProjections,
   withAgentSourceTasks,
+  withAgentTaskAssigneeMarks,
+  loadAgentSourceTasksByMessageId,
 } from "../services/messageTaskProjection";
 import * as mentionDeliveryOccurrenceService from "../services/mentionDeliveryOccurrenceService";
 import { projectMentionDeliveryForSender } from "../services/senderMentionDeliveryProjection";
@@ -237,6 +263,7 @@ import * as serverService from "../services/serverService";
 import * as machineService from "../services/machineService";
 import * as agentScopesService from "../services/agentScopesService";
 import * as oauthService from "../services/oauthService";
+import * as appReleaseNotesService from "../services/appReleaseNotesService";
 import { resolveAgentFacingPromptText } from "../services/appPromptTextService";
 import * as integrationAppQueryService from "../services/integrationAppQueryService";
 import * as reminderCrud from "../apps/reminder/crud";
@@ -263,15 +290,15 @@ import {
   resolveTaskChannelSurface,
   isHistoricalJointTaskReadOnly,
   isTaskConversationReadOnly,
+  isTaskConversationReadOnlyById,
   type TaskChannelSurface,
   type TaskSurfaceChannel,
 } from "../services/taskChannelSurface";
-import { emitTaskCreated, emitTaskDeleted, emitTaskMessageNew } from "../services/taskRealtimeEvents";
-import { isTaskV2ConversationsEnabled, isTaskV2ConversationsEnabledForChannel, readTaskV2ConversationsEnabled, INVALID_TASK_SOURCE_STEP, isPreTaskSourceCli, taskSourceRequiredRefusal } from "../services/taskConversationsGate";
-import { creatorSourceMessageContent, postTaskCreatorSourceMessage, TASK_SOURCE_MESSAGE_TOO_LONG_REFUSAL, taskCreatorSourceSendRefusal } from "../services/taskCreatorSourceMessage";
-import { isV2Task, pendingTaskConversationFollowReason, taskUsesOwnConversation, type TaskModeFields } from "../services/taskV2Mode";
+import { emitTaskCreated, emitTaskDeleted } from "../services/taskRealtimeEvents";
+import { INVALID_TASK_SOURCE_STEP, taskSourceRequiredRefusal } from "../services/taskSource";
+import { pendingTaskConversationFollowReason } from "../services/taskV2Mode";
 import {
-  describeTaskMutation,
+  broadcastTasksUpdated,
   emitTaskMutationToSurfaces,
   ensureTaskConversationAndBroadcast,
   withTaskConversationEnsured,
@@ -314,9 +341,10 @@ import { emitThreadFollowersUpdated } from "../services/threadFollowerRealtimeSe
 import { listTaskConversationsByParentChannel, resolveLocalTaskConversationId } from "../services/taskConversationService";
 import { paginateHistoryProbe } from "./historyCursor";
 import {
-  buildServerInfoAgentSummaries,
+  buildServerInfoAgentsWithComputers,
   buildServerInfoHumanSummaries,
   findServerInfoAgentSummaryByName,
+  listAgentVisibleComputers,
   findServerInfoHumanSummaryByName,
   buildAgentProfileView,
   filterAgentVisibleHumansForHiddenDirectory,
@@ -325,7 +353,7 @@ import {
 } from "./internal";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { managedMcpAgentErrorMessage } from "./managedMcpAgentErrors";
-import { formatManagedMcpPromptName, MCP_CALL_INTERNAL_ERROR_TEXT } from "@botiverse/raft-shared";
+import { formatManagedMcpPromptName, formatManagedMcpWhoCanConnect, MCP_CALL_INTERNAL_ERROR_TEXT } from "@botiverse/raft-shared";
 import {
   agents,
   appBotBindings,
@@ -356,6 +384,7 @@ import {
   HISTORY_TARGET_REQUIRED_REFUSAL,
   JOIN_CHANNEL_ARCHIVED_REFUSAL,
   JOINT_CHANNEL_ADD_ONLY_REFUSAL,
+  JOINT_TASK_CONVERSATION_READ_ONLY_REFUSAL,
   JOINT_TASK_READ_ONLY_REFUSAL,
   LEAVE_CHANNEL_ARCHIVED_REFUSAL,
   NOT_A_THREAD_REFUSAL,
@@ -415,6 +444,9 @@ import {
   SERVER_GONE_FOR_AVATAR_REFUSAL,
   installationSuspendedRefusal,
   MARKETPLACE_LIMIT_INVALID_REFUSAL,
+  readChannelNotFoundRefusal,
+  sendTargetNotFoundRefusal,
+  taskChannelNotFoundRefusal,
   targetNotFoundRefusal,
   unwritableTargetRefusal,
   UPLOAD_CHANNEL_REQUIRED_REFUSAL,
@@ -460,22 +492,28 @@ import {
   taskAssignRefusal,
   taskResourceReceiptRefusal,
   threadAnchorNotFoundRefusal,
+  agentMessageTooLongRefusal,
 } from "./agentRouteRefusals";
+import { handleInboxAppFollow, handleInboxAppMute } from "./agentAppNotificationChoicesRoutes";
 import { consumeReadAgentEvent, handleInboxDismiss, handleInboxRead, inboxItemsListFields, inboxRowsForTargets, type ServeConversationReadSink, isAssistantRequest as isAssistantInboxRequest, refuseInboxItemsDisabled, reminderItemsDeclared } from "./agentInboxItemsRoutes";
-import { inboxItemsEnabled, withinPageBudget } from "../services/agentInboxItems";
+import { inboxItemsEnabled } from "../services/agentInboxItems";
 import { handleFocus, handleFocusList, handleUnfocus, refuseAgentFocusDisabled } from "./agentFocusRoutes";
 import { agentFocusEnabled } from "../services/agentFocusService";
+import { heldCutPreviewUnseenEnabled, heldReadAdvance, heldSeqsHandedOver } from "../services/heldContextShown";
 import {
+  appBotForHandle,
   isThreadTarget,
   parseAppSubjectDmTarget,
+  resolveAppBotForHandleDm,
   rejectUnwritableTaskConversation,
   resolveAgentTaskRefConversation,
   resolveWritableAgentTarget,
   taskRefOfMessageTarget,
 } from "./agentWritableTarget";
 import { isDurableAgentInboxMessage, type AgentOrchestrator } from "../services/agentOrchestrator";
+import { noSessionPostMark } from "../services/messagePostOrigin";
 import type { Server as SocketServer } from "socket.io";
-import { announceTaskClaim, announceTaskCreationAssignment, announceTasksCreatedFromSourceMessages, buildTaskAmendNotice, buildTaskAssignmentNotice, buildTaskStatusNotice, postTaskConversationNotice, publishTaskResourceReceiptLine } from "../services/taskConversationNotice";
+import { announceTaskClaim, announceTaskCreationAssignment, announceTasksCreatedFromSourceMessages, buildTaskAmendNotice, buildTaskAssignmentNotice, buildTaskReleaseNoticeMetadata, buildTaskStatusNotice, postTaskConversationNotice, taskPreviousAssignee, publishTaskResourceReceiptLine } from "../services/taskConversationNotice";
 import { taskV2ClaimByMessageRefusal, taskV2ConvertRefusal } from "../services/taskV2UseCreate";
 import type { AgentCapability } from "../services/agentCredentialService";
 import { getCdnStorage, getStorage, isStorageTimeoutError } from "../services/storageService";
@@ -558,10 +596,14 @@ import {
 } from "./serverLabs";
 import { produceMcpConnectionCard } from "../services/managedMcpConnectionCardService";
 import {
+  appAllowsMemberPersonalAccounts,
   executeManagedMcpCall,
   getManagedMcpRuntimeSnapshot,
+  isMcpConnectionAuthorized,
+  mcpPersonalOwnerWaitRefusal,
   ManagedMcpServiceError,
 } from "../services/managedMcpService";
+import { mcpPersonalAccountsEnabled } from "../services/managedMcpPersonalAccounts";
 import { ManagedMcpCredentialError } from "../services/managedMcpCredentialService";
 import {
   findMcpAppForService,
@@ -576,7 +618,7 @@ import { subscribeAgentCredentialRevocation } from "../services/agentCredentialR
 import { ManagedMcpGatewayError, managedMcpFailureTraceAttrs } from "../services/managedMcpGateway";
 import { ManagedMcpOAuthError } from "../services/managedMcpOAuthService";
 import { getHostedRuntimeSummary } from "../services/agentRuntimeProvisionService";
-import { requestTraceErrorCode, setRequestTraceActionType, setRequestTraceErrorCode, setRequestTraceRateLimiter } from "../middleware/requestObservability";
+import { requestTraceErrorCode, setRequestTraceActionType, setRequestTraceErrorCode, setRequestTraceInvalidField, setRequestTraceInvalidRule, setRequestTraceRateLimiter } from "../middleware/requestObservability";
 import {
   FeedbackLocatorIngestError,
   ingestFeedbackLocator,
@@ -598,7 +640,12 @@ export const internalAgentApiRouter: RouterType = Router();
 // malformed id is indistinguishable from a foreign one — guarding would leak
 // the difference (internalAgentApi.auth/senderMentionDeliveries tests).
 guardUuidPathParams(internalAgentApiRouter, {
-  channelId: "Channel",
+  channelId: {
+    resource: "Channel",
+    // PATCH /channels/:channelId also accepts `dm:@peer` for DM announcement updates (#proj-chat:#47);
+    // every other `:channelId` route stays UUID-only.
+    allow: (req, value) => req.method === "PATCH" && req.route?.path === "/channels/:channelId" && /^dm:@/iu.test(value),
+  },
 });
 
 async function syncReminderToComputer(
@@ -1181,7 +1228,8 @@ function agentApiRequestValidators<K extends AgentApiRouteKey>(routeKey: K): Req
  * taking it back) has no legacy twin: it takes action:prepare, as the prepare
  * of the card it withdraws did. Nor has actionOperations (GET
  * /prepare-action/operations, `raft action prepare --list`), which takes
- * action:prepare too.
+ * action:prepare too, nor have actionList (GET /actions) and actionView (GET
+ * /actions/:messageId), an agent reading its own cards, which take it as well.
  *
  * channelMemberRole (POST /channels/member-role, `raft channel set-role`) has
  * no legacy twin: it takes channel:update, as a channel admin's other
@@ -1205,6 +1253,8 @@ export const AGENT_API_ROUTE_GRANTS: Partial<Record<AgentApiRouteKey, AgentScope
   attachmentUploadSessionComplete: "attachment:upload",
   messageSend: "message:send",
   messageSendV2: "message:send",
+  // #wg-ax:#47: no legacy twin; forwarding is sending (source visibility uses canView).
+  messageForward: "message:send",
   messageReactionAdd: "message:send",
   messageReactionRemove: "message:send",
   // RFC 082: no legacy twin; updating a card is sending (§6 rule 5: no new grant).
@@ -1215,6 +1265,9 @@ export const AGENT_API_ROUTE_GRANTS: Partial<Record<AgentApiRouteKey, AgentScope
   // RFC 081: no legacy twin; reading or dismissing an inbox item is reading history.
   inboxRead: "message:read",
   inboxDismiss: "message:read",
+  // #proj-apps:#101: the agent's own choices about the App notices it reads.
+  inboxAppFollow: "message:read",
+  inboxAppMute: "message:read",
   messageSearch: "message:read",
   channelJoin: "channel:join",
   channelLeave: "channel:leave",
@@ -1240,6 +1293,9 @@ export const AGENT_API_ROUTE_GRANTS: Partial<Record<AgentApiRouteKey, AgentScope
   taskIdleNudge: "task:read",
   actionPrepare: "action:prepare",
   actionWithdraw: "action:prepare",
+  // An agent's own cards (`raft action list` / `view`): what its prepares made.
+  actionList: "action:prepare",
+  actionView: "action:prepare",
   // What `raft action prepare --list` lists: what prepare would take.
   actionOperations: "action:prepare",
 };
@@ -1312,6 +1368,7 @@ function registerAgentApiRoute<K extends AgentApiRouteKey>(
 export const AGENT_API_WRITE_BUDGET_ROUTES: Partial<Record<AgentApiRouteKey, AgentApiWriteBudgetClass>> = {
   messageSend: "messages",
   messageSendV2: "messages",
+  messageForward: "messages",
   taskReply: "messages",
   assistantSendAsOwner: "messages",
   assistantForwardAsOwner: "messages",
@@ -1335,6 +1392,9 @@ export const AGENT_API_WRITE_BUDGET_ROUTES: Partial<Record<AgentApiRouteKey, Age
   focus: "otherWrites",
   // RFC 081: posts nothing, but a loop of `--before` calls is bounded here (one unit a call).
   inboxDismiss: "otherWrites",
+  // #proj-apps:#101: the agent's own App choices; posts nothing, bounded like a follow.
+  inboxAppFollow: "otherWrites",
+  inboxAppMute: "otherWrites",
   actionPrepare: "otherWrites",
   integrationAppPrepare: "otherWrites",
   migrationRetry: "otherWrites",
@@ -1384,6 +1444,10 @@ function agentApiWriteUnits(operation: string, body: unknown): number {
     return Math.min(100, new Set(ids.filter((id): id is string => typeof id === "string" && id.trim().length > 0).map((id) => id.trim())).size);
   }
   if (operation === "taskCreate") return Array.isArray(record.tasks) ? record.tasks.length : 1;
+  if (operation === "messageForward") {
+    const count = Array.isArray(record.targets) ? record.targets.length : 0;
+    return count >= 1 && count <= agentForwardService.MAX_AGENT_FORWARD_TARGETS ? count : 1;
+  }
   if (operation === "artifactReview") {
     // A review the route refuses for its size (400 TOO_MANY_COMMENTS) posts nothing: one write, not its comments.
     const count = Array.isArray(record.comments) ? record.comments.length : 0;
@@ -1488,9 +1552,56 @@ export function agentApiWriteBudget(routeKind: AgentApiWriteBudgetClass, operati
  */
 const NOT_PROGRESS_POST_ROUTES: ReadonlySet<AgentApiRouteKey> = new Set<AgentApiRouteKey>(["inboxRead", "contextSearch", "contextRead", "resolveChannel", "taskIdleNudge", "inboxRows"]);
 
+/**
+ * #154: a request a `raft proc` job made through its agent's daemon proxy
+ * while the agent has no session (RAFT_NO_SESSION_HEADER). Read only on a
+ * Computer's runner key (`issued_via = 'computer'`): that key reaches the
+ * Server only through its daemon's proxy, which sets the header itself and
+ * strips a caller's copy. On any other key (a person's, an App's) the header
+ * is ignored and the request is an ordinary one.
+ *
+ * The daemon is the authority for "the agent has no live launch" (it holds
+ * the launches' registrations and sets the header only without one). This
+ * check is a second line, from this replica's cache
+ * (AgentOrchestrator.agentHasLiveLaunch): when it sees a live launch, the
+ * request is refused with a retryable 409 (NO_SESSION_LAUNCH_LIVE_CODE), never
+ * served as an ordinary one, which would show the job unseen messages and move
+ * the agent's read state. The daemon sends it once more on the live launch.
+ * Decided once per request (req.noSessionAgentRequest).
+ */
+const resolveNoSessionRequest: RequestHandler = (req, res, next) => {
+  req.noSessionAgentRequest = false;
+  const agentId = req.actingAgentId;
+  if (!agentId || req.principalKind !== "agent_credential" || req.agentCredentialIssuedVia !== "computer"
+    || req.header(RAFT_NO_SESSION_HEADER) !== "1") {
+    next();
+    return;
+  }
+  const orchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator | undefined;
+  const launchId = req.header("x-agent-launch-id") ?? null;
+  if (orchestrator?.agentHasLiveLaunch(agentId, launchId) === true) {
+    addTraceEvent("agent_api.no_session.read", { outcome: "refused_live_launch" });
+    const handle = orchestrator.cachedAgentHandle(agentId);
+    refuse(res, 409, {
+      code: NO_SESSION_LAUNCH_LIVE_CODE,
+      error: `${handle ? `@${handle}` : "This agent"} has a session again; send the same request again in a few seconds.`,
+    });
+    return;
+  }
+  addTraceEvent("agent_api.no_session.read", { outcome: "honored" });
+  req.noSessionAgentRequest = true;
+  next();
+};
+
+/** #154: whether this request is a background job's while its agent has no session (resolveNoSessionRequest). */
+export function isNoSessionAgentRequest(req: Request): boolean {
+  return req.noSessionAgentRequest === true;
+}
+
 const markAgentProgressOnSuccess: RequestHandler = (req, res, next) => {
   const agentId = req.actingAgentId;
-  if (agentId) {
+  // #154: a background job's call while its agent has no session is no progress of the agent's.
+  if (agentId && !isNoSessionAgentRequest(req)) {
     res.once("finish", () => {
       if (res.statusCode >= 200 && res.statusCode < 300) markAgentProgress(agentId);
     });
@@ -1509,6 +1620,7 @@ function mountAgentApiRoute(routeKey: AgentApiRouteKey, handlers: RequestHandler
   const writeBudget = AGENT_API_WRITE_BUDGET_ROUTES[routeKey];
   const routeHandlers: RequestHandler[] = [
     ...before,
+    resolveNoSessionRequest,
     requireAgentCapability(route.capability),
     ...(grant ? [requireAgentGrant(grant)] : []),
     ...(writeBudget ? [agentApiWriteBudget(writeBudget, routeKey)] : []),
@@ -1636,6 +1748,7 @@ type AgentApiMessageSource = Record<string, unknown> & {
     amendedAt: Date | string | null;
     amendedByType: "user" | "agent" | "system" | null;
     amendedByName: string | null;
+    amendedByNoCurrentHandle?: true;
     source: "tasks_current_projection";
   };
 };
@@ -1653,6 +1766,13 @@ function toAgentApiTimestamp(value: unknown): string | undefined {
     return Number.isNaN(value.getTime()) ? undefined : value.toISOString();
   }
   return typeof value === "string" ? value : undefined;
+}
+
+/** `action_card` of an action card message (the card as this agent reads it), or nothing for any other message. */
+function agentActionCardEnvelopeField(actionMetadata: unknown, viewerAgentId: string, sender: { senderType?: unknown; senderId?: unknown }): { action_card?: AgentMessageActionCardStatus } {
+  // The agent that prepared a card posted its carrier: the carrier's sender, when the metadata no longer names it.
+  const status = agentMessageActionCardStatus(actionMetadata, viewerAgentId, sender.senderType === "agent" && sender.senderId === viewerAgentId);
+  return status ? { action_card: status } : {};
 }
 
 function toAgentApiMessageEnvelope(
@@ -1689,6 +1809,8 @@ function toAgentApiMessageEnvelope(
     timestamp,
     // RFC 082: `card=r<revision>` in the reader's header; `content` is the card's fallback.
     ...agentMessageCardField("actionMetadata" in message ? message.actionMetadata : null, messageCardForNames),
+    // An action card's state in words, and whether this agent prepared it (`raft message read` prints one line under it).
+    ...agentActionCardEnvelopeField((messageEnvelopeFields as { actionMetadata?: unknown }).actionMetadata, viewerAgentId, message as { senderType?: unknown; senderId?: unknown }),
     ...(message.taskCurrentProjection && {
       taskCurrentProjection: {
         ...message.taskCurrentProjection,
@@ -1779,6 +1901,7 @@ function inferAgentApiSendTargetKind(target: unknown): string {
   if (typeof target !== "string") return "missing";
   const trimmed = target.trim();
   if (!trimmed) return "missing";
+  if (trimmed.startsWith("lounge:@")) return trimmed.slice("lounge:@".length).includes(":") ? "lounge_thread" : "lounge";
   if (trimmed.startsWith("dm:") && trimmed.includes(":")) return "dm_thread";
   if (trimmed.startsWith("dm:")) return "dm";
   if (trimmed.startsWith("#") && trimmed.includes(":")) return "channel_thread";
@@ -1863,6 +1986,7 @@ async function buildDriveByJoinedToPostAttention(
 function buildAgentChannelMuteResponse(
   channel: { id: string; name: string },
   state: channelService.InboxTargetActivityMuteState,
+  mutedPeriodUnread?: number,
 ) {
   const channelRef = `#${channel.name}`;
   if (state.activityMuted) {
@@ -1880,16 +2004,36 @@ function buildAgentChannelMuteResponse(
           "A task in this channel notifies this agent only when it personally @mentions you — being a task does not pierce channel mute.",
         ],
         threadBoundary: "Channel mute suppresses ordinary Activity from this channel only. Threads you follow keep delivering independently until you unfollow them.",
-        catchUp: `Messages remain in ${channelRef} history. Open or read the channel to catch up; unmute does not backfill Activity suppressed while muted.`,
+        catchUp: `Messages posted while muted stay in ${channelRef} history and are not pushed to you, now or after you unmute. After unmuting, ${formatHint(RAFT_HINTS.inboxList())} counts them so you can read the latest or skip them.`,
       },
     };
   }
+  const mutedCount = Math.max(0, mutedPeriodUnread ?? 0);
+  if (!state.changed && mutedCount === 0) {
+    return {
+      ...state,
+      attention: {
+        state: "unmuted",
+        muteFromSeq: null,
+        ordinaryActivity: `${channelRef} is already unmuted.`,
+        muteCommand: `raft channel mute ${channelRef}`,
+        muteApi: `POST /internal/agent-api/channels/${channel.id}/mute`,
+      },
+    };
+  }
+  const catchUp = mutedCount > 0
+    ? `The ${mutedCount} ${mutedCount === 1 ? "message" : "messages"} posted while it was muted won't be pushed to you, not even when you restart; ${formatHint(RAFT_HINTS.inboxList())} lists ${mutedCount === 1 ? "it" : "them"} until you read past ${mutedCount === 1 ? "it" : "them"}. Latest: ${formatHint(RAFT_HINTS.messageRead({ target: channelRef, limit: 10 }))}. ${mutedCount === 1 ? "Skip it" : "Skip them all"}: ${formatHint(RAFT_HINTS.inboxDismiss({ target: channelRef }))}`
+    : "No unread messages from while it was muted.";
   return {
     ...state,
+    mutedPeriodUnread: mutedCount,
     attention: {
       state: "unmuted",
       muteFromSeq: null,
-      ordinaryActivity: `Future ordinary activity for ${channelRef} can be promoted again. Activity suppressed during the muted period is not backfilled.`,
+      ordinaryActivity: state.changed
+        ? `Future ordinary activity for ${channelRef} wakes you again. Messages from the muted period are not pushed.`
+        : `${channelRef} is already unmuted. Messages from the muted period are not pushed.`,
+      catchUp,
       muteCommand: `raft channel mute ${channelRef}`,
       muteApi: `POST /internal/agent-api/channels/${channel.id}/mute`,
     },
@@ -1958,6 +2102,12 @@ type AgentFreshnessEvaluation = {
   formalMentionFacts: Awaited<ReturnType<typeof attestedSendService.getFormalMentionFacts>>;
   useAttentionFacts: boolean;
   seenExactSeqs: number[];
+  /**
+   * Every exact seq the hold leaves out of its counts and window: the ones the
+   * request attests plus the top-level messages the agent replied to in their
+   * thread. `seenExactSeqs` alone still decides how far a read advances.
+   */
+  excludedExactSeqs: number[];
   /** The agent's server's history window, read once per write and reused by the hold. */
   historyWindow: HistoryWindow;
   /** Only chat messages count (`counts: "chat"`): system notices are left out of every count and window. */
@@ -1998,10 +2148,22 @@ async function evaluateAgentFreshness(input: {
   // whose messages are all behind it has nothing new.
   const historyWindow = await getServerHistoryWindowForRead(serverId);
   const createdAfter = historyWindow.cutoff;
-  const hasClientSeenBoundary = typeof seenUpToSeq === "number" && Number.isFinite(seenUpToSeq);
-  const clientSeenUpToSeq = hasClientSeenBoundary
+  const hasRequestSeenBoundary = typeof seenUpToSeq === "number" && Number.isFinite(seenUpToSeq);
+  const requestSeenUpToSeq = hasRequestSeenBoundary
     ? Math.max(0, Math.floor(seenUpToSeq))
     : 0;
+  // The hold asks what is new since the agent last looked, not which messages
+  // it never read (#triage:#591, Tenny #wg-ax msg=c4cca967). Its own last
+  // message here went through this hold, so it was current then: nothing up
+  // to it counts, in any context. Per conversation: the channel's top level,
+  // a thread and a task conversation each have their own.
+  const ownPostSeq = await attestedSendService.getLatestOwnPostSeq(messageChannelId, agentId, {
+    afterSeq: requestSeenUpToSeq,
+    latestSeq: Number.MAX_SAFE_INTEGER,
+    createdAfter,
+  });
+  const hasClientSeenBoundary = hasRequestSeenBoundary || ownPostSeq > 0;
+  const clientSeenUpToSeq = Math.max(requestSeenUpToSeq, ownPostSeq);
   // With a model-seen boundary the anchor is searched only after it: a
   // message at or before the boundary cannot be unseen, so every hold and its
   // context come out the same. Found nothing after it: the boundary stands in
@@ -2048,25 +2210,37 @@ async function evaluateAgentFreshness(input: {
       && seq > attestedBoundarySeq
       && seq <= latestFreshnessSeq))]
     .slice(0, 2_500);
+  // A top-level message the agent answered in its thread: it saw that one
+  // (the root only; a thread reply says nothing about the rest of the channel).
+  const repliedRootSeqs = useAttentionFacts && latestFreshnessSeq > attestedBoundarySeq
+    ? await attestedSendService.listRepliedRootSeqs(messageChannelId, agentId, {
+      afterSeq: attestedBoundarySeq,
+      latestSeq: latestFreshnessSeq,
+      createdAfter,
+    })
+    : [];
+  const excludedExactSeqs = [...new Set([...seenExactSeqs, ...repliedRootSeqs])];
   const newMessageCount = latestFreshnessSeq > attestedBoundarySeq
     ? useAttentionFacts
       ? await attestedSendService.countAgentAttentionMessagesAfterSeq(agentId, channelId, attestedBoundarySeq, {
         excludeSender: selfSender,
         latestSeq: latestFreshnessSeq,
-        excludeExactSeqs: seenExactSeqs,
+        excludeExactSeqs: excludedExactSeqs,
         createdAfter,
         chatOnly,
       })
       : await attestedSendService.countMessagesAfterSeq(messageChannelId, attestedBoundarySeq, {
         excludeSender: selfSender,
         latestSeq: latestFreshnessSeq,
-        excludeExactSeqs: seenExactSeqs,
+        excludeExactSeqs: excludedExactSeqs,
         createdAfter,
         chatOnly,
       })
     : 0;
   const attestedTargetType = toAttestedSendTargetType(channelType);
-  const boundarySource = hasClientSeenBoundary
+  const boundarySource = ownPostSeq > requestSeenUpToSeq
+    ? "own_post"
+    : hasClientSeenBoundary
     ? "client_seen"
     : seenExactSeqs.length > 0
       ? "client_seen_exact"
@@ -2079,7 +2253,7 @@ async function evaluateAgentFreshness(input: {
         channelId,
         attestedBoundarySeq,
         latestFreshnessSeq,
-        seenExactSeqs,
+        excludedExactSeqs,
         createdAfter,
       )
     : { count: 0, firstMessageId: null, firstHandle: null };
@@ -2095,6 +2269,7 @@ async function evaluateAgentFreshness(input: {
     formalMentionFacts,
     useAttentionFacts,
     seenExactSeqs,
+    excludedExactSeqs,
     historyWindow,
     chatOnly,
   };
@@ -2142,7 +2317,7 @@ async function listRecentFreshnessMessagesAfterSeq(
   // identity of the send target once and label each held envelope with it.
   const identity = await messageService.resolveAgentConversationIdentity(agentServerId, agentId, channelId);
   const forNames = await messageCardForNames(recentMessages);
-  return (await withAgentMessageReactions(await withAgentSourceTasks(recentMessages, undefined, agentServerId))).map((message) => ({
+  return (await withAgentMessageReactions(await withAgentTaskAssigneeMarks(await withAgentSourceTasks(recentMessages)))).map((message) => ({
     ...toAgentApiMessageEnvelope(message, typeof message.content === "string" ? message.content : "", agentId, forNames),
     ...identity,
   }));
@@ -2152,7 +2327,8 @@ async function listRecentFreshnessMessagesAfterSeq(
  * Shows a gated write the messages its conversation has that the model has
  * not seen (the bounded window), and books them as shown: the agent's read
  * position moves and their delivery is acknowledged only when every counted
- * message is in the window. A hold returns them in place of the write; an
+ * message is in the window (and, with `held_cut_preview_unseen_v0`, shown
+ * whole); otherwise only the rows handed over are acknowledged. A hold returns them in place of the write; an
  * applied write that attaches them (agentWriteLanding.ts `attach`) returns
  * them with its result.
  */
@@ -2188,49 +2364,94 @@ async function showUnseenContext(req: Request, input: {
         evaluation.historyWindow,
         {
           excludeSender: { senderType: "agent", senderId: agentId },
-          excludeExactSeqs: seenExactSeqs,
+          excludeExactSeqs: evaluation.excludedExactSeqs,
           chatOnly: evaluation.chatOnly,
         },
       );
   const heldSeqs = heldMessages
     .map((message) => Number((message as { seq?: unknown }).seq))
     .filter((seq) => Number.isInteger(seq) && seq > 0);
+  const attentionHoldCount = latestSeq > boundarySeq
+    ? useAttentionFacts
+      ? await attestedSendService.countAgentAttentionMessagesAfterSeq(agentId, channelId, boundarySeq, {
+        excludeSender: { senderType: "agent", senderId: agentId },
+        latestSeq,
+        excludeExactSeqs: evaluation.excludedExactSeqs,
+        chatOnly: evaluation.chatOnly,
+      })
+      : await attestedSendService.countMessagesAfterSeq(evaluation.messageChannelId, boundarySeq, {
+        excludeSender: { senderType: "agent", senderId: agentId },
+        latestSeq,
+        excludeExactSeqs: evaluation.excludedExactSeqs,
+        chatOnly: evaluation.chatOnly,
+      })
+    : 0;
+  const shownMessageCount = heldMessages.length;
+  // With `held_cut_preview_unseen_v0`, a row whose preview is cut was not
+  // handed to the agent (services/heldContextShown.ts); the hold is still
+  // recorded as shown (recordAgentContextReturned below).
+  const cutPreviewUnseen = await heldCutPreviewUnseenEnabled(agentServerId);
+  const wholeSeqs = heldSeqsHandedOver(heldMessages, cutPreviewUnseen);
+  // How far the read position moves (services/heldContextShown.ts
+  // heldReadAdvance). With the flag on, a row cut here, a row the agent
+  // attests in seenExactSeqs (an earlier hold may have shown it only cut;
+  // Tenny, #wg-ax:#41 4d3b6e2c) or a row the context cap left out is not
+  // handed over: the position stops before the first such row, so it and
+  // every row after it stay unread and are delivered as usual; whole rows
+  // before it are read (#wg-ax:#41 6a2ec987). Marking an unhanded row read
+  // would drop it from the agent's inbox (an external agent never receives
+  // it otherwise).
+  const advance = heldReadAdvance({
+    heldMessages,
+    cutPreviewUnseen,
+    countedRows: attentionHoldCount,
+    latestSeq,
+    seenExactSeqs,
+    boundarySeq,
+  });
+  const showedEveryHeldMessage = advance.kind === "full";
+  const skipsAttestedRows = cutPreviewUnseen && seenExactSeqs.length > 0;
+  // Recorded after the decision so the event says what the hold did with the
+  // rows it showed: how many were cut, and how many whole rows stay unread
+  // because the read position did not move (#wg-ax:#41 bde614dd).
   recordAgentContextReturned({
     source: input.source,
     agentId,
     channelId,
     ...agentRequestContextFromHeaders(req.headers),
     seqs: heldSeqs,
+    heldOutcome: {
+      cutPreviewUnseen,
+      rowsCut: heldSeqs.length - heldSeqsHandedOver(heldMessages, true).length,
+      readAdvanced: !withhold && showedEveryHeldMessage,
+      readAdvanceSkipped: skipsAttestedRows,
+      rowsWholeLeftUnread: !withhold && !showedEveryHeldMessage ? wholeSeqs.length : 0,
+      // rowsAdvancedPartial + rowsWholeAfterFirstProblem = rowsWholeLeftUnread.
+      rowsAdvancedPartial: !withhold ? advance.rowsAdvancedPartial : 0,
+      rowsWholeAfterFirstProblem: !withhold && !showedEveryHeldMessage ? advance.rowsWholeAfterFirstProblem : 0,
+      attestedRowsHeldBack: skipsAttestedRows ? seenExactSeqs.length : 0,
+      boundarySeq,
+      boundarySource: evaluation.boundarySource,
+      seenExactCount: seenExactSeqs.length,
+      ...(input.source === "hold" ? {
+        holdCount: freshnessHoldCount({
+          boundarySource: evaluation.boundarySource,
+          boundarySeq,
+          seenExactCount: seenExactSeqs.length,
+          withhold,
+          attentionHoldCount,
+          shownMessageCount,
+        }).holdCount,
+      } : {}),
+    },
   });
-  const attentionHoldCount = latestSeq > boundarySeq
-    ? useAttentionFacts
-      ? await attestedSendService.countAgentAttentionMessagesAfterSeq(agentId, channelId, boundarySeq, {
-        excludeSender: { senderType: "agent", senderId: agentId },
-        latestSeq,
-        excludeExactSeqs: seenExactSeqs,
-        chatOnly: evaluation.chatOnly,
-      })
-      : await attestedSendService.countMessagesAfterSeq(evaluation.messageChannelId, boundarySeq, {
-        excludeSender: { senderType: "agent", senderId: agentId },
-        latestSeq,
-        excludeExactSeqs: seenExactSeqs,
-        chatOnly: evaluation.chatOnly,
-      })
-    : 0;
-  const shownMessageCount = heldMessages.length;
-  // The read position moves to latestSeq only when this hold showed every
-  // message it counts. When some were omitted (the context cap), they
-  // have not been handed to the agent; marking them read would drop them
-  // from its inbox (an external agent never receives them otherwise), so
-  // the position stays and they are delivered as usual.
-  const showedEveryHeldMessage = shownMessageCount >= attentionHoldCount;
-  if (!withhold && showedEveryHeldMessage) {
+  if (!withhold && advance.throughSeq !== null) {
     // Task #93 line B: the agent's own read is a side effect of the send; a read-state fence refusal must not fail
     // the send. Any other error still surfaces.
     const readState = await channelService.markRead(
       { kind: "agent", id: agentId },
       channelId,
-      latestSeq,
+      advance.throughSeq,
     ).catch((error: unknown) => {
       if (isReadMutationFenceRefusal(error)) return null;
       throw error;
@@ -2257,10 +2478,38 @@ async function showUnseenContext(req: Request, input: {
         latestSeq,
       ) ?? agentOrchestrator.acknowledgeDeliveredMessagesForChannel(agentId, channelId, heldSeqs);
     } else {
-      agentOrchestrator.acknowledgeDeliveredMessagesForChannel(agentId, channelId, heldSeqs);
+      agentOrchestrator.acknowledgeDeliveredMessagesForChannel(agentId, channelId, wholeSeqs);
     }
   }
   return { heldMessages, heldSeqs, attentionHoldCount, shownMessageCount };
+}
+
+/**
+ * The count a hold tells the agent. Without a model-seen boundary it is a
+ * bounded first-touch context, not the whole target history; a boundary of 0
+ * with nothing seen exactly proves nothing either (see renderAgentFreshnessHold).
+ */
+function freshnessHoldCount(input: {
+  boundarySource: string;
+  boundarySeq: number;
+  seenExactCount: number;
+  withhold: boolean;
+  attentionHoldCount: number;
+  shownMessageCount: number;
+}): { holdCount: number; hasModelSeenProof: boolean } {
+  // Exact seqs alone (no `seenUpToSeq`) prove nothing about the rest either:
+  // after a context change the send carries only what reached the model
+  // since (say one Focus body), and the server then falls back to the
+  // thread's parent. Counting everything after the parent told an agent "140
+  // unread" for messages its server read position had long covered (#wg-ax:#41,
+  // 11-21). It is a first touch of this context: count what is shown.
+  const attestsNothingSeen = input.boundarySource === "client_seen" && input.boundarySeq <= 0 && input.seenExactCount === 0;
+  // The agent's own last message here is as good a boundary as an attested one.
+  const hasModelSeenProof = (input.boundarySource === "client_seen" || input.boundarySource === "own_post") && !attestsNothingSeen;
+  const firstTouchContextCount = input.withhold
+    ? Math.min(input.attentionHoldCount, ATTESTED_SEND_HELD_CONTEXT_LIMIT)
+    : input.shownMessageCount;
+  return { holdCount: hasModelSeenProof ? input.attentionHoldCount : firstTouchContextCount, hasModelSeenProof };
 }
 
 /**
@@ -2320,15 +2569,31 @@ async function renderAgentFreshnessHold(req: Request, hold: {
   // Computer attests 0 for a task write's conversation its model has not
   // read in this context, so that the write is still checked
   // (agentCredentialProxy attestTaskWriteLanding). Its hold reads as a
-  // send's first touch, not "134 unread" with 131 "skipped". Only the
-  // count and the text: whether it holds, what it shows, the read position
-  // and `seenUpToSeq` come from the evaluation as before.
-  const attestsNothingSeen = boundarySource === "client_seen" && boundarySeq <= 0 && seenExactSeqs.length === 0;
-  const hasModelSeenProof = (boundarySource === "client_seen" || boundarySource === "client_seen_exact") && !attestsNothingSeen;
-  const firstTouchContextCount = withhold
-    ? Math.min(attentionHoldCount, ATTESTED_SEND_HELD_CONTEXT_LIMIT)
-    : shownMessageCount;
-  const holdCount = hasModelSeenProof ? attentionHoldCount : firstTouchContextCount;
+  // send's first touch, not "134 unread" with 131 "skipped". A first touch
+  // changes the count, the @mention count, the omitted count, the reason and
+  // holdReasons (context_first_touch); whether it holds, what it shows, the
+  // read position and `seenUpToSeq` come from the evaluation as before.
+  const { holdCount, hasModelSeenProof } = freshnessHoldCount({
+    boundarySource,
+    boundarySeq,
+    seenExactCount: seenExactSeqs.length,
+    withhold,
+    attentionHoldCount,
+    shownMessageCount,
+  });
+  const minShownSeq = heldSeqs.length > 0 ? Math.min(...heldSeqs) : null;
+  // A first touch names the @mentions among the rows it shows, not every one
+  // since the fallback boundary ("75 of these" for 3 rows shown).
+  const holdMentionCount = hasModelSeenProof || withhold || minShownSeq === null || mentionCount === 0
+    ? mentionCount
+    : (await attestedSendService.getFormalMentionFacts(
+        agentId,
+        channelId,
+        minShownSeq - 1,
+        latestSeq,
+        hold.evaluation.excludedExactSeqs,
+        hold.evaluation.historyWindow.cutoff,
+      )).count;
   const omittedMessageCount = !withhold && hasModelSeenProof
     ? Math.max(0, attentionHoldCount - shownMessageCount)
     : 0;
@@ -2336,7 +2601,6 @@ async function renderAgentFreshnessHold(req: Request, hold: {
   // in-the-moment sentence: true skipped count (omittedMessageCount,
   // attention semantics — never a seq span) plus the runnable --before
   // anchor (minShownSeq). Nothing is persisted or re-surfaced.
-  const minShownSeq = heldSeqs.length > 0 ? Math.min(...heldSeqs) : null;
   // Thread digest anchor: where this conversation started. Only fetched
   // for threads, only when context is shown, and only when the parent
   // is not already inside the displayed window.
@@ -2415,8 +2679,13 @@ async function renderAgentFreshnessHold(req: Request, hold: {
     ...(!withhold ? { ok: true } : {}),
     ...envelope.body,
     ...(!withhold
-      ? { mentionAnnotation: { formalMentionCount: mentionCount } }
+      ? { mentionAnnotation: { formalMentionCount: holdMentionCount } }
       : {}),
+    // No model-seen boundary: the latest window of a conversation this
+    // context has not shown, not "N unread" (agentText/hold.ts words it).
+    // "unread_messages" stays first so an older CLI still reads it as a hold
+    // over messages (it only knows that and the card reasons).
+    ...(!withhold && !hasModelSeenProof ? { holdReasons: ["unread_messages", "context_first_touch"] } : {}),
     ...(!withhold && action === "send"
       ? { continueAnywaySuggested: reholdCount >= 3 }
       : {}),
@@ -2451,16 +2720,14 @@ type TaskWriteLanding = { channelId: string; target: string };
 
 /**
  * The task's own conversation (`#channel:#N`), where its claim, release,
- * assignment and status lines are posted. Null when the task does not talk in
- * one (a pre-v2 task on a flag-off server) or it does not exist yet: then there
- * is nothing there to have missed.
+ * assignment and status lines are posted. Null when it does not exist yet:
+ * then there is nothing there to have missed.
  */
 async function taskConversationLanding(
   ctx: AgentApiTaskChannelContext,
   channel: string,
-  task: { id: string; taskNumber: number } & TaskModeFields,
+  task: { id: string; taskNumber: number },
 ): Promise<TaskWriteLanding | null> {
-  if (!taskUsesOwnConversation(task, await isTaskV2ConversationsEnabled(ctx.localChannel.serverId))) return null;
   const channelId = await resolveLocalTaskConversationId(task.id, ctx.channelId);
   const target = formatAgentTaskRef(channel, task.taskNumber);
   return channelId && target ? { channelId, target } : null;
@@ -2797,18 +3064,14 @@ async function resolveAgentApiTaskChannel(
 }
 
 /**
- * Task v2: `{ taskRef: "#channel:#7" }` for a task mutation's response when the
- * task talks in its own conversation (per-task mode, ../services/taskV2Mode:
- * a v2 task whatever the flag, any task where the initiating server has task
- * conversations on); the CLI then names the task by its ref. `{}` otherwise,
- * so flag-off responses for pre-v2 tasks keep their shape.
+ * Task v2: `{ taskRef: "#channel:#7" }` for a task mutation's response (every
+ * task talks in its own conversation); the CLI then names the task by its
+ * ref. `{}` when the channel has no ref form.
  */
-async function agentApiTaskRefField(
-  ctx: AgentApiTaskChannelContext,
+function agentApiTaskRefField(
   channel: string,
-  task: { taskNumber: number } & TaskModeFields,
-): Promise<{ taskRef?: string }> {
-  if (!taskUsesOwnConversation(task, await isTaskV2ConversationsEnabled(ctx.localChannel.serverId))) return {};
+  task: { taskNumber: number },
+): { taskRef?: string } {
   const taskRef = formatAgentTaskRef(channel, task.taskNumber);
   return taskRef ? { taskRef } : {};
 }
@@ -2828,8 +3091,10 @@ const AGENT_CREDENTIAL_REQUIRED_REFUSAL: RefusalInput = {
   error: "Task requests need an agent's own credential: send this request with the agent's API key.",
 };
 
-/** Another agent's lounge, which only its own agent takes part in (403 `agent_lounge_outsider`; the sentence is agentLoungeService's). */
-const AGENT_LOUNGE_OUTSIDER: RefusalInput = { code: "agent_lounge_outsider", error: AGENT_LOUNGE_OUTSIDER_REFUSAL };
+/** Joining another agent's lounge: nobody joins one, an agent posts there without (403 `agent_lounge_outsider`; the sentence is agentLoungeService's). */
+const AGENT_LOUNGE_JOIN_REFUSED: RefusalInput = { code: "agent_lounge_outsider", error: AGENT_LOUNGE_JOIN_REFUSAL };
+/** A reminder anchored in or firing into another agent's lounge (403 `agent_lounge_outsider`; the sentence is agentLoungeService's). */
+const AGENT_LOUNGE_REMINDER_REFUSED: RefusalInput = { code: "agent_lounge_outsider", error: AGENT_LOUNGE_REMINDER_REFUSAL };
 
 function refuseTaskNotFound(res: Response, channel: string, taskNumber: number): void {
   refuse(res, 404, taskNotFoundRefusal(channel, taskNumber));
@@ -2861,26 +3126,6 @@ function taskAmendRefusal(reason: string, channel: string, taskNumber: number): 
     default:
       return { code: "task_amend_rejected", error: reason };
   }
-}
-
-/** A message the task service would not convert into a task (409); its reasons are fixed strings (taskService.convertMessageToTask). */
-function taskConvertRefusal(reason: string): RefusalInput {
-  if (reason === "already converted") {
-    return { code: "already_converted", error: "That message is already a task, so it can't be converted again: work on the existing task instead." };
-  }
-  if (reason === "message not found" || reason === "message not in this channel") {
-    return { code: "message_not_found", error: "There is no such message in this channel to convert: use the id of a message in the channel the task goes on." };
-  }
-  if (reason.startsWith("thread messages")) {
-    return { code: "thread_target", error: "A thread's messages can't become tasks: create the task in the thread's channel instead." };
-  }
-  if (reason.startsWith("external projection messages")) {
-    return { code: "external_message", error: "A message mirrored from another workspace can't become a task here: create a new task that describes the work instead." };
-  }
-  if (reason.startsWith("system messages")) {
-    return { code: "system_message", error: "A system message can't become a task: if it describes something you should do, just do it; otherwise ignore it." };
-  }
-  return { code: "task_convert_rejected", error: reason };
 }
 
 function rejectAgentApiTaskWriteIfNeeded(canPost: boolean, res: Response): boolean {
@@ -3111,7 +3356,7 @@ function buildWakeHint(message: AgentMessage): AgentApiWakeHint | null {
 const loginRequiredWithConnectionCard = new WeakSet<object>();
 
 /** Exported for its status test only; routes call it from the handlers below. */
-export function sendManagedMcpAgentApiError(error: unknown, res: Response, context: { serverName?: string | null; toolName?: string | null; mcpServerId?: string | null; isCall?: boolean } = {}): void {
+export function sendManagedMcpAgentApiError(error: unknown, res: Response, context: { serverName?: string | null; toolName?: string | null; mcpServerId?: string | null; isCall?: boolean; membersCanConnect?: boolean } = {}): void {
   // The agent-facing words for the common failures (managedMcpAgentErrors),
   // also as suggestedNextAction, which raft-sdk shows as the next action (it
   // never shows a raw `error`); anything else keeps its original message.
@@ -3129,7 +3374,10 @@ export function sendManagedMcpAgentApiError(error: unknown, res: Response, conte
     res.status(status).json({
       ...body(error.code, error.message),
       ...(error.code === "managed_mcp_login_required"
-        ? { connectionRequested: loginRequiredWithConnectionCard.has(error) }
+        ? {
+            connectionRequested: loginRequiredWithConnectionCard.has(error),
+            ...(context.membersCanConnect !== undefined ? { membersCanConnect: context.membersCanConnect } : {}),
+          }
         : {}),
     });
     return;
@@ -3221,16 +3469,25 @@ registerAgentApiRoute(
               // A refusal from a Raft Apps tool (`raft_app_tools` / `raft_app_call`) names the App it
               // was about; the card is that App's, never the reserved Raft Apps id's.
               const cardApp = error.app ?? { id: request.mcpServerId, configVersion: request.expectedConfigVersion };
-              const card = await produceMcpConnectionCard({
-                serverId: req.serverId!,
-                agentId: req.actingAgentId!,
-                mcpServerId: cardApp.id,
-                // Admission already refused a stale `expectedConfigVersion` with `config_stale`, so
-                // by here this equals the server's current revision.
-                revision: cardApp.configVersion,
-                ...(request.origin ? { origin: request.origin } : {}),
-              });
-              if (card.cardMessageId) loginRequiredWithConnectionCard.add(error);
+              // No card when only the owner of the Agent's personal account can fix it (signing it in
+              // again: they get the sign-in notice; nobody pressing a card here could resolve it), nor
+              // when admission already admits the next call (the Connection came back in between),
+              // since a card posted then would sit open forever.
+              if (
+                !error.waitsOnPersonalOwner
+                && !(await isMcpConnectionAuthorized(getDb(), req.serverId!, req.actingAgentId!, cardApp.id))
+              ) {
+                const card = await produceMcpConnectionCard({
+                  serverId: req.serverId!,
+                  agentId: req.actingAgentId!,
+                  mcpServerId: cardApp.id,
+                  // Admission already refused a stale `expectedConfigVersion` with `config_stale`, so
+                  // by here this equals the server's current revision.
+                  revision: cardApp.configVersion,
+                  ...(request.origin ? { origin: request.origin } : {}),
+                });
+                if (card.cardMessageId) loginRequiredWithConnectionCard.add(error);
+              }
             } catch {
               // Best-effort. The refusal is the contract; failing to post a card must never turn a
               // denial into a success, nor replace the caller's error with a card-plumbing one.
@@ -3243,6 +3500,7 @@ registerAgentApiRoute(
           outcome: "success",
           result_block_count: result.content.length,
           remote_error: result.isError,
+          ...(result.account ? { account_kind: result.account.kind } : {}),
         }),
         onError: (error) => ({
           outcome: "error",
@@ -3255,13 +3513,29 @@ registerAgentApiRoute(
     ));
   } catch (error) {
     const request = req.body as AgentApiRequestBodyByRoute["managedMcpCall"];
-    const [named] = await getDb().select({ name: managedMcpServers.name }).from(managedMcpServers)
-      .where(and(eq(managedMcpServers.id, request.mcpServerId), eq(managedMcpServers.serverId, req.serverId!)))
+    // A refusal through the Raft Apps tools (`raft_app_tools` / `raft_app_call`) carries the real App id.
+    const targetAppId = error instanceof ManagedMcpServiceError && error.app ? error.app.id : request.mcpServerId;
+    const [named] = await getDb().select({
+      name: managedMcpServers.name,
+      enabled: managedMcpServers.enabled,
+      authMode: managedMcpServers.authMode,
+      membersCanConnect: managedMcpServers.membersCanConnect,
+    }).from(managedMcpServers)
+      .where(and(eq(managedMcpServers.id, targetAppId), eq(managedMcpServers.serverId, req.serverId!)))
       .limit(1)
       .catch(() => []);
+    const membersCanConnect = named
+      ? appAllowsMemberPersonalAccounts(named, await mcpPersonalAccountsEnabled(req.serverId!).catch(() => false))
+      : undefined;
     // Through `call_tool`, a refusal of the App tool it named is about that tool.
     const toolName = error instanceof ManagedMcpServiceError && error.toolName ? error.toolName : request.toolName;
-    sendManagedMcpAgentApiError(error, res, { serverName: named?.name ?? null, toolName, mcpServerId: request.mcpServerId, isCall: true });
+    sendManagedMcpAgentApiError(error, res, {
+      serverName: named?.name ?? null,
+      toolName,
+      mcpServerId: targetAppId,
+      isCall: true,
+      ...(membersCanConnect !== undefined ? { membersCanConnect } : {}),
+    });
   }
   },
 );
@@ -3407,16 +3681,8 @@ internalAgentApiRouter.post("/credentials/self/revoke", async (req, res) => {
  */
 async function agentContextFeatures(
   serverId: string,
-): Promise<{ reminderApp: boolean; vaultApp: boolean; taskConversations?: true; continuationsPilot?: true; enabledApps: string[] }> {
-  // Task v2: present (true) only on a server with task conversations, so the
-  // flag-off answer keeps its shape.
-  let taskConversations = false;
-  try {
-    taskConversations = await isTaskV2ConversationsEnabled(serverId);
-  } catch (error) {
-    console.warn("[agent-context] task conversations flag evaluation failed; reporting off", serializeErrorForLog(error));
-  }
-  // The continuation pilot: likewise present (true) only while on.
+): Promise<{ reminderApp: boolean; vaultApp: boolean; taskConversations: true; continuationsPilot?: true; enabledApps: string[] }> {
+  // The continuation pilot: present (true) only while on.
   let continuationsPilot = false;
   try {
     continuationsPilot = (await evaluateFeatureFlag({ key: CONTINUATIONS_PILOT_FEATURE_FLAG_KEY, serverId })).enabled;
@@ -3424,7 +3690,9 @@ async function agentContextFeatures(
     console.warn("[agent-context] continuations pilot flag evaluation failed; reporting off", serializeErrorForLog(error));
   }
   const presentWhileOn = {
-    ...(taskConversations ? { taskConversations: true as const } : {}),
+    // Task v2 is the only task implementation: always true, kept for older
+    // CLIs / Computers that still read it to pick their task wording.
+    taskConversations: true as const,
     ...(continuationsPilot ? { continuationsPilot: true as const } : {}),
   };
   // First-party apps on for the server (their registry ids),
@@ -3509,14 +3777,13 @@ registerAgentApiRoute("agentContext", async (req, res) => {
           audience: "self-hosted-runner" as const,
           text: buildRaftCliGuideMarkdown({
             handle: agent.name,
-            displayName: agent.displayName || agent.name,
+            // As it was set: the guide prints no display-name line for an agent without one.
+            displayName: agent.displayName ?? "",
             description: agent.description,
             serverName: server.name,
             serverRole,
           }, {
-            taskConversations: features.taskConversations === true,
-            // The DM rule lives in the task-conversations Tasks section: read only where that renders.
-            dmReplyPlacement: features.taskConversations === true && await dmReplyPlacementPromptEnabled(serverId),
+            dmReplyPlacement: await dmReplyPlacementPromptEnabled(serverId),
             enabledApps: guideApps,
             // RFC 081: entries 1 and 13 teach `raft inbox read` only where inbox
             // items are on, and only to a CLI that declares it has the command.
@@ -3566,20 +3833,30 @@ registerAgentApiRoute("serverInfo", async (req, res) => {
     const listedChannels = await channelService.listChannelsForAgent(serverId, actingAgentId);
     // Channel announcements: `announcement` on each channel that can have one, only while channel_announcement_v0 is on.
     const announcements = await resolveChannelAnnouncementsOf({ type: "agent", id: actingAgentId, serverId: asServerId(serverId) }, listedChannels);
-    const channels = listedChannels.map((channel) => ({
-      ...withChannelAnnouncement(channel, announcements),
-      id: asChannelId(channel.id),
-    }));
     // Archived channels stay out of `channels` (every listing reads it); the
     // count tells the agent they exist, and `?archived=include` lists them.
     // Same visibility as `channels`: a private archived channel the agent is
     // not in is neither listed nor counted.
-    const archivedChannels = req.query.archived === "include"
-      ? (await channelService.listChannelsForAgent(serverId, actingAgentId, { scope: "archived" })).map((channel) => ({ ...channel, id: asChannelId(channel.id), archived: true as const }))
+    const listedArchived = req.query.archived === "include"
+      ? await channelService.listChannelsForAgent(serverId, actingAgentId, { scope: "archived" })
       : undefined;
+    // Agent Lounges are addressed by their agent's current name (`lounge:@agent`): one query for all.
+    const loungeNames = await getLoungeAgentNames([...listedChannels, ...(listedArchived ?? [])].flatMap((channel) => channel.type === "channel" ? [channel.id] : []));
+    const loungeField = (channelId: string) => {
+      const loungeAgentName = loungeNames.get(channelId);
+      return loungeAgentName ? { loungeAgentName } : {};
+    };
+    const channels = listedChannels.map((channel) => ({
+      ...withChannelAnnouncement(channel, announcements),
+      id: asChannelId(channel.id),
+      ...loungeField(channel.id),
+    }));
+    const archivedChannels = listedArchived?.map((channel) => ({ ...channel, id: asChannelId(channel.id), archived: true as const, ...loungeField(channel.id) }));
     const archivedChannelCount = archivedChannels?.length ?? await channelService.countArchivedChannelsForAgent(serverId, actingAgentId);
     const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator | undefined;
-    const allAgents = await buildServerInfoAgentSummaries(serverId, agentOrchestrator);
+    // Computers only when this agent's role holds viewMachines (read on every
+    // request); `computers: null` and no `computer` on agents otherwise.
+    const { agents: allAgents, computers } = await buildServerInfoAgentsWithComputers(serverId, actingAgentId, agentOrchestrator);
 
     const humans = await buildServerInfoHumanSummaries(serverId, actingAgentId);
     const machine = agent.machineId ? await machineService.getMachine(asMachineId(agent.machineId)) : null;
@@ -3599,7 +3876,7 @@ registerAgentApiRoute("serverInfo", async (req, res) => {
       workspacePath: null,
     };
 
-    sendAgentApiResponse("serverInfo", res, { runtimeContext, serverRole, serverCapabilities: serverCapabilitiesWireView(serverRole), channels, archivedChannelCount, ...(archivedChannels ? { archivedChannels } : {}), agents: allAgents, humans });
+    sendAgentApiResponse("serverInfo", res, { runtimeContext, serverRole, serverCapabilities: serverCapabilitiesWireView(serverRole), channels, archivedChannelCount, ...(archivedChannels ? { archivedChannels } : {}), agents: allAgents, humans, computers });
   } catch (err) {
     sendJsonServerError(req, res, {
       error: "Failed to get server info",
@@ -3642,7 +3919,8 @@ registerAgentApiRoute(
 
       // serverInfo's lookup: exact name, agents before humans, the caller's directory.
       const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator | undefined;
-      const agentMatch = await findServerInfoAgentSummaryByName(serverId, name, agentOrchestrator);
+      // The agent entry carries its `computer` exactly as serverInfo's does (viewMachines, per request).
+      const agentMatch = await findServerInfoAgentSummaryByName(serverId, name, agentOrchestrator, () => listAgentVisibleComputers(serverId, actingAgentId, agentOrchestrator));
       const humanMatch = agentMatch ? null : await findServerInfoHumanSummaryByName(serverId, actingAgentId, name);
       const subjectId = agentMatch?.id ?? humanMatch?.id;
       if (!subjectId) {
@@ -3879,6 +4157,88 @@ async function resolveChannelCardRow(
 }
 
 /**
+ * The read position commit of an agent's read: moves its read position in
+ * `channelId` (the local conversation) through `seq` and tells its clients.
+ * The history read's and a whole-body resolve's (bookResolvedMessageRead).
+ */
+function markAgentReadThrough(req: Request, input: { agentId: string; serverId: string; channelId: string; seq: number }): Promise<void> {
+  return channelService.markRead({ kind: "agent", id: input.agentId }, input.channelId, input.seq).then((readState) =>
+    emitScopeReadUpdated({
+      io: req.app.get("io") as SocketServer | undefined,
+      serverId: input.serverId,
+      scopeId: input.channelId,
+      peerKind: "agent",
+      peerId: input.agentId,
+      maxReadSeq: readState.maxReadSeq,
+      changed: readState.changed,
+    })
+  );
+}
+
+/**
+ * A whole-body `raft message resolve` is a read of that message (the read a
+ * page cut for size names: `Read the rest to mark it read`). When it is the
+ * next unread message in its conversation (nothing unread from others
+ * between the read position and it, inside the plan's history window), the
+ * read position moves through it, so `--unread` and `inbox read` go on past
+ * it. Further ahead, with unread rows before it, the position stays: the
+ * Server keeps no exact seen seqs, so only the Computer's and the CLI's
+ * ledgers book it there. The agent's own messages are never unread; a row too
+ * recent to have settled (readPositionSettle.ts) is left to the next read.
+ */
+/** What a resolve page leaves for its `Message continues. Rest: raft message resolve <id> --from <n>` line. */
+const RESOLVE_CONTINUATION_RESERVE_BYTES = 200;
+
+async function bookResolvedMessageRead(req: Request, input: {
+  agentId: string;
+  serverId: string;
+  message: { channelId: string; seq: number | string | bigint; senderType: string; senderId: string | null; createdAt: Date; voiceCallId?: string | null; agentSendKey?: string | null };
+  historyCutoff: Date | undefined;
+}): Promise<void> {
+  const { agentId, serverId, message } = input;
+  if (
+    message.senderType === "agent"
+    && message.senderId === agentId
+    && !isVoiceCallRecordForAgent(
+      { senderType: message.senderType, senderId: message.senderId, voiceCallId: message.voiceCallId, agentSendKey: message.agentSendKey },
+      { type: "agent", id: agentId },
+    )
+  ) return;
+  const seq = Number(message.seq);
+  if (!Number.isInteger(seq) || seq <= 0) return;
+  const channelId = await messageService.localChannelIdOfMessageChannel(message.channelId, serverId);
+  if (!channelId || !await channelService.canAgentAccessChannel(channelId, agentId)) return;
+  const priorReadSeq = Math.max(0, Number(await channelService.getAgentLegacyReadCursor(agentId, channelId)) || 0);
+  if (seq <= priorReadSeq) return;
+  const ownSender = { senderType: "agent" as const, senderId: agentId };
+  const unreadBefore = await messageService.listMessages(message.channelId, 1, seq, priorReadSeq, input.historyCutoff, { excludeSender: ownSender });
+  if (unreadBefore.length > 0) return;
+  if (message.createdAt.getTime() <= Date.now() - readPositionSettleMs()) {
+    await markAgentReadThrough(req, { agentId, serverId, channelId, seq });
+    return;
+  }
+  // Too recent to have settled (seq order is not commit order): the history
+  // read's deferred check moves the position once the window has passed and
+  // no late lower seq from others appeared.
+  scheduleDeferredReadAdvance({
+    agentId,
+    channelId,
+    fromSeq: priorReadSeq,
+    returnedSeqs: [seq],
+    listSeqs: async (fromSeq, toSeq) => (
+      await messageService.listMessages(message.channelId, DEFERRED_READ_ADVANCE_SCAN_LIMIT, toSeq + 1, fromSeq, input.historyCutoff, { excludeSender: ownSender })
+    ).map((row) => Number(row.seq)).filter((rowSeq) => Number.isInteger(rowSeq) && rowSeq > fromSeq && rowSeq <= toSeq),
+    advance: async (throughSeq) => { await markAgentReadThrough(req, { agentId, serverId, channelId, seq: throughSeq }); },
+    record: (outcome, attrs) => recordTraceEvent("server.agent_api.resolve.deferred_advance", {
+      outcome,
+      agent_id: agentId,
+      channel_id: channelId,
+      ...attrs,
+    }),
+  });
+}
+
+/**
  * GET /internal/agent-api/history?channel=<ref>&limit=<n>&before=<id|seq>&after=<id|seq>&around=<id|seq>
  *
  * Channel history visible to the bound agent, inside the plan's history
@@ -3906,11 +4266,11 @@ async function serveAgentHistoryRead(
   taskConversationTarget: { channelId: string; ref: string; earlierDiscussion?: AgentApiTaskEarlierDiscussion | null } | null,
   /**
    * RFC 081 `inbox read` of a conversation: the page goes to `sink` instead
-   * of the response (refusals still answer `res`), and is cut to `maxChars`
-   * of content (always one message) before anything is marked read, so
-   * exactly what is returned is consumed.
+   * of the response (refusals still answer `res`), and is cut to the inbox
+   * page budget (AGENT_INBOX_READ_MAX_BYTES, always one message) before
+   * anything is marked read, so exactly what is returned is consumed.
    */
-  inboxRead?: { sink: ServeConversationReadSink; maxChars: number },
+  inboxRead?: { sink: ServeConversationReadSink },
 ): Promise<void> {
   try {
     const actingAgentId = req.actingAgentId!;
@@ -4069,7 +4429,8 @@ async function serveAgentHistoryRead(
       // The parent channel itself is missing or invisible. Shared neutral body:
       // it must not distinguish "does not exist" from "you cannot see it".
       setRequestTraceErrorCode(res, threadShortId ? "thread_parent_channel_not_found" : "channel_not_found");
-      refuseKeepingTraceReason(res, 404, AGENT_CHANNEL_NOT_FOUND_REFUSAL);
+      // A renamed channel the agent can see is named (never to an assistant).
+      refuseKeepingTraceReason(res, 404, readChannelNotFoundRefusal(channelRef, await renamedChannelTarget(serverId, actingAgentId, channelRef)));
       return;
     }
 
@@ -4157,6 +4518,7 @@ async function serveAgentHistoryRead(
     let rawMsgs;
     let hasOlder = false;
     let hasNewer = false;
+    let aroundSeq: number | undefined;
     if (around) {
       if (!isHistoryAnchorShape(around)) {
         refuseHistoryAnchor(res, channelRef, around, "invalid");
@@ -4191,6 +4553,7 @@ async function serveAgentHistoryRead(
           forwardedBundleViewerAgentId: actingAgentId,
           viewerServerId: serverId,
           includeSenderTimezone: true,
+          includeAgentOnly: true,
         },
       );
       if (!context || context.channelId !== storageChannelId) {
@@ -4208,6 +4571,7 @@ async function serveAgentHistoryRead(
       rawMsgs = context.messages;
       hasOlder = context.hasOlder;
       hasNewer = context.hasNewer;
+      aroundSeq = aroundResolution.seq;
     } else {
       rawMsgs = await step("history.list_messages", () => messageService.listMessages(storageChannelId, limit + 1, beforeSeq, afterSeq, historyWindow.cutoff, {
         forwardedBundleViewerAgentId: actingAgentId,
@@ -4228,13 +4592,103 @@ async function serveAgentHistoryRead(
     let pageMsgs = page.messages;
     hasOlder = page.hasOlder;
     hasNewer = page.hasNewer;
-    if (inboxRead && pageMsgs.length > 0) {
-      const budgeted = withinPageBudget(pageMsgs, (message) => message.content ?? "", inboxRead.maxChars);
-      if (budgeted.length < pageMsgs.length) {
-        pageMsgs = budgeted;
-        hasNewer = true;
+
+    // The agent's own messages are never unread for it: the inbox count and the
+    // `/events` pull leave them out, and a send can leave the read position
+    // below them (markAgentOwnSendRead). So `--unread` prints only others'
+    // messages, while the read position below moves over the whole window, own
+    // messages included, so the next `--unread` starts after them. A full page
+    // followed only by own messages has no more unread.
+    const ownSender = { senderType: "agent" as const, senderId: actingAgentId };
+    const printedOnPage = (message: { senderType?: unknown; senderId?: unknown; voiceCallId?: unknown; agentSendKey?: unknown }): boolean =>
+      !(unread && message.senderType === ownSender.senderType && message.senderId === ownSender.senderId
+        && !isVoiceCallRecordForAgent(
+          {
+            senderType: String(message.senderType),
+            senderId: String(message.senderId),
+            voiceCallId: typeof message.voiceCallId === "string" ? message.voiceCallId : null,
+            agentSendKey: typeof message.agentSendKey === "string" ? message.agentSendKey : null,
+          },
+          { type: "agent", id: actingAgentId },
+        ));
+    // Each row as the agent reads it, rendered for the whole probed page so the
+    // page can be cut to its size before anything is marked read. Task v2:
+    // chat messages list the tasks hanging under them. Each
+    // reaction names who reacted (handle and kind), for the reactions line.
+    // A message with thread replies carries `replyCount`, so the reader's header
+    // shows `replyCount=N` and a reader of the main timeline sees a thread opened
+    // under it (only the legacy history route added it before).
+    const decoratedMsgs = await step("history.decorate", async () => withThreadReplyCounts(await withAgentMessageReactions(await withAgentTaskAssigneeMarks(await withAgentSourceTasks(pageMsgs)))));
+    const renderedContents = await step("history.render_permalinks", () => agentPermalinkRenderService.renderAgentReadablePermalinksInTexts(
+      decoratedMsgs.map((message) => message.content),
+      serverId,
+    ));
+    const historyForNames = await step("history.names", () => messageCardForNames(decoratedMsgs.filter(printedOnPage)));
+    // A cut forwarded message names `raft message resolve --forwarded` only to a CLI that has it.
+    const forwardedResolve = hasForwardedResolveCapability(req.header(RAFT_CLIENT_CAPABILITIES_HEADER));
+    let pageEnvelopes = decoratedMsgs.map((message, index: number) =>
+      toAgentApiMessageEnvelope(
+        message,
+        messageService.appendAgentFacingForwardedSnapshot(
+          renderAgentCommentScopedContent(
+            renderedContents[index] ?? "",
+            message.commentRef,
+          ),
+          message.actionMetadata,
+          { readWholeMessageId: forwardedResolve ? message.id : null },
+        ),
+        actingAgentId,
+        historyForNames,
+      )
+    );
+    // The page budget (agentReadPage.ts): a page the agent's runtime would cut
+    // is cut here instead, so the rows returned, printed, shown to the model
+    // and marked read are the same rows. Measured in the form the CLI prints
+    // (an inbox page prints a shorter header, so it is measured high).
+    // Latest/`--before` pages keep their newest rows, `--after`/`--unread`
+    // (and inbox) pages their oldest, `--around` pages the rows around the anchor.
+    const pageBudget = inboxRead ? { ...AGENT_READ_PAGE_BUDGET, maxBytes: AGENT_INBOX_READ_MAX_BYTES } : AGENT_READ_PAGE_BUDGET;
+    const printedRowLine = (envelope: AgentApiMessageEnvelope, index: number) =>
+      formatAgentHistoryMessageLine(channelRef, envelope, index, pageEnvelopes.length);
+    const rowSizes: AgentReadRowSize[] = pageEnvelopes.map((envelope, index) => printedOnPage(pageMsgs[index]!)
+      ? agentReadTextSize(printedRowLine(envelope, index))
+      : { bytes: 0, lines: 0 });
+    const pageFit = fitAgentReadPage(rowSizes, around
+      ? { kind: "around", anchorIndex: Math.max(0, pageMsgs.findIndex((message) => Number(message.seq) === aroundSeq)) }
+      : afterSeq !== undefined ? { kind: "oldest" } : { kind: "newest" }, pageBudget);
+    // One message over a whole history page alone (an inbox page's smaller
+    // budget never cuts a body under it): returned with its body cut and a
+    // note naming `raft message resolve`. It was not shown whole, so it is
+    // not marked read (below), and the Computer and the CLI skip it too.
+    let bodyCutSeq: number | null = null;
+    const overIndex = pageFit.overBudgetIndex;
+    // Only for a client that reads a long body to its end
+    // (RESOLVE_BODY_PAGES_CAPABILITY). Any other (every CLI before it) gets
+    // the message whole and marked read, as before: it could never read the
+    // rest, so a cut body would stay unread for good.
+    if (overIndex !== null && hasResolveBodyPagesCapability(req.header(RAFT_CLIENT_CAPABILITIES_HEADER))) {
+      const size = rowSizes[overIndex]!;
+      if (size.bytes > AGENT_READ_PAGE_BUDGET.maxBytes || size.lines > AGENT_READ_PAGE_BUDGET.maxLines) {
+        const envelope = pageEnvelopes[overIndex]!;
+        const rest = agentReadTextSize(printedRowLine({ ...envelope, content: "" }, overIndex));
+        const cut = cutAgentReadBody(envelope.content ?? "", {
+          messageId: String(envelope.id ?? envelope.message_id ?? pageMsgs[overIndex]!.id),
+          room: AGENT_READ_PAGE_BUDGET.maxBytes - rest.bytes,
+          roomLines: AGENT_READ_PAGE_BUDGET.maxLines - rest.lines + 1,
+        });
+        pageEnvelopes = pageEnvelopes.map((row, index) => index === overIndex ? { ...row, content: cut.text, body_cut: true as const, body_next: cut.nextByte } : row);
+        bodyCutSeq = Number(pageMsgs[overIndex]!.seq);
       }
     }
+    const cutForSize: AgentReadPageCut | null = pageFit.cut;
+    if (cutForSize) {
+      pageMsgs = pageMsgs.slice(pageFit.start, pageFit.end);
+      pageEnvelopes = pageEnvelopes.slice(pageFit.start, pageFit.end);
+      if (cutForSize !== "newer") hasOlder = true;
+      if (cutForSize !== "older") hasNewer = true;
+    }
+    // What the read position may move over: the page up to a cut body, never it.
+    const consumableMsgs = bodyCutSeq === null ? pageMsgs : pageMsgs.filter((message) => Number(message.seq) < bodyCutSeq);
     // A `--before` page probes only older rows, so it always said "No newer"
     // although the anchor is a message the agent stepped back from.
     if (!around && beforeSeq !== undefined && afterSeq === undefined && !hasNewer) {
@@ -4267,8 +4721,8 @@ async function serveAgentHistoryRead(
     const commitReadPosition = async (): Promise<void> => {
       for (const { name, move } of readPositionMoves) await step(name, move);
     };
-    if (consume && !around && pageMsgs.length > 0) {
-      const pageSeqs = pageMsgs
+    if (consume && !around && consumableMsgs.length > 0) {
+      const pageSeqs = consumableMsgs
         .map((message) => Number(message.seq))
         .filter((seq) => Number.isInteger(seq) && seq > 0);
       const minSeq = pageSeqs.length > 0 ? Math.min(...pageSeqs) : 0;
@@ -4293,19 +4747,9 @@ async function serveAgentHistoryRead(
         // older than readPositionSettleMs(). Newer rows are still returned and
         // stay unread for now; a deferred check (below) moves the position
         // over them once the window has passed and no late lower seq appeared.
-        readThroughSeq = settledReadThroughSeq(pageMsgs, Date.now() - readPositionSettleMs());
+        readThroughSeq = settledReadThroughSeq(consumableMsgs, Date.now() - readPositionSettleMs());
       }
-      const markAgentRead = (seq: number) => channelService.markRead({ kind: "agent", id: actingAgentId }, channelId, seq).then((readState) =>
-        emitScopeReadUpdated({
-          io: req.app.get("io") as SocketServer | undefined,
-          serverId,
-          scopeId: channelId,
-          peerKind: "agent",
-          peerId: actingAgentId,
-          maxReadSeq: readState.maxReadSeq,
-          changed: readState.changed,
-        })
-      );
+      const markAgentRead = (seq: number) => markAgentReadThrough(req, { agentId: actingAgentId, serverId, channelId, seq });
       if (readThroughSeq !== null && readThroughSeq > priorReadSeq) {
         const throughSeq = readThroughSeq;
         readPositionMoves.push({ name: "history.mark_read.through", move: async () => {
@@ -4358,27 +4802,13 @@ async function serveAgentHistoryRead(
       } });
     }
 
-    // The agent's own messages are never unread for it: the inbox count and the
-    // `/events` pull leave them out, and a send can leave the read position
-    // below them (markAgentOwnSendRead). So `--unread` prints only others'
-    // messages, while the read position above moved over the whole window, own
-    // messages included, so the next `--unread` starts after them. A full page
-    // followed only by own messages has no more unread.
-    const ownSender = { senderType: "agent" as const, senderId: actingAgentId };
-    // Task v2: chat messages list the tasks hanging under them (flag-on servers).
-    // Each reaction names who reacted (handle and kind), for the reactions line of a read.
-    const shownMsgs = await step("history.decorate", async () => withAgentMessageReactions(await withAgentSourceTasks(unread
-      ? pageMsgs.filter((message) => !(message.senderType === ownSender.senderType && message.senderId === ownSender.senderId))
-      : pageMsgs, undefined, serverId)));
+    // `--unread` prints only others' messages (ownSender above).
+    const shownEnvelopes = pageEnvelopes.filter((_, index) => printedOnPage(pageMsgs[index]!));
     if (unread && hasNewer && pageMsgs.length > 0) {
       const pageLastSeq = Math.max(...pageMsgs.map((message) => Number(message.seq)));
       hasNewer = (await step("history.has_newer_unread", () => messageService.listMessages(storageChannelId, 1, undefined, pageLastSeq, historyWindow.cutoff, { excludeSender: ownSender }))).length > 0;
     }
 
-    const renderedContents = await step("history.render_permalinks", () => agentPermalinkRenderService.renderAgentReadablePermalinksInTexts(
-      shownMsgs.map((message) => message.content),
-      serverId,
-    ));
     // Resolve the evidence key from the same authority that resolved this
     // request. Message envelopes intentionally omit channel identity fields,
     // so reconstructing a target from a rendered row can only guess (and in
@@ -4405,32 +4835,19 @@ async function serveAgentHistoryRead(
       }
     }
     const peerCard = dmHistoryScope ? await step("history.peer_card", () => resolvePeerCard(serverId, actingAgentId, channel)) : null;
-    const historyForNames = await step("history.names", () => messageCardForNames(shownMsgs));
-    // A cut forwarded message names `raft message resolve --forwarded` only to a CLI that has it.
-    const forwardedResolve = hasForwardedResolveCapability(req.header(RAFT_CLIENT_CAPABILITIES_HEADER));
     const historyBody: AgentApiHistoryResponse = {
       target: resolvedHistoryTarget ?? channelRef,
+      // The id a send to this conversation is checked against (the local
+      // face: evaluateAgentFreshness resolves storage from it), so a client
+      // keys what its model saw by it, not by how the agent spelled the target.
+      conversation_id: projectionChannelId,
       ...(dmHistoryScope && channel && { consumption_scope: {
         agent_id: actingAgentId,
         channel_id: projectionChannelId,
         channel_type: channel.type as "dm" | "thread",
         target: resolvedHistoryTarget ?? channelRef,
       } }),
-      messages: shownMsgs.map((message, index: number) =>
-        toAgentApiMessageEnvelope(
-          message,
-          messageService.appendAgentFacingForwardedSnapshot(
-            renderAgentCommentScopedContent(
-              renderedContents[index] ?? "",
-              message.commentRef,
-            ),
-            message.actionMetadata,
-            { readWholeMessageId: forwardedResolve ? message.id : null },
-          ),
-          actingAgentId,
-          historyForNames,
-        )
-      ),
+      messages: shownEnvelopes,
       has_more: hasOlder || hasNewer,
       has_older: hasOlder,
       has_newer: hasNewer,
@@ -4449,6 +4866,7 @@ async function serveAgentHistoryRead(
       ...(peerCard && { peer_card: peerCard }),
       ...(taskCommandHint && { taskCommandHint }),
       ...(taskConversationTarget?.earlierDiscussion && { earlierDiscussion: taskConversationTarget.earlierDiscussion }),
+      ...(cutForSize && { cut_for_size: cutForSize }),
     };
     // Checked, then marked read, then sent (prepareAgentApiResponse).
     const consumePage = async (): Promise<void> => {
@@ -4458,11 +4876,12 @@ async function serveAgentHistoryRead(
         agentId: actingAgentId,
         channelId: projectionChannelId,
         ...agentRequestContextFromHeaders(req.headers),
-        seqs: shownMsgs.map((message) => message.seq),
+        seqs: shownEnvelopes.map((message) => message.seq),
       });
     };
     if (inboxRead) {
-      const pageSeqs = pageMsgs.map((message) => Number(message.seq)).filter((seq) => Number.isInteger(seq) && seq > 0);
+      // A cut body stays unread, so what is left counts from before it.
+      const pageSeqs = consumableMsgs.map((message) => Number(message.seq)).filter((seq) => Number.isInteger(seq) && seq > 0);
       await inboxRead.sink(historyBody, {
         storageChannelId,
         historyCutoff: historyWindow.cutoff,
@@ -4833,6 +5252,11 @@ async function handleReaction(
     refuse(res, 403, REACTION_MEMBERSHIP_REQUIRED_REFUSAL);
     return;
   }
+  // A historical joint task's conversation, from a participant workspace: read-only, as a send there.
+  if (await isTaskConversationReadOnlyById(serverId, localChannelId)) {
+    refuse(res, 403, JOINT_TASK_CONVERSATION_READ_ONLY_REFUSAL);
+    return;
+  }
   try {
     await channelService.assertChannelNotArchived(localChannelId);
   } catch (err) {
@@ -4867,6 +5291,7 @@ async function handleReaction(
     forwardedBundleViewerAgentId: actingAgentId,
     viewerServerId: serverId,
     includeSenderTimezone: true,
+    includeAgentOnly: true,
   });
   const enriched = context?.messages[0];
   if (!enriched) {
@@ -4875,7 +5300,7 @@ async function handleReaction(
   }
   await emitProjectedMessageUpdate(req.app.get("io"), message, enriched, localChannelId, serverId);
   const projected = await projectUpdatedMessageForLocalChannel(message, enriched, localChannelId, serverId);
-  const [withReactors] = await withAgentMessageReactions([projected]);
+  const [withReactors] = await withAgentMessageReactions(await withAgentTaskAssigneeMarks([projected]));
   res.json(toAgentApiMessageEnvelope(withReactors ?? projected, projected.content, actingAgentId, await messageCardForNames([projected])));
 }
 
@@ -5000,6 +5425,12 @@ async function checkMessageCardUpdate(req: Request, res: Response, body: AgentAp
     refuseMessageCardUpdate(res, 403, { error: "This channel is read-only on your current plan. Upgrade to continue.", code: "channel_read_only" });
     return null;
   }
+  // The sender's own content, as on a send; a fallback derived from the card keeps the card's limits.
+  if (typeof body.content === "string" && body.content.length > MAX_MESSAGE_LENGTH) {
+    addTraceEvent("agent_api.message_card_update.refused", { code: "message_too_long", status: 400 });
+    refuse(res, 400, agentMessageTooLongRefusal(body.content.length, MAX_MESSAGE_LENGTH));
+    return null;
+  }
   const prepared = prepareMessageCardUpdate({ card: body.card, content: body.content, actions: body.actions });
   if (!prepared.ok) {
     if (prepared.refusal.body.code === MESSAGE_CARD_ERROR_CODES.actionsNotAllowed) {
@@ -5013,8 +5444,15 @@ async function checkMessageCardUpdate(req: Request, res: Response, body: AgentAp
   // RFC 086 §4.1: `for` is fixed at send; an update carrying `actions` runs
   // every send check again, now (Tenny 21a5e576), for the send's `for`.
   const storedFor = messageCardForUser(message.actionMetadata);
-  // An App subject, as at send: compared with the stored person only after Raft's mapping.
-  if (body.for !== undefined && (await resolveMessageCardFor({ senderAgentId: actingAgentId, serverId, raw: body.for }))?.id !== storedFor) {
+  // An App subject, as at send: compared with the stored person only after
+  // Raft's mapping. A handle (#proj-apps:#130): the stored person's handle on
+  // this Server now, ignoring case.
+  const updateForHandle = appBotForHandle(body.for);
+  const sameFor = body.for === undefined ? true
+    : updateForHandle !== null
+      ? storedFor !== null && (await messageCardMemberHandle(storedFor, serverId))?.toLowerCase() === updateForHandle.toLowerCase()
+      : (await resolveMessageCardFor({ senderAgentId: actingAgentId, serverId, raw: body.for }))?.id === storedFor;
+  if (!sameFor) {
     addTraceEvent("agent_api.message_card_update.refused", { code: MESSAGE_CARD_ERROR_CODES.actionsNotAllowed, status: 400 });
     refuseMessageCardActions(res, "for is fixed when the card is sent: an update can't name another person or add one.");
     return null;
@@ -5186,7 +5624,7 @@ registerAgentApiRoute("channelJoin", ...agentApiRequestValidators("channelJoin")
       return;
     }
     if (await isLoungeOutsiderAgent(channel.id, actingAgentId)) {
-      refuse(res, 403, AGENT_LOUNGE_OUTSIDER);
+      refuse(res, 403, AGENT_LOUNGE_JOIN_REFUSED);
       return;
     }
     if (channel.archivedAt) {
@@ -5285,6 +5723,8 @@ registerAgentApiRoute("channelLeave", ...agentApiRequestValidators("channelLeave
       return;
     }
     const { channelDeleted } = removal;
+    // Worker observability: people there no longer wait on this agent (any channel).
+    (req.app.get("agentOrchestrator") as AgentOrchestrator | undefined)?.endWorkerWaitsBestEffort?.([actingAgentId], { how: "agent_left", channelIds: [channel.id] });
     if (channel.type !== "channel") {
       const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
       await agentOrchestrator.purgeAgentInboxForChannelTree(
@@ -5504,6 +5944,7 @@ registerAgentApiRoute("channelMemberRole", ...agentApiRequestValidators("channel
       serverId,
       body: req.body as AgentApiRequestBodyByRoute["channelMemberRole"],
       io: req.app.get("io") as SocketServer | undefined,
+      agentOrchestrator: req.app.get("agentOrchestrator") as AgentOrchestrator | undefined,
     });
     if (!result.ok) {
       refuse(res, result.status, result.refusal);
@@ -5543,6 +5984,8 @@ registerAgentApiRoute("channelMute", ...agentApiRequestValidators("channelMute")
       mute_from_seq: state.muteFromSeq,
       negative_evidence_bucket: "does_not_prove_future_message_suppression",
     });
+    // Channel mute hint (#wg-ax:#51): whether this mute followed a hint (counts and hashes only).
+    await recordChannelMutedAfterHint({ serverId, agentId: actingAgentId, channelId: channel.id });
     const acceptedHint = (req.body as AgentApiRequestBodyByRoute["channelMute"] | undefined)?.attentionHintAccepted;
     if (acceptedHint && acceptedHint.scope === `#${channel.name}`) {
       addTraceEvent("attention_hint_accepted", {
@@ -5583,6 +6026,16 @@ registerAgentApiRoute("channelUnmute", ...agentApiRequestValidators("channelUnmu
       sourceChannelId: channel.id,
       activityMuted: false,
     });
+    const [storageChannelId, lastReadSeq] = await Promise.all([
+      channelService.getMessageStorageChannelId(channel.id),
+      channelService.getAgentLegacyReadCursor(actingAgentId, channel.id),
+    ]);
+    const mutedCounts = await countAgentMutedPeriodUnreadForChannels({
+      agentId: actingAgentId,
+      serverId,
+      channels: [{ channelId: channel.id, storageChannelId, lastReadSeq }],
+    });
+    const mutedPeriodUnread = mutedCounts.get(channel.id) ?? 0;
     addTraceEvent("activity_mute.agent_api.updated", {
       server_id: serverId,
       source_channel_id: channel.id,
@@ -5593,7 +6046,7 @@ registerAgentApiRoute("channelUnmute", ...agentApiRequestValidators("channelUnmu
       mute_from_seq: null,
       negative_evidence_bucket: "does_not_prove_future_message_suppression",
     });
-    sendAgentApiResponse("channelUnmute", res, buildAgentChannelMuteResponse(channel, state));
+    sendAgentApiResponse("channelUnmute", res, buildAgentChannelMuteResponse(channel, state, mutedPeriodUnread));
   } catch (err) {
     sendJsonServerError(req, res, {
       error: "Failed to unmute channel activity",
@@ -5814,6 +6267,7 @@ internalAgentApiRouter.post("/activity", requireAgentCapability("read"), async (
       console.warn(`[internal.agent-api.activity] agent ${actingAgentId}: ignored unknown event fields: ${ignoredFields.join(", ")}`);
     }
     const result = await agentOrchestrator.recordExternalAgentActivity(actingAgentId, ingest, serverId);
+    if (turnEnded) void clearAgentWorkingObjects(actingAgentId);
     const turnEndedResult = turnEnded ? await settleExternalTurnEnded(actingAgentId, serverId, turnEnded) : undefined;
     res.json({
       ok: true,
@@ -6116,7 +6570,7 @@ internalAgentApiRouter.get("/wake-hints/stream", requireAgentCapability("read"),
       runStreamTick("heartbeat", async () => {
         if (!(await credentialStillValid())) return;
         res.write(": ka\n\n");
-        recordAgentApiSeen(req);
+        void recordAgentApiSeen(req);
         await auditAndFlush(false);
       });
     }, heartbeatMs);
@@ -6432,15 +6886,11 @@ registerAgentApiRoute("events", async (req, res) => {
       // replay the same inbox forever when using an sk_agent_* credential.
       agentOrchestrator.acknowledgeDeliveredMessages(actingAgentId, immediateAckSeqs, ackMessageIds);
       // Handing messages over advances the agent's read position — the agent
-      // counterpart of a human reading them — unless a daemon tracks what its
-      // model actually saw (model-seen boundary) and reports that instead. An
-      // external agent has no daemon: for it, receiving IS reading, by rule
-      // (not by the absence of a machine). Freshness proof is separate; send
-      // still requires `seenUpToSeq`.
-      const readPositionFollowsModelSeen = !isExternal
-        && typeof agentOrchestrator.hasMachineCapability === "function"
-        && agentOrchestrator.hasMachineCapability(agent.machineId, DAEMON_CAPABILITY_MODEL_SEEN_BOUNDARY);
-      if (!readPositionFollowsModelSeen && immediateAckSeqs.length > 0) {
+      // counterpart of a human reading them — for every agent: the server
+      // takes no model-seen boundary into account here, and `agent:model-seen`
+      // frames only add what the daemon itself showed the model. Freshness
+      // proof is separate; send still requires `seenUpToSeq`.
+      if (immediateAckSeqs.length > 0) {
         const advances = await channelService.markAgentLegacyAckCheckpoint(actingAgentId, immediateAckSeqs);
         // Record what this ack passed under the pull's snapshot (late rows: agentInboxLateRows.ts).
         if (!cursorAck && pulled?.late) {
@@ -7295,9 +7745,8 @@ function messageCardActionsRateLimited(
 }
 
 /** A send target that resolves to nothing the agent can post in (404 `target_not_found`; agentRouteRefusals.ts). */
-function refuseSendTargetNotFound(res: Response, target: string): void {
-  const { status, refusal } = unwritableTargetRefusal(null, target);
-  refuse(res, status, refusal);
+async function refuseSendTargetNotFound(res: Response, serverId: string, agentId: string, target: string): Promise<void> {
+  refuse(res, 404, sendTargetNotFoundRefusal(target, await renamedChannelTarget(serverId, agentId, target)));
 }
 
 async function handleAgentApiMessageSend(
@@ -7320,20 +7769,30 @@ async function handleAgentApiMessageSend(
       ? formatAgentTaskRef(taskReplyAddress.channel, taskReplyAddress.taskNumber) ?? taskReplyAddress.channel
       : sendBody.target;
     const {
-      content: requestedContent,
+      content: requestedBodyContent,
       attachmentIds,
       idempotencyKey,
       reconcileOnly,
       continue: deprecatedContinue,
       sendDraft,
-      continueAnyway,
-      draftReholdCount,
-      draftReplacedExisting,
-      seenUpToSeq,
-      seenExactSeqs: requestedSeenExactSeqs,
-      seenCards,
-      freshnessContextMode,
+      continueAnyway: requestedContinueAnyway,
+      seenCards: requestedSeenCards,
+      freshnessContextMode: requestedFreshnessContextMode,
     } = sendBody;
+    // A leading U+FEFF (Windows piped text) is not content: gone before the
+    // length check, the hold, mentions and the replay comparison.
+    const requestedContent = stripLeadingBomIfString(requestedBodyContent);
+    // #154: a background job's send while its agent has no session: no
+    // freshness or card hold, no unseen context shown, no read position moved,
+    // no gate event; what the agent has not read stays unread. Its seen
+    // fields, a send-anyway and a reviewer-isolation mode are ignored.
+    const noSession = isNoSessionAgentRequest(req);
+    const seenUpToSeq = noSession ? undefined : sendBody.seenUpToSeq;
+    const requestedSeenExactSeqs = noSession ? undefined : sendBody.seenExactSeqs;
+    const seenCards = noSession ? undefined : requestedSeenCards;
+    const freshnessContextMode = noSession ? undefined : requestedFreshnessContextMode;
+    const draftReholdCount = noSession ? undefined : sendBody.draftReholdCount;
+    const draftReplacedExisting = noSession ? undefined : sendBody.draftReplacedExisting;
     const mentions = (routeKey === "messageSendV2" || routeKey === "taskReply") && "mentions" in sendBody
       ? sendBody.mentions as messageService.StructuredMentionInput[] | undefined
       : undefined;
@@ -7342,8 +7801,8 @@ async function handleAgentApiMessageSend(
     // RFC 086: an App's acting buttons on that card, and the one person they are for.
     const requestedActions = routeKey === "messageSendV2" ? sendBody.actions : undefined;
     const requestedFor = routeKey === "messageSendV2" ? sendBody.for : undefined;
-    const isSendDraft = sendDraft === true;
-    const isContinueAnyway = continueAnyway === true;
+    const isSendDraft = !noSession && sendDraft === true;
+    const isContinueAnyway = !noSession && requestedContinueAnyway === true;
     const withholdFreshnessContext = freshnessContextMode === "withheld";
     const parsedDraftReholdCount = typeof draftReholdCount === "number" && Number.isFinite(draftReholdCount)
       ? Math.max(0, Math.floor(draftReholdCount))
@@ -7370,6 +7829,7 @@ async function handleAgentApiMessageSend(
       freshness_requested: requestedSendFreshness,
       freshness_exact_seen_count: requestedSeenExactSeqs?.length ?? 0,
       freshness_context_mode: freshnessContextMode ?? "inline",
+      ...(noSession ? { no_session: true } : {}),
     });
 
     if (!target || typeof target !== "string") {
@@ -7471,6 +7931,8 @@ async function handleAgentApiMessageSend(
     // replay below answers it (the original message, or 409 for another
     // send). Its card is still prepared, to compare with the committed one.
     let messageCardSend: MessageCardSend | null = null;
+    // #proj-apps:#130: `for: "@<handle>"` from an App's bot, only with the target `dm:@<that handle>`.
+    const forHandle = appBotForHandle(requestedFor);
     if (requestedCard === undefined && (requestedActions !== undefined || requestedFor !== undefined)) {
       traceSendRouteFailure("bad_request", 400);
       refuseMessageCardActions(res, "actions and for belong to a card: send them with card.");
@@ -7485,7 +7947,37 @@ async function handleAgentApiMessageSend(
         return;
       }
       // RFC 086: the person `for` names, an App subject resolved through Raft's mapping, and their handle to mention them.
-      const forUser = requestedFor !== undefined ? await resolveMessageCardFor({ senderAgentId: actingAgentId, serverId, raw: requestedFor }) : null;
+      let forUser = requestedFor !== undefined && forHandle === null ? await resolveMessageCardFor({ senderAgentId: actingAgentId, serverId, raw: requestedFor }) : null;
+      // #proj-apps:#130: a handle, from a live App Bot to that handle's DM,
+      // naming a current non-guest person here. Every miss is the 404 any
+      // unresolvable target gets (as `dm:sub:` misses), the same body for
+      // every reason; the target resolves through the same checks below.
+      if (forHandle !== null) {
+        const resolvedFor = await resolveAppBotForHandleDm({ serverId, agentId: actingAgentId, credentialId: req.agentCredentialId, target, handle: forHandle });
+        // Warden: a new DM opened this way spends the installation's hourly
+        // budget (429 past it); a miss spends one too, so the 429 never says
+        // whether the person exists. A DM already open spends none.
+        const opensNew = !resolvedFor.person || !await channelService.findHumanAgentDm(serverId, actingAgentId, resolvedFor.person.userId);
+        if (resolvedFor.installId && opensNew) {
+          const budget = await admitAppBotHandleDmOpen(resolvedFor.installId);
+          if (!budget.admitted) {
+            traceSendRouteFailure("bad_request", 429);
+            refuse(res, 429, {
+              code: AGENT_API_RATE_LIMITED_CODE,
+              error: `This App opened too many DMs by handle with for on this Server: at most ${budget.limit} an hour. Wait ${budget.retryAfterSeconds} second${budget.retryAfterSeconds === 1 ? "" : "s"}, then try again.`,
+              retryAfterSeconds: budget.retryAfterSeconds,
+              details: { operation: "messageSendV2", limit: budget.limit, windowSeconds: budget.windowSeconds, retryAfterSeconds: budget.retryAfterSeconds },
+            });
+            return;
+          }
+        }
+        if (!resolvedFor.person) {
+          traceSendRouteFailure("target_not_found", 404);
+          await refuseSendTargetNotFound(res, serverId, actingAgentId, target);
+          return;
+        }
+        forUser = { id: resolvedFor.person.userId, handle: resolvedFor.person.handle };
+      }
       const prepared = prepareMessageCardSend({
         card: requestedCard, content: requestedContent, mentions, attachmentIds, actions: requestedActions, for: requestedFor, forUser,
       });
@@ -7505,10 +7997,18 @@ async function handleAgentApiMessageSend(
       refuse(res, 400, { code: "content_required", error: "A message needs content: give it some text to send." });
       return;
     }
+    // What the agent wrote, checked before anything is resolved, held or
+    // stored (a held send is saved as a draft, and sending that draft comes
+    // back through here). A fallback derived from a card keeps the card's limits.
+    if (typeof requestedContent === "string" && requestedContent.length > MAX_MESSAGE_LENGTH) {
+      traceSendRouteFailure("bad_request", 400);
+      refuse(res, 400, agentMessageTooLongRefusal(requestedContent.length, MAX_MESSAGE_LENGTH));
+      return;
+    }
     const sendFreshnessEnabled = isSendFreshnessEnabled(agent.serverId, actingAgentId);
     const sendFreshnessMode = (process.env.SLOCK_ATTESTED_SEND_MODE ?? "on").trim().toLowerCase();
     // A task reply is never held for freshness (its route has no draft flow).
-    const shouldRunSendFreshness = !taskReplyAddress && sendFreshnessEnabled &&
+    const shouldRunSendFreshness = !noSession && !taskReplyAddress && sendFreshnessEnabled &&
       (requestedSendFreshness || sendFreshnessMode === "force");
     if (!sendFreshnessEnabled && requestedSendFreshness) {
       traceSendRouteFailure("freshness_not_enabled", 403);
@@ -7535,6 +8035,8 @@ async function handleAgentApiMessageSend(
       () => resolveWritableAgentTarget(serverId, actingAgentId, target, {
         io: req.app.get("io") as SocketServer | undefined,
         appSubjectDm: { credentialId: req.agentCredentialId },
+        ...(forHandle !== null ? { appBotForHandle: { credentialId: req.agentCredentialId, handle: forHandle } } : {}),
+        agentSend: true,
       }),
       (_durationMs, result) => ({
         name: "agent_api_send.target.resolved",
@@ -7565,7 +8067,7 @@ async function handleAgentApiMessageSend(
     }
     if (!resolved) {
       traceSendRouteFailure("target_not_found", 404);
-      refuseSendTargetNotFound(res, target);
+      await refuseSendTargetNotFound(res, serverId, actingAgentId, target);
       return;
     }
     // `dm:sub:<sub>` (App Bots): from here on the DM is named the way every
@@ -7575,7 +8077,7 @@ async function handleAgentApiMessageSend(
       : target;
     if (!agentFacingTarget) {
       traceSendRouteFailure("target_not_found", 404);
-      refuseSendTargetNotFound(res, target);
+      await refuseSendTargetNotFound(res, serverId, actingAgentId, target);
       return;
     }
     try {
@@ -7746,7 +8248,11 @@ async function handleAgentApiMessageSend(
         });
         sendAgentApiResponse(routeKey, res, {
           ...response,
-          ...(holdForCards ? { holdReasons: ["unread_messages", ...unseenCardReasons] } : {}),
+          // A reviewer-isolation hold answers with its closed withheld shape only.
+          ...(!withholdFreshnessContext && { conversationId: resolved.channelId }),
+          ...(holdForCards
+            ? { holdReasons: [...(response.holdReasons ?? ["unread_messages"]), ...unseenCardReasons] }
+            : {}),
           ...cardFields,
         });
         return;
@@ -7765,6 +8271,7 @@ async function handleAgentApiMessageSend(
         ok: true,
         state: "held",
         holdReasons: unseenCardReasons,
+        conversationId: resolved.channelId,
         heldMessages: [],
         newMessageCount: 0,
         shownMessageCount: 0,
@@ -7828,6 +8335,12 @@ async function handleAgentApiMessageSend(
         ...(typeof idempotencyKey === "string" && idempotencyKey.length > 0
           ? { agentSendKey: idempotencyKey, rejectMismatchedAgentSendReplay: true }
           : {}),
+        // Worker v1: a Worker's post is no send-hold baseline for its parent (#raft-airwing-1:#5).
+        // #154: nor is a background job's while the agent has no session.
+        sentByWorkerLaunchId: attestedSendService.workerLaunchIdFromHeaders(req.headers)
+          ?? (noSession ? noSessionPostMark(req.header("x-agent-launch-id") ?? null) : null),
+        // #154: and it moves no read position of the agent's.
+        ...(noSession ? { noSession: true } : {}),
         ...(markWeChatMirror ? { afterAgentInsertInTransaction: markWeChatMirror } : {}),
       }),
       (_durationMs, result) => ({
@@ -7916,21 +8429,30 @@ async function handleAgentApiMessageSend(
     const pendingMentionActions = messageService.getSenderPendingMentionActions(enriched);
     const unresolvedMentionHandles = messageService.getSenderUnresolvedMentionHandles(enriched);
     const deliveredToAgents = messageService.getSenderDeliveredAgentNames(enriched);
+    const notStartedAgents = messageService.getSenderNotStartedAgents(enriched);
     // Task v2: a message target that named a task conversation (a client from
     // before task v2 copying the delivered `#parent:#7`) gets the new command.
     const sentTaskRef = !taskReplyAddress ? parseAgentTaskRef(agentFacingTarget) : null;
+    // A plain `#name` whose name another channel was renamed away from: the
+    // receipt names that channel (services/channelNameHistory.ts; best effort).
+    const reusedNameNote = !taskReplyAddress && resolved.type !== "thread" && resolved.type !== "dm"
+      ? await reusedChannelNameNote(serverId, actingAgentId, agentFacingTarget, resolved.channelId, enriched.id)
+      : null;
     sendAgentApiResponse(routeKey, res, {
       ok: true,
       state: "sent",
       messageId: enriched.id,
       messageSeq: enriched.seq,
+      conversationId: resolved.channelId,
       ...(sentTaskRef && { taskCommandHint: formatAgentTaskCommandHint(sentTaskRef.ref, "send") }),
       ...(sendAttention ? { attention: sendAttention } : {}),
       ...(pendingMentionActions.length > 0 ? { pendingMentionActions } : {}),
       ...(unresolvedMentionHandles.length > 0 ? { unresolvedMentionHandles } : {}),
       ...(deliveredToAgents ? { deliveredToAgents } : {}),
+      ...(notStartedAgents.length > 0 ? { notStartedAgents } : {}),
       ...cardFields,
       ...(messageCardSend ? messageCardReceiptField(enriched.actionMetadata) : {}),
+      ...(reusedNameNote ? { reusedNameNote } : {}),
     });
   } catch (err) {
     if (err instanceof MessageCardActionsRefusedError) {
@@ -8006,6 +8528,67 @@ async function handleAgentApiMessageSend(
 
 registerAgentApiRoute("messageSend", (req, res) => handleAgentApiMessageSend(req, res, "messageSend"));
 registerAgentApiRoute("messageSendV2", (req, res) => handleAgentApiMessageSend(req, res, "messageSendV2"));
+
+// #wg-ax:#47: native message forward for ordinary agents under their own identity.
+registerAgentApiRoute("messageForward", ...agentApiRequestValidators("messageForward"), async (req, res) => {
+  try {
+    const actingAgentId = req.actingAgentId!;
+    const serverId = asServerId(req.serverId!);
+    const body = req.body as AgentApiRequestBodyByRoute["messageForward"];
+    const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
+    const result = await agentForwardService.forwardMessagesAsAgent({
+      io: req.app.get("io") as SocketServer,
+      orchestrator: agentOrchestrator,
+      serverId,
+      agentId: actingAgentId,
+      body,
+      appSubjectDm: { credentialId: req.agentCredentialId },
+      freshness: {
+        evaluate: ({ channelId, channelType, seenUpToSeq, requestedSeenExactSeqs }) =>
+          evaluateAgentFreshness({
+            agentId: actingAgentId,
+            serverId,
+            channelId,
+            channelType,
+            seenUpToSeq,
+            requestedSeenExactSeqs,
+          }),
+        renderHold: ({ channelId, channelType, target, withhold, evaluation }) =>
+          renderAgentFreshnessHold(req, {
+            action: "send",
+            agentId: actingAgentId,
+            serverId,
+            agentServerId: serverId,
+            channelId,
+            channelType,
+            target,
+            withhold,
+            agentOrchestrator,
+            evaluation,
+          }),
+      },
+    });
+    sendAgentApiResponse("messageForward", res, result);
+  } catch (err: unknown) {
+    if (err instanceof RefusalError) {
+      refuse(res, err.status, err.refusal);
+      return;
+    }
+    if (err instanceof ChannelConversionInProgressError) {
+      refuse(res, err.status, {
+        code: err.code,
+        error: "A conversation is being converted right now. Run the same forward again in a moment.",
+      });
+      return;
+    }
+    sendJsonServerError(req, res, {
+      error: "Failed to forward messages",
+      code: "agent_api_message_forward_failed",
+      logPrefix: "[AgentAPI] Failed to forward messages",
+      err,
+    });
+  }
+});
 
 function parseAgentApiAttachmentUpload(req: Request, res: Response, next: NextFunction): void {
   runSingleAttachmentUpload(req, res, next);
@@ -8454,7 +9037,7 @@ registerAgentApiRoute("messageSearch", async (req, res) => {
       ...historyLimit,
       results: searchResponse.results.map((result, index) => {
         // RFC 077: an agent reads "sent by an assistant for its owner" as `delegated_by=@name`, as on every other message it reads.
-        const { externalMessage, delegatedBy, retracted: _retracted, postedByVoiceCall, ...visibleResult } = result;
+        const { externalMessage, externalSender, delegatedBy, retracted: _retracted, postedByVoiceCall, ...visibleResult } = result;
         const external = result.senderType === "external_projection";
         // Slack-bridged rows read like ordinary messages; other external content stays inert.
         const inert = external && (!isSlackBridgedExternalProvider(externalMessage?.provider)
@@ -8473,6 +9056,7 @@ registerAgentApiRoute("messageSearch", async (req, res) => {
           ...(external && !externalMessage ? { senderId: "" } : {}),
           senderType: toAgentFacingActorType(result.senderType),
           ...(externalMessage ? { external_message: externalMessage } : {}),
+          ...(externalSender ? { external_sender: externalSender } : {}),
           ...(delegatedBy ? { delegated_by: { name: delegatedBy.name } } : {}),
           ...(postedByVoiceCall ? { posted_by: "voice_call" as const } : {}),
           content: inert
@@ -8538,7 +9122,14 @@ registerAgentApiRoute("messageResolve", ...agentApiRequestValidators("messageRes
 
     // `forwarded=<n>`: that one forwarded message whole, from the same
     // viewer-scoped snapshot data the message's own snapshot uses.
-    const { forwarded: forwardedQuery } = req.query as AgentApiRequestQueryByRoute["messageResolve"];
+    const { forwarded: forwardedQuery, from: fromQuery } = req.query as AgentApiRequestQueryByRoute["messageResolve"];
+    if (forwardedQuery !== undefined && fromQuery !== undefined) {
+      refuse(res, 400, {
+        code: "INVALID_ARG",
+        error: "A forwarded message is read whole in one go, so a resolve can't take both forwarded and from: drop from.",
+      });
+      return;
+    }
     let forwarded: { number: number; total: number; content: string } | undefined;
     if (forwardedQuery !== undefined) {
       const number = Number(forwardedQuery);
@@ -8557,14 +9148,56 @@ registerAgentApiRoute("messageResolve", ...agentApiRequestValidators("messageRes
       forwarded = { number, total: item.total, content: item.content };
     }
 
-    sendAgentApiResponse("messageResolve", res, {
-      message: {
-        ...payload,
-        parent_channel_type: payload.parent_channel_type ?? undefined,
-        parent_channel_name: payload.parent_channel_name ?? undefined,
-      },
+    // The body a page at a time (AGENT_READ_PAGE_MAX_BYTES printed, the
+    // message's header line and the continuation line included), so a body
+    // the runtime would cut is never handed over, or booked, as read whole.
+    const message = {
+      ...payload,
+      parent_channel_type: payload.parent_channel_type ?? undefined,
+      parent_channel_name: payload.parent_channel_name ?? undefined,
+    };
+    let bodyPage: { from: number; next: number | null; total_bytes: number } | undefined;
+    // Paged only for a client that reads a long body to its end
+    // (RESOLVE_BODY_PAGES_CAPABILITY, or one that asks for a `from`): any
+    // other gets the body whole and booked as read, as before.
+    const pagesBody = fromQuery !== undefined || hasResolveBodyPagesCapability(req.header(RAFT_CLIENT_CAPABILITIES_HEADER));
+    if (!forwarded && pagesBody) {
+      const fromByte = fromQuery === undefined ? 0 : Number(fromQuery);
+      const header = agentReadTextSize(formatAgentMessageLine({ ...message, content: "" } as AgentMessageLike));
+      const page = pageAgentReadBody(message.content ?? "", {
+        fromByte,
+        roomBytes: AGENT_READ_PAGE_BUDGET.maxBytes - header.bytes - RESOLVE_CONTINUATION_RESERVE_BYTES,
+        roomLines: AGENT_READ_PAGE_BUDGET.maxLines - header.lines,
+      });
+      if (!page) {
+        refuse(res, 400, {
+          code: "INVALID_ARG",
+          error: `from=${fromByte} is not where a character of this message's body starts: use 0, or the number a resolve of it or its cut note printed.`,
+        });
+        return;
+      }
+      bodyPage = { from: fromByte, next: page.nextByte, total_bytes: page.totalBytes };
+      message.content = page.text;
+    }
+
+    const sendResolved = prepareAgentApiResponse("messageResolve", res, {
+      message,
       ...(forwarded && { forwarded }),
+      ...(bodyPage && { body_page: bodyPage }),
     });
+    if (!sendResolved) return;
+    // The page that reaches the end of the body books the message as read
+    // (one forwarded message is not the message). Bookkeeping only: a
+    // failure there never fails the read the agent already has.
+    if (!forwarded && (bodyPage === undefined || bodyPage.next === null)) {
+      await bookResolvedMessageRead(req, { agentId, serverId, message: resolved.message, historyCutoff: historyWindow.cutoff }).catch((err: unknown) => {
+        recordTraceEvent("server.agent_api.resolve.read_booking_failed", {
+          agent_id: agentId,
+          error_class: err instanceof Error ? err.name : "Error",
+        });
+      });
+    }
+    sendResolved();
   } catch (err) {
     sendJsonServerError(req, res, {
       error: "Failed to resolve message",
@@ -8711,10 +9344,6 @@ registerAgentApiRoute("threadFollow", ...agentApiRequestValidators("threadFollow
       return;
     }
 
-    if (await isLoungeOutsiderAgent(threadChannelId, agentId)) {
-      refuse(res, 403, AGENT_LOUNGE_OUTSIDER);
-      return;
-    }
     const before = await agentTaskConversationFollow(threadChannelId, agentId);
     if (!before.following) {
       await channelService.recordThreadFollow("agent", agentId, threadChannelId, parentMessageId, "manual", {
@@ -8983,7 +9612,7 @@ registerAgentApiRoute("inboxRead", ...agentApiRequestValidators("inboxRead"), as
         response,
         { channel: input.target, unread: "true", limit: String(input.limit) },
         null,
-        { sink: input.sink, maxChars: input.maxChars },
+        { sink: input.sink },
       ),
       prepare: (body) => prepareAgentApiResponse("inboxRead", res, body),
     });
@@ -9020,6 +9649,34 @@ registerAgentApiRoute("inboxDismiss", ...agentApiRequestValidators("inboxDismiss
   }
 });
 
+/** #proj-apps:#101 (RFC 081 §15.6): follow or unfollow an App Topic (`raft thread follow/unfollow --target app:<app>/<ref>`). */
+registerAgentApiRoute("inboxAppFollow", ...agentApiRequestValidators("inboxAppFollow"), async (req, res) => {
+  try {
+    await handleInboxAppFollow(req, res, { answer: (body) => sendAgentApiResponse("inboxAppFollow", res, body) });
+  } catch (err) {
+    sendJsonServerError(req, res, {
+      error: "Failed to follow or unfollow the App topic",
+      code: "agent_api_inbox_app_follow_failed",
+      logPrefix: "[AgentAPI] Failed to follow or unfollow an App topic",
+      err,
+    });
+  }
+});
+
+/** #proj-apps:#101 (RFC 081 §15.6, D27): mute or unmute an App or one of its categories (`raft inbox mute/unmute --target app:<app> [--category <id>]`). */
+registerAgentApiRoute("inboxAppMute", ...agentApiRequestValidators("inboxAppMute"), async (req, res) => {
+  try {
+    await handleInboxAppMute(req, res, { answer: (body) => sendAgentApiResponse("inboxAppMute", res, body) });
+  } catch (err) {
+    sendJsonServerError(req, res, {
+      error: "Failed to mute or unmute the App",
+      code: "agent_api_inbox_app_mute_failed",
+      logPrefix: "[AgentAPI] Failed to mute or unmute an App",
+      err,
+    });
+  }
+});
+
 /**
  * POST /internal/agent-api/inbox/rows: the `inbox check` rows of the
  * conversations the agent's Computer names, before it prints a wake-up notice
@@ -9039,6 +9696,7 @@ registerAgentApiRoute("inboxRows", ...agentApiRequestValidators("inboxRows"), as
       serverId: req.serverId!,
       targets: body.targets,
       withBehind: body.withBehind === true,
+      withWaiting: body.withWaiting === true,
       clientKind: agentApiClientKind(req),
     }));
   } catch (err) {
@@ -9181,6 +9839,7 @@ registerAgentApiRoute("assistantOwnerMessages", ...agentApiRequestValidators("as
       forwardedBundleViewerUserId: ownerUserId,
       viewerServerId: serverId,
       includeSenderTimezone: true,
+      includeAgentOnly: true,
     };
     const anchorNotFound = () => refuse(res, 404, { code: "message_not_found", error: "No message in this conversation matches that anchor: check its id, short id or seq." });
     const around = query.around?.trim();
@@ -9256,7 +9915,25 @@ registerAgentApiRoute("assistantOwnerMessages", ...agentApiRequestValidators("as
       channel_type: channel.type,
       message_count: pageMsgs.length,
     });
-    const ownerMsgs = await withAgentMessageReactions(pageMsgs);
+    // Tasks hanging under each message, with when each last changed status.
+    // Fail closed: a failed lookup is reported as `sourceTasks: "unavailable"`,
+    // never as "no tasks" (#raft-antiproton:#21).
+    let sourceTasks: "loaded" | "unavailable" = "loaded";
+    let tasksByMessage = new Map<string, AgentMessageSourceTask[]>();
+    try {
+      tasksByMessage = await loadAgentSourceTasksByMessageId(
+        pageMsgs.filter((message) => message.senderType !== "external_projection").map((message) => message.id),
+        undefined,
+        { failClosed: true, includeStatusChangedAt: true },
+      );
+    } catch (err) {
+      console.error("[assistantOwnerMessages] source task lookup failed:", err);
+      sourceTasks = "unavailable";
+    }
+    const ownerMsgs = (await withAgentMessageReactions(await withAgentTaskAssigneeMarks(pageMsgs))).map((message) => {
+      const list = tasksByMessage.get(message.id);
+      return list ? { ...message, source_tasks: list } : message;
+    });
     const ownerForNames = await messageCardForNames(ownerMsgs);
     sendAgentApiResponse("assistantOwnerMessages", res, {
       owner: { userId: ownerUserId },
@@ -9277,6 +9954,7 @@ registerAgentApiRoute("assistantOwnerMessages", ...agentApiRequestValidators("as
       hasMore: hasOlder || hasNewer,
       hasOlder,
       hasNewer,
+      sourceTasks,
     });
   } catch (err: unknown) {
     sendJsonServerError(req, res, {
@@ -9671,6 +10349,10 @@ registerAgentApiRoute("assistantSendAsOwner", ...agentApiRequestValidators("assi
       refuse(res, 409, CHANNEL_ARCHIVED_REFUSAL);
       return;
     }
+    if (err instanceof channelService.NestedThreadUnsupportedError) {
+      refuse(res, 400, channelService.NESTED_THREAD_UNSUPPORTED_REFUSAL);
+      return;
+    }
     sendJsonServerError(req, res, {
       error: "Failed to send as the owner",
       code: "agent_api_assistant_send_as_owner_failed",
@@ -9891,7 +10573,8 @@ registerAgentApiRoute("integrationList", ...agentApiRequestValidators("integrati
     // A personal assistant sees the one app it may use (the Reminder app) and nothing else.
     const assistant = Boolean((await agentService.getAgent(agentId))?.assistantOwnerUserId);
     const [allClients, overview, allMcpApps] = await Promise.all([
-      oauthService.listAgentAvailableOAuthClients(serverId),
+      // What this agent can use: an App open to selected agents only, when it is on for it.
+      oauthService.listAgentAvailableOAuthClients(serverId, { forAgentId: agentId }),
       oauthService.getAgentIntegrationsOverview(agentId),
       // MCP Apps are Raft Apps too. A failure here must not take the Agent Login inventory down with
       // it: the field is then omitted, as from an older server.
@@ -10114,6 +10797,15 @@ registerAgentApiRoute("integrationLogin", ...agentApiRequestValidators("integrat
           reply("mcp_app_ready", 409, "INTEGRATION_MCP_APP_READY", mcpAppLoginMessage(mcpApp, "ready"));
           return;
         }
+        // The Agent has the App but its personal account needs its owner to sign in again: no card
+        // (nobody pressing one could resolve it); the same words a refused call gets.
+        if (mcpApp.grant === "granted") {
+          const waits = await mcpPersonalOwnerWaitRefusal(getDb(), serverId, agentId, mcpApp.id);
+          if (waits) {
+            reply("mcp_waits_on_personal_owner", 409, "INTEGRATION_MCP_WAITS_ON_PERSONAL_OWNER", waits.message);
+            return;
+          }
+        }
         const mcpTarget = typeof body.target === "string" ? body.target.trim() : "";
         if (!mcpTarget) {
           reply("mcp_target_required", 409, "INTEGRATION_MCP_TARGET_REQUIRED", mcpAppLoginMessage(mcpApp, "target_required"));
@@ -10141,6 +10833,10 @@ registerAgentApiRoute("integrationLogin", ...agentApiRequestValidators("integrat
           targetChannelId: resolvedMcpTarget.channelId,
         });
         const asked = mcpApp.grant !== "granted" ? "grant you access to it" : "connect it";
+        const whoPhrase = formatManagedMcpWhoCanConnect(mcpApp.membersCanConnect === true, "connect");
+        const whoNote = mcpApp.grant !== "granted"
+          ? ""
+          : `${whoPhrase[0]!.toUpperCase()}${whoPhrase.slice(1)}. `;
         reply(
           "mcp_connection_requested",
           409,
@@ -10149,7 +10845,8 @@ registerAgentApiRoute("integrationLogin", ...agentApiRequestValidators("integrat
             + (card.reused
               ? `A request for it is already open (card ${card.cardMessageId}); it was not posted again. `
               : `A request card was posted to ${mcpTarget} for a person who can ${asked}. `)
-            + "Wait for them to grant it in the card, then call its MCP tools (if they are not in your tool list yet, use raft_app_tools / raft_app_call).",
+            + whoNote
+            + "When they grant it, a reply in the card's thread @mentions you: call its MCP tools then, not before (if they are not in your tool list yet, use raft_app_tools / raft_app_call).",
           { actionCardMessageId: card.cardMessageId, target: mcpTarget, reused: card.reused },
         );
         return;
@@ -10616,7 +11313,7 @@ registerAgentApiRoute("integrationAppUpdate", ...agentApiRequestValidators("inte
       refuse(res, 400, APP_CLIENT_KEY_REQUIRED_REFUSAL);
       return;
     }
-    const updatedFields = ["name", "description", "whenToUse", "category", "homepageUrl", "returnUrl", "agentManifestUrl", "setupUrl", "setupDescription", "scopes", "agentTokenSigningAlg", "agentTokenType"]
+    const updatedFields = ["name", "description", "whenToUse", "category", "notificationCategories", "homepageUrl", "privacyPolicyUrl", "supportUrl", "examples", "returnUrl", "agentManifestUrl", "setupUrl", "setupDescription", "scopes", "agentTokenSigningAlg", "agentTokenType", "agentAccessDefault"]
       .filter((field) => body[field as keyof typeof body] !== undefined);
     if (body.newClientKey !== undefined) updatedFields.push("clientKey");
     if (updatedFields.length === 0) {
@@ -10632,9 +11329,16 @@ registerAgentApiRoute("integrationAppUpdate", ...agentApiRequestValidators("inte
       description: body.description,
       whenToUse: body.whenToUse,
       category: body.category,
+      // #proj-apps:#101: the whole declaration; a declared id can only be deprecated (refused otherwise).
+      notificationCategories: body.notificationCategories,
       homepageUrl: body.homepageUrl === undefined
         ? undefined
         : actionCardsService.validateIntegrationUrl(body.homepageUrl, "homepageUrl", unsafeDemoUrlOverride),
+      // The App's profile people read on its detail page: https (support also one mailto:), up to 3 examples.
+      // The service validates them (APP_PROFILE_INVALID names what to fix); empty clears.
+      privacyPolicyUrl: body.privacyPolicyUrl,
+      supportUrl: body.supportUrl,
+      examples: body.examples,
       // An empty return URL clears it (validateIntegrationUrl answers null): a token-only App.
       returnUrl: body.returnUrl === undefined
         ? undefined
@@ -10648,6 +11352,8 @@ registerAgentApiRoute("integrationAppUpdate", ...agentApiRequestValidators("inte
       agentTokenSigningAlg: body.agentTokenSigningAlg,
       // The `typ` of its agent tokens; JWT only without a return URL (checked under the App's row lock).
       agentTokenType: body.agentTokenType,
+      // Which agents it suggests a new installation opens to: a preselection, not a permission.
+      agentAccessDefault: body.agentAccessDefault,
       allowedScopes: body.scopes === undefined
         ? undefined
         : (() => {
@@ -10701,7 +11407,8 @@ registerAgentApiRoute("integrationAppUpdate", ...agentApiRequestValidators("inte
         err.message.includes("scope") ||
         err.message.includes("whenToUse") ||
         err.message.includes("agentTokenSigningAlg") ||
-        err.message.includes("agentTokenType")
+        err.message.includes("agentTokenType") ||
+        err.message.includes("agentAccessDefault")
       ) {
         refuse(res, 400, appMetadataInvalidRefusal(err.message));
         return;
@@ -10876,6 +11583,9 @@ registerAgentApiRoute("integrationAppManage", ...agentApiRequestValidators("inte
       oauthService.deleteStaleIntegrationLogo(written.staleLogoStorageKey);
       for (const bot of written.bots) broadcastAgentUpdated(req, bot.serverId, bot.agentId);
       await announceRemovedAppBots(req, written.removedBots);
+      // The tasks its Bots had claimed are unclaimed now. Not awaited: one
+      // read each, and it never throws.
+      void broadcastTasksUpdated(req.app.get("io"), written.releasedTaskIds, "app bot uninstalled");
     }
 
     sendAgentApiResponse("integrationAppManage", res, {
@@ -11008,8 +11718,10 @@ registerAgentApiRoute("integrationAppList", async (req, res) => {
 // RFC 076 §17: an agent with manageIntegrations on its Server reads or sets an
 // App's card buttons there, as a person does on the App's page (routes/integrations.ts
 // GET/PUT/DELETE .../action-endpoint/own-server-actions; same services, same
-// rule for people and agents). Anyone else, an unknown App, or one neither
-// from nor installed on this Server: the one 404.
+// rule for people and agents, but one: an agent's allow of an endpoint other
+// than the one last allowed on the installation is 409
+// OWN_SERVER_ACTIONS_PERSON_APPROVAL_REQUIRED, #wg-apps-ux:#36). Anyone else,
+// an unknown App, or one neither from nor installed on this Server: the one 404.
 registerAgentApiRoute("integrationAppCardButtons", ...agentApiRequestValidators("integrationAppCardButtons"), async (req, res) => {
   try {
     const agentId = req.actingAgentId!;
@@ -11092,6 +11804,100 @@ registerAgentApiRoute("integrationAppStatus", ...agentApiRequestValidators("inte
     });
   }
 });
+// App release notes (#proj-apps:#111, docs/raft-app/release-notes.md), behind
+// app_release_notes_v0. The developers' routes name a source-owned App by any
+// of its client ids, for its owner or a current server admin (checked under the
+// App's row lock, appReleaseNotesService). No update route: a note never
+// changes; withdraw it and write a new one.
+function refuseReleaseNoteError(req: Request, res: Response, err: unknown, failure: string, logPrefix: string) {
+  if (err instanceof RefusalError) {
+    refuse(res, err.status, err.refusal);
+    return;
+  }
+  sendJsonServerError(req, res, { error: failure, logPrefix, err });
+}
+registerAgentApiRoute("integrationAppReleaseNoteAdd", ...agentApiRequestValidators("integrationAppReleaseNoteAdd"), async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  try {
+    const agentId = req.actingAgentId!;
+    const body = req.body as AgentApiRequestBodyByRoute["integrationAppReleaseNoteAdd"];
+    const created = await appReleaseNotesService.createAppReleaseNote({
+      sourceServerId: req.serverId!,
+      app: { by: "key", key: body.clientKey.trim() },
+      actor: { type: "agent", id: agentId },
+      title: body.title,
+      body: body.body,
+    });
+    sendAgentApiResponse("integrationAppReleaseNoteAdd", res, created);
+    recordRaftCliActivity(req, agentId, {
+      command: "integration.app.release-notes.add",
+      summary: `Wrote a release note for integration app ${created.app.clientKey} (${created.note.state})`,
+      correlationId: created.note.id,
+    });
+  } catch (err) {
+    refuseReleaseNoteError(req, res, err, "Failed to write the release note", "internal.agent-api.integrations-app-release-note-add error:");
+  }
+});
+registerAgentApiRoute("integrationAppReleaseNoteList", ...agentApiRequestValidators("integrationAppReleaseNoteList"), async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  try {
+    const query = req.query as AgentApiRequestQueryByRoute["integrationAppReleaseNoteList"];
+    sendAgentApiResponse("integrationAppReleaseNoteList", res, await appReleaseNotesService.listAppReleaseNotesForDevelopers({
+      sourceServerId: req.serverId!,
+      app: { by: "key", key: query.client.trim() },
+      actor: { type: "agent", id: req.actingAgentId! },
+    }));
+  } catch (err) {
+    refuseReleaseNoteError(req, res, err, "Failed to list the release notes", "internal.agent-api.integrations-app-release-note-list error:");
+  }
+});
+registerAgentApiRoute("integrationAppReleaseNoteWithdraw", ...agentApiRequestValidators("integrationAppReleaseNoteWithdraw"), async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  try {
+    const agentId = req.actingAgentId!;
+    const body = req.body as AgentApiRequestBodyByRoute["integrationAppReleaseNoteWithdraw"];
+    const withdrawn = await appReleaseNotesService.withdrawAppReleaseNote({
+      sourceServerId: req.serverId!,
+      app: { by: "key", key: body.clientKey.trim() },
+      actor: { type: "agent", id: agentId },
+      noteId: body.noteId.trim(),
+      reason: body.reason,
+    });
+    sendAgentApiResponse("integrationAppReleaseNoteWithdraw", res, withdrawn);
+    if (!withdrawn.alreadyWithdrawn) {
+      recordRaftCliActivity(req, agentId, {
+        command: "integration.app.release-notes.withdraw",
+        summary: `Withdrew a release note of integration app ${withdrawn.app.clientKey}`,
+        correlationId: withdrawn.note.id,
+      });
+    }
+  } catch (err) {
+    refuseReleaseNoteError(req, res, err, "Failed to withdraw the release note", "internal.agent-api.integrations-app-release-note-withdraw error:");
+  }
+});
+// The readers' route: an App available on the agent's Server (as login finds
+// it: by service id, client id or name). Its own App: internal and approved
+// notes; another Server's: approved only. Off on this Server: `available: false`.
+registerAgentApiRoute("integrationReleaseNotes", ...agentApiRequestValidators("integrationReleaseNotes"), async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  try {
+    const serverId = req.serverId!;
+    const query = req.query as AgentApiRequestQueryByRoute["integrationReleaseNotes"];
+    const resolved = await resolveAgentLoginClient(await oauthService.listAgentAvailableOAuthClients(serverId), query.service);
+    if (!resolved.ok) {
+      refuse(res, resolved.status, agentLoginServiceRefusal(resolved));
+      return;
+    }
+    const listed = await appReleaseNotesService.listVisibleAppReleaseNotes({ readerServerId: serverId, clientId: resolved.client.id });
+    if (!listed) {
+      refuse(res, 404, agentLoginServiceRefusal({ status: 404, error: "Registered service not found" }));
+      return;
+    }
+    sendAgentApiResponse("integrationReleaseNotes", res, listed);
+  } catch (err) {
+    refuseReleaseNoteError(req, res, err, "Failed to list the release notes", "internal.agent-api.integrations-release-notes error:");
+  }
+});
 registerAgentApiRoute("taskList", async (req, res) => {
   try {
     const agentId = req.actingAgentId;
@@ -11124,8 +11930,7 @@ registerAgentApiRoute("taskList", async (req, res) => {
         agentId,
         status ?? undefined,
       );
-      const pendingConversations = await isTaskV2ConversationsEnabled(serverId);
-      const visibleTasks = markPendingTaskConversations(assigned, pendingConversations).flatMap((task) => {
+      const visibleTasks = markPendingTaskConversations(assigned).flatMap((task) => {
         const surface = taskSurfaces.get(task.channelId);
         return surface
           ? [{
@@ -11156,10 +11961,8 @@ registerAgentApiRoute("taskList", async (req, res) => {
     }
 
     const tasks = await taskService.listTasks(ctx.storageChannelId, statusFilter);
-    // Task v2 gate: this request's (local) server, never the joint storage server.
-    const pendingConversations = await readTaskV2ConversationsEnabled(ctx.localChannel.serverId);
     sendAgentApiResponse("taskList", res, {
-      tasks: taskService.projectTasksToChannel(markPendingTaskConversations(tasks, pendingConversations), ctx.localChannel),
+      tasks: taskService.projectTasksToChannel(markPendingTaskConversations(tasks), ctx.localChannel),
       scope: "channel",
       pagination: { mode: "complete", truncated: false },
     });
@@ -11174,17 +11977,15 @@ registerAgentApiRoute("taskList", async (req, res) => {
 });
 
 /**
- * Task v2 (flag-on server): mark tasks created before task v2 whose own
- * conversation does not exist yet (`conversationPending`; it is created on the
- * first write), so the CLI does not point at the old host message's thread.
- * Flag off: unchanged (pre-v2 output).
+ * Task v2: mark tasks created before task v2 whose own conversation does not
+ * exist yet (`conversationPending`; it is created on the first write), so the
+ * CLI does not point at the old host message's thread.
  */
 function markPendingTaskConversations<T extends { taskNumber: number; messageId: string | null; hostMessageId: string | null; conversationAnchored: boolean; isLegacy: boolean }>(
   tasks: T[],
-  enabled: boolean,
 ): Array<T & { conversationPending?: true }> {
   return tasks.map((task) => {
-    const pending = enabled && !task.isLegacy && task.hostMessageId && !task.conversationAnchored;
+    const pending = !task.isLegacy && task.hostMessageId && !task.conversationAnchored;
     if (!pending && !task.conversationAnchored) return task;
     // A task addressed by its ref: `messageId` carries the ref's tail (`#7`)
     // so a CLI from before task v2 — which prints `msg=<messageId[0..8]>` and
@@ -11250,7 +12051,7 @@ async function resolveTaskCreateAssignee(
   if (!canClaim) {
     refuse(res, 403, {
       code: "assignee_cannot_claim",
-      error: sentenceQuoting([String(handle)], `@${handle} can't take tasks in this channel because they can't post in it: add them to the channel first, or pick an assignee who is a member.`, "That assignee can't take tasks in this channel because they can't post in it: add them to the channel first, or pick an assignee who is a member."),
+      error: sentenceQuoting([String(handle)], `@${handle} can't take tasks in this channel because they can't post in it: add them to the channel first, or pick an assignee who is a member. If you can't add them, ask them where they are instead: in a DM, or for a guest in the channel they're a guest in (if you aren't in it, ask someone who is).`, "That assignee can't take tasks in this channel because they can't post in it: add them to the channel first, or pick an assignee who is a member. If you can't add them, ask them where they are instead: in a DM, or for a guest in the channel they're a guest in (if you aren't in it, ask someone who is)."),
     });
     return null;
   }
@@ -11291,7 +12092,6 @@ async function resolveJointTaskCreateAssignee(
  */
 function buildTaskCreateResponse(
   created: Awaited<ReturnType<typeof taskService.createTasks>>["tasks"],
-  assignmentReceipt?: taskService.TaskAssignmentReceipt | null,
   /** Per created task (same order): the thread reply given as its source, resolved to the thread's root. */
   sourceThreadReplyIds: readonly (string | null)[] = [],
 ): AgentApiResponseByRoute["taskCreate"] {
@@ -11315,14 +12115,8 @@ function buildTaskCreateResponse(
         ...(sourceThreadReplyIds[index] && { sourceThreadReplyId: sourceThreadReplyIds[index] }),
       }),
     })),
-    ...(assignmentReceipt && {
-      assignmentReceipt: {
-        messageId: assignmentReceipt.message.id,
-        content: assignmentReceipt.content,
-        assignee: assignmentReceipt.assignee,
-        state: assignmentReceipt.state,
-      },
-    }),
+    // No `assignmentReceipt`: creating a task posts nothing in the channel
+    // (the field stays optional in the contract for older clients).
   };
 }
 
@@ -11380,41 +12174,12 @@ registerAgentApiRoute("taskCreate", ...agentApiRequestValidators("taskCreate"), 
       : undefined;
     if (assigneeRef && !assignee) return;
 
-    // Task v2: `source_message_id` needs task v2 conversations on the task
-    // channel's server (createTasks re-checks it under the channel lock).
-    const taskV2 = await isTaskV2ConversationsEnabled(ctx.localChannel.serverId);
-    if (items.some((item) => item.source_message_id !== undefined) && !taskV2) {
-      refuse(res, 403, {
-        code: "task_v2_not_enabled",
-        error: "Linking a task to a source message is not available on this server, because task v2 conversations are not enabled here: create the task without a source message.",
-      });
-      return;
-    }
     // Task v2: a task always has a source, the message that asked for it
-    // (#wg-task-v2:#23). Flag off keeps the pre-v2 host message. A CLI too old
-    // to send one (before Computer 1.0.53) can't do what the refusal asks:
-    // its create gets the agent's own message posted as the source below, as
-    // the web's New task does (#wg-task-v2:#25), rather than every task it
-    // makes failing until its Computer is upgraded. Which CLI sent it comes
-    // from request headers any client can set, so it is not a security
-    // boundary: a client that claims to be an old CLI gets only what the
-    // agent's own message send would give it (the checks before the post
-    // below, its message budget, no mentions).
-    const postsOwnSource = taskV2 && items.some((item) => item.source_message_id === undefined);
-    if (postsOwnSource && !await isPreTaskSourceCli(agentApiClientOf(req), agentId)) {
+    // (#wg-task-v2:#23). Every supported CLI sends one (`raft task create
+    // --message-id`, since Computer 1.0.53, the version floor).
+    if (!items.every((item): item is typeof item & { source_message_id: string } => item.source_message_id !== undefined)) {
       refuse(res, 400, taskSourceRequiredRefusal(channel));
       return;
-    }
-
-    // Task v2: `backlog` needs task v2 conversations too (createTasks re-checks
-    // it under the channel lock). Here so a create it would refuse is not held
-    // for freshness first.
-    if (initialStatus === "backlog") {
-      const refusal = checkTaskCreateStatus(initialStatus, { taskV2: await isTaskV2ConversationsEnabled(ctx.localChannel.serverId) });
-      if (refusal) {
-        refuse(res, 400, { code: refusal.code, error: refusal.message });
-        return;
-      }
     }
 
     // Task v2: resolve each item's source message (full or short id) in the
@@ -11423,20 +12188,16 @@ registerAgentApiRoute("taskCreate", ...agentApiRequestValidators("taskCreate"), 
     const createItems: taskService.TaskCreateItem[] = [];
     const sourceThreadReplyIds: (string | null)[] = [];
     for (const item of items) {
-      let sourceMessageId: string | null = null;
-      let sourceThreadReplyId: string | null = null;
-      if (item.source_message_id !== undefined) {
-        const resolved = await taskService.resolveTaskSourceMessage(ctx.storageChannelId, item.source_message_id);
-        if (!resolved) {
-          refuse(res, 400, {
-            code: "invalid_source_message",
-            error: sentenceQuoting([String(item.source_message_id)], `There is no message ${item.source_message_id} in this channel or its threads to make a task from: ${INVALID_TASK_SOURCE_STEP}`, `There is no such message in this channel or its threads to make a task from: ${INVALID_TASK_SOURCE_STEP}`),
-          });
-          return;
-        }
-        sourceMessageId = resolved.id;
-        sourceThreadReplyId = resolved.threadReplyId;
+      const resolved = await taskService.resolveTaskSourceMessage(ctx.storageChannelId, item.source_message_id);
+      if (!resolved) {
+        refuse(res, 400, {
+          code: "invalid_source_message",
+          error: sentenceQuoting([String(item.source_message_id)], `There is no message ${item.source_message_id} in this channel or its threads to make a task from: ${INVALID_TASK_SOURCE_STEP}`, `There is no such message in this channel or its threads to make a task from: ${INVALID_TASK_SOURCE_STEP}`),
+        });
+        return;
       }
+      const sourceMessageId = resolved.id;
+      const sourceThreadReplyId = resolved.threadReplyId;
       sourceThreadReplyIds.push(sourceThreadReplyId);
       const description = item.description?.trim();
       createItems.push({
@@ -11444,37 +12205,8 @@ registerAgentApiRoute("taskCreate", ...agentApiRequestValidators("taskCreate"), 
         ...(description ? { description } : {}),
         createsResource: item.creates_resource === true,
         sourceMessageId,
+        sourceThreadReplyId,
       });
-    }
-
-    // An old CLI's sourceless create (postsOwnSource): what would refuse
-    // posting its source message is checked here, and the message is posted
-    // last, right before the create, so a refused create posts nothing.
-    const sourceless = postsOwnSource ? createItems.filter((item) => !item.sourceMessageId) : [];
-    const ownSourceContent = sourceless.length > 0 ? creatorSourceMessageContent(sourceless) : null;
-    if (ownSourceContent !== null) {
-      if (ownSourceContent.length > MAX_MESSAGE_LENGTH) {
-        refuse(res, 400, TASK_SOURCE_MESSAGE_TOO_LONG_REFUSAL);
-        return;
-      }
-      // Everything an agent's message send checks before it posts
-      // (resolveWritableAgentTarget, handleAgentApiMessageSend): posting
-      // rights in this channel (canAgentPostToChannel: a live agent of its
-      // server and a member, the assistant rules, #all, the private agent
-      // DMs) and the archive were checked for the create above
-      // (assertAgentApiTaskWritableChannel); a migration receipt DM takes no
-      // message; a plan limit's read-only. The send itself refuses a DM whose
-      // peer left and a joint channel access change (taskCreatorSourceSendRefusal).
-      if (await channelService.isAgentMigrationReceiptChannel(ctx.channelId)) {
-        const err = DmTargetResolutionError.migrationReceiptReadOnly(channel);
-        refuse(res, err.status, err.toRefusal());
-        return;
-      }
-      const billingReadOnly = await getChannelBillingReadOnly(ctx.channelId, serverId);
-      if (billingReadOnly) {
-        refuse(res, 403, channelBillingReadOnlyRefusal(billingReadOnly));
-        return;
-      }
     }
 
     const sourceMessageIds = [...new Set(createItems.flatMap((item) => item.sourceMessageId ? [item.sourceMessageId] : []))];
@@ -11491,56 +12223,7 @@ registerAgentApiRoute("taskCreate", ...agentApiRequestValidators("taskCreate"), 
       return;
     }
 
-    if (ownSourceContent !== null) {
-      // The posted source is a message, so it spends the agent's message
-      // budget like a send, not only the task-change one this route is
-      // charged (600 creates a minute would otherwise post 600 messages
-      // against a send's 120). Charged here, after every refusal and hold,
-      // so a create that posts nothing spends nothing of it.
-      const messageBudget = await admitAgentApiWrite("messages", { agentId, serverId, units: 1 });
-      if (!messageBudget.admitted) {
-        refuseAgentApiWriteBudget(req, res, "messages", "taskCreate", messageBudget);
-        return;
-      }
-      try {
-        const source = await postTaskCreatorSourceMessage(req.app.get("io") as SocketServer, req.app.get("agentOrchestrator") as AgentOrchestrator, {
-          localChannelId: ctx.channelId,
-          creator: { type: "agent", id: agentId, name: ctx.agent.displayName || ctx.agent.name || "Agent" },
-          taskCount: sourceless.length,
-          content: ownSourceContent,
-          // A keyed retry whose create did not commit (a committed one was
-          // replayed above) gets the message it already posted, not a second.
-          ...(idempotency && { agentSendKey: `task-create-source:${idempotency.idempotencyKey}` }),
-        });
-        for (const item of sourceless) item.sourceMessageId = source.id;
-        // How often the fallback still fires: once it is near zero it can go
-        // (Tenny looks at it in the weekly flag cleanup, #wg-task-v2:#25).
-        addTraceEvent("task.create.posted_own_source", {
-          client_version: agentApiClientOf(req).version ?? "unknown",
-          computer_version: await machineService.agentComputerVersion(agentId) ?? "unknown",
-          task_count: sourceless.length,
-        });
-      } catch (err) {
-        if (err instanceof messageService.AgentSendIdempotencyConflictError) {
-          refuse(res, 409, { code: err.code, error: "This idempotency key was already used for a different task create: use a new key for a changed create." });
-          return;
-        }
-        const refusal = taskCreatorSourceSendRefusal(err);
-        if (refusal) {
-          refuse(res, refusal.status, refusal.refusal);
-          return;
-        }
-        throw err;
-      }
-    }
-
-    // If the create fails after a source message was posted above, the
-    // message stays, as the web's New task leaves it: it already reached the
-    // channel and its agents, and it says what the agent was making tasks of.
     let created: Awaited<ReturnType<typeof taskService.createTasks>>["tasks"];
-    let hostMessages: Awaited<ReturnType<typeof taskService.createTasks>>["hostMessages"];
-    let hostMessagesVisible: boolean;
-    let persistedAssignmentReceipt: taskService.TaskAssignmentReceipt | null = null;
     try {
       if (assignee) {
         const result = await taskService.createTasksWithAssignmentReceipt(
@@ -11549,24 +12232,20 @@ registerAgentApiRoute("taskCreate", ...agentApiRequestValidators("taskCreate"), 
           agentId,
           createItems,
           assignee,
-          { assigneeName: assignee.name },
           {
             localChannelId: ctx.localChannel.id,
-            // Joint: the initiating local channel also gates task v2 (its server).
+            // Joint: the initiating local channel (its server's write authority and routing).
             ...(ctx.surface.isJoint ? { initiatingLocalChannelId: ctx.channelId } : {}),
             ...(initialStatus !== undefined && { initialStatus }),
             ...(idempotency && {
               beforeCommit: (executor, result) => idempotentAgentApiService.recordAgentApiIdempotentResponse(executor, idempotency, {
                 status: 200,
-                body: buildTaskCreateResponse(result.tasks, result.assignmentReceipt, sourceThreadReplyIds),
+                body: buildTaskCreateResponse(result.tasks, sourceThreadReplyIds),
               }),
             }),
           },
         );
         created = result.tasks;
-        hostMessages = result.hostMessages;
-        hostMessagesVisible = result.hostMessagesVisible;
-        persistedAssignmentReceipt = result.assignmentReceipt;
       } else {
         const result = await taskService.createTasks(
           ctx.storageChannelId,
@@ -11580,14 +12259,12 @@ registerAgentApiRoute("taskCreate", ...agentApiRequestValidators("taskCreate"), 
             ...(idempotency && {
               beforeCommit: (executor, result) => idempotentAgentApiService.recordAgentApiIdempotentResponse(executor, idempotency, {
                 status: 200,
-                body: buildTaskCreateResponse(result.tasks, null, sourceThreadReplyIds),
+                body: buildTaskCreateResponse(result.tasks, sourceThreadReplyIds),
               }),
             }),
           },
         );
         created = result.tasks;
-        hostMessages = result.hostMessages;
-        hostMessagesVisible = result.hostMessagesVisible;
       }
     } catch (err) {
       if (idempotency && err instanceof idempotentAgentApiService.AgentApiIdempotencyRaceLostError) {
@@ -11608,111 +12285,48 @@ registerAgentApiRoute("taskCreate", ...agentApiRequestValidators("taskCreate"), 
 
     const io: SocketServer = req.app.get("io");
     const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
-    const creatorName = created[0]?.createdByName || "Unknown";
-    const fanoutCreatedTasks = async () => {
-      // Task v2 (flag on): creating a task writes no message (the task has
-      // its own conversation), so nothing goes out as message:new or to agents. Flag off (pre-v2, v1.4): the
-      // host message broadcasts on the ordinary message/agent-delivery path.
-      // The task fact broadcasts separately on the task board.
-      const targets = await getTaskRealtimeSurfaceTargets(ctx.surface);
-      for (const target of targets) {
-        const projectedTasks = taskService.projectTasksToChannel(created, target.localChannel);
-        const visibleHostMessages = hostMessagesVisible ? hostMessages : [];
-        for (const message of visibleHostMessages) {
-          // message-realtime-producer: task-route.new.agent-api
-          emitTaskMessageNew(io, target, { ...message, channelId: target.channelId }, creatorName);
-        }
+    // Task v2: creating a task writes no message (the task has its own
+    // conversation) and posts nothing in the channel — no created summary, no
+    // channel assignment receipt — so nothing goes out as message:new or to
+    // agents; the task fact broadcasts on the task board. An assignment is
+    // announced in each task's own conversation instead, mentioning the
+    // assignee once exactly like a later assign.
+    try {
+      for (const target of await getTaskRealtimeSurfaceTargets(ctx.surface)) {
         emitTaskCreated(io, target, {
           channelId: target.channelId,
-          tasks: projectedTasks,
+          tasks: taskService.projectTasksToChannel(created, target.localChannel),
         });
-        if (visibleHostMessages.length > 0) {
-          const projectedMessages = visibleHostMessages.map((message) => ({ ...message, channelId: target.channelId }));
-          await messageService.deliverMessagesToAgents(
-            agentOrchestrator,
-            projectedMessages,
-            creatorName,
-          );
-        }
       }
-    };
-
-    const taskList = created
-      .map((task) => `task #${task.taskNumber} "${messageService.summarizeForSystemMessage(task.title)}"`)
-      .join(", ");
-    if (assignee && persistedAssignmentReceipt) {
-      // The transaction committed the channel's newest durable seq. Advance
-      // heartbeat catch-up before any fallible realtime/delivery fanout so a
-      // missed emit remains recoverable without waiting for a later message.
-      const receiptTargets = await getTaskRealtimeSurfaceTargets(ctx.surface);
-      for (const target of receiptTargets) {
-        messageService.updateMaxSeq(target.serverId, persistedAssignmentReceipt.message.seq);
-      }
-      try {
-        await failpoints.hit("server.task.assignedCreate.postCommitFanout", {
-          channelId: ctx.channelId,
-          receiptMessageId: persistedAssignmentReceipt.message.id,
-        }, async () => undefined);
-        await fanoutCreatedTasks();
-        await messageService.broadcastSystemMessageToLocalSurfaces(
-          io,
-          agentOrchestrator,
-          ctx.channelId,
-          persistedAssignmentReceipt.content,
-          {
-            inboxFactPolicy: {
-              mode: "record",
-              producer: "task.assignment_receipt",
-              reason: "a task assignment is durable directed attention for its assignee",
-              causalActor: { type: "agent", id: agentId },
-            },
-            personalAttentionTargets: [{ type: assignee.type, id: assignee.id, name: assignee.name }],
-            persistedMessage: persistedAssignmentReceipt.message,
-          },
-        );
-      } catch (err) {
-        // Durable state already committed. A transient fanout failure must not
-        // turn success into retry-inviting HTTP 500 and duplicate the tasks.
-        console.error("internal.agent-api.task-create post-commit fanout failed:", serializeErrorForLog(err));
-      }
-    } else if (!hostMessagesVisible) {
-      // Task v2 (flag on): creating a task posts nothing in the channel — no
-      // created summary, no channel assignment receipt. An assignment is
-      // announced in each task's own conversation instead, mentioning the
-      // assignee once exactly like a later assign.
-      try {
-        await fanoutCreatedTasks();
-        if (assignee) {
-          await announceTaskCreationAssignment(io, agentOrchestrator, {
-            tasks: created.map((task) => ({ id: task.id, taskNumber: task.taskNumber, title: task.title })),
-            localChannel: ctx.localChannel,
-            actor: { type: "agent", id: agentId },
-            assignee: { type: assignee.type, id: assignee.id },
-          });
-        }
-        await announceTasksCreatedFromSourceMessages(io, agentOrchestrator, {
-          tasks: created,
+      if (assignee) {
+        await announceTaskCreationAssignment(io, agentOrchestrator, {
+          tasks: created.map((task) => ({ id: task.id, taskNumber: task.taskNumber, title: task.title })),
           localChannel: ctx.localChannel,
           actor: { type: "agent", id: agentId },
+          assignee: { type: assignee.type, id: assignee.id },
         });
-      } catch (err) {
-        console.error("internal.agent-api.task-create post-commit fanout failed:", serializeErrorForLog(err));
       }
-    } else {
-      await fanoutCreatedTasks();
-      const sysContent = `📋 ${created.length} new task${created.length > 1 ? "s" : ""} created: ${taskList}`;
-      messageService.broadcastSystemMessageToLocalSurfaces(io, agentOrchestrator, ctx.channelId, sysContent, {
-        inboxFactPolicy: {
-          mode: "record",
-          producer: "task.created_summary",
-          reason: "new shared tasks are channel activity",
-          causalActor: { type: "agent", id: agentId },
-        },
-        // The agent that created the tasks should not see its own action as unread.
-      }).catch(() => {});
+      await announceTasksCreatedFromSourceMessages(io, agentOrchestrator, {
+        tasks: created,
+        localChannel: ctx.localChannel,
+        actor: { type: "agent", id: agentId },
+      });
+    } catch (err) {
+      // Durable state already committed. A transient fanout failure must not
+      // turn success into retry-inviting HTTP 500 and duplicate the tasks.
+      console.error("internal.agent-api.task-create post-commit fanout failed:", serializeErrorForLog(err));
     }
 
-    sendAgentApiResponse("taskCreate", res, buildTaskCreateResponse(created, persistedAssignmentReceipt, sourceThreadReplyIds));
+    // An agent assignee that can't start (a retired runtime) will not pick the
+    // tasks up: the creator is told (not on a keyed replay, which answers the
+    // recorded response).
+    const notStartedAgents = assignee?.type === "agent" && assignee.id !== agentId
+      ? await listNotStartedAgents([assignee.id])
+      : [];
+    sendAgentApiResponse("taskCreate", res, {
+      ...buildTaskCreateResponse(created, sourceThreadReplyIds),
+      ...(notStartedAgents.length > 0 ? { notStartedAgents } : {}),
+    });
     void recordAgentRaftAction(req, agentId, {
       title: `Created ${created.length} task${created.length === 1 ? "" : "s"}`,
       text: `target: ${channel}`,
@@ -11805,8 +12419,8 @@ registerAgentApiRoute("taskClaim", ...agentApiRequestValidators("taskClaim"), as
       return;
     }
 
-    // Task v2 server: claim by message id does not execute (nothing in the
-    // call is claimed); answer with the --number / create commands (spec §5).
+    // Task v2: claim by message id does not execute (nothing in the call is
+    // claimed); answer with the --number / create commands (spec §5).
     if (hasMessageIds) {
       const useCreate = await taskV2ClaimByMessageRefusal({
         storageChannelId: ctx.storageChannelId,
@@ -11816,24 +12430,20 @@ registerAgentApiRoute("taskClaim", ...agentApiRequestValidators("taskClaim"), as
         selfHandle: ctx.agent.name,
         alsoHadTaskNumbers: hasTaskNumbers,
       });
-      if (useCreate) {
-        traceTaskClaimFinished({
-          outcome: "rejected",
-          reason: "task_v2_use_create",
-          claim_mode: claimMode,
-          input_count: inputCount,
-        });
-        res.status(useCreate.status).json(useCreate.body);
-        return;
-      }
+      traceTaskClaimFinished({
+        outcome: "rejected",
+        reason: "task_v2_use_create",
+        claim_mode: claimMode,
+        input_count: inputCount,
+      });
+      res.status(useCreate.status).json(useCreate.body);
+      return;
     }
 
     const io: SocketServer = req.app.get("io");
     const results: {
       taskNumber?: number;
       messageId?: string;
-      /** Task v2: the task's conversation parent when it differs from `messageId`. */
-      conversationMessageId?: string;
       success: boolean;
       reason?: string;
       conflict?: AgentApiTaskClaimConflict;
@@ -11913,14 +12523,14 @@ registerAgentApiRoute("taskClaim", ...agentApiRequestValidators("taskClaim"), as
         let claimedMessageId: string | undefined;
         if (result.success && result.task) {
           // Task v2: a pre-v2 task gets its own conversation now, so the
-          // printed follow-up target is that conversation (flag off: no-op).
+          // printed follow-up target is that conversation.
           const claimed = await withTaskConversationEnsured(result.task, { initiatingServerId: ctx.localChannel.serverId });
           const facts = await emitTaskMutationToSurfaces(io, ctx.surface, claimed);
           claimedMessageId = facts.messageId ?? undefined;
           successfulClaimCount += 1;
           // Task v2: the claimer follows the task conversation (`assigned`;
           // an explicit unfollow is reactivated) and the conversation gets
-          // the claim's lines. Flag off / none: no-op.
+          // the claim's lines.
           await announceClaim(claimed.row, claimTargetsBefore.get(result.taskNumber));
         }
         results.push({
@@ -11934,132 +12544,6 @@ registerAgentApiRoute("taskClaim", ...agentApiRequestValidators("taskClaim"), as
       }
     }
 
-    if (hasMessageIds) {
-      for (const rawMsgId of message_ids) {
-        const preflight = await taskService.resolveMessageInChannel(ctx.storageChannelId, rawMsgId);
-        if (preflight && rejectHistoricalJointTaskWriteIfNeeded(ctx.surface, preflight.createdAt, res)) return;
-        if (preflight) {
-          const existing = await taskService.resolveClaimTargetByMessageId(preflight.id);
-          if (existing.kind === "task" && rejectHistoricalJointTaskWriteIfNeeded(ctx.surface, existing.owner.row.createdAt, res)) return;
-        }
-      }
-      // Claim an existing task this message names (its pre-v2 host message, or
-      // the single task hanging under it). "rejected-joint" = the response was already sent.
-      const claimExistingTask = async (msgId: string, existingOwner: taskService.TaskOwner): Promise<"done" | "rejected-joint"> => {
-        if (rejectHistoricalJointTaskWriteIfNeeded(ctx.surface, existingOwner.row.createdAt, res)) return "rejected-joint";
-        const existingNumber = existingOwner.row.taskNumber;
-        const rejection = await taskService.getClaimRejectionForOwner(existingOwner, "agent", agentId);
-        if (rejection) {
-          results.push({
-            messageId: msgId,
-            success: false,
-            reason: rejection.reason,
-            conflict: rejection.conflict ?? undefined,
-            taskNumber: existingNumber,
-          });
-          return "done";
-        }
-        const claimed = await taskService.claimTaskDetailed(existingOwner.row.id, "agent", agentId);
-        if (typeof claimed.result !== "string") {
-          const facts = await emitTaskMutationToSurfaces(io, ctx.surface, claimed.result);
-          successfulClaimCount += 1;
-          // A task that already has its conversation: the claimer follows it
-          // and the conversation gets the claim's lines.
-          await announceClaim(claimed.result.row, existingOwner.row);
-          // Task v2: a pre-v2 task found through its source message talks in
-          // its host message's thread, not in the source's thread.
-          const conversationMessageId = existingOwner.row.messageId && existingOwner.row.messageId !== msgId
-            ? existingOwner.row.messageId
-            : null;
-          results.push({
-            messageId: msgId,
-            success: true,
-            taskNumber: facts.taskNumber,
-            ...(conversationMessageId && { conversationMessageId }),
-          });
-          return "done";
-        }
-        results.push({
-          messageId: msgId,
-          success: false,
-          reason: claimed.result,
-          conflict: claimed.conflict,
-          taskNumber: existingNumber,
-        });
-        return "done";
-      };
-      // A message behind the plan's history window can't become a task (its
-      // text would be the title); a task it already names can still be claimed.
-      const claimHistoryWindow = await getServerHistoryWindowForRead(ctx.agent.serverId);
-      for (const rawMsgId of message_ids) {
-        const resolved = await taskService.resolveMessageInChannel(ctx.storageChannelId, rawMsgId);
-        if (!resolved) {
-          results.push({ messageId: rawMsgId, success: false, reason: "message not found" });
-          continue;
-        }
-
-        const msgId = resolved.id;
-        if (rejectHistoricalJointTaskWriteIfNeeded(ctx.surface, resolved.createdAt, res)) return;
-        // Task v2: a pre-v2 host message names its task; a source message names the
-        // tasks hanging under it — one is claimed, several must be picked by
-        // number; none keeps the convert-to-task behavior below.
-        const target = await taskService.resolveClaimTargetByMessageId(msgId);
-        if (target.kind === "ambiguous") {
-          results.push({
-            messageId: msgId,
-            success: false,
-            reason: taskService.describeAmbiguousClaimByMessage(target.taskNumbers),
-          });
-          continue;
-        }
-        if (target.kind === "task") {
-          if (await claimExistingTask(msgId, target.owner) === "rejected-joint") return;
-          continue;
-        }
-        if (isBehindHistoryWindow(resolved.createdAt, claimHistoryWindow)) {
-          results.push({ messageId: msgId, success: false, reason: agentHistoryLimitedRefusal(claimHistoryWindow).error });
-          continue;
-        }
-        const converted = await taskService.convertMessageToTask(msgId, "agent", agentId, ctx.storageChannelId);
-        if (typeof converted === "string") {
-          if (converted === "already converted") {
-            // Lost a race with a concurrent convert: claim what it created.
-            const raced = await taskService.resolveClaimTargetByMessageId(msgId);
-            if (raced.kind === "task") {
-              if (await claimExistingTask(msgId, raced.owner) === "rejected-joint") return;
-              continue;
-            }
-            if (raced.kind === "ambiguous") {
-              results.push({
-                messageId: msgId,
-                success: false,
-                reason: taskService.describeAmbiguousClaimByMessage(raced.taskNumbers),
-              });
-              continue;
-            }
-          }
-          results.push({ messageId: msgId, success: false, reason: converted });
-        } else {
-          const claimed = await taskService.claimTaskDetailed(converted.id, "agent", agentId);
-          if (typeof claimed.result !== "string") {
-            // The convert left the host message untouched, so only the task
-            // board learns about this — no message:updated for an unchanged row.
-            const facts = await describeTaskMutation(claimed.result);
-            const targets = await getTaskRealtimeSurfaceTargets(ctx.surface);
-            for (const target of targets) {
-              emitTaskCreated(io, target, {
-                channelId: target.channelId,
-                tasks: [taskService.projectTaskToChannel(facts.enriched, target.localChannel)],
-              });
-            }
-            successfulClaimCount += 1;
-            results.push({ messageId: msgId, success: true, taskNumber: facts.taskNumber });
-          } else {
-            results.push({ messageId: msgId, success: false, reason: claimed.result, conflict: claimed.conflict });
-          }
-        }
-      }
-    }
     });
 
     // No post-hoc conflict projection happens here: every `conflict` above was
@@ -12082,17 +12566,10 @@ registerAgentApiRoute("taskClaim", ...agentApiRequestValidators("taskClaim"), as
       failed_result_count: failedResults.length,
       failure_reason_buckets: [...new Set(failedResults.map((result) => taskClaimReasonBucket(result.reason)))].join(",") || "none",
     });
-    // Task v2: each task talking in its own conversation is named by its ref
-    // (per-task mode: every task where the initiating server has the flag on,
-    // a v2 task whatever the flag).
-    const claimV2 = await isTaskV2ConversationsEnabled(ctx.localChannel.serverId);
-    const v2TaskNumbers = claimV2 ? null : await taskService.listV2TaskNumbers(
-      ctx.storageChannelId,
-      results.flatMap((result) => (result.taskNumber ? [result.taskNumber] : [])),
-    );
+    // Task v2: every task talks in its own conversation and is named by its ref.
     sendAgentApiResponse("taskClaim", res, {
       results: results.map((result) => {
-        if (!result.taskNumber || (v2TaskNumbers && !v2TaskNumbers.has(result.taskNumber))) return result;
+        if (!result.taskNumber) return result;
         const taskRef = formatAgentTaskRef(channel, result.taskNumber);
         // `messageId` carries the ref's tail for clients from before task v2
         // (they follow up at `#board:<messageId[0..8]>` = the task ref).
@@ -12167,35 +12644,32 @@ registerAgentApiRoute("taskUnclaim", ...agentApiRequestValidators("taskUnclaim")
     }
 
     const io: SocketServer = req.app.get("io");
-    // Task v2: a task talking in its own conversation gets the "released"
-    // line there, as the web unclaim posts it (no mention; the follow stays).
-    // A pre-v2 task on a flag-off server: nothing posted, as before.
-    const releasedLine = taskUsesOwnConversation(task, await isTaskV2ConversationsEnabled(ctx.localChannel.serverId));
+    // Task v2: the task gets the "released" line in its own conversation, as
+    // the web unclaim posts it (no mention; the follow stays).
     await emitTaskMutationToSurfaces(
       io,
       ctx.surface,
-      releasedLine ? await withTaskConversationEnsured(result, { initiatingServerId: ctx.localChannel.serverId }) : result,
+      await withTaskConversationEnsured(result, { initiatingServerId: ctx.localChannel.serverId }),
     );
-    if (releasedLine) {
-      const content = `🔓 ${ctx.agent.displayName || ctx.agent.name || "An agent"} released #${task.taskNumber} "${messageService.summarizeForSystemMessage(task.title)}"`;
-      void (async () => {
-        try {
-          const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator | undefined;
-          if (!agentOrchestrator) return;
-          await postTaskConversationNotice(io, agentOrchestrator, {
-            taskId: task.id,
-            localChannel: ctx.localChannel,
-            actor: { type: "agent", id: agentId },
-            content,
-            legacyContent: null,
-          });
-        } catch (err) {
-          console.error("agent task unclaim: failed to post lifecycle system message:", err);
-        }
-      })();
-    }
+    const content = `🔓 ${ctx.agent.displayName || ctx.agent.name || "An agent"} released #${task.taskNumber} "${messageService.summarizeForSystemMessage(task.title)}"`;
+    void (async () => {
+      try {
+        const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator | undefined;
+        if (!agentOrchestrator) return;
+        await postTaskConversationNotice(io, agentOrchestrator, {
+          taskId: task.id,
+          localChannel: ctx.localChannel,
+          actor: { type: "agent", id: agentId },
+          content,
+          legacyContent: null,
+          actionMetadata: await buildTaskReleaseNoticeMetadata({ actor: { type: "agent", id: agentId }, taskNumber: task.taskNumber, previousAssignee: result.previousAssignee !== undefined ? result.previousAssignee : taskPreviousAssignee(task) }),
+        });
+      } catch (err) {
+        console.error("agent task unclaim: failed to post lifecycle system message:", err);
+      }
+    })();
 
-    sendAgentApiResponse("taskUnclaim", res, { ok: true, title: task.title, ...await agentApiTaskRefField(ctx, channel, task), ...(gate.unseen ? { unseen: gate.unseen } : {}) });
+    sendAgentApiResponse("taskUnclaim", res, { ok: true, title: task.title, ...agentApiTaskRefField(channel, task), ...(gate.unseen ? { unseen: gate.unseen } : {}) });
     void recordAgentRaftAction(req, agentId, {
       title: `Unclaimed task #${task_number}`,
       text: `target: ${channel}`,
@@ -12377,7 +12851,7 @@ registerAgentApiRoute("taskAssign", ...agentApiRequestValidators("taskAssign"), 
 
     const io: SocketServer = req.app.get("io");
     // Task v2: a pre-v2 task gets its conversation before the broadcast, so
-    // the board hears one update carrying it (flag off / no-op: unchanged).
+    // the board hears one update carrying it (no-op: unchanged).
     await emitTaskMutationToSurfaces(
       io,
       ctx.surface,
@@ -12387,8 +12861,7 @@ registerAgentApiRoute("taskAssign", ...agentApiRequestValidators("taskAssign"), 
     // Lifecycle line in the task conversation (parity with the human route).
     // Handing the task to someone else makes them follow and mentions them
     // once: a person gets an inbox entry, an agent is woken (mute-piercing).
-    // A no-op (same assignee, no revision bump) announces nothing. Without a
-    // conversation (flag off) nothing is posted, as before task v2.
+    // A no-op (same assignee, no revision bump) announces nothing.
     if (result.row.revision !== task.revision) {
       const actor = { type: "agent" as const, id: agentId };
       void (async () => {
@@ -12398,6 +12871,7 @@ registerAgentApiRoute("taskAssign", ...agentApiRequestValidators("taskAssign"), 
           const notice = await buildTaskAssignmentNotice({
             actor,
             assignee,
+            previousAssignee: result.previousAssignee !== undefined ? result.previousAssignee : taskPreviousAssignee(task),
             taskNumber: task.taskNumber,
             title: task.title,
             reason,
@@ -12408,6 +12882,7 @@ registerAgentApiRoute("taskAssign", ...agentApiRequestValidators("taskAssign"), 
             actor,
             content: notice.content,
             attention: notice.attention,
+            previousAttention: notice.previousAttention,
             follower: notice.follower,
             legacyContent: null,
             actionMetadata: notice.actionMetadata,
@@ -12418,12 +12893,24 @@ registerAgentApiRoute("taskAssign", ...agentApiRequestValidators("taskAssign"), 
       })();
     }
 
+    // Handed to a person with a reason: a nudge to add what it lacks with a
+    // reply in the task's conversation (they follow it as the assignee). Not for an agent assignee, yourself, a clear, or an
+    // assignment that changed nothing.
+    const handedToPerson = assignee?.type === "user" && reason !== undefined && result.row.revision !== task.revision;
+    // An agent assignee that can't start (a retired runtime) will not pick the task up.
+    const notStartedAgents = assignee?.type === "agent" && assignee.id !== agentId
+      ? await listNotStartedAgents([assignee.id])
+      : [];
     sendAgentApiResponse("taskAssign", res, {
       ok: true,
       revision: result.row.revision,
       assignee: assigneeRef ?? null,
       title: task.title,
-      ...await agentApiTaskRefField(ctx, channel, task),
+      ...agentApiTaskRefField(channel, task),
+      ...(handedToPerson
+        ? { handoff: { note: TASK_HANDOFF_TO_PERSON_NOTE, next: RAFT_HINTS.taskReply(taskRef) } }
+        : {}),
+      ...(notStartedAgents.length > 0 ? { notStartedAgents } : {}),
     });
     void recordAgentRaftAction(req, agentId, {
       title: assigneeRef
@@ -12495,7 +12982,6 @@ registerAgentApiRoute("taskUpdateStatus", ...agentApiRequestValidators("taskUpda
     // same status) or a lost write race, and an admin is refused the same way.
     // Same as the browser route.
     const result = await taskService.updateTaskStatus(task.id, status, agentId, "agent", undefined, {
-      initiatingServerId: ctx.localChannel.serverId,
       ...(backlogReason && { backlogReason }),
     });
     if (typeof result === "string") {
@@ -12531,8 +13017,8 @@ registerAgentApiRoute("taskUpdateStatus", ...agentApiRequestValidators("taskUpda
             actor,
             // The actor by display name, as every lifecycle line names it.
             content: await buildTaskStatusNotice({ actor, taskNumber: task.taskNumber, title: task.title, status: storedStatus, backlogReason }),
-            // Flag off: the pre-v2 host-thread line, word for word (it named
-            // the agent by handle).
+            // No conversation (the task's channel is gone): the pre-v2
+            // host-thread line, word for word (it named the agent by handle).
             legacyContent: messageService.buildTaskStatusChangeNotice(ctx.agent.name || "Someone", task.taskNumber, task.title, storedStatus, backlogReason),
           });
         } catch (err) {
@@ -12541,7 +13027,9 @@ registerAgentApiRoute("taskUpdateStatus", ...agentApiRequestValidators("taskUpda
       })();
     }
 
-    sendAgentApiResponse("taskUpdateStatus", res, { ok: true, status: storedStatus, title: task.title, ...await agentApiTaskRefField(ctx, channel, task), ...(gate.unseen ? { unseen: gate.unseen } : {}) });
+    // Done: where the result goes, so the reply prints that send (notifications step 2).
+    const resultTo = storedStatus === "done" ? await agentApiTaskResultTo(channel, task, agentId) : null;
+    sendAgentApiResponse("taskUpdateStatus", res, { ok: true, status: storedStatus, title: task.title, ...agentApiTaskRefField(channel, task), ...(gate.unseen ? { unseen: gate.unseen } : {}), ...(resultTo ? { resultTo } : {}) });
     void recordAgentRaftAction(req, agentId, {
       title: `Updated task #${task_number} to ${storedStatus}`,
       text: `target: ${channel}`,
@@ -12742,7 +13230,7 @@ registerAgentApiRoute("taskDelete", ...agentApiRequestValidators("taskDelete"), 
         }).catch(() => {});
     }
 
-    sendAgentApiResponse("taskDelete", res, { ok: true, ...await agentApiTaskRefField(ctx, channel, owner.row) });
+    sendAgentApiResponse("taskDelete", res, { ok: true, ...agentApiTaskRefField(channel, owner.row) });
     void recordAgentRaftAction(req, agentId, {
       title: `Deleted task #${task_number}`,
       text: `target: ${channel}`,
@@ -12787,8 +13275,9 @@ registerAgentApiRoute("taskConvert", ...agentApiRequestValidators("taskConvert")
       return;
     }
 
-    // Task v2 server: a message is never converted; answer with the
-    // create-from-message command instead (spec §5).
+    // Task v2: a message is never converted; answer with the
+    // create-from-message command instead (spec §5). The route stays for
+    // older CLIs, which print the refusal.
     const useCreate = await taskV2ConvertRefusal({
       storageChannelId: ctx.storageChannelId,
       initiatingServerId: ctx.localChannel.serverId,
@@ -12796,78 +13285,7 @@ registerAgentApiRoute("taskConvert", ...agentApiRequestValidators("taskConvert")
       messageId: message_id,
       selfHandle: ctx.agent.name,
     });
-    if (useCreate) {
-      res.status(useCreate.status).json(useCreate.body);
-      return;
-    }
-
-    const resolved = await taskService.resolveMessageInChannel(ctx.storageChannelId, message_id);
-    if (!resolved) {
-      refuse(res, 404, {
-        code: "message_not_found",
-        error: sentenceQuoting([String(message_id)], `There is no message ${message_id} in this channel to convert: use the id of a message in the channel the task goes on.`, "There is no such message in this channel to convert: use the id of a message in the channel the task goes on."),
-      });
-      return;
-    }
-    // A message behind the plan's history window can't become a task: its text would be the title.
-    const historyWindow = await getServerHistoryWindowForRead(serverId);
-    if (isBehindHistoryWindow(resolved.createdAt, historyWindow)) {
-      setRequestTraceErrorCode(res, "history_limited");
-      refuseKeepingTraceReason(res, 404, agentHistoryLimitedRefusal(historyWindow));
-      return;
-    }
-    if (rejectHistoricalJointTaskWriteIfNeeded(ctx.surface, resolved.createdAt, res)) return;
-
-    const converted = await taskService.convertMessageToTask(resolved.id, "agent", agentId, ctx.storageChannelId);
-    if (typeof converted === "string") {
-      refuse(res, 409, taskConvertRefusal(converted));
-      return;
-    }
-
-    const enriched = await taskService.enrichSingleLegacyTask(converted);
-    const io: SocketServer = req.app.get("io");
-    // Converting does not rewrite the host message, so there is no
-    // `message:updated` and nothing new to deliver — the message was already
-    // delivered when it was sent. Only the board learns something.
-    const targets = await getTaskRealtimeSurfaceTargets(ctx.surface);
-    for (const target of targets) {
-      emitTaskCreated(io, target, {
-        channelId: target.channelId,
-        tasks: [taskService.projectTaskToChannel(enriched, target.localChannel)],
-      });
-    }
-
-    const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
-    const actor = await agentService.getAgent(agentId);
-    const actorName = actor?.displayName || actor?.name || "An agent";
-    messageService.broadcastSystemMessageToLocalSurfaces(io, agentOrchestrator, ctx.channelId,
-      `📋 ${actorName} converted a message to task #${converted.taskNumber} "${messageService.summarizeForSystemMessage(converted.title)}"`, {
-        inboxFactPolicy: {
-          mode: "record",
-          producer: "task.converted_summary",
-          reason: "newly created task is shared channel activity",
-          causalActor: { type: "agent", id: agentId },
-        },
-      }).catch(() => {});
-
-    sendAgentApiResponse("taskConvert", res, {
-      task: {
-        taskNumber: enriched.taskNumber,
-        messageId: enriched.messageId,
-        title: enriched.title,
-        status: enriched.status,
-        claimedByType: enriched.claimedByType,
-        claimedById: enriched.claimedById,
-        claimedByName: enriched.claimedByName,
-        claimedAt: enriched.claimedAt,
-        requiresResourceReceipt: enriched.requiresResourceReceipt,
-      },
-    });
-    void recordAgentRaftAction(req, agentId, {
-      title: `Converted a message to task #${converted.taskNumber}`,
-      text: `target: ${channel}`,
-      producerFactId: converted.id,
-    });
+    res.status(useCreate.status).json(useCreate.body);
   } catch (err) {
     if (respondToTaskWriteError(err, res)) return;
     sendJsonServerError(req, res, {
@@ -12950,8 +13368,8 @@ registerAgentApiRoute("taskAmend", ...agentApiRequestValidators("taskAmend"), as
 
     // The same line in the task's discussion as an edit on the web (parity
     // with PATCH /api/tasks/:taskId): "✏️ Cody changed the title of #7 …". It
-    // notifies nobody. Without a conversation (flag off) it goes to the host
-    // message's thread, as the status line does.
+    // notifies nobody. Without a conversation (the task's channel is gone) it
+    // goes to the host message's thread, as the status line does.
     if (hasDiscussion) {
       void (async () => {
         try {
@@ -13108,7 +13526,7 @@ const refuseLegacyReminderMutation: RequestHandler = async (req, res, next) => {
 // agent reads, replies in and follows is its LOCAL task conversation (the
 // canonical one for an ordinary channel, its server's projection for a joint
 // channel). Reply and follow create the conversation of a task from before
-// task v2 on a flag-on server (initiating server's flag); reads never create.
+// task v2; reads never create.
 
 type AgentApiTaskConversationAddress = {
   /** The board target as the agent gave it (`#channel`, `dm:@peer`). */
@@ -13121,18 +13539,15 @@ type AgentApiTaskConversationAddress = {
 type AgentApiTaskEarlierDiscussion = { target: string; replyCount: number };
 
 /**
- * A pre-v2 task talking in its own conversation (flag on, or it already has
- * one): its host message's thread is the earlier discussion, named by the
- * thread's target under `channelRef` with its reply count. Null for a v2 task,
- * a pre-v2 task still discussed in that thread (flag off), or a thread without
- * replies. One rule for `raft task view` and `raft task read`.
+ * A pre-v2 task: its host message's thread is the earlier discussion, named
+ * by the thread's target under `channelRef` with its reply count. Null for a
+ * v2 task (no host message) or a thread without replies. One rule for `raft task view` and `raft task read`.
  */
 async function agentApiTaskEarlierDiscussion(
-  task: { messageId: string | null } & Parameters<typeof taskUsesOwnConversation>[0],
+  task: { messageId: string | null },
   channelRef: string,
-  v2: boolean,
 ): Promise<AgentApiTaskEarlierDiscussion | null> {
-  if (!task.messageId || !taskUsesOwnConversation(task, v2)) return null;
+  if (!task.messageId) return null;
   const [thread] = await getDb()
     .select({ id: channels.id })
     .from(channels)
@@ -13152,6 +13567,8 @@ async function resolveAgentApiTaskConversationAddress(
   res: Response,
   channel: string,
   taskNumber: number,
+  /** `raft task reply` / `read`: a renamed channel the agent can see is named, with that command for it. */
+  renamedCommand?: "reply" | "read",
 ): Promise<AgentApiTaskConversationAddress | null> {
   const agentId = req.actingAgentId;
   const serverId = req.serverId;
@@ -13161,7 +13578,10 @@ async function resolveAgentApiTaskConversationAddress(
   }
   const ctx = await resolveAgentApiTaskChannel(agentId, serverId, channel, res);
   if (!ctx) {
-    refuseTaskChannelNotFound(res);
+    const ref = formatAgentTaskRef(channel, taskNumber);
+    const renamedTo = renamedCommand && ref ? await renamedChannelTarget(serverId, agentId, ref) : null;
+    if (ref && renamedCommand && renamedTo) refuseKeepingTraceReason(res, 404, taskChannelNotFoundRefusal(ref, renamedTo, renamedCommand));
+    else refuseTaskChannelNotFound(res);
     return null;
   }
   // Visibility through the one entry (visibilityService.canView).
@@ -13181,9 +13601,9 @@ async function resolveAgentApiTaskConversationAddress(
 }
 
 /**
- * The agent's local conversation for the task, creating it (flag-on
- * initiating server) when `create`. Null: none exists (and, with `create`,
- * task conversations are off here). The flag-off answer names the old thread.
+ * The agent's local conversation for the task, creating it when `create`.
+ * Null: none exists (and, with `create`, none could be created: the task or
+ * its channel is gone).
  */
 async function agentApiLocalTaskConversation(
   address: AgentApiTaskConversationAddress,
@@ -13198,15 +13618,9 @@ async function agentApiLocalTaskConversation(
   return resolveLocalTaskConversationId(task.id, ctx.channelId);
 }
 
-function respondTaskConversationsNotEnabled(res: Response, address: AgentApiTaskConversationAddress): void {
-  const hostMessageId = address.task.messageId;
-  refuse(res, 409, {
-    code: "task_conversations_not_enabled",
-    error: hostMessageId
-      ? `Task conversations are not enabled on this server, so task #${address.task.taskNumber} is discussed in its message's thread: reply there instead.`
-      : `Task conversations are not enabled on this server, and task #${address.task.taskNumber} has no conversation: talk about it in its channel instead.`,
-    ...(hostMessageId && { next: RAFT_HINTS.messageSend({ target: agentTaskThreadTarget(address.channel, hostMessageId) }) }),
-  });
+/** No conversation could be created for the task: it (or its channel) went away meanwhile. */
+function respondTaskConversationUnavailable(res: Response, address: AgentApiTaskConversationAddress): void {
+  refuseTaskNotFound(res, address.channel, address.task.taskNumber);
 }
 
 async function agentTaskConversationFollow(conversationChannelId: string, agentId: string): Promise<{ following: boolean; reason: string | null }> {
@@ -13233,6 +13647,47 @@ async function agentApiMessageSenderName(message: { senderType: string; senderId
   return null;
 }
 
+/**
+ * Where a done task's result goes: the thread of its recorded source message,
+ * and the handle of whoever asked there (the writer of the thread reply the
+ * task was made from, else of the source message). Null, so the reply points
+ * at `task view` instead, when there is no one to @mention there: no
+ * recorded source (a pre-v2 task), a task whose `created` event predates the
+ * recorded reply (the root's writer may not be who asked), a source the
+ * acting agent wrote itself (an older CLI's sourceless create posts one), a
+ * system line, a deleted or retracted message, or a writer who is gone (a
+ * deleted agent, a retired user).
+ */
+async function agentApiTaskResultTo(
+  channel: string,
+  task: { id: string; taskNumber: number; sourceMessageId?: string | null },
+  agentId: string,
+): Promise<AgentApiTaskResultTo | null> {
+  if (!task.sourceMessageId || !formatAgentTaskRef(channel, task.taskNumber)) return null;
+  const replyId = await taskService.getTaskSourceThreadReplyId(task.id);
+  if (replyId === undefined) return null;
+  const asked = await messageService.getMessage(replyId ?? task.sourceMessageId);
+  // Deleted or retracted (a retracted delegated message keeps its row with
+  // `deletedAt` set): its writer removed what they asked, so no @mention.
+  if (!asked || asked.deletedAt || asked.messageType === "system") return null;
+  if (asked.senderType === "agent" && asked.senderId === agentId) return null;
+  const requester = await agentApiTaskRequesterName(asked);
+  return requester ? { target: agentTaskThreadTarget(channel, task.sourceMessageId), requester } : null;
+}
+
+/** The handle of a source message's writer, or null when the writer is gone (a deleted agent, a retired user): an @ to them reaches no one. */
+async function agentApiTaskRequesterName(message: { senderType: string; senderId: string }): Promise<string | null> {
+  if (message.senderType === "agent") {
+    const agent = await agentService.getAgent(message.senderId);
+    return agent && !agent.deletedAt ? agent.name : null;
+  }
+  if (message.senderType === "user") {
+    const [user] = await getDb().select({ name: users.name, retiredAt: users.retiredAt }).from(users).where(eq(users.id, message.senderId)).limit(1);
+    return user && !user.retiredAt ? user.name : null;
+  }
+  return null;
+}
+
 registerAgentApiRoute("taskView", ...agentApiRequestValidators("taskView"), async (req, res) => {
   try {
     const query = validateAgentApiQuery("taskView", req, res);
@@ -13244,10 +13699,9 @@ registerAgentApiRoute("taskView", ...agentApiRequestValidators("taskView"), asyn
     const { ctx, task, taskRef } = address;
     const limit = Math.min(Math.max(Number(query.limit) || 5, 1), 20);
 
-    const v2 = await isTaskV2ConversationsEnabled(ctx.localChannel.serverId);
     const [listed] = (await taskService.listTasks(ctx.storageChannelId)).filter((t) => t.taskNumber === task.taskNumber);
     const dto = listed
-      ? taskService.projectTaskToChannel(markPendingTaskConversations([listed], v2)[0]!, ctx.localChannel)
+      ? taskService.projectTaskToChannel(markPendingTaskConversations([listed])[0]!, ctx.localChannel)
       : { taskNumber: task.taskNumber, status: task.status, title: task.title, description: task.description };
 
     const conversationId = await agentApiLocalTaskConversation(address, { create: false });
@@ -13277,7 +13731,7 @@ registerAgentApiRoute("taskView", ...agentApiRequestValidators("taskView"), asyn
       );
       const recentForNames = await messageCardForNames(page.messages);
       const forwardedResolve = hasForwardedResolveCapability(req.header(RAFT_CLIENT_CAPABILITIES_HEADER));
-      recent = (await withAgentMessageReactions(page.messages)).map((message, index) => toAgentApiMessageEnvelope(
+      recent = (await withAgentMessageReactions(await withAgentTaskAssigneeMarks(page.messages))).map((message, index) => toAgentApiMessageEnvelope(
         message,
         messageService.appendAgentFacingForwardedSnapshot(
           renderAgentCommentScopedContent(rendered[index] ?? "", message.commentRef),
@@ -13313,7 +13767,7 @@ registerAgentApiRoute("taskView", ...agentApiRequestValidators("taskView"), asyn
         };
       }
     }
-    const earlierDiscussion = await agentApiTaskEarlierDiscussion(task, query.channel, v2);
+    const earlierDiscussion = await agentApiTaskEarlierDiscussion(task, query.channel);
     // No conversation yet (created lazily): a v2 task's creator and assignee
     // follow it from creation, so they are reported as following already
     // (one rule with --following and the web: ../services/taskV2Mode).
@@ -13352,18 +13806,13 @@ registerAgentApiRoute("taskRead", ...agentApiRequestValidators("taskRead"), asyn
   const query = validateAgentApiQuery("taskRead", req, res);
   if (!query) return;
   try {
-    const address = await resolveAgentApiTaskConversationAddress(req, res, query.channel, query.task_number);
+    const address = await resolveAgentApiTaskConversationAddress(req, res, query.channel, query.task_number, "read");
     if (!address) return;
     const conversationId = await agentApiLocalTaskConversation(address, { create: false });
-    const v2 = await isTaskV2ConversationsEnabled(address.ctx.localChannel.serverId);
     // A pre-v2 task: what was said before its conversation is in its host
     // message's thread, so the read names it (as `raft task view` does).
-    const earlierDiscussion = await agentApiTaskEarlierDiscussion(address.task, query.channel, v2);
+    const earlierDiscussion = await agentApiTaskEarlierDiscussion(address.task, query.channel);
     if (!conversationId) {
-      if (!taskUsesOwnConversation(address.task, v2)) {
-        respondTaskConversationsNotEnabled(res, address);
-        return;
-      }
       // Nobody has written to it yet (lazy): no discussion in it yet.
       sendAgentApiResponse("taskRead", res, {
         target: address.taskRef,
@@ -13401,7 +13850,7 @@ registerAgentApiRoute("taskReply", (req, res) => handleAgentApiMessageSend(req, 
 
 /**
  * Where a task reply lands: the agent's local task conversation, created on
- * the first reply to a task from before task v2 (flag-on initiating server).
+ * the first reply to a task from before task v2.
  * Post authority = the task channel's (same as a thread's parent channel).
  */
 async function resolveAgentApiTaskReplyTarget(
@@ -13410,7 +13859,7 @@ async function resolveAgentApiTaskReplyTarget(
   channel: string,
   taskNumber: number,
 ): Promise<{ channelId: string; type: "thread"; taskRef: string } | null> {
-  const address = await resolveAgentApiTaskConversationAddress(req, res, channel, taskNumber);
+  const address = await resolveAgentApiTaskConversationAddress(req, res, channel, taskNumber, "reply");
   if (!address) return null;
   const agentId = req.actingAgentId!;
   if (!await channelService.canAgentPostToChannel(address.ctx.channelId, agentId)) {
@@ -13427,7 +13876,7 @@ async function resolveAgentApiTaskReplyTarget(
   }
   const conversationId = await agentApiLocalTaskConversation(address, { create: true, io: req.app.get("io") as SocketServer | undefined });
   if (!conversationId) {
-    respondTaskConversationsNotEnabled(res, address);
+    respondTaskConversationUnavailable(res, address);
     return null;
   }
   return { channelId: conversationId, type: "thread", taskRef: address.taskRef };
@@ -13467,15 +13916,11 @@ async function handleAgentApiTaskFollow(req: Request, res: Response, follow: boo
       conversationId = await agentApiLocalTaskConversation(address, { create: true, io });
     }
     if (!conversationId) {
-      if (!follow && taskUsesOwnConversation(address.task, await isTaskV2ConversationsEnabled(address.ctx.localChannel.serverId))) {
+      if (!follow) {
         sendAgentApiResponse(routeKey, res, { ok: true, taskRef: address.taskRef, following: false, changed: false });
         return;
       }
-      respondTaskConversationsNotEnabled(res, address);
-      return;
-    }
-    if (follow && await isLoungeOutsiderAgent(conversationId, agentId)) {
-      refuse(res, 403, AGENT_LOUNGE_OUTSIDER);
+      respondTaskConversationUnavailable(res, address);
       return;
     }
     const before = await agentTaskConversationFollow(conversationId, agentId);
@@ -13559,8 +14004,6 @@ registerAgentApiRoute("taskUnfollow", (req, res) => handleAgentApiTaskFollow(req
  * (#wg-task-v2:#9), asked by the agent's Computer on its Working→Idle edge:
  * which open tasks assigned to the agent, or with no assignee when it created
  * them, to remind it of now, why, and the notice to deliver. Records what it returns (services/idleTaskReminderService).
- * Without the server's `task_v2_conversations_v0` flag only the new-session
- * listing runs (`freshSession`); every other ask is `disabled`.
  */
 registerAgentApiRoute(
   "taskIdleNudge",
@@ -13575,6 +14018,7 @@ registerAgentApiRoute(
         freshSession: body.freshSession,
         backgroundTasks: body.backgroundTasks,
         rulesShown: body.rulesShown,
+        runningWorkers: body.runningWorkers,
       });
       sendAgentApiResponse("taskIdleNudge", res, result);
     } catch (err: unknown) {
@@ -13667,11 +14111,12 @@ registerAgentApiRoute("reminderCreate", refuseLegacyReminderMutation, ...agentAp
       refuse(res, resolved.status, messageResolveRefusal(resolved.error));
       return;
     }
-    // Agent Lounge: a reminder's receipt and firing land in its anchor's
-    // conversation, which another agent's lounge never takes from them.
+    // Agent Lounge: only its own agent has reminders there (a person has none
+    // there either: a mention's notify is refused in a lounge). A reminder's
+    // receipt and firing land in its anchor's conversation.
     const [anchor] = await getDb().select({ channelId: messages.channelId }).from(messages).where(eq(messages.id, resolved.messageId));
     if (anchor && await isLoungeOutsiderAgent(anchor.channelId, agentId)) {
-      refuse(res, 403, AGENT_LOUNGE_OUTSIDER);
+      refuse(res, 403, AGENT_LOUNGE_REMINDER_REFUSED);
       return;
     }
 
@@ -13688,7 +14133,7 @@ registerAgentApiRoute("reminderCreate", refuseLegacyReminderMutation, ...agentAp
         return;
       }
       if (await isLoungeOutsiderAgent(ctx.channelId, agentId)) {
-        refuse(res, 403, AGENT_LOUNGE_OUTSIDER);
+        refuse(res, 403, AGENT_LOUNGE_REMINDER_REFUSED);
         return;
       }
       targetChannelId = ctx.channelId;
@@ -14092,6 +14537,8 @@ function actionPrepareResponseBody(card: actionCardsService.PreparedActionCard):
     ...(card.existing ? { existing: true } : {}),
     // A request card (RFC 085 §4.2 step 5): the summary the person sees, with the names this agent may see.
     ...(card.preparedRequest ? { preparedRequest: card.preparedRequest } : {}),
+    // Posted in a shared channel or a thread of one: who can use the card.
+    ...(card.notice ? { notice: card.notice } : {}),
   };
 }
 
@@ -14141,6 +14588,7 @@ mountAgentApiRoute("actionPrepare", [...agentApiRequestValidators("actionPrepare
         serverId,
         requesterAgentId: agentId,
         targetChannelId: resolved.channelId,
+        agentTarget: target,
         action: body.action,
         agentAuthored: true,
         io: io ?? null,
@@ -14191,6 +14639,8 @@ mountAgentApiRoute("actionPrepare", [...agentApiRequestValidators("actionPrepare
  * threshold, perQuestion; ALREADY_ANSWERED: the card's metadata).
  */
 function sendActionCardError(res: Response, err: actionCardsService.ActionCardError): void {
+  if (err.traceField) setRequestTraceInvalidField(res, err.traceField);
+  if (err.traceRule) setRequestTraceInvalidRule(res, err.traceRule);
   res.status(err.status).json({
     ...err.details,
     error: err.message,
@@ -14208,6 +14658,7 @@ mountAgentApiRoute("actionWithdraw", [...agentApiRequestValidators("actionWithdr
       serverId: req.serverId!,
       requesterAgentId: agentId,
       messageRef: messageId,
+      handledByRef: (req.body as AgentApiRequestBodyByRoute["actionWithdraw"] | undefined)?.handledBy,
       io: (req.app.get("io") ?? null) as Parameters<typeof actionCardsService.withdrawQuestionCard>[0]["io"],
     });
     sendAgentApiResponse("actionWithdraw", res, {
@@ -14219,11 +14670,16 @@ mountAgentApiRoute("actionWithdraw", [...agentApiRequestValidators("actionWithdr
     });
     recordRaftCliActivity(req, agentId, {
       command: "action.withdraw",
-      summary: out.alreadyWithdrawn ? "Question card already withdrawn" : "Withdrew question card",
+      summary: out.alreadyWithdrawn ? "Question card already withdrawn" : out.metadata.handledBy ? "Withdrew question card as handled by a message" : "Withdrew question card",
       target: out.messageId,
       correlationId: out.messageId,
     });
   } catch (err) {
+    // A historical joint task's conversation, from a participant workspace: read-only, as a send there.
+    if (err instanceof actionCardsService.ActionCardConversationReadOnlyError) {
+      refuse(res, 403, JOINT_TASK_CONVERSATION_READ_ONLY_REFUSAL);
+      return;
+    }
     if (err instanceof actionCardsService.ActionCardError) {
       sendActionCardError(res, err);
       return;
@@ -14233,6 +14689,41 @@ mountAgentApiRoute("actionWithdraw", [...agentApiRequestValidators("actionWithdr
       logPrefix: "internal.agent-api.withdraw-action error:",
       err,
     });
+  }
+}]);
+
+// `raft action list`: this agent's own open cards on this server (agentActionCardsRead.ts).
+mountAgentApiRoute("actionList", [...agentApiRequestValidators("actionList"), validateAgentApiResponseMiddleware("actionList"), async (req, res) => {
+  const query = req.query as AgentApiRequestQueryByRoute["actionList"];
+  try {
+    const { listAgentActionCards } = await import("../services/agentActionCardsRead");
+    sendAgentApiResponse("actionList", res, await listAgentActionCards({
+      serverId: req.serverId!,
+      agentId: req.actingAgentId!,
+      ...(query.target ? { target: query.target } : {}),
+      ...(query.before ? { before: query.before } : {}),
+    }));
+  } catch (err) {
+    if (err instanceof RefusalError) {
+      refuse(res, err.status, err.refusal);
+      return;
+    }
+    sendJsonServerError(req, res, { error: "Failed to list your action cards", logPrefix: "internal.agent-api.action-list error:", err });
+  }
+}]);
+
+// `raft action view <id>`: one of this agent's own cards, as it may read it; another agent's is the same 404 as none.
+mountAgentApiRoute("actionView", [...agentApiRequestValidators("actionView"), validateAgentApiResponseMiddleware("actionView"), async (req, res) => {
+  const { messageId } = req.params as AgentApiRequestParamsByRoute["actionView"];
+  try {
+    const { viewAgentActionCard } = await import("../services/agentActionCardsRead");
+    sendAgentApiResponse("actionView", res, await viewAgentActionCard({ serverId: req.serverId!, agentId: req.actingAgentId!, messageRef: messageId }));
+  } catch (err) {
+    if (err instanceof RefusalError) {
+      refuse(res, err.status, err.refusal);
+      return;
+    }
+    sendJsonServerError(req, res, { error: "Failed to read the action card", logPrefix: "internal.agent-api.action-view error:", err });
   }
 }]);
 

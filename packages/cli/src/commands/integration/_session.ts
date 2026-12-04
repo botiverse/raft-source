@@ -224,7 +224,8 @@ async function readServiceErrorNote(
   const clean = (value: unknown): string | undefined => {
     if (typeof value !== "string") return undefined;
     const printable = redactServiceErrorText(
-      value.replace(/[\p{Cc}\p{Cf}]+/gu, ""),
+      // Zl and Zp are U+2028 and U+2029: line separators that are neither Cc nor Cf.
+      value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, ""),
       sensitiveValues,
     ).trim().slice(0, 300);
     return printable.length > 0 ? printable : undefined;
@@ -357,11 +358,11 @@ export async function consumeAgentLoginHandoff(input: {
   env?: NodeJS.ProcessEnv;
 }): Promise<SessionCookie[]> {
   if (!input.login.requestId) {
-    throw cliError("INTEGRATION_LOGIN_FAILED", "agent login response did not include an internal one-time handoff request");
+    throw cliError(undefined, "agent login response did not include an internal one-time handoff request");
   }
   const callbackUrl = buildAgentCallbackHandoffUrl(input.service.returnUrl, input.login.requestId);
   if (!callbackUrl) {
-    throw cliError("INTEGRATION_LOGIN_FAILED", "service return URL cannot be used for Agent Login callback handoff");
+    throw cliError(undefined, "service return URL cannot be used for Agent Login callback handoff");
   }
   const parsedCallbackUrl = safeUrl(callbackUrl, "service callback URL");
   const env = input.env ?? process.env;
@@ -411,7 +412,7 @@ export async function consumeAgentLoginHandoff(input: {
   const callbackCookies = sessionCookiesFromSetCookie(response.headers, parsedCallbackUrl);
   if (freshCookies(callbackCookies).length === 0) {
     throw cliError(
-      "INTEGRATION_LOGIN_FAILED",
+      undefined,
       "service callback handoff did not set a session cookie; the service may not support stateless Agent Login sessions yet",
     );
   }
@@ -429,14 +430,14 @@ export async function loadVerifiedIntegrationSession(input: {
   if (!stored) return null;
   if (stored.handoff !== undefined) {
     if (!stored.handoff || typeof stored.handoff !== "object" || stored.handoff.version !== "v1") {
-      throw cliError("INTEGRATION_AGENT_HANDOFF_FAILED", "Stored Agent session has an unsupported binding; start login again.");
+      throw cliError(undefined, "Stored Agent session has an unsupported binding; start login again.");
     }
     await verifyCachedAgentSession({ api: input.api, local: input.agentContext, service: input.service,
       binding: stored.handoff, cookies: stored.cookies, env: input.env });
   } else if (input.service.clientId === "slock-internal-app-admin"
     && stored.cookies.some((cookie) => cookie.pair.startsWith("__Host-raft_app_admin_agent_session="))) {
     // This v1 cookie cannot be treated as a legacy cache if its binding is lost.
-    throw cliError("INTEGRATION_AGENT_HANDOFF_FAILED", "Stored Agent session has no identity binding; start login again.");
+    throw cliError(undefined, "Stored Agent session has no identity binding; start login again.");
   }
   return stored;
 }
@@ -453,9 +454,9 @@ export async function ensureIntegrationServiceSession(input: {
   const protocol = agentHandoffProtocol(input.login.agentHandoffProtocol);
   if (protocol === "v1") {
     if (input.login.service.id !== input.service.id || input.login.service.clientId !== input.service.clientId || input.login.service.returnUrl !== input.service.returnUrl) {
-      throw cliError("INTEGRATION_AGENT_HANDOFF_FAILED", "The registered App changed while starting login; retry.");
+      throw cliError(undefined, "The registered App changed while starting login; retry.");
     }
-    if (!input.api || !input.login.requestId || !input.verifier) throw cliError("INTEGRATION_AGENT_HANDOFF_FAILED", "Agent Login needs an authenticated Raft context and its private verifier.");
+    if (!input.api || !input.login.requestId || !input.verifier) throw cliError(undefined, "Agent Login needs an authenticated Raft context and its private verifier.");
     const result = await establishAgentSession({ api: input.api, local: input.agentContext, service: input.service, code: input.login.requestId, verifier: input.verifier, env: input.env });
     const sessionPath = storeIntegrationSession({ ...input, cookies: result.cookies, handoff: result.binding });
     return { cookies: result.cookies, source: "fresh", authentication: "verified", sessionPath };

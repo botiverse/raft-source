@@ -103,7 +103,7 @@ test("createTasksWithAssignmentReceipt locks channel and assignee FOR NO KEY UPD
 
   const toAgent = await captureSql(() => createTasksWithAssignmentReceipt(
     channel.id, "user", owner.id, [{ title: "for agent" }],
-    { type: "agent", id: agent.id }, { assigneeName: agent.name },
+    { type: "agent", id: agent.id },
   ));
   assert.deepEqual(rowLocksOn(toAgent, "channels"), ["key share", "no key update"],
     "assigned creation must lock the channel row FOR NO KEY UPDATE (#proj-o11y:#39)");
@@ -112,7 +112,7 @@ test("createTasksWithAssignmentReceipt locks channel and assignee FOR NO KEY UPD
 
   const toUser = await captureSql(() => createTasksWithAssignmentReceipt(
     channel.id, "user", owner.id, [{ title: "for user" }],
-    { type: "user", id: assigneeUser.id }, { assigneeName: assigneeUser.name },
+    { type: "user", id: assigneeUser.id },
   ));
   assert.deepEqual(rowLocksOn(toUser, "channels"), ["key share", "no key update"],
     "assigned creation must lock the channel row FOR NO KEY UPDATE (#proj-o11y:#39)");

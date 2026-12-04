@@ -2,6 +2,7 @@ import type { IntlShape } from "react-intl";
 import { PRO_AGENT_SEAT_BLOCK_SIZE } from "@botiverse/raft-shared";
 import type { BillingEntry, BillingInterval, CheckoutOpenedFrom, GENERAL_UPGRADE_GATE, PaywallGate, PaywallSurface, PrepaidOffer, ProPrepaidMonths, ProductEventProperties } from "@botiverse/raft-shared";
 import api from "../api/client";
+import { refusalCodeOf, refusalSentenceOf } from "./apiErrorResponse";
 import {
   flushProductEventsBeforeNavigation,
   getProductEventServerId,
@@ -142,14 +143,12 @@ export async function startPrepaidCheckout({
 
 /** The API's reason a checkout could not start, for display. */
 export function checkoutErrorMessage(error: unknown, formatMessage: IntlShape["formatMessage"]): string | undefined {
-  const data = (error as { response?: { data?: { code?: unknown; error?: unknown } } }).response?.data;
-  if (data?.code === "checkout_outcome_unknown") return formatMessage({ id: "billing.checkoutOutcomeUnknown" });
-  if (data?.code === "billing_source_check_busy") return formatMessage({ id: "billing.sourceCheckBusy" });
-  if (data?.code === "PREPAID_OTHER_PAID_SOURCE") return formatMessage({ id: "prepaidPro.otherPaidSource" });
-  if (data?.code === "PREPAID_ACTIVE") return formatMessage({ id: "prepaidPro.activeNoSubscription" });
-  if (data?.code === "seat_quantity_below_usage") return formatMessage({ id: "prepaidPro.seatsBelowUsage" });
-  // Seats added to prepaid time (task #19 PR4).
-  if (data?.code === "in_grace") return formatMessage({ id: "prepaidSeats.endedError" });
-  if (data?.code === "not_prepaid") return formatMessage({ id: "prepaidSeats.notPrepaidError" });
-  return typeof data?.error === "string" ? data.error : undefined;
+  // refusal-ok (left): seat_quantity_below_usage's server sentence names the request field
+  // (`seatQuantity`); needs server: a sentence for a person.
+  if (refusalCodeOf((error as { response?: { data?: unknown } } | null)?.response?.data) === "seat_quantity_below_usage") {
+    return formatMessage({ id: "prepaidPro.seatsBelowUsage" });
+  }
+  // The server's sentence (checkout_outcome_unknown, PREPAID_*, in_grace, ... only picked wording,
+  // #wg-ax:#13 P3); none (a 5xx, a code sent as `error`): the caller's own line.
+  return refusalSentenceOf(error) ?? undefined;
 }

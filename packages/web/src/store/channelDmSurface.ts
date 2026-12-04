@@ -15,3 +15,15 @@ export function selectIsDmSurface(
   return state.dmChannels.some((candidate) => candidate.id === channelId)
     || state.channels.some((candidate) => candidate.id === channelId && candidate.type === "dm");
 }
+
+/**
+ * Whether a conversation is a DM with an agent (the store's DM row says its
+ * peer is one). Used by the DMs-without-threads Lab (MessageItem).
+ */
+export function selectIsAgentDmSurface(
+  state: { dmChannels: readonly Pick<Channel, "id" | "peerType">[] },
+  channelId: string | null | undefined,
+): boolean {
+  if (!channelId) return false;
+  return state.dmChannels.some((candidate) => candidate.id === channelId && candidate.peerType === "agent");
+}

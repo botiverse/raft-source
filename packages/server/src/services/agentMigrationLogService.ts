@@ -12,6 +12,7 @@ import { and, desc, eq, getTableColumns, isNull } from "drizzle-orm";
 import { getDb } from "../db/index";
 import { agentMigrations, agents } from "../db/schema";
 import type { AgentMigrationRow } from "./agentMigrationService";
+import { migrationCannotRespondReason } from "./agentMigrationLanding";
 import * as agentService from "./agentService";
 
 /** The newest this many moves are returned; older ones are cut and `truncated` is set. */
@@ -67,6 +68,7 @@ export function toAgentMigrationLogEntry(row: AgentMigrationRow, initiatedBy: In
     outcome,
     startedAt: row.createdAt.toISOString(),
     endedAt: ended ? ended.toISOString() : null,
+    cannotRespond: migrationCannotRespondReason(row),
     bytes: finiteNumberField(row.transferSummary, "includedBytes") ?? finiteNumberField(row.sourceBuildProgress, "bytes"),
     files: finiteNumberField(row.transferSummary, "includedFileCount") ?? finiteNumberField(row.sourceBuildProgress, "files"),
     failureKind: failed ? classifyAgentMigrationFailure(failureCode, row.transportErrorMessage) : null,

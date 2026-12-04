@@ -20,6 +20,10 @@ import EmptyState from "../ui/EmptyState";
 import AgentActivityOverview, { formatTurnDuration } from "./AgentActivityOverview";
 import { groupSubagents, subagentKeyResolver, subagentRowPresence } from "./subagentGroups";
 import { stopSubagentWithFeedback } from "./stopSubagent";
+import { useAgentWorkers, useWorkersPanelTimeline } from "./agentWorkers";
+import type { AgentWorkersView } from "./agentWorkers";
+import { AgentWorkersGroup } from "./AgentWorkerRows";
+import { RecentWorkersGroup, WorkerTimelineDetail } from "./AgentWorkerTimeline";
 import { useFollowNewest } from "./useFollowNewest";
 import type { SubagentGroup, SubagentState } from "./subagentGroups";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
@@ -72,8 +76,9 @@ function SubagentBadge({ lineage }: { lineage: NonNullable<SubagentLineage["suba
   const { formatMessage } = useIntl();
   const subagentLink = useContext(SubagentLinkContext);
   const key = subagentLink?.keyOfRow(lineage);
-  const label = lineage.subagentType
-    ? formatMessage({ id: "activity.log.subagentWithType" }, { type: lineage.subagentType })
+  const badgeDetail = [lineage.subagentType, lineage.model].filter(Boolean).join(" · ");
+  const label = badgeDetail
+    ? formatMessage({ id: "activity.log.subagentWithType" }, { type: badgeDetail })
     : formatMessage({ id: "activity.log.subagent" });
   if (!key || !subagentLink) {
     return <Badge appearance="outline" variant="default" className="ml-1.5 align-middle">{label}</Badge>;
@@ -517,13 +522,16 @@ function useSubagentText() {
   };
 }
 
-function SubagentRow({ group, onOpen }: { group: SubagentGroup; onOpen: (key: string) => void }) {
+function SubagentRow({ group, onOpen, runtimeTag = false }: { group: SubagentGroup; onOpen: (key: string) => void; runtimeTag?: boolean }) {
   const { formatMessage } = useIntl();
   const open = useCallback(() => onOpen(group.key), [onOpen, group.key]);
   const text = useSubagentText();
   const { formatClock } = useTimeFormatter();
   const facts = [
+    // Worker v1: beside the agent's Workers, a runtime's own sub-agent says what it is (its row keeps one badge, its state).
+    runtimeTag ? formatMessage({ id: "activity.workers.runtimeSubagent" }) : undefined,
     group.title ? group.subagentType : undefined,
+    group.model,
     text.steps(group),
     group.state === "running" && group.lastToolName
       ? formatMessage({ id: "activity.subagents.now" }, { tool: getToolLogLabel(group.lastToolName) })
@@ -551,8 +559,8 @@ function SubagentGroupHeading({ running, count }: { running: boolean; count: num
   return (
     <div className="flex items-center gap-2 px-1 pb-1.5 pt-3">
       <Status presence={running ? "busy" : "offline"} aria-hidden />
-      <Text.Sans size="group" variant="muted">{formatMessage({ id: running ? "activity.subagents.group.running" : "activity.subagents.group.ended" })}</Text.Sans>
-      <Text.Mono size="meta" variant="muted">{count}</Text.Mono>
+      <Text.Sans size="group">{formatMessage({ id: running ? "activity.subagents.group.running" : "activity.subagents.group.ended" })}</Text.Sans>
+      <Text.Mono size="meta">{count}</Text.Mono>
     </div>
   );
 }
@@ -565,7 +573,6 @@ function SubagentsList({ groups, onOpen }: { groups: readonly SubagentGroup[]; o
         className="flex flex-1 flex-col items-center justify-center bg-layer-canvas"
         icon={<Bot size={36} />}
         title={formatMessage({ id: "activity.subagents.emptyTitle" })}
-        description={formatMessage({ id: "activity.subagents.recentOnly" })}
       />
     );
   }
@@ -586,7 +593,61 @@ function SubagentsList({ groups, onOpen }: { groups: readonly SubagentGroup[]; o
           <ListRowGroup>{ended.map((group) => <SubagentRow key={group.key} group={group} onOpen={onOpen} />)}</ListRowGroup>
         </>
       )}
-      <Text.Sans size="caption" variant="muted" className="block px-1 pt-3">{formatMessage({ id: "activity.subagents.recentOnly" })}</Text.Sans>
+    </ScrollArea>
+  );
+}
+
+/** What the Workers panel needs to show and stop the agent's Workers (worker_v1 on). */
+interface WorkersPanelProps {
+  /** The agent's handle: the conversation goes back to it. */
+  parentHandle: string;
+  /** The viewer may stop them (the agent's runtime control, a live agent). */
+  canStop: boolean;
+  computerOffline: boolean;
+}
+
+/**
+ * Worker v1 (docs/contracts/worker-snapshot.md): the sub-agents view titled
+ * Workers. The agent's Workers first (AgentWorkersGroup), then its runtime's
+ * own sub-agents as before, each saying "runtime sub-agent".
+ */
+function WorkersList({ agentId, groups, onOpen, panel, view }: { agentId: string; groups: readonly SubagentGroup[]; onOpen: (key: string) => void; panel: WorkersPanelProps; view: AgentWorkersView }) {
+  const { formatMessage } = useIntl();
+  // Worker observability: the launches of the last 7 days, and a launch's timeline opened in place.
+  const { recent, timeline, live, ended: endedRow, refreshKey, open: openTimeline, openLive, close } = useWorkersPanelTimeline(agentId, view);
+  if (timeline) return <WorkerTimelineDetail agentId={agentId} open={timeline} parentHandle={panel.parentHandle} live={live} ended={endedRow} refreshKey={refreshKey} view={view} canStop={panel.canStop} computerOffline={panel.computerOffline} onBack={close} />;
+  const recentShown = (recent ?? []).some((row) => Boolean(row.endedAt && row.launchId));
+  const workersShown = view.workers.length > 0 || view.stale || view.status === "unknown" || recentShown;
+  // The first read is still out: no empty state yet (it would flash before the rows).
+  if (groups.length === 0 && view.status === "loading") return null;
+  if (groups.length === 0 && !workersShown) {
+    return (
+      <EmptyState
+        className="flex flex-1 flex-col items-center justify-center bg-layer-canvas"
+        icon={<Bot size={36} />}
+        title={formatMessage({ id: "activity.workers.emptyTitle" })}
+      />
+    );
+  }
+  const running = groups.filter((group) => group.state === "running");
+  const ended = groups.filter((group) => group.state !== "running");
+  return (
+    <ScrollArea tabIndex={-1} className="flex-1" contentClassName="px-(--surface-inset) pb-4 max-md:px-4" data-testid="workers-list">
+      <AgentWorkersGroup agentId={agentId} parentHandle={panel.parentHandle} view={view} canStop={panel.canStop} computerOffline={panel.computerOffline} onOpenTimeline={openLive} />
+      <RecentWorkersGroup workers={recent} parentHandle={panel.parentHandle} onOpen={openTimeline} />
+      {running.length > 0 && (
+        <>
+          <SubagentGroupHeading running count={running.length} />
+          <ListRowGroup>{running.map((group) => <SubagentRow key={group.key} group={group} onOpen={onOpen} runtimeTag />)}</ListRowGroup>
+        </>
+      )}
+      {ended.length > 0 && (
+        <>
+          <SubagentGroupHeading running={false} count={ended.length} />
+          <ListRowGroup>{ended.map((group) => <SubagentRow key={group.key} group={group} onOpen={onOpen} runtimeTag />)}</ListRowGroup>
+        </>
+      )}
+      {groups.length > 0 && <Text.Sans size="caption" variant="note" className="block px-1 pt-3">{formatMessage({ id: "activity.subagents.recentOnly" })}</Text.Sans>}
     </ScrollArea>
   );
 }
@@ -622,6 +683,9 @@ function SubagentDetail({ group, onBack, onStop }: { group: SubagentGroup; onBac
           {group.subagentType && (
             <DescriptionItem><DescriptionTerm>{formatMessage({ id: "activity.subagents.detail.type" })}</DescriptionTerm><DescriptionDetails>{group.subagentType}</DescriptionDetails></DescriptionItem>
           )}
+          {group.model && (
+            <DescriptionItem><DescriptionTerm>{formatMessage({ id: "activity.subagents.detail.model" })}</DescriptionTerm><DescriptionDetails>{group.model}</DescriptionDetails></DescriptionItem>
+          )}
           <DescriptionItem><DescriptionTerm>{formatMessage({ id: "activity.subagents.detail.started" })}</DescriptionTerm><DescriptionDetails>{formatTimestamp(group.startedAt)}</DescriptionDetails></DescriptionItem>
           <DescriptionItem><DescriptionTerm>{formatMessage({ id: "activity.subagents.detail.time" })}</DescriptionTerm><DescriptionDetails>{[text.duration(group), text.steps(group)].join(" · ")}</DescriptionDetails></DescriptionItem>
         </DescriptionList>
@@ -639,9 +703,11 @@ type ActivityView = "overview" | "raw" | "subagents";
  * The Activity tab: it opens on the per-turn Overview (task #17), with the
  * raw log one toggle away.
  */
-export default function AgentActivityLog({ agentId, machineId, canStopSubagents = false, hasSubagents = false }: {
+export default function AgentActivityLog({ agentId, machineId, canStopSubagents = false, hasSubagents = false, workers }: {
   agentId: string;
   machineId?: string | null;
+  /** Worker v1 (`worker_v1` on): the view is titled Workers and lists the agent's Workers first. Absent: exactly as before. */
+  workers?: WorkersPanelProps;
   /** The agent's runtime can start sub-agents (`runtimeHasSubagents`): the Sub-agents view is always offered, with 0 too. */
   hasSubagents?: boolean;
   /** #proj-runtime:#41: the viewer may stop a running subagent (Stop turn's authority, a runtime that can: `canStopSubagentsOf`). */
@@ -655,6 +721,7 @@ export default function AgentActivityLog({ agentId, machineId, canStopSubagents 
   const loadTrajectoryLog = useAgentStore((s) => s.loadTrajectoryLog);
   const log = useAgentStore((s) => s.trajectoryLogs[agentId] ?? EMPTY_LOG);
   const subagents = useMemo(() => groupSubagents(log), [log]);
+  const workersView = useAgentWorkers(agentId, workers !== undefined, view === "subagents");
   const keyOfRow = useMemo(() => subagentKeyResolver(log), [log]);
   const subagentKeys = useMemo(() => new Set(subagents.map((group) => group.key)), [subagents]);
   const [openSubagent, setOpenSubagent] = useState<string | null>(null);
@@ -670,7 +737,14 @@ export default function AgentActivityLog({ agentId, machineId, canStopSubagents 
   }), [subagents, keyOfRow, subagentKeys]);
   const openGroup = subagents.find((group) => group.key === openSubagent);
   const closeSubagent = useCallback(() => setOpenSubagent(null), []);
-  const changeView = useCallback((next: ActivityView) => { setView(next); setOpenSubagent(null); }, []);
+  const refreshWorkers = workersView.refresh;
+  const workersOn = workers !== undefined;
+  const changeView = useCallback((next: ActivityView) => {
+    setView(next);
+    setOpenSubagent(null);
+    // Worker v1: opening the Workers view reads its rows at once.
+    if (next === "subagents" && workersOn) void refreshWorkers();
+  }, [refreshWorkers, workersOn]);
   // The overview needs to know whether the agent has any raw activity at all
   // (to tell "no turns yet" from "this computer records no turns").
   useEffect(() => {
@@ -679,7 +753,7 @@ export default function AgentActivityLog({ agentId, machineId, canStopSubagents 
   // A runtime that can start sub-agents always offers the Sub-agents segment, with 0 too, so the
   // switch keeps its shape and the place to look is there before the first one (stdrc, 2026-11-14).
   // Any other runtime shows it only once a sub-agent has appeared.
-  const showSubagents = hasSubagents || subagents.length > 0 || view === "subagents";
+  const showSubagents = workers !== undefined || hasSubagents || subagents.length > 0 || view === "subagents";
   return (
     <div className="flex flex-1 flex-col min-h-0">
       {/* The view switch is the only control here, so it is no bar of its own:
@@ -702,8 +776,8 @@ export default function AgentActivityLog({ agentId, machineId, canStopSubagents 
           </SegmentedControlItem>
           {showSubagents && (
             <SegmentedControlItem value="subagents" data-testid="activity-view-subagents">
-              <SegmentedControlLabel>{formatMessage({ id: "activity.overview.view.subagents" })}</SegmentedControlLabel>
-              <SegmentedControlCount>{subagents.length}</SegmentedControlCount>
+              <SegmentedControlLabel>{formatMessage({ id: workers ? "activity.workers.title" : "activity.overview.view.subagents" })}</SegmentedControlLabel>
+              <SegmentedControlCount>{workers ? subagents.length + workersView.workers.length : subagents.length}</SegmentedControlCount>
             </SegmentedControlItem>
           )}
         </SegmentedControl>
@@ -713,7 +787,9 @@ export default function AgentActivityLog({ agentId, machineId, canStopSubagents 
         : view === "subagents"
           ? openGroup
             ? <SubagentDetail group={openGroup} onBack={closeSubagent} onStop={canStopSubagents ? stopSubagent : undefined} />
-            : <SubagentsList groups={subagents} onOpen={setOpenSubagent} />
+            : workers
+              ? <WorkersList agentId={agentId} groups={subagents} onOpen={setOpenSubagent} panel={workers} view={workersView} />
+              : <SubagentsList groups={subagents} onOpen={setOpenSubagent} />
           : (
             <SubagentLinkContext.Provider value={subagentLink}>
               <RawActivityLog agentId={agentId} />

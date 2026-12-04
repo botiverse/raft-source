@@ -87,10 +87,10 @@ for (const scenario of [
 }
 
 for (const scenario of [
-  { name: "a server error (500)", answer: { status: 500, body: { error: "boom" } }, code: "CREDENTIAL_REVOKE_FAILED", next: /Retry `raft --profile keyed agent logout` when the server is reachable/ },
-  { name: "a dropped connection", answer: "drop", code: "CREDENTIAL_REVOKE_FAILED", next: /Retry `raft --profile keyed agent logout`/ },
-  { name: "an older server without the route (404)", answer: { status: 404, body: { error: "Not found" } }, code: "UNSUPPORTED_BY_SERVER", next: /ask the user to revoke credential cred-1 .* then run `raft --profile keyed agent logout` again/ },
-  { name: "a key that cannot revoke itself (403)", answer: { status: 403, body: { code: "credential_not_self_revocable", error: "managed" } }, code: "credential_not_self_revocable", next: /ask the user to revoke credential cred-1/ },
+  { name: "a server error (500)", answer: { status: 500, body: { error: "boom" } }, code: undefined, sentence: /Could not revoke this profile's key \(credential cred-1\): network or server error/, next: /Retry `raft --profile keyed agent logout` when the server is reachable/ },
+  { name: "a dropped connection", answer: "drop", code: undefined, sentence: /Could not revoke this profile's key \(credential cred-1\): network or server error/, next: /Retry `raft --profile keyed agent logout`/ },
+  { name: "an older server without the route (404)", answer: { status: 404, body: { error: "Not found" } }, code: "UNSUPPORTED_BY_SERVER", sentence: undefined, next: /ask the user to revoke credential cred-1 .* then run `raft --profile keyed agent logout` again/ },
+  { name: "a key that cannot revoke itself (403)", answer: { status: 403, body: { code: "credential_not_self_revocable", error: "managed" } }, code: undefined, sentence: /is managed by the system that issued it and cannot revoke itself/, next: /ask the user to revoke credential cred-1/ },
 ] as const) {
   test(`logout keeps the credential file and names the next step on ${scenario.name}`, async () => {
     const { serverUrl } = await startServer(() => scenario.answer);
@@ -100,7 +100,10 @@ for (const scenario of [
     assert.notEqual(result.exitCode, 0);
     assert.equal(await readFile(file, "utf8"), before, "the credential file is kept unchanged");
     assert.equal(result.stdout, "");
-    assert.match(result.stderr, new RegExp(`Code: ${scenario.code}\\n`));
+    // A code only where a program reads one; the others are told apart by their sentence.
+    if (scenario.code) assert.match(result.stderr, new RegExp(`Code: ${scenario.code}\\n`));
+    else assert.doesNotMatch(result.stderr, /^Code:/m);
+    if (scenario.sentence) assert.match(result.stderr, scenario.sentence);
     assert.match(result.stderr, new RegExp(`was kept`));
     assert.match(result.stderr, /Next action: [^\n]*/);
     assert.match(result.stderr, scenario.next);
@@ -122,7 +125,8 @@ test("logout without a selected profile refuses and names the profile flag", asy
   const { requests } = await startServer(() => ({ status: 200, body: { revoked: true } }));
   const result = await runLogout("/nonexistent", ["agent", "logout"]);
   assert.notEqual(result.exitCode, 0);
-  assert.match(result.stderr, /Code: LOGOUT_REQUIRES_PROFILE\n/);
+  assert.match(result.stderr, /Error: No profile is selected\./);
+  assert.doesNotMatch(result.stderr, /^Code:/m);
   assert.match(result.stderr, /raft --profile <slug> agent logout/);
   assert.deepEqual(requests, []);
 });

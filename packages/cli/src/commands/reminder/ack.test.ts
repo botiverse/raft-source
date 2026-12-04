@@ -490,7 +490,7 @@ test("ack 404 after a stale snapshot fails closed without a refreshed exact tomb
   await assert.rejects(
     async () => { await Promise.resolve(reminderAckCommand.handler(ctx, { id: reminderId, revision: "7" })); },
     (error: unknown) => {
-      assert.equal((error as { code?: string }).code, "ACK_FAILED");
+      assert.equal((error as { code?: string }).code, undefined);
       assert.match((error as { message?: string }).message ?? "", /No durable acknowledgement/);
       return true;
     },
@@ -520,7 +520,8 @@ test("ack of a full reminder id the daemon does not hold sends the exact source;
   await assert.rejects(
     async () => { await Promise.resolve(reminderAckCommand.handler(ctx, { id: reminderId, revision: "7" })); },
     (error: unknown) => {
-      assert.equal((error as { code?: string }).code, "ACK_FAILED");
+      assert.equal((error as { code?: string }).code, undefined);
+      assert.match((error as { message?: string }).message ?? "", /^No active or acknowledged reminder Inbox item matches /);
       return true;
     },
   );
@@ -550,7 +551,7 @@ test("ack of a short id nothing local matches asks for the full id without posti
   await assert.rejects(
     async () => { await Promise.resolve(reminderAckCommand.handler(ctx, { id: reminderId.slice(0, 8), revision: "7" })); },
     (error: unknown) => {
-      assert.equal((error as { code?: string }).code, "ACK_FAILED");
+      assert.equal((error as { code?: string }).code, undefined);
       assert.equal(
         (error as { message?: string }).message,
         "No reminder Inbox item on this Computer matches 12345678 revision 7, so the short id cannot be resolved",
@@ -620,7 +621,7 @@ test("ack rejects a short id that is ambiguous across active or acknowledged rem
   await assert.rejects(
     async () => { await Promise.resolve(reminderAckCommand.handler(ctx, { id: "12345678", revision: "7" })); },
     (error: unknown) => {
-      assert.equal((error as { code?: string }).code, "ACK_FAILED");
+      assert.equal((error as { code?: string }).code, undefined);
       assert.match((error as { message?: string }).message ?? "", /ambiguous/);
       return true;
     },

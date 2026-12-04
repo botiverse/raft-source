@@ -1,58 +1,70 @@
 /**
- * Which mounted chat owns `currentChannelId` (#triage:#483). Live appends are
- * read when they land in the current channel near its bottom, so the current
- * channel must be one the person sees. A ChatPanel takes it over when it loads
- * (messageStore.loadMessages and friends), but nothing gave it back when that
- * panel went away: open the assistant popover over #general and close it, and
- * the hidden assistant DM stayed current (its new messages read unseen) while
- * #general's new messages piled up unread in view, because #general's panel
- * never reloaded (its channel did not change).
+ * Which mounted chat owns `currentChannelId` (#triage:#483), and which mounted
+ * companion object-window panels (#proj-workspace:#377) are currently viewing a
+ * conversation.
  *
- * Every mounted ChatPanel registers here. When one unmounts while its channel
- * is still current, and no other mounted panel shows that channel, the window
- * goes back to the most recently registered panel still mounted, from its own
- * cached bucket and window meta, without reloading it (its scroll position and
- * context window stay as they were). When that cache cannot stand in (the
- * panel's own load was cut off by the takeover, or live rows left a hole in
- * its list), the panel reopens its window the way it opened it (`reopen`: a
- * `?msg=` jump, a remembered position or the latest page), not the latest page.
+ * Main-window ownership hand-back (`ownsMainWindow !== false`): when the
+ * current main panel unmounts, hand `currentChannelId` back to the most recent
+ * remaining main panel. Companion object windows (`ownsMainWindow === false`)
+ * never claim `currentChannelId` and never participate in main hand-back;
+ * instead `messageStore` / `companionMessageAutoRead` query `chatReadOwnerRegistry`
+ * so live messages auto-read ONLY when their own `ownerDocument` is focused & active.
  *
- * The hand-back runs on a microtask: a StrictMode remount, or a panel whose
- * channel changes (cleanup, then a load that takes the window), has registered
- * again or taken the window by then, and nothing changes. A window someone
- * else took meanwhile (a route preload for the next page) is left alone.
+ * A main panel claiming or leaving a channel also ends Mark as Unread's hold on
+ * a channel no main panel shows any more (store/manualUnreadSkip).
  */
-import { selectChannelMessageBucket, selectChannelWindowMeta, useMessageStore } from "./messageStore";
+import {
+  addChatReadOwner,
+  findLastMainChatReadOwner,
+  hasMainChatReadOwnerForChannel,
+  removeChatReadOwner,
+} from "./chatReadOwnerRegistry";
+import { forgetManualUnreadLeft } from "./manualUnreadSkip";
+import type { ChatReadOwner } from "./chatReadOwnerRegistry";
+import {
+  selectChannelMessageBucket,
+  selectChannelWindowMeta,
+  useMessageStore,
+} from "./messageStore";
 
-interface ChatReadOwner {
-  channelId: string;
-  isNearBottom: () => boolean;
-  /** Opens this panel's window again, as its own channel load does. */
-  reopen: () => void;
-}
-
-const owners: ChatReadOwner[] = [];
+export type { ChatReadOwner };
 
 /** Registers a shown chat for `channelId`; the returned function unregisters it. */
 export function claimChatReadOwner(
   channelId: string,
-  hooks: { isNearBottom: () => boolean; reopen: () => void },
+  hooks: {
+    ownerDocument?: Document;
+    ownsMainWindow?: boolean;
+    isNearBottom: () => boolean;
+    reopen: () => void;
+  },
 ): () => void {
-  const owner: ChatReadOwner = { channelId, ...hooks };
-  owners.push(owner);
+  const defaultDoc = typeof document === "undefined" ? undefined : document;
+  const owner: ChatReadOwner = {
+    channelId,
+    ownerDocument: hooks.ownerDocument ?? defaultDoc,
+    ownsMainWindow: hooks.ownsMainWindow ?? true,
+    isNearBottom: hooks.isNearBottom,
+    reopen: hooks.reopen,
+  };
+  addChatReadOwner(owner);
+  if (owner.ownsMainWindow !== false) forgetManualUnreadLeft();
   return () => {
-    const index = owners.indexOf(owner);
-    if (index < 0) return;
-    owners.splice(index, 1);
-    queueMicrotask(() => handBack(channelId));
+    if (!removeChatReadOwner(owner)) return;
+    if (owner.ownsMainWindow !== false) {
+      queueMicrotask(() => handBack(channelId));
+      // On the next task, not now: a layout switch unmounts the panel and
+      // mounts it again for the same channel, which is not leaving it.
+      setTimeout(forgetManualUnreadLeft, 0);
+    }
   };
 }
 
 function handBack(leftChannelId: string): void {
   const store = useMessageStore.getState();
   if (store.currentChannelId !== leftChannelId) return;
-  if (owners.some((owner) => owner.channelId === leftChannelId)) return;
-  const next = owners.at(-1);
+  if (hasMainChatReadOwnerForChannel(leftChannelId)) return;
+  const next = findLastMainChatReadOwner();
   if (!next) return;
   const meta = selectChannelWindowMeta(store, next.channelId);
   if (meta.loading || !store.historyFetchedChannels[next.channelId]) {

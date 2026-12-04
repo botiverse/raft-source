@@ -16,6 +16,7 @@
  */
 import { configForms as oarConfigForms } from "@botiverse/oar/forms";
 import { narrowOarForm, reasoningModelOptionsFromOar, type RaftModelNarrowing } from "./runtimeFormFromOar";
+import { isSameRuntimeDuringPiSdkCutover } from "./piRuntimeWriteNormalizer";
 import {
   RUNTIME_FORM_V3_CLIENT_CAPABILITY,
   toRuntimeFormV2,
@@ -59,6 +60,9 @@ import {
   runtimeConfigModelValue,
   runtimeServiceTierText,
   isRuntimeServiceTierId,
+  isCodexAccess,
+  runtimeConfigCodexAccess,
+  type CodexAccess,
   type RuntimeServiceTierChoice,
   sanitizeRuntimeModelUnavailable,
   type AgentCreateFormIssue,
@@ -1001,6 +1005,12 @@ export interface ReasoningModelFormOptions {
    */
   modelFormat?: { valid: (model: string) => boolean; message: string };
   modelHint: string;
+  /**
+   * Codex only (task #113): how Codex runs, a static `codexAccess` select
+   * (All Access, Auto, this Computer's Codex config) mapped to
+   * runtimeConfig.codexAccess; All Access stores nothing.
+   */
+  codexAccess?: boolean;
 }
 
 /**
@@ -1051,6 +1061,43 @@ const CUSTOM_PROVIDER_AUTH_TYPE_OPTIONS = [
   { value: "auth_token", label: "Bearer token (Authorization)" },
 ] as const;
 
+/**
+ * Task #113: the `codexAccess` select. "full" is the form's name for All Access
+ * (the default); it is never stored: runtimeConfig.codexAccess is absent.
+ */
+export const CODEX_ACCESS_FULL_FORM_VALUE = "full";
+const CODEX_ACCESS_OPTIONS = [
+  { value: CODEX_ACCESS_FULL_FORM_VALUE, label: "All Access (default)" },
+  { value: "auto", label: "Auto" },
+  { value: "inherit", label: "Use this Computer's Codex config" },
+] as const;
+export const CODEX_ACCESS_HINT = "Changing it restarts a running agent in a new session: it loses the conversation it is in, but keeps its workspace and memory files.";
+const CODEX_ACCESS_DESCRIPTIONS: Readonly<Record<string, string>> = {
+  [CODEX_ACCESS_FULL_FORM_VALUE]: "Codex runs with full access, as today.",
+  auto: "Codex can write only inside this agent's workspace (and a few folders Raft needs). It can still read the rest of this computer and use the network, so this doesn't separate agents from each other. Background jobs (raft proc) don't work. A git repository at the workspace root can't commit; clone repositories into a folder inside the workspace instead.",
+  inherit: "Codex follows the config.toml in this agent's Codex home: its own CODEX_HOME if you set one in its environment variables, otherwise ~/.codex of the Computer's owner. The agent can usually edit that file, so don't rely on it as a limit: choose Auto to have Raft keep Codex inside the workspace. If the config makes Codex ask for approval, the request is declined (Raft has no one to ask), unless Codex's auto-reviewer is on. Background jobs (raft proc) don't work.",
+};
+
+function codexAccessChoices(): Record<string, RuntimeFormV2ChoiceCopy> {
+  return Object.fromEntries(CODEX_ACCESS_OPTIONS.map((option) => [
+    option.value,
+    { label: option.label, description: CODEX_ACCESS_DESCRIPTIONS[option.value]! },
+  ]));
+}
+
+/** The Codex access select: static, like Claude's provider select. */
+function codexAccessOptionSource(runtimeId: string): RuntimeFormV2OptionSourceBody {
+  return {
+    ...simpleFormRef(runtimeId),
+    sourceId: "codexAccess",
+    kind: "select",
+    pointer: "/codexAccess",
+    options: CODEX_ACCESS_OPTIONS.map((option) => ({ ...option })),
+    defaultValue: CODEX_ACCESS_FULL_FORM_VALUE,
+    customValueAllowed: false,
+  };
+}
+
 /** Every field key of a form built with these options, in order. */
 function reasoningModelFieldKeys(options: ReasoningModelFormOptions): string[] {
   return [
@@ -1059,6 +1106,7 @@ function reasoningModelFieldKeys(options: ReasoningModelFormOptions): string[] {
     ...(options.reasoning ? ["reasoningEffort"] : []),
     ...(options.fastMode ? ["fastMode"] : []),
     ...(options.speed ? ["speed"] : []),
+    ...(options.codexAccess ? ["codexAccess"] : []),
     ...(options.command ? ["command"] : []),
     "envVars",
   ];
@@ -1092,6 +1140,7 @@ function buildReasoningModelForm(runtimeId: string, options: ReasoningModelFormO
         ...(options.reasoning ? { reasoningEffort: { type: "string", title: "Reasoning" } } : {}),
         ...(options.fastMode ? { fastMode: { type: "boolean", title: "Fast mode" } } : {}),
         ...(options.speed ? { speed: { type: "string", title: "Speed" } } : {}),
+        ...(options.codexAccess ? { codexAccess: { type: "string", title: "Access" } } : {}),
         ...(options.command ? { command: { type: "string", title: "Claude Command" } } : {}),
         envVars: { type: "object", title: "Environment Variables", additionalProperties: { type: "string" } },
       },
@@ -1133,6 +1182,7 @@ function buildReasoningModelForm(runtimeId: string, options: ReasoningModelFormO
         ...(options.speed
           ? { speed: { label: "Speed", hint: "Speeds this model offers on this computer's Codex account. Faster speeds use more of your plan." } }
           : {}),
+        ...(options.codexAccess ? { codexAccess: { label: "Access", hint: CODEX_ACCESS_HINT } } : {}),
         ...(options.command
           ? {
               command: {
@@ -1160,6 +1210,7 @@ function buildReasoningModelForm(runtimeId: string, options: ReasoningModelFormO
         : {}),
       model: { ...ref, sourceId: "model", kind: "select", pointer: "/model" },
       ...(options.speed ? { speed: { ...ref, sourceId: "speed", kind: "dependent_select", pointer: "/speed", dependsOn: "/model" } } : {}),
+      ...(options.codexAccess ? { codexAccess: { ...ref, sourceId: "codexAccess", kind: "select", pointer: "/codexAccess" } } : {}),
     },
   }, options.reasoning
     ? { reasoningEffort: { field: "model", attribute: "supportedReasoningEfforts", defaultAttribute: "defaultReasoningEffort" } }
@@ -1167,6 +1218,10 @@ function buildReasoningModelForm(runtimeId: string, options: ReasoningModelFormO
   if (options.reasoning) {
     const localization = base.uiSchema?.localization ?? {};
     localization.reasoningEffort = { ...localization.reasoningEffort, choices: reasoningEffortChoices() };
+  }
+  if (options.codexAccess) {
+    const localization = base.uiSchema?.localization ?? {};
+    localization.codexAccess = { ...localization.codexAccess, choices: codexAccessChoices() };
   }
   const { protocolVersion, runtimeId: id, schemaVersion, ...rest } = base;
   return { protocolVersion, runtimeId: id, schemaVersion, requiredClientCapabilities: reasoningModelCapabilities(options), ...rest };
@@ -1302,7 +1357,12 @@ function reasoningModelProjectionIssues(form: RuntimeFormV2Definition, options: 
   ) {
     return [{ code: "definition_data_schema_drift", pointer: "/dataSchema" }];
   }
-  const sources = [...(options.customProvider ? ["provider", "authType"] : []), "model", ...(options.speed ? ["speed"] : [])].join("\0");
+  const sources = [
+    ...(options.customProvider ? ["provider", "authType"] : []),
+    "model",
+    ...(options.speed ? ["speed"] : []),
+    ...(options.codexAccess ? ["codexAccess"] : []),
+  ].join("\0");
   if (
     Object.keys(form.optionSources ?? {}).join("\0") !== sources
     || form.optionSources?.model?.pointer !== "/model"
@@ -1472,6 +1532,29 @@ export function withCodexSpeedVisibility<T extends RuntimeFormV2Definition>(
   return next;
 }
 
+/**
+ * Task #113: the Codex form with or without its `codexAccess` field. Hidden
+ * (`visible` false) while `codex_access_v0` is off for the request's server:
+ * the field, its order and layout slots, copy, option source, any rule on it
+ * and an edit body's value are removed. Visible returns the form unchanged.
+ */
+export function withCodexAccessVisibility<T extends RuntimeFormV2Definition>(form: T, visible: boolean): T {
+  if (visible || !Object.hasOwn(form.dataSchema.properties, "codexAccess")) return form;
+  const next = structuredClone(form);
+  delete next.dataSchema.properties.codexAccess;
+  if (next.dataSchema.required) next.dataSchema.required = next.dataSchema.required.filter((key) => key !== "codexAccess");
+  if (next.uiSchema) {
+    if (next.uiSchema.order) next.uiSchema.order = next.uiSchema.order.filter((key) => key !== "codexAccess");
+    if (next.uiSchema.layout?.advanced) next.uiSchema.layout.advanced = next.uiSchema.layout.advanced.filter((pointer) => pointer !== "/codexAccess");
+    delete next.uiSchema.localization?.codexAccess;
+    if (next.uiSchema.rules) next.uiSchema.rules = next.uiSchema.rules.filter((rule) => rule.scope !== "#/properties/codexAccess");
+  }
+  if (next.optionSources) delete next.optionSources.codexAccess;
+  const values = (next as { values?: Record<string, unknown> }).values;
+  if (values) delete values.codexAccess;
+  return next;
+}
+
 const titleCaseTier = (id: string) => id.charAt(0).toUpperCase() + id.slice(1).replace(/[_-]+/g, " ");
 
 const CODEX_STANDARD_SPEED_LABEL = "Standard · Default speed";
@@ -1573,6 +1656,9 @@ function reasoningModelFormEntry(runtimeId: string, options: ReasoningModelFormO
       if (options.customProvider && context.sourceId === "authType") {
         return { kind: "source", source: customProviderAuthTypeOptionSource(runtimeId) };
       }
+      if (options.codexAccess && context.sourceId === "codexAccess") {
+        return { kind: "source", source: codexAccessOptionSource(runtimeId) };
+      }
       if (options.speed && context.sourceId === "speed") {
         const probe = await probeModels(context, runtimeId);
         if (probe.kind === "handled") return { kind: "handled" };
@@ -1636,6 +1722,19 @@ function reasoningModelFormEntry(runtimeId: string, options: ReasoningModelFormO
       if (command !== undefined && command !== null && typeof command !== "string") {
         return formValueIssue("invalid_command", "command");
       }
+      // Task #113: "full" (or blank) is All Access and stores nothing. An edit
+      // that does not send the field keeps the stored choice.
+      let codexAccess: CodexAccess | undefined;
+      if (options.codexAccess) {
+        const submitted = values.codexAccess;
+        if (submitted === undefined && valueOptions?.editing && valueOptions.existing?.runtime === runtimeId) {
+          codexAccess = runtimeConfigCodexAccess(valueOptions.existing);
+        } else if (isCodexAccess(submitted)) {
+          codexAccess = submitted;
+        } else if (submitted !== undefined && submitted !== null && submitted !== "" && submitted !== CODEX_ACCESS_FULL_FORM_VALUE) {
+          return formValueIssue("invalid_codex_access", "codexAccess");
+        }
+      }
       let provider: Record<string, unknown> | null = null;
       if (options.customProvider) {
         const built = customProviderFromValues(runtimeId, values, valueOptions);
@@ -1670,6 +1769,7 @@ function reasoningModelFormEntry(runtimeId: string, options: ReasoningModelFormO
           reasoningEffort: typeof effort === "string" && effort.trim() !== "" ? effort.trim() : null,
           envVars,
           ...(typeof command === "string" && command.trim() ? { command: command.trim() } : {}),
+          ...(codexAccess ? { codexAccess } : {}),
         },
       };
     },
@@ -1712,6 +1812,9 @@ function reasoningModelFormEntry(runtimeId: string, options: ReasoningModelFormO
             }
           : {}),
         ...(options.command ? { command: typeof runtimeConfig.command === "string" ? runtimeConfig.command : "" } : {}),
+        ...(options.codexAccess
+          ? { codexAccess: runtimeConfigCodexAccess(runtimeConfig as { runtime?: string; codexAccess?: unknown }) ?? CODEX_ACCESS_FULL_FORM_VALUE }
+          : {}),
         envVars: envVarsOf(runtimeConfig),
       };
     },
@@ -1761,6 +1864,7 @@ const codexEntry = reasoningModelFormEntry("codex", {
   fastMode: true,
   speed: true,
   reasoning: true,
+  codexAccess: true,
   modelHint: "Models available from this computer's Codex CLI. You can also type a model ID.",
 });
 
@@ -1794,7 +1898,7 @@ const cursorEntry = reasoningModelFormEntry("cursor", {
   customModel: true,
   fastMode: false,
   reasoning: false,
-  modelHint: "Models available from this computer's Cursor CLI. You can also type a model ID.",
+  modelHint: "Models Cursor can use on this computer. You can also type a model ID.",
 });
 
 const copilotEntry = reasoningModelFormEntry("copilot", {
@@ -1893,8 +1997,8 @@ const PI_REQUIRED = ["provider", "model", "providerModel"] as const;
 const PI_CAPABILITIES: RuntimeFormV2ClientCapability[] = ["select.custom_value"];
 const PI_EFFORT_DERIVATION = { attribute: "supportedReasoningEfforts", defaultAttribute: "defaultReasoningEffort" } as const;
 
-function buildPiForm(): RuntimeFormV2Definition {
-  const ref = simpleFormRef("pi");
+function buildPiForm(targetRuntimeId: "pi" | "pi-sdk" = "pi"): RuntimeFormV2Definition {
+  const ref = simpleFormRef(targetRuntimeId);
   const configured = { pointer: "/provider", in: [PI_CONFIGURED_PROVIDER] };
   const builtin = { pointer: "/provider", in: [...PI_BUILTIN_PROVIDER_IDS] };
   const reasoningCopy = { label: "Reasoning", hint: "Available values depend on the selected model.", choices: reasoningEffortChoices() };
@@ -1961,9 +2065,9 @@ function buildPiForm(): RuntimeFormV2Definition {
 }
 
 /** The provider select: static (no probe, so no `status`), no typed value. */
-function piProviderOptionSource(): RuntimeFormV2OptionSourceBody {
+function piProviderOptionSource(runtimeId: "pi" | "pi-sdk" = "pi"): RuntimeFormV2OptionSourceBody {
   return {
-    ...simpleFormRef("pi"),
+    ...simpleFormRef(runtimeId),
     sourceId: "provider",
     kind: "select",
     pointer: "/provider",
@@ -1981,16 +2085,16 @@ function piProviderOptionSource(): RuntimeFormV2OptionSourceBody {
  * `status`. Each option offers the BASE efforts (reasoningModelOption: these
  * ids are not in RUNTIME_MODELS.pi and declare none).
  */
-function piProviderModelOptionSource(): RuntimeFormV2OptionSourceBody {
+function piProviderModelOptionSource(runtimeId: "pi" | "pi-sdk" = "pi"): RuntimeFormV2OptionSourceBody {
   return {
-    ...simpleFormRef("pi"),
+    ...simpleFormRef(runtimeId),
     sourceId: "providerModel",
     kind: "dependent_select",
     pointer: "/providerModel",
     dependsOn: "/provider",
     optionsByValue: Object.fromEntries(PI_BUILTIN_PROVIDER_IDS.map((providerId) => [
       providerId,
-      (PI_BUILTIN_PROVIDER_MODELS[providerId] ?? []).map((model) => reasoningModelOption("pi", model)),
+      (PI_BUILTIN_PROVIDER_MODELS[providerId] ?? []).map((model) => reasoningModelOption(runtimeId, model)),
     ])),
     defaultValueByValue: Object.fromEntries(PI_BUILTIN_PROVIDER_IDS.map((providerId) => [
       providerId,
@@ -2062,111 +2166,117 @@ function piEffort(values: Record<string, unknown>, key: string): { ok: true; val
   return { ok: true, value: effort.trim() };
 }
 
-const piEntry: RuntimeFormV2Entry = {
-  runtimeId: "pi",
-  buildForm: buildPiForm,
-  validateProjection: () => piProjectionIssues(buildPiForm()),
-  async resolveOptionSource(context) {
-    if (context.sourceId === "provider") return { kind: "source", source: piProviderOptionSource() };
-    if (context.sourceId === "providerModel") return { kind: "source", source: piProviderModelOptionSource() };
-    if (context.sourceId !== "model") return { kind: "source", source: null };
-    const probe = await probeModels(context, "pi");
-    if (probe.kind === "handled") return { kind: "handled" };
-    const options = { customModel: true, reasoning: true };
-    if (probe.kind === "live") {
-      return { kind: "source", source: reasoningModelOptionSource("pi", probe.models, probe.default, null, options, probe.unavailable) };
-    }
-    // Not live: the bundled "Configured Default / Auto" entry, marked fallback,
-    // like every other probed runtime (the legacy web form offers no list here
-    // and only a typed model; see the batch 4 notes in the README).
-    return { kind: "source", source: reasoningModelOptionSource("pi", RUNTIME_MODELS.pi ?? [], undefined, probe.reason, options) };
-  },
-  runtimeConfigFromValues(values, envVars, options) {
-    const providerChoice = typeof values.provider === "string" ? values.provider.trim() : "";
-    const base = { version: RUNTIME_CONFIG_VERSION, runtime: "pi", mode: { kind: "default" }, envVars };
-    if (providerChoice === PI_CONFIGURED_PROVIDER) {
-      const modelValue = typeof values.model === "string" ? values.model.trim() : "";
-      if (!modelValue) return formValueIssue("model_required", "model");
-      const effort = piEffort(values, "reasoningEffort");
+function makePiEntry(runtimeId: "pi" | "pi-sdk"): RuntimeFormV2Entry {
+  return {
+    runtimeId,
+    buildForm: () => buildPiForm(runtimeId),
+    validateProjection: () => piProjectionIssues(buildPiForm(runtimeId)),
+    async resolveOptionSource(context) {
+      if (context.sourceId === "provider") return { kind: "source", source: piProviderOptionSource(runtimeId) };
+      if (context.sourceId === "providerModel") return { kind: "source", source: piProviderModelOptionSource(runtimeId) };
+      if (context.sourceId !== "model") return { kind: "source", source: null };
+      const probe = await probeModels(context, runtimeId);
+      if (probe.kind === "handled") return { kind: "handled" };
+      const options = { customModel: true, reasoning: true };
+      if (probe.kind === "live") {
+        return { kind: "source", source: reasoningModelOptionSource(runtimeId, probe.models, probe.default, null, options, probe.unavailable) };
+      }
+      // Not live: the bundled "Configured Default / Auto" entry, marked fallback,
+      // like every other probed runtime (the legacy web form offers no list here
+      // and only a typed model; see the batch 4 notes in the README).
+      return { kind: "source", source: reasoningModelOptionSource(runtimeId, RUNTIME_MODELS[runtimeId] ?? [], undefined, probe.reason, options) };
+    },
+    runtimeConfigFromValues(values, envVars, options) {
+      const providerChoice = typeof values.provider === "string" ? values.provider.trim() : "";
+      const base = { version: RUNTIME_CONFIG_VERSION, runtime: runtimeId, mode: { kind: "default" }, envVars };
+      if (providerChoice === PI_CONFIGURED_PROVIDER) {
+        const modelValue = typeof values.model === "string" ? values.model.trim() : "";
+        if (!modelValue) return formValueIssue("model_required", "model");
+        const effort = piEffort(values, "reasoningEffort");
+        if (!effort.ok) return effort;
+        // `select.custom_value`: a listed value is a preset, an unlisted typed one
+        // a custom model; reconcileWithLiveModels turns a model only the live list
+        // names back into a preset.
+        const bundled = (RUNTIME_MODELS[runtimeId] ?? []).some((model) => model.id === modelValue);
+        return {
+          ok: true,
+          runtimeConfig: {
+            ...base,
+            provider: { kind: "default" },
+            model: bundled ? { kind: "preset", id: modelValue } : { kind: "custom", name: modelValue },
+            reasoningEffort: effort.value,
+          },
+        };
+      }
+      if (!PI_BUILTIN_PROVIDER_IDS.includes(providerChoice)) return formValueIssue("select_valid_provider", "provider");
+      const modelValue = typeof values.providerModel === "string" ? values.providerModel.trim() : "";
+      if (!modelValue) return formValueIssue("model_required", "providerModel");
+      // Legacy locks the picker to the provider's list (no Custom).
+      if (!(PI_BUILTIN_PROVIDER_MODELS[providerChoice] ?? []).some((model) => model.id === modelValue)) {
+        return formValueIssue("select_valid_provider_model", "providerModel");
+      }
+      const effort = piEffort(values, "providerReasoningEffort");
       if (!effort.ok) return effort;
-      // `select.custom_value`: a listed value is a preset, an unlisted typed one
-      // a custom model; reconcileWithLiveModels turns a model only the live list
-      // names back into a preset.
-      const bundled = (RUNTIME_MODELS.pi ?? []).some((model) => model.id === modelValue);
+      const apiKey = typeof values.apiKey === "string" ? values.apiKey.trim() : "";
+      const provider: Record<string, unknown> = { kind: "pi-builtin", providerId: providerChoice, ...(apiKey ? { apiKey } : {}) };
+      // A blank write-only key on edit means "keep the stored one": omit it so the
+      // PATCH path (retainOmittedWriteOnlySecrets) restores it, only while the
+      // provider is the same; otherwise ask for a key at the field.
+      if (
+        !apiKey
+        && !(options.editing === true
+          && options.existing != null
+          && isSameRuntimeDuringPiSdkCutover(options.existing.runtime, runtimeId)
+          && PI_BUILTIN_PROVIDER_API_KEY.keepsIdentity({ provider }, options.existing as unknown as Record<string, unknown>))
+      ) {
+        return formValueIssue("api_key_required", "apiKey");
+      }
       return {
         ok: true,
-        runtimeConfig: {
-          ...base,
-          provider: { kind: "default" },
-          model: bundled ? { kind: "preset", id: modelValue } : { kind: "custom", name: modelValue },
-          reasoningEffort: effort.value,
-        },
+        runtimeConfig: { ...base, provider, model: { kind: "preset", id: modelValue }, reasoningEffort: effort.value },
       };
-    }
-    if (!PI_BUILTIN_PROVIDER_IDS.includes(providerChoice)) return formValueIssue("select_valid_provider", "provider");
-    const modelValue = typeof values.providerModel === "string" ? values.providerModel.trim() : "";
-    if (!modelValue) return formValueIssue("model_required", "providerModel");
-    // Legacy locks the picker to the provider's list (no Custom).
-    if (!(PI_BUILTIN_PROVIDER_MODELS[providerChoice] ?? []).some((model) => model.id === modelValue)) {
-      return formValueIssue("select_valid_provider_model", "providerModel");
-    }
-    const effort = piEffort(values, "providerReasoningEffort");
-    if (!effort.ok) return effort;
-    const apiKey = typeof values.apiKey === "string" ? values.apiKey.trim() : "";
-    const provider: Record<string, unknown> = { kind: "pi-builtin", providerId: providerChoice, ...(apiKey ? { apiKey } : {}) };
-    // A blank write-only key on edit means "keep the stored one": omit it so the
-    // PATCH path (retainOmittedWriteOnlySecrets) restores it, only while the
-    // provider is the same; otherwise ask for a key at the field.
-    if (
-      !apiKey
-      && !(options.editing === true
-        && options.existing?.runtime === "pi"
-        && PI_BUILTIN_PROVIDER_API_KEY.keepsIdentity({ provider }, options.existing as unknown as Record<string, unknown>))
-    ) {
-      return formValueIssue("api_key_required", "apiKey");
-    }
-    return {
-      ok: true,
-      runtimeConfig: { ...base, provider, model: { kind: "preset", id: modelValue }, reasoningEffort: effort.value },
-    };
-  },
-  valuesFromRuntimeConfig(runtimeConfig) {
-    const provider = isPlainRecord(runtimeConfig.provider) ? runtimeConfig.provider : null;
-    const effort = typeof runtimeConfig.reasoningEffort === "string" ? runtimeConfig.reasoningEffort : "";
-    const envVars = envVarsOf(runtimeConfig);
-    // The API key is write-only: never part of the values.
-    if (provider?.kind === "pi-builtin") {
+    },
+    valuesFromRuntimeConfig(runtimeConfig) {
+      const provider = isPlainRecord(runtimeConfig.provider) ? runtimeConfig.provider : null;
+      const effort = typeof runtimeConfig.reasoningEffort === "string" ? runtimeConfig.reasoningEffort : "";
+      const envVars = envVarsOf(runtimeConfig);
+      // The API key is write-only: never part of the values.
+      if (provider?.kind === "pi-builtin") {
+        return {
+          provider: typeof provider.providerId === "string" ? provider.providerId : "",
+          providerModel: modelValueOf(runtimeConfig),
+          providerReasoningEffort: effort,
+          envVars,
+        };
+      }
+      return { provider: PI_CONFIGURED_PROVIDER, model: modelValueOf(runtimeConfig), reasoningEffort: effort, envVars };
+    },
+    writeOnlySecrets: [PI_BUILTIN_PROVIDER_API_KEY],
+    reconcileWithLiveModels(runtimeConfig, submittedReasoningEffort, models) {
+      // Only the Configured provider's model comes from the Computer; a built-in
+      // provider's model is checked against its own catalog.
+      if (runtimeConfig.provider?.kind === "pi-builtin") return { kind: "unchanged" };
+      const modelValue = runtimeConfig.model.kind === "custom" ? runtimeConfig.model.name : runtimeConfig.model.id;
+      const live = models.find((model) => model.id === modelValue);
+      if (!live) return { kind: "unchanged" };
+      const efforts = reasoningModelOption(runtimeId, live).supportedReasoningEfforts ?? [];
+      if (submittedReasoningEffort !== null && !efforts.includes(submittedReasoningEffort)) {
+        return { kind: "rejected", issue: { code: "reasoning_effort_not_supported", pointer: "/formValues/reasoningEffort" } };
+      }
       return {
-        provider: typeof provider.providerId === "string" ? provider.providerId : "",
-        providerModel: modelValueOf(runtimeConfig),
-        providerReasoningEffort: effort,
-        envVars,
+        kind: "updated",
+        runtimeConfig: {
+          ...runtimeConfig,
+          model: { kind: "preset", id: modelValue },
+          reasoningEffort: submittedReasoningEffort as RuntimeConfig["reasoningEffort"],
+        } as RuntimeConfig,
       };
-    }
-    return { provider: PI_CONFIGURED_PROVIDER, model: modelValueOf(runtimeConfig), reasoningEffort: effort, envVars };
-  },
-  writeOnlySecrets: [PI_BUILTIN_PROVIDER_API_KEY],
-  reconcileWithLiveModels(runtimeConfig, submittedReasoningEffort, models) {
-    // Only the Configured provider's model comes from the Computer; a built-in
-    // provider's model is checked against its own catalog.
-    if (runtimeConfig.provider?.kind === "pi-builtin") return { kind: "unchanged" };
-    const modelValue = runtimeConfig.model.kind === "custom" ? runtimeConfig.model.name : runtimeConfig.model.id;
-    const live = models.find((model) => model.id === modelValue);
-    if (!live) return { kind: "unchanged" };
-    const efforts = reasoningModelOption("pi", live).supportedReasoningEfforts ?? [];
-    if (submittedReasoningEffort !== null && !efforts.includes(submittedReasoningEffort)) {
-      return { kind: "rejected", issue: { code: "reasoning_effort_not_supported", pointer: "/formValues/reasoningEffort" } };
-    }
-    return {
-      kind: "updated",
-      runtimeConfig: {
-        ...runtimeConfig,
-        model: { kind: "preset", id: modelValue },
-        reasoningEffort: submittedReasoningEffort as RuntimeConfig["reasoningEffort"],
-      } as RuntimeConfig,
-    };
-  },
-};
+    },
+  };
+}
+
+const piEntry: RuntimeFormV2Entry = makePiEntry("pi");
+const piSdkEntry: RuntimeFormV2Entry = makePiEntry("pi-sdk");
 
 const REGISTRY = new Map<string, RuntimeFormV2Entry>([
   [builtinEntry.runtimeId, builtinEntry],
@@ -2188,8 +2298,9 @@ const REGISTRY = new Map<string, RuntimeFormV2Entry>([
   [claudeEntry.runtimeId, claudeEntry],
   [cursorEntry.runtimeId, cursorEntry],
   [copilotEntry.runtimeId, copilotEntry],
-  // Batch 4: Pi. No v1 form.
+  // Batch 4: Pi (and deprecated `pi-sdk` fallback, #proj-runtime:#124). No v1 form.
   [piEntry.runtimeId, piEntry],
+  [piSdkEntry.runtimeId, piSdkEntry],
   // OAR-only runtimes: offered where a Computer reports them, no server flag
   // (runtimeAdmissionService.ts).
   [qwenEntry.runtimeId, qwenEntry],
@@ -2626,7 +2737,7 @@ export function retainOmittedClaudeAuthType(incoming: unknown, existing: Runtime
 export function retainLegacyBlankWriteOnlySecrets(incoming: unknown, existing: RuntimeConfig): unknown {
   if (!isPlainRecord(incoming) || typeof incoming.runtime !== "string") return incoming;
   const runtime = incoming.runtime.trim();
-  if ((runtime !== "claude" && runtime !== "pi") || runtime !== existing.runtime) return incoming;
+  if ((runtime !== "claude" && runtime !== "pi" && runtime !== "pi-sdk") || !isSameRuntimeDuringPiSdkCutover(runtime, existing.runtime)) return incoming;
   const saved = existing as unknown as Record<string, unknown>;
   let result = incoming;
   for (const secret of runtimeFormV2Entry(runtime)?.writeOnlySecrets ?? []) {
@@ -2647,7 +2758,7 @@ export function retainLegacyBlankWriteOnlySecrets(incoming: unknown, existing: R
 export function retainOmittedWriteOnlySecrets(incoming: unknown, existing: RuntimeConfig): unknown {
   if (!isPlainRecord(incoming) || typeof incoming.runtime !== "string") return incoming;
   const runtime = incoming.runtime.trim();
-  if (runtime !== existing.runtime) return incoming;
+  if (!isSameRuntimeDuringPiSdkCutover(runtime, existing.runtime)) return incoming;
   const saved = existing as unknown as Record<string, unknown>;
   let result = incoming;
   for (const secret of runtimeFormV2Entry(runtime)?.writeOnlySecrets ?? []) {

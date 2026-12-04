@@ -222,3 +222,64 @@ test("deleting an App deletes the consents to it", async ({ db, seed }) => {
   assert.equal(await consentOf(db, owner, server.id, local.client.id), null);
   await keptConsent();
 });
+
+/** The setup page's lookup, as the person (#proj-workspace:#357 reads its `consent`). */
+async function lookupConsent(baseUrl: string, human: Human, serverId: string, app: App, scope?: string) {
+  const query = new URLSearchParams({ client_id: app.client.clientId, server_id: serverId, ...(scope ? { scope } : {}) });
+  const response = await fetch(`${baseUrl}/api/oauth/clients/lookup?${query}`, { headers: { Authorization: `Bearer ${await tokenForHuman(human.email)}` } });
+  assert.equal(response.status, 200, await response.clone().text());
+  return (await response.json() as { consent?: unknown }).consent;
+}
+
+function approveSkipped(baseUrl: string, human: Human, serverId: string, app: App, body: Record<string, unknown>) {
+  return tokenForHuman(human.email).then((token) => fetch(`${baseUrl}/api/oauth/authorize/human`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ clientId: app.client.clientId, serverId, confirmSkipped: true, ...body }),
+  }));
+}
+
+test("a host may skip the confirm only where the lookup says the person's consent covers the login, and the server checks it again (#proj-workspace:#357)", async ({ app, db, seed }) => {
+  const owner = await seed.human(); const server = await seed.server({ owner }); const elsewhere = await seed.server({ owner });
+  const local = await createOAuthClient({ serverId: server.id, createdByUserId: owner.id, clientId: "consent-skip", name: "Consent Skip", allowedScopes: ["openid", "profile", "email"] });
+
+  // Never consented: the lookup says nothing (its bytes unchanged), and a skipped confirm is refused with no code.
+  assert.equal(await lookupConsent(app.baseUrl, owner, server.id, local, "openid profile"), undefined);
+  const before = await approveSkipped(app.baseUrl, owner, server.id, local, { scopes: ["openid", "profile"] });
+  assert.equal(before.status, 409);
+  assert.equal((await before.json() as { code: string }).code, "consent_required");
+
+  await login(app.baseUrl, owner, server.id, local, ["openid", "profile"]);
+  assert.deepEqual(await lookupConsent(app.baseUrl, owner, server.id, local, "openid profile"), { granted: true, coversRequested: true });
+  assert.deepEqual(await lookupConsent(app.baseUrl, owner, server.id, local), { granted: true, coversRequested: true }, "no scope asked is openid profile");
+  assert.deepEqual(await lookupConsent(app.baseUrl, owner, server.id, local, "openid email"), { granted: true, coversRequested: false }, "a new scope needs the confirm");
+
+  const covered = await approveSkipped(app.baseUrl, owner, server.id, local, { scopes: ["openid", "profile"] });
+  assert.equal(covered.status, 200, await covered.clone().text());
+  assert.match((await covered.json() as { code: string }).code, /\S/);
+  assert.equal((await approveSkipped(app.baseUrl, owner, server.id, local, {})).status, 200, "default scopes are covered");
+  assert.equal((await approveSkipped(app.baseUrl, owner, server.id, local, { scopes: ["openid", "email"] })).status, 409, "scopes beyond the consent");
+  assert.equal((await approveSkipped(app.baseUrl, owner, server.id, local, { confirmSkipped: "yes" })).status, 400);
+
+  // Revoked: gone from the lookup and refused, even with an active consent to the same App on another Server.
+  const consent = await consentOf(db, owner, server.id, local.client.id);
+  await db.update(oauthUserConsents).set({ revokedAt: new Date() }).where(eq(oauthUserConsents.id, consent!.id));
+  await control(db, owner, elsewhere.id, local.client.id);
+  assert.equal(await lookupConsent(app.baseUrl, owner, server.id, local, "openid profile"), undefined);
+  assert.equal((await approveSkipped(app.baseUrl, owner, server.id, local, { scopes: ["openid", "profile"] })).status, 409);
+
+  // The marker changes no other answer: a non-member and an empty scope list get the bytes they get without it.
+  const outsider = await seed.human();
+  const plain = await fetch(`${app.baseUrl}/api/oauth/authorize/human`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${await tokenForHuman(outsider.email)}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ clientId: local.client.clientId, serverId: server.id, scopes: ["openid"] }),
+  });
+  const skippedByOutsider = await approveSkipped(app.baseUrl, outsider, server.id, local, { scopes: ["openid"] });
+  assert.equal(skippedByOutsider.status, plain.status);
+  assert.equal(await skippedByOutsider.text(), await plain.text());
+  assert.equal((await approveSkipped(app.baseUrl, owner, server.id, local, { scopes: [] })).status, 400, "scopes are checked before the consent");
+
+  // Without the marker, the approval is the person's own confirm, as before.
+  assert.equal((await approveSkipped(app.baseUrl, owner, server.id, local, { confirmSkipped: false, scopes: ["openid", "profile"] })).status, 200);
+});

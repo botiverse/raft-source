@@ -3,12 +3,15 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import {
   MANUAL_INDEX_COMMAND,
+  WORKER_V1_FEATURE_FLAG_KEY,
   validateKnowledgeContext,
   type KnowledgeContextValidationResult,
 } from "@botiverse/raft-shared";
 import { and, eq, isNull } from "drizzle-orm";
 import { getDb } from "../db/index";
 import { agentKnowledgeEvents, agents } from "../db/schema";
+import { evaluateFeatureFlags } from "./featureFlagService";
+import { listAgentAvailableOAuthClients } from "./oauthService";
 
 export const AGENT_KNOWLEDGE_STATUSES = ["success", "not_found", "denied", "error"] as const;
 export type AgentKnowledgeStatus = (typeof AGENT_KNOWLEDGE_STATUSES)[number];
@@ -66,9 +69,22 @@ interface KnowledgeRegistryEntry {
   docState: AgentKnowledgeDocState;
   contentType: KnowledgeContentType;
   sourcePath: string;
+  /**
+   * Client key of the App this page belongs to. A page with one exists only
+   * for a caller whose Server has that App installed; see
+   * APP_GATED_AGENT_KNOWLEDGE_CLIENT_KEYS.
+   */
+  requiresApp?: string;
+  /**
+   * Server flag the page belongs to. A page with one exists only for a caller
+   * whose Server has the flag on; see FLAG_GATED_AGENT_KNOWLEDGE_SERVER_FLAGS.
+   */
+  requiresServerFlag?: string;
 }
 
 type KnowledgeContentType = "text/markdown" | "text/markdown";
+
+export type AgentKnowledgeServedFrom = "server" | "snapshot";
 
 export interface RecordAgentKnowledgeEventArgs {
   serverId: string;
@@ -108,13 +124,24 @@ export interface RecordAgentKnowledgeEventArgs {
    * for legacy rows and ordinary miss/denied/error events.
    */
   resolution?: AgentKnowledgeResolution | null;
+  /** Version the caller's CLI reported (X-Raft-Client-Version). */
+  clientVersion?: string | null;
+  /** Version the forwarding daemon reported (X-Raft-Daemon-Version); null without a Computer proxy. */
+  daemonVersion?: string | null;
+  /** Agent runtime the daemon reported (X-Raft-Runtime), e.g. `claude`, `codex`. */
+  runtime?: string | null;
+  /** Build that produced the content: the server version, or the CLI version for its offline copy. */
+  contentVersion?: string | null;
+  /** Environment-specific tailoring applied to the page; null when every caller gets the same page. */
+  servedVariant?: string | null;
+  /** `server`: read live; `snapshot`: the CLI's bundled offline copy, reported later. Null on legacy rows. */
+  servedFrom?: AgentKnowledgeServedFrom | null;
 }
 
 export interface AgentKnowledgeNotFoundGuidance {
   indexTopic: string;
   suggestedTopicIds: string[];
   suggestedNextAction: string;
-  error: string;
 }
 
 const MAX_TOPIC_LENGTH = 200;
@@ -229,6 +256,7 @@ const AGENT_KNOWLEDGE_SOURCE_PATHS = [
   "manual/agent-knowledge/app.md",
   "manual/agent-knowledge/artifact.md",
   "manual/agent-knowledge/attachment.md",
+  "manual/agent-knowledge/aws-federation.md",
   "manual/agent-knowledge/channel.md",
   "manual/agent-knowledge/common-worked-patterns.md",
   "manual/agent-knowledge/computer.md",
@@ -248,8 +276,11 @@ const AGENT_KNOWLEDGE_SOURCE_PATHS = [
   "manual/agent-knowledge/permission-matrix.md",
   "manual/agent-knowledge/pricing-safe-answer.md",
   "manual/agent-knowledge/proc.md",
+  "manual/agent-knowledge/worker.md",
+  "manual/agent-knowledge/recovery.md",
   "manual/agent-knowledge/reminder.md",
   "manual/agent-knowledge/runtime.md",
+  "manual/agent-knowledge/runtime-support-matrix.md",
   "manual/agent-knowledge/saved-messages.md",
   "manual/agent-knowledge/scopes-and-permissions.md",
   "manual/agent-knowledge/search.md",
@@ -271,39 +302,35 @@ const AGENT_KNOWLEDGE_SOURCE_PATHS = [
 const RECIPE_SOURCE_PATHS = [
   "manual/recipes/index.md",
   "manual/recipes/seeded.md",
-  "manual/recipes/archetype/analyst.md",
-  "manual/recipes/archetype/designer.md",
-  "manual/recipes/archetype/operator.md",
-  "manual/recipes/archetype/pa-coordinator.md",
-  "manual/recipes/archetype/patrol.md",
-  "manual/recipes/archetype/verify-gate.md",
-  "manual/recipes/archetype/writer.md",
-  "manual/recipes/decision/lane-design.md",
-  "manual/recipes/decision/one-or-many.md",
-  "manual/recipes/decision/stake-strictness.md",
-  "manual/recipes/decision/when-to-ask-human.md",
-  "manual/recipes/pattern/coordinator-synthesis.md",
-  "manual/recipes/pattern/discuss-then-assign.md",
-  "manual/recipes/pattern/evidence-handoff.md",
-  "manual/recipes/pattern/gate-chain.md",
-  "manual/recipes/pattern/interview-fanout.md",
-  "manual/recipes/pattern/recurring-recovery.md",
-  "manual/recipes/pattern/shard-and-merge.md",
-  "manual/recipes/pattern/video-review-loop.md",
-  "manual/recipes/playbook/billing-strictness.md",
-  "manual/recipes/playbook/content-pipeline.md",
-  "manual/recipes/technique/acceptance-surface.md",
-  "manual/recipes/technique/attachment-comments.md",
-  "manual/recipes/technique/group-chat-debug.md",
-  "manual/recipes/technique/html-artifact-discussion.md",
-  "manual/recipes/technique/login-with-raft.md",
-  "manual/recipes/technique/memory-hygiene.md",
-  "manual/recipes/technique/preview-env.md",
-  "manual/recipes/technique/proof-of-work-receipts.md",
-  "manual/recipes/technique/reminder-cron.md",
-  "manual/recipes/technique/sent-zero.md",
-  "manual/recipes/technique/task-claim-lock.md",
-  "manual/recipes/technique/video-review.md",
+  "manual/recipes/team/agents-reach-each-other.md",
+  "manual/recipes/team/channels-follow-the-work.md",
+  "manual/recipes/team/every-scope-has-an-owner.md",
+  "manual/recipes/team/goals-not-pieces.md",
+  "manual/recipes/team/how-teams-grow.md",
+  "manual/recipes/team/three-kinds-of-scope.md",
+  "manual/recipes/team/who-takes-part.md",
+  "manual/recipes/team/write-scope-down.md",
+  "manual/recipes/owners/architecture-owner.md",
+  "manual/recipes/owners/coordinator.md",
+  "manual/recipes/owners/creator.md",
+  "manual/recipes/owners/data-owner.md",
+  "manual/recipes/owners/design-system-owner.md",
+  "manual/recipes/owners/docs-owner.md",
+  "manual/recipes/owners/external-contact.md",
+  "manual/recipes/owners/feature-owner.md",
+  "manual/recipes/owners/growth-owner.md",
+  "manual/recipes/owners/issue-intake.md",
+  "manual/recipes/owners/news-watcher.md",
+  "manual/recipes/owners/professional-adviser.md",
+  "manual/recipes/owners/research-owner.md",
+  "manual/recipes/owners/reviewer.md",
+  "manual/recipes/owners/system-owner.md",
+  "manual/recipes/work/generate-trackers.md",
+  "manual/recipes/work/make-it-an-app.md",
+  "manual/recipes/work/script-what-you-repeat.md",
+  "manual/recipes/work/second-model-check.md",
+  "manual/recipes/work/see-your-own-results.md",
+  "manual/recipes/work/show-it-in-a-form.md",
 ] as const;
 
 const LEGACY_AGENT_KNOWLEDGE_GROUP_BY_DOC_ID: Readonly<Record<string, string>> = {
@@ -524,18 +551,132 @@ const EXTRA_AGENT_KNOWLEDGE_ALIASES_BY_DOC_ID: Readonly<Record<string, readonly 
 // runtime "on-miss retry" that could catch arbitrary strings; it is a precomputed alias
 // bound to real files, so it cannot shadow non-recipe topics.
 const RECIPE_STRIPPED_PREFIX_WHITELIST_CLASSES: ReadonlySet<string> = new Set([
-  "decision",
-  "technique",
-  "pattern",
-  "playbook",
-  "archetype",
+  "team",
+  "owners",
+  "work",
 ]);
 
-// A recipe `<relativePath>` (e.g. `decision/one-or-many`) gets the bare stripped-prefix
+// A recipe `<relativePath>` (e.g. `team/every-scope-has-an-owner`) gets the bare stripped-prefix
 // alias iff its leading path segment is a whitelisted recipe class.
 function recipeClassIsStrippedPrefixWhitelisted(relativePath: string): boolean {
   const firstSegment = relativePath.split("/")[0] ?? "";
   return RECIPE_STRIPPED_PREFIX_WHITELIST_CLASSES.has(firstSegment);
+}
+
+/**
+ * App-gated pages: doc id -> the client key (integration `service` id) of the
+ * App the page belongs to. Such a page is served by get, returned by search
+ * and offered as a not-found suggestion only when the caller's Server has that
+ * App installed (the same set `raft integration list` and the agent's
+ * "Installed on this Server" list come from). Everywhere else it behaves as if
+ * it did not exist, so no shared page may link to it or name the App.
+ *
+ * Kept here rather than in the page's frontmatter because the registry is
+ * built from paths at load time and never parses frontmatter; one table also
+ * keeps every gate reviewable in one place.
+ */
+const APP_GATED_AGENT_KNOWLEDGE_CLIENT_KEYS: Readonly<Record<string, string>> = {
+  "aws-federation": "raft-aws-federation-ff2f12",
+};
+
+/**
+ * Flag-gated pages: doc id -> the server feature flag the page describes.
+ * Same rule as an App-gated page, keyed by the flag being on for the caller's
+ * Server: a feature turned on per server is not described to agents on servers
+ * that don't have it (cindyz, weekly manual check 11-23). Drop the entry when
+ * the flag is on everywhere.
+ */
+const FLAG_GATED_AGENT_KNOWLEDGE_SERVER_FLAGS: Readonly<Record<string, string>> = {
+  worker: WORKER_V1_FEATURE_FLAG_KEY,
+};
+const GATING_SERVER_FLAGS: readonly string[] = [...new Set(Object.values(FLAG_GATED_AGENT_KNOWLEDGE_SERVER_FLAGS))];
+
+function isGatedEntry(entry: KnowledgeRegistryEntry): boolean {
+  return Boolean(entry.requiresApp || entry.requiresServerFlag);
+}
+
+/**
+ * Who is asking, as far as App-gated pages are concerned. The installed-App
+ * lookup runs at most once per audience, and only when a gated page is among
+ * the entries a request is about to consider.
+ */
+export interface AgentKnowledgeAudience {
+  installedAppClientKeys(): Promise<ReadonlySet<string>>;
+  enabledServerFlags(): Promise<ReadonlySet<string>>;
+}
+
+const NO_INSTALLED_APPS: ReadonlySet<string> = new Set();
+const NO_SERVER_FLAGS: ReadonlySet<string> = new Set();
+
+async function listEnabledGatingServerFlags(serverId: string): Promise<string[]> {
+  const answers = await evaluateFeatureFlags(GATING_SERVER_FLAGS.map((key) => ({ key, serverId })));
+  return GATING_SERVER_FLAGS.filter((_, index) => answers[index]?.enabled === true);
+}
+
+async function listInstalledAppClientKeys(serverId: string, forAgentId?: string): Promise<string[]> {
+  return (await listAgentAvailableOAuthClients(serverId, { forAgentId })).map((client) => client.clientId);
+}
+
+/**
+ * The audience for an agent on `serverId`. Fails closed: if the lookup
+ * errors, every gated page stays invisible for this request.
+ */
+export function agentKnowledgeAudienceForServer(
+  serverId: string,
+  lookup: (serverId: string) => Promise<Iterable<string>> = listInstalledAppClientKeys,
+  flagLookup: (serverId: string) => Promise<Iterable<string>> = listEnabledGatingServerFlags,
+): AgentKnowledgeAudience {
+  let installed: Promise<ReadonlySet<string>> | null = null;
+  let flags: Promise<ReadonlySet<string>> | null = null;
+  return {
+    enabledServerFlags() {
+      flags ??= flagLookup(serverId).then(
+        (keys) => new Set(keys),
+        (err) => {
+          console.error("agent.knowledge server-flag lookup failed; flag-gated pages hidden:", err);
+          return NO_SERVER_FLAGS;
+        },
+      );
+      return flags;
+    },
+    installedAppClientKeys() {
+      installed ??= lookup(serverId).then(
+        (keys) => new Set(keys),
+        (err) => {
+          console.error("agent.knowledge installed-app lookup failed; App-gated pages hidden:", err);
+          return NO_INSTALLED_APPS;
+        },
+      );
+      return installed;
+    },
+  };
+}
+
+/**
+ * The audience for one agent: an App open to selected agents only gates its
+ * pages in only while it is on for this agent (#proj-apps:#102).
+ */
+export function agentKnowledgeAudienceForAgent(serverId: string, agentId: string): AgentKnowledgeAudience {
+  return agentKnowledgeAudienceForServer(serverId, (id) => listInstalledAppClientKeys(id, agentId));
+}
+
+/**
+ * `entries` minus the App- and flag-gated pages the audience cannot see. A
+ * lookup runs only when a page it gates is among them; no audience means no
+ * gated page (fail closed).
+ */
+async function visibleKnowledgeEntries(
+  entries: readonly KnowledgeRegistryEntry[],
+  audience: AgentKnowledgeAudience | undefined,
+): Promise<KnowledgeRegistryEntry[]> {
+  if (!entries.some(isGatedEntry)) return [...entries];
+  const [installed, flags] = await Promise.all([
+    audience && entries.some((entry) => entry.requiresApp) ? audience.installedAppClientKeys() : NO_INSTALLED_APPS,
+    audience && entries.some((entry) => entry.requiresServerFlag) ? audience.enabledServerFlags() : NO_SERVER_FLAGS,
+  ]);
+  return entries.filter((entry) =>
+    (!entry.requiresApp || installed.has(entry.requiresApp))
+    && (!entry.requiresServerFlag || flags.has(entry.requiresServerFlag)));
 }
 
 const KNOWLEDGE_REGISTRY: readonly KnowledgeRegistryEntry[] = [
@@ -582,11 +723,15 @@ export function validateKnowledgeReason(raw: unknown): KnowledgeContextValidatio
   return validateKnowledgeContext(raw, "reason");
 }
 
-export async function resolveAgentKnowledgeDoc(topicOrPath: string): Promise<AgentKnowledgeDoc | null> {
+export async function resolveAgentKnowledgeDoc(
+  topicOrPath: string,
+  audience?: AgentKnowledgeAudience,
+): Promise<AgentKnowledgeDoc | null> {
   const normalized = normalizeKnowledgeLookupTopic(topicOrPath);
-  const entry = KNOWLEDGE_REGISTRY.find((candidate) =>
+  const match = KNOWLEDGE_REGISTRY.find((candidate) =>
     candidate.aliases.some((alias) => alias.toLowerCase() === normalized)
   );
+  const [entry] = match ? await visibleKnowledgeEntries([match], audience) : [];
   if (!entry) return null;
 
   const content = await readKnowledgeContent(entry);
@@ -636,8 +781,9 @@ function tokenizeTopicForRouting(topicOrPath: string): Set<string> {
  */
 export async function resolveAgentKnowledgeDocWithDiscovery(
   topicOrPath: string,
+  audience?: AgentKnowledgeAudience,
 ): Promise<AgentKnowledgeDiscoveryResolution | null> {
-  const exact = await resolveAgentKnowledgeDoc(topicOrPath);
+  const exact = await resolveAgentKnowledgeDoc(topicOrPath, audience);
   if (exact) {
     const resolution = normalizeKnowledgeLookupTopic(topicOrPath) === exact.docId.toLowerCase()
       ? "exact_id"
@@ -647,7 +793,7 @@ export async function resolveAgentKnowledgeDocWithDiscovery(
   const topicTokens = tokenizeTopicForRouting(topicOrPath);
   for (const route of KNOWLEDGE_TOKEN_ROUTES) {
     if (route.tokens.some((token) => topicTokens.has(token))) {
-      const doc = await resolveAgentKnowledgeDoc(route.docId);
+      const doc = await resolveAgentKnowledgeDoc(route.docId, audience);
       if (doc) return { doc: { ...doc, topicOrPath }, resolution: "token_route" };
     }
   }
@@ -657,8 +803,9 @@ export async function resolveAgentKnowledgeDocWithDiscovery(
 export async function searchAgentKnowledgeDocs(
   query: string,
   scope: AgentKnowledgeSearchScope | null = null,
+  audience?: AgentKnowledgeAudience,
 ): Promise<AgentKnowledgeSearchResult[]> {
-  return (await searchAgentKnowledgeDocsWithResolution(query, scope)).results;
+  return (await searchAgentKnowledgeDocsWithResolution(query, scope, audience)).results;
 }
 
 export interface AgentKnowledgeSearchOutcome {
@@ -669,12 +816,16 @@ export interface AgentKnowledgeSearchOutcome {
 export async function searchAgentKnowledgeDocsWithResolution(
   query: string,
   scope: AgentKnowledgeSearchScope | null = null,
+  audience?: AgentKnowledgeAudience,
 ): Promise<AgentKnowledgeSearchOutcome> {
   const normalizedQuery = normalizeKnowledgeLookupTopic(query);
   const queryTerms = tokenizeSearchText(normalizedQuery);
   const rawTerms = rawSearchTokens(normalizedQuery);
-  const entries = KNOWLEDGE_REGISTRY.filter((entry) =>
-    !scope || entry.sourcePath.startsWith(`manual/${scope}/`)
+  // Hidden pages leave before the vocabulary pass: their words must not even
+  // steer typo correction.
+  const entries = await visibleKnowledgeEntries(
+    KNOWLEDGE_REGISTRY.filter((entry) => !scope || entry.sourcePath.startsWith(`manual/${scope}/`)),
+    audience,
   );
   const scored = [];
 
@@ -791,12 +942,25 @@ export interface AgentKnowledgeMissCandidate {
 export async function findKnowledgeMissCandidates(
   topicOrPath: string,
   limit = 3,
+  audience?: AgentKnowledgeAudience,
+): Promise<AgentKnowledgeMissCandidate[]> {
+  return findKnowledgeMissCandidatesIn(
+    await visibleKnowledgeEntries(KNOWLEDGE_REGISTRY, audience),
+    topicOrPath,
+    limit,
+  );
+}
+
+async function findKnowledgeMissCandidatesIn(
+  entries: readonly KnowledgeRegistryEntry[],
+  topicOrPath: string,
+  limit: number,
 ): Promise<AgentKnowledgeMissCandidate[]> {
   const normalizedQuery = normalizeKnowledgeLookupTopic(topicOrPath);
   const queryTerms = tokenizeSearchText(normalizedQuery);
   if (queryTerms.length === 0) return [];
   const scored: Array<AgentKnowledgeMissCandidate & { score: number }> = [];
-  for (const entry of KNOWLEDGE_REGISTRY) {
+  for (const entry of entries) {
     const content = await readKnowledgeContent(entry);
     const title = extractKnowledgeTitle(content) ?? entry.docId;
     const detailed = scoreKnowledgeEntryDetailed({
@@ -833,9 +997,11 @@ export interface AgentKnowledgeNotFoundGuidanceWithCandidates extends AgentKnowl
 export async function buildAgentKnowledgeNotFoundGuidanceWithCandidates(
   topicOrPath: string,
   contextRequired = true,
+  audience?: AgentKnowledgeAudience,
 ): Promise<AgentKnowledgeNotFoundGuidanceWithCandidates> {
-  const base = buildAgentKnowledgeNotFoundGuidance(topicOrPath, contextRequired);
-  const candidates = await findKnowledgeMissCandidates(topicOrPath);
+  const entries = await visibleKnowledgeEntries(KNOWLEDGE_REGISTRY, audience);
+  const base = buildNotFoundGuidance(entries, topicOrPath, contextRequired);
+  const candidates = await findKnowledgeMissCandidatesIn(entries, topicOrPath, 3);
   if (candidates.length === 0) return { ...base, candidates };
   const candidateLines = candidates
     .map((candidate, i) => `${i + 1}. ${candidate.slug} — "${candidate.title}" (matched: ${candidate.matchedTerms.join(", ")})`)
@@ -846,15 +1012,27 @@ export async function buildAgentKnowledgeNotFoundGuidanceWithCandidates(
     ...base,
     candidates,
     suggestedNextAction,
-    error: `Manual topic not found. ${suggestedNextAction}`,
   };
 }
 
+/** Without an audience, so it never names an App- or flag-gated page. */
 export function buildAgentKnowledgeNotFoundGuidance(
   topicOrPath: string,
   contextRequired = true,
 ): AgentKnowledgeNotFoundGuidance {
-  const suggestedTopicIds = suggestAgentKnowledgeTopicIds(topicOrPath, 5);
+  return buildNotFoundGuidance(
+    KNOWLEDGE_REGISTRY.filter((entry) => !isGatedEntry(entry)),
+    topicOrPath,
+    contextRequired,
+  );
+}
+
+function buildNotFoundGuidance(
+  entries: readonly KnowledgeRegistryEntry[],
+  topicOrPath: string,
+  contextRequired: boolean,
+): AgentKnowledgeNotFoundGuidance {
+  const suggestedTopicIds = suggestAgentKnowledgeTopicIds(entries, topicOrPath, 5);
   const suggestionText = suggestedTopicIds.length > 0
     ? ` Available topics include: ${suggestedTopicIds.join(", ")}.`
     : "";
@@ -867,7 +1045,6 @@ export function buildAgentKnowledgeNotFoundGuidance(
     indexTopic: "index",
     suggestedTopicIds,
     suggestedNextAction,
-    error: `Manual topic not found. ${suggestedNextAction}`,
   };
 }
 
@@ -1328,8 +1505,8 @@ function windowAroundHit(line: string, hitToken: string): string {
   return `...${line.slice(from).replace(/^\S*\s/, "")}`;
 }
 
-function listAgentKnowledgeTopicIds(): string[] {
-  return KNOWLEDGE_REGISTRY
+function listAgentKnowledgeTopicIds(entries: readonly KnowledgeRegistryEntry[]): string[] {
+  return entries
     .filter((entry) => entry.sourcePath.startsWith("manual/agent-knowledge/"))
     .map((entry) => entry.docId)
     .sort((a, b) => a.localeCompare(b));
@@ -1344,9 +1521,13 @@ function normalizeKnowledgeLookupTopic(topicOrPath: string): string {
     .replace(/\/+$/, "");
 }
 
-function suggestAgentKnowledgeTopicIds(topicOrPath: string, limit: number): string[] {
+function suggestAgentKnowledgeTopicIds(
+  entries: readonly KnowledgeRegistryEntry[],
+  topicOrPath: string,
+  limit: number,
+): string[] {
   const normalized = normalizeKnowledgeLookupTopic(topicOrPath);
-  const topicIds = listAgentKnowledgeTopicIds();
+  const topicIds = listAgentKnowledgeTopicIds(entries);
   const preferred = ["index", "server", "agent-status", "raft-cli-overview", "task", "channel"];
   const normalizedParts = new Set(normalized.split(/[^a-z0-9]+/).filter(Boolean));
   const scored = topicIds
@@ -1394,6 +1575,12 @@ export async function recordAgentKnowledgeEvent(args: RecordAgentKnowledgeEventA
     contextContractVersion: args.contextContractVersion ?? null,
     operation: args.operation ?? null,
     resolution: args.resolution ?? null,
+    clientVersion: args.clientVersion ?? null,
+    daemonVersion: args.daemonVersion ?? null,
+    runtime: args.runtime ?? null,
+    contentVersion: args.contentVersion ?? null,
+    servedVariant: args.servedVariant ?? null,
+    servedFrom: args.servedFrom ?? null,
   });
 }
 
@@ -1454,12 +1641,16 @@ function buildAgentKnowledgeRegistryEntry(sourcePath: string): KnowledgeRegistry
     .replace(/^manual\/agent-knowledge\//, "")
     .replace(/\.md$/, "");
   const docId = relativePath === "index" ? "index" : relativePath.replace(/\//g, ".");
+  const requiresApp = APP_GATED_AGENT_KNOWLEDGE_CLIENT_KEYS[docId];
+  const requiresServerFlag = FLAG_GATED_AGENT_KNOWLEDGE_SERVER_FLAGS[docId];
   return {
     docId,
     aliases: buildAgentKnowledgeAliases(docId, relativePath),
     docState: "published",
     contentType: "text/markdown",
     sourcePath,
+    ...(requiresApp ? { requiresApp } : {}),
+    ...(requiresServerFlag ? { requiresServerFlag } : {}),
   };
 }
 

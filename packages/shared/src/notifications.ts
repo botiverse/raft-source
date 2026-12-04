@@ -129,12 +129,30 @@ export interface NotificationTaskRoute {
 }
 
 /**
- * Where a click lands. `DesktopNotificationRoute` (channel, dm, thread, agent)
- * plus `task` (a task conversation). The legacy `route` field of a desktop
- * payload never carries `task` (an older desktop would drop the notification);
- * the exact target travels as the optional `target`.
+ * An installed App's detail on its Server's Apps page, where Approve update is
+ * (an App permission update notice). `appId` is the App's id on that page (the
+ * `?installed_app=` id, the OAuth client row id; never its public client_id).
  */
-export type NotificationRoute = DesktopNotificationRoute | NotificationTaskRoute;
+export interface NotificationAppRoute {
+  type: "app";
+  serverId: string;
+  appId: string;
+}
+
+/**
+ * Where a click lands. `DesktopNotificationRoute` (channel, dm, thread, agent)
+ * plus `task` (a task conversation) and `app` (an installed App's detail). The
+ * legacy `route` field of a desktop payload never carries `task` or `app` (an
+ * older desktop would drop the notification); the exact target travels as the
+ * optional `target`. Mobile payloads carry `app` as `route: null` (the
+ * notice's Activity fallback) until the apps know it (contract §4.5).
+ */
+export type NotificationRoute = DesktopNotificationRoute | NotificationTaskRoute | NotificationAppRoute;
+
+/** Routes that mobile payloads do not carry yet: they open Activity there (`route: null`). */
+export function isMobileUnsupportedNotificationRoute(route: NotificationRoute): boolean {
+  return route.type === "app";
+}
 
 const TASK_CONVERSATION_PARAM_PREFIX = "task:";
 
@@ -161,11 +179,18 @@ export function notificationRoutePath(route: NotificationRoute, serverSlug: stri
     }
     case "agent":
       return `${base}/agent/${route.agentId}`;
+    case "app":
+      return `${base}/apps?${new URLSearchParams({ installed_app: route.appId }).toString()}`;
   }
 }
 
-/** The legacy-safe `route` for a target: a task opens its parent channel. */
+/**
+ * The legacy-safe `route` for a target: a task opens its parent channel; an
+ * App detail has no legacy shape, so it is a `channel` route with an empty
+ * channelId (as an account notice's), and the desktop navigates by `url`.
+ */
 export function legacyNotificationRoute(route: NotificationRoute): DesktopNotificationRoute {
+  if (route.type === "app") return { type: "channel", serverId: route.serverId, channelId: "", messageId: null };
   if (route.type !== "task") return route;
   return {
     type: route.parentChannelType,
@@ -183,7 +208,7 @@ function isNullableString(value: unknown): value is string | null {
   return value === null || typeof value === "string";
 }
 
-/** Closed validation of a route object (any of the five types). */
+/** Closed validation of a route object (any of the six types); an unknown type is null. */
 export function parseNotificationRoute(value: unknown): NotificationRoute | null {
   if (!isRecord(value) || typeof value.serverId !== "string") return null;
   switch (value.type) {
@@ -222,6 +247,10 @@ export function parseNotificationRoute(value: unknown): NotificationRoute | null
         : null;
     case "agent":
       return typeof value.agentId === "string" ? { type: "agent", serverId: value.serverId, agentId: value.agentId } : null;
+    case "app":
+      return typeof value.appId === "string" && value.appId.length > 0
+        ? { type: "app", serverId: value.serverId, appId: value.appId }
+        : null;
     default:
       return null;
   }

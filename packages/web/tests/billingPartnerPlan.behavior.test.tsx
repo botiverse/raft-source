@@ -94,7 +94,7 @@ test("Partner billing copy is distinct from Founder copy", () => {
 });
 
 test("billing plan presentation keeps Partner distinct from Founder, Pro, and Free", () => {
-  assert.deepEqual(getBillingPlanPresentation({ plan: "partner", proAgentSeatFractionLabel: "0.1" }), {
+  assert.deepEqual(getBillingPlanPresentation({ plan: "partner", proAgentSeatFractionLabel: "0.1", pricing: "seat_v1" }), {
     displayName: "billing.partner",
     description: "billing.partnerAccessForTestingAndSponsoredUse",
     includedFeatures: [
@@ -104,7 +104,7 @@ test("billing plan presentation keeps Partner distinct from Founder, Pro, and Fr
     hasProFeatures: true,
   });
 
-  assert.deepEqual(getBillingPlanPresentation({ plan: "founder", proAgentSeatFractionLabel: "0.1" }), {
+  assert.deepEqual(getBillingPlanPresentation({ plan: "founder", proAgentSeatFractionLabel: "0.1", pricing: "seat_v1" }), {
     displayName: "billing.founder",
     description: "billing.grandfatheredUnlimitedAccess",
     includedFeatures: [
@@ -114,7 +114,7 @@ test("billing plan presentation keeps Partner distinct from Founder, Pro, and Fr
     hasProFeatures: true,
   });
 
-  assert.deepEqual(getBillingPlanPresentation({ plan: "free", displayName: "Free", proAgentSeatFractionLabel: "0.1" }), {
+  assert.deepEqual(getBillingPlanPresentation({ plan: "free", displayName: "Free", proAgentSeatFractionLabel: "0.1", pricing: "seat_v1" }), {
     displayName: "billing.free",
     description: "billing.startBuildingWithAgents",
     includedFeatures: [
@@ -136,7 +136,7 @@ test("billing plan presentation keeps Partner distinct from Founder, Pro, and Fr
     hasProFeatures: false,
   });
   assert.equal(
-    getBillingPlanPresentation({ proAgentSeatFractionLabel: "0.1" }).displayName,
+    getBillingPlanPresentation({ proAgentSeatFractionLabel: "0.1", pricing: "seat_v1" }).displayName,
     "billing.free",
   );
   assert.equal(
@@ -147,6 +147,7 @@ test("billing plan presentation keeps Partner distinct from Founder, Pro, and Fr
       currentAgentSeats: 1,
       currentSeatQuantity: 1,
       proAgentSeatFractionLabel: "0.1",
+      pricing: "seat_v1",
     }).hasProFeatures,
     false,
   );
@@ -154,6 +155,7 @@ test("billing plan presentation keeps Partner distinct from Founder, Pro, and Fr
   assert.deepEqual(getBillingPlanPresentation({
     plan: "pro",
     proAgentSeatFractionLabel: "0.1",
+    pricing: "seat_v1",
   }), {
     displayName: "billing.pro",
     description: "billing.forBuildersAndTeamsScalingAgentCollaboration",
@@ -176,6 +178,7 @@ test("billing plan presentation keeps Partner distinct from Founder, Pro, and Fr
     currentAgentSeats: 10,
     currentSeatQuantity: 1,
     proAgentSeatFractionLabel: "0.1",
+    pricing: "seat_v1",
   }), {
     displayName: "billing.pro",
     // Was a pre-built English template; now one ICU message plus its arguments,
@@ -200,6 +203,7 @@ test("billing plan presentation keeps Partner distinct from Founder, Pro, and Fr
     currentAgentSeats: 0,
     currentSeatQuantity: 2,
     proAgentSeatFractionLabel: "0.1",
+    pricing: "seat_v1",
   }).description, "billing.proSeatsPurchased");
   // The rendered sentence (both locales, singular and plural) is asserted in
   // tests/billingPlanPresentation.i18n.test.ts; here we only pin WHICH message
@@ -211,11 +215,12 @@ test("billing plan presentation keeps Partner distinct from Founder, Pro, and Fr
     currentAgentSeats: 10,
     currentSeatQuantity: 1,
     proAgentSeatFractionLabel: "0.1",
+    pricing: "seat_v1",
   }).description, "billing.proSeatsPurchased");
 
   assert.deepEqual(
     getSettingsBillingPlanPresentation("partner", "Ignored", 0, 0, 0, "0.1"),
-    getBillingPlanPresentation({ plan: "partner", displayName: "Ignored", currentHumanSeats: 0, currentAgentSeats: 0, currentSeatQuantity: 0, proAgentSeatFractionLabel: "0.1" }),
+    getBillingPlanPresentation({ plan: "partner", displayName: "Ignored", currentHumanSeats: 0, currentAgentSeats: 0, currentSeatQuantity: 0, proAgentSeatFractionLabel: "0.1", pricing: "seat_v1" }),
   );
 });
 

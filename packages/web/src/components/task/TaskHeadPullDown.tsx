@@ -3,6 +3,7 @@ import type { KeyboardEvent, ReactNode, RefObject, TouchEvent } from "react";
 
 import { ScrollArea } from "@botiverse/raft-ui";
 import { dismissLayerProps } from "../ui/dismissLayer";
+import { useOwnerDocument } from "../../utils/ownerDocument";
 
 /** How far up (px) a drag that starts on the panel must travel to close it. */
 const SWIPE_CLOSE_DISTANCE_PX = 40;
@@ -13,10 +14,11 @@ function ownsTarget(panelRef: RefObject<HTMLDivElement | null>, target: EventTar
 }
 
 /**
- * On a phone, once the task's head has scrolled away with the conversation,
- * the bar pulls it down again as a panel over the messages (Kirby, for
- * artin, #proj-mobile): the same head as the conversation's first row,
- * editable the same way, without losing the place in the discussion.
+ * Once the task's head has scrolled away with the conversation, the bar
+ * pulls it down again as a panel over the messages (Kirby, for artin,
+ * #proj-mobile; on a desktop too since the head scrolls there as well,
+ * stdrc, #wg-task-v2:795535c1): the same head as the conversation's first
+ * row, editable the same way, without losing the place in the discussion.
  *
  * Not a raft-ui Popover or Drawer: it is neither modal (no scrim, the
  * messages stay live under it) nor anchored to a point. It hangs from the
@@ -50,6 +52,8 @@ export default function TaskHeadPullDown({ id, label, barRef, onClose, children 
     insideRef.current = true;
   }, []);
   const restoreFocusRef = useRef(true);
+  // The document it is drawn in: a thread or task in an object window of its own listens there, not in the main one.
+  const doc = useOwnerDocument();
 
   // Leaving: focus still in the panel goes back to the bar. A layout cleanup
   // runs before the panel leaves the DOM, while it still holds the focus.
@@ -57,9 +61,9 @@ export default function TaskHeadPullDown({ id, label, barRef, onClose, children 
     const panel = panelRef.current;
     const bar = barRef.current;
     return () => {
-      if (restoreFocusRef.current && panel?.contains(document.activeElement)) bar?.focus({ preventScroll: true });
+      if (restoreFocusRef.current && panel?.contains(doc.activeElement)) bar?.focus({ preventScroll: true });
     };
-  }, [barRef]);
+  }, [barRef, doc]);
 
   // The panel was displayed: take focus into it, and listen for presses and
   // focus outside it for as long as it is open.
@@ -77,17 +81,17 @@ export default function TaskHeadPullDown({ id, label, barRef, onClose, children 
       if (event.type === "pointerdown") restoreFocusRef.current = false;
       onClose();
     };
-    document.addEventListener("pointerdown", reset, true);
-    document.addEventListener("focusin", reset, true);
-    document.addEventListener("pointerdown", closeIfOutside);
-    document.addEventListener("focusin", closeIfOutside);
+    doc.addEventListener("pointerdown", reset, true);
+    doc.addEventListener("focusin", reset, true);
+    doc.addEventListener("pointerdown", closeIfOutside);
+    doc.addEventListener("focusin", closeIfOutside);
     return () => {
-      document.removeEventListener("pointerdown", reset, true);
-      document.removeEventListener("focusin", reset, true);
-      document.removeEventListener("pointerdown", closeIfOutside);
-      document.removeEventListener("focusin", closeIfOutside);
+      doc.removeEventListener("pointerdown", reset, true);
+      doc.removeEventListener("focusin", reset, true);
+      doc.removeEventListener("pointerdown", closeIfOutside);
+      doc.removeEventListener("focusin", closeIfOutside);
     };
-  }, [barRef, onClose]);
+  }, [barRef, doc, onClose]);
 
   const onKeyDown = useCallback((event: KeyboardEvent<HTMLDivElement>) => {
     // A menu the head opened (portaled) handles its own Escape.
@@ -123,7 +127,8 @@ export default function TaskHeadPullDown({ id, label, barRef, onClose, children 
     // its bottom padding leaves the shadow room, and passes taps through.
     <div className="pointer-events-none absolute inset-x-0 top-full z-float overflow-hidden pb-6">
       {/* The panel is the scroller (a raft-ui ScrollArea): the swipe reads
-          its scrollTop, and it takes focus from code only (tabIndex -1). */}
+          its scrollTop, and it takes focus from code only (tabIndex -1).
+          630px keeps it inside the desktop dialog (at most 900px tall). */}
       <ScrollArea
         ref={panelRef}
         {...dismissLayerProps}
@@ -132,13 +137,15 @@ export default function TaskHeadPullDown({ id, label, barRef, onClose, children 
         aria-label={label}
         tabIndex={-1}
         overscroll="contain"
-        className="pointer-events-auto max-h-[70dvh] bg-layer-canvas shadow-float outline-none motion-safe:transition-transform motion-safe:duration-220 motion-safe:ease-slide motion-safe:starting:-translate-y-full"
+        className="pointer-events-auto max-h-[min(70dvh,630px)] bg-layer-canvas shadow-float outline-none motion-safe:transition-transform motion-safe:duration-220 motion-safe:ease-slide motion-safe:starting:-translate-y-full"
         onPointerDownCapture={markInside}
         onFocusCapture={markInside}
         onKeyDown={onKeyDown}
         onTouchStart={onTouchStart}
         onTouchEnd={onTouchEnd}
         data-testid="task-head-pull-down"
+        // Over the row: an Esc closes it before restoring an expanded region (rowPlanStore somethingOver).
+        data-head-pull-down=""
       >
         {children}
       </ScrollArea>

@@ -11,6 +11,8 @@ import {
   getMentionCandidateDescription,
   getMentionCandidateServerLabel,
   isMemberScopedMentionChannel,
+  canAddFromPrivateMention,
+  mentionsServerWide,
 } from "../src/components/message/mentionCandidates";
 import type {
   MentionCandidate,
@@ -277,6 +279,39 @@ test("mention autocomplete scopes candidates only for private and joint channels
   assert.equal(isMemberScopedMentionChannel({ type: null }), false);
   assert.equal(isMemberScopedMentionChannel(null), false);
   assert.equal(isMemberScopedMentionChannel(undefined), false);
+});
+
+test("private and joint channel @ list: server-wide only for whoever may add members, with the flag on (#626)", () => {
+  const privateChannel = { type: "private", serverId: "s1", archivedAt: null };
+  const known = (addChannelMembers: boolean) => ({ status: "known" as const, role: null, adminBasis: null, capabilities: { addChannelMembers }, revision: null });
+  const base = {
+    enabled: true,
+    channel: privateChannel,
+    authority: known(true),
+    currentUserId: "u1",
+    currentServerId: "s1",
+    channelHumans: [{ id: "u1", serverId: "s1", role: "member" as const }],
+    serverMembers: [{ userId: "u1", serverId: "s1", role: "member" as const }],
+  };
+  assert.equal(canAddFromPrivateMention(base), true);
+  // Flag off, no Add members capability, authority still loading, archived, joint, a public channel: no.
+  assert.equal(canAddFromPrivateMention({ ...base, enabled: false }), false);
+  assert.equal(canAddFromPrivateMention({ ...base, authority: known(false) }), false);
+  assert.equal(canAddFromPrivateMention({ ...base, authority: { status: "loading" } }), false);
+  assert.equal(canAddFromPrivateMention({ ...base, channel: { ...privateChannel, archivedAt: "2026-11-01T00:00:00.000Z" } }), false);
+  assert.equal(canAddFromPrivateMention({ ...base, channel: { ...privateChannel, type: "joint" } }), true);
+  assert.equal(canAddFromPrivateMention({ ...base, channel: { ...privateChannel, type: "joint" }, authority: known(false) }), false);
+  assert.equal(canAddFromPrivateMention({ ...base, channel: { ...privateChannel, type: "channel" } }), false);
+  assert.equal(canAddFromPrivateMention({ ...base, channel: null }), false);
+  // No role for the viewer on this server (signed out, another server's roster): no.
+  assert.equal(canAddFromPrivateMention({ ...base, currentUserId: null, channelHumans: [], serverMembers: [] }), false);
+
+  assert.equal(mentionsServerWide({ type: "private" }, true), true);
+  assert.equal(mentionsServerWide({ type: "private" }, false), false);
+  assert.equal(mentionsServerWide({ type: "joint" }, true), true);
+  assert.equal(mentionsServerWide({ type: "joint" }, false), false);
+  assert.equal(mentionsServerWide({ type: "channel" }, false), true);
+  assert.equal(mentionsServerWide({ type: "dm" }, false), true);
 });
 
 test("MessageInput #channel autocomplete keeps CJK query text like @mentions", () => {

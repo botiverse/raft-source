@@ -29,7 +29,7 @@ test("change_log logs a task's create, shown changes, move and delete in its cha
   const { tasks: [task] } = await taskService.createTasks(channel.id, "user", owner!.id, [{ title: "Ship it" }]);
   const created = (await since(mark)).map((r) => [r.scope_kind, r.scope_id, r.server_id, r.entity_id, r.op]);
   assert.ok(created.length >= 1, "a create is logged");
-  // (Flag off, the create also links its host message: a second upsert, the same.)
+  // (A create may log more than one upsert of the task; each is the same row.)
   for (const row of created) assert.deepEqual(row, ["channel", channel.id, server.id, task!.id, "upsert"], "an upsert in its channel's scope");
 
   mark = await watermark();

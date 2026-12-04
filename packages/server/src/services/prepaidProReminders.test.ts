@@ -3,7 +3,6 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { PRO_PREPAID_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import { seedPrepaidPurchase } from "../test/prepaidProFixture";
 import { getDb } from "../db/index";
 import { featureFlags, prepaidProPurchases, prepaidProReminders, serverMembers, servers, users } from "../db/schema";
@@ -12,7 +11,6 @@ import { PREPAID_REMINDER_RETRY_AFTER_MS, __resetPrepaidReminderFailuresForTests
 
 afterEach(async () => {
   __resetPrepaidReminderFailuresForTests();
-  await closeTestDatabase();
 });
 
 const DAY = 24 * 60 * 60 * 1000;

@@ -1838,3 +1838,26 @@ test("#oar-raft:#7: on Windows anything under .codex\\.sandbox-bin is a sandbox 
   assert.throws(() => resolveCodexSpawn(["app-server"], deps), /CODEX_BIN.*sandbox helper \(codex-command-runner or \.sandbox-bin\)/s);
   await assert.rejects(resolveCodexSpawnAsync(["app-server"], deps), /CODEX_BIN.*sandbox helper \(codex-command-runner or \.sandbox-bin\)/s);
 });
+
+test("#triage:#630: probeCodex starts its app-server and --version probes with windowsHide", () => {
+  const appCodex = "/Applications/ChatGPT.app/Contents/Resources/codex";
+  const probes: Array<{ args: readonly string[]; windowsHide: unknown }> = [];
+  const result = probeCodex({
+    platform: "darwin",
+    execFileSyncFn: ((command: string, argsOrOptions?: readonly string[] | object, maybeOptions?: { windowsHide?: unknown }) => {
+      if (command === "which") throw new Error("not on path");
+      const args = Array.isArray(argsOrOptions) ? argsOrOptions : [];
+      probes.push({ args, windowsHide: maybeOptions?.windowsHide });
+      return Buffer.from(args[0] === "app-server" ? "Usage: codex app-server\n" : "codex-cli 0.116.0\n");
+    }) as typeof import("node:child_process").execFileSync,
+    existsSyncFn: (candidate) => candidate === appCodex,
+    statSyncFn: () => {
+      throw new Error("disable host-file cache for the injected probe");
+    },
+  });
+  assert.deepEqual(result, { available: true, version: "codex-cli 0.116.0" });
+  assert.deepEqual(probes, [
+    { args: ["app-server", "--help"], windowsHide: true },
+    { args: ["--version"], windowsHide: true },
+  ]);
+});

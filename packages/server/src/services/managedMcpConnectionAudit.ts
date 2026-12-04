@@ -25,7 +25,8 @@ export interface McpConnectionAuditInput {
   serverId: string;
   app: { id: string; name: string };
   connection: McpConnectionAuditFacts;
-  actorUserId: string;
+  /** The person who acted, or null for a system-driven lifecycle write (e.g. a member leaving). */
+  actorUserId: string | null;
   actorRole?: ServerRole | null;
   /** Event-specific keys (integrationAuditService's allowlist for the type). */
   metadata?: Record<string, unknown>;
@@ -36,8 +37,8 @@ export async function recordMcpConnectionAudit(executor: DatabaseExecutor, input
     serverId: input.serverId,
     eventType: input.eventType,
     outcome: "success",
-    source: "web",
-    actor: { type: "human", id: input.actorUserId },
+    source: input.actorUserId ? "web" : "system",
+    actor: input.actorUserId ? { type: "human", id: input.actorUserId } : { type: "system" },
     // A member's own Connection is about that member; a shared one about the App.
     subject: input.connection.ownerKind === "personal" && input.connection.ownerUserId
       ? { type: "human", id: input.connection.ownerUserId }

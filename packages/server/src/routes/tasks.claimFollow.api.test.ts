@@ -1,14 +1,13 @@
 import { fixturePasswordHash } from "../test/integration/credentials";
+import { seedPreV2Task } from "../test/integration/preV2Task";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 /**
  * Task v2 (decided 2026-10-21): whoever takes a task follows its conversation,
  * the same as an assignee (reason `assigned`, no notification). Paths: the web
  * claim route, web / agent assign-to-self ("took"), agent `raft task claim`
  * (by number). Like assignment by someone else, claiming reactivates an
  * explicit unfollow (personal attention, as a direct @mention is). A task
- * without a conversation gets one first on a flag-on initiating server (the
- * follow lands on it); flag off: nothing changes.
+ * without a conversation gets one first (the follow lands on it).
  */
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -84,7 +83,7 @@ function humanHeaders(token: string, serverId: string) {
 }
 
 /** Owner (task creator) + member + an agent in one public channel; tasks are created by the owner. */
-async function setup(slug: string, opts: { taskV2?: boolean } = {}) {
+async function setup(slug: string) {
   const db = getDb();
   const owner = await seedUser(`${slug}-owner`);
   const member = await seedUser(`${slug}-member`);
@@ -95,12 +94,12 @@ async function setup(slug: string, opts: { taskV2?: boolean } = {}) {
   await addHuman(channel.id, member.id);
   const agent = await createAgent(server.id, `${slug}-bot-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
   await addAgent(channel.id, agent.id);
-  if (opts.taskV2 !== false) await enableTaskV2ConversationsForServer(server.id);
   const newTask = async (title: string) => {
     const { tasks: [task] } = await taskService.createTasks(channel.id, "user", owner.id, [{ title }]);
     return task!;
   };
-  return { owner, member, agent, server, channel, newTask };
+  const newPreV2Task = async (title: string) => (await seedPreV2Task(channel.id, "user", owner.id, title)).task;
+  return { owner, member, agent, server, channel, newTask, newPreV2Task };
 }
 
 async function agentKey(agentId: string) {
@@ -238,34 +237,15 @@ test("an explicit unfollow is reactivated by claiming, and by being assigned by 
   await waitFor("assignee follows again", () => activeFollowReason(assigned.id, "agent", agent.id));
 });
 
-test("pre-v2 task on a flag-on server: the claim gives it its conversation and the claimer follows it", async ({ app }) => {
-  const { agent, server, channel, newTask } = await setup("claim-lazy", { taskV2: false });
+test("pre-v2 task: the claim gives it its conversation and the claimer follows it", async ({ app }) => {
+  const { agent, channel, newPreV2Task } = await setup("claim-lazy");
   installRecordingOrchestrator(app.app);
-  const task = await newTask("from before task v2");
+  const task = await newPreV2Task("from before task v2");
   assert.equal(await conversationId(task.id), null);
-  await enableTaskV2ConversationsForServer(server.id);
 
   const key = await agentKey(agent.id);
   const claim = await agentPost(app.baseUrl, key, "tasks/claim", { channel: `#${channel.name}`, task_numbers: [task.taskNumber] });
   assert.equal(claim.body.results[0].success, true, JSON.stringify(claim.body));
   assert.ok(await conversationId(task.id), "the claim created the conversation");
   assert.equal(await activeFollowReason(task.id, "agent", agent.id), "assigned");
-});
-
-test("flag off: claiming creates no conversation and no follow", async ({ app }) => {
-  const { member, agent, server, channel, newTask } = await setup("claim-off", { taskV2: false });
-  installRecordingOrchestrator(app.app);
-  const webTask = await newTask("web claim, flag off");
-  const token = await login(app.baseUrl, member.email);
-  const res = await fetch(`${app.baseUrl}/api/tasks/${webTask.id}/claim`, { method: "PATCH", headers: humanHeaders(token, server.id) });
-  assert.equal(res.status, 200, await res.clone().text());
-
-  const agentTask = await newTask("agent claim, flag off");
-  const key = await agentKey(agent.id);
-  const claim = await agentPost(app.baseUrl, key, "tasks/claim", { channel: `#${channel.name}`, task_numbers: [agentTask.taskNumber] });
-  assert.equal(claim.body.results[0].success, true, JSON.stringify(claim.body));
-  await settle();
-
-  assert.equal(await conversationId(webTask.id), null);
-  assert.equal(await conversationId(agentTask.id), null);
 });

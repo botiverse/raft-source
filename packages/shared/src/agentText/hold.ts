@@ -6,6 +6,7 @@
 
 import type { RaftHintStyle } from "../agentOps/hint";
 import { agentChannelRef } from "./server";
+import { parseAgentExternalSender } from "../agentMessageText";
 import {
   codePointLength,
   fitCards,
@@ -18,6 +19,7 @@ import {
   type PeerCard,
   type ThreadWindow,
   type ThreadWindowMessage,
+  threadWindowPreviewIsWhole,
   windowAttachmentCount,
 } from "../agentOps/passiveResources";
 
@@ -36,7 +38,7 @@ export interface AgentHoldData {
   continueAnywaySuggested?: boolean;
   /** Lowest seq inside the displayed window; --before anchor for browsing older. */
   firstShownSeq?: number;
-  /** Why the call was held (`unread_messages`, `channel_card`, `peer_card`); absent means unread messages. */
+  /** Why the call was held (`unread_messages`, `channel_card`, `peer_card`, and `context_first_touch` beside `unread_messages` when there is no model-seen boundary); absent means unread messages. */
   holdReasons?: string[];
   /** The target's channel card, when this context has not seen its current version. */
   channelCard?: ChannelCard;
@@ -75,10 +77,22 @@ function heldWindowMessage(message: Record<string, unknown>): ThreadWindowMessag
   return {
     seq: Number(message.seq),
     sender: (message.sender_name ?? message.senderName ?? null) as string | null,
+    externalSender: parseAgentExternalSender(message.external_sender),
     timestamp: (message.timestamp ?? message.createdAt ?? null) as string | null,
     content: (message.content ?? "") as string,
     attachmentCount: windowAttachmentCount(message),
   };
+}
+
+/**
+ * Whether a hold's window shows this held message (as the Server sends it in
+ * `heldMessages` or a task write's `unseen.messages`) whole. A cut preview,
+ * or one that only counts attachments, is not the message: the daemon must
+ * not record it as read.
+ */
+export function agentHoldMessageShownWhole(message: unknown): boolean {
+  if (!message || typeof message !== "object") return false;
+  return threadWindowPreviewIsWhole(heldWindowMessage(message as Record<string, unknown>));
 }
 
 function normalizeWithheldMessageCount(value: number | undefined): number {
@@ -144,9 +158,32 @@ function fitHoldWindow(
 
 /** The mention note under a hold's opening line, with its line break, or "". */
 function holdMentionNote(data: AgentHoldData): string {
-  return (data.mentionAnnotation?.formalMentionCount ?? 0) > 0
-    ? `\nNote: ${data.mentionAnnotation!.formalMentionCount} of these messages formally @mention you.`
-    : "";
+  const count = data.mentionAnnotation?.formalMentionCount ?? 0;
+  if (count <= 0) return "";
+  if (isContextFirstTouch(data)) {
+    if ((data.newMessageCount ?? 0) === 1) return "\nIt formally @mentions you.";
+    return `\n${count} of them formally ${count === 1 ? "@mentions" : "@mention"} you.`;
+  }
+  return `\nNote: ${count} of these messages formally @mention you.`;
+}
+
+/**
+ * The hold has no model-seen boundary (`context_first_touch`): this context
+ * has not shown the conversation, typically after a compaction. Its window is
+ * the latest messages, which the agent may well have read before, so it is
+ * not worded as unread (#wg-ax:#41, 11-21).
+ */
+function isContextFirstTouch(data: AgentHoldData): boolean {
+  return data.holdReasons?.includes("context_first_touch") === true;
+}
+
+/** The opening of a hold over messages: unread ones, or the latest window of a conversation this context has not shown. */
+function holdMessagesOpening(target: string, data: AgentHoldData): string {
+  const count = data.newMessageCount ?? 0;
+  if (isContextFirstTouch(data)) {
+    return `Your current context doesn't show the latest messages in ${target}. You may have read them before this context started (for example, before a compaction). The latest ${count === 1 ? "one is" : `${count} are`} below.`;
+  }
+  return `${count} unread ${count === 1 ? "message" : "messages"}.`;
 }
 
 /** What a hold for a card alone is about ("the description of #ops"), or undefined when it holds for unread messages. */
@@ -177,18 +214,21 @@ export function renderAgentHoldPreview(
   target: string,
   data: AgentHoldData,
   style: RaftHintStyle = "cli",
-): { cardOnlyLead: string | null; preview: string } {
+): { cardOnlyLead: string | null; preview: string; contextFirstTouch?: boolean } {
   if (data.freshnessContextMode === "withheld") {
     return { cardOnlyLead: null, preview: formatAgentReviewerIsolationHold(data).trimEnd() };
   }
   const cardOnlyLead = holdCardOnlyLead(data);
   if (cardOnlyLead) return { cardOnlyLead, preview: holdCardLines(data, style).join("\n") };
-  const newMessageCount = data.newMessageCount ?? 0;
-  const opening = `${newMessageCount} unread ${newMessageCount === 1 ? "message" : "messages"}.${holdMentionNote(data)}`;
+  const opening = `${holdMessagesOpening(target, data)}${holdMentionNote(data)}`;
   const { window, cardLines } = fitHoldWindow(target, data, opening, style);
   // The window is drawn two spaces in; a preview is indented by the paused text itself.
   const windowLines = renderThreadWindow(window, style).map((line) => line.replace(/^ {2}/, ""));
-  return { cardOnlyLead: null, preview: [opening, ...cardLines, ...windowLines].join("\n") };
+  return {
+    cardOnlyLead: null,
+    preview: [opening, ...cardLines, ...windowLines].join("\n"),
+    ...(isContextFirstTouch(data) ? { contextFirstTouch: true } : {}),
+  };
 }
 
 /**
@@ -254,7 +294,9 @@ export function renderAgentHold(
     );
   }
 
-  const opening = `Held — ${newMessageCount} unread ${newMessageNoun} in ${target}. ${opts.heldAction}${mentionNote}`;
+  const opening = isContextFirstTouch(data)
+    ? `Held — ${holdMessagesOpening(target, data)} ${opts.heldAction}${mentionNote}`
+    : `Held — ${newMessageCount} unread ${newMessageNoun} in ${target}. ${opts.heldAction}${mentionNote}`;
   const { window, cardLines } = fitHoldWindow(target, data, opening, style);
   const pushedText = holdPushedText(opening, cardLines, renderThreadWindow(window, style));
 

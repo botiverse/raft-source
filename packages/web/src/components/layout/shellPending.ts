@@ -28,3 +28,15 @@ export const ShellOfflineContext = createContext<ShellOffline | null>(null);
 export function useShellOffline(): ShellOffline | null {
   return useContext(ShellOfflineContext);
 }
+
+/**
+ * Display-only server row kept on the device while an online boot waits on
+ * `/auth/me` or `/servers` (PendingServerLayout). Distinct from offline mode so
+ * the top bar can show the server's name/avatar without displaying an Offline
+ * badge or mutating serverStore/authStore.
+ */
+export const ShellPreviewServerContext = createContext<Server | null>(null);
+
+export function useShellPreviewServer(): Server | null {
+  return useContext(ShellPreviewServerContext);
+}

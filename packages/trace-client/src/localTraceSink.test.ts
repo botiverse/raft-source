@@ -812,3 +812,69 @@ test("#308 RED PROOF: the pre-fix shared-glob prune destroys every rotating file
     await rm(machineDir, { recursive: true, force: true });
   }
 });
+
+test("#triage:#601 LocalRotatingTraceSink preserves phase, stderr_class, and scrubbed stderr_excerpt while dropping raw stderr", async () => {
+  const machineDir = await mkdtemp(path.join(os.tmpdir(), "slock-601-stderr-trace-"));
+  try {
+    const sink = new LocalRotatingTraceSink({ machineDir, maxFileBytes: 1024 * 1024, maxFiles: 4 });
+    const tracer = new BasicTracer({ sink });
+    const span = tracer.startSpan("daemon.runtime.turn", {
+      surface: "daemon",
+      attrs: {
+        outcome: "runtime-error",
+        phase: "session_init",
+        stderr_present: true,
+        stderr_lines_count: 2,
+        stderr_class: "AuthError",
+        stderr_reason: "auth_failed",
+        runtime_error_class: "AuthError",
+        runtime_error_class_source: "stderr",
+        credential_invalid_source: "stderr",
+      },
+    });
+    span.addEvent("runtime.error", {
+      phase: "session_init",
+      stderr: "raw unallowlisted stderr secret",
+      stderr_present: true,
+      stderr_lines_count: 2,
+      stderr_class: "AuthError",
+      stderr_reason: "auth_failed",
+      credential_invalid_source: "stderr",
+      stderr_excerpt: "Error: Not logged in at /Users/alice/.claude/settings.json Bearer sk-ant-secret1234567890",
+      stderr_excerpt_truncated: false,
+    });
+    span.addEvent("runtime.error.blank_stderr", {
+      stderr_excerpt: "   ",
+    });
+    span.end("error");
+
+    const files = await readdir(path.join(machineDir, "traces"));
+    assert.equal(files.length, 1);
+    const raw = await readFile(path.join(machineDir, "traces", files[0]), "utf8");
+    const record = JSON.parse(raw.trim());
+
+    assert.equal(record.attrs.phase, "session_init");
+    assert.equal(record.attrs.stderr_present, true);
+    assert.equal(record.attrs.stderr_lines_count, 2);
+    assert.equal(record.attrs.stderr_class, "AuthError");
+    assert.equal(record.attrs.stderr_reason, "auth_failed");
+    assert.equal(record.attrs.runtime_error_class_source, "stderr");
+    assert.equal(record.attrs.credential_invalid_source, "stderr");
+
+    const ev = record.events[0].attrs;
+    assert.equal(ev.phase, "session_init");
+    assert.equal(ev.stderr_class, "AuthError");
+    assert.equal(ev.stderr_reason, "auth_failed");
+    assert.equal(ev.credential_invalid_source, "stderr");
+    assert.equal(ev.stderr_excerpt_truncated, false);
+    assert.match(String(ev.stderr_excerpt), /Not logged in/);
+    assert.match(String(ev.stderr_excerpt), /\[REDACTED_PATH\]/);
+    assert.match(String(ev.stderr_excerpt), /Bearer \[REDACTED_TOKEN\]/);
+    assert.equal(raw.includes("raw unallowlisted stderr secret"), false);
+    assert.equal(raw.includes("alice"), false);
+    assert.equal(raw.includes("sk-ant-secret1234567890"), false);
+    assert.equal(Object.hasOwn(record.events[1].attrs ?? {}, "stderr_excerpt"), false, "whitespace-only stderr_excerpt is omitted");
+  } finally {
+    await rm(machineDir, { recursive: true, force: true });
+  }
+});

@@ -1,5 +1,4 @@
 import { useState } from "react";
-import { AGENT_USAGE_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import api from "../../src/api/client";
 import { MembersPage } from "../../src/features/members/MembersPage";
 import { useAgentStore } from "../../src/store/agentStore";
@@ -9,7 +8,7 @@ import { useMachineStore } from "../../src/store/machineStore";
 import { useServerStore } from "../../src/store/serverStore";
 import { AGENT_USAGE_FIXTURE_AGENTS, agentUsageFixtureResponse } from "./agentUsageFixture";
 
-// Members › Agents › Usage (agent_usage_v0) drawn with the real page on the
+// Members › Agents › Usage drawn with the real page on the
 // fixture: the fixture's three agents, one whose Computer sends no usage yet,
 // and one the server leaves out (not the viewer's to inspect). api.get answers
 // the usage read from agentUsageFixture.ts; "now" is 11:00 UTC today.
@@ -52,7 +51,7 @@ function prime() {
     throw new Error(`no fixture for ${url}`);
   }) as typeof api.get;
   api.post = (async (url: string) => {
-    if (url === "/feature-flags/evaluate") return { data: { evaluations: [{ key: AGENT_USAGE_FEATURE_FLAG_KEY, enabled: true }] } };
+    if (url === "/feature-flags/evaluate") return { data: { evaluations: [] } };
     throw new Error(`no fixture for ${url}`);
   }) as typeof api.post;
 }

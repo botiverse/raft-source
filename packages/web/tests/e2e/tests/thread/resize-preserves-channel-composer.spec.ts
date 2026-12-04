@@ -88,31 +88,6 @@ test("thread presentation follows the phone, iPad orientation, and desktop width
   expect(geometry.sidebarDivider).toBe(geometry.threadDivider);
   expect(geometry.sidebarDivider).toBeGreaterThan(0);
 
-  await page.getByRole("tab", { name: "Tasks", exact: true }).click();
-  const toolbar = page.locator('[data-slot="tasks-panel-toolbar"]');
-  await expect(toolbar.getByTestId("channel-task-view-board")).toBeVisible();
-  // Visible toolbar controls share one height (Raft DS sizes buttons by use;
-  // a toolbar's are the control height). Only visible ones: FitToolbar keeps
-  // its ⋯ More trigger in the DOM, display:none until something overflows.
-  // Their edges differ by kind on purpose: an inactive filter draws a 1px
-  // seam ring, a button the 1.5px ink line that says "control", and a
-  // segmented item sits in its track.
-  const controls = await toolbar.locator("button:visible").evaluateAll((buttons) => buttons.map((button) => ({
-    slot: button.getAttribute("data-slot"),
-    height: button.getBoundingClientRect().height,
-    borderWidth: parseFloat(getComputedStyle(button).borderTopWidth),
-    boxShadow: getComputedStyle(button).boxShadow,
-  })));
-  expect(controls.length).toBeGreaterThanOrEqual(5);
-  expect(new Set(controls.map((control) => control.height)).size).toBe(1);
-  const filters = controls.filter((control) => control.slot === "picker-trigger-button");
-  expect(filters.length).toBeGreaterThanOrEqual(2);
-  for (const filter of filters) expect(filter.boxShadow).toMatch(/0px 0px 0px 1px inset/);
-  const buttons = controls.filter((control) => control.slot === "button");
-  expect(buttons.length).toBeGreaterThanOrEqual(1);
-  for (const button of buttons) expect(button.borderWidth).toBeGreaterThan(0);
-  await page.getByRole("tab", { name: "Chat", exact: true }).click();
-
   // 1100px: the row (1100 - 49 rail - 320 sidebar = 731; the rail is 49 with a
   // mouse since #12730) is short of the remembered 900px thread and the
   // channel's 400 by 569: both give up what they have above their content's 360

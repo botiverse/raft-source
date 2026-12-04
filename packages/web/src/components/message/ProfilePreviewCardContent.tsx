@@ -6,7 +6,8 @@ import { AgentComputerOfflineStatusLink } from "../agent/AgentComputerOfflineSta
 import { formatRuntimeLabelWithStatus } from "../../utils/runtimeAvailabilityLabel";
 import { useRuntimeDeprecatedHere } from "../../hooks/useServerRuntimeCatalog";
 import { useIntl } from "react-intl";
-import { isExternalAgentRuntime, runtimeConfigModelValue } from "@botiverse/raft-shared";
+import { isExternalAgentRuntime } from "@botiverse/raft-shared";
+import { runtimeConfigModelValue } from "@botiverse/raft-shared/src/runtimeConfigEngine";
 import { useAgentDisplayState, useAgentStore } from "../../store/agentStore";
 import type { Agent } from "../../store/agentStore";
 import { useMachineStore } from "../../store/machineStore";
@@ -271,7 +272,7 @@ export default function ProfilePreviewCardContent({ mentionType, mentionId, fall
                 {/* Bots render no presence: the always-offline daemon signal does not apply to them. */}
                 {!profileAgent.managedByAppInstallId && (
                   <>
-                    <StatusDot activity={displayState?.activity ?? "offline"} external={displayState?.isExternal && !displayState.isOnline} size="sm" />
+                    <StatusDot activity={displayState?.activity ?? "offline"} runningWorkers={displayState?.runningWorkers} external={displayState?.isExternal && !displayState.isOnline} size="sm" />
                     {(displayState.blocked === "computer_offline" || displayState.blocked === "computer_too_old") && !hideAgentServerFacts ? (
                       <AgentComputerOfflineStatusLink agentId={profileAgent.id} className="min-w-0 max-w-fit truncate text-callout" testId={displayState.blocked === "computer_offline" ? "mention-card-computer-offline" : "mention-card-computer-too-old"}>
                         {renderedActivityText}

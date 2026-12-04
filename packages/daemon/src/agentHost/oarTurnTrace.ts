@@ -11,16 +11,18 @@
 // old one's open span is ended when that launch is released.
 
 import type { Event } from "@botiverse/oar";
-import type { ActiveSpan, TraceContext, TraceStatus, Tracer } from "@botiverse/raft-shared";
+import type { ActiveSpan, AgentMessage, TraceContext, TraceStatus, Tracer } from "@botiverse/raft-shared";
 import { getActiveTraceContext } from "@botiverse/raft-trace-client";
 import type { ParsedEvent } from "../drivers/index";
 import {
   addTurnSpanEvent,
   createRuntimeTraceCounters,
   noteRaftMessageSendAttempt,
+  noteDeliveredConversations,
   noteRaftMessageSendOutcome,
   noteRuntimeTraceCounter,
   runtimeTraceCounterAttrs,
+  type RaftMessageSendOutcome,
   type RuntimeTraceCounters,
   type TurnSpanEventLimits,
 } from "../runtimeCommunicationTrace";
@@ -34,6 +36,8 @@ export interface OarTurnStart {
   reason: string;
   /** The messages or trigger of the turn (`messagesTraceAttrs`, the trigger attrs). */
   attrs: Record<string, unknown>;
+  /** The messages that started the turn, when it was delivered messages: its sends into their conversations are counted. */
+  messages?: readonly AgentMessage[];
 }
 
 /** One `ParsedEvent` an OAR event's activity stands for, as the legacy driver would have reported it. */
@@ -72,7 +76,7 @@ export function isOarModelWork(kinds: readonly OarTraceCounterKind[]): boolean {
   return kinds.some((each) => MODEL_WORK_KINDS.has(each.kind));
 }
 
-type OarTokenTotals = NonNullable<Extract<Event, { kind: "usage" }>["usage"]["tokens"]>;
+export type OarTokenTotals = NonNullable<Extract<Event, { kind: "usage" }>["usage"]["tokens"]>;
 
 /** OAR's totals in the accumulator's split: OAR's `input` includes the cached parts, Raft's is uncached input only. */
 function tokenCounts(tokens: OarTokenTotals): TurnTokenCounts {
@@ -126,6 +130,8 @@ export function refusalEventAttrs(reason: string | null | undefined): Record<str
 export class OarTurnTrace {
   /** What the open turn did; `runtimeTraceCounterAttrs` reads it. */
   runtimeTraceCounters: RuntimeTraceCounters = createRuntimeTraceCounters();
+  /** Whether a turn is active, tracked even when tracing is disabled so ActivityTurnSummary keeps per-turn token counts. */
+  private turnOpen = false;
   private span: ActiveSpan | null = null;
   /** The last turn's span once it ended, until the next opens: records of that turn's end join its trace. */
   private endedContext: TraceContext | null = null;
@@ -151,6 +157,8 @@ export class OarTurnTrace {
     limits?: TurnSpanEventLimits;
     /** OAR_TURN_EXIT_WAIT_MS by default (tests change it). */
     exitWaitMs?: number;
+    /** Extra attributes computed when a turn span closes (e.g. drained passive AX render counts). */
+    extraEndAttrs?: () => Record<string, unknown>;
   }) {}
 
   /**
@@ -162,29 +170,33 @@ export class OarTurnTrace {
     return this.span?.context ?? this.endedContext;
   }
 
-  /** A turn's span is open and its turn has not ended. */
+  /** A turn is open and has not ended. */
   get open(): boolean {
-    return this.span !== null && this.pendingEnd === null;
+    return this.turnOpen && this.pendingEnd === null;
   }
 
-  /** A turn runs on the open span: its turn neither ended nor waits for the exit that cut it. */
+  /** A turn runs on the open trace: its turn neither ended nor waits for the exit that cut it. */
   get turnRunning(): boolean {
     return this.open && !this.awaitingExit;
   }
 
   /**
-   * Opens the turn's span. One already open stays the turn's (as the legacy
-   * host's `startRuntimeTrace`), unless its turn already ended and it only
-   * waited for an exit that did not come: that turn was interrupted (a new
-   * turn, prompted or the runtime's own, shows the runtime is still there).
+   * Opens the turn's trace (and span, when a tracer is attached). One already
+   * open stays the turn's (as the legacy host's `startRuntimeTrace`), unless
+   * its turn already ended and it only waited for an exit that did not come:
+   * that turn was interrupted (a new turn, prompted or the runtime's own,
+   * shows the runtime is still there).
    */
   start(tracer: Tracer | undefined, spanAttrs: Record<string, unknown>, start: OarTurnStart, requestId: string | null): void {
     this.flushEnd();
-    if (this.span && this.awaitingExit) this.endInterrupted("next_turn");
-    if (this.span || !tracer) return;
+    if (this.turnOpen && this.awaitingExit) this.endInterrupted("next_turn");
+    if (this.turnOpen) return;
+    this.turnOpen = true;
     this.runtimeTraceCounters = createRuntimeTraceCounters();
+    noteDeliveredConversations(this.runtimeTraceCounters, start.messages);
     this.requestId = requestId;
     this.endedContext = null;
+    if (!tracer) return;
     this.span = tracer.startSpan("daemon.runtime.turn", {
       parent: getActiveTraceContext(),
       surface: "daemon",
@@ -202,7 +214,7 @@ export class OarTurnTrace {
   /** One root event of the session, counted as the `ParsedEvent`s it stands for (or as an event only), and added to the span. */
   note(event: Event, kinds: readonly OarTraceCounterKind[]): void {
     if (this.pendingEnd && event.seq !== this.pendingEnd.seq) this.flushEnd();
-    if (!this.span) return;
+    if (!this.turnOpen || this.awaitingExit) return;
     const counters = this.runtimeTraceCounters;
     if (kinds.length === 0) noteRuntimeTraceCounter(counters, event);
     for (const each of kinds) {
@@ -217,20 +229,20 @@ export class OarTurnTrace {
     if (!tokens) return;
     const before = this.sessionTokens;
     this.sessionTokens = tokenCounts(tokens);
-    if (this.span && !this.options.tokensFromTelemetry) noteTurnSessionTokenTotals(this.runtimeTraceCounters.tokens, before, this.sessionTokens);
+    if (this.turnOpen && !this.awaitingExit && !this.options.tokensFromTelemetry) noteTurnSessionTokenTotals(this.runtimeTraceCounters.tokens, before, this.sessionTokens);
   }
 
   /** A runtime telemetry event (codex), as the legacy host adds it: an event of the span, counted, and its tokens. */
   noteTelemetry(event: Extract<ParsedEvent, { kind: "telemetry" }>, attrs: Record<string, unknown>): void {
-    if (!this.span) return;
+    if (!this.turnOpen) return;
     this.event(`runtime.telemetry.${event.name}`, attrs);
     noteRuntimeTraceCounter(this.runtimeTraceCounters, event);
     if (this.options.tokensFromTelemetry) noteTurnTokenUsage(this.runtimeTraceCounters.tokens, event);
   }
 
   /** What the Server said about a message send through the agent's proxy. */
-  noteSendOutcome(state: "sent" | "held"): void {
-    if (this.span) noteRaftMessageSendOutcome(this.runtimeTraceCounters, state);
+  noteSendOutcome(outcome: RaftMessageSendOutcome): void {
+    if (this.turnOpen) noteRaftMessageSendOutcome(this.runtimeTraceCounters, outcome);
   }
 
   /** The turn ended cut short by the process's end: the exit ends the span (`end`), else the release does. */
@@ -264,7 +276,7 @@ export class OarTurnTrace {
    * record, the next turn's start, or the next tick, whichever comes first.
    */
   endAtTurnEnd(status: TraceStatus, attrs: { outcome: RuntimeTurnTraceOutcome } & Record<string, unknown>, seq: number): void {
-    if (!this.span || this.pendingEnd) return;
+    if (!this.turnOpen || this.pendingEnd) return;
     this.pendingEnd = { status, attrs, seq };
     setImmediate(() => this.flushEnd());
   }
@@ -281,20 +293,29 @@ export class OarTurnTrace {
     this.end(pending.status, pending.attrs);
   }
 
-  /** Ends the open span once, with its outcome and the turn's counters; a turn that already ended keeps its own outcome. */
+  /** Ends the open turn trace once, with its outcome and the turn's counters; a turn that already ended keeps its own outcome. */
   end(status: TraceStatus, attrs: { outcome: RuntimeTurnTraceOutcome } & Record<string, unknown>): void {
     if (this.pendingEnd) {
       this.flushEnd();
       return;
     }
+    if (!this.turnOpen) return;
+    this.turnOpen = false;
     const span = this.span;
-    if (!span) return;
     this.span = null;
-    this.endedContext = span.context;
+    this.endedContext = span?.context ?? null;
     this.awaitingExit = false;
     if (this.exitWait) clearTimeout(this.exitWait);
     this.exitWait = null;
     this.requestId = null;
-    span.end(status, { attrs: { ...attrs, ...runtimeTraceCounterAttrs(this) } });
+    if (span) {
+      let extra: Record<string, unknown> = {};
+      try {
+        extra = this.options.extraEndAttrs?.() ?? {};
+      } catch {
+        // Extra turn-end attributes must never prevent the turn span from ending.
+      }
+      span.end(status, { attrs: { ...attrs, ...runtimeTraceCounterAttrs(this), ...extra } });
+    }
   }
 }

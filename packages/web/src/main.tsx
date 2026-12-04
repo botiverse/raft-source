@@ -17,27 +17,22 @@ import { NewWebVersionBanner } from "./components/errors/NewWebVersionBanner";
 import "./buildIdentity";
 import { trackVisualViewport } from "./utils/visualViewport";
 import { installViewSwitchTracking } from "./observability/viewSwitchSpan";
+import { installMachineInfo } from "./observability/machineInfo";
+import { startWebJank } from "./observability/webJank";
+import { startWebMemory } from "./observability/webMemory";
 import { startWebVitals } from "./observability/webVitals";
 import { captureLandingPage } from "./analytics/publicVisits";
 import { rememberSignupCampaign } from "./analytics/signupCampaign";
 import { captureMessageLinkLanding } from "./utils/messageLinkLanding";
+import { captureMessageNotFoundBoot, noteServerSwitch } from "./utils/messageNotFoundTrace";
 import { applyBootServerTheme } from "./theme/serverTheme";
-import { isBootTimingReported, markBootMilestone, startBootTiming } from "./boot/bootTiming";
-import { armFirstScreenGate, openFirstScreenGate } from "./boot/deferredUi";
-import { fetchDeferredUiAfterFirstScreen } from "./boot/deferredUiStart";
-import { openServerFromDevice } from "./boot/openServerFromDevice";
-import { preloadComputersRackForRoute } from "./features/computer/computersRackChunk";
-import { preloadLandingPageForLocation, preloadSignInPageEarly } from "./pages/landingPages";
-import { onStoredSessionRejected } from "./utils/authSessionPolicy";
-import { preloadThreadPanelForLocation } from "./features/thread/threadPanelChunk";
-import { openArtifactFromDevice, shortenArtifactAddress, startArtifactPermalink } from "./boot/openArtifactFromDevice";
-import { flushLocalTables, hydrateLocalTables } from "./store/localTables/persistence";
-import { localTableSession, startMeWriter } from "./store/localTables/storeWriters";
+import { startFirstScreen, startSessionBoot } from "./boot/appBoot";
+import { startBootTiming } from "./boot/bootTiming";
+import { shortenArtifactAddress } from "./boot/openArtifactFromDevice";
+import { flushLocalTables } from "./store/localTables/persistence";
 import { startOfflineSession } from "./store/offlineSession";
-import { refreshExpiredTokenAtBoot, useAuthStore } from "./store/authStore";
-import { requestServerListEarly } from "./store/serverStore";
-import { bootRequestsServerListEarly, isAuthHandoffPage } from "./boot/serverFrame";
-import { followSignedInUser } from "./store/signedInUser";
+import { useAuthStore } from "./store/authStore";
+import { useServerStore } from "./store/serverStore";
 
 // Local dev tools must be installed before React's first render. Gate the render
 // on them rather than using top-level await: any TLA in the module graph makes
@@ -89,68 +84,30 @@ captureLandingPage();
 // The same URL's campaign values, kept for the sign-up request (account_created).
 rememberSignupCampaign();
 captureMessageLinkLanding();
+// slock.message_not_found: how this page got to its address, and later server switches (a replayed `?msg=`).
+captureMessageNotFoundBoot();
+useServerStore.subscribe((state, previous) => {
+  if (previous.current && state.current?.id !== previous.current.id) noteServerSwitch();
+});
 // The server this page opens shows its own theme from the first frame.
 applyBootServerTheme(window.location.pathname);
 // slock.web.boot_timing: what this load opens; milestones report as they come.
 startBootTiming();
 // slock.web.vitals: real-user LCP/CLS/INP and long tasks, emitted on visibilitychange->hidden / pagehide.
 startWebVitals();
-// The messages store reads replies for whoever the auth store has signed in,
-// from before the first request (store/signedInUser.ts).
-followSignedInUser();
-// The local tables (store/localTables): the stored session's are put back from
-// the device, and the person's own row follows the auth store from now on.
-const localTablesHydrated = hydrateLocalTables(localTableSession());
-// A server link opens its server from them, before GET /servers answers.
-void openServerFromDevice(window.location, localTablesHydrated);
-// A page that opens on Computers (the native WebView's) starts the rack's code
-// now, alongside the first requests, not once the page has rendered.
-preloadComputersRackForRoute(window.location.pathname);
-// A link to a landing page (sign-in setup, an invite, a reset email...) starts that page's code now too.
-preloadLandingPageForLocation(window.location);
-// No stored session, or `/auth/me` turns it down: the sign-in page's code too
-// (not on a Public Server page, whose Sign in starts it; a signed-in boot never downloads it).
-// Not waited for: it races the locale and styles the first render waits for;
-// still on its way then, the page draws its frame until it lands (SignInPageFrame.tsx).
-preloadSignInPageEarly(window.location, !!useAuthStore.getState().accessToken);
-// Only the boot's restore: a later /auth/me 401 (a recovery check) is usually refreshed away.
-onStoredSessionRejected(() => {
-  onStoredSessionRejected(() => {});
-  if (!useAuthStore.getState().user) preloadSignInPageEarly(window.location, false);
-});
-// So does an address with a thread open: the thread panel is deferred (features/thread/threadPanelChunk.ts).
-preloadThreadPanelForLocation(window.location);
-// An expired access token held every early request until refresh, /auth/me
-// and the server list had run one after another (+1.7 s median for a third of
-// boots). Refresh now, then send them alongside /auth/me: a canonical Artifact
-// link's `open` too, and the list its page enters the server from.
-if (!isAuthHandoffPage(window.location)) void refreshExpiredTokenAtBoot().then((refreshed) => {
-  if (!refreshed) return;
-  void openServerFromDevice(window.location, localTablesHydrated);
-  const openedArtifact = openArtifactFromDevice(window.location);
-  if (bootRequestsServerListEarly(window.location) || openedArtifact) requestServerListEarly();
-});
-// A canonical Artifact link starts its page, and its one call (`open`) with the stored token, alongside /auth/me.
-startArtifactPermalink(window.location);
-startMeWriter(useAuthStore.subscribe);
+// slock.web.jank: slow-frame (>=200ms) LoAF attribution, token-bucket rate-limited.
+startWebJank();
+// slock.web.memory: Chromium JS heap, DOM size and rendered messages ~60 s after load, then every 10 min.
+// Not started in Raft Desktop's entry: desktop.memory already samples that page.
+startWebMemory();
+// The session and the first requests (boot/appBoot, shared with Raft Desktop's entry).
+const localTablesHydrated = startSessionBoot(window.location);
 // Opened offline: once /auth/me fails unreachable and the tables are back, the
 // last session's workspace from them, marked Offline (store/offlineSession).
 startOfflineSession(useAuthStore.subscribe, useAuthStore.getState, localTablesHydrated);
 window.addEventListener("pagehide", flushLocalTables);
-// First-screen-optional requests wait for the content milestone; a load that
-// shows no conversation lets them go after this.
-const FIRST_SCREEN_GATE_FALLBACK_MS = 4_000;
-armFirstScreenGate();
-// Its content milestone: the first conversation's first page is in. Then the
-// UI kept out of the first download is fetched (boot/deferredUi); a load that
-// shows no conversation fetches it after a while anyway.
-// A load reported earlier (a landing that isn't a conversation reports at
-// its frame, a hidden tab when hidden) still opens the first-screen gate when
-// a conversation's first page comes in.
-fetchDeferredUiAfterFirstScreen(() => {
-  if (!isBootTimingReported()) markBootMilestone("content");
-});
-setTimeout(openFirstScreenGate, FIRST_SCREEN_GATE_FALLBACK_MS);
+// What the first screen does not need waits for it (boot/appBoot).
+startFirstScreen();
 
 // A host injection that is present but invalid is a failed offline start: show the
 // root error screen instead of running as an ordinary page. The host's own
@@ -163,6 +120,8 @@ function OfflineBundleStartGate() {
 installGlobalClientErrorReporters();
 // Back and Forward start a `web.view.switch` span (observability/viewSwitchSpan.ts).
 installViewSwitchTracking();
+// Coarse machine facts on those spans and on slock.web.jank (observability/machineInfo.ts).
+installMachineInfo();
 
 const renderRoot = () => ReactDOM.createRoot(document.getElementById("root")!).render(
   <StrictMode>

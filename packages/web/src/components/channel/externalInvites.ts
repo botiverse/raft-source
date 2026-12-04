@@ -1,21 +1,18 @@
-import { EXTERNAL_CHANNELS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import type { IntlShape } from "react-intl";
 import api from "../../api/client";
 import { useServerPermissions } from "../../hooks/useServerPermissions";
-import type { MessageId } from "../../i18n/messages";
-import { apiErrorCode, apiErrorStatus } from "../externalInvite/externalInviteAccept";
+import { refusalSentenceOf } from "../../utils/apiErrorResponse";
+import { apiErrorCode, apiErrorStatus, listedCodeOf } from "../externalInvite/externalInviteAccept";
 import type { ConnectableServer, ServerConnectOutcome } from "../externalInvite/externalInviteAccept";
 import type { Channel } from "../../store/channelStore";
-import { useServerFeatureFlag } from "../../store/serverFeatureFlags";
 import { useServerStore } from "../../store/serverStore";
 
 /**
  * External channel invites, the host side (#wg-rbac:#16, P2b-1): a host
  * Server owner or admin invites people outside the Server to a channel by
  * email (POST /channels/:id/external-invites[/preview]) and manages the open
- * invites (GET, resend, DELETE). Every route answers 404 while
- * external_channels_v1 is off for the host Server, so the web reads the same
- * flag before it shows any of it.
+ * invites (GET, resend, DELETE).
  */
 
 /** The server's EXTERNAL_INVITE_MAX_ENTRIES: raw entries per send, duplicates included. */
@@ -41,10 +38,18 @@ export interface ExternalInvitePreview {
    */
   alreadyInChannelMembers?: string[];
   /**
-   * Guests of another channel of the host Server, who can't be invited; the
-   * channel is named only when the viewer can see it. Absent from an older server.
+   * Guests of another channel of the host Server: sent an invite like `valid`
+   * (a send invites them), but they can join only by connecting or creating a
+   * server, never as a second Guest. The channel is named only when the
+   * viewer can see it. Absent from an older server.
    */
   guestsElsewhere?: Array<{ email: string; channelName: string | null }>;
+  /**
+   * The viewer's own address, typed among the others: the send skips it
+   * (Warden's server change, #wg-rbac:#125). Absent from an older server: the
+   * review still finds it by the signed-in address.
+   */
+  self?: string[];
   /**
    * How many people the channel can still be invited, before these: its 30
    * slots less the host, its Guests and connected servers, and its open
@@ -57,7 +62,8 @@ export interface SendExternalInvitesResult {
   sent: Array<{ id: string; email: string; expiresAt: string }>;
   /** The host Server's members the send added to the channel. Absent from an older server. */
   added?: string[];
-  skipped: Omit<ExternalInvitePreview, "valid" | "slotsLeft">;
+  /** Not invited as outsiders (`guestsElsewhere` were: they are in `sent`). */
+  skipped: Omit<ExternalInvitePreview, "valid" | "guestsElsewhere" | "slotsLeft">;
   /** "Your servers" chosen with it: where each stands (connected, connecting, or refused and why). */
   servers?: ServerConnectOutcome[];
   /** Connecting the servers failed as a whole (after the invites were sent): each is refused, and the dialog says so. */
@@ -123,17 +129,15 @@ export function isExternallyInvitableChannel(
 
 /**
  * Whether the viewer may invite people outside the Server to this channel and
- * manage its invites: external_channels_v1 is on for the host Server (the
- * current one), the viewer is its owner or admin (channel admins are not),
- * and the channel is an invitable one. The server checks the same.
+ * manage its invites: the viewer is an owner or admin of the host Server (the
+ * current one; channel admins are not), and the channel is an invitable one. The server checks the same.
  */
 export function useExternalInviteAccess(
   channel: InvitableChannelFields | null | undefined,
 ): boolean {
-  const enabled = useServerFeatureFlag(EXTERNAL_CHANNELS_FEATURE_FLAG_KEY).enabled;
   const { isAdminOrOwner } = useServerPermissions();
   const currentServerId = useServerStore((s) => s.current?.id ?? null);
-  return enabled && isAdminOrOwner && isExternallyInvitableChannel(channel, currentServerId);
+  return isAdminOrOwner && isExternallyInvitableChannel(channel, currentServerId);
 }
 
 /**
@@ -142,10 +146,9 @@ export function useExternalInviteAccess(
  * about to be created in the current Server.
  */
 export function useExternalChannelCreateAccess(): boolean {
-  const enabled = useServerFeatureFlag(EXTERNAL_CHANNELS_FEATURE_FLAG_KEY).enabled;
   const { isAdminOrOwner } = useServerPermissions();
   const currentServerId = useServerStore((s) => s.current?.id ?? null);
-  return enabled && isAdminOrOwner && currentServerId !== null;
+  return isAdminOrOwner && currentServerId !== null;
 }
 
 /**
@@ -188,21 +191,12 @@ export function useExternalChannelAvailability(enabled: boolean): ExternalChanne
 
 /**
  * Whether the viewer may see and withdraw the channel's open invites: a host
- * owner or admin of an invitable channel, with external_channels_v1 on, or,
- * with it off, while the channel is still external (`hasExternalRelation`),
- * so turning the flag off never strands an invite (plan §2a; the server lists
- * and revokes without the flag). Inviting and resending need the flag
- * (useExternalInviteAccess).
+ * owner or admin of an invitable channel (as useExternalInviteAccess).
  */
 export function useExternalInviteManagement(
   channel: (InvitableChannelFields & Pick<Channel, "hasExternalRelation">) | null | undefined,
 ): boolean {
-  const enabled = useServerFeatureFlag(EXTERNAL_CHANNELS_FEATURE_FLAG_KEY).enabled;
-  const { isAdminOrOwner } = useServerPermissions();
-  const currentServerId = useServerStore((s) => s.current?.id ?? null);
-  return (enabled || channel?.hasExternalRelation === true)
-    && isAdminOrOwner
-    && isExternallyInvitableChannel(channel, currentServerId);
+  return useExternalInviteAccess(channel);
 }
 
 /**
@@ -407,38 +401,20 @@ export function externalInviteDaysLeft(expiresAt: string, nowMs: number): number
   return Math.max(1, Math.ceil(msLeft / (24 * 60 * 60 * 1000)));
 }
 
-type ApiError = { response?: { status?: number; data?: { code?: unknown } } };
 
-/** The server's error code, if the request failed with one. */
+/** The server's error code, if the request failed with one (product events name it, EXTERNAL_INVITE_SEND_ERROR_CODES; free_external_limit offers Upgrade). */
 export function externalInviteErrorCode(err: unknown): string | null {
-  const code = (err as ApiError | null)?.response?.data?.code;
-  return typeof code === "string" ? code : null;
+  return listedCodeOf(err);
 }
 
-/** The refusal codes the dialog has a sentence for; product events name the same ones (EXTERNAL_INVITE_SEND_ERROR_CODES). */
-export const ERROR_MESSAGE_IDS: Record<string, MessageId> = {
-  daily_cap: "channel.externalInvite.error.dailyCap",
-  free_external_limit: "channel.externalInvite.error.freeLimit",
-  channel_full: "channel.externalInvite.error.channelFull",
-  external_members_keep_private: "channel.externalInvite.error.keepPrivate",
-  channel_membership_required: "channel.externalInvite.error.membershipRequired",
-  make_private_required: "channel.externalInvite.error.makePrivateRequired",
-  channel_archived: "channel.externalInvite.error.archived",
-  channel_not_invitable: "channel.externalInvite.error.notInvitable",
-  forbidden: "channel.externalInvite.error.forbidden",
-  connecting: "channel.externalInvite.error.connecting",
-  invite_not_pending: "channel.externalInvite.error.notPending",
-  invalid_input: "channel.externalInvite.error.invalidInput",
-  not_found: "channel.externalInvite.error.notFound",
-};
-
-/** The friendly message for a failed external-invite request: by the server's code, else by status. */
-export function externalInviteErrorMessageId(err: unknown): MessageId {
-  const code = externalInviteErrorCode(err);
-  if (code && ERROR_MESSAGE_IDS[code]) return ERROR_MESSAGE_IDS[code];
-  const status = (err as ApiError | null)?.response?.status;
-  if (status === 429) return "channel.externalInvite.error.dailyCap";
-  if (status === 404) return "channel.externalInvite.error.notFound";
-  if (status === 403) return "channel.externalInvite.error.forbidden";
-  return "channel.externalInvite.error.generic";
+/**
+ * A failed external-invite request as a person reads it: the server's
+ * sentence (its codes only picked wording, #wg-ax:#13 P3), else a short local
+ * line. refusal-ok: by status only, 429 is "too many tries", the rest "it
+ * didn't work".
+ */
+export function externalInviteErrorText(err: unknown, formatMessage: IntlShape["formatMessage"]): string {
+  const sentence = refusalSentenceOf(err);
+  if (sentence) return sentence;
+  return formatMessage({ id: apiErrorStatus(err) === 429 ? "externalInvite.error.tooManyAttempts" : "channel.externalInvite.error.generic" });
 }

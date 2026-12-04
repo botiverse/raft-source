@@ -1,3 +1,4 @@
+import { conversationWorkerStateRouter } from "./routes/conversationWorkerState";
 import { appSumoHandlers } from "./routes/appSumo";
 import { ssoRouter } from "./routes/sso";
 import {
@@ -8,12 +9,12 @@ import {
   runtimeAuthConnectProviderBodyErrorHandler,
   runtimeAuthConnectProviderBodyParser,
 } from "./routes/runtimeAuthRoutes";
-import express, { type Express, type Request, type RequestHandler } from "express";
+import express, { type Express, type NextFunction, type Request, type RequestHandler, type Response } from "express";
 import helmet from "helmet";
-import cors from "cors";
+import cors, { type CorsOptions } from "cors";
 import { AGENT_CONTEXT_VIEW_RESULT_ROUTE, INBOX_BACKEND_HEADER, aiTrainingCrawlerRobotsLines } from "@botiverse/raft-shared";
 import { sharedRateLimit } from "./services/sharedRateLimitStore";
-import rateLimit, { ipKeyGenerator, type Store } from "express-rate-limit";
+import rateLimit, { ipKeyGenerator, MemoryStore, type ClientRateLimitInfo, type Store } from "express-rate-limit";
 import { channelRouter } from "./routes/channels";
 import { syncRouter } from "./routes/sync";
 import { publicServerRouter } from "./routes/publicServer";
@@ -28,7 +29,7 @@ import {
   publicVisitsRouter,
 } from "./routes/publicVisits";
 import { countIngest } from "./services/productEventIngest";
-import { SYNC_HORIZON_HEADER, SYNC_HORIZON_RESET_HEADER } from "./services/syncHorizon";
+import { SYNC_HORIZON_HEADER, SYNC_HORIZON_RESET_HEADER, SYNC_SEQ_HEADER } from "./services/syncHorizon";
 import { getPublicContentBaseUrl } from "./services/storageService";
 import { STALE_RESPONSE_HEADER } from "./routes/rwStaleRead";
 import { isLinkCardReadRequest, LINK_CARD_READ_PATH, linkCardReadBodyErrorHandler, linkCardReadBodyParser, messageRouter, messageV2Router } from "./routes/messages";
@@ -94,12 +95,18 @@ import { notificationRouter } from "./routes/notifications";
 import { notificationLevelsRouter } from "./routes/notificationLevels";
 import { meRouter } from "./routes/me";
 import { mySessionsRouter } from "./routes/mySessions";
-import { myDataExportsRouter } from "./routes/dataExports";
+import { myDataExportsMount } from "./routes/dataExports";
 import { runWithSessionClient } from "./services/sessionClient";
 import { announcementRouter } from "./routes/announcements";
 import { integrationInviteRouter, integrationLogoPublicRouter, integrationRouter } from "./routes/integrations";
-import { appInstallationRouter } from "./routes/appInstallations";
+import {
+  appInstallationRouter,
+  hasAppInstallationBearerToken,
+  isAppInstallationReadRateLimitedRoute,
+  setAppInstallationReadRateLimitCheck,
+} from "./routes/appInstallations";
 import { actionsRouter, PRODUCT_FEEDBACK_LIMITER, QUESTION_ANSWER_LIMITER, QUESTION_ANSWER_RATE_LIMIT_PER_HOUR } from "./routes/actions";
+import { voiceDictationRouter } from "./routes/voiceDictation";
 import { ACTOR_RESOLVE_PATH, actorResolveBodyErrorHandler, actorResolveBodyParser, actorRouter } from "./routes/actors";
 import { productEventsRouter } from "./routes/productEvents";
 import { managedMcpOAuthCallbackRouter, managedMcpRouter } from "./routes/managedMcp";
@@ -113,20 +120,33 @@ import { desktopDownloadRouter } from "./routes/desktopDownload";
 import { mobileAppEmailUnsubscribeRouter } from "./routes/mobileAppEmailUnsubscribe";
 import { featureFlagsRouter } from "./routes/featureFlags";
 import { readMutationRouter } from "./routes/readMutations";
-import { oauthIdentityTokenRateLimitKey, oauthRouter, oidcDiscoveryHandler, oidcScopedMountGuard } from "./routes/oauth";
+import {
+  hasOAuthClientCredentials,
+  isOAuthAccountLoginStatusRateLimitedRoute,
+  isOAuthInstallationClientRateLimitedRoute,
+  oauthIdentityTokenRateLimitKey,
+  oauthRouter,
+  oidcDiscoveryHandler,
+  oidcScopedMountGuard,
+  setOAuthInstallationClientRateLimitCheck,
+  setOAuthLookupBatchRateLimitCharge,
+} from "./routes/oauth";
 import { messageTranslationBatchHandler } from "./routes/messageTranslations";
 import { otlpRelayHandler } from "./routes/otlpRelay";
+import { requestedPath, unknownRouteBody } from "./lib/unknownRoute";
 import {
   createSlackBridgeRouteHandlers,
   type SlackBridgeRouteDependencies,
 } from "./routes/slackBridge";
 import { requireAuth, requireVerified, requireServer, requireMachineAuth, requireFlexAuth, requireServerForFlex } from "./middleware/auth";
+import { serverFromChannelResource, serverFromMessageResource } from "./middleware/serverFromResource";
 import { authFromRegistry } from "./middleware/authFromRegistry";
 import { agentContextViewForwardHandler, agentContextViewResultHandler } from "./routes/agentContextViewResult";
 import { AGENT_CONTEXT_VIEW_FORWARD_ROUTE } from "./services/agentContextViewRelay";
 import { createAgentContextViewRelay } from "./services/agentContextViewService";
 import { perfAttributionMiddleware } from "./middleware/perfAttribution";
-import { requestObservabilityMiddleware, TRACE_ID_RESPONSE_HEADER } from "./middleware/requestObservability";
+import { refuseNulCharacterInAgentApiBody, refuseNulCharacterInBody } from "./middleware/nulCharacterRefusal";
+import { requestObservabilityMiddleware, setRequestTraceRateLimiter, TRACE_ID_RESPONSE_HEADER } from "./middleware/requestObservability";
 import {
   forwardAdmissionTraceMiddleware,
   markForwardAdmissionStage,
@@ -136,15 +156,66 @@ import { raftdevActivityMiddleware } from "./middleware/raftdevActivity";
 import { inboxRouteBackpressureMiddleware } from "./middleware/inboxRouteBackpressure";
 import { AGENT_BOOTSTRAP_SURFACE_ENABLED_ENV, isAgentBootstrapSurfaceEnabled } from "./services/agentCredentialService";
 import { getWebCorsOriginOption, getWebCorsOrigins } from "./config/appUrl";
+import { isPrivacyModeOn } from "./config/privacyMode";
 import { globalJsonServerErrorHandler } from "./routes/errorResponse";
 import { readBuildIdentityStatus } from "./version";
 import { clientIpForRateLimit } from "./lib/clientIpForRateLimit";
 import { receiveAntiprotonApprovalHint } from "./routes/antiprotonApprovals";
+import { responseCompression } from "./middleware/responseCompression";
 
 
 export const CORS_PREFLIGHT_MAX_AGE_SECONDS = 7200;
+
+// The CORS answer of the whole API, the Socket.IO endpoint's too
+// (setupSocket). Preflights: cors() answers every one itself, ahead of any
+// route, auth or parser. The answer must equal the CloudFront edge function
+// api-raft-build-cors-preflight's (the deploy check
+// scripts/deploy/aws-cors-preflight-parity.mjs holds the two equal): the
+// Global Accelerator ingress has no edge, so there the server's is the only
+// answer (routes/corsPreflight.api.test.ts runs the check's cases on every
+// path family).
+//
+// The web app calls the API cross-origin with an Authorization header, so
+// every request needs a preflight. Without Access-Control-Max-Age Chrome
+// caches each one for 5s (per URL + method + headers): on prod a channel
+// switch sent 13 OPTIONS round trips ahead of its GETs. 7200s is Chrome's cap.
+// A cross-origin script reads only the safelisted response headers unless
+// they are exposed: the web client reads the sync horizon of /messages/sync,
+// and X-Raft-Stale / Retry-After of the unread and Activity reads to say
+// they may be out of date and to pace its retries (routes/rwStaleRead.ts),
+// X-Trace-Id to show a reportable id on errors (#proj-o11y:#18), and
+// X-Raft-Inbox-Backend of the Activity read for its drift check (#244),
+// and X-Amz-Cf-Pop (set by CloudFront) so web.http.client can say which
+// edge location answered.
+export function webCorsOptions(): CorsOptions {
+  return {
+    origin: getWebCorsOriginOption(),
+    credentials: true,
+    maxAge: CORS_PREFLIGHT_MAX_AGE_SECONDS,
+    exposedHeaders: [SYNC_HORIZON_HEADER, SYNC_HORIZON_RESET_HEADER, SYNC_SEQ_HEADER, STALE_RESPONSE_HEADER, "Retry-After", TRACE_ID_RESPONSE_HEADER, INBOX_BACKEND_HEADER, "X-Amz-Cf-Pop"],
+  };
+}
+
 export function rateLimitUserOrIpKey(req: Pick<Request, "ip" | "userId"> & { headers?: Request["headers"] }): string {
   return req.userId || ipKeyGenerator(clientIpForRateLimit(req));
+}
+
+/**
+ * The upload limiter's key: one budget per uploader, so many agents on one
+ * Computer (or many people behind one address) don't share 10 a minute. An
+ * agent upload is `/internal/agent/:id/upload` under machine auth: the agent is
+ * the path's id, scoped to the authenticated machine so another machine can't
+ * spend its budget (requireAgentScope then refuses an id that isn't the
+ * machine's, before the upload is read). The address only when unauthenticated.
+ */
+export function rateLimitUploadKey(
+  req: Pick<Request, "ip" | "machineId" | "userId" | "actingAgentId"> & { headers?: Request["headers"]; params?: Request["params"] },
+): string {
+  if (req.actingAgentId) return `upload:agent:${req.actingAgentId}`;
+  const pathAgentId = req.params?.id;
+  if (req.machineId && typeof pathAgentId === "string" && pathAgentId) return `upload:agent:${req.machineId}:${pathAgentId.slice(0, 64)}`;
+  if (req.userId) return `upload:user:${req.userId}`;
+  return ipKeyGenerator(clientIpForRateLimit(req));
 }
 
 export function rateLimitUserMachineOrIpKey(req: Pick<Request, "ip" | "machineId" | "userId"> & { headers?: Request["headers"] }): string {
@@ -214,8 +285,10 @@ export function shouldSkipAuthRateLimit(input: {
   path: string;
   /** The OAuth identity endpoints' per-token limit counted this request (oauthIdentityTokenLimiter). */
   countedPerAccessToken?: boolean;
+  /** An installation read or client-authenticated installation limiter already took this request. */
+  countedByInstallationLimiter?: boolean;
 }): boolean {
-  if (input.countedPerAccessToken) return true;
+  if (input.countedPerAccessToken || input.countedByInstallationLimiter) return true;
   if (input.path === "/invite-info" || input.path === "/accept-invite") return true;
   return input.isTestEnv && input.skipInTestHarness;
 }
@@ -234,8 +307,125 @@ const AUTH_RATE_LIMITED_BODY = { error: "Too many requests, please try again lat
  */
 export const OAUTH_IDENTITY_TOKEN_RATE_LIMIT_PER_MINUTE = 600;
 
+/**
+ * Requests per verified installation a minute, per replica, on the
+ * `/api/app-installation/*` read endpoints (A3, #proj-stamp:#130, Tenny).
+ */
+export const APP_INSTALLATION_READ_RATE_LIMIT_PER_MINUTE = 600;
+
+/**
+ * Requests per verified OAuth client a minute, per replica, shared across
+ * `POST /api/oauth/installation-token` and `POST /api/oauth/installations/lookup`
+ * (A3, #proj-stamp:#130, Tenny: cold-start bursts across 120+ installations).
+ */
+export const OAUTH_INSTALLATION_CLIENT_RATE_LIMIT_PER_MINUTE = 300;
+
+/**
+ * Requests per verified OAuth client a minute, per replica, on
+ * `GET /api/oauth/account-logins/:sub` (#proj-apps:#98), on a budget of its
+ * own: an account-mode App checks each active person at most once a minute,
+ * so this is 1200 people active at once in one App per replica, and the
+ * checks never spend the installation-token budget above.
+ */
+export const OAUTH_ACCOUNT_LOGIN_STATUS_RATE_LIMIT_PER_MINUTE = 1200;
+
 /** res.locals: the per-token key a request was counted by; the auth limiter then skips it. */
 const OAUTH_IDENTITY_TOKEN_RATE_LIMIT_KEY = "oauthIdentityTokenRateLimitKey";
+/** res.locals: whether an installation read or installation-client limiter took this request; authLimiter skips it. */
+const APP_INSTALLATION_READ_SKIP_AUTH_KEY = "appInstallationReadSkipAuthRateLimit";
+const APP_INSTALLATION_READ_KEY_LOCAL = "appInstallationReadRateLimitKey";
+const APP_INSTALLATION_READ_VERIFIED_LOCAL = "appInstallationReadVerified";
+const APP_INSTALLATION_READ_DEFERRED_429_LOCAL = "appInstallationReadDeferred429";
+const OAUTH_INSTALLATION_CLIENT_SKIP_AUTH_KEY = "oauthInstallationClientSkipAuthRateLimit";
+const OAUTH_INSTALLATION_CLIENT_KEY_LOCAL = "oauthInstallationClientRateLimitKey";
+const OAUTH_INSTALLATION_CLIENT_VERIFIED_LOCAL = "oauthInstallationClientVerified";
+
+function rateLimit429Handler(limiterName: string) {
+  return (_req: Request, res: Response, _next: NextFunction, options: { statusCode: number; message: unknown }) => {
+    setRequestTraceRateLimiter(res, limiterName);
+    res.status(options.statusCode);
+    if (!res.writableEnded && !res.destroyed) res.send(options.message);
+  };
+}
+
+/**
+ * Runs an `express-rate-limit` middleware after credential verification.
+ * Returns `true` when the request may proceed, or `false` once the limiter has
+ * written its 429 response.
+ */
+function runExpressRateLimiter(limiter: RequestHandler, req: Request, res: Response): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const onEnded = () => finish(false);
+    const finish = (allowed: boolean) => {
+      if (settled) return;
+      settled = true;
+      res.off("finish", onEnded);
+      res.off("close", onEnded);
+      resolve(allowed);
+    };
+    res.once("finish", onEnded);
+    res.once("close", onEnded);
+    Promise.resolve(
+      limiter(req, res, (error?: unknown) => {
+        if (error) {
+          if (!settled) {
+            settled = true;
+            res.off("finish", onEnded);
+            res.off("close", onEnded);
+            reject(error);
+          }
+          return;
+        }
+        finish(true);
+      }),
+    ).then(() => {
+      if (!settled && res.writableEnded) finish(false);
+    }, (error) => {
+      if (!settled) {
+        settled = true;
+        res.off("finish", onEnded);
+        res.off("close", onEnded);
+        reject(error);
+      }
+    });
+  });
+}
+
+/**
+ * Like `runExpressRateLimiter`, but defers writing the 429 body so a caller
+ * inside a DB transaction can commit/release its connection before flushing
+ * HTTP headers and body.
+ */
+function runDeferredExpressRateLimiter(
+  limiter: RequestHandler,
+  req: Request,
+  res: Response,
+  deferredLocalKey: string,
+): Promise<{ allowed: true } | { allowed: false; sendResponse: () => void }> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    res.locals[deferredLocalKey] = undefined;
+    Promise.resolve(
+      limiter(req, res, (error?: unknown) => {
+        if (settled) return;
+        settled = true;
+        if (error) reject(error);
+        else resolve({ allowed: true });
+      }),
+    ).then(() => {
+      if (settled) return;
+      const sendResponse = res.locals[deferredLocalKey] as (() => void) | undefined;
+      settled = true;
+      if (sendResponse) resolve({ allowed: false, sendResponse });
+      else resolve({ allowed: false, sendResponse: () => undefined });
+    }, (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    });
+  });
+}
 
 /**
  * Mounted ahead of the auth limiter on both OAuth mounts. A request for one of
@@ -304,6 +494,181 @@ export function oauthIdentityTokenLimiter(input: {
   };
 }
 
+/**
+ * Mounted ahead of the auth limiter on `/api/app-installation` (A3,
+ * #proj-stamp:#130). Read requests carrying a `Bearer raft_installation_...`
+ * token skip `authLimiter` (so valid App backend traffic never shares the IP
+ * bucket with `/api/oauth/token`):
+ * - Invalid tokens (401) and pre-verification errors spend a per-IP budget
+ *   (`invalidTokensPerIp`, 200/min in prod) checked before DB lookup and
+ *   refunded only once credential verification succeeds.
+ * - Verified tokens spend a per-installation budget (`perInstallation`,
+ *   600/min/replica in prod) keyed by the verified `installationId`, so
+ *   rotating tokens for one installation shares one budget and invalid tokens
+ *   never spend a valid installation's quota.
+ * Missing/non-installation headers, writes (`POST /agent-reminder-messages`),
+ * and unknown paths (404s) pass uncounted to `authLimiter`.
+ */
+export function appInstallationReadLimiter(input: {
+  perInstallation: number;
+  invalidTokensPerIp: number;
+  enforce: boolean;
+  validate: false | undefined;
+  store?: Store;
+}): RequestHandler {
+  // replica-local: abuse guard only, per-replica budget is acceptable
+  const invalidTokenLimiter = rateLimit({
+    keyGenerator: (req) => ipKeyGenerator(clientIpForRateLimit(req)),
+    windowMs: 60 * 1000, // 1 minute
+    max: input.invalidTokensPerIp,
+    validate: input.validate,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: AUTH_RATE_LIMITED_BODY,
+    handler: rateLimit429Handler("app_installation_invalid_token"),
+    skipSuccessfulRequests: true,
+    // Refund ONLY after credential verification actually succeeded, so any
+    // pre-verification failure (401, malformed `%ZZ` URIError 400, 404) still
+    // spends the per-IP invalid budget and cannot bypass rate limiting.
+    requestWasSuccessful: (_req, res) => res.locals[APP_INSTALLATION_READ_VERIFIED_LOCAL] === true,
+  });
+  // replica-local: abuse guard only, per-replica budget is acceptable
+  const installationLimiter = rateLimit({
+    keyGenerator: (_req, res) => res.locals[APP_INSTALLATION_READ_KEY_LOCAL] as string,
+    windowMs: 60 * 1000, // 1 minute
+    max: input.perInstallation,
+    validate: input.validate,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: AUTH_RATE_LIMITED_BODY,
+    handler: (_req, res, _next, options) => {
+      res.locals[APP_INSTALLATION_READ_DEFERRED_429_LOCAL] = () => {
+        setRequestTraceRateLimiter(res, "app_installation_read");
+        res.status(options.statusCode);
+        if (!res.writableEnded && !res.destroyed) res.send(options.message);
+      };
+    },
+    ...(input.store ? { store: input.store } : {}),
+  });
+  return (req, res, next) => {
+    if (!input.enforce || !isAppInstallationReadRateLimitedRoute(req) || !hasAppInstallationBearerToken(req)) {
+      next();
+      return;
+    }
+    res.locals[APP_INSTALLATION_READ_SKIP_AUTH_KEY] = true;
+    setAppInstallationReadRateLimitCheck(res, (installationId) => {
+      res.locals[APP_INSTALLATION_READ_VERIFIED_LOCAL] = true;
+      res.locals[APP_INSTALLATION_READ_KEY_LOCAL] = installationId;
+      return runDeferredExpressRateLimiter(installationLimiter, req, res, APP_INSTALLATION_READ_DEFERRED_429_LOCAL);
+    });
+    return invalidTokenLimiter(req, res, next);
+  };
+}
+
+/**
+ * Mounted ahead of the auth limiter on the root `/api/oauth` mount (A3,
+ * #proj-stamp:#130). `POST /installation-token` and `POST /installations/lookup`
+ * carrying client credentials (Basic or body) skip `authLimiter` so App
+ * cold-start bursts never starve `/api/oauth/token`:
+ * - Invalid credentials (401) and pre-verification errors spend a per-IP
+ *   budget (`invalidClientsPerIp`, 200/min in prod) checked before secret
+ *   verification and refunded only once `requireOAuthClient` succeeds.
+ * - Verified clients spend a shared per-client budget (`perClient`,
+ *   300/min/replica in prod) keyed by verified `client.id`, so an external IP
+ *   spraying a public `client_id` with a wrong secret never burns the App's
+ *   quota.
+ * Requests without client credentials (and all other `/api/oauth` routes, plus
+ * the `/oidc/:server/api/oauth` mount) pass uncounted to `authLimiter`.
+ *
+ * `routes` and `names` make a second instance with a budget of its own for
+ * another client-authenticated route (`GET /account-logins/:sub`,
+ * OAUTH_ACCOUNT_LOGIN_STATUS_RATE_LIMIT_PER_MINUTE); the two never take the
+ * same request.
+ */
+export function oauthInstallationClientLimiter(input: {
+  perClient: number;
+  invalidClientsPerIp: number;
+  enforce: boolean;
+  validate: false | undefined;
+  store?: Store;
+  routes?: (req: Request) => boolean;
+  /** The limiter names a 429 is traced with (setRequestTraceRateLimiter). */
+  names?: { client: string; invalidClient: string };
+}): RequestHandler {
+  const isRoute = input.routes ?? isOAuthInstallationClientRateLimitedRoute;
+  const names = input.names ?? { client: "oauth_installation_client", invalidClient: "oauth_installation_invalid_client" };
+  // replica-local: abuse guard only, per-replica budget is acceptable
+  const invalidClientLimiter = rateLimit({
+    keyGenerator: (req) => ipKeyGenerator(clientIpForRateLimit(req)),
+    windowMs: 60 * 1000, // 1 minute
+    max: input.invalidClientsPerIp,
+    validate: input.validate,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: AUTH_RATE_LIMITED_BODY,
+    handler: rateLimit429Handler(names.invalidClient),
+    skipSuccessfulRequests: true,
+    requestWasSuccessful: (_req, res) => res.locals[OAUTH_INSTALLATION_CLIENT_VERIFIED_LOCAL] === true,
+  });
+  // replica-local: abuse guard only, per-replica budget is acceptable
+  const clientLimiter = rateLimit({
+    keyGenerator: (_req, res) => res.locals[OAUTH_INSTALLATION_CLIENT_KEY_LOCAL] as string,
+    windowMs: 60 * 1000, // 1 minute
+    max: input.perClient,
+    validate: input.validate,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: AUTH_RATE_LIMITED_BODY,
+    handler: rateLimit429Handler(names.client),
+    ...(input.store ? { store: input.store } : {}),
+  });
+  return (req, res, next) => {
+    if (!input.enforce || !isRoute(req) || !hasOAuthClientCredentials(req)) {
+      next();
+      return;
+    }
+    res.locals[OAUTH_INSTALLATION_CLIENT_SKIP_AUTH_KEY] = true;
+    setOAuthInstallationClientRateLimitCheck(res, (clientId) => {
+      res.locals[OAUTH_INSTALLATION_CLIENT_VERIFIED_LOCAL] = true;
+      res.locals[OAUTH_INSTALLATION_CLIENT_KEY_LOCAL] = clientId;
+      return runExpressRateLimiter(clientLimiter, req, res);
+    });
+    return invalidClientLimiter(req, res, next);
+  };
+}
+
+/**
+ * Mounted after the auth limiter on both OAuth mounts. `GET /clients/lookup`
+ * with `server_ids` answers for up to 50 Servers in one request, which the
+ * auth limiter counted once; the route charges the other Servers here, on the
+ * auth limiter's own store and key, so a batch spends what the same single
+ * lookups would (#proj-workspace:#459). A request the auth limiter skipped is
+ * not charged. Past the limit: the auth limiter's 429 and body.
+ */
+export function oauthLookupBatchRateLimit(input: {
+  store: Store;
+  max: number;
+  skip: (req: Request, res: Response) => boolean;
+}): RequestHandler {
+  return (req, res, next) => {
+    setOAuthLookupBatchRateLimitCharge(res, async (extraHits) => {
+      if (extraHits <= 0 || input.skip(req, res)) return true;
+      const key = ipKeyGenerator(clientIpForRateLimit(req));
+      let info: ClientRateLimitInfo | undefined;
+      for (let hit = 0; hit < extraHits; hit += 1) info = await input.store.increment(key);
+      if (!info) return true;
+      res.setHeader("RateLimit-Remaining", String(Math.max(0, input.max - info.totalHits)));
+      if (info.totalHits <= input.max) return true;
+      if (info.resetTime) res.setHeader("Retry-After", String(Math.max(0, Math.ceil((info.resetTime.getTime() - Date.now()) / 1000))));
+      setRequestTraceRateLimiter(res, "auth_lookup_batch");
+      // refusal-ok: the auth limiter's own 429 body (AUTH_RATE_LIMITED_BODY), as the single lookups past the limit get.
+      res.status(429).json(AUTH_RATE_LIMITED_BODY);
+      return false;
+    });
+    next();
+  };
+}
+
 export type CreateAppOptions = Readonly<{
   testHarness?: {
     skipAuthRateLimit?: boolean;
@@ -329,6 +694,28 @@ export type CreateAppOptions = Readonly<{
      */
     oauthIdentityTokenRateLimitMax?: number;
     oauthIdentityInvalidTokenRateLimitMax?: number;
+    /**
+     * Enforce the `/api/app-installation/*` read limiter (skipped in the pglite
+     * harness otherwise): per verified installation a minute, and invalid tokens
+     * per IP at `appInstallationInvalidTokenRateLimitMax` (default: 200).
+     */
+    appInstallationReadRateLimitMax?: number;
+    appInstallationInvalidTokenRateLimitMax?: number;
+    /**
+     * Enforce the client-authenticated installation limiter on root
+     * `POST /api/oauth/installation-token` and `/installations/lookup` (skipped
+     * in the pglite harness otherwise): per verified client a minute, and
+     * invalid credentials per IP at `oauthInstallationInvalidClientRateLimitMax`
+     * (default: 200).
+     */
+    oauthInstallationClientRateLimitMax?: number;
+    oauthInstallationInvalidClientRateLimitMax?: number;
+    /**
+     * Enforce the per-client limit on root `GET /api/oauth/account-logins/:sub`
+     * (skipped in the pglite harness otherwise) at this many a minute; invalid
+     * credentials per IP at the production 200.
+     */
+    oauthAccountLoginStatusRateLimitMax?: number;
     publicSearchKeySource?: PublicSearchServiceKeySource;
     publicSearchBucketStore?: PublicSearchServiceBucketStore;
     opsCpuProfile?: Partial<OpsCpuProfileDeps>;
@@ -407,25 +794,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
     },
   }));
 
-  const corsOrigin = getWebCorsOriginOption();
-  // The web app calls the API cross-origin with an Authorization header, so
-  // every request needs a preflight. Without Access-Control-Max-Age Chrome
-  // caches each one for 5s (per URL + method + headers): on prod a channel
-  // switch sent 13 OPTIONS round trips ahead of its GETs. 7200s is Chrome's cap.
-  // A cross-origin script reads only the safelisted response headers unless
-  // they are exposed: the web client reads the sync horizon of /messages/sync,
-  // and X-Raft-Stale / Retry-After of the unread and Activity reads to say
-  // they may be out of date and to pace its retries (routes/rwStaleRead.ts),
-  // X-Trace-Id to show a reportable id on errors (#proj-o11y:#18), and
-  // X-Raft-Inbox-Backend of the Activity read for its drift check (#244),
-  // and X-Amz-Cf-Pop (set by CloudFront) so web.http.client can say which
-  // edge location answered.
-  app.use(cors({
-    origin: corsOrigin,
-    credentials: true,
-    maxAge: CORS_PREFLIGHT_MAX_AGE_SECONDS,
-    exposedHeaders: [SYNC_HORIZON_HEADER, SYNC_HORIZON_RESET_HEADER, STALE_RESPONSE_HEADER, "Retry-After", TRACE_ID_RESPONSE_HEADER, INBOX_BACKEND_HEADER, "X-Amz-Cf-Pop"],
-  }));
+  app.use(cors(webCorsOptions()));
   // Resource Timing gives a cross-origin page only the total duration of a
   // request unless the response allows its origin: echo the request's Origin
   // when it is one of ours (the web, Raft Desktop's app://raft), never `*`, so
@@ -441,6 +810,9 @@ export function createApp(options: CreateAppOptions = {}): Express {
     res.setHeader("X-Robots-Tag", "noindex, nofollow");
     next();
   });
+  // After cors(), which answers every preflight itself: a preflight's headers
+  // stay exactly cors()'s (they must equal the CloudFront edge function's).
+  app.use(responseCompression);
   app.get("/robots.txt", (_req, res) => {
     res.type("text/plain").send([
       "# Raft API host: authenticated API surface. Only public Artifacts' Markdown versions may be fetched by crawlers (they carry noindex).",
@@ -487,6 +859,9 @@ export function createApp(options: CreateAppOptions = {}): Express {
   });
   app.post(
     "/api/webhooks/holt-live/calls/:callId",
+    // Registered before express.json() for raw-body signature verification, so attach
+    // request observability explicitly to trace the callback HTTP span and agent.voice_call_callback events.
+    requestObservabilityMiddleware,
     holtLiveCallbackLimiter,
     express.raw({ type: "application/json", limit: "64kb" }),
     (req, res, next) => {
@@ -510,11 +885,15 @@ export function createApp(options: CreateAppOptions = {}): Express {
   );
   // Cloudflare Workers cannot reach Fly private networking directly. This
   // endpoint is a narrow authenticated OTLP pass-through to internal Telescope.
+  // In privacy mode the relay isn't there: skip the route before its raw body
+  // parser, so the request is parsed and answered exactly as any /internal
+  // path no route takes (the global JSON parser, machine auth, the catch-all).
   app.post(
     "/internal/trace-ingest/otlp/v1/traces",
+    (_req, _res, next) => next(isPrivacyModeOn() ? "route" : undefined),
     express.raw({ type: "*/*", limit: process.env.OTLP_RELAY_MAX_BYTES ?? "10mb" }),
     (req, res, next) => {
-      otlpRelayHandler(req, res).catch(next);
+      otlpRelayHandler(req, res, next).catch(next);
     },
   );
 
@@ -525,11 +904,12 @@ export function createApp(options: CreateAppOptions = {}): Express {
   // Public Server visit beacons: unauthenticated, so parse at most 1 KB and
   // answer a bad body with the route's uniform 204 (routes/publicVisits.ts).
   app.post(PUBLIC_VISITS_PATH, publicVisitsBodyParser, publicVisitsBodyErrorHandler);
-  // Route-scoped 1 MiB JSON limit for machine scope attestation (old daemons
-  // send ~180 KB of now-stripped diagnostics). Machine auth runs BEFORE the
-  // parser; registered ahead of the global parser, which then skips the
-  // already-parsed body. The generic `/internal` auth below still runs again
-  // for the route itself. No rate limit is added: the route had none.
+  // Route-scoped 1 MiB JSON limit for machine scope attestation (sized when
+  // daemons still sent ~180 KB of unsigned diagnostics; not re-measured since).
+  // Machine auth runs BEFORE the parser; registered ahead of the global
+  // parser, which then skips the already-parsed body. The generic `/internal`
+  // auth below still runs again for the route itself. No rate limit is added:
+  // the route had none.
   app.post(
     SCOPE_ATTESTATION_PATH,
     requireMachineAuth,
@@ -673,10 +1053,22 @@ export function createApp(options: CreateAppOptions = {}): Express {
     message: AUTH_RATE_LIMITED_BODY,
     skip: () => isTestEnv && (options.testHarness?.skipAuthRateLimit ?? false),
   });
+  // The auth limiter's store, also charged by a lookup batch (oauthLookupBatchRateLimit).
+  const authLimiterStore = new MemoryStore();
+  const skipAuthLimiter = (req: Request, res: Response) => shouldSkipAuthRateLimit({
+    isTestEnv,
+    skipInTestHarness: options.testHarness?.skipAuthRateLimit ?? false,
+    path: req.path,
+    countedPerAccessToken: typeof res.locals[OAUTH_IDENTITY_TOKEN_RATE_LIMIT_KEY] === "string",
+    countedByInstallationLimiter:
+      res.locals[APP_INSTALLATION_READ_SKIP_AUTH_KEY] === true
+      || res.locals[OAUTH_INSTALLATION_CLIENT_SKIP_AUTH_KEY] === true,
+  });
   const authLimiter = rateLimit({
     // replica-local for now: keyed by IP, and spans carry no client IP to
     // check a shared budget against (many Computers or an office behind one
     // address). Moves to sharedRateLimit once that can be measured.
+    store: authLimiterStore,
     keyGenerator: (req) => ipKeyGenerator(clientIpForRateLimit(req)),
     windowMs: 60 * 1000, // 1 minute
     max: AUTH_RATE_LIMIT_PER_MINUTE,
@@ -690,12 +1082,12 @@ export function createApp(options: CreateAppOptions = {}): Express {
     // test-harness option is accidentally passed there.
     // The OAuth identity endpoints' requests counted per access token
     // (oauthIdentityLimiter, below) are not counted again here.
-    skip: (req, res) => shouldSkipAuthRateLimit({
-      isTestEnv,
-      skipInTestHarness: options.testHarness?.skipAuthRateLimit ?? false,
-      path: req.path,
-      countedPerAccessToken: typeof res.locals[OAUTH_IDENTITY_TOKEN_RATE_LIMIT_KEY] === "string",
-    }),
+    skip: skipAuthLimiter,
+  });
+  const oauthLookupBatchLimiter = oauthLookupBatchRateLimit({
+    store: authLimiterStore,
+    max: AUTH_RATE_LIMIT_PER_MINUTE,
+    skip: skipAuthLimiter,
   });
 
   // The OAuth identity endpoints' limits, ahead of authLimiter on both OAuth
@@ -708,6 +1100,33 @@ export function createApp(options: CreateAppOptions = {}): Express {
     invalidTokensPerIp: options.testHarness?.oauthIdentityInvalidTokenRateLimitMax ?? AUTH_RATE_LIMIT_PER_MINUTE,
     enforce: !isTestEnv || oauthIdentityTokenRateLimitMax !== undefined,
     validate: rateLimitValidate,
+  });
+
+  // Installation read & client-authenticated installation limiters (A3,
+  // #proj-stamp:#130): ahead of authLimiter so valid App backend traffic never
+  // shares the per-IP authLimiter bucket with `/api/oauth/token`.
+  const appInstallationReadRateLimitMax = options.testHarness?.appInstallationReadRateLimitMax;
+  const appInstallationLimiter = appInstallationReadLimiter({
+    perInstallation: appInstallationReadRateLimitMax ?? APP_INSTALLATION_READ_RATE_LIMIT_PER_MINUTE,
+    invalidTokensPerIp: options.testHarness?.appInstallationInvalidTokenRateLimitMax ?? AUTH_RATE_LIMIT_PER_MINUTE,
+    enforce: !isTestEnv || appInstallationReadRateLimitMax !== undefined,
+    validate: rateLimitValidate,
+  });
+  const oauthInstallationClientRateLimitMax = options.testHarness?.oauthInstallationClientRateLimitMax;
+  const oauthInstallationLimiter = oauthInstallationClientLimiter({
+    perClient: oauthInstallationClientRateLimitMax ?? OAUTH_INSTALLATION_CLIENT_RATE_LIMIT_PER_MINUTE,
+    invalidClientsPerIp: options.testHarness?.oauthInstallationInvalidClientRateLimitMax ?? AUTH_RATE_LIMIT_PER_MINUTE,
+    enforce: !isTestEnv || oauthInstallationClientRateLimitMax !== undefined,
+    validate: rateLimitValidate,
+  });
+  const oauthAccountLoginStatusRateLimitMax = options.testHarness?.oauthAccountLoginStatusRateLimitMax;
+  const oauthAccountLoginStatusClientLimiter = oauthInstallationClientLimiter({
+    perClient: oauthAccountLoginStatusRateLimitMax ?? OAUTH_ACCOUNT_LOGIN_STATUS_RATE_LIMIT_PER_MINUTE,
+    invalidClientsPerIp: AUTH_RATE_LIMIT_PER_MINUTE,
+    enforce: !isTestEnv || oauthAccountLoginStatusRateLimitMax !== undefined,
+    validate: rateLimitValidate,
+    routes: isOAuthAccountLoginStatusRateLimitedRoute,
+    names: { client: "oauth_account_login_status_client", invalidClient: "oauth_account_login_status_invalid_client" },
   });
 
   // Separate (more lenient) limiter for join-link invite flow endpoints.
@@ -837,13 +1256,24 @@ export function createApp(options: CreateAppOptions = {}): Express {
   // An owner/admin approving another member's request to connect their server to an external channel (P2a-3).
   app.use("/api/server-connect-requests", inviteFlowLimiter, authLimiter, serverConnectRequestRouter);
   app.get("/.well-known/openid-configuration", authLimiter, oidcDiscoveryHandler);
-  app.use("/api/oauth", oauthIdentityLimiter, authLimiter, express.urlencoded({ extended: false }), oauthRouter);
+  // Only parse form bodies ahead of authLimiter for the two installation-client
+  // endpoints when valid Basic/JSON client credentials are not already present;
+  // every other /api/oauth route parses urlencoded bodies after authLimiter as before.
+  const oauthUrlencoded = express.urlencoded({ extended: false });
+  const oauthInstallationClientUrlencoded: RequestHandler = (req, res, next) => {
+    if (isOAuthInstallationClientRateLimitedRoute(req) && !hasOAuthClientCredentials(req)) {
+      oauthUrlencoded(req, res, next);
+      return;
+    }
+    next();
+  };
+  app.use("/api/oauth", oauthIdentityLimiter, oauthInstallationClientUrlencoded, oauthInstallationLimiter, oauthAccountLoginStatusClientLimiter, authLimiter, oauthLookupBatchLimiter, oauthUrlencoded, oauthRouter);
   // Server-scoped OIDC (task #150): clients that reject query components cannot
   // carry `?server=`, so the server rides in the path and the whole endpoint
   // family is mounted a second time beneath it. The unscoped mounts above stay
   // live for existing integrations; retiring them is a separate cutover.
   app.get("/oidc/:server/.well-known/openid-configuration", authLimiter, oidcDiscoveryHandler);
-  app.use("/oidc/:server/api/oauth", oauthIdentityLimiter, authLimiter, oidcScopedMountGuard, express.urlencoded({ extended: false }), oauthRouter);
+  app.use("/oidc/:server/api/oauth", oauthIdentityLimiter, authLimiter, oauthLookupBatchLimiter, oidcScopedMountGuard, express.urlencoded({ extended: false }), oauthRouter);
   app.post(
     "/api/slack-bridge/oauth/start",
     authLimiter,
@@ -929,7 +1359,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
     authLimiter,
     slackBridgeHandlers.completeOAuth,
   );
-  app.use("/api/app-installation", authLimiter, appInstallationRouter);
+  app.use("/api/app-installation", appInstallationLimiter, authLimiter, appInstallationRouter);
   // `rfcs/034-slock-credential-rfc.zh.html#section-credential-model`:
   // self-hosted bootstrap primitive. The code path stays testable, but the
   // external login/onboarding surface is not published in this PR. Production
@@ -978,9 +1408,10 @@ export function createApp(options: CreateAppOptions = {}): Express {
   // like account deletion, so anyone signed in can sign a lost device out.
   // Rate-limited like the other re-authenticated account routes.
   app.use("/api/me/sessions", authLimiter, requireAuth, mySessionsRouter);
-  // The person's own data exports (routes/dataExports.ts; 404 while data_export_v0
-  // is off). Ahead of /api/me; rate-limited like the other re-authenticated routes.
-  app.use("/api/me/data-exports", authLimiter, requireAuth, requireVerified, myDataExportsRouter);
+  // The person's own data exports (routes/dataExports.ts; answered as an unknown
+  // route while data_export_v0 is off, its rate limit skipped too). Ahead of
+  // /api/me; rate-limited like the other re-authenticated routes.
+  app.use("/api/me/data-exports", requireAuth, requireVerified, myDataExportsMount(authLimiter));
   // Unified notification settings (docs/contracts/notifications.md §2) and
   // the person's account-mode app logins (docs/raft-app/README.md).
   app.use("/api/me", requireAuth, requireVerified, meRouter);
@@ -1048,13 +1479,13 @@ export function createApp(options: CreateAppOptions = {}): Express {
     skip: (req) => req.method === "GET" || !isBillingPreviewPath(req.path),
   });
 
-  // Rate limiter for file uploads (10 uploads/minute/IP to prevent abuse).
-  // This covers both human `/api/attachments/upload` and agent `/internal/.../upload`.
+  // Rate limiter for file uploads (10 uploads/minute to prevent abuse), per
+  // uploader: the agent for `/internal/agent/:id/upload`, the signed-in user for
+  // `/api/attachments`, the address only for neither (rateLimitUploadKey).
   const uploadLimiter = rateLimit({
-    // replica-local for now: keyed by IP, and spans carry no client IP to
-    // check a shared budget against (many Computers or an office behind one
-    // address). Moves to sharedRateLimit once that can be measured.
-    keyGenerator: (req) => ipKeyGenerator(clientIpForRateLimit(req)),
+    // replica-local for now. Moves to sharedRateLimit once a shared budget can
+    // be measured.
+    keyGenerator: rateLimitUploadKey,
     windowMs: 60 * 1000, // 1 minute
     max: 10,
     validate: rateLimitValidate,
@@ -1236,8 +1667,8 @@ export function createApp(options: CreateAppOptions = {}): Express {
   // 204 (routes/publicVisits.ts). Outside authLimiter so visits do not spend
   // the public read budget. replica-local: per-task budget (20/min/IP, Tenny
   // 2026-10-14); the per-server daily cap is shared in Redis. The key is the
-  // visitor address only once TRUST_CLOUDFRONT_VIEWER_HEADERS is on (until then
-  // the CloudFront edge); never parse forwarding headers here.
+  // visitor address by the ingress rule (lib/requestIngress.ts; the CloudFront
+  // edge while no origin secret is configured); never parse forwarding headers here.
   const publicVisitsLimiter = rateLimit({
     windowMs: 60 * 1000,
     max: 20,
@@ -1268,7 +1699,9 @@ export function createApp(options: CreateAppOptions = {}): Express {
     inboxRouteBackpressureMiddleware,
     requireAuth,
     requireVerified,
+    serverFromChannelResource,
     requireServer,
+    refuseNulCharacterInBody,
     threadReplyLimiter,
     channelRouter,
   );
@@ -1281,13 +1714,15 @@ export function createApp(options: CreateAppOptions = {}): Express {
     markForwardAdmissionStage("verified"),
     requireVerified,
     markForwardAdmissionStage("server"),
+    serverFromMessageResource,
     requireServer,
+    refuseNulCharacterInBody,
     markForwardAdmissionStage("limiter"),
     messageLimiter,
     markForwardAdmissionStage("handler"),
     messageRouter,
   );
-  app.use("/api/v2/messages", requireAuth, requireVerified, requireServer, messageLimiter, messageV2Router);
+  app.use("/api/v2/messages", requireAuth, requireVerified, requireServer, refuseNulCharacterInBody, messageLimiter, messageV2Router);
   // Mount the agent CLI resource-explicit surfaces BEFORE the generic
   // agentRouter so Express's first-match wins and we skip `requireServer`.
   // These routes derive server context from the subject (agent row /
@@ -1302,16 +1737,18 @@ export function createApp(options: CreateAppOptions = {}): Express {
   app.delete("/api/agents/:id/credentials/:credentialId", requireAuth, requireVerified, revokeAgentCredentialHandler);
   app.use("/api/raftbench", requireAuth, requireVerified, requireServer, raftbenchRouter);
   app.use("/api/agents", requireAuth, requireVerified, requireServer, agentRouter);
+  // Worker v1 observability (docs/contracts/worker-events.md): who handles a conversation now.
+  app.use("/api/conversations", requireAuth, requireVerified, requireServer, conversationWorkerStateRouter);
   app.use("/api/agent-migrations", requireAuth, requireVerified, requireServer, agentMigrationLogRouter);
   app.use("/api/billing", requireAuth, requireVerified, requireServer, billingLimiter, billingPreviewLimiter, billingRouter);
   // Task writes post messages (a created task's system message, claim and
   // status notices) and wake agents: they spend the message budget too. The
   // limiter skips GETs, so reading the board is not counted.
-  app.use("/api/tasks", requireAuth, requireVerified, requireServer, messageLimiter, taskRouter);
+  app.use("/api/tasks", requireAuth, requireVerified, requireServer, refuseNulCharacterInBody, messageLimiter, taskRouter);
   app.use("/api/reminders", requireAuth, requireVerified, requireServer, reminderRouter);
   // Attachment-comment creation is MESSAGE-shaped traffic, not an upload:
   // it must ride the message limiter (120/min/user, skipped in the pglite
-  // harness), not the 10/min/IP upload limiter — otherwise a review session
+  // harness), not the 10/min upload limiter — otherwise a review session
   // hits 429 after ten comments (surfaced by the task #15 anchor tests).
   const attachmentWriteLimiter: RequestHandler = (req, res, next) => {
     if (req.method === "POST" && /^\/[^/]+\/comments$/.test(req.path)) {
@@ -1388,6 +1825,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
   app.use("/api/integrations", requireAuth, requireVerified, requireServer, integrationRouter);
   app.use("/api/actions", requireAuth, requireVerified, requireServer, actionsRouter);
   app.use("/api/actors", requireAuth, requireVerified, requireServer, actorRouter);
+  app.use("/api/voice", requireAuth, requireVerified, requireServer, voiceDictationRouter);
   // Interactive link card actions: their own cross-replica limits (services/linkCardActionLimits.ts).
   app.use("/api/link-cards", requireAuth, requireVerified, requireServer, linkCardRouter);
   // RFC-067 client events: a tab flushes about every 10s, so this only stops
@@ -1437,7 +1875,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
   // param. Cross-principal rejection (sk_machine_* / sk_computer_* / JWT) is
   // handled inside `requireAgentCredentialAuth`.
   // agentApiErrorTrace before auth: auth refusals (401/403) are classified too.
-  app.use("/internal/agent-api", experimentalInternalSurfaceContract("agent-api"), agentApiErrorTrace, authFromRegistry(), internalAgentApiRouter);
+  app.use("/internal/agent-api", experimentalInternalSurfaceContract("agent-api"), agentApiErrorTrace, authFromRegistry(), refuseNulCharacterInAgentApiBody, internalAgentApiRouter);
 
   // First-party apps' internal routes (apps/firstPartyApps.ts): callers the app
   // authenticates itself (its own bearer tokens, never a machine, agent or
@@ -1490,12 +1928,12 @@ export function createApp(options: CreateAppOptions = {}): Express {
     }
   });
 
+  // Gates that hide that a route exists (staging-only and internal tools, the
+  // OTLP relay in privacy mode) call next() so the request ends here, answered
+  // exactly as one no route takes.
   app.use((req, res) => {
-    res.status(404).json({
-      error: "Not found",
-      code: "not_found",
-      path: req.path,
-    });
+    // refusal-ok: the catch-all 404 carries top-level `path`, which refuse() cannot carry
+    res.status(404).json(unknownRouteBody(requestedPath(req)));
   });
 
   app.use(globalJsonServerErrorHandler);

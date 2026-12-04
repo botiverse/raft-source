@@ -6,6 +6,7 @@ import type { RuntimeAuthClient } from "../../utils/runtimeAuthClient";
 import ConfirmDialog from "../../components/ConfirmDialog";
 import { limitResetFailureMessageId, limitResetRequestErrorMessageId } from "./limitResetOutcome";
 import type { RuntimeLimitResetOutcome } from "./limitResetOutcome";
+import { refusalSentenceOf } from "../../utils/apiErrorResponse";
 
 /**
  * Confirms spending one of the account's limit resets, naming the account
@@ -46,7 +47,7 @@ export function RuntimeLimitResetDialog({
       reply = await client.redeemLimitReset(serverId, machineId, provider, idempotencyKey);
     } catch (error) {
       onOutcome({ result: null, snapshot: null });
-      throw new Error(formatMessage({ id: limitResetRequestErrorMessageId(error) }, { runtime: runtimeName }));
+      throw new Error(refusalSentenceOf(error) ?? formatMessage({ id: limitResetRequestErrorMessageId(error) }, { runtime: runtimeName }));
     }
     onOutcome(reply);
     const failure = limitResetFailureMessageId(reply.result);

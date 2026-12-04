@@ -7,6 +7,7 @@ import type { ArtifactViewerData } from "@botiverse/raft-shared";
 
 import { conversationLabel } from "./artifactHomeWords";
 import Tooltip from "../../components/ui/Tooltip";
+import { formatTaskConversationRef } from "../../utils/taskConversation";
 import { artifactShareHost } from "./artifactShareHost";
 import type { ArtifactHostConversation } from "./artifactShareHost";
 
@@ -15,7 +16,8 @@ import type { ArtifactHostConversation } from "./artifactShareHost";
  * "from a message", so the sentence is only its accessible name, "From a
  * message in #general"): the Artifact's original message, in the header's
  * meta line after where it lives. A click opens
- * that message in its conversation (its thread for a reply) and highlights
+ * that message in its conversation (its thread for a reply, its task dialog
+ * for a task conversation) and highlights
  * it. `replace`: the message takes the place of the current history entry
  * (a phone, where the viewer is a page of its own); `onOpened` runs once the
  * navigation has happened (not while the unsaved channel-settings prompt
@@ -48,10 +50,22 @@ function OriginLink({ origin, conversation, replace, onOpened }: {
   const { formatMessage } = useIntl();
   const openMessage = artifactShareHost().useOpenMessage();
   const open = useCallback(() => {
-    openMessage({ conversationId: origin.conversationId, threadRootId: origin.threadRootId ?? null }, origin.messageId, { replace, onOpened });
+    openMessage(
+      { conversationId: origin.conversationId, threadRootId: origin.threadRootId ?? null, task: origin.task ?? null },
+      origin.messageId,
+      { replace, onOpened },
+    );
   }, [origin, openMessage, replace, onOpened]);
-  const name = conversationLabel(conversation);
-  const label = formatMessage({ id: "artifacts.viewer.origin" }, { kind: conversation.type === "dm" ? "dm" : "conversation", name });
+  const name = origin.task
+    ? formatTaskConversationRef({
+        taskNumber: origin.task.taskNumber,
+        channelName: conversation.lounge ? null : conversation.name,
+        channelType: conversation.type,
+        dmPeerName: conversation.dmPeerName,
+        loungeAgentName: conversation.loungeAgentName,
+      })
+    : conversationLabel(conversation);
+  const label = formatMessage({ id: "artifacts.viewer.origin" }, { kind: !origin.task && conversation.type === "dm" ? "dm" : "conversation", name });
   const nameRef = useRef<HTMLSpanElement>(null);
   const cut = useTruncated(nameRef);
   return (

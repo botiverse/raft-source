@@ -5,6 +5,7 @@ import {
   assertSpanOrder,
   assertTraceEventRowV2TableSchema,
   BasicTracer,
+  ContentSafetyTraceSink,
   createTraceScopeStack,
   createScopedTracer,
   createSpanAttrContractTracer,
@@ -25,6 +26,7 @@ import {
   traceEventRowsForSpan,
   traceSpanFactRowForSpan,
   TRACE_B0_FIELD_DEFINITIONS,
+  TRACE_CONTENT_SAFETY_DROP_KEYS,
   TRACE_EVENT_ROW_V2_LEGACY_PROJECTION_COLUMNS,
   TRACE_EVENT_ROW_V2_LEGACY_SCHEMA_FINGERPRINT,
   TRACE_EVENT_ROW_V2_PROJECTION_COLUMNS,
@@ -1016,4 +1018,140 @@ test("emitEvent keeps only span and end contract attrs", () => {
   });
 
   assert.deepEqual(events[0]?.attrs, { runtime: "claude", outcome: "ok" });
+});
+
+test("B0 content-safety drop list includes draft_before/draftBefore/draft_after/draftAfter/contact_hints/contactHints and stays aligned with runtime enforcement (#wg-call:#9, #wg-call:#19)", () => {
+  const declaredDropKeys = new Set<string>(
+    TRACE_B0_FIELD_DEFINITIONS
+      .filter((def) => def.fieldClass === "content_safety" && def.contentRule === "drop")
+      .map((def) => def.key),
+  );
+  for (const key of ["raw_payload", "token", "draft_before", "draftBefore", "draft_after", "draftAfter", "contact_hints", "contactHints"]) {
+    assert.equal(declaredDropKeys.has(key), true, `missing B0 content_safety drop definition for ${key}`);
+  }
+  assert.deepEqual([...TRACE_CONTENT_SAFETY_DROP_KEYS].sort(), [...declaredDropKeys].sort());
+
+  // BasicTracer itself drops draft_before/draftBefore/draft_after/draftAfter/contact_hints/contactHints
+  // on spans, events, end attrs, log events, and repeated shared-reference non-circular objects.
+  const sharedNested = {
+    draftAfter: "SECRET_SHARED_NESTED_AFTER",
+    draft_before: "SECRET_SHARED_NESTED_BEFORE",
+    ok: 1,
+  };
+  const cyclic: Record<string, unknown> = {
+    ok: true,
+    draft_after: "SECRET_CYCLIC_AFTER",
+  };
+  cyclic.self = cyclic;
+
+  const rawMemory = new MemoryTraceSink();
+  const basicTracer = new BasicTracer({ sink: rawMemory });
+  const span = basicTracer.startSpan("voice.dictation.permit", {
+    surface: "server",
+    attrs: {
+      outcome: "issued",
+      draft_before: "SECRET_BASIC_SPAN_DRAFT",
+      draft_after: "SECRET_BASIC_SPAN_AFTER",
+      contactHints: ["SECRET_BASIC_SPAN_HINT"],
+      nested: { draftBefore: "SECRET_BASIC_NESTED_DRAFT", draft_after: "SECRET_BASIC_NESTED_AFTER", ok: 1 },
+      sharedFirst: sharedNested,
+      sharedSecond: sharedNested,
+      sharedArray: [sharedNested, sharedNested],
+    },
+  });
+  span.addEvent("voice.dictation.permit.context_loaded", {
+    scope: "conversation",
+    draftBefore: "SECRET_BASIC_EVENT_DRAFT",
+    draftAfter: "SECRET_BASIC_EVENT_AFTER",
+    contact_hints: ["SECRET_BASIC_EVENT_HINT"],
+  });
+  span.end("ok", {
+    attrs: {
+      "voice.contact_hints": ["SECRET_BASIC_END_HINT"],
+      "voice.draft_after": "SECRET_BASIC_END_AFTER",
+    },
+  });
+  basicTracer.emitEvent("voice.dictation.permit", {
+    surface: "server",
+    attrs: { outcome: "issued", draft_before: "SECRET_BASIC_LOG_DRAFT", draftAfter: "SECRET_BASIC_LOG_AFTER" },
+  });
+  const basicDump = JSON.stringify({ spans: rawMemory.getAllSpans(), logs: rawMemory.getAllLogEvents() });
+  for (const secret of [
+    "SECRET_BASIC_SPAN_DRAFT",
+    "SECRET_BASIC_SPAN_AFTER",
+    "SECRET_BASIC_SPAN_HINT",
+    "SECRET_BASIC_NESTED_DRAFT",
+    "SECRET_BASIC_NESTED_AFTER",
+    "SECRET_SHARED_NESTED_AFTER",
+    "SECRET_SHARED_NESTED_BEFORE",
+    "SECRET_BASIC_EVENT_DRAFT",
+    "SECRET_BASIC_EVENT_AFTER",
+    "SECRET_BASIC_EVENT_HINT",
+    "SECRET_BASIC_END_HINT",
+    "SECRET_BASIC_END_AFTER",
+    "SECRET_BASIC_LOG_DRAFT",
+    "SECRET_BASIC_LOG_AFTER",
+  ]) {
+    assert.equal(basicDump.includes(secret), false, `secret leaked through BasicTracer: ${basicDump}`);
+  }
+  const recordedAttrs = rawMemory.getAllSpans()[0]?.attrs;
+  assert.equal(recordedAttrs?.outcome, "issued");
+  assert.deepEqual(recordedAttrs?.sharedFirst, { ok: 1 });
+  assert.deepEqual(recordedAttrs?.sharedSecond, { ok: 1 });
+  assert.deepEqual(recordedAttrs?.sharedArray, [{ ok: 1 }, { ok: 1 }]);
+  assert.doesNotThrow(() => {
+    const cyclicSpan = basicTracer.startSpan("voice.dictation.cyclic", {
+      surface: "server",
+      attrs: { cyclic },
+    });
+    cyclicSpan.end("ok");
+  });
+
+  // ContentSafetyTraceSink additionally drops every content_safety drop key (including raw_payload and token).
+  const safeMemory = new MemoryTraceSink();
+  const safeSink = new ContentSafetyTraceSink(safeMemory);
+  const safeTracer = new BasicTracer({ sink: safeSink });
+  const safeSpan = safeTracer.startSpan("server.http.request", {
+    surface: "server",
+    attrs: {
+      route_pattern: "/api/voice/dictation/permits",
+      raw_payload: "SECRET_RAW_PAYLOAD",
+      token: "SECRET_TOKEN",
+      draft_before: "SECRET_SINK_DRAFT",
+      draft_after: "SECRET_SINK_AFTER",
+      contact_hints: ["SECRET_SINK_HINT"],
+    },
+  });
+  safeSpan.addEvent("voice.dictation.permit", {
+    outcome: "issued",
+    raw_payload: "SECRET_EVENT_RAW",
+    token: "SECRET_EVENT_TOKEN",
+    draftAfter: "SECRET_SINK_EVENT_AFTER",
+  });
+  safeSpan.end("ok");
+  safeTracer.emitEvent("voice.dictation.log", {
+    surface: "server",
+    attrs: { outcome: "ok", token: "SECRET_LOG_TOKEN", raw_payload: "SECRET_LOG_RAW", draft_after: "SECRET_SINK_LOG_AFTER" },
+  });
+  const safeDump = JSON.stringify({ spans: safeMemory.getAllSpans(), logs: safeMemory.getAllLogEvents() });
+  for (const secret of [
+    "SECRET_RAW_PAYLOAD",
+    "SECRET_TOKEN",
+    "SECRET_SINK_DRAFT",
+    "SECRET_SINK_AFTER",
+    "SECRET_SINK_HINT",
+    "SECRET_EVENT_RAW",
+    "SECRET_EVENT_TOKEN",
+    "SECRET_SINK_EVENT_AFTER",
+    "SECRET_LOG_TOKEN",
+    "SECRET_LOG_RAW",
+    "SECRET_SINK_LOG_AFTER",
+  ]) {
+    assert.equal(safeDump.includes(secret), false, `secret leaked through ContentSafetyTraceSink: ${safeDump}`);
+  }
+  const rows = traceEventRowsForSpan(safeMemory.getAllSpans()[0]!, TEST_TRACE_RESOURCE);
+  assert.equal(rows.length, 1);
+  assert.equal("draft_before" in rows[0]!, false);
+  assert.equal("draft_after" in rows[0]!, false);
+  assert.equal("contact_hints" in rows[0]!, false);
 });

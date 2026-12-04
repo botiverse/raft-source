@@ -26,7 +26,10 @@ const ANTIGRAVITY_MODEL_DETECTION_DEADLINE_MS = 18_000;
  */
 function listingEnv(): Record<string, string | null> {
   // A function, not a module constant: this module and the driver import each other.
-  return { NO_COLOR: "1", ...Object.fromEntries(Object.keys(ANTIGRAVITY_ENV_OVERRIDES).map((name) => [name, null])) };
+  return {
+    NO_COLOR: "1",
+    ...Object.fromEntries(Object.entries(ANTIGRAVITY_ENV_OVERRIDES).map(([name, value]) => [name, value ?? null])),
+  };
 }
 
 /**

@@ -101,3 +101,22 @@ test("without capture (older shells), hiding snapshots and hides at once", async
   assert.deepEqual(calls, ["setVisible:false"]);
   assert.equal(hook.result.current.snapshot, STILL);
 });
+
+test("mounted while already covered hides at once without waiting for capture", async () => {
+  overlay.covered = true;
+  const element = document.createElement("div");
+  document.body.append(element);
+  const calls: string[] = [];
+  const view = {
+    setBounds: () => {},
+    setVisible: async (visible: boolean, options?: { snapshot?: boolean }) => {
+      calls.push(`setVisible:${visible}${options?.snapshot === false ? ":no-snapshot" : ""}`);
+      return null;
+    },
+    capture: async () => { calls.push("capture"); return STILL; },
+  };
+  const hook = renderHook(() => useNativeViewPlaceholder({ current: element }, view));
+  await flush();
+  assert.deepEqual(calls, ["setVisible:false:no-snapshot"]);
+  assert.equal(hook.result.current.snapshot, null);
+});

@@ -62,13 +62,20 @@ const TABLES: Record<string, TableRule> = {
   oauthClientInstalls: {
     list: "permission-updates",
     sqlName: "oauth_client_installs",
-    listed: new Set(["clientId", "serverId", "status", "approvedScopes", "approvedGroups", "confirmedTextRevisionId"]),
+    listed: new Set(["clientId", "serverId", "status", "approvedScopes", "approvedGroups", "confirmedTextRevisionId", "allowedActionEndpoint"]),
   },
   oauthClients: {
     list: "permission-updates",
     sqlName: "oauth_clients",
     listed: new Set(["serverId", "enabled", "appType", "allowedScopes", "outboundCurrentGroups", "textCurrentRevisionId", "localConfirmedTextRevisionId"]),
     insertsSkipped: true,
+  },
+  // Approve update's endpoint_changed (RFC 076 §17): the endpoint in force
+  // against the installation's allowed_action_endpoint.
+  oauthAppLinkPreviews: {
+    list: "permission-updates",
+    sqlName: "oauth_app_link_previews",
+    listed: new Set(["clientId", "actionEndpoint"]),
   },
   // GET /channels/joint-invites: listPendingJointChannelInvites.
   jointChannelInvites: { list: "joint-invites", sqlName: "joint_channel_invites", listed: "all" },
@@ -87,16 +94,24 @@ const TABLES: Record<string, TableRule> = {
 /**
  * Database functions that write a table behind a list (their latest
  * definition in drizzle/): a call from this server is a write of `table`.
- * The server calls neither today (App Admin decides marketplace reviews); a
- * call added back is checked like any write.
+ * The server calls none today (App Admin decides marketplace reviews); a
+ * call added back is checked like any write. The card URL review writes no
+ * outbox row, so an approved endpoint change reaches Approve update's
+ * endpoint_changed through the 5-minute poll.
  */
 const DB_FUNCTIONS: Record<string, keyof typeof TABLES> = {
   marketplace_approve_permission_review: "oauthClients",
   marketplace_decide_publish_review: "oauthClientInstalls",
+  marketplace_decide_action_endpoint_review: "oauthAppLinkPreviews",
 };
 
 /** `file#function#table` -> why this write needs no ping. */
 const ALLOWED: Record<string, string> = {
+  // channel conversion: the online cancel's set-based thread restore
+  "services/channelConversionService.ts#restoreThreadsSetBased#jointChannelServers":
+    "removes the per-thread joint rows of an online cancel; thread joints never carry invites, and rollbackConversionToSource announces the root joint's invites in the same transaction",
+  "services/channelConversionService.ts#restoreThreadsSetBased#jointChannels":
+    "removes the per-thread joint rows of an online cancel; thread joints never carry invites, and rollbackConversionToSource announces the root joint's invites in the same transaction",
   // permission-updates
   "services/appPromptTextService.ts#ensureCurrentTextRevision#oauthClients":
     "lazily gives an App with no text revision (rows from before migration 0382) its first one; the backfill must find none before app_prompt_text_consent is on anywhere, and with it off text is on no list",

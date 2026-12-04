@@ -163,7 +163,7 @@ test("--no-announcement (through the parser) sends null and says the channel has
   assert.equal(stdout.join(""), "Updated #engineering (public). It has no announcement now.\n");
 });
 
-test("--announcement refusals: a title, a DM or thread target (before any request), and the Server's reason with its next step", async () => {
+test("--announcement refusals: a title, a thread or task target (before any request), non-announcement flags on a DM, and the Server's reason with its next step", async () => {
   const { ctx, patches } = announcementCtx(() => ({
     ok: false, status: 403, data: null,
     error: "Only a channel admin of #engineering or a server owner or admin can set or remove its announcement.",
@@ -171,8 +171,10 @@ test("--announcement refusals: a title, a DM or thread target (before any reques
     suggestedNextAction: "Ask one of them to set it, or post what you wanted to announce as a message in #engineering.",
   }));
   await assert.rejects(async () => { await channelUpdateCommand.handler(ctx, { target: "#engineering", announcement: "Ops rules" }); }, (err: unknown) => err instanceof CliError && err.code === "INVALID_ARG" && /not a title/.test(err.message));
-  await assert.rejects(async () => { await channelUpdateCommand.handler(ctx, { target: "dm:@alice", announcement: ID }); }, (err: unknown) => err instanceof CliError && err.code === "INVALID_TARGET" && /a DM or a thread has none/.test(err.message));
+  await assert.rejects(async () => { await channelUpdateCommand.handler(ctx, { target: "dm:@alice:abc12345", announcement: ID }); }, (err: unknown) => err instanceof CliError && err.code === "INVALID_TARGET" && /a thread or a task has none/.test(err.message));
   await assert.rejects(async () => { await channelUpdateCommand.handler(ctx, { target: "#engineering:abc12345", announcement: false }); }, (err: unknown) => err instanceof CliError && err.code === "INVALID_TARGET");
+  await assert.rejects(async () => { await channelUpdateCommand.handler(ctx, { target: "dm:@alice", name: "new-name", announcement: ID }); }, (err: unknown) => err instanceof CliError && err.code === "INVALID_ARG" && /A DM has no name, description or visibility to change/.test(err.message));
+  await assert.rejects(async () => { await channelUpdateCommand.handler(ctx, { target: "dm:@alice" }); }, (err: unknown) => err instanceof CliError && err.code === "INVALID_ARG");
   assert.deepEqual(patches, []);
   await assert.rejects(async () => { await channelUpdateCommand.handler(ctx, { target: "#engineering", announcement: ID }); }, (err: unknown) => {
     assert.ok(err instanceof CliError);
@@ -181,4 +183,33 @@ test("--announcement refusals: a title, a DM or thread target (before any reques
     assert.equal(err.suggestedNextAction, "Ask one of them to set it, or post what you wanted to announce as a message in #engineering.");
     return true;
   });
+});
+
+test("DM --announcement and --no-announcement patch the DM target directly without server.info()", async () => {
+  const announcement = { artifactId: ID, title: "Shared notes", version: 2, updatedAt: "2026-11-10T07:12:40.000Z" };
+  const { io, stdout } = memoryIo();
+  const requests: Array<{ method: string; path: string; body: unknown }> = [];
+  const createApiClient = () => ({
+    request: async (method: string, path: string, body: unknown): Promise<ApiResponse<unknown>> => {
+      requests.push({ method, path, body });
+      const b = body as { announcement?: string | null };
+      return {
+        ok: true,
+        status: 200,
+        error: null,
+        data: { id: "dm-1", name: "dm:internal", type: "dm", target: "dm:@alice", announcement: b.announcement === null ? null : announcement },
+      };
+    },
+  }) as any;
+  const program = buildRaftProgram({ io, env: {}, loadAgentContext: () => agentContext, createApiClient });
+  await program.parseAsync(["channel", "update", "--target", "dm:@alice", "--announcement", ID], { from: "user" });
+  await program.parseAsync(["channel", "update", "--target", "dm:@alice", "--no-announcement"], { from: "user" });
+  assert.deepEqual(requests, [
+    { method: "PATCH", path: "/internal/agent-api/channels/dm%3A%40alice", body: { announcement: ID } },
+    { method: "PATCH", path: "/internal/agent-api/channels/dm%3A%40alice", body: { announcement: null } },
+  ]);
+  assert.equal(
+    stdout.join(""),
+    `Updated dm:@alice.\nAnnouncement: "Shared notes" (${ID}, v2, updated 2026-11-10 07:12Z) — read: raft artifact read ${ID}\nUpdated dm:@alice. It has no announcement now.\n`,
+  );
 });

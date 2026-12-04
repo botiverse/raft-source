@@ -8,6 +8,10 @@
 // Types only: no runtime, so the preload (sandboxed) and the web share it
 // without either loading the other's code. Every value crosses the
 // contextBridge structured clone: plain data, functions and promises only.
+//
+// Add new members as optional, and have the web check for them: older
+// installed apps lack them. Each desktop publish reports whether the published
+// app's bridge still serves this one (apps/desktop/scripts/bridgeCompat.mjs).
 
 import type { DesktopNotificationKind } from "./desktopNotifications";
 
@@ -53,8 +57,40 @@ export interface DesktopSystemResume {
  */
 export type DesktopTitleBarMode = "overlay" | "native";
 
+/**
+ * Raft Desktop's per-launch id (DesktopLaunchInfo.launchId): a random v4 UUID, minted
+ * only by the desktop preload's shape check (apps/desktop/src/main/launchId.ts).
+ */
+export type DesktopLaunchId = string & { readonly __brand: "DesktopLaunchId" };
+
+/**
+ * Which launch and which of its app pages this is, to group boot telemetry.
+ * Main passes both or neither (an older shell: neither).
+ */
+export type DesktopLaunchIds =
+  | {
+      /**
+       * A random id the shell made when this app process started (crypto.randomUUID),
+       * the same for every page of the launch. In memory only: never written to disk
+       * or any store, gone when the process exits; not derived from the user,
+       * machine, install or time. Only for grouping boot-phase telemetry
+       * (slock.web.boot_timing and the boot /auth/refresh, /auth/me requests): not a
+       * long-term identifier, never sent to third parties.
+       */
+      launchId: DesktopLaunchId;
+      /**
+       * Which of the launch's app pages this is: 0 for the first the process
+       * created, then one more per page across all windows (each main window's
+       * page and each server's page). A page keeps its number across its own
+       * reloads (crash recovery, frontend update), so one seq can cover more
+       * than one boot of that page.
+       */
+      windowSeq: number;
+    }
+  | { launchId?: never; windowSeq?: never };
+
 /** How the shell opened this window (preload, read synchronously at boot). */
-export interface DesktopLaunchInfo {
+export type DesktopLaunchInfo = {
   /**
    * The in-app route (pathname + search) the window's first load reopened
    * after an update restart, or null for a normal launch. That load arrives
@@ -62,6 +98,36 @@ export interface DesktopLaunchInfo {
    * there: the web treats it like a reload, not a message-link landing.
    */
   resumedRoute: string | null;
+} & DesktopLaunchIds;
+
+/** Where this install was downloaded from, as far as Raft Desktop could read it (main/installSource.ts). */
+export interface DesktopInstallSource {
+  os: "windows" | "macos" | "linux";
+  store: "raft_download" | "unknown";
+  /** No Raft data was on this machine before. */
+  fresh_install: boolean;
+  /** Nobody signed in here yet and the download is recent: a sign-up now came from it. */
+  signup: boolean;
+  /**
+   * macOS, when no values were read: `dmg_not_mounted` (the Raft dmg was not
+   * mounted at the first launch), `name_no_token` (it was, its file name has no
+   * source token), `token_unknown` (the server does not know the token),
+   * `lookup_unanswered` (the server could not be asked before someone signed
+   * in or the week was over).
+   */
+  reason?: "dmg_not_mounted" | "name_no_token" | "token_unknown" | "lookup_unanswered";
+  /** The download link's own values, unchecked: pass them through the campaign rules. */
+  utm_source?: string;
+  utm_medium?: string;
+  utm_campaign?: string;
+  ref_domain?: string;
+}
+
+export interface DesktopInstallSourceBridge {
+  /** Null once it was reported, and on installs older than this. */
+  get(): Promise<DesktopInstallSource | null>;
+  signedIn(): void;
+  reported(): void;
 }
 
 /** The caption-button overlay's colours (#rrggbb). */
@@ -171,6 +237,15 @@ export interface DesktopObjectWindowsBridge {
    * traffic lights in the row. Absent on shells that predate it.
    */
   setTitleBarOverlay?(frameName: string, overlay: DesktopTitleBarOverlay): void;
+  /**
+   * Trackpad pinch zoom (Chromium's visual zoom, as in Chrome) in an object
+   * window: allowed (from 1x up to the shell's maximum) or not (the shell's
+   * default, as in the main window). Either way the window's pinch zoom goes
+   * back to 1x, so the web calls it each time the window shows a new object
+   * (its open, a plain open replacing its object). Absent on shells that
+   * predate it (no pinch zoom there).
+   */
+  setPinchZoom?(frameName: string, allowed: boolean): void;
   /**
    * An object window entered or left full screen (macOS hides its traffic
    * lights there, Windows / Linux its caption buttons), by frame name; also
@@ -450,6 +525,16 @@ export interface DesktopComputerBridge {
 }
 
 /** The app's own update, as the shell reports it. */
+/** One update telemetry record on its way from main to the window that sends it. */
+export interface DesktopUpdateTraceRecord {
+  name: "desktop.update.check" | "desktop.update.download" | "desktop.update.install" | "desktop.update.applied" | "desktop.update.swap" | "desktop.window.recovery" | "desktop.memory";
+  attrs: Record<string, string | number | boolean | null>;
+  /** A download's span (epoch ms) and whether it succeeded; absent on the others, which are events. */
+  startMs?: number;
+  endMs?: number;
+  ok?: boolean;
+}
+
 export type DesktopAppUpdateStatus = (
   | { state: "unsupported" }
   | { state: "idle" }
@@ -536,6 +621,11 @@ export interface DesktopWebPreviewState {
   canGoBack: boolean;
   canGoForward: boolean;
   loading: boolean;
+  /**
+   * Counts the new documents the page started to load in its main frame. The tab strip shows its spinner only once a
+   * load has gone on for a while, timed from the latest of these. Absent on shells that predate it: from `loading`.
+   */
+  loadStart?: number;
 }
 
 /**
@@ -615,6 +705,18 @@ export interface DesktopWebPreviewTabState extends DesktopWebPreviewState {
   audible?: boolean;
   /** The person muted the tab (`setMuted`). Absent on shells that predate it. */
   muted?: boolean;
+  /**
+   * The page's own icon (#proj-workspace:#420), as the shell fetched it in the tab's session: a PNG data URL
+   * (`data:image/png;base64,…`, 32px square), never an address. Null: the page has none the shell could use; absent:
+   * a shell that predates it. The web shows nothing else of it, and shows the globe without one.
+   */
+  favicon?: string | null;
+  /**
+   * The tab's page is held hidden until it has drawn its first document (a Raft App's page in the main area,
+   * #proj-workspace:#441): the web shows its opening state in the page's place. Absent or false: the page shows as it
+   * comes (and on shells that predate it).
+   */
+  opening?: boolean;
 }
 
 /**
@@ -623,9 +725,16 @@ export interface DesktopWebPreviewTabState extends DesktopWebPreviewState {
  * window, target=_blank, window.open), behind the tab in front when
  * `background`, placed after the tab that asked (`openerTabId`); or a
  * `command`.
+ *
+ * `outsideApp`: the tab that asked is a Raft App's, and `url` is outside that
+ * App's own origin (a link, a form, a script or a window of the App's page that
+ * leaves it). The App's tab keeps the App's page, and the web opens `url` as
+ * How web links open says for another site (a tab of its own beside the
+ * conversation, or the system browser), or as an installed App's tab when it
+ * is one. A web that predates it opens a tab, as for any `open-tab`.
  */
 export type DesktopWebPreviewTabRequest =
-  | { type: "open-tab"; url: string; background: boolean; openerTabId: string }
+  | { type: "open-tab"; url: string; background: boolean; openerTabId: string; outsideApp?: boolean }
   /**
    * A browser command pressed with the keyboard focus in a tab's page
    * (`tabId`), which acts on the tab list: close that tab, a new tab, the
@@ -654,6 +763,8 @@ export interface DesktopWebPreviewListedTab {
   url: string | null;
   title: string;
   loading: boolean;
+  /** As DesktopWebPreviewState.loadStart. */
+  loadStart?: number;
 }
 
 /** One conversation's browser in that list: its tabs in order and the one in front. */
@@ -706,6 +817,23 @@ export interface DesktopWebPreviewInUse {
 }
 
 /**
+ * A tab of the built-in browser opened as a Raft App's (DesktopWebPreviewTabIntent `open` with `app`): `origin` is
+ * the origin of the App's link that was opened (`new URL(url).origin`). While the tab is the App's,
+ * its top-level navigations to that origin, and only those, carry the request header `Raft-Host: desktop`, so the
+ * App's server can start its "Log in with Raft" at once (which the shell takes in the app: Sign in with Raft). The
+ * header names the client, never the person; the User-Agent is unchanged. The shell refuses the mark (the tab opens
+ * as an ordinary one) unless `origin` is the opened address's own, https (http only on loopback, in a build that is
+ * not packaged), and not one of Raft's own hosts. The mark ends with the tab, with an address typed into it, and with
+ * an ordinary open that lands on it; a tab restored after a restart is no App's.
+ *
+ * Only on the shell's list (DesktopWebPreviewTabListBridge): `DesktopWebPreviewTabsBridge.open` takes no such option,
+ * as every shell that knows App tabs keeps the list itself, and a web uses the list wherever the shell has one.
+ */
+export interface DesktopWebPreviewAppTab {
+  origin: string;
+}
+
+/**
  * What the web asks of the shell's tab list. The shell validates every part
  * (an address by the same rule as an open) and keeps its own caps:
  * - `open`: `url` in front, in the tab already on it, else a new tab (at the
@@ -729,15 +857,57 @@ export interface DesktopWebPreviewInUse {
  *   after this one; a pinned tab is never closed by them.
  */
 export type DesktopWebPreviewTabIntent =
-  | { type: "open"; owner: string; url: string }
+  /**
+   * `app`: the person opened a Raft App from Raft's own App entry (an App link card's link, or any link to an App
+   * installed on the Server), so the tab the open lands on is that App's (DesktopWebPreviewAppTab). Absent: an
+   * ordinary open, and the tab it lands on is no App's (any mark it had goes). Ignored on shells that predate it: the
+   * tab opens as an ordinary one.
+   */
+  | { type: "open"; owner: string; url: string; app?: DesktopWebPreviewAppTab }
   | { type: "open-tab"; owner: string; url: string; background?: boolean; afterTabId?: string }
   | { type: "new-tab"; owner: string }
   | { type: "activate"; owner: string; tabId: string }
   | { type: "close-tab"; owner: string; tabId: string }
   | { type: "move"; owner: string; tabId: string; to: string }
-  | { type: "navigate"; owner: string; tabId: string; url: string }
+  /**
+   * Loads `url` in `tabId`. `app`: marks `tabId` as that Raft App's in place (e.g. launching an App or recent App page
+   * from the New Tab page, #proj-workspace:#445); absent clears any App mark on a non-rail tab.
+   */
+  | { type: "navigate"; owner: string; tabId: string; url: string; app?: DesktopWebPreviewAppTab }
   | { type: "pin" | "unpin" | "duplicate" | "close-others" | "close-right"; owner: string; tabId: string }
   | { type: "close"; owner: string };
+
+/**
+ * One recently opened side-browser page (#proj-workspace:#445), kept locally by the shell per (account, server).
+ * App pages carry `appOrigin` (their icon and name are read live from the Server's App list); other pages may carry
+ * their decoded PNG data URL `favicon` (<= 64 KB).
+ */
+export interface DesktopWebPreviewRecentPage {
+  url: string;
+  title: string;
+  favicon?: string;
+  appOrigin?: string;
+  at: number;
+}
+
+/** Updated recent-page list for one Server (DesktopWebPreviewRecentBridge.onChange). */
+export interface DesktopWebPreviewRecentUpdate {
+  serverId: string;
+  pages: DesktopWebPreviewRecentPage[];
+}
+
+/**
+ * Recently opened side-browser pages, owned by the shell per (account, server) and persisted in the encrypted tabs
+ * file (#proj-workspace:#445). Never includes rail-owned main-area App pages, error pages, or credential-query URLs.
+ */
+export interface DesktopWebPreviewRecentBridge {
+  /** Recent pages for `serverId`, newest first (up to 20). */
+  get(serverId: string): Promise<DesktopWebPreviewRecentPage[]>;
+  /** Removes the entry matching `url` in `serverId` and resolves with that Server's updated list. */
+  remove(serverId: string, url: string): Promise<DesktopWebPreviewRecentPage[]>;
+  /** Fires after any Server's recent list changes (record, title/favicon update, or remove). Sign-out clearing is handled by the web's own account reset. */
+  onChange(handler: (update: DesktopWebPreviewRecentUpdate) => void): () => void;
+}
 
 /**
  * The built-in browser's tab list, owned by the shell (#proj-workspace:#295):
@@ -777,7 +947,7 @@ export interface DesktopWebPreviewTabListBridge {
    * pages' rules, its clock stopped while it does), but only while its conversation is one the web said it can mark
    * (`setMarkable`). Absent (a web from before): such a page is closed on leaving.
    */
-  present(owner: string | null, showing: boolean, options?: { backgroundMedia?: boolean; inUseMarks?: boolean }): void;
+  present(owner: string | null, showing: boolean, options?: { backgroundMedia?: boolean; inUseMarks?: boolean; serverId?: string | null }): void;
   /** The list after each change. Returns unsubscribe. */
   onChange(handler: (list: DesktopWebPreviewTabList) => void): () => void;
   /**
@@ -800,10 +970,22 @@ export interface DesktopWebPreviewTabListBridge {
    * of the five (the shell would refuse them).
    */
   pins?: true;
+  /**
+   * The shell keeps rail-owned browsers (task #415 step 3; railBrowserOwner, `rail:<serverId>:<clientId>`): an App
+   * opened from the rail into the main area, attached to no conversation. Its strip is its own tabs only (the pinned
+   * tabs never lead it, and it never counts against a pin); an `open` on one that is already there lands on its tab
+   * in front without loading it again (marking it the App's when `app` is given, wherever the App's page went); a
+   * `navigate` of its App tab to the App's own origin keeps the mark; `open-tab`, `new-tab`, `move` and the tab
+   * menu's intents are refused for it. Its pages are kept as any conversation's left (webPreviewKeep.ts). Absent on
+   * a shell from before: the web opens an App beside a conversation instead, as before.
+   */
+  railTabs?: true;
+  /** Recently opened side-browser pages per Server (#proj-workspace:#445). Absent on shells that predate it. */
+  recent?: DesktopWebPreviewRecentBridge;
 }
 
 /**
- * The built-in browser's tabs (desktop_web_preview_view_v0): one native view
+ * The built-in browser's tabs: one native view
  * per tab, each under the same rules as the single view (session partition,
  * http(s) only, not Raft's own hosts). The web names the tabs (1 to 64 of
  * A–Z a–z 0–9 _ -) and keeps their order and titles; the shell keeps the
@@ -843,6 +1025,8 @@ export interface DesktopWebPreviewTabsBridge {
   setVisible(visible: boolean, options?: DesktopWebPreviewHideOptions): Promise<string | null>;
   /** As DesktopWebPreviewBridge.capture, of the active tab's page. */
   capture?(): Promise<string | null>;
+  /** As DesktopWebPreviewBridge.raisesPage. */
+  raisesPage?: true;
   /** Each tab's page after each change. Returns unsubscribe. */
   onState(handler: (state: DesktopWebPreviewTabState) => void): () => void;
   /** What a tab's page asks the browser for. Returns unsubscribe. Absent on shells that predate it: a page's new windows go to the system browser. */
@@ -901,13 +1085,13 @@ export interface DesktopWebPreviewRaftSignInRequest {
 }
 
 /**
- * "Sign in with Raft" from a page of the built-in browser
- * (desktop_browser_raft_sign_in_v0), without a second Raft sign-in: the shell
- * stops the page's navigation to Raft's authorize endpoint, asks the server
- * about it, and has the web show Raft's consent in the app's own window. The
- * web approves with its own session and hands the app's return address back;
- * the shell loads it in the tab that asked, after checking it. Absent on
- * shells that predate it: that navigation is only stopped, as before.
+ * "Sign in with Raft" from a page of the built-in browser, without a second
+ * Raft sign-in: the shell stops the page's navigation to Raft's authorize
+ * endpoint, asks the server about it, and has the web show Raft's consent in
+ * the app's own window. The web approves with its own session and hands the
+ * app's return address back; the shell loads it in the tab that asked, after
+ * checking it. Absent on shells that predate it: that navigation is only
+ * stopped, as before.
  */
 export interface DesktopWebPreviewRaftSignInBridge {
   /**
@@ -934,23 +1118,35 @@ export interface DesktopWebPreviewRaftSignInBridge {
   onClosed(handler: (requestId: string) => void): () => void;
   /** The address the consent would have navigated to (the app's return address with the code, or with an error). One use. */
   complete(requestId: string, url: string): void;
-  /** The person dismissed the consent. */
+  /**
+   * The person dismissed the consent the web showed (only one it checked and showed: never one it would not show,
+   * which is `refuse`). The shell tells the App as OAuth says: its tab loads the return address with
+   * `error=access_denied` and the request's `state`. Shells that predate it leave the tab where it was.
+   */
   cancel(requestId: string): void;
   /**
    * The web will not show the consent for this request (it names another return address than the App is registered
-   * with, or carries what Raft has no words for): the request ends as with `cancel`, and its tab says Raft's sign-in
-   * was not available there. Absent on shells that predate it: `cancel` then.
+   * with, or carries what Raft has no words for): the request ends with nothing loaded in its tab, which says Raft's
+   * sign-in was not available there. Absent on shells that predate it: `cancel` then.
    */
   refuse?(requestId: string): void;
 }
 
-/** setVisible(false)'s options. `snapshot: false` hides without taking a snapshot (the web already shows its still). */
+/**
+ * setVisible(false)'s options. `snapshot: false` hides without taking a snapshot (the web already shows its still).
+ * `raise: true` (only where the bridge says `raisesPage`): nothing hides; the shell raises the window's page above the
+ * view instead, so the web's overlay draws over the live page through the hole the web cut over its placeholder.
+ */
 export interface DesktopWebPreviewHideOptions {
   snapshot?: boolean;
+  raise?: boolean;
 }
 
+/** What the person did inside the showing native browser view that the app's own document never sees. */
+export type DesktopWebPreviewLeaveKind = "press";
+
 /**
- * The web preview's real browser view (desktop_web_preview_view_v0): one
+ * The web preview's real browser view: one
  * Electron WebContentsView per window, in its own session partition, laid
  * over the web panel's placeholder. The shell validates every input (http(s)
  * only, not Raft's own hosts; finite bounds). Absent on shells without it:
@@ -982,6 +1178,16 @@ export interface DesktopWebPreviewBridge {
    * and hides at once.
    */
   capture?(): Promise<string | null>;
+  /**
+   * The shell raises this page above its native views while an overlay
+   * covers one (setVisible(false, { raise: true })), instead of hiding the
+   * view: the web cuts a hole in its own layers over the placeholder and the
+   * live page shows through it, under the overlay. Present only on the main
+   * window's page of a shell whose main window holds its page in a view
+   * (Canary's page-view window); absent everywhere else (Stable, older
+   * shells, object windows): the web keeps the still.
+   */
+  raisesPage?: true;
   /** The view's page after each change. Returns unsubscribe. */
   onState(handler: (state: DesktopWebPreviewState) => void): () => void;
   /**
@@ -993,10 +1199,81 @@ export interface DesktopWebPreviewBridge {
   offerLinkMenu?(url: string): void;
   /** The person picked Open Beside in that menu, for the address offered. Returns unsubscribe. */
   onOpenLinkBeside?(handler: (url: string) => void): () => void;
+  /**
+   * The person pressed inside the showing native browser view (`mouseDown` or `gestureTapDown` on
+   * the single view or the active tab's view). Returns unsubscribe. Absent on shells that predate it.
+   */
+  onLeave?(handler: (kind: DesktopWebPreviewLeaveKind) => void): () => void;
   /** The built-in browser's tabs. Absent on shells that predate them: one page, through the methods above. */
   tabs?: DesktopWebPreviewTabsBridge;
   /** Sign in with Raft from a page of the built-in browser. Absent on shells that predate it. */
   raftSignIn?: DesktopWebPreviewRaftSignInBridge;
+}
+
+/**
+ * One page per server in the main window (#proj-desktop:#35). Present only
+ * while the shell runs that way (on for this launch, see
+ * DesktopServerViewsFlagBridge); absent otherwise, and the web then switches
+ * servers the way it always has.
+ */
+export interface DesktopServerViewsBridge {
+  /** The server this page is fixed to, known from its first frame; null on the window's own page, which follows the web's current server. */
+  readonly serverId: string | null;
+  /** The window's own page says which server it shows: at boot and whenever that changes (null: none yet). Closes nothing. */
+  reportRootServer(serverId: string | null): void;
+  /** The window's own page says the person signed out or switched account: every other server's page closes, with its small windows. Sent while the window's own page is loading, it is applied when that load ends, to the pages open at the call. */
+  signedOut(): void;
+  /**
+   * Bring `serverId`'s page to the front, making it if needed; `route` (an
+   * in-app path) opens there. Resolves false when the shell did not take it
+   * over: the web then switches in place, as before.
+   */
+  activate(serverId: string, route?: string): Promise<boolean>;
+  /** A route for this page from the shell (an activation of a page that already exists). Returns an unsubscribe. */
+  onNavigate(handler: (route: string) => void): () => void;
+}
+
+/**
+ * What Raft Desktop says about the machine for the page's traces (main
+ * machineInfo.ts): closed tokens and numbers only, no names, paths or ids.
+ */
+export interface DesktopMachineInfo {
+  os_name: "macos" | "windows" | "linux" | "other";
+  /** macOS major ("15"), Windows major.minor.build ("10.0.26100"), Linux kernel major.minor ("6.8"). */
+  os_version: string | null;
+  /** Total memory, whole GB. */
+  memory_gb: number | null;
+  /** Logical cores. */
+  cores: number | null;
+  /** app.isHardwareAccelerationEnabled(). */
+  hardware_acceleration: boolean | null;
+  /** app.getGPUFeatureStatus().gpu_compositing: `enabled`, `disabled_software` (Chromium fell back to software), … */
+  gpu_compositing: string | null;
+  /** The active GPU's PCI vendor as a name (`nvidia`, `amd`, `intel`, `apple`, `microsoft` for the basic render driver, `other`, …). */
+  gpu_vendor: string | null;
+  /** Its PCI device id, 4 hex digits (the model). */
+  gpu_device: string | null;
+  channel: "release" | "preview" | "canary";
+}
+
+/**
+ * Where the web tells the shell the signed-in person's `desktop_server_views_v0`
+ * (DESKTOP_SERVER_VIEWS_FEATURE_FLAG_KEY, #proj-desktop:#56). The shell decides
+ * whether to run one page per server before any page loads, so it keeps the
+ * last answer (per person) and applies it at the NEXT launch, on and off alike.
+ * Present on every shell that reads it, whether or not this launch runs that
+ * way; absent on shells that predate it (the web then reports nothing).
+ */
+export interface DesktopServerViewsFlagBridge {
+  /**
+   * The flag's explicit answer for this signed-in person. Send only a definite on or off, never a failed or
+   * undetermined evaluation. `reason` is the evaluation's reason as the server gave it (`lab_rule` when a Lab
+   * turned it on, `user_rule` for a user allow rule, ...), so the shell's telemetry can tell them apart. Optional
+   * both ways: a web that predates it omits it, and a shell that predates it ignores it.
+   */
+  report(userId: string, enabled: boolean, reason?: string): void;
+  /** The person signed out or switched account: forget the kept answer, so it never applies to whoever signs in next. */
+  clear(): void;
 }
 
 export interface RaftDesktopBridge {
@@ -1021,6 +1298,14 @@ export interface RaftDesktopBridge {
   };
   /** The desktop app's own version (e.g. "1.21.40"). */
   getAppVersion(): Promise<string>;
+  /** Coarse facts about the machine for traces, once per launch (DesktopMachineInfo). Absent on shells that predate it. */
+  getMachineInfo?(): Promise<DesktopMachineInfo | null>;
+  /** Absent on shells that predate it, and on Preview / Canary builds' main it answers null. */
+  installSource?: DesktopInstallSourceBridge;
+  /** One page per server (DesktopServerViewsBridge); absent unless the shell runs that way. */
+  serverViews?: DesktopServerViewsBridge;
+  /** The per-person switch for serverViews, applied at the next launch (DesktopServerViewsFlagBridge). Absent on shells that predate it. */
+  serverViewsFlag?: DesktopServerViewsFlagBridge;
   isFocused(): Promise<boolean>;
   onFocusChange(handler: (focused: boolean) => void): () => void;
   isFullScreen(): Promise<boolean>;
@@ -1093,9 +1378,72 @@ export interface RaftDesktopBridge {
     checkNow(): void;
     claimWhatsNew(): Promise<string | null>;
     downloadInstaller(): void;
+    /** Update telemetry for this window to send (desktopUpdateTrace.ts). Records from before it subscribed replay. Absent on shells that predate it. */
+    onTrace?(handler: (record: DesktopUpdateTraceRecord) => void): () => void;
   };
   /** The web preview's native browser view. Absent on shells that predate it. */
   webPreview?: DesktopWebPreviewBridge;
   /** Which pane of the workspace holds the keyboard focus, for its keys. Absent on shells that predate it. */
   paneFocus?: DesktopPaneFocusBridge;
+  /** Downloads saved by the app itself into the Downloads folder. Absent on shells that predate it. */
+  downloads?: DesktopDownloadsBridge;
+}
+
+/** One download the desktop app saves itself (main/appDownloads.ts mints it); opaque to the web. */
+export type DesktopDownloadId = string & { readonly __brand: "DesktopDownloadId" };
+
+export type DesktopDownloadPhase = "progressing" | "completed" | "failed" | "cancelled";
+
+/**
+ * Where a download is, as main tells the page that started it. `filename`, while it runs and once completed, is the
+ * name it is saved under in the Downloads folder (already made unique: `clip (1).mp4`); once failed or cancelled it
+ * is the name it was asked under (`clip.mp4`), since nothing was saved. The folder and full path stay in main.
+ * `totalBytes` is 0 while unknown. `openable` is false for a file the app won't open itself (an app, a script, a web
+ * page): only Show in Folder.
+ */
+export interface DesktopDownloadState {
+  id: DesktopDownloadId;
+  filename: string;
+  phase: DesktopDownloadPhase;
+  receivedBytes: number;
+  totalBytes: number;
+  openable: boolean;
+  /**
+   * "browser": a page of the built-in browser started it (#proj-desktop:#58). No Raft button shows its loading state,
+   * so its toast shows while it runs, with Cancel. Absent: the app's own (or a shell that predates it).
+   */
+  source?: "browser";
+  /**
+   * Why a failed one wasn't saved, when it is a refusal and not a failure: "rate", the built-in browser's tabs of a
+   * window save one download every few seconds, and this one came sooner. Absent: it failed.
+   */
+  reason?: "rate";
+  /** A refused one main can hand to the system browser (openInBrowser): an http(s) address; never a blob: or data:. */
+  inBrowser?: boolean;
+}
+
+/**
+ * In-app downloads (#proj-desktop:#55): the page never picks where a file goes. `start` hands main a Raft file's
+ * address (a signed storage URL from the API, which a cross-origin `<a download>` can't save in place); main saves it
+ * into the Downloads folder under a name that never overwrites. A blob the page saves (`<a download>` of a blob:)
+ * goes the same way without `start`. Every one of them is reported through `onState` until it ends.
+ */
+export interface DesktopDownloadsBridge {
+  /**
+   * Resolves with the download's id, or null when main refused the address: not one of Raft's own sources (the
+   * configured API origin, Raft's attachment storage), or credentials in it. The page then uses `<a download>`.
+   */
+  start(request: { url: string; filename: string }): Promise<DesktopDownloadId | null>;
+  onState(handler: (state: DesktopDownloadState) => void): () => void;
+  /** Shows the finished file in Finder / Explorer / the file manager. */
+  showInFolder(id: DesktopDownloadId): void;
+  /** Opens the finished file with its default app; resolves false when main won't (not openable, gone, failed). */
+  open(id: DesktopDownloadId): Promise<boolean>;
+  /**
+   * Stops a running download (its toast's Cancel, #proj-desktop:#58): main removes what it had written and reports it
+   * cancelled. Absent on shells that predate it.
+   */
+  cancel?(id: DesktopDownloadId): void;
+  /** Hands a refused download (`inBrowser`) to the system browser; main keeps its address. Absent on older shells. */
+  openInBrowser?(id: DesktopDownloadId): void;
 }

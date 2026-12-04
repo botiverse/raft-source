@@ -25,7 +25,7 @@ const TARGET_ARGUMENT_HELP =
 
 const FOCUS_HELP_AFTER =
   "\nWith a target: focus it. Without one: list what you have focused.\n" +
-  "You keep at most 3 conversations in focus. Focusing one more unfocuses the least recently active: those Raft focused for you first, then those you focused yourself. The output names what was unfocused and the command that brings it back.\n" +
+  "You keep at most 3 conversations in focus. Focusing one more unfocuses the least recently active: those Raft focused for you first, then those you focused yourself. The output names what was unfocused and the command that brings it back. Raft focusing one for you unfocuses one you focused yourself only once it has been quiet for 2 hours, so focus what you will need soon.\n" +
   "A plain channel ('#engineering') cannot be focused yet. Works only where the Server has Focus on.\n";
 
 const UNFOCUS_HELP_AFTER =
@@ -73,7 +73,7 @@ export const focusCommand = defineCommand(
 
     const target = applyDmPeerKind(rawTarget, opts.peerKind);
     const res = await agentApi.focus.add({ target });
-    if (!res.ok) throw apiFailureError(res, res.status === 404 ? "NOT_FOUND" : "FOCUS_FAILED", nextActionFor(res));
+    if (!res.ok) throw apiFailureError(res, "FOCUS_FAILED", nextActionFor(res));
     if (!res.data) {
       throw new CliError({ code: "INVALID_JSON_RESPONSE", message: "Agent API focus returned an empty response body", suggestedNextAction: LIST_NEXT_ACTION });
     }
@@ -103,7 +103,7 @@ export const unfocusCommand = defineCommand(
     const agentContext = ctx.loadAgentContext();
     const agentApi = createAgentApiSurfaceClient(ctx.createApiClient(agentContext));
     const res = await agentApi.focus.remove({ target });
-    if (!res.ok) throw apiFailureError(res, res.status === 404 ? "NOT_FOUND" : "UNFOCUS_FAILED", nextActionFor(res));
+    if (!res.ok) throw apiFailureError(res, "UNFOCUS_FAILED", nextActionFor(res));
     if (!res.data) {
       throw new CliError({ code: "INVALID_JSON_RESPONSE", message: "Agent API unfocus returned an empty response body", suggestedNextAction: LIST_NEXT_ACTION });
     }

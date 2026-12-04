@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { agentInboxPushPausedNoticeText, agentReadinessBlockedNoticeText, agentPauseRetryCappedNoticeText, agentStartFailurePausedNoticeText, agentStartTimeoutPausedNoticeText } from "./agentActionRequiredNoticeService";
+import { agentInboxPushPausedNoticeText, agentModelUnavailableNoticeText, agentReadinessBlockedNoticeText, agentPauseRetryCappedNoticeText, agentStartFailurePausedNoticeText, agentStartTimeoutPausedNoticeText } from "./agentActionRequiredNoticeService";
 
 test("the start-timeout pause notice names the model, says when Raft tries again, and how to resume now", () => {
   assert.equal(
@@ -101,5 +101,38 @@ test("#68: one readiness notice names every agent a machine login holds, who act
   assert.match(
     agentReadinessBlockedNoticeText({ code: "a_code_from_the_future", runtime: "claude", computerName: "box", machineLogin: false, agentNames: ["ada"], agentUrl: "https://raft.example/s/acme/agent/a1" }),
     /^@ada can't reply right now: something on the computer "box" needs attention\. Messages are kept[^\n]*\nAgent page: https:\/\/raft\.example\/s\/acme\/agent\/a1$/,
+  );
+});
+
+test("#proj-notification:#8: model_unavailable notice states agent, model, advisory vs blocked, and Change model link", () => {
+  assert.equal(
+    agentModelUnavailableNoticeText({
+      agentName: "muse",
+      runtime: "antigravity",
+      model: "gemini-4-neon",
+      computerName: "Mac mini",
+      advisory: true,
+      agentUrl: "https://raft.example/s/acme/agent/a1",
+    }),
+    [
+      "@muse's model (gemini-4-neon) is no longer offered by Antigravity CLI on the computer \"Mac mini\".",
+      "It is still working for now, but its next session won't start until you pick another model.",
+      "Change model: https://raft.example/s/acme/agent/a1",
+    ].join("\n"),
+  );
+  assert.equal(
+    agentModelUnavailableNoticeText({
+      agentName: "muse",
+      runtime: "antigravity",
+      model: "gemini-4-neon",
+      computerName: "Mac mini",
+      advisory: false,
+      agentUrl: "https://raft.example/s/acme/agent/a1",
+    }),
+    [
+      "@muse can't start: Antigravity CLI on the computer \"Mac mini\" no longer offers gemini-4-neon.",
+      "Pick another model to resume. Messages are kept.",
+      "Change model: https://raft.example/s/acme/agent/a1",
+    ].join("\n"),
   );
 });

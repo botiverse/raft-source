@@ -10,6 +10,7 @@ import { agents, channelAgents, messages, tasks, users } from "../db/schema";
 import { createChannel, addHuman } from "./channelService";
 import { createServer } from "./serverService";
 import * as taskService from "./taskService";
+import { seedPreV2Tasks } from "../test/integration/preV2Task";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -109,7 +110,7 @@ async function makeShape(
   const taskNumber = await nextNumber(channelId);
 
   if (shape === "v14") {
-    const { tasks: [row], hostMessages: [host] } = await taskService.createTasks(
+    const { tasks: [row], hostMessages: [host] } = await seedPreV2Tasks(
       channelId, "user", ownerId, [{ title: `${shape} task` }],
     );
     return { id: row.id, taskNumber: row.taskNumber, hostMessageId: host.id };
@@ -182,7 +183,8 @@ for (const actorKind of ["user", "agent"] as const) {
         await taskService.updateTaskStatus(made.id, "in_review", actorId, actorKind),
         `${where} → in_review`,
       );
-      assert.equal(statusOf(review), "in_review", where);
+      // in_review is retired (task v2 is the only mode): stored as in_progress.
+      assert.equal(statusOf(review), "in_progress", where);
       const done = unwrap(
         await taskService.updateTaskStatus(made.id, "done", actorId, actorKind),
         `${where} → done`,

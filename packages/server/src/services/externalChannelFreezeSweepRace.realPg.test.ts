@@ -7,7 +7,6 @@ import { describe } from "vitest";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import pg from "pg";
-import { EXTERNAL_CHANNELS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import * as schema from "../db/schema";
 import { externalFreezeLaunchBackfill, featureFlagRules, featureFlags, serverExternalFreezes, servers, users } from "../db/schema";
@@ -16,17 +15,21 @@ import { acceptJointChannelInvite, addHuman, archiveChannel, createChannel, crea
 import { __setExternalFreezeProbeForTests, reconcileExternalFreezeForBillingChange, sweepExternalChannelFreezes } from "./externalChannelFreezeService";
 import { createServer as createServerService, transitionMemberRole } from "./serverService";
 import { countExternalChannelsOfServer, getExternalFreezeOfChannel } from "./externalChannelFreezeState";
+import { ExternalChannelLimitError } from "./externalChannelLimitService";
 import { seedBoundGuest } from "../test/guestFixture";
 
-// The free plan's external channel freeze, sweep against a joint accept on
-// real PostgreSQL: the sweep counts a server under that server's admission
-// lock, and an ordinary joint accept takes the admission locks of the
-// connecting server and of the joint's host, so a sweep stopped right after
-// counting cannot write a stale answer over the accept that makes the server
-// over (as the connecting server, or as the host). No deadlock either.
-// Also: an accept first against the sweep on the host, a joint accept against
-// a role change on the free host (either order), and an archive's reconcile
-// against a downgrade (eligibility read under the freeze row lock).
+// The free plan's external channel freeze on real PostgreSQL. The sweep counts
+// a server under that server's admission lock. A joint accept can no longer
+// make a free server over (the external channel rule refuses it, for the
+// connecting server and for the host); it still takes both admission locks,
+// so against a sweep stopped after counting it waits, then is refused, and
+// nothing stale is written. What makes a server over now is a downgrade (the
+// billing hook, under the same admission lock): a sweep stopped after counting
+// cannot write a stale answer over it, and a sweep after a stopped downgrade
+// waits for it; the row stays either way. No deadlock. Also: a joint accept
+// (refused, its freeze row write rolled back) against a role change on the
+// free host, either order, and an archive's reconcile against a downgrade
+// (eligibility read under the freeze row lock).
 // Each scenario is its own test on its own fresh database.
 // PGlite runs one transaction at a time and cannot show this.
 
@@ -81,14 +84,6 @@ async function seedServer(label: string, plan: "free" | "pro", owner?: Awaited<R
   return { owner: owned, server };
 }
 
-async function enableExternalChannels(serverId: string) {
-  await getDb().insert(featureFlags)
-    .values({ key: EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, randomizationUnit: "server", salt: "test", defaultEnabled: false })
-    .onConflictDoNothing();
-  await getDb().insert(featureFlagRules).values({
-    id: randomUUID(), flagKey: EXTERNAL_CHANNELS_FEATURE_FLAG_KEY, stage: "server", priority: 0, decision: "allow", values: [serverId],
-  });
-}
 
 /** What the blocked session of this database waits on (pg_stat_activity.wait_event). */
 async function blockedWaitEvent(observer: pg.Pool): Promise<string> {
@@ -177,17 +172,19 @@ async function sweepStoppedAfterCounting(serverId: string) {
 
 /**
  * Sweep first: the sweep is stopped after counting `subject` (not over), then
- * `accept` (which makes the subject over) runs. The accept queues behind the
- * sweep's admission lock on the subject (an advisory lock), not only behind
- * its freeze row; once released, both commit and the freeze row stays.
+ * `accept` (which would make the subject over) runs. The accept queues behind
+ * the sweep's admission lock on the subject (an advisory lock), not only
+ * behind its freeze row; once released, the sweep commits and the accept is
+ * refused by the external channel rule (`side`'s half): nothing is written,
+ * the subject's stale row is cleared, the subject stays not over.
  */
-async function sweepFirstThenAccept(
+async function sweepFirstThenRefusedAccept(
   observer: pg.Pool,
   side: "connecting" | "host",
   subject: Awaited<ReturnType<typeof seedServer>>,
   accept: () => Promise<unknown>,
 ): Promise<void> {
-  // A stale row, so the sweep has a reason to reconcile the server (and would delete it).
+  // A stale row, so the sweep has a reason to reconcile the server (and deletes it).
   await getDb().insert(serverExternalFreezes).values({ serverId: subject.server.id, freezeAt: new Date(Date.now() - 1000) });
 
   const { sweep, release } = await sweepStoppedAfterCounting(subject.server.id);
@@ -206,19 +203,42 @@ async function sweepFirstThenAccept(
   __setExternalFreezeProbeForTests(null);
   assert.ok(!/deadlock|40P01/i.test(`${describeOutcome(sweepOutcome)} ${describeOutcome(acceptOutcome)}`), `${side}: deadlock`);
   assert.equal(sweepOutcome.ok, true, `${side}: sweep ${describeOutcome(sweepOutcome)}`);
-  assert.equal(acceptOutcome.ok, true, `${side}: accept ${describeOutcome(acceptOutcome)}`);
-  const row = await freezeRow(subject.server.id);
-  assert.ok(row, `${side}: the server the accept made over has its freeze row`);
+  assertRefusedByExternalRule(acceptOutcome, side, subject.server.id);
   assert.equal(waitedOn, "advisory", `${side}: the accept waited on the sweep's admission lock`);
+  assert.equal(await freezeRow(subject.server.id), null, `${side}: not over, the stale row cleared, nothing written by the refused accept`);
+  assert.equal(await countExternalChannelsOfServer(getDb(), subject.server.id), 1, `${side}: still in one external channel`);
+}
+
+function assertRefusedByExternalRule(outcome: Outcome, side: "connecting" | "host", serverId: string) {
+  const error = outcome.error as { code?: unknown; limitSide?: unknown; limitServerId?: unknown } | undefined;
+  assert.ok(!outcome.ok && error instanceof ExternalChannelLimitError, `${side}: refused by the external channel rule: ${describeOutcome(outcome)}`);
+  assert.deepEqual({ code: error.code, side: error.limitSide, server: error.limitServerId }, { code: "free_external_limit", side, server: serverId });
+}
+
+/** A paid server in two external channels (joints it connected to while paid): a downgrade makes it over. */
+async function seedPaidServerInTwoJoints(label: string) {
+  const subject = await seedServer(label, "pro");
+  for (const hostLabel of [`${label}-h1`, `${label}-h2`]) {
+    const host = await seedServer(hostLabel, "pro");
+    const joint = await jointInvite(host, subject);
+    await acceptJointChannelInvite({ inviteId: joint.invites[0]!.id, targetServerId: subject.server.id, acceptedByUserId: subject.owner.id });
+  }
+  assert.equal(await countExternalChannelsOfServer(getDb(), subject.server.id), 2);
+  return subject;
+}
+
+/** The downgrade as billing sync writes it: the plan, then the billing hook's reconcile (under the admission lock). */
+async function downgrade(serverId: string) {
+  await getDb().update(servers).set({ plan: "free" }).where(eq(servers.id, serverId));
+  return reconcileExternalFreezeForBillingChange(serverId);
 }
 
 /**
- * A free host (flag on) with a Guest channel, hosting a joint invite to a pro
- * peer no peer has accepted yet; first peer in makes the host over.
+ * A free host with a Guest channel, hosting a joint invite to a pro peer no
+ * peer has accepted yet; first peer in would make the host over (refused).
  */
 async function seedFreeHostWithGuestChannelAndJointInvite(hostLabel: string, peerLabel: string) {
   const host = await seedServer(hostLabel, "free");
-  await enableExternalChannels(host.server.id);
   const room = await createChannel(host.server.id, `room-${randomUUID().slice(0, 8)}`, undefined, "private", { type: "user", id: host.owner.id });
   await seedBoundGuest({ serverId: host.server.id, userId: (await seedUser("guest")).id, channelId: room.id });
   const peer = await seedServer(peerLabel, "pro");
@@ -229,7 +249,8 @@ async function seedFreeHostWithGuestChannelAndJointInvite(hostLabel: string, pee
 /**
  * No foreign key from the freeze row to servers (Cody's 40P01): a joint
  * accept writing the free host's freeze row (first peer into the host's
- * joint, the host with a Guest channel) against a role change on the host,
+ * joint, the host with a Guest channel; written before the accept's checks,
+ * which then refuse it) against a role change on the host,
  * which holds the host's servers row FOR UPDATE. Joint human membership on:
  * the accept and the role change share its membership lock. The member is in
  * the joint (the host's side), so the role change revalidates its joint
@@ -237,7 +258,6 @@ async function seedFreeHostWithGuestChannelAndJointInvite(hostLabel: string, pee
  */
 async function seedRoleChangeVsAccept() {
   const host = await seedServer("hr", "free");
-  await enableExternalChannels(host.server.id);
   const member = await seedUser("hr-member");
   await getDb().insert(schema.serverMembers).values({ serverId: host.server.id, userId: member.id, role: "member" });
   const room = await createChannel(host.server.id, `room-${randomUUID().slice(0, 8)}`, undefined, "private", { type: "user", id: host.owner.id });
@@ -250,12 +270,18 @@ async function seedRoleChangeVsAccept() {
   return { host, member, accept, roleChange };
 }
 
-/** Either order: no deadlock, both commit, the host keeps its freeze row, the role change landed. */
-async function assertRoleChangeAndAcceptBothCommitted(first: "accept" | "role change", hostServerId: string, memberId: string, outcomes: Outcome[]) {
+/**
+ * Either order: no deadlock; the role change commits; the accept, which wrote
+ * the host's freeze row before its checks (ADMISSION_LOCK_ORDER rule 4), is
+ * refused by the host's external channel rule and its row rolls back with it.
+ */
+async function assertRoleChangeCommittedAndAcceptRefused(first: "accept" | "role change", hostServerId: string, memberId: string, outcomes: [Outcome, Outcome]) {
   const summary = outcomes.map(describeOutcome).join(" / ");
   assert.ok(!/deadlock|40P01/i.test(summary), `${first} first: deadlock: ${summary}`);
-  assert.ok(outcomes.every((outcome) => outcome.ok), `${first} first: ${summary}`);
-  assert.ok(await freezeRow(hostServerId), `${first} first: the host keeps its freeze row`);
+  const [accepted, changed] = outcomes;
+  assert.ok(changed.ok, `${first} first: role change ${describeOutcome(changed)}`);
+  assertRefusedByExternalRule(accepted, "host", hostServerId);
+  assert.equal(await freezeRow(hostServerId), null, `${first} first: the refused accept's freeze row rolled back`);
   const [role] = await getDb().select({ role: schema.serverMembers.role }).from(schema.serverMembers)
     .where(and(eq(schema.serverMembers.serverId, hostServerId), eq(schema.serverMembers.userId, memberId)));
   assert.equal(role?.role, "admin", `${first} first: the role change committed`);
@@ -266,18 +292,17 @@ const TIMEOUT_MS = 120_000;
 
 describe("external channel freeze races on real PostgreSQL", () => {
   realPgTest(
-    "sweep first, the connecting (target) server goes over: the accept waits on the sweep's admission lock; the freeze row stays; no deadlock",
+    "sweep first, an accept that would put the connecting (target) server in a second external channel: it waits on the sweep's admission lock, then is refused (free_external_limit); nothing stale written; no deadlock",
     async () => {
       await withFreshDatabase("sweep_target", async (observer) => {
-        // S (free, flag on) is in one joint; a second joint's invite makes it over.
+        // S (free) is in one joint; a second joint's invite would make it over.
         const subject = await seedServer("s", "free");
-        await enableExternalChannels(subject.server.id);
         const first = await seedServer("h1", "pro");
         const one = await jointInvite(first, subject);
         await acceptJointChannelInvite({ inviteId: one.invites[0]!.id, targetServerId: subject.server.id, acceptedByUserId: subject.owner.id });
         const second = await seedServer("h2", "pro");
         const two = await jointInvite(second, subject);
-        await sweepFirstThenAccept(observer, "connecting", subject,
+        await sweepFirstThenRefusedAccept(observer, "connecting", subject,
           () => acceptJointChannelInvite({ inviteId: two.invites[0]!.id, targetServerId: subject.server.id, acceptedByUserId: subject.owner.id }));
       });
     },
@@ -285,12 +310,12 @@ describe("external channel freeze races on real PostgreSQL", () => {
   );
 
   realPgTest(
-    "sweep first, the host goes over: the accept waits on the sweep's admission lock on the host; the freeze row stays; no deadlock",
+    "sweep first, an accept that would make the host over: it waits on the sweep's admission lock on the host, then is refused (free_external_limit, host side); nothing stale written; no deadlock",
     async () => {
       await withFreshDatabase("sweep_host", async (observer) => {
-        // H (free, flag on) has a Guest channel and hosts a joint no peer has joined; a new peer makes it over.
+        // H (free) has a Guest channel and hosts a joint no peer has joined; a new peer would make it over.
         const { host, peer, joint } = await seedFreeHostWithGuestChannelAndJointInvite("h", "p");
-        await sweepFirstThenAccept(observer, "host", host,
+        await sweepFirstThenRefusedAccept(observer, "host", host,
           () => acceptJointChannelInvite({ inviteId: joint.invites[0]!.id, targetServerId: peer.server.id, acceptedByUserId: peer.owner.id }));
       });
     },
@@ -298,44 +323,82 @@ describe("external channel freeze races on real PostgreSQL", () => {
   );
 
   realPgTest(
-    "accept first, the host goes over (Cody): the sweep waits on the accept's admission lock on the host; the freeze row stays",
+    "sweep first, a downgrade makes the server over: the billing hook's reconcile waits on the sweep's admission lock; the freeze row stays; no deadlock",
     async () => {
-      // A free host with a Guest channel and a freeze row kept; a new peer
-      // accepts the host's first joint and is stopped at its last write (the
-      // invite row). A reconcile of the host (the sweep) then queues behind
-      // the accept's admission lock on the host, and counts once the accept
-      // has committed: the row stays.
-      await withFreshDatabase("accept_host", async (observer) => {
-        const { host, peer, joint } = await seedFreeHostWithGuestChannelAndJointInvite("hk", "pk");
-        await getDb().insert(serverExternalFreezes).values({ serverId: host.server.id, freezeAt: new Date(Date.now() - 1000) });
-        const holder = await observer.connect();
-        let outcomes: Outcome[] = [];
-        let sweepWaitedOn = "none";
+      await withFreshDatabase("sweep_downgrade", async (observer) => {
+        const subject = await seedPaidServerInTwoJoints("sd");
+        // A stale row, so the sweep reconciles the (still paid) server and would delete it.
+        await getDb().insert(serverExternalFreezes).values({ serverId: subject.server.id, freezeAt: new Date(Date.now() - 1000) });
+        const { sweep, release } = await sweepStoppedAfterCounting(subject.server.id);
+        const downgraded = settle(downgrade(subject.server.id));
+        let waitedOn: string;
         try {
-          await holder.query("BEGIN");
-          await holder.query("SELECT id FROM joint_channel_invites WHERE id = $1 FOR UPDATE", [joint.invites[0]!.id]);
-          const accepted = settle(acceptJointChannelInvite({ inviteId: joint.invites[0]!.id, targetServerId: peer.server.id, acceptedByUserId: peer.owner.id }));
-          await untilBlocked(observer, 1);
-          const sweep = settle(sweepExternalChannelFreezes());
-          await untilBlocked(observer, 2).catch(() => {});
-          const waits = await observer.query("SELECT wait_event FROM pg_stat_activity WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0 AND wait_event = 'advisory'");
-          sweepWaitedOn = waits.rows.length > 0 ? "advisory" : "other";
-          await holder.query("ROLLBACK");
-          outcomes = await Promise.all([accepted, sweep]);
+          waitedOn = await Promise.race([
+            downgraded.then(() => "finished first"),
+            untilBlocked(observer, 1).then(() => blockedWaitEvent(observer), () => "never blocked"),
+          ]);
         } finally {
-          await holder.query("ROLLBACK").catch(() => {});
-          holder.release();
+          release();
         }
-        assert.ok(outcomes.every((outcome) => outcome.ok), `host (accept stopped): ${outcomes.map(describeOutcome).join(" / ")}`);
-        assert.ok(await freezeRow(host.server.id), "host (accept stopped): the host the accept made over keeps its freeze row");
-        assert.equal(sweepWaitedOn, "advisory", "host (accept stopped): the sweep waited on the accept's admission lock on the host");
+        const [sweepOutcome, downgradeOutcome] = await Promise.all([sweep, downgraded]);
+        __setExternalFreezeProbeForTests(null);
+        assert.ok(!/deadlock|40P01/i.test(`${describeOutcome(sweepOutcome)} ${describeOutcome(downgradeOutcome)}`), "deadlock");
+        assert.equal(sweepOutcome.ok, true, `sweep ${describeOutcome(sweepOutcome)}`);
+        assert.ok(downgradeOutcome.ok && downgradeOutcome.value === "frozen", `downgrade ${describeOutcome(downgradeOutcome)}`);
+        assert.equal(waitedOn, "advisory", "the downgrade's reconcile waited on the sweep's admission lock");
+        assert.ok(await freezeRow(subject.server.id), "the server the downgrade made over has its freeze row");
       });
     },
     TIMEOUT_MS,
   );
 
   realPgTest(
-    "joint accept vs transitionMemberRole on the free host, accept first: no deadlock (no FK from the freeze row), both commit, the host keeps its freeze row",
+    "a downgrade first, the server goes over (Cody): the sweep waits on the billing hook's admission lock; the freeze row stays",
+    async () => {
+      // A paid server in two external channels; it is downgraded and the
+      // billing hook's reconcile is stopped once it has counted (over, its
+      // admission lock held), before it writes its row. The sweep, which sees
+      // an over server without a row, then queues behind that admission lock,
+      // and counts once the reconcile has committed: the row stays.
+      await withFreshDatabase("downgrade_first", async (observer) => {
+        const subject = await seedPaidServerInTwoJoints("df");
+        let counted!: () => void;
+        const countedPromise = new Promise<void>((resolve) => { counted = resolve; });
+        let release!: () => void;
+        const released = new Promise<void>((resolve) => { release = resolve; });
+        let armed = true;
+        __setExternalFreezeProbeForTests(async (event) => {
+          if (!armed || event.phase !== "counted" || event.serverId !== subject.server.id) return;
+          armed = false;
+          assert.equal(event.over, true, "the billing hook counts the downgraded server over");
+          counted();
+          await released;
+        });
+        const downgraded = settle(downgrade(subject.server.id));
+        let outcomes: Outcome[] = [];
+        let sweepWaitedOn = "none";
+        try {
+          await countedPromise;
+          const sweep = settle(sweepExternalChannelFreezes());
+          await untilBlocked(observer, 1).catch(() => {});
+          const waits = await observer.query("SELECT wait_event FROM pg_stat_activity WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0 AND wait_event = 'advisory'");
+          sweepWaitedOn = waits.rows.length > 0 ? "advisory" : "other";
+          release();
+          outcomes = await Promise.all([downgraded, sweep]);
+        } finally {
+          release();
+          __setExternalFreezeProbeForTests(null);
+        }
+        assert.ok(outcomes.every((outcome) => outcome.ok), `downgrade first: ${outcomes.map(describeOutcome).join(" / ")}`);
+        assert.ok(await freezeRow(subject.server.id), "downgrade first: the server the downgrade made over keeps its freeze row");
+        assert.equal(sweepWaitedOn, "advisory", "downgrade first: the sweep waited on the billing hook's admission lock");
+      });
+    },
+    TIMEOUT_MS,
+  );
+
+  realPgTest(
+    "joint accept vs transitionMemberRole on the free host, accept first: no deadlock (no FK from the freeze row), the role change commits, the accept is refused and its freeze row rolls back",
     async () => {
       await withFreshDatabase("role_accept_first", async (observer) => {
         const { host, member, accept, roleChange } = await seedRoleChangeVsAccept();
@@ -363,14 +426,14 @@ describe("external channel freeze races on real PostgreSQL", () => {
         }
         const outcomes = await Promise.all([accepted, changed!]);
         __setExternalFreezeProbeForTests(null);
-        await assertRoleChangeAndAcceptBothCommitted("accept", host.server.id, member.id, outcomes);
+        await assertRoleChangeCommittedAndAcceptRefused("accept", host.server.id, member.id, outcomes as [Outcome, Outcome]);
       });
     },
     TIMEOUT_MS,
   );
 
   realPgTest(
-    "transitionMemberRole first vs joint accept on the free host: no deadlock (no FK from the freeze row), both commit, the host keeps its freeze row",
+    "transitionMemberRole first vs joint accept on the free host: no deadlock (no FK from the freeze row), the role change commits, the accept is refused and its freeze row rolls back",
     async () => {
       await withFreshDatabase("role_change_first", async (observer) => {
         const { host, member, accept, roleChange } = await seedRoleChangeVsAccept();
@@ -390,7 +453,7 @@ describe("external channel freeze races on real PostgreSQL", () => {
           await holder.query("ROLLBACK").catch(() => {});
           holder.release();
         }
-        await assertRoleChangeAndAcceptBothCommitted("role change", host.server.id, member.id, outcomes);
+        await assertRoleChangeCommittedAndAcceptRefused("role change", host.server.id, member.id, outcomes as [Outcome, Outcome]);
       });
     },
     TIMEOUT_MS,
@@ -409,7 +472,6 @@ describe("external channel freeze races on real PostgreSQL", () => {
       // reconcile may leave a free server over its limit without its row.
       await withFreshDatabase("archive_downgrade", async (observer) => {
         const paid = await seedServer("pa", "pro");
-        await enableExternalChannels(paid.server.id);
         const rooms = [];
         for (let i = 0; i < 3; i++) {
           const room = await createChannel(paid.server.id, `room-${randomUUID().slice(0, 8)}`, undefined, "private", { type: "user", id: paid.owner.id });

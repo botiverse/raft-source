@@ -1,17 +1,12 @@
 import { effectiveAllowedOAuthScopes } from "@botiverse/raft-shared";
+import type { AppAgentAccessMode } from "@botiverse/raft-shared";
 import { AppSetupPanel, AppSetupRequirement } from "../components/integrations/AppSetup";
 import { useCallback, useEffect, useEffectEvent, useMemo, useState } from "react";
 import { useIntl } from "react-intl";
 import type { IntlShape } from "react-intl";
 import { useNavigate, useParams } from "react-router-dom";
-import { ArrowRight, Check, Plug } from "lucide-react";
-import {
-  Button,
-  Card,
-  Separator,
-  IconTile,
-  ScrollArea,
-} from "@botiverse/raft-ui";
+import { ArrowRight } from "lucide-react";
+import { Button } from "@botiverse/raft-ui";
 import api from "../api/client";
 import { isSecondFactorStepUpCancelled, withSecondFactorStepUp } from "../components/settings/secondFactorStepUp";
 import {
@@ -21,7 +16,12 @@ import {
 } from "../components/settings/ConnectedAppBot";
 import type { AppBotOffer } from "../components/settings/ConnectedAppBot";
 import Banner from "../components/ui/Banner";
-import SectionEyebrow from "../components/ui/SectionEyebrow";
+import CenteredCardFrame from "../components/auth/CenteredCardFrame";
+import { ConnectedAppLogo } from "../components/settings/ConnectedAppLogo";
+import { ConnectedAppUrlLink } from "../features/apps/connected-apps/ConnectedAppUrlLink";
+import { InstallAgentAccessChoice } from "../features/apps/InstallAgentAccessChoice";
+import { revealAgentListOnOpen } from "../features/apps/agentListReveal";
+import { installedAppDetailSearch } from "../features/apps/useAppBotLink";
 import { AppPermissionSetList } from "../components/integrations/AppPermissionSetList";
 import { AppPromptTextSection } from "../components/integrations/AppPromptText";
 import {
@@ -55,6 +55,8 @@ type OAuthClientShareInvite = {
     promptTextRevisionId?: string | null;
     /** The App's bot on the link's target Server, as the App lists carry it; absent when it ships none (or an older server). */
     bot?: AppBotOffer;
+    /** Which agents the App suggests it opens to: "Who can use it" starts there. Absent from an older server. */
+    agentAccessDefault?: AppAgentAccessMode;
   };
   link: {
     id: string;
@@ -100,8 +102,9 @@ function inviteRefusalMessage(err: unknown, formatMessage: IntlShape["formatMess
   return null;
 }
 
-function getDomain(raw: string | null | undefined, notConfiguredLabel: string) {
-  if (!raw) return notConfiguredLabel;
+/** The homepage's host, as the App details' head shows it; null without one. */
+function homepageDomain(raw: string | null | undefined): string | null {
+  if (!raw) return null;
   try {
     return new URL(raw).hostname;
   } catch {
@@ -123,6 +126,8 @@ export default function IntegrationInvitePage() {
   const [installWithBot, setInstallWithBot] = useState(true);
   // The handle of a bot the install couldn't add (taken on the Server).
   const [botConflictHandle, setBotConflictHandle] = useState<string | null>(null);
+  // "Who can use it", as Discover's Add: null until the admin picks, so it reads the App's suggestion.
+  const [agentAccess, setAgentAccess] = useState<AppAgentAccessMode | null>(null);
 
   // Effect Event: the fetch re-runs only when the token changes, while still
   // reading the current formatMessage for its fallback copy.
@@ -161,6 +166,10 @@ export default function IntegrationInvitePage() {
   // offered, the install sends no `bot`.
   const offeredBot = invite?.client.bot ?? null;
   const botChoice = offeredBot ? installWithBot : undefined;
+  // Offered when the server says what the App suggests (an older server doesn't: the install sends none).
+  const suggestedAgentAccess = invite?.client.agentAccessDefault ?? null;
+  const agentAccessChoice = suggestedAgentAccess ? agentAccess ?? suggestedAgentAccess : undefined;
+  const appRowId = invite?.client.id;
   const install = useCallback(async () => {
     if (!selectedServerId) return;
     setInstalling(true);
@@ -176,7 +185,10 @@ export default function IntegrationInvitePage() {
         ...expectedTextRevisionBody(shownTextRevisionId),
         // Unchecked declines the bot here ("revoked"), so this Server isn't asked again.
         ...(botChoice !== undefined ? { bot: botChoice } : {}),
+        ...(agentAccessChoice !== undefined ? { agentAccess: agentAccessChoice } : {}),
       }), "appAccess");
+      // Added for selected agents: its details open on the agent list (as Discover's Add).
+      if (agentAccessChoice === "selected" && appRowId) revealAgentListOnOpen(appRowId);
       setInvite(data);
       setInstalled(true);
       // The install went through; only the bot didn't join (its handle is taken).
@@ -219,148 +231,137 @@ export default function IntegrationInvitePage() {
     } finally {
       setInstalling(false);
     }
-  }, [botChoice, formatMessage, installGroups, installScopes, offeredBot?.handle, selectedServerId, shownTextRevisionId, token]);
+  }, [agentAccessChoice, appRowId, botChoice, formatMessage, installGroups, installScopes, offeredBot?.handle, selectedServerId, shownTextRevisionId, token]);
   const handleInstallClick = useCallback(() => {
     void install();
   }, [install]);
   const selectedServerSlug = selectedServer?.slug;
-  const openSelectedServerSettings = useCallback(() => {
-    navigate(`/s/${selectedServerSlug}/settings`);
-  }, [navigate, selectedServerSlug]);
+  // The App's details on that Server's Apps page (`?installed_app=<app id>`).
+  const openInstalledApp = useCallback(() => {
+    if (!selectedServerSlug || !appRowId) return;
+    navigate(`/s/${selectedServerSlug}/apps${installedAppDetailSearch(appRowId)}`);
+  }, [appRowId, navigate, selectedServerSlug]);
+
+  const sharedBy = invite ? formatMessage(
+    { id: invite.client.sourceServerName ? "pages.integrationInvite.sharedBy" : "pages.integrationInvite.sharedByNoSource" },
+    {
+      app: invite.client.name,
+      publisher: invite.client.publisherName ?? formatMessage({ id: "pages.integrationInvite.sharedBySomeone" }),
+      sourceServer: invite.client.sourceServerName ?? "",
+    },
+  ) : null;
+  const expiresAt = invite?.link.expiresAt ?? null;
 
   return (
-    // raft-ui ScrollArea: the page's scroller. The safe areas pad its
-    // full-height content; the card's column fills what they leave (flex-1).
-    <ScrollArea
-      className="h-full min-h-0 bg-layer-sidebar font-display text-foreground"
-      contentClassName="flex min-h-full flex-col safe-top safe-bottom"
-      data-testid="integration-invite-page"
-    >
-      <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col justify-center px-4 py-8">
-        <Card className="p-5">
-          <div className="flex items-start justify-between gap-4 pb-4">
-            <div>
-              <SectionEyebrow as="div">{formatMessage({ id: "pages.integrationInvite.eyebrow" })}</SectionEyebrow>
-              <h1 className="mt-1 text-title">{formatMessage({ id: "pages.integrationInvite.title" })}</h1>
-            </div>
-            <IconTile size="lg">
-              <Plug />
-            </IconTile>
-          </div>
-          <Separator />
-
-          {loading ? (
-            <div className="py-12 text-center text-callout text-foreground-muted">{formatMessage({ id: "pages.integrationInvite.loading" })}</div>
-          ) : error && !invite ? (
-            <Banner intent="warning" className="mt-4">{error}</Banner>
-          ) : invite ? (
-            <div className="stack-y-4 pt-4">
-              {error && <Banner intent="warning">{error}</Banner>}
-              {botConflictHandle ? <ConnectedAppBotHandleConflictNotice handle={botConflictHandle} /> : null}
-              {installed && (
-                <Banner intent="success">
-                  {invite.client.name} {formatMessage({ id: "pages.integrationInvite.installedBannerMid" })} {selectedServer?.name ?? formatMessage({ id: "pages.integrationInvite.installedBannerFallbackServer" })}.
-                </Banner>
-              )}
-
-              {invite.client.setupUrl ? installed && selectedServerId
-                ? <AppSetupPanel clientId={invite.client.id} serverId={selectedServerId} />
-                : <AppSetupRequirement url={invite.client.setupUrl} description={invite.client.setupDescription} /> : null}
-
-              <div className="rounded-container border border-line-hairline p-4">
-                <div className="text-headline">{invite.client.name}</div>
-                <div className="mt-1 text-caption text-foreground-hint">
-                  {formatMessage({ id: "pages.integrationInvite.sharedByPrefix" })} {invite.client.publisherName ?? formatMessage({ id: "pages.integrationInvite.sharedByPublisherFallback" })} {formatMessage({ id: "pages.integrationInvite.sharedByServerMid" })} {invite.client.sourceServerName ?? formatMessage({ id: "pages.integrationInvite.sharedByServerFallback" })}
-                </div>
-                {invite.client.description && (
-                  <p className="mt-3 text-callout text-foreground-muted">{invite.client.description}</p>
-                )}
-                <div className="mt-4 grid gap-3 sm:grid-cols-2">
-                  <div>
-                    <div className="text-footnote font-medium text-foreground-hint">{formatMessage({ id: "pages.integrationInvite.clientIdLabel" })}</div>
-                    <div className="break-all font-mono text-mono-meta text-foreground">{invite.client.clientId}</div>
-                  </div>
-                  <div>
-                    <div className="text-footnote font-medium text-foreground-hint">{formatMessage({ id: "pages.integrationInvite.homepageLabel" })}</div>
-                    <div className="break-all font-mono text-mono-meta text-foreground">{getDomain(invite.client.homepageUrl, formatMessage({ id: "pages.integrationInvite.notConfigured" }))}</div>
-                  </div>
-                  <div>
-                    <div className="text-footnote font-medium text-foreground-hint">{formatMessage({ id: "pages.integrationInvite.callbackLabel" })}</div>
-                    <div className="break-all font-mono text-mono-meta text-foreground">{getDomain(invite.client.returnUrl, formatMessage({ id: "pages.integrationInvite.notConfigured" }))}</div>
-                  </div>
-                  <div>
-                    <div className="text-footnote font-medium text-foreground-hint">{formatMessage({ id: "pages.integrationInvite.inviteExpiryLabel" })}</div>
-                    <div className="text-callout text-foreground">{invite.link.expiresAt ? formatDate(invite.link.expiresAt) : formatMessage({ id: "pages.integrationInvite.noExpiry" })}</div>
-                  </div>
+    // The brand frame the other signed-in invite pages use (ExternalInvitePage): its scroller is the page's.
+    <CenteredCardFrame maxWidthClass="max-w-xl">
+      <div className="stack-y-6 font-sans text-foreground" data-testid="integration-invite-page">
+        {loading ? (
+          <p className="py-12 text-center text-callout text-foreground-muted">{formatMessage({ id: "pages.integrationInvite.loading" })}</p>
+        ) : error && !invite ? (
+          <>
+            <h1 className="text-title text-foreground">{formatMessage({ id: "pages.integrationInvite.title" })}</h1>
+            <Banner intent="warning">{error}</Banner>
+          </>
+        ) : invite ? (
+          <>
+            {/* The head (App detail v6): the App, who shared it with you and from where. Its homepage is the
+                one address shown; the client ID and the callback are the developer's, not the admin's. */}
+            <header className="stack-y-4">
+              <div className="flex min-w-0 items-start gap-3">
+                <ConnectedAppLogo name={invite.client.name} logoUrl={invite.client.logoUrl} seed={invite.client.id} size="lg" />
+                <div className="min-w-0">
+                  <h1 className="break-words text-title text-foreground">{invite.client.name}</h1>
+                  <ConnectedAppUrlLink url={invite.client.homepageUrl} label={homepageDomain(invite.client.homepageUrl)} className="mt-1" />
                 </div>
               </div>
-
-              {!selectedServer?.installedAt && (
-                <div className="rounded-container border border-line-hairline p-4">
-                  <p className="text-footnote font-semibold text-foreground">
-                    {formatMessage({ id: "pages.integrationInvite.installCommitPermissions" })}
-                  </p>
-                  <AppPermissionSetList className="mt-2" scopes={installScopes} groups={installGroups} />
-                  {/* Below the permissions it approves, above Install App, as the install dialog has it. */}
-                  {offeredBot && selectedServer ? (
-                    <ConnectedAppBotInstallOption
-                      appName={invite.client.name}
-                      bot={offeredBot}
-                      serverName={selectedServer.name}
-                      checked={installWithBot}
-                      disabled={installing}
-                      onCheckedChange={setInstallWithBot}
-                    />
-                  ) : null}
-                </div>
-              )}
-
-              {shownText && !installed ? (
-                <AppPromptTextSection
-                  fields={shownText}
-                  service={invite.client.clientId}
-                  className="rounded-container border border-line-hairline p-4"
-                />
+              <p className="break-words text-body text-foreground" data-testid="integration-invite-shared-by">{sharedBy}</p>
+              {invite.client.description ? (
+                <p className="break-words text-callout text-foreground-muted">{invite.client.description}</p>
               ) : null}
+            </header>
 
-              {!selectedServer ? (
-                <Banner intent="warning" className="font-bold">
-                  {formatMessage({ id: "pages.integrationInvite.needAdmin" })}
-                </Banner>
-              ) : (
-                <div className="rounded-container border border-line-hairline p-4">
-                  <SectionEyebrow as="div">{formatMessage({ id: "pages.integrationInvite.installTargetLabel" })}</SectionEyebrow>
-                  <div className="mt-3 grid gap-3 md:grid-cols-[1fr_auto] md:items-center">
-                    {/* The link's one target: nothing to choose. */}
-                    <div className="min-w-0" data-testid="integration-invite-target">
-                      <div className="truncate text-headline">
-                        {selectedServer.name}
-                        {selectedServer.installedAt ? formatMessage({ id: "pages.integrationInvite.installedSuffix" }) : ""}
-                      </div>
-                      <div className="truncate font-mono text-mono-meta text-foreground-hint">/{selectedServer.slug}</div>
-                    </div>
-                    {selectedServer.installedAt ? (
-                      <Button type="button" onClick={openSelectedServerSettings} size="lg" className="w-full md:w-auto">
-                        {formatMessage({ id: "pages.integrationInvite.openSettings" })}
-                        {/* Settings is inside Raft: an arrow, never ↗. */}
-                        <ArrowRight data-icon="inline-end" aria-hidden="true" />
-                      </Button>
-                    ) : (
-                      <Button type="button" onClick={handleInstallClick} disabled={installing || !selectedServerId} size="lg" variant="accent" className="w-full md:w-auto">
-                        <Check size={14} />
-                        {installing ? formatMessage({ id: "pages.integrationInvite.installing" }) : formatMessage({ id: "pages.integrationInvite.installApp" })}
-                      </Button>
-                    )}
-                  </div>
-                  {!installed ? (
-                    <p className="mt-3 text-caption text-foreground-hint">{formatMessage({ id: "pages.integrationInvite.singleUseNote" })}</p>
-                  ) : null}
+            {error ? <Banner intent="warning">{error}</Banner> : null}
+            {botConflictHandle ? <ConnectedAppBotHandleConflictNotice handle={botConflictHandle} /> : null}
+            {installed && selectedServer ? (
+              <Banner intent="success">
+                {formatMessage({ id: "pages.integrationInvite.installedBanner" }, { app: invite.client.name, server: selectedServer.name })}
+              </Banner>
+            ) : null}
+
+            {invite.client.setupUrl ? installed && selectedServerId
+              ? <AppSetupPanel clientId={invite.client.id} serverId={selectedServerId} />
+              : <AppSetupRequirement url={invite.client.setupUrl} description={invite.client.setupDescription} /> : null}
+
+            {!selectedServer ? (
+              <Banner intent="warning">{formatMessage({ id: "pages.integrationInvite.needAdmin" })}</Banner>
+            ) : installed ? (
+              // Added: the step after is the App's own details on that Server's Apps page.
+              <div>
+                <Button type="button" onClick={openInstalledApp} size="lg" variant="outline" className="w-full sm:w-auto" data-testid="integration-invite-view-app">
+                  {formatMessage({ id: "pages.integrationInvite.viewApp" }, { app: invite.client.name })}
+                  {/* The Apps page is inside Raft: an arrow, never ↗. */}
+                  <ArrowRight data-icon="inline-end" aria-hidden="true" />
+                </Button>
+              </div>
+            ) : (
+              <>
+                {/* What adding approves, flat on the page: the permissions, the bot, who can use it, the agent text. */}
+                <section className="stack-y-2" data-testid="integration-invite-approves">
+                  <h2 className="text-subhead font-semibold text-foreground">
+                    {formatMessage({ id: "pages.integrationInvite.installCommitPermissions" }, { server: selectedServer.name })}
+                  </h2>
+                  <AppPermissionSetList scopes={installScopes} groups={installGroups} />
+                </section>
+                {offeredBot ? (
+                  <ConnectedAppBotInstallOption
+                    appName={invite.client.name}
+                    bot={offeredBot}
+                    serverName={selectedServer.name}
+                    checked={installWithBot}
+                    disabled={installing}
+                    onCheckedChange={setInstallWithBot}
+                  />
+                ) : null}
+                {suggestedAgentAccess ? (
+                  <InstallAgentAccessChoice
+                    appName={invite.client.name}
+                    value={agentAccess ?? suggestedAgentAccess}
+                    suggested={suggestedAgentAccess}
+                    disabled={installing}
+                    onChange={setAgentAccess}
+                  />
+                ) : null}
+                {shownText ? <AppPromptTextSection fields={shownText} service={invite.client.clientId} /> : null}
+
+                {/* The one step: Add {App}, then what the link allows. */}
+                <div className="stack-y-2" data-testid="integration-invite-target">
+                  <Button
+                    type="button"
+                    onClick={handleInstallClick}
+                    disabled={installing || !selectedServerId}
+                    loading={installing}
+                    size="lg"
+                    variant="accent"
+                    className="w-full sm:w-auto"
+                    data-testid="integration-invite-add"
+                  >
+                    {formatMessage({ id: "pages.integrationInvite.addApp" }, { app: invite.client.name })}
+                  </Button>
+                  <p className="text-footnote text-foreground-muted">
+                    {expiresAt
+                      ? formatMessage({ id: "pages.integrationInvite.singleUseNoteExpires" }, {
+                        server: selectedServer.name,
+                        date: formatDate(expiresAt, { year: "numeric", month: "long", day: "numeric" }),
+                      })
+                      : formatMessage({ id: "pages.integrationInvite.singleUseNote" }, { server: selectedServer.name })}
+                  </p>
                 </div>
-              )}
-            </div>
-          ) : null}
-        </Card>
+              </>
+            )}
+          </>
+        ) : null}
       </div>
-    </ScrollArea>
+    </CenteredCardFrame>
   );
 }

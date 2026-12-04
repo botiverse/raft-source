@@ -120,6 +120,8 @@ function persistShowAgentModelName(show: boolean) {
 // The sender's description on a message's author row (#14629, cindyz): on by
 // default; a person who finds it noisy turns it off here (Android feedback via
 // Lagoon, #triage:4eb8046c). Humans and agents alike; the hover card keeps it.
+// It also covers the description after the name on the sidebar's DM rows
+// (SidebarPeerRowBody, #triage:#621).
 function readStoredShowSenderDescription(): boolean {
   if (typeof localStorage === "undefined") return true;
   try {

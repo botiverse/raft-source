@@ -52,3 +52,17 @@ export function unreviewedActionsBasis(entry: UnreviewedActionsInput, serverId: 
   if (isOwnServerOfLocalApp(entry.app, serverId)) return entry.installation.actionsOffAt === null ? "own_server" : null;
   return entry.installation.allowedActionEndpoint === actionEndpoint ? "allowed" : null;
 }
+
+/** Where an installation's allow stands against the App's endpoints now (any Server but a server_local App's own). */
+export type ActionEndpointAllowState = "no_endpoint" | "pending_review" | "not_allowed" | "endpoint_changed" | "allowed";
+
+/**
+ * `live` / `pending`: the registration's action endpoint in force and the one
+ * waiting for review; `allowed`: the installation's `allowed_action_endpoint`.
+ * Suspension is left to the caller: it stops an allow, not the allow's state.
+ */
+export function actionEndpointAllowState(input: { live: string | null; pending: string | null; allowed: string | null }): ActionEndpointAllowState {
+  if (input.live === null) return input.pending === null ? "no_endpoint" : "pending_review";
+  if (input.allowed === null) return "not_allowed";
+  return input.allowed === input.live ? "allowed" : "endpoint_changed";
+}

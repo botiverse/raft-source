@@ -22,13 +22,25 @@ import { loadSignInPage } from "../../pages/landingPages";
 import { importHandledLocally, noteChunkFailureShownInPlace, reloadIfReleaseSuperseded } from "../../utils/dynamicImportRecovery";
 import { desktopPasskeySignInShown } from "../../utils/desktopPasskeySignIn";
 import { OpenInAppOffers } from "../deeplinks/OpenInAppOffers";
-import FormField from "../ui/FormField";
 import AuthPageFrame, { AuthPageIntro } from "./AuthPageFrame";
 import { reloadOntoSignInOnce } from "./signInChunkReload";
 import { canUsePasskeys } from "./webauthn";
 import type { LoginPageProps } from "./LoginPage";
 
 const keep = (chunks: ReactNode) => chunks;
+
+/** Invisible height-matching placeholder for FormField so SignInPageFrame never pulls @base-ui/react/field into the startup closure. */
+function ReservedField({ label, labelAction, children }: { label: string; labelAction?: ReactNode; children: ReactNode }) {
+  return (
+    <div className="flex flex-col gap-1.5">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[13px] leading-[18px] font-semibold">{label}</span>
+        {labelAction ? <span className="flex items-center">{labelAction}</span> : null}
+      </div>
+      {children}
+    </div>
+  );
+}
 
 /** LoginPage's form, every control in place and invisible. */
 function ReservedSignInForm() {
@@ -39,15 +51,15 @@ function ReservedSignInForm() {
   return (
     <div aria-hidden="true" inert className="invisible" data-testid="sign-in-frame-reserved">
       <div className="stack-y-4 md:pointer-fine:stack-y-3">
-        <FormField label={formatMessage({ id: "pages.login.emailLabel" })}>
+        <ReservedField label={formatMessage({ id: "pages.login.emailLabel" })}>
           <Input type="email" tabIndex={-1} />
-        </FormField>
-        <FormField
+        </ReservedField>
+        <ReservedField
           label={formatMessage({ id: "pages.login.passwordLabel" })}
           labelAction={<TextLink className="text-footnote" tabIndex={-1}>{formatMessage({ id: "pages.login.forgotPassword" })}</TextLink>}
         >
           <Input type="password" tabIndex={-1} />
-        </FormField>
+        </ReservedField>
         <Button type="button" size="xl" variant="accent" className="w-full" tabIndex={-1}>
           {formatMessage({ id: "pages.login.submit" })}
         </Button>

@@ -50,11 +50,11 @@ import { artifactFileType } from "../artifactFiles";
 import { channelAnnouncementElsewherePushForbiddenText, channelAnnouncementPushForbiddenText } from "../channelAnnouncement";
 import type { ArtifactCheckShot } from "../webArtifactsContract";
 import { formatUtcTimestamp } from "../utcTimestamp";
-import { AGENT_BODY_CONTINUATION_PREFIX, foldAgentOneLineText, indentAgentBodyContinuationLines, quoteAgentOneLineText } from "../agentMessageText";
+import { AGENT_BODY_CONTINUATION_PREFIX, AGENT_BODY_LINE_SEPARATOR, foldAgentOneLineText, indentAgentBodyContinuationLines, quoteAgentOneLineText, replaceAgentLineBreaks } from "../agentMessageText";
 import { taskRefConversationTarget } from "../raftRefs";
 import { expandSearchMatchToRefLiteral, renderAgentSearchPreviewText, type SearchMatchRange } from "./search";
 import { commentOnStdin, formatCommentImageCount } from "./artifactNotices";
-import { artifactAnchorTextLabel, artifactAnchorView, quotedPageText, sameArtifactAnchor } from "./artifactAnchors";
+import { artifactAnchorTextLabel, artifactCommentView, quotedPageText, sameArtifactAnchor, sameArtifactCommentPlace } from "./artifactAnchors";
 
 /** Files listed by name before "… N more". */
 export const ARTIFACT_FILES_SHOWN = 6;
@@ -90,7 +90,8 @@ export function formatArtifactHome(home: AgentApiArtifactHome, fromThread?: stri
 
 function commentHeader(c: { id: string; version: number; path: string | null; createdAt: string; replyTo?: string | null; reviewId?: string | null; resolvedAt?: string | null }): string {
   const parts = [`comment=${c.id}`, `version=${c.version}`];
-  if (c.path) parts.push(`path=${/[\s"=\]]/.test(c.path) ? JSON.stringify(c.path) : c.path}`);
+  // A path with a space or any line separator (e.g. an older stored row) is quoted, the separator escaped.
+  if (c.path) parts.push(`path=${/[\s"=\]]/.test(c.path) || AGENT_BODY_LINE_SEPARATOR.test(c.path) ? quoteAgentOneLineText(c.path) : c.path}`);
   if (c.replyTo) parts.push(`reply_to=${c.replyTo}`);
   if (c.reviewId) parts.push(`review=${c.reviewId}`);
   // A resolved thread (#249), on its first comment: the thread is done unless someone reopens it.
@@ -100,19 +101,28 @@ function commentHeader(c: { id: string; version: number; path: string | null; cr
 }
 
 const oneLine = foldAgentOneLineText;
+/**
+ * A file's path as it is, on one line. New writes refuse line separators
+ * (artifactFilePath.ts), and any separator that still reaches here becomes a
+ * space. Nothing else changes (a path's own spaces are kept: it is compared
+ * exactly).
+ */
+const pathText = (path: string): string => replaceAgentLineBreaks(path, " ");
 
-type CommentWithPlace = { id: string; author: AgentApiArtifactActor; version: number; path: string | null; createdAt: string; replyTo?: string | null; anchor?: AgentApiArtifactComment["anchor"]; reviewId?: string | null; resolvedAt?: string | null };
+type CommentWithPlace = { id: string; author: AgentApiArtifactActor; version: number; path: string | null; createdAt: string; replyTo?: string | null; anchor?: AgentApiArtifactComment["anchor"]; place?: AgentApiArtifactComment["place"]; reviewId?: string | null; resolvedAt?: string | null };
 
 /**
- * A comment as agents read it. On the whole file or Artifact: one line,
- * `[header] @author: text`. At a place in a file: the header, then where
- * in the file (the header names the file and version), the text the anchor quotes under a label
- * naming whose words they are, then `@author: text`, each line indented so
- * none of it reads as a header. `samePlaceShown`: a reply at the place of a
- * comment listed above it reads as one line (its header names that one).
+ * A comment as agents read it. On the whole file or Artifact with no page
+ * known: one line, `[header] @author: text`. At a place in a file, or where
+ * the page its writer was at is known: the header, then where (the header
+ * names the file and version; `the whole artifact · report.html#pricing`),
+ * the text the anchor quotes under a label naming whose words they are, then
+ * `@author: text`, each line indented so none of it reads as a header.
+ * `samePlaceShown`: a reply at the place of a comment listed above it reads
+ * as one line (its header names that one).
  */
 function formatCommentBlock(c: CommentWithPlace, text: string, samePlaceShown = false, after: readonly string[] = []): string {
-  const view = c.path && !samePlaceShown ? artifactAnchorView(c.anchor) : null;
+  const view = samePlaceShown ? null : artifactCommentView(c);
   if (!view) return [`${commentHeader(c)} ${actor(c.author)}: ${text}`, ...after].join("\n");
   // The header already names the file and version: `Where:` is the place in it.
   const lines = [commentHeader(c), ...(view.where ? [`  Where: ${view.where}`] : [])];
@@ -192,7 +202,10 @@ function formatCommentLines(comments: readonly AgentApiArtifactComment[], artifa
   return comments.map((c) => {
     const parent = c.replyTo ? shown.get(c.replyTo) : undefined;
     shown.set(c.id, c);
-    return formatArtifactCommentLine(c, parent !== undefined && parent.path === c.path && sameArtifactAnchor(parent.anchor, c.anchor), { artifact, style });
+    // A reply on the whole Artifact or file with its parent's page (none or the same) is at its place too.
+    const samePlace = parent !== undefined && parent.path === c.path && sameArtifactCommentPlace(parent.place, c.place)
+      && (sameArtifactAnchor(parent.anchor, c.anchor) || (!parent.anchor && !c.anchor));
+    return formatArtifactCommentLine(c, samePlace, { artifact, style });
   });
 }
 
@@ -214,13 +227,13 @@ function formatExcerptLine(c: AgentApiArtifactCommentExcerpt): string {
 }
 
 function formatVersionLine(v: AgentApiArtifactVersionSummary): string {
-  const paths = v.changedPaths.length > 0 ? `: ${v.changedPaths.join(", ")}` : "";
+  const paths = v.changedPaths.length > 0 ? `: ${v.changedPaths.map(pathText).join(", ")}` : "";
   const note = v.note ? ` — "${oneLine(v.note)}"` : "";
   return `- v${v.number} by ${actor(v.publisher)}${paths}${note}`;
 }
 
 function formatFiles(files: readonly AgentApiArtifactFile[], artifact: string, version: number | undefined, style: RaftHintStyle, all: boolean): string {
-  const names = files.map((f) => (f.entry ? `${f.path} (entry)` : f.path));
+  const names = files.map((f) => (f.entry ? `${pathText(f.path)} (entry)` : pathText(f.path)));
   if (all || names.length <= ARTIFACT_FILES_SHOWN) return `Files (${files.length}): ${names.join(", ")}`;
   const more = names.length - ARTIFACT_FILES_SHOWN;
   const allCmd = formatHint(RAFT_HINTS.artifactRead({ artifact, version, files: true }), style);
@@ -438,7 +451,7 @@ function highlightSnippet(snippet: string, highlights: AgentApiArtifactSearchMat
 }
 
 function formatMatchLine(m: AgentApiArtifactSearchMatch): string {
-  const where = m.field === "content" ? `in ${m.path ?? "a file"}` : m.field === "path" ? "file path" : m.field;
+  const where = m.field === "content" ? `in ${m.path ? pathText(m.path) : "a file"}` : m.field === "path" ? "file path" : m.field;
   return `  ${where}: ${highlightSnippet(m.snippet, m.highlights)}`;
 }
 
@@ -448,7 +461,12 @@ export function formatArtifactList(data: AgentApiArtifactListResponse, style: Ra
   // A Server without search ignores the query and lists by recency, with no `matches`: say so instead of calling it a match.
   const ignored = opts.query !== undefined && data.artifacts.length > 0 && data.artifacts.every((a) => a.matches === undefined);
   const query = ignored ? undefined : opts.query;
-  const where = echo ? ` with home ${echo.target}${echo.homeFromThread ? ` (the conversation of thread ${echo.homeFromThread})` : ""}` : "";
+  const homeScopeNote = echo?.homeFromThread
+    ? ` (the conversation of thread ${echo.homeFromThread})`
+    : echo?.homeFromTask
+      ? ` (task ${echo.homeFromTask} is there; artifacts belong to ${echo.target.startsWith("dm:@") ? "the DM" : echo.target.startsWith("lounge:@") ? "the lounge" : "the channel"}, not the task)`
+      : "";
+  const where = echo ? ` with home ${echo.target}${homeScopeNote}` : "";
   if (data.artifacts.length === 0) {
     if (query !== undefined) {
       return [
@@ -494,13 +512,13 @@ export function formatArtifactsAlsoMatch(query: string, target: string | undefin
 function formatReviewComments(data: AgentApiArtifactCommentsResponse, reviewId: string, style: RaftHintStyle): string {
   const a = data.artifact;
   const r = data.review;
-  const on = data.path ? ` on ${data.path}` : "";
+  const on = data.path ? ` on ${pathText(data.path)}` : "";
   if (!r) {
     return `No review ${reviewId} in "${foldAgentOneLineText(a.title)}". Its review ids are on its comments (review=…): ${formatHint(RAFT_HINTS.artifactComments({ artifact: a.id, all: true }), style)}\n`;
   }
   const lines = [`Review ${r.id} of "${foldAgentOneLineText(a.title)}" by ${actor(r.author)} on v${r.version}, ${formatUtcTimestamp(r.createdAt)}${r.body ? ":" : " (no summary)."}`];
   if (r.body) lines.push(`${AGENT_BODY_CONTINUATION_PREFIX}${indentAgentBodyContinuationLines(r.body)}`);
-  lines.push(data.comments.length > 0 ? `Its comments${on}, in order:` : data.path ? `None of its comments are on ${data.path}.` : "It has no comments.");
+  lines.push(data.comments.length > 0 ? `Its comments${on}, in order:` : data.path ? `None of its comments are on ${pathText(data.path)}.` : "It has no comments.");
   lines.push(...formatCommentLines(data.comments, a.id, style));
   if (data.nextCursor) {
     lines.push(`More: ${formatHint(RAFT_HINTS.artifactComments({ artifact: a.id, review: r.id, path: data.path ?? undefined, cursor: data.nextCursor }), style)}`);
@@ -559,7 +577,7 @@ export function formatArtifactComments(data: AgentApiArtifactCommentsResponse, s
 
 function formatCommentList(data: AgentApiArtifactCommentsResponse, style: RaftHintStyle): string {
   const a = data.artifact;
-  const on = data.path ? ` on ${data.path}` : "";
+  const on = data.path ? ` on ${pathText(data.path)}` : "";
   const path = data.path ?? undefined;
   const all = data.view === "all";
   const held = typeof data.held === "string" ? data.held : undefined;
@@ -595,13 +613,19 @@ function formatCommentList(data: AgentApiArtifactCommentsResponse, style: RaftHi
   return lines.join("\n") + "\n";
 }
 
-/** A file read as JSON (operations): text inline, binary as a short-lived URL. */
+/**
+ * A file read as JSON (operations): text inline, binary as a short-lived URL.
+ * The file's text is its writer's, not Raft's: every line of it, the first
+ * too, stands behind `  │ ` like a message body's, so none starts at column 0
+ * where it could read as a message header or one of Raft's block tags. The
+ * first line (path and version) and the cut note are Raft's own.
+ */
 export function formatArtifactFileContent(data: AgentApiArtifactFileContentResponse): string {
   if (data.kind === "binary") {
-    return `${data.path} (v${data.version}, ${data.size} bytes, ${data.contentType}) is a binary file. Download it before ${formatUtcTimestamp(data.expiresAt)}: ${data.downloadUrl}\nThe URL grants access to the file: do not post it in messages.\n`;
+    return `${pathText(data.path)} (v${data.version}, ${data.size} bytes, ${oneLine(data.contentType)}) is a binary file. Download it before ${formatUtcTimestamp(data.expiresAt)}: ${data.downloadUrl}\nThe URL grants access to the file: do not post it in messages.\n`;
   }
   const tail = data.truncated ? `\n…⟨cut here: the file is ${data.size} bytes⟩\n` : "\n";
-  return `${data.path} (v${data.version}):\n${data.content}${tail}`;
+  return `${pathText(data.path)} (v${data.version}):\n${AGENT_BODY_CONTINUATION_PREFIX}${indentAgentBodyContinuationLines(data.content)}${tail}`;
 }
 
 /** `raft artifact download`: where the bytes went. */
@@ -844,7 +868,7 @@ export function formatArtifactPublished(data: AgentApiArtifactPublished, style: 
   }
   if (local.notDeleted && local.notDeleted.length > 0) {
     const first = local.notDeleted[0]!;
-    lines.push(`Not deleted: ${local.notDeleted.join(", ")} ${local.notDeleted.length === 1 ? "is" : "are"} missing locally but still in v${v.number}. To delete: ${formatHint(RAFT_HINTS.artifactPublish({ dir: local.dir, deletePath: first }), style)}`);
+    lines.push(`Not deleted: ${local.notDeleted.map(pathText).join(", ")} ${local.notDeleted.length === 1 ? "is" : "are"} missing locally but still in v${v.number}. To delete: ${formatHint(RAFT_HINTS.artifactPublish({ dir: local.dir, deletePath: first }), style)}`);
   }
   if (local.skipped && local.skipped.length > 0) {
     lines.push(`Left out (hidden files and tool folders are pushed only if the artifact already has them; --include-hidden adds hidden files): ${local.skipped.join(", ")}.`);
@@ -869,12 +893,24 @@ export function formatArtifactPublished(data: AgentApiArtifactPublished, style: 
     lines.push(`A page can ask Raft to open a comment box with an answer filled in, copy text and open links: ${artifactPageManualHint(style)}`);
   }
   // A push posts no message (a card in a conversation is drawn from a link in a message's text), so
-  // nothing shows in the conversation or thread it was pushed into until its link is sent there:
-  // the command that sends it, with the target as given and the link in it, so it runs as printed.
+  // nothing shows in the conversation, thread or task it was pushed into until its link is sent
+  // there: the command that sends it, with the target as given and the link in it, so it runs as
+  // printed. A task ref homes the artifact in its parent conversation, so the receipt names both
+  // who can open it and the `raft task reply` command that posts the link in the task.
   if (v.base === null && !data.unchanged && local.target !== undefined && local.target.trim() !== "") {
     const target = foldAgentOneLineText(local.target.trim());
-    const send = RAFT_HINTS.messageSendContent({ target, content: `<what to look at>: ${foldAgentOneLineText(a.url)}` });
-    lines.push(`Nothing was posted to ${target}; a card appears there once its link is sent: ${formatHint(send, style)}`);
+    const content = `<what to look at>: ${foldAgentOneLineText(a.url)}`;
+    const send = RAFT_HINTS.messageSendContent({ target, content });
+    const taskConversation = taskRefConversationTarget(target);
+    if (taskConversation !== null) {
+      const home = foldAgentOneLineText(
+        a.home.kind === "conversation" && a.home.conversation.target ? a.home.conversation.target : taskConversation,
+      );
+      const intro = `Its home is ${home}, so anyone who can see ${home} can open it. Nothing was posted in task ${target}; post the link there when it's ready:`;
+      lines.push(style === "cli" ? `${intro}\n${formatHint(send, style)}` : `${intro} ${formatHint(send, style)}`);
+    } else {
+      lines.push(`Nothing was posted to ${target}; a card appears there once its link is sent: ${formatHint(send, style)}`);
+    }
   }
   lines.push(`Open: ${a.url}`);
   if (data.check) lines.push(pushCheckLine(data.check, a.id, v.number, style));
@@ -1156,7 +1192,7 @@ export function formatArtifactNothingToPublish(input: { dir: string; version: nu
   const lines = [`Nothing to push: no file in ${input.dir} differs from v${input.version}, your base.`];
   const first = input.notDeleted[0];
   if (first) {
-    lines.push(`${input.notDeleted.join(", ")} ${input.notDeleted.length === 1 ? "is" : "are"} missing locally but kept in the artifact. To delete: ${formatHint(RAFT_HINTS.artifactPublish({ dir: input.dir, deletePath: first }))}`);
+    lines.push(`${input.notDeleted.map(pathText).join(", ")} ${input.notDeleted.length === 1 ? "is" : "are"} missing locally but kept in the artifact. To delete: ${formatHint(RAFT_HINTS.artifactPublish({ dir: input.dir, deletePath: first }))}`);
   }
   return lines.join("\n") + "\n";
 }
@@ -1249,7 +1285,7 @@ function audienceLines(
 export function formatArtifactCommented(data: AgentApiArtifactCommentCreated, style: RaftHintStyle = "cli"): string {
   const a = data.artifact;
   const c = data.comment;
-  const where = c.path ? `${c.path} (v${c.version})` : `the whole artifact (v${c.version})`;
+  const where = c.path ? `${pathText(c.path)} (v${c.version})` : `the whole artifact (v${c.version})`;
   const lines = [`${c.replyTo ? `Replied to ${c.replyTo} on` : "Commented on"} ${where} of "${foldAgentOneLineText(a.title)}" (${a.id}): ${c.id}.`, ...commentImageLines(c, a.id, style)];
   lines.push(...audienceLines(data, {
     bringIn: `To bring someone in, @name them in a reply: ${formatHint(RAFT_HINTS.artifactComment({ artifact: a.id, replyTo: c.id }), style)}`,
@@ -1262,7 +1298,7 @@ export function formatArtifactCommented(data: AgentApiArtifactCommentCreated, st
 function reviewPlaces(comments: readonly AgentApiArtifactComment[]): string {
   const counts = new Map<string, number>();
   for (const c of comments) {
-    const place = c.path ?? "the whole artifact";
+    const place = c.path ? pathText(c.path) : "the whole artifact";
     counts.set(place, (counts.get(place) ?? 0) + 1);
   }
   return [...counts].map(([place, n]) => (n > 1 ? `${place} (${n})` : place)).join(", ");
@@ -1321,7 +1357,7 @@ export function formatArtifactThreadResolution(data: AgentApiArtifactThreadResol
   const a = data.artifact;
   const c = data.comment;
   const title = foldAgentOneLineText(a.title);
-  const where = c.path ? `${c.path} (v${c.version})` : `the whole artifact (v${c.version})`;
+  const where = c.path ? `${pathText(c.path)} (v${c.version})` : `the whole artifact (v${c.version})`;
   // Whose thread it is, never "by": the one who resolves it may be someone else (Sage, #13727).
   const thread = `${actor(c.author)}'s thread ${c.id} on ${where} of "${title}" (${a.id})`;
   if (!c.resolvedAt) {
@@ -1700,7 +1736,7 @@ function capitalized(text: string): string {
 export function formatArtifactMoveToPublicRefusal(artifact: string, style: RaftHintStyle = "cli"): ArtifactErrorText {
   return {
     message: "Only a person can turn on link sharing (anyone with the link can then open it).",
-    nextAction: `Ask a person who manages it to choose "Anyone with the link" under "Who can see" in its ⋯ menu on the web. To let the whole server see it: ${formatHint(RAFT_HINTS.artifactMove({ artifact }), style)}`,
+    nextAction: `Ask a person who manages it to choose "Anyone with the link" under "Who can open" in its Share menu on the web. To let the whole server see it: ${formatHint(RAFT_HINTS.artifactMove({ artifact }), style)}`,
   };
 }
 
@@ -1752,6 +1788,27 @@ export type ServerWordedArtifactErrorCode =
 export type LocalArtifactErrorCode = Exclude<ArtifactErrorCode, ServerWordedArtifactErrorCode | "SIZE_MISMATCH">;
 
 /**
+ * A held write's line that lists again the comments its hold marked seen
+ * (task #340), from the UNSEEN_CHANGES details: `To list again the comments
+ * this marked seen: raft artifact comments … --held <from>..<to>`. Null when
+ * the Server gave no range, or the hold marked nothing seen. Also the last
+ * line of a held push's question (agentText/continuations.ts).
+ */
+export function artifactHeldListAgainLine(details: Record<string, unknown>, artifact: string, style: RaftHintStyle = "cli"): string | null {
+  const unseen = (details.unseen && typeof details.unseen === "object" ? details.unseen : {}) as Record<string, unknown>;
+  const total = typeof unseen.commentCount === "number" ? unseen.commentCount : Array.isArray(unseen.comments) ? unseen.comments.length : 0;
+  const unread = typeof unseen.unread === "number" ? unseen.unread : 0;
+  const skipped = (details.skipped && typeof details.skipped === "object" ? details.skipped : {}) as { otherComments?: unknown };
+  const seenFrom = typeof details.seenFrom === "number" ? details.seenFrom : null;
+  const seenTo = typeof details.seen === "number" ? details.seen : null;
+  // It marked seen the comments shown in full, and any it passed over (`skipped.otherComments`).
+  const passedOver = typeof skipped.otherComments === "number" ? skipped.otherComments : 0;
+  return seenFrom !== null && seenTo !== null && seenTo > seenFrom && (total - unread > 0 || passedOver > 0)
+    ? `To list again the comments this marked seen: ${formatHint(RAFT_HINTS.artifactComments({ artifact, held: artifactHeldRange(seenFrom, seenTo) }), style)}`
+    : null;
+}
+
+/**
  * One sentence per Artifacts error code, and a next step, for the codes this
  * client words itself; null when the Server's own sentence and step stand
  * (ServerWordedArtifactErrorCode, a file's SIZE_MISMATCH without its path, or
@@ -1777,7 +1834,7 @@ export function formatArtifactError(code: ArtifactErrorCode, input: ArtifactErro
     case "INVALID_PATH": {
       // Quoted with its line breaks and control characters escaped: often why it is refused, and then they can't start a line.
       const path = quoteAgentOneLineText(input.path ?? detail(details, "path"));
-      const rule = `no empty, "." or ".." parts (so no leading, trailing or double slash), no ".git" part (git would run its config), and none of \\ % ? # or control characters`;
+      const rule = `no empty, "." or ".." parts (so no leading, trailing or double slash), no ".git" part (git would run its config), and none of \\ % ? #, control or format characters, or line/paragraph separators (U+2028, U+2029)`;
       if (input.publishing) {
         return {
           message: input.dir ? `${path} in ${input.dir} can't be an artifact file path: ${rule}.` : `${path} can't be an artifact file path: ${rule}.`,
@@ -1792,22 +1849,7 @@ export function formatArtifactError(code: ArtifactErrorCode, input: ArtifactErro
       };
     }
     case "TARGET_NOT_FOUND": {
-      // A task ref (`#channel:#7`) is no conversation an Artifact can be homed in, whether or not the
-      // agent can see the task: say so, and name the conversation the ref itself names.
       const given = input.target ?? detail(details, "target");
-      const taskConversation = taskRefConversationTarget(given);
-      if (taskConversation !== null) {
-        const task = foldAgentOneLineText(given.trim());
-        return input.publishing
-          ? {
-            message: `"${task}" is a task, and a task can't be an artifact's home.`,
-            nextAction: `Push it into the task's conversation, ${taskConversation}, or into the thread the task came from (${taskConversation}:<message id>): ${formatHint(RAFT_HINTS.artifactPublish({ dir: input.dir, target: taskConversation }), style)}`,
-          }
-          : {
-            message: `"${task}" is a task, and no artifact is homed in a task.`,
-            nextAction: `List the artifacts of the task's conversation instead: ${formatHint(RAFT_HINTS.artifactList({ target: taskConversation }), style)}`,
-          };
-      }
       return {
         message: `No conversation "${given}" that you can see.`,
         nextAction: input.publishing
@@ -1816,7 +1858,7 @@ export function formatArtifactError(code: ArtifactErrorCode, input: ArtifactErro
       };
     }
     case "CHANNEL_ANNOUNCEMENT_PUSH_FORBIDDEN":
-      return channelAnnouncementPushForbiddenText(detail(details, "channel") || "its channel", style);
+      return channelAnnouncementPushForbiddenText(detail(details, "channel") || "its channel", style, detail(details, "reason") || undefined);
     case "CHANNEL_ANNOUNCEMENT_PUSH_FORBIDDEN_ELSEWHERE":
       return channelAnnouncementElsewherePushForbiddenText(detail(details, "title") || undefined, style);
     case "TARGET_REQUIRED":
@@ -1914,13 +1956,8 @@ export function formatArtifactError(code: ArtifactErrorCode, input: ArtifactErro
       // The comments this hold marked seen no longer show in the unseen list: if this output was cut (piped
       // into `tail`, say), they'd be lost. Newer Servers give where the read position stood before
       // (`seenFrom`), so the last line names the command that lists exactly those again (task #340).
-      const seenFrom = typeof details.seenFrom === "number" ? details.seenFrom : null;
-      const seenTo = typeof details.seen === "number" ? details.seen : null;
-      // It marked seen the comments shown in full, and any it passed over (`skipped.otherComments`).
-      const passedOver = typeof skipped.otherComments === "number" ? skipped.otherComments : 0;
-      const again = seenFrom !== null && seenTo !== null && seenTo > seenFrom && (total - unread > 0 || passedOver > 0)
-        ? ` To list again the comments this marked seen: ${formatHint(RAFT_HINTS.artifactComments({ artifact, held: artifactHeldRange(seenFrom, seenTo) }), style)}`
-        : "";
+      const listAgain = artifactHeldListAgainLine(details, artifact, style);
+      const again = listAgain === null ? "" : ` ${listAgain}`;
       return {
         message: lines.join("\n"),
         nextAction: (input.reviewing

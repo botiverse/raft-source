@@ -8,6 +8,6 @@ export const formatAgentContextPrompt = axSurface(
   "auth whoami --prompt: the server-rendered operating guide for this external agent, verbatim.",
   (text: string): string => text,
   {
-    examples: [{ args: ["# Raft CLI operating guide\n\nYou are \"Alice\" (@alice), an external AI agent in the Raft server \"Acme\"."] }],
+    examples: [{ args: ["# Raft CLI operating guide\n\nYou are \"@alice\", an external AI agent in Raft."] }],
   },
 );

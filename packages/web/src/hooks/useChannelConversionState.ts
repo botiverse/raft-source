@@ -42,6 +42,18 @@ export function useChannelConversionState(channelId: string, observe = false) {
     blocked: isChannelConversionBlocked(channel, pendingCommand) };
 }
 
+/**
+ * A conversion to an external channel under way: a command this browser sent
+ * with no receipt yet, a pending receipt, or a job pending, running or failed
+ * (the conversation's strip owns Retry and Cancel). Connect entries are not
+ * drawn until it settles; channel.type alone is not the authority.
+ */
+export function useChannelConversionInProgress(channelId: string): boolean {
+  const { state, pendingCommand } = useChannelConversionState(channelId);
+  return Boolean(pendingCommand) || state.command?.status === "pending"
+    || Boolean(state.job && ["pending", "running", "failed"].includes(state.job.status));
+}
+
 /** Re-read at dispatch: a socket update may precede the next React render. */
 export function readChannelConversionBlocked(channelId: string): boolean {
   const scope = conversionObservationScope(useAuthStore.getState().user?.id, useServerStore.getState().current?.id, channelId);

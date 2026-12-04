@@ -1,5 +1,6 @@
 import { effectiveRaftTheme, isRaftThemeId } from "@botiverse/raft-shared";
 import type { RaftThemeId } from "@botiverse/raft-shared";
+import { getPinnedServerViewId } from "../host/serverViews";
 import { refreshSystemBarColor } from "./systemBarColor";
 
 /**
@@ -142,7 +143,14 @@ export function applyRootServerTheme(look: ServerThemeLook | null): void {
  */
 export function applyBootServerTheme(pathname: string): void {
   const match = /^\/s\/([^/?#]+)/.exec(pathname);
-  if (!match) return;
+  if (!match) {
+    const pinnedId = pathname === "/" ? getPinnedServerViewId() : null;
+    if (pinnedId !== null) {
+      const look = readCachedServerTheme(pinnedId);
+      if (look) applyRootServerTheme(look);
+    }
+    return;
+  }
   const slug = decodeURIComponent(match[1]);
   const look = readCachedServerThemeBySlug(slug);
   if (look) applyRootServerTheme(look);

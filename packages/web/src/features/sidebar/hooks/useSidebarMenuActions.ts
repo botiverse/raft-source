@@ -1,21 +1,29 @@
 import { useCallback, useMemo } from "react";
 import { canToggleActivityMute } from "../../../store/channelDomain";
+import { useChannelStore } from "../../../store/channelStore";
 import { useServerStore } from "../../../store/serverStore";
+import { showToast } from "../../../components/toastBridge";
+import { openChatInWindowOrWarn } from "../../objectWindows";
 import type { MessageId } from "../../../i18n/messages";
-import type { NotificationLevelTarget } from "../../../components/notifications/NotificationLevelMenu";
+import type { NotificationLevelChoice, NotificationLevelTarget } from "../../../components/notifications/NotificationLevelMenu";
 import type { SidebarSortMode } from "../../../components/layout/sidebarSort";
 import { sidebarChannelHomeSectionKey } from "../../../components/layout/sidebarChannelVisibility";
 import type { SidebarSectionCandidate, SidebarSectionConversationChange } from "../../../components/layout/SidebarSectionAddConversationsDialog";
 import { sidebarItemSectionKey, sidebarSectionItemKey } from "../../../store/sidebarSections";
 import { hasSidebarPinnedRef } from "../../../utils/sidebarPinnedRefs";
 import { sidebarSectionOrderKey } from "../sections/sidebarSortSections";
-import { toMovableChange } from "../sidebarDisplayItems";
+import { sidebarRowButton } from "../sidebarContextMenu";
+import { sidebarCustomContainerId, SIDEBAR_CHANNELS_CONTAINER_ID, SIDEBAR_DMS_CONTAINER_ID, SIDEBAR_JOINT_CHANNELS_CONTAINER_ID, SIDEBAR_PINNED_CONTAINER_ID } from "../../../components/layout/sidebarDnd";
+import { isSidebarSelecting, startSidebarSelection } from "../selection/sidebarSelection";
+import { pinnedRefForDmChannel, toMovableChange } from "../sidebarDisplayItems";
 import type { SidebarMovableItem } from "../sidebarDisplayItems";
 import type { SidebarData } from "./useSidebarData";
 import type { SidebarViewState } from "./useSidebarViewState";
 import type { SidebarSync } from "./useSidebarSync";
 import type { SidebarItems } from "./useSidebarItems";
 import type { SidebarDnd } from "./useSidebarDnd";
+import { trackSidebarAction } from "../../../analytics/entries";
+import { NOTIFY_ACTION, SIDEBAR_SORT_ACTION, trackSidebarRowAction } from "../sidebarActionTracking";
 
 /* oxlint-disable react-hooks/exhaustive-deps -- the dependency arrays are the single Sidebar component's,
  * unchanged (#proj-frontend:#27). What the rule misses here are the useState setters and useRef objects
@@ -26,9 +34,10 @@ import type { SidebarDnd } from "./useSidebarDnd";
  */
 export function useSidebarMenuActions(data: SidebarData, view: SidebarViewState, sync: SidebarSync, items: SidebarItems, dnd: SidebarDnd) {
   const {
-    dmChannels, channels, deleteChannel, archiveChannel, leaveChannel, agents, customSections,
+    formatMessage, dmChannels, channels, deleteChannel, archiveChannel, leaveChannel, agents, customSections,
     sectionPlacements, updateSidebarOrder, setShowCreateChannel, setShowCreateJointChannel, ctxMenu,
-    setCtxMenu, moveToSectionTriggerRef, setMoveToSectionMenuOpen,
+    setCtxMenu, serverId, setSidebarSelection,
+    sidebarSelection, sidebarScrollRef,
   } = data;
   const {
     sectionCtxMenu, setSectionDialog, sectionDialog, setDeleteSectionConfirm, deleteSectionConfirm,
@@ -39,7 +48,7 @@ export function useSidebarMenuActions(data: SidebarData, view: SidebarViewState,
   const { closedDmIds, closeDm, closeCtx, closeSectionCtx, closeSidebarSurfaceCtx } = sync;
   const {
     pinnedRefs, pinnedAgentIds, customPlacedAgentIds, visibleRegularChannels, orderedJointChannels,
-    agentDmChannelId, agentDmChannelByAgentId, agentById, loungeEntryById, jointSectionLabelId,
+    agentDmChannelId, agentDmChannelByAgentId, agentById, loungeEntryById, agentLoungeByAgentId, jointSectionLabelId,
   } = items;
   const {
     togglePinnedRef, pinnedRefForMovableItem, moveItemToPinned, moveItemToHome, moveItemToCustomSection, placementsForSectionChange,
@@ -140,7 +149,7 @@ export function useSidebarMenuActions(data: SidebarData, view: SidebarViewState,
     return [...channelCandidates, ...dmCandidates];
   }, [agentById, closedDmIds, dmChannels, orderedJointChannels, sectionDialog?.mode, visibleRegularChannels]);
   const submitCreateSection = useCallback((value: { name: string; emoji: string | null }) => {
-    if (sectionDialog?.mode === "create") createCustomSection(value, sectionDialog.moveItem, sectionDialog.insertBefore);
+    if (sectionDialog?.mode === "create") createCustomSection(value, sectionDialog.moveItem, sectionDialog.insertBefore, sectionDialog.moveEntries);
   }, [createCustomSection, sectionDialog]);
   const editSectionId = sectionDialog?.mode === "edit" ? sectionDialog.section.id : null;
   const editSectionConversations = useMemo(() => editSectionId
@@ -180,6 +189,7 @@ export function useSidebarMenuActions(data: SidebarData, view: SidebarViewState,
   // `sectionCtxMenu` is set; each action reads the section it was opened for.
   const selectSectionSortMode = useCallback((mode: SidebarSortMode) => {
     if (!sectionCtxMenu) return;
+    trackSidebarAction(SIDEBAR_SORT_ACTION[mode], "section_menu");
     if (contextCustomSection) {
       void updateSidebarOrder({
         customSections: customSections.map((section) => section.id === contextCustomSection.id ? { ...section, sortMode: mode } : section),
@@ -201,39 +211,47 @@ export function useSidebarMenuActions(data: SidebarData, view: SidebarViewState,
     updateSidebarOrder,
   ]);
   const toggleJoinedChannelsOnlyFromMenu = useCallback(() => {
+    trackSidebarAction(joinedChannelsOnly ? "joined_only_off" : "joined_only_on", "section_menu");
     updateJoinedChannelsOnly(!joinedChannelsOnly);
     closeSectionCtx();
   }, [closeSectionCtx, joinedChannelsOnly, updateJoinedChannelsOnly]);
   const toggleHideEmptySectionsFromMenu = useCallback(() => {
+    trackSidebarAction(hideEmptySections ? "hide_empty_off" : "hide_empty_on", "section_menu");
     updateHideEmptySections(!hideEmptySections);
     closeSectionCtx();
   }, [closeSectionCtx, hideEmptySections, updateHideEmptySections]);
   const renameContextSection = useCallback(() => {
     if (!contextCustomSection) return;
+    trackSidebarAction("rename_section", "section_menu");
     setSectionDialog({ mode: "edit", section: contextCustomSection });
     closeSectionCtx();
   }, [closeSectionCtx, contextCustomSection]);
   const createSectionFromSectionMenu = useCallback(() => {
+    trackSidebarAction("new_section", "section_menu");
     setSectionDialog({ mode: "create", insertBefore: sectionCtxMenu ? sidebarSectionOrderKey(sectionCtxMenu.section) : undefined });
     closeSectionCtx();
   }, [closeSectionCtx, sectionCtxMenu]);
   const deleteContextSection = useCallback(() => {
     if (!contextCustomSection) return;
+    trackSidebarAction("delete_section", "section_menu");
     setDeleteSectionConfirm(contextCustomSection);
     closeSectionCtx();
   }, [closeSectionCtx, contextCustomSection]);
 
   // Sidebar surface context-menu actions.
   const createChannelFromSurfaceMenu = useCallback(() => {
+    trackSidebarAction("create_channel", "surface_menu");
     setShowCreateChannel(true);
     closeSidebarSurfaceCtx();
   }, [closeSidebarSurfaceCtx]);
   // Create External Channel; the Free plan's one external channel taken: the upgrade dialog instead.
   const createJointChannelFromSurfaceMenu = useCallback(() => {
+    trackSidebarAction("create_external_channel", "surface_menu");
     gateExternalCreate(() => setShowCreateJointChannel("sidebar_surface_menu"));
     closeSidebarSurfaceCtx();
   }, [closeSidebarSurfaceCtx, gateExternalCreate]);
   const createSectionFromSurfaceMenu = useCallback(() => {
+    trackSidebarAction("new_section", "surface_menu");
     setSectionDialog({ mode: "create" });
     closeSidebarSurfaceCtx();
   }, [closeSidebarSurfaceCtx]);
@@ -252,29 +270,81 @@ export function useSidebarMenuActions(data: SidebarData, view: SidebarViewState,
   // Agent Lounge v0: a Lounge row's menu (no Move to section: a Lounge goes
   // only in Direct Messages or Pinned).
   const ctxLounge = ctxMenu?.type === "lounge" ? loungeEntryById.get(ctxMenu.id) : undefined;
+  // Agent Lounge v0, default entry: the other conversation of an agent's row
+  // that stands for both. An agent row's menu acts on the DM, a Lounge drawn
+  // as its agent's row acts on the Lounge; Mark as read clears the other one
+  // too (the row counts both) and Close hides both (else the other would
+  // take the row's place).
+  const ctxAgentLoungeChannelId = ctxMenu?.type === "agent" && ctxAgent
+    ? agentLoungeByAgentId.get(ctxAgent.id)?.entry?.channelId
+    : undefined;
+  const ctxLoungeAgentDmId = ctxLounge && agentLoungeByAgentId.has(ctxLounge.agentId)
+    ? agentDmChannelId[ctxLounge.agentId]
+    : undefined;
 
-  const closeMoveToSectionMenuFromHover = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
-    const menuItem = (event.target as Element).closest('[role="menuitem"]');
-    if (menuItem && !moveToSectionTriggerRef.current?.contains(menuItem)) {
-      setMoveToSectionMenuOpen(false);
+  const ctxAgentDefaultLounge = ctxMenu?.type === "agent" && ctxAgent
+    ? agentLoungeByAgentId.get(ctxAgent.id)
+    : undefined;
+  const ctxNewWindowChannelId = (() => {
+    if (!ctxMenu) return null;
+    if (ctxMenu.type === "channel") return ctxChannel?.id ?? null;
+    if (ctxMenu.type === "human") return ctxHumanDmChannel?.id ?? null;
+    if (ctxMenu.type === "dm") return ctxDmChannel?.id ?? null;
+    if (ctxMenu.type === "agent" && ctxAgent) {
+      return ctxAgentDefaultLounge
+        ? (ctxAgentDefaultLounge.entry?.channelId ?? null)
+        : (ctxAgentDmChannelId ?? null);
     }
-  }, []);
-  const closeMoveToSectionMenuFromFocus = useCallback((event: React.FocusEvent<HTMLDivElement>) => {
-    if (!moveToSectionTriggerRef.current?.contains(event.target)) {
-      setMoveToSectionMenuOpen(false);
+    if (ctxMenu.type === "lounge" && ctxLounge) return ctxLounge.channelId;
+    return null;
+  })();
+  const canOpenContextInNewWindow = Boolean(ctxNewWindowChannelId || (ctxMenu?.type === "agent" && ctxAgent));
+  const openContextInNewWindow = useCallback(() => {
+    if (!ctxMenu) return;
+    const anchorEl = ctxMenu.anchor instanceof Element ? ctxMenu.anchor : (ctxMenu.anchor.contextElement ?? null);
+    const from = anchorEl?.closest<HTMLElement>("button, [tabindex]") ?? anchorEl;
+    const channelId = ctxNewWindowChannelId;
+    const agentId = ctxMenu.type === "agent" && ctxAgent ? ctxAgent.id : null;
+    const openDefaultLounge = Boolean(ctxAgentDefaultLounge);
+    closeCtx();
+    const openOrWarn = (targetChannelId: string) => {
+      openChatInWindowOrWarn(targetChannelId, { from }, formatMessage);
+    };
+    if (channelId) {
+      openOrWarn(channelId);
+      return;
     }
-  }, []);
-  const openMoveToSectionMenu = useCallback(() => setMoveToSectionMenuOpen(true), []);
-  const closeMoveToSectionMenu = useCallback(() => setMoveToSectionMenuOpen(false), []);
+    if (!agentId) return;
+    if (openDefaultLounge) {
+      void useChannelStore.getState().openLounge(agentId).then((opened) => {
+        openOrWarn(opened.channel.id);
+      }).catch(() => {
+        showToast({ title: formatMessage({ id: "agent.lounge.openFailed" }), type: "error" });
+      });
+      return;
+    }
+    void useChannelStore.getState().openDM(agentId).then((dm) => {
+      openOrWarn(dm.id);
+    }).catch(() => {
+      showToast({ title: formatMessage({ id: "agent.lounge.openPrivateFailed" }), type: "error" });
+    });
+  }, [closeCtx, ctxAgent, ctxAgentDefaultLounge, ctxMenu, ctxNewWindowChannelId, formatMessage]);
+
   // What a row menu's Mute / Unmute acts on: the channel, or the DM of a
   // person, agent or DM row (only a DM with an App bot can be muted).
   const ctxMuteTarget = ctxChannel ?? ctxHumanDmChannel ?? ctxDmChannel ?? ctxLounge?.channel
     ?? (ctxMenu?.type === "agent" && ctxAgent ? agentDmChannelByAgentId[ctxAgent.id] : undefined);
   const toggleContextActivityMute = useCallback(() => {
     if (!ctxMuteTarget) return;
+    trackSidebarRowAction(ctxMuteTarget.activityMuted === true ? "unmute" : "mute", ctxMenu);
     void toggleChannelActivityMute(ctxMuteTarget);
     setCtxMenu(null);
-  }, [ctxMuteTarget, toggleChannelActivityMute]);
+  }, [ctxMenu, ctxMuteTarget, toggleChannelActivityMute]);
+  // A row menu's entries (sidebar_action_selected `row_menu`), for the row the menu was opened on.
+  const trackRowAction = useCallback((action: Parameters<typeof trackSidebarRowAction>[0]) => trackSidebarRowAction(action, ctxMenu), [ctxMenu]);
+  // Mark as read / unread (Mark all as read is `mark_read`) and Notifications ▸, told by their menu items.
+  const trackReadToggle = useCallback((read: boolean) => trackRowAction(read ? "mark_read" : "mark_unread"), [trackRowAction]);
+  const trackNotificationChoice = useCallback((choice: NotificationLevelChoice) => trackRowAction(choice === "mute" ? "mute" : NOTIFY_ACTION[choice]), [trackRowAction]);
   // Notifications ▸ (design §4.3), as in Slack: a channel's one choice of All /
   // Only what involves me / Mute, so a channel row has no separate Mute item.
   // DMs and Lounges keep only Mute and threads only Follow.
@@ -295,87 +365,136 @@ export function useSidebarMenuActions(data: SidebarData, view: SidebarViewState,
   // Stryker disable all: pin behavior predates the Activity mute action and has separate coverage.
   const toggleContextChannelPin = useCallback(() => {
     if (!ctxMenu) return;
+    trackRowAction(hasSidebarPinnedRef(pinnedRefs, { kind: "channel", id: ctxMenu.id }) ? "unpin" : "pin");
     togglePinChannel(ctxMenu.id);
     setCtxMenu(null);
-  }, [ctxMenu, togglePinChannel]);
+  }, [ctxMenu, pinnedRefs, togglePinChannel, trackRowAction]);
   // Stryker restore all
   const archiveContextChannel = useCallback(() => {
     if (!ctxMenu) return;
+    trackRowAction("archive");
     setArchiveConfirm({ id: ctxMenu.id, name: ctxChannel?.name ?? "" });
     setCtxMenu(null);
-  }, [ctxChannel, ctxMenu]);
+  }, [ctxChannel, ctxMenu, trackRowAction]);
   const leaveContextChannel = useCallback(() => {
     if (!ctxMenu) return;
+    trackRowAction("leave");
     setLeaveConfirm({ id: ctxMenu.id, name: ctxChannel?.name ?? "" });
     setCtxMenu(null);
-  }, [ctxChannel, ctxMenu]);
+  }, [ctxChannel, ctxMenu, trackRowAction]);
   const toggleContextHumanPin = useCallback(() => {
     if (!ctxMenu) return;
+    trackRowAction(hasSidebarPinnedRef(pinnedRefs, { kind: "human", id: ctxMenu.id }) ? "unpin" : "pin");
     togglePinnedRef({ kind: "human", id: ctxMenu.id });
     setCtxMenu(null);
-  }, [ctxMenu, togglePinnedRef]);
+  }, [ctxMenu, pinnedRefs, togglePinnedRef, trackRowAction]);
   const toggleContextDmPin = useCallback(() => {
     if (!ctxDmChannel) return;
+    const dmPinnedRef = pinnedRefForDmChannel(ctxDmChannel);
+    trackRowAction(dmPinnedRef && hasSidebarPinnedRef(pinnedRefs, dmPinnedRef) ? "unpin" : "pin");
     togglePinDm(ctxDmChannel);
     setCtxMenu(null);
-  }, [ctxDmChannel, togglePinDm]);
+  }, [ctxDmChannel, pinnedRefs, togglePinDm, trackRowAction]);
   const toggleContextAgentPin = useCallback(() => {
     if (!ctxMenu) return;
+    trackRowAction(pinnedAgentIds.includes(ctxMenu.id) ? "unpin" : "pin");
     togglePinAgent(ctxMenu.id);
     setCtxMenu(null);
-  }, [ctxMenu, togglePinAgent]);
+  }, [ctxMenu, pinnedAgentIds, togglePinAgent, trackRowAction]);
   const closeContextDm = useCallback(() => {
-    if (!ctxDmIdToClose) return;
-    closeDm(ctxDmIdToClose);
+    const ids = [ctxDmIdToClose, ctxAgentLoungeChannelId].filter((id): id is string => !!id);
+    if (ids.length === 0) return;
+    trackRowAction("close");
+    closeDm(...ids);
     setCtxMenu(null);
-  }, [closeDm, ctxDmIdToClose]);
+  }, [closeDm, ctxAgentLoungeChannelId, ctxDmIdToClose, trackRowAction]);
   const toggleContextLoungePin = useCallback(() => {
     if (!ctxLounge) return;
+    trackRowAction(hasSidebarPinnedRef(pinnedRefs, { kind: "channel", id: ctxLounge.channelId }) ? "unpin" : "pin");
     togglePinChannel(ctxLounge.channelId);
     setCtxMenu(null);
-  }, [ctxLounge, togglePinChannel]);
+  }, [ctxLounge, pinnedRefs, togglePinChannel, trackRowAction]);
   const closeContextLounge = useCallback(() => {
     if (!ctxLounge) return;
-    closeDm(ctxLounge.channelId);
+    trackRowAction("close");
+    closeDm(...[ctxLounge.channelId, ctxLoungeAgentDmId].filter((id): id is string => !!id));
     setCtxMenu(null);
-  }, [closeDm, ctxLounge]);
+  }, [closeDm, ctxLounge, ctxLoungeAgentDmId, trackRowAction]);
   // Move-to-section submenu actions.
   const moveContextItemToPinned = useCallback(() => {
     if (!contextMovableItem) return;
+    trackRowAction("move_to_pinned");
     moveItemToPinned(contextMovableItem);
     closeCtx();
-  }, [closeCtx, contextMovableItem, moveItemToPinned]);
+  }, [closeCtx, contextMovableItem, moveItemToPinned, trackRowAction]);
   const moveContextItemToSection = useCallback((sectionId: string) => {
     if (!contextMovableItem) return;
+    trackRowAction("move_to_section");
     moveItemToCustomSection(contextMovableItem, sectionId);
     closeCtx();
-  }, [closeCtx, contextMovableItem, moveItemToCustomSection]);
+  }, [closeCtx, contextMovableItem, moveItemToCustomSection, trackRowAction]);
   const moveContextItemToHome = useCallback(() => {
     if (!contextMovableItem) return;
+    trackRowAction("move_to_home");
     moveItemToHome(contextMovableItem);
     closeCtx();
-  }, [closeCtx, contextMovableItem, moveItemToHome]);
+  }, [closeCtx, contextMovableItem, moveItemToHome, trackRowAction]);
   const createSectionWithContextItem = useCallback(() => {
     if (!contextMovableItem) return;
+    trackRowAction("new_section");
     setSectionDialog({ mode: "create", moveItem: contextMovableItem, insertBefore: contextShownSectionKey ?? undefined });
     closeCtx();
-  }, [closeCtx, contextShownSectionKey, contextMovableItem]);
+  }, [closeCtx, contextShownSectionKey, contextMovableItem, trackRowAction]);
+  // Multi-select mode's entries. From a row (Move to section ▸ Select several to
+  // move…): the mode starts with that row ticked. From a section's menu (Select
+  // conversations…): nothing ticked, focus on the section's first row.
+  const contextRowKey = ctxMenu?.rowKey ?? null;
+  const canSelectSeveralFromRow = contextRowKey !== null && !!serverId;
+  // The menu that started it is gone: focus lands on the row the selection starts from.
+  const focusSelectionStart = useCallback((rowKey: string | null) => {
+    const root = sidebarScrollRef.current;
+    root?.ownerDocument.defaultView?.requestAnimationFrame(() => sidebarRowButton(root, rowKey)?.focus());
+  }, []);
+  const selectSeveralFromRow = useCallback(() => {
+    if (contextRowKey === null || !serverId) return;
+    setSidebarSelection(startSidebarSelection(serverId, contextRowKey));
+    closeCtx();
+    focusSelectionStart(contextRowKey);
+  }, [closeCtx, contextRowKey, focusSelectionStart, serverId]);
+  const sidebarSelecting = isSidebarSelecting(sidebarSelection);
+  const selectConversationsInContextSection = useCallback(() => {
+    if (!sectionCtxMenu || !serverId) return;
+    const sectionKey = sidebarSectionOrderKey(sectionCtxMenu.section);
+    const containerId = sectionKey === "system:pinned" ? SIDEBAR_PINNED_CONTAINER_ID
+      : sectionKey === "system:joint" ? SIDEBAR_JOINT_CHANNELS_CONTAINER_ID
+      : sectionKey === "system:channels" ? SIDEBAR_CHANNELS_CONTAINER_ID
+      : sectionKey === "system:dms" ? SIDEBAR_DMS_CONTAINER_ID
+      : sidebarCustomContainerId(sectionKey);
+    // The section's first row on screen; a folded section has none to focus.
+    const container = Array.from(sidebarScrollRef.current?.querySelectorAll<HTMLElement>("[data-sidebar-dnd-container]") ?? [])
+      .find((candidate) => candidate.dataset.sidebarDndContainer === containerId);
+    const firstRow = container?.querySelector<HTMLElement>("[data-sidebar-drag-item]")?.dataset.sidebarDragItem ?? null;
+    setSidebarSelection(startSidebarSelection(serverId, null, firstRow));
+    closeSectionCtx();
+    focusSelectionStart(firstRow);
+  }, [closeSectionCtx, focusSelectionStart, sectionCtxMenu, serverId]);
   return {
+    canSelectSeveralFromRow, selectSeveralFromRow, sidebarSelecting, selectConversationsInContextSection,
     contextCustomSection, contextMovableItem, contextPlacement, contextItemPinned, closeCreateChannelDialog,
     closeCreateJointChannelDialog, closeDeleteConfirm, confirmDelete, closeArchiveConfirm, confirmArchive,
-    closeLeaveConfirm, confirmLeave, closeSectionDialog, sectionAddCandidates, submitCreateSection,
+    closeLeaveConfirm, confirmLeave, trackReadToggle, trackNotificationChoice, closeSectionDialog, sectionAddCandidates, submitCreateSection,
     editSectionConversations, submitAddToSection, submitEditSection, closeDeleteSectionConfirm,
     confirmDeleteSection, selectSectionSortMode, toggleJoinedChannelsOnlyFromMenu,
     toggleHideEmptySectionsFromMenu, renameContextSection, createSectionFromSectionMenu,
     deleteContextSection, createChannelFromSurfaceMenu, createJointChannelFromSurfaceMenu,
     createSectionFromSurfaceMenu, ctxChannel, ctxHumanDmChannel, ctxDmChannel, ctxAgent,
-    ctxAgentDmChannelId, closeMoveToSectionMenuFromHover, closeMoveToSectionMenuFromFocus,
-    openMoveToSectionMenu, closeMoveToSectionMenu, ctxMuteTarget, toggleContextActivityMute, contextNotificationLevelTarget,
+    ctxAgentDmChannelId, ctxAgentLoungeChannelId, ctxLoungeAgentDmId, ctxMuteTarget, toggleContextActivityMute, contextNotificationLevelTarget,
     toggleContextChannelPin, archiveContextChannel, leaveContextChannel, toggleContextHumanPin,
     toggleContextDmPin, toggleContextAgentPin, closeContextDm, ctxLounge, toggleContextLoungePin,
     closeContextLounge,
     moveContextItemToPinned, moveContextItemToSection, moveContextItemToHome, createSectionWithContextItem,
     contextHomeLabelId, contextItemHome, contextCurrentSectionId,
+    canOpenContextInNewWindow, openContextInNewWindow,
   };
 }
 

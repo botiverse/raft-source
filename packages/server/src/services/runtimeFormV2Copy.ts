@@ -19,6 +19,21 @@ import type { DisplayLocale } from "@botiverse/raft-shared";
 export type RuntimeFormCopyLocale = DisplayLocale;
 
 const ZH_CN: Readonly<Record<string, string>> = Object.freeze({
+  // Codex access (task #113)
+  "Access":
+    "访问权限",
+  "Changing it restarts a running agent in a new session: it loses the conversation it is in, but keeps its workspace and memory files.":
+    "修改后，运行中的 Agent 会在新会话中重启：它会失去当前所在的对话，但保留工作区和记忆文件。",
+  "All Access (default)":
+    "完全访问（默认）",
+  "Use this Computer's Codex config":
+    "使用这台电脑的 Codex 配置",
+  "Codex runs with full access, as today.":
+    "Codex 以完全访问权限运行，与现在相同。",
+  "Codex can write only inside this agent's workspace (and a few folders Raft needs). It can still read the rest of this computer and use the network, so this doesn't separate agents from each other. Background jobs (raft proc) don't work. A git repository at the workspace root can't commit; clone repositories into a folder inside the workspace instead.":
+    "Codex 只能在这个 Agent 的工作区（以及 Raft 需要的少数文件夹）内写入。它仍能读取这台电脑上的其他内容并使用网络，所以这不会把 Agent 彼此隔开。后台任务（raft proc）无法使用。位于工作区根目录的 git 仓库无法提交；请把仓库克隆到工作区内的某个文件夹中。",
+  "Codex follows the config.toml in this agent's Codex home: its own CODEX_HOME if you set one in its environment variables, otherwise ~/.codex of the Computer's owner. The agent can usually edit that file, so don't rely on it as a limit: choose Auto to have Raft keep Codex inside the workspace. If the config makes Codex ask for approval, the request is declined (Raft has no one to ask), unless Codex's auto-reviewer is on. Background jobs (raft proc) don't work.":
+    "Codex 按这个 Agent 的 Codex 主目录里的 config.toml 运行：如果你在它的环境变量里设置了 CODEX_HOME，就用它自己的；否则用这台电脑所有者的 ~/.codex。Agent 通常可以修改这个文件，所以不要把它当作限制：如果希望 Raft 把 Codex 限制在工作区内，请选择“自动”。如果该配置让 Codex 请求审批，请求会被拒绝（Raft 没有可以询问的人），除非开启了 Codex 的自动审核。后台任务（raft proc）无法使用。",
   "Models from this computer's Qwen Code settings. You can also type a model ID. Qwen Code has no login: set its provider with OPENAI_API_KEY, OPENAI_BASE_URL and OPENAI_MODEL under Environment Variables.":
     "这台电脑上 Qwen Code 设置里的模型。也可以直接填写模型 ID。Qwen Code 没有登录：在环境变量里用 OPENAI_API_KEY、OPENAI_BASE_URL 和 OPENAI_MODEL 设置它的模型服务。",
   "Models available to this computer's Qoder login (qodercli login). You can also type a model ID.":
@@ -75,8 +90,8 @@ const ZH_CN: Readonly<Record<string, string>> = Object.freeze({
   "Models GitHub Copilot CLI accepts. You can also type a model ID.": "GitHub Copilot CLI 支持的模型。也可以直接填写模型 ID。",
   "Models available from this computer's Codex CLI. You can also type a model ID.":
     "这台电脑上 Codex CLI 可用的模型。也可以直接填写模型 ID。",
-  "Models available from this computer's Cursor CLI. You can also type a model ID.":
-    "这台电脑上 Cursor CLI 可用的模型。也可以直接填写模型 ID。",
+  "Models Cursor can use on this computer. You can also type a model ID.":
+    "这台电脑上 Cursor 可用的模型。也可以直接填写模型 ID。",
   "Models available from this computer's Grok CLI.": "这台电脑上 Grok CLI 可用的模型。",
   "Models available from this computer's Kimi CLI configuration.": "这台电脑上 Kimi CLI 配置中可用的模型。",
   "Models available from this computer's Kimi configuration.": "这台电脑上 Kimi 配置中可用的模型。",
@@ -110,6 +125,21 @@ const ZH_CN: Readonly<Record<string, string>> = Object.freeze({
 });
 
 const JA: Readonly<Record<string, string>> = Object.freeze({
+  // Codex access (task #113)
+  "Access":
+    "アクセス",
+  "Changing it restarts a running agent in a new session: it loses the conversation it is in, but keeps its workspace and memory files.":
+    "変更すると、実行中のエージェントは新しいセッションで再起動します。今の会話は失われますが、ワークスペースとメモリーファイルは残ります。",
+  "All Access (default)":
+    "フルアクセス（デフォルト）",
+  "Use this Computer's Codex config":
+    "このコンピューターの Codex 設定を使う",
+  "Codex runs with full access, as today.":
+    "Codex はこれまでどおりフルアクセスで動作します。",
+  "Codex can write only inside this agent's workspace (and a few folders Raft needs). It can still read the rest of this computer and use the network, so this doesn't separate agents from each other. Background jobs (raft proc) don't work. A git repository at the workspace root can't commit; clone repositories into a folder inside the workspace instead.":
+    "Codex が書き込めるのは、このエージェントのワークスペース（と Raft が必要とする一部のフォルダー）の中だけです。このコンピューターの他の場所は読み取れ、ネットワークも使えるため、エージェント同士は分離されません。バックグラウンドジョブ（raft proc）は使えません。ワークスペースのルートにある git リポジトリはコミットできないので、リポジトリはワークスペース内のフォルダーにクローンしてください。",
+  "Codex follows the config.toml in this agent's Codex home: its own CODEX_HOME if you set one in its environment variables, otherwise ~/.codex of the Computer's owner. The agent can usually edit that file, so don't rely on it as a limit: choose Auto to have Raft keep Codex inside the workspace. If the config makes Codex ask for approval, the request is declined (Raft has no one to ask), unless Codex's auto-reviewer is on. Background jobs (raft proc) don't work.":
+    "Codex は、このエージェントの Codex ホームにある config.toml に従います。環境変数で CODEX_HOME を設定していればそれを、そうでなければコンピューター所有者の ~/.codex を使います。通常、エージェントはこのファイルを編集できるため、制限としては当てにしないでください。Raft に Codex をワークスペース内に留めさせたい場合は「自動」を選んでください。設定によって Codex が承認を求めると、その要求は拒否されます（Raft には確認する相手がいません）。ただし Codex の自動レビューが有効な場合は除きます。バックグラウンドジョブ（raft proc）は使えません。",
   "Models from this computer's Qwen Code settings. You can also type a model ID. Qwen Code has no login: set its provider with OPENAI_API_KEY, OPENAI_BASE_URL and OPENAI_MODEL under Environment Variables.":
     "このコンピューターの Qwen Code 設定にあるモデルです。モデル ID を直接入力することもできます。Qwen Code にはログインがありません。環境変数の OPENAI_API_KEY、OPENAI_BASE_URL、OPENAI_MODEL でプロバイダーを設定してください。",
   "Models available to this computer's Qoder login (qodercli login). You can also type a model ID.":
@@ -166,8 +196,8 @@ const JA: Readonly<Record<string, string>> = Object.freeze({
   "Models GitHub Copilot CLI accepts. You can also type a model ID.": "GitHub Copilot CLI で使えるモデルです。モデル ID を直接入力することもできます。",
   "Models available from this computer's Codex CLI. You can also type a model ID.":
     "このコンピューターの Codex CLI で使えるモデルです。モデル ID を直接入力することもできます。",
-  "Models available from this computer's Cursor CLI. You can also type a model ID.":
-    "このコンピューターの Cursor CLI で使えるモデルです。モデル ID を直接入力することもできます。",
+  "Models Cursor can use on this computer. You can also type a model ID.":
+    "このコンピューターの Cursor で使えるモデルです。モデル ID を直接入力することもできます。",
   "Models available from this computer's Grok CLI.": "このコンピューターの Grok CLI で使えるモデルです。",
   "Models available from this computer's Kimi CLI configuration.": "このコンピューターの Kimi CLI の設定で使えるモデルです。",
   "Models available from this computer's Kimi configuration.": "このコンピューターの Kimi の設定で使えるモデルです。",
@@ -200,6 +230,21 @@ const JA: Readonly<Record<string, string>> = Object.freeze({
 });
 
 const ES: Readonly<Record<string, string>> = Object.freeze({
+  // Codex access (task #113)
+  "Access":
+    "Acceso",
+  "Changing it restarts a running agent in a new session: it loses the conversation it is in, but keeps its workspace and memory files.":
+    "Al cambiarlo, un agente en ejecución se reinicia en una sesión nueva: pierde la conversación en la que está, pero conserva su espacio de trabajo y sus archivos de memoria.",
+  "All Access (default)":
+    "Acceso total (predeterminado)",
+  "Use this Computer's Codex config":
+    "Usar la configuración de Codex de esta computadora",
+  "Codex runs with full access, as today.":
+    "Codex se ejecuta con acceso total, como hasta ahora.",
+  "Codex can write only inside this agent's workspace (and a few folders Raft needs). It can still read the rest of this computer and use the network, so this doesn't separate agents from each other. Background jobs (raft proc) don't work. A git repository at the workspace root can't commit; clone repositories into a folder inside the workspace instead.":
+    "Codex solo puede escribir dentro del espacio de trabajo de este agente (y en algunas carpetas que Raft necesita). Aún puede leer el resto de esta computadora y usar la red, así que esto no separa a los agentes entre sí. Los trabajos en segundo plano (raft proc) no funcionan. Un repositorio git en la raíz del espacio de trabajo no puede hacer commits; clona los repositorios en una carpeta dentro del espacio de trabajo.",
+  "Codex follows the config.toml in this agent's Codex home: its own CODEX_HOME if you set one in its environment variables, otherwise ~/.codex of the Computer's owner. The agent can usually edit that file, so don't rely on it as a limit: choose Auto to have Raft keep Codex inside the workspace. If the config makes Codex ask for approval, the request is declined (Raft has no one to ask), unless Codex's auto-reviewer is on. Background jobs (raft proc) don't work.":
+    "Codex sigue el config.toml del directorio de Codex de este agente: su propio CODEX_HOME si lo defines en sus variables de entorno o, si no, el ~/.codex del propietario de la computadora. Normalmente el agente puede editar ese archivo, así que no lo uses como límite: elige Automático para que Raft mantenga a Codex dentro del espacio de trabajo. Si la configuración hace que Codex pida aprobación, la solicitud se rechaza (Raft no tiene a quién preguntar), salvo que el revisor automático de Codex esté activado. Los trabajos en segundo plano (raft proc) no funcionan.",
   "Models from this computer's Qwen Code settings. You can also type a model ID. Qwen Code has no login: set its provider with OPENAI_API_KEY, OPENAI_BASE_URL and OPENAI_MODEL under Environment Variables.":
     "Modelos de la configuración de Qwen Code en este equipo. También puedes escribir un ID de modelo. Qwen Code no tiene inicio de sesión: configura su proveedor con OPENAI_API_KEY, OPENAI_BASE_URL y OPENAI_MODEL en Variables de entorno.",
   "Models available to this computer's Qoder login (qodercli login). You can also type a model ID.":
@@ -260,8 +305,8 @@ const ES: Readonly<Record<string, string>> = Object.freeze({
     "Modelos que acepta GitHub Copilot CLI. También puedes escribir un ID de modelo.",
   "Models available from this computer's Codex CLI. You can also type a model ID.":
     "Modelos disponibles en Codex CLI de esta computadora. También puedes escribir un ID de modelo.",
-  "Models available from this computer's Cursor CLI. You can also type a model ID.":
-    "Modelos disponibles en Cursor CLI de esta computadora. También puedes escribir un ID de modelo.",
+  "Models Cursor can use on this computer. You can also type a model ID.":
+    "Modelos que Cursor puede usar en esta computadora. También puedes escribir un ID de modelo.",
   "Models available from this computer's Grok CLI.": "Modelos disponibles en Grok CLI de esta computadora.",
   "Models available from this computer's Kimi CLI configuration.":
     "Modelos disponibles en la configuración de Kimi CLI de esta computadora.",
@@ -300,6 +345,21 @@ const ES: Readonly<Record<string, string>> = Object.freeze({
 });
 
 const PT_BR: Readonly<Record<string, string>> = Object.freeze({
+  // Codex access (task #113)
+  "Access":
+    "Acesso",
+  "Changing it restarts a running agent in a new session: it loses the conversation it is in, but keeps its workspace and memory files.":
+    "Ao mudar, um agente em execução reinicia em uma nova sessão: ele perde a conversa em que está, mas mantém o espaço de trabalho e os arquivos de memória.",
+  "All Access (default)":
+    "Acesso total (padrão)",
+  "Use this Computer's Codex config":
+    "Usar a configuração do Codex deste computador",
+  "Codex runs with full access, as today.":
+    "O Codex roda com acesso total, como hoje.",
+  "Codex can write only inside this agent's workspace (and a few folders Raft needs). It can still read the rest of this computer and use the network, so this doesn't separate agents from each other. Background jobs (raft proc) don't work. A git repository at the workspace root can't commit; clone repositories into a folder inside the workspace instead.":
+    "O Codex só pode gravar dentro do espaço de trabalho deste agente (e em algumas pastas de que o Raft precisa). Ele ainda pode ler o resto deste computador e usar a rede, então isso não separa os agentes uns dos outros. Trabalhos em segundo plano (raft proc) não funcionam. Um repositório git na raiz do espaço de trabalho não consegue fazer commits; clone os repositórios em uma pasta dentro do espaço de trabalho.",
+  "Codex follows the config.toml in this agent's Codex home: its own CODEX_HOME if you set one in its environment variables, otherwise ~/.codex of the Computer's owner. The agent can usually edit that file, so don't rely on it as a limit: choose Auto to have Raft keep Codex inside the workspace. If the config makes Codex ask for approval, the request is declined (Raft has no one to ask), unless Codex's auto-reviewer is on. Background jobs (raft proc) don't work.":
+    "O Codex segue o config.toml da pasta do Codex deste agente: o próprio CODEX_HOME, se você definir um nas variáveis de ambiente dele, ou então o ~/.codex do dono do computador. Normalmente o agente pode editar esse arquivo, então não conte com ele como limite: escolha Automático para que o Raft mantenha o Codex dentro do espaço de trabalho. Se a configuração fizer o Codex pedir aprovação, o pedido é recusado (o Raft não tem a quem perguntar), a menos que o revisor automático do Codex esteja ativado. Trabalhos em segundo plano (raft proc) não funcionam.",
   "Models from this computer's Qwen Code settings. You can also type a model ID. Qwen Code has no login: set its provider with OPENAI_API_KEY, OPENAI_BASE_URL and OPENAI_MODEL under Environment Variables.":
     "Modelos das configurações do Qwen Code neste computador. Você também pode digitar um ID de modelo. O Qwen Code não tem login: configure o provedor com OPENAI_API_KEY, OPENAI_BASE_URL e OPENAI_MODEL em Variáveis de ambiente.",
   "Models available to this computer's Qoder login (qodercli login). You can also type a model ID.":
@@ -361,8 +421,8 @@ const PT_BR: Readonly<Record<string, string>> = Object.freeze({
     "Modelos aceitos pelo GitHub Copilot CLI. Você também pode digitar um ID de modelo.",
   "Models available from this computer's Codex CLI. You can also type a model ID.":
     "Modelos disponíveis no Codex CLI deste computador. Você também pode digitar um ID de modelo.",
-  "Models available from this computer's Cursor CLI. You can also type a model ID.":
-    "Modelos disponíveis no Cursor CLI deste computador. Você também pode digitar um ID de modelo.",
+  "Models Cursor can use on this computer. You can also type a model ID.":
+    "Modelos que o Cursor pode usar neste computador. Você também pode digitar um ID de modelo.",
   "Models available from this computer's Grok CLI.": "Modelos disponíveis no Grok CLI deste computador.",
   "Models available from this computer's Kimi CLI configuration.":
     "Modelos disponíveis na configuração do Kimi CLI deste computador.",
@@ -401,6 +461,21 @@ const PT_BR: Readonly<Record<string, string>> = Object.freeze({
 });
 
 const RU: Readonly<Record<string, string>> = Object.freeze({
+  // Codex access (task #113)
+  "Access":
+    "Доступ",
+  "Changing it restarts a running agent in a new session: it loses the conversation it is in, but keeps its workspace and memory files.":
+    "После изменения работающий агент перезапустится в новом сеансе: он потеряет текущий разговор, но сохранит рабочую область и файлы памяти.",
+  "All Access (default)":
+    "Полный доступ (по умолчанию)",
+  "Use this Computer's Codex config":
+    "Использовать настройки Codex этого компьютера",
+  "Codex runs with full access, as today.":
+    "Codex работает с полным доступом, как сейчас.",
+  "Codex can write only inside this agent's workspace (and a few folders Raft needs). It can still read the rest of this computer and use the network, so this doesn't separate agents from each other. Background jobs (raft proc) don't work. A git repository at the workspace root can't commit; clone repositories into a folder inside the workspace instead.":
+    "Codex может записывать только в рабочую область этого агента (и в несколько папок, нужных Raft). Остальное на этом компьютере он по-прежнему может читать и может пользоваться сетью, поэтому агенты не отделены друг от друга. Фоновые задачи (raft proc) не работают. Репозиторий git в корне рабочей области не может делать коммиты; клонируйте репозитории в папку внутри рабочей области.",
+  "Codex follows the config.toml in this agent's Codex home: its own CODEX_HOME if you set one in its environment variables, otherwise ~/.codex of the Computer's owner. The agent can usually edit that file, so don't rely on it as a limit: choose Auto to have Raft keep Codex inside the workspace. If the config makes Codex ask for approval, the request is declined (Raft has no one to ask), unless Codex's auto-reviewer is on. Background jobs (raft proc) don't work.":
+    "Codex следует config.toml в домашней папке Codex этого агента: его собственному CODEX_HOME, если вы задали его в переменных окружения, иначе ~/.codex владельца компьютера. Обычно агент может изменить этот файл, поэтому не считайте его ограничением: выберите «Авто», чтобы Raft держал Codex в рабочей области. Если конфигурация заставляет Codex запрашивать одобрение, запрос отклоняется (Raft некого спросить), если только не включена автопроверка Codex. Фоновые задачи (raft proc) не работают.",
   "Models from this computer's Qwen Code settings. You can also type a model ID. Qwen Code has no login: set its provider with OPENAI_API_KEY, OPENAI_BASE_URL and OPENAI_MODEL under Environment Variables.":
     "Модели из настроек Qwen Code на этом компьютере. Можно также ввести ID модели. Входа в Qwen Code нет: задайте провайдера через OPENAI_API_KEY, OPENAI_BASE_URL и OPENAI_MODEL в разделе «Переменные окружения».",
   "Models available to this computer's Qoder login (qodercli login). You can also type a model ID.":
@@ -461,8 +536,8 @@ const RU: Readonly<Record<string, string>> = Object.freeze({
     "Модели, которые поддерживает GitHub Copilot CLI. Можно также ввести ID модели.",
   "Models available from this computer's Codex CLI. You can also type a model ID.":
     "Модели, доступные в Codex CLI на этом компьютере. Можно также ввести ID модели.",
-  "Models available from this computer's Cursor CLI. You can also type a model ID.":
-    "Модели, доступные в Cursor CLI на этом компьютере. Можно также ввести ID модели.",
+  "Models Cursor can use on this computer. You can also type a model ID.":
+    "Модели, которые Cursor может использовать на этом компьютере. Можно также ввести ID модели.",
   "Models available from this computer's Grok CLI.": "Модели, доступные в Grok CLI на этом компьютере.",
   "Models available from this computer's Kimi CLI configuration.":
     "Модели, доступные в конфигурации Kimi CLI на этом компьютере.",
@@ -501,6 +576,21 @@ const RU: Readonly<Record<string, string>> = Object.freeze({
 });
 
 const KO: Readonly<Record<string, string>> = Object.freeze({
+  // Codex access (task #113)
+  "Access":
+    "접근 권한",
+  "Changing it restarts a running agent in a new session: it loses the conversation it is in, but keeps its workspace and memory files.":
+    "바꾸면 실행 중인 에이전트가 새 세션으로 다시 시작돼요. 지금 하던 대화는 사라지지만 작업 공간과 메모리 파일은 그대로 남아요.",
+  "All Access (default)":
+    "전체 접근(기본값)",
+  "Use this Computer's Codex config":
+    "이 컴퓨터의 Codex 설정 사용",
+  "Codex runs with full access, as today.":
+    "Codex가 지금처럼 전체 접근 권한으로 실행돼요.",
+  "Codex can write only inside this agent's workspace (and a few folders Raft needs). It can still read the rest of this computer and use the network, so this doesn't separate agents from each other. Background jobs (raft proc) don't work. A git repository at the workspace root can't commit; clone repositories into a folder inside the workspace instead.":
+    "Codex는 이 에이전트의 작업 공간(과 Raft에 필요한 일부 폴더) 안에만 쓸 수 있어요. 이 컴퓨터의 나머지 부분은 여전히 읽을 수 있고 네트워크도 쓸 수 있어서, 에이전트끼리 분리되지는 않아요. 백그라운드 작업(raft proc)은 작동하지 않아요. 작업 공간 루트에 있는 git 저장소는 커밋할 수 없으니, 저장소는 작업 공간 안의 폴더에 클론하세요.",
+  "Codex follows the config.toml in this agent's Codex home: its own CODEX_HOME if you set one in its environment variables, otherwise ~/.codex of the Computer's owner. The agent can usually edit that file, so don't rely on it as a limit: choose Auto to have Raft keep Codex inside the workspace. If the config makes Codex ask for approval, the request is declined (Raft has no one to ask), unless Codex's auto-reviewer is on. Background jobs (raft proc) don't work.":
+    "Codex는 이 에이전트의 Codex 홈에 있는 config.toml을 따라요. 환경 변수에 CODEX_HOME을 설정했다면 그것을, 아니면 컴퓨터 소유자의 ~/.codex를 써요. 에이전트가 보통 이 파일을 고칠 수 있으니 제한으로 믿지 마세요. Raft가 Codex를 작업 공간 안에 두길 원하면 '자동'을 선택하세요. 설정 때문에 Codex가 승인을 요청하면 그 요청은 거절돼요(Raft에는 물어볼 사람이 없어요). 단, Codex의 자동 검토가 켜져 있으면 예외예요. 백그라운드 작업(raft proc)은 작동하지 않아요.",
   "Models from this computer's Qwen Code settings. You can also type a model ID. Qwen Code has no login: set its provider with OPENAI_API_KEY, OPENAI_BASE_URL and OPENAI_MODEL under Environment Variables.":
     "이 컴퓨터의 Qwen Code 설정에 있는 모델입니다. 모델 ID를 직접 입력할 수도 있습니다. Qwen Code에는 로그인이 없습니다. 환경 변수의 OPENAI_API_KEY, OPENAI_BASE_URL, OPENAI_MODEL로 공급자를 설정하세요.",
   "Models available to this computer's Qoder login (qodercli login). You can also type a model ID.":
@@ -557,8 +647,8 @@ const KO: Readonly<Record<string, string>> = Object.freeze({
   "Models GitHub Copilot CLI accepts. You can also type a model ID.": "GitHub Copilot CLI에서 사용할 수 있는 모델이에요. 모델 ID를 직접 입력할 수도 있어요.",
   "Models available from this computer's Codex CLI. You can also type a model ID.":
     "이 컴퓨터의 Codex CLI에서 사용할 수 있는 모델이에요. 모델 ID를 직접 입력할 수도 있어요.",
-  "Models available from this computer's Cursor CLI. You can also type a model ID.":
-    "이 컴퓨터의 Cursor CLI에서 사용할 수 있는 모델이에요. 모델 ID를 직접 입력할 수도 있어요.",
+  "Models Cursor can use on this computer. You can also type a model ID.":
+    "이 컴퓨터에서 Cursor가 사용할 수 있는 모델이에요. 모델 ID를 직접 입력할 수도 있어요.",
   "Models available from this computer's Grok CLI.": "이 컴퓨터의 Grok CLI에서 사용할 수 있는 모델이에요.",
   "Models available from this computer's Kimi CLI configuration.": "이 컴퓨터의 Kimi CLI 설정에서 사용할 수 있는 모델이에요.",
   "Models available from this computer's Kimi configuration.": "이 컴퓨터의 Kimi 설정에서 사용할 수 있는 모델이에요.",
@@ -591,6 +681,21 @@ const KO: Readonly<Record<string, string>> = Object.freeze({
 });
 
 const ZH_TW: Readonly<Record<string, string>> = Object.freeze({
+  // Codex access (task #113)
+  "Access":
+    "存取權限",
+  "Changing it restarts a running agent in a new session: it loses the conversation it is in, but keeps its workspace and memory files.":
+    "變更後，執行中的 Agent 會在新的工作階段中重新啟動：它會失去目前所在的對話，但保留工作區與記憶檔案。",
+  "All Access (default)":
+    "完全存取（預設）",
+  "Use this Computer's Codex config":
+    "使用這台電腦的 Codex 設定",
+  "Codex runs with full access, as today.":
+    "Codex 以完全存取權限執行，與現在相同。",
+  "Codex can write only inside this agent's workspace (and a few folders Raft needs). It can still read the rest of this computer and use the network, so this doesn't separate agents from each other. Background jobs (raft proc) don't work. A git repository at the workspace root can't commit; clone repositories into a folder inside the workspace instead.":
+    "Codex 只能在這個 Agent 的工作區（以及 Raft 需要的少數資料夾）內寫入。它仍能讀取這台電腦上的其他內容並使用網路，所以這不會把 Agent 彼此隔開。背景工作（raft proc）無法使用。位於工作區根目錄的 git 儲存庫無法提交；請把儲存庫複製到工作區內的某個資料夾中。",
+  "Codex follows the config.toml in this agent's Codex home: its own CODEX_HOME if you set one in its environment variables, otherwise ~/.codex of the Computer's owner. The agent can usually edit that file, so don't rely on it as a limit: choose Auto to have Raft keep Codex inside the workspace. If the config makes Codex ask for approval, the request is declined (Raft has no one to ask), unless Codex's auto-reviewer is on. Background jobs (raft proc) don't work.":
+    "Codex 依照這個 Agent 的 Codex 主目錄中的 config.toml 執行：如果你在它的環境變數中設定了 CODEX_HOME，就用它自己的；否則使用這台電腦擁有者的 ~/.codex。Agent 通常可以修改這個檔案，所以不要把它當作限制：如果希望 Raft 把 Codex 限制在工作區內，請選擇「自動」。如果該設定讓 Codex 請求核准，請求會被拒絕（Raft 沒有可以詢問的人），除非開啟了 Codex 的自動審查。背景工作（raft proc）無法使用。",
   "Models from this computer's Qwen Code settings. You can also type a model ID. Qwen Code has no login: set its provider with OPENAI_API_KEY, OPENAI_BASE_URL and OPENAI_MODEL under Environment Variables.":
     "這台電腦上 Qwen Code 設定裡的模型。也可以直接填寫模型 ID。Qwen Code 沒有登入：在環境變數裡用 OPENAI_API_KEY、OPENAI_BASE_URL 和 OPENAI_MODEL 設定它的模型服務。",
   "Models available to this computer's Qoder login (qodercli login). You can also type a model ID.":
@@ -647,8 +752,8 @@ const ZH_TW: Readonly<Record<string, string>> = Object.freeze({
   "Models GitHub Copilot CLI accepts. You can also type a model ID.": "GitHub Copilot CLI 支援的模型。你也可以直接輸入模型 ID。",
   "Models available from this computer's Codex CLI. You can also type a model ID.":
     "這台電腦的 Codex CLI 可用的模型。你也可以直接輸入模型 ID。",
-  "Models available from this computer's Cursor CLI. You can also type a model ID.":
-    "這台電腦的 Cursor CLI 可用的模型。你也可以直接輸入模型 ID。",
+  "Models Cursor can use on this computer. You can also type a model ID.":
+    "這台電腦上 Cursor 可用的模型。你也可以直接輸入模型 ID。",
   "Models available from this computer's Grok CLI.": "這台電腦的 Grok CLI 可用的模型。",
   "Models available from this computer's Kimi CLI configuration.": "這台電腦的 Kimi CLI 設定中可用的模型。",
   "Models available from this computer's Kimi configuration.": "這台電腦的 Kimi 設定中可用的模型。",

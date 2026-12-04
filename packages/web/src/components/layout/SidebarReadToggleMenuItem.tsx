@@ -1,47 +1,95 @@
 import { useCallback } from "react";
+import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { MessageSquareCheck, MessageSquareDot } from "lucide-react";
 import { useMessageStore } from "../../store/messageStore";
 import { useScopeMarkedUnread } from "../../store/markedUnreadStore";
 import { useParentThreadUnread } from "../../hooks/useParentThreadUnread";
-import MenuItem from "../ui/MenuItem";
+import { useAgentLoungeUnread } from "../agent/agentLounge";
+import type { LoungeUnread, LoungeUnreadSource } from "../agent/agentLounge";
+import { ContextMenuItem, ContextMenuItemLabel } from "@botiverse/raft-ui";
 
+/** A Lounge has something to read: unread, or a mention (which its row shows without a count). */
+const loungeHasUnread = ({ unread, mentioned }: LoungeUnread) => unread > 0 || mentioned;
+
+/**
+ * A row menu's Mark as read / Mark as unread. `alsoReadChannelId`: the other
+ * conversation an agent's row stands for (Agent Lounge v0: its DM and its
+ * Lounge): its unread counts toward "unread" and Mark as read clears it too;
+ * Mark as unread marks only `channelId`.
+ *
+ * A Lounge, as the conversation itself (`lounge`) or as the other one
+ * (`alsoLounge`), is unread as its row shows it (useAgentLoungeUnread: the
+ * threads followed there, a mention included), never by its channel's own
+ * count, and is read with those threads. The Lounge itself has no Mark as
+ * unread (what is unread there is a thread): with nothing unread the item
+ * draws nothing, nor `trailing`, the divider after it.
+ */
 export function SidebarReadToggleMenuItem({
   channelId,
-  hasUnread,
+  hasUnread = false,
   onDone,
   includeThreads = false,
+  lounge,
+  alsoReadChannelId,
+  alsoLounge,
+  trailing = null,
+  onChoose,
 }: {
   channelId: string;
-  hasUnread: boolean;
+  /** Whether a channel or a DM has unread, read when the menu opens; a Lounge's comes from `lounge`. */
+  hasUnread?: boolean;
   onDone: () => void;
   includeThreads?: boolean;
+  lounge?: LoungeUnreadSource;
+  alsoReadChannelId?: string;
+  alsoLounge?: LoungeUnreadSource;
+  trailing?: ReactNode;
+  /** Told which it was before it acts (`read` includes Mark all as read): the sidebar's sidebar_action_selected. */
+  onChoose?: (read: boolean) => void;
 }) {
   const { formatMessage } = useIntl();
   const markRead = useMessageStore((s) => s.markRead);
   const markConversationRead = useMessageStore((s) => s.markConversationRead);
-  const threadUnread = useParentThreadUnread(includeThreads ? channelId : null);
+  const withThreads = includeThreads || lounge !== undefined;
+  const threadUnread = useParentThreadUnread(withThreads ? channelId : null);
   // Marked unread with no count reads as unread: Mark as Read clears the mark.
   const markedUnread = useScopeMarkedUnread(channelId);
-  const anyUnread = hasUnread || markedUnread || threadUnread.count > 0;
+  const loungeUnread = useAgentLoungeUnread(lounge);
+  const alsoLoungeUnread = useAgentLoungeUnread(alsoLounge);
+  const alsoChannelUnread = useMessageStore((s) => (alsoReadChannelId && !alsoLounge ? (s.unreadCounts[alsoReadChannelId] || 0) > 0 || s.mentionFlags[alsoReadChannelId] === true : false));
+  const alsoMarkedUnread = useScopeMarkedUnread(alsoReadChannelId);
+  const ownUnread = lounge ? loungeHasUnread(loungeUnread) : hasUnread;
+  const alsoUnread = alsoLounge ? loungeHasUnread(alsoLoungeUnread) : alsoChannelUnread;
+  const anyUnread = ownUnread || markedUnread || threadUnread.count > 0 || alsoUnread || alsoMarkedUnread;
   const markUnread = useMessageStore((s) => s.markUnread);
+  const alsoWithThreads = alsoLounge !== undefined;
   const toggleRead = useCallback(() => {
+    onChoose?.(anyUnread);
     onDone();
-    const action = anyUnread
-      ? (includeThreads ? markConversationRead(channelId) : markRead(channelId))
-      : markUnread(channelId);
-    void action.catch(() => {
+    const reload = () => {
       void useMessageStore.getState().loadUnreadCounts();
-    });
-  }, [channelId, anyUnread, includeThreads, markConversationRead, markRead, markUnread, onDone]);
+    };
+    if (anyUnread && alsoReadChannelId) {
+      void (alsoWithThreads ? markConversationRead(alsoReadChannelId) : markRead(alsoReadChannelId)).catch(reload);
+    }
+    const action = anyUnread
+      ? (withThreads ? markConversationRead(channelId) : markRead(channelId))
+      : markUnread(channelId);
+    void action.catch(reload);
+  }, [channelId, alsoReadChannelId, alsoWithThreads, anyUnread, withThreads, markConversationRead, markRead, markUnread, onChoose, onDone]);
+  if (!anyUnread && lounge) return null;
   return (
-    <MenuItem
-      icon={anyUnread ? <MessageSquareCheck size={14} /> : <MessageSquareDot size={14} />}
-      onClick={toggleRead}
-    >
-      {anyUnread
-        ? formatMessage({ id: includeThreads ? "layout.sidebar.markAllAsRead" : "layout.sidebar.markAsRead" })
-        : formatMessage({ id: "layout.sidebar.markAsUnread" })}
-    </MenuItem>
+    <>
+      <ContextMenuItem onClick={toggleRead}>
+        {anyUnread ? <MessageSquareCheck /> : <MessageSquareDot />}
+        <ContextMenuItemLabel>
+          {anyUnread
+            ? formatMessage({ id: withThreads ? "layout.sidebar.markAllAsRead" : "layout.sidebar.markAsRead" })
+            : formatMessage({ id: "layout.sidebar.markAsUnread" })}
+        </ContextMenuItemLabel>
+      </ContextMenuItem>
+      {trailing}
+    </>
   );
 }

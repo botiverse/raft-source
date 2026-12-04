@@ -149,7 +149,8 @@ test("a reconnect reset held with a realtime re-read owed: one read, reason visi
       page.hide();
       holdReconnect();
       page.show();
-      await vi.advanceTimersByTimeAsync(10);
+      // #triage:#618: a background reset of the view waits out the gap since the visibility read (inboxResetGate.ts).
+      await vi.advanceTimersByTimeAsync(INBOX_BACKGROUND_REFRESH_INTERVAL_MS * 2);
       assert.deepEqual(seen.slice(1), [{ reason: "reconnect", trigger: undefined }], order);
     } finally { restore(); }
   }
@@ -185,5 +186,23 @@ test("a resume re-read reads nothing for an Activity list never loaded", () => {
   try {
     assert.equal(requestInboxResumeRefresh(), false);
     assert.deepEqual(seen, []);
+  } finally { restore(); }
+});
+
+// #triage:#618: a background reset folded into the trailing one waits out the reset gap; hidden by then, it is owed too.
+test("a trailing reset whose gap ends while hidden reads nothing; the show pays it with one visibility read", async () => {
+  reset();
+  serve();
+  vi.useFakeTimers();
+  try {
+    void useInboxStore.getState().loadInbox({ reset: true, background: true, reason: "realtime_fallback" });
+    await vi.advanceTimersByTimeAsync(10);
+    void useInboxStore.getState().loadInbox({ reset: true, background: true, reason: "reconnect" });
+    page.hide();
+    await vi.advanceTimersByTimeAsync(INBOX_BACKGROUND_REFRESH_INTERVAL_MS * 2);
+    assert.deepEqual(seen, [{ reason: "realtime_fallback", trigger: undefined }], "nothing read while hidden");
+    page.show();
+    await vi.advanceTimersByTimeAsync(10);
+    assert.deepEqual(seen.slice(1), [{ reason: "visibility", trigger: undefined }]);
   } finally { restore(); }
 });

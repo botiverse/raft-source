@@ -6,14 +6,16 @@ import { isSidebarDndProbeEnabled, recordSidebarDndCollisionBranch } from "../..
 import type { Channel } from "../../../store/channelStore";
 import { toggleChannelActivityMute as toggleSharedChannelActivityMute } from "../../../store/channelActivityMuteToggle";
 import { isSidebarExternalSectionChannel } from "../../../components/layout/sidebarChannelVisibility";
-import { moveSidebarItemToCustomSection, moveSidebarItemToCustomSectionAtPosition, reorderSidebarSectionOrder, removeSidebarItemPlacement, sidebarCreateSectionUpdate, sidebarMoveToCustomSectionUpdate, sidebarMoveToHomeUpdate, sidebarMoveToPinnedUpdate, sidebarSectionItemKey } from "../../../store/sidebarSections";
-import type { SidebarCustomSection, SidebarSectionPlacement } from "../../../store/sidebarSections";
+import { moveSidebarItemToCustomSection, moveSidebarItemToCustomSectionAtPosition, reorderSidebarSectionOrder, removeSidebarItemPlacement, sidebarBulkMoveUpdate, sidebarCreateSectionUpdate, sidebarMoveToCustomSectionUpdate, sidebarMoveToHomeUpdate, sidebarMoveToPinnedUpdate, sidebarSectionItemKey } from "../../../store/sidebarSections";
+import type { SidebarBulkMoveEntry, SidebarCustomSection, SidebarSectionPlacement } from "../../../store/sidebarSections";
 import { hasSidebarPinnedRef, removeSidebarPinnedRef, sidebarPinnedRefKey, upsertSidebarPinnedRef } from "../../../utils/sidebarPinnedRefs";
 import type { SidebarPinnedRef } from "../../../utils/sidebarPinnedRefs";
 import { findSidebarDndContainer, isPointerWithinSidebarDndBounds, isSidebarDndData, moveSidebarDndItem, SIDEBAR_DND_DROP_INDEX_KEY, sidebarDndCollisionDropIndex, sidebarDndContainerDropIndex, resolveSidebarDndRetainedContainer, replaceSidebarSubsetOrder, sidebarCustomSectionId, SIDEBAR_CHANNELS_CONTAINER_ID, SIDEBAR_DMS_CONTAINER_ID, SIDEBAR_JOINT_CHANNELS_CONTAINER_ID, SIDEBAR_PINNED_CONTAINER_ID } from "../../../components/layout/sidebarDnd";
 import type { SidebarDndData, SidebarDndProjection } from "../../../components/layout/sidebarDnd";
 import { pinnedRefForDmChannel } from "../sidebarDisplayItems";
 import type { SidebarMovableItem } from "../sidebarDisplayItems";
+import { showSidebarBulkMoveToast } from "../selection/sidebarBulkMoveToast";
+import { SIDEBAR_SELECTION_OFF } from "../selection/sidebarSelection";
 import { parseDragId, getSidebarDropIndicatorEdge } from "../dnd/sidebarDragIds";
 import type { SidebarData } from "./useSidebarData";
 import type { SidebarViewState } from "./useSidebarViewState";
@@ -32,7 +34,7 @@ export function useSidebarDnd(data: SidebarData, view: SidebarViewState, sync: S
   const {
     formatMessage, dmChannels, channels, channelRowsDisplayOnlyRef, customSections, sectionOrder,
     sectionPlacements, updateSidebarOrder, setSidebarDndProjection, setSidebarDndActiveId,
-    setSidebarDndSourceContainerId, sidebarDndSnapshotRef, sidebarDndProjectionRef,
+    setSidebarDndSourceContainerId, sidebarDndSnapshotRef, sidebarDndProjectionRef, serverId, setSidebarSelection,
   } = data;
   const { setSectionCtxMenu, setSectionDialog } = view;
   const {
@@ -191,9 +193,34 @@ export function useSidebarDnd(data: SidebarData, view: SidebarViewState, sync: S
     writeMove(base, sidebarMoveToHomeUpdate({ pinned: base, sectionPlacements }, item, pinnedRefForMovableItem(item)));
   }, [basePinnedForMovableItem, pinnedRefForMovableItem, sectionPlacements, writeMove]);
 
-  const createCustomSection = useCallback((value: { name: string; emoji: string | null }, moveItem?: SidebarMovableItem, insertBefore?: string) => {
+  const createCustomSection = useCallback((
+    value: { name: string; emoji: string | null },
+    moveItem?: SidebarMovableItem,
+    insertBefore?: string,
+    moveEntries?: readonly SidebarBulkMoveEntry[],
+  ) => {
     const id = crypto.randomUUID();
     const section: SidebarCustomSection = { id, name: value.name, emoji: value.emoji, sortMode: "manual" };
+    if (moveEntries) {
+      // Multi-select mode's New section: the section and the ticked rows in it, in
+      // one write. The rows were chosen already, so there is no second step; the
+      // mode ends and the toast offers Undo (which takes the section back too).
+      const created = sidebarCreateSectionUpdate({ customSections, sectionOrder, sectionPlacements, pinned: pinnedRefs }, section, { insertBefore });
+      const result = sidebarBulkMoveUpdate(created, moveEntries, { kind: "custom", sectionId: id });
+      void updateSidebarOrder({ ...created, ...result.update });
+      setSectionDialog(null);
+      setSidebarSelection(SIDEBAR_SELECTION_OFF);
+      if (serverId) {
+        showSidebarBulkMoveToast({
+          result,
+          sectionLabel: [value.emoji, value.name].filter(Boolean).join(" "),
+          serverId,
+          formatMessage,
+          createdSectionId: id,
+        });
+      }
+      return;
+    }
     void updateSidebarOrder(sidebarCreateSectionUpdate(
       { customSections, sectionOrder, sectionPlacements, pinned: moveItem ? basePinnedForMovableItem(moveItem) : pinnedRefs },
       section,
@@ -207,7 +234,7 @@ export function useSidebarDnd(data: SidebarData, view: SidebarViewState, sync: S
       sectionName: value.name,
       initialKeys: moveItem ? [sidebarSectionItemKey(moveItem.kind, moveItem.id)] : [],
     });
-  }, [basePinnedForMovableItem, customSections, pinnedRefForMovableItem, pinnedRefs, sectionOrder, sectionPlacements, updateSidebarOrder]);
+  }, [basePinnedForMovableItem, customSections, formatMessage, pinnedRefForMovableItem, pinnedRefs, sectionOrder, sectionPlacements, serverId, updateSidebarOrder]);
 
 
   const deleteCustomSection = useCallback((sectionId: string) => {

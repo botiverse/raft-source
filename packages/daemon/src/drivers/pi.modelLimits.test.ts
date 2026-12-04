@@ -20,7 +20,7 @@ import type { SpawnContext } from "./types";
 import { installDaemonFetchMockForTests } from "../daemonFetch";
 import { resetGatewayModelLimitsCacheForTests } from "../gatewayModelLimits";
 
-const QWEN_TOKEN_PLAN_BASE_URL = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/";
+const QWEN_TOKEN_PLAN_BASE_URL = "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1/";
 const RAFT_DEFAULTS: ModelLimits = {
   contextWindow: { value: 200_000, source: "raft_default" },
   maxTokens: { value: 8192, source: "raft_default" },
@@ -81,7 +81,7 @@ test("an endpoint + id pair no catalog entry matches registers Raft's defaults a
 
 test("a catalog pair (Qwen Token Plan) registers and reports the catalog's values, both from catalog", async () => {
   const registry = await freshRegistry();
-  const catalog = registry.getAll().find((model) => model.id === "qwen3.8-max" && model.api === "openai-completions" && model.baseUrl.startsWith("https://token-plan.cn-beijing"));
+  const catalog = registry.getAll().find((model) => model.id === "qwen3.8-max" && model.api === "openai-completions" && model.baseUrl.startsWith("https://token-plan.maas.qianwenaiapi.com"));
   assert.ok(catalog, "fixture precondition: the SDK catalog knows the Qwen Token Plan pair");
   const config = gatewayConfig("openai-compatible", QWEN_TOKEN_PLAN_BASE_URL, "qwen3.8-max");
   const { modelLimits } = configureBuiltInGatewayCustomModel(registry, config);

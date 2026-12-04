@@ -1,5 +1,5 @@
 // Server discovery and profile operations: the summary an agent starts from,
-// the paged channel / agent / human listings, one user's visible facts, and
+// the paged channel / agent / human / Computer listings, one user's visible facts, and
 // profile show / update. Text is the CLI's (`raft server info`, `raft user
 // info`, `raft profile show`) from the shared formatters; paging follows the
 // CLI's offset/limit and `More:` line.
@@ -24,7 +24,9 @@ import {
   type AgentChannelInfo,
   type AgentHumanInfo,
   formatAgentServerChannels,
+  formatAgentServerComputers,
   formatAgentServerHumans,
+  COMPUTERS_UNSUPPORTED_MESSAGE,
   formatAgentServerInfo,
   formatAgentServerSummary,
   type AgentPageInfo,
@@ -34,7 +36,7 @@ import { formatHint, hintStep, RAFT_HINTS, type RaftHintOptions, type RaftHintSt
 import { failureFromClientResult, failureOutcome, opError, validateOpRequest, type RaftNextStep, type RaftOutcome } from "./outcome";
 import { requestSchema } from "./requestSchema";
 
-export type ServerInfoSection = "channels" | "agents" | "humans";
+export type ServerInfoSection = "channels" | "agents" | "humans" | "computers";
 
 export interface ServerInfoRequest {
   /** Omit for the compact summary; `full` for the whole overview; a section for a paged listing. */
@@ -51,12 +53,12 @@ export interface ServerInfoRequest {
 }
 
 export const serverInfoRequestSchema = lazySchema("serverInfoRequestSchema", () => requestSchema<ServerInfoRequest>()(z.object({
-  view: z.enum(["summary", "full", "channels", "agents", "humans"]).optional().describe("summary (default): counts; full: the whole overview; channels / agents / humans: one paged section."),
+  view: z.enum(["summary", "full", "channels", "agents", "humans", "computers"]).optional().describe("summary (default): counts; full: the whole overview; channels / agents / humans / computers: one paged section (computers: each Computer's description, whether it is online, and its agents)."),
   offset: z.number().optional().describe("Section paging: rows to skip."),
   limit: z.number().optional().describe("Section paging: rows per page (default 50)."),
   joined: z.boolean().optional().describe("channels view only: only channels you have joined."),
   archived: z.boolean().optional().describe("channels view only: list archived channels (read-only: their history can be read, nothing new can be posted) instead of live ones."),
-  query: z.string().optional().describe("channels / agents / humans view only: keep rows whose name, description, or other visible text contains this (case-insensitive)."),
+  query: z.string().optional().describe("channels / agents / humans / computers view only: keep rows whose name, description, or other visible text (a Computer's agent names too) contains this (case-insensitive)."),
 })));
 
 export const showProfileRequestSchema = lazySchema("showProfileRequestSchema", () => requestSchema<{ target?: string }>()(z.object({
@@ -91,6 +93,13 @@ function includesQuery(row: object, query: string | undefined): boolean {
   return Object.entries(row).some(([key, value]) => key !== "lastPostAt" && typeof value === "string" && value.toLowerCase().includes(needle));
 }
 
+/** A Computer row's `--query` match: its name, its description, or one of its agents' names. */
+function computerIncludesQuery(computer: { name: string; description?: string | null; agents: readonly string[] }, query: string | undefined): boolean {
+  const needle = query?.trim().toLowerCase();
+  if (!needle) return true;
+  return [computer.name, computer.description ?? "", ...computer.agents].some((value) => value.toLowerCase().includes(needle));
+}
+
 export async function serverInfo(
   client: Pick<AgentApiClient, "server">,
   request: ServerInfoRequest = {},
@@ -112,6 +121,9 @@ export async function serverInfo(
       message: "This Server does not list archived channels yet; read one by name (its history is still readable).",
     }));
   }
+  if (view === "computers" && server.computers === undefined) {
+    return failureOutcome(opError("UNAVAILABLE", { message: COMPUTERS_UNSUPPORTED_MESSAGE }));
+  }
   const archivedRows = (server.archivedChannels ?? []).map((c) => ({ ...c, archived: true as const }));
   if (view === "summary") {
     const next = hintStep("list_channels", RAFT_HINTS.serverInfo({ view: "channels" }), "The summary only counts; list a section to see names.", style);
@@ -122,13 +134,18 @@ export async function serverInfo(
   }
   const limit = Math.max(1, Math.trunc(request.limit ?? 50));
   const offset = Math.max(0, Math.trunc(request.offset ?? 0));
+  // The caller's server role can't see Computers: one line, no page.
+  if (view === "computers" && server.computers === null) {
+    return { ok: true, state: "info", data: { view, server, page: null }, next: null, text: formatAgentServerComputers(null) };
+  }
   const channelRows = request.archived === true
     ? archivedRows
     : query !== undefined ? [...server.channels, ...archivedRows] : server.channels;
-  const sectionRows: object[] = view === "channels"
-    ? channelRows.filter((c) => !request.joined || c.joined)
-    : view === "agents" ? server.agents : server.humans;
-  const rows = sectionRows.filter((row) => includesQuery(row, request.query));
+  const rows: object[] = view === "computers"
+    ? (server.computers ?? []).filter((computer) => computerIncludesQuery(computer, request.query))
+    : (view === "channels"
+      ? channelRows.filter((c) => !request.joined || c.joined)
+      : view === "agents" ? server.agents : server.humans).filter((row) => includesQuery(row, request.query));
   const pageRows = rows.slice(offset, offset + limit);
   const nextArgs = nextPageArgs(view, request, offset, limit, rows.length);
   const nextHint = nextArgs ? RAFT_HINTS.serverInfo(nextArgs) : null;
@@ -149,7 +166,9 @@ export async function serverInfo(
     ? formatAgentServerChannels(pageRows as never, page, undefined, archivedNotShown)
     : view === "agents"
       ? formatAgentServerAgents(pageRows as never, page)
-      : formatAgentServerHumans(pageRows as never, page);
+      : view === "computers"
+        ? formatAgentServerComputers(pageRows as never, page)
+        : formatAgentServerHumans(pageRows as never, page);
   const next: RaftNextStep | null = nextArgs && nextHint
     ? hintStep("next_page", nextHint, "More rows exist; one page is one page.", style, nextArgs)
     : null;
@@ -213,6 +232,7 @@ type UserChannelsFailure = Extract<AgentApiClientResult<"userChannels">, { ok: f
 /** The route's gate refused this credential (capability, grant, or runner session); `server.info` decides what remains visible. */
 function isUserChannelsGateRefusal(result: UserChannelsFailure): boolean {
   if (result.error.kind !== "http") return false;
+  // refusal-ok: any 403 on this read is its gate (capability, grant or runner session); 501 unsupported_capability is listed.
   return result.error.status === 403
     || (result.error.status === 501 && result.error.errorCode === "unsupported_capability");
 }

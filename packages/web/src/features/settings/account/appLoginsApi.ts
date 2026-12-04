@@ -11,10 +11,17 @@ export type AppLogin = {
   name: string;
   logoUrl: string | null;
   scopes: string[];
+  /** When they signed in; for `kind: "card"`, their first successful press of the App's card. */
   grantedAt: string;
+  /**
+   * `sign_in`: an account-mode login. `card`: no login, but pressing the
+   * App's card made them known to it (#proj-apps:#130). Absent from an older
+   * Server: a sign-in.
+   */
+  kind?: "sign_in" | "card";
 };
 
-/** The person's account-mode App logins, newest first. */
+/** The person's account-mode App logins, newest first, then the Apps that know them through a card. */
 export async function listAppLogins(): Promise<AppLogin[]> {
   const { data } = await api.get<AppLogin[]>("/me/app-logins");
   return Array.isArray(data) ? data : [];

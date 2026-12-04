@@ -8,8 +8,54 @@ import { foldLedgerReadByPosition } from "./inboxRowPosition";
 import { inboxItemChannelId } from "./inboxItem";
 import { consumeReadStateUpdate } from "./readStateSync";
 import type { ReadStateUpdate } from "./readStateSync";
+import { withInboxUnreadSource } from "./inboxUnreadFlipTrace";
+import { isReadWriteIdentityCurrent } from "./receiverPrivateIngress";
+import type { InboxUnreadSource } from "./inboxUnreadFlipTrace";
 
-export function applyReadStateUpdate(update: ReadStateUpdate) {
+/**
+ * A read state from the server (socket, sync change, a read's own answer)
+ * into the read ledger and every view projected from it. `source` tags the
+ * Activity rows it flips (inboxUnreadFlipTrace): realtime_event unless this
+ * tab's own read made it.
+ */
+export function applyReadStateUpdate(update: ReadStateUpdate, source: InboxUnreadSource = "realtime_event") {
+  withInboxUnreadSource(source, () => applyAcceptedUpdate(update));
+}
+
+/** Run `work` as a read-state event from the server: the Activity rows it re-projects are realtime_event. */
+export function asReadStateEvent<T>(work: () => T): T {
+  return withInboxUnreadSource("realtime_event", work);
+}
+
+/**
+ * #triage:#682: a read-all's answer (`POST /channels/:id/read-all`, this
+ * person's own read) moves the read ledger now, not when its
+ * `read_state:updated` echo arrives. Until then every re-count of the
+ * conversation (a message load, a live message, a gap sync) counted the
+ * messages this read covered against the old cursor and turned the opened row
+ * unread again; a missed echo, or a read that changed nothing on the server
+ * (no echo at all), left it so. Versioned like any update: an older answer
+ * than the ledger holds is ignored, and the echo of this one is then a no-op.
+ * A residue-only answer (no read seq), or one for a server or person this tab
+ * no longer shows, moves nothing.
+ */
+export function applyReadAllAck(
+  sentAs: { serverId: string | null; serverEpoch: number; principalId: string | null },
+  scopeId: string,
+  payload: { maxReadSeq?: unknown; seq?: unknown; readStateVersion?: unknown } | null | undefined,
+): void {
+  if (!sentAs.serverId || !isReadWriteIdentityCurrent(sentAs)) return;
+  const maxReadSeq = payload?.maxReadSeq ?? payload?.seq;
+  const readStateVersion = payload?.readStateVersion;
+  if (!scopeId || !isReadPosition(maxReadSeq) || !isReadPosition(readStateVersion)) return;
+  applyReadStateUpdate({ serverId: sentAs.serverId, scopeId, maxReadSeq, readStateVersion }, "local_read");
+}
+
+function isReadPosition(value: unknown): value is number {
+  return Number.isSafeInteger(value) && Number(value) >= 0;
+}
+
+function applyAcceptedUpdate(update: ReadStateUpdate) {
   const currentServerId = useServerStore.getState().current?.id;
   if (update.serverId !== currentServerId) return;
   if (consumeReadStateUpdate(update) !== "accepted") return;

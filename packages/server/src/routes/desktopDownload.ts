@@ -2,6 +2,9 @@ import { Router } from "express";
 import { DESKTOP_DOWNLOAD_FROM_APP, DESKTOP_DOWNLOAD_FROM_PARAM, type DesktopDownloadTarget } from "@botiverse/raft-shared";
 import { recordDesktopDownloadRequested } from "../services/desktopDownloadProductEvents";
 import { mobileDownloadChooserUrl } from "./mobileDownload";
+import { parseSignupCampaign } from "../services/signupCampaign";
+import { refuse } from "../lib/refusal";
+import { DESKTOP_SOURCE_TOKEN, desktopSourceOf, lookupDesktopSource, rememberDesktopSource } from "../services/desktopDownloadSources";
 
 /**
  * Public redirect to the current Raft Desktop build.
@@ -256,12 +259,99 @@ export function resetDesktopDownloadCacheForTest(): void {
   feedCache.clear();
 }
 
+/**
+ * The installer URL with the link's campaign carried over (#proj-analytics:#52,
+ * Tenny 2026-11-22): a browser records the address it finally downloaded from
+ * (Windows `Zone.Identifier` `HostUrl`; Chrome checked, Edge not), and Raft
+ * Desktop reads it on first launch. Only the four values
+ * `desktop_download_requested` records, cleaned by the same rules
+ * (parseSignupCampaign): a value that does not pass is dropped, never copied as
+ * sent, and nothing else of the query (no `from`, nothing that could tie one
+ * click to one install) goes through. No campaign: the URL is unchanged.
+ */
+/** Hands' `?name=` (#proj-analytics:#52): the dmg is saved as `…-<token>.dmg`. */
+export const DESKTOP_SOURCE_NAME_PARAM = "name";
+
+/**
+ * Where to send this request: a dmg gets the source token as its file name
+ * (macOS keeps no download link the app can read, see
+ * services/desktopDownloadSources.ts) and none of the campaign's own values;
+ * any other installer gets the campaign (installerUrlWithCampaign). `source`:
+ * the token to keep, when one was given out.
+ */
+export function installerRedirect(url: string, query: Record<string, unknown>): { location: string; source: ReturnType<typeof desktopSourceOf> } {
+  try {
+    const parsed = new URL(url);
+    if (!parsed.pathname.toLowerCase().endsWith(".dmg")) return { location: installerUrlWithCampaign(url, query), source: null };
+    const source = desktopSourceOf(query);
+    if (!source) return { location: url, source: null };
+    parsed.searchParams.set(DESKTOP_SOURCE_NAME_PARAM, source.token);
+    return { location: parsed.toString(), source };
+  } catch {
+    return { location: url, source: null };
+  }
+}
+
+export function installerUrlWithCampaign(url: string, query: Record<string, unknown>): string {
+  // Never in the way of the download: any failure hands out the plain URL.
+  try {
+    return withCampaign(url, query);
+  } catch {
+    return url;
+  }
+}
+
+function withCampaign(url: string, query: Record<string, unknown>): string {
+  const campaign = parseSignupCampaign({
+    utm_source: query.utm_source,
+    utm_medium: query.utm_medium,
+    utm_campaign: query.utm_campaign,
+    referrer_domain: query.ref_domain,
+  });
+  const pairs: Array<[string, string | undefined]> = [
+    ["utm_source", campaign.utm_source],
+    ["utm_medium", campaign.utm_medium],
+    ["utm_campaign", campaign.utm_campaign],
+    ["ref_domain", campaign.referrer_domain],
+  ];
+  const kept = pairs.filter((pair): pair is [string, string] => typeof pair[1] === "string");
+  if (kept.length === 0) return url;
+  const parsed = new URL(url);
+  for (const [key, value] of kept) parsed.searchParams.set(key, value);
+  return parsed.toString();
+}
+
 export const desktopDownloadRouter: Router = Router();
 
 desktopDownloadRouter.get("/platforms", async (_req, res) => {
   const platforms = await lookupDesktopPlatforms({ fetch, cache: feedCache });
   res.setHeader("Cache-Control", "public, max-age=60");
   res.json(platforms);
+});
+
+/**
+ * The campaign values behind a Mac dmg's source token, for Raft Desktop's first
+ * launch: `{ utm_source?, utm_medium?, utm_campaign?, ref_domain? }`. Public
+ * and read-only: a token names a campaign, never a person or a request. An
+ * unknown or malformed token is a plain 404. Rate-limited per IP with the rest
+ * of /api/desktop-download (app.ts).
+ */
+desktopDownloadRouter.get("/source/:token", async (req, res) => {
+  const token = req.params.token;
+  const values = DESKTOP_SOURCE_TOKEN.test(token) ? await lookupDesktopSource(token).catch(() => undefined) : null;
+  if (values === undefined) {
+    res.setHeader("Cache-Control", "no-store");
+    res.status(503).json({ error: "unavailable" });
+    return;
+  }
+  if (!values) {
+    res.setHeader("Cache-Control", "public, max-age=300");
+    refuse(res, 404, { code: "desktop_download_source_not_found", error: "No download source has this token; the app records the install without one." });
+    return;
+  }
+  // A token's values never change.
+  res.setHeader("Cache-Control", "public, max-age=86400");
+  res.json(values);
 });
 
 desktopDownloadRouter.get("/", async (req, res) => {
@@ -275,7 +365,9 @@ desktopDownloadRouter.get("/", async (req, res) => {
   if (result.outcome === "asset") {
     // Short: a new release should reach people within minutes.
     res.setHeader("Cache-Control", "private, max-age=300");
-    res.redirect(302, result.url);
+    const redirect = installerRedirect(result.url, req.query as Record<string, unknown>);
+    res.redirect(302, redirect.location);
+    if (redirect.source) void rememberDesktopSource(redirect.source.token, redirect.source.campaign);
     // Only here, where an installer was handed out: not for the chooser above
     // nor the fallbacks below. After the redirect and never awaited. In-app
     // auto-update reads the feed itself and never comes through this route.

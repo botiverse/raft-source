@@ -72,4 +72,36 @@ describe("diffGraphs", () => {
     const noCss = graph(base.chunks.map(({ css: _css, ...c }) => c));
     expect(diffGraphs(base, noCss).totals.firstVisitCss).toEqual({ base: 700, head: null, delta: null });
   });
+
+  it("tracks all-chunk build stability, sha256 changes under stable filenames, and pure hash-cascade churn", () => {
+    const same = diffGraphs(base, base);
+    expect(same.stability.changedChunks).toBe(0);
+    expect(same.stability.changedBytes).toBe(0);
+    expect(same.stability.hashCascadeChunks).toBe(0);
+
+    // Pure hash cascade: `settings` chunk has identical modules & rendered sizes, only its filename hash changed
+    const cascaded = graph([
+      ...base.chunks.slice(0, 3),
+      chunk("assets/settings-Zz99aaBB.js", 800, [["packages/web/src/pages/Settings.tsx", 900]], { isDynamicEntry: true }),
+    ], base.assets);
+    const dCascade = diffGraphs(base, cascaded);
+    expect(dCascade.stability.changedChunks).toBe(1);
+    expect(dCascade.stability.hashCascadeChunks).toBe(1);
+    expect(dCascade.stability.topChangedChunks[0]).toMatchObject({ name: "settings.js", status: "changed", hashCascade: true });
+
+    // Stable filename (`assets/app-shell.js`) with different sha256 -> changed chunk, zero hash cascade
+    const stableBase = graph([
+      chunk("assets/app-shell.js", 3000, [["packages/web/src/App.tsx", 3000]], { isEntry: true, sha256: "aaaa" }),
+      chunk("assets/vendor-react.js", 5000, [[`${P}/react@19.1.0/node_modules/react/index.js`, 4000]], { sha256: "bbbb" }),
+    ]);
+    const stableHead = graph([
+      chunk("assets/app-shell.js", 3000, [["packages/web/src/App.tsx", 3000]], { isEntry: true, sha256: "cccc" }),
+      chunk("assets/vendor-react.js", 5000, [[`${P}/react@19.1.0/node_modules/react/index.js`, 4000]], { sha256: "bbbb" }),
+    ]);
+    const dStable = diffGraphs(stableBase, stableHead);
+    expect(dStable.stability.changedChunks).toBe(1);
+    expect(dStable.stability.changedBytes).toBe(3000);
+    expect(dStable.stability.hashCascadeChunks).toBe(0);
+    expect(dStable.stability.topChangedChunks[0]).toMatchObject({ name: "app-shell.js", status: "changed", hashCascade: false });
+  });
 });

@@ -110,33 +110,33 @@ test("a held section draws its remembered rows, else its default or the rows it 
   assert.equal(sidebarHeldSkeletonRows(null, 4, 500), SIDEBAR_ROW_COUNT_MAX);
 });
 
-test("entry rows are remembered as shown or not, per user, per server and per entry", () => {
+test("entry rows are remembered as shown or not, per user and per server", () => {
   const storage = memoryStorage();
-  assert.equal(readSidebarEntryShown("u", "s", "drafts", storage), null, "never known: unknown");
+  assert.equal(readSidebarEntryShown("u", "s", "assistant", storage), null, "never known: unknown");
 
-  writeSidebarEntryShown("u", "s", "drafts", true, storage);
-  writeSidebarEntryShown("u", "s", "assistant", false, storage);
-  assert.equal(storage.getItem(sidebarEntryStorageKey("u", "s", "drafts")), "1");
-  assert.equal(storage.getItem(sidebarEntryStorageKey("u", "s", "assistant")), "0");
+  writeSidebarEntryShown("u", "s", "assistant", true, storage);
+  writeSidebarEntryShown("u", "s2", "assistant", false, storage);
+  assert.equal(storage.getItem(sidebarEntryStorageKey("u", "s", "assistant")), "1");
+  assert.equal(storage.getItem(sidebarEntryStorageKey("u", "s2", "assistant")), "0");
   assert.equal(sidebarEntryStorageKey("u", "s", "assistant"), "slock:sidebarEntry:u:s:assistant");
-  assert.equal(readSidebarEntryShown("u", "s", "drafts", storage), true);
-  assert.equal(readSidebarEntryShown("u", "s", "assistant", storage), false);
-  assert.equal(readSidebarEntryShown("u", "other", "drafts", storage), null);
-  assert.equal(readSidebarEntryShown("other", "s", "drafts", storage), null);
+  assert.equal(readSidebarEntryShown("u", "s", "assistant", storage), true);
+  assert.equal(readSidebarEntryShown("u", "s2", "assistant", storage), false);
+  assert.equal(readSidebarEntryShown("u", "other", "assistant", storage), null);
+  assert.equal(readSidebarEntryShown("other", "s", "assistant", storage), null);
 
-  writeSidebarEntryShown("u", "s", "drafts", false, storage);
-  assert.equal(readSidebarEntryShown("u", "s", "drafts", storage), false, "a later answer overwrites");
+  writeSidebarEntryShown("u", "s", "assistant", false, storage);
+  assert.equal(readSidebarEntryShown("u", "s", "assistant", storage), false, "a later answer overwrites");
 
-  storage.setItem(sidebarEntryStorageKey("u", "s", "drafts"), "yes");
-  assert.equal(readSidebarEntryShown("u", "s", "drafts", storage), null, "an invalid value reads as unknown");
+  storage.setItem(sidebarEntryStorageKey("u", "s", "assistant"), "yes");
+  assert.equal(readSidebarEntryShown("u", "s", "assistant", storage), null, "an invalid value reads as unknown");
 });
 
 test("entry memory reads and writes nothing without a user or a server, or when storage throws", () => {
   const storage = memoryStorage();
-  writeSidebarEntryShown(undefined, "s", "drafts", true, storage);
-  writeSidebarEntryShown("u", null, "drafts", true, storage);
+  writeSidebarEntryShown(undefined, "s", "assistant", true, storage);
+  writeSidebarEntryShown("u", null, "assistant", true, storage);
   assert.equal(storage.length, 0);
-  assert.equal(readSidebarEntryShown(undefined, "s", "drafts", storage), null);
+  assert.equal(readSidebarEntryShown(undefined, "s", "assistant", storage), null);
 
   const throwing = {
     getItem() {
@@ -146,7 +146,7 @@ test("entry memory reads and writes nothing without a user or a server, or when 
       throw new Error("denied");
     },
   };
-  assert.equal(readSidebarEntryShown("u", "s", "drafts", throwing), null);
+  assert.equal(readSidebarEntryShown("u", "s", "assistant", throwing), null);
   assert.doesNotThrow(() => writeSidebarEntryShown("u", "s", "assistant", true, throwing));
 });
 

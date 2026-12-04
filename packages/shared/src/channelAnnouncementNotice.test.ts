@@ -8,6 +8,8 @@ import {
   CHANNEL_ANNOUNCEMENT_NOTICE_KIND,
   channelAnnouncementChangeKind,
   channelAnnouncementChangeText,
+  channelTypeSupportsAnnouncement,
+  parseDmAnnouncementTarget,
   readChannelAnnouncementNotice,
 } from "./channelAnnouncement";
 
@@ -26,6 +28,23 @@ test("the record: who, what, and the title when it was read", () => {
   assert.equal(channelAnnouncementChangeText("set", "@martin", "Release rules for 1.9"), "@martin set the channel announcement: Release rules for 1.9");
   assert.equal(channelAnnouncementChangeText("replaced", "@martin", "Q4"), "@martin replaced the channel announcement: Q4");
   assert.equal(channelAnnouncementChangeText("removed", "@martin", null), "@martin removed the channel announcement.");
+  assert.equal(channelAnnouncementChangeText("set", "@martin", "Working notes", "dm"), "@martin set the announcement: Working notes");
+  assert.equal(channelAnnouncementChangeText("removed", "@martin", null, "dm"), "@martin removed the announcement.");
+});
+
+test("supported conversation types and DM target grammar", () => {
+  for (const type of ["channel", "private", "joint", "dm"]) {
+    assert.equal(channelTypeSupportsAnnouncement(type), true, type);
+  }
+  for (const type of ["thread", "task", null, undefined]) {
+    assert.equal(channelTypeSupportsAnnouncement(type), false, String(type));
+  }
+  assert.equal(parseDmAnnouncementTarget("dm:@alice"), "dm:@alice");
+  assert.equal(parseDmAnnouncementTarget(" DM:@Twin~human "), "dm:@Twin~human");
+  assert.equal(parseDmAnnouncementTarget("dm:@Twin~agent"), "dm:@Twin~agent");
+  for (const invalid of ["", "#ops", "dm:@", "dm:@alice:abcd1234", "dm:@alice:#7", "lounge:@remy"]) {
+    assert.equal(parseDmAnnouncementTarget(invalid), null, invalid);
+  }
 });
 
 test("the notice reads back from actionMetadata; anything else is null", () => {

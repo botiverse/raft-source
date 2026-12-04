@@ -91,6 +91,40 @@ export function taskConversationPlace(
 }
 
 /**
+ * Where a thread's own sub-conversation (`type = 'thread'`) opens: its parent
+ * channel with the thread panel open, focused at `messageId` when given (or
+ * anchored to `parentMessageId` otherwise). Null for any other conversation or
+ * a thread row that does not name its parent channel and parent message.
+ */
+export function threadConversationPlace(
+  _channelId: string,
+  conversation: ConversationIdentity,
+  messageId: string | null,
+): MessagePlace | null {
+  if (conversation.type !== "thread" || !conversation.parentChannelId || !conversation.parentMessageId) return null;
+  return {
+    kind: "thread",
+    parentChannelId: conversation.parentChannelId,
+    parentMessageId: conversation.parentMessageId,
+    parentRouteKind: routeKindOf(conversation.parentChannelId),
+    messageId: messageId ?? conversation.parentMessageId,
+  };
+}
+
+/**
+ * Where a sub-conversation (`task` or `thread`) opened as `/channel/<id>`
+ * belongs: never as a bare channel page (#wg-rbac:#105, dm:@Warden:#1).
+ */
+export function subConversationPlace(
+  channelId: string,
+  conversation: ConversationIdentity,
+  messageId: string | null,
+): MessagePlace | null {
+  return taskConversationPlace(channelId, conversation, messageId)
+    ?? threadConversationPlace(channelId, conversation, messageId);
+}
+
+/**
  * The place to open a message posted in `channelId`. A channel or DM in the
  * sidebar answers at once; anything else (a thread or task conversation, or
  * a channel this tab has not loaded) asks the server what the conversation
@@ -159,7 +193,13 @@ export function savedTaskMessagePlace(entry: SavedMessagePlaceFields): MessagePl
 export interface MessagePlaceNav {
   toMessage: (channelId: string, messageId: string) => void;
   toDmMessage: (dmChannelId: string, messageId: string) => void;
-  toThreadMessage: (channelId: string, parentMessageId: string, messageId: string, routeKind?: "channel" | "dm") => void;
+  toThreadMessage: (
+    channelId: string,
+    parentMessageId: string,
+    messageId: string,
+    routeKind?: "channel" | "dm",
+    opts?: { replace?: boolean; via?: null },
+  ) => void;
   toTaskConversation: (
     parentChannelId: string,
     taskId: string,
@@ -171,16 +211,34 @@ export interface MessagePlaceNav {
 
 /**
  * Open a resolved place: one route per kind, never a sub-conversation as a page.
- * `replace`: a task place takes the current history entry's place (a link to
- * the task's conversation page, redirected; see useTaskConversationRedirect).
+ * `replace`: a sub-conversation place takes the current history entry's place
+ * (a link to a task or thread conversation page, redirected; see
+ * useTaskConversationRedirect). No person asked for that redirect, so it
+ * notes no open intent (slock.message_not_found keeps what led to the
+ * address it replaced).
  */
-export function openMessagePlace(place: MessagePlace, nav: MessagePlaceNav, opts?: { replace?: boolean }): void {
+export function openMessagePlace(place: MessagePlace, nav: MessagePlaceNav, opts?: { replace?: boolean; onNavigated?: () => void }): void {
   switch (place.kind) {
     case "dm":
       nav.toDmMessage(place.channelId, place.messageId);
       return;
     case "thread":
-      nav.toThreadMessage(place.parentChannelId, place.parentMessageId, place.messageId, place.parentRouteKind);
+      if (opts?.replace) {
+        nav.toThreadMessage(
+          place.parentChannelId,
+          place.parentMessageId,
+          place.messageId,
+          place.parentRouteKind,
+          { replace: true, via: null },
+        );
+      } else {
+        nav.toThreadMessage(
+          place.parentChannelId,
+          place.parentMessageId,
+          place.messageId,
+          place.parentRouteKind,
+        );
+      }
       return;
     case "task":
       // The task's own conversation over its channel, then the message in it:
@@ -199,6 +257,7 @@ export function openMessagePlace(place: MessagePlace, nav: MessagePlaceNav, opts
           conversationChannelId: place.conversationChannelId,
           focusedMessageId: place.messageId,
         });
+        opts?.onNavigated?.();
       }, opts?.replace ? { replace: true } : undefined);
       return;
     default:

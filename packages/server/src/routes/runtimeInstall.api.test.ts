@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 
 import { and, eq } from "drizzle-orm";
-import { RUNTIME_INSTALL_FEATURE_FLAG_KEY, type RuntimeAuthRuntime, type RuntimeInstallPlan, type RuntimeInstallResult } from "@botiverse/raft-shared";
+import type { RuntimeAuthRuntime, RuntimeInstallPlan, RuntimeInstallResult } from "@botiverse/raft-shared";
 
 import { getDb } from "../db/index";
-import { computers, featureFlagRules, featureFlags, integrationAuditEvents, machines, serverMembers, servers as serversTable, users } from "../db/schema";
+import { computers, integrationAuditEvents, machines, serverMembers, servers as serversTable, users } from "../db/schema";
 import { createServer } from "../services/serverService";
 import * as channelService from "../services/channelService";
 import { runtimeAuthService } from "../services/runtimeAuthService";
@@ -13,16 +13,16 @@ import { RouteFailureError } from "../tracing/routeFailure";
 import { createApiTest } from "../test/integration/apiTest";
 import { fixturePasswordHash, tokenForHuman } from "../test/integration/credentials";
 
-// Install on the web (docs/contracts/runtime-auth.md §6e): behind
-// runtime_install_button, exactly the people who may Upgrade (the attaching
-// human or a server owner/admin: `resolveActors(...).canAct`), only on a
-// Computer whose daemon runs a runtime's installer. The request names the
-// runtime only; the plan and the outcome come back as the Computer answered
-// them, checked; each install attempt is recorded (`computer.runtime_install`).
+// Install on the web (docs/contracts/runtime-auth.md §6e): exactly the people
+// who may Upgrade (the attaching human or a server owner/admin:
+// `resolveActors(...).canAct`), only on a Computer whose daemon runs a
+// runtime's installer. The request names the runtime only; the plan and the
+// outcome come back as the Computer answered them, checked; each install
+// attempt is recorded (`computer.runtime_install`).
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
-async function seedComputer(slug: string, options: { flag?: boolean } = {}) {
+async function seedComputer(slug: string) {
   const db = getDb();
   const seed = async (email: string) => {
     const [row] = await db.insert(users).values({
@@ -64,19 +64,6 @@ async function seedComputer(slug: string, options: { flag?: boolean } = {}) {
     apiKeyPrefix: `sk_computer_${slug.slice(0, 8)}`,
     attachedByUserId: attacher.id,
   });
-  if (options.flag !== false) {
-    await db.insert(featureFlags)
-      .values({ key: RUNTIME_INSTALL_FEATURE_FLAG_KEY, randomizationUnit: "server", salt: "test", defaultEnabled: false })
-      .onConflictDoNothing();
-    await db.insert(featureFlagRules).values({
-      id: randomUUID(),
-      flagKey: RUNTIME_INSTALL_FEATURE_FLAG_KEY,
-      stage: "server",
-      priority: 0,
-      decision: "allow",
-      values: [server.id],
-    });
-  }
   const tokens = {
     owner: await tokenForHuman(owner.email),
     admin: await tokenForHuman(admin.email),
@@ -101,9 +88,15 @@ function fakeOrchestrator(options: {
 } = {}) {
   const plans: Array<{ machineId: string; runtime: RuntimeAuthRuntime }> = [];
   const installs: Array<{ machineId: string; runtime: RuntimeAuthRuntime }> = [];
+  /** Whether each install asked the Computer for a failed result's reason. */
+  const failureReasons: boolean[] = [];
+  /** Whether each install asked the Computer for a failed result's output tail. */
+  const outputTails: boolean[] = [];
   return {
     plans,
     installs,
+    failureReasons,
+    outputTails,
     orchestrator: {
       runtimeAuthAvailability: async () => ({ state: "ok", connectionEpochId: null, runtimes: ["claude", "codex"], logoutRuntimes: ["claude", "codex"] }),
       runtimeUpgradeAvailability: async () => "computer_upgrade_required",
@@ -112,8 +105,10 @@ function fakeOrchestrator(options: {
         plans.push({ machineId, runtime });
         return options.plan ? options.plan() : PLAN;
       },
-      installRuntime: async (machineId: string, runtime: RuntimeAuthRuntime) => {
+      installRuntime: async (machineId: string, runtime: RuntimeAuthRuntime, failureReason = false, outputTail = false) => {
         installs.push({ machineId, runtime });
+        failureReasons.push(failureReason);
+        outputTails.push(outputTail);
         return options.install ? options.install() : { kind: "installed", version: "0.1.9" };
       },
     },
@@ -140,23 +135,6 @@ async function installRecords(serverId: string) {
   return getDb().select().from(integrationAuditEvents)
     .where(and(eq(integrationAuditEvents.serverId, serverId), eq(integrationAuditEvents.eventType, "computer.runtime_install")));
 }
-
-test("runtime_install_button off: no Install in the view, and both routes answer 404 before reaching the Computer", async ({ app }) => {
-  const { server, machine, tokens } = await seedComputer("rti-off", { flag: false });
-  const fake = fakeOrchestrator();
-  app.app.set("agentOrchestrator", fake.orchestrator);
-  const api = routes(app.baseUrl, server.id, machine.id);
-
-  const view = await (await api.view(tokens.attacher)).json() as Record<string, unknown>;
-  assert.equal("runtimeInstall" in view, false);
-  assert.equal("installableRuntimes" in view, false);
-  for (const refused of [await api.plan(tokens.attacher), await api.install(tokens.attacher)]) {
-    assert.equal(refused.status, 404);
-    assert.equal(await codeOf(refused), "runtime_install_disabled");
-  }
-  assert.deepEqual([...fake.plans, ...fake.installs], []);
-  assert.deepEqual(await installRecords(server.id), []);
-});
 
 test("the same people as Upgrade: the attaching human, an owner and an admin may; a plain member and a guest are refused", async ({ app }) => {
   const { server, machine, tokens } = await seedComputer("rti-who");
@@ -288,6 +266,68 @@ test("each install attempt is recorded on the Computer: who pressed it, the runt
   assert.deepEqual(qwen.metadata, { machineId: machine.id, machineName: machine.name, runtime: "qwen", result: "failed", exitCode: 1, actorRole: "member" });
   assert.equal((byRuntime.get("qoder")!.metadata as { result: string }).result, "computer_timeout");
   assert.ok(!JSON.stringify(rows).includes("curl"), "never a command");
+});
+
+test("OAR's failure reason is asked of the Computer only for a page that reads it, passed on, and recorded", async ({ app }) => {
+  const { server, machine, tokens } = await seedComputer("rti-reason");
+  const api = routes(app.baseUrl, server.id, machine.id);
+
+  const typed = fakeOrchestrator({ install: async () => ({ kind: "failed", exitCode: null, reason: "non_script_response" }) });
+  app.app.set("agentOrchestrator", typed.orchestrator);
+  const answer = await api.install(tokens.attacher, "claude", { failureReason: true });
+  assert.deepEqual(await answer.json(), { result: { kind: "failed", exitCode: null, reason: "non_script_response" } });
+  // An older page sends no flag: the Computer is not asked, so its answer has no reason.
+  await api.install(tokens.attacher, "codex");
+  await api.install(tokens.attacher, "grok", { failureReason: "yes" });
+  assert.deepEqual(typed.failureReasons, [true, false, false]);
+
+  const rows = await installRecords(server.id);
+  const claude = rows.find((row) => (row.metadata as { runtime: string }).runtime === "claude")!;
+  assert.deepEqual(claude.metadata, { machineId: machine.id, machineName: machine.name, runtime: "claude", result: "failed", exitCode: null, failureReason: "non_script_response", actorRole: "member" });
+
+  // A reason outside the shared pattern is an answer the server cannot read.
+  app.app.set("agentOrchestrator", fakeOrchestrator({ install: async () => ({ kind: "failed", exitCode: 1, reason: "<html>" }) }).orchestrator);
+  assert.deepEqual(await (await api.install(tokens.attacher, "qwen", { failureReason: true })).json(), { result: { kind: "error", code: "internal" } });
+});
+
+test("the output's tail is asked of the Computer only for a page that reads it, answered only to the person who attached the Computer and pressed Install, never audited", async ({ app }) => {
+  const { server, machine, tokens } = await seedComputer("rti-tail");
+  const api = routes(app.baseUrl, server.id, machine.id);
+  const TAIL = "npm error code E404\nnpm error 404 Not Found - GET https://registry.npmjs.org/@deepseek-ai%2fdsh";
+  const fake = fakeOrchestrator({ install: async () => ({ kind: "failed", exitCode: 1, reason: "installer_failed", outputTail: TAIL }) });
+  app.app.set("agentOrchestrator", fake.orchestrator);
+
+  const answer = await api.install(tokens.attacher, "claude", { failureReason: true, outputTail: true });
+  assert.deepEqual(await answer.json(), { result: { kind: "failed", exitCode: 1, reason: "installer_failed", outputTail: TAIL } });
+  // A page that does not read it is not given it, even from a Computer that sends it anyway.
+  assert.deepEqual(await (await api.install(tokens.attacher, "codex", { failureReason: true })).json(), { result: { kind: "failed", exitCode: 1, reason: "installer_failed" } });
+  assert.deepEqual(fake.outputTails, [true, false]);
+  // An owner or admin installing on a Computer someone else attached: the reason and steps, never the output (it stays with the machine's own person).
+  for (const token of [tokens.owner, tokens.admin]) {
+    assert.deepEqual(await (await api.install(token, "codex", { failureReason: true, outputTail: true })).json(), { result: { kind: "failed", exitCode: 1, reason: "installer_failed" } });
+  }
+  assert.deepEqual(fake.outputTails, [true, false, false, false]);
+
+  // Through respondAsync: only the person who pressed Install reads the operation.
+  const started = await api.install(tokens.attacher, "grok", { failureReason: true, outputTail: true, respondAsync: true });
+  assert.equal(started.status, 202);
+  const { operationId } = await started.json() as { operationId: string };
+  const operation = (token: string) => fetch(`${app.baseUrl}/api/servers/${server.id}/machine-operations/${operationId}`, { headers: { Authorization: `Bearer ${token}`, "X-Server-Id": server.id } });
+  let view: { state: string; status?: number; body?: unknown } = { state: "pending" };
+  for (let attempt = 0; attempt < 50 && view.state !== "done"; attempt += 1) {
+    view = await (await operation(tokens.attacher)).json() as typeof view;
+    if (view.state !== "done") await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.deepEqual(view, { state: "done", status: 200, body: { result: { kind: "failed", exitCode: 1, reason: "installer_failed", outputTail: TAIL } } });
+  for (const other of [tokens.owner, tokens.admin, tokens.bystander]) assert.equal((await operation(other)).status, 404);
+
+  const rows = await installRecords(server.id);
+  assert.equal(rows.length, 5);
+  assert.ok(!JSON.stringify(rows).includes("E404"), "the tail is never audited");
+
+  // A tail past the shared bound is an answer the server cannot read.
+  app.app.set("agentOrchestrator", fakeOrchestrator({ install: async () => ({ kind: "failed", exitCode: 1, outputTail: "x".repeat(2_049) }) }).orchestrator);
+  assert.deepEqual(await (await api.install(tokens.attacher, "qwen", { outputTail: true })).json(), { result: { kind: "error", code: "internal" } });
 });
 
 test("installs are rate limited per person and Computer; plan reads have their own, higher bound", async ({ app }) => {

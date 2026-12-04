@@ -20,6 +20,7 @@ import {
   getLegacyAttachmentFileSizeLimitBytes,
 } from "./attachmentUploadPolicy";
 import {
+  FILE_UPLOAD_APPSUMO_QUOTA_EXCEEDED_MESSAGE,
   FileUploadQuotaExceededError,
   getFileUploadQuotaSummary,
   reserveFileUploadQuotaForSession,
@@ -358,7 +359,7 @@ export class DurableAttachmentUploadSessionService implements AttachmentUploadSe
       );
     } catch (err) {
       if (err instanceof ChannelConversionInProgressError) return conversionBlocked("create");
-      if (err instanceof FileUploadQuotaExceededError) return forbidden("The monthly upload quota is exhausted.");
+      if (err instanceof FileUploadQuotaExceededError) return forbidden(err.summary.appsumo ? FILE_UPLOAD_APPSUMO_QUOTA_EXCEEDED_MESSAGE : "The monthly upload quota is exhausted.");
       if (isUniqueViolation(err)) {
         const raced = await this.findByRequest(context, input.clientRequestId);
         if (raced) return this.replayCreate(raced, normalizedInput);

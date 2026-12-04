@@ -580,13 +580,39 @@ export function realFormVisualState(runtimeId: string) {
     : null;
 }
 
+/**
+ * A case that captures one choice field's list open: the capture opens the
+ * field named by `field` (a field key of the form) the way a person does (a
+ * tap on it) and, with `query`, types that text into the list's search (web:
+ * the combobox's input; mobile: the search row of the list's sheet). Without
+ * `query` the list is shown unfiltered.
+ */
+export type RuntimeFormVisualPicker = {
+  field: string;
+  query?: string;
+};
+
 export type RuntimeFormVisualCase = {
   caseId: string;
   runtimeId: string;
   form: string;
   sources: Record<string, string>;
   state?: string;
+  picker?: RuntimeFormVisualPicker;
 };
+
+/**
+ * Cases that capture a real create form with one choice field's list open
+ * (`picker`): the form at its initial values (no `state`), its list open and,
+ * with a query, filtered as web and mobile filter it (name, id, group and
+ * description; every term must match). Ids are not under
+ * `components.runtime-form.create.`: a case id may not prefix another, and
+ * these are one screen (an open list is not grown to full length).
+ */
+export const REAL_FORM_PICKER_CASES: ReadonlyArray<{ caseId: string; runtimeId: string; picker: RuntimeFormVisualPicker }> = [
+  { caseId: "components.runtime-form.picker.builtin.provider-open", runtimeId: "builtin", picker: { field: "providerId" } },
+  { caseId: "components.runtime-form.picker.builtin.provider-search", runtimeId: "builtin", picker: { field: "providerId", query: "qwen" } },
+];
 
 export const RUNTIME_FORM_VISUAL_CASES_FILE = "visual-cases.v3.json";
 
@@ -597,8 +623,8 @@ const RETIRED_FORMS = new Set(["builtin.form.saved-connections.v3.json"]);
  * The visual cases: the kitchen sink pages, then every server-produced v3 create
  * form (`<runtime>.form.v3.json`) with its option sources
  * (`<runtime>.option-source.<source-id>.v3.json`, from
- * packages/server/src/services/runtimeFormV3Fixtures.test.ts). Throws when a
- * form names a source with no fixture.
+ * packages/server/src/services/runtimeFormV3Fixtures.test.ts), then the
+ * REAL_FORM_PICKER_CASES. Throws when a form names a source with no fixture.
  */
 export function buildRuntimeFormVisualCases(
   fixtureNames: readonly string[],
@@ -630,6 +656,11 @@ export function buildRuntimeFormVisualCases(
       sources,
       ...(REAL_FORM_VISUAL_VALUES[form.runtimeId] ? { state: realFormVisualStateFile(form.runtimeId) } : {}),
     });
+  }
+  for (const { caseId, runtimeId, picker } of REAL_FORM_PICKER_CASES) {
+    const base = cases.find((entry) => entry.caseId === `components.runtime-form.create.${runtimeId}`);
+    if (!base) throw new Error(`${caseId}: no v3 create form for runtime "${runtimeId}"`);
+    cases.push({ caseId, runtimeId, form: base.form, sources: base.sources, picker });
   }
   return cases;
 }

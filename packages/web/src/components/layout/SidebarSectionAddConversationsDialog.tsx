@@ -1,4 +1,4 @@
-import { Button, Checkbox, InputGroup, InputGroupAddon, InputGroupInput, ScrollArea } from "@botiverse/raft-ui";
+import { Button, Checkbox, InputGroup, InputGroupAddon, InputGroupInput, ScrollArea, Text } from "@botiverse/raft-ui";
 import { Search, User } from "lucide-react";
 import { ChannelIcon } from "../channel/channelKindIcon";
 import { useCallback, useId, useMemo, useState } from "react";
@@ -151,7 +151,6 @@ export default function SidebarSectionAddConversationsDialog({
     <DialogCard
       title={formatMessage({ id: "layout.sidebar.addToSectionTitle" }, { name: sectionName })}
       titleId={titleId}
-      description={formatMessage({ id: "layout.sidebar.addToSectionStep" })}
       onClose={onClose}
       closeOnBackdrop
       maxWidthClass="max-w-[448px]"
@@ -165,6 +164,8 @@ export default function SidebarSectionAddConversationsDialog({
         className="flex flex-col gap-4"
         data-testid="sidebar-section-add-conversations"
       >
+        {/* Where the reader is in the two steps: data, not helper text. */}
+        <Text.Sans size="small" variant="note" className="-mt-2">{formatMessage({ id: "layout.sidebar.addToSectionStep" })}</Text.Sans>
         <SectionConversationPicker candidates={candidates} selected={selected} onToggle={toggle} autoFocus />
         <DialogCardFooter>
           <Button size="lg" variant="ghost" type="button" onClick={onClose} data-testid="sidebar-section-add-skip">

@@ -1,7 +1,7 @@
 import { useCallback } from "react";
 import { useIntl } from "react-intl";
 import { Monitor, RefreshCw } from "lucide-react";
-import { Button, PanelScrollViewport } from "@botiverse/raft-ui";
+import { Button, PanelScrollViewport, helperText } from "@botiverse/raft-ui";
 import { useServerPermissions } from "../../hooks/useServerPermissions";
 import { useComputersRackView } from "../../store/computersRackViewPreference";
 import { useMachineStore } from "../../store/machineStore";
@@ -14,6 +14,7 @@ import { ComputersAttentionSummary } from "./ComputersAttentionSummary";
 import { useThisDeviceListEntry } from "../../components/machine/localComputer/useThisDeviceListEntry";
 import { useOpenAddComputer } from "../../components/machine/localComputer/useOpenAddComputer";
 import { useRememberComputersRack } from "./computersRackRemembered";
+import { usePagePerformance } from "../../observability/usePagePerformance";
 
 /**
  * Desktop Computers overview: the Computers page, a full page beside the
@@ -32,6 +33,12 @@ export function ComputersRackOverview() {
   // On Raft Desktop the This device row shows even with no computers yet.
   const thisDeviceEntry = useThisDeviceListEntry();
   const loadedEmpty = !machinesLoading && machineLoadStatus === "loaded" && machineCount === 0 && thisDeviceEntry?.kind !== "unattached";
+  const computersPageState = !machinesLoading && machineLoadStatus === "error" && machineCount === 0
+    ? "error"
+    : (!machinesLoading && machineLoadStatus === "loaded") || machineCount > 0
+      ? "data"
+      : "pending";
+  usePagePerformance("computers", computersPageState);
   // An emptied server draws no placeholders next time (the list, which remembers its rows, is not mounted).
   useRememberComputersRack("rows", loadedEmpty ? 0 : null);
   const retryLoadMachines = useCallback(() => {
@@ -60,7 +67,7 @@ export function ComputersRackOverview() {
             className="flex flex-col items-center justify-center py-16"
             icon={<Monitor size={36} />}
             title={formatMessage({ id: "machine.mobile.loadErrorTitle" })}
-            description={formatMessage({ id: "machine.mobile.loadErrorDescription" })}
+            description={helperText(formatMessage({ id: "machine.mobile.loadErrorDescription" }), { why: "recovery", about: "computers" })}
             action={(
               <Button size="md" variant="outline" onClick={retryLoadMachines} data-testid="computers-rack-retry">
                 <RefreshCw size={16} />
@@ -73,7 +80,6 @@ export function ComputersRackOverview() {
             className="flex flex-col items-center justify-center py-16"
             icon={<Monitor size={36} />}
             title={formatMessage({ id: "emptyState.noComputersTitle" })}
-            description={formatMessage({ id: "machine.mobile.emptyDescription" })}
           />
         ) : (
           <ComputersRackList variant="desktop" view={view} />

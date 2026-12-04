@@ -1,15 +1,24 @@
+import { knownAppNotificationGroups } from "@botiverse/raft-shared";
 import { and, eq } from "drizzle-orm";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import {
+  oauthAppLinkPreviews,
   oauthAppPermissionRevisions,
   oauthAppWebhookConfigs,
   oauthClientInstalls,
   oauthClients,
 } from "../db/schema";
-import { computeEffectiveAppOutboundAuthority } from "./appOutboundPermissionService";
+import { accountModeServerInfoInScope, computeEffectiveAppOutboundAuthority } from "./appOutboundPermissionService";
 import { oauthClientIsUserManagedPredicate } from "./oauthClientManagementPolicy";
 import { getTextRevisions, promptTextConsentEnabled } from "./appPromptTextService";
-import { currentAppPermissionSet, hasUnapprovedAppPermissions, type AppPermissionSet } from "./appPermissionExpectation";
+import {
+  approveUpdateActionEndpoint,
+  currentAppPermissionSet,
+  hasUnapprovedAppPermissions,
+  type ApproveUpdateActionEndpoint,
+  type AppPermissionSet,
+} from "./appPermissionExpectation";
+import { approvedOfficialAppClientIds } from "./officialAppAutoInstallService";
 
 export type AppPermissionUpdateInstallRow = {
   installationId: string;
@@ -18,7 +27,12 @@ export type AppPermissionUpdateInstallRow = {
   requested: AppPermissionSet;
   /** What this Server's installation holds. */
   approved: AppPermissionSet;
-  /** The App asks for a scope or group this installation has not approved. */
+  /** The App's card-button endpoint against this installation's allow (RFC 076 §17). */
+  actionEndpoint: ApproveUpdateActionEndpoint;
+  /**
+   * The App asks for a scope or group this installation has not approved, or
+   * changed the action endpoint this installation allowed (`endpoint_changed`).
+   */
   approvalRequired: boolean;
 };
 
@@ -28,7 +42,8 @@ export type AppPermissionUpdateInstallRow = {
  * user-managed third-party App, the Server's own installation of its own App
  * included. The notice count, the Settings list flag and the installation
  * detail all read this one function, so whatever the notice counts, Settings
- * lists with a Review button, and its Approve update records `requested`.
+ * lists with a Review button, and its Approve update records `requested`
+ * (and re-allows a changed action endpoint).
  */
 export async function appPermissionUpdateInstallRows(
   serverId: string,
@@ -41,8 +56,12 @@ export async function appPermissionUpdateInstallRows(
     requestedGroups: oauthClients.outboundCurrentGroups,
     approvedScopes: oauthClientInstalls.approvedScopes,
     approvedGroups: oauthClientInstalls.approvedGroups,
+    allowedActionEndpoint: oauthClientInstalls.allowedActionEndpoint,
+    liveActionEndpoint: oauthAppLinkPreviews.actionEndpoint,
+    pendingActionEndpoint: oauthAppLinkPreviews.pendingActionEndpoint,
   }).from(oauthClientInstalls)
     .innerJoin(oauthClients, eq(oauthClients.id, oauthClientInstalls.clientId))
+    .leftJoin(oauthAppLinkPreviews, eq(oauthAppLinkPreviews.clientId, oauthClientInstalls.clientId))
     .where(and(
       eq(oauthClientInstalls.serverId, serverId),
       options.clientId === undefined ? undefined : eq(oauthClientInstalls.clientId, options.clientId),
@@ -51,15 +70,28 @@ export async function appPermissionUpdateInstallRows(
       eq(oauthClients.appType, "third_party_global"),
       oauthClientIsUserManagedPredicate(),
     ));
+  // An approved official App's buttons are §4's, never an allow here.
+  const official = await approvedOfficialAppClientIds(
+    rows.filter((row) => row.liveActionEndpoint !== null).map((row) => row.clientId),
+    options.db ?? getDb(),
+  );
   return rows.map((row) => {
     const requested = currentAppPermissionSet({ allowedScopes: row.allowedScopes, outboundCurrentGroups: row.requestedGroups });
-    const approved = { scopes: [...row.approvedScopes], groups: [...row.approvedGroups] };
+    // A stored group name that is no group any more is ignored on both sides (knownAppNotificationGroups).
+    const approved = { scopes: [...row.approvedScopes], groups: knownAppNotificationGroups(row.approvedGroups) };
+    const actionEndpoint = approveUpdateActionEndpoint({
+      live: row.liveActionEndpoint,
+      pending: row.pendingActionEndpoint,
+      allowed: row.allowedActionEndpoint,
+      allowApplies: !official.has(row.clientId),
+    });
     return {
       installationId: row.installationId,
       clientId: row.clientId,
       requested,
       approved,
-      approvalRequired: hasUnapprovedAppPermissions(requested, approved),
+      actionEndpoint,
+      approvalRequired: hasUnapprovedAppPermissions(requested, approved) || actionEndpoint.state === "endpoint_changed",
     };
   });
 }
@@ -124,14 +156,17 @@ export async function getAppNotificationDeveloperState(input: {
       )).limit(1).then((rows) => rows[0] ?? null),
     ]);
 
+    // A stored group name that is no group any more is left out (knownAppNotificationGroups).
     return {
       requestRevision: client.requestRevision,
       currentRevisionId: client.currentRevisionId,
-      currentGroups: client.currentGroups,
+      currentGroups: knownAppNotificationGroups(client.currentGroups),
       currentEvents: client.currentEvents,
-      pendingRevision,
+      pendingRevision: pendingRevision ? { ...pendingRevision, groups: knownAppNotificationGroups(pendingRevision.groups) } : null,
       webhook,
-      sourceInstallation: sourceInstallation ? { ...sourceInstallation, enabled: client.enabled } : null,
+      sourceInstallation: sourceInstallation
+        ? { ...sourceInstallation, approvedGroups: knownAppNotificationGroups(sourceInstallation.approvedGroups), enabled: client.enabled }
+        : null,
     };
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
 }
@@ -155,8 +190,14 @@ export async function getAppNotificationInstallationState(input: {
     approvedScopes: oauthClientInstalls.approvedScopes,
     confirmedTextRevisionId: oauthClientInstalls.confirmedTextRevisionId,
     currentTextRevisionId: oauthClients.textCurrentRevisionId,
+    loginMode: oauthClients.loginMode,
+    appType: oauthClients.appType,
+    clientServerId: oauthClients.serverId,
+    allowedActionEndpoint: oauthClientInstalls.allowedActionEndpoint,
+    liveActionEndpoint: oauthAppLinkPreviews.actionEndpoint,
   }).from(oauthClientInstalls)
     .innerJoin(oauthClients, eq(oauthClients.id, oauthClientInstalls.clientId))
+    .leftJoin(oauthAppLinkPreviews, eq(oauthAppLinkPreviews.clientId, oauthClientInstalls.clientId))
     .where(and(
       eq(oauthClientInstalls.serverId, input.serverId),
       eq(oauthClientInstalls.clientId, input.clientId),
@@ -166,7 +207,7 @@ export async function getAppNotificationInstallationState(input: {
     .limit(1);
   if (!row) return null;
 
-  const { allowedScopes, confirmedTextRevisionId, currentTextRevisionId, ...rest } = row;
+  const { allowedScopes, confirmedTextRevisionId, currentTextRevisionId, loginMode, appType, clientServerId, allowedActionEndpoint, liveActionEndpoint, ...rest } = row;
   // Whether this installation awaits Approve update: the same rule and row
   // set as the notice count. A row outside it (a server-local App's source
   // installation, a disabled App) has nothing to approve.
@@ -184,6 +225,9 @@ export async function getAppNotificationInstallationState(input: {
   const newScopes = requestedScopes.filter((scope) => !row.approvedScopes.includes(scope));
   return {
     ...rest,
+    // A stored group name that is no group any more is left out (knownAppNotificationGroups).
+    requestedGroups: knownAppNotificationGroups(row.requestedGroups),
+    approvedGroups: knownAppNotificationGroups(row.approvedGroups),
     requestedScopes,
     newScopes,
     effective: computeEffectiveAppOutboundAuthority({
@@ -191,8 +235,11 @@ export async function getAppNotificationInstallationState(input: {
       currentEvents: row.requestedEvents,
       approvedGroups: row.approvedGroups,
       subscribedEvents: row.subscribedEvents,
+      serverInfoWithoutServer: accountModeServerInfoInScope({ loginMode, appType, serverId: clientServerId }, input.serverId),
     }),
     approvalRequired: update?.approvalRequired ?? false,
+    actionEndpoint: update?.actionEndpoint
+      ?? { current: liveActionEndpoint, allowed: allowedActionEndpoint, state: "not_applicable" as const } satisfies ApproveUpdateActionEndpoint,
     promptText: {
       confirmed: confirmedText,
       current: currentText,

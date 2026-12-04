@@ -22,7 +22,7 @@ Object.defineProperty(globalThis, "sessionStorage", { value: new MemoryStorage()
 
 const { useInboxStore, requestInboxBackgroundRefresh, cancelInboxBackgroundRefresh, INBOX_BACKGROUND_REFRESH_INTERVAL_MS } = await import("../src/store/inboxStore");
 const { resetInPlaceDriftForTests } = await import("../src/store/inboxInPlaceUnread");
-const { ROW_REREAD_DELAY_MS, resetInboxRowPositionForTests } = await import("../src/store/inboxRowPosition");
+const { ROW_REREAD_DELAY_MS, inboxRowRereadsForTests, resetInboxRowPositionForTests } = await import("../src/store/inboxRowPosition");
 const { threadReplyMayListUnfollowed, resetUnfollowedThreadReplyForTests } = await import("../src/store/inboxUnfollowedThreadReply");
 const { triggerServerReset } = await import("../src/store/serverResetRegistry");
 const { useServerStore } = await import("../src/store/serverStore");
@@ -248,25 +248,108 @@ const keeps: Array<[string, () => void, Partial<Message>?]> = [
   ["a joint parent", () => reset(), { conversationContext: { channelType: "thread", parentMessageId: "parent-1", parentChannelId: "channel-244", parentChannelType: "joint" } }],
   ["All with more pages (an unfollowed-overlay row may be past the window)", () => reset({ inbox: { hasMore: true } })],
   ["unfollowed in this session (an overlay row)", () => { reset(); useThreadStore.setState({ followOverrides: { "parent-1": false } }); }],
-  ["follow state unknown (no served followed)", () => reset({ summaries: summary(null) })],
-  ["follow state unknown (no summary)", () => reset({ summaries: {} })],
   ["the list not settled (a read in flight)", () => reset({ inbox: { loading: true } })],
   ["the saved page", () => reset({ inbox: { savedWindow: true } })],
   ["flag off", () => reset({ flagOn: false })],
   ["the flag on for another server only", () => { reset({ flagOn: false }); setServerFeatureFlagForTests("server-other", INBOX_ROW_POSITION_FLAG_KEY, true); }],
 ];
 
+/** #triage:#618: where the list is settled and the flag on, the row the reply may list is asked for alone (inboxUnlistedRow.ts). */
+const LIST_KEPT = new Set(["a joint parent", "the list not settled (a read in flight)", "the saved page", "flag off", "the flag on for another server only"]);
+
 for (const [name, setUp, overrides] of keeps) {
-  test(`keeps the list re-read (not_listed): ${name}`, async () => {
+  test(`${LIST_KEPT.has(name) ? "keeps the list re-read" : "asks for the thread's row alone"} (not_listed): ${name}`, async () => {
     setUp();
     try {
       threadUpdated(reply(overrides));
       await vi.advanceTimersByTimeAsync(0);
       assert.equal(skips().length, 0, "not skipped");
-      if (name !== "the list not settled (a read in flight)") assert.deepEqual(listReads(), notListed);
+      if (!LIST_KEPT.has(name)) {
+        assert.deepEqual(listReads(), [], "no list re-read");
+        assert.deepEqual(inboxRowRereadsForTests().pending, ["thread-244"]);
+      } else if (name !== "the list not settled (a read in flight)") assert.deepEqual(listReads(), notListed);
     } finally { restore(); }
   });
 }
+
+const rowReads = () => reads.filter((read) => read.ids !== null);
+const asked = () => traces.filter((trace) => trace.event === "activity:follow_unknown_row_asked");
+
+for (const [name, summaries] of [["no served followed", summary(null)], ["no summary", {}]] as const) {
+  test(`follow state unknown (${name}): asks for the thread's row, not the list; an empty answer reads nothing more`, async () => {
+    reset({ summaries });
+    try {
+      threadUpdated(reply());
+      await settle();
+      assert.deepEqual(listReads(), [], "no list read");
+      assert.deepEqual(rowReads(), [{ ids: "thread-244", reason: "position_reread", trigger: "row_follow_unknown", refused: undefined }]);
+      assert.equal(asked().length, 1, "the ask is counted");
+      assert.equal(skips().length, 0, "not a skip");
+      assert.equal(threadRows().length, 0, "nothing inserted");
+    } finally { restore(); }
+  });
+}
+
+test("follow state unknown: an answer with the thread's row inserts it, no list read (#triage:#618)", async () => {
+  reset({ summaries: {} });
+  served = [servedThread(), otherRow()];
+  try {
+    threadUpdated(reply());
+    await settle();
+    assert.deepEqual(rowReads().map((read) => read.trigger), ["row_follow_unknown"]);
+    assert.deepEqual(listReads(), []);
+    assert.equal(threadRows().length, 1, "the row answer's row is inserted");
+    assert.equal(useInboxStore.getState().items[0]!.kind, "thread", "at the top (newest)");
+    assert.equal(useInboxStore.getState().totalUnreadCount, 2, "its served unread is counted");
+  } finally { restore(); }
+});
+
+test("follow state unknown under the Unread filter: re-reads the list as before (the row read answers for All)", async () => {
+  reset({ summaries: {}, inbox: { filter: "unread" } });
+  try {
+    threadUpdated(reply());
+    await vi.advanceTimersByTimeAsync(0);
+    assert.deepEqual(listReads()[0], notListed[0]);
+    assert.equal(asked().length, 0);
+    await settle();
+    assert.deepEqual(rowReads(), []);
+  } finally { restore(); }
+});
+
+test("follow state unknown: replies in several threads go in one row read", async () => {
+  reset({ summaries: {} });
+  try {
+    threadUpdated(reply());
+    threadUpdated(reply({ id: "reply-9", channelId: "thread-245", conversationContext: { channelType: "thread", parentMessageId: "parent-2", parentChannelId: "channel-244", parentChannelType: "channel" } }), { parentMessageId: "parent-2", threadChannelId: "thread-245" });
+    await settle();
+    assert.deepEqual(listReads(), []);
+    assert.deepEqual(rowReads().map((read) => read.ids), ["thread-244,thread-245"]);
+  } finally { restore(); }
+});
+
+test("follow state unknown, followed after all: the row answer inserts the row, the followed list re-reads nothing more", async () => {
+  reset({ summaries: {} });
+  served = [servedThread(), otherRow()];
+  followedServed = [followedEntry()];
+  try {
+    threadUpdated(reply());
+    await settle();
+    await settle();
+    assert.equal(followedReads, 1);
+    assert.equal(listReads().length, 0, "no list read");
+    assert.equal(threadRows().length, 1);
+  } finally { restore(); }
+});
+
+test("follow state unknown, a reply that mentions me: asks for the row too (the server lists it if it is mine)", async () => {
+  reset({ summaries: {} });
+  try {
+    threadUpdated(reply({ mentions: [{ type: "user", id: ME, name: "me" }] as Message["mentions"] }));
+    await settle();
+    assert.deepEqual(listReads(), []);
+    assert.deepEqual(rowReads().map((read) => read.trigger), ["row_follow_unknown"]);
+  } finally { restore(); }
+});
 
 test("a followed thread: unchanged, #15286 inserts its row with no read", async () => {
   reset({ followed: [followedEntry()], summaries: summary(true) });
@@ -279,12 +362,13 @@ test("a followed thread: unchanged, #15286 inserts its row with no read", async 
   } finally { restore(); }
 });
 
-test("a followed thread #15286 cannot insert: unchanged, it re-reads", async () => {
+test("a followed thread #15286 cannot insert from the frame: its row is asked for alone (#triage:#618)", async () => {
   reset({ followed: [followedEntry({ latestActivitySeq: null })], summaries: summary(true) });
   try {
     threadUpdated(reply());
     await vi.advanceTimersByTimeAsync(0);
-    assert.deepEqual(listReads(), notListed);
+    assert.deepEqual(listReads(), []);
+    assert.deepEqual(inboxRowRereadsForTests().pending, ["thread-244"]);
     assert.equal(skips().length, 0);
   } finally { restore(); }
 });
@@ -337,7 +421,9 @@ test("threadReplyMayListUnfollowed (pure)", () => {
   assert.equal(threadReplyMayListUnfollowed({ ...base, follow: "unfollowed_here" }), "overlay");
   assert.equal(threadReplyMayListUnfollowed({ ...base, follow: "unfollowed_here", filter: "unread" }), null, "no overlay off All");
   assert.equal(threadReplyMayListUnfollowed({ ...base, listComplete: false, filter: "mentions" }), null);
-  for (const parentChannelType of ["private", "dm"]) {
-    assert.equal(threadReplyMayListUnfollowed({ ...base, reply: reply({ conversationContext: { channelType: "thread", parentMessageId: "parent-1", parentChannelId: "channel-244", parentChannelType } } as Partial<Message>) }), null, parentChannelType);
-  }
+  const underParent = (parentChannelType: string) => reply({ conversationContext: { channelType: "thread", parentMessageId: "parent-1", parentChannelId: "channel-244", parentChannelType } } as Partial<Message>);
+  assert.equal(threadReplyMayListUnfollowed({ ...base, reply: underParent("private") }), null, "private");
+  // A DM's people follow its threads on another's reply unless they unfollowed, which not_followed does not tell apart.
+  assert.equal(threadReplyMayListUnfollowed({ ...base, reply: underParent("dm") }), "dm_participant");
+  assert.equal(threadReplyMayListUnfollowed({ ...base, reply: underParent("dm"), follow: "unfollowed_here", filter: "unread" }), null, "an Unfollow here stays unfollowed");
 });

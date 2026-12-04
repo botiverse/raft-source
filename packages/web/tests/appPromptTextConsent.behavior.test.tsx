@@ -17,7 +17,7 @@ import { openOwnAppEditor } from "./helpers/appsYours";
 import { TestIntlProvider } from "./helpers/intl";
 import api from "../src/api/client";
 import { ActionCard } from "../src/components/actions/ActionCard";
-import { SettingsPanel } from "../src/components/settings/SettingsPanel";
+import { IntegrationsSection } from "../src/features/apps/IntegrationsSection";
 import HumanLoginSetupPage from "../src/pages/HumanLoginSetupPage";
 import IntegrationInvitePage from "../src/pages/IntegrationInvitePage";
 import { useAuthStore } from "../src/store/authStore";
@@ -34,6 +34,8 @@ import type { Server } from "../src/store/serverStore";
 import { forgetMarketplaceRecords } from "../src/lib/marketplaceRecords";
 import { boundAppName, installCardRecord } from "./helpers/installCardRecord";
 import { serveMarketplaceListingsFromAppRecords } from "./helpers/marketplaceListings";
+import { openAppUpdateReview } from "./helpers/appUpdateReview";
+import { answeringLookupBatches } from "./helpers/clientLookupBatches";
 
 // The Marketplace tab reads pages of listings; these tests answer the App records.
 serveMarketplaceListingsFromAppRecords();
@@ -132,7 +134,7 @@ function renderSettings() {
   return render(
     <TestIntlProvider>
       <MemoryRouter>
-        <SettingsPanel tab="integrations" />
+        <IntegrationsSection />
       </MemoryRouter>
     </TestIntlProvider>,
   );
@@ -414,6 +416,7 @@ function installationState(overrides: Record<string, unknown> = {}) {
     requested_groups: ["server"],
     requested_events: [],
     requested_scopes: ["openid", "profile"],
+    approved_scopes: ["openid", "profile"],
     approved_groups: ["server"],
     subscribed_events: [],
     effective_groups: ["server"],
@@ -442,7 +445,7 @@ async function openInstalledDetail() {
   return installedTab;
 }
 
-test("installed app: marked Needs confirmation; Approve Update shows old/new text and confirms the new revision", async () => {
+test("installed app: marked Needs confirmation; its update's review shows the text word by word and Approve Update confirms the new revision", async () => {
   setConsent(true);
   let state = installationState();
   let confirmed = false;
@@ -474,22 +477,27 @@ test("installed app: marked Needs confirmation; Approve Update shows old/new tex
   assert.deepEqual(getUrls.filter((url) => url.includes("/install/app-notifications")), []);
   fireEvent.click(within(installedTab).getByRole("button", { name: "Review Orbital Notes" }));
 
-  const banner = await screen.findByTestId("app-prompt-text-confirmation-required");
-  assert.ok(within(banner).getByText(
-    "This app changed the text it adds to agent prompts. Until an admin confirms it, agents keep using the last confirmed version. Confirmed text reaches each agent the next time it starts.",
-  ));
-  assert.ok(within(banner).getByText("Agents use now"));
-  assert.ok(within(banner).getByText("After you confirm"));
-  assert.match(linesIn(banner, "app-prompt-text-before"), /Use it when: When someone asks for launch notes\./u);
-  assert.match(linesIn(banner, "app-prompt-text-after"), /Use it when: When launch notes are needed\./u);
-  // Permissions didn't change, so there's no permission banner.
-  assert.ok(screen.queryByTestId("app-notifications-approval-required") === null);
+  const banner = await screen.findByTestId("app-update-pending");
+  assert.equal(banner.getAttribute("data-app-update-kinds"), "text");
+  const review = await openAppUpdateReview();
+  const text = within(review).getByTestId("app-update-review-text");
+  assert.ok(within(text).getByText("Agents get the approved text the next time they start."));
+  const whenToUse = text.querySelector('[data-app-update-text-field="whenToUse"]') as HTMLElement;
+  assert.equal(whenToUse.getAttribute("data-app-update-change"), "changed");
+  assert.match([...whenToUse.querySelectorAll("del")].map((node) => node.textContent).join(""), /someone/u);
+  assert.match([...whenToUse.querySelectorAll("ins")].map((node) => node.textContent).join(""), /needed/u);
+  assert.equal(text.querySelector('[data-app-update-text-field="name"]')?.getAttribute("data-app-update-change"), "unchanged");
+  // Permissions didn't change, so there are no permission sections.
+  assert.ok(within(review).queryByTestId("app-update-review-scopes") === null);
+  assert.ok(within(review).queryByTestId("app-update-review-groups") === null);
 
-  fireEvent.click(within(banner).getByRole("button", { name: "Approve update" }));
-  await waitFor(() => assert.ok(screen.queryByTestId("app-prompt-text-confirmation-required") === null));
+  fireEvent.click(within(review).getByRole("button", { name: "Approve update" }));
+  await waitFor(() => assert.ok(screen.queryByTestId("app-update-review") === null));
   assert.deepEqual(putBodies, [{ expected_scopes: ["openid", "profile"], expected_groups: ["server"], expected_text_revision_id: "rev-2" }]);
-  // Confirmed: the detail shows the text agents now use, and the list drops its mark.
-  assert.ok(await screen.findByTestId("app-prompt-text-confirmed"));
+  // Confirmed: nothing waits on an admin any more, so the review leaves the detail (App detail v6 shows agent text
+  // only while adding the App and in an update's review, never on an installed App's details), and the list drops its mark.
+  await waitFor(() => assert.ok(screen.queryByTestId("installed-app-notifications") === null));
+  assert.ok(screen.queryByTestId("app-prompt-text-confirmed") === null);
   await waitFor(() => assert.ok(within(installedTab).queryByTestId("app-card-status") === null));
 });
 
@@ -508,12 +516,13 @@ test("installed app with a permission update too: one Approve Update covers both
 
   renderSettings();
   await openInstalledDetail();
-  const banner = await screen.findByTestId("app-notifications-approval-required");
-  assert.ok(within(banner).getByText("Approve Update also confirms this text."));
-  assert.ok(within(banner).getByTestId("app-prompt-text-comparison"));
-  assert.ok(screen.queryByTestId("app-prompt-text-confirmation-required") === null);
+  assert.equal((await screen.findByTestId("app-update-pending")).getAttribute("data-app-update-kinds"), "groups text");
+  const review = await openAppUpdateReview();
+  // One review, one Approve update: the groups and the text.
+  assert.ok(within(review).getByTestId("app-update-review-groups"));
+  assert.ok(within(review).getByTestId("app-update-review-text"));
 
-  fireEvent.click(within(banner).getByRole("button", { name: "Approve update" }));
+  fireEvent.click(within(review).getByRole("button", { name: "Approve update" }));
   // The installed-app modal and the page both show Connected Apps errors.
   assert.ok((await screen.findAllByText("The text this app adds to agent prompts just changed. Review the current text, then try again.")).length > 0);
   assert.deepEqual(putBodies, [{ expected_scopes: ["openid", "profile"], expected_groups: ["agent", "server"], expected_text_revision_id: "rev-2" }]);
@@ -540,9 +549,9 @@ test("installed app with only a permission update: Approve Update still binds th
 
   renderSettings();
   await openInstalledDetail();
-  const banner = await screen.findByTestId("app-notifications-approval-required");
-  assert.ok(within(banner).queryByTestId("app-prompt-text-comparison") === null);
-  fireEvent.click(within(banner).getByRole("button", { name: "Approve update" }));
+  const review = await openAppUpdateReview();
+  assert.ok(within(review).queryByTestId("app-update-review-text") === null);
+  fireEvent.click(within(review).getByRole("button", { name: "Approve update" }));
   await waitFor(() => assert.equal(putBodies.length, 1));
   assert.deepEqual(putBodies[0], { expected_scopes: ["openid", "profile"], expected_groups: ["agent", "server"], expected_text_revision_id: "rev-2" });
 });
@@ -562,11 +571,11 @@ test("installed app, flag off: no mark, no text, and Approve Update sends only t
 
   renderSettings();
   const installedTab = await openInstalledDetail();
-  const banner = await screen.findByTestId("app-notifications-approval-required");
+  const review = await openAppUpdateReview();
   assert.ok(within(installedTab).queryByTestId("app-card-status") === null);
-  assert.ok(within(banner).queryByTestId("app-prompt-text-comparison") === null);
+  assert.ok(within(review).queryByTestId("app-update-review-text") === null);
   assert.ok(screen.queryByTestId("app-prompt-text-confirmed") === null);
-  fireEvent.click(within(banner).getByRole("button", { name: "Approve update" }));
+  fireEvent.click(within(review).getByRole("button", { name: "Approve update" }));
   await waitFor(() => assert.equal(putBodies.length, 1));
   assert.deepEqual(putBodies[0], { expected_scopes: ["openid", "profile"], expected_groups: ["agent", "server"] });
 });
@@ -629,9 +638,9 @@ function developerRoutes(promptText: () => unknown) {
   };
 }
 
+/** The editor of the App built here: installed here, its detail's Profile tab (D22), where its text is. */
 async function openEditor() {
-  await openOwnAppEditor();
-  return screen.findByTestId("connected-app-editor");
+  return openOwnAppEditor(undefined, "profile");
 }
 
 function mockShareLink404() {
@@ -667,11 +676,12 @@ test("self-built app: an agent's text edit is marked and confirmed with Confirm 
   renderSettings();
   fireEvent.click(await screen.findByTestId("connected-apps-tab-yours"));
   const installedTab = await screen.findByTestId("connected-apps-yours-tab");
-  // The card says an update waits; its Review opens the editor, where an
-  // App built here confirms its own text.
+  // The card says an update waits; its Review opens the App's detail on its
+  // Profile tab (its editor's Profile, D22), where an App built here confirms its own text.
   assert.equal((await within(installedTab).findByTestId("app-card-status")).textContent, "Update needs your approval");
   fireEvent.click(within(installedTab).getByRole("button", { name: "Review Own Reports" }));
-  const editor = await screen.findByTestId("connected-app-editor");
+  const editor = await screen.findByTestId("connected-app-own-tab-body");
+  assert.equal(editor.getAttribute("data-tab"), "profile");
   const panel = await within(editor).findByTestId("app-prompt-text-self-built-confirm");
   assert.ok(within(panel).getByText(
     "An agent changed the text this app adds to agent prompts. Until an admin confirms it, agents keep using the last confirmed version. Confirmed text reaches each agent the next time it starts.",
@@ -687,7 +697,7 @@ test("self-built app: an agent's text edit is marked and confirmed with Confirm 
     { url: "/integrations/clients/own-client/prompt-text/confirm", body: { expected_revision_id: "rev-5" } },
     { url: "/integrations/clients/own-client/prompt-text/confirm", body: { expected_revision_id: "rev-6" } },
   ]);
-  fireEvent.click(screen.getByRole("button", { name: "Close app form" }));
+  fireEvent.click(screen.getByRole("button", { name: "Close installed app details" }));
   fireEvent.click(screen.getByTestId("connected-apps-tab-yours"));
   const installedAgain = await screen.findByTestId("connected-apps-yours-tab");
   assert.ok(within(installedAgain).getByText("Own Reports"));
@@ -841,7 +851,7 @@ test("Login with Raft install: shows the text for the target Server and confirms
   resetStores(adminServer);
   setConsent(true, adminServer.id);
   window.history.pushState({}, "", "/login-with-raft/setup?client_id=orbital-notes&return_to=https%3A%2F%2Forbital.example.com%2Freturn");
-  api.get = (async (url: string, config?: { params?: { server_id?: string } }) => {
+  api.get = answeringLookupBatches((async (url: string, config?: { params?: { server_id?: string } }) => {
     if (url !== "/oauth/clients/lookup") throw new Error(`unexpected GET ${url}`);
     return {
       data: {
@@ -861,7 +871,7 @@ test("Login with Raft install: shows the text for the target Server and confirms
         promptTextRevisionId: "rev-1",
       },
     };
-  }) as typeof api.get;
+  }) as typeof api.get);
   const installBodies: unknown[] = [];
   api.post = (async (url: string, body?: unknown) => {
     if (url !== "/integrations/marketplace/app-1/install") throw new Error(`unexpected POST ${url}`);
@@ -951,10 +961,10 @@ test("invite-link install: shows the text and confirms it; a 409 shows the new t
   assert.match(linesIn(section, "app-prompt-text"), /Use it when: When someone asks for launch notes\./u);
   assert.ok(within(page).getByTestId("app-permission-set"));
 
-  fireEvent.click(within(page).getByRole("button", { name: "Install app" }));
+  fireEvent.click(within(page).getByRole("button", { name: "Add Orbital Notes" }));
   assert.ok(await within(page).findByText("The text this app adds to agent prompts just changed. Review the current text, then try again."));
   assert.match(linesIn(page, "app-prompt-text"), /Use it when: When launch notes are needed\./u);
-  fireEvent.click(within(page).getByRole("button", { name: "Install app" }));
+  fireEvent.click(within(page).getByRole("button", { name: "Add Orbital Notes" }));
   await waitFor(() => assert.equal(installBodies.length, 2));
   assert.deepEqual(installBodies, [
     { serverId: ownerServer.id, expected_scopes: effectiveAllowedOAuthScopes(["openid", "profile"]), expected_groups: [], expected_text_revision_id: "rev-1" },
@@ -982,10 +992,10 @@ test("invite-link install: a 409 with the same text revision shows the permissio
   renderInvite();
   const page = await screen.findByTestId("integration-invite-page");
   await within(page).findByTestId("app-prompt-text-section");
-  fireEvent.click(within(page).getByRole("button", { name: "Install app" }));
-  assert.ok(await within(page).findByText("This app's permissions just changed. Review the current permissions below, then install again."));
+  fireEvent.click(within(page).getByRole("button", { name: "Add Orbital Notes" }));
+  assert.ok(await within(page).findByText("This app's permissions just changed. Review the current permissions below, then add it again."));
   assert.match(linesIn(page, "app-prompt-text"), /Use it when: When someone asks for launch notes\./u);
-  fireEvent.click(within(page).getByRole("button", { name: "Install app" }));
+  fireEvent.click(within(page).getByRole("button", { name: "Add Orbital Notes" }));
   assert.ok(await within(page).findByText("This page is out of date. Reload it, review the app's permissions, then try again."));
   assert.deepEqual(installBodies, [
     { serverId: ownerServer.id, expected_scopes: effectiveAllowedOAuthScopes(["openid", "profile"]), expected_groups: [], expected_text_revision_id: "rev-1" },
@@ -1006,7 +1016,7 @@ test("invite-link install, flag off: no text section and no expected text revisi
   const page = await screen.findByTestId("integration-invite-page");
   await within(page).findByText("Orbital Notes");
   assert.ok(within(page).queryByTestId("app-prompt-text-section") === null);
-  fireEvent.click(within(page).getByRole("button", { name: "Install app" }));
+  fireEvent.click(within(page).getByRole("button", { name: "Add Orbital Notes" }));
   await waitFor(() => assert.equal(installBodies.length, 1));
   assert.deepEqual(installBodies[0], { serverId: ownerServer.id, expected_scopes: effectiveAllowedOAuthScopes(["openid", "profile"]), expected_groups: [] });
 });

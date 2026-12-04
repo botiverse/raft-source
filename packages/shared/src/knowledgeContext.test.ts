@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 
 import {
+  APP_NOTIFICATION_CHOICES_CAPABILITY,
+  hasAppNotificationChoicesCapability,
   hasManualContextCapability,
   hasPlanUpgradeCardCapability,
   hasReminderAppCliCapability,
@@ -81,5 +83,14 @@ test("the reminder-app CLI capability is a versioned comma-delimited token, at i
   assert.equal(hasReminderAppCliCapability("reminder-app-cli@2"), true, "a later version");
   for (const header of [undefined, null, 1, "", MANUAL_CONTEXT_CAPABILITY, "reminder-app-cli", "reminder-app-cli@0", "reminder-app-cli@01", "reminder-app-cli@1x", "x-reminder-app-cli@1"]) {
     assert.equal(hasReminderAppCliCapability(header), false, String(header));
+  }
+});
+
+test("RFC 081 §15.10 note 4: the App notification choices capability is a versioned comma-delimited token, at its version or later", () => {
+  assert.equal(APP_NOTIFICATION_CHOICES_CAPABILITY, "app-notification-choices@1");
+  assert.equal(hasAppNotificationChoicesCapability(`${MANUAL_CONTEXT_CAPABILITY},${INBOX_ITEMS_CAPABILITY}, ${APP_NOTIFICATION_CHOICES_CAPABILITY} `), true);
+  assert.equal(hasAppNotificationChoicesCapability("app-notification-choices@2"), true, "a later version");
+  for (const header of [undefined, null, 1, "", INBOX_ITEMS_CAPABILITY, "app-notification-choices", "app-notification-choices@0", "app-notification-choices@01", "x-app-notification-choices@1"]) {
+    assert.equal(hasAppNotificationChoicesCapability(header), false, String(header));
   }
 });

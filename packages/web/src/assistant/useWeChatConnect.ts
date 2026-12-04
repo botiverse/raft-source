@@ -71,12 +71,12 @@ function wait(ms: number, signal: AbortSignal): Promise<void> {
 function startFailure(error: unknown): WeChatConnectFailure | "connected" {
   if (!(error instanceof WeChatRequestError)) return "other";
   switch (error.code) {
-    case "wechat_rate_limited": return "rate_limited";
     // Connected after all (another tab, or a status read before it was): show it.
     case "wechat_already_connected": return "connected";
     case "wechat_upstream_unavailable": return "upstream";
     case "wechat_unavailable":
     case "assistant_not_found": return "unavailable";
+    // refusal-ok: a 429 is too many QR codes (wechat_rate_limited only names it).
     default: return error.status === 429 ? "rate_limited" : "other";
   }
 }

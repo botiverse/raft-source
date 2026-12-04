@@ -87,7 +87,6 @@ test("not_found guidance inlines candidates and keeps the search command", async
   assert.match(guidance.suggestedNextAction, /Closest matches by content:/);
   // The pre-existing recovery paths survive the candidate block.
   assert.match(guidance.suggestedNextAction, /raft manual search /);
-  assert.match(guidance.error, /Manual topic not found\./);
 });
 
 test("guidance without matchable terms omits the candidate block unchanged", async () => {

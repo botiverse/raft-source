@@ -2,6 +2,7 @@ import { useMemo } from "react";
 import { useLocation } from "react-router-dom";
 import { channelsTable, serversTable, useLocalTableRows } from "../../store/localTables";
 import type { OfflineUser } from "../../store/offlineSession";
+import { getPinnedServerViewId } from "../../host/serverViews";
 import { serverPersistence } from "../../store/serverPersistenceRegistry";
 import { serverSlugOfPath } from "../../utils/serverSlugOfPath";
 import type { OfflineFrame } from "./OfflineServerParts";
@@ -22,6 +23,8 @@ export function OfflineServerLayout({ user }: { user: OfflineUser }) {
   const slug = serverSlugOfPath(pathname);
   const server = useMemo(() => {
     if (slug) return servers.find((row) => row.slug === slug) ?? null;
+    const pinnedId = getPinnedServerViewId();
+    if (pinnedId !== null) return servers.find((row) => row.id === pinnedId) ?? null;
     const lastSlug = serverPersistence.readLastServerSlug();
     return servers.find((row) => row.slug === lastSlug) ?? servers[0] ?? null;
   }, [servers, slug]);

@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { desc, eq } from "drizzle-orm";
 import { getDb } from "../db/index";
-import { agents, channelConversionJobs, channels, messages, servers as serversTable, users } from "../db/schema";
+import { agents, channelConversionJobs, channels, featureFlagRules, featureFlags, messages, servers as serversTable, users } from "../db/schema";
+import { CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY } from "./featureFlagService";
 import { fixturePasswordHash } from "../test/integration/credentials";
 import { createServer as createServerService } from "./serverService";
 import { addAgent, addHuman, createChannel, getOrCreateThread } from "./channelService";
@@ -13,12 +14,15 @@ import { conversionCommandId, runConversionCommand } from "./channelConversionCo
 import {
   CHANNEL_CONVERSION_MAX_MESSAGES,
   CHANNEL_CONVERSION_MAX_SUBCONVERSATIONS,
+  CHANNEL_CONVERSION_ONLINE_MAX_SUBCONVERSATIONS,
   ChannelConversionError,
   measureConversionScope,
+  setConversionScopeLimitsForTest,
   startChannelToJointConversion,
 } from "./channelConversionService";
 import { ChannelConversionInProgressError } from "./channelConversionFenceService";
 import { RefusalError } from "../lib/refusal";
+import { startOnlineMoveWithThreadsPrepared } from "../test/onlineMoveFixture";
 
 const test = createApiTest();
 
@@ -113,6 +117,68 @@ test("a channel whose own messages are over the limit is refused without reading
     startChannelToJointConversion({ serverId: f.server.id, sourceChannelId: f.channel.id, createdByUserId: f.owner.id }),
     (error: unknown) => error instanceof ChannelConversionError && /more than 150 messages/.test(error.message),
   );
+});
+
+async function enableOnlineMove(serverId: string) {
+  await getDb().insert(featureFlags).values({
+    key: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, enabled: true, defaultEnabled: false,
+    randomizationUnit: "server", salt: "online-move",
+  }).onConflictDoNothing();
+  await getDb().insert(featureFlagRules).values({
+    flagKey: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [serverId],
+  });
+}
+
+// #wg-rbac:#112 (Tenny 0e110448): an online move commits its messages in
+// batches, so the message limit is the fenced path's only.
+test("an online move starts over the message limit, its own and its threads' messages alike", async ({ app: _app }) => {
+  const prefix = `scope-online-msgs-${randomUUID().slice(0, 8)}`;
+  const f = await seedChannelWithThreads(prefix, 1);
+  for (let i = 0; i < CHANNEL_CONVERSION_MAX_MESSAGES + 1; i += 1) {
+    await createMessage(f.channel.id, "user", f.owner.id, `own ${i}`);
+    await createMessage(f.threads[0]!, "user", f.owner.id, `reply ${i}`);
+  }
+  assert.equal((await measureConversionScope(getDb(), f.channel.id)).messages, CHANNEL_CONVERSION_MAX_MESSAGES + 1, "over the limit the fenced way");
+  await enableOnlineMove(f.server.id);
+  const job = await startOnlineMoveWithThreadsPrepared({ serverId: f.server.id, sourceChannelId: f.channel.id, createdByUserId: f.owner.id });
+  assert.equal(job.phase, "online_move");
+  assert.equal(job.status, "running");
+  assert.equal(job.progress.threadsPrepared, 1);
+});
+
+// #wg-rbac:#113 (Tenny): an online move tries first instead of counting
+// first. Over the fenced limit (100) it starts; only a wide safety cap
+// (CHANNEL_CONVERSION_ONLINE_MAX_SUBCONVERSATIONS) refuses it up front.
+test("an online move starts over the fenced thread/task-conversation limit; over the online cap it is refused before anything is reserved", async ({ app: _app }) => {
+  assert.ok(CHANNEL_CONVERSION_ONLINE_MAX_SUBCONVERSATIONS > CHANNEL_CONVERSION_MAX_SUBCONVERSATIONS, "the online cap is the wide one");
+  const prefix = `scope-online-subs-${randomUUID().slice(0, 8)}`;
+  const f = await seedChannelWithThreads(prefix, CHANNEL_CONVERSION_MAX_SUBCONVERSATIONS + 1);
+  await enableOnlineMove(f.server.id);
+  assert.deepEqual(await measureConversionScope(getDb(), f.channel.id, { countMessages: false }), { subconversations: CHANNEL_CONVERSION_MAX_SUBCONVERSATIONS + 1, messages: 0 });
+
+  // The online cap (lowered by the seam to the fenced limit, so 101 is over it): refused, nothing reserved.
+  setConversionScopeLimitsForTest({ subconversations: CHANNEL_CONVERSION_MAX_SUBCONVERSATIONS, messages: CHANNEL_CONVERSION_MAX_MESSAGES, onlineSubconversations: CHANNEL_CONVERSION_MAX_SUBCONVERSATIONS });
+  try {
+    await assert.rejects(
+      runConversionCommand({ id: conversionCommandId(undefined), serverId: f.server.id, sourceChannelId: f.channel.id, requestedByUserId: f.owner.id, kind: "start" }),
+      (error: unknown) => error instanceof ChannelConversionError
+        && error.code === "channel_conversion_too_large"
+        && /more than 100 threads and task conversations/.test(error.message)
+        && /Nothing was changed/.test(error.message),
+    );
+  } finally {
+    setConversionScopeLimitsForTest(null);
+  }
+  assert.deepEqual(await getDb().select().from(channelConversionJobs).where(eq(channelConversionJobs.sourceChannelId, f.channel.id)), [], "no job");
+  const [row] = await getDb().select({ type: channels.type }).from(channels).where(eq(channels.id, f.channel.id));
+  assert.equal(row?.type, "channel");
+  await createMessage(f.channel.id, "user", f.owner.id, "still writable");
+
+  // Under the real online cap: the same channel starts online.
+  const job = await startOnlineMoveWithThreadsPrepared({ serverId: f.server.id, sourceChannelId: f.channel.id, createdByUserId: f.owner.id });
+  assert.equal(job.phase, "online_move");
+  assert.equal(job.progress.threadsPrepared, CHANNEL_CONVERSION_MAX_SUBCONVERSATIONS + 1);
+  assert.equal(typeof job.progress.onlineStartMs, "number", "the start's own time is recorded");
 });
 
 // slock issue 15637 item 4: an agent's send to a channel under a conversion

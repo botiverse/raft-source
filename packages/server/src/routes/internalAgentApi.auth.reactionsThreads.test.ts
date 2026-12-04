@@ -167,55 +167,6 @@ test("agent-api reactions add idempotently and remove for the bound runner agent
   assert.deepEqual(removeBody.reactions, []);
 });
 
-test("agent-api reactions reject a joint channel past its over-limit grace", async ({ app }) => {
-  const fixture = await seedAuthFixture();
-  const db = getDb();
-  const jointProjection = await createChannel(
-    fixture.serverId,
-    `agent-api-over-limit-joint-${randomUUID()}`,
-    undefined,
-    "joint",
-  );
-  await addHuman(jointProjection.id, fixture.ownerId);
-  // Contract v0.3 §18.8: observed over the free-server cap more than 3 days ago.
-  // Same shape as the other agent-api joint fixtures: the projection doubles
-  // as the storage channel so the agent's membership check passes first.
-  const [joint] = await db.insert(jointChannels).values({
-    canonicalChannelId: jointProjection.id,
-    createdByServerId: fixture.serverId,
-    createdByUserId: fixture.ownerId,
-    overLimitSince: new Date(Date.now() - 4 * 24 * 60 * 60 * 1000),
-  }).returning();
-  await db.insert(jointChannelServers).values({
-    jointChannelId: joint.id,
-    serverId: fixture.serverId,
-    localChannelId: jointProjection.id,
-    role: "host",
-    joinedByUserId: fixture.ownerId,
-  });
-  await addAgent(jointProjection.id, fixture.agentId);
-  const message = await createMessage(
-    jointProjection.id,
-    "user",
-    fixture.ownerId,
-    "agent-api over-limit joint reaction target",
-  );
-
-  const add = await fetch(`${app.baseUrl}/internal/agent-api/messages/${message.id}/reactions`, {
-    method: "POST",
-    headers: jsonHeaders(fixture.agentApiKey),
-    body: JSON.stringify({ emoji: "👀" }),
-  });
-  assert.equal(add.status, 403);
-  assert.match((await add.json() as { error: string }).error, /read-only because it has more than 2 free servers/);
-
-  const persisted = await db
-    .select()
-    .from(messageReactions)
-    .where(eq(messageReactions.messageId, message.id));
-  assert.equal(persisted.length, 0);
-});
-
 test("agent-api reactions reach a Joint Channel message through the agent's own server's copy", async ({ app }) => {
   // The fixture's server joins a Joint Channel hosted elsewhere; the message
   // lives in canonical storage, so the agent holds it through its projection.

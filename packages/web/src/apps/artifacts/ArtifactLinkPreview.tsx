@@ -39,9 +39,9 @@ export function useArtifactsAppName(): string {
  */
 export function ArtifactLinkPreview({ card }: { card: ArtifactCard }) {
   const intl = useIntl();
-  const homeText = useArtifactHomeText();
+  const homeText = useArtifactHomeText(card.home, card.fromAnotherServer);
   // A deleted conversation's home has an empty name: no "#" alone.
-  const home = card.home.kind === "conversation" && !card.home.conversation.name ? null : homeText(card.home, card.fromAnotherServer);
+  const home = card.home.kind === "conversation" && !card.home.conversation.name ? null : homeText;
   const segments = [
     { part: "type", text: ARTIFACT_KIND_BADGE[card.kind] },
     {

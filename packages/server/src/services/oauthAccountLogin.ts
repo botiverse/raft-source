@@ -38,7 +38,10 @@ import {
   servers,
   users,
 } from "../db/schema";
+import { UUID_RE } from "../lib/messageId";
+import { buildDecisionEventAttrs } from "../tracing/decisionTrace";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
+import { addTraceEvent, getCurrentTraceSpan, recordTraceEvent } from "../tracing/semanticTrace";
 import { evaluateFeatureFlag, OAUTH_ACCOUNT_LOGIN_FEATURE_FLAG_KEY } from "./featureFlagService";
 import * as integrationAuditService from "./integrationAuditService";
 import { oauthClientIsUserManagedPredicate } from "./oauthClientManagementPolicy";
@@ -61,6 +64,7 @@ import {
   oauthUserConsentRegrantSet,
   openAccessRequestPredicate,
   refuseCodeOfDeadSession,
+  requireCoveringConsent,
   type AppServerAccess,
   type AppServerAccessServer,
   type OAuthAccessTokenIdentity,
@@ -68,6 +72,7 @@ import {
   type OAuthUserConsentSource,
 } from "./oauthService";
 import { oauthClientHasKey } from "./oauthClientKeys";
+import { endAppCardExecutorsForPerson, listAppCardExecutorApps } from "./appCardExecutors";
 
 /** A live account-mode token: a person's, for one App, on no Server. */
 export interface OAuthAccountAccessTokenIdentity {
@@ -96,18 +101,158 @@ export function isAccountIdentity(identity: OAuthBearerIdentity): identity is OA
   return "mode" in identity && identity.mode === "account";
 }
 
-/**
- * The kill switch (decision Q12), for one person. Evaluated with the person
- * only, never a Server: an account-mode token has none. A missing flag or an
- * evaluation failure is off.
- */
-export async function isAccountLoginEnabledFor(userId: string, executor: DatabaseExecutor = getDb()): Promise<boolean> {
+export type AccountLoginGateRefusalReason = "app_suspended" | "global_off";
+
+export type AccountLoginGateDecision =
+  | { allowed: true }
+  | { allowed: false; reason: AccountLoginGateRefusalReason };
+
+export type AccountLoginGateSurface =
+  | "lookup"
+  | "authorize"
+  | "token_exchange"
+  | "bearer_token"
+  | "link_preview_read"
+  | "link_preview_consent"
+  | "link_preview_list"
+  | "link_card_execute"
+  | "link_card_receipt"
+  | "membership_event"
+  | "installation_member_role"
+  | "installation_server_info"
+  | "account_login_status";
+
+const ACCOUNT_LOGIN_GATE_SURFACES: ReadonlySet<string> = new Set<AccountLoginGateSurface>([
+  "lookup",
+  "authorize",
+  "token_exchange",
+  "bearer_token",
+  "link_preview_read",
+  "link_preview_consent",
+  "link_preview_list",
+  "link_card_execute",
+  "link_card_receipt",
+  "membership_event",
+  "installation_member_role",
+  "installation_server_info",
+  "account_login_status",
+]);
+
+const UUID_TRACE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export const ACCOUNT_LOGIN_GATE_DECISION = {
+  name: "server.oauth.account_login_gate",
+  actions: ["refused"] as const,
+  reasons: ["app_suspended", "global_off"] as const,
+  attributeKeys: ["surface", "client_id"] as const,
+  stringAttributeValidators: {
+    surface: (value: string) => ACCOUNT_LOGIN_GATE_SURFACES.has(value),
+    client_id: (value: string) => UUID_TRACE_RE.test(value) || value === "unknown",
+  },
+} as const;
+
+export interface AccountLoginGateInput {
+  userId: string;
+  clientRecordId: string | null;
+  accountLoginSuspendedAt: Date | null;
+  surface: AccountLoginGateSurface;
+}
+
+async function readGlobalAccountLoginEnabled(userId: string, executor: DatabaseExecutor): Promise<boolean> {
   try {
     return (await evaluateFeatureFlag({ key: OAUTH_ACCOUNT_LOGIN_FEATURE_FLAG_KEY, userId }, executor)).enabled === true;
   } catch (error) {
     console.error("[oauth-account-login] feature flag evaluation failed; treating as off:", serializeErrorForLog(error));
     return false;
   }
+}
+
+function recordAccountLoginGateRefusal(
+  reason: AccountLoginGateRefusalReason,
+  input: Pick<AccountLoginGateInput, "clientRecordId" | "surface">,
+): void {
+  const clientId = input.clientRecordId ?? "unknown";
+  try {
+    const attrs = buildDecisionEventAttrs(ACCOUNT_LOGIN_GATE_DECISION, {
+      action: "refused",
+      reason,
+      attrs: {
+        surface: input.surface,
+        client_id: clientId,
+      },
+    });
+    if (getCurrentTraceSpan()) {
+      addTraceEvent(ACCOUNT_LOGIN_GATE_DECISION.name, attrs);
+    } else {
+      recordTraceEvent(ACCOUNT_LOGIN_GATE_DECISION.name, attrs);
+    }
+  } catch (error) {
+    console.warn(`[Tracing] Rejected decision event ${ACCOUNT_LOGIN_GATE_DECISION.name}:`, error);
+  }
+  console.warn("[oauth-account-login] refused", {
+    reason,
+    surface: input.surface,
+    clientId,
+  });
+}
+
+/**
+ * The single kill-switch gate for account-mode Login with Raft (RFC 079 §8.4):
+ * combines the App row's `account_login_suspended_at` with the global
+ * `oauth_account_login` feature flag (evaluated with the person only, never a
+ * Server; a missing flag or an evaluation failure reads as off).
+ *
+ * External refusals stay byte-identical across both layers so callers never
+ * learn which layer stopped them; server traces (`server.oauth.account_login_gate`)
+ * and structured logs record `app_suspended` vs `global_off` for on-call.
+ * Per-App suspension is checked first (skipping the feature-flag read while
+ * shedding load during a single-App incident), so when both layers are off the
+ * recorded reason is `app_suspended`.
+ */
+export async function evaluateAccountLoginGate(
+  input: AccountLoginGateInput,
+  executor: DatabaseExecutor = getDb(),
+  globalEnabled?: () => Promise<boolean>,
+): Promise<AccountLoginGateDecision> {
+  if (input.accountLoginSuspendedAt !== null) {
+    recordAccountLoginGateRefusal("app_suspended", input);
+    return { allowed: false, reason: "app_suspended" };
+  }
+  const on = globalEnabled
+    ? await globalEnabled()
+    : await readGlobalAccountLoginEnabled(input.userId, executor);
+  if (!on) {
+    recordAccountLoginGateRefusal("global_off", input);
+    return { allowed: false, reason: "global_off" };
+  }
+  return { allowed: true };
+}
+
+/**
+ * Per-request memoizer over `evaluateAccountLoginGate` for multi-App reads
+ * (link previews, Settings list): evaluates the global flag at most once while
+ * still checking every App through the single gate function.
+ */
+export function createAccountLoginGateChecker(
+  userId: string,
+  surface: AccountLoginGateSurface,
+  executor: DatabaseExecutor = getDb(),
+): (client: { id: string; accountLoginSuspendedAt: Date | null }) => Promise<AccountLoginGateDecision> {
+  let cachedGlobal: Promise<boolean> | null = null;
+  const globalEnabled = () => {
+    if (!cachedGlobal) cachedGlobal = readGlobalAccountLoginEnabled(userId, executor);
+    return cachedGlobal;
+  };
+  return (client) => evaluateAccountLoginGate(
+    {
+      userId,
+      clientRecordId: client.id,
+      accountLoginSuspendedAt: client.accountLoginSuspendedAt,
+      surface,
+    },
+    executor,
+    globalEnabled,
+  );
 }
 
 /** Check 1 for a server-local App, against every Server at once: the App's own Server. */
@@ -257,6 +402,7 @@ export async function getAccountIdentityByAccessToken(
     clientKey: oauthClients.clientId,
     clientName: oauthClients.name,
     clientLoginMode: oauthClients.loginMode,
+    accountLoginSuspendedAt: oauthClients.accountLoginSuspendedAt,
     humanId: users.id,
     humanName: users.name,
     humanDisplayName: users.displayName,
@@ -280,7 +426,12 @@ export async function getAccountIdentityByAccessToken(
   // account mode (migration 0560); read anyway, so a row that slipped past
   // the database fails closed.
   if (row.clientLoginMode !== "account") return null;
-  if (!(await isAccountLoginEnabledFor(row.humanId, executor))) return null;
+  if (!(await evaluateAccountLoginGate({
+    userId: row.humanId,
+    clientRecordId: row.clientRecordId,
+    accountLoginSuspendedAt: row.accountLoginSuspendedAt,
+    surface: "bearer_token",
+  }, executor)).allowed) return null;
   const [audienceServer] = await selectAccountAudience(executor, {
     client: { recordId: row.clientRecordId },
     userId: row.humanId,
@@ -351,6 +502,110 @@ export async function listAccountAppServers(
   }).orderBy(asc(servers.name), asc(servers.id));
 }
 
+/** The App asking GET /api/oauth/account-logins/:sub: its record id and per-App suspension. */
+export interface AccountLoginStatusClient {
+  id: string;
+  accountLoginSuspendedAt: Date | null;
+}
+
+/** A person still signed in to the App: their `sub` and what /servers would list for them now. */
+export interface AccountLoginStatus {
+  sub: string;
+  servers: AppServerAccessServer[];
+}
+
+/**
+ * The answer to GET /api/oauth/account-logins/:sub: signed in, with what
+ * /servers lists; `switched_off`, account sign-in is off for this App or for
+ * this person, which says nothing new about them; or `not_found`, every other
+ * "no", with no reason.
+ */
+export type AccountLoginStatusRead =
+  | { outcome: "signed_in"; status: AccountLoginStatus }
+  | { outcome: "switched_off" }
+  | { outcome: "not_found" };
+
+const ACCOUNT_LOGIN_SWITCHED_OFF: AccountLoginStatusRead = Object.freeze({ outcome: "switched_off" });
+const ACCOUNT_LOGIN_STATUS_NOT_FOUND: AccountLoginStatusRead = Object.freeze({ outcome: "not_found" });
+
+/**
+ * GET /api/oauth/account-logins/:sub (#proj-apps:#98; Tenny `738ad4d0`,
+ * Warden `35e40d56`): the App, with its own client credentials, asks whether
+ * the person is still signed in to it, and gets the Servers and roles
+ * /servers would list for them. "Signed in" is the login, not a live token
+ * (an account-mode token lasts an hour and there is no refresh, D15): the
+ * signer of §5.12, as getAppHumanMemberRole reads it, minus the Server:
+ *
+ * - the account-mode consent (no Server) to this App is not revoked, and a
+ *   server-less human token of theirs for it was issued and not revoked (it
+ *   may have expired; a link-preview-only consent, D17, is not a sign-in);
+ * - the account is not retired;
+ * - their latest such sign-in still passes their Servers' SSO rules (RFC 083
+ *   §6.2), as that token would at the token lookup;
+ * - the kill switch is on for the person and the App is not suspended
+ *   (evaluateAccountLoginGate).
+ *
+ * The switches have their own answer, `switched_off` (#proj-stamp:#188,
+ * Tenny `cdd72d17`, Edgar `60d63a89`): a switch being off says nothing about
+ * the person, so an App must not end anything on it, and turning account
+ * sign-in off stays a safe rollback. The App's own suspension does not depend
+ * on the person: it answers before any read, for any `sub`. The global flag is
+ * evaluated per person (user rules can target one), so it answers
+ * `switched_off` only for someone who passes every other check above: a person
+ * who signed in to this App and is still signed in but for the flag. For
+ * anyone else it stays `not_found`, so the answer never tells the App about a
+ * person who didn't sign in to it.
+ *
+ * `not_found` otherwise, with no reason: the route answers every miss alike.
+ * A sub that is not a UUID is a miss before any read. The Servers are
+ * listAccountAppServers's, so the list can never differ from /servers'; an
+ * empty list (signed in, but in no audience Server now) is still a login.
+ */
+export async function readAccountLoginStatus(
+  input: { client: AccountLoginStatusClient; sub: string },
+  executor: DatabaseExecutor = getDb(),
+): Promise<AccountLoginStatusRead> {
+  if (input.client.accountLoginSuspendedAt !== null) {
+    recordAccountLoginGateRefusal("app_suspended", { clientRecordId: input.client.id, surface: "account_login_status" });
+    return ACCOUNT_LOGIN_SWITCHED_OFF;
+  }
+  if (!UUID_RE.test(input.sub)) return ACCOUNT_LOGIN_STATUS_NOT_FOUND;
+  const [login] = await executor.select({
+    userId: users.id,
+    email: users.email,
+    issuedBySessionFamilyId: oauthAccessTokens.issuedBySessionFamilyId,
+  }).from(oauthUserConsents)
+    .innerJoin(users, eq(users.id, oauthUserConsents.userId))
+    .innerJoin(oauthAccessTokens, and(
+      eq(oauthAccessTokens.userId, oauthUserConsents.userId),
+      eq(oauthAccessTokens.clientId, oauthUserConsents.clientId),
+      isNull(oauthAccessTokens.serverId),
+      eq(oauthAccessTokens.principalType, "human"),
+      isNull(oauthAccessTokens.revokedAt),
+    ))
+    .where(and(
+      eq(oauthUserConsents.userId, input.sub),
+      eq(oauthUserConsents.clientId, input.client.id),
+      isNull(oauthUserConsents.serverId),
+      isNull(oauthUserConsents.revokedAt),
+      isNull(users.retiredAt),
+    ))
+    .orderBy(desc(oauthAccessTokens.createdAt), desc(oauthAccessTokens.id))
+    .limit(1);
+  if (!login) return ACCOUNT_LOGIN_STATUS_NOT_FOUND;
+  if (!(await appTokenPassesSso({ userId: login.userId, email: login.email, issuedBySessionFamilyId: login.issuedBySessionFamilyId }, executor))) {
+    return ACCOUNT_LOGIN_STATUS_NOT_FOUND;
+  }
+  if (!(await evaluateAccountLoginGate({
+    userId: login.userId,
+    clientRecordId: input.client.id,
+    accountLoginSuspendedAt: input.client.accountLoginSuspendedAt,
+    surface: "account_login_status",
+  }, executor)).allowed) return ACCOUNT_LOGIN_SWITCHED_OFF;
+  const audience = await listAccountAppServers({ clientRecordId: input.client.id, humanId: login.userId, scopes: [] }, executor);
+  return { outcome: "signed_in", status: { sub: login.userId, servers: audience } };
+}
+
 // ---------------------------------------------------------------------------
 // The login path (design §3.1, §3.2).
 // ---------------------------------------------------------------------------
@@ -405,7 +660,7 @@ export const ACCOUNT_LOGIN_IDENTITY_SCOPES: readonly string[] = scopesOfPhase("i
 
 /**
  * The non-identity scopes a person's account-mode login can carry (Q8):
- * `agent:read`, `app:read` and `agent:voice`. Never a resource-bound scope
+ * `agent:read`, `agent_computer:read`, `app:read` and `agent:voice`. Never a resource-bound scope
  * (agent_inbound): an account-mode exchange takes no `resource` (Q15).
  */
 const ACCOUNT_LOGIN_NON_IDENTITY_SCOPES: readonly string[] = [
@@ -453,13 +708,42 @@ export async function isAccountModeClient(clientRecordId: string, executor: Data
   return row?.loginMode === "account";
 }
 
-/** The login mode of the App with this client key, or null when there is none. */
-export async function getOAuthClientLoginMode(clientKey: string, executor: DatabaseExecutor = getDb()) {
-  const [row] = await executor.select({ loginMode: oauthClients.loginMode })
+export interface OAuthClientAccountLoginState {
+  id: string;
+  loginMode: typeof oauthClients.$inferSelect["loginMode"];
+  accountLoginSuspendedAt: Date | null;
+}
+
+/** The login mode and per-App suspension state of the App with this client key, or null when there is none. */
+export async function getOAuthClientAccountLoginState(
+  clientKey: string,
+  executor: DatabaseExecutor = getDb(),
+): Promise<OAuthClientAccountLoginState | null> {
+  const [row] = await executor.select({
+    id: oauthClients.id,
+    loginMode: oauthClients.loginMode,
+    accountLoginSuspendedAt: oauthClients.accountLoginSuspendedAt,
+  })
     .from(oauthClients)
     .where(oauthClientHasKey(clientKey))
     .limit(1);
-  return row?.loginMode ?? null;
+  return row ?? null;
+}
+
+/** The login mode and per-App suspension state of the App with this record id, or null when there is none. */
+export async function getOAuthClientAccountLoginStateById(
+  clientRecordId: string,
+  executor: DatabaseExecutor = getDb(),
+): Promise<OAuthClientAccountLoginState | null> {
+  const [row] = await executor.select({
+    id: oauthClients.id,
+    loginMode: oauthClients.loginMode,
+    accountLoginSuspendedAt: oauthClients.accountLoginSuspendedAt,
+  })
+    .from(oauthClients)
+    .where(eq(oauthClients.id, clientRecordId))
+    .limit(1);
+  return row ?? null;
 }
 
 /**
@@ -534,10 +818,24 @@ export async function issueAccountAuthorizationCode(input: {
   approverSessionFamilyId: string | null;
   /** As issueHumanAuthorizationCode's: on the audit event only. */
   approvalSource?: OAuthAuthorizationApprovalSource | null;
+  /**
+   * The host skipped its confirm because the person already consented
+   * (#proj-workspace:#357): checked here, past every refusal that could tell
+   * Apps apart, against the account-mode consent; no covering one is
+   * OAuthConsentRequiredError and no code.
+   */
+  confirmSkipped?: boolean;
 }) {
   const db = getDb();
   const now = currentDate();
-  if (!(await isAccountLoginEnabledFor(input.userId, db))) throw new OAuthAppNotAvailableError();
+  const clientState = await getOAuthClientAccountLoginState(input.clientKey, db);
+  if (!clientState || clientState.loginMode !== "account") throw new OAuthAppNotAvailableError();
+  if (!(await evaluateAccountLoginGate({
+    userId: input.userId,
+    clientRecordId: clientState.id,
+    accountLoginSuspendedAt: clientState.accountLoginSuspendedAt,
+    surface: "authorize",
+  }, db)).allowed) throw new OAuthAppNotAvailableError();
   const audience = await selectAccountLoginAudience(db, { client: { key: input.clientKey }, userId: input.userId });
   const client = audience[0];
   if (!client) {
@@ -575,6 +873,9 @@ export async function issueAccountAuthorizationCode(input: {
     audienceApprovedScopes: audience.map((server) => server.approvedScopes),
     returnUrl: registeredReturnUrl,
   });
+  if (input.confirmSkipped === true) {
+    await requireCoveringConsent({ userId: input.userId, serverId: null, clientId: client.clientRecordId, scopes: requestedScopes });
+  }
 
   const created = await db.transaction(async (tx) => {
     const [request] = await tx.insert(oauthAccessRequests).values({
@@ -607,6 +908,7 @@ export async function issueAccountAuthorizationCode(input: {
         principalType: "human",
         loginMode: "account",
         ...(input.approvalSource ? { source: input.approvalSource } : {}),
+        ...(input.confirmSkipped === true ? { confirmSkipped: true } : {}),
       },
     }, tx);
     return request!;
@@ -695,7 +997,14 @@ export async function exchangeAccountAccessRequest(
     throw new Error(AUTHORIZATION_CODE_EXPIRED_ERROR);
   }
   await refuseCodeOfDeadSession(tx, request, now);
-  if (!(await isAccountLoginEnabledFor(userId, tx))) throw new Error("access_denied");
+  const clientState = await getOAuthClientAccountLoginStateById(request.clientId, tx);
+  if (!clientState || clientState.loginMode !== "account") throw new Error("access_denied");
+  if (!(await evaluateAccountLoginGate({
+    userId,
+    clientRecordId: clientState.id,
+    accountLoginSuspendedAt: clientState.accountLoginSuspendedAt,
+    surface: "token_exchange",
+  }, tx)).allowed) throw new Error("access_denied");
   const audience = await selectAccountLoginAudience(tx, { client: { recordId: request.clientId }, userId });
   if (audience.length === 0) throw new Error("access_denied");
   let scopes: string[];
@@ -780,16 +1089,24 @@ export async function exchangeAccountAccessRequest(
 // Per-app revoke (design §3.2, Q9).
 // ---------------------------------------------------------------------------
 
-/** One of the person's account-mode logins, as GET /api/me/app-logins lists it. */
+/** One of the person's account-mode logins, or an App that knows them through a card execute, as GET /api/me/app-logins lists it. */
 export interface AccountAppLogin {
-  /** The account-mode consent's id. */
+  /** The account-mode consent's id; for `kind: "card"`, the App's record id. */
   id: string;
   /** The App's public client key: what DELETE /api/me/app-logins/:clientId takes. */
   clientId: string;
   name: string;
   logoUrl: string | null;
   scopes: string[];
+  /** When they signed in; for `kind: "card"`, their first successful execute of its card. */
   grantedAt: Date;
+  /**
+   * `sign_in`: an account-mode login. `card` (#proj-apps:#130): no login,
+   * but a successful execute of the App's card made them known to it on a
+   * Server (appCardExecutors.ts). An App with both is listed once, as
+   * `sign_in`; its revoke ends both.
+   */
+  kind: "sign_in" | "card";
 }
 
 /**
@@ -812,7 +1129,7 @@ export async function listAccountAppLogins(userId: string, executor: DatabaseExe
     eq(oauthAccessTokens.principalType, "human"),
     isNull(oauthAccessTokens.revokedAt),
   ));
-  return executor.select({
+  const rows = await executor.select({
     id: oauthUserConsents.id,
     clientId: oauthClients.clientId,
     name: oauthClients.name,
@@ -828,6 +1145,16 @@ export async function listAccountAppLogins(userId: string, executor: DatabaseExe
       exists(signedIn),
     ))
     .orderBy(desc(oauthUserConsents.grantedAt), desc(oauthUserConsents.id));
+  const logins = rows.map((row): AccountAppLogin => ({ ...row, kind: "sign_in" }));
+  // #proj-apps:#130 (Tenny): an App that knows them through a card execute is
+  // theirs to see and end here too, after the sign-ins, once per App.
+  const listed = new Set(logins.map((login) => login.clientId));
+  const known = (await listAppCardExecutorApps(executor, userId))
+    .filter((app) => !listed.has(app.clientKey))
+    .map((app): AccountAppLogin => ({
+      id: app.id, clientId: app.clientKey, name: app.name, logoUrl: app.logoUrl, scopes: [], grantedAt: app.firstExecutedAt, kind: "card",
+    }));
+  return [...logins, ...known];
 }
 
 /** What a per-app revoke changed: the audit event's counts. */
@@ -837,6 +1164,8 @@ export interface AccountAppLoginRevocation {
   revokedTokenCount: number;
   revokedAccountConsentCount: number;
   revokedServerConsentCount: number;
+  /** #proj-apps:#130: the Servers where the App knew them through a card execute, ended now. */
+  endedCardExecutorCount: number;
 }
 
 /**
@@ -849,14 +1178,17 @@ const CLIENT_KEY_SHAPE = /^[\x21-\x7e]{1,256}$/;
 /**
  * DELETE /api/me/app-logins/:clientId: the person revokes everything the App
  * holds of theirs, in one transaction. Null, and nothing written, for a key
- * that names no App in account mode (unknown, malformed, or a server-mode
- * App, which stays as it is today); the route answers 204 either way, so the
- * answer tells nobody which Apps exist. Otherwise, in this order:
+ * that names no App (unknown, malformed), or a server-mode App that knows
+ * nothing of them through a card execute (its sign-ins stay as they are
+ * today); the route answers 204 either way, so the answer tells nobody which
+ * Apps exist. A server-mode App's card-execute records end, audited, and
+ * nothing else. Otherwise, in this order:
  *
  * 0. The App row, FOR KEY SHARE. It never blocks an exchange (whose inserts
  *    take the same lock on it); it orders this revoke whole before or after
  *    an App deletion or a Marketplace offline review, which lock that row
- *    FOR UPDATE before anything else.
+ *    FOR UPDATE before anything else. Then end what the App knows of them
+ *    through a card execute (#proj-apps:#130).
  * 1. Deny the person's open human requests for the App, on any Server or
  *    none, as uninstall does: an approved code not exchanged yet is never
  *    exchanged (the exchange answers access_denied).
@@ -889,13 +1221,26 @@ export async function revokeAccountAppLogin(input: {
 }): Promise<AccountAppLoginRevocation | null> {
   if (!CLIENT_KEY_SHAPE.test(input.clientKey)) return null;
   return getDb().transaction(async (tx) => {
-    const [client] = await tx.select({ id: oauthClients.id, clientKey: oauthClients.clientId })
+    const [client] = await tx.select({ id: oauthClients.id, clientKey: oauthClients.clientId, loginMode: oauthClients.loginMode })
       .from(oauthClients)
-      .where(and(oauthClientHasKey(input.clientKey), eq(oauthClients.loginMode, "account")))
+      .where(oauthClientHasKey(input.clientKey))
       .limit(1)
       .for("key share");
     if (!client) return null;
     const now = currentDate();
+    // #proj-apps:#130 (Tenny): what the App knows of them through a card
+    // execute ends here too, for an App in either login mode, as a leave ends
+    // it: the role read and every later membership event but a removal stop
+    // naming them (a removal still does, as after a revoked sign-in).
+    const endedCardExecutorCount = await endAppCardExecutorsForPerson(tx, { clientId: client.id, userId: input.userId });
+    if (client.loginMode !== "account") {
+      if (endedCardExecutorCount === 0) return null;
+      const revocation: AccountAppLoginRevocation = {
+        clientRecordId: client.id, deniedPendingRequestCount: 0, revokedTokenCount: 0, revokedAccountConsentCount: 0, revokedServerConsentCount: 0, endedCardExecutorCount,
+      };
+      await recordAppLoginRevoked(tx, { userId: input.userId, client, revocation });
+      return revocation;
+    }
 
     const deniedRequests = await tx.update(oauthAccessRequests).set({
       status: "denied",
@@ -938,31 +1283,38 @@ export async function revokeAccountAppLogin(input: {
       revokedTokenCount: revokedServerTokens.length + revokedAccountTokens.length,
       revokedAccountConsentCount: revokedConsents.filter((consent) => consent.serverId === null).length,
       revokedServerConsentCount: revokedConsents.filter((consent) => consent.serverId !== null).length,
+      endedCardExecutorCount,
     };
     const changed = revocation.deniedPendingRequestCount + revocation.revokedTokenCount
-      + revocation.revokedAccountConsentCount + revocation.revokedServerConsentCount;
+      + revocation.revokedAccountConsentCount + revocation.revokedServerConsentCount + revocation.endedCardExecutorCount;
     // A revoke that found nothing of the person's writes nothing, the audit
     // row included.
     if (changed === 0) return revocation;
 
-    // No Server: the person's own act, never on a Server's audit page.
-    await integrationAuditService.recordIntegrationAuditEvent({
-      serverId: null,
-      clientId: client.id,
-      eventType: "oauth.app_login_revoked",
-      outcome: "success",
-      source: "web",
-      actor: { type: "human", id: input.userId },
-      subject: { type: "human", id: input.userId },
-      target: { type: "app", id: client.id },
-      metadata: {
-        clientKey: client.clientKey,
-        deniedPendingRequestCount: revocation.deniedPendingRequestCount,
-        revokedTokenCount: revocation.revokedTokenCount,
-        revokedAccountConsentCount: revocation.revokedAccountConsentCount,
-        revokedServerConsentCount: revocation.revokedServerConsentCount,
-      },
-    }, tx);
+    await recordAppLoginRevoked(tx, { userId: input.userId, client, revocation });
     return revocation;
   });
+}
+
+/** oauth.app_login_revoked with the counts. No Server: the person's own act, never on a Server's audit page. */
+async function recordAppLoginRevoked(tx: DatabaseExecutor, input: { userId: string; client: { id: string; clientKey: string }; revocation: AccountAppLoginRevocation }): Promise<void> {
+  const { revocation } = input;
+  await integrationAuditService.recordIntegrationAuditEvent({
+    serverId: null,
+    clientId: input.client.id,
+    eventType: "oauth.app_login_revoked",
+    outcome: "success",
+    source: "web",
+    actor: { type: "human", id: input.userId },
+    subject: { type: "human", id: input.userId },
+    target: { type: "app", id: input.client.id },
+    metadata: {
+      clientKey: input.client.clientKey,
+      deniedPendingRequestCount: revocation.deniedPendingRequestCount,
+      revokedTokenCount: revocation.revokedTokenCount,
+      revokedAccountConsentCount: revocation.revokedAccountConsentCount,
+      revokedServerConsentCount: revocation.revokedServerConsentCount,
+      endedCardExecutorCount: revocation.endedCardExecutorCount,
+    },
+  }, tx);
 }

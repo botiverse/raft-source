@@ -20,16 +20,22 @@ export default function AttachmentTooltip({
   content,
   children,
   contentProps,
+  defaultOpen,
+  onOpenChange,
 }: {
   content: ReactNode;
   children: ReactElement;
   contentProps?: Omit<AttachmentTooltipContentProps, "className">;
+  defaultOpen?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }) {
   return (
     <TooltipProvider delay={ATTACHMENT_TOOLTIP_DELAY_MS}>
       <Tooltip
         content={content}
         contentProps={contentProps}
+        defaultOpen={defaultOpen}
+        onOpenChange={onOpenChange}
       >
         {children}
       </Tooltip>

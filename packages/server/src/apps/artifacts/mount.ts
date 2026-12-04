@@ -56,7 +56,7 @@ import type { AgentApiMount, InternalMount, PublicWebApiMount, WebApiMount } fro
 import { refuse } from "../../platform/refusals";
 import { ARTIFACTS_NOT_ENABLED, artifactIdParam, byteSize, fail } from "./apiCommon";
 import { artifactsCliFloor } from "./cliFloor";
-import { INTERNAL_ROUTE_NOT_FOUND, mountArtifactCheck, WORKER_UNAUTHORIZED, workerRateLimited } from "./checkRoutes";
+import { mountArtifactCheck, WORKER_UNAUTHORIZED, workerRateLimited } from "./checkRoutes";
 import { contentCallerTokens, createArtifactContentApi, matchContentCaller } from "./contentRoutes";
 import { checkContentWorkerConfig } from "./contentWorker";
 import { createArtifactPublicApi } from "./publicRoutes";
@@ -104,7 +104,7 @@ export function mountArtifactAgentApi(mount: AgentApiMount): void {
   mount.json("artifactSettle", "Failed to settle artifact", (call) => api.settle(call.agent, call.params, call.noticeOutbox));
   mount.json("artifactUnsettle", "Failed to unsettle artifact", (call) => api.unsettle(call.agent, call.params, call.noticeOutbox));
   mount.json("artifactSubscribe", "Failed to follow artifact", (call) => api.subscribe(call.agent, call.params));
-  mount.json("artifactUnsubscribe", "Failed to unfollow artifact", (call) => api.unsubscribe(call.agent, call.params));
+  mount.json("artifactUnsubscribe", "Failed to unfollow artifact", (call) => api.unsubscribe(call.agent, call.params, call.noticeOutbox));
   mount.json("artifactMove", "Failed to move artifact", (call) => api.move(call.agent, call.params, call.body));
   mount.json("artifactDelete", "Failed to delete artifact", (call) => api.delete(call.agent, call.params));
   mount.json("artifactSaveAttachment", "Failed to save attachment as artifact", (call) => api.saveAttachment(call.agent, call.body));
@@ -201,6 +201,7 @@ export function mountArtifactWebApi(mount: WebApiMount): void {
   mount.route("delete", "/:id/review/drafts", "discardReviewDrafts", (call) => api.discardReviewDrafts(call.reader, id(call)), { rateLimit: write });
   mount.route("patch", "/:id/review/drafts/:draftId", "editReviewDraft", (call) => api.editReviewDraft(call.reader, id(call), call.params.draftId!, call.body), { rateLimit: write });
   mount.route("delete", "/:id/review/drafts/:draftId", "deleteReviewDraft", (call) => api.deleteReviewDraft(call.reader, id(call), call.params.draftId!), { rateLimit: write });
+  mount.route("post", "/:id/review/drafts/:draftId/send", "sendReviewDraft", (call) => api.sendReviewDraft(call.reader, id(call), call.params.draftId!, call.noticeOutbox), { rateLimit: write });
   mount.route("post", "/:id/review/submit", "submitReview", (call) => api.submitReview(call.reader, id(call), call.body, call.noticeOutbox), { rateLimit: write });
   mount.route("get", "/:id/will-notify", "willNotify", (call) => api.willNotify(call.reader, id(call), call.query));
   mount.route("get", "/:id/mention-candidates", "mentionCandidates", (call) => api.mentionCandidates(call.reader, id(call), call.query), { rateLimit: mentionCandidates });
@@ -292,10 +293,12 @@ const callerOf = (res: Response): number | null => (typeof res.locals[CALLER] ==
 /**
  * The content Worker's routes. The caller is the content Worker only:
  * `Authorization: Bearer <token>`, one of ARTIFACTS_CONTENT_RAFT_TOKENS,
- * compared in constant time. With none configured every route here answers
- * 404 (core mounts this ahead of its machine-auth `/internal` router, so
- * nothing falls through to it). A refused token is logged with the route and
- * the source address only.
+ * compared in constant time. With none configured nothing here is served:
+ * every request leaves this router (`next("router")`) and goes on, as for any
+ * `/internal` path no route takes, to core's machine-auth `/internal` router
+ * (which has no route under `artifacts-content`) and then the catch-all. A
+ * path the router has no route for falls out the same way. A refused token
+ * is logged with the route and the source address only.
  */
 export function mountArtifactContent(mount: InternalMount): void {
   const contentApi = createArtifactContentApi();
@@ -307,7 +310,7 @@ export function mountArtifactContent(mount: InternalMount): void {
   router.use((req: Request, res: Response, next: NextFunction) => {
     const tokens = contentCallerTokens();
     if (tokens.length === 0) {
-      refuse(res, 404, INTERNAL_ROUTE_NOT_FOUND);
+      next("router");
       return;
     }
     res.locals[CALLER] = matchContentCaller(req.headers.authorization, tokens);

@@ -4,12 +4,13 @@ import {
   AUTH_REFRESH_ROTATED_TOKEN_WAIT_MS,
 } from "@botiverse/raft-shared";
 import {
-  isAuthErrorStatus,
   MissingRefreshTokenError,
   setAuthRefreshAttemptIdOnError,
 } from "./authErrors";
 import { authTokenSync } from "./authTokenSync";
 import { clientRequestHeaders } from "./clientPlatformHint";
+import { isAccessTokenExpired } from "./hostAccessTokenSync";
+import { clearBootRefreshHandle, readBootRefreshHandle } from "../boot/bootRefresh";
 import {
   authStatusBucket,
   emitAuthTrace,
@@ -22,6 +23,8 @@ import type {
   WebSpanHandle,
 } from "./webAuthTrace";
 import { RUNTIME_API_BASE } from "../runtimeEndpoints";
+import { startWebHttpClientSpan } from "./webHttpClientTrace";
+import type { WebHttpClientSpan } from "./webHttpClientTrace";
 
 const API_BASE = RUNTIME_API_BASE;
 const REFRESH_RETRY_DELAYS_MS = [250, 750];
@@ -30,7 +33,7 @@ const REFRESH_RETRY_DELAYS_MS = [250, 750];
 const ROTATED_REFRESH_TOKEN_RETRY_LIMIT = 3;
 const DEFAULT_ROTATED_TOKEN_WAIT_MS = AUTH_REFRESH_ROTATED_TOKEN_WAIT_MS;
 const DEFAULT_ROTATED_TOKEN_POLL_MS = 100;
-const REFRESH_LOCK_NAME = "slock-auth-refresh";
+export const REFRESH_LOCK_NAME = "slock-auth-refresh";
 
 export type RefreshTokens = {
   accessToken: string;
@@ -304,7 +307,10 @@ export function createRefreshCoordinator(params: {
           return tokens;
         } catch (error: any) {
           const status = error?.response?.status as number | undefined;
-          if (isAuthErrorStatus(status)) {
+          // A definitive answer (not a lost reply): adopt another tab's
+          // rotation, else hand it to the verdict (authVerdict: only a 401
+          // ends the session). Never retried with backoff.
+          if (status === 401 || status === 403) {
             const latestRefreshToken = params.readRefreshToken();
             const latestTokens = readRotatedTokens(refreshToken);
             if (latestTokens) {
@@ -377,17 +383,91 @@ export function createRefreshCoordinator(params: {
     }
   }
 
+  /**
+   * Adopt an in-flight or just-completed pre-bundle boot refresh
+   * (`window.__raftBootRefresh`) so the main bundle never sends a second
+   * `POST /auth/refresh` for the same refresh token (avoiding single-use
+   * rotation replay) nor re-rotates the freshly minted token pair.
+   *
+   * Returns fresh tokens when adopted, or `null` to fall back to the normal
+   * refresh path (for example if the boot refresh failed or its token has since
+   * expired).
+   */
+  async function tryAdoptBootRefresh(observedRefreshToken: string): Promise<RefreshTokens | null> {
+    const handle = readBootRefreshHandle();
+    if (!handle) return null;
+
+    if (!handle.done && handle.rt === observedRefreshToken) {
+      try {
+        await handle.p;
+      } catch {
+        // Boot refresh promises never reject, but fail closed onto normal refresh.
+      }
+    }
+
+    if (!handle.done) return null;
+
+    const tokens = handle.ok ? handle.tokens : null;
+    if (
+      tokens
+      && typeof tokens.accessToken === "string"
+      && typeof tokens.refreshToken === "string"
+      && tokens.accessToken
+      && tokens.refreshToken
+    ) {
+      const currentRefresh = params.readRefreshToken();
+      if (
+        handle.rt === observedRefreshToken
+        && currentRefresh === tokens.refreshToken
+        && !isAccessTokenExpired(tokens.accessToken, Date.now())
+      ) {
+        clearBootRefreshHandle(handle);
+        return { accessToken: tokens.accessToken, refreshToken: tokens.refreshToken };
+      }
+    }
+
+    // Boot refresh failed, was superseded by another session, or its minted
+    // access token has since expired: clear the handle and let normal refresh run.
+    clearBootRefreshHandle(handle);
+    return null;
+  }
+
   async function runRefreshWithLock(): Promise<RefreshTokens> {
     const observedRefreshToken = params.readRefreshToken();
     if (!observedRefreshToken) throw new MissingRefreshTokenError();
+    // Even without Web Locks (e.g. non-browser test harnesses), wait for an
+    // in-flight pre-bundle boot refresh of this same token before entering.
+    // Fast-path synchronously when no boot refresh handle exists so normal
+    // callers keep exact microtask ordering.
+    if (readBootRefreshHandle()) {
+      const preLockAdopted = await tryAdoptBootRefresh(observedRefreshToken);
+      if (preLockAdopted) {
+        emitCrossTabSync("adopt_pair", {
+          tokenObservation: "token_pair",
+          rotatedTokenRetries: 0,
+        });
+        return preLockAdopted;
+      }
+    }
     return requestRefreshLock(async () => {
       const latestTokens = readRotatedTokens(observedRefreshToken);
       if (latestTokens) {
+        clearBootRefreshHandle();
         emitCrossTabSync("adopt_pair", {
           tokenObservation: "token_pair",
           rotatedTokenRetries: 0,
         });
         return latestTokens;
+      }
+      if (readBootRefreshHandle()) {
+        const postLockAdopted = await tryAdoptBootRefresh(observedRefreshToken);
+        if (postLockAdopted) {
+          emitCrossTabSync("adopt_pair", {
+            tokenObservation: "token_pair",
+            rotatedTokenRetries: 0,
+          });
+          return postLockAdopted;
+        }
       }
       const latestRefreshToken = params.readRefreshToken();
       if (latestRefreshToken && latestRefreshToken !== observedRefreshToken) {
@@ -426,17 +506,17 @@ function requestBrowserRefreshLock<T>(callback: () => Promise<T>): Promise<T> {
 // This browser profile / desktop install, for the server's durable rotation
 // receipts (the same contract the mobile app uses). Not a secret: alone it
 // replays nothing, the old refresh token is still required.
-const INSTALLATION_ID_KEY = "slock_auth_installation_id";
+export const INSTALLATION_ID_KEY = "slock_auth_installation_id";
 // The attempt id of the stored refresh token, kept so a refresh that failed
 // while the device slept is replayed later as the same attempt. Keyed by a
 // fingerprint of the token, so a new session never reuses an old attempt.
-const REFRESH_ATTEMPT_KEY = "slock_auth_refresh_attempt";
+export const REFRESH_ATTEMPT_KEY = "slock_auth_refresh_attempt";
 const INSTALLATION_ID_PATTERN = /^ari_[0-9a-f]{32}$/;
 const ATTEMPT_ID_PATTERN = /^arf_[0-9a-f]{16}$/;
 
 // FNV-1a, 64-bit. Only tells this token's slot from another's; a collision
 // would merely reuse an attempt id, which the server checks with the token.
-function refreshTokenFingerprint(refreshToken: string): string {
+export function refreshTokenFingerprint(refreshToken: string): string {
   let hash = 0xcbf29ce484222325n;
   for (let i = 0; i < refreshToken.length; i += 1) {
     hash ^= BigInt(refreshToken.charCodeAt(i));
@@ -488,21 +568,51 @@ const browserRefreshCoordinator = createRefreshCoordinator({
   attemptIdForRefreshToken: browserAttemptIdForRefreshToken,
   readInstallationId: readBrowserInstallationId,
   requestRefresh: async (refreshToken, context) => {
-    const { data } = await axios.post(`${API_BASE}/auth/refresh`, { refreshToken }, {
-      timeout: AUTH_REFRESH_REQUEST_TIMEOUT_MS,
-      headers: {
-        ...clientRequestHeaders(),
-        ...(context.authRefreshAttemptId ? { "X-Slock-Auth-Refresh-Attempt-Id": context.authRefreshAttemptId } : {}),
-        // The server rejects an installation id without an attempt id (400).
-        ...(context.authRefreshAttemptId && context.authRefreshInstallationId
-          ? { "X-Slock-Auth-Installation-Id": context.authRefreshInstallationId }
-          : {}),
-      },
-    });
-    return {
-      accessToken: data.accessToken,
-      refreshToken: data.refreshToken,
-    };
+    let httpSpan: WebHttpClientSpan | null = null;
+    try {
+      httpSpan = startWebHttpClientSpan("POST", "/auth/refresh", undefined, API_BASE);
+    } catch {
+      httpSpan = null;
+    }
+    try {
+      const response = await axios.post(`${API_BASE}/auth/refresh`, { refreshToken }, {
+        timeout: AUTH_REFRESH_REQUEST_TIMEOUT_MS,
+        headers: {
+          ...clientRequestHeaders(),
+          ...(httpSpan ? { traceparent: httpSpan.traceparent } : {}),
+          ...(context.authRefreshAttemptId ? { "X-Slock-Auth-Refresh-Attempt-Id": context.authRefreshAttemptId } : {}),
+          // The server rejects an installation id without an attempt id (400).
+          ...(context.authRefreshAttemptId && context.authRefreshInstallationId
+            ? { "X-Slock-Auth-Installation-Id": context.authRefreshInstallationId }
+            : {}),
+        },
+      });
+      try {
+        httpSpan?.end({
+          statusCode: response.status,
+          responseHeaders: response.headers,
+        });
+      } catch {
+        // HTTP tracing is diagnostic-only and must never block token refresh.
+      }
+      return {
+        accessToken: response.data.accessToken,
+        refreshToken: response.data.refreshToken,
+      };
+    } catch (error: unknown) {
+      const response = (error as { response?: { status?: number; headers?: unknown } } | null)?.response;
+      try {
+        httpSpan?.end({
+          statusCode: response?.status,
+          cancelled: axios.isCancel(error),
+          failure: error,
+          responseHeaders: response?.headers,
+        });
+      } catch {
+        // Diagnostic only.
+      }
+      throw error;
+    }
   },
 });
 

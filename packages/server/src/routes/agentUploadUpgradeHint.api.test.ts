@@ -44,6 +44,7 @@ import { resetStorageForTests } from "../services/storageService";
 import { getLegacyAttachmentFileSizeLimitBytes } from "../services/attachmentUploadPolicy";
 import type { AttachmentUploadSessionService } from "./attachmentUploadSessions";
 import { useStripeBillingConfigured } from "../test/stripeBillingEnv";
+import { __setAgentHistoryBlockStoreForTests } from "../services/agentHistoryBlocks";
 
 // Every case here is refused before a session is made; a size refusal reads
 // the service's capabilities (does it take direct uploads?) to know what Pro
@@ -205,6 +206,24 @@ test("an upload over the monthly quota offers the upgrade card for the channel o
     const legacy = await refusal(await upload(app.baseUrl, computerKey, room.id, `/internal/agent/${agent.id}/upload`), 403);
     assert.equal(legacy.errorCode, "FILE_UPLOAD_QUOTA_EXCEEDED");
     assert.equal(legacy.suggestedNextAction, roomHint);
+  });
+});
+
+test("an agent's attachment upload refused for the quota is counted for the upload dialog (task #25), once per conversation and day", async ({ app }) => {
+  await withLocalUploads(async () => {
+    const { server, agent, room, apiKey } = await seedWorld();
+    await useUpQuota(server.id);
+    const added: string[] = [];
+    __setAgentHistoryBlockStoreForTests({
+      add: async (key, member) => { added.push(`${key.split(":").slice(0, 2).join(":")} ${member}`); },
+      sizes: async (keys) => keys.map(() => 0),
+    });
+    try {
+      await refusal(await upload(app.baseUrl, apiKey, room.id), 403);
+      assert.deepEqual(added, [`agent-upload-blocked:${server.id} ${agent.id}:${room.id}`]);
+    } finally {
+      __setAgentHistoryBlockStoreForTests(null);
+    }
   });
 });
 

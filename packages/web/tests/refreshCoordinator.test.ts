@@ -1,4 +1,10 @@
 import assert from "node:assert/strict";
+import {
+  BOOT_REFRESH_GLOBAL,
+  clearBootRefreshHandle,
+  readAlreadyRotatedBootTokens,
+} from "../src/boot/bootRefresh";
+import type { BootRefreshHandle } from "../src/boot/bootRefresh";
 import { authRefreshAttemptIdFromError } from "../src/utils/authErrors";
 import { createRefreshCoordinator } from "../src/utils/refreshCoordinator";
 import {
@@ -472,4 +478,202 @@ test("a session stored while a refresh is out wins: the old session's answer is 
   assert.equal(writes, 0, "the old session's tokens are not written");
   assert.deepEqual(result, { accessToken: "at_new", refreshToken: "rt_new" });
   assert.equal(storedRefreshToken, "rt_new");
+});
+
+function makeAccessJwt(expOffsetSec: number): string {
+  const b64 = (v: unknown) => Buffer.from(JSON.stringify(v)).toString("base64url");
+  return `${b64({ alg: "HS256" })}.${b64({ sub: "user-1", type: "access", exp: Math.floor(Date.now() / 1000) + expOffsetSec })}.sig`;
+}
+
+test("adopts an in-flight pre-bundle boot refresh without issuing a duplicate refresh request", async () => {
+  const freshAt = makeAccessJwt(3600);
+  let storedAccessToken = makeAccessJwt(-600);
+  let storedRefreshToken = "rt_boot_1";
+  let requestCalls = 0;
+
+  let finishBoot!: () => void;
+  const handle: BootRefreshHandle = {
+    rt: "rt_boot_1",
+    done: false,
+    ok: false,
+    tokens: null,
+    p: new Promise((resolve) => {
+      finishBoot = () => {
+        storedAccessToken = freshAt;
+        storedRefreshToken = "rt_boot_2";
+        handle.done = true;
+        handle.ok = true;
+        handle.tokens = { accessToken: freshAt, refreshToken: "rt_boot_2" };
+        resolve({ ok: true, tokens: handle.tokens });
+      };
+    }),
+  };
+  (globalThis as Record<string, unknown>)[BOOT_REFRESH_GLOBAL] = handle;
+
+  try {
+    const coordinator = createRefreshCoordinator({
+      readAccessToken: () => storedAccessToken,
+      readRefreshToken: () => storedRefreshToken,
+      writeTokens: (tokens) => {
+        storedAccessToken = tokens.accessToken;
+        storedRefreshToken = tokens.refreshToken;
+      },
+      requestRefresh: async () => {
+        requestCalls += 1;
+        return { accessToken: "should-not-run", refreshToken: "should-not-run" };
+      },
+    });
+
+    const pending = coordinator.refresh();
+    finishBoot();
+    const result = await pending;
+
+    assert.equal(requestCalls, 0, "must adopt boot refresh without sending a second POST /auth/refresh");
+    assert.deepEqual(result, { accessToken: freshAt, refreshToken: "rt_boot_2" });
+    assert.equal((globalThis as Record<string, unknown>)[BOOT_REFRESH_GLOBAL], undefined, "consumed boot handle is cleared");
+  } finally {
+    clearBootRefreshHandle();
+  }
+});
+
+test("stale completed boot refresh handle does not mask a later genuine 401 refresh of the new token", async () => {
+  const bootAccess = makeAccessJwt(3600);
+  const rotatedAccess = makeAccessJwt(7200);
+  let storedAccessToken = bootAccess;
+  let storedRefreshToken = "rt_boot_2";
+  let requestCalls = 0;
+
+  const handle: BootRefreshHandle = {
+    rt: "rt_boot_1",
+    done: true,
+    ok: true,
+    tokens: { accessToken: bootAccess, refreshToken: "rt_boot_2" },
+    p: Promise.resolve({ ok: true, tokens: { accessToken: bootAccess, refreshToken: "rt_boot_2" } }),
+  };
+  (globalThis as Record<string, unknown>)[BOOT_REFRESH_GLOBAL] = handle;
+
+  try {
+    const coordinator = createRefreshCoordinator({
+      readAccessToken: () => storedAccessToken,
+      readRefreshToken: () => storedRefreshToken,
+      writeTokens: (tokens) => {
+        storedAccessToken = tokens.accessToken;
+        storedRefreshToken = tokens.refreshToken;
+      },
+      requestRefresh: async (rt) => {
+        requestCalls += 1;
+        assert.equal(rt, "rt_boot_2");
+        return { accessToken: rotatedAccess, refreshToken: "rt_boot_3" };
+      },
+    });
+
+    const result = await coordinator.refresh();
+    assert.equal(requestCalls, 1, "genuine refresh of rt_boot_2 must run after boot already finished");
+    assert.deepEqual(result, { accessToken: rotatedAccess, refreshToken: "rt_boot_3" });
+    assert.equal((globalThis as Record<string, unknown>)[BOOT_REFRESH_GLOBAL], undefined, "stale boot handle is cleared");
+  } finally {
+    clearBootRefreshHandle();
+  }
+});
+
+test("readAlreadyRotatedBootTokens adopts rotated localStorage tokens for boot_expired and clears handle", () => {
+  const freshAt = makeAccessJwt(3600);
+  const expiredAt = makeAccessJwt(-600);
+  const ls = stubLocalStorage({
+    slock_access_token: freshAt,
+    slock_refresh_token: "rt_boot_2",
+  });
+  (globalThis as Record<string, unknown>)[BOOT_REFRESH_GLOBAL] = {
+    rt: "rt_boot_1",
+    done: true,
+    ok: true,
+    tokens: { accessToken: freshAt, refreshToken: "rt_boot_2" },
+    p: Promise.resolve({ ok: true }),
+  };
+
+  try {
+    // Same refresh token -> not rotated yet -> null.
+    assert.equal(readAlreadyRotatedBootTokens("rt_boot_2", () => false), null);
+    // Expired stored access token -> must not adopt.
+    localStorage.setItem("slock_access_token", expiredAt);
+    assert.equal(readAlreadyRotatedBootTokens("rt_boot_1", (t) => t === expiredAt), null);
+    // Rotated fresh token pair -> adopted and boot handle cleared.
+    localStorage.setItem("slock_access_token", freshAt);
+    const adopted = readAlreadyRotatedBootTokens("rt_boot_1", (t) => t === expiredAt);
+    assert.deepEqual(adopted, { accessToken: freshAt, refreshToken: "rt_boot_2" });
+    assert.equal((globalThis as Record<string, unknown>)[BOOT_REFRESH_GLOBAL], undefined);
+  } finally {
+    ls.restore();
+    clearBootRefreshHandle();
+  }
+});
+
+test("expired or failed pre-bundle boot refresh falls back cleanly to normal refresh without clearing tokens", async () => {
+  let storedAccessToken = makeAccessJwt(-600);
+  let storedRefreshToken = "rt_fail_1";
+  let requestCalls = 0;
+
+  const failedHandle: BootRefreshHandle = {
+    rt: "rt_fail_1",
+    done: true,
+    ok: false,
+    tokens: null,
+    p: Promise.resolve({ ok: false }),
+  };
+  (globalThis as Record<string, unknown>)[BOOT_REFRESH_GLOBAL] = failedHandle;
+
+  try {
+    const freshAt = makeAccessJwt(3600);
+    const coordinator = createRefreshCoordinator({
+      readAccessToken: () => storedAccessToken,
+      readRefreshToken: () => storedRefreshToken,
+      writeTokens: (tokens) => {
+        storedAccessToken = tokens.accessToken;
+        storedRefreshToken = tokens.refreshToken;
+      },
+      requestRefresh: async (rt) => {
+        requestCalls += 1;
+        assert.equal(rt, "rt_fail_1");
+        return { accessToken: freshAt, refreshToken: "rt_fail_2" };
+      },
+    });
+
+    const result = await coordinator.refresh();
+    assert.equal(requestCalls, 1);
+    assert.deepEqual(result, { accessToken: freshAt, refreshToken: "rt_fail_2" });
+
+    // An old boot handle whose minted accessToken has since expired must NOT block a later refresh.
+    const staleAt = makeAccessJwt(-60);
+    storedAccessToken = staleAt;
+    storedRefreshToken = "rt_fail_2";
+    const staleHandle: BootRefreshHandle = {
+      rt: "rt_fail_1",
+      done: true,
+      ok: true,
+      tokens: { accessToken: staleAt, refreshToken: "rt_fail_2" },
+      p: Promise.resolve({ ok: true, tokens: { accessToken: staleAt, refreshToken: "rt_fail_2" } }),
+    };
+    (globalThis as Record<string, unknown>)[BOOT_REFRESH_GLOBAL] = staleHandle;
+
+    const freshAt2 = makeAccessJwt(3600);
+    const coordinator2 = createRefreshCoordinator({
+      readAccessToken: () => storedAccessToken,
+      readRefreshToken: () => storedRefreshToken,
+      writeTokens: (tokens) => {
+        storedAccessToken = tokens.accessToken;
+        storedRefreshToken = tokens.refreshToken;
+      },
+      requestRefresh: async (rt) => {
+        requestCalls += 1;
+        assert.equal(rt, "rt_fail_2");
+        return { accessToken: freshAt2, refreshToken: "rt_fail_3" };
+      },
+    });
+
+    const result2 = await coordinator2.refresh();
+    assert.equal(requestCalls, 2, "expired boot handle must be ignored so later rotation proceeds");
+    assert.deepEqual(result2, { accessToken: freshAt2, refreshToken: "rt_fail_3" });
+  } finally {
+    clearBootRefreshHandle();
+  }
 });

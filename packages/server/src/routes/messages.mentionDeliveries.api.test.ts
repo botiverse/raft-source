@@ -40,13 +40,16 @@ test("only the author with current conversation access sees coarse failures; den
   assert.equal(result.status, 200);
   assert.deepEqual(await result.json(), { messageId: s.message.id, deliveries: [{ targetId: s.agent.id, targetHandle: "original-name", outcome: "lost", reasonCategory: "unclassified" }] });
   for (const [human, server, url] of [
-    [s.peer, s.server, path], [s.author, s.otherServer, path],
+    [s.peer, s.server, path],
     [s.author, s.server, `/api/messages/${randomUUID()}/mention-deliveries`],
   ] as const) {
     const denied = await http.as(human, server).get(url);
     assert.equal(denied.status, 404);
     assert.deepEqual(await denied.json(), { status: "NOT_JOINABLE" });
   }
+  // The author with their other server's header: the message names its server (middleware/serverFromResource.ts).
+  const staleHeader = await http.as(s.author, s.otherServer).get(path);
+  assert.equal(staleHeader.status, 200);
   await getDb().delete(channelHumans).where(eq(channelHumans.userId, s.author.id));
   const revoked = await http.as(s.author, s.server).get(path);
   assert.equal(revoked.status, 404);

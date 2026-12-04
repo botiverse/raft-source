@@ -31,8 +31,20 @@ import {
 } from "../lib/actorPermissions";
 import { prepareActionCard } from "./actionCardsService";
 import { agentFindableBy } from "./agentMemberListPolicy";
-import { mcpPersonalAccountsEnabled, personalOwnerRefusal } from "./managedMcpPersonalAccounts";
+import {
+  isNonGuestMemberRole,
+  liveServerMemberRole,
+  mcpPersonalAccountsEnabled,
+  roleCanAlwaysConnectPersonal,
+} from "./managedMcpPersonalAccounts";
 import { admittedMcpAccount, admittedMcpConnectionId } from "./managedMcpService";
+import {
+  liveUserDisplayName,
+  readSignedInByDeparted,
+  signedInByView,
+  type ManagedMcpSignedInBy,
+  type SignedInByLookup,
+} from "./managedMcpSignedInBy";
 
 /**
  * Drizzle wraps driver errors, so the Postgres SQLSTATE lives on the cause chain rather than on the
@@ -183,18 +195,24 @@ export interface McpConnectionCardAccountOption {
 export interface McpConnectionCardOptions {
   /**
    * The viewer's own ready personal Connections of this App (any may be given to the Agent: PUT
-   * /api/mcp/connections/:connectionId/agents/:agentId), listed while the viewer may hold one (a
-   * member, not a guest) and the Agent is one they can find. `canConnectPersonal`: they may also sign
-   * in a new one (`oauth/start` with `kind: "personal"`): the App's members_can_connect is on and it
-   * signs in with OAuth.
+   * /api/mcp/connections/:connectionId/agents/:agentId), plus any non-ready personal Connection
+   * currently granted to this Agent (so the Agent Apps drawer can show its status and take it back
+   * via DELETE /api/mcp/connections/:connectionId/agents/:agentId; the Connect card filters to
+   * `status === "ready"`), listed while the viewer may hold one (a member, not a guest) and the
+   * Agent is one they can find. `canConnectPersonal`: they may also sign in a new one (`oauth/start`
+   * with `kind: "personal"`): the App signs in with OAuth and either `members_can_connect` is on or
+   * the viewer is a Server admin (`roleCanAlwaysConnectPersonal`).
    */
   personal: { connections: McpConnectionCardAccountOption[]; canConnectPersonal: boolean };
   /**
    * Server managers only (`viewerRole: "server_manager"`): every ready shared Connection and the
-   * default (`allAgents`, whatever its status), each with the Agents pinned to it. Choosing one pins
-   * the Agent. `canConnectShared` is `canAuthorizeNew`.
+   * default (`allAgents`, whatever its status), each with the Agents pinned to it and who signed in.
+   * Choosing one pins the Agent. `canConnectShared` is `canAuthorizeNew`.
    */
-  shared?: { connections: Array<McpConnectionCardAccountOption & { allAgents: boolean }>; canConnectShared: boolean };
+  shared?: {
+    connections: Array<McpConnectionCardAccountOption & { allAgents: boolean; signedInBy: ManagedMcpSignedInBy }>;
+    canConnectShared: boolean;
+  };
 }
 
 /**
@@ -365,7 +383,8 @@ async function withAccountChoices(view: McpConnectionAuthorizationView, ctx: {
     .limit(1) : [];
   if (!agent) return nothing;
 
-  const mayHoldPersonal = await personalOwnerRefusal(db, { serverId: ctx.serverId, userId: ctx.viewerUserId }) === null;
+  const liveRole = await liveServerMemberRole(db, ctx.serverId, ctx.viewerUserId);
+  const mayHoldPersonal = isNonGuestMemberRole(liveRole);
   const isServerManager = ctx.viewerRole === "server_manager";
   const rows = await db
     .select({
@@ -376,17 +395,26 @@ async function withAccountChoices(view: McpConnectionAuthorizationView, ctx: {
       isServerDefault: managedMcpCredentials.isServerDefault,
       ownerKind: managedMcpCredentials.ownerKind,
       ownerUserId: managedMcpCredentials.ownerUserId,
+      signedInByUserId: managedMcpCredentials.signedInByUserId,
     })
     .from(managedMcpCredentials)
     .where(and(eq(managedMcpCredentials.serverId, ctx.serverId), eq(managedMcpCredentials.mcpServerId, ctx.mcpServerId)))
     .orderBy(asc(managedMcpCredentials.createdAt), asc(managedMcpCredentials.id));
-  const mine = mayHoldPersonal
-    ? rows.filter((row) => row.ownerKind === "personal" && row.ownerUserId === ctx.viewerUserId && row.authStatus === "ready")
+  const myPersonalRows = mayHoldPersonal
+    ? rows.filter((row) => row.ownerKind === "personal" && row.ownerUserId === ctx.viewerUserId)
     : [];
   const shared = isServerManager
     ? rows.filter((row) => row.ownerKind === "shared" && (row.authStatus === "ready" || row.isServerDefault))
     : [];
-  const agentsOf = await agentsGivenConnections(db, ctx.serverId, ctx.viewerUserId, mine.map((row) => row.id), shared.map((row) => row.id));
+  const [agentsOf, signedInPeople] = await Promise.all([
+    agentsGivenConnections(db, ctx.serverId, ctx.viewerUserId, myPersonalRows.map((row) => row.id), shared.map((row) => row.id)),
+    shared.length === 0
+      ? Promise.resolve(new Map<string, SignedInByLookup>())
+      : readSignedInByDeparted(db, ctx.serverId, shared.map((row) => row.signedInByUserId)),
+  ]);
+  // Include the viewer's own ready personal Connections, plus any non-ready personal Connection
+  // currently granted to this Agent so the drawer can show its status and take it back via DELETE.
+  const mine = myPersonalRows.filter((row) => row.authStatus === "ready" || (agentsOf.get(row.id)?.includes(ctx.agentId) ?? false));
   const option = (row: (typeof rows)[number]): McpConnectionCardAccountOption => ({
     connectionId: row.id,
     name: row.name,
@@ -397,10 +425,21 @@ async function withAccountChoices(view: McpConnectionAuthorizationView, ctx: {
   const options: McpConnectionCardOptions = {
     personal: {
       connections: mine.map(option),
-      canConnectPersonal: mayHoldPersonal && ctx.app.authMode === "oauth" && ctx.app.membersCanConnect,
+      canConnectPersonal: mayHoldPersonal
+        && ctx.app.authMode === "oauth"
+        && (ctx.app.membersCanConnect || roleCanAlwaysConnectPersonal(liveRole)),
     },
     ...(isServerManager
-      ? { shared: { connections: shared.map((row) => ({ ...option(row), allAgents: row.isServerDefault })), canConnectShared: ctx.canAuthorizeNew } }
+      ? {
+          shared: {
+            connections: shared.map((row) => ({
+              ...option(row),
+              allAgents: row.isServerDefault,
+              signedInBy: signedInByView(row.signedInByUserId, signedInPeople),
+            })),
+            canConnectShared: ctx.canAuthorizeNew,
+          },
+        }
       : {}),
   };
   // Someone with nothing to do here learns nothing more than an observer did (no account, no owner).
@@ -450,11 +489,11 @@ async function currentAccount(
   let owner: Pick<McpConnectionCardAccount, "ownerUserId" | "ownerDisplayName"> = {};
   if (used.ownerKind === "personal" && used.ownerUserId) {
     const [person] = await getDb()
-      .select({ name: users.name, displayName: users.displayName })
+      .select({ name: users.name, displayName: users.displayName, retiredAt: users.retiredAt })
       .from(users)
       .where(eq(users.id, used.ownerUserId))
       .limit(1);
-    owner = { ownerUserId: used.ownerUserId, ownerDisplayName: person?.displayName ?? person?.name ?? null };
+    owner = { ownerUserId: used.ownerUserId, ownerDisplayName: person ? liveUserDisplayName(person) : null };
   }
   return {
     kind: admitted.kind,

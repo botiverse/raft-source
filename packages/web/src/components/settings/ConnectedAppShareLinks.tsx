@@ -20,6 +20,7 @@ import {
   ListRowDescription,
   ListRowGroup,
   ListRowTitle,
+  helperText,
 } from "@botiverse/raft-ui";
 import api from "../../api/client";
 import { shareableWebOrigin } from "../../utils/desktopShell";
@@ -214,7 +215,7 @@ export function ConnectedAppShareLinks<TClient>({
       <div>
         <FormField
           label={formatMessage({ id: "settings.connectedApps.shareTargetLabel" })}
-          hint={formatMessage({ id: "settings.connectedApps.shareTargetHint" })}
+          hint={helperText(formatMessage({ id: "settings.connectedApps.shareTargetHint" }), { why: "consequence", about: "share link" })}
           error={targetError || undefined}
           htmlFor={inputId}
           size="compact"

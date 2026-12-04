@@ -25,6 +25,7 @@ import {
 import { getProductEventSink } from "../services/productEventIngest";
 import { setRequestTraceErrorCode, setRequestTraceLimitSide, setRequestTraceRefusedCodes } from "../middleware/requestObservability";
 import { sendJsonServerError } from "./errorResponse";
+import { publishChannelUpdate } from "../services/channelRealtimeEvents";
 import { noteLimitPaywallHit } from "./paywallHit";
 
 /**
@@ -44,7 +45,6 @@ const CONNECT_ERROR_STATUS: Record<externalInviteConnectService.ExternalConnectE
   server_membership_required: 403,
   approver_lost_role: 403,
   request_not_found: 404,
-  guests_present: 409,
   connect_in_progress: 409,
   approval_in_progress: 409,
   already_connected: 409,
@@ -56,6 +56,8 @@ const CONNECT_ERROR_STATUS: Record<externalInviteConnectService.ExternalConnectE
   guest_has_computer: 409,
   connect_unavailable: 409,
   channel_name_taken: 409,
+  channel_public_confirm_required: 409,
+  channel_public_admin_required: 403,
 };
 
 /**
@@ -229,7 +231,16 @@ async function sendConnectResult(req: Request, res: Response, result: externalIn
 }
 
 function connectDeps(req: Request): externalInviteConnectService.ExternalConnectDeps {
-  return { revalidateExternalPrivacy: req.app.get("slackBridgePrivacyRevalidator") };
+  return {
+    revalidateExternalPrivacy: req.app.get("slackBridgePrivacyRevalidator"),
+    // A member's invite that made a public channel private (confirmed): as a send that does.
+    onMadePrivate: (channel) => publishChannelUpdate(req.app.get("io"), channel),
+  };
+}
+
+/** A connect's `makePrivate` (a member's invite on a public channel: publicChannelPrivacy); passed as sent, only `true` confirms. */
+function makePrivateOf(req: Request): { makePrivate?: unknown } {
+  return { makePrivate: (req.body as { makePrivate?: unknown } | null)?.makePrivate };
 }
 
 // The signed-out landing page of an invite link (#wg-rbac:#39): no sign-in,
@@ -264,6 +275,7 @@ externalInviteRouter.get("/:token", requireAuth, async (req, res) => {
     const found = await externalInviteService.getExternalInvitePageForInvitee(String(req.params.token), req.userId!);
     if (!found) {
       setRequestTraceErrorCode(res, INVALID_INVITE_TRACE_CODE);
+// refusal-ok: must stay byte-identical to the preview 404 and the accept path's invalid-invite body, so a link holder can't tell why an invite is unavailable
       res.status(404).json(INVALID_INVITE_BODY);
       return;
     }
@@ -334,7 +346,7 @@ externalInviteRouter.post("/:token/connect", requireAuth, requireVerified, async
   const serverId = (req.body as { serverId?: unknown } | null)?.serverId;
   const row = { path: "connect", multi: false, server: namedServer(serverId) } as const;
   try {
-    const result = await externalInviteConnectService.connectServerWithInvite(String(req.params.token), req.userId!, serverId, connectDeps(req));
+    const result = await externalInviteConnectService.connectServerWithInvite(String(req.params.token), req.userId!, serverId, connectDeps(req), makePrivateOf(req));
     await sendConnectResult(req, res, result);
     recordConnectFinished(req, [{ ...row, outcome: { result: result.state }, host: { inviteToken: String(req.params.token) } }]);
   } catch (err) {
@@ -350,7 +362,7 @@ externalInviteRouter.post("/:token/connect", requireAuth, requireVerified, async
 externalInviteRouter.post("/:token/connect-servers", requireAuth, requireVerified, async (req, res) => {
   const selections = (req.body as { servers?: unknown } | null)?.servers;
   try {
-    const result = await externalInviteConnectService.connectServersWithInvite(String(req.params.token), req.userId!, selections, connectDeps(req));
+    const result = await externalInviteConnectService.connectServersWithInvite(String(req.params.token), req.userId!, selections, connectDeps(req), makePrivateOf(req));
     await publishExternalConnections(req, result.connections);
     noteServerConnectPaywallHits(req, result.servers);
     res.json({ servers: result.servers.map(serializeServerConnectOutcome) });
@@ -375,7 +387,7 @@ externalInviteRouter.post("/:token/connect-new-server", requireAuth, requireVeri
         const server = await createServerAsOwner(req.body, req.userId!);
         recordServerCreated(req, server, req.userId!);
         return server;
-      }, connectDeps(req),
+      }, connectDeps(req), makePrivateOf(req),
     );
     serverId = created.serverId;
     await sendConnectResult(req, res, created.result, { serverId });

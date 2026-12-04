@@ -8,6 +8,7 @@ import { listAccountAppLogins, revokeAccountAppLogin } from "../services/oauthAc
 import { getProductEventSink } from "../services/productEventIngest";
 import { recordServerProductEvent } from "../services/serverProductEvents";
 import { sendJsonServerError } from "./errorResponse";
+import { refuse } from "../lib/refusal";
 
 // The signed-in user's own account-level state. Mounted under /api/me with
 // requireAuth + requireVerified (no server context).
@@ -39,7 +40,7 @@ meRouter.patch("/notification-settings", async (req, res) => {
   const now = currentDate();
   const parsed = notificationSettings.parseAccountSettingsPatch(req.body, now);
   if (!parsed.ok) {
-    res.status(400).json({ error: parsed.error });
+    refuse(res, 400, { code: "invalid_request", error: parsed.error });
     return;
   }
   try {
@@ -52,6 +53,7 @@ meRouter.patch("/notification-settings", async (req, res) => {
     if (!switchOn) delete patch.followedThreadReplies;
     const result = await notificationSettings.updateAccountNotificationSettings(userId, patch);
     if (result.kind === "version_conflict") {
+      // refusal-ok: error is the word version_conflict; top-level settings is the current state the web adopts on conflict (web notifications/notificationApi.ts)
       res.status(409).json({ error: "version_conflict", settings: accountSettingsForClient(result.settings, switchOn) });
       return;
     }
@@ -83,7 +85,8 @@ meRouter.patch("/notification-settings", async (req, res) => {
 
 // The Apps the person signed in to with their Raft account (account-mode Login
 // with Raft, RFC 079 phase 3a design §3.2): each active account-mode consent,
-// newest first. The person's own data; never cached.
+// newest first, then each App that knows them through a successful card
+// execute (`kind: "card"`, #proj-apps:#130). The person's own data; never cached.
 meRouter.get("/app-logins", async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   try {
@@ -95,6 +98,7 @@ meRouter.get("/app-logins", async (req, res) => {
       logoUrl: login.logoUrl,
       scopes: login.scopes,
       grantedAt: login.grantedAt.toISOString(),
+      kind: login.kind,
     })));
   } catch (err) {
     sendJsonServerError(req, res, {
@@ -106,7 +110,8 @@ meRouter.get("/app-logins", async (req, res) => {
 });
 
 // Revokes everything one App holds of the person (its open requests, tokens
-// and consents, on every Server and none). `:clientId` is the App's public
+// and consents, on every Server and none; and what it knows of them through a
+// card execute, for an App in either login mode). `:clientId` is the App's public
 // client key, as the list gives it. Always 204, whether or not the key names
 // an App or the person ever used it, so it tells nobody which Apps exist. No
 // step-up: it only removes access.

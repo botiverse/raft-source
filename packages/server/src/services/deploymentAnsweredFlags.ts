@@ -7,8 +7,9 @@
  * can run: the same for every server and user, never a Feature Flag Admin
  * row, whose rules, kill switch and default no longer count. Who retires the
  * flag registers the answer (Artifacts: apps/artifacts/deployment.ts, through
- * platform/flags.ts); featureFlagService.ts evaluateFeatureFlags asks here
- * first.
+ * platform/flags.ts; the retired core `task_v2_conversations_v0`:
+ * featureFlagService.ts, at its load); featureFlagService.ts
+ * evaluateFeatureFlags asks here first.
  *
  * A module of its own, importing nothing: an app registers at its load, and
  * that must not depend on the flag service's own module graph.

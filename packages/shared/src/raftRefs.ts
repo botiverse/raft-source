@@ -42,6 +42,19 @@ export function formatRaftChannelTaskRef(channelName: string, taskNumber: number
 export function formatRaftDmTaskRef(peerName: string, taskNumber: number): RaftDmTaskTargetString {
   return `dm:@${peerName}${RAFT_TASK_REF_SEPARATOR}${taskNumber}`;
 }
+
+/**
+ * The address family of an Agent Lounge: `lounge:@agent` names the lounge of
+ * the agent currently called `agent` (a thread `lounge:@agent:<short>`, a task
+ * `lounge:@agent:#7`). The lounge is still an ordinary channel, also
+ * reachable by its `#name`.
+ */
+export const RAFT_LOUNGE_TARGET_PREFIX = "lounge:@";
+
+/** `lounge:@agent:#7` for task 7 of `agent`'s lounge. */
+export function formatRaftLoungeTaskRef(agentName: string, taskNumber: number): RaftLoungeTaskTargetString {
+  return `lounge:@${agentName}${RAFT_TASK_REF_SEPARATOR}${taskNumber}`;
+}
 export const RAFT_REF_COMPUTER_ID_PATTERN = String.raw`[\da-f]{8}-[\da-f]{4}-[1-5][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}`;
 export const RAFT_REF_APP_ID_PATTERN = String.raw`[a-z][a-z0-9]*(?:\.[a-z][a-z0-9]*)+`;
 
@@ -134,6 +147,34 @@ export function createRaftMalformedDmKindRefRegex(): RegExp {
   return new RegExp(String.raw`dm:@[\w.-]+~[\w.~-]*(?::${RAFT_REF_THREAD_SHORT_ID_PATTERN})?`, "giu");
 }
 
+// A lounge agent name ends the token: `lounge:@ops.x` is no lounge ref.
+const RAFT_LOUNGE_AGENT_PATTERN = String.raw`${RAFT_REF_USER_NAME_PATTERN}(?![\p{L}\p{N}_.~-])`;
+
+export function createRaftLoungeThreadRefRegex(): RegExp {
+  return new RegExp(`lounge:@(${RAFT_LOUNGE_AGENT_PATTERN}):(${RAFT_REF_THREAD_SHORT_ID_PATTERN})(?![\\p{L}\\p{N}_-])`, "giu");
+}
+
+export function createRaftLoungeRefRegex(): RegExp {
+  return new RegExp(`lounge:@(${RAFT_LOUNGE_AGENT_PATTERN})`, "giu");
+}
+
+/** A task in a lounge, `lounge:@agent:#7`. Match it before `lounge:@agent`. Groups: agent, task number. */
+export function createRaftLoungeTaskRefRegex(): RegExp {
+  return new RegExp(
+    `lounge:@(${RAFT_LOUNGE_AGENT_PATTERN})${RAFT_TASK_REF_SEPARATOR_PATTERN}(${RAFT_REF_TASK_NUMBER_PATTERN})${RAFT_TASK_REF_END_PATTERN}`,
+    "giu",
+  );
+}
+
+/**
+ * Any `lounge:@…` token. Run after the valid lounge passes: what they did not
+ * claim (`lounge:@ops.x`, `lounge:@ops~agent`) stays plain text rather than
+ * degrading into a link to someone else (`@ops`).
+ */
+export function createRaftMalformedLoungeRefRegex(): RegExp {
+  return new RegExp(String.raw`lounge:@[\p{L}\p{N}_.~-]*(?::[\p{L}\p{N}_#-]*)?`, "giu");
+}
+
 export function createRaftMessageRefRegex(): RegExp {
   return new RegExp(
     `#(${RAFT_REF_CHANNEL_NAME_PATTERN})(?::(${RAFT_REF_THREAD_SHORT_ID_PATTERN}))?\\s+msg=(${RAFT_REF_MESSAGE_ID_PATTERN})`,
@@ -174,13 +215,15 @@ export type RaftRefTarget =
   | { kind: "channel-thread"; channelName: string; threadShortId: string }
   | { kind: "dm"; peerName: string }
   | { kind: "dm-thread"; peerName: string; threadShortId: string }
+  | { kind: "lounge"; agentName: string }
+  | { kind: "lounge-thread"; agentName: string; threadShortId: string }
   /**
-   * A task ref. `channelName` (`#channel:#7`) or `peerName` (`dm:@peer:#7`)
-   * names the conversation the task belongs to; neither set is the legacy
-   * `task #7`, which readers resolve in the conversation they are reading.
-   * At most one of the two is set.
+   * A task ref. `channelName` (`#channel:#7`), `peerName` (`dm:@peer:#7`) or
+   * `loungeAgentName` (`lounge:@agent:#7`) names the conversation the task
+   * belongs to; none set is the legacy `task #7`, which readers resolve in the
+   * conversation they are reading. At most one of them is set.
    */
-  | { kind: "task"; taskNumber: number; channelName?: string; peerName?: string }
+  | { kind: "task"; taskNumber: number; channelName?: string; peerName?: string; loungeAgentName?: string }
   | {
       kind: "message";
       channelName: string;
@@ -190,6 +233,12 @@ export type RaftRefTarget =
   | {
       kind: "dm-message";
       peerName: string;
+      messageId: string;
+      threadParentShortId: string | null;
+    }
+  | {
+      kind: "lounge-message";
+      agentName: string;
       messageId: string;
       threadParentShortId: string | null;
     };
@@ -218,8 +267,14 @@ export type RaftTargetString =
   | `#${string} msg=${string}` // message, top-level
   | `#${string}:${string} msg=${string}` // message, in a thread
   | `dm:@${string} msg=${string}` // dm message, top-level
-  | `dm:@${string}:${string} msg=${string}`; // dm message, in a thread
+  | `dm:@${string}:${string} msg=${string}` // dm message, in a thread
+  | `lounge:@${string}` // lounge
+  | `lounge:@${string}:${string}` // lounge-thread
+  | RaftLoungeTaskTargetString // task in a lounge
+  | `lounge:@${string} msg=${string}` // lounge message, top-level
+  | `lounge:@${string}:${string} msg=${string}`; // lounge message, in a thread
 
+export type RaftLoungeTaskTargetString = `lounge:@${string}${typeof RAFT_TASK_REF_SEPARATOR}${number}`;
 export type RaftChannelTaskTargetString = `#${string}${typeof RAFT_TASK_REF_SEPARATOR}${number}`;
 export type RaftDmTaskTargetString = `dm:@${string}${typeof RAFT_TASK_REF_SEPARATOR}${number}`;
 
@@ -254,6 +309,20 @@ const DM_MESSAGE_RE = new RegExp(
   "iu",
 );
 
+const LOUNGE_RE = new RegExp(String.raw`^lounge:@(${RAFT_REF_USER_NAME_PATTERN})$`, "iu");
+const LOUNGE_THREAD_RE = new RegExp(
+  String.raw`^lounge:@(${RAFT_REF_USER_NAME_PATTERN}):(${RAFT_REF_THREAD_SHORT_ID_PATTERN})$`,
+  "iu",
+);
+const LOUNGE_TASK_RE = new RegExp(
+  String.raw`^lounge:@(${RAFT_REF_USER_NAME_PATTERN})${RAFT_TASK_REF_SEPARATOR_PATTERN}(${RAFT_REF_TASK_NUMBER_PATTERN})$`,
+  "iu",
+);
+const LOUNGE_MESSAGE_RE = new RegExp(
+  String.raw`^lounge:@(${RAFT_REF_USER_NAME_PATTERN})(?::(${RAFT_REF_THREAD_SHORT_ID_PATTERN}))?\s+msg=(${RAFT_REF_MESSAGE_ID_PATTERN})$`,
+  "iu",
+);
+
 export function parseRaftRefTarget(rawTarget: string): RaftRefTarget | null {
   const target = rawTarget.trim();
   if (!target) return null;
@@ -277,6 +346,27 @@ export function parseRaftRefTarget(rawTarget: string): RaftRefTarget | null {
       messageId: dmMessage[3],
     };
   }
+
+  const loungeMessage = LOUNGE_MESSAGE_RE.exec(target);
+  if (loungeMessage) {
+    return {
+      kind: "lounge-message",
+      agentName: loungeMessage[1],
+      threadParentShortId: loungeMessage[2] ?? null,
+      messageId: loungeMessage[3],
+    };
+  }
+
+  const loungeThread = LOUNGE_THREAD_RE.exec(target);
+  if (loungeThread) {
+    return { kind: "lounge-thread", agentName: loungeThread[1], threadShortId: loungeThread[2] };
+  }
+
+  const loungeTask = LOUNGE_TASK_RE.exec(target);
+  if (loungeTask) return { kind: "task", loungeAgentName: loungeTask[1], taskNumber: Number(loungeTask[2]) };
+
+  const lounge = LOUNGE_RE.exec(target);
+  if (lounge) return { kind: "lounge", agentName: lounge[1] };
 
   const channelThread = CHANNEL_THREAD_RE.exec(target);
   if (channelThread) {
@@ -316,7 +406,8 @@ export function parseRaftRefTarget(rawTarget: string): RaftRefTarget | null {
 }
 
 /**
- * The conversation a task ref names: `#channel:#7` is `#channel`, `dm:@peer:#7` is `dm:@peer`. Null
+ * The conversation a task ref names: `#channel:#7` is `#channel`, `dm:@peer:#7` is `dm:@peer`,
+ * `lounge:@agent:#7` is `lounge:@agent`. Null
  * for anything that isn't a task ref, and for the legacy `task #7`, which names no conversation.
  * By the ref's shape alone: the task isn't looked up.
  */
@@ -325,6 +416,7 @@ export function taskRefConversationTarget(target: string): string | null {
   if (parsed?.kind !== "task") return null;
   if (parsed.channelName !== undefined) return `#${parsed.channelName}`;
   if (parsed.peerName !== undefined) return `dm:@${parsed.peerName}`;
+  if (parsed.loungeAgentName !== undefined) return `lounge:@${parsed.loungeAgentName}`;
   return null;
 }
 
@@ -347,6 +439,7 @@ export function formatRaftRefTarget(target: RaftRefTarget): RaftTargetString {
     case "task":
       if (target.channelName !== undefined) return formatRaftChannelTaskRef(target.channelName, target.taskNumber);
       if (target.peerName !== undefined) return formatRaftDmTaskRef(target.peerName, target.taskNumber);
+      if (target.loungeAgentName !== undefined) return formatRaftLoungeTaskRef(target.loungeAgentName, target.taskNumber);
       return `task #${target.taskNumber}`;
     case "message":
       return target.threadParentShortId
@@ -356,6 +449,14 @@ export function formatRaftRefTarget(target: RaftRefTarget): RaftTargetString {
       return target.threadParentShortId
         ? `dm:@${target.peerName}:${target.threadParentShortId} msg=${target.messageId}`
         : `dm:@${target.peerName} msg=${target.messageId}`;
+    case "lounge":
+      return `lounge:@${target.agentName}`;
+    case "lounge-thread":
+      return `lounge:@${target.agentName}:${target.threadShortId}`;
+    case "lounge-message":
+      return target.threadParentShortId
+        ? `lounge:@${target.agentName}:${target.threadParentShortId} msg=${target.messageId}`
+        : `lounge:@${target.agentName} msg=${target.messageId}`;
   }
 }
 
@@ -600,6 +701,42 @@ function extractRaftRefTargetsFromChunk(
       dedupe,
     );
     occupy(match);
+  }
+  for (const match of chunk.matchAll(createRaftLoungeTaskRefRegex())) {
+    if (isInsideOccupied(match)) continue;
+    collectParsedRef(
+      refs,
+      formatRaftLoungeTaskRef(match[1], Number(match[2])),
+      chunkOffset + (match.index ?? 0),
+      chunkOffset + (match.index ?? 0) + match[0].length,
+      dedupe,
+    );
+    occupy(match);
+  }
+  for (const match of chunk.matchAll(createRaftLoungeThreadRefRegex())) {
+    if (isInsideOccupied(match)) continue;
+    collectParsedRef(
+      refs,
+      `lounge:@${match[1]}:${match[2]}`,
+      chunkOffset + (match.index ?? 0),
+      chunkOffset + (match.index ?? 0) + match[0].length,
+      dedupe,
+    );
+    occupy(match);
+  }
+  for (const match of chunk.matchAll(createRaftLoungeRefRegex())) {
+    if (isInsideOccupied(match)) continue;
+    collectParsedRef(
+      refs,
+      `lounge:@${match[1]}`,
+      chunkOffset + (match.index ?? 0),
+      chunkOffset + (match.index ?? 0) + match[0].length,
+      dedupe,
+    );
+    occupy(match);
+  }
+  for (const match of chunk.matchAll(createRaftMalformedLoungeRefRegex())) {
+    if (!isInsideOccupied(match)) occupy(match);
   }
   for (const match of chunk.matchAll(createRaftDmTaskRefRegex())) {
     if (isInsideOccupied(match)) continue;

@@ -55,7 +55,7 @@ export function useAutocomplete(trigger: RegExp, prefix: string) {
    * Returns true if the event was consumed.
    */
   const handleKeyDown = useCallback(
-    (e: React.KeyboardEvent, itemCount: number, onSelect: () => void): boolean => {
+    (e: Pick<KeyboardEvent, "key" | "shiftKey" | "preventDefault">, itemCount: number, onSelect: () => void): boolean => {
       if (!show || itemCount === 0) return false;
 
       if (e.key === "ArrowDown") {

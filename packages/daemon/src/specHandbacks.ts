@@ -12,7 +12,7 @@ export const SPEC_HANDBACK_START_DEADLINE_MS = 60_000;
  * ahead, not an unavailable runtime, and reports a start. Set by the legacy
  * host (a runtime, host or session change) and the OAR host (every spec
  * stop: it never restarts a session itself); one instance shared by both
- * (the legacy host's, passed to the OAR host). Ended by the agent's next
+ * (the shared session state's, agentSessionState.ts). Ended by the agent's next
  * start on either host (the router) or an explicit stop (the legacy host's:
  * a handed-back agent is on no OAR session, so its stop reaches it).
  *
@@ -29,13 +29,23 @@ export class SpecHandbacks {
   /** Handbacks from an idle stop, waiting for the next delivery (`park`). */
   private readonly parked = new Set<string>();
   private readonly deadlineTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  private readonly deadlineMs: number;
-  private readonly onDeadline: ((agentId: string) => void) | undefined;
+  private deadlineMs: number;
+  private onDeadline: ((agentId: string) => void) | undefined;
 
   constructor(
     private readonly now: () => number = Date.now,
     options: { deadlineMs?: number; onDeadline?: (agentId: string) => void } = {},
   ) {
+    this.deadlineMs = options.deadlineMs ?? SPEC_HANDBACK_START_DEADLINE_MS;
+    this.onDeadline = options.onDeadline;
+  }
+
+  /**
+   * The deadline and its report, from the host that owns them (the legacy
+   * host, through the shared session state's `bindHost`): as if passed to
+   * the constructor.
+   */
+  bindDeadline(options: { deadlineMs?: number; onDeadline?: (agentId: string) => void }): void {
     this.deadlineMs = options.deadlineMs ?? SPEC_HANDBACK_START_DEADLINE_MS;
     this.onDeadline = options.onDeadline;
   }

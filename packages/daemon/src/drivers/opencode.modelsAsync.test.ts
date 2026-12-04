@@ -88,10 +88,11 @@ test("OAR for real: the installation found on PATH and its --version (on Windows
         env: { PATH: dir, PATHEXT: ".COM;.EXE;.BAT;.CMD", USERPROFILE: dir, HOME: dir },
         windowsEnvironmentReaderFn: () => null,
       });
-      assert.equal(installation.kind, "available");
-      assert.ok(installation.kind === "available" && installation.via === "executable", JSON.stringify(installation));
+      // OAR found the shim and ran its native target: node.exe answers
+      // `--help` without OpenCode's usage, so OAR (0.126+) refuses it as not
+      // OpenCode, naming the shim it ran.
+      assert.ok(installation.kind === "unsupported" && installation.code === "unrecognized_executable", JSON.stringify(installation));
       assert.equal(installation.command.toLowerCase(), path.join(dir, "opencode.cmd").toLowerCase());
-      assert.equal(installation.version, process.version, "the shim's native target ran");
       // The legacy driver, which OpenCode still runs on under Windows, launches
       // the same install: the package's opencode.exe beside the shim, directly.
       // Its PATH lookup starts Windows PowerShell (Get-Command), which needs the
@@ -115,11 +116,16 @@ test("OAR for real: the installation found on PATH and its --version (on Windows
       return;
     }
     const opencode = path.join(dir, "opencode");
-    writeFileSync(opencode, "#!/bin/sh\necho 'opencode v2.3.0'\n");
+    // OAR checks `--help` names OpenCode's commands before it reads --version.
+    writeFileSync(opencode, "#!/bin/sh\nif [ \"$1\" = --help ]; then echo '  opencode acp  start ACP server'; else echo 'opencode v2.3.0'; fi\n");
     chmodSync(opencode, 0o755);
     const installation = await readOpenCodeInstallation({ env: { PATH: dir, HOME: dir } });
     assert.deepEqual(installation, { kind: "available", via: "executable", command: opencode, version: "opencode v2.3.0" });
     assert.deepEqual(await readOpenCodeInstallation({ env: { PATH: path.join(dir, "empty"), HOME: dir } }), { kind: "not_found" });
+    // Something else named opencode is refused, not run as OpenCode.
+    writeFileSync(opencode, "#!/bin/sh\necho 'opencode v2.3.0'\n");
+    const other = await readOpenCodeInstallation({ env: { PATH: dir, HOME: dir } });
+    assert.ok(other.kind === "unsupported" && other.code === "unrecognized_executable", JSON.stringify(other));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -131,6 +131,19 @@ test("a Kimi resume (the same subagent under a new call) is its own run, with it
   ]);
 });
 
+test("#oar-raft:#61: groupSubagents preserves the latest reported subagent model and omits it when unreported", () => {
+  const groups = groupSubagents([
+    row(0, { kind: "tool_start", toolName: "Agent", toolInput: "Investigate OAR", callId: "toolu_m1" }),
+    row(1, { kind: "system", title: "Subagent started (Explore)", text: "", subagent: { parentToolUseId: "toolu_m1", taskId: "t-m1", subagentType: "Explore", phase: "started" } }),
+    row(2, { kind: "system", title: "Subagent working (Explore)", text: "", subagent: { parentToolUseId: "toolu_m1", taskId: "t-m1", subagentType: "Explore", model: "claude-haiku-4-5-20251001", phase: "progress" } }),
+    row(3, { kind: "tool_start", toolName: "Read", toolInput: "a.ts", subagent: { parentToolUseId: "toolu_m1", taskId: "t-m1", model: "claude-sonnet-4-6" } }),
+    row(4, { kind: "system", title: "Subagent started", text: "", subagent: { taskId: "t-nomodel", phase: "started" } }),
+  ]);
+  const byTask = new Map(groups.map((g) => [g.taskId, g]));
+  assert.equal(byTask.get("t-m1")?.model, "claude-sonnet-4-6");
+  assert.equal(byTask.get("t-nomodel")?.model, undefined);
+});
+
 describe("subagentRowPresence", () => {
   it("reads as the sub-agent's state", () => {
     expect(subagentRowPresence({ taskId: "t", phase: "started" })).toBe("busy");

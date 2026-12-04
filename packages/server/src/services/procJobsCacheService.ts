@@ -7,6 +7,7 @@ import {
 import { getRedis, isRedisAvailable } from "../redis";
 import {
   createRuntimeAccountUsageRoutingBackend,
+  DELETE_IF_VALUE_LUA,
   type RuntimeAccountUsageCacheBackend,
 } from "./runtimeAccountUsageCacheService";
 
@@ -43,6 +44,14 @@ const localBackend: RuntimeAccountUsageCacheBackend = {
     await this.set(key, value, ttlSeconds);
     return true;
   },
+  async delete(key) {
+    localEntries.delete(key);
+  },
+  async deleteIfValue(key, value) {
+    if (await this.get(key) !== value) return false;
+    localEntries.delete(key);
+    return true;
+  },
 };
 
 const redisBackend: RuntimeAccountUsageCacheBackend = {
@@ -54,6 +63,12 @@ const redisBackend: RuntimeAccountUsageCacheBackend = {
   },
   async setIfAbsent(key, value, ttlSeconds) {
     return (await getRedis().set(key, value, "EX", ttlSeconds, "NX")) === "OK";
+  },
+  async delete(key) {
+    await getRedis().del(key);
+  },
+  async deleteIfValue(key, value) {
+    return (await getRedis().eval(DELETE_IF_VALUE_LUA, 1, key, value)) === 1;
   },
 };
 

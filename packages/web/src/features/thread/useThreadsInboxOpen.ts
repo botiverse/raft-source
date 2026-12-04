@@ -1,7 +1,11 @@
+import { noteActivityRowOpened, readActivityRowOnOpen } from "../../store/inboxUnreadFlipTrace";
 import { useCallback, useEffect, useRef } from "react";
+import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent } from "react";
+import type { IntlShape } from "react-intl";
 import { useInboxStore } from "../../store/inboxStore";
+import { isChatNewWindowClick, tryOpenActivityItemInWindow } from "../objectWindows";
 import type { InboxItem, ObjectActivityItem } from "../../store/inboxStore";
-import { inboxItemChannelId } from "../../store/inboxItem";
+import { activityThreadUnreadFocusId, inboxItemChannelId } from "../../store/inboxItem";
 import { isScopeMarkedUnread } from "../../store/markedUnreadStore";
 import { rememberArtifactCard } from "../../apps/artifacts";
 import { useMessageStore } from "../../store/messageStore";
@@ -16,6 +20,7 @@ import type { useAppNavigate } from "../../hooks/useAppNavigate";
 import { isActivityMasterDetailViewport } from "../../components/thread/activityLayout";
 import { activityVisit } from "../../components/thread/activityVisit";
 import { isTaskConversationItem } from "../../utils/taskConversation";
+import { noteMessageOpenIntent } from "../../utils/messageNotFoundTrace";
 import { itemKey } from "./inboxRowShared";
 import type { ThreadInboxItem } from "./inboxRowShared";
 import { objectRowSlot } from "./threadsInboxHelpers";
@@ -32,6 +37,7 @@ type SearchContentState = ReturnType<typeof useSearchContentStore.getState>;
  */
 export function useThreadsInboxOpen({
   contentSlot,
+  formatMessage,
   loaded,
   markRead,
   nav,
@@ -41,6 +47,7 @@ export function useThreadsInboxOpen({
   visibleItems,
 }: {
   contentSlot: SearchContentSlot | null;
+  formatMessage: IntlShape["formatMessage"];
   loaded: boolean;
   markRead: InboxState["markRead"];
   nav: ReturnType<typeof useAppNavigate>;
@@ -75,8 +82,7 @@ export function useThreadsInboxOpen({
   // in threadStore's taskModal slot, which the detail slot's page reads.
   const openTaskConversationRow = useCallback((item: ThreadInboxItem) => {
     if (!item.taskId) return;
-    const targetMessageId = item.firstMentionMessageId
-      ?? (item.unreadCount > 0 ? item.firstUnreadMessageId ?? item.latestActivityMessageId : null);
+    const targetMessageId = item.firstMentionMessageId ?? activityThreadUnreadFocusId(item);
     writeLastOpenedActivityKey(useServerStore.getState().current?.id, itemKey(item));
     releaseAutoRead({ read: false });
     // Swapping what is open drops a col-4 thread of the previous conversation.
@@ -130,10 +136,11 @@ export function useThreadsInboxOpen({
       // Prefer the first message that actually @-mentions the user (when the row
       // carries a mention) over the first unread message, so mention rows focus
       // the mention instead of the earliest unread reply.
+      // Nothing unread: the channel at the thread's root, the thread at its
+      // latest replies (activityThreadUnreadFocusId).
       const targetMessageId = item.firstMentionMessageId
-        ?? (item.unreadCount > 0
-          ? item.firstUnreadMessageId ?? item.latestActivityMessageId
-          : item.latestActivityMessageId);
+        ?? activityThreadUnreadFocusId(item)
+        ?? item.parentMessageId;
       // This gesture leaves Activity for a canonical thread permalink. Do not
       // pre-open threadStore: its store→URL subscriber would first PUSH
       // /activity?thread= and the route navigation below would PUSH again.
@@ -145,18 +152,19 @@ export function useThreadsInboxOpen({
         item.parentMessageId,
         targetMessageId,
         item.parentChannelType === "dm" ? "dm" : "channel",
+        { via: "activity" },
       );
       return;
     }
     if (item.kind === "mention_action") {
-      if (item.channelType === "dm") nav.toDmMessage(item.channelId, item.messageId);
-      else nav.toMessage(item.channelId, item.messageId);
+      if (item.channelType === "dm") nav.toDmMessage(item.channelId, item.messageId, { via: "activity" });
+      else nav.toMessage(item.channelId, item.messageId, { via: "activity" });
       return;
     }
     // channel | dm
     const targetMessageId = item.firstUnreadMessageId ?? item.lastMessageId;
-    if (item.kind === "dm") nav.toDmMessage(item.channelId, targetMessageId);
-    else nav.toMessage(item.channelId, targetMessageId);
+    if (item.kind === "dm") nav.toDmMessage(item.channelId, targetMessageId, { via: "activity" });
+    else nav.toMessage(item.channelId, targetMessageId, { via: "activity" });
   }, [nav, openObjectRow, openTaskConversationRow]);
 
   const handleOpen = useCallback((item: InboxItem, { automatic = false }: { automatic?: boolean } = {}) => {
@@ -172,7 +180,8 @@ export function useThreadsInboxOpen({
     releaseAutoRead({ read: false });
     if (!automatic) {
       trackActivityItemOpen(item.kind);
-      if (item.unreadCount > 0 || isScopeMarkedUnread(inboxItemChannelId(item))) void markRead(item);
+      if (item.unreadCount > 0 || isScopeMarkedUnread(inboxItemChannelId(item))) void readActivityRowOnOpen(item, () => markRead(item));
+      else noteActivityRowOpened(item);
     }
     // Every width opens the conversation in Activity's detail slot, the same
     // interaction as picking a /search result (stdrc #proj-activity:171042a3
@@ -181,18 +190,21 @@ export function useThreadsInboxOpen({
     // selected (MainLayout, InboxContentRoute). It never leaves for the
     // conversation's own route.
     const masterDetail = isActivityMasterDetailViewport();
+    // The person's pick asks for the slot's message, as the route path's `via: "activity"` notes it (#555).
+    const noteIntent = (messageId: string | null | undefined) => {
+      if (!automatic) noteMessageOpenIntent(messageId, "activity");
+    };
 
     if (item.kind === "thread" && isTaskConversationItem(item)) {
       openTaskConversationRow(item);
       return;
     }
     if (item.kind === "thread") {
-      const targetMessageId = item.unreadCount > 0
-        ? item.firstUnreadMessageId ?? item.latestActivityMessageId
-        : item.latestActivityMessageId;
+      const targetMessageId = activityThreadUnreadFocusId(item);
       // Mark the slot as a thread so InboxContentRoute renders ThreadPanel in
       // the detail slot (not the col-4 overlay). This in-place surface is
       // store-owned, so seed threadStore directly.
+      noteIntent(targetMessageId);
       // Stryker disable all: typed thread payload shape is covered by openThread payload/source contracts.
       void openThread({
         parentChannelId: item.parentChannelId,
@@ -201,11 +213,12 @@ export function useThreadsInboxOpen({
         initialThreadChannelId: item.threadChannelId,
       });
       // Stryker restore all
-      openContentSlot({ kind: "thread", id: item.threadChannelId, messageId: targetMessageId });
+      openContentSlot({ kind: "thread", id: item.threadChannelId, ...(targetMessageId ? { messageId: targetMessageId } : {}) });
       return;
     }
 
     if (item.kind === "mention_action") {
+      noteIntent(item.messageId);
       openContentSlot({ kind: "channel", id: item.channelId, messageId: item.messageId });
       return;
     }
@@ -219,6 +232,7 @@ export function useThreadsInboxOpen({
     // Swapping the opened conversation drops any col-4 thread from the
     // previous one (mirror MessageSearchPage.openResult).
     useThreadStore.getState().closeThread();
+    noteIntent(targetMessageId);
     openContentSlot({
       kind: item.kind === "dm" ? "dm" : "channel",
       id: item.channelId,
@@ -232,10 +246,19 @@ export function useThreadsInboxOpen({
   const reopen = useCallback((item: InboxItem) => {
     // Not an Artifact: loading its viewer reads it (the app advances its read
     // position), and there is no hold to keep it unread until acted in.
-    // Not a task conversation either: opening its task reads it
-    // (openTaskConversation), with no hold to keep it unread. It stays the
-    // last row opened, so arriving again reopens no older conversation.
-    if (item.kind === "object" || (item.kind === "thread" && isTaskConversationItem(item))) return;
+    if (item.kind === "object") return;
+    // A task conversation comes back as the person left it (#628: Apps and
+    // back emptied the pane), but only with nothing unread in it: opening its
+    // task reads it (openTaskConversation), with no hold to keep it unread.
+    // One with something new stays closed; it is still the last row opened,
+    // so arriving again reopens no older conversation.
+    if (item.kind === "thread" && isTaskConversationItem(item)) {
+      // The row as it is now: a reply may have landed since the arrival picked it.
+      const fresh = useInboxStore.getState().items.find((candidate) => itemKey(candidate) === itemKey(item)) ?? item;
+      if (fresh.unreadCount > 0 || isScopeMarkedUnread(inboxItemChannelId(fresh))) return;
+      openTaskConversationRow(item);
+      return;
+    }
     handleOpen(item, { automatic: true });
     const id = item.kind === "thread" ? item.threadChannelId : item.channelId;
     const key = itemKey(item);
@@ -247,7 +270,7 @@ export function useThreadsInboxOpen({
       read: () => {
         // Read it the way picking the row does, with the row as it is now.
         const fresh = useInboxStore.getState().items.find((candidate) => itemKey(candidate) === key) ?? item;
-        if (fresh.unreadCount > 0 || isScopeMarkedUnread(inboxItemChannelId(fresh))) void markRead(fresh);
+        if (fresh.unreadCount > 0 || isScopeMarkedUnread(inboxItemChannelId(fresh))) void readActivityRowOnOpen(fresh, () => markRead(fresh));
         if (item.kind === "thread") {
           if (fresh.unreadCount === 0) useThreadStore.getState().clearThreadUnread(id);
         } else if (useMessageStore.getState().currentChannelId === id) {
@@ -255,7 +278,7 @@ export function useThreadsInboxOpen({
         }
       },
     });
-  }, [handleOpen, markRead]);
+  }, [handleOpen, markRead, openTaskConversationRow]);
 
   // On arrival (once per visit to Activity, after the list first loads),
   // desktop Activity reopens the conversation opened last time, when it is
@@ -282,5 +305,19 @@ export function useThreadsInboxOpen({
   // The list is an Activity surface: the visit (and a hold on the reopened
   // conversation) lasts while it or the opened conversation's pane is mounted.
 
-  return { activateTimerRef, handleOpen, navigateToChat, openObjectRow };
+  const tryActivateInNewWindow = useCallback((event: ReactMouseEvent | ReactKeyboardEvent, item: InboxItem): boolean => {
+    if (!("button" in event) || !isChatNewWindowClick(event)) return false;
+    const from = event.currentTarget instanceof Element ? event.currentTarget : null;
+    const result = tryOpenActivityItemInWindow(item, { from }, formatMessage);
+    if (result === "disabled") return false;
+    event.preventDefault();
+    event.stopPropagation();
+    if (activateTimerRef.current !== null) {
+      window.clearTimeout(activateTimerRef.current);
+      activateTimerRef.current = null;
+    }
+    return true;
+  }, [formatMessage]);
+
+  return { activateTimerRef, handleOpen, navigateToChat, openObjectRow, tryActivateInNewWindow };
 }

@@ -33,7 +33,9 @@ import { feedbackCurrentClient, handsFeedbackTransport } from "../../feedback/ha
 import { useFeedbackListDegraded } from "../../feedback/feedbackListDegradedState";
 import { useAgentFeedbackSent } from "../../feedback/agentFeedbackSentFlag";
 import { useMediaQuery } from "../../hooks/effectPrimitives";
-import { useMobileBack } from "../../hooks/useAppNavigate";
+import { useInAppNavigationStack, useMobileBack } from "../../hooks/useAppNavigate";
+import { useBlobDownload } from "../../hooks/useBlobDownload";
+import { feedbackListBackAction } from "../../feedback/feedbackListBack";
 import { useLocale } from "../../i18n/LocaleProvider";
 import { useAuthStore } from "../../store/authStore";
 import Banner from "../ui/Banner";
@@ -50,6 +52,15 @@ const PANEL_HEADER_CONTAINER_PROPS = {
   "data-testid": "settings-feedback-panel-header",
   "data-slock-settings-tab": "feedback",
 };
+
+/**
+ * #132: only images open in the Lightbox. Anything else (a diagnostics .zip on
+ * new feedback, or one already on a ticket) is saved as a file (useBlobDownload)
+ * instead of drawing a broken image.
+ */
+function isPreviewableImage(blob: Blob): boolean {
+  return blob.type.startsWith("image/");
+}
 
 export function feedbackWorkspaceBasePath(pathname: string): string {
   const match = new RegExp(
@@ -136,7 +147,11 @@ export default function AboutFeedbackPanel() {
   if (pathRoute.view === "ticket" && pathRoute.ticketId)
     rememberFeedbackTicketPlatform(pathRoute.ticketId, feedbackTicketPlatformFromSearch(location.search));
   const onSettingsBack = useMobileBack(settingsBackPath);
-  const onWorkspaceBack = useMobileBack(feedbackBasePath);
+  const navigationStack = useInAppNavigationStack();
+  const onWorkspaceBack = useCallback(() => {
+    if (feedbackListBackAction(navigationStack, feedbackBasePath) === "back") navigate(-1);
+    else navigate(feedbackBasePath, { replace: true });
+  }, [feedbackBasePath, navigate, navigationStack]);
   const workspaceRootRef = useRef<HTMLDivElement | null>(null);
   const [attachmentError, setAttachmentError] = useState(false);
   const [attachmentPreview, setAttachmentPreview] = useState<{
@@ -145,6 +160,7 @@ export default function AboutFeedbackPanel() {
   } | null>(null);
   const previewUrlRef = useRef<string | null>(null);
   const previewRequestRef = useRef(0);
+  const saveBlobAsFile = useBlobDownload();
 
   const closeAttachmentPreview = useCallback(() => {
     previewRequestRef.current += 1;
@@ -174,29 +190,32 @@ export default function AboutFeedbackPanel() {
         { responseType: "blob", params: feedbackTicketPlatformParams(input.ticketId) },
       );
       if (previewRequestRef.current !== request) return;
+      const filename = attachmentFilename(headers, `feedback-attachment-${input.attachmentId}`);
+      if (!isPreviewableImage(data)) {
+        saveBlobAsFile(data, filename);
+        return;
+      }
       const url = URL.createObjectURL(data);
       if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
       previewUrlRef.current = url;
-      setAttachmentPreview({
-        filename: attachmentFilename(
-          headers,
-          `feedback-attachment-${input.attachmentId}`,
-        ),
-        url,
-      });
+      setAttachmentPreview({ filename, url });
     } catch {
       if (previewRequestRef.current === request) setAttachmentError(true);
     }
-  }, []);
+  }, [saveBlobAsFile]);
 
   const openPendingAttachment = useCallback((input: { file: File }) => {
     previewRequestRef.current += 1;
     setAttachmentError(false);
+    if (!isPreviewableImage(input.file)) {
+      saveBlobAsFile(input.file, input.file.name);
+      return;
+    }
     const url = URL.createObjectURL(input.file);
     if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
     previewUrlRef.current = url;
     setAttachmentPreview({ filename: input.file.name, url });
-  }, []);
+  }, [saveBlobAsFile]);
 
   const downloadAttachment = useCallback(() => {
     if (!attachmentPreview) return;
@@ -309,6 +328,9 @@ export default function AboutFeedbackPanel() {
             onOpenAttachment={handleOpenAttachment}
             onOpenPendingAttachment={openPendingAttachment}
             inboxNotice={inboxNotice}
+            // #132: one Computer diagnostics .zip on new feedback; the server
+            // checks it (productFeedback.ts) and forwards it to Hands.
+            allowDiagnosticsZip
           />
         </FeedbackProvider>
         {pathRoute.view === "ticket" && pathRoute.ticketId && (

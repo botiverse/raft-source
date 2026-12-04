@@ -46,13 +46,15 @@ export type StorageOnlyMessageSocketKey =
   | "serverId"
   | "senderTimezone"
   | "senderOrigin"
-  | "resolvedQuotes";
+  | "resolvedQuotes"
+  // Worker v1: which Worker launch posted as its parent; server-side only.
+  | "sentByWorkerLaunchId";
 
 type MessageAudience = {
   emit(event: "message:new" | "message:updated" | "task:created" | "task:updated" | "task:deleted", payload: unknown): unknown;
 };
 
-export function messageAudience(io: SocketServer, target: MessageRealtimeTarget): MessageAudience {
+export function messageAudience(io: Pick<SocketServer, "to">, target: MessageRealtimeTarget): MessageAudience {
   return io.to(`channel:${target.channelId}`);
 }
 
@@ -102,6 +104,7 @@ export function projectRichMessageSocketPayload<T extends Record<string, unknown
     senderTimezone: _senderTimezone,
     senderOrigin: _senderOrigin,
     resolvedQuotes: _resolvedQuotes,
+    sentByWorkerLaunchId: _sentByWorkerLaunchId,
     ...projected
   } = payload;
   // `senderDescription` is viewer-scoped (lib/descriptionVisibility.ts): a

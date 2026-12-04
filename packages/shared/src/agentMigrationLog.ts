@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { lazySchema } from "./lazySchema";
+import { AGENT_MIGRATION_CANNOT_RESPOND_REASONS } from "./agentMigration";
 
 /**
  * The migration log of one server: every move of an agent between computers
@@ -38,6 +39,11 @@ export const agentMigrationLogEntrySchema = lazySchema("agentMigrationLogEntrySc
   files: z.number().nullable(),
   failureKind: agentMigrationLogFailureKindSchema.nullable(),
   failureCode: z.string().nullable(),
+  /**
+   * #proj-raft-computer:#135: a completed move whose agent could not answer on
+   * the target, and why; null otherwise. Absent from servers before it.
+   */
+  cannotRespond: z.enum(AGENT_MIGRATION_CANNOT_RESPOND_REASONS).nullable().optional(),
 }));
 export type AgentMigrationLogEntry = z.infer<typeof agentMigrationLogEntrySchema>;
 

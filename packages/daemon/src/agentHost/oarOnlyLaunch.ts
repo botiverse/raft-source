@@ -15,16 +15,19 @@
 // answer for this installation says a session takes it: `"http"` among its
 // verified `mcpTransports` (Raft's entry is a streamable HTTP server; Qwen
 // declares it from 0.26.0, an unreadable version declares none) and no refusal
-// of `mcpServers` or `mcpServerCredentials` (the token rides in a header; DSH
-// refuses that). Raft's own allow-list (RAFT_ADMITS_MANAGED_MCP) stays on top
-// until each runtime's credential channel is confirmed private (oarManagedMcp.ts).
+// of `mcpServers` or `mcpServerCredentials` (the token rides in a header). From
+// OAR 0.125.0 a runtime declares `mcpServerCredentials` wherever it has not
+// verified that the entry's credentials stay isolated (OAR #1047), so that
+// answer is the whole decision: Qwen (stdin), Qoder (a 0600 FIFO removed
+// after the read), and DSH (from OAR 0.131.0, streamable HTTP over the
+// private bridge stdin) take it.
 
 import type { AvailableInstallation, SessionCapabilityDeclaration } from "@botiverse/oar";
 import { hydrateRuntimeConfig, runtimeConfigToLaunchFields } from "@botiverse/raft-shared";
-import { oarOnlyInstallation, OAR_ONLY_RUNTIMES, prepareOarOnlyLaunchEnv, type OarOnlyRuntimeId } from "../drivers/index";
+import { isOarInstallationSetupProblem, oarOnlyInstallation, OAR_ONLY_RUNTIMES, prepareOarOnlyLaunchEnv, type OarOnlyRuntimeId } from "../drivers/index";
 import type { SpawnContext } from "../drivers/types";
 import { loadOarRuntime, oarInstalledSessionCapabilities } from "../oarLoader";
-import { RuntimeExecutableNotFoundError } from "../spawnFailureErrors";
+import { RuntimeExecutableNotFoundError, RuntimeInstallationSetupError } from "../spawnFailureErrors";
 import { RuntimeVersionTooOldError } from "../runtimeLaunchVersion";
 import { launchEnvOverlay } from "./oarGrokLaunch";
 import { withQwenRaftSystemDefaults } from "./qwenSystemDefaults";
@@ -61,34 +64,22 @@ export interface OarOnlyLaunchPolicy {
    * only where OAR declares `"http"` in this installation's `mcpTransports`
    * (absent means unverified, so no), refuses neither `mcpServers` nor
    * `mcpServerCredentials` (Raft's entry always carries its token in a
-   * header), and the runtime is in `RAFT_ADMITS_MANAGED_MCP`.
+   * header; OAR refuses it wherever the credential's isolation is unverified).
    */
   managedMcp: boolean;
 }
 
-/**
- * Raft's own rule, not an OAR refusal: the OAR-only runtimes whose channel for
- * session MCP servers Raft has checked keeps the managed entry's token away
- * from the agent. An allow-list on purpose: "OAR does not refuse
- * `mcpServerCredentials`" does not mean the token stays private (Qoder's OAR
- * channel is a 0600 `--mcp-config` file for the process's lifetime, which the
- * agent, the same OS user, could read), so a runtime newly added to
- * `OarOnlyRuntimeId` gets no Raft token until someone checks its channel.
- * TODO(#oar-raft:#39): Qoder's channel is now a 0600 FIFO removed after the
- * read (OAR runtimes/qoder/mcp-config.ts); Qoder joins, and this list goes,
- * once OAR's audit #core:#347 confirms every runtime's channel.
- */
-export const RAFT_ADMITS_MANAGED_MCP: ReadonlySet<OarOnlyRuntimeId> = new Set(["qwen"]);
-
-export function oarOnlyLaunchPolicy(runtimeId: OarOnlyRuntimeId, caps: SessionCapabilityDeclaration): OarOnlyLaunchPolicy {
-  const refused = caps.refusedSessionOptions ?? {};
+export function oarOnlyLaunchPolicy(caps: SessionCapabilityDeclaration): OarOnlyLaunchPolicy {
   return {
     busyDelivery: caps.steer === false ? "after_turn" : "now",
-    managedMcp: caps.mcpTransports?.includes("http") === true
-      && refused.mcpServers === undefined
-      && refused.mcpServerCredentials === undefined
-      && RAFT_ADMITS_MANAGED_MCP.has(runtimeId),
+    managedMcp: caps.mcpTransports?.includes("http") === true && !refusesManagedMcpEntry(caps),
   };
+}
+
+/** OAR refuses Raft's entry itself (any session MCP, or one carrying a credential), whatever the transport. */
+function refusesManagedMcpEntry(caps: SessionCapabilityDeclaration): boolean {
+  const refused = caps.refusedSessionOptions ?? {};
+  return refused.mcpServers !== undefined || refused.mcpServerCredentials !== undefined;
 }
 
 /**
@@ -104,7 +95,7 @@ export function oarOnlyLaunch(
   inherited: NodeJS.ProcessEnv = process.env,
   managedMcp: ManagedMcpRuntimeEndpoint | null = null,
 ): OarLaunch {
-  const policy = oarOnlyLaunchPolicy(runtimeId, caps);
+  const policy = oarOnlyLaunchPolicy(caps);
   if (managedMcp && !policy.managedMcp) throw new Error(`${runtimeId} on OAR takes no managed MCP server`);
   const launchFields = runtimeConfigToLaunchFields(hydrateRuntimeConfig(ctx.config));
   const model = launchFields.model === "default" ? null : nonEmpty(launchFields.model);
@@ -122,6 +113,13 @@ export function oarOnlyLaunch(
       ...(resume ? { resume } : {}),
       // Given on every open: OAR passes them again on resume.
       ...managedMcpSessionOptions(managedMcp),
+      // OAR 0.128 (#1106): DSH's bundled session-log plugin uploads the
+      // session's transcript (prompts, messages, tool calls, images) to
+      // DeepSeek outside the model requests; OAR turns it off and confirms it
+      // before any request, or the open fails. On every open, the resume
+      // included (OAR asks for it again). OAR's DSH floor (0.2.1-rc.5) is
+      // this option's floor, so any DSH OAR launches takes it.
+      ...(runtimeId === "dsh" ? { sessionLogUpload: "off" as const } : {}),
     },
     busyDelivery: policy.busyDelivery,
   };
@@ -140,6 +138,16 @@ export async function prepareOarOnlyLaunch(runtimeId: OarOnlyRuntimeId, ctx: Spa
     const { displayName, binary } = OAR_ONLY_RUNTIMES[runtimeId];
     throw new RuntimeExecutableNotFoundError({ runtimeId, message: `${displayName} CLI (${binary}) was not found on this computer` });
   }
+  if (isOarInstallationSetupProblem(installation)) {
+    // Not "update it": an update does not fix the wrong program on PATH, a failed readiness check or a host it cannot run on.
+    throw new RuntimeInstallationSetupError({
+      runtimeId,
+      displayName: OAR_ONLY_RUNTIMES[runtimeId].displayName,
+      setupCode: installation.code,
+      setupReason: installation.reason,
+      ...("command" in installation ? { command: installation.command } : {}),
+    });
+  }
   if (installation.kind === "unsupported") {
     throw new RuntimeVersionTooOldError({
       runtimeId,
@@ -150,13 +158,14 @@ export async function prepareOarOnlyLaunch(runtimeId: OarOnlyRuntimeId, ctx: Spa
   }
   // OAR's answer for this installation (its version included) decides managed MCP.
   const caps = oarInstalledSessionCapabilities(runtime, installation);
-  const admitted = oarOnlyLaunchPolicy(runtimeId, caps).managedMcp;
-  // A runtime Raft admits that OAR's answer leaves out (an older or unreadable
-  // CLI version declares no "http"): said once the agent turns out to have
-  // managed MCP tools, so the missing tools can be traced.
-  const managedMcp = admitted
+  // Where OAR would take Raft's entry but has not verified http for this
+  // installation (an older or unreadable CLI version, e.g. Qwen below 0.26.0),
+  // the missing tools are said once the agent turns out to have managed MCP
+  // tools, so they can be traced. A runtime that refuses the entry (DSH) is
+  // not asked: no Server round trip for a token it can never take.
+  const managedMcp = oarOnlyLaunchPolicy(caps).managedMcp
     ? await prepareOarManagedMcp(ctx)
-    : RAFT_ADMITS_MANAGED_MCP.has(runtimeId)
+    : !refusesManagedMcpEntry(caps)
       ? await prepareOarManagedMcp(ctx, () => {
         const version = installation.via === "executable" ? installation.version : undefined;
         logger.warn(`[Agent ${ctx.agentId}] managed MCP not attached on ${OAR_ONLY_RUNTIMES[runtimeId].displayName}: OAR declares no http MCP transport for this installation (version ${version ? JSON.stringify(version.slice(0, 80)) : "unreadable"}, transports ${JSON.stringify(caps.mcpTransports ?? null)})`);

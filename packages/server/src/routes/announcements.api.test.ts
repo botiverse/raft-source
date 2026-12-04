@@ -130,6 +130,10 @@ test("GET /active rejects malformed failed-write frontiers", async ({ app }) => 
 
   const malformed = await fetch(`${app.baseUrl}/api/announcements/active?after=not-a-uuid`, { headers });
   assert.equal(malformed.status, 400);
+  assert.deepEqual(await malformed.json(), { error: "after must be an announcement UUID", code: "invalid_input", errorCode: "invalid_input" });
+  const badServer = await fetch(`${app.baseUrl}/api/announcements/active?server_id=nope`, { headers });
+  assert.equal(badServer.status, 400);
+  assert.deepEqual(await badServer.json(), { error: "server_id must be a Server UUID", code: "invalid_input", errorCode: "invalid_input" });
 });
 
 test("GET /active accepts sidebar_limit 1-5 and rejects anything else", async ({ app }) => {
@@ -217,6 +221,7 @@ test("dismissing a nonexistent announcement returns 404", async ({ app }) => {
     headers: { Authorization: `Bearer ${token}` },
   });
   assert.equal(res.status, 404);
+  assert.deepEqual(await res.json(), { error: "Announcement not found", code: "announcement_not_found", errorCode: "announcement_not_found" });
 });
 
 test("GET /active requires authentication", async ({ app }) => {

@@ -16,13 +16,13 @@ import {
   RUNTIME_UPGRADE_RELAY_BUDGET_MS,
   runtimeUpgradeResultSchema,
   type RuntimeUpgradeResult,
-  RUNTIME_INSTALL_FEATURE_FLAG_KEY,
   RUNTIME_INSTALL_RELAY_BUDGET_MS,
   runtimeInstallPlanSchema,
   runtimeInstallResultSchema,
   type RuntimeInstallPlan,
   type RuntimeInstallResult,
   parseRuntimeAuthProviderConnectInput,
+  mergeRuntimeAuthLastAccounts,
   runtimeAuthLoginRegionFits,
   runtimeAuthOAuthMethodFits,
   runtimeAuthProviderConnectFits,
@@ -78,10 +78,10 @@ import { readMachineOperation, startMachineOperation, type MachineOperationAnswe
  * - Upgrade a runtime's command-line tool (behind runtime_upgrade_button):
  *   the same people as a sign-in. Only when a person presses Upgrade; Raft
  *   never upgrades a runtime on its own.
- * - Read what installing a runtime would run, and install it (behind
- *   runtime_install_button): the same people as Upgrade (`canAct`). Only the
- *   runtime is taken from the request; what runs is OAR's on the Computer.
- *   Each install is recorded in the server audit (`computer.runtime_install`).
+ * - Read what installing a runtime would run, and install it: the same people
+ *   as Upgrade (`canAct`). Only the runtime is taken from the request; what
+ *   runs is OAR's on the Computer. Each install is recorded in the server
+ *   audit (`computer.runtime_install`).
  * - A login's code and cancel answer 404 to anyone but the person who started
  *   it, so another person's login is never revealed.
  * - The pasted code and a provider's API key are never logged, traced,
@@ -111,7 +111,7 @@ export const RUNTIME_AUTH_CODE_PATH = "/api/servers/:id/machines/:machineId/runt
 export const runtimeAuthCodeBodyParser: RequestHandler = express.json({ limit: "8kb" });
 /** Not JSON, or too large: the route's own 400, without the parser's error (which can quote the body). */
 export const runtimeAuthCodeBodyErrorHandler: ErrorRequestHandler = (_err, _req, res, _next) => {
-  res.status(400).json({ error: "Paste the whole code from the sign-in page.", code: "invalid_code" });
+  refuse(res, 400, INVALID_CODE_REFUSAL);
 };
 
 /**
@@ -122,8 +122,18 @@ export const runtimeAuthCodeBodyErrorHandler: ErrorRequestHandler = (_err, _req,
 export const RUNTIME_AUTH_CONNECT_PROVIDER_PATH = "/api/servers/:id/machines/:machineId/runtime-auth/:runtime/connect-provider";
 export const runtimeAuthConnectProviderBodyParser: RequestHandler = express.json({ limit: "16kb" });
 export const runtimeAuthConnectProviderBodyErrorHandler: ErrorRequestHandler = (_err, _req, res, _next) => {
-  res.status(400).json({ error: "Check the provider details and try again.", code: "invalid_input" });
+  refuse(res, 400, { code: "invalid_input", error: "Check the provider details and try again." });
 };
+
+/** A refused pasted code: a malformed body and a code that isn't one read the same. */
+const INVALID_CODE_REFUSAL = { code: "invalid_code", error: "Paste the whole code from the sign-in page." } as const;
+/** No such Computer on this server (unknown, or another server's). */
+const COMPUTER_NOT_FOUND_REFUSAL = { code: "computer_not_found", error: "Computer not found" } as const;
+/**
+ * A login's code and cancel: no such Computer, a person who may not act on it,
+ * another person's login and an unknown one all read the same (runtime-auth.md).
+ */
+const LOGIN_NOT_FOUND_REFUSAL = { code: "runtime_login_not_found", error: "Sign-in not found" } as const;
 
 /** A connect's field the person can fix, by name only. */
 const CONNECT_FIELD_ERRORS: Record<RuntimeAuthProviderConnectField, { error: string; code: string }> = {
@@ -165,12 +175,12 @@ function availabilityErrorBody(availability: Unavailable): { error: string; code
   return availability === "computer_offline"
     ? { error: "This Computer is offline.", code: "computer_offline" }
     : availability === "computer_not_attached"
-      ? { error: "This Computer has no owner, so its runtimes cannot be signed in from here.", code: "computer_not_attached" }
+      ? { error: "This Computer isn't attached by anyone, so its runtimes cannot be signed in from here.", code: "computer_not_attached" }
       : { error: "Upgrade this Computer to sign in from here.", code: "computer_upgrade_required" };
 }
 
-function sendAvailabilityError(res: { status(code: number): { json(body: unknown): void } }, availability: Unavailable): void {
-  res.status(409).json(availabilityErrorBody(availability));
+function sendAvailabilityError(res: express.Response, availability: Unavailable): void {
+  refuse(res, 409, availabilityErrorBody(availability));
 }
 
 /**
@@ -269,44 +279,30 @@ function offeredRuntimeUpdates(updates: RuntimeUpdates, offered: readonly Runtim
 /** An install's wait (RUNTIME_INSTALL_RELAY_BUDGET_MS) runs past the default operation TTL: kept two minutes longer than it. */
 const RUNTIME_INSTALL_OPERATION_TTL_SECONDS = Math.ceil(RUNTIME_INSTALL_RELAY_BUDGET_MS / 1000) + 120;
 
-/** `runtime_install_button` for this server; an evaluation failure reads as off. */
-async function runtimeInstallOn(serverId: string, userId: string): Promise<boolean> {
-  try {
-    return (await evaluateFeatureFlag({ key: RUNTIME_INSTALL_FEATURE_FLAG_KEY, serverId, userId })).enabled;
-  } catch {
-    return false;
-  }
-}
-
 /**
- * Whether the web offers Install for this Computer's runtimes: as Upgrade
- * (`runtimeUpgradeOffered`), the flag is on, the viewer may act (`canAct`),
- * and the Computer is online and runs a runtime's installer
- * (DAEMON_CAPABILITY_RUNTIME_INSTALL). Offered: the runtimes its last status
- * report named installable (possibly none); null otherwise.
+ * Whether the web offers Install for this Computer's runtimes: the viewer may
+ * act (`canAct`, as for Upgrade), and the Computer is online and runs a
+ * runtime's installer (DAEMON_CAPABILITY_RUNTIME_INSTALL). Offered: the
+ * runtimes its last status report named installable (possibly none); null
+ * otherwise.
  */
-async function runtimeInstallOffered(req: { params: { id: string }; userId?: string; app: { get(name: string): unknown } }, actors: Actors): Promise<RuntimeAuthRuntime[] | null> {
+async function runtimeInstallOffered(req: { app: { get(name: string): unknown } }, actors: Actors): Promise<RuntimeAuthRuntime[] | null> {
   if (!actors.canAct) return null;
-  if (!await runtimeInstallOn(req.params.id, req.userId!)) return null;
   if ((await orchestratorOf(req).runtimeInstallAvailability(actors.machine.id)) !== "ok") return null;
   return runtimeAuthService.getInstallable(actors.machine.id);
 }
 
 /**
  * The checks both Install routes make before anything reaches the Computer,
- * in Upgrade's order: the flag (404), a runtime id (404), the Computer on
- * this server (404), the same people as Upgrade (`resolveActors(...).canAct`,
- * 403), a server-gated runtime not offered here (404), and a Computer online
- * that runs installers (409). Answers and returns null on a refusal.
+ * in Upgrade's order: a runtime id (404), the Computer on this server (404),
+ * the same people as Upgrade (`resolveActors(...).canAct`, 403), and a
+ * Computer online that runs installers (409). Answers and returns null on a
+ * refusal.
  */
 async function installRouteTarget(
   req: { params: { id: string; machineId: string; runtime: string }; userId?: string; app: { get(name: string): unknown } },
   res: express.Response,
 ): Promise<{ actors: Actors; runtime: RuntimeAuthRuntime; orchestrator: AgentOrchestrator } | null> {
-  if (!await runtimeInstallOn(req.params.id, req.userId!)) {
-    refuse(res, 404, { code: "runtime_install_disabled", error: "Runtimes cannot be installed from here on this server." });
-    return null;
-  }
   const runtime = isRuntimeAuthRuntime(req.params.runtime) ? req.params.runtime : null;
   if (!runtime) {
     refuse(res, 404, { code: "runtime_not_installable", error: "This runtime cannot be installed from the web." });
@@ -318,7 +314,7 @@ async function installRouteTarget(
     return null;
   }
   if (!actors.canAct) {
-    refuse(res, 403, { code: "forbidden", error: "Only the person who connected this Computer, or an owner or admin, can install its runtimes." });
+    refuse(res, 403, { code: "forbidden", error: "Only the person who attached this Computer, or an owner or admin, can install its runtimes." });
     return null;
   }
   const orchestrator = orchestratorOf(req);
@@ -331,6 +327,12 @@ async function installRouteTarget(
     return null;
   }
   return { actors, runtime, orchestrator };
+}
+
+/** A `failed` install result without the installer output's tail. */
+function withoutOutputTail(result: Extract<RuntimeInstallResult, { kind: "failed" }>): RuntimeInstallResult {
+  const { outputTail: _outputTail, ...rest } = result;
+  return rest;
 }
 
 /** How an install attempt ended, for its audit record: the Computer's outcome, or the request's end without one. */
@@ -355,7 +357,7 @@ async function recordRuntimeInstall(serverId: string, actors: Actors, userId: st
       runtime,
       result: end.kind,
       ...((end.kind === "installed" || end.kind === "already_installed") && end.version ? { version: end.version } : {}),
-      ...(end.kind === "failed" ? { exitCode: end.exitCode } : {}),
+      ...(end.kind === "failed" ? { exitCode: end.exitCode, ...(end.reason ? { failureReason: end.reason } : {}) } : {}),
       ...(end.kind === "unsupported" ? { reason: end.reason } : {}),
       ...(end.kind === "error" ? { errorCode: end.code } : {}),
       ...serverAuditContextMetadata({ actorRole: actors.callerRole }),
@@ -392,20 +394,22 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
     try {
       const actors = await resolveActors(req.params.id, req.params.machineId, req.userId!);
       if (!actors) {
-        res.status(404).json({ error: "Computer not found" });
+        refuse(res, 404, COMPUTER_NOT_FOUND_REFUSAL);
         return;
       }
       if (!actors.canView) {
-        res.status(403).json({ error: "Only the person who connected this Computer, or an owner or admin, can see its runtime accounts" });
+        refuse(res, 403, { code: "forbidden", error: "Only the person who attached this Computer, or an owner or admin, can see its runtime accounts" });
         return;
       }
-      const [status, availability, claudeLimitResets, runtimeUpgrade, runtimeInstall] = await Promise.all([
+      const [rawStatus, lastAccounts, availability, claudeLimitResets, runtimeUpgrade, runtimeInstall] = await Promise.all([
         runtimeAuthService.getStatus(actors.machine.id),
+        runtimeAuthService.getLastAccounts(actors.machine.id),
         orchestratorOf(req).runtimeAuthAvailability(actors.machine.id),
         claudeLimitResetsView(req, actors),
         runtimeUpgradeOffered(req, actors),
         runtimeInstallOffered(req, actors),
       ]);
+      const status = mergeRuntimeAuthLastAccounts(rawStatus, lastAccounts);
       res.setHeader("Cache-Control", "private, no-store");
       res.json({
         status,
@@ -428,7 +432,7 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
         ...(runtimeUpgrade
           ? { runtimeUpgrade: true, upgradableRuntimes: runtimeUpgrade.runtimes, runtimeUpdates: offeredRuntimeUpdates(runtimeUpgrade.updates, runtimeUpgrade.runtimes) }
           : {}),
-        // Behind runtime_install_button, for the same viewers as Upgrade on a Computer that runs a runtime's installer:
+        // For the same viewers as Upgrade on a Computer that runs a runtime's installer:
         // Install is offered on the "not installed" chip of each runtime the Computer reports it can install.
         ...(runtimeInstall ? { runtimeInstall: true, installableRuntimes: runtimeInstall } : {}),
       });
@@ -441,13 +445,13 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
     try {
       const runtime = actionableRuntime(req.params.runtime, "login");
       if (!runtime) {
-        res.status(404).json({ error: "This runtime cannot be signed in from the web" });
+        refuse(res, 404, { code: "runtime_login_unsupported", error: "This runtime cannot be signed in from the web" });
         return;
       }
       // Kimi's login needs the region the person chose; no other runtime takes one.
       const region: unknown = (req.body as { region?: unknown } | undefined)?.region;
       if (!runtimeAuthLoginRegionFits(runtime, region)) {
-        res.status(400).json({ error: "Choose the region of the account to sign in.", code: "invalid_region" });
+        refuse(res, 400, { code: "invalid_region", error: "Choose the region of the account to sign in." });
         return;
       }
       // Pi's and OpenCode's login names the provider to sign in; no other runtime's does.
@@ -464,11 +468,11 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
       }
       const actors = await resolveActors(req.params.id, req.params.machineId, req.userId!);
       if (!actors) {
-        res.status(404).json({ error: "Computer not found" });
+        refuse(res, 404, COMPUTER_NOT_FOUND_REFUSAL);
         return;
       }
       if (!actors.canAct) {
-        res.status(403).json({ error: "Only the person who connected this Computer, or an owner or admin, can sign its runtimes in or out" });
+        refuse(res, 403, { code: "forbidden", error: "Only the person who attached this Computer, or an owner or admin, can sign its runtimes in or out" });
         return;
       }
       const orchestrator = orchestratorOf(req);
@@ -489,11 +493,11 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
       const started = await runtimeAuthService.startLogin({ serverId: req.params.id, machineId: actors.machine.id, runtime, userId: req.userId!, connectionEpochId: availability.connectionEpochId });
       if (started.kind === "rate_limited") {
         addTraceEvent("runtime_auth.login.rate_limited", { machine_id: actors.machine.id, runtime, user_id: req.userId });
-        res.status(429).json({ error: "Too many sign-in attempts on this Computer. Try again in a few minutes.", code: "rate_limited" });
+        refuse(res, 429, { code: "rate_limited", error: "Too many sign-in attempts on this Computer. Try again in a few minutes." });
         return;
       }
       if (started.kind === "login_in_progress") {
-        res.status(409).json({ error: "A sign-in for this runtime is already running on this Computer.", code: "login_in_progress" });
+        refuse(res, 409, { code: "login_in_progress", error: "A sign-in for this runtime is already running on this Computer." });
         return;
       }
       try {
@@ -538,13 +542,13 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
         ? await runtimeAuthService.getSessionForRequester({ loginId: req.params.loginId, machineId: actors.machine.id, runtime: req.params.runtime, userId: req.userId! })
         : null;
       if (!actors || !session) {
-        res.status(404).json({ error: "Sign-in not found" });
+        refuse(res, 404, LOGIN_NOT_FOUND_REFUSAL);
         return;
       }
       // Trimmed first: a paste often brings a trailing line break.
       const code = typeof req.body?.code === "string" ? req.body.code.trim() : null;
       if (!isRuntimeAuthPastedCode(code)) {
-        res.status(400).json({ error: "Paste the whole code from the sign-in page.", code: "invalid_code" });
+        refuse(res, 400, INVALID_CODE_REFUSAL);
         return;
       }
       try {
@@ -570,7 +574,7 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
         ? await runtimeAuthService.getSessionForRequester({ loginId: req.params.loginId, machineId: actors.machine.id, runtime: req.params.runtime, userId: req.userId! })
         : null;
       if (!actors || !session) {
-        res.status(404).json({ error: "Sign-in not found" });
+        refuse(res, 404, LOGIN_NOT_FOUND_REFUSAL);
         return;
       }
       try {
@@ -591,7 +595,7 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
     try {
       const runtime = actionableRuntime(req.params.runtime, "logout");
       if (!runtime) {
-        res.status(404).json({ error: "This runtime cannot be signed out from the web" });
+        refuse(res, 404, { code: "runtime_logout_unsupported", error: "This runtime cannot be signed out from the web" });
         return;
       }
       // Pi and OpenCode sign out one provider at a time, named here; no other runtime takes one.
@@ -602,11 +606,11 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
       }
       const actors = await resolveActors(req.params.id, req.params.machineId, req.userId!);
       if (!actors) {
-        res.status(404).json({ error: "Computer not found" });
+        refuse(res, 404, COMPUTER_NOT_FOUND_REFUSAL);
         return;
       }
       if (!actors.canAct) {
-        res.status(403).json({ error: "Only the person who connected this Computer, or an owner or admin, can sign its runtimes in or out" });
+        refuse(res, 403, { code: "forbidden", error: "Only the person who attached this Computer, or an owner or admin, can sign its runtimes in or out" });
         return;
       }
       const orchestrator = orchestratorOf(req);
@@ -678,7 +682,7 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
         return;
       }
       if (!actors.canAct) {
-        refuse(res, 403, { code: "forbidden", error: "Only the person who connected this Computer, or an owner or admin, can upgrade its runtimes." });
+        refuse(res, 403, { code: "forbidden", error: "Only the person who attached this Computer, or an owner or admin, can upgrade its runtimes." });
         return;
       }
       const orchestrator = orchestratorOf(req);
@@ -731,12 +735,12 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
   });
 
   /**
-   * What installing a runtime on this Computer would run (behind
-   * runtime_install_button), read there without running anything: OAR's
-   * plan, its steps as the person reads them and the vendor's page, or why
-   * it will not run one (with the steps to run by hand where OAR gives them).
-   * Same people as Upgrade. Only the runtime goes to the Computer. The steps
-   * can name a home path: answered to this person only, never traced.
+   * What installing a runtime on this Computer would run, read there without
+   * running anything: OAR's plan, its steps as the person reads them and the
+   * vendor's page, or why it will not run one (with the steps to run by hand
+   * where OAR gives them). Same people as Upgrade. Only the runtime goes to
+   * the Computer. The steps can name a home path: answered to this person
+   * only, never traced.
    */
   serverRouter.post("/:id/machines/:machineId/runtimes/:runtime/install-plan", async (req, res) => {
     try {
@@ -780,15 +784,24 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
   });
 
   /**
-   * Install a runtime that is not on this Computer (behind
-   * runtime_install_button): the Computer runs the runtime's own official
-   * installer through OAR (the plan the person was shown), then re-detects
-   * its runtimes. Same people as Upgrade. The body names nothing: the
-   * runtime is the path's, and what runs is OAR's there. Answers the
+   * Install a runtime that is not on this Computer: the Computer runs the
+   * runtime's own official installer through OAR (the plan the person was
+   * shown), then re-detects its runtimes. Same people as Upgrade. The body
+   * names no runtime or command: the runtime is the path's, and what runs is
+   * OAR's there. Answers the
    * outcome's kind and version (never the installer's output); waits on the
    * Computer for up to RUNTIME_INSTALL_RELAY_BUDGET_MS (`respondAsync` for
    * the web). Every attempt that reaches the Computer is recorded
-   * (`computer.runtime_install`) once it ends.
+   * (`computer.runtime_install`) once it ends. A `failed` result carries
+   * OAR's `reason` only when the body says `failureReason: true` (a page
+   * that reads it; an older bundle's strict parse would refuse the key), and
+   * the installer output's last lines, redacted on the Computer
+   * (`outputTail`), only when it says `outputTail: true` and the caller is
+   * the person who attached this Computer (an owner or admin installing on
+   * someone else's Computer never gets it). The answer goes
+   * only to the person who pressed Install (this response, or their own
+   * machine operation: `readMachineOperation` checks the user, Server and
+   * surface); the tail is never traced, audited or sent to anyone else.
    */
   serverRouter.post("/:id/machines/:machineId/runtimes/:runtime/install", async (req, res) => {
     try {
@@ -807,10 +820,15 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
         const startedAt = Date.now();
         let end: RuntimeInstallEnd = { kind: "request_failed" };
         try {
-          const reply = await orchestrator.installRuntime(actors.machine.id, runtime);
+          // The installer's output stays with the machine's own person: only the one who attached this Computer
+          // gets its tail (an owner or admin installing on someone else's Computer gets the reason and steps only).
+          const wantsOutputTail = req.body?.outputTail === true && actors.attachedByCaller;
+          const reply = await orchestrator.installRuntime(actors.machine.id, runtime, req.body?.failureReason === true, wantsOutputTail);
           const parsed = runtimeInstallResultSchema.safeParse(reply);
           // An answer this server cannot read: an internal error, and nothing of it is traced or passed on.
-          const result: RuntimeInstallResult = parsed.success ? parsed.data : { kind: "error", code: "internal" };
+          const read: RuntimeInstallResult = parsed.success ? parsed.data : { kind: "error", code: "internal" };
+          // The output's tail only to a page that asked for it (an older page's strict parse refuses the key).
+          const result: RuntimeInstallResult = read.kind === "failed" && read.outputTail !== undefined && !wantsOutputTail ? withoutOutputTail(read) : read;
           if (!parsed.success) addTraceEvent("runtime.install.result_rejected", { machine_id: actors.machine.id, runtime });
           end = result;
           addTraceEvent("runtime.install.result", {
@@ -900,28 +918,33 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
         return;
       }
       if (!actors.canAct) {
-        refuse(res, 403, { code: "forbidden", error: "Only the person who connected this Computer, or an owner or admin, can use its limit resets." });
+        refuse(res, 403, { code: "forbidden", error: "Only the person who attached this Computer, or an owner or admin, can use its limit resets. No reset was used." });
         return;
       }
       const idempotencyKey: unknown = req.body?.idempotencyKey;
       if (!isRuntimeLimitResetIdempotencyKey(idempotencyKey)) {
-        refuse(res, 400, { code: "invalid_idempotency_key", error: "The request needs an idempotency key of 16 to 128 letters, digits, dashes or underscores." });
+        refuse(res, 400, { code: "invalid_idempotency_key", error: "This request is missing the key that keeps it from running twice. No reset was used. Reload the page and try again." });
         return;
       }
       const kindValue: unknown = req.body?.kind;
       if (kindValue !== undefined && (provider !== "claude" || !isRuntimeLimitResetKind(kindValue))) {
-        refuse(res, 400, { code: "invalid_kind", error: "Choose one of Claude's limit resets: five_hour, weekly, fable or full." });
+        refuse(res, 400, {
+          code: "invalid_kind",
+          error: provider === "claude"
+            ? "That isn't one of Claude's limit resets. No reset was used. Choose the 5-hour, weekly, Fable or full reset."
+            : "This runtime's limit reset takes no choice of reset. No reset was used.",
+        });
         return;
       }
       const kind = isRuntimeLimitResetKind(kindValue) ? kindValue : undefined;
       if (provider === "claude") {
         if (!await claudeLimitResetOn(req.params.id, req.userId!)) {
           addTraceEvent("runtime_account_usage.limit_reset.result", { machine_id: actors.machine.id, provider, user_id: req.userId, outcome: "disabled" });
-          refuseClaudeLimitResetOff(res);
+          refuse(res, 404, { code: "claude_limit_reset_disabled", error: "Claude limit resets can't be used from here on this server. No reset was used." });
           return;
         }
         if (!kind) {
-          refuse(res, 400, { code: "kind_required", error: "Choose which of Claude's limit resets to use." });
+          refuse(res, 400, { code: "kind_required", error: "The request didn't say which limit reset to use. No reset was used. Choose one of Claude's limit resets." });
           return;
         }
       }
@@ -933,14 +956,14 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
         // Refused before the Computer is asked: still one result event, so a daily count sees every attempt.
         addTraceEvent("runtime_account_usage.limit_reset.result", { machine_id: actors.machine.id, provider, user_id: req.userId, outcome: availability === "computer_offline" ? "computer_offline" : "upgrade_required" });
         refuse(res, 409, availability === "computer_offline"
-          ? { code: "computer_offline", error: "This Computer is offline." }
-          : { code: "computer_upgrade_required", error: "Upgrade this Computer to use a limit reset from here." });
+          ? { code: "computer_offline", error: "This Computer is offline. No reset was used. Try again once it's back online." }
+          : { code: "computer_upgrade_required", error: "This Computer needs an upgrade to use a limit reset from here. No reset was used. Upgrade it, then try again." });
         return;
       }
       if (!actors.attached) {
         // Its usage cannot be cached without an attaching human, so the reset's effect could not be shown.
         addTraceEvent("runtime_account_usage.limit_reset.result", { machine_id: actors.machine.id, provider, user_id: req.userId, outcome: "not_attached" });
-        sendAvailabilityError(res, "computer_not_attached");
+        refuse(res, 409, { code: "computer_not_attached", error: "This Computer isn't attached by anyone, so its usage can't be shown here. No reset was used." });
         return;
       }
       // A read already spent this account's 5-hour reset (Claude's older program): a later 5-hour use,
@@ -958,7 +981,7 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
       if (!await runtimeAuthService.allowClaudeLimitResetRequest(provider === "claude" ? "redeem" : "codex_redeem", req.userId!, actors.machine.id)) {
         addTraceEvent("runtime_account_usage.limit_reset.rate_limited", { machine_id: actors.machine.id, provider, user_id: req.userId });
         addTraceEvent("runtime_account_usage.limit_reset.result", { machine_id: actors.machine.id, provider, user_id: req.userId, outcome: "rate_limited" });
-        sendRateLimited(res);
+        refuse(res, 429, { code: "rate_limited", error: "Too many attempts on this Computer. No reset was used. Try again in a few minutes." });
         return;
       }
       const clientCapabilities = req.header(RAFT_CLIENT_CAPABILITIES_HEADER);
@@ -1041,7 +1064,7 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
         return;
       }
       if (!actors.canAct) {
-        refuse(res, 403, { code: "forbidden", error: "Only the person who connected this Computer, or an owner or admin, can see its Claude limit resets." });
+        refuse(res, 403, { code: "forbidden", error: "Only the person who attached this Computer, or an owner or admin, can see its Claude limit resets." });
         return;
       }
       if (!await claudeLimitResetOn(req.params.id, req.userId!)) {
@@ -1182,7 +1205,7 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
       const target = await providerTarget(req, res);
       if (!target) return;
       if (!parsed.ok) {
-        res.status(400).json(CONNECT_FIELD_ERRORS[parsed.field]);
+        refuse(res, 400, CONNECT_FIELD_ERRORS[parsed.field]);
         return;
       }
       // Pi and OpenCode take a provider and a key only, and only a key they keep
@@ -1230,20 +1253,20 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
  */
 async function providerTarget(
   req: { params: Record<string, string | undefined>; userId?: string; app: { get(name: string): unknown } },
-  res: { status(code: number): { json(body: unknown): void } },
+  res: express.Response,
 ): Promise<{ machineId: string; runtime: RuntimeAuthRuntime } | null> {
   const runtime = actionableRuntime(req.params.runtime, "connect_provider");
   if (!runtime) {
-    res.status(404).json({ error: "This runtime has no provider to connect from the web" });
+    refuse(res, 404, { code: "runtime_provider_connect_unsupported", error: "This runtime has no provider to connect from the web" });
     return null;
   }
   const actors = await resolveActors(req.params.id!, req.params.machineId!, req.userId!);
   if (!actors) {
-    res.status(404).json({ error: "Computer not found" });
+    refuse(res, 404, COMPUTER_NOT_FOUND_REFUSAL);
     return null;
   }
   if (!actors.canAct) {
-    res.status(403).json({ error: "Only the person who connected this Computer, or an owner or admin, can connect its runtimes to a provider" });
+    refuse(res, 403, { code: "forbidden", error: "Only the person who attached this Computer, or an owner or admin, can connect its runtimes to a provider" });
     return null;
   }
   const availability = await orchestratorOf(req).runtimeAuthAvailability(actors.machine.id);
@@ -1262,12 +1285,12 @@ async function providerTarget(
   return { machineId: actors.machine.id, runtime };
 }
 
-function sendRateLimited(res: { status(code: number): { json(body: unknown): void } }): void {
-  res.status(429).json({ error: "Too many attempts on this Computer. Try again in a few minutes.", code: "rate_limited" });
+function sendRateLimited(res: express.Response): void {
+  refuse(res, 429, { code: "rate_limited", error: "Too many attempts on this Computer. Try again in a few minutes." });
 }
 
 /** A relay that could not reach the Computer, or got no answer in time; false for any other error. */
-function sendRelayFailure(res: { status(code: number): { json(body: unknown): void } }, error: unknown): boolean {
+function sendRelayFailure(res: express.Response, error: unknown): boolean {
   if (error instanceof RouteFailureError && error.subkind === "daemon_timeout") {
     res.status(504).json({ error: "The Computer did not answer in time. Try again.", code: "computer_timeout" });
     return true;

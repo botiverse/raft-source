@@ -1,4 +1,5 @@
 import { useCallback, useId, useMemo } from "react";
+import type { RefObject } from "react";
 import { useIntl } from "react-intl";
 import { Skeleton, TaskBoardColumnEmpty } from "@botiverse/raft-ui";
 
@@ -110,6 +111,7 @@ interface ListProps {
   selection: TaskRowSelection;
   /** The numbers are the server's for the live changes so far. */
   countCurrent: boolean;
+  scrollElementRef?: RefObject<HTMLDivElement | null>;
 }
 
 /**
@@ -157,7 +159,17 @@ export function TasksListView({ tab, sections, doneSince, total, headingLevel, .
 
 function AllList({ filters, sort, total, ...props }: ListProps & { total: number | null }) {
   const lanes = useMemo(() => [allListLane(filters, sort)], [filters, sort]);
-  return <LaneRows {...props} lanes={lanes} total={total} showAssignee testId="tasks-page-list-all" />;
+  return (
+    <LaneRows
+      {...props}
+      lanes={lanes}
+      total={total}
+      showAssignee
+      defaultSkeletonRows={6}
+      deferEmptyUntilCounted={filters.query === ""}
+      testId="tasks-page-list-all"
+    />
+  );
 }
 
 function MineSectionBlock({ section, filters, sort, total, doneSince, headingLevel, ...props }: ListProps & {
@@ -176,6 +188,8 @@ function MineSectionBlock({ section, filters, sort, total, doneSince, headingLev
         lanes={lanes}
         total={total}
         showAssignee={section !== "assigned"}
+        defaultSkeletonRows={3}
+        deferEmptyUntilCounted={false}
         testId={`tasks-page-list-${section}`}
       />
     </section>
@@ -187,15 +201,29 @@ function MineSectionBlock({ section, filters, sort, total, doneSince, headingLev
  * the first when its end comes into view, the next as it scrolls on. Empty, it
  * says so in one word.
  */
-function LaneRows({ lanes, total, showAssignee, testId, openTask, currentTaskId, selection, countCurrent }: Omit<ListProps, "filters" | "sort"> & {
+function LaneRows({
+  lanes,
+  total,
+  showAssignee,
+  defaultSkeletonRows,
+  deferEmptyUntilCounted,
+  testId,
+  openTask,
+  currentTaskId,
+  selection,
+  countCurrent,
+  scrollElementRef,
+}: Omit<ListProps, "filters" | "sort"> & {
   /** Memoized. */
   lanes: readonly LaneSpec[];
   total: number | null;
   showAssignee: boolean;
+  defaultSkeletonRows: number;
+  deferEmptyUntilCounted: boolean;
   testId: string;
 }) {
   const { formatMessage } = useIntl();
-  const view = useMergedTasksLanes(lanes, countCurrent ? total : null, false);
+  const view = useMergedTasksLanes(lanes, total, false, countCurrent);
   const open = useCallback((task: Task) => openTask(task), [openTask]);
   if (view.tasks.length > 0) {
     return (
@@ -214,17 +242,29 @@ function LaneRows({ lanes, total, showAssignee, testId, openTask, currentTaskId,
           testId={testId}
         />
         {view.hasMore ? (
-          <LoadMoreSentinel onLoadMore={view.loadMore} loading={view.loading} failed={view.failed} testId={`${testId}-more`} />
+          <LoadMoreSentinel
+            onLoadMore={view.loadMore}
+            loading={view.loading}
+            failed={view.failed}
+            rootRef={scrollElementRef}
+            testId={`${testId}-more`}
+          />
         ) : null}
         {view.loading ? <RowsSkeleton rows={2} /> : null}
       </div>
     );
   }
-  if ((total === null || total > 0) && !view.loaded) {
+  if ((total === null || total > 0) && (!view.loaded || (deferEmptyUntilCounted && total === null))) {
     return (
       <>
-        {view.failed ? null : <RowsSkeleton rows={Math.min(total ?? 3, 3)} />}
-        <LoadMoreSentinel onLoadMore={view.loadMore} loading={view.loading} failed={view.failed} testId={`${testId}-more`} />
+        {view.failed ? null : <RowsSkeleton rows={Math.min(total ?? defaultSkeletonRows, defaultSkeletonRows)} />}
+        <LoadMoreSentinel
+          onLoadMore={view.loadMore}
+          loading={view.loading}
+          failed={view.failed}
+          rootRef={scrollElementRef}
+          testId={`${testId}-more`}
+        />
       </>
     );
   }

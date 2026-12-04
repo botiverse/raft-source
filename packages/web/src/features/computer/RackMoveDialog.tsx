@@ -27,6 +27,7 @@ export function RackMoveDialog({ agent, targetId, onClose }: { agent: Agent; tar
   }, [agent.id, onClose]);
   return (
     <AgentMigrationDialog
+      entry="computers_rack"
       agent={agent}
       machines={machines}
       sourceMachineId={agent.machineId ?? null}

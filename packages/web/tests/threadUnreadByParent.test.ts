@@ -4,6 +4,7 @@ import {
   NO_PARENT_THREAD_UNREAD,
   groupThreadUnreadByParent,
   orderParentUnreadThreadsForJump,
+  sumParentThreadUnreadReplies,
   summarizeParentThreadUnread,
 } from "../src/utils/threadUnreadByParent";
 
@@ -124,5 +125,27 @@ describe("orderParentUnreadThreadsForJump", () => {
     ];
     expect(orderParentUnreadThreadsForJump(threads, "general").map((t) => t.threadChannelId))
       .toEqual(["known", "unknown"]);
+  });
+});
+
+describe("sumParentThreadUnreadReplies", () => {
+  it("adds up the unread replies (not the threads) under one parent, and says whether one mentions the user", () => {
+    const threads = [
+      thread("t1", "lounge", 4),
+      thread("t2", "lounge", 1, { hasMention: true }),
+      thread("t3", "lounge", 0, { hasMention: true }),
+      thread("t4", "general", 7),
+    ];
+    expect(sumParentThreadUnreadReplies(threads, "lounge")).toEqual({ unread: 5, mentioned: true });
+    expect(sumParentThreadUnreadReplies(threads, "general")).toEqual({ unread: 7, mentioned: false });
+    expect(sumParentThreadUnreadReplies(threads, "elsewhere")).toEqual({ unread: 0, mentioned: false });
+  });
+
+  it("leaves a task conversation out, and a read thread's stale mention", () => {
+    const threads = [
+      thread("task-1", "lounge", 3, { conversationKind: "task", hasMention: true }),
+      thread("t1", "lounge", 0, { hasMention: true }),
+    ];
+    expect(sumParentThreadUnreadReplies(threads, "lounge")).toEqual({ unread: 0, mentioned: false });
   });
 });

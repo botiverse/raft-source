@@ -101,7 +101,8 @@ export async function writeAgentMigrationUserIgnoreAdditions(input: {
 }
 
 /**
- * The line as the reader applies it (`**\/<name>` or a normalized path), or
+ * The line as the reader applies it (`**\/<name>`, a pattern line in the
+ * reader's form, or a normalized path), or
  * why it is not applied. `strict` (a line Raft is about to write) also refuses
  * what the reader would tolerate in a hand-edited file: an absolute path, and
  * characters that would break the line or hide in it.
@@ -121,9 +122,13 @@ function ignoreLineKey(
       return options.strict && parsed.path.startsWith("#") ? { rejected: "invalid_line" } : parsed.path;
     case "directoryName":
       return `**/${parsed.name}`;
+    case "pattern":
+      // The reader's own form of the line (`./` dropped, `x/**` as `x/`), so it reads back the same.
+      return options.strict && parsed.pattern.text.startsWith("#") ? { rejected: "invalid_line" } : parsed.pattern.text;
     case "forcedKeep":
       return { rejected: "forced_keep" };
     case "skipped":
+    case "unsupported":
       return { rejected: "invalid_line" };
   }
 }

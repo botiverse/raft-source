@@ -154,6 +154,27 @@ test("a live message from someone else adds one unread and its mention in place"
   } finally { restore(); }
 });
 
+test("a live history-only system message (countsUnread false) adds no unread", () => {
+  reset([makeChannelItem()]);
+  try {
+    deliver(liveMessage({ messageType: "system", senderId: "system", systemSubtype: "channel.agent_membership", countsUnread: false } as Partial<Message>));
+    assert.equal(row().unreadCount, 0);
+  } finally { restore(); }
+});
+
+test("a mention of me on a history-only system message still lights the @, without an unread", () => {
+  reset([makeChannelItem()]);
+  try {
+    deliver(liveMessage({
+      messageType: "system", senderId: "system", systemSubtype: "channel.agent_membership", countsUnread: false,
+      mentions: [{ type: "user", id: ME }] as Message["mentions"],
+    } as Partial<Message>));
+    assert.equal(row().unreadCount, 0);
+    assert.equal(row().hasMention, true);
+    assert.equal(row().firstMentionMessageId, "message-2");
+  } finally { restore(); }
+});
+
 test("my own message moves the row but leaves its unread", () => {
   reset([makeChannelItem({ unreadCount: 2 })]);
   try {

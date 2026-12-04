@@ -32,9 +32,10 @@ import { newAuditOperationId, recordIntegrationAuditEvent, recordIntegrationAudi
 import { agentCredentials, agentBootstrapTokens, agents, servers, users, raftbenchServiceAgents, agentRuntimeProvisions, type AgentCredentialIssuedVia } from "../db/schema";
 import { hasExactRaftbenchServiceScopes } from "../raftbench/credentialScopes";
 import { assertAgentHumanCredentialCapacity } from "./agentCredentialMintLimits";
-import { addTraceEvent } from "../tracing/semanticTrace";
+import { addTraceEvent, errorClassOf } from "../tracing/semanticTrace";
+import { pgSqlState } from "../db/migrationPreflight";
 import { apiKeyPrefixHashAttrs } from "../tracing/traceIdentity";
-import { agentCredentialVerifyTotal } from "../metrics";
+import { agentCredentialFirstUseClaimTotal, agentCredentialVerifyTotal } from "../metrics";
 
 const API_KEY_PREFIX_LENGTH = 16;
 const RAW_KEY_BYTES = 32;
@@ -209,6 +210,13 @@ export interface AgentCredentialLookupResult {
   scopes: readonly string[];
   /** Who minted it; `app` only for a managed App Bot's key (appBotIdentityService). */
   issuedVia: AgentCredentialIssuedVia | null;
+  /**
+   * A Computer's key whose row had no `last_used_at` when it was read: this
+   * request may be its first use, so the middleware claims it
+   * (claimAgentCredentialFirstUse). Absent on every other key, so a key once
+   * used costs nothing more.
+   */
+  firstUseUnclaimed?: true;
 }
 
 export interface LatestActiveAgentCredentialSummary {
@@ -263,14 +271,23 @@ export async function findAgentCredentialByApiKey(
 /** 401 code of a key that verified but whose `expires_at` has passed (#wg-rbac:#27). */
 export const AGENT_CREDENTIAL_EXPIRED_CODE = "agent_credential_expired";
 
+/** 401 code of a key that matches a revoked credential, or a deleted agent's, or a runner key off its Machine (#proj-o11y:#48). */
+export const AGENT_CREDENTIAL_REVOKED_CODE = "agent_credential_revoked";
+/** 401 code of a key that matches no credential at all (#proj-o11y:#48). */
+export const AGENT_CREDENTIAL_UNKNOWN_CODE = "agent_credential_unknown";
+
 export type AgentApiKeyAuthOutcome =
   | { ok: true; credential: AgentCredentialLookupResult }
   /**
    * `expired`: the key verified, it is not revoked and would otherwise
-   * authenticate, but its `expires_at` has passed. Every other refusal
-   * (unknown, wrong, revoked, deleted agent, off its Machine) is `invalid`.
+   * authenticate, but its `expires_at` has passed.
+   * `revoked`: the key is one Raft issued but can no longer be used: its row
+   * is revoked (told by HMAC only), its agent is deleted, or it is a runner
+   * key whose agent left the Machine that minted it.
+   * `unknown`: nothing else; no row this key verifies against.
+   * `revoked` and `unknown` are terminal for that key; only `expired` renews.
    */
-  | { ok: false; reason: "invalid" | "expired" };
+  | { ok: false; reason: "unknown" | "revoked" | "expired" };
 
 /** Whether a credential's `expires_at` has passed at `now` (NULL never expires). */
 export function isAgentCredentialExpired(expiresAt: Date | null, now: Date = currentDate()): boolean {
@@ -288,8 +305,9 @@ export function isAgentCredentialExpired(expiresAt: Date | null, now: Date = cur
  * from the first request after its `expires_at`.
  */
 export async function authenticateAgentApiKey(apiKey: string): Promise<AgentApiKeyAuthOutcome> {
-  const invalid = { ok: false, reason: "invalid" } as const;
-  if (!isAgentApiKey(apiKey)) return invalid;
+  const unknown = { ok: false, reason: "unknown" } as const;
+  const revoked = { ok: false, reason: "revoked" } as const;
+  if (!isAgentApiKey(apiKey)) return unknown;
   const db = getDb();
   const prefix = extractApiKeyPrefix(apiKey);
 
@@ -306,6 +324,7 @@ export async function authenticateAgentApiKey(apiKey: string): Promise<AgentApiK
       issuedVia: agentCredentials.issuedVia,
       issuedByMachineId: agentCredentials.issuedByMachineId,
       expiresAt: agentCredentials.expiresAt,
+      lastUsedAt: agentCredentials.lastUsedAt,
     })
     .from(agentCredentials)
     .where(
@@ -364,7 +383,9 @@ export async function authenticateAgentApiKey(apiKey: string): Promise<AgentApiK
     verify_path: verifyPath,
   });
   if (candidates.length > 0) agentCredentialVerifyTotal.inc({ path: verifyPath, outcome: verifyOutcome });
-  if (!verifiedCredential) return invalid;
+  if (!verifiedCredential) {
+    return (await matchesRevokedAgentCredential(prefix, presentedHmac ?? computeAgentApiKeyHmac(apiKey))) ? revoked : unknown;
+  }
 
   if (presentedHmac && (!verifiedCredential.apiKeyHmac || staleHmac)) {
     await storeAgentApiKeyHmac(verifiedCredential.id, verifiedCredential.apiKeyHash, presentedHmac);
@@ -383,7 +404,7 @@ export async function authenticateAgentApiKey(apiKey: string): Promise<AgentApiK
     duration_ms: Date.now() - agentLookupStart,
     outcome: agentRow ? "found" : "missing",
   });
-  if (!agentRow) return invalid;
+  if (!agentRow) return revoked;
   // A runner credential authenticates only while its agent is on the Machine
   // that minted it. Refused like an unknown key (the caller answers the same
   // 401); the event tells a leftover runner after a move apart in traces.
@@ -393,7 +414,7 @@ export async function authenticateAgentApiKey(apiKey: string): Promise<AgentApiK
       credential_id: verifiedCredential.id,
       agent_id: verifiedCredential.agentId,
     });
-    return invalid;
+    return revoked;
   }
   if (isAgentCredentialExpired(verifiedCredential.expiresAt)) {
     addTraceEvent("agent_credential_auth.refused", {
@@ -410,8 +431,33 @@ export async function authenticateAgentApiKey(apiKey: string): Promise<AgentApiK
     serverId: agentRow.serverId,
     scopes: verifiedCredential.scopes,
     issuedVia: verifiedCredential.issuedVia,
+    ...(verifiedCredential.issuedVia === "computer" && verifiedCredential.lastUsedAt === null ? { firstUseUnclaimed: true as const } : {}),
   } satisfies AgentCredentialLookupResult;
   return { ok: true, credential: result };
+}
+
+/**
+ * Whether a key no live row verified is a revoked credential's: revoked rows
+ * with its prefix (`idx_agent_credentials_prefix`), compared by HMAC only. No
+ * argon2, so a row without an HMAC (or no secret) reads as unknown; only the
+ * holder of the exact key can learn it was revoked. Runs on the refusal path
+ * only, which the refusal guard bounds per key (agentCredentialRefusalGuard.ts).
+ */
+async function matchesRevokedAgentCredential(prefix: string, presentedHmac: Buffer | null): Promise<boolean> {
+  if (!presentedHmac) return false;
+  const lookupStart = Date.now();
+  const rows = await getDb()
+    .select({ apiKeyHmac: agentCredentials.apiKeyHmac })
+    .from(agentCredentials)
+    .where(and(eq(agentCredentials.apiKeyPrefix, prefix), isNotNull(agentCredentials.revokedAt), isNotNull(agentCredentials.apiKeyHmac)));
+  const matched = rows.some(({ apiKeyHmac }) =>
+    apiKeyHmac !== null && apiKeyHmac.length === presentedHmac.length && timingSafeEqual(apiKeyHmac, presentedHmac));
+  addTraceEvent("agent_credential_auth.revoked_lookup.finished", {
+    duration_ms: Date.now() - lookupStart,
+    candidate_count: rows.length,
+    outcome: matched ? "matched" : "not_matched",
+  });
+  return matched;
 }
 
 /** Trace label of a runner credential refused because its agent is on another Machine (or none). */
@@ -574,6 +620,123 @@ export async function recordAgentCredentialUse(input: {
     });
     // Swallow — observability writes must not impact auth latency / success.
     return null;
+  }
+}
+
+/** An error that the same statement raises again (SQLSTATE classes 22, 23, 42, XX), not a transient one. */
+function isDeterministicSqlError(error: unknown): boolean {
+  const state = pgSqlState(error);
+  return state !== undefined && /^(22|23|42|XX)/.test(state);
+}
+
+/** What claimAgentCredentialFirstUse came to. */
+export type AgentCredentialFirstUseClaim =
+  /**
+   * This call wrote the key's first `last_used_at` (`usedAt`), and in the
+   * same transaction ran the reset revoke its first use completes
+   * (`resetRevoke`; null when there was no reset to complete).
+   * `revokeErrorClass`: that revoke failed (logged here), so the claim was written alone (the key is not
+   * retried on every request) and the error is the caller's to report.
+   */
+  | { result: "won"; usedAt: Date; resetRevoke: ResetFirstUseRevoke | null; revokeErrorClass?: string }
+  /**
+   * `lost`: it had been used, or revoked, in between (another replica won).
+   * `in_flight`: this replica is claiming it already. `lock_busy`: a row is
+   * held; nothing is written and the next request (whose read still sees no
+   * `last_used_at`) claims again. `error`: the write failed transiently;
+   * likewise retried. After `in_flight`, `lock_busy` and `error` the caller
+   * keeps the key unclaimed, so a stream's later heartbeat claims it too.
+   */
+  | { result: "lost" | "in_flight" | "lock_busy" | "error" };
+
+const firstUseClaimsInFlight = new Set<string>();
+
+/**
+ * The first use of a Computer's key (#wg-rbac:#79): write its observability
+ * triple only if it has none yet (`last_used_at IS NULL`), so of all the
+ * replicas that see its first requests exactly one wins, and, in the same
+ * transaction, revoke what a person's reset left for this first use
+ * (revokeOnFirstUse). One transaction: a replica that dies before it commits
+ * leaves the key unclaimed, and the next request claims it again; nothing
+ * is lost between the claim and the revoke. The middleware calls this only
+ * for a key its read found with no `last_used_at`
+ * (`firstUseUnclaimed`); a key once used costs nothing more. Not throttled;
+ * it takes the throttle window, as recordAgentCredentialUse does. No mint or
+ * renewal writes `last_used_at`, so every new key has its first use; a key
+ * used before this shipped has none to claim.
+ */
+export async function claimAgentCredentialFirstUse(input: {
+  credentialId: string;
+  ip: string | null;
+  userAgent: string | null;
+}): Promise<AgentCredentialFirstUseClaim> {
+  // A process's first requests come in a burst: one claim per replica at a time.
+  if (firstUseClaimsInFlight.has(input.credentialId)) {
+    agentCredentialFirstUseClaimTotal.inc({ result: "in_flight" });
+    return { result: "in_flight" };
+  }
+  firstUseClaimsInFlight.add(input.credentialId);
+  const writeStart = Date.now();
+  try {
+    const claim = await claimFirstUse(input);
+    agentCredentialFirstUseClaimTotal.inc({ result: claim.result });
+    // The same auth phase event recordAgentCredentialUse writes, so a first
+    // use still shows its last-used write on the request span.
+    addTraceEvent("agent_credential_auth.last_used.finished", {
+      duration_ms: Date.now() - writeStart,
+      outcome: claim.result === "won" ? "updated" : claim.result,
+      first_use: true,
+    });
+    return claim;
+  } finally {
+    firstUseClaimsInFlight.delete(input.credentialId);
+  }
+}
+
+async function claimFirstUse(input: { credentialId: string; ip: string | null; userAgent: string | null }): Promise<AgentCredentialFirstUseClaim> {
+  const now = new Date();
+  lastCredentialUseWriteMs.set(input.credentialId, now.getTime());
+  const claimRow = async (tx: DatabaseExecutor): Promise<boolean> => {
+    const claimed = await tx
+      .update(agentCredentials)
+      .set({ lastUsedAt: now, lastUsedIp: input.ip, lastUsedUserAgent: input.userAgent })
+      .where(and(eq(agentCredentials.id, input.credentialId), isNull(agentCredentials.lastUsedAt), isNull(agentCredentials.revokedAt)))
+      .returning({ id: agentCredentials.id });
+    return claimed.length > 0;
+  };
+  let revokeErrorClass: string;
+  try {
+    return await getDb().transaction(async (tx): Promise<AgentCredentialFirstUseClaim> => {
+      await tx.execute(sql.raw(`SET LOCAL lock_timeout = '${AGENT_CREDENTIAL_USE_LOCK_TIMEOUT}'`));
+      const { claimed, revoke } = await revokeOnFirstUse(tx, input.credentialId, now, () => claimRow(tx));
+      return claimed ? { result: "won", usedAt: now, resetRevoke: revoke } : { result: "lost" };
+    });
+  } catch (error) {
+    if (isLockNotAvailable(error)) {
+      lastCredentialUseWriteMs.delete(input.credentialId);
+      return { result: "lock_busy" };
+    }
+    console.error(`[AgentCredential] the reset revoke on the first use of ${input.credentialId} failed:`, error);
+    if (!isDeterministicSqlError(error)) {
+      // A dropped connection, a restart, a timeout: nothing was claimed, and
+      // the next request (still reading no `last_used_at`) tries both again.
+      lastCredentialUseWriteMs.delete(input.credentialId);
+      return { result: "error" };
+    }
+    revokeErrorClass = errorClassOf(error);
+  }
+  // The statement itself fails (data, constraint, syntax, internal): it
+  // would fail again on every request, so claim alone; the caller reports
+  // the error.
+  try {
+    const won = await getDb().transaction(async (tx) => {
+      await tx.execute(sql.raw(`SET LOCAL lock_timeout = '${AGENT_CREDENTIAL_USE_LOCK_TIMEOUT}'`));
+      return claimRow(tx);
+    });
+    return won ? { result: "won", usedAt: now, resetRevoke: null, revokeErrorClass } : { result: "lost" };
+  } catch {
+    lastCredentialUseWriteMs.delete(input.credentialId);
+    return { result: "error" };
   }
 }
 
@@ -1500,15 +1663,18 @@ export async function readDatabaseNow(db: Database = getDb()): Promise<string> {
  * A person's Restart / Reset of an agent (POST /api/agents/:id/reset, run by
  * agentOrchestrator.applyResetPlan once the stopped launch is gone): revoke
  * every live runner credential of that agent created before the reset began
- * (`createdBefore`, from readDatabaseNow before the stop), so a launch's key whose
+ * (`createdBefore`, the database's `now()` read before the stop), so a launch's key whose
  * stop-time DELETE from the daemon was lost (fire-and-forget; a runner key
- * of a daemon that does not renew never expires) stops working. Runner
+ * of a daemon that does not renew never expires) stops working, and the
+ * renewals of those keys with them (their `replaced_by_credential_id`
+ * chain, whenever renewed: a renewal is the old key's holder's). Runner
  * credentials are what the reconcile revokes (runnerCredentialsNotHeldWhere):
  * issued_via 'computer', name `runner:*`, no person issued it, not a cloud
  * runtime's (agent_runtime_provisions.credential_id). The agent's human, app
  * and provision credentials stay. The new launch's key is minted by its
- * daemon only after the reset's start, so after `createdBefore`: the revoke
- * may run after that start and never touches it.
+ * daemon only after the reset's start, so after `createdBefore`, and is a
+ * new root, no renewal of an old key: the revoke may run after that start
+ * and never touches it.
  *
  * One transaction: the revoke and one `agent_credential.revoked` per key
  * (actor: the person who reset; `via: "reset"`). Lock order: users (KEY
@@ -1523,49 +1689,195 @@ export async function revokeAgentRunnerCredentialsForReset(input: {
   createdBefore: string;
   now?: Date;
 }, db: Database = getDb()): Promise<string[]> {
-  const now = input.now ?? currentDate();
   return db.transaction(async (tx) => {
-    // The person may have gone since the reset was asked: then no actor.
-    const [actor] = input.actorUserId
-      ? await tx.select({ id: users.id }).from(users).where(eq(users.id, input.actorUserId)).for("key share")
-      : [];
-    const actorUserId = actor?.id ?? null;
-    await tx.select({ id: servers.id }).from(servers).where(eq(servers.id, input.serverId)).for("key share");
-    const providerHeld = tx
-      .select({ id: agentRuntimeProvisions.credentialId })
-      .from(agentRuntimeProvisions)
-      .where(and(eq(agentRuntimeProvisions.agentId, input.agentId), isNotNull(agentRuntimeProvisions.credentialId)));
-    const agentOnServer = tx
-      .select({ id: agents.id })
-      .from(agents)
-      .where(and(eq(agents.id, input.agentId), eq(agents.serverId, input.serverId)));
-    const revoked = await tx
-      .update(agentCredentials)
-      .set({ revokedAt: now, revokedReason: AGENT_RESET_REVOKE_REASON, revokedByUserId: actorUserId })
-      .where(and(
-        inArray(agentCredentials.agentId, agentOnServer),
-        eq(agentCredentials.issuedVia, "computer"),
-        like(agentCredentials.name, "runner:%"),
-        isNull(agentCredentials.createdByUserId),
-        isNull(agentCredentials.revokedAt),
-        notInArray(agentCredentials.id, providerHeld),
-        sql`${agentCredentials.createdAt} < ${input.createdBefore}::timestamptz`,
-      ))
-      .returning({ id: agentCredentials.id });
-    if (revoked.length === 0) return [];
-    const operationId = newAuditOperationId();
-    await recordIntegrationAuditEvents(revoked.map(({ id }) => ({
-      serverId: input.serverId,
-      eventType: "agent_credential.revoked" as const,
-      outcome: "success" as const,
-      source: actorUserId ? "web" as const : "system" as const,
-      actor: actorUserId ? { type: "human" as const, id: actorUserId } : { type: "system" as const },
-      subject: { type: "agent" as const, id: input.agentId },
-      target: { type: "agent_credential", id },
-      metadata: { agentId: input.agentId, credentialId: id, reason: AGENT_RESET_REVOKE_REASON, via: "reset", operationId },
-    })), tx);
-    return revoked.map(({ id }) => id);
+    const actorUserId = await lockResetActorAndServer(tx, input.actorUserId, input.serverId);
+    return revokeResetRunnerLineage(tx, { ...input, actorUserId, machineId: null, via: "reset" });
   });
+}
+
+/**
+ * The reset's person (KEY SHARE; null once they are gone: then no actor)
+ * and the server (KEY SHARE), the first locks of a reset revoke.
+ */
+async function lockResetActorAndServer(tx: DatabaseExecutor, actorUserId: string | null, serverId: string): Promise<string | null> {
+  const [actor] = actorUserId
+    ? await tx.select({ id: users.id }).from(users).where(eq(users.id, actorUserId)).for("key share")
+    : [];
+  await tx.select({ id: servers.id }).from(servers).where(eq(servers.id, serverId)).for("key share");
+  return actor?.id ?? null;
+}
+
+/**
+ * The runner keys of `agentId` (on `serverId`) created before
+ * `createdBefore`, and every renewal of them since, revoked as a reset's
+ * (`agent_reset`), each audited. `machineId`: only the keys that Machine
+ * minted (a first use names its Computer); null, all of them. `exceptId`
+ * is never revoked. Runs in the caller's transaction, after
+ * lockResetActorAndServer (`actorUserId` is what it returned).
+ */
+async function revokeResetRunnerLineage(tx: DatabaseExecutor, input: {
+  agentId: string;
+  serverId: string;
+  actorUserId: string | null;
+  createdBefore: string;
+  machineId: string | null;
+  exceptId?: string;
+  via: "reset" | "reset_first_use";
+  now?: Date;
+}): Promise<string[]> {
+  const now = input.now ?? currentDate();
+  const { actorUserId } = input;
+  const runner = (t: string) => sql.raw(`${t}.issued_via = 'computer' AND ${t}.name LIKE 'runner:%' AND ${t}.created_by_user_id IS NULL`);
+  const onMachine = (t: string) => input.machineId === null ? sql`TRUE` : sql`${sql.raw(t)}.issued_by_machine_id = ${input.machineId}`;
+  // Roots: the agent's runner keys created before the bound, revoked or not
+  // (a renewal outlives the key it replaced); then forward through
+  // replaced_by_credential_id (primary-key lookups). UNION ends a cycle. A
+  // renewal that commits after this statement's snapshot is not in the
+  // walk and stays live (the key it replaced is revoked): accepted; its
+  // holder is the process being cut off, and it expires with its TTL.
+  const result = await tx.execute(sql`
+    WITH RECURSIVE lineage(id) AS (
+      SELECT c.id FROM agent_credentials c
+      WHERE c.agent_id = ${input.agentId} AND ${runner("c")} AND ${onMachine("c")}
+        AND c.created_at < ${input.createdBefore}::timestamptz
+      UNION
+      SELECT c.replaced_by_credential_id FROM agent_credentials c JOIN lineage l ON c.id = l.id
+      WHERE c.replaced_by_credential_id IS NOT NULL
+    )
+    , targets AS (
+      SELECT k.id FROM agent_credentials k
+      WHERE k.id IN (SELECT id FROM lineage)
+        AND k.agent_id IN (SELECT a.id FROM agents a WHERE a.id = ${input.agentId} AND a.server_id = ${input.serverId})
+        AND ${runner("k")} AND ${onMachine("k")}
+        AND k.revoked_at IS NULL
+        AND ${input.exceptId ? sql`k.id <> ${input.exceptId}` : sql`TRUE`}
+        AND k.id NOT IN (SELECT p.credential_id FROM agent_runtime_provisions p WHERE p.agent_id = ${input.agentId} AND p.credential_id IS NOT NULL)
+      -- Locked in id order: the exit path's revoke and a first use's may overlap.
+      ORDER BY k.id
+      FOR UPDATE OF k
+    )
+    UPDATE agent_credentials k
+    SET revoked_at = ${now.toISOString()}::timestamptz, revoked_reason = ${AGENT_RESET_REVOKE_REASON}, revoked_by_user_id = ${actorUserId}
+    WHERE k.id IN (SELECT id FROM targets) AND k.revoked_at IS NULL
+    RETURNING k.id`);
+  const revoked = (result as unknown as { rows: Array<{ id: string }> }).rows;
+  if (revoked.length === 0) return [];
+  const operationId = newAuditOperationId();
+  await recordIntegrationAuditEvents(revoked.map(({ id }) => ({
+    serverId: input.serverId,
+    eventType: "agent_credential.revoked" as const,
+    outcome: "success" as const,
+    source: actorUserId ? "web" as const : "system" as const,
+    actor: actorUserId ? { type: "human" as const, id: actorUserId } : { type: "system" as const },
+    subject: { type: "agent" as const, id: input.agentId },
+    target: { type: "agent_credential", id },
+    metadata: { agentId: input.agentId, credentialId: id, reason: AGENT_RESET_REVOKE_REASON, via: input.via, operationId },
+  })), tx);
+  return revoked.map(({ id }) => id);
+}
+
+/** How far back a reset still counts for a first use: runner keys live about 7 days. */
+export const RESET_FIRST_USE_LOOKBACK = "8 days";
+
+export type ResetFirstUseRevoke = {
+  agentId: string;
+  serverId: string;
+  /** The reset's agent_operator_events row. */
+  resetId: string;
+  /** From the reset's start to this key's creation. */
+  boundAgeMs: number;
+  revoked: string[];
+};
+
+/**
+ * #wg-rbac:#79 step 2. A person's reset whose stopped launch's exit the
+ * server did not see (`launch_unknown`, `exit_not_seen`) revokes nothing at
+ * the time. The first use of a runner key `credentialId` (claimed once,
+ * claimAgentCredentialFirstUse) created after such a reset began shows the
+ * agent's process on that Computer is no longer on a key from before it: a
+ * start that rebinds onto a running process mints no key (the daemon mints
+ * only when it holds no process of the agent), and a minted key is first
+ * used only by the process it was minted for. So the reset's revoke runs
+ * now: the agent's runner keys that Computer minted before the reset began,
+ * and their renewals.
+ *
+ * Caveat (accepted, #wg-rbac:#79): two daemon paths mint a fresh root key,
+ * with no lineage the server sees, for a process that is still running:
+ * the fallback mint near expiry (daemon runnerCredentialRenewal.ts,
+ * `fallback_mint`) and the one re-mint after a 401 revoked or unknown
+ * (#16579). Its first use comes from the old process, so it does not prove
+ * the reset's stop took effect. It still proves what the revoke needs:
+ * that process has moved every sender to the new key, so none of the keys
+ * revoked here is in use.
+ *
+ * Triggers only for a key that is: live, of the runner class, minted by a
+ * Machine, not a provider's, and not a renewal (no row's
+ * `replaced_by_credential_id` names it: a rebound process renewing its old
+ * key, or a holder of a leaked key, never revokes anything by renewing).
+ * The reset: the latest one by a person (`actor_kind = 'user'`; automatic
+ * resets write no row, an App's is `app`) with `resetStartedAt` before the
+ * key's creation, within RESET_FIRST_USE_LOOKBACK. None: null, nothing
+ * done. Idempotent: a reset whose keys are gone revokes nothing again.
+ */
+// Test seam: the request path runs this inside claimAgentCredentialFirstUse.
+export async function revokeAgentRunnerCredentialsOnFirstUse(input: {
+  credentialId: string;
+  now?: Date;
+}, db: Database = getDb()): Promise<ResetFirstUseRevoke | null> {
+  return db.transaction(async (tx) => (await revokeOnFirstUse(tx, input.credentialId, input.now)).revoke);
+}
+
+/**
+ * revokeAgentRunnerCredentialsOnFirstUse in the caller's transaction. With
+ * `claim` (the first-use claim's write, claimAgentCredentialFirstUse): run
+ * after the reset's person and server are locked and before the revoke, in
+ * the revoke's lock order; it lost, nothing is revoked.
+ */
+async function revokeOnFirstUse(
+  tx: DatabaseExecutor,
+  credentialId: string,
+  now?: Date,
+  claim?: () => Promise<boolean>,
+): Promise<{ claimed: boolean; revoke: ResetFirstUseRevoke | null }> {
+  if (!CREDENTIAL_ID_PATTERN.test(credentialId)) return { claimed: claim ? await claim() : true, revoke: null };
+  const found = await tx.execute(sql`
+    SELECT c.agent_id, c.issued_by_machine_id, a.server_id, e.id AS reset_id, e.actor_user_id, e.started,
+      floor(extract(epoch FROM (c.created_at - e.started::timestamptz)) * 1000)::bigint::text AS bound_age_ms
+    FROM agent_credentials c
+    JOIN agents a ON a.id = c.agent_id AND a.deleted_at IS NULL
+    CROSS JOIN LATERAL (
+      SELECT o.id, o.actor_user_id, o.details->>'resetStartedAt' AS started
+      FROM agent_operator_events o
+      WHERE o.agent_id = c.agent_id AND o.actor_kind = 'user' AND o.kind IN ('restart', 'reset_session', 'reset_full')
+        AND o.occurred_at > now() - ${RESET_FIRST_USE_LOOKBACK}::interval
+        AND o.details->>'resetStartedAt' IS NOT NULL
+        AND (o.details->>'resetStartedAt')::timestamptz < c.created_at
+      ORDER BY (o.details->>'resetStartedAt')::timestamptz DESC
+      LIMIT 1
+    ) e
+    WHERE c.id = ${credentialId} AND c.revoked_at IS NULL
+      AND c.issued_via = 'computer' AND c.name LIKE 'runner:%' AND c.created_by_user_id IS NULL
+      AND c.issued_by_machine_id IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM agent_credentials r WHERE r.agent_id = c.agent_id AND r.replaced_by_credential_id = c.id)
+      AND NOT EXISTS (SELECT 1 FROM agent_runtime_provisions p WHERE p.agent_id = c.agent_id AND p.credential_id = c.id)
+    LIMIT 1`);
+  const [row] = (found as unknown as { rows: Array<{
+    agent_id: string; issued_by_machine_id: string; server_id: string; reset_id: string; actor_user_id: string | null; started: string; bound_age_ms: string;
+  }> }).rows;
+  if (!row) return { claimed: claim ? await claim() : true, revoke: null };
+  const actorUserId = await lockResetActorAndServer(tx, row.actor_user_id, row.server_id);
+  if (claim && !(await claim())) return { claimed: false, revoke: null };
+  const revoked = await revokeResetRunnerLineage(tx, {
+    agentId: row.agent_id,
+    serverId: row.server_id,
+    actorUserId,
+    createdBefore: row.started,
+    machineId: row.issued_by_machine_id,
+    exceptId: credentialId,
+    via: "reset_first_use",
+    now,
+  });
+  return { claimed: true, revoke: { agentId: row.agent_id, serverId: row.server_id, resetId: row.reset_id, boundAgeMs: Number(row.bound_age_ms), revoked } };
 }
 
 // ----------------------------------------------------------------------------

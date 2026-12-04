@@ -25,6 +25,7 @@ import {
   type ReminderRow,
 } from "../apps/reminder/service";
 import { revealAllChannelForTest } from "../test/allChannelFixture";
+import { waitForRequestSpans } from "../test/handlerTraceEvents";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -404,7 +405,7 @@ test("reminder_app on: legacy reminder writes are refused with reminders_moved_t
     assert.doesNotMatch(body.error ?? "", /raft /);
     assert.match(body.suggestedNextAction ?? "", /raft integration invoke --service <id> --list-actions/);
   }
-  const requestSpans = sink.getAllSpans().filter((span) => span.name === "server.http.request");
+  const requestSpans = await waitForRequestSpans(() => sink.getAllSpans().filter((span) => span.name === "server.http.request"), refused.length);
   assert.equal(requestSpans.filter((span) => span.attrs?.error_code === "reminders_moved_to_app").length, refused.length);
   const rows = await getDb().select().from(reminders).where(eq(reminders.ownerAgentId, agent.id));
   assert.deepEqual(rows.map((row) => [row.title, row.version]), [["made before the move", existing.version]]);
@@ -440,8 +441,9 @@ test("every agent-api 4xx is classified on the request span (error_code + reason
   assert.equal(invalid.status, 400);
   const badBody = await fetch(`${app.baseUrl}/internal/agent-api/reminders`, { method: "POST", headers, body: JSON.stringify({}) });
   assert.ok(badBody.status >= 400 && badBody.status < 500);
+  await Promise.all([missingThread.text(), invalid.text(), badBody.text()]);
 
-  const spans = sink.getAllSpans().filter((span) => span.name === "server.http.request" && span.attrs?.error_code !== undefined);
+  const spans = await waitForRequestSpans(() => sink.getAllSpans().filter((span) => span.name === "server.http.request" && span.attrs?.error_code !== undefined), 4);
   assert.equal(spans.length, 4, "each refusal is classified once");
   const classified = spans.map((span) => [span.attrs?.error_code, span.attrs?.reason_class]);
   assert.deepEqual(classified.slice(0, 3), [
@@ -461,7 +463,8 @@ test("every agent-api 4xx is classified on the request span (error_code + reason
   const before = sink.getAllSpans().length;
   const unauthenticated = await fetch(`${app.baseUrl}/internal/agent-api/history?channel=${encodeURIComponent("#x")}`, { headers: { authorization: "Bearer sk_agent_not_a_real_key" } });
   assert.ok(unauthenticated.status === 401 || unauthenticated.status === 403, String(unauthenticated.status));
-  const authSpan = sink.getAllSpans().slice(before).find((span) => span.name === "server.http.request");
+  await unauthenticated.text();
+  const [authSpan] = await waitForRequestSpans(() => sink.getAllSpans().slice(before).filter((span) => span.name === "server.http.request"));
   assert.equal(authSpan?.attrs?.reason_class, "forbidden");
   assert.ok(typeof authSpan?.attrs?.error_code === "string" && authSpan.attrs.error_code.length > 0);
 });

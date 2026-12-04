@@ -9,9 +9,14 @@
 // the alive threshold); with `deliveryHold: null` the provider-limit test
 // fails (replaced although the limit holds the delivery).
 import assert from "node:assert/strict";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import type { RawEvent, Session } from "@botiverse/oar";
 import { createSessionKernel, sealSession } from "@botiverse/oar/kernel";
 import { scriptedRuntime, type ScriptedTurn } from "@botiverse/oar/testing";
+import { BasicTracer } from "@botiverse/raft-shared";
+import { LocalRotatingTraceSink } from "@botiverse/raft-trace-client";
 import type { AgentDeliveryContext } from "./agentLifecycleHost";
 import { OarTurnAbortTracker, outsideTurnContent, type OarAgentHostDeps } from "./oarAgentHost";
 import { harness, makeConfig, message, request, sleep, until, type Harness } from "../testing/oarAgentHostHarness";
@@ -52,7 +57,7 @@ function stallDeadlineOf(h: Harness): unknown {
 }
 
 test("stalled past the threshold with held deliveries and no open tool: the session is ended at once and the next session on it takes them once", async () => {
-  const h = await stallHarness([hang, (turn) => { turn.say("ok"); }]);
+  const h = await stallHarness([async (turn) => { turn.think("…"); await hang(turn); }, (turn) => { turn.say("ok"); }]);
   try {
     await h.host.start(request());
     await firstTurnRunning(h);
@@ -158,7 +163,12 @@ test("a silent open tool call is not a stall: a long foreground command gets no 
     await sleep(STALL.nonStdinAliveStallMs * 3);
     assert.equal(h.framesOf("agent:activity").some((frame) => frame.detailKind === "runtime_stalled"), false, "an open tool is not reported as stalled");
     // The observer did fire and took the open-tool branch (not merely never subscribed).
-    assert.ok(h.events.some((event) => event.name === "daemon.runtime.stall.silent_tool"), "the silent tool is recorded");
+    const silentTool = h.events.find((event) => event.name === "daemon.runtime.stall.silent_tool");
+    assert.ok(silentTool, "the silent tool is recorded");
+    assert.equal(silentTool.attrs.model, "default");
+    assert.equal(silentTool.attrs.outstanding_tool_uses, 1);
+    assert.equal(silentTool.attrs.last_record_kind, "frame:tool_call_started");
+    assert.equal(h.events.some((event) => event.name === "daemon.runtime.stall.detected"), false, "open tool must not emit stall.detected");
     assert.deepEqual(recoveries(h), []);
     assert.equal(h.host.owns("agent-1"), true);
   } finally {
@@ -321,7 +331,7 @@ test("the stall deadline: one timer, armed by the held delivery, fires at the th
 });
 
 test("a start after a stall replacement that cannot run on OAR shows the agent stopped and hands a held mention back for the server's wake", async () => {
-  const runtime = scriptedRuntime({ turn: hang });
+  const runtime = scriptedRuntime({ turn: async (turn) => { turn.think("…"); await hang(turn); } });
   const sessions: Session[] = [];
   const h = await harness({
     openSession: async (launch) => {
@@ -841,4 +851,104 @@ test("OarTurnAbortTracker folds root abort/accepted before turn_ended across liv
   assert.equal(tracker.consumeAbortedTurnEnd(19), true, "raced request(abort) -> turn_ended -> response(accepted) matches seq 19 on replay");
   assert.equal(tracker.consumeAbortedTurnEnd(23), false, "raced abort does not leak into turn 5");
   assert.equal(tracker.consumeAbortedTurnEnd(27), false, "released clears accepted abort state");
+});
+
+test("15m stall without an open tool emits daemon.runtime.stall.detected through LocalRotatingTraceSink and on the open turn span", async () => {
+  const machineDir = await mkdtemp(path.join(os.tmpdir(), "oar-stall-detected-trace-"));
+  const sink = new LocalRotatingTraceSink({ machineDir, maxFileBytes: 4 * 1024 * 1024, maxFiles: 4 });
+  const tracer = new BasicTracer({ sink });
+  let toolDone = false;
+  const h = await stallHarness([async (turn) => {
+    turn.think("checking");
+    turn.say("working");
+    await turn.tool("shell", "echo hi", () => "ok");
+    toolDone = true;
+    await hang(turn);
+  }], {
+    recordEvent: (name, attrs, status = "ok", parent) => {
+      tracer.emitEvent(name, { surface: "daemon", parent: parent ?? undefined, attrs: { ...attrs, status } });
+    },
+    prepareLaunch: async (ctx) => ({
+      runtimeId: "antigravity",
+      installation: { kind: "available", via: "executable", command: "/usr/local/bin/agy", version: "1.5.14" },
+      options: { cwd: ctx.workingDirectory, model: "gemini-4-neon" },
+      busyDelivery: "after_turn",
+    }),
+  });
+  h.host.setTracer(tracer);
+  try {
+    const started = await h.host.start(request({
+      config: makeConfig({
+        runtime: "antigravity",
+        model: "gemini-4-neon",
+        runtimeContext: { serverId: "srv-1", machineId: "mach-1", daemonVersion: "1.25.14" },
+      }),
+      wakeMessage: message("m-1"),
+    }));
+    assert.equal(started.kind, "started");
+    await firstTurnRunning(h);
+    await until(() => toolDone && h.framesOf("agent:activity").some((frame) => frame.detailKind === "runtime_stalled"), "the stall report after tool completion");
+    // End the session so the open turn span flushes to disk too.
+    await h.host.stopAgent("agent-1", { wait: true });
+
+    const dir = path.join(machineDir, "traces");
+    const records: Array<{ type?: string; name?: string; trace_id?: string; span_id?: string; attrs?: Record<string, unknown>; events?: Array<{ name?: string; attrs?: Record<string, unknown> }> }> = [];
+    for (const name of await readdir(dir)) {
+      for (const line of (await readFile(path.join(dir, name), "utf8")).split("\n").filter(Boolean)) {
+        records.push(JSON.parse(line));
+      }
+    }
+    const detected = records.find((r) => r.name === "daemon.runtime.stall.detected");
+    const turnSpan = records.find((r) => r.name === "daemon.runtime.turn");
+    assert.ok(detected, "daemon.runtime.stall.detected written to local trace sink");
+    assert.ok(turnSpan, "daemon.runtime.turn span written to local trace sink");
+    assert.equal(detected.attrs?.status, "error");
+    assert.equal(detected.trace_id, turnSpan.trace_id, "stall.detected joins the stalled turn trace");
+    assert.equal(detected.span_id, turnSpan.span_id, "stall.detected attaches to the stalled turn span");
+    assert.equal(detected.attrs?.agent_id, "agent-1");
+    assert.equal(detected.attrs?.server_id, "srv-1");
+    assert.equal(detected.attrs?.machine_id, "mach-1");
+    assert.equal(detected.attrs?.session_id_hash_present, true);
+    assert.equal(detected.attrs?.host, "oar");
+    assert.equal(detected.attrs?.runtime, "antigravity");
+    assert.equal(detected.attrs?.model, "gemini-4-neon");
+    assert.equal(detected.attrs?.runtime_cli_version, "1.5.14");
+    assert.equal(detected.attrs?.runtime_version, "1.25.14");
+    assert.equal(detected.attrs?.last_record_kind, "frame:tool_call_ended");
+    assert.equal(detected.attrs?.last_event_kind, "frame:tool_call_ended");
+    assert.equal(typeof detected.attrs?.silent_for_ms_bucket, "string");
+    assert.equal(detected.attrs?.last_event_age_ms_bucket, detected.attrs?.silent_for_ms_bucket);
+    assert.equal(detected.attrs?.outstanding_tool_uses, 0);
+    assert.equal(detected.attrs?.queued_messages_count, 0);
+    assert.equal(detected.attrs?.subagents_running_count, 0);
+    assert.equal(detected.attrs?.session_status_kind, "running");
+    assert.equal(detected.attrs?.turn_open, true);
+    assert.equal(detected.attrs?.model_output, true);
+    assert.equal(detected.attrs?.runtime_tool_calls_count, 1);
+    assert.equal(detected.attrs?.runtime_tool_outputs_count, 1);
+    assert.equal(detected.attrs?.runtime_thinking_events_count, 1);
+    assert.equal(detected.attrs?.runtime_text_events_count, 1);
+    assert.equal(detected.attrs?.runtime_raft_messages_sent_count, 0);
+    assert.equal(typeof detected.attrs?.runtime_events_count, "number");
+    assert.ok((detected.attrs?.runtime_events_count as number) >= 4);
+    const droppedKeys = new Set(Object.keys(sink.getWriteFailureStats().droppedAttrNames));
+    for (const key of [
+      "agent_id", "server_id", "machine_id", "launch_id", "process_instance_id",
+      "runtime", "model", "runtime_cli_version", "runtime_version", "host",
+      "last_record_kind", "last_event_kind", "silent_for_ms_bucket", "last_event_age_ms_bucket",
+      "outstanding_tool_uses", "queued_messages_count", "subagents_running_count",
+      "session_status_kind", "turn_open", "model_output",
+      "runtime_events_count", "runtime_tool_calls_count", "runtime_tool_outputs_count",
+      "runtime_text_events_count", "runtime_thinking_events_count", "runtime_raft_messages_sent_count",
+    ]) {
+      assert.equal(droppedKeys.has(key), false, `LocalRotatingTraceSink must not drop ${key}`);
+    }
+    const spanStallEvent = (turnSpan.events ?? []).find((e) => e.name === "daemon.runtime.stall.detected");
+    assert.ok(spanStallEvent, "open turn span also carries daemon.runtime.stall.detected event");
+    assert.equal(spanStallEvent.attrs?.last_record_kind, "frame:tool_call_ended");
+    assert.equal(spanStallEvent.attrs?.session_status_kind, "running");
+  } finally {
+    await h.cleanup();
+    await rm(machineDir, { recursive: true, force: true });
+  }
 });

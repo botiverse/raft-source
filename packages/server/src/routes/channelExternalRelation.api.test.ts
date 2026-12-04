@@ -47,8 +47,8 @@ async function relationOf(baseUrl: string, token: string, serverId: string, chan
 }
 
 test("a bound Guest makes the channel external for its non-guest members and for the Guest itself", async ({ app }) => {
-  // seedWorld binds a Guest to `room`; the flag is off: existing relations stay.
-  const world = await seedWorld(app.baseUrl, { flag: false });
+  // seedWorld binds a Guest to `room`.
+  const world = await seedWorld(app.baseUrl);
   const tokens = {
     owner: await login(app.baseUrl, world.owner.email),
     member: await login(app.baseUrl, world.member.email),
@@ -100,7 +100,7 @@ test("an open invite makes the channel external until it is revoked or expires",
 });
 
 test("another Server's projection of a joint channel carries no field; the host's does", async ({ app }) => {
-  const world = await seedWorld(app.baseUrl, { flag: false });
+  const world = await seedWorld(app.baseUrl);
   const peerOwner = await seedUser(`ext-peer-${world.tag}`);
   const peer = await createServer("Peer", `ext-peer-${world.tag}`, peerOwner.id);
   const joint = await seedJointChannel({ name: `joint-${world.tag}`, serverIds: [world.server.id, peer.id], createdByUserId: world.owner.id });
@@ -118,7 +118,7 @@ test("another Server's projection of a joint channel carries no field; the host'
 });
 
 test("the relation is read for the whole list in one statement", async ({ app }) => {
-  const world = await seedWorld(app.baseUrl, { flag: false });
+  const world = await seedWorld(app.baseUrl);
   const rows = await Promise.all(Array.from({ length: 12 }, (_, index) =>
     createChannel(world.server.id, `batch-${index}-${world.tag}`, undefined, "channel", { type: "user", id: world.owner.id })));
   const all = [...rows, world.room].map((row) => ({ ...row, jointRole: null }));

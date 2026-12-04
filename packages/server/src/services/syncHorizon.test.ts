@@ -6,6 +6,7 @@ import {
   SYNC_LATE_CAP,
   syncHorizonFromDatabase,
   syncLateCap,
+  syncSeqFromDatabase,
 } from "./syncHorizon";
 
 test("a since-horizon is the decimal string of a non-negative integer that fits xid8", () => {
@@ -49,4 +50,12 @@ test("the late cap is 500 unless a test overrides it", () => {
     __setSyncLateCapForTests(null);
   }
   assert.equal(syncLateCap(), 500);
+});
+
+test("the database seq (X-Sync-Seq) is a positive safe integer, else unknown (null: no header), never an error", () => {
+  assert.equal(syncSeqFromDatabase("1"), 1);
+  assert.equal(syncSeqFromDatabase("9007199254740991"), Number.MAX_SAFE_INTEGER);
+  for (const unknown of [null, undefined, "", "0", "-1", "01", "1.5", "abc", "9007199254740992", "99999999999999999999", 42, 42n]) {
+    assert.equal(syncSeqFromDatabase(unknown), null, String(unknown));
+  }
 });

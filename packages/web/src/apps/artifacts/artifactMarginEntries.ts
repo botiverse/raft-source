@@ -9,9 +9,6 @@ import { NO_MARGIN_PLACES } from "./artifactMarginPlaces";
 import type { MarginPlacesStore } from "./artifactMarginPlaces";
 import { useArtifactReview } from "./ArtifactReviewContext";
 
-/** The margin's width beside a Markdown Artifact, px (the mockup's cards are 280 wide, with room around them). */
-export const MARKDOWN_MARGIN_WIDTH_PX = 304;
-
 type Target = ArtifactComment["target"];
 
 /** Whether `target` is a passage of the file shown (an annotation anchor): only those have a card in the margin. */
@@ -28,7 +25,7 @@ export function useMarginEntries(comments: ArtifactCommentsState | null): Margin
   const review = useArtifactReview();
   const loaded = comments?.comments ?? null;
   const hasEarlier = comments?.hasEarlier ?? false;
-  const path = comments?.shownPath ?? null;
+  const path = comments?.framePage.path ?? null;
   const drafts = review?.drafts ?? null;
   return useMemo(() => {
     const entries: MarginEntry[] = [];

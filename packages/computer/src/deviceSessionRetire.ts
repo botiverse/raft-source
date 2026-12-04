@@ -273,6 +273,9 @@ async function postRetire(
   if (status === 403 && code === "computer_key_family_mismatch") return { kind: "wrong_key", status, deviceSession: true };
   if (status === 401 && (code === "computer_key_invalid" || code === "computer_key_required")) return { kind: "wrong_key", status, deviceSession: false };
   if (status === 401 && code === "auth_required") return { kind: "delete", reason: "session_token_rejected", status };
+  // refusal-ok: the route answers no 404/405 of its own, so either is a
+  // Server without it (any shape); a 429 (RATE_LIMITED or an older bare one)
+  // stops this attempt, which is retried on the next start, not now.
   if (status === 404 || status === 405) return { kind: "stop", reason: "endpoint_unavailable", status };
   if (status === 429) return { kind: "stop", reason: "rate_limited", status };
   if (status >= 500) return { kind: "stop", reason: "server_error", status };

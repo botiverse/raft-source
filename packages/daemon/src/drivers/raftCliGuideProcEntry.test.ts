@@ -58,3 +58,17 @@ test("the daemon's prompt carries the entry where it runs jobs, and only there",
   else expect(prompt).not.toContain("raft proc");
   expect(String(buildCliTransportSystemPrompt(promptConfig(), { extraCriticalRules: [], procJobs: false }))).not.toContain("raft proc");
 });
+
+test("task #113: a Codex agent in Auto or Inherit gets no Background jobs entry (raft proc refuses it); All Access keeps it", () => {
+  const codex = (codexAccess?: "auto" | "inherit") => promptConfig({
+    runtimeConfig: {
+      version: 1, runtime: "codex", model: { kind: "preset", id: "test-model" }, mode: { kind: "default" }, reasoningEffort: null, envVars: null,
+      ...(codexAccess ? { codexAccess } : {}),
+    },
+  });
+  for (const codexAccess of ["auto", "inherit"] as const) {
+    expect(String(buildCliTransportSystemPrompt(codex(codexAccess), { extraCriticalRules: [] }))).not.toContain(PROC_COMMANDS_ENTRY);
+  }
+  const full = String(buildCliTransportSystemPrompt(codex(), { extraCriticalRules: [] }));
+  if (daemonRunsProcJobs()) expect(full).toContain(PROC_COMMANDS_ENTRY);
+});

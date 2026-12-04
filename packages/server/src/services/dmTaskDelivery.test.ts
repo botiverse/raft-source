@@ -15,7 +15,6 @@ import {
   resolveAgentFacingChannelRef,
   resolveChannelByName,
 } from "./channelService";
-import { createTasksWithAssignmentReceipt } from "./taskService";
 import {
   createMessage,
   deliverMessagesToAgents,
@@ -27,7 +26,7 @@ import { normalizeInboxVisibleMessages } from "../../../daemon/src/agentInboxSta
 import { projectAgentInboxSnapshot } from "../../../daemon/src/agentInboxProjection";
 import { withChannelDelivery } from "../test/orchestratorStub";
 
-test("DM task and started receipt expose a readable recipient target and are consumed by history", async ({
+test("a DM message and a system notice expose a readable recipient target and are consumed by history", async ({
   db,
 }) => {
   const [owner] = await db
@@ -55,15 +54,9 @@ test("DM task and started receipt expose a readable recipient target and are con
     .returning();
   const dm = await findOrCreateAgentDM(server.id, a.id, b.id);
   assert.ok(dm);
-  const created = await createTasksWithAssignmentReceipt(
-    dm.id,
-    "agent",
-    a.id,
-    [{ title: "synthetic task1195" }],
-    { type: "agent", id: a.id },
-    { assigneeName: a.name },
-  );
-  assert.equal(created.assignmentReceipt!.state, "started");
+  // Task v2 creates no task-body message and no channel receipt any more; the
+  // DM target rules are pinned with a plain DM message and a system notice.
+  const body = await createMessage(dm.id, "agent", a.id, "synthetic task1195");
   const deliveries: { agentId: string; message: any }[] = [];
   const orchestrator = withChannelDelivery({
     deliverMessage: async (agentId: string, message: any) => {
@@ -75,12 +68,12 @@ test("DM task and started receipt expose a readable recipient target and are con
     to: () => ({ emit() {} }),
     in: () => ({ socketsJoin() {}, in: () => ({ socketsJoin() {} }) }),
   } as any;
-  await deliverMessagesToAgents(orchestrator, created.hostMessages, a.name);
-  await broadcastSystemMessage(
+  await deliverMessagesToAgents(orchestrator, [body], a.name);
+  const notice = await broadcastSystemMessage(
     io,
     orchestrator,
     dm.id,
-    created.assignmentReceipt!.content,
+    "@ProbeAuthor1195 started task #1 \"synthetic task1195\"",
     {
       inboxFactPolicy: {
         mode: "record",
@@ -88,7 +81,6 @@ test("DM task and started receipt expose a readable recipient target and are con
         reason: "synthetic regression",
         causalActor: { type: "agent", id: a.id },
       },
-      persistedMessage: created.assignmentReceipt!.message,
       personalAttentionTargets: [{ type: "agent", id: a.id, name: a.name }],
       awaitAgentDelivery: true,
     },
@@ -99,11 +91,11 @@ test("DM task and started receipt expose a readable recipient target and are con
   assert.equal(
     pending.length,
     2,
-    "both task body and system receipt actually delivered",
+    "both the message and the system notice actually delivered",
   );
   const ids = [
-    created.hostMessages[0].id,
-    created.assignmentReceipt!.message.id,
+    body.id,
+    notice.id,
   ];
   assert.deepEqual(
     pending.map((x) => x.message_id),
@@ -166,7 +158,7 @@ test("DM task and started receipt expose a readable recipient target and are con
   assert.equal(deliveries[0].message.channel_name, owner.name);
 
   const thread = await getOrCreateThread(
-    created.hostMessages[0].id,
+    body.id,
     a.id,
     "agent",
   );
@@ -180,7 +172,7 @@ test("DM task and started receipt expose a readable recipient target and are con
       threadChannelId: thread.id,
       followerType: "agent",
       followerId: b.id,
-      parentMessageId: created.hostMessages[0].id,
+      parentMessageId: body.id,
       reason: "manual",
     })
     .onConflictDoNothing();

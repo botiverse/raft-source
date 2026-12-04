@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isInTransaction } from "../db/ambientTransaction";
-import { asc, eq, inArray, sql, and, or } from "drizzle-orm";
-import { deploymentAnswerOf } from "./deploymentAnsweredFlags";
+import { asc, eq, inArray, isNull, ne, sql, and, or } from "drizzle-orm";
+import { answerFlagFromDeployment, deploymentAnswerOf } from "./deploymentAnsweredFlags";
 import { getDb, type DatabaseExecutor, type DatabaseTransaction } from "../db/index";
 import {
   featureFlagConfigVersions,
@@ -13,17 +13,23 @@ import {
   servers,
   serverLabAccess,
   serverLabEnrollments,
+  serverMembers,
 } from "../db/schema";
 import { getServerBillingEntitlements, type ServerBillingEntitlement } from "./planService";
 import {
   AGENT_FOCUS_FEATURE_FLAG_KEY as SHARED_AGENT_FOCUS_FEATURE_FLAG_KEY,
+  APP_NOTIFICATION_WAKE_RULES_FEATURE_FLAG_KEY as SHARED_APP_NOTIFICATION_WAKE_RULES_FEATURE_FLAG_KEY,
   AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY as SHARED_AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY,
   APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY as SHARED_APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY,
   CLAUDE_LIMIT_RESET_FEATURE_FLAG_KEY as SHARED_CLAUDE_LIMIT_RESET_FEATURE_FLAG_KEY,
   WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY as SHARED_WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY,
   DATA_EXPORT_FEATURE_FLAG_KEY as SHARED_DATA_EXPORT_FEATURE_FLAG_KEY,
+  MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY as SHARED_MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY,
   PUBLIC_SERVER_FEATURE_FLAG_KEY as SHARED_PUBLIC_SERVER_FEATURE_FLAG_KEY,
+  PUSH_DELIVERY_TRACE_SAMPLE_FLAG_KEY as SHARED_PUSH_DELIVERY_TRACE_SAMPLE_FLAG_KEY,
   SERVER_LABS_UI_FEATURE_FLAG_KEY as SHARED_SERVER_LABS_UI_FEATURE_FLAG_KEY,
+  MEMBER_SERVERS_LAB_FEATURE_FLAG_KEYS,
+  TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY,
   clientRuleShapeError,
   currentDate,
   featureFlagDefaultPolicyFromEnv,
@@ -41,6 +47,15 @@ import {
   evaluatePreAuthFeatureFlagRow,
   type FeatureFlagRuleRowInput,
 } from "@botiverse/raft-shared/feature-flag-evaluation";
+
+/**
+ * Task v2 is the only task implementation; nothing on the Server reads
+ * `task_v2_conversations_v0`. Older App builds and web tabs still evaluate it
+ * by key to pick their task UI: answer it from the deployment, always on,
+ * whatever its Feature Flag Admin row says (or whether it still exists).
+ * Registered here so every process that evaluates flags answers it.
+ */
+answerFlagFromDeployment(TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY, () => true);
 
 export const FEATURE_FLAG_CONFIG_SCOPE_GLOBAL = "global";
 /** Task #4 (#proj-apps): see APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY in packages/shared. */
@@ -87,6 +102,16 @@ export const SYNC_INBOX_STAGING_HELD_FEATURE_FLAG_KEY = "sync_inbox_staging_held
  * switch, or any other variant: not touched.
  */
 export const CLOSED_SERVER_PURGE_FEATURE_FLAG_KEY = "closed_server_purge";
+/**
+ * Full-session access token lifetime (#proj-desktop:#54, services/accessTokenTtlConfig.ts).
+ * User-scoped, default OFF (`15m`), in FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS so
+ * staging stays at `15m` too. Missing, disabled, kill-switch, unrecognized
+ * variant, or read error all fail closed to `15m`. Enabled with no variant:
+ * `24h`; an explicit variant (`15m`, `30m`, `1h`, `2h`, `4h`, `6h`, `12h`,
+ * `24h`, or integer seconds within `[900, 86400]`) picks a bounded TTL without
+ * a deploy. Never applies to `device` sessions (always `15m`).
+ */
+export const FULL_SESSION_ACCESS_TOKEN_TTL_FEATURE_FLAG_KEY = "full_session_access_token_ttl_v0";
 export const ATTACHMENT_PREVIEW_UNIFIED_FEATURE_FLAG_KEY = "attachment_preview_unified_v0";
 export const ONBOARDING_OWNER_WIZARD_FEATURE_FLAG_KEY = "onboarding_owner_wizard_v0";
 /**
@@ -104,17 +129,12 @@ export const WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY = SHARED_WORKSPACE_ARTIFACTS_F
 export const AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY = SHARED_AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY;
 /** Focus: see AGENT_FOCUS_FEATURE_FLAG_KEY in packages/shared. */
 export const AGENT_FOCUS_FEATURE_FLAG_KEY = SHARED_AGENT_FOCUS_FEATURE_FLAG_KEY;
+/** App notification wake rules: see APP_NOTIFICATION_WAKE_RULES_FEATURE_FLAG_KEY in packages/shared. */
+export const APP_NOTIFICATION_WAKE_RULES_FEATURE_FLAG_KEY = SHARED_APP_NOTIFICATION_WAKE_RULES_FEATURE_FLAG_KEY;
 export const PUBLIC_SERVER_FEATURE_FLAG_KEY = SHARED_PUBLIC_SERVER_FEATURE_FLAG_KEY;
+/** End-to-end mobile push delivery observability sampling: see PUSH_DELIVERY_TRACE_SAMPLE_FLAG_KEY in packages/shared. */
+export const PUSH_DELIVERY_TRACE_SAMPLE_FLAG_KEY = SHARED_PUSH_DELIVERY_TRACE_SAMPLE_FLAG_KEY;
 export const SERVER_LABS_UI_FEATURE_FLAG_KEY = SHARED_SERVER_LABS_UI_FEATURE_FLAG_KEY;
-/**
- * Sub-agent delegation prompt: named agents whose runtime can start sub-agents
- * are told to stay on Raft (think, reply fast, coordinate) and hand hands-on
- * work to parallel sub-agents. Server-scoped, default OFF: evaluated at each
- * agent start and sent to the daemon as `AgentConfig.subagentDelegation`; a
- * missing flag or any evaluation failure leaves the prompt unchanged.
- */
-export const SUBAGENT_DELEGATION_FEATURE_FLAG_KEY = "subagent_delegation_prompt";
-
 /**
  * DM reply placement prompt (#triage:#540): on a server with task
  * conversations, agents are told that in a DM with one person they confirm
@@ -153,33 +173,23 @@ export const SEARCH_JOINT_CONVERSATION_WALK_FEATURE_FLAG_KEY = "search_joint_con
 export const PASSIVE_AX_FEATURE_FLAG_KEY = "passive_ax";
 
 /**
- * pi session rotation (pi#10642, #wg-memory-usage:f66a5385). Server-scoped,
- * default OFF: evaluated at each agent start and sent to the daemon as
- * `AgentConfig.piSessionRotation`; a missing flag or any evaluation failure
- * leaves it off. Only pi and Built-in agents act on it: after a compaction
- * they move a session file over the size threshold to a new file from the
- * latest compaction, under the same session id. The daemon's
- * `RAFT_PI_SESSION_ROTATION=0` stays a local off switch.
+ * Codex Access choice (task #113, services/codexAccessGate.ts). Server-scoped
+ * (the agent's server), default OFF, not seeded; a missing flag or a failed
+ * read is off. Off: the Codex runtime form (create and edit, v2 and v3) has
+ * no `codexAccess` field, and a save that sets or changes
+ * runtimeConfig.codexAccess is refused (`codex_access_unavailable`); keeping
+ * a stored choice or clearing it to All Access still saves. Starting and
+ * moving an agent are not gated by it.
  */
-export const PI_SESSION_ROTATION_FEATURE_FLAG_KEY = "pi_session_rotation";
-
-/**
- * Wake recycle on the OAR host (#proj-runtime:#54). Server-scoped, default
- * OFF: evaluated at each agent start and sent to the daemon as
- * `AgentConfig.wakeRecycleOar` (also answered by `server:features`). One
- * switch for both halves: the OAR host reads Codex, Grok, OpenCode, Cursor, Qwen
- * and Antigravity sessions' resume facts from its session summary, and stops a cold idle session so the next
- * wake can start fresh. The daemon's `RAFT_WAKE_RECYCLE=0` stays a local off
- * switch.
- */
-export const WAKE_RECYCLE_OAR_FEATURE_FLAG_KEY = "wake_recycle_oar";
+export const CODEX_ACCESS_FEATURE_FLAG_KEY = "codex_access_v0";
 
 /**
  * Channel-to-joint conversion's online move (step 3 of the online move
- * redesign). Server-scoped (the source channel's server), default OFF, not
- * seeded, and a FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS entry, so only allow rules
- * turn it on. On: a conversion start prepares the canonical channel, every
- * thread and task conversation and the task numbering in its own bounded
+ * redesign). Server-scoped (the source channel's server), not seeded; its
+ * stored default is on in production since 11-24 (FFA config 703, #wg-rbac:#100),
+ * and staging's default-on turns it on too (no longer an exception). On: a
+ * conversion start prepares the canonical channel, every thread and task
+ * conversation and the task numbering in its own bounded
  * transaction and leaves the job in phase `online_move` with no fence, so
  * the channel keeps taking writes (new root messages are stored in the
  * canonical channel). Off, or a failed read: today's fenced conversion. Read
@@ -188,15 +198,28 @@ export const WAKE_RECYCLE_OAR_FEATURE_FLAG_KEY = "wake_recycle_oar";
 export const CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY = "channel_conversion_online_move_v1";
 
 /**
- * Wake recycle gated on the cache tier (#proj-runtime:#54 phase 2).
- * Server-scoped, default OFF: evaluated at each agent start and sent as
- * `AgentConfig.wakeRecycleTierGate` (also answered by `server:features`).
- * With it on, a session whose last cache write was the 5-minute tier is cold
- * after a short gap, and a session past its tier's lifetime recycles from a
- * 64k context instead of 128k. Rolled out per server and measured as cost
- * per agent per day against today before it becomes the default.
+ * An external invite's connection of a private channel rides the online move
+ * (channel_conversion_online_move_v1) instead of the fenced conversion.
+ * Server-scoped (the host server: the channel's), not seeded; stored default
+ * on in production since 11-24 (FFA config 703), and on under staging's
+ * default-on (no longer an exception). A connect moves online only with both
+ * this and channel_conversion_online_move_v1 on for the host; either off, or a failed
+ * read: today's fenced conversion. Read once per reservation, before its
+ * transaction (isExternalConnectOnlineMoveEnabled). A retry of a restored
+ * failed conversion is fenced whatever it says.
  */
-export const WAKE_RECYCLE_TIER_GATE_FEATURE_FLAG_KEY = "wake_recycle_tier_gate";
+export const EXTERNAL_CONNECT_ONLINE_MOVE_FEATURE_FLAG_KEY = "external_connect_online_move_v1";
+
+/**
+ * The online move's gated switch (#wg-rbac:#114 PR c): a short transaction
+ * sets a writer gate, verify transactions recheck the move in chunks, and the
+ * switch itself does a fixed amount of work whatever the thread count.
+ * Server-scoped, not seeded; stored default on in production since 11-25
+ * 05:29Z (every replica runs the gate), and on under staging's default-on (no
+ * longer an exception). Off, or a failed read: today's switch, in one
+ * transaction. Read once per switch attempt, before its transactions.
+ */
+export const CHANNEL_CONVERSION_ONLINE_GATED_SWITCH_FEATURE_FLAG_KEY = "channel_conversion_online_gated_switch_v1";
 
 /**
  * Native compaction at a turn end past a size threshold (#proj-runtime:#54
@@ -226,13 +249,26 @@ export const TURN_END_COMPACTION_FEATURE_FLAG_KEY = "turn_end_compaction";
 export const SILENT_TURN_END_FEATURE_FLAG_KEY = "silent_turn_end";
 
 /**
+ * Activity Log entry for a wake recycle (task #triage:#657, RFC 070).
+ * Server-scoped, default OFF: evaluated at each agent start and sent as
+ * `AgentConfig.wakeRecycleActivityEntry` (also answered by
+ * `server:features`). With it on, a start that retires the prior session at a
+ * wake (cold: woken after idle; warm: stopped at a turn end for its size)
+ * shows one system entry at the start of the turn the fresh session opens,
+ * so a reader can tell which turns ran on a rebuilt context. Off, only the
+ * `daemon.agent.wake_recycle` telemetry records it. Changes nothing the
+ * agent sees.
+ */
+export const WAKE_RECYCLE_ACTIVITY_ENTRY_FEATURE_FLAG_KEY = "wake_recycle_activity_entry";
+
+/**
  * Warm wake recycle (#proj-runtime:#54, RFC 070 §6.5). Server-scoped, default
  * OFF: evaluated at each agent start and sent as `AgentConfig.wakeRecycleWarm`
  * (also answered by `server:features`). With it on, a session whose last
  * model request carried more than 250k tokens, on a model with a window of
  * at least 400k, is stopped at a clean turn end (after two quiet minutes; at
  * once past 500k) and starts fresh with a briefing at its next wake, whatever
- * the gap. Independent of `wake_recycle_oar`, the tier gate and
+ * the gap. Independent of OAR summary wake recycle, the tier gate and
  * `turn_end_compaction`. The daemon's `RAFT_WAKE_RECYCLE=0` stays a local off
  * switch.
  */
@@ -284,18 +320,41 @@ export const AGENT_RUNTIME_OAR_FEATURE_FLAG_KEYS = {
   // it off until OAR runs Cursor in a per-session child process that takes
   // the launch environment (daemon/src/agentHost/README.md, "Cursor").
   cursor: "agent_runtime_oar_cursor",
-  // #oar-raft:#48: Pi via OAR subprocess RPC (`projectTrusted: false`), only
-  // from a Computer that advertises `runtime-host:oar:pi` (Linux/macOS, non-SEA).
+  // #oar-raft:#48, #oar-raft:#64: Pi via OAR subprocess RPC (`projectTrusted: false`),
+  // from a Computer that advertises `runtime-host:oar:pi` (Linux/macOS/Windows, non-SEA, non-Electron).
   pi: "agent_runtime_oar_pi",
-  // #oar-raft:#48: Claude Code via OAR generic launch path (OAR 0.123+), only
-  // from a Computer that advertises `runtime-host:oar:claude` (Linux/macOS).
-  // Default off for internal allowlist testing; prod rollout requires explicit approval.
+  // #oar-raft:#48, #oar-raft:#64: Claude Code via OAR generic launch path (OAR 0.123+),
+  // from a Computer that advertises `runtime-host:oar:claude` (Linux/macOS/Windows).
+  // Default off; prod rollout requires explicit approval.
   claude: "agent_runtime_oar_claude",
+  // #oar-raft:#66: Kimi Code (`kimi-sdk`) via OAR KAP adapter (OAR 0.130.0+)
+  // backed by the pinned native standalone `kimi` binary (#oar-raft:#65), from
+  // a Computer that advertises `runtime-host:oar:kimi`. Default off; rolls out
+  // internal servers -> 10% -> wider via user feedback loop.
+  "kimi-sdk": "agent_runtime_oar_kimi",
   // No flag for the runtimes that run only on the OAR host (Qwen Code,
   // Qoder, DeepSeek Harness): whether one can be used is what the agent's Computer reports, not
   // a server switch (xxchan, #proj-runtime:a5762001).
 } as const;
-export type AgentRuntimeOarFeatureFlagKey = (typeof AGENT_RUNTIME_OAR_FEATURE_FLAG_KEYS)[keyof typeof AGENT_RUNTIME_OAR_FEATURE_FLAG_KEYS];
+/**
+ * #oar-raft:#64: Windows-only server-scoped OAR rollout flag for OpenCode.
+ * Linux/macOS OpenCode already runs on OAR unconditionally via
+ * `runtime-host:oar:opencode` (#oar-raft:#46); Windows Computers advertise
+ * `runtime-host:oar:opencode:win32` instead so Windows rolls out at 10% first.
+ */
+export const OPENCODE_WINDOWS_OAR_FEATURE_FLAG_KEY = "agent_runtime_oar_opencode_windows" as const;
+/**
+ * #proj-raft-computer:#152: Windows-only server-scoped OAR rollout flag for
+ * Grok Build. Default off (covered by `agent_runtime_oar_*` in
+ * `FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS`); read on every agent start so turning
+ * it off routes the next start back to the legacy Grok driver. Linux/macOS keep
+ * `runtime-host:oar:grok` behind `agent_runtime_oar_grok`.
+ */
+export const GROK_WINDOWS_OAR_FEATURE_FLAG_KEY = "agent_runtime_oar_grok_windows" as const;
+export type AgentRuntimeOarFeatureFlagKey =
+  | (typeof AGENT_RUNTIME_OAR_FEATURE_FLAG_KEYS)[keyof typeof AGENT_RUNTIME_OAR_FEATURE_FLAG_KEYS]
+  | typeof OPENCODE_WINDOWS_OAR_FEATURE_FLAG_KEY
+  | typeof GROK_WINDOWS_OAR_FEATURE_FLAG_KEY;
 export const AGENT_RUNTIME_OAR_DISABLED_ENV = "RAFT_AGENT_RUNTIME_OAR_DISABLED";
 
 /** The OAR host flag for a runtime, or null for a runtime the OAR host does not run. */
@@ -412,17 +471,18 @@ export const RUNNER_CREDENTIAL_RECONCILE_FEATURE_FLAG_KEY = "runner_credential_r
 export const AGENT_REPEATED_WAKE_GUARD_FEATURE_FLAG_KEY = "agent_repeated_wake_guard";
 
 /**
- * Account-mode Login with Raft (RFC 079 phase 3a, decision Q12): the kill
- * switch, the only rollback once an App has switched (an App never leaves
- * account mode, D16). An account-mode token has no Server, so the flag is
- * evaluated with the token's person only (randomization unit `user`), never
- * a Server: on for everyone through its default, for testers through user
- * rules, off for everyone through its kill switch. Default OFF, not seeded: a
- * missing flag or any evaluation failure reads as off. While off for a person,
- * every account-mode token of theirs is invalid (each identity endpoint
- * answers the 401 of an unknown token; services/oauthAccountLogin.ts), and
- * account-mode logins are refused (phase 3a PR 3). Server-mode logins and
- * tokens never read it.
+ * Account-mode Login with Raft (RFC 079 phase 3a, decision Q12): the global
+ * master kill switch once an App has switched (an App never leaves account
+ * mode, D16); single-App suspension lives on `oauth_clients.account_login_suspended_at`
+ * (RFC 079 §8.4) and both converge in `evaluateAccountLoginGate`. An account-mode
+ * token has no Server, so the flag is evaluated with the token's person only
+ * (randomization unit `user`), never a Server: on for everyone through its
+ * default, for testers through user rules, off for everyone through its kill
+ * switch. Default OFF, not seeded: a missing flag or any evaluation failure
+ * reads as off. While off for a person, every account-mode token of theirs is
+ * invalid (each identity endpoint answers the 401 of an unknown token;
+ * services/oauthAccountLogin.ts), and account-mode logins are refused (phase 3a
+ * PR 3). Server-mode logins and tokens never read it.
  */
 export const OAUTH_ACCOUNT_LOGIN_FEATURE_FLAG_KEY = "oauth_account_login";
 
@@ -443,7 +503,7 @@ export const SERVER_SSO_FEATURE_FLAG_KEY = "server_sso_v1";
  * through the agents API are refused; reads, revoking (DELETE) and the audit events are not
  * flagged, and with no personal Connections admission is unchanged.
  */
-export const MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY = "mcp_personal_accounts";
+export const MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY = SHARED_MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY;
 
 /**
  * "Require SSO" reviewed by the platform (RFC 083 §6.2): requiring SSO manages
@@ -573,6 +633,8 @@ type EffectiveLabKeysByServer = ReadonlyMap<string, ReadonlySet<string>>;
 type FeatureFlagEvaluationPreload = {
   matchingAudienceKeysByIdentity: ReadonlyMap<string, ReadonlySet<string>>;
   effectiveLabKeysByServer: EffectiveLabKeysByServer;
+  /** MEMBER_SERVERS_LAB_FEATURE_FLAG_KEYS: lab keys on in any server each user is a full member of. */
+  memberServersLabKeysByUser: ReadonlyMap<string, ReadonlySet<string>>;
   billingEntitlementByServer: ReadonlyMap<string, ServerBillingEntitlement>;
   now: Date;
 };
@@ -824,11 +886,18 @@ function evaluateFlagRow(
     input,
     cohorts: {
       matchingAudienceKeys: matchingAudienceKeysForInput(input, preload.matchingAudienceKeysByIdentity),
-      lab: {
-        status: "ready",
-        effectiveLabKeys: (input.serverId ? preload.effectiveLabKeysByServer.get(input.serverId) : undefined)
-          ?? EMPTY_STRING_SET,
-      },
+      lab: MEMBER_SERVERS_LAB_FEATURE_FLAG_KEYS.has(input.key)
+        ? {
+            status: "ready",
+            acrossMemberServers: true,
+            effectiveLabKeys: (input.userId ? preload.memberServersLabKeysByUser.get(input.userId) : undefined)
+              ?? EMPTY_STRING_SET,
+          }
+        : {
+            status: "ready",
+            effectiveLabKeys: (input.serverId ? preload.effectiveLabKeysByServer.get(input.serverId) : undefined)
+              ?? EMPTY_STRING_SET,
+          },
       plan: {
         status: "ready",
         entitlementPlan: (input.serverId ? preload.billingEntitlementByServer.get(input.serverId)?.plan : undefined)
@@ -906,6 +975,60 @@ async function preloadEffectiveLabKeysByServer(
     });
   }
   return effectiveByServer;
+}
+
+/**
+ * For MEMBER_SERVERS_LAB_FEATURE_FLAG_KEYS: per user, the lab keys (of
+ * `labKeys`) that are on in at least one live server where the user is a full
+ * member (owner, admin or member; a guest's servers never count). On means as
+ * for a server's own evaluation: Labs access on, the lab open, the server
+ * enrolled. One query for the whole batch.
+ *
+ * Unlike preloadEffectiveLabKeysByServer, a failed read is not swallowed into
+ * "no lab": it fails the evaluation, so the caller gets no answer rather than a
+ * definite off (the web then reports nothing and the desktop keeps what it had).
+ */
+async function preloadMemberServersLabKeysByUser(
+  executor: DatabaseExecutor,
+  userIds: string[],
+  labKeys: string[],
+): Promise<Map<string, Set<string>>> {
+  const byUser = new Map<string, Set<string>>();
+  if (userIds.length === 0 || labKeys.length === 0) return byUser;
+  const rows = await executor
+    .selectDistinct({
+      userId: serverMembers.userId,
+      labKey: serverLabEnrollments.labKey,
+    })
+    .from(serverMembers)
+    .innerJoin(servers, and(
+      eq(servers.id, serverMembers.serverId),
+      isNull(servers.deletedAt),
+      ne(servers.kind, "joint_storage"),
+    ))
+    .innerJoin(serverLabEnrollments, and(
+      eq(serverLabEnrollments.serverId, serverMembers.serverId),
+      eq(serverLabEnrollments.enabled, true),
+      inArray(serverLabEnrollments.labKey, labKeys),
+    ))
+    .innerJoin(serverLabAccess, and(
+      eq(serverLabAccess.serverId, serverMembers.serverId),
+      eq(serverLabAccess.enabled, true),
+    ))
+    .innerJoin(labDefinitions, and(
+      eq(labDefinitions.key, serverLabEnrollments.labKey),
+      eq(labDefinitions.state, "open"),
+    ))
+    .where(and(
+      inArray(serverMembers.userId, userIds),
+      ne(serverMembers.role, "guest"),
+    ));
+  for (const row of rows) {
+    const keys = byUser.get(row.userId) ?? new Set<string>();
+    keys.add(row.labKey);
+    byUser.set(row.userId, keys);
+  }
+  return byUser;
 }
 
 async function preloadMatchingAudienceKeysByIdentity(
@@ -1019,10 +1142,18 @@ export async function evaluateFeatureFlags(
   const labKeys = distinctRuleValues(ruleRows, "lab");
   const labFlagKeys = new Set(ruleRows.filter((rule) => rule.stage === "lab").map((rule) => rule.flagKey));
   const labServerIds = [...new Set(inputs
-    .filter((input) => labFlagKeys.has(input.key))
+    .filter((input) => labFlagKeys.has(input.key) && !MEMBER_SERVERS_LAB_FEATURE_FLAG_KEYS.has(input.key))
     .map((input) => input.serverId)
     .filter((serverId): serverId is string => Boolean(serverId)))];
   const effectiveLabKeysByServer = await preloadEffectiveLabKeysByServer(executor, labServerIds, labKeys);
+  const memberServersLabInputs = inputs.filter((input) => (
+    labFlagKeys.has(input.key) && MEMBER_SERVERS_LAB_FEATURE_FLAG_KEYS.has(input.key)
+  ));
+  const memberServersLabKeysByUser = await preloadMemberServersLabKeysByUser(
+    executor,
+    [...new Set(memberServersLabInputs.map((input) => input.userId).filter((id): id is string => Boolean(id)))],
+    distinctRuleValues(ruleRows.filter((rule) => MEMBER_SERVERS_LAB_FEATURE_FLAG_KEYS.has(rule.flagKey)), "lab"),
+  );
 
   const planFlagKeys = new Set(ruleRows.filter((rule) => rule.stage === "plan").map((rule) => rule.flagKey));
   const planServerIds = [...new Set(inputs
@@ -1033,6 +1164,7 @@ export async function evaluateFeatureFlags(
   const preload: FeatureFlagEvaluationPreload = {
     matchingAudienceKeysByIdentity,
     effectiveLabKeysByServer,
+    memberServersLabKeysByUser,
     billingEntitlementByServer,
     now,
   };

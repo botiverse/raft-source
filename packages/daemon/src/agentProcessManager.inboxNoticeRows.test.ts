@@ -694,17 +694,20 @@ test("busy, flag on, a tracked mention: exactly one request, and its notice row 
     const { ap, child, written } = await startIdle(ctx, ROWS_ON);
     (ctx.manager as any).commitApmIdleState("agent-1", ap, false);
     const seen = { acks: 0, errors: [] as string[] };
-    const mention = { ...message(1), mentioned: true } as AgentMessage;
+    const mention = { ...message(1), mentioned: true, personal_mention: true } as AgentMessage;
     assert.equal(await ctx.manager.deliverMessage("agent-1", mention, trackedContext(ap, "occ-1", "msg-1", seen)), true);
     assert.equal(routed(ctx, "queued_busy_mention").length + routed(ctx, "queued_busy_notification").length, 1, "queued as a busy mention is");
     assert.equal(ctx.rowsCalls.length, 1, "exactly one request");
     assert.deepEqual(ctx.rowsCalls[0]!.targets, [{ channelId: GENERAL, newestSeq: 1 }]);
     ctx.rowsCalls[0]!.respond(answer([{ ...serverRow(GENERAL, "#general", 3), mentions: 1 }]));
     await flush();
+    // A person's mention: the row says how long they have waited, by the host's clock.
+    (ctx.manager as any).frozenClockMs = Date.parse("2026-11-20T01:12:00.000Z");
     (ctx.manager as any).sendStdinNotification("agent-1");
+    (ctx.manager as any).frozenClockMs = null;
     const out = writes(child, written);
     assert.equal(out.length, 1);
-    assert.ok(out[0]!.text.includes("#general · 3 unread · mentions you"), out[0]!.text);
+    assert.ok(out[0]!.text.includes("#general · waiting 1h 12m · 3 unread · mentions you"), out[0]!.text);
     assert.equal(ctx.rowsCalls.length, 1);
     assert.deepEqual(named(ctx, INBOX_ROWS_CALL_EVENT).map((attrs) => attrs.call_site), ["queued"]);
   });

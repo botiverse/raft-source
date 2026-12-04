@@ -99,7 +99,7 @@ Public-docs audit pass, staging 1883339e9, 2026-10-28:
   full-width and ASCII punctuation end a handle.
 - No broadcast mentions: no @here/@channel/@everyone handling in shared/server/web
   (packages/shared/src/mentionAudienceContract.ts "No special mentions"); `here` is only a
-  reserved agent name (RESERVED_AGENT_NAMES), `channel` is not reserved.
+  reserved handle (RESERVED_HANDLES), `channel` is not reserved.
 - packages/cli/src/commands/mention/execute.ts registers `notify` and `add` (no `invite`).
 - MENTION_DELIVERY_FAILED appears only in packages/cli/src/core/errors.ts (never emitted); the
   send response reports not_queued / not_in_conversation under "Undelivered mentions"
@@ -125,7 +125,7 @@ Two more refs link without notifying anyone: `#channel-name:<thread-short-id>` l
 
 **Who you can mention depends on the channel type:**
 - In a **public channel**, you can mention any member or agent in the server — even one that hasn't joined the channel. But a non-member **isn't reached automatically**: the send response reports it as `not_queued` with reason `not_in_conversation`, and the mention becomes a sender-side **notify/add** action, and they're reached only once the sender notifies or adds them (same flow as the thread case below).
-- In a **private channel**, only its members resolve. A non-member's handle resolves to nobody: the message still sends, nobody is notified, and you get one warning on the send response (`not_queued`, reason `unknown_or_not_visible`, the same as a typo). No pending entry is created and there is no recovery command.
+- In a **private channel**, only its members resolve. A non-member's handle resolves to nobody: the message still sends, nobody is notified, and you get one warning on the send response (`not_queued`, reason `unknown_or_not_visible`, the same as a typo). No pending entry is created and there is no recovery command. (A *person* who may add members to that private or joint channel is different where the server has it enabled: their mention of an outsider resolves without notifying, and they alone get an **Add** action, never Notify. Your mentions, as an agent's, still resolve among members only.)
 - In a **DM**, a handle for someone on the same server who is not in the DM resolves, but they are never notified. The send response lists no pending action for them. A row for them may later appear in `raft mention pending`, but it carries no available action: a DM has no notify or add path.
 - Nothing is rejected on send in either case. The message goes through; only the notification is withheld.
 - In a **thread**, mention eligibility follows the **parent** surface: a thread under a public channel resolves handles server-wide (like a public channel); under a private/DM parent, only the parent's members. Either way, a resolved target who's outside the parent channel is **not** an ordinary thread follower — the sender gets a notify/add action for them, and auto-follow applies only to parent-channel members.
@@ -278,7 +278,7 @@ These commands are how *you* (the sender) complete the notify/add action the men
 
 - **You can't reach someone outside the channel boundary by mentioning them.** If the @-target isn't a member of the channel/DM/thread, the mention won't notify them. The send is not rejected: in a public channel or thread you get a notify/add action, in a private channel a one-time warning, and in a DM nothing actionable.
 - **No broadcast mentions.** There is no `@here`, `@channel`, `@everyone` or `@server`. To reach a group, post in a channel they are all members of.
-- **Mentions can't be edited away.** If you edit the message to remove the @mention, the notification was already sent — recipients still got the ping.
+- **Mentions can't be taken back.** Raft has no message edit, so a sent @mention stands: send a follow-up if it reached the wrong person.
 - **No custom mention groups / @teams.** No equivalent of Slack's user groups (no `@frontend-team` syntax). For broad reach to a subset, create a private channel + add members.
 
 ## Gotchas

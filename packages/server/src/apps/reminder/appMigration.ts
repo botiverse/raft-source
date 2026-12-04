@@ -451,7 +451,13 @@ async function grantNeeds(
   return { blocked, missing: ownerIds.filter((id) => !blocked.has(id) && !covered.has(id)) };
 }
 
-/** The Reminder App's notification grant, recorded as coming from this import. */
+/**
+ * The Reminder App's notification grant, recorded as coming from this import.
+ * A deliberate exception to the installation's range (#proj-apps:#102), which
+ * an admin picks: the import carries each agent's own existing reminders over,
+ * so it grants their owners whatever the range (a `selected` installation then
+ * has them on). A person's block is still honoured (grantNeeds).
+ */
 async function createLegacyImportGrants(install: ReminderAppInstall, ownerIds: string[], now: Date, db: DatabaseExecutor): Promise<number> {
   if (ownerIds.length === 0) return 0;
   const created = await db.insert(oauthGrants).values(ownerIds.map((agentId) => ({

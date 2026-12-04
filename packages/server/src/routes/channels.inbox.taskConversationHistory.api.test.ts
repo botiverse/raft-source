@@ -3,25 +3,22 @@
  * like a thread's. Done on a followed task conversation moves it to
  * GET /channels/inbox/done (kind "task", the task's identity, no parent
  * message); an explicit unfollow lists it in GET /channels/inbox/unfollowed
- * and in Activity All's unfollowed rows (includeUnfollowedThreads). Flag off
- * for the reader's server: threads only, as before.
+ * and in Activity All's unfollowed rows (includeUnfollowedThreads).
  */
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 
 import { eq } from "drizzle-orm";
-import { TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 
 import { getDb } from "../db/index";
-import { featureFlagRules, serverMembers, servers, users } from "../db/schema";
-import { addHuman, createChannel } from "../services/channelService";
+import { serverMembers, servers, threadFollows, users } from "../db/schema";
+import { addHuman, buildRisingWaveInboxItemsServingQuery, createChannel, findOrCreateUserDM, getOrCreateThread } from "../services/channelService";
 import { createMessage } from "../services/messageService";
 import { createServer } from "../services/serverService";
 import { createTasks } from "../services/taskService";
 import { ensureTaskConversation } from "../services/taskConversationService";
 import { fixturePasswordHash, tokenForHuman } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -51,7 +48,6 @@ async function fixture(slug: string) {
   const channel = await createChannel(server.id, `${slug}-room`);
   await addHuman(channel.id, owner.id);
   await addHuman(channel.id, member.id);
-  await enableTaskV2ConversationsForServer(server.id);
   const created = await createTasks(channel.id, "user", owner.id, [{ title: `ship the ${slug} page` }], { initiatingServerId: server.id });
   const task = created.tasks[0]!;
   // Task conversations are lazy (like threads): the first action that needs
@@ -128,16 +124,6 @@ test("an unfollowed task conversation is in the Unfollowed history and Activity 
   assert.equal(allRow.isFollowing, false);
 });
 
-test("flag off for the reader's server (rollback): a v2 task's conversation stays in the Done history (per-task mode)", async ({ app }) => {
-  const { owner, server, conversationId } = await fixture("off");
-  const token = await tokenForHuman(owner.email);
-  await post(app.baseUrl, "/api/channels/threads/done", token, server.id, { threadChannelId: conversationId });
-  await getDb().delete(featureFlagRules).where(eq(featureFlagRules.flagKey, TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY));
-
-  const done = await get(app.baseUrl, "/api/channels/inbox/done?limit=50", token, server.id);
-  assert.equal(done.items.find((item) => item.threadChannelId === conversationId)?.kind, "task");
-});
-
 test("on a Free server, Activity search still finds a task conversation by its title (the history window cuts messages, not titles)", async ({ app }) => {
   const { owner, server, conversationId } = await fixture("free-search");
   await getDb().update(servers).set({ plan: "free" }).where(eq(servers.id, server.id));
@@ -148,4 +134,84 @@ test("on a Free server, Activity search still finds a task conversation by its t
     assert.ok(row, `found by its title (${filter})`);
     assert.equal(row.kind, "task");
   }
+});
+
+test("GET /channels/inbox?scope=tasks keeps only kind 'task' rows and composes with search, channel facet, paging and unfollowed", async ({ app }) => {
+  const { owner, member, server, channel, conversationId: taskConv1 } = await fixture("scope-tasks");
+  const token = await tokenForHuman(owner.email);
+
+  // Ordinary channel message, followed thread, unfollowed thread, and a DM must all be excluded.
+  const channelMsg = await createMessage(channel.id, "user", member.id, "ordinary room update");
+  const thread = await getOrCreateThread(channelMsg.id, member.id, "user");
+  await createMessage(thread.id, "user", member.id, "ordinary thread reply");
+  await getDb().insert(threadFollows).values({
+    threadChannelId: thread.id,
+    followerType: "user",
+    followerId: owner.id,
+    parentMessageId: channelMsg.id,
+    reason: "manual",
+  });
+  const unfollowedParent = await createMessage(channel.id, "user", member.id, "unfollowed thread parent");
+  const unfollowedThread = await getOrCreateThread(unfollowedParent.id, member.id, "user");
+  await createMessage(unfollowedThread.id, "user", member.id, "unfollowed thread reply");
+  await getDb().insert(threadFollows).values({
+    threadChannelId: unfollowedThread.id,
+    followerType: "user",
+    followerId: owner.id,
+    parentMessageId: unfollowedParent.id,
+    reason: "manual",
+    unfollowedAt: new Date(),
+  });
+  const dm = await findOrCreateUserDM(server.id, owner.id, member.id);
+  assert.ok(dm);
+  await createMessage(dm.id, "user", member.id, "direct message noise");
+
+  // Second task in another channel to verify paging and channel facet.
+  const otherChannel = await createChannel(server.id, "scope-tasks-other");
+  await addHuman(otherChannel.id, owner.id);
+  await addHuman(otherChannel.id, member.id);
+  const created2 = await createTasks(otherChannel.id, "user", owner.id, [{ title: "verify second task" }], { initiatingServerId: server.id });
+  const taskConv2 = (await ensureTaskConversation(created2.tasks[0]!.id, { initiatingServerId: server.id }))!.conversation.canonicalChannelId;
+  await createMessage(taskConv2, "user", member.id, "second task reply");
+
+  // Control: unscoped Activity includes non-task rows.
+  const all = await get(app.baseUrl, "/api/channels/inbox?filter=all&limit=50", token, server.id);
+  assert.ok(all.items.some((item) => item.kind === "channel"), "control: unscoped has channel row");
+  assert.ok(all.items.some((item) => item.kind === "thread"), "control: unscoped has thread row");
+  assert.ok(all.items.some((item) => item.kind === "dm"), "control: unscoped has dm row");
+
+  const scoped = await get(app.baseUrl, "/api/channels/inbox?filter=all&limit=50&scope=tasks", token, server.id) as {
+    items: { kind: string; threadChannelId: string; unreadCount: number }[];
+    totalCount: number;
+    totalUnreadCount: number;
+    hasMore: boolean;
+  };
+  assert.equal(scoped.items.length, 2);
+  assert.ok(scoped.items.every((item) => item.kind === "task"), "only kind='task' rows");
+  assert.deepEqual(new Set(scoped.items.map((item) => item.threadChannelId)), new Set([taskConv1, taskConv2]));
+  assert.equal(scoped.totalCount, 2);
+  assert.equal(scoped.totalUnreadCount, scoped.items.reduce((sum, item) => sum + item.unreadCount, 0));
+
+  // Channel facet, search, and paging compose cleanly with scope=tasks.
+  const byChannel = await get(app.baseUrl, `/api/channels/inbox?filter=all&limit=50&scope=tasks&channelId=${otherChannel.id}`, token, server.id);
+  assert.deepEqual(byChannel.items.map((item) => item.threadChannelId), [taskConv2]);
+
+  const byQuery = await get(app.baseUrl, "/api/channels/inbox?filter=all&limit=50&scope=tasks&q=verify%20second", token, server.id);
+  assert.deepEqual(byQuery.items.map((item) => item.threadChannelId), [taskConv2]);
+
+  const page1 = await get(app.baseUrl, "/api/channels/inbox?filter=all&limit=1&offset=0&scope=tasks", token, server.id) as { items: { threadChannelId: string }[]; hasMore: boolean };
+  const page2 = await get(app.baseUrl, "/api/channels/inbox?filter=all&limit=1&offset=1&scope=tasks", token, server.id) as { items: { threadChannelId: string }[]; hasMore: boolean };
+  assert.equal(page1.hasMore, true);
+  assert.deepEqual([...page1.items, ...page2.items].map((item) => item.threadChannelId), scoped.items.map((item) => item.threadChannelId));
+
+  // Unfollowed history with scope=tasks keeps unfollowed task rows and excludes unfollowed non-task threads.
+  await post(app.baseUrl, "/api/channels/threads/unfollow", token, server.id, { threadChannelId: taskConv1 });
+  const unfollowedTasks = await get(app.baseUrl, "/api/channels/inbox/unfollowed?limit=50&scope=tasks", token, server.id);
+  assert.deepEqual(unfollowedTasks.items.map((item) => item.threadChannelId), [taskConv1]);
+  assert.ok(unfollowedTasks.items.every((item) => item.kind === "task"));
+
+  // RisingWave serving query enforces the same tasks scope predicate in both active_totals and filtered CTEs.
+  const rwSql = buildRisingWaveInboxItemsServingQuery(30, 0, 3);
+  const matches = rwSql.match(/COALESCE\(\$7::text, ''\) <> 'tasks' OR i\.kind = 'task'/g) ?? [];
+  assert.equal(matches.length, 2, "RisingWave query gates both active_totals and filtered CTEs on scope='tasks'");
 });

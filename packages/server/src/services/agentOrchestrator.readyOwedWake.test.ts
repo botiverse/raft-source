@@ -156,7 +156,7 @@ async function setup(label: string, options: { random?: () => number; agentCount
   const events = (name: string) => [...sink.getAllLogEvents(), ...sink.getAllSpans().flatMap((span) => span.events)]
     .filter((event) => event.name === name);
   const ready = (runningAgents: string[] = []) => orchestrator.handleMachineMessage(machine.id, {
-    type: "ready", runtimes: [], runningAgents, daemonVersion: "1.0.64", capabilities: [],
+    type: "ready", runtimes: [], runningAgents, daemonVersion: "1.0.64", computerVersion: "1.0.64", capabilities: [],
   } as never, ws as never);
   /** Lets the pass in flight run to its end: real I/O between fake-clock steps (no step reaches the heartbeat timeout). */
   const drain = async (stepMs = 100) => {
@@ -174,7 +174,7 @@ async function setup(label: string, options: { random?: () => number; agentCount
     const otherWs = fakeWs();
     await other.registerMachine(machine.id, server.id, otherWs as never);
     const otherReady = () => other.handleMachineMessage(machine.id, {
-      type: "ready", runtimes: [], runningAgents: [], daemonVersion: "1.0.64", capabilities: [],
+      type: "ready", runtimes: [], runningAgents: [], daemonVersion: "1.0.64", computerVersion: "1.0.64", capabilities: [],
     } as never, otherWs as never);
     return { other, otherReady };
   };

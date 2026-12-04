@@ -31,12 +31,14 @@
 import {
   currentRandomUnit,
   type CredentialInvalidReason,
+  type CredentialRestoredReleaseCause,
   isRuntimeAbsentStartFailure,
   NON_RETRYABLE_SPAWN_FAILURE_REASONS,
   RETRY_ONCE_SPAWN_FAILURE_REASONS,
   SPAWN_FAILURE_RETRY_ONCE_DELAY_MS,
   type SpawnFailureLookupReason,
   type SpawnFailureReason,
+  UNCOUNTED_SPAWN_FAILURE_REASONS,
   type WakeCrashLoopActivityDiagnostic,
 } from "@botiverse/raft-shared";
 
@@ -438,13 +440,16 @@ export type WakeCrashLoopStartFailureOutcome =
    */
   | "pause_retry_ended"
   /** task #365: the RFC 071 breaker owns this start's failure: not counted here. */
-  | "owned_by_terminal_breaker";
+  | "owned_by_terminal_breaker"
+  /** #116: the Computer is still installing the runtime (UNCOUNTED_SPAWN_FAILURE_REASONS): not counted, nothing changes. */
+  | "not_counted";
 
 /**
  * A start failed with a typed reason. Counted only when the failure belongs to
  * the current start, once per start: a late failure from an older launch must
  * not count against (or block) a start a person or a config change has since
- * made. Then, in order:
+ * made. A reason in UNCOUNTED_SPAWN_FAILURE_REASONS (#116: the Computer is
+ * still installing the runtime) is never counted. Then, in order:
  *  - task #1221: a reason retrying cannot fix blocks at once; so does a
  *    runtime the computer does not have (`runtime_not_found`), unless the
  *    lookup itself timed out or failed;
@@ -468,6 +473,9 @@ export function applyWakeCrashLoopStartFailure(
 ): { state: WakeCrashLoopEpisodeState; outcome: WakeCrashLoopStartFailureOutcome } {
   if (input.launchId === null || input.launchId !== current.lastStartLaunchId) return { state: current, outcome: "ignored" };
   if ((current.startFailureOwnedLaunchId ?? null) === input.launchId) return { state: current, outcome: "owned_by_terminal_breaker" };
+  // #116: not a failed start but a Computer still installing the runtime: neither
+  // counted nor allowed to end a pause or its self-retry.
+  if (UNCOUNTED_SPAWN_FAILURE_REASONS.includes(input.reason as SpawnFailureReason)) return { state: current, outcome: "not_counted" };
   if (current.blocked) {
     // `pauseRetryLaunchId` is cleared when a try ends the self-retry, so this
     // applies once per try.
@@ -705,9 +713,8 @@ export function applyWakeCrashLoopActionRequired(
 }
 
 /**
- * A start made real progress: its runtime reached startup readiness (or, from
- * a daemon without DAEMON_CAPABILITY_STARTUP_READINESS, reported active). The
- * failed-start streak is over, and when this start was a self-retrying
+ * A start made real progress: its runtime reached startup readiness
+ * (`agent:runtime:ready`). The failed-start streak is over, and when this start was a self-retrying
  * pause's try, so is the pause.
  */
 export function applyWakeCrashLoopStartSucceeded(
@@ -924,7 +931,7 @@ export class WakeCrashLoopBreaker {
   }
 
   /**
-   * task #1221: a start reported its runtime active. If it is the start that
+   * task #1221: a start reported its runtime ready. If it is the start that
    * carried the owed catch-up, the messages reached the runtime: clear it. A
    * failed query, a start that could not carry it, or a runtime that never
    * came up leaves it owed for the next start.
@@ -1026,7 +1033,7 @@ export class WakeCrashLoopBreaker {
         && (state.actionRequiredNotifiedFingerprint ?? null) === input.noticeFingerprint;
       return {
         state: applied.state,
-        write: applied.outcome !== "ignored",
+        write: applied.outcome !== "ignored" && applied.outcome !== "not_counted",
         result: {
           outcome: applied.outcome,
           previousPauseReason: state.blocked ? state.needsActionReason ?? null : null,
@@ -1179,12 +1186,26 @@ export class WakeCrashLoopBreaker {
    * start's `model_unsupported`); a billing balance restored says nothing
    * about a rejected sign-in. Same fresh episode
    * as a credentials change (`liftForCredentialsChange`); any other block
-   * stays. Wakes nothing.
+   * stays. Wakes nothing. A `trial_passed` release keeps the notice
+   * fingerprint (like `liftForRuntimeAvailable`): the daemon's sign-in trial
+   * read usage fine, but nothing the owner did changed, so the same refusal
+   * after it is not news; without this a refuse/trial cycle DMs the owner
+   * about twice an hour. An `expired` record (#proj-runtime:#107: the daemon's
+   * hold ran out without evidence) keeps it too. Every other cause is a real
+   * change: the notice resets.
    */
-  async liftForCredentialRestored(agentId: string, reason: CredentialInvalidReason): Promise<boolean> {
+  async liftForCredentialRestored(
+    agentId: string,
+    reason: CredentialInvalidReason,
+    releaseCause: CredentialRestoredReleaseCause | "other" = "other",
+  ): Promise<boolean> {
     return this.mutate(agentId, (state) => state.blocked && CREDENTIAL_RESTORED_LIFTS[reason].has(state.needsActionReason ?? "")
       ? {
-        state: { ...freshWakeCrashLoopEpisode(state.episode + 1), catchupOwed: state.catchupOwed === true },
+        state: {
+          ...freshWakeCrashLoopEpisode(state.episode + 1),
+          catchupOwed: state.catchupOwed === true,
+          ...(releaseCause === "trial_passed" || releaseCause === "expired" ? { actionRequiredNotifiedFingerprint: state.actionRequiredNotifiedFingerprint ?? null } : {}),
+        },
         result: true,
         write: true,
       }

@@ -125,24 +125,55 @@ function ExcerptBlock({ block }: { block: ArtifactExcerptBlock }) {
  * its words (the whole card is one target), and nothing is fetched. Cut by the
  * frame, it fades out at its foot (DS Spacing, Edges fade: the edge's length, as
  * a phone's tile is too short to give the content's 48px); a table
- * wider than the frame is cut, with no scrollbar. Decoration, as a screenshot's
- * `alt=""`: hidden from assistive technology, which would read it all before
- * the title. Nothing in it takes focus.
+ * wider than the frame is cut, with no scrollbar. The words are decoration, as
+ * a screenshot's `alt=""`: hidden from assistive technology, which would read
+ * them all before the title. Nothing in them takes focus.
+ *
+ * `corner` (a tile's top-right group: Public, Settled, Unfollowed; ArtifactTile,
+ * #proj-workspace:#424) floats at the start of the words, so the first lines
+ * wrap around it instead of running under it. It sits where it sits over a
+ * screenshot (6px from the top and right edges: the frame's padding less 6px),
+ * outside the fade and the clip, and stays exposed to assistive technology.
+ * Only with `fit="frame"`.
  */
-export function ArtifactCardExcerpt({ text, blocks, fit = "frame", testId }: { text: string; blocks?: readonly ArtifactExcerptBlock[] | undefined; fit?: "frame" | "content"; testId: string }) {
+export function ArtifactCardExcerpt({ text, blocks, fit = "frame", corner, testId }: {
+  text: string;
+  blocks?: readonly ArtifactExcerptBlock[] | undefined;
+  fit?: "frame" | "content";
+  corner?: ReactNode;
+  testId: string;
+}) {
   const drawn = useMemo(() => parseArtifactExcerptBlocks(blocks), [blocks]);
   const height = fit === "frame" ? "aspect-[16/10]" : "min-h-24 max-h-48";
   // A fixed frame fills up and always ends in the fade; one that follows its words fades only once they reach its max (index.css).
-  const box = fit === "frame" ? "mask-fade-b-edge flex-1" : "mask-fade-b-edge-at-max";
+  const box = fit === "frame" ? "mask-fade-b-edge h-full" : "mask-fade-b-edge-at-max";
+  // Beside the corner a word that doesn't fit goes down a line, whole: `break-words` would cut it there, as the line
+  // the float shortens counts as the line it overflows. A word longer than the whole line is then cut by the frame.
+  // Inline code too (raft-ui InlineCode wraps anywhere).
+  const wrap = corner && fit === "frame" ? "wrap-normal [&_code]:wrap-normal" : "break-words";
+  const words = drawn ? (
+    <div aria-hidden className={`${box} min-h-0 overflow-clip ${wrap} text-foreground ${BODY_TYPE}`}>
+      {drawn.map((block, index) => <ExcerptBlock key={index} block={block} />)}
+    </div>
+  ) : (
+    <p aria-hidden className={`${box} min-h-0 overflow-clip ${wrap} whitespace-pre-line text-foreground ${BODY_TYPE}`}>{text}</p>
+  );
   return (
-    <div aria-hidden className={`flex ${height} w-full flex-col border-b border-line-hairline bg-layer-card p-3`} data-testid={testId}>
-      {drawn ? (
-        <div className={`${box} min-h-0 overflow-clip break-words text-foreground ${BODY_TYPE}`}>
-          {drawn.map((block, index) => <ExcerptBlock key={index} block={block} />)}
+    <div className={`flex ${height} w-full flex-col border-b border-line-hairline bg-layer-card p-3`} data-testid={testId}>
+      {fit === "frame" ? (
+        // One flow for the corner and the words: `overflow: clip` and the mask start no formatting context of their
+        // own, so the words' line boxes make room for the float before them; it is outside both, so it is neither cut
+        // by the clip (its negative margins reach into the padding) nor faded.
+        <div className="min-h-0 flex-1">
+          {corner ? (
+            // Clicks go through to the card's link, as over a screenshot; what in it takes them says so itself.
+            <div className="pointer-events-none relative z-raised float-right -mt-1.5 -mr-1.5 mb-1 ml-2 max-w-full" data-testid={`${testId}-corner`}>
+              {corner}
+            </div>
+          ) : null}
+          {words}
         </div>
-      ) : (
-        <p className={`${box} min-h-0 overflow-clip break-words whitespace-pre-line text-foreground ${BODY_TYPE}`}>{text}</p>
-      )}
+      ) : words}
     </div>
   );
 }

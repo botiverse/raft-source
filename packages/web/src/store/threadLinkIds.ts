@@ -65,7 +65,10 @@ interface ContextAnswer {
 }
 
 /** Where a message is, by the context route: its channel and, for a thread reply, its thread. */
-async function locateMessage(channelId: string, messageId: string): Promise<LocatedMessage | LinkIdFailure> {
+/** Where a lookup's failed request is kept, for a caller that reports it (slock.message_not_found). */
+export interface LinkLookupFailure { error?: unknown }
+
+async function locateMessage(channelId: string, messageId: string, failure?: LinkLookupFailure): Promise<LocatedMessage | LinkIdFailure> {
   const scoped = isFullUuid(channelId);
   // A short id is only unique within a channel, and the route takes a UUID channel only.
   if (!isFullUuid(messageId) && !(scoped && SHORT_ID_RE.test(messageId))) return "unresolvable";
@@ -75,8 +78,10 @@ async function locateMessage(channelId: string, messageId: string): Promise<Loca
       params: { ...(scoped ? { channelId } : {}), before: 0, after: 0 },
     }));
   } catch (error) {
+    if (failure) failure.error = error;
     const response = (error as { response?: { status?: number; data?: ContextAnswer } } | null)?.response;
     // A target behind the history window still says where it is (hiddenHistoryStore).
+    // refusal-ok: history_limited is listed; else status only (404/400 unresolvable, the rest transient).
     if (response?.status === 404 && response.data?.code === "history_limited") answer = response.data;
     else return response?.status === 404 || response?.status === 400 ? "unresolvable" : "transient";
   }
@@ -99,15 +104,15 @@ export interface MessageLinkIds {
 }
 
 /** A parsed message link (raftPermalinks.parseRaftPermalink) with canonical ids. */
-export async function resolveMessageLinkIds<T extends MessageLinkIds>(link: T): Promise<T | LinkIdFailure> {
+export async function resolveMessageLinkIds<T extends MessageLinkIds>(link: T, failure?: LinkLookupFailure): Promise<T | LinkIdFailure> {
   if (isFullUuid(link.channelId) && isFullUuid(link.messageId)
     && (link.threadParentMessageId === null || isFullUuid(link.threadParentMessageId))) return link;
-  const located = await locateMessage(link.channelId, link.messageId);
+  const located = await locateMessage(link.channelId, link.messageId, failure);
   if (typeof located === "string") return located;
   let threadParentMessageId = located.threadParentMessageId
     ?? (link.threadParentMessageId === link.messageId ? located.messageId : link.threadParentMessageId);
   if (threadParentMessageId && !isFullUuid(threadParentMessageId)) {
-    const parent = await locateMessage(located.channelId, threadParentMessageId);
+    const parent = await locateMessage(located.channelId, threadParentMessageId, failure);
     if (typeof parent === "string") return parent;
     threadParentMessageId = parent.threadParentMessageId ?? parent.messageId;
   }

@@ -68,6 +68,12 @@ describe("history read recording rules", () => {
     expect(plan({ data: { target: "#g", messages: [{ seq: 7 }, { seq: 9 }], has_older: true, model_seen_up_to_seq: 9 } })?.record).toEqual({ kind: "read", seq: 9 });
   });
 
+  it("a row whose body the page cut (body_cut) is never recorded as seen", () => {
+    expect(plan({ data: { target: "#g", messages: [{ seq: 7 }, { seq: 8, body_cut: true }], model_seen_up_to_seq: 7 } })?.record).toEqual({ kind: "read", seq: 7 });
+    expect(plan({ data: { target: "#g", messages: [{ seq: 8, body_cut: true }], model_seen_up_to_seq: null } })?.record).toEqual({ kind: "exact", seqs: [] });
+    expect(plan({ data: { target: "#g", around: undefined, messages: [{ seq: 7 }, { seq: 8, body_cut: true }], model_seen_up_to_seq: null } } as never)?.record).toEqual({ kind: "exact", seqs: [7] });
+  });
+
   it("an explicit null boundary falls back to exact seqs, not the legacy inference", () => {
     expect(plan({ data: { messages: [{ seq: 7 }], has_older: false, model_seen_up_to_seq: null } })?.record).toEqual({ kind: "exact", seqs: [7] });
   });
@@ -119,6 +125,14 @@ describe("consumed-seq policy", () => {
     expect(getParentTargetForThread("#a:12345678")).toBe("#a");
     expect(getParentTargetForThread("dm:@bob:12345678")).toBe("dm:@bob");
     expect(getParentTargetForThread("#a")).toBeNull();
+  });
+
+  it("splits and canonicalizes lounge targets like DM targets", () => {
+    expect(canonicalizeConsumedTarget("LOUNGE:@ops")).toBe("lounge:@ops");
+    expect(canonicalizeConsumedTarget("lounge:@")).toBeNull();
+    expect(isTrustedCanonicalTarget("lounge:@undefined")).toBe(false);
+    expect(getParentTargetForThread("lounge:@ops:12345678")).toBe("lounge:@ops");
+    expect(getParentTargetForThread("lounge:@ops")).toBeNull();
   });
 
   it("normalizes exact seqs: positive integers above the floor, sorted, unique, bounded", () => {

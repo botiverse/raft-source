@@ -1,7 +1,7 @@
 import { assertAccountLinkCompleted, clearPendingAccountLink, failPendingAccountLink, pendingAccountLinkFromError, setPendingAccountLink, usePendingAccountLink } from "../../utils/pendingAccountLink";
 import LoginPage from "./LoginPage";
 import ForgotPasswordPage from "./ForgotPasswordPage";
-import { useCallback, useEffect, useLayoutEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useIntl } from "react-intl";
 import type { AxiosResponse } from "axios";
 import type { PendingAccountLink } from "../../utils/pendingAccountLink";
@@ -12,13 +12,14 @@ import { useAuthStore } from "../../store/authStore";
 import { clearSignupCampaign, signupCampaignBody } from "../../analytics/signupCampaign";
 import { getExternalBrowserLoginUrl, isEmbeddedUserAgentProviderError, PENDING_INVITE_STORAGE_KEY, sanitizeReturnTo, takePendingInviteRedirectPath } from "../../utils/socialAuth";
 import { completeSocialAuthWithOneLinkRefresh } from "../../utils/socialAuthCompletion";
+import { legalAcceptanceRefusalOf } from "../../utils/legalAcceptanceRefusal";
 import { refreshTokensWithDedupe } from "../../utils/refreshCoordinator";
 import Banner from "../ui/Banner";
 import { Button } from "@botiverse/raft-ui";
 import type { SocialAuthProviderId } from "../../hooks/useAuthProviders";
 import CenteredCardFrame from "./CenteredCardFrame";
 import { AuthPageIntro } from "./AuthPageFrame";
-import LegalAcceptanceCheckbox, { LegalAcceptanceUsageDataNotice } from "./LegalAcceptanceCheckbox";
+import { LegalAcceptanceForm } from "./LegalAcceptanceForm";
 import OpenInBrowserSignInGuide from "./OpenInBrowserSignInGuide";
 import SecondFactorSignInStep from "./SecondFactorSignInStep";
 import { readSecondFactorChallenge } from "./secondFactorSignIn";
@@ -37,9 +38,11 @@ function navigateHome() {
 // apart, so match conservatively and fall back to generic copy; the raw server
 // text is never shown, and no copy says which account holds anything.
 function linkFailureMessageId(data: { code?: unknown; error?: unknown } | undefined) {
+  // refusal-ok: picks local copy only (not listed); the sentence is not shown on this page, for the privacy reason above.
   if (data?.code === "email_verification_required") return "pages.socialCallback.linkEmailUnverified" as const;
   if (data?.code !== "provider_conflict") return null;
   const message = typeof data.error === "string" ? data.error : "";
+  // refusal-ok: needs a code or details from the server that tell the identity conflict from the others; the sentence is not shown here (no copy says which account holds anything), so until then it only picks between two local messages, and a reworded one falls back to the generic one.
   if (message.includes("already linked to another")) return "pages.socialCallback.linkConflictIdentity" as const;
   return "pages.socialCallback.linkConflictGeneric" as const;
 }
@@ -115,9 +118,7 @@ export default function SocialAuthCallbackPage() {
   const [forgotPassword, setForgotPassword] = useState(false);
   const [error, setError] = useState("");
   const [needsLegalAcceptance, setNeedsLegalAcceptance] = useState(false);
-  const [acceptedLegal, setAcceptedLegal] = useState(false);
   const [finishing, setFinishing] = useState(false);
-  const usageDataNoticeId = useId();
   const [secondStep, setSecondStep] = useState<SocialSecondStep | null>(null);
 
   const callbackParams = useMemo(() => {
@@ -246,8 +247,8 @@ export default function SocialAuthCallbackPage() {
         ));
         return;
       }
-      const errorCode = err?.response?.data?.error;
-      if (errorCode === "LEGAL_ACCEPTANCE_REQUIRED" || errorCode === "TERMS_CHANGED") {
+      const errorCode = legalAcceptanceRefusalOf(err?.response?.data);
+      if (errorCode) {
         setNeedsLegalAcceptance(true);
         setError(errorCode === "TERMS_CHANGED"
           ? formatMessage({ id: "pages.socialCallback.legalChanged" })
@@ -331,30 +332,7 @@ export default function SocialAuthCallbackPage() {
           )}
         />
         {needsLegalAcceptance ? (
-          <div className="stack-y-4">
-            {error && (
-              <Banner intent="warning">
-                {error}
-              </Banner>
-            )}
-            <LegalAcceptanceCheckbox
-              checked={acceptedLegal}
-              onChange={setAcceptedLegal}
-              disabled={finishing}
-            />
-            <Button
-              type="button"
-              disabled={!acceptedLegal || finishing}
-              onClick={handleFinishWithLegalAcceptance}
-              aria-describedby={usageDataNoticeId}
-              size="xl"
-              variant="accent"
-              className="w-full"
-            >
-              {finishing ? formatMessage({ id: "pages.socialCallback.finishing" }) : formatMessage({ id: "pages.socialCallback.continue" })}
-            </Button>
-            <LegalAcceptanceUsageDataNotice id={usageDataNoticeId} />
-          </div>
+          <LegalAcceptanceForm warning={error} busy={finishing} onContinue={handleFinishWithLegalAcceptance} />
         ) : error ? (
           <div className="stack-y-3">
             <Banner intent="warning">

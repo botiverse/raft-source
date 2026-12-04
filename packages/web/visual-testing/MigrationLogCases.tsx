@@ -18,7 +18,10 @@ import fixtureData from "../../visual-testing/shared/fixtureData.json";
 
 export const MIGRATION_LOG_CASE_IDS = [
   "screens.agent-migration-log.table",
+  "screens.agent-migration-log.table.phone",
   "screens.agent-migration-log.chart",
+  "screens.agent-migration-log.chart.phone",
+  "screens.agent-migration-log.chart.agent.phone",
 ] as const;
 export type MigrationLogCaseId = (typeof MIGRATION_LOG_CASE_IDS)[number];
 
@@ -28,9 +31,10 @@ export function isMigrationLogCase(caseId: string): caseId is MigrationLogCaseId
   return (MIGRATION_LOG_CASE_IDS as readonly string[]).includes(caseId);
 }
 
-/** The URL params a case opens with (the view; no filters). */
+/** The URL params a case opens with: the view, and the one agent `chart.agent` is filtered to. */
 export function migrationLogCaseParams(caseId: MigrationLogCaseId): Record<string, string> {
-  return caseId === "screens.agent-migration-log.table" ? { view: "table" } : {};
+  if (caseId === "screens.agent-migration-log.chart.agent.phone") return { agent: "visual-mig-kirby" };
+  return caseId.startsWith("screens.agent-migration-log.chart") ? {} : { view: "table" };
 }
 
 const AGENTS = [

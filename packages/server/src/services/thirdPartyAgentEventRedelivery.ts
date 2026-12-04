@@ -17,7 +17,7 @@
  *   computer's `ready` (it holds the socket), for the managed agents assigned
  *   to it, and only after a real outage (planReconnectRedelivery): one longer
  *   than the parked ack-retry record lives (shorter ones are that record's
- *   job), with a known start, from a daemon that reports delivered events.
+ *   job), with a known start.
  *   It only looks at rows created during the outage (from its start, less
  *   the heartbeat timeout and 30 s, since a half-open socket is only noticed
  *   that late), the events that cannot have reached the computer; an online
@@ -35,7 +35,7 @@
  *   could wake its agent about eight times a day. It stays off until the
  *   daemon's receipt is recorded and the sweep can skip received rows.
  *   When on: every 5 minutes, each replica, for the managed
- *   agents whose computer is connected to it (and reports delivered events).
+ *   agents whose computer is connected to it.
  *   It never marks anything expired and sends no summary: rows older than
  *   24 h are just not sent again (their own `expires_at` still governs them),
  *   and past the 20 newest due rows per agent the rest wait for a later pass
@@ -111,6 +111,14 @@
  *   `queued` (`deferred_over_cap`; the agent's next runtime start sends
  *   them), and the first event sent says how many more wait in the inbox.
  *
+ * - `hold_released` (the hold-released pass): like the next-start pass, the
+ *   `queued` rows of one agent whose Computer stopped holding its deliveries
+ *   (`agent:delivery:hold` released, docs/contracts/agent-delivery-hold.md),
+ *   on the replica that receives that frame. While the hold lasted, every app
+ *   event pushed to the agent went back to `queued` instead (the server's
+ *   delivery gate, or the Computer handing it back), so this pass is what
+ *   sends them. Same scope, cap and deferral as the next-start pass.
+ *
  * The reconnect pass and the sweep leave rows created in the last 31 minutes
  * alone: a parked ack-retry record for them may still live on the replica
  * that made the first push (it re-sends them when the computer is back), and
@@ -147,23 +155,21 @@ import { and, asc, eq, inArray, isNull, ne, not, or, sql, type SQL } from "drizz
 import {
   AGENT_INBOX_DROPPED_APP_EVENTS_MAX_IDS,
   EXTERNAL_AGENT_RUNTIME_ID,
-  compareComputerVersions,
   currentDate,
   formatUtcTimestamp,
-  isComputerSemver,
   noopTracer,
   renderThirdPartyInertText,
   type AgentMessage,
   type Tracer,
 } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
-import { agents, machineDaemonInstances, oauthClients, thirdPartyAgentEvents } from "../db/schema";
+import { MEMBERSHIP_SYSTEM_APP, agents, machineDaemonInstances, oauthClients, thirdPartyAgentEvents } from "../db/schema";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
 import type { AgentMessageDeliveryResult, AgentOrchestrator } from "./agentOrchestrator";
 import { THIRD_PARTY_EVENT_APP_COLUMNS, buildThirdPartyAgentMessage } from "./oauthService";
 import { partitionDeliverableSystemAppEvents } from "./systemAppDeliveryGuards";
 
-export type ThirdPartyEventRedeliveryTrigger = "machine_ready" | "sweep" | "daemon_instance_changed" | "runtime_ready";
+export type ThirdPartyEventRedeliveryTrigger = "machine_ready" | "sweep" | "daemon_instance_changed" | "runtime_ready" | "hold_released";
 
 /** Only rows created this recently are delivered again. */
 export const THIRD_PARTY_EVENT_REDELIVERY_MAX_AGE_MS = 24 * 60 * 60_000;
@@ -194,12 +200,6 @@ export const THIRD_PARTY_EVENT_REDELIVERY_OUTAGE_SLACK_MS = 90_000;
 export const THIRD_PARTY_EVENT_REDELIVERY_PARK_MARGIN_MS = 60_000;
 /** AgentOrchestrator.AGENT_DELIVERY_PARKED_MAX_MS, the default `parkedMaxMs`. */
 const DEFAULT_PARKED_MAX_MS = 30 * 60_000;
-/**
- * First daemon that reports the third-party events it served as delivered
- * (task #175, #8564). An older one never does, so every pass would send it
- * the same rows again: both triggers skip its machines.
- */
-export const THIRD_PARTY_EVENT_DELIVERED_REPORT_DAEMON_VERSION = "1.0.40";
 /** Bounds the candidate read of one pass; rows past it are seen by the next pass. */
 const CANDIDATE_READ_LIMIT = 5_000;
 /** App display names in the summary are cut to this many characters. */
@@ -222,7 +222,13 @@ const EXCLUDED_SYSTEM_APP = "system.assistant";
  * - `restartDeferred*` (restart pass only) goes ahead of the restart note on
  *   the first event re-sent to the agent in that pass. `{count}`: its rows
  *   past the newest `{cap}`, left pending in its inbox, not sent again.
- * - `runtimeRestartNote` prefixes every event the next-start pass sends;
+ * - `holdReleasedNote` prefixes every event the hold-released pass sends;
+ *   `holdReleasedDeferred*` goes ahead of it on the first one, like
+ *   `runtimeRestartDeferred*`.
+ * - `keptForNextStartNote` prefixes, instead, a kept removal notice
+ *   (`system.membership`) the next-start pass sends: it was never sent, the
+ *   agent wasn't running (Sage, #proj-notification:#3).
+ * - `runtimeRestartNote` prefixes every other event the next-start pass sends;
  *   `runtimeRestartDeferred*` goes ahead of it on the first one, `{count}`:
  *   the agent's rows past the newest `{cap}`, left queued in its inbox (its
  *   next runtime start sends them).
@@ -232,9 +238,13 @@ export const THIRD_PARTY_EVENT_REDELIVERY_COPY = {
   restartDeferredOne: "1 more app notification that may not have reached you before your computer restarted is in your inbox; it is not sent again. Check your inbox for it.",
   restartDeferredMany: "{count} more app notifications that may not have reached you before your computer restarted are in your inbox; they are not sent again. Check your inbox for them.",
   restartNote: "Sent again after your computer restarted: this app notification was created at {createdAt}, and the restart may have lost it before it reached you. If you already handled it, ignore this copy; otherwise check that it still applies before you act on it.",
+  keptForNextStartNote: "You weren't running when this happened, so it was kept for you (created at {createdAt}).",
   runtimeRestartNote: "Sent again after the agent restarted: this app notification was created at {createdAt}, and it may not have reached you before your previous run ended. If you already handled it, ignore this copy; otherwise check that it still applies before you act on it.",
   runtimeRestartDeferredOne: "1 more app notification that may not have reached you before your previous run ended is in your inbox. Check your inbox for it.",
   runtimeRestartDeferredMany: "{count} more app notifications that may not have reached you before your previous run ended are in your inbox. Check your inbox for them.",
+  holdReleasedNote: "Delivered late: this app notification was created at {createdAt} and waited while your sign-in or usage limit kept you from receiving it. Check that it still applies before you act on it.",
+  holdReleasedDeferredOne: "1 more app notification that waited while you could not receive it is in your inbox. Check your inbox for it.",
+  holdReleasedDeferredMany: "{count} more app notifications that waited while you could not receive them are in your inbox. Check your inbox for them.",
   notDeliveredOne: "1 app notification ({apps}) from while your computer was offline was not delivered: it was older than 24 hours, or beyond the newest {cap}. If you were waiting on it, check the app that sends it.",
   notDeliveredMany: "{count} app notifications ({apps}) from while your computer was offline were not delivered: they were older than 24 hours, or beyond the newest {cap}. If you were waiting on one, check the app that sends it.",
 } as const;
@@ -260,15 +270,9 @@ export function isThirdPartyEventRedeliveryEnabled(env: NodeJS.ProcessEnv = proc
   return !(raw === "false" || raw === "0" || raw === "off");
 }
 
-/** True when this daemon version reports delivered third-party events (unknown: no). */
-export function daemonReportsDeliveredThirdPartyEvents(version: string | null | undefined): boolean {
-  if (!version || !isComputerSemver(version)) return false;
-  return compareComputerVersions(version, THIRD_PARTY_EVENT_DELIVERED_REPORT_DAEMON_VERSION) >= 0;
-}
-
 export type ReconnectRedeliveryPlan =
   | { action: "run"; outageStartedAt: Date; outageMs: number }
-  | { action: "skipped_old_daemon" | "skipped_unknown_disconnect" | "skipped_heartbeat_read_failed" }
+  | { action: "skipped_unknown_disconnect" | "skipped_heartbeat_read_failed" }
   | { action: "skipped_short_outage"; outageMs: number };
 
 /**
@@ -302,12 +306,10 @@ export function resolveOutageStart(input: {
  * runs).
  */
 export function planReconnectRedelivery(input: {
-  daemonVersion: string | null | undefined;
   outageStart: OutageStart;
   reconnectedAt: Date;
   parkedMaxMs: number;
 }): ReconnectRedeliveryPlan {
-  if (!daemonReportsDeliveredThirdPartyEvents(input.daemonVersion)) return { action: "skipped_old_daemon" };
   if (input.outageStart.kind === "heartbeat_read_failed") return { action: "skipped_heartbeat_read_failed" };
   if (input.outageStart.kind === "unknown") return { action: "skipped_unknown_disconnect" };
   const outageStartedAt = input.outageStart.at;
@@ -320,13 +322,25 @@ export type ThirdPartyEventRedeliverer = Pick<AgentOrchestrator, "deliverMessage
 
 type EventRow = typeof thirdPartyAgentEvents.$inferSelect;
 
-/** The note that prefixes a re-delivered event's text: the restart and next-start passes' own, else the late note. */
-export function formatThirdPartyEventLateNote(createdAt: Date, trigger: ThirdPartyEventRedeliveryTrigger = "machine_ready"): string {
+/**
+ * The note that prefixes a re-delivered event's text: the restart and
+ * next-start passes' own (a kept removal notice's at the next start), else the
+ * late note.
+ */
+export function formatThirdPartyEventLateNote(
+  createdAt: Date,
+  trigger: ThirdPartyEventRedeliveryTrigger = "machine_ready",
+  systemApp: string | null = null,
+): string {
   const template = trigger === "daemon_instance_changed"
     ? THIRD_PARTY_EVENT_REDELIVERY_COPY.restartNote
     : trigger === "runtime_ready"
-      ? THIRD_PARTY_EVENT_REDELIVERY_COPY.runtimeRestartNote
-      : THIRD_PARTY_EVENT_REDELIVERY_COPY.lateNote;
+      ? systemApp === MEMBERSHIP_SYSTEM_APP
+        ? THIRD_PARTY_EVENT_REDELIVERY_COPY.keptForNextStartNote
+        : THIRD_PARTY_EVENT_REDELIVERY_COPY.runtimeRestartNote
+      : trigger === "hold_released"
+        ? THIRD_PARTY_EVENT_REDELIVERY_COPY.holdReleasedNote
+        : THIRD_PARTY_EVENT_REDELIVERY_COPY.lateNote;
   return template.replace("{createdAt}", formatUtcTimestamp(createdAt));
 }
 
@@ -367,12 +381,14 @@ export function formatNotDeliveredThirdPartyEventsSummary(countsByApp: ReadonlyM
 }
 
 /** Restart and next-start passes: the line telling the agent how many of its rows past the cap wait in its inbox. Null when none. */
-export function formatRestartDeferredThirdPartyEvents(count: number, trigger: "daemon_instance_changed" | "runtime_ready" = "daemon_instance_changed"): string | null {
+export function formatRestartDeferredThirdPartyEvents(count: number, trigger: "daemon_instance_changed" | "runtime_ready" | "hold_released" = "daemon_instance_changed"): string | null {
   if (count <= 0) return null;
   const copy = THIRD_PARTY_EVENT_REDELIVERY_COPY;
   const [one, many] = trigger === "runtime_ready"
     ? [copy.runtimeRestartDeferredOne, copy.runtimeRestartDeferredMany]
-    : [copy.restartDeferredOne, copy.restartDeferredMany];
+    : trigger === "hold_released"
+      ? [copy.holdReleasedDeferredOne, copy.holdReleasedDeferredMany]
+      : [copy.restartDeferredOne, copy.restartDeferredMany];
   return count === 1 ? one : many.replace("{count}", String(count));
 }
 
@@ -388,7 +404,7 @@ export function buildRedeliveredThirdPartyAgentMessage(input: {
   clientName: string;
 }, summary: string | null = null, trigger: ThirdPartyEventRedeliveryTrigger = "machine_ready"): AgentMessage {
   const message = buildThirdPartyAgentMessage(input);
-  const prefix = [summary, formatThirdPartyEventLateNote(input.event.createdAt, trigger)].filter(Boolean).join("\n\n");
+  const prefix = [summary, formatThirdPartyEventLateNote(input.event.createdAt, trigger, input.event.systemApp)].filter(Boolean).join("\n\n");
   return { ...message, content: `${prefix}\n\n${message.content}` };
 }
 
@@ -411,7 +427,8 @@ type PassScope =
   | { trigger: "machine_ready"; outageStartedAt: Date }
   /** `daemonConnectedAt`: when the machine's new daemon instance connected. */
   | { trigger: "daemon_instance_changed"; daemonConnectedAt: Date }
-  | { trigger: "runtime_ready" };
+  | { trigger: "runtime_ready" }
+  | { trigger: "hold_released" };
 
 /**
  * Reconnect pass: only rows created during the outage. Restart pass: only
@@ -427,6 +444,7 @@ function scopePredicates(scope: PassScope): SQL[] {
     case "daemon_instance_changed":
       return [eq(t.status, "delivering"), isNull(t.wakeCoalescedAt)];
     case "runtime_ready":
+    case "hold_released":
       return [eq(t.status, "queued"), isNull(t.wakeCoalescedAt)];
   }
 }
@@ -444,7 +462,7 @@ function duePredicates(now: Date, scope: PassScope, excludeEventIds: readonly st
     ? sql`${t.updatedAt} <= ${new Date(now.getTime() - THIRD_PARTY_EVENT_REDELIVERY_GRACE_MS)}`
     : scope.trigger === "daemon_instance_changed"
       ? sql`${t.updatedAt} <= ${scope.daemonConnectedAt}`
-      : scope.trigger === "runtime_ready"
+      : scope.trigger === "runtime_ready" || scope.trigger === "hold_released"
         ? sql`${t.updatedAt} > ${t.createdAt}`
         // Exponential: wait at least as long as the row had been pending at its last push.
         : sql`${t.updatedAt} <= ${now}::timestamptz - greatest(${THIRD_PARTY_EVENT_REDELIVERY_SWEEP_GRACE_MS}::double precision * interval '1 millisecond', ${t.updatedAt} - ${t.createdAt})`;
@@ -491,8 +509,7 @@ function emptyResult(outcome: ThirdPartyEventRedeliveryResult["outcome"]): Third
 
 /**
  * One pass over these managed agents (see the header). The caller passes only
- * managed agents on computers whose daemon reports delivered events, and, for
- * the reconnect pass, the outage start (planReconnectRedelivery); for the
+ * managed agents, and, for the reconnect pass, the outage start (planReconnectRedelivery); for the
  * restart pass, when the new daemon instance connected; the next-start pass
  * gets the one agent whose runtime is ready.
  * `excludeEventIds`: events this replica still re-sends itself (ack-retry
@@ -544,7 +561,7 @@ export async function redeliverPendingThirdPartyAgentEvents(input: PassScope & {
     return result;
   }
   try {
-    const scope: PassScope = input.trigger === "sweep" || input.trigger === "runtime_ready"
+    const scope: PassScope = input.trigger === "sweep" || input.trigger === "runtime_ready" || input.trigger === "hold_released"
       ? { trigger: input.trigger }
       : input.trigger === "machine_ready"
         ? { trigger: "machine_ready", outageStartedAt: input.outageStartedAt }
@@ -677,7 +694,7 @@ async function runPass(
     list.push(row);
     toSend.set(row.event.agentId, list);
   }
-  const deferring = scope.trigger === "daemon_instance_changed" || scope.trigger === "runtime_ready" ? scope.trigger : null;
+  const deferring = scope.trigger === "daemon_instance_changed" || scope.trigger === "runtime_ready" || scope.trigger === "hold_released" ? scope.trigger : null;
   const deferredCount = (agentId: string) => deferring ? byAgent.get(agentId)?.overCap.length ?? 0 : 0;
   const summaries = deferring
     ? new Map([...toSend.keys()].flatMap((agentId) => {

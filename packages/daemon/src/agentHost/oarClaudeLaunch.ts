@@ -11,11 +11,12 @@
 //   providers unless explicitly supplied in `envVars`
 // - `CLAUDE_CODE_ENTRYPOINT = "raft"` (avoids `sdk-*` 5h-window burn),
 //   `CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1"`, `CLAUDECODE` removed
-// - Managed MCP proxy (including `continuation_tool_v0`) over OAR `mcpServers`
-//   (0600 FIFO on POSIX, unlinked once Claude reads it)
+// - Managed MCP proxy (including `continuations_pilot_v0`) over OAR `mcpServers`
+//   (0600 FIFO on POSIX, or private 0600 file deleted right after `initialize`
+//   on Windows/non-FIFO platforms, OAR 0.130.0 #1160)
 
 import path from "node:path";
-import type { AvailableInstallation, Runtime } from "@botiverse/oar";
+import type { AvailableInstallation, InstallationSnapshot, Runtime } from "@botiverse/oar";
 import { hydrateRuntimeConfig, runtimeConfigToLaunchFields } from "@botiverse/raft-shared";
 import { CONTINUATION_ANSWER_TOOL_NAME, RAFT_CONTINUATION_TOOL_ENV } from "@botiverse/raft-shared/src/continuations/index";
 import { continuationAnswerRunnerForLaunch } from "../continuationAnswerTool";
@@ -34,6 +35,7 @@ import type { SpawnContext } from "../drivers/types";
 import { logger } from "../logger";
 import { prepareManagedMcpRuntimeProxy, type ManagedMcpRuntimeEndpoint } from "../managedMcpRuntimeProxy";
 import { loadOarSessionRuntime, oarInstalledSessionCapabilities } from "../oarLoader";
+import { launchEnvOverlay } from "./oarGrokLaunch";
 import { genericOarLaunch } from "./oarGenericLaunch";
 import { OarLaunchDeclined, type OarLaunch } from "./oarLaunch";
 
@@ -106,6 +108,7 @@ export function buildOarClaudeProviderIsolationEnv(
 export interface PrepareClaudeOarLaunchDeps {
   loadRuntime?: () => Promise<Runtime>;
   resolveCommand?: (ctx: SpawnContext) => Promise<string | null>;
+  readInstallation?: (env: Record<string, string | null>) => Promise<InstallationSnapshot | null>;
   prepareTransport?: (
     ctx: SpawnContext,
     extraEnv: Record<string, string | undefined>,
@@ -120,7 +123,7 @@ export interface PrepareClaudeOarLaunchDeps {
 
 /**
  * Prepares a Claude Code launch on OAR (`agent_runtime_oar_claude`,
- * `#oar-raft:#48`) via `genericOarLaunch`.
+ * `#oar-raft:#48`, `#oar-raft:#64`) via `genericOarLaunch`.
  */
 export async function prepareClaudeOarLaunch(
   ctx: SpawnContext,
@@ -138,15 +141,56 @@ export async function prepareClaudeOarLaunch(
   // Keep the exact startup payload preflight used by ClaudeDriver.
   assertClaudeStartupPayloadWithinBudget(ctx.config, `${ctx.standingPrompt}\n${ctx.prompt}`);
 
+  const platform = deps.platform ?? process.platform;
   const runtime = await (deps.loadRuntime ? deps.loadRuntime() : loadOarSessionRuntime("claude"));
-  const command = await (deps.resolveCommand
+  const launchFields = runtimeConfigToLaunchFields(hydrated);
+  let command = await (deps.resolveCommand
     ? deps.resolveCommand(ctx)
     : resolveClaudeLaunchCommandAsync(ctx.config, { signal: ctx.launchSignal }));
+  let version: string | undefined;
+  // On Windows, Claude Code's native installer places `claude.exe` under
+  // `%USERPROFILE%\.local\bin\claude.exe` which OAR's own probe checks even
+  // before PATH is refreshed. Only fall back when no explicit `command` was
+  // configured and either `readInstallation` is injected or real lookup ran.
+  if (!command && !nonEmpty(launchFields.command) && (deps.readInstallation || (!deps.resolveCommand && runtime.installation))) {
+    try {
+      const probeEnv = launchEnvOverlay(
+        { ...(deps.inheritedEnv ?? process.env), ...(launchFields.envVars ?? {}) },
+        process.env,
+        platform,
+      );
+      const probed = deps.readInstallation
+        ? await deps.readInstallation(probeEnv)
+        : await runtime.installation!({ env: probeEnv });
+      if (probed?.kind === "available" && probed.via === "executable") {
+        command = probed.command;
+        const trimmedVersion = probed.version?.trim();
+        if (trimmedVersion) version = trimmedVersion;
+      }
+    } catch {
+      // Fall through to claude_not_found decline below.
+    }
+  }
   if (!command) {
     throw new OarLaunchDeclined("claude_not_found", "Claude Code CLI not found");
   }
 
-  const installation: AvailableInstallation = { kind: "available", via: "executable", command };
+  const installation: AvailableInstallation = {
+    kind: "available",
+    via: "executable",
+    command,
+    ...(version ? { version } : {}),
+  };
+  const refused = oarInstalledSessionCapabilities(runtime, installation).refusedSessionOptions ?? {};
+  // Fail-safe until legacy ClaudeDriver is removed: never silently drop managed
+  // MCP or continuation tools if a future OAR build or installation refuses them.
+  if (refused.mcpServers || refused.mcpServerCredentials) {
+    throw new OarLaunchDeclined(
+      "claude_managed_mcp_refused",
+      `OAR refuses managed MCP for this Claude installation (${refused.mcpServers ?? refused.mcpServerCredentials}); falling back to legacy ClaudeDriver`,
+    );
+  }
+
   const customProvider = isClaudeCustomProviderConfig(ctx.config);
   const providerIsolationEnv = buildOarClaudeProviderIsolationEnv(ctx, runtime);
   const { slockDir, spawnEnv } = await (deps.prepareTransport
@@ -159,7 +203,6 @@ export async function prepareClaudeOarLaunch(
     );
   }
 
-  const launchFields = runtimeConfigToLaunchFields(hydrated);
   const explicitEnv = launchFields.envVars ?? {};
   for (const marker of CLAUDE_INHERITED_PARENT_SESSION_MARKERS) {
     if (marker === "CLAUDECODE" || !Object.prototype.hasOwnProperty.call(explicitEnv, marker)) {
@@ -172,35 +215,33 @@ export async function prepareClaudeOarLaunch(
   // Raft keeps agent memory in workspace MEMORY.md; disable Claude auto-memory.
   spawnEnv.CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1";
 
-  const caps = oarInstalledSessionCapabilities(runtime, installation);
-  const refused = caps.refusedSessionOptions ?? {};
+  const raftBin = path.join(slockDir, platform === "win32" ? "raft.cmd" : "raft");
   let managedMcp: ManagedMcpRuntimeEndpoint | null = null;
-  if (!refused.mcpServers && !refused.mcpServerCredentials) {
-    if (deps.prepareManagedMcp) {
-      const prepared = await deps.prepareManagedMcp(ctx, { slockDir, spawnEnv });
-      managedMcp = prepared.endpoint;
-      if (managedMcp && prepared.hasContinuationRunner) {
-        spawnEnv[RAFT_CONTINUATION_TOOL_ENV] = CONTINUATION_ANSWER_TOOL_NAME;
-      }
-    } else {
-      const continuationRunner = continuationAnswerRunnerForLaunch({
-        config: ctx.config,
-        raftBin: path.join(slockDir, "raft"),
-        env: spawnEnv,
-        cwd: ctx.workingDirectory,
-      });
-      managedMcp = await prepareManagedMcpRuntimeProxy({
-        agentId: ctx.agentId,
-        launchId: ctx.launchId,
-        processInstanceId: ctx.processInstanceId,
-        readTurnOrigin: ctx.readTurnOrigin,
-        serverUrl: ctx.config.serverUrl,
-        agentCredentialKey: ctx.config.agentCredentialKey,
-        continuationRunner,
-      });
-      if (managedMcp && continuationRunner) {
-        spawnEnv[RAFT_CONTINUATION_TOOL_ENV] = CONTINUATION_ANSWER_TOOL_NAME;
-      }
+  if (deps.prepareManagedMcp) {
+    const prepared = await deps.prepareManagedMcp(ctx, { slockDir, spawnEnv });
+    managedMcp = prepared.endpoint;
+    if (managedMcp && prepared.hasContinuationRunner) {
+      spawnEnv[RAFT_CONTINUATION_TOOL_ENV] = CONTINUATION_ANSWER_TOOL_NAME;
+    }
+  } else {
+    const continuationRunner = continuationAnswerRunnerForLaunch({
+      config: ctx.config,
+      raftBin,
+      env: spawnEnv,
+      cwd: ctx.workingDirectory,
+      platform,
+    });
+    managedMcp = await prepareManagedMcpRuntimeProxy({
+      agentId: ctx.agentId,
+      launchId: ctx.launchId,
+      processInstanceId: ctx.processInstanceId,
+      readTurnOrigin: ctx.readTurnOrigin,
+      serverUrl: ctx.config.serverUrl,
+      agentCredentialKey: ctx.config.agentCredentialKey,
+      continuationRunner,
+    });
+    if (managedMcp && continuationRunner) {
+      spawnEnv[RAFT_CONTINUATION_TOOL_ENV] = CONTINUATION_ANSWER_TOOL_NAME;
     }
   }
 
@@ -209,12 +250,13 @@ export async function prepareClaudeOarLaunch(
 
   return genericOarLaunch("claude", runtime, installation, ctx, spawnEnv as NodeJS.ProcessEnv, {
     inherited: deps.inheritedEnv,
-    platform: deps.platform,
+    platform,
     managedMcp,
     standingPromptMode: "appendSystemPrompt",
     model,
     effort: nonEmpty(launchFields.reasoningEffort),
     serviceTier,
+    ...(serviceTier === "fast" ? { serviceTierFallback: "default" as const } : {}),
     resume: nonEmpty(ctx.config.sessionId),
     disallowedTools: CLAUDE_DISALLOWED_TOOLS_LIST,
     ...(customProvider ? { userConfiguration: { exclude: ["settings"] } } : {}),

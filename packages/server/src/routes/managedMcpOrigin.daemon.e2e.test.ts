@@ -358,7 +358,7 @@ async function withDaemon(
     slockHome: dataDir,
     runtimeSessionHomeDir: dataDir,
     daemonVersion: "1.0.0-origin-e2e",
-    computerVersion: "1.0.0-origin-e2e",
+    computerVersion: "1.25.0-origin-e2e",
     serverUrl: app.baseUrl,
     driverResolver: () => driver,
   });

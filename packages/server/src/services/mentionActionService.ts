@@ -14,6 +14,7 @@ import {
   messages,
   serverMembers,
   threadFollows,
+  users,
 } from "../db/schema";
 import {
   actorHasChannelCapability,
@@ -24,6 +25,10 @@ import {
 import { uuidShortIdRange } from "../lib/messageId";
 import * as channelService from "./channelService";
 import { recordInboxNotificationFacts, type InboxNotificationFactInput } from "./inboxNotificationService";
+import { systemNoticeHistoryOnlyEnabled, writeMembershipAddedNotice } from "./messageService";
+import { assertChannelWritableInTransaction, ChannelConversionInProgressError } from "./channelConversionFenceService";
+import { privateMentionAddEnabled } from "./privateMentionAdd";
+import { systemMessageCountsUnread } from "./systemMessageBornReadRegistry";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SHORT_ID_RE = /^[0-9a-f]{8}$/i;
@@ -49,6 +54,20 @@ export type MentionActionExecutionOptions = {
     messageId: string;
     targetId: string;
   }) => Promise<MentionNotifyAgentQueueResult>;
+  /**
+   * An add's "@X was added to this channel." notice, committed with the add
+   * (private_mention_add_v0): the caller broadcasts it.
+   */
+  onMembershipNotice?: (notice: MentionAddMembershipNotice) => void;
+};
+
+export type MentionAddMembershipNotice = {
+  channelId: string;
+  /** A joint channel's: every server's copy (members-updated goes to each). */
+  jointLocalChannelIds?: string[];
+  target: { type: "human" | "agent"; id: string; name: string };
+  actorUserId: string;
+  message: typeof messages.$inferSelect;
 };
 
 function publicMentionDeliveryDropReason(reason: string): "target_not_queued" | "delivery_unavailable" {
@@ -120,6 +139,28 @@ function canNotifyMentionTarget(row: MentionActionRow): boolean {
   return (row.channelType === "channel" || isSubConversationRow(row)) && !row.channelArchivedAt && !row.channelDeletedAt;
 }
 
+let beforeMentionActionTransactionForTest: (() => Promise<void>) | null = null;
+/** Test seam: runs after the pre-transaction checks, before the action's transaction (a PATCH racing a notify). */
+export function setBeforeMentionActionTransactionForTest(hook: (() => Promise<void>) | null): void {
+  if (process.env.NODE_ENV !== "test") throw new Error("mention action seams are test-only");
+  beforeMentionActionTransactionForTest = hook;
+}
+
+/** The channel whose visibility governs a mention: its own, or a thread's or task conversation's parent. */
+async function mentionVisibilityChannelId(row: MentionActionRow, executor: DatabaseExecutor): Promise<string | null> {
+  if (row.channelType === "task") return row.parentChannelId ?? null;
+  if (row.channelType === "thread") {
+    if (!row.parentMessageId) return null;
+    const [parentMessage] = await executor
+      .select({ channelId: messages.channelId })
+      .from(messages)
+      .where(eq(messages.id, row.parentMessageId))
+      .limit(1);
+    return parentMessage?.channelId ?? null;
+  }
+  return row.channelId;
+}
+
 async function mentionTargetCanReadMessage(row: MentionActionRow): Promise<boolean> {
   if (row.targetType === "agent") {
     return channelService.canAgentAccessChannel(row.channelId, row.targetId);
@@ -132,7 +173,7 @@ function canAddMentionTarget(row: MentionActionRow, actorType: MentionActionActo
   // Target type is intentionally symmetric; the write below maps user/agent to
   // the corresponding membership table.
   return actorType === "user"
-    && (row.channelType === "channel" || isSubConversationRow(row))
+    && (row.channelType === "channel" || row.channelType === "private" || row.channelType === "joint" || isSubConversationRow(row))
     && !row.channelArchivedAt
     && !row.channelDeletedAt
     && guestTargetMayBeAdded(row);
@@ -150,7 +191,7 @@ function guestTargetMayBeAdded(row: MentionActionRow): boolean {
 
 async function canActorUseMemberManagementAdd(row: MentionActionRow, actorType: MentionActionActorType, actorId: string): Promise<boolean> {
   if (actorType !== "user") return false;
-  if (row.channelType !== "channel" && !isSubConversationRow(row)) return false;
+  if (row.channelType !== "channel" && row.channelType !== "private" && row.channelType !== "joint" && !isSubConversationRow(row)) return false;
   const authorityChannelId = await channelService.getChannelMembershipAuthorityChannelId(row.channelId);
   if (!authorityChannelId) return false;
   return actorHasChannelCapability(row.serverId, authorityChannelId, actorType, actorId, "addChannelMembers");
@@ -346,6 +387,34 @@ async function mentionTargetStillExists(row: MentionActionRow, executor: ReturnT
   return Boolean(member);
 }
 
+/**
+ * The target re-read inside the add's transaction, after its locks (users,
+ * conversion lock, channel, joint actor/admission), as channelService.addHuman
+ * reads server_members there: the pre-transaction checks (mentionTargetStillExists,
+ * row.targetIsGuest) can be stale by then. Null when the target may still be
+ * added; otherwise the reason the pre-transaction check gives.
+ */
+async function mentionAddTargetRefusalInTransaction(
+  row: MentionActionRow,
+  executor: DatabaseExecutor,
+): Promise<"target_unavailable" | "add_not_allowed_for_surface" | null> {
+  if (row.targetType === "agent") {
+    const [agent] = await executor
+      .select({ id: agentsTable.id })
+      .from(agentsTable)
+      .where(and(eq(agentsTable.id, row.targetId), eq(agentsTable.serverId, row.serverId), isNull(agentsTable.deletedAt)));
+    return agent ? null : "target_unavailable";
+  }
+  const [member] = await executor
+    .select({ role: serverMembers.role, guestChannelId: serverMembers.guestChannelId })
+    .from(serverMembers)
+    .where(and(eq(serverMembers.userId, row.targetId), eq(serverMembers.serverId, row.serverId)));
+  if (!member) return "target_unavailable";
+  const targetIsGuest = member.role === "guest";
+  const current = { ...row, targetIsGuest, targetGuestChannelId: targetIsGuest ? member.guestChannelId : null };
+  return guestTargetMayBeAdded(current) ? null : "add_not_allowed_for_surface";
+}
+
 async function mentionTargetIsChannelMember(row: MentionActionRow, executor: ReturnType<typeof getDb> = getDb()): Promise<boolean> {
   if (isSubConversationRow(row)) {
     const [follow] = await executor
@@ -438,7 +507,9 @@ async function executeMentionActionForRow(
     return { ...base, status: "stale", reason: "no_longer_pending" };
   }
   // Agent Lounge: neither notify nor add reaches anyone there afterwards
-  // (another agent never; a person who has not joined, tygg #proj-chat:30a58e4d).
+  // (nobody is added to a lounge; a top-level message reaches only its agent,
+  // and in its threads every agent and non-guest person was reachable at
+  // send; tygg #proj-chat:30a58e4d).
   if (await resolveAgentLounge(row.channelId)) {
     return { ...base, status: "no_permission", reason: row.targetType === "agent" ? "agent_lounge_outsider" : "agent_lounge_no_reminders" };
   }
@@ -461,7 +532,13 @@ async function executeMentionActionForRow(
     if (actorType === "agent") {
       return { ...base, status: "no_permission", reason: "add_requires_human_member_authority" };
     }
-    if (!canAddMentionTarget(row, actorType)) {
+    // A private or joint channel itself takes an add from a mention only
+    // under private_mention_add_v0 (their threads and tasks always have, as
+    // a public channel's do: the authority check below decides).
+    if (
+      !canAddMentionTarget(row, actorType)
+      || ((row.channelType === "private" || row.channelType === "joint") && !await privateMentionAddEnabled(serverId))
+    ) {
       return { ...base, status: "no_permission", reason: "add_not_allowed_for_surface" };
     }
     if (!await canActorUseMemberManagementAdd(row, actorType, actorId)) {
@@ -522,185 +599,308 @@ async function executeMentionActionForRow(
     threadAddParentChannelId = parentMessage.channelId;
   }
 
+  // The "@X was added to this channel." notice (private_mention_add_v0), as
+  // the Add members route posts: both flags read before the transaction.
+  const membershipNoticeEnabled = action === "add" && await privateMentionAddEnabled(serverId);
+  const membershipNoticeCountsUnread = membershipNoticeEnabled
+    ? systemMessageCountsUnread(
+      row.targetType === "agent" ? "channel.agent_membership" : "channel.human_membership",
+      await systemNoticeHistoryOnlyEnabled(threadAddParentChannelId ?? row.channelId),
+    )
+    : true;
+  let membershipNotice: MentionAddMembershipNotice | null = null;
+
+  await beforeMentionActionTransactionForTest?.();
   const deliveredAt = new Date();
   const cutoff = new Date(Date.now() - PENDING_MENTION_TTL_MS);
-  const dedupedResolutionIds = await db.transaction(async (tx) => {
-    if (action === "add") {
-      // The users rows first (lockJointUsersFirst): the person added (their
-      // channel row, a joint's membership and admission name them) and the
-      // person adding (admitted_by), before the channel row: taken only by
-      // those rows' FK checks, after the channel, server and member rows, one
-      // closes a cycle with that person's account deletion (users row FOR
-      // UPDATE, then the servers they own). The adder retired or being
-      // deleted: as one without the authority to add.
-      const usersFirst = await lockJointUsersFirst(tx, {
-        actorUserId: actorType === "user" ? actorId : null,
-        userIds: row.targetType === "agent" ? [] : [row.targetId],
-      }).then(() => true, (err: unknown) => {
-        if (err instanceof JointActorUnavailableError) return false;
-        throw err;
-      });
-      if (!usersFirst) return null;
-      const membershipChannelId = isSubConversationRow(row) ? threadAddParentChannelId! : row.channelId;
-      const [lockedChannel] = await tx
-        .select({ id: channels.id, type: channels.type, archivedAt: channels.archivedAt, deletedAt: channels.deletedAt })
-        .from(channels)
-        .where(and(eq(channels.id, membershipChannelId), eq(channels.serverId, serverId)))
-        .for("update")
-        .limit(1);
-      if (lockedChannel?.type === "joint") await lockComputedJointActor({ serverId, channelId: membershipChannelId,
-        actorType, actorId, humanSubjectIds: row.targetType === "agent" ? [] : [row.targetId],
-      },tx);
-      const context = lockedChannel
-        ? await resolveChannelActorContext(serverId, membershipChannelId, actorType, actorId, tx)
-        : null;
-      if (
-        !lockedChannel
-        || lockedChannel.archivedAt
-        || lockedChannel.deletedAt
-        || !context
-        || !channelActorHasCapability(context, "addChannelMembers")
-      ) {
-        return null;
+  type MentionActionTransactionOutcome = string[] | null | "no_read_access" | "target_unavailable" | "add_not_allowed_for_surface";
+  let dedupedResolutionIds: MentionActionTransactionOutcome;
+  try {
+    dedupedResolutionIds = await db.transaction(async (tx): Promise<MentionActionTransactionOutcome> => {
+      if (action === "notify" && row.targetType === "user") {
+        // The read check above ran before this transaction: a PATCH making the
+        // channel private (updateChannel: the channel row FOR UPDATE, then
+        // retireOutsiderMentionAdmissions) could commit in between, and this
+        // notify would set notified_at after the retire, re-admitting the
+        // mention for someone outside the channel (#wg-rbac:#111, Tenny
+        // 1fcbd1f0). Lock the channel whose visibility governs the mention (a
+        // thread's or task's parent) FOR SHARE, after the person's users row
+        // (lockJointUsersFirst, the order every channel write here keeps), and
+        // check read access again under it.
+        const usersFirst = await lockJointUsersFirst(tx, { actorUserId: null, userIds: [row.targetId] }).then(() => true, (err: unknown) => {
+          if (err instanceof JointActorUnavailableError) return false;
+          throw err;
+        });
+        if (!usersFirst) return "no_read_access";
+        const visibilityChannelId = await mentionVisibilityChannelId(row, tx);
+        if (!visibilityChannelId) return "no_read_access";
+        await tx.select({ id: channels.id }).from(channels).where(eq(channels.id, visibilityChannelId)).for("share").limit(1);
+        if (!await channelService.canUserAccessChannel(row.channelId, row.targetId, asServerId(row.serverId), { executor: tx })) {
+          return "no_read_access";
+        }
       }
-      // Match the member-management routes: the existing channel lock must
-      // precede source member and J locks. Ordinary/agent adds keep their old
-      // behavior and take no new joint-source admission locks.
-      let mirrorHumans: Awaited<ReturnType<typeof prepareJointHumanMembershipMirror>> | null = null;
-      if (row.targetType !== "agent" && lockedChannel.type === "joint") {
-        await lockJointHumanAdmissionSource(tx, serverId, [row.targetId]);
-        mirrorHumans = await prepareJointHumanMembershipMirror(tx, { channelIds: [membershipChannelId] }, "join");
-      }
-      // As addHuman: a current joint member is in the channel already
-      // (through any server), so nothing is written for the channel: no CH
-      // row, read position or source. A thread/task
-      // mention still follows that conversation below.
-      const jointMember = mirrorHumans?.coversChannel(membershipChannelId)
-        ? (await tx.execute<{ member: boolean }>(sql`SELECT EXISTS (
-            SELECT 1 FROM joint_channel_members m JOIN joint_channel_servers p ON p.joint_channel_id=m.joint_channel_id
-            WHERE p.local_channel_id=${membershipChannelId}::uuid AND m.user_id=${row.targetId}::uuid
-          ) AS member`)).rows[0]?.member === true
-        : false;
-      if (jointMember) mirrorHumans = null;
-      const joinedChannel = jointMember ? [] : row.targetType === "agent"
-        ? await tx
-          .insert(channelAgents)
-          .values({ channelId: membershipChannelId, agentId: row.targetId })
-          .onConflictDoNothing()
-          .returning({ channelId: channelAgents.channelId })
-        : await tx
-          .insert(channelHumans)
-          .values({ channelId: membershipChannelId, userId: row.targetId })
-          .onConflictDoNothing()
-          .returning({ channelId: channelHumans.channelId });
-      const principalKind = row.targetType === "agent" ? "agent" : "human";
-      if (joinedChannel.length > 0) {
-        // The mention that brought them in stays unread; a thread mention joins the parent
-        // channel at its latest message and the thread itself just before the mention.
-        await channelService.startReadPositionAtJoin(
-          tx,
-          principalKind,
-          row.targetId,
-          membershipChannelId,
-          isSubConversationRow(row) ? undefined : row.messageSeq - 1,
-        );
-      }
-      // The person who acted admitted them; an agent is no person (admitted_by stays empty).
-      if (mirrorHumans) await mirrorHumans.apply([row.targetId], actorType === "user" ? { actorUserId: actorId } : {});
-      if (row.channelType === "task") {
-        // Task v2: joins the parent channel (above) and follows the task
-        // conversation just before the mention, like a thread.
-        await channelService.startReadPositionAtJoin(tx, principalKind, row.targetId, row.channelId, row.messageSeq - 1);
-        await tx
-          .insert(threadFollows)
-          .values({
-            threadChannelId: row.channelId,
-            followerType: row.targetType,
-            followerId: row.targetId,
-            parentMessageId: null,
-            parentTaskId: row.taskId!,
-            reason: "mentioned",
-          })
-          .onConflictDoUpdate({
-            target: [threadFollows.threadChannelId, threadFollows.followerType, threadFollows.followerId],
-            set: {
+      if (action === "add") {
+        // The users rows first (lockJointUsersFirst): the person added (their
+        // channel row, a joint's membership and admission name them) and the
+        // person adding (admitted_by), before the channel row: taken only by
+        // those rows' FK checks, after the channel, server and member rows, one
+        // closes a cycle with that person's account deletion (users row FOR
+        // UPDATE, then the servers they own). The adder retired or being
+        // deleted: as one without the authority to add.
+        const usersFirst = await lockJointUsersFirst(tx, {
+          actorUserId: actorType === "user" ? actorId : null,
+          userIds: row.targetType === "agent" ? [] : [row.targetId],
+        }).then(() => true, (err: unknown) => {
+          if (err instanceof JointActorUnavailableError) return false;
+          throw err;
+        });
+        if (!usersFirst) return null;
+        const membershipChannelId = isSubConversationRow(row) ? threadAddParentChannelId! : row.channelId;
+        // The notice's message write takes the channel-conversion writer lock;
+        // take it here, after the users rows and before the channel row, the
+        // order the conversion switch takes them in (users, conversion lock,
+        // channel), as the Add members route does (addMemberWithMembershipSystemMessage).
+        if (membershipNoticeEnabled) await assertChannelWritableInTransaction(tx, membershipChannelId);
+        const [lockedChannel] = await tx
+          .select({ id: channels.id, type: channels.type, archivedAt: channels.archivedAt, deletedAt: channels.deletedAt })
+          .from(channels)
+          .where(and(eq(channels.id, membershipChannelId), eq(channels.serverId, serverId)))
+          .for("update")
+          .limit(1);
+        if (lockedChannel?.type === "joint") await lockComputedJointActor({ serverId, channelId: membershipChannelId,
+          actorType, actorId, humanSubjectIds: row.targetType === "agent" ? [] : [row.targetId],
+        },tx);
+        const context = lockedChannel
+          ? await resolveChannelActorContext(serverId, membershipChannelId, actorType, actorId, tx)
+          : null;
+        if (
+          !lockedChannel
+          || lockedChannel.archivedAt
+          || lockedChannel.deletedAt
+          || !context
+          || !channelActorHasCapability(context, "addChannelMembers")
+        ) {
+          return null;
+        }
+        // Match the member-management routes: the existing channel lock must
+        // precede source member and J locks. Ordinary/agent adds keep their old
+        // behavior and take no new joint-source admission locks.
+        let mirrorHumans: Awaited<ReturnType<typeof prepareJointHumanMembershipMirror>> | null = null;
+        if (row.targetType !== "agent" && lockedChannel.type === "joint") {
+          await lockJointHumanAdmissionSource(tx, serverId, [row.targetId]);
+          mirrorHumans = await prepareJointHumanMembershipMirror(tx, { channelIds: [membershipChannelId] }, "join");
+        }
+        // The target, re-read under those locks (as addHuman): removed from
+        // the server, deleted, or made a Guest since the checks above.
+        const targetRefusal = await mentionAddTargetRefusalInTransaction(row, tx);
+        if (targetRefusal) return targetRefusal;
+        // As addHuman: a current joint member is in the channel already
+        // (through any server), so nothing is written for the channel: no CH
+        // row, read position or source. A thread/task
+        // mention still follows that conversation below.
+        const jointMember = mirrorHumans?.coversChannel(membershipChannelId)
+          ? (await tx.execute<{ member: boolean }>(sql`SELECT EXISTS (
+              SELECT 1 FROM joint_channel_members m JOIN joint_channel_servers p ON p.joint_channel_id=m.joint_channel_id
+              WHERE p.local_channel_id=${membershipChannelId}::uuid AND m.user_id=${row.targetId}::uuid
+            ) AS member`)).rows[0]?.member === true
+          : false;
+        if (jointMember) mirrorHumans = null;
+        const joinedChannel = jointMember ? [] : row.targetType === "agent"
+          ? await tx
+            .insert(channelAgents)
+            .values({ channelId: membershipChannelId, agentId: row.targetId })
+            .onConflictDoNothing()
+            .returning({ channelId: channelAgents.channelId })
+          : await tx
+            .insert(channelHumans)
+            .values({ channelId: membershipChannelId, userId: row.targetId })
+            .onConflictDoNothing()
+            .returning({ channelId: channelHumans.channelId });
+        const principalKind = row.targetType === "agent" ? "agent" : "human";
+        if (joinedChannel.length > 0) {
+          // The mention that brought them in stays unread; a thread mention joins the parent
+          // channel at its latest message and the thread itself just before the mention.
+          await channelService.startReadPositionAtJoin(
+            tx,
+            principalKind,
+            row.targetId,
+            membershipChannelId,
+            isSubConversationRow(row) ? undefined : row.messageSeq - 1,
+          );
+        }
+        // The person who acted admitted them; an agent is no person (admitted_by stays empty).
+        if (mirrorHumans) await mirrorHumans.apply([row.targetId], actorType === "user" ? { actorUserId: actorId } : {});
+        // The notice, after the membership mirror as the Add members route
+        // writes them (a joint channel's in canonical storage,
+        // writeMentionAddMembershipNotice). Not for a joint channel's thread
+        // or task (Add from a mention covers a joint copy itself).
+        if (
+          joinedChannel.length > 0
+          && membershipNoticeEnabled
+          && actorType === "user"
+          && !(lockedChannel.type === "joint" && isSubConversationRow(row))
+        ) {
+          membershipNotice = await writeMentionAddMembershipNotice(tx, row, membershipChannelId, actorId, membershipNoticeCountsUnread);
+        }
+        if (row.channelType === "task") {
+          // Task v2: joins the parent channel (above) and follows the task
+          // conversation just before the mention, like a thread.
+          await channelService.startReadPositionAtJoin(tx, principalKind, row.targetId, row.channelId, row.messageSeq - 1);
+          await tx
+            .insert(threadFollows)
+            .values({
+              threadChannelId: row.channelId,
+              followerType: row.targetType,
+              followerId: row.targetId,
+              parentMessageId: null,
               parentTaskId: row.taskId!,
               reason: "mentioned",
-              doneAt: null,
-              unfollowedAt: null,
-              notificationLevel: refollowNotificationLevelSql,
-              createdAt: deliveredAt,
-            },
-          });
-      } else if (row.channelType === "thread") {
-        await channelService.startReadPositionAtJoin(tx, principalKind, row.targetId, row.channelId, row.messageSeq - 1);
-        await tx
-          .insert(threadFollows)
-          .values({
-            threadChannelId: row.channelId,
-            followerType: row.targetType,
-            followerId: row.targetId,
-            parentMessageId: threadAddParentMessageId!,
-            reason: "mentioned",
-          })
-          .onConflictDoUpdate({
-            target: [threadFollows.threadChannelId, threadFollows.followerType, threadFollows.followerId],
-            set: {
+            })
+            .onConflictDoUpdate({
+              target: [threadFollows.threadChannelId, threadFollows.followerType, threadFollows.followerId],
+              set: {
+                parentTaskId: row.taskId!,
+                reason: "mentioned",
+                doneAt: null,
+                unfollowedAt: null,
+                notificationLevel: refollowNotificationLevelSql,
+                createdAt: deliveredAt,
+              },
+            });
+        } else if (row.channelType === "thread") {
+          await channelService.startReadPositionAtJoin(tx, principalKind, row.targetId, row.channelId, row.messageSeq - 1);
+          await tx
+            .insert(threadFollows)
+            .values({
+              threadChannelId: row.channelId,
+              followerType: row.targetType,
+              followerId: row.targetId,
               parentMessageId: threadAddParentMessageId!,
               reason: "mentioned",
-              doneAt: null,
-              unfollowedAt: null,
-              notificationLevel: refollowNotificationLevelSql,
-              createdAt: deliveredAt,
-            },
-          });
+            })
+            .onConflictDoUpdate({
+              target: [threadFollows.threadChannelId, threadFollows.followerType, threadFollows.followerId],
+              set: {
+                parentMessageId: threadAddParentMessageId!,
+                reason: "mentioned",
+                doneAt: null,
+                unfollowedAt: null,
+                notificationLevel: refollowNotificationLevelSql,
+                createdAt: deliveredAt,
+              },
+            });
+        }
       }
-    }
 
-    const duplicates = await tx
-      .select({ id: messageMentions.id })
-      .from(messageMentions)
-      .innerJoin(messages, eq(messages.id, messageMentions.messageId))
-      .where(and(
-        eq(messageMentions.serverId, serverId),
-        eq(messageMentions.source, "send_path"),
-        eq(messageMentions.notifiableAtSend, false),
-        action === "add"
-          ? or(isNull(messageMentions.notifiedAt), eq(messageMentions.notifiedAction, "notify_only"))
-          : isNull(messageMentions.notifiedAt),
-        gt(messageMentions.createdAt, cutoff),
-        eq(messageMentions.channelId, row.channelId),
-        eq(messageMentions.targetType, row.targetType),
-        eq(messageMentions.targetId, row.targetId),
-        eq(messages.senderType, actorType),
-        eq(messages.senderId, actorId),
-      ));
-    const ids = duplicates.map((duplicate) => duplicate.id);
-    if (ids.length === 0) {
-      await recordQueuedMentionActionFacts([row.id], tx);
-      return [row.id];
+      const duplicates = await tx
+        .select({ id: messageMentions.id })
+        .from(messageMentions)
+        .innerJoin(messages, eq(messages.id, messageMentions.messageId))
+        .where(and(
+          eq(messageMentions.serverId, serverId),
+          eq(messageMentions.source, "send_path"),
+          eq(messageMentions.notifiableAtSend, false),
+          action === "add"
+            ? or(isNull(messageMentions.notifiedAt), eq(messageMentions.notifiedAction, "notify_only"))
+            : isNull(messageMentions.notifiedAt),
+          gt(messageMentions.createdAt, cutoff),
+          eq(messageMentions.channelId, row.channelId),
+          eq(messageMentions.targetType, row.targetType),
+          eq(messageMentions.targetId, row.targetId),
+          eq(messages.senderType, actorType),
+          eq(messages.senderId, actorId),
+        ));
+      const ids = duplicates.map((duplicate) => duplicate.id);
+      if (ids.length === 0) {
+        await recordQueuedMentionActionFacts([row.id], tx);
+        return [row.id];
+      }
+      await tx
+        .update(messageMentions)
+        .set({
+          notifiedAt: deliveredAt,
+          notifiedByType: actorType,
+          notifiedById: actorId,
+          notifiedAction: action === "notify" ? "notify_only" : "add",
+        })
+        .where(inArray(messageMentions.id, ids));
+      await recordQueuedMentionActionFacts(ids, tx);
+      return ids;
+    });
+  } catch (error) {
+    // A channel switching to joint refuses the write: this row only, the
+    // others of the request go on (a retry after the switch takes its path).
+    if (error instanceof ChannelConversionInProgressError) {
+      return { ...base, status: "stale", reason: "channel_conversion_in_progress" };
     }
-    await tx
-      .update(messageMentions)
-      .set({
-        notifiedAt: deliveredAt,
-        notifiedByType: actorType,
-        notifiedById: actorId,
-        notifiedAction: action === "notify" ? "notify_only" : "add",
-      })
-      .where(inArray(messageMentions.id, ids));
-    await recordQueuedMentionActionFacts(ids, tx);
-    return ids;
-  });
+    throw error;
+  }
 
+  if (dedupedResolutionIds === "no_read_access") {
+    return { ...base, status: "no_permission", reason: "target_lacks_read_access" };
+  }
+  if (dedupedResolutionIds === "target_unavailable") {
+    return { ...base, status: "stale", reason: "target_unavailable" };
+  }
+  if (dedupedResolutionIds === "add_not_allowed_for_surface") {
+    return { ...base, status: "no_permission", reason: "add_not_allowed_for_surface" };
+  }
   if (!dedupedResolutionIds) {
     return { ...base, status: "no_permission", reason: "add_requires_member_management_authority" };
   }
+  if (membershipNotice) options.onMembershipNotice?.(membershipNotice);
 
   return {
     ...base,
     status: action === "notify" ? "queued" : "delivered",
     dedupedResolutionIds,
+  };
+}
+
+/** The membership notice of an add from a mention, written in the add's transaction (writeMembershipAddedNotice). */
+async function writeMentionAddMembershipNotice(
+  tx: DatabaseExecutor,
+  row: MentionActionRow,
+  membershipChannelId: string,
+  actorUserId: string,
+  countsUnread: boolean,
+): Promise<MentionAddMembershipNotice | null> {
+  const [channel] = await tx.select().from(channels).where(eq(channels.id, membershipChannelId)).limit(1);
+  const [target] = row.targetType === "agent"
+    ? await tx.select({ name: agentsTable.name }).from(agentsTable).where(eq(agentsTable.id, row.targetId)).limit(1)
+    : await tx.select({ name: users.name }).from(users).where(eq(users.id, row.targetId)).limit(1);
+  if (!channel || !target) return null;
+  // A joint channel's notice lives in its canonical storage and its facts fan
+  // out to every server's copy, as addMemberWithMembershipSystemMessage
+  // writes it (the add itself stays on this server's copy).
+  let storageChannel = channel;
+  let jointProjections: Awaited<ReturnType<typeof channelService.getActiveJointChannelProjectionsByLocalChannel>> | undefined;
+  if (channel.type === "joint") {
+    jointProjections = await channelService.getActiveJointChannelProjectionsByLocalChannel(channel.id, tx);
+    const canonicalChannelIds = new Set(jointProjections.map((projection) => projection.canonicalChannelId));
+    if (canonicalChannelIds.size !== 1) throw new Error("Active joint projection requires one canonical storage channel");
+    const [canonicalChannel] = await tx.select().from(channels).where(eq(channels.id, [...canonicalChannelIds][0]!)).limit(1);
+    if (!canonicalChannel || canonicalChannel.type !== "channel") {
+      throw new Error("Active joint projection canonical storage channel is unavailable");
+    }
+    storageChannel = canonicalChannel;
+  }
+  const memberType = row.targetType === "agent" ? "agent" : "human";
+  const message = await writeMembershipAddedNotice(tx, {
+    storageChannel,
+    jointProjections,
+    memberId: row.targetId,
+    memberName: target.name,
+    memberType,
+    causalActor: { type: "user", id: actorUserId },
+    countsUnread,
+  });
+  return {
+    channelId: membershipChannelId,
+    jointLocalChannelIds: jointProjections?.map((projection) => projection.localChannelId),
+    target: { type: memberType, id: row.targetId, name: target.name },
+    actorUserId,
+    message,
   };
 }
 

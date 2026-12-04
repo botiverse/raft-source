@@ -20,6 +20,7 @@ import type { EllipsisState } from "@botiverse/raft-ui/wip";
 
 import { usePhoneHistoryEntry } from "../../apps/artifacts";
 import { useMediaQuery } from "../../hooks/effectPrimitives";
+import type { MessageId } from "../../i18n/messages";
 import type { Channel } from "../../store/channelStore";
 import ChannelSideCard from "../task/ChannelSideCard";
 import { SideSectionPortal, useSideSections } from "../task/ChannelSideArea";
@@ -27,6 +28,8 @@ import { channelDetailsExternal } from "./channelDetails";
 import { PHONE_MEDIA_QUERY } from "../ui/NarrowDialog";
 import { useHostTitleBar } from "../topbar/overlayTitleBar";
 import { ChannelIcon } from "./channelKindIcon";
+import { useObjectWindow } from "../../features/objectWindows/objectWindowContext";
+import { useOwnerDocument } from "../../utils/ownerDocument";
 
 /**
  * The phone page over the whole window: raft-ui's DialogContent with its centred card undone (tailwind-merge drops
@@ -64,11 +67,14 @@ function DetailsBody({ children }: { children: ReactNode }) {
 export function ChannelDetailsSurface({
   open,
   onClose,
+  closeLabelId = "message.chatPanel.overflow.close",
   page,
   returnFocus,
   children,
 }: {
   open: boolean;
+  /** The Close (×)'s name: a DM's and a Lounge's details are not a channel's (ChannelOverflowMenu). */
+  closeLabelId?: MessageId;
   /** Close (×), Back on a phone: the caller's guarded close (the unsaved-changes prompt); false when it asked instead. */
   onClose: () => boolean | void;
   /** Where focus goes after Escape closes the column, when what opened it is gone (the header's gear). */
@@ -77,11 +83,15 @@ export function ChannelDetailsSurface({
   children: ReactNode;
 }) {
   const { formatMessage } = useIntl();
-  const phone = useMediaQuery(PHONE_MEDIA_QUERY);
+  const isObjectWindow = useObjectWindow() !== null;
+  const ownerDocument = useOwnerDocument();
+  const phoneMedia = useMediaQuery(PHONE_MEDIA_QUERY);
+  const phone = !isObjectWindow && phoneMedia;
   // MainLayout's row mounts its side area with the app shell. Read from its store, not the DOM once at first render:
   // a window opened straight onto a channel renders this before the area in the same commit, and the details then
   // stood alone over the conversation for the whole session (under the desktop's title bar, a band above their head).
-  const inRow = useSideSections((s) => s.mounted);
+  const sideAreaMounted = useSideSections((s) => s.mounted);
+  const inRow = !isObjectWindow && sideAreaMounted;
   const belowTitleBar = useHostTitleBar();
   const title = formatMessage({ id: "channel.details.title" });
   if (!open) return null;
@@ -89,7 +99,7 @@ export function ChannelDetailsSurface({
   const column = (
     <ChannelSideCard
       title={title}
-      closeLabelId="message.chatPanel.overflow.close"
+      closeLabelId={closeLabelId}
       onClose={onClose}
       // Escape closes the column while focus is in it (raft-design panel.md); the phone's page is a dialog, closed by its own.
       closeOnEscape
@@ -105,14 +115,15 @@ export function ChannelDetailsSurface({
     </ChannelSideCard>
   );
   // In the row (MainLayout's side area places it, mounted with the app shell before any channel). Where no side area
-  // is mounted (a conversation rendered without the shell, as the ChatPanel behavior tests do) the column stands at
-  // the window's right edge instead, under a host title bar, still with no scrim.
+  // is mounted (a conversation rendered without the shell, as the ChatPanel behavior tests do) or inside a Chat object
+  // window, the column stands at the window's right edge in its own document instead, under its title/frame bar.
   if (inRow) return <SideSectionPortal section="details" title={title}>{column}</SideSectionPortal>;
+  const topOffset = isObjectWindow ? "top-[36px]" : belowTitleBar ? "top-12" : "top-0";
   return createPortal(
-    <div className={`fixed bottom-0 right-0 z-cover flex w-[400px] max-w-full border-l border-line-seam bg-layer-canvas ${belowTitleBar ? "top-12" : "top-0"}`} data-testid="channel-details-standalone">
+    <div className={`fixed bottom-0 right-0 z-cover flex w-[400px] max-w-full border-l border-line-seam bg-layer-canvas ${topOffset}`} data-testid="channel-details-standalone">
       {column}
     </div>,
-    document.body,
+    ownerDocument.body,
   );
 }
 

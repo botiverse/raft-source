@@ -8,6 +8,7 @@ import {
   EmptyStateIcon,
   EmptyStateTitle,
 } from "@botiverse/raft-ui";
+import type { HelperText } from "@botiverse/raft-ui";
 
 /**
  * Canonical empty-state primitive — used everywhere a surface needs to say
@@ -48,7 +49,8 @@ const TITLE_HEADING_RENDER = {
 export interface EmptyStateProps extends Omit<HTMLAttributes<HTMLDivElement>, "title"> {
   icon: ReactNode;
   title: ReactNode;
-  description?: ReactNode;
+  /** A `helperText(…)` that names its reason; most empty states need none. */
+  description?: HelperText;
   action?: ReactNode;
   /** The title's heading level when the empty state is the area's only
    *  content (Raft DS › EmptyState: then its title is a heading). */

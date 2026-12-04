@@ -1,6 +1,13 @@
+import { isRailBrowserOwner } from "@botiverse/raft-shared";
 import type { DesktopWebPreviewTabsBridge } from "@botiverse/raft-shared";
 
+import { trackWebPreviewOpened } from "../../analytics/webPreview";
+import { useServerStore } from "../../store/serverStore";
+import { readWebLinkOpenPreference } from "../../store/webLinkOpenPreference";
 import { browserOf, browserTabsListInShell, useBrowserTabsStore } from "./browserTabsStore";
+import { installedAppFor } from "./installedApps";
+import { handleRailBrowserRequest } from "./railAppTabs";
+import { openWebPreviewInNewTab } from "./webPreviewStore";
 
 /**
  * Keeps the shell's native views (raftDesktop.webPreview.tabs, one per tab)
@@ -52,6 +59,7 @@ let bridge: DesktopWebPreviewTabsBridge | null = null;
 let unsubscribeState: (() => void) | null = null;
 let unsubscribeRequest: (() => void) | null = null;
 let unsubscribeStore: (() => void) | null = null;
+let unsubscribeServer: (() => void) | null = null;
 let unsubscribeFound: (() => void) | null = null;
 /** The search the shell was last asked for: whose, its tab, its text, the list's `step` it was at, and whether its page was loading then. */
 let searching: { owner: string; tabId: string; text: string; step: number; loading: boolean } | null = null;
@@ -68,9 +76,14 @@ let shown: string | null = null;
 /** What a shell that keeps the list was last told (`present`): the owner and whether its panel is on screen. */
 let presented: string | null = null;
 
-/** What this web shows of the pages the shell keeps (`present`'s options): a speaker on a tab, the row's mark. */
-function presentOptions(tabs: DesktopWebPreviewTabsBridge): { backgroundMedia: boolean; inUseMarks: boolean } {
-  return { backgroundMedia: tabs.setMuted !== undefined, inUseMarks: tabs.list?.onInUse !== undefined && tabs.list.setMarkable !== undefined };
+/** What this web shows of the pages the shell keeps (`present`'s options): a speaker on a tab, the row's mark, and the current Server. */
+function presentOptions(tabs: DesktopWebPreviewTabsBridge): { backgroundMedia: boolean; inUseMarks: boolean; serverId?: string | null } {
+  const serverId = useServerStore.getState().current?.id ?? null;
+  return {
+    backgroundMedia: tabs.setMuted !== undefined,
+    inUseMarks: tabs.list?.onInUse !== undefined && tabs.list.setMarkable !== undefined,
+    ...(serverId !== null ? { serverId } : null),
+  };
 }
 
 /** The attached conversation with a browser; of several (two channel panels), the one in front last. */
@@ -125,7 +138,8 @@ function reconcileViews(): void {
   const wanted = mirroring || presented === null ? wantedOwner() : null;
   if (bridge.list && (mirroring || presented !== null)) {
     owner = wanted;
-    const next = `${showing === wanted}:${wanted ?? ""}`;
+    const serverId = useServerStore.getState().current?.id ?? null;
+    const next = `${showing === wanted}:${wanted ?? ""}:${serverId ?? ""}`;
     if (wanted === null ? presented === null : next === presented) return;
     presented = wanted === null ? null : next;
     // This web shows the speaker on a tab where the shell can mute one: a tab behind plays on, heard (#299); and the
@@ -162,6 +176,28 @@ function reconcileViews(): void {
   }
 }
 
+/**
+ * A link out of a Raft App's tab (the shell's `open-tab` with `outsideApp`; DS navigation.md, "Keep a place to what it
+ * is"): never in the App's tab, which keeps the App's page. A link to an installed App opens as that App's tab, as
+ * from every other entry; another site as How web links open says: the system browser where it says so, else a tab
+ * of its own beside the conversation, after the App's (behind it for a background open; also before the question
+ * was answered: a page's link is in the built-in browser already), and the system browser where no tab has room.
+ */
+export function openOutsideApp(conversationId: string, url: string, background: boolean, afterTabId: string | undefined): void {
+  const store = useBrowserTabsStore.getState();
+  const app = installedAppFor(url);
+  if (app && browserTabsListInShell()) {
+    store.openUrl(conversationId, url, { app });
+    trackWebPreviewOpened("page_link", "beside");
+    return;
+  }
+  if (readWebLinkOpenPreference() !== "browser" && store.openUrlInTab(conversationId, url, { background, afterTabId })) {
+    trackWebPreviewOpened("page_link", background ? "background" : "beside");
+    return;
+  }
+  openWebPreviewInNewTab(url);
+}
+
 function connect(next: DesktopWebPreviewTabsBridge): void {
   if (bridge === next) return;
   disconnect();
@@ -178,6 +214,11 @@ function connect(next: DesktopWebPreviewTabsBridge): void {
   // that asked. At the cap a tab in front takes the tab that asked instead (as a page opened beside does).
   unsubscribeRequest = next.onRequest?.((request) => {
     if (owner === null || !request) return;
+    // An App in the main area: its page alone, no strip (railAppTabs).
+    if (isRailBrowserOwner(owner)) {
+      handleRailBrowserRequest(owner, request);
+      return;
+    }
     const store = useBrowserTabsStore.getState();
     // A browser key pressed in a tab's page: the shell decided which command it is, the tab list carries it out.
     if (request.type === "command" && typeof request.tabId === "string") {
@@ -186,10 +227,18 @@ function connect(next: DesktopWebPreviewTabsBridge): void {
     }
     if (request.type !== "open-tab" || typeof request.url !== "string") return;
     const opener = typeof request.openerTabId === "string" ? request.openerTabId : undefined;
-    if (store.openUrlInTab(owner, request.url, { background: request.background === true, afterTabId: opener })) return;
+    if (request.outsideApp === true) {
+      openOutsideApp(owner, request.url, request.background === true, opener);
+      return;
+    }
+    if (store.openUrlInTab(owner, request.url, { background: request.background === true, afterTabId: opener })) {
+      trackWebPreviewOpened("page_link", request.background === true ? "background" : "beside");
+      return;
+    }
     if (request.background !== true && opener) store.navigate(owner, opener, request.url);
   }) ?? null;
   unsubscribeStore = useBrowserTabsStore.subscribe(reconcile);
+  unsubscribeServer = useServerStore.subscribe(reconcile);
 }
 
 function disconnect(): void {
@@ -200,6 +249,7 @@ function disconnect(): void {
   unsubscribeState?.();
   unsubscribeRequest?.();
   unsubscribeStore?.();
+  unsubscribeServer?.();
   unsubscribeFound?.();
   unsubscribeFound = null;
   // No marks left in a page whose find field is gone.
@@ -208,6 +258,7 @@ function disconnect(): void {
   unsubscribeState = null;
   unsubscribeRequest = null;
   unsubscribeStore = null;
+  unsubscribeServer = null;
   bridge = null;
   owner = null;
   shown = null;
@@ -257,4 +308,78 @@ export function setBrowserShowing(conversationId: string, on: boolean): void {
   else if (showing === conversationId) showing = null;
   else return;
   reconcile();
+}
+
+/**
+ * Whose browser's page the window shows now (its owner: a conversation, or the rail for an App in the main area), or
+ * null: none is presented, or its panel is not on screen. A page that asks something of the window (a sign-in) can
+ * only be one that shows (apps/desktop webPreviewRaftSignIn.ts), so this is whose page asked.
+ */
+export function shownBrowserOwner(): string | null {
+  return owner !== null && showing === owner ? owner : null;
+}
+
+/** How long the page in front may take to start loading what it was sent (the shell's list says) before it isn't waited for. */
+export const SHOWN_PAGE_START_MS = 2_000;
+/** How long a page that stopped loading stays so to count as loaded: a page that sends itself on by script starts again. */
+export const SHOWN_PAGE_SETTLE_MS = 300;
+/** The longest wait, however the page loads. */
+export const SHOWN_PAGE_MAX_MS = 8_000;
+
+/**
+ * Calls `done` once the page in front of the browser the window shows has loaded what it was just sent (a sign-in's
+ * answer): it started loading within SHOWN_PAGE_START_MS and then stopped for SHOWN_PAGE_SETTLE_MS; else, at the
+ * latest, after SHOWN_PAGE_MAX_MS. At once where no page shows, and as soon as that page goes (another tab, another
+ * browser, closed). Returns the cancel.
+ *
+ * Why: a toast over the page hides its native view for the toast's whole life, showing the still taken as the toast
+ * came (the overlay rule, useNativeViewPlaceholder). Taken while the page was still on its way, that still is a blank
+ * page: an App in the main area, whose page every toast covers, stayed white for the toast's five seconds after a
+ * sign-in that needed no sheet, while its page had loaded under the still.
+ */
+export function afterShownPageLoads(done: () => void): () => void {
+  const who = shownBrowserOwner();
+  const tabId = who !== null ? browserOf(useBrowserTabsStore.getState(), who)?.activeId : undefined;
+  if (who === null || tabId === undefined) {
+    done();
+    return () => {};
+  }
+  let started = false;
+  let over = false;
+  let settle: ReturnType<typeof setTimeout> | undefined;
+  const stop = () => {
+    over = true;
+    clearTimeout(settle);
+    clearTimeout(start);
+    clearTimeout(cap);
+    unsubscribe();
+  };
+  const finish = () => {
+    if (over) return;
+    stop();
+    done();
+  };
+  const check = () => {
+    if (over) return;
+    const browser = shownBrowserOwner() === who ? browserOf(useBrowserTabsStore.getState(), who) : undefined;
+    const tab = browser?.activeId === tabId ? browser.tabs.find((each) => each.id === tabId) : undefined;
+    if (!tab) {
+      finish();
+      return;
+    }
+    if (tab.loading) {
+      started = true;
+      clearTimeout(settle);
+      settle = undefined;
+    } else if (started && settle === undefined) {
+      settle = setTimeout(finish, SHOWN_PAGE_SETTLE_MS);
+    }
+  };
+  const unsubscribe = useBrowserTabsStore.subscribe(check);
+  const start = setTimeout(() => {
+    if (!started) finish();
+  }, SHOWN_PAGE_START_MS);
+  const cap = setTimeout(finish, SHOWN_PAGE_MAX_MS);
+  check();
+  return stop;
 }

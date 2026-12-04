@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Agent } from "../../store/agentStore";
 import type { User } from "../../store/authStore";
 import type { ServerMember } from "../../store/serverStore";
@@ -9,8 +9,6 @@ import { selectChannelTaskBucket, useTaskStore } from "../../store/taskStore";
 import type { Task, useTaskMetadataForMessage } from "../../store/taskStore";
 import { resolveThreadHostTask } from "../../components/layout/threadHostTask";
 import api from "../../api/client";
-import { TASK_V2_CONVERSATIONS_FLAG_KEY, useServerFeatureFlag } from "../../store/serverFeatureFlags";
-import { isTaskV2Task } from "../../utils/taskConversation";
 import { buildThreadParentContextRequest } from "../../components/message/messageContextRequest";
 import { resolveMessageSenderMember } from "../../utils/messageSenderMember";
 import { mergeParentTaskMetadata } from "../../utils/taskMetadata";
@@ -226,6 +224,7 @@ export function useThreadParent({
             return;
           }
           const status = (error as { response?: { status?: number } } | null)?.response?.status;
+          // refusal-ok: status only: 403/404 the parent is not this reader's (one neutral answer).
           if (status === 403 || status === 404) setParentUnavailableFor(parentMessageId);
         });
     }
@@ -251,16 +250,12 @@ export function useThreadParent({
   const parentChannelTaskBucket = useTaskStore((s) => selectChannelTaskBucket(s, parentChannelId));
   // Task v2: the tasks that hang under the parent message, shown under it here
   // as in the channel, so people discussing the request see what it became.
-  const taskV2 = useServerFeatureFlag(TASK_V2_CONVERSATIONS_FLAG_KEY).enabled;
-  // With the flag off the list shows only where a task made the v2 way hangs
-  // (it keeps working the v2 way); a parent that is only a pre-v2 task's host
-  // keeps its single chip, as before task v2.
   const parentSourceTasks = useMemo(() => {
     if (!parentMessageId) return EMPTY_PARENT_SOURCE_TASKS;
     const list = parentChannelTaskBucket.filter((t) => t.sourceMessageId === parentMessageId);
-    if (list.length === 0 || (!taskV2 && !list.some(isTaskV2Task))) return EMPTY_PARENT_SOURCE_TASKS;
+    if (list.length === 0) return EMPTY_PARENT_SOURCE_TASKS;
     return list.sort((a, b) => a.taskNumber - b.taskNumber);
-  }, [parentChannelTaskBucket, parentMessageId, taskV2]);
+  }, [parentChannelTaskBucket, parentMessageId]);
   const storeTasks = useTaskStore((s) => s.tasks);
   const storeServerTasks = useTaskStore((s) => s.serverTasks);
   const storeParentTask = useMemo(
@@ -282,13 +277,18 @@ export function useThreadParent({
   // thread header/card stale until refresh.
   // Stryker disable all: React effect wiring for parent-message cache sync. The
   // sync helper behavior is covered by threadPanelParentActionCardSync.behavior.test.ts.
+  const parentLoadedRef = useRef(parentMessage !== null);
+  useEffect(() => {
+    parentLoadedRef.current = parentMessage !== null;
+  }, [parentMessage]);
   useEffect(() => {
     syncThreadParentMessageFromStore(storeParentMessage, setParentMessage);
   }, [storeParentMessage]);
   useEffect(() => {
     if (!parentMessageId) return;
     return subscribeMessageUpdated((msg) => {
-      applyThreadParentMessagePatch(parentMessageId, msg, setParentMessage);
+      const matched = applyThreadParentMessagePatch(parentMessageId, msg, setParentMessage);
+      return matched || (parentLoadedRef.current && msg.id === parentMessageId);
     });
   }, [parentMessageId]);
   // Stryker restore all
@@ -320,7 +320,6 @@ export function useThreadParent({
     displayedParentTask,
     displayedParentThreadSummary,
     parentSourceTasks,
-    taskV2,
   };
 }
 // oxlint-enable react-doctor/no-adjust-state-on-prop-change, react-doctor/no-derived-state, react-doctor/no-event-handler

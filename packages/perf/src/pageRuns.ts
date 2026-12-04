@@ -7,6 +7,8 @@
  */
 
 import { type Cohort, cohortExtra } from "./cohort";
+import type { LoafSummary } from "./loaf";
+import type { SoftNavVitals, VitalsAttributionSummary } from "./vitals";
 
 export interface LoadMetrics {
   arm: "on" | "off";
@@ -26,6 +28,12 @@ export interface LoadMetrics {
   scriptBytes: number;
   /** Server-Timing duration of the first-page messages request, when reported. */
   serverTimingMs?: number | null;
+  /** Long Animation Frame script attribution summary during boot, when supported by the browser. */
+  loaf?: LoafSummary | null;
+  /** web-vitals v6 attribution breakdown (LCP sub-parts/target, CLS shift target, FCP/TTFB/INP). */
+  vitalsAttribution?: VitalsAttributionSummary | null;
+  /** SPA soft navigations reported by web-vitals v6 during the load, if any. */
+  softNavs?: SoftNavVitals[];
 }
 
 export interface PageRunContext {
@@ -105,6 +113,15 @@ export function toPageRunRows(results: Record<"on" | "off", readonly LoadMetrics
           status429_count: r.status429,
           status5xx_count: r.status5xx,
           script_bytes: r.scriptBytes,
+          ...(r.loaf
+            ? {
+                loaf_count: r.loaf.count,
+                loaf_total_ms: r.loaf.totalMs,
+                loaf_blocking_ms: r.loaf.blockingMs,
+                loaf_max_ms: r.loaf.maxMs,
+                loaf_forced_layout_ms: r.loaf.forcedStyleAndLayoutMs,
+              }
+            : {}),
           ...ctx.host,
           ...cohortFields,
         },

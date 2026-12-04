@@ -30,6 +30,18 @@ export interface BackgroundTaskHealthRecord {
   lastEventAtMs: number;
   /** When a kept candidate was last traced. */
   presumedEndedTracedAtMs?: number;
+  /**
+   * Task kind from the runtime (`agent`, `command`, `mcp_task`, `other`).
+   * #oar-raft:#67: remote `mcp_task` work runs on an external MCP server with
+   * no local descendant process, so it is never presumed ended from silence or
+   * local process-tree scans; it runs until its terminal notification arrives.
+   */
+  taskKind?: string;
+}
+
+/** Remote MCP tasks run outside this host's process tree and must not be judged by local silence/descendants. */
+export function isRemoteBackgroundTask(task: Pick<BackgroundTaskHealthRecord, "taskKind">): boolean {
+  return task.taskKind === "mcp_task";
 }
 
 /** Reads the runtime's descendants; null when the tree cannot be read. */
@@ -62,7 +74,7 @@ export function backgroundTaskForSubagentRow(
   return match;
 }
 
-/** The tasks with no event for at least `silentMs`, oldest silence first. */
+/** The tasks with no event for at least `silentMs`, oldest silence first. Remote MCP tasks are excluded. */
 export function silentBackgroundTasks<T extends BackgroundTaskHealthRecord>(
   tasks: ReadonlyMap<string, T>,
   nowMs: number,
@@ -70,6 +82,7 @@ export function silentBackgroundTasks<T extends BackgroundTaskHealthRecord>(
 ): Array<{ taskId: string; task: T; silentMs: number }> {
   const out: Array<{ taskId: string; task: T; silentMs: number }> = [];
   for (const [taskId, task] of tasks) {
+    if (isRemoteBackgroundTask(task)) continue;
     const silent = nowMs - task.lastEventAtMs;
     if (silent >= silentMs) out.push({ taskId, task, silentMs: silent });
   }
@@ -108,10 +121,13 @@ export interface SilentTaskVerdict {
  * counts as alive.
  */
 export function silentTaskVerdict(
-  task: Pick<BackgroundTaskHealthRecord, "startedAtMs">,
+  task: Pick<BackgroundTaskHealthRecord, "startedAtMs" | "taskKind">,
   evidence: DescendantEvidence,
   startSlackMs: number = BACKGROUND_TASK_START_SLACK_MS,
 ): SilentTaskVerdict {
+  if (isRemoteBackgroundTask(task)) {
+    return { remove: false, descendantsAlive: evidence.treeUnreadable ? null : 0, treeUnreadable: evidence.treeUnreadable };
+  }
   if (evidence.treeUnreadable) return { remove: false, descendantsAlive: null, treeUnreadable: true };
   const since = task.startedAtMs - startSlackMs;
   const descendantsAlive = evidence.descendants

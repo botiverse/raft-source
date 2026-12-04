@@ -4,6 +4,7 @@ import type { IntlShape } from "react-intl";
 import type { MessageId } from "../../i18n/messages";
 import { useNavigate } from "react-router-dom";
 import { useAuthStore } from "../../store/authStore";
+import { enterOrActivateServer } from "../../host/serverViews";
 import { useServerStore } from "../../store/serverStore";
 import api from "../../api/client";
 import { storePendingInvite } from "../../utils/socialAuth";
@@ -16,6 +17,7 @@ import { AuthPageIntro } from "./AuthPageFrame";
 import AgreementBody from "../server/AgreementBody";
 import { DeploymentUserLimitText } from "../ui/DeploymentUserLimitText";
 import { isDeploymentUserLimitRefusal } from "../../utils/deploymentUserLimit";
+import { agreementRefusalCodeOf } from "../../utils/agreementRefusal";
 
 interface InviteAcceptPageProps {
   token: string;
@@ -175,10 +177,17 @@ export default function InviteAcceptPage({
       // Reload servers and route directly into the joined server so we do not
       // fall back through "/" and restore a previously active server tab.
       await loadServers();
-      const joinedServer = useServerStore.getState().servers.find((server) => server.id === result.serverId);
+      const state = useServerStore.getState();
+      const joinedServer = state.servers.find((server) => server.id === result.serverId);
       if (joinedServer) {
-        setCurrent(joinedServer);
-        navigate(`/s/${joinedServer.slug}`, { replace: true });
+        enterOrActivateServer({
+          server: joinedServer,
+          servers: state.servers,
+          current: state.current,
+          replace: true,
+          onEnterInPlace: () => setCurrent(joinedServer),
+          navigate,
+        });
         return;
       }
 
@@ -186,7 +195,7 @@ export default function InviteAcceptPage({
       // server yet. The continue button will retry by serverId.
     } catch (err: any) {
       const response = err?.response?.data;
-      if ((response?.error === "agreement_required" || response?.error === "agreement_changed") && response.agreement) {
+      if (agreementRefusalCodeOf(response) && response.agreement) {
         setInviteInfo((current) => current ? { ...current, agreement: response.agreement } : current);
         setError("");
     setErrorId(null);
@@ -207,10 +216,17 @@ export default function InviteAcceptPage({
   }, [token, acceptInvite, loadServers, setCurrent, navigate, onInviteConsumed]);
 
   const handleContinue = useCallback(() => {
-    const joinedServer = useServerStore.getState().servers.find((server) => server.id === acceptedServerId);
+    const state = useServerStore.getState();
+    const joinedServer = state.servers.find((server) => server.id === acceptedServerId);
     if (joinedServer) {
-      setCurrent(joinedServer);
-      navigate(`/s/${joinedServer.slug}`, { replace: true });
+      enterOrActivateServer({
+        server: joinedServer,
+        servers: state.servers,
+        current: state.current,
+        replace: true,
+        onEnterInPlace: () => setCurrent(joinedServer),
+        navigate,
+      });
       return;
     }
     window.location.reload();

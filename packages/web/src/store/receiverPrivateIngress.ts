@@ -69,6 +69,13 @@ export function isReceiverPrivateIngressContextCurrent(
     && context.serverEpoch === useServerStore.getState().serverEpoch;
 }
 
+/** A write sent as this server, epoch and person (a read-all's identity) is still theirs (no generation: its answer, not an ingress). */
+export function isReadWriteIdentityCurrent(identity: { serverId: string | null; serverEpoch: number; principalId: string | null }): boolean {
+  return identity.principalId === readCurrentPrincipalId()
+    && identity.serverId === (useServerStore.getState().current?.id ?? null)
+    && identity.serverEpoch === useServerStore.getState().serverEpoch;
+}
+
 /** A stale read whose server is still the current one, with someone signed in:
  * only who reads changed (a sign-in switch), so it can be read again for them. */
 export function isReadForAnotherPersonHere(context: ReceiverPrivateIngressContext): boolean {

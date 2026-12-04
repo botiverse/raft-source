@@ -15,14 +15,14 @@ const SESSION = "/auth/agent/session";
 const CODE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function fail(message: string): never {
-  throw cliError("INTEGRATION_AGENT_HANDOFF_FAILED", message, { retryable: false });
+  throw cliError(undefined, message, { retryable: false });
 }
 
 /** Missing means an old Server; an unknown value is never a legacy downgrade. */
 export function agentHandoffProtocol(value: unknown): "legacy" | "v1" {
   if (value === undefined || value === "legacy") return "legacy";
   if (value === "v1") return "v1";
-  throw cliError("INTEGRATION_HANDOFF_UNSUPPORTED", "This App uses an unknown Agent Login protocol. Upgrade the Raft CLI and retry.");
+  throw cliError(undefined, "This App uses an unknown Agent Login protocol. Upgrade the Raft CLI and retry.");
 }
 
 export function handoffOrigin(service: RegisteredIntegrationService): string {

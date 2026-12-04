@@ -10,6 +10,9 @@ export function readSearchFailureCode(error: unknown): unknown {
   return payload.code ?? payload.errorCode;
 }
 
+// QUERY_TOO_BROAD is listed (the results offer Sort by recent). refusal-ok: SEARCH_TIMEOUT only picks
+// the "timed out" line between two 503s whose sentences a client doesn't show (a 5xx); needs server:
+// a listed code or a 4xx sentence.
 export function classifySearchFailure(error: unknown): SearchFailureKind {
   const code = readSearchFailureCode(error);
   if (code === "QUERY_TOO_BROAD") return "query_too_broad";

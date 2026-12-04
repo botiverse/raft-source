@@ -81,10 +81,10 @@ export function useArtifactBacklinksHere(): ArtifactBacklinksState | null {
 }
 
 /**
- * How a discussion's message opens from the viewer, as the shell opens the original message
- * (ArtifactSurfaceMeta's `replace` and `onOpened`): in place of the history entry on a phone, where
- * the viewer is a page of its own; `onOpened`, the side card closing where it covers its channel.
- * The viewer provides it around its content; the Artifact's own page keeps the default.
+ * How a discussion's message (including the Artifact's original message) opens from the viewer:
+ * in place of the history entry on a phone, where the viewer is a page of its own; `onOpened`,
+ * the side card closing where it covers its channel. Both the viewer and the standalone page
+ * provide `{ replace: phone }`; other callers keep the default.
  */
 export interface ArtifactMessageOpening {
   replace: boolean;

@@ -9,7 +9,6 @@ import {
   externalInviteServersBucket,
 } from "../src/analytics/externalInvites";
 import { flushProductEvents, resetProductEventsForTest, setProductEventServerIdGetter } from "../src/analytics/track";
-import { ERROR_MESSAGE_IDS } from "../src/components/channel/externalInvites";
 
 // The host's invite-people-outside flow (#wg-rbac:db8d6e83): counts leave as
 // buckets, error codes as the fixed list, and one opening closes once.
@@ -27,9 +26,8 @@ test("a send that answered is partial when a server was refused or the connect f
   assert.equal(externalInviteSendResult({ serversFailed: true, servers: [] }), "partial");
 });
 
-test("error codes: the ones the dialog has a sentence for, anything else is other", () => {
-  assert.deepEqual([...EXTERNAL_INVITE_SEND_ERROR_CODES].sort(), [...Object.keys(ERROR_MESSAGE_IDS), "channel_name_taken", "other"].sort(), "the registry lists the dialog's codes");
-  for (const code of Object.keys(ERROR_MESSAGE_IDS)) assert.equal(externalInviteSendErrorCode(code), code);
+test("error codes: the registry's, anything else is other", () => {
+  for (const code of EXTERNAL_INVITE_SEND_ERROR_CODES) assert.equal(externalInviteSendErrorCode(code), code);
   assert.equal(externalInviteSendErrorCode("joint_party_limit"), "other");
   assert.equal(externalInviteSendErrorCode("other"), "other");
   assert.equal(externalInviteSendErrorCode(null), "other");

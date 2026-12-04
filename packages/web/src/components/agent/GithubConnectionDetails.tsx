@@ -1,12 +1,13 @@
 import { useIntl } from "react-intl";
-import { SelectItem, SelectItemDescription, SelectItemIndicator, SelectItemText } from "@botiverse/raft-ui";
+import { Badge, SelectItem, SelectItemDescription, SelectItemIndicator, SelectItemText, Status, helperText } from "@botiverse/raft-ui";
 import type { AgentConnectionConnectorView } from "@botiverse/raft-shared";
 import Tooltip from "../ui/Tooltip";
+import { GitHubLogo } from "../icons/ProviderLogos";
 import { describeGithubAccess } from "./agentConnectionApi";
 import type { GithubAccess } from "./agentConnectionApi";
 
-// The parts of a GitHub connection that say how it is: what it can do (from
-// its OAuth scopes) and why it needs reconnecting. Connected connections stay
+// The parts of a GitHub connection that say how it is: its head (GitHub and its
+// state), what it can do (from its OAuth scopes) and why it needs reconnecting. Connected connections stay
 // quiet: no "healthy" mark, only what sets them apart.
 
 const ACCESS_SUMMARY_IDS = {
@@ -69,8 +70,48 @@ export function ConnectorOption({ connector, created }: { connector: AgentConnec
       data-testid={`agent-connection-connector-${connector.id}`}
     >
       <SelectItemText>{connector.account ?? githubName}</SelectItemText>
-      {description ? <SelectItemDescription>{description}</SelectItemDescription> : null}
+      {description ? <SelectItemDescription>{helperText(description, { why: "consequence", about: "GitHub connection" })}</SelectItemDescription> : null}
       <SelectItemIndicator />
     </SelectItem>
+  );
+}
+
+export type ConnectionState = "connected" | "not_connected" | "needs_reconnect";
+
+/** The section's head: GitHub, and the connection's state once it is read. */
+export function GithubConnectionHead({ state }: { state?: ConnectionState }) {
+  const { formatMessage } = useIntl();
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <GitHubLogo className="size-4.5" />
+      <h3 className="text-subhead font-semibold text-foreground">{formatMessage({ id: "agent.detail.connections.github" })}</h3>
+      {state ? <ConnectionStateChip state={state} /> : null}
+    </div>
+  );
+}
+
+function ConnectionStateChip({ state }: { state: ConnectionState }) {
+  const { formatMessage } = useIntl();
+  if (state === "needs_reconnect") {
+    return (
+      <Badge appearance="soft" variant="warning" data-testid="agent-connection-github-state" data-state={state}>
+        <Status presence="error" aria-hidden />
+        {formatMessage({ id: "agent.detail.connections.statusNeedsReconnect" })}
+      </Badge>
+    );
+  }
+  if (state === "connected") {
+    return (
+      <Badge appearance="soft" variant="success" data-testid="agent-connection-github-state" data-state={state}>
+        <Status presence="online" aria-hidden />
+        {formatMessage({ id: "agent.detail.connections.statusConnected" })}
+      </Badge>
+    );
+  }
+  return (
+    <Badge appearance="soft" variant="muted" data-testid="agent-connection-github-state" data-state={state}>
+      <Status presence="offline" aria-hidden />
+      {formatMessage({ id: "agent.detail.connections.statusNotConnected" })}
+    </Badge>
   );
 }

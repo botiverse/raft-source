@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { DescriptionDetails, DescriptionItem, DescriptionList, DescriptionTerm, Separator, Spinner } from "@botiverse/raft-ui";
 import api from "../../api/client";
+import { hostedPanelHidden } from "./hostedPanelRefusal";
 import SectionEyebrow from "../ui/SectionEyebrow";
 import { formatRelativeTime } from "../../utils/relativeTime";
 import { formatUsdAmount } from "../../utils/usdAmount";
@@ -54,8 +55,8 @@ export function AgentHostedRuntimeUsage({ agentId }: { agentId: string }) {
       if (!cancelled) setState({ kind: "ready", usage: data });
     }).catch((err: unknown) => {
       if (cancelled) return;
-      const status = (err as { response?: { status?: number } }).response?.status;
-      setState(status && status < 500 && status !== 429 && status !== 400 ? { kind: "hidden" } : { kind: "error" });
+      // A 400 is a bad range: a real error, shown.
+      setState(hostedPanelHidden(err, [400]) ? { kind: "hidden" } : { kind: "error" });
     });
     return () => { cancelled = true; };
   }, [agentId]);

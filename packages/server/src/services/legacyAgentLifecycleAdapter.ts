@@ -93,12 +93,12 @@ export interface AdaptStartInput extends LegacyLifecycleEventFactoryOptions {
   previousStatus?: string | null;
   serverId: string;
   /** `internal`: the task #365 spawn-error retry sweep re-serving a refused wake. */
-  startCause: "manual" | "message" | "resume" | "app_inbox_wake" | "internal" | "ready_owed";
+  startCause: "manual" | "message" | "resume" | "app_inbox_wake" | "runtime_installed_wake" | "internal" | "ready_owed";
 }
 
 export function adaptStartLifecycleEvent(input: AdaptStartInput): AdaptedLifecycleEvent {
   const reason: AgentLifecycleReason =
-    input.startCause === "message" || input.startCause === "app_inbox_wake" || input.startCause === "internal" || input.startCause === "ready_owed" ? "lazy_wake"
+    input.startCause === "message" || input.startCause === "app_inbox_wake" || input.startCause === "runtime_installed_wake" || input.startCause === "internal" || input.startCause === "ready_owed" ? "lazy_wake"
       : input.startCause === "resume" ? "runtime_starting"
         : "manual_start";
 

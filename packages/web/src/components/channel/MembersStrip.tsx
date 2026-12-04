@@ -1,7 +1,7 @@
 import type { ReactElement } from "react";
 import { useId, useState, useSyncExternalStore } from "react";
 import { useIntl } from "react-intl";
-import { ChevronRight, UserPlus } from "lucide-react";
+import { ChevronRight, Plug, UserPlus } from "lucide-react";
 import {
   TooltipProvider,
   ListRow,
@@ -18,6 +18,7 @@ import type { ChannelAgent, ChannelExternalMember, ChannelHuman } from "../../ho
 import AvatarSlot from "../ui/AvatarSlot";
 import Tooltip from "../ui/Tooltip";
 import { MEMBERS_STRIP_TOOLTIP_DELAY_MS } from "./membersStripTooltipDelay";
+export { MemberAvatarPreloader } from "./MemberAvatarPreloader";
 
 /** v2 members strip (Artea 2026-08-06「重量随风险」): the channel IS its
  *  people, so members are a bare strip right under the identity header —
@@ -56,7 +57,6 @@ const MEMBERS_OPEN_CLASS = [
 const STRIP_FACE_CLASS = "relative z-raised shrink-0 cursor-pointer rounded-sticker";
 // The add tile is a square button: sticker radius and the shared keyboard focus ring, over the cover.
 const STRIP_ADD_BUTTON_CLASS = "relative z-raised shrink-0 rounded-sticker outline-none focus-visible:shadow-focus";
-const STRIP_PRELOAD_LIMIT = STRIP_MAX_ROWS * STRIP_FALLBACK_COLUMNS;
 const NO_CHANNEL_EXTERNAL_MEMBERS: ChannelExternalMember[] = [];
 
 function MemberStripTooltip({
@@ -132,6 +132,7 @@ export function MembersStrip({
   loading,
   onOpen,
   onAdd,
+  addConnects = false,
 }: {
   channelAgents: ChannelAgent[];
   channelHumans: ChannelHuman[];
@@ -140,6 +141,8 @@ export function MembersStrip({
   loading: boolean;
   onOpen: () => void;
   onAdd?: () => void;
+  /** The add tile connects the viewer's server instead (a Guest: useGuestConnectDialog), so it says so. */
+  addConnects?: boolean;
 }) {
   const { formatMessage } = useIntl();
   const headingId = useId();
@@ -302,18 +305,18 @@ export function MembersStrip({
             </span>
           )}
           {onAdd && (
-            <Tooltip content={formatMessage({ id: "agent.channelMembers.addMember" })}>
+            <Tooltip content={formatMessage({ id: addConnects ? "channel.memberConnect.menuItem" : "agent.channelMembers.addMember" })}>
               {/* DS empty identity (`rf-avatar--empty`): a dashed ink-3 square
                   with a plus — the place a new member would take. */}
               <button
                 type="button"
                 onClick={onAdd}
                 disabled={loading}
-                aria-label={formatMessage({ id: "agent.channelMembers.addMember" })}
+                aria-label={formatMessage({ id: addConnects ? "channel.memberConnect.menuItem" : "agent.channelMembers.addMember" })}
                 className={`${STRIP_ADD_BUTTON_CLASS} flex size-(--strip-tile) items-center justify-center border-[1.5px] border-dashed border-foreground-hint text-foreground-hint hover:bg-fill-medium disabled:cursor-wait disabled:border-line-hairline disabled:text-foreground-disabled`}
                 data-testid="channel-overflow-members-add-tile"
               >
-                <UserPlus className="size-5 md:pointer-fine:size-4" aria-hidden="true" />
+                {addConnects ? <Plug className="size-5 md:pointer-fine:size-4" aria-hidden="true" /> : <UserPlus className="size-5 md:pointer-fine:size-4" aria-hidden="true" />}
               </button>
             </Tooltip>
           )}
@@ -322,50 +325,5 @@ export function MembersStrip({
       </ListRow>
     </ListRowGroup>
     </section>
-  );
-}
-
-/**
- * Warm the exact avatar renderers used by the strip while the drawer is still
- * closed. Member data is fetched by ChatPanel for mentions on page mount; this
- * tiny offscreen surface lets uploaded images settle in the browser cache
- * at the same time instead of making the first drawer open pay for it.
- * The limit matches the largest strip viewport, so a large channel does not
- * turn preloading into an unbounded background gallery.
- */
-export function MemberAvatarPreloader({
-  channelAgents,
-  channelHumans,
-  loading,
-}: {
-  channelAgents: ChannelAgent[];
-  channelHumans: ChannelHuman[];
-  loading: boolean;
-}) {
-  if (loading) return null;
-  const humans = channelHumans.slice(0, STRIP_PRELOAD_LIMIT);
-  const remaining = Math.max(0, STRIP_PRELOAD_LIMIT - humans.length);
-  const agents = channelAgents
-    .filter((agent) => agent.avatarUrl && !agent.avatarUrl.startsWith("pixel:"))
-    .slice(0, remaining);
-
-  return (
-    <div
-      className="pointer-events-none absolute size-px overflow-hidden opacity-0"
-      aria-hidden="true"
-      data-testid="channel-overflow-avatar-preloader"
-    >
-      {humans.map((human) => (
-        <AvatarSlot
-          key={human.id}
-          context="panel-header"
-          type="human"
-          humanAvatarUrl={human.avatarUrl}
-        />
-      ))}
-      {agents.map((agent) => (
-        <img key={agent.id} src={agent.avatarUrl!} alt="" />
-      ))}
-    </div>
   );
 }

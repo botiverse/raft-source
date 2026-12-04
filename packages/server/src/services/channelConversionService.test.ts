@@ -1,3 +1,4 @@
+import { fetchWithRetiredJointEntry } from "../routes/channels.api.fixtures";
 import { fixturePasswordHash, tokenForHuman } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
 import assert from "node:assert/strict";
@@ -611,7 +612,7 @@ test("converting preserves history and late invite accept backfills threads", as
     .where(eq(channels.id, fixture.thread.id));
   assert.equal(localThread.parentMessageId, null, "converted host thread should become a joint local projection");
 
-  const inviteRes = await fetch(`${app.baseUrl}/api/channels/${fixture.channel.id}/joint-invites`, {
+  const inviteRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels/${fixture.channel.id}/joint-invites`, {
     method: "POST",
     headers: headers(ownerToken, server.id),
     body: JSON.stringify({

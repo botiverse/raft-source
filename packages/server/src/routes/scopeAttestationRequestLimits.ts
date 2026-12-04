@@ -13,6 +13,7 @@ export const SCOPE_ATTESTATION_REQUEST_MAX_BYTES = 1024 * 1024;
 /** A JSON 413 (not Express's HTML page) so the daemon can classify it. */
 export const scopeAttestationBodyErrorHandler: ErrorRequestHandler = (err, _req, res, next) => {
   if ((err as { type?: unknown } | null)?.type === "entity.too.large") {
+    // refusal-ok: top-level `limitBytes`, which refuse() cannot carry
     res.status(413).json({
       error: `Scope attestation request body exceeds ${SCOPE_ATTESTATION_REQUEST_MAX_BYTES} bytes`,
       code: "scope_attestation_body_too_large",

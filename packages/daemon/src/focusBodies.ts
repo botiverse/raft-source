@@ -22,7 +22,7 @@ export function focusedBodyTraceAttrs(
       ? { focused_bodies: focusedBodies.length, focused_bytes_count: focusedBodies.reduce((bytes, message) => bytes + focusedBodyBytes(message), 0) }
       : {}),
     ...(overMessage > 0 ? { focused_rows_over_message_cap_count: overMessage } : {}),
-    ...(overWrite > 0 ? { focused_rows_over_write_cap: overWrite } : {}),
+    ...(overWrite > 0 ? { focused_rows_over_write_cap_count: overWrite } : {}),
   };
 }
 

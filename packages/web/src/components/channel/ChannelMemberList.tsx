@@ -13,9 +13,11 @@ import { useAppBotAgent } from "../../store/agentStore";
 
 // DS ListRow for a member: 35px identity, the name 15/20 600, the role or
 // handle 12/16 ink-3; rows hover with fill-subtle and are separated by a
-// hairline that starts where the text starts (16 + 35 + 12 = 63px).
+// hairline that starts where the text starts (16 + 35 + 12 = 63px). Its
+// height is ListRow default's: the shared `list-row` tokens on a touch screen
+// (at least 56px, 8px above and below), 64px and 12px with a mouse.
 const MEMBER_ROW_CLASS = [
-  "group relative flex min-h-16 items-center gap-3 px-4 py-2.5 transition-colors md:pointer-coarse:min-h-14",
+  "group relative flex min-h-list-row items-center gap-3 px-4 py-list-row-inset pointer-fine:min-h-16 pointer-fine:py-3",
   "hover:bg-fill-subtle [@media(max-height:600px)]:min-h-0 [@media(max-height:600px)]:py-1.5",
   "[[data-member-row]+&]:before:pointer-events-none [[data-member-row]+&]:before:absolute [[data-member-row]+&]:before:top-0 [[data-member-row]+&]:before:right-0 [[data-member-row]+&]:before:left-[63px] [[data-member-row]+&]:before:border-t [[data-member-row]+&]:before:border-line-hairline",
   "[li+li>&]:before:pointer-events-none [li+li>&]:before:absolute [li+li>&]:before:top-0 [li+li>&]:before:right-0 [li+li>&]:before:left-[63px] [li+li>&]:before:border-t [li+li>&]:before:border-line-hairline",
@@ -142,6 +144,7 @@ export function ChannelMemberRow({
   trailing,
   media,
   avatarCorner,
+  activity = true,
 }: {
   type: "agent" | "human";
   name: ReactNode;
@@ -162,6 +165,9 @@ export function ChannelMemberRow({
   /** A mark on the avatar's top-left corner: another server's tile
    *  (AvatarOriginCorner). The bottom-right stays the agent's status light. */
   avatarCorner?: ReactNode;
+  /** An agent's status light on its avatar. Off where the list names who a
+   *  change affects, not who is online (an MCP App's default change). */
+  activity?: boolean;
 }) {
   // An App bot (the agent list's record; member, follower and picker rows
   // carry only its id) has no presence: the App badge follows its name.
@@ -172,7 +178,7 @@ export function ChannelMemberRow({
       type={type}
       agentAvatarUrl={agentAvatarUrl}
       humanAvatarUrl={humanAvatarUrl}
-      badge={type === "agent" && agentId && !appBot ? (
+      badge={type === "agent" && agentId && !appBot && activity ? (
         <ChannelMemberActivityBadge agentId={agentId} fallbackActivity={agentFallbackActivity} />
       ) : undefined}
       corner={avatarCorner}

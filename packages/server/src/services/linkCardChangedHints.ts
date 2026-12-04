@@ -12,7 +12,7 @@ import { socketUserServerRoom } from "../socket/platformScope";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
 import { recordTraceEvent } from "../tracing/semanticTrace";
 import { LINK_PREVIEW_PROOF_HARD_TTL_MS, provenWithin } from "./appLinkPreviewService";
-import { createFixedWindowCounter } from "./fixedWindowRateLimit";
+import { createFixedWindowCounter, type FixedWindowGrant } from "./fixedWindowRateLimit";
 import type { LinkCardActionResponse } from "./linkCardActionService";
 import {
   linkCardChangedHintsOn, linkCardObjectKeySha256, linkCardObjectReaders, linkCardReaderStore, trackLinkCardChangedWork, type LinkCardReader,
@@ -47,8 +47,12 @@ export const LINK_CARD_CHANGED_MAX_BODY_BYTES = 16 * 1024;
 export const LINK_CARD_CHANGED_MAX_OBJECTS = 50;
 /** Objects an App may name per minute, over all its calls (429 RATE_LIMITED past it). */
 export const LINK_CARD_CHANGED_OBJECTS_PER_MINUTE = 600;
-/** Nudges sent per App per minute, over all its objects; the rest are dropped and counted. */
+/** Nudges sent per App per minute, over all its objects; excess (reader, object) pairs are queued and drained as the budget refreshes. */
 export const LINK_CARD_CHANGED_NUDGES_PER_MINUTE = 20_000;
+/** Safety ceiling on distinct (reader, object) pairs queued per App while shaping; repeats of queued pairs still merge without extra slots. */
+export const LINK_CARD_CHANGED_MAX_QUEUED_PER_APP = 100_000;
+/** Fixed-window duration for per-App object and nudge budgets. */
+const LINK_CARD_CHANGED_BUDGET_WINDOW_SECONDS = 60;
 /** An object's coalescing window. */
 export const LINK_CARD_CHANGED_WINDOW_MS = 5_000;
 /** How long a window outlives its timer in the store: only matters when its replica dies holding it. */
@@ -56,10 +60,21 @@ const WINDOW_GRACE_MS = 2_000;
 /** Readers whose membership is checked per query. */
 const MEMBERSHIP_CHUNK = 500;
 
-/** Trace event: nudges dropped over the App's per-minute cap (`app_id`, `app_key`, `count`). */
+/** Trace event: nudges dropped only if an App's shaping queue overflows LINK_CARD_CHANGED_MAX_QUEUED_PER_APP (`app_id`, `app_key`, `count`). */
 export const LINK_CARD_CHANGED_DROPPED_EVENT = "server.link_card.changed_dropped";
 /** Trace event: an App's accepted call (`app_key`, `accepted`); never the objects. */
 export const LINK_CARD_CHANGED_ACCEPTED_EVENT = "server.link_card.changed";
+/**
+ * Trace event: one send or queued drain of an App's changed objects
+ * (sendLinkCardChangedNudges), counts only, never an object, URL or viewer:
+ * `objects`, `trailing` (end-of-window or queued drain), `ineligible` (an App
+ * no longer eligible: nothing sent and queued items cleared), `readers`
+ * (reader-object pairs considered), `over_cap` (pairs deferred to or still
+ * waiting in the shaping queue), `not_member` and `flag_off` (granted pairs
+ * left out), `sent` (nudges emitted). Tells "nobody was watching" (readers 0)
+ * from "watched but not sent".
+ */
+export const LINK_CARD_CHANGED_SENT_EVENT = "server.link_card.changed_sent";
 
 const FIELDS = new Set(["objects"]);
 const BODY_SHAPE = `{ "objects": ["<object_ref>", ...] } with 1 to ${LINK_CARD_CHANGED_MAX_OBJECTS} entries`;
@@ -114,11 +129,15 @@ const nudgeCounter = createFixedWindowCounter();
 
 /** Spends `count` of the App's per-minute object budget (429 past it). */
 export function admitLinkCardChangedObjects(appId: string, count: number, nowMs = Date.now()) {
-  return entryCounter.admit(`slock:link-card:changed:${appId}`, LINK_CARD_CHANGED_OBJECTS_PER_MINUTE, 60, nowMs, count);
+  return entryCounter.admit(`slock:link-card:changed:${appId}`, LINK_CARD_CHANGED_OBJECTS_PER_MINUTE, LINK_CARD_CHANGED_BUDGET_WINDOW_SECONDS, nowMs, count);
 }
 /** Spends `count` nudges of the App's per-minute fan-out budget; answers how many may go. */
 export function grantLinkCardChangedNudges(appId: string, count: number, nowMs = Date.now()) {
-  return nudgeCounter.grant(`slock:link-card:changed_nudges:${appId}`, LINK_CARD_CHANGED_NUDGES_PER_MINUTE, 60, count, nowMs);
+  return nudgeCounter.grant(`slock:link-card:changed_nudges:${appId}`, LINK_CARD_CHANGED_NUDGES_PER_MINUTE, LINK_CARD_CHANGED_BUDGET_WINDOW_SECONDS, count, nowMs);
+}
+/** Same per-minute fan-out budget as `grantLinkCardChangedNudges`, plus ms until the window resets. */
+export function grantLinkCardChangedNudgesWithReset(appId: string, count: number, nowMs = Date.now()): Promise<FixedWindowGrant> {
+  return nudgeCounter.grantWithReset(`slock:link-card:changed_nudges:${appId}`, LINK_CARD_CHANGED_NUDGES_PER_MINUTE, LINK_CARD_CHANGED_BUDGET_WINDOW_SECONDS, count, nowMs);
 }
 
 /**
@@ -220,15 +239,314 @@ export async function linkCardReadersStillMembers(readers: readonly LinkCardRead
   return found;
 }
 
+/** One (reader, object) pair waiting for or receiving a nudge. */
+export type QueuedLinkCardNudge = { reader: LinkCardReader; objectKey: LinkCardObjectKeySha256 };
+export type LinkCardChangedDeliveryResult = { not_member: number; flag_off: number; sent: number };
+export type LinkCardChangedSentCounts = {
+  objects: number;
+  trailing: boolean;
+  ineligible: boolean;
+  readers: number;
+  over_cap: number;
+  not_member: number;
+  flag_off: number;
+  sent: number;
+};
+
+async function deliverLinkCardChangedNudges(
+  app: LinkCardChangedApp,
+  batch: readonly QueuedLinkCardNudge[],
+  stillMembers: typeof linkCardReadersStillMembers,
+): Promise<LinkCardChangedDeliveryResult> {
+  const counts: LinkCardChangedDeliveryResult = { not_member: 0, flag_off: 0, sent: 0 };
+  if (!batch.length) return counts;
+  const distinct = new Map<string, LinkCardReader>();
+  for (const { reader } of batch) distinct.set(`${reader.viewerId}:${reader.serverId}`, reader);
+  const members = await stillMembers([...distinct.values()]);
+  const serverIds = [...new Set([...distinct.values()].filter((reader) => members.has(`${reader.viewerId}:${reader.serverId}`)).map((reader) => reader.serverId))];
+  const on = serverIds.length ? await linkCardChangedHintsOn(serverIds) : [];
+  const hinted = new Set(serverIds.filter((_, index) => on[index]));
+  for (const { reader, objectKey } of batch) {
+    if (!members.has(`${reader.viewerId}:${reader.serverId}`)) counts.not_member += 1;
+    else if (!hinted.has(reader.serverId)) counts.flag_off += 1;
+    else {
+      app.hints(reader, { app: app.id, object_key_sha256: objectKey });
+      counts.sent += 1;
+    }
+  }
+  return counts;
+}
+
+const nudgePairKey = (item: QueuedLinkCardNudge) => `${item.reader.viewerId}:${item.reader.serverId}:${item.objectKey}`;
+const distinctObjectCount = (...groups: Iterable<QueuedLinkCardNudge>[]) => {
+  const seen = new Set<string>();
+  for (const items of groups) for (const { objectKey } of items) seen.add(objectKey);
+  return seen.size;
+};
+
+type AppShaperState = {
+  app: LinkCardChangedApp;
+  stillMembers: typeof linkCardReadersStillMembers;
+  pending: Map<string, QueuedLinkCardNudge>;
+  timer: unknown | null;
+  draining: boolean;
+  /** Epoch ms when the current exhausted window resets; null while budget still has room. */
+  budgetResetAtMs: number | null;
+};
+
+/**
+ * Per-App fan-out budget shaper (exported for fake-timer tests): sends what
+ * fits in the current minute immediately, queues any excess `(reader, object)`
+ * pairs deduplicated in FIFO order, and drains them when the next minute's
+ * budget refreshes. Eligibility, Server membership and the Server flag are
+ * rechecked at drain time. Only a runaway flood past `maxQueuedPerApp` drops
+ * brand-new pairs (already-queued pairs still merge without extra slots).
+ */
+export function createLinkCardChangedShaper(deps: {
+  grant: (appId: string, count: number) => Promise<FixedWindowGrant>;
+  isEligible: (appId: string) => Promise<boolean>;
+  deliver: (app: LinkCardChangedApp, batch: readonly QueuedLinkCardNudge[], stillMembers: typeof linkCardReadersStillMembers) => Promise<LinkCardChangedDeliveryResult>;
+  maxPerWindow?: number;
+  maxQueuedPerApp?: number;
+  errorBackoffMs?: number;
+  now?: () => number;
+  schedule?: (ms: number, run: () => void) => unknown;
+  cancel?: (timer: unknown) => void;
+  track?: (work: Promise<void>) => void;
+  onSent?: (app: LinkCardChangedApp, counts: LinkCardChangedSentCounts) => void;
+  onOverflow?: (app: LinkCardChangedApp, dropped: number, queued: number) => void;
+}) {
+  const maxPerWindow = deps.maxPerWindow ?? LINK_CARD_CHANGED_NUDGES_PER_MINUTE;
+  const maxQueuedPerApp = deps.maxQueuedPerApp ?? LINK_CARD_CHANGED_MAX_QUEUED_PER_APP;
+  const errorBackoffMs = deps.errorBackoffMs ?? LINK_CARD_CHANGED_BUDGET_WINDOW_SECONDS * 1000;
+  const now = deps.now ?? Date.now;
+  const schedule = deps.schedule ?? ((ms: number, run: () => void) => {
+    const timer = setTimeout(run, ms);
+    timer.unref?.();
+    return timer;
+  });
+  const cancel = deps.cancel ?? ((timer: unknown) => { clearTimeout(timer as ReturnType<typeof setTimeout>); });
+  const track = deps.track ?? trackLinkCardChangedWork;
+  const onSent = deps.onSent ?? ((app: LinkCardChangedApp, counts: LinkCardChangedSentCounts) => {
+    recordTraceEvent(LINK_CARD_CHANGED_SENT_EVENT, { app_id: app.id, app_key: app.key, ...counts });
+  });
+  const onOverflow = deps.onOverflow ?? ((app: LinkCardChangedApp, dropped: number, queued: number) => {
+    recordTraceEvent(LINK_CARD_CHANGED_DROPPED_EVENT, { app_id: app.id, app_key: app.key, count: dropped });
+    console.warn("[LinkCardChanged] shaping queue full; overflow nudges dropped", { app_key: app.key, dropped, queued });
+  });
+
+  const states = new Map<string, AppShaperState>();
+  let generation = 0;
+
+  const getOrCreateState = (app: LinkCardChangedApp, stillMembers: typeof linkCardReadersStillMembers): AppShaperState => {
+    let state = states.get(app.id);
+    if (!state) {
+      state = { app, stillMembers, pending: new Map(), timer: null, draining: false, budgetResetAtMs: null };
+      states.set(app.id, state);
+    } else {
+      state.app = app;
+      state.stillMembers = stillMembers;
+    }
+    return state;
+  };
+
+  const enqueue = (state: AppShaperState, items: readonly QueuedLinkCardNudge[]): number => {
+    let overflow = 0;
+    for (const item of items) {
+      const pairKey = nudgePairKey(item);
+      if (state.pending.has(pairKey)) continue;
+      if (state.pending.size >= maxQueuedPerApp) {
+        overflow += 1;
+        continue;
+      }
+      state.pending.set(pairKey, item);
+    }
+    if (overflow > 0) onOverflow(state.app, overflow, state.pending.size);
+    return overflow;
+  };
+
+  const prependFailedBatch = (state: AppShaperState, failed: readonly QueuedLinkCardNudge[]): void => {
+    const rebuilt = new Map<string, QueuedLinkCardNudge>();
+    let overflow = 0;
+    const add = (item: QueuedLinkCardNudge) => {
+      const pairKey = nudgePairKey(item);
+      if (rebuilt.has(pairKey)) return;
+      if (rebuilt.size >= maxQueuedPerApp) {
+        overflow += 1;
+        return;
+      }
+      rebuilt.set(pairKey, item);
+    };
+    for (const item of failed) add(item);
+    for (const item of state.pending.values()) add(item);
+    state.pending = rebuilt;
+    if (overflow > 0) onOverflow(state.app, overflow, state.pending.size);
+  };
+
+  const arm = (appId: string, state: AppShaperState, delayMs: number, myGen: number) => {
+    if (myGen !== generation || state.timer !== null || state.draining || state.pending.size === 0) return;
+    let fired = false;
+    const timer = schedule(Math.max(0, delayMs), () => {
+      fired = true;
+      if (myGen !== generation) return;
+      track(drain(appId, myGen));
+    });
+    if (!fired && myGen === generation && states.get(appId) === state) state.timer = timer;
+  };
+
+  async function drain(appId: string, myGen: number): Promise<void> {
+    if (myGen !== generation) return;
+    const state = states.get(appId);
+    if (!state) return;
+    state.timer = null;
+    if (state.draining) return;
+    if (state.pending.size === 0) {
+      states.delete(appId);
+      return;
+    }
+    state.draining = true;
+    state.budgetResetAtMs = null;
+    let batch: QueuedLinkCardNudge[] = [];
+    try {
+      if (!(await deps.isEligible(appId))) {
+        if (myGen !== generation) return;
+        const cleared = state.pending.size;
+        const objects = distinctObjectCount(state.pending.values());
+        state.pending.clear();
+        onSent(state.app, { objects, trailing: true, ineligible: true, readers: cleared, over_cap: 0, not_member: 0, flag_off: 0, sent: 0 });
+        return;
+      }
+      if (myGen !== generation) return;
+      const want = Math.min(state.pending.size, maxPerWindow);
+      const { granted, resetInMs } = await deps.grant(appId, want);
+      if (myGen !== generation) return;
+      if (granted > 0) {
+        for (const [pairKey, item] of state.pending) {
+          batch.push(item);
+          state.pending.delete(pairKey);
+          if (batch.length >= granted) break;
+        }
+      }
+      const budgetExhausted = granted < want || want >= maxPerWindow;
+      if (budgetExhausted) state.budgetResetAtMs = now() + resetInMs;
+      const remaining = state.pending.size;
+      const objects = distinctObjectCount(batch, state.pending.values());
+      const delivered = batch.length
+        ? await deps.deliver(state.app, batch, state.stillMembers)
+        : { not_member: 0, flag_off: 0, sent: 0 };
+      const deliveredCount = batch.length;
+      batch = [];
+      if (myGen !== generation) return;
+      onSent(state.app, {
+        objects,
+        trailing: true,
+        ineligible: false,
+        readers: deliveredCount + remaining,
+        over_cap: remaining,
+        ...delivered,
+      });
+    } catch (error) {
+      if (myGen !== generation) return;
+      if (batch.length) prependFailedBatch(state, batch);
+      console.warn("[LinkCardChanged] queued nudge drain failed", { app_key: state.app.key, queued: state.pending.size, error: serializeErrorForLog(error) });
+      if (state.pending.size > 0) state.budgetResetAtMs = Math.max(state.budgetResetAtMs ?? 0, now() + errorBackoffMs);
+    } finally {
+      if (myGen === generation && states.get(appId) === state) {
+        state.draining = false;
+        if (state.pending.size === 0) {
+          states.delete(appId);
+        } else if (state.timer === null) {
+          const waitMs = state.budgetResetAtMs !== null ? Math.max(0, state.budgetResetAtMs - now()) : 0;
+          arm(appId, state, waitMs, myGen);
+        }
+      }
+    }
+  }
+
+  return {
+    async dispatch(
+      app: LinkCardChangedApp,
+      candidates: readonly QueuedLinkCardNudge[],
+      objectCount: number,
+      trailing: boolean,
+      stillMembers: typeof linkCardReadersStillMembers = linkCardReadersStillMembers,
+    ): Promise<void> {
+      if (!candidates.length) {
+        onSent(app, { objects: objectCount, trailing, ineligible: false, readers: 0, over_cap: 0, not_member: 0, flag_off: 0, sent: 0 });
+        return;
+      }
+      const myGen = generation;
+      const existing = states.get(app.id);
+      if (existing && (existing.pending.size > 0 || existing.draining)) {
+        existing.app = app;
+        existing.stillMembers = stillMembers;
+        enqueue(existing, candidates);
+        if (existing.timer === null && !existing.draining && existing.pending.size > 0) {
+          const waitMs = existing.budgetResetAtMs !== null ? Math.max(0, existing.budgetResetAtMs - now()) : 0;
+          arm(app.id, existing, waitMs, myGen);
+        }
+        onSent(app, { objects: objectCount, trailing, ineligible: false, readers: candidates.length, over_cap: candidates.length, not_member: 0, flag_off: 0, sent: 0 });
+        return;
+      }
+      const { granted, resetInMs } = await deps.grant(app.id, candidates.length);
+      if (myGen !== generation) return;
+      const kept = candidates.slice(0, granted);
+      const deferred = candidates.slice(granted);
+      if (deferred.length > 0) {
+        const state = getOrCreateState(app, stillMembers);
+        enqueue(state, deferred);
+        const resetAt = now() + resetInMs;
+        if (state.budgetResetAtMs === null || resetAt > state.budgetResetAtMs) state.budgetResetAtMs = resetAt;
+        arm(app.id, state, Math.max(0, state.budgetResetAtMs - now()), myGen);
+      }
+      const delivered = kept.length
+        ? await deps.deliver(app, kept, stillMembers)
+        : { not_member: 0, flag_off: 0, sent: 0 };
+      if (myGen !== generation) return;
+      onSent(app, { objects: objectCount, trailing, ineligible: false, readers: candidates.length, over_cap: deferred.length, ...delivered });
+    },
+    queuedCount(appId: string): number {
+      return states.get(appId)?.pending.size ?? 0;
+    },
+    async drainNow(appId: string): Promise<void> {
+      const state = states.get(appId);
+      if (!state) return;
+      if (state.timer !== null) {
+        cancel(state.timer);
+        state.timer = null;
+      }
+      await drain(appId, generation);
+    },
+    clear(): void {
+      generation += 1;
+      for (const state of states.values()) {
+        if (state.timer !== null) {
+          cancel(state.timer);
+          state.timer = null;
+        }
+        state.pending.clear();
+      }
+      states.clear();
+    },
+  };
+}
+
+const defaultShaper = createLinkCardChangedShaper({
+  grant: (appId, count) => grantLinkCardChangedNudgesWithReset(appId, count),
+  isEligible: async (appId) => (await appHintState(appId)) === "eligible",
+  deliver: deliverLinkCardChangedNudges,
+});
+
 /**
  * Nudges each object's recent readers who are still members of the Server
- * they read on, where `link_card_changed_hints` is on for it, within the App's
- * per-minute fan-out budget. A trailing send first checks the App is still
- * eligible (it may have been suspended during the window).
+ * they read on, where `link_card_changed_hints` is on for it, shaped to the
+ * App's per-minute fan-out budget. A trailing send first checks the App is
+ * still eligible (it may have been suspended during the window).
  *
- * The budget is taken first, for every (reader, object) recorded, and the list
- * is cut to what it grants before any membership or flag lookup: the cap bounds
- * the database work as well as the sends. The ones cut are dropped and counted.
+ * The budget is taken first, for every (reader, object) recorded, and only the
+ * granted slice reaches the membership and flag lookup immediately: the cap
+ * bounds the database work as well as the sends. Any remaining (reader, object)
+ * pairs are queued per App (deduplicated) and drained once the budget refreshes.
  * A granted reader then left out (no longer a member, or the flag off for its
  * Server) has still spent its unit; that only makes the cap stricter, and is
  * accepted. `stillMembers` is replaceable for tests only.
@@ -236,35 +554,41 @@ export async function linkCardReadersStillMembers(readers: readonly LinkCardRead
 export async function sendLinkCardChangedNudges(
   app: LinkCardChangedApp, objectKeys: LinkCardObjectKeySha256[], trailing: boolean, stillMembers = linkCardReadersStillMembers,
 ): Promise<void> {
-  if (trailing && await appHintState(app.id) !== "eligible") return;
+  const recordEmpty = (ineligible = false) =>
+    recordTraceEvent(LINK_CARD_CHANGED_SENT_EVENT, {
+      app_id: app.id, app_key: app.key, objects: objectKeys.length, trailing, ineligible, readers: 0, over_cap: 0, not_member: 0, flag_off: 0, sent: 0,
+    });
+  if (trailing && await appHintState(app.id) !== "eligible") return recordEmpty(true);
   const readers = await linkCardObjectReaders(objectKeys, Date.now());
   const candidates = objectKeys.flatMap((objectKey, index) => readers[index]!.map((reader) => ({ reader, objectKey })));
-  if (!candidates.length) return;
-  const granted = await grantLinkCardChangedNudges(app.id, candidates.length);
-  if (granted < candidates.length) {
-    const dropped = candidates.length - granted;
-    recordTraceEvent(LINK_CARD_CHANGED_DROPPED_EVENT, { app_id: app.id, app_key: app.key, count: dropped });
-    console.warn("[LinkCardChanged] nudges over the per-App cap dropped", { app_key: app.key, dropped, granted });
-  }
-  const kept = candidates.slice(0, granted);
-  if (!kept.length) return;
-  const distinct = new Map<string, LinkCardReader>();
-  for (const { reader } of kept) distinct.set(`${reader.viewerId}:${reader.serverId}`, reader);
-  const members = await stillMembers([...distinct.values()]);
-  const serverIds = [...new Set([...distinct.values()].filter((reader) => members.has(`${reader.viewerId}:${reader.serverId}`)).map((reader) => reader.serverId))];
-  if (!serverIds.length) return;
-  const on = await linkCardChangedHintsOn(serverIds);
-  const hinted = new Set(serverIds.filter((_, index) => on[index]));
-  for (const { reader, objectKey } of kept) {
-    if (hinted.has(reader.serverId) && members.has(`${reader.viewerId}:${reader.serverId}`)) app.hints(reader, { app: app.id, object_key_sha256: objectKey });
-  }
+  if (!candidates.length) return recordEmpty();
+  await defaultShaper.dispatch(app, candidates, objectKeys.length, trailing, stillMembers);
 }
 
 const changed = createLinkCardChangedCoalescer({ send: (app, objectKeys, trailing) => sendLinkCardChangedNudges(app, objectKeys, trailing) });
 
-/** @internal Tests: forget this process's object and nudge budgets. */
+/** @internal Tests: forget this process's object and nudge budgets and clear any queued shaping work. */
 export function __resetLinkCardChangedLimitsForTests(): void {
   if (process.env.NODE_ENV !== "test") throw new Error("Link card changed hooks are test-only");
   entryCounter.clear();
   nudgeCounter.clear();
+  defaultShaper.clear();
+}
+
+/** @internal Tests: reset only the nudge window counter so a queued drain can be exercised without waiting 60 s. */
+export function __resetLinkCardChangedNudgeBudgetForTests(): void {
+  if (process.env.NODE_ENV !== "test") throw new Error("Link card changed hooks are test-only");
+  nudgeCounter.clear();
+}
+
+/** @internal Tests: current queued (reader, object) count for an App. */
+export function __queuedLinkCardChangedCountForTests(appId: string): number {
+  if (process.env.NODE_ENV !== "test") throw new Error("Link card changed hooks are test-only");
+  return defaultShaper.queuedCount(appId);
+}
+
+/** @internal Tests: fire an App's pending shaping drain immediately. */
+export async function __drainLinkCardChangedQueueForTests(appId: string): Promise<void> {
+  if (process.env.NODE_ENV !== "test") throw new Error("Link card changed hooks are test-only");
+  await defaultShaper.drainNow(appId);
 }

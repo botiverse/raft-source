@@ -1,5 +1,4 @@
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { eq } from "drizzle-orm";
 import { getDb } from "../db/index";
@@ -10,10 +9,6 @@ import { classifyHistoryAroundCursor, paginateHistoryProbe } from "./historyCurs
 import { applyHistoryThreadMetadata, getHistoryThreadParentMessageIds } from "./historyThreadMetadata";
 import { resolveReminderMsgId } from "./internal";
 
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 async function seedReminderMsgIdFixtures() {
   const db = getDb();

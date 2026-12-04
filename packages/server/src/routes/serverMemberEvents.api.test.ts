@@ -121,6 +121,13 @@ function serverHeaders(token: string, serverId: string) {
   return { Authorization: `Bearer ${token}`, "X-Server-Id": serverId, "Content-Type": "application/json" };
 }
 
+/** The member list of a credential holding `server` (without it there is none). */
+async function listedMembers(credential: Parameters<typeof getAppServerProjection>[0]) {
+  const projection = await getAppServerProjection(credential);
+  assert.ok(projection && "members" in projection);
+  return projection.members;
+}
+
 test.beforeEach(() => {
   __setAppWebhookEncryptionKeyForTests(Buffer.alloc(32, 7));
 });
@@ -337,7 +344,7 @@ test("an App reading the server's member list sees ordinary agents and people, n
     grantRevision: 1, groups: ["server" as const], audience: "test", expiresAt: new Date(Date.now() + 60_000),
   };
   const refOf = (principalId: string) => deriveAppMemberRef({ clientId: client.id, installationId: install!.id, principalId }).member_ref;
-  const members = (await getAppServerProjection(credential))!.members.map((member) => member.member_ref);
+  const members = (await listedMembers(credential)).map((member) => member.member_ref);
   assert.ok(members.includes(refOf(ordinary.id)), "an ordinary agent is listed");
   assert.ok(members.includes(refOf(owner.id)) && members.includes(refOf(signedIn.id)), "people are listed");
   assert.equal(members.includes(refOf(assistant.id)), false, "a personal assistant is not");
@@ -370,7 +377,7 @@ test("after an account deletion the app's server projection no longer lists the 
     grantRevision: 1, groups: ["server" as const], audience: "test", expiresAt: new Date(Date.now() + 60_000),
   };
   const refOf = (principalId: string) => deriveAppMemberRef({ clientId: client.id, installationId: install!.id, principalId }).member_ref;
-  const listed = async () => (await getAppServerProjection(credential))!.members.map((member) => member.member_ref);
+  const listed = async () => (await listedMembers(credential)).map((member) => member.member_ref);
   assert.ok((await listed()).includes(refOf(signedIn.id)));
 
   await getDb().insert(oauthUserConsents).values({ userId: signedIn.id, serverId: server.id, clientId: client.id, scopes: ["openid"] });

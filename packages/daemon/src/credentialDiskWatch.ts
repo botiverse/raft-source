@@ -12,8 +12,15 @@
 // the credential (`releaseInvalid(key, "credentials_changed")`, the cause a
 // web login releases with: both hosts' release paths, the server lift and the
 // account-switch restart follow from it). A missing source (a logout) never
-// releases. Provider limits are not released (Q-3: a token refresh is the
-// same account with the same quota).
+// releases. The credential's provider limits are released with it only when
+// the sign-in is another account (`limitsReleaseFor`: the account read now,
+// Codex `tokens.account_id` / Claude `oauthAccount.accountUuid`, is known and
+// differs from the last known one). An account that does not read (a file
+// caught mid-write: Claude Code rewrites `~/.claude.json` every session) is no
+// evidence: the last known one stays, and the first known read sets it. The
+// same account (a token refresh, a CLI's own write; or a runtime whose
+// account is not read) has the same quota: its quota hold is only read again
+// (`requestQuotaRecheck`), so just a usage read with room releases it.
 //
 // PR 3 (shared homes): after a daemon restart no record is held, but the
 // server may still pause agents on a runtime's machine-shared sign-in. While
@@ -24,7 +31,8 @@
 // present source that differs from it calls `onSharedCredentialsChanged`
 // once (a missing source never does), at most once per runtime every
 // SHARED_CREDENTIALS_CHANGE_MIN_GAP_MS (a change within the gap is reported
-// when it ends), so a source that churns costs one status query per gap.
+// when it ends), so a source that churns costs one status query per gap. The
+// same change settles the provider limits on that machine login as above.
 //
 // Fingerprints, digests and paths stay in this object's memory: a trace
 // carries the runtime, the key kind and the source kind only.
@@ -38,10 +46,13 @@ import {
   dirState,
   fileDigest,
   fileStatKey,
+  credentialAccountCheck,
   keychainState,
+  readCredentialAccount,
   NODE_CREDENTIAL_FS,
   onOwnCredentialWrite,
   raftRuntimeOfAuthRuntime,
+  type CredentialAccount,
   type CredentialEnv,
   type CredentialFs,
   type CredentialPartState,
@@ -51,11 +62,27 @@ import {
 } from "./credentialSource";
 import {
   providerLimitCredentialKeyKind,
+  sharedProviderLimitCredentialKey,
   type ProviderLimitChange,
   type ProviderLimitCredentialKey,
   type ProviderLimitLedger,
 } from "./providerLimitLedger";
 import { logger } from "./logger";
+import { credentialTrialsFor } from "./credentialTrials";
+
+/**
+ * Whether a credential source that changed releases its provider limits: only
+ * a sign-in to another account, a known account read now that differs from
+ * the last known one. An account that does not read is no evidence either way.
+ */
+export function limitsReleaseFor(before: CredentialAccount | null, now: CredentialAccount | null): boolean {
+  return before?.kind === "known" && now?.kind === "known" && credentialAccountCheck(before, now).check === "account_changed";
+}
+
+/** The account to keep as the baseline: a known one only (null until one reads). */
+function knownAccountOrNull(account: CredentialAccount | null): CredentialAccount | null {
+  return account?.kind === "known" ? account : null;
+}
 
 export const CREDENTIAL_DISK_CHECK_INTERVAL_MS = 30_000;
 /** The least time between two shared-home changes reported for one runtime (each costs a status query). */
@@ -96,6 +123,10 @@ interface WatchedCredential {
   key: ProviderLimitCredentialKey;
   source: CredentialSource;
   parts: WatchedPart[];
+  /** Reads the account the sign-in is now (null: not read for this runtime). */
+  readAccount: () => CredentialAccount | null;
+  /** The last known account (a read that did not know it leaves it); null until one reads. */
+  account: CredentialAccount | null;
 }
 
 /** A runtime's machine-shared credential source; `baseline` on each part is the last state seen. */
@@ -103,6 +134,8 @@ interface WatchedSharedHome {
   runtime: RuntimeAuthRuntime;
   source: CredentialSource;
   parts: WatchedPart[];
+  readAccount: () => CredentialAccount | null;
+  account: CredentialAccount | null;
   /** A change not reported yet (inside the gap after the last report). */
   pending: boolean;
   lastReportedAtMs: number | null;
@@ -151,9 +184,11 @@ export class CredentialDiskWatch {
     for (const runtime of [...this.shared.keys()]) if (!wanted.has(runtime)) this.shared.delete(runtime);
     for (const runtime of wanted) {
       if (this.shared.has(runtime)) continue;
-      const source = credentialSourceFor(raftRuntimeOfAuthRuntime(runtime), this.locationContext(this.deps.baseEnv()));
+      const ctx = this.locationContext(this.deps.baseEnv());
+      const source = credentialSourceFor(raftRuntimeOfAuthRuntime(runtime), ctx);
       if (!source) continue;
-      const home: WatchedSharedHome = { runtime, source, parts: source.parts.map((part) => ({ part, baseline: null })), pending: false, lastReportedAtMs: null };
+      const readAccount = () => this.readAccountAt(raftRuntimeOfAuthRuntime(runtime), ctx);
+      const home: WatchedSharedHome = { runtime, source, parts: source.parts.map((part) => ({ part, baseline: null })), readAccount, account: knownAccountOrNull(readAccount()), pending: false, lastReportedAtMs: null };
       this.shared.set(runtime, home);
       this.takeBaselines(home.parts, () => this.shared.get(runtime) === home);
     }
@@ -200,9 +235,10 @@ export class CredentialDiskWatch {
   }
 
   private watch(change: Extract<ProviderLimitChange, { kind: "invalid_recorded" }>): void {
-    const source = this.sourceOf(change);
-    if (!source) return;
-    const watched: WatchedCredential = { key: change.key, source, parts: source.parts.map((part) => ({ part, baseline: null })) };
+    const located = this.sourceOf(change);
+    if (!located) return;
+    const { source, readAccount } = located;
+    const watched: WatchedCredential = { key: change.key, source, parts: source.parts.map((part) => ({ part, baseline: null })), readAccount, account: knownAccountOrNull(readAccount()) };
     this.watched.set(change.key, watched);
     this.takeBaselines(watched.parts, () => this.watched.get(change.key) === watched);
     this.syncTimer();
@@ -230,18 +266,48 @@ export class CredentialDiskWatch {
     };
   }
 
-  private sourceOf(change: Extract<ProviderLimitChange, { kind: "invalid_recorded" }>): CredentialSource | null {
+  private sourceOf(change: Extract<ProviderLimitChange, { kind: "invalid_recorded" }>): { source: CredentialSource; readAccount: () => CredentialAccount | null } | null {
     const baseEnv = this.deps.baseEnv();
-    const ctx = (env: CredentialEnv) => this.locationContext(env);
+    const located = (runtime: string, env: CredentialEnv) => {
+      const ctx = this.locationContext(env);
+      const source = credentialSourceFor(runtime, ctx);
+      return source ? { source, readAccount: () => this.readAccountAt(runtime, ctx) } : null;
+    };
     if (providerLimitCredentialKeyKind(change.key) === "shared") {
       // A shared sign-in is the daemon's own (its web login writes there).
       const authRuntime = change.key.slice("shared:".length) as RuntimeAuthRuntime;
-      return credentialSourceFor(raftRuntimeOfAuthRuntime(authRuntime), ctx(baseEnv));
+      return located(raftRuntimeOfAuthRuntime(authRuntime), baseEnv);
     }
     // An agent's own credential: where its runtime looks, under its own env (B8).
     const config = change.recorderConfig;
     if (!config) return null;
-    return credentialSourceFor(config.runtime || "claude", ctx(agentCredentialEnv(config, baseEnv)));
+    return located(config.runtime || "claude", agentCredentialEnv(config, baseEnv));
+  }
+
+  private readAccountAt(runtime: string, ctx: ReturnType<CredentialDiskWatch["locationContext"]>): CredentialAccount | null {
+    try {
+      return readCredentialAccount(runtime, ctx, this.fs);
+    } catch {
+      return { kind: "unknown" };
+    }
+  }
+
+  /**
+   * The credential `key` changed on disk: its provider limits are released
+   * when it now signs in as another account; otherwise its quota hold is
+   * read again. Returns how many limits were released.
+   */
+  private settleLimits(key: ProviderLimitCredentialKey, watched: { readAccount: () => CredentialAccount | null; account: CredentialAccount | null }, nowMs: number): { released: number; accountChanged: boolean } {
+    const now = watched.readAccount();
+    const accountChanged = limitsReleaseFor(watched.account, now);
+    // An unknown read keeps the last known account; a known one becomes it.
+    if (now?.kind === "known") watched.account = now;
+    if (!accountChanged) {
+      if (this.deps.ledger.has(key)) credentialTrialsFor(this.deps.ledger).requestQuotaRecheck(key);
+      return { released: 0, accountChanged };
+    }
+    // `daemon`: both hosts end the waits these limits armed.
+    return { released: this.deps.ledger.releaseMatching(key, "credentials_changed", { host: "daemon" }, () => true, nowMs).length, accountChanged };
   }
 
   private syncTimer(): void {
@@ -319,10 +385,15 @@ export class CredentialDiskWatch {
       if (home.lastReportedAtMs !== null && nowMs - home.lastReportedAtMs < SHARED_CREDENTIALS_CHANGE_MIN_GAP_MS) continue;
       home.pending = false;
       home.lastReportedAtMs = nowMs;
+      // The machine login's provider limits end on another account, else
+      // its quota is read again (a held invalid record has its own watch).
+      const limits = this.settleLimits(sharedProviderLimitCredentialKey(home.runtime), home, nowMs);
       this.deps.recordEvent("daemon.credential.shared_disk_change", {
         runtime: home.source.runtime,
         credential_key_kind: "shared",
         source_kind: credentialSourceKinds(home.source),
+        provider_limits_released: limits.released,
+        account_changed: limits.accountChanged,
       });
       try {
         this.deps.onSharedCredentialsChanged?.(home.runtime);
@@ -334,8 +405,10 @@ export class CredentialDiskWatch {
 
   private release(watched: WatchedCredential): void {
     let released: ReturnType<ProviderLimitLedger["releaseInvalid"]> = [];
+    let limitsReleased = 0;
     try {
       released = this.deps.ledger.releaseInvalid(watched.key, "credentials_changed", { host: "legacy" });
+      limitsReleased = this.settleLimits(watched.key, watched, (this.deps.now ?? Date.now)()).released;
     } finally {
       // Released (the listener already dropped it), or nothing was left to release.
       if (this.watched.get(watched.key) === watched) {
@@ -343,7 +416,7 @@ export class CredentialDiskWatch {
         this.syncTimer();
       }
     }
-    if (released.length === 0) return;
+    if (released.length === 0 && limitsReleased === 0) return;
     this.deps.recordEvent("daemon.credential.disk_change_release", {
       runtime: watched.source.runtime,
       credential_key_kind: providerLimitCredentialKeyKind(watched.key),
@@ -351,8 +424,9 @@ export class CredentialDiskWatch {
       release_cause: "credentials_changed",
       credential_invalid_released: released.length,
       credential_invalid_reason: released.map((each) => each.invalidReason).join(","),
+      provider_limits_released: limitsReleased,
     });
-    logger.info(`[Daemon] ${watched.source.runtime} credentials changed on disk; ${released.length} invalid record(s) released`);
+    logger.info(`[Daemon] ${watched.source.runtime} credentials changed on disk; ${released.length} invalid record(s) and ${limitsReleased} provider limit(s) released`);
   }
 
   /** The daemon rewrote `target` itself (Kimi's token refresh): that content is the new baseline, not a user's sign-in. */

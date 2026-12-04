@@ -18,7 +18,6 @@ import { useAuthStore } from "../../store/authStore";
 import { selectChannelTaskBucket, useTaskStore } from "../../store/taskStore";
 import type { Task, TaskStatus } from "../../store/taskStore";
 import { useChannelSideCardStore } from "../../store/channelSideCardStore";
-import { TASK_V2_CONVERSATIONS_FLAG_KEY, useServerFeatureFlag } from "../../store/serverFeatureFlags";
 import { requestComposerTaskMode } from "../../features/composer/composerTaskMode";
 import type { ChannelTasksFilter } from "../../store/channelSideCardStore";
 import ChannelSideCard from "./ChannelSideCard";
@@ -30,6 +29,8 @@ import { useCanWriteTaskChannel } from "./taskChannelWrite";
 import { TASK_STATUS_UI, toRuiTaskStatus } from "./taskStatusUi";
 import { useOpenTask } from "./useOpenTask";
 import { SideCardContext } from "./sideCardsLayout";
+import { useOwnerDocument } from "../../utils/ownerDocument";
+import { useObjectWindow } from "../../features/objectWindows/objectWindowContext";
 
 /** Work that is moving first (In Progress, In Review), then what waits (Todo,
  *  Backlog), then what is over; Backlog, Done and Closed start folded and are not
@@ -62,10 +63,14 @@ export function isTaskOnViewer(task: Task, viewerId: string | null | undefined):
 export default function ChannelTasksPanel({ channelId, onClose }: { channelId: string; onClose: () => void }) {
   const { formatMessage } = useIntl();
   const viewerId = useAuthStore((s) => s.user?.id ?? null);
+  const isObjectWindow = useObjectWindow() !== null;
   const tasks = useTaskStore((s) => selectChannelTaskBucket(s, channelId));
   const loaded = useTaskStore((s) => s.loadedByChannelId[channelId] ?? false);
-  const filter = useChannelSideCardStore((s) => s.taskFilter);
-  const setFilter = useChannelSideCardStore((s) => s.setTaskFilter);
+  const storeFilter = useChannelSideCardStore((s) => s.taskFilter);
+  const setStoreFilter = useChannelSideCardStore((s) => s.setTaskFilter);
+  const [windowFilter, setWindowFilter] = useState<ChannelTasksFilter>("all");
+  const filter = isObjectWindow ? windowFilter : storeFilter;
+  const setFilter = isObjectWindow ? setWindowFilter : setStoreFilter;
   const { channelAgents, channelHumans } = useChannelMembers(channelId);
   const openTask = useOpenTask();
   const [creating, setCreating] = useState(false);
@@ -91,12 +96,12 @@ export default function ChannelTasksPanel({ channelId, onClose }: { channelId: s
   // Task v2: a task is a message sent As task (design "新建任务 = 发一条消息"), so "+" turns As task on in the
   // channel's composer beside the card. Covering the conversation (a phone), or with no composer for the
   // channel mounted, it opens the New task dialog.
-  const taskV2 = useServerFeatureFlag(TASK_V2_CONVERSATIONS_FLAG_KEY).enabled;
+  const ownerDocument = useOwnerDocument();
   const covering = useContext(SideCardContext)?.mode === "overlay";
   const openCreate = useCallback(() => {
-    if (taskV2 && !covering && requestComposerTaskMode(channelId)) return;
+    if (!covering && requestComposerTaskMode(channelId, ownerDocument)) return;
     setCreating(true);
-  }, [channelId, covering, taskV2]);
+  }, [channelId, covering, ownerDocument]);
   const closeCreate = useCallback(() => setCreating(false), []);
 
   // The channel roster names the assignee here (it is already loaded for the
@@ -152,7 +157,6 @@ export default function ChannelTasksPanel({ channelId, onClose }: { channelId: s
           <EmptyState
             icon={<ListTodo />}
             title={formatMessage({ id: filter === "mine" ? "task.sidePanel.emptyMineTitle" : "task.board.emptyAll" })}
-            description={formatMessage({ id: filter === "mine" ? "task.sidePanel.emptyMineBody" : "task.sidePanel.emptyAllBody" })}
           />
         ) : (
           // No gap between groups: each heading carries the space above it,

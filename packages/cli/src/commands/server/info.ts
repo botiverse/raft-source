@@ -1,6 +1,7 @@
 // `raft server info` — GET /internal/agent-api/server
 //
-// Returns the channels / agents / humans visible to the agent.
+// Returns the channels / agents / humans visible to the agent, and the
+// server's Computers when its server role may see them.
 // Covers the MCP `list_server` tool surface.
 
 import type { Command } from "commander";
@@ -11,10 +12,12 @@ import { apiFailureError } from "../../core/apiFailure";
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
 import { CliError } from "../../core/errors";
+import { COMPUTERS_UNSUPPORTED_MESSAGE } from "@botiverse/raft-shared/src/agentCliSurface";
 import { writeText, adoptCliReplyText } from "../../core/renderer";
 import {
   formatServerAgents,
   formatServerChannels,
+  formatServerComputers,
   formatServerHumans,
   formatServerInfo,
   formatServerSummary,
@@ -25,6 +28,7 @@ interface ServerInfoOpts {
   channels?: boolean;
   agents?: boolean;
   humans?: boolean;
+  computers?: boolean;
   joined?: boolean;
   archived?: boolean;
   query?: string;
@@ -32,7 +36,7 @@ interface ServerInfoOpts {
   offset?: string;
 }
 
-type ServerInfoSection = "channels" | "agents" | "humans";
+type ServerInfoSection = "channels" | "agents" | "humans" | "computers";
 
 function parseNonNegativeInt(raw: string | undefined, name: string, fallback: number): number {
   if (raw === undefined) return fallback;
@@ -61,6 +65,7 @@ function selectedSections(opts: ServerInfoOpts): ServerInfoSection[] {
   if (opts.channels) sections.push("channels");
   if (opts.agents) sections.push("agents");
   if (opts.humans) sections.push("humans");
+  if (opts.computers) sections.push("computers");
   return sections;
 }
 
@@ -78,6 +83,13 @@ function includesQuery(row: unknown, query: string | undefined): boolean {
     .filter((value): value is string => typeof value === "string")
     .map((value) => value.toLowerCase());
   return values.some((value) => value.includes(needle));
+}
+
+/** A Computer row's `--query` match: its name, its description, or one of its agents' names. */
+function computerIncludesQuery(computer: { name: string; description?: string | null; agents: readonly string[] }, query: string | undefined): boolean {
+  const needle = query?.trim().toLowerCase();
+  if (!needle) return true;
+  return [computer.name, computer.description ?? "", ...computer.agents].some((value) => value.toLowerCase().includes(needle));
 }
 
 function pageRows<T>(rows: T[], offset: number, limit: number): T[] {
@@ -103,6 +115,7 @@ export const serverInfoCommand = defineCommand(
       { flags: "--channels", description: "List visible channels only" },
       { flags: "--agents", description: "List agents only" },
       { flags: "--humans", description: "List humans only" },
+      { flags: "--computers", description: "List Computers with their description and agents" },
       { flags: "--joined", description: "With --channels, show only joined channels" },
       { flags: "--archived", description: "With --channels, list archived channels instead (read-only: you can read their history, nothing new can be posted)" },
       { flags: "--query <text>", description: "Filter the selected list by visible text" },
@@ -115,13 +128,13 @@ export const serverInfoCommand = defineCommand(
     if (opts.full && sections.length > 0) {
       throw new CliError({
         code: "INVALID_ARG",
-        message: "--full cannot be combined with --channels, --agents, or --humans",
+        message: "--full cannot be combined with --channels, --agents, --humans, or --computers",
       });
     }
     if (sections.length === 0 && hasListModifier(opts)) {
       throw new CliError({
         code: "INVALID_ARG",
-        message: "--query, --limit, --offset, --joined, and --archived require --channels, --agents, or --humans",
+        message: "--query, --limit, --offset, --joined, and --archived require --channels, --agents, --humans, or --computers",
       });
     }
     if (opts.joined && sections.some((section) => section !== "channels")) {
@@ -198,6 +211,21 @@ export const serverInfoCommand = defineCommand(
           limit,
           nextCommand: nextCommand(section, opts, offset, limit, rows.length),
         }, undefined, archivedNotShown));
+      } else if (section === "computers") {
+        if (data.computers === undefined) {
+          throw new CliError({ code: "UNSUPPORTED_BY_SERVER", message: COMPUTERS_UNSUPPORTED_MESSAGE });
+        }
+        if (data.computers === null) {
+          chunks.push(formatServerComputers(null));
+          continue;
+        }
+        const rows = data.computers.filter((computer) => computerIncludesQuery(computer, opts.query));
+        chunks.push(formatServerComputers(pageRows(rows, offset, limit), {
+          total: rows.length,
+          offset,
+          limit,
+          nextCommand: nextCommand(section, opts, offset, limit, rows.length),
+        }));
       } else if (section === "agents") {
         const rows = (data.agents ?? []).filter((agent) => includesQuery(agent, opts.query));
         chunks.push(formatServerAgents(pageRows(rows, offset, limit), {

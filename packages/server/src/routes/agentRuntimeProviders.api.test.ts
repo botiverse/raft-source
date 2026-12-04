@@ -5,6 +5,7 @@
 // credentials before the provider DELETE, and cross-server isolation.
 import { tokenForHuman, fixturePasswordHash } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
+import { unknownRouteBody } from "../lib/unknownRoute";
 import { seedBoundGuest } from "../test/guestFixture";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -43,7 +44,7 @@ import { fireDueHostedCindyRecaps, getHostedOnboardingAgentState, HOSTED_CINDY_R
 import { triggerOwnerOnboardingOnAgentActivation } from "../services/onboardingService";
 import { createAppReminder } from "../apps/reminder/crud";
 import { createMessage } from "../services/messageService";
-import { inboxNotificationFacts, messages, reminders } from "../db/schema";
+import { channels, inboxNotificationFacts, messages, reminders } from "../db/schema";
 import { ANTIPROTON_CINDY_FEATURE_FLAG_KEY, ANTIPROTON_MODEL_PICKER_FEATURE_FLAG_KEY, createFeatureFlag, createFeatureFlagRule, setFeatureFlagKillSwitch } from "../services/featureFlagService";
 import { buildCindyMemoryMd, buildCindySeedFiles, EXTERNAL_AGENT_RUNTIME_ID, EXTERNAL_AGENT_RUNTIME_MODEL, GENERIC_RUNTIME_ERROR_MESSAGE } from "@botiverse/raft-shared";
 import { createHash } from "node:crypto";
@@ -1045,6 +1046,37 @@ test("a hosted agent's model is read and picked through the provider, by Raft ag
   });
 });
 
+test("hosted_runtime_not_offered comes only after the viewer check: someone who may not look gets the 403, in every route family", async ({ app }) => {
+  await withEnv(async () => {
+    const fake = await startFakeProvider();
+    try {
+      // No cloud agents on this server, and a plain agent: what the owner may learn, the member may not.
+      const a = await setupServer(app.baseUrl, "not-offered-viewer-first");
+      const plainRes = await a.owner.send("POST", "/agents", { name: "not-offered-plain", external: true });
+      const plain = await plainRes.json() as { id: string };
+      assert.equal(plainRes.status, 200, JSON.stringify(plain));
+      const errorOf = async (res: Response) => ({ status: res.status, code: (await res.json() as { code?: string }).code });
+      const families: Array<[string, (client: ReturnType<typeof api>) => Promise<Response>, number]> = [
+        ["hosted runtime", (client) => client.get(`/agents/${plain.id}/hosted-runtime`), 404],
+        ["hosted runtime usage", (client) => client.get(`/agents/${plain.id}/hosted-runtime/usage`), 404],
+        ["hosted runtime model", (client) => client.get(`/agents/${plain.id}/hosted-runtime/model`), 404],
+        ["hosted runtime model change", (client) => client.send("PUT", `/agents/${plain.id}/hosted-runtime/model`, { model: null }), 404],
+        ["hosted runtime retry", (client) => client.send("POST", `/agents/${plain.id}/hosted-runtime/retry`, {}), 404],
+        ["connections", (client) => client.get(`/agents/${plain.id}/connections/github`), 400],
+        ["billing spend", (client) => client.get("/billing/hosted-runtime-usage"), 404],
+      ];
+      for (const [family, ask, ownerStatus] of families) {
+        assert.deepEqual(await errorOf(await ask(a.owner)), { status: ownerStatus, code: "hosted_runtime_not_offered" }, `${family}: the owner`);
+        const refused = await errorOf(await ask(a.member));
+        assert.equal(refused.status, 403, `${family}: the member`);
+        assert.notEqual(refused.code, "hosted_runtime_not_offered", `${family}: the member`);
+      }
+    } finally {
+      await fake.close();
+    }
+  });
+});
+
 test("an external agent without a hosted runtime keeps the machine workspace path and has no usage", async ({ app }) => {
   await withEnv(async () => {
     const fake = await startFakeProvider();
@@ -1062,7 +1094,7 @@ test("an external agent without a hosted runtime keeps the machine workspace pat
       }
       const usage = await a.owner.get(`/agents/${plain.id}/hosted-runtime/usage`);
       assert.equal(usage.status, 404);
-      assert.equal((await usage.json() as { code: string }).code, "hosted_runtime_missing");
+      assert.equal((await usage.json() as { code: string }).code, "hosted_runtime_not_offered");
       assert.equal(fake.requests.length, before, "no provider call for a non-hosted agent");
     } finally {
       await fake.close();
@@ -1263,7 +1295,7 @@ test("connection status resolves connectedBy, disconnect deletes, provider 404 m
       ], "exactly one follow-up agent lookup");
       const startUnsupported = await a.owner.send("POST", path, {});
       assert.equal(startUnsupported.status, 409);
-      assert.equal((await startUnsupported.json() as { code: string }).code, "agent_connection_unsupported");
+      assert.equal((await startUnsupported.json() as { code: string }).code, "hosted_runtime_not_offered");
 
       // Connections 404 + agent lookup 404: the provider no longer knows the agent (stale provisioning).
       const missingMessage = `no provisioned agent made from Raft agent ${created.id}`;
@@ -1298,7 +1330,7 @@ test("connection status resolves connectedBy, disconnect deletes, provider 404 m
       const connectionsBefore = connectionRequests(fake).length;
       const refused = await a.owner.send("POST", `/agents/${plain.id}/connections/github`, {});
       assert.equal(refused.status, 400);
-      assert.equal((await refused.json() as { code: string }).code, "agent_connection_not_provider_backed");
+      assert.equal((await refused.json() as { code: string }).code, "hosted_runtime_not_offered");
       assert.equal(connectionRequests(fake).length, connectionsBefore);
 
       // Another server cannot address the agent.
@@ -1900,7 +1932,7 @@ test("reconnecting a connector in place needs the connector's creator or an owne
       assert.equal((await gone.json() as { code: string }).code, "agent_connection_connector_not_found");
       const plain = await reconnect(a.creator, {});
       assert.equal(plain.status, 409);
-      assert.equal((await plain.json() as { code: string }).code, "agent_connection_unsupported", "a plain connect's 404 is still classified as before");
+      assert.equal((await plain.json() as { code: string }).code, "hosted_runtime_not_offered", "a plain connect's 404 is still classified as before");
       answers(() => notFound, { status: 404, body: { error: { code: "not_found", message: `no provisioned agent made from Raft agent ${created.id}` } } });
       const agentGone = await reconnect(a.creator, { connectorId: "con_creator" });
       assert.equal(agentGone.status, 409);
@@ -2237,7 +2269,7 @@ test("server spend is proxied for owners and admins, with provider agent ids map
       assert.equal(call.path, `/provision/usage?raftServerId=${a.server.id}&bucket=month`);
 
       fake.next(() => ({ status: 404, body: { error: { code: "not_found", message: "no tenant" } } }));
-      assert.deepEqual(await errorOf(await a.owner.get(spend)), { status: 404, code: "hosted_runtime_spend_not_enabled" });
+      assert.deepEqual(await errorOf(await a.owner.get(spend)), { status: 404, code: "hosted_runtime_not_offered" });
       fake.next(() => ({ status: 400, body: { error: { code: "invalid", message: "bad window" } } }));
       assert.deepEqual(await errorOf(await a.owner.get(spend)), { status: 400, code: "hosted_runtime_spend_invalid_query" });
       fake.next(() => ({ status: 503, body: { error: { code: "busy", message: "later" } } }));
@@ -2253,7 +2285,7 @@ test("server spend is proxied for owners and admins, with provider agent ids map
       // Kill switch: the card is hidden and the provider is not asked.
       await setFeatureFlagKillSwitch(ANTIPROTON_HOSTED_RUNTIME_FEATURE_FLAG_KEY, true);
       const beforeOff = fake.requests.length;
-      assert.deepEqual(await errorOf(await a.owner.get(spend)), { status: 404, code: "hosted_runtime_spend_not_enabled" });
+      assert.deepEqual(await errorOf(await a.owner.get(spend)), { status: 404, code: "hosted_runtime_not_offered" });
       assert.equal(fake.requests.length, beforeOff);
     } finally {
       await setFeatureFlagKillSwitch(ANTIPROTON_HOSTED_RUNTIME_FEATURE_FLAG_KEY, false);
@@ -2510,6 +2542,23 @@ test("the server fires a ready hosted Cindy's Day-2 recap once and posts her wak
         eq(inboxNotificationFacts.receiverId, cindy.id),
       ));
       assert.equal(herFact?.unreadEligible, true);
+
+      // An anchor inside a thread (the D2 anchor is always a top-level opener):
+      // threads never nest, so the recap fires undelivered; the sweep goes on.
+      const threadAnchor = await createMessage(ownerThread.id, "user", owner.id, "a reply under the owner's note");
+      await createAppReminder({
+        serverId: server.id,
+        ownerAgentId: cindy.id,
+        targetChannelId: channel!.id,
+        msgId: threadAnchor.id,
+        title: "D2 recap: anchored inside a thread.",
+        fireAt: new Date(Date.now() - 1_000),
+        payload: { kind: "onboarding_d2_recap" },
+        recurrence: null,
+        createdBy: { type: "agent", id: cindy.id },
+      });
+      assert.deepEqual(await sweep(), { due: 1, fired: 1, delivered: 0 });
+      assert.deepEqual(await getDb().select({ id: channels.id }).from(channels).where(eq(channels.parentMessageId, threadAnchor.id)), [], "no nested thread");
     } finally {
       await fake.close();
     }
@@ -2640,11 +2689,11 @@ test("staging test entry: the owner creates a hosted Cindy without antiproton_ci
       assert.equal(again.status, 409);
       assert.deepEqual(await again.json(), { error: "This server already has its onboarding agent.", code: "onboarding_agent_exists", onboardingAgentId: agentId });
 
-      // Off staging, even the owner of a server that has her gets the neutral 404.
+      // Off staging, even the owner of a server that has her gets the unknown-route 404: the route isn't there.
       delete process.env.DEPLOYMENT_ENV;
       const offStaging = await ownerApi.send("POST", `/servers/${server.id}/hosted-cindy`);
       assert.equal(offStaging.status, 404);
-      assert.deepEqual(await offStaging.json(), { error: "Not found", code: "hosted_cindy_test_entry_unavailable", errorCode: "hosted_cindy_test_entry_unavailable" });
+      assert.deepEqual(await offStaging.json(), unknownRouteBody(`/api/servers/${server.id}/hosted-cindy`));
       process.env.DEPLOYMENT_ENV = "staging";
 
       // The hosted runtime is still required.

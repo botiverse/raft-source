@@ -67,6 +67,7 @@ function MoveAgentDialog({ agent, onClose, onStarted }: { agent: Agent; onClose:
   }, [onClose, onStarted]);
   return (
     <AgentMigrationDialog
+      entry="account_deletion"
       agent={agent}
       machines={machines}
       sourceMachineId={agent.machineId ?? null}

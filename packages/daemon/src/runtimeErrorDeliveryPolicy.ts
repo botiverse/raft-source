@@ -57,6 +57,11 @@ export interface RuntimeProviderLimit {
   resetsAt?: string;
   /** The limiting window, when the runtime named one (Claude Code's `rateLimitType`, e.g. `seven_day`). */
   rateLimitType?: ProviderQuotaRateLimitType;
+  /**
+   * #proj-runtime:#102: the Claude per-model window the refusal named
+   * ("Fable", claudeQuotaHitModelWindow): the limit is that model's alone.
+   */
+  modelWindow?: string;
 }
 
 /**
@@ -200,7 +205,18 @@ const RATE_LIMIT_WINDOW_LABELS: Readonly<Record<ProviderQuotaRateLimitType, stri
  * agent on the same shared sign-in, a process restored into the wait): fixed
  * text with the window and the reported reset, as the error path appends it.
  */
-export function formatProviderLimitHeldDetail(limit: { resetsAt?: string; rateLimitType?: ProviderQuotaRateLimitType }): string {
+export function formatProviderLimitHeldDetail(limit: {
+  resetsAt?: string;
+  rateLimitType?: ProviderQuotaRateLimitType;
+  modelWindow?: string;
+}): string {
+  if (limit.modelWindow) {
+    // #proj-runtime:#102: one model's window (Claude's per-model windows are
+    // weekly): name the model, and that the sign-in's other models still run.
+    const base = `The weekly ${limit.modelWindow} usage limit of this agent's provider account is used up; `
+      + `its messages wait until it resets (agents on other models keep running)`;
+    return limit.resetsAt ? `${base} (limit resets at ${limit.resetsAt})` : base;
+  }
   const window = limit.rateLimitType ? `${RATE_LIMIT_WINDOW_LABELS[limit.rateLimitType]} ` : "";
   const base = `The ${window}usage limit of this agent's provider account is used up; its messages wait until it resets`;
   return limit.resetsAt ? `${base} (limit resets at ${limit.resetsAt})` : base;

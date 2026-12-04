@@ -36,6 +36,7 @@ test("complete commands: target forms", () => {
 test("complete commands: --peer-kind is applied the way the CLI applies it", () => {
   assert.equal(complete("raft message send --target dm:@sam --peer-kind agent <<'EOF'\nx\nEOF"), "dm:@sam~agent");
   assert.equal(complete("raft message send --peer-kind=human --target 'dm:@sam:abcd1234' <<'EOF'\nx\nEOF"), "dm:@sam~human:abcd1234");
+  assert.equal(complete("raft message send --peer-kind=human --target 'dm:@sam:fceca319-cd62-4509-b8d1-27f1b96c52d1' <<'EOF'\nx\nEOF"), "dm:@sam~human:fceca319-cd62-4509-b8d1-27f1b96c52d1");
   assert.equal(complete("raft message send --target dm:@sam~agent --peer-kind agent"), "dm:@sam~agent");
   // The CLI refuses these, so nothing is sent.
   assert.equal(complete("raft message send --target dm:@sam~human --peer-kind agent"), null);

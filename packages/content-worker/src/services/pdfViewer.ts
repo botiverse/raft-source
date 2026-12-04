@@ -13,10 +13,13 @@
  * page has, and nothing in the frame or its CSP is loosened for it.
  *
  * pdf.js is the pinned pdfjs-dist, carried in the Worker's bundle
- * (pdfjsAssets.ts) and served under the version as `_raft-pdf/…`: no CDN, no
- * other origin. PDF scripting (quickjs) and XFA stay off. Code in a PDF could
- * only ever run on the Artifact's own origin, which runs the Artifact's code
- * anyway.
+ * (pdfjsAssets.ts) and served on the Artifact's own origin at the unsealed,
+ * version-pinned `/_raft/static/pdfjs@<version>/…` path (staticAssets.ts,
+ * `public, max-age=31536000, immutable`) so browsers and WebViews cache the
+ * 1.7 MB viewer across reopens: no CDN, no other origin, and the PDF bytes
+ * themselves stay behind the version's sealed path. PDF scripting (quickjs)
+ * and XFA stay off. Code in a PDF could only ever run on the Artifact's own
+ * origin, which runs the Artifact's code anyway.
  *
  * Over each page's canvas lies its text (pdf.js's `TextLayer`, with the few
  * rules of pdf.js's own style sheet it needs, inline: nothing is fetched for
@@ -27,10 +30,10 @@
  * work on a PDF as on any page, with no change to the frame or its CSP.
  * Checked in a browser by scripts/raft-content-pdf-text-browser-smoke.ts.
  */
-import { PDFJS_ASSETS } from "./pdfjsAssets";
+import { PDFJS_ASSETS, PDFJS_VERSION } from "./pdfjsAssets";
 
-/** The viewer's directory under the version (its files win over a version's own at these paths). */
-export const PDF_VIEWER_DIR = "_raft-pdf/";
+/** Immutable static prefix for the pinned pdfjs-dist assets on the Artifact's own origin. */
+export const PDFJS_STATIC_DIR = `/_raft/static/pdfjs@${PDFJS_VERSION}/`;
 
 /** The viewer page of a PDF entry: `report.pdf` opens as `report.pdf.html`, beside it. */
 export const pdfViewerPath = (entry: string): string => `${entry}.html`;
@@ -38,13 +41,13 @@ export const pdfViewerPath = (entry: string): string => `${entry}.html`;
 type Asset = { readonly bytes: Uint8Array; readonly sha256: string };
 let assets: ReadonlyMap<string, Asset> | null = null;
 
-/** pdf.js's files by their path in the version (made once per isolate, when a PDF is first served). */
+/** pdf.js's files by their relative path under PDFJS_STATIC_DIR (made once per isolate). */
 export function pdfViewerFiles(): ReadonlyMap<string, Asset> {
   if (assets === null) {
     const encoder = new TextEncoder();
     assets = new Map(
       PDFJS_ASSETS.map(([path, content, _size, sha256]) => [
-        `${PDF_VIEWER_DIR}${path}`,
+        path,
         { bytes: typeof content === "string" ? encoder.encode(content) : new Uint8Array(content), sha256 },
       ]),
     );
@@ -84,12 +87,11 @@ const literal = (text: string) => JSON.stringify(text).replace(/</g, "\\u003c");
  * (Chromium's PDFs write 页 as the radical ⻚), so words typed in the find
  * bar are found.
  *
- * Relative addresses only: the page runs at the version's own address (the
- * frame's sealed files path), its files beside it.
+ * Same-origin addresses only: the page runs at the version's sealed address
+ * (reading `./<file>` beside it), while `pdf.js` and its worker/CMaps/fonts
+ * load from the origin's immutable `PDFJS_STATIC_DIR`.
  */
 export function pdfViewerPage(entry: string, title: string): string {
-  const depth = entry.split("/").length - 1;
-  const up = "../".repeat(depth);
   const file = encodeURIComponent(entry.slice(entry.lastIndexOf("/") + 1));
   const name = title.trim() || entry.slice(entry.lastIndexOf("/") + 1);
   return `<!doctype html>
@@ -118,9 +120,9 @@ html,body{margin:0;background:#e9e9ed}
 </style></head>
 <body><p id="status" role="status">Loading the PDF…</p><main id="pages" aria-label="${html(name)}"></main>
 <script type="module">
-import * as pdfjs from ${literal(`./${up}${PDF_VIEWER_DIR}pdf.min.mjs`)};
+import * as pdfjs from ${literal(`${PDFJS_STATIC_DIR}pdf.min.mjs`)};
 const here = (path) => new URL(path, document.baseURI).href;
-const assets = here(${literal(`./${up}${PDF_VIEWER_DIR}`)});
+const assets = here(${literal(PDFJS_STATIC_DIR)});
 pdfjs.GlobalWorkerOptions.workerSrc = assets + "pdf.worker.min.mjs";
 const status = document.getElementById("status");
 const box = document.getElementById("pages");

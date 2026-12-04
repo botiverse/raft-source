@@ -17,13 +17,13 @@ import {
   currentTimeMs,
   formatAgentThreadTargetCheck,
   MESSAGE_CARD_LIMITS,
-  formatAgentDeliveredToAgentsLine,
+  formatAgentSendDeliveryLines,
   formatTaskTargetUseTaskCommand,
   heldSendNothing,
-  normalizeAgentDeliveredToAgents,
   parseAgentTaskRef,
   renderAgentHoldPreview,
   structuredRaftMentionStillAppears,
+  stripLeadingBom,
   TASK_TARGET_USE_TASK_COMMAND_ERROR_CODE,
   CONTINUATIONS_PILOT_RUNTIMES,
 } from "@botiverse/raft-shared/src/agentCliSurface";
@@ -49,7 +49,7 @@ import { countRendered } from "../../ax/renderCounts";
 import { cliTraceRuntime } from "../../transportTrace";
 import { attachOnEverySend, fetchSendAttachment } from "../../ax/sendAttachment";
 import { rateLimitedCliError, rateLimitedResponse } from "../../core/apiFailure";
-import { CliError, CliExit, cliError } from "../../core/errors";
+import { CliError, CliExit, cliError, listedCliErrorCode } from "../../core/errors";
 import { adoptCliReplyText, writeDiagnostic, writeJson, writeText, NL, type CliReplyText } from "../../core/renderer";
 import { elideSeenSenders } from "./_senderElision";
 import {
@@ -88,6 +88,7 @@ import {
   formatCardStdinDeadlineDiagnostic,
   formatMessageCardNotStored,
   formatMessageCardSentHint,
+  formatReusedChannelNameNote,
   formatSentChannelCard,
   formatSentPeerCard,
   formatSendAttachment,
@@ -280,7 +281,9 @@ export async function resolveSendContent(input: NodeJS.ReadableStream = process.
     throw new SendContentError("MISSING_CONTENT", missingContentMessage());
   }
 
-  const content = await readStream(input);
+  // A leading U+FEFF (PowerShell adds one to piped text) is not content; the
+  // Server strips it too.
+  const content = stripLeadingBom(await readStream(input));
   if (content.trim().length === 0) {
     throw new SendContentError("MISSING_CONTENT", missingContentMessage());
   }
@@ -360,6 +363,7 @@ export async function resolveOptionalSendContent(
   if (outcome === "deadline") {
     options.onNoBytesWithinWindow?.();
   }
+  content = stripLeadingBom(content);
   return content.length > 0 ? content : undefined;
 }
 
@@ -703,7 +707,7 @@ function discardSavedDraft(
     return;
   }
   const identityChanged = () => cliError(
-    "SAVED_DRAFT_IDENTITY_CHANGED",
+    undefined,
     [
       "The saved draft no longer matches the expected idempotency key.",
       "Nothing was discarded: the current draft belongs to a different logical send.",
@@ -786,7 +790,7 @@ async function sendWithReconciliation(
         if (initialFailure !== undefined) throw initialFailure;
         throw markSendFailureDraftSaved(
           cliError(
-            originalResponse && originalResponse.status >= 500 ? "SERVER_5XX" : "SEND_FAILED",
+            originalResponse && originalResponse.status >= 500 ? "SERVER_5XX" : undefined,
             originalResponse?.error ?? `HTTP ${originalResponse?.status ?? 500}`,
           ),
           true,
@@ -809,7 +813,7 @@ async function sendWithReconciliation(
           const originalDraftStillSaved =
             getSavedDraft(agentId, target)?.idempotencyKey === idempotencyKey;
           throw markIdempotentReplayFailure(
-            cliError(res.status >= 500 ? "SERVER_5XX" : "SEND_FAILED", res.error ?? `HTTP ${res.status}`),
+            cliError(res.status >= 500 ? "SERVER_5XX" : undefined, res.error ?? `HTTP ${res.status}`),
             target,
             idempotencyKey,
             originalDraftStillSaved,
@@ -819,7 +823,7 @@ async function sendWithReconciliation(
         if (initialFailure !== undefined) throw initialFailure;
         throw markSendFailureDraftSaved(
           cliError(
-            originalResponse && originalResponse.status >= 500 ? "SERVER_5XX" : "SEND_FAILED",
+            originalResponse && originalResponse.status >= 500 ? "SERVER_5XX" : undefined,
             originalResponse?.error ?? `HTTP ${originalResponse?.status ?? 500}`,
           ),
           true,
@@ -831,7 +835,7 @@ async function sendWithReconciliation(
     if (reviewerIsolation) {
       const retryable = err instanceof CliError && err.retryable === true;
       throw cliError(
-        "SEND_FAILED",
+        undefined,
         "Reviewer-isolation send failed; upstream response detail was withheld.",
         {
           cause: err,
@@ -863,7 +867,7 @@ async function sendWithReconciliation(
     // `raft task reply` command; keep its code so callers can branch on it.
     const code = res.status >= 500
       ? "SERVER_5XX"
-      : res.errorCode === TASK_TARGET_USE_TASK_COMMAND_ERROR_CODE ? TASK_TARGET_USE_TASK_COMMAND_ERROR_CODE : "SEND_FAILED";
+      : res.errorCode === TASK_TARGET_USE_TASK_COMMAND_ERROR_CODE ? TASK_TARGET_USE_TASK_COMMAND_ERROR_CODE : undefined;
     throw cliError(
       code,
       reviewerIsolation
@@ -1118,8 +1122,12 @@ async function writeSentOutput(
   const sentStatusLine = undeliveredMentionCount > 0
     ? `Message queued to ${target}. Message ID: ${data.messageId}`
     : `Message sent to ${target}. Message ID: ${data.messageId}`;
-  const deliveredLine = formatAgentDeliveredToAgentsLine(normalizeAgentDeliveredToAgents(data));
+  // Who it was delivered to, then each agent it reached that can't start.
+  const deliveredLine = formatAgentSendDeliveryLines(data);
   const deliveredSection = deliveredLine ? `\n${deliveredLine}` : "";
+  // The target's name was another channel's before a rename: name that channel (once, until the agent posts here).
+  const formerChannel = typeof data.reusedNameNote?.formerChannel === "string" ? data.reusedNameNote.formerChannel : null;
+  const reusedNameSection = formerChannel ? `\n${formatReusedChannelNameNote(target, formerChannel)}` : "";
   const cardHintSection = cardSection(data.messageId, data.messageCard);
   const driveByTip = formatDriveByJoinedToPostTip(target, data);
   const driveBySection = driveByTip ? `\n\n${driveByTip}` : "";
@@ -1167,7 +1175,7 @@ async function writeSentOutput(
   writeText(
     ctx.io,
     adoptCliReplyText(
-      `${partialSection}${sentStatusLine}${threadHint}${deliveredSection}${cardHintSection}${replacementSection}${driveBySection}${unreadSection}`,
+      `${partialSection}${sentStatusLine}${threadHint}${reusedNameSection}${deliveredSection}${cardHintSection}${replacementSection}${driveBySection}${unreadSection}`,
     ),
     NL,
   );
@@ -1223,14 +1231,14 @@ async function handleMessageSend(
   try {
     rejectArgContent(positionalContent, opts);
   } catch (err) {
-    if (err instanceof SendContentError) throw cliError(err.code, err.message, { cause: err });
+    if (err instanceof SendContentError) throw cliError(listedCliErrorCode(err.code), err.message, { cause: err });
     throw err;
   }
 
   try {
     validateDraftSendFlags(opts);
   } catch (err) {
-    if (err instanceof SendContentError) throw cliError(err.code, err.message, { cause: err });
+    if (err instanceof SendContentError) throw cliError(listedCliErrorCode(err.code), err.message, { cause: err });
     throw err;
   }
   if (opts.discardDraft) {
@@ -1241,7 +1249,7 @@ async function handleMessageSend(
   try {
     explicitMentions = parseMentionSelectors(opts.mention);
   } catch (err) {
-    if (err instanceof SendContentError) throw cliError(err.code, err.message, { cause: err });
+    if (err instanceof SendContentError) throw cliError(listedCliErrorCode(err.code), err.message, { cause: err });
     throw err;
   }
   let content: string | undefined;
@@ -1265,7 +1273,7 @@ async function handleMessageSend(
     try {
       rejectSendDraftStdin(content, target);
     } catch (err) {
-      if (err instanceof SendContentError) throw cliError(err.code, err.message, { cause: err });
+      if (err instanceof SendContentError) throw cliError(listedCliErrorCode(err.code), err.message, { cause: err });
       throw err;
     }
   } else {
@@ -1288,7 +1296,7 @@ async function handleMessageSend(
         content = await resolveSendContent(ctx.io.stdin ?? process.stdin);
       }
     } catch (err) {
-      if (err instanceof SendContentError) throw cliError(err.code, err.message, { cause: err });
+      if (err instanceof SendContentError) throw cliError(listedCliErrorCode(err.code), err.message, { cause: err });
       throw err;
     }
     outgoingContent = content ?? "";
@@ -1367,7 +1375,7 @@ async function handleMessageSend(
     }
     if (opts.expectedDraftKey !== undefined && savedDraft.idempotencyKey !== opts.expectedDraftKey) {
       throw cliError(
-        "SAVED_DRAFT_IDENTITY_CHANGED",
+        undefined,
         [
           "The saved draft no longer matches the expected idempotency key.",
           "No request was made and the current draft was left unchanged because it belongs to a different logical send.",
@@ -1416,14 +1424,51 @@ async function handleMessageSend(
   for (const mention of outgoingMentions) {
     if (!structuredRaftMentionStillAppears(outgoingContent, mention.name)) {
       throw cliError(
-        "MENTION_NOT_IN_CONTENT",
+        undefined,
         `Structured mention @${mention.name} is not present in the message body.`,
       );
     }
   }
 
+  // The continuation pilot (continuations_pilot_v0) asks instead of saving a
+  // draft. Read from the Server only where it changes something; off, unknown
+  // or unreadable keeps the draft flow. A card message is not plain text: its
+  // draft keeps the card (RFC 082).
+  const pilotAsks = async (): Promise<boolean> => (
+    !opts.sendDraft && !opts.json && !reviewerIsolation && !outgoingCard
+    && continuationsSupportedRuntime(ctx.env) && await continuationsPilotOn(ctx, agentContext)
+  );
+  const continuationArgs = (): SendContinuationArgs => ({
+    target,
+    content: outgoingContent,
+    attachmentIds: outgoingAttachmentIds,
+    mentions: outgoingMentions.map(({ type, id, name }) => ({ type, id, name })),
+    reholdCount: previousDraftReholdCount,
+    seenUpToSeq: seenUpToSeq ?? null,
+    seenExactSeqs,
+  });
+
   if (!opts.sendDraft && !opts.targetConfirmed) {
     const confirmation = detectThreadContextParentSend(agentContext.agentId, target);
+    if (confirmation && await pilotAsks()) {
+      // Ask where it goes, before anything is sent: the message lives in the
+      // continuation, so the draft it replaces goes, as a held send's does.
+      archiveDraftBeingReplaced();
+      if (draftBeingResolved) {
+        try {
+          if (draftBeingResolved.idempotencyKey) clearSavedDraftIfIdempotencyKeyMatches(agentContext.agentId, target, draftBeingResolved.idempotencyKey);
+        } catch {
+          // Best effort: the archive above kept its body; a left-over draft only reports it replaced on the next send.
+        }
+        emitDraftResolved(traceScope, draftBeingResolved, "superseded");
+      }
+      await runContinuable(ctx, ctx.continuations, messageSendContinuation(ctx, { answering: null }), {
+        ...continuationArgs(),
+        threadTarget: confirmation.threadTarget,
+        ...threadDraftFloors(getSavedDraft(agentContext.agentId, confirmation.threadTarget)),
+      });
+      return;
+    }
     if (confirmation) {
       archiveDraftBeingReplaced();
       setSavedDraft(agentContext.agentId, target, {
@@ -1510,21 +1555,10 @@ async function handleMessageSend(
 
   if (outcome.kind === "held") {
     const data = outcome.data;
-    // The continuation pilot (continuations_pilot_v0): a plain text send that
-    // is held asks the agent instead of saving a draft. Read from the Server
-    // only here, where it changes something; off, unknown or unreadable keeps
-    // the draft flow below. A card message is not plain text: its draft keeps
-    // the card (RFC 082).
-    if (!opts.sendDraft && !opts.json && !reviewerIsolation && !outgoingCard && continuationsSupportedRuntime(ctx.env) && await continuationsPilotOn(ctx, agentContext)) {
-      await continueHeldSend(ctx, agentContext, {
-        target,
-        content: outgoingContent,
-        attachmentIds: outgoingAttachmentIds,
-        mentions: outgoingMentions.map(({ type, id, name }) => ({ type, id, name })),
-        reholdCount: previousDraftReholdCount,
-        seenUpToSeq: seenUpToSeq ?? null,
-        seenExactSeqs,
-      }, { data, idempotencyKey, preSendCopySaved, seenUpToSeq, cardForSend, peerForSend });
+    // The continuation pilot: a plain text send that is held asks the agent
+    // instead of saving a draft (pilotAsks above).
+    if (await pilotAsks()) {
+      await continueHeldSend(ctx, agentContext, continuationArgs(), { data, idempotencyKey, preSendCopySaved, seenUpToSeq, cardForSend, peerForSend });
       return;
     }
     const { heldForCardOnly, contextWasWithheld } = bookHeldContext(agentContext.agentId, target, data, { reviewerIsolation, seenUpToSeq });
@@ -1716,6 +1750,11 @@ export function registerSendCommand(parent: Command, runtimeOptions: CommandRunt
 
 // ---- the continuation pilot (message/_sendContinuation.ts) ----
 
+/** The floors of the draft the thread already has, for a send the agent moves there (SendContinuationArgs.threadDraft). */
+function threadDraftFloors(draft: SavedDraft | null): Pick<SendContinuationArgs, "threadDraft"> {
+  return draft ? { threadDraft: { reholdCount: draft.reholdCount, seenUpToSeq: draft.seenUpToSeq ?? null, seenExactSeqs: draft.seenExactSeqs ?? [] } } : {};
+}
+
 /**
  * The pilot reaches only the runtimes that answer it (Claude); the others
  * keep the draft flow (codex read the pause's exit 10 as a failure and sent
@@ -1723,9 +1762,9 @@ export function registerSendCommand(parent: Command, runtimeOptions: CommandRunt
  * #wg-ax:#5). The Server already reports the pilot off for them; this covers
  * a server without that check. The runtime is what the daemon passes the
  * CLI; a missing or malformed one (a profile-login CLI, an older daemon)
- * leaves the decision to the Server.
+ * leaves the decision to the Server. `raft message forward` uses the same gate.
  */
-function continuationsSupportedRuntime(env: NodeJS.ProcessEnv): boolean {
+export function continuationsSupportedRuntime(env: NodeJS.ProcessEnv): boolean {
   const runtime = cliTraceRuntime(env);
   return runtime === undefined || CONTINUATIONS_PILOT_RUNTIMES.has(runtime);
 }
@@ -1736,10 +1775,11 @@ const pilotReads = new WeakMap<CommandContext, Promise<boolean>>();
  * Whether the continuation pilot (`continuations_pilot_v0`) is on for this
  * agent's server: the agent context's `features.continuationsPilot`, read
  * with the command's own client and credential. Read at most once per
- * command (a CLI process runs one), and only when a send is held. A failed
+ * command (a CLI process runs one), and only when a send is held or stops
+ * at the thread-target check. A failed
  * read, or a Server that does not report it, is off.
  */
-function continuationsPilotOn(ctx: CommandContext, agentContext: ReturnType<CommandContext["loadAgentContext"]>): Promise<boolean> {
+export function continuationsPilotOn(ctx: CommandContext, agentContext: ReturnType<CommandContext["loadAgentContext"]>): Promise<boolean> {
   let read = pilotReads.get(ctx);
   if (!read) {
     read = (async () => {
@@ -1798,9 +1838,9 @@ function heldStep(
   plan: { seenUpToSeq: number | undefined; cardForSend: SendBodyPlan["cardForSend"]; peerForSend: SendBodyPlan["peerForSend"] },
 ): { result: SendStepResult; afterPause: () => Promise<void> } {
   const { heldForCardOnly, contextWasWithheld } = countHold(agentId, target, data, { reviewerIsolation: false, seenUpToSeq: plan.seenUpToSeq });
-  const { cardOnlyLead, preview } = renderAgentHoldPreview(target, data);
+  const { cardOnlyLead, preview, contextFirstTouch } = renderAgentHoldPreview(target, data);
   return {
-    result: { held: true, cardOnlyLead, preview, anywayOffered: data.continueAnywaySuggested === true },
+    result: { held: true, cardOnlyLead, preview, anywayOffered: data.continueAnywaySuggested === true, ...(contextFirstTouch ? { contextFirstTouch } : {}) },
     // What the question shows counts as seen once it was printed: a pause that
     // could not be saved (or a crash before it) showed nothing, so the next
     // send holds for the same messages and shows them.
@@ -1846,8 +1886,7 @@ async function attemptContinuedSend(
   }
   const agentContext = ctx.loadAgentContext();
   const agentId = agentContext.agentId;
-  const { target } = args;
-  const { idempotencyKey } = attempt;
+  const { target, idempotencyKey } = attempt;
   const plan = buildSendBody(agentId, {
     target,
     content: attempt.content,
@@ -1861,6 +1900,26 @@ async function attemptContinuedSend(
     sendDraft: attempt.mode !== "new",
     anyway: attempt.mode === "anyway",
   });
+  // A draft another send left in this slot (the thread chosen instead of the
+  // target has its own): replaced as a normal send replaces it, archived with
+  // the warning. Our own copy (a step run again) is not one.
+  const found = getSavedDraft(agentId, target);
+  const replaced = found && found.idempotencyKey !== idempotencyKey ? found : null;
+  // How it ended, once the send says (as for a normal send; a failed send reports nothing).
+  const resolveReplaced = (outcome: "superseded" | "replaced_and_sent"): void => {
+    if (replaced) emitDraftResolved(draftTraceScope(ctx, agentContext, target), replaced, outcome);
+  };
+  if (replaced) {
+    if (replaced.content.trim().length > 0) {
+      let recoveryFilePath: string | null = null;
+      try {
+        recoveryFilePath = archiveReplacedDraft(agentId, target, replaced.content);
+      } catch {
+        // Best effort, as for a normal send.
+      }
+      writeDiagnostic(ctx.io, formatDraftReplacedWarning(target, replaced.content, recoveryFilePath), NL);
+    }
+  }
   // As for a normal send: a copy that survives a failed send, under the same key.
   let copySaved = false;
   try {
@@ -1896,6 +1955,7 @@ async function attemptContinuedSend(
         throw heldCopyNotCleared(err, target, live.answering);
       }
     }
+    resolveReplaced("superseded");
     const held = heldStep(ctx, agentId, target, outcome.data, plan);
     live.afterPause.push(held.afterPause);
     return held.result;
@@ -1907,6 +1967,7 @@ async function attemptContinuedSend(
   } catch {
     // See handleMessageSend.
   }
+  resolveReplaced("replaced_and_sent");
   await writeSentOutput(ctx, agentContext, agentApi, target, outcome, {
     json: false,
     reviewerIsolation: false,

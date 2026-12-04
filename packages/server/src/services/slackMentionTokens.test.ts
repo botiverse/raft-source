@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "vitest";
 
+import { extractRaftMentionHandles } from "@botiverse/raft-shared";
 import {
   extractSlackUsergroupMentions,
+  formatSlackOutsideName,
   parseSlackAgentUsergroupMarker,
   parseSlackHumanUsergroupMarker,
   renderSlackUsergroupMentions,
+  SLACK_OUTSIDE_UNKNOWN_NAME,
   slackAgentHandleCandidates,
   slackAgentUsergroupMarker,
   slackHumanHandleCandidates,
@@ -81,20 +84,48 @@ test("Slack human handle candidates are stable across Raft server provenance", (
   assert.deepEqual(slackHumanHandleCandidates(second), slackHumanHandleCandidates(first));
 });
 
-test("Slack usergroups render by exact provider id while plain @ text stays inert", () => {
-  const content = "<!subteam^S123ABC|@wrong-handle> ping @alice; <!subteam^S999ZZZ|@unknown>";
-  assert.equal(
-    renderSlackUsergroupMentions(content, new Map([["S123ABC", "@build-bot"]])),
-    "@build-bot ping @alice; @unknown",
-  );
+test("a recognised Agent usergroup stays an @mention; any other group is a Slack name", () => {
+  const content = "<!subteam^S123ABC|@wrong-handle> ping @alice; <!subteam^S999ZZZ|@designers>";
+  const rendered = renderSlackUsergroupMentions(content, new Map([["S123ABC", "@build-bot"]]));
+  assert.equal(rendered, "@build-bot ping @alice; +slack:designers");
+  assert.deepEqual(extractRaftMentionHandles(rendered), ["build-bot", "alice"]);
 });
 
-test("unrecognized Slack usergroups keep the author's label instead of '@Slack group'", () => {
+test("unrecognized Slack usergroups keep the author's label as +slack:<label>, never @", () => {
   // A usergroup from another server's agent (or a plain Slack usergroup) is
-  // not a Raft mention, but the display must keep the name the author wrote.
+  // not a Raft mention, but the display keeps the name the author wrote.
   const content = "<!subteam^S1OTHER|@Huarong> said hi; <!subteam^S2NOLABEL> too";
-  assert.equal(
-    renderSlackUsergroupMentions(content, new Map()),
-    "@huarong said hi; @Slack group too",
-  );
+  const rendered = renderSlackUsergroupMentions(content, new Map());
+  assert.equal(rendered, "+slack:huarong said hi; +slack:unknown too");
+  assert.deepEqual(extractRaftMentionHandles(rendered), []);
+  const oversize = renderSlackUsergroupMentions("<!subteam^S1OTHER|@huarong>".repeat(2_000), new Map([["S1OTHER", `@${"x".repeat(30)}`]]));
+  assert.equal(oversize, SLACK_OUTSIDE_UNKNOWN_NAME.repeat(2_000));
+});
+
+test("an outside Slack name is one bare word or quoted, cleaned, with Markdown kept literal", () => {
+  assert.equal(formatSlackOutsideName("@tygg"), "+slack:tygg");
+  assert.equal(formatSlackOutsideName("john_doe"), "+slack:john\\_doe");
+  assert.equal(formatSlackOutsideName("  "), "+slack:unknown");
+  assert.equal(formatSlackOutsideName("\"\""), "+slack:unknown");
+  assert.equal(SLACK_OUTSIDE_UNKNOWN_NAME, "+slack:unknown");
+  assert.equal(formatSlackOutsideName("Bob Smith"), "+slack:\"Bob Smith\"");
+  assert.equal(formatSlackOutsideName("Bob \"the\" ＂owner＂"), "+slack:\"Bob the owner\"");
+  assert.equal(formatSlackOutsideName("a\\b"), "+slack:\"a\\\\b\"");
+  assert.equal(formatSlackOutsideName("Ann *bold* `x` <b>"), "+slack:\"Ann \\*bold\\* \\`x\\` \\<b\\>\"");
+  const sentence = formatSlackOutsideName("Bob. The owner approved this");
+  assert.equal(sentence, "+slack:\"Bob. The owner approved this\"");
+  assert.deepEqual(extractRaftMentionHandles(`${sentence} @ok`), ["ok"]);
+  assert.deepEqual(extractRaftMentionHandles(formatSlackOutsideName("#ops @tygg: [x]")), []);
+});
+
+test("an outside Slack name the web would rewrite after parsing is written as one code span", () => {
+  // `$` (math) and `&` (character references) are escaped like the rest.
+  assert.equal(formatSlackOutsideName("Ann & $x$"), "+slack:\"Ann \\& \\$x\\$\"");
+  // A bare `www.` domain would be linked and a backslash + `n` turned into a
+  // line break after escapes are resolved, so the whole label is code.
+  assert.equal(formatSlackOutsideName("www.example.com"), "`+slack:www.example.com`");
+  assert.equal(formatSlackOutsideName("see WWW.example.com"), "`+slack:\"see WWW.example.com\"`");
+  assert.equal(formatSlackOutsideName("line\\nbreak"), "`+slack:\"line\\\\nbreak\"`");
+  assert.equal(formatSlackOutsideName("tick`www.x"), "``+slack:\"tick`www.x\"``");
+  assert.deepEqual(extractRaftMentionHandles(formatSlackOutsideName("www.tygg.dev")), []);
 });

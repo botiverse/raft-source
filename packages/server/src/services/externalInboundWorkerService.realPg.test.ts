@@ -158,8 +158,10 @@ async function seedFixture(db: Database) {
   await db.insert(channelAgents).values({ channelId: channel.id, agentId: agent.id });
   const [actor] = await db.insert(externalActorProjections).values({
     provider: "provider-real-pg",
-    appRegistrationId: "registration-real-pg",
-    installId: "install-real-pg",
+    // UUIDs, as Slack ingress writes them: the commit reads the source
+    // install by external_app_installs.id (a uuid column).
+    appRegistrationId: randomUUID(),
+    installId: randomUUID(),
     workspaceId: "workspace-real-pg",
     externalActorId: "external-actor-real-pg",
     displayName: "External Real PG Alice",
@@ -233,6 +235,8 @@ async function seedJointThreadProjection(
     type: "thread",
     parentMessageId: canonicalRoot.id,
   }).returning();
+  // The root's thread anchor: the Joint thread projection lookup requires it.
+  await db.update(messages).set({ threadId: canonicalThread.id }).where(eq(messages.id, canonicalRoot.id));
   const [localThread] = await db.insert(channels).values({
     serverId: fixture.server.id,
     name: `local-joint-thread-${randomUUID()}`,
@@ -548,7 +552,8 @@ test(
       });
       await waitForApplicationLock(observer, {
         waiterApplication: workerApplication,
-        waiterQuery: '%FROM "channels"%FOR UPDATE%',
+        // lockAndResolveMessageStorage: the bound channel row FOR KEY SHARE.
+        waiterQuery: '%FROM "channels"%FOR KEY SHARE%',
         blockerApplication,
         blockerQuery: "%SELECT id FROM channels%FOR UPDATE%",
       });
@@ -623,14 +628,16 @@ test(
       }).then(() => undefined);
       await waitForApplicationLock(observer, {
         waiterApplication: workerApplication,
-        waiterQuery: '%FROM "channels"%FOR UPDATE%',
+        // lockJointPostingAuthority (forSend): the local parent FOR NO KEY UPDATE.
+        waiterQuery: '%FROM "channels"%FOR NO KEY UPDATE%',
         blockerApplication,
         blockerQuery: "%SELECT id FROM channels%FOR UPDATE%",
       });
       await blocker.query("UPDATE channels SET archived_at = $1 WHERE id = $2", [NOW, fixture.channel.id]);
       await blocker.query("COMMIT");
 
-      await assert.rejects(writer, /conversation is unavailable/);
+      // lockJointPostingAuthority rechecks the parent under its lock and refuses.
+      await assert.rejects(writer, { name: "JointChannelAccessChangedError" });
       writer = null;
       assert.equal((await db.select().from(messages).where(eq(messages.channelId, canonicalThread.id))).length, 0);
     } finally {

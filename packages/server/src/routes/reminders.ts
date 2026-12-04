@@ -8,8 +8,10 @@ import { isReminderStatus, type ReminderStatus } from "@botiverse/raft-shared";
 import { listAppReminders } from "../apps/reminder/crud";
 import * as reminderService from "../apps/reminder/service";
 import * as agentService from "../services/agentService";
+import { isAgentFindableBy } from "../services/agentMemberListPolicy";
 import { canInspectAgentPrivateSurfaces } from "./agents";
 import { sendJsonServerError } from "./errorResponse";
+import { refuse } from "../lib/refusal";
 
 export const reminderRouter: RouterType = Router();
 
@@ -54,18 +56,19 @@ reminderRouter.get("/", async (req, res) => {
     const ownerAgentId = typeof req.query.ownerAgentId === "string" ? req.query.ownerAgentId : undefined;
     const parsedStatus = parseStatusParam(req.query.status);
     if (parsedStatus === "invalid") {
-      res.status(400).json({ error: "Invalid status value" });
+      refuse(res, 400, { code: "invalid_request", error: "Invalid status value" });
       return;
     }
 
     if (ownerAgentId) {
       const agent = await agentService.getAgent(ownerAgentId);
-      if (!agent || agent.serverId !== req.serverId) {
-        res.status(404).json({ error: "Agent not found" });
+      // Another person's personal assistant reads as an id no agent has (agentCredentials.ts, agents.ts).
+      if (!agent || agent.serverId !== req.serverId || !isAgentFindableBy({ userId: req.userId }, agent)) {
+        refuse(res, 404, { code: "agent_not_found", error: "Agent not found" });
         return;
       }
       if (!await canInspectAgentPrivateSurfaces(req.serverId!, req.userId!, agent)) {
-        res.status(403).json({ error: "The `editAgents` capability or human creator authority is required to view agent reminders" });
+        refuse(res, 403, { code: "forbidden", error: "Only this agent's creator or a server owner or admin can see its reminders." });
         return;
       }
     }

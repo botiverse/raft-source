@@ -2,8 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 
-import { dbTest as test } from "../../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../../test/integration/database";
+import { dbTestEveryCase as test } from "../../test/integration/dbTest";
 import { getDb } from "../../db/index";
 import { authChallenges, users } from "../../db/schema";
 import {
@@ -14,8 +13,6 @@ import {
   parseAuthChallengeToken,
 } from "./authChallenges";
 
-afterEach(async () => { await closeTestDatabase(); });
-
 const T0 = new Date("2026-10-31T12:00:00Z");
 const TTL = 5 * 60_000;
 
@@ -25,7 +22,6 @@ async function seedUser(): Promise<string> {
 }
 
 test("a challenge is stored only as its hash, keeps its bound context, and is used once", async () => {
-  await openTestDatabase("pglite://");
   const db = getDb();
   const userId = await seedUser();
   const created = await createAuthChallenge({
@@ -56,14 +52,12 @@ test("a challenge is stored only as its hash, keeps its bound context, and is us
 });
 
 test("two uses at once: exactly one gets the challenge", async () => {
-  await openTestDatabase("pglite://");
   const created = await createAuthChallenge({ kind: "webauthn_assertion", userId: null, ttlMs: TTL, now: T0 });
   const results = await Promise.all([1, 2, 3].map(() => consumeAuthChallenge(getDb(), created.challenge, "webauthn_assertion", T0)));
   assert.equal(results.filter(Boolean).length, 1);
 });
 
 test("an expired challenge cannot be claimed or used", async () => {
-  await openTestDatabase("pglite://");
   const db = getDb();
   const created = await createAuthChallenge({ kind: "second_factor_login", userId: await seedUser(), ttlMs: TTL, now: T0 });
   const atExpiry = new Date(T0.getTime() + TTL);
@@ -78,7 +72,6 @@ test("an expired challenge cannot be claimed or used", async () => {
 });
 
 test("attempts are claimed before checking: the sixth claim is refused, the fifth may still answer", async () => {
-  await openTestDatabase("pglite://");
   const db = getDb();
   const created = await createAuthChallenge({ kind: "second_factor_login", userId: await seedUser(), ttlMs: TTL, now: T0 });
   for (let attempt = 1; attempt <= AUTH_CHALLENGE_MAX_ATTEMPTS; attempt += 1) {
@@ -97,7 +90,6 @@ test("attempts are claimed before checking: the sixth claim is refused, the fift
 });
 
 test("challenges go with their user", async () => {
-  await openTestDatabase("pglite://");
   const userId = await seedUser();
   const created = await createAuthChallenge({ kind: "webauthn_registration", userId, ttlMs: TTL, now: T0 });
   await getDb().delete(users).where(eq(users.id, userId));

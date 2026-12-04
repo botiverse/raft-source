@@ -1,0 +1,1409 @@
+{
+  "src/App.tsx": {
+    "colours": 6
+  },
+  "src/apps/artifacts/ArtifactActorParts.tsx": {
+    "colours": 1
+  },
+  "src/apps/artifacts/ArtifactAttachment.tsx": {
+    "colours": 2
+  },
+  "src/apps/artifacts/ArtifactAuthor.tsx": {
+    "colours": 1
+  },
+  "src/apps/artifacts/ArtifactAuthorFilter.tsx": {
+    "colours": 2
+  },
+  "src/apps/artifacts/ArtifactBacklinks.tsx": {
+    "colours": 1
+  },
+  "src/apps/artifacts/ArtifactBacklinksList.tsx": {
+    "colours": 2
+  },
+  "src/apps/artifacts/ArtifactCardBadges.tsx": {
+    "colours": 1
+  },
+  "src/apps/artifacts/ArtifactCardExcerpt.tsx": {
+    "colours": 1
+  },
+  "src/apps/artifacts/ArtifactCommentBox.tsx": {
+    "colours": 2
+  },
+  "src/apps/artifacts/ArtifactCommentBubble.tsx": {
+    "colours": 1
+  },
+  "src/apps/artifacts/ArtifactCommentGallery.tsx": {
+    "colours": 2
+  },
+  "src/apps/artifacts/ArtifactCommentImageChips.tsx": {
+    "colours": 2
+  },
+  "src/apps/artifacts/ArtifactCommentImages.tsx": {
+    "colours": 1
+  },
+  "src/apps/artifacts/ArtifactCommentItem.tsx": {
+    "colours": 2
+  },
+  "src/apps/artifacts/ArtifactCommentsPanel.tsx": {
+    "colours": 4
+  },
+  "src/apps/artifacts/ArtifactCommentThreadCard.tsx": {
+    "colours": 4
+  },
+  "src/apps/artifacts/ArtifactComposeCard.tsx": {
+    "colours": 1
+  },
+  "src/apps/artifacts/ArtifactConversationFilter.tsx": {
+    "colours": 1
+  },
+  "src/apps/artifacts/ArtifactDashboardRows.tsx": {
+    "colours": 2
+  },
+  "src/apps/artifacts/ArtifactDetailsTitle.tsx": {
+    "colours": 1
+  },
+  "src/apps/artifacts/ArtifactFilesPanel.tsx": {
+    "colours": 3
+  },
+  "src/apps/artifacts/ArtifactFilterCombobox.tsx": {
+    "colours": 2
+  },
+  "src/apps/artifacts/ArtifactForward.tsx": {
+    "colours": 2
+  },
+  "src/apps/artifacts/ArtifactFrameConfirm.tsx": {
+    "colours": 1
+  },
+  "src/apps/artifacts/ArtifactHomeGroupHeads.tsx": {
+    "colours": 4
+  },
+  "src/apps/artifacts/ArtifactLoadingSplash.tsx": {
+    "colours": 1
+  },
+  "src/apps/artifacts/ArtifactMarkdownMargin.tsx": {
+    "colours": 1
+  },
+  "src/apps/artifacts/ArtifactMessageCard.tsx": {
+    "colours": 2
+  },
+  "src/apps/artifacts/ArtifactPageError.tsx": {
+    "colours": 1
+  },
+  "src/apps/artifacts/ArtifactPermalink.tsx": {
+    "colours": 3
+  },
+  "src/apps/artifacts/ArtifactPresence.tsx": {
+    "colours": 2
+  },
+  "src/apps/artifacts/ArtifactRecentTitle.tsx": {
+    "colours": 2
+  },
+  "src/apps/artifacts/ArtifactReviewPanel.tsx": {
+    "colours": 1
+  },
+  "src/apps/artifacts/ArtifactReviewParts.tsx": {
+    "colours": 1
+  },
+  "src/apps/artifacts/ArtifactScopeLabel.tsx": {
+    "colours": 1
+  },
+  "src/apps/artifacts/ArtifactSettledParts.tsx": {
+    "colours": 2
+  },
+  "src/apps/artifacts/ArtifactShownFilePath.tsx": {
+    "colours": 1
+  },
+  "src/apps/artifacts/ArtifactTile.tsx": {
+    "colours": 1
+  },
+  "src/apps/artifacts/ArtifactVersionHistory.tsx": {
+    "colours": 2
+  },
+  "src/apps/artifacts/PublicArtifactSendPreview.tsx": {
+    "colours": 1
+  },
+  "src/assistant/AssistantContextChip.tsx": {
+    "colours": 2
+  },
+  "src/assistant/AssistantConversation.tsx": {
+    "colours": 3
+  },
+  "src/assistant/AssistantOtterSettings.tsx": {
+    "colours": 1
+  },
+  "src/assistant/DelegatedReceiptCard.tsx": {
+    "colours": 1
+  },
+  "src/assistant/DelegatedReceiptLines.tsx": {
+    "colours": 2
+  },
+  "src/assistant/WeChatConnectDialog.tsx": {
+    "colours": 2
+  },
+  "src/assistant/WeChatConnectionView.tsx": {
+    "colours": 1
+  },
+  "src/components/actions/ActionCard.tsx": {
+    "colours": 1
+  },
+  "src/components/actions/actionCardChoice.ts": {
+    "colours": 1
+  },
+  "src/components/actions/ActionCardFormSheet.tsx": {
+    "colours": 1
+  },
+  "src/components/actions/ActionCardSpecCard.tsx": {
+    "colours": 1
+  },
+  "src/components/actions/ActionCardSpecRenderer.tsx": {
+    "colours": 1
+  },
+  "src/components/actions/McpConnectCardAccountChoice.tsx": {
+    "colours": 3
+  },
+  "src/components/actions/McpConnectCardBody.tsx": {
+    "colours": 6
+  },
+  "src/components/actions/QuestionSubmittedUndo.tsx": {
+    "colours": 1
+  },
+  "src/components/agent/ActivityQuietFailureRuns.tsx": {
+    "colours": 1
+  },
+  "src/components/agent/AgentActivityLog.tsx": {
+    "colours": 3
+  },
+  "src/components/agent/AgentActivityOverview.tsx": {
+    "colours": 9
+  },
+  "src/components/agent/AgentAppAccessTab.tsx": {
+    "colours": 13
+  },
+  "src/components/agent/AgentAppGrantsRow.tsx": {
+    "colours": 2
+  },
+  "src/components/agent/AgentAppRow.tsx": {
+    "colours": 3
+  },
+  "src/components/agent/AgentConnections.tsx": {
+    "colours": 4
+  },
+  "src/components/agent/AgentDMConversationCard.tsx": {
+    "colours": 1
+  },
+  "src/components/agent/AgentHostedRuntimeModel.tsx": {
+    "colours": 3
+  },
+  "src/components/agent/AgentHostedRuntimeUsage.tsx": {
+    "colours": 8
+  },
+  "src/components/agent/AgentMcpAppRow.tsx": {
+    "colours": 2
+  },
+  "src/components/agent/AgentNowCard.tsx": {
+    "colours": 3
+  },
+  "src/components/agent/AgentProfileEditDialog.tsx": {
+    "colours": 1
+  },
+  "src/components/agent/AgentRemindersSection.tsx": {
+    "colours": 6
+  },
+  "src/components/agent/AgentSkills.tsx": {
+    "colours": 8
+  },
+  "src/components/agent/AgentWorkspace.tsx": {
+    "colours": 15
+  },
+  "src/components/agent/AppEventFilterButton.tsx": {
+    "colours": 1
+  },
+  "src/components/agent/AppGrantAbilities.tsx": {
+    "colours": 1
+  },
+  "src/components/agent/channelMemberParts.tsx": {
+    "colours": 4
+  },
+  "src/components/agent/EnvVarEntryRow.tsx": {
+    "colours": 1
+  },
+  "src/components/agent/GithubConnectAccountDialog.tsx": {
+    "colours": 3
+  },
+  "src/components/agent/GithubConnectionDetails.tsx": {
+    "colours": 3
+  },
+  "src/components/agent/HostedModelChoice.tsx": {
+    "colours": 1
+  },
+  "src/components/agent/HostedRuntimeStatus.tsx": {
+    "colours": 2
+  },
+  "src/components/agent/McpAgentAccountPanel.tsx": {
+    "colours": 6
+  },
+  "src/components/agent/McpAgentConnectionDrawer.tsx": {
+    "colours": 5
+  },
+  "src/components/agent/McpConnectionCandidates.tsx": {
+    "colours": 2
+  },
+  "src/components/agent/ReportIssueDialog.tsx": {
+    "colours": 6
+  },
+  "src/components/agent/ResetAgentDialog.tsx": {
+    "colours": 1
+  },
+  "src/components/agent/RevokeAppGrantsDialog.tsx": {
+    "colours": 1
+  },
+  "src/components/agent/RuntimeChoiceCombobox.tsx": {
+    "colours": 3
+  },
+  "src/components/agent/RuntimeConfigFields.tsx": {
+    "colours": 1
+  },
+  "src/components/agent/RuntimeFormV2FieldControl.tsx": {
+    "colours": 1
+  },
+  "src/components/agent/RuntimeFormV2SourceStatusLine.tsx": {
+    "colours": 1
+  },
+  "src/components/agent/StableField.tsx": {
+    "colours": 2
+  },
+  "src/components/agentArchive/AgentArchiveDialog.tsx": {
+    "colours": 1
+  },
+  "src/components/agentArchive/AgentArchiveSection.tsx": {
+    "colours": 1
+  },
+  "src/components/agentContextView/AgentContextViewContent.tsx": {
+    "colours": 2
+  },
+  "src/components/agentContextView/AgentContextViewMarkdown.tsx": {
+    "colours": 2
+  },
+  "src/components/agentContextView/AgentContextViewMessageRow.tsx": {
+    "colours": 4
+  },
+  "src/components/agentContextView/AgentContextViewRaftNotice.tsx": {
+    "colours": 7
+  },
+  "src/components/agentContextView/AgentContextViewText.tsx": {
+    "colours": 1
+  },
+  "src/components/agentContextView/AgentContextViewToolCall.tsx": {
+    "colours": 3
+  },
+  "src/components/agentContextView/AgentContextViewToolStep.tsx": {
+    "colours": 7
+  },
+  "src/components/agentContextView/AgentContextViewViewedBy.tsx": {
+    "colours": 5
+  },
+  "src/components/agentContextView/ViewContextMenuGroup.tsx": {
+    "colours": 1
+  },
+  "src/components/agentMigration/AgentMigrationSection.tsx": {
+    "colours": 1
+  },
+  "src/components/agentMigration/HostedMigrationReview.tsx": {
+    "colours": 2
+  },
+  "src/components/agentMigration/LastMigration.tsx": {
+    "colours": 1
+  },
+  "src/components/agentMigration/log/MigrationLogPage.tsx": {
+    "colours": 18
+  },
+  "src/components/agentMigration/log/MigrationLogTable.tsx": {
+    "colours": 3
+  },
+  "src/components/agentMigration/MigrationErrorContent.tsx": {
+    "colours": 1
+  },
+  "src/components/agentMigration/MigrationProgressPanel.tsx": {
+    "colours": 1
+  },
+  "src/components/agentMigration/MigrationReference.tsx": {
+    "colours": 1
+  },
+  "src/components/agentMigration/MigrationRetry.tsx": {
+    "colours": 1
+  },
+  "src/components/agentMigration/TargetComputerDetails.tsx": {
+    "colours": 2
+  },
+  "src/components/AnnouncementSidebarCard.tsx": {
+    "colours": 3
+  },
+  "src/components/auth/AccountIdentitySetupPage.tsx": {
+    "colours": 6
+  },
+  "src/components/auth/AuthBootstrapStatus.tsx": {
+    "colours": 2
+  },
+  "src/components/auth/DeviceLoginRequestDetails.tsx": {
+    "colours": 8
+  },
+  "src/components/auth/EmailVerificationPage.tsx": {
+    "colours": 3
+  },
+  "src/components/auth/ForgotPasswordPage.tsx": {
+    "colours": 1
+  },
+  "src/components/auth/InviteAcceptPage.tsx": {
+    "colours": 5
+  },
+  "src/components/auth/LegalAcceptanceCheckbox.tsx": {
+    "colours": 1
+  },
+  "src/components/auth/OnboardingCreateShell.tsx": {
+    "colours": 1
+  },
+  "src/components/auth/OpenInBrowserSignInGuide.tsx": {
+    "colours": 2
+  },
+  "src/components/auth/ServerCreatePreview.tsx": {
+    "colours": 5
+  },
+  "src/components/auth/ServerSelector.tsx": {
+    "colours": 2
+  },
+  "src/components/auth/SocialAuthCallbackPage.tsx": {
+    "colours": 1
+  },
+  "src/components/auth/SocialProviderButton.tsx": {
+    "colours": 1
+  },
+  "src/components/billing/AddSeatsDialog.tsx": {
+    "colours": 3
+  },
+  "src/components/billing/AddSeatsParts.tsx": {
+    "colours": 3
+  },
+  "src/components/billing/BillingWaiting.tsx": {
+    "colours": 1
+  },
+  "src/components/billing/ManageSeatsDialog.tsx": {
+    "colours": 3
+  },
+  "src/components/billing/OwnerPicker.tsx": {
+    "colours": 3
+  },
+  "src/components/billing/PrepaidSeatsPart.tsx": {
+    "colours": 2
+  },
+  "src/components/billing/ProOffer.tsx": {
+    "colours": 10
+  },
+  "src/components/billing/UpgradeDialog.tsx": {
+    "colours": 2
+  },
+  "src/components/brand/AuthBrandShell.tsx": {
+    "colours": 1
+  },
+  "src/components/channel/AddMembersDialog.tsx": {
+    "colours": 3
+  },
+  "src/components/channel/ChannelAnnouncementField.tsx": {
+    "colours": 4
+  },
+  "src/components/channel/ChannelAnnouncementStrip.tsx": {
+    "colours": 2
+  },
+  "src/components/channel/channelArchiveVisual.ts": {
+    "colours": 1
+  },
+  "src/components/channel/ChannelConversionStrip.tsx": {
+    "colours": 4
+  },
+  "src/components/channel/ChannelMemberList.tsx": {
+    "colours": 2
+  },
+  "src/components/channel/ChannelSlackBridgeField.tsx": {
+    "colours": 2
+  },
+  "src/components/channel/ConnectYourServersDialog.tsx": {
+    "colours": 1
+  },
+  "src/components/channel/ExternalInviteRows.tsx": {
+    "colours": 4
+  },
+  "src/components/channel/ExternalInviteSteps.tsx": {
+    "colours": 3
+  },
+  "src/components/channel/JointServerDisconnectAction.tsx": {
+    "colours": 1
+  },
+  "src/components/channel/MembersStrip.tsx": {
+    "colours": 2
+  },
+  "src/components/channel/PinnedArtifactRow.tsx": {
+    "colours": 2
+  },
+  "src/components/ConfirmDialog.tsx": {
+    "colours": 1
+  },
+  "src/components/deeplinks/OpenInAppOfferGate.tsx": {
+    "colours": 1
+  },
+  "src/components/errors/RootErrorFallback.tsx": {
+    "colours": 2
+  },
+  "src/components/errors/TraceIdNote.tsx": {
+    "colours": 2
+  },
+  "src/components/handoff/HandoffCreateFlow.tsx": {
+    "colours": 9
+  },
+  "src/components/handoff/HandoffDialog.tsx": {
+    "colours": 1
+  },
+  "src/components/ImageLightbox.tsx": {
+    "colours": 2
+  },
+  "src/components/integrations/AppPermissionSetList.tsx": {
+    "colours": 2
+  },
+  "src/components/integrations/AppPromptText.tsx": {
+    "colours": 3
+  },
+  "src/components/integrations/AppSetup.tsx": {
+    "colours": 4
+  },
+  "src/components/layout/computerVersionNotifications.tsx": {
+    "colours": 2
+  },
+  "src/components/layout/MainLayout.tsx": {
+    "colours": 1
+  },
+  "src/components/layout/PanelLoading.tsx": {
+    "colours": 1
+  },
+  "src/components/layout/SidebarSectionAddConversationsDialog.tsx": {
+    "colours": 1
+  },
+  "src/components/layout/useSystemNotifications.tsx": {
+    "colours": 8
+  },
+  "src/components/layout/WorkingNowSummary.tsx": {
+    "colours": 1
+  },
+  "src/components/machine/AddMachineDialog.tsx": {
+    "colours": 2
+  },
+  "src/components/machine/BulkChangeModelDialog.tsx": {
+    "colours": 10
+  },
+  "src/components/machine/BulkResetOptionCard.tsx": {
+    "colours": 1
+  },
+  "src/components/machine/ComputerCommandGuide.tsx": {
+    "colours": 3
+  },
+  "src/components/machine/localComputer/AddThisDeviceFlow.tsx": {
+    "colours": 1
+  },
+  "src/components/machine/MachineAgentRow.tsx": {
+    "colours": 2
+  },
+  "src/components/machine/MachineProfileHead.tsx": {
+    "colours": 2
+  },
+  "src/components/machine/MobileComputersPanel.tsx": {
+    "colours": 3
+  },
+  "src/components/machine/rack/RackRuntimeUsage.tsx": {
+    "colours": 9
+  },
+  "src/components/machine/RuntimeAuthHeader.tsx": {
+    "colours": 2
+  },
+  "src/components/machine/RuntimeCredentialsNote.tsx": {
+    "colours": 1
+  },
+  "src/components/machine/RuntimeUsageSurface.tsx": {
+    "colours": 13
+  },
+  "src/components/machine/RuntimeVersionLine.tsx": {
+    "colours": 1
+  },
+  "src/components/markdown/MarkdownContent.tsx": {
+    "colours": 2
+  },
+  "src/components/markdown/MarkdownOutline.tsx": {
+    "colours": 2
+  },
+  "src/components/member/HumanAvatarBuilderDialog.tsx": {
+    "colours": 1
+  },
+  "src/components/member/HumanDetailPanel.tsx": {
+    "colours": 9
+  },
+  "src/components/member/InviteHumanDialog.tsx": {
+    "colours": 6
+  },
+  "src/components/member/MemberLabelParts.tsx": {
+    "colours": 1
+  },
+  "src/components/member/RolePermissionHelpDialog.tsx": {
+    "colours": 2
+  },
+  "src/components/message/AgentTypingLine.tsx": {
+    "colours": 2
+  },
+  "src/components/message/AppLinkChip.tsx": {
+    "colours": 3
+  },
+  "src/components/message/AttachmentChip.tsx": {
+    "colours": 1
+  },
+  "src/components/message/AttachmentCommentMargin.tsx": {
+    "colours": 1
+  },
+  "src/components/message/AttachmentCommentRefChip.tsx": {
+    "colours": 1
+  },
+  "src/components/message/AttachmentCommentsPanel.tsx": {
+    "colours": 2
+  },
+  "src/components/message/AttachmentMetaText.tsx": {
+    "colours": 1
+  },
+  "src/components/message/attachmentPreviewSurfaces.tsx": {
+    "colours": 8
+  },
+  "src/components/message/CardElements.tsx": {
+    "colours": 1
+  },
+  "src/components/message/ChannelFilesArtifactRow.tsx": {
+    "colours": 1
+  },
+  "src/components/message/ChannelFileVisual.tsx": {
+    "colours": 2
+  },
+  "src/components/message/DateDivider.tsx": {
+    "colours": 1
+  },
+  "src/components/message/ExternalIdentityPreviewCard.tsx": {
+    "colours": 5
+  },
+  "src/components/message/ForwardComposerDesktop.tsx": {
+    "colours": 1
+  },
+  "src/components/message/ForwardComposerMobile.tsx": {
+    "colours": 1
+  },
+  "src/components/message/ForwardComposerTargetList.tsx": {
+    "colours": 5
+  },
+  "src/components/message/ForwardedBundleCard.tsx": {
+    "colours": 1
+  },
+  "src/components/message/GalleryImageItem.tsx": {
+    "colours": 1
+  },
+  "src/components/message/HistoryTopState.tsx": {
+    "colours": 2
+  },
+  "src/components/message/HistoryWindowNotices.tsx": {
+    "colours": 1
+  },
+  "src/components/message/InlineThreadReplies.tsx": {
+    "colours": 1
+  },
+  "src/components/message/LinkCardActions.tsx": {
+    "colours": 1
+  },
+  "src/components/message/LinkPreviewConsentPrompt.tsx": {
+    "colours": 1
+  },
+  "src/components/message/MentionHoverActivityPreview.tsx": {
+    "colours": 2
+  },
+  "src/components/message/MessageCardBody.tsx": {
+    "colours": 2
+  },
+  "src/components/message/MessageItem.tsx": {
+    "colours": 15
+  },
+  "src/components/message/MessageReadStatusLine.tsx": {
+    "colours": 1
+  },
+  "src/components/message/MessageSelectTextDrawer.tsx": {
+    "colours": 1
+  },
+  "src/components/message/MessageTaskRefChips.tsx": {
+    "colours": 1
+  },
+  "src/components/message/PendingMentionActionStripRow.tsx": {
+    "colours": 2
+  },
+  "src/components/message/PermalinkReferenceChip.tsx": {
+    "colours": 1
+  },
+  "src/components/message/ProfilePreviewCardContent.tsx": {
+    "colours": 22
+  },
+  "src/components/message/QuoteChip.tsx": {
+    "colours": 2
+  },
+  "src/components/message/quoteChipModel.ts": {
+    "colours": 2
+  },
+  "src/components/message/SelectShareLightbox.tsx": {
+    "colours": 1
+  },
+  "src/components/message/SOSDialog.tsx": {
+    "colours": 2
+  },
+  "src/components/message/TimelineRevealTime.tsx": {
+    "colours": 1
+  },
+  "src/components/notifications/NotificationLevelMenu.tsx": {
+    "colours": 1
+  },
+  "src/components/notifications/NotificationLevelSubmenu.tsx": {
+    "colours": 1
+  },
+  "src/components/oauth/RequestedScopeConsent.tsx": {
+    "colours": 6
+  },
+  "src/components/onboarding/ReferralSourcePrompt.tsx": {
+    "colours": 1
+  },
+  "src/components/onboarding/ServerSetupComputerRuntimeStep.tsx": {
+    "colours": 10
+  },
+  "src/components/onboarding/ServerSetupHandoffStep.tsx": {
+    "colours": 1
+  },
+  "src/components/onboarding/ServerSetupProjectionGate.tsx": {
+    "colours": 2
+  },
+  "src/components/onboarding/ServerSetupRuntimeRows.tsx": {
+    "colours": 7
+  },
+  "src/components/onboarding/SetupDesktopDownload.tsx": {
+    "colours": 1
+  },
+  "src/components/onboarding/SetupStepFrame.tsx": {
+    "colours": 2
+  },
+  "src/components/profile/ExternalIdentityDetailPanel.tsx": {
+    "colours": 3
+  },
+  "src/components/pwa/PwaInstallPrompt.tsx": {
+    "colours": 1
+  },
+  "src/components/saved/SavedPanel.tsx": {
+    "colours": 3
+  },
+  "src/components/server/AgreementBody.tsx": {
+    "colours": 1
+  },
+  "src/components/server/CommunityAgreementDialog.tsx": {
+    "colours": 3
+  },
+  "src/components/server/PublicPageGlobe.tsx": {
+    "colours": 1
+  },
+  "src/components/settings/AdminPrincipalRow.tsx": {
+    "colours": 1
+  },
+  "src/components/settings/AppNotificationsControls.tsx": {
+    "colours": 13
+  },
+  "src/components/settings/AppPermissionAccessRow.tsx": {
+    "colours": 1
+  },
+  "src/components/settings/AppPromptTextPanels.tsx": {
+    "colours": 1
+  },
+  "src/components/settings/AppWhenToUseField.tsx": {
+    "colours": 1
+  },
+  "src/components/settings/ArchivedAgentsSection.tsx": {
+    "colours": 1
+  },
+  "src/components/settings/ArchivedChannelsSection.tsx": {
+    "colours": 1
+  },
+  "src/components/settings/AssistantSettingChanges.tsx": {
+    "colours": 1
+  },
+  "src/components/settings/ConnectedAppBot.tsx": {
+    "colours": 2
+  },
+  "src/components/settings/ConnectedAppShareLinks.tsx": {
+    "colours": 1
+  },
+  "src/components/settings/DesktopDownloadOptions.tsx": {
+    "colours": 2
+  },
+  "src/components/settings/HostedRuntimeSpendCard.tsx": {
+    "colours": 4
+  },
+  "src/components/settings/LazyAboutFeedbackDialog.tsx": {
+    "colours": 1
+  },
+  "src/components/settings/mcpApps/McpAccountAgentPicker.tsx": {
+    "colours": 3
+  },
+  "src/components/settings/mcpApps/McpAccountEditAgentsDialog.tsx": {
+    "colours": 2
+  },
+  "src/components/settings/mcpApps/McpAccountRow.tsx": {
+    "colours": 7
+  },
+  "src/components/settings/mcpApps/McpAppConnectionsSection.tsx": {
+    "colours": 6
+  },
+  "src/components/settings/mcpApps/McpAppMemberAccounts.tsx": {
+    "colours": 3
+  },
+  "src/components/settings/mcpApps/McpAppServerSection.tsx": {
+    "colours": 4
+  },
+  "src/components/settings/mcpApps/McpConnectAccountDialog.tsx": {
+    "colours": 4
+  },
+  "src/components/settings/mcpApps/McpConnectionForm.tsx": {
+    "colours": 2
+  },
+  "src/components/settings/mcpApps/McpConnectionRow.tsx": {
+    "colours": 2
+  },
+  "src/components/settings/mcpApps/McpHeaderNameList.tsx": {
+    "colours": 1
+  },
+  "src/components/settings/mcpApps/McpOAuthClientFields.tsx": {
+    "colours": 7
+  },
+  "src/components/settings/mcpApps/McpProbeResultPanel.tsx": {
+    "colours": 3
+  },
+  "src/components/settings/notifications/PauseAndScheduleCard.tsx": {
+    "colours": 2
+  },
+  "src/components/settings/notifications/ThisDeviceCard.tsx": {
+    "colours": 4
+  },
+  "src/components/settings/OrphanedJointChannelsSection.tsx": {
+    "colours": 2
+  },
+  "src/components/settings/PasskeysSection.tsx": {
+    "colours": 1
+  },
+  "src/components/settings/PlanSectionContent.tsx": {
+    "colours": 2
+  },
+  "src/components/settings/ReleaseNotesPanel.tsx": {
+    "colours": 2
+  },
+  "src/components/settings/ServerLabRow.tsx": {
+    "colours": 2
+  },
+  "src/components/settings/ServerThemeSection.tsx": {
+    "colours": 2
+  },
+  "src/components/settings/SettingsProfileCard.tsx": {
+    "colours": 1
+  },
+  "src/components/settings/SettingsSubPageTitle.tsx": {
+    "colours": 1
+  },
+  "src/components/settings/SlackBridgeSetupWizard.tsx": {
+    "colours": 10
+  },
+  "src/components/settings/TwoStepVerificationSection.tsx": {
+    "colours": 4
+  },
+  "src/components/settings/VerifyItsYouDialog.tsx": {
+    "colours": 3
+  },
+  "src/components/task/ChannelTasksPanel.tsx": {
+    "colours": 2
+  },
+  "src/components/task/compactRow.ts": {
+    "colours": 1
+  },
+  "src/components/task/CreateTaskDialog.tsx": {
+    "colours": 1
+  },
+  "src/components/task/LegacyTaskPanel.tsx": {
+    "colours": 5
+  },
+  "src/components/task/sideSectionDrag.tsx": {
+    "colours": 1
+  },
+  "src/components/task/TaskAssignee.tsx": {
+    "colours": 1
+  },
+  "src/components/task/TaskChipList.tsx": {
+    "colours": 2
+  },
+  "src/components/task/taskConversationBarClasses.ts": {
+    "colours": 1
+  },
+  "src/components/task/TaskConversationDialog.tsx": {
+    "colours": 4
+  },
+  "src/components/task/TaskHeadEditor.tsx": {
+    "colours": 1
+  },
+  "src/components/task/TaskModalHead.tsx": {
+    "colours": 1
+  },
+  "src/components/task/TaskProperties.tsx": {
+    "colours": 3
+  },
+  "src/components/task/TaskSourceRow.tsx": {
+    "colours": 5
+  },
+  "src/components/task/tasksPage/TasksListView.tsx": {
+    "colours": 1
+  },
+  "src/components/task/tasksPage/TasksPage.tsx": {
+    "colours": 1
+  },
+  "src/components/task/tasksPage/TasksPageRowParts.tsx": {
+    "colours": 1
+  },
+  "src/components/thread/ThreadAgentFollowerRow.tsx": {
+    "colours": 1
+  },
+  "src/components/thread/ThreadAgentFollowers.tsx": {
+    "colours": 4
+  },
+  "src/components/ui/AvatarListRow.tsx": {
+    "colours": 2
+  },
+  "src/components/ui/Banner.tsx": {
+    "casts": 1
+  },
+  "src/components/ui/cards/ConversationPreviewCard.tsx": {
+    "colours": 5
+  },
+  "src/components/ui/cards/QuotedMessageCard.tsx": {
+    "colours": 3
+  },
+  "src/components/ui/ContentLoading.tsx": {
+    "colours": 1
+  },
+  "src/components/ui/CopyIconButton.tsx": {
+    "colours": 2
+  },
+  "src/components/ui/CrossOriginPdfFrame.tsx": {
+    "colours": 1
+  },
+  "src/components/ui/KeyValueInput.tsx": {
+    "colours": 1
+  },
+  "src/components/ui/ListToolbarParts.tsx": {
+    "colours": 1
+  },
+  "src/components/ui/MenuItem.tsx": {
+    "colours": 1
+  },
+  "src/components/ui/PanelHeader.tsx": {
+    "colours": 1
+  },
+  "src/components/ui/PickerPanelDeferred.tsx": {
+    "colours": 1
+  },
+  "src/components/ui/PreviewShell.tsx": {
+    "colours": 1
+  },
+  "src/components/ui/ProgressBar.tsx": {
+    "colours": 1
+  },
+  "src/components/ui/SectionEyebrow.tsx": {
+    "colours": 2
+  },
+  "src/components/ui/SectionHeader.tsx": {
+    "colours": 2
+  },
+  "src/components/ui/SelectionPopover.tsx": {
+    "colours": 4
+  },
+  "src/components/ui/ServerRowUnread.tsx": {
+    "colours": 1
+  },
+  "src/components/ui/ServerSwitcherMenu.tsx": {
+    "colours": 2
+  },
+  "src/components/ui/ServerSwitcherRowLink.tsx": {
+    "colours": 1
+  },
+  "src/features/agent/AgentChatInlineEmpty.tsx": {
+    "colours": 1
+  },
+  "src/features/agent/AgentChatTab.tsx": {
+    "colours": 3
+  },
+  "src/features/agent/agentDetailClassNames.ts": {
+    "colours": 1
+  },
+  "src/features/agent/AgentDetailPanel.tsx": {
+    "colours": 1
+  },
+  "src/features/agent/AgentProfileInfo.tsx": {
+    "colours": 12
+  },
+  "src/features/agent/AgentRuntimeErrorNotice.tsx": {
+    "colours": 3
+  },
+  "src/features/agent/AgentStatusBadge.tsx": {
+    "colours": 2
+  },
+  "src/features/agent/AgentUsageDayBars.tsx": {
+    "colours": 3
+  },
+  "src/features/agent/AgentUsageParts.tsx": {
+    "colours": 1
+  },
+  "src/features/agent/AgentUsageSections.tsx": {
+    "colours": 6
+  },
+  "src/features/agent/AgentUsageTab.tsx": {
+    "colours": 1
+  },
+  "src/features/agent/AgentVoiceSection.tsx": {
+    "colours": 2
+  },
+  "src/features/agent/CreateAgentDialog.tsx": {
+    "colours": 8
+  },
+  "src/features/agent/CreateExternalAgentDialog.tsx": {
+    "colours": 9
+  },
+  "src/features/agent/EnvVarsSection.tsx": {
+    "colours": 2
+  },
+  "src/features/agent/ExternalAgentConnectionCard.tsx": {
+    "colours": 7
+  },
+  "src/features/agent/ExternalAgentCredentialList.tsx": {
+    "colours": 3
+  },
+  "src/features/agent/ManagedAppIdentity.tsx": {
+    "colours": 1
+  },
+  "src/features/apps/connected-apps/ConnectedAppDetailRow.tsx": {
+    "colours": 1
+  },
+  "src/features/apps/connected-apps/ConnectedAppDetailSection.tsx": {
+    "colours": 1
+  },
+  "src/features/apps/connected-apps/ConnectedAppEditorActionRow.tsx": {
+    "colours": 1
+  },
+  "src/features/apps/connected-apps/ConnectedAppUrlLink.tsx": {
+    "colours": 1
+  },
+  "src/features/apps/connected-apps/DeclaredScopesPicker.tsx": {
+    "colours": 2
+  },
+  "src/features/apps/connected-apps/OAuthScopeList.tsx": {
+    "colours": 2
+  },
+  "src/features/apps/connected-apps/OAuthScopeSummaryPanel.tsx": {
+    "colours": 1
+  },
+  "src/features/apps/DiscoverAppsList.tsx": {
+    "colours": 1
+  },
+  "src/features/apps/DiscoverServiceDetail.tsx": {
+    "colours": 1
+  },
+  "src/features/apps/IntegrationsSection.tsx": {
+    "colours": 5
+  },
+  "src/features/apps/MarketplaceListingDetail.tsx": {
+    "colours": 3
+  },
+  "src/features/channel/ActivityMutedBadge.tsx": {
+    "colours": 1
+  },
+  "src/features/channel/AgentDMStatus.tsx": {
+    "colours": 2
+  },
+  "src/features/channel/ChannelMembers.tsx": {
+    "colours": 8
+  },
+  "src/features/channel/ChatPanel.tsx": {
+    "colours": 1
+  },
+  "src/features/channel/CreateAgentEntry.tsx": {
+    "colours": 2
+  },
+  "src/features/channel/EditChannelDialog.tsx": {
+    "colours": 2
+  },
+  "src/features/channel/MemberRowName.tsx": {
+    "colours": 1
+  },
+  "src/features/composer/ComposerSendKeyHint.tsx": {
+    "colours": 1
+  },
+  "src/features/composer/MessageInput.tsx": {
+    "colours": 1
+  },
+  "src/features/computer/AddComputerCodeReview.tsx": {
+    "colours": 2
+  },
+  "src/features/computer/AgentOwnerNotifyActions.tsx": {
+    "colours": 4
+  },
+  "src/features/computer/ClaudeLimitResetsDialog.tsx": {
+    "colours": 4
+  },
+  "src/features/computer/ComputerOwnerField.tsx": {
+    "colours": 2
+  },
+  "src/features/computer/ComputerRackRow.tsx": {
+    "colours": 7
+  },
+  "src/features/computer/ComputersAttentionSummary.tsx": {
+    "colours": 1
+  },
+  "src/features/computer/ComputerServiceActionsCard.tsx": {
+    "colours": 1
+  },
+  "src/features/computer/ComputersRackCounts.tsx": {
+    "colours": 1
+  },
+  "src/features/computer/ForceUnbindAgentsDialog.tsx": {
+    "colours": 1
+  },
+  "src/features/computer/MachineAgentProcJobs.tsx": {
+    "colours": 3
+  },
+  "src/features/computer/machineDetailClassNames.ts": {
+    "colours": 2
+  },
+  "src/features/computer/MachineDetailPanel.tsx": {
+    "colours": 3
+  },
+  "src/features/computer/MachineInfoSection.tsx": {
+    "colours": 6
+  },
+  "src/features/computer/OthersAgentsOnComputerDialog.tsx": {
+    "colours": 2
+  },
+  "src/features/computer/PiSignInDialog.tsx": {
+    "colours": 4
+  },
+  "src/features/computer/RackGroupTitle.tsx": {
+    "colours": 1
+  },
+  "src/features/computer/RackListHeader.tsx": {
+    "colours": 2
+  },
+  "src/features/computer/RackResource.tsx": {
+    "colours": 1
+  },
+  "src/features/computer/RackRowAction.tsx": {
+    "colours": 5
+  },
+  "src/features/computer/RuntimeInstallDialog.tsx": {
+    "colours": 1
+  },
+  "src/features/computer/RuntimeInstallOutcome.tsx": {
+    "colours": 1
+  },
+  "src/features/computer/RuntimeLimitResetDialog.tsx": {
+    "colours": 1
+  },
+  "src/features/computer/RuntimeProviderConnectDialog.tsx": {
+    "colours": 3
+  },
+  "src/features/computer/RuntimeSignInDialog.tsx": {
+    "colours": 7
+  },
+  "src/features/computer/RuntimeSignOutDialog.tsx": {
+    "colours": 1
+  },
+  "src/features/computer/ThisDeviceRackRow.tsx": {
+    "colours": 3
+  },
+  "src/features/computer/WorkspacesSection.tsx": {
+    "colours": 3
+  },
+  "src/features/conversation-outline/ConversationOutline.tsx": {
+    "colours": 4
+  },
+  "src/features/keyboard-shortcuts/ShortcutHelpList.tsx": {
+    "colours": 2
+  },
+  "src/features/keyboard-shortcuts/ShortcutHelpRow.tsx": {
+    "colours": 4
+  },
+  "src/features/keyboard-shortcuts/ShortcutKeysView.tsx": {
+    "colours": 1
+  },
+  "src/features/keyboard-shortcuts/ShortcutResetAllDialog.tsx": {
+    "colours": 1
+  },
+  "src/features/keyboard-shortcuts/ShortcutSendKeyNote.tsx": {
+    "colours": 1
+  },
+  "src/features/login-with-raft/AccountLoginPanel.tsx": {
+    "colours": 2
+  },
+  "src/features/login-with-raft/EmbeddedLoginSetup.tsx": {
+    "colours": 3
+  },
+  "src/features/login-with-raft/LoginAppDetailsCard.tsx": {
+    "colours": 1
+  },
+  "src/features/login-with-raft/LoginFaqCard.tsx": {
+    "colours": 1
+  },
+  "src/features/login-with-raft/loginSetupClassNames.ts": {
+    "colours": 2
+  },
+  "src/features/login-with-raft/LoginSetupHeader.tsx": {
+    "colours": 1
+  },
+  "src/features/members/EditAgentButton.tsx": {
+    "colours": 1
+  },
+  "src/features/members/membersAgentColumns.ts": {
+    "colours": 1
+  },
+  "src/features/members/MembersAgentList.tsx": {
+    "colours": 1
+  },
+  "src/features/members/MembersAgentUsage.tsx": {
+    "colours": 6
+  },
+  "src/features/members/MembersAgentUsageFilter.tsx": {
+    "colours": 1
+  },
+  "src/features/members/MembersAgentUsageOne.tsx": {
+    "colours": 3
+  },
+  "src/features/members/MembersPage.tsx": {
+    "colours": 4
+  },
+  "src/features/members/memberTileParts.ts": {
+    "colours": 1
+  },
+  "src/features/search/MessageHitRow.tsx": {
+    "colours": 1
+  },
+  "src/features/search/SearchHistorySection.tsx": {
+    "colours": 2
+  },
+  "src/features/search/SearchHomeContent.tsx": {
+    "colours": 1
+  },
+  "src/features/search/SearchLoadMoreFooter.tsx": {
+    "colours": 1
+  },
+  "src/features/search/SearchMessageResultsSection.tsx": {
+    "colours": 2
+  },
+  "src/features/search/SearchOverlay.tsx": {
+    "colours": 1
+  },
+  "src/features/search/tests/channelArchiveContract.test.ts": {
+    "colours": 1
+  },
+  "src/features/settings/about/AboutSection.tsx": {
+    "colours": 3
+  },
+  "src/features/settings/account/AccountDeletionAgentRow.tsx": {
+    "colours": 1
+  },
+  "src/features/settings/account/AccountDeletionChecklist.tsx": {
+    "colours": 5
+  },
+  "src/features/settings/account/AccountDeletionChecklistRow.tsx": {
+    "colours": 4
+  },
+  "src/features/settings/account/AccountSection.tsx": {
+    "colours": 1
+  },
+  "src/features/settings/account/AppLoginsSection.tsx": {
+    "colours": 1
+  },
+  "src/features/settings/account/OthersAgentsOnComputers.tsx": {
+    "colours": 1
+  },
+  "src/features/settings/account/SignedInDevicesSection.tsx": {
+    "colours": 1
+  },
+  "src/features/settings/account/SignOutDeviceDialog.tsx": {
+    "colours": 3
+  },
+  "src/features/settings/account/SoleOwnerTransferRow.tsx": {
+    "colours": 1
+  },
+  "src/features/settings/administration/AdminsSection.tsx": {
+    "colours": 1
+  },
+  "src/features/settings/administration/PreJoinAgreementSection.tsx": {
+    "colours": 1
+  },
+  "src/features/settings/authorizedAccounts/AuthorizedAccountRow.tsx": {
+    "colours": 4
+  },
+  "src/features/settings/authorizedAccounts/AuthorizedAccountsTab.tsx": {
+    "colours": 1
+  },
+  "src/features/settings/billing/BillingTabContent.tsx": {
+    "colours": 1
+  },
+  "src/features/settings/labs/LabsSection.tsx": {
+    "colours": 3
+  },
+  "src/features/settings/notifications/ServerNotificationsLink.tsx": {
+    "colours": 1
+  },
+  "src/features/settings/server/ProfileSection.tsx": {
+    "colours": 1
+  },
+  "src/features/settings/server/PublicChannelList.tsx": {
+    "colours": 2
+  },
+  "src/features/settings/server/PublicVisibilitySection.tsx": {
+    "colours": 3
+  },
+  "src/features/settings/sso/SsoConnectionCard.tsx": {
+    "colours": 4
+  },
+  "src/features/settings/sso/SsoDomainRow.tsx": {
+    "colours": 2
+  },
+  "src/features/settings/sso/SsoDomainsCard.tsx": {
+    "colours": 2
+  },
+  "src/features/settings/sso/SsoRulesCard.tsx": {
+    "colours": 4
+  },
+  "src/features/settings/sso/SsoSamlFields.tsx": {
+    "colours": 1
+  },
+  "src/features/sidebar/hooks/useSidebarRoute.tsx": {
+    "colours": 1
+  },
+  "src/features/sidebar/rows/SidebarAgentMeta.tsx": {
+    "colours": 1
+  },
+  "src/features/sidebar/rows/SidebarHomeEntries.tsx": {
+    "colours": 1
+  },
+  "src/features/sidebar/sections/SidebarSectionDescription.tsx": {
+    "colours": 2
+  },
+  "src/features/thread/InboxRow.tsx": {
+    "colours": 1
+  },
+  "src/features/thread/ThreadSearchBar.tsx": {
+    "colours": 1
+  },
+  "src/features/thread/useThreadTimelineRows.tsx": {
+    "colours": 1
+  },
+  "src/features/webPreview/BrowserBlockedNotice.tsx": {
+    "colours": 1
+  },
+  "src/features/webPreview/BrowserFindBar.tsx": {
+    "colours": 1
+  },
+  "src/features/webPreview/BrowserSiteSettings.tsx": {
+    "colours": 1
+  },
+  "src/features/webPreview/BrowserTabStrip.tsx": {
+    "colours": 2
+  },
+  "src/features/webPreview/DesktopWebPreviewHead.tsx": {
+    "colours": 1
+  },
+  "src/features/webPreview/SwitchChip.tsx": {
+    "colours": 1
+  },
+  "src/feedback/standalone/actionCard.tsx": {
+    "colours": 1
+  },
+  "src/pages/AccountDeletionFrame.tsx": {
+    "colours": 1
+  },
+  "src/pages/AccountDeletionPendingPage.tsx": {
+    "colours": 1
+  },
+  "src/pages/AccountDeletionRequestedPage.tsx": {
+    "colours": 3
+  },
+  "src/pages/AgentConnectionCallbackPage.tsx": {
+    "colours": 2
+  },
+  "src/pages/AppSumoRedemptionPage.tsx": {
+    "colours": 7
+  },
+  "src/pages/ChineseCommunityPage.tsx": {
+    "colours": 2
+  },
+  "src/pages/DeviceLoginPage.tsx": {
+    "colours": 1
+  },
+  "src/pages/ExternalInviteLandingPage.tsx": {
+    "colours": 1
+  },
+  "src/pages/ExternalInvitePage.tsx": {
+    "colours": 1
+  },
+  "src/pages/HumanLoginSetupPage.tsx": {
+    "colours": 6
+  },
+  "src/pages/IntegrationInvitePage.tsx": {
+    "colours": 3
+  },
+  "src/pages/MobileDownloadChooserPage.tsx": {
+    "colours": 3
+  },
+  "src/pages/PaletteAuditPage.tsx": {
+    "colours": 13
+  },
+  "src/pages/ServerConnectRequestPage.tsx": {
+    "colours": 1
+  },
+  "src/raftbench/EvidenceChip.tsx": {
+    "colours": 1
+  },
+  "src/raftbench/HostedAnalysis.tsx": {
+    "colours": 25
+  },
+  "src/raftbench/ManagerOverview.tsx": {
+    "colours": 6
+  },
+  "src/raftbench/RaftBenchPage.tsx": {
+    "colours": 22
+  },
+  "src/raftbench/ReaderAccess.tsx": {
+    "colours": 1
+  },
+  "visual-testing/ActionCardCases.tsx": {
+    "colours": 1
+  },
+  "visual-testing/ChannelConversionStripCases.tsx": {
+    "colours": 1
+  },
+  "visual-testing/FileViewerCases.tsx": {
+    "colours": 1
+  },
+  "visual-testing/MessageCardCases.tsx": {
+    "colours": 1
+  },
+  "visual-testing/SelectSharePreviewPrototype.tsx": {
+    "colours": 1
+  },
+  "visual-testing/VisualTestingCases.tsx": {
+    "colours": 5
+  }
+}

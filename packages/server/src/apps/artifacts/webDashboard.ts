@@ -90,27 +90,23 @@
 //   review from the end of the list, Activity's mark as read and an import
 //   (there is no other record of an open), so `openedAt` means what it means
 //   on `recent`.
-// - `relevant=1` (和我有关, #proj-workspace:#276) keeps every Artifact the reader
-//   is involved with, read or not (webDashboardNews.ts involvedSql): it made it
-//   (published any version, itself or through an agent it created that is live
-//   in this server), it follows it (subscriptions, not stopped), or a live
-//   comment by someone else mentions it. Before #276 it kept only what had news
-//   (what `waiting` and `following` list), so a reader who had read everything
-//   saw nothing. A condition in the statement that limits, beside
-//   visibleArtifactsSql, one row per Artifact. It fixes the order: what has
-//   news first (dashboardNewsSql LEFT JOINed), among it waiting first
-//   (news.mentions) then by update, as the filter ordered before; then the rest
-//   by update; ties by id (webDashboardAllOrder.ts, one tier key and its cursor).
+// - `relevant=1` (和我有关, #proj-workspace:#276, narrowed in #proj-workspace:#386)
+//   keeps every Artifact the reader currently follows (subscriptions, not stopped)
+//   or has an unread mention on (webDashboardNews.ts involvedSql). Creation,
+//   chat link-posting and @-mentions auto-follow the directly involved people
+//   unless they explicitly unfollowed, so unfollowing removes an item from
+//   `relevant=1` (until a new unread mention arrives). A condition in the
+//   statement that limits, beside visibleArtifactsSql, one row per Artifact.
+//   It fixes the order: what has news first (dashboardNewsSql LEFT JOINed),
+//   among it waiting first (news.mentions) then by update, as the filter
+//   ordered before; then the rest by update; ties by id (webDashboardAllOrder.ts,
+//   one tier key and its cursor).
 //   A later page's tiers count only activity made by the first page's moment
 //   (the database's now(), carried by the cursor), bounded by the reader's
 //   current read position: news that arrives while someone pages moves
 //   nothing up, and a read between pages can move an Artifact down, never
 //   skip it (one already listed comes back once lower; the web drops a row it
 //   has by card id).
-//   "Made it" is versions.publisher (the card's "who updated"; the creator is
-//   always v1's publisher), so someone who published only v2 is involved, and
-//   so is the person who created the agent that published it
-//   (platform/visibility agentsCreatedBy, one query, then an IN list).
 //   `waiting` holds what has data: mentions. Review requests have none yet
 //   (ARTIFACT_DASHBOARD_SECTIONS); when one joins mentionedSql the filter has it.
 // - Every row says its `news`, one query for the page (dashboardNewsSql narrowed
@@ -126,10 +122,9 @@
 // what `/dashboard` costs for them on every load. With `q` the pass also tests
 // each visible item's search row (by its key, not idx_search_vector_gin: `total`
 // needs them all anyway). A `relevant` page starts from the reader's own rows:
-// its and its agents' publishes, its follows and mentions as one hashed set
-// (idx_versions_publisher, idx_subscriptions_actor, idx_comments_mentions),
-// then the items by primary key, with the news joined; one more query a page
-// for the reader's agents (idx_agents_creator).
+// its follows and unread mentions as one hashed set
+// (idx_subscriptions_actor, idx_comments_mentions),
+// then the items by primary key, with the news joined.
 // The news of a page is at most 50 ids through the same indexes. Not measured
 // yet: the statements are in the PR for EXPLAIN.
 //
@@ -141,9 +136,8 @@
 // `author`), as one more condition beside visibleArtifactsSql in the same
 // statement (authorCondition), so it only narrows what the reader sees and
 // a page's cap and cursor count only what it keeps. `my-agents` is
-// platform/visibility agentsManagedBy: the reader's live agents in its
-// server whose manager it is (its personal assistant, and the agents it
-// made that are no one's assistant: canManageObject's manager rule), one
+// platform/visibility agentsManagedBy: the reader's live personal assistant(s)
+// in its server (canManageObject's manager rule), one
 // query; none and nothing else asked is no row. No index on created_by:
 // the sections start from the reader's own rows anyway; the All tab sorts
 // the visible items as without it.
@@ -173,8 +167,10 @@
 // would take (readableConversations, the rule of readableConversation as one
 // batch, so a row is never one that filters to nothing and its count is what
 // the filter lists), then `q` on the names (any case, contained, a leading #
-// dropped), newest update first, ARTIFACT_DASHBOARD_CONVERSATIONS_LIMIT of them,
-// then one profile lookup for the DM peers shown. Only a home that passed
+// dropped; an Agent Lounge also by its agent's current name, one lookup of the
+// kept rows when `q` is given, as the web names it), newest update first,
+// ARTIFACT_DASHBOARD_CONVERSATIONS_LIMIT of them, then one profile lookup for
+// the DM peers shown. Only a home that passed
 // visibility and that rule is ever kept, and `q` reads only those, so a private
 // channel's name can't reach a reader outside it, by `q` or otherwise. An
 // Artifact that left a conversation for a wider home names no channel any more
@@ -220,9 +216,9 @@ import {
   type ArtifactWebDashboardAuthors,
   type ArtifactWebDashboardConversations,
 } from "@botiverse/raft-shared";
-import { conversationNames, readableConversation, readableConversations } from "../../platform/conversations";
+import { conversationNames, loungeAgentNames, readableConversation, readableConversations } from "../../platform/conversations";
 import { getDb } from "../../platform/db";
-import { agentsCreatedBy, agentsManagedBy, jointHomeAliases, type HomeNarrowing } from "../../platform/visibility";
+import { agentsManagedBy, jointHomeAliases, type HomeNarrowing } from "../../platform/visibility";
 import { ARTIFACT_CURSOR_ID, ARTIFACTS_NOT_ENABLED_ERROR, artifactsEnabled, excerptOf, json, type ArtifactActorRef, type ArtifactApiJson } from "./apiCommon";
 import { prepareArtifactSearch, updatedMs } from "./search";
 import { artifactCards, atCurrentVersions, cardAuthorRef, hasReadableCurrentVersion } from "./webCards";
@@ -413,11 +409,11 @@ type SectionRow = { itemId: string; at: Date; row: Record<string, unknown> };
  * you"; with the filter on, `filtered` is what it lists, everything the reader
  * is involved with (involvedSql), news or not.
  */
-async function allCounts(reader: ArtifactWebReader, on: { everywhere: SQL; matching: SQL; relevant: boolean; agentIds: readonly string[] }): Promise<ArtifactDashboardAllCounts> {
+async function allCounts(reader: ArtifactWebReader, on: { everywhere: SQL; matching: SQL; relevant: boolean }): Promise<ArtifactDashboardAllCounts> {
   const [row] = await getDb().select({
     total: sql<number>`count(*)::int`,
     matching: sql<number>`count(*) FILTER (WHERE ${on.matching})::int`,
-    involved: on.relevant ? sql<number>`count(*) FILTER (WHERE ${involvedSql(reader, on.agentIds)} AND ${on.matching})::int` : sql<number>`0`,
+    involved: on.relevant ? sql<number>`count(*) FILTER (WHERE ${involvedSql(reader)} AND ${on.matching})::int` : sql<number>`0`,
     relevant: sql<number>`count(*) FILTER (WHERE ${sql.raw(NEWS_ALIAS)}.item_id IS NOT NULL AND ${on.matching})::int`,
   }).from(artifactItems)
     .leftJoin(sql`(${dashboardNewsSql(reader)}) AS ${sql.raw(NEWS_ALIAS)}`, sql`${sql.raw(NEWS_ALIAS)}.item_id = ${artifactItems.id}`)
@@ -562,12 +558,10 @@ export function createDashboardOperations() {
       const limit = ARTIFACT_DASHBOARD_ALL_PAGE_LIMIT;
       // Visibility, the home, author and conversation filters and the title search are in the statement that orders and limits, never a filter after it.
       const relevant = order.sort === "relevant";
-      // `relevant`: the reader's own agents (the ones it created, live in this server) count as it for "made it", by id.
-      const [{ narrowed: visible, everywhere }, byAuthor, inConversation, myAgents] = await Promise.all([
+      const [{ narrowed: visible, everywhere }, byAuthor, inConversation] = await Promise.all([
         visibleArtifactsNarrowed(readerViewActor(reader), narrow),
         authorCondition(reader, authors),
         conversationCondition(reader, conversationId),
-        relevant ? agentsCreatedBy({ id: reader.userId, serverId: reader.serverId }) : Promise.resolve([] as string[]),
       ]);
       // A query with no words in it (only punctuation) matches nothing, as everywhere it is searched.
       const nothing = search !== null && !search.titleMatch;
@@ -576,7 +570,6 @@ export function createDashboardOperations() {
         everywhere,
         matching: nothing ? sql`FALSE` : and(visible, byAuthor, inConversation, search?.titleMatch ?? undefined)!,
         relevant,
-        agentIds: myAgents,
       });
       if (nothing) return json<ArtifactWebDashboardAll>({ rows: [], nextCursor: null, counts: await counting });
       // The `comments` sort counts each row's live comments in the statement (a LATERAL count), as the card counts them.
@@ -596,8 +589,8 @@ export function createDashboardOperations() {
         visible,
         byAuthor,
         inConversation,
-        // `relevant`: what the reader is involved with, read or not; the news (joined below) only orders it.
-        relevant ? involvedSql(reader, myAgents) : undefined,
+        // `relevant`: what the reader is involved with (follows or unread mention); the news (joined below) only orders it.
+        relevant ? involvedSql(reader) : undefined,
         // The card shows the current version: never one never published, so a page counts only rows with a card.
         hasReadableCurrentVersion(),
         search?.titleMatch ?? undefined,
@@ -675,8 +668,10 @@ export function createDashboardOperations() {
         merged.set(conversation.id, { ...conversation, count: (seen?.count ?? 0) + Number(group.count), at: seen && seen.at > at ? seen.at : at });
       }
       const contains = (text: string | undefined) => text?.toLowerCase().includes(q) === true;
+      // An Agent Lounge is shown by its agent's current name, not its reserved `_lounge-…` slug, so `q` matches that name too (one lookup, only when searching).
+      const loungeNames = q === "" ? new Map<string, string>() : await loungeAgentNames([...merged.keys()]);
       const shown = [...merged.values()]
-        .filter((conversation) => q === "" || contains(conversation.name) || contains(conversation.peerDisplayName))
+        .filter((conversation) => q === "" || contains(conversation.name) || contains(conversation.peerDisplayName) || contains(loungeNames.get(conversation.id)))
         .sort((a, b) => b.at.getTime() - a.at.getTime() || b.id.localeCompare(a.id))
         .slice(0, ARTIFACT_DASHBOARD_CONVERSATIONS_LIMIT);
       // One lookup for the DM peers shown (their avatars).

@@ -79,8 +79,8 @@ function anchorOf(target: EventTarget | null): HTMLAnchorElement | null {
 }
 
 export interface ObjectWindowLinkRouting {
-  /** Navigate the main window's router. */
-  navigate: (path: string) => void;
+  /** Navigate the main window's router; return `true` when cross-view delegation handled raising. */
+  navigate: (path: string) => boolean | void;
   /** Bring the main window forward. */
   raiseMain: () => void;
   /** The main window's address, for what counts as this app's page. */
@@ -111,11 +111,11 @@ export function installObjectWindowLinkRouting(doc: Document, routing: ObjectWin
     const path = ownAppPathOf(anchor.href, routing.appHref());
     if (path === null) return;
     event.preventDefault();
-    routing.navigate(path);
+    const delegated = routing.navigate(path) === true;
     // Raised here, also for a link to where the main window already is; the press's intent is used up so the
     // location change doesn't raise it a second time.
     takeObjectWindowNavigationIntent();
-    routing.raiseMain();
+    if (!delegated) routing.raiseMain();
   };
   // Capture: noted before any handler in the window navigates.
   doc.addEventListener("click", onPress, true);

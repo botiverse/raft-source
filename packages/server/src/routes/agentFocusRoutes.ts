@@ -31,7 +31,6 @@ import { refuse, type RefusalInput } from "../lib/refusal";
 import * as agentFocusService from "../services/agentFocusService";
 import { AGENT_FOCUS_LIMIT, type AgentFocusEntry } from "../services/agentFocusService";
 import { renderRelatedTargets } from "../services/agentInboxItems";
-import { AGENT_LOUNGE_OUTSIDER_REFUSAL, isLoungeOutsiderAgent } from "../services/agentLoungeService";
 import * as channelService from "../services/channelService";
 import { canView } from "../services/visibilityService";
 import { resolveAgentTaskRefConversation, taskRefOfMessageTarget } from "./agentWritableTarget";
@@ -191,11 +190,6 @@ export async function handleFocus(req: Request, res: Response, deps: { answer: (
   const serverId = req.serverId!;
   const resolved = await resolveFocusTarget(req, res);
   if (!resolved) return;
-  // Another agent may read a lounge but takes no part in it.
-  if (await isLoungeOutsiderAgent(resolved.channelId, agentId)) {
-    refuse(res, 403, { code: "agent_lounge_outsider", error: AGENT_LOUNGE_OUTSIDER_REFUSAL });
-    return;
-  }
   const done = await focusResolvedTarget({ serverId, agentId, channelId: resolved.channelId });
   if (!done) {
     refuse(res, 400, FOCUS_TARGET_UNADDRESSABLE);

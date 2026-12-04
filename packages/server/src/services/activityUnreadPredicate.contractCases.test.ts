@@ -20,6 +20,23 @@
  *   boundary as its count), and rw_inbox_serving_v9 shows that latest_seq.
  *   The canonical Postgres read picks the row's latest message the same way
  *   (legacyChatLatestActivityMessageSql, pinned in inboxPolicyModel.test.ts).
+ * - `moves` on a task row (step 2c, raft-design #1440): the people predicate
+ *   the Postgres task row reads take their latest message by
+ *   (peopleActivityMessageSql, in taskRowPeopleActivityMessageSql). RisingWave
+ *   reads it only from Ray's rebuild after RW081 (#proj-notification:#3), so
+ *   its task row latest is not checked here yet.
+ * - `moves` on a thread, channel or DM row (#proj-raft-ui:#319): the Postgres
+ *   reads skip a quiet line that is not activity for the person
+ *   (peopleRowMovingMessageSql), with the muted boundary above. A quiet line's
+ *   RisingWave count is not checked either: the views read quiet_for_people
+ *   only from Ray's rebuild (#proj-notification:#5); the Postgres and
+ *   application counts are.
+ * - `expect.flagOn.people_activity_rows_v0` (#proj-raft-ui:#321): `moves`
+ *   with the flag on is checked against peopleRowMovingMessageSql(fullRule)
+ *   (thread, channel, DM) and peopleActivityMessageSql (task: unchanged);
+ *   RisingWave's `_full` variant is Ray's pass. A history-only or agents-only
+ *   line's RisingWave count is not checked: 075's FILTER reads neither
+ *   counts_unread nor the agents-only kinds yet.
  *
  * `mention` is checked against the Postgres @ rule only: in RisingWave the @ is
  * the mention arm (rw_inbox_mention_v7), not the unread FILTER. Client-only
@@ -36,17 +53,22 @@ import { PGlite } from "@electric-sql/pglite";
 import { sql, type SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { afterAll, beforeAll, describe, it } from "vitest";
+import { isAgentOnlySystemSubtype } from "./systemMessageBornReadRegistry";
 
 import {
   countsTowardTaskConversationUnread,
   inboxPersonalMentionSql,
   inboxRowMessageCountsUnreadSql,
   isMessageUnreadEligibleForReceiver,
+  peopleActivityMessageSql,
+  peopleRowMovingMessageSql,
 } from "./inboxUnreadEligibility";
 
 type Message = {
   senderType: string; senderId: string; messageType: "chat" | "system";
   causalActorType?: string | null; causalActorId?: string | null; systemSubtype?: string | null;
+  countsUnread?: boolean | null;
+  quietForPeople?: boolean | null;
   mentions?: { type: string; id: string }[];
 };
 type Scope = { rowKind: "channel" | "dm" | "thread" | "task"; threadFollowed?: boolean; activityMuted?: boolean; readOnArrival?: boolean };
@@ -56,7 +78,7 @@ type PredicateCase = {
   rule: string;
   status: "agreed" | "pending-product-decision";
   given: { viewer: { type: "user" | "agent"; id: string }; scope: Scope; message: Message };
-  expect?: { verdict: Verdict };
+  expect?: { verdict: Verdict; flagOn?: { people_activity_rows_v0?: { verdict: Verdict } } };
   decision?: { candidates: { id: string; currentBehaviourOf: string[]; expect: { verdict: Verdict } }[] };
 };
 
@@ -150,7 +172,9 @@ beforeAll(async () => {
   await db.exec(`
     CREATE TABLE messages (
       id text PRIMARY KEY, seq bigint NOT NULL, sender_type text NOT NULL, sender_id text NOT NULL,
-      message_type text NOT NULL, causal_actor_type text, causal_actor_id text, system_subtype text
+      message_type text NOT NULL, causal_actor_type text, causal_actor_id text, system_subtype text,
+      counts_unread boolean NOT NULL DEFAULT true,
+      quiet_for_people boolean NOT NULL DEFAULT false
     );
     CREATE TABLE message_mentions (
       message_id text NOT NULL, target_type text NOT NULL, target_id uuid NOT NULL,
@@ -183,7 +207,7 @@ async function sqlCounts({ given }: PredicateCase): Promise<boolean> {
  * The canonical Postgres rules, as getInboxItems composes them, over one
  * message (seq 101) and its mention rows; a muted scope's boundary is at 100.
  */
-async function postgresVerdict({ id, given }: PredicateCase): Promise<{ counts: boolean; mention: boolean }> {
+async function postgresVerdict({ id, given }: PredicateCase): Promise<{ counts: boolean; mention: boolean; peopleActivity: boolean; rowMoves: boolean; rowMovesFull: boolean }> {
   const { message, viewer, scope } = given;
   assert.equal(viewer.type, "user", "the Postgres Activity read is a user's");
   const muted = scope.activityMuted && scope.rowKind !== "thread" && scope.rowKind !== "task";
@@ -192,9 +216,9 @@ async function postgresVerdict({ id, given }: PredicateCase): Promise<{ counts: 
   await db.query("DELETE FROM message_mentions");
   await db.query("DELETE FROM messages");
   await db.query(
-    "INSERT INTO messages VALUES ($1, 101, $2, $3, $4, $5, $6, $7)",
+    "INSERT INTO messages VALUES ($1, 101, $2, $3, $4, $5, $6, $7, $8, $9)",
     [id, message.senderType, actor(message.senderId), message.messageType, message.causalActorType ?? null,
-      actor(message.causalActorId), message.systemSubtype ?? null],
+      actor(message.causalActorId), message.systemSubtype ?? null, message.countsUnread !== false, message.quietForPeople === true],
   );
   for (const mention of message.mentions ?? []) {
     await db.query("INSERT INTO message_mentions VALUES ($1, $2, $3, true, NULL)", [id, mention.type, actorUuid(mention.id)]);
@@ -207,9 +231,12 @@ async function postgresVerdict({ id, given }: PredicateCase): Promise<{ counts: 
   });
   const query = dialect.sqlToQuery(sql`
     SELECT COALESCE(${counts}, FALSE) AS counts,
-           EXISTS (SELECT 1 FROM message_mentions mm WHERE mm.message_id = m.id AND ${inboxPersonalMentionSql(sql`mm`, userId)}) AS mention
+           EXISTS (SELECT 1 FROM message_mentions mm WHERE mm.message_id = m.id AND ${inboxPersonalMentionSql(sql`mm`, userId)}) AS mention,
+           COALESCE(${peopleActivityMessageSql(sql`m`, userId)}, FALSE) AS "peopleActivity",
+           COALESCE(${peopleRowMovingMessageSql(sql`m`, userId, false)}, FALSE) AS "rowMoves",
+           COALESCE(${peopleRowMovingMessageSql(sql`m`, userId, true)}, FALSE) AS "rowMovesFull"
     FROM messages m`);
-  const result = await db.query<{ counts: boolean; mention: boolean }>(query.sql, query.params);
+  const result = await db.query<{ counts: boolean; mention: boolean; peopleActivity: boolean; rowMoves: boolean; rowMovesFull: boolean }>(query.sql, query.params);
   return result.rows[0]!;
 }
 
@@ -237,12 +264,22 @@ describe("activity row predicate cases against the server's unread rule", () => 
       const verdict = expectedVerdict(contractCase);
       const expected = verdict?.counts;
       assert.equal(typeof expected, "boolean", "a server-decided case names the server's count");
-      assert.equal(await sqlCounts(contractCase), expected, "RisingWave unread_count FILTER");
+      // RisingWave reads quiet_for_people only from Ray's rebuild
+      // (#proj-notification:#5), and counts_unread and the agents-only kinds
+      // not yet either (075's FILTER): those cases check Postgres and the application.
+      const { message } = contractCase.given;
+      const rwReadsKind = message.quietForPeople !== true && message.countsUnread !== false && !isAgentOnlySystemSubtype(message.systemSubtype);
+      if (rwReadsKind) assert.equal(await sqlCounts(contractCase), expected, "RisingWave unread_count FILTER");
       const postgres = await postgresVerdict(contractCase);
       assert.equal(postgres.counts, expected, "Postgres inboxRowMessageCountsUnreadSql");
       if (!mentionNotRuleDecided(contractCase)) assert.equal(postgres.mention, verdict!.mention, "Postgres inboxPersonalMentionSql");
       assert.equal(applicationCounts(contractCase), expected, "isMessageUnreadEligibleForReceiver");
-      assert.equal(await sqlMoves(contractCase), verdict!.moves, "RisingWave rw_inbox_muted_prefix_v2 latest_seq boundary");
+      if (contractCase.given.scope.rowKind === "task") assert.equal(postgres.peopleActivity, verdict!.moves, "Postgres peopleActivityMessageSql (task row latest)");
+      else assert.equal((await sqlMoves(contractCase)) && postgres.rowMoves, verdict!.moves, "RisingWave rw_inbox_muted_prefix_v2 latest_seq boundary and Postgres peopleRowMovingMessageSql");
+      // people_activity_rows_v0 on (#321): the Postgres rule with fullRule. RisingWave's `_full` variant is Ray's.
+      const flagOn = contractCase.status === "agreed" ? contractCase.expect?.flagOn?.people_activity_rows_v0?.verdict ?? verdict! : verdict!;
+      if (contractCase.given.scope.rowKind === "task") assert.equal(postgres.peopleActivity, flagOn.moves, "flag on: Postgres peopleActivityMessageSql (task row latest)");
+      else assert.equal((await sqlMoves(contractCase)) && postgres.rowMovesFull, flagOn.moves, "flag on: the mute boundary and Postgres peopleRowMovingMessageSql(fullRule)");
     });
   }
 });

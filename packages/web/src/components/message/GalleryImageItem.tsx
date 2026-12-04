@@ -12,6 +12,7 @@ import type { MessageImageGalleryItemLayout } from "@botiverse/raft-ui";
 import Tooltip from "../ui/Tooltip";
 import type { Message } from "../../store/messageStore";
 import { useImageLightboxStore } from "../../store/imageLightboxStore";
+import { useAttachmentDownloading } from "./downloadAttachment";
 
 /** Image-gallery tile — owns its open/download closures so the gallery map
     passes only stable references (task #709 react-perf). */
@@ -51,6 +52,7 @@ export function GalleryImageItem({
     event.stopPropagation();
     void onDownload(att);
   }, [onDownload, att]);
+  const downloading = useAttachmentDownloading(att.id);
   return (
     <Tooltip content={att.filename}>
     <MessageImageGalleryItem layout={layout}>
@@ -90,8 +92,9 @@ export function GalleryImageItem({
           onClick={handleDownloadImage}
           data-message-affordance="image-download"
           aria-label={formatMessage({ id: "message.messageItem.downloadFile" }, { filename: att.filename })}
+          aria-busy={downloading ? "true" : undefined}
         >
-          <Download size={12} />
+          {downloading ? <Spinner size="xs" aria-label={formatMessage({ id: "message.attachment.downloading" })} /> : <Download size={12} />}
         </MessageImageGalleryAction>
       )}
     </MessageImageGalleryItem>

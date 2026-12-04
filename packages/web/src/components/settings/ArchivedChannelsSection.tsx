@@ -11,7 +11,7 @@ import { useTimeFormatter } from "../../hooks/useTimeFormatter";
 import { useChannelStore } from "../../store/channelStore";
 import type { Channel } from "../../store/channelStore";
 import { useServerStore } from "../../store/serverStore";
-import { isSidebarExternalSectionChannel } from "../layout/sidebarChannelVisibility";
+import { isExternalMembersChannel } from "../layout/sidebarChannelVisibility";
 import Banner from "../ui/Banner";
 import SectionHeader from "../ui/SectionHeader";
 import Tooltip from "../ui/Tooltip";
@@ -31,7 +31,7 @@ function isArchivedChannel(channel: Channel): channel is ArchivedChannel {
 
 /** External first (Q12 A: a guest, a guest server or an open invite), as the channel's header tags it. */
 function channelTypeMessageId(channel: ArchivedChannel) {
-  if (isSidebarExternalSectionChannel(channel)) return "settings.archivedChannels.joint" as const;
+  if (isExternalMembersChannel(channel)) return "settings.archivedChannels.joint" as const;
   if (channel.type === "private") return "settings.archivedChannels.private" as const;
   if (channel.type === "joint") return "settings.archivedChannels.joint" as const;
   return "settings.archivedChannels.public" as const;

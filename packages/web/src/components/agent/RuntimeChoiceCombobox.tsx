@@ -1,4 +1,5 @@
 import {
+  Button,
   Combobox,
   ComboboxContent,
   ComboboxControl,
@@ -9,11 +10,12 @@ import {
   ComboboxItem,
   ComboboxItemIndicator,
   ComboboxList,
+  ComboboxSeparator,
 } from "@botiverse/raft-ui";
 import type { ComboboxProps } from "@botiverse/raft-ui";
 import { ChevronDown } from "lucide-react";
 import { useCallback, useMemo, useRef, useState } from "react";
-import type { ReactNode } from "react";
+import type { MouseEvent, ReactNode } from "react";
 import { useIntl } from "react-intl";
 import StableField from "./StableField";
 import type { RuntimeOption } from "./RuntimeConfigFields";
@@ -35,6 +37,19 @@ export function runtimeChoiceMatches(option: RuntimeOption, query: string): bool
   return words.every((word) => fields.some((text) => text.includes(word)));
 }
 
+/** Manual refresh row pinned to the bottom of a live-source combobox popup. */
+export interface RuntimeChoiceRefreshAction {
+  label: string;
+  runningLabel: string;
+  refreshing: boolean;
+  onRefresh: () => void;
+  testId?: string;
+}
+
+function preventComboboxBlur(event: MouseEvent<HTMLButtonElement>) {
+  event.preventDefault();
+}
+
 type RuntimeChoiceComboboxProps = {
   options: readonly RuntimeOption[];
   value: string;
@@ -48,6 +63,8 @@ type RuntimeChoiceComboboxProps = {
    * stored value among them still reads as not listed.
    */
   unavailableOptions?: readonly RuntimeOption[];
+  /** Manual refresh row at the bottom of the dropdown (v5 unified refresh UX). */
+  refreshAction?: RuntimeChoiceRefreshAction;
   allowCustom: boolean;
   /** The value is one the person typed on purpose (not a listed choice that went away). */
   customValue?: boolean;
@@ -67,7 +84,7 @@ export function RuntimeFormV2ChoiceCombobox({
   belowControl,
   ...props
 }: RuntimeChoiceComboboxProps & {
-  common: { label: string; hint?: ReactNode; required: boolean; error?: string; labelAccessory?: ReactNode };
+  common: { label: string; hint?: ReactNode; required: boolean; error?: string; labelAccessory?: ReactNode; reserveMessage?: boolean };
   belowControl?: ReactNode;
 }) {
   return (
@@ -89,6 +106,7 @@ export function RuntimeChoiceCombobox({
   onValueChange,
   emptyOption,
   unavailableOptions,
+  refreshAction,
   allowCustom,
   customValue = false,
   placeholder,
@@ -194,7 +212,10 @@ export function RuntimeChoiceCombobox({
           />
           <ChevronDown aria-hidden />
         </ComboboxControl>
-        {/* The popup is as wide as the whole field, not just its text input. */}
+        {/* The popup is as wide as the whole field, not just its text input.
+            raft-ui's popup is already a capped column (flex-col, overflow-hidden),
+            so with a bottom refresh action the list shrinks and scrolls and the
+            footer action stays reachable. */}
         <ComboboxContent align="start" anchor={controlRef} className="w-(--anchor-width)">
           <ComboboxList>
             {groups.map((group) => group.label ? (
@@ -210,6 +231,26 @@ export function RuntimeChoiceCombobox({
             )}
           </ComboboxList>
           <ComboboxEmpty>{formatMessage({ id: "ui.selectionPopover.emptyLabel" })}</ComboboxEmpty>
+          {refreshAction && (
+            <>
+              <ComboboxSeparator />
+              <div className="shrink-0 p-1">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="md"
+                  className="w-full justify-start"
+                  loading={refreshAction.refreshing}
+                  loadingLabel={refreshAction.runningLabel}
+                  onMouseDown={preventComboboxBlur}
+                  onClick={refreshAction.onRefresh}
+                  data-testid={refreshAction.testId}
+                >
+                  {refreshAction.refreshing ? refreshAction.runningLabel : refreshAction.label}
+                </Button>
+              </div>
+            </>
+          )}
         </ComboboxContent>
       </Combobox>
       {unlisted && !customValue && (

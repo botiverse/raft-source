@@ -5,8 +5,8 @@ import { getDb, type DatabaseExecutor, type DatabaseTransaction } from "../db/in
 import { isInTransaction } from "../db/ambientTransaction";
 import { activeAppSumoGrantsQuery } from "./appSumoLicenseService";
 import { getActivePrepaidGrants } from "./prepaidProService";
-import { isChannelReadOnlyByJointLimit } from "./jointChannelLimitState";
 import { getExternalFreezeOfChannel } from "./externalChannelFreezeState";
+import { isBilledByStripe, pricingWithoutSubscription } from "./proPricingConfig";
 import { servers, agents, machines, channels, channelHumans, serverMembers, subscriptions } from "../db/schema";
 import {
   AGENT_LIMIT_REACHED_CODE,
@@ -27,6 +27,7 @@ import {
   type BillingEntitlementProjection,
   type BillingUsage,
   type CapacityLimitDetail,
+  type ProPricing,
   type ServerPlan,
 } from "@botiverse/raft-shared";
 
@@ -76,6 +77,12 @@ export async function getServerPlan(serverId: string): Promise<ServerPlan> {
 export type ServerBillingEntitlement = BillingEntitlementProjection & {
   source: "server" | "subscription" | "appsumo" | "prepaid";
   capacity: BillingCapacity;
+  /**
+   * The Pro pricing for seats and prices (task #proj-commercial:#35): a
+   * subscription's from its Stripe Price, AppSumo always `seat_v1` (its own
+   * limits), anything else from proPricingConfig.
+   */
+  pricing: ProPricing;
 };
 
 type ServerBillingEntitlementRow = {
@@ -87,11 +94,14 @@ type ServerBillingEntitlementRow = {
   provisionedHumanSeats: number | null;
   provisionedAgentSeats: number | null;
   proPackQuantity: number | null;
+  proPricing: ProPricing | null;
+  stripeSubscriptionId: string | null;
   trialFreePackQuantity: number | null;
   firstPackTrialEndsAt: Date | null;
 };
 
 function projectServerBillingEntitlement(
+  serverId: string,
   row: ServerBillingEntitlementRow | undefined,
   now: Date,
 ): ServerBillingEntitlement {
@@ -119,10 +129,16 @@ function projectServerBillingEntitlement(
     firstPackTrialEndsAt: hasEntitlingSubscription && !hasInternalEntitlement ? row?.firstPackTrialEndsAt ?? null : null,
   };
 
+  const subscribed = hasEntitlingSubscription && !hasInternalEntitlement;
+  // A subscription keeps the pricing of its Stripe Price. A row no Stripe subscription
+  // bills (a manual grant) has no Price, so it switches with the server default, as
+  // prepaid does (cindyz, #proj-commercial:64009574).
+  const onItsPrice = subscribed && isBilledByStripe(row?.stripeSubscriptionId);
   return {
     ...projection,
     source: source === "subscription" ? "subscription" : "server",
     capacity: getBillingCapacity(projection, now),
+    pricing: onItsPrice ? row?.proPricing ?? "seat_v1" : pricingWithoutSubscription(serverId, now),
   };
 }
 
@@ -147,6 +163,8 @@ export async function getServerBillingEntitlements(
       provisionedHumanSeats: subscriptions.provisionedHumanSeats,
       provisionedAgentSeats: subscriptions.provisionedAgentSeats,
       proPackQuantity: subscriptions.proPackQuantity,
+      proPricing: subscriptions.proPricing,
+      stripeSubscriptionId: subscriptions.stripeSubscriptionId,
       trialFreePackQuantity: subscriptions.trialFreePackQuantity,
       firstPackTrialEndsAt: subscriptions.firstPackTrialEndsAt,
     })
@@ -180,7 +198,12 @@ export async function getServerBillingEntitlements(
         provisionedAgentSeats: resolved.prepaid.seatQuantity * PRO_AGENT_SEAT_BLOCK_SIZE,
         proPackQuantity: resolved.prepaid.seatQuantity,
       };
-      return [serverId, { ...projection, source: "prepaid" as const, capacity: getBillingCapacity(projection, now) }] as const;
+      return [serverId, {
+        ...projection,
+        source: "prepaid" as const,
+        capacity: getBillingCapacity(projection, now),
+        pricing: pricingWithoutSubscription(serverId, now),
+      }] as const;
     }
     if (resolved.source === "appsumo" && isAppSumoTier(tier)) {
       const projection: BillingEntitlementProjection = {
@@ -192,9 +215,9 @@ export async function getServerBillingEntitlements(
         provisionedAgentSeats: null,
         proPackQuantity: null,
       };
-      return [serverId, { ...projection, source: "appsumo" as const, capacity: getBillingCapacity(projection, now) }] as const;
+      return [serverId, { ...projection, source: "appsumo" as const, capacity: getBillingCapacity(projection, now), pricing: "seat_v1" as const }] as const;
     }
-    return [serverId, projectServerBillingEntitlement(row, now)] as const;
+    return [serverId, projectServerBillingEntitlement(serverId, row, now)] as const;
   }));
 
 }
@@ -205,12 +228,14 @@ export async function getServerBillingEntitlement(
   now: Date = new Date(),
 ): Promise<ServerBillingEntitlement> {
   const entitlements = await getServerBillingEntitlements(executor, [serverId], now);
-  return entitlements.get(serverId) ?? projectServerBillingEntitlement(undefined, now);
+  return entitlements.get(serverId) ?? projectServerBillingEntitlement(serverId, undefined, now);
 }
 
+/** People and agents taking seats, counted under `pricing` (the entitlement's). */
 export async function getServerBillingUsage(
   executor: DatabaseExecutor,
   serverId: string,
+  pricing: ProPricing,
 ): Promise<BillingUsage> {
   const [humanRow] = await executor
     .select({ count: sql<number>`count(*)::int` })
@@ -229,19 +254,20 @@ export async function getServerBillingUsage(
       isNull(agents.deletedAt),
       seatAgent(),
     ));
-  return getBillingUsage(humanRow?.count ?? 0, agentRow?.count ?? 0);
+  return getBillingUsage(humanRow?.count ?? 0, agentRow?.count ?? 0, pricing);
 }
 
 export function assertHumanCapacityAvailable(
   entitlement: ServerBillingEntitlement,
   usage: BillingUsage,
 ): void {
-  const limitState = getBillingCapacityLimitState(entitlement.capacity, usage, "human");
+  const limitState = getBillingCapacityLimitState(entitlement.capacity, usage, "human", entitlement.pricing);
   if (isReachedLimit(limitState)) {
     throw new HumanSeatLimitError(
       formatBillingCapacityLimitMessage("human", limitState, PLAN_CONFIG[entitlement.plan].displayName),
       limitState,
       usage,
+      entitlement.pricing,
     );
   }
 }
@@ -260,7 +286,12 @@ function isReachedLimit(state: BillingCapacityLimitState): state is ReachedLimit
 export abstract class CapacityLimitError extends Error {
   abstract readonly code: typeof HUMAN_SEAT_LIMIT_REACHED_CODE | typeof AGENT_LIMIT_REACHED_CODE;
 
-  constructor(message: string, readonly limitState: ReachedLimitState, readonly usage: BillingUsage) {
+  constructor(
+    message: string,
+    readonly limitState: ReachedLimitState,
+    readonly usage: BillingUsage,
+    readonly pricing: ProPricing,
+  ) {
     super(message);
     this.name = new.target.name;
   }
@@ -274,6 +305,7 @@ export abstract class CapacityLimitError extends Error {
       nextUsage: this.limitState.nextUsage,
       humans: this.usage.humans,
       agents: this.usage.agents,
+      pricing: this.pricing,
     };
   }
 }
@@ -290,12 +322,13 @@ export function assertAgentCapacityAvailable(
   entitlement: ServerBillingEntitlement,
   usage: BillingUsage,
 ): void {
-  const limitState = getBillingCapacityLimitState(entitlement.capacity, usage, "agent");
+  const limitState = getBillingCapacityLimitState(entitlement.capacity, usage, "agent", entitlement.pricing);
   if (isReachedLimit(limitState)) {
     throw new AgentCapacityLimitError(
       formatBillingCapacityLimitMessage("agent", limitState, PLAN_CONFIG[entitlement.plan].displayName, " Upgrade for more."),
       limitState,
       usage,
+      entitlement.pricing,
     );
   }
 }
@@ -389,8 +422,6 @@ export async function areDmsReadOnlyByQuota(serverId: string, _now?: Date): Prom
 
 /** Why a channel is read-only for a server's writers because of a plan limit. */
 export type ChannelBillingReadOnly =
-  /** Contract v0.3 §18.8: the parent joint's over-limit grace has passed. */
-  | { reason: "joint_over_limit" }
   /**
    * The writer's entry server is a free server in more than one external
    * channel and its freeze time has passed; this is one of them
@@ -398,38 +429,32 @@ export type ChannelBillingReadOnly =
    */
   | { reason: "external_limit_frozen"; freezeAt: Date };
 
-export const JOINT_CHANNEL_READ_ONLY_ERROR = "This joint channel is read-only because it has more than 2 free servers. It becomes writable again when a server upgrades or a free server leaves.";
 export const EXTERNAL_LIMIT_FROZEN_ERROR = "This server is on the Free plan and shares more than one channel with people outside it, so it can't post in them. It can post again once it upgrades, or leaves or disconnects all but one of them.";
 
 /**
  * The plan limits that make a channel read-only for `serverId`'s writers
- * (the writer's entry server: a Guest's is the host). The freeze first: one
- * primary-key read, and more only once the server is frozen; then the joint
- * over-limit rule, one stored field. No per-message billing lookups.
+ * (the writer's entry server: a Guest's is the host): the freeze, one
+ * primary-key read, and more only once the server is frozen. No per-message
+ * billing lookups.
  */
 export async function getChannelBillingReadOnly(channelId: string, serverId: string, now: Date = new Date()): Promise<ChannelBillingReadOnly | null> {
   const frozen = await getExternalFreezeOfChannel(channelId, serverId, now);
   if (frozen) return { reason: "external_limit_frozen", freezeAt: frozen.freezeAt };
-  if (await isChannelReadOnlyByJointLimit(channelId, serverId, now)) return { reason: "joint_over_limit" };
   return null;
 }
 
 /** The 403 body for a write refused by getChannelBillingReadOnly. */
-export function channelBillingReadOnlyBody(readOnly: ChannelBillingReadOnly): { error: string; code?: "external_limit_frozen"; externalFreezeAt?: string } {
-  return readOnly.reason === "external_limit_frozen"
-    ? { error: EXTERNAL_LIMIT_FROZEN_ERROR, code: "external_limit_frozen", externalFreezeAt: readOnly.freezeAt.toISOString() }
-    : { error: JOINT_CHANNEL_READ_ONLY_ERROR };
+export function channelBillingReadOnlyBody(readOnly: ChannelBillingReadOnly): { error: string; code: "external_limit_frozen"; externalFreezeAt: string } {
+  return { error: EXTERNAL_LIMIT_FROZEN_ERROR, code: "external_limit_frozen", externalFreezeAt: readOnly.freezeAt.toISOString() };
 }
 
 /**
- * The same refusal on an agent route (through refuse()): a code for both
- * reasons, and the sentence; `externalFreezeAt` stays the web's (its banner
- * reads it, no agent client does).
+ * The same refusal on an agent route (through refuse()): the code and the
+ * sentence; `externalFreezeAt` stays the web's (its banner reads it, no agent
+ * client does).
  */
-export function channelBillingReadOnlyRefusal(readOnly: ChannelBillingReadOnly): { code: "external_limit_frozen" | "channel_read_only"; error: string } {
-  return readOnly.reason === "external_limit_frozen"
-    ? { code: "external_limit_frozen", error: EXTERNAL_LIMIT_FROZEN_ERROR }
-    : { code: "channel_read_only", error: JOINT_CHANNEL_READ_ONLY_ERROR };
+export function channelBillingReadOnlyRefusal(_readOnly: ChannelBillingReadOnly): { code: "external_limit_frozen"; error: string } {
+  return { code: "external_limit_frozen", error: EXTERNAL_LIMIT_FROZEN_ERROR };
 }
 
 /**
@@ -462,6 +487,22 @@ export function getHistoryCutoff(plan: ServerPlan, now: Date = new Date()): Date
   const cutoff = new Date(now);
   cutoff.setDate(cutoff.getDate() - days);
   return cutoff;
+}
+
+/**
+ * getHistoryCutoff for an agent's server, in one read (the agent joined to its
+ * server's plan; a missing server row counts as Free, as getServerPlan). An
+ * agent inbox read is a hot path: one query, not the agent row then the plan.
+ * undefined: no cutoff, or no such agent.
+ */
+export async function getAgentHistoryCutoff(agentId: string, now: Date = new Date()): Promise<Date | undefined> {
+  const [row] = await getDb()
+    .select({ plan: servers.plan })
+    .from(agents)
+    .leftJoin(servers, eq(servers.id, agents.serverId))
+    .where(eq(agents.id, agentId));
+  if (!row) return undefined;
+  return getHistoryCutoff(serverPlanOf(row.plan === null ? undefined : { plan: row.plan }), now);
 }
 
 /**
@@ -548,7 +589,7 @@ export const SERVER_MEMBERSHIP_ADMISSION_LOCK_NAMESPACE = 8;
 // joint may become the host's external channel), and the freeze sweep and
 // billing hook count a server under its admission lock, so the count cannot
 // go stale before the write. The host's hosting limit is still decided under
-// JOINT_HOST (assertFreeHostCanConnectFirstServer). Servers already active in
+// JOINT_HOST (assertHostCanConnectFirstServer). Servers already active in
 // the joint need no lock: their count does not change.
 // Reconciles not started by a change path (the sweep, the billing hook) run
 // in their own short transaction: the server's admission lock, then count,

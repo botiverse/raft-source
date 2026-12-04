@@ -1,16 +1,14 @@
-import { useCallback, useMemo } from "react";
+import { useCallback } from "react";
 import { useIntl } from "react-intl";
-import {
-  MessageQuotedPreview,
-  MessageQuotedPreviewAuthor,
-  MessageQuotedPreviewAuthorName,
-  MessageQuotedPreviewContent,
-  MessageQuotedPreviewHeader,
-  MessageQuotedPreviewText,
-  MessageQuotedPreviewTimestamp,
-} from "@botiverse/raft-ui";
 import type { ResolvedInlineQuote } from "@botiverse/raft-shared";
-import { useTimeFormatter } from "../../hooks/useTimeFormatter";
+import { QuoteChipContent } from "./QuoteChip";
+import {
+  QUOTE_CHIP_FRAME_CLASS,
+  QUOTE_CHIP_MAIN_CLASS,
+  QUOTE_CHIP_STATIC_CLASS,
+  quoteChipExcerpt,
+  quoteChipFrameStateClass,
+} from "./quoteChipModel";
 import { useJumpToQuotedMessage } from "./useJumpToQuotedMessage";
 
 export interface QuoteReplyPreviewProps {
@@ -23,15 +21,17 @@ export interface QuoteReplyPreviewProps {
 }
 
 /**
- * Clickable quote bar rendered inline within a message body for each
- * server-verified `> <excerpt>\n> msg=<id>` block, built on raft-ui's
- * `MessageQuotedPreview` (`data-frame="bar"`, 2px `line-seam` bar on the left,
- * no card frame — per Raft Design System `cards-in-messages.md` &
- * `message-quoted-preview.md`).
+ * A server-verified `> <excerpt>\n> msg=<id>` block in a message body, as the
+ * same quote chip the composer shows (raft-design conversation.md "Quotes in
+ * the composer and the message"): the author's avatar, the author and a
+ * one-line excerpt, without ×. Pressing the chip goes to the quoted message,
+ * as in the composer (a passage is highlighted there; a message that can't be
+ * opened shows the "isn't available" toast). There is no expanded state.
  *
  * Marks `[data-quote-reply-preview="true"]` so right-clicking inside the quote
  * block hides the redundant "Quote" context-menu item and text-selection
- * quoting ignores selections originating inside the quote preview.
+ * quoting ignores selections originating inside the quote preview. The
+ * message's content (what agents read) is unchanged.
  */
 export function QuoteReplyPreview({
   messageId,
@@ -41,71 +41,66 @@ export function QuoteReplyPreview({
   readOnly = false,
 }: QuoteReplyPreviewProps) {
   const { formatMessage } = useIntl();
-  const { formatShortDateTime } = useTimeFormatter();
   const { jumpToQuotedMessage, jumping } = useJumpToQuotedMessage();
 
-  const formattedTime = useMemo(() => {
-    if (!quote.createdAt || Number.isNaN(Date.parse(quote.createdAt))) return "";
-    return formatShortDateTime(quote.createdAt).replace(",", " ·");
-  }, [formatShortDateTime, quote.createdAt]);
-
-  const displayExcerpt = excerpt || formatMessage({ id: "message.quoteReply.emptyExcerpt" });
+  const chipExcerpt = quoteChipExcerpt(excerpt, quote.isPartial)
+    || formatMessage({ id: "message.quoteReply.emptyExcerpt" });
   const testId = blockIndex === 0
     ? `message-quote-reply-${messageId}`
     : `message-quote-reply-${messageId}-${blockIndex}`;
+  const labelValues = { author: quote.author.name, excerpt: chipExcerpt.slice(0, 120) };
 
-  const handleClick = useCallback(() => {
-    if (readOnly) return;
+  const handleJump = useCallback(() => {
     void jumpToQuotedMessage(quote.messageId, quote.isPartial ? excerpt : undefined);
-  }, [excerpt, jumpToQuotedMessage, quote.isPartial, quote.messageId, readOnly]);
+  }, [excerpt, jumpToQuotedMessage, quote.isPartial, quote.messageId]);
+
+  const content = (
+    <QuoteChipContent
+      messageId={quote.messageId}
+      authorName={quote.author.name}
+      authorType={quote.author.type}
+      excerpt={chipExcerpt}
+    />
+  );
 
   if (readOnly) {
     return (
-      <MessageQuotedPreview
+      <div
         data-testid={testId}
         data-quote-reply-preview="true"
         data-quote-target-id={quote.messageId}
-        className="my-1.5 first:mt-0 max-w-[560px]"
+        className="my-1.5 first:mt-0"
       >
-        <MessageQuotedPreviewHeader>
-          <MessageQuotedPreviewAuthor>
-            <MessageQuotedPreviewAuthorName>{quote.author.name}</MessageQuotedPreviewAuthorName>
-          </MessageQuotedPreviewAuthor>
-          {formattedTime ? (
-            <MessageQuotedPreviewTimestamp>{formattedTime}</MessageQuotedPreviewTimestamp>
-          ) : null}
-        </MessageQuotedPreviewHeader>
-        <MessageQuotedPreviewContent>
-          <MessageQuotedPreviewText>{displayExcerpt}</MessageQuotedPreviewText>
-        </MessageQuotedPreviewContent>
-      </MessageQuotedPreview>
+        <div
+          role="group"
+          aria-label={formatMessage({ id: "message.quoteReply.chipGroupLabel" }, labelValues)}
+          className={`${QUOTE_CHIP_FRAME_CLASS} ${quoteChipFrameStateClass({})}`}
+        >
+          <span className={QUOTE_CHIP_STATIC_CLASS}>{content}</span>
+        </div>
+      </div>
     );
   }
 
   return (
-    <MessageQuotedPreview
-      render={<button type="button" disabled={jumping} />}
-      onClick={handleClick}
+    <div
       data-testid={testId}
       data-quote-reply-preview="true"
       data-quote-target-id={quote.messageId}
-      aria-label={formatMessage(
-        { id: "message.quoteReply.jumpAria" },
-        { author: quote.author.name, excerpt: displayExcerpt.slice(0, 120) },
-      )}
-      className="my-1.5 first:mt-0 block max-w-[560px] cursor-pointer select-none rounded-r-control py-1 pr-2 text-left transition-colors hover:bg-fill-subtle outline-none focus-visible:shadow-focus disabled:opacity-60"
+      className="my-1.5 first:mt-0"
     >
-      <MessageQuotedPreviewHeader>
-        <MessageQuotedPreviewAuthor>
-          <MessageQuotedPreviewAuthorName>{quote.author.name}</MessageQuotedPreviewAuthorName>
-        </MessageQuotedPreviewAuthor>
-        {formattedTime ? (
-          <MessageQuotedPreviewTimestamp>{formattedTime}</MessageQuotedPreviewTimestamp>
-        ) : null}
-      </MessageQuotedPreviewHeader>
-      <MessageQuotedPreviewContent>
-        <MessageQuotedPreviewText>{displayExcerpt}</MessageQuotedPreviewText>
-      </MessageQuotedPreviewContent>
-    </MessageQuotedPreview>
+      <div data-quote-chip="" className={`${QUOTE_CHIP_FRAME_CLASS} ${quoteChipFrameStateClass({ interactive: true })}`}>
+        <button
+          type="button"
+          disabled={jumping}
+          onClick={handleJump}
+          aria-label={formatMessage({ id: "message.quoteReply.chipJumpAria" }, labelValues)}
+          data-testid={`${testId}-chip`}
+          className={`${QUOTE_CHIP_MAIN_CLASS} select-none`}
+        >
+          {content}
+        </button>
+      </div>
+    </div>
   );
 }

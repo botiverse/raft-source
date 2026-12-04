@@ -5,7 +5,19 @@ promptSource: resume_empty
 note: launch.options.resume: session-1
 
 ## standing prompt
-= standing-prompt.md
+= standing-prompt.md with:
+===================================================================
+--- standing-prompt.md
++++ this-case
+@@ -211,7 +210,0 @@
+-## Working through sub-agents
+-
+-Your runtime can start sub-agents, and you may use them whenever you judge they help, including to run independent pieces of work in parallel.
+-
+-- A sub-agent reports only to you. It sees none of your conversation, memory or instructions except what you give it.
+-- Only you speak on Raft. Sub-agents have no Raft identity; tell them not to send messages, update tasks, react or schedule reminders. People see only what you say.
+-
+
 
 ## carrier
 launch.options.systemPrompt: = standing prompt

@@ -29,16 +29,29 @@ export interface RequestTiming {
   bytes?: number;
   /** The entry's whole duration, to pick the slowest of several requests. */
   durationMs: number;
+  /** performance.now() when the last byte came. */
+  responseEnd: number;
 }
 
 interface PerformanceLike {
   now?: () => number;
+  timeOrigin?: number;
   getEntriesByName?: (name: string, type?: string) => PerformanceEntryList;
 }
 
 function performanceApi(): PerformanceLike | null {
   const perf = (globalThis as { performance?: PerformanceLike }).performance;
   return perf && typeof perf === "object" ? perf : null;
+}
+
+/** A Date.now() time on the performance.now() clock, or null where there is no timeOrigin. */
+export function performanceTimeOf(epochMs: number): number | null {
+  try {
+    const origin = performanceApi()?.timeOrigin;
+    return typeof origin === "number" && origin > 0 ? epochMs - origin : null;
+  } catch {
+    return null;
+  }
 }
 
 /** performance.now(), or null where there is none. */
@@ -120,9 +133,9 @@ export function watchResourceTiming(): void {
  * (its undelivered records taken first), else getEntriesByName. No scan of
  * the whole buffer.
  */
-function findEntry(perf: PerformanceLike, url: string, sentAt: number | null): PerformanceResourceTiming | null {
+function findEntry(perf: PerformanceLike, url: string, sentAt: number | null, slackMs: number): PerformanceResourceTiming | null {
   const fresh = (entry: PerformanceEntry | undefined): entry is PerformanceResourceTiming =>
-    !!entry && isResourceEntry(entry) && (sentAt === null || entry.startTime >= sentAt - 1);
+    !!entry && isResourceEntry(entry) && (sentAt === null || entry.startTime >= sentAt - slackMs);
   if (observer) {
     for (const entry of observer.takeRecords?.() ?? []) remember(entry);
     const observed = recentEntries.get(url) ?? recentEntries.get(url.split("?", 1)[0]!);
@@ -141,12 +154,12 @@ export function __resetResourceTimingForTest(): void {
 }
 
 /** The request's timing and size from its Resource Timing entry, or null. */
-export function requestTiming(url: string | null, sentAt: number | null): RequestTiming | null {
+export function requestTiming(url: string | null, sentAt: number | null, slackMs = 1): RequestTiming | null {
   try {
     if (!url) return null;
     const perf = performanceApi();
     if (!perf) return null;
-    const entry = findEntry(perf, url, sentAt);
+    const entry = findEntry(perf, url, sentAt, slackMs);
     if (!entry) return null;
     const segments: RequestTimingSegments = {};
     // 0 phase times: a cross-origin answer without Timing-Allow-Origin.
@@ -165,7 +178,7 @@ export function requestTiming(url: string | null, sentAt: number | null): Reques
       segments.download_ms = round(entry.responseEnd - entry.responseStart);
     }
     const bytes = entry.encodedBodySize > 0 ? entry.encodedBodySize : undefined;
-    return { segments, bytes, durationMs: Math.max(0, entry.responseEnd - entry.startTime) };
+    return { segments, bytes, durationMs: Math.max(0, entry.responseEnd - entry.startTime), responseEnd: entry.responseEnd };
   } catch {
     return null;
   }

@@ -14,7 +14,7 @@ import assert from "node:assert/strict";
 
 import { eq } from "drizzle-orm";
 
-import { DAEMON_CAPABILITY_CONTROL_START_CATCHUP_V1, type AgentMessage, type ServerToMachineMessage } from "@botiverse/raft-shared";
+import { DAEMON_CAPABILITY_CATCHUP_NEWEST_FIRST_V1, DAEMON_CAPABILITY_CONTROL_START_CATCHUP_V1, type AgentMessage, type ServerToMachineMessage } from "@botiverse/raft-shared";
 
 import { getDb } from "../db/index";
 import { agents, machines, serverMembers, servers, tasks, users } from "../db/schema";
@@ -24,6 +24,7 @@ import * as agentRuntimeProfileService from "./agentRuntimeProfileService";
 import * as channelService from "./channelService";
 import * as messageService from "./messageService";
 import { createMessage, deliverMessageToAgent } from "./messageService";
+import { seedRunningConnection } from "../test/machineConnectionFixture";
 
 afterEach(async () => {
   await closeTestDatabase();
@@ -84,23 +85,7 @@ async function seed(sessionId: string | null) {
 }
 
 function bindMachine(orchestrator: AgentOrchestrator, machineId: string, serverId: string): void {
-  (orchestrator as any).machineConnections.set(machineId, {
-    ws: {},
-    machineId,
-    serverId,
-    principalKind: "computer",
-    connectionEpochId: `epoch-${machineId}`,
-    heartbeatTimer: null,
-    runtimeAccountUsageTimer: null,
-    lastPong: Date.now(),
-    lastIngressAt: Date.now(),
-    daemonVersion: "1.0.40",
-    capabilities: new Set<string>(),
-    runtimes: ["kimi-sdk"],
-    migrationTransport: null,
-    shutdownIntent: null,
-    computerVersion: "1.0.40",
-  });
+  seedRunningConnection(orchestrator, machineId, serverId, { runtimes: ["kimi-sdk"] });
 }
 
 for (const sessionId of ["kimi-session-1", null] as const) {
@@ -451,6 +436,45 @@ test("resume open tasks: absent when the start carries catch-up messages, or the
     const catchup = orchestrator.starts.at(-1)!;
     assert.ok((catchup.resumeMessages?.length ?? 0) > 0, "precondition: the catch-up carries the message");
     assert.equal("openTasks" in catchup, false);
+  } finally {
+    await orchestrator.shutdown();
+  }
+});
+
+test("#wg-ax:#60: cold-start catch-up uses newest-first only for Computers advertising DAEMON_CAPABILITY_CATCHUP_NEWEST_FIRST_V1", async ({ db: _db }) => {
+  const { owner, server, machine, agent, dm } = await seedWithOpenTasks("kimi-session-ax-60");
+  const posted = [];
+  for (let i = 1; i <= 8; i += 1) {
+    posted.push(await createMessage(dm.id, "user", owner.id, `offline msg ${i}`));
+  }
+
+  const orchestrator = new CapturingOrchestrator();
+  try {
+    bindMachine(orchestrator, machine.id, server.id);
+
+    // Without capability: older daemon keeps oldest-first (msgs 1..5), no catchup_skipped_earlier.
+    assert.equal((await orchestrator.startAgent(agent.id)).outcome, "dispatched");
+    const oldestStart = orchestrator.starts.at(-1)!;
+    assert.deepEqual(
+      (oldestStart.resumeMessages ?? []).map((m) => m.content),
+      ["offline msg 1", "offline msg 2", "offline msg 3", "offline msg 4", "offline msg 5"],
+    );
+    assert.equal(oldestStart.resumeMessages?.[0]?.catchup_skipped_earlier, undefined);
+
+    // With capability: newest 5 (msgs 4..8) in ascending seq order, with catchup_skipped_earlier on the first message.
+    await orchestrator.stopAgent(agent.id);
+    (orchestrator as any).machineConnections.get(machine.id).capabilities.add(DAEMON_CAPABILITY_CATCHUP_NEWEST_FIRST_V1);
+    assert.equal((await orchestrator.startAgent(agent.id)).outcome, "dispatched");
+    const newestStart = orchestrator.starts.at(-1)!;
+    assert.deepEqual(
+      (newestStart.resumeMessages ?? []).map((m) => m.content),
+      ["offline msg 4", "offline msg 5", "offline msg 6", "offline msg 7", "offline msg 8"],
+    );
+    assert.deepEqual(newestStart.resumeMessages?.[0]?.catchup_skipped_earlier, {
+      count: 3,
+      before_seq: posted[3]!.seq,
+    });
+    assert.equal(newestStart.resumeMessages?.[1]?.catchup_skipped_earlier, undefined);
   } finally {
     await orchestrator.shutdown();
   }

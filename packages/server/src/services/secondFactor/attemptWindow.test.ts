@@ -2,8 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 
-import { dbTest as test } from "../../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../../test/integration/database";
+import { dbTestEveryCase as test } from "../../test/integration/dbTest";
 import { getDb } from "../../db/index";
 import { reauthAttemptWindows, secondFactorAttemptWindows, users } from "../../db/schema";
 import {
@@ -16,8 +15,6 @@ import {
   SECOND_FACTOR_WINDOW_MS,
 } from "./attemptWindow";
 
-afterEach(async () => { await closeTestDatabase(); });
-
 const T0 = new Date("2026-10-31T12:00:00Z");
 const at = (ms: number) => new Date(T0.getTime() + ms);
 
@@ -27,7 +24,6 @@ async function seedUser(): Promise<string> {
 }
 
 test("ten failed claims an hour, then the eleventh starts a 15-minute lock", async () => {
-  await openTestDatabase("pglite://");
   const db = getDb();
   const userId = await seedUser();
   const otherId = await seedUser();
@@ -52,7 +48,6 @@ test("ten failed claims an hour, then the eleventh starts a 15-minute lock", asy
 });
 
 test("the window starts over an hour after it started", async () => {
-  await openTestDatabase("pglite://");
   const db = getDb();
   const userId = await seedUser();
   for (let claim = 0; claim < SECOND_FACTOR_MAX_ATTEMPTS; claim += 1) {
@@ -68,7 +63,6 @@ test("the window starts over an hour after it started", async () => {
 });
 
 test("claims racing for one person: exactly ten get through, one starts the lock", async () => {
-  await openTestDatabase("pglite://");
   const userId = await seedUser();
   const results = await Promise.all(Array.from({ length: 30 }, () => claimSecondFactorAttempt(getDb(), userId, T0)));
   assert.equal(results.filter((result) => result.ok).length, SECOND_FACTOR_MAX_ATTEMPTS);
@@ -76,7 +70,6 @@ test("claims racing for one person: exactly ten get through, one starts the lock
 });
 
 test("the window goes with its user", async () => {
-  await openTestDatabase("pglite://");
   const userId = await seedUser();
   await claimSecondFactorAttempt(getDb(), userId, T0);
   await getDb().delete(users).where(eq(users.id, userId));
@@ -84,7 +77,6 @@ test("the window goes with its user", async () => {
 });
 
 test("right answers give their claim back: 20 sign-ins in an hour never lock", async () => {
-  await openTestDatabase("pglite://");
   const db = getDb();
   const userId = await seedUser();
   for (let cycle = 1; cycle <= 2 * SECOND_FACTOR_MAX_ATTEMPTS; cycle += 1) {
@@ -104,7 +96,6 @@ test("right answers give their claim back: 20 sign-ins in an hour never lock", a
 });
 
 test("a release after the lock does not unlock", async () => {
-  await openTestDatabase("pglite://");
   const db = getDb();
   const userId = await seedUser();
   for (let claim = 0; claim < SECOND_FACTOR_MAX_ATTEMPTS; claim += 1) await claimSecondFactorAttempt(db, userId, T0);
@@ -118,7 +109,6 @@ test("a release after the lock does not unlock", async () => {
 });
 
 test("re-authentication is counted apart: neither lock blocks the other", async () => {
-  await openTestDatabase("pglite://");
   const db = getDb();
   const reauthLocked = await seedUser();
   for (let claim = 1; claim <= SECOND_FACTOR_MAX_ATTEMPTS; claim += 1) {

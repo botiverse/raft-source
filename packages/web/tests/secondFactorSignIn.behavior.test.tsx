@@ -204,7 +204,7 @@ test("a wrong code says so under the field; the right one signs in", async () =>
 test("a backup code signs in; a used one says so", async () => {
   const posts = stubPosts({
     "/auth/login": [() => challengeBody()],
-    "/auth/second-factor/verify": [fail(400, { code: "backup_code_used" }), () => ({ ...SIGNED_IN, backupCodesRemaining: 7 })],
+    "/auth/second-factor/verify": [fail(400, { code: "backup_code_used", error: "That backup code was already used." }), () => ({ ...SIGNED_IN, backupCodesRemaining: 7 })],
   });
   renderLogin();
   await signInWithPassword();
@@ -215,7 +215,7 @@ test("a backup code signs in; a used one says so", async () => {
   screen.getByRole("button", { name: "Use authenticator code" });
 
   await enterCode("Backup code", "4mxae-n83vb");
-  await screen.findByText("That backup code was already used. Each code works once, so try another one.");
+  await screen.findByText("That backup code was already used.");
 
   await enterCode("Backup code", "k7p2m-9qztx");
   await waitFor(() => assert.equal(useAuthStore.getState().user?.id, "user-1"));
@@ -337,7 +337,7 @@ test("confirming an app sign-in asks for the second step first; a wrong code sta
   render(<TestIntlProvider><AppLoginPage /></TestIntlProvider>);
 
   // The button stays disabled until the request has loaded.
-  const confirm = await screen.findByRole("button", { name: "Confirm sign-in" });
+  const confirm = await screen.findByRole("button", { name: "Sign in to the app" });
   await waitFor(() => assert.equal(confirm.hasAttribute("disabled"), false));
   await act(async () => {
     fireEvent.click(confirm);
@@ -380,7 +380,7 @@ test("a passkey as the second step: options for this sign-in, then verify with i
   await screen.findByText("Two-step verification");
 
   // No method used here yet: passkey first (D4), the others under "or".
-  screen.getByText("Use the passkey you saved for Raft on this device or your phone.");
+  screen.getByRole("button", { name: "Use passkey" });
   screen.getByRole("button", { name: "Use authenticator code" });
   screen.getByRole("button", { name: "Use a backup code" });
   assert.ok(screen.queryByLabelText("Authenticator code") === null);
@@ -530,7 +530,7 @@ test("an unverified sign-in confirms an app sign-in after a passkey step-up up f
   await clickUsePasskey();
 
   // Verified: the person still confirms the sign-in themselves.
-  const confirm = await screen.findByRole("button", { name: "Confirm sign-in" });
+  const confirm = await screen.findByRole("button", { name: "Sign in to the app" });
   await waitFor(() => assert.equal(confirm.hasAttribute("disabled"), false));
   assert.deepEqual(assigned, []);
   await act(async () => {

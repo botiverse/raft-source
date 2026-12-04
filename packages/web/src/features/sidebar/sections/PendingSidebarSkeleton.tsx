@@ -41,7 +41,7 @@ function SectionSkeleton({ testId, children, empty, collapsed }: { testId: strin
  * The Chat sidebar while its server is still on its way (PendingServerLayout
  * and the boot shell prerendered from it): the loaded sidebar's shape, so its
  * rows replace these without moving (skeleton-vs-layout audit,
- * #proj-raft-ui:#231). Saved (and Drafts, and on a phone Assistant, when they
+ * #proj-raft-ui:#231). Saved and Drafts (and on a phone Assistant, when it
  * showed last time here) in the entries' list of cells, then the system
  * sections in their default order, each with as many rows as it had the last
  * time it loaded on this server (sidebarSectionRowCounts) or the loaded
@@ -63,8 +63,7 @@ export function PendingSidebarSkeleton({ userId, serverId, phone }: {
   phone: boolean;
 }) {
   const remembered = useMemo(() => readSidebarSectionRowCounts(userId, serverId), [userId, serverId]);
-  const entries = useMemo(() => 1
-    + (readSidebarEntryShown(userId, serverId, "drafts") === true ? 1 : 0)
+  const entries = useMemo(() => 2
     + (phone && readSidebarEntryShown(userId, serverId, "assistant") === true ? 1 : 0), [userId, serverId, phone]);
   const collapsed = useMemo(() => readSidebarCollapsedSections(userId ?? undefined), [userId]);
   const hideEmpty = useAppearanceStore((s) => s.hideEmptySidebarSections);
@@ -85,7 +84,7 @@ export function PendingSidebarSkeleton({ userId, serverId, phone }: {
         )}
         {hideEmpty && joint === 0 ? null : (
           <SectionSkeleton testId="pending-sidebar-section-joint" empty={joint === 0} collapsed={collapsed.jointChannels}>
-            {joint > 0 ? <SidebarRowsSkeleton lead="icon" rows={joint} /> : <SidebarJointEmptyLine external={false} reserved />}
+            {joint > 0 ? <SidebarRowsSkeleton lead="icon" rows={joint} /> : <SidebarJointEmptyLine reserved />}
           </SectionSkeleton>
         )}
         <SectionSkeleton testId="pending-sidebar-section-channels" empty={channels === 0} collapsed={collapsed.channels}>

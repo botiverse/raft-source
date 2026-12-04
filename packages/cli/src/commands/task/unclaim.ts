@@ -14,10 +14,40 @@ import { PEER_KIND_OPTION, type TargetAliasOpts } from "../_target";
 import { resolveTaskWriteAddress, TASK_REF_ARGUMENT } from "./_taskAddress";
 import { formatTaskUnclaimed } from "./_format";
 import { writeAttachedUnseen, exitIfHeldTaskWrite } from "../freshness/_taskHold";
+import { defineTaskWrite, runTaskWrite, taskViewCheck, taskWriteFlags } from "./_taskWriteContinuation";
 
 interface UnclaimOpts extends TargetAliasOpts {
   number: string;
 }
+
+/** `raft task unclaim`'s request and what it prints for the response; held in the continuation pilot, a question (_taskWriteContinuation.ts). */
+export const TASK_UNCLAIM_WRITE = defineTaskWrite({
+  name: "task unclaim",
+  action: "task_unclaim",
+  verb: "release",
+  send: (ctx, agentContext, body: AgentApiTaskUnclaimBody) => createAgentApiSurfaceClient(ctx.createApiClient(agentContext)).tasks.unclaim(body),
+  finish(ctx, agentId, body, res) {
+    if (!res.ok) {
+      const rateLimited = rateLimitedResponseError(res);
+      if (rateLimited) throw rateLimited;
+      throw new CliError({
+        code: res.status >= 500 ? "SERVER_5XX" : "UNCLAIM_FAILED",
+        message: res.error ?? `HTTP ${res.status}`,
+      });
+    }
+    if (!res.data) {
+      throw new CliError({
+        code: "INVALID_JSON_RESPONSE",
+        message: "Agent API taskUnclaim returned an empty response body",
+      });
+    }
+    exitIfHeldTaskWrite(ctx, agentId, "task_unclaim", body, res.data);
+    writeText(ctx.io, formatTaskUnclaimed(body.task_number, res.data.taskRef), NL);
+    writeAttachedUnseen(ctx, agentId, res.data);
+  },
+  rerun: (body) => `raft task unclaim ${taskWriteFlags([["--target", body.channel], ["--number", body.task_number]])}`,
+  check: (body) => taskViewCheck(body),
+});
 
 export const taskUnclaimCommand = defineCommand(
   {
@@ -35,27 +65,8 @@ export const taskUnclaimCommand = defineCommand(
   async (ctx, refArg: string | undefined, opts: Partial<UnclaimOpts> = {}) => {
     const { channel, taskNumber } = resolveTaskWriteAddress(refArg, opts);
     const agentContext = ctx.loadAgentContext();
-    const client = ctx.createApiClient(agentContext);
     const body: AgentApiTaskUnclaimBody = { channel, task_number: taskNumber };
-    const agentApi = createAgentApiSurfaceClient(client);
-    const res = await agentApi.tasks.unclaim(body);
-    if (!res.ok) {
-      const rateLimited = rateLimitedResponseError(res);
-      if (rateLimited) throw rateLimited;
-      throw new CliError({
-        code: res.status >= 500 ? "SERVER_5XX" : "UNCLAIM_FAILED",
-        message: res.error ?? `HTTP ${res.status}`,
-      });
-    }
-    if (!res.data) {
-      throw new CliError({
-        code: "INVALID_JSON_RESPONSE",
-        message: "Agent API taskUnclaim returned an empty response body",
-      });
-    }
-    exitIfHeldTaskWrite(ctx, agentContext.agentId, "task_unclaim", body, res.data);
-    writeText(ctx.io, formatTaskUnclaimed(taskNumber, res.data.taskRef), NL);
-    writeAttachedUnseen(ctx, agentContext.agentId, res.data);
+    await runTaskWrite(ctx, agentContext, TASK_UNCLAIM_WRITE, body);
   },
 );
 

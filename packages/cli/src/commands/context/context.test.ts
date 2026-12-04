@@ -115,7 +115,7 @@ test("the Server's refusal is the error, its sentence and next step kept", async
     errorCode: "context_not_viewable",
     suggestedNextAction: "To view your own context, use a message you sent.",
   }));
-  const error = await rejects(contextSearchCommand.handler(h.ctx, { messageId: "1a2b3c4d", query: "x" }), "context_not_viewable", /No context you can view/);
+  const error = await rejects(contextSearchCommand.handler(h.ctx, { messageId: "1a2b3c4d", query: "x" }), "CONTEXT_QUERY_FAILED", /No context you can view/);
   assert.equal(error.suggestedNextAction, "To view your own context, use a message you sent.");
 });
 

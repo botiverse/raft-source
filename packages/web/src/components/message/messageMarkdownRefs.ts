@@ -7,7 +7,11 @@ import {
   createRaftDmRefRegex,
   createRaftDmTaskRefRegex,
   createRaftDmThreadRefRegex,
+  createRaftLoungeRefRegex,
+  createRaftLoungeTaskRefRegex,
+  createRaftLoungeThreadRefRegex,
   createRaftMalformedDmKindRefRegex,
+  createRaftMalformedLoungeRefRegex,
   createRaftMessageRefRegex,
   createRaftStructuredUserRefRegex,
   createRaftUserRefRegex,
@@ -28,13 +32,19 @@ import {
   messageTokenNode,
   plainTextOf,
   replaceLinksInTree,
+  replaceSourceSpansInTree,
   replaceTokensInTree,
 } from "./remarkMessageTokens";
-import type { TextTokenMatcher } from "./remarkMessageTokens";
+import type { SourceSpanToken, TextTokenMatcher } from "./remarkMessageTokens";
+import type { ExternalMentionSpan } from "./externalMentionSpans";
 import { repairGeneratedMarkdown, unwrapDmKindStrikethrough } from "./repairGeneratedMarkdown";
 import type { Root as MdastRoot } from "mdast";
 import type { VFile } from "vfile";
 import { findDmByPeer, taskRefKey } from "../../utils/refTarget";
+import { findLoungeByAgentName } from "../../utils/loungeRef";
+import type { LoungeRefAgent, ResolvedLounge } from "../../utils/loungeRef";
+import { createLoungeMessageRefRegex } from "../../utils/messageReferencePatterns";
+import { mentionVisibleLabel } from "./mentionLabel";
 import { messageMarkdownSlotMatcher, writeMessageMarkdownSlotsAsText } from "./messageMarkdownSlots";
 import type { MessageMarkdownSlots } from "./messageMarkdownSlots";
 
@@ -79,7 +89,9 @@ export interface MessageRefsPluginOptions {
   structuredMentionMap: Map<string, MentionEntry>;
   taskContextChannelId?: string;
   taskByChannelNumber?: ReadonlyMap<string, Task>;
-  resolveTaskRefChannelId: (ref: { channelName?: string; peerName?: string }) => string | null;
+  resolveTaskRefChannelId: (ref: { channelName?: string; peerName?: string; loungeAgentName?: string }) => string | null;
+  /** The agents a `lounge:@<agent>` ref may name (useLoungeRefAgents); absent: no Lounge ref resolves. */
+  loungeAgents?: readonly LoungeRefAgent[];
   localTaskRefLabel: (target: RaftRefTarget & { kind: "task" }) => string;
   threadRefAuthorityUnavailable: boolean;
   refAuthorityServerSlug?: string;
@@ -88,6 +100,13 @@ export interface MessageRefsPluginOptions {
   markedSearchHitQuery?: string;
   /** Structured inline parts the caller draws (messageMarkdownSlots). */
   slots?: MessageMarkdownSlots;
+  /**
+   * Where a Slack-bridged body names a Slack member picked in Slack
+   * (externalMentionSpans.ts), as offsets into the text drawn. Only for the
+   * message's own body: any other text (a translation, a hand-off reason)
+   * has none.
+   */
+  externalMentionSpans?: readonly ExternalMentionSpan[];
 }
 
 /**
@@ -102,6 +121,7 @@ export function createMessageRefsPlugin({
   channels, mentionMap, structuredMentionMap, taskContextChannelId, taskByChannelNumber,
   resolveTaskRefChannelId, localTaskRefLabel, threadRefAuthorityUnavailable,
   refAuthorityServerSlug, currentServerSlug, threadSearchHighlightQuery, markedSearchHitQuery, slots,
+  loungeAgents, externalMentionSpans,
 }: MessageRefsPluginOptions) {
   const channelNameSet = new Set(channels.map((c) => c.name.toLowerCase()));
   const crossServerAuthority = !!refAuthorityServerSlug
@@ -113,20 +133,50 @@ export function createMessageRefsPlugin({
     return mentionIdentityMap.get(`${type}:${id}`);
   };
   const plain = (text: string) => messageTokenNode("span", text);
-  const raftRefAnchor = (target: RaftRefTarget, label: string) =>
+  const raftRefAnchor = (target: RaftRefTarget, label: string, labelled = false) =>
     messageTokenNode("a", label, {
       dataRaftRefKind: target.kind,
       dataRaftRefTarget: formatRaftRefTarget(target),
+      ...(labelled ? { dataRaftRefLabelled: "true" } : {}),
     });
+  // An agent's name is per server: a Lounge ref by another server's author
+  // names nothing here.
+  const findLounge = (agentName: string) =>
+    crossServerAuthority ? null : resolveLoungeRef(loungeAgents, channels, agentName);
+  // A Lounge ref that names no Lounge here (unknown or renamed agent, or a
+  // task in a Lounge the reader's stores don't hold) claims its whole token as the text written, as an unknown
+  // `dm:@peer` does, so the mention matcher never chips `@agent` out of it.
+  const loungeRef = (text: string, target: RaftRefTarget, agentName: string, inThread: boolean) => {
+    if (inThread && threadRefAuthorityUnavailable) return plain(text);
+    const lounge = findLounge(agentName);
+    // A task needs its Lounge's id to be found; a Lounge not known yet is found when followed.
+    if (!lounge || (target.kind === "task" && !lounge.channelId)) return plain(text);
+    return raftRefAnchor(target, text);
+  };
   const mentionAnchor = (name: string, entry: MentionEntry) => {
     const resolvedMention = resolveMentionByIdentity(entry.type, entry.id);
-    const visibleLabel = resolvedMention?.displayName ? `@${resolvedMention.displayName}` : `@${name}`;
+    const visibleLabel = mentionVisibleLabel(name, resolvedMention?.displayName);
     return messageTokenNode("a", visibleLabel, {
       dataMention: name,
       dataMentionType: entry.type,
       dataMentionId: entry.id,
     });
   };
+
+  // A Slack member picked in Slack: a chip at the exact place the bridge
+  // wrote the member's label, matched by position (never by its text, which
+  // anyone can type) and never through the `@` grammar. It opens the Slack
+  // member's profile (an `external` mention), never a Raft one.
+  const externalMentionSpanTokens: SourceSpanToken[] = (externalMentionSpans ?? []).map((span) => ({
+    start: span.start,
+    end: span.end,
+    source: span.label,
+    replace: (visibleText) => messageTokenNode("a", visibleText, {
+      dataMention: span.label,
+      dataMentionType: "external",
+      dataMentionId: span.id,
+    }),
+  }));
 
   const matchers: TextTokenMatcher[] = [
     ...(slots ? [messageMarkdownSlotMatcher(slots)] : []),
@@ -154,6 +204,39 @@ export function createMessageRefsPlugin({
         return target ? raftRefAnchor(target, formatRaftRefTarget(target)) : false;
       },
     },
+    // Lounge refs (`lounge:@agent`, its message, task and thread) run before
+    // `dm:@peer`, mentions and bare `#N`, each of which would claim a part.
+    {
+      pattern: createLoungeMessageRefRegex(),
+      replace: (match) => {
+        const [text, agentName, threadParentShortId, messageId] = match;
+        const target: RaftRefTarget = { kind: "lounge-message", agentName, messageId, threadParentShortId: threadParentShortId ?? null };
+        return loungeRef(text, target, agentName, !!threadParentShortId);
+      },
+    },
+    {
+      pattern: createRaftLoungeTaskRefRegex(),
+      replace: (match) => {
+        const [text, agentName, taskNumber] = match;
+        return loungeRef(text, { kind: "task", loungeAgentName: agentName, taskNumber: Number(taskNumber) }, agentName, false);
+      },
+    },
+    {
+      pattern: createRaftLoungeThreadRefRegex(),
+      replace: (match) => {
+        const [text, agentName, threadShortId] = match;
+        return loungeRef(text, { kind: "lounge-thread", agentName, threadShortId }, agentName, true);
+      },
+    },
+    {
+      pattern: createRaftLoungeRefRegex(),
+      replace: (match) => {
+        const [text, agentName] = match;
+        return loungeRef(text, { kind: "lounge", agentName }, agentName, false);
+      },
+    },
+    // `lounge:@ops.x`, `lounge:@ops~agent`: no Lounge ref, and not `@ops` either.
+    { pattern: createRaftMalformedLoungeRefRegex(), replace: (match) => plain(match[0]) },
     // Thread refs MUST run before the mention matchers: `dm:@peer(:shortId)?`
     // contains `@peer`, and letting mentions claim it first breaks the ref
     // into `dm:` + mention chip (+ `:shortId`) — the production regression
@@ -300,10 +383,24 @@ export function createMessageRefsPlugin({
       const target = parseRaftRefTarget(link.url);
       if (!target) return null;
       if (inQuote && target.kind === "user") return plain(source);
-      return raftRefAnchor(target, isLabelled ? plainTextOf(link) : formatRaftRefTarget(target));
+      return raftRefAnchor(target, isLabelled ? plainTextOf(link) : formatRaftRefTarget(target), isLabelled);
     });
+    replaceSourceSpansInTree(tree, file, externalMentionSpanTokens);
     replaceTokensInTree(tree, matchers, file);
     highlightThreadSearchInTree(tree, threadSearchHighlightQuery ?? "");
     if (markedSearchHitQuery) highlightSearchHitInTree(tree, markedSearchHitQuery);
   };
+}
+
+/**
+ * The Lounge a `lounge:@<agent>` ref names in the reader's stores (see
+ * findLoungeByAgentName), or null. `channels` is every conversation a ref can
+ * reach: Lounge rows and agent DM rows (which carry their agent's Lounge).
+ */
+export function resolveLoungeRef(
+  agents: readonly LoungeRefAgent[] | undefined,
+  channels: readonly Channel[],
+  agentName: string,
+): ResolvedLounge | null {
+  return agents ? findLoungeByAgentName(agents, channels, agentName) : null;
 }

@@ -4,10 +4,14 @@
 // by default, with an opt-out in Cookie settings.
 //
 // The country comes from CloudFront (CloudFront-Viewer-Country, plus
-// CloudFront-Viewer-Country-Region for Quebec). Anything we cannot place asks:
-// a missing or malformed header, or a Canadian visitor without a province.
-// Until the ALB bypass is closed (TRUST_CLOUDFRONT_VIEWER_HEADERS) a caller can
-// forge these headers, but only to change what their own browser is asked.
+// CloudFront-Viewer-Country-Region for Quebec), read only for a request through
+// our CloudFront (lib/requestIngress.ts: its secret origin header); a direct
+// caller's forged headers are not read. Anything we cannot place asks: no
+// country (including any request not through our CloudFront), a malformed one,
+// or a Canadian visitor without a province.
+// TRANSITION (Tenny, until #353): while no origin secret is configured, as in
+// production today, requestIngress still passes these headers through for
+// every non-GA request, exactly as before; delete with that branch.
 //
 // Global Privacy Control (`Sec-GPC: 1`, Tenny 2026-10-15; California requires
 // honoring it) turns default-on into default-off. DNT is not honored unless a
@@ -42,8 +46,8 @@ const COUNTRY = /^[A-Z]{2}$/;
 const PROVINCE = /^[A-Z0-9]{1,3}$/;
 
 export function publicVisitorIdMode(headers: {
-  country: string | undefined;
-  region: string | undefined;
+  country: string | null | undefined;
+  region: string | null | undefined;
   /** The `Sec-GPC` request header. */
   gpc?: string | undefined;
 }): PublicVisitorIdMode {

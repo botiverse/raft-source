@@ -1,6 +1,8 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { runtimeConfigCodexAccess, type CodexAccess } from "@botiverse/raft-shared";
+import { accessSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { ambientProcessEnv } from "../processEnvPatch";
+import { endAgentDormancy } from "../agentDormantLaunch";
 import { createRequire } from "node:module";
 import path from "node:path";
 import {
@@ -38,7 +40,18 @@ const CLI_TRANSPORT_TRACE_DIR_ENV = "SLOCK_CLI_TRANSPORT_TRACE_DIR";
 // only the canonical RAFT_ name: a SLOCK_ alias exists only for names older
 // readers already use.
 export const RAFT_CURRENT_RUNTIME_ENV = "RAFT_CURRENT_RUNTIME";
+/**
+ * A Worker's conversation (`WorkerLaunchIdentity.conversation`): what an app's
+ * CLI (Stamp's `stamp pr create`) sends as `object.conversation` for what the
+ * Worker opens there. Only a Worker's launch has it; the agent's own never
+ * does, not even from the daemon's environment.
+ */
+export const RAFT_CONVERSATION_ENV = "RAFT_CONVERSATION";
+/** #22 part 6b: a Worker's conversation file (workerIdentity.ts `workerConversationFile`); Stamp prefers it to RAFT_CONVERSATION. */
+export const RAFT_CONVERSATION_FILE_ENV = "RAFT_CONVERSATION_FILE";
 const safePathPart = (value: string) => value.replace(/[^a-zA-Z0-9_.-]/g, "_");
+/** The CLI's ledger directory override (packages/cli/src/state/agentLedger.ts `resolveStateDbPath`); set only for a Worker. */
+const SLOCK_CLI_STATE_DIR_ENV = "SLOCK_CLI_STATE_DIR";
 const RAW_CREDENTIAL_ENV_DENYLIST = [
   "SLOCK_AGENT_CREDENTIAL_KEY",
 ] as const;
@@ -582,8 +595,30 @@ export function resolveOpencliBinPath(): string | null {
 }
 
 /** The transport directory a spawn with `ctx` uses (what prepareCliTransport creates). */
-export function spawnCliTransportDir(ctx: Pick<SpawnContext, "slockHome" | "agentId" | "launchId">): string {
-  return buildCliTransportDir(ctx.slockHome ? path.resolve(ctx.slockHome) : resolveRaftHome(), ctx.agentId, ctx.launchId);
+export function spawnCliTransportDir(ctx: Pick<SpawnContext, "slockHome" | "agentId" | "launchId" | "worker">): string {
+  return buildCliTransportDir(ctx.slockHome ? path.resolve(ctx.slockHome) : resolveRaftHome(), launchOwnerKey(ctx), ctx.launchId);
+}
+
+/**
+ * Worker v1: a Worker's launch files under the Raft home go with it: its CLI
+ * transport (`cli-transport/<key>`, its stable entry included) and its proxy
+ * token files (`agent-proxy-tokens/<key>`). Both are keyed by the Worker's own
+ * key, never its parent's. Paths only, from this file's naming.
+ */
+export function removeWorkerLaunchFiles(slockHome: string, workerKey: string): void {
+  const home = path.resolve(slockHome);
+  rmSync(path.join(home, "cli-transport", safePathPart(workerKey)), { recursive: true, force: true });
+  rmSync(path.join(home, "agent-proxy-tokens", safePathPart(workerKey)), { recursive: true, force: true });
+}
+
+/**
+ * Whose launch files these are on this daemon: the agent's, or a Worker's own
+ * key (Worker v1), so a Worker's transport dir, stable entry and proxy token
+ * never land in its parent's (the launch-forwarding guard and the stable
+ * entry would otherwise route one's CLI calls to the other's launch).
+ */
+function launchOwnerKey(ctx: Pick<SpawnContext, "agentId" | "worker">): string {
+  return ctx.worker?.key ?? ctx.agentId;
 }
 
 /** The per-launch transport directory `prepareCliTransport` creates and injects as SLOCK_CLI_TRANSPORT_DIR. */
@@ -895,6 +930,7 @@ export const POWERSHELL_WRAPPER_ENV_NAMES = [
   "NO_PROXY",
   "SLOCK_AGENT_ID",
   "SLOCK_SERVER_URL",
+  "SLOCK_CLI_STATE_DIR",
   "SLOCK_AGENT_PROXY_URL",
   "SLOCK_AGENT_PROXY_TOKEN_FILE",
   "SLOCK_AGENT_ACTIVE_CAPABILITIES",
@@ -943,7 +979,8 @@ export function buildCliTransportSystemPrompt(
 ): AxSurfaceText {
   // `raft proc`: the Background jobs entry only where this daemon runs jobs
   // (the same answer that starts its job manager and declares `proc@1`).
-  return buildCliSystemPrompt(config, { procJobs: daemonRunsProcJobs(), ...opts });
+  // Task #113: an agent in Codex Auto or Inherit can't start one (procRuntimeAccess.ts).
+  return buildCliSystemPrompt(config, { procJobs: daemonRunsProcJobs() && !launchCodexAccess(config), ...opts });
 }
 
 /** PATH from an env object; on Windows the name matches in any case. */
@@ -954,6 +991,60 @@ function readEnvPath(env: Record<string, string | undefined> | undefined, caseIn
     if (key.toLowerCase() === "path" && value !== undefined) return value;
   }
   return undefined;
+}
+
+/**
+ * #proj-runtime:#118: where a spawn off Windows finds `command`, which
+ * `resolveRuntimeLaunch` (windowsLaunch.ts) passes on unchanged: the OS's own PATH search
+ * (execvp), over `pathValue` (the PATH in the spawn's env), with an empty or
+ * relative entry taken from `cwd` (the spawn's working directory). The first
+ * regular file there that may be executed, or null when none is, the case in
+ * which that spawn fails with ENOENT (or EACCES). A name with a slash is not
+ * searched.
+ */
+export function findOnPosixSpawnPath(command: string, pathValue: string, cwd: string): string | null {
+  const candidates = command.includes("/")
+    ? [path.posix.resolve(cwd, command)]
+    : pathValue.split(":").map((entry) => path.posix.join(entry === "" ? cwd : path.posix.resolve(cwd, entry), command));
+  for (const candidate of candidates) {
+    try {
+      if (!statSync(candidate).isFile()) continue;
+      accessSync(candidate, fsConstants.X_OK);
+      return candidate;
+    } catch {
+      // Not there, or not executable: the search goes on.
+    }
+  }
+  return null;
+}
+
+/**
+ * #proj-runtime:#118: what the Cursor CLI driver spawns (drivers/cursor.ts):
+ * `cursor-agent` by name, with its own variables over the CLI transport env.
+ * Here so the OAR host can ask whether that spawn would find it
+ * (oarCursorLaunch.ts `cursorCliOnSpawnPath`) without the driver.
+ */
+export const CURSOR_CLI_COMMAND = "cursor-agent";
+export const CURSOR_SPAWN_EXTRA_ENV: Readonly<Record<string, string>> = { NO_COLOR: "1" };
+
+/**
+ * The PATH a CLI runtime's child is spawned with, before Raft's wrapper dir
+ * goes in front (`prepareCliTransport`): the driver's extra env, then the
+ * agent's configured env vars, then the daemon's own PATH. One rule, so a
+ * check of what a driver would spawn (#proj-runtime:#118, the OAR host asking
+ * whether the Cursor CLI driver could run) reads the PATH the spawn gets.
+ */
+export function runtimeSpawnBasePath(
+  config: AgentConfig,
+  extraEnv: Record<string, string | undefined> = {},
+  platform: NodeJS.Platform = process.platform,
+  daemonEnv: NodeJS.ProcessEnv = ambientProcessEnv(),
+): string {
+  const caseInsensitive = platform === "win32";
+  return readEnvPath(extraEnv, caseInsensitive)
+    ?? readEnvPath(runtimeConfigToLaunchFields(hydrateRuntimeConfig(config)).envVars ?? undefined, caseInsensitive)
+    ?? readEnvPath(daemonEnv, caseInsensitive)
+    ?? "";
 }
 
 export async function prepareCliTransport(
@@ -1075,13 +1166,14 @@ export async function prepareCliTransport(
   // that skips `buildSpawnConfig`, such as a driver test) gets no Raft
   // credential, and the CLI says so when it runs.
   const agentCredentialKey = ctx.config.agentCredentialKey;
-  const stableEntryDir = buildCliStableEntryDir(slockHome, ctx.agentId);
+  const stableEntryDir = buildCliStableEntryDir(slockHome, launchOwnerKey(ctx));
   const stableEntryPath = path.join(stableEntryDir, platform === "win32" ? "raft.cmd" : "raft");
   let agentCredentialProxy: { proxyUrl: string; proxyToken: string } | null = null;
   let agentCredentialProxyTokenFile: string | null = null;
   if (typeof agentCredentialKey === "string" && agentCredentialKey.length > 0) {
     agentCredentialProxy = await registerAgentCredentialProxy({
       agentId: ctx.agentId,
+      ...(ctx.worker ? { workerKey: ctx.worker.key } : {}),
       launchId: ctx.launchId,
       serverUrl: ctx.config.serverUrl,
       apiKey: agentCredentialKey,
@@ -1097,10 +1189,13 @@ export async function prepareCliTransport(
       daemonVersion: ctx.daemonVersion,
       computerVersion: ctx.computerVersion,
       runtime: ctx.config.runtime,
+      // Task #113: `raft proc` refuses an agent whose Codex runs sandboxed or under its own config.
+      ...(launchCodexAccess(ctx.config) ? { codexAccess: launchCodexAccess(ctx.config) } : {}),
       stableEntryPath,
+      agentHandle: ctx.config.name,
     });
     const launchPart = buildCliTransportLaunchPart(ctx.launchId);
-    const proxyTokenDir = path.join(slockHome, "agent-proxy-tokens", safePathPart(ctx.agentId));
+    const proxyTokenDir = path.join(slockHome, "agent-proxy-tokens", safePathPart(launchOwnerKey(ctx)));
     mkdirSync(proxyTokenDir, { recursive: true, mode: 0o700 });
     agentCredentialProxyTokenFile = path.join(proxyTokenDir, `${launchPart}.token`);
     writeFileSync(agentCredentialProxyTokenFile, agentCredentialProxy.proxyToken, { mode: 0o600 });
@@ -1130,7 +1225,11 @@ export async function prepareCliTransport(
   //   + SLOCK_AGENT_ACTIVE_CAPABILITIES
   // We never inline raw token *contents* — only the path to the proxy token
   // file (file mode 0o600, written above).
-  const posixIdentityPrefix = `SLOCK_AGENT_ID=${shellSingleQuote(ctx.agentId)} SLOCK_SERVER_URL=${shellSingleQuote(ctx.config.serverUrl)} `;
+  // A Worker's CLI ledger (`cont`, drafts) is its own, never its parent's
+  // `agent-state/<id>`: inlined like the identity, for in-process runtimes.
+  const cliStateDir = ctx.worker?.cliStateDir ?? null;
+  const posixIdentityPrefix = `SLOCK_AGENT_ID=${shellSingleQuote(ctx.agentId)} SLOCK_SERVER_URL=${shellSingleQuote(ctx.config.serverUrl)} `
+    + (cliStateDir ? `${SLOCK_CLI_STATE_DIR_ENV}=${shellSingleQuote(cliStateDir)} ` : "");
   const posixCredentialPrefix = posixIdentityPrefix + (agentCredentialProxy
     ? `SLOCK_AGENT_PROXY_URL=${shellSingleQuote(agentCredentialProxy.proxyUrl)} SLOCK_AGENT_PROXY_TOKEN_FILE=${shellSingleQuote(agentCredentialProxyTokenFile!)} SLOCK_AGENT_ACTIVE_CAPABILITIES=${shellSingleQuote(DEFAULT_ACTIVE_CAPABILITIES)} `
     : "");
@@ -1176,7 +1275,8 @@ export async function prepareCliTransport(
     const cmdWrapper = path.join(slockDir, "slock.cmd");
     const cmdRaftWrapper = path.join(slockDir, "raft.cmd");
     const cmdIdentityLines =
-      `set "SLOCK_AGENT_ID=${ctx.agentId}"\r\nset "SLOCK_SERVER_URL=${ctx.config.serverUrl}"\r\n`;
+      `set "SLOCK_AGENT_ID=${ctx.agentId}"\r\nset "SLOCK_SERVER_URL=${ctx.config.serverUrl}"\r\n`
+      + (cliStateDir ? `set "${SLOCK_CLI_STATE_DIR_ENV}=${cliStateDir}"\r\n` : "");
     const cmdCredentialLine = cmdIdentityLines + (agentCredentialProxy
       ? `set "SLOCK_AGENT_PROXY_URL=${agentCredentialProxy.proxyUrl}"\r\nset "SLOCK_AGENT_PROXY_TOKEN_FILE=${agentCredentialProxyTokenFile!}"\r\nset "SLOCK_AGENT_ACTIVE_CAPABILITIES=${DEFAULT_ACTIVE_CAPABILITIES}"\r\n`
       : "");
@@ -1224,6 +1324,7 @@ export async function prepareCliTransport(
     const psIdentityLines = [
       `$env:SLOCK_AGENT_ID=${powershellSingleQuote(ctx.agentId)}`,
       `$env:SLOCK_SERVER_URL=${powershellSingleQuote(ctx.config.serverUrl)}`,
+      ...(cliStateDir ? [`$env:${SLOCK_CLI_STATE_DIR_ENV}=${powershellSingleQuote(cliStateDir)}`] : []),
     ];
     const psCredentialLines = [
       ...psIdentityLines,
@@ -1303,6 +1404,13 @@ export async function prepareCliTransport(
       writeReplacingFile(path.join(stableEntryDir, name), body, mode);
     }
     writeContWrappers(stableEntryDir, platform);
+    // #154: the stable entry now carries this launch's token, and since its
+    // registration above the proxy has served the old one through it as this
+    // launch: an earlier session kept for the agent's jobs (dormant) ends
+    // only now, so no job call falls between the two. The runtime is spawned
+    // after this returns, so its first call (the new key's first use, at
+    // which a person's reset revokes the older keys) comes later still.
+    if (!ctx.worker) endAgentDormancy(ctx.agentId, "next_launch");
   }
 
   // Expose @jackwener/opencli on the spawned runtime's PATH via the same
@@ -1336,10 +1444,7 @@ export async function prepareCliTransport(
   // copy whose key is usually `Path`: reading `.PATH` there found nothing and
   // left the runtime with only the wrapper dir on its PATH.
   const caseInsensitive = platform === "win32";
-  const basePath = readEnvPath(extraEnv, caseInsensitive)
-    ?? readEnvPath(launchRuntimeFields.envVars ?? undefined, caseInsensitive)
-    ?? readEnvPath(daemonEnv, caseInsensitive)
-    ?? "";
+  const basePath = runtimeSpawnBasePath(ctx.config, extraEnv, platform, daemonEnv);
   // Everything the launch sets over the daemon's own environment.
   const launchOwned: Record<string, string | undefined> = {
     FORCE_COLOR: "0",
@@ -1354,6 +1459,9 @@ export async function prepareCliTransport(
     ...(ctx.config.enabledApps ? { [RAFT_ENABLED_APPS_ENV]: enabledAppsEnvValue(ctx.config.enabledApps) } : {}),
     [SLOCK_HOME_ENV]: slockHome,
     SLOCK_AGENT_ID: ctx.agentId,
+    ...(ctx.worker ? { [SLOCK_CLI_STATE_DIR_ENV]: ctx.worker.cliStateDir } : {}),
+    ...(ctx.worker?.conversation ? { [RAFT_CONVERSATION_ENV]: ctx.worker.conversation } : {}),
+    ...(ctx.worker?.conversationFile ? { [RAFT_CONVERSATION_FILE_ENV]: ctx.worker.conversationFile } : {}),
     ...(ctx.launchId ? { SLOCK_AGENT_LAUNCH_ID: ctx.launchId } : {}),
     ...(ctx.cliTransportTraceDir ? { [CLI_TRANSPORT_TRACE_DIR_ENV]: ctx.cliTransportTraceDir } : {}),
     SLOCK_SERVER_URL: ctx.config.serverUrl,
@@ -1370,6 +1478,9 @@ export async function prepareCliTransport(
     }
   }
   delete spawnEnv.SLOCK_AGENT_TOKEN;
+  if (!ctx.worker?.conversation) delete spawnEnv[RAFT_CONVERSATION_ENV];
+  // Never one the daemon's own environment carried (an agent's runtime, or a Worker without it).
+  if (!ctx.worker?.conversationFile) delete spawnEnv[RAFT_CONVERSATION_FILE_ENV];
   // RFC §9.1 step 3 — never let raw agent credentials leak via the runtime
   // env. The daemon-owned wrapper receives only a daemon-owned proxy token file
   // path for the short-lived CLI process.
@@ -1406,4 +1517,9 @@ export async function prepareCliTransport(
     spawnEnv: spawnEnv as NodeJS.ProcessEnv,
     launchEnv,
   };
+}
+
+/** Task #113: the Codex access choice this launch runs with (undefined: All Access, or not Codex). */
+function launchCodexAccess(config: SpawnContext["config"]): CodexAccess | undefined {
+  return runtimeConfigCodexAccess(hydrateRuntimeConfig(config));
 }

@@ -1,5 +1,4 @@
-import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
+import { dbTestEveryCase as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 
@@ -26,10 +25,6 @@ import { ensureMentionDeliveryOccurrences } from "./mentionDeliveryOccurrenceSer
  */
 
 const at = new Date("2026-08-27T00:00:00.000Z");
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 const identity = {
   machineId: "00000000-0000-4000-8000-000000000005",
@@ -84,7 +79,6 @@ class FallbackProbeOrchestrator extends AgentOrchestrator {
 }
 
 async function seedTrackedMention(options: { agentStatus: "active" | "stopped" }) {
-  await openTestDatabase("pglite://");
   const db = getDb();
   const suffix = randomUUID();
   const [owner] = await db.insert(users).values({

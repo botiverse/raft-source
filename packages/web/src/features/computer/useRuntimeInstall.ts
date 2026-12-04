@@ -46,11 +46,12 @@ export function useRuntimeInstall(
 
   const confirm = useCallback(() => {
     if (!serverId || state.kind !== "confirm") return;
-    const runtime = state.runtime;
+    const { runtime, plan } = state;
     const settle = settleFor(subject);
     settle({ kind: "running", runtime });
     void client.installRuntime(serverId, machineId, runtime).then(
-      (result) => settle({ kind: "done", runtime, result }),
+      // With the plan that ran: a failed install offers its steps to run by hand.
+      (result) => settle({ kind: "done", runtime, result, plan }),
       // By the server's code; anything else (a network failure, an answer this page cannot read) is a plain failure.
       (error: unknown) => settle({ kind: "refused", runtime, reason: runtimeInstallRefusal(runtimeAuthRequestError(error).code) }),
     ).finally(() => client.invalidate(serverId, machineId));

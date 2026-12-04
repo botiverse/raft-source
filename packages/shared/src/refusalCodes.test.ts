@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 
 import { AGENT_API_USER_NOT_FOUND_CODE } from "./agentApiContract";
 import { REFUSAL_CODE_PATTERN } from "./refusal";
-import { isRefusalCode, REFUSAL_CODES, type RefusalClient, type RefusalKind } from "./refusalCodes";
+import { isRefusalCode, isRouteMissing, REFUSAL_CODES, type RefusalClient, type RefusalKind } from "./refusalCodes";
 
 const KINDS: readonly RefusalKind[] = ["wait_retry", "poll", "stale", "already_done", "auth", "client_too_old", "plan_limit", "unsupported", "terminal", "alternate"];
 const CLIENTS: readonly RefusalClient[] = ["shared", "cli", "sdk", "daemon", "computer", "web"];
@@ -43,4 +43,15 @@ test("isRefusalCode(): only listed codes, never an inherited property", () => {
 test("a code a contract constant names is listed under that same value", () => {
   // shared userInfo branches on AGENT_API_USER_NOT_FOUND_CODE (agentOps/server.ts).
   assert.equal(isRefusalCode(AGENT_API_USER_NOT_FOUND_CODE), true);
+});
+
+test("isRouteMissing(): a 404 with no code or with unsupported_capability; any other 404 or status is the route's own refusal", () => {
+  assert.equal(isRouteMissing(404, undefined), true);
+  assert.equal(isRouteMissing(404, null), true);
+  assert.equal(isRouteMissing(404, ""), true);
+  assert.equal(isRouteMissing(404, "unsupported_capability"), true);
+  assert.equal(isRouteMissing(404, "NOT_FOUND"), false);
+  assert.equal(isRouteMissing(501, "unsupported_capability"), false);
+  assert.equal(isRouteMissing(403, undefined), false);
+  assert.equal(isRouteMissing(undefined, undefined), false);
 });

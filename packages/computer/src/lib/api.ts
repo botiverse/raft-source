@@ -59,6 +59,11 @@ import {
   type DiagnosticsPushResult,
 } from "../services/diagnosticsPush";
 import type { ComputerApiEvent } from "./events";
+import {
+  exportDiagnostics as exportDiagnosticsBundle,
+  type DiagnosticsWindow,
+  type ExportDiagnosticsResult,
+} from "../diagnosticsExport";
 import { runDoctorChecks, type DoctorCheck, redactSecretLines, redactSecrets } from "../doctor";
 import { runFullCleanup, type CleanupReport } from "../cleanup";
 import { readCrashHistory } from "../health";
@@ -268,6 +273,15 @@ export interface ComputerApi {
    * formats (with `redactSecrets`) and sets the exit code from `allOk`.
    */
   doctor(opts: { cleanup?: boolean; serverId?: string; serverLabel?: string }): Promise<DoctorReport>;
+
+  /**
+   * Write one local zip of this Computer's logs, installer/upgrade records and
+   * a status snapshot for a support report: whitelisted files only, redacted,
+   * filtered to `window`, size-capped, with a manifest.json. Local only (no
+   * login, service or network). Default location
+   * `<Raft home>/computer/diagnostics/`, where only the newest 5 are kept.
+   */
+  exportDiagnostics(opts: { window: DiagnosticsWindow; serverId?: string; outPath?: string }): Promise<ExportDiagnosticsResult>;
 
   /**
    * Tail one server's runner log (or the service log). Returns the trailing
@@ -575,6 +589,10 @@ export function createComputerApi(slockHome: string, opts?: CreateComputerApiOpt
         ...(opts.serverId ? { serverId: opts.serverId } : {}),
         ...(opts.serverLabel ? { serverLabel: opts.serverLabel } : {}),
       };
+    },
+
+    exportDiagnostics(opts): Promise<ExportDiagnosticsResult> {
+      return exportDiagnosticsBundle(slockHome, opts);
     },
 
     async logs(opts): Promise<string[]> {

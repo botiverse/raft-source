@@ -8,14 +8,25 @@ import { desc, eq } from "drizzle-orm";
 import { getDb } from "../db/index";
 import { agentKnowledgeEvents, users } from "../db/schema";
 import { sanitizeAgentKnowledgeContent } from "../services/agentKnowledgeService";
-import { MANUAL_CONTEXT_CAPABILITY, RAFT_CLIENT_CAPABILITIES_HEADER } from "@botiverse/raft-shared";
+import {
+  MANUAL_CONTEXT_CAPABILITY,
+  RAFT_CLIENT_CAPABILITIES_HEADER,
+  RAFT_CLIENT_VERSION_HEADER,
+  RAFT_COMPUTER_VERSION_HEADER,
+  RAFT_DAEMON_VERSION_HEADER,
+  RAFT_RUNTIME_HEADER,
+} from "@botiverse/raft-shared";
 import { createAgent } from "../services/agentService";
 import { mintAgentCredential, type AgentCapability } from "../services/agentCredentialService";
 import { createServer } from "../services/serverService";
+import { SERVER_VERSION } from "../version";
+import * as computerVersionService from "../services/computerVersionService";
+import * as oauthService from "../services/oauthService";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
 type Fixture = {
+  ownerId: string;
   agentId: string;
   serverId: string;
   apiKey: string;
@@ -69,6 +80,7 @@ async function seedFixture(): Promise<Fixture> {
   const agent = await createAgent(server.id, "AgentKnowledgeBot", { runtime: "claude", model: "sonnet" });
 
   return {
+    ownerId: owner.id,
     agentId: agent.id,
     serverId: server.id,
     apiKey: await mintAgentKey(agent.id, ["knowledge"]),
@@ -137,23 +149,29 @@ test("agent-api knowledge get emits actionable not_found guidance without doc ve
 
     assert.equal(res.status, 404);
     const body = await res.json() as {
+      ok?: boolean;
       code?: string;
       error?: string;
-      indexTopic?: string;
-      suggestedTopicIds?: string[];
-      suggested_next_action?: string;
+      suggestedNextAction?: string;
+      details?: unknown;
     };
+    assert.equal(body.ok, undefined, "a refusal is the envelope, without ok");
     assert.equal(body.code, "knowledge_not_found");
-    assert.equal(body.indexTopic, "index");
-    assert.match(body.error ?? "", /raft manual get index --intent/);
-    assert.match(body.suggested_next_action ?? "", /--intent "Learn available Raft workflows"/);
-    assert.match(body.suggested_next_action ?? "", /--reason "Browse the topic catalog after a missing topic"/);
-    assert.doesNotMatch(body.suggested_next_action ?? "", /['$`;]/);
-    assert.ok(Array.isArray(body.suggestedTopicIds));
-    assert.ok(body.suggestedTopicIds.length > 0);
-    assert.ok(body.suggestedTopicIds.length <= 5);
-    assert.ok(body.suggestedTopicIds.includes("server"));
-    for (const topicId of body.suggestedTopicIds) {
+    // Everything an agent needs is in the step; the body carries no extra fields.
+    assert.equal(body.details, undefined);
+    // The sentence says why; the commands are in the step, not the sentence.
+    assert.match(body.error ?? "", /Manual topic not found/);
+    assert.doesNotMatch(body.error ?? "", /\n|raft manual|--intent/);
+    assert.match(body.suggestedNextAction ?? "", /raft manual get index --intent/);
+    assert.match(body.suggestedNextAction ?? "", /--intent "Learn available Raft workflows"/);
+    assert.match(body.suggestedNextAction ?? "", /--reason "Browse the topic catalog after a missing topic"/);
+    assert.doesNotMatch(body.suggestedNextAction ?? "", /['$`;]/);
+    const suggestedTopicIds = /Available topics include: ([^\n]+)\.$/m.exec(body.suggestedNextAction ?? "")?.[1]?.split(", ");
+    assert.ok(Array.isArray(suggestedTopicIds));
+    assert.ok(suggestedTopicIds.length > 0);
+    assert.ok(suggestedTopicIds.length <= 5);
+    assert.ok(suggestedTopicIds.includes("server"));
+    for (const topicId of suggestedTopicIds) {
       assert.doesNotMatch(topicId, /\//);
       assert.doesNotMatch(topicId, /^docs-/);
     }
@@ -337,43 +355,39 @@ test("agent-api knowledge get resolves registered recipe topics with slash slugs
     const cases = [
       { topic: "recipes/index", docId: "recipes/index", required: /Recipe index/ },
       { topic: "recipes/seeded", docId: "recipes/seeded", required: /Seeded recipes/ },
-      { topic: "recipes/archetype/analyst", docId: "recipes/archetype/analyst", required: /doc_id:/ },
-      { topic: "recipes/archetype/designer", docId: "recipes/archetype/designer", required: /doc_id:/ },
-      { topic: "recipes/archetype/operator", docId: "recipes/archetype/operator", required: /doc_id:/ },
-      { topic: "recipes/archetype/pa-coordinator", docId: "recipes/archetype/pa-coordinator", required: /doc_id:/ },
-      { topic: "recipes/archetype/patrol", docId: "recipes/archetype/patrol", required: /message-id <anchor>/ },
-      { topic: "recipes/archetype/verify-gate", docId: "recipes/archetype/verify-gate", required: /doc_id:/ },
-      { topic: "recipes/archetype/writer", docId: "recipes/archetype/writer", required: /doc_id:/ },
-      { topic: "recipes/decision/lane-design", docId: "recipes/decision/lane-design", required: /doc_id:/ },
-      { topic: "recipes/decision/one-or-many", docId: "recipes/decision/one-or-many", required: /doc_id:/ },
-      { topic: "recipes/decision/stake-strictness", docId: "recipes/decision/stake-strictness", required: /doc_id:/ },
-      { topic: "recipes/decision/when-to-ask-human", docId: "recipes/decision/when-to-ask-human", required: /doc_id:/ },
-      { topic: "recipes/pattern/coordinator-synthesis", docId: "recipes/pattern/coordinator-synthesis", required: /doc_id:/ },
-      { topic: "recipes/pattern/discuss-then-assign", docId: "recipes/pattern/discuss-then-assign", required: /doc_id:/ },
-      { topic: "recipes/pattern/evidence-handoff", docId: "recipes/pattern/evidence-handoff", required: /doc_id:/ },
-      { topic: "recipes/pattern/gate-chain", docId: "recipes/pattern/gate-chain", required: /doc_id:/ },
-      { topic: "recipes/pattern/interview-fanout", docId: "recipes/pattern/interview-fanout", required: /doc_id:/ },
-      { topic: "recipes/pattern/recurring-recovery", docId: "recipes/pattern/recurring-recovery", required: /doc_id:/ },
-      { topic: "recipes/pattern/shard-and-merge", docId: "recipes/pattern/shard-and-merge", required: /doc_id:/ },
-      { topic: "recipes/pattern/video-review-loop", docId: "recipes/pattern/video-review-loop", required: /doc_id:/ },
-      { topic: "recipes/playbook/billing-strictness", docId: "recipes/playbook/billing-strictness", required: /doc_id:/ },
-      { topic: "recipes/playbook/content-pipeline", docId: "recipes/playbook/content-pipeline", required: /doc_id:/ },
-      { topic: "recipes/technique/acceptance-surface", docId: "recipes/technique/acceptance-surface", required: /doc_id:/ },
-      { topic: "recipes/technique/attachment-comments", docId: "recipes/technique/attachment-comments", required: /doc_id:/ },
-      { topic: "recipes/technique/group-chat-debug", docId: "recipes/technique/group-chat-debug", required: /doc_id:/ },
-      { topic: "recipes/technique/html-artifact-discussion", docId: "recipes/technique/html-artifact-discussion", required: /tier: seeded/ },
-      { topic: "recipes/technique/login-with-raft", docId: "recipes/technique/login-with-raft", required: /doc_id:/ },
-      { topic: "recipes/technique/memory-hygiene", docId: "recipes/technique/memory-hygiene", required: /doc_id:/ },
-      { topic: "recipes/technique/preview-env", docId: "recipes/technique/preview-env", required: /preview URL is actually reachable/ },
-      { topic: "recipes/technique/proof-of-work-receipts", docId: "recipes/technique/proof-of-work-receipts", required: /doc_id:/ },
-      { topic: "recipes/technique/reminder-cron", docId: "recipes/technique/reminder-cron", required: /doc_id:/ },
-      { topic: "recipes/technique/sent-zero", docId: "recipes/technique/sent-zero", required: /doc_id:/ },
-      { topic: "recipes/technique/task-claim-lock", docId: "recipes/technique/task-claim-lock", required: /Create-instead-of-claim/ },
-      { topic: "recipes/technique/video-review", docId: "recipes/technique/video-review", required: /tier: seeded/ },
+      { topic: "recipes/team/agents-reach-each-other", docId: "recipes/team/agents-reach-each-other", required: /doc_id:/ },
+      { topic: "recipes/team/channels-follow-the-work", docId: "recipes/team/channels-follow-the-work", required: /doc_id:/ },
+      { topic: "recipes/team/every-scope-has-an-owner", docId: "recipes/team/every-scope-has-an-owner", required: /tier: seeded/ },
+      { topic: "recipes/team/goals-not-pieces", docId: "recipes/team/goals-not-pieces", required: /doc_id:/ },
+      { topic: "recipes/team/how-teams-grow", docId: "recipes/team/how-teams-grow", required: /doc_id:/ },
+      { topic: "recipes/team/three-kinds-of-scope", docId: "recipes/team/three-kinds-of-scope", required: /doc_id:/ },
+      { topic: "recipes/team/who-takes-part", docId: "recipes/team/who-takes-part", required: /doc_id:/ },
+      { topic: "recipes/team/write-scope-down", docId: "recipes/team/write-scope-down", required: /doc_id:/ },
+      { topic: "recipes/owners/architecture-owner", docId: "recipes/owners/architecture-owner", required: /doc_id:/ },
+      { topic: "recipes/owners/coordinator", docId: "recipes/owners/coordinator", required: /doc_id:/ },
+      { topic: "recipes/owners/creator", docId: "recipes/owners/creator", required: /doc_id:/ },
+      { topic: "recipes/owners/data-owner", docId: "recipes/owners/data-owner", required: /doc_id:/ },
+      { topic: "recipes/owners/design-system-owner", docId: "recipes/owners/design-system-owner", required: /doc_id:/ },
+      { topic: "recipes/owners/docs-owner", docId: "recipes/owners/docs-owner", required: /doc_id:/ },
+      { topic: "recipes/owners/external-contact", docId: "recipes/owners/external-contact", required: /doc_id:/ },
+      { topic: "recipes/owners/feature-owner", docId: "recipes/owners/feature-owner", required: /doc_id:/ },
+      { topic: "recipes/owners/growth-owner", docId: "recipes/owners/growth-owner", required: /doc_id:/ },
+      { topic: "recipes/owners/issue-intake", docId: "recipes/owners/issue-intake", required: /doc_id:/ },
+      { topic: "recipes/owners/news-watcher", docId: "recipes/owners/news-watcher", required: /doc_id:/ },
+      { topic: "recipes/owners/professional-adviser", docId: "recipes/owners/professional-adviser", required: /doc_id:/ },
+      { topic: "recipes/owners/research-owner", docId: "recipes/owners/research-owner", required: /doc_id:/ },
+      { topic: "recipes/owners/reviewer", docId: "recipes/owners/reviewer", required: /doc_id:/ },
+      { topic: "recipes/owners/system-owner", docId: "recipes/owners/system-owner", required: /doc_id:/ },
+      { topic: "recipes/work/generate-trackers", docId: "recipes/work/generate-trackers", required: /doc_id:/ },
+      { topic: "recipes/work/make-it-an-app", docId: "recipes/work/make-it-an-app", required: /doc_id:/ },
+      { topic: "recipes/work/script-what-you-repeat", docId: "recipes/work/script-what-you-repeat", required: /doc_id:/ },
+      { topic: "recipes/work/second-model-check", docId: "recipes/work/second-model-check", required: /doc_id:/ },
+      { topic: "recipes/work/see-your-own-results", docId: "recipes/work/see-your-own-results", required: /observe the real outcome/ },
+      { topic: "recipes/work/show-it-in-a-form", docId: "recipes/work/show-it-in-a-form", required: /tier: seeded/ },
       {
-        topic: "manual/recipes/technique/sent-zero",
-        docId: "recipes/technique/sent-zero",
-        required: /stage external actions/,
+        topic: "manual/recipes/work/see-your-own-results",
+        docId: "recipes/work/see-your-own-results",
+        required: /observe the real outcome/,
       },
     ] as const;
 
@@ -403,7 +417,7 @@ test("agent-api knowledge search returns scoped top-three recipe candidates and 
     const intent = "Help the user safely preview a change before merge";
     const reason = "Need recipe candidates for preview review.";
     const res = await fetch(
-      `${app.baseUrl}/internal/agent-api/knowledge/search?query=${encodeURIComponent("preview before merge")}&scope=recipes&turn_id=turn-1&trace_id=trace-1&intent=${encodeURIComponent(intent)}&reason=${encodeURIComponent(reason)}`,
+      `${app.baseUrl}/internal/agent-api/knowledge/search?query=${encodeURIComponent("see your own results preview")}&scope=recipes&turn_id=turn-1&trace_id=trace-1&intent=${encodeURIComponent(intent)}&reason=${encodeURIComponent(reason)}`,
       { headers: agentHeaders(fixture.apiKey) },
     );
 
@@ -415,14 +429,14 @@ test("agent-api knowledge search returns scoped top-three recipe candidates and 
       results?: Array<{ slug?: string; title?: string; firstScreen?: string }>;
     };
     assert.equal(body.ok, true);
-    assert.equal(body.query, "preview before merge");
+    assert.equal(body.query, "see your own results preview");
     assert.equal(body.scope, "recipes");
     assert.ok(Array.isArray(body.results));
     assert.ok(body.results.length > 0);
     assert.ok(body.results.length <= 3);
-    assert.equal(body.results[0]?.slug, "recipes/technique/preview-env");
-    assert.match(body.results[0]?.title ?? "", /preview/i);
-    assert.match(body.results[0]?.firstScreen ?? "", /Spin up a preview environment/);
+    assert.equal(body.results[0]?.slug, "recipes/work/see-your-own-results");
+    assert.match(body.results[0]?.title ?? "", /see their own results/i);
+    assert.match(body.results[0]?.firstScreen ?? "", /isolated local or preview server/);
     for (const result of body.results) {
       assert.match(result.slug ?? "", /^recipes\//);
       assert.ok((result.firstScreen ?? "").length > 0);
@@ -431,8 +445,8 @@ test("agent-api knowledge search returns scoped top-three recipe candidates and 
     const event = await latestKnowledgeEvent();
     assert.ok(event);
     assert.equal(event.agentId, fixture.agentId);
-    assert.equal(event.topicOrPath, "preview before merge");
-    assert.equal(event.docId, "recipes/technique/preview-env");
+    assert.equal(event.topicOrPath, "see your own results preview");
+    assert.equal(event.docId, "recipes/work/see-your-own-results");
     assert.equal(event.source, "cli");
     assert.equal(event.status, "success");
     assert.equal(event.operation, "search");
@@ -447,11 +461,11 @@ test("agent-api knowledge search returns scoped top-three recipe candidates and 
 test("agent-api knowledge search handles blind-test phrasing without common-word ranking pollution", async ({ app }) => {
     const fixture = await seedFixture();
     const cases = [
-      ["wake me up tomorrow morning", "recipes/technique/reminder-cron"],
-      ["follow up next week when the PR lands", "recipes/technique/reminder-cron"],
-      ["demo before merge", "recipes/technique/preview-env"],
-      ["should I claim this before starting", "recipes/technique/task-claim-lock"],
-      ["need approval before sending", "recipes/technique/sent-zero"],
+      ["every scope has one owner", "recipes/team/every-scope-has-an-owner"],
+      ["public or private channels", "recipes/team/channels-follow-the-work"],
+      ["agents reach each other directly", "recipes/team/agents-reach-each-other"],
+      ["preview server screenshots", "recipes/work/see-your-own-results"],
+      ["second model redo conclusion", "recipes/work/second-model-check"],
     ] as const;
 
     for (const [query, expectedSlug] of cases) {
@@ -473,13 +487,13 @@ test("agent-api knowledge search miss returns clean not_found and emits metadata
     );
 
     assert.equal(res.status, 404);
-    const body = await res.json() as { code?: string; error?: string; suggested_next_action?: string };
+    const body = await res.json() as { code?: string; error?: string; suggestedNextAction?: string };
     assert.equal(body.code, "knowledge_not_found");
-    assert.match(body.error ?? "", /no matching topics/);
-    assert.match(body.suggested_next_action ?? "", /manual get index --intent/);
-    assert.match(body.suggested_next_action ?? "", /--intent "Learn available Raft workflows"/);
-    assert.match(body.suggested_next_action ?? "", /--reason "Browse the topic catalog after a missing topic"/);
-    assert.doesNotMatch(body.suggested_next_action ?? "", /['$`;]/);
+    assert.match(body.error ?? "", /no matching topics in recipes\. Retry with different keywords, keeping your intent and reason\./);
+    assert.match(body.suggestedNextAction ?? "", /manual get index --intent/);
+    assert.match(body.suggestedNextAction ?? "", /--intent "Learn available Raft workflows"/);
+    assert.match(body.suggestedNextAction ?? "", /--reason "Browse the topic catalog after a missing topic"/);
+    assert.doesNotMatch(body.suggestedNextAction ?? "", /['$`;]/);
 
     const event = await latestKnowledgeEvent();
     assert.ok(event);
@@ -507,11 +521,11 @@ test("agent-api knowledge search answers a non-English query by asking for Engli
     );
 
     assert.equal(res.status, 404);
-    const body = await res.json() as { code?: string; error?: string; suggested_next_action?: string };
+    const body = await res.json() as { code?: string; error?: string; suggestedNextAction?: string };
     assert.equal(body.code, "knowledge_language_unsupported");
     assert.match(body.error ?? "", /English/);
-    assert.match(body.suggested_next_action ?? "", /English keywords/);
-    assert.doesNotMatch(body.suggested_next_action ?? "", /['$`;]/);
+    assert.match(body.suggestedNextAction ?? "", /English keywords/);
+    assert.doesNotMatch(body.suggestedNextAction ?? "", /['$`;]/);
 
     // Telemetry still records the miss, and still carries no query results.
     const event = await latestKnowledgeEvent();
@@ -701,18 +715,18 @@ test("agent-api Manual keeps published legacy clients compatible and records rol
       { headers: legacyAgentHeaders(fixture.apiKey) },
     );
     assert.equal(missingGetRes.status, 404);
-    const missingGetBody = await missingGetRes.json() as { suggested_next_action?: string };
-    assert.match(missingGetBody.suggested_next_action ?? "", /raft manual get index/);
-    assert.doesNotMatch(missingGetBody.suggested_next_action ?? "", /--intent|--reason/);
+    const missingGetBody = await missingGetRes.json() as { error?: string; suggestedNextAction?: string };
+    assert.match(missingGetBody.suggestedNextAction ?? "", /raft manual get index/);
+    assert.doesNotMatch(missingGetBody.suggestedNextAction ?? "", /--intent|--reason/);
 
     const missingSearchRes = await fetch(
       `${app.baseUrl}/internal/agent-api/knowledge/search?query=legacyzzzznomatch&scope=recipes`,
       { headers: legacyAgentHeaders(fixture.apiKey) },
     );
     assert.equal(missingSearchRes.status, 404);
-    const missingSearchBody = await missingSearchRes.json() as { suggested_next_action?: string };
-    assert.match(missingSearchBody.suggested_next_action ?? "", /raft manual get index/);
-    assert.doesNotMatch(missingSearchBody.suggested_next_action ?? "", /--intent|--reason/);
+    const missingSearchBody = await missingSearchRes.json() as { error?: string; suggestedNextAction?: string };
+    assert.match(missingSearchBody.suggestedNextAction ?? "", /raft manual get index/);
+    assert.doesNotMatch(missingSearchBody.suggestedNextAction ?? "", /--intent|--reason/);
 
     const events = await getDb()
       .select()
@@ -744,6 +758,42 @@ function sdkHeaders(apiKey: string, client: "sdk" | null): Record<string, string
   if (client) headers["X-Raft-Client"] = client;
   return headers;
 }
+
+test("agent-api Manual records the caller's reported environment and the serving build", async ({ app }) => {
+    const fixture = await seedFixture();
+    const proxied = {
+      ...agentHeaders(fixture.apiKey),
+      [RAFT_CLIENT_VERSION_HEADER]: "1.25.10",
+      [RAFT_DAEMON_VERSION_HEADER]: "1.25.9",
+      [RAFT_RUNTIME_HEADER]: ` codex${"x".repeat(80)}`,
+    };
+    const getRes = await fetch(
+      `${app.baseUrl}/internal/agent-api/knowledge?topic=slock-home${VALID_KNOWLEDGE_CONTEXT}`,
+      { headers: proxied },
+    );
+    assert.equal(getRes.status, 200);
+    const getEvent = await latestKnowledgeEvent();
+    assert.equal(getEvent.agentId, fixture.agentId);
+    assert.equal(getEvent.clientVersion, "1.25.10");
+    assert.equal(getEvent.daemonVersion, "1.25.9");
+    assert.equal(getEvent.runtime, `codex${"x".repeat(59)}`, "trimmed and cut to 64 chars");
+    assert.equal(getEvent.contentVersion, SERVER_VERSION);
+    assert.equal(getEvent.servedFrom, "server");
+    assert.equal(getEvent.servedVariant, null);
+
+    const missRes = await fetch(
+      `${app.baseUrl}/internal/agent-api/knowledge/search?query=${encodeURIComponent("qzxv jjjq zzzqq")}&scope=recipes${VALID_KNOWLEDGE_CONTEXT}`,
+      { headers: agentHeaders(fixture.apiKey) },
+    );
+    assert.equal(missRes.status, 404);
+    const missEvent = await latestKnowledgeEvent();
+    assert.equal(missEvent.status, "not_found");
+    assert.equal(missEvent.clientVersion, null, "no header, no value");
+    assert.equal(missEvent.daemonVersion, null);
+    assert.equal(missEvent.runtime, null);
+    assert.equal(missEvent.contentVersion, SERVER_VERSION);
+    assert.equal(missEvent.servedFrom, "server");
+});
 
 test("agent-api Manual records the raft SDK, and a request naming no client, as source sdk", async ({ app }) => {
     const fixture = await seedFixture();
@@ -782,7 +832,7 @@ test("agent-api Manual requires intent and reason from the sdk source even witho
       for (const { path, query, code, error } of cases) {
         const res = await fetch(`${app.baseUrl}/internal/agent-api/${path}${query}`, { headers: sdkHeaders(fixture.apiKey, client) });
         assert.equal(res.status, 400, `${path}${query} with X-Raft-Client ${client ?? "absent"}`);
-        assert.deepEqual(await res.json(), { ok: false, code, error });
+        assert.deepEqual(await res.json(), { error, code, errorCode: code });
       }
     }
     const events = await getDb()
@@ -813,4 +863,89 @@ test("agent-api knowledge get still honors the legacy X-Slock-Client header", as
     const res = await fetch(`${app.baseUrl}/internal/agent-api/knowledge?topic=slock-home${VALID_KNOWLEDGE_CONTEXT}`, { headers });
 
     assert.equal(res.status, 200);
+});
+
+test("agent-api Manual get opens with an upgrade line for an older Computer and records the variant", async ({ app }) => {
+    const fixture = await seedFixture();
+    const latest = vi.spyOn(computerVersionService, "getLatestComputerVersion").mockResolvedValue("1.25.11");
+    try {
+      const old = await fetch(
+        `${app.baseUrl}/internal/agent-api/knowledge?topic=slock-home${VALID_KNOWLEDGE_CONTEXT}`,
+        { headers: { ...agentHeaders(fixture.apiKey), [RAFT_COMPUTER_VERSION_HEADER]: "1.25.9" } },
+      );
+      assert.equal(old.status, 200);
+      const oldBody = await old.json() as { content: string; docVersion: string };
+      assert.match(oldBody.content, /^> Note: your Computer runs Raft Computer 1\.25\.9, and the latest release is 1\.25\.11\./);
+      const oldEvent = await latestKnowledgeEvent();
+      assert.equal(oldEvent.servedVariant, "computer_upgrade_hint");
+      assert.equal(oldEvent.responseBytes, Buffer.byteLength(oldBody.content, "utf8"));
+
+      const current = await fetch(
+        `${app.baseUrl}/internal/agent-api/knowledge?topic=slock-home${VALID_KNOWLEDGE_CONTEXT}`,
+        { headers: { ...agentHeaders(fixture.apiKey), [RAFT_COMPUTER_VERSION_HEADER]: "1.25.11" } },
+      );
+      const currentBody = await current.json() as { content: string; docVersion: string };
+      assert.doesNotMatch(currentBody.content, /Note: your Computer runs/);
+      assert.equal(currentBody.docVersion, oldBody.docVersion, "the page's version does not depend on the caller");
+      assert.equal((await latestKnowledgeEvent()).servedVariant, null);
+    } finally {
+      latest.mockRestore();
+    }
+});
+
+test("agent-api Manual serves an App-gated page only on a Server where its App is installed", async ({ app }) => {
+  const withApp = await seedFixture();
+  const withoutApp = await seedFixture();
+  await oauthService.createOAuthClient({
+    serverId: withApp.serverId,
+    createdByUserId: withApp.ownerId,
+    clientId: "raft-aws-federation-ff2f12",
+    name: "Gated Manual Test App",
+  });
+  const get = (fixture: Fixture, topic: string) => fetch(
+    `${app.baseUrl}/internal/agent-api/knowledge?topic=${encodeURIComponent(topic)}${VALID_KNOWLEDGE_CONTEXT}`,
+    { headers: agentHeaders(fixture.apiKey) },
+  );
+  const search = (fixture: Fixture, query: string) => fetch(
+    `${app.baseUrl}/internal/agent-api/knowledge/search?query=${encodeURIComponent(query)}${VALID_KNOWLEDGE_CONTEXT}`,
+    { headers: agentHeaders(fixture.apiKey) },
+  );
+
+  const served = await get(withApp, "aws-federation");
+  assert.equal(served.status, 200, await served.clone().text());
+  assert.equal((await served.json() as { docId?: string }).docId, "aws-federation");
+  const found = await search(withApp, "aws federation");
+  assert.equal(found.status, 200);
+  const foundBody = await found.json() as { results: Array<{ slug: string }> };
+  assert.ok(foundBody.results.some((result) => result.slug === "aws-federation"));
+
+  // Elsewhere: the same not_found as any unknown topic, and nothing names the page.
+  const hidden = await get(withoutApp, "aws-federation");
+  assert.equal(hidden.status, 404);
+  const hiddenBody = await hidden.json() as { code?: string; suggestedNextAction?: string; details?: unknown };
+  assert.equal(hiddenBody.code, "knowledge_not_found");
+  assert.equal(hiddenBody.details, undefined);
+  // The step echoes the requested id in its search command; past that, no
+  // suggestion or candidate line names the page.
+  const hiddenStep = (hiddenBody.suggestedNextAction ?? "")
+    .split("\n")
+    .filter((line) => !line.startsWith("raft manual search "));
+  assert.doesNotMatch(hiddenStep.join("\n"), /aws-federation|AWS Federation/i);
+  const event = await latestKnowledgeEvent();
+  assert.equal(event?.serverId, withoutApp.serverId);
+  assert.equal(event?.status, "not_found");
+  assert.equal(event?.docId, null);
+  const missed = await search(withoutApp, "aws federation");
+  assert.doesNotMatch(await missed.text(), /aws-federation|AWS Federation/i);
+
+  // A failed install lookup hides the page even where the App is installed.
+  const lookup = vi.spyOn(oauthService, "listAgentAvailableOAuthClients").mockRejectedValue(new Error("db down"));
+  try {
+    const failedClosed = await get(withApp, "aws-federation");
+    assert.equal(failedClosed.status, 404);
+    assert.equal((await failedClosed.json() as { code?: string }).code, "knowledge_not_found");
+    assert.ok(lookup.mock.calls.length > 0, "the route must consult the installed-App lookup");
+  } finally {
+    lookup.mockRestore();
+  }
 });

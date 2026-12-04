@@ -5,6 +5,7 @@ import type {
   AgentContextViewGrantList,
 } from "@botiverse/raft-shared";
 import api from "../../../api/client";
+import { refusalCodeOf } from "../../../utils/apiErrorResponse";
 
 /**
  * View Context grants (#13530, shared agentContextViewGrant.ts): the
@@ -36,7 +37,9 @@ export async function revokeContextViewGrant(serverId: string, grantId: AgentCon
     return data.revoked ? "revoked" : "gone";
   } catch (err) {
     const response = (err as { response?: { status?: number; data?: { code?: string } } }).response;
-    if (response?.status === 404 && response.data?.code === "context_view_grant_not_found") return "gone";
+    // context_view_grant_not_found (listed): the grant is gone. Any other 404 (the flag off
+    // answers as an unknown route; context_view_grants_unavailable for no role) must not read as revoked.
+    if (response?.status === 404 && refusalCodeOf(response.data) === "context_view_grant_not_found") return "gone";
     throw err;
   }
 }

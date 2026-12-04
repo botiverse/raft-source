@@ -27,17 +27,16 @@ test("the renamed what-raft-doesnt-have topic still answers to its old Slock id 
 });
 
 test("recipe stripped-prefix general fallback resolves whitelisted-class recipes", async () => {
-  // Agents drop the `recipes/` prefix across multiple classes (decision/*, technique/*, ...).
+  // Agents drop the `recipes/` prefix across multiple classes (team/*, owners/*, work/*).
   // The class-whitelist resolves the bare `<class>/<slug>` form for every real recipe whose
-  // class is whitelisted — including decision/lane-design, which the earlier per-recipe
-  // allowlist deliberately missed.
+  // class is whitelisted.
   const cases: Array<[string, string]> = [
-    ["decision/when-to-ask-human", "recipes/decision/when-to-ask-human"],
-    ["decision/one-or-many", "recipes/decision/one-or-many"],
-    ["decision/lane-design", "recipes/decision/lane-design"],
-    ["technique/task-claim-lock", "recipes/technique/task-claim-lock"],
-    ["pattern/gate-chain", "recipes/pattern/gate-chain"],
-    ["playbook/content-pipeline", "recipes/playbook/content-pipeline"],
+    ["team/every-scope-has-an-owner", "recipes/team/every-scope-has-an-owner"],
+    ["team/channels-follow-the-work", "recipes/team/channels-follow-the-work"],
+    ["owners/reviewer", "recipes/owners/reviewer"],
+    ["owners/feature-owner", "recipes/owners/feature-owner"],
+    ["work/see-your-own-results", "recipes/work/see-your-own-results"],
+    ["work/make-it-an-app", "recipes/work/make-it-an-app"],
   ];
   for (const [alias, docId] of cases) {
     const doc = await resolveAgentKnowledgeDoc(alias);
@@ -51,17 +50,18 @@ test("stripped-prefix fallback is shadow-safe: only real recipes get the bare al
   // whitelisted-class shape with no backing recipe still misses. This is a precomputed alias
   // bound to real files — NOT a runtime on-miss retry that could shadow arbitrary strings.
   for (const miss of [
-    "decision/definitely-not-a-real-recipe",
-    "technique/no-such-technique-xyz",
+    "team/definitely-not-a-real-recipe",
+    "work/no-such-work-xyz",
+    "decision/when-to-ask-human",
     "made-up-class/whatever", // non-whitelisted class shape
   ]) {
     assert.equal(await resolveAgentKnowledgeDoc(miss), null, `${miss} must not resolve (no shadow)`);
   }
 
   // Canonical direct recipe path is unchanged by the fallback.
-  const direct = await resolveAgentKnowledgeDoc("recipes/decision/when-to-ask-human");
+  const direct = await resolveAgentKnowledgeDoc("recipes/team/every-scope-has-an-owner");
   assert.ok(direct, "canonical recipes/ path must still resolve");
-  assert.equal(direct.docId, "recipes/decision/when-to-ask-human");
+  assert.equal(direct.docId, "recipes/team/every-scope-has-an-owner");
 
   // Non-recipe canonical topics (single-segment, not `<class>/<slug>`) are unaffected.
   const topic = await resolveAgentKnowledgeDoc("mention");
@@ -168,5 +168,14 @@ test("attachment alias does not shadow near-miss shapes outside the telemetry se
   // Same set the alias comment declares unaliased, plus one two-word neighbour.
   for (const miss of ["upload", "file", "files", "attachment size"]) {
     assert.equal(await resolveAgentKnowledgeDoc(miss), null, `${miss} must not resolve (no shadow)`);
+  }
+});
+
+test("#proj-runtime:#94: runtime-support-matrix resolves by doc_id and path", async () => {
+  for (const query of ["runtime-support-matrix", "manual/agent-knowledge/runtime-support-matrix"]) {
+    const doc = await resolveAgentKnowledgeDoc(query);
+    assert.ok(doc, `${query} must resolve`);
+    assert.equal(doc.docId, "runtime-support-matrix", query);
+    assert.match(doc.content, /Runtime Support Matrix/);
   }
 });

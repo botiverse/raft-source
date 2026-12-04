@@ -5,7 +5,7 @@ import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { getDb } from "../../db/index";
 import { featureFlagRules, featureFlags, jointChannelServers, jointChannels, messages, notificationOutbox, sessionFamilies, sessions } from "../../db/schema";
-import { createServer, headers, seedUser } from "../../routes/channels.api.fixtures";
+import { createServer, headers, seedUser, fetchWithRetiredJointEntry } from "../../routes/channels.api.fixtures";
 import type { FcmDeliveryInput } from "../fcmPushProvider";
 import { upsertPushRegistration } from "../pushService";
 import { __setNotificationBadgeLoaderForTests } from "./badge";
@@ -84,7 +84,7 @@ test(`a joint thread reply notification respects current access (${leftoverFlag 
     const hostToken = await tokenForHuman(hostOwner.email);
     const targetToken = await tokenForHuman(targetOwner.email);
 
-    const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+    const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
       method: "POST",
       headers: headers(hostToken, hostServer.id),
       body: JSON.stringify({

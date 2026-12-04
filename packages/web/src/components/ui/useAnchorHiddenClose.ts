@@ -1,6 +1,5 @@
-import { useEffect, useLayoutEffect, useRef } from "react";
-import type { ComponentProps } from "react";
-import type { Popover, PopoverContentProps } from "@botiverse/raft-ui";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { PopoverContentProps } from "@botiverse/raft-ui";
 
 export const POINT_MENU_COLLISION_AVOIDANCE = {
   side: "shift",
@@ -14,19 +13,35 @@ export const TRIGGER_MENU_COLLISION_AVOIDANCE = {
   fallbackAxisSide: "none",
 } as const;
 
-type PopoverOpenChangeDetails = Parameters<NonNullable<ComponentProps<typeof Popover>["onOpenChange"]>>[1];
+/** What a Base UI popup (Popover, ContextMenu, DropdownMenu) says when it asks to open or close. */
+interface UnmanagedOpenChangeDetails {
+  cancel: () => void;
+  allowPropagation: () => void;
+}
 
 /**
  * Prevents Base UI's internal `useDismiss` from swallowing Escape
- * (`preventDefault` / `stopPropagation`) or desyncing `PopoverStore` on outside
- * presses when the caller owns dismissal via `DismissBackdrop`,
- * `useShortcutLayer`, or iOS/touch phantom-click shields.
+ * (`preventDefault` / `stopPropagation`) or desyncing the popup's store on outside
+ * presses or item presses when the caller owns dismissal via `DismissBackdrop`,
+ * `useShortcutLayer`, its items' own actions, or iOS/touch phantom-click shields.
+ * The `onOpenChange` of a raft-ui Popover, ContextMenu or DropdownMenu whose
+ * `open` the caller holds.
  */
-export function cancelUnmanagedPopoverDismiss(next: boolean, details: PopoverOpenChangeDetails) {
+export function cancelUnmanagedPopoverDismiss(next: boolean, details: UnmanagedOpenChangeDetails) {
   if (next) return;
   details.cancel();
   details.allowPropagation();
 }
+
+/**
+ * The classes of a menu whose anchor the caller holds (a point captured at the
+ * right-click or long press, `capturePointAnchor`): no text selection, and
+ * invisible and not hit while its anchor is scrolled out of view
+ * (`data-anchor-hidden` on the positioner) until `useAnchorHiddenCloseRef`
+ * closes it.
+ */
+export const ANCHORED_MENU_CLASS =
+  "select-none [[data-anchor-hidden]_&]:invisible [[data-anchor-hidden]_&]:pointer-events-none";
 
 const REMOVAL_CONTAINER_SELECTOR = [
   "[data-virtual-timeline]",
@@ -135,4 +150,18 @@ export function useAnchorHiddenClose(
       win?.removeEventListener("resize", check);
     };
   }, [anchor, enabled, popupNode]);
+}
+
+/**
+ * `useAnchorHiddenClose` for a raft-ui menu whose open state and anchor the
+ * caller holds (`<ContextMenu open>` with `<ContextMenuContent anchor>`): the
+ * ref to put on the content (the popup, whose parent is the positioner).
+ */
+export function useAnchorHiddenCloseRef(
+  anchor: PopoverContentProps["anchor"],
+  onAnchorHidden?: () => void,
+) {
+  const [popupNode, setPopupNode] = useState<HTMLDivElement | null>(null);
+  useAnchorHiddenClose(popupNode, anchor, onAnchorHidden);
+  return setPopupNode;
 }

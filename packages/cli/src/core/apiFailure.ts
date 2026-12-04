@@ -2,7 +2,7 @@ import type { RaftOpError } from "@botiverse/raft-shared";
 import { agentApiRateLimitedSentence, localProxyLifecycleCliCode, parseAgentApiRateLimitedBody } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import type { ApiProxyDiagnostics, ApiResponse } from "../client";
-import { CliError, type CliErrorCode } from "./errors";
+import { CliError, serverRefusalCode, type CliErrorCode } from "./errors";
 
 /**
  * Core's 429 RATE_LIMITED (a first-party app's writes over the agent's
@@ -85,13 +85,87 @@ export function localProxyLifecycleError(
   });
 }
 
+/**
+ * The Server's answers for an agent key it will not take again
+ * (#proj-o11y:#47): 401 `agent_credential_revoked` (the key was revoked, its
+ * agent deleted, or it left the Machine that minted it), 401
+ * `agent_credential_unknown` (no such key), and 429
+ * `agent_credential_refusals_limited` (the key was refused so often that the
+ * Server stops checking it for a while). Only `agent_credential_expired` is
+ * renewed, and that is the daemon's job, never the CLI's.
+ */
+export const AGENT_CREDENTIAL_REFUSED_CODES = [
+  "agent_credential_revoked",
+  "agent_credential_unknown",
+  "agent_credential_refusals_limited",
+] as const;
+
+/**
+ * Exit status of a command whose agent credential the Server refused for good
+ * (sysexits EX_NOPERM). A wrapper or supervisor that restarts `raft` (a bridge
+ * under a supervisor, a polling script) stops on it instead of looping: every
+ * later command would be refused the same way.
+ */
+export const AGENT_CREDENTIAL_REFUSED_EXIT_CODE = 77;
+
+/**
+ * A response that refuses this agent's credential for good, as a CliError
+ * that is not retryable and exits AGENT_CREDENTIAL_REFUSED_EXIT_CODE; null for
+ * any other response. The next step depends on who holds the key: a managed
+ * runner's is the daemon's (a current one re-mints it once before relaying a
+ * refusal: runnerCredentialRenewal.ts), a profile's was written by `raft agent login`.
+ */
+export function agentCredentialRefusedError(
+  response: Pick<ApiResponse<unknown>, "status" | "errorCode" | "errorBody">,
+  holder: { clientMode: "managed-runner" | "self-hosted-runner"; profileSlug?: string },
+): CliError | null {
+  const code = response.errorCode;
+  const refused = (response.status === 401 && (code === "agent_credential_revoked" || code === "agent_credential_unknown"))
+    || (response.status === 429 && code === "agent_credential_refusals_limited");
+  if (!refused || !code) return null;
+  const why = code === "agent_credential_revoked"
+    ? "The Raft server refused this agent's credential: it was revoked (or its agent was deleted or moved to another Computer)."
+    : code === "agent_credential_unknown"
+      ? "The Raft server refused this agent's credential: the server does not know this key."
+      : "The Raft server refused this agent's credential too many times in a row and no longer checks it for now.";
+  const body = response.errorBody && typeof response.errorBody === "object" ? response.errorBody as Record<string, unknown> : {};
+  const retryAfterSeconds = typeof body.retryAfterSeconds === "number" && Number.isFinite(body.retryAfterSeconds)
+    ? body.retryAfterSeconds
+    : undefined;
+  const next = holder.clientMode === "managed-runner"
+    ? "Do not retry this or any other raft command: each one will be refused the same way. "
+      + "The agent was deleted or moved to another Computer, or its owner needs to restart it to give it a new credential."
+    : "Do not retry: each command with this credential will be refused the same way. "
+      + `Ask the agent's owner for access again and log in anew with \`raft agent login --profile-slug ${holder.profileSlug ?? "<slug>"}\`.`;
+  return new CliError({
+    code: serverRefusalCode(code),
+    message: why,
+    exitCode: AGENT_CREDENTIAL_REFUSED_EXIT_CODE,
+    effect: "not_executed",
+    retryable: false,
+    suggestedNextAction: next,
+    ...(retryAfterSeconds !== undefined ? { details: { retryAfterSeconds } } : {}),
+  });
+}
+
+/**
+ * Whether an error is agentCredentialRefusedError's: the Server will not take
+ * this agent's key again, so nothing else may be sent with it (not even a
+ * report of the failure) and the command exits AGENT_CREDENTIAL_REFUSED_EXIT_CODE.
+ */
+export function isAgentCredentialRefusal(err: unknown): err is CliError {
+  return err instanceof CliError
+    && err.exitCode === AGENT_CREDENTIAL_REFUSED_EXIT_CODE
+    && (AGENT_CREDENTIAL_REFUSED_CODES as readonly (string | undefined)[]).includes(err.code);
+}
+
 type ApiFailure = Pick<ApiResponse<unknown>, "status" | "errorCode" | "suggestedNextAction" | "proxy" | "errorBody"> & {
   error?: string | null;
 };
 
 export function apiFailureError(
   response: ApiFailure,
-  fallbackCode: string,
+  fallbackCode: CliErrorCode | undefined,
   options: {
     server5xxCode?: CliErrorCode;
     suggestedNextAction?: string;
@@ -105,8 +179,8 @@ export function apiFailureError(
   const code = response.status >= 500
     ? proxyFailure
       ? "PROXY_5XX"
-      : (response.errorCode as CliErrorCode | undefined) ?? options.server5xxCode ?? "SERVER_5XX"
-    : (response.errorCode as CliErrorCode | undefined) ?? fallbackCode as CliErrorCode;
+      : serverRefusalCode(response.errorCode) ?? options.server5xxCode ?? "SERVER_5XX"
+    : serverRefusalCode(response.errorCode) ?? fallbackCode;
   return new CliError({
     code,
     message: response.error ?? `HTTP ${response.status}`,

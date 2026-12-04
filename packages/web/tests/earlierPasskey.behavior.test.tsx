@@ -167,14 +167,14 @@ test("second step: a browser error other than NotAllowedError does not offer the
   assert.equal(earlierLinks().length, 0);
 });
 
-test("second step: 404 passkey_rp_unavailable for the earlier group takes the line away, with the existing error", async () => {
+test("second step: 404 passkey_rp_unavailable for the earlier group takes the line away, with the server's sentence", async () => {
   webauthn = installFakeWebAuthn({ get: () => { throw closedPrompt(); } });
   stubPosts({ [OPTIONS_URL]: [groupedOptions(), rpUnavailable()] });
   renderSecondStep();
 
   await click("Use passkey");
   await click(EARLIER);
-  await screen.findByText("Sign-in failed");
+  await screen.findByText("None of this account's passkeys can be used here.");
   assert.equal(earlierLinks().length, 0);
   assert.equal(webauthn.gets.length, 1, "no prompt without options");
 });

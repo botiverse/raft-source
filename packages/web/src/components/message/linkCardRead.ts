@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { MESSAGE_CARD_EXECUTE_CAPABILITY, MESSAGE_CARD_FORM_CAPABILITY, MESSAGE_CARD_LIMITS, MESSAGE_CARD_SECRET_INPUT_CAPABILITY } from "@botiverse/raft-shared";
+import { isMessageCardMetadata, MESSAGE_CARD_EXECUTE_CAPABILITY, MESSAGE_CARD_FORM_CAPABILITY, MESSAGE_CARD_LIMITS, MESSAGE_CARD_SECRET_INPUT_CAPABILITY } from "@botiverse/raft-shared";
 import type { MessageCardCapability, MessageCardReadAnswer } from "@botiverse/raft-shared";
 import { appCardEncryptionKeySchema, LINK_CARD_ACTION_ID, LINK_CARD_CHANGED_CAPABILITY, parseLinkCardReadAnswer, publicPreviewUrl } from "@botiverse/raft-shared/src/appLinkPreview";
 import type { LinkCardCapability, LinkCardReadAnswerItem, LinkCardReadAnswerTicket } from "@botiverse/raft-shared/src/appLinkPreview";
@@ -136,6 +136,26 @@ export function parseMessageCardReadAnswer(data: unknown): MessageCardRead | nul
     ...(waitingFor ? { waiting_for: waitingFor } : {}),
     ...(consent ? { consent } : {}),
   };
+}
+
+/** A message id the server issued (a UUID); a message still being sent has a local one (`optimistic-…`). */
+const SERVER_MESSAGE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Which of the server's link reads answer for this message (#triage:#555):
+ * `"any"` both, `"batched"` the batched read only, null neither. The same gate
+ * as the server (readPreviewableMessageOrRefusal / readMessageCardOrRefusal,
+ * server routes/messages.ts): an id it issued, not a system message, and no
+ * action metadata (`"any"`) or a card's, which only the batched read answers
+ * (`"batched"`); the GET refuses it. Any other read answers 404
+ * `message_not_found` (~4,900 a week, every one a request the page should not
+ * have sent), so it isn't asked.
+ */
+export function serverReadsMessageLinks(message: { id: string; messageType?: string | null; actionMetadata?: unknown }): "any" | "batched" | null {
+  if (!SERVER_MESSAGE_ID_RE.test(message.id)) return null;
+  if (message.messageType && message.messageType !== "chat") return null;
+  if (!message.actionMetadata) return "any";
+  return isMessageCardMetadata(message.actionMetadata) ? "batched" : null;
 }
 
 /**

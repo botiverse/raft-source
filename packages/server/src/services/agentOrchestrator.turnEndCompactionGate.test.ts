@@ -69,7 +69,7 @@ function fakeWs() {
 }
 
 const ready = (capabilities: string[]) => ({
-  type: "ready", runtimes: ["claude"], runningAgents: [], daemonVersion: "1.0.99", capabilities, daemonInstanceId: `inst-${capabilities.length}`,
+  type: "ready", runtimes: ["claude"], runningAgents: [], daemonVersion: "1.0.99", computerVersion: "1.0.99", capabilities, daemonInstanceId: `inst-${capabilities.length}`,
 }) as never;
 
 test("turn end compaction gate: a reconnect is off until its own ready declares the capability, and an older daemon taking over stays off", async ({ db: _db }) => {

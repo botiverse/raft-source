@@ -17,20 +17,21 @@ import {
 } from "@botiverse/raft-ui";
 import type { WebLinkOpenPreference } from "../../store/webLinkOpenPreference";
 import { useWebLinkOpenPreference, writeWebLinkOpenPreference } from "../../store/webLinkOpenPreference";
-import { useDesktopWebPreviewView } from "./useWebPreview";
+import { desktopWebPreviewView } from "./useWebPreview";
 
 /**
  * Settings › Appearance › How web links open: where a plain web link in a
  * message opens in Raft Desktop, beside the conversation or in the system
  * browser (store/webLinkOpenPreference.ts). Its own row, apart from How links
  * open, which is about Raft's own message links in a browser. Only in Raft
- * Desktop with its web preview view (desktop_web_preview_view_v0 and
- * raftDesktop.webPreview): a browser tab has no built-in browser to choose.
+ * Desktop with its web preview view (raftDesktop.webPreview): a browser tab
+ * has no built-in browser to choose.
  * Until the person chooses, here or in the dialog the first click opens, the
- * select shows that the first click asks.
+ * select shows that the first click asks. Under the title, a line says that a
+ * Raft App installed on this Server opens in Raft whatever is chosen.
  */
 export function HowWebLinksOpenSetting() {
-  const view = useDesktopWebPreviewView();
+  const view = desktopWebPreviewView();
   if (!view) return null;
   return <HowWebLinksOpenRow />;
 }
@@ -48,15 +49,15 @@ function HowWebLinksOpenRow() {
 
   return (
     // A settings row (DS Forms › A setting's row): the select ends
-    // the row and goes under the text where the row is under 32rem wide. The group's
-    // "saved on this device" line under it covers this row too.
+    // the row and goes under the text where the row is under 32rem wide.
     <ListRow variant="plain" interactive={false} className="@max-lg:flex-wrap" data-testid="how-web-links-open-setting">
       <ListRowBody>
         <ListRowTitle id="how-web-links-open-setting-label">
           {formatMessage({ id: "settings.howWebLinksOpen.title" })}
         </ListRowTitle>
-        <ListRowDescription id="how-web-links-open-setting-description" wrap>
-          {formatMessage({ id: "settings.howWebLinksOpen.description" })}
+        {/* Whatever is chosen: a link to an App installed on this Server opens as its tab (WebLinkRouter). */}
+        <ListRowDescription data-testid="how-web-links-open-apps-hint">
+          {formatMessage({ id: "settings.howWebLinksOpen.appsHint" })}
         </ListRowDescription>
       </ListRowBody>
       <div className="shrink-0 @max-lg:basis-full">
@@ -64,7 +65,6 @@ function HowWebLinksOpenRow() {
           <SelectTrigger
             className="w-64 @max-lg:w-full @max-lg:max-w-sm"
             aria-labelledby="how-web-links-open-setting-label"
-            aria-describedby="how-web-links-open-setting-description"
             data-testid="how-web-links-open-select"
           >
             <SelectValue placeholder={formatMessage({ id: "settings.howWebLinksOpen.notChosen" })} />

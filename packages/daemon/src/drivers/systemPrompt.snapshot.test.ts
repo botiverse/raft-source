@@ -28,8 +28,8 @@ test("shared standing instructions", async () => {
 });
 
 test.each([
-  "claude", "codex", "grok", "copilot", "cursor",
-  "gemini", "kimi", "kimi-sdk", "opencode", "pi", "builtin",
+  "claude", "codex", "grok", "cursor",
+  "kimi-sdk", "opencode", "pi", "builtin",
 ])("%s standing prompt (POSIX)", async (runtime) => {
   const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
   try {
@@ -58,7 +58,7 @@ test("configured role, context and release notice output", async () => {
     runtimeContext: {
       agentId: "agent-1",
       serverId: "server-1",
-      machineId: "computer-1",
+      machineId: "3f2b8c1e-5a47-4d09-9e63-0c1d2a7b8f45",
       machineName: "Example Computer",
       machineHostname: "example-host",
       machineOs: "linux x64",

@@ -1,4 +1,4 @@
-import { currentDate } from "@botiverse/raft-shared/src/agentCliSurface";
+import { currentDate, foldAgentOneLineText } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import {
   CanonicalFetchTransportError,
@@ -112,6 +112,18 @@ export function registryManifestObservation(
     retryable: null,
     next_action: `Run \`${listActionsCommand(service)}\` for a targeted live manifest check.`,
   };
+}
+
+/**
+ * A failed manifest check's `detail`, `content_type` and `retry_after` come
+ * from the App's response (a header, its body's parse error, a manifest key in
+ * a validation message) and are printed in `Error:` and `Next action:`: each
+ * is kept to one line here, where the observation is made.
+ */
+function observedOneLine(value: string): string;
+function observedOneLine(value: string | undefined): string | undefined;
+function observedOneLine(value: string | undefined): string | undefined {
+  return value === undefined ? undefined : foldAgentOneLineText(value);
 }
 
 function inferSchemaPath(message: string): string | null {
@@ -233,8 +245,8 @@ export async function probeIntegrationManifest(
         ...common,
         observed_at: timestamp,
         http_status: error.status,
-        content_type: error.details.contentType,
-        detail: error.message,
+        content_type: observedOneLine(error.details.contentType),
+        detail: observedOneLine(error.message),
         actual_url: error.details.url,
         cause_class: error.details.causeClass,
         cause_code: error.details.causeCode,
@@ -254,6 +266,7 @@ export async function probeIntegrationManifest(
         };
       }
       if (error.status === 429 || error.status >= 500) {
+        const retryAfter = observedOneLine(error.details.retryAfter);
         return {
           observation: {
             ...details,
@@ -261,9 +274,9 @@ export async function probeIntegrationManifest(
             surface: "unknown",
             fault_domain: "manifest_service",
             retryable: true,
-            retry_after: error.details.retryAfter ?? null,
-            next_action: error.details.retryAfter
-              ? `Retry after ${error.details.retryAfter}; the service responded but its manifest is currently unavailable.`
+            retry_after: retryAfter ?? null,
+            next_action: retryAfter
+              ? `Retry after ${retryAfter}; the service responded but its manifest is currently unavailable.`
               : "Retry later; the service responded but its manifest is currently unavailable and supplied no Retry-After value.",
           },
           manifest: null,
@@ -294,8 +307,8 @@ export async function probeIntegrationManifest(
           fault_domain: "manifest_response",
           retryable: false,
           next_action: "Ask the service owner to return credential-free application/json instead of an HTML or malformed response.",
-          content_type: error.details.contentType,
-          detail: error.message,
+          content_type: observedOneLine(error.details.contentType),
+          detail: observedOneLine(error.message),
         },
         manifest: null,
         error,
@@ -316,7 +329,7 @@ export async function probeIntegrationManifest(
           fault_domain: "manifest_transport",
           retryable: true,
           next_action: transportNextAction(causeClass),
-          detail: error.message,
+          detail: observedOneLine(error.message),
           actual_url: diagnostics?.url ?? credentialFreeDiagnosticUrl(service.agentManifestUrl),
           cause_class: causeClass,
           cause_code: diagnostics?.causeCode,
@@ -340,7 +353,7 @@ export async function probeIntegrationManifest(
             ? `Ask the service owner to fix manifest schema path ${schemaPath}.`
             : "Ask the service owner to fix the manifest URL, size, redirect, or credential-free transport policy.",
           schema_path: schemaPath ?? undefined,
-          detail: error.message,
+          detail: observedOneLine(error.message),
         },
         manifest: null,
         error,
@@ -356,7 +369,7 @@ export async function probeIntegrationManifest(
         fault_domain: "manifest_observation",
         retryable: null,
         next_action: "Update or inspect the CLI before interpreting this unrecognized manifest observation failure.",
-        detail: String(error),
+        detail: observedOneLine(String(error)),
       },
       manifest: null,
       error,

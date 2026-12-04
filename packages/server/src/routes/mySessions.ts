@@ -3,6 +3,17 @@
 //   GET    /api/me/sessions                      -> { sessions, othersLostDeviceReach }
 //   DELETE /api/me/sessions/:familyId            { reason }  -> { cascade }
 //   POST   /api/me/sessions/revoke-others        { reason }  -> { revoked, cascade }
+//   GET    /api/me/sessions/disconnect-preview?action=…[&familyId=…]
+//                                                -> SecurityRevokePreview
+//
+// `disconnect-preview` (services/securityRevokePreview.ts, read only): what an
+// action of the person's own would disconnect, named, before they confirm it:
+// `lost_device_one` (with `familyId`: that sign-in signed out as lost, the
+// same 404 `session_not_found` / 400 `current_session` as its DELETE),
+// `lost_device_others` (every other one, and what earlier signed-out ones
+// approved), `password_change` (Settings › Account › Change password: this
+// sign-in is the one exempt). Only the asking person's own sign-ins are read.
+// No step-up: it changes nothing, and the list above already says how many.
 //
 // `cascade`: whether `lost_device`'s revoke of what the session(s) approved
 // or issued finished: `done`, `pending` (it failed after the revoke
@@ -53,6 +64,7 @@ import {
   revokeMySession,
 } from "../services/mySessions";
 import { isRecentlyReauthenticated } from "../services/secondFactor/reauthentication";
+import { isOwnLiveWebFamily, parseSignedInPreviewAction, previewSecurityRevoke } from "../services/securityRevokePreview";
 import { sessionClientOf } from "../services/sessionClient";
 import { webSessionFamilyOf } from "../services/sessionService";
 import { refuse } from "../lib/refusal";
@@ -96,6 +108,35 @@ mySessionsRouter.get("/", async (req, res) => {
     res.json(await listMySessions(req.userId!, webSessionFamilyOf(req)!, sessionClientOf(req)));
   } catch (err) {
     sendJsonServerError(req, res, { error: "Failed to list your sign-ins", logPrefix: "[my-sessions] list failed:", err });
+  }
+});
+
+mySessionsRouter.get("/disconnect-preview", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  try {
+    const userId = req.userId!;
+    const currentFamilyId = webSessionFamilyOf(req)!;
+    const action = parseSignedInPreviewAction(req.query.action);
+    if (!action) {
+      refuse(res, 400, { error: "Say which action: \"lost_device_one\", \"lost_device_others\" or \"password_change\".", code: "action_required" });
+      return;
+    }
+    if (action !== "lost_device_one") {
+      res.json(await previewSecurityRevoke({ action, userId, currentFamilyId }));
+      return;
+    }
+    const familyId = typeof req.query.familyId === "string" ? req.query.familyId : "";
+    if (familyId.toLowerCase() === currentFamilyId.toLowerCase()) {
+      refuse(res, 400, { error: "This is the sign-in you are using. Use Sign out instead.", code: "current_session" });
+      return;
+    }
+    if (!(await isOwnLiveWebFamily(userId, familyId))) {
+      refuse(res, 404, NOT_FOUND);
+      return;
+    }
+    res.json(await previewSecurityRevoke({ action, userId, familyId }));
+  } catch (err) {
+    sendJsonServerError(req, res, { error: "Failed to read what this would disconnect", logPrefix: "[my-sessions] disconnect preview failed:", err });
   }
 });
 

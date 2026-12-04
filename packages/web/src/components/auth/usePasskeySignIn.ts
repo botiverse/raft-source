@@ -43,7 +43,7 @@ import { useIntl } from "react-intl";
 
 import api from "../../api/client";
 import { useAuthStore } from "../../store/authStore";
-import { getApiErrorResponse } from "../../utils/apiErrorResponse";
+import { getApiErrorResponse, refusalSentenceOf } from "../../utils/apiErrorResponse";
 import { emitWebEvent } from "../../utils/webAuthTrace";
 import {
   canAutofillPasskeys,
@@ -130,10 +130,8 @@ export function usePasskeySignIn(enabled: boolean) {
         setUnavailable(true);
         return false;
       }
-      setNotice({
-        intent: "warning",
-        message: formatMessage({ id: failure?.code === "passkey_not_recognized" ? "auth.passkey.notRecognized" : "pages.login.failed" }),
-      });
+      // The server's sentence (passkey_not_recognized only picked wording).
+      setNotice({ intent: "warning", message: refusalSentenceOf(err) ?? formatMessage({ id: "pages.login.failed" }) });
       setRound((current) => current + 1);
       return false;
     }
@@ -174,11 +172,12 @@ export function usePasskeySignIn(enabled: boolean) {
       started = await startPasskeySignIn(rp);
     } catch (err) {
       setBusy(false);
-      const code = getApiErrorResponse(err)?.code;
-      if (code === "passkeys_unavailable") setUnavailable(true);
-      else setNotice({ intent: "warning", message: formatMessage({ id: "pages.login.failed" }) });
-      // The server no longer verifies passkeys under the old RP ID.
-      if (code === "passkey_rp_unavailable") setLegacyOffered(false);
+      const failure = getApiErrorResponse(err);
+      if (failure?.code === "passkeys_unavailable") setUnavailable(true);
+      else setNotice({ intent: "warning", message: refusalSentenceOf(err) ?? formatMessage({ id: "pages.login.failed" }) });
+      // The server no longer verifies passkeys under that RP ID. refusal-ok: a 404 to a
+      // start for one RP is that RP gone (passkey_rp_unavailable only names it).
+      if (failure?.status === 404) setLegacyOffered(false);
       setRound((current) => current + 1);
       return;
     }

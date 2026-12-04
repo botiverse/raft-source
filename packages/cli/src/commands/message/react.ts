@@ -51,7 +51,7 @@ export const messageReactCommand = defineCommand(
       try {
         emoji = normalizeReactionEmoji(opts.emoji);
       } catch (err) {
-        throw cliError("INVALID_REACTION", err instanceof Error ? err.message : "Invalid reaction emoji", { cause: err });
+        throw cliError(undefined, err instanceof Error ? err.message : "Invalid reaction emoji", { cause: err });
       }
 
       const agentContext = ctx.loadAgentContext();
@@ -64,7 +64,7 @@ export const messageReactCommand = defineCommand(
       if (!res.ok) {
         const rateLimited = rateLimitedResponseError(res);
         if (rateLimited) throw rateLimited;
-        const code = res.status >= 500 ? "SERVER_5XX" : "REACT_FAILED";
+        const code = res.status >= 500 ? "SERVER_5XX" : undefined;
         throw cliError(code, res.error ?? `HTTP ${res.status}`);
       }
 

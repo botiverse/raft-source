@@ -36,7 +36,7 @@
 //   actor, naming the old Artifact, how many, the operator and (the
 //   `comments` mode) the approval.
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { AGENT_API_ARTIFACT_MAX_COMMENT_CHARS, type ServerId } from "@botiverse/raft-shared";
+import { AGENT_API_ARTIFACT_MAX_COMMENT_CHARS, replaceForbiddenArtifactFilePathChars, type ServerId } from "@botiverse/raft-shared";
 import { getDb } from "../../platform/db";
 import type { ArtifactActorRef } from "./apiCommon";
 import { ARTIFACT_OPS_IMPORT_ACTOR, legacyAuthor } from "./import";
@@ -88,7 +88,7 @@ export async function legacyCommentRows(serverId: ServerId, comments: readonly L
     const author = authors.get(authorKey) ?? null;
     const lines: string[] = [];
     if (!author) lines.push(`${shownName(name)} (from raft-artifacts.com)`);
-    if (comment.path) lines.push(`On ${comment.path}:`);
+    if (comment.path) lines.push(`On ${replaceForbiddenArtifactFilePathChars(comment.path)}:`);
     const parent = comment.replyTo === null ? undefined : nameOf.get(comment.replyTo);
     if (parent !== undefined) lines.push(`Reply to ${shownName(parent)}:`);
     lines.push(comment.body.trim());

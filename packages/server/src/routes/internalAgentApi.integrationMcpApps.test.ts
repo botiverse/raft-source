@@ -5,13 +5,14 @@ import { randomUUID } from "node:crypto";
 import type { AgentApiIntegrationListResponse } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import { and, eq } from "drizzle-orm";
-import { actionCards, agents, channelAgents, channelHumans, channels, inboxNotificationFacts, managedMcpAssignments, managedMcpServers, messages, oauthClientKeyAliases, oauthClients, users } from "../db/schema";
+import { actionCards, agents, channelAgents, channelHumans, channels, featureFlags, inboxNotificationFacts, managedMcpAssignments, managedMcpCredentials, managedMcpPersonalGrants, managedMcpServers, messages, oauthClientKeyAliases, oauthClients, users } from "../db/schema";
 import { tokenForHuman } from "../test/integration/credentials";
 import { createOAuthClient } from "../services/oauthService";
 import { createAgent } from "../services/agentService";
 import { mintAgentCredential } from "../services/agentCredentialService";
+import { MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY } from "../services/featureFlagService";
 import { listAgentManagedMcpCatalog, setManagedMcpAssignment } from "../services/managedMcpService";
-import { createServer } from "../services/serverService";
+import { addMember, createServer } from "../services/serverService";
 
 // MCP Apps and Agent Login Apps are all Raft Apps, of different types. `raft integration list` lists
 // the MCP Apps an Agent has next to its Agent Login services, in their own `mcpApps` array (older
@@ -101,6 +102,8 @@ test("⭐ integration list carries the MCP Apps this Agent has, typed mcp, with 
     toolCount: 2,
     toolNames: ["search", "write"],
     grant: "granted",
+    account: null,
+    membersCanConnect: false,
   });
   assert.equal(byName.get("Team Notion")?.state, "login_required");
   assert.deepEqual(byName.get("Team Notion")?.toolNames, ["search"], "only the tools this Agent may call");
@@ -174,6 +177,7 @@ test("⭐ login on an MCP App that needs a connection posts its Connect card at 
   assert.equal(posted.body.errorCode, "INTEGRATION_MCP_CONNECTION_REQUESTED");
   assert.equal(posted.body.reused, false);
   assert.match(posted.body.error, /A request card was posted to #[^ ]+ for a person who can connect it/u);
+  assert.match(posted.body.error, /When they grant it, a reply in the card's thread @mentions you: call its MCP tools then, not before /u);
   const cards = await openCards(f.agentId);
   assert.equal(cards.length, 1, "⭐ the App's Connect card, the same one a refused tool call raises");
   assert.equal((cards[0].payload as { mcpServerId?: string }).mcpServerId, f.keyed.id);
@@ -296,6 +300,119 @@ test("⭐ granting from Settings (the bulk assignment write) also tells the Agen
   const [card] = await openCards(f.agentId);
   assert.equal(card?.state, "executed");
   await assertAgentTold(f, cardMessageId, deliveries);
+});
+
+test("RFC 087 §8: integration list reports account kind (personal @handle vs shared, never email/label) and flag-gated membersCanConnect", async ({ app }) => {
+  const f = await seed();
+  const db = getDb();
+  const [member] = await db.insert(users).values({
+    email: `alice-secret-${randomUUID()}@acme.test`,
+    name: "alice_handle",
+    displayName: "Alice Secret",
+    passwordHash: "hash",
+    emailVerified: true,
+  }).returning();
+  await addMember(f.serverId, member!.id, "member");
+
+  const [oauthApp] = await db.insert(managedMcpServers).values({
+    serverVouchedAt: new Date(),
+    serverId: f.serverId,
+    name: "Personal Notion",
+    endpointUrl: "https://personal-notion.example.test/mcp",
+    authMode: "oauth",
+    oauthStatus: "connected",
+    membersCanConnect: true,
+    toolCatalog: [{ name: "search", inputSchema: { type: "object" as const } }],
+    catalogVersion: 1,
+  }).returning();
+  await db.insert(managedMcpCredentials).values({
+    serverId: f.serverId,
+    mcpServerId: oauthApp!.id,
+    name: "Company Shared",
+    accountLabel: "ops@company.secret",
+    isServerDefault: true,
+    ownerKind: "shared",
+    authKind: "oauth",
+    authStatus: "ready",
+    authorizedEndpointUrl: oauthApp!.endpointUrl,
+  });
+  const [personalConn] = await db.insert(managedMcpCredentials).values({
+    serverId: f.serverId,
+    mcpServerId: oauthApp!.id,
+    name: "Alice Mailbox",
+    accountLabel: "alice@private.secret",
+    isServerDefault: false,
+    ownerKind: "personal",
+    ownerUserId: member!.id,
+    authKind: "oauth",
+    authStatus: "ready",
+    authorizedEndpointUrl: oauthApp!.endpointUrl,
+  }).returning();
+  await db.insert(managedMcpPersonalGrants).values({
+    serverId: f.serverId,
+    agentId: f.agentId,
+    mcpServerId: oauthApp!.id,
+    connectionId: personalConn!.id,
+    grantedByUserId: member!.id,
+  });
+
+  // Flag OFF: membersCanConnect reports false; personal account still reflects actual admission without email/label.
+  const fetchList = async () => {
+    const res = await fetch(`${app.baseUrl}/internal/agent-api/integrations`, { headers: headers(f.apiKey) });
+    assert.equal(res.status, 200);
+    return (await res.json()) as AgentApiIntegrationListResponse;
+  };
+  const beforeFlag = await fetchList();
+  const appBefore = beforeFlag.mcpApps?.find((row) => row.id === oauthApp!.id);
+  assert.deepEqual(appBefore?.account, { kind: "personal", authorizedBy: "alice_handle" });
+  assert.equal(appBefore?.membersCanConnect, false, "flag off hides membersCanConnect");
+  assert.equal(JSON.stringify(appBefore).includes("alice@private.secret"), false, "no email/label leaked");
+  assert.equal(JSON.stringify(appBefore).includes("Alice Mailbox"), false, "no connection name leaked");
+
+  // Flag ON: membersCanConnect flips to true for OAuth App with toggle on, stays false for headers/none Apps.
+  await db.insert(featureFlags)
+    .values({ key: MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY, randomizationUnit: "server", salt: "test", defaultEnabled: true })
+    .onConflictDoUpdate({ target: featureFlags.key, set: { defaultEnabled: true } });
+  const afterFlag = await fetchList();
+  const appAfter = afterFlag.mcpApps?.find((row) => row.id === oauthApp!.id);
+  assert.equal(appAfter?.membersCanConnect, true);
+  assert.equal(afterFlag.mcpApps?.find((row) => row.id === f.keyed.id)?.membersCanConnect, false, "headers App stays false");
+
+  // Personal expires while its owner is still a member: refused, never the shared account (RFC 087 §5).
+  await db.update(managedMcpCredentials).set({ authStatus: "expired" }).where(eq(managedMcpCredentials.id, personalConn!.id));
+  const afterExpiry = await fetchList();
+  const expiredApp = afterExpiry.mcpApps?.find((row) => row.id === oauthApp!.id);
+  assert.equal(expiredApp?.state, "authorization_expired");
+  assert.equal(expiredApp?.account, null);
+  // `login` posts no Connect card for it (only its owner can sign it in again), with or without a
+  // target, and answers the refusal a call gets, naming the owner.
+  const cardsBefore = (await openCards(f.agentId)).length;
+  for (const target of [undefined, `#${f.channel.name}`]) {
+    const waits = await loginAs(app, f.apiKey, { service: oauthApp!.id, ...(target ? { target } : {}) });
+    assert.equal(waits.status, 409);
+    assert.equal(waits.body.errorCode, "INTEGRATION_MCP_WAITS_ON_PERSONAL_OWNER");
+    assert.match(waits.body.error, /"Personal Notion" uses @alice_handle's personal account, which needs signing in again; only @alice_handle can do that/u);
+    assert.equal(waits.body.actionCardMessageId, undefined);
+  }
+  assert.equal((await openCards(f.agentId)).length, cardsBefore, "no card posted");
+
+  // The grant taken back -> the shared layer: account switches to { kind: "shared" } with no authorizedBy or label.
+  await db.delete(managedMcpPersonalGrants).where(eq(managedMcpPersonalGrants.connectionId, personalConn!.id));
+  const afterFallback = await fetchList();
+  const fallbackApp = afterFallback.mcpApps?.find((row) => row.id === oauthApp!.id);
+  assert.equal(fallbackApp?.state, "ready");
+  assert.deepEqual(fallbackApp?.account, { kind: "shared" });
+  assert.equal(JSON.stringify(fallbackApp).includes("ops@company.secret"), false, "no shared account label leaked");
+
+  // Shared also expires -> account becomes null, and `login` tells the agent who can connect.
+  await db.update(managedMcpCredentials).set({ authStatus: "expired" }).where(eq(managedMcpCredentials.mcpServerId, oauthApp!.id));
+  await db.update(managedMcpServers).set({ oauthStatus: "error" }).where(eq(managedMcpServers.id, oauthApp!.id));
+  const afterBothExpired = await fetchList();
+  assert.equal(afterBothExpired.mcpApps?.find((row) => row.id === oauthApp!.id)?.account, null);
+  const loginNoTarget = await loginAs(app, f.apiKey, { service: oauthApp!.id });
+  assert.match(loginNoTarget.body.error, /a Server owner\/admin can connect a shared account, or a member of this Server \(not a guest\) can connect their own/u);
+  const loginPosted = await loginAs(app, f.apiKey, { service: oauthApp!.id, target: `#${f.channel.name}` });
+  assert.match(loginPosted.body.error, /A Server owner\/admin can connect a shared account, or a member of this Server \(not a guest\) can connect their own\./u);
 });
 
 test("login on a ready or a disabled MCP App posts nothing and says why", async ({ app }) => {

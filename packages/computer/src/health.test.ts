@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, rm } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -12,11 +12,15 @@ import {
   readFatalConfig,
   markTerminalUnlinked,
   readTerminalUnlinked,
+  clearTerminalUnlinkedForNewCredential,
+  apiKeyFingerprint,
+  readCrashHistory as readCrashes,
   classifyTerminalHandshakeRejection,
+  isDeletedServerMarker,
   CRASH_WINDOW_MS,
   DEGRADED_THRESHOLD,
 } from "./health";
-import { serverAttachmentPath, serverHealthPath } from "./paths";
+import { serverAttachmentPath, serverHealthPath, serviceLogPath } from "./paths";
 
 // PR-H §3.3 regression guard — per-server crash history + degraded detection.
 
@@ -218,6 +222,22 @@ test("classifyTerminalHandshakeRejection: 401 computer_revoked → terminal (set
   assert.equal(classifyTerminalHandshakeRejection(401, "computer_revoked"), "computer_revoked");
 });
 
+test("classifyTerminalHandshakeRejection: 401 server_not_found → terminal (deleted server; no undelete, retrying never recovers)", () => {
+  assert.equal(classifyTerminalHandshakeRejection(401, "server_not_found"), "server_not_found");
+  // Only the 401 handshake answer is terminal: any other status keeps reconnecting.
+  assert.equal(classifyTerminalHandshakeRejection(403, "server_not_found"), null);
+  assert.equal(classifyTerminalHandshakeRejection(404, "server_not_found"), null);
+  assert.equal(classifyTerminalHandshakeRejection(503, "server_not_found"), null);
+});
+
+test("classifyTerminalHandshakeRejection: the listed server_deleted code (Slock-Refusal-Code) → the deleted-server terminal, whatever the reason", () => {
+  assert.equal(classifyTerminalHandshakeRejection(401, "server_not_found", "server_deleted"), "server_not_found");
+  assert.equal(classifyTerminalHandshakeRejection(401, "some_newer_reason", "server_deleted"), "server_not_found");
+  assert.equal(classifyTerminalHandshakeRejection(401, null, "server_deleted"), "server_not_found");
+  assert.equal(classifyTerminalHandshakeRejection(403, "server_not_found", "server_deleted"), null, "only the 401");
+  assert.equal(classifyTerminalHandshakeRejection(401, "computer_key_invalid", "something_else"), null, "another code adds nothing");
+});
+
 test("classifyTerminalHandshakeRejection: non-member reasons and non-401 statuses keep reconnect", () => {
   assert.equal(classifyTerminalHandshakeRejection(401, "computer_key_invalid"), null);
   assert.equal(classifyTerminalHandshakeRejection(401, "legacy_machine_key_migrated"), null);
@@ -235,6 +255,18 @@ test("markTerminalUnlinked: records computer_revoked reason distinctly (setup-re
     assert.equal(marker?.statusCode, 401);
     assert.equal(marker?.at, new Date(5_678).toISOString());
     assert.equal(await isDegraded(home, SERVER_A), false);
+  });
+});
+
+test("markTerminalUnlinked: records server_not_found reason (deleted server)", async () => {
+  await withHome(async (home) => {
+    await markTerminalUnlinked(home, SERVER_A, SERVER_MACHINE_A, 401, "server_not_found", 9_012);
+    const marker = await readTerminalUnlinked(home, SERVER_A, SERVER_MACHINE_A);
+    assert.equal(marker?.reason, "server_not_found");
+    assert.equal(marker?.statusCode, 401);
+    assert.equal(isDeletedServerMarker(marker), true);
+    assert.equal(isDeletedServerMarker({ reason: "computer_machine_unlinked" }), false);
+    assert.equal(isDeletedServerMarker(null), false);
   });
 });
 
@@ -262,6 +294,74 @@ test("readTerminalUnlinked: clears marker when current attachment identity chang
 
     assert.equal(await readTerminalUnlinked(home, SERVER_A, "cm-fresh"), null);
     assert.equal(await readTerminalUnlinked(home, SERVER_A, "cm-fresh"), null);
+  });
+});
+
+const SERVER_B = "22222222-2222-4222-8222-222222222222";
+
+test("clearTerminalUnlinkedForNewCredential: drops the same-machine marker, keeps crashes + fatalConfig, other servers untouched", async () => {
+  await withHome(async (home) => {
+    const now = Date.now();
+    await markTerminalUnlinked(home, SERVER_A, SERVER_MACHINE_A, 401, "computer_machine_unlinked", now);
+    await recordCrash(home, SERVER_A, 1, null, now);
+    await markFatalConfig(home, SERVER_A, 78, null, now);
+    await markTerminalUnlinked(home, SERVER_B, `cm-${SERVER_B}`, 401, "computer_machine_unlinked", now);
+
+    assert.equal(await clearTerminalUnlinkedForNewCredential(home, SERVER_A), true);
+
+    assert.equal(await readTerminalUnlinked(home, SERVER_A, SERVER_MACHINE_A), null);
+    assert.equal((await readCrashes(home, SERVER_A, now + 1)).length, 1);
+    assert.equal((await readFatalConfig(home, SERVER_A))?.exitCode, 78);
+    assert.equal((await readTerminalUnlinked(home, SERVER_B, `cm-${SERVER_B}`))?.serverMachineId, `cm-${SERVER_B}`);
+  });
+});
+
+test("clearTerminalUnlinkedForNewCredential: removes a marker-only health.json; no marker is a no-op", async () => {
+  await withHome(async (home) => {
+    assert.equal(await clearTerminalUnlinkedForNewCredential(home, SERVER_A), false);
+    await markTerminalUnlinked(home, SERVER_A, SERVER_MACHINE_A, 401);
+    assert.equal(await clearTerminalUnlinkedForNewCredential(home, SERVER_A), true);
+    await assert.rejects(() => stat(serverHealthPath(home, SERVER_A)), { code: "ENOENT" });
+    assert.equal(await clearTerminalUnlinkedForNewCredential(home, SERVER_A), false);
+  });
+});
+
+test("readTerminalUnlinked: a marker for the old key's fingerprint is stale once the attachment holds a new key", async () => {
+  await withHome(async (home) => {
+    await markTerminalUnlinked(home, SERVER_A, SERVER_MACHINE_A, 401, "computer_machine_unlinked", 1_234, "sk_computer_old_key");
+    const raw = await readFile(serverHealthPath(home, SERVER_A), "utf8");
+    assert.doesNotMatch(raw, /sk_computer/, "only the fingerprint is stored");
+    assert.match(raw, new RegExp(apiKeyFingerprint("sk_computer_old_key")));
+
+    // Same key: still parks.
+    assert.equal(
+      (await readTerminalUnlinked(home, SERVER_A, SERVER_MACHINE_A, "sk_computer_old_key"))?.reason,
+      "computer_machine_unlinked",
+    );
+    // A new key on the same Computer id: stale, cleared.
+    assert.equal(await readTerminalUnlinked(home, SERVER_A, SERVER_MACHINE_A, "sk_computer_new_key"), null);
+    assert.equal(await readTerminalUnlinked(home, SERVER_A, SERVER_MACHINE_A), null);
+  });
+});
+
+test("readTerminalUnlinked: a marker without a fingerprint keeps today's same-machine behaviour", async () => {
+  await withHome(async (home) => {
+    await markTerminalUnlinked(home, SERVER_A, SERVER_MACHINE_A, 401);
+    assert.notEqual(await readTerminalUnlinked(home, SERVER_A, SERVER_MACHINE_A, "sk_computer_any_key"), null);
+  });
+});
+
+test("clearTerminalUnlinkedForNewCredential: a failing clear never throws and is logged", { skip: process.platform === "win32" || process.getuid?.() === 0 }, async () => {
+  await withHome(async (home) => {
+    await markTerminalUnlinked(home, SERVER_A, SERVER_MACHINE_A, 401);
+    await recordCrash(home, SERVER_A, 1, null); // forces a rewrite instead of an unlink
+    await chmod(serverHealthPath(home, SERVER_A), 0o400);
+    try {
+      assert.equal(await clearTerminalUnlinkedForNewCredential(home, SERVER_A), false);
+    } finally {
+      await chmod(serverHealthPath(home, SERVER_A), 0o600);
+    }
+    assert.match(await readFile(serviceLogPath(home), "utf8"), /terminal_unlinked_clear_failed/);
   });
 });
 

@@ -23,7 +23,7 @@ import AgentAppAccessTab from "../src/components/agent/AgentAppAccessTab";
 import { DeveloperAppNotifications } from "../src/components/settings/AppNotificationsControls";
 import type { AppNotificationSelection, AppNotificationsDeveloperState } from "../src/components/settings/AppNotificationsControls";
 import SecondFactorStepUpHost from "../src/components/settings/SecondFactorStepUpHost";
-import { SettingsPanel } from "../src/components/settings/SettingsPanel";
+import { IntegrationsSection } from "../src/features/apps/IntegrationsSection";
 import { resetSecondFactorStepUpForTests } from "../src/components/settings/secondFactorStepUp";
 import { en } from "../src/i18n/messages/en";
 import HumanLoginSetupPage from "../src/pages/HumanLoginSetupPage";
@@ -36,6 +36,8 @@ import { openOwnAppEditor } from "./helpers/appsYours";
 import { TestIntlProvider } from "./helpers/intl";
 import { serveMarketplaceListingsFromAppRecords } from "./helpers/marketplaceListings";
 import { chooseRegisterAppMenuItem } from "./helpers/registerAppMenu";
+import { openAppUpdateReview } from "./helpers/appUpdateReview";
+import { answeringLookupBatches } from "./helpers/clientLookupBatches";
 
 // jsdom cannot navigate to the app's origin: the page's return URL is recorded
 // here and the page goes to a fragment of itself instead, which jsdom can do.
@@ -193,7 +195,7 @@ const AUTHORIZE_URL = "/oauth/authorize/human";
 
 function setupLoginWithRaft() {
   window.history.pushState({}, "", "/login-with-raft/setup?client_id=orbital-notes&return_to=https%3A%2F%2Forbital.example.com%2Freturn");
-  api.get = (async (url: string) => {
+  api.get = answeringLookupBatches((async (url: string) => {
     if (url !== "/oauth/clients/lookup") throw new Error(`unexpected GET ${url}`);
     return {
       data: {
@@ -208,7 +210,7 @@ function setupLoginWithRaft() {
         availability: "ready",
       },
     };
-  }) as typeof api.get;
+  }) as typeof api.get);
 }
 
 async function clickLoginWithRaft() {
@@ -301,7 +303,14 @@ test("approving an app's request asks for the second step, then approves once mo
   renderAgentApps();
 
   await screen.findByTestId("agent-app-pending");
-  fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+  // The request says what it asks for in plain words, never the raw scope (App detail v6).
+  const asked = screen.getByTestId("agent-app-pending-scopes");
+  assert.equal(asked.textContent?.includes("agent:event:write"), false);
+  assert.ok(asked.querySelector('[data-scope="agent:event:write"]'));
+  assert.ok(asked.querySelector("[title]") === null);
+  // No App has sent this Agent an event: no App events section.
+  assert.ok(screen.queryByTestId("agent-app-events") === null);
+  fireEvent.click(screen.getByRole("button", { name: "Approve request" }));
   const dialog = await findVerifyDialog();
   assert.ok(dialog.textContent?.includes(AGENT_ACCESS_DESCRIPTION));
   await verifyWithCode(dialog, "654321");
@@ -320,7 +329,7 @@ test("closing the dialog on Approve leaves the request pending with nothing repo
   renderAgentApps();
 
   await screen.findByTestId("agent-app-pending");
-  fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+  fireEvent.click(screen.getByRole("button", { name: "Approve request" }));
   await cancelDialog(await findVerifyDialog());
 
   assert.ok(screen.queryByTestId("agent-app-pending") !== null, "the request is still pending");
@@ -368,7 +377,7 @@ async function confirmRegenerate() {
   render(
     <TestIntlProvider>
       <MemoryRouter>
-        <SettingsPanel tab="integrations" />
+        <IntegrationsSection />
       </MemoryRouter>
       <SecondFactorStepUpHost />
     </TestIntlProvider>,
@@ -532,6 +541,7 @@ function installationState(approvalRequired: boolean) {
     requested_groups: ["agent", "server"],
     requested_events: [],
     requested_scopes: ["openid", "profile"],
+    approved_scopes: ["openid", "profile"],
     new_scopes: [],
     approved_groups: ["server"],
     subscribed_events: [],
@@ -559,7 +569,7 @@ function renderIntegrations() {
   render(
     <TestIntlProvider>
       <MemoryRouter>
-        <SettingsPanel tab="integrations" />
+        <IntegrationsSection />
       </MemoryRouter>
       <SecondFactorStepUpHost />
     </TestIntlProvider>,
@@ -649,8 +659,8 @@ async function clickApproveUpdate(grant: Handler[]) {
   fireEvent.click(await screen.findByTestId("connected-apps-tab-yours"));
   const installedTab = await screen.findByTestId("connected-apps-yours-tab");
   fireEvent.click(within(installedTab).getByRole("button", { name: "Orbital Notes" }));
-  const banner = await screen.findByTestId("app-notifications-approval-required");
-  await clickWhenEnabled(within(banner).getByRole("button", { name: "Approve update" }));
+  const review = await openAppUpdateReview();
+  await clickWhenEnabled(within(review).getByRole("button", { name: "Approve update" }));
   return puts;
 }
 
@@ -661,7 +671,8 @@ test("approving an installed app's update asks for the second step, then approve
   assert.ok(dialog.textContent?.includes(APP_ACCESS_DESCRIPTION));
   await verifyWithCode(dialog, "135791");
 
-  await waitFor(() => assert.ok(screen.queryByTestId("app-notifications-approval-required") === null));
+  await waitFor(() => assert.ok(screen.queryByTestId("app-update-pending") === null));
+  assert.ok(screen.queryByTestId("app-update-review") === null);
   assert.deepEqual(calls.map((call) => call.url), [GRANT_URL, STEP_UP_URL, GRANT_URL]);
   assert.deepEqual(calls[1]?.body, { code: "135791" });
   assert.deepEqual(calls[2]?.body, calls[0]?.body);
@@ -675,8 +686,9 @@ test("closing the dialog on Approve Update approves nothing and reports nothing"
 
   assert.equal(bodyText().includes(REFUSAL), false);
   assert.equal(bodyText().includes(GRANT_FAILED), false);
-  const banner = screen.getByTestId("app-notifications-approval-required");
-  const approve = within(banner).getByRole("button", { name: "Approve update" });
+  // The review stays open, as it was.
+  const review = screen.getByTestId("app-update-review");
+  const approve = within(review).getByRole("button", { name: "Approve update" });
   await waitFor(() => assert.equal(approve.hasAttribute("disabled"), false));
   assert.deepEqual(calls.map((call) => call.url), [GRANT_URL]);
 });
@@ -719,7 +731,7 @@ async function clickInstallApp() {
       </Routes>
     </MemoryRouter>,
   );
-  await clickWhenEnabled(await screen.findByRole("button", { name: "Install app" }));
+  await clickWhenEnabled(await screen.findByRole("button", { name: "Add Orbital Notes" }));
 }
 
 test("installing from an invite link asks for the second step, then installs once more", async () => {
@@ -733,7 +745,7 @@ test("installing from an invite link asks for the second step, then installs onc
   assert.ok(dialog.textContent?.includes(APP_ACCESS_DESCRIPTION));
   await verifyWithCode(dialog, "112233");
 
-  await waitFor(() => assert.ok(bodyText().includes("Orbital Notes is installed for Launch Server.")));
+  await waitFor(() => assert.ok(bodyText().includes(`Orbital Notes is added to ${launch.name}.`)));
   assert.deepEqual(calls.map((call) => call.url), [INVITE_INSTALL_URL, STEP_UP_URL, INVITE_INSTALL_URL]);
   assert.deepEqual(calls[1]?.body, { code: "112233" });
   assert.deepEqual(calls[2]?.body, calls[0]?.body, "the same request goes once more");
@@ -741,18 +753,18 @@ test("installing from an invite link asks for the second step, then installs onc
   assert.equal(bodyText().includes(REFUSAL), false);
 });
 
-test("closing the dialog on Install App installs nothing and reports nothing", async () => {
+test("closing the dialog on Add {App} adds nothing and reports nothing", async () => {
   const calls = stubPosts({ [INVITE_INSTALL_URL]: [fail(stepUpRequired())] });
   await clickInstallApp();
 
   await cancelDialog(await findVerifyDialog());
 
-  // Install App is usable again (not stuck installing).
-  const install = await screen.findByRole("button", { name: "Install app" });
+  // Add {App} is usable again (not stuck installing).
+  const install = await screen.findByRole("button", { name: "Add Orbital Notes" });
   await waitFor(() => assert.equal(install.hasAttribute("disabled"), false));
   assert.equal(bodyText().includes(REFUSAL), false);
   assert.equal(bodyText().includes(INVITE_INSTALL_FAILED), false);
-  assert.equal(bodyText().includes("is installed for"), false);
+  assert.equal(bodyText().includes("is added to"), false);
   assert.deepEqual(calls.map((call) => call.url), [INVITE_INSTALL_URL]);
 });
 
@@ -760,7 +772,8 @@ test("closing the dialog on Install App installs nothing and reports nothing", a
 
 const BOT_URL = "/integrations/clients/stamp-app/install/bot";
 const BOT_FAILED = en["settings.connectedApps.appIdentityGrantFailed"];
-const ADD_STAMP = en["settings.connectedApps.appIdentity.addToServer"].replace("{handle}", "stamp").replace("{server}", "Launch Server");
+// The Bot row's Add, named by its row (App detail v6).
+const ADD_STAMP = en["apps.card.add"];
 
 type BotOffer = { offered: true; grant: "pending" | "granted" | "revoked"; handle: string; agentId?: string };
 
@@ -825,7 +838,6 @@ test("adding an installed app's bot asks for the second step, then adds it once 
   await verifyWithCode(dialog, "445566");
 
   await waitFor(() => assert.equal(screen.getByTestId("connected-app-bot-section").getAttribute("data-bot-grant"), "granted"));
-  assert.ok(screen.queryByTestId("connected-app-bot-pending-banner") === null);
   assert.deepEqual(calls.map((call) => call.url), [BOT_URL, STEP_UP_URL, BOT_URL]);
   assert.deepEqual(calls[0]?.body, { action: "grant" });
   assert.deepEqual(calls[1]?.body, { code: "445566" });

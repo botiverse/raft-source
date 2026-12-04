@@ -327,7 +327,7 @@ test("channel:updated ignores another server's row, so a joint channel is not li
   }
 });
 
-test("an id-only channel:updated refetches the cached channel, so a lifted joint lock shows without a reload", async () => {
+test("an id-only channel:updated refetches the cached channel, so a lifted external freeze shows without a reload", async () => {
   const { createChannelRealtimeBindings } = await import("../src/store/channelRealtimeSync");
   const { useChannelStore } = await import("../src/store/channelStore");
   const original = useChannelStore.getState().ensureChannel;
@@ -340,7 +340,7 @@ test("an id-only channel:updated refetches the cached channel, so a lifted joint
       type: "joint",
       createdAt: "2026-07-07T00:00:00.000Z",
       joined: true,
-      jointBillingLocked: true,
+      externalFreezeAt: "2026-07-01T00:00:00.000Z",
     }],
     dmChannels: [],
     ensureChannel: async (channelId: string, opts?: unknown) => {

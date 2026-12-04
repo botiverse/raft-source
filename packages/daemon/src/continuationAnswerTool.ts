@@ -1,4 +1,4 @@
-// The answer tool (#wg-ax:#5, flag continuation_tool_v0): a daemon-local MCP
+// The answer tool (#wg-ax:#5, flag continuations_pilot_v0): a daemon-local MCP
 // tool, `answer_continuation`, on a launch's managed MCP proxy
 // (managedMcpRuntimeProxy.ts). A command that paused (exit 10) printed a
 // continuation id and its option keys; the tool answers it by running the
@@ -90,7 +90,7 @@ export interface ContinuationAnswerRunner {
 
 /**
  * The launch's runner, or null when this launch does not offer the tool: the
- * Server's continuation_tool_v0 flag is off for the agent's server
+ * Server's continuations_pilot_v0 flag is off for the agent's server
  * (`AgentConfig.continuationTool`), the runtime is not one the continuation
  * pilot reaches (CONTINUATIONS_PILOT_RUNTIMES), or the host is Windows, where
  * the wrapper is a `.cmd` that only a shell can run.

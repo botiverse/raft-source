@@ -1,5 +1,6 @@
 import {
   BasicTracer,
+  ContentSafetyTraceSink,
   noopTracer,
   type CompletedTraceSpan,
   type TraceEventRecord,
@@ -102,8 +103,11 @@ export function createServerTracerFromEnv(
   if (traceEventSink) sinks.push(traceEventSink);
   const sink = sinks.length === 1 ? sinks[0]! : new FanoutTraceSink(sinks);
 
-  // Wrapped so a stalled event loop can name the background spans still open (./eventLoopStall).
-  const tracer = trackActiveSpans(new BasicTracer({ sink: new TraceUserIdTraceSink(new TraceIdHashTraceSink(sink)) }));
+  // Wrapped so a stalled event loop can name the background spans still open (./eventLoopStall),
+  // and content-safety drop fields (including draftBefore/draftAfter/contactHints) are stripped before export.
+  const tracer = trackActiveSpans(new BasicTracer({
+    sink: new ContentSafetyTraceSink(new TraceUserIdTraceSink(new TraceIdHashTraceSink(sink))),
+  }));
   runtimeTracer = tracer;
   return {
     tracer,

@@ -9,13 +9,17 @@ import { formatRelativeTime } from "../../utils/relativeTime";
 import { externalSetupNeedsSignIn, useAgentDisplayState, useAgentCurrentActivityState, useAgentStore } from "../../store/agentStore";
 import { formatReadiness, readinessBody, readinessHolds, readinessLight } from "../../utils/readinessCopy";
 import type { Agent, ExternalAgentStatus } from "../../store/agentStore";
-import { agentNeedsManualRestart, credentialInvalidReasonOf, formatActivityText, formatAgentBlockedText, formatCredentialInvalidText, formatSpawnFailureDetail } from "../../utils/activity";
+import { agentNeedsManualRestart, credentialInvalidReasonOf, formatActivityText, formatAgentAttentionParts, formatAgentBlockedText, formatCredentialInvalidText, formatRunningWorkersText, formatSpawnFailureDetail } from "../../utils/activity";
 import { showToast } from "../../components/toastBridge";
 import { useAgentStatusCredential } from "./useAgentStatusCredential";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
 import { useOpenAgentComputer } from "../../components/agent/useOpenAgentComputer";
 import { useAgentRuntimeSignInNeeded } from "../../components/agent/useAgentRuntimeSignInNeeded";
+import { useAgentRuntimeRetired } from "../../components/agent/useAgentRuntimeRetired";
+import { AgentRuntimeRetiredNotice } from "../../components/agent/AgentRuntimeRetiredNotice";
+import { useAgentDeliveryHold } from "../../components/agent/useAgentDeliveryHold";
 import StatusDot from "../../components/ui/StatusDot";
+import { AgentComputerRevokedNote } from "./AgentComputerRevokedNote";
 import type { StatusDotPresence } from "../../components/ui/StatusDot";
 
 // DS StatusChip presence washes: online lime, busy yellow, error orange, offline stone.
@@ -96,12 +100,12 @@ export function AgentStatusBadge({ agentId, showDetail, fallbackStatus, external
   const { open: openComputer } = useOpenAgentComputer(agentId);
   // #proj-raft-computer:#68: the server's composed readiness (already trimmed for this viewer).
   const readiness = useAgentStore((state) => state.agents.find((agent) => agent.id === agentId)?.readiness);
-  // task #1123: a failed start carries a typed reason; pick catalog copy by
-  // reason (never by parsing the detail text) and let it stand in for the
-  // daemon's detail so the existing offline + runtime_unavailable text path
-  // (which keeps the detail) renders it. See formatSpawnFailureDetail.
+  // task #1123 + #triage:#655: a failed start carries a typed reason (from live
+  // activity, or before activity loads from `rawDisplayState.attention.spawnFailure`);
+  // pick catalog copy by reason and let it stand in for the daemon's detail.
   const spawnFailure = rawDisplayState.activityDetailKind === "runtime_unavailable"
-    ? activityState?.spawnFailure
+    ? (activityState?.spawnFailure
+      ?? (rawDisplayState.attention?.kind === "start_failure" ? rawDisplayState.attention.spawnFailure : undefined))
     : undefined;
   const spawnFailureText = formatSpawnFailureDetail(formatMessage, spawnFailure, rawDisplayState.activityDetail ?? "", timeOptions);
   const displayState = spawnFailureText
@@ -111,6 +115,16 @@ export function AgentStatusBadge({ agentId, showDetail, fallbackStatus, external
   // needed for Kimi Code") on the error light, the sentence on hover, as the
   // sidebar, the member list and the DM's header do.
   const runtimeSignIn = useAgentRuntimeSignInNeeded(agentId, rawDisplayState);
+  // A retired runtime: the server refuses its starts. The chip names the
+  // runtime ("Kimi CLI is no longer supported") with the sentence on hover; the detailed
+  // badge adds the sentence and Change runtime under it.
+  const runtimeRetired = useAgentRuntimeRetired(agentId, rawDisplayState);
+  // The daemon holds the agent's deliveries (a current daemon says so on
+  // every frame): it can't respond, whatever its activity, and every member
+  // sees why, so whoever mentions it knows at once.
+  const heldView = useAgentDeliveryHold(agentId, rawDisplayState);
+  const deliveryHold = heldView?.hold ?? null;
+  const deliveryHoldText = heldView?.text ?? null;
 
   // External agents: presence = credential seen within the online window
   // (same rule as every other agent dot); managers also see setup state.
@@ -173,7 +187,11 @@ export function AgentStatusBadge({ agentId, showDetail, fallbackStatus, external
     const light = readinessLight(readiness);
     const body = readinessBody(formatMessage, copy);
     const tooltip = copy.scope ? formatMessage({ id: "readiness.scoped" }, { scope: copy.scope, text: body }) : body;
-    const readinessRetry = !!onRetry && readiness.primary?.code === "verification_required";
+    const readinessRetry = !!onRetry && (
+      readiness.primary?.code === "verification_required"
+      || readiness.primary?.code === "quota_exhausted"
+    );
+    const readinessChangeModel = showDetail && !!onOpenModelSettings && readiness.primary?.code === "model_unavailable";
     return (
       <div className="flex min-w-0 flex-col gap-1" data-testid="agent-status-row">
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -194,6 +212,11 @@ export function AgentStatusBadge({ agentId, showDetail, fallbackStatus, external
               data-testid="agent-readiness-link"
             >
               {copy.link.text}
+            </TextLink>
+          )}
+          {readinessChangeModel && (
+            <TextLink className="shrink-0 whitespace-nowrap" onClick={onOpenModelSettings} data-testid="agent-status-change-model">
+              {formatMessage({ id: "agent.status.changeModel" })}
             </TextLink>
           )}
           {readinessRetry && (
@@ -218,14 +241,27 @@ export function AgentStatusBadge({ agentId, showDetail, fallbackStatus, external
       activityDetailKind: displayState.activityDetailKind,
       credentialHold: activityState?.credentialHold,
       lastRuntimeError: credential.lastRuntimeError,
-    })
+    }) ?? (deliveryHold?.reason === "credential_invalid" ? deliveryHold.detail ?? null : null)
     : null;
   // Held or not, it cannot run until someone acts: the error light. The
   // reason is a detail of the error, for its managers only (DS presence:
-  // "Error, or Error and the reason").
-  const chipActivity: AgentActivity = credentialReason || runtimeSignIn ? "error" : displayState.activity;
-  const activityText = runtimeSignIn && !credentialReason
+  // "Error, or Error and the reason"); a delivery hold's reason is shown to
+  // every member on the detailed badge, the compact one says "Can't respond".
+  const chipActivity: AgentActivity = credentialReason || runtimeSignIn || deliveryHold ? "error" : displayState.activity;
+  // Online, its Workers working: busy yellow, "Working through a Worker" (nothing above holds it).
+  const workersBusy = !runtimeRetired && chipActivity === "online" && !displayState.blocked && !displayState.likelyOnline
+    && (displayState.runningWorkers ?? 0) > 0;
+  const startFailureAttention = !runtimeRetired && !(runtimeSignIn && !credentialReason) && !deliveryHoldText
+    && !credentialReason && !displayState.blocked && !displayState.likelyOnline && !workersBusy
+    && displayState.attention?.kind === "start_failure"
+    ? formatAgentAttentionParts(formatMessage, displayState.attention, displayState.activityDetail)
+    : null;
+  const activityText = runtimeRetired
+    ? runtimeRetired.fullText
+    : runtimeSignIn && !credentialReason
     ? runtimeSignIn.fullText
+    : deliveryHoldText
+    ? (showDetail ? deliveryHoldText : formatMessage({ id: "agent.status.cantRespondShort" }))
     : credentialReason
     ? (showDetail
       ? formatCredentialInvalidText(formatMessage, credentialReason, credential!)
@@ -234,6 +270,10 @@ export function AgentStatusBadge({ agentId, showDetail, fallbackStatus, external
     ? formatAgentBlockedText(formatMessage, displayState.blocked)
     : displayState.likelyOnline
     ? formatMessage({ id: "activity.status.likelyOnline" })
+    : workersBusy
+    ? formatRunningWorkersText(formatMessage, displayState.runningWorkers!, displayState.runningWorkersPresenceOnly === true)
+    : startFailureAttention
+    ? startFailureAttention.short
     : showDetail
     ? formatActivityText(
       formatMessage,
@@ -248,6 +288,7 @@ export function AgentStatusBadge({ agentId, showDetail, fallbackStatus, external
     activity: displayState.activity,
     activityDetailKind: displayState.activityDetailKind,
     credentialReason,
+    deliveryHold,
     spawnFailureReason: spawnFailure?.reason,
     spawnFailurePaused: spawnFailure?.autoRestartPaused,
     runtimeErrorClass: credential?.lastRuntimeError?.errorClass,
@@ -294,7 +335,7 @@ export function AgentStatusBadge({ agentId, showDetail, fallbackStatus, external
       : null;
   // Revoked Computer access (reconciler step 15) is a sentence: on a narrow
   // (phone) profile the chip wraps its text instead of cutting it.
-  const blocked = displayState.blocked === "computer_access_revoked";
+  const blocked = displayState.blocked === "computer_access_revoked" || displayState.blocked === "runtime_retired";
   // Computer offline (#triage:#206) or Computer update required: the chip
   // itself opens that Computer (raft-design identity-and-presence, An agent
   // on an offline computer), where the steps are.
@@ -304,9 +345,9 @@ export function AgentStatusBadge({ agentId, showDetail, fallbackStatus, external
     : undefined;
   const statusRow = (
     <div className={blocked ? "flex min-w-0 flex-wrap items-center gap-1.5" : "flex min-w-0 items-center gap-1.5"} data-testid="agent-status-row">
-      <Badge appearance="soft" variant={PRESENCE_CHIP_VARIANT[chipActivity]} className={blocked ? BLOCKED_STATUS_CHIP_CLASS_NAME : "max-w-full"} data-testid="agent-status-chip" data-credential-reason={credentialReason ?? undefined} render={chipRender}>
-        <StatusDot activity={chipActivity} className="shrink-0" />
-        <Tooltip content={runtimeSignIn && !credentialReason ? runtimeSignIn.detail : activityText}><span className={blocked ? "min-w-0 break-words" : "min-w-0 truncate"}>
+      <Badge appearance="soft" variant={workersBusy ? "busy" : PRESENCE_CHIP_VARIANT[chipActivity]} className={blocked ? BLOCKED_STATUS_CHIP_CLASS_NAME : "max-w-full"} data-testid="agent-status-chip" data-credential-reason={credentialReason ?? undefined} data-delivery-hold={deliveryHold?.reason} render={chipRender}>
+        <StatusDot activity={chipActivity} runningWorkers={workersBusy ? displayState.runningWorkers : undefined} className="shrink-0" />
+        <Tooltip content={runtimeRetired?.detail ?? (runtimeSignIn && !credentialReason ? runtimeSignIn.detail : deliveryHoldText ?? (startFailureAttention?.detail || activityText))}><span className={blocked ? "min-w-0 break-words" : "min-w-0 truncate"}>
           {activityText}
         </span></Tooltip>
       </Badge>
@@ -344,14 +385,53 @@ export function AgentStatusBadge({ agentId, showDetail, fallbackStatus, external
   // DM's status line and the App; its Stop shows only for whoever may stop
   // the turn (`onStop`). Stop Current Turn lives only here (artin, 2026-11-03,
   // #proj-raft-ui:#191).
+  // #603: on the agent's page, when and why its Computer was revoked and both ways back.
+  if (runtimeRetired && showDetail) {
+    return (
+      <div className="flex min-w-0 flex-col gap-1">
+        {statusRow}
+        <AgentRuntimeRetiredNotice agentId={agentId} onChangeRuntime={onOpenModelSettings} />
+      </div>
+    );
+  }
+  if (blocked && showDetail) {
+    return (
+      <div className="flex min-w-0 flex-col gap-1">
+        {statusRow}
+        <AgentComputerRevokedNote agentId={agentId} />
+      </div>
+    );
+  }
   const toolStuck = visibleToolStuck(activityState?.toolStuck, displayState);
-  if (!toolStuck) return statusRow;
+  const startFailureDetail = showDetail && startFailureAttention?.detail ? startFailureAttention.detail : null;
+  const modelAdvisory = showDetail && readiness?.state === "advisory" && readiness.primary?.code === "model_unavailable"
+    ? formatReadiness(formatMessage, readiness, credentialAgent?.runtime, true)
+    : null;
+  if (!toolStuck && !modelAdvisory && !startFailureDetail) return statusRow;
   // task #25: stuck on one tool call — its own line under the status chip, so
   // the chip never truncates it; with the way out for whoever can stop the agent.
+  // #proj-runtime:#121: while a warm session is still live, model_unavailable
+  // is advisory so the chip stays green/working, with an owner-only note + Change model below;
+  // a failed start shows its short title in the chip and the full sentence below.
   return (
     <div className="flex min-w-0 flex-col gap-1">
       {statusRow}
-      <AgentToolStuckNotice toolStuck={toolStuck} onStop={onStop} />
+      {startFailureDetail && (
+        <span className="min-w-0 text-callout text-foreground-secondary" data-testid="agent-start-failure-detail">
+          {startFailureDetail}
+        </span>
+      )}
+      {toolStuck && <AgentToolStuckNotice toolStuck={toolStuck} onStop={onStop} />}
+      {modelAdvisory && (
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-callout text-foreground-secondary" data-testid="agent-readiness-advisory">
+          <span className="min-w-0">{modelAdvisory.detail}</span>
+          {onOpenModelSettings && (
+            <TextLink className="shrink-0 whitespace-nowrap" onClick={onOpenModelSettings} data-testid="agent-status-change-model">
+              {formatMessage({ id: "agent.status.changeModel" })}
+            </TextLink>
+          )}
+        </div>
+      )}
     </div>
   );
 }

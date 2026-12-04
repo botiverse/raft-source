@@ -172,8 +172,9 @@ export class UsageLimitAttentionService {
       const affectedAgentIds = accountAgentIds
         ? providerAgentIds.filter((id) => accountAgentIds.includes(id))
         : providerAgentIds.filter((id) => !onOwnFolder.has(id));
-      // Used up on the basis the web shows (allModelsUsageAccount): OAR says
-      // rate limited when any window is at its limit, a model's too.
+      // Used up on the basis the web shows (allModelsUsageAccount): an older
+      // Computer's OAR says rate limited when any window is at its limit, a
+      // model's too; from OAR 0.126 only when the whole account is.
       const usedUp = allModelsUsageAccount(account).account.health === "rate_limited";
       for (const window of account.windows) {
         if (window.status === "parse_unavailable") continue;

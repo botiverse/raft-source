@@ -17,10 +17,10 @@ afterEach(() => {
 });
 
 function pushActivity(seq: number, activity: string, detail: string, detailKind: string, credentialHold?: { reason: "user_reauth" | "user_model_access" | "billing" }) {
-  useAgentStore.getState().updateActivity(
-    "agent-held", activity, detail, seq, 500 + seq, { launchId: "launch-1", clientSeq: seq }, activity, detailKind,
-    { clientEventId: `evt-${seq}` }, false, false, undefined, undefined, undefined, undefined, credentialHold,
-  );
+  useAgentStore.getState().updateActivity("agent-held", activity, {
+    activityDetail: detail, serverSeq: seq, timestamp: 500 + seq, joinKeys: { launchId: "launch-1", clientSeq: seq }, activityKind: activity, detailKind,
+    traceJoin: { clientEventId: `evt-${seq}` }, isHeartbeat: false, isRefreshOnly: false, credentialHold,
+  });
   return useAgentStore.getState().agentActivities["agent-held"];
 }
 

@@ -27,8 +27,11 @@ import path from "node:path";
 import type { ChildProcess } from "node:child_process";
 import { asAxSurfaceText, type AgentConfig, type AgentMessage, type AxSurfaceText, type MachineToServerMessage } from "@botiverse/raft-shared";
 import { AgentProcessManager } from "./agentProcessManager";
+import { AgentSessionState } from "./agentSessionState";
 import type { RuntimeDriver, SpawnContext, SpawnResult, ParsedEvent } from "./drivers/index";
 import { releaseAgentManagerForTests } from "./testing/agentManagerTeardown";
+import { reportsOf } from "./testing/agentReportsService";
+import { sessionStateOf } from "./testing/agentSessionState";
 import { AgentHostRouter } from "./agentHost/agentHostRouter";
 import { SPEC_HANDBACK_START_DEADLINE_MS } from "./specHandbacks";
 import { harness as oarHarness, makeConfig as oarConfig, message as oarMessage, until } from "./testing/oarAgentHostHarness";
@@ -123,6 +126,7 @@ const pushed = (overrides: Partial<AgentConfig> = {}): AgentConfig => makeConfig
 type Ctx = {
   driver: FakeDriver;
   manager: AgentProcessManager;
+  sessionState: AgentSessionState;
   events: Array<{ name: string; attrs: Record<string, unknown> }>;
   frames: MachineToServerMessage[];
 };
@@ -130,10 +134,11 @@ type Ctx = {
 async function withManager(fn: (ctx: Ctx) => Promise<void>, driver = new FakeDriver(), options: { specHandbackDeadlineMs?: number; daemonInstanceId?: string } = {}): Promise<void> {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "slock-config-push-test-"));
   const frames: MachineToServerMessage[] = [];
+  const sessionState = new AgentSessionState({ dataDir });
   const manager = new AgentProcessManager(
     (msg) => { frames.push(msg); },
     "sk_machine_test",
-    { dataDir, serverUrl: "https://daemon.example.com", driverResolver: () => driver, runtimeSessionHomeDir: dataDir, ...options },
+    { dataDir, sessionState, serverUrl: "https://daemon.example.com", driverResolver: () => driver, runtimeSessionHomeDir: dataDir, ...options },
   );
   const events: Ctx["events"] = [];
   const recordDaemonEvent = (manager as any).recordDaemonEvent.bind(manager);
@@ -142,7 +147,7 @@ async function withManager(fn: (ctx: Ctx) => Promise<void>, driver = new FakeDri
     return recordDaemonEvent(name, attrs, ...rest);
   };
   try {
-    await fn({ driver, manager, events, frames });
+    await fn({ driver, manager, sessionState, events, frames });
   } finally {
     await releaseAgentManagerForTests(manager);
     await rm(dataDir, { recursive: true, force: true });
@@ -249,7 +254,7 @@ test("a managed MCP fingerprint drifts only when both sides carry it", async () 
 
 test("a push before the process registered is applied at registration when newer than its start, and dropped when not", async () => {
   await withManager(async (ctx) => {
-    ctx.manager.configRevisions.noteStart("agent-new", 4);
+    ctx.sessionState.configRevisions.noteStart("agent-new", 4);
     const started = ctx.manager.startAgent("agent-new", makeConfig({ sessionId: "session-agent-new" }));
     assert.equal((ctx.manager as any).agents.has("agent-new"), false, "precondition: not registered yet");
     ctx.manager.applyConfig("agent-new", pushed({ model: "opus" }), 5);
@@ -259,13 +264,13 @@ test("a push before the process registered is applied at registration when newer
     assert.equal(ctx.driver.spawnCalls[0]!.config.model, "sonnet", "it spawned on its start's config");
     assert.deepEqual(pushEvents(ctx).map((event) => [event.outcome, event.stage ?? null]), [["held_until_registered", null], ["applied", "registered"]]);
 
-    ctx.manager.configRevisions.noteStart("agent-stale", 6);
+    ctx.sessionState.configRevisions.noteStart("agent-stale", 6);
     const stale = ctx.manager.startAgent("agent-stale", makeConfig());
     ctx.manager.applyConfig("agent-stale", pushed({ model: "opus" }), 5);
     await stale;
     assert.equal((ctx.manager as any).agents.get("agent-stale").config.model, "sonnet", "not newer than the start: dropped");
 
-    ctx.manager.configRevisions.noteStart("agent-unknown", undefined);
+    ctx.sessionState.configRevisions.noteStart("agent-unknown", undefined);
     const unknown = ctx.manager.startAgent("agent-unknown", makeConfig());
     ctx.manager.applyConfig("agent-unknown", pushed({ model: "opus" }), 9);
     await unknown;
@@ -353,7 +358,7 @@ test("step 11c: a delivery refused after a runtime-change handback reports a sta
     assert.equal(await ctx.manager.deliverMessage("agent-switch", message(2)), false);
     assert.equal(refusalActivity(ctx, "agent-switch")?.detailKind, "starting");
     // A start on either host ends it (the router calls this for an OAR start too).
-    ctx.manager.forgetSpecHandback("agent-switch");
+    ctx.sessionState.specHandbacks.forget("agent-switch");
     assert.equal(await ctx.manager.deliverMessage("agent-switch", message(3)), false);
     assert.deepEqual(refusalActivity(ctx, "agent-switch"), { detailKind: "runtime_unavailable", detail: "Process unavailable; restart required" });
 
@@ -384,7 +389,7 @@ test("step 11d: a handback reports a start only for its deadline; a refusal afte
     await startIdle(ctx, "agent-switch");
     ctx.manager.applyConfig("agent-switch", pushed({ runtime: "codex", model: "gpt-5.5" }), 3);
     await flush();
-    assert.equal(ctx.manager.specHandbacks.has("agent-switch"), true, "precondition: handed back at the spec stop");
+    assert.equal(ctx.sessionState.specHandbacks.has("agent-switch"), true, "precondition: handed back at the spec stop");
     const handedBackAt = now;
 
     now = handedBackAt + SPEC_HANDBACK_START_DEADLINE_MS - 1;
@@ -395,7 +400,7 @@ test("step 11d: a handback reports a start only for its deadline; a refusal afte
     now = handedBackAt + SPEC_HANDBACK_START_DEADLINE_MS;
     assert.equal(await ctx.manager.deliverMessage("agent-switch", message(2)), false);
     assert.deepEqual(refusalActivity(ctx, "agent-switch"), { detailKind: "runtime_unavailable", detail: "Process unavailable; restart required" });
-    assert.equal(ctx.manager.specHandbacks.has("agent-switch"), false, "the deadline ends the handback");
+    assert.equal(ctx.sessionState.specHandbacks.has("agent-switch"), false, "the deadline ends the handback");
     // Also if the clock steps back: it stays ended.
     now = handedBackAt;
     assert.equal(await ctx.manager.deliverMessage("agent-switch", message(3)), false);
@@ -429,7 +434,7 @@ test("step 11d: with no start and no further delivery, a handback that reported 
     await handBackAndRefuse(ctx, "agent-switch");
     await waitFor(() => refusalActivity(ctx, "agent-switch")?.detailKind === "runtime_unavailable", "runtime_unavailable at the deadline");
     assert.deepEqual(refusalActivity(ctx, "agent-switch"), { detailKind: "runtime_unavailable", detail: "Process unavailable; restart required" });
-    assert.equal(ctx.manager.specHandbacks.has("agent-switch"), false, "the deadline ends the handback");
+    assert.equal(ctx.sessionState.specHandbacks.has("agent-switch"), false, "the deadline ends the handback");
     const lastStatus = ctx.frames.filter((frame): frame is Extract<MachineToServerMessage, { type: "agent:status" }> => frame.type === "agent:status" && frame.agentId === "agent-switch").at(-1);
     assert.equal(lastStatus?.status, "inactive");
     await new Promise((resolve) => setTimeout(resolve, SHORT_DEADLINE_MS * 2));
@@ -448,7 +453,7 @@ test("step 11d: a deadline timer that fires before the clock reached the deadlin
       await handBackAndRefuse(ctx, "agent-switch");
       Date.now = () => realNow.call(Date) - 20;
       await waitFor(() => refusalActivity(ctx, "agent-switch")?.detailKind === "runtime_unavailable", "runtime_unavailable after the early firing");
-      assert.equal(ctx.manager.specHandbacks.has("agent-switch"), false);
+      assert.equal(ctx.sessionState.specHandbacks.has("agent-switch"), false);
     }, new FakeDriver(), { specHandbackDeadlineMs: SHORT_DEADLINE_MS });
   } finally {
     Date.now = realNow;
@@ -463,7 +468,7 @@ test("step 11d: a start or an explicit stop before the deadline cancels it: no r
     await handBackAndRefuse(ctx, "agent-started");
     // The server's start (on this host: it ends the handback itself, as the router does for either host).
     await ctx.manager.startAgent("agent-started", makeConfig({ runtime: "codex", model: "gpt-5.5" }));
-    assert.equal(ctx.manager.specHandbacks.has("agent-started"), false);
+    assert.equal(ctx.sessionState.specHandbacks.has("agent-started"), false);
     await handBackAndRefuse(ctx, "agent-stopped");
     await ctx.manager.stopAgent("agent-stopped");
     await new Promise((resolve) => setTimeout(resolve, SHORT_DEADLINE_MS * 3));
@@ -548,10 +553,10 @@ test("a start older than the applied push rebinds launch, session and wake, but 
     assert.equal(ap.gatedSteering.isIdle, false, "precondition: busy, so the push stops nothing");
 
     // r6 arrives first (the core accepts it), then the r5 start built before it.
-    assert.equal(ctx.manager.configRevisions.acceptPush("agent-order", 6), true);
+    assert.equal(ctx.sessionState.configRevisions.acceptPush("agent-order", 6), true);
     ctx.manager.applyConfig("agent-order", pushed({ reasoningEffort: "high" }), 6);
     const r5 = makeConfig({ model: "sonnet", reasoningEffort: "low", sessionId: "session-agent-order" });
-    ctx.manager.configRevisions.noteStart("agent-order", 5, r5);
+    ctx.sessionState.configRevisions.noteStart("agent-order", 5, r5);
     await ctx.manager.startAgent("agent-order", r5, message(9), undefined, undefined, "launch-5");
 
     assert.equal(ap.config.reasoningEffort, "high", "the newer config stays");
@@ -566,7 +571,7 @@ test("a start older than the applied push rebinds launch, session and wake, but 
 
     // Equal revision: the start's config is the server's (the same one), so it is taken.
     const r6 = makeConfig({ reasoningEffort: "medium", sessionId: "session-agent-order" });
-    ctx.manager.configRevisions.noteStart("agent-order", 6, r6);
+    ctx.sessionState.configRevisions.noteStart("agent-order", 6, r6);
     await ctx.manager.startAgent("agent-order", r6, undefined, undefined, undefined, "launch-6");
     assert.equal(ap.config.reasoningEffort, "medium");
   });
@@ -574,16 +579,16 @@ test("a start older than the applied push rebinds launch, session and wake, but 
 
 test("a stale start that registers a new process: the push it is older than applies at registration", async () => {
   await withManager(async (ctx) => {
-    ctx.manager.configRevisions.noteStart("agent-fresh", 4, undefined);
+    ctx.sessionState.configRevisions.noteStart("agent-fresh", 4, undefined);
     await startIdle(ctx, "agent-fresh");
-    assert.equal(ctx.manager.configRevisions.acceptPush("agent-fresh", 6), true);
+    assert.equal(ctx.sessionState.configRevisions.acceptPush("agent-fresh", 6), true);
     ctx.manager.applyConfig("agent-fresh", pushed({ model: "opus" }), 6);
     assert.equal(ctx.driver.processes[0]!.kills, 1, "idle: stopped for the push");
     await flush();
     // The server's r5 start, built before the push, arrives after the process is gone.
     (ctx.manager as any).lifecycleRecords.deleteRestartSnapshot("agent-fresh");
     const r5 = makeConfig({ model: "sonnet" });
-    ctx.manager.configRevisions.noteStart("agent-fresh", 5, r5);
+    ctx.sessionState.configRevisions.noteStart("agent-fresh", 5, r5);
     await ctx.manager.startAgent("agent-fresh", r5);
     assert.equal(ctx.driver.spawnCalls[1]!.config.model, "sonnet", "it spawned on its start's config");
     assert.equal((ctx.manager as any).agents.get("agent-fresh").config.model, "opus", "the newer push applies at registration");
@@ -595,8 +600,8 @@ test("step 11c: after an OAR runtime-change handback the legacy host's refusal r
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "oar-handback-test-"));
   const legacyFrames: MachineToServerMessage[] = [];
   const legacy = new AgentProcessManager((frame) => { legacyFrames.push(frame); }, "sk_machine_test", { dataDir, serverUrl: "https://daemon.example.com", runtimeSessionHomeDir: dataDir });
-  const h = await oarHarness({ deps: { specHandbacks: legacy.specHandbacks } });
-  const router = new AgentHostRouter(legacy, h.host, { recordEvent: () => {}, settleNotSpawned: h.settleNotSpawned, releaseUnusedCredential: () => {} });
+  const h = await oarHarness({ deps: { specHandbacks: sessionStateOf(legacy).specHandbacks } });
+  const router = new AgentHostRouter(legacy, h.host, { specHandbacks: sessionStateOf(legacy).specHandbacks, recordEvent: () => {}, settleNotSpawned: h.settleNotSpawned, releaseUnusedCredential: () => {} });
   const refusal = () => {
     const frame = legacyFrames.filter((each): each is Extract<MachineToServerMessage, { type: "agent:activity" }> => each.type === "agent:activity" && each.agentId === "agent-1").at(-1);
     return frame ? { detailKind: frame.detailKind, detail: frame.detail } : null;
@@ -617,7 +622,7 @@ test("step 11c: after an OAR runtime-change handback the legacy host's refusal r
 
     // The server's start (here on the OAR host again) ends it.
     await router.startAgent("agent-1", oarConfig({ model: "grok-other" }), undefined, undefined, undefined, "launch-2");
-    assert.equal(legacy.specHandbacks.has("agent-1"), false, "a start on the OAR host ends the handback");
+    assert.equal(sessionStateOf(legacy).specHandbacks.has("agent-1"), false, "a start on the OAR host ends the handback");
 
     // Handed back again, then stopped on purpose: unavailable, as before.
     await handBack(3);
@@ -664,7 +669,7 @@ test("task #1357: a push without a rebuild keeps the session's report on its bui
     ctx.manager.applyConfig("agent-limits", pushed({ description: "renamed", configRevision: 4 }), 4);
     await flush();
     assert.equal(ctx.driver.spawnCalls.length, 1, "same spec: the session keeps running");
-    assert.deepEqual(ctx.manager.getModelLimitsReports().map((frame) => frame.configRevision), [3], "the running session was built from 3");
+    assert.deepEqual(reportsOf(ctx.manager).getModelLimitsReports().map((frame) => frame.configRevision), [3], "the running session was built from 3");
     assert.equal(limitsFrames(ctx).length, 1);
 
     ctx.manager.applyConfig("agent-limits", pushed({ model: "opus", configRevision: 5 }), 5);
@@ -677,7 +682,7 @@ test("task #1357: a push without a rebuild keeps the session's report on its bui
     assert.equal(ctx.driver.spawnCalls[1]!.config.configRevision, 5);
     emitModelLimits(ctx, "agent-limits");
     assert.deepEqual(limitsFrames(ctx).map((frame) => [frame.configRevision, frame.seq]), [[3, 1], [5, 2]]);
-    assert.deepEqual(ctx.manager.getModelLimitsReports().map((frame) => frame.configRevision), [5]);
+    assert.deepEqual(reportsOf(ctx.manager).getModelLimitsReports().map((frame) => frame.configRevision), [5]);
     assert.ok(limitsFrames(ctx).every((frame) => frame.daemonInstanceId === "daemon-instance-1"), "each frame names its daemon instance");
   }, new FakeDriver({ closeOnKill: false }), { daemonInstanceId: "daemon-instance-1" });
 });
@@ -687,7 +692,7 @@ test("task #1357: a session whose config names no revision (an older server) is 
     await startIdle(ctx, "agent-norev");
     emitModelLimits(ctx, "agent-norev");
     assert.deepEqual(limitsFrames(ctx), []);
-    assert.deepEqual(ctx.manager.getModelLimitsReports(), []);
+    assert.deepEqual(reportsOf(ctx.manager).getModelLimitsReports(), []);
   }, new FakeDriver(), { daemonInstanceId: "daemon-instance-1" });
 });
 
@@ -734,13 +739,13 @@ test("#proj-runtime:#80: interrupting config push stops busy turn immediately vi
     );
     await flush();
     assert.equal(ctx.driver.spawnCalls.length, 1, "silent handoff never locally restarts and steals the handoff note");
-    assert.deepEqual(ctx.manager.interruptedTurns.read("agent-int")?.drift, ["model"]);
+    assert.deepEqual(ctx.sessionState.interruptedTurns.read("agent-int")?.drift, ["model"]);
 
     // Pre-spawn failure preserves interrupted-turn.json for the retry/next start.
     const origBuild = (ctx.manager as any).buildSpawnConfig.bind(ctx.manager);
     (ctx.manager as any).buildSpawnConfig = async () => { throw new Error("transient credential error"); };
     await assert.rejects(() => ctx.manager.startAgent("agent-int", makeConfig({ model: "opus", sessionId: null })));
-    assert.deepEqual(ctx.manager.interruptedTurns.read("agent-int")?.drift, ["model"], "preserved across pre-spawn failure");
+    assert.deepEqual(ctx.sessionState.interruptedTurns.read("agent-int")?.drift, ["model"], "preserved across pre-spawn failure");
 
     // Successful replacement start injects <interrupted-turn> and deletes it on commit.
     (ctx.manager as any).buildSpawnConfig = origBuild;
@@ -750,7 +755,7 @@ test("#proj-runtime:#80: interrupting config push stops busy turn immediately vi
       String(ctx.driver.spawnCalls[1]!.prompt),
       /<interrupted-turn>\nYour previous turn was stopped partway to apply a settings change someone made \(model\)\. This is a new session and nothing from that turn was carried over\./,
     );
-    assert.equal(ctx.manager.interruptedTurns.read("agent-int"), null, "deleted once committed");
+    assert.equal(ctx.sessionState.interruptedTurns.read("agent-int"), null, "deleted once committed");
   });
 });
 
@@ -759,7 +764,7 @@ test("#proj-runtime:#80: interrupting config push with empty spec drift still re
     await ctx.manager.startAgent("agent-nodrift", makeConfig({ sessionId: "session-nodrift" }));
     ctx.manager.applyConfig("agent-nodrift", pushed({}), 2, { interrupt: true });
     assert.equal(ctx.driver.processes[0]!.kills, 1, "interrupts immediately even when spec drift is empty");
-    assert.deepEqual(ctx.manager.interruptedTurns.read("agent-nodrift")?.drift, []);
+    assert.deepEqual(ctx.sessionState.interruptedTurns.read("agent-nodrift")?.drift, []);
     await flush();
     await ctx.manager.startAgent("agent-nodrift", makeConfig({ sessionId: "session-nodrift" }));
     assert.match(
@@ -772,13 +777,13 @@ test("#proj-runtime:#80: interrupting config push with empty spec drift still re
 test("#proj-runtime:#80: deferSpawnUntilMessage does not defer when an interrupted-turn handoff note is pending", async () => {
   const deferDriver = Object.assign(new FakeDriver(), { deferSpawnUntilMessage: true as const });
   await withManager(async (ctx) => {
-    ctx.manager.interruptedTurns.write("agent-defer", ["runtime_config"]);
+    ctx.sessionState.interruptedTurns.write("agent-defer", ["runtime_config"]);
     await ctx.manager.startAgent("agent-defer", makeConfig({ sessionId: "session-defer" }));
     assert.equal(ctx.driver.spawnCalls.length, 1, "spawns immediately instead of deferring");
     assert.match(
       String(ctx.driver.spawnCalls[0]!.prompt),
       /<interrupted-turn>\nYour previous turn was stopped partway to apply a settings change someone made \(runtime settings\)\. A step that was running may not have finished/,
     );
-    assert.equal(ctx.manager.interruptedTurns.read("agent-defer"), null, "deleted on commit");
+    assert.equal(ctx.sessionState.interruptedTurns.read("agent-defer"), null, "deleted on commit");
   }, deferDriver);
 });

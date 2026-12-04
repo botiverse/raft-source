@@ -34,6 +34,7 @@ import type { SendMessageResult } from "../src/store/messageStore";
 import { resetServerFeatureFlagsForTests } from "../src/store/serverFeatureFlags";
 import { useServerStore } from "../src/store/serverStore";
 import type { ServerMember } from "../src/store/serverStore";
+import { __setMentionListEmitterForTest } from "../src/utils/mentionListTrace";
 
 const CHANNEL_ID = "channel-double-submit";
 
@@ -133,7 +134,7 @@ function setupComposer(
     members?: ServerMember[];
     renderChannelMembers?: boolean;
     apiGet?: typeof api.get;
-    channelType?: "channel" | "dm";
+    channelType?: "channel" | "private" | "dm";
   } = {},
 ) {
   // The composer will not attach a file until the server ceiling is known.
@@ -378,7 +379,7 @@ test("MessageInput keeps blank and whitespace-only drafts blocked", async () => 
   const { textarea, form } = setupComposer(sendMessage);
 
   const emptyButton = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
-  assert.equal(emptyButton.disabled, true);
+  assert.equal(emptyButton.getAttribute("aria-disabled"), "true");
   assert.equal(emptyButton.getAttribute("title"), null);
   assert.ok(emptyButton.hasAttribute("data-base-ui-tooltip-trigger"), "send button tooltip uses the RUI Tooltip");
   assert.equal(emptyButton.getAttribute("aria-label"), "Send");
@@ -390,7 +391,7 @@ test("MessageInput keeps blank and whitespace-only drafts blocked", async () => 
 
   fireEvent.change(textarea, { target: { value: "   " } });
   const whitespaceButton = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
-  assert.equal(whitespaceButton.disabled, true);
+  assert.equal(whitespaceButton.getAttribute("aria-disabled"), "true");
   assert.equal(whitespaceButton.getAttribute("title"), null);
   assert.ok(whitespaceButton.hasAttribute("data-base-ui-tooltip-trigger"), "send button tooltip uses the RUI Tooltip");
   assert.equal(whitespaceButton.getAttribute("aria-label"), "Send");
@@ -465,7 +466,7 @@ test("MessageInput allowEmptySubmit does not bypass the default send path withou
   const { form } = setupComposer(sendMessage, { allowEmptySubmit: true });
 
   const button = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
-  assert.equal(button.disabled, true);
+  assert.equal(button.getAttribute("aria-disabled"), "true");
   assert.equal(button.getAttribute("title"), null);
   assert.ok(button.hasAttribute("data-base-ui-tooltip-trigger"), "send button tooltip uses the RUI Tooltip");
   assert.equal(button.getAttribute("aria-label"), "Send");
@@ -627,6 +628,73 @@ test("thread composer names the parent channel in the pending mention strip, not
   assert.doesNotMatch(strip.textContent ?? "", /#thread/);
 });
 
+test("the pending mention strip names a target as the sent message shows the mention, @ and their display name; the handle written when the composer knows nobody by it", async () => {
+  // The server's row names only the handle written (`targetHandle`); the composer knows whose it is (its @ list).
+  const pending = (targetHandle: string, reason: string) => ({
+    resolutionId: `resolution-${targetHandle}-${reason}`,
+    messageId: "message-1",
+    targetType: "user",
+    targetHandle,
+    targetAvatarUrl: null,
+    reason,
+    availableActions: reason === "not_member" ? ["notify"] : [],
+    expiresAt: null,
+  });
+  const sendMessage = makeSendSpy([
+    pending("qa5537502fa9cb84b1", "not_member"),
+    pending("qa5537502fa9cb84b1", "lounge_agent_excluded"),
+    pending("stranger", "not_member"),
+    pending("stranger", "lounge_agent_excluded"),
+  ]);
+  const { textarea, form } = setupComposer(sendMessage, {}, {
+    members: [{
+      userId: "user-kirby", email: null, name: "qa5537502fa9cb84b1", displayName: "WA kirby", description: null, avatarUrl: null,
+      role: "member", joinedAt: "2026-07-04T00:00:00.000Z",
+    } as ServerMember],
+  });
+
+  fireEvent.change(textarea, { target: { value: "hello @qa5537502fa9cb84b1 @stranger" } });
+  await submitForm(form);
+  const strip = await screen.findByTestId("pending-mention-action-strip");
+  const said = within(strip).getAllByTestId("pending-mention-action-status").map((status) => status.textContent ?? "");
+  assert.equal(said[0], "@WA kirby was not notified because they are not in #general");
+  assert.match(said[1] ?? "", /^@WA kirby won't be notified: a message posted here goes only to this Lounge's agent\./);
+  assert.equal(said[2], "@stranger was not notified because they are not in #general");
+  assert.match(said[3] ?? "", /^@stranger won't be notified: /);
+  assert.deepEqual(
+    within(strip).getAllByTestId("pending-mention-action-target").map((title) => title.textContent),
+    ["@WA kirby", "@WA kirby", "@stranger", "@stranger"],
+    "each row's title is the name its sentence uses",
+  );
+});
+
+test("in a private channel the strip still names someone who is not in it: its names are the sent message's, not the channel's members", async () => {
+  // A private channel's @ list holds its members only, and whoever was not notified is by definition not one of them.
+  const sendMessage = makeSendSpy([{
+    resolutionId: "resolution-private",
+    messageId: "message-private",
+    targetType: "user",
+    targetHandle: "qa5537502fa9cb84b1",
+    targetAvatarUrl: null,
+    reason: "not_member",
+    availableActions: ["add", "notify"],
+    expiresAt: null,
+  }]);
+  const { textarea, form } = setupComposer(sendMessage, {}, {
+    channelType: "private",
+    members: [{
+      userId: "user-kirby", email: null, name: "qa5537502fa9cb84b1", displayName: "WA kirby", description: null, avatarUrl: null,
+      role: "member", joinedAt: "2026-07-04T00:00:00.000Z",
+    } as ServerMember],
+  });
+
+  fireEvent.change(textarea, { target: { value: "hello @qa5537502fa9cb84b1" } });
+  await submitForm(form);
+  const strip = await screen.findByTestId("pending-mention-action-strip");
+  assert.equal(within(strip).getByTestId("pending-mention-action-status").textContent, "@WA kirby was not notified because they are not in #general");
+  assert.equal(within(strip).getByTestId("pending-mention-action-target").textContent, "@WA kirby");
+});
+
 test("MessageInput treats queued notify as success and removes the resolved strip row", async () => {
   const resolutionId = "resolution-queued";
   const sendMessage = makeSendSpy([{
@@ -745,6 +813,74 @@ test("successful mention Add refreshes the sibling channel member count and list
   await waitFor(() => assert.equal(memberCount(), "2"));
   assert.equal(memberReads, 2, "the sibling snapshots should share one initial read and one post-mutation refresh");
   assert.ok(screen.getByText("Added User"));
+});
+
+test("typing @ loads a private channel's members before the deferred first page settles (Hands f157b679)", async () => {
+  const memberReads: string[] = [];
+  const apiGet = (async (url: string) => {
+    if (url.endsWith("/members")) memberReads.push(url);
+    return {
+      data: {
+        agents: [],
+        humans: [{ id: "user-teammate", name: "teammate", displayName: "Team Mate", description: null, avatarUrl: null, role: "member" }],
+      },
+    };
+  }) as typeof api.get;
+  const traces: Array<Record<string, unknown>> = [];
+  __setMentionListEmitterForTest((_name, attrs) => { traces.push(attrs); });
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  try {
+    // channelMessages is empty and no window meta exists, so the first page
+    // stays unsettled until the 2s fallback, which this test never reaches.
+    const { textarea, form } = setupComposer(makeSendSpy(), { deferUntilFirstPage: true }, { apiGet, channelType: "private" });
+    fireEvent.change(textarea, { target: { value: "hello" } });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepEqual(memberReads, [], "no @ typed: the members fetch stays deferred");
+
+    fireEvent.change(textarea, { target: { value: "hello @team" } });
+    await waitFor(() => assert.ok(screen.getByText("@teammate")));
+    assert.deepEqual(memberReads, [`/channels/${CHANNEL_ID}/members`]);
+    await waitFor(() => assert.equal(traces.length, 1));
+    assert.equal(traces[0]!.outcome, "shown");
+    assert.equal(traces[0]!.scope, "member_scoped");
+    assert.equal(traces[0]!.members_loaded, false);
+    assert.equal(traces[0]!.candidate_count, 1);
+
+    // Closing a list that was shown reports nothing more; clearing the draft
+    // by sending keeps the fetch latched on. (The send also settles the first
+    // page, which starts the other deferred loads, e.g. recoverable uploads.)
+    fireEvent.change(textarea, { target: { value: "hello there" } });
+    await waitFor(() => assert.ok(screen.queryByText("@teammate") === null, "the list closes"));
+    await submitForm(form);
+    await waitFor(() => assert.equal(textarea.value, ""));
+    fireEvent.change(textarea, { target: { value: "@tea" } });
+    await waitFor(() => assert.ok(screen.getByText("@teammate")));
+    assert.equal(memberReads.length, 1, "the roster is not fetched again");
+    await waitFor(() => assert.equal(traces.length, 2));
+    assert.equal(traces[1]!.outcome, "shown");
+    assert.equal(traces[1]!.members_loaded, true);
+  } finally {
+    __setMentionListEmitterForTest(null);
+  }
+});
+
+test("an @ picker that closes without a list reports closed_empty once", async () => {
+  const traces: Array<Record<string, unknown>> = [];
+  __setMentionListEmitterForTest((_name, attrs) => { traces.push(attrs); });
+  try {
+    const { textarea } = setupComposer(makeSendSpy());
+    fireEvent.change(textarea, { target: { value: "@zzz" } });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(traces.length, 0, "nothing while the picker is open and empty");
+    fireEvent.change(textarea, { target: { value: "hello" } });
+    await waitFor(() => assert.equal(traces.length, 1));
+    assert.equal(traces[0]!.outcome, "closed_empty");
+    assert.equal(traces[0]!.scope, "server_wide");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(traces.length, 1);
+  } finally {
+    __setMentionListEmitterForTest(null);
+  }
 });
 
 test("MessageInput batches Add all once, removes successes, and keeps partial failures retryable", async () => {
@@ -957,7 +1093,7 @@ test("MessageInput enables normal text and ready attachment drafts through separ
 
   fireEvent.change(textComposer.textarea, { target: { value: "ready text" } });
   const textButton = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
-  assert.equal(textButton.disabled, false);
+  assert.notEqual(textButton.getAttribute("aria-disabled"), "true");
   assert.equal(textButton.getAttribute("title"), null);
   assert.ok(textButton.hasAttribute("data-base-ui-tooltip-trigger"), "send button tooltip uses the RUI Tooltip");
   assert.equal(textButton.getAttribute("aria-label"), "Send");
@@ -979,7 +1115,7 @@ test("MessageInput enables normal text and ready attachment drafts through separ
 
   await waitFor(() => {
     const attachmentButton = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
-    assert.equal(attachmentButton.disabled, false);
+    assert.notEqual(attachmentButton.getAttribute("aria-disabled"), "true");
     assert.equal(attachmentButton.getAttribute("title"), null);
     assert.ok(attachmentButton.hasAttribute("data-base-ui-tooltip-trigger"), "send button tooltip uses the RUI Tooltip");
     assert.equal(attachmentButton.getAttribute("aria-label"), "Send");
@@ -1001,7 +1137,7 @@ test("MessageInput prevents send-button pointerdown from blurring the mobile com
 
   fireEvent.change(textarea, { target: { value: "ready text" } });
   const sendButton = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
-  assert.equal(sendButton.disabled, false);
+  assert.notEqual(sendButton.getAttribute("aria-disabled"), "true");
 
   const pointerDown = new window.Event("pointerdown", { bubbles: true, cancelable: true });
   sendButton.dispatchEvent(pointerDown);
@@ -1261,7 +1397,7 @@ test("MessageInput keeps the composer focused after a successful desktop Enter s
   const previousMatchMedia = window.matchMedia;
   Object.defineProperty(window, "matchMedia", {
     configurable: true,
-    value: () => ({ matches: false }),
+    value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
   });
   const sendMessage = makeSendSpy();
   try {
@@ -1290,7 +1426,7 @@ test("MessageInput leaves Shift+Enter to the textarea newline behavior", async (
   const previousMatchMedia = window.matchMedia;
   Object.defineProperty(window, "matchMedia", {
     configurable: true,
-    value: () => ({ matches: false }),
+    value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
   });
   const sendMessage = makeSendSpy();
   try {
@@ -1317,6 +1453,8 @@ test("MessageInput leaves plain Enter to the textarea on portrait touch-primary 
     configurable: true,
     value: (query: string) => ({
       matches: query === "(pointer: coarse) and (orientation: portrait)",
+      addEventListener() {},
+      removeEventListener() {},
     }),
   });
   const sendMessage = makeSendSpy();
@@ -1346,7 +1484,7 @@ for (const shortcut of [
     const previousMatchMedia = window.matchMedia;
     Object.defineProperty(window, "matchMedia", {
       configurable: true,
-      value: () => ({ matches: false }),
+      value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
     });
     const sendMessage = makeSendSpy();
     try {
@@ -1378,7 +1516,7 @@ for (const shortcut of [
     const previousMatchMedia = window.matchMedia;
     Object.defineProperty(window, "matchMedia", {
       configurable: true,
-      value: () => ({ matches: false }),
+      value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
     });
     const sendMessage = makeSendSpy();
     try {
@@ -1434,7 +1572,8 @@ test("MessageInput explains a departed DM peer and preserves the unsent draft", 
   assert.equal(sendMessage.calls.length, 1);
   assert.equal(useMessageStore.getState().messages.length, 1);
   await act(async () => {
-    sendMessage.rejectSend({ response: { status: 403, data: { code: "peer_not_member", error: "raw server fallback" } } });
+    // The server's sentence (peer_not_member only picked wording, refusal P3 B4).
+    sendMessage.rejectSend({ response: { status: 403, data: { code: "peer_not_member", error: "The other person is no longer a member of this server. You can send messages after they rejoin." } } });
   });
   await waitFor(() => {
     assert.ok(screen.getByText("The other person is no longer a member of this server. You can send messages after they rejoin."));
@@ -1754,7 +1893,7 @@ test("MessageInput restores pending attachments when an accepted send fails afte
   // intentionally blocked. Wait for the real send control to become ready.
   await waitFor(() => {
     const submit = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
-    assert.equal(submit.disabled, false);
+    assert.notEqual(submit.getAttribute("aria-disabled"), "true");
   });
   textarea.focus();
   assert.ok(document.activeElement === textarea);
@@ -1808,7 +1947,7 @@ test("MessageInput forwards the exact send contract for attachments, task flag, 
   fireEvent.change(fileInput, { target: { files: [new File(["ready"], "ready.txt", { type: "text/plain" })] } });
   await waitFor(() => {
     const button = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
-    assert.equal(button.disabled, false);
+    assert.notEqual(button.getAttribute("aria-disabled"), "true");
   });
   fireEvent.click(screen.getByRole("checkbox"));
 
@@ -1837,7 +1976,7 @@ test("MessageInput submitDisabled blocks override submit and exposes the custom 
   });
 
   const button = screen.getByRole("button", { name: "Select a target first" }) as HTMLButtonElement;
-  assert.equal(button.disabled, true);
+  assert.equal(button.getAttribute("aria-disabled"), "true");
   assert.equal(button.getAttribute("title"), null);
   assert.ok(button.hasAttribute("data-base-ui-tooltip-trigger"), "disabled-reason tooltip uses the RUI Tooltip");
   assert.equal(button.getAttribute("aria-label"), "Select a target first");
@@ -1857,13 +1996,50 @@ test("MessageInput submitDisabled falls back to a generic disabled label", () =>
   });
 
   const button = screen.getByRole("button", { name: "Send disabled" }) as HTMLButtonElement;
-  assert.equal(button.disabled, true);
+  assert.equal(button.getAttribute("aria-disabled"), "true");
   assert.equal(button.getAttribute("title"), null);
   assert.ok(button.hasAttribute("data-base-ui-tooltip-trigger"), "generic disabled tooltip uses the RUI Tooltip");
   assert.equal(button.getAttribute("aria-label"), "Send disabled");
 });
 
-test("MessageInput submitBusy blocks submit and swaps the send icon for a spinner", async () => {
+// raft-ui 0.104.0 (DS Tooltip › Touch screens): a blocked Send is focusableWhenDisabled, so its reason
+// reaches the mouse, the keyboard and a press and hold; a natively disabled one took no touch and showed
+// it to nobody. Its click and its touchend still send nothing.
+test("MessageInput blocked Send stays focusable, sends nothing, and a hold opens its reason", async () => {
+  const sendMessage = makeSendSpy();
+  let overrideCount = 0;
+  const { textarea } = setupComposer(sendMessage, {
+    onSendOverride: async () => {
+      overrideCount += 1;
+    },
+    submitDisabled: true,
+    submitDisabledReason: "Read-only channel",
+  });
+  fireEvent.change(textarea, { target: { value: "hello" } });
+
+  const button = screen.getByRole("button", { name: "Read-only channel" }) as HTMLButtonElement;
+  assert.equal(button.disabled, false, "not natively disabled: it takes hover, focus and touch");
+  assert.equal(button.getAttribute("aria-disabled"), "true");
+  button.focus();
+  assert.equal(document.activeElement === button, true, "in the keyboard path");
+
+  fireEvent.click(button);
+  fireEvent.touchEnd(button, { changedTouches: [{ clientX: 0, clientY: 0 }] });
+  assert.equal(overrideCount, 0);
+  assert.deepEqual(sendMessage.calls, []);
+
+  fireEvent.pointerDown(button, { pointerType: "touch", pointerId: 1, isPrimary: true, clientX: 0, clientY: 0 });
+  fireEvent.touchStart(button, { touches: [{ clientX: 0, clientY: 0 }] });
+  await act(() => new Promise((resolve) => setTimeout(resolve, 700)));
+  await waitFor(() => assert.equal(button.hasAttribute("data-popup-open"), true, "the hold opened the reason"));
+  fireEvent.pointerUp(button, { pointerType: "touch", pointerId: 1, isPrimary: true, clientX: 0, clientY: 0 });
+  fireEvent.touchEnd(button, { changedTouches: [{ clientX: 0, clientY: 0 }] });
+  fireEvent.click(button);
+  assert.equal(overrideCount, 0, "lifting the finger sends nothing");
+  assert.deepEqual(sendMessage.calls, []);
+});
+
+test("MessageInput submitBusy blocks submit, sets aria-busy on Send, and hides the spinner from screen readers", async () => {
   const sendMessage = makeSendSpy();
   let overrideCount = 0;
   const { form } = setupComposer(sendMessage, {
@@ -1872,12 +2048,17 @@ test("MessageInput submitBusy blocks submit and swaps the send icon for a spinne
     submitBusy: true,
   });
 
-  const button = screen.getByRole("button", { name: "Sending" }) as HTMLButtonElement;
-  assert.equal(button.disabled, true);
+  const button = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
+  assert.equal(button.getAttribute("aria-disabled"), "true");
+  assert.equal(button.getAttribute("aria-busy"), "true");
   assert.equal(button.getAttribute("title"), null);
   assert.ok(button.hasAttribute("data-base-ui-tooltip-trigger"), "busy tooltip uses the RUI Tooltip");
-  assert.equal(button.getAttribute("aria-label"), "Sending");
-  assert.ok(button.querySelector('[role="status"][aria-label="Loading"]'));
+  assert.equal(button.getAttribute("aria-label"), "Send");
+  const spinner = button.querySelector('[data-slot="spinner"]');
+  assert.ok(spinner, "spinner should render while submitBusy");
+  assert.equal(spinner.getAttribute("aria-hidden"), "true");
+  assert.notEqual(spinner.getAttribute("role"), "status");
+  assert.equal(spinner.getAttribute("aria-label"), null);
   fireEvent.click(button);
   await submitForm(form);
 
@@ -1885,7 +2066,7 @@ test("MessageInput submitBusy blocks submit and swaps the send icon for a spinne
   assert.deepEqual(sendMessage.calls, []);
 });
 
-test("MessageInput upload states block submit with precise labels", async () => {
+test("MessageInput upload states keep Send name with aria-busy while spinning and label failures when idle", async () => {
   const sendMessage = makeSendSpy();
   let finishUpload: (value: { data: { attachments: Array<{ id: string }> } }) => void = () => {};
   api.post = (async (url: string) => {
@@ -1898,18 +2079,26 @@ test("MessageInput upload states block submit with precise labels", async () => 
   }) as typeof api.post;
 
   const uploading = setupComposer(sendMessage);
+  const idleButton = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
+  assert.equal(idleButton.getAttribute("aria-busy"), null);
   const uploadingFile = new File(["uploading"], "uploading.txt", { type: "text/plain" });
   const fileInput = uploading.container.querySelector('input[type="file"]:not([accept])') as HTMLInputElement | null;
   assert.ok(fileInput, "file input should be present");
   fireEvent.change(fileInput, { target: { files: [uploadingFile] } });
 
   try {
-    const uploadingButton = await screen.findByRole("button", { name: "Uploading attachments" }) as HTMLButtonElement;
-    assert.equal(uploadingButton.disabled, true);
-    assert.equal(uploadingButton.getAttribute("title"), null);
-    assert.ok(uploadingButton.hasAttribute("data-base-ui-tooltip-trigger"), "uploading tooltip uses the RUI Tooltip");
-    assert.equal(uploadingButton.getAttribute("aria-label"), "Uploading attachments");
-    assert.ok(uploadingButton.querySelector('[role="status"][aria-label="Loading"]'));
+    await waitFor(() => {
+      assert.equal(idleButton.getAttribute("aria-busy"), "true");
+    });
+    assert.equal(idleButton.getAttribute("aria-disabled"), "true");
+    assert.equal(idleButton.getAttribute("title"), null);
+    assert.ok(idleButton.hasAttribute("data-base-ui-tooltip-trigger"), "uploading tooltip uses the RUI Tooltip");
+    assert.equal(idleButton.getAttribute("aria-label"), "Send");
+    const spinner = idleButton.querySelector('[data-slot="spinner"]');
+    assert.ok(spinner, "spinner should render while uploading attachments");
+    assert.equal(spinner.getAttribute("aria-hidden"), "true");
+    assert.notEqual(spinner.getAttribute("role"), "status");
+    assert.equal(spinner.getAttribute("aria-label"), null);
   } finally {
     finishUpload({ data: { attachments: [{ id: "attachment-finished-after-assertion" }] } });
     uploading.unmount();
@@ -1928,10 +2117,11 @@ test("MessageInput upload states block submit with precise labels", async () => 
   fireEvent.change(failedInput, { target: { files: [failedFile] } });
 
   const failedButton = await screen.findByRole("button", { name: "Retry or remove failed attachments" }) as HTMLButtonElement;
-  assert.equal(failedButton.disabled, true);
+  assert.equal(failedButton.getAttribute("aria-disabled"), "true");
+  assert.equal(failedButton.getAttribute("aria-busy"), null);
   assert.equal(failedButton.getAttribute("title"), null);
   assert.ok(failedButton.hasAttribute("data-base-ui-tooltip-trigger"), "retry-failed tooltip uses the RUI Tooltip");
-  assert.ok(failedButton.querySelector('[role="status"]') === null);
+  assert.ok(failedButton.querySelector('[data-slot="spinner"]') === null);
   assert.deepEqual(sendMessage.calls, []);
 });
 

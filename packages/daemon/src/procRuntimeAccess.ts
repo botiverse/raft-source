@@ -1,3 +1,5 @@
+import type { CodexAccess } from "@botiverse/raft-shared";
+
 /**
  * `raft proc` (#proj-raft-computer:#59): which runtimes run their agent with
  * full access (no sandbox, no approval prompts). A job runs as the daemon's
@@ -14,20 +16,36 @@
  */
 export const RUNTIME_FULL_ACCESS: Readonly<Record<string, string>> = {
   claude: "claudeLaunch.ts buildClaudeArgs: --dangerously-skip-permissions --permission-mode bypassPermissions",
-  codex: "@botiverse/oar runtimes/codex: approvalPolicy never, sandbox_mode danger-full-access",
+  // Only with no codexAccess (All Access, task #113): Auto runs Codex's
+  // workspace-write sandbox, inherit follows the agent's own Codex config.
+  codex: "@botiverse/oar runtimes/codex: approvalPolicy never, sandbox_mode danger-full-access (All Access only)",
   grok: "grok.ts GROK_AGENT_ARGS: --always-approve",
-  copilot: "copilot.ts buildCopilotArgs: --allow-all-tools --allow-all-paths",
   cursor: "cursor.ts buildCursorArgs: --force",
-  gemini: "gemini.ts buildGeminiArgs: --yolo",
-  kimi: "kimi.ts buildKimiArgs: --yolo",
   "kimi-sdk": "kimi-sdk.ts: the session's approval handler approves every call",
   opencode: "opencode.ts: --dangerously-skip-permissions (1.x), --auto (2.x)",
   antigravity: "antigravity.ts buildAntigravityArgs: --dangerously-skip-permissions",
   pi: "pi.ts / piCommandTool.ts: an in-process bash tool with no sandbox",
+  "pi-sdk": "pi.ts PiSdkDriver: an in-process bash tool with no sandbox",
   builtin: "pi.ts BuiltInDriver: the pi bash tool with no sandbox",
 };
 
-/** Whether jobs may be started for an agent on this runtime. Unknown or missing: no. */
-export function runtimeRunsWithFullAccess(runtime: string | null | undefined): boolean {
+/**
+ * Whether jobs may be started for an agent on this runtime. Unknown or
+ * missing: no. A Codex agent with a Codex access choice (`codexAccess`, task
+ * #113: Auto or this Computer's Codex config) does not run with full access.
+ */
+export function runtimeRunsWithFullAccess(runtime: string | null | undefined, codexAccess?: CodexAccess | null): boolean {
+  if (runtime === "codex" && codexAccess) return false;
   return typeof runtime === "string" && Object.prototype.hasOwnProperty.call(RUNTIME_FULL_ACCESS, runtime);
 }
+
+/**
+ * The `proc_runtime_restricted` refusal for a Codex access choice (task #113),
+ * agent-facing: why, and the two ways on. Never the generic "isn't known to
+ * run with full access" sentence or its nohup fallback, which would lead the
+ * agent around the mode its owner chose.
+ */
+export const CODEX_ACCESS_PROC_REFUSALS: Readonly<Record<CodexAccess, string>> = {
+  auto: "This agent runs in Codex Auto mode, which keeps Codex's writes inside its workspace; a background job would run outside it, so this Computer won't start it. Run the command within your turn instead. Background jobs need All Access, which only a person who manages this agent can set.",
+  inherit: "This agent runs with this Computer's Codex config; a background job would run outside it, so this Computer won't start it. Run the command within your turn instead. Background jobs need All Access, which only a person who manages this agent can set.",
+};

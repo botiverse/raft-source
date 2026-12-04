@@ -16,6 +16,7 @@ import {
 import { createMessage } from "../services/messageService";
 import * as taskService from "../services/taskService";
 import { createServer, headers, seedUser } from "./channels.api.fixtures";
+import { seedPreV2Tasks } from "../test/integration/preV2Task";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -59,7 +60,7 @@ async function seedPinnedScopeFixture() {
   };
   // A task (a thread row whose parent message hosts a task), followed.
   const seedTaskThread = async (channelId: string, sender: string, label: string) => {
-    const { tasks: [task], hostMessages: [host] } = await taskService.createTasks(channelId, "user", sender, [{ title: `${label} task` }]);
+    const { tasks: [task], hostMessages: [host] } = await seedPreV2Tasks(channelId, "user", sender, [{ title: `${label} task` }]);
     assert.ok(task && host);
     const thread = await getOrCreateThread(host.id, sender, "user");
     await createMessage(thread.id, "user", sender, `${label} task reply`);

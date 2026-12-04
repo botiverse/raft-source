@@ -1,5 +1,5 @@
-// An app's error text, safe to show a model: bounded, control characters
-// stripped, and anything credential-shaped redacted (same patterns as the
+// An app's error text, safe to show a model: bounded, control characters and
+// line separators stripped, and anything credential-shaped redacted (same patterns as the
 // `raft` CLI). Only a JSON object's `error`/`code` and `hint`/`message`/`detail`
 // are kept; HTML and other bodies stay out.
 
@@ -30,7 +30,8 @@ export function appErrorNote(body: unknown, sensitiveValues: readonly string[] =
   const record = body as Record<string, unknown>;
   const clean = (value: unknown): string | undefined => {
     if (typeof value !== "string") return undefined;
-    const printable = redactAppText(value.replace(/[\p{Cc}\p{Cf}]+/gu, ""), sensitiveValues).trim().slice(0, 300);
+    // Zl and Zp are U+2028 and U+2029: line separators that are neither Cc nor Cf.
+    const printable = redactAppText(value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, ""), sensitiveValues).trim().slice(0, 300);
     return printable.length > 0 ? printable : undefined;
   };
   const code = clean(record.error) ?? clean(record.code);

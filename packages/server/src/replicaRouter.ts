@@ -38,6 +38,8 @@ import {
   type AgentMessage,
   type AgentStopReason,
   type Tracer,
+  parseActivityServiceTier,
+  parseDeliveryHoldActivityDiagnostic,
 } from "@botiverse/raft-shared";
 import type { PersistedActivityTypedCarriers, PersistedAgentActivity } from "./services/replicaStateStore";
 import { normalizeDeliveryConsumptionActivityDiagnostic } from "./services/deliveryConsumptionActivityDiagnostic";
@@ -55,6 +57,23 @@ import {
   buildRuntimeTraceContext,
   type MachineConnectTraceContext,
 } from "./tracing/migrationTraceContext";
+import {
+  InMemoryAgentDeliveryHoldStore,
+  decodeAgentDeliveryHold,
+  encodeAgentDeliveryHold,
+  type AgentDeliveryHold,
+  type AgentDeliveryHoldRecord,
+} from "./services/agentDeliveryHold";
+import {
+  DELIVERY_HOLD_EPISODE_ENDED_TTL_MS,
+  InMemoryDeliveryHoldEpisodeStore,
+  decodeDeliveryHoldEpisode,
+  decodeDeliveryHoldNoticeMark,
+  encodeDeliveryHoldEpisode,
+  encodeDeliveryHoldNoticeMark,
+  type DeliveryHoldEpisodeKey,
+  type DeliveryHoldEpisodeStore,
+} from "./services/deliveryHoldOwnerNotice";
 import { addTraceEvent, errorClassOf, getCurrentTraceContext, runWithTraceSpan } from "./tracing/semanticTrace";
 
 // Each server instance gets a unique ID
@@ -331,12 +350,27 @@ export interface StartIntentOptions {
    * routed; see AgentOrchestrator.startAgentForRetry).
    */
   startCause?: "app_inbox_wake" | "start_failure_retry" | "internal";
+  /**
+   * #116: this `app_inbox_wake` is a settled runtime install's wake; a current
+   * owner records it as `runtime_installed_wake`, an older one ignores the
+   * flag and handles it as the app-inbox wake it is otherwise identical to.
+   */
+  runtimeInstalledWake?: true;
   resumePrompt?: string;
   wakeMessage?: AgentMessage;
   wakeMessageTransient?: boolean;
   requireQueueReceipt?: boolean;
   /** RFC 071 §5: an explicit human start. An owner on an older build ignores it. */
   control?: "human_start";
+}
+/** The fields of a status-carrying Raft action that cross Redis (plain JSON). */
+export interface RaftActionStatusIntentEvent {
+  title: string;
+  text: string;
+  producerFactId?: string;
+  activity: AgentActivityKind;
+  activityDetail: string;
+  dedupeKey?: string;
 }
 export type OwnerIntent =
   | { kind: "start"; options: StartIntentOptions }
@@ -360,6 +394,16 @@ export type OwnerIntent =
       fallbackRestartMode?: "restart" | "session";
       terminalControl?: "runtime_config_changed";
     }
+  /**
+   * #proj-mobile:#200: a Raft action that carries its own status (e.g. the
+   * freshness "Send draft held"), recorded on a replica that does not hold the
+   * agent's Computer. Only the owner writes the agent's status and its shared
+   * record, so the owner records the whole action (status + history row) and
+   * answers `done` once its row is written. An owner on an older build answers
+   * with no result (START_INTENT_UNANSWERED); the requester then stores the
+   * history row only, writing no status.
+   */
+  | { kind: "raft_action_status"; event: RaftActionStatusIntentEvent }
   | {
       kind: "reset";
       mode: "restart" | "session" | "full";
@@ -391,6 +435,7 @@ export type StartIntentResult =
       | "wake_lock_held"
       | "computer_version_unsupported"
       | "computer_access_revoked"
+      | "runtime_retired"
       | "wake_crash_loop_blocked"
       | "terminal_failure_paused"
       | "terminal_failure_probe_in_flight"
@@ -492,15 +537,20 @@ const pendingStartIntents = new Map<string, {
 /**
  * Ask `ownerReplicaId` to run the start. A timeout means the outcome is
  * unknown (the owner may still dispatch), so it is reported as such and never
- * retried here.
+ * retried here. `timeoutMs` shortens the wait for an intent whose caller must
+ * not hang on a dead owner (default START_INTENT_TIMEOUT_MS).
  */
-export async function routeStartIntent(ownerReplicaId: string, request: StartIntentRequest): Promise<StartIntentResult> {
+export async function routeStartIntent(
+  ownerReplicaId: string,
+  request: StartIntentRequest,
+  options: { timeoutMs?: number } = {},
+): Promise<StartIntentResult> {
   if (!isRedisAvailable()) throw new StartIntentTransportError("Start intent transport unavailable");
   return new Promise<StartIntentResult>((resolve, reject) => {
     const timer = setTimeout(() => {
       pendingStartIntents.delete(request.requestId);
       reject(new StartIntentTimeoutError());
-    }, START_INTENT_TIMEOUT_MS);
+    }, options.timeoutMs ?? START_INTENT_TIMEOUT_MS);
     timer.unref?.();
     pendingStartIntents.set(request.requestId, { resolve, reject, timer });
     void getRedis().publish(replicaChannel(ownerReplicaId), JSON.stringify({
@@ -1841,6 +1891,8 @@ function encodeActivityTypedCarriers(carriers: PersistedActivityTypedCarriers | 
     ...(carriers.spawnFailure ? { spawnFailure: carriers.spawnFailure } : {}),
     ...(carriers.toolStuck ? { toolStuck: carriers.toolStuck } : {}),
     ...(carriers.credentialHold ? { credentialHold: carriers.credentialHold } : {}),
+    ...(carriers.deliveryHold ? { deliveryHold: carriers.deliveryHold } : {}),
+    ...(carriers.serviceTier ? { serviceTier: carriers.serviceTier } : {}),
   };
   return Object.keys(encoded).length > 0 ? JSON.stringify(encoded) : null;
 }
@@ -1875,6 +1927,10 @@ export function decodeActivityTypedCarriers(raw: string | undefined): PersistedA
   if (toolStuck) carriers.toolStuck = toolStuck;
   const credentialHold = normalizeCredentialHoldActivityDiagnostic(record.credentialHold as Record<string, unknown> | null | undefined);
   if (credentialHold) carriers.credentialHold = credentialHold;
+  const deliveryHold = parseDeliveryHoldActivityDiagnostic(record.deliveryHold);
+  if (deliveryHold) carriers.deliveryHold = deliveryHold;
+  const serviceTier = parseActivityServiceTier(record.serviceTier);
+  if (serviceTier) carriers.serviceTier = serviceTier;
   return Object.keys(carriers).length > 0 ? carriers : undefined;
 }
 
@@ -2136,6 +2192,143 @@ export async function compareAndSetWakeCrashLoopState(
   return result === 1;
 }
 
+// --- Agent delivery holds in Redis (docs/contracts/agent-delivery-hold.md) ---
+
+export const agentDeliveryHoldKey = (agentId: string) => `slock:agent:${agentId}:delivery_hold`;
+/**
+ * A held record lives while its daemon keeps it (each `held` re-writes it);
+ * the TTL only ends one whose `released` was never sent (a Computer that went
+ * away for good). A released record only keeps its version for late writers.
+ */
+export const AGENT_DELIVERY_HOLD_TTL_SEC = 7 * 86_400;
+export const AGENT_DELIVERY_HOLD_RELEASED_TTL_SEC = 86_400;
+
+/** No-Redis fallback: a single replica keeps the holds in-process (still CAS-shaped). */
+export const localAgentDeliveryHoldStore = new InMemoryAgentDeliveryHoldStore();
+
+export async function getAgentDeliveryHold(agentId: string): Promise<AgentDeliveryHoldRecord | null> {
+  if (!isRedisAvailable()) return localAgentDeliveryHoldStore.getAgentDeliveryHold(agentId);
+  const data = await getRedis().hgetall(agentDeliveryHoldKey(agentId));
+  if (data.state === undefined && data.version === undefined) return null;
+  const version = Number(data.version);
+  const hold = decodeAgentDeliveryHold(data.state);
+  if (!Number.isInteger(version) || version <= 0) return null;
+  if (hold === undefined) {
+    console.warn(`[ReplicaRouter] delivery hold for agent ${agentId} is unreadable (version=${String(data.version)}); treating as not held`);
+    return { hold: null, version };
+  }
+  return { hold, version };
+}
+
+export async function compareAndSetAgentDeliveryHold(
+  agentId: string,
+  expectedVersion: number,
+  hold: AgentDeliveryHold | null,
+): Promise<boolean> {
+  if (!isRedisAvailable()) return localAgentDeliveryHoldStore.compareAndSetAgentDeliveryHold(agentId, expectedVersion, hold);
+  const result = await getRedis().eval(
+    CAS_WAKE_CRASH_LOOP_LUA,
+    1,
+    agentDeliveryHoldKey(agentId),
+    String(expectedVersion),
+    encodeAgentDeliveryHold(hold),
+    String(hold ? AGENT_DELIVERY_HOLD_TTL_SEC : AGENT_DELIVERY_HOLD_RELEASED_TTL_SEC),
+  );
+  return result === 1;
+}
+
+// --- Delivery hold episodes for the owner notice (services/deliveryHoldOwnerNotice.ts) ---
+
+export const deliveryHoldEpisodeKeyOf = (agentId: string) => `slock:agent:${agentId}:delivery_hold_episode`;
+export const deliveryHoldEpisodeAgentsKey = (machineId: string) => `slock:machine:${machineId}:delivery_hold_episode_agents`;
+export const deliveryHoldNoticeMarkKey = (machineId: string, key: DeliveryHoldEpisodeKey) => `slock:machine:${machineId}:delivery_hold_notice:${key}`;
+const deliveryHoldRecoveredKey = (machineId: string, key: DeliveryHoldEpisodeKey, noticeAtMs: number) => `slock:machine:${machineId}:delivery_hold_recovered:${key}:${noticeAtMs}`;
+
+/** No-Redis fallback: a single replica keeps the episodes in-process. */
+const localDeliveryHoldEpisodeStore = new InMemoryDeliveryHoldEpisodeStore(currentTimeMs);
+
+const ttlSec = (ttlMs: number) => String(Math.max(1, Math.ceil(ttlMs / 1000)));
+
+async function readVersioned<T>(redisKey: string, decode: (raw: unknown) => T | null | undefined, label: string): Promise<{ value: T | null; version: number } | null> {
+  const data = await getRedis().hgetall(redisKey);
+  if (data.state === undefined && data.version === undefined) return null;
+  const version = Number(data.version);
+  if (!Number.isInteger(version) || version <= 0) return null;
+  const value = decode(data.state);
+  if (value === undefined) console.warn(`[ReplicaRouter] ${label} ${redisKey} is unreadable (version=${String(data.version)}); treating as none`);
+  return { value: value ?? null, version };
+}
+
+/**
+ * CAS_WAKE_CRASH_LOOP_LUA, and on a write that lands with a member (ARGV[4])
+ * also SADD it to KEYS[2] and keep that set ARGV[5] seconds: the episode and
+ * its Computer's agent set change together.
+ */
+const CAS_DELIVERY_HOLD_EPISODE_LUA = `
+local current = redis.call('HGET', KEYS[1], 'version')
+if current == false then current = '0' end
+if current ~= ARGV[1] then return 0 end
+redis.call('HSET', KEYS[1], 'version', tostring(tonumber(current) + 1), 'state', ARGV[2])
+redis.call('EXPIRE', KEYS[1], ARGV[3])
+if ARGV[4] ~= '' then
+  redis.call('SADD', KEYS[2], ARGV[4])
+  redis.call('EXPIRE', KEYS[2], ARGV[5])
+end
+return 1
+`;
+
+async function compareAndSetVersioned(redisKey: string, expectedVersion: number, raw: string, ttlMs: number): Promise<boolean> {
+  return (await getRedis().eval(CAS_WAKE_CRASH_LOOP_LUA, 1, redisKey, String(expectedVersion), raw, ttlSec(ttlMs))) === 1;
+}
+
+export const redisDeliveryHoldEpisodeStore: DeliveryHoldEpisodeStore = {
+  async getEpisode(agentId) {
+    if (!isRedisAvailable()) return localDeliveryHoldEpisodeStore.getEpisode(agentId);
+    return readVersioned(deliveryHoldEpisodeKeyOf(agentId), decodeDeliveryHoldEpisode, "delivery hold episode");
+  },
+  async compareAndSetEpisode(agentId, expectedVersion, episode, ttlMs) {
+    if (!isRedisAvailable()) return localDeliveryHoldEpisodeStore.compareAndSetEpisode(agentId, expectedVersion, episode, ttlMs);
+    // The set lives as long as its longest-kept episode can.
+    const setKey = episode ? deliveryHoldEpisodeAgentsKey(episode.machineId) : deliveryHoldEpisodeKeyOf(agentId);
+    const result = await getRedis().eval(
+      CAS_DELIVERY_HOLD_EPISODE_LUA,
+      2,
+      deliveryHoldEpisodeKeyOf(agentId),
+      setKey,
+      String(expectedVersion),
+      encodeDeliveryHoldEpisode(episode),
+      ttlSec(ttlMs),
+      episode ? agentId : "",
+      ttlSec(DELIVERY_HOLD_EPISODE_ENDED_TTL_MS),
+    );
+    return result === 1;
+  },
+  async listEpisodeAgentIds(machineId) {
+    if (!isRedisAvailable()) return localDeliveryHoldEpisodeStore.listEpisodeAgentIds(machineId);
+    return getRedis().smembers(deliveryHoldEpisodeAgentsKey(machineId));
+  },
+  async forgetEpisodeAgent(machineId, agentId) {
+    if (!isRedisAvailable()) return localDeliveryHoldEpisodeStore.forgetEpisodeAgent(machineId, agentId);
+    await getRedis().srem(deliveryHoldEpisodeAgentsKey(machineId), agentId);
+  },
+  async getNoticeMark(machineId, key) {
+    if (!isRedisAvailable()) return localDeliveryHoldEpisodeStore.getNoticeMark(machineId, key);
+    return readVersioned(deliveryHoldNoticeMarkKey(machineId, key), decodeDeliveryHoldNoticeMark, "delivery hold notice mark");
+  },
+  async compareAndSetNoticeMark(machineId, key, expectedVersion, mark, ttlMs) {
+    if (!isRedisAvailable()) return localDeliveryHoldEpisodeStore.compareAndSetNoticeMark(machineId, key, expectedVersion, mark, ttlMs);
+    return compareAndSetVersioned(deliveryHoldNoticeMarkKey(machineId, key), expectedVersion, encodeDeliveryHoldNoticeMark(mark), ttlMs);
+  },
+  async claimRecovered(machineId, key, noticeAtMs, ttlMs) {
+    if (!isRedisAvailable()) return localDeliveryHoldEpisodeStore.claimRecovered(machineId, key, noticeAtMs, ttlMs);
+    return (await getRedis().set(deliveryHoldRecoveredKey(machineId, key, noticeAtMs), "1", "EX", Number(ttlSec(ttlMs)), "NX")) === "OK";
+  },
+  async releaseRecovered(machineId, key, noticeAtMs) {
+    if (!isRedisAvailable()) return localDeliveryHoldEpisodeStore.releaseRecovered(machineId, key, noticeAtMs);
+    await getRedis().del(deliveryHoldRecoveredKey(machineId, key, noticeAtMs));
+  },
+};
+
 // --- Agent runtime errors in Redis ---
 
 const AGENT_RUNTIME_ERROR_TTL_SEC = 86_400;
@@ -2365,6 +2558,43 @@ export async function getReadyOwedWakeAt(agentId: string): Promise<number | null
   return Number.isSafeInteger(atMs) && atMs > 0 ? atMs : null;
 }
 
+// --- #136: the last released-hold inbox notice per agent ---
+//
+// When a released delivery hold last sent a running agent HELD_OWED_INBOX_NOTICE
+// (epoch ms), shared by every replica, so a hold that flaps (a provider limit
+// coming and going) does not notify again for the same owed messages. Read
+// only by the release's owed check, never by a `ready` (a lost notice must not
+// stop a later ready's wake). Same 24 h TTL as the ready owed-wake mark.
+
+export const holdReleaseNoticeKey = (agentId: string) => `slock:agent:${agentId}:hold_release_notice_at`;
+
+/** No-Redis fallback: a single replica keeps the marks in-process, with the same TTL. */
+const localHoldReleaseNotices = new Map<string, { atMs: number; expiresAtMs: number }>();
+
+export async function setHoldReleaseNoticeAt(agentId: string, atMs: number): Promise<void> {
+  if (!isRedisAvailable()) {
+    localHoldReleaseNotices.set(agentId, { atMs, expiresAtMs: currentTimeMs() + READY_OWED_WAKE_TTL_SEC * 1000 });
+    return;
+  }
+  await getRedis().set(holdReleaseNoticeKey(agentId), String(atMs), "EX", READY_OWED_WAKE_TTL_SEC);
+}
+
+/** Null when there is none (or it expired, or is malformed). Throws when Redis cannot be read. */
+export async function getHoldReleaseNoticeAt(agentId: string): Promise<number | null> {
+  if (!isRedisAvailable()) {
+    const local = localHoldReleaseNotices.get(agentId);
+    if (!local) return null;
+    if (local.expiresAtMs <= currentTimeMs()) {
+      localHoldReleaseNotices.delete(agentId);
+      return null;
+    }
+    return local.atMs;
+  }
+  const raw = await getRedis().get(holdReleaseNoticeKey(agentId));
+  const atMs = raw === null ? Number.NaN : Number(raw);
+  return Number.isSafeInteger(atMs) && atMs > 0 ? atMs : null;
+}
+
 // --- Reconciler step 15: at most one disk-sign-in lift per Computer and runtime ---
 //
 // A daemon's `machine:runtime_credentials:changed` lifts sign-in pauses, and
@@ -2589,6 +2819,8 @@ export interface MachineMeta {
   daemonVersion?: string | null;
   /** JSON-encoded Record<runtimeId, version>; Redis hash values are strings. */
   runtimeVersions?: string | null;
+  /** #proj-runtime:#94: JSON-encoded Record<runtimeId, ReportedRuntimeHostCapabilities>; absent on older Computers. */
+  runtimeCapabilities?: string | null;
   hostname?: string | null;
   os?: string | null;
   migrationTransportProvisioned?: string | null;
@@ -2618,6 +2850,12 @@ export interface MachineMeta {
   installerRepairHint?: string | null;
   /** JSON of `ready.upgradeScope` (a refusal of the web upgrade's scope); null when allowed or unknown. */
   upgradeScope?: string | null;
+  /**
+   * Reconciler step 13: JSON of the Computer's latest `computer:upgrade:draining`
+   * on its live connection (ComputerUpgradeDrainProgress); null on a connection
+   * with none. The machine list on another replica reads it.
+   */
+  upgradeDrain?: string | null;
 }
 
 // 1h TTL: long enough that brief Redis hiccups don't drop live metadata,

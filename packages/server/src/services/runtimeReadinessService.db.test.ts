@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { parseRuntimeReadinessReport, type ReadinessFact } from "@botiverse/raft-shared";
 import { agents, computerOutageOccurrences, computerReadinessReports, computers, computerUpgradeRequests, machines } from "../db/schema";
 import { eq, sql } from "drizzle-orm";
-import { loadComputerReadinessInputs, loadReadinessAgentsByMachine, loadRuntimeReadinessFacts, releaseReadinessNotices, serverFactsForComputer, storeRuntimeReadinessReport } from "./runtimeReadinessService";
+import { agentReadinessForViewer, loadComputerReadinessInputs, loadReadinessAgentsByMachine, loadRuntimeReadinessFacts, releaseReadinessNotices, serverFactsForComputer, storeRuntimeReadinessReport, type ComputerReadinessInputs } from "./runtimeReadinessService";
+import { recordAgentConfigChange } from "./agentConfigChangeEvents";
 
 const verify: ReadinessFact = { resource: { kind: "login", key: "shared:claude" }, code: "verification_required", behaviour: "blocked", since: 5_000 };
 
@@ -121,4 +122,87 @@ test("#68: the needs-attention agents leave out another person's personal assist
   const ids = async (userId: string) => ((await loadReadinessAgentsByMachine([machine!.id], { userId }, db)).get(machine!.id) ?? []).map((agent) => agent.id).sort();
   assert.deepEqual(await ids(member.id), [plain!.id], "a member does not find the owner's assistant");
   assert.deepEqual(await ids(owner.id), [plain!.id, assistant!.id].sort(), "its owner does");
+});
+
+test("#proj-runtime:#121: live session advisory flips to blocked when session stops even after status write bumps agents.updatedAt, while a real model change clears stale catalog", async ({ db, seed }) => {
+  const owner = await seed.human();
+  const server = await seed.server({ owner });
+  const [machine] = await db.insert(machines).values({ serverId: server.id, userId: owner.id, name: "agy-box", apiKeyHash: "hash", runtimes: ["antigravity"] }).returning({ id: machines.id });
+  const t0 = new Date("2026-11-26T10:00:00Z");
+  const t1Catalog = new Date("2026-11-26T11:00:00Z");
+  const t2StatusStop = new Date("2026-11-26T12:00:00Z");
+  const t3ModelChange = new Date("2026-11-26T13:00:00Z");
+
+  const [agent] = await db.insert(agents).values({
+    serverId: server.id,
+    name: "muse",
+    machineId: machine!.id,
+    runtime: "antigravity",
+    model: "gemini-4-neon",
+    status: "active",
+    creatorType: "user",
+    creatorId: owner.id,
+    createdAt: t0,
+    updatedAt: t0,
+  }).returning({ id: agents.id });
+  await recordAgentConfigChange(db, {
+    serverId: server.id,
+    agentId: agent!.id,
+    source: "agent_create",
+    before: null,
+    after: { runtime: "antigravity", model: "gemini-4-neon", reasoningEffort: null },
+    changedAt: t0,
+  });
+
+  const computerInputs: ComputerReadinessInputs = {
+    server: {
+      online: true,
+      lastSeenAtMs: t2StatusStop.getTime(),
+      outage: null,
+      upgrade: null,
+      managed: true,
+      versionHeld: false,
+      managedByDesktop: false,
+      confirmedRuntimes: ["antigravity"],
+      modelCatalog: {
+        runtimes: {
+          antigravity: {
+            models: [{ id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen" }],
+            updatedAt: t1Catalog.toISOString(),
+          },
+        },
+      },
+    },
+    ownerUserIds: [owner.id],
+    ownerName: "Owner",
+    daemonFacts: [],
+  };
+  const viewer = { userId: owner.id, isServerAdmin: true };
+
+  // 1. Live session -> advisory.
+  const loadedWarm = (await loadReadinessAgentsByMachine([machine!.id], { userId: owner.id }, db)).get(machine!.id)![0]!;
+  const warm = agentReadinessForViewer(loadedWarm, computerInputs, viewer, t2StatusStop.getTime(), "Owner", { hasLiveSession: true });
+  assert.equal(warm.state, "advisory");
+  assert.equal(warm.primary?.code, "model_unavailable");
+
+  // 2. Session stops and status write bumps agents.updatedAt past catalog.updatedAt (no new catalog report).
+  await db.update(agents).set({ status: "inactive", updatedAt: t2StatusStop }).where(eq(agents.id, agent!.id));
+  const loadedStopped = (await loadReadinessAgentsByMachine([machine!.id], { userId: owner.id }, db)).get(machine!.id)![0]!;
+  const stopped = agentReadinessForViewer(loadedStopped, computerInputs, viewer, t2StatusStop.getTime(), "Owner", { hasLiveSession: false });
+  assert.equal(stopped.state, "blocked", "status write bumping agents.updatedAt must not erase model_unavailable when session stops");
+  assert.equal(stopped.primary?.code, "model_unavailable");
+
+  // 3. A real model change advances modelSetAt past the catalog timestamp -> stale catalog does not block.
+  await db.update(agents).set({ model: "gemini-4-future", updatedAt: t3ModelChange }).where(eq(agents.id, agent!.id));
+  await recordAgentConfigChange(db, {
+    serverId: server.id,
+    agentId: agent!.id,
+    source: "agent_update",
+    before: { runtime: "antigravity", model: "gemini-4-neon", reasoningEffort: null },
+    after: { runtime: "antigravity", model: "gemini-4-future", reasoningEffort: null },
+    changedAt: t3ModelChange,
+  });
+  const loadedUpdated = (await loadReadinessAgentsByMachine([machine!.id], { userId: owner.id }, db)).get(machine!.id)![0]!;
+  const updated = agentReadinessForViewer(loadedUpdated, computerInputs, viewer, t3ModelChange.getTime(), "Owner", { hasLiveSession: false });
+  assert.equal(updated.state, "ready", "a newer config change outdates the older catalog report");
 });

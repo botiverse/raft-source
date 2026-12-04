@@ -8,7 +8,7 @@ import type { RuntimeSessionRotationHold } from "./types";
 // runtime session (pi.ts) decides when, disposes the old AgentSession and
 // resumes; this module holds what does not need the live session.
 
-/** Local off switch; it cannot turn rotation on without the server flag. */
+/** Local off switch (`RAFT_PI_SESSION_ROTATION=0` / `false` / `off`). */
 export const PI_SESSION_ROTATION_ENV = "RAFT_PI_SESSION_ROTATION";
 /** Session file size a rotation needs, in bytes. */
 export const PI_SESSION_ROTATION_MIN_BYTES_ENV = "RAFT_PI_SESSION_ROTATION_MIN_BYTES";
@@ -20,12 +20,12 @@ export interface PiSessionRotationConfig {
 }
 
 /**
- * Rotation runs only when the server turned `pi_session_rotation` on for the
- * agent's server (`AgentConfig.piSessionRotation`). The agent's `env_vars`
- * win over the daemon's process env, as for wake recycle.
+ * Rotation is on by default (the `pi_session_rotation` server flag was retired
+ * on 2026-11-25 and `AgentConfig.piSessionRotation` is no longer read here).
+ * The agent's `env_vars` win over the daemon's process env, as for wake
+ * recycle, and `RAFT_PI_SESSION_ROTATION=0` stays a local off switch.
  */
 export function resolvePiSessionRotationConfig(
-  serverEnabled: boolean | null | undefined,
   agentEnvVars: Record<string, string> | null | undefined,
   processEnv: NodeJS.ProcessEnv = process.env,
 ): PiSessionRotationConfig {
@@ -33,7 +33,7 @@ export function resolvePiSessionRotationConfig(
   const off = /^\s*(0|false|off)\s*$/i.test(pick(PI_SESSION_ROTATION_ENV) ?? "");
   const minBytes = Number.parseInt(pick(PI_SESSION_ROTATION_MIN_BYTES_ENV)?.trim() ?? "", 10);
   return {
-    enabled: serverEnabled === true && !off,
+    enabled: !off,
     minBytes: Number.isSafeInteger(minBytes) && minBytes > 0 ? minBytes : DEFAULT_PI_SESSION_ROTATION_MIN_BYTES,
   };
 }

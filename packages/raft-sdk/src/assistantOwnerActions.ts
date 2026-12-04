@@ -1,4 +1,5 @@
 import { fetchWithoutRedirect } from "@botiverse/raft-shared/src/fetchWithoutRedirect";
+import { showableRefusalSentence } from "@botiverse/raft-shared/src/refusal";
 import type { AgentApiClient } from "@botiverse/raft-shared/src/agentApiClient";
 import type { AgentApiAssistantOwnerAction } from "@botiverse/raft-shared/src/agentApiContract";
 
@@ -121,8 +122,14 @@ export function createRaftAssistantOwnerActions(deps: Deps): RaftAssistantOwnerA
     const notFound = isDm ? `No DM with ${trimmed.slice(3)} that ${owner} can see.` : `No channel named ${trimmed} that ${owner} can see.`;
     const result = await deps.api.request("assistantOwnerResolve", { query: { name: trimmed } });
     if (!result.ok) {
+      // refusal-ok: a 404 is the honest "your owner can't see it"; the words name what was looked up, as for a found name of the other kind.
       if (result.status === 404) return { error: fail("NOT_FOUND", notFound, { status: 404 }) };
-      if (result.status === 409) return { error: fail("INVALID_ARGS", `${trimmed} names both a person and an agent. Add ~human or ~agent.`, { status: 409 }) };
+      // refusal-ok: a 409 is this route's one ambiguity answer; its sentence is the Server's (an older Server's fallback otherwise).
+      if (result.status === 409) {
+        const body = result.error.kind === "http" ? result.error.response : undefined;
+        const said = showableRefusalSentence(body && typeof body === "object" ? (body as { error?: unknown }).error : undefined);
+        return { error: fail("INVALID_ARGS", said ? `${trimmed}: ${said}` : `${trimmed} names both a person and an agent. Add ~human or ~agent.`, { status: 409 }) };
+      }
       return { error: fail(result.error.kind === "transport" ? "TRANSPORT_ERROR" : "HTTP_ERROR", `Couldn't look up ${trimmed}: ${result.error.message}`, { status: result.status }) };
     }
     const data = result.data as { id: string; type: string };
@@ -137,6 +144,7 @@ export function createRaftAssistantOwnerActions(deps: Deps): RaftAssistantOwnerA
     const notFound = `No agent named ${trimmed} that ${owner} can see.`;
     const result = await deps.api.request("assistantOwnerResolve", { query: { name: trimmed.includes("~") ? trimmed : `${trimmed}~agent` } });
     if (!result.ok) {
+      // refusal-ok: a 404 is the honest "your owner can't see it"; the words name what was looked up.
       if (result.status === 404) return { error: fail("NOT_FOUND", notFound, { status: 404 }) };
       return { error: fail(result.error.kind === "transport" ? "TRANSPORT_ERROR" : "HTTP_ERROR", `Couldn't look up ${trimmed}: ${result.error.message}`, { status: result.status }) };
     }

@@ -8,6 +8,7 @@ import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
 import { CliError, type CliErrorCode } from "../../core/errors";
 import { writeText, adoptCliReplyText } from "../../core/renderer";
+import { withOfflineRecovery } from "./offlineRecovery";
 import { formatManualIndexCommand, requireKnowledgeContexts } from "./context";
 
 export interface KnowledgeSearchOptions {
@@ -32,12 +33,11 @@ export function formatKnowledgeSearchResults(results: KnowledgeSearchResultForFo
   return formatAgentKnowledgeSearchResults(results);
 }
 
-function toKnowledgeSearchErrorCode(errorCode: string | null | undefined, status: number): CliErrorCode {
+function toKnowledgeSearchErrorCode(errorCode: string | null | undefined): CliErrorCode {
   switch (errorCode) {
     case "INVALID_JSON_RESPONSE":
     case "SCOPE_DENIED":
     case "knowledge_agent_missing":
-    case "knowledge_internal_error":
     case "knowledge_intent_invalid":
     case "knowledge_language_unsupported":
     case "knowledge_not_found":
@@ -50,7 +50,8 @@ function toKnowledgeSearchErrorCode(errorCode: string | null | undefined, status
     case "unsupported_capability":
       return errorCode;
     default:
-      return status >= 500 ? "SERVER_5XX" : "KNOWLEDGE_SEARCH_FAILED";
+      // A 5xx never gets here: withOfflineRecovery answers it with the recovery page.
+      return "KNOWLEDGE_SEARCH_FAILED";
   }
 }
 
@@ -85,25 +86,26 @@ export const knowledgeSearchCommand = defineCommand(
     ],
     helpAfter:
       "\nExamples:\n"
-      + "  raft manual search \"preview before merge\" --scope recipes --intent \"Safely preview a change before merge\" --reason \"Need the recommended preview workflow now\"\n"
-      + "  raft manual get recipes/technique/preview-env --intent \"Safely preview a change before merge\" --reason \"Need exact preview setup steps now\"\n",
+      + "  raft manual search \"verify my own results\" --scope recipes --intent \"Check my own change before asking for review\" --reason \"Need ways to verify the result myself\"\n"
+      + "  raft manual get recipes/work/see-your-own-results --intent \"Check my own change before asking for review\" --reason \"Need ways to verify the result myself\"\n",
   },
   async (ctx, keywords: string, opts: KnowledgeSearchOptions) => {
     const { intent, reason } = requireKnowledgeContexts(opts.intent, opts.reason);
     const agentContext = ctx.loadAgentContext();
     const client = ctx.createApiClient(agentContext);
-    const res = await createAgentApiSurfaceClient(client).knowledge.search({
+    const res = await withOfflineRecovery(ctx, `Manual search results for "${keywords}"`, () => createAgentApiSurfaceClient(client).knowledge.search({
       query: keywords,
       scope: opts.scope,
       intent,
       reason,
       turn_id: opts.turnId,
       trace_id: opts.traceId,
-    });
+    }));
     if (!res.ok) {
       throw new CliError({
-        code: toKnowledgeSearchErrorCode(res.errorCode, res.status),
+        code: toKnowledgeSearchErrorCode(res.errorCode),
         message: res.error ?? `HTTP ${res.status}`,
+        // refusal-ok: the Server's step first; the code picks a step only for an older Server that sent none.
         suggestedNextAction: res.suggestedNextAction ??
           (res.errorCode === "knowledge_not_found"
             ? `Retry with different keywords, keeping your --intent/--reason. To browse all topics, run:\n${formatManualIndexCommand()}`

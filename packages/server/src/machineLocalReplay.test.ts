@@ -4,6 +4,7 @@ import type { Request, Response } from "express";
 
 import {
   buildReplayHeaders,
+  copyReplayResponseHeaders,
   buildReplayTargetUrl,
   handleMachineLocalProbeRouting,
   handleMachineLocalRouting,
@@ -139,6 +140,22 @@ test("replica replay preserves an inbound traceparent when no active server span
 
   const headers = buildReplayHeaders(req, "machine-1", undefined);
   assert.equal(headers.get("traceparent"), originalTraceparent);
+});
+
+test("replica replay asks the owner for an uncompressed answer and drops an encoding the decoded body no longer has", () => {
+  const req = {
+    method: "GET",
+    originalUrl: "/api/agents/agent-1/skills",
+    url: "/api/agents/agent-1/skills",
+    headers: { "accept-encoding": "gzip, br" },
+  } as unknown as Request;
+  assert.equal(buildReplayHeaders(req, "machine-1", undefined).get("accept-encoding"), "identity");
+
+  const set = new Map<string, string>();
+  const res = { setHeader: (name: string, value: string) => set.set(name.toLowerCase(), value) } as unknown as Parameters<typeof copyReplayResponseHeaders>[1];
+  copyReplayResponseHeaders(new Response("{}", { headers: { "content-type": "application/json", "content-encoding": "gzip", vary: "Accept-Encoding" } }), res);
+  assert.equal(set.get("content-type"), "application/json");
+  assert.equal(set.has("content-encoding"), false);
 });
 
 function makeRoutingRequest(method = "GET"): Request {

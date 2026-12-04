@@ -1,5 +1,4 @@
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { eq } from "drizzle-orm";
 
@@ -20,10 +19,6 @@ import {
   type ReminderArmWatchdogClock,
 } from "./reminderArmWatchdog";
 
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 const FIXED_NOW = new Date("2026-04-20T12:00:00.000Z");
 const FIXED_CLOCK: TimeProvider = { now: () => FIXED_NOW };

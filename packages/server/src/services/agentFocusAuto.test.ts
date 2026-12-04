@@ -7,15 +7,17 @@
  */
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { AGENT_FOCUS_FEATURE_FLAG_KEY, asChannelId, type AgentMessage } from "@botiverse/raft-shared";
+import { AGENT_FOCUS_FEATURE_FLAG_KEY, asChannelId, BasicTracer, MemoryTraceSink, type AgentMessage } from "@botiverse/raft-shared";
+import { setDefaultTraceTracer } from "../tracing/semanticTrace";
 import { eq } from "drizzle-orm";
 import { getDb } from "../db/index";
-import { agentFocusTargets, agents, featureFlagRules } from "../db/schema";
+import { agentFocusTargets, agents, channels, featureFlagRules } from "../db/schema";
 import { dbTest } from "../test/integration/dbTest";
+import { seedJointChannel } from "../test/integration/jointFixture";
 import type { createSeed } from "../test/integration/seed";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 import {
   AUTO_FOCUS_RETRY_INTERVAL_MS,
+  AUTO_FOCUS_UNKNOWN_RETRY_MS,
   __clearAutoFocusTriesForTests,
   autoFocusOwnTask,
   deliveryFocusTrigger,
@@ -23,9 +25,10 @@ import {
   setAgentFocusCapabilityReader,
 } from "./agentFocusAuto";
 import { __clearFocusSetCacheForTests, stampFocus, withoutFocusTags } from "./agentFocusDelivery";
-import { focus, unfocus } from "./agentFocusService";
+import { AUTO_FOCUS_KEEP_RECENT_MS, focus, unfocus } from "./agentFocusService";
 import { createAgent } from "./agentService";
-import { acceptJointChannelInvite, addAgent, addHuman, createChannel, createJointChannel, findOrCreateDM, getOrCreateThreadForChannel } from "./channelService";
+import { acceptJointChannelInvite, addAgent, addHuman, createChannel, createJointChannel, findOrCreateDM, getJointThreadProjectionByLocalThread, getOrCreateThreadForChannel, resolveChannelByName } from "./channelService";
+import { renderRelatedTargets } from "./agentInboxItems";
 import { __setFlagReadCacheTtlForTests } from "./featureFlagReadCache";
 import { registerMachine } from "./machineService";
 import { createMessage } from "./messageService";
@@ -90,7 +93,7 @@ async function fixture(seed: ReturnType<typeof createSeed>, opts: { flag: boolea
     const row = await getOrCreateThreadForChannel(inChannel.id, root.id, owner.id, "user");
     return { id: row.id, rootId: root.id, target: `#${inChannel.name}:${root.id.slice(0, 8)}` };
   };
-  const deliver = (item: AgentMessage, machineCapable: () => boolean | Promise<boolean> = () => true) =>
+  const deliver = (item: AgentMessage, machineCapable: () => boolean | null | Promise<boolean | null> = () => true) =>
     focusOnDelivery({ agentId: agent.id, serverId: server.id, message: item, machineCapable });
   /** Every row, entries and remembered unfocuses alike. */
   const rows = () => getDb().select().from(agentFocusTargets).where(eq(agentFocusTargets.agentId, agent.id));
@@ -197,21 +200,49 @@ dbTest("a DM from a person focuses it; a system or app message in a DM does not,
   assert.deepEqual((await stored()).map((row) => [row.channelId, row.source]), [[dm.id, "auto"]]);
 });
 
-dbTest("the limit and its order hold: an auto entry is let go first, a manual one never by an auto-focus, and a manual entry stays manual", async ({ seed }) => {
+dbTest("the limit and its order hold: an auto entry is let go first, a manual one not by an auto-focus while used in the last 2 hours, and a manual entry stays manual", async ({ seed }) => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-11-20T09:00:00.000Z"));
   const { owner, server, agent, thread, deliver, sources } = await fixture(seed, { flag: true });
   const [a, b, c, d] = [await thread(), await thread(), await thread(), await thread()];
   const dm = await findOrCreateDM(server.id, owner.id, agent.id);
   assert.ok(dm);
-  await focus(agent.id, asChannelId(a.id), "manual", { now: new Date(Date.now() - 60_000) });
-  await focus(agent.id, asChannelId(b.id), "auto", { now: new Date(Date.now() - 50_000) });
-  await focus(agent.id, asChannelId(c.id), "manual", { now: new Date(Date.now() - 40_000) });
+  // Idle longer than AUTO_FOCUS_KEEP_RECENT_MS, so the auto entry may be let go (a manual one not before 2 hours).
+  await focus(agent.id, asChannelId(a.id), "manual", { now: new Date(Date.now() - 10 * 60_000) });
+  await focus(agent.id, asChannelId(b.id), "auto", { now: new Date(Date.now() - 9 * 60_000) });
+  await focus(agent.id, asChannelId(c.id), "manual", { now: new Date(Date.now() - 8 * 60_000) });
 
   // `a` is the least recently active, but manual: the auto entry goes, and the agent is told which.
-  const fourth = await deliver(message(d.id, "thread", { mentioned: true }));
+  const sink = new MemoryTraceSink();
+  setDefaultTraceTracer(new BasicTracer({ sink }));
+  // A trace identity key, so the hashes are present and checked (traceIdentity.ts).
+  const originalJwtSecret = process.env.JWT_SECRET;
+  process.env.JWT_SECRET = "trace-identity-test-secret";
+  let fourth;
+  try {
+    fourth = await deliver(message(d.id, "thread", { mentioned: true }));
+  } finally {
+    setDefaultTraceTracer(null);
+    if (originalJwtSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = originalJwtSecret;
+  }
   assert.deepEqual(fourth.focus_change, { reason: "mentioned", focused: [d.target], unfocused: [b.target] });
+  // Each conversation let go is one event, keyed hashes and durations only.
+  const evictions = sink.getAllLogEvents().filter((event) => event.name === "server.agent.focus_evicted");
+  assert.equal(evictions.length, 1);
+  const attrs = evictions[0]!.attrs as Record<string, unknown>;
+  assert.equal(attrs.evicted_source, "auto");
+  assert.ok(Number(attrs.idle_ms) >= 9 * 60_000, "b was last active 9 minutes ago");
+  assert.ok(Number(attrs.focused_ms) >= 9 * 60_000);
+  assert.match(String(attrs.agent_id_hash), /^[0-9a-f]{16}$/);
+  assert.match(String(attrs.conversation_id_hash), /^[0-9a-f]{16}$/);
+  assert.match(String(attrs.for_conversation_id_hash), /^[0-9a-f]{16}$/);
+  assert.notEqual(attrs.conversation_id_hash, attrs.for_conversation_id_hash);
+  assert.equal(JSON.stringify(attrs).includes(b.id), false, "no raw conversation id");
   assert.deepEqual(await sources(), { [a.id]: "manual", [c.id]: "manual", [d.id]: "auto" });
 
-  // The next one takes the place of the only auto entry left, not of a manual one.
+  // The next one, once `d` is idle long enough, takes the place of the only auto entry left, not of a manual one.
+  vi.setSystemTime(Date.now() + AUTO_FOCUS_KEEP_RECENT_MS);
   const fifth = await deliver(message(dm.id, "dm"));
   assert.deepEqual(fifth.focus_change, { reason: "dm", focused: [`dm:@${owner.name}`], unfocused: [d.target] });
   assert.deepEqual(await sources(), { [a.id]: "manual", [c.id]: "manual", [dm.id]: "auto" });
@@ -270,7 +301,8 @@ dbTest("flag off, or a Computer without the capability: nothing is written, and 
   const tagOnly = await withQueries(() => stampFocus({ agentId: on.agent.id, serverId: on.server.id, messages: [input], machineCapable: () => false }));
   __clearFocusSetCacheForTests();
   const incapable = await withQueries(() => on.deliver(input, () => false));
-  assert.equal(incapable.result, input);
+  // Decided (known not capable): a replica it is handed on to does not read the capability again.
+  assert.deepEqual(incapable.result, { ...input, focus_decided: true });
   assert.deepEqual(incapable.sql, tagOnly.sql, "not capable: exactly the tag's reads");
   assert.deepEqual(await on.rows(), []);
 
@@ -362,8 +394,8 @@ dbTest("four busy conversations do not take each other's place inside the interv
     await mention(one);
     vi.setSystemTime(Date.now() + 1_000);
   }
-  // Long after those tries: `d` takes the place of `a`, the least recently active.
-  vi.setSystemTime(Date.now() + 2 * AUTO_FOCUS_RETRY_INTERVAL_MS);
+  // Long after those tries, and once they are idle long enough to be let go: `d` takes the place of `a`, the least recently active.
+  vi.setSystemTime(Date.now() + AUTO_FOCUS_KEEP_RECENT_MS + AUTO_FOCUS_RETRY_INTERVAL_MS);
   assert.deepEqual((await mention(d)).focus_change, { reason: "mentioned", focused: [d.target], unfocused: [a.target] });
   const ids = async () => (await stored()).map((row) => row.channelId).sort();
   const settled = [b.id, c.id, d.id].sort();
@@ -475,7 +507,6 @@ dbTest("a carried focus_change is kept only with the tag, focuses nothing again,
 
 dbTest("the assignment line that hands an agent a task focuses the task's conversation and its source thread, in one focus_change", async ({ seed }) => {
   const { owner, server, channel, agent, thread, deliver, stored } = await fixture(seed, { flag: true });
-  await enableTaskV2ConversationsForServer(server.id);
   const { io, orchestrator, delivered } = sinks();
   const localChannel = { id: channel.id, serverId: server.id, deletedAt: null };
   const source = await thread();
@@ -522,7 +553,6 @@ dbTest("the assignment line that hands an agent a task focuses the task's conver
 
 dbTest("an agent that takes a task itself gets it focused silently, after the write, and only with the flag and the capability", async ({ seed }) => {
   const { owner, server, channel, agent, thread, deliver, stored } = await fixture(seed, { flag: true });
-  await enableTaskV2ConversationsForServer(server.id);
   const { io, orchestrator, delivered } = sinks();
   const localChannel = { id: channel.id, serverId: server.id, deletedAt: null };
   const source = await thread();
@@ -580,7 +610,6 @@ dbTest("in a joint channel the assignee's own server's copy of the task conversa
   const peer = await seed.server({ owner: peerOwner });
   for (const server of [host, peer]) {
     await getDb().insert(featureFlagRules).values({ flagKey: AGENT_FOCUS_FEATURE_FLAG_KEY, stage: "server", priority: 0, decision: "allow", values: [server.id] });
-    await enableTaskV2ConversationsForServer(server.id);
   }
   const made = await createJointChannel({
     hostServerId: host.id, createdByUserId: hostOwner.id, name: `auto-joint-${randomUUID().slice(0, 6)}`, targetServerSlug: peer.slug, invitedPeople: [`@${peerOwner.name}`], userIds: [],
@@ -615,4 +644,190 @@ dbTest("in a joint channel the assignee's own server's copy of the task conversa
   assert.match(out.focus_change!.focused[0]!, new RegExp(`:#${task.taskNumber}$`));
   const rows = await getDb().select().from(agentFocusTargets).where(eq(agentFocusTargets.agentId, peerAgent.id));
   assert.deepEqual(rows.map((row) => [row.channelId, row.source]), [[peerLocal, "auto"]]);
+});
+
+dbTest("a trigger that focuses nothing records the step that stopped it; a refresh records nothing", async ({ seed }) => {
+  const { agent, thread, deliver } = await fixture(seed, { flag: true });
+  const [incapable, gone, focusedAlready] = [await thread(), await thread(), await thread()];
+  await focus(agent.id, asChannelId(gone.id), "auto");
+  await unfocus(agent.id, asChannelId(gone.id));
+  await focus(agent.id, asChannelId(focusedAlready.id), "auto");
+  __clearFocusSetCacheForTests();
+
+  const sink = new MemoryTraceSink();
+  setDefaultTraceTracer(new BasicTracer({ sink }));
+  const originalJwtSecret = process.env.JWT_SECRET;
+  process.env.JWT_SECRET = "trace-identity-test-secret";
+  try {
+    await deliver(message(incapable.id, "thread", { mentioned: true }), () => null);
+    await deliver(message(gone.id, "thread", { mentioned: true }));
+    await deliver(message(focusedAlready.id, "thread", { mentioned: true }));
+  } finally {
+    setDefaultTraceTracer(null);
+    if (originalJwtSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = originalJwtSecret;
+  }
+  // A Computer with no fresh connection record (it was reconnecting) is tried again after 5 s, not a minute.
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const tooSoon = await deliver(message(incapable.id, "thread", { mentioned: true }));
+  assert.equal(tooSoon.focus_change, undefined, "inside 5 s: not tried");
+  vi.setSystemTime(Date.now() + AUTO_FOCUS_UNKNOWN_RETRY_MS);
+  const again = await deliver(message(incapable.id, "thread", { mentioned: true }));
+  assert.deepEqual(again.focus_change, { reason: "mentioned", focused: [incapable.target], unfocused: [] });
+  const skips = sink.getAllLogEvents().filter((event) => event.name === "server.agent.focus_skipped");
+  assert.deepEqual(skips.map((event) => (event.attrs as Record<string, unknown>).reason), ["computer_unknown", "unfocused_by_agent"]);
+  for (const event of skips) {
+    const attrs = event.attrs as Record<string, unknown>;
+    assert.match(String(attrs.agent_id_hash), /^[0-9a-f]{16}$/);
+    assert.match(String(attrs.conversation_id_hash), /^[0-9a-f]{16}$/);
+    assert.equal(JSON.stringify(attrs).includes(agent.id), false, "no raw agent id");
+  }
+});
+
+dbTest("a busy conversation is not pushed out for another and pulled back minutes later: inside 5 minutes nothing is let go (#wg-ax:#41)", async ({ seed }) => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-11-20T09:00:00.000Z"));
+  const { thread, deliver, stored } = await fixture(seed, { flag: true });
+  const [a, b, c, d] = [await thread(), await thread(), await thread(), await thread()];
+  const mention = (one: { id: string }) => deliver(message(one.id, "thread", { mentioned: true }));
+  for (const one of [a, b, c]) await mention(one);
+  vi.setSystemTime(Date.now() + 2 * 60_000);
+  const sink = new MemoryTraceSink();
+  setDefaultTraceTracer(new BasicTracer({ sink }));
+  let out;
+  try {
+    out = await mention(d);
+  } finally {
+    setDefaultTraceTracer(null);
+  }
+  const skips = sink.getAllLogEvents().filter((event) => event.name === "server.agent.focus_skipped");
+  assert.deepEqual(skips.map((event) => (event.attrs as Record<string, unknown>).reason), ["full_of_recent"]);
+  assert.equal(out.focused, undefined, "delivered as usual, untagged");
+  assert.equal(out.focus_change, undefined);
+  assert.deepEqual((await stored()).map((row) => row.channelId).sort(), [a.id, b.id, c.id].sort());
+});
+
+dbTest("a message someone wrote in a focused conversation keeps it active: quiet means no new messages, not only no mention (#wg-ax:#41)", async ({ seed }) => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-11-20T09:00:00.000Z"));
+  const { thread, deliver, stored } = await fixture(seed, { flag: true });
+  const [a, b, c, d] = [await thread(), await thread(), await thread(), await thread()];
+  for (const one of [a, b, c]) {
+    await deliver(message(one.id, "thread", { mentioned: true }));
+    vi.setSystemTime(Date.now() + 1_000);
+  }
+  vi.setSystemTime(Date.now() + AUTO_FOCUS_KEEP_RECENT_MS);
+  // A plain message in `a` (no mention): delivered in full, and `a` counts as active again.
+  assert.equal((await deliver(message(a.id, "thread"))).focused, true);
+  // The refresh runs beside the delivery: give it a moment to land.
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  vi.setSystemTime(Date.now() + AUTO_FOCUS_RETRY_INTERVAL_MS);
+  const out = await deliver(message(d.id, "thread", { mentioned: true }));
+  assert.deepEqual(out.focus_change, { reason: "mentioned", focused: [d.target], unfocused: [b.target] }, "b, not a, is the least recently active");
+  assert.deepEqual((await stored()).map((row) => row.channelId).sort(), [a.id, c.id, d.id].sort());
+});
+
+/** A joint channel between two servers, a thread in it made on the host's side, and an agent on the peer's side. */
+async function jointThreadFixture(seed: ReturnType<typeof createSeed>) {
+  __clearFocusSetCacheForTests();
+  __clearAutoFocusTriesForTests();
+  const [hostOwner, peerOwner] = [await seed.human(), await seed.human()];
+  const host = await seed.server({ owner: hostOwner });
+  const peer = await seed.server({ owner: peerOwner });
+  await getDb().insert(featureFlagRules).values({ flagKey: AGENT_FOCUS_FEATURE_FLAG_KEY, stage: "server", priority: 0, decision: "allow", values: [peer.id] });
+  const name = `auto-jt-${randomUUID().slice(0, 6)}`;
+  const joint = await seedJointChannel({ name, serverIds: [host.id, peer.id], createdByUserId: hostOwner.id });
+  const [hostSide, peerSide] = joint.projections as [typeof joint.projections[0], typeof joint.projections[0]];
+  // Each server's copy under its own name, so an address says whose copy it names.
+  const peerName = `${name}-peer`;
+  await getDb().update(channels).set({ name: peerName }).where(eq(channels.id, peerSide.id));
+  await addHuman(hostSide.id, hostOwner.id);
+  await addHuman(peerSide.id, peerOwner.id);
+  const agent = await createAgent(peer.id, `auto-jt-bot-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
+  await addAgent(peerSide.id, agent.id);
+  const outsider = await createAgent(peer.id, `auto-jt-out-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
+  const root = await createMessage(joint.canonical.id, "user", hostOwner.id, "a joint root");
+  const hostThread = await getOrCreateThreadForChannel(hostSide.id, root.id, hostOwner.id, "user");
+  const peerThread = await getOrCreateThreadForChannel(peerSide.id, root.id, peerOwner.id, "user");
+  return { host, peer, agent, outsider, root, hostThread, peerThread, name, peerName };
+}
+
+dbTest("a joint thread's local copy (no parent ids on its row) is addressed as the agent's own server's copy, the address message read takes (#wg-ax:#72)", async ({ seed }) => {
+  const { peer, host, agent, outsider, root, hostThread, peerThread, name, peerName } = await jointThreadFixture(seed);
+  const [row] = await getDb().select({ parentChannelId: channels.parentChannelId, parentMessageId: channels.parentMessageId }).from(channels).where(eq(channels.id, peerThread.id));
+  assert.deepEqual(row, { parentChannelId: null, parentMessageId: null }, "the shape production skipped with no_address");
+  assert.ok(await getJointThreadProjectionByLocalThread(peerThread.id, peer.id));
+  assert.notEqual(hostThread.id, peerThread.id);
+
+  const expected = `#${peerName}:${root.id.slice(0, 8)}`;
+  const refs = await renderRelatedTargets(peer.id, agent.id, [peerThread.id, hostThread.id]);
+  assert.equal(refs.get(peerThread.id), expected);
+  // The host's copy (the one a send may have come through) is never the address: it renders nothing for the peer's agent.
+  assert.equal(refs.get(hostThread.id), undefined);
+  assert.equal([...refs.values()].includes(`#${name}:${root.id.slice(0, 8)}`), false);
+  // The address is one the agent can pass back: it resolves to its own server's copy.
+  assert.equal((await resolveChannelByName(peer.id, agent.id, expected))?.channelId, peerThread.id);
+  // Not widened: an agent of the same server that is not in the joint channel gets no address, nor one on the host's server.
+  assert.equal((await renderRelatedTargets(peer.id, outsider.id, [peerThread.id, hostThread.id])).size, 0);
+  assert.equal((await renderRelatedTargets(host.id, agent.id, [peerThread.id, hostThread.id])).size, 0);
+});
+
+dbTest("a mention in a joint thread focuses the agent's server's copy of it, not skipped with no_address (#wg-ax:#72)", async ({ seed }) => {
+  const { peer, agent, root, peerThread, peerName } = await jointThreadFixture(seed);
+  const sink = new MemoryTraceSink();
+  setDefaultTraceTracer(new BasicTracer({ sink }));
+  let out;
+  try {
+    out = await focusOnDelivery({ agentId: agent.id, serverId: peer.id, message: message(peerThread.id, "thread", { mentioned: true }), machineCapable: () => true });
+  } finally {
+    setDefaultTraceTracer(null);
+  }
+  assert.deepEqual(sink.getAllLogEvents().filter((event) => event.name === "server.agent.focus_skipped"), []);
+  assert.equal(out.focused, true);
+  assert.deepEqual(out.focus_change, { reason: "mentioned", focused: [`#${peerName}:${root.id.slice(0, 8)}`], unfocused: [] });
+  const rows = await getDb().select().from(agentFocusTargets).where(eq(agentFocusTargets.agentId, agent.id));
+  assert.deepEqual(rows.map((one) => [one.channelId, one.source]), [[peerThread.id, "auto"]]);
+});
+
+dbTest("one decision per recipient: a delivery handed on to the replica that owns the Computer is not decided again, focused or not (#wg-ax:#72)", async ({ seed }) => {
+  const { agent, thread, deliver, rows } = await fixture(seed, { flag: true });
+  const [focusedOne, skippedOne] = [await thread(), await thread()];
+  await focus(agent.id, asChannelId(skippedOne.id), "auto");
+  await unfocus(agent.id, asChannelId(skippedOne.id));
+  __clearFocusSetCacheForTests();
+
+  const sink = new MemoryTraceSink();
+  setDefaultTraceTracer(new BasicTracer({ sink }));
+  const skips = () => sink.getAllLogEvents().filter((event) => event.name === "server.agent.focus_skipped").map((event) => (event.attrs as Record<string, unknown>).reason);
+  try {
+    // The send replica decides: one focused, one skipped (the agent had unfocused it).
+    const first = await deliver(message(focusedOne.id, "thread", { mentioned: true }));
+    const firstSkipped = await deliver(message(skippedOne.id, "thread", { mentioned: true }));
+    assert.ok(first.focus_change);
+    assert.equal(first.focus_decided, true);
+    assert.equal(firstSkipped.focus_change, undefined);
+    assert.equal(firstSkipped.focus_decided, true, "decided, though it focused nothing");
+    assert.deepEqual(skips(), ["unfocused_by_agent"]);
+
+    // The owner replica (its own throttle record, empty) gets the handed-on copies: only the tag is decided again.
+    __clearAutoFocusTriesForTests();
+    const before = await rows();
+    const handed = await withQueries(() => deliver(first));
+    const handedSkipped = await withQueries(() => deliver(firstSkipped));
+    assert.deepEqual(skips(), ["unfocused_by_agent"], "one skip event, not two");
+    assert.deepEqual([...writes(handed.sql), ...writes(handedSkipped.sql)], [], "no second try writes anything");
+    assert.deepEqual(await rows(), before);
+    assert.equal(handed.result.focused, true);
+    assert.deepEqual(handed.result.focus_change, first.focus_change);
+    assert.equal(handedSkipped.result.focused, undefined);
+    // Never stored.
+    assert.equal("focus_decided" in withoutFocusTags([first])[0]!, false);
+    assert.equal("focus_decided" in withoutFocusTags([firstSkipped])[0]!, false);
+  } finally {
+    setDefaultTraceTracer(null);
+  }
+  // Nothing tried (an unknown Computer): left to the owner replica to decide.
+  const other = await thread();
+  const unknown = await deliver(message(other.id, "thread", { mentioned: true }), () => null);
+  assert.equal(unknown.focus_decided, undefined);
 });

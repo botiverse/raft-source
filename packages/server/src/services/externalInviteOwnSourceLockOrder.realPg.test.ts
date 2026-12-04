@@ -47,7 +47,6 @@ import { installRisingWaveReadReferences } from "../test/risingWaveReadReference
 import { skipJointRealPg, withJointRealPgDatabase } from "../test/jointRealPgDatabase";
 import { installQueryPauseHook, pauseQuery, uninstallQueryPauseHook } from "../test/pgQueryPause";
 import { setJointFlags } from "../test/jointSourceExitScenario";
-import { enableExternalChannelsFlag } from "../test/externalInviteFixture";
 import { acceptJointChannelInvite, createJointChannel, disconnectJointChannel } from "./channelService";
 import { connectOwnServersToChannel } from "./externalInviteConnectService";
 import { insertExternalInvites, revokeExternalInvite } from "./externalInviteService";
@@ -113,7 +112,6 @@ async function seedEndedOwnSource(db: Database, label: string) {
   const created = await createJointChannel({ hostServerId: h.id, createdByUserId: hostOwner.id, name: label,
     targetServerSlug: b.slug, invitedPeople: [`@${peerOwner.name}`], userIds: [x.id] });
   await acceptJointChannelInvite({ inviteId: created.invites[0]!.id, targetServerId: b.id, acceptedByUserId: peerOwner.id });
-  await enableExternalChannelsFlag(h.id);
   const J = created.jointChannel.id, hLocal = created.channel.id;
   const first = await connectOwnServersToChannel(hLocal, x.id, [s.id], {});
   assert.equal(first.servers[0]?.state, "connected", JSON.stringify(first.servers));

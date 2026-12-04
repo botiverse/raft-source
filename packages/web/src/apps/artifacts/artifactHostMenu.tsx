@@ -1,49 +1,34 @@
-import { useEffect, useState } from "react";
 import { useIntl } from "react-intl";
-import { Globe, Monitor } from "lucide-react";
-import { DropdownMenuCheckboxItem, DropdownMenuItem, DropdownMenuSeparator } from "@botiverse/raft-ui";
+import { Monitor, PictureInPicture2 } from "lucide-react";
+import { DropdownMenuCheckboxItem, DropdownMenuItem } from "@botiverse/raft-ui";
 
-import { HOST_STATE_EVENT, hostMenuItems, isChromeless, readHostDesktop } from "../../embed";
+import { hostMenuItems } from "../../embed";
 import type { HostMenuItem } from "../../embed";
-import { requestArtifactHostAction } from "./artifactPageOpening";
+import { artifactHostMenuShown, requestArtifactHostAction } from "./artifactPageOpening";
+import { useHostDesktop } from "./artifactPhoneTalkContext";
 
 /**
- * The App's Desktop mode as the App last said (`hostDesktop=on|off` in the address, read again on its
- * `raft:host-state` event): the page never sets it, it asks (`#host=desktop-mode`) and follows what the App says.
- */
-function useHostDesktop(): boolean {
-  const [on, setOn] = useState(() => readHostDesktop(window.location.search) === true);
-  useEffect(() => {
-    const follow = () => setOn(readHostDesktop(window.location.search) === true);
-    window.addEventListener(HOST_STATE_EVENT, follow);
-    return () => window.removeEventListener(HOST_STATE_EVENT, follow);
-  }, []);
-  return on;
-}
-
-/**
- * The first group of the Artifact page's ⋯ in the App, where the App declared its own items (`hostMenu`, embed.ts;
- * Lagoon, artin: one top bar, mobile #4635): Desktop mode, checked as the App says, and Open in browser. Each asks
- * the App (`#host=<item>`, artifactPageOpening): the App does it, from this Artifact's id and the version in the page
- * path, never from anything the page sends. Nothing where the App declared none, or draws the toolbar itself.
+ * The Artifact page's ⋯ items in the App, where the App declared `desktop-mode` and/or `float-window`
+ * (`hostMenu`, embed.ts; #proj-mobile:#366 removed the temporary 1.30 `open-in-browser` exception):
+ * placed next to Report a display problem in ⋯, asking the App through `#host=<item>`.
  */
 export function ArtifactHostMenuItems() {
-  if (isChromeless()) return null;
-  const items = hostMenuItems();
-  // `copy-link` is Copy link's own route (useCopyArtifactLink), not an item here.
-  if (!items.some((item) => item !== "copy-link")) return null;
-  return <HostMenuGroup items={items} />;
+  if (!artifactHostMenuShown()) return null;
+  return <HostMenuGroup items={hostMenuItems()} />;
 }
 
 const askDesktopMode = () => requestArtifactHostAction("desktop-mode");
-const askOpenInBrowser = () => requestArtifactHostAction("open-in-browser");
+const askFloatWindow = () => requestArtifactHostAction("float-window");
 
 function HostMenuGroup({ items }: { items: readonly HostMenuItem[] }) {
   const { formatMessage } = useIntl();
   const desktop = useHostDesktop();
+  const hasDesktopMode = items.includes("desktop-mode");
+  const hasFloatWindow = items.includes("float-window");
+  if (!hasDesktopMode && !hasFloatWindow) return null;
   return (
     <>
-      {items.includes("desktop-mode") ? (
+      {hasDesktopMode && (
         <DropdownMenuCheckboxItem
           checked={desktop}
           onCheckedChange={askDesktopMode}
@@ -53,14 +38,16 @@ function HostMenuGroup({ items }: { items: readonly HostMenuItem[] }) {
           <Monitor />
           {formatMessage({ id: "artifacts.page.hostDesktopMode" })}
         </DropdownMenuCheckboxItem>
-      ) : null}
-      {items.includes("open-in-browser") ? (
-        <DropdownMenuItem onClick={askOpenInBrowser} data-testid="artifact-page-menu-host-open-in-browser">
-          <Globe />
-          {formatMessage({ id: "artifacts.page.hostOpenInBrowser" })}
+      )}
+      {hasFloatWindow && (
+        <DropdownMenuItem
+          onClick={askFloatWindow}
+          data-testid="artifact-page-menu-host-float-window"
+        >
+          <PictureInPicture2 />
+          {formatMessage({ id: "artifacts.page.hostFloatWindow" })}
         </DropdownMenuItem>
-      ) : null}
-      <DropdownMenuSeparator />
+      )}
     </>
   );
 }

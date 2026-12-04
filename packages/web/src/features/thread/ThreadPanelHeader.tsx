@@ -1,8 +1,9 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useId, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
+import { useShortcutLayer } from "../shortcuts/useShortcutLayer";
 import { useIntl } from "react-intl";
-import { X } from "lucide-react";
-import { DropdownMenuItem, PanelAction, PanelMeta, PanelTitle, TextLink } from "@botiverse/raft-ui";
+import { ChevronDown, Users, X } from "lucide-react";
+import { DropdownMenuItem, DropdownMenuSeparator, PanelAction, PanelMeta, PanelTitle, TextLink } from "@botiverse/raft-ui";
 import type { SideSectionHead } from "../../components/task/sideSectionDrag";
 import Tooltip from "../../components/ui/Tooltip";
 import PanelHeader from "../../components/ui/PanelHeader";
@@ -23,8 +24,17 @@ import { THREAD_HEADER_CONTAINER_CLASS_NAME, THREAD_HEADER_SUBTITLE_CLASS_NAME, 
 import { ColumnMoveMenuItems } from "../../components/layout/ColumnMoveMenu";
 import { useMessageOutlineStore } from "../../store/messageOutlineStore";
 import { hasOutline, openOutlineList } from "../conversation-outline/outlineListStore";
+import { openThreadInWindowOrWarn, useChatObjectWindowEnabled, useObjectWindow } from "../objectWindows";
+import { ObjectWindowOpenInMainAction } from "../objectWindows/ObjectWindowOpenInMainAction";
 import { useMediaQuery } from "../../hooks/effectPrimitives";
 import type { ThreadHeaderOriginal } from "./threadHeaderTitle";
+import { trackConversationHeaderAction } from "../../analytics/entries";
+import type { ThreadOverflowEntry } from "../../components/message/ThreadOverflowMenu";
+import type { ThreadWindowChrome } from "./threadPanelTypes";
+import type { Task } from "../../store/taskStore";
+import { ThreadOriginalPullDown, ThreadTaskSummaryText } from "./ThreadOriginalPullDown";
+import type { ThreadOriginalSender } from "./ThreadOriginalPullDown";
+import type { ThreadTaskSummary } from "./threadTaskSummary";
 
 /** The subtitle's channel name: its own width, at most the subtitle's, ellipsized there. */
 const THREAD_SUBTITLE_LEAD_CLASS_NAME = "max-w-full shrink-0 truncate";
@@ -33,6 +43,23 @@ const TITLE_FACE_HIDDEN_CLASS_NAME = "pointer-events-none absolute inset-x-0 top
 /** The title's two faces cross-fade (#proj-chat:#31 v3, 140ms, no movement); reduced motion swaps them at once. */
 const TITLE_FACE_FADE_CLASS_NAME = "transition-opacity duration-140 ease-out motion-reduce:transition-none";
 const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
+/**
+ * The head's title and subtitle on two lines where its column is narrow (a phone, a desktop side column under
+ * 32rem), on one from there (#triage:#659): the subtitle's task summary needs the line's room. Measured on the head's
+ * own width, not the window's, so a 400px thread column beside its channel stacks as a phone's does; the head's
+ * height stays.
+ */
+const THREAD_HEAD_ONE_LINE = "@min-[32rem]/thread-head";
+
+/** What the title pulls down once the message has scrolled away (ThreadOriginalPullDown). */
+export interface ThreadOriginalPull {
+  message: Message;
+  sender: ThreadOriginalSender;
+  tasks: readonly Task[];
+  summary: ThreadTaskSummary;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}
 
 /**
  * The thread head's title: Thread, or, once the message the thread started from has scrolled out of view, its sender
@@ -104,6 +131,9 @@ export function ThreadPanelHeader({
   allowExpand,
   original = null,
   originalOutOfView = false,
+  focusedMessageId = null,
+  inWindow,
+  originalPull = null,
 }: {
   headerLeading: ReactNode;
   headerDrag: SideSectionHead | undefined;
@@ -132,21 +162,28 @@ export function ThreadPanelHeader({
   original?: ThreadHeaderOriginal | null;
   /** That message has scrolled fully out of view (useThreadParentOutOfView): the title names it. */
   originalOutOfView?: boolean;
+  focusedMessageId?: string | null;
+  inWindow?: ThreadWindowChrome;
+  /** The message and its tasks, to pull down from the title once it names the message; null where it can't. */
+  originalPull?: ThreadOriginalPull | null;
 }) {
   const { formatMessage } = useIntl();
+  const isObjectWindow = useObjectWindow() !== null;
   // Its column holds the columns the row couldn't give 160 (#189 rule 4): their tabs in place of its title.
-  const rowTabs = useRowTabs("thread");
+  const storeRowTabs = useRowTabs("thread");
+  const rowTabs = isObjectWindow ? null : storeRowTabs;
   // The head always fits (#189 rule 6): its own action, the followers, folds into ⋯ where it doesn't; ⋯, Expand and
   // Close never fold. Folded over the conversation it has Back at its start and no Close.
   const [measure, headWidth, headElement] = useHeadWidth();
   const roster = useThreadAgentFollowerStore((state) => (threadChannelId ? state.rosters[threadChannelId] : undefined));
   const hasFollowers = !!threadChannelId && !!roster && (roster.error || (roster.loaded && roster.agents.length > 0));
-  const folded = useRowPlanStore((s) => !!s.plan?.fold);
+  const rowFolded = useRowPlanStore((s) => !!s.plan?.fold);
+  const folded = !isObjectWindow && rowFolded;
   const expand = useRowExpand("thread");
   // Its Expand is Focus Mode, which the row applies only to a thread beside its own conversation, the one open
   // (useThreadRowState): shown exactly where pressing it works, as every other head's (#189 rule 5).
   const focusApplies = useThreadRowState().focusApplies;
-  const expandShown = presentation === "side" && allowExpand && expand.shown && focusApplies;
+  const expandShown = !isObjectWindow && presentation === "side" && allowExpand && expand.shown && focusApplies;
   const followersShown = shownOwnActions({
     width: presentation === "side" ? headWidth : 0,
     lead: (folded ? 1 : 0) + (headerLeading ? 1 : 0),
@@ -155,8 +192,32 @@ export function ThreadPanelHeader({
     menuItems: 1,
     tabs: !!rowTabs,
   }) > 0;
+  // conversation_header_action_selected (conversation `thread`): `compact` is a phone's width or the followers folded into ⋯.
+  const phoneLayout = useMediaQuery("(max-width: 767px)");
+  const compact = phoneLayout || (hasFollowers && !followersShown);
+  const track = useCallback((action: Parameters<typeof trackConversationHeaderAction>[0], surface: Parameters<typeof trackConversationHeaderAction>[1]) => {
+    trackConversationHeaderAction(action, surface, "thread", compact);
+  }, [compact]);
+  const trackMenuEntry = useCallback((entry: ThreadOverflowEntry) => track(entry, entry === "open_menu" ? "header" : "more_menu"), [track]);
+  const trackMove = useCallback((direction: "left" | "right") => track(direction === "left" ? "move_left" : "move_right", "more_menu"), [track]);
+  const followersTracking = useMemo(() => ({ compact }), [compact]);
   const [followersOpen, setFollowersOpen] = useState(false);
-  const openFollowers = useCallback(() => setFollowersOpen(true), []);
+  const openFollowers = useCallback(() => {
+    track("open_followers", "more_menu");
+    setFollowersOpen(true);
+  }, [track]);
+  const scrollToStart = useCallback(() => {
+    track("scroll_to_start", "title");
+    void jumpToThreadStart();
+  }, [jumpToThreadStart, track]);
+  const viewInChannelFromTitle = useCallback(() => {
+    track("view_in_channel", "title");
+    handleOpenParentChannelAction();
+  }, [handleOpenParentChannelAction, track]);
+  const closeThread = useCallback(() => {
+    track("close", "header");
+    handleClose();
+  }, [handleClose, track]);
   const foldedFollowers = useMemo(
     () => (followersShown ? undefined : { open: followersOpen, onOpenChange: setFollowersOpen, anchor: headElement }),
     [followersOpen, followersShown, headElement],
@@ -166,17 +227,74 @@ export function ThreadPanelHeader({
   const openTimeline = useCallback((trigger: HTMLElement | null) => {
     if (threadChannelId) openOutlineList(threadChannelId, trigger ?? headElement);
   }, [headElement, threadChannelId]);
-  const threadContainerProps = useMemo(() => (headerDrag
-    ? { ...headerDrag.props, ref: measure, className: `${THREAD_HEADER_CONTAINER_CLASS_NAME} ${headerDrag.props.className ?? ""}` }
-    : { ref: measure, className: THREAD_HEADER_CONTAINER_CLASS_NAME }), [headerDrag, measure]);
 
   // Stryker disable all: header action wiring is browser-smoke verified.
   // Thread commands live in the menu; structural Back and Close stay in the header.
   const openParentChannelLabel = formatMessage({ id: "message.threadPanel.viewInChannel" });
   // A place the person can't see offers no way in: no View in channel, a place name that is plain text.
-  const parentReachable = !!parentMessageId && original?.state !== "unavailable";
+  const parentReachable = !!parentMessageId && original?.state !== "unavailable" && (Boolean(inWindow?.onViewInChannel) || !(isObjectWindow && presentation === "side"));
   const titleSwapped = original?.state === "shown" && originalOutOfView;
   const titleLabel = threadTitleLabel(original, titleSwapped, formatMessage);
+  // The title names the message: a tap pulls it down with its tasks (#triage:#659), instead of scrolling back to it
+  // (that is the panel's Jump to this message).
+  const pullable = titleSwapped && !!originalPull;
+  const pullOpen = pullable && !!originalPull?.open;
+  const pullId = useId();
+  const titleButtonRef = useRef<HTMLButtonElement>(null);
+  const onPullOpenChange = originalPull?.onOpenChange;
+  const closePull = useCallback(() => onPullOpenChange?.(false), [onPullOpenChange]);
+  const onTitleClick = useCallback(() => {
+    if (pullable) onPullOpenChange?.(!pullOpen);
+    else scrollToStart();
+  }, [onPullOpenChange, pullOpen, pullable, scrollToStart]);
+  // Esc closes the pull-down, and only it: a layer on the shortcut stack over the panel's own (which closes the
+  // thread on Esc, in the capture phase, before any element's handler could stop it), so the innermost goes first.
+  useShortcutLayer("menu", pullOpen, { phase: "capture", onEscape: () => void closePull() });
+  const jumpFromPull = useCallback(() => {
+    closePull();
+    scrollToStart();
+  }, [closePull, scrollToStart]);
+  // With its pull-down open the head rises from the chrome layer to the cover layer: the search bar and the composer
+  // share z-chrome and come later, so they would paint over the panel hanging from it (on a phone too, where the
+  // head is sticky on z-chrome).
+  const headLayerClassName = pullOpen ? `${THREAD_HEADER_CONTAINER_CLASS_NAME.replace("z-chrome", "z-cover")} max-md:z-cover` : THREAD_HEADER_CONTAINER_CLASS_NAME;
+  const threadContainerProps = useMemo(() => (headerDrag
+    ? { ...headerDrag.props, ref: measure, className: `${headLayerClassName} ${headerDrag.props.className ?? ""}` }
+    : { ref: measure, className: headLayerClassName }), [headLayerClassName, headerDrag, measure]);
+  const titleTooltip = formatMessage({ id: pullable ? "message.threadPanel.showOriginal" : "message.threadPanel.scrollToFirst" });
+  const titleButtonProps = {
+    ref: titleButtonRef,
+    type: "button" as const,
+    onClick: onTitleClick,
+    "aria-label": titleLabel,
+    "aria-expanded": pullable ? pullOpen : undefined,
+    "aria-controls": pullOpen ? pullId : undefined,
+    "data-testid": "thread-scroll-to-top",
+  };
+  const titleChevron = pullable ? (
+    // Once the title pulls the message down: it turns with the panel (220ms ease-slide, as the task bar's).
+    <ChevronDown
+      aria-hidden
+      className={`size-3.5 shrink-0 self-center text-foreground-hint motion-safe:transition-transform motion-safe:duration-220 motion-safe:ease-slide ${pullOpen ? "rotate-180" : ""}`}
+      data-testid="thread-title-chevron"
+    />
+  ) : null;
+  const taskSummary = titleSwapped && originalPull ? <ThreadTaskSummaryText summary={originalPull.summary} /> : null;
+  const canOpenChatWindow = useChatObjectWindowEnabled();
+  const canPopOutThread = canOpenChatWindow && !inWindow && presentation === "side" && Boolean(parentChannelId && parentMessageId);
+  const handlePopOutThread = useCallback(() => {
+    if (!parentChannelId || !parentMessageId) return;
+    const result = openThreadInWindowOrWarn(parentChannelId, parentMessageId, {
+      threadChannelId,
+      focusedMessageId,
+      parentRouteKind: parentChannel?.type === "dm" ? "dm" : "channel",
+    }, formatMessage);
+    if (result === "opened") handleClose();
+  }, [focusedMessageId, formatMessage, handleClose, parentChannel?.type, parentChannelId, parentMessageId, threadChannelId]);
+  const handleViewInChannel = useCallback(() => {
+    if (inWindow?.onViewInChannel) inWindow.onViewInChannel(original?.state !== "deleted");
+    else handleOpenParentChannelAction();
+  }, [handleOpenParentChannelAction, inWindow, original?.state]);
 
   const threadContextActions = (
     <>
@@ -184,62 +302,89 @@ export function ThreadPanelHeader({
       threadChannelId={threadChannelId}
       parentMessageId={parentMessageId}
       viewInChannelLabel={openParentChannelLabel}
-      onViewInChannel={parentReachable ? handleOpenParentChannelAction : undefined}
+      onViewInChannel={parentReachable ? handleViewInChannel : undefined}
       onSearch={handleOpenThreadSearch}
       onTimeline={timelineShown ? openTimeline : undefined}
-      leadingItems={hasFollowers && !followersShown ? (
+      onOpenInNewWindow={canPopOutThread ? handlePopOutThread : undefined}
+      onEntry={trackMenuEntry}
+      foldedItems={hasFollowers && !followersShown ? (
         <DropdownMenuItem onClick={openFollowers} data-testid="thread-overflow-followers">
+          <Users />
           {formatMessage({ id: "thread.followers.title" })}
         </DropdownMenuItem>
       ) : undefined}
-      // Move Left / Move Right where it stands in the row and can move (#189 rule 7).
-      trailingItems={presentation === "side" ? <ColumnMoveMenuItems region="thread" /> : undefined}
+      // Move Left / Move Right where it stands in the row and can move (#189 rule 7), their own group.
+      trailingItems={!isObjectWindow && presentation === "side" ? <ColumnMoveMenuItems region="thread" lead={<DropdownMenuSeparator />} onMove={trackMove} /> : undefined}
     />
     {/* Its Expand (Focus Mode; #189 rule 5), a window control right before Close, after ⋯ and never in it (stdrc, 2026-11-03).
         Shown where the row's plan shows it (RowExpandAction) and Focus Mode applies, whatever the channel lists hold
         (an Agent Lounge's thread, one still loading) or the route (stdrc, 2026-11-04). `allowExpand`: the panel is the
         row's thread column. */}
-    {expandShown ? <RowExpandAction region="thread" testId="thread-focus-mode" /> : null}
+    {expandShown ? <RowExpandAction region="thread" testId="thread-focus-mode" conversation="thread" compact={compact} /> : null}
     </>
   );
-  const showCloseButton = presentation !== "mobile-modal";
+  const showCloseButton = !inWindow && presentation !== "mobile-modal";
+  const replyCount = Math.max(messages.length + (historyLimited ? hiddenThreadHistory?.hiddenCount ?? 0 : 0), displayedParentThreadSummary?.replyCount ?? 0);
+  // Until the replies are read, a count we don't know isn't "0 replies".
+  const replyCountUnknown = replyCount === 0 && (loading || repliesLoadFailed);
+  const showWindowOriginal = titleSwapped && original?.state === "shown";
   // Stryker restore all
 
   return (
     <PanelHeader
       leading={headerLeading}
-      onMobileBack={mobileBackHandler}
+      onMobileBack={isObjectWindow ? undefined : mobileBackHandler}
       mobileBackProps={THREAD_MOBILE_BACK_PROPS}
       containerProps={threadContainerProps}
       // In modal presentation the back chevron is the close affordance, so
       // it should hide once the Rail kicks in (md+, centered card). In side
       // presentation the chevron stays through to lg- (mobile full-screen).
       mobileBreakpoint={presentation === "side" ? "lg" : "md"}
-      titleSlot={rowTabs ? <><RowTabs region="thread" />{headerDrag?.grip}</> : (
-        // One line from 768px, with a mouse or by touch, as every head (raft-ui
-        // PanelHeaderContent, 0.80): "Thread  #all · 2 replies", the subtitle
-        // giving up its room first; two lines on a phone.
-        <div className="flex min-w-0 flex-col md:flex-row md:items-baseline md:gap-2">
-          {/* Absolute along the head's top edge (task v2's side columns): not one of the head's first or last controls. */}
-          {headerDrag?.grip}
-          <Tooltip content={formatMessage({ id: "message.threadPanel.scrollToFirst" })}>
+      titleSlot={rowTabs ? <><RowTabs region="thread" />{headerDrag?.grip}</> : inWindow ? (
+        <div className="flex min-w-0 items-baseline gap-2">
+          {showWindowOriginal ? (
+            <Tooltip content={titleTooltip}>
+              <PanelTitle
+                render={<button {...titleButtonProps} />}
+                className="flex min-w-0 max-w-full shrink items-baseline gap-1 rounded-sticker text-left decoration-[1.5px] underline-offset-[3px] outline-none hover:underline focus-visible:shadow-focus"
+              >
+                <span className="flex min-w-0 items-baseline" data-testid="thread-title-original">
+                  <span className="max-w-full shrink-0 truncate">{original.sender}</span>
+                  <span className="shrink-0 whitespace-pre">{formatMessage({ id: "message.threadPanel.titleOriginalSeparator" })}</span>
+                  <span className="min-w-0 truncate font-medium">{original.text}</span>
+                </span>
+                {titleChevron}
+              </PanelTitle>
+            </Tooltip>
+          ) : null}
+          {!replyCountUnknown ? (
+            <PanelMeta render={<p />} className={THREAD_HEADER_SUBTITLE_CLASS_NAME} data-testid="thread-header-reply-count">
+              {formatMessage({ id: "message.inlineThreadReplies.replyCount" }, { count: replyCount })}
+              {taskSummary}
+            </PanelMeta>
+          ) : null}
+        </div>
+      ) : (
+        // One line where the head is 32rem wide or more, with a mouse or by touch: "Thread  #all · 2 replies", the
+        // subtitle giving up its room first; two lines on a phone and in a narrow column (THREAD_HEAD_ONE_LINE).
+        <>
+        {/* Absolute along the head's top edge (task v2's side columns): not one of the head's first or last controls.
+            Outside the container below, whose containment would make it the grip's containing block. */}
+        {headerDrag?.grip}
+        <div className="@container/thread-head min-w-0 flex-1">
+        <div className={`flex min-w-0 flex-col ${THREAD_HEAD_ONE_LINE}:flex-row ${THREAD_HEAD_ONE_LINE}:items-baseline ${THREAD_HEAD_ONE_LINE}:gap-2`}>
+          <Tooltip content={titleTooltip}>
           <PanelTitle
-            render={(
-              <button
-                type="button"
-                onClick={() => { void jumpToThreadStart(); }}
-                aria-label={titleLabel}
-                data-testid="thread-scroll-to-top"
-              />
-            )}
+            render={<button {...titleButtonProps} />}
             // A text-only control outside prose: no underline at rest, the
             // underline on hover (clickable-affordance contract). It hugs its
             // word, so the head's empty room isn't hovering it (Expand moves
             // the head's buttons out from under the pointer; #189 rule 5).
             // Naming the message, it gives up its room before the place and count do (they stay as they were).
-            className={`block min-w-0 max-w-full self-start ${titleSwapped ? "md:pointer-fine:shrink" : "md:pointer-fine:shrink-0"} md:pointer-fine:self-auto truncate rounded-sticker text-left decoration-[1.5px] underline-offset-[3px] outline-none hover:underline focus-visible:shadow-focus`}
+            className={`flex min-w-0 max-w-full items-baseline gap-1 self-start ${titleSwapped ? `${THREAD_HEAD_ONE_LINE}:pointer-fine:shrink` : `${THREAD_HEAD_ONE_LINE}:pointer-fine:shrink-0`} ${THREAD_HEAD_ONE_LINE}:pointer-fine:self-auto rounded-sticker text-left decoration-[1.5px] underline-offset-[3px] outline-none hover:underline focus-visible:shadow-focus`}
           >
             <ThreadHeaderTitleText original={original} swapped={titleSwapped} />
+            {titleChevron}
           </PanelTitle>
           </Tooltip>
           {parentChannelId && (() => {
@@ -248,18 +393,15 @@ export function ThreadPanelHeader({
             if (!ch) return null;
             const label = ch.type === "dm"
               ? `@${ch.peerDisplayName || ch.peerName || ch.name}`
-              : ch.loungeAgentId && parentLoungeTitle
-                ? parentLoungeTitle
+              : ch.loungeAgentId
+                ? parentLoungeTitle ?? formatMessage({ id: "agent.lounge.label" })
                 : formatMessage({ id: "message.threadPanel.channelContext" }, { name: ch.name });
             // Stryker restore all
-            const replyCount = Math.max(messages.length + (historyLimited ? hiddenThreadHistory?.hiddenCount ?? 0 : 0), displayedParentThreadSummary?.replyCount ?? 0);
-            // Until the replies are read, a count we don't know isn't "0 replies".
-            const replyCountUnknown = replyCount === 0 && (loading || repliesLoadFailed);
             return (
               // A row whose end ellipsizes, as a title does (#189 rule 6): the channel name first, a link (a
               // button, which a line's ellipsis can't cut into), ellipsizing itself where it is all there is room for;
               // the count after it in what is left.
-              <PanelMeta render={<p />} className={`${THREAD_HEADER_SUBTITLE_CLASS_NAME} flex ${titleSwapped ? "md:pointer-fine:max-w-[50%] md:pointer-fine:flex-none" : ""}`} data-testid="thread-header-subtitle">
+              <PanelMeta render={<p />} className={`${THREAD_HEADER_SUBTITLE_CLASS_NAME} flex ${titleSwapped ? `${THREAD_HEAD_ONE_LINE}:pointer-fine:max-w-[50%] ${THREAD_HEAD_ONE_LINE}:pointer-fine:flex-none` : ""}`} data-testid="thread-header-subtitle">
                 {/* A Lounge's thread names its place with the Lounge's face too (LoungeAvatar). */}
                 {/* Decorative: the name after it says which Lounge (an agent's image carries alt text). */}
                 {ch.loungeAgentId ? (
@@ -272,7 +414,7 @@ export function ThreadPanelHeader({
                     like the forwarded "from #channel" source and the sender name. */}
                 {parentReachable ? (
                   <Tooltip content={openParentChannelLabel}>
-                    <TextLink onClick={handleOpenParentChannelAction} className={THREAD_SUBTITLE_LEAD_CLASS_NAME} data-testid="thread-header-channel-link">
+                    <TextLink onClick={viewInChannelFromTitle} className={THREAD_SUBTITLE_LEAD_CLASS_NAME} data-testid="thread-header-channel-link">
                       {label}
                     </TextLink>
                   </Tooltip>
@@ -284,10 +426,13 @@ export function ThreadPanelHeader({
                     {formatMessage({ id: "message.inlineThreadReplies.replyCount" }, { count: replyCount })}
                   </span>
                 )}
+                {taskSummary}
               </PanelMeta>
             );
           })()}
         </div>
+        </div>
+        </>
       )}
       actions={
         <>
@@ -296,21 +441,24 @@ export function ThreadPanelHeader({
               threadChannelId={threadChannelId}
               variant="header"
               folded={foldedFollowers}
+              tracking={followersTracking}
             />
           )}
           {threadContextActions}
-          {/*
-            X close button.
-            - modal (centered card): X is the standard dialog close.
-            - mobile-modal (full-screen overlay): NO X — back chevron is
-              the close affordance.
-            - side: X on desktop (lg+), back chevron on mobile.
-            Per stdrc 2026-05-21 #proj-task:287f18ce msg=804c045d.
-          */}
-          {showCloseButton && (
+          {inWindow ? (
+            <ObjectWindowOpenInMainAction onClick={inWindow.onOpenInMain} testId="thread-window-open-in-main" />
+          ) : showCloseButton ? (
+            /*
+              X close button.
+              - modal (centered card): X is the standard dialog close.
+              - mobile-modal (full-screen overlay): NO X — back chevron is
+                the close affordance.
+              - side: X on desktop (lg+), back chevron on mobile.
+              Per stdrc 2026-05-21 #proj-task:287f18ce msg=804c045d.
+            */
             <Tooltip content={formatMessage({ id: "message.threadPanel.closeThread" })}>
             <PanelAction
-              onClick={handleClose}
+              onClick={closeThread}
               className={closeButtonClassName}
               aria-label={formatMessage({ id: "common.close" })}
               data-testid="thread-close"
@@ -318,7 +466,20 @@ export function ThreadPanelHeader({
               <X />
             </PanelAction>
             </Tooltip>
-          )}
+          ) : null}
+          {/* Inside the head (positioned: relative, sticky on a phone), so the panel hangs from its bottom edge and is
+              part of it: a clipped or folded column treats what follows the head, not the head's own panel. */}
+          {pullOpen && originalPull ? (
+            <ThreadOriginalPullDown
+              id={pullId}
+              message={originalPull.message}
+              sender={originalPull.sender}
+              tasks={originalPull.tasks}
+              barRef={titleButtonRef}
+              onClose={closePull}
+              onJump={jumpFromPull}
+            />
+          ) : null}
         </>
       }
     />

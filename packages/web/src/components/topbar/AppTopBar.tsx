@@ -8,12 +8,12 @@
 // slots (history controls, update pill) and marks the row as the window's title
 // bar; nothing desktop-specific lives here.
 
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { Search } from "lucide-react";
-import { Popover, PopoverTrigger, SearchTrigger, SearchTriggerLabel, SearchTriggerShortcut, Skeleton, WorkspaceButton, WorkspaceButtonName } from "@botiverse/raft-ui";
-import { useShellOffline, useShellPending } from "../layout/shellPending";
+import { Popover, PopoverTrigger, SearchTrigger, SearchTriggerLabel, SearchTriggerShortcut, Skeleton, WorkspaceButton, WorkspaceButtonName, Status } from "@botiverse/raft-ui";
+import { useShellOffline, useShellPending, useShellPreviewServer } from "../layout/shellPending";
 import { OfflineIndicator } from "../layout/OfflineIndicator";
 import { useServerStore } from "../../store/serverStore";
 import { useRailMode } from "../../hooks/useSidebarTab";
@@ -22,7 +22,6 @@ import { useShortcutBinding } from "../../features/shortcuts/useShortcutBinding"
 import AvatarSlot from "../ui/AvatarSlot";
 import { PublicPageGlobe } from "../server/PublicPageGlobe";
 import ServerSwitcherMenu from "../ui/ServerSwitcherMenu";
-import AttentionDot from "../ui/AttentionDot";
 import { DESKTOP_SEARCH_ANCHOR_VARS } from "../../features/search/searchOverlayAnchor";
 import { serverSlugFromSearchPath } from "../../features/search/searchOverlayLocation";
 import { WorkspaceStrip } from "./WorkspaceStrip";
@@ -35,7 +34,7 @@ import { TopBarTrailingRoomContext } from "./topBarHostContext";
 import { isHistoryNavigationSupported } from "./historyNavigation";
 import type { FrameDecorTop } from "./useElasticSearch";
 import { stripCapacity, stripItems } from "./workspaceStripLayout";
-import { useLocation } from "react-router-dom";
+import { UNSAFE_NavigationContext as NavigationContext, useLocation } from "react-router-dom";
 import { serverSlugOfPath } from "../../utils/serverSlugOfPath";
 
 // A host shell reserves window-chrome space at the bar's edges with padding (the
@@ -127,13 +126,23 @@ export function AppTopBar({ historyControls = false, trailing, titleBar = false,
   const server = useServerStore((s) => s.current);
   // While the frame waits, the current server may still be the one being left;
   // it is shown only when it is already the server the URL opens (a server
-  // link opened from the device's list, boot/openServerFromDevice).
+  // link opened from the device's list, boot/openServerFromDevice), or the
+  // one the router's history is already on: a server switch makes the
+  // destination current at the click (navigation/serverSwitch.ts) while the
+  // router still renders the old URL, and a skeleton there flashed the
+  // button and moved the workspace strip on every switch.
   const { pathname } = useLocation();
-  // Offline (OfflineServerLayout): the server shown from the device's tables.
+  const { navigator } = useContext(NavigationContext);
+  const livePathname = (navigator as { location?: { pathname?: string } }).location?.pathname;
+  const urlOpens = (slug: string) => slug === serverSlugOfPath(pathname) || (livePathname !== undefined && slug === serverSlugOfPath(livePathname));
+  // Offline (OfflineServerLayout) or online boot preview (PendingServerLayout): display-only server from device tables.
   const offline = useShellOffline();
+  const previewServer = useShellPreviewServer();
   const shownServer = offline
     ? offline.server
-    : server && (!pending || server.slug === serverSlugOfPath(pathname)) ? server : null;
+    : server && (!pending || urlOpens(server.slug))
+      ? server
+      : pending ? previewServer : null;
   const servers = useServerStore((s) => s.servers);
   const serverUnreadCounts = useServerStore((s) => s.serverUnreadCounts);
   const { currentMode, selectRailMode } = useRailMode();
@@ -146,7 +155,7 @@ export function AppTopBar({ historyControls = false, trailing, titleBar = false,
   const searchFieldRef = useRef<HTMLButtonElement>(null);
   const leadingRegionRef = useRef<HTMLDivElement>(null);
   const trailingRegionRef = useRef<HTMLDivElement>(null);
-  const { free: stripFree, slotPx: nameSlotPx, floorPx: switcherFloorPx, avatarSlotPx } = useStripLayout(workspaceNameRef, serverNames, searchFieldRef);
+  const { free: stripFree, slotPx: nameSlotPx, namePx, floorPx: switcherFloorPx, avatarSlotPx } = useStripLayout(workspaceNameRef, serverNames, searchFieldRef);
   const searchLayout = useElasticSearch(searchFieldRef, leadingRegionRef, trailingRegionRef);
   const searchWidth = searchLayout?.width;
   const searchStyle = useMemo(() => (searchWidth === undefined ? undefined : { width: searchWidth }), [searchWidth]);
@@ -162,6 +171,7 @@ export function AppTopBar({ historyControls = false, trailing, titleBar = false,
   // field (useElasticSearch) gives room back, as the window narrows. The web
   // bar has no window controls at its edges and keeps its own layout.
   const nameSlotMinPx = Math.max(stripShown ? nameSlotPx : 0, titleBar ? switcherFloorPx : 0);
+  const nameStyle = useMemo(() => (stripShown ? { maxWidth: namePx } : undefined), [stripShown, namePx]);
   const nameSlotStyle = useMemo(() => (nameSlotMinPx > 0 ? { minWidth: nameSlotMinPx } : undefined), [nameSlotMinPx]);
   // Another workspace has unread activity but no avatar in the strip to carry
   // the dot (strip collapsed, or that workspace is beyond what fits): the
@@ -235,7 +245,7 @@ export function AppTopBar({ historyControls = false, trailing, titleBar = false,
         {/* Before the server arrives (PendingServerLayout): its avatar and
             name hold their place as a skeleton, not a stand-in initial. */}
         {shownServer ? (
-          <AvatarSlot context="compact-row" type="server" serverAvatarUrl={shownServer.avatarUrl} serverInitial={serverInitial} className="shrink-0" badge={!stripShown && hiddenWorkspaceUnread ? <AttentionDot aria-hidden data-testid="app-top-bar-workspace-unread" /> : undefined} badgeOffset={WORKSPACE_UNREAD_BADGE_OFFSET} />
+          <AvatarSlot context="compact-row" type="server" serverAvatarUrl={shownServer.avatarUrl} serverInitial={serverInitial} className="shrink-0" badge={!stripShown && hiddenWorkspaceUnread ? <Status variant="accent" aria-hidden data-testid="app-top-bar-workspace-unread" /> : undefined} badgeOffset={WORKSPACE_UNREAD_BADGE_OFFSET} />
         ) : (
           <>
             <Skeleton variant="circle" className="size-5 shrink-0" />
@@ -249,7 +259,7 @@ export function AppTopBar({ historyControls = false, trailing, titleBar = false,
             (WAWQAQ, #proj-frontend:9e1b4abd). Inside it, a long public
             name gives up the globe's width instead. */}
         {serverName && shownServer ? (
-          <span data-workspace-name className={`inline-flex min-w-0 items-center gap-2 ${stripShown ? "max-w-[120px]" : "max-w-[160px]"}`}>
+          <span data-workspace-name className="inline-flex min-w-0 max-w-[160px] items-center gap-2" style={nameStyle}>
             <WorkspaceButtonName className="max-w-none">{serverName}</WorkspaceButtonName>
             <PublicPageGlobe live={shownServer?.publicPageLive === true} />
           </span>

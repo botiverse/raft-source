@@ -73,10 +73,12 @@ dbTest("a leftover joint_human_membership_v1 flag row set off changes nothing: m
   // A CH row alone admits nobody (legacy would admit).
   await db.insert(channelHumans).values({ channelId: target.id, userId: outsider.id });
   assert.equal(await canUserAccessChannel(target.id, outsider.id, asServerId(b.id)), false);
-  // Only the host manages members: B's owner may not remove people through B's copy (legacy would allow).
+  // The joint authority decides, not the CH row: B's owner manages nothing of the channel through B's copy
+  // but its own people (#wg-rbac:#133 rule 2, checked per target by removeHuman).
   const bOwner = await resolveChannelActorContext(b.id, target.id, "user", owner.id, db);
   assert.ok(bOwner?.jointAuthority, "the joint authority decides");
-  assert.equal(channelActorHasCapability(bOwner, "removeChannelMembers"), false);
+  assert.equal(channelActorHasCapability(bOwner, "editChannelMetadata"), false);
+  assert.equal(channelActorHasCapability(bOwner, "removeChannelMembers"), true);
   const hostOwner = await resolveChannelActorContext(a.id, created.channel.id, "user", owner.id, db);
   assert.equal(hostOwner && channelActorHasCapability(hostOwner, "removeChannelMembers"), true);
 });

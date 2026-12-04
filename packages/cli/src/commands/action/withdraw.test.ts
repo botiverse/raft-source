@@ -62,10 +62,10 @@ test("raft action withdraw: withdrawn — the receipt names the card and who can
   const run = await runPinned(["action", "withdraw", "--message", " 1a2b3c4d "], [withdrawn()]);
   assert.equal(run.exitCode, 0, run.stderr);
   assert.equal(run.stderr, "");
-  assert.deepEqual(run.requests, [{ method: "POST", path: "/internal/agent-api/actions/1a2b3c4d/withdraw" }]);
+  assert.deepEqual(run.requests, [{ method: "POST", path: "/internal/agent-api/actions/1a2b3c4d/withdraw", body: {} }]);
   assert.equal(
     run.stdout,
-    `Question card withdrawn: message ${CARD} (short 1a2b3c4d, ref: deploy-1). @tenny can no longer answer it. No reply is posted for a withdrawal; this is your receipt.\n`,
+    `Question card withdrawn: message ${CARD} (short 1a2b3c4d, ref: deploy-1). @tenny can no longer answer it. No reply is posted for a withdrawal; this is your receipt. If they already answered in a message, act on that answer and say so in one line; don't ask again.\n`,
   );
 
   // A longer prefix (hyphens and all) reaches the Server as written: the Server decides what names a card.
@@ -77,7 +77,32 @@ test("raft action withdraw: withdrawn — the receipt names the card and who can
   const { ref: _ref, ...noRef } = ACTION;
   const anyone = await runPinned(["action", "withdraw", "--message", CARD], [withdrawn({ ...noRef, addressee: { kind: "anyone" } })]);
   assert.equal(anyone.exitCode, 0, anyone.stderr);
-  assert.equal(anyone.stdout, `Question card withdrawn: message ${CARD} (short 1a2b3c4d). Nobody can answer it any more. No reply is posted for a withdrawal; this is your receipt.\n`);
+  assert.equal(anyone.stdout, `Question card withdrawn: message ${CARD} (short 1a2b3c4d). Nobody can answer it any more. No reply is posted for a withdrawal; this is your receipt. If they already answered in a message, act on that answer and say so in one line; don't ask again.\n`);
+});
+
+// #triage:#672: withdrawn as handled by a person's message — the Server records it on the card; one that predates it ignores it.
+test("raft action withdraw --handled-by: the message goes in the body; the receipt names whose message; a Server that ignores it is said so; a short id is refused before sending", async () => {
+  const MSG = "9f8e7d6c-2222-4333-8444-555566667777";
+  const handled: FakeRoute = {
+    method: "POST",
+    path: WITHDRAW,
+    data: {
+      messageId: CARD,
+      metadata: { kind: "action-card", state: "withdrawn", withdrawnAt: "2026-10-30T09:00:00.000Z", action: ACTION, handledBy: { messageId: MSG, userId: TENNY.userId, handle: "tenny", inCardThread: false } },
+    },
+  };
+  const run = await runPinned(["action", "withdraw", "--message", "1a2b3c4d", "--handled-by", " 9f8e7d6c "], [handled]);
+  assert.equal(run.exitCode, 0, run.stderr);
+  assert.deepEqual(run.requests, [{ method: "POST", path: "/internal/agent-api/actions/1a2b3c4d/withdraw", body: { handledBy: "9f8e7d6c" } }]);
+  assert.equal(run.stdout, `Question card withdrawn as handled by @tenny's message 9f8e7d6c: message ${CARD} (short 1a2b3c4d, ref: deploy-1). The card says so and links that message; no reply is posted. This is your receipt.\n`);
+  // An older Server: withdrawn, without handledBy on the card.
+  const older = await runPinned(["action", "withdraw", "--message", "1a2b3c4d", "--handled-by", "9f8e7d6c"], [withdrawn()]);
+  assert.equal(older.exitCode, 0, older.stderr);
+  assert.match(older.stdout, /This Server doesn't record --handled-by yet, so the card shows only that you withdrew it: say in one line which answer you are going by\.\n$/);
+  const short = await runPinned(["action", "withdraw", "--message", "1a2b3c4d", "--handled-by", "9f8e"], [handled]);
+  assert.equal(short.exitCode, 1);
+  assert.equal(short.requests.length, 0);
+  assert.match(short.stderr, /--handled-by 9f8e is not a message id/);
 });
 
 test("raft action withdraw: already withdrawn — exit 0, nothing changed", async () => {
@@ -151,13 +176,38 @@ test("raft action withdraw: answered first — the answers on stdout as the resu
   assert.deepEqual(payload.details, { metadata: ANSWERED_METADATA });
 });
 
-test("raft action withdraw: expired — says it expired unanswered, QUESTION_EXPIRED, exit 1", async () => {
+test("raft action withdraw: closed by the person first — says who closed it and to carry on, QUESTION_CLOSED, exit 1", async () => {
+  const metadata = { kind: "action-card", state: "closed", closedAt: "2026-10-30T09:12:00.000Z", closedBy: { userId: TENNY.userId, handle: "tenny" }, action: ACTION };
+  const closed = refused(409, "QUESTION_CLOSED", "This question was closed without an answer before it could be withdrawn",
+    "Carry on with your own judgment and say what you chose; don't ask the same thing again with a new card.", { metadata });
+  const run = await runPinned(["action", "withdraw", "--message", "1a2b3c4d"], [closed]);
+  assert.equal(run.exitCode, 1);
+  assert.equal(run.stdout, "");
+  assert.equal(run.stderr, [
+    "Error: The question card (message 1a2b3c4d, ref: deploy-1) was closed by @tenny without answering before it could be withdrawn; nothing was withdrawn.",
+    "Code: QUESTION_CLOSED",
+    "Retryable: no",
+    "Next action: Carry on with your own judgment and say what you chose; don't ask the same thing again with a new card.",
+    "",
+  ].join("\n"));
+
+  // --json: the refusal carries the card (who closed it, and when) as the Server sent it.
+  const json = await runPinned(["action", "withdraw", "--message", "1a2b3c4d", "--json"], [closed]);
+  assert.equal(json.exitCode, 1);
+  assert.equal(json.stdout, "");
+  const payload = JSON.parse(json.stderr);
+  assert.equal(payload.error.code, "QUESTION_CLOSED");
+  assert.equal(payload.error.retryable, false);
+  assert.deepEqual(payload.details, { metadata });
+});
+
+test("raft action withdraw: expired — says it expired unanswered, WITHDRAW_FAILED, exit 1", async () => {
   const run = await runPinned(["action", "withdraw", "--message", "1a2b3c4d"], [refused(409, "QUESTION_EXPIRED", "This question already expired unanswered")]);
   assert.equal(run.exitCode, 1);
   assert.equal(run.stdout, "");
   assert.equal(run.stderr, [
     "Error: This question already expired unanswered: nobody can answer it any more, and nothing was withdrawn.",
-    "Code: QUESTION_EXPIRED",
+    "Code: WITHDRAW_FAILED",
     "Retryable: no",
     "Next action: Nothing to withdraw. If you still need an answer, prepare a new question card with raft action prepare.",
     "",
@@ -165,14 +215,14 @@ test("raft action withdraw: expired — says it expired unanswered, QUESTION_EXP
 });
 
 test("raft action withdraw: another agent's card, no such card, a prefix of two — the Server's sentence and its next step, exit 1", async () => {
-  const notRequester = await runPinned(["action", "withdraw", "--message", "1a2b3c4d"], [refused(403, "NOT_REQUESTER", "Only the agent that asked can withdraw this question")]);
+  const notRequester = await runPinned(["action", "withdraw", "--message", "1a2b3c4d"], [refused(403, "NOT_REQUESTER", "Only the agent that posted this card can withdraw it")]);
   assert.equal(notRequester.exitCode, 1);
   assert.equal(notRequester.stderr, [
-    "Error: Only the agent that asked can withdraw this question",
-    "Code: NOT_REQUESTER",
+    "Error: Only the agent that posted this card can withdraw it",
+    "Code: WITHDRAW_FAILED",
     "Retryable: no",
     // The Server sends no step here: the CLI's own.
-    "Next action: Check the message id: you can withdraw only a question card you posted, by the id raft action prepare printed for it.",
+    "Next action: Check the message id: you can withdraw only a question or request card you posted, by the id raft action prepare printed for it.",
     "",
   ].join("\n"));
 
@@ -187,15 +237,16 @@ test("raft action withdraw: another agent's card, no such card, a prefix of two 
   assert.equal(ambiguous.exitCode, 1);
   assert.equal(ambiguous.stderr, [
     "Error: More than one of your question cards starts with 1a2b3c4d",
-    "Code: AMBIGUOUS_MESSAGE_ID",
+    "Code: WITHDRAW_FAILED",
     "Retryable: no",
     `Next action: ${more}`,
     "",
   ].join("\n"));
 
-  // Any other refusal: its code and sentence as sent; WITHDRAW_FAILED when the Server sent no code.
-  const notQuestion = await runPinned(["action", "withdraw", "--message", "1a2b3c4d"], [refused(409, "NOT_WITHDRAWABLE", "Only a question card can be withdrawn", "A card of this type stays until a person acts on it.")]);
-  assert.equal(notQuestion.stderr, ["Error: Only a question card can be withdrawn", "Code: NOT_WITHDRAWABLE", "Retryable: no", "Next action: A card of this type stays until a person acts on it.", ""].join("\n"));
+  const NOT_WITHDRAWABLE_STEP = "This card stays until a person acts on it or it expires. If you no longer need it, say so in its thread so nobody acts on it.";
+  // Any other refusal: its sentence as sent, under WITHDRAW_FAILED (as when the Server sent no code).
+  const notQuestion = await runPinned(["action", "withdraw", "--message", "1a2b3c4d"], [refused(409, "NOT_WITHDRAWABLE", "Only a question card or a request card can be withdrawn", NOT_WITHDRAWABLE_STEP)]);
+  assert.equal(notQuestion.stderr, ["Error: Only a question card or a request card can be withdrawn", "Code: WITHDRAW_FAILED", "Retryable: no", `Next action: ${NOT_WITHDRAWABLE_STEP}`, ""].join("\n"));
   const bare = await runPinned(["action", "withdraw", "--message", "1a2b3c4d"], [{ method: "POST", path: WITHDRAW, response: { ok: false, status: 400, data: null, error: "Bad request" } }]);
   assert.equal(bare.stderr, ["Error: Bad request", "Code: WITHDRAW_FAILED", "Retryable: no", ""].join("\n"));
 });

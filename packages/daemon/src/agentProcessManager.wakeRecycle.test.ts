@@ -20,7 +20,9 @@ import path from "node:path";
 import { onTestFinished, test } from "vitest";
 import type { ChildProcess } from "node:child_process";
 import { asAxSurfaceText, type AgentConfig, type AxSurfaceText, type MachineToServerMessage } from "@botiverse/raft-shared";
-import { AgentProcessManager } from "./agentProcessManager";
+import { AgentProcessManager, apmIdleEndReasonOf } from "./agentProcessManager";
+import { __resetAgentCredentialProxyForTest, hasDormantAgentCredentialProxy, registerAgentCredentialProxy } from "./agentCredentialProxy";
+import { __resetDormantLaunchesForTest, dormantRunnerCredentialIds, installDormantLaunches } from "./agentDormantLaunch";
 import { installManagedRunnerCredentialFetch } from "./testing/managedRunnerCredentialFetch";
 import type { RuntimeDriver, SpawnContext, SpawnResult, ParsedEvent } from "./drivers/index";
 import type { ProcessTreeEntry } from "./drivers/processTree";
@@ -199,6 +201,68 @@ test("cold wake with large prior context spawns fresh with the wake briefing", a
 });
 
 
+// Task #triage:#657: with the Server's `wake_recycle_activity_entry` on, a
+// recycled start's first turn opens with one system row (cold here), ahead of
+// its "Message received"; with no message to open a turn, the row is shown on
+// its own; off or absent (an older Server), no row. RED proof: drop
+// `wakeRecycleNotice` from the startup `broadcastMessageReceivedActivity`.
+const RECYCLE_WAKE = {
+  channel_id: "ch-1",
+  channel_name: "general",
+  channel_type: "channel",
+  sender_id: "user-1",
+  sender_name: "Ada",
+  sender_type: "human",
+  content: "hello again",
+  timestamp: new Date().toISOString(),
+} as const;
+const recycleRows = (ctx: ManagerCtx) => ctx.sent.flatMap((msg) => msg.type === "agent:activity" ? msg.entries ?? [] : []);
+const freshSessionRows = (ctx: ManagerCtx) => recycleRows(ctx).filter((entry) => entry.kind === "system" && entry.title.startsWith("Fresh session"));
+
+async function coldRecycledStart(ctx: ManagerCtx, flag: boolean | undefined, withWake: boolean): Promise<void> {
+  const sessionId = "session-recycle-row";
+  await writeSessionTranscript(ctx.dataDir, sessionId, { lastActivityAtMs: Date.now() - 3 * HOUR_MS, contextTokens: 500_000 });
+  await ctx.manager.startAgent(
+    "agent-recycle-row",
+    makeConfig({ sessionId, envVars: { RAFT_WAKE_RECYCLE: "1" }, ...(flag === undefined ? {} : { wakeRecycleActivityEntry: flag }) }),
+    withWake ? { ...RECYCLE_WAKE } : undefined,
+    withWake ? undefined : { "#general": 3 },
+  );
+  assert.equal(ctx.driver.spawnCalls[0]!.config.sessionId, null, "the start recycled");
+}
+
+test("#triage:#657: wake_recycle_activity_entry on: a cold-recycled start's turn opens with the cold row, before Message received", async () => {
+  await withManager(async (ctx) => {
+    await coldRecycledStart(ctx, true, true);
+    const rows = recycleRows(ctx);
+    const fresh = freshSessionRows(ctx);
+    assert.equal(fresh.length, 1);
+    const row = fresh[0]!;
+    assert.ok(row.kind === "system");
+    assert.equal(row.title, "Fresh session (cold recycle)");
+    assert.match(row.text, /idle for 3 hours/);
+    const received = rows.findIndex((entry) => entry.kind === "status" && entry.detail === "Message received");
+    assert.ok(received >= 0, "the turn's Message received row");
+    assert.ok(rows.indexOf(row) < received, "the system row comes first");
+  });
+});
+
+test("#triage:#657: wake_recycle_activity_entry on with no message opening a turn: the row is still shown, once", async () => {
+  await withManager(async (ctx) => {
+    await coldRecycledStart(ctx, true, false);
+    assert.equal(freshSessionRows(ctx).length, 1);
+  });
+});
+
+test("#triage:#657: wake_recycle_activity_entry off or absent: the same cold-recycled start shows no row", async () => {
+  for (const flag of [false, undefined]) {
+    await withManager(async (ctx) => {
+      await coldRecycledStart(ctx, flag, true);
+      assert.deepEqual(freshSessionRows(ctx), [], `flag ${String(flag)}`);
+    });
+  }
+});
+
 test("fresh start injects the MEMORY.md block by default", async () => {
   await withManager(async ({ driver, manager, dataDir }) => {
     const agentDir = path.join(dataDir, "agent-fresh-mem");
@@ -355,7 +419,7 @@ test("cold-idle sweep stops an idle process whose only queued messages were alre
       idle_ms: (coldStops(ctx)[0] as { idle_ms: number }).idle_ms,
       prior_context_tokens: 500_000,
       cache_tier: "unknown",
-      tier_gate: false,
+      tier_gate: true,
       min_cold_gap_ms: HOUR_MS,
       min_context_tokens: 128_000,
       notified_unread_count: 2,
@@ -499,11 +563,11 @@ test("a Claude Code below the cold-idle version floor, or of unknown version, is
   }
 });
 
-test("an event within the hour: the transcript is not read at all", async () => {
+test("an event within the short cache-tier gate: the transcript is not read at all", async () => {
   let reads = 0;
   await withManager(async (ctx) => {
     const ap = await startColdClaude(ctx, "agent-recent");
-    ap.runtimeProgress.noteInternalProgress(Date.now() - 59 * MIN_MS);
+    ap.runtimeProgress.noteInternalProgress(Date.now() - 11 * MIN_MS);
 
     await (ctx.manager as any).sweepColdIdleRuntimes();
 
@@ -751,3 +815,112 @@ test("a sweep stop is a clean exit even when a recovered runtime error is still 
     );
   });
 });
+
+// #154 on the APM host: the cold-idle stop (an idle end) while the agent has a
+// running `raft proc` job keeps the launch's credential and proxy registration
+// as its dormant launch; without a job it is revoked as before. The dormant
+// launch is not a running agent nor a held credential of the host's.
+// Reverse-verified: drop `keepLaunchDormantForJobs` from the close path and the
+// first test sees the DELETE.
+for (const jobs of [true, false]) {
+  test(`#154 APM: the cold-idle end ${jobs ? "with a running job keeps the credential for it" : "without a job revokes it"}`, async () => {
+    installDormantLaunches({ hasRunningJob: () => jobs, recordEvent: () => {} });
+    onTestFinished(async () => {
+      __resetDormantLaunchesForTest();
+      await __resetAgentCredentialProxyForTest();
+    });
+    await withManager(async (ctx) => {
+      const revokes: string[] = [];
+      (ctx.manager as any).fetchImpl = async (url: string) => { revokes.push(url); return new Response(null, { status: 204 }); };
+      await writeSessionTranscript(ctx.dataDir, "session-dormant", { lastActivityAtMs: Date.now() - 60_000, contextTokens: 500_000 });
+      await ctx.manager.startAgent("agent-dormant", makeConfig({ sessionId: "session-dormant", envVars: { RAFT_WAKE_RECYCLE: "1" }, agentCredentialId: "cred-apm" }));
+      await writeSessionTranscript(ctx.dataDir, "session-dormant", { lastActivityAtMs: Date.now() - 3 * HOUR_MS, contextTokens: 500_000 });
+      const ap = (ctx.manager as any).agents.get("agent-dormant");
+      ap.sessionId = "session-dormant";
+      ap.gatedSteering = { ...ap.gatedSteering, isIdle: true };
+      ap.runtimeProgress.noteInternalProgress(Date.now() - 3 * HOUR_MS);
+      // As cliTransport.ts does for the launch.
+      await registerAgentCredentialProxy({ agentId: "agent-dormant", launchId: ap.launchId || null, serverUrl: "https://daemon.example.com", apiKey: "sk_agent_test", activeCapabilities: "read" });
+
+      await (ctx.manager as any).sweepColdIdleRuntimes();
+      await waitForCondition(() => !(ctx.manager as any).agents.has("agent-dormant"), "the process closed");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      if (jobs) {
+        assert.deepEqual(revokes, [], "no revoke: the job keeps the credential");
+        assert.equal(hasDormantAgentCredentialProxy("agent-dormant"), true);
+        assert.deepEqual(dormantRunnerCredentialIds(), ["cred-apm"]);
+      } else {
+        assert.equal(revokes.length, 1);
+        assert.equal(hasDormantAgentCredentialProxy("agent-dormant"), false);
+      }
+      assert.equal(ctx.manager.getRunningAgentIds().includes("agent-dormant"), false, "never a live launch");
+      assert.deepEqual(ctx.manager.getHeldRunnerCredentialIds(), []);
+    });
+  });
+}
+
+// #154: the APM decides an idle end by the termination reason (a closed set,
+// apmIdleEndReasonOf), not by the exit plan's shape: a stall kill and a
+// person's turn interrupt also plan a clean exit that waits for the next
+// wake, yet revoke; a natural clean exit (no reason) keeps the credential.
+// Reverse-verified: decide by the plan's shape alone and the stall and the
+// interrupt keep the credential.
+for (const [reason, keeps] of [[null, true], ["stalled_recovery", false], ["turn_interrupt", false]] as const) {
+  test(`#154 APM: an end with ${reason ?? "no termination reason (a natural clean exit)"} and a running job ${keeps ? "keeps the credential (clean_exit_deferred)" : "revokes it"}`, async () => {
+    const events: Array<{ name: string; attrs: Record<string, unknown> }> = [];
+    installDormantLaunches({ hasRunningJob: () => true, recordEvent: (name, attrs) => events.push({ name, attrs }) });
+    onTestFinished(async () => {
+      __resetDormantLaunchesForTest();
+      await __resetAgentCredentialProxyForTest();
+    });
+    await withManager(async (ctx) => {
+      const revokes: string[] = [];
+      (ctx.manager as any).fetchImpl = async (url: string) => { revokes.push(url); return new Response(null, { status: 204 }); };
+      await ctx.manager.startAgent("agent-ends", makeConfig({ agentCredentialId: "cred-ends" }));
+      const ap = (ctx.manager as any).agents.get("agent-ends");
+      await registerAgentCredentialProxy({ agentId: "agent-ends", launchId: ap.launchId || null, serverUrl: "https://daemon.example.com", apiKey: "sk_agent_test", activeCapabilities: "read" });
+      const child = ctx.driver.processes[0]!;
+      // A turn with output that ended.
+      ctx.driver.parsedLines.set("text-ends", [{ kind: "text", text: "done" } as ParsedEvent]);
+      ctx.driver.parsedLines.set("turn-end-ends", [{ kind: "turn_end", sessionId: "session-ends" }]);
+      child.stdout.emit("data", Buffer.from("text-ends\nturn-end-ends\n"));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      ap.gatedSteering = { ...ap.gatedSteering, isIdle: true, expectedTerminationReason: reason };
+      const [code, signal] = reason === null ? [0, null] : [143, "SIGTERM"];
+      child.emit("exit", code, signal);
+      child.emit("close", code, signal);
+      await waitForCondition(() => !(ctx.manager as any).agents.has("agent-ends"), "the process closed");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const started = events.filter((event) => event.name === "daemon.agent.dormant.started");
+      const plans = ctx.events.filter((event) => event.name === "daemon.agent.exit.planned").map((event) => [event.attrs.plan_kind, event.attrs.plan_start]);
+      assert.deepEqual(plans, [["clean", "next_wake"]], "the same plan shape for each reason");
+      if (keeps) {
+        assert.deepEqual(revokes, [], "no revoke: the job keeps the credential");
+        assert.equal(hasDormantAgentCredentialProxy("agent-ends"), true);
+        assert.deepEqual(started.map((event) => event.attrs.reason), ["clean_exit_deferred"]);
+      } else {
+        assert.equal(revokes.length, 1, "revoked as before");
+        assert.equal(hasDormantAgentCredentialProxy("agent-ends"), false);
+        assert.deepEqual(started, []);
+      }
+      assert.equal(ctx.manager.getRunningAgentIds().includes("agent-ends"), false);
+    });
+  });
+}
+
+test("#154 APM: every termination reason is decided: only a natural end, a per-turn runtime's turn end and the cold-idle stop are idle ends", () => {
+  for (const reason of ["stalled_recovery", "startup_timeout", "startup_request_error", "turn_interrupt"] as const) {
+    assert.equal(apmIdleEndReasonOf(reason), null, reason);
+  }
+  assert.equal(apmIdleEndReasonOf(null), "clean_exit_deferred");
+  assert.equal(apmIdleEndReasonOf("cold_idle_recycle"), "cold_idle_recycle");
+  assert.equal(apmIdleEndReasonOf("turn_end"), "turn_end");
+});
+
+async function waitForCondition(predicate: () => boolean, label: string): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  while (!predicate()) {
+    if (Date.now() > deadline) assert.fail(`timed out: ${label}`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}

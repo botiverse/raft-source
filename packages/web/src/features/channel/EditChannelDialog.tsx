@@ -10,30 +10,27 @@ import {
   ListRowTitle,
   ListRowTop,
   Textarea,
+  helperText,
 } from "@botiverse/raft-ui";
-import { formatJointInviteRateLimited, jointDisconnectGuestRefusalMessage } from "../../utils/jointChannelLimit";
+import { jointDisconnectErrorText } from "../../utils/jointChannelLimit";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ChangeEvent, FormEvent, ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { formatNameValidationError } from "../../i18n/nameValidation";
-import { Archive, ArchiveRestore, Check, Info, Mail, Pencil, Server, SlidersHorizontal, Square, Trash2, Unplug } from "lucide-react";
+import { Archive, ArchiveRestore, DoorOpen, Info, Pencil, Server, SlidersHorizontal, Square, Trash2, Unplug } from "lucide-react";
 import { useChannelStore } from "../../store/channelStore";
 import { useServerStore } from "../../store/serverStore";
 import { showToast } from "../../components/toastBridge";
-import { useAuthStore } from "../../store/authStore";
 import { ChannelPreferencesSection } from "../../components/channel/ChannelPreferencesSection";
 import { ChannelAnnouncementField } from "../../components/channel/ChannelAnnouncementField";
 import { ChannelVisitorVisibleField } from "../../components/channel/ChannelVisitorVisibleField";
 import {
-  EXTERNAL_CHANNELS_FEATURE_FLAG_KEY,
   MAX_JOINT_CHANNEL_SERVERS,
   clearClockTimeout,
   setClockTimeout,
   validateNameReason,
-  validateServerSlugReferenceReason,
 } from "@botiverse/raft-shared";
 import Banner from "../../components/ui/Banner";
-import SectionEyebrow from "../../components/ui/SectionEyebrow";
 import SectionHeader from "../../components/ui/SectionHeader";
 import Tooltip from "../../components/ui/Tooltip";
 import { PHONE_MEDIA_QUERY } from "../../components/ui/NarrowDialog";
@@ -41,24 +38,22 @@ import { useMediaQuery } from "../../hooks/effectPrimitives";
 import ConfirmDialog from "../../components/ConfirmDialog";
 import LeaveChannelConfirmDialog from "../../components/channel/LeaveChannelConfirmDialog";
 import { useAppNavigate } from "../../hooks/useAppNavigate";
-import { useServerPermissions } from "../../hooks/useServerPermissions";
-import { useServerFeatureFlag } from "../../store/serverFeatureFlags";
+import { useChannelAuthority } from "../../hooks/useChannelAuthority";
+import { knownCapabilities } from "../../store/channelAuthorityStore";
 import FormField from "../../components/ui/FormField";
 import { ChannelSlackBridgeRow, useChannelSlackBridgeEditor } from "../../components/channel/ChannelSlackBridgeField";
-import SlugInput from "../../components/ui/SlugInput";
 import { useSidePanelEscapeStep } from "../../components/task/sidePanelEscape";
-import { useChannelConversionState } from "../../hooks/useChannelConversionState";
+import { useChannelConversionInProgress } from "../../hooks/useChannelConversionState";
 import JointAttachmentUploadSection, { useActiveAttachmentUploads } from "../../components/channel/JointAttachmentUploadSection";
-import { SameAdminJointNotice } from "../../components/channel/SameAdminJointNotice";
 import { JointServerDisconnectAction } from "../../components/channel/JointServerDisconnectAction";
 import { ConnectedServersMenu } from "../../components/channel/ConnectedServersMenu";
+import { OtherServersConnectRow } from "../../components/channel/OtherServersConnectRow";
 import { useConnectedByYou, useMemberConnectRows } from "../../components/channel/memberConnect";
 import { ArchivedNameCollisionBanner } from "../../components/channel/ArchivedNameCollisionBanner";
 import { parseArchivedNameCollision } from "../../components/channel/archivedNameCollision";
-import { LeaveChannelKindIcon } from "../../components/channel/channelKindIcon";
 import { ChannelDetailsIdentity } from "../../components/channel/ChannelDetailsSurface";
 import { channelDetailsExternal } from "../../components/channel/channelDetails";
-import { findSameAdminJointTarget, parseInvitedPeopleText } from "../../utils/jointSameAdmin";
+import { refusalSentenceOf } from "../../utils/apiErrorResponse";
 
 const CHANNEL_SETTINGS_FORM_ID = "channel-settings-form";
 
@@ -107,7 +102,6 @@ export function EditChannelDialog({
 }: EditChannelDialogProps) {
   const { formatMessage } = useIntl();
   const phone = useMediaQuery(PHONE_MEDIA_QUERY);
-  const { state: serverConversion, pendingCommand } = useChannelConversionState(channelId);
   const [name, setName] = useState(initialName);
   const [description, setDescription] = useState(initialDescription);
   // Read first (raft-design channel.md): the name and description turn into fields only after Edit.
@@ -119,19 +113,6 @@ export function EditChannelDialog({
   const saveStatusTimeoutRef = useRef<ReturnType<typeof setClockTimeout> | null>(null);
   const [saving, setSaving] = useState(false);
   const [archiveBusy, setArchiveBusy] = useState(false);
-  const [resendBusy, setResendBusy] = useState(false);
-  const [resendStatus, setResendStatus] = useState("");
-  const [resendError, setResendError] = useState("");
-  const resendStatusTimeoutRef = useRef<ReturnType<typeof setClockTimeout> | null>(null);
-  const [inviteServerSlug, setInviteServerSlug] = useState("");
-  const [invitePeopleText, setInvitePeopleText] = useState("");
-  const [inviteBusy, setInviteBusy] = useState(false);
-  const [inviteStatus, setInviteStatus] = useState("");
-  const [inviteTouched, setInviteTouched] = useState({ serverSlug: false, people: false });
-  const [inviteServerSlugServerError, setInviteServerSlugServerError] = useState("");
-  const [invitePeopleServerError, setInvitePeopleServerError] = useState("");
-  const [inviteSubmitError, setInviteSubmitError] = useState("");
-  const [inviteSameAdminConfirmed, setInviteSameAdminConfirmed] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [showArchiveConfirm, setShowArchiveConfirm] = useState(false);
   const [showVisibilityConfirm, setShowVisibilityConfirm] = useState(false);
@@ -142,41 +123,29 @@ export function EditChannelDialog({
   const restoreAllChannel = useChannelStore((s) => s.restoreAllChannel);
   const deleteChannel = useChannelStore((s) => s.deleteChannel);
   const disconnectJointChannel = useChannelStore((s) => s.disconnectJointChannel);
-  const resendJointChannelInvite = useChannelStore((s) => s.resendJointChannelInvite);
-  const inviteJointChannelServer = useChannelStore((s) => s.inviteJointChannelServer);
   const archiveChannel = useChannelStore((s) => s.archiveChannel);
   const unarchiveChannel = useChannelStore((s) => s.unarchiveChannel);
   const channels = useChannelStore((s) => s.channels);
   const channel = channels.find((c) => c.id === channelId);
-  const currentServerSlug = useServerStore((s) => s.current?.slug ?? null);
   const currentServerName = useServerStore((s) => s.current?.name ?? "");
   const serverPublicPageLive = useServerStore((s) => s.current?.publicPageLive);
-  const servers = useServerStore((s) => s.servers);
-  const currentUser = useAuthStore((s) => s.user);
-  // With external_channels_v1 on, inviting people outside the Server needs no
-  // conversion first (design v5.0 A1), and it is what converts a channel: the
-  // conversion section only follows a conversion already under way. Convert
-  // to joint is retired on every Server (#wg-rbac:#50), so there is no offer.
-  const externalChannels = useServerFeatureFlag(EXTERNAL_CHANNELS_FEATURE_FLAG_KEY);
-  // With it on, new server invitations and their resend are closed
-  // (#wg-rbac:45b37df9): pending ones stay listed until accepted or expired.
-  // Until the flag is read they wait too, so they never flash on a Server that has External.
-  const serverInviteOfferAllowed = externalChannels.resolved && !externalChannels.enabled;
+  // Inviting people outside the Server needs no conversion first (design
+  // v5.0 A1), and it is what converts a channel. Inviting another server and
+  // resending those invites are retired (#wg-rbac:45b37df9): pending ones stay
+  // listed until accepted or expired.
   const isJointChannel = channel?.type === "joint";
   const currentVisibility = channel?.type === "private" ? "private" : "public";
   const nextVisibility = currentVisibility === "private" ? "public" : "private";
   const isArchived = !!channel?.archivedAt;
-  const { capabilities } = useServerPermissions();
-  const effectiveCapabilities = channel?.channelCapabilities ?? capabilities;
+  // What the server says this viewer may do here; nothing while it is loading
+  // (the entries stay hidden). Never the viewer's own-server role in its place:
+  // a joint channel can be another server's.
+  const authority = useChannelAuthority(channelId);
+  const effectiveCapabilities = knownCapabilities(authority);
   const nav = useAppNavigate();
-  // A conversion to an external channel under way (the conversation's
-  // ChannelConversionStrip follows it and owns Retry and Cancel). The durable
-  // receipt, or a command this browser sent that has no receipt yet, keeps
-  // the completed external-channel settings and the private connect offer
-  // away until it settles; channel.type alone is not the authority.
-  const conversionInProgress = Boolean(pendingCommand) || serverConversion.command?.status === "pending" || Boolean(
-    serverConversion.job && ["pending", "running", "failed"].includes(serverConversion.job.status),
-  );
+  // A conversion under way keeps the completed external-channel settings and
+  // the private connect offer away until it settles.
+  const conversionInProgress = useChannelConversionInProgress(channelId);
   const showCompletedJointSettings = isJointChannel && !conversionInProgress;
   const {
     uploads: activeAttachmentUploads,
@@ -215,77 +184,35 @@ export function EditChannelDialog({
           status: channel.jointPeerStatus === "pending" ? "pending" as const : "active" as const,
         }]
       : [];
-  const jointServerLimitReached = jointServers.length >= MAX_JOINT_CHANNEL_SERVERS;
   // The host's owner/admin in the channel may disconnect another server
-  // (#wg-rbac:#52): this server hosts it, external_channels_v1 is on for it, and the
-  // channel's own federateChannels (host entry, inherited, can open it) is
+  // (#wg-rbac:#52): this server hosts it, and the channel's own federateChannels (host entry, inherited, can open it) is
   // the server's check. Never the server-wide fallback, nor the legacy
   // peer row (its id may be a slug).
   const canDisconnectJointServers = showCompletedJointSettings && channel?.jointRole === "host"
-    && externalChannels.enabled && channel.channelCapabilities?.federateChannels === true
+    && effectiveCapabilities.federateChannels === true
     && Boolean(channel.jointServers?.length);
   // The host leads the list (it may be this server: same row, listed once);
   // the rest keep the order the server sent.
   // A member connects a server they own or administer (#wg-rbac:#36): the
   // ⋯ on Connected servers' heading, drawn only when they have one to
-  // connect. A private channel takes one too (cindyz 38086073): it then
-  // shows Connected servers with its one row, this server as the host.
+  // connect. A private channel takes one too (cindyz 38086073), but has no
+  // other server yet: no Connected servers section listing only this one
+  // (it read as if others were connected), an Other servers row in Channel
+  // settings instead, opening the same dialog.
   const memberConnect = useMemberConnectRows(channel);
   const connectedByYou = useConnectedByYou(channelId);
   const currentServerRole = useServerStore((s) => s.current?.role ?? null);
-  const showPrivateConnectSection = channel?.type === "private" && !conversionInProgress && !isArchived && memberConnect.available;
-  const jointServerRows = showPrivateConnectSection
-    ? [{
-        serverId: channel.serverId ?? "current",
-        serverName: currentServerName,
-        serverSlug: currentServerSlug ?? "",
-        role: "host" as const,
-        status: "active" as const,
-        isCurrentServer: true,
-      }]
-    : [
-        ...jointServers.filter((server) => server.role === "host"),
-        ...jointServers.filter((server) => server.role !== "host"),
-      ];
+  const showPrivateConnectRow = channel?.type === "private" && !conversionInProgress && !isArchived && memberConnect.available;
+  const jointServerRows: Array<(typeof jointServers)[number] & { isCurrentServer?: boolean }> = [
+    ...jointServers.filter((server) => server.role === "host"),
+    ...jointServers.filter((server) => server.role !== "host"),
+  ];
   const memberConnectHostName = jointServerRows.find((server) => server.role === "host")?.serverName || currentServerName;
-  const hasCurrentServerPendingJointInvites = channel?.jointPendingInvites
-    ? channel.jointPendingInvites.some((invite) => invite.fromServerId === channel.serverId)
-    : channel?.jointPeerStatus === "pending";
-  const normalizedInviteServerSlug = inviteServerSlug.trim();
-  const normalizedInvitePeople = parseInvitedPeopleText(invitePeopleText);
-  // RFC 075 §4.5: inviting yourself on a server you administer connects
-  // directly (no email) once explicitly confirmed.
-  const inviteSameAdminTarget = findSameAdminJointTarget({
-    servers,
-    currentServerSlug,
-    user: currentUser,
-    targetServerSlug: normalizedInviteServerSlug,
-    invitedPeople: normalizedInvitePeople,
-  });
-  const inviteServerSlugValidation = validateServerSlugReferenceReason(normalizedInviteServerSlug);
-  const inviteFormValid =
-    inviteServerSlugValidation === null && normalizedInvitePeople.length > 0;
-  const inviteServerSlugValidationMessage = inviteServerSlugValidation?.code === "required"
-    ? formatMessage({ id: "channel.edit.inviteSlugRequired" })
-    : inviteServerSlugValidation?.code === "pattern"
-      ? formatMessage({ id: "channel.edit.inviteSlugPattern" })
-      : "";
-  const inviteServerSlugError = inviteServerSlugServerError || (
-    inviteTouched.serverSlug
-      ? inviteServerSlugValidationMessage
-      : ""
-  );
-  const invitePeopleError = invitePeopleServerError || (
-    inviteTouched.people && normalizedInvitePeople.length === 0
-      ? formatMessage({ id: "channel.edit.inviteePersonRequired" })
-      : ""
-  );
-  const hasInviteDraft = inviteServerSlug.length > 0 || invitePeopleText.length > 0;
   // Slack is no longer part of this draft: its own dialog applies it (ChannelSlackBridgeRow).
   // The name and description are a draft only while their fields are on screen: read first, the values follow the
   // channel (a rename by someone else, an archive) and are never a hidden draft that Save and close would write back.
   const isNameDescDirty = editing && canStartEditing && (name !== initialName || description !== initialDescription);
-  const isDirty = isNameDescDirty || hasInviteDraft;
+  const isDirty = isNameDescDirty;
 
   // Keep the host's dismissal guard current from COMMITTED state only.
   // Writing the ref during render is unsafe: an abandoned concurrent
@@ -299,14 +226,12 @@ export function EditChannelDialog({
     if (dirtyRef) dirtyRef.current = isDirty;
   }, [dirtyRef, isDirty]);
 
-  // The host can persist name/description through saveChanges(), but the
-  // Joint invitation form is an independent, explicit side effect. Keep the
-  // close prompt honest: while an unsent invitation draft exists it may only
-  // keep editing or explicitly discard, never claim it can save-and-close.
+  // The host persists name/description through saveChanges(): the close
+  // prompt may always offer save-and-close.
   useEffect(() => {
     // oxlint-disable-next-line react-doctor/no-event-handler
-    if (saveAndCloseAvailableRef) saveAndCloseAvailableRef.current = !hasInviteDraft;
-  }, [hasInviteDraft, saveAndCloseAvailableRef]);
+    if (saveAndCloseAvailableRef) saveAndCloseAvailableRef.current = true;
+  }, [saveAndCloseAvailableRef]);
 
   const clearSaveStatus = useCallback(() => {
     if (saveStatusTimeoutRef.current !== null) {
@@ -329,30 +254,7 @@ export function EditChannelDialog({
     if (saveStatusTimeoutRef.current !== null) {
       clearClockTimeout(saveStatusTimeoutRef.current);
     }
-    if (resendStatusTimeoutRef.current !== null) {
-      clearClockTimeout(resendStatusTimeoutRef.current);
-    }
   }, []);
-
-  const clearResendStatus = useCallback(() => {
-    if (resendStatusTimeoutRef.current !== null) {
-      clearClockTimeout(resendStatusTimeoutRef.current);
-      resendStatusTimeoutRef.current = null;
-    }
-    setResendStatus("");
-  }, []);
-
-  const showResendSuccess = useCallback((count: number) => {
-    clearResendStatus();
-    setResendStatus(formatMessage(
-      { id: "channel.edit.inviteResentCount" },
-      { count },
-    ));
-    resendStatusTimeoutRef.current = setClockTimeout(() => {
-      resendStatusTimeoutRef.current = null;
-      setResendStatus("");
-    }, 1500);
-  }, [clearResendStatus, formatMessage]);
 
   // Reset the name/description draft back to the last-saved values
   // (final6 in-section Cancel).
@@ -497,10 +399,8 @@ export function EditChannelDialog({
         }
       }
     } catch (err: unknown) {
-      const axiosErr = err as { response?: { data?: { error?: string; code?: string } } };
-      setError(axiosErr.response?.data?.code === "external_members_keep_private"
-        ? formatMessage({ id: "channel.externalInvite.error.keepPrivate" })
-        : axiosErr.response?.data?.error || formatMessage({ id: "channel.edit.failedUpdateVisibility" }));
+      // The server's sentence (external_members_keep_private only picked wording).
+      setError(refusalSentenceOf(err) ?? formatMessage({ id: "channel.edit.failedUpdateVisibility" }));
       setShowVisibilityConfirm(false);
     } finally {
       setVisibilityBusy(false);
@@ -532,102 +432,13 @@ export function EditChannelDialog({
     }
   }, [unarchiveChannel, channelId, formatMessage, onClose]);
 
-  const handleResendJointInvite = useCallback(async () => {
-    clearResendStatus();
-    setResendError("");
-    setResendBusy(true);
-    try {
-      const result = await resendJointChannelInvite(channelId);
-      showResendSuccess(result.resentCount);
-    } catch (err: unknown) {
-      const axiosErr = err as { response?: { data?: { error?: string } } };
-      setResendError(axiosErr.response?.data?.error || formatMessage({ id: "channel.edit.failedResendInvite" }));
-    } finally {
-      setResendBusy(false);
-    }
-  }, [clearResendStatus, resendJointChannelInvite, channelId, showResendSuccess, formatMessage]);
-
-  const handleInviteJointServer = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    setInviteTouched({ serverSlug: true, people: true });
-    setInviteStatus("");
-    setInviteSubmitError("");
-    setInviteServerSlugServerError("");
-    setInvitePeopleServerError("");
-    if (!inviteFormValid) return;
-    if (jointServerLimitReached) {
-      setInviteSubmitError(formatMessage({ id: "channel.edit.maxServers" }, { max: MAX_JOINT_CHANNEL_SERVERS }));
-      return;
-    }
-    if (inviteSameAdminTarget && !inviteSameAdminConfirmed) {
-      setInviteSubmitError(formatMessage({ id: "channel.jointInvite.sameAdmin.confirmRequired" }));
-      return;
-    }
-
-    setInviteBusy(true);
-    try {
-      const updated = await inviteJointChannelServer(channelId, {
-        targetServerSlug: normalizedInviteServerSlug,
-        invitedPeople: normalizedInvitePeople,
-        ...(inviteSameAdminTarget ? { sameAdmin: true } : {}),
-      });
-      // The server falls back to email if the direct accept fails, so read
-      // the outcome from the returned server list instead of assuming it.
-      const connectedDirectly = inviteSameAdminTarget !== null && updated.jointServers?.some(
-        (server) => server.serverSlug === inviteSameAdminTarget.slug && server.status === "active",
-      ) === true;
-      setInviteServerSlug("");
-      setInvitePeopleText("");
-      setInviteSameAdminConfirmed(false);
-      setInviteTouched({ serverSlug: false, people: false });
-      // Anyone else on the list was still emailed.
-      const emailedCount = connectedDirectly ? normalizedInvitePeople.length - 1 : normalizedInvitePeople.length;
-      setInviteStatus([
-        ...(connectedDirectly && inviteSameAdminTarget
-          ? [formatMessage({ id: "channel.jointInvite.sameAdmin.connected" }, { server: inviteSameAdminTarget.name })]
-          : []),
-        ...(emailedCount > 0
-          ? [formatMessage({ id: "channel.edit.inviteSentCount" }, { count: emailedCount })]
-          : []),
-      ].join(" "));
-    } catch (err: unknown) {
-      const axiosErr = err as { response?: { data?: { error?: string; code?: string; invitee?: string; targetServerSlug?: string; retryAfterSeconds?: number } } };
-      const data = axiosErr.response?.data;
-      const code = data?.code;
-      const message = code === "joint_free_server_limit"
-        ? formatMessage({ id: "channel.joint.freeServerLimit" })
-        : code === "joint_server_limit"
-          ? formatMessage({ id: "channel.joint.serverLimit" }, { max: MAX_JOINT_CHANNEL_SERVERS })
-          : code === "joint_invite_rate_limited"
-            ? formatJointInviteRateLimited(data?.retryAfterSeconds, formatMessage)
-            : data?.error || formatMessage({ id: "channel.edit.failedInviteServer" });
-      if (code === "joint_free_server_limit" || code === "joint_server_limit" || code === "joint_invite_rate_limited") {
-        setInviteSubmitError(message);
-      } else if (code === "joint_invitee_unavailable") {
-        // Read by code, not text: the message names "the target server".
-        setInvitePeopleServerError(data?.invitee && data.targetServerSlug
-          ? formatMessage({ id: "channel.jointInvite.error.inviteeUnavailable" }, { invitee: data.invitee, server: data.targetServerSlug })
-          : message);
-      } else if (/target server|current server|server slug|already in this joint channel/i.test(message)) {
-        setInviteServerSlugServerError(message);
-      } else if (/invited person|invitee|target server admin/i.test(message)) {
-        setInvitePeopleServerError(message);
-      } else {
-        setInviteSubmitError(message);
-      }
-    } finally {
-      setInviteBusy(false);
-    }
-  };
-
   const handleDisconnectJointChannel = useCallback(async () => {
     try {
       await disconnectJointChannel(channelId);
     } catch (err: unknown) {
-      // The confirm dialog shows the thrown error's text: Guests bound to this
-      // copy get the localized reason and the next step.
-      const guestRefusal = jointDisconnectGuestRefusalMessage(err, initialName, formatMessage);
-      throw guestRefusal ? new Error(guestRefusal) : err;
+      // The confirm dialog shows the thrown error's text: the server's
+      // sentence (Guests bound to this copy: why, and the next step).
+      throw new Error(jointDisconnectErrorText(err, currentServerName, formatMessage));
     }
     // Only after the server agreed: the channel just left the sidebar, so say
     // which server let go of which channel before moving the reader on.
@@ -686,28 +497,6 @@ export function EditChannelDialog({
     void cancelActiveAttachmentUpload(uploadId).catch(() => undefined);
   }, [cancelActiveAttachmentUpload]);
 
-  const handleInviteServerSlugChange = useCallback((e: ChangeEvent<HTMLInputElement>) => {
-    setInviteServerSlug(e.target.value);
-    setInviteSameAdminConfirmed(false);
-    setInviteServerSlugServerError("");
-    setInviteSubmitError("");
-    setInviteStatus("");
-  }, []);
-  const handleInviteServerSlugBlur = useCallback(
-    () => setInviteTouched((current) => ({ ...current, serverSlug: true })),
-    [],
-  );
-  const handleInvitePeopleChange = useCallback((e: ChangeEvent<HTMLTextAreaElement>) => {
-    setInvitePeopleText(e.target.value);
-    setInviteSameAdminConfirmed(false);
-    setInvitePeopleServerError("");
-    setInviteSubmitError("");
-    setInviteStatus("");
-  }, []);
-  const handleInvitePeopleBlur = useCallback(
-    () => setInviteTouched((current) => ({ ...current, people: true })),
-    [],
-  );
   const handleNameChange = useCallback((e: ChangeEvent<HTMLInputElement>) => {
     setName(e.target.value);
     setError("");
@@ -724,10 +513,10 @@ export function EditChannelDialog({
   // open external invites (cindyz: an unavailable action is hidden, not
   // explained); the server refuses it with external_members_keep_private.
   const publicBlockedByExternal = !isAllChannel && currentVisibility === "private" && externalMembersKeepPrivate;
-  // With external channels on, the host can't disconnect its own joint
-  // channel (the server refuses it, host_cannot_disconnect); only the other
-  // servers' copies show Disconnect, and the host reads what Archive does.
-  const hostCannotDisconnect = showCompletedJointSettings && channel?.jointRole === "host" && externalChannels.enabled;
+  // The host can't disconnect its own joint channel (the server refuses it,
+  // host_cannot_disconnect); only the other servers' copies show Disconnect,
+  // and the host reads what Archive does.
+  const hostCannotDisconnect = showCompletedJointSettings && channel?.jointRole === "host";
   const showVisibilityRow = !isJointChannel && showVisibilityAction && !publicBlockedByExternal;
   const showArchiveRow = !isAllChannel && Boolean(effectiveCapabilities.archiveChannels) && (showManageActions || isArchived);
   const canDeleteOrDisconnect = !isAllChannel && effectiveCapabilities.deleteChannels && !hostCannotDisconnect;
@@ -745,9 +534,9 @@ export function EditChannelDialog({
     && !isAllChannel
     && serverPublicPageLive !== false
     && channel.hasExternalRelation !== true;
-  const showVisitorVisible = channel?.channelCapabilities?.manageVisitorAccess === true
+  const showVisitorVisible = effectiveCapabilities.manageVisitorAccess === true
     && !isArchived
-    && (channel.type === "channel" || channel.type === "private");
+    && (channel?.type === "channel" || channel?.type === "private");
   const regularChannel = channel?.type === "channel" || channel?.type === "private";
   const showSlack = canEditChannel && !isArchived && regularChannel && bridgeEditor.available;
 
@@ -783,7 +572,7 @@ export function EditChannelDialog({
           <FormField
             label={formatMessage({ id: "channel.edit.nameLabel" })}
             htmlFor="channel-settings-name"
-            hint={isAllChannel ? formatMessage({ id: "channel.edit.allCannotRename" }) : undefined}
+            hint={isAllChannel ? helperText(formatMessage({ id: "channel.edit.allCannotRename" }), { why: "recovery", about: "channel name" }) : undefined}
           >
             <Input
               id="channel-settings-name"
@@ -800,7 +589,7 @@ export function EditChannelDialog({
             label={formatMessage({ id: "channel.edit.descriptionLabel" })}
             htmlFor="channel-settings-description"
             optional
-            hint={whoSees}
+            hint={helperText(whoSees, { why: "audience", about: "channel description" })}
           >
             <Textarea
               id="channel-settings-description"
@@ -856,7 +645,7 @@ export function EditChannelDialog({
   );
 
   // Connected servers (#wg-rbac:2ee0381d): a group of its own after the announcement, one row per server.
-  const showServers = (isJointChannel && showCompletedJointSettings) || showPrivateConnectSection;
+  const showServers = isJointChannel && showCompletedJointSettings;
   const serversSection = showServers && (
     <section className="stack-y-3" data-testid="channel-settings-joint-section">
       <SectionHeader
@@ -881,10 +670,10 @@ export function EditChannelDialog({
               <ConnectedServersMenu
                 channelId={channelId}
                 channelName={initialName}
-                channelType={showPrivateConnectSection ? "private" : "joint"}
+                channelType="joint"
                 hostName={memberConnectHostName}
                 // A Guest is bound to the host's copy: only there is this the host.
-                guest={currentServerRole === "guest" && (showPrivateConnectSection || channel?.jointRole === "host")}
+                guest={currentServerRole === "guest" && channel?.jointRole === "host"}
                 rows={memberConnect.rows}
               />
             )}
@@ -911,12 +700,6 @@ export function EditChannelDialog({
                 </ListRowDescription>
               </ListRowBody>
               <div className="flex shrink-0 items-center gap-2">
-                {/* External channels on: no plan chips (#wg-rbac:2ee0381d). */}
-                {"plan" in server && server.plan && !externalChannels.enabled && (
-                  <Badge appearance="outline" data-testid="channel-settings-joint-server-plan">
-                    {formatMessage({ id: server.plan === "paid" ? "channel.edit.serverPlanPaid" : "billing.free" })}
-                  </Badge>
-                )}
                 {/* A connected server needs no badge; a legacy pending row still says so (Q2). */}
                 {server.status !== "active" && (
                   <Badge appearance="soft" variant="warning" data-testid="channel-settings-joint-server-status">
@@ -933,63 +716,13 @@ export function EditChannelDialog({
       ) : (
         <p className="text-callout text-foreground-hint">{formatMessage({ id: "channel.edit.connectedMetaUnavailable" })}</p>
       )}
-      {capabilities.federateChannels && serverInviteOfferAllowed && hasCurrentServerPendingJointInvites && !isArchived && (
-        <div className="stack-y-2">
-          <div className="flex" data-testid="channel-settings-joint-resend-row">
-            <Button type="button" onClick={handleResendJointInvite} disabled={resendBusy} size="md" variant={resendStatus ? "success" : "outline"}>
-              {resendStatus ? <Check size={16} aria-hidden="true" /> : <Mail size={16} aria-hidden="true" />}
-              <span className="grid w-max whitespace-nowrap" data-testid="channel-settings-joint-resend-label-grid">
-                <span aria-hidden="true" className="invisible col-start-1 row-start-1">{formatMessage({ id: "channel.edit.resendInvite" })}</span>
-                <span aria-hidden="true" className="invisible col-start-1 row-start-1">{formatMessage({ id: "channel.edit.resending" })}</span>
-                <span aria-hidden="true" className="invisible col-start-1 row-start-1">{formatMessage({ id: "channel.edit.resendSuccess" })}</span>
-                <span className="col-start-1 row-start-1" data-testid="channel-settings-joint-resend-label">
-                  {resendBusy ? formatMessage({ id: "channel.edit.resending" }) : resendStatus ? formatMessage({ id: "channel.edit.resendSuccess" }) : formatMessage({ id: "channel.edit.resendInvite" })}
-                </span>
-              </span>
-            </Button>
-          </div>
-          {resendStatus && <span className="sr-only" role="status" aria-live="polite" data-testid="channel-settings-joint-resend-status">{resendStatus}</span>}
-          {resendError && <p className="text-caption font-semibold text-warning-strong" role="alert">{resendError}</p>}
-        </div>
-      )}
-      {capabilities.federateChannels && serverInviteOfferAllowed && !isArchived && (
-        <div className="stack-y-3" data-testid="channel-settings-joint-invite">
-          <SectionEyebrow as="div" tone="muted" role="heading" aria-level={4}>{formatMessage({ id: "channel.edit.inviteServerSection" })}</SectionEyebrow>
-          {jointServerLimitReached ? (
-            <p className="text-callout text-foreground-hint">{formatMessage({ id: "channel.edit.maxServers" }, { max: MAX_JOINT_CHANNEL_SERVERS })}</p>
-          ) : (
-            <form className="stack-y-3" data-testid="channel-settings-joint-invite-form" onSubmit={handleInviteJointServer} noValidate>
-              <FormField label={formatMessage({ id: "channel.edit.serverSlugLabel" })} htmlFor="channel-settings-joint-server-slug" error={inviteServerSlugError}>
-                <SlugInput id="channel-settings-joint-server-slug" name="targetServerSlug" type="text" value={inviteServerSlug} onChange={handleInviteServerSlugChange} onBlur={handleInviteServerSlugBlur} placeholder={formatMessage({ id: "channel.edit.serverSlugPlaceholder" })} required autoCapitalize="none" autoCorrect="off" spellCheck={false} aria-invalid={inviteServerSlugError ? "true" : undefined} disabled={inviteBusy} />
-              </FormField>
-              <FormField label={formatMessage({ id: "channel.edit.invitedPeopleLabel" })} hint={formatMessage({ id: "channel.edit.invitedPeopleHint" })} htmlFor="channel-settings-joint-invited-people" error={invitePeopleError}>
-                <Textarea id="channel-settings-joint-invited-people" name="invitedPeople" value={invitePeopleText} onChange={handleInvitePeopleChange} onBlur={handleInvitePeopleBlur} className="w-full" placeholder={formatMessage({ id: "channel.edit.invitedPeoplePlaceholder" })} rows={2} required data-invalid={Boolean(invitePeopleError)} disabled={inviteBusy} />
-              </FormField>
-              {inviteSameAdminTarget && (
-                <SameAdminJointNotice
-                  sourceServerName={currentServerName}
-                  targetServerName={inviteSameAdminTarget.name}
-                  confirmed={inviteSameAdminConfirmed}
-                  onConfirmedChange={setInviteSameAdminConfirmed}
-                  disabled={inviteBusy}
-                />
-              )}
-              <div className="flex" data-testid="channel-settings-joint-send-invite-row">
-                <Button type="submit" disabled={inviteBusy || !inviteFormValid} size="md" variant="outline" data-testid="channel-settings-joint-send-invite"><Mail size={16} aria-hidden="true" />{inviteBusy ? formatMessage({ id: "channel.edit.inviting" }) : formatMessage({ id: "channel.edit.sendInvite" })}</Button>
-              </div>
-              {inviteSubmitError && <Banner intent="warning" data-testid="channel-settings-joint-invite-submit-error">{inviteSubmitError}</Banner>}
-              {inviteStatus && <p className="text-caption text-foreground-hint" role="status">{inviteStatus}</p>}
-            </form>
-          )}
-        </div>
-      )}
     </section>
   );
 
   // Channel settings: the same for everyone in the channel, for who can manage it (raft-design channel.md). Its
   // name says whom it reaches, so the heading has no hint (stdrc 2026-11-10).
   const visibilityRow = showVisibilityRow && (
-    <ListRow variant="plain" interactive={false} data-testid="channel-settings-visibility">
+    <ListRow key="visibility" variant="plain" interactive={false} data-testid="channel-settings-visibility">
       <ListRowBody>
         <ListRowTitle id="channel-settings-visibility-label">
           {isAllChannel
@@ -1028,6 +761,18 @@ export function EditChannelDialog({
       <ChannelVisitorVisibleField key={`visitors-${channelId}`} channelId={channelId} visitorVisible={visitorVisible} canTurnOn={visitorVisibleCanTurnOn} disabled={saving} />
     ),
     showSlack && <ChannelSlackBridgeRow key="slack" editor={bridgeEditor} channelId={channelId} channelName={initialName} disabled={saving} />,
+    showPrivateConnectRow && (
+      <OtherServersConnectRow
+        key="other-servers"
+        channelId={channelId}
+        channelName={initialName}
+        channelType="private"
+        hostName={currentServerName}
+        guest={currentServerRole === "guest"}
+        rows={memberConnect.rows}
+        disabled={saving}
+      />
+    ),
   ].filter(Boolean);
   const channelSettingsSection = channelSettingsRows.length > 0 && (
     <section className="stack-y-3" data-testid="channel-settings-manage-group" aria-labelledby="channel-settings-manage-heading">
@@ -1043,13 +788,15 @@ export function EditChannelDialog({
   // only Delete or Disconnect, which can't be undone, is red. Archive, Leave and Stop all agents are ink: they
   // interrupt but can be undone, and their confirmations' buttons are orange (cindyz, #triage:f2e107f7).
   // Each keeps its confirmation. raft-ui's ListRow risk tones (0.87, list-row.md "An action's risk") color the icon
-  // and the title.
+  // and the title. Every row passes `action`, so all of them, colored or not, take an 18px icon (raft-ui 0.102.21,
+  // cindyz #proj-raft-ui:305ded79).
   const actionRow = ({ icon, label, onClick, disabled, tone, testId, ariaLabel }: {
     icon: ReactNode; label: string; onClick: () => void; disabled?: boolean; tone?: "danger"; testId: string; ariaLabel?: string;
   }) => (
     <ListRow
       key={testId}
       variant="plain"
+      action
       onClick={onClick}
       disabled={disabled}
       aria-label={ariaLabel}
@@ -1066,7 +813,7 @@ export function EditChannelDialog({
     showArchiveRow && (isArchived
       ? actionRow({ icon: <ArchiveRestore />, label: archiveBusy ? formatMessage({ id: "channel.edit.unarchiving" }) : formatMessage({ id: "channel.edit.unarchiveChannel" }), onClick: handleUnarchive, disabled: archiveBusy, testId: "channel-settings-archive-action" })
       : actionRow({ icon: <Archive />, label: formatMessage({ id: "channel.edit.archiveChannel" }), onClick: openArchiveConfirm, testId: "channel-settings-archive-action" })),
-    showLeaveAction && actionRow({ icon: <LeaveChannelKindIcon type={channel?.type} size={20} />, label: formatMessage({ id: "channel.edit.leaveChannel" }), onClick: openLeaveConfirm, testId: "channel-overflow-leave" }),
+    showLeaveAction && actionRow({ icon: <DoorOpen size={20} />, label: formatMessage({ id: "channel.edit.leaveChannel" }), onClick: openLeaveConfirm, testId: "channel-overflow-leave" }),
     showStopAgentsRow && actionRow({ icon: <Square />, label: formatMessage({ id: "message.chatPanel.overflow.stopAgents" }), ariaLabel: formatMessage({ id: "message.chatPanel.stopAllAgents" }), onClick: onStopAllAgents!, testId: "channel-overflow-stop-agents" }),
     showDeleteRow && (showCompletedJointSettings
       ? actionRow({ icon: <Unplug />, label: formatMessage({ id: "channel.edit.disconnectChannel" }), onClick: openDeleteConfirm, tone: "danger", testId: "channel-settings-delete-action" })

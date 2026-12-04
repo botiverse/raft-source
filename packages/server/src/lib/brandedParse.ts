@@ -1,6 +1,7 @@
 import type { Response } from "express";
 import type { Brand } from "@botiverse/raft-shared";
 import { UUID_RE } from "./messageId";
+import { refuse } from "./refusal";
 
 /**
  * Parse a branded-UUID id out of an untyped request body.
@@ -25,7 +26,7 @@ export function parseBrandedUuidFromBody<B extends string>(
   res: Response,
 ): Brand<string, B> | null {
   if (typeof raw !== "string" || !UUID_RE.test(raw)) {
-    res.status(400).json({ error: `Invalid ${fieldName}: must be a UUID` });
+    refuse(res, 400, { code: "invalid_request", error: `Invalid ${fieldName}: must be a UUID` });
     return null;
   }
   return brand(raw);

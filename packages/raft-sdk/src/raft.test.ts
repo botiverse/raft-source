@@ -119,13 +119,13 @@ test("createRaft names itself on every request, the Manual included; a caller's 
   ]);
   for (const call of seen) {
     assert.equal(call.client, "sdk", call.path);
-    assert.equal(call.capabilities, "manual-context-v1", call.path);
+    assert.equal(call.capabilities, "manual-context-v1,message-resolve-body-pages@1", call.path);
   }
 
   seen.length = 0;
   const named = createRaft({ serverUrl: "https://raft.example", credential, fetch: fetchStub, headers: { "X-Raft-Client": "my-runtime" } });
   assert.equal((await named.manual.get({ topic: "message", ...context })).ok, true);
-  assert.deepEqual(seen, [{ path: "/internal/agent-api/knowledge", client: "my-runtime", capabilities: "manual-context-v1" }]);
+  assert.deepEqual(seen, [{ path: "/internal/agent-api/knowledge", client: "my-runtime", capabilities: "manual-context-v1,message-resolve-body-pages@1" }]);
 });
 
 test("actions.withdraw takes back a question card: one POST with the id as given, the CLI's receipt, the answers when answered first, and tool calls in tool style", async () => {
@@ -149,7 +149,7 @@ test("actions.withdraw takes back a question card: one POST with the id as given
   assert.deepEqual(calls, [{ method: "POST", path: "/internal/agent-api/actions/1a2b3c4d/withdraw" }]);
   assert.equal(withdrawn.ok && withdrawn.state, "withdrawn");
   assert.equal(withdrawn.ok && withdrawn.data.messageId, id);
-  assert.equal(withdrawn.ok && withdrawn.text, `Question card withdrawn: message ${id} (short 1a2b3c4d, ref: deploy-1). @tenny can no longer answer it. No reply is posted for a withdrawal; this is your receipt.\n`);
+  assert.equal(withdrawn.ok && withdrawn.text, `Question card withdrawn: message ${id} (short 1a2b3c4d, ref: deploy-1). @tenny can no longer answer it. No reply is posted for a withdrawal; this is your receipt. If they already answered in a message, act on that answer and say so in one line; don't ask again.\n`);
 
   // The same through invoke (the model's tool call), and again: already withdrawn.
   answer = Response.json({ messageId: id, metadata: { kind: "action-card", state: "withdrawn", action }, alreadyWithdrawn: true });

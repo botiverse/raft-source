@@ -4,6 +4,10 @@
  * of when a computer comes online.
  */
 import { AssistantCannotUseComputerError, lockMachineTakingAgents } from "./computerAgents";
+import {
+  normalizeLegacyPiRuntimeConfig,
+  normalizeLegacyPiRuntimeId,
+} from "./piRuntimeWriteNormalizer";
 import { revokeRunnerCredentialsOffMachine } from "./agentCredentialService";
 import { agentConfigValues, recordAgentConfigChange } from "./agentConfigChangeEvents";
 import type { Server as SocketServer } from "socket.io";
@@ -187,7 +191,7 @@ export async function resolveHostedCindySetupState(input: {
  * revoked and the provision becomes a tombstone whose worker DELETEs the
  * provider agent), then the agent takes the computer runtime the owner picked.
  * Afterwards she follows the computer Cindy path: the daemon seeds her
- * workspace on first start and machine:online briefs her; the opener claim
+ * workspace on first start and machine:ready-accepted briefs her; the opener claim
  * keeps it to one opener.
  */
 export async function convertFailedHostedCindyToComputer(input: {
@@ -228,11 +232,13 @@ export async function convertFailedHostedCindyToComputer(input: {
     // Runtime columns only (her profile, name and role stay): the computer runtime and
     // seed the owner picked, on the computer they picked.
     const now = currentDate();
+    const runtime = normalizeLegacyPiRuntimeId(input.runtime);
+    const runtimeConfig = normalizeLegacyPiRuntimeConfig(input.runtimeConfig);
     const encryptOnWrite = await isAgentSecretWriteEncryptionEnabled(input.serverId, tx);
     const converted = await tx.update(agents).set({
-      runtime: input.runtime,
+      runtime,
       model: input.model,
-      runtimeConfig: encryptOnWrite ? sealAgentRuntimeConfig(input.agentId, input.runtimeConfig) : input.runtimeConfig,
+      runtimeConfig: encryptOnWrite ? sealAgentRuntimeConfig(input.agentId, runtimeConfig) : runtimeConfig,
       reasoningEffort: input.reasoningEffort,
       envVars: encryptOnWrite ? sealAgentEnvVars(input.agentId, input.envVars) : input.envVars,
       sessionId: null,
@@ -535,6 +541,7 @@ export async function provisionHostedCindy(input: {
       creatorType: "user",
       creatorId: input.ownerUserId,
       configChangeSource: "hosted_cindy_create",
+      raftAssignedHandle: true,
       afterInsert: async (tx, created) => {
         const [existing] = await tx.select({ agentId: agentRuntimeProvisions.agentId }).from(agentRuntimeProvisions).where(and(
           eq(agentRuntimeProvisions.serverId, input.serverId),

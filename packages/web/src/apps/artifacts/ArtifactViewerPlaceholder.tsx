@@ -20,12 +20,11 @@ import { PanelHeadLeadContext, RowExpandAction, useRowInRow } from "../../compon
 import { requestFocus } from "../../utils/focusRequest";
 import { artifactCardSeed } from "./artifactOpenIntent";
 import type { ArtifactLinkTarget } from "./artifactLinks";
-import { ArtifactLoadingArea, ArtifactSplashMetaPlaceholder, ArtifactSplashTitlePlaceholder } from "./ArtifactLoadingSplash";
+import { ArtifactLoadingArea, ArtifactSplashTitlePlaceholder } from "./ArtifactLoadingSplash";
 import { ArtifactVersionBadge } from "./ArtifactMessageCard";
-import { ArtifactMetaRow } from "./ArtifactMetaRow";
-import ArtifactScopeLabel from "./ArtifactScopeLabel";
 import { artifactHostOf, artifactOpenFocusReason, returnArtifactFocus, useArtifactViewerStore } from "./artifactViewerStore";
-import { WINDOW_TITLE_BAR } from "./artifactWindowTitleBar";
+import { ArtifactWindowFrameBar } from "./ArtifactWindowFrameBar";
+import type { ArtifactKind } from "@botiverse/raft-shared";
 
 /**
  * The side card while the viewer's code downloads (its first open before the
@@ -45,6 +44,7 @@ export default function ArtifactViewerPlaceholder({
   onClose,
   onRetry,
   inWindow = false,
+  fallbackWindowObject = null,
 }: {
   target: ArtifactLinkTarget;
   covering: boolean;
@@ -54,8 +54,12 @@ export default function ArtifactViewerPlaceholder({
   onClose: () => void;
   /** Set when the download failed: the body offers to try again. */
   onRetry?: () => void;
-  /** An Artifact's object window (ArtifactViewer `inWindow`): its head is the window's title bar, with no Expand or Close. */
+  /**
+   * An Artifact's object window (ArtifactViewer `inWindow`): its frame bar above the head (the title it knows, else
+   * the icon alone), the head its tool row with no title and no Expand or Close.
+   */
   inWindow?: boolean;
+  fallbackWindowObject?: { title: string | null; kind: ArtifactKind | null } | null;
 }) {
   const { formatMessage } = useIntl();
   const seed = useMemo(() => artifactCardSeed(target), [target]);
@@ -95,7 +99,14 @@ export default function ArtifactViewerPlaceholder({
       data-testid="artifact-viewer-placeholder"
       data-side-card-focus=""
     >
-      <PanelHeader {...(inWindow ? WINDOW_TITLE_BAR : null)}>
+      {/* As the viewer's (ArtifactViewer ViewerFrame), so the window has its title bar from its first paint. */}
+      {inWindow ? (
+        <ArtifactWindowFrameBar
+          title={seed?.title ?? fallbackWindowObject?.title ?? null}
+          kind={seed?.kind ?? fallbackWindowObject?.kind ?? null}
+        />
+      ) : null}
+      <PanelHeader>
         {covering ? (
           <PanelAction aria-label={closeLabel} onClick={onClose} className={ownBack ? undefined : "max-md:hidden"} data-testid="artifact-viewer-placeholder-back">
             <ArrowLeft />
@@ -105,18 +116,14 @@ export default function ArtifactViewerPlaceholder({
         <PanelHeaderContent>
           {seed ? (
             <PanelHeading>
-              <PanelTitle>{seed.title}</PanelTitle>
+              {/* In an object window the title is the frame bar's. */}
+              {inWindow ? null : <PanelTitle>{seed.title}</PanelTitle>}
               <PanelStatus><ArtifactVersionBadge version={seed.version} /></PanelStatus>
             </PanelHeading>
-          ) : failed ? null : (
+          ) : failed || inWindow ? null : (
             // As the viewer's own loading header with nothing known: still placeholders (ArtifactLoadingSplash).
             <PanelHeading><ArtifactSplashTitlePlaceholder /></PanelHeading>
           )}
-          {seed ? (
-            // The viewer's own meta row on a phone, as tall as the readers' stack, so nothing moves when it takes over;
-            // a desktop head is one line.
-            <ArtifactMetaRow text={<ArtifactScopeLabel home={seed.home} fromAnotherServer={seed.fromAnotherServer} />} phoneOnly />
-          ) : failed ? null : <ArtifactMetaRow text={<ArtifactSplashMetaPlaceholder />} phoneOnly />}
         </PanelHeaderContent>
         <PanelActions>
           {/* A column of the planned row (#189): the row's Expand (rule 5). */}

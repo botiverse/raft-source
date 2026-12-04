@@ -1,6 +1,5 @@
 import { fixturePasswordHash } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
-import { enableTaskV2ConversationsForServer } from "../test/integration/taskV2Flag";
 /**
  * tasks.last_activity_at, the Tasks page's activity time: stamped when a task
  * is created and when its status, assignee, title or description changes (in
@@ -83,7 +82,7 @@ test("creating a task stamps last_activity_at: createTasks, with an assignee, an
 
   const { tasks: [assigned] } = await taskService.createTasksWithAssignmentReceipt(
     channel.id, "user", owner.id, [{ title: "assigned" }],
-    { type: "user", id: member.id }, { assigneeName: member.name },
+    { type: "user", id: member.id },
   );
   await assertStamped(assigned!.id, "createTasksWithAssignmentReceipt");
 
@@ -149,7 +148,6 @@ async function waitFor<T>(label: string, fn: () => Promise<T | null | undefined 
 
 test("a chat message in the task's own conversation stamps last_activity_at; creating the conversation does not", async ({ app }) => {
   const { owner, server, channel } = await setup("act-conversation");
-  await enableTaskV2ConversationsForServer(server.id);
   const agent = await createAgent(server.id, `act-bot-${randomUUID().slice(0, 4)}`, { runtime: "claude" });
   await addAgent(channel.id, agent.id);
   app.app.set("agentOrchestrator", {

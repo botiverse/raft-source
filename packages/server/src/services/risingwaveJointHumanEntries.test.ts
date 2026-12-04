@@ -87,15 +87,14 @@ dbTest("RW joint membership is a subset of canonical access in every flag mode; 
   // Identity comparison uses the production predicate, including its host-bound
   // guest exception; only the strict computed arm excludes entry guests. The
   // separate compatibility arm above deliberately preserves guest CH rows.
-  const identity = (await db.execute<{ ordinary: boolean; guest_on: boolean; guest_off: boolean }>(sql`
-    SELECT ${jointEntryIdentitySql("sm", "p", [])} ordinary,
-      ${jointEntryIdentitySql("g", "p", "ungated")} guest_on,
-      ${jointEntryIdentitySql("g", "p", [])} guest_off
+  const identity = (await db.execute<{ ordinary: boolean; guest: boolean }>(sql`
+    SELECT ${jointEntryIdentitySql("sm", "p")} ordinary,
+      ${jointEntryIdentitySql("g", "p")} guest
     FROM (SELECT 'member'::text role, NULL::uuid guest_channel_id) sm,
       (SELECT 'guest'::text role, ${x.joint.channel.id}::uuid guest_channel_id) g,
       (SELECT 'host'::text role, ${x.joint.channel.id}::uuid local_channel_id, ${x.joint.jointChannel.id}::uuid joint_channel_id) p
   `)).rows[0];
-  assert.deepEqual(identity, { ordinary: true, guest_on: true, guest_off: false });
+  assert.deepEqual(identity, { ordinary: true, guest: true });
 });
 
 

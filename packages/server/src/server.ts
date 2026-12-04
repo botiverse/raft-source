@@ -2,6 +2,7 @@ import { jointDepartureRegistry, configureJointDepartureEffects } from "./servic
 import { jointMembershipDepartureEffects } from "./services/jointMembershipDepartureEffects";
 import { configureJointHostSideArchiveEffects, jointHostSideArchiveRegistry } from "./services/jointHostSideArchive";
 import { serverAdminNoticeRegistry } from "./services/serverAdminNoticeService";
+import { appAdminReviewDigestRegistry, checkAppAdminReviewDigest } from "./services/appAdminReviewDigest";
 import { getServerPlan } from "./services/planService";
 import { setAppSumoPlanChangeSink } from "./services/appSumoLifecycleService";
 import { startAppSumoReconciliationWorker } from "./services/appSumoReconciliationWorker";
@@ -19,8 +20,9 @@ import { serverDataExportProducer } from "./services/dataExport/serverProducer";
 import { featureFlagDefaultPolicyStartupLine } from "./services/featureFlagService";
 import { getChannelConversionAudienceCutover, applyChannelConversionAudienceRealtimeCutover } from "./services/channelConversionService";
 import { startChannelConversionWorker } from "./services/channelConversionWorker";
+import { startChannelConversionTaskLane } from "./services/channelConversionTasks";
 import { publishExternalConnection } from "./services/externalInviteConnectService";
-import { emitChannelConversionCompletion, emitChannelConversionState, emitJointLimitStateChange } from "./routes/channels";
+import { emitChannelConversionCompletion, emitChannelConversionState } from "./routes/channels";
 import "dotenv/config";
 
 // Safety net: log unhandled rejections instead of crashing the process
@@ -33,7 +35,7 @@ import { initDatabase, prewarmPrimaryPool, setDbTracer, startPoolMetricsReportin
 import { startMachineLivenessMetrics } from "./services/machineLivenessMetrics";
 import { getDbLivenessTracker } from "./dbLiveness";
 import { installAuditedGlobalFetch } from "./db/ambientTransaction";
-import { createApp } from "./app";
+import { createApp, webCorsOptions } from "./app";
 import { countSocketClients, setupSocket } from "./socket/index";
 import { setupMachineWebSocket } from "./routes/daemon";
 import { AgentOrchestrator } from "./services/agentOrchestrator";
@@ -45,10 +47,11 @@ import { startHostedRuntimeDailySpendWorker } from "./services/hostedRuntimeDail
 import { startMachineFirstConnectRecorder, startOnboardingFunnelWorker } from "./services/onboardingFunnel";
 import { triggerOwnerOnboardingOnAgentActivation } from "./services/onboardingService";
 import { startOnboardingHeldWakeRelease } from "./services/onboardingHeldWakes";
-import { setIO as setBillingIO, cleanupWebhookEvents } from "./services/billingService";
+import { setIO as setBillingIO, cleanupWebhookEvents, sweepStaleSubscriptions } from "./services/billingService";
 import { setActivityRealtimeIO } from "./services/activityRealtime";
 import { setObjectWatchRealtimeIO } from "./services/objectWatchRealtime";
-import { setListChangedRealtimeIO } from "./services/listChangedRealtime";
+import { setListChangedRealtimeIO, setPermissionUpdatesCommittedHook } from "./services/listChangedRealtime";
+import { scheduleAppPermissionUpdateNotices } from "./services/appPermissionUpdateNotices";
 import { setProductFeedbackUnreadRealtimeIO } from "./services/productFeedbackUnreadRealtime";
 import { startProductFeedbackUnreadReconcileWorker } from "./services/productFeedbackUnreadReconcile";
 import {
@@ -61,14 +64,20 @@ import { onConversationsRead } from "./services/notifications/retraction";
 import { cleanupExpiredSessions } from "./services/sessionService";
 import { firstPartyAppMaintenanceJobs, startFirstPartyAppIntervalJobs } from "./services/firstPartyAppJobs";
 import { pruneObjectEvents } from "./services/objectEventRetention";
+import { pruneAgentWorkerEvents } from "./services/workerEventsService";
 import { pruneMessageCardRevisions } from "./services/messageCardService";
 import { sweepObjectFiles } from "./services/objectFiles";
 import { pruneExpiredAgentApiIdempotencyKeys } from "./services/agentApiIdempotencyService";
 import { pruneRevokedRunnerAgentCredentials } from "./services/agentCredentialRetention";
+import { pruneExpiredAppInstallationTokens } from "./services/appInstallationTokenRetention";
 import { pruneCompletedJointMembershipRemovals } from "./services/jointMembershipRemovalRetention";
+import { pruneClosedComputerOutageOccurrences } from "./services/computerOutageRetention";
 import { pruneAgentUsage } from "./services/agentUsageService";
 import { pruneExpiredAgentAppEvents } from "./services/agentAppEventsService";
+import { pruneLapsedAppTopicChoices } from "./services/agentAppNotificationChoices";
+import { messageFailureAttrs } from "./tracing/queryTrace";
 import { serializeErrorForLog } from "./tracing/safeErrorLog";
+import { clientIpHashSaltProblem } from "./tracing/clientIpHash";
 import { recheckServerSsoDomains } from "./services/sso/ssoDomains";
 import { sweepExpiredSsoTransactions } from "./services/sso/ssoTransactions";
 import { sweepExpiredSamlAssertions } from "./services/sso/ssoSaml";
@@ -118,7 +127,6 @@ import { startAgentRuntimeApprovalWorker } from "./services/agentRuntimeApproval
 import { enforceDowngradeLimits } from "./services/downgradeEnforcement";
 import { sweepLapsedPrepaidServers } from "./services/prepaidProSweep";
 import { sendPrepaidProReminders } from "./services/prepaidProReminders";
-import { onJointLimitStateChanged, sweepJointOverLimit } from "./services/jointChannelLimitService";
 import { sweepExternalChannelFreezes } from "./services/externalChannelFreezeService";
 import { scrubDeviceAuthorizationRequesterDetails } from "./services/deviceAuthService";
 import { revokeKeysOfRevokedDeviceSessions } from "./services/deviceSessionKeys";
@@ -129,6 +137,7 @@ import { createServerTracerFromEnv } from "./tracing/serverTracer";
 import { initPrivacyModeFromEnv } from "./config/privacyMode";
 import { flushProductEventsBeforeExit, startProductEventIngestSummary } from "./services/productEventIngestSummary";
 import { productScopeDbStore } from "./services/productEventScopeDbWriter";
+import { startContinuousCpuProfilerFromEnv, stopContinuousCpuProfiler } from "./tracing/continuousCpuProfiler";
 import { cpuProfileSaturationUtilization, cpuProfileSummaryEnabled, startCpuProfileSummarySampler } from "./tracing/cpuProfileSummary";
 import { startEventLoopDelaySampler } from "./tracing/eventLoopDelay";
 import { startProcessMemorySampler } from "./tracing/processMemory";
@@ -139,8 +148,8 @@ import { startReplicationSlotMonitor } from "./db/replicationSlotMonitor";
 import { warmupServerWorkerPool } from "./services/workerPool/serverWorkerPool";
 import { setReplicaRouterTracer } from "./replicaRouter";
 import { resolveTraceDeploymentIdentity } from "./tracing/traceDeploymentIdentity";
-import { errorClassOf, recordTraceEvent, setDefaultTraceTracer, startDroppedTraceEventReporter, withTraceRoot } from "./tracing/semanticTrace";
-import { getFramedByOrigins, getWebCorsOriginOption } from "./config/appUrl";
+import { recordTraceEvent, setDefaultTraceTracer, startDroppedTraceEventReporter, withTraceRoot } from "./tracing/semanticTrace";
+import { getFramedByOrigins } from "./config/appUrl";
 import { readWebauthnRelyingParty } from "./services/secondFactor/webauthn";
 import { createSlackBridgeServerRuntimeFromEnv } from "./services/slackBridgeServerRuntime";
 import {
@@ -161,8 +170,6 @@ import { DAEMON_CAPABILITY_AGENT_FOCUS_V1, warmContractSchemas } from "@botivers
 const PORT = Number(process.env.PORT) || 3001;
 const DATABASE_URL = process.env.DATABASE_URL;
 const DATABASE_URL_READ_REPLICA = process.env.DATABASE_URL_READ_REPLICA;
-
-const CORS_ORIGIN = getWebCorsOriginOption();
 
 if (!DATABASE_URL) {
   console.error("DATABASE_URL environment variable is required");
@@ -213,6 +220,13 @@ try {
 } catch (err) {
   console.error(err instanceof Error ? err.message : err);
   process.exit(1);
+}
+
+// CLIENT_IP_HASH_SALT (tracing/clientIpHash.ts): optional, but a set and
+// malformed one silently records nothing, so say so once (never the value).
+{
+  const saltProblem = clientIpHashSaltProblem(process.env);
+  if (saltProblem) console.error(`[Slock] ${saltProblem}`);
 }
 
 // RisingWave is a hard dependency: Activity, followed-thread stats and sidebar
@@ -291,12 +305,13 @@ async function bootstrap() {
   // bounded identity (exception name / typeof); closed reasons live with each
   // call site inside the bridge.
   const reportSlackBridgeError = (site: string) => (error: unknown) => {
-    console.error(`[SlackBridge] ${site} failed:`, error);
+    const failure = messageFailureAttrs(error);
+    console.error(`[SlackBridge] ${site} failed`, failure);
     recordTraceEvent("server.slack_bridge.error", {
       site,
       outcome: "error",
       reason: "bridge_worker_threw",
-      error_class: errorClassOf(error),
+      ...failure,
     });
   };
   // Cross replica routed handlers and the hourly maintenance sweeps run outside
@@ -438,7 +453,7 @@ async function bootstrap() {
   setupMachineWebSocket(server, agentOrchestrator, serverTracer.tracer);
 
   // Setup Socket.io with auth (must be after machine WS to avoid intercepting /daemon/connect)
-  const io = setupSocket(server, CORS_ORIGIN);
+  const io = setupSocket(server, webCorsOptions());
   slackBridgeSocket = io;
   app.set("io", io);
   agentOrchestrator.setIO(io);
@@ -450,6 +465,9 @@ async function bootstrap() {
   setActivityRealtimeIO(io);
   setObjectWatchRealtimeIO(io);
   setListChangedRealtimeIO(io);
+  // Every committed permission-updates:changed also tells the Server's owners
+  // and admins about an App update waiting for them (#proj-apps:#99).
+  setPermissionUpdatesCommittedHook(scheduleAppPermissionUpdateNotices);
   setProductFeedbackUnreadRealtimeIO(io);
   // A marketplace review decision's side effects (marketplace_review_outbox), sent by the worker below.
   const marketplaceReviewSinks = marketplaceReviewSideEffectSinks({ io, agentOrchestrator });
@@ -458,7 +476,6 @@ async function bootstrap() {
   setActionCardScopeDbSink(getProductEventSink(app));
   // The connect worker's external_channel_connect_finished rows (it has no request to read the sink from).
   setExternalConnectWorkerProductEventSink(getProductEventSink(app));
-  onJointLimitStateChanged((parentJointId) => emitJointLimitStateChange(io, parentJointId));
 
   // Brief Cindy whenever she actually comes up — not only when a user happens to press a
   // button that starts her. A computer switched on the next morning wakes her through the
@@ -467,7 +484,7 @@ async function bootstrap() {
   startOnboardingBriefingOnActivation({ io, orchestrator: agentOrchestrator });
   // Onboarding wakes held for a per-turn runtime driver go once its process is idle.
   startOnboardingHeldWakeRelease({ orchestrator: agentOrchestrator });
-  // Hosted Cindy is briefed when her workspace import lands, not on machine:online.
+  // Hosted Cindy is briefed when her workspace import lands, not on machine:ready-accepted.
   registerHostedCindyTriggers({ io, orchestrator: agentOrchestrator, trigger: triggerOwnerOnboardingOnAgentActivation, tracer: serverTracer.tracer });
   // A hosted Cindy has no computer to fire her Day-2 recap; the server does.
   const hostedCindyRecapWorker = startHostedCindyRecapWorker({ io, orchestrator: agentOrchestrator, tracer: serverTracer.tracer });
@@ -498,6 +515,16 @@ async function bootstrap() {
     ).catch((err) => {
       console.error("[Slock] Prepaid lapse sweep failed:", serializeErrorForLog(err));
     });
+    // A Stripe subscription whose period ended without the webhook that moves
+    // it on (renewal, cancellation): re-read it from Stripe (billingService.ts
+    // sweepStaleSubscriptions). Without this, only a member's action refreshes it.
+    runBackgroundWork(
+      "server.background.maintenance",
+      { site: "stale_subscription_sweep" },
+      () => sweepStaleSubscriptions(),
+    ).catch((err) => {
+      console.error("[Slock] Stale subscription sweep failed:", serializeErrorForLog(err));
+    });
     // Prepaid Pro does not renew: email the owner 7 days and 1 day before it
     // ends, and when it ends (each once; prepaidProReminders.ts).
     runBackgroundWork(
@@ -506,16 +533,6 @@ async function bootstrap() {
       () => sendPrepaidProReminders(),
     ).catch((err) => {
       console.error("[Slock] Prepaid reminders failed:", serializeErrorForLog(err));
-    });
-    // Contract v0.3 §18.8: observe joints that went over their free-server
-    // cap with nobody posting, so the notice appears and the grace expires on
-    // time. Idempotent: only the first observation sets over_limit_since.
-    runBackgroundWork(
-      "server.background.maintenance",
-      { site: "joint_over_limit_sweep" },
-      () => sweepJointOverLimit(),
-    ).catch((err) => {
-      console.error("[Slock] Joint over-limit sweep failed:", serializeErrorForLog(err));
     });
     // The free plan's external channel freeze: the backstop for changes no
     // request path reconciled (a deleted server, a plan change outside the
@@ -640,6 +657,26 @@ async function bootstrap() {
     ).catch((err) => {
       console.error("[Slock] Marketplace review outbox cleanup failed:", serializeErrorForLog(err));
     });
+    // App Admin's review queues: one email to each Botiverse owner and admin
+    // when something waits and something new arrived (or a day passed), at most
+    // one digest per cycle across replicas (services/appAdminReviewDigest.ts; behind
+    // app_admin_review_digest_v0).
+    runBackgroundWork(
+      "server.background.maintenance",
+      { site: "app_admin_review_digest" },
+      () => checkAppAdminReviewDigest({ tracer: serverTracer.tracer }),
+    ).catch((err) => {
+      console.error("[Slock] App Admin review digest failed:", serializeErrorForLog(err));
+    });
+    // App installation tokens (10-minute TTL) are deleted 7 days after expiry
+    // (bounded batches per tick, one replica at a time).
+    runBackgroundWork(
+      "server.background.maintenance",
+      { site: "prune_expired_app_installation_tokens" },
+      () => pruneExpiredAppInstallationTokens(),
+    ).catch((err) => {
+      console.error("[Slock] App installation token cleanup failed:", serializeErrorForLog(err));
+    });
     // Who a joint disconnect removed (joint_membership_removals) is kept 90
     // days after its cleanup completed, then deleted; an unfinished
     // departure's rows never are (bounded batches per tick, one replica at a time).
@@ -649,6 +686,16 @@ async function bootstrap() {
       () => pruneCompletedJointMembershipRemovals(),
     ).catch((err) => {
       console.error("[Slock] Joint membership removal cleanup failed:", serializeErrorForLog(err));
+    });
+    // Computer outage occurrences, once closed (recovered or suppressed), are
+    // deleted 30 days later; an open one never is (bounded batches per tick,
+    // one replica at a time).
+    runBackgroundWork(
+      "server.background.maintenance",
+      { site: "prune_closed_computer_outage_occurrences" },
+      () => pruneClosedComputerOutageOccurrences(),
+    ).catch((err) => {
+      console.error("[Slock] Computer outage occurrence cleanup failed:", serializeErrorForLog(err));
     });
     // Agent token usage keeps 90 days (agentUsageService.ts; bounded batches, one replica at a time).
     runBackgroundWork("server.background.maintenance", { site: "prune_agent_usage_daily" }, () => pruneAgentUsage()).catch((err) => {
@@ -679,6 +726,14 @@ async function bootstrap() {
     ).catch((err) => {
       console.error("[Slock] Object event cleanup failed:", serializeErrorForLog(err));
     });
+    // Worker timelines (docs/contracts/worker-events.md) are kept 7 days (bounded batches per tick).
+    runBackgroundWork(
+      "server.background.maintenance",
+      { site: "prune_agent_worker_events" },
+      () => pruneAgentWorkerEvents(),
+    ).catch((err) => {
+      console.error("[Slock] Worker timeline cleanup failed:", serializeErrorForLog(err));
+    });
     // Card messages' revisions (RFC 082 §4.5) are kept 44 days after the
     // message was sent; the message keeps its current card (bounded batches per tick).
     runBackgroundWork(
@@ -696,6 +751,15 @@ async function bootstrap() {
       () => pruneExpiredAgentAppEvents(),
     ).catch((err) => {
       console.error("[Slock] Agent app event cleanup failed:", serializeErrorForLog(err));
+    });
+    // An agent's follow or unfollow of an App Topic is kept 30 days after the
+    // Topic's last event expires; then a reused ref is a new Topic (RFC 081 §15.10).
+    runBackgroundWork(
+      "server.background.maintenance",
+      { site: "prune_app_topic_choices" },
+      () => pruneLapsedAppTopicChoices(),
+    ).catch((err) => {
+      console.error("[Slock] App Topic choice cleanup failed:", serializeErrorForLog(err));
     });
     // change_log (incremental sync) partitions: created 14 days ahead, dropped
     // after the 7-day retention. Idempotent; one replica at a time.
@@ -825,7 +889,8 @@ async function bootstrap() {
   const firstPartyAppJobs = startFirstPartyAppIntervalJobs(agentOrchestrator);
   // Seat requests open longer than 7 days end, and what they held is cleared (task #10).
   const seatRequestExpiryWorker = startSeatRequestExpiryWorker(io, agentOrchestrator);
-  // Question cards past their expiresAt end as expired, and each agent is told (question-card spec §4.4).
+  // Question cards past their expiresAt end as expired, and each agent is told (question-card spec §4.4);
+  // other agents' cards past their 30 days are announced to their agents once (sweepExpiredActionCards).
   const questionCardExpiryWorker = startQuestionCardExpiryWorker(io, agentOrchestrator);
   const computerOutageNotificationWorker = startComputerOutageNotificationWorker();
   const agentMigrationReceiptOutboxWorker = startAgentMigrationReceiptOutboxWorker({
@@ -848,16 +913,28 @@ async function bootstrap() {
   const jointHostSideArchiveRecovery = startDurableTaskRecovery({ registry: jointHostSideArchiveRegistry, tracer: serverTracer.tracer, enabled: true });
   // Retired server-admin notices: queued rows are drained (completed, nothing sent), always, as above.
   const serverAdminNoticeRecovery = startDurableTaskRecovery({ registry: serverAdminNoticeRegistry, tracer: serverTracer.tracer, enabled: true });
+  // App Admin review digest emails whose send failed or was lost, one per recipient (services/appAdminReviewDigest.ts): always, as above.
+  // Prune and observe hourly: the other recoveries already do both every pass.
+  const appAdminReviewDigestRecovery = startDurableTaskRecovery({ registry: appAdminReviewDigestRegistry, tracer: serverTracer.tracer, enabled: true, maintenanceIntervalMs: 60 * 60_000 });
   // The data export kinds this process writes (docs/development/data-export.md); still behind data_export_v0.
   dataExportProducers.register(personalDataExportProducer).register(serverDataExportProducer);
   // Data exports whose inline run was lost (services/dataExport/runner.ts): always, as above.
   const dataExportRecovery = startDurableTaskRecovery({ registry: dataExportTaskRegistry, tracer: serverTracer.tracer, enabled: true });
-  const conversionWorker = startChannelConversionWorker(async job => {
-    applyChannelConversionAudienceRealtimeCutover(io, await getChannelConversionAudienceCutover(job.id));
-    if (job.status === "done" || job.status === "canceled" || job.status === "failed") await emitChannelConversionCompletion(io, job.id, job.sourceChannelId);
-    else await emitChannelConversionState(io, job.sourceChannelId);
-  }, sourceChannelId => emitChannelConversionState(io, sourceChannelId), slackBridge?.revalidateChannelPrivacy, serverTracer.tracer,
-  connection => publishExternalConnection({ io, orchestrator: agentOrchestrator }, connection));
+  // Pending conversion commands and external invites connecting: every 500 ms (channelConversionWorker.ts).
+  const conversionWorker = startChannelConversionWorker(sourceChannelId => emitChannelConversionState(io, sourceChannelId),
+    slackBridge?.revalidateChannelPrivacy, serverTracer.tracer,
+    connection => publishExternalConnection({ io, orchestrator: agentOrchestrator }, connection));
+  // Conversion jobs: their durable tasks' own lane (channelConversionTasks.ts), always, as above;
+  // a slice that moved a job wakes the connect pass (its connection goes on at once).
+  const conversionTaskLane = startChannelConversionTaskLane({
+    onProgress: async job => {
+      applyChannelConversionAudienceRealtimeCutover(io, await getChannelConversionAudienceCutover(job.id));
+      if (job.status === "done" || job.status === "canceled" || job.status === "failed") await emitChannelConversionCompletion(io, job.id, job.sourceChannelId);
+      else await emitChannelConversionState(io, job.sourceChannelId);
+    },
+    tracer: serverTracer.tracer,
+    onSliceEnd: changed => { if (changed) conversionWorker.wake(); },
+  });
   const channelMembershipRoleOutboxWorker = startChannelMembershipRoleOutboxWorker({ io, tracer: serverTracer.tracer });
   // Marketplace review decisions (App Admin's): agent:deleted and the credential revocation
   // signal for removed bots, permission-updates:changed; every 5 s, oldest-age gauge alongside.
@@ -874,13 +951,21 @@ async function bootstrap() {
   // and never throws; see db/poolPrewarm.ts.
   await prewarmPrimaryPool();
 
+  // Start continuous 10ms CPU profiling before `server.listen` accepts traffic
+  // when selected by CONTINUOUS_CPU_PROFILE_PERCENT, so V8's initial function-table
+  // walk finishes before `/health` or `/livez` serves requests.
+  const continuousCpuProfiler = startContinuousCpuProfilerFromEnv(serverTracer.tracer, {
+    env: process.env,
+    serviceInstanceId: traceDeploymentIdentity.serviceInstanceId,
+  });
+
   // Start server
   trackHttpServer(server);
   server.listen(PORT, () => {
     slackBridge?.start();
     console.log(`[Slock] Server listening on http://localhost:${PORT}`);
     serverTracer.tracer.emitEvent("slock.server.started", { surface: "server" });
-    const cpuProfileSampler = cpuProfileSummaryEnabled(process.env, traceDeploymentIdentity.serviceInstanceId)
+    const cpuProfileSampler = !continuousCpuProfiler && cpuProfileSummaryEnabled(process.env, traceDeploymentIdentity.serviceInstanceId)
       ? startCpuProfileSummarySampler(serverTracer.tracer, {
           instanceKey: traceDeploymentIdentity.serviceInstanceId,
           saturationUtilization: cpuProfileSaturationUtilization(process.env),
@@ -966,6 +1051,7 @@ async function bootstrap() {
     jointDepartureRecovery.stop();
     jointHostSideArchiveRecovery.stop();
     serverAdminNoticeRecovery.stop();
+    appAdminReviewDigestRecovery.stop();
     dataExportRecovery.stop();
     channelMembershipRoleOutboxWorker.stop();
     marketplaceReviewOutboxWorker.stop();
@@ -983,6 +1069,7 @@ async function bootstrap() {
       firstPartyAppJobsStopped,
     ]).then(() => undefined);
     conversionWorker.stop();
+    conversionTaskLane.stop();
     hostedCindyRecapWorker.stop();
     hostedRuntimeDailySpendWorker.stop();
     onboardingFunnelWorker.stop();
@@ -1135,6 +1222,7 @@ async function bootstrap() {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log("[Slock] Shutting down...");
+    stopContinuousCpuProfiler();
     // Fallback going-away: if the drain detector never fired (no metadata
     // endpoint, or the signal arrived without a drain window), close
     // long-lived connections now so they do not hold `server.close()` open

@@ -1,6 +1,7 @@
 import { fixturePasswordHash, tokenForHuman } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
 import assert from "node:assert/strict";
+import { vi } from "vitest";
 
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
@@ -9,8 +10,14 @@ import { productEvents, servers, userAnalyticsIds, users } from "../db/schema";
 import { PRODUCT_EVENT_SINK_APP_KEY } from "../services/productEventIngest";
 import type { ProductEventRow, ProductEventSink } from "../services/productEventScopeDbWriter";
 import { createServer } from "../services/serverService";
+import { ORIGIN_VERIFY_HEADER_VALUES_ENV } from "../lib/requestIngress";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
+const ORIGIN_SECRET = "0123456789abcdef0123456789abcdef";
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 async function seedVerifiedUser(email: string, name: string) {
   const db = getDb();
@@ -203,10 +210,12 @@ test("client events: registered events are stored under the analytics id only", 
   assert.deepEqual(await config.json(), { clientEventsAllowed: true });
 
   // Where and on what, derived from the request; the raw header values are never stored (cindyz / Tenny, 2026-10-14).
+  // The country only through our CloudFront (its origin secret: lib/requestIngress.ts).
+  vi.stubEnv(ORIGIN_VERIFY_HEADER_VALUES_ENV, ORIGIN_SECRET);
   const userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
   const res = await fetch(`${app.baseUrl}/api/product-events/batch`, {
     method: "POST",
-    headers: { ...authHeaders(token, server.id), "User-Agent": userAgent, "CloudFront-Viewer-Country": "DE" },
+    headers: { ...authHeaders(token, server.id), "User-Agent": userAgent, "CloudFront-Viewer-Country": "DE", "X-Origin-Verify": ORIGIN_SECRET },
     body: JSON.stringify({
       source: "web",
       app_version: "1.2.3",
@@ -242,6 +251,31 @@ test("client events: registered events are stored under the analytics id only", 
   });
   assert.doesNotMatch(JSON.stringify(store.rows), new RegExp(user.id), "the Raft user id must not reach the store");
   assert.equal(JSON.stringify(store.rows).includes("Win64"), false, "the raw user agent must not reach the store");
+  assert.equal(JSON.stringify(store.rows).includes(ORIGIN_SECRET), false, "the origin secret must not reach the store");
+});
+
+test("client events: once the origin secret is configured, a country header without it is not kept (before that, kept as today)", async ({ app }) => {
+  const user = await seedVerifiedUser("client-events-country@slock.test", "client-events-country");
+  const server = await createServer("Client Events Country", "client-events-country", user.id);
+  await getDb().update(users).set({ shareUsageData: true }).where(eq(users.id, user.id));
+  const token = await tokenForHuman(user.email);
+  const store = memoryProductEventSink();
+  app.app.set(PRODUCT_EVENT_SINK_APP_KEY, store.sink);
+  const send = async (extra: Record<string, string>) => {
+    const res = await fetch(`${app.baseUrl}/api/product-events/batch`, {
+      method: "POST",
+      headers: { ...authHeaders(token, server.id), "CloudFront-Viewer-Country": "DE", ...extra },
+      body: JSON.stringify({ source: "web", app_version: "1.2.3", events: [clientEvent("activity_open", { from: "rail" })] }),
+    });
+    assert.equal(res.status, 202);
+  };
+  // No secret configured (production today): kept as before, the transition branch.
+  await send({ "X-Origin-Verify": ORIGIN_SECRET });
+  vi.stubEnv(ORIGIN_VERIFY_HEADER_VALUES_ENV, ORIGIN_SECRET);
+  await send({});
+  await send({ "X-Origin-Verify": "not-the-secret" });
+  await send({ "X-Origin-Verify": ORIGIN_SECRET });
+  assert.deepEqual(store.rows.map((row) => row.properties.$country ?? null), ["DE", null, null, "DE"]);
 });
 
 test("client events: a malformed batch is rejected", async ({ app }) => {

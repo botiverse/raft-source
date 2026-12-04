@@ -86,6 +86,7 @@ const SPOKEN_KEYS: Readonly<Record<string, MessageId>> = {
   ArrowDown: "keyboardShortcuts.key.arrowDown",
   ArrowLeft: "keyboardShortcuts.key.arrowLeft",
   ArrowRight: "keyboardShortcuts.key.arrowRight",
+  Escape: "keyboardShortcuts.key.escape",
   "/": "keyboardShortcuts.key.slash",
   "\\": "keyboardShortcuts.key.backslash",
   ".": "keyboardShortcuts.key.period",
@@ -152,6 +153,14 @@ export function getGlobalSearchShortcutLabel(
 }
 
 /**
+ * `event.key` in lower case, or "" when the event has none: Chrome's autofill dispatches a synthetic
+ * keydown without `key`, and that must read as no shortcut rather than throw.
+ */
+function lowerKey(event: KeyboardShortcutEvent): string {
+  return typeof event.key === "string" ? event.key.toLowerCase() : "";
+}
+
+/**
  * Find (⌘F on Apple platforms, Ctrl+F elsewhere): Search in this thread, an Artifact's find in
  * page. Not with ⌥ or ⇧.
  */
@@ -159,7 +168,7 @@ export function isFindShortcut(
   event: KeyboardShortcutEvent,
   platform = typeof navigator === "undefined" ? "" : navigator.platform,
 ): boolean {
-  if (event.key.toLowerCase() !== "f") return false;
+  if (lowerKey(event) !== "f") return false;
   if (event.altKey || event.shiftKey) return false;
   return isApplePlatform(platform) ? !!event.metaKey && !event.ctrlKey : !!event.ctrlKey && !event.metaKey;
 }
@@ -170,7 +179,7 @@ export function isFindShortcut(
  */
 export function isDraftUndoShortcut(event: KeyboardShortcutEvent): boolean {
   if (!(event.metaKey || event.ctrlKey) || event.altKey) return false;
-  return event.key.toLowerCase() === "z" && !event.shiftKey;
+  return lowerKey(event) === "z" && !event.shiftKey;
 }
 
 /**
@@ -179,7 +188,7 @@ export function isDraftUndoShortcut(event: KeyboardShortcutEvent): boolean {
  */
 export function isDraftRedoShortcut(event: KeyboardShortcutEvent): boolean {
   if (!(event.metaKey || event.ctrlKey) || event.altKey) return false;
-  const key = event.key.toLowerCase();
+  const key = lowerKey(event);
   return (key === "z" && !!event.shiftKey) || (key === "y" && !event.shiftKey);
 }
 
@@ -200,7 +209,7 @@ export function isCommentShortcut(
   event: KeyboardShortcutEvent,
   platform = typeof navigator === "undefined" ? "" : navigator.platform,
 ): boolean {
-  if (event.code !== "KeyM" && event.key.toLowerCase() !== "m") return false;
+  if (event.code !== "KeyM" && lowerKey(event) !== "m") return false;
   if (!event.altKey || event.shiftKey) return false;
   return isApplePlatform(platform) ? !!event.metaKey && !event.ctrlKey : !!event.ctrlKey && !event.metaKey;
 }
@@ -254,7 +263,7 @@ export function isSystemScreenshotShortcut(
   event: KeyboardShortcutEvent,
   platform = typeof navigator === "undefined" ? "" : navigator.platform,
 ): boolean {
-  const key = event.key.toLowerCase();
+  const key = lowerKey(event);
   if (isApplePlatform(platform)) {
     return !!event.metaKey
       && !!event.shiftKey
@@ -269,7 +278,7 @@ function isMacScreenshotModifierPrelude(
   platform = typeof navigator === "undefined" ? "" : navigator.platform,
 ): boolean {
   if (!isApplePlatform(platform) || !event.metaKey || !event.shiftKey || event.altKey) return false;
-  const key = event.key.toLowerCase();
+  const key = lowerKey(event);
   return key === "meta" || key === "shift" || key === "control";
 }
 

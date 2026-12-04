@@ -140,11 +140,16 @@ async function installOn(db: Database, clientId: string, serverId: string, userI
   return install!;
 }
 
-async function token(db: Database, install: typeof oauthClientInstalls.$inferSelect, revokedAt: Date | null = null) {
+async function token(
+  db: Database,
+  install: typeof oauthClientInstalls.$inferSelect,
+  revokedAt: Date | null = null,
+  expiresAt: Date = new Date(Date.now() + 600_000),
+) {
   const [row] = await db.insert(oauthAppInstallationTokens).values({
     installationId: install.id, clientId: install.clientId, serverId: install.serverId,
     tokenHash: `fixture-hash-${randomUUID()}`, grantRevision: install.grantRevision, effectiveGroups: install.approvedGroups,
-    audience: "raft:app-installation-api", expiresAt: new Date(Date.now() + 600_000), revokedAt,
+    audience: "raft:app-installation-api", expiresAt, revokedAt,
   }).returning();
   return row!;
 }
@@ -316,6 +321,29 @@ test("the counts and revisions follow what changed: events only, nothing, no sou
   assert.deepEqual([suspendedResult.syncedInstallCount, suspendedResult.revokedTokenCount], [0, 0]);
   assert.deepEqual(await installRow(db, suspended.install!.id), suspended.install);
   assert.deepEqual((await tokensOf(db, suspended.install!.id)).map((row) => row.revokedAt), [null]);
+
+  // Already-expired tokens are not updated or counted in revokedTokenCount (#proj-stamp:#139).
+  const withExpired = await permissionApp(seed, db, { groups: ["agent", "server"], events: [], sourceInstall: { approvedGroups: ["agent"], subscribedEvents: [] } });
+  const expiredUnrevoked = await token(db, withExpired.install!, null, new Date(Date.now() - 60_000));
+  const expiredOlder = await token(db, withExpired.install!, null, new Date(Date.now() - 86_400_000));
+  const withExpiredResult = await approve(withExpired);
+  assert.deepEqual([withExpiredResult.syncedInstallCount, withExpiredResult.revokedTokenCount], [1, 1]);
+  const withExpiredTokens = await tokensOf(db, withExpired.install!.id);
+  const expiredMap = new Map(withExpiredTokens.map((row) => [row.id, row.revokedAt]));
+  assert.equal(expiredMap.get(expiredUnrevoked.id), null, "expired token must not be marked revoked");
+  assert.equal(expiredMap.get(expiredOlder.id), null, "older expired token must not be marked revoked");
+  assert.equal(withExpiredTokens.filter((row) => row.revokedAt !== null).length, 1, "only the 1 live token is revoked");
+
+  // When only expired tokens exist on the changed installation, revokedTokenCount is 0.
+  const onlyExpired = await permissionApp(seed, db, { groups: ["agent", "server"], events: [], sourceInstall: { approvedGroups: ["agent"], subscribedEvents: [] } });
+  // Expire the fixture's initial token and add another expired one.
+  await db.update(oauthAppInstallationTokens)
+    .set({ expiresAt: new Date(Date.now() - 120_000) })
+    .where(eq(oauthAppInstallationTokens.installationId, onlyExpired.install!.id));
+  await token(db, onlyExpired.install!, null, new Date(Date.now() - 3_600_000));
+  const onlyExpiredResult = await approve(onlyExpired);
+  assert.deepEqual([onlyExpiredResult.syncedInstallCount, onlyExpiredResult.revokedTokenCount], [1, 0]);
+  assert.deepEqual((await tokensOf(db, onlyExpired.install!.id)).map((row) => row.revokedAt), [null, null]);
 });
 
 test("an installation's groups and events count as changed exactly when the server's sorted comparison said so, duplicates included", async ({ db, seed }) => {

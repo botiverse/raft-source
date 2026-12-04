@@ -23,6 +23,16 @@ test("GET /api/avatars/pixel/:key.svg serves a known key, immutable", async ({ a
   assert.equal(response.headers.get("cache-control"), "public, max-age=31536000, immutable");
 });
 
+test("GET /api/avatars/pixel/:key.svg can be shown by an App on another site", async ({ app }) => {
+  // Apps get this URL as directory `avatar_url` and userinfo `picture` and put
+  // it in an <img> on their own origin; Helmet's same-origin CORP broke it.
+  for (const key of ["cat", "not-a-real-avatar"]) {
+    const response = await fetch(`${app.baseUrl}/api/avatars/pixel/${encode(key)}.svg`);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cross-origin-resource-policy"), "cross-origin");
+  }
+});
+
 test("GET /api/avatars/pixel/:key.svg still rejects a malformed key", async ({ app }) => {
   const response = await fetch(`${app.baseUrl}/api/avatars/pixel/not%20base64.svg`);
   assert.equal(response.status, 400);

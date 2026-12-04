@@ -6,7 +6,8 @@ import type { InstallationSnapshot, Session } from "@botiverse/oar";
 import type { AgentConfig } from "@botiverse/raft-shared";
 import { buildOpenCodeLaunchEnv, openCodeSessionRecordPath, writeOpenCodeSessionRecord } from "../drivers/opencode";
 import type { SpawnContext } from "../drivers/types";
-import { RuntimeExecutableNotFoundError } from "../spawnFailureErrors";
+import { parseWorkerName, workerKey } from "../worker/workerIdentity";
+import { RuntimeExecutableNotFoundError, RuntimeInstallationSetupError } from "../spawnFailureErrors";
 import { OarLaunchDeclined } from "./oarLaunch";
 import {
   createOpenGate,
@@ -207,6 +208,20 @@ test("prepare: OAR launches the command of OAR's own installation (a Windows npm
       prepareOpencodeOarLaunch(ctx({}, home), deps("x", { readInstallation: async () => ({ kind: "not_found" }) })),
       (error: unknown) => error instanceof RuntimeExecutableNotFoundError,
     );
+    // OAR 0.126's setup refusals are not a version matter: they fail the start (RuntimeInstallationSetupError), never "version unsupported".
+    const setupProblems: InstallationSnapshot[] = [
+      { kind: "unsupported", code: "unrecognized_executable", via: "executable", command: "/usr/local/bin/opencode", reason: "not OpenCode" },
+      { kind: "unsupported", code: "readiness_failed", via: "executable", command: "/usr/local/bin/opencode", reason: "--help failed" },
+      { kind: "unsupported", code: "unsupported_platform", reason: "not here" },
+    ];
+    for (const snapshot of setupProblems) {
+      await assert.rejects(
+        prepareOpencodeOarLaunch(ctx({}, home), deps("x", { readInstallation: async () => snapshot })),
+        (error: unknown) => error instanceof RuntimeInstallationSetupError && error.code === "runtime_config_invalid" && snapshot.kind === "unsupported" && error.setupCode === snapshot.code,
+      );
+    }
+    const tooOld: InstallationSnapshot = { kind: "unsupported", code: "version_unsupported", via: "executable", command: "/usr/local/bin/opencode", reason: "too old", installedVersion: "1.14.20" };
+    assert.equal(await declined(prepareOpencodeOarLaunch(ctx({}, home), deps("x", { readInstallation: async () => tooOld }))), "opencode_version_unsupported");
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
@@ -286,4 +301,35 @@ test("OAR upgrade check: OAR's OpenCode takes launchArgs, model, resume and sess
   assert.equal(v1.manualCompaction?.kind, "unsupported");
   assert.equal(v2.refusedSessionOptions?.fork, undefined, "OpenCode v2 allows fork");
   assert.equal(v2.manualCompaction?.kind, "supported");
+});
+
+test("prepare: a Worker launch skips the parent's OpenCode session record file (never reads or overwrites it)", async () => {
+  const home = mkdtempSync(path.join(os.tmpdir(), "oc-oar-worker-"));
+  try {
+    const recordPath = openCodeSessionRecordPath(home, "agent-1");
+    // Seed an existing parent 1.x record (and even an unreadable file later) to prove the Worker never reads or overwrites it.
+    writeOpenCodeSessionRecord(recordPath, { version: 1, sessionId: "ses_parent", opencodeMajor: 1, opencodeVersion: "1.18.35", recordedAt: "2026-11-01T00:00:00Z" });
+    const before = readFileSync(recordPath, "utf8");
+
+    const workerCtx = {
+      ...ctx({ sessionId: null }, home),
+      worker: { key: workerKey("agent-1", parseWorkerName("w1")!), cliStateDir: path.join(home, "w1-cli-state") },
+    };
+    const launch = await prepareOpencodeOarLaunch(workerCtx, deps("opencode v2.3.0"));
+    assert.equal(launch.options.resume, undefined);
+    assert.equal(launch.sessionOpened, undefined, "Worker launches do not record into the parent's OpenCode session file");
+    assert.equal(readFileSync(recordPath, "utf8"), before, "parent session record left untouched");
+
+    // Even if the parent's session record file is corrupt (and even if a sessionId were passed), a Worker launch skips reading/writing it.
+    writeFileSync(recordPath, "{corrupt json");
+    const launchWithCorruptParentRecord = await prepareOpencodeOarLaunch(
+      { ...workerCtx, config: { ...workerCtx.config, sessionId: "ses_parent" } },
+      deps("opencode v2.3.0"),
+    );
+    assert.equal(launchWithCorruptParentRecord.options.resume, undefined);
+    assert.equal(launchWithCorruptParentRecord.sessionOpened, undefined);
+    assert.equal(readFileSync(recordPath, "utf8"), "{corrupt json");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });

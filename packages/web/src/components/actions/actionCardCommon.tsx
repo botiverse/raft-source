@@ -3,17 +3,19 @@
 // the /api/actions mutations, the product-funnel events and the "Committed by"
 // line (also on the view-only card with no spec, ActionCard.tsx).
 
-import { useCallback } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
+import {
+  ACTION_CARD_TYPES_WITHOUT_AUTHORITY,
+  isActionCardReadOnlyInServer,
+} from "@botiverse/raft-shared";
 import {
   ACTION_CARD_ALREADY_EXECUTED_ERROR_CODE,
   ACTION_CARD_ALREADY_EXECUTED_STATUS,
   ACTION_CARD_FORM_INVALID_ERROR_CODE,
   ACTION_CARD_FORM_INVALID_STATUS,
-  ACTION_CARD_TYPES_WITHOUT_AUTHORITY,
-  isActionCardReadOnlyInServer,
-} from "@botiverse/raft-shared";
+} from "@botiverse/raft-shared/src/actionCardSpec";
 import type {
   ActionCardAlreadyExecutedBody,
   ActionCardFormInvalidBody,
@@ -26,6 +28,7 @@ import api from "../../api/client";
 import { markAgentFeedbackSent } from "../../feedback/agentFeedbackSentFlag";
 import { useServerPermissions } from "../../hooks/useServerPermissions";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
+import { isOutsideActionCardCarrier } from "./actionCardCarrierAccess";
 import { useAgentStore } from "../../store/agentStore";
 import { useAuthStore } from "../../store/authStore";
 import { useChannelStore } from "../../store/channelStore";
@@ -160,9 +163,19 @@ export function useActionCardEvents(messageId: string, metadata: Pick<ActionCard
  * even if realtime delivery lags or is missed.
  */
 export function useApplyActionCardMutation(channelId: string) {
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   return useCallback(
     (out: ActionCardMutationResponse): void => {
-      applyLocalMessagePatch({ id: out.messageId, channelId, actionMetadata: out.metadata });
+      applyLocalMessagePatch(
+        { id: out.messageId, channelId, actionMetadata: out.metadata },
+        { source: "action_card", expectHit: mountedRef.current },
+      );
     },
     [channelId],
   );
@@ -213,7 +226,7 @@ export type ActionCardFormSubmitFailure =
 export function readActionCardFormSubmitFailure(err: unknown, fallback: string): ActionCardFormSubmitFailure {
   const response = (err as { response?: { status?: number; data?: unknown } } | null)?.response;
   // The error body, untrusted: each branch checks the fields it reads.
-  const data = response?.data as Partial<Omit<ActionCardFormInvalidBody, "errorCode"> & Omit<ActionCardAlreadyExecutedBody, "errorCode"> & { errorCode: string }> | undefined;
+  const data = response?.data as Partial<Omit<ActionCardFormInvalidBody, "code" | "errorCode"> & Omit<ActionCardAlreadyExecutedBody, "code" | "errorCode"> & { errorCode: string }> | undefined;
   if (response?.status === ACTION_CARD_FORM_INVALID_STATUS && data?.errorCode === ACTION_CARD_FORM_INVALID_ERROR_CODE && Array.isArray(data.issues)) {
     return { kind: "invalid", issues: data.issues };
   }
@@ -300,17 +313,15 @@ export function useActionCardAccess({ messageId, metadata, channelId, parentChan
     : currentServerRole === "guest"
         && (carrierChannel?.joined !== true || !ACTION_CARD_TYPES_WITHOUT_AUTHORITY.has(metadata.action.type))
       ? { id: "actionCard.blocked.guest" as const }
-      : !carrierChannel || (
-          currentServerRole !== "owner"
-          && currentServerRole !== "admin"
-          && carrierChannel.type !== "dm"
-          && carrierChannel.joined !== true
-        )
+      : isOutsideActionCardCarrier(carrierChannel, currentServerRole)
         ? { id: "actionCard.blocked.notMember" as const }
         : metadata.action.type === "agent:create" && !capabilities.createAgents
           ? { id: "actionCard.blocked.needCreateAgents" as const }
           : metadata.action.type === "agent:migrate" && !canMigrateAgent
             ? { id: "actionCard.blocked.needMigrateAgents" as const }
+          // Invites outside the server go from its owners and admins (actionCardAuthority: federateChannels).
+          : metadata.action.type === "channel:invite_external" && !capabilities.federateChannels
+            ? { id: "actionCard.blocked.needFederateChannels" as const }
           : metadata.action.type === "seats:add" && !(role === "owner" && capabilities.manageBilling)
             ? { id: "actionCard.blocked.ownerOnly" as const }
             // Asked of someone else: the person asked answers, by their id (never the handle the agent wrote).
@@ -349,14 +360,14 @@ export function useActionCardAccess({ messageId, metadata, channelId, parentChan
     canOperateCard: blockedReason === null,
     blockedReasonText,
     blockedReasonId: `action-card-blocked-${messageId}`,
-    runsOnTargetServer: Boolean(targetServerName && carrierChannel?.type === "joint"),
   };
 }
 
 /**
  * "Committed by <user> · <time>" on a done card, with a spec or not (DS
  * `.rf-action__done`): the name in ink, the time in Space Mono. A question
- * card says "Answered by <user>" (question-card spec §8).
+ * card says "Answered by <user>" (question-card spec §8), an invite card
+ * "Handled by <user>", whatever was sent or connected (#wg-rbac:#123).
  */
 export function CommittedByLine({ metadata }: { metadata: ActionCardMetadata }) {
   const { formatMessage } = useIntl();
@@ -366,7 +377,7 @@ export function CommittedByLine({ metadata }: { metadata: ActionCardMetadata }) 
   return (
     <>
       {formatMessage(
-        { id: metadata.action.type === "question:ask" ? "actionCard.question.answeredBy" : "actionCard.committedBy" },
+        { id: metadata.action.type === "question:ask" ? "actionCard.question.answeredBy" : metadata.action.type === "channel:invite_external" ? "actionCard.inviteExternal.handledBy" : "actionCard.committedBy" },
         {
           user: metadata.executedByUserName,
           n: (c: ReactNode) => <span key="n" className="font-semibold text-foreground">{c}</span>,

@@ -20,7 +20,7 @@ import { createHash } from "node:crypto";
 import { AGENT_INBOX_OBJECT_REF_MAX_CHARS, AGENT_INBOX_OBJECT_REF_PATTERN, currentDate } from "@botiverse/raft-shared";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { thirdPartyAgentEvents } from "../db/schema";
-import type { AgentOrchestrator } from "./agentOrchestrator";
+import type { AgentMessageDeliveryResult, AgentOrchestrator } from "./agentOrchestrator";
 import {
   buildThirdPartyAgentMessage,
   claimQueuedThirdPartyAgentEventForDelivery,
@@ -52,6 +52,13 @@ export async function createSystemAppAgentEvent(input: {
    * the notice outbox reads it (services/firstPartyAppHost.ts).
    */
   eventKey?: string | null;
+  /**
+   * `inbox`: listed in the agent's inbox item only, never pushed: written
+   * with `wake_coalesced_at` set, which every push and re-delivery path
+   * skips (as an App's `delivery: "inbox"` event, createThirdPartyAgentEvent).
+   * The caller decides it can be seen there (inboxOnlyDeliveryUnavailable).
+   */
+  delivery?: "wake" | "inbox";
 }): Promise<SystemAppAgentEvent> {
   const now = input.now ?? currentDate();
   if (input.objectRef != null && (input.objectRef.length > AGENT_INBOX_OBJECT_REF_MAX_CHARS || !AGENT_INBOX_OBJECT_REF_PATTERN.test(input.objectRef))) {
@@ -74,6 +81,8 @@ export async function createSystemAppAgentEvent(input: {
     updatedAt: now,
     objectRef: input.objectRef ?? null,
     relatedChannelId: input.relatedChannelId ?? null,
+    delivery: input.delivery ?? "wake",
+    wakeCoalescedAt: input.delivery === "inbox" ? now : null,
   }).returning();
   // INSERT ... RETURNING with no conflict clause returns the row or throws.
   if (!created) throw new Error("system app agent event insert returned no row");
@@ -98,6 +107,7 @@ export async function deliverSystemAppAgentEvent(input: {
   event: SystemAppAgentEvent;
   deliverer: SystemAppAgentEventDeliverer;
   onDeliveryError?: (err: unknown) => void;
+  onDeliveryResult?: (result: AgentMessageDeliveryResult | undefined) => void;
 }): Promise<boolean> {
   // An event on an inbox item that is already unread joins it without a new wake (#wg-ax:#24).
   if (input.event.systemApp && await coalesceWakeIntoUnreadItem(input.event, input.event.systemApp)) return false;
@@ -111,7 +121,8 @@ export async function deliverSystemAppAgentEvent(input: {
   try {
     // Built after the claim and inside the try, as the inline callers did: a
     // build failure releases the claim like a failed push.
-    await input.deliverer.deliverMessage(input.event.agentId, buildSystemAppAgentMessage(input.event));
+    const result = await input.deliverer.deliverMessage(input.event.agentId, buildSystemAppAgentMessage(input.event));
+    input.onDeliveryResult?.(result);
     return true;
   } catch (err) {
     await releaseThirdPartyAgentEventDeliveryClaim(input.event.id);

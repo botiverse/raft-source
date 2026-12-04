@@ -8,8 +8,8 @@ import type { ArtifactNews } from "./artifactNews";
 
 /**
  * Settled (#334): someone who may comment on an Artifact marked it done, no longer a draft under discussion; Working
- * is everything else. The card says so (`settled`, `reopened`) only where the Artifact's server has
- * `artifact_settled_v0` on and the reader isn't an outsider to it; absent otherwise, and then nothing of it is shown
+ * is everything else. The card says so (`settled`, `reopened`) where the reader isn't an outsider to it (and the
+ * source supports Settled); absent otherwise, and then nothing of it is shown
  * or offered anywhere (no tag, no Settle in a menu, no Working / Other on the home page).
  */
 export const settledShown = (card: Pick<ArtifactCard, "settled">): boolean => card.settled !== undefined;

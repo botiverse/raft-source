@@ -668,3 +668,22 @@ test("readCommandVersion on Windows uses merged Machine and User environment", (
   assert.ok(capturedEnv);
   assert.equal(capturedEnv?.Path, "C:\\ExplicitBin;C:\\MachineBin;C:\\Users\\test\\AppData\\Local\\cursor-agent");
 });
+
+test("#triage:#630: every synchronous probe child (env read, Get-Command, which, --version) is started with windowsHide", () => {
+  const calls: Array<{ command: string; windowsHide: unknown }> = [];
+  const execFileSyncFn: typeof execFileSync = ((command: string, args?: readonly string[], options?: { windowsHide?: unknown }) => {
+    calls.push({ command, windowsHide: options?.windowsHide });
+    if (command === "powershell.exe" && args?.[3]?.includes("foreach ($scope")) return Buffer.from("{}");
+    if (command === "powershell.exe") return Buffer.from("C:\\bin\\tool.exe\r\n");
+    if (command === "which") return Buffer.from("/usr/bin/tool\n");
+    return Buffer.from("tool 1.0.0\n");
+  }) as typeof execFileSync;
+
+  assert.equal(resolveCommandOnPath("tool", { platform: "win32", env: { Path: "C:\\bin" }, execFileSyncFn, existsSyncFn: () => true }), "C:\\bin\\tool.exe");
+  assert.equal(readCommandVersion("tool", [], { platform: "win32", env: { Path: "C:\\bin" }, execFileSyncFn }), "tool 1.0.0");
+  assert.equal(resolveCommandOnPath("tool", { platform: "linux", env: { PATH: "/usr/bin" }, execFileSyncFn }), "/usr/bin/tool");
+
+  // env read + Get-Command, env read + --version, which.
+  assert.deepEqual(calls.map((call) => call.command), ["powershell.exe", "powershell.exe", "powershell.exe", "tool", "which"]);
+  assert.deepEqual(calls.filter((call) => call.windowsHide !== true), []);
+});

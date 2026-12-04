@@ -30,7 +30,7 @@ import argon2 from "argon2";
 import { and, eq, gt, isNotNull, isNull, lt, or, sql, type SQL } from "drizzle-orm";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { deviceAuthorizationRevokeTokens, deviceAuthorizations, deviceLoginGrants, integrationAuditEvents, users, type DeviceAuthorizationMode, type DeviceLoginGrantKind, type DeviceLoginRevokeReason, type SessionScope, type RequestSessionScope } from "../db/schema";
-import type { DeviceLoginGrantRequest } from "./deviceLoginGrantService";
+import { isHandoverBoundGrant, type DeviceLoginGrantRequest } from "./deviceLoginGrantService";
 import { attachableServer, keyableAgent } from "./deviceLoginGrantChoices";
 import { addTraceEvent } from "../tracing/semanticTrace";
 import { sendDeviceLoginEmail } from "./emailService";
@@ -42,6 +42,7 @@ import { closeDeviceSessionKeys, deviceSessionKeyReach, revokeKeysOfRevokedDevic
 import { approvedGrantReach } from "./approverSessionGrants";
 import { runSecurityRevokeCascade } from "./securityRevokeCascade";
 import { hashOneTimeCode, isLoopbackReturnUri, isPkceChallenge, loopbackCallbackUrl, pkceVerifierMatches } from "./loopbackRedirect";
+import { handoverApprovableBy } from "./computerHandoverService";
 
 // Raw device_code entropy (base64url). user_code is a short human-typed
 // code; device_code is the long secret polled by the client.
@@ -281,6 +282,8 @@ async function insertDeviceAuthorization(
       os: grant.os,
       requestedAgentId: grant.agentId,
       requestedUserAgent: requesterUserAgent,
+      handoverId: grant.handover?.handoverId ?? null,
+      handoverComputerId: grant.handover?.computerId ?? null,
     }).returning({ id: deviceLoginGrants.id });
     return { authorizationId: row!.id, grantId: inserted!.id };
   });
@@ -377,6 +380,10 @@ export interface DescribedDeviceLoginGrant {
   hostname: string | null;
   os: string | null;
   requestedAgentId: string | null;
+  /** A computer_migrate grant bound to a handover (#599 PR B; either id set). */
+  handoverBound: boolean;
+  /** Its handover, when that id is still set. */
+  handoverId: string | null;
 }
 
 export type DescribeDeviceAuthorizationResult =
@@ -426,6 +433,8 @@ export async function describeDeviceAuthorization(input: DeviceAuthorizationLoca
       hostname: deviceLoginGrants.hostname,
       os: deviceLoginGrants.os,
       requestedAgentId: deviceLoginGrants.requestedAgentId,
+      handoverId: deviceLoginGrants.handoverId,
+      handoverComputerId: deviceLoginGrants.handoverComputerId,
     })
     .from(deviceAuthorizations)
     .leftJoin(deviceLoginGrants, eq(deviceLoginGrants.deviceAuthorizationId, deviceAuthorizations.id))
@@ -444,6 +453,8 @@ export async function describeDeviceAuthorization(input: DeviceAuthorizationLoca
           hostname: row.hostname,
           os: row.os,
           requestedAgentId: row.requestedAgentId,
+          handoverBound: isHandoverBoundGrant(row),
+          handoverId: row.handoverId,
         }
       : null,
     userCode: row.userCode,
@@ -538,6 +549,8 @@ export async function approveDeviceAuthorization(input: DeviceAuthorizationLocat
       expiresAt: deviceAuthorizations.expiresAt,
       grantId: deviceLoginGrants.id,
       grantKind: deviceLoginGrants.kind,
+      handoverId: deviceLoginGrants.handoverId,
+      handoverComputerId: deviceLoginGrants.handoverComputerId,
     })
     .from(deviceAuthorizations)
     .leftJoin(deviceLoginGrants, eq(deviceLoginGrants.deviceAuthorizationId, deviceAuthorizations.id))
@@ -562,6 +575,14 @@ export async function approveDeviceAuthorization(input: DeviceAuthorizationLocat
     if (row.grantKind === "computer_attach" || row.grantKind === "computer_migrate") {
       if (typeof selection.serverId !== "string" || !UUID_RE.test(selection.serverId)) return { ok: false, error: "grant_selection_required" };
       if (!await attachableServer(input.userId, selection.serverId)) return { ok: false, error: "grant_selection_not_allowed" };
+      // Bound to a handover (#599 PR B): only its designee approves it, for the
+      // handover's own server, while it is pending. Accept checks it all again.
+      if (isHandoverBoundGrant(row)) {
+        const approvable = row.handoverId && row.handoverComputerId
+          ? await handoverApprovableBy({ handoverId: row.handoverId, computerId: row.handoverComputerId, userId: input.userId })
+          : null;
+        if (!approvable || approvable.serverId !== selection.serverId) return { ok: false, error: "grant_selection_not_allowed" };
+      }
       pick = { serverId: selection.serverId, agentId: null };
     } else if (row.grantKind === "agent_key") {
       if (typeof selection.agentId !== "string" || !UUID_RE.test(selection.agentId)) return { ok: false, error: "grant_selection_required" };
@@ -690,7 +711,7 @@ export type ConsumeDeviceAuthorizationResult =
        * The device session issued for a login that asked for one; null for a
        * one-time grant (the route issues what the grant asks for).
        */
-      session: { sessionId: string; familyId: string; refreshToken: string } | null;
+      session: { sessionId: string; familyId: string; scope: SessionScope; issuedClientPlatform: string | null; refreshToken: string; expiresAt: Date } | null;
     }
   | { ok: false; error: ConsumeDeviceAuthorizationError };
 
@@ -866,8 +887,8 @@ async function consumeVerifiedDeviceAuthorization(
     // proofForDeviceLogin): a long-lived device session, and the approval
     // check has no time limit. `approverFamilyId` is passed only for its SSO
     // facts (RFC 083 §6.2), which createSession copies with their original time.
-    const { sessionId, familyId, refreshToken } = await createSession(await proofForDeviceLogin(userId, current.approverFamilyId), tx, { scope: "device" });
-    return { ok: true, grantId: row.id, approvedByUserId: userId, session: { sessionId, familyId, refreshToken } };
+    const { sessionId, familyId, scope, issuedClientPlatform, refreshToken, expiresAt } = await createSession(await proofForDeviceLogin(userId, current.approverFamilyId), tx, { scope: "device" });
+    return { ok: true, grantId: row.id, approvedByUserId: userId, session: { sessionId, familyId, scope, issuedClientPlatform, refreshToken, expiresAt } };
   });
 }
 

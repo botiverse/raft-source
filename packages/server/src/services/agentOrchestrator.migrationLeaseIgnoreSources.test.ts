@@ -4,6 +4,7 @@ import {
   AGENT_MIGRATION_TARGET_IGNORE_SOURCES_CAPABILITY,
   AGENT_MIGRATION_TARGET_IGNORED_PARTIAL_CAPABILITY,
   AGENT_MIGRATION_TARGET_SKIPPED_UNREADABLE_CAPABILITY,
+  AGENT_MIGRATION_TARGET_IGNORE_LINES_NOT_APPLIED_CAPABILITY,
 } from "@botiverse/raft-shared";
 import { AgentOrchestrator } from "./agentOrchestrator";
 
@@ -13,10 +14,13 @@ import { AgentOrchestrator } from "./agentOrchestrator";
 
 type LeaseMessage = Parameters<AgentOrchestrator["sendAgentMigrationTransportLease"]>[1];
 
-function harness(transports: Record<string, string[] | null>) {
+type UserIgnoreAdditions = NonNullable<LeaseMessage["userIgnoreAdditions"]>;
+
+function harness(transports: Record<string, string[] | null>, userIgnore: Record<string, UserIgnoreAdditions> = {}) {
   const sent: Array<{ machineId: string; message: LeaseMessage }> = [];
   const h = {
     sent,
+    getSourceLeaseUserIgnoreAdditions: async (migrationId: string) => userIgnore[migrationId] ?? null,
     getMachineMigrationTransport: async (machineId: string) => {
       const capabilities = transports[machineId];
       return capabilities === undefined ? null : { capabilities };
@@ -111,4 +115,32 @@ test("the source lease says the target accepts named unreadable paths only when 
   assert.deepEqual(h.sent[0]!.message, { ...lease("source", "target-new"), targetAcceptsSkippedUnreadable: true });
   assert.deepEqual(h.sent[1]!.message, lease("source", "target-old"));
   assert.deepEqual(h.sent[2]!.message, lease("target", "target-new"), "a target lease never carries it");
+});
+
+test("the source lease says the target accepts ignore lines not applied only when the target advertises it", async () => {
+  const h = harness({
+    "target-new": [AGENT_MIGRATION_CAPABILITY, AGENT_MIGRATION_TARGET_IGNORE_LINES_NOT_APPLIED_CAPABILITY],
+    "target-old": [AGENT_MIGRATION_CAPABILITY],
+  });
+
+  await send(h, "source-1", lease("source", "target-new"));
+  await send(h, "source-1", lease("source", "target-old"));
+  await send(h, "target-new", lease("target", "target-new"));
+
+  assert.deepEqual(h.sent[0]!.message, { ...lease("source", "target-new"), targetAcceptsIgnoreLinesNotApplied: true });
+  assert.deepEqual(h.sent[1]!.message, lease("source", "target-old"));
+  assert.deepEqual(h.sent[2]!.message, lease("target", "target-new"), "a target lease never carries it");
+});
+
+test("a source lease carries the paths the starter chose to leave out; a target lease never does", async () => {
+  const additions = { paths: ["work/", "**/drizzle"], addedBy: "Artea", addedAt: "2026-11-26T10:30:00.000Z" };
+  const h = harness({ "target-1": [AGENT_MIGRATION_CAPABILITY] }, { "migration-1": additions });
+
+  await send(h, "source-1", lease("source"));
+  await send(h, "target-1", lease("target"));
+  await send(h, "source-1", { ...lease("source"), migrationId: "migration-2" });
+
+  assert.deepEqual(h.sent[0]!.message.userIgnoreAdditions, additions);
+  assert.ok(!("userIgnoreAdditions" in h.sent[1]!.message), "the target lease has none");
+  assert.ok(!("userIgnoreAdditions" in h.sent[2]!.message), "a migration with none chosen sends none");
 });

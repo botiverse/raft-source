@@ -1,5 +1,4 @@
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { eq } from "drizzle-orm";
 import {
@@ -162,7 +161,6 @@ function makeDb(options: {
 afterEach(async () => {
   __setChannelWriterFenceTransactionTestAdapterForTests(null);
   __resetAgentSendReplayDbForTests();
-  await closeTestDatabase();
 });
 
 beforeEach(() => {

@@ -133,7 +133,7 @@ export async function assertProviderProvisioningAvailable(serverId: string, kind
     throw new AgentRuntimeProviderError("Cloud agents are not configured on this deployment", "agent_runtime_provider_not_configured");
   }
   if (!getRaftOrigin()) {
-    throw new AgentRuntimeProviderError("SERVER_URL must be configured so the provider can reach this Raft", "agent_runtime_provider_origin_unconfigured");
+    throw new AgentRuntimeProviderError("Cloud agents aren't set up on this Raft deployment yet: its public address isn't configured", "agent_runtime_provider_origin_unconfigured");
   }
   assertAgentRuntimeProviderSecretKeyConfigured();
 }

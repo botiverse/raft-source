@@ -57,6 +57,29 @@ export function summarizeParentThreadUnread(
   return groupThreadUnreadByParent(threads).get(parentChannelId) ?? NO_PARENT_THREAD_UNREAD;
 }
 
+/** Unread replies in the followed threads of one conversation, and whether one of them mentions the user. */
+export type ParentThreadUnreadReplies = { unread: number; mentioned: boolean };
+
+/**
+ * The unread of a conversation whose unread is its followed threads' (an
+ * agent's Lounge, for a person): replies, the number a sidebar count shows,
+ * where summarizeParentThreadUnread counts threads for a channel row's mark.
+ * The same threads count: unread ones, never a task conversation.
+ */
+export function sumParentThreadUnreadReplies(
+  threads: readonly FollowedThreadUnreadFields[],
+  parentChannelId: string,
+): ParentThreadUnreadReplies {
+  let unread = 0;
+  let mentioned = false;
+  for (const thread of threads) {
+    if (thread.parentChannelId !== parentChannelId || thread.unreadCount <= 0 || thread.conversationKind === "task") continue;
+    unread += thread.unreadCount;
+    mentioned ||= thread.hasMention === true;
+  }
+  return { unread, mentioned };
+}
+
 function timeOrLast(value: string | null | undefined): number {
   if (!value) return Number.POSITIVE_INFINITY;
   const time = new Date(value).getTime();

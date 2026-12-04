@@ -14,6 +14,7 @@ import {
   ARTIFACT_COMMENT_IMAGE_TYPE_BYTES,
   artifactCommentImageTypeOf,
   buildAgentApiRawRoutePath,
+  isRouteMissing,
 } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import type { ApiClient, ApiResponse } from "../../client";
@@ -113,14 +114,14 @@ export function commentImageUploader(client: Pick<ApiClient, "requestRawBody">) 
   };
 }
 
-/** The upload route isn't there (a 404 with no Artifacts code): a Server from before images. */
+/** The upload route isn't there (a 404 with no code, or `unsupported_capability`: isRouteMissing): a Server from before images. */
 export function imagesUnsupported(failure: RaftFailure): boolean {
-  return failure.error.status === 404 && failure.error.serverCode === undefined;
+  return isRouteMissing(failure.error.status, failure.error.serverCode);
 }
 
 /**
  * An image upload's refusal as the CLI's error: a Server without the route
- * (a 404 with no Artifacts code) under its own code; a request that didn't
+ * (imagesUnsupported) under its own code; a request that didn't
  * reach the Server, which posted nothing, says to run the same command again
  * (`again`); else as any Artifacts failure. `rateLimitedLeftBehind`: what a
  * refusal over the rate limit left behind, said before its wait.

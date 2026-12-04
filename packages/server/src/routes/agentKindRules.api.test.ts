@@ -124,7 +124,7 @@ test("agentKindOf reads a row's kind", async ({ app: _app }) => {
 
 test("billing usage counts only what takes a seat", async ({ app: _app }) => {
   const seeded = await seedKinds();
-  const usage = await getServerBillingUsage(getDb(), seeded.server.id);
+  const usage = await getServerBillingUsage(getDb(), seeded.server.id, "seat_v1");
   assert.equal(usage.agents, 1, "the ordinary agent; not the assistant and not the Bots");
 });
 

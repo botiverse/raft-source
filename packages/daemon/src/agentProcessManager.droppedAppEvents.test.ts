@@ -271,6 +271,7 @@ describe("agent:inbox:dropped_app_events: which ends report the app events they 
       await h.crash(1);
       const [dropped] = droppedOnExit(h);
       expect(dropped?.expected, "an abnormal end").toBe(false);
+      expect([dropped?.dropped_count, dropped?.app_event_count], "the app events among the dropped deliveries").toEqual([3, 2]);
       expect(frames(h).map((frame) => [frame.exitReason, frame.eventIds])).toEqual([[dropped!.exit_reason, [APP_1, APP_2]]]);
     });
   }, 20_000);
